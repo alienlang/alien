@@ -87,19 +87,44 @@
            (boost (if (fx= (fxmod i 16) (fxmod cid 16)) 2.5 0.0)))
       (fill-cluster-vec (fx+ i 1) dim cid s1 (vec-set out i (f64+ boost noise))))))
 
-;; Build deterministic corpus of `n` vectors of dimension `dim` (tail-rec).
-(def- build-corpus ((i i64) (n i64) (dim i64) (seed i64)
-                    (pks (!vec i64)) (vecs (!vec (vec f64))) (toks (!vec vc/VecToken)))
-    -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+;; Fill unboxed f64 scratch `tmp[0..dim)` and store `(n2, seed)` at `tmp[dim..dim+1]` (zero boxed f64).
+(def- fill-cluster-f64-n2 ((i i64) (dim i64) (cid i64) (seed i64) (n2 f64) (tmp !f64-vec)) -> !f64-vec
+  (if (fx>= i dim)
+    (f64-vec-set (f64-vec-set tmp dim n2) (fx+ dim 1) (f64 seed))
+    (let* ((s1 (lcg seed))
+           (noise (f64- (f64/ (f64 (fxmod s1 2001)) 1000.0) 1.0))
+           (boost (if (fx= (fxmod i 16) (fxmod cid 16)) 2.5 0.0))
+           (x (f64+ boost noise)))
+      (fill-cluster-f64-n2 (fx+ i 1) dim cid s1 (f64+ n2 (f64* x x)) (f64-vec-set tmp i x)))))
+
+;; Pack scaled canonical f32 lanes from unboxed f64 scratch into affine `!f32-vec` (bit-exact with `vec-validate-and-canon`).
+(def- pack-cluster-f32 ((tmp &f64-vec) (i i64) (dim i64) (inv f64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i dim)
+    out
+    (let* ((x (f64-vec-ref tmp i))
+           (v0 (if (f64= x 0.0) 0.0 (f64* x inv)))
+           ((o1 !f32-vec) (f32-vec-set out i v0))
+           ((o2 !f32-vec) (if (and (f64< v0 0.0) (f64> v0 -1.0e-35) (f64= (f32-vec-ref o1 i) 0.0))
+                            (f32-vec-set o1 i 0.0) o1)))
+      (pack-cluster-f32 tmp (fx+ i 1) dim inv o2))))
+
+;; Build deterministic corpus of `n` canonical `f32-vec` embeddings directly reusing one unboxed `f64-vec` scratch.
+(def- build-corpus-f32 ((i i64) (n i64) (dim i64) (seed i64) (tmp !f64-vec)
+                        (pks (!vec i64)) (fvs (!vec f32-vec)) (toks (!vec vc/VecToken)))
+    -> (values (vec i64) (vec f32-vec) (vec vc/VecToken) i64)
   (if (fx>= i n)
-    (values pks vecs toks seed)
+    (values pks fvs toks seed)
     (let* ((cid (fxmod i 64))
-           (pr (fill-cluster-vec 0 dim cid seed (vec-make dim 0.0)))
-           (pk (fx+ i 1)))
-      (build-corpus (fx+ i 1) n dim (cdr pr)
-                    (vec-set pks i pk)
-                    (vec-set vecs i (car pr))
-                    (vec-set toks i (vc/make-vectoken pk 1))))))
+           (pk (fx+ i 1))
+           ((tmp1 !f64-vec) (fill-cluster-f64-n2 0 dim cid seed 0.0 tmp))
+           (n2 (f64-vec-ref tmp1 dim))
+           (s1 (f64->int (f64-vec-ref tmp1 (fx+ dim 1))))
+           (inv (f64/ 1.0 (f64sqrt n2)))
+           (fv (pack-cluster-f32 tmp1 0 dim inv (f32-vec-make dim 0.0))))
+      (build-corpus-f32 (fx+ i 1) n dim s1 tmp1
+                        (vec-set pks i pk)
+                        (vec-set fvs i fv)
+                        (vec-set toks i (vc/make-vectoken pk 1))))))
 
 ;; Build `nq` deterministic queries of dimension `dim` (tail-rec).
 (def- build-queries ((i i64) (nq i64) (dim i64) (seed i64) (out (!vec (vec f64)))) -> (vec (vec f64))
@@ -296,16 +321,15 @@
 
 ;; Run full W7 vector benchmark for one `(n, dim)` configuration and return `(json-str . oracle-top10-hash)`.
 (def- run-one-dim ((n i64) (dim i64) (nq i64)) -> (pair str str) (!io !fs !fs-ro !exec !try)
-  (bind (pks vecs toks seed1) (build-corpus 0 n dim (fx+ 10007 dim)
-                                (vec-make n 0) (vec-make n (vec-make dim 0.0))
+  (bind (pks fvs toks seed1) (build-corpus-f32 0 n dim (fx+ 10007 dim) (f64-vec-make (fx+ dim 2) 0.0)
+                                (vec-make n 0) (vec-make n (f32-vec-make dim 0.0))
                                 (vec-make n (vc/make-vectoken 0 0)))
     (let* ((qs (build-queries 0 nq dim seed1 (vec-make nq (vec-make dim 0.0))))
-           (fvs (corpus-to-f32 vecs dim 0 n (vec-make n (f32-vec-make dim 0.0))))
            (qf32 (corpus-to-f32 qs dim 0 nq (vec-make nq (f32-vec-make dim 0.0))))
            (flat (dv/flat-vec-build (dv/VecDistIP) dim (i64-vec-make 0 0) fvs))
-           ;; 1. Full HNSW build-from-rows.
+           ;; 1. Full HNSW build-from-rows (direct f32-vec path, zero boxed f64 corpus).
            (tb0 (sys-time-ns))
-           (live (match (vs/admv-index-build 1 1 (vc/MetricCosine) dim 16 100 pks vecs toks)
+           (live (match (vs/admv-index-build-f32 1 1 (vc/MetricCosine) dim 16 100 pks fvs toks)
                    ((res/Ok ix) ix) ((res/Err e) (error (vc/vec-err-msg e)))))
            (tb1 (sys-time-ns))
            (build-ns (fx- tb1 tb0))

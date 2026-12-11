@@ -1,0 +1,225 @@
+;;; Pure unit tests for lib/db_mobile/sql_migrate.aln (declarative versioned schema migration runner,
+;;; multi-table hash INNER EQUI-JOIN, multi-column GROUP BY, and lightweight SQL query adapter).
+;;; Pure (--caps none --strict-types). Runs natively (-O2) AND on wasm32-wasi under Node.js.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.engine :as en)
+(import db_mobile.sql_migrate :as sm)
+
+;; Build a 2-table list of MobileTables (`users` tid=1, `orders` tid=2) for relational SQL + migration tests.
+(def- mk-test-tables () -> (list val/MobileTable)
+  (let* ((ucols (list (dbt/make-coldef "id" 'i64 nil "")
+                      (dbt/make-coldef "region" 'str nil "")
+                      (dbt/make-coldef "tier" 'str nil "")))
+         (usc (dbt/make-tableschema 1 "users" 1 "id" ucols nil 'local))
+         (ucids (vec 1 2 3))
+         (ulims (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-bytes 32)))
+         (ut (val/make-mobiletable usc ucids ulims (val/SyncLocal) nil 0))
+         (ocols (list (dbt/make-coldef "oid" 'i64 nil "")
+                      (dbt/make-coldef "uid" 'i64 nil "")
+                      (dbt/make-coldef "amount" 'i64 nil "")))
+         (osc (dbt/make-tableschema 2 "orders" 1 "oid" ocols nil 'local))
+         (ocids (vec 1 2 3))
+         (olims (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none)))
+         (ot (val/make-mobiletable osc ocids olims (val/SyncLocal) nil 0)))
+    (list ut ot)))
+
+;; Stage + append + flush one batch of WriteOps onto an open Engine.
+(def- commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> en/Engine
+  (match (en/eng-stage-write eng ops 16777216)
+    ((res/Err _) (error "stage failed"))
+    ((res/Ok sr)
+     (let ((lsn (en/stageresult-lsn sr)))
+       (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn)
+         ((res/Err _) (error "append failed"))
+         ((res/Ok e1)
+          (match (en/eng-on-flush-ok e1 lsn)
+            ((res/Err _) (error "flush failed"))
+            ((res/Ok e2) e2))))))))
+
+;; Create an initialized, seeded 2-table Engine (3 users, 5 orders).
+(def- mk-seeded-engine () -> en/Engine
+  (let* ((ts (mk-test-tables))
+         (e0 (match (en/eng-create ts 1 2 2 16777216 0 7 "SALT0001")
+               ((res/Ok r) (en/createresult-engine r))
+               ((res/Err _) (error "eng-create"))))
+         (ops (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro"))))
+                    (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "us") (dbt/DbText "free"))))
+                    (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "eu") (dbt/DbText "pro"))))
+                    (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))))
+                    (cd/OpPut 2 (dbt/make-dbrow 11 (vec (dbt/DbInt 11) (dbt/DbInt 1) (dbt/DbInt 250))))
+                    (cd/OpPut 2 (dbt/make-dbrow 12 (vec (dbt/DbInt 12) (dbt/DbInt 2) (dbt/DbInt 40))))
+                    (cd/OpPut 2 (dbt/make-dbrow 13 (vec (dbt/DbInt 13) (dbt/DbInt 3) (dbt/DbInt 300))))
+                    (cd/OpPut 2 (dbt/make-dbrow 14 (vec (dbt/DbInt 14) (dbt/DbInt 3) (dbt/DbInt 50)))))))
+    (commit-ops e0 ops)))
+
+;; Extract i64 from DbInt or -999.
+(def- as-int ((v dbt/DbVal)) -> i64
+  (match v ((dbt/DbInt x) x) (_ -999)))
+
+;; Extract str from DbText or "".
+(def- as-txt ((v dbt/DbVal)) -> str
+  (match v ((dbt/DbText s) s) (_ "")))
+
+;; Checkpoint engine and reopen into §6.9 open-phase recovery state ready for schema migrations.
+(def- reopen-for-migration ((ts (list val/MobileTable))) -> en/Engine
+  (match (en/eng-create ts 1 2 2 16777216 0 7 "SALT0001")
+    ((res/Err _) (error "eng-create"))
+    ((res/Ok cr)
+     (let* ((gen-b (en/createresult-genesis-bytes cr))
+            (e1 (commit-ops (en/createresult-engine cr)
+                  (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "us") (dbt/DbText "pro"))))
+                        (cd/OpPut 2 (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 1) (dbt/DbInt 100))))))))
+       (match (en/eng-ckpt-start e1 1 16777216)
+         ((res/Err _) (error "ckpt-start"))
+         ((res/Ok ck1)
+          (let ((seg1 (en/ckptstartresult-seg-bytes ck1)))
+            (match (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck1))
+              ((res/Err _) (error "ckpt-written"))
+              ((res/Ok ew1)
+               (match (en/eng-on-manifest-published ew1 (en/ckptstartresult-manifest-gen ck1))
+                 ((res/Err _) (error "ckpt-pub"))
+                 ((res/Ok mp1)
+                  (let ((ep1 (en/manifestpubresult-engine mp1)))
+                    (match (en/eng-open-for-recovery gen-b 0 1 "SALT0001" (en/engine-listed-logs ep1)
+                             (en/engine-listed-segs ep1) (en/engine-log-sizes ep1) 2 1 1 1 nil)
+                      ((res/Err _) (error "open-rec"))
+                      ((res/Ok ro0)
+                       (match (en/eng-load-row-segment ro0 seg1)
+                         ((res/Err _) (error "load-seg"))
+                         ((res/Ok ro1) ro1))))))))))))))))
+
+;; Group 1: Declarative versioned schema migration validation, §6.9 open-time apply, and idempotent re-run.
+(def- g1-migrations () -> bool
+  (let* ((ro0 (reopen-for-migration (mk-test-tables)))
+         (m-bad-order (list (sm/make-migrationstep 3 "v3" (list (sm/MigAddNullableCol 1 (dbt/make-coldef "bio" 'str t "") 4 (val/col-limit-bytes 128))))
+                            (sm/make-migrationstep 2 "v2" (list (sm/MigAddNullableCol 1 (dbt/make-coldef "age" 'i64 t "") 5 (val/col-limit-none))))))
+         (rej-order (match (sm/migrate-validate-plan m-bad-order)
+                      ((res/Err e) (fx= (sm/mig-err-code e) 2))
+                      (_ nil)))
+         ;; Reject skipped version jump (cur=1 -> step version=3 with only 1 op -> MigBadPlan = 1).
+         (m-jump (list (sm/make-migrationstep 3 "jump_v3"
+                         (list (sm/MigAddNullableCol 1 (dbt/make-coldef "jump" 'i64 t "") 88 (val/col-limit-none))))))
+         (rej-jump (match (sm/migrate-apply-plan ro0 m-jump 16777216)
+                     ((res/Err e) (fx= (sm/mig-err-code e) 1))
+                     (_ nil)))
+         (plan (list (sm/make-migrationstep 1 "initial_already_applied"
+                       (list (sm/MigAddNullableCol 1 (dbt/make-coldef "skip_me" 'i64 t "") 99 (val/col-limit-none))))
+                     (sm/make-migrationstep 2 "add_users_note"
+                       (list (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'str t "") 4 (val/col-limit-bytes 128)))))))
+    (match (sm/migrate-apply-plan ro0 plan 16777216)
+      ((res/Err _) nil)
+      ((res/Ok r1)
+       (let ((e1 (sm/migplanresult-eng r1)))
+         (and rej-order rej-jump
+              (fx= (sm/migplanresult-applied r1) 1)
+              (fx= (sm/migplanresult-version r1) 2)
+              (fx= (len (sm/migplanresult-frames r1)) 1)
+              ;; Re-running the same plan is a 100% idempotent no-op (applied = 0, version stays 2).
+              (match (sm/migrate-apply-plan e1 plan 16777216)
+                ((res/Ok r2) (and (fx= (sm/migplanresult-applied r2) 0) (fx= (sm/migplanresult-version r2) 2)))
+                ((res/Err _) nil))
+              ;; Migrated existing rows now have 4 columns with NULL in the new column.
+              (match (en/eng-get-row e1 1 1)
+                ((res/Ok rw) (and (not (null rw)) (fx= (vec-len (dbt/dbrow-vals rw)) 4)))
+                ((res/Err _) nil))))))))
+
+;; Group 2: Multi-table hash INNER EQUI-JOIN + multi-column GROUP BY + ORDER BY + LIMIT via SQL adapter.
+(def- g2-sql-join-groupby () -> bool
+  (let* ((e0 (mk-seeded-engine))
+         (snap (en/engine-pub-snap e0))
+         ;; 1. Direct hash equi-join users.id = orders.uid -> 5 joined rows.
+         (j-ok (match (sm/join-tables-equi snap 1 0 2 1 1000)
+                 ((res/Ok rs) (fx= (len rs) 5))
+                 ((res/Err _) nil)))
+         ;; 2. SQL INNER JOIN + WHERE + multi-col GROUP BY (region, tier) + SUM/COUNT + ORDER BY SUM(amount) DESC + LIMIT 2.
+         (q1 "SELECT users.region, users.tier, COUNT(*), SUM(orders.amount) FROM users INNER JOIN orders ON users.id = orders.uid WHERE orders.amount >= 40 GROUP BY users.region, users.tier ORDER BY SUM(orders.amount) DESC LIMIT 2")
+         (q1-ok
+           (match (sm/sql-exec-snap snap q1 1000)
+             ((res/Err _) nil)
+             ((res/Ok sr)
+              (let ((rs (sm/sqlresult-rows sr)))
+                (if (not (fx= (len rs) 2))
+                  nil
+                  (let ((r0 (car rs))
+                        (r1 (car (cdr rs))))
+                    ;; Both ("us","pro") and ("eu","pro") have SUM=350, COUNT=2; ("us","free") has SUM=40 (dropped by LIMIT 2).
+                    (and (fx= (as-int (vec-ref r0 2)) 2)
+                         (fx= (as-int (vec-ref r0 3)) 350)
+                         (fx= (as-int (vec-ref r1 2)) 2)
+                         (fx= (as-int (vec-ref r1 3)) 350))))))))
+         ;; 3. SQL ungrouped aggregates: COUNT(*), SUM, MIN, MAX over orders.
+         (q2 "SELECT COUNT(*), SUM(amount), MIN(amount), MAX(amount) FROM orders")
+         (q2-ok
+           (match (sm/sql-exec-snap snap q2 1000)
+             ((res/Err _) nil)
+             ((res/Ok sr)
+              (let ((rs (sm/sqlresult-rows sr)))
+                (if (not (fx= (len rs) 1))
+                  nil
+                  (let ((r0 (car rs)))
+                    (and (fx= (as-int (vec-ref r0 0)) 5)
+                         (fx= (as-int (vec-ref r0 1)) 740)
+                         (fx= (as-int (vec-ref r0 2)) 40)
+                         (fx= (as-int (vec-ref r0 3)) 300))))))))
+         ;; 4. SQL single-table WHERE + ORDER BY + LIMIT.
+         (q3 "SELECT id, region FROM users WHERE tier = 'pro' ORDER BY id ASC LIMIT 1;")
+         (q3-ok
+           (match (sm/sql-exec-snap snap q3 1000)
+             ((res/Err _) nil)
+             ((res/Ok sr)
+              (let ((rs (sm/sqlresult-rows sr)))
+                (and (fx= (len rs) 1)
+                     (fx= (as-int (vec-ref (car rs) 0)) 1)
+                     (equal (as-txt (vec-ref (car rs) 1)) "us"))))))
+         ;; 5. GROUP BY respects exact SELECT projection order (`COUNT(*), region`) & rejects ungrouped columns.
+         (q-rev "SELECT COUNT(*), users.region FROM users GROUP BY users.region ORDER BY COUNT(*) DESC")
+         (q-rev-ok
+           (match (sm/sql-exec-snap snap q-rev 1000)
+             ((res/Err _) nil)
+             ((res/Ok sr)
+              (let ((rs (sm/sqlresult-rows sr)))
+                (and (fx= (len rs) 2)
+                     (fx= (vec-len (car rs)) 2)
+                     (fx= (as-int (vec-ref (car rs) 0)) 2)
+                     (equal (as-txt (vec-ref (car rs) 1)) "us"))))))
+         (q-agg-only "SELECT COUNT(*) FROM users GROUP BY users.region ORDER BY COUNT(*) DESC")
+         (q-agg-only-ok
+           (match (sm/sql-exec-snap snap q-agg-only 1000)
+             ((res/Err _) nil)
+             ((res/Ok sr)
+              (let ((rs (sm/sqlresult-rows sr)))
+                (and (fx= (len rs) 2) (fx= (vec-len (car rs)) 1) (fx= (as-int (vec-ref (car rs) 0)) 2))))))
+         (bad-ungrouped (match (sm/sql-exec-snap snap "SELECT users.tier, COUNT(*) FROM users GROUP BY users.region" 1000)
+                          ((res/Err e) (fx= (sm/sql-err-code e) 5)) (_ nil)))
+         ;; 6. SQL 3-valued NULL semantics in WHERE: `WHERE col = NULL` matches 0 rows; `IS NULL` matches NULL rows.
+         (ro-mig (reopen-for-migration (mk-test-tables)))
+         (m1 (match (sm/migrate-apply-plan ro-mig
+                      (list (sm/make-migrationstep 2 "add_note"
+                              (list (sm/MigAddNullableCol 1 (dbt/make-coldef "note" 'str t "") 4 (val/col-limit-bytes 64)))))
+                      16777216)
+               ((res/Ok r) (en/engine-pub-snap (sm/migplanresult-eng r)))
+               ((res/Err _) (error "mig-null"))))
+         (null-eq-0 (match (sm/sql-exec-snap m1 "SELECT id FROM users WHERE note = NULL" 1000)
+                      ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 0)) (_ nil)))
+         (null-is-1 (match (sm/sql-exec-snap m1 "SELECT id FROM users WHERE note IS NULL" 1000)
+                      ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 1)) (_ nil)))
+         (null-isnot-0 (match (sm/sql-exec-snap m1 "SELECT id FROM users WHERE note IS NOT NULL" 1000)
+                         ((res/Ok sr) (fx= (len (sm/sqlresult-rows sr)) 0)) (_ nil)))
+         ;; 7. Hostile / malformed SQL fails closed cleanly.
+         (bad1 (match (sm/sql-exec-snap snap "DROP TABLE users" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil)))
+         (bad2 (match (sm/sql-exec-snap snap "SELECT x FROM nope" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 2)) (_ nil)))
+         (bad3 (match (sm/sql-exec-snap snap "SELECT nope FROM users" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 3)) (_ nil)))
+         (bad4 (match (sm/sql-exec-snap snap "SELECT id FROM users WHERE tier = 'unterminated" 1000) ((res/Err e) (fx= (sm/sql-err-code e) 1)) (_ nil))))
+    (and j-ok q1-ok q2-ok q3-ok q-rev-ok q-agg-only-ok bad-ungrouped null-eq-0 null-is-1 null-isnot-0
+         bad1 bad2 bad3 bad4)))
+
+;; Run all test groups; return 0 on pass else 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g1-migrations)) 1)
+    ((not (g2-sql-join-groupby)) 2)
+    (t 0)))

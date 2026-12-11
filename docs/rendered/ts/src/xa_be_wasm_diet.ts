@@ -5318,6 +5318,55 @@ function xaBeWasmDietCompactFbipBeamRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_fbip_ext_bytes_f32_beam_search",
+      [[sym("q"), sym("val")], [sym("eb"), sym("val")], [sym("meta"), sym("val")], [sym("s"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("if"),
+        [sym("=="), [sym("call"), "rt_w1d_eb_beam_chk", sym("q"), sym("eb"), sym("meta"), sym("s")], 0n],
+        [sym("ret"), [null]]
+      ],
+      [
+        sym("let"),
+        [
+          [
+            sym("c"),
+            sym("val"),
+            [
+              sym("if"),
+              [sym("!="), [sym("call"), "rt_w1d_f64v_inplace", sym("s")], 0n],
+              sym("s"),
+              [sym("call"), "rt_w1d_f64v_copy", sym("s")]
+            ]
+          ]
+        ],
+        [
+          sym("let-mv"),
+          [[sym("base"), sym("i64")], [sym("_blen"), sym("i64")]],
+          [sym("call"), "rt_ext_bytes_resolve", sym("eb")],
+          [
+            sym("if"),
+            [
+              sym("=="),
+              [
+                sym("call"),
+                "rt_w1d_eb_beam_run",
+                [sym("val->i64"), sym("q")],
+                sym("base"),
+                [sym("val->i64"), sym("meta")],
+                [sym("val->i64"), sym("c")]
+              ],
+              0n
+            ],
+            [sym("ret"), [null]]
+          ]
+        ],
+        [sym("ret"), sym("c")]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_fbip_f32_vec_rng_select",
       [
         [sym("g"), sym("val")],

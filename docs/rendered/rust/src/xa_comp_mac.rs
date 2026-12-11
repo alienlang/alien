@@ -1023,6 +1023,10 @@ pub fn xa_builtin_info_e(name: Val) -> Val {
         vec![4, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"]
     } else if (name == "ext-bytes-f32-dot-batch") {
         vec![9, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"]
+    } else if (name == "ext-bytes-f32-certify-slab") {
+        vec![5, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"]
+    } else if (name == "ext-bytes-f32-beam-search") {
+        vec![4, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"]
     } else {
         None
     }
@@ -3997,7 +4001,7 @@ pub fn xa_typ_builtin_ret_bool(hname: Val, argc: Val) -> Val {
     if ((argc == 3) &&
         al_truthy(&(xa_str_in(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at")))) {
         "bool"
-    } else if ((argc == 5) && (hname == "ffi-memeq")) {
+    } else if ((argc == 5) && al_truthy(&(xa_str_in(hname, "ffi-memeq", "ext-bytes-f32-certify-slab")))) {
         "bool"
     } else if (argc == 1) {
         if al_truthy(&(xa_str_in(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close", "secret-slot-live-p"))) {
@@ -4086,7 +4090,7 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 7) && al_truthy(&(xa_str_in(hname, "f32-vec-dot-rows", "f64-beam-merge")))) ||
                 ((argc == 10) && al_truthy(&(xa_str_in(hname, "f32-beam-step", "f32-beam-search")))) ||
                 ((argc == 6) && al_truthy(&(xa_str_in(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) ||
-                ((argc == 4) && (hname == "f64-beam-reset")) ||
+                ((argc == 4) && al_truthy(&(xa_str_in(hname, "f64-beam-reset", "ext-bytes-f32-beam-search")))) ||
                 ((argc == 2) && (hname == "f64-beam-pop")) ||
                 ((argc == 3) && (hname == "f64-beam-sort"))) {
                 "f64-vec"

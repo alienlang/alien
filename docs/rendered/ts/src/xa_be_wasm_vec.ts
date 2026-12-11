@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 114 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 117 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1069,6 +1069,58 @@ function xaBeWasmFilterAirFns(fns: unknown, seen: unknown, acc: unknown): unknow
   }
 }
 
+/** Collect callback Alien target names from `cbs` into root list `acc`. */
+// local
+function xaBeWasmCbTargets(cbs: unknown, acc: unknown): unknown {
+  if ((cbs === null)) {
+    return acc;
+  } else {
+    return xaBeWasmCbTargets(tail(cbs), cons(nth(1n, head(cbs)), acc));
+  }
+}
+
+/** Map every live AIR function name in `kept` to its function code label `flbl` via `fn-lbl-map`. */
+// local
+function xaObjKeptFlbls(kept: unknown, flm: unknown, m: unknown): unknown {
+  if ((kept === null)) {
+    return m;
+  } else {
+    const nm = xaAirFnName(head(kept));
+    const h = (flm.get(nm) ?? null);
+    return xaObjKeptFlbls(tail(kept), flm, ((pairp(h) && stringp(nth(0n, h))) ? mapPut(m, nth(0n, h), true) : m));
+  }
+}
+
+/**
+ * Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
+ * targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+ */
+export function xaObjShakeUserLmodPair(lmod: unknown, cmod: unknown, topFn: unknown, fnLblMap: unknown, libP: unknown, exps: unknown, cbs: unknown): unknown {
+  const ufns = xaAirModFuncs(lmod);
+  const idx = xaBeWasmIndexFns(ufns, new Map(), new Map());
+  const fnM = head(idx);
+  const ufnSet = tail(idx);
+  const lblRev = xaBeWasmUfnLblRev(fnLblMap, mapKeys(fnLblMap), new Map());
+  const r0 = xaBeWasmCbTargets(cbs, xaBeWasmExpTargets(exps, null));
+  const r1 = ((stringp(topFn) && (!((ufnSet.get(topFn) ?? null) === null))) ? cons(topFn, r0) : r0);
+  const r2 = (
+    al_truthy(libP)
+      ? r1
+      : (() => {
+        const ra = ((!((ufnSet.get("xa-cli-main") ?? null) === null)) ? cons("xa-cli-main", r1) : r1);
+        if ((!((ufnSet.get("main") ?? null) === null))) {
+          return cons("main", ra);
+        } else {
+          return ra;
+        }
+      })()
+  );
+  const seen = xaBeWasmUfnReach(r2, new Map(), fnM, ufnSet, lblRev);
+  const kept = xaBeWasmFilterAirFns(ufns, seen, null);
+  const kflbls = xaObjKeptFlbls(kept, fnLblMap, new Map());
+  return [xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), kept, xaAirModAttrs(lmod)), seen, kflbls];
+}
+
 /**
  * Shake dead user AIR functions from Wasm32 entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` targets) before
  * runtime lowering so dead user modules never pull in runtime routines, symbols, or quotes.
@@ -1221,7 +1273,8 @@ function xaBeWasmCapsRtName(nm: unknown, m: unknown): unknown {
     );
     const m6 = (
       (al_truthy(xaBeWasmStrHasP(nm, "f64_vec")) ||
-        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")))
+        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_dot_batch")) ||
+        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")))
         ? mapPut(m5, "has-f64v", true)
         : m5
     );
@@ -1231,7 +1284,12 @@ function xaBeWasmCapsRtName(nm: unknown, m: unknown): unknown {
         ? mapPut(m6, "has-i32v", true)
         : m6
     );
-    const m8 = (al_truthy(xaBeWasmStrHasP(nm, "i64_vec")) ? mapPut(m7, "has-i64v", true) : m7);
+    const m8 = (
+      (al_truthy(xaBeWasmStrHasP(nm, "i64_vec")) ||
+        al_truthy(xaBeWasmStrHasP(nm, "ext_bytes_f32_beam_search")))
+        ? mapPut(m7, "has-i64v", true)
+        : m7
+    );
     const m9 = (
       (al_truthy(xaBeWasmStrHasP(nm, "u8_vec")) || al_equal(nm, "rt_b_bytes_from_tvec"))
         ? mapPut(m8, "has-u8v", true)

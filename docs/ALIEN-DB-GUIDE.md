@@ -51,12 +51,12 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 <blockquote>
 
-**`OPT-IN` · 36 extensions + 54 `lib/db_mobile/` modules**
+**`OPT-IN` · 36 extensions + 55 `lib/db_mobile/` modules**
 
 Linked only when imported (opt-in modules import core, never the reverse):
 
 - **Edge:** `embed_wasm_wal` (`ADBW` v3 binary snapshots), `embed_wasm`, `embed_wasm_host_rows`
-- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1/v2 (64 KiB lazy block-CRC) segments, R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS` v2, `ADMF`/`ADMD`, & `ADMH` v1 HNSW vector views, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search, end-to-end opt-in `ADME` v1 encryption & admission control (`54` modules)
+- **Mobile storage (`lib/db_mobile/`):** `ADMN` v1 manifests, `ADMS` v1/v2 (64 KiB lazy block-CRC) segments, R2 `ext-bytes` POSIX `mmap` zero-copy `ADRS` v2, `ADMF`/`ADMD`, & `ADMH` v1 HNSW vector views, `ADMQ`/`ADMR` v1 codecs, crash recovery, Merkle/ADMC v1 sync, BM25 search, end-to-end opt-in `ADME` v1 encryption with online DEK rotation, opt-in SQL join/migration adapter & admission control (`55` modules)
 - **Storage:** `pager_vacuum`, `backup_enc` (`ADBE` v1), `vector_1m_io`
 - **HTAP:** `dw_dist_htap`, `dw_htap_delta`, `dw_live_bridge`, `dw_bridge`
 - **Cluster (`11` ACR modules):** `ALNR`, Raft, 2PC, distributed AQL/joins, change streams, mTLS

@@ -836,6 +836,8 @@ def xa_uq_ro_upd_idx(hn, argc):
         return 7
     elif (al_equal(argc, 9) and al_equal(hn, "ext-bytes-f32-dot-batch")):
         return 8
+    elif (al_equal(argc, 4) and al_equal(hn, "ext-bytes-f32-beam-search")):
+        return 3
     elif (al_equal(argc, 9) and al_equal(hn, "u8-vec-png-unfilter-row")):
         return 2
     elif ((al_equal(argc, 8) and al_equal(hn, "u8-vec-byte-op")) or
