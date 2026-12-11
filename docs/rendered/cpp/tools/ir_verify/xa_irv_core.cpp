@@ -2472,7 +2472,17 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_sb_chk_cap",
       "rt_tail_guard_chk",
       "rt_arena_unwind_to",
-      "rt_arena_unwind_to_depth"
+      "rt_arena_unwind_to_depth",
+      "rt_fma_soft_f64",
+      "rt_fma_soft_f32",
+      "rt_fmsub_soft_f64",
+      "rt_fmsub_soft_f32",
+      "rt_fma_soft_v2f64",
+      "rt_fma_soft_v4f32",
+      "rt_f16_to_f32",
+      "rt_f32_to_f16",
+      "rt_f16_widen_v",
+      "rt_f16_narrow_v"
     ),
     AlMap{}
   );

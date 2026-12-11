@@ -1472,6 +1472,139 @@
         (xat-sl-expect "defmacro-long" rt0 (list (cons "tools/t.aln" (xat-sl-fake-fn "defmacro" "xa-mac" 151)))
           "top \"xa-mac\": 151 LOC")))))
 
+;; Return top-level `def`/`def-` forms in `forms` whose name is in `names`.
+(def- xat-irvp-defs (forms names acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (xat-irvp-defs (cdr forms) names
+        (if (and (pairp f) (pairp (cdr f)) (symbolp (car f)) (symbolp (cadr f))
+                 (or (equal (str (car f)) "def") (equal (str (car f)) "def-"))
+                 (xat-member-str-p (str (cadr f)) names))
+          (cons f acc)
+          acc)))))
+
+;; Collect string literals inside S-expression worklist `todo` matching predicate `pred` into set map `acc`.
+(def- xat-irvp-strs (todo pred acc)
+  (if (null todo)
+    acc
+    (let ((x (car todo)) (r (cdr todo)))
+      (cond
+        ((stringp x) (xat-irvp-strs r pred (if (funcall pred x) (put acc x t) acc)))
+        ((pairp x) (xat-irvp-strs (cons (car x) (cons (cdr x) r)) pred acc))
+        (t (xat-irvp-strs r pred acc))))))
+
+;; True when string `s` is an `rt_*` runtime symbol literal.
+(def- xat-irvp-rt-p (s) (and (fx> (len s) 3) (equal (sub s 0 3) "rt_")))
+
+;; Return the first key in list `ks` absent from map `have`, or nil.
+(def- xat-irvp-first-missing (ks have)
+  (cond
+    ((null ks) nil)
+    ((null (get have (car ks))) (car ks))
+    (t (xat-irvp-first-missing (cdr ks) have))))
+
+;; Collect `(builtin-name . "rt_clo_...")` pairs from `xa-builtin-info` clauses in worklist `todo`.
+(def- xat-irvp-bi-pairs (todo acc)
+  (if (null todo)
+    acc
+    (let ((x (car todo)) (r (cdr todo)))
+      (if (not (pairp x))
+        (xat-irvp-bi-pairs r acc)
+        (let ((hit (and (pairp (car x)) (pairp (cdr x)) (pairp (cadr x)) (null (cddr x))
+                        (let ((tst (car x)) (res (cadr x)))
+                          (and (eq (car tst) 'equal) (pairp (cdr tst)) (eq (cadr tst) 'name) (pairp (cddr tst))
+                               (stringp (nth 2 tst)) (eq (car res) 'list) (fx= (xat-list-len res) 4)
+                               (stringp (nth 3 res)) (fx> (len (nth 3 res)) 7)
+                               (equal (sub (nth 3 res) 0 7) "rt_clo_"))))))
+          (xat-irvp-bi-pairs (cons (car x) (cons (cdr x) r))
+            (if hit (cons (cons (nth 2 (car x)) (nth 3 (cadr x))) acc) acc)))))))
+
+;; Collect `"rt_clo_<name>"` keys from `xa-air-rt-bclo-table-{a,b}` descriptors in worklist `todo`.
+(def- xat-irvp-bclo-descs (todo acc)
+  (if (null todo)
+    acc
+    (let ((x (car todo)) (r (cdr todo)))
+      (if (not (pairp x))
+        (xat-irvp-bclo-descs r acc)
+        (let ((acc1 (if (and (stringp (car x)) (pairp (cdr x)) (numberp (cadr x)))
+                      (put acc (cat "rt_clo_" (car x)) t)
+                      acc)))
+          (xat-irvp-bclo-descs (cons (car x) (cons (cdr x) r)) acc1))))))
+
+;; Return the first builtin in `pairs` whose closure is in `descs` but whose name is absent from `have`, or nil.
+(def- xat-irvp-bclo-missing (pairs descs have)
+  (if (null pairs)
+    nil
+    (let ((p (car pairs)))
+      (if (and (not (null (get descs (cdr p)))) (null (get have (car p))))
+        (car p)
+        (xat-irvp-bclo-missing (cdr pairs) descs have)))))
+
+;; Parse top-level forms of `rel` under `root` and extract definitions named in `names`.
+(def- xat-irvp-read-defs (root rel names) !fs-ro
+  (xat-irvp-defs (xa-std-parse-lisp (read-file (xat-path-join root rel))) names nil))
+
+;; Self-check for the Phase 0 compiler<->verifier helper-table parity helpers (both directions & empty-def refusal).
+(def- xat-irvp-selfcheck ()
+  (let* ((src-m (xat-irvp-strs (xat-irvp-defs (xa-std-parse-lisp "(def f () (or (equal x \"rt_a\") (equal x \"rt_b\")))") (list "f") nil)
+                  xat-irvp-rt-p (map)))
+         (irv-ok (put (put (map) "rt_a" t) "rt_b" t))
+         (irv-miss (put (map) "rt_a" t))
+         (irv-extra (put (put (put (map) "rt_a" t) "rt_b" t) "rt_stale" t)))
+    (xat-first-err
+      (list
+        (if (null (xat-irvp-first-missing (map-keys src-m) irv-ok)) nil "irv-parity false positive")
+        (if (equal (xat-irvp-first-missing (map-keys src-m) irv-miss) "rt_b") nil "irv-parity missed dropped rt_b")
+        (if (equal (xat-irvp-first-missing (map-keys irv-extra) src-m) "rt_stale") nil "irv-parity missed stale verifier helper")
+        (if (equal (xat-irvp-bclo-missing (list (cons "foo" "rt_clo_foo")) (put (map) "rt_clo_foo" t) (map)) "foo")
+          nil "irv-parity missed dropped builtin closure")))))
+
+;; Phase 0 compiler<->verifier helper-table parity gate: verifies bidirectional AArch64 nogc equality,
+;; x86-64 fpx-soft nogc coverage, and bclo builtin closure parity; fails closed on missing/empty defs.
+(def xat-phase0-irv-parity (root) !fs-ro
+  (if (or (not (xat-stat-exists (xat-path-join root "tools/ir_verify/xa_irv_a64_csp.aln")))
+          (not (xat-stat-exists (xat-path-join root "src/xa_be_a64_abi.aln"))))
+    nil
+    (let* ((a64-src (xat-irvp-strs
+                      (append (xat-irvp-read-defs root "src/xa_be_a64_abi.aln" (list "xa-be-a64-rt-nogc-p"))
+                        (append (xat-irvp-read-defs root "src/xa_air.aln" (list "xa-air-ffi-nogc-p"))
+                          (xat-irvp-read-defs root "src/xa_comp_word.aln"
+                            (list "xa-word-rt-nogc-p" "xa-word-rt-fix-p" "xa-word-rt-bitop-p"))))
+                      xat-irvp-rt-p (map)))
+           (a64-irv (xat-irvp-strs (xat-irvp-read-defs root "tools/ir_verify/xa_irv_a64_csp.aln"
+                                     (list "xav-a64-csp-rt-nogc-names"))
+                      xat-irvp-rt-p (map)))
+           (m-a64 (xat-irvp-first-missing (map-keys a64-src) a64-irv))
+           (x-a64 (xat-irvp-first-missing (map-keys a64-irv) a64-src))
+           (fpx-src (xat-irvp-strs (xat-irvp-read-defs root "src/xa_be_x64.aln" (list "xa-be-x64-fpx-soft-nogc-p"))
+                      xat-irvp-rt-p (map)))
+           (fpx-irv (xat-irvp-strs (xat-irvp-read-defs root "tools/ir_verify/xa_irv_core.aln" (list "xav-rt-strict-noalloc-set"))
+                      xat-irvp-rt-p (map)))
+           (m-fpx (xat-irvp-first-missing (map-keys fpx-src) fpx-irv))
+           (bi-pairs (xat-irvp-bi-pairs (xa-std-parse-lisp (read-file (xat-path-join root "src/xa_comp_mac.aln"))) nil))
+           (bclo-descs (xat-irvp-bclo-descs (xat-irvp-read-defs root "src/xa_air_rt_link.aln"
+                                              (list "xa-air-rt-bclo-table-a" "xa-air-rt-bclo-table-b"))
+                         (map)))
+           (bclo-irv (xat-irvp-strs (xat-irvp-read-defs root "tools/ir_verify/xa_irv_air.aln"
+                                      (list "xav-air-builtin-clo-names"))
+                       (lambda (s) (stringp s)) (map)))
+           (m-bclo (xat-irvp-bclo-missing bi-pairs bclo-descs bclo-irv)))
+      (cond
+        ((fx< (map-len a64-src) 150) "failed to extract AArch64 nogc helpers from src/ (check predicate names)")
+        ((fx< (map-len fpx-src) 8) "failed to extract x86-64 fpx-soft nogc helpers from src/xa_be_x64.aln")
+        ((fx< (xat-list-len bi-pairs) 100) "failed to extract xa-builtin-info clauses from src/xa_comp_mac.aln")
+        ((fx< (map-len bclo-descs) 100) "failed to extract xa-air-rt-bclo-table descriptors from src/xa_air_rt_link.aln")
+        ((not (null m-a64))
+         (cat "tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) missing compiler nogc helper: " m-a64))
+        ((not (null x-a64))
+         (cat "tools/ir_verify/xa_irv_a64_csp.aln (xav-a64-csp-rt-nogc-names) has stale/unsound nogc helper absent from src/: " x-a64))
+        ((not (null m-fpx))
+         (cat "tools/ir_verify/xa_irv_core.aln (xav-rt-strict-noalloc-set) missing fpx-soft nogc helper: " m-fpx))
+        ((not (null m-bclo))
+         (cat "tools/ir_verify/xa_irv_air.aln (xav-air-builtin-clo-names) missing bclo builtin: " m-bclo))
+        (t nil)))))
+
 ;; Phase 0 unit self-test for the size ratchet lint and module-list parity helpers (positive and negative fixtures).
 (def xat-phase0-size-lint-selfcheck ()
   (let ((mk "all:\nCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln)\nX := 1\n")
@@ -1495,7 +1628,8 @@
         (if (null (xat-ms-diff (list "a" "b") (list "a") 0)) "modlist diff missed a dropped module" nil)
         (xat-sl-selfcheck-schema)
         (xat-sl-selfcheck-caps)
-        (xat-sl-selfcheck-scan)))))
+        (xat-sl-selfcheck-scan)
+        (xat-irvp-selfcheck)))))
 
 ;; Init-prefix budget in bytes: the heap `xa_init_program` builds before any `--call` code runs (interned symbols and
 ;; the quotes below `xa-qs-min-cells`), read as ALLOC_BYTES of an allocation-free call. 0.80 MiB when this gate landed;
@@ -1621,8 +1755,11 @@
                           (r2-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err)
                                     nil
                                     (xat-phase0-r2-lint root)))
+                          (irvp-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err r2-err)
+                                      nil
+                                      (xat-phase0-irv-parity root)))
                           (sl-ms (xat-ms-since t-sl))
-                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err r2-err)
+                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err r2-err irvp-err)
                                 nil
                                 (xat-phase0-init-prefix comp)))
                           (ms (xat-ms-since t0)))
@@ -1651,6 +1788,7 @@
                        (t18-err (cat "Phase 0 Wave-T18 Stage-0 source guard: " t18-err))
                        (size-err (cat "Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " size-err))
                        (r2-err (cat "Phase 0 R2 kind-64 / TC-offset lint: " r2-err))
+                       (irvp-err (cat "Phase 0 compiler<->ir-verify helper-table parity: " irvp-err))
                        ((stringp ip) (cat "Phase 0 init-prefix budget (docs/internals.md): " ip))
                        ((fx< fcnt 8)
                         (cat "Phase 0 tools scan found only " (str fcnt)
