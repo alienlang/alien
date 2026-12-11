@@ -24,6 +24,8 @@
 
 (import str :as s)
 (import sh :as sh)
+(import result :as res)
+(import os_boot_codec :as bc)
 
 (def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
   (if ok prev (progn (print-err (cat "[FAIL] bpk_kvm: " msg)) nil)))
@@ -84,8 +86,9 @@
     ((and (fx< a0 (cdr (car seen))) (fx< (car (car seen)) a1)) t)
     (t (range-overlaps-p a0 a1 (cdr seen)))))
 
-;; Walk all ELF64 PHDRs: reject PT_DYNAMIC/PT_INTERP, W+X segments, and any page-overlapping PT_LOAD segments;
-;; require an RX PT_LOAD whose mapped e_entry file offset equals want-off and whose file extent covers [want-off, want-off + want-sz).
+;; Walk all ELF64 PHDRs: reject PT_DYNAMIC/PT_INTERP, executable PT_GNU_STACK, zero-memsz/incongruent/W+X/non-R
+;; PT_LOAD segments, and any page-overlapping PT_LOAD segments; require an RX PT_LOAD whose mapped e_entry file
+;; offset equals want-off and whose file extent covers [want-off, want-off + want-sz).
 (def- check-elf-phdrs ((b str) (phoff i64) (i i64) (phnum i64) (entry i64) (want-off i64) (want-sz i64)
                        (saw-rx bool) (seen (list (pair i64 i64)))) -> bool
   (if (fx>= i phnum) saw-rx
@@ -95,19 +98,24 @@
            (po (rd-u64-ok b (fx+ p 8)))
            (pv (rd-u64-ok b (fx+ p 16)))
            (pfsz (rd-u64-ok b (fx+ p 32)))
-           (pmsz (rd-u64-ok b (fx+ p 40))))
+           (pmsz (rd-u64-ok b (fx+ p 40)))
+           (pal (rd-u64-ok b (fx+ p 48))))
       (cond
         ((or (fx= pt 2) (fx= pt 3)) nil) ;; refuse PT_DYNAMIC (2) & PT_INTERP (3)
+        ((and (fx= pt 1685382481) (not (fx= (fxand pf 1) 0))) nil) ;; refuse executable PT_GNU_STACK
         ((or (fx< po 0) (fx< pv 0) (fx< pfsz 0) (fx< pmsz 0) (fx> pfsz pmsz)) nil)
         ((fx= pt 1)
          (let* ((lo-pg (pg-dn pv))
-                (hi-pg (if (fx> pmsz 0) (pg-up (fx+ pv pmsz)) (fx+ lo-pg 4096)))
+                (hi-pg (if (fx> pmsz 0) (pg-up (fx+ pv pmsz)) lo-pg))
                 (ovl (range-overlaps-p lo-pg hi-pg seen))
                 (seen2 (cons (cons lo-pg hi-pg) seen)))
            (cond
-             ((or ovl (fx> (fx+ po pfsz) (len b))) nil)
+             ((or (fx<= pmsz 0) (fx< pal 4096) (not (fx= (fxand pal (fx- pal 1)) 0))
+                  (not (fx= (fxand po (fx- pal 1)) (fxand pv (fx- pal 1))))
+                  ovl (fx> (fx+ po pfsz) (len b)))
+              nil)
              ((fx= (fxand pf 1) 1)
-              (let ((ok-seg (and (fx= (fxand pf 2) 0) ;; refuse W+X
+              (let ((ok-seg (and (fx= (fxand pf 2) 0) (fx= (fxand pf 4) 4) ;; require PF_R|PF_X, refuse W+X
                                  (fx>= entry pv) (fx< entry (fx+ pv pfsz))
                                  (fx= (fx+ po (fx- entry pv)) want-off)
                                  (fx>= want-off po) (fx<= (fx+ want-off want-sz) (fx+ po pfsz)))))
@@ -132,27 +140,40 @@
          (fx<= (fx+ phoff (fx* phnum 56)) blen)
          (check-elf-phdrs b phoff 0 phnum entry want-off want-sz nil nil))))
 
-;; Audit a freestanding ELF64 binary (pure structural checks + W+X/bad-entry/overlap mutation self-tests + optional readelf).
-(def- audit-freestanding-elf ((elf-path str) (want-mach i64) (want-mach-str str) (want-off i64) (want-sz i64) (exact-file-sz i64)) -> bool (!io !fs-ro !exec !try)
+;; Synthesize a 2-PHDR mutated ELF copy of `b` by setting e_phnum=2 and placing `phdr2` (56 B) at phoff+56.
+(def- synth-second-phdr ((b str) (phoff i64) (phdr2 str)) -> str
+  (let ((p1 (fx+ phoff 56)))
+    (cat (sub b 0 56) (bytes-byte 2) (bytes-byte 0) (sub b 58 p1) phdr2 (sub b (fx+ p1 56) (len b)))))
+
+;; Audit a freestanding ELF64 binary (Section 6.5 bpk-elf64-admit + structural checks + W+X/bad-entry/overlap/
+;; exec-GNU_STACK mutation self-tests + optional readelf).
+(def- audit-freestanding-elf ((elf-path str) (want-arch i64) (want-mach i64) (want-mach-str str)
+                              (want-off i64) (want-sz i64) (exact-file-sz i64)) -> bool (!io !fs-ro !exec !try)
   (let* ((b (read-file elf-path))
-         (struct-ok (audit-elf-bytes b want-mach want-off want-sz exact-file-sz))
+         (admit-ok (res/ok-p (bc/bpk-elf64-admit b want-arch (list (bc/make-ramspan 33554432 16777216)) nil)))
+         (struct-ok (and admit-ok (audit-elf-bytes b want-mach want-off want-sz exact-file-sz)))
          (phoff (if struct-ok (rd-u64-ok b 32) 64))
-         (phnum (if struct-ok (bytes-u16-at b 56) 0))
          (e0 (if struct-ok (rd-u64-ok b 24) 0))
          (pv0 (if struct-ok (rd-u64-ok b (fx+ phoff 16)) 0))
          (bad-e (if (fx= e0 pv0) (fx+ e0 4) pv0))
          (mut-entry (if struct-ok (cat (sub b 0 24) (bytes-u64 bad-e) (sub b 32 (len b))) ""))
          (mut-wx (if struct-ok (cat (sub b 0 (fx+ phoff 4)) (bytes-u32 (fxor (bytes-u32-at b (fx+ phoff 4)) 2))
                                     (sub b (fx+ phoff 8) (len b))) ""))
-         (p1 (fx+ phoff 56))
-         (mut-ovl (if (and struct-ok (fx>= phnum 2))
-                      (cat (sub b 0 (fx+ p1 16)) (bytes-u64 pv0) (bytes-u64 pv0) (bytes-u64 0) (bytes-u64 4096)
-                           (sub b (fx+ p1 48) (len b)))
-                    ""))
+         (ovl-phdr (bytes-concat (list (bytes-u32 1) (bytes-u32 4) (bytes-u64 4096) (bytes-u64 pv0) (bytes-u64 pv0)
+                                       (bytes-u64 0) (bytes-u64 4096) (bytes-u64 4096))))
+         (mut-ovl (if struct-ok (synth-second-phdr b phoff ovl-phdr) ""))
+         (xstk-phdr (bytes-concat (list (bytes-u32 1685382481) (bytes-u32 7) (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)
+                                        (bytes-u64 0) (bytes-u64 0) (bytes-u64 16))))
+         (mut-xstk (if struct-ok (synth-second-phdr b phoff xstk-phdr) ""))
+         (rams (list (bc/make-ramspan 33554432 16777216)))
          (neg-ok (and struct-ok
                       (not (audit-elf-bytes mut-wx want-mach want-off want-sz exact-file-sz))
+                      (res/err-p (bc/bpk-elf64-admit mut-wx want-arch rams nil))
                       (not (audit-elf-bytes mut-entry want-mach want-off want-sz exact-file-sz))
-                      (or (fx< phnum 2) (not (audit-elf-bytes mut-ovl want-mach want-off want-sz exact-file-sz))))))
+                      (not (audit-elf-bytes mut-ovl want-mach want-off want-sz exact-file-sz))
+                      (res/err-p (bc/bpk-elf64-admit mut-ovl want-arch rams nil))
+                      (not (audit-elf-bytes mut-xstk want-mach want-off want-sz exact-file-sz))
+                      (res/err-p (bc/bpk-elf64-admit mut-xstk want-arch rams nil)))))
     (if (not neg-ok) nil
       (let ((re (sh/which "readelf")))
         (if (null re)
@@ -206,9 +227,9 @@
                (cond
                  ((or (fx<= x64-off 0) (fx<= x64-sz 0) (fx> x64-sz 16384) (fx<= a64-sz 0) (fx> a64-sz 16384))
                   (vec nil "" 0 0 (cat "K10: freestanding leaf size out of budget x64=" (str x64-sz) " a64=" (str a64-sz))))
-                 ((not (audit-freestanding-elf s1-elf 62 "Advanced Micro Devices X86-64" x64-off x64-sz 0))
+                 ((not (audit-freestanding-elf s1-elf 1 62 "Advanced Micro Devices X86-64" x64-off x64-sz (fx+ 4096 x64-sz)))
                   (vec nil "" 0 0 "K10: freestanding x86_64-none s1-leaves.elf failed binary ELF64 zero-libc audit"))
-                 ((not (audit-freestanding-elf s1-a64-elf 183 "AArch64" 4096 a64-sz (fx+ 4096 a64-sz)))
+                 ((not (audit-freestanding-elf s1-a64-elf 2 183 "AArch64" 4096 a64-sz (fx+ 4096 a64-sz)))
                   (vec nil "" 0 0 "K10: freestanding aarch64-none s1-leaves-a64.elf failed binary ELF64 zero-libc audit"))
                  (t (vec t s1-asm x64-sz a64-sz ""))))))))))
 
@@ -326,5 +347,5 @@
                         (_rm (sh/rm-rf td)))
                    (if ok
                        (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 + K10 zero-libc ELFs OK (peak_mem="
-                                          (str pm1) " B <= 458752 B; freestanding 9-leaf x86_64_code=" (str (at lv 2)) " B, aarch64_code=" (str (at lv 3)) " B)")) 0)
+                                          (str pm1) " B <= 458752 B; freestanding 13-leaf x86_64_code=" (str (at lv 2)) " B, aarch64_code=" (str (at lv 3)) " B)")) 0)
                      1))))))))))))
