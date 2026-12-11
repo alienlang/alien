@@ -244,10 +244,24 @@ int load_tpm_nv_file(const char *path, TpmNvImage *out) {
         return -1;
     }
     close(fd);
-    if (memcmp(tmp.magic, DHW_TPM_NV_MAGIC, 8) != 0 || tmp.version != 1u) return -1;
+    if (memcmp(tmp.magic, DHW_TPM_NV_MAGIC, 8) != 0 || tmp.version != 1u ||
+        tmp.reserved != 0u || tmp.crc_pad != 0u) return -1;
     if (tpm_nv_compute_crc(&tmp) != tmp.crc32c) return -1;
     for (int i = 0; i < DHW_TPM_MAX_NV; ++i) {
-        if (tmp.slots[i].used && tmp.slots[i].data_size > DHW_TPM_MAX_NV_DATA) return -1;
+        if (tmp.slots[i].used > 1u) return -1;
+        if (!tmp.slots[i].used) continue;
+        if (tmp.slots[i].data_size == 0u || tmp.slots[i].data_size > DHW_TPM_MAX_NV_DATA) return -1;
+        if ((tmp.slots[i].attrs & DHW_TPMA_NV_NT_MASK) == DHW_TPMA_NV_NT_COUNTER) {
+            if (tmp.slots[i].data_size != 8u) return -1;
+            if ((tmp.slots[i].attrs & DHW_TPMA_NV_WRITTEN) != 0u) {
+                uint8_t exp[8];
+                wr_be64(exp, tmp.slots[i].counter_val);
+                if (memcmp(tmp.slots[i].data, exp, 8u) != 0) return -1;
+            }
+        }
+        for (int j = 0; j < i; ++j) {
+            if (tmp.slots[j].used && tmp.slots[j].handle == tmp.slots[i].handle) return -1;
+        }
     }
     *out = tmp;
     return 0;
@@ -309,7 +323,8 @@ int load_tpm_anchor_file(const char *path, TpmAnchorImage *out) {
         return -1;
     }
     close(fd);
-    if (memcmp(tmp.magic, DHW_TPM_ANCHOR_MAGIC, 8) != 0 || tmp.version != 1u) return -1;
+    if (memcmp(tmp.magic, DHW_TPM_ANCHOR_MAGIC, 8) != 0 || tmp.version != 1u ||
+        tmp.digest_written > 1u || tmp.crc_pad != 0u) return -1;
     if (tpm_anchor_compute_crc(&tmp) != tmp.crc32c) return -1;
     *out = tmp;
     return 0;
@@ -344,6 +359,10 @@ static uint32_t tpm_build_err(uint8_t *rsp, uint32_t rc) {
 
 static uint32_t tpm_build_ok(uint8_t *rsp, int has_sess, uint8_t sess_attrs,
                              const uint8_t *params, size_t plen) {
+    size_t hdr_extra = has_sess ? 9u : 0u;
+    if (plen > DHW_TPM_CRB_DATA_BUF_SIZE - 10u - hdr_extra) {
+        return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
+    }
     size_t pos = 10u;
     if (has_sess) {
         wr_be32(rsp + pos, (uint32_t)plen);
@@ -403,15 +422,15 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
     if (has_sess) {
         if (pos + 4u > cmd_len) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         uint32_t auth_sz = be32(cmd + pos); pos += 4u;
-        if (auth_sz < 9u || pos + auth_sz > cmd_len) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
+        if (auth_sz < 9u || auth_sz > cmd_len - pos) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         size_t ap = pos;
         uint32_t auth_h = be32(cmd + ap); ap += 4u;
         uint16_t nlen = be16(cmd + ap); ap += 2u;
-        if (nlen > 32u || ap + nlen + 3u > pos + auth_sz) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
+        if (nlen > 32u || (size_t)nlen + 3u > (pos + auth_sz) - ap) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         ap += nlen;
         sess_attrs = cmd[ap++];
         uint16_t hlen = be16(cmd + ap); ap += 2u;
-        if (auth_h != DHW_TPM_RS_PW || hlen != 0u || ap > pos + auth_sz) return tpm_build_err(rsp, DHW_TPM_RC_AUTH_FAIL);
+        if (auth_h != DHW_TPM_RS_PW || hlen != 0u || ap != pos + auth_sz) return tpm_build_err(rsp, DHW_TPM_RC_AUTH_FAIL);
         pos += auth_sz;
     }
 
@@ -425,13 +444,15 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
 
     switch (cc) {
     case DHW_TPM_CC_STARTUP: {
-        if (plen < 2u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
+        if (has_sess) return tpm_build_err(rsp, DHW_TPM_RC_VALUE);
+        if (plen != 2u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         uint16_t su = be16(params);
         if (su != DHW_TPM_SU_CLEAR && su != DHW_TPM_SU_STATE) return tpm_build_err(rsp, DHW_TPM_RC_VALUE);
         t->started = 1;
         return tpm_build_ok(rsp, has_sess, sess_attrs, NULL, 0u);
     }
     case DHW_TPM_CC_NV_READPUBLIC: {
+        if (plen != 0u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         TpmNvSlot *n = tpm_find_nv(&work, h[0]);
         if (!n) return tpm_build_err(rsp, DHW_TPM_RC_HANDLE_1);
         uint8_t pub[32], name[34], out[80];
@@ -451,18 +472,18 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
         size_t p = 0;
         if (p + 2u > plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         uint16_t auth_len = be16(params + p); p += 2u;
-        if (p + auth_len + 2u > plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
-        p += auth_len;
+        if (auth_len != 0u || p + 2u > plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         uint16_t pub_len = be16(params + p); p += 2u;
-        if (pub_len < 14u || p + pub_len > plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
+        if (pub_len < 14u || pub_len > plen - p || p + pub_len != plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         const uint8_t *pp = params + p;
         uint32_t nv_h = be32(pp);
         uint16_t nalg = be16(pp + 4);
         uint32_t attrs = be32(pp + 6);
         uint16_t pol_len = be16(pp + 10);
-        if (pol_len > 32u || 12u + pol_len + 2u > pub_len) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
-        uint16_t dsz = be16(pp + 12u + pol_len);
-        if (dsz > DHW_TPM_MAX_NV_DATA) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
+        if ((nv_h >> 24) != 0x01u || nalg != DHW_TPM_ALG_SHA256) return tpm_build_err(rsp, DHW_TPM_RC_VALUE);
+        if (pol_len != 0u || 14u != pub_len) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
+        uint16_t dsz = be16(pp + 12u);
+        if (dsz == 0u || dsz > DHW_TPM_MAX_NV_DATA) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         if ((attrs & DHW_TPMA_NV_NT_MASK) == DHW_TPMA_NV_NT_COUNTER && dsz != 8u) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         if (tpm_find_nv(&work, nv_h)) return tpm_build_err(rsp, DHW_TPM_RC_NV_DEFINED);
         int slot = -1;
@@ -478,6 +499,7 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
         break;
     }
     case DHW_TPM_CC_NV_INCREMENT: {
+        if (plen != 0u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         TpmNvSlot *n = tpm_find_nv(&work, h[1]);
         if (!n) return tpm_build_err(rsp, DHW_TPM_RC_HANDLE);
         if ((n->attrs & DHW_TPMA_NV_NT_MASK) != DHW_TPMA_NV_NT_COUNTER) return tpm_build_err(rsp, DHW_TPM_RC_VALUE);
@@ -499,12 +521,12 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
         break;
     }
     case DHW_TPM_CC_NV_READ: {
+        if (plen != 4u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         TpmNvSlot *n = tpm_find_nv(&work, h[1]);
         if (!n) return tpm_build_err(rsp, DHW_TPM_RC_HANDLE);
         if (!has_sess || !(n->attrs & DHW_TPMA_NV_OWNERREAD) || h[0] != DHW_TPM_RH_OWNER)
             return tpm_build_err(rsp, DHW_TPM_RC_NV_AUTHORIZATION);
         if (!(n->attrs & DHW_TPMA_NV_WRITTEN)) return tpm_build_err(rsp, DHW_TPM_RC_NV_UNINITIALIZED);
-        if (plen < 4u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         uint16_t sz_r = be16(params), off = be16(params + 2);
         if ((uint32_t)off + (uint32_t)sz_r > n->data_size) return tpm_build_err(rsp, DHW_TPM_RC_NV_RANGE);
         uint8_t out[DHW_TPM_MAX_NV_DATA + 2];
@@ -525,7 +547,7 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
             return tpm_build_err(rsp, DHW_TPM_RC_NV_AUTHORIZATION);
         if (plen < 4u) return tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
         uint16_t dlen = be16(params);
-        if (2u + dlen + 2u > plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
+        if ((size_t)dlen > plen - 4u || 4u + (size_t)dlen != plen) return tpm_build_err(rsp, DHW_TPM_RC_SIZE);
         uint16_t off = be16(params + 2u + dlen);
         if ((uint32_t)off + (uint32_t)dlen > n->data_size) return tpm_build_err(rsp, DHW_TPM_RC_NV_RANGE);
         memcpy(n->data + off, params + 2u, dlen);
@@ -539,11 +561,12 @@ static uint32_t tpm_exec_cmd(TpmCrbState *t, const uint8_t *cmd, uint32_t cmd_le
     }
 
     if (mutated) {
+        if (work.nv_gen == UINT64_MAX) return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
         work.nv_gen++;
         if (save_tpm_nv_file(t->nv_path, &work) != 0) return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
-        if (t->anchor_path && save_tpm_anchor_file(t->anchor_path, &work) != 0)
-            return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
         t->nv = work;
+        if (t->anchor_path && save_tpm_anchor_file(t->anchor_path, &t->nv) != 0)
+            return tpm_build_err(rsp, DHW_TPM_RC_FAILURE);
     }
     return rlen;
 }
@@ -585,6 +608,7 @@ int handle_tpm_crb_mmio(TpmCrbState *t, uint64_t off, int is_write, uint32_t *va
                             t->tpm_sts = 1u;
                             rlen = tpm_build_err(rsp, DHW_TPM_RC_COMMAND_SIZE);
                         } else {
+                            t->tpm_sts = 0u;
                             rlen = tpm_exec_cmd(t, t->data_buf, wire_len, rsp);
                         }
                     }
