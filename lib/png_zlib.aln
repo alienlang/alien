@@ -24,14 +24,14 @@
     (let* ((n (len s))
            (a (cond ((fx< start 0) 0) ((fx> start n) n) (t start)))
            (b (cond ((fx< end a) a) ((fx> end n) n) (t end)))
-           (seed (mod crc 4294967296)))
+           (seed (fxand crc 4294967295)))
       (crc32-ieee-str seed s a (fx- b a))))
 
   ;; Continues a running RFC 1950 Adler-32 over the first n bytes of u8-vec v using hardware-accelerated adler32-update.
   (def adler32-update-u8 ((adler i64) (v u8-vec) (n i64)) -> i64
     (let* ((vl (u8-vec-len v))
            (k (cond ((fx< n 0) 0) ((fx> n vl) vl) (t n)))
-           (a0 (mod adler 4294967296))
+           (a0 (fxand adler 4294967295))
            (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
       (if (fx<= k 0) s0 (adler32-update s0 v 0 k))))
 

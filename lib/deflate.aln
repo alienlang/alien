@@ -37,7 +37,7 @@
 
   ;; Continues a running CRC-32 (zlib convention: start from 0, any integer is reduced mod 2^32) over s.
   (def crc32-update ((crc i64) (s str)) -> i64
-    (crc32-ieee-str (mod crc 4294967296) s 0 (len s)))
+    (crc32-ieee-str (fxand crc 4294967295) s 0 (len s)))
 
   ;; CRC-32 (IEEE 802.3, as used by gzip, PNG and zip) of s, in [0, 2^32).
   (def crc32 ((s str)) -> i64
@@ -45,7 +45,7 @@
 
   ;; Continues a running Adler-32 (RFC 1950: start from 1, any integer is reduced mod 2^32) over s.
   (def adler32-update ((adler i64) (s str)) -> i64
-    (let* ((a0 (mod adler 4294967296))
+    (let* ((a0 (fxand adler 4294967295))
            (s0 (fxor (fxshl (fxmod (fxshr a0 16) 65521) 16) (fxmod (fxand a0 65535) 65521))))
       (if (fx= (len s) 0) s0 (deflate-rt-adler32-update s0 s 0 (len s)))))
 
@@ -58,16 +58,13 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Default output cap of the decoders without an explicit limit: 16 MiB.
-  (def default-max-out-bytes () -> i64
-    16777216)
+  (def default-max-out-bytes () -> i64 16777216)
 
   ;; Error text of every decoder whose output would pass its cap.
-  (def- limit-msg () -> str
-    "deflate: output exceeds limit")
+  (def- limit-msg () -> str "deflate: output exceeds limit")
 
   ;; Error text for input that ends inside a block.
-  (def- eof-msg () -> str
-    "deflate: unexpected end of stream")
+  (def- eof-msg () -> str "deflate: unexpected end of stream")
 
   ;; Base lengths of length codes 257..285 (RFC 1951 3.2.5).
   (def- len-base () -> (vec i64)
@@ -90,23 +87,17 @@
     #(16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15))
 
   ;; Smaller of two fixnums.
-  (def- imin ((a i64) (b i64)) -> i64
-    (if (fx< a b) a b))
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
   ;; Larger of two fixnums.
-  (def- imax ((a i64) (b i64)) -> i64
-    (if (fx> a b) a b))
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
   ;; Largest string the runtime can allocate (64 MiB); decoder caps above it act as this cap.
-  (def- max-str-bytes () -> i64
-    67108864)
+  (def- max-str-bytes () -> i64 67108864)
 
   ;; Clamps a caller-supplied byte limit (any integer) into [0, 64 MiB], so output always fits in one string.
   (def- clamp-limit ((x i64)) -> i64
-    (cond
-      ((< x 0) 0)
-      ((> x (max-str-bytes)) (max-str-bytes))
-      (t x)))
+    (cond ((fx< x 0) 0) ((fx> x (max-str-bytes)) (max-str-bytes)) (t x)))
 
   ;; Branchless O(1) reversal of the low k bits (0 <= k <= 15) of x via 4-step 16-bit SWAR bit-swap.
   (def- rev15 ((x i64) (k i64)) -> i64
@@ -189,9 +180,16 @@
       ((fx> (i32-vec-ref c l) 0) l)
       (t (hb-maxlen c (fx- l 1)))))
 
-  ;; Writes entry e into every slot k, k + step, ... below f.
+  ;; Writes entry e into every slot k, k + step, ... below f (4x unrolled for fast dynamic table build).
   (def- hb-fill ((tab !i32-vec) (k i64) (step i64) (f i64) (e i64)) -> !i32-vec
-    (if (fx>= k f) tab (hb-fill (i32-vec-set tab k e) (fx+ k step) step f e)))
+    (let ((s3 (fx+ step (fxshl step 1))))
+      (cond
+        ((fx< (fx+ k s3) f)
+         (let* (((t1 !i32-vec) (i32-vec-set tab k e)) ((t2 !i32-vec) (i32-vec-set t1 (fx+ k step) e))
+                ((t3 !i32-vec) (i32-vec-set t2 (fx+ k (fxshl step 1)) e)))
+           (hb-fill (i32-vec-set t3 (fx+ k s3) e) (fx+ k (fxshl step 2)) step f e)))
+        ((fx>= k f) tab)
+        (t (hb-fill (i32-vec-set tab k e) (fx+ k step) step f e)))))
 
   ;; First pass records the suffix width for each primary slot that has any long code below it.
   (def- hb-widths ((lens i32-vec) (off i64) (i i64) (n i64) (fb i64) (next !i32-vec) (roots !i32-vec)) -> !i32-vec
@@ -429,6 +427,45 @@
         (inf-codes-slow src n p 0 0 out cx olen lim lt dt fin)
         (inf-codes-slow src n (fx+ p 1) (fxshr (byte src p) sh) (fx- 8 sh) out cx olen lim lt dt fin))))
 
+  ;; Cold out-of-line handler for secondary distance codes (rd < 0), keeping inf-codes free of hd-sub calls.
+  (def- inf-dist-sec-cold ((src str) (lim-bits i64) (bp i64) (b1 i64) (lu i64) (ln i64) (rd i64)
+                           (out !strbuf) (olen i64) (olen-lim i64) (lt i32-vec) (dt i32-vec) (tail InfTail)) -> InfRes
+    (let ((de (hd-sub dt rd (fxshr b1 9))))
+      (if (and (fx> de 0) (fx< de 268435456))
+        (let* ((dl (fxand de 15)) (dx (fxshr de 24))
+               (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
+          (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
+            (inf-codes src lim-bits (fx+ bp (fx+ lu (fx+ dl dx))) (strbuf-push-backref! out dist ln)
+                       (fx+ olen ln) olen-lim lt dt tail)))
+        (exit-inf-slow src bp out olen lt dt tail))))
+
+  ;; Cold out-of-line handler for secondary literal/length codes (e0 >= 2^29), keeping inf-codes compact.
+  (def- inf-sec-cold ((src str) (lim-bits i64) (bp i64) (b i64) (e0 i64) (out !strbuf) (olen i64)
+                      (olen-lim i64) (lt i32-vec) (dt i32-vec) (tail InfTail)) -> InfRes
+    (let ((es (hd-sub-lt lt e0 (fxshr b 10))))
+      (cond
+        ((fx< es 4096)
+         (let* ((l0 (fxand es 15)) (b1 (fxshr b l0)) (e1 (i32-vec-ref lt (fxand b1 1023))))
+           (if (fx< e1 4096)
+             (inf-codes src lim-bits (fx+ bp (fx+ l0 (fxand e1 15)))
+                        (strbuf-push-u16! out (fxor (fxshr es 4) (fxshl (fxshr e1 4) 8)))
+                        (fx+ olen 2) olen-lim lt dt tail)
+             (inf-codes src lim-bits (fx+ bp l0) (strbuf-push-byte! out (fxshr es 4))
+                        (fx+ olen 1) olen-lim lt dt tail))))
+        ((and (fx>= es 4112) (fx< es 268435456))
+         (let* ((ll (fxand es 15)) (lx (fxshr es 22)) (lu (fx+ ll lx))
+                (ln (fx+ (fxand (fxshr es 13) 511) (fxand (fxshr b ll) (fx- (fxshl 1 lx) 1))))
+                (b1 (fxshr b lu)) (rd (i32-vec-ref dt (fxand b1 511)))
+                (de (if (fx< rd 0) (hd-sub dt rd (fxshr b1 9)) rd)))
+           (if (and (fx> de 0) (fx< de 268435456))
+             (let* ((dl (fxand de 15)) (dx (fxshr de 24))
+                    (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
+               (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
+                 (inf-codes src lim-bits (fx+ bp (fx+ lu (fx+ dl dx))) (strbuf-push-backref! out dist ln)
+                            (fx+ olen ln) olen-lim lt dt tail)))
+             (exit-inf-slow src bp out olen lt dt tail))))
+        (t (exit-inf-slow src bp out olen lt dt tail)))))
+
   ;; Fast branchless-refill 10-bit literal/length + 9-bit distance inflate loop.
   ;; Uses a single absolute bit cursor bp: (fxshr (bytes-u56-at src (fxshr bp 3)) (fxand bp 7)) yields >= 49 clean
   ;; unread bits with zero refill branches, chaining up to 7 primary literals via inline strbuf-push-u56!,
@@ -507,51 +544,17 @@
           ((and (fx>= e0 4112) (fx< e0 268435456))
            (let* ((ll (fxand e0 15)) (lx (fxshr e0 22)) (lu (fx+ ll lx))
                   (ln (fx+ (fxand (fxshr e0 13) 511) (fxand (fxshr b ll) (fx- (fxshl 1 lx) 1))))
-                  (b1 (fxshr b lu))
-                  (rd (i32-vec-ref dt (fxand b1 511)))
-                  (de (if (fx< rd 0) (hd-sub dt rd (fxshr b1 9)) rd)))
-             (if (and (fx> de 0) (fx< de 268435456))
-               (let* ((dl (fxand de 15)) (dx (fxshr de 24)) (du (fx+ dl dx))
-                      (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
-                 (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
-                   (inf-codes src lim-bits (fx+ bp (fx+ lu du)) (strbuf-push-backref! out dist ln)
-                              (fx+ olen ln) olen-lim lt dt tail)))
-               (exit-inf-slow src bp out olen lt dt tail))))
-          ((fx>= e0 536870912)
-           (let ((es (hd-sub-lt lt e0 (fxshr b 10))))
+                  (b1 (fxshr b lu)) (rd (i32-vec-ref dt (fxand b1 511))))
              (cond
-               ((fx< es 4096)
-                (let* ((l0 (fxand es 15)) (b1 (fxshr b l0)) (e1 (i32-vec-ref lt (fxand b1 1023))))
-                  (if (fx< e1 4096)
-                    (let* ((l1 (fxand e1 15)) (b2 (fxshr b1 l1)) (e2 (i32-vec-ref lt (fxand b2 1023))))
-                      (if (fx< e2 4096)
-                        (let* ((l2 (fxand e2 15)) (b3 (fxshr b2 l2)) (e3 (i32-vec-ref lt (fxand b3 1023))))
-                          (if (fx< e3 4096)
-                            (let ((w4 (fxor (fxor (fxshr es 4) (fxshl (fxshr e1 4) 8))
-                                            (fxor (fxshl (fxshr e2 4) 16) (fxshl (fxshr e3 4) 24)))))
-                              (inf-codes src lim-bits (fx+ bp (fx+ (fx+ l0 l1) (fx+ l2 (fxand e3 15))))
-                                         (strbuf-push-u32! out w4) (fx+ olen 4) olen-lim lt dt tail))
-                            (let* ((w2 (fxor (fxshr es 4) (fxshl (fxshr e1 4) 8)))
-                                   ((o3 !strbuf) (strbuf-push-byte! (strbuf-push-u16! out w2) (fxshr e2 4))))
-                              (inf-codes src lim-bits (fx+ bp (fx+ (fx+ l0 l1) l2)) o3 (fx+ olen 3) olen-lim lt dt tail))))
-                        (let ((w2 (fxor (fxshr es 4) (fxshl (fxshr e1 4) 8))))
-                          (inf-codes src lim-bits (fx+ bp (fx+ l0 l1)) (strbuf-push-u16! out w2) (fx+ olen 2) olen-lim lt dt tail))))
-                    (inf-codes src lim-bits (fx+ bp l0) (strbuf-push-byte! out (fxshr es 4))
-                               (fx+ olen 1) olen-lim lt dt tail))))
-               ((and (fx>= es 4112) (fx< es 268435456))
-                (let* ((ll (fxand es 15)) (lx (fxshr es 22)) (lu (fx+ ll lx))
-                       (ln (fx+ (fxand (fxshr es 13) 511) (fxand (fxshr b ll) (fx- (fxshl 1 lx) 1))))
-                       (b1 (fxshr b lu))
-                       (rd (i32-vec-ref dt (fxand b1 511)))
-                       (de (if (fx< rd 0) (hd-sub dt rd (fxshr b1 9)) rd)))
-                  (if (and (fx> de 0) (fx< de 268435456))
-                    (let* ((dl (fxand de 15)) (dx (fxshr de 24)) (du (fx+ dl dx))
-                           (dist (fx+ (fxand (fxshr de 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
-                      (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
-                        (inf-codes src lim-bits (fx+ bp (fx+ lu du)) (strbuf-push-backref! out dist ln)
-                                   (fx+ olen ln) olen-lim lt dt tail)))
-                    (exit-inf-slow src bp out olen lt dt tail))))
+               ((and (fx> rd 0) (fx< rd 268435456))
+                (let* ((dl (fxand rd 15)) (dx (fxshr rd 24)) (du (fx+ dl dx))
+                       (dist (fx+ (fxand (fxshr rd 9) 32767) (fxand (fxshr b1 dl) (fx- (fxshl 1 dx) 1)))))
+                  (if (fx> dist olen) (inf-fail "deflate: invalid distance too far back")
+                    (inf-codes src lim-bits (fx+ bp (fx+ lu du)) (strbuf-push-backref! out dist ln)
+                               (fx+ olen ln) olen-lim lt dt tail))))
+               ((fx< rd 0) (inf-dist-sec-cold src lim-bits bp b1 lu ln rd out olen olen-lim lt dt tail))
                (t (exit-inf-slow src bp out olen lt dt tail)))))
+          ((fx>= e0 536870912) (inf-sec-cold src lim-bits bp b e0 out olen olen-lim lt dt tail))
           (t (exit-inf-slow src bp out olen lt dt tail))))))
 
   ;; Build fixed Huffman decode tables inside cx when first needed.
@@ -1665,8 +1668,8 @@
   ;; Normalizes a compression level: negative selects the default 6, above 9 acts as 9.
   (def- norm-level ((level i64)) -> i64
     (cond
-      ((< level 0) 6)
-      ((> level 9) 9)
+      ((fx< level 0) 6)
+      ((fx> level 9) 9)
       (t level)))
 
   ;; 6-byte hash for Z_FILTERED strategy (matches of length >= 6 only, cutting residual hash collisions).
@@ -1888,7 +1891,7 @@
       ((fx>= (bytes-find-byte (gzipopts-name opts) 0 0) 0) (res/Err "gzip: name contains a NUL byte"))
       ((fx>= (bytes-find-byte (gzipopts-comment opts) 0 0) 0) (res/Err "gzip: comment contains a NUL byte"))
       ((fx> (len (gzipopts-extra opts)) 65535) (res/Err "gzip: extra field longer than 65535 bytes"))
-      ((or (< (gzipopts-mtime opts) 0) (> (gzipopts-mtime opts) 4294967295)) (res/Err "gzip: mtime out of range"))
+      ((or (fx< (gzipopts-mtime opts) 0) (fx> (gzipopts-mtime opts) 4294967295)) (res/Err "gzip: mtime out of range"))
       (t (res/Ok (gz-wrap data (norm-level level) opts)))))
 
   ;; Compresses data to a single-member gzip stream (no optional fields, MTIME 0, OS 255) at level 0..9.
