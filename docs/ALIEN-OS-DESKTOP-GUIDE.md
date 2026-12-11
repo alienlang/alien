@@ -105,8 +105,8 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
 
 - **Verified Proof Modules (`bench/verify/os/`):** `OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, `OsUiProtoSmSafety`, `OsUiMediaSmExtracted`, `OsUiMediaSmSafety`, `OsUiCompositorExtracted`, `OsUiCompositorSafety`, `OsUiSessionSmExtracted`, `OsUiSessionSmSafety`, and `AlienOsDesktopEndToEnd`.
 - **Theorem Coverage (15 files):**
-  - **480** public theorems
-  - **638** total theorems (including private helper lemmas)
+  - **573** public theorems
+  - **750** total theorems (including private helper lemmas)
 - **Proven Properties:**
   - `U0..U16` display, input routing, focus confinement, and TCB strip non-overlap invariants plus 34 Appendix D witnesses.
   - `AOSD1` topology certificate soundness across all 10 domains.
@@ -115,7 +115,8 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
   - 48 media & indicator theorems covering indicator-before-capture, revocation-before-next-frame, scrub-before-reuse, single-shot trusted shutter burn, and lock/quarantine fences.
   - 44 compositor geometry theorems proving universal TCB strip immunity across placement, maximize, snap, and clip rects plus 100% hit-test/paint-order agreement.
   - 55 pure session state-machine theorems (`OsUiSessionSmSafety`) proving boot nonce format and non-constant validation (randomness is a host-side requirement), sticky `framed_ro`, monotonic host clock, honest 2-step presentation handoff, Root 6 overlay exposure delay, and SAK teardown.
-  - 11 composed end-to-end desktop security theorems (`AlienOsDesktopEndToEnd`) chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Compositor Strip Non-Interference -> SAK Teardown across all 6 Desktop safety modules.
+  - 93 pure V2 shell state-machine theorems (`OsUiV2SmSafety`, `V2-T1..V2-T6`, 27 parallel witness mutations) composing WM 2.0 snap/fence/ingress, capability clipboard mode-0 noninterference & Root 10 provenance merge, Store `AOSA1`/`AOSPKG2` Boot Roots 13/14/15 refinement, and live camera/mic V1 Root 15 sensor-power & bounded drain lifecycle.
+  - 11 composed end-to-end desktop security theorems (`AlienOsDesktopEndToEnd`) chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Compositor Strip Non-Interference -> SAK Teardown across the Desktop safety modules.
 
 ---
 

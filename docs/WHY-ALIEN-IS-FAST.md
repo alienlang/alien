@@ -329,8 +329,8 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Voice vs WebRTC 1.3: **7.05x** faster AEC (`11.05` vs `77.93 us/10ms`, `59.17` vs `29.51 dB` ERLE), **1.76x-1.93x** RNN-VAD (`F1=1.0`), and **1.53x-1.82x** full APM.
 - **Mobile Media:**
   - Pure-Alien 61-bit SWAR PNG unfiltering + 7 hand-assembled SIMD byte-lane media leaves across x86-64 AVX2 ([`xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), AArch64 NEON ([`xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), and Wasm32 `v128` ([`xa_be_wasm_media_leaf.aln`](../src/xa_be_wasm_media_leaf.aln)).
-  - Exploratory encode suite vs C libraries: **0.85x-1.67x** PNG encode vs `libpng 1.6.59` (leading 3 of 4 rows up to **1.67x**; trailing `ui_840x630` at `43.35` vs `36.90 ms`) and **0.95x-1.18x** `VP8L` preset-6 encode vs `libwebp 1.6.0` (leading 2 of 3 rows up to **1.18x**; trailing `photo_1920x1080` at `1,349.5` vs `1,282.6 ms`).
-  - Zero-import decode-only Wasm32 SDK: **486.0 KiB** gz9 (`1.25 MiB` raw), backed by **59 public / 131 total** Lean 4 proofs.
+  - Exploratory encode suite vs C libraries: **1.15x-1.99x** faster PNG encode vs `libpng 1.6.59` across all 4 rows (`37.44` vs `42.93 ms` on `ui_840x630` up to `163.7` vs `326.0 ms` on `gray_1920x1080`) and **1.09x-1.58x** faster `VP8L` preset-6 encode vs `libwebp 1.6.0` across all 3 rows (`60.15` vs `65.83 ms` up to `502.6` vs `795.3 ms`).
+  - Zero-import decode-only Wasm32 SDK: **486.0 KiB** gz9 (`1.25 MiB` raw), backed by **73 public / 152 total** Lean 4 proofs.
 
 ---
 

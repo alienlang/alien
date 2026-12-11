@@ -238,7 +238,7 @@
                           "Lower is better (KiB, -O1 --wasm-strip)"
                           (emit-size-rows p3-rows 540.0 89.0 44.0 nil)
                           (cat "local profile: " (fmt-num (f64/ (jnum (get profs "local") "wasm32_gzip9_bytes") 1024.0)) " KiB Wasm (vs sql.js 328.5 KiB)")
-                          "Zero external runtime deps · 27 Lean 4.36 proofs"
+                          "Zero external runtime deps · 33 Lean 4.36 proofs"
                           336))
          (out-dir (sh/path-join root "docs/assets/bench"))
          (_mk (if check-p nil (sh/mkdir-p out-dir)))
