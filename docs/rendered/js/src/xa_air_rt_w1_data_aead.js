@@ -1931,10 +1931,12 @@ function xaAirRtW1dAeadAesDispatch() {
             [sym("!="), [sym("and"), sym("fl"), 2n], 0n],
             [
               sym("let"),
-              [[sym("ctx"), sym("ptr"), [sym("alloca"), 24n]]],
+              [[sym("ctx"), sym("ptr"), [sym("alloca"), 40n]]],
               [sym("store"), sym("i64"), sym("ctx"), 0n, sym("kp")],
               [sym("store"), sym("i64"), sym("ctx"), 8n, sym("bp")],
               [sym("store"), sym("i64"), sym("ctx"), 16n, sym("op")],
+              [sym("store"), sym("i64"), sym("ctx"), 24n, 0n],
+              [sym("store"), sym("i64"), sym("ctx"), 32n, 0n],
               [
                 sym("let"),
                 [[sym("rc"), sym("i64"), [sym("call"), "rt_aead_aes128_ecb_hw", [sym("ptr->i64"), sym("ctx")]]]],

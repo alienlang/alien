@@ -137,6 +137,7 @@
 (def- xa-simd-ytern (acc ll dst a b imm) (xa-simd-ev acc ll 1 3 1 a 37 dst b imm))
 (def- xa-simd-yalignq (acc dst a b imm) (xa-simd-ev acc 1 1 3 1 a 3 dst b imm))
 (def- xa-simd-yext128 (acc dst src imm) (xa-simd-ev acc 1 1 3 1 0 57 src dst imm))
+(def- xa-simd-yext32x4 (acc dst src imm) (xa-simd-ev acc 1 1 3 0 0 57 src dst imm))
 (def- xa-simd-yins128 (acc dst a b imm) (xa-simd-ev acc 1 1 3 1 a 56 dst b imm))
 
 ;; Legacy SSE AES-NI / PCLMULQDQ / BMI1 / BMI2 helpers.
@@ -1289,6 +1290,104 @@
     (if first
       (xa-simd-zxor (xa-simd-zclmul-m (xa-simd-zclmul-m a4 14 cA 10 qkA 0) 12 cB 10 qkB 0) 14 14 12)
       (xa-simd-ztern (xa-simd-zclmul-m (xa-simd-zclmul-m a4 11 cA 10 qkA 0) 12 cB 10 qkB 0) 14 11 12 150))))
+
+;; Emit AES rounds `r..nr` in parallel across `n` quads (`zmm0 .. zmm(n-1)`) using `zmm(16 + r)`.
+(def- xa-simd-zrnd-n (acc n r nr)
+  (let* ((k (+ 16 r))
+         (m (if (= r 0) 1 2))
+         (o (cond ((= r 0) 239) ((= r nr) 221) (t 220)))
+         (a0 (xa-simd-z3 acc m 0 o 0 0 k -1))
+         (a1 (if (>= n 2) (xa-simd-z3 a0 m 0 o 1 1 k -1) a0))
+         (a2 (if (>= n 3) (xa-simd-z3 a1 m 0 o 2 2 k -1) a1)))
+    (if (= r nr) a2 (xa-simd-zrnd-n a2 n (+ r 1) nr))))
+
+;; Single-quad 3-vpclmulqdq Karatsuba ZMM GHASH accumulator for `reg` against Q(qidx) (qidx=1..3 -> Q1..Q3);
+;; `xin`: 0=none, 1=fold xmm10 into lane 0, 2=fold xmm10 into lane 1. `first`: init or XOR-add into zmm8/9/14.
+(def- xa-simd-zghash-q (acc reg qidx first nr xin)
+  (let* ((h (if (= nr 10) (+ 27 qidx) -1))
+         (qo (+ 960 (* 64 qidx)))
+         (qko (+ 448 (* 64 qidx)))
+         (a0 (xa-simd-z3 acc 2 0 0 reg reg 31 -1))
+         (a1 (cond
+               ((= xin 1) (xa-simd-zxor a0 reg reg 10))
+               ((= xin 2) (xa-simd-zxor (xa-simd-ev (xa-simd-zxor a0 11 11 11) 2 1 3 0 11 56 11 10 1) reg reg 11))
+               (t a0)))
+         (a2 (if first (xa-simd-zclmul-q a1 8 reg h qo 0)
+               (xa-simd-zxor (xa-simd-zclmul-q a1 11 reg h qo 0) 8 8 11)))
+         (a3 (if first (xa-simd-zclmul-q a2 9 reg h qo 17)
+               (xa-simd-zxor (xa-simd-zclmul-q a2 11 reg h qo 17) 9 9 11)))
+         (a4 (xa-simd-zxor (xa-simd-zpshufd a3 11 reg 78) reg reg 11)))
+    (if first (xa-simd-zclmul-m a4 14 reg 10 qko 0)
+      (xa-simd-zxor (xa-simd-zclmul-m a4 11 reg 10 qko 0) 14 14 11))))
+
+;; Finish Karatsuba `zmm14 ^= zmm8 ^ zmm9`, reduce 4 lanes with `[rsp + 1472]`, and fold into xmm10 (zeroing upper 384 bits).
+(def- xa-simd-zghash-fin (acc)
+  (let* ((a0 (xa-simd-ztern acc 14 8 9 150))
+         (a1 (xa-simd-zxor (xa-simd-zxor (xa-simd-zsrldq (xa-simd-zslldq a0 12 14 8) 14 14 8) 8 8 12) 9 9 14))
+         (a2 (xa-simd-zxor (xa-simd-zpshufd (xa-simd-evm a1 2 1 3 0 8 68 12 4 1472 64 0) 8 8 78) 8 8 12))
+         (a3 (xa-simd-ztern (xa-simd-zpshufd (xa-simd-evm a2 2 1 3 0 8 68 12 4 1472 64 0) 8 8 78) 9 8 12 150))
+         (a4 (xa-simd-vpxorq (xa-simd-ev a3 2 1 3 1 0 59 9 12 1) 1 9 9 12)))
+    (xa-simd-vpxorq (xa-simd-yext32x4 a4 12 9 1) 0 10 9 12)))
+
+;; Emit AES rounds `r..nr` on `zmm0..zmm2` stitched with forward GHASH instruction list `g` (`k` insns/round).
+(def- xa-simd-zrnd3-stitch (acc r nr g k)
+  (let* ((m (if (= r 0) 1 2))
+         (o (cond ((= r 0) 239) ((= r nr) 221) (t 220)))
+         (rk (+ 16 r))
+         (a0 (xa-simd-z3 (xa-simd-z3 (xa-simd-z3 acc m 0 o 0 0 rk -1) m 0 o 1 1 rk -1) m 0 o 2 2 rk -1))
+         (pr (xa-simd-push-n a0 g k)))
+    (if (= r nr)
+      (car (xa-simd-push-n (car pr) (cdr pr) 1000000))
+      (xa-simd-zrnd3-stitch (car pr) (+ r 1) nr (cdr pr) k))))
+
+;; Drain 176 B (11 blocks = 48+64+64 B, e.g. 1,200 B QUIC/TLS MTU) in one 3-quad VAES pass + single GHASH reduction.
+;; When `pre-g` is non-nil (stitched from `_zf2` seal flush), overlaps `pre-g` with the 3-quad VAES rounds!
+(def- xa-simd-ztail11-core (acc nr lp jp pre-g)
+  (let* ((a1 (xa-simd-z3 acc 2 0 0 0 13 31 -1))
+         (a2 (xa-simd-zaddd (xa-simd-zbcast (xa-simd-store-u32s a1 0 256 '(3 0 0 0)) 11 4 256) 13 13 11))
+         (a3 (xa-simd-zaddd (xa-simd-z3 (xa-simd-zaddd (xa-simd-z3 a2 2 0 0 1 13 31 -1) 13 13 15) 2 0 0 2 13 31 -1) 13 13 15))
+         (a4 (if (null pre-g)
+               (xa-simd-zrnd-n a3 3 0 nr)
+               (let ((gl (reverse pre-g)))
+                 (xa-simd-zrnd3-stitch a3 0 nr gl (/ (+ (len gl) nr) (+ nr 1))))))
+         (a5 (xa-simd-yst64 (xa-simd-vpxorq (xa-simd-yld64 a4 4 6 0) 1 12 0 4) 2 0 12))
+         (a6 (xa-simd-xst64 (xa-simd-vpxorq (xa-simd-xld64 (xa-simd-ev a5 2 1 3 0 0 57 0 11 2) 5 6 32) 0 14 11 5) 2 32 14))
+         (a7 (xa-simd-zst (xa-simd-zxor (xa-simd-zld a6 6 6 48) 1 1 6) 2 48 1))
+         (a8 (xa-asm (xa-simd-zst (xa-simd-zxor (xa-simd-zld a7 7 6 112) 2 2 7) 2 112 2)
+               (cmp-ri 9 0) (jcc "ne" (cat lp "_zt11h"))))
+         (a9 (xa-asm (xa-simd-vmovq64 (xa-simd-vmovq64 (xa-simd-vmovq64 (xa-simd-vmovq64 a8 1 4 12) 0 5 14) 2 6 1) 2 7 2)
+               (label (cat lp "_zt11h"))))
+         (a10 (xa-simd-ev (xa-simd-ev (xa-simd-yext32x4 (xa-simd-ev (xa-simd-zxor a9 12 12 12) 2 1 3 0 12 56 12 4 1) 11 4 1)
+                            2 1 3 0 12 56 12 11 2)
+                2 1 3 0 12 56 5 5 3))
+         (a11 (xa-simd-zghash-fin
+                (xa-simd-zghash-q (xa-simd-zghash-q (xa-simd-zghash-q a10 5 1 t nr 2) 6 2 nil nr 0) 7 3 nil nr 0))))
+    (xa-asm a11 (add-ri 6 176) (add-ri 2 176) (sub-ri 1 176) (jmp (cat jp "_zt4")))))
+
+;; Exported stitched 11-block tail for `_zf2` seal flush (overlaps pending Q0..Q3 GHASH with the 176 B VAES rounds).
+(def xa-aead-gcm-ztail11-stitched (acc nr p pre-g)
+  (xa-simd-ztail11-core acc nr (cat p "_sf") p pre-g))
+
+;; Drain 176 B (11 blocks) when `rcx >= 176`, else branch to `_zt8`.
+(def- xa-simd-ztail11 (acc nr p)
+  (xa-simd-ztail11-core (xa-asm acc (cmp-ri 1 176) (jcc "b" (cat p "_zt8"))) nr p p nil))
+
+;; Drain 64..255 B remainders inside AVX-512 GCM (`176 B` 11-block, `128 B` 8-block, `64 B` 4-block) before `zexit`.
+(def xa-aead-gcm-ztail (acc nr p)
+  (let* ((a0 (xa-asm (xa-simd-ztail11 acc nr p) (label (cat p "_zt8")) (cmp-ri 1 128) (jcc "b" (cat p "_zt4"))))
+         (a1 (xa-simd-zaddd (xa-simd-z3 (xa-simd-zaddd (xa-simd-z3 a0 2 0 0 0 13 31 -1) 13 13 15) 2 0 0 1 13 31 -1) 13 13 15))
+         (a2 (xa-simd-zrnd-n a1 2 0 nr))
+         (a3 (xa-simd-zst (xa-simd-zxor (xa-simd-zld a2 6 6 0) 0 0 6) 2 0 0))
+         (a4 (xa-asm (xa-simd-zst (xa-simd-zxor (xa-simd-zld a3 7 6 64) 1 1 7) 2 64 1) (cmp-ri 9 0) (jcc "ne" (cat p "_zt8h"))))
+         (a5 (xa-asm (xa-simd-vmovq64 (xa-simd-vmovq64 a4 2 6 0) 2 7 1) (label (cat p "_zt8h"))))
+         (a6 (xa-asm (xa-simd-zghash-fin (xa-simd-zghash-q (xa-simd-zghash-q a5 6 2 t nr 1) 7 3 nil nr 0))
+               (add-ri 6 128) (add-ri 2 128) (sub-ri 1 128)
+               (label (cat p "_zt4")) (cmp-ri 1 64) (jcc "b" (cat p "_zt_done"))))
+         (a7 (xa-simd-zrnd-n (xa-simd-zaddd (xa-simd-z3 a6 2 0 0 0 13 31 -1) 13 13 15) 1 0 nr))
+         (a8 (xa-asm (xa-simd-zst (xa-simd-zxor (xa-simd-zld a7 4 6 0) 0 0 4) 2 0 0) (cmp-ri 9 0) (jcc "ne" (cat p "_zt4h"))))
+         (a9 (xa-asm (xa-simd-vmovq64 a8 2 4 0) (label (cat p "_zt4h")))))
+    (xa-asm (xa-simd-zghash-fin (xa-simd-zghash-q a9 4 3 t nr 1))
+      (add-ri 6 64) (add-ri 2 64) (sub-ri 1 64) (label (cat p "_zt_done")))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 5. 25-XMM-lane AVX-512VL Keccak-f[1600] (rt_keccak1x_avx512, rt_keccak1x_absorb_avx512)
