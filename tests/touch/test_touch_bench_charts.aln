@@ -51,13 +51,13 @@
         (check-svg-list (cdr paths))
         nil))))
 
-;; Shared JSON-scoped validator checking formal_verification_lean4.theorems_verified == 450.
-(def- report-theorems-450? ((txt str)) -> bool
+;; Shared JSON-scoped validator checking formal_verification_lean4.theorems_verified == 475.
+(def- report-theorems-475? ((txt str)) -> bool
   (let ((pr (j/parse txt)))
     (if (not (car pr)) nil
       (let* ((root (cdr pr))
              (fv (get root "formal_verification_lean4")))
-        (= (j/get-int fv "theorems_verified" -1) 450)))))
+        (= (j/get-int fv "theorems_verified" -1) 475)))))
 
 (def main () -> i64 (!fs-ro !io !exec)
   (let* ((svgs (list "docs/assets/bench/touch-1-light.svg" "docs/assets/bench/touch-1-dark.svg"
@@ -67,14 +67,14 @@
          (ok-svgs (check-svg-list svgs))
          (rep (read-file "bench/touch/head_to_head_report.json"))
          (ok-no-stale (< (find-from rep "\"verified_theorems\"" 0) 0))
-         (ok-th (report-theorems-450? rep))
+         (ok-th (report-theorems-475? rep))
          ;; Regression: shared predicate must reject sibling-field false positive.
-         (ok-fp (not (report-theorems-450?
-                       "{\"formal_verification_lean4\":{\"theorems_verified\":425},\"other\":{\"theorems_verified\":450}}")))
+         (ok-fp (not (report-theorems-475?
+                       "{\"formal_verification_lean4\":{\"theorems_verified\":450},\"other\":{\"theorems_verified\":475}}")))
          (chk-r (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" "lib"
                                    "bench/touch/gen_bench_charts.aln" "--check") "")))
     (if (and ok-svgs ok-no-stale ok-th ok-fp (= (at chk-r 0) 0))
-      (progn (print "[PASS] test_touch_bench_charts: 8/8 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=450)") 0)
+      (progn (print "[PASS] test_touch_bench_charts: 8/8 iPhone 13 >=12.0px SVGs verified, 0 drift, JSON-parsed schema (th=475)") 0)
       (progn (print-err (cat "[FAIL] test_touch_bench_charts: svgs=" (str ok-svgs)
-                             " no_stale=" (str ok-no-stale) " th450=" (str ok-th) " fp=" (str ok-fp)
+                             " no_stale=" (str ok-no-stale) " th475=" (str ok-th) " fp=" (str ok-fp)
                              " check_rc=" (str (at chk-r 0)))) 1))))
