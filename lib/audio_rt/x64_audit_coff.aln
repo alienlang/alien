@@ -65,10 +65,11 @@
                 (cons (cat "x64_audit_coff: expected exactly 4 sections, got " (str (len secs))) errs))))
       (audit-coff-secs-loop secs want-ro-al e0)))
 
-  ;; Per-section check loop.
+  ;; Per-section check loop (enforcing fixed 1=.text, 2=.rdata, 3=.pdata, 4=.xdata order).
   (def- audit-coff-secs-loop ((secs (list cd/CoffDecSec)) (want-ro-al i64) (errs (list str))) -> (list str)
     (if (null secs) (reverse errs)
       (let* ((s (car secs))
+             (idx (cd/coffdecsec-idx s))
              (nm (cd/coffdecsec-name s))
              (ch (cd/coffdecsec-chars s))
              (al (cd/coffdecsec-align s))
@@ -79,16 +80,25 @@
                   ((and is-w is-x) (cat "x64_audit_coff: writable+executable COFF section: " nm))
                   (is-w (cat "x64_audit_coff: forbidden writable COFF section: " nm))
                   ((equal nm ".text")
-                   (if (and is-r is-x (fx>= al 16) (fx> (cd/coffdecsec-raw-sz s) 0)) ""
-                     "x64_audit_coff: invalid .text attributes or alignment"))
+                   (if (and (fx= idx 1) is-r is-x (fx>= al 16) (fx> (cd/coffdecsec-raw-sz s) 0)) ""
+                     "x64_audit_coff: invalid .text index, attributes, or alignment"))
                   ((equal nm ".rdata")
-                   (if (and is-r (not is-x) (fx>= al want-ro-al) (fx>= al 16)) ""
-                     (cat "x64_audit_coff: .rdata flags or alignment invalid: " (str al))))
-                  ((or (equal nm ".pdata") (equal nm ".xdata"))
-                   (if (and is-r (not is-x) (fx>= al 4) (fx> (cd/coffdecsec-raw-sz s) 0)) ""
-                     (cat "x64_audit_coff: invalid " nm " attributes or empty")))
+                   (if (and (fx= idx 2) is-r (not is-x) (fx>= al want-ro-al) (fx>= al 16)) ""
+                     (cat "x64_audit_coff: .rdata index, flags, or alignment invalid: " (str al))))
+                  ((equal nm ".pdata")
+                   (if (and (fx= idx 3) is-r (not is-x) (fx>= al 4) (fx> (cd/coffdecsec-raw-sz s) 0)) ""
+                     "x64_audit_coff: invalid .pdata index, attributes, or empty"))
+                  ((equal nm ".xdata")
+                   (if (and (fx= idx 4) is-r (not is-x) (fx>= al 4) (fx> (cd/coffdecsec-raw-sz s) 0)) ""
+                     "x64_audit_coff: invalid .xdata index, attributes, or empty"))
                   (t (cat "x64_audit_coff: forbidden COFF section: " nm)))))
         (audit-coff-secs-loop (cdr secs) want-ro-al (add-err errs e)))))
+
+  ;; Expected 1-based section index for a canonical section symbol name (0 otherwise).
+  (def- canon-sec-sym-idx ((nm str)) -> i64
+    (cond
+      ((equal nm ".text") 1) ((equal nm ".rdata") 2)
+      ((equal nm ".pdata") 3) ((equal nm ".xdata") 4) (t 0)))
 
   ;; Audit COFF symbols: zero `UND`, exact 18 `EXTERNAL` function symbols in `.text`, `STATIC` `.rdata`/section syms.
   (def- audit-coff-syms ((syms (list cd/CoffDecSym)) (glbs (list str)) (errs (list str)))
@@ -97,6 +107,7 @@
       (let* ((s (car syms))
              (nm (cd/coffdecsym-name s))
              (sn (cd/coffdecsym-sec-num s))
+             (sv (cd/coffdecsym-val s))
              (scl (cd/coffdecsym-sclass s))
              (sty (cd/coffdecsym-sym-type s)))
         (cond
@@ -109,11 +120,16 @@
                       (t ""))))
              (audit-coff-syms (cdr syms) (cons nm glbs) (add-err errs e))))
           ((fx= scl 3)
-           (let ((is-sec-sym (or (equal nm ".text") (equal nm ".rdata") (equal nm ".pdata") (equal nm ".xdata"))))
-             (if (or is-sec-sym (fx= sn 2))
-               (audit-coff-syms (cdr syms) glbs errs)
-               (audit-coff-syms (cdr syms) glbs
-                                (cons (cat "x64_audit_coff: static symbol in unexpected section: " nm) errs)))))
+           (let ((want-sn (canon-sec-sym-idx nm)))
+             (cond
+               ((fx> want-sn 0)
+                (if (and (fx= sn want-sn) (fx= sv 0))
+                  (audit-coff-syms (cdr syms) glbs errs)
+                  (audit-coff-syms (cdr syms) glbs
+                                   (cons (cat "x64_audit_coff: section symbol wrong section or non-zero value: " nm) errs))))
+               ((fx= sn 2) (audit-coff-syms (cdr syms) glbs errs))
+               (t (audit-coff-syms (cdr syms) glbs
+                                   (cons (cat "x64_audit_coff: static symbol in unexpected section: " nm) errs))))))
           (t (audit-coff-syms (cdr syms) glbs
                               (cons (cat "x64_audit_coff: unsupported storage class for " nm) errs)))))))
 
@@ -311,6 +327,8 @@
                    (cat "x64_audit_coff: .text reloc must target .rdata, got " snm))
                   ((null ro-sy) (cat "x64_audit_coff: .text reloc targets uncertified symbol " snm))
                   ((null ins) (cat "x64_audit_coff: .text reloc not on RIP disp32 at " (str va)))
+                  ((dec/decinsn-mem-write ins)
+                   (cat "x64_audit_coff: forbidden RIP-relative write to .rdata symbol " snm " at " (str va)))
                   ((not (fx= disp 0))
                    (cat "x64_audit_coff: non-zero COFF in-section disp=" (str disp) " at " (str va)
                         " (double-bias / ELF -4/-5 forbidden)"))
@@ -1199,22 +1217,28 @@
           (fx= op (dec/OP-SHIFT)) (fx= op (dec/OP-IMUL)) (fx= op (dec/OP-MUL))
           (fx= op (dec/OP-NEG)) (fx= op (dec/OP-BSR)) (fx= op (dec/OP-IDIV)) (fx= op (dec/OP-DIV)))))
 
-  ;; Verify parity-tested FP branch (`jp`/`jnp`) reaches `OP-VUCOMI` with zero intervening EFLAGS clobbers.
-  (def- check-vucomi-eflags ((insns (list dec/DecInsn)) (i i64)) -> bool
+  ;; Verify parity-tested FP branch (`jp`/`jnp`) is dominated by `OP-VUCOMI` within the same basic block
+  ;; (zero intervening EFLAGS clobbers, zero incoming branch targets, zero `jmp`/`ret` barriers).
+  (def- check-vucomi-eflags ((insns (list dec/DecInsn)) (tgts (list i64)) (i i64)) -> bool
     (cond
       ((fx< i 0) nil)
+      ((not (null (member (dec/decinsn-off (nth (fx+ i 1) insns)) tgts))) nil)
+      ((let ((op (dec/decinsn-op (nth i insns)))) (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET)))) nil)
       ((fx= (dec/decinsn-op (nth i insns)) (dec/OP-VUCOMI)) t)
       ((clobbers-eflags-p (nth i insns)) nil)
-      (t (check-vucomi-eflags insns (fx- i 1)))))
+      (t (check-vucomi-eflags insns tgts (fx- i 1)))))
 
-  ;; Verify unsigned/FP comparison branch (`ja`/`jb`/`jae`/`jbe`) reaches `OP-VUCOMI` or `OP-CMP` with zero clobbers.
-  (def- check-cmp-or-vucomi-eflags ((insns (list dec/DecInsn)) (i i64)) -> bool
+  ;; Verify unsigned/FP comparison branch (`ja`/`jb`/`jae`/`jbe`) is dominated by `OP-VUCOMI` or `OP-CMP`
+  ;; within the same basic block (zero intervening EFLAGS clobbers, branch targets, or `jmp`/`ret` barriers).
+  (def- check-cmp-or-vucomi-eflags ((insns (list dec/DecInsn)) (tgts (list i64)) (i i64)) -> bool
     (cond
       ((fx< i 0) nil)
+      ((not (null (member (dec/decinsn-off (nth (fx+ i 1) insns)) tgts))) nil)
+      ((let ((op (dec/decinsn-op (nth i insns)))) (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET)))) nil)
       ((or (fx= (dec/decinsn-op (nth i insns)) (dec/OP-VUCOMI))
            (fx= (dec/decinsn-op (nth i insns)) (dec/OP-CMP))) t)
       ((clobbers-eflags-p (nth i insns)) nil)
-      (t (check-cmp-or-vucomi-eflags insns (fx- i 1)))))
+      (t (check-cmp-or-vucomi-eflags insns tgts (fx- i 1)))))
 
   ;; Count `SFor` / `SLoopExit` loops inside statement list `ss`.
   (def- count-ir-loops ((ss (list ir/Stmt)) (acc i64)) -> i64
@@ -1281,14 +1305,18 @@
                             (if (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC)))
                               (cons (dec/decinsn-target (car insns)) acc) acc)))))
 
+  ;; Count how many branch targets in `tgts` equal `off`.
+  (def- count-target-hits ((tgts (list i64)) (off i64) (acc i64)) -> i64
+    (if (null tgts) acc
+      (count-target-hits (cdr tgts) off (if (fx= (car tgts) off) (fx+ acc 1) acc))))
+
   ;; Verify 32-bit unsigned `OP-DIV` at `idx` is preceded by `xor edx, edx` and dominated by `test r, r; je <fwd>`.
-  (def- audit-div-guard ((nm str) (insns (list dec/DecInsn)) (idx i64) (r-div i64)) -> str
+  (def- audit-div-guard ((nm str) (insns (list dec/DecInsn)) (tgts (list i64)) (idx i64) (r-div i64)) -> str
     (if (fx< idx 3)
       (cat "x64_audit_coff: unguarded div in " nm)
       (let* ((i-div (nth idx insns))
              (div-end (fx+ (dec/decinsn-off i-div) (dec/decinsn-len i-div)))
              (i-jz (nth (fx- idx 1) insns)) (i-tst (nth (fx- idx 2) insns)) (i-xor (nth (fx- idx 3) insns))
-             (tgts (collect-br-targets insns nil))
              (ok (and (null (member (dec/decinsn-off i-div) tgts))
                       (null (member (dec/decinsn-off i-jz) tgts))
                       (null (member (dec/decinsn-off i-tst) tgts))
@@ -1304,8 +1332,8 @@
                       (fx>= (dec/decinsn-target i-jz) div-end))))
         (if ok "" (cat "x64_audit_coff: div missing dominating xor edx,edx + forward zero guard in " nm)))))
 
-  ;; Verify `OP-IDIV` at `idx` is preceded by `cdq` and dominated by forward zero and `INT32_MIN/-1` guards.
-  (def- audit-idiv-guard ((nm str) (insns (list dec/DecInsn)) (idx i64) (r-div i64)) -> str
+  ;; Verify 32-bit signed `OP-IDIV` at `idx` is dominated by forward zero & `INT32_MIN/-1` guards + `cdq`.
+  (def- audit-idiv-guard ((nm str) (insns (list dec/DecInsn)) (tgts (list i64)) (idx i64) (r-div i64)) -> str
     (if (fx< idx 7)
       (cat "x64_audit_coff: unguarded idiv in " nm)
       (let* ((i-div (nth idx insns))
@@ -1313,22 +1341,34 @@
              (i-cdq (nth (fx- idx 1) insns)) (i-jmin (nth (fx- idx 2) insns))
              (i-cmin (nth (fx- idx 3) insns)) (i-jne (nth (fx- idx 4) insns))
              (i-cm1 (nth (fx- idx 5) insns)) (i-jz (nth (fx- idx 6) insns)) (i-tst (nth (fx- idx 7) insns))
-             (ok (and (fx= (dec/decinsn-op i-cdq) (dec/OP-CDQ))
-                      (fx= (dec/decinsn-op i-tst) (dec/OP-TEST)) (fx= (dec/decinsn-dst i-tst) r-div) (fx= (dec/decinsn-src1 i-tst) r-div)
+             (ok (and (null (member (dec/decinsn-off i-div) tgts))
+                      (null (member (dec/decinsn-off i-jmin) tgts))
+                      (null (member (dec/decinsn-off i-cmin) tgts))
+                      (null (member (dec/decinsn-off i-jne) tgts))
+                      (null (member (dec/decinsn-off i-cm1) tgts))
+                      (null (member (dec/decinsn-off i-jz) tgts))
+                      (fx= (count-target-hits tgts (dec/decinsn-off i-cdq) 0) 1)
+                      (not (dec/decinsn-has-mem i-div)) (fx= (dec/decinsn-width i-div) 4)
+                      (fx>= r-div 0) (not (fx= r-div 0)) (not (fx= r-div 2))
+                      (fx= (dec/decinsn-op i-cdq) (dec/OP-CDQ))
+                      (fx= (dec/decinsn-op i-tst) (dec/OP-TEST)) (not (dec/decinsn-has-mem i-tst))
+                      (fx= (dec/decinsn-width i-tst) 4)
+                      (fx= (dec/decinsn-dst i-tst) r-div) (fx= (dec/decinsn-src1 i-tst) r-div)
                       (fx= (dec/decinsn-op i-jz) (dec/OP-JCC)) (fx= (dec/decinsn-cc i-jz) (enc/CC-E))
                       (fx>= (dec/decinsn-target i-jz) div-end)
-                      (fx= (dec/decinsn-op i-cm1) (dec/OP-CMP)) (fx= (dec/decinsn-dst i-cm1) r-div) (fx= (dec/decinsn-imm i-cm1) -1)
+                      (fx= (dec/decinsn-op i-cm1) (dec/OP-CMP)) (not (dec/decinsn-has-mem i-cm1))
+                      (fx= (dec/decinsn-dst i-cm1) r-div) (fx= (dec/decinsn-imm i-cm1) -1)
                       (fx= (dec/decinsn-op i-jne) (dec/OP-JCC)) (fx= (dec/decinsn-cc i-jne) (enc/CC-NE))
                       (fx= (dec/decinsn-target i-jne) (dec/decinsn-off i-cdq))
-                      (fx= (dec/decinsn-op i-cmin) (dec/OP-CMP)) (fx= (dec/decinsn-dst i-cmin) 0)
-                      (fx= (dec/decinsn-imm i-cmin) -2147483648)
+                      (fx= (dec/decinsn-op i-cmin) (dec/OP-CMP)) (not (dec/decinsn-has-mem i-cmin))
+                      (fx= (dec/decinsn-dst i-cmin) 0) (fx= (dec/decinsn-imm i-cmin) -2147483648)
                       (fx= (dec/decinsn-op i-jmin) (dec/OP-JCC)) (fx= (dec/decinsn-cc i-jmin) (enc/CC-E))
                       (fx>= (dec/decinsn-target i-jmin) div-end))))
         (if ok "" (cat "x64_audit_coff: idiv missing dominating forward zero/INT32_MIN guards in " nm)))))
 
   ;; Audit CFG targets (forbidding jumps into prologue/MXCSR setup), IR back-edge count bound, EFLAGS provenance on `vucomis*`, and `#DE` guards.
-  (def- audit-cfg ((nm str) (insns (list dec/DecInsn)) (off-idx (map i64 i64)) (idx i64) (n i64)
-                   (pro-end i64) (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
+  (def- audit-cfg ((nm str) (insns (list dec/DecInsn)) (off-idx (map i64 i64)) (tgts (list i64))
+                   (idx i64) (n i64) (pro-end i64) (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
     (if (fx>= idx n)
       (if (and (fx>= max-be 0) (fx> be-cnt max-be))
         (cons (cat "x64_audit_coff: back-edge count " (str be-cnt) " exceeds IR loop bound " (str max-be) " in " nm) errs)
@@ -1342,25 +1382,27 @@
              (is-fp-ord (and (fx= op (dec/OP-JCC))
                              (or (fx= cc (enc/CC-A)) (fx= cc (enc/CC-B))
                                  (fx= cc (enc/CC-AE)) (fx= cc (enc/CC-BE)))))
-             (e (cond
-                  (is-br
-                   (cond
-                     ((null tidx) (cat "x64_audit_coff: branch target off-boundary in " nm))
-                     ((fx< tidx pro-end) (cat "x64_audit_coff: branch target enters Win64 prologue/MXCSR setup in " nm))
-                     (is-be
-                      (if (loop-has-progress-p insns tidx idx nil nil nil (dec/decinsn-off ins)) ""
-                        (cat "x64_audit_coff: non-advancing loop back-edge in " nm)))
-                     (is-fp-par
-                      (if (check-vucomi-eflags insns (fx- idx 1)) ""
-                        (cat "x64_audit_coff: vucomis* parity branch EFLAGS clobbered in " nm)))
-                     (is-fp-ord
-                      (if (check-cmp-or-vucomi-eflags insns (fx- idx 1)) ""
-                        (cat "x64_audit_coff: comparison branch EFLAGS clobbered in " nm)))
-                     (t "")))
-                  ((fx= op (dec/OP-IDIV)) (audit-idiv-guard nm insns idx (dec/decinsn-src1 ins)))
-                  ((fx= op (dec/OP-DIV)) (audit-div-guard nm insns idx (dec/decinsn-src1 ins)))
-                  (t ""))))
-        (audit-cfg nm insns off-idx (fx+ idx 1) n pro-end max-be (if is-be (fx+ be-cnt 1) be-cnt) (add-err errs e)))))
+             (e1 (cond
+                   ((and is-br (null tidx)) (cat "x64_audit_coff: branch target off-boundary in " nm))
+                   ((and is-br (fx< tidx pro-end))
+                    (cat "x64_audit_coff: branch target enters Win64 prologue/MXCSR setup in " nm))
+                   (is-be
+                    (if (loop-has-progress-p insns tidx idx nil nil nil (dec/decinsn-off ins)) ""
+                      (cat "x64_audit_coff: non-advancing loop back-edge in " nm)))
+                   ((fx= op (dec/OP-IDIV)) (audit-idiv-guard nm insns tgts idx (dec/decinsn-src1 ins)))
+                   ((fx= op (dec/OP-DIV)) (audit-div-guard nm insns tgts idx (dec/decinsn-src1 ins)))
+                   (t "")))
+             (e2 (cond
+                   ((or (not is-br) (null tidx)) "")
+                   (is-fp-par
+                    (if (check-vucomi-eflags insns tgts (fx- idx 1)) ""
+                      (cat "x64_audit_coff: vucomis* parity branch EFLAGS clobbered in " nm)))
+                   (is-fp-ord
+                    (if (check-cmp-or-vucomi-eflags insns tgts (fx- idx 1)) ""
+                      (cat "x64_audit_coff: comparison branch EFLAGS clobbered in " nm)))
+                   (t ""))))
+        (audit-cfg nm insns off-idx tgts (fx+ idx 1) n pro-end max-be (if is-be (fx+ be-cnt 1) be-cnt)
+                   (add-err (add-err errs e1) e2)))))
 
   ;; Audit all 9 non-getter Win64 functions (prologue, `.pdata`/`.xdata` equivalence, stack, MXCSR/exits, roles, CFG).
   (def- audit-win64-bodies ((p sc/Program) (pfx str) (sfxs (list str)) (smap (map str (pair i64 i64)))
@@ -1391,7 +1433,7 @@
                   (audit-win64-nonfp-exits nm insns 0 (len insns) fb ret-idxs nil))))
              (max-be (if is-proc (proc-max-back-edges p (equal sfx "_process_interleaved")) -1))
              (pro-end (if is-fp 25 9))
-             (e-cfg (audit-cfg nm insns (build-off-idx insns 0 (map)) 0 (len insns) pro-end max-be 0 nil))
+             (e-cfg (audit-cfg nm insns (build-off-idx insns 0 (map)) (collect-br-targets insns nil) 0 (len insns) pro-end max-be 0 nil))
              (slab-sz (lay/layout-slab-bytes (sc/program-layout p)))
              (e-role (cond
                        ((equal sfx "_param_set")
