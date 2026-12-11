@@ -226313,7 +226313,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
             (let* ((dlo (if dfwd d0 d1))
                    (dq (if (fx= (mod dlo 8) 0) (/ dlo 8) 999))
                    (dq-ok (and (fx>= dq -64) (fx<= dq 63)
-                               (or (not (fx= (nth 3 m1) 28)) (fx>= dlo 232)))))
+                               (or (not (fx= (nth 3 m1) 28)) (fx>= dlo 232))
+                               (not (and (fx= (nth 3 m1) 29) (fx>= dlo -16) (fx<= dlo 8))))))
               (cond
                 ((not dq-ok) nil)
                 ((or sfwd srev)
@@ -227432,7 +227433,9 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (let ((cc (if (eq bop 'cbz) (xa-be-a64-invert-cc (nth 2 ins)) (nth 2 ins))))
            (cons (list 'bcond cc tgt) (xa-rev-prepend mids-fwd (cdr rev-tail)))))
         ((and (eq op 'and-bm) (equal (nth 1 ins) r) (equal (nth 4 ins) 0) (fx< (nth 2 ins) 31)
-              (xa-be-a64-post-mids-no-write-p mids-fwd (xa-be-a64-peep-gbit (nth 2 ins))))
+              (or (null mids-fwd)
+                  (and (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 28)
+                       (xa-be-a64-post-mids-no-write-p mids-fwd (xa-be-a64-peep-gbit (nth 2 ins))))))
          (let ((bit (fxand (fx- 64 (nth 3 ins)) 63)))
            (cons (list (if (eq bop 'cbz) 'tbz 'tbnz) (nth 2 ins) bit tgt)
                  (xa-rev-prepend mids-fwd (cdr rev-tail)))))
@@ -227468,12 +227471,13 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
   (let* ((op (car ins))
          (ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
          (d (cond ((eq op 'movk) (xa-be-a64-peep-gbit (nth 1 ins)))
+                  ((or (eq op 'bl) (eq op 'blr)) (fxor (fxshr ud 29) 262144))
                   ((fx= ud 536870911) 536870911)
                   (t (fxshr ud 29))))
          (b1a (fxand b1m (fxxor 536870911 d))))
     (cond
       ((and (eq op 'cset) (fx< (nth 1 ins) 29)) (fxor b1a (xa-be-a64-peep-gbit (nth 1 ins))))
-      ((and (eq op 'movz) (fx< (nth 1 ins) 29) (fx= (nth 3 ins) 0) (fx<= (nth 2 ins) 1))
+      ((and (eq op 'movz) (fx< (nth 1 ins) 29) (fx= (nth 3 ins) 0) (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 1))
        (fxor b1a (xa-be-a64-peep-gbit (nth 1 ins))))
       ((and (eq op 'and-bm) (fx< (nth 1 ins) 29) (fx= (nth 3 ins) 0) (fx= (nth 4 ins) 0))
        (fxor b1a (xa-be-a64-peep-gbit (nth 1 ins))))
@@ -229866,9 +229870,13 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (fxshl (fxor (xa-be-a64-peep-gbit (cadr ins))
                   (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
            29)))
-      ((stp-off stp-pre)
+      (stp-off
        (fxor (xa-be-a64-peep-gbit (cadr ins))
          (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
+      (stp-pre
+       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
+               (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+         (fxshl (xa-be-a64-peep-gbit (nth 3 ins)) 29)))
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr)
        (xa-be-a64-peep-gbit (nth 3 ins)))
       (bl
@@ -263351,6 +263359,26 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (msr-neg (xa-be-a64-peep-post
                     '((lbl "f16") (cmp-r 2 3) (cset 9 "cc") (msr-sysreg 2 0) (cbnz 9 10) (bl "rt_prim_oob") (brk 0)
                       (lbl 10) (mov-rr 0 2) (ret))))
+         (x30-sink-neg (xa-be-a64-peep-post
+                         '((lbl "f17") (and-bm 9 30 0 0) (mov-rr 30 0) (cbnz 9 10) (movz 0 1 0) (ret)
+                           (lbl 10) (movz 0 2 0) (ret))))
+         (x29-sink-neg (xa-be-a64-peep-post
+                         '((lbl "f18") (and-bm 9 29 0 0) (ldp-post 29 30 31 2) (cbnz 9 10) (movz 0 1 0) (ret)
+                           (lbl 10) (movz 0 2 0) (ret))))
+         (stppre-b1-neg (xa-be-a64-peep-post
+                          '((lbl "f19") (movz 1 1 0) (stp-pre 5 6 1 -16) (cmp-i 2 3) (cset 9 "eq") (orr-r 0 1 9) (ret))))
+         (stppre-and-neg (xa-be-a64-peep-post
+                           '((lbl "f20") (and-bm 9 1 0 0) (stp-pre 5 6 1 -16) (cbnz 9 10) (movz 0 1 0) (ret)
+                             (lbl 10) (movz 0 2 0) (ret))))
+         (stppre-idx-neg (xa-be-a64-peep-post
+                           '((lbl "f21") (add-i 16 20 11) (ldr-rd 0 16 1 0) (stp-pre 5 6 1 -16)
+                             (add-i 16 21 11) (ldr-rd 1 16 1 0) (fadd-d 0 0 1) (movz 16 0 0) (ret))))
+         (c16-hdr-neg (xa-be-a64-peep-pair-ldst
+                        '((lbl "f22") (ldur-x 16 29 -40) (stur-x 16 29 -16) (ldur-x 16 29 -32) (stur-x 16 29 -8)
+                          (movz 16 0 0) (movz 17 0 0) (ret))
+                        nil))
+         (x18-bl-neg (xa-be-a64-peep-post
+                       '((lbl "f23") (movz 18 1 0) (bl "foo") (cmp-i 2 3) (cset 9 "eq") (orr-r 0 18 9) (ret))))
          (ok
            (and
              (xa-be-a64-ir-has-exact-op-p cset-orr '(csinc 23 23 31 "vc"))
@@ -263378,7 +263406,14 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
              (equal cs-id '((lbl "f13") (mov-rr 0 2) (ret)))
              (not (xa-be-a64-ir-has-op-p movk-neg 'csel))
              (not (xa-be-a64-ir-has-op-p unk-neg 'csel))
-             (xa-be-a64-ir-has-op-p msr-neg 'cset))))
+             (xa-be-a64-ir-has-op-p msr-neg 'cset)
+             (not (xa-be-a64-ir-has-op-p x30-sink-neg 'tbnz))
+             (not (xa-be-a64-ir-has-op-p x29-sink-neg 'tbnz))
+             (not (xa-be-a64-ir-has-op-p stppre-b1-neg 'csinc))
+             (not (xa-be-a64-ir-has-op-p stppre-and-neg 'tbnz))
+             (not (xa-be-a64-ir-has-exact-op-p stppre-idx-neg '(add-i 16 1 11)))
+             (not (xa-be-a64-ir-has-op-p c16-hdr-neg 'stp-off))
+             (not (xa-be-a64-ir-has-op-p x18-bl-neg 'csinc)))))
     (if ok
       t
       (error (cat "a64 scalar-dens selftest failed: "
