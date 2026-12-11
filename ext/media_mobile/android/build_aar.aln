@@ -1,6 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; ext/media_mobile/android/build_aar.aln -- Builds Android 15 16 KiB-aligned libalien_media_jni.so
 ;;; and stages AAR layout (jni/arm64-v8a/libalien_media_jni.so + Kotlin wrapper instructions).
+;;; Profiles:
+;;;   default (no arg): AMM_PROFILE=0 decode-only (lib/media_ffi_decode_native.aln)
+;;;   full ("full" arg): AMM_PROFILE=1 full profile (lib/media_ffi_full_native.aln; includes
+;;;                      nativeEncode, nativeProbe, nativeDecodeRegion, nativeDecodeThumbnail,
+;;;                      and nativeExtractMeta).
 ;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
 ;;; Full AAR packaging on an Android SDK host:
 ;;;   1. kotlinc ext/media_mobile/android/kotlin/AlienMedia.kt -d classes.jar
