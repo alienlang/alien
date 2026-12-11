@@ -4949,7 +4949,7 @@ fun xaBeA64PeepAligned8LblP(lbl: Any?): Any? {
                                         return (lbl == "rt_msg_slab_head" || lbl == "rt_msg_slab_lock")
                                     }
                                     17L -> {
-                                        return lbl == "rt_main_stk_limit"
+                                        return (lbl == "rt_main_stk_limit" || lbl == "rt_media_hw_flags")
                                     }
                                     19L -> {
                                         return lbl == "rt_multicore_active"

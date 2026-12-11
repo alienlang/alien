@@ -3645,6 +3645,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{120}
     ),
     xrt_cmd_job(
+      "p6-wasm-exact-liveness-size",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/p6_wasm_exact_liveness_size_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{120}
+    ),
+    xrt_cmd_job(
       "wasm32-rt-diet",
       "",
       xrt_aln_script(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nullptr),

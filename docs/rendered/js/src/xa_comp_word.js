@@ -905,7 +905,7 @@ function xaWordNttRtP(rtn) {
 
 /**
  * Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb, BLAKE2b, modexp,
- * SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
+ * SecretSlot HMAC/IV12, Adler-32 combine, and u8-vec LE word stores.
  */
 function xaWordRtArity3P(rtn) {
   return xaStrIn(
@@ -914,7 +914,6 @@ function xaWordRtArity3P(rtn) {
     "rt_b_bytes_blake2b",
     "rt_b_bytes_modexp_ct",
     "rt_b_adler32_combine",
-    "rt_crc32_ieee_hw",
     "rt_b_secret_slot_hmac_into",
     "rt_b_secret_slot_hkdf_iv12",
     "rt_b_secret_slot_slice",
@@ -1033,6 +1032,7 @@ function xaWordRtArity4P(rtn) {
     "rt_fbip_i64_vec_ecc",
     "rt_b_crc32_ieee_str",
     "rt_b_crc32_ieee_u8_vec",
+    "rt_crc32_ieee_hw",
     "rt_b_adler32_update",
     "rt_adler32_hw",
     "rt_b_u8_vec_fill",

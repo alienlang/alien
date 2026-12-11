@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3687,8 +3687,9 @@ fn xa_md_vex(acc: Val, mmmmm: Val, w: Val, l: Val, vvvv: Val, opc: Val, reg: Val
     xa_md_emit_bytes(acc, (if (imm < 0) { vec![196, b1, b2, opc, m] } else { vec![196, b1, b2, opc, m, imm] }))
 }
 
-/// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3.
-/// `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only); `=2` clears AVX2 (bit 2) to exercise the SSSE3 leaf.
+/// Emit `rt_media_hw_probe(rdi=envp) -> rax`: bit 0 = 1 (probed), bit 1 = PCLMULQDQ, bit 2 = AVX2, bit 3 = SSSE3,
+/// bit 4 = VPCLMULQDQ (+ AVX2 + OSXSAVE YMM + PCLMULQDQ). `ALIEN_NO_HW_MEDIA=1` forces 1 (portable fallback only);
+/// `=2` clears AVX2 + VPCLMULQDQ (bits 2, 4) for SSE-only paths; `=3` clears VPCLMULQDQ (bit 4) only.
 // local
 fn xa_rt_media_probe_x64_ir() -> Val {
     reverse(
@@ -3738,8 +3739,13 @@ fn xa_rt_media_probe_x64_ir() -> Val {
             cmp_ri(0, 49),
             jcc("e", 9),
             cmp_ri(0, 50),
+            jcc("e", 10),
+            cmp_ri(0, 51),
             jcc("ne", 1),
-            mov_ri(6, -5),
+            mov_ri(6, -17),
+            jmp(4),
+            label(10),
+            mov_ri(6, -21),
             jmp(4),
             label(9),
             add_ri(4, 24),
@@ -3784,84 +3790,15 @@ fn xa_rt_media_probe_x64_ir() -> Val {
             test_ri(3, 32),
             jcc("e", 8),
             or_ri(8, 4),
+            test_ri(1, 1024),
+            jcc("e", 8),
+            test_ri(8, 2),
+            jcc("e", 8),
+            or_ri(8, 16),
             label(8),
             and_rr(8, 6),
             pop(3),
             mov_rr(0, 8),
-            ret()
-        )
-    )
-}
-
-/// Fold one 128-bit XMM accumulator `reg` by key `keyreg` (`[k_lo, k_hi]`) and XOR with `[rsi + off]`.
-// local
-fn xa_md_crc_fold_mem(acc: Val, reg: Val, keyreg: Val, off: Val) -> Val {
-    let a0 = xa_asm(acc, movdqa_xx(4, reg));
-    let a1 = xa_md_pclmul(xa_md_pclmul(a0, reg, keyreg, 0), 4, keyreg, 17);
-    xa_asm(a1, movdqu_xm(7, 6, off), pxor_xx(reg, 4), pxor_xx(reg, 7))
-}
-
-/// Fold 128-bit XMM `src` into `dst` using key `keyreg` (`[rk3, rk4]`).
-// local
-fn xa_md_crc_fold_reg(acc: Val, src: Val, dst: Val, keyreg: Val) -> Val {
-    let a0 = xa_asm(acc, movdqa_xx(4, src));
-    let a1 = xa_md_pclmul(xa_md_pclmul(a0, src, keyreg, 0), 4, keyreg, 17);
-    xa_asm(a1, pxor_xx(dst, src), pxor_xx(dst, 4))
-}
-
-/// Emit `rt_crc32_ieee_hw(rdi=seed_u32, rsi=ptr, rdx=len16) -> rax=crc_u32` (len16 >= 64, multiple of 16).
-/// 4-way 64-byte PCLMULQDQ folding + 16-byte fold + 128->64->32 Barrett reduction for IEEE 0xEDB88320.
-// local
-fn xa_rt_crc32_ieee_x64_ir() -> Val {
-    let a0 = xa_asm(
-        None,
-        label("rt_crc32_ieee_hw"),
-        sub_ri(4, 24),
-        movdqu_xm(0, 6, 0),
-        movdqu_xm(1, 6, 16),
-        movdqu_xm(2, 6, 32),
-        movdqu_xm(3, 6, 48),
-        mov_rr32(0, 7),
-        mov_ri(1, 4294967295),
-        xor_rr(0, 1),
-        movq_xr(4, 0),
-        pxor_xx(0, 4),
-        add_ri(6, 64),
-        sub_ri(2, 64),
-        cmp_ri(2, 64),
-        jcc("b", 2)
-    );
-    let a1 = xa_asm(xa_md_load_xmm128(a0, 5, 0, 0, vec![1413753812, 1, 3336836502, 1]), label(1));
-    let a2 = xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(xa_md_crc_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48);
-    let a3 = xa_md_load_xmm128(xa_asm(a2, add_ri(6, 64), sub_ri(2, 64), cmp_ri(2, 64), jcc("ae", 1), label(2)), 6, 0, 0, vec![1964611536, 1, 3433693342, 0]);
-    let a4 = xa_md_crc_fold_reg(xa_md_crc_fold_reg(xa_md_crc_fold_reg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6);
-    let a5 = xa_asm(
-        xa_md_crc_fold_mem(xa_asm(a4, label(3), cmp_ri(2, 16), jcc("b", 4)), 3, 6, 0),
-        add_ri(6, 16),
-        sub_ri(2, 16),
-        jmp(3),
-        label(4)
-    );
-    let a6 = xa_asm(
-        xa_md_pclmul(xa_md_sse_shift(xa_asm(a5, movdqa_xx(4, 3)), 115, 3, 4, 8), 3, 6, 16),
-        pxor_xx(3, 4)
-    );
-    let a7 = xa_md_load_xmm128(a6, 5, 0, 0, vec![1674404132, 1, 0, 0]);
-    let a8 = xa_asm(
-        xa_md_pclmul(xa_md_sse2(xa_md_sse_shift(xa_asm(a7, mov_ri(0, 4294967295), movq_xr(7, 0), movdqa_xx(4, 3)), 115, 3, 4, 4), 219, 3, 7), 3, 5, 0),
-        pxor_xx(3, 4)
-    );
-    let a9 = xa_md_load_xmm128(a8, 5, 0, 0, vec![4144043585, 1, 3681617473, 1]);
-    let a10 = xa_md_pclmul(xa_md_sse2(xa_md_pclmul(xa_md_sse2(xa_asm(a9, movdqa_xx(4, 3)), 219, 3, 7), 3, 5, 0), 219, 3, 7), 3, 5, 16);
-    reverse(
-        xa_asm(
-            a10,
-            pxor_xx(3, 4),
-            movq_rx(0, 3),
-            shr_ri(0, 32),
-            mov_ri(1, 4294967295),
-            xor_rr(0, 1),
-            add_ri(4, 24),
             ret()
         )
     )
@@ -4012,7 +3949,7 @@ pub fn xa_x64_media_leaf_ir(fname: Val) -> Val {
     } else if (fname == "rt_media_hw_probe") {
         xa_rt_media_probe_x64_ir()
     } else if (fname == "rt_crc32_ieee_hw") {
-        xa_rt_crc32_ieee_x64_ir()
+        xa_x64_crc32_ieee_ir()
     } else if (fname == "rt_adler32_hw") {
         xa_rt_adler32_x64_ir()
     } else {

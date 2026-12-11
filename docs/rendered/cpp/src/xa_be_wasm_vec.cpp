@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 178 fns, 0 structs | 3 effectful]
+// [Alien pure view (cpp) | 179 fns, 0 structs | 3 effectful]
 
 #include <any>
 #include <cstddef>
@@ -493,7 +493,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_wasm_init_heap_pages(auto mc);
 [[nodiscard]] AlVal xa_be_wasm_env_import_p(auto imps, auto field);
 [[nodiscard]] AlVal xa_be_wasm_quote_refs_list(auto xs, auto mod, auto ref);
-[[nodiscard]] AlVal xa_be_wasm_peep_setget(auto body, auto np);
 [[nodiscard]] AlVal xa_be_wasm_gd_match_chk_sub(auto b_sub, auto v, auto err, auto uc);
 
 /// Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
@@ -840,7 +839,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 // local
-// effects: (!io !fs-ro !try !jit)
+// effects: (!io !fs-ro !exec !try !jit)
 [[nodiscard]] AlVal xa_be_wasm_fpx_fixture_bytes(auto src) {
   const auto parsed = xa_air_parse_str(src);
   const auto raw = [&]() -> AlVal {
@@ -892,7 +891,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 }
 
 /// Write the signed-dot encoding fixture or a full-runtime FP regression fixture.
-// effects: (!io !fs !try !jit)
+// effects: (!io !fs !exec !try !jit)
 [[nodiscard]] AlVal xa_be_wasm_sdot_fixture_cli() {
   const auto args = xa_obj_cli_after_dd(al_sys_argv());
   const auto src = al_read_file(al_head(args));
@@ -1504,8 +1503,108 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   }
 }
 
+/// True when data label `nm` belongs to a strictly immutable, read-only static constant family safe to deduplicate.
+// local
+[[nodiscard]] AlVal xa_be_wasm_imm_lbl_p(auto nm) {
+  return al_and(
+    al_is_str(nm),
+    [&]() -> AlVal {
+      return (al_string_eq_at(nm, int64_t{0}, "xstr_") ||
+        al_string_eq_at(nm, int64_t{0}, "xsymn_") ||
+        al_string_eq_at(nm, int64_t{0}, "xbign_") ||
+        al_string_eq_at(nm, int64_t{0}, "xen_") ||
+        al_string_eq_at(nm, int64_t{0}, "xbw_df64_") ||
+        al_string_eq_at(nm, int64_t{0}, "xbw_qsf64_") ||
+        al_string_eq_at(nm, int64_t{0}, "xbw_dtv_"));
+    }
+  );
+}
+
+/// Collect pure payload ops (`46`/`48`/`49`) immediately following an immutable label, returning `(list ok? payload rest)`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_dedup_take(auto xs, auto acc) {
+  if (al_is_null(xs)) {
+    return al_list((!al_is_null(acc)), al_reverse(acc), nullptr);
+  } else {
+    const auto op = al_head(al_head(xs));
+    if ((op == int64_t{0}) || (op == int64_t{50}) || (op == int64_t{51})) {
+      return al_list((!al_is_null(acc)), al_reverse(acc), xs);
+    } else if ((op == int64_t{46}) || (op == int64_t{48}) || (op == int64_t{49})) {
+      return xa_be_wasm_dedup_take(al_tail(xs), al_cons(al_head(xs), acc));
+    } else {
+      return al_list(nullptr, nullptr, xs);
+    }
+  }
+}
+
+/// Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
+[[nodiscard]] AlVal xa_be_wasm_dedup_loop(auto xs, auto pend_al, auto seen, auto aliases, auto acc) {
+  if (al_is_null(xs)) {
+    return al_cons(al_reverse(acc), aliases);
+  } else {
+    const auto x = al_head(xs);
+    const auto op = al_head(x);
+    if ((op == int64_t{50}) || (op == int64_t{51})) {
+      return xa_be_wasm_dedup_loop(al_tail(xs), op, seen, aliases, al_cons(x, acc));
+    } else if ((op == int64_t{0}) && al_truthy(xa_be_wasm_imm_lbl_p(al_nth(int64_t{1}, x)))) {
+      const auto lbl = al_nth(int64_t{1}, x);
+      const auto tk = xa_be_wasm_dedup_take(al_tail(xs), nullptr);
+      if (!(al_truthy(al_nth(int64_t{0}, tk)))) {
+        return xa_be_wasm_dedup_loop(al_tail(xs), int64_t{0}, seen, aliases, al_cons(x, acc));
+      } else {
+        const auto al = [&]() -> AlVal {
+          if (pend_al > int64_t{0}) {
+            return pend_al;
+          } else if (al_string_eq_at(lbl, int64_t{0}, "xstr_")) {
+            return int64_t{50};
+          } else {
+            return int64_t{0};
+          }
+        }();
+        const auto key = al_format_sexp(al_cons(al, al_nth(int64_t{1}, tk)));
+        const auto canon = al_get(seen, key);
+        if (al_is_null(canon)) {
+          return xa_be_wasm_dedup_loop(
+            al_nth(int64_t{2}, tk),
+            int64_t{0},
+            al_put(seen, key, lbl),
+            aliases,
+            xa_rev_prepend(al_nth(int64_t{1}, tk), al_cons(x, acc))
+          );
+        } else {
+          return xa_be_wasm_dedup_loop(
+            al_nth(int64_t{2}, tk),
+            int64_t{0},
+            seen,
+            al_put(aliases, lbl, canon),
+            acc
+          );
+        }
+      }
+    } else {
+      return xa_be_wasm_dedup_loop(al_tail(xs), int64_t{0}, seen, aliases, al_cons(x, acc));
+    }
+  }
+}
+
+/// Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap`.
+// local
+[[nodiscard]] AlVal xa_be_wasm_apply_aliases(auto ks, auto aliases, auto amap) {
+  if (al_is_null(ks)) {
+    return amap;
+  } else {
+    const auto lbl = al_head(ks);
+    const auto a = al_get(amap, al_get(aliases, lbl));
+    return xa_be_wasm_apply_aliases(
+      al_tail(ks),
+      aliases,
+      al_if(al_is_null(a), [&]() { return amap; }, [&]() { return al_put(amap, lbl, a); })
+    );
+  }
+}
+
 /// Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
-/// Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+/// Deduplicates identical immutable static data blobs and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
 [[nodiscard]] AlVal xa_be_wasm_layout_data_shaken(auto pre_recs, auto nimp, auto export_fidxs, auto bclo_refs, auto mc3) {
   const auto mod = al_get(mc3, "cmod");
   const auto oob_fidx = xa_be_wasm_fidx("rt_wasm_oob_trap", mc3);
@@ -1572,14 +1671,18 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     [[maybe_unused]] const auto _x_th_6 = al_reverse(_x_th_5);
     return xa_norm_insts(_x_th_6);
   }();
-  const auto data_all = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
+  const auto data_raw = xa_append_fast(rtdata, xa_append_fast(udata, owndata));
+  const auto dd = xa_be_wasm_dedup_loop(data_raw, int64_t{0}, AlMap{}, AlMap{}, nullptr);
+  const auto data_all = al_head(dd);
+  const auto daliases = al_tail(dd);
   const auto base = xa_be_wasm_data_base(mc3b);
   const auto p1 = xa_be_wasm_data_pass1(data_all, base, AlMap{});
   const auto ffi_base = xa_be_wasm_align(al_head(p1), int64_t{65536});
   const auto ffi_limit = (ffi_base + xa_be_wasm_ffi_size(mc3b));
   const auto mmap_base = ffi_limit;
+  const auto amap0 = xa_be_wasm_apply_aliases(al_map_keys(daliases), daliases, al_tail(p1));
   const auto amap = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = al_tail(p1);
+    [[maybe_unused]] const auto _x_th_1 = amap0;
     [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput("rt_wasm_scratch_cells", xa_be_wasm_scratch(mc3b), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_wasm_mput("rt_wasm_mmap_base", mmap_base, _x_th_2);
     [[maybe_unused]] const auto _x_th_4 = xa_be_wasm_mput("rt_wasm_ffi_base", ffi_base, _x_th_3);
@@ -1588,55 +1691,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto p2 = xa_be_wasm_data_pass2(data_all, base, amap, mc3b, nullptr);
   const auto segs = xa_be_wasm_segments(al_reverse(al_head(p2)), base);
   return al_list(segs, amap, ffi_base, ffi_limit, mmap_base, al_tail(p2), live_seen);
-}
-
-/// Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
-[[nodiscard]] AlVal xa_be_wasm_finish_funcs_live(auto recs, auto idx, auto thunk_base, auto live_seen, auto amap, auto mc, auto acc, auto names) {
-  if (al_is_null(recs)) {
-    return al_list(al_reverse(acc), mc, al_reverse(names));
-  } else {
-    const auto r = al_head(recs);
-    if ((idx < thunk_base) && al_is_null(al_get(live_seen, idx))) {
-      return xa_be_wasm_finish_funcs_live(
-        al_tail(recs),
-        al_fx_add(idx, int64_t{1}),
-        thunk_base,
-        live_seen,
-        amap,
-        mc,
-        al_cons(al_list(int64_t{0}, nullptr, nullptr, nullptr, nullptr), acc),
-        al_cons(al_nth(int64_t{0}, r), names)
-      );
-    } else {
-      const auto tr = xa_be_wasm_type_idx(al_nth(int64_t{1}, r), al_nth(int64_t{2}, r), mc);
-      const auto np = xa_obj_wasm_len(al_nth(int64_t{1}, r));
-      const auto res0 = xa_be_wasm_resolve_body(al_nth(int64_t{4}, r), amap, al_get(mc, "thunks"), nullptr);
-      const auto res1 = xa_be_wasm_peep_setget(res0, np);
-      const auto pp = xa_obj_wasm_pp_body(
-        res1,
-        np,
-        al_nth(int64_t{3}, r),
-        al_nth(int64_t{2}, r),
-        xa_be_wasm_fidx("rt_wasm_oob_trap", mc)
-      );
-      return xa_be_wasm_finish_funcs_live(
-        al_tail(recs),
-        al_fx_add(idx, int64_t{1}),
-        thunk_base,
-        live_seen,
-        amap,
-        al_tail(tr),
-        al_cons(al_list(
-          al_head(tr),
-          al_nth(int64_t{2}, pp),
-          al_nth(int64_t{0}, pp),
-          al_nth(int64_t{1}, pp),
-          al_nth(int64_t{3}, pp)
-        ), acc),
-        al_cons(al_nth(int64_t{0}, r), names)
-      );
-    }
-  }
 }
 
 /// Map every user function label (flbl and clbl) in `fn-lbl-map` back to its AIR function name.
@@ -3827,56 +3881,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       tc
     );
   }
-}
-
-/// Remove adjacent `local.set L; local.get L` pairs whenever `L >= np` has exactly 1 set, 1 get, and 0 tees.
-// local
-[[nodiscard]] AlVal xa_be_wasm_peep_rw(auto xs, auto np, auto gc, auto sc, auto tc, auto acc) {
-  if (al_is_null(xs)) {
-    return al_reverse(acc);
-  } else if (al_is_pair(al_head(xs))) {
-    return xa_be_wasm_peep_rw(al_tail(xs), np, gc, sc, tc, al_cons(al_head(xs), acc));
-  } else if (al_head(xs) == int64_t{33}) {
-    const auto r1 = xa_obj_wasm_pp_uleb(al_tail(xs), int64_t{0}, int64_t{1});
-    const auto idx = al_head(r1);
-    const auto rest = al_tail(r1);
-    const auto sk = xa_obj_wasm_pp_skip_dbg(rest, acc);
-    const auto rest2 = al_head(sk);
-    if ((idx >= np) &&
-      al_equal(al_get(sc, idx), int64_t{1}) &&
-      al_equal(al_get(gc, idx), int64_t{1}) &&
-      al_is_null(al_get(tc, idx)) &&
-      al_is_pair(rest2) &&
-      (!al_is_pair(al_head(rest2))) &&
-      (al_head(rest2) == int64_t{32})) {
-      const auto r2 = xa_obj_wasm_pp_uleb(al_tail(rest2), int64_t{0}, int64_t{1});
-      if (al_head(r2) == idx) {
-        return xa_be_wasm_peep_rw(al_tail(r2), np, gc, sc, tc, al_tail(sk));
-      } else {
-        const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
-        return xa_be_wasm_peep_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-      }
-    } else {
-      const auto cp = xa_obj_wasm_pp_copy_imm(int64_t{33}, al_tail(xs), al_cons(int64_t{33}, acc));
-      return xa_be_wasm_peep_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-    }
-  } else {
-    const auto cp = xa_obj_wasm_pp_copy_imm(al_head(xs), al_tail(xs), al_cons(al_head(xs), acc));
-    return xa_be_wasm_peep_rw(al_head(cp), np, gc, sc, tc, al_tail(cp));
-  }
-}
-
-/// Run the single-use adjacent `local.set L; local.get L` elimination peephole on a resolved forward Wasm body.
-[[nodiscard]] AlVal xa_be_wasm_peep_setget(auto body, auto np) {
-  const auto cnt = xa_be_wasm_peep_count(body, AlMap{}, AlMap{}, AlMap{});
-  return xa_be_wasm_peep_rw(
-    body,
-    np,
-    al_nth(int64_t{0}, cnt),
-    al_nth(int64_t{1}, cnt),
-    al_nth(int64_t{2}, cnt),
-    nullptr
-  );
 }
 
 /// Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).

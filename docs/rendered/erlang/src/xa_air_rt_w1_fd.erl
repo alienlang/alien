@@ -1,9 +1,9 @@
-% [Alien pure view (erlang) | 82 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 84 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_open_flags_routine/0, xa_air_rt_w1f_fd_open_routine/0, xa_air_rt_w1f_fd_close_routine/0, xa_air_rt_w1f_fd_size_routine/0, xa_air_rt_w1f_fd_pread_routine/0, xa_air_rt_w1f_fd_pwrite_routine/0, xa_air_rt_w1f_fd_write_append_routine/0, xa_air_rt_w1f_fd_pread_u8_routine/0, xa_air_rt_w1f_fd_pwrite_u8_routine/0, xa_air_rt_w1f_fd_fdatasync_routine/0, xa_air_rt_w1f_fd_ftruncate_routine/0, xa_air_rt_w1f_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_keep_routine/0, xa_air_rt_w1f_fd_fsync_dir_routine/0, xa_air_rt_w1f_fd_flock_routine/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc32c_sw_routine/0, xa_air_rt_w1f_crc32c_raw_routine/0, xa_air_rt_w1f_crc32c_u8_vec_routine/0, xa_air_rt_w1f_crc32c_str_routine/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_media_hw_probe_routine/0, xa_air_rt_w1f_crc32_ieee_hw_routine/0, xa_air_rt_w1f_adler32_hw_routine/0, xa_air_rt_w1f_media_hw_flags_routine/0, xa_air_rt_w1f_crc32_ieee_sw_routine/0, xa_air_rt_w1f_crc32_ieee_raw_routine/0, xa_air_rt_w1f_crc32_ieee_u8_vec_routine/0, xa_air_rt_w1f_crc32_ieee_str_routine/0, xa_air_rt_w1f_adler32_sw_routine/0, xa_air_rt_w1f_adler32_raw_routine/0, xa_air_rt_w1f_adler32_update_routine/0, xa_air_rt_w1f_adler32_combine_routine/0, xa_air_rt_w1f_u8_vec_u16_at_routine/0, xa_air_rt_w1f_u8_vec_u32_at_routine/0, xa_air_rt_w1f_u8_vec_u56_at_routine/0, xa_air_rt_w1f_u8_set_word_routine/0, xa_air_rt_w1f_u8_vec_set_u16_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u16_routine/0, xa_air_rt_w1f_u8_vec_set_u32_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u32_routine/0, xa_air_rt_w1f_u8_vec_set_u56_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u56_routine/0, xa_air_rt_w1f_u8_copy_avx_routine/0, xa_air_rt_w1f_u8_copy_routine/0, xa_air_rt_w1f_u8_vec_copy_routine/0, xa_air_rt_w1f_fbip_u8_vec_copy_routine/0, xa_air_rt_w1f_u8_fill_routine/0, xa_air_rt_w1f_u8_vec_fill_routine/0, xa_air_rt_w1f_fbip_u8_vec_fill_routine/0, xa_air_rt_w1f_u8_vec_eq_range_routine/0, xa_air_rt_w1f_routines/0]).
+-export([xa_air_rt_w1f_data/0, xa_air_rt_w1f_open_flags_routine/0, xa_air_rt_w1f_fd_open_routine/0, xa_air_rt_w1f_fd_close_routine/0, xa_air_rt_w1f_fd_size_routine/0, xa_air_rt_w1f_fd_pread_routine/0, xa_air_rt_w1f_fd_pwrite_routine/0, xa_air_rt_w1f_fd_write_append_routine/0, xa_air_rt_w1f_fd_pread_u8_routine/0, xa_air_rt_w1f_fd_pwrite_u8_routine/0, xa_air_rt_w1f_fd_fdatasync_routine/0, xa_air_rt_w1f_fd_ftruncate_routine/0, xa_air_rt_w1f_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_routine/0, xa_air_rt_w1f_fd_fallocate_keep_routine/0, xa_air_rt_w1f_fd_fsync_dir_routine/0, xa_air_rt_w1f_fd_flock_routine/0, xa_air_rt_w1f_crc_steps/2, xa_air_rt_w1f_crc_t0/2, xa_air_rt_w1f_crc_next/3, xa_air_rt_w1f_crc_le_bytes/2, xa_air_rt_w1f_crc_table_bytes/0, xa_air_rt_w1f_crc32c_sw_routine/0, xa_air_rt_w1f_crc32c_raw_routine/0, xa_air_rt_w1f_crc32c_u8_vec_routine/0, xa_air_rt_w1f_crc32c_str_routine/0, xa_air_rt_w1f_crc_ieee_steps/2, xa_air_rt_w1f_crc_ieee_t0/2, xa_air_rt_w1f_crc_ieee_t0_bytes/0, xa_air_rt_w1f_crc_ieee_s8_bytes/0, xa_air_rt_w1f_media_hw_probe_routine/0, xa_air_rt_w1f_crc32_ieee_hw_routine/0, xa_air_rt_w1f_adler32_hw_routine/0, xa_air_rt_w1f_media_hw_flags_routine/0, xa_air_rt_w1f_crc32_ieee_sw_routine/0, xa_air_rt_w1f_crc32_ieee_raw_slow_routine/0, xa_air_rt_w1f_crc32_ieee_raw_routine/0, xa_air_rt_w1f_crc32_ieee_sb_routine/0, xa_air_rt_w1f_crc32_ieee_u8_vec_routine/0, xa_air_rt_w1f_crc32_ieee_str_routine/0, xa_air_rt_w1f_adler32_sw_routine/0, xa_air_rt_w1f_adler32_raw_routine/0, xa_air_rt_w1f_adler32_update_routine/0, xa_air_rt_w1f_adler32_combine_routine/0, xa_air_rt_w1f_u8_vec_u16_at_routine/0, xa_air_rt_w1f_u8_vec_u32_at_routine/0, xa_air_rt_w1f_u8_vec_u56_at_routine/0, xa_air_rt_w1f_u8_set_word_routine/0, xa_air_rt_w1f_u8_vec_set_u16_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u16_routine/0, xa_air_rt_w1f_u8_vec_set_u32_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u32_routine/0, xa_air_rt_w1f_u8_vec_set_u56_routine/0, xa_air_rt_w1f_fbip_u8_vec_set_u56_routine/0, xa_air_rt_w1f_u8_copy_avx_routine/0, xa_air_rt_w1f_u8_copy_routine/0, xa_air_rt_w1f_u8_vec_copy_routine/0, xa_air_rt_w1f_fbip_u8_vec_copy_routine/0, xa_air_rt_w1f_u8_fill_routine/0, xa_air_rt_w1f_u8_vec_fill_routine/0, xa_air_rt_w1f_fbip_u8_vec_fill_routine/0, xa_air_rt_w1f_u8_vec_eq_range_routine/0, xa_air_rt_w1f_routines/0]).
 
 %% Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
-%% 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
+%% and 8 KiB native slicing-by-8 IEEE CRC-32 table.
 xa_air_rt_w1f_data() ->
     [
         [data, "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"],
@@ -14,7 +14,6 @@ xa_air_rt_w1f_data() ->
             "adler32-*: non-canonical state (expected a, b in 0..65520)"
         ],
         [data, "rt_d_w1f_bad_adler_len", "string", "adler32-combine: len2 must be non-negative"],
-        [data, "rt_d_w1f_media_hw_flags", "raw", [0, 0, 0, 0, 0, 0, 0, 0]],
         [data, "rt_d_w1f_crc32c_tab", "raw", xa_air_rt_w1f_crc_table_bytes()],
         [data, "rt_d_w1f_crc32_ieee_t0", "raw", xa_air_rt_w1f_crc_ieee_t0_bytes()],
         [data, "rt_d_w1f_crc32_ieee_s8", "raw", xa_air_rt_w1f_crc_ieee_s8_bytes()]
@@ -892,12 +891,12 @@ xa_air_rt_w1f_media_hw_probe_routine() ->
         [ret, 1]
     ].
 
-%% Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64.
+%% Hardware IEEE CRC-32 leaf stub (len >= 16): PCLMULQDQ / VPCLMULQDQ on x86-64 SysV, PMULL on AArch64.
 xa_air_rt_w1f_crc32_ieee_hw_routine() ->
     [
         routine,
         "rt_crc32_ieee_hw",
-        [[seed, i64], [base, i64], [len, i64]],
+        [[seed, i64], [base, i64], [len, i64], [mode, i64]],
         '->',
         [i64],
         [attrs, noguard, noinline, 'x64-hw-leaf', 'a64-media-hw'],
@@ -917,7 +916,8 @@ xa_air_rt_w1f_adler32_hw_routine() ->
     ].
 
 %% Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
-%% bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+%% bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4/CRC-32 tail, bit 4 = VPCLMULQDQ+AVX2 CRC-32
+%% (honors ALIEN_NO_HW_MEDIA=1/2/3; uses acquire/release for thread-safe --lib init). On wasm32 returns
 %% rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 xa_air_rt_w1f_media_hw_flags_routine() ->
     [
@@ -931,20 +931,25 @@ xa_air_rt_w1f_media_hw_flags_routine() ->
             impl,
             [wasm32, [ret, [call, "rt_media_hw_probe", 0]]],
             [windows, [ret, 1]],
-            [apple, [ret, ['if', ['==', ['arch-id'], 1], 7, 1]]],
+            [
+                apple,
+                [
+                    'let*',
+                    [[p, ptr, ['i64->ptr', ['sym-addr', "rt_media_hw_flags"]]], [f, i64, ['load-acq', i64, p, 0]]],
+                    ['if', ['!=', f, 0], [ret, f]],
+                    ['let', [[v, i64, ['if', ['==', ['arch-id'], 1], 7, 1]]], ['store-rel', i64, p, 0, v], [ret, v]]
+                ]
+            ],
             [
                 portable,
                 [
                     'let*',
-                    [
-                        [p, ptr, ['i64->ptr', ['val->i64', [data, "rt_d_w1f_media_hw_flags"]]]],
-                        [f, i64, [load, i64, p, 0]]
-                    ],
+                    [[p, ptr, ['i64->ptr', ['sym-addr', "rt_media_hw_flags"]]], [f, i64, ['load-acq', i64, p, 0]]],
                     ['if', ['!=', f, 0], [ret, f]],
                     [
                         'let',
                         [[v, i64, [call, "rt_media_hw_probe", [load, i64, ['i64->ptr', ['sym-addr', "rt_cli_envp"]], 0]]]],
-                        [store, i64, p, 0, v],
+                        ['store-rel', i64, p, 0, v],
                         [ret, v]
                     ]
                 ]
@@ -1107,8 +1112,42 @@ xa_air_rt_w1f_crc32_ieee_sw_routine() ->
         ]
     ].
 
-%% IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
-%% multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+%% Cold slow-path dispatcher for IEEE CRC-32: initializes shared `rt_media_hw_flags` on first call,
+%% handles AArch64 PMULL / PCLMULQDQ-without-SSSE3 (`n16` + SW remainder), or falls back to SW.
+xa_air_rt_w1f_crc32_ieee_raw_slow_routine() ->
+    [
+        routine,
+        "rt_crc32_ieee_raw_slow",
+        [[seed, i64], [base, i64], [len, i64], [f, i64]],
+        '->',
+        [i64],
+        [attrs, noguard, noinline],
+        ['if', ['==', f, 0], ['set!', f, [call, "rt_w1f_media_hw_flags"]]],
+        [
+            'if',
+            ['==', ['and', f, 10], 10],
+            [tailcall, "rt_crc32_ieee_hw", ['and', seed, 4294967295], base, len, f]
+        ],
+        [
+            'if',
+            ['!=', ['and', f, 2], 0],
+            [
+                'let*',
+                [
+                    [n16, i64, ['and', len, -16]],
+                    [crc, i64, [call, "rt_crc32_ieee_hw", ['and', seed, 4294967295], base, n16, f]],
+                    ['rem', i64, ['-', len, n16]]
+                ],
+                ['if', ['==', 'rem', 0], [ret, crc]],
+                [tailcall, "rt_crc32_ieee_sw", crc, ['+', base, n16], 'rem']
+            ]
+        ],
+        [tailcall, "rt_crc32_ieee_sw", seed, base, len]
+    ].
+
+%% IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ/VPCLMULQDQ or PMULL leaf for >= 16 B spans.
+%% Pure tailcall-only hot path reads shared `rt_media_hw_flags` directly with zero frame or spills when
+%% PCLMULQDQ+SSSE3 are cached; cold init, AArch64 PMULL, and SW fallback tailcall `rt_crc32_ieee_raw_slow`.
 xa_air_rt_w1f_crc32_ieee_raw_routine() ->
     [
         routine,
@@ -1123,28 +1162,32 @@ xa_air_rt_w1f_crc32_ieee_raw_routine() ->
             [windows, [tailcall, "rt_crc32_ieee_sw", seed, base, len]],
             [
                 portable,
-                ['if', ['<', len, 64], [tailcall, "rt_crc32_ieee_sw", seed, base, len]],
+                ['if', ['<', len, 16], [tailcall, "rt_crc32_ieee_sw", seed, base, len]],
                 [
                     'let',
-                    [[f, i64, [call, "rt_w1f_media_hw_flags"]]],
+                    [[f, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_media_hw_flags"]], 0]]],
                     [
                         'if',
-                        ['!=', ['and', f, 2], 0],
-                        [
-                            'let*',
-                            [
-                                [n16, i64, ['and', len, -16]],
-                                [crc, i64, [call, "rt_crc32_ieee_hw", ['and', seed, 4294967295], base, n16]],
-                                ['rem', i64, ['-', len, n16]]
-                            ],
-                            ['if', ['==', 'rem', 0], [ret, crc]],
-                            [tailcall, "rt_crc32_ieee_sw", crc, ['+', base, n16], 'rem']
-                        ]
+                        ['==', ['and', f, 10], 10],
+                        [tailcall, "rt_crc32_ieee_hw", ['and', seed, 4294967295], base, len, f]
                     ],
-                    [tailcall, "rt_crc32_ieee_sw", seed, base, len]
+                    [tailcall, "rt_crc32_ieee_raw_slow", seed, base, len, f]
                 ]
             ]
         ]
+    ].
+
+%% Cold sandbox-budget helper for IEEE CRC-32 builtins (keeps the normal hot path frameless / zero-spill).
+xa_air_rt_w1f_crc32_ieee_sb_routine() ->
+    [
+        routine,
+        "rt_w1f_crc32_ieee_sb",
+        [[seed, i64], [base, i64], [blen, i64]],
+        '->',
+        [val],
+        [attrs, noguard, noinline],
+        ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, blen, 6]]],
+        [ret, ['fix-word', [shl, [call, "rt_crc32_ieee_raw", seed, base, blen], 3]]]
     ].
 
 %% Pure IEEE 802.3 CRC-32 builtin for u8-vec: (crc32-ieee-u8-vec seed buf off len) -> i64.
@@ -1175,10 +1218,9 @@ xa_air_rt_w1f_crc32_ieee_u8_vec_routine() ->
                 [
                     'if',
                     [
-                        'or',
-                        ['!=', ['and', ['val->i64', seed_v], 7], 0],
-                        ['!=', ['and', ['val->i64', off_v], 7], 0],
-                        ['!=', ['and', ['val->i64', len_v], 7], 0]
+                        '!=',
+                        ['and', ['or', ['or', ['val->i64', seed_v], ['val->i64', off_v]], ['val->i64', len_v]], 7],
+                        0
                     ],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
@@ -1192,18 +1234,15 @@ xa_air_rt_w1f_crc32_ieee_u8_vec_routine() ->
                     ],
                     [
                         'if',
-                        ['or', ['<', off, 0], ['<', blen, 0], ['u>', ['+', off, blen], vlen]],
+                        ['or', ['<', ['or', off, blen], 0], ['u>', ['+', off, blen], vlen]],
                         [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
                     ],
                     ['if', ['==', blen, 0], [ret, ['fix-word', [shl, ['and', seed, 4294967295], 3]]]],
-                    ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, blen, 6]]]],
                     [
-                        'let*',
-                        [
-                            [base, i64, ['+', ['-', ['val->i64', buf_v], 5], 16, off]],
-                            [crc, i64, [call, "rt_crc32_ieee_raw", seed, base, blen]]
-                        ],
-                        [ret, ['fix-word', [shl, crc, 3]]]
+                        'let',
+                        [[base, i64, ['+', ['-', bw, 5], 16, off]]],
+                        ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1f_crc32_ieee_sb", seed, base, blen]],
+                        [ret, ['fix-word', [shl, [call, "rt_crc32_ieee_raw", seed, base, blen], 3]]]
                     ]
                 ]
             ]
@@ -1226,10 +1265,9 @@ xa_air_rt_w1f_crc32_ieee_str_routine() ->
             [
                 'if',
                 [
-                    'or',
-                    ['!=', ['and', ['val->i64', seed_v], 7], 0],
-                    ['!=', ['and', ['val->i64', off_v], 7], 0],
-                    ['!=', ['and', ['val->i64', len_v], 7], 0]
+                    '!=',
+                    ['and', ['or', ['or', ['val->i64', seed_v], ['val->i64', off_v]], ['val->i64', len_v]], 7],
+                    0
                 ],
                 [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
             ],
@@ -1244,18 +1282,15 @@ xa_air_rt_w1f_crc32_ieee_str_routine() ->
                 ],
                 [
                     'if',
-                    ['or', ['<', off, 0], ['<', blen, 0], ['u>', ['+', off, blen], slen]],
+                    ['or', ['<', ['or', off, blen], 0], ['u>', ['+', off, blen], slen]],
                     [progn, ['call-void', "rt_prim_oob"], [ret, [nil]]]
                 ],
                 ['if', ['==', blen, 0], [ret, ['fix-word', [shl, ['and', seed, 4294967295], 3]]]],
-                ['if', ['==', ['tc-load', sandbox], 2], ['call-void', "rt_w1d_sb_charge", ['+', 1, [shr, blen, 6]]]],
                 [
-                    'let*',
-                    [
-                        [base, i64, ['+', ['-', ['val->i64', s_v], 2], 16, off]],
-                        [crc, i64, [call, "rt_crc32_ieee_raw", seed, base, blen]]
-                    ],
-                    [ret, ['fix-word', [shl, crc, 3]]]
+                    'let',
+                    [[base, i64, ['+', ['-', sw, 2], 16, off]]],
+                    ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_w1f_crc32_ieee_sb", seed, base, blen]],
+                    [ret, ['fix-word', [shl, [call, "rt_crc32_ieee_raw", seed, base, blen], 3]]]
                 ]
             ]
         ]
@@ -4649,7 +4684,9 @@ xa_air_rt_w1f_routines() ->
     xa_air_rt_w1f_adler32_hw_routine(),
     xa_air_rt_w1f_media_hw_flags_routine(),
     xa_air_rt_w1f_crc32_ieee_sw_routine(),
+    xa_air_rt_w1f_crc32_ieee_raw_slow_routine(),
     xa_air_rt_w1f_crc32_ieee_raw_routine(),
+    xa_air_rt_w1f_crc32_ieee_sb_routine(),
     xa_air_rt_w1f_crc32_ieee_u8_vec_routine(),
     xa_air_rt_w1f_crc32_ieee_str_routine(),
     xa_air_rt_w1f_adler32_sw_routine(),

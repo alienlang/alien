@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 84 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7,7 +7,7 @@
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Returns static data forms: fd/adler error messages, 4 KiB CRC32C table, 1 KiB wasm32 IEEE CRC-32 table,
-/// 8 KiB native slicing-by-8 IEEE CRC-32 table, and the lazy media HW capability flag word.
+/// and 8 KiB native slicing-by-8 IEEE CRC-32 table.
 pub fn xa_air_rt_w1f_data() -> Val {
     vec![
         vec![sym("data"), "rt_d_w1f_bad_u8v", "string", "fd-*: expected u8-vec"],
@@ -18,7 +18,6 @@ pub fn xa_air_rt_w1f_data() -> Val {
             "adler32-*: non-canonical state (expected a, b in 0..65520)"
         ],
         vec![sym("data"), "rt_d_w1f_bad_adler_len", "string", "adler32-combine: len2 must be non-negative"],
-        vec![sym("data"), "rt_d_w1f_media_hw_flags", "raw", vec![0, 0, 0, 0, 0, 0, 0, 0]],
         vec![sym("data"), "rt_d_w1f_crc32c_tab", "raw", xa_air_rt_w1f_crc_table_bytes()],
         vec![sym("data"), "rt_d_w1f_crc32_ieee_t0", "raw", xa_air_rt_w1f_crc_ieee_t0_bytes()],
         vec![sym("data"), "rt_d_w1f_crc32_ieee_s8", "raw", xa_air_rt_w1f_crc_ieee_s8_bytes()]
@@ -1417,12 +1416,17 @@ pub fn xa_air_rt_w1f_media_hw_probe_routine() -> Val {
     ]
 }
 
-/// Hardware IEEE CRC-32 leaf stub (len >= 64, len % 16 == 0): PCLMULQDQ on x86-64 SysV, PMULL on AArch64.
+/// Hardware IEEE CRC-32 leaf stub (len >= 16): PCLMULQDQ / VPCLMULQDQ on x86-64 SysV, PMULL on AArch64.
 pub fn xa_air_rt_w1f_crc32_ieee_hw_routine() -> Val {
     vec![
         sym("routine"),
         "rt_crc32_ieee_hw",
-        vec![vec![sym("seed"), sym("i64")], vec![sym("base"), sym("i64")], vec![sym("len"), sym("i64")]],
+        vec![
+            vec![sym("seed"), sym("i64")],
+            vec![sym("base"), sym("i64")],
+            vec![sym("len"), sym("i64")],
+            vec![sym("mode"), sym("i64")]
+        ],
         sym("->"),
         vec![sym("i64")],
         vec![sym("attrs"), sym("noguard"), sym("noinline"), sym("x64-hw-leaf"), sym("a64-media-hw")],
@@ -1449,7 +1453,8 @@ pub fn xa_air_rt_w1f_adler32_hw_routine() -> Val {
 }
 
 /// Lazy cached media hardware feature flags: on native targets bit 0 = probed, bit 1 = PCLMULQDQ/PMULL CRC-32,
-/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4 (honors ALIEN_NO_HW_MEDIA=1). On wasm32 returns
+/// bit 2 = AVX2/NEON Adler-32/R4, bit 3 = SSSE3 Adler-32/R4/CRC-32 tail, bit 4 = VPCLMULQDQ+AVX2 CRC-32
+/// (honors ALIEN_NO_HW_MEDIA=1/2/3; uses acquire/release for thread-safe --lib init). On wasm32 returns
 /// rt_media_hw_probe(0): 1 when SIMD128 R4 leaves are enabled (default), 0 under --wasm-no-simd.
 pub fn xa_air_rt_w1f_media_hw_flags_routine() -> Val {
     vec![
@@ -1465,19 +1470,28 @@ pub fn xa_air_rt_w1f_media_hw_flags_routine() -> Val {
             vec![sym("windows"), vec![sym("ret"), 1]],
             vec![
                 sym("apple"),
-                vec![sym("ret"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 7, 1]]
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_media_hw_flags"]]],
+                        vec![sym("f"), sym("i64"), vec![sym("load-acq"), sym("i64"), sym("p"), 0]]
+                    ],
+                    vec![sym("if"), vec![sym("!="), sym("f"), 0], vec![sym("ret"), sym("f")]],
+                    vec![
+                        sym("let"),
+                        vec![vec![sym("v"), sym("i64"), vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 7, 1]]],
+                        vec![sym("store-rel"), sym("i64"), sym("p"), 0, sym("v")],
+                        vec![sym("ret"), sym("v")]
+                    ]
+                ]
             ],
             vec![
                 sym("portable"),
                 vec![
                     sym("let*"),
                     vec![
-                        vec![
-                            sym("p"),
-                            sym("ptr"),
-                            vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w1f_media_hw_flags"]]]
-                        ],
-                        vec![sym("f"), sym("i64"), vec![sym("load"), sym("i64"), sym("p"), 0]]
+                        vec![sym("p"), sym("ptr"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_media_hw_flags"]]],
+                        vec![sym("f"), sym("i64"), vec![sym("load-acq"), sym("i64"), sym("p"), 0]]
                     ],
                     vec![sym("if"), vec![sym("!="), sym("f"), 0], vec![sym("ret"), sym("f")]],
                     vec![
@@ -1493,7 +1507,7 @@ pub fn xa_air_rt_w1f_media_hw_flags_routine() -> Val {
                                 ]
                             ]
                         ],
-                        vec![sym("store"), sym("i64"), sym("p"), 0, sym("v")],
+                        vec![sym("store-rel"), sym("i64"), sym("p"), 0, sym("v")],
                         vec![sym("ret"), sym("v")]
                     ]
                 ]
@@ -1895,8 +1909,76 @@ pub fn xa_air_rt_w1f_crc32_ieee_sw_routine() -> Val {
     ]
 }
 
-/// IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ / PMULL leaf for >= 64 B spans (processing a
-/// multiple of 16 bytes) plus portable tail, or portable slicing-by-8 / wasm32 table directly.
+/// Cold slow-path dispatcher for IEEE CRC-32: initializes shared `rt_media_hw_flags` on first call,
+/// handles AArch64 PMULL / PCLMULQDQ-without-SSSE3 (`n16` + SW remainder), or falls back to SW.
+pub fn xa_air_rt_w1f_crc32_ieee_raw_slow_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_crc32_ieee_raw_slow",
+        vec![
+            vec![sym("seed"), sym("i64")],
+            vec![sym("base"), sym("i64")],
+            vec![sym("len"), sym("i64")],
+            vec![sym("f"), sym("i64")]
+        ],
+        sym("->"),
+        vec![sym("i64")],
+        vec![sym("attrs"), sym("noguard"), sym("noinline")],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("f"), 0],
+            vec![sym("set!"), sym("f"), vec![sym("call"), "rt_w1f_media_hw_flags"]]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), vec![sym("and"), sym("f"), 10], 10],
+            vec![
+                sym("tailcall"),
+                "rt_crc32_ieee_hw",
+                vec![sym("and"), sym("seed"), 4294967295],
+                sym("base"),
+                sym("len"),
+                sym("f")
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("!="), vec![sym("and"), sym("f"), 2], 0],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("n16"), sym("i64"), vec![sym("and"), sym("len"), -16]],
+                    vec![
+                        sym("crc"),
+                        sym("i64"),
+                        vec![
+                            sym("call"),
+                            "rt_crc32_ieee_hw",
+                            vec![sym("and"), sym("seed"), 4294967295],
+                            sym("base"),
+                            sym("n16"),
+                            sym("f")
+                        ]
+                    ],
+                    vec![sym("rem"), sym("i64"), vec![sym("-"), sym("len"), sym("n16")]]
+                ],
+                vec![sym("if"), vec![sym("=="), sym("rem"), 0], vec![sym("ret"), sym("crc")]],
+                vec![
+                    sym("tailcall"),
+                    "rt_crc32_ieee_sw",
+                    sym("crc"),
+                    vec![sym("+"), sym("base"), sym("n16")],
+                    sym("rem")
+                ]
+            ]
+        ],
+        vec![sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]
+    ]
+}
+
+/// IEEE CRC-32 dispatcher over raw bytes: hardware PCLMULQDQ/VPCLMULQDQ or PMULL leaf for >= 16 B spans.
+/// Pure tailcall-only hot path reads shared `rt_media_hw_flags` directly with zero frame or spills when
+/// PCLMULQDQ+SSSE3 are cached; cold init, AArch64 PMULL, and SW fallback tailcall `rt_crc32_ieee_raw_slow`.
 pub fn xa_air_rt_w1f_crc32_ieee_raw_routine() -> Val {
     vec![
         sym("routine"),
@@ -1916,44 +1998,57 @@ pub fn xa_air_rt_w1f_crc32_ieee_raw_routine() -> Val {
                 sym("portable"),
                 vec![
                     sym("if"),
-                    vec![sym("<"), sym("len"), 64],
+                    vec![sym("<"), sym("len"), 16],
                     vec![sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("f"), sym("i64"), vec![sym("call"), "rt_w1f_media_hw_flags"]]],
                     vec![
-                        sym("if"),
-                        vec![sym("!="), vec![sym("and"), sym("f"), 2], 0],
                         vec![
-                            sym("let*"),
+                            sym("f"),
+                            sym("i64"),
                             vec![
-                                vec![sym("n16"), sym("i64"), vec![sym("and"), sym("len"), -16]],
-                                vec![
-                                    sym("crc"),
-                                    sym("i64"),
-                                    vec![
-                                        sym("call"),
-                                        "rt_crc32_ieee_hw",
-                                        vec![sym("and"), sym("seed"), 4294967295],
-                                        sym("base"),
-                                        sym("n16")
-                                    ]
-                                ],
-                                vec![sym("rem"), sym("i64"), vec![sym("-"), sym("len"), sym("n16")]]
-                            ],
-                            vec![sym("if"), vec![sym("=="), sym("rem"), 0], vec![sym("ret"), sym("crc")]],
-                            vec![
-                                sym("tailcall"),
-                                "rt_crc32_ieee_sw",
-                                sym("crc"),
-                                vec![sym("+"), sym("base"), sym("n16")],
-                                sym("rem")
+                                sym("load-acq"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_media_hw_flags"]],
+                                0
                             ]
                         ]
                     ],
-                    vec![sym("tailcall"), "rt_crc32_ieee_sw", sym("seed"), sym("base"), sym("len")]
+                    vec![
+                        sym("if"),
+                        vec![sym("=="), vec![sym("and"), sym("f"), 10], 10],
+                        vec![
+                            sym("tailcall"),
+                            "rt_crc32_ieee_hw",
+                            vec![sym("and"), sym("seed"), 4294967295],
+                            sym("base"),
+                            sym("len"),
+                            sym("f")
+                        ]
+                    ],
+                    vec![sym("tailcall"), "rt_crc32_ieee_raw_slow", sym("seed"), sym("base"), sym("len"), sym("f")]
                 ]
+            ]
+        ]
+    ]
+}
+
+/// Cold sandbox-budget helper for IEEE CRC-32 builtins (keeps the normal hot path frameless / zero-spill).
+pub fn xa_air_rt_w1f_crc32_ieee_sb_routine() -> Val {
+    vec![
+        sym("routine"),
+        "rt_w1f_crc32_ieee_sb",
+        vec![vec![sym("seed"), sym("i64")], vec![sym("base"), sym("i64")], vec![sym("blen"), sym("i64")]],
+        sym("->"),
+        vec![sym("val")],
+        vec![sym("attrs"), sym("noguard"), sym("noinline")],
+        vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), 1, vec![sym("shr"), sym("blen"), 6]]],
+        vec![
+            sym("ret"),
+            vec![
+                sym("fix-word"),
+                vec![sym("shl"), vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")], 3]
             ]
         ]
     ]
@@ -2000,10 +2095,17 @@ pub fn xa_air_rt_w1f_crc32_ieee_u8_vec_routine() -> Val {
                 vec![
                     sym("if"),
                     vec![
-                        sym("or"),
-                        vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("seed_v")], 7], 0],
-                        vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
-                        vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
+                        sym("!="),
+                        vec![
+                            sym("and"),
+                            vec![
+                                sym("or"),
+                                vec![sym("or"), vec![sym("val->i64"), sym("seed_v")], vec![sym("val->i64"), sym("off_v")]],
+                                vec![sym("val->i64"), sym("len_v")]
+                            ],
+                            7
+                        ],
+                        0
                     ],
                     vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
                 ],
@@ -2019,8 +2121,7 @@ pub fn xa_air_rt_w1f_crc32_ieee_u8_vec_routine() -> Val {
                         sym("if"),
                         vec![
                             sym("or"),
-                            vec![sym("<"), sym("off"), 0],
-                            vec![sym("<"), sym("blen"), 0],
+                            vec![sym("<"), vec![sym("or"), sym("off"), sym("blen")], 0],
                             vec![sym("u>"), vec![sym("+"), sym("off"), sym("blen")], sym("vlen")]
                         ],
                         vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
@@ -2034,25 +2135,20 @@ pub fn xa_air_rt_w1f_crc32_ieee_u8_vec_routine() -> Val {
                         ]
                     ],
                     vec![
-                        sym("if"),
-                        vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                        vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), 1, vec![sym("shr"), sym("blen"), 6]]]
-                    ],
-                    vec![
-                        sym("let*"),
+                        sym("let"),
+                        vec![vec![sym("base"), sym("i64"), vec![sym("+"), vec![sym("-"), sym("bw"), 5], 16, sym("off")]]],
                         vec![
-                            vec![
-                                sym("base"),
-                                sym("i64"),
-                                vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("buf_v")], 5], 16, sym("off")]
-                            ],
-                            vec![
-                                sym("crc"),
-                                sym("i64"),
-                                vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")]
-                            ]
+                            sym("if"),
+                            vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                            vec![sym("tailcall"), "rt_w1f_crc32_ieee_sb", sym("seed"), sym("base"), sym("blen")]
                         ],
-                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("crc"), 3]]]
+                        vec![
+                            sym("ret"),
+                            vec![
+                                sym("fix-word"),
+                                vec![sym("shl"), vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")], 3]
+                            ]
+                        ]
                     ]
                 ]
             ]
@@ -2085,10 +2181,17 @@ pub fn xa_air_rt_w1f_crc32_ieee_str_routine() -> Val {
             vec![
                 sym("if"),
                 vec![
-                    sym("or"),
-                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("seed_v")], 7], 0],
-                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("off_v")], 7], 0],
-                    vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("len_v")], 7], 0]
+                    sym("!="),
+                    vec![
+                        sym("and"),
+                        vec![
+                            sym("or"),
+                            vec![sym("or"), vec![sym("val->i64"), sym("seed_v")], vec![sym("val->i64"), sym("off_v")]],
+                            vec![sym("val->i64"), sym("len_v")]
+                        ],
+                        7
+                    ],
+                    0
                 ],
                 vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
             ],
@@ -2105,8 +2208,7 @@ pub fn xa_air_rt_w1f_crc32_ieee_str_routine() -> Val {
                     sym("if"),
                     vec![
                         sym("or"),
-                        vec![sym("<"), sym("off"), 0],
-                        vec![sym("<"), sym("blen"), 0],
+                        vec![sym("<"), vec![sym("or"), sym("off"), sym("blen")], 0],
                         vec![sym("u>"), vec![sym("+"), sym("off"), sym("blen")], sym("slen")]
                     ],
                     vec![sym("progn"), vec![sym("call-void"), "rt_prim_oob"], vec![sym("ret"), vec![None]]]
@@ -2120,25 +2222,20 @@ pub fn xa_air_rt_w1f_crc32_ieee_str_routine() -> Val {
                     ]
                 ],
                 vec![
-                    sym("if"),
-                    vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
-                    vec![sym("call-void"), "rt_w1d_sb_charge", vec![sym("+"), 1, vec![sym("shr"), sym("blen"), 6]]]
-                ],
-                vec![
-                    sym("let*"),
+                    sym("let"),
+                    vec![vec![sym("base"), sym("i64"), vec![sym("+"), vec![sym("-"), sym("sw"), 2], 16, sym("off")]]],
                     vec![
-                        vec![
-                            sym("base"),
-                            sym("i64"),
-                            vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("s_v")], 2], 16, sym("off")]
-                        ],
-                        vec![
-                            sym("crc"),
-                            sym("i64"),
-                            vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")]
-                        ]
+                        sym("if"),
+                        vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                        vec![sym("tailcall"), "rt_w1f_crc32_ieee_sb", sym("seed"), sym("base"), sym("blen")]
                     ],
-                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("crc"), 3]]]
+                    vec![
+                        sym("ret"),
+                        vec![
+                            sym("fix-word"),
+                            vec![sym("shl"), vec![sym("call"), "rt_crc32_ieee_raw", sym("seed"), sym("base"), sym("blen")], 3]
+                        ]
+                    ]
                 ]
             ]
         ]
@@ -8268,7 +8365,9 @@ pub fn xa_air_rt_w1f_routines() -> Val {
             xa_air_rt_w1f_adler32_hw_routine(),
             xa_air_rt_w1f_media_hw_flags_routine(),
             xa_air_rt_w1f_crc32_ieee_sw_routine(),
+            xa_air_rt_w1f_crc32_ieee_raw_slow_routine(),
             xa_air_rt_w1f_crc32_ieee_raw_routine(),
+            xa_air_rt_w1f_crc32_ieee_sb_routine(),
             xa_air_rt_w1f_crc32_ieee_u8_vec_routine(),
             xa_air_rt_w1f_crc32_ieee_str_routine(),
             xa_air_rt_w1f_adler32_sw_routine(),

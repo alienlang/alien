@@ -4112,7 +4112,7 @@ pub fn xa_be_wasm_wasi_imports(wasi: Val) -> Val {
 
 /// Verify user AIR before emitting Wasm, honoring `shake-p` (nil for `--no-shake`).
 /// Lowering marks modules with validated extern-c imports privileged for FFI.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, shake_p: Val) -> Val {
     let ffi_priv_p = (if pairp(exts) { xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") } else { None });
     let check = xa_air_verify_mod_opts(lmod, ffi_priv_p);
@@ -4343,7 +4343,7 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
 }
 
 /// Default-shaking wrapper over `xa-be-wasm-compile-mod-opts` for existing callers.
-// !caps: (!fs-ro !try)
+// !caps: (!fs-ro !exec !try)
 pub fn xa_be_wasm_compile_mod(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, true)
 }

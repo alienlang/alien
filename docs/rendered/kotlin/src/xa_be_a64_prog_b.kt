@@ -4291,23 +4291,25 @@ private fun xaA64mdCrcFoldReg(acc: Any?, src: Any?, dst: Any?, kv: Any?): Any? {
     return Pair(listOf("v-eor", dst, dst, 7L), __th_4)
 }
 
-// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+// 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 private fun xaA64mdCrc32IeeeIr(lbl: Any?): Any? {
     val a0 = run {
         val __th_1 = listOf(listOf("lbl", lbl))
-        val __th_2 = Pair(listOf("ldr-q", 0L, 1L, 0L), __th_1)
-        val __th_3 = Pair(listOf("ldr-q", 1L, 1L, 16L), __th_2)
-        val __th_4 = Pair(listOf("ldr-q", 2L, 1L, 32L), __th_3)
-        val __th_5 = Pair(listOf("ldr-q", 3L, 1L, 48L), __th_4)
-        val __th_6 = Pair(listOf("mvn-r", 0L, 0L), __th_5)
-        val __th_7 = Pair(listOf("ubfm", 0L, 0L, 0L, 31L), __th_6)
-        val __th_8 = Pair(listOf("fmov-dx", 4L, 0L), __th_7)
-        val __th_9 = Pair(listOf("v-eor", 0L, 0L, 4L), __th_8)
-        val __th_10 = Pair(listOf("add-i", 1L, 1L, 64L), __th_9)
-        val __th_11 = Pair(listOf("sub-i", 2L, 2L, 64L), __th_10)
-        val __th_12 = Pair(listOf("cmp-i", 2L, 64L), __th_11)
-        Pair(listOf("bcond", "lo", ".La_crc_f4"), __th_12)
+        val __th_2 = Pair(listOf("cmp-i", 2L, 64L), __th_1)
+        val __th_3 = Pair(listOf("bcond", "lo", ".La_crc_short"), __th_2)
+        val __th_4 = Pair(listOf("ldr-q", 0L, 1L, 0L), __th_3)
+        val __th_5 = Pair(listOf("ldr-q", 1L, 1L, 16L), __th_4)
+        val __th_6 = Pair(listOf("ldr-q", 2L, 1L, 32L), __th_5)
+        val __th_7 = Pair(listOf("ldr-q", 3L, 1L, 48L), __th_6)
+        val __th_8 = Pair(listOf("mvn-r", 0L, 0L), __th_7)
+        val __th_9 = Pair(listOf("ubfm", 0L, 0L, 0L, 31L), __th_8)
+        val __th_10 = Pair(listOf("fmov-dx", 4L, 0L), __th_9)
+        val __th_11 = Pair(listOf("v-eor", 0L, 0L, 4L), __th_10)
+        val __th_12 = Pair(listOf("add-i", 1L, 1L, 64L), __th_11)
+        val __th_13 = Pair(listOf("sub-i", 2L, 2L, 64L), __th_12)
+        val __th_14 = Pair(listOf("cmp-i", 2L, 64L), __th_13)
+        Pair(listOf("bcond", "lo", ".La_crc_f4"), __th_14)
     }
     val a1 = Pair(listOf("lbl", ".La_crc_lp64"), xaA64mdLoadQ(a0, 5L, 5708721108L, 7631803798L))
     val a2 = xaA64mdCrcFoldMem(
@@ -4335,8 +4337,25 @@ private fun xaA64mdCrc32IeeeIr(lbl: Any?): Any? {
         3433693342L
     )
     val a4 = xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(xaA64mdCrcFoldReg(a3, 0L, 1L, 6L), 1L, 2L, 6L), 2L, 3L, 6L)
+    val a4s = xaA64mdLoadQ(
+        run {
+            val __th_1 = a4
+            val __th_2 = Pair(listOf("b", ".La_crc_lp16"), __th_1)
+            val __th_3 = Pair(listOf("lbl", ".La_crc_short"), __th_2)
+            val __th_4 = Pair(listOf("ldr-q", 3L, 1L, 0L), __th_3)
+            val __th_5 = Pair(listOf("mvn-r", 0L, 0L), __th_4)
+            val __th_6 = Pair(listOf("ubfm", 0L, 0L, 0L, 31L), __th_5)
+            val __th_7 = Pair(listOf("fmov-dx", 4L, 0L), __th_6)
+            val __th_8 = Pair(listOf("v-eor", 3L, 3L, 4L), __th_7)
+            val __th_9 = Pair(listOf("add-i", 1L, 1L, 16L), __th_8)
+            Pair(listOf("sub-i", 2L, 2L, 16L), __th_9)
+        },
+        6L,
+        6259578832L,
+        3433693342L
+    )
     val a5 = run {
-        val __th_1 = Pair(listOf("lbl", ".La_crc_lp16"), a4)
+        val __th_1 = Pair(listOf("lbl", ".La_crc_lp16"), a4s)
         val __th_2 = Pair(listOf("cmp-i", 2L, 16L), __th_1)
         val __th_3 = Pair(listOf("bcond", "lo", ".La_crc_red"), __th_2)
         val __th_4 = Pair(listOf("v-pmull", 4L, 3L, 6L), __th_3)

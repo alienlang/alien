@@ -2485,7 +2485,7 @@ function xaObjModmapName(libPfx, hdrPath) {
 }
 
 /** End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes) {
   return xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, null);
 }
@@ -2785,7 +2785,7 @@ function xaObjWasmNosimdCheckCli() {
 }
 
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
-/** @caps (!fs-ro !try) */
+/** @caps (!fs-ro !exec !try) */
 function xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, shk) {
   const isa = xaTgtIsa(td);
   if (al_equal(isa, "x86-64")) {
@@ -2816,19 +2816,19 @@ function xaObjFinishIsa(prep, td, libP, pfx, minos, sdk, nurseryBytes, checkP, s
  * `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
  * evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
  */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash) {
   return xaCompileAirObjOptsIr(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, null);
 }
 
 /** Materialize and verify user AIR before dispatching to the checked native object backend. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObjOptsIr(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP) {
   return xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP, null);
 }
 
 /** `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`). */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP, fpContract) {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
@@ -2875,7 +2875,7 @@ function xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrP
 }
 
 /** End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 function xaCompileAirObj(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, minos, sdk, capsStr, shk, o2, contracts, tcMode) {
   return xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk, capsStr, shk, o2, contracts, tcMode, 4194304n);
 }

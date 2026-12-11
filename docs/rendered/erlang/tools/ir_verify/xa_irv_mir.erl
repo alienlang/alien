@@ -693,7 +693,8 @@ xav_amir_rt_data_global_p(Lbl, C3) ->
             (Lbl =:= "rt_msg_slab_lock") orelse
             (Lbl =:= "rt_msg_slab_head") orelse
             (Lbl =:= "rt_msg_slab_cnt") orelse
-            (Lbl =:= "rt_mmap_tab"));
+            (Lbl =:= "rt_mmap_tab") orelse
+            (Lbl =:= "rt_media_hw_flags"));
         110 -> ((Lbl =:= "rt_node_id") orelse
             (Lbl =:= "rt_next_local_id") orelse
             (Lbl =:= "rt_nur_rsv_base") orelse

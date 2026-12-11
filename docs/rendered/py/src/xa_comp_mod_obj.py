@@ -2344,7 +2344,7 @@ def xa_obj_modmap_name(lib_pfx, hdr_path):
         return "AlienModule"
 
 # End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-# !caps: (!io !fs !try !jit)
+# !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes):
     return xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, None)
 
@@ -2616,7 +2616,7 @@ def xa_obj_wasm_nosimd_check_cli():
     return 0
 
 # Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-# !caps: (!fs-ro !try)
+# !caps: (!fs-ro !exec !try)
 def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, shk):
     isa = xa_tgt_isa(td)
     if al_equal(isa, "x86-64"):
@@ -2643,17 +2643,17 @@ def xa_obj_finish_isa(prep, td, lib_p, pfx, minos, sdk, nursery_bytes, check_p, 
 
 # `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 # evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-# !caps: (!io !fs !try !jit)
+# !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj_opts_stash(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash):
     return xa_compile_air_obj_opts_ir(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, None)
 
 # Materialize and verify user AIR before dispatching to the checked native object backend.
-# !caps: (!io !fs !try !jit)
+# !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj_opts_ir(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, check_p):
     return xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, check_p, None)
 
 # `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-# !caps: (!io !fs !try !jit)
+# !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, modmap_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode, nursery_bytes, allow_stash, check_p, fp_contract):
     td = (xa_tgt_lookup(tgt_desc) if stringp(tgt_desc) else tgt_desc)
     _tchk = (raise_err(("Target error: unknown target: " + str(tgt_desc))) if (td is None) else True)
@@ -2693,7 +2693,7 @@ def xa_compile_air_obj_opts_ir_fpc(forms, tgt_desc, out_obj_path, lib_p, lib_pfx
     return out_obj_path
 
 # End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-# !caps: (!io !fs !try !jit)
+# !caps: (!io !fs !exec !try !jit)
 def xa_compile_air_obj(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, minos, sdk, caps_str, shk, o2, contracts, tc_mode):
     return xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_path, None, minos, sdk, caps_str, shk, o2, contracts, tc_mode, 4194304)
 

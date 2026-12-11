@@ -2485,7 +2485,7 @@ export function xaObjModmapName(libPfx: unknown, hdrPath: unknown): unknown {
 }
 
 /** End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown): unknown {
   return xaCompileAirObjOptsStash(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, null);
 }
@@ -2784,7 +2784,7 @@ export function xaObjWasmNosimdCheckCli(): unknown {
 }
 
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
-/** @caps (!fs-ro !try) */
+/** @caps (!fs-ro !exec !try) */
 export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown, checkP: unknown, shk: unknown): unknown {
   const isa = xaTgtIsa(td);
   if (al_equal(isa, "x86-64")) {
@@ -2815,19 +2815,19 @@ export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: u
  * `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
  * evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
  */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 export function xaCompileAirObjOptsStash(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown): unknown {
   return xaCompileAirObjOptsIr(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, null);
 }
 
 /** Materialize and verify user AIR before dispatching to the checked native object backend. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 export function xaCompileAirObjOptsIr(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown, checkP: unknown): unknown {
   return xaCompileAirObjOptsIrFpc(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, modmapPath, minos, sdk, capsStr, shk, o2, contracts, tcMode, nurseryBytes, allowStash, checkP, null);
 }
 
 /** `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`). */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 export function xaCompileAirObjOptsIrFpc(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown, allowStash: unknown, checkP: unknown, fpContract: unknown): unknown {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
@@ -2874,7 +2874,7 @@ export function xaCompileAirObjOptsIrFpc(forms: unknown, tgtDesc: unknown, outOb
 }
 
 /** End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm. */
-/** @caps (!io !fs !try !jit) */
+/** @caps (!io !fs !exec !try !jit) */
 export function xaCompileAirObj(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown): unknown {
   return xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk, capsStr, shk, o2, contracts, tcMode, 4194304n);
 }

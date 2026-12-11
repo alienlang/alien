@@ -3080,7 +3080,7 @@ xa_obj_modmap_name(LibPfx, HdrPath) ->
     end.
 
 %% End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_compile_air_obj_opts(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, NurseryBytes) ->
     xa_compile_air_obj_opts_stash(
         Forms,
@@ -3447,7 +3447,7 @@ xa_obj_wasm_nosimd_check_cli() ->
     0.
 
 %% Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-% !caps: (!fs-ro !try)
+% !caps: (!fs-ro !exec !try)
 xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes, CheckP, Shk) ->
     Isa = xa_tgt_isa(Td),
     case (Isa =:= "x86-64") of
@@ -3504,7 +3504,7 @@ xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes, CheckP, Shk) ->
 
 %% `xa-compile-air-obj-opts` with `allow-stash` (`--eval-host`): admits the host actor stash ops for the trusted
 %% evaluator, the object-build twin of `xa-compile-air-m4b-elf-eval` (native macOS `build/alien-eval`).
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_compile_air_obj_opts_stash(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, NurseryBytes, AllowStash) ->
     xa_compile_air_obj_opts_ir(
         Forms,
@@ -3527,7 +3527,7 @@ xa_compile_air_obj_opts_stash(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath,
     ).
 
 %% Materialize and verify user AIR before dispatching to the checked native object backend.
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_compile_air_obj_opts_ir(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, NurseryBytes, AllowStash, CheckP) ->
     xa_compile_air_obj_opts_ir_fpc(
         Forms,
@@ -3551,7 +3551,7 @@ xa_compile_air_obj_opts_ir(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, Mo
     ).
 
 %% `xa-compile-air-obj-opts-ir` threading explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil`).
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_compile_air_obj_opts_ir_fpc(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, ModmapPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode, NurseryBytes, AllowStash, CheckP, FpContract) ->
     Td = case is_list(TgtDesc) of
         true -> xa_tgt_lookup(TgtDesc);
@@ -3622,7 +3622,7 @@ xa_compile_air_obj_opts_ir_fpc(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath
     OutObjPath.
 
 %% End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
-% !caps: (!io !fs !try !jit)
+% !caps: (!io !fs !exec !try !jit)
 xa_compile_air_obj(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath, Minos, Sdk, CapsStr, Shk, O2, Contracts, TcMode) ->
     xa_compile_air_obj_opts(
         Forms,

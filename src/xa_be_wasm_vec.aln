@@ -141,7 +141,7 @@
         (cons 'exports '(("check" 0 3) ("memory" 2 0)))))))
 
 ;; Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
-(def- xa-be-wasm-fpx-fixture-bytes (src) (!io !fs-ro !try !jit)
+(def- xa-be-wasm-fpx-fixture-bytes (src) (!io !fs-ro !exec !try !jit)
   (let* ((parsed (xa-air-parse-str src))
          (raw (if (xa-air-err-p parsed) (error (cdr parsed)) (cdr parsed)))
          (verified (xa-air-m4b-require-verified (xa-air-verify-mod-opts raw t)))
@@ -155,7 +155,7 @@
     (xa-be-wasm-compile-mod (nth 0 p) m (nth 2 p) (nth 3 p) (nth 4 p) nil "" nil (nth 6 p) td 65536)))
 
 ;; Write the signed-dot encoding fixture or a full-runtime FP regression fixture.
-(def xa-be-wasm-sdot-fixture-cli () (!io !fs !try !jit)
+(def xa-be-wasm-sdot-fixture-cli () (!io !fs !exec !try !jit)
   (let* ((args (xa-obj-cli-after-dd (sys-argv)))
          (src (read-file (car args))))
     (xa-obj-write-file (nth 1 args) (if (nth 2 args) (xa-be-wasm-fpx-fixture-bytes src) (xa-be-wasm-sdot-fixture-bytes src)))
@@ -462,8 +462,66 @@
                  xa-emit-exports-term-onto))))
     (if (null (get ref-final "xa_prof_table")) t0 (xa-emit-data-prof-table mod t0))))
 
+;; True when data label `nm` belongs to a strictly immutable, read-only static constant family safe to deduplicate.
+(def- xa-be-wasm-imm-lbl-p (nm)
+  (and (stringp nm)
+       (or (string-eq-at nm 0 "xstr_")
+           (string-eq-at nm 0 "xsymn_")
+           (string-eq-at nm 0 "xbign_")
+           (string-eq-at nm 0 "xen_")
+           (string-eq-at nm 0 "xbw_df64_")
+           (string-eq-at nm 0 "xbw_qsf64_")
+           (string-eq-at nm 0 "xbw_dtv_"))))
+
+;; Collect pure payload ops (`46`/`48`/`49`) immediately following an immutable label, returning `(list ok? payload rest)`.
+(def- xa-be-wasm-dedup-take (xs acc)
+  (if (null xs)
+    (list (not (null acc)) (reverse acc) nil)
+    (let ((op (car (car xs))))
+      (cond
+        ((or (fx= op 0) (fx= op 50) (fx= op 51))
+         (list (not (null acc)) (reverse acc) xs))
+        ((or (fx= op 46) (fx= op 48) (fx= op 49))
+         (xa-be-wasm-dedup-take (cdr xs) (cons (car xs) acc)))
+        (t (list nil nil xs))))))
+
+;; Deduplicate identical immutable static data blobs in normalized forward data IR `xs`, returning `(cons new-xs aliases)`.
+(def xa-be-wasm-dedup-loop (xs pend-al seen aliases acc)
+  (if (null xs)
+    (cons (reverse acc) aliases)
+    (let* ((x (car xs))
+           (op (car x)))
+      (cond
+        ((or (fx= op 50) (fx= op 51))
+         (xa-be-wasm-dedup-loop (cdr xs) op seen aliases (cons x acc)))
+        ((and (fx= op 0) (xa-be-wasm-imm-lbl-p (nth 1 x)))
+         (let* ((lbl (nth 1 x))
+                (tk (xa-be-wasm-dedup-take (cdr xs) nil)))
+           (if (not (nth 0 tk))
+             (xa-be-wasm-dedup-loop (cdr xs) 0 seen aliases (cons x acc))
+             (let* ((al
+                      (cond
+                        ((fx> pend-al 0) pend-al)
+                        ((string-eq-at lbl 0 "xstr_") 50)
+                        (t 0)))
+                    (key (format-sexp (cons al (nth 1 tk))))
+                    (canon (get seen key)))
+               (if (null canon)
+                 (xa-be-wasm-dedup-loop (nth 2 tk) 0 (put seen key lbl) aliases
+                   (xa-rev-prepend (nth 1 tk) (cons x acc)))
+                 (xa-be-wasm-dedup-loop (nth 2 tk) 0 seen (put aliases lbl canon) acc))))))
+        (t (xa-be-wasm-dedup-loop (cdr xs) 0 seen aliases (cons x acc)))))))
+
+;; Bind deduplicated alias labels in `aliases` to their canonical label addresses in `amap`.
+(def- xa-be-wasm-apply-aliases (ks aliases amap)
+  (if (null ks)
+    amap
+    (let* ((lbl (car ks))
+           (a (get amap (get aliases lbl))))
+      (xa-be-wasm-apply-aliases (cdr ks) aliases (if (null a) amap (put amap lbl a))))))
+
 ;; Jointly shake wasm32 functions, runtime `.data`, pooled raw data, static closures, and interned strings.
-;; Returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
+;; Deduplicates identical immutable static data blobs and returns `(list segs amap ffi-base ffi-limit mmap-base mc4 live-seen)`.
 (def xa-be-wasm-layout-data-shaken (pre-recs nimp export-fidxs bclo-refs mc3)
   (let* ((mod (get mc3 "cmod"))
          (oob-fidx (xa-be-wasm-fidx "rt_wasm_oob_trap" mc3))
@@ -492,13 +550,17 @@
                   (xa-rev-prepend (reverse tail-rev))
                   reverse
                   xa-norm-insts))
-         (data-all (xa-append-fast rtdata (xa-append-fast udata owndata)))
+         (data-raw (xa-append-fast rtdata (xa-append-fast udata owndata)))
+         (dd (xa-be-wasm-dedup-loop data-raw 0 (map) (map) nil))
+         (data-all (car dd))
+         (daliases (cdr dd))
          (base (xa-be-wasm-data-base mc3b))
          (p1 (xa-be-wasm-data-pass1 data-all base (map)))
          (ffi-base (xa-be-wasm-align (car p1) 65536))
          (ffi-limit (+ ffi-base (xa-be-wasm-ffi-size mc3b)))
          (mmap-base ffi-limit)
-         (amap (->> (cdr p1)
+         (amap0 (xa-be-wasm-apply-aliases (map-keys daliases) daliases (cdr p1)))
+         (amap (->> amap0
                  (xa-be-wasm-mput "rt_wasm_scratch_cells" (xa-be-wasm-scratch mc3b))
                  (xa-be-wasm-mput "rt_wasm_mmap_base" mmap-base)
                  (xa-be-wasm-mput "rt_wasm_ffi_base" ffi-base)
@@ -506,23 +568,6 @@
          (p2 (xa-be-wasm-data-pass2 data-all base amap mc3b nil))
          (segs (xa-be-wasm-segments (reverse (car p2)) base)))
     (list segs amap ffi-base ffi-limit mmap-base (cdr p2) live-seen)))
-
-;; Finish live records and thunks into post-processed funcs; provably unreachable pre-recs become empty stubs.
-(def xa-be-wasm-finish-funcs-live (recs idx thunk-base live-seen amap mc acc names)
-  (if (null recs)
-    (list (reverse acc) mc (reverse names))
-    (let ((r (car recs)))
-      (if (and (fx< idx thunk-base) (null (get live-seen idx)))
-        (xa-be-wasm-finish-funcs-live (cdr recs) (fx+ idx 1) thunk-base live-seen amap mc
-          (cons (list 0 nil nil nil nil) acc) (cons (nth 0 r) names))
-        (let* ((tr (xa-be-wasm-type-idx (nth 1 r) (nth 2 r) mc))
-               (np (xa-obj-wasm-len (nth 1 r)))
-               (res0 (xa-be-wasm-resolve-body (nth 4 r) amap (get mc "thunks") nil))
-               (res1 (xa-be-wasm-peep-setget res0 np))
-               (pp (xa-obj-wasm-pp-body res1 np (nth 3 r) (nth 2 r) (xa-be-wasm-fidx "rt_wasm_oob_trap" mc))))
-          (xa-be-wasm-finish-funcs-live (cdr recs) (fx+ idx 1) thunk-base live-seen amap (cdr tr)
-            (cons (list (car tr) (nth 2 pp) (nth 0 pp) (nth 1 pp) (nth 3 pp)) acc)
-            (cons (nth 0 r) names)))))))
 
 ;;; ============================================================================
 ;;; Wasm32 User AIR Shaking, Closed-World Subtype Analysis & Compact Runtime Diet
@@ -1547,34 +1592,6 @@
      (let* ((r (xa-obj-wasm-pp-uleb (cdr xs) 0 1)) (idx (car r)) (c (get tc idx)))
        (xa-be-wasm-peep-count (cdr r) gc sc (put tc idx (if (null c) 1 (fx+ c 1))))))
     (t (xa-be-wasm-peep-count (car (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) nil)) gc sc tc))))
-
-;; Remove adjacent `local.set L; local.get L` pairs whenever `L >= np` has exactly 1 set, 1 get, and 0 tees.
-(def- xa-be-wasm-peep-rw (xs np gc sc tc acc)
-  (cond
-    ((null xs) (reverse acc))
-    ((pairp (car xs)) (xa-be-wasm-peep-rw (cdr xs) np gc sc tc (cons (car xs) acc)))
-    ((fx= (car xs) 33)
-     (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
-            (idx (car r1))
-            (rest (cdr r1))
-            (sk (xa-obj-wasm-pp-skip-dbg rest acc))
-            (rest2 (car sk)))
-       (if (and (fx>= idx np) (equal (get sc idx) 1) (equal (get gc idx) 1) (null (get tc idx))
-                (pairp rest2) (not (pairp (car rest2))) (fx= (car rest2) 32))
-         (let ((r2 (xa-obj-wasm-pp-uleb (cdr rest2) 0 1)))
-           (if (fx= (car r2) idx)
-             (xa-be-wasm-peep-rw (cdr r2) np gc sc tc (cdr sk))
-             (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
-               (xa-be-wasm-peep-rw (car cp) np gc sc tc (cdr cp)))))
-         (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
-           (xa-be-wasm-peep-rw (car cp) np gc sc tc (cdr cp))))))
-    (t (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
-         (xa-be-wasm-peep-rw (car cp) np gc sc tc (cdr cp))))))
-
-;; Run the single-use adjacent `local.set L; local.get L` elimination peephole on a resolved forward Wasm body.
-(def xa-be-wasm-peep-setget (body np)
-  (let ((cnt (xa-be-wasm-peep-count body (map) (map) (map))))
-    (xa-be-wasm-peep-rw body np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil)))
 
 ;; Wave 2 outlined compact helper stub specs (registered at low indices < 128 for 2-byte calls).
 (def xa-be-wasm-diet-stub-specs ()

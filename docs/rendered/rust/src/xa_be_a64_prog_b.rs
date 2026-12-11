@@ -4062,24 +4062,26 @@ fn xa_a64md_crc_fold_reg(acc: Val, src: Val, dst: Val, kv: Val) -> Val {
     cons(vec![sym("v-eor"), dst, dst, 7], __th_4)
 }
 
-/// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16) -> x0=crc_u32` (len16 >= 64, multiple of 16).
-/// 4-way 64-byte PMULL/PMULL2 folding + 16-byte fold + Barrett reduction for IEEE 0xEDB88320 (caller-saved only).
+/// Emit `rt_crc32_ieee_hw(x0=seed_u32, x1=ptr, x2=len16, x3=mode) -> x0=crc_u32` (len16 >= 16, multiple of 16).
+/// 4-way 64-byte PMULL/PMULL2 folding (>= 64B) or short 16-byte fold (16..48B) + Barrett reduction for IEEE 0xEDB88320.
 // local
 fn xa_a64md_crc32_ieee_ir(lbl: Val) -> Val {
     let a0 = {
         let __th_1 = vec![vec![sym("lbl"), lbl]];
-        let __th_2 = cons(vec![sym("ldr-q"), 0, 1, 0], __th_1);
-        let __th_3 = cons(vec![sym("ldr-q"), 1, 1, 16], __th_2);
-        let __th_4 = cons(vec![sym("ldr-q"), 2, 1, 32], __th_3);
-        let __th_5 = cons(vec![sym("ldr-q"), 3, 1, 48], __th_4);
-        let __th_6 = cons(vec![sym("mvn-r"), 0, 0], __th_5);
-        let __th_7 = cons(vec![sym("ubfm"), 0, 0, 0, 31], __th_6);
-        let __th_8 = cons(vec![sym("fmov-dx"), 4, 0], __th_7);
-        let __th_9 = cons(vec![sym("v-eor"), 0, 0, 4], __th_8);
-        let __th_10 = cons(vec![sym("add-i"), 1, 1, 64], __th_9);
-        let __th_11 = cons(vec![sym("sub-i"), 2, 2, 64], __th_10);
-        let __th_12 = cons(vec![sym("cmp-i"), 2, 64], __th_11);
-        cons(vec![sym("bcond"), "lo", ".La_crc_f4"], __th_12)
+        let __th_2 = cons(vec![sym("cmp-i"), 2, 64], __th_1);
+        let __th_3 = cons(vec![sym("bcond"), "lo", ".La_crc_short"], __th_2);
+        let __th_4 = cons(vec![sym("ldr-q"), 0, 1, 0], __th_3);
+        let __th_5 = cons(vec![sym("ldr-q"), 1, 1, 16], __th_4);
+        let __th_6 = cons(vec![sym("ldr-q"), 2, 1, 32], __th_5);
+        let __th_7 = cons(vec![sym("ldr-q"), 3, 1, 48], __th_6);
+        let __th_8 = cons(vec![sym("mvn-r"), 0, 0], __th_7);
+        let __th_9 = cons(vec![sym("ubfm"), 0, 0, 0, 31], __th_8);
+        let __th_10 = cons(vec![sym("fmov-dx"), 4, 0], __th_9);
+        let __th_11 = cons(vec![sym("v-eor"), 0, 0, 4], __th_10);
+        let __th_12 = cons(vec![sym("add-i"), 1, 1, 64], __th_11);
+        let __th_13 = cons(vec![sym("sub-i"), 2, 2, 64], __th_12);
+        let __th_14 = cons(vec![sym("cmp-i"), 2, 64], __th_13);
+        cons(vec![sym("bcond"), "lo", ".La_crc_f4"], __th_14)
     };
     let a1 = cons(vec![sym("lbl"), ".La_crc_lp64"], xa_a64md_load_q(a0, 5, 5708721108, 7631803798));
     let a2 = xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(xa_a64md_crc_fold_mem(a1, 0, 5, 0), 1, 5, 16), 2, 5, 32), 3, 5, 48);
@@ -4092,8 +4094,20 @@ fn xa_a64md_crc32_ieee_ir(lbl: Val) -> Val {
         cons(vec![sym("lbl"), ".La_crc_f4"], __th_5)
     }, 6, 6259578832, 3433693342);
     let a4 = xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(xa_a64md_crc_fold_reg(a3, 0, 1, 6), 1, 2, 6), 2, 3, 6);
+    let a4s = xa_a64md_load_q({
+        let __th_1 = a4;
+        let __th_2 = cons(vec![sym("b"), ".La_crc_lp16"], __th_1);
+        let __th_3 = cons(vec![sym("lbl"), ".La_crc_short"], __th_2);
+        let __th_4 = cons(vec![sym("ldr-q"), 3, 1, 0], __th_3);
+        let __th_5 = cons(vec![sym("mvn-r"), 0, 0], __th_4);
+        let __th_6 = cons(vec![sym("ubfm"), 0, 0, 0, 31], __th_5);
+        let __th_7 = cons(vec![sym("fmov-dx"), 4, 0], __th_6);
+        let __th_8 = cons(vec![sym("v-eor"), 3, 3, 4], __th_7);
+        let __th_9 = cons(vec![sym("add-i"), 1, 1, 16], __th_8);
+        cons(vec![sym("sub-i"), 2, 2, 16], __th_9)
+    }, 6, 6259578832, 3433693342);
     let a5 = {
-        let __th_1 = cons(vec![sym("lbl"), ".La_crc_lp16"], a4);
+        let __th_1 = cons(vec![sym("lbl"), ".La_crc_lp16"], a4s);
         let __th_2 = cons(vec![sym("cmp-i"), 2, 16], __th_1);
         let __th_3 = cons(vec![sym("bcond"), "lo", ".La_crc_red"], __th_2);
         let __th_4 = cons(vec![sym("v-pmull"), 4, 3, 6], __th_3);
