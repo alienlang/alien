@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 116 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_strtab_add_blk/2, xa_obj_elf_strtab_finish/1, xa_obj_elf_blk_finish/1, xa_obj_elf_push_sym/7, xa_obj_elf_symblk_push/7, xa_obj_elf_emit_def_syms_blk/4, xa_obj_elf_emit_ext_syms_blk/5, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_relablk_push/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_decode_a64_treloc/4, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_trelocs_str/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_emit_drelocs_str/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_entry_func_p/1, xa_obj_elf_func_offs/2, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_elf_size_funcs/3, xa_obj_prune_bss_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2]).
+-export([xa_obj_mk_bundle/15, xa_obj_b_arch/1, xa_obj_b_os/1, xa_obj_b_fmt/1, xa_obj_b_lib_p/1, xa_obj_b_lib_pfx/1, xa_obj_b_minos/1, xa_obj_b_sdk/1, xa_obj_b_text/1, xa_obj_b_data/1, xa_obj_b_bss/1, xa_obj_b_trelocs/1, xa_obj_b_drelocs/1, xa_obj_b_locals/1, xa_obj_b_globals/1, xa_obj_b_exts/1, xa_obj_mk_treloc/6, xa_obj_tr_off/1, xa_obj_tr_kind/1, xa_obj_tr_skind/1, xa_obj_tr_sname/1, xa_obj_tr_addend/1, xa_obj_tr_nextoff/1, xa_obj_mk_dreloc/4, xa_obj_dr_off/1, xa_obj_dr_skind/1, xa_obj_dr_sname/1, xa_obj_dr_addend/1, xa_obj_mk_sym/5, xa_obj_sym_name/1, xa_obj_sym_sec/1, xa_obj_sym_off/1, xa_obj_sym_size/1, xa_obj_sym_kind/1, xa_obj_sym_display_name/1, xa_obj_lbl_name/1, xa_obj_lbl_off/2, xa_obj_num_lbl_def/5, xa_obj_map_num_trelocs/6, xa_obj_map_num_drelocs/6, xa_obj_elf_push_u16/2, xa_obj_elf_push_u32/2, xa_obj_elf_push_u64/2, xa_obj_elf_push_zeros/2, xa_obj_elf_push_str_loop/4, xa_obj_elf_push_cstr/2, xa_obj_elf_close_blk/2, xa_obj_elf_join_done/1, xa_obj_elf_u64_str/1, xa_obj_elf_blist_str_loop/4, xa_obj_elf_vec_str_loop/6, xa_obj_elf_payload_str/1, xa_obj_elf_zeros_str/1, xa_obj_elf_push_bytes_list/2, xa_obj_elf_push_vec_loop/4, xa_obj_elf_payload_len/1, xa_obj_elf_push_payload/2, xa_obj_elf_align/2, xa_obj_elf_sec_shndx/1, xa_obj_elf_sec_size/4, xa_obj_elf_sym_type/1, xa_obj_elf_insert_sorted/3, xa_obj_elf_sort_unique_strs/2, xa_obj_elf_index_locals/5, xa_obj_elf_check_globals/5, xa_obj_elf_check_exts/2, xa_obj_elf_strtab_add/2, xa_obj_elf_strtab_add_blk/2, xa_obj_elf_strtab_finish/1, xa_obj_elf_blk_finish/1, xa_obj_elf_push_sym/7, xa_obj_elf_symblk_push/7, xa_obj_elf_emit_def_syms_blk/4, xa_obj_elf_emit_ext_syms_blk/5, xa_obj_elf_emit_def_syms/4, xa_obj_elf_emit_ext_syms/5, xa_obj_elf_push_rela/5, xa_obj_elf_relablk_push/5, xa_obj_elf_chk_pic_addend/2, xa_obj_elf_resolve_local/3, xa_obj_elf_resolve_ext/2, xa_obj_elf_decode_x64_treloc/4, xa_obj_elf_emit_x64_treloc/5, xa_obj_elf_decode_a64_treloc/4, xa_obj_elf_emit_a64_treloc/5, xa_obj_elf_emit_trelocs/6, xa_obj_elf_emit_trelocs_str/6, xa_obj_elf_emit_drelocs/6, xa_obj_elf_emit_drelocs_str/6, xa_obj_elf_push_ehdr/5, xa_obj_elf_push_shdr/11, xa_obj_elf_private_lbl_p/1, xa_obj_elf_filter_locals/3, xa_obj_elf_entry_func_p/1, xa_obj_elf_func_offs/2, xa_obj_elf_merge_ints/3, xa_obj_elf_merge_runs/2, xa_obj_elf_sort_runs/1, xa_obj_elf_sort_ints/1, xa_obj_elf_singletons/2, xa_obj_elf_next_map/3, xa_obj_elf_size_funcs/3, xa_obj_prune_bss_bundle/1, xa_obj_elf_emit/1, xa_obj_bytes_to_strs/2, xa_obj_write_file/2, xa_ffi_cstr_clone_one/7]).
 
 %% Construct a unified relocatable object bundle consumed by ELF64 and Mach-O emitters.
 xa_obj_mk_bundle(Arch, Os, ObjFmt, LibP, LibPfx, Minos, Sdk, TextBytes, DataBytes, BssSize, TextRelocs, DataRelocs, LocalDefs, GlobalDefs, ExtSyms) ->
@@ -1504,6 +1504,1327 @@ xa_obj_write_file(Path, ByteList) ->
         false -> xa_obj_elf_blist_str_loop(ByteList, nil, 0, nil)
     end,
     write_file(Path, Bin).
+
+%% Report whether GPR `r` is a SysV callee-saved register allowed in a framed prologue save list (excluding rbp/rsp).
+% local
+xa_ffi_cstr_csave_reg_p(R) ->
+    case is_number(R) of true -> xa_be_x64_leaf_in_p(R, [3, 12, 13, 14, 15]); false -> nil end.
+
+%% Report whether GPR `r` is volatile or saved by the function's own prologue.
+% local
+xa_ffi_cstr_reg_ok_p(R, Allowed) ->
+    case is_number(R) of
+        true ->
+            case xa_be_x64_leaf_reg_ok_p(R) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_be_x64_leaf_in_p(R, Allowed)
+            end;
+        false -> nil
+    end.
+
+%% Parse optional counted/NHR frame prologue right after entry label & stripped stack guard.
+%% Returns `(list framed-p saved-pairs pro-ir rest)` or `'fail`.
+% local
+xa_ffi_cstr_parse_pro_push(Xs, SlotOff, Saved, Pro) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_car(Xs)) andalso
+        (al_car(al_car(Xs)) =:= 18) andalso
+        al_truthy(xa_ffi_cstr_csave_reg_p(al_nth(1, al_car(Xs))))) of
+        true -> xa_ffi_cstr_parse_pro_push(
+            al_cdr(Xs),
+            al_wrap((SlotOff - 8)),
+            al_cons(al_cons(al_nth(1, al_car(Xs)), SlotOff), Saved),
+            al_cons(al_car(Xs), Pro)
+        );
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            al_pairp(al_car(Xs)) andalso
+            (al_car(al_car(Xs)) =:= 20) andalso
+            is_number(al_nth(1, al_car(Xs)))) of
+            true -> xa_ffi_cstr_parse_pro_push(al_cdr(Xs), al_wrap((SlotOff - 8)), Saved, al_cons(al_car(Xs), Pro));
+            false -> [Xs, Saved, Pro]
+        end
+    end.
+
+%% Parse optional `sub rsp, imm` and raw callee-saved saves `mov [rbp + neg], reg` at end of prologue.
+% local
+xa_ffi_cstr_parse_pro_raw(Xs, Saved, Pro) ->
+    case ((is_list(Xs) andalso Xs =/= []) andalso
+        al_pairp(al_car(Xs)) andalso
+        (al_car(al_car(Xs)) =:= 3) andalso
+        (al_nth(1, al_car(Xs)) =:= 5) andalso
+        is_number(al_nth(2, al_car(Xs))) andalso
+        (al_nth(2, al_car(Xs)) < 0) andalso
+        al_truthy(xa_ffi_cstr_csave_reg_p(al_nth(3, al_car(Xs))))) of
+        true -> xa_ffi_cstr_parse_pro_raw(
+            al_cdr(Xs),
+            al_cons(al_cons(al_nth(3, al_car(Xs)), al_nth(2, al_car(Xs))), Saved),
+            al_cons(al_car(Xs), Pro)
+        );
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            al_pairp(al_car(Xs)) andalso
+            (al_car(al_car(Xs)) =:= 142) andalso
+            (al_nth(1, al_car(Xs)) =:= 5) andalso
+            is_number(al_nth(2, al_car(Xs))) andalso
+            (al_nth(2, al_car(Xs)) < 0)) of
+            true -> xa_ffi_cstr_parse_pro_raw(al_cdr(Xs), Saved, al_cons(al_car(Xs), Pro));
+            false -> [Xs, Saved, Pro]
+        end
+    end.
+
+%% Parse optional standard Alien frame prologue from `xs`; returns `(list framed-p saved-pairs pro-ir rest)` or `'fail`.
+% local
+xa_ffi_cstr_parse_prologue(Xs) ->
+    case (not ((is_list(Xs) andalso Xs =/= []) andalso (al_car(Xs) =:= [18, 5]))) of
+        true -> [nil, nil, nil, Xs];
+        false -> case (not (al_pairp(al_cdr(Xs)) andalso
+            (al_nth(1, Xs) =:= [1, 5, 4]) andalso
+            al_pairp(al_cdr(al_cdr(Xs))) andalso
+            al_pairp(al_nth(2, Xs)) andalso
+            (al_car(al_nth(2, Xs)) =:= 20))) of
+            true -> fail;
+            false -> P0 = [al_nth(2, Xs), al_nth(1, Xs), al_nth(0, Xs)],
+            P1 = xa_ffi_cstr_parse_pro_push(al_cdr(al_cdr(al_cdr(Xs))), -16, nil, P0),
+            R1 = al_nth(0, P1),
+            HasSub = ((is_list(R1) andalso R1 =/= []) andalso
+                al_pairp(al_car(R1)) andalso
+                (al_car(al_car(R1)) =:= 12) andalso
+                (al_nth(1, al_car(R1)) =:= 4) andalso
+                is_number(al_nth(2, al_car(R1))) andalso
+                (al_nth(2, al_car(R1)) > 0) andalso
+                (al_nth(2, al_car(R1)) =< 2048)),
+            R2 = case al_truthy(HasSub) of
+                true -> al_cdr(R1);
+                false -> R1
+            end,
+            Pro2 = case al_truthy(HasSub) of
+                true -> al_cons(al_car(R1), al_nth(2, P1));
+                false -> al_nth(2, P1)
+            end,
+            P2 = xa_ffi_cstr_parse_pro_raw(R2, al_nth(1, P1), Pro2),
+            [true, lists:reverse(al_nth(1, P2)), lists:reverse(al_nth(2, P2)), al_nth(0, P2)]
+        end
+    end.
+
+%% Extract just the register numbers from `saved-pairs` `((reg . off) ...)`.
+% local
+xa_ffi_cstr_saved_regs(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Acc;
+        false -> xa_ffi_cstr_saved_regs(al_cdr(Pairs), al_cons(al_car(al_car(Pairs)), Acc))
+    end.
+
+%% Check whether a non-entry MIR block unconditionally executes a cold bailout `call`/`jmp` before any other exit.
+% local
+xa_ffi_cstr_mir_bail_blk_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_leaf_stack_chk_p(Xs)) of
+            true -> xa_ffi_cstr_mir_bail_blk_p(al_cdr(al_cdr(al_cdr(Xs))));
+            false -> case (not al_pairp(al_car(Xs))) of
+                true -> nil;
+                false -> Op = al_car(al_car(Xs)),
+                case ((Op =:= 9) orelse (Op =:= 7)) of
+                    true -> xa_ffi_cstr_rt_bail_p(al_nth(1, al_car(Xs)));
+                    false -> case ((Op =:= 5) orelse (Op =:= 6) orelse (Op =:= 8) orelse (Op =:= 21)) of
+                        true -> nil;
+                        false -> xa_ffi_cstr_mir_bail_blk_p(al_cdr(Xs))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Map MIR call/tail-jump target `tgt` to either a whitelisted `rt_lib_cstr_*` helper or a cloned user label in `cl-map`.
+% local
+xa_ffi_cstr_map_callee(Tgt, ClMap) ->
+    Rt = xa_ffi_cstr_rt_map(Tgt),
+    case (not (Rt =:= nil orelse Rt =:= [])) of
+        true -> Rt;
+        false -> maps:get(Tgt, ClMap, nil)
+    end.
+
+%% Report whether flags in `live` are dead starting at `xs` (supporting frame/string loads and calls).
+% local
+xa_ffi_cstr_flags_dead_p(Xs, Live, Tails, Seen) ->
+    case (Live =:= nil orelse Live =:= []) of
+        true -> true;
+        false -> case ((Xs =:= nil orelse Xs =:= []) orelse (not al_pairp(al_car(Xs)))) of
+            true -> nil;
+            false -> case ((al_car(al_car(Xs)) =:= 21) orelse (al_car(al_car(Xs)) =:= 9)) of
+                true -> true;
+                false -> case (al_car(al_car(Xs)) =:= 0) of
+                    true -> case maps:is_key(al_nth(1, al_car(Xs)), Seen) of
+                        true -> nil;
+                        false -> xa_ffi_cstr_flags_dead_p(al_cdr(Xs), Live, Tails, al_put(Seen, al_nth(1, al_car(Xs)), true))
+                    end;
+                    false -> case al_truthy(xa_be_x64_leaf_in_p(al_car(al_car(Xs)), [7, 8])) of
+                        true -> Tg = al_nth(1, al_car(Xs)),
+                        case maps:is_key(Tg, Seen) of
+                            true -> nil;
+                            false -> case maps:is_key(Tg, Tails) of
+                                true -> xa_ffi_cstr_flags_dead_p(maps:get(Tg, Tails, nil), Live, Tails, al_put(Seen, Tg, true));
+                                false -> true
+                            end
+                        end;
+                        false -> case al_truthy(xa_be_x64_leaf_flags_use_p(al_car(Xs))) of
+                            true -> nil;
+                            false -> case al_truthy(xa_be_x64_leaf_in_p(al_car(al_car(Xs)), [2, 3, 15, 18, 19, 20, 38, 40, 142])) of
+                                true -> xa_ffi_cstr_flags_dead_p(al_cdr(Xs), Live, Tails, Seen);
+                                false -> case al_truthy(xa_be_x64_leaf_in_p(
+                                    al_car(al_car(Xs)),
+                                    [
+                                        1,
+                                        4,
+                                        10,
+                                        11,
+                                        12,
+                                        13,
+                                        14,
+                                        16,
+                                        22,
+                                        23,
+                                        24,
+                                        25,
+                                        26,
+                                        27,
+                                        28,
+                                        31,
+                                        32,
+                                        33,
+                                        34,
+                                        35,
+                                        36,
+                                        37,
+                                        51,
+                                        191,
+                                        56,
+                                        57,
+                                        58,
+                                        61,
+                                        62,
+                                        67,
+                                        69,
+                                        77,
+                                        78,
+                                        79,
+                                        80,
+                                        83,
+                                        86,
+                                        87,
+                                        88,
+                                        89,
+                                        90,
+                                        91,
+                                        92,
+                                        94,
+                                        152,
+                                        168,
+                                        184,
+                                        185,
+                                        189,
+                                        195,
+                                        137,
+                                        183,
+                                        138,
+                                        207,
+                                        139,
+                                        141,
+                                        145,
+                                        148,
+                                        163
+                                    ]
+                                )) of
+                                    true -> xa_ffi_cstr_flags_dead_p(
+                                        al_cdr(Xs),
+                                        xa_be_x64_leaf_minus(Live, xa_be_x64_leaf_flags_def(al_car(Xs)), nil),
+                                        Tails,
+                                        Seen
+                                    );
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Report whether MIR instruction `ins` may read GPR `r` (supporting memory loads/stores, calls, and frame ops).
+% local
+xa_ffi_cstr_reads_reg_p(Ins, R) ->
+    Op = al_car(Ins),
+    case al_truthy(xa_be_x64_leaf_in_p(
+        Op,
+        [
+            0,
+            4,
+            5,
+            6,
+            7,
+            8,
+            15,
+            16,
+            19,
+            20,
+            21,
+            51,
+            80,
+            83,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            94,
+            152,
+            168,
+            184,
+            185,
+            191,
+            195
+        ]
+    )) of
+        true -> nil;
+        false -> case (Op =:= 9) of
+            true -> xa_be_x64_leaf_reg_ok_p(R);
+            false -> case ((Op =:= 2) orelse (Op =:= 38)) of
+                true -> (al_nth(2, Ins) =:= R);
+                false -> case (Op =:= 3) of
+                    true -> ((al_nth(1, Ins) =:= R) orelse (al_nth(3, Ins) =:= R));
+                    false -> case ((Op =:= 142) orelse (Op =:= 18)) of
+                        true -> (al_nth(1, Ins) =:= R);
+                        false -> case (Op =:= 40) of
+                            true -> ((al_nth(2, Ins) =:= R) orelse (al_nth(3, Ins) =:= R));
+                            false -> xa_be_x64_leaf_reads_reg_p(Ins, R)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Report whether MIR instruction `ins` may write GPR `r`.
+% local
+xa_ffi_cstr_writes_reg_p(Ins, R) ->
+    Op = al_car(Ins),
+    case al_truthy(xa_be_x64_leaf_in_p(
+        Op,
+        [
+            0,
+            3,
+            5,
+            6,
+            7,
+            8,
+            10,
+            13,
+            18,
+            20,
+            21,
+            22,
+            28,
+            51,
+            79,
+            83,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            92,
+            94,
+            142,
+            152,
+            168,
+            184,
+            185,
+            191,
+            195
+        ]
+    )) of
+        true -> nil;
+        false -> case (Op =:= 9) of
+            true -> xa_be_x64_leaf_reg_ok_p(R);
+            false -> case al_truthy(xa_be_x64_leaf_in_p(Op, [76, 140, 145])) of
+                true -> (al_nth(2, Ins) =:= R);
+                false -> case al_truthy(xa_be_x64_leaf_in_p(
+                    Op,
+                    [
+                        1,
+                        2,
+                        4,
+                        11,
+                        12,
+                        14,
+                        15,
+                        16,
+                        19,
+                        23,
+                        24,
+                        25,
+                        26,
+                        27,
+                        29,
+                        30,
+                        31,
+                        32,
+                        33,
+                        34,
+                        35,
+                        36,
+                        37,
+                        38,
+                        40,
+                        56,
+                        57,
+                        58,
+                        61,
+                        62,
+                        67,
+                        69,
+                        77,
+                        78,
+                        80,
+                        137,
+                        138,
+                        139,
+                        141,
+                        148,
+                        163,
+                        183,
+                        189,
+                        207
+                    ]
+                )) of
+                    true -> (al_nth(1, Ins) =:= R);
+                    false -> true
+                end
+            end
+        end
+    end.
+
+%% Report whether MIR instruction `ins` unconditionally overwrites GPR `r` without reading `r`.
+% local
+xa_ffi_cstr_defs_reg_p(Ins, R) ->
+    Op = al_car(Ins),
+    case (Op =:= 9) of
+        true -> case al_truthy(xa_be_x64_leaf_reg_ok_p(R)) of
+            true ->
+                ((not (R =:= 7)) andalso
+                    (not (R =:= 6)) andalso
+                    (not (R =:= 2)) andalso
+                    (not (R =:= 1)) andalso
+                    (not (R =:= 8)) andalso
+                    (not (R =:= 9)));
+            false -> nil
+        end;
+        false -> case (Op =:= 15) of
+            true -> (al_nth(1, Ins) =:= R);
+            false -> case ((Op =:= 2) orelse (Op =:= 38)) of
+                true -> ((al_nth(1, Ins) =:= R) andalso (not (al_nth(2, Ins) =:= R)));
+                false -> case (Op =:= 40) of
+                    true -> ((al_nth(1, Ins) =:= R) andalso
+                        (not (al_nth(2, Ins) =:= R)) andalso
+                        (not (al_nth(3, Ins) =:= R)));
+                    false -> xa_be_x64_leaf_pure_def_p(Ins, R)
+                end
+            end
+        end
+    end.
+
+%% Worklist check proving GPR `r` is dead on every path in `wl`.
+% local
+xa_ffi_cstr_reg_dead_wl(Wl, R, Tails, Seen) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> true;
+        false ->
+            Xs = al_car(Wl),
+            Rest = al_cdr(Wl),
+            case (Xs =:= nil orelse Xs =:= []) of
+                true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
+                false -> case (not al_pairp(al_car(Xs))) of
+                    true -> nil;
+                    false -> case (al_car(al_car(Xs)) =:= 21) of
+                        true -> case (R =:= 0) of
+                            true -> nil;
+                            false -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen)
+                        end;
+                        false -> case (al_car(al_car(Xs)) =:= 9) of
+                            true -> case ((R =:= 10) orelse (R =:= 11) orelse (R =:= 0)) of
+                                true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
+                                false -> nil
+                            end;
+                            false -> case (al_car(al_car(Xs)) =:= 0) of
+                                true -> L = al_nth(1, al_car(Xs)),
+                                case maps:is_key(L, Seen) of
+                                    true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
+                                    false -> xa_ffi_cstr_reg_dead_wl(al_cons(al_cdr(Xs), Rest), R, Tails, al_put(Seen, L, true))
+                                end;
+                                false -> case al_truthy(xa_be_x64_leaf_in_p(al_car(al_car(Xs)), [7, 8])) of
+                                    true -> Tg = al_nth(1, al_car(Xs)),
+                                    case maps:is_key(Tg, Seen) of
+                                        true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
+                                        false -> case maps:is_key(Tg, Tails) of
+                                            true -> xa_ffi_cstr_reg_dead_wl(al_cons(maps:get(Tg, Tails, nil), Rest), R, Tails, al_put(Seen, Tg, true));
+                                            false -> case ((R =:= 0) orelse (R =:= 10) orelse (R =:= 11)) of
+                                                true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
+                                                false -> nil
+                                            end
+                                        end
+                                    end;
+                                    false -> case al_truthy(xa_be_x64_leaf_in_p(al_car(al_car(Xs)), [5, 6])) of
+                                        true -> Tg_1 = al_nth(2, al_car(Xs)),
+                                        Wl1 = al_cons(al_cdr(Xs), Rest),
+                                        case maps:is_key(Tg_1, Seen) of
+                                            true -> xa_ffi_cstr_reg_dead_wl(Wl1, R, Tails, Seen);
+                                            false -> case maps:is_key(Tg_1, Tails) of
+                                                true -> xa_ffi_cstr_reg_dead_wl(
+                                                    al_cons(maps:get(Tg_1, Tails, nil), Wl1),
+                                                    R,
+                                                    Tails,
+                                                    al_put(Seen, Tg_1, true)
+                                                );
+                                                false -> nil
+                                            end
+                                        end;
+                                        false -> case al_truthy(xa_ffi_cstr_reads_reg_p(al_car(Xs), R)) of
+                                            true -> nil;
+                                            false -> case al_truthy(xa_ffi_cstr_defs_reg_p(al_car(Xs), R)) of
+                                                true -> xa_ffi_cstr_reg_dead_wl(Rest, R, Tails, Seen);
+                                                false -> xa_ffi_cstr_reg_dead_wl(al_cons(al_cdr(Xs), Rest), R, Tails, Seen)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Prune redundant tag-2 checks (`lea tmp, [reg - 2]; test tmp, 7; jne trap`) at entry for proven `c-str` arg regs.
+% local
+xa_ffi_cstr_strip_tag2(Xs, Cregs, Tails, Acc) ->
+    case ((Cregs =:= nil orelse Cregs =:= []) orelse
+        (Xs =:= nil orelse Xs =:= []) orelse
+        (not al_pairp(al_car(Xs)))) of
+        true -> xa_rev_prepend(Acc, Xs);
+        false -> case (al_pairp(al_cdr(Xs)) andalso
+            al_pairp(al_cdr(al_cdr(Xs))) andalso
+            al_pairp(al_nth(1, Xs)) andalso
+            al_pairp(al_nth(2, Xs)) andalso
+            (al_car(al_car(Xs)) =:= 14) andalso
+            al_truthy(xa_be_x64_leaf_in_p(al_nth(2, al_car(Xs)), Cregs)) andalso
+            (al_nth(3, al_car(Xs)) =:= -2) andalso
+            (al_car(al_nth(1, Xs)) =:= 13) andalso
+            (al_nth(1, al_nth(1, Xs)) =:= al_nth(1, al_car(Xs))) andalso
+            (al_nth(2, al_nth(1, Xs)) =:= 7) andalso
+            al_truthy(xa_be_x64_leaf_in_p(al_car(al_nth(2, Xs)), [5, 6])) andalso
+            (al_nth(1, al_nth(2, Xs)) =:= "ne")) of
+            true -> Tmp = al_nth(1, al_car(Xs)),
+            Rest = al_cdr(al_cdr(al_cdr(Xs))),
+            case ((not al_truthy(xa_be_x64_leaf_in_p(Tmp, Cregs))) andalso
+                al_truthy(xa_ffi_cstr_flags_dead_p(Rest, xa_be_x64_leaf_all_flags(), Tails, #{})) andalso
+                al_truthy(xa_ffi_cstr_reg_dead_wl([Rest], Tmp, Tails, #{}))) of
+                true -> xa_ffi_cstr_strip_tag2(Rest, Cregs, Tails, Acc);
+                false -> xa_rev_prepend(Acc, Xs)
+            end;
+            false -> case (al_car(al_car(Xs)) =:= 1) of
+                true -> Dst = al_nth(1, al_car(Xs)),
+                Src = al_nth(2, al_car(Xs)),
+                Cr1 = xa_be_x64_leaf_drop_reg(Dst, Cregs, nil),
+                Cr2 = case al_truthy(xa_be_x64_leaf_in_p(Src, Cregs)) of
+                    true -> al_cons(Dst, Cr1);
+                    false -> Cr1
+                end,
+                xa_ffi_cstr_strip_tag2(al_cdr(Xs), Cr2, Tails, al_cons(al_car(Xs), Acc));
+                false -> xa_rev_prepend(Acc, Xs)
+            end
+        end
+    end.
+
+%% Check whether a single reachable non-bailout block permits dropping an empty `rbp` frame (no rbp spills, tail calls only).
+% local
+xa_ffi_cstr_ef_insts_ok_p(Xs, ClMap) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false ->
+            Ins = al_car(Xs),
+            Rest = al_cdr(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case ((Op =:= 9) andalso
+                (not al_null(xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap))) andalso
+                (is_list(Rest) andalso Rest =/= []) andalso
+                (al_car(Rest) =:= [1, 4, 5]) andalso
+                al_pairp(al_cdr(Rest)) andalso
+                (al_nth(1, Rest) =:= [19, 5]) andalso
+                al_pairp(al_cdr(al_cdr(Rest))) andalso
+                (al_nth(2, Rest) =:= [21])) of
+                true -> true;
+                false -> case (Op =:= 9) of
+                    true -> nil;
+                    false -> case ((Ins =:= [1, 4, 5]) andalso
+                        (is_list(Rest) andalso Rest =/= []) andalso
+                        (al_car(Rest) =:= [19, 5])) of
+                        true -> true;
+                        false -> case (((Op =:= 2) andalso (al_nth(2, Ins) =:= 5)) orelse
+                            (((Op =:= 3) orelse (Op =:= 142)) andalso (al_nth(1, Ins) =:= 5))) of
+                            true -> nil;
+                            false -> xa_ffi_cstr_ef_insts_ok_p(Rest, ClMap)
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Check whether all reachable non-bailout blocks of a zero-callee-save framed function allow empty-frame elimination.
+% local
+xa_ffi_cstr_empty_frame_ok_p(Blks, Seen, BailBm, ClMap) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> true;
+        false -> case (al_null(maps:get(al_car(al_car(Blks)), Seen, nil)) orelse
+            al_truthy(maps:get(al_car(al_car(Blks)), BailBm, nil))) of
+            true -> xa_ffi_cstr_empty_frame_ok_p(al_cdr(Blks), Seen, BailBm, ClMap);
+            false -> case al_truthy(xa_ffi_cstr_ef_insts_ok_p(al_cdr(al_car(Blks)), ClMap)) of
+                true -> xa_ffi_cstr_empty_frame_ok_p(al_cdr(Blks), Seen, BailBm, ClMap);
+                false -> nil
+            end
+        end
+    end.
+
+%% Split entry instructions into `(pre . post)` where `pre` ends at the last straight-line `(2 dst r 6)` before any branch/38/40/write-r.
+% local
+xa_ffi_cstr_hoist_split(Xs, R, Cur, LastPre, LastPost) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(LastPre, LastPost);
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case ((not is_number(Op)) orelse
+                al_truthy(xa_be_x64_leaf_in_p(Op, [5, 6, 7, 8, 9, 21, 38, 40])) orelse
+                al_truthy(xa_ffi_cstr_writes_reg_p(Ins, R))) of
+                true -> al_cons(LastPre, LastPost);
+                false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= R) andalso (al_nth(3, Ins) =:= 6)) of
+                    true -> Cur1 = al_cons(Ins, Cur),
+                    xa_ffi_cstr_hoist_split(al_cdr(Xs), R, Cur1, lists:reverse(Cur1), al_cdr(Xs));
+                    false -> xa_ffi_cstr_hoist_split(al_cdr(Xs), R, al_cons(Ins, Cur), LastPre, LastPost)
+                end
+            end
+    end.
+
+%% Check whether instructions `xs` use `r` strictly as `base` of `38`/`40` (`disp >= 14`, never written, no calls/ext-tails).
+%% Returns `(cons ok-p saw-byte-ld-p)`.
+% local
+xa_ffi_cstr_hoist_tail_ok(Xs, R, Lm, Saw) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(true, Saw);
+        false ->
+            Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case (Op =:= 9) of
+                true -> [nil];
+                false -> case (((Op =:= 7) orelse (Op =:= 8)) andalso (not maps:is_key(al_nth(1, Ins), Lm))) of
+                    true -> [nil];
+                    false -> case al_truthy(xa_ffi_cstr_writes_reg_p(Ins, R)) of
+                        true -> [nil];
+                        false -> case ((Op =:= 38) andalso (al_nth(2, Ins) =:= R)) of
+                            true -> case (is_number(al_nth(3, Ins)) andalso (al_nth(3, Ins) >= 14)) of
+                                true -> xa_ffi_cstr_hoist_tail_ok(al_cdr(Xs), R, Lm, true);
+                                false -> [nil]
+                            end;
+                            false -> case ((Op =:= 40) andalso (al_nth(2, Ins) =:= R)) of
+                                true -> Disp = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Ins))))) of
+                                    true -> al_nth(4, Ins);
+                                    false -> 0
+                                end,
+                                case ((not (al_nth(3, Ins) =:= R)) andalso is_number(Disp) andalso (Disp >= 14)) of
+                                    true -> xa_ffi_cstr_hoist_tail_ok(al_cdr(Xs), R, Lm, true);
+                                    false -> [nil]
+                                end;
+                                false -> case al_truthy(xa_ffi_cstr_reads_reg_p(Ins, R)) of
+                                    true -> [nil];
+                                    false -> xa_ffi_cstr_hoist_tail_ok(al_cdr(Xs), R, Lm, Saw)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Verify `r` satisfies loop-invariant `c_ptr` hoisting across `post` and every other reachable non-bailout block.
+% local
+xa_ffi_cstr_hoist_blks_ok(Blks, Seen, BailBm, Entry, R, Lm, Saw) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> Saw;
+        false -> case al_truthy(begin
+            Lbl = al_car(al_car(Blks)),
+            case (Lbl =:= Entry) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case al_null(maps:get(Lbl, Seen, nil)) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            maps:get(Lbl, BailBm, nil)
+                    end
+            end
+        end) of
+            true -> xa_ffi_cstr_hoist_blks_ok(al_cdr(Blks), Seen, BailBm, Entry, R, Lm, Saw);
+            false -> Hr = xa_ffi_cstr_hoist_tail_ok(al_cdr(al_car(Blks)), R, Lm, Saw),
+            case (not al_truthy(al_car(Hr))) of
+                true -> nil;
+                false -> xa_ffi_cstr_hoist_blks_ok(al_cdr(Blks), Seen, BailBm, Entry, R, Lm, al_cdr(Hr))
+            end
+        end
+    end.
+
+%% Find the first arg GPR in `regs` eligible for `mov r, [r + 14]` entry hoisting; returns `(r pre post)` or nil.
+% local
+xa_ffi_cstr_find_hoist(Regs, EntryXs, Blks, Seen, BailBm, Entry, Lm) ->
+    case (Regs =:= nil orelse Regs =:= []) of
+        true -> nil;
+        false ->
+            R = al_car(Regs),
+            Sp = xa_ffi_cstr_hoist_split(EntryXs, R, nil, nil, EntryXs),
+            Pr = xa_ffi_cstr_hoist_tail_ok(al_cdr(Sp), R, Lm, nil),
+            case (al_truthy(al_car(Pr)) andalso
+                al_truthy(xa_ffi_cstr_hoist_blks_ok(Blks, Seen, BailBm, Entry, R, Lm, al_cdr(Pr)))) of
+                true -> [R, al_car(Sp), al_cdr(Sp)];
+                false -> xa_ffi_cstr_find_hoist(al_cdr(Regs), EntryXs, Blks, Seen, BailBm, Entry, Lm)
+            end
+    end.
+
+%% Check one register-only scalar ALU/compare/shift/cmov/setcc instruction against `allowed` GPRs.
+% local
+xa_ffi_cstr_alu_ok_p(Ins, Allowed) ->
+    Op = case (is_list(Ins) andalso Ins =/= []) of
+        true -> al_car(Ins);
+        false -> nil
+    end,
+    case (not is_number(Op)) of
+        true -> nil;
+        false -> case ((Op =:= 51) orelse (Op =:= 191)) of
+            true -> true;
+            false -> case al_truthy(xa_be_x64_leaf_in_p(
+                Op,
+                [1, 14, 22, 23, 24, 25, 26, 27, 28, 29, 30, 37, 56, 69, 77, 78, 189, 139, 163]
+            )) of
+                true -> case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(1, Ins), Allowed)) of
+                    true ->
+                        xa_ffi_cstr_reg_ok_p(al_nth(2, Ins), Allowed);
+                    false -> nil
+                end;
+                false -> case al_truthy(xa_be_x64_leaf_in_p(
+                    Op,
+                    [4, 10, 11, 12, 13, 31, 32, 33, 34, 35, 36, 57, 58, 61, 62, 67, 137, 183, 138, 207, 141]
+                )) of
+                    true -> xa_ffi_cstr_reg_ok_p(al_nth(1, Ins), Allowed);
+                    false -> case (Op =:= 148) of
+                        true -> case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(1, Ins), Allowed)) of
+                            true ->
+                                case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(2, Ins), Allowed)) of
+                                    true ->
+                                        xa_ffi_cstr_reg_ok_p(al_nth(3, Ins), Allowed);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> case (Op =:= 76) of
+                            true -> case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(2, Ins), Allowed)) of
+                                true ->
+                                    xa_ffi_cstr_reg_ok_p(al_nth(3, Ins), Allowed);
+                                false -> nil
+                            end;
+                            false -> case (Op =:= 140) of
+                                true -> xa_ffi_cstr_reg_ok_p(al_nth(2, Ins), Allowed);
+                                false -> case (Op =:= 145) of
+                                    true -> case al_truthy(xa_be_x64_leaf_in_p(al_nth(1, Ins), [8, 16, 32])) of
+                                        true ->
+                                            case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(2, Ins), Allowed)) of
+                                                true ->
+                                                    xa_ffi_cstr_reg_ok_p(al_nth(3, Ins), Allowed);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                    false -> case (Op =:= 16) of
+                                        true -> case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(1, Ins), Allowed)) of
+                                            true ->
+                                                (al_nth(2, Ins) =:= "rt_val_t");
+                                            false -> nil
+                                        end;
+                                        false -> case (Op =:= 15) of
+                                            true -> case al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(1, Ins), Allowed)) of
+                                                true ->
+                                                    case is_list(al_nth(2, Ins)) of
+                                                        true ->
+                                                            case case (al_len(al_nth(2, Ins)) >= 5) of
+                                                                true ->
+                                                                    string_eq_at(al_nth(2, Ins), 0, "xstr_");
+                                                                false -> nil
+                                                            end of
+                                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                _ ->
+                                                                    case (al_len(al_nth(2, Ins)) >= 7) of
+                                                                        true ->
+                                                                            string_eq_at(al_nth(2, Ins), 0, "xbx_db_");
+                                                                        false -> nil
+                                                                    end
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Scan one non-bailout MIR block for reachable successor labels; external tail-jumps and cold bail tails are allowed.
+% local
+xa_ffi_cstr_mir_succs(Xs, Lm, ClMap, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(Acc, true);
+        false -> case al_truthy(xa_ffi_cstr_mir_bail_blk_p(Xs)) of
+            true -> [Acc];
+            false -> Ins = al_car(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case (Op =:= 21) of
+                true -> [Acc];
+                false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                    true -> Tg = al_nth(1, Ins),
+                    case maps:is_key(Tg, Lm) of
+                        true -> [al_cons(Tg, Acc)];
+                        false -> case (not al_null(xa_ffi_cstr_map_callee(Tg, ClMap))) of
+                            true -> [Acc];
+                            false -> fail
+                        end
+                    end;
+                    false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                        true -> case maps:is_key(al_nth(2, Ins), Lm) of
+                            true -> xa_ffi_cstr_mir_succs(al_cdr(Xs), Lm, ClMap, al_cons(al_nth(2, Ins), Acc));
+                            false -> fail
+                        end;
+                        false -> xa_ffi_cstr_mir_succs(al_cdr(Xs), Lm, ClMap, Acc)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Reachability walk over MIR blocks, treating bailout blocks as terminal leaves.
+% local
+xa_ffi_cstr_mir_reach(Wl, Bm, Nxt, Lm, ClMap, BailBm, Seen) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> Seen;
+        false -> case al_truthy(maps:get(al_car(Wl), Seen, nil)) of
+            true -> xa_ffi_cstr_mir_reach(al_cdr(Wl), Bm, Nxt, Lm, ClMap, BailBm, Seen);
+            false -> case al_truthy(maps:get(al_car(Wl), BailBm, nil)) of
+                true -> xa_ffi_cstr_mir_reach(al_cdr(Wl), Bm, Nxt, Lm, ClMap, BailBm, al_put(Seen, al_car(Wl), true));
+                false -> Sr = xa_ffi_cstr_mir_succs(maps:get(al_car(Wl), Bm, nil), Lm, ClMap, nil),
+                case (Sr =:= fail) of
+                    true -> fail;
+                    false -> case (al_truthy(al_cdr(Sr)) andalso (not maps:is_key(al_car(Wl), Nxt))) of
+                        true -> fail;
+                        false -> xa_ffi_cstr_mir_reach(
+                            xa_rev_prepend(
+                                al_car(Sr),
+                                case al_truthy(al_cdr(Sr)) of
+                                    true -> al_cons(maps:get(al_car(Wl), Nxt, nil), al_cdr(Wl));
+                                    false -> al_cdr(Wl)
+                                end
+                            ),
+                            Bm,
+                            Nxt,
+                            Lm,
+                            ClMap,
+                            BailBm,
+                            al_put(Seen, al_car(Wl), true)
+                        )
+                    end
+                end
+            end
+        end
+    end.
+
+%% Mark every non-entry MIR block that unconditionally calls/jumps to a bailout routine.
+% local
+xa_ffi_cstr_mark_bail_blks(Blks, Entry, Bm) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> Bm;
+        false ->
+            B = al_car(Blks),
+            Lbl = al_car(B),
+            xa_ffi_cstr_mark_bail_blks(
+                al_cdr(Blks),
+                Entry,
+                case ((not (Lbl =:= Entry)) andalso al_truthy(xa_ffi_cstr_mir_bail_blk_p(al_cdr(B)))) of
+                    true -> al_put(Bm, Lbl, true);
+                    false -> Bm
+                end
+            )
+    end.
+
+%% Emit rewritten byte load (`movzx-rm8` when `idx` is nil, `movzx-rx8` when `idx` is a GPR) onto reversed `acc`.
+% local
+xa_ffi_cstr_emit_byte_ld(Dst, Base, Idx, Disp, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc) ->
+    Nd = al_wrap((Disp - 14)),
+    case (is_number(Hreg) andalso (Base =:= Hreg)) of
+        true ->
+            Ld = case (Idx =:= nil orelse Idx =:= []) of
+                true -> [38, Dst, Base, Nd];
+                false -> case (Nd =:= 0) of
+                    true -> [40, Dst, Base, Idx];
+                    false -> [40, Dst, Base, Idx, Nd]
+                end
+            end,
+            [Cnt | al_cons(Ld, Acc)];
+        false ->
+            Ld_1 = case (Idx =:= nil orelse Idx =:= []) of
+                true -> [38, Dst, 11, Nd];
+                false -> case (Nd =:= 0) of
+                    true -> [40, Dst, 11, Idx];
+                    false -> [40, Dst, 11, Idx, Nd]
+                end
+            end,
+            R11Ok = case (Dst =:= 11) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_ffi_cstr_reg_dead_wl([Rest], 11, Tails, #{})
+            end,
+            case (not al_truthy(R11Ok)) of
+                true -> fail;
+                false -> case al_truthy(OnlyBor) of
+                    true -> [al_wrap((Cnt + 1)) | [Ld_1 | al_cons([2, 11, Base, 14], Acc)]];
+                    false -> case (not al_truthy(xa_ffi_cstr_flags_dead_p(Rest, xa_be_x64_leaf_all_flags(), Tails, #{}))) of
+                        true -> fail;
+                        false -> LDn = (Pfx ++ ("bd_" ++ al_str(Cnt))),
+                        al_cons(al_wrap((Cnt + 1)), xa_rev_prepend(
+    [
+        [2, 11, Base, -2],
+        [28, 11, 11],
+        [2, 11, Base, 14],
+        [5, "s", LDn],
+        [14, 11, Base, 14],
+        [0, LDn],
+        Ld_1
+    ],
+    Acc
+))
+                    end
+                end
+            end
+    end.
+
+%% Emit one reachable non-bailout MIR block's verified/rewritten instructions onto reversed `acc`.
+%% `cfg` is `(lm cl-map allowed framed-p drop-frame only-bor hreg l-bail pfx tails)`. Returns `(acc cnt ub)` or `'fail`.
+% local
+xa_ffi_cstr_emit_insts(Xs, Cfg, Cnt, Ub, Dead, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> [Acc, Cnt, Ub];
+        false ->
+            Lm = al_nth(0, Cfg),
+            ClMap = al_nth(1, Cfg),
+            Allowed = al_nth(2, Cfg),
+            FramedP = al_nth(3, Cfg),
+            DropFr = al_nth(4, Cfg),
+            OnlyBor = al_nth(5, Cfg),
+            Hreg = al_nth(6, Cfg),
+            LBail = al_nth(7, Cfg),
+            Pfx = al_nth(8, Cfg),
+            Tails = al_nth(9, Cfg),
+            Ins = al_car(Xs),
+            Rest = al_cdr(Xs),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            case al_truthy(Dead) of
+                true -> xa_ffi_cstr_emit_insts(
+                    Rest,
+                    Cfg,
+                    Cnt,
+                    Ub,
+                    true,
+                    case ((Ins =:= [51]) orelse (Ins =:= [191])) of
+                        true -> al_cons(Ins, Acc);
+                        false -> Acc
+                    end
+                );
+                false -> case al_truthy(xa_ffi_cstr_mir_bail_blk_p(Xs)) of
+                    true -> [al_cons([7, LBail], Acc), Cnt, true];
+                    false -> case (al_truthy(DropFr) andalso
+                        (Op =:= 9) andalso
+                        (is_list(Rest) andalso Rest =/= []) andalso
+                        (al_car(Rest) =:= [1, 4, 5]) andalso
+                        al_pairp(al_cdr(Rest)) andalso
+                        (al_nth(1, Rest) =:= [19, 5]) andalso
+                        al_pairp(al_cdr(al_cdr(Rest))) andalso
+                        (al_nth(2, Rest) =:= [21])) of
+                        true -> Mp = xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap),
+                        case (Mp =:= nil orelse Mp =:= []) of
+                            true -> fail;
+                            false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(al_cdr(Rest))), Cfg, Cnt, Ub, true, al_cons([7, Mp], Acc))
+                        end;
+                        false -> case (al_truthy(FramedP) andalso
+                            (Ins =:= [1, 4, 5]) andalso
+                            (is_list(Rest) andalso Rest =/= []) andalso
+                            (al_car(Rest) =:= [19, 5]) andalso
+                            al_pairp(al_cdr(Rest))) of
+                            true -> Ex = al_nth(1, Rest),
+                            Eop = case (is_list(Ex) andalso Ex =/= []) of
+                                true -> al_car(Ex);
+                                false -> nil
+                            end,
+                            Acc1 = case al_truthy(DropFr) of
+                                true -> Acc;
+                                false -> [[19, 5] | al_cons([1, 4, 5], Acc)]
+                            end,
+                            case (Eop =:= 21) of
+                                true -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Cfg, Cnt, Ub, true, al_cons(Ex, Acc1));
+                                false -> case (Eop =:= 7) of
+                                    true -> Mp_1 = xa_ffi_cstr_map_callee(al_nth(1, Ex), ClMap),
+                                    case (Mp_1 =:= nil orelse Mp_1 =:= []) of
+                                        true -> fail;
+                                        false -> xa_ffi_cstr_emit_insts(al_cdr(al_cdr(Rest)), Cfg, Cnt, Ub, true, al_cons([7, Mp_1], Acc1))
+                                    end;
+                                    false -> fail
+                                end
+                            end;
+                            false -> case ((not al_truthy(FramedP)) andalso (Op =:= 21)) of
+                                true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, true, al_cons(Ins, Acc));
+                                false -> case ((Op =:= 7) orelse (Op =:= 8)) of
+                                    true -> Tg = al_nth(1, Ins),
+                                    case maps:is_key(Tg, Lm) of
+                                        true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, true, al_cons([7, maps:get(Tg, Lm, nil)], Acc));
+                                        false -> case ((not al_truthy(FramedP)) andalso (not al_null(xa_ffi_cstr_map_callee(Tg, ClMap)))) of
+                                            true -> xa_ffi_cstr_emit_insts(
+                                                Rest,
+                                                Cfg,
+                                                Cnt,
+                                                Ub,
+                                                true,
+                                                al_cons([7, xa_ffi_cstr_map_callee(Tg, ClMap)], Acc)
+                                            );
+                                            false -> fail
+                                        end
+                                    end;
+                                    false -> case ((Op =:= 5) orelse (Op =:= 6)) of
+                                        true -> case (is_list(al_nth(1, Ins)) andalso maps:is_key(al_nth(2, Ins), Lm)) of
+                                            true ->
+                                                xa_ffi_cstr_emit_insts(
+                                                    Rest,
+                                                    Cfg,
+                                                    Cnt,
+                                                    Ub,
+                                                    nil,
+                                                    al_cons([5, al_nth(1, Ins), maps:get(al_nth(2, Ins), Lm, nil)], Acc)
+                                                );
+                                            false -> fail
+                                        end;
+                                        false -> case (Op =:= 9) of
+                                            true -> Mp_2 = xa_ffi_cstr_map_callee(al_nth(1, Ins), ClMap),
+                                            case (Mp_2 =:= nil orelse Mp_2 =:= []) of
+                                                true -> fail;
+                                                false ->
+                                                    xa_ffi_cstr_emit_insts(
+                                                        Rest,
+                                                        Cfg,
+                                                        Cnt,
+                                                        true,
+                                                        nil,
+                                                        [[5, "e", LBail] | [[10, 0, 15] | al_cons([9, Mp_2], Acc)]]
+                                                    )
+                                            end;
+                                            false -> case (Op =:= 2) of
+                                                true -> D = al_nth(1, Ins),
+                                                B = al_nth(2, Ins),
+                                                Disp = al_nth(3, Ins),
+                                                case (al_truthy(xa_ffi_cstr_reg_ok_p(D, Allowed)) andalso
+                                                    is_number(Disp) andalso
+                                                    ((al_truthy(FramedP) andalso (not al_truthy(DropFr)) andalso (B =:= 5) andalso (Disp < 0)) orelse
+                                                        (al_truthy(xa_ffi_cstr_reg_ok_p(B, Allowed)) andalso
+                                                            ((Disp =:= 6) orelse ((D =:= B) andalso (B =:= Hreg) andalso (Disp =:= 14)))))) of
+                                                    true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                    false -> fail
+                                                end;
+                                                false -> case (Op =:= 3) of
+                                                    true -> case (al_truthy(FramedP) andalso
+                                                        (not al_truthy(DropFr)) andalso
+                                                        (al_nth(1, Ins) =:= 5) andalso
+                                                        is_number(al_nth(2, Ins)) andalso
+                                                        (al_nth(2, Ins) < 0) andalso
+                                                        al_truthy(xa_ffi_cstr_reg_ok_p(al_nth(3, Ins), Allowed))) of
+                                                        true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                        false -> fail
+                                                    end;
+                                                    false -> case (Op =:= 142) of
+                                                        true -> case (al_truthy(FramedP) andalso
+                                                            (not al_truthy(DropFr)) andalso
+                                                            (al_nth(1, Ins) =:= 5) andalso
+                                                            is_number(al_nth(2, Ins)) andalso
+                                                            (al_nth(2, Ins) < 0) andalso
+                                                            is_number(al_nth(3, Ins))) of
+                                                            true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                            false -> fail
+                                                        end;
+                                                        false -> case (Op =:= 38) of
+                                                            true -> D_1 = al_nth(1, Ins),
+                                                            B_1 = al_nth(2, Ins),
+                                                            Disp_1 = al_nth(3, Ins),
+                                                            case (al_truthy(xa_ffi_cstr_reg_ok_p(D_1, Allowed)) andalso
+                                                                al_truthy(xa_ffi_cstr_reg_ok_p(B_1, Allowed)) andalso
+                                                                (not (B_1 =:= 11)) andalso
+                                                                is_number(Disp_1) andalso
+                                                                (Disp_1 >= 14)) of
+                                                                true ->
+                                                                    Br = xa_ffi_cstr_emit_byte_ld(D_1, B_1, nil, Disp_1, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc),
+                                                                    case (Br =:= fail) of
+                                                                        true -> fail;
+                                                                        false -> xa_ffi_cstr_emit_insts(Rest, Cfg, al_car(Br), Ub, nil, al_cdr(Br))
+                                                                    end;
+                                                                false -> fail
+                                                            end;
+                                                            false -> case (Op =:= 40) of
+                                                                true -> D_2 = al_nth(1, Ins),
+                                                                B_2 = al_nth(2, Ins),
+                                                                Ix = al_nth(3, Ins),
+                                                                Disp_2 = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Ins))))) of
+                                                                    true -> al_nth(4, Ins);
+                                                                    false -> 0
+                                                                end,
+                                                                case (al_truthy(xa_ffi_cstr_reg_ok_p(D_2, Allowed)) andalso
+                                                                    al_truthy(xa_ffi_cstr_reg_ok_p(B_2, Allowed)) andalso
+                                                                    al_truthy(xa_ffi_cstr_reg_ok_p(Ix, Allowed)) andalso
+                                                                    (not (B_2 =:= 11)) andalso
+                                                                    (not (Ix =:= 11)) andalso
+                                                                    is_number(Disp_2) andalso
+                                                                    (Disp_2 >= 14)) of
+                                                                    true ->
+                                                                        Br_1 = xa_ffi_cstr_emit_byte_ld(D_2, B_2, Ix, Disp_2, OnlyBor, Hreg, Pfx, Cnt, Rest, Tails, Acc),
+                                                                        case (Br_1 =:= fail) of
+                                                                            true -> fail;
+                                                                            false -> xa_ffi_cstr_emit_insts(Rest, Cfg, al_car(Br_1), Ub, nil, al_cdr(Br_1))
+                                                                        end;
+                                                                    false -> fail
+                                                                end;
+                                                                false -> case al_truthy(xa_ffi_cstr_alu_ok_p(Ins, Allowed)) of
+                                                                    true -> xa_ffi_cstr_emit_insts(Rest, Cfg, Cnt, Ub, nil, al_cons(Ins, Acc));
+                                                                    false -> fail
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Emit all reachable blocks of one cloned MIR function onto reversed `acc`, replacing bailout blocks with `jmp l-bail`.
+% local
+xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Entry, Cnt, Ub, Acc) ->
+    case (Blks =:= nil orelse Blks =:= []) of
+        true -> [Acc, Ub];
+        false -> case al_null(maps:get(al_car(al_car(Blks)), Seen, nil)) of
+            true -> xa_ffi_cstr_emit_blks(al_cdr(Blks), Seen, BailBm, Cfg, ProIr, Entry, Cnt, Ub, Acc);
+            false -> B = al_car(Blks),
+            Lbl = al_car(B),
+            Lm = al_nth(0, Cfg),
+            LBail = al_nth(7, Cfg),
+            Acc0 = al_cons([0, maps:get(Lbl, Lm, nil)], Acc),
+            Acc1 = case (Lbl =:= Entry) of
+                true -> xa_rev_prepend(ProIr, Acc0);
+                false -> Acc0
+            end,
+            case al_truthy(maps:get(Lbl, BailBm, nil)) of
+                true ->
+                    xa_ffi_cstr_emit_blks(
+                        al_cdr(Blks),
+                        Seen,
+                        BailBm,
+                        Cfg,
+                        ProIr,
+                        Entry,
+                        Cnt,
+                        true,
+                        al_cons([7, LBail], Acc1)
+                    );
+                false ->
+                    R = xa_ffi_cstr_emit_insts(al_cdr(B), Cfg, Cnt, Ub, nil, Acc1),
+                    case (R =:= fail) of
+                        true -> fail;
+                        false ->
+                            xa_ffi_cstr_emit_blks(
+                                al_cdr(Blks),
+                                Seen,
+                                BailBm,
+                                Cfg,
+                                ProIr,
+                                Entry,
+                                al_nth(1, R),
+                                al_nth(2, R),
+                                al_nth(0, R)
+                            )
+                    end
+            end
+        end
+    end.
+
+%% Append callee-saved restores `(mov r, [rbp + off])` onto reversed `acc`.
+% local
+xa_ffi_cstr_restore_csaves(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Acc;
+        false ->
+            xa_ffi_cstr_restore_csaves(
+                al_cdr(Pairs),
+                al_cons([2, al_car(al_car(Pairs)), 5, al_cdr(al_car(Pairs))], Acc)
+            )
+    end.
+
+%% Verify and clone one x86-64 MIR function for the zero-copy `c-str` leaf closure; returns IR list or nil.
+xa_ffi_cstr_clone_one(Hlbl, UIr, ClMap, OnlyBor, Cregs, LCl, Pfx) ->
+    Ir = xa_norm_insts(UIr),
+    Body0 = case ((is_list(Ir) andalso Ir =/= []) andalso (al_car(Ir) =:= [0, Hlbl])) of
+        true -> xa_be_x64_leaf_strip_gs224(xa_be_x64_leaf_strip_dbg(al_cdr(Ir), nil), nil);
+        false -> fail
+    end,
+    Lm = case (Body0 =:= fail) of
+        true -> fail;
+        false -> xa_be_x64_leaf_label_map(Body0, Hlbl, Pfx, #{}, #{})
+    end,
+    Sd = case (not (Lm =:= fail)) of true -> xa_be_x64_leaf_stack_chk_p(Body0); false -> nil end,
+    Body1 = case (Lm =:= fail) of
+        true -> fail;
+        false -> case al_truthy(Sd) of
+            true -> al_cdr(al_cdr(al_cdr(Body0)));
+            false -> Body0
+        end
+    end,
+    Tails0 = case (Body1 =:= fail) of
+        true -> nil;
+        false -> xa_be_x64_leaf_label_tails(Body1, #{})
+    end,
+    SgOk = case (not al_truthy(Sd)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case al_truthy(xa_ffi_cstr_flags_dead_p(Body1, xa_be_x64_leaf_all_flags(), Tails0, #{})) of
+                true ->
+                    xa_ffi_cstr_reg_dead_wl([Body1], 11, Tails0, #{});
+                false -> nil
+            end
+    end,
+    Pro = case ((Body1 =:= fail) orelse
+        (not al_truthy(SgOk)) orelse
+        al_truthy(xa_be_x64_leaf_refs_p(Body1, Hlbl))) of
+        true -> fail;
+        false -> xa_ffi_cstr_parse_prologue(Body1)
+    end,
+    case (Pro =:= fail) of
+        true -> nil;
+        false ->
+            FramedP = al_nth(0, Pro),
+            Saved = al_nth(1, Pro),
+            ProIr0 = al_nth(2, Pro),
+            Rest0 = al_nth(3, Pro),
+            Tails1 = xa_be_x64_leaf_label_tails(Rest0, #{}),
+            Rest = case (Cregs =:= nil orelse Cregs =:= []) of
+                true -> Rest0;
+                false -> xa_ffi_cstr_strip_tag2(Rest0, Cregs, Tails1, nil)
+            end,
+            Allowed = xa_ffi_cstr_saved_regs(Saved, nil),
+            Blks0 = xa_be_x64_leaf_split(Rest, Hlbl, nil, nil),
+            Bm0 = xa_be_x64_leaf_blk_map(Blks0, #{}),
+            Nxt0 = xa_be_x64_leaf_next_map(Blks0, #{}),
+            BailBm = xa_ffi_cstr_mark_bail_blks(Blks0, Hlbl, #{}),
+            Seen = xa_ffi_cstr_mir_reach([Hlbl], Bm0, Nxt0, Lm, ClMap, BailBm, #{}),
+            DropFr = case al_truthy(FramedP) of
+                true ->
+                    case (Saved =:= nil orelse Saved =:= []) of
+                        true ->
+                            case (not (Seen =:= fail)) of
+                                true ->
+                                    xa_ffi_cstr_empty_frame_ok_p(Blks0, Seen, BailBm, ClMap);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            ProIr = case al_truthy(DropFr) of
+                true -> nil;
+                false -> ProIr0
+            end,
+            Hoist = case (al_truthy(OnlyBor) andalso (not (Seen =:= fail))) of
+                true -> xa_ffi_cstr_find_hoist([7, 6, 2, 1, 8, 9], al_cdr(al_car(Blks0)), Blks0, Seen, BailBm, Hlbl, Lm);
+                false -> nil
+            end,
+            Hreg = case (Hoist =:= nil orelse Hoist =:= []) of
+                true -> nil;
+                false -> al_nth(0, Hoist)
+            end,
+            Blks = case (Hoist =:= nil orelse Hoist =:= []) of
+                true -> Blks0;
+                false -> al_cons(al_cons(Hlbl, xa_append_fast(al_nth(1, Hoist), al_cons([2, Hreg, Hreg, 14], al_nth(2, Hoist)))), al_cdr(Blks0))
+            end,
+            LBail = (Pfx ++ "bail"),
+            Tails = xa_be_x64_leaf_label_tails(Rest, #{}),
+            Cfg = [al_put(Lm, Hlbl, LCl), ClMap, Allowed, FramedP, DropFr, OnlyBor, Hreg, LBail, Pfx, Tails],
+            Er = case (Seen =:= fail) of
+                true -> fail;
+                false -> xa_ffi_cstr_emit_blks(Blks, Seen, BailBm, Cfg, ProIr, Hlbl, 0, nil, nil)
+            end,
+            case (Er =:= fail) of
+                true -> nil;
+                false ->
+                    Racc0 = al_nth(0, Er),
+                    Ub = al_nth(1, Er),
+                    Racc = case (not al_truthy(Ub)) of
+                        true -> Racc0;
+                        false ->
+                            B0 = [[4, 0, 15] | al_cons([0, LBail], Racc0)],
+                            case (al_truthy(FramedP) andalso (not al_truthy(DropFr))) of
+                                true -> [[21] | [[19, 5] | al_cons([1, 4, 5], xa_ffi_cstr_restore_csaves(Saved, B0))]];
+                                false -> al_cons([21], B0)
+                            end
+                    end,
+                    case al_truthy(xa_be_x64_leaf_ends_p(Racc)) of
+                        true -> lists:reverse(Racc);
+                        false -> nil
+                    end
+            end
+    end.
 
 %% Alien semantics helpers
 
