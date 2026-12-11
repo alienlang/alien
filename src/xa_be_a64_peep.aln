@@ -120,6 +120,7 @@
        (not (equal callee "rt_fatal_str"))
        (not (equal callee "rt_w1d_in_nursery"))
        (not (equal callee "rt_w1d_vec_writable"))
+       (not (equal callee "rt_w1d_hash_seed"))
        (not (equal callee "rt_w1d_strbuf_writable"))
        (not (equal callee "rt_b_fx_add"))
        (not (equal callee "rt_b_fx_sub"))

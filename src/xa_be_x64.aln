@@ -233,7 +233,7 @@
 (def xa-be-x64-rt-nogc-p ((rt-name str)) -> bool
   (cond
     ((fx< (len rt-name) 6) nil)
-    ((or (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_w1d_vec_writable")) t)
+    ((or (equal rt-name "rt_w1d_in_nursery") (equal rt-name "rt_w1d_vec_writable") (equal rt-name "rt_w1d_hash_seed")) t)
     ((xa-be-x64-fpx-soft-nogc-p rt-name) t)
     ((xa-word-rt-nogc-p rt-name) t)
     ((and (fx= (char-code-at rt-name 3) 98) (fx= (char-code-at rt-name 4) 95))
@@ -269,7 +269,8 @@
        (109 (or (equal rt-name "rt_b_map_get") (equal rt-name "rt_b_map_has")
                 (equal rt-name "rt_b_map_len") (equal rt-name "rt_b_mapp")
                 (equal rt-name "rt_b_map_get_raw") (equal rt-name "rt_b_map_has_raw")
-                (equal rt-name "rt_b_map_get_sym_raw") (equal rt-name "rt_b_map_has_sym_raw")))
+                (equal rt-name "rt_b_map_get_sym_raw") (equal rt-name "rt_b_map_has_sym_raw")
+                (equal rt-name "rt_b_map_get_id_sub") (equal rt-name "rt_b_map_get_str_sub")))
        (110 (or (equal rt-name "rt_b_null") (equal rt-name "rt_b_not")
                 (equal rt-name "rt_b_numberp") (equal rt-name "rt_b_num_eq")
                 (equal rt-name "rt_b_nth")))
@@ -389,7 +390,8 @@
                 (equal rt-name "rt_b_map_has_raw") (equal rt-name "rt_b_map_get_sym_raw")
                 (equal rt-name "rt_b_map_has_sym_raw") (equal rt-name "rt_b_map_merge")
                 (equal rt-name "rt_b_member") (equal rt-name "rt_b_make_pid")) 2)
-           ((or (equal rt-name "rt_b_map_put") (equal rt-name "rt_b_map_fold")) 3)
+           ((or (equal rt-name "rt_b_map_put") (equal rt-name "rt_b_map_fold")
+                (equal rt-name "rt_b_map_get_id_sub") (equal rt-name "rt_b_map_get_str_sub")) 3)
            ((or (equal rt-name "rt_b_mapp") (equal rt-name "rt_b_map_len")
                 (equal rt-name "rt_b_map_keys") (equal rt-name "rt_b_map_from_pairs")
                 (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_monitor")) 1)
@@ -2227,12 +2229,13 @@
               (ext-call-p (and (fx= c0 99) (equal opstr "call.ext")))
               (ext-raw-p (and (fx= c0 99) (equal opstr "call.ext.raw")))
               (rt-callee (if (and rt-call-p (pairp raw-args)) (xa-air-v-callee-name raw-args) nil))
+              (seed-p (and rt-call-p (equal rt-callee "rt_w1d_hash_seed") (fx= (xa-list-len raw-args) 1) (fx= (xa-list-len def-vids) 1)))
               (in-nurs-p (and rt-call-p
                               (or (equal rt-callee "rt_w1d_in_nursery") (equal rt-callee "rt_w1d_vec_writable"))
                               (fx= (xa-list-len raw-args) 2) (fx= (xa-list-len def-vids) 1)))
               (call-p
                 (cond
-                  (in-nurs-p nil)
+                  ((or in-nurs-p seed-p) nil)
                   ((fx= c0 99)
                    (or (equal opstr "call") (equal opstr "call.u") (equal opstr "call.clo")
                        (equal opstr "call.rt") (equal opstr "call.ext") (equal opstr "call.ext.raw")))
@@ -2661,3 +2664,31 @@
       (equal nm "rt_fma_soft_v2f64") (equal nm "rt_fma_soft_v4f32")
       (equal nm "rt_f16_to_f32") (equal nm "rt_f32_to_f16")
       (equal nm "rt_f16_widen_v") (equal nm "rt_f16_narrow_v")))
+
+;; Classify a redundant in-place `movsx-rr` `(145 w d d)` after a zero-extending producer or before a narrow
+;; consumer (`bswap32`, `mov-rr32`, `and` mask, or dead-dst 32-bit SIB store): returns 'drop2 (drop `145` and the
+;; redundant next zero-extend), 'drop1 (drop `145` alone), or nil.
+(def xa-be-x64-peep-145-skip (w d s r1 acc ref-m)
+  (if (or (not (fx= d s)) (null r1))
+    nil
+    (let* ((nx (car r1)) (nop (car nx))
+           (prev (if (pairp acc) (car acc) nil))
+           (pop (if (pairp prev) (car prev) -1)))
+      (cond
+        ((and (fx= w 32) (fx= nop 56) (fx= (nth 1 nx) d) (fx= (nth 2 nx) d)
+              (or (fx= pop 138) (fx= pop 135) (fx= pop 42) (fx= pop 247)) (fx= (nth 1 prev) d))
+         'drop2)
+        ((and (fx= w 16) (fx= nop 31) (fx= (nth 1 nx) d) (fx= (nth 2 nx) 65535)
+              (fx= pop 35) (fx= (nth 1 prev) d) (fx= (nth 2 prev) 16)
+              (pairp (cdr acc)) (equal (cadr acc) (list 138 d))
+              (xa-be-x64-peep-flags-dead-next-p (cdr r1) (cdr ref-m) 16))
+         'drop2)
+        ((or (and (fx= w 8) (fx= nop 31) (fx= (nth 1 nx) d) (fx= (nth 2 nx) 255))
+             (and (fx= w 16) (fx= nop 31) (fx= (nth 1 nx) d) (fx= (nth 2 nx) 65535))
+             (and (fx= w 32) (fx= nop 138) (fx= (nth 1 nx) d))
+             (and (fx= w 32) (fx= nop 56) (fx= (nth 1 nx) d) (fx= (nth 2 nx) d))
+             (and (fx= w 32) (or (fx= nop 43) (fx= nop 248))
+                  (fx= (nth 3 nx) d) (not (fx= (nth 1 nx) d)) (not (fx= (nth 2 nx) d))
+                  (xa-be-x64-peep-dead-after-p d (cdr r1) 4)))
+         'drop1)
+        (t nil)))))

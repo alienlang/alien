@@ -782,6 +782,7 @@
 (def xav-rt-i64-unbox-p (tgt)
   (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_w1d_val_to_low_u64")
       (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_strbuf_writable") (equal tgt "rt_w1d_vec_writable")
+      (equal tgt "rt_w1d_hash_seed")
       (fx> (xav-amir-vec-scratch-size tgt) 0)))
 
 ;; Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
@@ -811,13 +812,13 @@
       "rt_b_bytes_byte" "rt_b_bytes_find_non_ascii" "rt_b_bytes_find_byte_in"
       "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_b_adler32_combine"
       "rt_b_bytes_find_json_special" "rt_b_bytes_skip_json_ws" "rt_b_bytes_find_html_special"
-      "rt_w1d_strbuf_writable" "rt_w1d_in_nursery" "rt_w1d_vec_writable"
+      "rt_w1d_strbuf_writable" "rt_w1d_in_nursery" "rt_w1d_vec_writable" "rt_w1d_hash_seed"
       "rt_b_i32_vec_ref" "rt_b_u8_vec_ref" "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at"
       "rt_b_u8_vec_find" "rt_b_u8_vec_sum" "rt_b_nth" "rt_b_assoc" "rt_b_member"
       ;; raw-f64 reductions: checks and a tail-called kernel, allocating only on their raising paths
       "rt_b_f64_vec_sum_u" "rt_b_f64_vec_dot_u"
       "rt_b_map_get" "rt_b_map_has" "rt_b_map_get_raw" "rt_b_map_has_raw"
-      "rt_b_map_get_sym_raw" "rt_b_map_has_sym_raw" "rt_map_get_str_range"
+      "rt_b_map_get_sym_raw" "rt_b_map_has_sym_raw" "rt_b_map_get_id_sub" "rt_b_map_get_str_sub" "rt_map_get_str_range"
       "rt_b_string_eq_at" "rt_b_string_find" "rt_b_slice_ref" "rt_b_slice_eq" "rt_str_range_eq"
       "rt_b_f64_eq" "rt_b_f64_lt" "rt_b_f64_gt" "rt_f64_unbox" "rt_f64_both"
       "rt_big_cmp_abs" "rt_crc32c_hw" "rt_el_core" "rt_ryu_ent_mv" "rt_slice_chk" "rt_sha256_blocks_shani"
@@ -916,7 +917,7 @@
       "rt_w1d_strbuf_writable"
       "rt_b_bytes_i64_at" "rt_b_bytes_patch_u32" "rt_b_bytes_write_file"
       ;; Symbol-only / non-equal map helpers (rt_b_map_keys tail-calls stdlib sort/format -> clobbers XMM)
-      "rt_b_make_map" "rt_b_map_get_sym_raw"
+      "rt_b_make_map" "rt_b_map_get_sym_raw" "rt_b_map_get_id_sub"
       "rt_b_map_has_sym_raw" "rt_map_get_str_range"
       ;; I/O / OS / Crypto / Actor helpers proven XMM-clean
       "rt_b_read_file" "rt_b_read_line" "rt_b_write_file" "rt_b_write_stdout" "rt_b_print_str" "rt_b_print_err_str" "rt_b_append_file" "rt_b_write_elf_raw" "rt_b_mmap_file"
@@ -938,7 +939,7 @@
          (m1 (xav-build-mask-map-loop
                (list "rt_equal_bool" "rt_b_equal" "rt_b_assoc" "rt_b_member"
                      "rt_b_bytes_find_byte" "rt_b_u8_vec_find"
-                     "rt_b_map_get" "rt_b_map_get_raw" "rt_b_map_has" "rt_b_map_has_raw"
+                     "rt_b_map_get" "rt_b_map_get_raw" "rt_b_map_get_str_sub" "rt_b_map_has" "rt_b_map_has_raw"
                      "rt_b_map_put" "rt_b_map_del" "rt_b_map_merge" "rt_b_map_from_pairs"
                      "rt_fbip_map_put" "rt_b_recv" "rt_b_recv_timeout")
                3 m0))
@@ -1533,6 +1534,7 @@
     ("h.catch.enter" always (add (call "rt_err_catch_depth")) (remove))
     ("call.rt" rt-in-nursery-1x1 (add) (remove (call "rt_w1d_in_nursery")))
     ("call.rt" rt-vec-writable-1x1 (add) (remove (call "rt_w1d_vec_writable")))
+    ("call.rt" rt-hash-seed-0x1 (add) (remove (call "rt_w1d_hash_seed")))
     ("br" fused-writable-probe (add) (remove (call "rt_w1d_in_nursery") (call "rt_w1d_vec_writable")))
     ("tailcall.clo" unguarded (add (call "rt_call_clo")) (remove))
     ("tailcall.clo" guarded (add (call "rt_call_clo") (tail "rt_tail_guard") (call "rt_tail_guard_chk")) (remove))
@@ -1569,12 +1571,12 @@
 (def xav-x64-lower-edge-non-edges () -> list
   '("rt_sigaction" "rt_err_" "rt_arena_" "rt_fatal_str" "rt_prim_oob_val" "rt_map_get_str_range" "rt_ffi_memset"
     "rt_equal_bool" "rt_b_recv_stash_put" "rt_b_map_has_sym_raw" "rt_b_map_has_raw" "rt_b_map_has"
-    "rt_b_map_get_sym_raw" "rt_b_map_get_raw" "rt_b_map_get" "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_mod" "rt_b_fx_div"
+    "rt_b_map_get_sym_raw" "rt_b_map_get_raw" "rt_b_map_get_id_sub" "rt_b_map_get_str_sub" "rt_b_map_get" "rt_b_fx_sub" "rt_b_fx_mul" "rt_b_fx_mod" "rt_b_fx_div"
     "rt_b_fx_add" "rt_b_equal" "rt_w1d_strbuf_writable" "rt_w2s_jit_init_freeze" "rt_sha1_blocks_shani"))
 
 ;; RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 (def xav-x64-lower-edge-data-syms () -> list
-  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c"))
+  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c" "rt_hash_seed"))
 
 ;; True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 (def- xav-x64-edge-ok-p (e) -> bool

@@ -338,14 +338,14 @@
            ((and (eq (xav-fpm-tc-kind fpm base) 'ctop) (equal disp 0))
             (put f0 (fx+ d 16) (cons 'cprev 0)))
            (t (xav-fpm-load-dst f0 fpm d base disp 8)))))
-      ((38 135 143)
+      ((38 135 143 245)
        (let ((d (xav-i1 ins))
-             (w (case op (38 1) (143 2) (else 4)))
+             (w (case op (38 1) ((143 245) 2) (else 4)))
              (f0 (xav-fpm-del-reg fpm (xav-i1 ins))))
          (if (or (fx= d 4) (fx= d 5))
            f0
            (xav-fpm-load-dst f0 fpm d (xav-i2 ins) (xav-i3 ins) w))))
-      ((40 42 44 187 120)
+      ((40 42 44 187 120 246 247)
        (let ((d (xav-i1 ins))
              (f0 (xav-fpm-del-reg fpm (xav-i1 ins))))
          (if (or (fx= d 4) (fx= d 5)
@@ -830,9 +830,9 @@
       ((23 25 26 29 30 37)
        (let ((d (xav-i1 ins)) (s (xav-i2 ins)))
          (values (fxor (xav-bitm d) (xav-bitm s)) (xav-bitm d) 0 0)))
-      ((40 42 44 187 120)
+      ((40 42 44 187 120 246 247)
        (values (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins))) (xav-bitm (xav-i1 ins)) 0 0))
-      ((41 43 45 188 190)
+      ((41 43 45 188 190 248)
        (values (fxor (xav-bitm (xav-i1 ins)) (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (xav-i3 ins)))) 0 0 0))
       (52 (values 1 4 0 0))                 ;; cqo: reads rax, writes rdx
       (53 (values 1 2051 0 0))              ;; syscall: reads rax, writes rax/rcx/r11
@@ -1044,7 +1044,8 @@
       (122 (values 5 (xav-i1 ins) (xav-i2 ins) 32))
       (128 (values 5 (xav-i1 ins) (xav-i2 ins) 32))
       (40  (values 6 (xav-i2 ins) 0 1))
-      (42  (values 6 (xav-i2 ins) 0 4))
+      (246 (values 6 (xav-i2 ins) 0 2))
+      ((42 247) (values 6 (xav-i2 ins) 0 4))
       (44  (values 6 (xav-i2 ins) 0 8))
       (187 (values 6 (xav-i2 ins) 0 8))
       (196 (values 6 (xav-i2 ins) 0 8))
@@ -1052,7 +1053,7 @@
       (210 (values 6 (xav-i2 ins) 0 (xav-vsib-width ins)))
       (120 (values 6 (xav-i2 ins) 0 4))
       (41  (values 7 (xav-i1 ins) 0 1))
-      (43  (values 7 (xav-i1 ins) 0 4))
+      ((43 248) (values 7 (xav-i1 ins) 0 4))
       (45  (values 7 (xav-i1 ins) 0 8))
       (188 (values 7 (xav-i1 ins) 0 8))
       (190 (values 7 (xav-i1 ins) 0 8))
@@ -1108,7 +1109,7 @@
   (let ((op (car ins)))
     (case op
       ;; Unconditional raw producers -> 2 ('raw)
-      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 207 139 183 235 236)
+      ((38 40 42 56 69 78 189 80 84 93 120 132 135 137 138 207 139 183 235 236 245 246 247)
        (let ((d (xav-i1 ins)))
          (values (xav-vk-set vk d 2) rslots (xav-nfx-clr nfx d))))
       ((53 227 228 229)
@@ -1474,7 +1475,7 @@
       ((9 59) 65535)
       ((18 20) 16)
       (19 (fxor (xav-bitm (xav-i1 ins)) 16))
-      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 188 190 46 47 48 49 50 51 191 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 186 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 230 231 232 234 237 239 240 241 242)
+      ((0 3 5 6 7 8 10 13 17 21 22 28 39 41 43 45 188 190 248 46 47 48 49 50 51 191 60 71 75 79 81 82 83 85 86 87 88 89 90 91 92 94 95 96 97 98 99 100 101 102 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 121 122 123 124 125 126 127 128 129 130 131 133 134 136 142 144 150 151 152 153 154 155 156 157 158 159 160 161 162 164 165 166 167 168 169 170 171 172 173 174 175 176 178 179 180 181 184 185 186 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 230 231 232 234 237 239 240 241 242)
        0)
       (else
        (bind (_r wm _xr _xw) (xav-amir-rw-masks ins)
@@ -1610,7 +1611,7 @@
       38 40 42 44 52 56 60 63 69 70 75 76 78 79 80 81 82 83 84 85 86 87 88 89 90
       91 92 93 94 95 97 99 100 101 102 114 116 117 118 119 120 135 139 140 141
       143 145 148 152 153 154 155 156 157 163 168 169 170 179 180 181 184 185
-      187 192 193 195 199 200 201 202 203 204 205 206) t)
+      187 192 193 195 199 200 201 202 203 204 205 206 245 246 247) t)
     (else nil)))
 
 ;; Clear GPR bitmask `wm` from every tracked rbp-slot equality in `slots`, resetting to empty if rbp (bit 5) is written.
