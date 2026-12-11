@@ -121,20 +121,6 @@
 (def xa-nte-helpers (ns st hm)
   (if (null ns) hm (xa-nte-helpers (cdr ns) st (xa-nte-add-helpers (car ns) st hm))))
 
-;; Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-(def xa-nte-binders (stk acc)
-  (if (null stk)
-    acc
-    (let ((e (car stk)))
-      (cond
-        ((and (symbolp e) (not (null e))) (xa-nte-binders (cdr stk) acc))
-        ((null (pairp e)) (xa-nte-binders (cdr stk) acc))
-        ((and (symbolp (car e)) (equal (str (car e)) "quote")) (xa-nte-binders (cdr stk) acc))
-        ((and (symbolp (car e)) (xa-str-in (str (car e)) "let" "let*" "lambda" "mv-let" "bind") (pairp (cdr e)))
-         (xa-nte-binders (xa-rev-prepend (cdr (cdr e)) (cdr stk)) (xa-nte-bind-names (nth 1 e) acc)))
-        ((xa-proper-list-p e) (xa-nte-binders (xa-rev-prepend e (cdr stk)) acc))
-        (t (xa-nte-binders (cdr stk) acc))))))
-
 ;; Adds the names a binding list or parameter list binds.
 (def xa-nte-bind-names (bs acc)
   (cond
@@ -207,7 +193,8 @@
            (list 'let (list (list (sym "__xa_ntg") a)) (xa-nt-rep-test (sym "__xa_ntg") raw (nth 2 cx))))))
       (t nil))))
 
-;; Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+;; Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+;; and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 (def xa-nte-expr (e cx)
   (cond
     ((null (pairp e)) e)
@@ -216,8 +203,11 @@
     (t
      (let ((hn (string-downcase (str (car e)))))
        (cond
-         ((equal hn "quote") e)
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) e)
          ((and (xa-nt-cast-head-p hn) (pairp (cdr e)) (pairp (cdr (cdr e)))) (xa-nte-expr (nth 2 e) cx))
+         ((and (equal hn "case") (pairp (cdr e)))
+          (cons (car e) (cons (car (xa-nte-list (list (nth 1 e)) cx nil)) (xa-nte-case-cls (cdr (cdr e)) cx nil))))
+         ((equal hn "cond") (cons (car e) (xa-nte-cond-cls (cdr e) cx nil)))
          ((and (equal hn "let") (pairp (cdr e)) (xa-proper-list-p (nth 1 e))) (xa-nte-let e cx))
          ((and (equal hn "let*") (pairp (cdr e)) (xa-proper-list-p (nth 1 e)))
           (let ((r (xa-nte-letstar-binds (nth 1 e) cx nil)))
@@ -232,10 +222,29 @@
                    (r (if (and (pairp h) (null (xa-sb-has-p hn (nth 6 cx)))) (xa-nte-call h args cx) nil)))
               (if (null r) (cons (car e) args) r))))))))
 
-;; Context `cx` with the names a binder list binds removed from the kind environment.
+;; Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+(def xa-nte-case-cls (cls cx acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-rev-prepend acc cls))
+    ((and (pairp (car cls)) (xa-proper-list-p (car cls)))
+     (xa-nte-case-cls (cdr cls) cx (cons (cons (car (car cls)) (xa-nte-list (cdr (car cls)) cx nil)) acc)))
+    (t (xa-nte-case-cls (cdr cls) cx (cons (car cls) acc)))))
+
+;; Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+(def xa-nte-cond-cls (cls cx acc)
+  (cond
+    ((null cls) (reverse acc))
+    ((null (pairp cls)) (xa-rev-prepend acc cls))
+    ((and (pairp (car cls)) (xa-proper-list-p (car cls)))
+     (xa-nte-cond-cls (cdr cls) cx (cons (xa-nte-list (car cls) cx nil) acc)))
+    (t (xa-nte-cond-cls (cdr cls) cx (cons (car cls) acc)))))
+
+;; Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 (def xa-nte-cx-forget (cx bs)
-  (let ((env (xa-nte-forget-env (map-keys (xa-nte-bind-names bs (map))) (nth 4 cx))))
-    (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) (nth 6 cx))))
+  (let ((env (xa-nte-forget-env (map-keys (xa-nte-bind-names bs (map))) (nth 4 cx)))
+        (shad (xa-nte-bind-names bs (nth 6 cx))))
+    (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) shad)))
 
 ;; Removes every name of `ns` from kind environment `env`.
 (def xa-nte-forget-env (ns env)
@@ -243,25 +252,28 @@
     ((or (null ns) (null env)) env)
     (t (xa-nte-forget-env (cdr ns) (del env (car ns))))))
 
-;; Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+;; Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 ;; `(bindings . cx)` with the body context.
 (def xa-nte-letstar-binds (bs cx acc)
   (cond
     ((null (pairp bs)) (cons (xa-rev-prepend acc bs) cx))
     ((and (pairp (car bs)) (xa-proper-list-p (car bs)))
-     (let ((b (cons (car (car bs)) (xa-nte-list (cdr (car bs)) cx nil))))
-       (xa-nte-letstar-binds (cdr bs) (xa-nte-cx-env cx (xa-nte-let-env (list b) (nth 4 cx) cx)) (cons b acc))))
+     (let* ((b (cons (car (car bs)) (xa-nte-list (cdr (car bs)) cx nil)))
+            (nenv (xa-nte-let-env (list b) (nth 4 cx) cx))
+            (nshad (xa-nte-bind-names (list b) (nth 6 cx))))
+       (xa-nte-letstar-binds (cdr bs) (xa-nte-cx-env-shad cx nenv nshad) (cons b acc))))
     (t (xa-nte-letstar-binds (cdr bs) cx (cons (car bs) acc)))))
 
-;; Context `cx` with kind environment `env`.
-(def xa-nte-cx-env (cx env)
-  (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) (nth 6 cx)))
+;; Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+(def xa-nte-cx-env-shad (cx env shad)
+  (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) env (nth 5 cx) shad))
 
-;; Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+;; Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 (def xa-nte-let (e cx)
   (let* ((bs (xa-nte-let-binds (nth 1 e) cx nil))
          (lenv (xa-nte-let-env bs (nth 4 cx) cx))
-         (cx2 (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) lenv (nth 5 cx) (nth 6 cx))))
+         (shad (xa-nte-bind-names bs (nth 6 cx)))
+         (cx2 (list (nth 0 cx) (nth 1 cx) (nth 2 cx) (nth 3 cx) lenv (nth 5 cx) shad)))
     (cons (car e) (cons bs (xa-nte-list (cdr (cdr e)) cx2 nil)))))
 
 ;; Erased binding list of a `let`.
@@ -315,7 +327,7 @@
         (xa-nte-funs (cdr names) funs hm ft st notc)
         (let* ((fe (xa-sb-get-val (car names) ft))
                (penv (xa-nte-param-env (nth 2 frec) (if (pairp fe) (car fe) nil) (map)))
-               (shad (xa-nte-binders (nth 3 frec) (xa-nte-bind-names (nth 2 frec) (map))))
+               (shad (xa-nte-bind-names (nth 2 frec) (map)))
                (cx (list hm ft st nil penv notc shad))
                (nbody (xa-nte-list (nth 3 frec) cx nil))
                (nrec (cons (nth 0 frec) (cons (nth 1 frec) (cons (nth 2 frec) (cons nbody (cdr (cdr (cdr (cdr frec))))))))))
@@ -347,7 +359,7 @@
          (funs (xa-nte-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) hm2 ft1 st notc))
          (tops (xa-cmod-xcmtops mod))
          (ntops (if (null tops) tops
-                  (xa-nte-list tops (list hm2 ft1 st nil (map) notc (xa-nte-binders tops (map))) nil)))
+                  (xa-nte-list tops (list hm2 ft1 st nil (map) notc (map)) nil)))
          (pfx (xa-cmod-xcmobjpfx mod))
          (ord (if (and (stringp pfx) (> (len pfx) 0))
                 (xa-cmod-xcmfunord mod)

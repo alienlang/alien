@@ -1502,30 +1502,37 @@
      (car ns))
     (t (xa-nt-affine-acc-name hn (cdr ns) st))))
 
-;; True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-(def xa-nt-proj-step-p (a st)
+;; True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+;; its head is not lexically shadowed in `vars`.
+(def xa-nt-proj-step-p (a st vars)
   (and (pairp a) (symbolp (car a)) (not (null (car a))) (pairp (cdr a)) (null (cdr (cdr a)))
-    (not (null (xa-nt-affine-acc-name (str (car a)) (xa-sb-get-val " ?nt_names" st) st)))))
+    (let* ((s (str (car a)))
+           (low (string-downcase s)))
+      (and (null (xa-sb-has-p s vars))
+        (null (xa-sb-has-p low vars))
+        (not (null (xa-nt-affine-acc-name low (xa-sb-get-val " ?nt_names" st) st)))))))
 
-;; Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-(def xa-nt-proj-root (a st)
+;; Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+;; or nil.
+(def xa-nt-proj-root (a st vars)
   (cond
-    ((null (xa-nt-proj-step-p a st)) nil)
+    ((null (xa-nt-proj-step-p a st vars)) nil)
     ((and (symbolp (nth 1 a)) (not (null (nth 1 a)))) (nth 1 a))
-    (t (xa-nt-proj-root (nth 1 a) st))))
+    (t (xa-nt-proj-root (nth 1 a) st vars))))
 
-;; True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-;; read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-(def xa-nt-proj-call-p (a st)
-  (not (null (xa-nt-proj-root a st))))
+;; True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+;; (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+(def xa-nt-proj-call-p (a st vars)
+  (not (null (xa-nt-proj-root a st vars))))
 
-;; Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-(def xa-nt-unproj-args (args st acc)
+;; Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+(def xa-nt-unproj-args (args st vars acc)
   (cond
     ((or (null st) (null (xa-sb-has-p " ?nt" st))) args)
     ((null (pairp args)) (xa-rev-prepend acc args))
-    ((xa-nt-proj-call-p (car args) st) (xa-nt-unproj-args (cdr args) st (cons (xa-nt-proj-root (car args) st) acc)))
-    (t (xa-nt-unproj-args (cdr args) st (cons (car args) acc)))))
+    ((xa-nt-proj-call-p (car args) st vars)
+     (xa-nt-unproj-args (cdr args) st vars (cons (xa-nt-proj-root (car args) st vars) acc)))
+    (t (xa-nt-unproj-args (cdr args) st vars (cons (car args) acc)))))
 
 ;; Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type
 ;; name (`!buf` -> `!bufs/buf` for an imported newtype), while builtin `!vec` / `&vec` forms are kept.
