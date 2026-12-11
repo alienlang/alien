@@ -333,10 +333,10 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 </form>
 </div>
 <div class="stats">
-<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>396 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>378 KiB</b><span>Cold Wasm32</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>850 Proofs</b><span>Lean 4 Verified</span></div>
-<div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>19x Faster</b><span>Cold Launch</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>21x Faster</b><span>Cold Launch</span></div>
 </div>
 <h2>Interactive Demos</h2>
 <div class="grid2">
@@ -363,12 +363,12 @@ ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")
 </div>
 <details>
 <summary>Engine Architecture &amp; Live Controls</summary>
-<p>Capability-isolated microkernel tabs with <code>850</code> public (<code>871</code> total) Lean 4.36.0 proofs, <code>1,629</code> security checks, <code>25.0M</code> fuzz trials, <code>180</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p>
+<p>Capability-isolated microkernel tabs with <code>850</code> public (<code>871</code> total) Lean 4.36.0 proofs, <code>1,669</code> security checks, <code>25.0M</code> fuzz trials, <code>180</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p>
 <div class="lab-stage">
 <div class="lab-badge">Verified</div>
 <p><b>Pure CSS Controls</b> (no scripts loaded)</p>
 <p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (396 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (378 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
 </div>
 </details>
 <footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
@@ -1901,17 +1901,27 @@ async function boot() {
   }
 
   // Refresh authoritative PresentedFrame identity & revision from Wasm after every HTML/PDF paint.
+  // V18 Lean Web enforces strict `frame_complete === true` and safe-integer `frame_id`; legacy Full fallback synthesizes a monotonic ID.
   function syncPresentedMeta() {
     if (!S.doc || (S.doc.kind !== "html" && S.doc.kind !== "pdf") || !W || !W.e.browser_web_meta_json) return;
     const m = W.callJson("browser_web_meta_json", []);
-    if (m && m.ok) {
-      // Support both V17/V18 Lean Wasm (`frame_id`) and Full Wasm (which omits `frame_id`, so synthesize monotonic positive ID).
-      S.presentedFrameId = typeof m.frame_id === "number" && (m.frame_id | 0) > 0
-        ? (m.frame_id | 0)
-        : ((S.presentedFrameId | 0) + 1);
-      S.presentedContentRev = m.content_rev | 0;
+    const isV18Atomic = typeof W.e.browser_web_prepare_commit_frame === "function";
+    if (m && m.ok && isV18Atomic) {
+      if (m.frame_complete === true && Number.isSafeInteger(m.frame_id) && m.frame_id > 0 && m.frame_id <= 2147483647) {
+        S.presentedFrameId = m.frame_id;
+        S.presentedContentRev = Number.isSafeInteger(m.content_rev) && m.content_rev >= 0 ? m.content_rev : 0;
+        S.frameInteractive = true;
+      } else {
+        S.presentedFrameId = 0;
+        S.frameInteractive = false;
+      }
+    } else if (m && m.ok && !isV18Atomic) {
+      const next = Number.isSafeInteger(S.presentedFrameId) && S.presentedFrameId > 0 ? S.presentedFrameId + 1 : 1;
+      S.presentedFrameId = next <= 2147483647 ? next : 1;
+      S.presentedContentRev = Number.isSafeInteger(m.content_rev) && m.content_rev >= 0 ? m.content_rev : 0;
       S.frameInteractive = m.frame_complete !== false;
     } else {
+      S.presentedFrameId = 0;
       S.frameInteractive = false;
     }
   }
@@ -4518,7 +4528,7 @@ async function boot() {
       os.alienfs_opfs !== false ? "AlienFS OPFS A/B CRC32C" : "ADML-v1 WAL",
       os.reader_ai_lazy !== false ? "Reader AI (Opt-In Lazy)" : "Reader Mode",
       (os.wasm_tier === "4-tier-lazy" || os.wasm_tier === "3-tier-lazy")
-        ? `396 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
+        ? `378 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
         : "Full Wasm32",
     ];
     dtShield.textContent = "";

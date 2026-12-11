@@ -25,7 +25,7 @@
           browser-default-limits browser-clamp-limits
           SecFinding make-secfinding secfinding-p secfinding-severity secfinding-code secfinding-detail
           SEV-INFO SEV-WARN SEV-ERROR SEV-CRITICAL
-          budget-allow-add? budget-pixel-ok? budget-bipc-add)
+          budget-allow-add? budget-pixel-ok? budget-bipc-add lim-i64->str)
 
   (import browser.verify_sec :as vs)
 
@@ -94,8 +94,8 @@
   ;; Clamp an integer into [lo, hi].
   (def- clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
     (cond
-      ((< x lo) lo)
-      ((> x hi) hi)
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
       (t x)))
 
   ;; Default AlienBrowser resource limits from docs/ALIEN-BROWSER-DESIGN.md §4.2.
@@ -145,18 +145,34 @@
 
   ;; Verified overflow-safe subtractive resource check.
   (def budget-allow-add? ((used i64) (need i64) (limit i64)) -> bool
-    (if (or (< used 0) (< need 0) (< limit 0) (> used limit) (> limit 1125899906842623) (> need 1125899906842623))
+    (if (or (fx< used 0) (fx< need 0) (fx< limit 0) (fx> used limit) (fx> limit 1125899906842623) (fx> need 1125899906842623))
       nil
-      (= (vs/sec-budget-check-add used need limit) 1)))
+      (fx= (vs/sec-budget-check-add used need limit) 1)))
 
   ;; Verified overflow-safe pixel budget check via checked division.
   (def budget-pixel-ok? ((w i64) (h i64) (max-px i64)) -> bool
-    (if (or (< max-px 1) (> max-px 8294400) (< w -1000000000) (> w 1000000000) (< h -1000000000) (> h 1000000000))
+    (if (or (fx< max-px 1) (fx> max-px 8294400) (fx< w -1000000000) (fx> w 1000000000) (fx< h -1000000000) (fx> h 1000000000))
       nil
-      (= (vs/sec-pixel-budget-ok w h max-px) 1)))
+      (fx= (vs/sec-pixel-budget-ok w h max-px) 1)))
 
   ;; Verified BIPC v1 cumulative stream addition returning updated bytes or -1 on reject.
   (def budget-bipc-add ((acc i64) (chunk-data-len i64) (max-stream i64)) -> i64
-    (if (or (< acc 0) (< chunk-data-len 0) (> chunk-data-len 4056) (< max-stream 0) (> max-stream 16777216) (> acc max-stream))
+    (if (or (fx< acc 0) (fx< chunk-data-len 0) (fx> chunk-data-len 4056) (fx< max-stream 0) (fx> max-stream 16777216) (fx> acc max-stream))
       -1
-      (vs/sec-bipc-stream-add acc chunk-data-len max-stream))))
+      (vs/sec-bipc-stream-add acc chunk-data-len max-stream)))
+
+  ;; Pure decimal i64->str helper avoiding polymorphic `rt_b_str` / `rt_b_number_to_string` / Ryu pull-ins.
+  ;; Uses non-negative `u` so Alien's floored `fx/` and `fxmod` equal exact decimal quotient/remainder, with
+  ;; explicit handling for signed 61-bit fixnum minimum (-2^60 = -1152921504606846976).
+  (def- i64-pos-digs! ((sb !strbuf) (u i64)) -> !strbuf
+    (let* ((q (fx/ u 10))
+           (r (fxmod u 10))
+           ((sb1 !strbuf) (if (fx> q 0) (i64-pos-digs! sb q) sb)))
+      (strbuf-push-byte! sb1 (fx+ 48 r))))
+
+  (def lim-i64->str ((n i64)) -> str
+    (cond
+      ((fx= n 0) "0")
+      ((fx= n -1152921504606846976) "-1152921504606846976")
+      ((fx< n 0) (strbuf-to-str (i64-pos-digs! (strbuf-push-byte! (strbuf-new 24) 45) (fx- 0 n))))
+      (t (strbuf-to-str (i64-pos-digs! (strbuf-new 24) n))))))

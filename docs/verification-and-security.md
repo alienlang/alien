@@ -370,9 +370,9 @@ build/alien-lean --self-test
   - Static monomorphization resolves trait dispatch into direct calls to concrete `impl` functions, so Lean 4 verifies each concrete instance with zero runtime dictionaries or vtables.
   - Explicit `(dyn Trait)` extracts as a closed-world variant `inductive` with total dispatchers.
 - Safe stdlib helpers:
-  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1755) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1796) with key-safety and NaN guards.
-  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1841) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465) ADT-tag guard.
-  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1698).
+  - [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) / [`get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1796) + [`aMapGetOrList_remove_ne`](../tools/lean/xa_lean_prelude.aln#L1837) with key-safety and NaN guards.
+  - [`vec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1882) with an [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465) ADT-tag guard.
+  - [`list-head-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6): [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1739).
 - Inline refinements and `requires`/`ensures`/`decreases` -> auto-discharged **`termination_by`** + **`theorem <fn>_spec`**
 - Enforces **lexical hygiene**, **value-position effect blocking**, and **contract domain checking**.
 - On Workload 5 ([`bench/verify/`](../bench/verify/)), Alien requires **5.09x less handwritten proof LOC** (`103` vs `524` LOC) and **53x fewer hypotheses** (`1` vs `53`, `0` vs `968` hazards) than C11 across 7 universal theorems.
@@ -391,7 +391,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - A proven theorem therefore means: *"if the compiled program returns a value, it is this one."*
 2. **Exact value equality where the runtime returns**:
    - **Symbols**: Interned with **ASCII-only case folding** (e.g. `(sym "ABC")` evaluates to `abc`).
-     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2373) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2357) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
+     - [`aPrint`](../tools/lean/xa_lean_prelude.aln#L2414) / [`aSymRepr`](../tools/lean/xa_lean_prelude.aln#L2398) escapes float-like, uppercase ASCII `A-Z`, and special symbols identically to [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) with no vector depth cutoff.
    - **String-to-int parsing**: `int` matches the runtime's lenient arbitrary-precision parser (`(int "12abc")` is `12`, `(int "abc")` is `0`).
    - **Compound `str`**: `str` on compound values matches the runtime printer (`(str (list 1 "a"))` is `"(1 \"a\")"`).
    - **Byte strings**:
@@ -404,7 +404,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
      - ADT runtime guards (`aIsDataTag`) match the compiled tag-range check (independent of payload length), leaving forged integer-tagged vectors to `aIsUnmodelledTag`.
 3. **Explicit interpretations for unmodelled operations (`AValModel`)**:
    - **Unmodelled values**: Non-UTF-8 symbol/print conversions, float printing, `NaN` equality/map lookups, ADT data-tag vs integer-tagged vector comparisons in `equal`/`case`/`member`/`assoc`/`map-*`, and `at` on maps evaluate to **[`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465)** from an arbitrary `AValModel` instance.
-   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1891) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L1903) are fields of the same instance.
+   - **Unmodelled runtime predicates**: [`aIsPid`](../tools/lean/xa_lean_prelude.aln#L1932) (`pidp`/`(pid M)`) and [`aIsUnmodelledTag`](../tools/lean/xa_lean_prelude.aln#L1944) are fields of the same instance.
    - **Unvalidated integer payloads**: Arithmetic on two unvalidated payloads (such as generic ADT payloads or container elements where float operands would not trap) lowers through **[`aUtdInt`](../tools/lean/xa_lean_prelude.aln#L1467)** (built on [`aUnmodelled`](../tools/lean/xa_lean_prelude.aln#L1465)) so no unsound integer identity can be proved.
    - **Zero `opaque` / `axiom` / bypass tokens**:
      - The extractor emits no `opaque`, `axiom`, or default instance; definitions reaching unmodelled ops take `[AValModel]` so every theorem holds across all interpretations.
@@ -419,9 +419,9 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
    - Contracts over string or symbol operations.
    - **Float literals** anywhere in a program (parse error: `"not modelled"`).
    - **Packed float ops**: [`f64-vec-*`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24), [`f32-vec-dot`](api-reference.md#packed-8-wide-avx2-f32-vec-10), and [`f32-vec-sum`](api-reference.md#packed-8-wide-avx2-f32-vec-10) fail closed as `"forbidden impure form"`.
-     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1714) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1385).
+     - The predicate [`f64-vecp`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-24) is accepted and maps to [`aF64VecP`](../tools/lean/xa_lean_prelude.aln#L1755) over [`AVal.f64vec`](../tools/lean/xa_lean_prelude.aln#L1385).
    - **Unmodelled safe stdlib helpers**: [`pvec-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) and [`try-parse-lisp`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6) fail closed as `"disallowed or unmodeled op"`.
-     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1755), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1841), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1698).
+     - `map-get-or`/`get-or`, `vec-get-or`, and `list-head-or` are modeled via [`aMapGetOr`](../tools/lean/xa_lean_prelude.aln#L1796), [`aVecGetOr`](../tools/lean/xa_lean_prelude.aln#L1882), and [`aListHeadOr`](../tools/lean/xa_lean_prelude.aln#L1739).
    - **Concurrency & impure callbacks**: `future` / `(future T)` / `force`, typed actor handles `(pid M)`, and concrete impure `(fn (...) R !cap)` function types are syntax-validated then rejected fail-closed.
      - A pure instantiation of an effect-polymorphic annotation does not make an indirect `(f x)` call through a function parameter extractable.
    - **Asymmetric `or`-patterns** and trailing/nested catch-all `match` arms over unvalidated ADT/struct payloads (fail closed in both `alien-lean` and `alien-verify`).
@@ -726,7 +726,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
-- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from `verify_sec.aln` (81) and `verify_sec_v18.aln` (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,629/1,629** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, and **24/24** unified verification gates).
+- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**760 public / 781 total** including 21 private helpers) plus 90 extracted public theorems from `verify_sec.aln` (81) and `verify_sec_v18.aln` (9) (**850 public / 871 total**, verified by `make verify-browser` via `verify-domains` with Gate 24 zero-drift SHA-256 manifest & `9/9` V18 production caller pinning; paired with **1,669/1,669** security assertions, **25.0M** fuzz trials, **180/180** offline corpus pages, and **24/24** unified verification gates).
 - **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**475 public / 504 total** Init-only theorems including 29 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---

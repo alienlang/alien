@@ -1476,12 +1476,7 @@ def xa_air_rt_core_io_err_part_4():
                                 [
                                     sym("m3"),
                                     sym("val"),
-                                    [
-                                        sym("call"),
-                                        "rt_str_append2",
-                                        sym("m2"),
-                                        [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("ar"), 3]]]
-                                    ]
+                                    [sym("call"), "rt_str_append2", sym("m2"), [sym("call"), "rt_w1n_fmt_u64", sym("ar"), 0]]
                                 ],
                                 [sym("m4"), sym("val"), [sym("call"), "rt_str_append2", sym("m3"), [sym("data"), "rt_d_ar_arg"]]],
                                 [
@@ -1498,12 +1493,7 @@ def xa_air_rt_core_io_err_part_4():
                                 [
                                     sym("m7"),
                                     sym("val"),
-                                    [
-                                        sym("call"),
-                                        "rt_str_append2",
-                                        sym("m6"),
-                                        [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("got"), 3]]]
-                                    ]
+                                    [sym("call"), "rt_str_append2", sym("m6"), [sym("call"), "rt_w1n_fmt_u64", sym("got"), 0]]
                                 ],
                                 [sym("m8"), sym("val"), [sym("call"), "rt_str_append2", sym("m7"), [sym("data"), "rt_d_nl"]]]
                             ],

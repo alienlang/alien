@@ -111,7 +111,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a> · <a href="docs/assets/alien-browser-showcase.gif">Live GIF</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
-      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>19.1x-22.2x</strong> faster cold load vs Apple WebKit, <strong>395.8 KiB</strong> cold Wasm32 (72.8% smaller than Full), <strong>850</strong> public Lean proofs.
+      • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>72/72</strong> cold &amp; <strong>72/72</strong> warm wins vs Apple WebKit on M4 Pro (<strong>0.37-0.93 ms</strong> 720p on Galaxy S23), <strong>308.7 KiB</strong> cold Wasm32 (73.7% smaller than Full), <strong>850</strong> public Lean proofs.
     </td>
   </tr>
 </table>
@@ -1123,8 +1123,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **9 us** dirty-tile repaint (**1.22x** faster than flat C11/Rust, **3.33x-23.7x** full-fidelity rivals)
   - **191 us** cold `.amlb` first frame (**1.69x** faster than HTML5+CSS4)
   - **1 us** incremental relayout (**19x** faster than `19 us` full Legacy HTML5+CSS4 relayout)
-  - **19.1x-22.2x** faster cold TTFR than Apple `WKWebView` across all 6 test pages on Apple M4 Pro
-  - **1.51x-1.97x** faster warm load than Apple `WKWebView` across all 6 test pages on Apple M4 Pro
+  - **21.1x-23.2x** faster cold TTFR (**72/72** cold wins) and **1.80x-2.24x** faster warm load (**72/72** warm wins) than Apple `WKWebView` across all 6 test pages on Apple M4 Pro, plus **0.37-0.93 ms** 720p native rendering on physical Galaxy S23 (Android 17 `arm64-v8a`)
   - **3.27 ms** live QUIC HTTP/3 fetch-to-pixel (**5.1x** under one **16.67 ms** 60 Hz frame)
   - **7 us** idle tab recycle (**91 us** loaded, vs `124-509 us` OS process/VM teardown)
   - **57 ns** sandboxed `AMLV1` execution (**5.21x** V8, **8.42x** JSC)
@@ -1136,17 +1135,16 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - Zero-import in-tab Wasm32 sandbox (`CAP_WASM`) and native zero-WebView iOS/Android app (`14.1 KiB` gz9 ARM64 Mach-O, **20%** smaller than Clang `-O2`)
 - **Formally verified, fuzz-hardened & live zero-import Wasm32 browser:**
   - **850** public (**871** total) machine-checked Lean 4.36.0 security proofs with zero unproven gaps ([security proofs](lib/browser/verify_sec_theorems.lean))
-  - **25.0M** differential fuzz trials across a **180-page** corpus
-  - **1,629** adversarial security assertions
-  - **395.8 KiB** gz9 cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**72.8%** smaller than Full)
-  - **311.3 KiB** gz9 dedicated 64 MiB image-decode sandbox
-  - **159.2 KiB** gz9 Ultra-Slim Core profile ([demos](examples/alien_browser/README.md))
+  - **25.0M** differential fuzz trials across a **180-page** corpus (**24/24** unified gates)
+  - **1,669** adversarial security assertions
+  - **308.7 KiB** gz9 (`851.9 KiB` raw, **0** polymorphic runtime fns) cold boot for the [Live Retina Wasm32 Browser](https://alienlang.github.io/alien/browser/) (**73.7%** smaller than Full)
+  - **268.9 KiB** gz9 dedicated 64 MiB image-decode sandbox
+  - **100.9 KiB** gz9 Ultra-Slim Core profile ([demos](examples/alien_browser/README.md))
 
 <p align="center">
   <img src="docs/assets/alien-browser-showcase.gif" alt="AlienBrowser Obsidian Bioluminescence and Glacial Porcelain live-rendered showcase GIF" width="640"><br>
   <em>Live-rendered AlienBrowser showcase (Obsidian Bioluminescence dark &amp; Glacial Porcelain light themes, smooth scrolling, real JS-DOM click execution, and Shield Inspector; rendered natively via <code>examples/alien_browser/render_showcase_gif.aln</code>).</em>
 </p>
-
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-2-light.svg"><img src="docs/assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
@@ -1209,7 +1207,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[Alien Mobile Media Guide](docs/MEDIA-GUIDE.md):** Zero-dependency PNG, WebP, JPEG, GIF, BMP, EXIF auto-orient & 3D LUT SDK (`ext/media_mobile/`), `82` public (`169` total) Lean 4 proofs, [Live Media Studio](https://alienlang.github.io/alien/media/), and [Showcase GIF](docs/assets/alien-media-showcase.gif).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`, AVX2/NEON/Wasm32 SIMD128), **8.58x** WebRTC AEC3 voice stack, **6/6** Direct x64 Opus DSP vs `libopus`, `248` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
 - **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `33.0 KiB` gz9 live compiler (`1.72 ms` p50 hot-reload), `26.9x` smaller Wasm than Go, `140` public Lean proofs, and [Live 9-Game Showcase](https://alienlang.github.io/alien/games/).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser (`lib/browser/`, 99 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with Unicode 16.0.0 BiDi, ES6 JS-DOM, WebAuthn, `395.8 KiB` cold Wasm32 + `311.3 KiB` image sandbox, and 850 public Lean proofs.
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & HTML5/CSS4 browser (`lib/browser/`, 99 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)) with Unicode 16.0.0 BiDi, ES6 JS-DOM, WebAuthn, `308.7 KiB` cold Wasm32 (`0` poly rt fns) + `268.9 KiB` 64 MiB image sandbox, `72/72` cold & `72/72` warm M4 Pro wins vs WebKit, and 850 public Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 600 proofs ([RecSys Guide](docs/RECSYS.md)).
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [215 Layer-0 microkernel Lean proofs](docs/ALIEN-OS-FORMAL.md) (3,235 public OS total), [Design](docs/ALIEN-OS-DESIGN.md).

@@ -134,12 +134,12 @@
                             (list '__air_pshf (list '__xa_b_vec-ref var-sym 2))
                             (list '__air_proot (list '__xa_b_vec-ref var-sym 3))
                             (list '__air_ptail (list '__xa_b_vec-ref var-sym 4)))
-             (list 'and (list '__xa_b_numberp '__air_pcnt)
-                   (list '__xa_b_>= '__air_pcnt 0)
-                   (list '__xa_b_<= '__air_pcnt 1152921504606846975)
-                   (list '__xa_b_numberp '__air_pshf)
-                   (list '__xa_b_>= '__air_pshf 5)
-                   (list '__xa_b_<= '__air_pshf 60)
+             (list 'and (list '__xa_fixp '__air_pcnt)
+                   (list '__xa_b_fx>= '__air_pcnt 0)
+                   (list '__xa_b_fx<= '__air_pcnt 1152921504606846975)
+                   (list '__xa_fixp '__air_pshf)
+                   (list '__xa_b_fx>= '__air_pshf 5)
+                   (list '__xa_b_fx<= '__air_pshf 60)
                    (list 'if (list '__xa_b_fx= '__air_pshf 60)
                      t
                      (list '__xa_b_fx= (list '__xa_b_fxand (list '__xa_b_fxshr 37191016277640224 '__air_pshf) 1) 1))
@@ -318,7 +318,7 @@
 ;; (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
 ;; are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 (def xa-air-l-cmod-guard-reserved-names () -> xa-air-l-str-list
-  (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
+  (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>=" "__xa_b_fx<="
     "__xa_b_fx<" "__xa_fixp" "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand"
     "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
     "__xa_b_not" "__xa_b_=" "__xa_b_+" "__xa_b_*" "__xa_b_fx-" "__xa_b_fxmod" "__xa_b_fx/"

@@ -1726,12 +1726,7 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                                 vec![
                                     sym("m3"),
                                     sym("val"),
-                                    vec![
-                                        sym("call"),
-                                        "rt_str_append2",
-                                        sym("m2"),
-                                        vec![sym("call"), "rt_b_number_to_string", vec![sym("fix-word"), vec![sym("shl"), sym("ar"), 3]]]
-                                    ]
+                                    vec![sym("call"), "rt_str_append2", sym("m2"), vec![sym("call"), "rt_w1n_fmt_u64", sym("ar"), 0]]
                                 ],
                                 vec![
                                     sym("m4"),
@@ -1756,12 +1751,7 @@ fn xa_air_rt_core_io_err_part_4() -> Val {
                                 vec![
                                     sym("m7"),
                                     sym("val"),
-                                    vec![
-                                        sym("call"),
-                                        "rt_str_append2",
-                                        sym("m6"),
-                                        vec![sym("call"), "rt_b_number_to_string", vec![sym("fix-word"), vec![sym("shl"), sym("got"), 3]]]
-                                    ]
+                                    vec![sym("call"), "rt_str_append2", sym("m6"), vec![sym("call"), "rt_w1n_fmt_u64", sym("got"), 0]]
                                 ],
                                 vec![
                                     sym("m8"),

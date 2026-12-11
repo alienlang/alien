@@ -300,11 +300,11 @@
     (if (null ts)
       best
       (let* ((tr (car ts))
-             (a (if (>= (len tr) 1) (at tr 0) 0))
-             (b (if (>= (len tr) 2) (at tr 1) 0))
-             (c (if (>= (len tr) 3) (at tr 2) 0))
+             (a (if (fx>= (len tr) 1) (at tr 0) 0))
+             (b (if (fx>= (len tr) 2) (at tr 1) 0))
+             (c (if (fx>= (len tr) 3) (at tr 2) 0))
              (sc (spec-key a b c)))
-        (spec-triple-max (cdr ts) (if (> sc best) sc best)))))
+        (spec-triple-max (cdr ts) (if (fx> sc best) sc best)))))
 
   ;; True when selector s[i, n) uses only simple tag/.class/#id/whitespace/> tokens (exact for spec-scan).
   (def- simple-spec-sel? ((s str) (i i64) (n i64)) -> bool
@@ -397,25 +397,25 @@
         (t (spec-l4-list tr 0 n 0 0)))))
 
   (def- string-body ((s str) (j i64) (n i64)) -> str
-    (sub s (+ j 1) (css-string-end s (+ j 1) n (byte s j))))
+    (sub s (fx+ j 1) (css-string-end s (fx+ j 1) n (byte s j))))
 
   ;; acc with URL u (escape-decoded) added unless it is empty.
   (def- cons-url ((u str) (acc (list str))) -> (list str)
     (let ((d (css-unescape-go u 0 (len u) (strbuf-new (len u)))))
-      (if (> (len d) 0) (cons d acc) acc)))
+      (if (fx> (len d) 0) (cons d acc) acc)))
 
   ;; True when the innermost URL-context entry of ctx (`extract-all-urls-loop`) makes string tokens URLs.
   (def- url-ctx? ((ctx (list i64))) -> bool
-    (and (not (null ctx)) (= (fxand (car ctx) 1) 1)))
+    (and (not (null ctx)) (fx= (fxand (car ctx) 1) 1)))
 
   ;; ctx once a function opens to depth d with string tokens as URLs (url? t) or not; an entry is added only when that
   ;; changes the context, so plain nesting costs no memory.
   (def- ctx-enter ((ctx (list i64)) (d i64) (url? bool)) -> (list i64)
-    (if (if url? (url-ctx? ctx) (not (url-ctx? ctx))) ctx (cons (+ (* d 2) (if url? 1 0)) ctx)))
+    (if (if url? (url-ctx? ctx) (not (url-ctx? ctx))) ctx (cons (fx+ (fx* d 2) (if url? 1 0)) ctx)))
 
   ;; ctx once a closing bracket leaves depth d: the entry of a function opened deeper ends with that function.
   (def- ctx-leave ((ctx (list i64)) (d i64)) -> (list i64)
-    (if (and (not (null ctx)) (> (fxshr (car ctx) 1) d)) (cdr ctx) ctx))
+    (if (and (not (null ctx)) (fx> (fxshr (car ctx) 1) d)) (cdr ctx) ctx))
 
   ;; Extract ALL url(...), image-set()/src() string and @import "..." URLs from a CSS slice for complete security
   ;; mediation (M1 fix), in one linear pass and in source order. Strings, escapes and identifiers are read as whole
@@ -424,23 +424,23 @@
   ;; (as `split-top` does) and ctx lists, innermost first, each depth inside a function that changed whether string
   ;; tokens are URLs: the entry is that depth times 2, plus 1 when they are.
   (def- extract-all-urls-loop ((s str) (i i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str))) -> (list str)
-    (if (>= i n)
+    (if (fx>= i n)
       (reverse acc)
       (let ((b (byte s i)))
         (cond
-          ((or (= b 34) (= b 39))
-           (extract-all-urls-loop s (skip-css-string s (+ i 1) n b) n depth ctx
+          ((or (fx= b 34) (fx= b 39))
+           (extract-all-urls-loop s (skip-css-string s (fx+ i 1) n b) n depth ctx
                                   (if (url-ctx? ctx) (cons-url (string-body s i n) acc) acc)))
-          ((or (= b 40) (= b 91) (= b 123)) (extract-all-urls-loop s (+ i 1) n (+ depth 1) ctx acc))
-          ((or (= b 41) (= b 93) (= b 125))
-           (let ((d (if (> depth 0) (- depth 1) 0)))
-             (extract-all-urls-loop s (+ i 1) n d (ctx-leave ctx d) acc)))
-          ((and (= b 64) (< (+ i 1) n) (ident-start? s (+ i 1) n))
+          ((or (fx= b 40) (fx= b 91) (fx= b 123)) (extract-all-urls-loop s (fx+ i 1) n (fx+ depth 1) ctx acc))
+          ((or (fx= b 41) (fx= b 93) (fx= b 125))
+           (let ((d (if (fx> depth 0) (fx- depth 1) 0)))
+             (extract-all-urls-loop s (fx+ i 1) n d (ctx-leave ctx d) acc)))
+          ((and (fx= b 64) (fx< (fx+ i 1) n) (ident-start? s (fx+ i 1) n))
            ;; At-keyword: `@import "..."` records its string; its url(...) form is read by the identifier rule.
-           (let* ((e (ident-end s (+ i 1) n))
+           (let* ((e (ident-end s (fx+ i 1) n))
                   (j (trim-l s e n)))
-             (if (and (ident-is? s (+ i 1) e "import") (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
-               (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n depth ctx
+             (if (and (ident-is? s (fx+ i 1) e "import") (fx< j n) (or (fx= (byte s j) 34) (fx= (byte s j) 39)))
+               (extract-all-urls-loop s (skip-css-string s (fx+ j 1) n (byte s j)) n depth ctx
                                       (cons-url (string-body s j n) acc))
                (extract-all-urls-loop s e n depth ctx acc))))
           ((ident-start? s i n) (extract-ident-urls s i (ident-end s i n) n depth ctx acc))
@@ -452,19 +452,19 @@
   (def- extract-ident-urls ((s str) (i i64) (e i64) (n i64) (depth i64) (ctx (list i64)) (acc (list str)))
       -> (list str)
     (cond
-      ((not (and (< e n) (= (byte s e) 40))) (extract-all-urls-loop s e n depth ctx acc))
+      ((not (and (fx< e n) (fx= (byte s e) 40))) (extract-all-urls-loop s e n depth ctx acc))
       ((ident-is? s i e "url")
        ;; A quoted argument is recorded once here and skipped (the function stays open); an unquoted one runs to its
        ;; first unescaped `)` (or the end).
-       (let ((j (trim-l s (+ e 1) n)))
-         (if (and (< j n) (or (= (byte s j) 34) (= (byte s j) 39)))
-           (extract-all-urls-loop s (skip-css-string s (+ j 1) n (byte s j)) n (+ depth 1) ctx
+       (let ((j (trim-l s (fx+ e 1) n)))
+         (if (and (fx< j n) (or (fx= (byte s j) 34) (fx= (byte s j) 39)))
+           (extract-all-urls-loop s (skip-css-string s (fx+ j 1) n (byte s j)) n (fx+ depth 1) ctx
                                   (cons-url (string-body s j n) acc))
            (let ((rp (url-rp s j n)))
-             (extract-all-urls-loop s (if (< rp n) (+ rp 1) n) n depth ctx (cons-url (trim (sub s j rp)) acc))))))
+             (extract-all-urls-loop s (if (fx< rp n) (fx+ rp 1) n) n depth ctx (cons-url (trim (sub s j rp)) acc))))))
       ((or (ident-is? s i e "image-set") (ident-is? s i e "-webkit-image-set") (ident-is? s i e "src"))
-       (extract-all-urls-loop s (+ e 1) n (+ depth 1) (ctx-enter ctx (+ depth 1) t) acc))
-      ((ident-is? s i e "type") (extract-all-urls-loop s (+ e 1) n (+ depth 1) (ctx-enter ctx (+ depth 1) nil) acc))
+       (extract-all-urls-loop s (fx+ e 1) n (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) t) acc))
+      ((ident-is? s i e "type") (extract-all-urls-loop s (fx+ e 1) n (fx+ depth 1) (ctx-enter ctx (fx+ depth 1) nil) acc))
       (t (extract-all-urls-loop s e n depth ctx acc))))
 
   ;; Every URL the CSS slice s names, in source order (`extract-all-urls-loop`).
@@ -545,9 +545,9 @@
       (cons acc ord)
       (let ((sl (trim (car sels))))
         (cond
-          ((= (len sl) 0) (add-sel-rules (cdr sels) decls ord max-rules acc))
-          ((>= ord max-rules) (cons acc (+ max-rules 1)))
-          (t (add-sel-rules (cdr sels) decls (+ ord 1) max-rules
+          ((fx= (len sl) 0) (add-sel-rules (cdr sels) decls ord max-rules acc))
+          ((fx>= ord max-rules) (cons acc (fx+ max-rules 1)))
+          (t (add-sel-rules (cdr sels) decls (fx+ ord 1) max-rules
                (cons (make-cssrule sl (css-specificity-of sl) decls ord) acc)))))))
 
   ;; Find matching closing '}' from pos after '{' (braces inside quoted strings, unquoted url(...) tokens, identifiers
@@ -563,40 +563,40 @@
   (def- eval-media-cond ((cond-s str) (vw-px i64) (dark bool)) -> bool
     (let* ((lo (bytes-ascii-downcase (trim cond-s))) (n (len lo)))
       (cond
-        ((>= (find-sub lo "prefers-color-scheme" 0 n 20) 0)
-         (if (>= (find-sub lo "dark" 0 n 4) 0) dark (not dark)))
-        ((>= (find-sub lo "min-width" 0 n 9) 0)
-         (let ((px (extract-first-px lo 0 n))) (if (< px 0) t (>= vw-px px))))
-        ((>= (find-sub lo "max-width" 0 n 9) 0)
-         (let ((px (extract-first-px lo 0 n))) (if (< px 0) t (<= vw-px px))))
+        ((fx>= (find-sub lo "prefers-color-scheme" 0 n 20) 0)
+         (if (fx>= (find-sub lo "dark" 0 n 4) 0) dark (not dark)))
+        ((fx>= (find-sub lo "min-width" 0 n 9) 0)
+         (let ((px (extract-first-px lo 0 n))) (if (fx< px 0) t (fx>= vw-px px))))
+        ((fx>= (find-sub lo "max-width" 0 n 9) 0)
+         (let ((px (extract-first-px lo 0 n))) (if (fx< px 0) t (fx<= vw-px px))))
         (t t))))
 
   (def- find-sub-at? ((h str) (nd str) (hi i64) (ni i64) (nl i64)) -> bool
     (cond
-      ((>= ni nl) t)
-      ((= (byte h (+ hi ni)) (byte nd ni)) (find-sub-at? h nd hi (+ ni 1) nl))
+      ((fx>= ni nl) t)
+      ((fx= (byte h (fx+ hi ni)) (byte nd ni)) (find-sub-at? h nd hi (fx+ ni 1) nl))
       (t nil)))
 
   (def- find-sub ((h str) (nd str) (i i64) (hl i64) (nl i64)) -> i64
     (cond
-      ((> (+ i nl) hl) -1)
+      ((fx> (fx+ i nl) hl) -1)
       ((find-sub-at? h nd i 0 nl) i)
-      (t (find-sub h nd (+ i 1) hl nl))))
+      (t (find-sub h nd (fx+ i 1) hl nl))))
 
   (def- extract-first-px ((s str) (i i64) (n i64)) -> i64
-    (if (>= i n)
+    (if (fx>= i n)
       -1
       (let ((b (byte s i)))
-        (if (and (>= b 48) (<= b 57))
+        (if (and (fx>= b 48) (fx<= b 57))
           (read-dec-px s i n 0)
-          (extract-first-px s (+ i 1) n)))))
+          (extract-first-px s (fx+ i 1) n)))))
 
   (def- read-dec-px ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (>= i n)
+    (if (fx>= i n)
       acc
       (let ((b (byte s i)))
-        (if (and (>= b 48) (<= b 57))
-          (if (> acc 1000000) acc (read-dec-px s (+ i 1) n (+ (* acc 10) (- b 48))))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (if (fx> acc 1000000) acc (read-dec-px s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))))
           acc))))
 
   ;; Build a CssSheet with its fast bucketed rule index populated once at parse time.
@@ -611,123 +611,123 @@
                            (rules (list CssRule)) (urls (list str)) (depth i64) (forg bool)) -> (res/Result CssSheet str)
     (let ((i (trim-l s i0 n)))
       (cond
-        ((>= i n) (res/Ok (finish-sheet rules urls)))
-        ((or (> depth 8) (>= ord max-rules))
+        ((fx>= i n) (res/Ok (finish-sheet rules urls)))
+        ((or (fx> depth 8) (fx>= ord max-rules))
          (if forg
            (res/Ok (finish-sheet rules urls))
-           (res/Err (if (> depth 8) "ERR_LIMIT: @media nesting exceeds depth 8" "ERR_LIMIT: CSS rules exceed max_styles"))))
-        ((= (byte s i) 64)
+           (res/Err (if (fx> depth 8) "ERR_LIMIT: @media nesting exceeds depth 8" "ERR_LIMIT: CSS rules exceed max_styles"))))
+        ((fx= (byte s i) 64)
          ;; @-rule (@media, @import, @font-face): a statement ends at its first `;` and a block rule opens at its first
          ;; `{`, found in one scan so a sheet of many @-rules stays linear; a statement cut off by the end of the sheet
          ;; (`@import url(x)` with no `;`) still reports its URLs.
          (let ((lb (find-unquoted s i n 123 59)))
            (cond
-             ((< lb 0) (res/Ok (finish-sheet rules (append (reverse (extract-all-urls (sub s i n))) urls))))
-             ((= (byte s lb) 59)
+             ((fx< lb 0) (res/Ok (finish-sheet rules (append (reverse (extract-all-urls (sub s i n))) urls))))
+             ((fx= (byte s lb) 59)
               (let ((us (extract-all-urls (sub s i lb))))
-                (parse-sheet-loop s (+ lb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg)))
+                (parse-sheet-loop s (fx+ lb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg)))
              (t
-              (let ((rb0 (find-matching-brace s (+ lb 1) n 1)))
-                (if (and (< rb0 0) (not forg))
+              (let ((rb0 (find-matching-brace s (fx+ lb 1) n 1)))
+                (if (and (fx< rb0 0) (not forg))
                   (res/Err "ERR_CSS: unclosed @-rule block")
-                  (let* ((rb (if (< rb0 0) n rb0))
+                  (let* ((rb (if (fx< rb0 0) n rb0))
                          (hdr (bytes-ascii-downcase (trim (sub s i lb))))
-                         (body (sub s (+ lb 1) rb))
-                         (transparent (and forg (or (and (>= (len hdr) 6) (equal (sub hdr 0 6) "@layer"))
-                                                    (and (>= (len hdr) 9) (equal (sub hdr 0 9) "@supports"))))))
-                    (if (or transparent (and (>= (len hdr) 6) (equal (sub hdr 0 6) "@media")))
+                         (body (sub s (fx+ lb 1) rb))
+                         (transparent (and forg (or (and (fx>= (len hdr) 6) (equal (sub hdr 0 6) "@layer"))
+                                                    (and (fx>= (len hdr) 9) (equal (sub hdr 0 9) "@supports"))))))
+                    (if (or transparent (and (fx>= (len hdr) 6) (equal (sub hdr 0 6) "@media")))
                       (if (or transparent (eval-media-cond (sub hdr 6 (len hdr)) vw-px dark))
                         ;; M1 FIX: pass nil for sub-rules/sub-urls so prior rules are never double-counted!
-                        (match (parse-sheet-loop body 0 (len body) vw-px dark ord max-rules nil nil (+ depth 1) forg)
+                        (match (parse-sheet-loop body 0 (len body) vw-px dark ord max-rules nil nil (fx+ depth 1) forg)
                           ((res/Err e) (res/Err e))
                           ((res/Ok sub-sh)
                            (let ((sub-rs (csssheet-rules sub-sh))
                                  (sub-us (csssheet-urls-found sub-sh)))
-                             (parse-sheet-loop s (+ rb 1) n vw-px dark (+ ord (len sub-rs))
+                             (parse-sheet-loop s (fx+ rb 1) n vw-px dark (fx+ ord (len sub-rs))
                                                max-rules (append (reverse sub-rs) rules) (append (reverse sub-us) urls) depth forg))))
-                        (parse-sheet-loop s (+ rb 1) n vw-px dark ord max-rules rules urls depth forg))
+                        (parse-sheet-loop s (fx+ rb 1) n vw-px dark ord max-rules rules urls depth forg))
                       ;; @font-face or other @-block: collect ALL url(...) for security mediation and skip
                       (let ((us (extract-all-urls body)))
-                        (parse-sheet-loop s (+ rb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg))))))))))
+                        (parse-sheet-loop s (fx+ rb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg))))))))))
         (t
          (let ((lb (find-unquoted s i n 123 123)))
-           (if (< lb 0)
+           (if (fx< lb 0)
              (res/Ok (finish-sheet rules urls))
-             (let ((rb0 (find-matching-brace s (+ lb 1) n 1)))
-               (if (and (< rb0 0) (not forg))
+             (let ((rb0 (find-matching-brace s (fx+ lb 1) n 1)))
+               (if (and (fx< rb0 0) (not forg))
                  (res/Err "ERR_CSS: unclosed ruleset block")
-                 (let* ((rb (if (< rb0 0) n rb0))
+                 (let* ((rb (if (fx< rb0 0) n rb0))
                         (sel-raw (trim (sub s i lb)))
-                        (dp (parse-decls-slice s (+ lb 1) rb nil nil))
-                        (ar (add-sel-rules (split-top sel-raw 44 (+ (- max-rules ord) 2)) (car dp) ord max-rules rules))
+                        (dp (parse-decls-slice s (fx+ lb 1) rb nil nil))
+                        (ar (add-sel-rules (split-top sel-raw 44 (fx+ (fx- max-rules ord) 2)) (car dp) ord max-rules rules))
                         (u2 (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls))))
-                   (if (> (cdr ar) max-rules)
+                   (if (fx> (cdr ar) max-rules)
                      (if forg (res/Ok (finish-sheet (car ar) u2)) (res/Err "ERR_LIMIT: CSS rules exceed max_styles"))
-                     (parse-sheet-loop s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar) u2 depth forg)))))))))))
+                     (parse-sheet-loop s (fx+ rb 1) n vw-px dark (cdr ar) max-rules (car ar) u2 depth forg)))))))))))
 
   (def- parse-sheet-forg ((s str) (i0 i64) (n i64) (vw-px i64) (dark bool) (ord i64) (max-rules i64)
                            (rules (list CssRule)) (urls (list str)) (depth i64) (forg bool)) -> (res/Result CssSheet str)
     (let ((i (trim-l s i0 n)))
       (cond
-        ((>= i n) (res/Ok (finish-sheet rules urls)))
-        ((or (> depth 8) (>= ord max-rules))
+        ((fx>= i n) (res/Ok (finish-sheet rules urls)))
+        ((or (fx> depth 8) (fx>= ord max-rules))
          (if forg
            (res/Ok (finish-sheet rules urls))
-           (res/Err (if (> depth 8) "ERR_LIMIT: @media nesting exceeds depth 8" "ERR_LIMIT: CSS rules exceed max_styles"))))
-        ((= (byte s i) 64)
+           (res/Err (if (fx> depth 8) "ERR_LIMIT: @media nesting exceeds depth 8" "ERR_LIMIT: CSS rules exceed max_styles"))))
+        ((fx= (byte s i) 64)
          ;; @-rule (@media, @import, @font-face): a statement ends at its first `;` and a block rule opens at its first
          ;; `{`, found in one scan so a sheet of many @-rules stays linear; a statement cut off by the end of the sheet
          ;; (`@import url(x)` with no `;`) still reports its URLs.
          (let ((lb (find-unquoted s i n 123 59)))
            (cond
-             ((< lb 0) (res/Ok (finish-sheet rules nil)))
-             ((= (byte s lb) 59)
+             ((fx< lb 0) (res/Ok (finish-sheet rules nil)))
+             ((fx= (byte s lb) 59)
               (let ((us nil))
-                (parse-sheet-forg s (+ lb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg)))
+                (parse-sheet-forg s (fx+ lb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg)))
              (t
-              (let ((rb0 (find-matching-brace s (+ lb 1) n 1)))
-                (if (and (< rb0 0) (not forg))
+              (let ((rb0 (find-matching-brace s (fx+ lb 1) n 1)))
+                (if (and (fx< rb0 0) (not forg))
                   (res/Err "ERR_CSS: unclosed @-rule block")
-                  (let* ((rb (if (< rb0 0) n rb0))
+                  (let* ((rb (if (fx< rb0 0) n rb0))
                          (hdr (bytes-ascii-downcase (trim (sub s i lb))))
-                         (body (sub s (+ lb 1) rb))
-                         (transparent (and forg (or (and (>= (len hdr) 6) (equal (sub hdr 0 6) "@layer"))
-                                                    (and (>= (len hdr) 9) (equal (sub hdr 0 9) "@supports"))))))
-                    (if (or transparent (and (>= (len hdr) 6) (equal (sub hdr 0 6) "@media")))
+                         (body (sub s (fx+ lb 1) rb))
+                         (transparent (and forg (or (and (fx>= (len hdr) 6) (equal (sub hdr 0 6) "@layer"))
+                                                    (and (fx>= (len hdr) 9) (equal (sub hdr 0 9) "@supports"))))))
+                    (if (or transparent (and (fx>= (len hdr) 6) (equal (sub hdr 0 6) "@media")))
                       (if (or transparent (eval-media-cond (sub hdr 6 (len hdr)) vw-px dark))
                         ;; M1 FIX: pass nil for sub-rules/sub-urls so prior rules are never double-counted!
-                        (match (parse-sheet-forg body 0 (len body) vw-px dark ord max-rules nil nil (+ depth 1) forg)
+                        (match (parse-sheet-forg body 0 (len body) vw-px dark ord max-rules nil nil (fx+ depth 1) forg)
                           ((res/Err e) (res/Err e))
                           ((res/Ok sub-sh)
                            (let ((sub-rs (csssheet-rules sub-sh))
                                  (sub-us (csssheet-urls-found sub-sh)))
-                             (parse-sheet-forg s (+ rb 1) n vw-px dark (+ ord (len sub-rs))
+                             (parse-sheet-forg s (fx+ rb 1) n vw-px dark (fx+ ord (len sub-rs))
                                                max-rules (append (reverse sub-rs) rules) (append (reverse sub-us) urls) depth forg))))
-                        (parse-sheet-forg s (+ rb 1) n vw-px dark ord max-rules rules urls depth forg))
+                        (parse-sheet-forg s (fx+ rb 1) n vw-px dark ord max-rules rules urls depth forg))
                       ;; @font-face or other @-block: collect ALL url(...) for security mediation and skip
                       (let ((us nil))
-                        (parse-sheet-forg s (+ rb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg))))))))))
+                        (parse-sheet-forg s (fx+ rb 1) n vw-px dark ord max-rules rules (append (reverse us) urls) depth forg))))))))))
         (t
          (let ((lb (find-unquoted s i n 123 123)))
-           (if (< lb 0)
+           (if (fx< lb 0)
              (res/Ok (finish-sheet rules urls))
-             (let ((rb0 (find-matching-brace s (+ lb 1) n 1)))
-               (if (and (< rb0 0) (not forg))
+             (let ((rb0 (find-matching-brace s (fx+ lb 1) n 1)))
+               (if (and (fx< rb0 0) (not forg))
                  (res/Err "ERR_CSS: unclosed ruleset block")
-                 (let* ((rb (if (< rb0 0) n rb0))
+                 (let* ((rb (if (fx< rb0 0) n rb0))
                         (sel-raw (trim (sub s i lb)))
-                        (dp (cons (parse-decls-fast s (+ lb 1) rb nil) nil))
-                        (ar (add-sel-rules (split-top sel-raw 44 (+ (- max-rules ord) 2)) (car dp) ord max-rules rules))
+                        (dp (cons (parse-decls-fast s (fx+ lb 1) rb nil) nil))
+                        (ar (add-sel-rules (split-top sel-raw 44 (fx+ (fx- max-rules ord) 2)) (car dp) ord max-rules rules))
                         (u2 (if (null (cdr dp)) urls (append (reverse (cdr dp)) urls))))
-                   (if (> (cdr ar) max-rules)
+                   (if (fx> (cdr ar) max-rules)
                      (if forg (res/Ok (finish-sheet (car ar) u2)) (res/Err "ERR_LIMIT: CSS rules exceed max_styles"))
-                     (parse-sheet-forg s (+ rb 1) n vw-px dark (cdr ar) max-rules (car ar) u2 depth forg)))))))))))
+                     (parse-sheet-forg s (fx+ rb 1) n vw-px dark (cdr ar) max-rules (car ar) u2 depth forg)))))))))))
 
   ;; Parse a CSS stylesheet string with BrowserLimits and viewport/theme env.
   (def css-parse-stylesheet ((raw str) (vw-px i64) (dark bool) (limits lim/BrowserLimits))
       -> (res/Result CssSheet str)
     (let ((l (lim/browser-clamp-limits limits)))
-      (if (> (len raw) (lim/browserlimits-max-doc-bytes l))
+      (if (fx> (len raw) (lim/browserlimits-max-doc-bytes l))
         (res/Err "ERR_LIMIT: stylesheet exceeds max_doc_bytes")
         (let ((clean (strip-css-comments raw)))
           (parse-sheet-loop clean 0 (len clean) vw-px dark 0 (lim/browserlimits-max-styles l) nil nil 0 nil)))))
@@ -739,9 +739,9 @@
   (def css-parse-stylesheet-forgiving ((raw0 str) (vw-px i64) (dark bool) (limits lim/BrowserLimits)) -> CssSheet
     (let* ((l (lim/browser-clamp-limits limits))
            (mx (lim/browserlimits-max-doc-bytes l))
-           (raw (if (> (len raw0) mx) (sub raw0 0 mx) raw0))
+           (raw (if (fx> (len raw0) mx) (sub raw0 0 mx) raw0))
            (clean (strip-css-comments raw)))
-      (match (parse-sheet-forg clean 0 (len clean) vw-px dark 0 (* (lim/browserlimits-max-styles l) 4) nil nil 0 t)
+      (match (parse-sheet-forg clean 0 (len clean) vw-px dark 0 (fx* (lim/browserlimits-max-styles l) 4) nil nil 0 t)
         ((res/Ok sh) sh)
         ((res/Err _) (make-csssheet nil nil (map))))))
 
@@ -892,7 +892,7 @@
                (ok (or (fx= e n) (and pct (fx= (fx+ e 1) n)))))
           (if (not ok)
             -1
-            (let ((q0 (/ (* (car nv) 255) (if pct 100000 1000))))
+            (let ((q0 (fx/ (fx* (car nv) 255) (if pct 100000 1000))))
               (cond ((fx< q0 0) 0) ((fx> q0 255) 255) (t q0))))))))
 
   ;; Sentinel returned by `css-len-px` for `auto`, `none`, unknown units and unparsable lengths.
@@ -928,33 +928,33 @@
   ;; Whitespace-separated top-level tokens of a CSS value (parentheses kept whole: `rgb(1, 2, 3) 4px`).
   (def- value-tokens ((s str) (i i64) (n i64) (st0 i64) (depth i64) (acc (list str))) -> (list str)
     (cond
-      ((>= i n) (reverse (if (> i st0) (cons (sub s st0 i) acc) acc)))
-      ((= (byte s i) 40) (value-tokens s (+ i 1) n st0 (+ depth 1) acc))
-      ((= (byte s i) 41) (value-tokens s (+ i 1) n st0 (if (> depth 0) (- depth 1) 0) acc))
-      ((and (= depth 0) (ws? (byte s i)))
-       (value-tokens s (+ i 1) n (+ i 1) 0 (if (> i st0) (cons (sub s st0 i) acc) acc)))
-      (t (value-tokens s (+ i 1) n st0 depth acc))))
+      ((fx>= i n) (reverse (if (fx> i st0) (cons (sub s st0 i) acc) acc)))
+      ((fx= (byte s i) 40) (value-tokens s (fx+ i 1) n st0 (fx+ depth 1) acc))
+      ((fx= (byte s i) 41) (value-tokens s (fx+ i 1) n st0 (if (fx> depth 0) (fx- depth 1) 0) acc))
+      ((and (fx= depth 0) (ws? (byte s i)))
+       (value-tokens s (fx+ i 1) n (fx+ i 1) 0 (if (fx> i st0) (cons (sub s st0 i) acc) acc)))
+      (t (value-tokens s (fx+ i 1) n st0 depth acc))))
 
   (def css-box-sides ((raw str)) -> (vec str)
     (let* ((s (trim raw)) (ts (value-tokens s 0 (len s) 0 0 nil)) (k (len ts)))
       (cond
-        ((= k 0) (vec "" "" "" ""))
-        ((= k 1) (vec (at ts 0) (at ts 0) (at ts 0) (at ts 0)))
-        ((= k 2) (vec (at ts 0) (at ts 1) (at ts 0) (at ts 1)))
-        ((= k 3) (vec (at ts 0) (at ts 1) (at ts 2) (at ts 1)))
+        ((fx= k 0) (vec "" "" "" ""))
+        ((fx= k 1) (vec (at ts 0) (at ts 0) (at ts 0) (at ts 0)))
+        ((fx= k 2) (vec (at ts 0) (at ts 1) (at ts 0) (at ts 1)))
+        ((fx= k 3) (vec (at ts 0) (at ts 1) (at ts 2) (at ts 1)))
         (t (vec (at ts 0) (at ts 1) (at ts 2) (at ts 3))))))
 
   ;; Column template summary of `grid-template-columns`: (count . min-px) where `repeat(N, ...)` gives N, `repeat(auto-fill|auto-fit, minmax(Mpx, 1fr))` gives (0 . M), and a track list counts its tracks (capped at 24).
   (def css-grid-template ((raw str)) -> (pair i64 i64)
     (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)))
-      (if (and (> n 7) (equal (sub s 0 7) "repeat("))
-        (let* ((inner (sub s 7 n)) (cm (find-b inner 0 (len inner) 44)) (cnt-s (trim (sub inner 0 (if (< cm 0) 0 cm)))))
+      (if (and (fx> n 7) (equal (sub s 0 7) "repeat("))
+        (let* ((inner (sub s 7 n)) (cm (find-b inner 0 (len inner) 44)) (cnt-s (trim (sub inner 0 (if (fx< cm 0) 0 cm)))))
           (if (or (equal cnt-s "auto-fill") (equal cnt-s "auto-fit"))
-            (let ((px (extract-first-px inner 0 (len inner)))) (cons 0 (if (< px 1) 200 px)))
+            (let ((px (extract-first-px inner 0 (len inner)))) (cons 0 (if (fx< px 1) 200 px)))
             (let* ((nv (num-milli cnt-s 0 (len cnt-s)))
-                   (k (if (= (cdr nv) 0) 1 (/ (car nv) 1000))))
-              (cons (cond ((< k 1) 1) ((> k 24) 24) (t k)) 0))))
-        (let ((k (len (value-tokens s 0 n 0 0 nil)))) (cons (if (> k 24) 24 k) 0)))))
+                   (k (if (fx= (cdr nv) 0) 1 (fx/ (car nv) 1000))))
+              (cons (cond ((fx< k 1) 1) ((fx> k 24) 24) (t k)) 0))))
+        (let ((k (len (value-tokens s 0 n 0 0 nil)))) (cons (if (fx> k 24) 24 k) 0)))))
 
   ;; Resolve every var(--name[, fallback]) in a value against inherited custom properties (depth <= 8).
   ;; Zero-alloc trim when s has no leading or trailing CSS whitespace.
@@ -1088,38 +1088,38 @@
       (if (or (fx< n 3) (fx> n 12)) -1 (let ((tab (named-color-tab))) (find-named-hex tab (len tab) s n 0)))))
 
   ;; Clamp to [0, 255].
-  (def- c255 ((x i64)) -> i64 (cond ((< x 0) 0) ((> x 255) 255) (t x)))
+  (def- c255 ((x i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x 255) 255) (t x)))
 
   ;; One rgb() channel token in 0..255 (`128`, `50%`).
   (def- rgb-chan ((tok str)) -> i64
     (let* ((nv (num-milli tok 0 (len tok))) (v (car nv)) (e (cdr nv)))
-      (cond ((= e 0) -1)
-            ((and (< e (len tok)) (= (byte tok e) 37)) (c255 (/ (* v 255) 100000)))
-            (t (c255 (/ v 1000))))))
+      (cond ((fx= e 0) -1)
+            ((and (fx< e (len tok)) (fx= (byte tok e) 37)) (c255 (fx/ (fx* v 255) 100000)))
+            (t (c255 (fx/ v 1000))))))
 
   ;; Alpha channel token in 0..255 (`0.5`, `50%`).
   (def- alpha-chan ((tok str)) -> i64
     (let* ((nv (num-milli tok 0 (len tok))) (v (car nv)) (e (cdr nv)))
-      (cond ((= e 0) 255)
-            ((and (< e (len tok)) (= (byte tok e) 37)) (c255 (/ (* v 255) 100000)))
-            (t (c255 (/ (* v 255) 1000))))))
+      (cond ((fx= e 0) 255)
+            ((and (fx< e (len tok)) (fx= (byte tok e) 37)) (c255 (fx/ (fx* v 255) 100000)))
+            (t (c255 (fx/ (fx* v 255) 1000))))))
 
   ;; Split the arguments of rgb()/rgba()/hsl() on commas, slashes and whitespace.
   (def- color-args ((s str) (i i64) (n i64) (st0 i64) (acc (list str))) -> (list str)
     (cond
-      ((>= i n) (reverse (if (> i st0) (cons (sub s st0 i) acc) acc)))
-      ((or (= (byte s i) 44) (= (byte s i) 47) (ws? (byte s i)))
-       (color-args s (+ i 1) n (+ i 1) (if (> i st0) (cons (sub s st0 i) acc) acc)))
-      (t (color-args s (+ i 1) n st0 acc))))
+      ((fx>= i n) (reverse (if (fx> i st0) (cons (sub s st0 i) acc) acc)))
+      ((or (fx= (byte s i) 44) (fx= (byte s i) 47) (ws? (byte s i)))
+       (color-args s (fx+ i 1) n (fx+ i 1) (if (fx> i st0) (cons (sub s st0 i) acc) acc)))
+      (t (color-args s (fx+ i 1) n st0 acc))))
 
   ;; One RGB channel (0..255) of hue h (degrees), saturation s and lightness l (thousandths) per CSS Color 4.
   (def- hsl-chan ((nn i64) (h i64) (s i64) (l i64)) -> i64
-    (let* ((k (mod (+ (* nn 1000) (/ (* h 1000) 30)) 12000))
-           (a (/ (* s (if (< l (- 1000 l)) l (- 1000 l))) 1000))
-           (m0 (if (< (- k 3000) (- 9000 k)) (- k 3000) (- 9000 k)))
-           (m1 (cond ((< m0 -1000) -1000) ((> m0 1000) 1000) (t m0)))
-           (v (- l (/ (* a m1) 1000))))
-      (c255 (/ (* v 255) 1000))))
+    (let* ((k (fxmod (fx+ (fx* nn 1000) (fx/ (fx* h 1000) 30)) 12000))
+           (a (fx/ (fx* s (if (fx< l (fx- 1000 l)) l (fx- 1000 l))) 1000))
+           (m0 (if (fx< (fx- k 3000) (fx- 9000 k)) (fx- k 3000) (fx- 9000 k)))
+           (m1 (cond ((fx< m0 -1000) -1000) ((fx> m0 1000) 1000) (t m0)))
+           (v (fx- l (fx/ (fx* a m1) 1000))))
+      (c255 (fx/ (fx* v 255) 1000))))
 
   ;; Fast zero-alloc hex digit value (0..15), or -1.
   (def- hex-d ((b i64)) -> i64
@@ -1158,10 +1158,10 @@
         (if (fx< c 0) -1 (rgb-pack-go (cdr as) (fx- rem 1) (fxor (fxshl acc 8) c))))))
 
   (def css-rgb-rgba ((s str) (n i64)) -> i64
-    (let* ((lp (find-b s 0 n 40)) (as (color-args s (+ lp 1) (- n 1) (+ lp 1) nil)))
-      (if (< (len as) 3) -1
+    (let* ((lp (find-b s 0 n 40)) (as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
+      (if (fx< (len as) 3) -1
         (let ((rgb (rgb-pack-go as 3 0))
-              (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
+              (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
           (if (fx< rgb 0) -1 (fxor (fxshl rgb 8) a))))))
 
   (def- hsl-pack-go ((ks (list i64)) (h i64) (sa i64) (li i64) (acc i64)) -> i64
@@ -1171,17 +1171,17 @@
   (def- clamp1000 ((v i64)) -> i64 (cond ((fx< v 0) 0) ((fx> v 1000) 1000) (t v)))
 
   (def css-hsl-rgba ((s str) (n i64)) -> i64
-    (let* ((lp (find-b s 0 n 40)) (as (color-args s (+ lp 1) (- n 1) (+ lp 1) nil)))
-      (if (< (len as) 3) -1
+    (let* ((lp (find-b s 0 n 40)) (as (color-args s (fx+ lp 1) (fx- n 1) (fx+ lp 1) nil)))
+      (if (fx< (len as) 3) -1
         (let* ((hnv (num-milli (at as 0) 0 (len (at as 0))))
                (snv (num-milli (at as 1) 0 (len (at as 1))))
                (lnv (num-milli (at as 2) 0 (len (at as 2)))))
-          (if (or (= (cdr hnv) 0) (= (cdr snv) 0) (= (cdr lnv) 0)) -1
-            (let* ((hm (mod (/ (car hnv) 1000) 360))
-                   (h (if (< hm 0) (+ hm 360) hm))
-                   (sa (clamp1000 (/ (car snv) 100)))
-                   (li (clamp1000 (/ (car lnv) 100)))
-                   (a (if (>= (len as) 4) (alpha-chan (at as 3)) 255)))
+          (if (or (fx= (cdr hnv) 0) (fx= (cdr snv) 0) (fx= (cdr lnv) 0)) -1
+            (let* ((hm (fxmod (fx/ (car hnv) 1000) 360))
+                   (h (if (fx< hm 0) (fx+ hm 360) hm))
+                   (sa (clamp1000 (fx/ (car snv) 100)))
+                   (li (clamp1000 (fx/ (car lnv) 100)))
+                   (a (if (fx>= (len as) 4) (alpha-chan (at as 3)) 255)))
               (fxor (fxshl (hsl-pack-go (list 0 8 4) h sa li 0) 8) a)))))))
 
   ;; Packed 0xRRGGBBAA of any CSS color value (named, #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla()), or -1.
@@ -1191,8 +1191,8 @@
         (fast-hex-rgba s0 n)
         (let ((s (fast-lo s0)))
           (cond
-            ((= n 0) -1)
-            ((= (byte s 0) 35)
+            ((fx= n 0) -1)
+            ((fx= (byte s 0) 35)
              (cond
                ((and (fx= n 5) (hex-ok-range? s 1 5))
                 (let ((v (hex-val s 1 5 0)))
@@ -1201,39 +1201,39 @@
                               (fxor (fxshl (fx* (fxand (fxshr v 4) 15) 17) 8) (fx* (fxand v 15) 17))))))
                ((and (fx= n 9) (hex-ok-range? s 1 9)) (hex-val s 1 9 0))
                (t -1)))
-        ((and (> n 5) (= (byte s (- n 1)) 41) (or (equal (sub s 0 4) "rgb(") (equal (sub s 0 5) "rgba(")))
+        ((and (fx> n 5) (fx= (byte s (fx- n 1)) 41) (or (equal (sub s 0 4) "rgb(") (equal (sub s 0 5) "rgba(")))
          (css-rgb-rgba s n))
-        ((and (> n 5) (= (byte s (- n 1)) 41) (or (equal (sub s 0 4) "hsl(") (equal (sub s 0 5) "hsla(")))
+        ((and (fx> n 5) (fx= (byte s (fx- n 1)) 41) (or (equal (sub s 0 4) "hsl(") (equal (sub s 0 5) "hsla(")))
          (css-hsl-rgba s n))
         (t (named-color s)))))))
 
   ;; Index of the last top-level descendant/child/sibling combinator in a selector, or -1.
   (def- last-combinator ((s str) (i i64) (n i64) (depth i64) (best i64)) -> i64
-    (if (>= i n)
+    (if (fx>= i n)
       best
       (let ((b (byte s i)))
         (cond
-          ((or (= b 40) (= b 91)) (last-combinator s (+ i 1) n (+ depth 1) best))
-          ((or (= b 41) (= b 93)) (last-combinator s (+ i 1) n (if (> depth 0) (- depth 1) 0) best))
-          ((and (= depth 0) (or (ws? b) (= b 62) (= b 43) (= b 126))) (last-combinator s (+ i 1) n depth i))
-          (t (last-combinator s (+ i 1) n depth best))))))
+          ((or (fx= b 40) (fx= b 91)) (last-combinator s (fx+ i 1) n (fx+ depth 1) best))
+          ((or (fx= b 41) (fx= b 93)) (last-combinator s (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) best))
+          ((and (fx= depth 0) (or (ws? b) (fx= b 62) (fx= b 43) (fx= b 126))) (last-combinator s (fx+ i 1) n depth i))
+          (t (last-combinator s (fx+ i 1) n depth best))))))
 
   ;; End of the simple-selector name starting at i (letters, digits, `-`, `_`).
   (def- sel-name-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (< i n) (ident-byte? (byte s i))) (sel-name-end s (+ i 1) n) i))
+    (if (and (fx< i n) (ident-byte? (byte s i))) (sel-name-end s (fx+ i 1) n) i))
 
   ;; Index bucket of a selector's rightmost compound, a necessary condition for any element it matches: `#id`, `.class` (first class), `t:tag`, or `*` (universal / attribute-only / pseudo-only compounds).
   (def css-rule-bucket-key ((sel str)) -> str
     (let* ((s (trim sel)) (n (len s))
-           (c0 (+ (last-combinator s 0 n 0 -1) 1))
+           (c0 (fx+ (last-combinator s 0 n 0 -1) 1))
            (hs (find-b s c0 n 35)) (ds (find-b s c0 n 46))
            (lb (find-b s c0 n 91)) (cl (find-b s c0 n 58))
-           (cut (cond ((and (>= lb 0) (>= cl 0)) (if (< lb cl) lb cl)) ((>= lb 0) lb) ((>= cl 0) cl) (t n)))
-           (hs1 (if (< hs cut) hs -1)) (ds1 (if (< ds cut) ds -1)))
+           (cut (cond ((and (fx>= lb 0) (fx>= cl 0)) (if (fx< lb cl) lb cl)) ((fx>= lb 0) lb) ((fx>= cl 0) cl) (t n)))
+           (hs1 (if (fx< hs cut) hs -1)) (ds1 (if (fx< ds cut) ds -1)))
       (cond
-        ((>= hs1 0) (cat "#" (sub s (+ hs1 1) (sel-name-end s (+ hs1 1) n))))
-        ((>= ds1 0) (cat "." (sub s (+ ds1 1) (sel-name-end s (+ ds1 1) n))))
-        ((and (< c0 n) (ident-start-byte? (byte s c0))) (cat "t:" (bytes-ascii-downcase (sub s c0 (sel-name-end s c0 n)))))
+        ((fx>= hs1 0) (cat "#" (sub s (fx+ hs1 1) (sel-name-end s (fx+ hs1 1) n))))
+        ((fx>= ds1 0) (cat "." (sub s (fx+ ds1 1) (sel-name-end s (fx+ ds1 1) n))))
+        ((and (fx< c0 n) (ident-start-byte? (byte s c0))) (cat "t:" (bytes-ascii-downcase (sub s c0 (sel-name-end s c0 n)))))
         (t "*"))))
 
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))

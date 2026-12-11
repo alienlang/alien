@@ -10,16 +10,19 @@
   (export V18-DESKTOP-V2-ENABLED
           V18-DOM-BROWSER V18-DOM-COMPOSITOR V18-DOM-INPUT V18-DOM-SHELL V18-DOM-CLIPBOARD
           V18-SHM-MAX-BYTES V18-CLIP-MAX-BYTES
-          DesktopShmV18 make-desktopshmv18 desktopshmv18-p
+          DesktopShmV18 desktopshmv18-p
           desktopshmv18-handle-id desktopshmv18-owner-dom desktopshmv18-epoch
           desktopshmv18-w desktopshmv18-h desktopshmv18-bytes desktopshmv18-revoked
           DesktopInputV18 make-desktopinputv18 desktopinputv18-p
           desktopinputv18-kind desktopinputv18-x desktopinputv18-y desktopinputv18-key-code desktopinputv18-text
-          DesktopWinV18 make-desktopwinv18 desktopwinv18-p
+          DesktopWinV18 desktopwinv18-p
           desktopwinv18-enabled desktopwinv18-vw desktopwinv18-vh
           desktopwinv18-shm desktopwinv18-last-gesture-id desktopwinv18-title
+          desktopwinv18-tab-nr desktopwinv18-tab-im desktopwinv18-nav-token desktopwinv18-doc-gen desktopwinv18-drained
           v18-desktop-init
-          v18-desktop-present-shm
+          v18-desktop-bind-tab
+          v18-desktop-drain-tab
+          v18-desktop-present-shm-ctx
           v18-desktop-release-shm
           v18-desktop-revoke-shm
           v18-desktop-route-input
@@ -52,24 +55,50 @@
 
   (struct DesktopWinV18
     (enabled bool) (vw i64) (vh i64) (shm DesktopShmV18)
-    (last-gesture-id i64) (title str))
+    (last-gesture-id i64) (title str)
+    (tab-nr i64) (tab-im i64) (nav-token i64) (doc-gen i64) (drained bool))
 
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
     (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
 
-  ;; Verify Desktop V2 operation against Contract #88 (`sec-os-desktop-v18-ok`) using real caller inputs.
-  (def- desk-gate-ok? ((caller-dom i64) (shm-bytes i64) (clip-req i64) (clip-bytes i64)
-                       (pwd-focused bool) (page-js-req bool) (ep i64)) -> bool
-    (and (fx>= caller-dom 0) (fx<= caller-dom 255)
-         (fx>= shm-bytes 0) (fx<= shm-bytes (V18-SHM-MAX-BYTES))
-         (fx>= clip-bytes 0) (fx<= clip-bytes (V18-CLIP-MAX-BYTES))
-         (fx>= ep 0) (fx< ep 2147483646)
-         (fx= (vs18/sec-os-desktop-v18-ok
-                5 100 63 0 0
-                1 clip-req 1 0 1
-                1 1 1 (if pwd-focused 1 0) (if page-js-req 1 0) clip-req
-                0 1 1 1 1
-                caller-dom ep (fx+ ep 1)) 1)))
+  ;; Strip ASCII C0/DEL, C1 (`U+0080..U+009F`), and Unicode LS/PS (`U+2028`/`U+2029`) + Bidi_Control and cap <= 256 B.
+  (def- sanitize-title-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (or (fx>= i n) (fx>= (strbuf-len sb) 256))
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx< b 32) (fx= b 127)) (sanitize-title-go s (fx+ i 1) n sb))
+          ((and (fx= b 194) (fx< (fx+ i 1) n)
+                (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159))))
+           (sanitize-title-go s (fx+ i 2) n sb))
+          ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
+                (or (fx= (byte s (fx+ i 2)) 168) (fx= (byte s (fx+ i 2)) 169)))
+           (sanitize-title-go s (fx+ i 3) n sb))
+          (t (sanitize-title-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  (def- sanitize-title ((raw str)) -> str
+    (let ((s1 (bd18/v18-strip-chrome-bidi raw)))
+      (sanitize-title-go s1 0 (len s1) (strbuf-new (if (fx> (len s1) 256) 256 (len s1))))))
+
+  ;; Verify Desktop V2 operation against Contract #88 (`sec-os-desktop-v18-ok`) using real window/tab/caller state.
+  (def- desk-gate-ok? ((win DesktopWinV18) (target-dom i64) (caller-dom i64) (shm-bytes i64)
+                       (clip-req i64) (clip-bytes i64) (pwd-focused bool) (page-js-req bool)
+                       (frame-complete bool) (nav-match bool) (gen-match bool)
+                       (prev-id i64) (next-id i64)) -> bool
+    (let ((nr (desktopwinv18-tab-nr win)) (im (desktopwinv18-tab-im win)) (drn (desktopwinv18-drained win)))
+      (and (fx>= caller-dom 0) (fx<= caller-dom 255)
+           (fx>= target-dom 100) (fx<= target-dom 103)
+           (fx>= nr -10) (fx<= nr 10) (fx>= im -10) (fx<= im 10)
+           (fx>= shm-bytes 0) (fx<= shm-bytes (V18-SHM-MAX-BYTES))
+           (fx>= clip-bytes 0) (fx<= clip-bytes (V18-CLIP-MAX-BYTES))
+           (fx>= prev-id 0) (fx<= prev-id 2147483646)
+           (fx> next-id prev-id) (fx<= next-id 2147483647)
+           (fx= (vs18/sec-os-desktop-v18-ok
+                  5 target-dom 63 nr im
+                  (if (not (desktopshmv18-revoked (desktopwinv18-shm win))) 1 0) clip-req 1 0 1
+                  1 1 1 (if pwd-focused 1 0) (if page-js-req 1 0) clip-req
+                  (if drn 1 0) (if frame-complete 1 0) (if nav-match 1 0) (if gen-match 1 0) 1
+                  caller-dom prev-id next-id) 1))))
 
   ;; Initialize Desktop V2 window adapter (production callers pass `enable-test-override = nil` -> fail-closed `ERR_NOSYS`).
   (def v18-desktop-init ((vw i64) (vh i64) (title str) (enable-test-override bool)) -> (res/Result DesktopWinV18 str)
@@ -81,28 +110,48 @@
         (t
          (let* ((bytes (fxshl (fx* vw vh) 2))
                 (shm (make-desktopshmv18 1 (V18-DOM-BROWSER) 1 vw vh bytes nil)))
-           (res/Ok (make-desktopwinv18 t vw vh shm 0 (bd18/v18-strip-chrome-bidi title))))))))
+           (res/Ok (make-desktopwinv18 t vw vh shm 0 (sanitize-title title) 0 0 1 1 nil)))))))
 
-  ;; Hand off SHM framebuffer ownership `dom=5 -> dom=100` (advancing epoch, checking #88 contract).
-  (def v18-desktop-present-shm ((win DesktopWinV18) (caller-dom i64) (expected-epoch i64))
+  ;; Bind live tab isolation flags (`tab-nr`, `tab-im`), `nav-token`, and `doc-gen` onto a Desktop V2 window.
+  (def v18-desktop-bind-tab ((win DesktopWinV18) (tab-nr i64) (tab-im i64) (nav-token i64) (doc-gen i64)) -> DesktopWinV18
+    (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
+      (desktopwinv18-shm win) (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
+      tab-nr tab-im nav-token doc-gen (desktopwinv18-drained win)))
+
+  ;; Mark the bound tab permanently drained (`DRAIN_SLOT`), blocking subsequent SHM present, input, and clipboard ops.
+  (def v18-desktop-drain-tab ((win DesktopWinV18)) -> DesktopWinV18
+    (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
+      (desktopwinv18-shm win) (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
+      (desktopwinv18-tab-nr win) (desktopwinv18-tab-im win) (desktopwinv18-nav-token win)
+      (desktopwinv18-doc-gen win) t))
+
+  ;; Context-checked SHM handoff `dom=5 -> dom=100` enforcing live nav-token, doc-gen, frame-complete, and drain state.
+  (def v18-desktop-present-shm-ctx ((win DesktopWinV18) (caller-dom i64) (expected-epoch i64)
+                                    (live-nav-token i64) (live-doc-gen i64) (frame-complete bool))
       -> (res/Result DesktopWinV18 str)
     (let* ((s (desktopwinv18-shm win))
-           (bytes (desktopshmv18-bytes s)))
+           (bytes (desktopshmv18-bytes s))
+           (nav-m (fx= live-nav-token (desktopwinv18-nav-token win)))
+           (gen-m (fx= live-doc-gen (desktopwinv18-doc-gen win))))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
         ((desktopshmv18-revoked s) (res/Err "ERR_REVOKED: SHM handle revoked"))
+        ((desktopwinv18-drained win) (res/Err "ERR_DRAINED: tab slot drained"))
         ((not (fx= caller-dom (V18-DOM-BROWSER))) (res/Err "ERR_PERM: only dom=5 may present browser SHM"))
         ((not (fx= (desktopshmv18-owner-dom s) (V18-DOM-BROWSER)))
          (res/Err "ERR_ALIAS: SHM not currently owned by dom=5"))
         ((not (fx= expected-epoch (desktopshmv18-epoch s)))
          (res/Err "ERR_EPOCH: stale SHM epoch rejected"))
-        ((not (desk-gate-ok? caller-dom bytes 0 0 nil nil expected-epoch))
+        ((not (desk-gate-ok? win (V18-DOM-COMPOSITOR) caller-dom bytes 0 0 nil nil
+                frame-complete nav-m gen-m expected-epoch (fx+ expected-epoch 1)))
          (res/Err "ERR_PERM: contract #88 rejected SHM present"))
         (t
          (let ((s1 (make-desktopshmv18 (desktopshmv18-handle-id s) (V18-DOM-COMPOSITOR)
                      (fx+ (desktopshmv18-epoch s) 1) (desktopshmv18-w s) (desktopshmv18-h s) bytes nil)))
            (res/Ok (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win) s1
-                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win))))))))
+                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
+                     (desktopwinv18-tab-nr win) (desktopwinv18-tab-im win)
+                     (desktopwinv18-nav-token win) (desktopwinv18-doc-gen win) (desktopwinv18-drained win))))))))
 
   ;; Return SHM framebuffer ownership `dom=100 -> dom=5` after compositor scanout (enables next frame present).
   (def v18-desktop-release-shm ((win DesktopWinV18) (caller-dom i64) (expected-epoch i64))
@@ -123,27 +172,43 @@
                      (fx+ (desktopshmv18-epoch s) 1) (desktopshmv18-w s) (desktopshmv18-h s)
                      (desktopshmv18-bytes s) nil)))
            (res/Ok (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win) s1
-                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win))))))))
+                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
+                     (desktopwinv18-tab-nr win) (desktopwinv18-tab-im win)
+                     (desktopwinv18-nav-token win) (desktopwinv18-doc-gen win) (desktopwinv18-drained win))))))))
 
-  ;; Revoke SHM framebuffer handle permanently on window teardown / crash (zero post-revoke reuse).
-  (def v18-desktop-revoke-shm ((win DesktopWinV18)) -> DesktopWinV18
+  ;; Revoke SHM framebuffer handle permanently on window teardown / crash (authenticated to dom=5/100/102, epoch-capped).
+  (def v18-desktop-revoke-shm ((win DesktopWinV18) (caller-dom i64)) -> (res/Result DesktopWinV18 str)
     (let ((s (desktopwinv18-shm win)))
-      (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
-        (make-desktopshmv18 (desktopshmv18-handle-id s) 0 (fx+ (desktopshmv18-epoch s) 1)
-          (desktopshmv18-w s) (desktopshmv18-h s) 0 t)
-        (desktopwinv18-last-gesture-id win) (desktopwinv18-title win))))
+      (cond
+        ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
+        ((not (or (fx= caller-dom (V18-DOM-BROWSER)) (fx= caller-dom (V18-DOM-COMPOSITOR))
+                  (fx= caller-dom (V18-DOM-SHELL))))
+         (res/Err "ERR_PERM: unauthorized domain for SHM revocation"))
+        (t
+         (let ((nep (let ((e (desktopshmv18-epoch s))) (if (fx< e 2147483647) (fx+ e 1) 2147483647))))
+           (res/Ok (make-desktopwinv18 (desktopwinv18-enabled win) (desktopwinv18-vw win) (desktopwinv18-vh win)
+                     (make-desktopshmv18 (desktopshmv18-handle-id s) 0 nep (desktopshmv18-w s) (desktopshmv18-h s) 0 t)
+                     (desktopwinv18-last-gesture-id win) (desktopwinv18-title win)
+                     (desktopwinv18-tab-nr win) (desktopwinv18-tab-im win)
+                     (desktopwinv18-nav-token win) (desktopwinv18-doc-gen win) t)))))))
 
-  ;; Validate and clamp incoming pointer/key/IME event from `dom=101` (`inputd`).
-  (def v18-desktop-route-input ((win DesktopWinV18) (src-dom i64) (ev DesktopInputV18))
+  ;; Validate and clamp incoming pointer/key/IME event from `dom=101` (`inputd`) with authoritative live nav/gen/frame-complete fence.
+  (def v18-desktop-route-input ((win DesktopWinV18) (src-dom i64) (ev DesktopInputV18)
+                                (live-nav-token i64) (live-doc-gen i64) (frame-complete bool))
       -> (res/Result DesktopInputV18 str)
     (let ((k (desktopinputv18-kind ev))
-          (txt (desktopinputv18-text ev)))
+          (txt (desktopinputv18-text ev))
+          (nav-m (fx= live-nav-token (desktopwinv18-nav-token win)))
+          (gen-m (fx= live-doc-gen (desktopwinv18-doc-gen win))))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
         ((desktopshmv18-revoked (desktopwinv18-shm win)) (res/Err "ERR_REVOKED: Desktop V2 window revoked"))
+        ((desktopwinv18-drained win) (res/Err "ERR_DRAINED: Desktop V2 tab drained"))
         ((not (fx= src-dom (V18-DOM-INPUT))) (res/Err "ERR_PERM: input must originate from dom=101"))
         ((or (fx< k 1) (fx> k 6) (fx> (len txt) 256))
          (res/Err "ERR_INVAL: malformed Desktop V2 input event"))
+        ((not (desk-gate-ok? win (V18-DOM-INPUT) (V18-DOM-BROWSER) 0 0 0 nil nil frame-complete nav-m gen-m 0 1))
+         (res/Err "ERR_PERM: contract #88 rejected input route"))
         (t
          (res/Ok (make-desktopinputv18 k
                    (clampi (desktopinputv18-x ev) 0 (fx- (desktopwinv18-vw win) 1))
@@ -151,37 +216,54 @@
                    (desktopinputv18-key-code ev)
                    txt))))))
 
-  ;; Gesture-gated clipboard write (`dom=5 -> dom=103`, strictly monotonic gesture token, <= 64 KiB).
-  ;; Blocks password-focused fields and page-JS-initiated requests via Contract #88; preserves user RTL text.
+  ;; Gesture-gated clipboard write (`dom=5 -> dom=103`, strictly monotonic gesture token, <= 64 KiB, live nav/gen/frame fence).
+  ;; Blocks password-focused fields, drained/stale tabs, and page-JS-initiated requests via Contract #88; preserves user RTL text.
   (def v18-desktop-clipboard-write ((win DesktopWinV18) (caller-dom i64) (gesture-id i64)
-                                    (pwd-focused bool) (page-js-req bool) (payload str))
+                                    (pwd-focused bool) (page-js-req bool) (payload str)
+                                    (live-nav-token i64) (live-doc-gen i64) (frame-complete bool))
       -> (res/Result (pair str DesktopWinV18) str)
-    (let ((fresh? (and (fx> gesture-id (desktopwinv18-last-gesture-id win)) (fx<= gesture-id 2147483647))))
+    (let ((prev-g (desktopwinv18-last-gesture-id win))
+          (nav-m (fx= live-nav-token (desktopwinv18-nav-token win)))
+          (gen-m (fx= live-doc-gen (desktopwinv18-doc-gen win)))
+          (fresh? (and (fx> gesture-id (desktopwinv18-last-gesture-id win)) (fx<= gesture-id 2147483647))))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
         ((desktopshmv18-revoked (desktopwinv18-shm win)) (res/Err "ERR_REVOKED: Desktop V2 window revoked"))
+        ((desktopwinv18-drained win) (res/Err "ERR_DRAINED: Desktop V2 tab drained"))
         ((not (fx= caller-dom (V18-DOM-BROWSER))) (res/Err "ERR_PERM: only dom=5 may write browser clipboard"))
         ((not fresh?) (res/Err "ERR_REPLAY: stale, out-of-range, or missing user gesture token for clipboard write"))
-        ((not (desk-gate-ok? caller-dom 0 1 (len payload) pwd-focused page-js-req (desktopwinv18-last-gesture-id win)))
-         (res/Err "ERR_PERM: clipboard write denied by contract #88 (quota/password/page-js)"))
+        ((not (desk-gate-ok? win (V18-DOM-CLIPBOARD) caller-dom 0 1 (len payload) pwd-focused page-js-req
+                frame-complete nav-m gen-m prev-g gesture-id))
+         (res/Err "ERR_PERM: clipboard write denied by contract #88 (quota/password/page-js/nav)"))
         (t
          (res/Ok (cons payload
                    (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win)
-                     (desktopwinv18-shm win) gesture-id (desktopwinv18-title win))))))))
+                     (desktopwinv18-shm win) gesture-id (desktopwinv18-title win)
+                     (desktopwinv18-tab-nr win) (desktopwinv18-tab-im win)
+                     (desktopwinv18-nav-token win) (desktopwinv18-doc-gen win) (desktopwinv18-drained win))))))))
 
-  ;; Gesture-gated clipboard read (`dom=103 -> dom=5`, strictly monotonic gesture token, <= 64 KiB).
-  (def v18-desktop-clipboard-read ((win DesktopWinV18) (src-dom i64) (gesture-id i64)
-                                   (page-js-req bool) (raw-clip str))
+  ;; Gesture-gated clipboard read (`dom=103 -> dom=5`, authenticated `caller-dom == 5`, live nav/gen/frame fence, <= 64 KiB).
+  (def v18-desktop-clipboard-read ((win DesktopWinV18) (caller-dom i64) (src-dom i64) (gesture-id i64)
+                                   (page-js-req bool) (raw-clip str)
+                                   (live-nav-token i64) (live-doc-gen i64) (frame-complete bool))
       -> (res/Result (pair str DesktopWinV18) str)
-    (let ((fresh? (and (fx> gesture-id (desktopwinv18-last-gesture-id win)) (fx<= gesture-id 2147483647))))
+    (let ((prev-g (desktopwinv18-last-gesture-id win))
+          (nav-m (fx= live-nav-token (desktopwinv18-nav-token win)))
+          (gen-m (fx= live-doc-gen (desktopwinv18-doc-gen win)))
+          (fresh? (and (fx> gesture-id (desktopwinv18-last-gesture-id win)) (fx<= gesture-id 2147483647))))
       (cond
         ((not (desktopwinv18-enabled win)) (res/Err "ERR_NOSYS: Desktop V2 adapter disabled"))
         ((desktopshmv18-revoked (desktopwinv18-shm win)) (res/Err "ERR_REVOKED: Desktop V2 window revoked"))
+        ((desktopwinv18-drained win) (res/Err "ERR_DRAINED: Desktop V2 tab drained"))
+        ((not (fx= caller-dom (V18-DOM-BROWSER))) (res/Err "ERR_PERM: only dom=5 may read browser clipboard"))
         ((not (fx= src-dom (V18-DOM-CLIPBOARD))) (res/Err "ERR_PERM: clipboard must originate from dom=103"))
         ((not fresh?) (res/Err "ERR_REPLAY: stale, out-of-range, or missing user gesture token for clipboard read"))
-        ((not (desk-gate-ok? (V18-DOM-BROWSER) 0 1 (len raw-clip) nil page-js-req (desktopwinv18-last-gesture-id win)))
-         (res/Err "ERR_PERM: clipboard read denied by contract #88 (quota/page-js)"))
+        ((not (desk-gate-ok? win (V18-DOM-CLIPBOARD) caller-dom 0 1 (len raw-clip) nil page-js-req
+                frame-complete nav-m gen-m prev-g gesture-id))
+         (res/Err "ERR_PERM: clipboard read denied by contract #88 (quota/page-js/nav)"))
         (t
          (res/Ok (cons raw-clip
                    (make-desktopwinv18 t (desktopwinv18-vw win) (desktopwinv18-vh win)
-                     (desktopwinv18-shm win) gesture-id (desktopwinv18-title win)))))))))
+                     (desktopwinv18-shm win) gesture-id (desktopwinv18-title win)
+                     (desktopwinv18-tab-nr win) (desktopwinv18-tab-im win)
+                     (desktopwinv18-nav-token win) (desktopwinv18-doc-gen win) (desktopwinv18-drained win)))))))))

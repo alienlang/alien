@@ -1521,12 +1521,7 @@ function xaAirRtCoreIoErrPart4() {
                 [
                   sym("m3"),
                   sym("val"),
-                  [
-                    sym("call"),
-                    "rt_str_append2",
-                    sym("m2"),
-                    [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("ar"), 3n]]]
-                  ]
+                  [sym("call"), "rt_str_append2", sym("m2"), [sym("call"), "rt_w1n_fmt_u64", sym("ar"), 0n]]
                 ],
                 [sym("m4"), sym("val"), [sym("call"), "rt_str_append2", sym("m3"), [sym("data"), "rt_d_ar_arg"]]],
                 [
@@ -1543,12 +1538,7 @@ function xaAirRtCoreIoErrPart4() {
                 [
                   sym("m7"),
                   sym("val"),
-                  [
-                    sym("call"),
-                    "rt_str_append2",
-                    sym("m6"),
-                    [sym("call"), "rt_b_number_to_string", [sym("fix-word"), [sym("shl"), sym("got"), 3n]]]
-                  ]
+                  [sym("call"), "rt_str_append2", sym("m6"), [sym("call"), "rt_w1n_fmt_u64", sym("got"), 0n]]
                 ],
                 [sym("m8"), sym("val"), [sym("call"), "rt_str_append2", sym("m7"), [sym("data"), "rt_d_nl"]]]
               ],
