@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 178 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 177 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2837,27 +2837,6 @@ pub fn xa_air_opt_h_inline_callee_ok_p(fn_: Val, data_kinds: Val) -> Val {
     }
 }
 
-/// Indexes static data kinds for cloning and retains boxed literal payloads for read folding.
-pub fn xa_air_opt_h_inline_build_data_kinds(data_list: Val, acc: Val) -> Val {
-    if data_list.is_none() {
-        acc
-    } else {
-        let d = head(data_list);
-        let name = (nth(0, d)).to_string();
-        let kind = (nth(1, d)).to_string();
-        let payload = nth(2, d);
-        let next = map_put(acc, name, kind);
-        xa_air_opt_h_inline_build_data_kinds(tail(data_list), if ((kind == "vec") && vecp(payload)) {
-            {
-                let old = acc.get(sym("literal-vecs"));
-                map_put(next, sym("literal-vecs"), map_put((if old.is_none() { HashMap::new() } else { old }), name, payload))
-            }
-        } else {
-            next
-        })
-    }
-}
-
 /// Indexes each module function name to its declared AIR return-type list.
 // local
 fn xa_air_opt_h_inline_build_rets_map(fns: Val, acc: Val) -> Val {
@@ -4368,7 +4347,7 @@ pub fn xa_air_opt_h_known_clo_local(funcs: Val) -> Val {
 /// Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
 /// This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
-    xa_air_opt_h_mv_stamp_fns(
+    xa_air_opt_h_mv_stamp_fns_dk(
         xa_air_w13b_promote_mod(
             xa_air_ipa_ret_sroa(
                 xa_air_opt_h_inline_leaf_loops_fns(
@@ -4383,7 +4362,8 @@ pub fn xa_air_opt_h_inline_m4b_fns(funcs: Val, data_kinds: Val) -> Val {
                 data_kinds
             ),
             data_kinds
-        )
+        ),
+        data_kinds
     )
 }
 
@@ -4396,7 +4376,7 @@ pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
     } else {
         let funcs = xa_air_mod_funcs(hmod);
         let data_kinds = map_put(xa_air_opt_h_inline_build_data_kinds(xa_air_mod_data(hmod), HashMap::new()), sym("keep-frames"), true);
-        let nfuns = xa_air_opt_h_mv_stamp_fns(
+        let nfuns = xa_air_opt_h_mv_stamp_fns_dk(
             xa_air_w13b_promote_mod(
                 xa_air_ipa_ret_sroa(
                     xa_air_opt_h_inline_leaf_loops_fns(
@@ -4406,7 +4386,8 @@ pub fn xa_air_opt_h_inline_mod(hmod: Val) -> Val {
                     data_kinds
                 ),
                 data_kinds
-            )
+            ),
+            data_kinds
         );
         if al_eq(nfuns, funcs) {
             hmod
