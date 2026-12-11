@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -4981,30 +4980,34 @@ function xaBeX64PpTzcntCoal(d: unknown, s: unknown, r: unknown, rest: unknown, f
 
 /** True when `xs` only uses `rcx` (1) as shift count in `(57/58/67 r)` before `rcx` dies (no other reads of `rcx` or flags). */
 // local
-function xaBeX64PpRcxShiftOnlyP(xs: unknown, ltM: unknown, fuel: bigint): unknown {
+function xaBeX64PpRcxShiftOnlyP(xs: unknown, ltM: unknown, fuel: bigint, singleRetP: unknown): unknown {
   if (((xs === null) || (fuel <= 0n))) {
     return null;
   } else {
     const ins = head(xs);
     const op = head(ins);
     if (((op === 57n) || (op === 58n) || (op === 67n))) {
-      return ((!(head(tail(ins)) === 1n)) ? xaBeX64PpConstRetP(1n, tail(xs), 8n) : null);
+      return ((!(head(tail(ins)) === 1n)) ? xaBeX64PpConstRetP(1n, tail(xs), 8n, singleRetP) : null);
     } else if (((op === 10n) || (op === 12n) || (op === 11n) || (op === 4n))) {
       return (
         (!(head(tail(ins)) === 1n))
-          ? xaBeX64PpRcxShiftOnlyP(tail(xs), ltM, al_wrap((fuel - 1n)))
+          ? xaBeX64PpRcxShiftOnlyP(tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP)
           : null
       );
     } else if ((op === 22n)) {
       return (
         (!(head(tail(ins)) === 1n))
-          ? ((!(nth(2n, ins) === 1n)) ? xaBeX64PpRcxShiftOnlyP(tail(xs), ltM, al_wrap((fuel - 1n))) : null)
+          ? (
+            (!(nth(2n, ins) === 1n))
+              ? xaBeX64PpRcxShiftOnlyP(tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP)
+              : null
+          )
           : null
       );
     } else if (((op === 5n) || (op === 6n))) {
       return (
-        al_truthy(xaBeX64PpDeadAtLblP(1n, nth(2n, ins), ltM))
-          ? xaBeX64PpRcxShiftOnlyP(tail(xs), ltM, al_wrap((fuel - 1n)))
+        al_truthy(xaBeX64PpDeadAtLblP(1n, nth(2n, ins), ltM, singleRetP))
+          ? xaBeX64PpRcxShiftOnlyP(tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP)
           : null
       );
     } else {
@@ -5018,7 +5021,7 @@ function xaBeX64PpRcxShiftOnlyP(xs: unknown, ltM: unknown, fuel: bigint): unknow
  * before an equality compare on `r`. Returns `(cons rev-prefix tail)` or nil.
  */
 // local
-function xaBeX64PpSkipIndep(r: unknown, xs: unknown, ltM: unknown, fuel: bigint, acc: unknown): unknown {
+function xaBeX64PpSkipIndep(r: unknown, xs: unknown, ltM: unknown, fuel: bigint, singleRetP: unknown, acc: unknown): unknown {
   if (((xs === null) || (fuel <= 0n))) {
     return null;
   } else {
@@ -5027,9 +5030,10 @@ function xaBeX64PpSkipIndep(r: unknown, xs: unknown, ltM: unknown, fuel: bigint,
     if (((op === 10n) && (head(tail(ins)) === r))) {
       return cons(acc, xs);
     } else if (((op === 51n) || (op === 191n))) {
-      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), cons(ins, acc));
-    } else if ((((op === 5n) || (op === 6n)) && al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, ins), ltM)))) {
-      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), cons(ins, acc));
+      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP, cons(ins, acc));
+    } else if ((((op === 5n) || (op === 6n)) &&
+      al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, ins), ltM, singleRetP)))) {
+      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP, cons(ins, acc));
     } else if ((((op === 1n) ||
         (op === 2n) ||
         (op === 14n) ||
@@ -5041,11 +5045,11 @@ function xaBeX64PpSkipIndep(r: unknown, xs: unknown, ltM: unknown, fuel: bigint,
         (op === 143n)) &&
       (!(head(tail(ins)) === r)) &&
       (!(nth(2n, ins) === r)))) {
-      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), cons(ins, acc));
+      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP, cons(ins, acc));
     } else if ((((op === 4n) || (op === 10n) || (op === 31n) || (op === 141n)) && (!(head(tail(ins)) === r)))) {
-      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), cons(ins, acc));
+      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP, cons(ins, acc));
     } else if (((op === 140n) && (!(nth(2n, ins) === r)))) {
-      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), cons(ins, acc));
+      return xaBeX64PpSkipIndep(r, tail(xs), ltM, al_wrap((fuel - 1n)), singleRetP, cons(ins, acc));
     } else {
       return null;
     }
@@ -5058,7 +5062,7 @@ function xaBeX64PpSkipIndep(r: unknown, xs: unknown, ltM: unknown, fuel: bigint,
  * Returns `(cons emitted-rev rest)` or nil.
  */
 // local
-function xaBeX64PpTryU16Mask(ins: unknown, r1: unknown, ltM: unknown): unknown {
+function xaBeX64PpTryU16Mask(ins: unknown, r1: unknown, ltM: unknown, singleRetP: unknown): unknown {
   const r = head(tail(ins));
   if (((r === 4n) ||
     (r === 5n) ||
@@ -5076,17 +5080,21 @@ function xaBeX64PpTryU16Mask(ins: unknown, r1: unknown, ltM: unknown): unknown {
       (al_equal(head(tail(i2)), "e") || al_equal(head(tail(i2)), "ne")) &&
       al_truthy(xaBeX64PpFlagsDeadP(tail(r2), 16n)) &&
       al_truthy(xaBeX64PpFlagsDeadP((ltM.get(nth(2n, i2)) ?? null), 16n)) &&
-      al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, i2), ltM)) &&
-      al_truthy(xaBeX64PpOverwritesSoonP(r, tail(r2), ltM, 24n)))) {
+      al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, i2), ltM, singleRetP)) &&
+      al_truthy(xaBeX64PpOverwritesSoonSrP(r, tail(r2), ltM, 24n, singleRetP)))) {
       return cons([i2, [28n, r, r], ins], tail(r2));
     } else if ((((op2 === 144n) || (op2 === 39n)) &&
       (nth(3n, i2) === r) &&
       (!(nth(1n, i2) === r)) &&
-      al_truthy(xaBeX64PpOverwritesSoonP(r, tail(r2), ltM, 40n)) &&
+      al_truthy(xaBeX64PpOverwritesSoonSrP(r, tail(r2), ltM, 40n, singleRetP)) &&
       al_truthy(xaBeX64PpFlagsDeadP(tail(r2), 16n)))) {
       return cons([i2, ins], tail(r2));
     } else {
-      const sk = (al_truthy(xaBeX64PpFlagsDeadP(r2, 16n)) ? xaBeX64PpSkipIndep(r, r2, ltM, 24n, null) : null);
+      const sk = (
+        al_truthy(xaBeX64PpFlagsDeadP(r2, 16n))
+          ? xaBeX64PpSkipIndep(r, r2, ltM, 24n, singleRetP, null)
+          : null
+      );
       if ((sk === null)) {
         return null;
       } else {
@@ -5101,7 +5109,7 @@ function xaBeX64PpTryU16Mask(ins: unknown, r1: unknown, ltM: unknown): unknown {
           pairp(tail(c2)) &&
           ((head(head(tail(c2))) === 5n) || (head(head(tail(c2))) === 6n)) &&
           (al_equal(head(tail(head(tail(c2)))), "e") || al_equal(head(tail(head(tail(c2)))), "ne")) &&
-          al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(c2))), ltM)) &&
+          al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(c2))), ltM, singleRetP)) &&
           al_truthy(xaBeX64PpFlagsDeadP((ltM.get(nth(2n, head(tail(c2)))) ?? null), 16n))))) {
           return null;
         } else {
@@ -5110,7 +5118,8 @@ function xaBeX64PpTryU16Mask(ins: unknown, r1: unknown, ltM: unknown): unknown {
           const j1 = head(tail(c2));
           const r3 = tail(tail(c2));
           const mid = xaAppendFast(preRev, [ins]);
-          if ((al_truthy(xaBeX64PpOverwritesSoonP(r, r3, ltM, 8n)) && al_truthy(xaBeX64PpFlagsDeadP(r3, 16n)))) {
+          if ((al_truthy(xaBeX64PpOverwritesSoonSrP(r, r3, ltM, 8n, singleRetP)) &&
+            al_truthy(xaBeX64PpFlagsDeadP(r3, 16n)))) {
             return cons(cons(j1, cons([10n, r, sk1], mid)), r3);
           } else if ((pairp(r3) &&
             (head(head(r3)) === 10n) &&
@@ -5121,10 +5130,10 @@ function xaBeX64PpTryU16Mask(ins: unknown, r1: unknown, ltM: unknown): unknown {
             pairp(tail(r3)) &&
             ((head(head(tail(r3))) === 5n) || (head(head(tail(r3))) === 6n)) &&
             (al_equal(head(tail(head(tail(r3)))), "e") || al_equal(head(tail(head(tail(r3)))), "ne")) &&
-            al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(r3))), ltM)) &&
+            al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(r3))), ltM, singleRetP)) &&
             al_truthy(xaBeX64PpFlagsDeadP((ltM.get(nth(2n, head(tail(r3)))) ?? null), 16n)) &&
             al_truthy(xaBeX64PpFlagsDeadP(tail(tail(r3)), 16n)) &&
-            al_truthy(xaBeX64PpOverwritesSoonP(r, tail(tail(r3)), ltM, 16n)))) {
+            al_truthy(xaBeX64PpOverwritesSoonSrP(r, tail(tail(r3)), ltM, 16n, singleRetP)))) {
             const k2 = nth(2n, head(r3));
             const sk2 = ((k2 >= 32768n) ? (k2 - 65536n) : k2);
             const j2 = head(tail(r3));
@@ -5164,7 +5173,7 @@ function xaBeX64PpRawLoop(xs: unknown, ltM: unknown, align32P: unknown, singleRe
         const subi = head(tail(r1));
         return (
           (head(tail(subi)) === r)
-            ? (al_equal(nth(2n, subi), k) ? xaBeX64PpDeadAtLblP(r, nth(2n, j), ltM) : null)
+            ? (al_equal(nth(2n, subi), k) ? xaBeX64PpDeadAtLblP(r, nth(2n, j), ltM, singleRetP) : null)
             : null
         );
       })()))) {
@@ -5231,9 +5240,9 @@ function xaBeX64PpRawLoop(xs: unknown, ltM: unknown, align32P: unknown, singleRe
                                         ? (
                                           (!(nth(2n, cmpi) === a))
                                             ? (
-                                              al_truthy(xaBeX64PpDeadAtLblP(a, nth(2n, j), ltM))
+                                              al_truthy(xaBeX64PpDeadAtLblP(a, nth(2n, j), ltM, singleRetP))
                                                 ? (
-                                                  al_truthy(xaBeX64PpDeadAtLblP(11n, nth(2n, j), ltM))
+                                                  al_truthy(xaBeX64PpDeadAtLblP(11n, nth(2n, j), ltM, singleRetP))
                                                     ? (
                                                       al_truthy(xaBeX64PpOverwritesSoonSrP(a, tail(tail(tail(tail(r1)))), ltM, 10n, singleRetP))
                                                         ? xaBeX64PpOverwritesSoonSrP(11n, tail(tail(tail(tail(r1)))), ltM, 10n, singleRetP)
@@ -5273,7 +5282,7 @@ function xaBeX64PpRawLoop(xs: unknown, ltM: unknown, align32P: unknown, singleRe
       al_equal(nth(2n, ins), 63n) &&
       pairp(r1) &&
       ((head(head(r1)) === 10n) || (head(head(r1)) === 12n) || (head(head(r1)) === 22n)) &&
-      al_truthy(xaBeX64PpRcxShiftOnlyP(r1, ltM, 8n)))) {
+      al_truthy(xaBeX64PpRcxShiftOnlyP(r1, ltM, 8n, singleRetP)))) {
       return xaBeX64PpRawLoop(r1, ltM, align32P, singleRetP, acc);
     } else if (((op === 34n) &&
       al_truthy((() => {
@@ -5317,8 +5326,8 @@ function xaBeX64PpRawLoop(xs: unknown, ltM: unknown, align32P: unknown, singleRe
           : [33n, 11n, -1n]
       );
       return xaBeX64PpRawLoop(tail(tail(r1)), ltM, align32P, singleRetP, cons([190n, nth(1n, rmw), nth(2n, rmw), 11n, nth(4n, rmw), aop], cons(inv, acc)));
-    } else if (((op === 143n) && (!(xaBeX64PpTryU16Mask(ins, r1, ltM) === null)))) {
-      const m = xaBeX64PpTryU16Mask(ins, r1, ltM);
+    } else if (((op === 143n) && (!(xaBeX64PpTryU16Mask(ins, r1, ltM, singleRetP) === null)))) {
+      const m = xaBeX64PpTryU16Mask(ins, r1, ltM, singleRetP);
       return xaBeX64PpRawLoop(tail(m), ltM, align32P, singleRetP, append(head(m), acc));
     } else if (((op === 34n) && (!(xaBeX64PpTryShlLea(ins, r1, acc, ltM) === null)))) {
       const m = xaBeX64PpTryShlLea(ins, r1, acc, ltM);
@@ -5558,7 +5567,11 @@ export function xaBeX64PostPeepRawOpts(ir: unknown, align32P: unknown, singleRet
     return ir;
   } else {
     const ir1 = xaBeX64PpRawLoop(ir, xaBeX64PpLblTails(ir, new Map()), align32P, singleRetP, null);
-    return xaBeX64PpExtPass(ir1);
+    if (al_truthy(singleRetP)) {
+      return xaBeX64PpExtPass(ir1);
+    } else {
+      return ir1;
+    }
   }
 }
 

@@ -309,8 +309,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -448,7 +447,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -928,6 +932,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_air_opt_kb_and_c(auto f, auto c) {
   if (al_eq(al_head(f), al_sym("k"))) {
     return xa_air_opt_kb_k(xa_air_opt_kb_and(al_nth(int64_t{2}, f), c));
+  } else if (al_equal(xa_air_opt_kb_and(al_nth(int64_t{2}, f), c), al_nth(int64_t{2}, f))) {
+    return f;
   } else {
     const auto lo = al_nth(int64_t{3}, f);
     const auto hi = xa_air_opt_kb_hi(f);
@@ -941,7 +947,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         } else if (al_is_null(lo)) {
           return nullptr;
         } else {
-          return (lo - xa_air_opt_kb_not(c));
+          return (lo - xa_air_opt_kb_and(al_nth(int64_t{2}, f), xa_air_opt_kb_not(c)));
         }
       }(),
       [&]() -> AlVal {
@@ -1328,7 +1334,8 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   const auto a0 = al_head(args);
   if (al_eq(xa_air_v_op_tag(a0), al_sym("imm-i")) &&
     al_is_int(xa_air_v_op_arg1(a0)) &&
-    (!al_is_f64(xa_air_v_op_arg1(a0)))) {
+    (!al_is_f64(xa_air_v_op_arg1(a0))) &&
+    al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a0)))) {
     return xa_air_opt_kb_k(xa_air_opt_kb_wrap((int64_t{8} * xa_air_v_op_arg1(a0))));
   } else if (al_eq(xa_air_v_op_tag(a0), al_sym("imm-nil"))) {
     return xa_air_opt_kb_k(int64_t{7});
@@ -1361,6 +1368,21 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     return xa_air_opt_kb_ext(nullptr, args, valtbl);
   } else if (al_equal(opstr, "l.load")) {
     return xa_air_opt_kb_load(args, slen_m);
+  } else if (al_equal(opstr, "call.rt") && al_is_pair(args)) {
+    const auto rtn = xa_air_v_callee_name(args);
+    if (al_equal(rtn, "rt_b_i32_vec_ref")) {
+      return xa_air_opt_kb_mk(
+        nullptr,
+        int64_t{0},
+        int64_t{-8},
+        int64_t{-17179869184LL},
+        int64_t{17179869176LL}
+      );
+    } else if (al_equal(rtn, "rt_b_u8_vec_ref")) {
+      return xa_air_opt_kb_mk(nullptr, int64_t{0}, int64_t{2040}, int64_t{0}, int64_t{2040});
+    } else {
+      return nullptr;
+    }
   } else if (al_equal(opstr, "l.select") &&
     al_is_pair(args) &&
     al_is_pair(al_tail(args)) &&

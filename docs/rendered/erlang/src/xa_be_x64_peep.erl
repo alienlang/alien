@@ -3681,13 +3681,21 @@ xa_be_x64_peep_arm_1(Ins, R1, RefM, SafeSlotMin, HasJtblP, CopyM, AndM, SlotM, C
                         Rmw = al_car(al_cdr(R1)),
                         case (al_nth(3, Rmw) =:= D) of
                             true ->
-                                case (not (al_nth(1, Rmw) =:= 11)) of
+                                case (not (al_nth(1, Rmw) =:= D)) of
                                     true ->
-                                        case (not (al_nth(2, Rmw) =:= 11)) of
+                                        case (not (al_nth(2, Rmw) =:= D)) of
                                             true ->
-                                                case al_truthy(xa_be_x64_peep_dead_after_p(D, al_cdr(al_cdr(R1)), 6)) of
+                                                case (not (al_nth(1, Rmw) =:= 11)) of
                                                     true ->
-                                                        xa_be_x64_peep_dead_after_p(11, al_cdr(al_cdr(R1)), 6);
+                                                        case (not (al_nth(2, Rmw) =:= 11)) of
+                                                            true ->
+                                                                case al_truthy(xa_be_x64_peep_dead_after_p(D, al_cdr(al_cdr(R1)), 6)) of
+                                                                    true ->
+                                                                        xa_be_x64_peep_dead_after_p(11, al_cdr(al_cdr(R1)), 6);
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
                                                     false -> nil
                                                 end;
                                             false -> nil
@@ -5015,7 +5023,7 @@ xa_be_x64_ext_skip_u16(R, Xs, LtM, LrcM, InM, PendM, Fuel, Acc) ->
     true -> maps:get(L_1, InM, nil);
     false -> 0
 end + 1))),
-                        DeadP = xa_be_x64_pp_dead_at_tgt_p(R, L_1, LtM),
+                        DeadP = xa_be_x64_pp_dead_at_tgt_p(R, L_1, LtM, true),
                         P1 = case al_truthy(DeadP) of
                             true -> PendM;
                             false -> al_put(PendM, L_1, true)
@@ -5060,7 +5068,7 @@ xa_be_x64_ext_try_u16_join(Ins, R1, LtM, LrcM) ->
                         ((al_car(al_car(al_cdr(C2))) =:= 5) orelse (al_car(al_car(al_cdr(C2))) =:= 6)) andalso
                         ((al_car(al_cdr(al_car(al_cdr(C2)))) =:= "e") orelse
                             (al_car(al_cdr(al_car(al_cdr(C2)))) =:= "ne")) andalso
-                        al_truthy(xa_be_x64_pp_dead_at_tgt_p(R, al_nth(2, al_car(al_cdr(C2))), LtM)) andalso
+                        al_truthy(xa_be_x64_pp_dead_at_tgt_p(R, al_nth(2, al_car(al_cdr(C2))), LtM, true)) andalso
                         al_truthy(xa_be_x64_pp_flags_dead_p(maps:get(al_nth(2, al_car(al_cdr(C2))), LtM, nil), 16)))) of
                         true -> nil;
                         false ->
@@ -5081,7 +5089,7 @@ xa_be_x64_ext_try_u16_join(Ins, R1, LtM, LrcM) ->
                                     ((al_car(al_car(al_cdr(R3))) =:= 5) orelse (al_car(al_car(al_cdr(R3))) =:= 6)) andalso
                                     ((al_car(al_cdr(al_car(al_cdr(R3)))) =:= "e") orelse
                                         (al_car(al_cdr(al_car(al_cdr(R3)))) =:= "ne")) andalso
-                                    al_truthy(xa_be_x64_pp_dead_at_tgt_p(R, al_nth(2, al_car(al_cdr(R3))), LtM)) andalso
+                                    al_truthy(xa_be_x64_pp_dead_at_tgt_p(R, al_nth(2, al_car(al_cdr(R3))), LtM, true)) andalso
                                     al_truthy(xa_be_x64_pp_flags_dead_p(maps:get(al_nth(2, al_car(al_cdr(R3))), LtM, nil), 16)) andalso
                                     al_truthy(xa_be_x64_pp_flags_dead_p(al_cdr(al_cdr(R3)), 16)) andalso
                                     al_truthy(xa_be_x64_pp_overwrites_soon_p(R, al_cdr(al_cdr(R3)), LtM, 16))) of
@@ -5129,8 +5137,8 @@ xa_be_x64_ext_scan_u16_pair(R1, Xs, LtM, Fuel, Acc) ->
                 case ((((Ca =:= R1) andalso (Cb =:= R2)) orelse ((Ca =:= R2) andalso (Cb =:= R1))) andalso
                     al_truthy(xa_be_x64_pp_flags_dead_p(Tail, 16)) andalso
                     al_truthy(xa_be_x64_pp_flags_dead_p(maps:get(al_nth(2, Jcc), LtM, nil), 16)) andalso
-                    al_truthy(xa_be_x64_pp_dead_at_tgt_p(R1, al_nth(2, Jcc), LtM)) andalso
-                    al_truthy(xa_be_x64_pp_dead_at_tgt_p(R2, al_nth(2, Jcc), LtM)) andalso
+                    al_truthy(xa_be_x64_pp_dead_at_tgt_p(R1, al_nth(2, Jcc), LtM, true)) andalso
+                    al_truthy(xa_be_x64_pp_dead_at_tgt_p(R2, al_nth(2, Jcc), LtM, true)) andalso
                     al_truthy(xa_be_x64_pp_overwrites_soon_p(R1, Tail, LtM, 16)) andalso
                     al_truthy(xa_be_x64_pp_overwrites_soon_p(R2, Tail, LtM, 16))) of
                     true -> al_cons([Jcc | [Cmpi | al_cons(Ins, Acc)]], Tail);
@@ -5154,7 +5162,7 @@ xa_be_x64_ext_scan_u16_pair(R1, Xs, LtM, Fuel, Acc) ->
                         [al_car(Rest) | al_cons([10, R1, xa_be_x64_ext_sext16(al_nth(2, Ins))], Acc)]
                     );
                     false -> case (((Op =:= 5) orelse (Op =:= 6)) andalso
-                        al_truthy(xa_be_x64_pp_dead_at_tgt_p(R1, al_nth(2, Ins), LtM))) of
+                        al_truthy(xa_be_x64_pp_dead_at_tgt_p(R1, al_nth(2, Ins), LtM, true))) of
                         true -> xa_be_x64_ext_scan_u16_pair(R1, Rest, LtM, al_wrap((Fuel - 1)), al_cons(Ins, Acc));
                         false -> case al_truthy(xa_be_x64_ext_indep_ins_p(Ins, R1)) of
                             true -> xa_be_x64_ext_scan_u16_pair(R1, Rest, LtM, al_wrap((Fuel - 1)), al_cons(Ins, Acc));
@@ -5304,7 +5312,8 @@ xa_be_x64_ext_u16_pair_loop(Xs, LtM, Acc) ->
 xa_be_x64_ext_def_mask(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 3; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 17; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 186; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 191; AlCase_1 =:= 210; AlCase_1 =:= 211 -> 0;
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 3; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 18; AlCase_1 =:= 20; AlCase_1 =:= 21; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 39; AlCase_1 =:= 41; AlCase_1 =:= 43; AlCase_1 =:= 45; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 71; AlCase_1 =:= 75; AlCase_1 =:= 136; AlCase_1 =:= 142; AlCase_1 =:= 144; AlCase_1 =:= 186; AlCase_1 =:= 188; AlCase_1 =:= 190; AlCase_1 =:= 191; AlCase_1 =:= 210; AlCase_1 =:= 211 -> 0;
+        17 -> 2048;
         AlCase_2 when AlCase_2 =:= 1; AlCase_2 =:= 2; AlCase_2 =:= 4; AlCase_2 =:= 11; AlCase_2 =:= 12; AlCase_2 =:= 14; AlCase_2 =:= 15; AlCase_2 =:= 16; AlCase_2 =:= 19; AlCase_2 =:= 23; AlCase_2 =:= 24; AlCase_2 =:= 25; AlCase_2 =:= 26; AlCase_2 =:= 27; AlCase_2 =:= 29; AlCase_2 =:= 30; AlCase_2 =:= 31; AlCase_2 =:= 32; AlCase_2 =:= 33; AlCase_2 =:= 34; AlCase_2 =:= 35; AlCase_2 =:= 36; AlCase_2 =:= 37; AlCase_2 =:= 38; AlCase_2 =:= 40; AlCase_2 =:= 42; AlCase_2 =:= 44; AlCase_2 =:= 56; AlCase_2 =:= 57; AlCase_2 =:= 58; AlCase_2 =:= 61; AlCase_2 =:= 62; AlCase_2 =:= 67; AlCase_2 =:= 69; AlCase_2 =:= 70; AlCase_2 =:= 77; AlCase_2 =:= 78; AlCase_2 =:= 80; AlCase_2 =:= 84; AlCase_2 =:= 93; AlCase_2 =:= 120; AlCase_2 =:= 132; AlCase_2 =:= 135; AlCase_2 =:= 137; AlCase_2 =:= 138; AlCase_2 =:= 207; AlCase_2 =:= 139; AlCase_2 =:= 141; AlCase_2 =:= 143; AlCase_2 =:= 148; AlCase_2 =:= 163; AlCase_2 =:= 183; AlCase_2 =:= 187; AlCase_2 =:= 189 -> al_wrap((1 bsl (al_nth(1, Ins) band 63)));
         AlCase_3 when AlCase_3 =:= 76; AlCase_3 =:= 140; AlCase_3 =:= 145 -> al_wrap((1 bsl (al_nth(2, Ins) band 63)));
         52 -> 4;
@@ -7581,12 +7590,23 @@ xa_be_x64_sp_scan_add_lea(V, J, N, R, Imm1, LtM, Fuel, Acc) ->
                 (al_nth(4, Ins) =:= 0) andalso
                 (((al_nth(3, Ins) =:= R) andalso (not (al_nth(2, Ins) =:= R))) orelse
                     ((al_nth(2, Ins) =:= R) andalso (not (al_nth(3, Ins) =:= R)))) andalso
-                al_truthy(xa_be_x64_i32_fits((Imm1 + al_nth(5, Ins))))) of
-                true -> B = case (al_nth(3, Ins) =:= R) of
+                al_truthy(begin
+                    B = case (al_nth(3, Ins) =:= R) of
+                        true -> al_nth(2, Ins);
+                        false -> al_nth(3, Ins)
+                    end,
+                    D2 = (Imm1 + al_nth(5, Ins)),
+                    case al_truthy(xa_be_x64_i32_fits(D2)) of
+                        true ->
+                            (not ((B =:= 5) andalso (D2 < 0)));
+                        false -> nil
+                    end
+                end)) of
+                true -> B_1 = case (al_nth(3, Ins) =:= R) of
                     true -> al_nth(2, Ins);
                     false -> al_nth(3, Ins)
                 end,
-                al_cons(al_cons([148, R, B, R, 0, (Imm1 + al_nth(5, Ins))], Acc), al_wrap((J + 1)));
+                al_cons(al_cons([148, R, B_1, R, 0, (Imm1 + al_nth(5, Ins))], Acc), al_wrap((J + 1)));
                 false -> case (((Op =:= 4) orelse (Op =:= 10) orelse (Op =:= 11) orelse (Op =:= 12)) andalso
                     (not (al_car(al_cdr(Ins)) =:= R))) of
                     true -> xa_be_x64_sp_scan_add_lea(

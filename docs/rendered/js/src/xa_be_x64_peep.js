@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -2762,12 +2761,20 @@ function xaBeX64PeepArm1(ins, r1, refM, safeSlotMin, hasJtblP, copyM, andM, slot
       return (
         (nth(3n, rmw) === d)
           ? (
-            (!(nth(1n, rmw) === 11n))
+            (!(nth(1n, rmw) === d))
               ? (
-                (!(nth(2n, rmw) === 11n))
+                (!(nth(2n, rmw) === d))
                   ? (
-                    al_truthy(xaBeX64PeepDeadAfterP(d, tail(tail(r1)), 6n))
-                      ? xaBeX64PeepDeadAfterP(11n, tail(tail(r1)), 6n)
+                    (!(nth(1n, rmw) === 11n))
+                      ? (
+                        (!(nth(2n, rmw) === 11n))
+                          ? (
+                            al_truthy(xaBeX64PeepDeadAfterP(d, tail(tail(r1)), 6n))
+                              ? xaBeX64PeepDeadAfterP(11n, tail(tail(r1)), 6n)
+                              : null
+                          )
+                          : null
+                      )
                       : null
                   )
                   : null
@@ -3427,7 +3434,7 @@ function xaBeX64ExtSkipU16(r, xs, ltM, lrcM, inM, pendM, fuel, acc) {
     } else if (((op === 5n) || (op === 6n))) {
       const l = nth(2n, ins);
       const in1 = mapPut(inM, l, al_wrap(((inM.has(l) ? (inM.get(l) ?? null) : 0n) + 1n)));
-      const deadP = xaBeX64PpDeadAtTgtP(r, l, ltM);
+      const deadP = xaBeX64PpDeadAtTgtP(r, l, ltM, true);
       const p1 = (al_truthy(deadP) ? pendM : mapPut(pendM, l, true));
       return xaBeX64ExtSkipU16(r, tail(xs), ltM, lrcM, in1, p1, al_wrap((fuel - 1n)), cons(ins, acc));
     } else if (al_truthy(xaBeX64ExtIndepInsP(ins, r))) {
@@ -3467,7 +3474,7 @@ function xaBeX64ExtTryU16Join(ins, r1, ltM, lrcM) {
         pairp(tail(c2)) &&
         ((head(head(tail(c2))) === 5n) || (head(head(tail(c2))) === 6n)) &&
         (al_equal(head(tail(head(tail(c2)))), "e") || al_equal(head(tail(head(tail(c2)))), "ne")) &&
-        al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(c2))), ltM)) &&
+        al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(c2))), ltM, true)) &&
         al_truthy(xaBeX64PpFlagsDeadP((ltM.get(nth(2n, head(tail(c2)))) ?? null), 16n))))) {
         return null;
       } else {
@@ -3487,7 +3494,7 @@ function xaBeX64ExtTryU16Join(ins, r1, ltM, lrcM) {
           pairp(tail(r3)) &&
           ((head(head(tail(r3))) === 5n) || (head(head(tail(r3))) === 6n)) &&
           (al_equal(head(tail(head(tail(r3)))), "e") || al_equal(head(tail(head(tail(r3)))), "ne")) &&
-          al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(r3))), ltM)) &&
+          al_truthy(xaBeX64PpDeadAtTgtP(r, nth(2n, head(tail(r3))), ltM, true)) &&
           al_truthy(xaBeX64PpFlagsDeadP((ltM.get(nth(2n, head(tail(r3)))) ?? null), 16n)) &&
           al_truthy(xaBeX64PpFlagsDeadP(tail(tail(r3)), 16n)) &&
           al_truthy(xaBeX64PpOverwritesSoonP(r, tail(tail(r3)), ltM, 16n)))) {
@@ -3543,8 +3550,8 @@ function xaBeX64ExtScanU16Pair(r1, xs, ltM, fuel, acc) {
       if (((((ca === r1) && (cb === r2)) || ((ca === r2) && (cb === r1))) &&
         al_truthy(xaBeX64PpFlagsDeadP(tail_2, 16n)) &&
         al_truthy(xaBeX64PpFlagsDeadP((ltM.get(nth(2n, jcc)) ?? null), 16n)) &&
-        al_truthy(xaBeX64PpDeadAtTgtP(r1, nth(2n, jcc), ltM)) &&
-        al_truthy(xaBeX64PpDeadAtTgtP(r2, nth(2n, jcc), ltM)) &&
+        al_truthy(xaBeX64PpDeadAtTgtP(r1, nth(2n, jcc), ltM, true)) &&
+        al_truthy(xaBeX64PpDeadAtTgtP(r2, nth(2n, jcc), ltM, true)) &&
         al_truthy(xaBeX64PpOverwritesSoonP(r1, tail_2, ltM, 16n)) &&
         al_truthy(xaBeX64PpOverwritesSoonP(r2, tail_2, ltM, 16n)))) {
         return cons(cons(jcc, cons(cmpi, cons(ins, acc))), tail_2);
@@ -3562,7 +3569,7 @@ function xaBeX64ExtScanU16Pair(r1, xs, ltM, fuel, acc) {
       (!(nth(2n, head(rest)) === r1)) &&
       al_truthy(xaBeX64PpFlagsDeadP(tail(rest), 16n)))) {
       return xaBeX64ExtScanU16Pair(r1, tail(rest), ltM, al_wrap((fuel - 2n)), cons(head(rest), cons([10n, r1, xaBeX64ExtSext16(nth(2n, ins))], acc)));
-    } else if ((((op === 5n) || (op === 6n)) && al_truthy(xaBeX64PpDeadAtTgtP(r1, nth(2n, ins), ltM)))) {
+    } else if ((((op === 5n) || (op === 6n)) && al_truthy(xaBeX64PpDeadAtTgtP(r1, nth(2n, ins), ltM, true)))) {
       return xaBeX64ExtScanU16Pair(r1, rest, ltM, al_wrap((fuel - 1n)), cons(ins, acc));
     } else if (al_truthy(xaBeX64ExtIndepInsP(ins, r1))) {
       return xaBeX64ExtScanU16Pair(r1, rest, ltM, al_wrap((fuel - 1n)), cons(ins, acc));
@@ -3701,7 +3708,6 @@ function xaBeX64ExtDefMask(ins) {
     case 8n:
     case 10n:
     case 13n:
-    case 17n:
     case 18n:
     case 20n:
     case 21n:
@@ -3726,6 +3732,10 @@ function xaBeX64ExtDefMask(ins) {
     case 211n:
     {
       return 0n;
+    }
+    case 17n:
+    {
+      return 2048n;
     }
     case 1n:
     case 2n:
@@ -5748,7 +5758,11 @@ function xaBeX64SpScanAddLea(v, j, n, r, imm1, ltM, fuel, acc) {
       (nth(4n, ins) === 0n) &&
       (((nth(3n, ins) === r) && (!(nth(2n, ins) === r))) ||
         ((nth(2n, ins) === r) && (!(nth(3n, ins) === r)))) &&
-      al_truthy(xaBeX64I32Fits((imm1 + nth(5n, ins)))))) {
+      al_truthy((() => {
+        const b = ((nth(3n, ins) === r) ? nth(2n, ins) : nth(3n, ins));
+        const d2 = (imm1 + nth(5n, ins));
+        return (al_truthy(xaBeX64I32Fits(d2)) ? al_bool((!((b === 5n) && (d2 < 0n)))) : null);
+      })()))) {
       const b = ((nth(3n, ins) === r) ? nth(2n, ins) : nth(3n, ins));
       return cons(cons([148n, r, b, r, 0n, (imm1 + nth(5n, ins))], acc), al_wrap((j + 1n)));
     } else if ((((op === 4n) || (op === 10n) || (op === 11n) || (op === 12n)) && (!(head(tail(ins)) === r)))) {

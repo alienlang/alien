@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -4106,9 +4106,6 @@ def xa_be_x64_pp_flags_dead_p(xs, fuel: int):
             al_num_eq(op, 31) or
             al_num_eq(op, 32) or
             al_num_eq(op, 33) or
-            al_num_eq(op, 34) or
-            al_num_eq(op, 35) or
-            al_num_eq(op, 36) or
             al_num_eq(op, 163)):
             return True
         elif (al_num_eq(op, 5) or
@@ -4261,7 +4258,7 @@ def xa_be_x64_trim_framed_cs(ir):
 
 # True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 # (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-def xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m):
+def xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m, single_ret_p):
     tail_2 = lt_m.get(lbl)
     if ((tail_2 is None) or
         al_num_eq(r, 3) or
@@ -4273,7 +4270,7 @@ def xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m):
         al_num_eq(r, 15)):
         return None
     else:
-        return xa_be_x64_pp_const_ret_p(r, tail_2, 12)
+        return xa_be_x64_pp_const_ret_p(r, tail_2, 12, single_ret_p)
 
 # True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
 # local
@@ -4281,14 +4278,17 @@ def xa_be_x64_pp_non_arg_p(r):
     return (al_bool(al_num_eq(r, 0)) or (al_bool(al_num_eq(r, 10)) or al_bool(al_num_eq(r, 11))))
 
 # Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-def xa_be_x64_pp_const_ret_p(r, xs, fuel: int):
+def xa_be_x64_pp_const_ret_p(r, xs, fuel: int, single_ret_p):
     if ((xs is None) or (fuel <= 0)):
         return None
     else:
         ins = head(xs)
         op = head(ins)
         if al_num_eq(op, 21):
-            return al_bool((not al_num_eq(r, 0)))
+            if al_truthy(single_ret_p):
+                return al_bool((not al_num_eq(r, 0)))
+            else:
+                return (al_bool(al_num_eq(r, 10)) or al_bool(al_num_eq(r, 11)))
         elif ((al_num_eq(op, 7) or al_num_eq(op, 9)) and al_truthy(xa_be_x64_noreturn_rt_p(nth(1, ins)))):
             return xa_be_x64_pp_non_arg_p(r)
         elif (al_num_eq(op, 4) and al_num_eq(head(tail(ins)), r)):
@@ -4299,20 +4299,20 @@ def xa_be_x64_pp_const_ret_p(r, xs, fuel: int):
             return True
         elif (al_num_eq(op, 4) or
             ((al_num_eq(op, 27) or al_num_eq(op, 163)) and al_num_eq(head(tail(ins)), nth(2, ins)))):
-            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and (not al_num_eq(head(tail(ins)), r))):
-            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         elif (al_num_eq(op, 33) and (not al_num_eq(head(tail(ins)), r))):
-            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         elif (al_num_eq(op, 190) and
             (not al_num_eq(nth(1, ins), r)) and
             (not al_num_eq(nth(2, ins), r)) and
             (not al_num_eq(nth(3, ins), r))):
-            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         elif (al_equal(ins, [1, 4, 5]) or
             al_num_eq(op, 19) or
             (al_num_eq(op, 11) and al_num_eq(head(tail(ins)), 4))):
-            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            return xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         else:
             return None
 
@@ -4473,7 +4473,7 @@ def xa_be_x64_pp_ow_work(a, work, lt_m, single_ret_p):
                 return xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
             elif (al_num_eq(op, 5) or al_num_eq(op, 6)):
                 tgt = nth(2, ins)
-                if (al_truthy(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m)) or
+                if (al_truthy(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m, single_ret_p)) or
                     al_truthy(xa_be_x64_pp_lbl_overwrites_p(a, tgt, lt_m))):
                     return xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
                 elif ((fuel > 12) and (tgt in lt_m)):
@@ -4492,12 +4492,12 @@ def xa_be_x64_pp_overwrites_soon_sr_p(a, xs, lt_m, fuel: int, single_ret_p):
     return xa_be_x64_pp_ow_work(a, [cons(xs, fuel)], lt_m, single_ret_p)
 
 # True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-def xa_be_x64_pp_dead_at_tgt_p(r, lbl, lt_m):
+def xa_be_x64_pp_dead_at_tgt_p(r, lbl, lt_m, single_ret_p):
     return al_or(
-        xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m),
+        xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m, single_ret_p),
         lambda: al_or(
             xa_be_x64_pp_lbl_overwrites_p(r, lbl, lt_m),
-            lambda: xa_be_x64_pp_overwrites_soon_p(r, lt_m.get(lbl), lt_m, 36)
+            lambda: xa_be_x64_pp_overwrites_soon_sr_p(r, lt_m.get(lbl), lt_m, 36, single_ret_p)
         )
     )
 

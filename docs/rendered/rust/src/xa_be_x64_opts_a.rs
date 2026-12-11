@@ -4859,9 +4859,6 @@ pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
             (op == 31) ||
             (op == 32) ||
             (op == 33) ||
-            (op == 34) ||
-            (op == 35) ||
-            (op == 36) ||
             (op == 163)) {
             true
         } else if ((op == 5) ||
@@ -5037,7 +5034,7 @@ pub fn xa_be_x64_trim_framed_cs(ir: Val) -> Val {
 
 /// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
 /// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
-pub fn xa_be_x64_pp_dead_at_lbl_p(r: Val, lbl: Val, lt_m: Val) -> Val {
+pub fn xa_be_x64_pp_dead_at_lbl_p(r: Val, lbl: Val, lt_m: Val, single_ret_p: Val) -> Val {
     let tail_2 = lt_m.get(lbl);
     if (tail_2.is_none() ||
         (r == 3) ||
@@ -5049,7 +5046,7 @@ pub fn xa_be_x64_pp_dead_at_lbl_p(r: Val, lbl: Val, lt_m: Val) -> Val {
         (r == 15)) {
         None
     } else {
-        xa_be_x64_pp_const_ret_p(r, tail_2, 12)
+        xa_be_x64_pp_const_ret_p(r, tail_2, 12, single_ret_p)
     }
 }
 
@@ -5060,14 +5057,18 @@ fn xa_be_x64_pp_non_arg_p(r: Val) -> Val {
 }
 
 /// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
-pub fn xa_be_x64_pp_const_ret_p(r: Val, xs: Val, fuel: i64) -> Val {
+pub fn xa_be_x64_pp_const_ret_p(r: Val, xs: Val, fuel: i64, single_ret_p: Val) -> Val {
     if (xs.is_none() || (fuel <= 0)) {
         None
     } else {
         let ins = head(xs);
         let op = head(ins);
         if (op == 21) {
-            (!(r == 0))
+            if al_truthy(&(single_ret_p)) {
+                (!(r == 0))
+            } else {
+                ((r == 10) || (r == 11))
+            }
         } else if (((op == 7) || (op == 9)) && al_truthy(&(xa_be_x64_noreturn_rt_p(nth(1, ins))))) {
             xa_be_x64_pp_non_arg_p(r)
         } else if ((op == 4) && (head(tail(ins)) == r)) {
@@ -5075,15 +5076,15 @@ pub fn xa_be_x64_pp_const_ret_p(r: Val, xs: Val, fuel: i64) -> Val {
         } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == r) && (nth(2, ins) == r)) {
             true
         } else if ((op == 4) || (((op == 27) || (op == 163)) && (head(tail(ins)) == nth(2, ins)))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         } else if ((op == 2) && (nth(2, ins) == 5) && (!(head(tail(ins)) == r))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         } else if ((op == 33) && (!(head(tail(ins)) == r))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         } else if ((op == 190) && (!(nth(1, ins) == r)) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         } else if ((ins == vec![1, 4, 5]) || (op == 19) || ((op == 11) && (head(tail(ins)) == 4))) {
-            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)), single_ret_p)
         } else {
             None
         }
@@ -5218,7 +5219,7 @@ fn xa_be_x64_pp_ow_work(a: Val, work: Val, lt_m: Val, single_ret_p: Val) -> Val 
                 xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
             } else if ((op == 5) || (op == 6)) {
                 let tgt = nth(2, ins);
-                if (al_truthy(&(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m))) ||
+                if (al_truthy(&(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m, single_ret_p))) ||
                     al_truthy(&(xa_be_x64_pp_lbl_overwrites_p(a, tgt, lt_m)))) {
                     xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
                 } else if ((fuel > 12) && lt_m.contains_key(tgt)) {
@@ -5244,12 +5245,12 @@ pub fn xa_be_x64_pp_overwrites_soon_sr_p(a: Val, xs: Val, lt_m: Val, fuel: i64, 
 }
 
 /// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
-pub fn xa_be_x64_pp_dead_at_tgt_p(r: Val, lbl: Val, lt_m: Val) -> Val {
+pub fn xa_be_x64_pp_dead_at_tgt_p(r: Val, lbl: Val, lt_m: Val, single_ret_p: Val) -> Val {
     al_or(
-        xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m),
+        xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m, single_ret_p),
         || al_or(
             xa_be_x64_pp_lbl_overwrites_p(r, lbl, lt_m),
-            || xa_be_x64_pp_overwrites_soon_p(r, lt_m.get(lbl), lt_m, 36)
+            || xa_be_x64_pp_overwrites_soon_sr_p(r, lt_m.get(lbl), lt_m, 36, single_ret_p)
         )
     )
 }

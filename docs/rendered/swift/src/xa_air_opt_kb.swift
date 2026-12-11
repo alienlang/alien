@@ -372,6 +372,8 @@ func xaAirOptKbWord(_ op: Any?, _ avM: Any?, _ valtbl: Any?) -> Any? {
 func xaAirOptKbAndC(_ f: Any?, _ c: Any?) -> Any? {
     if f.0 == "k" {
         return xaAirOptKbK(xaAirOptKbAnd(nth(2, f), c))
+    } else if xaAirOptKbAnd(nth(2, f), c) == nth(2, f) {
+        return f
     } else {
         let lo = nth(3, f)
         let hi = xaAirOptKbHi(f)
@@ -385,7 +387,7 @@ func xaAirOptKbAndC(_ f: Any?, _ c: Any?) -> Any? {
                 } else if lo == nil {
                     return nil
                 } else {
-                    return lo - xaAirOptKbNot(c)
+                    return lo - xaAirOptKbAnd(nth(2, f), xaAirOptKbNot(c))
                 }
             }()),
             ({
@@ -705,7 +707,10 @@ func xaAirOptKbLoad(_ args: Any?, _ slenM: Any?) -> Any? {
 /// Abstract value of a `val` constant's word: a fixnum n is n << 3 and nil is 7.
 func xaAirOptKbHconst(_ args: Any?) -> Any? {
     let a0 = args.0
-    if (xaAirVOpTag(a0) == "imm-i" && numberp(xaAirVOpArg1(a0)) && !f64p(xaAirVOpArg1(a0))) {
+    if (xaAirVOpTag(a0) == "imm-i" &&
+        numberp(xaAirVOpArg1(a0)) &&
+        !f64p(xaAirVOpArg1(a0)) &&
+        xaAirLFixnumFits(xaAirVOpArg1(a0)) != nil) {
         return xaAirOptKbK(xaAirOptKbWrap(8 * xaAirVOpArg1(a0)))
     } else if xaAirVOpTag(a0) == "imm-nil" {
         return xaAirOptKbK(7)
@@ -738,6 +743,15 @@ func xaAirOptKbXfer(_ opstr: Any?, _ args: Any?, _ avM: Any?, _ foldM: Any?, _ s
         return xaAirOptKbExt(nil, args, valtbl)
     } else if opstr == "l.load" {
         return xaAirOptKbLoad(args, slenM)
+    } else if (opstr == "call.rt" && pairp(args)) {
+        let rtn = xaAirVCalleeName(args)
+        if rtn == "rt_b_i32_vec_ref" {
+            return xaAirOptKbMk(nil, 0, -8, -17179869184, 17179869176)
+        } else if rtn == "rt_b_u8_vec_ref" {
+            return xaAirOptKbMk(nil, 0, 2040, 0, 2040)
+        } else {
+            return nil
+        }
     } else if (opstr == "l.select" && pairp(args) && pairp(args.1) && pairp(args.1.1)) {
         let cv = (xaAirVOpTag(args.0) == "var" ? foldM[xaAirVOpArg1(args.0)] : nil)
         if cv == "true" {

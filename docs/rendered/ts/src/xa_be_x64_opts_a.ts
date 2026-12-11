@@ -10,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -41,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -6505,9 +6504,6 @@ export function xaBeX64PpFlagsDeadP(xs: unknown, fuel: bigint): unknown {
       (op === 31n) ||
       (op === 32n) ||
       (op === 33n) ||
-      (op === 34n) ||
-      (op === 35n) ||
-      (op === 36n) ||
       (op === 163n))) {
       return true;
     } else if (((op === 5n) ||
@@ -6690,7 +6686,7 @@ export function xaBeX64TrimFramedCs(ir: unknown): unknown {
  * True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
  * (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
  */
-export function xaBeX64PpDeadAtLblP(r: unknown, lbl: unknown, ltM: unknown): unknown {
+export function xaBeX64PpDeadAtLblP(r: unknown, lbl: unknown, ltM: unknown, singleRetP: unknown): unknown {
   const tail_2 = (ltM.get(lbl) ?? null);
   if (((tail_2 === null) ||
     (r === 3n) ||
@@ -6702,7 +6698,7 @@ export function xaBeX64PpDeadAtLblP(r: unknown, lbl: unknown, ltM: unknown): unk
     (r === 15n))) {
     return null;
   } else {
-    return xaBeX64PpConstRetP(r, tail_2, 12n);
+    return xaBeX64PpConstRetP(r, tail_2, 12n, singleRetP);
   }
 }
 
@@ -6713,14 +6709,18 @@ function xaBeX64PpNonArgP(r: unknown): unknown {
 }
 
 /** Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`. */
-export function xaBeX64PpConstRetP(r: unknown, xs: unknown, fuel: bigint): unknown {
+export function xaBeX64PpConstRetP(r: unknown, xs: unknown, fuel: bigint, singleRetP: unknown): unknown {
   if (((xs === null) || (fuel <= 0n))) {
     return null;
   } else {
     const ins = head(xs);
     const op = head(ins);
     if ((op === 21n)) {
-      return al_bool((!(r === 0n)));
+      if (al_truthy(singleRetP)) {
+        return al_bool((!(r === 0n)));
+      } else {
+        return (al_bool((r === 10n)) || al_bool((r === 11n)));
+      }
     } else if ((((op === 7n) || (op === 9n)) && al_truthy(xaBeX64NoreturnRtP(nth(1n, ins))))) {
       return xaBeX64PpNonArgP(r);
     } else if (((op === 4n) && (head(tail(ins)) === r))) {
@@ -6728,15 +6728,15 @@ export function xaBeX64PpConstRetP(r: unknown, xs: unknown, fuel: bigint): unkno
     } else if ((((op === 27n) || (op === 163n)) && (head(tail(ins)) === r) && (nth(2n, ins) === r))) {
       return true;
     } else if (((op === 4n) || (((op === 27n) || (op === 163n)) && (head(tail(ins)) === nth(2n, ins))))) {
-      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)), singleRetP);
     } else if (((op === 2n) && (nth(2n, ins) === 5n) && (!(head(tail(ins)) === r)))) {
-      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)), singleRetP);
     } else if (((op === 33n) && (!(head(tail(ins)) === r)))) {
-      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)), singleRetP);
     } else if (((op === 190n) && (!(nth(1n, ins) === r)) && (!(nth(2n, ins) === r)) && (!(nth(3n, ins) === r)))) {
-      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)), singleRetP);
     } else if ((al_equal(ins, [1n, 4n, 5n]) || (op === 19n) || ((op === 11n) && (head(tail(ins)) === 4n)))) {
-      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)), singleRetP);
     } else {
       return null;
     }
@@ -6890,7 +6890,8 @@ function xaBeX64PpOwWork(a: unknown, work: unknown, ltM: unknown, singleRetP: un
         return xaBeX64PpOwWork(a, cons(cons(tail(xs), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
       } else if (((op === 5n) || (op === 6n))) {
         const tgt = nth(2n, ins);
-        if ((al_truthy(xaBeX64PpDeadAtLblP(a, tgt, ltM)) || al_truthy(xaBeX64PpLblOverwritesP(a, tgt, ltM)))) {
+        if ((al_truthy(xaBeX64PpDeadAtLblP(a, tgt, ltM, singleRetP)) ||
+          al_truthy(xaBeX64PpLblOverwritesP(a, tgt, ltM)))) {
           return xaBeX64PpOwWork(a, cons(cons(tail(xs), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
         } else if (((fuel > 12n) && ltM.has(tgt))) {
           return xaBeX64PpOwWork(a, cons(
@@ -6918,12 +6919,12 @@ export function xaBeX64PpOverwritesSoonSrP(a: unknown, xs: unknown, ltM: unknown
 }
 
 /** True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read). */
-export function xaBeX64PpDeadAtTgtP(r: unknown, lbl: unknown, ltM: unknown): unknown {
+export function xaBeX64PpDeadAtTgtP(r: unknown, lbl: unknown, ltM: unknown, singleRetP: unknown): unknown {
   return al_or(
-    xaBeX64PpDeadAtLblP(r, lbl, ltM),
+    xaBeX64PpDeadAtLblP(r, lbl, ltM, singleRetP),
     () => al_or(
       xaBeX64PpLblOverwritesP(r, lbl, ltM),
-      () => xaBeX64PpOverwritesSoonP(r, (ltM.get(lbl) ?? null), ltM, 36n)
+      () => xaBeX64PpOverwritesSoonSrP(r, (ltM.get(lbl) ?? null), ltM, 36n, singleRetP)
     )
   );
 }

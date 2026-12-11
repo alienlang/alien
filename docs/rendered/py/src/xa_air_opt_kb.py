@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -40,8 +40,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -351,10 +351,12 @@ def xa_air_opt_kb_word(op, av_m, valtbl):
 def xa_air_opt_kb_and_c(f, c):
     if al_eq(head(f), sym("k")):
         return xa_air_opt_kb_k(xa_air_opt_kb_and(nth(2, f), c))
+    elif al_equal(xa_air_opt_kb_and(nth(2, f), c), nth(2, f)):
+        return f
     else:
         lo = nth(3, f)
         hi = xa_air_opt_kb_hi(f)
-        return xa_air_opt_kb_mk(head(f), nth(1, f), xa_air_opt_kb_and(nth(2, f), c), (0 if (c >= 0) else (None if (lo is None) else (lo - xa_air_opt_kb_not(c)))), (hi if (c < 0) else (hi if ((not (lo is None)) and (lo >= 0) and (not (hi is None)) and (hi < c)) else c)))
+        return xa_air_opt_kb_mk(head(f), nth(1, f), xa_air_opt_kb_and(nth(2, f), c), (0 if (c >= 0) else (None if (lo is None) else (lo - xa_air_opt_kb_and(nth(2, f), xa_air_opt_kb_not(c))))), (hi if (c < 0) else (hi if ((not (lo is None)) and (lo >= 0) and (not (hi is None)) and (hi < c)) else c)))
 
 # `a & b` of two non-constant words: masks intersect and a non-negative operand bounds the result by its bound.
 def xa_air_opt_kb_and_vv(a, b):
@@ -586,7 +588,8 @@ def xa_air_opt_kb_hconst(args):
     a0 = head(args)
     if (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and
         numberp(xa_air_v_op_arg1(a0)) and
-        (not f64p(xa_air_v_op_arg1(a0)))):
+        (not f64p(xa_air_v_op_arg1(a0))) and
+        al_truthy(xa_air_l_fixnum_fits(xa_air_v_op_arg1(a0)))):
         return xa_air_opt_kb_k(xa_air_opt_kb_wrap((8 * xa_air_v_op_arg1(a0))))
     elif al_eq(xa_air_v_op_tag(a0), sym("imm-nil")):
         return xa_air_opt_kb_k(7)
@@ -616,6 +619,14 @@ def xa_air_opt_kb_xfer(opstr, args, av_m, fold_m, slen_m, valtbl):
         return xa_air_opt_kb_ext(None, args, valtbl)
     elif al_equal(opstr, "l.load"):
         return xa_air_opt_kb_load(args, slen_m)
+    elif (al_equal(opstr, "call.rt") and pairp(args)):
+        rtn = xa_air_v_callee_name(args)
+        if al_equal(rtn, "rt_b_i32_vec_ref"):
+            return xa_air_opt_kb_mk(None, 0, -8, -17179869184, 17179869176)
+        elif al_equal(rtn, "rt_b_u8_vec_ref"):
+            return xa_air_opt_kb_mk(None, 0, 2040, 0, 2040)
+        else:
+            return None
     elif (al_equal(opstr, "l.select") and pairp(args) and pairp(tail(args)) and pairp(tail(tail(args)))):
         cv = (
             fold_m.get(xa_air_v_op_arg1(head(args)))
