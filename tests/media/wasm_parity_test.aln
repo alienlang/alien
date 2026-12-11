@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; tests/media/wasm_parity_test.aln -- Wave 5 Wasm32 codec & media promotion suite (Addendum Section 7).
-;;; Builds and runs all 16 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
+;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..12).
+;;; Builds and runs all 46 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
 ;;; under explicit --wasm-max-pages 4096 on pinned Node (v24.19.0) and Bun (1.3.11), comparing canonical
 ;;; UTF-8 SHA-256 transcripts against BOTH live native x86-64 -O2 AND pinned digest constants, plus 4
 ;;; automated negative transport/version self-tests.
@@ -478,11 +478,62 @@
                "((res/Ok enc) (cat (str (len enc)) \":\" (psha enc)))))))) r)")
           "875e1bb81be5390bad778b499c4ff5cf7f2eb75d4b465bca9341850742bfb985")))
 
-;; All 32 promoted Wasm32 parity probes (covering 40 promoted modules).
+;; Promoted Wave 12 probes (covering webp_anim_enc_geom, webp_anim_enc, media_meta_geom, media_meta, media_tile_geom, media_tile).
+(def- promoted-w12-probes () -> (list (list str))
+  (list
+    (list "w12_webp_anim_enc"
+          (cat "(import result :as res)\n(import image :as img)\n(import webp :as w)\n"
+               "(import webp_anim_enc_geom :as waeg)\n(import webp_anim_enc :as wae)\n")
+          (cat "(let* ((g (cat (if (waeg/anim-dims-ok? 4 4 16 16 64) \"1\" \"0\") \":\" "
+               "(if (waeg/anim-rect-ok? 4 4 0 0 4 4) \"1\" \"0\") \":\" "
+               "(str (waeg/anim-riff-chunk-size 13)))) "
+               "(im0 (match (img/image-make 4 4 4 8 (u8-vec-make 64 200)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(im1 (match (img/image-make 4 4 4 8 (u8-vec-make 64 100)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(fs (list (wae/make-animframespec im0 0 0 50 nil nil nil 75) "
+               "(wae/make-animframespec im1 0 0 60 nil nil nil 75))) "
+               "(r (match (wae/webp-encode-anim fs (wae/webp-anim-enc-default-opts 4 4)) "
+               "((res/Err e) e) "
+               "((res/Ok enc) (match (w/webp-decode-anim enc (w/webp-anim-default-limits)) "
+               "((res/Err e) e) "
+               "((res/Ok an) (cat (str (len enc)) \":\" (str (len (w/webpanimation-frames an))) \":\" (psha enc)))))))) "
+               "(cat g \"|\" r))")
+          "3d052cebb4a2d6d27acacb3a57b22505c56e6e356cea212ec85a2d966ef901e4")
+    (list "w12_media_meta"
+          (cat "(import result :as res)\n(import image :as img)\n(import png :as p)\n"
+               "(import media_meta_geom :as mmg)\n(import media_meta :as mm)\n")
+          (cat "(let* ((g (cat (if (mmg/meta-icc-seq-ok? 1 2) \"1\" \"0\") \":\" "
+               "(if (mmg/meta-jpeg-seg-len-ok? 100 14) \"1\" \"0\"))) "
+               "(im (match (img/image-make-cs 2 2 3 8 'rgb (u8-vec-make 12 80)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(r (match (p/png-encode im) ((res/Err e) e) "
+               "((res/Ok enc) (let ((m (mm/make-mediameta nil nil \"<xmp>w12</xmp>\"))) "
+               "(match (mm/media-inject-meta enc m 'verbatim (mm/meta-default-limits)) ((res/Err e) e) "
+               "((res/Ok inj) (match (mm/media-extract-meta inj (mm/meta-default-limits)) ((res/Err e) e) "
+               "((res/Ok ex) (let ((x (mm/mediameta-xmp ex))) (cat (str (len inj)) \":\" (if (null x) \"\" x)))))))))))) "
+               "(cat g \"|\" r))")
+          "e5c28e45b37826a8cfe937f11a51e15f8eb7924de311307a3ac8ed5cc3156b7a")
+    (list "w12_media_tile"
+          (cat "(import result :as res)\n(import image :as img)\n(import png :as p)\n"
+               "(import media_frame :as mf)\n(import media_tile_geom :as mtg)\n(import media_tile :as mt)\n")
+          (cat "(let* ((g (cat (if (mtg/roi-valid? 4 4 1 1 2 2) \"1\" \"0\") \":\" "
+               "(str (mtg/strip-height-for 10 8 4)) \":\" "
+               "(if (mtg/tile-png-work-mem-ok? 4 4 1 1048576) \"1\" \"0\"))) "
+               "(im (match (img/image-make 4 4 4 8 (u8-vec-make 64 155)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(r (match (p/png-encode im) ((res/Err e) e) "
+               "((res/Ok enc) (match (mt/media-probe enc (mt/tile-default-limits)) ((res/Err e) e) "
+               "((res/Ok pr) (match (mt/media-decode-region enc 1 1 2 2 (mt/tile-default-limits)) ((res/Err e) e) "
+               "((res/Ok fr) (let ((b (mf/frame-buffer fr 0))) "
+               "(cat (str (mt/mediaprobe-width pr)) \"x\" (str (mt/mediaprobe-height pr)) \":\" "
+               "(str (mf/frame-width fr)) \"x\" (str (mf/frame-height fr)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b))))))))))))) "
+               "(cat g \"|\" r))")
+          "7e616b35808892e5004f09015240d6eed2f1c6bcafc64008674452b80bbbf4a4")))
+
+;; All 35 promoted Wasm32 parity probes (covering 46 promoted modules).
 (def- promoted-probes () -> (list (list str)) !fs-ro
   (append (promoted-codec-probes)
           (append (promoted-jpeg-probes)
-                  (append (promoted-media-probes) (promoted-w11-probes)))))
+                  (append (promoted-media-probes)
+                          (append (promoted-w11-probes) (promoted-w12-probes))))))
 
 ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
 (def- wasi-probe-src ((tag str) (imps str) (expr str)) -> str
@@ -1453,7 +1504,7 @@
     (if (not (= (at b 0) 0))
       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0))
       (let* ((f-sz (+ (check-wasm-size-ratchet "decode" (sh/path-join dist "alien_media_decode.wasm") 895000 385000)
-                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1445000 626000))))
+                      (check-wasm-size-ratchet "full" (sh/path-join dist "alien_media_full.wasm") 1750000 750000))))
         (cond
           ((not (= f-sz 0)) (list f-sz 0))
           ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
@@ -1471,7 +1522,7 @@
                   (f (+ (run1 node-st "node") (run1 bun-st "bun")))
                   (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
              (if (= f 0)
-               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/22 exports, raw+bridge) on " eng-label)) (list 0 1))
+               (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/25 exports, raw+bridge) on " eng-label)) (list 0 1))
                (list f 0)))))))))
 
 ;; Entry point.
@@ -1508,7 +1559,7 @@
              (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (+ f-websdk (nth 0 f-neg-l))))))))))))))
         (if (= tot 0)
           (progn
-            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=40 cells=4 h4=1 websdk="
+            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=46 cells=4 h4=1 websdk="
                         (if (= websdk-rt 1) "rt" "build-only") " neg=4"))
             0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))

@@ -233,6 +233,43 @@ static void test_profile_decode_only(void) {
     uint8_t rgba[64] = {0};
     CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 4u, 4u, 4u, 4u, 4u, 4u, 0u, 1u,
                                 rgba, sizeof(rgba)) == AMM_ERR_PROFILE_DISABLED);
+
+    /* Wave 12 AMM_PROFILE=0 disabled stubs: step 1 validates out, step 2 returns PROFILE_DISABLED without mutating out. */
+    AmmProbe pr;
+    amm_probe_init(&pr);
+    pr.width = 777u;
+    CHECK(amm_probe(k_tiny_png, sizeof(k_tiny_png), NULL) == AMM_ERR_INVALID_ARG);
+    pr.struct_size = 0u;
+    CHECK(amm_probe(k_tiny_png, sizeof(k_tiny_png), &pr) == AMM_ERR_INVALID_ARG);
+    CHECK(pr.width == 777u);
+    pr.struct_size = (uint32_t)sizeof(AmmProbe);
+    CHECK(amm_probe(k_tiny_png, sizeof(k_tiny_png), &pr) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(pr.width == 777u);
+
+    AmmImage reg;
+    amm_image_init(&reg);
+    reg.width = 555u;
+    CHECK(amm_decode_region(k_tiny_png, sizeof(k_tiny_png), 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(reg.width == 555u);
+    uint8_t dummy_byte = 0u;
+    reg.data = &dummy_byte;
+    CHECK(amm_decode_region(k_tiny_png, sizeof(k_tiny_png), 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_INVALID_ARG);
+    CHECK(reg.data == &dummy_byte);
+    reg.data = NULL;
+
+    AmmMeta mt;
+    amm_meta_init(&mt);
+    mt.icc_len = 333u;
+    CHECK(amm_extract_meta(k_tiny_png, sizeof(k_tiny_png), &mt) == AMM_ERR_PROFILE_DISABLED);
+    CHECK(mt.icc_len == 333u);
+    mt.icc_data = &dummy_byte;
+    CHECK(amm_extract_meta(k_tiny_png, sizeof(k_tiny_png), &mt) == AMM_ERR_INVALID_ARG);
+    CHECK(mt.icc_data == &dummy_byte);
+    mt.icc_data = NULL;
+    mt.icc_len = 0u;
+    amm_meta_free(&mt);
+    amm_meta_free(&mt);
+    amm_meta_free(NULL);
 }
 #else
 static uint8_t *inject_jpeg_exif_ori(const uint8_t *jpg, size_t jpg_len, uint8_t ori, size_t *out_len) {
@@ -402,6 +439,157 @@ static void test_profile_full(void) {
     /* Overlap rejected */
     CHECK(amm_camera_nv21_grade(nv21, sizeof(nv21), 16u, 16u, 16u, 16u, 4u, 4u, 0u, 1u,
                                 nv21, 64u) == AMM_ERR_INVALID_ARG);
+
+    /* Wave 12: amm_probe across PNG (RGBA8 & indexed PLTE+tRNS), WebP-LL, WebP-VP8, WebP-Anim,
+     * JPEG (SOF0 EXIF ori=6, SOF2 progressive, 4-comp CMYK, 12-bit Err), GIF, BMP. */
+    {
+        uint8_t *png_buf = NULL;
+        size_t png_len = 0u;
+        CHECK(amm_encode(rgba, sizeof(rgba), w, h, AMM_PIX_RGBA8, AMM_FMT_PNG, 75u, NULL,
+                         &png_buf, &png_len) == AMM_OK);
+        AmmProbe pr;
+        amm_probe_init(&pr);
+        CHECK(amm_probe(png_buf, png_len, &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_PNG && pr.width == w && pr.height == h &&
+              pr.channels == 4u && pr.bit_depth == 8u && pr.interlaced == 0u &&
+              pr.progressive == 0u && pr.orientation == 1u);
+
+        /* Indexed PNG (ct=3) with PLTE + tRNS -> channels=4, bit_depth=8 */
+        static const uint8_t k_idx_png[] = {
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03,
+            0x08, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x03, 0x50, 0x4c, 0x54, 0x45,
+            0x11, 0x22, 0x33, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x74, 0x52, 0x4e, 0x53,
+            0x80, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x49, 0x44, 0x41, 0x54,
+            0x00, 0x00, 0x00, 0x00
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_idx_png, sizeof(k_idx_png), &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_PNG && pr.width == 2u && pr.height == 3u &&
+              pr.channels == 4u && pr.bit_depth == 8u);
+
+        /* Minimal SOF2 progressive JPEG (8-bit, 3 comp, 10x6) -> Ok, progressive=1 */
+        static const uint8_t k_sof2_jpg[] = {
+            0xff, 0xd8, 0xff, 0xc2, 0x00, 0x11, 0x08,
+            0x00, 0x06, 0x00, 0x0a, 0x03,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+            0xff, 0xd9
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_sof2_jpg, sizeof(k_sof2_jpg), &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_JPEG && pr.width == 10u && pr.height == 6u &&
+              pr.channels == 3u && pr.bit_depth == 8u && pr.progressive == 1u);
+
+        /* Minimal 4-comp CMYK SOF0 JPEG (8-bit, 4 comp, 12x8) -> Ok, channels=4 */
+        static const uint8_t k_cmyk_jpg[] = {
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x14, 0x08,
+            0x00, 0x08, 0x00, 0x0c, 0x04,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0x04, 0x11, 0x00,
+            0xff, 0xd9
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_cmyk_jpg, sizeof(k_cmyk_jpg), &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_JPEG && pr.width == 12u && pr.height == 8u &&
+              pr.channels == 4u && pr.bit_depth == 8u && pr.progressive == 0u);
+
+        /* 12-bit JPEG -> Err (rejected) */
+        static const uint8_t k_12bit_jpg[] = {
+            0xff, 0xd8, 0xff, 0xc1, 0x00, 0x11, 0x0c,
+            0x00, 0x06, 0x00, 0x0a, 0x03,
+            0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+            0xff, 0xd9
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_12bit_jpg, sizeof(k_12bit_jpg), &pr) != AMM_OK);
+        CHECK(pr.struct_size == (uint32_t)sizeof(AmmProbe) && pr.format == 0u);
+
+        /* Minimal GIF89a (4x3) -> AMM_FMT_GIF */
+        static const uint8_t k_gif[] = {
+            'G', 'I', 'F', '8', '9', 'a', 4, 0, 3, 0, 0, 0, 0, 0x3b
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_gif, sizeof(k_gif), &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_GIF && pr.width == 4u && pr.height == 3u && pr.channels == 4u);
+
+        /* Minimal 24-bit BMP (2x2) -> AMM_FMT_BMP */
+        static const uint8_t k_bmp[54] = {
+            'B', 'M', 54, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+            40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_bmp, sizeof(k_bmp), &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_BMP && pr.width == 2u && pr.height == 2u && pr.channels == 3u);
+
+        /* Minimal VP8X animated WebP (5x4) -> AMM_FMT_WEBP_ANIM */
+        static const uint8_t k_webp_anim[] = {
+            'R', 'I', 'F', 'F', 22, 0, 0, 0, 'W', 'E', 'B', 'P',
+            'V', 'P', '8', 'X', 10, 0, 0, 0, 0x02, 0, 0, 0,
+            4, 0, 0, 3, 0, 0
+        };
+        amm_probe_init(&pr);
+        CHECK(amm_probe(k_webp_anim, sizeof(k_webp_anim), &pr) == AMM_OK);
+        CHECK(pr.format == AMM_FMT_WEBP_ANIM && pr.width == 5u && pr.height == 4u && pr.channels == 4u);
+
+        /* Wave 12: amm_decode_region exact match + asymmetric max_width/max_height + max_output_bytes */
+        AmmImage reg;
+        amm_image_init(&reg);
+        CHECK(amm_decode_region(png_buf, png_len, 2u, 1u, 5u, 3u, NULL, &reg) == AMM_OK);
+        CHECK(reg.width == 5u && reg.height == 3u && reg.channels == 4u && reg.len == 60u &&
+              reg.orientation == 1u && reg.orientation_applied == 0u);
+        for (uint32_t ry = 0u; ry < 3u; ++ry) {
+            for (uint32_t rx = 0u; rx < 5u; ++rx) {
+                size_t soff = ((size_t)(ry + 1u) * w + (size_t)(rx + 2u)) * 4u;
+                size_t doff = ((size_t)ry * 5u + (size_t)rx) * 4u;
+                CHECK(memcmp(reg.data + doff, rgba + soff, 4u) == 0);
+            }
+        }
+        amm_image_free(&reg);
+
+        /* Asymmetric max_width/max_height: 8x4 rejected by max_width=7, max_height=10 */
+        AmmLimits lasym = amm_limits_default();
+        lasym.max_width = 7u;
+        lasym.max_height = 10u;
+        CHECK(amm_decode_region(png_buf, png_len, 0u, 0u, 2u, 2u, &lasym, &reg) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(reg.data == NULL && reg.struct_size == (uint32_t)sizeof(AmmImage));
+        lasym.max_width = 8u;
+        lasym.max_height = 4u;
+        CHECK(amm_decode_region(png_buf, png_len, 0u, 0u, 2u, 2u, &lasym, &reg) == AMM_OK);
+        amm_image_free(&reg);
+
+        /* max_output_bytes cap: 59 rejects 60-byte ROI, 60 accepts */
+        AmmLimits lmob = amm_limits_default();
+        lmob.max_output_bytes = 59u;
+        CHECK(amm_decode_region(png_buf, png_len, 2u, 1u, 5u, 3u, &lmob, &reg) == AMM_ERR_LIMIT_EXCEEDED);
+        lmob.max_output_bytes = 60u;
+        CHECK(amm_decode_region(png_buf, png_len, 2u, 1u, 5u, 3u, &lmob, &reg) == AMM_OK);
+        amm_image_free(&reg);
+        amm_buffer_free(png_buf);
+
+        /* Wave 12: amm_extract_meta + amm_meta_free idempotency on JPEG with EXIF ori=6 */
+        uint8_t *jpg_buf = NULL;
+        size_t jpg_len = 0u;
+        CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 85u, NULL,
+                         &jpg_buf, &jpg_len) == AMM_OK);
+        size_t o6_len = 0u;
+        uint8_t *o6 = inject_jpeg_exif_ori(jpg_buf, jpg_len, 6u, &o6_len);
+        amm_buffer_free(jpg_buf);
+
+        AmmMeta meta;
+        amm_meta_init(&meta);
+        CHECK(amm_extract_meta(o6, o6_len, &meta) == AMM_OK);
+        CHECK(meta.icc_data == NULL && meta.icc_len == 0u);
+        CHECK(meta.exif_data != NULL && meta.exif_len == 26u);
+        CHECK(meta.exif_data[0] == 'I' && meta.exif_data[1] == 'I' && meta.exif_data[2] == 42u);
+        CHECK(meta.xmp_data == NULL && meta.xmp_len == 0u);
+        amm_meta_free(&meta);
+        CHECK(meta.struct_size == (uint32_t)sizeof(AmmMeta) && meta.exif_data == NULL && meta.exif_len == 0u);
+        amm_meta_free(&meta); /* idempotent */
+        free(o6);
+    }
 }
 #endif
 
@@ -638,6 +826,38 @@ static void test_s5_trap_during_draining(void) {
     CHECK(a2.rc == AMM_ERR_TRAPPED || a2.rc == AMM_ERR_SHUTDOWN);
     CHECK(a3.rc == AMM_ERR_TRAPPED || a3.rc == AMM_ERR_SHUTDOWN);
     CHECK(amm_exif_orientation(k_tiny_png, sizeof(k_tiny_png), &ori) == AMM_ERR_TRAPPED);
+
+#if AMM_PROFILE >= 1
+    /* Wave 12 Section 6.1 exact 7-step precedence against trapped runtime! */
+    {
+        AmmProbe pr;
+        amm_probe_init(&pr);
+        pr.struct_size = 0u;
+        CHECK(amm_probe(k_tiny_png, sizeof(k_tiny_png), &pr) == AMM_ERR_INVALID_ARG);
+        pr.struct_size = (uint32_t)sizeof(AmmProbe);
+        /* len > AMM_MAX_SPAN_BYTES (256 MiB) -> INVALID_ARG before eff_max_input and before TRAPPED */
+        CHECK(amm_probe(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, &pr) == AMM_ERR_INVALID_ARG);
+        /* 64 MiB < len <= 256 MiB -> LIMIT_EXCEEDED before TRAPPED */
+        CHECK(amm_probe(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, &pr) == AMM_ERR_LIMIT_EXCEEDED);
+        /* Valid input hits trapped runtime -> TRAPPED */
+        CHECK(amm_probe(k_tiny_png, sizeof(k_tiny_png), &pr) == AMM_ERR_TRAPPED);
+
+        AmmImage reg;
+        amm_image_init(&reg);
+        AmmLimits bad_lim = amm_limits_default();
+        bad_lim.max_output_bytes = 0u;
+        CHECK(amm_decode_region(k_tiny_png, sizeof(k_tiny_png), 0u, 0u, 1u, 1u, &bad_lim, &reg) == AMM_ERR_INVALID_ARG);
+        CHECK(amm_decode_region(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_INVALID_ARG);
+        CHECK(amm_decode_region(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(amm_decode_region(k_tiny_png, sizeof(k_tiny_png), 0u, 0u, 1u, 1u, NULL, &reg) == AMM_ERR_TRAPPED);
+
+        AmmMeta mt;
+        amm_meta_init(&mt);
+        CHECK(amm_extract_meta(k_tiny_png, (size_t)256u * 1024u * 1024u + 1u, &mt) == AMM_ERR_INVALID_ARG);
+        CHECK(amm_extract_meta(k_tiny_png, (size_t)64u * 1024u * 1024u + 1u, &mt) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(amm_extract_meta(k_tiny_png, sizeof(k_tiny_png), &mt) == AMM_ERR_TRAPPED);
+    }
+#endif
 }
 
 static void test_s6_cancel_safety(void) {
@@ -725,11 +945,30 @@ int main(int argc, char **argv) {
     test_profile_decode_only();
 #else
     test_profile_full();
+    /* Extract metadata before shutdown and free it AFTER amm_shutdown() to prove post-shutdown safety. */
+    AmmMeta post_shut_meta;
+    amm_meta_init(&post_shut_meta);
+    {
+        uint8_t px[12] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+        uint8_t *jb = NULL;
+        size_t jl = 0u;
+        CHECK(amm_encode(px, sizeof(px), 2u, 2u, AMM_PIX_RGB8, AMM_FMT_JPEG, 85u, NULL, &jb, &jl) == AMM_OK);
+        size_t ol = 0u;
+        uint8_t *o6 = inject_jpeg_exif_ori(jb, jl, 6u, &ol);
+        amm_buffer_free(jb);
+        CHECK(amm_extract_meta(o6, ol, &post_shut_meta) == AMM_OK);
+        CHECK(post_shut_meta.exif_data != NULL && post_shut_meta.exif_len == 26u);
+        free(o6);
+    }
 #endif
 #ifdef AMM_TESTING
     test_s1_tls_and_clean_shutdown();
 #else
     CHECK(amm_shutdown() == AMM_OK);
+#endif
+#if AMM_PROFILE >= 1
+    amm_meta_free(&post_shut_meta);
+    CHECK(post_shut_meta.exif_data == NULL && post_shut_meta.struct_size == (uint32_t)sizeof(AmmMeta));
 #endif
     printf("AMM_SDK_C_TEST_OK (profile=%d)\n", AMM_PROFILE);
     return 0;

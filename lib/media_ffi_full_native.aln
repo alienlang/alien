@@ -17,9 +17,13 @@
 (import media_resize :as mres)
 (import media_filter :as mfilt)
 (import media_pipeline :as mp)
+(import media_tile :as mt)
+(import media_meta :as mm)
 
 ;; Single-pass C-owned output allocator; returns non-NULL buffer pointer or NULL on OOM.
 (extern-c host-alloc "amm_host_alloc" ((ctx c-ptr) (nbytes i64)) -> c-ptr)
+;; Three-slot C-owned metadata allocator (0=ICC, 1=EXIF, 2=XMP); returns non-NULL pointer or NULL on OOM.
+(extern-c host-alloc-meta "amm_host_alloc_meta" ((ctx c-ptr) (slot i64) (nbytes i64)) -> c-ptr)
 
 ;; Writes bounded NUL-terminated UTF-8 error message into err-ptr[0..err-cap) and returns rc.
 (def- set-err ((err-ptr int) (err-cap i64) (rc i64) (msg str)) -> i64 !ffi
@@ -59,9 +63,10 @@
 (def- classify-decode-err ((e str)) -> i64
   (cond
     ((or (has-sub? e "unsupported") (has-sub? e "unknown")) -2)
-    ((or (has-sub? e "invalid orient-mode") (has-sub? e "must be >= 1")) -1)
+    ((or (has-sub? e "invalid orient-mode") (has-sub? e "must be >= 1") (has-sub? e "ROI out of bounds")) -1)
     ((or (has-sub? e "limit") (has-sub? e "exceed") (has-sub? e "budget")
-         (has-sub? e "too many") (has-sub? e "too large") (has-sub? e "max-frames"))
+         (has-sub? e "too many") (has-sub? e "too large") (has-sub? e "max-frames")
+         (has-sub? e "dimensions out of bounds"))
      -3)
     (t -4)))
 
@@ -399,6 +404,151 @@
                                   out-ptr (to-fx out-cap) (to-fx dst-bytes)
                                   err-ptr ecap))))))))))
 
+;; Maps MediaProbe format symbol to frozen AMM_FMT_* code (1..7).
+(def- probe-fmt-code ((fmt sym)) -> i64
+  (cond
+    ((eq fmt 'png) 1)
+    ((eq fmt 'webp-ll) 2)
+    ((eq fmt 'webp-vp8) 3)
+    ((eq fmt 'jpeg) 4)
+    ((eq fmt 'gif) 5)
+    ((eq fmt 'bmp) 6)
+    ((eq fmt 'webp-anim) 7)
+    (t 0)))
+
+;; Writes 8x u32 LE words into a validated 32-byte buffer.
+(def- write-u32x8! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
+                    (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> i64 !ffi
+  (let* (((b0 !u8-vec) (u8-vec-make 32 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
+         ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
+         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5))
+         ((b7 !u8-vec) (u8-vec-set-u32 b6 24 w6))
+         ((b8 !u8-vec) (u8-vec-set-u32 b7 28 w7)))
+    (ffi-write-bytes ptr 32 b8)
+    0))
+
+;; Writes 4x u32 LE words into a validated 16-byte buffer.
+(def- write-u32x4! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64 !ffi
+  (let* (((b0 !u8-vec) (u8-vec-make 16 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3)))
+    (ffi-write-bytes ptr 16 b4)
+    0))
+
+;; Clamps i64 value v to at most hi.
+(def- min2 ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+;; Probes container headers writing 32-byte probe_ptr [fmt, w, h, ch, depth, inter, prog, ori]; returns +1 ok, <0 -AmmError, 0 trap.
+(def amm-native-probe ((in-ptr int) (in-len int) (probe-ptr int) (err-ptr int) (err-cap int)) -> i64 !ffi
+  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+    (cond
+      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? probe-ptr) (not (in-range? in-len 1 268435456)))
+       (set-err err-ptr ecap -1 "amm: invalid native probe argument"))
+      ((fx> (to-fx in-len) 67108864)
+       (set-err err-ptr ecap -3 "amm: input exceeds 64 MiB probe limit"))
+      (t
+       (let ((data (ffi-read-str in-ptr (to-fx in-len))))
+         (match (mt/media-probe data (mt/tile-default-limits))
+           ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+           ((res/Ok pr)
+            (write-u32x8! probe-ptr
+                          (probe-fmt-code (mt/mediaprobe-format pr))
+                          (mt/mediaprobe-width pr)
+                          (mt/mediaprobe-height pr)
+                          (mt/mediaprobe-channels pr)
+                          (mt/mediaprobe-bit-depth pr)
+                          (if (mt/mediaprobe-interlaced pr) 1 0)
+                          (if (mt/mediaprobe-progressive pr) 1 0)
+                          (mt/mediaprobe-orientation pr))
+            1)))))))
+
+;; Decodes a stored-orientation ROI allocating output via amm_host_alloc; returns +1 ok, <0 -AmmError, 0 trap.
+(def amm-native-decode-region ((in-ptr int) (in-len int) (rx int) (ry int) (rw int) (rh int)
+                               (limits-ptr int) (alloc-ctx int) (meta-ptr int)
+                               (err-ptr int) (err-cap int)) -> i64 !ffi
+  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+    (if (or (ffi-ptr-null? in-ptr) (ffi-ptr-null? limits-ptr)
+            (ffi-ptr-null? alloc-ctx) (ffi-ptr-null? meta-ptr)
+            (not (in-range? in-len 1 268435456))
+            (not (in-range? rx 0 32768)) (not (in-range? ry 0 32768))
+            (not (in-range? rw 1 32768)) (not (in-range? rh 1 32768)))
+      (set-err err-ptr ecap -1 "amm: invalid native decode_region argument")
+      (let ((lraw (ffi-read-str limits-ptr 56))
+            (in-n (to-fx in-len)))
+        (match (parse-wire-limits lraw)
+          ((res/Err e) (set-err err-ptr ecap -1 e))
+          ((res/Ok wl)
+           (let ((eff-in (min2 (wirelimits-minb wl) 67108864)))
+             (if (fx> in-n eff-in)
+               (set-err err-ptr ecap -3 "amm: input exceeds effective max_input_bytes")
+               (let* ((data (ffi-read-str in-ptr in-n))
+                      (tlim (mt/make-tilelimits
+                              eff-in
+                              (min2 (wirelimits-mw wl) 32768)
+                              (min2 (wirelimits-mh wl) 32768)
+                              (min2 (wirelimits-mpx wl) 67108864)
+                              (min2 (min2 (wirelimits-mb wl) (wirelimits-moutb wl)) 67108864)
+                              16777216 536870912 nil)))
+                 (match (mt/media-decode-region data (to-fx rx) (to-fx ry) (to-fx rw) (to-fx rh) tlim)
+                   ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+                   ((res/Ok fr)
+                    (let* ((buf (mf/frame-buffer fr 0))
+                           (blen (u8-vec-len buf))
+                           (out-ptr (host-alloc alloc-ctx blen)))
+                      (if (ffi-ptr-null? out-ptr)
+                        (set-err err-ptr ecap -5 "amm: host output allocation failed")
+                        (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
+                          (ffi-write-bytes out-ptr blen buf)
+                          (write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt 1 blen)
+                          1))))))))))))))
+
+;; Allocates and copies an optional metadata payload into slot (0=ICC, 1=EXIF, 2=XMP); returns len or -1 on OOM.
+(def- copy-meta-slot! ((alloc-ctx int) (slot i64) (opt (? str))) -> i64 !ffi
+  (if (or (null opt) (fx= (len opt) 0))
+    0
+    (let* ((n (len opt))
+           (p (host-alloc-meta alloc-ctx slot n)))
+      (if (ffi-ptr-null? p)
+        -1
+        (progn
+          (ffi-write-bytes p n opt)
+          n)))))
+
+;; Extracts raw ICC, EXIF, and XMP metadata via 3-slot amm_host_alloc_meta; returns +1 ok, <0 -AmmError, 0 trap.
+(def amm-native-extract-meta ((in-ptr int) (in-len int) (meta-alloc-ctx int)
+                              (lens-ptr int) (err-ptr int) (err-cap int)) -> i64 !ffi
+  (let ((ecap (if (in-range? err-cap 0 65536) (to-fx err-cap) 0)))
+    (cond
+      ((or (ffi-ptr-null? in-ptr) (ffi-ptr-null? meta-alloc-ctx) (ffi-ptr-null? lens-ptr)
+           (not (in-range? in-len 1 268435456)))
+       (set-err err-ptr ecap -1 "amm: invalid native extract_meta argument"))
+      ((fx> (to-fx in-len) 67108864)
+       (set-err err-ptr ecap -3 "amm: input exceeds 64 MiB extract_meta limit"))
+      (t
+       (let ((data (ffi-read-str in-ptr (to-fx in-len))))
+         (match (mm/media-extract-meta data (mm/meta-default-limits))
+           ((res/Err e) (set-err err-ptr ecap (classify-decode-err e) e))
+           ((res/Ok m)
+            (let ((n0 (copy-meta-slot! meta-alloc-ctx 0 (mm/mediameta-icc m))))
+              (if (fx< n0 0)
+                (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
+                (let ((n1 (copy-meta-slot! meta-alloc-ctx 1 (mm/mediameta-exif m))))
+                  (if (fx< n1 0)
+                    (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
+                    (let ((n2 (copy-meta-slot! meta-alloc-ctx 2 (mm/mediameta-xmp m))))
+                      (if (fx< n2 0)
+                        (set-err err-ptr ecap -5 "amm: host metadata allocation failed")
+                        (progn
+                          (write-u32x4! lens-ptr n0 n1 n2 (fx+ (fx+ n0 n1) n2))
+                          1))))))))))))))
+
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_native_exif_orient" amm-native-exif-orient
           ((in-ptr c-ptr) (in-len i64) (err-ptr c-ptr) (err-cap i64)) -> i64)
@@ -412,4 +562,13 @@
 (export-c "amm_native_camera_grade" amm-native-camera-grade
           ((nv21-ptr c-ptr) (nv21-len i64) (src-w i64) (src-h i64) (y-stride i64) (uv-stride i64)
            (dst-w i64) (dst-h i64) (preset-id i64) (frame-seed i64) (out-ptr c-ptr) (out-cap i64)
+           (err-ptr c-ptr) (err-cap i64)) -> i64)
+(export-c "amm_native_probe" amm-native-probe
+          ((in-ptr c-ptr) (in-len i64) (probe-ptr c-ptr) (err-ptr c-ptr) (err-cap i64)) -> i64)
+(export-c "amm_native_decode_region" amm-native-decode-region
+          ((in-ptr c-ptr) (in-len i64) (rx i64) (ry i64) (rw i64) (rh i64)
+           (limits-ptr c-ptr) (alloc-ctx c-ptr) (meta-ptr c-ptr)
+           (err-ptr c-ptr) (err-cap i64)) -> i64)
+(export-c "amm_native_extract_meta" amm-native-extract-meta
+          ((in-ptr c-ptr) (in-len i64) (meta-alloc-ctx c-ptr) (lens-ptr c-ptr)
            (err-ptr c-ptr) (err-cap i64)) -> i64)
