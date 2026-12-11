@@ -283,39 +283,13 @@
           (and (not (null mod-locals)) (has mod-locals v))
           (has imp-syms v)))))
 
-;; Check that all sub-patterns in a list avoid module-unsafe binder shadowing.
-(def xaf-pat-binders-mod-ok-items (items fctx)
-  (cond
-    ((null items) t)
-    ((xaf-pat-binders-mod-ok-p (xaf-item-node (car items)) fctx)
-     (xaf-pat-binders-mod-ok-items (cdr items) fctx))
-    (t nil)))
-
-;; Verify a `match` pattern binds no symbol that collides with module-local or imported names.
+;; Verify a `match` pattern binds no symbol (including Wave-T18 record puns and typed patterns)
+;; that collides with module-local or imported names.
 (def xaf-pat-binders-mod-ok-p (pat-nd fctx)
   (if (null fctx)
     t
-    (let ((k (at pat-nd 0)))
-      (cond
-        ((eq k 'atom)
-         (if (xaf-is-sym-node pat-nd)
-           (let ((low (at pat-nd 2)))
-             (if (or (equal low "_") (equal low "nil") (equal low "t")
-                     (and (fx> (len low) 0) (fx= (at low 0) 58)))
-               t
-               (not (xaf-binder-mod-unsafe-p low fctx))))
-           t))
-        ((eq k 'quote) t)
-        ((eq k 'vec) (xaf-pat-binders-mod-ok-items (at pat-nd 1) fctx))
-        ((eq k 'dot)
-         (and (xaf-pat-binders-mod-ok-items (at pat-nd 1) fctx)
-              (xaf-pat-binders-mod-ok-p (xaf-item-node (at pat-nd 2)) fctx)))
-        ((eq k 'list)
-         (let ((items (at pat-nd 1)))
-           (if (or (null items) (equal (xaf-sym-low (xaf-item-node (car items))) "quote"))
-             t
-             (xaf-pat-binders-mod-ok-items (cdr items) fctx))))
-        (t t)))))
+    (xaf-all-p (map-keys (xaf-bind-pat-vars pat-nd (map)))
+      (lambda (v) (or (equal v "t") (not (xaf-binder-mod-unsafe-p v fctx)))))))
 
 ;; Check that every argument item in a call is provably side-effect-free.
 (def xaf-expr-pure-items-p (items bound fctx)

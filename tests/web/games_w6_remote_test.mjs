@@ -18,7 +18,7 @@ async function runLiveRemoteScenario(html, fn, opts = {}) {
   assert.ok(m, 'game page must have a module script');
   const body = m[1].replace(/^\s*import\s[\s\S]*?from\s*['"][^'"]*['"];?[ \t]*$/mg, '');
   let now = 0, tid = 0;
-  const timers = new Map(), rafs = [], workers = [], els = {};
+  const timers = new Map(), rafs = [], workers = [], els = {}, hosts = [];
   const presetBtn = { dataset: { preset: opts.preset }, listeners: {}, addEventListener(t, f) { (this.listeners[t] ||= []).push(f); } };
   const el = (id) => (els[id] ||= {
     id, textContent: '', value: '', hidden: true, innerHTML: '', className: '', listeners: {},
@@ -55,9 +55,10 @@ async function runLiveRemoteScenario(html, fn, opts = {}) {
       this.lastFrame = null; this.historyEpoch = 0; this.audio = { muted: true };
       this.lifecycleState = 'running';
       this.contract = { slots: Array.from({ length: 16 }, () => ({ min: 0, max: 500, def: 100 })) };
+      this.ovrs = []; hosts.push(this);
     }
     async boot() { return { tick: 0, commitSeq: 0 }; }
-    async stepAndRender() { this.lastTick++; this.lastFrame = { commitSeq: this.lastTick }; return { tick: this.lastTick, commitSeq: this.lastTick }; }
+    async stepAndRender(_agin, _dt, ovr) { if (ovr) this.ovrs.push(ovr); this.lastTick++; this.lastFrame = { commitSeq: this.lastTick }; return { tick: this.lastTick, commitSeq: this.lastTick }; }
     render() {}
     destroy() {}
     setParam() {}
@@ -116,7 +117,7 @@ async function runLiveRemoteScenario(html, fn, opts = {}) {
   const click = async (id) => { for (const f of (el(id).listeners.click || [])) f(); await flush(); };
   const clickPreset = async () => { for (const f of (presetBtn.listeners.click || [])) f(); await flush(); };
   await flush();
-  await fn({ el, workers, advance, frame, click, flush, clickPreset });
+  await fn({ el, workers, hosts, advance, frame, click, flush, clickPreset });
 }
 
 // Latest compile request id posted to a fake worker (live_remote.html drops compile_res replies for stale ids).
@@ -503,10 +504,48 @@ async function main() {
     assert.ok(w.sent.filter((x) => x.type === 'run').length > runs + 1, 'saucer_breaker: Stop Loop must unwedge mutBusy');
   });
 
+  // 7b. Merged epoch / single-flight / Stop guards: two concurrent Apply clicks share ONE worker init, and a run_res
+  // reaches host.stepAndRender only for the current mutator epoch while the loop is active (a foreign epoch, a reboot
+  // or Stop drops the in-flight result).
+  await runLiveRemoteScenario(saucerHtml, async (h) => {
+    for (const f of h.el('btn-agmp-apply').listeners.click) { f(); f(); }
+    await h.flush();
+    assert.equal(h.workers.length, 1, 'saucer_breaker: concurrent Apply clicks must share one mutator worker init');
+  });
+  await runLiveRemoteScenario(saucerHtml, async (h) => {
+    const applied = () => h.hosts[h.hosts.length - 1].ovrs.length;
+    const runs = (w) => w.sent.filter((x) => x.type === 'run');
+    const nextRun = async (w, n) => { for (let i = 0; i < 16 && runs(w).length < n; i++) await h.frame(); return runs(w)[n - 1]; };
+    await h.click('btn-agmp-apply');
+    const w = h.workers[0];
+    w.reply({ type: 'compile_res', id: cid(w), ok: true, totalMs: 1.0, compileMs: 0.5, wasmBytesLen: 1200 });
+    await h.flush();
+    const r1 = await nextRun(w, 1);
+    assert.ok(r1 && Number.isInteger(r1.epoch), 'saucer_breaker: run must carry the mutator epoch');
+    w.reply({ type: 'run_res', id: r1.id, epoch: r1.epoch + 1, ok: true, agov: new Uint8Array(16).fill(1).buffer });
+    await h.flush(); await h.frame(); await h.frame();
+    assert.equal(applied(), 0, 'saucer_breaker: a run_res for another epoch must be dropped');
+    const r2 = await nextRun(w, 2);
+    w.reply({ type: 'run_res', id: r2.id, epoch: r2.epoch, ok: true, agov: new Uint8Array(16).fill(2).buffer });
+    await h.flush(); await h.frame();
+    assert.equal(applied(), 1, 'saucer_breaker: a current-epoch run_res must reach host.stepAndRender');
+    const r3 = await nextRun(w, 3);
+    await h.click('btn-reboot');
+    w.reply({ type: 'run_res', id: r3.id, epoch: r3.epoch, ok: true, agov: new Uint8Array(16).fill(3).buffer });
+    await h.flush(); for (let i = 0; i < 3; i++) await h.frame();
+    assert.equal(applied(), 0, 'saucer_breaker: a run_res from before a reboot must be dropped');
+    const r4 = await nextRun(w, 4);
+    assert.ok(r4 && r4.epoch === r3.epoch + 1, 'saucer_breaker: a reboot must start a new mutator epoch');
+    await h.click('btn-agmp-stop');
+    w.reply({ type: 'run_res', id: r4.id, epoch: r4.epoch, ok: true, agov: new Uint8Array(16).fill(4).buffer });
+    await h.flush(); for (let i = 0; i < 3; i++) await h.frame();
+    assert.equal(applied(), 0, 'saucer_breaker: Stop must drop an in-flight run_res');
+  });
+
   console.log('[PASS] games_w6_remote: Ed25519 AGMP1 signed stream + replay/tamper/session/game-id rejection + live Saucer Breaker apply + CSP/worker audit + live_remote handshake/watchdog checks');
 }
 
-main().catch((err) => {
+main().then(() => process.exit(0)).catch((err) => {
   console.error('[FAIL] games_w6_remote:', err);
   process.exit(1);
 });
