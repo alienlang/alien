@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2664,8 +2664,32 @@ def xa_be_x64_dcl_sib_load_p(ins, r):
         else None
     )
 
+# True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+# either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+# local
+def xa_be_x64_dcl_err_tgt_ok_p(tgt):
+    return al_or(
+        xa_be_x64_peep_local_lbl_p(tgt),
+        lambda: (
+            (
+                (
+                    (
+                        al_bool((not al_equal(tgt, "rt_tail_guard"))) and
+                        al_bool((not al_equal(tgt, "rt_tail_guard_chk")))
+                    )
+                    if al_truthy(string_eq_at(tgt, 0, "rt_"))
+                    else None
+                )
+                if (al_len(tgt) >= 4)
+                else None
+            )
+            if stringp(tgt)
+            else None
+        )
+    )
+
 # Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-# invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+# invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 # local
 def xa_be_x64_dcl_scan(xs, cold_first, seen_m, bad_m, cjmp_m, cand_m):
     if (xs is None):
@@ -2690,7 +2714,8 @@ def xa_be_x64_dcl_scan(xs, cold_first, seen_m, bad_m, cjmp_m, cand_m):
                 (tgt in seen_m) and
                 al_truthy(xa_be_x64_invertible_cc_p(nth(1, ins))) and
                 pairp(r1) and
-                al_num_eq(head(head(r1)), 7)):
+                al_num_eq(head(head(r1)), 7) and
+                al_truthy(xa_be_x64_dcl_err_tgt_ok_p(head(tail(head(r1)))))):
                 return xa_be_x64_dcl_scan(tail(r1), cold_first, seen_m, map_put(bad_m, head(tail(head(r1))), True), map_put(cjmp_m, tgt, al_wrap(((cjmp_m.get(tgt) if (tgt in cjmp_m) else 0) + 1))), cand_m)
             else:
                 return xa_be_x64_dcl_scan(r1, cold_first, seen_m, map_put(bad_m, tgt, True), cjmp_m, cand_m)
@@ -2709,6 +2734,7 @@ def xa_be_x64_dcl_scan(xs, cold_first, seen_m, bad_m, cjmp_m, cand_m):
                 (not al_num_eq(s, 4)) and
                 (not al_num_eq(s, 5)) and
                 al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) and
+                (not al_equal(head(r1), cold_first)) and
                 (not al_equal(lbl, cold_first)) and
                 al_truthy(xa_be_x64_dcl_sib_load_p(ld, r))):
                 return xa_be_x64_dcl_scan(r1, cold_first, seen_m, (map_put(bad_m, lbl, True) if (lbl in cand_m) else bad_m), cjmp_m, map_put(cand_m, lbl, ld))
@@ -2731,7 +2757,7 @@ def xa_be_x64_dcl_keep(ks, bad_m, cjmp_m, cand_m, keep_m):
             return xa_be_x64_dcl_keep(tail(ks), bad_m, cjmp_m, cand_m, keep_m)
 
 # Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-# `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+# `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 # local
 def xa_be_x64_dcl_rw(xs, keep_m, acc):
     if (xs is None):
@@ -2756,6 +2782,10 @@ def xa_be_x64_dcl_rw(xs, keep_m, acc):
             ent = keep_m.get(nth(2, ins))
             inv = [5, xa_be_x64_invert_cc(nth(1, ins)), head(tail(head(r1)))]
             return xa_be_x64_dcl_rw(tail(r1), keep_m, cons([7, tail(ent)], cons(head(ent), cons(inv, acc))))
+        elif al_num_eq(op, 6):
+            return xa_be_x64_dcl_rw(r1, keep_m, cons([5, nth(1, ins), nth(2, ins)], acc))
+        elif al_num_eq(op, 8):
+            return xa_be_x64_dcl_rw(r1, keep_m, cons([7, head(tail(ins))], acc))
         else:
             return xa_be_x64_dcl_rw(r1, keep_m, cons(ins, acc))
 

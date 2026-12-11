@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -5211,8 +5211,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
+/// True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+/// either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+// local
+[[nodiscard]] AlVal xa_be_x64_dcl_err_tgt_ok_p(auto tgt) {
+  return al_or(
+    xa_be_x64_peep_local_lbl_p(tgt),
+    [&]() -> AlVal {
+      return (al_is_str(tgt) &&
+        (al_len(tgt) >= int64_t{4}) &&
+        al_string_eq_at(tgt, int64_t{0}, "rt_") &&
+        (!(al_equal(tgt, "rt_tail_guard"))) &&
+        (!(al_equal(tgt, "rt_tail_guard_chk"))));
+    }
+  );
+}
+
 /// Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 // local
 [[nodiscard]] AlVal xa_be_x64_dcl_scan(auto xs, auto cold_first, auto seen_m, auto bad_m, auto cjmp_m, auto cand_m) {
   if (al_is_null(xs)) {
@@ -5252,7 +5268,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_has(seen_m, tgt) &&
         al_truthy(xa_be_x64_invertible_cc_p(al_nth(int64_t{1}, ins))) &&
         al_is_pair(r1) &&
-        (al_head(al_head(r1)) == int64_t{7})) {
+        (al_head(al_head(r1)) == int64_t{7}) &&
+        al_truthy(xa_be_x64_dcl_err_tgt_ok_p(al_head(al_tail(al_head(r1)))))) {
         return xa_be_x64_dcl_scan(
           al_tail(r1),
           cold_first,
@@ -5296,6 +5313,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (!(s == int64_t{4})) &&
         (!(s == int64_t{5})) &&
         al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) &&
+        (!(al_equal(al_head(r1), cold_first))) &&
         (!(al_equal(lbl, cold_first))) &&
         al_truthy(xa_be_x64_dcl_sib_load_p(ld, r))) {
         return xa_be_x64_dcl_scan(
@@ -5338,7 +5356,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-/// `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+/// `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 // local
 [[nodiscard]] AlVal xa_be_x64_dcl_rw(auto xs, auto keep_m, auto acc) {
   if (al_is_null(xs)) {
@@ -5379,6 +5397,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         keep_m,
         al_cons(al_list(int64_t{7}, al_tail(ent)), al_cons(al_head(ent), al_cons(inv, acc)))
       );
+    } else if (op == int64_t{6}) {
+      return xa_be_x64_dcl_rw(
+        r1,
+        keep_m,
+        al_cons(al_list(int64_t{5}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins)), acc)
+      );
+    } else if (op == int64_t{8}) {
+      return xa_be_x64_dcl_rw(r1, keep_m, al_cons(al_list(int64_t{7}, al_head(al_tail(ins))), acc));
     } else {
       return xa_be_x64_dcl_rw(r1, keep_m, al_cons(ins, acc));
     }
