@@ -89,32 +89,30 @@
     (if (fx>= w n) src
       (merge-width keys (merge-pass keys src (i64-vec-make n 0) 0 n w) n (fx* 2 w))))
 
-  ;; Appends each key's IEEE-754 bytes with -0.0 folded into +0.0 (the comparisons treat them as equal). It
-  ;; stops at the first NaN, which the caller detects from the shorter builder and sorts by comparisons.
-  (def- key-bytes ((keys f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n) sb
-      (let ((x (f64-vec-ref keys i)))
-        (if (f64= x x) (key-bytes keys (fx+ i 1) n (strbuf-push-f64! sb (f64+ x 0.0))) sb))))
-
   ;; Increments histogram lane k of the radix workspace w (a variable) in place.
   (defmacro radix-bump (w k)
     `(let ((rb-k ,k)) (i64-vec-set ,w rb-k (fx+ (i64-vec-ref ,w rb-k) 1))))
 
-  ;; Loads the order-preserving unsigned image of every key (sign bit set for non-negative keys, all bits flipped
-  ;; for negative ones): its high half to lane hb + i and the packed word (lo32 << 23) | i to lane p + i (rows are
-  ;; below 2^23), while counting the six digits (11, 11 and 10 bits of lo32, then of hi32) into the six 2048-lane
-  ;; histograms from lane c.
+  ;; Single-latch radix-load directly from bytes-from-tvec (zero strbuf copy, single back-edge keeps #505/#pwf intact):
+  ;; folds -0.0 to +0.0, flags NaN in w[c + 12288] = 1 for merge-sort fallback, and counts all 6 radix histograms.
   (def- radix-load ((s str) (i i64) (n i64) (hb i64) (p i64) (c i64) (w !i64-vec)) -> !i64-vec
     (if (fx>= i n) w
-      (let* ((lo (bytes-u32-at s (fx* 8 i))) (hi (bytes-u32-at s (fx+ (fx* 8 i) 4))) (neg (fx>= hi 2147483648))
-             (h (if neg (fxxor hi 4294967295) (fx+ hi 2147483648))) (l (if neg (fxxor lo 4294967295) lo))
-             ((a !i64-vec) (i64-vec-set (i64-vec-set w (fx+ hb i) h) (fx+ p i) (fxor (fxshl l 23) i)))
-             ((w1 !i64-vec) (radix-bump a (fx+ c (fxand l 2047))))
-             ((w2 !i64-vec) (radix-bump w1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))))
-             ((w3 !i64-vec) (radix-bump w2 (fx+ c (fx+ 4096 (fxshr l 22)))))
-             ((w4 !i64-vec) (radix-bump w3 (fx+ c (fx+ 6144 (fxand h 2047)))))
-             ((w5 !i64-vec) (radix-bump w4 (fx+ c (fx+ 8192 (fxand (fxshr h 11) 2047))))))
-        (radix-load s (fx+ i 1) n hb p c (radix-bump w5 (fx+ c (fx+ 10240 (fxshr h 22))))))))
+      (let* ((off (fxshl i 3)) (lo (bytes-u32-at s off)) (hi0 (bytes-u32-at s (fx+ off 4)))
+             (pos-fin (fx< hi0 2146435072)))
+        (if (and (not pos-fin) (fx= (fxand hi0 2146435072) 2146435072)
+                 (or (not (fx= (fxand hi0 1048575) 0)) (not (fx= lo 0))))
+          (i64-vec-set w (fx+ c 12288) 1)
+          (let* ((hi (if (and (not pos-fin) (fx= hi0 2147483648) (fx= lo 0)) 0 hi0))
+                 (neg (and (not pos-fin) (fx>= hi 2147483648)))
+                 (h (if neg (fxxor hi 4294967295) (fx+ hi 2147483648)))
+                 (l (if neg (fxxor lo 4294967295) lo))
+                 ((a !i64-vec) (i64-vec-set (i64-vec-set w (fx+ hb i) h) (fx+ p i) (fxor (fxshl l 23) i)))
+                 ((w1 !i64-vec) (radix-bump a (fx+ c (fxand l 2047))))
+                 ((w2 !i64-vec) (radix-bump w1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))))
+                 ((w3 !i64-vec) (radix-bump w2 (fx+ c (fx+ 4096 (fxshr l 22)))))
+                 ((w4 !i64-vec) (radix-bump w3 (fx+ c (fx+ 6144 (fxand h 2047)))))
+                 ((w5 !i64-vec) (radix-bump w4 (fx+ c (fx+ 8192 (fxand (fxshr h 11) 2047))))))
+            (radix-load s (fx+ i 1) n hb p c (radix-bump w5 (fx+ c (fx+ 10240 (fxshr h 22))))))))))
 
   ;; Turns one histogram into exclusive bucket offsets in place.
   (def- radix-scan ((w !i64-vec) (k i64) (end i64) (acc i64)) -> !i64-vec
@@ -151,24 +149,22 @@
     (if (fx>= i n) out
       (radix-indices w so (fx+ i 1) n (i64-vec-set out i (fxand (i64-vec-ref w (fx+ so i)) 8388607)))))
 
-  ;; Stable LSD radix argsort of 2 <= n < 2^23 NaN-free keys given as IEEE-754 bytes: the same permutation as the
-  ;; stable comparison merge sort, since both order by key and then by index. The 3 n + 12288 lane workspace
-  ;; holds two word regions, the high key halves and the histograms.
-  (def- radix-order ((s str) (n i64)) -> i64-vec
+  ;; Stable LSD radix argsort of 2 <= n < 2^23 keys given as IEEE-754 bytes; falls back to merge sort if NaN seen.
+  (def- radix-order ((keys f64-vec) (s str) (n i64)) -> i64-vec
     (let* ((hb (fx* 2 n)) (c (fx* 3 n))
-           (r (radix-passes (radix-load s 0 n hb 0 c (i64-vec-make (fx+ c 12288) 0)) 0 n hb c 0 n)))
-      (radix-indices (cdr r) (car r) 0 n (i64-vec-make n 0))))
+           ((w0 !i64-vec) (radix-load s 0 n hb 0 c (i64-vec-make (fx+ c 12289) 0))))
+      (if (not (fx= (i64-vec-ref w0 (fx+ c 12288)) 0))
+        (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1)
+        (let ((r (radix-passes w0 0 n hb c 0 n)))
+          (radix-indices (cdr r) (car r) 0 n (i64-vec-make n 0))))))
 
-  ;; Sorts indices of already validated keys in O(n log n) time and O(n) live space: a radix sort on the key
-  ;; bits for 64 or more NaN-free keys when 6 n + 12288 lanes fit the per-vector cap (its workspace takes
-  ;; 3 n + 12288, so never past the 33,554,432-lane vector limit), otherwise the stable merge sort it reproduces.
+  ;; Sorts indices of already validated keys in O(n log n) time and O(n) live space: a radix sort on bytes-from-tvec
+  ;; bits for 64 or more NaN-free keys when 6 n + 12288 lanes fit the per-vector cap, otherwise stable merge sort.
   (def time-order ((keys f64-vec) (cap i64)) -> i64-vec
     (let ((n (f64-vec-len keys)))
       (if (or (fx< n 64) (fx> n 5590357) (fx> (fx+ (fx* 6 n) 12288) cap))
         (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1)
-        (let ((sb (key-bytes keys 0 n (strbuf-new (fx* 8 n)))))
-          (if (fx= (strbuf-len sb) (fx* 8 n)) (radix-order (strbuf-to-str sb) n)
-            (merge-width keys (indices (i64-vec-make n 0) 0 n) n 1))))))
+        (radix-order keys (bytes-from-tvec keys 0 n) n))))
 
   ;; Reads one permutation entry only after checking its packed word and time bounds.
   (def- key-at? ((times f64-vec) (order i64-vec) (i i64) (key f64)) -> bool
