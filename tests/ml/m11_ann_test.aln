@@ -668,6 +668,42 @@
                (list 10 20 30) (list (i64-vec-ref (cdr res) 0) (i64-vec-ref (cdr res) 1) (i64-vec-ref (cdr res) 2)))
     (assert-ok "free tie" (art/ann-rt-free sess idx))))
 
+;; Verifies pure ml.ann hardening: duplicate-ID IVF-PQ rerank parity, overflow-free MINSTD/bitmap, and bounds validation.
+(def test-pure-hardening! () (!io !try)
+  (print "[Gate 9] Pure ml.ann hardening: duplicate-ID rerank, MINSTD/bitmap overflow, bounds/divisibility...")
+  ;; Duplicate external IDs during IVF-PQ rerank must score each candidate's exact stored row, matching daemon.
+  (let* ((x (f32-vec-from-list '(100.0 100.0 0.0 0.0)))
+         (ids (i64-vec-from-list '(10 10)))
+         (cent (f32-vec-from-list '(0.0 0.0)))
+         (cb (f32-vec-make 512 0.0))
+         (q (f32-vec-from-list '(0.0 0.0)))
+         (res (ann/ann-ivfpq-topk x 2 2 ids cent 1 cb 2 q 1 2 1 2 'l2 nil)))
+    (assert-true "dup-id rerank best dist is 0.0" (f64= (f64-vec-ref (car res) 0) 0.0))
+    (assert-true "dup-id rerank second dist is 20000.0" (f64= (f64-vec-ref (car res) 1) 20000.0))
+    (assert-eq "dup-id rerank ids preserved" (list 10 10) (list (i64-vec-ref (cdr res) 0) (i64-vec-ref (cdr res) 1))))
+  ;; MINSTD next must not overflow 61-bit fixnum for large s.
+  (let ((s-big 1152921504606846975))
+    (assert-eq "minstd large s matches reduced s"
+               (ann/ann-minstd-next (fxmod s-big 2147483647))
+               (ann/ann-minstd-next s-big)))
+  ;; Invalid dimensions, negative counts, divisibility mismatches, and truncated vectors must fail cleanly.
+  (let ((v4 (f32-vec-from-list '(1.0 2.0 3.0 4.0)))
+        (c2 (f32-vec-from-list '(0.0 0.0)))
+        (cb (f32-vec-make 512 0.0)))
+    (assert-true "assign rejects k=0" (eq (at (xa-try (lambda () (ann/ann-assign v4 2 2 (f32-vec-from-list '()) 0 'l2))) 0) 'err))
+    (assert-true "kmeans rejects negative seed" (eq (at (xa-try (lambda () (ann/ann-kmeans v4 2 2 1 1 -1 'l2))) 0) 'err))
+    (assert-true "kmeans rejects d=0" (eq (at (xa-try (lambda () (ann/ann-kmeans v4 2 0 1 1 1 'l2))) 0) 'err))
+    (assert-true "kmeans rejects negative iters" (eq (at (xa-try (lambda () (ann/ann-kmeans v4 2 2 1 -1 1 'l2))) 0) 'err))
+    (assert-true "kmeans rejects truncated x" (eq (at (xa-try (lambda () (ann/ann-kmeans v4 3 2 1 1 1 'l2))) 0) 'err))
+    (assert-true "exact-topk rejects nq<0 k<0" (eq (at (xa-try (lambda () (ann/ann-exact-topk v4 2 2 nil c2 -2 -3 'l2 nil))) 0) 'err))
+    (assert-true "ivf-topk rejects nlist=0" (eq (at (xa-try (lambda () (ann/ann-ivf-topk v4 2 2 nil (f32-vec-from-list '()) 0 c2 1 1 1 'l2 nil))) 0) 'err))
+    (assert-true "pq-train rejects pm=0" (eq (at (xa-try (lambda () (ann/ann-pq-train v4 256 2 c2 1 0 1 1 'l2))) 0) 'err))
+    (assert-true "pq-encode rejects d%pm!=0" (eq (at (xa-try (lambda () (ann/ann-pq-encode v4 1 3 (f32-vec-from-list '(0.0 0.0 0.0)) 1 cb 2 'l2))) 0) 'err))
+    (assert-true "pq-encode rejects short cb" (eq (at (xa-try (lambda () (ann/ann-pq-encode v4 1 2 c2 1 (f32-vec-make 16 0.0) 2 'l2))) 0) 'err))
+    (assert-true "ivfpq-topk rejects negative rerank" (eq (at (xa-try (lambda () (ann/ann-ivfpq-topk v4 2 2 nil c2 1 cb 2 c2 1 1 1 -1 'l2 nil))) 0) 'err))
+    (assert-true "bitmap rejects near-max nbits cleanly" (eq (at (xa-try (lambda () (ann/ann-bitmap-from-ids '(0) 1152921504606846970))) 0) 'err)))
+  (print "  [OK] pure ml.ann hardening regressions hold"))
+
 ;; ---------------------------------------------------------------------------
 ;; Main
 ;; ---------------------------------------------------------------------------
@@ -703,6 +739,7 @@
                                    (test-persistence! sess tmpdir)
                                    (test-errors! sess)
                                    (test-review-r1! sess rt-bin tmpdir)
+                                   (test-pure-hardening!)
                                    t)))
                         (_st (rt/rt-stop sess)))
                    (if (eq (at inner 0) 'ok) t (error (str (at inner 1))))))))
