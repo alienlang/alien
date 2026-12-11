@@ -1370,28 +1370,36 @@
              (need-dense (fx= ro 0)))
         (if (or need-dense (fx< ov0 ov1))
           (let* ((op (must (eft/ckpt-load-open! sess (cat dir "/" pfx "_r" (str ro) ".acpt")) "open shard"))
-                 (lid (nth 0 op)))
-            (if (fx< ov0 ov1)
-              (let ((cnt (fx- ov1 ov0))
-                    (doff (fx- ov0 dst-r0))
-                    (soff (fx- ov0 src-r0)))
-                (must (eft/ckpt-load-slice! sess lid "tbe_tables" (etbeengine-tables-h e)
-                                            (fx* doff d) (fx* soff d) (fx* cnt d)) "load tab slice")
-                (must (eft/ckpt-load-slice! sess lid "tbe_row_acc" (etbeengine-row-acc-h e)
-                                            doff soff cnt) "load acc slice"))
-              0)
-            (if need-dense (dcp-load-dense-go! sess lid (etbe-engine-dense-state-handles e) 0) 0)
-            (must (eft/ckpt-load-close! sess lid) "close shard"))
+                 (lid (nth 0 op))
+                 (vr (eft/ckpt-load-verify! sess lid))
+                 (lr (if (eq (car vr) 'err)
+                       vr
+                       (let ((r1 (if (fx< ov0 ov1)
+                                   (let* ((cnt (fx- ov1 ov0))
+                                          (doff (fx- ov0 dst-r0))
+                                          (soff (fx- ov0 src-r0))
+                                          (ra (eft/ckpt-load-slice! sess lid "tbe_tables" (etbeengine-tables-h e)
+                                                                    (fx* doff d) (fx* soff d) (fx* cnt d))))
+                                     (if (eq (car ra) 'err)
+                                       ra
+                                       (eft/ckpt-load-slice! sess lid "tbe_row_acc" (etbeengine-row-acc-h e)
+                                                             doff soff cnt)))
+                                   (cons 'ok 0))))
+                         (if (or (eq (car r1) 'err) (not need-dense))
+                           r1
+                           (dcp-load-dense-go! sess lid (etbe-engine-dense-state-handles e) 0)))))
+                 (cr (eft/ckpt-load-close! sess lid)))
+            (must lr "load verified shard")
+            (must cr "close shard"))
           0)
         (dcp-load-shards-go! sess e dir pfx (fx+ ro 1) w-old dst-r0 dst-r1 d t-glob r-per-t))))
 
-  ;; Loads all replicated dense tensors from shard 0.
-  (def- dcp-load-dense-go! ((sess rt/RtSession) (lid i64) (hs (list i64)) (i i64)) -> any (!io !net !try)
+  ;; Loads all replicated dense tensors from shard 0, returning (ok . 0) or first (err . msg).
+  (def- dcp-load-dense-go! ((sess rt/RtSession) (lid i64) (hs (list i64)) (i i64)) -> (pair sym any) (!io !net !try)
     (if (null hs)
-      0
-      (progn
-        (must (eft/ckpt-load-slice! sess lid (cat "d_" (str i)) (car hs) 0 0 0) "load dense")
-        (dcp-load-dense-go! sess lid (cdr hs) (fx+ i 1)))))
+      (cons 'ok 0)
+      (let ((r (eft/ckpt-load-slice! sess lid (cat "d_" (str i)) (car hs) 0 0 0)))
+        (if (eq (car r) 'err) r (dcp-load-dense-go! sess lid (cdr hs) (fx+ i 1))))))
 
   ;; Broadcasts live replicated dense weights & AdamW state from root rank via batched NCCL (zero disk I/O).
   (def etbe-engine-hot-sync-dense! ((e EtbeEngine) (root i64)) -> (pair sym any) (!io !net !try)

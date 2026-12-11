@@ -176,9 +176,10 @@ static void fuzz_hostile_posix_editions(uint64_t *rng) {
     if (slot != NULL) {
         char enc[ADM_MAX_ENC_NAME_BYTES + 1];
         FUZZ_CHECK(adm_encode_name("fuzz_ed", enc, sizeof(enc)) == ADM_OK, "encode fuzz_ed");
-        char ndir[640], edir[768], fpath[896];
-        snprintf(ndir, sizeof(ndir), "%s/%s", root, enc);
-        snprintf(edir, sizeof(edir), "%s/ed-0123456789abcdef", ndir);
+        char ndir[1024], edir[1280], fpath[1536];
+        int n1 = snprintf(ndir, sizeof(ndir), "%s/%s", root, enc);
+        int n2 = snprintf(edir, sizeof(edir), "%s/ed-0123456789abcdef", ndir);
+        FUZZ_CHECK(n1 > 0 && (size_t)n1 < sizeof(ndir) && n2 > 0 && (size_t)n2 < sizeof(edir), "path fits");
         (void)mkdir(ndir, 0700);
         (void)mkdir(edir, 0700);
 
@@ -296,7 +297,7 @@ int main(void) {
         }
         if ((it % 5) == 0 && len >= 4u) {
             static const char *const kMagics[5] = { "ADMK", "ADMT", "ADMD", "ADMF", "ADMN" };
-            memcpy(buf, kMagics[it % 5], 4u);
+            memcpy(buf, kMagics[(it / 5) % 5], 4u);
         }
         fuzz_one_input(buf, len);
     }

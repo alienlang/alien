@@ -1997,7 +1997,9 @@ func xcbPureTailP(_ c: XaiCfgMap, _ i: Int64, _ n: Int64) -> Bool {
         return xcbPureTailP(c, i + 1, n + 1)
     } else if (op == 2 && (nth(2, ins) == 5 || nth(2, ins) == 4)) {
         return xcbPureTailP(c, i + 1, n + 1)
-    } else if ((op == 7 || op == 8) && numberp(nth(1, ins)) && (c["lmap"].index(forKey: nth(1, ins)) != nil)) {
+    } else if ((op == 7 || op == 8) &&
+        (numberp(nth(1, ins)) || (stringp(nth(1, ins)) && xavStrStartsWithP(nth(1, ins), ".") != nil)) &&
+        (c["lmap"].index(forKey: nth(1, ins)) != nil)) {
         return xcbPureTailP(c, c["lmap"][nth(1, ins)], n + 1)
     } else {
         return nil
@@ -2010,7 +2012,8 @@ func xcbStepJcc(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let fl = xcbFlags(st)
     let dec = xcbDecide(nth(1, ins), fl[1])
     let tgt = nth(2, ins)
-    let local = (numberp(tgt) && (c["lmap"].index(forKey: tgt) != nil))
+    let local = ((numberp(tgt) || (stringp(tgt) && xavStrStartsWithP(tgt, ".") != nil)) &&
+        (c["lmap"].index(forKey: tgt) != nil))
     let sel = (local != nil &&
         xctDeclassP(c, c["fnname"]) != nil &&
         xcbPureTailP(c, c["lmap"][tgt], 0) &&
@@ -2141,7 +2144,9 @@ func xcbStepJmp(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         } else {
             return (xctViol(c, xcbWhere(c, idx) + ": ret with unbalanced or untracked stack (fail closed)"), st, 3, nil)
         }
-    } else if ((op == 7 || op == 8) && numberp(nth(1, ins)) && (c["lmap"].index(forKey: nth(1, ins)) != nil)) {
+    } else if ((op == 7 || op == 8) &&
+        (numberp(nth(1, ins)) || (stringp(nth(1, ins)) && xavStrStartsWithP(nth(1, ins), ".") != nil)) &&
+        (c["lmap"].index(forKey: nth(1, ins)) != nil)) {
         return (c, st, 2, c["lmap"][nth(1, ins)])
     } else if (op == 7 && stringp(nth(1, ins))) {
         return (xcbTail(c, st, nth(1, ins), idx), st, 3, nil)

@@ -1231,7 +1231,7 @@ fn xa_be_wasm_mchk_aff_inst(ins: Val, aff: Val) -> Val {
         if ((op == "l.val.bits") ||
             (op == "l.val.from.i64") ||
             (op == "l.mov") ||
-            ((op == "l.fix.word") && (!(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")).is_none()))) {
+            ((op == "l.fix.word") && al_truthy(&(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))))) {
             if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("var"))) {
                 let vn = xa_air_v_op_arg1(head(args)).to_string();
                 let p = aff.get(vn);

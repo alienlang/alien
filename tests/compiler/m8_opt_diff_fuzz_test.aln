@@ -403,6 +403,49 @@
                       (fx+ f6 f7)))))
         (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f67)))))))))
 
+;; Suite 12: W13-C wproof partner demotion + AIR-L IPA range/len soundness across all targets (`x64 -O2 --verify-ir`, `a64 -O2`, `wasm32 -O2`).
+(def- suite-wproof-ipa-src () -> str
+  (cat
+    "(struct Cx (m (map str i64)) (d i64))\n"
+    "(struct Acc (k i64) (p i64) (q i64) (xs (list i64)))\n"
+    "(data Res (ROk Acc) (RErr str))\n"
+    "(def- pad-loop ((xs (list i64)) (n i64) (s i64)) -> i64\n"
+    "  (if (or (null xs) (fx<= n 0)) s (pad-loop (cdr xs) (fx- n 1) (fx+ s (car xs)))))\n"
+    "(def- step-kw ((cx Cx) (a Acc) (kw str) (which i64)) -> Res\n"
+    "  (let ((v (get-or (cx-m cx) kw -1)))\n"
+    "    (if (fx< v 0)\n"
+    "      (ROk a)\n"
+    "      (let* ((s1 (pad-loop (acc-xs a) v (acc-k a)))\n"
+    "             (s2 (fx+ (acc-p a) (acc-q a)))\n"
+    "             (s3 (fx+ s1 (fx+ s2 (cx-d cx))))\n"
+    "             (tag (case which ((0) 100) ((1) 10) (else 1))))\n"
+    "        (if (fx= v 0)\n"
+    "          (RErr (cat kw \":empty:\" (str s3)))\n"
+    "          (ROk (make-acc (fx+ (acc-k a) (fx+ v tag)) (fx+ (acc-p a) 1)\n"
+    "                         (fx+ (acc-q a) (fx+ s3 tag)) (cons (fx+ v which) (acc-xs a)))))))))\n"
+    "(def run-logic ((cx Cx) (a Acc)) -> Res\n"
+    "  (if (fx> (cx-d cx) 99)\n"
+    "    (run-logic (make-cx (cx-m cx) (fx- (cx-d cx) 1)) a)\n"
+    "    (match (step-kw cx a \"all\" 0)\n"
+    "      ((RErr e) (RErr e))\n"
+    "      ((ROk a1)\n"
+    "       (match (step-kw cx a1 \"any\" 1)\n"
+    "         ((RErr e) (RErr e))\n"
+    "         ((ROk a2)\n"
+    "          (match (step-kw cx a2 \"one\" 2)\n"
+    "            ((RErr e) (RErr e))\n"
+    "            ((ROk a3) (ROk (make-acc (fx+ (acc-k a3) (cx-d cx)) (acc-p a3) (acc-q a3) (acc-xs a3)))))))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((m1 (put (put (put (map) \"all\" 2) \"any\" 3) \"one\" 4))\n"
+    "         (m2 (put (put (map) \"all\" 1) \"one\" 2))\n"
+    "         (a0 (vec-ref (vec (make-acc 0 0 0 nil) (make-acc 1 1 1 nil)) (fxand (len (cli-args)) 0)))\n"
+    "         (r1 (run-logic (make-cx m1 5) a0))\n"
+    "         (r2 (run-logic (make-cx m2 3) a0))\n"
+    "         (k1 (match r1 ((ROk a) (acc-k a)) ((RErr _) -1)))\n"
+    "         (k2 (match r2 ((ROk a) (acc-k a)) ((RErr _) -1))))\n"
+    "    (print (cat \"WPIPA:\" (str k1) \":\" (str k2)))\n"
+    "    0))\n"))
+
 ;; Return the 30 headroom-split shards verified to stay within the 3,000-LOC Wave R0 source cap.
 (def- m8-split-shards () -> (list str)
   (list "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln"
@@ -450,7 +493,7 @@
     "    (print (cat \"IPAUIV:\" (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4) \":\" (str r5)))\n"
     "    0))\n"))
 
-;; Entry point: verify headroom splits and run all 11 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+;; Entry point: verify headroom splits and run all 12 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien"))
     (if (not (sh/exec-p alien))
@@ -471,7 +514,8 @@
              (fi (run-diff-suite alien tdir "tco_hamt_gc" (suite-tco-hamt-src) "TCOGC:4.5:4.5:200:199:568820:33675" t qemu node))
              (fj (run-diff-suite alien tdir "bytes_simd_edge" (suite-bytes-simd-src) "BYTES:18278164" t qemu node))
              (fk (run-diff-suite alien tdir "ipa_uiv_svnm" (suite-ipa-uiv-svnm-src) "IPAUIV:65:178:226:6:9" t qemu node))
-             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd)))) (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj fk))))))))
+             (fw (run-diff-suite alien tdir "wproof_ipa_partner" (suite-wproof-ipa-src) "WPIPA:125:107" t qemu node))
+             (fails (fx+ (fx+ f0 (fx+ fa (fx+ fb (fx+ fc fd)))) (fx+ (fx+ fe ff) (fx+ fg (fx+ fh (fx+ fi (fx+ fj (fx+ fk fw)))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))

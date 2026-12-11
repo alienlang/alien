@@ -8,9 +8,8 @@
   (import acr_net :as net)
   (import sjson :as sjson)
   (import str :as strx)
-  (import cli :as cli)
-  (import sh :as sh)
-  (import ml.recsys_serve :as rs)
+  (import ml.recsys_serve_fs :as sh)
+  (import ml.recsys_serve_core :as rs)
   (import ml.serve_quant :as sq)
   (export
     RtSess make-rtsess rtsess-p rtsess-proc rtsess-daemon-pid rtsess-inner-pid
@@ -36,11 +35,11 @@
     WState make-wstate wstate-p wstate-sess wstate-mdl wstate-staged
     wstate-dir wstate-stopped
     live-sess-p dead-sess worker-actor-loop reply-batch-unavailable-loop
-    shm-wait-capacity cli-specs write-port-file! resolve-rt-bin!
+    shm-wait-capacity cli-specs parse-cli-args format-cli-usage write-port-file! resolve-rt-bin!
     shutdown-scheduler! select-shm-mode cleanup-init-workers!
     init-daemons-loop! spawn-worker-actors-loop
     pvec-fill-i64 pvec-fill-str inflight-init
-    resolve-engine resolve-recommend!)
+    resolve-engine safe-manifest-rel-path-p resolve-recommend!)
 
   ;; ---------------------------------------------------------------------------
   ;; Daemon process management (#230: exact PIDs, reap-once, session-dir cleanup)
@@ -1172,6 +1171,138 @@
       (list "recommend-candidate-feature" 'int nil -1 "Ranker sparse feature receiving candidate IDs (-1 = manifest/default)")
       (list "port-file" 'str nil "" "Optional file path where bound TCP port is written")))
 
+  ;; Initializes default option values from specs into a map (including "help" and "_pos").
+  (def- init-cli-defaults ((specs (list any)) (acc (map str any))) -> (map str any)
+    (if (null specs)
+      (put (put acc "help" nil) "_pos" nil)
+      (let ((sp (car specs)))
+        (init-cli-defaults (cdr specs) (put acc (nth 0 sp) (nth 3 sp))))))
+
+  ;; Finds the matching spec entry for a long ("--name") or short ("-p") flag token, or nil.
+  (def- find-cli-spec ((tok str) (specs (list any))) -> any
+    (if (null specs)
+      nil
+      (let* ((sp (car specs))
+             (lname (cat "--" (nth 0 sp)))
+             (sname (nth 2 sp)))
+        (if (or (equal tok lname) (and (stringp sname) (equal tok sname)))
+          sp
+          (find-cli-spec tok (cdr specs))))))
+
+  ;; Validates and parses one option value according to spec kind ('str, 'int, 'pos-int).
+  (def- parse-cli-val ((sp any) (raw str)) -> (pair sym any)
+    (let ((name (nth 0 sp))
+          (kind (nth 1 sp)))
+      (cond
+        ((eq kind 'str) (cons 'ok raw))
+        ((or (eq kind 'int) (eq kind 'pos-int))
+         (let ((v (strx/parse-int-strict raw)))
+           (cond
+             ((null v) (cons 'err (cat "option --" name " expects an integer, got: " raw)))
+             ((and (eq kind 'pos-int) (<= v 0))
+              (cons 'err (cat "option --" name " expects a positive integer, got: " raw)))
+             (t (cons 'ok v)))))
+        (t (cons 'err (cat "unsupported option kind for --" name))))))
+
+  ;; Appends all remaining tokens after '--' directly onto pos-rev.
+  (def- push-all-pos ((args (list str)) (pos-rev (list str))) -> (list str)
+    (if (null args)
+      pos-rev
+      (push-all-pos (cdr args) (cons (car args) pos-rev))))
+
+  ;; Returns t iff tok is "--", "-h"/"--help", or a declared option token (preventing value swallowing).
+  (def- cli-option-token-p ((tok str) (specs (list any))) -> bool
+    (let ((nt (len tok)))
+      (cond
+        ((or (equal tok "--") (equal tok "-h") (equal tok "--help")) t)
+        ((and (fx> nt 2) (strx/starts-with tok "--"))
+         (let* ((eqi (strx/index-of tok "="))
+                (key (if (fx> eqi 0) (sub tok 0 eqi) tok)))
+           (not (null (find-cli-spec key specs)))))
+        ((and (fx>= nt 2) (fx= (byte tok 0) 45) (not (fx= (byte tok 1) 45)))
+         (not (null (find-cli-spec (sub tok 0 2) specs))))
+        (t nil))))
+
+  ;; Parses one "--long" or "--long=val" option token, returning (ok . (opts . next-args)) or (err . msg).
+  (def- parse-cli-long ((a str) (rest (list str)) (specs (list any)) (opts (map str any))) -> (pair sym any)
+    (let ((eqi (strx/index-of a "=")))
+      (if (fx>= eqi 0)
+        (let* ((key (sub a 0 eqi))
+               (raw (sub a (fx+ eqi 1) (len a)))
+               (sp (find-cli-spec key specs)))
+          (cond
+            ((equal key "--help") (cons 'err "flag --help does not take a value"))
+            ((null sp) (cons 'err (cat "unknown option: " key)))
+            ((fx= (len raw) 0) (cons 'err (cat "empty value for option " key "=")))
+            (t (let ((pv (parse-cli-val sp raw)))
+                 (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) rest)))))))
+        (let ((sp (find-cli-spec a specs)))
+          (cond
+            ((null sp) (cons 'err (cat "unknown option: " a)))
+            ((or (null rest) (cli-option-token-p (car rest) specs))
+             (cons 'err (cat "missing value for option: " a)))
+            (t (let ((pv (parse-cli-val sp (car rest))))
+                 (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) (cdr rest)))))))))))
+
+  ;; Parses one "-p val", "-pval", or "-p=val" short option token, returning (ok . (opts . next-args)) or (err . msg).
+  (def- parse-cli-short ((a str) (rest (list str)) (specs (list any)) (opts (map str any))) -> (pair sym any)
+    (let* ((na (len a))
+           (sh (sub a 0 2))
+           (sp (find-cli-spec sh specs)))
+      (cond
+        ((null sp) (cons 'err (cat "unknown option: " a)))
+        ((fx= na 2)
+         (if (or (null rest) (cli-option-token-p (car rest) specs))
+           (cons 'err (cat "missing value for option: " sh))
+           (let ((pv (parse-cli-val sp (car rest))))
+             (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) (cdr rest)))))))
+        ((and (fx= na 3) (fx= (byte a 2) 61))
+         (cons 'err (cat "empty value for option " sh "=")))
+        (t
+         (let* ((raw0 (sub a 2 na))
+                (raw (if (fx= (byte raw0 0) 61) (sub raw0 1 (len raw0)) raw0))
+                (pv (parse-cli-val sp raw)))
+           (if (eq (car pv) 'err) pv (cons 'ok (cons (put opts (nth 0 sp) (cdr pv)) rest))))))))
+
+  ;; Parses argv against cli-specs, returning (ok . opts-map) or (err . message).
+  (def- parse-cli-loop ((args (list str)) (specs (list any)) (opts (map str any))
+                        (pos-rev (list str))) -> (pair sym any)
+    (if (null args)
+      (cons 'ok (put opts "_pos" (reverse pos-rev)))
+      (let* ((a (car args))
+             (rest (cdr args))
+             (na (len a)))
+        (cond
+          ((equal a "--")
+           (cons 'ok (put opts "_pos" (reverse (push-all-pos rest pos-rev)))))
+          ((or (equal a "-h") (equal a "--help"))
+           (parse-cli-loop rest specs (put opts "help" t) pos-rev))
+          ((and (fx> na 2) (strx/starts-with a "--"))
+           (let ((r (parse-cli-long a rest specs opts)))
+             (if (eq (car r) 'err) r (parse-cli-loop (cdr (cdr r)) specs (car (cdr r)) pos-rev))))
+          ((and (fx>= na 2) (fx= (byte a 0) 45) (not (fx= (byte a 1) 45)))
+           (let ((r (parse-cli-short a rest specs opts)))
+             (if (eq (car r) 'err) r (parse-cli-loop (cdr (cdr r)) specs (car (cdr r)) pos-rev))))
+          (t (parse-cli-loop rest specs opts (cons a pos-rev)))))))
+
+  ;; Parses CLI arguments against specs, returning (ok . opts-map) or (err . msg).
+  (def parse-cli-args ((args (list str)) (specs (list any))) -> (pair sym any)
+    (parse-cli-loop args specs (init-cli-defaults specs (map)) nil))
+
+  ;; Formats a concise usage banner for program prog, summary desc, and option specs.
+  (def format-cli-usage ((prog str) (desc str) (specs (list any))) -> str
+    (cat "Usage: " prog " [options]\n  " desc "\n\nOptions:\n" (format-cli-specs specs nil)))
+
+  ;; Formats each option spec entry as one usage line.
+  (def- format-cli-specs ((specs (list any)) (acc (list str))) -> str
+    (if (null specs)
+      (bytes-concat (reverse acc))
+      (let* ((sp (car specs))
+             (sn (nth 2 sp))
+             (pfx (if (stringp sn) (cat "  " sn ", --" (nth 0 sp)) (cat "      --" (nth 0 sp))))
+             (line (cat pfx "  " (nth 4 sp) " (default: " (str (nth 3 sp)) ")\n")))
+        (format-cli-specs (cdr specs) (cons line acc)))))
+
   ;; Atomically writes the bound TCP port to port-file when requested, returning (ok . t) or (err . msg).
   (def write-port-file! ((path str) (port i64)) -> (pair sym any) (!fs !try)
     (if (fx= (len path) 0)
@@ -1310,12 +1441,14 @@
   (def inflight-init ((n i64) (acc (pvec (list QueuedReq)))) -> (pvec (list QueuedReq))
     (if (fx<= n 0) acc (inflight-init (fx- n 1) (pvec-push acc nil))))
 
-  ;; Resolves the engine symbol from --engine / --quant, or (err . msg).
+  ;; Resolves the engine symbol from --engine / --quant / --backend, or (err . msg).
   (def resolve-engine ((engine-s str) (quant-s str) (backend str)) -> (pair sym any)
     (let ((e (cond ((equal engine-s "legacy") 'legacy) ((equal engine-s "fused") 'fused) (t nil)))
           (q (cond ((equal quant-s "none") 'none) ((equal quant-s "bf16") 'bf16) ((equal quant-s "int8") 'int8)
                    ((equal quant-s "int4") 'int4) (t nil))))
       (cond
+        ((not (or (equal backend "cpu") (equal backend "cuda")))
+         (cons 'err "--backend must be cpu or cuda"))
         ((null e) (cons 'err "--engine must be legacy or fused"))
         ((null q) (cons 'err "--quant must be none, bf16, int8, or int4"))
         ((and (equal backend "cuda") (not (eq q 'none)))
@@ -1323,6 +1456,20 @@
         ((equal backend "cuda") (cons 'ok 'legacy))
         ((not (eq q 'none)) (cons 'ok q))
         (t (cons 'ok e)))))
+
+  ;; Returns t iff segs contains a ".." path segment.
+  (def- has-dotdot-seg-p ((segs (list str))) -> bool
+    (cond
+      ((null segs) nil)
+      ((equal (car segs) "..") t)
+      (t (has-dotdot-seg-p (cdr segs)))))
+
+  ;; Returns t iff a manifest-sourced relative ann_index path is free of traversal or absolute escapes.
+  (def safe-manifest-rel-path-p ((p str)) -> bool
+    (and (fx> (len p) 0)
+         (not (strx/starts-with p "/"))
+         (not (strx/contains p "\\"))
+         (not (has-dotdot-seg-p (strx/split-char p 47)))))
 
   ;; Reads the bundle manifest "recommend" block (if any) for the /v1/recommend stage.
   (def- manifest-recommend-block! ((bundle-dir str)) -> any (!fs-ro !try)
@@ -1333,9 +1480,8 @@
           (if (and (eq (car jr) 'ok) (mapp (cdr jr))) (map-get-or (cdr jr) "recommend" nil) nil)))))
 
   ;; Resolves the optional recommend configuration: (ok . nil) when disabled, (ok . RecommendCfg), or (err . msg).
-  ;; A relative manifest ann_index path is resolved against the bundle directory.
-  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64))
-    -> (pair sym any) (!fs-ro !exec !try)
+  ;; A relative manifest ann_index path is resolved against the bundle directory and rejects path traversal.
+  (def resolve-recommend! ((bundle-dir str) (ann-cli str) (cand-cli i64) (schema rs/ServeSchema) (max-batch i64)) -> (pair sym any) (!fs-ro !exec !try)
     (let ((blk (manifest-recommend-block! bundle-dir)))
       (if (and (null blk) (fx= (len ann-cli) 0))
         (cons 'ok nil)
@@ -1347,8 +1493,10 @@
           (if (eq (car rc) 'err)
             rc
             (let* ((cfg (cdr rc))
-                   (p (rs/recommendcfg-ann-index cfg))
-                   (abs-p (if (strx/starts-with p "/") p (sh/path-join bundle-dir p))))
-              (cons 'ok (rs/make-recommendcfg (normalize-exec-path abs-p) (rs/recommendcfg-cand-slot cfg) (rs/recommendcfg-k-max cfg)
-                                              (rs/recommendcfg-spec cfg) (rs/recommendcfg-fp-sparse-slots cfg)))))))))
-)
+                   (p (rs/recommendcfg-ann-index cfg)))
+              (if (and (fx= (len ann-cli) 0) (not (safe-manifest-rel-path-p p)))
+                (cons 'err "recommend.ann_index in manifest must be a safe relative path without '..'")
+                (let ((abs-p (if (strx/starts-with p "/") p (sh/path-join bundle-dir p))))
+                  (cons 'ok (rs/make-recommendcfg (normalize-exec-path abs-p) (rs/recommendcfg-cand-slot cfg)
+                                                  (rs/recommendcfg-k-max cfg) (rs/recommendcfg-spec cfg)
+                                                  (rs/recommendcfg-fp-sparse-slots cfg))))))))))))

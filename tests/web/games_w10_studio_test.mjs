@@ -29,6 +29,11 @@ async function verifyStudioPageAndShareLinks() {
   assert.ok(html.includes('res.mutatorGen') && !html.includes('res.activeMutatorGen'), 'studio must read validateAgdl res.mutatorGen');
   assert.ok(html.includes('params: host.params') && html.includes('gen: host.mutatorGen') && !html.includes('telemetry: copy.buffer'),
     'studio must pass Float64Array telemetry, params, and gen to game_mutator_worker');
+  assert.ok(!html.includes('logLine('), 'studio must not call undefined logLine()');
+  assert.ok(html.includes('encodeReplayShareUrl(base, host.seed,'), 'studio ?replay= export must use host.seed');
+  assert.ok(!html.includes('replayLog.shift()'), 'studio ?replay= log must stay anchored to tick 0 instead of shifting');
+  assert.ok(html.includes('tickNum = 0;') && html.includes('syncTelemetryStrip(ent.tick)'),
+    'studio must reset tickNum on game switch and sync telemetry on timeline scrub');
 
   // Verify Mobile PWA manifest & offline Service Worker
   const pwaManifest = JSON.parse(fs.readFileSync(path.join(SITE, 'manifest.webmanifest'), 'utf8'));

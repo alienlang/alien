@@ -283,127 +283,130 @@ pub fn xa_umac_reserved_p(hn: Val) -> Val {
                 (
                     (hn == "quasiquote") ||
                     (
-                        (hn == "pack-dyn") ||
+                        (hn == "dyn") ||
                         (
-                            (hn == "unquote") ||
+                            (hn == "pack-dyn") ||
                             (
-                                (hn == "unquote-splicing") ||
+                                (hn == "unquote") ||
                                 (
-                                    (hn == "if") ||
+                                    (hn == "unquote-splicing") ||
                                     (
-                                        (hn == "cond") ||
+                                        (hn == "if") ||
                                         (
-                                            (hn == "case") ||
+                                            (hn == "cond") ||
                                             (
-                                                (hn == "match") ||
+                                                (hn == "case") ||
                                                 (
-                                                    (hn == "recv-match") ||
+                                                    (hn == "match") ||
                                                     (
-                                                        (hn == "let") ||
+                                                        (hn == "recv-match") ||
                                                         (
-                                                            (hn == "let*") ||
+                                                            (hn == "let") ||
                                                             (
-                                                                (hn == "par-let") ||
+                                                                (hn == "let*") ||
                                                                 (
-                                                                    (hn == "mv-let") ||
+                                                                    (hn == "par-let") ||
                                                                     (
-                                                                        (hn == "bind") ||
+                                                                        (hn == "mv-let") ||
                                                                         (
-                                                                            (hn == "lambda") ||
+                                                                            (hn == "bind") ||
                                                                             (
-                                                                                (hn == "progn") ||
+                                                                                (hn == "lambda") ||
                                                                                 (
-                                                                                    (hn == "and") ||
+                                                                                    (hn == "progn") ||
                                                                                     (
-                                                                                        (hn == "or") ||
+                                                                                        (hn == "and") ||
                                                                                         (
-                                                                                            (hn == "def") ||
+                                                                                            (hn == "or") ||
                                                                                             (
-                                                                                                (hn == "defun") ||
+                                                                                                (hn == "def") ||
                                                                                                 (
-                                                                                                    (hn == "def-") ||
+                                                                                                    (hn == "defun") ||
                                                                                                     (
-                                                                                                        (hn == "defun-local") ||
+                                                                                                        (hn == "def-") ||
                                                                                                         (
-                                                                                                            (hn == "defmacro") ||
+                                                                                                            (hn == "defun-local") ||
                                                                                                             (
-                                                                                                                (hn == "struct") ||
+                                                                                                                (hn == "defmacro") ||
                                                                                                                 (
-                                                                                                                    (hn == "defstruct") ||
+                                                                                                                    (hn == "struct") ||
                                                                                                                     (
-                                                                                                                        (hn == "data") ||
+                                                                                                                        (hn == "defstruct") ||
                                                                                                                         (
-                                                                                                                            (hn == "type") ||
+                                                                                                                            (hn == "data") ||
                                                                                                                             (
-                                                                                                                                (hn == "trait") ||
+                                                                                                                                (hn == "type") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "impl") ||
+                                                                                                                                    (hn == "trait") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "module") ||
+                                                                                                                                        (hn == "impl") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "import") ||
+                                                                                                                                            (hn == "module") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "export") ||
+                                                                                                                                                (hn == "import") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "law") ||
+                                                                                                                                                    (hn == "export") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "bidi-law") ||
+                                                                                                                                                        (hn == "law") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "verify-theorem") ||
+                                                                                                                                                            (hn == "bidi-law") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "requires") ||
+                                                                                                                                                                (hn == "verify-theorem") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "ensures") ||
+                                                                                                                                                                    (hn == "requires") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "decreases") ||
+                                                                                                                                                                        (hn == "ensures") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "setq") ||
+                                                                                                                                                                            (hn == "decreases") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "defvar") ||
+                                                                                                                                                                                (hn == "setq") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (hn == "while") ||
+                                                                                                                                                                                    (hn == "defvar") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (hn == "with-arena") ||
+                                                                                                                                                                                        (hn == "while") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                                            (hn == "with-arena") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (hn == "return-val") ||
+                                                                                                                                                                                                (hn == "catch-return") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (hn == "values") ||
+                                                                                                                                                                                                    (hn == "return-val") ||
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        (hn == "future") ||
+                                                                                                                                                                                                        (hn == "values") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (hn == "map") ||
+                                                                                                                                                                                                            (hn == "future") ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                (hn == "->>") ||
+                                                                                                                                                                                                                (hn == "map") ||
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    (hn == "if-some") ||
+                                                                                                                                                                                                                    (hn == "->>") ||
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        (hn == "when-some") ||
+                                                                                                                                                                                                                        (hn == "if-some") ||
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            (hn == "if-match") ||
+                                                                                                                                                                                                                            (hn == "when-some") ||
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                (hn == "when-match") ||
+                                                                                                                                                                                                                                (hn == "if-match") ||
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    (hn == "newtype") ||
+                                                                                                                                                                                                                                    (hn == "when-match") ||
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        (
-                                                                                                                                                                                                                                            (hn.len() >= 5) &&
-                                                                                                                                                                                                                                            ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
-                                                                                                                                                                                                                                        ) ||
+                                                                                                                                                                                                                                        (hn == "newtype") ||
                                                                                                                                                                                                                                         (
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                (hn.len() >= 6) &&
-                                                                                                                                                                                                                                                ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
+                                                                                                                                                                                                                                                (hn.len() >= 5) &&
+                                                                                                                                                                                                                                                ((&hn[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
                                                                                                                                                                                                                                             ) ||
                                                                                                                                                                                                                                             (
                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                    (hn.len() >= 7) &&
-                                                                                                                                                                                                                                                    ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                                                    (hn.len() >= 6) &&
+                                                                                                                                                                                                                                                    ((&hn[0..6] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xam_")
                                                                                                                                                                                                                                                 ) ||
                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                    (hn.len() >= 8) &&
-                                                                                                                                                                                                                                                    ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        (hn.len() >= 7) &&
+                                                                                                                                                                                                                                                        ((&hn[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
+                                                                                                                                                                                                                                                    ) ||
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        (hn.len() >= 8) &&
+                                                                                                                                                                                                                                                        ((&hn[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+                                                                                                                                                                                                                                                    )
                                                                                                                                                                                                                                                 )
                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                         )

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 260 fns, 0 structs | 5 effectful]
+// [Alien pure view (go) | 261 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -311,6 +311,11 @@ func xaBeWasmGLim(nb any) any {
 	} else {
 		return nil
 	}
+}
+
+// Global index of the cached current shadow-frame root-slot base ($tsb, i32 linear address, mirrors $fp - 8*(N+1)).
+func xaBeWasmGTsb() any {
+	return 26
 }
 
 // Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
@@ -1428,11 +1433,12 @@ func xaBeWasmVty(name any, valtbl any) any {
 	}
 }
 
-// Test whether a value name is GC-traced (AIR type val without proven fixnum-only fact `fix`).
+// Test whether a value name is GC-traced (AIR type val without proven immediate fact `fix` or `nogc-imm`).
 func xaBeWasmValP(name any, valtbl any) any {
 	e := func() any { if (valtbl == nil) { return nil }; return alGet(valtbl, name) }()
 	return (alEqual(func() any { if (e == nil) { return "val" }; return xaBeWasmTyname(nth(1, e)) }(), "val") &&
-		(!(pairp(e) && alTruthy(xaAirVHasFactP(nth(2, e), "fix")))))
+		(!(pairp(e) &&
+			(alTruthy(xaAirVHasFactP(nth(2, e), "fix")) || alTruthy(xaAirVHasFactP(nth(2, e), "nogc-imm"))))))
 }
 
 // Runtime routines proven not to collect (wasm intrinsics, sys emulation, and the AArch64 kit's nogc list).
@@ -1535,7 +1541,8 @@ func xaBeWasmGcScanTerm(tm any, known any, gc any, cs any) any {
 	if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
 		r := xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), alEqual(op, "tailcall.rt"), known, gc, cs)
 		return alCons(alOr(alHead(r), func() any { return (!(xaBeWasmRetguard(xaAirTermAttrs(tm)) == nil)) }), alTail(r))
-	} else if (alEqual(op, "br") ||
+	} else if (alEqual(op, "jump") ||
+		alEqual(op, "br") ||
 		alEqual(op, "br.cond") ||
 		alEqual(op, "switch") ||
 		alEqual(op, "trap") ||
@@ -3146,9 +3153,9 @@ func xaBeWasmStubBody(nm any, mc any) any {
 		),
 		"rt_wasm_oob_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_oob", alLen(xaBeWasmMsgOob()), mc)}),
 		"rt_wasm_stack_trap"([]any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_stk", alLen(xaBeWasmMsgStk()), mc)}),
-		"rt_wasm_reset_state"([]any{[]any{127}, xaBeWasmResetStateBody(mc)}),
-		"rt_wasm_restore_state"([]any{nil, xaBeWasmRestoreStateBody(mc)}),
-		"rt_wasm_host_return"([]any{[]any{127}, xaBeWasmHostReturnBody(mc)}),
+		"rt_wasm_reset_state"([]any{[]any{127, 127}, xaBeWasmResetStateBody(mc)}),
+		"rt_wasm_restore_state"([]any{[]any{127}, xaBeWasmRestoreStateBody(mc)}),
+		"rt_wasm_host_return"([]any{[]any{127, 127}, xaBeWasmHostReturnBody(mc)}),
 		"rt_wasm_sync_memlim"(
 			[]any{
 				[]any{126},
@@ -3285,6 +3292,8 @@ func xaBeWasmProBody(ng any, mc any) any {
 			lget(3),
 			gset(xaBeWasmGSsp()),
 			lget(4),
+			gset(xaBeWasmGTsb()),
+			lget(4),
 		),
 	}
 }
@@ -3398,7 +3407,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 		"__wasm_pro0_ng"(xaBeWasmPro0Body(true, mc)),
 		"__wasm_epi"(
 			[]any{
-				[]any{126},
+				[]any{126, 127},
 				xaBeWasmAsm(
 					nil,
 					gget(xaBeWasmGFp()),
@@ -3410,12 +3419,13 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 					i64(8),
 					op(124),
 					gset(xaBeWasmGSsp()),
+					xaBeWasmSyncTsbFromFp(1),
 				),
 			},
 		),
 		"__wasm_epi1"(
 			[]any{
-				[]any{126},
+				[]any{126, 127},
 				xaBeWasmAsm(
 					nil,
 					i32(1),
@@ -3429,6 +3439,7 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 					i64(8),
 					op(124),
 					gset(xaBeWasmGSsp()),
+					xaBeWasmSyncTsbFromFp(1),
 				),
 			},
 		),
@@ -3575,6 +3586,7 @@ func xaBeWasmRestoreStateBody(mc any) any {
 		gset(xaBeWasmGSsp()),
 		lget(1),
 		gset(xaBeWasmGFp()),
+		xaBeWasmSyncTsbFromFp(6),
 		xaBeWasmUnwindArenaTo(xaObjWasmLocalGet(2, nil), mc),
 		xaBeWasmUnwindFfiTo(xaObjWasmLocalGet(3, nil), mc),
 		xaBeWasmSetCstrTop(xaObjWasmLocalGet(4, nil)),
@@ -3583,7 +3595,7 @@ func xaBeWasmRestoreStateBody(mc any) any {
 	)
 }
 
-// Load the innermost host import record into local 0 and restore $ssp, $fp, arena depth, FFI cleanup head, and c-str top.
+// Load the innermost host import record into local 0 and restore $ssp, $fp, $g_tsb, arena depth, FFI cleanup head, and c-str top.
 func xaBeWasmRestoreImpRec(mc any, acc any) any {
 	rec := xaObjWasmLocalGet(0, nil)
 	return xaBeWasmAsm(
@@ -3597,6 +3609,7 @@ func xaBeWasmRestoreImpRec(mc any, acc any) any {
 		lget(0),
 		mem(41, 3, 8),
 		gset(xaBeWasmGFp()),
+		xaBeWasmSyncTsbFromFp(1),
 		xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc),
 		xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc),
 		xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec)),
@@ -3658,6 +3671,8 @@ func xaBeWasmResetStateBody(mc any) any {
 		gset(xaBeWasmGSsp()),
 		i64(0),
 		gset(xaBeWasmGFp()),
+		i32(0),
+		gset(xaBeWasmGTsb()),
 		xaBeWasmUnwindArenaTo(zero, mc),
 		xaBeWasmUnwindFfiTo(zero, mc),
 		xaBeWasmSetCstrTop(zero),
@@ -5594,7 +5609,12 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 			return mc0
 		}
 	}()
-	mc0c := alPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))))
+	nogc0 := xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))
+	mc0c := alPut(alPut(mc0b, "nogc", nogc0), "noframe-nat", xaBeWasmNoframeNatSet(
+		xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
+		nogc0,
+		xaBeWasmO(mc0b, "no-tail-call"),
+	))
 	stubSpecs := xaBeWasmStubSpecs()
 	r0 := xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
 	r1 := xaBeWasmRegAir(ufns, alTail(r0), alHead(r0), true)
@@ -5688,13 +5708,21 @@ func xaBeWasmCompileModOptsV(cmod any, lmod any, topFn any, fnLblMap any, dataMa
 	tslots := xaBeWasmIotaFrom(thunkBase, nthunk, nil)
 	dbg := xaBeWasmO(mc6, "dbg")
 	shkRoots := xaAppendFast(tslots, rootFidxs)
-	shk := func() any { if (dbg == nil) { return xaObjWasmPpShake(nth(0, fin), nimp, shkRoots) }; return xaObjWasmPpShakeDbg(nth(0, fin), nimp, shkRoots) }()
+	allNms := xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
+	shk := func() any {
+		if (!(dbg == nil)) {
+			return xaObjWasmPpShakeDbg(nth(0, fin), nimp, shkRoots)
+		} else if alTruthy(xaBeWasmO(mc6, "compact")) {
+			return xaBeWasmShakeCompact(nth(0, fin), nimp, shkRoots, allNms)
+		} else {
+			return xaObjWasmPpShake(nth(0, fin), nimp, shkRoots)
+		}
+	}()
 	shkFns := alHead(shk)
 	remap := func() any { if (dbg == nil) { return alTail(shk) }; return nth(1, shk) }()
 	dbgRows := func() any { if (dbg == nil) { return nil }; return nth(2, shk) }()
 	dbgLmaps := func() any { if (dbg == nil) { return nil }; return nth(3, shk) }()
 	exports := xaBeWasmRemapExports(exports0, remap, nil)
-	allNms := xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
 	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), shkFns)
 	spec := []any{
 		alCons(alSym("types"), nth(0, types)),
@@ -6577,6 +6605,7 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any, mc any) any {
 		xaBeWasmG64((memlim - 4)),
 		xaBeWasmG64((memlim - 8)),
 		xaBeWasmG64((memlim - 16)),
+		xaBeWasmG32(0),
 	}
 }
 

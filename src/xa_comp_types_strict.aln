@@ -167,6 +167,52 @@
       ((not (pairp d)) nil)
       (t (xa-gtyp-type-has-fn-loop (list d) subst)))))
 
+;; Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+;; generic newtype application).
+(def xa-gtyp-type-has-nt-loop (stk st0 subst)
+  (if (null stk)
+    nil
+    (let ((d (xa-gtyp-deref (car stk) subst))
+          (rem (cdr stk)))
+      (cond
+        ((null d) (xa-gtyp-type-has-nt-loop rem st0 subst))
+        ((stringp d) (if (xa-nt-code-p d) t (xa-gtyp-type-has-nt-loop rem st0 subst)))
+        ((not (pairp d)) (xa-gtyp-type-has-nt-loop rem st0 subst))
+        ((or (equal (car d) "g") (equal (car d) "m"))
+         (if (and (stringp (nth 1 d)) (not (null (xa-nt-rep (nth 1 d) st0))))
+           t
+           (let* ((s1 (xa-rev-prepend (nth 2 d) rem))
+                  (lits (xa-nth-safe 3 d))
+                  (s2 (if (pairp lits) (xa-rev-prepend lits s1) s1)))
+             (xa-gtyp-type-has-nt-loop s2 st0 subst))))
+        ((equal (car d) "h")
+         (let ((lits (xa-nth-safe 2 d)))
+           (xa-gtyp-type-has-nt-loop (if (pairp lits) (xa-rev-prepend lits rem) rem) st0 subst)))
+        ((and (equal (car d) "?") (pairp (cdr d)))
+         (xa-gtyp-type-has-nt-loop (cons (nth 1 d) rem) st0 subst))
+        ((xa-gtyp-or-p d)
+         (xa-gtyp-type-has-nt-loop (xa-rev-prepend (nth 1 d) rem) st0 subst))
+        ((xa-gtyp-vn-p d)
+         (xa-gtyp-type-has-nt-loop (cons (nth 2 d) rem) st0 subst))
+        ((and (equal (car d) "u") (pairp (cdr (cdr d))))
+         (xa-gtyp-type-has-nt-loop (cons (nth 1 d) (cons (nth 2 d) rem)) st0 subst))
+        ((and (equal (car d) "fn") (pairp (cdr (cdr d))))
+         (xa-gtyp-type-has-nt-loop (cons (nth 2 d) (xa-rev-prepend (nth 1 d) rem)) st0 subst))
+        ((and (equal (car d) "values") (pairp (cdr d)))
+         (xa-gtyp-type-has-nt-loop (xa-rev-prepend (nth 1 d) rem) st0 subst))
+        (t (xa-gtyp-type-has-nt-loop rem st0 subst))))))
+
+;; True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+(def xa-gtyp-type-has-nt-p (t0 st0 subst)
+  (if (null (xa-nte-needed-p st0))
+    nil
+    (let ((d (xa-gtyp-deref t0 subst)))
+      (cond
+        ((null d) nil)
+        ((stringp d) (xa-nt-code-p d))
+        ((not (pairp d)) nil)
+        (t (xa-gtyp-type-has-nt-loop (list d) st0 subst))))))
+
 ;; Returns the flow-refined kind string of a refined rigid type parameter `("tp" name kind)`, else `nil`.
 (def xa-gtyp-tp-ref-kind (tp)
   (if (and (pairp tp) (equal (car tp) "tp") (stringp (xa-nth-safe 2 tp)))

@@ -1,0 +1,864 @@
+;;; lib/ml/recsys_http1_plain.aln -- Hardened zero-TLS RFC 9112 plain HTTP/1.1 keep-alive server.
+;;;
+;;; Built directly on lib/acr_net.aln with zero TLS, X.509, ASN.1, crypto, URI, or datetime
+;;; dependencies. Enforces strict RFC 9112 framing (CL+TE smuggling rejection, duplicate CL/TE/Host
+;;; rejection, strict CRLF, CTL/NUL rejection, header/body/line caps, Slowloris read deadlines,
+;;; concurrent connection cap, and guaranteed socket close on every exit path).
+
+(module ml.recsys_http1_plain
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (export Http1Cfg make-http1cfg Http1Server
+          http1-start http1-port http1-stop
+          http1-response http1-json
+          parse-request-head parse-content-length parse-chunk-size-line)
+
+  ;; Configuration caps and timeouts for the plain HTTP/1.1 server.
+  (struct Http1Cfg
+    (read-timeout-ms i64)
+    (keep-alive-timeout-ms i64)
+    (write-timeout-ms i64)
+    (max-body-bytes i64)
+    (max-req-line-bytes i64)
+    (max-headers i64)
+    (max-header-bytes i64)
+    (max-conns i64)
+    (max-requests-per-conn i64))
+
+  ;; Live handle for a running plain HTTP/1.1 server instance.
+  (struct Http1Server
+    (lfd i64)
+    (port i64)
+    (mgr pid)
+    (acc pid))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Response constructors & status phrases
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds an HTTP response map with :status, :headers, and :body fields.
+  (def http1-response ((status i64) (headers (? map)) (body str)) -> map
+    (map ':status status
+         ':headers (if (null headers) (map) headers)
+         ':body (if (stringp body) body "")))
+
+  ;; Builds a JSON HTTP response map with Content-Type: application/json; charset=utf-8.
+  (def http1-json ((status i64) (body str)) -> map
+    (http1-response status (map "content-type" "application/json; charset=utf-8") body))
+
+  ;; Maps common HTTP status codes to standard RFC 9110 reason phrases.
+  (def- status-reason ((code i64)) -> str
+    (cond
+      ((fx= code 200) "OK")
+      ((fx= code 201) "Created")
+      ((fx= code 204) "No Content")
+      ((fx= code 304) "Not Modified")
+      ((fx= code 400) "Bad Request")
+      ((fx= code 401) "Unauthorized")
+      ((fx= code 403) "Forbidden")
+      ((fx= code 404) "Not Found")
+      ((fx= code 405) "Method Not Allowed")
+      ((fx= code 408) "Request Timeout")
+      ((fx= code 409) "Conflict")
+      ((fx= code 413) "Payload Too Large")
+      ((fx= code 414) "URI Too Long")
+      ((fx= code 415) "Unsupported Media Type")
+      ((fx= code 422) "Unprocessable Entity")
+      ((fx= code 429) "Too Many Requests")
+      ((fx= code 431) "Request Header Fields Too Large")
+      ((fx= code 500) "Internal Server Error")
+      ((fx= code 501) "Not Implemented")
+      ((fx= code 503) "Service Unavailable")
+      ((fx= code 504) "Gateway Timeout")
+      ((fx= code 505) "HTTP Version Not Supported")
+      (t "Status")))
+
+  ;; Returns t if status forbids a message body and Content-Length (1xx, 204, 304).
+  (def- status-no-body-p ((code i64)) -> bool
+    (or (and (fx>= code 100) (fx< code 200)) (fx= code 204) (fx= code 304)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level ASCII / RFC 9110 token & framing scanners
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff byte b is an RFC 9110 tchar (token character).
+  (def- tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57))
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38)
+        (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46)
+        (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; Returns t iff every byte in s[i..end) is a valid RFC 9110 tchar.
+  (def- valid-token-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (tchar-p (byte s i))) nil)
+      (t (valid-token-p s (fx+ i 1) end))))
+
+  ;; Returns t iff every byte in s[i..end) is printable ASCII without whitespace or CTL (33..126).
+  (def- valid-target-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      (t (let ((b (byte s i)))
+           (if (and (fx>= b 33) (fx<= b 126))
+             (valid-target-p s (fx+ i 1) end)
+             nil)))))
+
+  ;; Returns t iff s[i..end) contains no NUL, CR, LF, or other forbidden CTL bytes (HTAB 9 allowed).
+  (def- valid-hdr-val-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      (t (let ((b (byte s i)))
+           (if (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
+             (valid-hdr-val-p s (fx+ i 1) end)
+             nil)))))
+
+  ;; Lowercases ASCII uppercase letters in s[i..end), returning a new string.
+  (def- ascii-lower-loop ((s str) (i i64) (end i64) (acc (list str))) -> str
+    (if (fx>= i end)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte s i))
+             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+        (ascii-lower-loop s (fx+ i 1) end (cons (bytes-byte lb) acc)))))
+
+  ;; Returns the index of the first non-OWS (SP/HTAB) byte in s[i..end).
+  (def- skip-ows-left ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (skip-ows-left s (fx+ i 1) end)
+      i))
+
+  ;; Returns the exclusive end index after stripping trailing OWS (SP/HTAB) in s[start..end).
+  (def- skip-ows-right ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx> end start)
+             (let ((b (byte s (fx- end 1)))) (or (fx= b 32) (fx= b 9))))
+      (skip-ows-right s start (fx- end 1))
+      end))
+
+  ;; Trims leading and trailing OWS (SP/HTAB) from s[start..end).
+  (def- trim-ows ((s str) (start i64) (end i64)) -> str
+    (let* ((l (skip-ows-left s start end))
+           (r (skip-ows-right s l end)))
+      (sub s l r)))
+
+  ;; Scans s[i..end) for the first byte equal to target, returning its index or -1.
+  (def- find-byte ((s str) (i i64) (end i64) (target i64)) -> i64
+    (cond
+      ((fx>= i end) -1)
+      ((fx= (byte s i) target) i)
+      (t (find-byte s (fx+ i 1) end target))))
+
+  ;; Scans s[i..end) for strict CRLF: returns (ok . cr-idx), (need . 0), or (err . 400) on bare CR/LF.
+  (def- find-strict-crlf ((s str) (i i64) (end i64)) -> (pair sym i64)
+    (if (fx>= i end)
+      (cons 'need 0)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (cons 'err 400))
+          ((fx= b 13)
+           (cond
+             ((fx>= (fx+ i 1) end) (cons 'need 0))
+             ((fx= (byte s (fx+ i 1)) 10) (cons 'ok i))
+             (t (cons 'err 400))))
+          (t (find-strict-crlf s (fx+ i 1) end))))))
+
+  ;; Parses a strict non-negative ASCII decimal integer in s[i..end), returning nil on invalid/overflow.
+  (def- parse-uint-loop ((s str) (i i64) (end i64) (acc i64)) -> (? i64)
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((d (fx- b 48)))
+            (if (fx> acc (fx/ (fx- 1152921504606846975 d) 10))
+              nil
+              (parse-uint-loop s (fx+ i 1) end (fx+ (fx* acc 10) d))))
+          nil))))
+
+  ;; Parses a strict RFC 9112 Content-Length value: digits only, non-empty, <= max-body-bytes.
+  ;; Returns (ok . n), (err . 400) on malformed/negative/overflow, or (err . 413) if > max-body.
+  (def parse-content-length ((raw str) (max-body i64)) -> (pair sym i64)
+    (let ((n (len raw)))
+      (if (fx= n 0)
+        (cons 'err 400)
+        (let ((v (parse-uint-loop raw 0 n 0)))
+          (cond
+            ((null v) (cons 'err 400))
+            ((fx> v max-body) (cons 'err 413))
+            (t (cons 'ok v)))))))
+
+  ;; Converts an ASCII hex digit byte to 0..15, or -1 if not hex.
+  (def- hex-digit ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Accumulates 1..15 hex digits from s[i..end) without overflow, returning nil on invalid input.
+  (def- parse-hex-loop ((s str) (i i64) (end i64) (digits i64) (acc i64)) -> (? i64)
+    (if (fx>= i end)
+      (if (fx> digits 0) acc nil)
+      (let ((d (hex-digit (byte s i))))
+        (if (or (fx< d 0) (fx>= digits 15))
+          nil
+          (parse-hex-loop s (fx+ i 1) end (fx+ digits 1) (fx+ (fx* acc 16) d))))))
+
+  ;; Parses a chunk-size line (without trailing CRLF), allowing optional ";ext" with no CTL bytes.
+  ;; Returns (ok . chunk-size) or (err . 400).
+  (def parse-chunk-size-line ((line str)) -> (pair sym i64)
+    (let* ((n (len line))
+           (semi (find-byte line 0 n 59))
+           (hex-end (if (fx>= semi 0) semi n)))
+      (cond
+        ((fx= hex-end 0) (cons 'err 400))
+        ((and (fx>= semi 0) (not (valid-hdr-val-p line semi n))) (cons 'err 400))
+        (t (let ((v (parse-hex-loop line 0 hex-end 0 0)))
+             (if (null v) (cons 'err 400) (cons 'ok v)))))))
+
+  ;; Checks whether a comma-separated header value contains an exact ASCII case-insensitive token.
+  (def- header-has-token-ci-p ((val str) (tok str)) -> bool
+    (let ((n (len val)))
+      (header-token-scan val 0 n (ascii-lower-loop tok 0 (len tok) nil))))
+
+  ;; Scans comma-delimited tokens in val[i..n) for an exact match against lowercased tok.
+  (def- header-token-scan ((val str) (i i64) (n i64) (tok str)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((c (find-byte val i n 44))
+             (seg-end (if (fx>= c 0) c n))
+             (seg (trim-ows val i seg-end))
+             (low (ascii-lower-loop seg 0 (len seg) nil)))
+        (cond
+          ((equal low tok) t)
+          ((fx>= c 0) (header-token-scan val (fx+ c 1) n tok))
+          (t nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request-line & header-block parser (strict RFC 9112)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses "METHOD SP TARGET SP HTTP/1.x" strictly, returning (ok . (list method path query ver)) or (err . code).
+  (def- parse-request-line ((buf str) (end i64)) -> (pair sym any)
+    (let ((sp1 (find-byte buf 0 end 32)))
+      (if (fx<= sp1 0)
+        (cons 'err 400)
+        (let ((sp2 (find-byte buf (fx+ sp1 1) end 32)))
+          (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= (find-byte buf (fx+ sp2 1) end 32) 0))
+            (cons 'err 400)
+            (let ((m-ok (valid-token-p buf 0 sp1))
+                  (t-ok (valid-target-p buf (fx+ sp1 1) sp2))
+                  (ver (sub buf (fx+ sp2 1) end)))
+              (cond
+                ((or (not m-ok) (not t-ok)) (cons 'err 400))
+                ((or (equal ver "HTTP/1.1") (equal ver "HTTP/1.0"))
+                 (let* ((method (sub buf 0 sp1))
+                        (target (sub buf (fx+ sp1 1) sp2))
+                        (qm (find-byte target 0 (len target) 63))
+                        (path (if (fx>= qm 0) (sub target 0 qm) target))
+                        (query (if (fx>= qm 0) (sub target (fx+ qm 1) (len target)) "")))
+                   (cons 'ok (list method path query ver))))
+                ((and (fx= (len ver) 8) (equal (sub ver 0 5) "HTTP/")
+                      (fx= (byte ver 6) 46)
+                      (fx>= (byte ver 5) 48) (fx<= (byte ver 5) 57)
+                      (fx>= (byte ver 7) 48) (fx<= (byte ver 7) 57))
+                 (cons 'err 505))
+                (t (cons 'err 400)))))))))
+
+  ;; Parses header lines from buf[pos..end) until empty CRLF. Enforces RFC 9112 anti-smuggling rules.
+  (def- parse-headers-loop ((buf str) (pos i64) (end i64) (count i64) (max-hdrs i64)
+                            (max-body i64) (hdrs (map str str))
+                            (seen-cl bool) (cl-val i64) (seen-te bool) (seen-host bool)) -> (pair sym any)
+    (let ((cr (find-strict-crlf buf pos end)))
+      (cond
+        ((eq (car cr) 'err) (cons 'err 400))
+        ((eq (car cr) 'need) (cons 'need 0))
+        ((fx= (cdr cr) pos)
+         (cons 'ok (list (fx+ pos 2) hdrs seen-cl cl-val seen-te seen-host)))
+        ((fx>= count max-hdrs) (cons 'err 431))
+        (t
+         (let* ((line-end (cdr cr))
+                (first-b (byte buf pos)))
+           (if (or (fx= first-b 32) (fx= first-b 9))
+             (cons 'err 400)
+             (let ((colon (find-byte buf pos line-end 58)))
+               (if (or (fx<= colon pos) (not (valid-token-p buf pos colon)))
+                 (cons 'err 400)
+                 (let ((val-ok (valid-hdr-val-p buf (fx+ colon 1) line-end)))
+                   (if (not val-ok)
+                     (cons 'err 400)
+                     (let* ((name (ascii-lower-loop buf pos colon nil))
+                            (val (trim-ows buf (fx+ colon 1) line-end))
+                            (next-pos (fx+ line-end 2)))
+                       (cond
+                         ((equal name "content-length")
+                          (if (or seen-cl seen-te)
+                            (cons 'err 400)
+                            (let ((pc (parse-content-length val max-body)))
+                              (if (eq (car pc) 'err)
+                                pc
+                                (parse-headers-loop buf next-pos end (fx+ count 1) max-hdrs max-body
+                                                    (put hdrs name val) t (cdr pc) seen-te seen-host)))))
+                         ((equal name "transfer-encoding")
+                          (if (or seen-te seen-cl (not (equal (ascii-lower-loop val 0 (len val) nil) "chunked")))
+                            (cons 'err 400)
+                            (parse-headers-loop buf next-pos end (fx+ count 1) max-hdrs max-body
+                                                (put hdrs name "chunked") seen-cl cl-val t seen-host)))
+                         ((equal name "host")
+                          (if (or seen-host (fx= (len val) 0))
+                            (cons 'err 400)
+                            (parse-headers-loop buf next-pos end (fx+ count 1) max-hdrs max-body
+                                                (put hdrs name val) seen-cl cl-val seen-te t)))
+                         (t
+                          (let ((merged (if (has hdrs name) (cat (get hdrs name) ", " val) val)))
+                            (parse-headers-loop buf next-pos end (fx+ count 1) max-hdrs max-body
+                                                (put hdrs name merged) seen-cl cl-val seen-te seen-host)))))))))))))))
+
+  ;; Parses an HTTP/1.x request head from buf according to cfg caps.
+  ;; Returns (need . 0), (err . status-code), or (ok . head-map).
+  (def parse-request-head ((buf str) (cfg Http1Cfg)) -> (pair sym any)
+    (let* ((n (len buf))
+           (rl-cap (http1cfg-max-req-line-bytes cfg))
+           (hb-cap (http1cfg-max-header-bytes cfg))
+           (rl-scan-end (if (fx> n (fx+ rl-cap 2)) (fx+ rl-cap 2) n))
+           (rl-cr (find-strict-crlf buf 0 rl-scan-end)))
+      (cond
+        ((eq (car rl-cr) 'err) (cons 'err 400))
+        ((eq (car rl-cr) 'need)
+         (if (fx> n rl-cap) (cons 'err 414) (cons 'need 0)))
+        ((fx> (cdr rl-cr) rl-cap) (cons 'err 414))
+        (t
+         (let ((rl (parse-request-line buf (cdr rl-cr))))
+           (if (eq (car rl) 'err)
+             rl
+             (let* ((rl-info (cdr rl))
+                    (ver (nth 3 rl-info))
+                    (hdr-scan-end (if (fx> n hb-cap) hb-cap n))
+                    (hr (parse-headers-loop buf (fx+ (cdr rl-cr) 2) hdr-scan-end 0
+                                            (http1cfg-max-headers cfg) (http1cfg-max-body-bytes cfg)
+                                            (map) nil 0 nil nil)))
+               (cond
+                 ((eq (car hr) 'err) hr)
+                 ((eq (car hr) 'need)
+                  (if (fx>= n hb-cap) (cons 'err 431) (cons 'need 0)))
+                 (t
+                  (let* ((hinfo (cdr hr))
+                         (body-start (nth 0 hinfo))
+                         (hdrs (nth 1 hinfo))
+                         (seen-cl (nth 2 hinfo))
+                         (cl-val (nth 3 hinfo))
+                         (seen-te (nth 4 hinfo))
+                         (seen-host (nth 5 hinfo)))
+                    (cond
+                      ((and (equal ver "HTTP/1.0") seen-te) (cons 'err 400))
+                      ((and (equal ver "HTTP/1.1") (not seen-host)) (cons 'err 400))
+                      (t (cons 'ok (map ':method (nth 0 rl-info)
+                                        ':path (nth 1 rl-info)
+                                        ':query (nth 2 rl-info)
+                                        ':version ver
+                                        ':headers hdrs
+                                        ':body-start body-start
+                                        ':seen-cl seen-cl
+                                        ':cl-val cl-val
+                                        ':seen-te seen-te))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Deadline-bounded socket reader & chunked body decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns remaining milliseconds until deadline-ns, clamped to >= 0.
+  (def- remaining-ms ((deadline-ns i64)) -> i64 !io
+    (let ((diff (fx- deadline-ns (net/acr-monotonic-ns))))
+      (if (fx<= diff 0) 0 (fx+ (fx/ diff 1000000) 1))))
+
+  ;; Reads one chunk from fd within deadline-ns: returns (ok . str), (eof . ""), or (timeout . 408).
+  (def- read-more-bounded! ((fd i64) (max-bytes i64) (deadline-ns i64)) -> (pair sym any) !io
+    (let ((rem (remaining-ms deadline-ns)))
+      (if (fx<= rem 0)
+        (cons 'timeout 408)
+        (let ((chunk (net/acr-tcp-read-opt fd max-bytes rem)))
+          (cond
+            ((null chunk)
+             (if (fx<= (fx- deadline-ns (net/acr-monotonic-ns)) 5000000)
+               (cons 'timeout 408)
+               (cons 'eof "")))
+            ((fx= (len chunk) 0) (cons 'eof ""))
+            (t (cons 'ok chunk)))))))
+
+  ;; Incrementally scans buf[i..end) for CRLFCRLF (>= 0), bare CR/LF (-2), or incomplete (-1).
+  (def- scan-head-delim ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10)
+           (if (or (fx= i 0) (not (fx= (byte s (fx- i 1)) 13)))
+             -2
+             (scan-head-delim s (fx+ i 1) end)))
+          ((fx= b 13)
+           (cond
+             ((fx>= (fx+ i 1) end) -1)
+             ((not (fx= (byte s (fx+ i 1)) 10)) -2)
+             ((fx= i 0) 0)
+             ((and (fx< (fx+ i 3) end)
+                   (fx= (byte s (fx+ i 2)) 13)
+                   (fx= (byte s (fx+ i 3)) 10))
+              i)
+             (t (scan-head-delim s (fx+ i 2) end))))
+          (t (scan-head-delim s (fx+ i 1) end))))))
+
+  ;; Reads bytes into buf until CRLFCRLF (or cap/framing error), then parses the request head once.
+  (def- read-head-loop! ((fd i64) (buf str) (scan-from i64) (cfg Http1Cfg) (deadline-ns i64)) -> (pair sym any) !io
+    (let* ((n (len buf))
+           (hb-cap (http1cfg-max-header-bytes cfg))
+           (rl-cap (http1cfg-max-req-line-bytes cfg))
+           (ready (or (fx>= n hb-cap)
+                      (and (fx> n rl-cap) (fx< (find-byte buf 0 (fx+ rl-cap 1) 10) 0))
+                      (not (fx= (scan-head-delim buf scan-from n) -1)))))
+      (if ready
+        (let ((pr (parse-request-head buf cfg)))
+          (if (not (eq (car pr) 'need))
+            (cons (car pr) (cons (cdr pr) buf))
+            (let ((r (read-more-bounded! fd 8192 deadline-ns)))
+              (if (not (eq (car r) 'ok))
+                r
+                (let ((next-scan (if (fx> n 3) (fx- n 3) 0)))
+                  (read-head-loop! fd (cat buf (cdr r)) next-scan cfg deadline-ns))))))
+        (let ((r (read-more-bounded! fd 8192 deadline-ns)))
+          (if (not (eq (car r) 'ok))
+            r
+            (let ((next-scan (if (fx> n 3) (fx- n 3) 0)))
+              (read-head-loop! fd (cat buf (cdr r)) next-scan cfg deadline-ns)))))))
+
+  ;; Accumulates exactly need bytes starting from buf, returning (ok . (body . leftover)) or err/timeout/eof.
+  (def- read-exact-loop! ((fd i64) (need i64) (have i64) (chunks (list str)) (deadline-ns i64)) -> (pair sym any) !io
+    (if (fx>= have need)
+      (let* ((full (bytes-concat (reverse chunks)))
+             (body (sub full 0 need))
+             (rest (sub full need (len full))))
+        (cons 'ok (cons body rest)))
+      (let* ((want (fx- need have))
+             (step (if (fx> want 65536) 65536 want))
+             (r (read-more-bounded! fd step deadline-ns)))
+        (if (not (eq (car r) 'ok))
+          r
+          (let ((c (cdr r)))
+            (read-exact-loop! fd need (fx+ have (len c)) (cons c chunks) deadline-ns))))))
+
+  ;; Reads one strict CRLF-terminated line from buf/fd up to max-len bytes.
+  (def- read-crlf-line! ((fd i64) (buf str) (max-len i64) (deadline-ns i64)) -> (pair sym any) !io
+    (let* ((n (len buf))
+           (lim (if (fx> n (fx+ max-len 2)) (fx+ max-len 2) n))
+           (cr (find-strict-crlf buf 0 lim)))
+      (cond
+        ((eq (car cr) 'err) (cons 'err 400))
+        ((eq (car cr) 'ok)
+         (if (fx> (cdr cr) max-len)
+           (cons 'err 400)
+           (cons 'ok (cons (sub buf 0 (cdr cr)) (sub buf (fx+ (cdr cr) 2) n)))))
+        ((fx> n max-len) (cons 'err 400))
+        (t
+         (let ((r (read-more-bounded! fd 4096 deadline-ns)))
+           (if (not (eq (car r) 'ok))
+             r
+             (read-crlf-line! fd (cat buf (cdr r)) max-len deadline-ns)))))))
+
+  ;; Validates one RFC 9112 header/trailer field line (no obs-fold, valid tchar name, colon, valid value).
+  (def- valid-header-line-p ((line str)) -> bool
+    (let ((n (len line)))
+      (if (fx<= n 0)
+        nil
+        (let ((first-b (byte line 0)))
+          (if (or (fx= first-b 32) (fx= first-b 9))
+            nil
+            (let ((colon (find-byte line 0 n 58)))
+              (and (fx> colon 0)
+                   (valid-token-p line 0 colon)
+                   (valid-hdr-val-p line (fx+ colon 1) n))))))))
+
+  ;; Consumes chunked trailer lines until an empty CRLF line, enforcing RFC 9112 field syntax and caps.
+  (def- read-trailers-loop! ((fd i64) (buf str) (count i64) (max-hdrs i64) (deadline-ns i64)) -> (pair sym any) !io
+    (let ((lr (read-crlf-line! fd buf 4096 deadline-ns)))
+      (if (not (eq (car lr) 'ok))
+        lr
+        (let ((line (car (cdr lr)))
+              (rest (cdr (cdr lr))))
+          (cond
+            ((fx= (len line) 0) (cons 'ok rest))
+            ((fx>= count max-hdrs) (cons 'err 431))
+            ((not (valid-header-line-p line)) (cons 'err 400))
+            (t (read-trailers-loop! fd rest (fx+ count 1) max-hdrs deadline-ns)))))))
+
+  ;; Decodes an RFC 9112 chunked transfer body with strict CRLF, hex, and max-body-bytes enforcement.
+  (def- read-chunked-loop! ((fd i64) (buf str) (acc (list str)) (total i64)
+                            (cfg Http1Cfg) (deadline-ns i64)) -> (pair sym any) !io
+    (let ((lr (read-crlf-line! fd buf 4096 deadline-ns)))
+      (if (not (eq (car lr) 'ok))
+        lr
+        (let* ((line (car (cdr lr)))
+               (rest (cdr (cdr lr)))
+               (cs (parse-chunk-size-line line)))
+          (if (eq (car cs) 'err)
+            cs
+            (let ((sz (cdr cs)))
+              (cond
+                ((fx= sz 0)
+                 (let ((tr (read-trailers-loop! fd rest 0 (http1cfg-max-headers cfg) deadline-ns)))
+                   (if (not (eq (car tr) 'ok))
+                     tr
+                     (cons 'ok (cons (bytes-concat (reverse acc)) (cdr tr))))))
+                ((fx> sz (fx- (http1cfg-max-body-bytes cfg) total))
+                 (cons 'err 413))
+                (t
+                 (let ((er (read-exact-loop! fd (fx+ sz 2) (len rest) (list rest) deadline-ns)))
+                   (if (not (eq (car er) 'ok))
+                     er
+                     (let* ((chunk-crlf (car (cdr er)))
+                            (after (cdr (cdr er))))
+                       (if (and (fx= (byte chunk-crlf sz) 13) (fx= (byte chunk-crlf (fx+ sz 1)) 10))
+                         (read-chunked-loop! fd after (cons (sub chunk-crlf 0 sz) acc)
+                                             (fx+ total sz) cfg deadline-ns)
+                         (cons 'err 400)))))))))))))
+
+  ;; Reads the request body according to parsed Content-Length / Transfer-Encoding framing.
+  (def- read-body! ((fd i64) (head map) (rest str) (cfg Http1Cfg) (deadline-ns i64)) -> (pair sym any) !io
+    (cond
+      ((get head ':seen-te)
+       (read-chunked-loop! fd rest nil 0 cfg deadline-ns))
+      ((get head ':seen-cl)
+       (let ((cl (get head ':cl-val)))
+         (if (fx= cl 0)
+           (cons 'ok (cons "" rest))
+           (read-exact-loop! fd cl (len rest) (list rest) deadline-ns))))
+      (t (cons 'ok (cons "" rest)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Response serialization & safe write
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strips CR and LF bytes from a response header string to prevent response splitting.
+  (def- sanitize-hdr ((s str)) -> str
+    (sanitize-hdr-loop s 0 (len s) nil))
+
+  ;; Accumulates non-CR/LF bytes of s[i..n).
+  (def- sanitize-hdr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (byte s i)))
+        (if (or (fx= b 13) (fx= b 10) (fx= b 0))
+          (sanitize-hdr-loop s (fx+ i 1) n acc)
+          (sanitize-hdr-loop s (fx+ i 1) n (cons (bytes-byte b) acc))))))
+
+  ;; Returns t if response headers map specifies Connection: close (case-insensitive).
+  (def- resp-wants-close-p ((hdrs map) (ks (list str))) -> bool
+    (if (null ks)
+      nil
+      (let* ((k (car ks))
+             (lk (ascii-lower-loop k 0 (len k) nil)))
+        (if (and (equal lk "connection") (header-has-token-ci-p (str (get hdrs k)) "close"))
+          t
+          (resp-wants-close-p hdrs (cdr ks))))))
+
+  ;; Formats non-framing response headers (skipping connection/content-length/transfer-encoding).
+  (def- format-resp-hdrs ((hdrs map) (ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (lk (ascii-lower-loop k 0 (len k) nil)))
+        (if (or (equal lk "connection") (equal lk "content-length") (equal lk "transfer-encoding"))
+          (format-resp-hdrs hdrs (cdr ks) acc)
+          (let ((v (get hdrs k)))
+            (if (null v)
+              (format-resp-hdrs hdrs (cdr ks) acc)
+              (format-resp-hdrs hdrs (cdr ks)
+                                (cons (cat (sanitize-hdr k) ": " (sanitize-hdr (str v)) "\r\n") acc))))))))
+
+  ;; Serializes an HTTP/1.1 response (suppressing body bytes for HEAD and 1xx/204/304).
+  (def- encode-response ((method str) (resp map) (keep-alive bool)) -> str
+    (let* ((raw-st (if (and (mapp resp) (has resp ':status)) (get resp ':status) 200))
+           (status (if (and (fixnump raw-st) (fx>= raw-st 100) (fx<= raw-st 999)) raw-st 200))
+           (hdrs (if (and (mapp resp) (has resp ':headers) (mapp (get resp ':headers))) (get resp ':headers) (map)))
+           (body-raw (if (and (mapp resp) (has resp ':body) (stringp (get resp ':body))) (get resp ':body) ""))
+           (no-body (status-no-body-p status))
+           (is-head (equal method "HEAD"))
+           (head-line (cat "HTTP/1.1 " (str status) " " (status-reason status) "\r\n"))
+           (hdr-lines (reverse (format-resp-hdrs hdrs (map-keys hdrs) nil)))
+           (cl-line (if no-body "" (cat "Content-Length: " (str (len body-raw)) "\r\n")))
+           (conn-line (if keep-alive "Connection: keep-alive\r\n" "Connection: close\r\n"))
+           (wire-body (if (or no-body is-head) "" body-raw)))
+      (bytes-concat (cons head-line (append hdr-lines (list cl-line conn-line "\r\n" wire-body))))))
+
+  ;; Discards unread client bytes until EOF, a 20 ms lull, or deadline-ns (RFC 9112 Section 9.6).
+  (def- linger-drain-loop! ((fd i64) (deadline-ns i64)) -> bool !io
+    (let ((rem (remaining-ms deadline-ns)))
+      (if (fx<= rem 0)
+        nil
+        (let ((chunk (net/acr-tcp-read-opt fd 65536 (if (fx< rem 20) rem 20))))
+          (if (or (null chunk) (fx= (len chunk) 0))
+            t
+            (linger-drain-loop! fd deadline-ns))))))
+
+  ;; Briefly drains unread client bytes after an error response so TCP RST does not drop the response.
+  (def- linger-drain! ((fd i64) (first-ms i64)) -> bool !io
+    (let ((first (net/acr-tcp-read-opt fd 65536 first-ms)))
+      (if (or (null first) (fx= (len first) 0))
+        t
+        (linger-drain-loop! fd (fx+ (net/acr-monotonic-ns) 150000000)))))
+
+  ;; Sends an HTTP error response with Connection: close and bounded linger-drain on framing/size errors.
+  (def- send-error-close! ((fd i64) (code i64) (w-tmo i64)) -> bool !io
+    (let* ((resp (http1-response code (map "content-type" "text/plain; charset=utf-8") (status-reason code)))
+           (wire (encode-response "GET" resp nil))
+           (w (net/acr-tcp-write-opt fd wire w-tmo))
+           (ok (and (not (null w)) (fx> w 0))))
+      (if (and ok (or (fx= code 400) (fx= code 413) (fx= code 414) (fx= code 431)))
+        (linger-drain! fd 10)
+        nil)
+      ok))
+
+  ;; Computes whether the connection stays open after this request/response pair.
+  (def- compute-keep-alive ((ver str) (req-hdrs map) (resp-hdrs map) (req-n i64) (cfg Http1Cfg)) -> bool
+    (let* ((req-conn (map-get-or req-hdrs "connection" ""))
+           (req-close (header-has-token-ci-p req-conn "close"))
+           (req-ka (header-has-token-ci-p req-conn "keep-alive"))
+           (resp-close (resp-wants-close-p resp-hdrs (map-keys resp-hdrs))))
+      (and (not req-close)
+           (not resp-close)
+           (fx< req-n (http1cfg-max-requests-per-conn cfg))
+           (if (equal ver "HTTP/1.1") t req-ka))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Per-connection actor loop, acceptor, and connection manager
+  ;; ---------------------------------------------------------------------------
+
+  ;; Serves persistent HTTP/1.1 requests on fd until EOF, timeout, protocol error, or close.
+  (def- (conn-loop !e) ((fd i64) (buf str) (req-n i64)
+                        (handler (fn (map) map !e)) (cfg Http1Cfg)) -> bool (!io !e !try)
+    (let ((init-buf
+            (if (fx> (len buf) 0)
+              (cons 'ok buf)
+              (let ((c (net/acr-tcp-read-opt fd 8192 (http1cfg-keep-alive-timeout-ms cfg))))
+                (cond
+                  ((or (null c) (fx= (len c) 0)) (cons 'eof ""))
+                  (t (cons 'ok c)))))))
+      (if (not (eq (car init-buf) 'ok))
+        t
+        (let* ((deadline-ns (fx+ (net/acr-monotonic-ns) (fx* (http1cfg-read-timeout-ms cfg) 1000000)))
+               (hr (read-head-loop! fd (cdr init-buf) 0 cfg deadline-ns)))
+          (cond
+            ((eq (car hr) 'eof) t)
+            ((eq (car hr) 'timeout) (send-error-close! fd 408 (http1cfg-write-timeout-ms cfg)) t)
+            ((eq (car hr) 'err) (send-error-close! fd (car (cdr hr)) (http1cfg-write-timeout-ms cfg)) t)
+            (t
+             (let* ((head (car (cdr hr)))
+                    (full-buf (cdr (cdr hr)))
+                    (bstart (get head ':body-start))
+                    (rest0 (sub full-buf bstart (len full-buf)))
+                    (br (read-body! fd head rest0 cfg deadline-ns)))
+               (cond
+                 ((eq (car br) 'eof) t)
+                 ((eq (car br) 'timeout) (send-error-close! fd 408 (http1cfg-write-timeout-ms cfg)) t)
+                 ((eq (car br) 'err) (send-error-close! fd (cdr br) (http1cfg-write-timeout-ms cfg)) t)
+                 (t
+                  (let* ((body (car (cdr br)))
+                         (leftover (cdr (cdr br)))
+                         (method (get head ':method))
+                         (ver (get head ':version))
+                         (rhdrs (get head ':headers))
+                         (req (map ':method method
+                                   ':path (get head ':path)
+                                   ':query (get head ':query)
+                                   ':version ver
+                                   ':headers rhdrs
+                                   ':body body
+                                   ':fd fd
+                                   ':keep-alive (equal ver "HTTP/1.1")))
+                         (tr (xa-try (lambda () (handler req))))
+                         (resp (if (eq (at tr 0) 'ok) (at tr 1) (http1-json 500 "{\"error\":\"internal server error\"}")))
+                         (res-hdrs (if (and (mapp resp) (has resp ':headers) (mapp (get resp ':headers)))
+                                     (get resp ':headers) (map)))
+                         (ka (and (eq (at tr 0) 'ok)
+                                  (compute-keep-alive ver rhdrs res-hdrs (fx+ req-n 1) cfg)))
+                         (wire (encode-response method resp ka))
+                         (wr (net/acr-tcp-write-opt fd wire (http1cfg-write-timeout-ms cfg))))
+                    (if (and ka (not (null wr)) (fx> wr 0))
+                      (conn-loop fd leftover (fx+ req-n 1) handler cfg)
+                      t)))))))))))
+
+  ;; Wraps conn-loop to guarantee TCP socket close and manager notification on every exit path.
+  (def- (run-conn-actor! !e) ((fd i64) (handler (fn (map) map !e)) (cfg Http1Cfg) (mgr pid)) -> sym
+                             (!io !actors !e !try)
+    (xa-try (lambda () (conn-loop fd "" 0 handler cfg)))
+    (net/acr-tcp-close fd)
+    (send mgr (list 'closed (self)))
+    'done)
+
+  ;; Kills remaining connection actors and closes their sockets during forced shutdown drain expiry.
+  (def- kill-remaining-conns! ((conns (map pid i64)) (ks (list pid))) -> bool (!io !actors)
+    (if (null ks)
+      t
+      (let* ((cpid (car ks))
+             (cfd (get conns cpid)))
+        (sup/exit-actor cpid 'kill)
+        (if (fx>= cfd 0) (net/acr-tcp-close cfd) nil)
+        (kill-remaining-conns! conns (cdr ks)))))
+
+  ;; Drains queued 'accept sockets (and waits briefly for 'acc-stopped) so no late accepted fd is orphaned.
+  (def- drain-late-accepts! ((acc-done bool) (deadline-ns i64)) -> bool (!io !actors)
+    (let* ((wait-ms (if acc-done 0 (remaining-ms deadline-ns)))
+           (got (if (and (not acc-done) (fx<= wait-ms 0)) nil (recv-timeout wait-ms))))
+      (if (null got)
+        t
+        (let* ((msg (cdr got))
+               (tag (if (pairp msg) (car msg) nil)))
+          (cond
+            ((eq tag 'accept)
+             (net/acr-tcp-close (nth 1 msg))
+             (drain-late-accepts! acc-done deadline-ns))
+            ((eq tag 'acc-stopped)
+             (drain-late-accepts! t deadline-ns))
+            (t (drain-late-accepts! acc-done deadline-ns)))))))
+
+  ;; Waits briefly for 'down from killed connection actors while closing any late 'accept sockets.
+  (def- await-downs-and-drain! ((conns (map pid i64)) (acc-done bool) (deadline-ns i64)) -> bool (!io !actors)
+    (if (and (fx= (len conns) 0) acc-done)
+      (drain-late-accepts! t deadline-ns)
+      (let ((rem (remaining-ms deadline-ns)))
+        (if (fx<= rem 0)
+          (drain-late-accepts! t deadline-ns)
+          (let ((got (recv-timeout rem)))
+            (if (null got)
+              t
+              (let* ((msg (cdr got))
+                     (tag (if (pairp msg) (car msg) nil)))
+                (cond
+                  ((eq tag 'down)
+                   (let ((cpid (nth 1 msg)))
+                     (await-downs-and-drain! (if (has conns cpid) (del conns cpid) conns) acc-done deadline-ns)))
+                  ((eq tag 'accept)
+                   (net/acr-tcp-close (nth 1 msg))
+                   (await-downs-and-drain! conns acc-done deadline-ns))
+                  ((eq tag 'acc-stopped)
+                   (await-downs-and-drain! conns t deadline-ns))
+                  (t (await-downs-and-drain! conns acc-done deadline-ns))))))))))
+
+  ;; Manager actor tracking active connections, enforcing max-conns, and coordinating graceful stop.
+  (def- (mgr-loop !e) ((handler (fn (map) map !e)) (cfg Http1Cfg)
+                       (conns (map pid i64)) (active i64)
+                       (stopping bool) (acc-done bool) (waiter (? pid)) (drain-dl i64)) -> sym (!io !actors !e !try)
+    (let* ((msg (if (and stopping (fx> active 0))
+                  (let ((rem (remaining-ms drain-dl)))
+                    (if (fx<= rem 0)
+                      (list 'drain-expired)
+                      (let ((g (recv-timeout rem)))
+                        (if (null g) (list 'drain-expired) (cdr g)))))
+                  (recv)))
+           (tag (if (pairp msg) (car msg) nil)))
+      (cond
+        ((eq tag 'acc-stopped)
+         (mgr-loop handler cfg conns active stopping t waiter drain-dl))
+        ((eq tag 'accept)
+         (let ((cfd (nth 1 msg)))
+           (cond
+             (stopping
+              (net/acr-tcp-close cfd)
+              (mgr-loop handler cfg conns active stopping acc-done waiter drain-dl))
+             ((fx>= active (http1cfg-max-conns cfg))
+              (spawn (lambda () (send-error-close! cfd 503 500) (net/acr-tcp-close cfd) 'rej) nil)
+              (mgr-loop handler cfg conns active stopping acc-done waiter drain-dl))
+             (t
+              (let* ((me (self))
+                     (cpid (spawn (lambda () (run-conn-actor! cfd handler cfg me)) nil)))
+                (monitor cpid)
+                (mgr-loop handler cfg (put conns cpid cfd) (fx+ active 1) stopping acc-done waiter drain-dl))))))
+        ((or (eq tag 'closed) (eq tag 'down))
+         (let ((cpid (nth 1 msg)))
+           (if (not (has conns cpid))
+             (mgr-loop handler cfg conns active stopping acc-done waiter drain-dl)
+             (let* ((fd (get conns cpid))
+                    (_c (if (eq tag 'down) (net/acr-tcp-close fd) t))
+                    (conns2 (del conns cpid))
+                    (act2 (fx- active 1)))
+               (if (and stopping (fx<= act2 0))
+                 (progn
+                   (drain-late-accepts! acc-done (fx+ (net/acr-monotonic-ns) 200000000))
+                   (if (not (null waiter)) (send waiter (list 'http1-stopped)) nil)
+                   'stopped)
+                 (mgr-loop handler cfg conns2 act2 stopping acc-done waiter drain-dl))))))
+        ((eq tag 'stop)
+         (let ((w (nth 1 msg)))
+           (if (fx<= active 0)
+             (progn
+               (drain-late-accepts! acc-done (fx+ (net/acr-monotonic-ns) 200000000))
+               (send w (list 'http1-stopped))
+               'stopped)
+             (mgr-loop handler cfg conns active t acc-done w (fx+ (net/acr-monotonic-ns) 2000000000)))))
+        ((eq tag 'drain-expired)
+         (kill-remaining-conns! conns (map-keys conns))
+         (await-downs-and-drain! conns acc-done (fx+ (net/acr-monotonic-ns) 250000000))
+         (if (not (null waiter)) (send waiter (list 'http1-stopped)) nil)
+         'stopped)
+        (t (mgr-loop handler cfg conns active stopping acc-done waiter drain-dl)))))
+
+  ;; Acceptor actor polling lfd and forwarding accepted sockets to mgr until stopped.
+  (def- accept-loop! ((lfd i64) (mgr pid)) -> sym (!io !actors)
+    (let ((stop-p (recv-match ((list 'stop) t) ((:after 0) nil))))
+      (if stop-p
+        (progn (send mgr (list 'acc-stopped)) 'stopped)
+        (let ((cfd (net/acr-tcp-accept-opt lfd 100)))
+          (if (not (null cfd))
+            (send mgr (list 'accept cfd))
+            nil)
+          (accept-loop! lfd mgr)))))
+
+  ;; Reads a positive integer option from opts map with a safe default.
+  (def- opt-pos-i64 ((opts (? map)) (key sym) (def-val i64)) -> i64
+    (if (and (mapp opts) (has opts key))
+      (let ((v (get opts key)))
+        (if (and (fixnump v) (fx> v 0)) v def-val))
+      def-val))
+
+  ;; Builds an Http1Cfg from an optional keyword map.
+  (def- build-cfg ((opts (? map))) -> Http1Cfg
+    (let ((rtmo (opt-pos-i64 opts ':read-timeout-ms 15000)))
+      (make-http1cfg
+        rtmo
+        (opt-pos-i64 opts ':keep-alive-timeout-ms rtmo)
+        (opt-pos-i64 opts ':write-timeout-ms 15000)
+        (opt-pos-i64 opts ':max-body-bytes 4194304)
+        (opt-pos-i64 opts ':max-req-line-bytes 8192)
+        (opt-pos-i64 opts ':max-headers 64)
+        (opt-pos-i64 opts ':max-header-bytes 32768)
+        (opt-pos-i64 opts ':max-conns 256)
+        (opt-pos-i64 opts ':max-requests-per-conn 10000))))
+
+  ;; Starts a hardened plain HTTP/1.1 keep-alive server on port (0 for ephemeral), returning nil on bind failure.
+  (def (http1-start !e) ((port i64) (handler (fn (map) map !e)) (opts (? map))) -> (? Http1Server)
+                        (!io !actors !e !try)
+    (let ((lp (net/acr-tcp-listen-opt port)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (bound-port (cdr lp))
+               (cfg (build-cfg opts))
+               (mgr (spawn (lambda () (mgr-loop handler cfg (map) 0 nil nil nil 0)) nil))
+               (acc (spawn (lambda () (accept-loop! lfd mgr)) nil)))
+          (make-http1server lfd bound-port mgr acc)))))
+
+  ;; Returns the bound TCP port of a running Http1Server handle.
+  (def http1-port ((srv (? Http1Server))) -> i64
+    (if (null srv)
+      (error "http1-port: nil server handle")
+      (http1server-port srv)))
+
+  ;; Gracefully stops the server, closing the listener and draining active connections.
+  (def http1-stop ((srv (? Http1Server))) -> bool (!io !actors)
+    (if (null srv)
+      nil
+      (let ((me (self)))
+        (send (http1server-acc srv) (list 'stop))
+        (net/acr-tcp-close (http1server-lfd srv))
+        (send (http1server-mgr srv) (list 'stop me))
+        (recv-match
+          ((list 'http1-stopped) t)
+          ((:after 5000) nil))))))

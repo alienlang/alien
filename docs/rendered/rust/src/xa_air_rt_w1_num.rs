@@ -3718,13 +3718,8 @@ fn xa_air_rt_w1n_flt_part_2() -> Val {
                         ]
                     ],
                     vec![
-                        sym("let*"),
+                        sym("let"),
                         vec![
-                            vec![
-                                sym("qvr0"),
-                                sym("i64"),
-                                vec![sym("shr"), vec![sym("umulh"), sym("vr"), -3689348814741910323], 3]
-                            ],
                             vec![
                                 sym("qvp2"),
                                 sym("i64"),
@@ -3745,14 +3740,14 @@ fn xa_air_rt_w1n_flt_part_2() -> Val {
                                     vec![
                                         sym("qvr1"),
                                         sym("i64"),
-                                        vec![sym("shr"), vec![sym("umulh"), sym("qvr0"), -3689348814741910323], 3]
+                                        vec![sym("shr"), vec![sym("umulh"), vec![sym("shr"), sym("vr"), 2], 2951479051793528259], 2]
                                     ],
                                     vec![
                                         sym("ru1"),
                                         sym("i64"),
                                         vec![
                                             sym("select"),
-                                            vec![sym("u>="), vec![sym("-"), sym("qvr0"), vec![sym("*"), sym("qvr1"), 10]], 5],
+                                            vec![sym("u>="), vec![sym("-"), sym("vr"), vec![sym("*"), sym("qvr1"), 100]], 50],
                                             1,
                                             0
                                         ]
@@ -3775,10 +3770,10 @@ fn xa_air_rt_w1n_flt_part_2() -> Val {
                         vec![
                             sym("tailcall"),
                             "rt_w1n_ryu_shorten_long",
-                            vec![sym("shr"), vec![sym("umulh"), sym("qvr0"), -3689348814741910323], 3],
-                            sym("qvp1"),
-                            sym("qvm1"),
-                            vec![sym("+"), sym("jf"), 131072],
+                            sym("vr"),
+                            sym("qvp2"),
+                            sym("qvm2"),
+                            vec![sym("+"), vec![sym("and"), sym("jf"), -16], 196608],
                             sym("buf")
                         ]
                     ]
@@ -3808,53 +3803,32 @@ fn xa_air_rt_w1n_flt_part_3() -> Val {
             vec![
                 sym("let"),
                 vec![
-                    vec![sym("vr"), sym("i64"), sym("vr_in")],
                     vec![sym("vp"), sym("i64"), sym("vp_in")],
                     vec![sym("vm"), sym("i64"), sym("vm_in")],
-                    vec![sym("jf"), sym("i64"), sym("jf_in")],
-                    vec![sym("round_up"), sym("i64"), 0]
+                    vec![sym("jf"), sym("i64"), sym("jf_in")]
                 ],
                 vec![
-                    sym("while"),
-                    vec![sym("=="), 1, 1],
+                    sym("let"),
                     vec![
-                        sym("let"),
                         vec![
-                            vec![
-                                sym("qvp"),
-                                sym("i64"),
-                                vec![sym("shr"), vec![sym("umulh"), sym("vp"), -6067343680855748867], 26]
-                            ],
-                            vec![
-                                sym("qvm"),
-                                sym("i64"),
-                                vec![sym("shr"), vec![sym("umulh"), sym("vm"), -6067343680855748867], 26]
-                            ]
+                            sym("qvp"),
+                            sym("i64"),
+                            vec![sym("shr"), vec![sym("umulh"), sym("vp"), -6067343680855748867], 26]
                         ],
-                        vec![sym("if"), vec![sym("u<="), sym("qvp"), sym("qvm")], vec![sym("break")]],
                         vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("qvr"),
-                                    sym("i64"),
-                                    vec![sym("shr"), vec![sym("umulh"), sym("vr"), -6067343680855748867], 26]
-                                ]
-                            ],
-                            vec![
-                                sym("set!"),
-                                sym("round_up"),
-                                vec![
-                                    sym("select"),
-                                    vec![sym("u>="), vec![sym("-"), sym("vr"), vec![sym("*"), sym("qvr"), 100000000]], 50000000],
-                                    1,
-                                    0
-                                ]
-                            ],
-                            vec![sym("set!"), sym("vr"), sym("qvr")],
+                            sym("qvm"),
+                            sym("i64"),
+                            vec![sym("shr"), vec![sym("umulh"), sym("vm"), -6067343680855748867], 26]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("u>"), sym("qvp"), sym("qvm")],
+                        vec![
+                            sym("progn"),
                             vec![sym("set!"), sym("vp"), sym("qvp")],
                             vec![sym("set!"), sym("vm"), sym("qvm")],
-                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 524288]]
+                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 524296]]
                         ]
                     ]
                 ],
@@ -3876,28 +3850,10 @@ fn xa_air_rt_w1n_flt_part_3() -> Val {
                         sym("if"),
                         vec![sym("u>"), sym("qvp"), sym("qvm")],
                         vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("qvr"),
-                                    sym("i64"),
-                                    vec![sym("shr"), vec![sym("umulh"), sym("vr"), 3777893186295716171], 11]
-                                ]
-                            ],
-                            vec![
-                                sym("set!"),
-                                sym("round_up"),
-                                vec![
-                                    sym("select"),
-                                    vec![sym("u>="), vec![sym("-"), sym("vr"), vec![sym("*"), sym("qvr"), 10000]], 5000],
-                                    1,
-                                    0
-                                ]
-                            ],
-                            vec![sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             vec![sym("set!"), sym("vp"), sym("qvp")],
                             vec![sym("set!"), sym("vm"), sym("qvm")],
-                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 262144]]
+                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 262148]]
                         ]
                     ]
                 ],
@@ -3919,28 +3875,10 @@ fn xa_air_rt_w1n_flt_part_3() -> Val {
                         sym("if"),
                         vec![sym("u>"), sym("qvp"), sym("qvm")],
                         vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("qvr"),
-                                    sym("i64"),
-                                    vec![sym("shr"), vec![sym("umulh"), vec![sym("shr"), sym("vr"), 2], 2951479051793528259], 2]
-                                ]
-                            ],
-                            vec![
-                                sym("set!"),
-                                sym("round_up"),
-                                vec![
-                                    sym("select"),
-                                    vec![sym("u>="), vec![sym("-"), sym("vr"), vec![sym("*"), sym("qvr"), 100]], 50],
-                                    1,
-                                    0
-                                ]
-                            ],
-                            vec![sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             vec![sym("set!"), sym("vp"), sym("qvp")],
                             vec![sym("set!"), sym("vm"), sym("qvm")],
-                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 131072]]
+                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 131074]]
                         ]
                     ]
                 ],
@@ -3962,42 +3900,98 @@ fn xa_air_rt_w1n_flt_part_3() -> Val {
                         sym("if"),
                         vec![sym("u>"), sym("qvp"), sym("qvm")],
                         vec![
-                            sym("let"),
-                            vec![
-                                vec![
-                                    sym("qvr"),
-                                    sym("i64"),
-                                    vec![sym("shr"), vec![sym("umulh"), sym("vr"), -3689348814741910323], 3]
-                                ]
-                            ],
-                            vec![
-                                sym("set!"),
-                                sym("round_up"),
-                                vec![
-                                    sym("select"),
-                                    vec![sym("u>="), vec![sym("-"), sym("vr"), vec![sym("*"), sym("qvr"), 10]], 5],
-                                    1,
-                                    0
-                                ]
-                            ],
-                            vec![sym("set!"), sym("vr"), sym("qvr")],
+                            sym("progn"),
                             vec![sym("set!"), sym("vp"), sym("qvp")],
                             vec![sym("set!"), sym("vm"), sym("qvm")],
-                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 65536]]
+                            vec![sym("set!"), sym("jf"), vec![sym("+"), sym("jf"), 65537]]
                         ]
                     ]
                 ],
                 vec![
-                    sym("tailcall"),
-                    "rt_ryu_emit_digits",
+                    sym("let"),
                     vec![
-                        sym("+"),
-                        sym("vr"),
-                        vec![sym("select"), vec![sym("=="), sym("vr"), sym("vm")], 1, sym("round_up")]
+                        vec![
+                            sym("vr"),
+                            sym("i64"),
+                            vec![sym("shr"), vec![sym("umulh"), vec![sym("shr"), sym("vr_in"), 3], 2361183241434822607], 4]
+                        ],
+                        vec![sym("rem"), sym("i64"), vec![sym("and"), sym("jf"), 15]]
                     ],
-                    vec![sym("sar"), sym("jf"), 16],
-                    vec![sym("and"), vec![sym("shr"), sym("jf"), 8], 1],
-                    sym("buf")
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("rem"), 8], 0],
+                        vec![
+                            sym("set!"),
+                            sym("vr"),
+                            vec![sym("shr"), vec![sym("umulh"), sym("vr"), -6067343680855748867], 26]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("rem"), 4], 0],
+                        vec![
+                            sym("set!"),
+                            sym("vr"),
+                            vec![sym("shr"), vec![sym("umulh"), sym("vr"), 3777893186295716171], 11]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("rem"), 2], 0],
+                        vec![
+                            sym("set!"),
+                            sym("vr"),
+                            vec![sym("shr"), vec![sym("umulh"), vec![sym("shr"), sym("vr"), 2], 2951479051793528259], 2]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("and"), sym("rem"), 1], 0],
+                        vec![
+                            sym("set!"),
+                            sym("vr"),
+                            vec![sym("shr"), vec![sym("umulh"), sym("vr"), -3689348814741910323], 3]
+                        ]
+                    ],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("p10"),
+                                sym("i64"),
+                                vec![
+                                    sym("loadx"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_ryu_pow10_u64"]]],
+                                    vec![sym("+"), sym("rem"), 3],
+                                    8,
+                                    0
+                                ]
+                            ],
+                            vec![
+                                sym("ru"),
+                                sym("i64"),
+                                vec![
+                                    sym("select"),
+                                    vec![
+                                        sym("u>="),
+                                        vec![sym("-"), sym("vr_in"), vec![sym("*"), sym("vr"), sym("p10")]],
+                                        vec![sym("shr"), sym("p10"), 1]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("tailcall"),
+                            "rt_ryu_emit_digits",
+                            vec![sym("+"), sym("vr"), vec![sym("select"), vec![sym("=="), sym("vr"), sym("vm")], 1, sym("ru")]],
+                            vec![sym("sar"), sym("jf"), 16],
+                            vec![sym("and"), vec![sym("shr"), sym("jf"), 8], 1],
+                            sym("buf")
+                        ]
+                    ]
                 ]
             ]
         ],

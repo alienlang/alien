@@ -2443,7 +2443,10 @@ function xaBeWasmTreeScanInsts(insts, i, n, bi, ep, ust, dst) {
     const dst1 = (
       (pairp(ds) &&
         (tail(ds) === null) &&
-        al_truthy(xaBeWasmTreeableInstP(op, xaAirVDstType(head(ds)))))
+        al_truthy(xaBeWasmTreeableInstP(op, xaAirVDstType(head(ds)))) &&
+        (!(al_equal(op, "l.fix.word") &&
+          (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") === null)) &&
+          (!(al_truthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")))))))
         ? (() => {
           const nm = xaAirVDstName(head(ds));
           return [mapPut(nth(0n, dst), nm, bi), mapPut(nth(1n, dst), nm, ep1), mapPut(nth(2n, dst), nm, ins)];

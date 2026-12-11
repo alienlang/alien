@@ -1,7 +1,8 @@
-// [Alien pure view (ts) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 192 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
 function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
@@ -2132,7 +2133,7 @@ function xaAirM4bMergeJumps(fn: unknown): unknown {
     return fn;
   } else {
     const kept = xaAirM4bMjKeep(blocks, 0n, nb, nth(0n, r), nth(1n, r), null);
-    return xaAirOptRebuildFn(fn, xaAirOptApplySubstBlks(kept, 0n, al_len(kept), nth(2n, r), null));
+    return xaAirM4bF64Clean(xaAirOptRebuildFn(fn, xaAirOptApplySubstBlks(kept, 0n, al_len(kept), nth(2n, r), null)), null);
   }
 }
 
@@ -2545,17 +2546,21 @@ export function xaAirM4bParFusedChunk(task: unknown): unknown {
   const wt4 = tail(tail(tail(tail(wopts))));
   const hoistBclo = (pairp(wt4) ? head(wt4) : null);
   const hoistTgt = ((pairp(wt4) && pairp(tail(wt4))) ? head(tail(wt4)) : null);
+  const o1Ctx = ((pairp(wt4) && pairp(tail(wt4)) && pairp(tail(tail(wt4)))) ? head(tail(tail(wt4))) : null);
   const st0 = xaAirLMkSt(fnSigs, new Map(), null, baseDid);
   const st0a = xaAirLStSetOpts(st0, pureClo, null, null, topFn);
   const lr = xaAirLLowerDefsLoop(chunkDefs, st0a, null);
   if (al_truthy(xaAirErrP(lr))) {
     throw new Error(tail(lr));
   } else {
-    const hfuncs = head(tail(lr));
+    const hfuncs0 = head(tail(lr));
     const chunkData = tail(tail(lr));
-    const dataMap = xaAirBuildDataMapLoop(chunkData, new Map());
-    const dataKinds = xaAirH2lBuildDataKinds(chunkData, new Map());
-    const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHKnownCloLocal(hfuncs) : hfuncs);
+    const leafData = ((o1Ctx === null) ? null : nth(2n, o1Ctx));
+    const dm0 = xaAirBuildDataMapLoop(chunkData, new Map());
+    const dataMap = ((leafData === null) ? dm0 : xaAirBuildDataMapLoop(leafData, dm0));
+    const dk0 = xaAirH2lBuildDataKinds(chunkData, new Map());
+    const dataKinds = ((leafData === null) ? dk0 : xaAirH2lBuildDataKinds(leafData, dk0));
+    const hfuncs1 = (al_truthy(inlineP) ? xaAirOptHKnownCloLocal(hfuncs0) : ((!(o1Ctx === null)) ? xaAirM4bO1ChunkOpt(hfuncs0, o1Ctx, dataKinds) : hfuncs0));
     const objpfx = xaCat3("_c", al_str(k), "_");
     const fnLblMap = xaAirRegLiftedLamsPfxLoop(hfuncs1, fnLblMap0, objpfx, 0n);
     const m0 = xaCmodUpd(
@@ -2643,6 +2648,1639 @@ function xaAirM4bQsCellsSum(quos: unknown, acc: unknown): unknown {
     const qv = tail(head(quos));
     const n = (pairp(qv) ? xaQsCellsLoop([qv], 0n) : -1n);
     return xaAirM4bQsCellsSum(tail(quos), ((n >= xaQsMinCells()) ? al_wrap((acc + n)) : acc));
+  }
+}
+
+/**
+ * True when `call.rt` callee `rtn` always allocates and returns a fresh boxed `f64` value (`rt_b_f64` is excluded
+ * because it returns an existing `f64` argument unchanged, preserving `eq` identity).
+ */
+// local
+function xaAirM4bF64RtFreshP(op: unknown, args: unknown): unknown {
+  return (
+    al_equal(op, "call.rt")
+      ? (
+        pairp(args)
+          ? (
+            al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+              ? (() => {
+                const rtn = al_str(xaAirVOpArg1(head(args)));
+                return (
+                  al_equal(rtn, "rt_b_f64_add") ||
+                  (
+                    al_equal(rtn, "rt_b_f64_sub") ||
+                    (
+                      al_equal(rtn, "rt_b_f64_mul") ||
+                      (
+                        al_equal(rtn, "rt_b_f64_div") ||
+                        (
+                          al_equal(rtn, "rt_b_f64_sqrt") ||
+                          (al_equal(rtn, "rt_b_f64_vec_ref") || al_equal(rtn, "rt_b_f32_vec_ref"))
+                        )
+                      )
+                    )
+                  )
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when `call.rt` callee `rtn` is guaranteed to return a boxed `f64` value (may alias its input, e.g. `rt_b_f64`). */
+// local
+function xaAirM4bF64RtKnownP(op: unknown, args: unknown): unknown {
+  return al_or(
+    xaAirM4bF64RtFreshP(op, args),
+    () => (
+      al_equal(op, "call.rt") &&
+      (
+        pairp(args) &&
+        (
+          al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+          al_equal(al_str(xaAirVOpArg1(head(args))), "rt_b_f64")
+        )
+      )
+    )
+  );
+}
+
+/**
+ * True when instruction `(op args)` consumes boxed `f64` operands without observing `eq` identity or escaping them.
+ * When `allow-unbox-p` is nil, `h.f64.unbox` is treated as escaping so Rule 2(b) leaves box->unbox chains for Rule 1.
+ */
+// local
+function xaAirM4bF64RtSafeUseP(op: unknown, args: unknown, allowUnboxP: unknown): unknown {
+  return al_or(
+    (al_truthy(allowUnboxP) ? al_equal(op, "h.f64.unbox") : null),
+    () => (
+      al_equal(op, "call.rt")
+        ? (
+          pairp(args)
+            ? (
+              al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+                ? (() => {
+                  const rtn = al_str(xaAirVOpArg1(head(args)));
+                  return (
+                    al_equal(rtn, "rt_b_f64_add") ||
+                    (
+                      al_equal(rtn, "rt_b_f64_sub") ||
+                      (
+                        al_equal(rtn, "rt_b_f64_mul") ||
+                        (
+                          al_equal(rtn, "rt_b_f64_div") ||
+                          (
+                            al_equal(rtn, "rt_b_f64_sqrt") ||
+                            (
+                              al_equal(rtn, "rt_b_f64_lt") ||
+                              (
+                                al_equal(rtn, "rt_b_f64_gt") ||
+                                (
+                                  al_equal(rtn, "rt_b_f64_eq") ||
+                                  (
+                                    al_equal(rtn, "rt_b_f64_to_int") ||
+                                    (al_equal(rtn, "rt_b_f64_vec_set") || al_equal(rtn, "rt_b_f32_vec_set"))
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  );
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    )
+  );
+}
+
+/** Record every variable referenced in operand list `ops` (including inside `blk-ref` and `sw-arm`) into `esc`. */
+// local
+function xaAirM4bMarkOps(ops: unknown, esc: unknown): unknown {
+  if ((ops === null)) {
+    return esc;
+  } else {
+    const o = head(ops);
+    const tg = xaAirVOpTag(o);
+    if (al_eq(tg, sym("var"))) {
+      return xaAirM4bMarkOps(tail(ops), mapPut(esc, xaAirVOpArg1(o), true));
+    } else if (al_eq(tg, sym("blk-ref"))) {
+      return xaAirM4bMarkOps(xaAppendFast(nth(2n, o), tail(ops)), esc);
+    } else if ((pairp(o) && al_eq(head(o), sym("sw-arm")))) {
+      return xaAirM4bMarkOps(cons(nth(2n, o), tail(ops)), esc);
+    } else {
+      return xaAirM4bMarkOps(tail(ops), esc);
+    }
+  }
+}
+
+/** Record operands of instructions that may escape or observe identity on a `val` into `esc`. */
+// local
+function xaAirM4bF64EscInsts(insts: unknown, i: unknown, n: unknown, allowUnboxP: unknown, esc: unknown): unknown {
+  if ((i >= n)) {
+    return esc;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    return xaAirM4bF64EscInsts(insts, al_wrap((i + 1n)), n, allowUnboxP, (al_truthy(xaAirM4bF64RtSafeUseP(op, args, allowUnboxP)) ? esc : xaAirM4bMarkOps(args, esc)));
+  }
+}
+
+/** Collect all variables in `blocks` that reach a terminator or any non-f64-consumer instruction. */
+// local
+function xaAirM4bF64EscBlks(blocks: unknown, b: unknown, nb: unknown, allowUnboxP: unknown, esc: unknown): unknown {
+  if ((b >= nb)) {
+    return esc;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const e1 = xaAirM4bF64EscInsts(iv, 0n, al_len(iv), allowUnboxP, esc);
+    const e2 = ((term === null) ? e1 : xaAirM4bMarkOps(xaAirTermArgs(term), e1));
+    return xaAirM4bF64EscBlks(blocks, al_wrap((b + 1n)), nb, allowUnboxP, e2);
+  }
+}
+
+/** Live use count of `nm` from incremental map `rem` (falling back to initial `uses`). */
+// local
+function xaAirM4bLiveUse(nm: unknown, uses: unknown, rem: unknown): unknown {
+  const c0 = (rem.get(nm) ?? null);
+  const c = ((c0 === null) ? (uses.get(nm) ?? null) : c0);
+  if (numberp(c)) {
+    return c;
+  } else {
+    return 0n;
+  }
+}
+
+/** Update live use counts `rem` when folding instruction `d0 -> tgt` that consumed operand `consumed`. */
+// local
+function xaAirM4bTransferUses(d0: unknown, consumed: unknown, tgt: unknown, uses: unknown, rem: unknown): unknown {
+  const dc = xaAirM4bLiveUse(d0, uses, rem);
+  const cc = xaAirM4bLiveUse(consumed, uses, rem);
+  const r1 = mapPut(rem, consumed, al_wrap((cc - 1n)));
+  const tc = xaAirM4bLiveUse(tgt, uses, r1);
+  return mapPut(r1, tgt, al_wrap((tc + dc)));
+}
+
+/** Fast check for whether any instruction in `blocks` is `h.f64.box` or `h.f64.unbox`. */
+// local
+function xaAirM4bHasF64BoxInstsP(insts: unknown, i: unknown, n: unknown): unknown {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const op = al_str(xaAirInstOp(al_vec_ref(insts, i)));
+    return (al_equal(op, "h.f64.box") || al_equal(op, "h.f64.unbox"));
+  })())) {
+    return true;
+  } else {
+    return xaAirM4bHasF64BoxInstsP(insts, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Fast scan across all blocks of a function to skip `xa-air-m4b-f64-clean` with zero allocations when absent. */
+// local
+function xaAirM4bHasF64BoxP(blocks: unknown, b: unknown, nb: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else {
+    const iv = xaAirBlkInsts(al_vec_ref(blocks, b));
+    if (al_truthy(xaAirM4bHasF64BoxInstsP(iv, 0n, al_len(iv)))) {
+      return true;
+    } else {
+      return xaAirM4bHasF64BoxP(blocks, al_wrap((b + 1n)), nb);
+    }
+  }
+}
+
+/**
+ * Fold same-block `(h.f64.unbox (h.f64.box raw))` and `(h.f64.box (h.f64.unbox x))` roundtrips in one block.
+ * `st` is `(box-src unb-src fresh-f64 known-f64 rem cand-dead sub chg)`. Returns `(insts-vec rem cand-dead sub chg)`.
+ */
+// local
+function xaAirM4bF64CleanInsts(insts: unknown, i: unknown, n: unknown, vt: unknown, kinds: unknown, uses: unknown, esc: unknown, st: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return [xaAirListToVec(reverse(acc)), nth(4n, st), nth(5n, st), nth(6n, st), nth(7n, st)];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const sub = nth(6n, st);
+    const args0 = xaAirInstArgs(ins);
+    const args = ((al_len(sub) === 0n) ? args0 : xaAirOptSubstOps(args0, sub, null));
+    const ins1 = (
+      al_eq(args, args0)
+        ? ins
+        : xaAirMkInst(
+          xaAirInstDsts(ins),
+          xaAirInstOp(ins),
+          args,
+          xaAirInstFacts(ins),
+          xaAirInstSrc(ins),
+          xaAirInstAttrs(ins)
+        )
+    );
+    const ds = xaAirInstDsts(ins);
+    const d0 = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+    const uq = al_or(
+      xaAirVHasFactP(xaAirInstFacts(ins), "unique"),
+      () => (al_truthy(d0) ? xaAirOptHInlineDstsUniqueP(ds, vt) : null)
+    );
+    const a0v = (
+      (pairp(args) && (tail(args) === null) && al_eq(xaAirVOpTag(head(args)), sym("var")))
+        ? xaAirVOpArg1(head(args))
+        : null
+    );
+    if ((al_truthy(d0) &&
+      (!al_truthy(uq)) &&
+      al_truthy(a0v) &&
+      al_equal(op, "h.f64.unbox") &&
+      (nth(0n, st)).has(a0v))) {
+      const raw = ((nth(0n, st)).get(a0v) ?? null);
+      const rem1 = xaAirM4bTransferUses(d0, a0v, raw, uses, nth(4n, st));
+      return xaAirM4bF64CleanInsts(insts, al_wrap((i + 1n)), n, vt, kinds, uses, esc, [
+        nth(0n, st),
+        nth(1n, st),
+        nth(2n, st),
+        nth(3n, st),
+        rem1,
+        mapPut(nth(5n, st), a0v, true),
+        mapPut(sub, d0, [sym("var"), raw]),
+        true
+      ], acc);
+    } else if ((al_truthy(d0) &&
+      (!al_truthy(uq)) &&
+      al_truthy(a0v) &&
+      al_equal(op, "h.f64.box") &&
+      (nth(1n, st)).has(a0v) &&
+      al_truthy((() => {
+        const x = ((nth(1n, st)).get(a0v) ?? null);
+        return (
+          (!(al_truthy(xaAirVHasFactP(xaAirVValFacts(x, vt), "unique"))))
+            ? (
+              ((nth(2n, st)).has(x) &&
+                (xaAirM4bLiveUse(x, uses, nth(4n, st)) === 1n) &&
+                (xaAirM4bLiveUse(a0v, uses, nth(4n, st)) === 1n))
+                ? true
+                : (
+                  (!esc.has(d0))
+                    ? ((nth(3n, st)).has(x) ? true : xaAirOptHFactsSatisfyP(xaAirVValFacts(x, vt), "f64"))
+                    : null
+                )
+            )
+            : null
+        );
+      })()))) {
+      const x = ((nth(1n, st)).get(a0v) ?? null);
+      const fr1 = ((nth(2n, st)).has(x) ? mapDel(nth(2n, st), x) : nth(2n, st));
+      const rem1 = xaAirM4bTransferUses(d0, a0v, x, uses, nth(4n, st));
+      return xaAirM4bF64CleanInsts(insts, al_wrap((i + 1n)), n, vt, kinds, uses, esc, [
+        nth(0n, st),
+        nth(1n, st),
+        fr1,
+        nth(3n, st),
+        rem1,
+        mapPut(nth(5n, st), a0v, true),
+        mapPut(sub, d0, [sym("var"), x]),
+        true
+      ], acc);
+    } else {
+      const bs1 = (
+        (al_truthy(d0) && (!al_truthy(uq)) && al_truthy(a0v) && al_equal(op, "h.f64.box"))
+          ? mapPut(nth(0n, st), d0, a0v)
+          : nth(0n, st)
+      );
+      const us1 = (
+        (al_truthy(d0) && (!al_truthy(uq)) && al_truthy(a0v) && al_equal(op, "h.f64.unbox"))
+          ? mapPut(nth(1n, st), d0, a0v)
+          : nth(1n, st)
+      );
+      const isFr = (
+        al_truthy(d0)
+          ? ((!al_truthy(uq)) ? (al_equal(op, "h.f64.box") ? true : xaAirM4bF64RtFreshP(op, args)) : null)
+          : null
+      );
+      const fr1 = (al_truthy(isFr) ? mapPut(nth(2n, st), d0, true) : nth(2n, st));
+      const isKn = (
+        al_truthy(isFr)
+          ? isFr
+          : al_or(
+            (al_truthy(d0) ? ((!al_truthy(uq)) ? xaAirM4bF64RtKnownP(op, args) : null) : null),
+            () => (
+              al_truthy(d0)
+                ? (
+                  al_bool((!(kinds === null))) &&
+                  (
+                    al_equal(op, "h.const") &&
+                    (
+                      pairp(args) &&
+                      (
+                        al_eq(xaAirVOpTag(head(args)), sym("imm-data")) &&
+                        al_equal(xaSbGetVal(al_str(xaAirVOpArg1(head(args))), kinds), "f64")
+                      )
+                    )
+                  )
+                )
+                : null
+            )
+          )
+      );
+      const kn1 = (al_truthy(isKn) ? mapPut(nth(3n, st), d0, true) : nth(3n, st));
+      return xaAirM4bF64CleanInsts(insts, al_wrap((i + 1n)), n, vt, kinds, uses, esc, [bs1, us1, fr1, kn1, nth(4n, st), nth(5n, st), sub, nth(7n, st)], cons(ins1, acc));
+    }
+  }
+}
+
+/** Filter instructions of `iv` dropping any `cand-dead` def whose final post-substitution use count in `uses2` is 0. */
+// local
+function xaAirM4bPruneDeadInsts(iv: unknown, i: unknown, n: unknown, candDead: unknown, uses2: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const ins = al_vec_ref(iv, i);
+    const ds = xaAirInstDsts(ins);
+    const d0 = ((pairp(ds) && (tail(ds) === null)) ? xaAirVDstName(head(ds)) : null);
+    const drop = (
+      al_truthy(d0)
+        ? (al_bool(candDead.has(d0)) && al_bool(((uses2.get(d0) ?? null) === null)))
+        : null
+    );
+    return xaAirM4bPruneDeadInsts(iv, al_wrap((i + 1n)), n, candDead, uses2, (al_truthy(drop) ? acc : cons(ins, acc)));
+  }
+}
+
+/** Drop truly dead `cand-dead` box/unbox instructions across all substituted blocks using exact post-subst `uses2`. */
+// local
+function xaAirM4bPruneDeadBlks(blocks: unknown, b: unknown, nb: unknown, candDead: unknown, uses2: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const niv = xaAirM4bPruneDeadInsts(iv, 0n, al_len(iv), candDead, uses2, null);
+    return xaAirM4bPruneDeadBlks(blocks, al_wrap((b + 1n)), nb, candDead, uses2, cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        niv,
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Run same-block `h.f64.box`/`h.f64.unbox` cleanup over all blocks of a function. */
+// local
+function xaAirM4bF64CleanBlks(blocks: unknown, b: unknown, nb: unknown, vt: unknown, kinds: unknown, uses: unknown, esc: unknown, rem: unknown, cdead: unknown, sub: unknown, chg: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return [xaAirListToVec(reverse(acc)), cdead, sub, chg];
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const r = xaAirM4bF64CleanInsts(iv, 0n, al_len(iv), vt, kinds, uses, esc, [new Map(), new Map(), new Map(), new Map(), rem, cdead, sub, chg], null);
+    const sub1 = nth(3n, r);
+    const term0 = xaAirBlkTerm(blk);
+    const term1 = ((al_len(sub1) === 0n) ? term0 : xaAirOptSubstTerm(term0, sub1));
+    return xaAirM4bF64CleanBlks(blocks, al_wrap((b + 1n)), nb, vt, kinds, uses, esc, nth(1n, r), nth(2n, r), sub1, nth(4n, r), cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        nth(0n, r),
+        term1,
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Eliminate redundant same-block `h.f64.box`/`h.f64.unbox` pairs left by M4b jump merging or -O1 `_rmv` unboxing. */
+export function xaAirM4bF64Clean(fn: unknown, kinds: unknown): unknown {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  if ((!(al_truthy(xaAirM4bHasF64BoxP(blocks, 0n, nb))))) {
+    return fn;
+  } else {
+    const vt = xaAirFnValtbl(fn);
+    const uses = xaAirOptCountUsesBlks(blocks, 0n, nb, new Map());
+    const esc = xaAirM4bF64EscBlks(blocks, 0n, nb, null, new Map());
+    const r = xaAirM4bF64CleanBlks(blocks, 0n, nb, vt, kinds, uses, esc, new Map(), new Map(), new Map(), null, null);
+    if ((!(al_truthy(nth(3n, r))))) {
+      return fn;
+    } else {
+      const bs1 = nth(0n, r);
+      const cdead = nth(1n, r);
+      const sub = nth(2n, r);
+      const bs2 = ((al_len(sub) === 0n) ? bs1 : xaAirOptApplySubstBlks(bs1, 0n, al_len(bs1), sub, null));
+      const bs3 = (
+        (al_len(cdead) === 0n)
+          ? bs2
+          : xaAirM4bPruneDeadBlks(bs2, 0n, al_len(bs2), cdead, xaAirOptCountUsesBlks(bs2, 0n, al_len(bs2), new Map()), null)
+      );
+      return xaAirOptRebuildFn(fn, bs3);
+    }
+  }
+}
+
+/** True when `fn` is a closed-world `_rmv` / `_rmv6` multi-return worker eligible for in-place `f64` slot unboxing. */
+// local
+function xaAirM4bRmvWorkerP(fn: unknown): unknown {
+  const nm = xaAirFnName(fn);
+  const rets = xaAirFnRets(fn);
+  const n = xaListLen(rets);
+  return (
+    al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world"))
+      ? (
+        al_truthy(al_or(xaAirW13bEndsWithP(nm, "_rmv"), () => xaAirW13bEndsWithP(nm, "_rmv6")))
+          ? ((n >= 2n) ? ((n <= 8n) ? xaAirIpaAllValP(rets) : null) : null)
+          : null
+      )
+      : null
+  );
+}
+
+/** True when `fns` contains at least one closed-world `_rmv` / `_rmv6` worker. */
+export function xaAirM4bRmvAnyP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const nm = xaAirFnName(head(fns));
+    return (
+      al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(fns)), "closed-world"))
+        ? al_or(xaAirW13bEndsWithP(nm, "_rmv"), () => xaAirW13bEndsWithP(nm, "_rmv6"))
+        : null
+    );
+  })())) {
+    return true;
+  } else {
+    return xaAirM4bRmvAnyP(tail(fns));
+  }
+}
+
+/** True when any function in `fns` already carries the `raw-mv` attribute (indicating `xa-air-w13b-promote-mod` ran). */
+export function xaAirM4bAnyRawMvP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(fns)), "raw-mv"))) {
+    return true;
+  } else {
+    return xaAirM4bAnyRawMvP(tail(fns));
+  }
+}
+
+/** True when S-expression worklist `stk` contains a `(values ...)` form anywhere outside quotes. */
+// local
+function xaAirM4bSexpHasValuesP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((!pairp(x))) {
+      return xaAirM4bSexpHasValuesP(rem);
+    } else if (al_eq(head(x), sym("quote"))) {
+      return xaAirM4bSexpHasValuesP(rem);
+    } else if ((symbolp(head(x)) &&
+      al_equal(al_str(head(x)), "values") &&
+      pairp(tail(x)) &&
+      pairp(tail(tail(x))))) {
+      return true;
+    } else {
+      return xaAirM4bSexpHasValuesP(cons(head(x), cons(tail(x), rem)));
+    }
+  }
+}
+
+/** True when any private `def-` in `names` contains a multi-value `(values ...)` form. */
+// local
+function xaAirM4bPrivHasValuesP(names: unknown, funs: unknown): unknown {
+  if ((names === null)) {
+    return null;
+  } else if (al_truthy((() => {
+    const rec = xaSbGetVal(head(names), funs);
+    return (pairp(rec) ? xaAirM4bSexpHasValuesP(nth(3n, rec)) : null);
+  })())) {
+    return true;
+  } else {
+    return xaAirM4bPrivHasValuesP(tail(names), funs);
+  }
+}
+
+/** Fast AST check for whether `-O1` `cmod` can produce any closed-world `_rmv` workers. */
+export function xaAirM4bO1HasRmvP(cmod: unknown): unknown {
+  return (
+    al_truthy(xaAirW13bModeOnP(cmod))
+      ? (() => {
+        const exports = xaBuildNameSet(xaCmodXcmexports(cmod), null);
+        const priv = xaAirM4bInlinePrivate(xaCmodXcmfunord(cmod), xaCmodXcmlocals(cmod), exports, null);
+        return xaAirM4bPrivHasValuesP(priv, xaCmodXcmfuns(cmod));
+      })()
+      : null
+  );
+}
+
+/** Collect eligible closed-world `_rmv` workers into map `acc`. */
+// local
+function xaAirM4bRmvCollectCands(fns: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return acc;
+  } else {
+    const fn = head(fns);
+    return xaAirM4bRmvCollectCands(tail(fns), (al_truthy(xaAirM4bRmvWorkerP(fn)) ? mapPut(acc, xaAirFnName(fn), fn) : acc));
+  }
+}
+
+/** Bitmask of destination indices `j` in `dsts` whose variable appears in `esc` (cannot unbox `'const` slots). */
+// local
+function xaAirM4bRmvDstEscMask(dsts: unknown, j: unknown, esc: unknown, mask: unknown): unknown {
+  if ((dsts === null)) {
+    return mask;
+  } else {
+    const nm = xaAirVDstName(head(dsts));
+    return xaAirM4bRmvDstEscMask(tail(dsts), al_wrap((j + 1n)), esc, (esc.has(nm) ? (mask | al_wrap((1n << (j & 63n)))) : mask));
+  }
+}
+
+/** Scan instructions of one caller block for calls targeting `_rmv` candidates `cands`, updating `(bad . ncm)`. */
+// local
+function xaAirM4bRmvScanInsts(insts: unknown, i: unknown, n: unknown, vt: unknown, esc: unknown, cands: unknown, bad: unknown, ncm: unknown): unknown {
+  if ((i >= n)) {
+    return cons(bad, ncm);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const cname = (
+      ((al_equal(op, "call") || al_equal(op, "call.u")) &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(args)))
+        : null
+    );
+    const cfn = ((cname === null) ? null : (cands.get(cname) ?? null));
+    if ((cfn === null)) {
+      return xaAirM4bRmvScanInsts(insts, al_wrap((i + 1n)), n, vt, esc, cands, bad, ncm);
+    } else {
+      const ok = (
+        al_equal(op, "call")
+          ? (
+            al_truthy(xaAirIpaCallOkP(ins, vt))
+              ? (
+                (xaAirInstFacts(ins) === null)
+                  ? (
+                    (xaAirVGetAttr(xaAirInstAttrs(ins), "abi") === null)
+                      ? (
+                        al_truthy(xaAirOptHInlineArgsMatchP(tail(args), xaAirFnParams(cfn), vt))
+                          ? xaAirOptHInlineDstsMatchP(xaAirInstDsts(ins), xaAirFnRets(cfn))
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const nbad = (al_truthy(ok) ? bad : mapPut(bad, cname, true));
+      const m0 = (() => {
+        const v = (ncm.get(cname) ?? null);
+        if ((v === null)) {
+          return 0n;
+        } else {
+          return v;
+        }
+      })();
+      const m1 = xaAirM4bRmvDstEscMask(xaAirInstDsts(ins), 0n, esc, m0);
+      return xaAirM4bRmvScanInsts(insts, al_wrap((i + 1n)), n, vt, esc, cands, nbad, mapPut(ncm, cname, m1));
+    }
+  }
+}
+
+/** Scan blocks of one caller for `_rmv` call safety and non-plain `tailcall` / `tailcall.u` into candidates. */
+// local
+function xaAirM4bRmvScanBlks(blocks: unknown, b: unknown, nb: unknown, vt: unknown, esc: unknown, cands: unknown, bad: unknown, ncm: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(bad, ncm);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const r = xaAirM4bRmvScanInsts(iv, 0n, al_len(iv), vt, esc, cands, bad, ncm);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const tc = (
+      ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) &&
+        pairp(targs) &&
+        al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(targs)))
+        : null
+    );
+    const nbad = (
+      (al_truthy(tc) &&
+        cands.has(tc) &&
+        (al_equal(top, "tailcall.u") || (!(xaAirTermAttrs(term) === null))))
+        ? mapPut(head(r), tc, true)
+        : head(r)
+    );
+    return xaAirM4bRmvScanBlks(blocks, al_wrap((b + 1n)), nb, vt, esc, cands, nbad, tail(r));
+  }
+}
+
+/** Scan all callers in `fns` for unsafe `_rmv` sites and per-slot escape masks. Returns `(bad . ncm)`. */
+// local
+function xaAirM4bRmvScanCallers(fns: unknown, cands: unknown, bad: unknown, ncm: unknown): unknown {
+  if ((fns === null)) {
+    return cons(bad, ncm);
+  } else {
+    const fn = head(fns);
+    const blks = xaAirFnBlocks(fn);
+    const nb = al_len(blks);
+    const esc = xaAirM4bF64EscBlks(blks, 0n, nb, true, new Map());
+    const r = xaAirM4bRmvScanBlks(blks, 0n, nb, xaAirFnValtbl(fn), esc, cands, bad, ncm);
+    return xaAirM4bRmvScanCallers(tail(fns), cands, head(r), tail(r));
+  }
+}
+
+/**
+ * True when operand `op` has exact use count 1 at every hop along single-edge params and checks back to a fresh
+ * non-aliasing producer (rejecting `rt_b_f64` and any box that also escapes into a list, vec, or sibling slot).
+ */
+// local
+function xaAirM4bRmvUniqueChainP(op: unknown, vt: unknown, blocks: unknown, inc1: unknown, useCnt: unknown, fuel: unknown): unknown {
+  if (((fuel <= 0n) || (!(al_eq(xaAirVOpTag(op), sym("var")))))) {
+    return null;
+  } else {
+    const nm = xaAirVOpArg1(op);
+    if ((!(al_equal((useCnt.get(nm) ?? null), 1n)))) {
+      return null;
+    } else {
+      const ve = (vt.get(nm) ?? null);
+      const dop = ((ve === null) ? "" : nth(5n, ve));
+      if (al_equal(dop, "param")) {
+        const blk = al_vec_ref(blocks, nth(3n, ve));
+        const args = (inc1.get(xaAirBlkName(blk)) ?? null);
+        const j = ((args === null) ? -1n : xaAirIpaParamIdx(xaAirBlkParams(blk), nm, 0n));
+        if (((j < 0n) || (j >= xaListLen(args)))) {
+          return null;
+        } else {
+          return xaAirM4bRmvUniqueChainP(nth(j, args), vt, blocks, inc1, useCnt, al_wrap((fuel - 1n)));
+        }
+      } else if ((al_equal(dop, "h.check") || al_equal(dop, "h.refine"))) {
+        const ins = xaAirIpaDefInst(nm, vt, blocks);
+        const args = ((ins === null) ? null : xaAirInstArgs(ins));
+        const src = (al_equal(dop, "h.check") ? nth(1n, args) : head(args));
+        if ((src === null)) {
+          return null;
+        } else {
+          return xaAirM4bRmvUniqueChainP(src, vt, blocks, inc1, useCnt, al_wrap((fuel - 1n)));
+        }
+      } else if (al_equal(dop, "call.rt")) {
+        const ins = xaAirIpaDefInst(nm, vt, blocks);
+        const args = ((ins === null) ? null : xaAirInstArgs(ins));
+        return al_bool((!(pairp(args) &&
+          al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+          al_equal(al_str(xaAirVOpArg1(head(args))), "rt_b_f64"))));
+      } else {
+        return true;
+      }
+    }
+  }
+}
+
+/**
+ * Classify slot `j` across all return `sites`: `'f64` when every site is uniquely-used fresh (or fresh/const with >=1
+ * uniquely-used fresh and `allow-const` true), else `'val`.
+ */
+// local
+function xaAirM4bRmvSlotCls(sites: unknown, j: unknown, ctx: unknown, useCnt: unknown, allowConst: unknown, hasFresh: unknown): unknown {
+  if ((sites === null)) {
+    if (al_truthy(hasFresh)) {
+      return sym("f64");
+    } else {
+      return sym("val");
+    }
+  } else {
+    const op = nth(j, nth(1n, head(sites)));
+    const c = xaAirIpaF64Class(op, ctx);
+    if ((al_eq(c, sym("fresh")) &&
+      al_truthy(xaAirM4bRmvUniqueChainP(op, nth(0n, ctx), nth(1n, ctx), nth(2n, ctx), useCnt, 16n)))) {
+      return xaAirM4bRmvSlotCls(tail(sites), j, ctx, useCnt, allowConst, true);
+    } else if ((al_truthy(allowConst) && al_eq(c, sym("const")))) {
+      return xaAirM4bRmvSlotCls(tail(sites), j, ctx, useCnt, allowConst, hasFresh);
+    } else {
+      return sym("val");
+    }
+  }
+}
+
+/** Classify all `n` return slots of a candidate `_rmv` worker from `j` upward. */
+// local
+function xaAirM4bRmvClsLoop(sites: unknown, j: unknown, n: unknown, ctx: unknown, useCnt: unknown, ncm: unknown, acc: unknown): unknown {
+  if ((j >= n)) {
+    return reverse(acc);
+  } else {
+    const allowC = al_bool(((ncm & al_wrap((1n << (j & 63n)))) === 0n));
+    return xaAirM4bRmvClsLoop(sites, al_wrap((j + 1n)), n, ctx, useCnt, ncm, cons(xaAirM4bRmvSlotCls(sites, j, ctx, useCnt, allowC, null), acc));
+  }
+}
+
+/** True when `cls` fits `raw-mv` hardware registers (`ng <= 4`, `nf <= fp-lim`, `ng + nf <= 8`). */
+// local
+function xaAirM4bRmvLanesOkP(cls: unknown, fpLim: unknown, ng: unknown, nf: unknown): unknown {
+  if ((cls === null)) {
+    return (al_bool((ng <= 4n)) && (al_bool((nf <= fpLim)) && al_bool((al_wrap((ng + nf)) <= 8n))));
+  } else if (al_eq(head(cls), sym("f64"))) {
+    return xaAirM4bRmvLanesOkP(tail(cls), fpLim, ng, al_wrap((nf + 1n)));
+  } else {
+    return xaAirM4bRmvLanesOkP(tail(cls), fpLim, al_wrap((ng + 1n)), nf);
+  }
+}
+
+/** Local multi-return `f64`-unboxing analysis of closed-world `_rmv` worker `fn` (`2..8` slots). */
+// local
+function xaAirM4bRmvLocal(fn: unknown, dk: unknown, ncm: unknown): unknown {
+  const nm = xaAirFnName(fn);
+  const rets = xaAirFnRets(fn);
+  const n = xaListLen(rets);
+  const fpLim = (al_truthy(xaAirW13bEndsWithP(nm, "_rmv6")) ? 6n : 8n);
+  if ((!(al_truthy(xaAirIpaCalleeOkP(fn, 600n))))) {
+    return null;
+  } else {
+    const blocks = xaAirFnBlocks(fn);
+    const nb = al_len(blocks);
+    const inc = xaAirIpaIncBlks(blocks, 0n, nb, new Map());
+    const rc = xaAirIpaRjCands(blocks, 0n, nb, n, inc, new Map());
+    const joins = xaAirIpaRjKeep(mapKeys(rc), rc, al_wrap((al_len(rc) + 1n)), new Map());
+    const sf = xaAirIpaRetSites(blocks, 0n, nb, joins, null, null);
+    if (((sf === null) || ((nth(0n, sf) === null) && (nth(1n, sf) === null)))) {
+      return null;
+    } else {
+      const vt = xaAirFnValtbl(fn);
+      const useCnt = xaAirOptCountUsesBlks(blocks, 0n, nb, new Map());
+      const ctx = [vt, blocks, xaAirIpaInc1(mapKeys(inc), inc, xaAirBlkName(al_vec_ref(blocks, 0n)), new Map()), dk];
+      const cls = ((nth(0n, sf) === null) ? null : xaAirM4bRmvClsLoop(nth(0n, sf), 0n, n, ctx, useCnt, ncm, null));
+      const sp = (
+        (al_truthy(cls) &&
+          al_truthy(xaAirVInListP(sym("f64"), cls)) &&
+          al_truthy(xaAirM4bRmvLanesOkP(cls, fpLim, 0n, 0n)))
+          ? [sym("mv"), cls]
+          : null
+      );
+      return [nth(0n, sf), nth(1n, sf), joins, sp, ctx, useCnt];
+    }
+  }
+}
+
+/** Analyze all non-escaped, non-bad `_rmv` candidates in `names` into `(lcs . specs)`. */
+// local
+function xaAirM4bRmvAnalyze(names: unknown, cands: unknown, esc: unknown, badMv: unknown, bad: unknown, nstail: unknown, ncm: unknown, dk: unknown, lcs: unknown, specs: unknown): unknown {
+  if ((names === null)) {
+    return cons(lcs, specs);
+  } else {
+    const nm = head(names);
+    const skip = (al_bool(esc.has(nm)) || (al_bool(badMv.has(nm)) || al_bool(bad.has(nm))));
+    const mask = (
+      nstail.has(nm)
+        ? -1n
+        : (() => {
+          const v = (ncm.get(nm) ?? null);
+          if ((v === null)) {
+            return 0n;
+          } else {
+            return v;
+          }
+        })()
+    );
+    const lc = (al_truthy(skip) ? null : xaAirM4bRmvLocal((cands.get(nm) ?? null), dk, mask));
+    const sp0 = ((lc === null) ? null : nth(3n, lc));
+    return xaAirM4bRmvAnalyze(tail(names), cands, esc, badMv, bad, nstail, ncm, dk, ((lc === null) ? lcs : mapPut(lcs, nm, lc)), ((lc === null) ? specs : ((!(sp0 === null)) ? mapPut(specs, nm, sp0) : ((!(nth(1n, lc) === null)) ? mapPut(specs, nm, sym("pending")) : specs))));
+  }
+}
+
+/** Resolve forwarding `fwds` of candidate `nm` against `specs`: returns `cur`, `'pending`, or `nil` (reject). */
+// local
+function xaAirM4bRmvFwdsOk(fwds: unknown, nm: unknown, cur: unknown, specs: unknown): unknown {
+  if ((fwds === null)) {
+    return cur;
+  } else {
+    const tgt = nth(1n, head(fwds));
+    const tsp = (al_equal(tgt, nm) ? cur : (specs.get(tgt) ?? null));
+    if (al_equal(tgt, nm)) {
+      return xaAirM4bRmvFwdsOk(tail(fwds), nm, cur, specs);
+    } else if ((tsp === null)) {
+      return null;
+    } else if (al_eq(tsp, sym("pending"))) {
+      return xaAirM4bRmvFwdsOk(tail(fwds), nm, ((cur === null) ? sym("pending") : cur), specs);
+    } else if (((cur === null) || al_eq(cur, sym("pending")))) {
+      return xaAirM4bRmvFwdsOk(tail(fwds), nm, tsp, specs);
+    } else if (al_equal(cur, tsp)) {
+      return xaAirM4bRmvFwdsOk(tail(fwds), nm, cur, specs);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every tailcall target in `tgts` of caller `caller` agrees with `caller`'s spec in `specs`. */
+// local
+function xaAirM4bRmvTedgeOkP(tgts: unknown, caller: unknown, csp: unknown, specs: unknown): unknown {
+  if ((tgts === null)) {
+    return true;
+  } else if (al_truthy((() => {
+    const tgt = head(tgts);
+    const tsp = (symbolp(tgt) ? null : (specs.get(tgt) ?? null));
+    return (
+      (al_bool((!(csp === null))) && al_bool((!(al_equal(csp, tsp))))) ||
+      (al_bool((!(tsp === null))) && al_bool((!(al_equal(csp, tsp)))))
+    );
+  })())) {
+    return null;
+  } else {
+    return xaAirM4bRmvTedgeOkP(tail(tgts), caller, csp, specs);
+  }
+}
+
+/** Demote any candidate in `specs` touched by an inconsistent tailcall edge in `tkeys` / `tedges`. */
+// local
+function xaAirM4bRmvDemoteTedges(tkeys: unknown, tedges: unknown, specs: unknown, chg: unknown): unknown {
+  if ((tkeys === null)) {
+    return cons(specs, chg);
+  } else {
+    const caller = head(tkeys);
+    const tgts = (tedges.get(caller) ?? null);
+    const csp = (specs.get(caller) ?? null);
+    if (al_truthy(xaAirM4bRmvTedgeOkP(tgts, caller, csp, specs))) {
+      return xaAirM4bRmvDemoteTedges(tail(tkeys), tedges, specs, chg);
+    } else {
+      const s1 = ((csp === null) ? specs : mapDel(specs, caller));
+      const s2 = xaAirM4bRmvDelTgts(tgts, s1);
+      return xaAirM4bRmvDemoteTedges(tail(tkeys), tedges, s2, true);
+    }
+  }
+}
+
+/** Remove every string target in `tgts` present in `specs`. */
+// local
+function xaAirM4bRmvDelTgts(tgts: unknown, specs: unknown): unknown {
+  if ((tgts === null)) {
+    return specs;
+  } else {
+    const t0 = head(tgts);
+    return xaAirM4bRmvDelTgts(tail(tgts), ((stringp(t0) && specs.has(t0)) ? mapDel(specs, t0) : specs));
+  }
+}
+
+/** One pass resolving `fwds` and checking symmetric tailcall agreement across `lcs` and `tedges`. */
+// local
+function xaAirM4bRmvFixStep(names: unknown, lcs: unknown, specs: unknown, acc: unknown, chg: unknown): unknown {
+  if ((names === null)) {
+    return cons(acc, chg);
+  } else {
+    const nm = head(names);
+    const old = (specs.get(nm) ?? null);
+    const lc = (lcs.get(nm) ?? null);
+    const cur = (((old === null) || al_eq(old, sym("pending"))) ? nth(3n, lc) : old);
+    const nxt = ((old === null) ? null : xaAirM4bRmvFwdsOk(nth(1n, lc), nm, cur, specs));
+    return xaAirM4bRmvFixStep(tail(names), lcs, specs, ((nxt === null) ? acc : mapPut(acc, nm, nxt)), (al_truthy(chg) ? chg : al_bool((!(al_equal(nxt, old))))));
+  }
+}
+
+/** Drop any unresolved `'pending` entries from `specs`. */
+// local
+function xaAirM4bRmvDropPending(names: unknown, specs: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const sp = (specs.get(head(names)) ?? null);
+    return xaAirM4bRmvDropPending(tail(names), specs, ((pairp(sp) && al_eq(head(sp), sym("mv"))) ? mapPut(acc, head(names), sp) : acc));
+  }
+}
+
+/** Resolve forwarding `fwds` to fixpoint before dropping unresolved `'pending` entries. */
+// local
+function xaAirM4bRmvResolveLoop(names: unknown, lcs: unknown, specs: unknown, fuel: unknown): unknown {
+  if ((fuel <= 0n)) {
+    return xaAirM4bRmvDropPending(mapKeys(specs), specs, new Map());
+  } else {
+    const r = xaAirM4bRmvFixStep(names, lcs, specs, new Map(), null);
+    if ((!al_truthy(tail(r)))) {
+      return xaAirM4bRmvDropPending(mapKeys(head(r)), head(r), new Map());
+    } else {
+      return xaAirM4bRmvResolveLoop(names, lcs, head(r), al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Repeatedly demote any candidate in `specs` incident to an inconsistent tailcall edge until fixpoint. */
+// local
+function xaAirM4bRmvDemoteLoop(tkeys: unknown, tedges: unknown, specs: unknown, fuel: unknown): unknown {
+  if ((fuel <= 0n)) {
+    return specs;
+  } else {
+    const r = xaAirM4bRmvDemoteTedges(tkeys, tedges, specs, null);
+    if ((!al_truthy(tail(r)))) {
+      return head(r);
+    } else {
+      return xaAirM4bRmvDemoteLoop(tkeys, tedges, head(r), al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Iterate `_rmv` spec resolution first, then symmetric tailcall demotion to fixpoint. */
+// local
+function xaAirM4bRmvFix(names: unknown, tkeys: unknown, lcs: unknown, tedges: unknown, specs: unknown, fuel: unknown): unknown {
+  const sp1 = xaAirM4bRmvResolveLoop(names, lcs, specs, fuel);
+  return xaAirM4bRmvDemoteLoop(tkeys, tedges, sp1, fuel);
+}
+
+/** Identity map `nm -> nm` for in-place `_rmv` rewrites. */
+// local
+function xaAirM4bIdMap(names: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xaAirM4bIdMap(tail(names), mapPut(acc, head(names), head(names)));
+  }
+}
+
+/** Rewrite one surviving `_rmv` worker in place to return raw `f64` lanes for its unboxed slots. */
+// local
+function xaAirM4bRmvRewriteCallee(fn: unknown, sp: unknown, lc: unknown, names: unknown, dk: unknown): unknown {
+  const blks = xaAirFnBlocks(fn);
+  const sm = xaAirIpaByBlk(nth(0n, lc), new Map());
+  const fwm = xaAirIpaByBlk(nth(1n, lc), new Map());
+  const tys = xaAirIpaSpecRets(sp);
+  const nblks = xaAirIpaCloneBlks(blks, 0n, al_len(blks), fn, sp, lc, sm, fwm, names, tys, new Map(), null);
+  const eff = ((() => {
+    const e = xaAirFnEffects(fn);
+    if (numberp(e)) {
+      return e;
+    } else {
+      return 0n;
+    }
+  })() | xaAirEffBit("trap"));
+  const nf0 = xaAirMkFn(
+    xaAirFnName(fn),
+    xaAirFnParams(fn),
+    tys,
+    eff,
+    xaAirFnCaps(fn),
+    nblks,
+    null,
+    null,
+    null,
+    xaAirFnAttrs(fn)
+  );
+  return xaAirM4bF64Clean(xaAirOptRebuildFn(nf0, nblks), dk);
+}
+
+/** Rewrite direct `call` sites targeting in-place unboxed `_rmv` workers in one block's instructions. */
+// local
+function xaAirM4bRmvRwInsts(insts: unknown, i: unknown, n: unknown, specs: unknown, used: unknown, cnt: unknown, chg: unknown, acc: unknown): unknown {
+  if ((i >= n)) {
+    return [xaAirListToVec(reverse(acc)), used, cnt, chg];
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const args = xaAirInstArgs(ins);
+    const cname = (
+      (al_equal(al_str(xaAirInstOp(ins)), "call") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(args)))
+        : null
+    );
+    const sp = ((cname === null) ? null : (specs.get(cname) ?? null));
+    if ((sp === null)) {
+      return xaAirM4bRmvRwInsts(insts, al_wrap((i + 1n)), n, specs, used, cnt, chg, cons(ins, acc));
+    } else {
+      const src = xaAirInstSrc(ins);
+      const mr = xaAirIpaMvDsts(nth(1n, sp), xaAirInstDsts(ins), src, used, cnt, null, null);
+      const attrs0 = xaAirInstAttrs(ins);
+      const attrs = (al_truthy(xaAirVHasAttrP(attrs0, "mv-exact")) ? attrs0 : cons(["mv-exact", true], attrs0));
+      const ncall = xaAirMkInst(nth(0n, mr), "call", args, null, src, attrs);
+      return xaAirM4bRmvRwInsts(insts, al_wrap((i + 1n)), n, specs, nth(2n, mr), nth(3n, mr), true, xaAppendFast(nth(1n, mr), cons(ncall, acc)));
+    }
+  }
+}
+
+/** Rewrite all blocks of one caller for in-place unboxed `_rmv` callees in `specs`. */
+// local
+function xaAirM4bRmvRwBlks(blocks: unknown, b: unknown, nb: unknown, specs: unknown, used: unknown, cnt: unknown, chg: unknown, acc: unknown): unknown {
+  if ((b >= nb)) {
+    return cons(xaAirListToVec(reverse(acc)), chg);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const r = xaAirM4bRmvRwInsts(iv, 0n, al_len(iv), specs, used, cnt, chg, null);
+    return xaAirM4bRmvRwBlks(blocks, al_wrap((b + 1n)), nb, specs, nth(1n, r), nth(2n, r), nth(3n, r), cons(
+      xaAirMkBlk(
+        xaAirBlkId(blk),
+        xaAirBlkName(blk),
+        xaAirBlkParams(blk),
+        nth(0n, r),
+        xaAirBlkTerm(blk),
+        xaAirBlkAttrs(blk)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Rewrite one function in place: first its own return sites if in `specs`, then every direct call to `specs`. */
+// local
+function xaAirM4bRmvRwFn(fn: unknown, specs: unknown, lcs: unknown, names: unknown, dk: unknown): unknown {
+  const nm = xaAirFnName(fn);
+  const sp = (specs.get(nm) ?? null);
+  const f1 = ((sp === null) ? fn : xaAirM4bRmvRewriteCallee(fn, sp, (lcs.get(nm) ?? null), names, dk));
+  const blks = xaAirFnBlocks(f1);
+  const nb = al_len(blks);
+  const r = xaAirM4bRmvRwBlks(blks, 0n, nb, specs, xaAirFnValtbl(f1), 0n, null, null);
+  if ((!al_truthy(tail(r)))) {
+    return f1;
+  } else {
+    return xaAirM4bF64Clean(xaAirOptRebuildFn(f1, head(r)), dk);
+  }
+}
+
+/** Apply in-place `_rmv` rewrites to all functions of `fns`. */
+// local
+function xaAirM4bRmvRwFns(fns: unknown, specs: unknown, lcs: unknown, names: unknown, dk: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirM4bRmvRwFns(tail(fns), specs, lcs, names, dk, cons(xaAirM4bRmvRwFn(head(fns), specs, lcs, names, dk), acc));
+  }
+}
+
+/** Strip `"closed-world"` from `attrs` so an excluded `_rmv` worker stays on legacy multi-return. */
+// local
+function xaAirM4bDropCwAttr(attrs: unknown, acc: unknown): unknown {
+  if ((attrs === null)) {
+    return reverse(acc);
+  } else if ((al_equal(head(attrs), "closed-world") ||
+    (symbolp(head(attrs)) && al_equal(symbolToString(head(attrs)), "closed-world")))) {
+    return xaAirM4bDropCwAttr(tail(attrs), acc);
+  } else {
+    return xaAirM4bDropCwAttr(tail(attrs), cons(head(attrs), acc));
+  }
+}
+
+/** Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk). */
+// local
+function xaAirM4bRmvStripExcl(fns: unknown, excl: unknown, acc: unknown): unknown {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    const fn = head(fns);
+    return xaAirM4bRmvStripExcl(tail(fns), excl, cons(
+      (
+        excl.has(xaAirFnName(fn))
+          ? xaAirMkFn(
+            xaAirFnName(fn),
+            xaAirFnParams(fn),
+            xaAirFnRets(fn),
+            xaAirFnEffects(fn),
+            xaAirFnCaps(fn),
+            xaAirFnBlocks(fn),
+            xaAirFnValtbl(fn),
+            xaAirFnValord(fn),
+            xaAirFnBlkidx(fn),
+            xaAirM4bDropCwAttr(xaAirFnAttrs(fn), null)
+          )
+          : fn
+      ),
+      acc
+    ));
+  }
+}
+
+/** Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`. */
+export function xaAirM4bO1UnboxRmvFnsExcl(fns: unknown, dataKinds: unknown, excl: unknown): unknown {
+  const fns0 = (((excl === null) || (al_len(excl) === 0n)) ? fns : xaAirM4bRmvStripExcl(fns, excl, null));
+  if ((!al_truthy(xaAirM4bRmvAnyP(fns0)))) {
+    return xaAirW13bPromoteMod(fns0, dataKinds);
+  } else {
+    const cands = xaAirM4bRmvCollectCands(fns0, new Map());
+    const fns1 = (
+      (al_len(cands) === 0n)
+        ? fns0
+        : (() => {
+          const fm = xaAirLBuildFnMap(fns0, new Map());
+          const sc = xaAirW13bScanMod(fns0, fm, [new Map(), new Map(), new Map(), new Map()]);
+          const cr = xaAirM4bRmvScanCallers(fns0, cands, new Map(), new Map());
+          const an = xaAirM4bRmvAnalyze(mapKeys(cands), cands, nth(0n, sc), nth(3n, sc), head(cr), nth(1n, sc), tail(cr), dataKinds, new Map(), new Map());
+          const lcs = head(an);
+          const specs = xaAirM4bRmvFix(mapKeys(lcs), mapKeys(nth(2n, sc)), lcs, nth(2n, sc), tail(an), al_wrap((al_len(lcs) + 4n)));
+          if ((al_len(specs) === 0n)) {
+            return fns0;
+          } else {
+            return xaAirM4bRmvRwFns(fns0, specs, lcs, xaAirM4bIdMap(mapKeys(specs), new Map()), dataKinds, null);
+          }
+        })()
+    );
+    return xaAirW13bPromoteMod(fns1, dataKinds);
+  }
+}
+
+/** Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`). */
+export function xaAirM4bO1UnboxRmvFns(fns: unknown, dataKinds: unknown): unknown {
+  return xaAirM4bO1UnboxRmvFnsExcl(fns, dataKinds, null);
+}
+
+/**
+ * Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
+ * in <= 20 steps with zero full-AST walks): private `def-` (<= 6 args, <= 20 AST nodes) -> 0, exported (<= 4 args,
+ * <= 12 AST nodes) -> -1.
+ */
+// local
+function xaAirM4bO1LeafAstLoop(names: unknown, funs: unknown, utbl: unknown, privs: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const name = head(names);
+    const privP = xaSbHasP(name, privs);
+    const rec = xaSbGetVal(name, funs);
+    const body = nth(3n, rec);
+    const maxAr = (al_truthy(privP) ? 6n : 4n);
+    const maxNd = (al_truthy(privP) ? 20n : 12n);
+    const cost = (
+      (numberp(nth(1n, rec)) &&
+        (nth(1n, rec) <= maxAr) &&
+        pairp(body) &&
+        (tail(body) === null) &&
+        (xaAirExprWeightLoop(body, 0n, al_wrap((maxNd + 1n))) <= maxNd) &&
+        (!(al_truthy(xaUqFnHasUparamP(name, utbl)))))
+        ? xaO2InlineAstLoop(body, name, funs, 0n, 0n, 0n)
+        : null
+    );
+    return xaAirM4bO1LeafAstLoop(tail(names), funs, utbl, privs, (
+      (al_truthy(cost) && (nth(1n, cost) === 0n) && (nth(2n, cost) === 0n) && (head(cost) <= maxNd))
+        ? mapPut(acc, name, (al_truthy(privP) ? 0n : -1n))
+        : acc
+    ));
+  }
+}
+
+/** Build the `-O1` tiny leaf inline plan without any whole-module call-count scan. */
+export function xaAirM4bO1InlinePlan(cmod: unknown): unknown {
+  const names = xaCmodXcmfunord(cmod);
+  const exports = xaBuildNameSet(xaCmodXcmexports(cmod), null);
+  const privs = xaBuildNameSet(xaAirM4bInlinePrivate(names, xaCmodXcmlocals(cmod), exports, null), null);
+  if ((names === null)) {
+    return new Map();
+  } else {
+    return xaAirM4bO1LeafAstLoop(names, xaCmodXcmfuns(cmod), xaCmodUtbl(cmod), privs, new Map());
+  }
+}
+
+/**
+ * True when every instruction in `insts` is strictly trap-free (never traps at runtime, so `-O1` backtraces never drop
+ * a frame): pure arithmetic/compare on proven params, `h.const`, `h.f64.box`/`unbox`, and compiler struct `l.load`.
+ */
+// local
+function xaAirM4bO1TrapfreeInstsP(insts: unknown, i: unknown, n: unknown, vt: unknown): unknown {
+  if ((i >= n)) {
+    return true;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op = al_str(xaAirInstOp(ins));
+    const args = xaAirInstArgs(ins);
+    const ok = ((al_equal(op, "h.const") ||
+      al_equal(op, "h.f64.box") ||
+      al_equal(op, "h.null?") ||
+      al_equal(op, "h.truthy?") ||
+      al_equal(op, "h.eq") ||
+      al_equal(op, "h.fx.add") ||
+      al_equal(op, "h.fx.sub") ||
+      al_equal(op, "h.fx.mul") ||
+      al_equal(op, "h.fx.and") ||
+      al_equal(op, "h.fx.or") ||
+      al_equal(op, "h.fx.xor") ||
+      al_equal(op, "h.fx.shl") ||
+      al_equal(op, "h.fx.shr") ||
+      al_equal(op, "h.fx.lt") ||
+      al_equal(op, "h.fx.le") ||
+      al_equal(op, "h.fx.gt") ||
+      al_equal(op, "h.fx.ge") ||
+      al_equal(op, "h.fx.eq")) ? true : ((al_equal(op, "h.f64.unbox") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? (() => {
+      const v = xaAirVOpArg1(head(args));
+      const ve = (vt.get(v) ?? null);
+      const dop = ((ve === null) ? "" : nth(5n, ve));
+      return (
+        al_equal(dop, "h.f64.box")
+          ? true
+          : (
+            al_equal(dop, "call.rt")
+              ? true
+              : xaAirOptHFactsSatisfyP(((ve === null) ? null : nth(2n, ve)), "f64")
+          )
+      );
+    })() : ((al_equal(op, "l.load") &&
+      (xaListLen(args) === 3n) &&
+      al_eq(xaAirVOpTag(nth(1n, args)), sym("var")) &&
+      al_equal(xaAirVOpArg1(nth(1n, args)), "__xa_sv")) ? true : ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? (() => {
+      const rtn = al_str(xaAirVOpArg1(head(args)));
+      return (
+        al_equal(rtn, "rt_b_f64_add") ||
+        (
+          al_equal(rtn, "rt_b_f64_sub") ||
+          (
+            al_equal(rtn, "rt_b_f64_mul") ||
+            (
+              al_equal(rtn, "rt_b_f64_div") ||
+              (
+                al_equal(rtn, "rt_b_f64_sqrt") ||
+                (
+                  al_equal(rtn, "rt_b_f64_lt") ||
+                  (
+                    al_equal(rtn, "rt_b_f64_gt") ||
+                    (al_equal(rtn, "rt_b_f64_eq") || (al_equal(rtn, "rt_b_null") || al_equal(rtn, "rt_b_eq")))
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    })() : null))));
+    if (al_truthy(ok)) {
+      return xaAirM4bO1TrapfreeInstsP(insts, al_wrap((i + 1n)), n, vt);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when all blocks of `fn` use only strictly trap-free ops and non-trapping terminators. */
+// local
+function xaAirM4bO1LeafBlksP(blocks: unknown, b: unknown, nb: unknown, vt: unknown): unknown {
+  if ((b >= nb)) {
+    return true;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const iv = xaAirBlkInsts(blk);
+    const term = xaAirBlkTerm(blk);
+    const top = ((term === null) ? "" : al_str(xaAirTermOp(term)));
+    if (((al_equal(top, "ret") ||
+        al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "switch")) &&
+      al_truthy(xaAirM4bO1TrapfreeInstsP(iv, 0n, al_len(iv), vt)))) {
+      return xaAirM4bO1LeafBlksP(blocks, al_wrap((b + 1n)), nb, vt);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every parameter of a trap-free `-O1` leaf has a statically proven scalar/struct type (never trapping on entry). */
+// local
+function xaAirM4bO1TrapfreeParamsP(ps: unknown): unknown {
+  if ((ps === null)) {
+    return true;
+  } else if ((!pairp(head(ps)))) {
+    return null;
+  } else if (al_truthy((() => {
+    const nm = xaAirVParamName(head(ps));
+    const ty = al_str(xaAirVParamType(head(ps)));
+    const fs = xaAirVParamFacts(head(ps));
+    return (
+      al_equal(ty, "f64")
+        ? true
+        : (
+          al_equal(ty, "i64")
+            ? true
+            : (
+              al_equal(ty, "b1")
+                ? true
+                : al_or(
+                  xaAirVHasFactP(fs, "fix"),
+                  () => al_or(
+                    xaAirOptHFactsSatisfyP(fs, "f64"),
+                    () => (
+                      al_equal(nm, "__xa_sv")
+                        ? al_or(
+                          xaAirOptHFactsSatisfyP(fs, "vec"),
+                          () => al_or(
+                            xaAirOptHFactsSatisfyP(fs, "raw-f64-struct"),
+                            () => xaAirOptHFactsSatisfyP(fs, "raw-i64-struct")
+                          )
+                        )
+                        : null
+                    )
+                  )
+                )
+            )
+        )
+    );
+  })())) {
+    return xaAirM4bO1TrapfreeParamsP(tail(ps));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Filter normalized AIR-H inline candidates `cands` into `(all . micro)` for `-O1`: strictly trap-free single-return
+ * leaves (`nb <= 2`, private `ni <= 10`, exported `ni <= 6`; `micro` holds size-neutral `ni <= 6` leaves).
+ */
+export function xaAirM4bO1LeafCands(names: unknown, cands: unknown, plan: unknown, all: unknown, micro: unknown): unknown {
+  if ((names === null)) {
+    return cons(all, micro);
+  } else {
+    const nm = head(names);
+    const fn = (cands.get(nm) ?? null);
+    const pv = (plan.get(nm) ?? null);
+    const privP = (numberp(pv) && al_bool((pv >= 0n)));
+    const bs = xaAirFnBlocks(fn);
+    const nb = al_len(bs);
+    const ni = xaAirOptHInlineCountInstsBlks(bs, 0n, nb, 0n);
+    const nrets = xaListLen(xaAirFnRets(fn));
+    const ok = (
+      (nrets === 1n)
+        ? (
+          (nb <= 2n)
+            ? (
+              (ni <= (al_truthy(privP) ? 10n : 6n))
+                ? (
+                  al_truthy(xaAirM4bO1TrapfreeParamsP(xaAirFnParams(fn)))
+                    ? xaAirM4bO1LeafBlksP(bs, 0n, nb, xaAirFnValtbl(fn))
+                    : null
+                )
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const micP = (al_truthy(ok) ? al_bool((ni <= 6n)) : null);
+    return xaAirM4bO1LeafCands(tail(names), cands, plan, (al_truthy(ok) ? mapPut(all, nm, fn) : all), (al_truthy(micP) ? mapPut(micro, nm, fn) : micro));
+  }
+}
+
+/** Build a name -> t set from list `names`. */
+export function xaAirM4bNameSet(names: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    return xaAirM4bNameSet(tail(names), mapPut(acc, head(names), true));
+  }
+}
+
+/** Run `xa-air-m4b-f64-clean` with `kinds` on every function in `fns` whose identity changed during inlining. */
+export function xaAirM4bF64CleanChanged(orig: unknown, cur: unknown, kinds: unknown, acc: unknown): unknown {
+  if ((cur === null)) {
+    return reverse(acc);
+  } else {
+    const o = head(orig);
+    const c = head(cur);
+    return xaAirM4bF64CleanChanged(tail(orig), tail(cur), kinds, cons((al_eq(o, c) ? c : xaAirM4bF64Clean(c, kinds)), acc));
+  }
+}
+
+/**
+ * Keep only scanned `defs` in `plan` that are single-return, cap-free, and already pass `xa-air-m4b-o1-trapfree-params-p`
+ * so untyped defs are never lowered unnecessarily on the parent thread.
+ */
+export function xaAirM4bFilterDefs(defs: unknown, plan: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return reverse(acc);
+  } else {
+    const d = head(defs);
+    return xaAirM4bFilterDefs(tail(defs), plan, (
+      (plan.has(nth(0n, d)) &&
+        al_equal(nth(2n, d), 1n) &&
+        al_truthy((() => {
+          const c = nth(3n, d);
+          return (al_bool((c === null)) || al_equal(c, 0n));
+        })()) &&
+        al_truthy(xaAirM4bO1TrapfreeParamsP(nth(1n, d))))
+        ? cons(d, acc)
+        : acc
+    ));
+  }
+}
+
+/** Collect `_rmv` / `_rmv6` worker names present in `defs` into map `acc`. */
+// local
+function xaAirM4bRmvDefWorkers(defs: unknown, acc: unknown): unknown {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const nm = nth(0n, head(defs));
+    return xaAirM4bRmvDefWorkers(tail(defs), (
+      (al_truthy(xaAirW13bEndsWithP(nm, "_rmv")) || al_truthy(xaAirW13bEndsWithP(nm, "_rmv6")))
+        ? mapPut(acc, nm, true)
+        : acc
+    ));
+  }
+}
+
+/** Map every `_rmv` worker and its dual-entry owner name (and lowercased spelling) to its worker name in `acc`. */
+// local
+function xaAirM4bRmvOwnerMap(keys: unknown, sigs: unknown, rmvW: unknown, acc: unknown): unknown {
+  if ((keys === null)) {
+    return acc;
+  } else {
+    const k = head(keys);
+    const w = xaAirLDualTarget(xaSbGetVal(k, sigs));
+    if ((stringp(w) && rmvW.has(w))) {
+      return xaAirM4bRmvOwnerMap(tail(keys), sigs, rmvW, mapPut(mapPut(mapPut(mapPut(acc, k, w), stringDowncase(k), w), w, w), stringDowncase(w), w));
+    } else {
+      return xaAirM4bRmvOwnerMap(tail(keys), sigs, rmvW, acc);
+    }
+  }
+}
+
+/** Collect every worker name in `omap` referenced by any symbol in S-expression worklist `stk`. */
+// local
+function xaAirM4bSexpHitOmap(stk: unknown, omap: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      const s = al_str(x);
+      const w0 = (omap.get(s) ?? null);
+      const w = ((w0 === null) ? (omap.get(stringDowncase(s)) ?? null) : w0);
+      return xaAirM4bSexpHitOmap(rem, omap, ((w === null) ? acc : mapPut(acc, w, true)));
+    } else if (pairp(x)) {
+      return xaAirM4bSexpHitOmap(cons(head(x), cons(tail(x), rem)), omap, acc);
+    } else {
+      return xaAirM4bSexpHitOmap(rem, omap, acc);
+    }
+  }
+}
+
+/** True when S-expression worklist `stk` contains any symbol present in `omap`. */
+// local
+function xaAirM4bSexpAnyOmapP(stk: unknown, omap: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      const s = al_str(x);
+      if ((omap.has(s) || omap.has(stringDowncase(s)))) {
+        return true;
+      } else {
+        return xaAirM4bSexpAnyOmapP(rem, omap);
+      }
+    } else if (pairp(x)) {
+      return xaAirM4bSexpAnyOmapP(cons(head(x), cons(tail(x), rem)), omap);
+    } else {
+      return xaAirM4bSexpAnyOmapP(rem, omap);
+    }
+  }
+}
+
+/** Partition `defs` into `(rmv-defs . rest-defs)`: any def naming or mentioning an `_rmv` worker/owner joins `rmv-defs`. */
+// local
+function xaAirM4bSplitRmvDefs(defs: unknown, omap: unknown, rAcc: unknown, oAcc: unknown): unknown {
+  if ((defs === null)) {
+    return cons(reverse(rAcc), reverse(oAcc));
+  } else {
+    const d = head(defs);
+    const nm = nth(0n, d);
+    const hit = (
+      omap.has(nm)
+        ? true
+        : (omap.has(stringDowncase(nm)) ? true : xaAirM4bSexpAnyOmapP([nth(4n, d)], omap))
+    );
+    return xaAirM4bSplitRmvDefs(tail(defs), omap, (al_truthy(hit) ? cons(d, rAcc) : rAcc), (al_truthy(hit) ? oAcc : cons(d, oAcc)));
+  }
+}
+
+/** Collect any `_rmv` worker names mentioned by `top-defs` into `acc` (excluded from chunk-0 `_rmv` promotion). */
+// local
+function xaAirM4bTopRmvExcl(topDefs: unknown, omap: unknown, acc: unknown): unknown {
+  if ((topDefs === null)) {
+    return acc;
+  } else {
+    return xaAirM4bTopRmvExcl(tail(topDefs), omap, xaAirM4bSexpHitOmap([nth(4n, head(topDefs))], omap, acc));
+  }
+}
+
+/**
+ * Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
+ * and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
+ * Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+ */
+export function xaAirM4bO1ParPrep(cmod0: unknown, fnSigs: unknown, defs: unknown, topDefs: unknown, topFn: unknown, pureClo: unknown, nchunks: unknown): unknown {
+  const plan0 = xaAirM4bO1InlinePlan(cmod0);
+  const plan = ((al_len(plan0) === 0n) ? plan0 : xaAirM4bInlinePlanDuals(mapKeys(plan0), fnSigs, plan0));
+  const ldefs = ((al_len(plan) === 0n) ? null : xaAirM4bFilterDefs(defs, plan, null));
+  const lres = (
+    (ldefs === null)
+      ? [new Map(), new Map(), null]
+      : (() => {
+        const lr = xaAirLLowerDefsLoop(
+          ldefs,
+          xaAirLStSetOpts(xaAirLMkSt(fnSigs, new Map(), null, 0n), pureClo, null, null, topFn),
+          null
+        );
+        if (al_truthy(xaAirErrP(lr))) {
+          return [new Map(), new Map(), null];
+        } else {
+          const lfns = head(tail(lr));
+          const ldata = tail(tail(lr));
+          const ldk = xaAirOptHInlineBuildDataKinds(ldata, new Map());
+          const c0 = xaAirM4bInlineAirCandidates(lfns, plan, fnSigs, ldk, xaAirLBuildFnMap(lfns, new Map()), new Map());
+          const cp = (
+            (al_len(c0) === 0n)
+              ? cons(new Map(), new Map())
+              : xaAirM4bO1LeafCands(mapKeys(c0), c0, plan, new Map(), new Map())
+          );
+          return [head(cp), tail(cp), ((al_len(head(cp)) === 0n) ? null : ldata)];
+        }
+      })()
+  );
+  const rmvW = xaAirM4bRmvDefWorkers(defs, new Map());
+  const omap = (
+    (al_len(rmvW) === 0n)
+      ? new Map()
+      : xaAirM4bRmvOwnerMap(mapKeys(fnSigs), fnSigs, rmvW, new Map())
+  );
+  const rmvExcl = ((al_len(omap) === 0n) ? new Map() : xaAirM4bTopRmvExcl(topDefs, omap, new Map()));
+  const sp = ((al_len(omap) === 0n) ? null : xaAirM4bSplitRmvDefs(defs, omap, null, null));
+  const useRc = (
+    al_bool((!(sp === null))) &&
+    (al_bool((!(head(sp) === null))) && al_bool((xaListLen(head(sp)) <= 128n)))
+  );
+  const chunks = (
+    al_truthy(useRc)
+      ? (() => {
+        const rc = (
+          (tail(sp) === null)
+            ? null
+            : xaAirLptPartition(xaAirWeightDefsLoop(tail(sp), null), ((nchunks > 1n) ? al_wrap((nchunks - 1n)) : 1n))
+        );
+        return cons(head(sp), rc);
+      })()
+      : xaAirLptPartition(xaAirWeightDefsLoop(defs, null), nchunks)
+  );
+  return [chunks, useRc, nth(0n, lres), nth(1n, lres), nth(2n, lres), rmvExcl];
+}
+
+/** Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel. */
+export function xaAirM4bO1ChunkOpt(hfuncs: unknown, o1Ctx: unknown, dataKinds: unknown): unknown {
+  const leaves = nth(0n, o1Ctx);
+  const micro = nth(1n, o1Ctx);
+  const rmvP = nth(3n, o1Ctx);
+  const rmvExcl = nth(4n, o1Ctx);
+  const h1 = (
+    (al_len(leaves) === 0n)
+      ? hfuncs
+      : (() => {
+        const room = al_wrap(al_div(al_wrap((15n * al_wrap((xaAirM4bFnsInsts(hfuncs, 0n) + 200n)))), 1000n));
+        const p1 = xaAirM4bThinPass(
+          hfuncs,
+          leaves,
+          xaAirM4bNameSet(mapKeys(leaves), new Map()),
+          true,
+          room,
+          null,
+          null
+        );
+        const p2 = (
+          (al_len(micro) === 0n)
+            ? p1
+            : xaAirM4bThinPass(
+              nth(0n, p1),
+              micro,
+              xaAirM4bNameSet(mapKeys(micro), new Map()),
+              null,
+              nth(1n, p1),
+              nth(2n, p1),
+              null
+            )
+        );
+        if (al_truthy(nth(2n, p2))) {
+          return xaAirM4bF64CleanChanged(hfuncs, nth(0n, p2), dataKinds, null);
+        } else {
+          return hfuncs;
+        }
+      })()
+  );
+  if (al_truthy(rmvP)) {
+    return xaAirM4bO1UnboxRmvFnsExcl(h1, dataKinds, rmvExcl);
+  } else {
+    return h1;
   }
 }
 

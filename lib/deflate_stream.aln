@@ -45,8 +45,11 @@
     (hist Hist8) (total-out i64) (adler i64)
     (work-left i64) (empty-left i64) (blk-start i64) (blk-dynamic bool) (err-msg str))
 
-  ;; Top-level affine streaming zlib handle; :out holds the latest ZlibStep without nesting !T in Result.
-  (type ZlibStream (!record (:st ZlibSt) (:out ZlibStep)))
+  ;; Immutable (ZlibSt, ZlibStep) payload carried inside the single-owner affine ZlibStream handle.
+  (struct ZlibPair (st ZlibSt) (out ZlibStep))
+
+  ;; Top-level affine streaming zlib handle (1-slot !vec avoids pulling hash-map runtime into lean Wasm32 bundles).
+  (type ZlibStream (!vec ZlibPair))
 
   ;; Internal Huffman table construction result.
   (data HTab (HOk (tab i32-vec)) (HErr (msg str)))
@@ -400,7 +403,7 @@
 
   ;; Wraps an immutable ZlibSt + ZlibStep into the affine ZlibStream handle.
   (def- wrap-stream ((st ZlibSt) (out ZlibStep)) -> ZlibStream
-    (map ':st st ':out out))
+    (vec-make 1 (make-zlibpair st out)))
 
   ;; Builds a terminal error ZlibStream with zero allocated tables.
   (def- init-err-stream ((msg str)) -> ZlibStream
@@ -452,8 +455,8 @@
     (zlib-stream-init-slices src (list (cons start end)) max-out 65536 1024 nil))
 
   ;; Borrowed read-only accessor for the latest ZlibStep without consuming the affine handle.
-  (def zlib-stream-out ((st (&record (:st ZlibSt) (:out ZlibStep)))) -> ZlibStep
-    (get st ':out))
+  (def zlib-stream-out ((st (&vec ZlibPair))) -> ZlibStep
+    (zlibpair-out (vec-ref st 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; State update helpers and block completion
@@ -937,7 +940,7 @@
   ;; Advances affine ZlibStream consuming <= step-in bytes and producing <= min(step-out, 16384) bytes.
   ;; Enforces pre-write step bounds (step-in >= 1, 0 <= step-out <= 32768) and terminal idempotency; on status=2 (NeedOut) pass step-out > 0.
   (def zlib-stream-step! ((s ZlibStream) (step-in i64) (step-out i64)) -> ZlibStream
-    (let* ((st (get s ':st))
+    (let* ((st (zlibpair-st (vec-ref s 0)))
            (ph (zlibst-phase st)))
       (cond
         ((fx= ph 9) (wrap-stream st (make-zlibstep "" 0 0 1 "")))

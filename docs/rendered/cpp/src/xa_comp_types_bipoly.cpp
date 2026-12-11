@@ -5793,6 +5793,7 @@ inline std::string al_string_downcase(std::string s) {
   [[maybe_unused]] const auto _bs = xa_gtyp_chk_apply_sinks(hn, ets, tk, state, dyn);
   const auto sp = al_at_c<10>(state);
   if (al_truthy(xa_gtyp_eff_claim_p(al_list(tk), al_head(dyn), int64_t{0})) ||
+    al_truthy(xa_gtyp_type_has_nt_p(tk, al_at_c<3>(state), al_head(dyn))) ||
     (al_truthy(sp) &&
       (al_truthy(xa_gtyp_type_has_typed_pid_p(tk, al_head(dyn))) ||
         al_truthy(xa_gtyp_type_has_fn_p(tk, al_head(dyn)))))) {
@@ -5830,7 +5831,7 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+/// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 [[nodiscard]] AlVal xa_gtyp_chk_apply_hard_loop(auto hn, auto ets, auto tk, auto state, auto dyn) {
   if (al_is_null(ets)) {
     return dyn;
@@ -5839,7 +5840,8 @@ inline std::string al_string_downcase(std::string s) {
     if (al_is_null(ta) &&
       al_truthy(al_at_c<10>(state)) &&
       (al_truthy(xa_gtyp_type_has_typed_pid_p(tk, al_head(dyn))) ||
-        al_truthy(xa_gtyp_type_has_fn_p(tk, al_head(dyn))))) {
+        al_truthy(xa_gtyp_type_has_fn_p(tk, al_head(dyn))) ||
+        al_truthy(xa_gtyp_type_has_nt_p(tk, al_at_c<3>(state), al_head(dyn))))) {
       throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": argument to ", al_cat(hn, al_cat(" expected ", al_cat(xa_gtyp_fmt_eval(tk, al_head(dyn), nullptr), ", got any"))))))));
     } else {
       return xa_gtyp_chk_apply_hard_loop(

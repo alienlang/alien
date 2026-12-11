@@ -1441,7 +1441,8 @@ xa_trmp_ptys(Ps, Acc) ->
 
 %% Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 %% table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-xa_trmp_want_ctor(Hn, N, W0, Ctx) ->
+xa_trmp_want_ctor(Hn0, N, W0, Ctx) ->
+    Hn = xa_bi_name(Hn0),
     W = xa_trmp_unopt(W0),
     Wh = case ((is_list(W) andalso W =/= []) andalso is_atom(al_car(W))) of
         true -> string:lowercase(al_str(al_car(W)));
@@ -1484,7 +1485,7 @@ xa_trmp_want_ctor(Hn, N, W0, Ctx) ->
                                 true -> [W, nil, xa_nth_safe(1, Wa)];
                                 false -> nil
                             end;
-                            false -> xa_trmp_want_fields(Hn, W, Ctx)
+                            false -> xa_trmp_want_fields(Hn0, W, Ctx)
                         end
                     end
                 end

@@ -794,6 +794,29 @@
                   114 136 159 251 43 218 86 60))))
     (strbuf-to-str sb2)))
 
+;; Verify caller-supplied negative, inverted, or 61-bit-overflowing spans fail closed with corrupt-id == nil.
+(def- check-vv-span-guards ((vv-b vv/VerifiedView) (vc-b vv/VerifiedCache) (vv-e vv/VerifiedView)) -> bool
+  (bind (_i1 ok1 _v1 d1 c1) (vv/vv-bsearch-exact-i61 vv-b vc-b -1 1 1)
+    (bind (_i2 ok2 _v2 d2 c2) (vv/vv-bsearch-exact-i61 vv-b vc-b 0 288230376151711744 1)
+      (bind (_i3 ok3 _v3 d3 c3) (vv/vv-bsearch-lower-i61 vv-b vc-b -1 1 1)
+        (bind (_i4 ok4 _v4 d4 c4) (vv/vv-bsearch-lower-i61 vv-b vc-b 0 288230376151711744 1)
+          (bind (_i5 _a5 _b5 ok5 _v5 d5 c5) (vv/vv-lookup-row-span vv-b vc-b -1 0 1 8 16 1)
+            (bind (_i6 _a6 _b6 ok6 _v6 d6 c6) (vv/vv-lookup-row-span vv-b vc-b 0 0 288230376151711744 8 16 1)
+              (bind (_i7 _a7 _b7 ok7 _v7 d7 c7) (vv/vv-lookup-row-span vv-b vc-b 0 0 576460752303423487 8 16 1)
+                (bind (_i8 _a8 _b8 ok8 _v8 d8 c8) (vv/vv-lookup-row-span vv-b vc-b 0 -4 1 8 16 1)
+                  (bind (_i9 _a9 _b9 ok9 _v9 d9 c9) (vv/vv-lookup-row-span vv-b vc-b 0 0 1 16 8 1)
+                    (and (not ok1) (not d1) (null c1)
+                         (not ok2) (not d2) (null c2)
+                         (not ok3) (not d3) (null c3)
+                         (not ok4) (not d4) (null c4)
+                         (not ok5) (not d5) (null c5)
+                         (not ok6) (not d6) (null c6)
+                         (not ok7) (not d7) (null c7)
+                         (not ok8) (not d8) (null c8)
+                         (not ok9) (not d9) (null c9)
+                         (not (vv/vv-scan-pks-strict-asc-eager vv-e 0 288230376151711744))
+                         (not (vv/vv-scan-offs-mono-eager vv-e 0 576460752303423487 16 16)))))))))))))
+
 ;; Group 6: Pin live `adms-encode-v2` / `adms-v2-verify-footer-ext` / `vv-open-lazy` parity with Lean `admsV2CanonicalLiveFixture`.
 (def- g6-lean-adms-v2-fixture-parity () -> bool
   (let* ((raw (lean-adms-v2-canonical-fixture))
@@ -871,10 +894,59 @@
                 (and (res/ok-p (vv/vblkresult-val w0))
                      (res/ok-p (vv/vblkresult-val w2))
                      (not (res/ok-p (vv/vblkresult-val gr)))
-                     (not (null (vv/vblkresult-corrupt-id gr)))))))))
-    (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej interior-rej)))
+                     (not (null (vv/vblkresult-corrupt-id gr))))))))
+         ;; Caller-supplied bad/overflowing spans on vv-bsearch-*/vv-lookup-row-span/vv-scan-* must fail closed (corrupt-id == nil).
+         (span-guard-ok
+           (match (vv/vblkresult-val vr-big)
+             ((res/Err _) nil)
+             ((res/Ok prb)
+              (match (vv/vv-open-eager-any (ext-bytes-from-str adms-big) (sg/SEG-KIND-ROWS))
+                ((res/Err _) nil)
+                ((res/Ok pre)
+                 (check-vv-span-guards (rsv/rowsegview-vv (cdr prb)) (vv/vblkresult-vcache vr-big) (cdr pre))))))))
+    (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej interior-rej span-guard-ok)))
 
-;; Main entrypoint: return 0 when all 6 groups pass, else 1-based failing group index.
+;; Group 7: Wave M5 single-session vv-lookup-row-span / vv-bsearch-exact-i61 / vv-bsearch-lower-i61 parity,
+;; forked-cache non-aliasing, partial-progress preservation on block CRC flip, and zero-alloc warm hit.
+(def- g7-m5-session-lookup-and-fork-safety () -> bool
+  (let* ((mt (mk-table 1 (val/SyncLocal)))
+         (pad (rep-str "x" 512 (strbuf-new 512)))
+         (rows (mk-rows 1 260 pad nil))
+         (pr0 (mk-adms-v2-seg (list mt) 1 rows 1 1))
+         (seg (car pr0)) (mcrc (cdr pr0))
+         (eb (ext-bytes-from-str seg))
+         (vc0 (vv/vv-cache-new 88))
+         (ro (rsv/row-seg-open-adms-ext-lazy eb "seg-1-0.adms" mcrc t vc0)))
+    (match (vv/vblkresult-val ro)
+      ((res/Err _) nil)
+      ((res/Ok hvw)
+       (let* ((vw (cdr hvw)) (vv0 (rsv/rowsegview-vv vw))
+              (td (rsv/row-seg-find-table vw 1))
+              (vc1 (vv/vblkresult-vcache ro)))
+         (if (null td)
+           nil
+           (bind (idx1 o0 o1 ok1 vc2 d1 cid1) (rsv/row-seg-prepare-get-vcache vw 1 250 vc1)
+             ;; Second lookup on same PK with vc2 MUST be warm (dirty == nil)!
+             (bind (idx2 o0b o1b ok2 _vc3 d2 cid2) (rsv/row-seg-prepare-get-vcache vw 1 250 vc2)
+               ;; Forked vc1 MUST NOT see blocks verified in vc2; wrong-owner vc MUST fail with cid == nil!
+               (bind (idx-bad _o0x _o1x ok-bad _vcx d-bad cid-bad)
+                     (rsv/row-seg-prepare-get-vcache vw 1 250 (vv/vv-cache-new 999))
+                 ;; Flip byte in block 2 (payload offset 140000 -> file offset 140080) -> fails with non-nil cid!
+                 (let* ((bad-eb (ext-bytes-from-str (flip-at seg 140080)))
+                        (r-bad (rsv/row-seg-open-adms-ext-lazy bad-eb "seg-1-0.adms" mcrc t (vv/vv-cache-new 89))))
+                   (match (vv/vblkresult-val r-bad)
+                     ((res/Err _) nil)
+                     ((res/Ok hbad)
+                      (let ((bvw (cdr hbad)) (bvc1 (vv/vblkresult-vcache r-bad)))
+                        (bind (_ic _o0c _o1c ok-c _vc-c _dc cid-c) (rsv/row-seg-prepare-get-vcache bvw 1 255 bvc1)
+                          (and ok1 (fx= idx1 249) d1 (null cid1) (fx> o1 o0)
+                               ok2 (fx= idx2 249) (fx= o0b o0) (fx= o1b o1) (not d2) (null cid2)
+                               (not ok-bad) (fx= idx-bad -1) (not d-bad) (null cid-bad)
+                               (not ok-c) (not (null cid-c))
+                               (not (vv/vv-cache-block-verified-p vv0 vc1 2))
+                               (vv/vv-cache-block-verified-p vv0 vc2 2))))))))))))))))
+
+;; Main entrypoint: return 0 when all 7 groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-envelope-and-caps)) 1)
@@ -883,4 +955,5 @@
     ((not (g4-lazy-p5-pivot-bisect)) 4)
     ((not (g5-lifecycle-quarantine-and-action30)) 5)
     ((not (g6-lean-adms-v2-fixture-parity)) 6)
+    ((not (g7-m5-session-lookup-and-fork-safety)) 7)
     (t 0)))

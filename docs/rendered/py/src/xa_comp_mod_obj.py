@@ -2474,8 +2474,8 @@ def xa_obj_lower_cmod_par(cmod, top_fn):
                     return mr
                 else:
                     fns0 = head(tail(mr))
-                    fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map)
-                    mattrs = (["target-independent", "privileged"] if al_truthy(has_ext) else ["target-independent"])
+                    fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, None), cmod, tfn, cb_map)
+                    mattrs = ["target-independent"]
                     return xa_air_ok(xa_air_mk_mod("module", tail(tail(mr)), fns, mattrs))
 
 # `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).

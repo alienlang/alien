@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 45 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 46 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -388,6 +388,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 [[nodiscard]] AlVal xa_be_a64_r3_codegen_selftest_sw_ok(auto fr_unc, auto fr_cnt, auto sw_out, auto sw_haz);
 [[nodiscard]] AlVal xa_be_a64_r3_codegen_selftest_full_air_l_compilation(auto fr_cnt);
 [[nodiscard]] AlVal xa_be_a64_csp_own_peep_selftest();
+[[nodiscard]] AlVal xa_be_a64_td_x1617_selftest();
 
 /// Selftest helper: check whether an AArch64 IR list contains any instruction with mnemonic `op`.
 [[nodiscard]] AlVal xa_be_a64_ir_has_op_p(auto ir, auto op) {
@@ -3724,30 +3725,157 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
   const auto cm = sexp(al_cons(int64_t{10}, int64_t{3}), al_cons(int64_t{12}, int64_t{3}));
   const auto fpd8 = xa_be_a64_peep_gbit(int64_t{8});
-  return (al_equal(al_nth(int64_t{1}, csel_oout), o8) &&
-    al_equal(al_nth(int64_t{1}, csneg_oout), o8) &&
-    al_equal(al_nth(int64_t{1}, br_oout), o12c) &&
-    al_is_null(al_nth(int64_t{2}, sw_oout)) &&
-    al_equal(xa_be_a64_peep_copy_prop_fpd(
-      sexp(al_sym("str-x"), int64_t{10}, int64_t{17}, int64_t{0}),
-      cm,
-      int64_t{0}
-    ), sexp(al_sym("str-x"), int64_t{10}, int64_t{17}, int64_t{0})) &&
-    al_equal(xa_be_a64_peep_copy_prop_fpd(
-      sexp(al_sym("str-x"), int64_t{10}, int64_t{8}, int64_t{0}),
-      cm,
-      fpd8
-    ), sexp(al_sym("str-x"), int64_t{10}, int64_t{8}, int64_t{0})) &&
-    al_equal(xa_be_a64_peep_copy_prop_fpd(
-      sexp(al_sym("stp-off"), int64_t{10}, int64_t{12}, int64_t{8}, int64_t{-2}),
-      cm,
-      fpd8
-    ), sexp(al_sym("stp-off"), int64_t{10}, int64_t{12}, int64_t{8}, int64_t{-2})) &&
-    al_equal(xa_be_a64_peep_copy_prop_fpd(
-      sexp(al_sym("str-x"), int64_t{10}, int64_t{5}, int64_t{0}),
-      cm,
-      fpd8
-    ), sexp(al_sym("str-x"), int64_t{3}, int64_t{5}, int64_t{0})));
+  return al_and(
+    al_equal(al_nth(int64_t{1}, csel_oout), o8),
+    [&]() -> AlVal {
+      return al_and(
+        al_equal(al_nth(int64_t{1}, csneg_oout), o8),
+        [&]() -> AlVal {
+          return al_and(
+            al_equal(al_nth(int64_t{1}, br_oout), o12c),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_null(al_nth(int64_t{2}, sw_oout)),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_equal(xa_be_a64_peep_copy_prop_fpd(
+                      sexp(al_sym("str-x"), int64_t{10}, int64_t{17}, int64_t{0}),
+                      cm,
+                      int64_t{0}
+                    ), sexp(al_sym("str-x"), int64_t{10}, int64_t{17}, int64_t{0})),
+                    [&]() -> AlVal {
+                      return al_and(
+                        al_equal(xa_be_a64_peep_copy_prop_fpd(
+                          sexp(al_sym("str-x"), int64_t{10}, int64_t{8}, int64_t{0}),
+                          cm,
+                          fpd8
+                        ), sexp(al_sym("str-x"), int64_t{10}, int64_t{8}, int64_t{0})),
+                        [&]() -> AlVal {
+                          return al_and(
+                            al_equal(xa_be_a64_peep_copy_prop_fpd(
+                              sexp(al_sym("stp-off"), int64_t{10}, int64_t{12}, int64_t{8}, int64_t{-2}),
+                              cm,
+                              fpd8
+                            ), sexp(al_sym("stp-off"), int64_t{10}, int64_t{12}, int64_t{8}, int64_t{-2})),
+                            [&]() -> AlVal {
+                              return al_and(
+                                al_equal(xa_be_a64_peep_copy_prop_fpd(
+                                  sexp(al_sym("str-x"), int64_t{10}, int64_t{5}, int64_t{0}),
+                                  cm,
+                                  fpd8
+                                ), sexp(al_sym("str-x"), int64_t{3}, int64_t{5}, int64_t{0})),
+                                [&]() -> AlVal {
+                                  return xa_be_a64_td_x1617_selftest();
+                                }
+                              );
+                            }
+                          );
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// Verify `xa-be-a64-peep-fold-tail-diamond` rejects upward-exposed `x16`/`x17`/`movk` reads in `seq-s` while allowing
+/// internal `x16` definitions and non-scratch `seq-s`, plus `xa-be-a64-own-step` dst-retarget same-tail ownership.
+[[nodiscard]] AlVal xa_be_a64_td_x1617_selftest() {
+  const auto ref = al_put(AlMap{}, int64_t{10}, int64_t{1});
+  const auto bm = AlMap{};
+  const auto br = sexp(al_sym("bcond"), "gt", int64_t{10});
+  const auto td_x16 = sexp(
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+    sexp(al_sym("b"), int64_t{11}),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("ldur-x"), int64_t{16}, int64_t{29}, int64_t{-64}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+    sexp(al_sym("lbl"), int64_t{11})
+  );
+  const auto td_x17 = sexp(
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{17}),
+    sexp(al_sym("b"), int64_t{11}),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("ldur-x"), int64_t{17}, int64_t{29}, int64_t{-64}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{17}),
+    sexp(al_sym("lbl"), int64_t{11})
+  );
+  const auto td_movk = sexp(
+    sexp(al_sym("movk"), int64_t{16}, int64_t{1}, int64_t{1}),
+    sexp(al_sym("b"), int64_t{11}),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("ldur-x"), int64_t{16}, int64_t{29}, int64_t{-64}),
+    sexp(al_sym("movk"), int64_t{16}, int64_t{1}, int64_t{1}),
+    sexp(al_sym("lbl"), int64_t{11})
+  );
+  const auto td_def16 = sexp(
+    sexp(al_sym("movz"), int64_t{16}, int64_t{42}, int64_t{0}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+    sexp(al_sym("b"), int64_t{11}),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("neg-r"), int64_t{2}, int64_t{2}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{42}, int64_t{0}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+    sexp(al_sym("lbl"), int64_t{11})
+  );
+  const auto td_def16k = sexp(
+    sexp(al_sym("movz"), int64_t{16}, int64_t{42}, int64_t{0}),
+    sexp(al_sym("movk"), int64_t{16}, int64_t{1}, int64_t{1}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+    sexp(al_sym("b"), int64_t{11}),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("neg-r"), int64_t{2}, int64_t{2}),
+    sexp(al_sym("movz"), int64_t{16}, int64_t{42}, int64_t{0}),
+    sexp(al_sym("movk"), int64_t{16}, int64_t{1}, int64_t{1}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{16}),
+    sexp(al_sym("lbl"), int64_t{11})
+  );
+  const auto td_ok = sexp(
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{1}),
+    sexp(al_sym("b"), int64_t{11}),
+    sexp(al_sym("lbl"), int64_t{10}),
+    sexp(al_sym("neg-r"), int64_t{1}, int64_t{1}),
+    sexp(al_sym("mov-rr"), int64_t{0}, int64_t{1}),
+    sexp(al_sym("lbl"), int64_t{11})
+  );
+  const auto i_st = al_list(al_sym("stur-x"), int64_t{1}, int64_t{0}, int64_t{24});
+  const auto i_b = al_list(al_sym("b"), int64_t{3});
+  const auto o4 = std::vector<AlVal>{int64_t{6}, int64_t{4}, nullptr};
+  const auto o5 = std::vector<AlVal>{int64_t{6}, int64_t{5}, nullptr};
+  const auto o6 = std::vector<AlVal>{int64_t{6}, int64_t{6}, nullptr};
+  const auto o8 = std::vector<AlVal>{int64_t{6}, int64_t{8}, nullptr};
+  const auto o10 = std::vector<AlVal>{int64_t{6}, int64_t{10}, nullptr};
+  const auto own_in = al_list(
+    i_st,
+    al_list(al_sym("add-i"), int64_t{1}, int64_t{0}, int64_t{5}),
+    al_list(al_sym("ldur-x"), int64_t{19}, int64_t{1}, int64_t{19}),
+    al_list(al_sym("mov-rr"), int64_t{2}, int64_t{20}),
+    al_list(al_sym("add-i"), int64_t{2}, int64_t{2}, int64_t{8}),
+    al_list(al_sym("mov-rr"), int64_t{20}, int64_t{2}),
+    i_b
+  );
+  const auto own_oin = al_list(o4, o5, o6, std::vector<AlVal>{int64_t{6}, int64_t{7}, nullptr}, o8, o10, o10);
+  const auto own_out = al_list(
+    i_st,
+    al_list(al_sym("ldr-x"), int64_t{19}, int64_t{0}, int64_t{24}),
+    al_list(al_sym("add-i"), int64_t{20}, int64_t{20}, int64_t{8}),
+    i_b
+  );
+  const auto own_res = xa_be_a64_own_step(own_in, own_oin, own_out);
+  return (al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x16, int64_t{10}, ref, bm)) &&
+    al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_x17, int64_t{10}, ref, bm)) &&
+    al_is_null(xa_be_a64_peep_fold_tail_diamond(br, td_movk, int64_t{10}, ref, bm)) &&
+    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16, int64_t{10}, ref, bm)) &&
+    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, int64_t{10}, ref, bm)) &&
+    al_is_pair(xa_be_a64_peep_fold_tail_diamond(br, td_ok, int64_t{10}, ref, bm)) &&
+    al_equal(al_nth(int64_t{1}, own_res), o6) &&
+    al_equal(al_nth(int64_t{2}, own_res), o8));
 }
 
 /// Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

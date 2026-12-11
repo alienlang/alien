@@ -2582,11 +2582,11 @@ xa_be_a64_peep_build_jmp_only(Xs, JmpM, HasFt) ->
             end
     end.
 
-%% Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
+%% Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
 % local
-xa_be_a64_peep_thread_jmps_late(IrList) ->
+xa_be_a64_peep_thread_jmps_late(IrList, BpLbls) ->
     R = xa_be_a64_peep_build_jmp_only(IrList, #{}, nil),
-    Jm = al_car(R),
+    Jm = xa_be_a64_peep_drop_keys(al_car(R), BpLbls),
     HasJm = (al_len(Jm) > 0),
     case (not (al_truthy(HasJm) orelse al_truthy(al_cdr(R)))) of
         true -> IrList;
@@ -4155,13 +4155,14 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
             end,
             IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "isr"),
             RawMvP = xa_air_int_fn_raw_mv_p(AirLFn),
+            BpLbls = xa_be_a64_bp_lbl_map(Blks, 0, Nblks, BlkLblMap, #{}),
             IrPre = case al_truthy(IsrP) of
                 true -> al_car(Em);
                 false -> xa_be_a64_peep_pre(al_car(Em))
             end,
             IrPeep = case al_truthy(IsrP) of
                 true -> IrPre;
-                false -> xa_be_a64_peephole_core_sv_ex(IrPre, SafeSlotMin, HasSw, CallUseM, SvM, RawMvP)
+                false -> xa_be_a64_peephole_core_sv_bp(IrPre, SafeSlotMin, HasSw, CallUseM, SvM, RawMvP, BpLbls)
             end,
             IrTco = case (al_truthy(IsrP) orelse al_truthy(RawMvP)) of
                 true -> IrPeep;
@@ -4187,10 +4188,10 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
                 false -> xa_be_a64_shrink_wrap(IrCcsw, Fr, NoguardP, HasFp, al_cdr(Em))
             end,
             IrScm = xa_be_a64_peep_sink_cold_mov(al_car(SwRes)),
-            IrThr = xa_be_a64_peep_thread_jmps_late(IrScm),
+            IrThr = xa_be_a64_peep_thread_jmps_late(IrScm, BpLbls),
             HasVol = xa_be_a64_fn_has_vol_p(Blks, 0, Nblks),
             IrPost = xa_be_a64_peep_post(IrThr),
-            IrPair = xa_be_a64_peep_pair_ldst_ex(IrPost, nil, HasVol),
+            IrPair = xa_be_a64_peep_pair_ldst_bp(IrPost, HasVol, BpLbls),
             IrRelo = xa_be_a64_peep_final_reloads(IrPair, SafeSlotMin, nil),
             NoTcP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirLFn), "no-tc"),
             SingleRetP = case al_truthy(NoTcP) of

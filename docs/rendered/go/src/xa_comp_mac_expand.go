@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 94 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,8 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -174,39 +176,43 @@ func xaQqConstVal(e any) any {
 	}
 }
 
-// Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into `list` (<=64
-// args) or `append`.
+// Smart quasiquote list constructor folding constant pairs into `quote` and coalescing into shadow-proof
+// `__xa_b_list` (<=64 args) or `__xa_b_append`.
 func xaQqMkCons(a any, b any) any {
 	if (alTruthy(xaQqConstP(a)) && alTruthy(xaQqConstP(b))) {
 		return []any{alSym("quote"), alCons(xaQqConstVal(a), xaQqConstVal(b))}
 	} else if (b == nil) {
-		return []any{alSym("list"), a}
-	} else if (pairp(b) && alEq(alHead(b), alSym("list")) && (xaListLen(alTail(b)) < 64)) {
-		return alCons(alSym("list"), alCons(a, alTail(b)))
-	} else if (pairp(b) && alEq(alHead(b), alSym("list"))) {
-		return []any{alSym("append"), []any{alSym("list"), a}, b}
+		return []any{alSym("__xa_b_list"), a}
+	} else if (pairp(b) && alEq(alHead(b), alSym("__xa_b_list")) && (xaListLen(alTail(b)) < 64)) {
+		return alCons(alSym("__xa_b_list"), alCons(a, alTail(b)))
+	} else if (pairp(b) && alEq(alHead(b), alSym("__xa_b_list"))) {
+		return []any{alSym("__xa_b_append"), []any{alSym("__xa_b_list"), a}, b}
 	} else if (pairp(b) &&
-		alEq(alHead(b), alSym("append")) &&
+		alEq(alHead(b), alSym("__xa_b_append")) &&
 		pairp(alTail(b)) &&
 		pairp(alTail(alTail(b))) &&
 		(alTail(alTail(alTail(b))) == nil) &&
 		pairp(nth(1, b)) &&
-		alEq(alHead(nth(1, b)), alSym("list"))) {
+		alEq(alHead(nth(1, b)), alSym("__xa_b_list"))) {
 		if (xaListLen(alTail(nth(1, b))) < 64) {
-			return []any{alSym("append"), alCons(alSym("list"), alCons(a, alTail(nth(1, b)))), nth(2, b)}
+			return []any{
+				alSym("__xa_b_append"),
+				alCons(alSym("__xa_b_list"), alCons(a, alTail(nth(1, b)))),
+				nth(2, b),
+			}
 		} else {
-			return []any{alSym("append"), []any{alSym("list"), a}, b}
+			return []any{alSym("__xa_b_append"), []any{alSym("__xa_b_list"), a}, b}
 		}
-	} else if (pairp(b) && alEq(alHead(b), alSym("append"))) {
-		return []any{alSym("append"), []any{alSym("list"), a}, b}
+	} else if (pairp(b) && alEq(alHead(b), alSym("__xa_b_append"))) {
+		return []any{alSym("__xa_b_append"), []any{alSym("__xa_b_list"), a}, b}
 	} else if (pairp(b) &&
 		alEq(alHead(b), alSym("quote")) &&
 		pairp(alTail(b)) &&
 		(alTail(alTail(b)) == nil) &&
 		alTruthy(xaProperListP(nth(1, b)))) {
-		return []any{alSym("append"), []any{alSym("list"), a}, b}
+		return []any{alSym("__xa_b_append"), []any{alSym("__xa_b_list"), a}, b}
 	} else {
-		return []any{alSym("cons"), a, b}
+		return []any{alSym("__xa_b_cons"), a, b}
 	}
 }
 
@@ -315,11 +321,11 @@ func xaQqCont(val any, kstk any) any {
 		} else if alEqual(kind, 2) {
 			spl := xaQqSpliceChk(nth(1, fr))
 			return xaQqCont(
-				func() any { if (val == nil) { return spl }; return []any{alSym("append"), spl, val} }(),
+				func() any { if (val == nil) { return spl }; return []any{alSym("__xa_b_append"), spl, val} }(),
 				rem,
 			)
 		} else if alEqual(kind, 4) {
-			vres := func() any { if alTruthy(xaQqConstP(val)) { return alCons(alSym("__xa_vec_lit"), xaQqConstVal(val)) }; return []any{alSym("apply"), alSym("vec"), val} }()
+			vres := func() any { if alTruthy(xaQqConstP(val)) { return alCons(alSym("__xa_vec_lit"), xaQqConstVal(val)) }; return []any{alSym("__xa_b_apply"), alSym("__xa_b_vec"), val} }()
 			return xaQqCont(vres, rem)
 		} else if alEqual(kind, 5) {
 			return xaQqVecEval(nth(1, fr), nth(2, fr), alCons([]any{1, val}, rem))
@@ -339,11 +345,11 @@ func xaQqSpliceChk(x any) any {
 			[]any{alSym("xa-std-proper-list-p"), alSym("__xa_qs")},
 			alSym("__xa_qs"),
 			[]any{
-				alSym("error"),
+				alSym("__xa_b_error"),
 				[]any{
-					alSym("cat"),
+					alSym("__xa_b_cat"),
 					"unquote-splicing: expected proper list, got ",
-					[]any{alSym("format-sexp"), alSym("__xa_qs")},
+					[]any{alSym("__xa_b_format-sexp"), alSym("__xa_qs")},
 				},
 			},
 		},
@@ -364,6 +370,81 @@ func xaMacRwQq(args any, kstk any, stbl any, gid any) any {
 	form := xaQqExpandArgs(args)
 	_sbx := xaMacSbxChk(form, stbl)
 	return xaMacRwEval(form, kstk, stbl, gid)
+}
+
+// True when `x` is the symbol `map` (case-insensitive).
+func xaMacSymIsMapP(x any) any {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), "map"))
+}
+
+// True when a parameter list (`x`, `(x T ...)`, or dotted rest) binds the name `map`.
+func xaMacParamsBindMapP(ps any) any {
+	if (ps == nil) {
+		return nil
+	} else if symbolp(ps) {
+		return xaMacSymIsMapP(ps)
+	} else if (pairp(ps) == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		p := alHead(ps)
+		return alOr(
+			xaMacSymIsMapP(p),
+			func() any {
+				return alAnd(pairp(p), func() any { return xaMacSymIsMapP(alHead(p)) })
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaMacParamsBindMapP(alTail(ps))
+	}
+}
+
+// True when any binding in a `let`/`let*`/`par-let` binding list binds `map`.
+func xaMacBndsBindMapP(bs any) any {
+	if (pairp(bs) == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		b := alHead(bs)
+		return alAnd(pairp(b), func() any { return xaMacSymIsMapP(xaMacBndVar(b)) })
+	}()) {
+		return true
+	} else {
+		return xaMacBndsBindMapP(alTail(bs))
+	}
+}
+
+// True when a `match`/`recv-match` pattern may bind `map` (plain binder or `:map` pun).
+func xaMacPatBindsMapP(pat any) any {
+	return (!(xaSbHasP("map", xaMacPatSymsAvl([]any{pat}, nil)) == nil))
+}
+
+// True when any top-level definition in `forms` defines a bare function or global named `map`.
+func xaMacFormsDefMapP(forms any) any {
+	if (pairp(forms) == nil) {
+		return nil
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			pairp(alTail(f)) &&
+			alTruthy(xaStrIn(stringDowncase(alStr(alHead(f))), "def", "def-", "defun", "defun-local", "defvar")) &&
+			alTruthy(xaMacSymIsMapP(xaDefHdrName(nth(1, f))))) {
+			return true
+		} else {
+			return xaMacFormsDefMapP(alTail(forms))
+		}
+	}
+}
+
+// Returns `(stbl' . kstk')`: when `cond-p` holds and `map` is not already shadowed in `stbl`, marks
+// `" ?map_shad"` and pushes a restore frame (`kind 13`) onto `kstk`.
+func xaMacWithMapShad(condP any, stbl any, kstk any) any {
+	if (alTruthy(condP) && (xaSbGetVal(" ?map_shad", stbl) == nil)) {
+		return alCons(xaAvlPut(" ?map_shad", true, stbl), alCons([]any{13, stbl}, kstk))
+	} else {
+		return alCons(stbl, kstk)
+	}
 }
 
 // Main explicit-stack macro-expansion evaluator dispatching special forms, `match`, `recv-match`,
@@ -399,10 +480,20 @@ func xaMacRwEval(expr any, kstk any, stbl any, gid any) any {
 			} else if alEqual(hn, "lambda") {
 				lh := xaParseLambdaHdr(args)
 				pfx := func() any { if alTruthy(nth(2, lh)) { return []any{hd, nth(0, lh), alSym("->"), nth(3, lh)} }; return []any{hd, nth(0, lh)} }()
-				return xaMacRwList(nth(4, lh), alCons([]any{1, pfx}, kstk), stbl, gid)
+				sc := xaMacWithMapShad(xaMacParamsBindMapP(nth(0, lh)), stbl, alCons([]any{1, pfx}, kstk))
+				return xaMacRwList(nth(4, lh), alTail(sc), alHead(sc), gid)
 			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 				nhd := func() any { if alEqual(hn, "bind") { return alSym("mv-let") }; return hd }()
-				return xaMacRwList(alTail(args), alCons([]any{1, []any{nhd, alHead(args)}}, kstk), stbl, gid)
+				if (pairp(args) && pairp(alTail(args)) && alTruthy(xaMacParamsBindMapP(alHead(args)))) {
+					return xaMacRwEval(
+						nth(1, args),
+						alCons([]any{14, nhd, alHead(args), alTail(alTail(args))}, kstk),
+						stbl,
+						gid,
+					)
+				} else {
+					return xaMacRwList(alTail(args), alCons([]any{1, []any{nhd, alHead(args)}}, kstk), stbl, gid)
+				}
 			} else if alEqual(hn, "__xa_setq") {
 				return xaMacRwList(alTail(args), alCons([]any{1, []any{hd, alHead(args)}}, kstk), stbl, gid)
 			} else if alEqual(hn, "case") {
@@ -414,10 +505,10 @@ func xaMacRwEval(expr any, kstk any, stbl any, gid any) any {
 				return xaMacRwEval(alHead(bf), kstk, stbl, alTail(bf))
 			} else if alEqual(hn, "recv-match") {
 				parsed := xaMacParseRecvRaw(args, nil, nil, nil)
-				return xaMacRwClauses(xaMacRecvToClauses(parsed), alCons([]any{9}, kstk), stbl, gid)
-			} else if (alEqual(hn, "map") && alTruthy(xaMacEvenLenP(args))) {
+				return xaMacRwClausesMode(xaMacRecvToClauses(parsed), true, alCons([]any{9}, kstk), stbl, gid)
+			} else if (alEqual(hn, "map") && alTruthy(xaMacEvenLenP(args)) && (xaSbGetVal(" ?map_shad", stbl) == nil)) {
 				if (args == nil) {
-					return xaMacRwCont([]any{alSym("make-map")}, kstk, stbl, gid)
+					return xaMacRwCont([]any{alSym("__xa_b_make-map")}, kstk, stbl, gid)
 				} else {
 					return xaMacRwList(args, alCons([]any{8}, kstk), stbl, gid)
 				}
@@ -454,14 +545,21 @@ func xaMacRwCont(val any, kstk any, stbl any, gid any) any {
 			ndone := alCons([]any{nth(5, fr), bval}, nth(2, fr))
 			btodo := nth(3, fr)
 			body := nth(4, fr)
+			isStar := alEqual(stringDowncase(alStr(hd)), "let*")
 			if (btodo == nil) {
-				return xaMacRwList(body, alCons([]any{1, []any{hd, reverse(ndone)}}, rem), stbl, gid)
+				sc := xaMacWithMapShad(
+					func() any { if alTruthy(isStar) { return xaMacSymIsMapP(nth(5, fr)) }; return xaMacBndsBindMapP(ndone) }(),
+					stbl,
+					alCons([]any{1, []any{hd, reverse(ndone)}}, rem),
+				)
+				return xaMacRwList(body, alTail(sc), alHead(sc), gid)
 			} else {
 				bn := alHead(btodo)
+				sc := xaMacWithMapShad(alAnd(isStar, func() any { return xaMacSymIsMapP(nth(5, fr)) }), stbl, rem)
 				return xaMacRwEval(
 					nth(1, bn),
-					alCons([]any{2, hd, ndone, alTail(btodo), body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, stbl)}, rem),
-					stbl,
+					alCons([]any{2, hd, ndone, alTail(btodo), body, xaMacBndVar(bn), xaMacRwBndTypeIn(bn, alHead(sc))}, alTail(sc)),
+					alHead(sc),
 					gid,
 				)
 			}
@@ -477,21 +575,24 @@ func xaMacRwCont(val any, kstk any, stbl any, gid any) any {
 			ncl := alCons(nth(3, fr), val)
 			ndone := alCons(ncl, nth(1, fr))
 			todo := nth(2, fr)
+			patP := xaNthSafe(4, fr)
 			if (todo == nil) {
 				return xaMacRwCont(reverse(ndone), rem, stbl, gid)
 			} else {
 				nxt := alHead(todo)
-				return xaMacRwList(alTail(nxt), alCons([]any{4, ndone, alTail(todo), alHead(nxt)}, rem), stbl, gid)
+				k1 := alCons([]any{4, ndone, alTail(todo), alHead(nxt), patP}, rem)
+				sc := xaMacWithMapShad(alAnd(patP, func() any { return xaMacPatBindsMapP(alHead(nxt)) }), stbl, k1)
+				return xaMacRwList(alTail(nxt), alTail(sc), alHead(sc), gid)
 			}
 		} else if alEqual(kind, 5) {
 			return xaMacRwClauses(nth(2, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem), stbl, gid)
 		} else if alEqual(kind, 6) {
-			return xaMacRwClauses(nth(1, fr), alCons([]any{7, val}, rem), stbl, gid)
+			return xaMacRwClausesMode(nth(1, fr), true, alCons([]any{7, val}, rem), stbl, gid)
 		} else if alEqual(kind, 7) {
 			mr := xaMacExpandMatch(nth(1, fr), val, stbl, gid)
 			return xaMacRwCont(alHead(mr), rem, stbl, alTail(mr))
 		} else if alEqual(kind, 8) {
-			return xaMacRwCont(xaMacBuildMapPut(val, []any{alSym("make-map")}), rem, stbl, gid)
+			return xaMacRwCont(xaMacBuildMapPut(val, []any{alSym("__xa_b_make-map")}), rem, stbl, gid)
 		} else if alEqual(kind, 9) {
 			mr := xaMacExpandRecvMatch(val, stbl, gid)
 			return xaMacRwCont(alHead(mr), rem, stbl, alTail(mr))
@@ -505,7 +606,12 @@ func xaMacRwCont(val any, kstk any, stbl any, gid any) any {
 			lhss := nth(3, fr)
 			body := nth(4, fr)
 			if (btodo == nil) {
-				return xaMacRwList(body, alCons([]any{12, reverse(lhss), reverse(ndone)}, rem), stbl, gid)
+				sc := xaMacWithMapShad(
+					xaMacParamsBindMapP(lhss),
+					stbl,
+					alCons([]any{12, reverse(lhss), reverse(ndone)}, rem),
+				)
+				return xaMacRwList(body, alTail(sc), alHead(sc), gid)
 			} else {
 				bn := alHead(btodo)
 				return xaMacRwEval(
@@ -515,6 +621,11 @@ func xaMacRwCont(val any, kstk any, stbl any, gid any) any {
 					gid,
 				)
 			}
+		} else if alEqual(kind, 13) {
+			return xaMacRwCont(val, rem, nth(1, fr), gid)
+		} else if alEqual(kind, 14) {
+			sc := xaMacWithMapShad(true, stbl, alCons([]any{1, []any{nth(1, fr), nth(2, fr), val}}, rem))
+			return xaMacRwList(nth(3, fr), alTail(sc), alHead(sc), gid)
 		} else {
 			lhss := nth(1, fr)
 			vals := nth(2, fr)
@@ -913,7 +1024,15 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 				} else {
 					rwp := xaMacRwParamPreds(nth(2, f), fnstbl, gid, nil)
 					rwr := xaMacRwRetPred(hasret, rawret, fnstbl, alTail(rwp))
-					rw := func() any { if alTruthy(bodyNeeds) { return xaMacRwList(body, nil, xaMacDefScopeStbl(nth(2, f), body, fnstbl), alTail(rwr)) }; return alCons(body, alTail(rwr)) }()
+					bodyStbl := func() any {
+						s0 := xaMacDefScopeStbl(nth(2, f), body, fnstbl)
+						if (alTruthy(xaMacParamsBindMapP(nth(2, f))) && (xaSbGetVal(" ?map_shad", s0) == nil)) {
+							return xaAvlPut(" ?map_shad", true, s0)
+						} else {
+							return s0
+						}
+					}()
+					rw := func() any { if alTruthy(bodyNeeds) { return xaMacRwList(body, nil, bodyStbl, alTail(rwr)) }; return alCons(body, alTail(rwr)) }()
 					withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, alHead(rw)) }; return alHead(rw) }()
 					nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(alHead(rwr), withcap)) }; return withcap }()
 					nf := alCons(normhd, alCons(hdr, alCons(alHead(rwp), nrest)))
@@ -936,13 +1055,14 @@ func xaMacExpandTopCounted(forms any, stbl any, gid any, acc any, lim any, cnt a
 
 // Lower top-level sugar and enforce the same size bound after each step, without rescanning prior output.
 func xaMacExpandTopLoop(forms any, stbl any, gid any, acc any) any {
-	hit := xaAvlGet("__sbx_nodelim", stbl)
+	stbl1 := func() any { if (alTruthy(xaMacFormsDefMapP(forms)) && (xaSbGetVal(" ?map_shad", stbl) == nil)) { return xaAvlPut(" ?map_shad", true, stbl) }; return stbl }()
+	hit := xaAvlGet("__sbx_nodelim", stbl1)
 	lim := alTail(hit)
 	cnt := func() any { if (hit == nil) { return 0 }; return xaMacCountNodesSpine(acc, nil, 0, lim) }()
 	if (alTruthy(hit) && (cnt > lim)) {
 		panic("Sandbox error: expanded expression too large")
 	} else {
-		return xaMacExpandTopCounted(forms, stbl, gid, acc, lim, cnt)
+		return xaMacExpandTopCounted(forms, stbl1, gid, acc, lim, cnt)
 	}
 }
 

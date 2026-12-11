@@ -1509,7 +1509,8 @@ fun xaTrmpPtys(ps: Any?, acc: Any?): Any? {
 
 // Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
 // table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
-fun xaTrmpWantCtor(hn: Any?, n: Any?, w0: Any?, ctx: Any?): Any? {
+fun xaTrmpWantCtor(hn0: Any?, n: Any?, w0: Any?, ctx: Any?): Any? {
+    val hn = xaBiName(hn0)
     val w = xaTrmpUnopt(w0)
     val wh = if (pairp(w) && symbolp(w.first)) stringDowncase(w.first.toString()) else null
     val wa = if (pairp(w)) w.second else null
@@ -1565,7 +1566,7 @@ fun xaTrmpWantCtor(hn: Any?, n: Any?, w0: Any?, ctx: Any?): Any? {
             }
         }
         else -> {
-            return xaTrmpWantFields(hn, w, ctx)
+            return xaTrmpWantFields(hn0, w, ctx)
         }
     }
 }

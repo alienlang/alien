@@ -1,0 +1,664 @@
+theorem gp1_clamp_dt_bounds (dt : Int)
+    (hlo : -1152921504606846976 ≤ dt) (hhi : dt < 1152921504606846976) :
+    0 ≤ game_core_step_ag_clamp_dt_typed dt ∧
+    game_core_step_ag_clamp_dt_typed dt ≤ 100000
+
+theorem gp1_step_count_bounded (accum dt fixedDt maxSub : Int)
+    (ha : 0 ≤ accum) (ha2 : accum ≤ 100000)
+    (hd : 0 ≤ dt) (hd2 : dt ≤ 100000)
+    (hf : 4167 ≤ fixedDt) (hf2 : fixedDt ≤ 33333)
+    (hm : 1 ≤ maxSub) (hm2 : maxSub ≤ 4) :
+    0 ≤ game_core_step_ag_step_count_typed accum dt fixedDt maxSub ∧
+    game_core_step_ag_step_count_typed accum dt fixedDt maxSub ≤ maxSub
+
+theorem gp1_next_accum_bounded (accum dt fixedDt maxSub : Int)
+    (ha : 0 ≤ accum) (ha2 : accum < fixedDt)
+    (hd : 0 ≤ dt) (hd2 : dt ≤ 100000)
+    (hf : 4167 ≤ fixedDt) (hf2 : fixedDt ≤ 33333)
+    (hm : 1 ≤ maxSub) (hm2 : maxSub ≤ 4) :
+    0 ≤ game_core_step_ag_next_accum_typed accum dt fixedDt maxSub ∧
+    game_core_step_ag_next_accum_typed accum dt fixedDt maxSub < fixedDt
+
+theorem gp1_alpha_q16_bounds (accum fixedDt : Int)
+    (ha : 0 ≤ accum) (ha2 : accum < fixedDt)
+    (hf : 4167 ≤ fixedDt) (hf2 : fixedDt ≤ 33333) :
+    0 ≤ game_core_step_ag_alpha_q16_typed accum fixedDt ∧
+    game_core_step_ag_alpha_q16_typed accum fixedDt ≤ 65535
+
+theorem gp1_step_return_mode_switch_rejected (crem dt steps : Int)
+    (hc : 1 ≤ crem) (hc2 : crem ≤ 4) :
+    game_core_step_ag_step_return_code_typed crem 0 dt steps = -2
+
+theorem gp1_u32_wrap_checkpoint :
+    game_core_step_ag_u32_delta_typed 44 4294967280 = 60 ∧
+    game_core_step_ag_checkpoint_due_p_typed 44 4294967280 60 = true
+
+theorem gp2_agin_expected_bytes_valid (tc : Int) (h0 : 0 ≤ tc) (h1 : tc ≤ 4) :
+    64 ≤ game_agin_frame_agin_expected_bytes_typed tc ∧
+    game_agin_frame_agin_expected_bytes_typed tc ≤ 128 ∧
+    game_agin_frame_agin_expected_bytes_typed tc % 4 = 0
+
+theorem gp2_agin_continuation_drops_ended_and_cancelled (pf : Int)
+    (h0 : 0 ≤ pf) (h1 : pf ≤ 7) (hdrop : pf % 4 = 2 ∨ pf % 4 = 3) :
+    game_agin_frame_agin_continuation_phase_typed pf = -1
+
+theorem gp2_agin_continuation_rewrites_active_to_moved (pf : Int)
+    (h0 : 0 ≤ pf) (h1 : pf ≤ 7) (hkeep : pf % 4 = 0 ∨ pf % 4 = 1) :
+    game_agin_frame_agin_continuation_phase_typed pf = 1
+
+theorem gp2_agdl_fixed_op_bounds (op : Int)
+    (hvalid : op = 1 ∨ op = 2 ∨ op = 3 ∨ op = 4 ∨ op = 5 ∨
+              op = 7 ∨ op = 8 ∨ op = 9 ∨ op = 10 ∨ op = 11 ∨ op = 12) :
+    8 ≤ game_agdl_frame_agdl_op_fixed_bytes_typed op ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed op ≤ 36 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed op % 4 = 0
+
+theorem gp2_agdl_text_record_bounds (tlen : Int) (h0 : 0 ≤ tlen) (h1 : tlen ≤ 128) :
+    24 ≤ game_agdl_frame_agdl_text_record_bytes_typed tlen ∧
+    game_agdl_frame_agdl_text_record_bytes_typed tlen ≤ 152 ∧
+    game_agdl_frame_agdl_text_record_bytes_typed tlen % 4 = 0
+
+theorem gp2_agdl_can_append_preserves_cap (cur cmds rec : Int)
+    (hcur : 0 ≤ cur) (hcur2 : cur ≤ 131072)
+    (hcmd : 0 ≤ cmds) (hcmd2 : cmds ≤ 4096)
+    (hrec : 0 ≤ rec) (hrec2 : rec ≤ 1024)
+    (hok : game_agdl_frame_agdl_can_append_p_typed cur cmds rec = true) :
+    cur + rec ≤ 131072 ∧ cmds + 1 ≤ 4096 ∧ (cur + rec) % 4 = 0
+
+theorem gp3_fuel_step_strict_descent (fuel w : Int)
+    (hf : 0 ≤ fuel) (hf2 : fuel ≤ 250000) (hw : 1 ≤ w) (hw2 : w ≤ 250000)
+    (hpos : 0 ≤ game_agmp_guard_agmp_fuel_step_typed fuel w) :
+    0 < game_agmp_guard_agmp_fuel_step_typed fuel w ∧
+    game_agmp_guard_agmp_fuel_step_typed fuel w < fuel
+
+theorem gp3_fuel_exhaustion_traps (fuel w : Int)
+    (hf : 0 ≤ fuel) (hf2 : fuel ≤ 250000) (hw : 1 ≤ w) (hw2 : w ≤ 250000)
+    (hex : fuel ≤ w) :
+    game_agmp_guard_agmp_fuel_step_typed fuel w = -10
+
+theorem gp3_depth_enter_fail_closed (depth : Int)
+    (hd : 32 ≤ depth) (hd2 : depth ≤ 1000000) :
+    game_agmp_guard_agmp_depth_enter_typed depth = -11
+
+theorem gp3_total_ops_ceiling (spent : Int) (h0 : 0 ≤ spent) (h1 : spent ≤ 250000) :
+    game_agmp_guard_agmp_total_ops_bound_typed spent ≤ 250038
+
+theorem gp3_canon_rejects_neg_zero_and_nonfinite :
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 2147483648 0 = false ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 2146435072 0 = false ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 4293918720 0 = false ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 2146959360 0 = false ∧
+    game_agmp_guard_agmp_f64_canon_hi_typed 2147483648 0 = 0 ∧
+    game_agmp_guard_agmp_f64_canon_lo_typed 2147483648 0 = 0 ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 0 0 = true
+
+theorem gp3_canon_idempotent (hi lo : Int) :
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed
+      (game_agmp_guard_agmp_f64_canon_hi_typed hi lo)
+      (game_agmp_guard_agmp_f64_canon_lo_typed hi lo) = true
+
+theorem gp4_agst_expected_bytes_exact (hasAgov bodyLen : Int)
+    (hflag : hasAgov = 0 ∨ hasAgov = 1)
+    (hb0 : 0 ≤ bodyLen) (hb4 : bodyLen % 4 = 0)
+    (hbcap : bodyLen ≤ 262144 - (game_agst_frame_agst_body_offset_typed hasAgov + 4)) :
+    game_agst_frame_agst_expected_bytes_typed hasAgov bodyLen =
+      game_agst_frame_agst_body_offset_typed hasAgov + bodyLen + 4 ∧
+    game_agst_frame_agst_expected_bytes_typed hasAgov bodyLen ≤ 262144 ∧
+    game_agst_frame_agst_expected_bytes_typed hasAgov bodyLen % 4 = 0
+
+theorem gp4_agst_oversize_returns_limit :
+    game_agst_frame_agst_expected_bytes_typed 0 262076 = -4 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 261548 = -4
+
+theorem gp4_agst_saucer_breaker_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 1128 = 1200 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 1128 = 1728
+
+theorem gp1_valid_dt_rejects_negative :
+    game_core_step_ag_valid_dt_p_typed (-1) = false ∧
+    game_core_step_ag_valid_dt_p_typed (-16667) = false ∧
+    game_core_step_ag_valid_dt_p_typed 0 = true ∧
+    game_core_step_ag_valid_dt_p_typed 16667 = true
+
+theorem gp1_valid_fixed_dt_range :
+    game_core_step_ag_valid_fixed_dt_p_typed 0 = false ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 4166 = false ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 8333 = true ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 16667 = true ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 33334 = false
+
+theorem gp1_latch_edges_idempotent :
+    game_core_step_ag_latch_edges_typed 5 5 = 5 ∧
+    game_core_step_ag_latch_edges_typed 0 16 = 16 ∧
+    game_core_step_ag_latch_edges_typed 16 1 = 17
+
+theorem gp2_agin_rejects_out_of_range_touches :
+    game_agin_frame_agin_expected_bytes_typed (-1) = -2 ∧
+    game_agin_frame_agin_expected_bytes_typed 5 = -2 ∧
+    game_agin_frame_agin_expected_bytes_typed 64 = -2
+
+theorem gp2_agdl_rejects_invalid_opcodes :
+    game_agdl_frame_agdl_op_fixed_bytes_typed 0 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 6 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 13 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 99 = -2
+
+theorem gp3_fuel_zero_immediate_trap :
+    game_agmp_guard_agmp_fuel_step_typed 0 1 = -10 ∧
+    game_agmp_guard_agmp_fuel_step_typed 0 4 = -10 ∧
+    game_agmp_guard_agmp_fuel_step_typed 1 2 = -10
+
+theorem gp4_agst_rejects_unaligned_body :
+    game_agst_frame_agst_expected_bytes_typed 0 1 = -2 ∧
+    game_agst_frame_agst_expected_bytes_typed 0 3 = -2 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 5 = -2
+
+theorem gp4_agst_kepler_dash_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 468 = 540 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 468 = 1068
+
+theorem gp4_agst_titan_defense_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 1960 = 2032 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 1960 = 2560
+
+theorem gp5_rb_window_positive :
+    game_rollback_rb_window_typed = 16 ∧ 0 < game_rollback_rb_window_typed
+
+theorem gp5_rb_slot_negative_safe (tick : Int) (h0 : -1000000 ≤ tick) (h1 : tick < 0) :
+    game_rollback_rb_slot_typed tick = 0
+
+theorem gp5_rb_slot_window_bijective (t1 t2 : Int)
+    (h0 : 0 ≤ t1) (h1 : t1 < 16) (h2 : 0 ≤ t2) (h3 : t2 < 16)
+    (heq : game_rollback_rb_slot_typed t1 = game_rollback_rb_slot_typed t2) :
+    t1 = t2
+
+theorem gp5_rb_clamp_target_bounded (cur conf req : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (hr0 : -1000000 ≤ req) (hr1 : req ≤ 100000000) :
+    conf ≤ game_rollback_rb_clamp_rollback_target_typed cur conf req ∧
+    game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ cur ∧
+    cur - game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ 16
+
+theorem gp5_rb_next_confirmed_monotonic (cur conf ack : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (ha0 : -1000000 ≤ ack) (ha1 : ack ≤ 100000000) :
+    conf ≤ game_rollback_rb_next_confirmed_typed cur conf ack ∧
+    game_rollback_rb_next_confirmed_typed cur conf ack ≤ cur
+
+theorem gp5_rb_no_mispredict_zero_resim (cur conf req : Int) :
+    game_rollback_rb_resim_steps_typed cur conf req 0 = 0
+
+theorem gp5_rb_resim_steps_bounded (cur conf req : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (hr0 : -1000000 ≤ req) (hr1 : req ≤ 100000000) :
+    0 ≤ game_rollback_rb_resim_steps_typed cur conf req 1 ∧
+    game_rollback_rb_resim_steps_typed cur conf req 1 ≤ 16
+
+theorem gp5_rb_mispredict_reflexive_false (k px : Int) :
+    game_rollback_rb_mispredict_p_typed k k px px = false
+
+theorem gp5_rb_ghost_next_idx_bounded (idx total : Int)
+    (ht0 : 0 ≤ total) (ht1 : total ≤ 100000)
+    (hi0 : -1000 ≤ idx) (hi1 : idx ≤ 100000) :
+    0 ≤ game_rollback_rb_ghost_next_idx_typed idx total ∧
+    game_rollback_rb_ghost_next_idx_typed idx total ≤ total
+
+theorem gp5_rb_valid_window_rejects_excess_horizon :
+    game_rollback_rb_valid_window_p_typed 100 84 = true ∧
+    game_rollback_rb_valid_window_p_typed 100 83 = false ∧
+    game_rollback_rb_valid_window_p_typed 10 11 = false
+
+theorem gp6_m3g_frustum_positive :
+    0 < game_math3d_guard_m3g_near_mm_typed ∧
+    game_math3d_guard_m3g_near_mm_typed < game_math3d_guard_m3g_far_mm_typed ∧
+    game_math3d_guard_m3g_max_tris_typed = 1024
+
+theorem gp6_m3g_z_visible_positive_denom (z : Int)
+    (hz0 : -10000000 ≤ z) (hz1 : z ≤ 10000000)
+    (hvis : game_math3d_guard_m3g_z_visible_p_typed z = true) :
+    500 ≤ z ∧ z ≤ 120000
+
+theorem gp6_m3g_z_visible_rejects_behind_camera :
+    game_math3d_guard_m3g_z_visible_p_typed (-5000) = false ∧
+    game_math3d_guard_m3g_z_visible_p_typed 0 = false ∧
+    game_math3d_guard_m3g_z_visible_p_typed 499 = false ∧
+    game_math3d_guard_m3g_z_visible_p_typed 120001 = false
+
+theorem gp6_m3g_clamp_focal_bounds (f : Int)
+    (hf0 : -10000000 ≤ f) (hf1 : f ≤ 10000000) :
+    120000 ≤ game_math3d_guard_m3g_clamp_focal_mm_typed f ∧
+    game_math3d_guard_m3g_clamp_focal_mm_typed f ≤ 420000
+
+theorem gp6_m3g_clamp_focal_idempotent (f : Int)
+    (hf0 : 120000 ≤ f) (hf1 : f ≤ 420000) :
+    game_math3d_guard_m3g_clamp_focal_mm_typed f = f
+
+theorem gp6_m3g_clamp_screen_px_bounds (px dim : Int)
+    (hp0 : -1000000 ≤ px) (hp1 : px ≤ 1000000)
+    (hd0 : 1 ≤ dim) (hd1 : dim ≤ 8192) :
+    -(2 * dim) ≤ game_math3d_guard_m3g_clamp_screen_px_typed px dim ∧
+    game_math3d_guard_m3g_clamp_screen_px_typed px dim ≤ 3 * dim
+
+theorem gp6_m3g_depth_ordered_implies_visible (zFar zNear : Int)
+    (hf0 : -10000000 ≤ zFar) (hf1 : zFar ≤ 10000000)
+    (hn0 : -10000000 ≤ zNear) (hn1 : zNear ≤ 10000000)
+    (hord : game_math3d_guard_m3g_depth_ordered_p_typed zFar zNear = true) :
+    game_math3d_guard_m3g_z_visible_p_typed zFar = true ∧
+    game_math3d_guard_m3g_z_visible_p_typed zNear = true ∧
+    zNear ≤ zFar
+
+theorem gp6_m3g_can_emit_tri_preserves_cap (cnt blen : Int)
+    (hc0 : -10000 ≤ cnt) (hc1 : cnt ≤ 10000)
+    (hb0 : -10000 ≤ blen) (hb1 : blen ≤ 200000)
+    (hok : game_math3d_guard_m3g_can_emit_tri_p_typed cnt blen = true) :
+    cnt + 1 ≤ 1024 ∧ blen + 32 ≤ 131072
+
+theorem gp6_m3g_fog_q8_bounds (z : Int)
+    (hz0 : -1000000 ≤ z) (hz1 : z ≤ 1000000) :
+    0 ≤ game_math3d_guard_m3g_fog_q8_typed z ∧
+    game_math3d_guard_m3g_fog_q8_typed z ≤ 255
+
+theorem gp6_m3g_clamp_shade_q8_bounds (s : Int)
+    (hs0 : -100000 ≤ s) (hs1 : s ≤ 100000) :
+    32 ≤ game_math3d_guard_m3g_clamp_shade_q8_typed s ∧
+    game_math3d_guard_m3g_clamp_shade_q8_typed s ≤ 255
+
+theorem gp7_nf_limits_positive :
+    game_net_frame_guard_nf_max_payload_typed = 16384 ∧
+    game_net_frame_guard_nf_max_bundle_typed = 32 ∧
+    game_net_frame_guard_nf_max_horizon_typed = 16
+
+theorem gp7_nf_payload_ok_bounds (n : Int) (hn0 : -1000000 ≤ n) (hn1 : n ≤ 1000000) :
+    game_net_frame_guard_nf_payload_ok_p_typed n = true ↔ (0 < n ∧ n ≤ 16384)
+
+theorem gp7_nf_bundle_len_ok_bounds (n : Int) (hn0 : -1000000 ≤ n) (hn1 : n ≤ 1000000) :
+    game_net_frame_guard_nf_bundle_len_ok_p_typed n = true ↔ (0 < n ∧ n ≤ 32)
+
+theorem gp7_nf_tick_in_horizon_rejects_future_dos (pt ct : Int)
+    (hp0 : 0 ≤ pt) (hp1 : pt < 1152921504606846976)
+    (hc0 : 0 ≤ ct) (hc1 : ct < 1152921504606846976) :
+    game_net_frame_guard_nf_tick_in_horizon_p_typed pt ct = true ↔ pt ≤ ct + 16
+
+theorem gp7_nf_clamp_latency_and_loss_bounds (t p : Int)
+    (ht0 : -100000 ≤ t) (ht1 : t ≤ 100000) (hp0 : -100000 ≤ p) (hp1 : p ≤ 100000) :
+    (0 ≤ game_net_frame_guard_nf_clamp_latency_ticks_typed t ∧
+     game_net_frame_guard_nf_clamp_latency_ticks_typed t ≤ 16) ∧
+    (0 ≤ game_net_frame_guard_nf_clamp_loss_pct_typed p ∧
+     game_net_frame_guard_nf_clamp_loss_pct_typed p ≤ 50)
+
+theorem gp8_au_constants_exact :
+    game_audio_guard_au_quantum_frames_typed = 128 ∧
+    game_audio_guard_au_max_voices_typed = 64 ∧
+    game_audio_guard_au_quantum_bytes_typed = 512
+
+theorem gp8_au_voice_valid_range (v : Int) (hv0 : -10000 ≤ v) (hv1 : v ≤ 10000) :
+    game_audio_guard_au_voice_valid_p_typed v = true ↔ (0 ≤ v ∧ v < 64)
+
+theorem gp8_au_clamp_gain_bounds (g : Int) (hg0 : -100000 ≤ g) (hg1 : g ≤ 100000) :
+    0 ≤ game_audio_guard_au_clamp_gain_milli_typed g ∧
+    game_audio_guard_au_clamp_gain_milli_typed g ≤ 1000
+
+theorem gp8_au_wasm_out_rejects_overflow (off mem : Int)
+    (ho0 : 0 ≤ off) (ho1 : off < 1152921504606846976)
+    (hm0 : 512 ≤ mem) (hm1 : mem < 1152921504606846976)
+    (hov : off + 512 > mem) :
+    game_audio_guard_au_wasm_out_valid_p_typed off mem = false
+
+theorem gp8_au_clamp_bpm_bounds (bpm : Int) (hb0 : -100000 ≤ bpm) (hb1 : bpm ≤ 100000) :
+    60 ≤ game_audio_guard_au_clamp_bpm_typed bpm ∧
+    game_audio_guard_au_clamp_bpm_typed bpm ≤ 220
+
+theorem gp9_cam3d_constants_positive :
+    game_cam3d_guard_g9_max_bank_mrad_typed = 620 ∧
+    game_cam3d_guard_g9_ring_near_mm_typed = 850 ∧
+    game_cam3d_guard_g9_max_canyon_slices_typed = 16
+
+theorem gp9_clamp_bank_mrad_bounds (b : Int) (h0 : -100000 ≤ b) (h1 : b ≤ 100000) :
+    -620 ≤ game_cam3d_guard_g9_clamp_bank_mrad_typed b ∧
+    game_cam3d_guard_g9_clamp_bank_mrad_typed b ≤ 620
+
+theorem gp9_clamp_boost_permille_bounds (b : Int) (h0 : -100000 ≤ b) (h1 : b ≤ 100000) :
+    0 ≤ game_cam3d_guard_g9_clamp_boost_permille_typed b ∧
+    game_cam3d_guard_g9_clamp_boost_permille_typed b ≤ 1000
+
+theorem gp9_clamp_combo_bounds (c : Int) (h0 : -100000 ≤ c) (h1 : c ≤ 100000) :
+    1 ≤ game_cam3d_guard_g9_clamp_combo_typed c ∧
+    game_cam3d_guard_g9_clamp_combo_typed c ≤ 12
+
+theorem gp9_ring_visible_positive_depth (z : Int) (h0 : -100000 ≤ z) (h1 : z ≤ 100000)
+    (hv : game_cam3d_guard_g9_ring_visible_p_typed z = true) :
+    850 ≤ z ∧ z ≤ 60000
+
+theorem gp9_clamp_ring_rad_mm_bounds (r : Int) (h0 : -100000 ≤ r) (h1 : r ≤ 100000) :
+    750 ≤ game_cam3d_guard_g9_clamp_ring_rad_mm_typed r ∧
+    game_cam3d_guard_g9_clamp_ring_rad_mm_typed r ≤ 1800
+
+theorem gp9_clamp_canyon_slices_bounds (k : Int) (h0 : -100000 ≤ k) (h1 : k ≤ 100000) :
+    0 ≤ game_cam3d_guard_g9_clamp_canyon_slices_typed k ∧
+    game_cam3d_guard_g9_clamp_canyon_slices_typed k ≤ 16
+
+theorem gp9_particle_budget_bounded (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000)
+    (hok : game_cam3d_guard_g9_particle_budget_ok_p_typed n = true) :
+    0 ≤ n ∧ n ≤ 64
+
+theorem gp10_lockstep_constants_exact :
+    game_lockstep_guard_g10_ring_cap_typed = 16 ∧
+    game_lockstep_guard_g10_max_replay_ticks_typed = 300 ∧
+    game_lockstep_guard_g10_replay_wire_bytes_typed 300 = 3008
+
+theorem gp10_ring_slot_bounded (tk : Int) (h0 : -1000000 ≤ tk) (h1 : tk ≤ 1000000) :
+    0 ≤ game_lockstep_guard_g10_ring_slot_typed tk ∧
+    game_lockstep_guard_g10_ring_slot_typed tk < 16
+
+theorem gp10_replay_len_valid_caps_wire_bytes (n bytes : Int)
+    (hn0 : -10000 ≤ n) (hn1 : n ≤ 10000) (hb0 : -100000 ≤ bytes) (hb1 : bytes ≤ 100000)
+    (hv : game_lockstep_guard_g10_replay_len_valid_p_typed n bytes = true) :
+    0 ≤ n ∧ n ≤ 300 ∧ bytes ≤ 3008
+
+theorem gp10_clamp_dt_us_bounds (dt : Int) (h0 : -1000000 ≤ dt) (h1 : dt ≤ 1000000) :
+    1000 ≤ game_lockstep_guard_g10_clamp_dt_us_typed dt ∧
+    game_lockstep_guard_g10_clamp_dt_us_typed dt ≤ 50000
+
+theorem gp10_norm_seed_nonzero (s : Int) (h0 : -1000000 ≤ s) (h1 : s ≤ 1000000) :
+    game_lockstep_guard_g10_norm_seed_typed s ≠ 0
+
+theorem gp10_rollback_window_valid_bounds (conf cur : Int)
+    (hc0 : -1000000 ≤ conf) (hc1 : conf ≤ 1000000) (hu0 : -1000000 ≤ cur) (hu1 : cur ≤ 1000000)
+    (hv : game_lockstep_guard_g10_rollback_window_valid_p_typed conf cur = true) :
+    0 ≤ conf ∧ conf ≤ cur ∧ cur - conf ≤ 16
+
+theorem gp10_pacer_window_clamp_bounds (w : Int) (h0 : -100000 ≤ w) (h1 : w ≤ 100000) :
+    16 ≤ game_lockstep_guard_g10_pacer_window_clamp_typed w ∧
+    game_lockstep_guard_g10_pacer_window_clamp_typed w ≤ 240
+
+theorem gp11_agmp2_constants_exact :
+    game_agmp_v2_guard_g11_max_tel_alias_typed = 6 ∧
+    game_agmp_v2_guard_g11_max_cond_depth_typed = 28 ∧
+    game_agmp_v2_guard_g11_max_ast_nodes_typed = 512
+
+theorem gp11_tel_alias_valid_bounds (idx : Int) (h0 : -1000 ≤ idx) (h1 : idx ≤ 1000) :
+    game_agmp_v2_guard_g11_tel_alias_valid_p_typed idx = true → 0 ≤ idx ∧ idx ≤ 6
+
+theorem gp11_cond_depth_ok_bounds (d : Int) (h0 : -1000 ≤ d) (h1 : d ≤ 1000) :
+    game_agmp_v2_guard_g11_cond_depth_ok_p_typed d = true → 0 ≤ d ∧ d ≤ 28
+
+theorem gp11_branch_fuel_strict_descent (fuel cost : Int)
+    (hf0 : -1000000 ≤ fuel) (hf1 : fuel ≤ 1000000)
+    (hc0 : -1000000 ≤ cost) (hc1 : cost ≤ 1000000) :
+    game_agmp_v2_guard_g11_branch_fuel_ok_p_typed fuel cost = true →
+    0 < cost ∧ cost < fuel ∧ fuel ≤ 250000
+
+theorem gp11_lerp_node_cost_bounded (na nb nt : Int)
+    (ha0 : 1 ≤ na) (ha1 : na ≤ 128)
+    (hb0 : 1 ≤ nb) (hb1 : nb ≤ 128)
+    (ht0 : 1 ≤ nt) (ht1 : nt ≤ 128) :
+    14 ≤ game_agmp_v2_guard_g11_lerp_node_cost_typed na nb nt ∧
+    game_agmp_v2_guard_g11_lerp_node_cost_typed na nb nt ≤ 395
+
+theorem gp11_pulse_node_cost_bounded (nf nlo nhi : Int)
+    (hf0 : 1 ≤ nf) (hf1 : nf ≤ 128)
+    (hl0 : 1 ≤ nlo) (hl1 : nlo ≤ 128)
+    (hh0 : 1 ≤ nhi) (hh1 : nhi ≤ 128) :
+    16 ≤ game_agmp_v2_guard_g11_pulse_node_cost_typed nf nlo nhi ∧
+    game_agmp_v2_guard_g11_pulse_node_cost_typed nf nlo nhi ≤ 397
+
+theorem gp11_clamp_node_budget_bounds (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    1 ≤ game_agmp_v2_guard_g11_clamp_node_budget_typed n ∧
+    game_agmp_v2_guard_g11_clamp_node_budget_typed n ≤ 512
+
+theorem gp11_reactive_gen_next_positive (gen : Int) (h0 : -1000 ≤ gen) (h1 : gen ≤ 2000000000) :
+    1 ≤ game_agmp_v2_guard_g11_reactive_gen_next_typed gen ∧
+    game_agmp_v2_guard_g11_reactive_gen_next_typed gen ≤ 1000000000
+
+theorem gp12_depth3d_constants_exact :
+    game_depth3d_guard_g12_z16_min_typed = 1 ∧
+    game_depth3d_guard_g12_z16_max_typed = 65535 ∧
+    game_depth3d_guard_g12_max_bolts_typed = 28 ∧
+    game_depth3d_guard_g12_shield_count_typed = 4
+
+theorem gp12_clamp_z16_bounds (z : Int) (h0 : -1000000 ≤ z) (h1 : z ≤ 1000000) :
+    1 ≤ game_depth3d_guard_g12_clamp_z16_typed z ∧
+    game_depth3d_guard_g12_clamp_z16_typed z ≤ 65535
+
+theorem gp12_depth_ordered_strict (zn zf : Int)
+    (h0 : -100000 ≤ zn) (h1 : zn ≤ 100000) (h2 : -100000 ≤ zf) (h3 : zf ≤ 100000) :
+    game_depth3d_guard_g12_depth_ordered_p_typed zn zf = true →
+    1 ≤ zn ∧ zn < zf ∧ zf ≤ 65535
+
+theorem gp12_light_radius_ok_strict (r vw : Int)
+    (h0 : -10000 ≤ r) (h1 : r ≤ 10000) (h2 : -10000 ≤ vw) (h3 : vw ≤ 10000) :
+    game_depth3d_guard_g12_light_radius_ok_p_typed r vw = true →
+    0 < r ∧ 2 * r < vw ∧ 240 ≤ vw ∧ vw ≤ 4096
+
+theorem gp12_clamp_shield_hp_bounds (hp : Int) (h0 : -10000 ≤ hp) (h1 : hp ≤ 10000) :
+    0 ≤ game_depth3d_guard_g12_clamp_shield_hp_typed hp ∧
+    game_depth3d_guard_g12_clamp_shield_hp_typed hp ≤ 64
+
+theorem gp12_boss_max_hp_bounds (tier : Int) (h0 : -1000 ≤ tier) (h1 : tier ≤ 1000) :
+    56 ≤ game_depth3d_guard_g12_boss_max_hp_typed tier ∧
+    game_depth3d_guard_g12_boss_max_hp_typed tier ≤ 1640
+
+theorem gp12_clamp_bolt_count_and_pwa_bounds (n : Int) (h0 : -10000 ≤ n) (h1 : n ≤ 10000) :
+    0 ≤ game_depth3d_guard_g12_clamp_bolt_count_typed n ∧
+    game_depth3d_guard_g12_clamp_bolt_count_typed n ≤ 28 ∧
+    (game_depth3d_guard_g12_pwa_cache_entries_ok_p_typed n = true → 1 ≤ n ∧ n ≤ 128)
+
+theorem gp13_depth32_u16_valid_iff (z : Int) (h0 : -100000 ≤ z) (h1 : z ≤ 100000) :
+    game_metal_depth_guard_g13_depth32_u16_valid_typed z = 1 ↔ (1 ≤ z ∧ z ≤ 65535)
+
+theorem gp13_metal_vert_cap_bounds (t : Int) (h0 : -100000 ≤ t) (h1 : t ≤ 100000) :
+    0 ≤ game_metal_depth_guard_g13_metal_vert_cap_typed t ∧
+    game_metal_depth_guard_g13_metal_vert_cap_typed t ≤ 49152
+
+theorem gp13_audio_pcm_frames_bounds (f : Int) (h0 : -100000 ≤ f) (h1 : f ≤ 100000) :
+    64 ≤ game_metal_depth_guard_g13_audio_pcm_frames_typed f ∧
+    game_metal_depth_guard_g13_audio_pcm_frames_typed f ≤ 16384
+
+theorem gp13_audio_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 1000000) :
+    8000 ≤ game_metal_depth_guard_g13_audio_sr_clamp_typed sr ∧
+    game_metal_depth_guard_g13_audio_sr_clamp_typed sr ≤ 96000
+
+theorem gp13_sfx_freq_hz_audible_bounds (id : Int) (h0 : 1 ≤ id) (h1 : id ≤ 32) :
+    315 ≤ game_metal_depth_guard_g13_sfx_freq_hz_typed id ∧
+    game_metal_depth_guard_g13_sfx_freq_hz_typed id ≤ 3260
+
+theorem gp13_game_slot_mod_bounds (seed : Int) (h0 : -1000000 ≤ seed) (h1 : seed ≤ 2147483647) :
+    0 ≤ game_metal_depth_guard_g13_game_slot_mod_typed seed ∧
+    game_metal_depth_guard_g13_game_slot_mod_typed seed ≤ 2
+
+theorem gp13_gles3_dl_bounds_iff (n : Int) (h0 : -1000000 ≤ n) (h1 : n ≤ 1000000) :
+    game_metal_depth_guard_g13_gles3_dl_bounds_typed n = 1 ↔ (40 ≤ n ∧ n ≤ 524288)
+
+theorem gp13_gamepad_mask_bounds (m : Int) (h0 : -100000 ≤ m) (h1 : m ≤ 100000) :
+    0 ≤ game_metal_depth_guard_g13_gamepad_mask_valid_typed m ∧
+    game_metal_depth_guard_g13_gamepad_mask_valid_typed m ≤ 31
+
+theorem gp14_remote_game_id_valid_iff (idx : Int) (h0 : -1000 ≤ idx) (h1 : idx ≤ 1000) :
+    game_remote_agmp_guard_g14_remote_game_id_valid_typed idx = 1 ↔ (0 ≤ idx ∧ idx ≤ 6)
+
+theorem gp14_remote_seq_monotonic_rejects_replay (prev next : Int)
+    (hp0 : 0 ≤ prev) (hp1 : prev ≤ 1000000000)
+    (hn0 : -1000000000 ≤ next) (hn1 : next ≤ 2000000000) :
+    game_remote_agmp_guard_g14_remote_seq_monotonic_typed prev next = 1 ↔ (prev < next ∧ next ≤ prev + 1024)
+
+theorem gp14_remote_sig_len_exact (n : Int) (h0 : -1000 ≤ n) (h1 : n ≤ 1000) :
+    game_remote_agmp_guard_g14_remote_sig_len_typed n = 1 ↔ n = 64
+
+theorem gp14_remote_payload_cap_iff (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    game_remote_agmp_guard_g14_remote_payload_cap_typed n = 1 ↔ (1 ≤ n ∧ n ≤ 4096)
+
+theorem gp14_remote_session_match_iff (lsid rsid : Int)
+    (hl0 : -1000000 ≤ lsid) (hl1 : lsid ≤ 1000000)
+    (hr0 : -1000000 ≤ rsid) (hr1 : rsid ≤ 1000000) :
+    game_remote_agmp_guard_g14_remote_session_match_typed lsid rsid = 1 ↔ (0 < lsid ∧ lsid = rsid)
+
+theorem gp14_pwa_icon_size_valid_bounds (px : Int) (h0 : -10000 ≤ px) (h1 : px ≤ 10000) :
+    game_remote_agmp_guard_g14_pwa_icon_size_valid_typed px = 1 → (180 ≤ px ∧ px ≤ 512)
+
+theorem gp14_bloom_reduced_pct_bounds (r : Int) (h0 : -100 ≤ r) (h1 : r ≤ 100) :
+    45 ≤ game_remote_agmp_guard_g14_bloom_reduced_pct_typed r ∧
+    game_remote_agmp_guard_g14_bloom_reduced_pct_typed r ≤ 100
+
+theorem gp15_snap_ring_cap_ok_iff (n : Int) (h0 : -1000 ≤ n) (h1 : n ≤ 1000) :
+    game_studio_replay_guard_g15_snap_ring_cap_ok_typed n = 1 ↔ (1 ≤ n ∧ n ≤ 30)
+
+theorem gp15_scrub_idx_clamp_bounds (idx n : Int)
+    (hi0 : -10000 ≤ idx) (hi1 : idx ≤ 10000) (hn0 : 1 ≤ n) (hn1 : n ≤ 1000) :
+    0 ≤ game_studio_replay_guard_g15_scrub_idx_clamp_typed idx n ∧
+    game_studio_replay_guard_g15_scrub_idx_clamp_typed idx n < n
+
+theorem gp15_replay_log_cap_ok_iff (n : Int) (h0 : -10000 ≤ n) (h1 : n ≤ 10000) :
+    game_studio_replay_guard_g15_replay_log_cap_ok_typed n = 1 ↔ (0 ≤ n ∧ n ≤ 300)
+
+theorem gp15_tel_slot_valid_iff (slot : Int) (h0 : -1000 ≤ slot) (h1 : slot ≤ 1000) :
+    game_studio_replay_guard_g15_tel_slot_valid_typed slot = 1 ↔ (0 ≤ slot ∧ slot ≤ 7)
+
+theorem gp15_snap_stride_ok_iff (s : Int) (h0 : -1000 ≤ s) (h1 : s ≤ 1000) :
+    game_studio_replay_guard_g15_snap_stride_ok_typed s = 1 ↔ (5 ≤ s ∧ s ≤ 60)
+
+theorem gp15_gif_size_ok_iff (b : Int) (h0 : -10000000 ≤ b) (h1 : b ≤ 10000000) :
+    game_studio_replay_guard_g15_gif_size_ok_typed b = 1 ↔ (1 ≤ b ∧ b ≤ 1572864)
+
+theorem gp15_alpha_q16_valid_iff (a : Int) (h0 : -100000 ≤ a) (h1 : a ≤ 100000) :
+    game_studio_replay_guard_g15_alpha_q16_valid_typed a = 1 ↔ (0 ≤ a ∧ a ≤ 65535)
+
+theorem gp15_studio_epoch_inc_positive (e : Int) (h0 : 0 ≤ e) (h1 : e < 1000000000) :
+    e < game_studio_replay_guard_g15_studio_epoch_inc_typed e ∧
+    game_studio_replay_guard_g15_studio_epoch_inc_typed e ≤ 1000000000
+
+theorem gp16_b32_slot_limit_bounds (k : Int) (h0 : -1000 ≤ k) (h1 : k ≤ 1000) :
+    0 ≤ game_wasm_iv32_guard_g16_b32_slot_limit_typed k ∧
+    game_wasm_iv32_guard_g16_b32_slot_limit_typed k ≤ 2
+
+theorem gp16_iv32_byte_offset_safe_no_i32_overflow (idx : Int) (h0 : 0 ≤ idx) (h1 : idx ≤ 268435455) :
+    0 ≤ game_wasm_iv32_guard_g16_iv32_byte_offset_safe_typed idx ∧
+    game_wasm_iv32_guard_g16_iv32_byte_offset_safe_typed idx ≤ 2147483640
+
+theorem gp16_stride_pow2_ok_bounds (s : Int) (h0 : -100 ≤ s) (h1 : s ≤ 100) :
+    game_wasm_iv32_guard_g16_stride_pow2_ok_typed s = 1 → (1 ≤ s ∧ s ≤ 8)
+
+theorem gp16_moff_inline_ok_iff (k : Int) (h0 : -100000 ≤ k) (h1 : k ≤ 100000) :
+    game_wasm_iv32_guard_g16_moff_inline_ok_typed k = 1 ↔ (0 ≤ k ∧ k ≤ 4096)
+
+theorem gp16_tlim8_guard_page_bounds (addr : Int) (h0 : 4096 ≤ addr) (h1 : addr ≤ 1073741824) :
+    0 ≤ game_wasm_iv32_guard_g16_tlim8_guard_page_typed addr ∧
+    game_wasm_iv32_guard_g16_tlim8_guard_page_typed addr ≤ 1073737728
+
+theorem gp16_diff_cases_valid_iff (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    game_wasm_iv32_guard_g16_diff_cases_valid_typed n = 1 ↔ (1000 ≤ n ∧ n ≤ 20000)
+
+theorem gp16_diff_ulp_zero_iff (m : Int) (h0 : -1000 ≤ m) (h1 : m ≤ 1000) :
+    game_wasm_iv32_guard_g16_diff_ulp_zero_typed m = 1 ↔ m = 0
+
+theorem gp17_frame_elide_ok_iff (k s r nat eh nogc : Int)
+    (hk0 : -1000 ≤ k) (hk1 : k ≤ 1000) (hs0 : -1000 ≤ s) (hs1 : s ≤ 1000)
+    (hr0 : -1000 ≤ r) (hr1 : r ≤ 1000) (hn0 : -1000 ≤ nat) (hn1 : nat ≤ 1000)
+    (he0 : -1000 ≤ eh) (he1 : eh ≤ 1000) (hg0 : -1000 ≤ nogc) (hg1 : nogc ≤ 1000) :
+    game_wasm_frame_elision_guard_g17_frame_elide_ok_p_typed k s r nat eh nogc = 1 ↔
+      (k = 0 ∧ s = 0 ∧ r = 0 ∧ nat = 0 ∧ eh = 0 ∧ nogc = 1)
+
+theorem gp17_bfs_grid_valid_bounds (w h clen : Int)
+    (hw0 : 0 ≤ w) (hw1 : w ≤ 1000) (hh0 : 0 ≤ h) (hh1 : h ≤ 1000)
+    (hc0 : -100000 ≤ clen) (hc1 : clen ≤ 100000) :
+    game_wasm_frame_elision_guard_g17_bfs_grid_valid_p_typed w h clen = 1 →
+      (w > 0 ∧ h > 0 ∧ w * h ≤ 4096 ∧ clen ≥ w * h)
+
+theorem gp17_bfs_idx_in_range (w h x y : Int)
+    (hw0 : -1000 ≤ w) (hw1 : w ≤ 1000) (hh0 : -1000 ≤ h) (hh1 : h ≤ 1000)
+    (hx0 : -1000 ≤ x) (hx1 : x ≤ 1000) (hy0 : -1000 ≤ y) (hy1 : y ≤ 1000) :
+    game_wasm_frame_elision_guard_g17_bfs_idx_ok_p_typed w h x y = 1 →
+      (0 ≤ y * w + x ∧ y * w + x < w * h)
+
+theorem gp17_bfs_step_cardinal_unit (dx dy : Int)
+    (hx0 : -100 ≤ dx) (hx1 : dx ≤ 100) (hy0 : -100 ≤ dy) (hy1 : dy ≤ 100) :
+    game_wasm_frame_elision_guard_g17_bfs_step_cardinal_p_typed dx dy = 1 →
+      ((dx = 0 ∧ (dy = 1 ∨ dy = -1)) ∨ (dy = 0 ∧ (dx = 1 ∨ dx = -1)))
+
+theorem gp17_wasm_size_ok_iff (gz : Int) (h0 : -1000000 ≤ gz) (h1 : gz ≤ 1000000) :
+    game_wasm_frame_elision_guard_g17_wasm_size_ok_p_typed gz = 1 ↔ (1024 ≤ gz ∧ gz ≤ 65536)
+
+theorem gp18_jni_agin_and_agov_bounds (ni no : Int)
+    (hi0 : -10000 ≤ ni) (hi1 : ni ≤ 10000) (ho0 : -10000 ≤ no) (ho1 : no ≤ 10000) :
+    (game_android_jni_guard_g18_jni_agin_ok_p_typed ni = 1 ↔ (64 ≤ ni ∧ ni ≤ 128)) ∧
+    (game_android_jni_guard_g18_jni_agov_ok_p_typed no = 1 ↔ (no = 0 ∨ (16 ≤ no ∧ no ≤ 2320)))
+
+theorem gp18_jni_agdl_retry_ok_iff (need : Int) (h0 : -1000000 ≤ need) (h1 : need ≤ 1000000) :
+    game_android_jni_guard_g18_jni_agdl_retry_ok_p_typed need = 1 ↔ (40 ≤ need ∧ need ≤ 524288)
+
+theorem gp18_jni_pcm_len_ok_iff (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    game_android_jni_guard_g18_jni_pcm_len_ok_p_typed n = 1 ↔ (64 ≤ n ∧ n ≤ 16384)
+
+theorem gp18_jni_sfx_clamp_bounds (id : Int) (h0 : -10000 ≤ id) (h1 : id ≤ 10000) :
+    0 ≤ game_android_jni_guard_g18_jni_sfx_clamp_typed id ∧
+    game_android_jni_guard_g18_jni_sfx_clamp_typed id ≤ 32
+
+theorem gp18_jni_sr_clamp_bounds (sr : Int) (h0 : -1000000 ≤ sr) (h1 : sr ≤ 1000000) :
+    8000 ≤ game_android_jni_guard_g18_jni_sr_clamp_typed sr ∧
+    game_android_jni_guard_g18_jni_sr_clamp_typed sr ≤ 96000
+
+theorem gp19_u32_no_wrap_bounds (iv endb : Int)
+    (hi0 : -1000000 ≤ iv) (hi1 : iv ≤ 3000000000)
+    (he0 : -1000000 ≤ endb) (he1 : endb ≤ 3000000000) :
+    game_wasm_f64x2_guard_g19_u32_no_wrap_p_typed iv endb = 1 →
+      (0 ≤ iv ∧ iv + 16 ≤ 2147483648 ∧ 0 ≤ endb ∧ endb ≤ 2147483632)
+
+theorem gp19_tlim_safe_no_underflow (tiv endb : Int)
+    (hi0 : -1000000 ≤ tiv) (hi1 : tiv ≤ 3000000000)
+    (he0 : -1000000 ≤ endb) (he1 : endb ≤ 3000000000) :
+    game_wasm_f64x2_guard_g19_tlim_safe_p_typed tiv endb = 1 →
+      (0 ≤ tiv ∧ 0 ≤ endb - 16 ∧ tiv ≤ endb - 16)
+
+theorem gp19_bitmask_hit_offset_exact (tiv m : Int)
+    (ht0 : 0 ≤ tiv) (ht1 : tiv ≤ 2147483616) (hm0 : 1 ≤ m) (hm1 : m ≤ 3) :
+    let hit := game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed tiv m
+    (m = 1 → hit = tiv) ∧ (m = 3 → hit = tiv) ∧ (m = 2 → hit = tiv + 8) ∧
+    (tiv ≤ hit ∧ hit < tiv + 16)
+
+theorem gp19_lane_pair_in_bounds_both_lanes (tiv endb vlen : Int)
+    (ht0 : -1000 ≤ tiv) (ht1 : tiv ≤ 1000000)
+    (he0 : -1000 ≤ endb) (he1 : endb ≤ 1000000)
+    (hv0 : 0 ≤ vlen) (hv1 : vlen ≤ 1000000) :
+    game_wasm_f64x2_guard_g19_lane_pair_in_bounds_p_typed tiv endb vlen = 1 →
+      (0 ≤ tiv / 8 ∧ tiv / 8 < vlen ∧ (tiv + 8) / 8 < vlen)
+
+theorem gp19_tail_at_most_one_elem (tiv endb : Int)
+    (ht0 : -1000 ≤ tiv) (ht1 : tiv ≤ 1000000)
+    (he0 : -1000 ≤ endb) (he1 : endb ≤ 1000000) :
+    game_wasm_f64x2_guard_g19_tail_at_most_one_p_typed tiv endb = 1 →
+      (endb - tiv = 0 ∨ endb - tiv = 8)
+
+theorem gp20_ro_callee_preserves_pwf_iff (w a c h : Int)
+    (hw0 : -1000 ≤ w) (hw1 : w ≤ 1000) (ha0 : -1000 ≤ a) (ha1 : a ≤ 1000)
+    (hc0 : -1000 ≤ c) (hc1 : c ≤ 1000) (hh0 : -1000 ≤ h) (hh1 : h ≤ 1000) :
+    game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed w a c h = 1 ↔
+      (w = 0 ∧ a = 0 ∧ c = 0 ∧ h = 0)
+
+theorem gp20_ptw_two_param_ok_iff (sb t0 s0 w0 t1 s1 w1 sub : Int)
+    (hsb0 : -1000 ≤ sb) (hsb1 : sb ≤ 1000)
+    (ht0a : -1000 ≤ t0) (ht0b : t0 ≤ 1000) (hs0a : -1000 ≤ s0) (hs0b : s0 ≤ 1000)
+    (hw0a : -1000 ≤ w0) (hw0b : w0 ≤ 1000) (ht1a : -1000 ≤ t1) (ht1b : t1 ≤ 1000)
+    (hs1a : -1000 ≤ s1) (hs1b : s1 ≤ 1000) (hw1a : -1000 ≤ w1) (hw1b : w1 ≤ 1000)
+    (hsuba : -1000 ≤ sub) (hsubb : sub ≤ 1000) :
+    game_ptw_ipa_guard_g20_ptw_two_param_ok_p_typed sb t0 s0 w0 t1 s1 w1 sub = 1 ↔
+      (sb ≠ 2 ∧ t0 = 5 ∧ s0 = sub ∧ w0 ≠ 0 ∧ t1 = 5 ∧ s1 = sub ∧ w1 ≠ 0)
+
+theorem gp20_ptw_ext_tailcall_clears_retk (inCands rk : Int)
+    (hc0 : -1000 ≤ inCands) (hc1 : inCands ≤ 1000) :
+    (inCands ≠ 1 → game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed inCands rk = 0) ∧
+    (inCands = 1 → game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed inCands rk = rk)
+
+theorem gp20_lpres_len_sound (lpres alen rlen : Int)
+    (hl0 : -1000 ≤ lpres) (hl1 : lpres ≤ 1000)
+    (ha0 : -1000000 ≤ alen) (ha1 : alen ≤ 1000000)
+    (hr0 : -1000000 ≤ rlen) (hr1 : rlen ≤ 1000000) :
+    game_ptw_ipa_guard_g20_lpres_len_ok_p_typed lpres alen rlen = 1 →
+      (lpres = 1 ∧ 0 ≤ alen ∧ rlen = alen)
+
+theorem gp20_widen_hi_thresh_sound (hi : Int)
+    (h0 : -10000000 ≤ hi) (h1 : hi ≤ 10000000) :
+    let w := game_ptw_ipa_guard_g20_widen_hi_thresh_typed hi
+    (hi ≤ 1048576 → w = 1048576 ∧ hi ≤ w ∧ w * 8 + 8 ≤ 4611686018427387903) ∧
+    (hi > 1048576 → w = -1)

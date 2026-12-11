@@ -3857,7 +3857,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       )
     )))),
     al_cons("bounds", xa_air_wproof_st_bounds_p()),
-    al_cons("peer-drop", xa_air_wproof_st_peer_drop_p())
+    al_cons("peer-drop", xa_air_wproof_st_peer_drop_p()),
+    al_cons("ipa-partner", xa_air_wproof_ipa_st_p())
   );
   return xa_air_wproof_st_fails(cs, nullptr);
 }

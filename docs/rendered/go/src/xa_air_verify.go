@@ -4871,15 +4871,48 @@ func xaAirVCheckOpCapsEff(op any, args any, attrs any, src any, privP any, fnCap
 	hasAttrEff := alHead(aeres)
 	attrEff := alTail(aeres)
 	extraCap := xaAirVOpExtraCap(info)
-	ffiI2pP := alAnd(
-		alEqual(opstr, "l.i64.to.ptr"),
-		func() any {
-			return func() any {
-				ca := xaAirVGetAttr(attrs, "cap")
-				return ((!(ca == nil)) && alEqual(alStr(alTail(ca)), "ffi"))
-			}()
-		},
-	)
+	ffiI2pP := func() any {
+		ca := xaAirVGetAttr(attrs, "cap")
+		return alAnd(
+			(!(ca == nil)),
+			func() any {
+				return alAnd(
+					alEqual(alStr(alTail(ca)), "ffi"),
+					func() any {
+						return alOr(
+							alEqual(opstr, "l.i64.to.ptr"),
+							func() any {
+								return alOr(
+									alEqual(opstr, "call.ext"),
+									func() any {
+										return alAnd(
+											alEqual(opstr, "l.sym.addr"),
+											func() any {
+												return alAnd(
+													pairp(args),
+													func() any {
+														return alAnd(
+															alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")),
+															func() any {
+																return func() any {
+																	sn := alStr(xaAirVOpArg1(alHead(args)))
+																	return alAnd((alLen(sn) >= 11), func() any { return stringEqAt(sn, 0, "__alien_cb_") })
+																}()
+															},
+														)
+													},
+												)
+											},
+										)
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+	}()
 	e0 := func() any {
 		if ((privP == nil) && (ffiI2pP == nil) && (!((opFlags & 1024) == 0))) {
 			return xaAirVPushErr(

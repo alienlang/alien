@@ -228,6 +228,26 @@
        "    (print (cat \"MACOS_ACR_OK:\" (str r)))\n"
        "    0))\n"))
 
+;; Verify `xa-compile-air-a64-to-elf-eval` builds `alien-eval` as a static AArch64 ELF64 (and runs under qemu-aarch64)
+;; while `xa-compile-air-a64-to-elf-packed` still rejects `__xa_recv_stash_take`.
+(def- mh-check-a64-eval ((tmp str) (eval-src str) (st0 (list i64))) -> (list i64) (!io !fs !exec !try)
+  (let* ((e1 (cat tmp "/eval_a64"))
+         (e2 (cat tmp "/eval_a64_rej"))
+         (r1 (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-eval"
+                           "--aln-file-arg" eval-src "--out-elf" e1)))
+         (r2 (mh-run (list "build/alien-compiler" "--call" "xa-compile-air-a64-to-elf-packed"
+                           "--aln-file-arg" eval-src "--out-elf" e2)))
+         (st1 (mh-check st0 "xa-compile-air-a64-to-elf-eval builds alien-eval (actor stash ops) as AArch64 ELF64"
+                (and (fx= (nth 0 r1) 0) (mh-nonempty-p e1) (equal (mh-magic e1) "7f454c46"))))
+         (st2 (mh-check st1 "xa-compile-air-a64-to-elf-packed still rejects __xa_recv_stash_take"
+                (and (not (fx= (nth 0 r2) 0)) (mh-has-p (cat (nth 1 r2) (nth 2 r2)) "__xa_recv_stash_take"))))
+         (q (sh/which "qemu-aarch64")))
+    (if (null q)
+      (mh-skip st2 "AArch64 alien-eval live run" "qemu-aarch64 not found")
+      (let ((rq (mh-run (list q e1 "--eval" "(+ 19 23)"))))
+        (mh-check st2 "AArch64 alien-eval executes (+ 19 23) == 42 under qemu-aarch64"
+          (and (fx= (nth 0 rq) 0) (equal (nth 1 rq) "42\n")))))))
+
 ;; Host-independent checks: dispatcher coverage, --eval-host, Darwin Makefile recipes, link argv, Linux defaults.
 (def mh-common ((tmp str) (st0 (list i64)) (macos bool)) -> (list i64) (!io !fs !exec !try)
   (let* ((names (mh-tool-entry-names))
@@ -247,6 +267,7 @@
                 (and (fx= (nth 0 r-eh) 0) (mh-nonempty-p eobj) (equal (mh-magic eobj) "cffaedfe"))))
          (st3 (mh-check st2 "xa-compile-air-obj-cli without --eval-host still rejects the stash ops"
                 (not (fx= (nth 0 r-en) 0))))
+         (st3b (mh-check-a64-eval tmp eval-src st3))
          (mk-d (mh-run (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Darwin" "HOST_ARCH=arm64"
                              "BOOTSTRAP_BIN=build/alien-compiler")))
          (mk-l (mh-run (list "make" "-n" "-B" "build/alien-compiler" "HOST_OS=Linux" "HOST_ARCH=x86_64"
@@ -254,8 +275,8 @@
          (mk-t (mh-run (list "make" "-n" "-B" "build/alien-eval" "HOST_OS=Darwin" "HOST_ARCH=arm64")))
          (mk-b (mh-run (list "make" "-n" "bootstrap" "HOST_OS=Darwin" "HOST_ARCH=arm64")))
          (st4 (if (null (sh/which "make"))
-                (mh-skip st3 "Makefile Darwin/Linux recipe split" "make not found")
-                (let* ((a (mh-check st3 "Darwin compiler recipe: Mach-O stages + dispatcher manifest + stage2.o == stage3.o"
+                (mh-skip st3b "Makefile Darwin/Linux recipe split" "make not found")
+                (let* ((a (mh-check st3b "Darwin compiler recipe: Mach-O stages + dispatcher manifest + stage2.o == stage3.o"
                             (mh-all-p (nth 1 mk-d) (list "--target aarch64-apple-darwin" "xa-compile-air-obj-cli"
                                                          "tools/cli/xa_compiler_main.aln" "--aln-manifest"
                                                          "-arch arm64 -mmacosx-version-min=14.0" "stage2.o\" \"$stages/stage3.o"

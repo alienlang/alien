@@ -2414,6 +2414,20 @@
           (t nil))
         (xa-be-a64-peep-td-scan-t nxt br tgt seq-s ljoin (fx- rem 1) t1)))))
 
+;; True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+;; (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+(def- xa-be-a64-peep-td-s-no-x1617-ue-p (xs defd)
+  (if (null xs)
+    t
+    (let* ((ins (car xs))
+           (op (car ins))
+           (ud (xa-be-a64-peep-live-ud ins 477630463 477626369 nil))
+           (u (fxand ud 536870911))
+           (d (if (eq op 'movk) (xa-be-a64-peep-gbit (nth 1 ins)) (fxshr ud 29))))
+      (if (or (fx= ud 536870911) (not (fx= (fxand (fxand u (fxxor defd 536870911)) 196608) 0)))
+        nil
+        (xa-be-a64-peep-td-s-no-x1617-ue-p (cdr xs) (fxor defd d))))))
+
 ;; Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
 ;; `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
 (def xa-be-a64-peep-fold-tail-diamond (br r1 tgt ref-m back-m)
@@ -2422,7 +2436,7 @@
           (null (xa-be-a64-peep-invert-br br tgt)))
     nil
     (let ((sp (xa-be-a64-peep-td-take-s r1 tgt 4 nil)))
-      (if (null sp)
+      (if (or (null sp) (not (xa-be-a64-peep-td-s-no-x1617-ue-p (nth 0 sp) 0)))
         nil
         (xa-be-a64-peep-td-scan-t (nth 2 sp) br tgt (nth 0 sp) (nth 1 sp) 6 nil)))))
 

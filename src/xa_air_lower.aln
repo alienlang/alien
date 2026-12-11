@@ -2687,17 +2687,45 @@
             (r (xa-air-l-emit-guard-test-br v (car ms) bok (car bn) (cdr bn))))
        (xa-air-l-emit-or-members-br v (cdr ms) bok bfail (xa-air-l-open-blk (car bn) nil nil (cdr r)))))))
 
+;; Emit a refined `(or "fix" "bigint")` (`int`) guard joining `h.refine fix` and `h.refine bigint` into a
+;; block parameter so H->L multi-pred kind inference proves `"int"` (non-string) without extra runtime checks.
+(def xa-air-l-emit-int-retguard (v st)
+  (let* ((bf (xa-air-l-fresh-blk "orfx_" st))
+         (bn (xa-air-l-fresh-blk "orn_" (cdr bf)))
+         (bb (xa-air-l-fresh-blk "orbg_" (cdr bn)))
+         (bok (xa-air-l-fresh-blk "orok_" (cdr bb)))
+         (btr (xa-air-l-fresh-blk "ortr_" (cdr bok)))
+         (vr (xa-air-l-fresh-val "ori_" (cdr btr)))
+         (kf (xa-air-l-emit1 "mgk" "b1" "h.is" (list (list 'imm-kind "fix") (list 'var v)) (cdr vr)))
+         (st1 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kf) (car bf) (car bn)) (cdr kf)))
+         (rf (xa-air-l-emit1 "rfx" "val" "h.refine" (list (list 'var v) (list 'imm-fact "fix"))
+               (xa-air-l-open-blk (car bf) nil nil st1)))
+         (st2 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bok) (list (list 'var (car rf))))) nil nil) (cdr rf)))
+         (kb (xa-air-l-emit1 "mgk" "b1" "h.is" (list (list 'imm-kind "bigint") (list 'var v))
+               (xa-air-l-open-blk (car bn) nil nil st2)))
+         (st3 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car kb) (car bb) (car btr)) (cdr kb)))
+         (rb (xa-air-l-emit1 "rbg" "val" "h.refine" (list (list 'var v) (list 'imm-fact (list "kind" "bigint")))
+               (xa-air-l-open-blk (car bb) nil (list "cold") st3)))
+         (st4 (xa-air-l-close-blk (xa-air-mk-term "jump" (list (list 'blk-ref (car bok) (list (list 'var (car rb))))) nil nil) (cdr rb))))
+    (->> st4
+      (xa-air-l-open-blk (car btr) nil (list "cold"))
+      (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+      (xa-air-l-open-blk (car bok) (list (list (car vr) "val" nil)) nil)
+      (cons (car vr)))))
+
 ;; Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
 ;; The result keeps the unrefined value because each member proves a different kind on its own edge.
 (def xa-air-l-emit-or-retguard (v ms st)
-  (let* ((bok (xa-air-l-fresh-blk "orok_" st))
-         (btr (xa-air-l-fresh-blk "ortr_" (cdr bok)))
-         (r (xa-air-l-emit-or-members-br v ms (car bok) (car btr) (cdr btr))))
-    (->> (cdr r)
-      (xa-air-l-open-blk (car btr) nil (list "cold"))
-      (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
-      (xa-air-l-open-blk (car bok) nil nil)
-      (cons v))))
+  (if (or (equal ms '("fix" "bigint")) (equal ms '("bigint" "fix")))
+    (xa-air-l-emit-int-retguard v st)
+    (let* ((bok (xa-air-l-fresh-blk "orok_" st))
+           (btr (xa-air-l-fresh-blk "ortr_" (cdr bok)))
+           (r (xa-air-l-emit-or-members-br v ms (car bok) (car btr) (cdr btr))))
+      (->> (cdr r)
+        (xa-air-l-open-blk (car btr) nil (list "cold"))
+        (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "type")) nil nil))
+        (xa-air-l-open-blk (car bok) nil nil)
+        (cons v)))))
 
 ;; Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
 (def xa-air-l-emit-one-retguard (v gk st)

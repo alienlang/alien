@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2878,15 +2878,179 @@ pub fn xa_be_a64_peep_strip_dead_blks(ir: Val) -> Val {
     }
 }
 
-/// Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+/// Collect block labels whose AIR block carries block parameters (so jump-threading never bypasses `csp-v1` renames).
+pub fn xa_be_a64_bp_lbl_map(blks: Val, i: Val, n: Val, blk_lbl_map: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        let blk = xa_air_v_blk_at(blks, i);
+        xa_be_a64_bp_lbl_map(blks, al_wrap((i + 1)), n, blk_lbl_map, if pairp(xa_air_blk_params(blk)) {
+            map_put(acc, xa_be_a64_block_label(blk_lbl_map, i), true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// True when `r1` (tail after a local `(lbl L)`) begins with a threadable label/branch hitting a label in `bp-lbls`.
+// local
+fn xa_be_a64_bp_next_hits_p(r1: Val, bp_lbls: Val) -> Val {
+    if r1.is_none() {
+        None
+    } else {
+        let nxt = head(r1);
+        let nop = head(nxt);
+        let aft = tail(r1);
+        let fl = (if (pairp(aft) && al_eq(head(head(aft)), sym("lbl"))) { nth(1, head(aft)) } else { None });
+        let __xar_case_k = nop;
+        if __xar_case_k == sym("lbl") || __xar_case_k == sym("b") {
+            bp_lbls.contains_key(nth(1, nxt))
+        } else if __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
+            (bp_lbls.contains_key(nth(2, nxt)) || ((!fl.is_none()) && bp_lbls.contains_key(fl)))
+        } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+            (bp_lbls.contains_key(nth(3, nxt)) || ((!fl.is_none()) && bp_lbls.contains_key(fl)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when `(lbl L)` followed by `r1` must be guarded against jump-threading across a block-parameter edge.
+// local
+fn xa_be_a64_bp_lbl_guard_p(ins: Val, r1: Val, bp_lbls: Val) -> Val {
+    if al_eq(head(ins), sym("lbl")) {
+        if pairp(r1) {
+            {
+                let nop = head(head(r1));
+                if (al_eq(nop, sym("lbl")) ||
+                        al_eq(nop, sym("b")) ||
+                        al_eq(nop, sym("cbz")) ||
+                        al_eq(nop, sym("cbnz")) ||
+                        al_eq(nop, sym("tbz")) ||
+                        al_eq(nop, sym("tbnz"))) {
+                    (if bp_lbls.contains_key(nth(1, ins)) { true } else { xa_be_a64_bp_next_hits_p(r1, bp_lbls) })
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when any local `(lbl L)` in `xs` needs a temporary guard against jump-threading across a block-param edge.
+// local
+fn xa_be_a64_bp_guard_needed_p(xs: Val, bp_lbls: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        None
+    } else if al_truthy(&(xa_be_a64_bp_lbl_guard_p(head(xs), tail(xs), bp_lbls))) {
+        true
+    } else {
+        xa_be_a64_bp_guard_needed_p(tail(xs), bp_lbls)
+    }
+}
+
+/// Insert sentinel `tok` (`(nop)`) right after every threadable label that enters or leaves a `bp-lbls` edge.
+// local
+fn xa_be_a64_bp_guard_insert(xs: Val, bp_lbls: Val, tok: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        let r1 = tail(xs);
+        if al_truthy(&(xa_be_a64_bp_lbl_guard_p(ins, r1, bp_lbls))) {
+            xa_be_a64_bp_guard_insert(r1, bp_lbls, tok, cons(tok, cons(ins, acc)))
+        } else {
+            xa_be_a64_bp_guard_insert(r1, bp_lbls, tok, cons(ins, acc))
+        }
+    }
+}
+
+/// Strip sentinel `tok` (by `eq` identity) from `xs`, preserving object identity on every real instruction.
+// local
+fn xa_be_a64_bp_guard_strip(xs: Val, tok: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(xs);
+        xa_be_a64_bp_guard_strip(tail(xs), tok, (if al_eq(ins, tok) { acc } else { cons(ins, acc) }))
+    }
+}
+
+/// Run `xa-be-a64-peep-pair-ldst-ex` while preventing `merge-epilogues` from threading across any `bp-lbls` edge.
+pub fn xa_be_a64_peep_pair_ldst_bp(xs: Val, fp_only: Val, bp_lbls: Val) -> Val {
+    if (al_truthy(&(fp_only)) ||
+        bp_lbls.is_none() ||
+        (bp_lbls.len() == 0) ||
+        (!(al_truthy(&(xa_be_a64_bp_guard_needed_p(xs, bp_lbls)))))) {
+        xa_be_a64_peep_pair_ldst_ex(xs, None, fp_only)
+    } else {
+        let tok = vec![sym("nop")];
+        xa_be_a64_bp_guard_strip(xa_be_a64_peep_pair_ldst_ex(xa_be_a64_bp_guard_insert(xs, bp_lbls, tok, None), None, fp_only), tok, None)
+    }
+}
+
+/// Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`).
+// local
+fn xa_be_a64_peep_drop_keys_loop(ks: Val, m: Val, drop_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let v = m.get(k);
+        let hit = if drop_m.contains_key(k) {
+            true
+        } else {
+            if pairp(v) {
+                (drop_m.contains_key(nth(3, v)) || ((!(nth(4, v)).is_none()) && drop_m.contains_key(nth(4, v))))
+            } else {
+                drop_m.contains_key(v)
+            }
+        };
+        xa_be_a64_peep_drop_keys_loop(tail(ks), m, drop_m, (if al_truthy(&(hit)) { acc } else { map_put(acc, k, v) }))
+    }
+}
+
+/// Return `m` with every key in `drop-m` (or targeting a label in `drop-m`) removed.
+pub fn xa_be_a64_peep_drop_keys(m: Val, drop_m: Val) -> Val {
+    if (m.is_none() || drop_m.is_none() || (m.len() == 0) || (drop_m.len() == 0)) {
+        m
+    } else {
+        xa_be_a64_peep_drop_keys_loop(map_keys(m), m, drop_m, HashMap::new())
+    }
+}
+
+/// Thread local `L: b M` chains and known-condition branches without bypassing any block-parameter label in `bp-lbls`.
+pub fn xa_be_a64_peep_thread_jmps_bp(ir_list: Val, bp_lbls: Val) -> Val {
+    let r = xa_be_a64_peep_build_jmp_map_ex(ir_list, HashMap::new(), HashMap::new(), None);
+    let jm = xa_be_a64_peep_drop_keys(nth(0, r), bp_lbls);
+    let cm = xa_be_a64_peep_drop_keys(nth(1, r), bp_lbls);
+    let has_jm = (jm.len() > 0);
+    let has_cm = (cm.len() > 0);
+    if (al_truthy(&(has_jm)) || al_truthy(&(has_cm)) || al_truthy(&(nth(2, r)))) {
+        xa_be_a64_peep_rewrite_jmps_ex(
+            ir_list,
+            (if al_truthy(&(has_jm)) { jm } else { None }),
+            (if al_truthy(&(has_cm)) { cm } else { None }),
+            None
+        )
+    } else {
+        ir_list
+    }
+}
+
+/// Run loop layout, jump-threading (preserving `bp-lbls`), label stripping, forward edge/const/tag/range peephole,
 /// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 /// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
-pub fn xa_be_a64_peephole_core_sv_ex(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val, raw_mv_p: Val) -> Val {
+pub fn xa_be_a64_peephole_core_sv_bp(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val, raw_mv_p: Val, bp_lbls: Val) -> Val {
     if ir_list.is_none() {
         ir_list
     } else {
         let ir0 = (if al_truthy(&(has_jtbl_p)) { ir_list } else { xa_be_a64_peep_rotate_loops(ir_list, None) });
-        let ir1 = xa_be_a64_peep_thread_jmps(ir0);
+        let ir1 = xa_be_a64_peep_thread_jmps_bp(ir0, bp_lbls);
         let info = xa_be_a64_peep_label_info_ex(
             ir1,
             HashMap::new(),
@@ -2937,6 +3101,13 @@ pub fn xa_be_a64_peephole_core_sv_ex(ir_list: Val, safe_slot_min: Val, has_jtbl_
         let ir3 = xa_be_a64_peep_dce_retarget_ex(ir2d, flag_m2, call_use_m, raw_mv_p);
         xa_be_a64_peep_mvclr_opt(ir3, sv_m)
     }
+}
+
+/// Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+/// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
+/// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+pub fn xa_be_a64_peephole_core_sv_ex(ir_list: Val, safe_slot_min: Val, has_jtbl_p: Val, call_use_m: Val, sv_m: Val, raw_mv_p: Val) -> Val {
+    xa_be_a64_peephole_core_sv_bp(ir_list, safe_slot_min, has_jtbl_p, call_use_m, sv_m, raw_mv_p, None)
 }
 
 /// Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).

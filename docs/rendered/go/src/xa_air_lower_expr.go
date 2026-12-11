@@ -4922,7 +4922,14 @@ func xaAirLLowerFfiCb(expr any, inTail any, wantMv any, kstk any, st any) any {
 			)
 		} else {
 			st0 := xaAirLEmitFfiSbGate(xaAirLStAddCap(st, 512))
-			ra := xaAirLEmit1("cba", "i64", "l.sym.addr", []any{[]any{alSym("imm-sym"), lbl}}, st0)
+			ra := xaAirLEmit1Attrs(
+				"cba",
+				"i64",
+				"l.sym.addr",
+				[]any{[]any{alSym("imm-sym"), lbl}},
+				[]any{[]any{"cap", "ffi"}},
+				st0,
+			)
 			rv := xaAirLEmit1(
 				"cbv",
 				"val",
@@ -5190,8 +5197,8 @@ func xaAirLowerModFormsExt(modName any, forms0 any, topFnName any, pureCloVerifi
 			} else {
 				fns0 := alHead(alTail(lr))
 				data := alTail(alTail(lr))
-				fns := xaAirLFixEffectsOpts(fns0, hasExt)
-				mattrs := func() any { if alTruthy(hasExt) { return []any{"target-independent", "privileged"} }; return []any{"target-independent"} }()
+				fns := xaAirLFixEffectsOpts(fns0, nil)
+				mattrs := []any{"target-independent"}
 				return xaAirOk(xaAirMkMod(mn, data, fns, mattrs))
 			}
 		}

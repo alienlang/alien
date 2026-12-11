@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 178 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -2794,7 +2794,8 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
     const valtbl = xaAirFnValtbl(fn);
     const nrets = xaListLen(xaAirFnRets(fn));
     const pureP = al_equal(xaAirFnCaps(fn), 0n);
-    const maxInsts = (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 720n) : ((nrets > 1n) ? 160n : 180n));
+    const compactP = xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact");
+    const maxInsts = (al_truthy(compactP) ? 10n : (al_truthy(pureP) ? ((nrets > 1n) ? 64n : 720n) : ((nrets > 1n) ? 160n : 180n)));
     if ((nb === 1n)) {
       const blk0 = al_vec_ref(blocks, 0n);
       const insts = xaAirBlkInsts(blk0);
@@ -2803,7 +2804,7 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
       return (
         (!(al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(blk0), "handler"))))
           ? (
-            (al_len(insts) <= (al_truthy(pureP) ? 20n : 40n))
+            (al_len(insts) <= (al_truthy(compactP) ? 10n : (al_truthy(pureP) ? 20n : 40n)))
               ? (
                 al_truthy(xaAirOptHInlineTermOkP(term, nrets, dk1, null, xaAirFnName(fn)))
                   ? (
@@ -2824,9 +2825,13 @@ export function xaAirOptHInlineCalleeOkP(fn: unknown, dataKinds: unknown): unkno
     } else if (((nb >= 2n) &&
       (nrets <= 4n) &&
       al_truthy((
-        al_truthy(pureP)
-          ? al_bool((nb <= ((nrets > 1n) ? 12n : 360n)))
-          : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))
+        al_truthy(compactP)
+          ? al_bool((nb <= 3n))
+          : (
+            al_truthy(pureP)
+              ? al_bool((nb <= ((nrets > 1n) ? 12n : 360n)))
+              : al_bool((nb <= ((nrets > 1n) ? 28n : 36n)))
+          )
       )))) {
       const blk0 = al_vec_ref(blocks, 0n);
       const blkidx = xaAirFnBlkidx(fn);
@@ -4367,28 +4372,46 @@ export function xaAirOptHInlineM4bFns(funcs: unknown, dataKinds: unknown): unkno
  * Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
  * sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
  * inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
+ * True when any function in `fns` carries the `wasm-compact` attribute.
  */
+// local
+function xaAirOptHAnyCompactP(fns: unknown): unknown {
+  if ((fns === null)) {
+    return null;
+  } else if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(fns)), "wasm-compact"))) {
+    return true;
+  } else {
+    return xaAirOptHAnyCompactP(tail(fns));
+  }
+}
+
+/** Public AIR-H module inline entry (`--wasm-compact` skips code-bloating IPA/inline passes). */
 export function xaAirOptHInlineMod(hmod: unknown): unknown {
   if ((!(pairp(hmod) && al_eq(head(hmod), sym("air-mod"))))) {
     return hmod;
   } else {
     const funcs = xaAirModFuncs(hmod);
+    const compactP = xaAirOptHAnyCompactP(funcs);
     const dataKinds = mapPut(xaAirOptHInlineBuildDataKinds(xaAirModData(hmod), new Map()), sym("keep-frames"), true);
-    const nfuns = xaAirIpaPlistMod(
-      xaAirOptHMvStampFnsDk(
-        xaAirW13bPromoteMod(
-          xaAirIpaRetSroa(
-            xaAirOptHInlineLeafLoopsFns(
-              xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+    const nfuns = (
+      al_truthy(compactP)
+        ? xaAirOptHMvStampFnsDk(xaAirSroaCloFns(funcs, dataKinds), dataKinds)
+        : xaAirIpaPlistMod(
+          xaAirOptHMvStampFnsDk(
+            xaAirW13bPromoteMod(
+              xaAirIpaRetSroa(
+                xaAirOptHInlineLeafLoopsFns(
+                  xaAirOptHInlineLocalFns(xaAirIpaSpecHof(xaAirSroaCloFns(funcs, dataKinds), dataKinds), dataKinds),
+                  dataKinds
+                ),
+                dataKinds
+              ),
               dataKinds
             ),
             dataKinds
           ),
           dataKinds
-        ),
-        dataKinds
-      ),
-      dataKinds
+        )
     );
     if (al_eq(nfuns, funcs)) {
       return hmod;

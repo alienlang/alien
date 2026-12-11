@@ -1684,7 +1684,7 @@ func xaBeWasmMchkAffInst(ins any, aff any) any {
 		if (alEqual(op, "l.val.bits") ||
 			alEqual(op, "l.val.from.i64") ||
 			alEqual(op, "l.mov") ||
-			(alEqual(op, "l.fix.word") && (!(xaAirVGetAttr(xaAirInstAttrs(ins), "tag0") == nil)))) {
+			(alEqual(op, "l.fix.word") && alTruthy(xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0")))) {
 			if (pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
 				vn := alStr(xaAirVOpArg1(alHead(args)))
 				p := alGet(aff, vn)

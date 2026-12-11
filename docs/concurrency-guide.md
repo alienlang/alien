@@ -478,8 +478,8 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
   - **Arguments:** `fd`
   - **Result:** `t` if closed, otherwise `nil`.
 
-- [`acr-dns-resolve`](../lib/acr_net.aln#L1106) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
-- [`acr-dns-query-server`](../lib/acr_net.aln#L1027) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
+- [`acr-dns-resolve`](../lib/acr_net.aln#L1104) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
+- [`acr-dns-query-server`](../lib/acr_net.aln#L1025) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
 - TCP connect takes an address literal or `"localhost"` (not an arbitrary hostname); see [`t17_acr_net_udp_dns_v6.aln`](../tests/acr/t17_acr_net_udp_dns_v6.aln).
 
 ### HTTP/1.1 and Server-Sent Events (`lib/acr_http.aln`)

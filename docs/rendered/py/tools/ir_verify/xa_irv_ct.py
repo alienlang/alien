@@ -1774,7 +1774,8 @@ def xcb_pure_tail_p(c: XaiCfgMap, i: int, n: int) -> bool:
     elif (al_num_eq(op, 2) and (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(2, ins), 4))):
         return xcb_pure_tail_p(c, al_wrap((i + 1)), al_wrap((n + 1)))
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and
-        numberp(nth(1, ins)) and
+        (numberp(nth(1, ins)) or
+            (stringp(nth(1, ins)) and al_truthy(xav_str_starts_with_p(nth(1, ins), ".")))) and
         (nth(1, ins) in c.get("lmap"))):
         return xcb_pure_tail_p(c, c.get("lmap").get(nth(1, ins)), al_wrap((n + 1)))
     else:
@@ -1786,7 +1787,11 @@ def xcb_step_jcc(c: XaiCfgMap, st, ins, idx: int):
     fl = xcb_flags(st)
     dec = xcb_decide(nth(1, ins), al_at(fl, 1))
     tgt = nth(2, ins)
-    local = (numberp(tgt) and al_bool((tgt in c.get("lmap"))))
+    local = (
+        al_bool((tgt in c.get("lmap")))
+        if al_truthy((True if numberp(tgt) else (xav_str_starts_with_p(tgt, ".") if stringp(tgt) else None)))
+        else None
+    )
     sel = (
         (
             (
@@ -1891,7 +1896,8 @@ def xcb_step_jmp(c: XaiCfgMap, st, ins, idx: int):
         else:
             return (xct_viol(c, (xcb_where(c, idx) + ": ret with unbalanced or untracked stack (fail closed)")), st, 3, None)
     elif ((al_num_eq(op, 7) or al_num_eq(op, 8)) and
-        numberp(nth(1, ins)) and
+        (numberp(nth(1, ins)) or
+            (stringp(nth(1, ins)) and al_truthy(xav_str_starts_with_p(nth(1, ins), ".")))) and
         (nth(1, ins) in c.get("lmap"))):
         return (c, st, 2, c.get("lmap").get(nth(1, ins)))
     elif (al_num_eq(op, 7) and stringp(nth(1, ins))):

@@ -348,7 +348,13 @@ fun xaBeWasmOp(op: Any?, want: Any?, boxed: Any?, fx: Any?, mc: Any?, acc: Any?)
                     val srm = fx["slot-res"]
                     val sk = if (srm == null) null else srm[a1]
                     if (sk != null) {
-                        return Pair(xaBeWasmConv(126L, want, xaObjWasmMem(41L, 3L, 8L * sk, xaObjWasmLocalGet(fx["tsb"], acc))), mc)
+                        val rm = fx["rslot-m"]
+                        val rf = if (rm == null) null else rm[sk]
+                        return Pair(xaBeWasmConv(
+                            126L,
+                            want,
+                            if (rf != null) xaObjWasmCall(rf, acc) else xaObjWasmMem(41L, 3L, 8L * sk, xaObjWasmLocalGet(fx["tsb"], acc))
+                        ), mc)
                     } else {
                         return Pair(xaBeWasmConv(xaBeWasmLvt(a1, fx), want, xaObjWasmLocalGet(xaBeWasmLoc(a1, fx), acc)), mc)
                     }
@@ -442,12 +448,19 @@ fun xaBeWasmSet(name: Any?, from: Any?, fx: Any?, acc: Any?): Any? {
     val srm = fx["slot-res"]
     val sk = if (srm == null) null else srm[name]
     if (sk != null) {
-        val ta = fx["ta"]
-        val __th_1 = xaBeWasmConv(from, 126L, acc)
-        val __th_2 = xaObjWasmLocalSet(ta, __th_1)
-        val __th_3 = xaObjWasmLocalGet(fx["tsb"], __th_2)
-        val __th_4 = xaObjWasmLocalGet(ta, __th_3)
-        return xaObjWasmMem(55L, 3L, 8L * sk, __th_4)
+        val wm = fx["wslot-m"]
+        val wf = if (wm == null) null else wm[sk]
+        val a0 = xaBeWasmConv(from, 126L, acc)
+        if (wf != null) {
+            return xaObjWasmCall(wf, a0)
+        } else {
+            val ta = fx["ta"]
+            val __th_1 = a0
+            val __th_2 = xaObjWasmLocalSet(ta, __th_1)
+            val __th_3 = xaObjWasmLocalGet(fx["tsb"], __th_2)
+            val __th_4 = xaObjWasmLocalGet(ta, __th_3)
+            return xaObjWasmMem(55L, 3L, 8L * sk, __th_4)
+        }
     } else {
         return xaObjWasmLocalSet(xaBeWasmLoc(name, fx), xaBeWasmConv(from, xaBeWasmLvt(name, fx), acc))
     }
@@ -886,14 +899,20 @@ fun xaBeWasmSpill(names: Any?, fx: Any?, acc: Any?): Any? {
             return xaBeWasmSpill(names.second, fx, acc)
         } else {
             val k = fx["slots"][nm]
+            val wm = fx["wslot-m"]
+            val wf = if (wm == null) null else wm[k]
             return xaBeWasmSpill(
                 names.second,
                 fx,
                 run {
-                    val __th_1 = acc
-                    val __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
-                    val __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2)
-                    xaObjWasmMem(55L, 3L, 8L * k, __th_3)
+                    if (wf != null) {
+                        xaObjWasmCall(wf, xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), acc))
+                    } else {
+                        val __th_1 = acc
+                        val __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
+                        val __th_3 = xaObjWasmLocalGet(xaBeWasmLoc(nm, fx), __th_2)
+                        xaObjWasmMem(55L, 3L, 8L * k, __th_3)
+                    }
                 }
             )
         }
@@ -911,14 +930,20 @@ fun xaBeWasmReload(names: Any?, fx: Any?, acc: Any?): Any? {
             return xaBeWasmReload(names.second, fx, acc)
         } else {
             val k = fx["slots"][nm]
+            val rm = fx["rslot-m"]
+            val rf = if (rm == null) null else rm[k]
             return xaBeWasmReload(
                 names.second,
                 fx,
                 run {
-                    val __th_1 = acc
-                    val __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
-                    val __th_3 = xaObjWasmMem(41L, 3L, 8L * k, __th_2)
-                    xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3)
+                    if (rf != null) {
+                        xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), xaObjWasmCall(rf, acc))
+                    } else {
+                        val __th_1 = acc
+                        val __th_2 = xaObjWasmLocalGet(fx["tsb"], __th_1)
+                        val __th_3 = xaObjWasmMem(41L, 3L, 8L * k, __th_2)
+                        xaObjWasmLocalSet(xaBeWasmLoc(nm, fx), __th_3)
+                    }
                 }
             )
         }

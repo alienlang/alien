@@ -1837,11 +1837,11 @@ func xacRunBuilt(_ opts: XacOpts, _ binPath: String, _ tmpBin: Bool, _ usedBacke
     }
 }
 
-/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux library ELF64.
+/// Check whether --acr builds an object: Apple Mach-O, Android ELF64, or an x86-64-linux / aarch64-linux ELF64 object.
 func xacAcrObjTargetP(_ opts: XacOpts) -> Bool {
     return (xacAppleTargetP(opts) != nil ||
         xacAndroidTargetP(opts) != nil ||
-        (xacEffectiveLibP(opts) != nil &&
+        ((xacEffectiveLibP(opts) != nil || xacObjModeP(opts) != nil) &&
             (xacTargetName(opts) == "x86-64-linux" || xacA64TargetP(opts) != nil)))
 }
 

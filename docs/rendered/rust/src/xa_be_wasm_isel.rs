@@ -303,8 +303,14 @@ pub fn xa_be_wasm_op(op: Val, want: Val, boxed: Val, fx: Val, mc: Val, acc: Val)
                 let srm = fx.get("slot-res");
                 let sk = (if srm.is_none() { None } else { srm.get(a1) });
                 if (!sk.is_none()) {
+                    let rm = fx.get("rslot-m");
+                    let rf = (if rm.is_none() { None } else { rm.get(sk) });
                     cons(
-                        xa_be_wasm_conv(126, want, xa_obj_wasm_mem(41, 3, al_wrap((8 * sk)), xa_obj_wasm_local_get(fx.get("tsb"), acc))),
+                        xa_be_wasm_conv(126, want, if (!rf.is_none()) {
+                            xa_obj_wasm_call(rf, acc)
+                        } else {
+                            xa_obj_wasm_mem(41, 3, al_wrap((8 * sk)), xa_obj_wasm_local_get(fx.get("tsb"), acc))
+                        }),
                         mc
                     )
                 } else {
@@ -385,12 +391,19 @@ pub fn xa_be_wasm_set(name: Val, from: Val, fx: Val, acc: Val) -> Val {
     let srm = fx.get("slot-res");
     let sk = (if srm.is_none() { None } else { srm.get(name) });
     if (!sk.is_none()) {
-        let ta = fx.get("ta");
-        let __th_1 = xa_be_wasm_conv(from, 126, acc);
-        let __th_2 = xa_obj_wasm_local_set(ta, __th_1);
-        let __th_3 = xa_obj_wasm_local_get(fx.get("tsb"), __th_2);
-        let __th_4 = xa_obj_wasm_local_get(ta, __th_3);
-        xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), __th_4)
+        let wm = fx.get("wslot-m");
+        let wf = (if wm.is_none() { None } else { wm.get(sk) });
+        let a0 = xa_be_wasm_conv(from, 126, acc);
+        if (!wf.is_none()) {
+            xa_obj_wasm_call(wf, a0)
+        } else {
+            let ta = fx.get("ta");
+            let __th_1 = a0;
+            let __th_2 = xa_obj_wasm_local_set(ta, __th_1);
+            let __th_3 = xa_obj_wasm_local_get(fx.get("tsb"), __th_2);
+            let __th_4 = xa_obj_wasm_local_get(ta, __th_3);
+            xa_obj_wasm_mem(55, 3, al_wrap((8 * sk)), __th_4)
+        }
     } else {
         xa_obj_wasm_local_set(
             xa_be_wasm_loc(name, fx),
@@ -756,11 +769,17 @@ pub fn xa_be_wasm_spill(names: Val, fx: Val, acc: Val) -> Val {
             xa_be_wasm_spill(tail(names), fx, acc)
         } else {
             let k = fx.get("slots").get(nm);
-            xa_be_wasm_spill(tail(names), fx, {
-                let __th_1 = acc;
-                let __th_2 = xa_obj_wasm_local_get(fx.get("tsb"), __th_1);
-                let __th_3 = xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), __th_2);
-                xa_obj_wasm_mem(55, 3, al_wrap((8 * k)), __th_3)
+            let wm = fx.get("wslot-m");
+            let wf = (if wm.is_none() { None } else { wm.get(k) });
+            xa_be_wasm_spill(tail(names), fx, if (!wf.is_none()) {
+                xa_obj_wasm_call(wf, xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), acc))
+            } else {
+                {
+                    let __th_1 = acc;
+                    let __th_2 = xa_obj_wasm_local_get(fx.get("tsb"), __th_1);
+                    let __th_3 = xa_obj_wasm_local_get(xa_be_wasm_loc(nm, fx), __th_2);
+                    xa_obj_wasm_mem(55, 3, al_wrap((8 * k)), __th_3)
+                }
             })
         }
     }
@@ -777,11 +796,17 @@ pub fn xa_be_wasm_reload(names: Val, fx: Val, acc: Val) -> Val {
             xa_be_wasm_reload(tail(names), fx, acc)
         } else {
             let k = fx.get("slots").get(nm);
-            xa_be_wasm_reload(tail(names), fx, {
-                let __th_1 = acc;
-                let __th_2 = xa_obj_wasm_local_get(fx.get("tsb"), __th_1);
-                let __th_3 = xa_obj_wasm_mem(41, 3, al_wrap((8 * k)), __th_2);
-                xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), __th_3)
+            let rm = fx.get("rslot-m");
+            let rf = (if rm.is_none() { None } else { rm.get(k) });
+            xa_be_wasm_reload(tail(names), fx, if (!rf.is_none()) {
+                xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), xa_obj_wasm_call(rf, acc))
+            } else {
+                {
+                    let __th_1 = acc;
+                    let __th_2 = xa_obj_wasm_local_get(fx.get("tsb"), __th_1);
+                    let __th_3 = xa_obj_wasm_mem(41, 3, al_wrap((8 * k)), __th_2);
+                    xa_obj_wasm_local_set(xa_be_wasm_loc(nm, fx), __th_3)
+                }
             })
         }
     }

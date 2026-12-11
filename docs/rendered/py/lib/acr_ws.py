@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 23 structs | 75 effectful]
+# [Alien pure view (python) | 105 fns, 23 structs | 80 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -497,6 +497,17 @@ def acr_ws__read_one_frame(fd: int, buf: str, is_client: bool, max_frame_bytes: 
                 case AcrWs__WsExactErr():
                     return AcrWs__WsFrameEof()
 
+# Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+# registration-free local actor liveness check (no monitor allocation per send/recv).
+# local
+# !caps: !actors
+def acr_ws____acr_rt_pid_alive[M](p: Pid[M]) -> bool:
+    _s = self()
+    if al_eq(p, _s):
+        return True
+    else:
+        return pidp(p)
+
 # Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
 # local
 # !caps: !actors
@@ -510,21 +521,57 @@ def acr_ws__ws_flush_write_acks() -> bool:
             case AcrWs__WsWriteAck(_, _, _):
                 return acr_ws__ws_flush_write_acks()
 
-# Synchronously request writer actor to transmit one frame, returning t on success.
+# Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+# crashed writer returns nil promptly instead of stalling for 30 s.
+# local
+# !caps: !actors
+def acr_ws__ws_await_write_ack(writer: Pid[AcrWs__WsWriterCmd], slice_ms: int, rem_ms: int) -> bool:
+    if (rem_ms <= 0):
+        return None
+    else:
+        w = (rem_ms if (rem_ms < slice_ms) else slice_ms)
+        st = (
+            lambda __xar_msg:
+                (
+                    sym("wait")
+                    if (__xar_msg is None)
+                    else (
+                        lambda __xar_m:
+                            (
+                                (lambda from_, ok: (sym("ok") if al_truthy(ok) else sym("fail")))(__xar_m.from_, __xar_m.ok)
+                                if (isinstance(__xar_m, AcrWs__WsWriteAck) and (lambda from_, ok: al_equal(from_, writer))(__xar_m.from_, __xar_m.ok))
+                                else None
+                            )
+                    )(__xar_msg[1])
+                )
+        )(recv_timeout(w))
+        if al_eq(st, sym("ok")):
+            return True
+        elif al_eq(st, sym("fail")):
+            return None
+        elif al_truthy(acr_ws____acr_rt_pid_alive(writer)):
+            return acr_ws__ws_await_write_ack(writer, (al_wrap((slice_ms * 2)) if (slice_ms < 500) else 500), al_wrap((rem_ms - w)))
+        else:
+            __xar_msg = recv_timeout(0)  # recv-match
+            if __xar_msg is None:
+                return None
+            else:
+                __xar_m = __xar_msg[1]
+                match __xar_m:
+                    case AcrWs__WsWriteAck(from_, ok, _) if al_equal(from_, writer):
+                        return ok
+
+# Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead).
 # local
 # !caps: !actors
 def acr_ws__writer_send_frame(writer: Pid[AcrWs__WsWriterCmd], opcode: int, fin: bool, payload: str) -> bool:
     acr_ws__ws_flush_write_acks()
-    me = self()
-    send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload))
-    __xar_msg = recv_timeout(30000)  # recv-match
-    if __xar_msg is None:
+    if (not al_truthy(acr_ws____acr_rt_pid_alive(writer))):
         return None
     else:
-        __xar_m = __xar_msg[1]
-        match __xar_m:
-            case AcrWs__WsWriteAck(from_, ok, _) if al_equal(from_, writer):
-                return ok
+        me = self()
+        send(writer, AcrWs__WsWriteFrame(me, opcode, fin, payload))
+        return acr_ws__ws_await_write_ack(writer, 50, 30000)
 
 # Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
 # local
@@ -921,10 +968,10 @@ def acr_ws__ws_upgrade_dispatch(path, hdrs, bad_req, bad_ver, bad_hdrs, ok):
 def acr_ws__ws_101_wire(accept):
     return [sym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n"]
 
-# The client Upgrade request for host:port at req-path with key ws-key.
+# The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals).
 # macro
 def acr_ws__ws_client_req_wire(req_path, host, port, ws_key):
-    return [sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", host, ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]
+    return [sym("let"), [[sym("host-hdr#"), [sym("if"), [sym("and"), [sym("fx>"), [sym("len"), host], 0], [sym("fx>="), [sym("bytes-find-byte"), host, 0, 58], 0], [sym("not"), [sym("fx="), [sym("byte"), host, 0], 91]]], [sym("cat"), "[", host, "]"], host]]], [sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", sym("host-hdr#"), ":", [sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]]
 
 # t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
 # (RFC 9112 Section 6.1/6.3), upgrades to websocket, offers neither a subprotocol nor an extension
@@ -1084,30 +1131,96 @@ def acr_ws__ws_abandon_reader(reader: Pid[AcrWs__WsReaderCmd]) -> bool:
                 True
     return acr_ws__ws_flush_read_answers()
 
-# Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-# Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
-# timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
+# Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs.
+# local
 # !caps: !actors
-def acr_ws__acr_ws_recv_timeout(conn: AcrWs__WsConn, timeout_ms: int) -> AcrWs__WsMessage | None:
-    me = self()
-    reader = acr_ws__wsconn_reader(conn)
-    acr_ws__ws_flush_read_answers()
-    send(reader, AcrWs__WsReadMsg(me, timeout_ms))
-    if ((timeout_ms < 0) or (timeout_ms > 1000000000000)):
-        __xar_msg = recv()  # recv-match
-        match __xar_msg:
-            case AcrWs__WsReadAns(from_, msg) if al_equal(from_, reader):
-                return msg
+def acr_ws__ws_await_read_inf(reader: Pid[AcrWs__WsReaderCmd], slice_ms: int) -> AcrWs__WsMessage | None:
+    got = (
+        lambda __xar_msg:
+            (
+                cons(None, None)
+                if (__xar_msg is None)
+                else (
+                    lambda __xar_m:
+                        (
+                            (lambda from_, msg: cons(True, msg))(__xar_m.from_, __xar_m.msg)
+                            if (isinstance(__xar_m, AcrWs__WsReadAns) and (lambda from_, msg: al_equal(from_, reader))(__xar_m.from_, __xar_m.msg))
+                            else None
+                        )
+                )(__xar_msg[1])
+            )
+    )(recv_timeout(slice_ms))
+    if al_truthy(head(got)):
+        return tail(got)
+    elif al_truthy(acr_ws____acr_rt_pid_alive(reader)):
+        return acr_ws__ws_await_read_inf(reader, (al_wrap((slice_ms * 2)) if (slice_ms < 500) else 1000))
     else:
-        __xar_msg = recv_timeout(al_wrap((timeout_ms + 5000)))  # recv-match
+        __xar_msg = recv_timeout(0)  # recv-match
         if __xar_msg is None:
-            acr_ws__ws_abandon_reader(reader)
             return None
         else:
             __xar_m = __xar_msg[1]
             match __xar_m:
                 case AcrWs__WsReadAns(from_, msg) if al_equal(from_, reader):
                     return msg
+
+# Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss.
+# local
+# !caps: !actors
+def acr_ws__ws_await_read_bounded(reader: Pid[AcrWs__WsReaderCmd], slice_ms: int, rem_ms: int) -> AcrWs__WsMessage | None:
+    if (rem_ms <= 0):
+        acr_ws__ws_abandon_reader(reader)
+        return None
+    else:
+        w = (rem_ms if (rem_ms < slice_ms) else slice_ms)
+        got = (
+            lambda __xar_msg:
+                (
+                    cons(None, None)
+                    if (__xar_msg is None)
+                    else (
+                        lambda __xar_m:
+                            (
+                                (lambda from_, msg: cons(True, msg))(__xar_m.from_, __xar_m.msg)
+                                if (isinstance(__xar_m, AcrWs__WsReadAns) and (lambda from_, msg: al_equal(from_, reader))(__xar_m.from_, __xar_m.msg))
+                                else None
+                            )
+                    )(__xar_msg[1])
+                )
+        )(recv_timeout(w))
+        if al_truthy(head(got)):
+            return tail(got)
+        elif (al_wrap((rem_ms - w)) <= 0):
+            acr_ws__ws_abandon_reader(reader)
+            return None
+        elif al_truthy(acr_ws____acr_rt_pid_alive(reader)):
+            return acr_ws__ws_await_read_bounded(reader, (al_wrap((slice_ms * 2)) if (slice_ms < 500) else 1000), al_wrap((rem_ms - w)))
+        else:
+            __xar_msg = recv_timeout(0)  # recv-match
+            if __xar_msg is None:
+                return None
+            else:
+                __xar_m = __xar_msg[1]
+                match __xar_m:
+                    case AcrWs__WsReadAns(from_, msg) if al_equal(from_, reader):
+                        return msg
+
+# Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+# Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+# other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
+# !caps: !actors
+def acr_ws__acr_ws_recv_timeout(conn: AcrWs__WsConn, timeout_ms: int) -> AcrWs__WsMessage | None:
+    me = self()
+    reader = acr_ws__wsconn_reader(conn)
+    acr_ws__ws_flush_read_answers()
+    if (not al_truthy(acr_ws____acr_rt_pid_alive(reader))):
+        return None
+    else:
+        send(reader, AcrWs__WsReadMsg(me, timeout_ms))
+        if ((timeout_ms < 0) or (timeout_ms > 1000000000000)):
+            return acr_ws__ws_await_read_inf(reader, 50)
+        else:
+            return acr_ws__ws_await_read_bounded(reader, 50, al_wrap((timeout_ms + 5000)))
 
 # Receive the next WebSocket message using the connection's configured read timeout.
 # !caps: !actors
@@ -1828,16 +1941,20 @@ def acr_ws__wss_rd_close_frame(writer: Pid[AcrWs__WsWriterCmd], payload: str) ->
             acr_ws__wss_post_close(writer, code, reason, None)
             return acr_ws__make_wssrdout(done, acr_ws__make_wsmessage(sym("close"), reason, code))
 
-# Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-# chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
-# returned with a nil message.
+# True when a non-negative WSS deadline has elapsed.
+# local
+# !caps: !io
+def acr_ws__wss_deadline_expired_p(deadline_ns: int) -> bool:
+    return (al_bool((deadline_ns >= 0)) and al_bool(al_num_eq(acr_ws__wss_ms_left(deadline_ns), 0)))
+
+# Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+# pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+# writer acknowledgement; on timeout the state is returned with a nil message.
 # local
 # !caps: (!io !actors)
 def acr_ws__wss_rd_wait(st: AcrWs__WssRd, is_client: bool, max_frame_bytes: int, writer: Pid[AcrWs__WsWriterCmd], pump: Pid[AcrWs__WssPumpCmd] | None, deadline_ns: int) -> AcrWs__WssRdOut:
     ms = (-1 if (deadline_ns < 0) else acr_ws__wss_ms_left(deadline_ns))
-    if al_num_eq(ms, 0):
-        return acr_ws__make_wssrdout(st, None)
-    elif (ms < 0):
+    if (ms < 0):
         __xar_msg = recv()  # recv-match
         match __xar_msg:
             case AcrWs__WsReaderPumpData(chunk):
@@ -1881,11 +1998,18 @@ def acr_ws__wss_rd_frame(st: AcrWs__WssRd, fin: bool, opcode: int, payload: str,
     off1 = al_wrap((acr_ws__wssrd_off(st) + used))
     plen = al_len(payload)
     if al_num_eq(opcode, 9):
-        return acr_ws__wss_rd_next(acr_ws__wss_rd_queue_pong(acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount), writer, payload), is_client, max_frame_bytes, writer, pump, deadline_ns)
+        st1 = acr_ws__wss_rd_queue_pong(acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount), writer, payload)
+        if al_truthy(acr_ws__wss_deadline_expired_p(deadline_ns)):
+            return acr_ws__make_wssrdout(st1, None)
+        else:
+            return acr_ws__wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
     elif al_num_eq(opcode, 10):
         st1 = acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount)
         if (frag_op > 0):
-            return acr_ws__wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
+            if al_truthy(acr_ws__wss_deadline_expired_p(deadline_ns)):
+                return acr_ws__make_wssrdout(st1, None)
+            else:
+                return acr_ws__wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
         else:
             return acr_ws__make_wssrdout(st1, acr_ws__make_wsmessage(sym("pong"), payload, 0))
     elif al_num_eq(opcode, 8):
@@ -1907,7 +2031,11 @@ def acr_ws__wss_rd_frame(st: AcrWs__WssRd, fin: bool, opcode: int, payload: str,
                     acr_ws__make_wsmessage((sym("text") if al_num_eq(frag_op, 1) else sym("binary")), full, 0)
                 )
         else:
-            return acr_ws__wss_rd_next(acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, al_wrap((frag_len + plen)), (parts if al_num_eq(plen, 0) else cons(payload, parts)), al_wrap((fcount + 1))), is_client, max_frame_bytes, writer, pump, deadline_ns)
+            st1 = acr_ws__wss_rd_with(st, buf, off1, 2, frag_op, al_wrap((frag_len + plen)), (parts if al_num_eq(plen, 0) else cons(payload, parts)), al_wrap((fcount + 1)))
+            if al_truthy(acr_ws__wss_deadline_expired_p(deadline_ns)):
+                return acr_ws__make_wssrdout(st1, None)
+            else:
+                return acr_ws__wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
     elif (frag_op > 0):
         return acr_ws__wss_rd_fail(writer, 1002, "data frame interleaved in fragmented message")
     elif al_truthy(fin):
@@ -1919,7 +2047,11 @@ def acr_ws__wss_rd_frame(st: AcrWs__WssRd, fin: bool, opcode: int, payload: str,
                 acr_ws__make_wsmessage((sym("text") if al_num_eq(opcode, 1) else sym("binary")), payload, 0)
             )
     else:
-        return acr_ws__wss_rd_next(acr_ws__wss_rd_with(st, buf, off1, 2, opcode, plen, (None if al_num_eq(plen, 0) else [payload]), 1), is_client, max_frame_bytes, writer, pump, deadline_ns)
+        st1 = acr_ws__wss_rd_with(st, buf, off1, 2, opcode, plen, (None if al_num_eq(plen, 0) else [payload]), 1)
+        if al_truthy(acr_ws__wss_deadline_expired_p(deadline_ns)):
+            return acr_ws__make_wssrdout(st1, None)
+        else:
+            return acr_ws__wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
 
 # Produce the next complete message from buffered plaintext, pulling pump chunks until the deadline.
 # Pending chunks are joined only once enough bytes for the next parse step have arrived.

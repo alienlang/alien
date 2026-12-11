@@ -582,14 +582,14 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   }
 }
 
-/// Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+/// Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 [[nodiscard]] AlVal xa_mac_build_map_put(auto kvs, auto acc) {
   if (al_is_null(kvs) || al_is_null(al_tail(kvs))) {
     return acc;
   } else {
     return xa_mac_build_map_put(
       al_tail(al_tail(kvs)),
-      al_list(al_sym("map-put"), acc, al_head(kvs), al_head(al_tail(kvs)))
+      al_list(al_sym("__xa_b_map-put"), acc, al_head(kvs), al_head(al_tail(kvs)))
     );
   }
 }

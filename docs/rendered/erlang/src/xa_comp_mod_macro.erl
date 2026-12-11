@@ -262,6 +262,7 @@ xa_umac_reserved_p(Hn) ->
         (Hn =:= "t") orelse
         (Hn =:= "quote") orelse
         (Hn =:= "quasiquote") orelse
+        (Hn =:= "dyn") orelse
         (Hn =:= "pack-dyn") orelse
         (Hn =:= "unquote") orelse
         (Hn =:= "unquote-splicing") orelse

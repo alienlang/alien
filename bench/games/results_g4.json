@@ -1,24 +1,24 @@
 {
   "schema": "alien_games_g4_v1",
-  "timestamp_utc": "2026-12-11T15:15:33.619Z",
+  "timestamp_utc": "2026-12-11T19:53:39.471Z",
   "runtime": "Node v24.19.0",
   "g4a_saucer_breaker_o1": {
     "opt": "-O1",
     "runs": 5,
-    "median_ms": 616.5,
-    "min_ms": 575.18,
-    "max_ms": 635.73,
-    "raw_bytes": 142958,
-    "gzip9_bytes": 53429
+    "median_ms": 505.58,
+    "min_ms": 489.24,
+    "max_ms": 679.4,
+    "raw_bytes": 114927,
+    "gzip9_bytes": 44354
   },
   "g4a_saucer_breaker_o2": {
     "opt": "-O2",
     "runs": 5,
-    "median_ms": 880.78,
-    "min_ms": 849.6,
-    "max_ms": 1025.56,
-    "raw_bytes": 174465,
-    "gzip9_bytes": 64107
+    "median_ms": 664.37,
+    "min_ms": 623.29,
+    "max_ms": 3329.03,
+    "raw_bytes": 140507,
+    "gzip9_bytes": 52984
   },
   "g4b_agmp_live_mutation": {
     "obs_window_ms": 250,
@@ -29,12 +29,12 @@
     "applied_fraction_16_67ms_cutoff_cohort": 1,
     "applied_fraction_25ms_all_submitted": 1,
     "applied_fraction_250ms_all_submitted": 1,
-    "p50_ms": 1.718,
-    "p95_ms": 2.522,
-    "p99_ms": 2.727,
-    "max_applied_ms": 2.809,
-    "livec_compile_p50_ms": 0.219,
-    "livec_wasm_bytes": 100218,
-    "livec_wasm_gzip9_bytes": 36225
+    "p50_ms": 1.762,
+    "p95_ms": 2.421,
+    "p99_ms": 3.156,
+    "max_applied_ms": 6.076,
+    "livec_compile_p50_ms": 0.249,
+    "livec_wasm_bytes": 85153,
+    "livec_wasm_gzip9_bytes": 30722
   }
 }

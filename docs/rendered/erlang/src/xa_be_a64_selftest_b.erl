@@ -1190,9 +1190,41 @@ xa_be_a64_r12_selftest() ->
             [ret]
         ]
     ),
+    ThrBpIr = xa_be_a64_peep_thread_jmps_bp(
+        [
+            [tbnz, 23, 63, 10],
+            [tbnz, 23, 63, 30],
+            [tbnz, 23, 63, 40],
+            [ret],
+            [lbl, 10],
+            [tbnz, 23, 63, 20],
+            [ret],
+            [lbl, 30],
+            [tbnz, 23, 63, 20],
+            [ret],
+            [lbl, 40],
+            [tbnz, 23, 63, 10],
+            [ret],
+            [lbl, 20],
+            [ret]
+        ],
+        al_put(#{}, 10, true)
+    ),
     ThrOk = case al_truthy(xa_be_a64_ir_has_exact_op_p(ThrIr, [cbnz, 0, 11])) of
         true ->
-            xa_be_a64_ir_has_exact_op_p(ThrIr, [cbz, 0, 20]);
+            case al_truthy(xa_be_a64_ir_has_exact_op_p(ThrIr, [cbz, 0, 20])) of
+                true ->
+                    case al_truthy(xa_be_a64_ir_has_exact_op_p(ThrBpIr, [tbnz, 23, 63, 10])) of
+                        true ->
+                            case al_truthy(xa_be_a64_ir_has_exact_op_p(ThrBpIr, [tbnz, 23, 63, 20])) of
+                                true ->
+                                    xa_be_a64_ir_has_exact_op_p(ThrBpIr, [tbnz, 23, 63, 40]);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
     end,
     SmOut = xa_be_a64_peephole(

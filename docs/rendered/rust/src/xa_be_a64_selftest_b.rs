@@ -1341,8 +1341,40 @@ pub fn xa_be_a64_r12_selftest() -> Val {
             vec![sym("ret")]
         ]
     );
+    let thr_bp_ir = xa_be_a64_peep_thread_jmps_bp(
+        vec![
+            vec![sym("tbnz"), 23, 63, 10],
+            vec![sym("tbnz"), 23, 63, 30],
+            vec![sym("tbnz"), 23, 63, 40],
+            vec![sym("ret")],
+            vec![sym("lbl"), 10],
+            vec![sym("tbnz"), 23, 63, 20],
+            vec![sym("ret")],
+            vec![sym("lbl"), 30],
+            vec![sym("tbnz"), 23, 63, 20],
+            vec![sym("ret")],
+            vec![sym("lbl"), 40],
+            vec![sym("tbnz"), 23, 63, 10],
+            vec![sym("ret")],
+            vec![sym("lbl"), 20],
+            vec![sym("ret")]
+        ],
+        map_put(HashMap::new(), 10, true)
+    );
     let thr_ok = if al_truthy(&(xa_be_a64_ir_has_exact_op_p(thr_ir, vec![sym("cbnz"), 0, 11]))) {
-        xa_be_a64_ir_has_exact_op_p(thr_ir, vec![sym("cbz"), 0, 20])
+        if al_truthy(&(xa_be_a64_ir_has_exact_op_p(thr_ir, vec![sym("cbz"), 0, 20]))) {
+            if al_truthy(&(xa_be_a64_ir_has_exact_op_p(thr_bp_ir, vec![sym("tbnz"), 23, 63, 10]))) {
+                if al_truthy(&(xa_be_a64_ir_has_exact_op_p(thr_bp_ir, vec![sym("tbnz"), 23, 63, 20]))) {
+                    xa_be_a64_ir_has_exact_op_p(thr_bp_ir, vec![sym("tbnz"), 23, 63, 40])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
         None
     };

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 46 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2447,21 +2447,131 @@ def xa_be_a64_csp_own_peep_selftest():
     cm = [cons(10, 3), cons(12, 3)]
     fpd8 = xa_be_a64_peep_gbit(8)
     return (
-        al_equal(nth(1, csel_oout), o8) and
         (
-            al_equal(nth(1, csneg_oout), o8) and
             (
-                al_equal(nth(1, br_oout), o12c) and
                 (
-                    al_bool((nth(2, sw_oout) is None)) and
                     (
-                        al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 17, 0], cm, 0), [sym("str-x"), 10, 17, 0]) and
                         (
-                            al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 8, 0], cm, fpd8), [sym("str-x"), 10, 8, 0]) and
                             (
-                                al_equal(xa_be_a64_peep_copy_prop_fpd([sym("stp-off"), 10, 12, 8, -2], cm, fpd8), [sym("stp-off"), 10, 12, 8, -2]) and
-                                al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 5, 0], cm, fpd8), [sym("str-x"), 3, 5, 0])
+                                (
+                                    xa_be_a64_td_x1617_selftest()
+                                    if al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 5, 0], cm, fpd8), [sym("str-x"), 3, 5, 0])
+                                    else None
+                                )
+                                if al_equal(xa_be_a64_peep_copy_prop_fpd([sym("stp-off"), 10, 12, 8, -2], cm, fpd8), [sym("stp-off"), 10, 12, 8, -2])
+                                else None
                             )
+                            if al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 8, 0], cm, fpd8), [sym("str-x"), 10, 8, 0])
+                            else None
+                        )
+                        if al_equal(xa_be_a64_peep_copy_prop_fpd([sym("str-x"), 10, 17, 0], cm, 0), [sym("str-x"), 10, 17, 0])
+                        else None
+                    )
+                    if (nth(2, sw_oout) is None)
+                    else None
+                )
+                if al_equal(nth(1, br_oout), o12c)
+                else None
+            )
+            if al_equal(nth(1, csneg_oout), o8)
+            else None
+        )
+        if al_equal(nth(1, csel_oout), o8)
+        else None
+    )
+
+# Verify `xa-be-a64-peep-fold-tail-diamond` rejects upward-exposed `x16`/`x17`/`movk` reads in `seq-s` while allowing
+# internal `x16` definitions and non-scratch `seq-s`, plus `xa-be-a64-own-step` dst-retarget same-tail ownership.
+def xa_be_a64_td_x1617_selftest():
+    ref = map_put({}, 10, 1)
+    bm = {}
+    br = [sym("bcond"), "gt", 10]
+    td_x16 = [
+        [sym("mov-rr"), 0, 16],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        [sym("ldur-x"), 16, 29, -64],
+        [sym("mov-rr"), 0, 16],
+        [sym("lbl"), 11]
+    ]
+    td_x17 = [
+        [sym("mov-rr"), 0, 17],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        [sym("ldur-x"), 17, 29, -64],
+        [sym("mov-rr"), 0, 17],
+        [sym("lbl"), 11]
+    ]
+    td_movk = [
+        [sym("movk"), 16, 1, 1],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        [sym("ldur-x"), 16, 29, -64],
+        [sym("movk"), 16, 1, 1],
+        [sym("lbl"), 11]
+    ]
+    td_def16 = [
+        [sym("movz"), 16, 42, 0],
+        [sym("mov-rr"), 0, 16],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        [sym("neg-r"), 2, 2],
+        [sym("movz"), 16, 42, 0],
+        [sym("mov-rr"), 0, 16],
+        [sym("lbl"), 11]
+    ]
+    td_def16k = [
+        [sym("movz"), 16, 42, 0],
+        [sym("movk"), 16, 1, 1],
+        [sym("mov-rr"), 0, 16],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        [sym("neg-r"), 2, 2],
+        [sym("movz"), 16, 42, 0],
+        [sym("movk"), 16, 1, 1],
+        [sym("mov-rr"), 0, 16],
+        [sym("lbl"), 11]
+    ]
+    td_ok = [
+        [sym("mov-rr"), 0, 1],
+        [sym("b"), 11],
+        [sym("lbl"), 10],
+        [sym("neg-r"), 1, 1],
+        [sym("mov-rr"), 0, 1],
+        [sym("lbl"), 11]
+    ]
+    i_st = [sym("stur-x"), 1, 0, 24]
+    i_b = [sym("b"), 3]
+    o4 = [6, 4, None]
+    o5 = [6, 5, None]
+    o6 = [6, 6, None]
+    o8 = [6, 8, None]
+    o10 = [6, 10, None]
+    own_in = [
+        i_st,
+        [sym("add-i"), 1, 0, 5],
+        [sym("ldur-x"), 19, 1, 19],
+        [sym("mov-rr"), 2, 20],
+        [sym("add-i"), 2, 2, 8],
+        [sym("mov-rr"), 20, 2],
+        i_b
+    ]
+    own_oin = [o4, o5, o6, [6, 7, None], o8, o10, o10]
+    own_out = [i_st, [sym("ldr-x"), 19, 0, 24], [sym("add-i"), 20, 20, 8], i_b]
+    own_res = xa_be_a64_own_step(own_in, own_oin, own_out)
+    return (
+        al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_x16, 10, ref, bm) is None)) and
+        (
+            al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_x17, 10, ref, bm) is None)) and
+            (
+                al_bool((xa_be_a64_peep_fold_tail_diamond(br, td_movk, 10, ref, bm) is None)) and
+                (
+                    pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16, 10, ref, bm)) and
+                    (
+                        pairp(xa_be_a64_peep_fold_tail_diamond(br, td_def16k, 10, ref, bm)) and
+                        (
+                            pairp(xa_be_a64_peep_fold_tail_diamond(br, td_ok, 10, ref, bm)) and
+                            (al_equal(nth(1, own_res), o6) and al_equal(nth(2, own_res), o8))
                         )
                     )
                 )

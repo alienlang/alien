@@ -1317,7 +1317,8 @@ func xaAirFactValidP(_ f: Any?) -> Any? {
             f == "immutable" ||
             f == "unique" ||
             f == "young" ||
-            f == "noescape")
+            f == "noescape" ||
+            f == "nogc-imm")
     } else if (pairp(f) && xaAirProperListP(f)) {
         let hd = f.0
         let n = xaListLen(f)

@@ -291,6 +291,8 @@ func readHttpResponseCap(fd int64, buf string, method string, timeoutMs int64, r
 				} else {
 					return readHttpResponseCap(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)), maxBody)
 				}
+			} else if (((status == 101) || (status == 204)) && (alTruthy(hasTe) || alTruthy(hasCl))) {
+				return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 			} else if alTruthy(noBody) {
 				return struct{ Head *HttpClientResp; Tail bool }{Head: map[any]any{
 					alSym(":status"): status,
@@ -445,6 +447,8 @@ func tlsReadHttpResponseCap(conn tls.Tlsconnection, buf string, method string, t
 				} else {
 					return tlsReadHttpResponseCap(c1, rest0, method, timeoutMs, alWrap((rem1xx - 1)), maxBody)
 				}
+			} else if (((status == 101) || (status == 204)) && (alTruthy(hasTe) || alTruthy(hasCl))) {
+				return []any{alSym("err"), nil, "", c1}
 			} else if alTruthy(noBody) {
 				return []any{
 					alSym("ok"),
@@ -888,7 +892,9 @@ func respExBody(s Dlsrc, rest string, method string, dl int64, maxBody int64, ve
 		(status == 304) ||
 		(alEqual(method, "CONNECT") && (status >= 200) && (status < 300)))
 	br := func() any {
-		if alTruthy(noBody) {
+		if ((status == 204) && (alTruthy(hasTe) || alTruthy(hasCl))) {
+			return makeDlres(alSym("bad"), "framing header in 204 response", "", s)
+		} else if alTruthy(noBody) {
 			return makeDlres(alSym("ok"), "", rest, s)
 		} else if (alTruthy(hasTe) && alTruthy(hasCl)) {
 			return makeDlres(alSym("bad"), "transfer-encoding with content-length", "", s)

@@ -86,6 +86,8 @@ enum AcrHttpClient {
                     } else {
                         return readHttpResponseCap(fd, rest0, method, timeoutMs, rem1xx - 1, maxBody)
                     }
+                } else if ((status == 101 || status == 204) && (hasTe != nil || hasCl != nil)) {
+                    return (nil, nil)
                 } else if noBody != nil {
                     return ([":status": status, ":reason": reason, ":version": version, ":headers": headers, ":body": ""], nil)
                 } else if (hasTe != nil && hasCl != nil) {
@@ -491,7 +493,9 @@ enum AcrHttpClient {
             status == 304 ||
             (method == "CONNECT" && status >= 200 && status < 300))
         let br = ({
-            if noBody != nil {
+            if (status == 204 && (hasTe != nil || hasCl != nil)) {
+                return makeDlres("bad", "framing header in 204 response", "", s)
+            } else if noBody != nil {
                 return makeDlres("ok", "", rest, s)
             } else if (hasTe != nil && hasCl != nil) {
                 return makeDlres("bad", "transfer-encoding with content-length", "", s)

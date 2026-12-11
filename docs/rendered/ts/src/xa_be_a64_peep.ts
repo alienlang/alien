@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 232 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2971,18 +2971,75 @@ export function xaBeA64OwnUnused(i: unknown, lo: unknown, used: unknown, acc: un
 export function xaBeA64OwnSource(ins: unknown, iv: unknown, dv: unknown, nth: unknown): unknown {
   const ds = xaBeA64EvDstRegs(ins);
   const kw = ((ds === null) ? -1n : xaBeA64OwnLastWrites(head(ds), iv, dv, al_len(dv)));
+  const km0 = (pairp(tail(tail(ins))) ? xaBeA64OwnSameTail(ins, iv, dv, al_len(dv)) : -1n);
+  const km = ((km0 >= 0n) ? km0 : ((pairp(tail(tail(tail(ins)))) &&
+    al_truthy(member(
+      head(ins),
+      [
+        sym("add-i"),
+        sym("sub-i"),
+        sym("adds-i"),
+        sym("subs-i"),
+        sym("add-i12"),
+        sym("sub-i12"),
+        sym("ldur-x"),
+        sym("ldr-x"),
+        sym("ldur-w"),
+        sym("ldr-w"),
+        sym("ldur-d"),
+        sym("ldr-d"),
+        sym("ubfm"),
+        sym("sbfm"),
+        sym("and-bm"),
+        sym("orr-bm"),
+        sym("eor-bm"),
+        sym("tst-bm")
+      ]
+    ))) ? xaBeA64OwnSameImm(ins, iv, dv, al_len(dv)) : -1n));
   const k0 = xaBeA64OwnNthOp(head(ins), iv, dv, 0n, nth);
   const k = ((k0 >= 0n) ? k0 : xaBeA64OwnLastOp(head(ins), iv, dv, al_len(dv)));
   if ((al_truthy(member(head(ins), [sym("mov-rr"), sym("fmov-dd")])) && (kw >= 0n))) {
     return kw;
   } else if (((kw >= 0n) && al_eq(head(al_at(iv, kw)), head(ins)))) {
     return kw;
+  } else if ((km >= 0n)) {
+    return km;
   } else if ((k >= 0n)) {
     return k;
   } else if ((kw >= 0n)) {
     return kw;
   } else {
     return al_at(dv, 0n);
+  }
+}
+
+/** Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1. */
+export function xaBeA64OwnSameTail(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+  if ((e <= 0n)) {
+    return -1n;
+  } else {
+    const prev = al_at(iv, al_at(dv, al_wrap((e - 1n))));
+    if ((al_eq(head(prev), head(ins)) && al_equal(tail(tail(prev)), tail(tail(ins))))) {
+      return al_at(dv, al_wrap((e - 1n)));
+    } else {
+      return xaBeA64OwnSameTail(ins, iv, dv, al_wrap((e - 1n)));
+    }
+  }
+}
+
+/** Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1. */
+export function xaBeA64OwnSameImm(ins: unknown, iv: unknown, dv: unknown, e: unknown): unknown {
+  if ((e <= 0n)) {
+    return -1n;
+  } else {
+    const prev = al_at(iv, al_at(dv, al_wrap((e - 1n))));
+    if ((al_eq(head(prev), head(ins)) &&
+      pairp(tail(tail(tail(prev)))) &&
+      al_equal(tail(tail(tail(prev))), tail(tail(tail(ins)))))) {
+      return al_at(dv, al_wrap((e - 1n)));
+    } else {
+      return xaBeA64OwnSameImm(ins, iv, dv, al_wrap((e - 1n)));
+    }
   }
 }
 

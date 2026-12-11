@@ -3,10 +3,12 @@
 (import result :as res)
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
 (import db_mobile.step_open :as sopen)
 (import db_mobile.step_local :as loc)
 (import db_mobile.step_core :as core)
 (import db_mobile.step_search :as sstep)
+(import db_mobile.ffi_slot :as sl)
 (import db_mobile.ffi_lib :as flib)
 (import db_mobile.ffi_ext_native :as fext)
 (import db_mobile.ffi_serve_native :as srv)
@@ -53,17 +55,71 @@
          (nc (car pr0)))
     (cons (if (null nc) nil (sstep/search-state-with-core st nc)) (cdr pr0))))
 
+;; Step 1 prepare callback bridging SearchState to fast-get-prepare-vcache.
+(def- search-get-prep-cb ((st sstep/SearchState) (tid i64) (pk i64)) -> (values (? sstep/SearchState) i64 i64 i64)
+  (bind (nc status o0 o1) (loc/fast-get-prepare-vcache (sstep/searchstate-core st) tid pk)
+    (values (if (null nc) nil (sstep/search-state-with-core st nc)) status o0 o1)))
+
+;; Step 2 emit callback bridging SearchState to fast-get-emit-span (runs inside with-arena).
+(def- search-get-emit-cb ((st sstep/SearchState) (tid i64) (pk i64) (status i64) (o0 i64) (o1 i64))
+    -> (res/Result str i64)
+  (loc/fast-get-emit-span (sstep/searchstate-core st) tid pk status o0 o1))
+
+;; Stateless range check bridging SearchState to fast-range-is-stateless-p.
+(def- search-range-stateless-cb ((st sstep/SearchState) (tid i64)) -> bool
+  (loc/fast-range-is-stateless-p (sstep/searchstate-core st) tid))
+
+;; Zero-GC with-arena fast path for read-only OP-SEARCH when caches do not mutate (returns > 0 on hit, -999 fallback).
+(def- try-fast-search-into ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
+  (if (or (not (fixnump h)) (not (fixnump req-len)) (not (fixnump cap))
+          (fx< req-len 20) (fx> req-len (pr/ADMQ-MAX-BYTES)) (fx< cap 20)
+          (ffi-ptr-null? req-ptr) (ffi-ptr-null? dst))
+    -999
+    (let ((slot (ffi-handle-get h)))
+      (if (or (null slot) (not (fx= (sl/ffislot-state slot) (sl/ADM-SLOT-IDLE))))
+        -999
+        (let* ((st (sl/ffislot-payload slot))
+               (c (sstep/searchstate-core st)))
+          (if (or (not (fx= (core/corestate-phase c) (core/PHASE-READY)))
+                  (ss/r2extstate-ckpt-active (core/corestate-r2 c))
+                  (not (fx= (core/corestate-last-staged-lsn c) 0))
+                  (not (null (core/corestate-last-published-ops c)))
+                  (not (null (core/corestate-last-dropped-pks c))))
+            -999
+            (with-arena
+              (let ((hdr16 (ffi-read-str req-ptr 16)))
+                (if (or (not (equal (sub hdr16 0 4) "ADMQ"))
+                        (not (fx= (bytes-u32-at hdr16 12) (pr/OP-SEARCH))))
+                  -999
+                  (let* ((raw (ffi-read-str req-ptr req-len))
+                         (out (sstep/search-step-raw st raw))
+                         (st1 (sstep/searchstepout-state out))
+                         (resp (sstep/searchstepout-resp out))
+                         (rlen (len resp)))
+                    (if (or (sstep/searchstepout-poisoned out)
+                            (not (eq (sstep/searchstate-core st1) c))
+                            (not (eq (sstep/searchstate-indexes st1) (sstep/searchstate-indexes st)))
+                            (not (eq (sstep/searchstate-caches st1) (sstep/searchstate-caches st)))
+                            (fx< rlen (pr/ADMP-MIN-BYTES))
+                            (fx> rlen (pr/ADMR-MAX-BYTES))
+                            (fx< cap rlen))
+                      -999
+                      (progn (ffi-write-bytes dst rlen resp) rlen))))))))))))
+
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-exec-into h req-ptr req-len dst cap search-step-cb))
+  (let ((fast (try-fast-search-into h req-ptr req-len dst cap)))
+    (if (fx> fast 0)
+      fast
+      (flib/r1-adm-exec-into h req-ptr req-len dst cap search-step-cb))))
 
-;; Direct point PK lookup on per-thread R1 handle h committing VerifiedCache/quarantine before return.
+;; Direct point PK lookup on per-thread R1 handle h (zero-GC with-arena decode/encode + VerifiedCache commit).
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-get-pk-v2 h tid pk dst cap search-get-cb))
+  (flib/r1-adm-get-pk-arena h tid pk dst cap search-get-prep-cb search-get-emit-cb search-get-cb))
 
-;; Direct PK range scan on per-thread R1 handle h committing VerifiedCache/quarantine before return.
+;; Direct PK range scan on per-thread R1 handle h (zero-GC with-arena on stateless scans + VerifiedCache commit).
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-range-pk-v2 h tid lo hi lim dst cap search-range-cb))
+  (flib/r1-adm-range-pk-arena h tid lo hi lim dst cap search-range-stateless-cb search-range-cb))
 
 ;; Pure ext-bytes open-load callback bridging SearchState to step-load-ext.
 (def- search-load-ext-cb ((st sstep/SearchState) (nm str) (eb ext-bytes) (hm bool))

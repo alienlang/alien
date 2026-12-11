@@ -9,10 +9,9 @@
 
 (module ml.serve_quant
   (import str :as strx)
-  (import sh :as sh)
-  (import ml.tensor :as ten)
-  (import ml.recsys :as rec)
-  (import ml.recsys_serve :as rs)
+  (import ml.recsys_serve_fs :as sh)
+  (import ml.recsys_dlrm_cfg :as rec)
+  (import ml.recsys_serve_core :as rs)
   (export RtLink make-rtlink rtlink-p rtlink-rpc rtlink-upload rtlink-download rtlink-backend
           ServeModel make-servemodel servemodel-p servemodel-version servemodel-digest
           servemodel-model-type servemodel-cfg servemodel-schema servemodel-engine
@@ -521,7 +520,7 @@
                                   (schema rs/ServeSchema) (mem (pair i64 i64)) (before i64)
                                   (table-hs (list i64)) (dense (map str str)) (dense-ks (list str)))
     -> (pair sym any) !e
-    (let ((rt (lupload-i64 link (ten/tensor-to-list (rec/dlrm-triu-indices (len (rec/dlrmcfg-table-names cfg)))))))
+    (let ((rt (lupload-i64 link (rec/dlrm-triu-indices-list (len (rec/dlrmcfg-table-names cfg))))))
       (if (eq (car rt) 'err)
         (progn (lfree-all link table-hs) rt)
         (let ((rd (upload-dense-f32! link dense dense-ks nil)))
@@ -665,10 +664,10 @@
     (if (fx< i 0) acc (f32v-to-list fv (fx- i 1) (cons (f32-vec-ref fv i) acc))))
 
   ;; Evaluates one legacy per-table embedding bag on the daemon (padded CSR, empty-value sentinel).
-  (def- (eval-legacy-table! !e) ((link (RtLink !e)) (table i64) (vocab i64) (bag rec/CsrBag) (d i64) (mode i64)
+  (def- (eval-legacy-table! !e) ((link (RtLink !e)) (table i64) (vocab i64) (bag (pair (list i64) (list i64))) (d i64) (mode i64)
                                  (actual-b i64) (bucket-b i64)) -> (pair sym any) !e
-    (let* ((values (ten/tensor-to-list (rec/csrbag-values bag)))
-           (offs (rs/pad-csr-offsets (ten/tensor-to-list (rec/csrbag-offsets bag)) actual-b bucket-b))
+    (let* ((values (car bag))
+           (offs (rs/pad-csr-offsets (cdr bag) actual-b bucket-b))
            (rv (lupload-i64 link (if (null values) (list 0) values))))
       (if (eq (car rv) 'err)
         rv
@@ -683,7 +682,8 @@
               r))))))
 
   ;; Evaluates every legacy table in plan input order, rolling back on failure.
-  (def- (eval-legacy-tables! !e) ((link (RtLink !e)) (tables (list i64)) (sizes (list i64)) (bags (list rec/CsrBag))
+  (def- (eval-legacy-tables! !e) ((link (RtLink !e)) (tables (list i64)) (sizes (list i64))
+                                  (bags (list (pair (list i64) (list i64))))
                                   (d i64) (mode i64) (actual-b i64) (bucket-b i64) (acc (list i64)))
     -> (pair sym any) !e
     (if (null tables)
@@ -694,17 +694,17 @@
           (eval-legacy-tables! link (cdr tables) (cdr sizes) (cdr bags) d mode actual-b bucket-b (cons (cdr r) acc))))))
 
   ;; Executes a legacy (v1) batch: per-table EMBEDDING_BAG RPCs then the original GEMM plan.
-  (def- (eval-legacy-batch! !e) ((link (RtLink !e)) (mdl ServeModel) (batch rs/CoalescedBatch) (max-batch i64))
+  (def- (eval-legacy-batch! !e) ((link (RtLink !e)) (mdl ServeModel) (batch rs/RawCoalescedBatch) (max-batch i64))
     -> (pair sym any) !e
     (let* ((cfg (servemodel-cfg mdl))
-           (b (rs/coalescedbatch-batch-size batch))
+           (b (rs/rawcoalescedbatch-batch-size batch))
            (bucket (rs/bucket-batch-size b max-batch))
-           (dense (rs/pad-dense-f32 (rs/coalescedbatch-dense-f32 batch) b bucket (rec/dlrmcfg-num-dense-features cfg)))
+           (dense (rs/pad-dense-f32 (rs/rawcoalescedbatch-dense-f32 batch) b bucket (rec/dlrmcfg-num-dense-features cfg)))
            (rd (lupload-f32v link dense)))
       (if (eq (car rd) 'err)
         rd
         (let ((re (eval-legacy-tables! link (servemodel-sparse-hs mdl) (rec/dlrmcfg-table-sizes cfg)
-                                       (rs/coalescedbatch-csr-bags batch) (rec/dlrmcfg-embedding-dim cfg)
+                                       (rs/rawcoalescedbatch-raw-bags batch) (rec/dlrmcfg-embedding-dim cfg)
                                        (if (eq (rec/dlrmcfg-pooling-mode cfg) 'mean) 1 0) b bucket nil)))
           (if (eq (car re) 'err)
             (progn (lfree link (cdr rd)) re)
@@ -809,10 +809,10 @@
                     (r (eval-hstu-batch! link mdl (car ci) max-batch)))
                (if (eq (car r) 'err) r (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (cdr ci) (len (car ci)))))))
             (t
-             (let* ((batch (rs/coalesce-predict-requests (cdr rd) (rs/serveschema-num-dense schema)
-                                                        (len (rs/serveschema-table-names schema))))
+             (let* ((batch (rs/coalesce-predict-requests-raw (cdr rd) (rs/serveschema-num-dense schema)
+                                                             (len (rs/serveschema-table-names schema))))
                     (r (eval-legacy-batch! link mdl batch max-batch)))
                (if (eq (car r) 'err)
                  r
-                 (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (rs/coalescedbatch-split-lengths batch)
-                                 (rs/coalescedbatch-batch-size batch))))))))))))
+                 (cons 'ok (list (car (cdr r)) (cdr (cdr r)) (rs/rawcoalescedbatch-split-lengths batch)
+                                 (rs/rawcoalescedbatch-batch-size batch))))))))))))

@@ -1,0 +1,61 @@
+;;; Freestanding embedded MCU framing, CRC-8/SMBUS (poly 0x07), and anti-replay codec.
+;;; Zero heap allocation, zero GC; compiles to freestanding Wasm32 (`--wasm-embedded`), x86-64, and AArch64 `--lib`
+;;; and extracts with zero drift to Lean 4 via `build/alien-lean` (`bench/verify/interlock/Crc8FrameExtracted.lean`).
+
+;; Advance CRC-8/SMBUS shift register by one MSB bit (polynomial 0x07).
+(def- crc8-bit ((c i64)) -> i64
+  (if (fx= (fxand c 128) 0)
+    (fxand (fxshl c 1) 255)
+    (fxand (fxxor (fxshl c 1) 7) 255)))
+
+;; One byte update of CRC-8/SMBUS (polynomial 0x07, init 0x00).
+(def crc8-byte ((crc i64) (b i64)) -> i64
+  (let* ((c0 (fxxor (fxand crc 255) (fxand b 255)))
+         (c1 (crc8-bit c0))
+         (c2 (crc8-bit c1))
+         (c3 (crc8-bit c2))
+         (c4 (crc8-bit c3))
+         (c5 (crc8-bit c4))
+         (c6 (crc8-bit c5))
+         (c7 (crc8-bit c6)))
+    (crc8-bit c7)))
+
+;; CRC-8 over three packed header bytes (msg_type[7:0], seq[7:0], len[7:0]).
+(def crc8-hdr24 ((b0 i64) (b1 i64) (b2 i64)) -> i64
+  (crc8-byte (crc8-byte (crc8-byte 0 b0) b1) b2))
+
+;; Pack a 32-bit MCU frame header: bits[0..7]=msg_type, [8..15]=seq, [16..23]=payload_len, [24..31]=crc8.
+(def frame-pack-hdr ((msg-type i64) (seq i64) (plen i64)) -> i64
+  (let* ((b0 (fxand msg-type 255))
+         (b1 (fxand seq 255))
+         (b2 (fxand plen 255))
+         (crc (crc8-hdr24 b0 b1 b2)))
+    (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl crc 24))))))
+
+;; Verify a 32-bit MCU frame header's embedded CRC-8 byte (returns 1 if valid, 0 if corrupted).
+(def frame-verify-hdr ((hdr i64)) -> i64
+  (let* ((b0 (fxand hdr 255))
+         (b1 (fxand (fxshr hdr 8) 255))
+         (b2 (fxand (fxshr hdr 16) 255))
+         (got (fxand (fxshr hdr 24) 255))
+         (want (crc8-hdr24 b0 b1 b2)))
+    (if (fx= got want) 1 0)))
+
+;; 32-slot sliding anti-replay window admission check for non-negative sequence numbers.
+;; Fails closed (0) on negative `high-water` or `seq`; overflow-free across the entire 61-bit fixnum domain.
+;; Bit `k` of `seen-mask` represents sequence `high-water - k` (so bit 0 marks `high-water` itself; callers must
+;; keep bit 0 set when recording `high-water` to reject replayed high-water packets).
+;; Returns 1 iff `seq` is strictly ahead of `high-water`, or within `[high-water - 31, high-water]` with its bit clear.
+(def replay-window-accept ((high-water i64) (seen-mask i64) (seq i64)) -> i64
+  (cond
+    ((or (fx< high-water 0) (fx< seq 0)) 0)
+    ((fx> seq high-water) 1)
+    (t (let ((off (fx- high-water seq)))
+         (if (fx> off 31)
+           0
+           (if (fx= (fxand (fxshr seen-mask off) 1) 0) 1 0))))))
+
+(export-c "crc8_byte" crc8-byte ((crc i64) (b i64)) -> i64)
+(export-c "frame_pack_hdr" frame-pack-hdr ((msg_type i64) (seq i64) (plen i64)) -> i64)
+(export-c "frame_verify_hdr" frame-verify-hdr ((hdr i64)) -> i64)
+(export-c "replay_window_accept" replay-window-accept ((high_water i64) (seen_mask i64) (seq i64)) -> i64)

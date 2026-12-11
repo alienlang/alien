@@ -29,7 +29,7 @@
     readframeres-err-detail readframeres-rest reader-refill parse-header-block map-to-header-pairs
     drop-pending-stream adjust-stream-wins stream-wins-overflow-p writer-ack writer-ack-close reader-await-credit
     header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway srv-drop-stream
-    srv-send-ctl srv-grant-credit srv-reset-stream srv-apply-writer-ev srv-apply-writer-evs srv-await-slot srv-clear-cont
+    srv-send-ctl srv-grant-credit srv-reset-stream srv-reset-stream-checked srv-check-writer-flood srv-apply-writer-ev srv-apply-writer-evs srv-await-slot srv-clear-cont
     srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck H2WDone H2WCloseResult srv-pool-cap srv-worker-take
     srv-worker-assign srv-worker-cancel srv-worker-done srv-worker-down srv-worker-idle-exit srv-stop-workers
     srv-worker-verdict srv-small-job-p H2SrvMgrReply H2OutBuf h2outbuf-bytes h2outbuf-evs outbuf-new outbuf-push
@@ -717,10 +717,35 @@
     (h2srvstate-with-active (srv-drop-stream ss sid)
       (active-clear (h2srvstate-active ss) sid 1)))
 
-  ;; Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state).
+  ;; True when cumulative client/server stream resets exceed the rapid-reset budget (streams-opened/2 + 1000).
+  (def- srv-rst-flooded-p ((ss H2SrvState)) -> bool
+    (fx> (h2srvstate-rst-recv ss) (fx+ (fxshr (h2srvstate-streams-opened ss) 1) 1000)))
+
+  ;; Account for one client-triggered or server-emitted error RST_STREAM (CVE-2023-44487 / CVE-2025-8671);
+  ;; terminates with GOAWAY(ENHANCE_YOUR_CALM) once the rapid-reset budget is exceeded.
+  (def- srv-count-rst ((ss H2SrvState)) -> (? H2SrvState) (!io !actors)
+    (let ((ss1 (h2srvstate-with-rst-recv ss (fx+ (h2srvstate-rst-recv ss) 1))))
+      (if (srv-rst-flooded-p ss1)
+        (srv-goaway-calm ss "rapid reset flood")
+        ss1)))
+
+  ;; Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap.
+  (def srv-reset-stream-checked ((ss H2SrvState) (sid i64) (err-code i64)) -> (? H2SrvState) (!io !actors)
+    (when-some (ss1 (srv-count-rst ss))
+      (srv-reset-stream ss1 sid err-code)))
+
+  ;; Check whether writer-triggered stream resets (e.g. WINDOW_UPDATE overflow) pushed past the flood cap.
+  (def srv-check-writer-flood ((ss H2SrvState)) -> (? H2SrvState) (!io !actors)
+    (if (srv-rst-flooded-p ss)
+      (srv-goaway-calm ss "rapid reset flood")
+      ss))
+
+  ;; Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state and counts reset).
   (def srv-apply-writer-ev ((ss H2SrvState) (sid i64) (kind i64)) -> H2SrvState !actors
     (let ((ss1 (h2srvstate-with-active ss (active-clear (h2srvstate-active ss) sid 1))))
-      (if (fx= kind 1) (srv-drop-stream ss1 sid) ss1)))
+      (if (fx= kind 1)
+        (h2srvstate-with-rst-recv (srv-drop-stream ss1 sid) (fx+ (h2srvstate-rst-recv ss1) 1))
+        ss1)))
 
   ;; Apply a batch of deferred writer events (control acks and stream completions/resets) in wire order.
   (def srv-apply-writer-evs ((ss H2SrvState) (evs (list i64))) -> H2SrvState !actors
@@ -756,17 +781,11 @@
   ;; Handle a client RST_STREAM on non-idle sid; terminate with GOAWAY(ENHANCE_YOUR_CALM) on rapid-reset floods
   ;; (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
   (def srv-on-rst ((ss H2SrvState) (sid i64)) -> (? H2SrvState) (!io !actors)
-    (let* ((rst1 (fx+ (h2srvstate-rst-recv ss) 1))
-           (lim (fx+ (fxshr (h2srvstate-streams-opened ss) 1) 1000)))
-      (if (fx> rst1 lim)
-        (srv-goaway-calm ss "rapid reset flood")
-        (progn
-          (send (h2srvstate-writer ss) (H2WCancelStream sid))
-          (srv-worker-cancel
-            (h2srvstate-with-rst-recv
-              (h2srvstate-with-active (srv-drop-stream ss sid) (active-clear (h2srvstate-active ss) sid 1))
-              rst1)
-            sid)))))
+    (when-some (ss1 (srv-count-rst ss))
+      (send (h2srvstate-writer ss1) (H2WCancelStream sid))
+      (srv-worker-cancel
+        (h2srvstate-with-active (srv-drop-stream ss1 sid) (active-clear (h2srvstate-active ss1) sid 1))
+        sid)))
 
   ;; Handle a non-ACK SETTINGS frame from the client.
   (def srv-on-settings ((ss H2SrvState) (payload str)) -> (? H2SrvState) (!io !actors)

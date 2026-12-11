@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -244,6 +244,9 @@ pub fn xa_air_h2l_mp_kind(k: Val) -> Val {
     } else if (k == "sym") {
         "symbol"
     } else if ((k == "fix") ||
+        (k == "bigint") ||
+        (k == "int") ||
+        (k == "number") ||
         (k == "f64") ||
         (k == "pair") ||
         (k == "nil") ||
@@ -265,6 +268,16 @@ pub fn xa_air_h2l_mp_kind(k: Val) -> Val {
     } else {
         None
     }
+}
+
+/// True for the members of the integer family (`fix`, `bigint`, `int`).
+pub fn xa_air_h2l_mp_int_fam_p(k: Val) -> Val {
+    ((k == "fix") || ((k == "bigint") || (k == "int")))
+}
+
+/// True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+pub fn xa_air_h2l_mp_num_fam_p(k: Val) -> Val {
+    al_or(xa_air_h2l_mp_int_fam_p(k), || ((k == "f64") || (k == "number")))
 }
 
 /// True for the members of the list family (`pair`, `nil`, `list`).
@@ -329,6 +342,10 @@ pub fn xa_air_h2l_mp_meet(acc: Val, k: Val) -> Val {
         "list"
     } else if (al_truthy(&(xa_air_h2l_mp_vec_fam_p(acc))) && al_truthy(&(xa_air_h2l_mp_vec_fam_p(k)))) {
         "vec"
+    } else if (al_truthy(&(xa_air_h2l_mp_int_fam_p(acc))) && al_truthy(&(xa_air_h2l_mp_int_fam_p(k)))) {
+        "int"
+    } else if (al_truthy(&(xa_air_h2l_mp_num_fam_p(acc))) && al_truthy(&(xa_air_h2l_mp_num_fam_p(k)))) {
+        "number"
     } else {
         sym("none")
     }
@@ -412,7 +429,7 @@ pub fn xa_air_h2l_prop_multi_pred(blocks: Val, nb: Val, sc: Val, kind_map: Val) 
     if (cset.len() == 0) {
         kind_map
     } else {
-        let pk = xa_air_h2l_mp_fix(cands, kind_map, cset, HashMap::new(), al_wrap((al_wrap((3 * cset.len())) + 3)));
+        let pk = xa_air_h2l_mp_fix(cands, kind_map, cset, HashMap::new(), al_wrap((al_wrap((4 * cset.len())) + 4)));
         xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
     }
 }

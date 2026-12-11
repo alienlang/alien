@@ -67,6 +67,11 @@
                                                      (bytes-byte 99)))))
                     (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
                                         question (mk-a-rr ptr12 203 0 113 12) bad-rr2))))
+                 ((eq mode 'qd0-spoof)
+                  ;; QDCOUNT=0 with an uncompressed A record: MUST be rejected so question verification cannot be bypassed.
+                  (let ((uncomp-name (bytes-concat (list (bytes-byte 4) "evil" (bytes-byte 4) "test" (bytes-byte 0)))))
+                    (bytes-concat (list txid (u16-be 33152) (u16-be 0) (u16-be 1) (u16-be 0) (u16-be 0)
+                                        (mk-a-rr uncomp-name 203 0 113 66)))))
                  (t
                   ;; hdr-ptr: Answer RR uses compression pointer 0xC0 0x08 into 12-byte DNS header (byte 8 = 0x00)
                   (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
@@ -113,7 +118,13 @@
              (_s4 (spawn mock-dns-one (list sfd 'hdr-ptr me)))
              (r4 (net/acr-dns-query-server "hdrptr.alien.test" "127.0.0.1" sport 1 400))
              (fails (check-ok "reject-header-compression-ptr" (null r4) fails))
-             (_d4 (recv-match ((list 'srv-replied 'hdr-ptr) t) ((:after 3000) nil))))
+             (_d4 (recv-match ((list 'srv-replied 'hdr-ptr) t) ((:after 3000) nil)))
+
+             ;; 5. QDCOUNT=0 spoofed response MUST be rejected (cannot bypass question matching)
+             (_s5 (spawn mock-dns-one (list sfd 'qd0-spoof me)))
+             (r5 (net/acr-dns-query-server "victim.alien.test" "127.0.0.1" sport 1 400))
+             (fails (check-ok "reject-qdcount-0-spoof" (null r5) fails))
+             (_d5 (recv-match ((list 'srv-replied 'qd0-spoof) t) ((:after 3000) nil))))
         (net/acr-udp-close sfd)
         (if (fx= fails 0)
           (progn

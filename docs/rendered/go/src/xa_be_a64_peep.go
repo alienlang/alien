@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3022,18 +3022,83 @@ func xaBeA64OwnUnused(i any, lo any, used any, acc any) any {
 func xaBeA64OwnSource(ins any, iv any, dv any, nth any) any {
 	ds := xaBeA64EvDstRegs(ins)
 	kw := func() any { if (ds == nil) { return -1 }; return xaBeA64OwnLastWrites(alHead(ds), iv, dv, alLen(dv)) }()
+	km0 := func() any { if pairp(alTail(alTail(ins))) { return xaBeA64OwnSameTail(ins, iv, dv, alLen(dv)) }; return -1 }()
+	km := func() any {
+		if (km0 >= 0) {
+			return km0
+		} else if (pairp(alTail(alTail(alTail(ins)))) &&
+			alTruthy(member(
+				alHead(ins),
+				[]any{
+					alSym("add-i"),
+					alSym("sub-i"),
+					alSym("adds-i"),
+					alSym("subs-i"),
+					alSym("add-i12"),
+					alSym("sub-i12"),
+					alSym("ldur-x"),
+					alSym("ldr-x"),
+					alSym("ldur-w"),
+					alSym("ldr-w"),
+					alSym("ldur-d"),
+					alSym("ldr-d"),
+					alSym("ubfm"),
+					alSym("sbfm"),
+					alSym("and-bm"),
+					alSym("orr-bm"),
+					alSym("eor-bm"),
+					alSym("tst-bm"),
+				},
+			))) {
+			return xaBeA64OwnSameImm(ins, iv, dv, alLen(dv))
+		} else {
+			return -1
+		}
+	}()
 	k0 := xaBeA64OwnNthOp(alHead(ins), iv, dv, 0, nth)
 	k := func() any { if (k0 >= 0) { return k0 }; return xaBeA64OwnLastOp(alHead(ins), iv, dv, alLen(dv)) }()
 	if (alTruthy(member(alHead(ins), []any{alSym("mov-rr"), alSym("fmov-dd")})) && (kw >= 0)) {
 		return kw
 	} else if ((kw >= 0) && alEq(alHead(alAt(iv, kw)), alHead(ins))) {
 		return kw
+	} else if (km >= 0) {
+		return km
 	} else if (k >= 0) {
 		return k
 	} else if (kw >= 0) {
 		return kw
 	} else {
 		return alAt(dv, 0)
+	}
+}
+
+// Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+func xaBeA64OwnSameTail(ins any, iv any, dv any, e any) any {
+	if (e <= 0) {
+		return -1
+	} else {
+		prev := alAt(iv, alAt(dv, alWrap((e - 1))))
+		if (alEq(alHead(prev), alHead(ins)) && alEqual(alTail(alTail(prev)), alTail(alTail(ins)))) {
+			return alAt(dv, alWrap((e - 1)))
+		} else {
+			return xaBeA64OwnSameTail(ins, iv, dv, alWrap((e - 1)))
+		}
+	}
+}
+
+// Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+func xaBeA64OwnSameImm(ins any, iv any, dv any, e any) any {
+	if (e <= 0) {
+		return -1
+	} else {
+		prev := alAt(iv, alAt(dv, alWrap((e - 1))))
+		if (alEq(alHead(prev), alHead(ins)) &&
+			pairp(alTail(alTail(alTail(prev)))) &&
+			alEqual(alTail(alTail(alTail(prev))), alTail(alTail(alTail(ins))))) {
+			return alAt(dv, alWrap((e - 1)))
+		} else {
+			return xaBeA64OwnSameImm(ins, iv, dv, alWrap((e - 1)))
+		}
 	}
 }
 

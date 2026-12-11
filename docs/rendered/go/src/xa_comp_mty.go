@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1950,9 +1950,31 @@ func xaMtyInfoMissing(d any, info any) any {
 	}
 }
 
-// Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless an `any` atom exists.
+// True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
+// variable) rather than a rigid type parameter `("tp" ...)` or opaque `"__unk__"`.
+func xaMtyGradualAnyP(atoms any, ms any) any {
+	if (atoms == nil) {
+		return nil
+	} else if (alEqual(alTail(alHead(atoms)), "ANY") &&
+		alTruthy(func() any {
+			m := nth(alHead(alHead(atoms)), ms)
+			return alOr(
+				(m == nil),
+				func() any {
+					return alOr(xaGtypEaP(m), func() any { return (pairp(m) && alEqual(alHead(m), "uv")) })
+				},
+			)
+		}())) {
+		return true
+	} else {
+		return xaMtyGradualAnyP(alTail(atoms), ms)
+	}
+}
+
+// Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
+// exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 func xaMtyChkExhaust(res any, atoms any, ms any, st any, info any, cx any) any {
-	if alTruthy(xaMtyHasAnyP(atoms)) {
+	if ((xaGtypSubstStrictP(nth(0, cx)) == nil) && alTruthy(xaMtyGradualAnyP(atoms, ms))) {
 		return true
 	} else if (res == nil) {
 		return true

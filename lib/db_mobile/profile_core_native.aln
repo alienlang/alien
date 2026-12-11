@@ -41,13 +41,14 @@
 (def adm-exec-into-r1 ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
   (flib/r1-adm-exec-into h req-ptr req-len dst cap core-step-cb))
 
-;; Direct point PK lookup on per-thread R1 handle h committing VerifiedCache/quarantine before return.
+;; Direct point PK lookup on per-thread R1 handle h (zero-GC with-arena decode/encode + VerifiedCache commit).
 (def adm-get-r1 ((h int) (tid int) (pk int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-get-pk-v2 h tid pk dst cap loc/fast-get-body-vcache))
+  (flib/r1-adm-get-pk-arena h tid pk dst cap loc/fast-get-prepare-vcache loc/fast-get-emit-span
+                            loc/fast-get-body-vcache))
 
-;; Direct PK range scan on per-thread R1 handle h committing VerifiedCache/quarantine before return.
+;; Direct PK range scan on per-thread R1 handle h (zero-GC with-arena on stateless scans + VerifiedCache commit).
 (def adm-range-r1 ((h int) (tid int) (lo int) (hi int) (lim int) (dst int) (cap int)) -> i64 !ffi
-  (flib/r1-adm-range-pk-v2 h tid lo hi lim dst cap loc/fast-range-body-vcache))
+  (flib/r1-adm-range-pk-arena h tid lo hi lim dst cap loc/fast-range-is-stateless-p loc/fast-range-body-vcache))
 
 ;; Pure ext-bytes open-load callback bridging CoreState to step-load-ext.
 (def- core-load-ext-cb ((st core/CoreState) (nm str) (eb ext-bytes) (hm bool))

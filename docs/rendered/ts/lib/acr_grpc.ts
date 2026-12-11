@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 230 fns, 26 structs | 133 effectful]
+// [Alien pure view (ts) | 231 fns, 26 structs | 134 effectful]
 // effects: spawn=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -566,10 +566,7 @@ export namespace acr_grpc {
     readonly waiter: [Pid<GsAck>, bigint] | null;
   }
 
-  /**
-   * Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-   * response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
-   */
+  /** Per-stream server state: path, headers, chunks, windows, response queue, trailers, deadline, clen, and input. */
   export interface GsStream {
     readonly path: string;
     readonly headers: ReadonlyMap<string, string>;
@@ -589,6 +586,8 @@ export namespace acr_grpc {
     readonly waiter: [Pid<GsAck>, bigint] | null;
     readonly deadline: bigint;
     readonly rxAt: bigint;
+    readonly clen: bigint;
+    readonly dataBytes: bigint;
     readonly in_: GsInState;
   }
 
@@ -1100,6 +1099,18 @@ export namespace acr_grpc {
   /** @caps (!actors !e) */
   function gsReset(st: GsConn, sid: bigint, errCode: bigint): GsConn {
     return gsDrop(gsPush(st, h2.acrH2FrameRstStream(sid, errCode)), sid);
+  }
+
+  /** Reset stream sid while counting against the rapid-reset / MadeYouReset flood budget (GOAWAY ENHANCE_YOUR_CALM). */
+  // local
+  /** @caps (!io !actors !try !e) */
+  function gsResetChecked(st: GsConn, sid: bigint, errCode: bigint): GsConn | null {
+    const fl = gc.gsFloodReset(gsconnFlood(st));
+    if ((fl === null)) {
+      return gsFatal(st, 11n, "rapid reset flood");
+    } else {
+      return gsReset(gsconnWithFlood(st, fl), sid, errCode);
+    }
   }
 
   /** Send an HTTP-level error response (no gRPC status) and end the stream. */
@@ -2089,15 +2100,18 @@ export namespace acr_grpc {
    */
   // local
   /** @caps (!io !actors !e !try) */
-  function gsOpenStream(st: GsConn, sid: bigint, pairs: readonly [string, string][], es: boolean, atNs: bigint): GsConn {
+  function gsOpenStream(st: GsConn, sid: bigint, pairs: readonly [string, string][], es: boolean, atNs: bigint): GsConn | null {
     const r = gc.gsReqHdrs(pairs);
     const ps = gc.gsreqhdrsPseudo(r);
     const hs = gc.gsreqhdrsHeaders(r);
     const path = al_map_get_or(ps, ":path", "");
     const tmoS = al_map_get_or(hs, "grpc-timeout", "");
     const enc = al_map_get_or(hs, "grpc-encoding", "identity");
+    const clen = gc.gsHdrClen(hs);
     if ((!(al_equal(gc.gsreqhdrsErr(r), "")))) {
-      return gsPush(st, h2.acrH2FrameRstStream(sid, 1n));
+      return gsResetChecked(st, sid, 1n);
+    } else if ((al_truthy(es) && (clen > 0n))) {
+      return gsResetChecked(st, sid, 1n);
     } else if ((!(al_equal((ps.get(":method") ?? null), "POST")))) {
       return gsRejectHttp(st, sid, es, 405n);
     } else if ((!(al_truthy(gc.grpcContentTypeP(al_map_get_or(hs, "content-type", "")))))) {
@@ -2131,10 +2145,14 @@ export namespace acr_grpc {
         null,
         gsDeadline(st, hs, atNs),
         atNs,
+        clen,
+        0n,
         makeGsinstate(streamIn, gs.grpcInputEmpty(), gs.mqEmpty(), null, null)
       );
       const st1 = gsPut(st, sid, s);
-      if (al_truthy(gsExpiredP(s, net.acrMonotonicNs()))) {
+      if (((!al_truthy(streamIn)) && (clen > al_wrap((grpcserveroptsMaxRecv(gsconnOpts(st)) + 5n))))) {
+        return gsReject(st1, sid, es, 8n, "request exceeds max receive message size");
+      } else if (al_truthy(gsExpiredP(s, net.acrMonotonicNs()))) {
         return gsExpire(st1, sid, s);
       } else if (al_truthy(streamIn)) {
         if ((gsBusyHandlers(st1) >= grpcserveroptsMaxStreams(gsconnOpts(st1)))) {
@@ -2164,11 +2182,13 @@ export namespace acr_grpc {
       if (ss.has(sid)) {
         const s = (ss.get(sid) ?? null);
         if (al_truthy(gsstreamRemoteClosed(s))) {
-          return gsReset(st1, sid, 5n);
+          return gsResetChecked(st1, sid, 5n);
         } else if ((!al_truthy(es))) {
-          return gsReset(st1, sid, 1n);
+          return gsResetChecked(st1, sid, 1n);
         } else if ((!(al_equal(gc.gsreqhdrsErr(gc.gsParseHdrs(pairs, true, null, gc.makeGsreqhdrs("", new Map(), new Map()), new Map())), "")))) {
-          return gsReset(st1, sid, 1n);
+          return gsResetChecked(st1, sid, 1n);
+        } else if (((gsstreamClen(s) >= 0n) && (!(gsstreamDataBytes(s) === gsstreamClen(s))))) {
+          return gsResetChecked(st1, sid, 1n);
         } else if (al_truthy(gsstreamFinished(s))) {
           return gsPut(st1, sid, gsstreamWithRemoteClosed(s, true));
         } else if (al_truthy(gsinstateActive(gsstreamIn(s)))) {
@@ -2180,14 +2200,14 @@ export namespace acr_grpc {
       } else if (((sid & 1n) === 0n)) {
         return gsFatal(st1, 1n, "even stream id from client");
       } else if ((sid <= gsconnLastSid(st1))) {
-        return gsPush(st1, h2.acrH2FrameRstStream(sid, 5n));
+        return gsFatal(st1, 1n, "HEADERS on closed or non-increasing stream ID");
       } else {
         const st2 = gsconnWithFlood(gsconnWithLastSid(st1, sid), gc.gsFloodOpen(gsconnFlood(st1)));
         if (al_truthy(gsconnGoawayIn(st2))) {
-          return gsPush(st2, h2.acrH2FrameRstStream(sid, 7n));
+          return gsResetChecked(st2, sid, 7n);
         } else if (((al_len(gsconnStreams(st2)) >= grpcserveroptsMaxStreams(gsconnOpts(st2))) ||
           (gsBusyHandlers(st2) >= grpcserveroptsMaxStreams(gsconnOpts(st2))))) {
-          return gsPush(st2, h2.acrH2FrameRstStream(sid, 7n));
+          return gsResetChecked(st2, sid, 7n);
         } else {
           return gsOpenStream(st2, sid, pairs, es, atNs);
         }
@@ -2282,13 +2302,13 @@ export namespace acr_grpc {
    * enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
    */
   // local
-  /** @caps (!actors !e) */
-  function gsOnDataStream(st: GsConn, sid: bigint, s: GsStream, data: string, n: bigint, es: boolean, atNs: bigint): GsConn {
+  /** @caps (!io !actors !try !e) */
+  function gsOnDataStream(st: GsConn, sid: bigint, s: GsStream, data: string, n: bigint, es: boolean, atNs: bigint): GsConn | null {
     const in_ = gsstreamIn(s);
     const pw = gsinstateWaiter(in_);
     const baseBuf = gs.grpcBufSub(gsconnBufBytes(st), gsstreamRecvBytes(s));
     if (((pw === null) && (al_wrap((gsconnBufBytes(st) + al_len(data))) > gs.grpcMaxConnBuf()))) {
-      return gsReset(st, sid, 11n);
+      return gsResetChecked(st, sid, 11n);
     } else {
       const fr = gs.grpcFeedFrames(gsinstateBuf(in_), data, grpcserveroptsMaxRecv(gsconnOpts(st)), es);
       const ferr = gs.grpcfeedresErr(fr);
@@ -2308,7 +2328,7 @@ export namespace acr_grpc {
       const newHeld = gs.grpcInBuffered(gs.grpcfeedresBuf(fr), tail(popRes));
       const nbuf = al_wrap((baseBuf + newHeld));
       if ((nbuf > gs.grpcMaxConnBuf())) {
-        return gsReset(st, sid, 11n);
+        return gsResetChecked(st, sid, 11n);
       } else {
         const in1 = makeGsinstate(
           true,
@@ -2351,7 +2371,7 @@ export namespace acr_grpc {
 
   /**
    * Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
-   * buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
+   * buffer caps, content-length, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
    */
   // local
   /** @caps (!io !actors !e !try) */
@@ -2373,50 +2393,56 @@ export namespace acr_grpc {
       } else if ((s0 === null)) {
         return st0;
       } else if (al_truthy(gsstreamRemoteClosed(s0))) {
-        return gsReset(st0, sid, 5n);
+        return gsResetChecked(st0, sid, 5n);
       } else if ((al_wrap((gsstreamRecvWin(s0) - n)) < 0n)) {
-        return gsReset(st0, sid, 3n);
+        return gsResetChecked(st0, sid, 3n);
       } else if (al_truthy(gsstreamFinished(s0))) {
         return gsPut(st0, sid, gsstreamWithRemoteClosed(gsstreamWithRecvWin(s0, al_wrap((gsstreamRecvWin(s0) - n))), es));
-      } else if (al_truthy(gsinstateActive(gsstreamIn(s0)))) {
-        return gsOnDataStream(st0, sid, s0, gc.stripData(flags, payload), n, es, atNs);
       } else {
-        const s = s0;
         const data = gc.stripData(flags, payload);
         const dlen = al_len(data);
-        const total = al_wrap((gsstreamRecvBytes(s) + dlen));
-        const nbuf = al_wrap((gsconnBufBytes(st0) + dlen));
-        if ((total > al_wrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5n)))) {
-          return gsReject(st0, sid, es, 8n, "request exceeds max receive message size");
-        } else if ((nbuf > gs.grpcMaxConnBuf())) {
-          return gsReset(st0, sid, 11n);
+        const dtot = al_wrap((gsstreamDataBytes(s0) + dlen));
+        const clen = gsstreamClen(s0);
+        const s = gsstreamWithDataBytes(s0, dtot);
+        if (((clen >= 0n) && ((dtot > clen) || (al_truthy(es) && (!(dtot === clen)))))) {
+          return gsResetChecked(st0, sid, 1n);
+        } else if (al_truthy(gsinstateActive(gsstreamIn(s)))) {
+          return gsOnDataStream(st0, sid, s, data, n, es, atNs);
         } else {
-          const un = al_wrap((gsstreamUnacked(s) + n));
-          const credit = (al_bool((!al_truthy(es))) && al_bool((un >= al_wrap(al_div(gsStreamWindow(), 4n)))));
-          const s1 = gsstreamWithRxAt(
-            gsstreamWithRemoteClosed(
-              gsstreamWithUnacked(
-                gsstreamWithRecvWin(
-                  gsstreamWithRecvBytes(
-                    gsstreamWithChunks(s, ((dlen > 0n) ? cons(data, gsstreamChunks(s)) : gsstreamChunks(s))),
-                    total
-                  ),
-                  al_wrap((al_wrap((gsstreamRecvWin(s) - n)) + (al_truthy(credit) ? un : 0n)))
-                ),
-                (al_truthy(credit) ? 0n : un)
-              ),
-              es
-            ),
-            ((dlen > 0n) ? atNs : gsstreamRxAt(s))
-          );
-          const st1 = gsPut(gsRxCredit(gsconnWithBufBytes(
-            (al_truthy(credit) ? gsPush(st0, h2.acrH2FrameWindowUpdate(sid, un)) : st0),
-            nbuf
-          ), dlen), sid, s1);
-          if (al_truthy(es)) {
-            return gsDispatch(st1, sid, s1);
+          const total = al_wrap((gsstreamRecvBytes(s) + dlen));
+          const nbuf = al_wrap((gsconnBufBytes(st0) + dlen));
+          if ((total > al_wrap((grpcserveroptsMaxRecv(gsconnOpts(st0)) + 5n)))) {
+            return gsReject(st0, sid, es, 8n, "request exceeds max receive message size");
+          } else if ((nbuf > gs.grpcMaxConnBuf())) {
+            return gsResetChecked(st0, sid, 11n);
           } else {
-            return st1;
+            const un = al_wrap((gsstreamUnacked(s) + n));
+            const credit = (al_bool((!al_truthy(es))) && al_bool((un >= al_wrap(al_div(gsStreamWindow(), 4n)))));
+            const s1 = gsstreamWithRxAt(
+              gsstreamWithRemoteClosed(
+                gsstreamWithUnacked(
+                  gsstreamWithRecvWin(
+                    gsstreamWithRecvBytes(
+                      gsstreamWithChunks(s, ((dlen > 0n) ? cons(data, gsstreamChunks(s)) : gsstreamChunks(s))),
+                      total
+                    ),
+                    al_wrap((al_wrap((gsstreamRecvWin(s) - n)) + (al_truthy(credit) ? un : 0n)))
+                  ),
+                  (al_truthy(credit) ? 0n : un)
+                ),
+                es
+              ),
+              ((dlen > 0n) ? atNs : gsstreamRxAt(s))
+            );
+            const st1 = gsPut(gsRxCredit(gsconnWithBufBytes(
+              (al_truthy(credit) ? gsPush(st0, h2.acrH2FrameWindowUpdate(sid, un)) : st0),
+              nbuf
+            ), dlen), sid, s1);
+            if (al_truthy(es)) {
+              return gsDispatch(st1, sid, s1);
+            } else {
+              return st1;
+            }
           }
         }
       }
@@ -2494,7 +2520,7 @@ export namespace acr_grpc {
     } else if (((inc === 0n) && (!ss.has(sid)) && al_truthy(gsIdleSidP(st, sid)))) {
       return gsFatal(st, 1n, "WINDOW_UPDATE on idle stream");
     } else if ((inc === 0n)) {
-      return gsReset(st, sid, 1n);
+      return gsResetChecked(st, sid, 1n);
     } else if ((sid === 0n)) {
       const nw = al_wrap((gsconnConnSendWin(st) + inc));
       if ((nw > 2147483647n)) {
@@ -2505,7 +2531,7 @@ export namespace acr_grpc {
     } else if (ss.has(sid)) {
       const nw = al_wrap((gsstreamSendWin((ss.get(sid) ?? null)) + inc));
       if ((nw > 2147483647n)) {
-        return gsReset(st, sid, 3n);
+        return gsResetChecked(st, sid, 3n);
       } else {
         return gsDrain(gsPut(st, sid, gsstreamWithSendWin((ss.get(sid) ?? null), nw)));
       }

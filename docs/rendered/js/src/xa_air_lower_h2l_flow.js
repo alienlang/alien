@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -269,6 +269,9 @@ function xaAirH2lMpKind(k) {
   } else if (al_equal(k, "sym")) {
     return "symbol";
   } else if ((al_equal(k, "fix") ||
+    al_equal(k, "bigint") ||
+    al_equal(k, "int") ||
+    al_equal(k, "number") ||
     al_equal(k, "f64") ||
     al_equal(k, "pair") ||
     al_equal(k, "nil") ||
@@ -290,6 +293,16 @@ function xaAirH2lMpKind(k) {
   } else {
     return null;
   }
+}
+
+/** True for the members of the integer family (`fix`, `bigint`, `int`). */
+function xaAirH2lMpIntFamP(k) {
+  return (al_equal(k, "fix") || (al_equal(k, "bigint") || al_equal(k, "int")));
+}
+
+/** True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`). */
+function xaAirH2lMpNumFamP(k) {
+  return al_or(xaAirH2lMpIntFamP(k), () => (al_equal(k, "f64") || al_equal(k, "number")));
 }
 
 /** True for the members of the list family (`pair`, `nil`, `list`). */
@@ -361,6 +374,10 @@ function xaAirH2lMpMeet(acc, k) {
     return "list";
   } else if ((al_truthy(xaAirH2lMpVecFamP(acc)) && al_truthy(xaAirH2lMpVecFamP(k)))) {
     return "vec";
+  } else if ((al_truthy(xaAirH2lMpIntFamP(acc)) && al_truthy(xaAirH2lMpIntFamP(k)))) {
+    return "int";
+  } else if ((al_truthy(xaAirH2lMpNumFamP(acc)) && al_truthy(xaAirH2lMpNumFamP(k)))) {
+    return "number";
   } else {
     return sym("none");
   }
@@ -448,7 +465,7 @@ function xaAirH2lPropMultiPred(blocks, nb, sc, kindMap) {
   if ((al_len(cset) === 0n)) {
     return kindMap;
   } else {
-    const pk = xaAirH2lMpFix(cands, kindMap, cset, new Map(), al_wrap((al_wrap((3n * al_len(cset))) + 3n)));
+    const pk = xaAirH2lMpFix(cands, kindMap, cset, new Map(), al_wrap((al_wrap((4n * al_len(cset))) + 4n)));
     return xaAirH2lMpMerge(mapKeys(pk), pk, kindMap);
   }
 }

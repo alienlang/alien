@@ -23,7 +23,7 @@ Auditors: the self-contained external audit scoping package (primitive inventory
 Alien's core design invariant is **zero external dependencies** across compilation, linking, and runtime execution:
 
 - **Zero OpenSSL / BoringSSL across all 10 targets:** Static Linux ELF64 binaries (`x86-64-linux`, `aarch64-linux`) are completely libc-free. Library and archive targets (Linux `--lib`, Apple Mach-O, Android NDK, Windows COFF64, `wasm32`) link only the platform system library, never an external crypto library. Zero crypto symbols are linked into a hello-world ELF (`HELLO_WORLD_CRYPTO_SYMS=0`).
-- **Static `--caps none --strict-types` isolation:** **31** pure cryptographic and parser modules compile under `--caps none --strict-types` (including `crypto*`, ML-KEM, ML-DSA, SLH-DSA, HPKE, `crypto_safe`, `asn1`, `x509*`, `pem`, `noise`, `age`, `argon2`, `bech32`, and `webauth*`). The compiler statically proves they perform zero filesystem, network, process-exec, or FFI I/O.
+- **Static `--caps none --strict-types` isolation:** **34** pure cryptographic and parser modules compile under `--caps none --strict-types` (including `crypto*`, ML-KEM, ML-DSA, SLH-DSA, HPKE, `crypto_safe`, `asn1`, `x509*`, `pem`, `noise`, `age`, `argon2`, `bech32`, and `webauth*`). The compiler statically proves they perform zero filesystem, network, process-exec, or FFI I/O.
 - **Hardware-accelerated runtime primitives (`--ct-leaf` audited):**
   - [`src/xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln): x86-64 leaves for AES-128/256-GCM (VAES+VPCLMULQDQ / AES-NI+PCLMULQDQ), AVX2 ChaCha20-Poly1305, SHA-512, Keccak 1x/4x, AVX2 NTT/PQMul, BMI2+ADX/AVX2 Curve25519/Ed25519 and P-256 (`rt_p256_dbl_hw`, `rt_p256_madd_hw`, `rt_fe25519_ed_dbl_hw`, `rt_fe25519_ed_add_hw`, `rt_ecc_lookup_hw` with 64-table P-256 comb & Co-Z Straus), and `bytes-modexp-ct` Montgomery modexp leaves.
   - [`src/xa_comp_aead_simd_x64.aln`](../src/xa_comp_aead_simd_x64.aln): AVX-512 leaves `rt_aead_aes256_gcm_siv_hw` (16-block ZMM VAES + VPCLMULQDQ Montgomery POLYVAL), `rt_sha512_blocks_avx512` (4-word AVX-512VL schedule + 5-cycle rounds), and `rt_aead_chacha20_avx512` (16-block ZMM ChaCha20 + 8-way ZMM Poly1305).
@@ -114,16 +114,16 @@ Run either with `build/alien --strict-types --caps none --lib-dir lib --file <fi
 
 Alien's cryptography assurance is continuously enforced by [`make verify-crypto`](#6-the-make-verify-crypto-gate):
 
-- **Lean 4.36.0 kernel-checked proofs (`27` files in [`bench/verify/crypto/`](../bench/verify/crypto/)):** All pass `run_verify.aln --verify-acr-file` with `0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `Init`/`Std` only, `-DwarningAsError=true`, and 100% `#print axioms` auditing. See the [proof inventory](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) for exact per-file details:
-  - **9 zero-drift `alien-lean` extracted proof pairs:** `Field25519ExtractedProof.lean` (72), `Scalar25519ExtractedProof.lean` (23), `P256ExtractedProof.lean` (53 incl. SafeGCD `divsteps_26_invariants`), `MlKemNttExtractedProof.lean` (57), `MlDsaNttExtractedProof.lean` (87), `AesCtExtractedProof.lean` (67), `Poly1305ExtractedProof.lean` (37), `ChaChaGhashExtractedProof.lean` (55), and `TlsQuicKeyScheduleExtractedProof.lean` (33).
+- **Lean 4.36.0 kernel-checked proofs (`AlienPrelude.lean` + `31` crypto files = `32` files / `1,440` public theorems):** All pass `run_verify.aln --verify-acr-file` with `0 sorry`, `0 axiom`, `0 opaque`, `0 native_decide`, `Init`/`Std` only, `-DwarningAsError=true`, and 100% `#print axioms` auditing. See the [proof inventory](CRYPTO-AUDIT-SCOPE.md#4-lean-4-proof-inventory-extraction-vs-reference-model) for exact per-file details:
+  - **11 zero-drift `alien-lean` extracted proof pairs:** `Field25519ExtractedProof.lean` (72), `Scalar25519ExtractedProof.lean` (23), `P256ExtractedProof.lean` (53 incl. SafeGCD `divsteps_26_invariants`), `MlKemNttExtractedProof.lean` (57), `MlDsaNttExtractedProof.lean` (87), `AesCtExtractedProof.lean` (67), `Poly1305ExtractedProof.lean` (37), `ChaChaGhashExtractedProof.lean` (55), `TlsQuicKeyScheduleExtractedProof.lean` (33), `TlsSansIoExtractedProof.lean` (32), and `NoiseExtractedProof.lean` (28).
   - **9 reference-model proof files:** `Field25519Proofs.lean` (132), `Ed25519Proofs.lean` (71), `Poly1305Proofs.lean` (75), `ChaChaGhashAesProofs.lean` (196), `MlKemProofs.lean` (123), `MlDsaProofs.lean` (17), `SlhDsaProofs.lean` (20, FIPS 205), `TlsAndAsn1Proofs.lean` (70), and `QuicTlsStateProofs.lean` (91).
 - **86,781+ live OpenSSL 3.5.9 / reference-oracle differential checks (`0 mismatches`):**
   - Classical + runtime AEAD (`diff_openssl_fuzz.py`, 41,484), SHA-3 / ML-KEM / hybrids (`diff_pqc_openssl.py`, 42,452), ML-DSA (`diff_mldsa_openssl.py`, 1,080), **FIPS 205 SLH-DSA** (`diff_slhdsa_openssl.py`, 344/344 across all 12 sets), JWKS/JWS (`diff_webauth_jwks_openssl.py`, 96), HPKE/X-Wing (`diff_hpke_xwing.py`, 485), and RFC 8452 AES-256-GCM-SIV (`diff_gcm_siv_openssl.py`, 840).
-  - Additional live OpenSSL checks: 1,289-length HW AEAD v2 sweep (`hw_aead_v2_driver.aln`), ML-DSA X.509 interop (`pqc_x509_ssh_test.aln`), and live OpenSSL TLS 1.3 / QUIC handshakes.
-- **Two-level CT-taint verifier (`alien-ir-verify --ct-check`):** **1,004** checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) (including variable-shift taint and `secret-slot-aead-{seal,open}-into` / `bytes-aes256-gcm-siv` / `bytes-modexp-ct` / keyed HMAC summaries, zero pinned findings) plus **20/20** SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln) across x86-64 and AArch64 at `-O1` and `-O2`.
-- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** **160** end-to-end checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln) covering every x86-64 and AArch64 hardware crypto leaf directly from `-g` ELF bytes, plus 71/71 decoder/taint unit tests.
+  - Additional live OpenSSL checks: 1,289-length HW AEAD v2 sweep (`hw_aead_v2_driver.aln`), ML-DSA X.509 interop (`pqc_x509_ssh_test.aln`), **7/7** live OpenSSL 3.5.9 `libssl` TLS 1.3 sans-I/O interop cases (`tls_sansio_openssl_test.aln`), and live OpenSSL TLS 1.3 / QUIC handshakes.
+- **Two-level CT-taint verifier (`alien-ir-verify --ct-check`):** **1,142** checks in [`tests/crypto/ct_taint_test.aln`](../tests/crypto/ct_taint_test.aln) (including Noise rev 34 AESGCM, QUIC sans-I/O, SHA-512/SHA-384, variable-shift taint, and `secret-slot-aead-{seal,open}-into` / `bytes-aes256-gcm-siv` / `bytes-modexp-ct` / keyed HMAC summaries, zero pinned findings) plus **20/20** SLH-DSA checks in [`tests/crypto/slhdsa_ct_taint_test.aln`](../tests/crypto/slhdsa_ct_taint_test.aln) across x86-64 and AArch64 at `-O1` and `-O2`.
+- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** **162** end-to-end checks in [`tests/crypto/ct_leaf_audit_test.aln`](../tests/crypto/ct_leaf_audit_test.aln) covering every x86-64 and AArch64 hardware crypto leaf directly from `-g` ELF bytes, plus 71/71 decoder/taint unit tests.
 - **Zero-residue `SecretSlot` verification:** [`tests/crypto/secret_slot_residue_test.aln`](../tests/crypto/secret_slot_residue_test.aln) scans live `/proc/self/mem` to confirm zero traffic-key residue on the GC heap and scrubbed slots after wipe.
-- **Hostile CVE fuzzing & repo footgun linting:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) (190 CVE checks + 2,800 fuzz mutations), [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) (31 `--caps none` modules + `HELLO_WORLD_CRYPTO_SYMS=0`), AArch64 SIMD parity (`a64_simd_crypto_test.aln`), Wasm32 parity (`wasm32_crypto_test.aln`), Wycheproof/ACVP-style suites, and `dudect` timing harnesses.
+- **Hostile CVE fuzzing & repo footgun linting:** [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) (190 CVE checks + 2,800 fuzz mutations), [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln) (34 `--caps none` modules + `HELLO_WORLD_CRYPTO_SYMS=0`), AArch64 SIMD parity (`a64_simd_crypto_test.aln`), Wasm32 parity (`wasm32_crypto_test.aln`, 21 transcript pins + HS256 tree-shaking budget), Wycheproof/ACVP-style suites, and `dudect` timing harnesses.
 
 ---
 
@@ -201,11 +201,11 @@ Alien's built-in primitives are **not** FIPS 140-3, FIPS 140-2, or Common Criter
 
 ### 3. Known Side-Channel Gaps (Explicitly Tracked & Actively Being Closed)
 
-- **Hand-emitted assembly leaves sit outside MIR CT-taint:** Machine-code leaves in `src/xa_comp_aead_{x64,simd_x64,a64}.aln` never pass through MIR, so [`alien-ir-verify --ct-leaf`](#machine-code-leaf-audit---ct-leaf) audits their emitted ELF bytes directly (`160` checks across x86-64 + AArch64). General-purpose register residue (outside ECC leaves and AArch64 `x30`/ECB key regs) and per-instruction latency beyond divides/bit-scans are not modeled.
-- **Unreached high-level drivers:** `alien-ir-verify --ct-check` has zero pinned findings (`1,004` + `20` checks), including field-sensitive struct slots (`EdPoint`, `DecapsKey`, `SignState`). The ML-KEM re-encryption step inside decapsulation, the ML-DSA rejection-loop driver, and `wasm32` code generation are not covered by CT-taint and rest on construction, review, and differential/`dudect` testing.
+- **Hand-emitted assembly leaves sit outside MIR CT-taint:** Machine-code leaves in `src/xa_comp_aead_{x64,simd_x64,a64}.aln` never pass through MIR, so [`alien-ir-verify --ct-leaf`](#machine-code-leaf-audit---ct-leaf) audits their emitted ELF bytes directly (`162` checks across x86-64 + AArch64). General-purpose register residue (outside ECC leaves and AArch64 `x30`/ECB key regs) and per-instruction latency beyond divides/bit-scans are not modeled.
+- **Unreached high-level drivers:** `alien-ir-verify --ct-check` has zero pinned findings (`1,142` + `20` checks), including field-sensitive struct slots (`EdPoint`, `DecapsKey`, `SignState`). The ML-KEM re-encryption step inside decapsulation, the ML-DSA rejection-loop driver, and `wasm32` code generation are not covered by CT-taint and rest on construction, review, and differential/`dudect` testing.
 - **`dudect` is statistical sampling, not proof:** Timing rows in `ct_dudect_harness.aln` and `ct_dudect_linked.aln` are informational; only the intentional non-CT positive control gates CI.
 - **TLS / QUIC scope:** TLS 1.3 has no 0-RTT and does not negotiate composite certificates; QUIC is a subset implementation.
-- **Direct Lean extraction covers algebraic and key-schedule cores, not the entire compiler/runtime:** 9 bridge modules are directly extracted via `alien-lean` with zero-drift checks, while higher-level protocol and SLH-DSA proofs model the shipped algorithms in Lean.
+- **Direct Lean extraction covers algebraic and key-schedule cores, not the entire compiler/runtime:** **11** bridge modules are directly extracted via `alien-lean` with zero-drift checks, while higher-level protocol and SLH-DSA proofs model the shipped algorithms in Lean.
 
 ### 4. Garbage-Collected Memory & Secret Zeroization
 
@@ -303,7 +303,7 @@ Compile and run with strict types and zero capabilities:
 ```bash
 build/alien-ir-verify --file prog.aln --ct-check ed-reduce64-ct:0s --ct-check ct-select-bytes:0x,1s,2s
 build/alien-ir-verify --arch aarch64 --file prog.aln --ct-check ed-reduce64-ct:0s
-build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main      # 1,004 checks
+build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/ct_taint_test.aln --run main      # 1,142 checks
 build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/slhdsa_ct_taint_test.aln --run main # 20 SLH-DSA checks
 ```
 
@@ -333,7 +333,7 @@ build/alien-ir-verify --file examples/crypto_ct_verified.aln --ct-check insecure
 build/alien --file prog.aln --bin prog -g [--target aarch64-linux]
 build/alien-ir-verify --ct-leaf prog
 build/alien-ir-verify --ct-leaf-hex "488b07 4885c0 7400 c3"            # fails: secret jz
-build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main   # 160 checks
+build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run main   # 162 checks
 ```
 
 ---
@@ -342,14 +342,14 @@ build/alien --strict-types -O2 --file tests/crypto/ct_leaf_audit_test.aln --run 
 
 `make verify-crypto` ([`tests/crypto/run_verify_crypto.aln`](../tests/crypto/run_verify_crypto.aln)) is the canonical CI gate for Alien's cryptography stack. Set `VERIFY_CRYPTO_STRICT=1` so **any** `[SKIP]` fails closed.
 
-- **1. Lean 4.36.0 Proof & Extraction Gate (`make verify-crypto-lean`):** Verifies `AlienPrelude.lean` + all **27** files in [`bench/verify/crypto/`](../bench/verify/crypto/) in parallel (`0 sorry`, `0 axiom`, `#print axioms` audited), live extraction drift checks, and negative hand-edit rejections.
+- **1. Lean 4.36.0 Proof & Extraction Gate (`make verify-crypto-lean`):** Verifies `AlienPrelude.lean` + all **31** files in [`bench/verify/crypto/`](../bench/verify/crypto/) (**32** files / **1,440** public theorems) in parallel (`0 sorry`, `0 axiom`, `#print axioms` audited), **8/8** live extraction drift checks, and **7/7** negative hand-edit rejections.
 - **2. Pure & Linked Crypto Suites (`run_pkg_test.aln crypto`):** Compiles pure `--caps none --strict-types` modules standalone and runs functional, Wycheproof-style, ACVP-style, P-256, SLH-DSA (18 offline KATs), SHA-256/512 HW parity, BLAKE2b, SHA-1, and `dudect` suites across `-O1`, `-O2`, GC64K, and AArch64 QEMU.
-- **3. Hardening, `SecretSlot`, HW AEAD v2 & PQ X.509:** Runs `adversarial_cve_suite.aln`, `aes_ct_test.aln`, `csprng_secret_test.aln`, `secret_slot_residue_test.aln` (live `/proc/self/mem` scan), `hw_aead_v2_driver.aln`, `a64_simd_crypto_test.aln`, `pqc_x509_ssh_test.aln`, `wasm32_crypto_test.aln`, `user_ct_ergonomics_test.aln`, and `crypto_safe_static_test.aln`.
+- **3. Hardening, `SecretSlot`, HW AEAD v2 & PQ X.509:** Runs `adversarial_cve_suite.aln`, `aes_ct_test.aln`, `csprng_secret_test.aln`, `secret_slot_residue_test.aln` (live `/proc/self/mem` scan), `secret_slot_mt_lib_test.aln`, `tls_sansio_openssl_test.aln` (7/7 live OpenSSL `libssl` interop), `hw_aead_v2_driver.aln`, `a64_simd_crypto_test.aln`, `pqc_x509_ssh_test.aln`, `wasm32_crypto_test.aln` (21 transcript pins + HS256 tree-shaking budget), `user_ct_ergonomics_test.aln`, and `crypto_safe_static_test.aln`.
 - **4. `dudect` Positive Control:** Runs [`tests/crypto/ct_dudect_harness.aln`](../tests/crypto/ct_dudect_harness.aln) and gates on non-CT control detection.
 - **5. Live OpenSSL 3.5.9 Differential Fuzzers:** Runs `diff_openssl_fuzz.py`, `diff_pqc_openssl.py`, `diff_mldsa_openssl.py`, `diff_slhdsa_openssl.py` (344/344 checks), `diff_webauth_jwks_openssl.py`, `diff_hpke_xwing.py`, `diff_gcm_siv_openssl.py`, and `diff_aes_gcm_any_iv_openssl.py` (**0 mismatches**).
-- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**1,004** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**160** checks + 71 unit tests).
+- **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**1,142** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**162** checks + 96 unit tests).
 - **7. Post-Quantum ACR TLS 1.3 & QUIC:** Runs `t63_acr_tls_aes256_mldsa_pq.aln` and `t64_acr_quic_pq_hw_aead.aln` on x86-64 (`-O1`, `-O2`) and AArch64 (`qemu-aarch64`) with live OpenSSL interop.
-- **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing **31** pure `--caps none` modules, `HELLO_WORLD_CRYPTO_SYMS=0`, and Web Live import-size budgets.
+- **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing **34** pure `--caps none` modules, `HELLO_WORLD_CRYPTO_SYMS=0`, and Web Live import-size budgets (`684,232 <= 819,200 B`).
 
 ```bash
 # Lean 4 proof & extraction provenance gate only (zero python3; also run by `make verify`)
@@ -397,3 +397,4 @@ Alien is **faster or equal to both OpenSSL 3.5.9 and Go 1.27.3 on all 16/16 work
   - `SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **2,674 ops/s** vs OpenSSL 1,416 (**1.89x**), Sign **100.6 ops/s** vs OpenSSL 60.3 (**1.67x**), Verify **1,793 ops/s** vs OpenSSL 968 (**1.85x**)
   - `SLH-DSA-SHAKE-128f` (FIPS 205, pure `--caps none` + 4-lane AVX2 Keccak): Keygen **677 ops/s** vs OpenSSL 489 (**1.38x**), Sign **25.6 ops/s** vs OpenSSL 20.9 (**1.22x**), Verify **433 ops/s** vs OpenSSL 343 (**1.26x**)
   - `SLH-DSA-SHA2-256f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **661 ops/s** vs OpenSSL 362 (**1.83x**), Sign **21.8 ops/s** vs OpenSSL 16.2 (**1.35x**), Verify **919 ops/s** vs OpenSSL 613 (**1.50x**)
+  - `TLS 1.3 SansIO` ([`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), 8/8 `#1` vs OpenSSL 3.5.9): 1-RTT X25519 **3,977 ops/s** (**1.64x**), PQ `X25519MLKEM768` **2,173 ops/s** (**1.32x**), HRR+cookie **3,169 ops/s** (**1.39x**), mTLS PQ **2,033 ops/s** (**1.62x**), 16 KiB AES-128-GCM **6,931 MB/s** (**1.54x**), 1200 B AES-128-GCM **1,663 MB/s** (**1.56x**), 16 KiB AES-256-GCM **5,976 MB/s** (**1.44x**), and 16 KiB ChaCha20-Poly1305 **2,006 MB/s** (**1.44x**)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4494,6 +4494,48 @@ func xaAirH2lEmitF64ToInt(rtn any, xOp any, kf any, dst any, st any) any {
 	return xaAirH2lOpenBlk(jblk, []any{[]any{dst, "val", nil}}, nil, st4)
 }
 
+// Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
+// conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+func xaAirH2lEmitF64Num(numOp any, dst any, facts any, attrs any, st any) any {
+	src := xaAirH2lStSrc(st)
+	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{numOp}, st)
+	w := alHead(wr)
+	tgr := xaAirH2lEmitFresh(
+		"i64",
+		"l.and",
+		[]any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 7}},
+		alTail(wr),
+	)
+	ifr := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(tgr)}, []any{alSym("imm-i"), 0}},
+		alTail(tgr),
+	)
+	brf := xaAirH2lFreshBlk(alTail(ifr))
+	fblk := alHead(brf)
+	brs := xaAirH2lFreshBlk(alTail(brf))
+	sblk := alHead(brs)
+	brj := xaAirH2lFreshBlk(alTail(brs))
+	jblk := alHead(brj)
+	fvr := xaAirH2lFreshVal(alTail(brj))
+	f_res := alHead(fvr)
+	st1 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(ifr), fblk, nil, sblk, nil, src), alTail(fvr))
+	st2 := xaAirH2lOpenBlk(fblk, nil, nil, st1)
+	sr := xaAirH2lEmitFresh("i64", "l.sar", []any{[]any{alSym("var"), w}, []any{alSym("imm-i"), 3}}, st2)
+	cvr := xaAirH2lEmitFresh("f64", "l.cvt.f64.i64", []any{[]any{alSym("var"), alHead(sr)}}, alTail(sr))
+	st3 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(cvr)}, src), alTail(cvr))
+	st4 := xaAirH2lOpenBlk(sblk, nil, []any{"cold"}, st3)
+	uvr := xaAirH2lEmitFresh("f64", "call.rt", []any{[]any{alSym("imm-sym"), "rt_f64_unbox"}, numOp}, st4)
+	st5 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, []any{alHead(uvr)}, src), alTail(uvr))
+	st6 := xaAirH2lOpenBlk(jblk, []any{[]any{f_res, "f64", nil}}, nil, st5)
+	if ((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st6)))) {
+		return xaAirH2lStSetF64map(st6, xaSbPut(dst, f_res, xaAirH2lStF64map(st6)))
+	} else {
+		return alTail(xaAirH2lBoxF64To(f_res, dst, facts, attrs, st6))
+	}
+}
+
 // Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 // fixnum convert or cold `rt_b_f64` + unbox).
 func xaAirH2lEmitF64DynUnboxed(numOp any, dst any, st any) any {
@@ -5909,8 +5951,12 @@ func xaAirH2lLowerRtNumber(ins any, dsts any, origArgs any, args any, facts any,
 				return xaAirH2lArgFixP(1, ak1, origArgs, args, kmap, valtbl, blocks)
 			},
 		)
+		nonStr := ((!(alTruthy(xaAirH2lOpMayBeKindP(nth(1, origArgs), kmap, valtbl, blocks, "string")))) ||
+			(!(alTruthy(xaAirH2lOpMayBeKindP(nth(1, args), kmap, valtbl, blocks, "string")))))
 		if alTruthy(kfix1) {
 			return xaAirH2lEmitF64FromFix(nth(1, args), bConst, dst, facts, attrs, st0)
+		} else if alTruthy(nonStr) {
+			return xaAirH2lEmitF64Num(nth(1, args), dst, facts, attrs, st0)
 		} else if ((!(dst == nil)) && alTruthy(xaSbHasP(dst, xaAirH2lStElidebox(st0)))) {
 			return xaAirH2lEmitF64DynUnboxed(nth(1, args), dst, st0)
 		} else {

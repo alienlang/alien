@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 26 structs | 133 effectful]
+# [Alien pure view (python) | 231 fns, 26 structs | 134 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -554,8 +554,7 @@ class AcrGrpc__GsInState:
     err: tuple[int, str] | None
     waiter: tuple[Pid[AcrGrpc__GsAck], int] | None
 
-# Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-# response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
+# Per-stream server state: path, headers, chunks, windows, response queue, trailers, deadline, clen, and input.
 @dataclass(frozen=True)
 class AcrGrpc__GsStream:
     path: str
@@ -576,6 +575,8 @@ class AcrGrpc__GsStream:
     waiter: tuple[Pid[AcrGrpc__GsAck], int] | None
     deadline: int
     rx_at: int
+    clen: int
+    data_bytes: int
     in_: AcrGrpc__GsInState
 
 # Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
@@ -1008,6 +1009,16 @@ def acr_grpc__gs_drop(st: AcrGrpc__GsConn, sid: int) -> AcrGrpc__GsConn:
 # !caps: (!actors !e)
 def acr_grpc__gs_reset(st: AcrGrpc__GsConn, sid: int, err_code: int) -> AcrGrpc__GsConn:
     return acr_grpc__gs_drop(acr_grpc__gs_push(st, h2.acr_h2_frame_rst_stream(sid, err_code)), sid)
+
+# Reset stream sid while counting against the rapid-reset / MadeYouReset flood budget (GOAWAY ENHANCE_YOUR_CALM).
+# local
+# !caps: (!io !actors !try !e)
+def acr_grpc__gs_reset_checked(st: AcrGrpc__GsConn, sid: int, err_code: int) -> AcrGrpc__GsConn | None:
+    fl = gc.gs_flood_reset(acr_grpc__gsconn_flood(st))
+    if (fl is None):
+        return acr_grpc__gs_fatal(st, 11, "rapid reset flood")
+    else:
+        return acr_grpc__gs_reset(acr_grpc__gsconn_with_flood(st, fl), sid, err_code)
 
 # Send an HTTP-level error response (no gRPC status) and end the stream.
 # local
@@ -1820,15 +1831,18 @@ def acr_grpc__gs_dispatch(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream) -
 # (dispatching immediately when the HEADERS already ended the stream).
 # local
 # !caps: (!io !actors !e !try)
-def acr_grpc__gs_open_stream(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[str, str]], es: bool, at_ns: int) -> AcrGrpc__GsConn:
+def acr_grpc__gs_open_stream(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[str, str]], es: bool, at_ns: int) -> AcrGrpc__GsConn | None:
     r = gc.gs_req_hdrs(pairs)
     ps = gc.gsreqhdrs_pseudo(r)
     hs = gc.gsreqhdrs_headers(r)
     path = al_map_get_or(ps, ":path", "")
     tmo_s = al_map_get_or(hs, "grpc-timeout", "")
     enc = al_map_get_or(hs, "grpc-encoding", "identity")
+    clen = gc.gs_hdr_clen(hs)
     if (not al_equal(gc.gsreqhdrs_err(r), "")):
-        return acr_grpc__gs_push(st, h2.acr_h2_frame_rst_stream(sid, 1))
+        return acr_grpc__gs_reset_checked(st, sid, 1)
+    elif (al_truthy(es) and (clen > 0)):
+        return acr_grpc__gs_reset_checked(st, sid, 1)
     elif (not al_equal(ps.get(":method"), "POST")):
         return acr_grpc__gs_reject_http(st, sid, es, 405)
     elif (not al_truthy(gc.grpc_content_type_p(al_map_get_or(hs, "content-type", "")))):
@@ -1862,10 +1876,15 @@ def acr_grpc__gs_open_stream(st: AcrGrpc__GsConn, sid: int, pairs: list[tuple[st
             None,
             acr_grpc__gs_deadline(st, hs, at_ns),
             at_ns,
+            clen,
+            0,
             acr_grpc__make_gsinstate(stream_in, gs.grpc_input_empty(), gs.mq_empty(), None, None)
         )
         st1 = acr_grpc__gs_put(st, sid, s)
-        if al_truthy(acr_grpc__gs_expired_p(s, net.acr_monotonic_ns())):
+        if ((not al_truthy(stream_in)) and
+            (clen > al_wrap((acr_grpc__grpcserveropts_max_recv(acr_grpc__gsconn_opts(st)) + 5)))):
+            return acr_grpc__gs_reject(st1, sid, es, 8, "request exceeds max receive message size")
+        elif al_truthy(acr_grpc__gs_expired_p(s, net.acr_monotonic_ns())):
             return acr_grpc__gs_expire(st1, sid, s)
         elif al_truthy(stream_in):
             if (acr_grpc__gs_busy_handlers(st1) >= acr_grpc__grpcserveropts_max_streams(acr_grpc__gsconn_opts(st1))):
@@ -1890,11 +1909,14 @@ def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: b
         if (sid in ss):
             s = ss.get(sid)
             if al_truthy(acr_grpc__gsstream_remote_closed(s)):
-                return acr_grpc__gs_reset(st1, sid, 5)
+                return acr_grpc__gs_reset_checked(st1, sid, 5)
             elif (not al_truthy(es)):
-                return acr_grpc__gs_reset(st1, sid, 1)
+                return acr_grpc__gs_reset_checked(st1, sid, 1)
             elif (not al_equal(gc.gsreqhdrs_err(gc.gs_parse_hdrs(pairs, True, None, gc.make_gsreqhdrs("", {}, {}), {})), "")):
-                return acr_grpc__gs_reset(st1, sid, 1)
+                return acr_grpc__gs_reset_checked(st1, sid, 1)
+            elif ((acr_grpc__gsstream_clen(s) >= 0) and
+                (not al_num_eq(acr_grpc__gsstream_data_bytes(s), acr_grpc__gsstream_clen(s)))):
+                return acr_grpc__gs_reset_checked(st1, sid, 1)
             elif al_truthy(acr_grpc__gsstream_finished(s)):
                 return acr_grpc__gs_put(st1, sid, acr_grpc__gsstream_with_remote_closed(s, True))
             elif al_truthy(acr_grpc__gsinstate_active(acr_grpc__gsstream_in(s))):
@@ -1905,17 +1927,17 @@ def acr_grpc__gs_finish_headers(st: AcrGrpc__GsConn, sid: int, block: str, es: b
         elif al_num_eq((sid & 1), 0):
             return acr_grpc__gs_fatal(st1, 1, "even stream id from client")
         elif (sid <= acr_grpc__gsconn_last_sid(st1)):
-            return acr_grpc__gs_push(st1, h2.acr_h2_frame_rst_stream(sid, 5))
+            return acr_grpc__gs_fatal(st1, 1, "HEADERS on closed or non-increasing stream ID")
         else:
             st2 = acr_grpc__gsconn_with_flood(
                 acr_grpc__gsconn_with_last_sid(st1, sid),
                 gc.gs_flood_open(acr_grpc__gsconn_flood(st1))
             )
             if al_truthy(acr_grpc__gsconn_goaway_in(st2)):
-                return acr_grpc__gs_push(st2, h2.acr_h2_frame_rst_stream(sid, 7))
+                return acr_grpc__gs_reset_checked(st2, sid, 7)
             elif ((al_len(acr_grpc__gsconn_streams(st2)) >= acr_grpc__grpcserveropts_max_streams(acr_grpc__gsconn_opts(st2))) or
                 (acr_grpc__gs_busy_handlers(st2) >= acr_grpc__grpcserveropts_max_streams(acr_grpc__gsconn_opts(st2)))):
-                return acr_grpc__gs_push(st2, h2.acr_h2_frame_rst_stream(sid, 7))
+                return acr_grpc__gs_reset_checked(st2, sid, 7)
             else:
                 return acr_grpc__gs_open_stream(st2, sid, pairs, es, at_ns)
     else:
@@ -2000,14 +2022,14 @@ def acr_grpc__gs_rx_credit(st: AcrGrpc__GsConn, n: int) -> AcrGrpc__GsConn:
 # Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
 # enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
 # local
-# !caps: (!actors !e)
-def acr_grpc__gs_on_data_stream(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream, data: str, n: int, es: bool, at_ns: int) -> AcrGrpc__GsConn:
+# !caps: (!io !actors !try !e)
+def acr_grpc__gs_on_data_stream(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStream, data: str, n: int, es: bool, at_ns: int) -> AcrGrpc__GsConn | None:
     in_ = acr_grpc__gsstream_in(s)
     pw = acr_grpc__gsinstate_waiter(in_)
     base_buf = gs.grpc_buf_sub(acr_grpc__gsconn_buf_bytes(st), acr_grpc__gsstream_recv_bytes(s))
     if ((pw is None) and
         (al_wrap((acr_grpc__gsconn_buf_bytes(st) + al_len(data))) > gs.grpc_max_conn_buf())):
-        return acr_grpc__gs_reset(st, sid, 11)
+        return acr_grpc__gs_reset_checked(st, sid, 11)
     else:
         fr = gs.grpc_feed_frames(
             acr_grpc__gsinstate_buf(in_),
@@ -2032,7 +2054,7 @@ def acr_grpc__gs_on_data_stream(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStr
         new_held = gs.grpc_in_buffered(gs.grpcfeedres_buf(fr), tail(pop_res))
         nbuf = al_wrap((base_buf + new_held))
         if (nbuf > gs.grpc_max_conn_buf()):
-            return acr_grpc__gs_reset(st, sid, 11)
+            return acr_grpc__gs_reset_checked(st, sid, 11)
         else:
             in1 = acr_grpc__make_gsinstate(
                 True,
@@ -2072,7 +2094,7 @@ def acr_grpc__gs_on_data_stream(st: AcrGrpc__GsConn, sid: int, s: AcrGrpc__GsStr
                 return st1
 
 # Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
-# buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
+# buffer caps, content-length, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
 # local
 # !caps: (!io !actors !e !try)
 def acr_grpc__gs_on_data(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) -> AcrGrpc__GsConn | None:
@@ -2093,56 +2115,61 @@ def acr_grpc__gs_on_data(st: AcrGrpc__GsConn, frame: h2.H2frame, at_ns: int) -> 
         elif (s0 is None):
             return st0
         elif al_truthy(acr_grpc__gsstream_remote_closed(s0)):
-            return acr_grpc__gs_reset(st0, sid, 5)
+            return acr_grpc__gs_reset_checked(st0, sid, 5)
         elif (al_wrap((acr_grpc__gsstream_recv_win(s0) - n)) < 0):
-            return acr_grpc__gs_reset(st0, sid, 3)
+            return acr_grpc__gs_reset_checked(st0, sid, 3)
         elif al_truthy(acr_grpc__gsstream_finished(s0)):
             return acr_grpc__gs_put(st0, sid, acr_grpc__gsstream_with_remote_closed(
                 acr_grpc__gsstream_with_recv_win(s0, al_wrap((acr_grpc__gsstream_recv_win(s0) - n))),
                 es
             ))
-        elif al_truthy(acr_grpc__gsinstate_active(acr_grpc__gsstream_in(s0))):
-            return acr_grpc__gs_on_data_stream(st0, sid, s0, gc.strip_data(flags, payload), n, es, at_ns)
         else:
-            s = s0
             data = gc.strip_data(flags, payload)
             dlen = al_len(data)
-            total = al_wrap((acr_grpc__gsstream_recv_bytes(s) + dlen))
-            nbuf = al_wrap((acr_grpc__gsconn_buf_bytes(st0) + dlen))
-            if (total > al_wrap((acr_grpc__grpcserveropts_max_recv(acr_grpc__gsconn_opts(st0)) + 5))):
-                return acr_grpc__gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
-            elif (nbuf > gs.grpc_max_conn_buf()):
-                return acr_grpc__gs_reset(st0, sid, 11)
+            dtot = al_wrap((acr_grpc__gsstream_data_bytes(s0) + dlen))
+            clen = acr_grpc__gsstream_clen(s0)
+            s = acr_grpc__gsstream_with_data_bytes(s0, dtot)
+            if ((clen >= 0) and ((dtot > clen) or (al_truthy(es) and (not al_num_eq(dtot, clen))))):
+                return acr_grpc__gs_reset_checked(st0, sid, 1)
+            elif al_truthy(acr_grpc__gsinstate_active(acr_grpc__gsstream_in(s))):
+                return acr_grpc__gs_on_data_stream(st0, sid, s, data, n, es, at_ns)
             else:
-                un = al_wrap((acr_grpc__gsstream_unacked(s) + n))
-                credit = (al_bool((not al_truthy(es))) and al_bool((un >= al_wrap((acr_grpc__gs_stream_window() // 4)))))
-                s1 = acr_grpc__gsstream_with_rx_at(
-                    acr_grpc__gsstream_with_remote_closed(
-                        acr_grpc__gsstream_with_unacked(
-                            acr_grpc__gsstream_with_recv_win(
-                                acr_grpc__gsstream_with_recv_bytes(
-                                    acr_grpc__gsstream_with_chunks(
-                                        s,
-                                        (cons(data, acr_grpc__gsstream_chunks(s)) if (dlen > 0) else acr_grpc__gsstream_chunks(s))
-                                    ),
-                                    total
-                                ),
-                                al_wrap((al_wrap((acr_grpc__gsstream_recv_win(s) - n)) + (un if al_truthy(credit) else 0)))
-                            ),
-                            (0 if al_truthy(credit) else un)
-                        ),
-                        es
-                    ),
-                    (at_ns if (dlen > 0) else acr_grpc__gsstream_rx_at(s))
-                )
-                st1 = acr_grpc__gs_put(acr_grpc__gs_rx_credit(acr_grpc__gsconn_with_buf_bytes(
-                    (acr_grpc__gs_push(st0, h2.acr_h2_frame_window_update(sid, un)) if al_truthy(credit) else st0),
-                    nbuf
-                ), dlen), sid, s1)
-                if al_truthy(es):
-                    return acr_grpc__gs_dispatch(st1, sid, s1)
+                total = al_wrap((acr_grpc__gsstream_recv_bytes(s) + dlen))
+                nbuf = al_wrap((acr_grpc__gsconn_buf_bytes(st0) + dlen))
+                if (total > al_wrap((acr_grpc__grpcserveropts_max_recv(acr_grpc__gsconn_opts(st0)) + 5))):
+                    return acr_grpc__gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
+                elif (nbuf > gs.grpc_max_conn_buf()):
+                    return acr_grpc__gs_reset_checked(st0, sid, 11)
                 else:
-                    return st1
+                    un = al_wrap((acr_grpc__gsstream_unacked(s) + n))
+                    credit = (al_bool((not al_truthy(es))) and al_bool((un >= al_wrap((acr_grpc__gs_stream_window() // 4)))))
+                    s1 = acr_grpc__gsstream_with_rx_at(
+                        acr_grpc__gsstream_with_remote_closed(
+                            acr_grpc__gsstream_with_unacked(
+                                acr_grpc__gsstream_with_recv_win(
+                                    acr_grpc__gsstream_with_recv_bytes(
+                                        acr_grpc__gsstream_with_chunks(
+                                            s,
+                                            (cons(data, acr_grpc__gsstream_chunks(s)) if (dlen > 0) else acr_grpc__gsstream_chunks(s))
+                                        ),
+                                        total
+                                    ),
+                                    al_wrap((al_wrap((acr_grpc__gsstream_recv_win(s) - n)) + (un if al_truthy(credit) else 0)))
+                                ),
+                                (0 if al_truthy(credit) else un)
+                            ),
+                            es
+                        ),
+                        (at_ns if (dlen > 0) else acr_grpc__gsstream_rx_at(s))
+                    )
+                    st1 = acr_grpc__gs_put(acr_grpc__gs_rx_credit(acr_grpc__gsconn_with_buf_bytes(
+                        (acr_grpc__gs_push(st0, h2.acr_h2_frame_window_update(sid, un)) if al_truthy(credit) else st0),
+                        nbuf
+                    ), dlen), sid, s1)
+                    if al_truthy(es):
+                        return acr_grpc__gs_dispatch(st1, sid, s1)
+                    else:
+                        return st1
 
 # Add delta to every stream send window, reporting whether any exceeds 2^31 - 1.
 # local
@@ -2204,7 +2231,7 @@ def acr_grpc__gs_on_window_update(st: AcrGrpc__GsConn, sid: int, inc: int) -> Ac
     elif (al_num_eq(inc, 0) and (not (sid in ss)) and al_truthy(acr_grpc__gs_idle_sid_p(st, sid))):
         return acr_grpc__gs_fatal(st, 1, "WINDOW_UPDATE on idle stream")
     elif al_num_eq(inc, 0):
-        return acr_grpc__gs_reset(st, sid, 1)
+        return acr_grpc__gs_reset_checked(st, sid, 1)
     elif al_num_eq(sid, 0):
         nw = al_wrap((acr_grpc__gsconn_conn_send_win(st) + inc))
         if (nw > 2147483647):
@@ -2214,7 +2241,7 @@ def acr_grpc__gs_on_window_update(st: AcrGrpc__GsConn, sid: int, inc: int) -> Ac
     elif (sid in ss):
         nw = al_wrap((acr_grpc__gsstream_send_win(ss.get(sid)) + inc))
         if (nw > 2147483647):
-            return acr_grpc__gs_reset(st, sid, 3)
+            return acr_grpc__gs_reset_checked(st, sid, 3)
         else:
             return acr_grpc__gs_drain(acr_grpc__gs_put(st, sid, acr_grpc__gsstream_with_send_win(ss.get(sid), nw)))
     elif al_truthy(acr_grpc__gs_idle_sid_p(st, sid)):

@@ -79,6 +79,8 @@
     ((fx< (opt-int m "--tmax" 1 2048) 0) "--tmax must be a supported token bucket in [1, 2048]")
     ((not (fx= (tp4/tp4-ceil-bucket (opt-int m "--tmax" 1 2048)) (opt-int m "--tmax" 1 2048)))
      "--tmax must be a supported token bucket (1 2 4 8 16 32 48 64 80 96 112 128 160 192 256 384 512 544 576 640 768 1024 1536 2048)")
+    ((fx= (len (opt-str m "--rt-bin")) 0) "--rt-bin must be a non-empty path")
+    ((fx= (len (opt-str m "--alien-bin")) 0) "--alien-bin must be a non-empty path")
     (t nil)))
 
 ;; True for the native 4-GPU TP4 engines that this CLI launches live.
@@ -210,9 +212,11 @@
                                "--file" "tools/scripts/alien-ml-serve.aln" "--out-elf" elf) "")))
     (if (not (fx= (at b 0) 0))
       (progn (print-err (cat "alien-ml-serve: error: ACR build failed: " (at b 2) (at b 1))) 1)
-      (let ((ph (proc-spawn (append (list "/usr/bin/env" "ALIEN_SERVE_ACR_CHILD=1" "ALIEN_ML_SHM=0"
-                                          (cat "CUDA_VISIBLE_DEVICES=" (sh/getenv-or "CUDA_VISIBLE_DEVICES" "0,1,2,3")) elf)
-                                    (cdr (sys-argv))))))
+      (let* ((cvd0 (sh/getenv-or "CUDA_VISIBLE_DEVICES" ""))
+             (cvd (if (fx> (len cvd0) 0) cvd0 "0,1,2,3"))
+             (ph (proc-spawn (append (list "/usr/bin/env" "ALIEN_SERVE_ACR_CHILD=1" "ALIEN_ML_SHM=0"
+                                           (cat "CUDA_VISIBLE_DEVICES=" cvd) elf)
+                                     (cdr (sys-argv))))))
         (forward-lines! ph)
         (proc-wait ph)))))
 

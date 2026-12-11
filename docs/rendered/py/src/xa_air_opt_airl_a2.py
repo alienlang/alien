@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2750,7 +2750,7 @@ def xa_air_ipa2_scan_data(stk, esc_m):
         else:
             return xa_air_ipa2_scan_data(cons(head(x), cons(tail(x), r)), esc_m)
 
-# Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+# Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 # local
 def xa_air_ipa2_esc_ops(ops, esc_m):
     if (ops is None):
@@ -2759,7 +2759,10 @@ def xa_air_ipa2_esc_ops(ops, esc_m):
         op = head(ops)
         tg = (head(op) if pairp(op) else None)
         if al_eq(tg, sym("imm-sym")):
-            return xa_air_ipa2_esc_ops(tail(ops), map_put(esc_m, str(nth(1, op)), True))
+            s = str(nth(1, op))
+            pt = xa_air_wproof_partner(s)
+            e1 = map_put(esc_m, s, True)
+            return xa_air_ipa2_esc_ops(tail(ops), (e1 if (pt is None) else map_put(e1, pt, True)))
         elif al_eq(tg, sym("blk-ref")):
             return xa_air_ipa2_esc_ops(xa_append_fast(nth(2, op), tail(ops)), esc_m)
         elif al_eq(tg, sym("sw-arm")):
@@ -2955,6 +2958,22 @@ def xa_air_ipa_pl_check_args(args, key_pfx, idx: int, arity: int, lm, m, chg):
         was = al_bool((not (m.get(k) is None)))
         return xa_air_ipa_pl_check_args((tail(args) if pairp(args) else None), key_pfx, al_wrap((idx + 1)), arity, lm, (map_del(m, k) if (al_truthy(was) and (not al_truthy(ok))) else m), (chg if al_truthy(chg) else (al_bool((not al_truthy(ok))) if al_truthy(was) else None)))
 
+# Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+# local
+def xa_air_ipa_pl_check_site(tgt, args, cands, lm, nppl, chg):
+    cfn = cands.get(tgt)
+    pr1 = (
+        cons(nppl, chg)
+        if (cfn is None)
+        else xa_air_ipa_pl_check_args(args, (tgt + ":"), 0, xa_list_len(xa_air_fn_params(cfn)), lm, nppl, chg)
+    )
+    pt = xa_air_wproof_partner(tgt)
+    pfn = (None if (pt is None) else cands.get(pt))
+    if (pfn is None):
+        return pr1
+    else:
+        return xa_air_ipa_pl_check_args(args, (pt + ":"), 0, xa_list_len(xa_air_fn_params(pfn)), lm, head(pr1), tail(pr1))
+
 # Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 # local
 def xa_air_ipa_pl_insts(insts, i: int, n: int, cands, rpl, lm, nppl, chg):
@@ -2975,8 +2994,8 @@ def xa_air_ipa_pl_insts(insts, i: int, n: int, cands, rpl, lm, nppl, chg):
         cfn = (None if (tgt is None) else cands.get(tgt))
         pr = (
             cons(nppl, chg)
-            if (cfn is None)
-            else xa_air_ipa_pl_check_args(tail(args), (tgt + ":"), 0, xa_list_len(xa_air_fn_params(cfn)), lm, nppl, chg)
+            if (tgt is None)
+            else xa_air_ipa_pl_check_site(tgt, tail(args), cands, lm, nppl, chg)
         )
         is_pl = (None if (not al_truthy(one)) else (True if (al_equal(op, "h.const") and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-nil"))) else (xa_air_ipa_pl_op_p(nth(1, args), lm) if (al_equal(op, "h.cons") and pairp(args) and pairp(tail(args))) else (xa_air_ipa_pl_op_p(head(args), lm) if ((al_equal(op, "h.cdr") or al_equal(op, "h.refine")) and pairp(args)) else (al_bool((not (rpl.get(tgt) is None))) if (not (cfn is None)) else None)))))
         return xa_air_ipa_pl_insts(insts, al_wrap((i + 1)), n, cands, rpl, (map_put(lm, d0, True) if al_truthy(is_pl) else lm), head(pr), tail(pr))
@@ -3035,8 +3054,8 @@ def xa_air_ipa_pl_blk(fn, b, cands, ppl, rpl, bpl, nppl, nrpl, nbpl, chg, lm):
     cfn = (None if (tgt is None) else cands.get(tgt))
     tc_pr = (
         cons(np2, ch2)
-        if (cfn is None)
-        else xa_air_ipa_pl_check_args(tail(targs), (tgt + ":"), 0, xa_list_len(xa_air_fn_params(cfn)), lm1, np2, ch2)
+        if (tgt is None)
+        else xa_air_ipa_pl_check_site(tgt, tail(targs), cands, lm1, np2, ch2)
     )
     was_r = al_bool((not (nrpl.get(nm) is None)))
     bad_r = (
@@ -3634,6 +3653,23 @@ def xa_air_ipa_lr_merge_call(tgt, blk_edge_p, args, ps, idx: int, lm, vrm, nplen
         r_chg = al_bool((not al_equal(old_r, new_r)))
         return xa_air_ipa_lr_merge_call(tgt, blk_edge_p, (tail(args) if al_truthy(has_a) else None), tail(ps), al_wrap((idx + 1)), lm, vrm, (map_put(nplen, k, new_l) if al_truthy(l_chg) else nplen), (map_put(nprng, k, new_r) if al_truthy(r_chg) else nprng), widen_p, (chg if al_truthy(chg) else (l_chg if al_truthy(l_chg) else r_chg)))
 
+# Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+# later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+# local
+def xa_air_ipa_lr_merge_site(tgt, args, cands, lm, vrm, nplen, nprng, widen_p, chg):
+    cfn = cands.get(tgt)
+    mr1 = (
+        [nplen, nprng, chg]
+        if (cfn is None)
+        else xa_air_ipa_lr_merge_call(tgt, None, args, xa_air_fn_params(cfn), 0, lm, vrm, nplen, nprng, widen_p, chg)
+    )
+    pt = xa_air_wproof_partner(tgt)
+    pfn = (None if (pt is None) else cands.get(pt))
+    if (pfn is None):
+        return mr1
+    else:
+        return xa_air_ipa_lr_merge_call(pt, None, args, xa_air_fn_params(pfn), 0, lm, vrm, nth(0, mr1), nth(1, mr1), widen_p, nth(2, mr1))
+
 # Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 # local
 def xa_air_ipa_lr_insts(insts, i: int, n: int, valtbl, cands, rlen_m, lm, rm, vrm, vbits_m, addk_m, cmp_m, nplen, nprng, widen_p, chg):
@@ -3654,8 +3690,8 @@ def xa_air_ipa_lr_insts(insts, i: int, n: int, valtbl, cands, rlen_m, lm, rm, vr
         cfn = (None if (tgt is None) else cands.get(tgt))
         mr = (
             [nplen, nprng, chg]
-            if (cfn is None)
-            else xa_air_ipa_lr_merge_call(tgt, None, tail(args), xa_air_fn_params(cfn), 0, lm, vrm, nplen, nprng, widen_p, chg)
+            if (tgt is None)
+            else xa_air_ipa_lr_merge_site(tgt, tail(args), cands, lm, vrm, nplen, nprng, widen_p, chg)
         )
         lm1 = (lm if (not al_truthy(one)) else ((
             lambda rtn:
@@ -3936,11 +3972,7 @@ def xa_air_ipa_lr_fn_rpo(fn, rpo, pi, cands, plen, rlen, blen, prng, brng, pred_
             al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))):
             tgt = str(xa_air_v_op_arg1(head(targs)))
             cfn = cands.get(tgt)
-            mr = (
-                [np1, npr1, ch1]
-                if (cfn is None)
-                else xa_air_ipa_lr_merge_call(tgt, None, tail(targs), xa_air_fn_params(cfn), 0, lm1, vrm1, np1, npr1, widen_p, ch1)
-            )
+            mr = xa_air_ipa_lr_merge_site(tgt, tail(targs), cands, lm1, vrm1, np1, npr1, widen_p, ch1)
             old_rl = nrlen.get(nm)
             new_rl = (
                 xa_air_ipa_lr_len_meet(old_rl, (sym("bot") if (cfn is None) else rlen.get(tgt)))
@@ -4335,6 +4367,15 @@ def xa_air_ipa_svnm_x64_rt_ok_p(rtn):
         )
     )
 
+# Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+# local
+def xa_air_ipa_svnm_add_dep(tgt, deps):
+    pt = xa_air_wproof_partner(tgt)
+    if (pt is None):
+        return cons(tgt, deps)
+    else:
+        return cons(pt, cons(tgt, deps))
+
 # Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 # non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 # local
@@ -4347,7 +4388,7 @@ def xa_air_ipa_svnm_x64_insts(insts, i: int, n: int, deps):
         args = xa_air_inst_args(ins)
         if (al_equal(op, "call") or al_equal(op, "call.u")):
             if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))):
-                return xa_air_ipa_svnm_x64_insts(insts, al_wrap((i + 1)), n, cons(str(xa_air_v_op_arg1(head(args))), deps))
+                return xa_air_ipa_svnm_x64_insts(insts, al_wrap((i + 1)), n, xa_air_ipa_svnm_add_dep(str(xa_air_v_op_arg1(head(args))), deps))
             else:
                 return sym("bad")
         elif al_equal(op, "call.rt"):
@@ -4397,7 +4438,7 @@ def xa_air_ipa_svnm_x64_blks(blks, b: int, nb: int, deps):
         top = ("" if (tm is None) else str(xa_air_term_op(tm)))
         targs = (None if (tm is None) else xa_air_term_args(tm))
         d2 = (sym("bad") if al_eq(d1, sym("bad")) else ((
-            cons(str(xa_air_v_op_arg1(head(targs))), d1)
+            xa_air_ipa_svnm_add_dep(str(xa_air_v_op_arg1(head(targs))), d1)
             if (pairp(targs) and al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
             else sym("bad")
         ) if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u")) else (d1 if (al_equal(top, "ret") and (xa_list_len(targs) <= 1)) else (d1 if (al_equal(top, "jump") or

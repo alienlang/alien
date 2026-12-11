@@ -2733,12 +2733,8 @@ fn xa_obj_lower_cmod_par(cmod: Val, top_fn: Val) -> Val {
                     mr
                 } else {
                     let fns0 = head(tail(mr));
-                    let fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map);
-                    let mattrs = if al_truthy(&(has_ext)) {
-                        vec!["target-independent", "privileged"]
-                    } else {
-                        vec!["target-independent"]
-                    };
+                    let fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, None), cmod, tfn, cb_map);
+                    let mattrs = vec!["target-independent"];
                     xa_air_ok(xa_air_mk_mod("module", tail(tail(mr)), fns, mattrs))
                 }
             }

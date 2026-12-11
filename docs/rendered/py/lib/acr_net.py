@@ -1142,21 +1142,25 @@ def acr_net__dns_parse_response(pkt: str, expected_txid: int, expected_qname: st
             ancount = acr_net__dns_read_u16(pkt, 6)
             nscount = acr_net__dns_read_u16(pkt, 8)
             arcount = acr_net__dns_read_u16(pkt, 10)
-            aoff = (12 if al_num_eq(qdcount, 0) else ((
-                lambda qend:
-                    (
-                        -1
-                        if ((qend < 0) or (al_wrap((qend + 4)) > plen))
-                        else (
-                            lambda qtype, qclass:
-                                (
-                                    al_wrap((qend + 4))
-                                    if (al_num_eq(qclass, 1) and (al_num_eq(want_qtype, 0) or al_num_eq(qtype, want_qtype)))
-                                    else -1
-                                )
-                        )(acr_net__dns_read_u16(pkt, qend), acr_net__dns_read_u16(pkt, al_wrap((qend + 2))))
-                    )
-            )(acr_net__dns_match_qname(pkt, 12, plen, expected_qname, 0, al_len(expected_qname))) if al_num_eq(qdcount, 1) else -1))
+            aoff = (
+                (
+                    lambda qend:
+                        (
+                            -1
+                            if ((qend < 0) or (al_wrap((qend + 4)) > plen))
+                            else (
+                                lambda qtype, qclass:
+                                    (
+                                        al_wrap((qend + 4))
+                                        if (al_num_eq(qclass, 1) and (al_num_eq(want_qtype, 0) or al_num_eq(qtype, want_qtype)))
+                                        else -1
+                                    )
+                            )(acr_net__dns_read_u16(pkt, qend), acr_net__dns_read_u16(pkt, al_wrap((qend + 2))))
+                        )
+                )(acr_net__dns_match_qname(pkt, 12, plen, expected_qname, 0, al_len(expected_qname)))
+                if al_num_eq(qdcount, 1)
+                else -1
+            )
             total_rrs = al_wrap((ancount + al_wrap((nscount + arcount))))
             if ((aoff < 0) or (al_wrap((total_rrs * 11)) > al_wrap((plen - aoff)))):
                 return cons(sym("ok"), None)

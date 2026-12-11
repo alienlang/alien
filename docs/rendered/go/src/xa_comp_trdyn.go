@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -692,28 +692,363 @@ func xaTrdynAssocDeclaredP(nm any, assocs any) any {
 	}
 }
 
-// Every dyn spec written anywhere in a form list (`(dyn spec)` types and `(pack-dyn spec e)` coercions), quoted
-// data excluded.
-func xaTrdynCollect(stk any, acc any, ctx any) any {
+// Tags every element of `xs` with walk mode `mode` onto stack `acc` (preserving order via reverse).
+func xaTrdynTagMode(xs any, mode any, acc any) any {
+	if pairp(xs) {
+		return xaTrdynTagMode(alTail(xs), mode, alCons(alCons(alHead(xs), mode), acc))
+	} else if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return reverse(alCons(alCons(xs, mode), acc))
+	}
+}
+
+// Prepends `(el . mode)` for every element of proper list `xs` (or car/cdr for dotted pair) onto `rem`.
+func xaTrdynPushMode(xs any, mode any, rem any) any {
+	if alTruthy(xaProperListP(xs)) {
+		return xaAppendFast(xaTrdynTagMode(xs, mode, nil), rem)
+	} else {
+		return alCons(alCons(alHead(xs), mode), alCons(alCons(alTail(xs), mode), rem))
+	}
+}
+
+// Pushes typed parameter entries `((x T [pred...]) x ...)` onto the collect worklist (`T` as `'ty`, preds as `'expr`).
+func xaTrdynColParams(ps any, rem any) any {
+	if (!pairp(ps)) {
+		return rem
+	} else {
+		p := alHead(ps)
+		r1 := func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alCons(nth(1, p), alSym("ty")), xaTrdynPushMode(alTail(alTail(p)), alSym("expr"), rem)) }; return rem }()
+		return xaTrdynColParams(alTail(ps), r1)
+	}
+}
+
+// Pushes `let`/`let*`/`par-let` bindings onto the collect worklist (plain `(v rhs)` walks only `rhs` as `'expr`,
+// typed `((v T [pred...]) rhs)` walks `T` as `'ty` and preds/`rhs` as `'expr`).
+func xaTrdynColBnds(bs any, rem any) any {
+	if (!pairp(bs)) {
+		return rem
+	} else {
+		b := alHead(bs)
+		r1 := func() any {
+			if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
+				r0 := alCons(alCons(nth(1, b), alSym("expr")), rem)
+				if (pairp(alHead(b)) && pairp(alTail(alHead(b)))) {
+					return alCons(alCons(nth(1, alHead(b)), alSym("ty")), xaTrdynPushMode(alTail(alTail(alHead(b))), alSym("expr"), r0))
+				} else {
+					return r0
+				}
+			} else {
+				return alCons(alCons(b, alSym("expr")), rem)
+			}
+		}()
+		return xaTrdynColBnds(alTail(bs), r1)
+	}
+}
+
+// Pushes `if-some`/`when-some` binding spec (single `(v e)` / `((v T) e)` or list of bindings) onto `rem`.
+func xaTrdynColSome(spec any, rem any) any {
+	if (!pairp(spec)) {
+		return rem
+	} else if symbolp(alHead(spec)) {
+		return xaTrdynColBnds([]any{spec}, rem)
+	} else if (pairp(alHead(spec)) &&
+		pairp(alTail(spec)) &&
+		(alTail(alTail(spec)) == nil) &&
+		symbolp(alHead(alHead(spec))) &&
+		pairp(alTail(alHead(spec))) &&
+		(alTail(alTail(alHead(spec))) == nil) &&
+		(!(pairp(nth(1, spec)) && pairp(alTail(nth(1, spec))) && (alTail(alTail(nth(1, spec))) == nil)))) {
+		return xaTrdynColBnds([]any{spec}, rem)
+	} else {
+		return xaTrdynColBnds(spec, rem)
+	}
+}
+
+// Pushes `[-> ret] body...` tail of `def`/`lambda` onto `rem` (`ret` as `'ty`, rest as `'expr`).
+func xaTrdynColSigTail(xs any, rem any) any {
+	if (pairp(xs) &&
+		symbolp(alHead(xs)) &&
+		(!(alHead(xs) == nil)) &&
+		alEqual(alStr(alHead(xs)), "->") &&
+		pairp(alTail(xs))) {
+		return alCons(alCons(nth(1, xs), alSym("ty")), xaTrdynPushMode(alTail(alTail(xs)), alSym("expr"), rem))
+	} else {
+		return xaTrdynPushMode(xs, alSym("expr"), rem)
+	}
+}
+
+// Indirection keeping `xa-trdyn-col-sfields` free of non-tail direct self-recursion on wrapped field lists.
+func xaTrdynColSfields1(fs any, rem any) any {
+	return xaTrdynColSfields(fs, rem)
+}
+
+// Pushes `struct`/`defstruct` or `data`-variant field specs onto `rem` (`T` as `'ty`, preds as `'expr`).
+func xaTrdynColSfields(fs any, rem any) any {
+	if (!pairp(fs)) {
+		return rem
+	} else {
+		f := alHead(fs)
+		r1 := func() any {
+			if (!pairp(f)) {
+				return rem
+			} else if pairp(alHead(f)) {
+				return xaTrdynColSfields1(f, rem)
+			} else if pairp(alTail(f)) {
+				return alCons(alCons(nth(1, f), alSym("ty")), xaTrdynPushMode(alTail(alTail(f)), alSym("expr"), rem))
+			} else {
+				return rem
+			}
+		}()
+		return xaTrdynColSfields(alTail(fs), r1)
+	}
+}
+
+// Pushes `data` variant specs `(V field...)` onto `rem`.
+func xaTrdynColDvars(vs any, rem any) any {
+	if (!pairp(vs)) {
+		return rem
+	} else {
+		v := alHead(vs)
+		return xaTrdynColDvars(
+			alTail(vs),
+			func() any { if pairp(v) { return xaTrdynColSfields(alTail(v), rem) }; return rem }(),
+		)
+	}
+}
+
+// Pushes `case` clause bodies onto `rem`, skipping every clause's literal datum key head.
+func xaTrdynColCaseCls(cls any, rem any) any {
+	if (!pairp(cls)) {
+		return rem
+	} else {
+		cl := alHead(cls)
+		return xaTrdynColCaseCls(
+			alTail(cls),
+			func() any { if pairp(cl) { return xaTrdynPushMode(alTail(cl), alSym("expr"), rem) }; return rem }(),
+		)
+	}
+}
+
+// Pushes `match` (`recv-p` nil) or `recv-match` (`recv-p` t) clauses onto `rem`.
+func xaTrdynColMcls(cls any, recvP any, rem any) any {
+	if (!pairp(cls)) {
+		return rem
+	} else {
+		cl := alHead(cls)
+		r1 := func() any {
+			if pairp(cl) {
+				pat := alHead(cl)
+				r0 := xaTrdynPushMode(alTail(cl), alSym("expr"), rem)
+				if (alTruthy(recvP) && alTruthy(xaTrdynHeadP(pat, ":after"))) {
+					return xaTrdynPushMode(alTail(pat), alSym("expr"), r0)
+				} else {
+					return alCons(alCons(pat, alSym("pat")), r0)
+				}
+			} else {
+				return rem
+			}
+		}()
+		return xaTrdynColMcls(alTail(cls), recvP, r1)
+	}
+}
+
+// Pushes `(record ...)` pattern field items onto `rem` (defaults as `'expr`, sub-patterns as `'pat`).
+func xaTrdynColRecItems(its any, rem any) any {
+	if (!pairp(its)) {
+		return rem
+	} else {
+		it := alHead(its)
+		r1 := func() any {
+			if (!(pairp(it) && alTruthy(xaProperListP(it)))) {
+				return rem
+			} else {
+				n := xaListLen(it)
+				if alEqual(n, 4) {
+					return alCons(alCons(nth(3, it), alSym("expr")), rem)
+				} else if alEqual(n, 3) {
+					return alCons(alCons(nth(2, it), alSym("pat")), rem)
+				} else if alEqual(n, 2) {
+					return alCons(alCons(nth(1, it), alSym("pat")), rem)
+				} else {
+					return rem
+				}
+			}
+		}()
+		return xaTrdynColRecItems(alTail(its), r1)
+	}
+}
+
+// Pushes `impl` body entries onto `rem`: `(:type A T)` walks `T` as `'ty`, method definitions as `'expr`.
+func xaTrdynColImpl(es any, rem any) any {
+	if (!pairp(es)) {
+		return rem
+	} else {
+		e := alHead(es)
+		r1 := func() any { if (alTruthy(xaTrdynHeadP(e, ":type")) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) { return alCons(alCons(nth(2, e), alSym("ty")), rem) }; return alCons(alCons(e, alSym("expr")), rem) }()
+		return xaTrdynColImpl(alTail(es), r1)
+	}
+}
+
+// Dispatches one expression/form node `x` for `xa-trdyn-collect-m` in `'expr` mode.
+func xaTrdynColExprStep(x any, rem any, acc any, ctx any) any {
+	if (!(symbolp(alHead(x)) && (!(alHead(x) == nil)))) {
+		return xaTrdynCollectM(xaTrdynPushMode(x, alSym("expr"), rem), acc, ctx)
+	} else {
+		hn := stringDowncase(alStr(alHead(x)))
+		args := alTail(x)
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return xaTrdynCollectM(rem, acc, ctx)
+		} else if alTruthy(xaTrdynQqFormP(x)) {
+			return xaTrdynCollectM(xaTrdynPushMode(xaTrdynQqHoles(x, nil), alSym("expr"), rem), acc, ctx)
+		} else if alTruthy(xaTrdynPackFormP(x)) {
+			return xaTrdynCollectM(
+				xaTrdynPushMode(alTail(args), alSym("expr"), rem),
+				func() any { if alTruthy(xaTrdynTyName(alHead(args))) { return acc }; return alCons(alHead(args), acc) }(),
+				ctx,
+			)
+		} else if (alEqual(hn, "case") && pairp(args)) {
+			return xaTrdynCollectM(
+				alCons(alCons(alHead(args), alSym("expr")), xaTrdynColCaseCls(alTail(args), rem)),
+				acc,
+				ctx,
+			)
+		} else if (alTruthy(xaStrIn(hn, "let", "let*", "par-let")) && pairp(args)) {
+			return xaTrdynCollectM(
+				xaTrdynColBnds(alHead(args), xaTrdynPushMode(alTail(args), alSym("expr"), rem)),
+				acc,
+				ctx,
+			)
+		} else if (alTruthy(xaStrIn(hn, "mv-let", "bind")) && pairp(args)) {
+			return xaTrdynCollectM(
+				xaTrdynColParams(alHead(args), xaTrdynPushMode(alTail(args), alSym("expr"), rem)),
+				acc,
+				ctx,
+			)
+		} else if (alTruthy(xaStrIn(hn, "if-some", "when-some")) && pairp(args)) {
+			return xaTrdynCollectM(
+				xaTrdynColSome(alHead(args), xaTrdynPushMode(alTail(args), alSym("expr"), rem)),
+				acc,
+				ctx,
+			)
+		} else if (alEqual(hn, "match") && pairp(args)) {
+			return xaTrdynCollectM(
+				alCons(alCons(alHead(args), alSym("expr")), xaTrdynColMcls(alTail(args), nil, rem)),
+				acc,
+				ctx,
+			)
+		} else if alEqual(hn, "recv-match") {
+			return xaTrdynCollectM(xaTrdynColMcls(args, true, rem), acc, ctx)
+		} else if (alTruthy(xaStrIn(hn, "if-match", "when-match")) && pairp(args)) {
+			return xaTrdynCollectM(
+				alCons(alCons(alHead(args), alSym("pat")), xaTrdynPushMode(alTail(args), alSym("expr"), rem)),
+				acc,
+				ctx,
+			)
+		} else if (alEqual(hn, "lambda") && pairp(args)) {
+			return xaTrdynCollectM(xaTrdynColParams(alHead(args), xaTrdynColSigTail(alTail(args), rem)), acc, ctx)
+		} else if (alTruthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			r1 := xaTrdynColParams(nth(1, args), xaTrdynColSigTail(alTail(alTail(args)), rem))
+			r2 := func() any { if pairp(alHead(args)) { return xaTrdynPushMode(alTail(alHead(args)), alSym("ty"), r1) }; return r1 }()
+			return xaTrdynCollectM(r2, acc, ctx)
+		} else if (alTruthy(xaStrIn(hn, "struct", "defstruct")) && pairp(args)) {
+			return xaTrdynCollectM(xaTrdynColSfields(alTail(args), rem), acc, ctx)
+		} else if (alEqual(hn, "data") && pairp(args)) {
+			return xaTrdynCollectM(xaTrdynColDvars(alTail(args), rem), acc, ctx)
+		} else if (alTruthy(xaStrIn(hn, "type", "newtype")) && pairp(args) && pairp(alTail(args))) {
+			return xaTrdynCollectM(alCons(alCons(nth(1, args), alSym("ty")), rem), acc, ctx)
+		} else if (alEqual(hn, "impl") && pairp(args)) {
+			return xaTrdynCollectM(xaTrdynColImpl(alTail(args), rem), acc, ctx)
+		} else if (alEqual(hn, "__xa_mod_top") && pairp(args) && pairp(alTail(args))) {
+			return xaTrdynCollectM(alCons(alCons(nth(1, args), alSym("expr")), rem), acc, ctx)
+		} else if alTruthy(xaStrIn(
+			hn,
+			"__xa_struct_meta",
+			"__xa_data_meta",
+			"__xa_type_meta",
+			"__xa_newtype_meta",
+			"__xa_trait_meta",
+			"__xa_trait_meta2",
+		)) {
+			return xaTrdynCollectM(xaTrdynPushMode(args, alSym("ty"), rem), acc, ctx)
+		} else if (alEqual(hn, "__xa_uniq") && pairp(args) && pairp(alTail(args))) {
+			q := xaNthSafe(2, args)
+			r1 := func() any { if (alTruthy(xaTrdynHeadP(q, "quote")) && pairp(alTail(q))) { return alCons(alCons(nth(1, q), alSym("ty")), rem) }; return rem }()
+			return xaTrdynCollectM(alCons(alCons(nth(1, args), alSym("expr")), r1), acc, ctx)
+		} else if (alTruthy(xaStrIn(hn, "law", "bidi-law", "verify-theorem")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			return xaTrdynCollectM(
+				xaTrdynColParams(nth(1, args), xaTrdynPushMode(alTail(alTail(args)), alSym("expr"), rem)),
+				acc,
+				ctx,
+			)
+		} else {
+			return xaTrdynCollectM(xaTrdynPushMode(args, alSym("expr"), rem), acc, ctx)
+		}
+	}
+}
+
+// Mode-tagged collector of dyn specs: `'ty` recognizes `(dyn spec)` types, `'pat` walks pattern type/default slots,
+// and `'expr` walks declarations/expressions without treating local `(dyn ...)` calls, `let` bindings, or `case`
+// datum lists as dyn types.
+func xaTrdynCollectM(stk any, acc any, ctx any) any {
 	if (stk == nil) {
 		return acc
-	} else if (pairp(alHead(stk)) == nil) {
-		return xaTrdynCollect(alTail(stk), acc, ctx)
-	} else if alTruthy(xaTrdynHeadP(alHead(stk), "quote")) {
-		return xaTrdynCollect(alTail(stk), acc, ctx)
-	} else if alTruthy(xaTrdynQqFormP(alHead(stk))) {
-		return xaTrdynCollect(xaTrdynQqHoles(alHead(stk), alTail(stk)), acc, ctx)
-	} else if alTruthy(xaTrdynDynTyP(alHead(stk), ctx)) {
-		return xaTrdynCollect(alTail(stk), alCons(nth(1, alHead(stk)), acc), ctx)
-	} else if alTruthy(xaTrdynPackFormP(alHead(stk))) {
-		return xaTrdynCollect(
-			xaAppendFast(alTail(alTail(alHead(stk))), alTail(stk)),
-			func() any { if alTruthy(xaTrdynTyName(nth(1, alHead(stk)))) { return acc }; return alCons(nth(1, alHead(stk)), acc) }(),
-			ctx,
-		)
 	} else {
-		return xaTrdynCollect(xaTrdynPushElems(alHead(stk), alTail(stk)), acc, ctx)
+		it := alHead(stk)
+		x := alHead(it)
+		mode := alTail(it)
+		rem := alTail(stk)
+		if (pairp(x) == nil) {
+			return xaTrdynCollectM(rem, acc, ctx)
+		} else if alEq(mode, alSym("ty")) {
+			if (alTruthy(xaTrdynHeadP(x, "quote")) || alTruthy(xaTrdynHeadP(x, "__xa_vec_lit"))) {
+				return xaTrdynCollectM(rem, acc, ctx)
+			} else if alTruthy(xaTrdynQqFormP(x)) {
+				return xaTrdynCollectM(xaTrdynPushMode(xaTrdynQqHoles(x, nil), alSym("expr"), rem), acc, ctx)
+			} else if alTruthy(xaTrdynDynTyP(x, ctx)) {
+				return xaTrdynCollectM(rem, alCons(nth(1, x), acc), ctx)
+			} else if alTruthy(xaTrdynPackFormP(x)) {
+				return xaTrdynCollectM(
+					xaTrdynPushMode(alTail(alTail(x)), alSym("expr"), rem),
+					func() any { if alTruthy(xaTrdynTyName(nth(1, x))) { return acc }; return alCons(nth(1, x), acc) }(),
+					ctx,
+				)
+			} else {
+				return xaTrdynCollectM(xaTrdynPushMode(x, alSym("ty"), rem), acc, ctx)
+			}
+		} else if alEq(mode, alSym("pat")) {
+			if (alTruthy(xaTrdynHeadP(x, "quote")) || alTruthy(xaTrdynHeadP(x, "__xa_vec_lit"))) {
+				return xaTrdynCollectM(rem, acc, ctx)
+			} else if (alTruthy(xaTrdynHeadP(x, ":")) && alTruthy(xaProperListP(x)) && alEqual(xaListLen(x), 3)) {
+				return xaTrdynCollectM(
+					alCons(alCons(nth(1, x), alSym("pat")), alCons(alCons(nth(2, x), alSym("ty")), rem)),
+					acc,
+					ctx,
+				)
+			} else if alTruthy(xaTrdynHeadP(x, "record")) {
+				return xaTrdynCollectM(xaTrdynColRecItems(alTail(x), rem), acc, ctx)
+			} else {
+				return xaTrdynCollectM(xaTrdynPushMode(alTail(x), alSym("pat"), rem), acc, ctx)
+			}
+		} else {
+			return xaTrdynColExprStep(x, rem, acc, ctx)
+		}
 	}
+}
+
+// Every dyn spec written in type positions or `(pack-dyn spec e)` coercions of a form list, quoted data and
+// non-type positions (`let` bindings, `case` keys, expression calls) excluded.
+func xaTrdynCollect(stk any, acc any, ctx any) any {
+	return xaTrdynCollectM(xaTrdynTagMode(stk, alSym("expr"), nil), acc, ctx)
+}
+
+// Every dyn spec written inside a list of pure type expressions (e.g. trait record signatures).
+func xaTrdynCollectTy(stk any, acc any, ctx any) any {
+	return xaTrdynCollectM(xaTrdynTagMode(stk, alSym("ty"), nil), acc, ctx)
 }
 
 // Tests whether a form is a `(dyn spec)` type: the spec names a declared or seeded trait (with `ctx` the symbol
@@ -933,12 +1268,11 @@ func xaTrdynMethodFty(ent any, selft any, binds any, ctx any, sigma any) any {
 	return []any{alSym("fn"), alCons(selft, ps), ret, xaTrefRender(xaTrefNorm(nth(4, r), sigma))}
 }
 
-// Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-// `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
-func xaTrdynRw(x any, ctx any) any {
+// Rewrites `(dyn spec)` to its nominal type inside a pure type expression.
+func xaTrdynRwTy(x any, ctx any) any {
 	if (pairp(x) == nil) {
 		return x
-	} else if alTruthy(xaTrdynHeadP(x, "quote")) {
+	} else if (alTruthy(xaTrdynHeadP(x, "quote")) || alTruthy(xaTrdynHeadP(x, "__xa_vec_lit"))) {
 		return x
 	} else if alTruthy(xaTrdynQqFormP(x)) {
 		return []any{alHead(x), xaTrdynRwQq(nth(1, x), 0, ctx)}
@@ -947,7 +1281,291 @@ func xaTrdynRw(x any, ctx any) any {
 	} else if alTruthy(xaTrdynPackFormP(x)) {
 		return alCons(alHead(x), alCons(xaTrdynNominal(nth(1, x), ctx), xaTrdynRwElems(alTail(alTail(x)), ctx, nil)))
 	} else {
+		return xaTrdynRwTyElems(x, ctx, nil)
+	}
+}
+
+// Rewrites each element of a type list in `'ty` mode, preserving dotted tails.
+func xaTrdynRwTyElems(xs any, ctx any, acc any) any {
+	if pairp(xs) {
+		return xaTrdynRwTyElems(alTail(xs), ctx, alCons(xaTrdynRwTy1(alHead(xs), ctx), acc))
+	} else {
+		return xaRevPrepend(acc, xs)
+	}
+}
+
+// Indirection keeping `xa-trdyn-rw-ty` free of non-tail direct self-recursion.
+func xaTrdynRwTy1(x any, ctx any) any {
+	return xaTrdynRwTy(x, ctx)
+}
+
+// Rewrites typed parameter entries `((x T [pred...]) x ...)` (`T` as type, preds as expr).
+func xaTrdynRwParams(ps any, ctx any, acc any) any {
+	if (!pairp(ps)) {
+		return xaRevPrepend(acc, ps)
+	} else {
+		p := alHead(ps)
+		np := func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xaTrdynRwTy1(nth(1, p), ctx), xaTrdynRwElems(alTail(alTail(p)), ctx, nil))) }; return p }()
+		return xaTrdynRwParams(alTail(ps), ctx, alCons(np, acc))
+	}
+}
+
+// Rewrites `let`/`let*`/`par-let` bindings (plain `(v rhs)` keeps `v` verbatim; typed `((v T [pred...]) rhs)` rewrites `T`).
+func xaTrdynRwBnds(bs any, ctx any, acc any) any {
+	if (!pairp(bs)) {
+		return xaRevPrepend(acc, bs)
+	} else {
+		b := alHead(bs)
+		nb := func() any {
+			if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) {
+				nlhs := func() any { if (pairp(alHead(b)) && pairp(alTail(alHead(b)))) { return alCons(alHead(alHead(b)), alCons(xaTrdynRwTy1(nth(1, alHead(b)), ctx), xaTrdynRwElems(alTail(alTail(alHead(b))), ctx, nil))) }; return alHead(b) }()
+				return []any{nlhs, xaTrdynRw1(nth(1, b), ctx)}
+			} else {
+				return xaTrdynRw1(b, ctx)
+			}
+		}()
+		return xaTrdynRwBnds(alTail(bs), ctx, alCons(nb, acc))
+	}
+}
+
+// Rewrites `if-some`/`when-some` binding spec.
+func xaTrdynRwSome(spec any, ctx any) any {
+	if (!pairp(spec)) {
+		return spec
+	} else if symbolp(alHead(spec)) {
+		return alHead(xaTrdynRwBnds([]any{spec}, ctx, nil))
+	} else if (pairp(alHead(spec)) &&
+		pairp(alTail(spec)) &&
+		(alTail(alTail(spec)) == nil) &&
+		symbolp(alHead(alHead(spec))) &&
+		pairp(alTail(alHead(spec))) &&
+		(alTail(alTail(alHead(spec))) == nil) &&
+		(!(pairp(nth(1, spec)) && pairp(alTail(nth(1, spec))) && (alTail(alTail(nth(1, spec))) == nil)))) {
+		return alHead(xaTrdynRwBnds([]any{spec}, ctx, nil))
+	} else {
+		return xaTrdynRwBnds(spec, ctx, nil)
+	}
+}
+
+// Rewrites `[-> ret] body...` tail of `def`/`lambda`.
+func xaTrdynRwSigTail(xs any, ctx any) any {
+	if (pairp(xs) &&
+		symbolp(alHead(xs)) &&
+		(!(alHead(xs) == nil)) &&
+		alEqual(alStr(alHead(xs)), "->") &&
+		pairp(alTail(xs))) {
+		return alCons(alHead(xs), alCons(xaTrdynRwTy1(nth(1, xs), ctx), xaTrdynRwElems(alTail(alTail(xs)), ctx, nil)))
+	} else {
+		return xaTrdynRwElems(xs, ctx, nil)
+	}
+}
+
+// Indirection keeping `xa-trdyn-rw-sfields` free of non-tail direct self-recursion on wrapped field lists.
+func xaTrdynRwSfields1(fs any, ctx any) any {
+	return xaTrdynRwSfields(fs, ctx, nil)
+}
+
+// Rewrites `struct`/`defstruct` or `data`-variant field specs.
+func xaTrdynRwSfields(fs any, ctx any, acc any) any {
+	if (!pairp(fs)) {
+		return xaRevPrepend(acc, fs)
+	} else {
+		f := alHead(fs)
+		nf := func() any {
+			if (!pairp(f)) {
+				return f
+			} else if pairp(alHead(f)) {
+				return xaTrdynRwSfields1(f, ctx)
+			} else if pairp(alTail(f)) {
+				return alCons(alHead(f), alCons(xaTrdynRwTy1(nth(1, f), ctx), xaTrdynRwElems(alTail(alTail(f)), ctx, nil)))
+			} else {
+				return f
+			}
+		}()
+		return xaTrdynRwSfields(alTail(fs), ctx, alCons(nf, acc))
+	}
+}
+
+// Rewrites `data` variant specs `(V field...)`.
+func xaTrdynRwDvars(vs any, ctx any, acc any) any {
+	if (!pairp(vs)) {
+		return xaRevPrepend(acc, vs)
+	} else {
+		v := alHead(vs)
+		nv := func() any { if pairp(v) { return alCons(alHead(v), xaTrdynRwSfields(alTail(v), ctx, nil)) }; return v }()
+		return xaTrdynRwDvars(alTail(vs), ctx, alCons(nv, acc))
+	}
+}
+
+// Rewrites `case` clause bodies while keeping each clause's literal datum key head verbatim.
+func xaTrdynRwCaseCls(cls any, ctx any, acc any) any {
+	if (!pairp(cls)) {
+		return xaRevPrepend(acc, cls)
+	} else {
+		cl := alHead(cls)
+		ncl := func() any { if pairp(cl) { return alCons(alHead(cl), xaTrdynRwElems(alTail(cl), ctx, nil)) }; return cl }()
+		return xaTrdynRwCaseCls(alTail(cls), ctx, alCons(ncl, acc))
+	}
+}
+
+// Rewrites a pattern: `(: inner T)` rewrites `T` as type, `(record ...)` defaults as expr, sub-patterns as pat.
+func xaTrdynRwPat(p any, ctx any) any {
+	if (!pairp(p)) {
+		return p
+	} else if (alTruthy(xaTrdynHeadP(p, "quote")) || alTruthy(xaTrdynHeadP(p, "__xa_vec_lit"))) {
+		return p
+	} else if (alTruthy(xaTrdynHeadP(p, ":")) && alTruthy(xaProperListP(p)) && alEqual(xaListLen(p), 3)) {
+		return []any{alHead(p), xaTrdynRwPat1(nth(1, p), ctx), xaTrdynRwTy1(nth(2, p), ctx)}
+	} else if alTruthy(xaTrdynHeadP(p, "record")) {
+		return alCons(alHead(p), xaTrdynRwRecItems(alTail(p), ctx, nil))
+	} else {
+		return alCons(alHead(p), xaTrdynRwPatElems(alTail(p), ctx, nil))
+	}
+}
+
+// Indirection keeping `xa-trdyn-rw-pat` free of non-tail direct self-recursion.
+func xaTrdynRwPat1(p any, ctx any) any {
+	return xaTrdynRwPat(p, ctx)
+}
+
+// Rewrites sub-pattern list elements in `'pat` mode.
+func xaTrdynRwPatElems(xs any, ctx any, acc any) any {
+	if pairp(xs) {
+		return xaTrdynRwPatElems(alTail(xs), ctx, alCons(xaTrdynRwPat1(alHead(xs), ctx), acc))
+	} else {
+		return xaRevPrepend(acc, xs)
+	}
+}
+
+// Rewrites `(record ...)` pattern field items.
+func xaTrdynRwRecItems(its any, ctx any, acc any) any {
+	if (!pairp(its)) {
+		return xaRevPrepend(acc, its)
+	} else {
+		it := alHead(its)
+		nit := func() any {
+			if (!(pairp(it) && alTruthy(xaProperListP(it)))) {
+				return it
+			} else {
+				n := xaListLen(it)
+				if alEqual(n, 4) {
+					return []any{nth(0, it), nth(1, it), nth(2, it), xaTrdynRw1(nth(3, it), ctx)}
+				} else if alEqual(n, 3) {
+					return []any{nth(0, it), nth(1, it), xaTrdynRwPat1(nth(2, it), ctx)}
+				} else if alEqual(n, 2) {
+					return []any{nth(0, it), xaTrdynRwPat1(nth(1, it), ctx)}
+				} else {
+					return it
+				}
+			}
+		}()
+		return xaTrdynRwRecItems(alTail(its), ctx, alCons(nit, acc))
+	}
+}
+
+// Rewrites `match` / `recv-match` clauses.
+func xaTrdynRwMcls(cls any, recvP any, ctx any, acc any) any {
+	if (!pairp(cls)) {
+		return xaRevPrepend(acc, cls)
+	} else {
+		cl := alHead(cls)
+		ncl := func() any {
+			if pairp(cl) {
+				pat := alHead(cl)
+				return alCons(func() any { if (alTruthy(recvP) && alTruthy(xaTrdynHeadP(pat, ":after"))) { return alCons(alHead(pat), xaTrdynRwElems(alTail(pat), ctx, nil)) }; return xaTrdynRwPat1(pat, ctx) }(), xaTrdynRwElems(alTail(cl), ctx, nil))
+			} else {
+				return cl
+			}
+		}()
+		return xaTrdynRwMcls(alTail(cls), recvP, ctx, alCons(ncl, acc))
+	}
+}
+
+// Rewrites `impl` body entries (`(:type A T)` rewrites `T` as type, methods as forms).
+func xaTrdynRwImpl(es any, ctx any, acc any) any {
+	if (!pairp(es)) {
+		return xaRevPrepend(acc, es)
+	} else {
+		e := alHead(es)
+		ne := func() any { if (alTruthy(xaTrdynHeadP(e, ":type")) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) { return []any{nth(0, e), nth(1, e), xaTrdynRwTy1(nth(2, e), ctx)} }; return xaTrdynRw1(e, ctx) }()
+		return xaTrdynRwImpl(alTail(es), ctx, alCons(ne, acc))
+	}
+}
+
+// Rewrites `(dyn spec)` in type positions and `(pack-dyn spec e)` in expressions of a form/expression tree,
+// leaving quoted data, quasiquote templates (outside holes), `case` datum lists, `let` binder pairs, and
+// expression calls `(dyn ...)` untouched.
+func xaTrdynRw(x any, ctx any) any {
+	if (pairp(x) == nil) {
+		return x
+	} else if (!(symbolp(alHead(x)) && (!(alHead(x) == nil)))) {
 		return xaTrdynRwElems(x, ctx, nil)
+	} else {
+		hd := alHead(x)
+		hn := stringDowncase(alStr(alHead(x)))
+		args := alTail(x)
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+			return x
+		} else if alTruthy(xaTrdynQqFormP(x)) {
+			return []any{hd, xaTrdynRwQq(alHead(args), 0, ctx)}
+		} else if alTruthy(xaTrdynPackFormP(x)) {
+			return alCons(hd, alCons(xaTrdynNominal(alHead(args), ctx), xaTrdynRwElems(alTail(args), ctx, nil)))
+		} else if (alEqual(hn, "case") && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRw1(alHead(args), ctx), xaTrdynRwCaseCls(alTail(args), ctx, nil)))
+		} else if (alTruthy(xaStrIn(hn, "let", "let*", "par-let")) && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRwBnds(alHead(args), ctx, nil), xaTrdynRwElems(alTail(args), ctx, nil)))
+		} else if (alTruthy(xaStrIn(hn, "mv-let", "bind")) && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRwParams(alHead(args), ctx, nil), xaTrdynRwElems(alTail(args), ctx, nil)))
+		} else if (alTruthy(xaStrIn(hn, "if-some", "when-some")) && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRwSome(alHead(args), ctx), xaTrdynRwElems(alTail(args), ctx, nil)))
+		} else if (alEqual(hn, "match") && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRw1(alHead(args), ctx), xaTrdynRwMcls(alTail(args), nil, ctx, nil)))
+		} else if alEqual(hn, "recv-match") {
+			return alCons(hd, xaTrdynRwMcls(args, true, ctx, nil))
+		} else if (alTruthy(xaStrIn(hn, "if-match", "when-match")) && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRwPat1(alHead(args), ctx), xaTrdynRwElems(alTail(args), ctx, nil)))
+		} else if (alEqual(hn, "lambda") && pairp(args)) {
+			return alCons(hd, alCons(xaTrdynRwParams(alHead(args), ctx, nil), xaTrdynRwSigTail(alTail(args), ctx)))
+		} else if (alTruthy(xaStrIn(hn, "def", "def-", "defun", "defun-local")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			nhdr := func() any { if pairp(alHead(args)) { return alCons(alHead(alHead(args)), xaTrdynRwTyElems(alTail(alHead(args)), ctx, nil)) }; return alHead(args) }()
+			return alCons(hd, alCons(nhdr, alCons(xaTrdynRwParams(nth(1, args), ctx, nil), xaTrdynRwSigTail(alTail(alTail(args)), ctx))))
+		} else if (alTruthy(xaStrIn(hn, "struct", "defstruct")) && pairp(args)) {
+			return alCons(hd, alCons(alHead(args), xaTrdynRwSfields(alTail(args), ctx, nil)))
+		} else if (alEqual(hn, "data") && pairp(args)) {
+			return alCons(hd, alCons(alHead(args), xaTrdynRwDvars(alTail(args), ctx, nil)))
+		} else if (alTruthy(xaStrIn(hn, "type", "newtype")) && pairp(args) && pairp(alTail(args))) {
+			return alCons(hd, alCons(alHead(args), alCons(xaTrdynRwTy1(nth(1, args), ctx), alTail(alTail(args)))))
+		} else if (alEqual(hn, "impl") && pairp(args)) {
+			return alCons(hd, alCons(alHead(args), xaTrdynRwImpl(alTail(args), ctx, nil)))
+		} else if (alEqual(hn, "__xa_mod_top") && pairp(args) && pairp(alTail(args))) {
+			return []any{hd, alHead(args), xaTrdynRw1(nth(1, args), ctx)}
+		} else if alTruthy(xaStrIn(
+			hn,
+			"__xa_struct_meta",
+			"__xa_data_meta",
+			"__xa_type_meta",
+			"__xa_newtype_meta",
+			"__xa_trait_meta",
+			"__xa_trait_meta2",
+		)) {
+			return alCons(hd, xaTrdynRwTyElems(args, ctx, nil))
+		} else if (alEqual(hn, "__xa_uniq") && pairp(args) && pairp(alTail(args))) {
+			q := xaNthSafe(2, args)
+			nq := func() any { if (alTruthy(xaTrdynHeadP(q, "quote")) && pairp(alTail(q))) { return []any{alHead(q), xaTrdynRwTy1(nth(1, q), ctx)} }; return q }()
+			if pairp(alTail(alTail(args))) {
+				return alCons(hd, alCons(alHead(args), alCons(xaTrdynRw1(nth(1, args), ctx), alCons(nq, alTail(alTail(alTail(args)))))))
+			} else {
+				return []any{hd, alHead(args), xaTrdynRw1(nth(1, args), ctx)}
+			}
+		} else if (alTruthy(xaStrIn(hn, "law", "bidi-law", "verify-theorem")) &&
+			pairp(args) &&
+			pairp(alTail(args))) {
+			return alCons(hd, alCons(alHead(args), alCons(xaTrdynRwParams(nth(1, args), ctx, nil), xaTrdynRwElems(alTail(alTail(args)), ctx, nil))))
+		} else {
+			return alCons(hd, xaTrdynRwElems(args, ctx, nil))
+		}
 	}
 }
 
@@ -1077,7 +1695,7 @@ func xaTrdynTrecSpecs(tns any, ctx any, acc any) any {
 		return xaTrdynTrecSpecs(
 			alTail(tns),
 			ctx,
-			xaTrdynCollect(xaTrdynTrecTypes(xaTrmpTrec(alHead(tns), ctx)), acc, ctx),
+			xaTrdynCollectTy(xaTrdynTrecTypes(xaTrmpTrec(alHead(tns), ctx)), acc, ctx),
 		)
 	}
 }
@@ -1132,7 +1750,7 @@ func xaTrdynRwMrecs(recs any, ctx any, acc any) any {
 					return xaTrefPutNth(
 						xaTrefPutNth(r, 2, xaTrdynRwPs(nth(2, r), ctx, nil), nil),
 						3,
-						xaTrdynRw(nth(3, r), ctx),
+						xaTrdynRwTy(nth(3, r), ctx),
 						nil,
 					)
 				} else {
@@ -1151,7 +1769,7 @@ func xaTrdynRwPs(ps any, ctx any, acc any) any {
 		return xaTrdynRwPs(
 			alTail(ps),
 			ctx,
-			alCons(func() any { if pairp(alHead(ps)) { return alCons(alHead(alHead(ps)), xaTrdynRw(alTail(alHead(ps)), ctx)) }; return alHead(ps) }(), acc),
+			alCons(func() any { if pairp(alHead(ps)) { return alCons(alHead(alHead(ps)), xaTrdynRwTy(alTail(alHead(ps)), ctx)) }; return alHead(ps) }(), acc),
 		)
 	}
 }
@@ -1166,7 +1784,7 @@ func xaTrdynRwTrecs(tns any, ctx0 any, ctx any) any {
 		return xaTrdynRwTrecs(
 			alTail(tns),
 			ctx0,
-			func() any { if ((tr == nil) || (xaTrdynCollect(xaTrdynTrecTypes(tr), nil, ctx0) == nil)) { return ctx }; return xaAvlPut(alCat("t:", alHead(tns)), xaTrdynRwTrec(tr, ctx0), ctx) }(),
+			func() any { if ((tr == nil) || (xaTrdynCollectTy(xaTrdynTrecTypes(tr), nil, ctx0) == nil)) { return ctx }; return xaAvlPut(alCat("t:", alHead(tns)), xaTrdynRwTrec(tr, ctx0), ctx) }(),
 		)
 	}
 }

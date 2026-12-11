@@ -437,8 +437,9 @@ def xa_air_opt_bw_count(n, b: int, cx):
 # `(V . lk)` of bound operand `n` of a check in block `b`: lk 'r/'rs for the raw length of a vector/string, 't/'ts for
 # that count shifted left by 3 (the bound of a tagged index). Nil for any other bound.
 def xa_air_opt_bw_bound(n, b: int, cx):
+    op = xa_air_opt_loop_def_op(n, cx)
     as_ = xa_air_opt_loop_def_args(n, cx)
-    if (al_equal(xa_air_opt_loop_def_op(n, cx), "l.shl") and
+    if (al_equal(op, "l.shl") and
         al_num_eq(xa_list_len(as_), 2) and
         al_equal(xa_air_opt_loop_imm(nth(1, as_)), 3)):
         v = xa_air_opt_bw_count(nth(0, as_), b, cx)
@@ -450,6 +451,19 @@ def xa_air_opt_bw_bound(n, b: int, cx):
                 return None
             else:
                 return cons(sv, sym("ts"))
+    elif (al_equal(op, "l.sub") and
+        al_num_eq(xa_list_len(as_), 2) and
+        al_truthy(xa_air_opt_licm_var_p(nth(0, as_)))):
+        k = xa_air_opt_loop_imm(nth(1, as_))
+        v = xa_air_opt_bw_count(nth(0, as_), b, cx)
+        if (numberp(k) and
+            (k >= 1) and
+            (k <= 15) and
+            (not (v is None)) and
+            al_truthy(xa_air_opt_bw_ule_dom_p(v, k, b, cx, 16))):
+            return cons(v, k)
+        else:
+            return None
     else:
         v = xa_air_opt_bw_count(n, b, cx)
         if (not (v is None)):
@@ -697,17 +711,21 @@ def xa_air_opt_bw_root_avail_p(r, h: int, cx):
 # has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
 def xa_air_opt_bw_elig_p(s, h: int, cx):
     return (
-        al_or(
-            xa_air_opt_bw_avail_p(nth(9, s), h, cx),
-            lambda: (
-                (
-                    xa_air_opt_bw_str_p(nth(4, s), cx)
-                    if (al_eq(nth(5, s), sym("rs")) or al_eq(nth(5, s), sym("ts")))
-                    else xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+        (
+            al_or(
+                xa_air_opt_bw_avail_p(nth(9, s), h, cx),
+                lambda: (
+                    (
+                        xa_air_opt_bw_str_p(nth(4, s), cx)
+                        if (al_eq(nth(5, s), sym("rs")) or al_eq(nth(5, s), sym("ts")))
+                        else xa_air_opt_bw_vec_p(nth(4, s), h, cx)
+                    )
+                    if al_truthy(xa_air_opt_bw_avail_p(nth(4, s), h, cx))
+                    else None
                 )
-                if al_truthy(xa_air_opt_bw_avail_p(nth(4, s), h, cx))
-                else None
             )
+            if al_truthy((True if (not numberp(nth(5, s))) else xa_air_opt_bw_ule_dom_p(nth(4, s), nth(5, s), h, cx, 16)))
+            else None
         )
         if al_truthy((True if (nth(7, s) is None) else xa_air_opt_bw_root_avail_p(nth(7, s), h, cx)))
         else None
@@ -1638,13 +1656,16 @@ def xa_air_opt_bw_g_bound(s, h: int, cx, gname, acc):
             None,
             None
         )
-        if (al_eq(lk, True) or al_eq(lk, sym("ts"))):
+        op2 = ("l.shl" if (al_eq(lk, True) or al_eq(lk, sym("ts"))) else ("l.sub" if numberp(lk) else None))
+        if (op2 is None):
+            return cons(cons(ld, acc), [sym("var"), gname])
+        else:
             return cons(
                 cons(
                     xa_air_mk_inst(
                         [[(gname + "s"), "i64"]],
-                        "l.shl",
-                        [[sym("var"), gname], [sym("imm-i"), 3]],
+                        op2,
+                        [[sym("var"), gname], [sym("imm-i"), (lk if numberp(lk) else 3)]],
                         None,
                         None,
                         None
@@ -1653,8 +1674,6 @@ def xa_air_opt_bw_g_bound(s, h: int, cx, gname, acc):
                 ),
                 [sym("var"), (gname + "s")]
             )
-        else:
-            return cons(cons(ld, acc), [sym("var"), gname])
 
 # Instructions of guard condition `cd` at head `h` with fresh names `gp`<...>, ending in the `b1` named `gp`c:
 # `(hi s)` is `A(kmax) <u L` of site s, `(sign s)` is `root + kmin >= 0`.

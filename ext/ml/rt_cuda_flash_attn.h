@@ -103045,6 +103045,9 @@ static const char RT_CUDA_FLASH_SPLITK_PTX[] =
 ;
 #undef RT_FLASH_TRAIN_PTX
 
+/* SET_DETERMINISTIC training backward kernels (RT_FLASH_DET_SOURCE, RT_CUDA_FLASH_DET_PTX). */
+#include "rt_cuda_flash_det.h"
+
 /* Capture lifecycle is defined after the FlashAttention kernels. */
 static void rt_cgraph_mark_failed(RtState *st);
 
@@ -105057,6 +105060,70 @@ static bool rt_flash_train_fn(RtState *st, int fn, CUfunction *out, char *errcod
     return false;
 }
 
+/* SET_DETERMINISTIC training backward kernels of RT_CUDA_FLASH_DET_PTX (source: RT_FLASH_DET_SOURCE). */
+enum {
+    RT_FLASH_DET_DQ_F32, RT_FLASH_DET_DQ64, RT_FLASH_DET_DQ128, RT_FLASH_DET_DQB64, RT_FLASH_DET_DQB128,
+    RT_FLASH_DET_KV64, RT_FLASH_DET_KV128, RT_FLASH_DET_KVB64, RT_FLASH_DET_KVB128, RT_FLASH_DET_NFN
+};
+
+static const char *const RT_FLASH_DET_FN[RT_FLASH_DET_NFN] = {
+    "flash_det_dq_f32_d64", "flash_det_dq_bf16_d64", "flash_det_dq_bf16_d128", "flash_det_dq_bf16_bshd_d64",
+    "flash_det_dq_bf16_bshd_d128", "flash_det_kv_bf16_d64", "flash_det_kv_bf16_d128", "flash_det_kv_bf16_bshd_d64",
+    "flash_det_kv_bf16_bshd_d128"};
+
+/* Dynamic shared memory of each deterministic kernel (bytes); each kernel traps below its own layout. */
+static int rt_flash_det_smem(int fn) {
+    if (fn == RT_FLASH_DET_DQ_F32) return (5 * 64 * 68 + 3 * 64) * 4;
+    int d = (fn == RT_FLASH_DET_DQ128 || fn == RT_FLASH_DET_DQB128 || fn == RT_FLASH_DET_KV128 ||
+             fn == RT_FLASH_DET_KVB128) ? 128 : 64;
+    if (fn <= RT_FLASH_DET_DQB128) return 6 * 64 * d * 2;
+    int bm = d == 128 ? 16 : 32;
+    return 2 * (128 * d + 4 * bm * d) + 24 * bm;
+}
+
+typedef char rt_flash_det_fn_table_fits[(RT_FLASH_DET_NFN <= RT_FLASH_DET_MAX_FNS) ? 1 : -1];
+
+/* The deterministic module is loaded on the first backward under SET_DETERMINISTIC 1 (outside capture, after the
+ * FlashAttention module) into this session's st->cu.flash.det_mod, and unloaded at CUDA teardown. */
+static bool rt_flash_det_fn(RtState *st, int fn, CUfunction *out, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.flash.det_mod && st->cu.flash.det_fn[fn]) {
+        *out = st->cu.flash.det_fn[fn];
+        return true;
+    }
+    if (st->cu.is_capturing || !st->cu.flash.mod) {
+        rt_cgraph_mark_failed(st);
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "deterministic FlashAttention backward not loaded yet: run it once under "
+                 "SET_DETERMINISTIC 1 before CGRAPH_BEGIN");
+        return false;
+    }
+    CUresult (*set_attr)(CUfunction, int, int) = NULL;
+    void *sym = st->cu.dl_handle ? dlsym(st->cu.dl_handle, "cuFuncSetAttribute") : NULL;
+    if (sym) memcpy(&set_attr, &sym, sizeof(set_attr));
+    else set_attr = st->cu.cuFuncSetAttribute;
+    CUmodule mod = NULL;
+    CUfunction fns[RT_FLASH_DET_NFN] = {0};
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_FLASH_DET_PTX, 0, NULL, NULL);
+    int i = 0;
+    for (; r == CUDA_SUCCESS && mod && i < RT_FLASH_DET_NFN; ++i) {
+        r = st->cu.cuModuleGetFunction(&fns[i], mod, RT_FLASH_DET_FN[i]);
+        /* 8 == CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES */
+        if (r == CUDA_SUCCESS && rt_flash_det_smem(i) > 49152)
+            r = set_attr ? set_attr(fns[i], 8, rt_flash_det_smem(i)) : (CUresult)801;
+    }
+    if (r != CUDA_SUCCESS || !mod) {
+        if (mod) st->cu.cuModuleUnload(mod);
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "deterministic FlashAttention backward setup failed (%s): %d",
+                 i > 0 ? RT_FLASH_DET_FN[i - 1] : "module load", (int)r);
+        return false;
+    }
+    st->cu.flash.det_mod = mod;
+    memcpy(st->cu.flash.det_fn, fns, sizeof(fns));
+    *out = fns[fn];
+    return true;
+}
+
 static bool rt_flash_zero(RtState *st, const RtSlot *slot, char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.cuMemsetD32Async &&
         st->cu.cuMemsetD32Async(slot->dev_ptr, 0u, (size_t)slot->numel, st->cu.stream) == CUDA_SUCCESS)
@@ -105118,6 +105185,77 @@ static bool rt_cuda_flash_train_fwd(RtState *st, RtSlot *const *s, RtFlashShape 
                                 params, errcode, errbuf, errsz);
 }
 
+/* Training backward under SET_DETERMINISTIC 1: every gradient element is reduced in one fixed order with no
+ * floating-point atomics, so the result is bit-identical run to run (the default path is untouched).
+ * Fused BF16: flash_train_prep_bf16 (delta and a zeroed dQ, skipped for accum), flash_det_kv_bf16_* (one CTA per KV
+ * head and 64-key tile, query heads of the group in order, dK / dV stored once) and flash_det_dq_bf16_* (one CTA
+ * per query head and 64-query tile, key tiles in ascending order, dQ added once). Strict IEEE FP32: the delta
+ * kernel, flash_ieee_bwd_f32_d64 (single-owner dK / dV) and flash_det_dq_f32_d64, which overwrites its atomic dQ.
+ * The Hopper / Blackwell and v2 fast paths are bypassed (they reduce dQ atomically). */
+static bool rt_cuda_flash_train_bwd_det(RtState *st, RtSlot *const *s, RtFlashShape shape, bool ieee,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    const bool d128 = shape.d == 128;
+    int dqi = ieee ? RT_FLASH_DET_DQ_F32
+                   : (shape.bshd ? (d128 ? RT_FLASH_DET_DQB128 : RT_FLASH_DET_DQB64)
+                                 : (d128 ? RT_FLASH_DET_DQ128 : RT_FLASH_DET_DQ64));
+    int kvi = shape.bshd ? (d128 ? RT_FLASH_DET_KVB128 : RT_FLASH_DET_KVB64)
+                         : (d128 ? RT_FLASH_DET_KV128 : RT_FLASH_DET_KV64);
+    CUfunction dqf = NULL, kvf = NULL, prep = NULL;
+    if (!rt_flash_det_fn(st, dqi, &dqf, errcode, errbuf, errsz) ||
+        (ieee && !rt_flash_train_fn(st, RT_FLASH_IEEE_BWD, &kvf, errcode, errbuf, errsz)) ||
+        (!ieee && !rt_flash_det_fn(st, kvi, &kvf, errcode, errbuf, errsz)) ||
+        (!ieee && !shape.accum && !rt_flash_train_fn(st, RT_FLASH_TRAIN_PREP, &prep, errcode, errbuf, errsz)))
+        return false;
+    int groups = shape.hq / shape.hkv;
+    int rows = shape.b * shape.hq * shape.sq;
+    long long nkv = 0; /* dK / dV are stored, never accumulated: nothing to zero */
+    void *delta_params[] = {&s[RT_FLASH_O]->dev_ptr, &s[RT_FLASH_DO]->dev_ptr, &s[RT_FLASH_DELTA]->dev_ptr,
+                            &rows, &shape.d};
+    void *prep_params[] = {&s[RT_FLASH_O]->dev_ptr, &s[RT_FLASH_DO]->dev_ptr, &s[RT_FLASH_DELTA]->dev_ptr,
+                           &s[RT_FLASH_DQ]->dev_ptr, &s[RT_FLASH_DK]->dev_ptr, &s[RT_FLASH_DV]->dev_ptr,
+                           &rows, &shape.d, &nkv};
+    void *kv_params[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
+                         &s[RT_FLASH_DO]->dev_ptr, &s[RT_FLASH_NORM]->dev_ptr, &s[RT_FLASH_DELTA]->dev_ptr,
+                         &s[RT_FLASH_DK]->dev_ptr, &s[RT_FLASH_DV]->dev_ptr,
+                         &shape.sq, &shape.sk, &shape.hq, &groups, &shape.scale, &shape.causal};
+    void *ieee_params[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
+                           &s[RT_FLASH_DO]->dev_ptr, &s[RT_FLASH_NORM]->dev_ptr, &s[RT_FLASH_DELTA]->dev_ptr,
+                           &s[RT_FLASH_DQ]->dev_ptr, &s[RT_FLASH_DK]->dev_ptr, &s[RT_FLASH_DV]->dev_ptr,
+                           &shape.sq, &shape.sk, &shape.hq, &groups, &shape.scale, &shape.causal};
+    void *dq_params[] = {&s[RT_FLASH_Q]->dev_ptr, &s[RT_FLASH_K]->dev_ptr, &s[RT_FLASH_V]->dev_ptr,
+                         &s[RT_FLASH_DO]->dev_ptr, &s[RT_FLASH_NORM]->dev_ptr, &s[RT_FLASH_DELTA]->dev_ptr,
+                         &s[RT_FLASH_DQ]->dev_ptr, &shape.sq, &shape.sk, &shape.hq, &groups, &shape.scale,
+                         &shape.causal};
+    long long chunks = (long long)rows * (shape.d / 8);
+    unsigned prep_ctas = (unsigned)(chunks / 256 + 1 < 1728 ? chunks / 256 + 1 : 1728);
+    unsigned kv_gx = (unsigned)(shape.b * shape.hkv), k_tiles = ((unsigned)shape.sk + 63) / 64;
+    unsigned q_tiles = ((unsigned)shape.sq + 63) / 64, q_heads = (unsigned)(shape.b * shape.hq);
+    if (!shape.accum) s[RT_FLASH_DELTA]->flash_delta_ready = 0;
+    bool ok = true;
+    if (ieee) {
+        ok = rt_cuda_flash_launch(st, st->cu.flash.delta[0], "delta", ((unsigned)rows + 3) / 4, 1, 128, 0,
+                                  delta_params, errcode, errbuf, errsz) &&
+             rt_flash_zero(st, s[RT_FLASH_DQ], errcode, errbuf, errsz) &&
+             rt_cuda_flash_launch(st, kvf, "IEEE backward", kv_gx, k_tiles, 128,
+                                  (unsigned)rt_flash_train_smem(RT_FLASH_IEEE_BWD), ieee_params, errcode, errbuf, errsz);
+    } else {
+        if (!shape.accum) {
+            ok = rt_cuda_flash_launch(st, prep, "fused backward prologue", prep_ctas, 1, 256, 0, prep_params,
+                                      errcode, errbuf, errsz);
+        }
+        ok = ok && rt_cuda_flash_launch(st, kvf, "deterministic dK / dV", kv_gx, k_tiles, 128,
+                                        (unsigned)rt_flash_det_smem(kvi), kv_params, errcode, errbuf, errsz);
+    }
+    ok = ok && rt_cuda_flash_launch(st, dqf, "deterministic dQ", q_tiles, q_heads, 128,
+                                    (unsigned)rt_flash_det_smem(dqi), dq_params, errcode, errbuf, errsz);
+    if (ok) st->cu.flash.det_launches++;
+    if (ok && !shape.accum) {
+        rt_flash_record_delta(s[RT_FLASH_DELTA], s[RT_FLASH_Q]->dtype, shape, s[RT_FLASH_O], s[RT_FLASH_DO]);
+    }
+    if (!ok && !st->cu.is_capturing) st->poisoned = true;
+    return ok;
+}
+
 /* Training backward. Strict IEEE FP32: delta = rowsum(dO * O) with the existing delta kernel and a zeroed dQ,
  * then one CTA per KV head and 64-key tile. Fused BF16: flash_train_prep_bf16 computes delta (over flat rows,
  * so it follows the layout of dO) and zeroes the atomic targets (dQ, plus dK / dV for grouped-query attention)
@@ -105132,6 +105270,7 @@ static bool rt_cuda_flash_train_bwd(RtState *st, RtSlot *const *s, RtFlashShape 
                  "with matching layout, dtype, shape, O and dO");
         return false;
     }
+    if (st->deterministic) return rt_cuda_flash_train_bwd_det(st, s, shape, ieee, errcode, errbuf, errsz);
     const char *v2_env = getenv("ALIEN_ML_FLASH_BWD_V2");
     bool v2_off = (v2_env && strcmp(v2_env, "0") == 0);
     bool v2_aligned =

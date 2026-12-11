@@ -3779,6 +3779,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       int64_t{180}
     ),
     xrt_cmd_job(
+      "rt-scan-strbuf-gc-fastpath",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
+    ),
+    xrt_cmd_job(
       "r2-ext-bytes",
       "",
       xrt_aln_script(repo, "tests/multi_target/r2_ext_bytes_test.aln", nullptr),
@@ -4768,6 +4776,18 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     ),
     xrt_mk_job(
       al_sym("temp-cmd"),
+      "p9-wasm-frame-f64-acr-obj",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "p9t1",
+        xrt_aln_script(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
       "m8-simd-copy-bce-a64",
       "",
       std::vector<AlVal>{
@@ -4823,6 +4843,30 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         need_cd,
         "zerogapcg",
         xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "r434-frontend-soundness-hygiene",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "r434fe",
+        xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nullptr),
+        env_s,
+      }
+    ),
+    xrt_mk_job(
+      al_sym("temp-cmd"),
+      "o1-mv-leaf-abi-r4",
+      "",
+      std::vector<AlVal>{
+        repo,
+        need_cd,
+        "o1mvleaf",
+        xrt_aln_script(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nullptr),
         env_s,
       }
     )

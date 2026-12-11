@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 148 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1788,9 +1788,30 @@ function xaMtyInfoMissing(d, info) {
   }
 }
 
-/** Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless an `any` atom exists. */
+/**
+ * True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
+ * variable) rather than a rigid type parameter `("tp" ...)` or opaque `"__unk__"`.
+ */
+function xaMtyGradualAnyP(atoms, ms) {
+  if ((atoms === null)) {
+    return null;
+  } else if ((al_equal(tail(head(atoms)), "ANY") &&
+    al_truthy((() => {
+      const m = nth(head(head(atoms)), ms);
+      return ((m === null) ? true : al_or(xaGtypEaP(m), () => (pairp(m) && al_equal(head(m), "uv"))));
+    })()))) {
+    return true;
+  } else {
+    return xaMtyGradualAnyP(tail(atoms), ms);
+  }
+}
+
+/**
+ * Exhaustiveness (rule 7): every residual atom must be covered by the variant matrix, unless a gradual `any` atom
+ * exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
+ */
 function xaMtyChkExhaust(res, atoms, ms, st, info, cx) {
-  if (al_truthy(xaMtyHasAnyP(atoms))) {
+  if (((xaGtypSubstStrictP(nth(0n, cx)) === null) && al_truthy(xaMtyGradualAnyP(atoms, ms)))) {
     return true;
   } else if ((res === null)) {
     return true;

@@ -3960,6 +3960,7 @@ function xaAirRtW1dHamtPart08(): unknown {
         [
           sym("let*"),
           [
+            [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("rw")], 3n]],
             [
               sym("seed"),
               sym("i64"),
@@ -4129,11 +4130,8 @@ function xaAirRtW1dHamtPart08(): unknown {
             ]
           ],
           [
-            sym("let*"),
-            [
-              [sym("cur_w"), sym("i64"), sym("rw")],
-              [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3n]]
-            ],
+            sym("let"),
+            [[sym("cur_w"), sym("i64"), sym("rw")]],
             [
               sym("if"),
               [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1n],
@@ -4512,6 +4510,7 @@ function xaAirRtW1dHamtPart09(): unknown {
         [
           sym("let*"),
           [
+            [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("rw")], 3n]],
             [
               sym("seed"),
               sym("i64"),
@@ -4681,11 +4680,8 @@ function xaAirRtW1dHamtPart09(): unknown {
             ]
           ],
           [
-            sym("let*"),
-            [
-              [sym("cur_w"), sym("i64"), sym("rw")],
-              [sym("bm"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur_w")], 3n]]
-            ],
+            sym("let"),
+            [[sym("cur_w"), sym("i64"), sym("rw")]],
             [
               sym("if"),
               [sym("=="), [sym("trunc"), sym("i32"), sym("bm")], -1n],

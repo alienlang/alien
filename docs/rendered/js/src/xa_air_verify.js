@@ -5089,14 +5089,41 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
   const hasAttrEff = head(aeres);
   const attrEff = tail(aeres);
   const extraCap = xaAirVOpExtraCap(info);
-  const ffiI2pP = (
-    al_equal(opstr, "l.i64.to.ptr")
-      ? (() => {
-        const ca = xaAirVGetAttr(attrs, "cap");
-        return (al_bool((!(ca === null))) && al_equal(al_str(tail(ca)), "ffi"));
-      })()
-      : null
-  );
+  const ffiI2pP = (() => {
+    const ca = xaAirVGetAttr(attrs, "cap");
+    return (
+      (!(ca === null))
+        ? (
+          al_equal(al_str(tail(ca)), "ffi")
+            ? (
+              al_equal(opstr, "l.i64.to.ptr")
+                ? true
+                : (
+                  al_equal(opstr, "call.ext")
+                    ? true
+                    : (
+                      al_equal(opstr, "l.sym.addr")
+                        ? (
+                          pairp(args)
+                            ? (
+                              al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))
+                                ? (() => {
+                                  const sn = al_str(xaAirVOpArg1(head(args)));
+                                  return ((al_len(sn) >= 11n) ? stringEqAt(sn, 0n, "__alien_cb_") : null);
+                                })()
+                                : null
+                            )
+                            : null
+                        )
+                        : null
+                    )
+                )
+            )
+            : null
+        )
+        : null
+    );
+  })();
   const e0 = (
     ((privP === null) && (ffiI2pP === null) && (!((opFlags & 1024n) === 0n)))
       ? xaAirVPushErr(

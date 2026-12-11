@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 230 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 232 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2189,18 +2189,69 @@ def xa_be_a64_own_unused(i, lo, used, acc):
 def xa_be_a64_own_source(ins, iv, dv, nth):
     ds = xa_be_a64_ev_dst_regs(ins)
     kw = (-1 if (ds is None) else xa_be_a64_own_last_writes(head(ds), iv, dv, al_len(dv)))
+    km0 = (xa_be_a64_own_same_tail(ins, iv, dv, al_len(dv)) if pairp(tail(tail(ins))) else -1)
+    km = (km0 if (km0 >= 0) else (xa_be_a64_own_same_imm(ins, iv, dv, al_len(dv)) if (pairp(tail(tail(tail(ins)))) and
+        al_truthy(member(
+            head(ins),
+            [
+                sym("add-i"),
+                sym("sub-i"),
+                sym("adds-i"),
+                sym("subs-i"),
+                sym("add-i12"),
+                sym("sub-i12"),
+                sym("ldur-x"),
+                sym("ldr-x"),
+                sym("ldur-w"),
+                sym("ldr-w"),
+                sym("ldur-d"),
+                sym("ldr-d"),
+                sym("ubfm"),
+                sym("sbfm"),
+                sym("and-bm"),
+                sym("orr-bm"),
+                sym("eor-bm"),
+                sym("tst-bm")
+            ]
+        ))) else -1))
     k0 = xa_be_a64_own_nth_op(head(ins), iv, dv, 0, nth)
     k = (k0 if (k0 >= 0) else xa_be_a64_own_last_op(head(ins), iv, dv, al_len(dv)))
     if (al_truthy(member(head(ins), [sym("mov-rr"), sym("fmov-dd")])) and (kw >= 0)):
         return kw
     elif ((kw >= 0) and al_eq(head(al_at(iv, kw)), head(ins))):
         return kw
+    elif (km >= 0):
+        return km
     elif (k >= 0):
         return k
     elif (kw >= 0):
         return kw
     else:
         return al_at(dv, 0)
+
+# Input index of the last of dv[0, e) with the same opcode and identical operands after operand 0 as `ins`, or -1.
+def xa_be_a64_own_same_tail(ins, iv, dv, e):
+    if (e <= 0):
+        return -1
+    else:
+        prev = al_at(iv, al_at(dv, al_wrap((e - 1))))
+        if (al_eq(head(prev), head(ins)) and al_equal(tail(tail(prev)), tail(tail(ins)))):
+            return al_at(dv, al_wrap((e - 1)))
+        else:
+            return xa_be_a64_own_same_tail(ins, iv, dv, al_wrap((e - 1)))
+
+# Input index of the last of dv[0, e) with the same opcode and identical immediate tail after dst/src as `ins`, or -1.
+def xa_be_a64_own_same_imm(ins, iv, dv, e):
+    if (e <= 0):
+        return -1
+    else:
+        prev = al_at(iv, al_at(dv, al_wrap((e - 1))))
+        if (al_eq(head(prev), head(ins)) and
+            pairp(tail(tail(tail(prev)))) and
+            al_equal(tail(tail(tail(prev))), tail(tail(tail(ins))))):
+            return al_at(dv, al_wrap((e - 1)))
+        else:
+            return xa_be_a64_own_same_imm(ins, iv, dv, al_wrap((e - 1)))
 
 # Input index of the `k`-th (from 0) of dv[i, ..) with opcode `op`, or -1.
 def xa_be_a64_own_nth_op(op, iv, dv, i, k):

@@ -546,17 +546,18 @@ xa_air_opt_loop_len_opnd_p(N, Lp, Fx, D) ->
                 true -> true;
                 false -> case (D =:= 0) of
                     true ->
-                        case (Nop =:= "l.shl") of
+                        case (xa_list_len(Nargs) =:= 2) of
                             true ->
-                                case (xa_list_len(Nargs) =:= 2) of
+                                case al_truthy(xa_air_opt_licm_var_p(al_nth(0, Nargs))) of
                                     true ->
-                                        case al_truthy(xa_air_opt_licm_var_p(al_nth(0, Nargs))) of
+                                        case (((Nop =:= "l.shl") andalso (xa_air_opt_loop_imm(al_nth(1, Nargs)) =:= 3)) orelse
+                                            ((Nop =:= "l.sub") andalso
+                                                al_truthy(begin
+                                                    K = xa_air_opt_loop_imm(al_nth(1, Nargs)),
+                                                    (is_number(K) andalso (K >= 1) andalso (K =< 15))
+                                                end))) of
                                             true ->
-                                                case (xa_air_opt_loop_imm(al_nth(1, Nargs)) =:= 3) of
-                                                    true ->
-                                                        xa_air_opt_loop_len_opnd_p(al_nth(0, Nargs), Lp, Fx, 1);
-                                                    false -> nil
-                                                end;
+                                                xa_air_opt_loop_len_opnd_p(al_nth(0, Nargs), Lp, Fx, 1);
                                             false -> nil
                                         end;
                                     false -> nil
@@ -2238,9 +2239,11 @@ xa_air_opt_loop_check(B, Lp, Iv, Fx) ->
         true -> al_nth(0, Args);
         false -> nil
     end,
-    Ca = case ((not (C =:= nil orelse C =:= [])) andalso
-        (xa_air_opt_loop_dblk(al_nth(1, C), Fx) =:= B) andalso
-        (xa_air_opt_loop_def_op(C, Fx) =:= "l.ult")) of
+    Cop = case ((not (C =:= nil orelse C =:= [])) andalso (xa_air_opt_loop_dblk(al_nth(1, C), Fx) =:= B)) of
+        true -> xa_air_opt_loop_def_op(C, Fx);
+        false -> ""
+    end,
+    Ca = case ((Cop =:= "l.ult") orelse (Cop =:= "l.ule")) of
         true -> xa_air_opt_loop_def_args(C, Fx);
         false -> nil
     end,
@@ -2248,13 +2251,31 @@ xa_air_opt_loop_check(B, Lp, Iv, Fx) ->
         true -> al_nth(1, Ca);
         false -> nil
     end,
-    Sp = case (is_list(Ca) andalso Ca =/= []) of
-        true -> xa_air_opt_loop_idx(al_nth(0, Ca), Lp, Iv, Fx);
+    K0 = case ((Cop =:= "l.ule") andalso (is_list(Ca) andalso Ca =/= [])) of
+        true -> xa_air_opt_loop_imm(al_nth(0, Ca));
         false -> nil
+    end,
+    Sp = case (not (is_list(Ca) andalso Ca =/= [])) of
+        true -> nil;
+        false -> case (Cop =:= "l.ult") of
+            true -> xa_air_opt_loop_idx(al_nth(0, Ca), Lp, Iv, Fx);
+            false -> case (is_number(K0) andalso (K0 >= 1) andalso (K0 =< 15)) of
+                true -> [[0, nil, nil, al_wrap((K0 - 1))], u, nil];
+                false -> nil
+            end
+        end
     end,
     case ((not (Sp =:= nil orelse Sp =:= [])) andalso
         al_truthy(xa_air_opt_licm_var_p(N)) andalso
-        al_truthy(xa_air_opt_loop_len_opnd_p(N, Lp, Fx, 0)) andalso
+        al_truthy(xa_air_opt_loop_len_opnd_p(
+            N,
+            Lp,
+            Fx,
+            case (Cop =:= "l.ule") of
+                true -> 1;
+                false -> 0
+            end
+        )) andalso
         ((not (al_nth(0, al_car(Sp)) =:= 0)) orelse
             al_pairp(al_nth(2, al_car(Sp))) orelse
             (al_nth(3, al_car(Sp)) >= 0)) andalso
@@ -2615,12 +2636,16 @@ xa_air_opt_loop_bce_cond(Cks, Fcks, Wf, Lp, Iv, Fx, Dk) ->
     C = al_at(Iv, 5),
     B0 = xa_air_opt_loop_b0(Iv, Dk, xa_air_opt_loop_ms(al_at(Dk, 3)), Fx),
     Ml = xa_air_opt_loop_mat(al_at(Iv, 4), Lp, Fx, Am, al_cdr(B0), 0),
+    Mt = case (xa_list_len(Cks) >= 4) of
+        true -> 3;
+        false -> 8
+    end,
     Le = case (Ml =:= nil orelse Ml =:= []) of
         true -> nil;
         false -> xa_air_opt_loop_leff(Iv, al_car(Ml), al_vec([nil, nil, al_cdr(Ml)]), Fx, nil)
     end,
     case ((Le =:= nil orelse Le =:= []) orelse
-        al_truthy(xa_air_opt_loop_short_trip_p(al_car(Le), Iv, Fx, C))) of
+        al_truthy(xa_air_opt_loop_short_trip_p(al_car(Le), Iv, Fx, C, Mt))) of
         true -> nil;
         false ->
             Lim = al_car(Le),
@@ -2630,7 +2655,7 @@ xa_air_opt_loop_bce_cond(Cks, Fcks, Wf, Lp, Iv, Fx, Dk) ->
                 "lv_sm",
                 "b1",
                 "l.lt",
-                [al_car(Tc), ['imm-i', al_wrap((8 * C))]],
+                [al_car(Tc), ['imm-i', al_wrap((Mt * C))]],
                 Fx
             ),
             K = xa_list_len(al_at(al_at(al_cdr(Sm), 2), 0)),

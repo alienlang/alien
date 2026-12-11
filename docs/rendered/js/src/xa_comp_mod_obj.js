@@ -2608,8 +2608,8 @@ function xaObjLowerCmodPar(cmod, topFn) {
           return mr;
         } else {
           const fns0 = head(tail(mr));
-          const fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap);
-          const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
+          const fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, null), cmod, tfn, cbMap);
+          const mattrs = ["target-independent"];
           return xaAirOk(xaAirMkMod("module", tail(tail(mr)), fns, mattrs));
         }
       }

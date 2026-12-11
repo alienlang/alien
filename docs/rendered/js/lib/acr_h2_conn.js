@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 92 fns, 16 structs | 28 effectful]
+// [Alien pure view (js) | 96 fns, 16 structs | 31 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -61,7 +61,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h2_conn
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-reset-stream-checked, srv-check-writer-flood, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
 
 // import acr_net as net
 
@@ -1243,7 +1243,51 @@ function acr_h2_conn__srvResetStream(ss, sid, errCode) {
   );
 }
 
-/** Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state). */
+/** True when cumulative client/server stream resets exceed the rapid-reset budget (streams-opened/2 + 1000). */
+// local
+/** @param {AcrH2Conn__H2SrvState} ss @returns {boolean} */
+function acr_h2_conn__srvRstFloodedP(ss) {
+  return al_bool((acr_h2_conn__h2srvstateRstRecv(ss) > al_wrap(((acr_h2_conn__h2srvstateStreamsOpened(ss) >> 1n) + 1000n))));
+}
+
+/**
+ * Account for one client-triggered or server-emitted error RST_STREAM (CVE-2023-44487 / CVE-2025-8671);
+ * terminates with GOAWAY(ENHANCE_YOUR_CALM) once the rapid-reset budget is exceeded.
+ */
+// local
+/** @param {AcrH2Conn__H2SrvState} ss @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvCountRst(ss) {
+  const ss1 = acr_h2_conn__h2srvstateWithRstRecv(ss, al_wrap((acr_h2_conn__h2srvstateRstRecv(ss) + 1n)));
+  if (al_truthy(acr_h2_conn__srvRstFloodedP(ss1))) {
+    return acr_h2_conn__srvGoawayCalm(ss, "rapid reset flood");
+  } else {
+    return ss1;
+  }
+}
+
+/** Reset stream sid with err-code and enforce the rapid-reset / MadeYouReset flood cap. */
+/** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {bigint} errCode @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvResetStreamChecked(ss, sid, errCode) {
+  const __xar_t18_tmp494 = acr_h2_conn__srvCountRst(ss);
+  if ((__xar_t18_tmp494 === null)) {
+    return null;
+  } else {
+    const ss1 = __xar_t18_tmp494;
+    return acr_h2_conn__srvResetStream(ss1, sid, errCode);
+  }
+}
+
+/** Check whether writer-triggered stream resets (e.g. WINDOW_UPDATE overflow) pushed past the flood cap. */
+/** @param {AcrH2Conn__H2SrvState} ss @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
+function acr_h2_conn__srvCheckWriterFlood(ss) {
+  if (al_truthy(acr_h2_conn__srvRstFloodedP(ss))) {
+    return acr_h2_conn__srvGoawayCalm(ss, "rapid reset flood");
+  } else {
+    return ss;
+  }
+}
+
+/** Apply a writer lifecycle event: the stream is no longer open (kind 1 also drops receive state and counts reset). */
 /** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {bigint} kind @caps !actors @returns {AcrH2Conn__H2SrvState} */
 function acr_h2_conn__srvApplyWriterEv(ss, sid, kind) {
   const ss1 = acr_h2_conn__h2srvstateWithActive(
@@ -1251,7 +1295,10 @@ function acr_h2_conn__srvApplyWriterEv(ss, sid, kind) {
     acr_h2_conn__activeClear(acr_h2_conn__h2srvstateActive(ss), sid, 1n)
   );
   if ((kind === 1n)) {
-    return acr_h2_conn__srvDropStream(ss1, sid);
+    return acr_h2_conn__h2srvstateWithRstRecv(
+      acr_h2_conn__srvDropStream(ss1, sid),
+      al_wrap((acr_h2_conn__h2srvstateRstRecv(ss1) + 1n))
+    );
   } else {
     return ss1;
   }
@@ -1340,18 +1387,15 @@ function acr_h2_conn__srvNoteOpen(ss) {
  */
 /** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @caps (!io !actors) @returns {(AcrH2Conn__H2SrvState | null)} */
 function acr_h2_conn__srvOnRst(ss, sid) {
-  const rst1 = al_wrap((acr_h2_conn__h2srvstateRstRecv(ss) + 1n));
-  const lim = al_wrap(((acr_h2_conn__h2srvstateStreamsOpened(ss) >> 1n) + 1000n));
-  if ((rst1 > lim)) {
-    return acr_h2_conn__srvGoawayCalm(ss, "rapid reset flood");
+  const __xar_t18_tmp494 = acr_h2_conn__srvCountRst(ss);
+  if ((__xar_t18_tmp494 === null)) {
+    return null;
   } else {
-    send(acr_h2_conn__h2srvstateWriter(ss), AcrH2Conn__H2WCancelStream(sid));
-    return acr_h2_conn__srvWorkerCancel(acr_h2_conn__h2srvstateWithRstRecv(
-      acr_h2_conn__h2srvstateWithActive(
-        acr_h2_conn__srvDropStream(ss, sid),
-        acr_h2_conn__activeClear(acr_h2_conn__h2srvstateActive(ss), sid, 1n)
-      ),
-      rst1
+    const ss1 = __xar_t18_tmp494;
+    send(acr_h2_conn__h2srvstateWriter(ss1), AcrH2Conn__H2WCancelStream(sid));
+    return acr_h2_conn__srvWorkerCancel(acr_h2_conn__h2srvstateWithActive(
+      acr_h2_conn__srvDropStream(ss1, sid),
+      acr_h2_conn__activeClear(acr_h2_conn__h2srvstateActive(ss1), sid, 1n)
     ), sid);
   }
 }
@@ -1760,11 +1804,11 @@ function acr_h2_conn__respStripEarlyHints(headers) {
 /** @param {Pid<AcrH2Conn__H2WriterCmd>} writer @param {bigint} sid @param {bigint} status @param {ReadonlyMap<string, string>} headers @param {string} body @caps !actors @returns {boolean} */
 function acr_h2_conn__srvSendResp(writer, sid, status, headers, body) {
   {
-    const __xar_t18_tmp492 = acr_h2_conn__respEarlyHintsInfo(status, headers);
-    if ((__xar_t18_tmp492 === null)) {
+    const __xar_t18_tmp494 = acr_h2_conn__respEarlyHintsInfo(status, headers);
+    if ((__xar_t18_tmp494 === null)) {
       null;
     } else {
-      const info = __xar_t18_tmp492;
+      const info = __xar_t18_tmp494;
       send(writer, AcrH2Conn__H2WSendInfo(sid, info));
     }
   }

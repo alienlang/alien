@@ -2886,6 +2886,7 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("gc-los-nonmoving", "", xrtAlnScript(repo, "tests/multi_target/gc_los_nonmoving_test.aln", null), env, wd, 180n),
     xrtCmdJob("rt-hamt-str-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_hamt_str_perf_test.aln", null), env, wd, 180n),
     xrtCmdJob("rt-gc-num-perf", "", xrtAlnScript(repo, "tests/multi_target/rt_gc_num_perf_test.aln", null), env, wd, 180n),
+    xrtCmdJob("rt-scan-strbuf-gc-fastpath", "", xrtAlnScript(repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", null), env, wd, 180n),
     xrtCmdJob("r2-ext-bytes", "", xrtAlnScript(repo, "tests/multi_target/r2_ext_bytes_test.aln", null), env, wd, 180n),
     xrtCmdJob("lib-bss-gc-cap", "", xrtAlnScript(repo, "tests/multi_target/lib_bss_gc_cap_test.aln", null), env, wd, 180n),
     xrtCmdJob("p5-a64-leaf-export", "", xrtAlnScript(repo, "tests/multi_target/p5_a64_leaf_export_test.aln", null), env, wd, 180n),
@@ -3194,6 +3195,13 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       xrtAlnScript(repo, "tests/multi_target/p9_a64_lib_simd_ffi_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "p9-wasm-frame-f64-acr-obj", "", [
+      repo,
+      needCd,
+      "p9t1",
+      xrtAlnScript(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "m8-simd-copy-bce-a64", "", [
       repo,
       needCd,
@@ -3227,6 +3235,20 @@ function xrtWave1CoreTailJobs(repo, needCd, envS) {
       needCd,
       "zerogapcg",
       xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", [
+      repo,
+      needCd,
+      "r434fe",
+      xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o1-mv-leaf-abi-r4", "", [
+      repo,
+      needCd,
+      "o1mvleaf",
+      xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", null),
       envS
     ])
   ];

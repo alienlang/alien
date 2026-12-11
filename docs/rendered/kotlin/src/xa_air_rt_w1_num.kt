@@ -3014,9 +3014,8 @@ private fun xaAirRtW1nFltPart2(): Any? {
                         )
                     ),
                     listOf(
-                        "let*",
+                        "let",
                         listOf(
-                            listOf("qvr0", "i64", listOf("shr", listOf("umulh", "vr", -3689348814741910323L), 3L)),
                             listOf("qvp2", "i64", listOf("shr", listOf("umulh", "qvp1", -3689348814741910323L), 3L)),
                             listOf("qvm2", "i64", listOf("shr", listOf("umulh", "qvm1", -3689348814741910323L), 3L))
                         ),
@@ -3026,11 +3025,15 @@ private fun xaAirRtW1nFltPart2(): Any? {
                             listOf(
                                 "let*",
                                 listOf(
-                                    listOf("qvr1", "i64", listOf("shr", listOf("umulh", "qvr0", -3689348814741910323L), 3L)),
+                                    listOf(
+                                        "qvr1",
+                                        "i64",
+                                        listOf("shr", listOf("umulh", listOf("shr", "vr", 2L), 2951479051793528259L), 2L)
+                                    ),
                                     listOf(
                                         "ru1",
                                         "i64",
-                                        listOf("select", listOf("u>=", listOf("-", "qvr0", listOf("*", "qvr1", 10L)), 5L), 1L, 0L)
+                                        listOf("select", listOf("u>=", listOf("-", "vr", listOf("*", "qvr1", 100L)), 50L), 1L, 0L)
                                     )
                                 ),
                                 listOf(
@@ -3046,10 +3049,10 @@ private fun xaAirRtW1nFltPart2(): Any? {
                         listOf(
                             "tailcall",
                             "rt_w1n_ryu_shorten_long",
-                            listOf("shr", listOf("umulh", "qvr0", -3689348814741910323L), 3L),
-                            "qvp1",
-                            "qvm1",
-                            listOf("+", "jf", 131072L),
+                            "vr",
+                            "qvp2",
+                            "qvm2",
+                            listOf("+", listOf("and", "jf", -16L), 196608L),
                             "buf"
                         )
                     )
@@ -3077,40 +3080,21 @@ private fun xaAirRtW1nFltPart3(): Any? {
             listOf("attrs", "noguard"),
             listOf(
                 "let",
+                listOf(listOf("vp", "i64", "vp_in"), listOf("vm", "i64", "vm_in"), listOf("jf", "i64", "jf_in")),
                 listOf(
-                    listOf("vr", "i64", "vr_in"),
-                    listOf("vp", "i64", "vp_in"),
-                    listOf("vm", "i64", "vm_in"),
-                    listOf("jf", "i64", "jf_in"),
-                    listOf("round_up", "i64", 0L)
-                ),
-                listOf(
-                    "while",
-                    listOf("==", 1L, 1L),
+                    "let",
                     listOf(
-                        "let",
+                        listOf("qvp", "i64", listOf("shr", listOf("umulh", "vp", -6067343680855748867L), 26L)),
+                        listOf("qvm", "i64", listOf("shr", listOf("umulh", "vm", -6067343680855748867L), 26L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("u>", "qvp", "qvm"),
                         listOf(
-                            listOf("qvp", "i64", listOf("shr", listOf("umulh", "vp", -6067343680855748867L), 26L)),
-                            listOf("qvm", "i64", listOf("shr", listOf("umulh", "vm", -6067343680855748867L), 26L))
-                        ),
-                        listOf("if", listOf("u<=", "qvp", "qvm"), listOf("break")),
-                        listOf(
-                            "let",
-                            listOf(listOf("qvr", "i64", listOf("shr", listOf("umulh", "vr", -6067343680855748867L), 26L))),
-                            listOf(
-                                "set!",
-                                "round_up",
-                                listOf(
-                                    "select",
-                                    listOf("u>=", listOf("-", "vr", listOf("*", "qvr", 100000000L)), 50000000L),
-                                    1L,
-                                    0L
-                                )
-                            ),
-                            listOf("set!", "vr", "qvr"),
+                            "progn",
                             listOf("set!", "vp", "qvp"),
                             listOf("set!", "vm", "qvm"),
-                            listOf("set!", "jf", listOf("+", "jf", 524288L))
+                            listOf("set!", "jf", listOf("+", "jf", 524296L))
                         )
                     )
                 ),
@@ -3124,17 +3108,10 @@ private fun xaAirRtW1nFltPart3(): Any? {
                         "if",
                         listOf("u>", "qvp", "qvm"),
                         listOf(
-                            "let",
-                            listOf(listOf("qvr", "i64", listOf("shr", listOf("umulh", "vr", 3777893186295716171L), 11L))),
-                            listOf(
-                                "set!",
-                                "round_up",
-                                listOf("select", listOf("u>=", listOf("-", "vr", listOf("*", "qvr", 10000L)), 5000L), 1L, 0L)
-                            ),
-                            listOf("set!", "vr", "qvr"),
+                            "progn",
                             listOf("set!", "vp", "qvp"),
                             listOf("set!", "vm", "qvm"),
-                            listOf("set!", "jf", listOf("+", "jf", 262144L))
+                            listOf("set!", "jf", listOf("+", "jf", 262148L))
                         )
                     )
                 ),
@@ -3156,23 +3133,10 @@ private fun xaAirRtW1nFltPart3(): Any? {
                         "if",
                         listOf("u>", "qvp", "qvm"),
                         listOf(
-                            "let",
-                            listOf(
-                                listOf(
-                                    "qvr",
-                                    "i64",
-                                    listOf("shr", listOf("umulh", listOf("shr", "vr", 2L), 2951479051793528259L), 2L)
-                                )
-                            ),
-                            listOf(
-                                "set!",
-                                "round_up",
-                                listOf("select", listOf("u>=", listOf("-", "vr", listOf("*", "qvr", 100L)), 50L), 1L, 0L)
-                            ),
-                            listOf("set!", "vr", "qvr"),
+                            "progn",
                             listOf("set!", "vp", "qvp"),
                             listOf("set!", "vm", "qvm"),
-                            listOf("set!", "jf", listOf("+", "jf", 131072L))
+                            listOf("set!", "jf", listOf("+", "jf", 131074L))
                         )
                     )
                 ),
@@ -3186,27 +3150,82 @@ private fun xaAirRtW1nFltPart3(): Any? {
                         "if",
                         listOf("u>", "qvp", "qvm"),
                         listOf(
-                            "let",
-                            listOf(listOf("qvr", "i64", listOf("shr", listOf("umulh", "vr", -3689348814741910323L), 3L))),
-                            listOf(
-                                "set!",
-                                "round_up",
-                                listOf("select", listOf("u>=", listOf("-", "vr", listOf("*", "qvr", 10L)), 5L), 1L, 0L)
-                            ),
-                            listOf("set!", "vr", "qvr"),
+                            "progn",
                             listOf("set!", "vp", "qvp"),
                             listOf("set!", "vm", "qvm"),
-                            listOf("set!", "jf", listOf("+", "jf", 65536L))
+                            listOf("set!", "jf", listOf("+", "jf", 65537L))
                         )
                     )
                 ),
                 listOf(
-                    "tailcall",
-                    "rt_ryu_emit_digits",
-                    listOf("+", "vr", listOf("select", listOf("==", "vr", "vm"), 1L, "round_up")),
-                    listOf("sar", "jf", 16L),
-                    listOf("and", listOf("shr", "jf", 8L), 1L),
-                    "buf"
+                    "let",
+                    listOf(
+                        listOf(
+                            "vr",
+                            "i64",
+                            listOf("shr", listOf("umulh", listOf("shr", "vr_in", 3L), 2361183241434822607L), 4L)
+                        ),
+                        listOf("rem", "i64", listOf("and", "jf", 15L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "rem", 8L), 0L),
+                        listOf("set!", "vr", listOf("shr", listOf("umulh", "vr", -6067343680855748867L), 26L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "rem", 4L), 0L),
+                        listOf("set!", "vr", listOf("shr", listOf("umulh", "vr", 3777893186295716171L), 11L))
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "rem", 2L), 0L),
+                        listOf(
+                            "set!",
+                            "vr",
+                            listOf("shr", listOf("umulh", listOf("shr", "vr", 2L), 2951479051793528259L), 2L)
+                        )
+                    ),
+                    listOf(
+                        "if",
+                        listOf("!=", listOf("and", "rem", 1L), 0L),
+                        listOf("set!", "vr", listOf("shr", listOf("umulh", "vr", -3689348814741910323L), 3L))
+                    ),
+                    listOf(
+                        "let*",
+                        listOf(
+                            listOf(
+                                "p10",
+                                "i64",
+                                listOf(
+                                    "loadx",
+                                    "i64",
+                                    listOf("i64->ptr", listOf("val->i64", listOf("data", "rt_d_ryu_pow10_u64"))),
+                                    listOf("+", "rem", 3L),
+                                    8L,
+                                    0L
+                                )
+                            ),
+                            listOf(
+                                "ru",
+                                "i64",
+                                listOf(
+                                    "select",
+                                    listOf("u>=", listOf("-", "vr_in", listOf("*", "vr", "p10")), listOf("shr", "p10", 1L)),
+                                    1L,
+                                    0L
+                                )
+                            )
+                        ),
+                        listOf(
+                            "tailcall",
+                            "rt_ryu_emit_digits",
+                            listOf("+", "vr", listOf("select", listOf("==", "vr", "vm"), 1L, "ru")),
+                            listOf("sar", "jf", 16L),
+                            listOf("and", listOf("shr", "jf", 8L), 1L),
+                            "buf"
+                        )
+                    )
                 )
             )
         ),

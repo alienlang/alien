@@ -315,11 +315,11 @@
                          "tools/scripts/bench_docs_resp_svg.aln" "tools/scripts/bench_docs_stack_svg.aln"
                          "tools/scripts/bench_docs_svg.aln" "bench/alien_os/os_chart.aln"))
     (write-file entry
-      (cat src "\n(import bench_docs_os_svg :as os)\n(import os_chart :as chart)\n"
+      (cat src "\n(import bench_docs_os_svg :as os)\n(import bench_docs_resp_svg :as bresp)\n(import os_chart :as chart)\n"
            ;; Export only the callback so the nested binary honors --call instead of re-running this script.
            "(export chart-test-driver)\n"
            "(def- render-panels ((dir str) (data map)) -> (list (pair str str))\n"
-           "  (os/build-os-responsive-svgs dir (map \"os\" data)))\n"
+           "  (bresp/equalize-svg-panels (os/build-os-responsive-svgs dir (map \"os\" data))))\n"
            "(def chart-test-driver () -> bool (!fs-ro !try)\n"
            "  (chart-tests render-panels chart/os-svg))\n"))
     (let* ((bin (sh/path-join dir "driver"))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 180 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 183 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_sub_p/2, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5, xa_air_opt_l_sc_build_mut_set/3, xa_air_opt_l_sc_imm_ok_p/6, xa_word_l_fold_storex_add/5, xa_air_opt_kb_low_step/2, xa_air_opt_kb_align_lo/2, xa_air_opt_kb_align_hi/2, xa_air_opt_dp_fast_sub/8, xa_air_ipa2_scan_data/2, xa_air_ipa_plist_mod/2, xa_air_ipa_len_range_l_mod/2, xa_air_ipa_svnm_x64_clean/3, xa_air_ipa_svnm_promote_x64/1, xa_air_opt_l_sc_sr_cascade/8, xa_air_ipa2_soundness_st_p/0]).
 
@@ -3494,7 +3494,7 @@ xa_air_ipa2_scan_data(Stk, EscM) ->
             end
     end.
 
-%% Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+%% Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 % local
 xa_air_ipa2_esc_ops(Ops, EscM) ->
     case (Ops =:= nil orelse Ops =:= []) of
@@ -3506,7 +3506,16 @@ xa_air_ipa2_esc_ops(Ops, EscM) ->
                 false -> nil
             end,
             case (Tg =:= 'imm-sym') of
-                true -> xa_air_ipa2_esc_ops(al_cdr(Ops), al_put(EscM, al_str(al_nth(1, Op)), true));
+                true -> S = al_str(al_nth(1, Op)),
+                Pt = xa_air_wproof_partner(S),
+                E1 = al_put(EscM, S, true),
+                xa_air_ipa2_esc_ops(
+                    al_cdr(Ops),
+                    case (Pt =:= nil orelse Pt =:= []) of
+                        true -> E1;
+                        false -> al_put(E1, Pt, true)
+                    end
+                );
                 false -> case (Tg =:= 'blk-ref') of
                     true -> xa_air_ipa2_esc_ops(xa_append_fast(al_nth(2, Op), al_cdr(Ops)), EscM);
                     false -> case (Tg =:= 'sw-arm') of
@@ -3772,6 +3781,33 @@ xa_air_ipa_pl_check_args(Args, KeyPfx, Idx, Arity, Lm, M, Chg) ->
             )
     end.
 
+%% Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+% local
+xa_air_ipa_pl_check_site(Tgt, Args, Cands, Lm, Nppl, Chg) ->
+    Cfn = maps:get(Tgt, Cands, nil),
+    Pr1 = case (Cfn =:= nil orelse Cfn =:= []) of
+        true -> al_cons(Nppl, Chg);
+        false -> xa_air_ipa_pl_check_args(Args, (Tgt ++ ":"), 0, xa_list_len(xa_air_fn_params(Cfn)), Lm, Nppl, Chg)
+    end,
+    Pt = xa_air_wproof_partner(Tgt),
+    Pfn = case (Pt =:= nil orelse Pt =:= []) of
+        true -> nil;
+        false -> maps:get(Pt, Cands, nil)
+    end,
+    case (Pfn =:= nil orelse Pfn =:= []) of
+        true -> Pr1;
+        false ->
+            xa_air_ipa_pl_check_args(
+                Args,
+                (Pt ++ ":"),
+                0,
+                xa_list_len(xa_air_fn_params(Pfn)),
+                Lm,
+                al_car(Pr1),
+                al_cdr(Pr1)
+            )
+    end.
+
 %% Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 % local
 % -spec xa_air_ipa_pl_insts(any(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
@@ -3799,18 +3835,9 @@ xa_air_ipa_pl_insts(Insts, I, N, Cands, Rpl, Lm, Nppl, Chg) ->
                 true -> nil;
                 false -> maps:get(Tgt, Cands, nil)
             end,
-            Pr = case (Cfn =:= nil orelse Cfn =:= []) of
+            Pr = case (Tgt =:= nil orelse Tgt =:= []) of
                 true -> al_cons(Nppl, Chg);
-                false ->
-                    xa_air_ipa_pl_check_args(
-                        al_cdr(Args),
-                        (Tgt ++ ":"),
-                        0,
-                        xa_list_len(xa_air_fn_params(Cfn)),
-                        Lm,
-                        Nppl,
-                        Chg
-                    )
+                false -> xa_air_ipa_pl_check_site(Tgt, al_cdr(Args), Cands, Lm, Nppl, Chg)
             end,
             IsPl = case (not al_truthy(One)) of
                 true -> nil;
@@ -3939,18 +3966,9 @@ xa_air_ipa_pl_blk(Fn, B, Cands, Ppl, Rpl, Bpl, Nppl, Nrpl, Nbpl, Chg, Lm) ->
         true -> nil;
         false -> maps:get(Tgt, Cands, nil)
     end,
-    TcPr = case (Cfn =:= nil orelse Cfn =:= []) of
+    TcPr = case (Tgt =:= nil orelse Tgt =:= []) of
         true -> al_cons(Np2, Ch2);
-        false ->
-            xa_air_ipa_pl_check_args(
-                al_cdr(Targs),
-                (Tgt ++ ":"),
-                0,
-                xa_list_len(xa_air_fn_params(Cfn)),
-                Lm1,
-                Np2,
-                Ch2
-            )
+        false -> xa_air_ipa_pl_check_site(Tgt, al_cdr(Targs), Cands, Lm1, Np2, Ch2)
     end,
     WasR = (not al_null(maps:get(Nm, Nrpl, nil))),
     BadR = case al_truthy(WasR) of
@@ -4937,6 +4955,51 @@ xa_air_ipa_lr_merge_call(Tgt, BlkEdgeP, Args, Ps, Idx, Lm, Vrm, Nplen, Nprng, Wi
             )
     end.
 
+%% Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+%% later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+% local
+xa_air_ipa_lr_merge_site(Tgt, Args, Cands, Lm, Vrm, Nplen, Nprng, WidenP, Chg) ->
+    Cfn = maps:get(Tgt, Cands, nil),
+    Mr1 = case (Cfn =:= nil orelse Cfn =:= []) of
+        true -> [Nplen, Nprng, Chg];
+        false ->
+            xa_air_ipa_lr_merge_call(
+                Tgt,
+                nil,
+                Args,
+                xa_air_fn_params(Cfn),
+                0,
+                Lm,
+                Vrm,
+                Nplen,
+                Nprng,
+                WidenP,
+                Chg
+            )
+    end,
+    Pt = xa_air_wproof_partner(Tgt),
+    Pfn = case (Pt =:= nil orelse Pt =:= []) of
+        true -> nil;
+        false -> maps:get(Pt, Cands, nil)
+    end,
+    case (Pfn =:= nil orelse Pfn =:= []) of
+        true -> Mr1;
+        false ->
+            xa_air_ipa_lr_merge_call(
+                Pt,
+                nil,
+                Args,
+                xa_air_fn_params(Pfn),
+                0,
+                Lm,
+                Vrm,
+                al_nth(0, Mr1),
+                al_nth(1, Mr1),
+                WidenP,
+                al_nth(2, Mr1)
+            )
+    end.
+
 %% Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 % local
 % -spec xa_air_ipa_lr_insts(any(), integer(), integer(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
@@ -4964,22 +5027,9 @@ xa_air_ipa_lr_insts(Insts, I, N, Valtbl, Cands, RlenM, Lm, Rm, Vrm, VbitsM, Addk
                 true -> nil;
                 false -> maps:get(Tgt, Cands, nil)
             end,
-            Mr = case (Cfn =:= nil orelse Cfn =:= []) of
+            Mr = case (Tgt =:= nil orelse Tgt =:= []) of
                 true -> [Nplen, Nprng, Chg];
-                false ->
-                    xa_air_ipa_lr_merge_call(
-                        Tgt,
-                        nil,
-                        al_cdr(Args),
-                        xa_air_fn_params(Cfn),
-                        0,
-                        Lm,
-                        Vrm,
-                        Nplen,
-                        Nprng,
-                        WidenP,
-                        Chg
-                    )
+                false -> xa_air_ipa_lr_merge_site(Tgt, al_cdr(Args), Cands, Lm, Vrm, Nplen, Nprng, WidenP, Chg)
             end,
             Lm1 = case (not al_truthy(One)) of
                 true -> Lm;
@@ -5666,23 +5716,7 @@ xa_air_ipa_lr_fn_rpo(Fn, Rpo, Pi, Cands, Plen, Rlen, Blen, Prng, Brng, PredSt, E
                             (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
                             true -> Tgt = al_str(xa_air_v_op_arg1(al_car(Targs))),
                             Cfn = maps:get(Tgt, Cands, nil),
-                            Mr = case (Cfn =:= nil orelse Cfn =:= []) of
-                                true -> [Np1, Npr1, Ch1];
-                                false ->
-                                    xa_air_ipa_lr_merge_call(
-                                        Tgt,
-                                        nil,
-                                        al_cdr(Targs),
-                                        xa_air_fn_params(Cfn),
-                                        0,
-                                        Lm1,
-                                        Vrm1,
-                                        Np1,
-                                        Npr1,
-                                        WidenP,
-                                        Ch1
-                                    )
-                            end,
+                            Mr = xa_air_ipa_lr_merge_site(Tgt, al_cdr(Targs), Cands, Lm1, Vrm1, Np1, Npr1, WidenP, Ch1),
                             OldRl = maps:get(Nm, Nrlen, nil),
                             NewRl = case maps:is_key(Nm, Cands) of
                                 true ->
@@ -6377,6 +6411,15 @@ xa_air_ipa_svnm_x64_rt_ok_p(Rtn) ->
                 (Rtn =:= "rt_w1d_vec_writable"))
     end.
 
+%% Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+% local
+xa_air_ipa_svnm_add_dep(Tgt, Deps) ->
+    Pt = xa_air_wproof_partner(Tgt),
+    case (Pt =:= nil orelse Pt =:= []) of
+        true -> al_cons(Tgt, Deps);
+        false -> [Pt | al_cons(Tgt, Deps)]
+    end.
+
 %% Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 %% non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 % local
@@ -6395,7 +6438,7 @@ xa_air_ipa_svnm_x64_insts(Insts, I, N, Deps) ->
                             Insts,
                             al_wrap((I + 1)),
                             N,
-                            al_cons(al_str(xa_air_v_op_arg1(al_car(Args))), Deps)
+                            xa_air_ipa_svnm_add_dep(al_str(xa_air_v_op_arg1(al_car(Args))), Deps)
                         );
                     false -> bad
                 end;
@@ -6452,7 +6495,7 @@ xa_air_ipa_svnm_x64_blks(Blks, B, Nb, Deps) ->
                 true -> bad;
                 false -> case ((Top =:= "tailcall") orelse (Top =:= "tailcall.u")) of
                     true -> case ((is_list(Targs) andalso Targs =/= []) andalso (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
-                        true -> al_cons(al_str(xa_air_v_op_arg1(al_car(Targs))), D1);
+                        true -> xa_air_ipa_svnm_add_dep(al_str(xa_air_v_op_arg1(al_car(Targs))), D1);
                         false -> bad
                     end;
                     false -> case ((Top =:= "ret") andalso (xa_list_len(Targs) =< 1)) of

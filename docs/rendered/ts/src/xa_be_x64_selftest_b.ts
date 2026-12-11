@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 83 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 84 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3003,6 +3003,146 @@ export function xaBeX64RawMvPeepSelftest(): unknown {
     return true;
   } else {
     throw new Error("x64 raw-mv peephole/RCS selftest failed");
+  }
+}
+
+/**
+ * Verify `xa-be-x64-drop-noop-tmpsave` drops closed no-op scratch brackets for unwritten GPRs while keeping writes,
+ * post-bracket reads, upward-exposed block reads, below-gc-floor rbp escapes, and already-defined GPRs untouched.
+ */
+export function xaBeX64NoopTmpsaveSelftest(): unknown {
+  const fr = [
+    sym("x64-frame"),
+    true,
+    null,
+    4n,
+    0n,
+    5n,
+    0n,
+    null,
+    null,
+    mapPut(mapPut(new Map(), 1n, -48n), 0n, -56n),
+    -80n,
+    -96n,
+    -112n,
+    -128n,
+    144n,
+    144n,
+    new Map(),
+    null,
+    new Map(),
+    null,
+    0n,
+    0n,
+    new Map(),
+    0n,
+    0n,
+    new Map(),
+    null,
+    0n,
+    true
+  ];
+  const irPos = [
+    [0n, "xfn_nts_pos"],
+    [14n, 2n, 5n, -40n],
+    [3n, 5n, -96n, 1n],
+    [148n, 0n, 2n, 11n, 0n, 11n],
+    [2n, 1n, 5n, -96n],
+    [21n]
+  ];
+  const outPos = xaBeX64DropNoopTmpsave(irPos, fr, -1000000000n, null);
+  const irWr = [[0n, "xfn_nts_wr"], [3n, 5n, -96n, 1n], [4n, 1n, 7n], [2n, 1n, 5n, -96n], [21n]];
+  const outWr = xaBeX64DropNoopTmpsave(irWr, fr, -1000000000n, null);
+  const irRd = [
+    [0n, "xfn_nts_rd"],
+    [3n, 5n, -96n, 1n],
+    [148n, 0n, 2n, 11n, 0n, 11n],
+    [2n, 1n, 5n, -96n],
+    [2n, 6n, 5n, -96n],
+    [21n]
+  ];
+  const outRd = xaBeX64DropNoopTmpsave(irRd, fr, -1000000000n, null);
+  const irUe = [
+    [0n, "xfn_nts_ue"],
+    [3n, 5n, -96n, 1n],
+    [148n, 0n, 2n, 11n, 0n, 11n],
+    [2n, 1n, 5n, -96n],
+    [0n, 1n],
+    [2n, 6n, 5n, -96n],
+    [21n]
+  ];
+  const outUe = xaBeX64DropNoopTmpsave(irUe, fr, -1000000000n, null);
+  const irEsc = [
+    [0n, "xfn_nts_esc"],
+    [14n, 2n, 5n, -96n],
+    [3n, 5n, -96n, 1n],
+    [148n, 0n, 2n, 11n, 0n, 11n],
+    [2n, 1n, 5n, -96n],
+    [21n]
+  ];
+  const outEsc = xaBeX64DropNoopTmpsave(irEsc, fr, -1000000000n, null);
+  const irDef = [
+    [0n, "xfn_nts_def"],
+    [4n, 1n, 9n],
+    [3n, 5n, -96n, 1n],
+    [148n, 0n, 2n, 11n, 0n, 11n],
+    [2n, 1n, 5n, -96n],
+    [21n]
+  ];
+  const outDef = xaBeX64DropNoopTmpsave(irDef, fr, -1000000000n, null);
+  const ok = (
+    (!(al_truthy(xaBeX64IrHasExactOpP(outPos, [3n, 5n, -96n, 1n]))))
+      ? (
+        (!(al_truthy(xaBeX64IrHasExactOpP(outPos, [2n, 1n, 5n, -96n]))))
+          ? (
+            al_truthy(xaBeX64IrHasExactOpP(outPos, [148n, 0n, 2n, 11n, 0n, 11n]))
+              ? (
+                al_truthy(xaBeX64IrHasExactOpP(outWr, [3n, 5n, -96n, 1n]))
+                  ? (
+                    al_truthy(xaBeX64IrHasExactOpP(outWr, [2n, 1n, 5n, -96n]))
+                      ? (
+                        al_truthy(xaBeX64IrHasExactOpP(outRd, [3n, 5n, -96n, 1n]))
+                          ? (
+                            al_truthy(xaBeX64IrHasExactOpP(outRd, [2n, 1n, 5n, -96n]))
+                              ? (
+                                al_truthy(xaBeX64IrHasExactOpP(outUe, [3n, 5n, -96n, 1n]))
+                                  ? (
+                                    al_truthy(xaBeX64IrHasExactOpP(outUe, [2n, 1n, 5n, -96n]))
+                                      ? (
+                                        al_truthy(xaBeX64IrHasExactOpP(outEsc, [3n, 5n, -96n, 1n]))
+                                          ? (
+                                            al_truthy(xaBeX64IrHasExactOpP(outEsc, [2n, 1n, 5n, -96n]))
+                                              ? (
+                                                al_truthy(xaBeX64IrHasExactOpP(outDef, [3n, 5n, -96n, 1n]))
+                                                  ? xaBeX64IrHasExactOpP(outDef, [2n, 1n, 5n, -96n])
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  if (al_truthy(ok)) {
+    return true;
+  } else {
+    throw new Error("x64 noop-tmpsave selftest failed");
   }
 }
 

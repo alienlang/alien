@@ -1470,7 +1470,8 @@ function xaTrmpPtys(ps, acc) {
  * Expected types of the arguments of a constructor under the expected type `w` of the whole call (Section 2.6
  * table): `cons` / `list` / `vec` / `values` / `map` / `?` and struct or ADT constructors; nil when none.
  */
-function xaTrmpWantCtor(hn, n, w0, ctx) {
+function xaTrmpWantCtor(hn0, n, w0, ctx) {
+  const hn = xaBiName(hn0);
   const w = xaTrmpUnopt(w0);
   const wh = ((pairp(w) && symbolp(head(w))) ? stringDowncase(al_str(head(w))) : null);
   const wa = (pairp(w) ? tail(w) : null);
@@ -1511,7 +1512,7 @@ function xaTrmpWantCtor(hn, n, w0, ctx) {
       return null;
     }
   } else {
-    return xaTrmpWantFields(hn, w, ctx);
+    return xaTrmpWantFields(hn0, w, ctx);
   }
 }
 

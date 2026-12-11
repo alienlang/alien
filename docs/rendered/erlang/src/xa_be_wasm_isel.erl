@@ -330,10 +330,18 @@ xa_be_wasm_op(Op, Want, Boxed, Fx, Mc, Acc) ->
                         end,
                         case (not (Sk =:= nil orelse Sk =:= [])) of
                             true ->
+                                Rm = maps:get("rslot-m", Fx, nil),
+                                Rf = case (Rm =:= nil orelse Rm =:= []) of
+                                    true -> nil;
+                                    false -> maps:get(Sk, Rm, nil)
+                                end,
                                 al_cons(xa_be_wasm_conv(
     126,
     Want,
-    xa_obj_wasm_mem(41, 3, al_wrap((8 * Sk)), xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), Acc))
+    case (not (Rf =:= nil orelse Rf =:= [])) of
+        true -> xa_obj_wasm_call(Rf, Acc);
+        false -> xa_obj_wasm_mem(41, 3, al_wrap((8 * Sk)), xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), Acc))
+    end
 ), Mc);
                             false -> al_cons(xa_be_wasm_conv(xa_be_wasm_lvt(A1, Fx), Want, xa_obj_wasm_local_get(xa_be_wasm_loc(A1, Fx), Acc)), Mc)
                         end
@@ -417,12 +425,22 @@ xa_be_wasm_set(Name, From, Fx, Acc) ->
     end,
     case (not (Sk =:= nil orelse Sk =:= [])) of
         true ->
-            Ta = maps:get("ta", Fx, nil),
-            _Th1 = xa_be_wasm_conv(From, 126, Acc),
-            _Th2 = xa_obj_wasm_local_set(Ta, _Th1),
-            _Th3 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th2),
-            _Th4 = xa_obj_wasm_local_get(Ta, _Th3),
-            xa_obj_wasm_mem(55, 3, al_wrap((8 * Sk)), _Th4);
+            Wm = maps:get("wslot-m", Fx, nil),
+            Wf = case (Wm =:= nil orelse Wm =:= []) of
+                true -> nil;
+                false -> maps:get(Sk, Wm, nil)
+            end,
+            A0 = xa_be_wasm_conv(From, 126, Acc),
+            case (not (Wf =:= nil orelse Wf =:= [])) of
+                true -> xa_obj_wasm_call(Wf, A0);
+                false ->
+                    Ta = maps:get("ta", Fx, nil),
+                    _Th1 = A0,
+                    _Th2 = xa_obj_wasm_local_set(Ta, _Th1),
+                    _Th3 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th2),
+                    _Th4 = xa_obj_wasm_local_get(Ta, _Th3),
+                    xa_obj_wasm_mem(55, 3, al_wrap((8 * Sk)), _Th4)
+            end;
         false ->
             xa_obj_wasm_local_set(
                 xa_be_wasm_loc(Name, Fx),
@@ -794,14 +812,21 @@ xa_be_wasm_spill(Names, Fx, Acc) ->
                 true -> xa_be_wasm_spill(al_cdr(Names), Fx, Acc);
                 false ->
                     K = maps:get(Nm, maps:get("slots", Fx, nil), nil),
+                    Wm = maps:get("wslot-m", Fx, nil),
+                    Wf = case (Wm =:= nil orelse Wm =:= []) of
+                        true -> nil;
+                        false -> maps:get(K, Wm, nil)
+                    end,
                     xa_be_wasm_spill(
                         al_cdr(Names),
                         Fx,
-                        begin
-                            _Th1 = Acc,
-                            _Th2 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th1),
-                            _Th3 = xa_obj_wasm_local_get(xa_be_wasm_loc(Nm, Fx), _Th2),
-                            xa_obj_wasm_mem(55, 3, al_wrap((8 * K)), _Th3)
+                        case (not (Wf =:= nil orelse Wf =:= [])) of
+                            true -> xa_obj_wasm_call(Wf, xa_obj_wasm_local_get(xa_be_wasm_loc(Nm, Fx), Acc));
+                            false ->
+                                _Th1 = Acc,
+                                _Th2 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th1),
+                                _Th3 = xa_obj_wasm_local_get(xa_be_wasm_loc(Nm, Fx), _Th2),
+                                xa_obj_wasm_mem(55, 3, al_wrap((8 * K)), _Th3)
                         end
                     )
             end
@@ -818,14 +843,21 @@ xa_be_wasm_reload(Names, Fx, Acc) ->
                 true -> xa_be_wasm_reload(al_cdr(Names), Fx, Acc);
                 false ->
                     K = maps:get(Nm, maps:get("slots", Fx, nil), nil),
+                    Rm = maps:get("rslot-m", Fx, nil),
+                    Rf = case (Rm =:= nil orelse Rm =:= []) of
+                        true -> nil;
+                        false -> maps:get(K, Rm, nil)
+                    end,
                     xa_be_wasm_reload(
                         al_cdr(Names),
                         Fx,
-                        begin
-                            _Th1 = Acc,
-                            _Th2 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th1),
-                            _Th3 = xa_obj_wasm_mem(41, 3, al_wrap((8 * K)), _Th2),
-                            xa_obj_wasm_local_set(xa_be_wasm_loc(Nm, Fx), _Th3)
+                        case (not (Rf =:= nil orelse Rf =:= [])) of
+                            true -> xa_obj_wasm_local_set(xa_be_wasm_loc(Nm, Fx), xa_obj_wasm_call(Rf, Acc));
+                            false ->
+                                _Th1 = Acc,
+                                _Th2 = xa_obj_wasm_local_get(maps:get("tsb", Fx, nil), _Th1),
+                                _Th3 = xa_obj_wasm_mem(41, 3, al_wrap((8 * K)), _Th2),
+                                xa_obj_wasm_local_set(xa_be_wasm_loc(Nm, Fx), _Th3)
                         end
                     )
             end

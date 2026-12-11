@@ -2861,7 +2861,8 @@ export function xaAirWproofSelftest(): unknown {
       )) === null))
     ),
     cons("bounds", xaAirWproofStBoundsP()),
-    cons("peer-drop", xaAirWproofStPeerDropP())
+    cons("peer-drop", xaAirWproofStPeerDropP()),
+    cons("ipa-partner", xaAirWproofIpaStP())
   ];
   return xaAirWproofStFails(cs, null);
 }

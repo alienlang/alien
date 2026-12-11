@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -703,6 +703,267 @@ def xa_be_x64_dss_any_dead_p(xs, gc_floor, safe_slot_min, used_m):
         return True
     else:
         return xa_be_x64_dss_any_dead_p(tail(xs), gc_floor, safe_slot_min, used_m)
+
+# Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
+# local
+def xa_be_x64_nts_kill_ov(ks, d, w, sm):
+    if (ks is None):
+        return sm
+    else:
+        off = head(ks)
+        return xa_be_x64_nts_kill_ov(tail(ks), d, w, (map_del(sm, off) if ((d < al_wrap((off + 8))) and (off < al_wrap((d + w)))) else sm))
+
+# Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+# escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+# local
+def xa_be_x64_nts_scan(xs, gc_floor, safe_m, wr_m):
+    if ((xs is None) or al_num_eq(al_len(safe_m), 0)):
+        return safe_m
+    else:
+        ins = head(xs)
+        op = head(ins)
+        r1 = tail(xs)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 21) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 75):
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, {})
+        elif al_equal(__xar_case_k, 1):
+            if ((al_num_eq(nth(2, ins), 5) and (not al_num_eq(nth(1, ins), 4))) or
+                (al_num_eq(nth(2, ins), 4) and (not al_num_eq(nth(1, ins), 5)))):
+                return {}
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 142):
+            if al_num_eq(nth(1, ins), 5):
+                d = nth(2, ins)
+                if (al_num_eq((d & 7), 0) and (d in safe_m)):
+                    return xa_be_x64_nts_scan(r1, gc_floor, safe_m, map_put(wr_m, d, True))
+                else:
+                    return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), d, 8, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 2):
+            if al_num_eq(nth(2, ins), 5):
+                d = nth(3, ins)
+                if (not al_num_eq((d & 7), 0)):
+                    return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), d, 8, safe_m), wr_m)
+                elif ((d in safe_m) and (not (d in wr_m))):
+                    return xa_be_x64_nts_scan(r1, gc_floor, map_del(safe_m, d), wr_m)
+                else:
+                    return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 245):
+            if al_num_eq(nth(2, ins), 5):
+                return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(3, ins), 8, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 144):
+            if al_num_eq(nth(1, ins), 5):
+                return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(2, ins), 8, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 81) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 111) or al_equal(__xar_case_k, 126) or al_equal(__xar_case_k, 134) or al_equal(__xar_case_k, 171):
+            if al_num_eq(nth(2, ins), 5):
+                return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(3, ins), 16, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 151):
+            if al_num_eq(nth(1, ins), 5):
+                return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(2, ins), 16, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 106) or al_equal(__xar_case_k, 121) or al_equal(__xar_case_k, 127):
+            if al_num_eq(nth(2, ins), 5):
+                return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(3, ins), 32, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128):
+            if al_num_eq(nth(1, ins), 5):
+                return xa_be_x64_nts_scan(r1, gc_floor, xa_be_x64_nts_kill_ov(map_keys(safe_m), nth(2, ins), 32, safe_m), wr_m)
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 14):
+            if (al_num_eq(nth(2, ins), 4) or
+                (al_num_eq(nth(2, ins), 5) and ((not numberp(nth(3, ins))) or (nth(3, ins) < gc_floor)))):
+                return {}
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 148):
+            if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5) or al_num_eq(nth(2, ins), 4)):
+                return {}
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
+            if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)):
+                return {}
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 188) or al_equal(__xar_case_k, 190) or al_equal(__xar_case_k, 211) or al_equal(__xar_case_k, 248):
+            if (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5)):
+                return {}
+            else:
+                return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+        else:
+            return xa_be_x64_nts_scan(r1, gc_floor, safe_m, wr_m)
+
+# True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+# nor reads/writes `[rbp+off]` nor transfers control.
+# local
+def xa_be_x64_nts_mid_ok_p(ins, off, r):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13) or al_equal(__xar_case_k, 22) or al_equal(__xar_case_k, 28) or al_equal(__xar_case_k, 50) or al_equal(__xar_case_k, 51) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 114) or al_equal(__xar_case_k, 152) or al_equal(__xar_case_k, 168) or al_equal(__xar_case_k, 191):
+        return True
+    elif al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 115):
+        return al_bool((not al_num_eq(nth(1, ins), 5)))
+    elif al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
+        d = nth(1, ins)
+        return (al_bool((not al_num_eq(d, r))) and al_bool((not al_num_eq(d, 5))))
+    elif al_equal(__xar_case_k, 2):
+        d = nth(1, ins)
+        return (
+            al_bool((not al_num_eq(d, r))) and
+            (
+                al_bool((not al_num_eq(d, 5))) and
+                (al_bool((not al_num_eq(nth(2, ins), 5))) or al_bool((not al_num_eq(nth(3, ins), off))))
+            )
+        )
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
+        d = nth(2, ins)
+        return (al_bool((not al_num_eq(d, r))) and al_bool((not al_num_eq(d, 5))))
+    else:
+        return None
+
+# True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`.
+# local
+def xa_be_x64_nts_after_dead_p(off, xs, fuel):
+    if (xs is None):
+        return True
+    elif (fuel <= 0):
+        return None
+    else:
+        ins = head(xs)
+        op = head(ins)
+        if (al_num_eq(op, 0) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 21) or
+            al_num_eq(op, 60) or
+            al_num_eq(op, 75)):
+            return True
+        elif ((al_num_eq(op, 3) or al_num_eq(op, 142)) and
+            al_num_eq(nth(1, ins), 5) and
+            al_num_eq(nth(2, ins), off)):
+            return True
+        elif (al_num_eq(op, 2) and al_num_eq(nth(2, ins), 5) and al_num_eq(nth(3, ins), off)):
+            return None
+        else:
+            return xa_be_x64_nts_after_dead_p(off, tail(xs), al_wrap((fuel - 1)))
+
+# Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload.
+# local
+def xa_be_x64_nts_match(xs, off, r, rem, rev_mid):
+    if (xs is None):
+        return None
+    elif al_truthy((
+        lambda ins:
+            (
+                al_bool(al_num_eq(head(ins), 2)) and
+                (
+                    al_bool(al_num_eq(nth(1, ins), r)) and
+                    (al_bool(al_num_eq(nth(2, ins), 5)) and al_bool(al_num_eq(nth(3, ins), off)))
+                )
+            )
+    )(head(xs))):
+        if al_truthy(xa_be_x64_nts_after_dead_p(off, tail(xs), 64)):
+            return cons(reverse(rev_mid), tail(xs))
+        else:
+            return None
+    elif ((rem <= 0) or (not al_truthy(xa_be_x64_nts_mid_ok_p(head(xs), off, r)))):
+        return None
+    else:
+        return xa_be_x64_nts_match(tail(xs), off, r, al_wrap((rem - 1)), cons(head(xs), rev_mid))
+
+# Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function).
+# local
+def xa_be_x64_nts_def_bit(ins):
+    op = head(ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 1) or al_equal(__xar_case_k, 2) or al_equal(__xar_case_k, 4) or al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 14) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 19) or al_equal(__xar_case_k, 23) or al_equal(__xar_case_k, 24) or al_equal(__xar_case_k, 25) or al_equal(__xar_case_k, 26) or al_equal(__xar_case_k, 27) or al_equal(__xar_case_k, 29) or al_equal(__xar_case_k, 30) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 37) or al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 57) or al_equal(__xar_case_k, 58) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 67) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 70) or al_equal(__xar_case_k, 77) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 141) or al_equal(__xar_case_k, 143) or al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 163) or al_equal(__xar_case_k, 183) or al_equal(__xar_case_k, 187) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 245) or al_equal(__xar_case_k, 246) or al_equal(__xar_case_k, 247):
+        d = nth(1, ins)
+        if (numberp(d) and (d >= 0) and (d <= 15)):
+            return al_wrap((1 << (d & 63)))
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 76) or al_equal(__xar_case_k, 140) or al_equal(__xar_case_k, 145):
+        d = nth(2, ins)
+        if (numberp(d) and (d >= 0) and (d <= 15)):
+            return al_wrap((1 << (d & 63)))
+        else:
+            return 0
+    elif al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 59):
+        return 1
+    else:
+        return 0
+
+# Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+# defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+# local
+def xa_be_x64_nts_rw(xs, safe_m, def_m, acc):
+    if (xs is None):
+        return reverse(acc)
+    else:
+        ins = head(xs)
+        if (al_num_eq(head(ins), 3) and
+            al_num_eq(nth(1, ins), 5) and
+            (nth(2, ins) in safe_m) and
+            (not al_num_eq(nth(3, ins), 4)) and
+            (not al_num_eq(nth(3, ins), 5)) and
+            al_num_eq((def_m & al_wrap((1 << (nth(3, ins) & 63)))), 0)):
+            hit = xa_be_x64_nts_match(tail(xs), nth(2, ins), nth(3, ins), 16, None)
+            if (hit is None):
+                return xa_be_x64_nts_rw(tail(xs), safe_m, def_m, cons(ins, acc))
+            else:
+                return xa_be_x64_nts_rw(tail(hit), safe_m, def_m, xa_rev_prepend(head(hit), acc))
+        else:
+            return xa_be_x64_nts_rw(tail(xs), safe_m, (def_m | xa_be_x64_nts_def_bit(ins)), cons(ins, acc))
+
+# Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
+# local
+def xa_be_x64_nts_add_slot(m, off, gc_floor, safe_slot_min):
+    if (numberp(off) and (off < gc_floor) and (off >= safe_slot_min) and al_num_eq((off & 7), 0)):
+        return map_put(m, off, True)
+    else:
+        return m
+
+# Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+# never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+# uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+def xa_be_x64_drop_noop_tmpsave(ir, fr, safe_slot_min, has_fp_get_p):
+    gc_floor = (
+        al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(fr)))))
+        if al_truthy(xa_be_x64_fr_counted_p(fr))
+        else -8
+    )
+    if ((ir is None) or
+        al_truthy(has_fp_get_p) or
+        al_truthy(xa_be_x64_fr_frameless_p(fr)) or
+        (safe_slot_min >= gc_floor) or
+        (al_wrap((0 - xa_be_x64_fr_tot_bytes(fr))) >= gc_floor)):
+        return ir
+    else:
+        m0 = xa_be_x64_nts_add_slot({}, xa_be_x64_fr_tmp0(fr), gc_floor, safe_slot_min)
+        m1 = xa_be_x64_nts_add_slot(m0, xa_be_x64_fr_tmp1(fr), gc_floor, safe_slot_min)
+        m2 = xa_be_x64_nts_add_slot(m1, xa_be_x64_fr_tmp2(fr), gc_floor, safe_slot_min)
+        m3 = xa_be_x64_nts_add_slot(m2, xa_be_x64_fr_tmp3(fr), gc_floor, safe_slot_min)
+        if al_num_eq(al_len(m3), 0):
+            return ir
+        else:
+            safe_m = xa_be_x64_nts_scan(ir, gc_floor, m3, {})
+            if al_num_eq(al_len(safe_m), 0):
+                return ir
+            else:
+                return xa_be_x64_nts_rw(ir, safe_m, 0, None)
 
 # Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.
 def xa_be_x64_lcse_kill(lm, r, acc):

@@ -174,12 +174,12 @@ def xa_rev_prepend_safe(xs, acc):
     else:
         return cons(xs, acc)
 
-# Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+# Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 def xa_mac_build_map_put(kvs, acc):
     if ((kvs is None) or (tail(kvs) is None)):
         return acc
     else:
-        return xa_mac_build_map_put(tail(tail(kvs)), [sym("map-put"), acc, head(kvs), head(tail(kvs))])
+        return xa_mac_build_map_put(tail(tail(kvs)), [sym("__xa_b_map-put"), acc, head(kvs), head(tail(kvs))])
 
 # Case-normalized fallback for `xa-mac-has-match-loop` that detects macro-expandable forms on mixed-case
 # or `_`-prefixed heads and resumes the worklist scan.

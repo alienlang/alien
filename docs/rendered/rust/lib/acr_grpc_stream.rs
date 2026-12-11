@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 118 fns, 21 structs | 70 effectful]
+// [Alien pure view (rust) | 120 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -940,7 +940,9 @@ pub mod acr_grpc_stream {
         GcInEnd(i64, String),
         GcOpen(String, HashMap<String, String>, i64, Pid<GcReply>, i64),
         GcSend(i64, String, Pid<GcReply>, i64),
+        GcSendCancel(i64, i64),
         GcCloseSend(i64, Pid<GcReply>, i64),
+        GcCloseSendCancel(i64, i64),
         GcRecv(i64, Pid<GcReply>, i64),
         GcRecvCancel(i64, i64),
         GcCancel(i64),
@@ -987,6 +989,8 @@ pub mod acr_grpc_stream {
         pub headers_done: bool,
         pub http_status: i64,
         pub interim: i64,
+        pub clen: i64,
+        pub recv_bytes: i64,
         pub headers: HashMap<String, String>,
         pub trailers: HashMap<String, String>,
         pub in_buf: GrpcInput,
@@ -1001,8 +1005,8 @@ pub mod acr_grpc_stream {
         pub finish_waiter: Option<(Pid<GcReply>, i64)>,
     }
 
-    pub fn make_gcstream(send_win: i64, out: MsgQueue, out_off: i64, out_bytes: i64, local_closing: bool, local_closed: bool, recv_win: i64, unacked: i64, headers_done: bool, http_status: i64, interim: i64, headers: HashMap<String, String>, trailers: HashMap<String, String>, in_buf: GrpcInput, in_msgs: MsgQueue, done: bool, status: i64, message: String, deadline: i64, send_waiter: Option<(Pid<GcReply>, i64)>, close_waiter: Option<(Pid<GcReply>, i64)>, recv_waiter: Option<(Pid<GcReply>, i64)>, finish_waiter: Option<(Pid<GcReply>, i64)>) -> GcStream {
-        GcStream { send_win, out, out_off, out_bytes, local_closing, local_closed, recv_win, unacked, headers_done, http_status, interim, headers, trailers, in_buf, in_msgs, done, status, message, deadline, send_waiter, close_waiter, recv_waiter, finish_waiter }
+    pub fn make_gcstream(send_win: i64, out: MsgQueue, out_off: i64, out_bytes: i64, local_closing: bool, local_closed: bool, recv_win: i64, unacked: i64, headers_done: bool, http_status: i64, interim: i64, clen: i64, recv_bytes: i64, headers: HashMap<String, String>, trailers: HashMap<String, String>, in_buf: GrpcInput, in_msgs: MsgQueue, done: bool, status: i64, message: String, deadline: i64, send_waiter: Option<(Pid<GcReply>, i64)>, close_waiter: Option<(Pid<GcReply>, i64)>, recv_waiter: Option<(Pid<GcReply>, i64)>, finish_waiter: Option<(Pid<GcReply>, i64)>) -> GcStream {
+        GcStream { send_win, out, out_off, out_bytes, local_closing, local_closed, recv_win, unacked, headers_done, http_status, interim, clen, recv_bytes, headers, trailers, in_buf, in_msgs, done, status, message, deadline, send_waiter, close_waiter, recv_waiter, finish_waiter }
     }
 
     /// Complete state of a streaming client connection coordinator.
@@ -1364,6 +1368,8 @@ pub mod acr_grpc_stream {
                 None,
                 0,
                 0,
+                -1,
+                0,
                 HashMap::new(),
                 HashMap::new(),
                 grpc_input_empty(),
@@ -1515,6 +1521,40 @@ pub mod acr_grpc_stream {
         }
     }
 
+    /// Retract a timed-out send waiter so subsequent sends are not wedged.
+    // local
+    fn gc_on_send_cancel(st: GcConn, sid: i64, tok: i64) -> GcConn {
+        let ss = gcconn_streams(st);
+        if (!ss.contains_key(sid)) {
+            st
+        } else {
+            let s = ss.get(sid);
+            let sw = gcstream_send_waiter(s);
+            if ((!sw.is_none()) && (tail(sw) == tok)) {
+                gc_put(st, sid, gcstream_with_send_waiter(s, None))
+            } else {
+                st
+            }
+        }
+    }
+
+    /// Retract a timed-out close-send waiter without wedging the stream.
+    // local
+    fn gc_on_close_send_cancel(st: GcConn, sid: i64, tok: i64) -> GcConn {
+        let ss = gcconn_streams(st);
+        if (!ss.contains_key(sid)) {
+            st
+        } else {
+            let s = ss.get(sid);
+            let cw = gcstream_close_waiter(s);
+            if ((!cw.is_none()) && (tail(cw) == tok)) {
+                gc_put(st, sid, gcstream_with_close_waiter(s, None))
+            } else {
+                st
+            }
+        }
+    }
+
     /// Handle GcCancel: send RST_STREAM(CANCEL) if still active and delete stream state immediately.
     // local
     // !caps: (!actors !try)
@@ -1622,6 +1662,7 @@ pub mod acr_grpc_stream {
                     let ph = h2c::parse_header_block(pairs, 1);
                     let perr = h2c::h2parsedheaders_err(ph);
                     let hst = h2c::h2parsedheaders_status(ph);
+                    let clen = h2c::h2parsedheaders_clen(ph);
                     let hdrs = gc::md_decode(h2c::h2parsedheaders_headers(ph));
                     if (!(perr == "")) {
                         gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, concat("malformed response headers: ", perr), HashMap::new())
@@ -1633,15 +1674,25 @@ pub mod acr_grpc_stream {
                         } else {
                             gc_put(st1, sid, gcstream_with_interim(s, al_wrap((gcstream_interim(s) + 1))))
                         }
+                    } else if (al_truthy(&(es)) && (clen > 0)) {
+                        gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "content-length mismatch", HashMap::new())
                     } else if al_truthy(&(es)) {
                         let st_msg = gc_resolve_status(hst, hdrs, HashMap::new(), true);
-                        let s1 = gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(s, true), hst), hdrs);
+                        let s1 = gcstream_with_clen(
+                            gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(s, true), hst), hdrs),
+                            clen
+                        );
                         gc_complete_stream(gc_put(st1, sid, s1), sid, head(st_msg), tail(st_msg), HashMap::new())
                     } else {
-                        gc_put(st1, sid, gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(s, true), hst), hdrs))
+                        gc_put(st1, sid, gcstream_with_clen(
+                            gcstream_with_headers(gcstream_with_http_status(gcstream_with_headers_done(s, true), hst), hdrs),
+                            clen
+                        ))
                     }
                 } else if (!al_truthy(&(es))) {
                     gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "trailers without END_STREAM", HashMap::new())
+                } else if ((gcstream_clen(s) >= 0) && (!(gcstream_recv_bytes(s) == gcstream_clen(s)))) {
+                    gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "content-length mismatch", HashMap::new())
                 } else {
                     let ph = h2c::parse_header_block(pairs, 2);
                     let perr = h2c::h2parsedheaders_err(ph);
@@ -1707,35 +1758,44 @@ pub mod acr_grpc_stream {
                     gc_complete_stream(gc_push(st0, h2::acr_h2_frame_rst_stream(sid, 3)), sid, 13, "stream flow control error", HashMap::new())
                 } else {
                     let data = gc::strip_data(flags, payload);
-                    let fr = grpc_feed_frames(gcstream_in_buf(s), data, gcconn_max_recv(st0), es);
-                    let ferr = grpcfeedres_err(fr);
-                    let mq1 = mq_push_list(gcstream_in_msgs(s), grpcfeedres_msgs(fr));
-                    let rw = gcstream_recv_waiter(s);
-                    let deliver = ((!rw.is_none()) && (!al_truthy(&(mq_empty_p(mq1)))));
-                    let pop_res = (if al_truthy(&(deliver)) { mq_pop(mq1) } else { cons(None, mq1) });
-                    let pop_m = head(pop_res);
-                    let rem_mq = tail(pop_res);
-                    let s1 = gcstream_with_recv_waiter(
-                        gcstream_with_in_msgs(
-                            gcstream_with_in_buf(
-                                gcstream_with_unacked(gcstream_with_recv_win(s, swin), al_wrap((gcstream_unacked(s) + n))),
-                                grpcfeedres_buf(fr)
-                            ),
-                            rem_mq
-                        ),
-                        (if al_truthy(&(deliver)) { None } else { rw })
-                    );
-                    let st1 = gc_credit_stream(gc_put(st0, sid, s1), sid);
-                    if (al_truthy(&(deliver)) && (!pop_m.is_none())) {
-                        gc_ack_recv(rw, acr_grpc_stream::GrpcRecvItem::GrpcRecvMsg(pop_m));
-                    }
-                    if (!ferr.is_none()) {
-                        gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 8)), sid, head(ferr), tail(ferr), HashMap::new())
-                    } else if al_truthy(&(es)) {
-                        let st_msg = gc_resolve_status(gcstream_http_status(s1), gcstream_headers(s1), HashMap::new(), true);
-                        gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), HashMap::new())
+                    let nbytes = al_wrap((gcstream_recv_bytes(s) + data.len()));
+                    let clen = gcstream_clen(s);
+                    if ((clen >= 0) && ((nbytes > clen) || (al_truthy(&(es)) && (!(nbytes == clen))))) {
+                        gc_complete_stream(gc_push(st0, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "content-length mismatch", HashMap::new())
                     } else {
-                        st1
+                        let fr = grpc_feed_frames(gcstream_in_buf(s), data, gcconn_max_recv(st0), es);
+                        let ferr = grpcfeedres_err(fr);
+                        let mq1 = mq_push_list(gcstream_in_msgs(s), grpcfeedres_msgs(fr));
+                        let rw = gcstream_recv_waiter(s);
+                        let deliver = ((!rw.is_none()) && (!al_truthy(&(mq_empty_p(mq1)))));
+                        let pop_res = (if al_truthy(&(deliver)) { mq_pop(mq1) } else { cons(None, mq1) });
+                        let pop_m = head(pop_res);
+                        let rem_mq = tail(pop_res);
+                        let s1 = gcstream_with_recv_bytes(
+                            gcstream_with_recv_waiter(
+                                gcstream_with_in_msgs(
+                                    gcstream_with_in_buf(
+                                        gcstream_with_unacked(gcstream_with_recv_win(s, swin), al_wrap((gcstream_unacked(s) + n))),
+                                        grpcfeedres_buf(fr)
+                                    ),
+                                    rem_mq
+                                ),
+                                (if al_truthy(&(deliver)) { None } else { rw })
+                            ),
+                            nbytes
+                        );
+                        let st1 = gc_credit_stream(gc_put(st0, sid, s1), sid);
+                        if (al_truthy(&(deliver)) && (!pop_m.is_none())) {
+                            gc_ack_recv(rw, acr_grpc_stream::GrpcRecvItem::GrpcRecvMsg(pop_m));
+                        }
+                        if (!ferr.is_none()) {
+                            gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 8)), sid, head(ferr), tail(ferr), HashMap::new())
+                        } else if al_truthy(&(es)) {
+                            let st_msg = gc_resolve_status(gcstream_http_status(s1), gcstream_headers(s1), HashMap::new(), (nbytes == 0));
+                            gc_complete_stream(st1, sid, head(st_msg), tail(st_msg), HashMap::new())
+                        } else {
+                            st1
+                        }
                     }
                 }
             }
@@ -2097,11 +2157,15 @@ pub mod acr_grpc_stream {
                         None
                     }
                 } else if matches!(__xar_m, acr_grpc_stream::GcMsg::GcInEnd(..)) {
-                    let _code = __xar_m.code;
+                    let code = __xar_m.code;
                     let detail = __xar_m.detail;
-                    let st1 = gc_shutdown(st, detail);
-                    gc_closed_loop(st1);
-                    None
+                    if (code == 0) {
+                        let st1 = gc_shutdown(st, detail);
+                        gc_closed_loop(st1);
+                        None
+                    } else {
+                        gc_fatal(st, code, detail)
+                    }
                 } else if ((is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) &&
                     (|p| (p == reader))(head(tail(__xar_m)))) {
                     let p = head(tail(__xar_m));
@@ -2121,11 +2185,19 @@ pub mod acr_grpc_stream {
                     let reply_to = __xar_m.reply_to;
                     let tok = __xar_m.tok;
                     gc_on_send(st, sid, payload, reply_to, tok)
+                } else if matches!(__xar_m, acr_grpc_stream::GcMsg::GcSendCancel(..)) {
+                    let sid = __xar_m.sid;
+                    let tok = __xar_m.tok;
+                    gc_on_send_cancel(st, sid, tok)
                 } else if matches!(__xar_m, acr_grpc_stream::GcMsg::GcCloseSend(..)) {
                     let sid = __xar_m.sid;
                     let reply_to = __xar_m.reply_to;
                     let tok = __xar_m.tok;
                     gc_on_close_send(st, sid, reply_to, tok)
+                } else if matches!(__xar_m, acr_grpc_stream::GcMsg::GcCloseSendCancel(..)) {
+                    let sid = __xar_m.sid;
+                    let tok = __xar_m.tok;
+                    gc_on_close_send_cancel(st, sid, tok)
                 } else if matches!(__xar_m, acr_grpc_stream::GcMsg::GcRecv(..)) {
                     let sid = __xar_m.sid;
                     let reply_to = __xar_m.reply_to;
@@ -2335,13 +2407,15 @@ pub mod acr_grpc_stream {
     // !caps: (!io !actors)
     pub fn grpc_client_send(cs: GrpcClientStream, payload: String) -> bool {
         let coord = grpcclientstream_coord(cs);
+        let sid = grpcclientstream_sid(cs);
         let tok = net::acr_monotonic_ns();
         let me: Pid<GcReply> = self_();
         let wait = stream_wait_ms(cs, 60000);
-        send(coord, acr_grpc_stream::GcMsg::GcSend(grpcclientstream_sid(cs), payload, me, tok));
+        send(coord, acr_grpc_stream::GcMsg::GcSend(sid, payload, me, tok));
         let __xar_msg = recv_timeout(wait); // recv-match
         match __xar_msg {
             None => {
+                send(coord, acr_grpc_stream::GcMsg::GcSendCancel(sid, tok));
                 None
             }
             Some(__xar_m) => {
@@ -2359,13 +2433,15 @@ pub mod acr_grpc_stream {
     // !caps: (!io !actors)
     pub fn grpc_client_close_send(cs: GrpcClientStream) -> bool {
         let coord = grpcclientstream_coord(cs);
+        let sid = grpcclientstream_sid(cs);
         let tok = net::acr_monotonic_ns();
         let me: Pid<GcReply> = self_();
         let wait = stream_wait_ms(cs, 30000);
-        send(coord, acr_grpc_stream::GcMsg::GcCloseSend(grpcclientstream_sid(cs), me, tok));
+        send(coord, acr_grpc_stream::GcMsg::GcCloseSend(sid, me, tok));
         let __xar_msg = recv_timeout(wait); // recv-match
         match __xar_msg {
             None => {
+                send(coord, acr_grpc_stream::GcMsg::GcCloseSendCancel(sid, tok));
                 None
             }
             Some(__xar_m) => {

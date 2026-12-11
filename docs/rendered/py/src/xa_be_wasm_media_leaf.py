@@ -6787,7 +6787,7 @@ def xa_be_wasm_emit_slot_op(ins, op, d0, fx, mc, acc):
         "l.fix.word"(
             (
                 xa_be_wasm_move(ins, fx, mc, acc)
-                if (not (xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0") is None))
+                if al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0"))
                 else (
                     lambda r:
                         cons(xa_be_wasm_set_pre(d0, sk, 126, fx, cons(131, xa_obj_wasm_i64_const(-8, head(r)))), tail(r))

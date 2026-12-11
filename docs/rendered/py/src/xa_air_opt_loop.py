@@ -455,18 +455,25 @@ def xa_air_opt_loop_len_opnd_p(n, lp, fx, d: int):
             (
                 (
                     (
-                        (
-                            xa_air_opt_loop_len_opnd_p(nth(0, nargs), lp, fx, 1)
-                            if al_equal(xa_air_opt_loop_imm(nth(1, nargs)), 3)
-                            else None
-                        )
-                        if al_truthy(xa_air_opt_licm_var_p(nth(0, nargs)))
+                        xa_air_opt_loop_len_opnd_p(nth(0, nargs), lp, fx, 1)
+                        if al_truthy((
+                            True
+                            if (al_equal(nop, "l.shl") and al_equal(xa_air_opt_loop_imm(nth(1, nargs)), 3))
+                            else (
+                                (
+                                    lambda k:
+                                        (numberp(k) and (al_bool((k >= 1)) and al_bool((k <= 15))))
+                                )(xa_air_opt_loop_imm(nth(1, nargs)))
+                                if al_equal(nop, "l.sub")
+                                else None
+                            )
+                        ))
                         else None
                     )
-                    if al_num_eq(xa_list_len(nargs), 2)
+                    if al_truthy(xa_air_opt_licm_var_p(nth(0, nargs)))
                     else None
                 )
-                if al_equal(nop, "l.shl")
+                if al_num_eq(xa_list_len(nargs), 2)
                 else None
             )
             if al_num_eq(d, 0)
@@ -1580,18 +1587,22 @@ def xa_air_opt_loop_check(b, lp, iv, fx):
             al_truthy(xa_air_opt_licm_var_p(nth(0, args))))
         else None
     )
+    cop = (
+        xa_air_opt_loop_def_op(c, fx)
+        if ((not (c is None)) and al_equal(xa_air_opt_loop_dblk(nth(1, c), fx), b))
+        else ""
+    )
     ca = (
         xa_air_opt_loop_def_args(c, fx)
-        if ((not (c is None)) and
-            al_equal(xa_air_opt_loop_dblk(nth(1, c), fx), b) and
-            al_equal(xa_air_opt_loop_def_op(c, fx), "l.ult"))
+        if (al_equal(cop, "l.ult") or al_equal(cop, "l.ule"))
         else None
     )
     n = (nth(1, ca) if pairp(ca) else None)
-    sp = (xa_air_opt_loop_idx(nth(0, ca), lp, iv, fx) if pairp(ca) else None)
+    k0 = (xa_air_opt_loop_imm(nth(0, ca)) if (al_equal(cop, "l.ule") and pairp(ca)) else None)
+    sp = (None if (not pairp(ca)) else (xa_air_opt_loop_idx(nth(0, ca), lp, iv, fx) if al_equal(cop, "l.ult") else ([[0, None, None, al_wrap((k0 - 1))], sym("u"), None] if (numberp(k0) and (k0 >= 1) and (k0 <= 15)) else None)))
     if ((not (sp is None)) and
         al_truthy(xa_air_opt_licm_var_p(n)) and
-        al_truthy(xa_air_opt_loop_len_opnd_p(n, lp, fx, 0)) and
+        al_truthy(xa_air_opt_loop_len_opnd_p(n, lp, fx, (1 if al_equal(cop, "l.ule") else 0))) and
         ((not al_num_eq(nth(0, head(sp)), 0)) or pairp(nth(2, head(sp))) or (nth(3, head(sp)) >= 0)) and
         al_truthy(xa_air_opt_loop_inv_p(n, lp, fx))):
         return [b, nth(1, c), n, sp]
@@ -1817,13 +1828,14 @@ def xa_air_opt_loop_bce_cond(cks, fcks, wf, lp, iv, fx, dk):
     c = iv[5]
     b0 = xa_air_opt_loop_b0(iv, dk, xa_air_opt_loop_ms(dk[3]), fx)
     ml = xa_air_opt_loop_mat(iv[4], lp, fx, am, tail(b0), 0)
+    mt = (3 if (xa_list_len(cks) >= 4) else 8)
     le = (None if (ml is None) else xa_air_opt_loop_leff(iv, head(ml), [None, None, tail(ml)], fx, None))
-    if ((le is None) or al_truthy(xa_air_opt_loop_short_trip_p(head(le), iv, fx, c))):
+    if ((le is None) or al_truthy(xa_air_opt_loop_short_trip_p(head(le), iv, fx, c, mt))):
         return None
     else:
         lim = head(le)
         tc = xa_air_opt_loop_semit(tail(le), "lv_tc", "i64", "l.sub", [lim, head(b0)], fx)
-        sm = xa_air_opt_loop_semit(tail(tc), "lv_sm", "b1", "l.lt", [head(tc), [sym("imm-i"), al_wrap((8 * c))]], fx)
+        sm = xa_air_opt_loop_semit(tail(tc), "lv_sm", "b1", "l.lt", [head(tc), [sym("imm-i"), al_wrap((mt * c))]], fx)
         k = xa_list_len(tail(sm)[2][0])
         lc = xa_air_opt_loop_semit(xa_air_opt_loop_good("l.lt", head(b0), lim, tail(xa_air_opt_loop_leff(iv, head(ml), tail(sm), fx, True)), fx), "lv_lc", "i64", "l.add", [lim, [sym("imm-i"), c]], fx)
         s2 = xa_air_opt_loop_good("l.gt", head(lc), lim, tail(lc), fx)

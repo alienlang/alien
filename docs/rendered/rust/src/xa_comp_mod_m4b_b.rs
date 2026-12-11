@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 90 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 92 fns, 0 structs | 21 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -602,20 +602,33 @@ pub fn xa_air_m4b_elf_from_prep(mod1c: Val, mres0: Val, o2: Val, prof: Val) -> V
     }
 }
 
-/// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+/// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 /// sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
 // !caps: (!jit !try)
 pub fn xa_air_m4b_verified_cmod_elf(cmod: Val, prof: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
+    let o2 = xa_cmod_o2_p(cmod);
     let no_inl = xa_air_m4b_no_inline_p(cmod, prof);
-    let inline_p = if al_truthy(&(xa_cmod_o2_p(cmod))) {
-        ((!al_truthy(&(xa_cmod_sandbox_p(cmod)))) && no_inl.is_none())
+    let can_opt = ((!al_truthy(&(xa_cmod_sandbox_p(cmod)))) && no_inl.is_none());
+    let inline_p = (if al_truthy(&(o2)) { can_opt } else { None });
+    let o1_opt_p = if (!al_truthy(&(o2))) {
+        if al_truthy(&(can_opt)) {
+            (
+                (al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod)) + xa_list_len(xa_cmod_xcmtops(cmod)))) <= 4096) &&
+                (!al_truthy(&(xa_air_m4b_pre_jit_p(cmod))))
+            )
+        } else {
+            None
+        }
     } else {
         None
     };
-    let plan = (if al_truthy(&(inline_p)) { xa_air_m4b_inline_plan(cmod) } else { HashMap::new() });
-    if (plan.len() > 0) {
+    let plan = (if al_truthy(&(inline_p)) { xa_air_m4b_inline_plan(cmod) } else { (if al_truthy(&(o1_opt_p)) { xa_air_m4b_o1_inline_plan(cmod) } else { HashMap::new() }) });
+    if (al_truthy(&(inline_p)) && (plan.len() > 0)) {
         let pk = xa_air_m4b_o2_inline_pick(cmod, plan, top_fn);
+        xa_air_m4b_finish_hmod_ir(nth(0, pk), top_fn, None, None, true, xa_air_mk_mod("module", nth(2, pk), nth(1, pk), vec!["target-independent"]), true)
+    } else if (al_truthy(&(o1_opt_p)) && ((plan.len() > 0) || al_truthy(&(xa_air_m4b_o1_has_rmv_p(cmod))))) {
+        let pk = xa_air_m4b_o1_opt_pick(cmod, plan, top_fn);
         xa_air_m4b_finish_hmod_ir(nth(0, pk), top_fn, None, None, true, xa_air_mk_mod("module", nth(2, pk), nth(1, pk), vec!["target-independent"]), true)
     } else {
         let lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, vec!["module", true, None]);
@@ -1395,7 +1408,13 @@ pub fn xa_air_m4b_finish_unified_jit(cmodp: Val, top_fn: Val, user_tasks: Val, t
 /// running a pending deferred type check `chk` inside the codegen wave.
 pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Val, mod_data: Val, chk: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
-    let wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
+    let dk0 = xa_air_h2l_build_data_kinds(mod_data, HashMap::new());
+    let hfuncs0 = if (al_truthy(&(xa_air_m4b_rmv_any_p(hfuncs))) && (!al_truthy(&(xa_air_m4b_any_raw_mv_p(hfuncs))))) {
+        xa_air_w13b_promote_mod(hfuncs, dk0)
+    } else {
+        hfuncs
+    };
+    let wcr = xa_air_wproof_certify_fns_opt(hfuncs0, dk0);
     let data_kinds = tail(wcr);
     let kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data);
     let ptw = if (al_truthy(&(xa_cmod_o2_p(cmod0))) && prof.is_none()) {
@@ -1403,7 +1422,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     } else {
         vec![head(wcr), None, None]
     };
-    let reg_fns = (if (nth(2, ptw)).is_none() { hfuncs } else { xa_append_fast(hfuncs, nth(2, ptw)) });
+    let reg_fns = (if (nth(2, ptw)).is_none() { hfuncs0 } else { xa_append_fast(hfuncs0, nth(2, ptw)) });
     let fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, 0);
     let cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0);
     let fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1);
@@ -1425,7 +1444,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     } else {
         xa_append_fast(tail(f_sp), xa_air_pwf_ptw_tag(tail(l_sp), None))
     };
-    let hjit = xa_air_m4b_hfuncs_jit_p(hfuncs);
+    let hjit = xa_air_m4b_hfuncs_jit_p(hfuncs0);
     let bclo_tbl = (if al_truthy(&(hjit)) { None } else { xa_air_rt_bclo_table() });
     let cmod_bclos0 = (if al_truthy(&(hjit)) { None } else { xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl) });
     let pre_jit_p = (if al_truthy(&(hjit)) { hjit } else { xa_air_m4b_any_full_runtime_ref_p(cmod_bclos0) });
@@ -1436,7 +1455,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let u_weighted = if al_truthy(&(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds))) {
         xa_air_weight_hfns_loop(u_hfns, None)
     } else {
-        xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, HashMap::new()), None)
+        xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs0, HashMap::new()), None)
     };
     let u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
     let k_user = xa_list_len(u_chunks);
@@ -1776,23 +1795,111 @@ pub fn xa_compile_air_m4b_cmod_elf(cmod: Val, prof: Val) -> Val {
     xa_compile_air_m4b_cmod_elf_chk(cmod, prof, None)
 }
 
+/// Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
+/// `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions).
+pub fn xa_air_m4b_o1_opt_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val {
+    let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
+    let pk = xa_air_m4b_o1_opt_pick(cmod, plan0, top_fn);
+    let final_cmod = nth(0, pk);
+    let final_fns = nth(1, pk);
+    let data = nth(2, pk);
+    if (xa_list_len(final_fns) >= 64) {
+        xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
+    } else {
+        let _c = xa_air_run_deferred_chk(chk);
+        xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, true, xa_air_mk_mod("module", data, final_fns, vec!["target-independent"]))
+    }
+}
+
+/// Lower once and apply `-O1` strictly trap-free tiny leaf inlining (without shaking helpers or cloning generic local
+/// wrappers) plus closed-world in-place `_rmv` `f64` slot unboxing and `raw-mv` promotion. Returns `(cmod fns data)`.
+pub fn xa_air_m4b_o1_opt_pick(cmod: Val, plan0: Val, top_fn: Val) -> Val {
+    let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
+    let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
+    let plan = if (plan0.len() == 0) {
+        plan0
+    } else {
+        xa_air_m4b_inline_plan_duals(map_keys(plan0), sigs, plan0)
+    };
+    let defs = nth(1, tail(sr));
+    let pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
+    let hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo);
+    let fns0 = xa_air_l_tag_mod_locals(head(hd), cmod, top_fn, None);
+    let data = tail(hd);
+    let kinds = xa_air_opt_h_inline_build_data_kinds(data, HashMap::new());
+    let cands0 = if (plan.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_m4b_inline_air_candidates(
+            fns0,
+            plan,
+            sigs,
+            kinds,
+            xa_air_l_build_fn_map(fns0, HashMap::new()),
+            HashMap::new()
+        )
+    };
+    let cp = if (cands0.len() == 0) {
+        cons(HashMap::new(), HashMap::new())
+    } else {
+        xa_air_m4b_o1_leaf_cands(map_keys(cands0), cands0, plan, HashMap::new(), HashMap::new())
+    };
+    let cands = head(cp);
+    let micro = tail(cp);
+    let fns1 = if (cands.len() == 0) {
+        fns0
+    } else {
+        {
+            let thin = xa_air_m4b_name_set(map_keys(cands), HashMap::new());
+            let room = al_wrap(al_div(al_wrap((15 * al_wrap((xa_air_m4b_fns_insts(fns0, 0) + 200)))), 1000));
+            let p1 = xa_air_m4b_thin_pass(fns0, cands, thin, true, room, None, None);
+            let p2 = if (micro.len() == 0) {
+                p1
+            } else {
+                xa_air_m4b_thin_pass(nth(0, p1), micro, xa_air_m4b_name_set(map_keys(micro), HashMap::new()), None, nth(1, p1), nth(2, p1), None)
+            };
+            if al_truthy(&(nth(2, p2))) {
+                xa_air_m4b_f64_clean_changed(fns0, nth(0, p2), kinds, None)
+            } else {
+                fns0
+            }
+        }
+    };
+    let fns1b = if (xa_list_len(fns1) < 64) {
+        xa_air_opt_h_inline_local_fns(fns1, map_put(kinds, sym("keep-frames"), true))
+    } else {
+        fns1
+    };
+    let fns2 = xa_air_ipa_plist_mod(xa_air_m4b_o1_unbox_rmv_fns(fns1b, kinds), kinds);
+    vec![cmod, fns2, data]
+}
+
 /// `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
 /// the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 /// frontend has already checked the whole program against its grant, and every inlinee is capability-free
 /// (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 // !caps: (!jit !try)
 pub fn xa_compile_air_m4b_cmod_elf_chk(cmod: Val, prof: Val, chk: Val) -> Val {
-    let enabled = if al_truthy(&(xa_cmod_o2_p(cmod))) {
-        (
-            (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) &&
-            (!(al_truthy(&(xa_air_m4b_no_inline_p(cmod, prof)))))
-        )
+    let o2 = xa_cmod_o2_p(cmod);
+    let can_opt = (
+        (!al_truthy(&(xa_cmod_sandbox_p(cmod)))) &&
+        (!(al_truthy(&(xa_air_m4b_no_inline_p(cmod, prof)))))
+    );
+    let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod)) + xa_list_len(xa_cmod_xcmtops(cmod))));
+    let o1_small_p = if (!al_truthy(&(o2))) {
+        if al_truthy(&(can_opt)) {
+            ((n_f0 < 64) && (!al_truthy(&(xa_air_m4b_pre_jit_p(cmod)))))
+        } else {
+            None
+        }
     } else {
         None
     };
-    let plan = (if al_truthy(&(enabled)) { xa_air_m4b_inline_plan(cmod) } else { HashMap::new() });
-    if (plan.len() > 0) {
+    let plan = (if (al_truthy(&(o2)) && al_truthy(&(can_opt))) { xa_air_m4b_inline_plan(cmod) } else { (if al_truthy(&(o1_small_p)) { xa_air_m4b_o1_inline_plan(cmod) } else { HashMap::new() }) });
+    if (al_truthy(&(o2)) && (plan.len() > 0)) {
         xa_air_m4b_o2_inline_single_pass(cmod, plan, chk)
+    } else if (al_truthy(&(o1_small_p)) && ((plan.len() > 0) || al_truthy(&(xa_air_m4b_o1_has_rmv_p(cmod))))) {
+        xa_air_m4b_o1_opt_single_pass(cmod, plan, chk)
     } else {
         xa_compile_air_m4b_cmod_elf_plan(cmod, prof, chk)
     }
@@ -1848,9 +1955,43 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
             let id0 = xa_cmod_xcmid(cmodp);
             let bclo_tbl = (if al_truthy(&(pre_jit_p)) { None } else { xa_air_rt_bclo_table() });
             let target = xa_air_ra_target_x64();
-            let wopts = vec![pre_jit_p, prof, inline_p, xa_air_l_cmod_pure_clo_p(cmod0, true), bclo_tbl, target];
+            let pure_clo = xa_air_l_cmod_pure_clo_p(cmod0, true);
             let nchunks = xa_air_choose_nchunks(xa_list_len(defs), pre_jit_p);
-            let u_chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks);
+            let o1_par_p = (
+                (!al_truthy(&(xa_cmod_o2_p(cmod0)))) &&
+                (sb.is_none() && (no_inl.is_none() && (!al_truthy(&(pre_jit_p)))))
+            );
+            let o1_prep = if al_truthy(&(o1_par_p)) {
+                xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nchunks)
+            } else {
+                None
+            };
+            let u_chunks = if o1_prep.is_none() {
+                xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
+            } else {
+                nth(0, o1_prep)
+            };
+            let has_rc = (if (!o1_prep.is_none()) { nth(1, o1_prep) } else { None });
+            let o1_std_ctx = if ((!o1_prep.is_none()) && ((nth(2, o1_prep)).len() > 0)) {
+                vec![nth(2, o1_prep), nth(3, o1_prep), nth(4, o1_prep), None, None]
+            } else {
+                None
+            };
+            let o1_rmv_ctx = if al_truthy(&(has_rc)) {
+                vec![nth(2, o1_prep), nth(3, o1_prep), nth(4, o1_prep), true, nth(5, o1_prep)]
+            } else {
+                None
+            };
+            let wopts = if o1_std_ctx.is_none() {
+                vec![pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target]
+            } else {
+                vec![pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target, o1_std_ctx]
+            };
+            let wopts_rc = if o1_rmv_ctx.is_none() {
+                wopts
+            } else {
+                vec![pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target, o1_rmv_ctx]
+            };
             let k_user = xa_list_len(u_chunks);
             if al_truthy(&(pre_jit_p)) {
                 let u_tasks = xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, sym("def"), None);
@@ -1874,7 +2015,14 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 };
                 xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk)
             } else {
-                let u_tasks = xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None);
+                let u_tasks = if al_truthy(&(has_rc)) {
+                    cons(
+                        vec![0, (id0 + 10000000), 1000000, head(u_chunks), cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts_rc],
+                        xa_air_m4b_mk_def_tasks(tail(u_chunks), 1, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None)
+                    )
+                } else {
+                    xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None)
+                };
                 let has_top = (!top_defs.is_none());
                 let all_tasks = xa_air_list_to_vec(
                     if al_truthy(&(has_top)) {

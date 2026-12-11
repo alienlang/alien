@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6583,6 +6583,28 @@ function xaBeA64PeepTdScanT(xs: unknown, br: unknown, tgt: unknown, seqS: unknow
 }
 
 /**
+ * True when `xs` (`seq-s` of a tail-diamond) has no upward-exposed read of AArch64 IP0/IP1 scratch `x16`/`x17`
+ * (mask `196608`), treating `movk` as read+write so factoring `seq-s` below `(lbl tgt)` never leaves `x16`/`x17` live across a label.
+ */
+// local
+function xaBeA64PeepTdSNoX1617UeP(xs: unknown, defd: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const ud = xaBeA64PeepLiveUd(ins, 477630463n, 477626369n, null);
+    const u = (ud & 536870911n);
+    const d = (al_eq(op, sym("movk")) ? xaBeA64PeepGbit(nth(1n, ins)) : (ud >> 29n));
+    if (((ud === 536870911n) || (!(((u & (defd ^ 536870911n)) & 196608n) === 0n)))) {
+      return null;
+    } else {
+      return xaBeA64PeepTdSNoX1617UeP(tail(xs), (defd | d));
+    }
+  }
+}
+
+/**
  * Hoist an identical-tail branch diamond (`br L_mid; S; b L_j; L_mid: T; S; (b|lbl) L_j`) into
  * `(inv br) L_mid; T; L_mid: S; (b|lbl) L_j`, eliminating duplicate edge copies and an unconditional branch.
  */
@@ -6595,7 +6617,7 @@ export function xaBeA64PeepFoldTailDiamond(br: unknown, r1: unknown, tgt: unknow
     return null;
   } else {
     const sp = xaBeA64PeepTdTakeS(r1, tgt, 4n, null);
-    if ((sp === null)) {
+    if (((sp === null) || (!(al_truthy(xaBeA64PeepTdSNoX1617UeP(nth(0n, sp), 0n)))))) {
       return null;
     } else {
       return xaBeA64PeepTdScanT(nth(2n, sp), br, tgt, nth(0n, sp), nth(1n, sp), 6n, null);

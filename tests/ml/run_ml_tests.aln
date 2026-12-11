@@ -904,6 +904,8 @@
         nil "M32_RECSYS_REALWORLD_E2E_PASS" (list 'o1))
       (run-modes repo-dir alien "m32_recsys_binary_size_test" "tests/ml/m32_recsys_binary_size_test.aln"
         nil "M32_RECSYS_BINARY_SIZE_TEST_OK" (list 'o1))
+      (run-modes repo-dir alien "m32_recsys_http1_plain_test" "tests/ml/m32_recsys_http1_plain_test.aln"
+        (list "--acr") "M32_RECSYS_HTTP1_PLAIN_TEST_OK" (list 'o1))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
         nil "M32_RECSYS_SECURITY_FUZZ_OK" (ml-modes))
       (run-modes repo-dir alien "m32_recsys_security_fuzz_test" "tests/ml/m32_recsys_security_fuzz_test.aln"
@@ -1820,6 +1822,9 @@
       (run-marker-check repo-dir "Sparse replay marks for graph-captured NCCL collectives: exact replays, hang bound, refusal (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_dist_graph_sparse_marks_test.aln") nil
         "m15_dist_graph_sparse_marks_test")
+      (run-marker-check repo-dir "SET_DETERMINISTIC bitwise BF16 backward: embedding + FlashAttention dQ, 50-step training & resume (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_det_bwd_test.aln") nil
+        "[PASS] m15_det_bwd_test")
       (run-marker-check repo-dir "A100 2,000-step BF16 training soak, checkpoint replay & 4-GPU lockstep (JSON audit; --live-full on GPUs)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_a100_long_horizon_train_test.aln") nil
         "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")

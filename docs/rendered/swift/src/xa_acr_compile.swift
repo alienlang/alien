@@ -2893,14 +2893,12 @@ func xaAcrLibExpectedSigs() -> Any? {
     ]
 }
 
-/// Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+/// Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 func xaAcrLibTd(_ td: Any?, _ libP: Any?) -> Any? {
     let td0 = ({
-        if !(libP != nil) {
-            return td
-        } else if (xaTgtLinuxP(td) != nil && xaTgtX64P(td) != nil) {
+        if (xaTgtLinuxP(td) != nil && xaTgtX64P(td) != nil) {
             return xaTgtLookup("x86-64-linux-android")
-        } else if xaTgtLinuxP(td) != nil {
+        } else if (libP != nil && xaTgtLinuxP(td) != nil) {
             return xaTgtLookup("aarch64-linux-android")
         } else {
             return td
@@ -3006,17 +3004,18 @@ func xaAcrLibShutdownGateX64(_ ir: Any?, _ acc: Any?) -> Any? {
     }
 }
 
-/// Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+/// Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
 private func xaAcrX64ShaniTrampIr(_ t2: Any?, _ rtMod: Any?, _ optFns: Any?, _ userLfuncs: Any?) -> Any? {
     let refs = xaAirRtShakeScanModFns(
         xaAirModFuncs(rtMod),
         xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, nil))
     )
     let t2b = ((xaAirRtInListP("rt_crc32c_hw", refs)) != nil ? xaRtCrc32cHwOnto(t2) : t2)
+    let t2c = ((xaAirRtInListP("rt_x64_detect_avx2_fma", refs)) != nil ? xaRtX64DetectAvx2Onto(t2b) : t2b)
     if (xaAirRtInListP("rt_sha256_blocks_shani", refs)) != nil {
-        return xaAirM4bTrampShaniOnlyIr(t2b)
+        return xaAirM4bTrampShaniOnlyIr(t2c)
     } else {
-        return t2b
+        return t2c
     }
 }
 

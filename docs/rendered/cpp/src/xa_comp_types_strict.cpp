@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 64 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -709,6 +709,84 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return nullptr;
   } else {
     return xa_gtyp_type_has_fn_loop(al_list(d), subst);
+  }
+}
+
+/// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+/// generic newtype application).
+[[nodiscard]] AlVal xa_gtyp_type_has_nt_loop(auto stk, auto st0, auto subst) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else {
+    const auto d = xa_gtyp_deref(al_head(stk), subst);
+    const auto rem = al_tail(stk);
+    if (al_is_null(d)) {
+      return xa_gtyp_type_has_nt_loop(rem, st0, subst);
+    } else if (al_is_str(d)) {
+      if (al_truthy(xa_nt_code_p(d))) {
+        return true;
+      } else {
+        return xa_gtyp_type_has_nt_loop(rem, st0, subst);
+      }
+    } else if (!al_is_pair(d)) {
+      return xa_gtyp_type_has_nt_loop(rem, st0, subst);
+    } else if (al_equal(al_head(d), "g") || al_equal(al_head(d), "m")) {
+      if (al_is_str(al_nth(int64_t{1}, d)) && (!(al_is_null(xa_nt_rep(al_nth(int64_t{1}, d), st0))))) {
+        return true;
+      } else {
+        const auto s1 = xa_rev_prepend(al_nth(int64_t{2}, d), rem);
+        const auto lits = xa_nth_safe(int64_t{3}, d);
+        const auto s2 = al_if(al_is_pair(lits), [&]() { return xa_rev_prepend(lits, s1); }, [&]() { return s1; });
+        return xa_gtyp_type_has_nt_loop(s2, st0, subst);
+      }
+    } else if (al_equal(al_head(d), "h")) {
+      const auto lits = xa_nth_safe(int64_t{2}, d);
+      return xa_gtyp_type_has_nt_loop(
+        al_if(al_is_pair(lits), [&]() { return xa_rev_prepend(lits, rem); }, [&]() { return rem; }),
+        st0,
+        subst
+      );
+    } else if (al_equal(al_head(d), "?") && al_is_pair(al_tail(d))) {
+      return xa_gtyp_type_has_nt_loop(al_cons(al_nth(int64_t{1}, d), rem), st0, subst);
+    } else if (al_truthy(xa_gtyp_or_p(d))) {
+      return xa_gtyp_type_has_nt_loop(xa_rev_prepend(al_nth(int64_t{1}, d), rem), st0, subst);
+    } else if (al_truthy(xa_gtyp_vn_p(d))) {
+      return xa_gtyp_type_has_nt_loop(al_cons(al_nth(int64_t{2}, d), rem), st0, subst);
+    } else if (al_equal(al_head(d), "u") && al_is_pair(al_tail(al_tail(d)))) {
+      return xa_gtyp_type_has_nt_loop(
+        al_cons(al_nth(int64_t{1}, d), al_cons(al_nth(int64_t{2}, d), rem)),
+        st0,
+        subst
+      );
+    } else if (al_equal(al_head(d), "fn") && al_is_pair(al_tail(al_tail(d)))) {
+      return xa_gtyp_type_has_nt_loop(
+        al_cons(al_nth(int64_t{2}, d), xa_rev_prepend(al_nth(int64_t{1}, d), rem)),
+        st0,
+        subst
+      );
+    } else if (al_equal(al_head(d), "values") && al_is_pair(al_tail(d))) {
+      return xa_gtyp_type_has_nt_loop(xa_rev_prepend(al_nth(int64_t{1}, d), rem), st0, subst);
+    } else {
+      return xa_gtyp_type_has_nt_loop(rem, st0, subst);
+    }
+  }
+}
+
+/// True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+[[nodiscard]] AlVal xa_gtyp_type_has_nt_p(auto t0, auto st0, auto subst) {
+  if (al_is_null(xa_nte_needed_p(st0))) {
+    return nullptr;
+  } else {
+    const auto d = xa_gtyp_deref(t0, subst);
+    if (al_is_null(d)) {
+      return nullptr;
+    } else if (al_is_str(d)) {
+      return xa_nt_code_p(d);
+    } else if (!al_is_pair(d)) {
+      return nullptr;
+    } else {
+      return xa_gtyp_type_has_nt_loop(al_list(d), st0, subst);
+    }
   }
 }
 

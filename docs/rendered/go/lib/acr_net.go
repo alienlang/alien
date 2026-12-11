@@ -1481,9 +1481,7 @@ func dnsParseResponse(pkt string, expectedTxid int64, expectedQname string, want
 			nscount := dnsReadU16(pkt, 8)
 			arcount := dnsReadU16(pkt, 10)
 			aoff := func() any {
-				if (qdcount == 0) {
-					return 12
-				} else if (qdcount == 1) {
+				if (qdcount == 1) {
 					qend := dnsMatchQname(pkt, 12, plen, expectedQname, 0, alLen(expectedQname))
 					if ((qend < 0) || (alWrap((qend + 4)) > plen)) {
 						return -1

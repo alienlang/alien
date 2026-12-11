@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -231,6 +231,9 @@ def xa_air_h2l_mp_kind(k):
     elif al_equal(k, "sym"):
         return "symbol"
     elif (al_equal(k, "fix") or
+        al_equal(k, "bigint") or
+        al_equal(k, "int") or
+        al_equal(k, "number") or
         al_equal(k, "f64") or
         al_equal(k, "pair") or
         al_equal(k, "nil") or
@@ -251,6 +254,14 @@ def xa_air_h2l_mp_kind(k):
         return k
     else:
         return None
+
+# True for the members of the integer family (`fix`, `bigint`, `int`).
+def xa_air_h2l_mp_int_fam_p(k):
+    return (al_equal(k, "fix") or (al_equal(k, "bigint") or al_equal(k, "int")))
+
+# True for the members of the numeric family (`fix`, `bigint`, `int`, `f64`, `number`).
+def xa_air_h2l_mp_num_fam_p(k):
+    return al_or(xa_air_h2l_mp_int_fam_p(k), lambda: (al_equal(k, "f64") or al_equal(k, "number")))
 
 # True for the members of the list family (`pair`, `nil`, `list`).
 def xa_air_h2l_mp_list_fam_p(k):
@@ -309,6 +320,10 @@ def xa_air_h2l_mp_meet(acc, k):
         return "list"
     elif (al_truthy(xa_air_h2l_mp_vec_fam_p(acc)) and al_truthy(xa_air_h2l_mp_vec_fam_p(k))):
         return "vec"
+    elif (al_truthy(xa_air_h2l_mp_int_fam_p(acc)) and al_truthy(xa_air_h2l_mp_int_fam_p(k))):
+        return "int"
+    elif (al_truthy(xa_air_h2l_mp_num_fam_p(acc)) and al_truthy(xa_air_h2l_mp_num_fam_p(k))):
+        return "number"
     else:
         return sym("none")
 
@@ -377,7 +392,7 @@ def xa_air_h2l_prop_multi_pred(blocks, nb, sc, kind_map):
     if al_num_eq(al_len(cset), 0):
         return kind_map
     else:
-        pk = xa_air_h2l_mp_fix(cands, kind_map, cset, {}, al_wrap((al_wrap((3 * al_len(cset))) + 3)))
+        pk = xa_air_h2l_mp_fix(cands, kind_map, cset, {}, al_wrap((al_wrap((4 * al_len(cset))) + 4)))
         return xa_air_h2l_mp_merge(map_keys(pk), pk, kind_map)
 
 # Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt` (one f64 operand: `f64sqrt`,

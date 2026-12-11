@@ -2208,10 +2208,10 @@ private func xaBeA64PeepBuildJmpOnly(_ xs: Any?, _ jmpM: Any?, _ hasFt: Any?) ->
     }
 }
 
-/// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains and removes any orphaned `b M` stubs.
-private func xaBeA64PeepThreadJmpsLate(_ irList: Any?) -> Any? {
+/// Fast late jump-threading pass after shrink-wrap/DCE: threads local `L: b M` chains (preserving `bp-lbls`) and drops orphaned `b M`.
+private func xaBeA64PeepThreadJmpsLate(_ irList: Any?, _ bpLbls: Any?) -> Any? {
     let r = xaBeA64PeepBuildJmpOnly(irList, [:], nil)
-    let jm = r.0
+    let jm = xaBeA64PeepDropKeys(r.0, bpLbls)
     let hasJm = Int64(jm.count) > 0
     if !(hasJm != nil || r.1 != nil) {
         return irList
@@ -3652,8 +3652,9 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
         }())
         let isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
         let rawMvP = xaAirIntFnRawMvP(airLFn)
+        let bpLbls = xaBeA64BpLblMap(blks, 0, nblks, blkLblMap, [:])
         let irPre = (isrP != nil ? em.0 : xaBeA64PeepPre(em.0))
-        let irPeep = (isrP != nil ? irPre : xaBeA64PeepholeCoreSvEx(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP))
+        let irPeep = (isrP != nil ? irPre : xaBeA64PeepholeCoreSvBp(irPre, safeSlotMin, hasSw, callUseM, svM, rawMvP, bpLbls))
         let irTco = ((isrP != nil || rawMvP != nil) ? irPeep : xaBeA64PeepSiblingTco(irPeep, fr, hasFp, svM))
         let irRcs = (isrP != nil ? irTco : xaBeA64RemapCalleeSavedEx(irTco, fr, cloSelfVids, hasFp, callUseM, rawMvP))
         let irDss = (isrP != nil ? irRcs : xaBeA64DeadSlotStores(irRcs, fr, safeSlotMin, hasFp))
@@ -3661,10 +3662,10 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
         let irCcsw = (isrP != nil ? irTrim : xaBeA64ColdCallSwEx(irTrim, fr, cloSelfVids, hasFp, callUseM, rawMvP, em.1))
         let swRes = ((isrP != nil || (rawMvP != nil && xaBeA64IrHasExactOpP(irCcsw, ["str-x", 31, 28, 224]) != nil)) ? (irCcsw, em.1) : xaBeA64ShrinkWrap(irCcsw, fr, noguardP, hasFp, em.1))
         let irScm = xaBeA64PeepSinkColdMov(swRes.0)
-        let irThr = xaBeA64PeepThreadJmpsLate(irScm)
+        let irThr = xaBeA64PeepThreadJmpsLate(irScm, bpLbls)
         let hasVol = xaBeA64FnHasVolP(blks, 0, nblks)
         let irPost = xaBeA64PeepPost(irThr)
-        let irPair = xaBeA64PeepPairLdstEx(irPost, nil, hasVol)
+        let irPair = xaBeA64PeepPairLdstBp(irPost, hasVol, bpLbls)
         let irRelo = xaBeA64PeepFinalReloads(irPair, safeSlotMin, nil)
         let noTcP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "no-tc")
         let singleRetP = (noTcP != nil &&

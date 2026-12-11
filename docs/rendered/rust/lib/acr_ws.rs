@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 100 fns, 23 structs | 75 effectful]
+// [Alien pure view (rust) | 105 fns, 23 structs | 80 effectful]
 // effects: spawn=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -473,6 +473,19 @@ pub mod acr_ws {
         }
     }
 
+    /// Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p):
+    /// registration-free local actor liveness check (no monitor allocation per send/recv).
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
+        }
+    }
+
     /// Discard writer acknowledgements left over from an earlier timed-out request (requests are synchronous).
     // local
     // !caps: !actors
@@ -492,26 +505,71 @@ pub mod acr_ws {
         }
     }
 
-    /// Synchronously request writer actor to transmit one frame, returning t on success.
+    /// Wait up to rem-ms for writer's acknowledgement, checking liveness on doubling slices so a closed or
+    /// crashed writer returns nil promptly instead of stalling for 30 s.
+    // local
+    // !caps: !actors
+    fn ws_await_write_ack(writer: Pid<WsWriterCmd>, slice_ms: i64, rem_ms: i64) -> bool {
+        if (rem_ms <= 0) {
+            None
+        } else {
+            let w = (if (rem_ms < slice_ms) { rem_ms } else { slice_ms });
+            let st = {
+                let __xar_msg = recv_timeout(w); // recv-match
+                match __xar_msg {
+                    None => {
+                        sym("wait")
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_ws::WsWriterReply::WsWriteAck(from, ok, _) if (from == writer) => {
+                                if al_truthy(&(ok)) {
+                                    sym("ok")
+                                } else {
+                                    sym("fail")
+                                }
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            };
+            if al_eq(st, sym("ok")) {
+                true
+            } else if al_eq(st, sym("fail")) {
+                None
+            } else if al_truthy(&(__acr_rt_pid_alive(writer))) {
+                ws_await_write_ack(writer, (if (slice_ms < 500) { al_wrap((slice_ms * 2)) } else { 500 }), al_wrap((rem_ms - w)))
+            } else {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_ws::WsWriterReply::WsWriteAck(from, ok, _) if (from == writer) => {
+                                ok
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Synchronously request writer actor to transmit one frame, returning t on success (nil immediately if dead).
     // local
     // !caps: !actors
     fn writer_send_frame(writer: Pid<WsWriterCmd>, opcode: i64, fin: bool, payload: String) -> bool {
         ws_flush_write_acks();
-        let me = self_();
-        send(writer, acr_ws::WsWriterCmd::WsWriteFrame(me, opcode, fin, payload));
-        let __xar_msg = recv_timeout(30000); // recv-match
-        match __xar_msg {
-            None => {
-                None
-            }
-            Some(__xar_m) => {
-                match __xar_m {
-                    acr_ws::WsWriterReply::WsWriteAck(from, ok, _) if (from == writer) => {
-                        ok
-                    }
-                    _ => None
-                }
-            }
+        if (!al_truthy(&(__acr_rt_pid_alive(writer)))) {
+            None
+        } else {
+            let me = self_();
+            send(writer, acr_ws::WsWriterCmd::WsWriteFrame(me, opcode, fin, payload));
+            ws_await_write_ack(writer, 50, 30000)
         }
     }
 
@@ -957,10 +1015,10 @@ pub mod acr_ws {
         vec![sym("cat"), "HTTP/1.1 101 Switching Protocols\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Accept: ", accept, "\r\n\r\n"]
     }
 
-    /// The client Upgrade request for host:port at req-path with key ws-key.
+    /// The client Upgrade request for host:port at req-path with key ws-key (bracketing raw IPv6 literals).
     // macro
     pub fn ws_client_req_wire(req_path: Val, host: Val, port: Val, ws_key: Val) -> Val {
-        vec![sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", host, ":", vec![sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]
+        vec![sym("let"), vec![vec![sym("host-hdr#"), vec![sym("if"), vec![sym("and"), vec![sym("fx>"), vec![sym("len"), host], 0], vec![sym("fx>="), vec![sym("bytes-find-byte"), host, 0, 58], 0], vec![sym("not"), vec![sym("fx="), vec![sym("byte"), host, 0], 91]]], vec![sym("cat"), "[", host, "]"], host]]], vec![sym("cat"), "GET ", req_path, " HTTP/1.1\r\n", "Host: ", sym("host-hdr#"), ":", vec![sym("str"), port], "\r\n", "Upgrade: websocket\r\n", "Connection: Upgrade\r\n", "Sec-WebSocket-Key: ", ws_key, "\r\n", "Sec-WebSocket-Version: 13\r\n\r\n"]]
     }
 
     /// t when the parsed 101 response hdrs is non-nil, carries no forbidden 1xx body framing headers
@@ -1159,28 +1217,34 @@ pub mod acr_ws {
         ws_flush_read_answers()
     }
 
-    /// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
-    /// Values < 0 or > 1e12 ms wait indefinitely, 0 polls non-blockingly, and other values return nil on
-    /// timeout (killing an unresponsive reader after timeout-ms + 5 s so the connection reads as closed).
+    /// Wait indefinitely for reader's answer, checking liveness on doubling slices so a closed/dead reader never hangs.
+    // local
     // !caps: !actors
-    pub fn acr_ws_recv_timeout(conn: WsConn, timeout_ms: i64) -> Option<WsMessage> {
-        let me = self_();
-        let reader = wsconn_reader(conn);
-        ws_flush_read_answers();
-        send(reader, acr_ws::WsReaderCmd::WsReadMsg(me, timeout_ms));
-        if ((timeout_ms < 0) || (timeout_ms > 1000000000000)) {
-            let __xar_msg = recv(); // recv-match
-            match __xar_msg {
-                acr_ws::WsReaderReply::WsReadAns(from, msg) if (from == reader) => {
-                    msg
-                }
-                _ => None
-            }
-        } else {
-            let __xar_msg = recv_timeout(al_wrap((timeout_ms + 5000))); // recv-match
+    fn ws_await_read_inf(reader: Pid<WsReaderCmd>, slice_ms: i64) -> Option<WsMessage> {
+        let got = {
+            let __xar_msg = recv_timeout(slice_ms); // recv-match
             match __xar_msg {
                 None => {
-                    ws_abandon_reader(reader);
+                    cons(None, None)
+                }
+                Some(__xar_m) => {
+                    match __xar_m {
+                        acr_ws::WsReaderReply::WsReadAns(from, msg) if (from == reader) => {
+                            cons(true, msg)
+                        }
+                        _ => None
+                    }
+                }
+            }
+        };
+        if al_truthy(&(head(got))) {
+            tail(got)
+        } else if al_truthy(&(__acr_rt_pid_alive(reader))) {
+            ws_await_read_inf(reader, (if (slice_ms < 500) { al_wrap((slice_ms * 2)) } else { 1000 }))
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
                     None
                 }
                 Some(__xar_m) => {
@@ -1191,6 +1255,77 @@ pub mod acr_ws {
                         _ => None
                     }
                 }
+            }
+        }
+    }
+
+    /// Wait up to rem-ms for reader's answer, returning nil promptly if reader exits and abandoning it on deadline miss.
+    // local
+    // !caps: !actors
+    fn ws_await_read_bounded(reader: Pid<WsReaderCmd>, slice_ms: i64, rem_ms: i64) -> Option<WsMessage> {
+        if (rem_ms <= 0) {
+            ws_abandon_reader(reader);
+            None
+        } else {
+            let w = (if (rem_ms < slice_ms) { rem_ms } else { slice_ms });
+            let got = {
+                let __xar_msg = recv_timeout(w); // recv-match
+                match __xar_msg {
+                    None => {
+                        cons(None, None)
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_ws::WsReaderReply::WsReadAns(from, msg) if (from == reader) => {
+                                cons(true, msg)
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            };
+            if al_truthy(&(head(got))) {
+                tail(got)
+            } else if (al_wrap((rem_ms - w)) <= 0) {
+                ws_abandon_reader(reader);
+                None
+            } else if al_truthy(&(__acr_rt_pid_alive(reader))) {
+                ws_await_read_bounded(reader, (if (slice_ms < 500) { al_wrap((slice_ms * 2)) } else { 1000 }), al_wrap((rem_ms - w)))
+            } else {
+                let __xar_msg = recv_timeout(0); // recv-match
+                match __xar_msg {
+                    None => {
+                        None
+                    }
+                    Some(__xar_m) => {
+                        match __xar_m {
+                            acr_ws::WsReaderReply::WsReadAns(from, msg) if (from == reader) => {
+                                msg
+                            }
+                            _ => None
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+    /// Values < 0 or > 1e12 ms wait until a message arrives or the reader exits, 0 polls non-blockingly, and
+    /// other values return nil on timeout (killing an unresponsive reader after timeout-ms + 5 s).
+    // !caps: !actors
+    pub fn acr_ws_recv_timeout(conn: WsConn, timeout_ms: i64) -> Option<WsMessage> {
+        let me = self_();
+        let reader = wsconn_reader(conn);
+        ws_flush_read_answers();
+        if (!al_truthy(&(__acr_rt_pid_alive(reader)))) {
+            None
+        } else {
+            send(reader, acr_ws::WsReaderCmd::WsReadMsg(me, timeout_ms));
+            if ((timeout_ms < 0) || (timeout_ms > 1000000000000)) {
+                ws_await_read_inf(reader, 50)
+            } else {
+                ws_await_read_bounded(reader, 50, al_wrap((timeout_ms + 5000)))
             }
         }
     }
@@ -2086,16 +2221,21 @@ pub mod acr_ws {
         }
     }
 
-    /// Wait (until the deadline, -1 = forever) for the pump's next chunk or EOF, returning credit for each
-    /// chunk consumed and retiring the in-flight Pong on each writer acknowledgement; on timeout the state is
-    /// returned with a nil message.
+    /// True when a non-negative WSS deadline has elapsed.
+    // local
+    // !caps: !io
+    fn wss_deadline_expired_p(deadline_ns: i64) -> bool {
+        ((deadline_ns >= 0) && (wss_ms_left(deadline_ns) == 0))
+    }
+
+    /// Wait (until the deadline, -1 = forever, 0 ms = non-blocking poll of already-queued pump chunks) for the
+    /// pump's next chunk or EOF, returning credit for each chunk consumed and retiring the in-flight Pong on each
+    /// writer acknowledgement; on timeout the state is returned with a nil message.
     // local
     // !caps: (!io !actors)
     fn wss_rd_wait(st: WssRd, is_client: bool, max_frame_bytes: i64, writer: Pid<WsWriterCmd>, pump: Option<Pid<WssPumpCmd>>, deadline_ns: i64) -> WssRdOut {
         let ms = (if (deadline_ns < 0) { -1 } else { wss_ms_left(deadline_ns) });
-        if (ms == 0) {
-            make_wssrdout(st, None)
-        } else if (ms < 0) {
+        if (ms < 0) {
             let __xar_msg = recv(); // recv-match
             match __xar_msg {
                 acr_ws::WsReaderCmd::WsReaderPumpData(chunk) => {
@@ -2154,11 +2294,20 @@ pub mod acr_ws {
         let off1 = al_wrap((wssrd_off(st) + used));
         let plen = payload.len();
         if (opcode == 9) {
-            wss_rd_next(wss_rd_queue_pong(wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount), writer, payload), is_client, max_frame_bytes, writer, pump, deadline_ns)
+            let st1 = wss_rd_queue_pong(wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount), writer, payload);
+            if al_truthy(&(wss_deadline_expired_p(deadline_ns))) {
+                make_wssrdout(st1, None)
+            } else {
+                wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
+            }
         } else if (opcode == 10) {
             let st1 = wss_rd_with(st, buf, off1, 2, frag_op, frag_len, parts, fcount);
             if (frag_op > 0) {
-                wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
+                if al_truthy(&(wss_deadline_expired_p(deadline_ns))) {
+                    make_wssrdout(st1, None)
+                } else {
+                    wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
+                }
             } else {
                 make_wssrdout(st1, make_wsmessage(sym("pong"), payload, 0))
             }
@@ -2182,7 +2331,12 @@ pub mod acr_ws {
                     )
                 }
             } else {
-                wss_rd_next(wss_rd_with(st, buf, off1, 2, frag_op, al_wrap((frag_len + plen)), (if (plen == 0) { parts } else { cons(payload, parts) }), al_wrap((fcount + 1))), is_client, max_frame_bytes, writer, pump, deadline_ns)
+                let st1 = wss_rd_with(st, buf, off1, 2, frag_op, al_wrap((frag_len + plen)), (if (plen == 0) { parts } else { cons(payload, parts) }), al_wrap((fcount + 1)));
+                if al_truthy(&(wss_deadline_expired_p(deadline_ns))) {
+                    make_wssrdout(st1, None)
+                } else {
+                    wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
+                }
             }
         } else if (frag_op > 0) {
             wss_rd_fail(writer, 1002, "data frame interleaved in fragmented message")
@@ -2196,7 +2350,12 @@ pub mod acr_ws {
                 )
             }
         } else {
-            wss_rd_next(wss_rd_with(st, buf, off1, 2, opcode, plen, (if (plen == 0) { None } else { vec![payload] }), 1), is_client, max_frame_bytes, writer, pump, deadline_ns)
+            let st1 = wss_rd_with(st, buf, off1, 2, opcode, plen, (if (plen == 0) { None } else { vec![payload] }), 1);
+            if al_truthy(&(wss_deadline_expired_p(deadline_ns))) {
+                make_wssrdout(st1, None)
+            } else {
+                wss_rd_next(st1, is_client, max_frame_bytes, writer, pump, deadline_ns)
+            }
         }
     }
 

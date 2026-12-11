@@ -2190,7 +2190,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_equal(op, "l.val.from.i64") ||
       al_equal(op, "l.mov") ||
       (al_equal(op, "l.fix.word") &&
-        (!(al_is_null(xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0")))))) {
+        al_truthy(xa_be_a64_attr_flag_p(xa_air_inst_attrs(ins), "tag0")))) {
       if (al_is_pair(args) && al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var"))) {
         const auto vn = al_str(xa_air_v_op_arg1(al_head(args)));
         const auto p = al_get(aff, vn);

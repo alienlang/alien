@@ -3047,6 +3047,14 @@ xrt_mt_ml_jobs(Cfg) ->
             180
         ),
         xrt_cmd_job(
+            "rt-scan-strbuf-gc-fastpath",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/rt_scan_strbuf_gc_fastpath_test.aln", nil),
+            Env,
+            Wd,
+            180
+        ),
+        xrt_cmd_job(
             "r2-ext-bytes",
             "",
             xrt_aln_script(Repo, "tests/multi_target/r2_ext_bytes_test.aln", nil),
@@ -3967,6 +3975,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p9-wasm-frame-f64-acr-obj",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p9t1",
+                xrt_aln_script(Repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "m8-simd-copy-bce-a64",
             "",
             al_vec([
@@ -4022,6 +4042,30 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
                 NeedCd,
                 "zerogapcg",
                 xrt_aln_script(Repo, "tests/multi_target/zero_gap_codegen_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "r434-frontend-soundness-hygiene",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "r434fe",
+                xrt_aln_script(Repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "o1-mv-leaf-abi-r4",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o1mvleaf",
+                xrt_aln_script(Repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
                 EnvS
             ])
         )

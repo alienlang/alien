@@ -1245,7 +1245,7 @@ private func xaBeWasmMchkAffInst(_ ins: Any?, _ aff: Any?) -> Any? {
         if (op == "l.val.bits" ||
             op == "l.val.from.i64" ||
             op == "l.mov" ||
-            (op == "l.fix.word" && (xaAirVGetAttr(xaAirInstAttrs(ins), "tag0")) != nil)) {
+            (op == "l.fix.word" && xaBeA64AttrFlagP(xaAirInstAttrs(ins), "tag0") != nil)) {
             if (pairp(args) && xaAirVOpTag(args.0) == "var") {
                 let vn = String(xaAirVOpArg1(args.0))
                 let p = aff[vn]

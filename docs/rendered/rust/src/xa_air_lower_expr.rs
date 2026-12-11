@@ -4280,7 +4280,14 @@ pub fn xa_air_l_lower_ffi_cb(expr: Val, in_tail: Val, want_mv: Val, kstk: Val, s
             xa_air_l_cont(vec![sym("err"), concat("air-lower: ffi-callback trampoline label not registered for ", nth(1, cb))], kstk, st)
         } else {
             let st0 = xa_air_l_emit_ffi_sb_gate(xa_air_l_st_add_cap(st, 512));
-            let ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", vec![vec![sym("imm-sym"), lbl]], st0);
+            let ra = xa_air_l_emit1_attrs(
+                "cba",
+                "i64",
+                "l.sym.addr",
+                vec![vec![sym("imm-sym"), lbl]],
+                vec![vec!["cap", "ffi"]],
+                st0
+            );
             let rv = xa_air_l_emit1(
                 "cbv",
                 "val",
@@ -4514,12 +4521,8 @@ pub fn xa_air_lower_mod_forms_ext(mod_name: Val, forms0: Val, top_fn_name: Val, 
             } else {
                 let fns0 = head(tail(lr));
                 let data = tail(tail(lr));
-                let fns = xa_air_l_fix_effects_opts(fns0, has_ext);
-                let mattrs = if al_truthy(&(has_ext)) {
-                    vec!["target-independent", "privileged"]
-                } else {
-                    vec!["target-independent"]
-                };
+                let fns = xa_air_l_fix_effects_opts(fns0, None);
+                let mattrs = vec!["target-independent"];
                 xa_air_ok(xa_air_mk_mod(mn, data, fns, mattrs))
             }
         }

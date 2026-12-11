@@ -503,10 +503,14 @@ func xaAirOptLoopLenOpndP(_ n: Any?, _ lp: Any?, _ fx: Any?, _ d: Int64) -> Any?
         return true
     } else {
         return (d == 0 &&
-            nop == "l.shl" &&
             xaListLen(nargs) == 2 &&
             xaAirOptLicmVarP(nth(0, nargs)) != nil &&
-            xaAirOptLoopImm(nth(1, nargs)) == 3 &&
+            ((nop == "l.shl" && xaAirOptLoopImm(nth(1, nargs)) == 3) ||
+                (nop == "l.sub" &&
+                    ({
+                        let k = xaAirOptLoopImm(nth(1, nargs))
+                        return (numberp(k) && k >= 1 && k <= 15)
+                    }()))) &&
             xaAirOptLoopLenOpndP(nth(0, nargs), lp, fx, 1) != nil)
     }
 }
@@ -1834,12 +1838,24 @@ func xaAirOptLoopCheck(_ b: Any?, _ lp: Any?, _ iv: Any?, _ fx: Any?) -> Any? {
             return nil
         }
     }())
-    let ca = ((c != nil && xaAirOptLoopDblk(nth(1, c), fx) == b && xaAirOptLoopDefOp(c, fx) == "l.ult") ? xaAirOptLoopDefArgs(c, fx) : nil)
+    let cop = ((c != nil && xaAirOptLoopDblk(nth(1, c), fx) == b) ? xaAirOptLoopDefOp(c, fx) : "")
+    let ca = ((cop == "l.ult" || cop == "l.ule") ? xaAirOptLoopDefArgs(c, fx) : nil)
     let n = (pairp(ca) ? nth(1, ca) : nil)
-    let sp = (pairp(ca) ? xaAirOptLoopIdx(nth(0, ca), lp, iv, fx) : nil)
+    let k0 = ((cop == "l.ule" && pairp(ca)) ? xaAirOptLoopImm(nth(0, ca)) : nil)
+    let sp = ({
+        if !pairp(ca) {
+            return nil
+        } else if cop == "l.ult" {
+            return xaAirOptLoopIdx(nth(0, ca), lp, iv, fx)
+        } else if (numberp(k0) && k0 >= 1 && k0 <= 15) {
+            return [[0, nil, nil, k0 - 1], "u", nil]
+        } else {
+            return nil
+        }
+    }())
     if (sp != nil &&
         xaAirOptLicmVarP(n) != nil &&
-        xaAirOptLoopLenOpndP(n, lp, fx, 0) != nil &&
+        xaAirOptLoopLenOpndP(n, lp, fx, (cop == "l.ule" ? 1 : 0)) != nil &&
         (!(nth(0, sp.0) == 0) || pairp(nth(2, sp.0)) || nth(3, sp.0) >= 0) &&
         xaAirOptLoopInvP(n, lp, fx) != nil) {
         return [b, nth(1, c), n, sp]
@@ -2082,13 +2098,14 @@ func xaAirOptLoopBceCond(_ cks: Any?, _ fcks: Any?, _ wf: Any?, _ lp: Any?, _ iv
     let c = iv[5]
     let b0 = xaAirOptLoopB0(iv, dk, xaAirOptLoopMs(dk[3]), fx)
     let ml = xaAirOptLoopMat(iv[4], lp, fx, am, b0.1, 0)
+    let mt = (xaListLen(cks) >= 4 ? 3 : 8)
     let le = (ml == nil ? nil : xaAirOptLoopLeff(iv, ml.0, [nil, nil, ml.1], fx, nil))
-    if (le == nil || xaAirOptLoopShortTripP(le.0, iv, fx, c) != nil) {
+    if (le == nil || xaAirOptLoopShortTripP(le.0, iv, fx, c, mt) != nil) {
         return nil
     } else {
         let lim = le.0
         let tc = xaAirOptLoopSemit(le.1, "lv_tc", "i64", "l.sub", [lim, b0.0], fx)
-        let sm = xaAirOptLoopSemit(tc.1, "lv_sm", "b1", "l.lt", [tc.0, ["imm-i", 8 * c]], fx)
+        let sm = xaAirOptLoopSemit(tc.1, "lv_sm", "b1", "l.lt", [tc.0, ["imm-i", mt * c]], fx)
         let k = xaListLen(sm.1[2][0])
         let lc = xaAirOptLoopSemit(
             xaAirOptLoopGood("l.lt", b0.0, lim, (xaAirOptLoopLeff(iv, ml.0, sm.1, fx, true)).1, fx),

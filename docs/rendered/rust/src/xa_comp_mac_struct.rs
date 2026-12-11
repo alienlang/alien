@@ -168,12 +168,12 @@ pub fn xa_rev_prepend_safe(xs: Val, acc: Val) -> Val {
     }
 }
 
-/// Desugars alternating key/value pairs from `(map ...)` into nested `(map-put ...)` calls.
+/// Desugars alternating key/value pairs from `(map ...)` into shadow-proof nested `(__xa_b_map-put ...)` calls.
 pub fn xa_mac_build_map_put(kvs: Val, acc: Val) -> Val {
     if (kvs.is_none() || tail(kvs).is_none()) {
         acc
     } else {
-        xa_mac_build_map_put(tail(tail(kvs)), vec![sym("map-put"), acc, head(kvs), head(tail(kvs))])
+        xa_mac_build_map_put(tail(tail(kvs)), vec![sym("__xa_b_map-put"), acc, head(kvs), head(tail(kvs))])
     }
 }
 
