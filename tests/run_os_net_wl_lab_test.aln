@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
-;;; tests/run_os_net_wl_lab_test.aln -- E2E Wasm32 Wireless Lab & Showcase GIF verification gate.
+;;; tests/run_os_net_wl_lab_test.aln -- E2E Wasm32 Wireless Lab (8 v3+v4 scenarios) & Showcase GIF gate.
 ;;; Compiles examples/alien_os/wireless_lab/wireless_lab_wasm.aln into an isolated temp dir as a
-;;; zero-import Wasm32 module (--wasm-compact --wasm-strip), executes all 5 interactive scenarios,
-;;; sticky one-way RFKILL across all 4 radio families + re-init refusal via Node, and verifies
-;;; byte-fresh docs/assets/alien-os-wireless-showcase.gif via render_showcase_gif.aln --check.
+;;; zero-import Wasm32 module (--wasm-compact --wasm-strip --wasm-no-eh), executes all 8 interactive
+;;; v3+v4 scenarios (including both runScenario(4) and pullRfkill() sticky RFKILL + stateful denial +
+;;; re-init refusal), verifies opt-in AlienWirelessBridge lazy loading & failed-fetch retry via Node,
+;;; and verifies byte-fresh docs/assets/alien-os-wireless-showcase.gif via render_showcase_gif.aln --check.
 
 (import sh :as sh)
 (import str :as s)
@@ -21,7 +22,7 @@
          (wasm-out (sh/path-join tmpdir "alien_os_wireless_lab.wasm"))
          (src (sh/path-join root "examples/alien_os/wireless_lab/wireless_lab_wasm.aln"))
          (b-res (sh/exec-cmd (list (sh/path-join root "build/alien")
-                                   "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip"
+                                   "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
                                    "--lib-dir" (sh/path-join root "lib")
                                    "--file" src "--out-obj" wasm-out) nil))
          (b-ok (fx= (at b-res 0) 0))
@@ -30,7 +31,7 @@
            (if (not ok)
              (cons nil nil)
              (let* ((raw-sz (len (read-file wasm-out)))
-                    (ok1 (chk (and (fx> raw-sz 1000) (fx<= raw-sz 600000))
+                    (ok1 (chk (and (fx> raw-sz 1000) (fx<= raw-sz 200000))
                               (cat "wasm32 size out of expected bounds: " (str raw-sz)) ok))
                     (node-bin (sh/which "node")))
                (if (null node-bin)
@@ -39,25 +40,34 @@
                    (cons ok1 t))
                  (let* ((js (cat "import fs from 'node:fs';"
                                  "import { loadWirelessLab } from './examples/alien_os/wireless_lab/web/wireless_lab.mjs';"
+                                 "import { AlienWirelessBridge } from './examples/alien_os/desktop/web/desktop_wireless_bridge.mjs';"
                                  "const bytes = fs.readFileSync('" wasm-out "');"
                                  "const mod = await WebAssembly.compile(bytes);"
                                  "const imps = WebAssembly.Module.imports(mod);"
                                  "if (imps.length !== 0) { console.error('non-zero imports:', imps.length); process.exit(1); }"
                                  "const lab = await loadWirelessLab(bytes);"
-                                 "for (let id = 0; id <= 3; id++) {"
+                                 "for (const id of [0, 1, 2, 3, 5, 6, 7]) {"
                                  "  const r = lab.runScenario(id);"
                                  "  if (r.ok !== 1 || !r.report.pass || r.latched) { console.error('scen fail', id, r); process.exit(1); }"
                                  "}"
                                  "const rf = lab.pullRfkill();"
                                  "if (rf.ok !== 1 || !rf.latched || !rf.report.pass) { console.error('rfkill fail', rf); process.exit(1); }"
                                  "if (lab.init() !== 0 || !lab.isLatched()) { console.error('re-init cleared rfkill!'); process.exit(1); }"
-                                 "for (let id = 0; id <= 3; id++) {"
-                                 "  const after = lab.runScenario(id);"
-                                 "  if (!after.latched || after.ok !== 1 || after.report.rfkill !== 1 || !after.report.pass) {"
-                                 "    console.error('sticky rfkill fail', id, after); process.exit(1);"
-                                 "  }"
-                                 "}"
-                                 "console.log('WASM_E2E_OK imports=0 raw_bytes=' + bytes.length);"))
+                                 "const s5d = lab.runScenario(5); const s7d = lab.runScenario(7);"
+                                 "if (s5d.report.slots_open !== 0 || s7d.report.active_after_fence !== 0) { console.error('stateful rfkill fail', s5d, s7d); process.exit(1); }"
+                                 "const lab2 = await loadWirelessLab(bytes);"
+                                 "const rf4 = lab2.runScenario(4);"
+                                 "if (rf4.ok !== 1 || !rf4.latched || !rf4.report.pass) { console.error('scen4 rfkill fail', rf4); process.exit(1); }"
+                                 "let attempts = 0;"
+                                 "const bridge = new AlienWirelessBridge({ fetchFn: async () => { attempts++; if (attempts === 1) return { ok: false, status: 503 }; return { ok: true, arrayBuffer: async () => bytes }; } });"
+                                 "if (bridge.fetchCount !== 0 || bridge.loaded) { console.error('bridge not lazy!'); process.exit(1); }"
+                                 "let failedOnce = false; try { await bridge.runScenario(5); } catch { failedOnce = true; }"
+                                 "if (!failedOnce || bridge.fetchCount !== 1 || bridge.loaded) { console.error('retry reset fail'); process.exit(1); }"
+                                 "const b5 = await bridge.runScenario(5); const b7 = await bridge.runScenario(7);"
+                                 "if (bridge.fetchCount !== 2 || !b5.ok || b5.report.slots_open !== 4 || !b7.ok || b7.report.active_after_fence !== 2) { console.error('bridge fail', b5, b7); process.exit(1); }"
+                                 "const brf = await bridge.latchRfkill();"
+                                 "if (!brf.ok || !bridge.isRfkillLatched()) { console.error('bridge rfkill fail'); process.exit(1); }"
+                                 "console.log('WASM_E2E_OK imports=0 scenarios=8 bridge_retry=ok raw_bytes=' + bytes.length);"))
                         (n-res (sh/exec-cmd (list node-bin "--input-type=module" "-e" js) nil))
                         (n-ok (and (fx= (at n-res 0) 0)
                                    (s/contains (at n-res 1) "WASM_E2E_OK"))))

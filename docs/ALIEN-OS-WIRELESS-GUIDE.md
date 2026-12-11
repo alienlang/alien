@@ -8,15 +8,15 @@
 
 # AlienOS Wireless Networking User Guide
 
-**AlienOS Wireless Networking** (`lib/os_net_wl*.aln`, `lib/os_net_wpa3.aln`, `lib/os_net_ble*.aln`, `lib/os_net_wpan*.aln`, `lib/os_net_wwan*.aln`) is a capability-isolated, modern-only wireless stack spanning four radio families: **FullMAC Wi-Fi (WPA3-SAE-H2E, IPv6 OWE, 802.11w PMF)**, **Bluetooth Low Energy 5.x (LESC Numeric Comparison, ATT/GATT Robust Caching)**, **IEEE 802.15.4 + 6LoWPAN (CCM* + RFC 6282)**, and **Cellular LTE/5G WWAN (USB MBIM 1.0/2.0, NTB16/NTB32)**.
+**AlienOS Wireless Networking** (`lib/os_net_wl*.aln`, `lib/os_net_wpa3*.aln`, `lib/os_net_ble*.aln`, `lib/os_net_wpan*.aln`, `lib/os_net_wwan*.aln`) is a capability-isolated, modern-only wireless stack spanning four radio families: **FullMAC Wi-Fi (WPA3-SAE-H2E, AKM 24 Group 20 GCMP-256, 802.11r FT-SAE fast roam, IPv6/IPv4 OWE, 802.11w PMF)**, **Bluetooth Low Energy 5.x (up to 4 concurrent peripherals, LESC Numeric Comparison, AlienKey Vault persistent bonding seam, ATT/GATT Robust Caching)**, **IEEE 802.15.4 + 6LoWPAN (CCM* + RFC 6282)**, **Cellular LTE/5G WWAN (USB MBIM 1.0/2.0, NTB16/NTB32)**, and **Multi-Interface Wi-Fi <-> WWAN/OWE Failover (`DualStackIfcTable`)**.
 
-Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in every wired and Wasm closure fixture), and every security decision is backed by **102 public (139 total)** Init-only Lean 4.36.0 theorems (`0 sorry`, `0 axiom`).
+Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in every wired and Wasm closure fixture), and every security decision is backed by **156 public (216 total)** Init-only Lean 4.36.0 theorems (`0 sorry`, `0 axiom`, spanning 23 v3 roots, 13 additive v4 roots, and 30 stateful broker theorems `WSM1..WSM20` + `WSM4_1..WSM4_10`).
 
 <p align="center">
-  <img src="assets/alien-os-wireless-showcase.gif" alt="AlienOS Wireless v3 interactive Wasm32 lab showcase" width="640">
+  <img src="assets/alien-os-wireless-showcase.gif" alt="AlienOS Wireless v3+v4 interactive Wasm32 lab showcase" width="640">
 </p>
 
-*Reproducible 10-frame capture (`640x400`, `83.0 KiB`, rendered by [`render_showcase_gif.aln`](../examples/alien_os/wireless_lab/render_showcase_gif.aln)) executing the live pure `--caps none` AlienOS Wireless v3 stack: WPA3-SAE-H2E/OWE downgrade & LAN rejection, BLE 5.x LESC odd->even `0x59` promotion + ATT `0x12` instant fence, 802.15.4 6LoWPAN 1,280 B reassembly + CCM* replay rejection, WWAN MBIM NTB32 deframing, and one-way terminal `RadioGateWord` RFKILL latch. Compiles to a **59.2 KiB** gzipped (**151.8 KiB** raw) **zero-import Wasm32** lab ([`examples/alien_os/wireless_lab/`](../examples/alien_os/wireless_lab/wireless_lab_wasm.aln)).*
+*Reproducible 10-frame native storyboard (`640x400`, rendered by [`render_showcase_gif.aln`](../examples/alien_os/wireless_lab/render_showcase_gif.aln)) executing the live pure `--caps none` AlienOS Wireless v3+v4 stack: WPA3-SAE-H2E/OWE downgrade & LAN rejection, BLE 5.x LESC odd->even `0x59` promotion + ATT `0x12` instant fence, 802.15.4 6LoWPAN 1,280 B reassembly + CCM* replay rejection, WWAN MBIM NTB32 deframing, v4 4-slot BLE / AKM 24 / FT-SAE / Wi-Fi <-> WWAN failover, and one-way terminal `RadioGateWord` RFKILL latch. Compiles to a **zero-import Wasm32** lab ([`examples/alien_os/wireless_lab/`](../examples/alien_os/wireless_lab/wireless_lab_wasm.aln), **~66.5 KiB** gz9 / **~174 KiB** raw with `--wasm-no-eh`) paired with an opt-in standalone lazy-load bridge module ([`desktop_wireless_bridge.mjs`](../examples/alien_os/desktop/web/desktop_wireless_bridge.mjs)).*
 
 ---
 
@@ -49,7 +49,7 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
 - **Profiles:** `T1-WLAN` (`examples/alien_os/embedded/embedded_net_t1_wlan.aln`, SAE-H2E only) and `T3-HW-WLAN` (`examples/alien_os/net/net_t3_hw_wlan.aln`).
 
 ### 2. Bluetooth Low Energy 5.x (`os_net_ble_hci`, `os_net_ble_lesc`, `os_net_ble_gatt`, `os_net_bled`, `os_net_ble_drv`)
-- **Single-Connection Scoped LESC:** Enforces `MAX_BLE_CONNS = 1` per radio with mandatory **LESC Numeric Comparison** (`SC = 1`, `MITM = 1`, `128-bit` key size, P-256 ECDH with peer X-coordinate non-equality and non-zero DHKey, Bluetooth 5.3+ `HCI_Encryption_Change [v2]` `0x59`). Rejects Classic BR/EDR, Legacy Pairing, Just Works, and `0x08` v1 encryption events.
+- **Scoped LESC (Single-Slot v3, Multi-Peripheral `<= 4` v4):** Enforces `MAX_BLE_CONNS = 1` in v3 and up to `MAX_BLE_CONNS = 4` concurrent peripherals in v4 (`lib/os_net_ble_v4.aln`, gated on `WL-QUAL-HCI-NO-EARLY-REALLOC`) with mandatory **LESC Numeric Comparison** (`SC = 1`, `MITM = 1`, `128-bit` key size, P-256 ECDH with peer X-coordinate non-equality and non-zero DHKey, Bluetooth 5.3+ `HCI_Encryption_Change [v2]` `0x59`). Rejects Classic BR/EDR, Legacy Pairing, Just Works, and `0x08` v1 encryption events.
 - **Monotonic Handle & Four Closed TX Lanes:** Tracks boot-monotonic odd/even `ble_handle_word` (`2k + 1` pre-encryption Lane A, `2k + 2` encrypted `live_sec_gen`), single-use `odd_enc_armed_once` promotion after a Bulk-IN pre-encryption drain barrier (`BleBulkDrainProof`), and four explicit outbound ACL lanes (`Lane A`, `Lane B-Boot`, `Lane B`, `Lane C`) behind sticky-exhaustion `ble_tx_gate_word`.
 - **GATT Robust Caching & Request Correlation:** Performs trusted arrival-order L2CAP fixed-CID SDU reassembly with first-fragment `(live_att_req_gen, pending_att_opcode)` binding, 6-step Bluetooth 5.1+ Robust Caching verification before any write, and immediate `HANDLE_FENCING + TX_FENCED` on `ATT_ERROR_RSP 0x12 (Database Out Of Sync)` or `Service Changed (0x2A05)` indications.
 - **Profile:** `T3-HW-BLE` (`examples/alien_os/net/net_t3_hw_ble.aln`).
@@ -88,12 +88,13 @@ Wired and browser profiles pay **0 B** of wireless code (`0` wireless modules in
   - **Proven access roots (100k ops, p50):** `os-wl-wpan-rx-ok` **9.37 ns**, `os-wl-wifi-auth-ok` **9.55 ns**, `os-wl-wwan-pdn-ok` **10.57 ns**, `os-wl-tx-emit-ok` **13.63 ns**, `os-wl-eapol-rx-ok` **24.38 ns**, `os-wl-ble-att-ok` **28.67 ns**.
   - **Pure sans-I/O codecs (10k ops, p50):** WPA3 EAPOL-M3 parse+classify (123 B) **65.39 ns**, WWAN NTB32 4x1500 B deframe **441.56 ns**, WWAN NTB16 4x1500 B deframe **447.47 ns**, BLE GATT 256 B 10-frag+reasm **466.70 ns**, and 6LoWPAN IPHC 1280 B 12-frag reassembly **1.56 us** (1 slot) / **2.86 us** (4 slots).
   - **Reference baselines:** Wire-compatible stack-buffer C11 `-O3` ([`aliennet_wireless_c_ref.c`](../bench/alien_os/aliennet_wireless_c_ref.c)) and Rust `-C opt-level=3` ([`aliennet_wireless_rs_ref.rs`](../bench/alien_os/aliennet_wireless_rs_ref.rs)) match all 18/18 checksums (`1.7..2.7 ns` scalar roots; `26.2 / 13.2 ns` EAPOL-M3; `100.6 / 89.3 ns` BLE 10-frag; `247 / 231 ns` 6LoWPAN 12-frag; `105.6 / 169.1 ns` WWAN NTB16).
-  - **Zero wired leakage:** `0` wireless modules in `t1`, `t1_tls`, `t2_host`, and `t3_wasm_prod` closure fixtures (`254/254` modularity checks passing).
-- **Lean 4.36.0 Formal Proofs (**102 public / 139 total**, `0 sorry`, `0 axiom`):**
-  - [`OsNetWlExtracted.lean`](../bench/verify/os/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 roots of `lib/os_net_wl_access.aln`.
+  - **Zero wired leakage:** `0` wireless modules in `t1`, `t1_tls`, `t2_host`, and `t3_wasm_prod` closure fixtures (`304/304` modularity checks passing).
+- **Lean 4.36.0 Formal Proofs (**156 public / 216 total**, `0 sorry`, `0 axiom`):**
+  - [`OsNetWlExtracted.lean`](../bench/verify/os/OsNetWlExtracted.lean): mechanical `alien-lean` extraction of all 23 v3 roots of `lib/os_net_wl_access.aln`.
   - [`OsNetWlSafety.lean`](../bench/verify/os/OsNetWlSafety.lean) & [`OsNetWlObligations.lean`](../bench/verify/os/OsNetWlObligations.lean): universal `WL1..WL12` safety theorems + 46 executable root witnesses + 14 killed core mutants.
-  - [`OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean): 20 broker state-machine safety theorems (`WSM1..WSM20`) proving `RadioGateWord` rundown/reopen/saturation, BLE `ble_handle_word`/`ble_tx_gate_word` monotonicity, WPAN 256-block CCM* counter non-reuse across reboots, and WWAN session purge / single-use cut-token / consumed-set RX replay defense.
-  - [`AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean): byte-exact SHA-256 pins for all 5 canonical `AOSWL1` demo policies and OWE/WWAN isolation certificates.
+  - [`OsNetWlSmSafety.lean`](../bench/verify/os/OsNetWlSmSafety.lean): 20 v3 broker state-machine safety theorems (`WSM1..WSM20`).
+  - [`AlienOsWlCert.lean`](../bench/verify/os/AlienOsWlCert.lean): byte-exact SHA-256 pins for all 5 canonical `AOSWL1` v1 demo policies and OWE/WWAN isolation certificates.
+  - [`OsNetWlV4Extracted.lean`](../bench/verify/os/OsNetWlV4Extracted.lean), [`OsNetWlV4Safety.lean`](../bench/verify/os/OsNetWlV4Safety.lean) & [`OsNetWlV4SmSafety.lean`](../bench/verify/os/OsNetWlV4SmSafety.lean): mechanical extraction of all 13 additive v4 roots of `lib/os_net_wl_v4_access.aln`, `WL4_S1..WL4_S13b` + 4 v3 refinement theorems (`WL4_REF_R11/R12/R13/R15`) + 26 witnesses + 10 v4 stateful proofs (`WSM4_1..WSM4_10`) + 13 killed real source-code mutants.
 
 ---
 
