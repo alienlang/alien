@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 139 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4245,15 +4245,213 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+/// Collect block labels whose AIR block carries block parameters (so jump-threading never bypasses `csp-v1` renames).
+[[nodiscard]] AlVal xa_be_a64_bp_lbl_map(auto blks, auto i, auto n, auto blk_lbl_map, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    const auto blk = xa_air_v_blk_at(blks, i);
+    return xa_be_a64_bp_lbl_map(
+      blks,
+      al_fx_add(i, int64_t{1}),
+      n,
+      blk_lbl_map,
+      al_if(al_is_pair(xa_air_blk_params(blk)), [&]() { return al_put(acc, xa_be_a64_block_label(blk_lbl_map, i), true); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// True when `r1` (tail after a local `(lbl L)`) begins with a threadable label/branch hitting a label in `bp-lbls`.
+// local
+[[nodiscard]] AlVal xa_be_a64_bp_next_hits_p(auto r1, auto bp_lbls) {
+  if (al_is_null(r1)) {
+    return nullptr;
+  } else {
+    const auto nxt = al_head(r1);
+    const auto nop = al_head(nxt);
+    const auto aft = al_tail(r1);
+    const auto fl = al_if((al_is_pair(aft) && al_eq(al_head(al_head(aft)), al_sym("lbl"))), [&]() { return al_nth(int64_t{1}, al_head(aft)); }, [&]() { return nullptr; });
+    const auto xar_case_k = nop;
+    if (al_equal(xar_case_k, al_sym("lbl")) || al_equal(xar_case_k, al_sym("b"))) {
+      return al_has(bp_lbls, al_nth(int64_t{1}, nxt));
+    } else if (al_equal(xar_case_k, al_sym("cbz")) || al_equal(xar_case_k, al_sym("cbnz"))) {
+      return (al_has(bp_lbls, al_nth(int64_t{2}, nxt)) || ((!al_is_null(fl)) && al_has(bp_lbls, fl)));
+    } else if (al_equal(xar_case_k, al_sym("tbz")) || al_equal(xar_case_k, al_sym("tbnz"))) {
+      return (al_has(bp_lbls, al_nth(int64_t{3}, nxt)) || ((!al_is_null(fl)) && al_has(bp_lbls, fl)));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// True when `(lbl L)` followed by `r1` must be guarded against jump-threading across a block-parameter edge.
+// local
+[[nodiscard]] AlVal xa_be_a64_bp_lbl_guard_p(auto ins, auto r1, auto bp_lbls) {
+  return al_and(
+    al_eq(al_head(ins), al_sym("lbl")),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_pair(r1),
+        [&]() -> AlVal {
+          return [&]() -> AlVal {
+            const auto nop = al_head(al_head(r1));
+            return al_and(
+              (al_eq(nop, al_sym("lbl")) ||
+                al_eq(nop, al_sym("b")) ||
+                al_eq(nop, al_sym("cbz")) ||
+                al_eq(nop, al_sym("cbnz")) ||
+                al_eq(nop, al_sym("tbz")) ||
+                al_eq(nop, al_sym("tbnz"))),
+              [&]() -> AlVal {
+                return al_or(
+                  al_has(bp_lbls, al_nth(int64_t{1}, ins)),
+                  [&]() -> AlVal {
+                    return xa_be_a64_bp_next_hits_p(r1, bp_lbls);
+                  }
+                );
+              }
+            );
+          }();
+        }
+      );
+    }
+  );
+}
+
+/// True when any local `(lbl L)` in `xs` needs a temporary guard against jump-threading across a block-param edge.
+// local
+[[nodiscard]] AlVal xa_be_a64_bp_guard_needed_p(auto xs, auto bp_lbls) {
+  if (al_is_null(xs) || al_is_null(al_tail(xs))) {
+    return nullptr;
+  } else if (al_truthy(xa_be_a64_bp_lbl_guard_p(al_head(xs), al_tail(xs), bp_lbls))) {
+    return true;
+  } else {
+    return xa_be_a64_bp_guard_needed_p(al_tail(xs), bp_lbls);
+  }
+}
+
+/// Insert sentinel `tok` (`(nop)`) right after every threadable label that enters or leaves a `bp-lbls` edge.
+// local
+[[nodiscard]] AlVal xa_be_a64_bp_guard_insert(auto xs, auto bp_lbls, auto tok, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    const auto r1 = al_tail(xs);
+    if (al_truthy(xa_be_a64_bp_lbl_guard_p(ins, r1, bp_lbls))) {
+      return xa_be_a64_bp_guard_insert(r1, bp_lbls, tok, al_cons(tok, al_cons(ins, acc)));
+    } else {
+      return xa_be_a64_bp_guard_insert(r1, bp_lbls, tok, al_cons(ins, acc));
+    }
+  }
+}
+
+/// Strip sentinel `tok` (by `eq` identity) from `xs`, preserving object identity on every real instruction.
+// local
+[[nodiscard]] AlVal xa_be_a64_bp_guard_strip(auto xs, auto tok, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto ins = al_head(xs);
+    return xa_be_a64_bp_guard_strip(
+      al_tail(xs),
+      tok,
+      al_if(al_eq(ins, tok), [&]() { return acc; }, [&]() { return al_cons(ins, acc); })
+    );
+  }
+}
+
+/// Run `xa-be-a64-peep-pair-ldst-ex` while preventing `merge-epilogues` from threading across any `bp-lbls` edge.
+[[nodiscard]] AlVal xa_be_a64_peep_pair_ldst_bp(auto xs, auto fp_only, auto bp_lbls) {
+  if (al_truthy(fp_only) ||
+    al_is_null(bp_lbls) ||
+    (al_len(bp_lbls) == int64_t{0}) ||
+    (!(al_truthy(xa_be_a64_bp_guard_needed_p(xs, bp_lbls))))) {
+    return xa_be_a64_peep_pair_ldst_ex(xs, nullptr, fp_only);
+  } else {
+    const auto tok = al_list(al_sym("nop"));
+    return xa_be_a64_bp_guard_strip(
+      xa_be_a64_peep_pair_ldst_ex(
+        xa_be_a64_bp_guard_insert(xs, bp_lbls, tok, nullptr),
+        nullptr,
+        fp_only
+      ),
+      tok,
+      nullptr
+    );
+  }
+}
+
+/// Keep only entries of `m` whose key and target label(s) are not in `drop-m` (tail-recursive helper over `ks`).
+// local
+[[nodiscard]] AlVal xa_be_a64_peep_drop_keys_loop(auto ks, auto m, auto drop_m, auto acc) {
+  if (al_is_null(ks)) {
+    return acc;
+  } else {
+    const auto k = al_head(ks);
+    const auto v = al_get(m, k);
+    const auto hit = al_or(
+      al_has(drop_m, k),
+      [&]() -> AlVal {
+        return [&]() -> AlVal {
+          if (al_is_pair(v)) {
+            return (al_has(drop_m, al_nth(int64_t{3}, v)) ||
+              ((!(al_is_null(al_nth(int64_t{4}, v)))) && al_has(drop_m, al_nth(int64_t{4}, v))));
+          } else {
+            return al_has(drop_m, v);
+          }
+        }();
+      }
+    );
+    return xa_be_a64_peep_drop_keys_loop(
+      al_tail(ks),
+      m,
+      drop_m,
+      al_if(al_truthy(hit), [&]() { return acc; }, [&]() { return al_put(acc, k, v); })
+    );
+  }
+}
+
+/// Return `m` with every key in `drop-m` (or targeting a label in `drop-m`) removed.
+[[nodiscard]] AlVal xa_be_a64_peep_drop_keys(auto m, auto drop_m) {
+  if (al_is_null(m) ||
+    al_is_null(drop_m) ||
+    (al_len(m) == int64_t{0}) ||
+    (al_len(drop_m) == int64_t{0})) {
+    return m;
+  } else {
+    return xa_be_a64_peep_drop_keys_loop(al_map_keys(m), m, drop_m, AlMap{});
+  }
+}
+
+/// Thread local `L: b M` chains and known-condition branches without bypassing any block-parameter label in `bp-lbls`.
+[[nodiscard]] AlVal xa_be_a64_peep_thread_jmps_bp(auto ir_list, auto bp_lbls) {
+  const auto r = xa_be_a64_peep_build_jmp_map_ex(ir_list, AlMap{}, AlMap{}, nullptr);
+  const auto jm = xa_be_a64_peep_drop_keys(al_nth(int64_t{0}, r), bp_lbls);
+  const auto cm = xa_be_a64_peep_drop_keys(al_nth(int64_t{1}, r), bp_lbls);
+  const auto has_jm = (al_len(jm) > int64_t{0});
+  const auto has_cm = (al_len(cm) > int64_t{0});
+  if (al_truthy(has_jm) || al_truthy(has_cm) || al_truthy(al_nth(int64_t{2}, r))) {
+    return xa_be_a64_peep_rewrite_jmps_ex(
+      ir_list,
+      al_if(al_truthy(has_jm), [&]() { return jm; }, [&]() { return nullptr; }),
+      al_if(al_truthy(has_cm), [&]() { return cm; }, [&]() { return nullptr; }),
+      nullptr
+    );
+  } else {
+    return ir_list;
+  }
+}
+
+/// Run loop layout, jump-threading (preserving `bp-lbls`), label stripping, forward edge/const/tag/range peephole,
 /// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
 /// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
-[[nodiscard]] AlVal xa_be_a64_peephole_core_sv_ex(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p) {
+[[nodiscard]] AlVal xa_be_a64_peephole_core_sv_bp(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p, auto bp_lbls) {
   if (al_is_null(ir_list)) {
     return ir_list;
   } else {
     const auto ir0 = al_if(al_truthy(has_jtbl_p), [&]() { return ir_list; }, [&]() { return xa_be_a64_peep_rotate_loops(ir_list, nullptr); });
-    const auto ir1 = xa_be_a64_peep_thread_jmps(ir0);
+    const auto ir1 = xa_be_a64_peep_thread_jmps_bp(ir0, bp_lbls);
     const auto info = xa_be_a64_peep_label_info_ex(ir1, AlMap{}, AlMap{}, AlMap{}, AlMap{}, AlMap{});
     const auto ir1s = xa_be_a64_peep_strip_unref_lbls(ir1, al_nth(int64_t{0}, info));
     const auto x16_ok = (!(al_truthy(xa_be_a64_peep_x16_ue_p(ir1s, nullptr))));
@@ -4287,6 +4485,21 @@ template <typename C> inline auto al_reverse(const C& xs) {
     const auto ir3 = xa_be_a64_peep_dce_retarget_ex(ir2d, flag_m2, call_use_m, raw_mv_p);
     return xa_be_a64_peep_mvclr_opt(ir3, sv_m);
   }
+}
+
+/// Run loop layout, jump-threading, label stripping, forward edge/const/tag/range peephole (with optional `sv-m`),
+/// unreachable-block stripping, global 29-bit liveness DCE/retarget/fusion/movz-sinking, and CFG `[x28+224]` MV-clear DSE.
+/// When `raw-mv-p` is true, suppresses single-GPR `ret1-m` folds and preserves `x1..x7` at every `(ret)`.
+[[nodiscard]] AlVal xa_be_a64_peephole_core_sv_ex(auto ir_list, auto safe_slot_min, auto has_jtbl_p, auto call_use_m, auto sv_m, auto raw_mv_p) {
+  return xa_be_a64_peephole_core_sv_bp(
+    ir_list,
+    safe_slot_min,
+    has_jtbl_p,
+    call_use_m,
+    sv_m,
+    raw_mv_p,
+    nullptr
+  );
 }
 
 /// Legacy wrapper for `xa-be-a64-peephole-core-sv-ex` (`raw-mv-p = nil`).
