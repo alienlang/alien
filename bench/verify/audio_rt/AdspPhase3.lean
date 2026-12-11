@@ -20,15 +20,17 @@
            shimmer dual-tap Hann convex bound & `|fb_out| <= 92/100`, MIDI 2.0 16-bit velocity & piecewise
            32-bit pitch-bend normalization, and translation-stamped MPE generation-steal stale-release safety).
     21-24. M2 GEMV Emitter Safety & Equivalence (non-aliasing input vector invariance across paired-accumulator
-           updates, crossfade `regRemapEmpty` guard protecting Instance B state, paired 2-accumulator / 4-lane
-           chunking exact domain `[0, len)` with remainder tail, and signed 32-bit `sxtw` index widening bounds).
-    25-28. M3 Win64 COFF Auditor Security Invariants (non-`_process` base-register slab-pointer provenance
-           monotonicity and store rejection, `vucomis*` EFLAGS provenance without intervening clobbers,
-           `#DE` dominating zero and `INT32_MIN / -1` div/idiv guards, and `.pdata` `ADDR32NB` RVA + prologue
-           non-reentry bounds).
-    29-31. M3 AudioWorklet SAB Mirroring & CLAP Batch Atomicity (`_mirrorCursorA` monotonicity with zero
-           dropped/duplicated events across retries, bounded `classifyEventUnit` framing `< endPos`, and
-           atomic 4-word `ring_push_n` CLAP note+param batch publication).
+           updates, crossfade `regRemapEmpty ∧ !ymmMode` guard protecting Instance B state, even-trip `unroll2`
+           + 4-phase xcorr4x4 + paired 8-lane YMM / 4-lane chunking exact domains, and `u32` `zext32` / `sxtw32`
+           index widening bounds).
+    25-28. M3 Win64 COFF Auditor Security Invariants (hardened non-`_process` `Option Nat` slab-pointer offset
+           provenance rejecting unbounded `add dst, reg`, indexed SIB `[rbx]` stores, and CFG join leaks;
+           `vucomis*` EFLAGS provenance rejecting intervening clobbers and branch targets; `#DE` dominating zero
+           and `INT32_MIN / -1` div/idiv guards; and `.pdata` `ADDR32NB` RVA + prologue non-reentry bounds).
+    29-31. M3 AudioWorklet SAB Mirroring & CLAP Batch Atomicity (`_mirrorSharedEventsToSlotB` monotonicity,
+           `pushedB <= cursorA - base` across invalid skips/unmapped drops/retries, and `lagReset`; bounded
+           `classifyEventUnit` framing `< endPos`; and atomic 4-event wrapping `u32` `ring_push_n` CLAP batch
+           publication in `ext/audio_rt/clap/adsp_clap_adapter.c`).
 -/
 
 namespace AdspPhase3
@@ -560,129 +562,206 @@ theorem gemv_non_aliasing_preserves_input_vec
       have hne : xnm ≠ anm := fun h => hnoalias.1 h.symm
       simp [hne]
 
-/-- Fast-path eligibility predicate matching `emit_x64_expr` / `emit_a64_expr`: GEMV fast path is
-    enabled only when crossfade `reg-remap` is empty and trip count `n >= 2`. -/
-def gemvFastPathEligible (regRemapEmpty : Bool) (n : Nat) : Bool :=
-  regRemapEmpty && decide (2 ≤ n)
+/-- Fast-path eligibility predicate matching the call-site guard in `lib/audio_rt/emit_x64_expr.aln`
+    (calling `lib/audio_rt/emit_x64_gemv.aln`): GEMV fast path is enabled only when crossfade
+    `reg-remap` is empty, `ymm-mode` is false, and trip count `n >= 2`. -/
+def gemvFastPathEligible (regRemapEmpty ymmMode : Bool) (n : Nat) : Bool :=
+  regRemapEmpty && !ymmMode && decide (2 ≤ n)
 
-/-- Theorem 22: Crossfade remap guard (`regRemapEmpty = true`) guarantees that whenever Instance B
-    remapping is active (`regRemapEmpty = false`), the unremapped GEMV fast path is disabled
-    (preventing Instance B state clobber); and when `regRemapEmpty = true`, the identity remap
-    agrees with direct slab region IDs. -/
+/-- Theorem 22: Crossfade remap and YMM-mode guard (`regRemapEmpty = true ∧ ymmMode = false`)
+    guarantees that whenever Instance B remapping is active (`regRemapEmpty = false`) or YMM mode
+    is already active (`ymmMode = true`), the unremapped GEMV fast path is disabled; and when
+    `regRemapEmpty = true`, `ymmMode = false`, and `n >= 2`, the fast path is eligible. -/
 theorem gemv_crossfade_remap_guard_preserves_inst_b
-    (n rn instACount : Nat) (remap : Nat → Nat)
+    (n rn instACount : Nat) (regRemapEmpty ymmMode : Bool) (remap : Nat → Nat)
     (hdisj : ∀ r, r < instACount → instACount ≤ remap r)
     (hrn : rn < instACount) :
-    gemvFastPathEligible false n = false ∧
+    gemvFastPathEligible false ymmMode n = false ∧
+    gemvFastPathEligible regRemapEmpty true n = false ∧
     rn ≠ remap rn ∧
-    (2 ≤ n → gemvFastPathEligible true n = true) := by
+    (2 ≤ n → gemvFastPathEligible true false n = true) := by
   have hlt : rn < remap rn := Nat.lt_of_lt_of_le hrn (hdisj rn hrn)
-  refine ⟨rfl, Nat.ne_of_lt hlt, fun hn => ?_⟩
-  unfold gemvFastPathEligible
-  simp [hn]
+  refine ⟨rfl, ?_, Nat.ne_of_lt hlt, fun hn => ?_⟩
+  · unfold gemvFastPathEligible; cases regRemapEmpty <;> rfl
+  · unfold gemvFastPathEligible; simp [hn]
 
-/-- Theorem 23: Paired 2-accumulator (8-lane YMM) and 4-lane (`TF32x4`) chunking cover the exact
-    index domain `[0, len)` with remainder tail (`4 * (len / 4) + len % 4 = len`,
-    `2 * (k / 2) + k % 2 = k`) with zero out-of-bounds reads or writes and disjoint pair slots. -/
+/-- Theorem 23: Even-trip `unroll2` (`2 * (n / 2) = n` when `n % 2 = 0`, disjoint slots `2 * j` and
+    `2 * j + 1`), 4-phase xcorr4x4 indexing (`4 * p + l < 4 * k`), and paired 2-accumulator (8-lane
+    YMM) / 4-lane (`TF32x4`) chunking cover their exact index domains with zero out-of-bounds reads
+    or writes. -/
 theorem gemv_paired_chunking_exact_domain_and_no_oob
-    (len c l t k p lane8 : Nat) :
+    (len c l t n j k p p2 lane8 : Nat) :
     (4 * (len / 4) + len % 4 = len) ∧
     (c < len / 4 → l < 4 → 4 * c + l < len) ∧
     (t < len % 4 → 4 * (len / 4) + t < len) ∧
-    (2 * (k / 2) + k % 2 = k) ∧
-    (p < k / 2 → lane8 < 8 → 8 * p + lane8 < 4 * k) ∧
+    (n % 2 = 0 → 2 * (n / 2) = n) ∧
+    (n % 2 = 0 → j < n / 2 → 2 * j < n ∧ 2 * j + 1 < n ∧ 2 * j ≠ 2 * j + 1) ∧
+    (p < k → l < 4 → 4 * p + l < 4 * k) ∧
+    (p2 < k / 2 → lane8 < 8 → 8 * p2 + lane8 < 4 * k) ∧
     (k % 2 = 1 → l < 4 → 8 * (k / 2) + l < 4 * k) := by
   refine ⟨by omega, fun hc hl => by omega, fun ht => by omega,
-          by omega, fun hp h8 => by omega, fun hodd hl => by omega⟩
+          fun hev => by omega, fun hev hj => by omega,
+          fun hp hl => by omega, fun hp2 h8 => by omega, fun hodd hl => by omega⟩
 
-/-- Signed 32-bit widening (`sxtw` / `movsxd`) from a 32-bit word `u` to signed 64-bit integer. -/
+/-- Unsigned 32-bit zero-extension (`u32 -> i64`, x86-64 32-bit register write) to 64-bit integer. -/
+def zext32 (u : Nat) : Int :=
+  ((u % 4294967296 : Nat) : Int)
+
+/-- Signed 32-bit widening (`sxtw` on AArch64 / `movsxd` on x86-64) from a 32-bit word `u` to signed 64-bit integer. -/
 def sxtw32 (u : Nat) : Int :=
   if u % 4294967296 < 2147483648 then ((u % 4294967296 : Nat) : Int)
   else ((u % 4294967296 : Nat) : Int) - 4294967296
 
-/-- Theorem 24: Signed 32-bit index widening (`sxtw32`) preserves every non-negative invariant index
-    `inv < 2^31` identically without sign-bit corruption, and keeps every GEMV strided byte offset
-    `baseOff + (sxtw32 inv + stride * vn + coff) * 4` strictly inside `[baseOff, slabBytes - width * 4]`. -/
+/-- Theorem 24: For every non-negative invariant index `inv < 2^31`, unsigned 32-bit zero-extension
+    (`zext32`) and signed 32-bit widening (`sxtw32`) agree identically with `(inv : Int)` without
+    sign-bit corruption, and every GEMV strided byte offset
+    `baseOff + (sxtw32 inv + stride * vn + coff) * 4` stays strictly inside `[baseOff, slabBytes - width * 4]`. -/
 theorem gemv_sxtw_index_widening_and_stride_bounds
     (inv vn n stride coff baseOff width slabBytes : Nat)
     (hinv : inv < 2147483648) (hvn : vn < n)
     (hbound : baseOff + (inv + stride * n + coff + width) * 4 ≤ slabBytes) :
+    zext32 inv = (inv : Int) ∧
     sxtw32 inv = (inv : Int) ∧
+    zext32 inv = sxtw32 inv ∧
     (baseOff : Int) ≤ (baseOff : Int) + (sxtw32 inv + (stride * vn : Nat) + (coff : Int)) * 4 ∧
     (baseOff : Int) + (sxtw32 inv + (stride * vn : Nat) + (coff : Int)) * 4 + (width * 4 : Nat) ≤ (slabBytes : Int) := by
   have hmod : inv % 4294967296 = inv := Nat.mod_eq_of_lt (by omega)
+  have hzx : zext32 inv = (inv : Int) := by
+    unfold zext32
+    rw [hmod]
   have hsx : sxtw32 inv = (inv : Int) := by
     unfold sxtw32
     rw [hmod]
     have hlt : inv < 2147483648 := hinv
     simp only [hlt, ↓reduceIte]
   have hmul : stride * vn ≤ stride * n := Nat.mul_le_mul_left stride (Nat.le_of_lt hvn)
-  rw [hsx]
-  omega
+  rw [hzx, hsx]
+  refine ⟨rfl, rfl, rfl, by omega, by omega⟩
 
 -- ============================================================================
 -- Part 6: M3 Win64 COFF Auditor Security Invariants (Theorems 25-28)
 -- ============================================================================
 
-/-- Non-`_process` base-register provenance update for `lea dst, [rbx + d]` and `add dst, src`
-    (models `audit-nonproc-slab-writes` in `lib/audio_rt/x64_audit_coff.aln`). -/
-def stepNonProcProv (prov : Nat → Bool) (dst : Nat) (isValidLeaOrAdd : Bool) (writesGpr : Bool) : Nat → Bool :=
-  fun r => if r = dst then (if isValidLeaOrAdd then true else if writesGpr then false else prov r) else prov r
+/-- Abstract instruction class for hardened non-`_process` slab-pointer offset tracking
+    (models `nonproc-sp-step` in `lib/audio_rt/x64_audit_coff.aln`). -/
+inductive NonProcInsn where
+  | leaRbx (dst disp : Nat)
+  | addImm (dst imm : Nat)
+  | addReg (dst src : Nat)
+  | writeGpr (dst : Nat)
+  | other
 
-/-- Non-`_process` store admissibility predicate (`auditNonProcSlabSafe`): allows `rsp` stack
-    spills, in-bounds post-header `[rbx + d]` stores (`264 <= d` and `d + w <= slabSz`), or stores
-    through a register with proven slab-pointer provenance `prov mb = true`. -/
-def auditNonProcSlabSafe (mb : Nat) (isRsp isRbx : Bool) (prov : Nat → Bool) (d w slabSz : Nat) : Bool :=
+/-- Hardened non-`_process` slab-pointer provenance transfer function tracking exact proven offset
+    `Option Nat` (`some off` with `264 <= off < slabSz`): allows bounded `lea [rbx + d]` and
+    bounded `add dst, imm`, and ALWAYS clears provenance on unbounded `add dst, reg` or GPR writes. -/
+def stepNonProcProv (prov : Nat → Option Nat) (slabSz : Nat) : NonProcInsn → (Nat → Option Nat)
+  | NonProcInsn.leaRbx dst d =>
+    fun r => if r = dst then (if 264 ≤ d ∧ d < slabSz then some d else none) else prov r
+  | NonProcInsn.addImm dst imm =>
+    fun r =>
+      if r = dst then
+        match prov dst with
+        | some off => if 264 ≤ off + imm ∧ off + imm < slabSz then some (off + imm) else none
+        | none => none
+      else prov r
+  | NonProcInsn.addReg dst _ => fun r => if r = dst then none else prov r
+  | NonProcInsn.writeGpr dst => fun r => if r = dst then none else prov r
+  | NonProcInsn.other => prov
+
+/-- CFG join-point meet for non-`_process` slab-pointer offset maps (`nonproc-sp-meet`):
+    keeps `some off` only when both predecessors agree identically, resetting otherwise. -/
+def joinNonProcProv (p1 p2 : Nat → Option Nat) : Nat → Option Nat :=
+  fun r => if p1 r == p2 r then p1 r else none
+
+/-- Hardened non-`_process` store admissibility predicate (`audit-nonproc-slab-writes`):
+    allows `rsp` stack spills, non-indexed post-header in-bounds `[rbx + d]` stores
+    (`!hasIdx ∧ 264 <= d ∧ d + w <= slabSz`), or stores through a register with proven slab-pointer
+    offset `prov mb = some off` satisfying `264 <= off + d ∧ off + d + w <= slabSz`. -/
+def auditNonProcSlabSafe (mb : Nat) (isRsp isRbx hasIdx : Bool) (prov : Nat → Option Nat) (d w slabSz : Nat) : Bool :=
   isRsp ||
-  (isRbx && decide (264 ≤ d ∧ d + w ≤ slabSz)) ||
-  prov mb
+  (isRbx && !hasIdx && decide (264 ≤ d ∧ d + w ≤ slabSz)) ||
+  match prov mb with
+  | some off => decide (264 ≤ off + d ∧ off + d + w ≤ slabSz)
+  | none => false
 
-/-- Theorem 25: Non-`_process` slab-pointer provenance monotonicity and store soundness:
-    (a) a valid `lea [rbx + d]` or `add dst, slab_ptr` grants `dst` provenance and preserves every
-        other register's provenance monotonically;
-    (b) any non-`rsp`, non-`rbx` store through a register lacking slab provenance (including any
-        unproven or host-pointer register `prov mb = false`) is rejected (`auditNonProcSlabSafe = false`);
-    (c) every accepted non-`rsp` store is either a post-header in-bounds `[rbx + d]` store or uses
-        a proven slab-pointer register. -/
+/-- Theorem 25: Hardened non-`_process` slab-pointer provenance and store safety:
+    (a) a valid `lea dst, [rbx + d]` (`264 <= d < slabSz`) records `some d` and preserves other regs;
+    (b) an unbounded `add dst, reg` ALWAYS clears `dst` provenance (`none`);
+    (c) CFG join `joinNonProcProv` resets provenance whenever one predecessor has `none`;
+    (d) an indexed SIB store through `rbx` (`hasIdx = true`, `prov mb = none`) is rejected;
+    (e) every accepted non-`rsp` store is either a non-indexed post-header in-bounds `[rbx + d]`
+        store or uses a proven slab pointer `some off` with `264 <= off + d` and `off + d + w <= slabSz`. -/
 theorem coff_nonproc_slab_provenance_and_store_safety
-    (prov : Nat → Bool) (dst r mb d w slabSz : Nat) (isRbx : Bool) :
-    (stepNonProcProv prov dst true true dst = true) ∧
-    (r ≠ dst → stepNonProcProv prov dst true true r = prov r) ∧
-    (prov mb = false → auditNonProcSlabSafe mb false false prov d w slabSz = false) ∧
-    (auditNonProcSlabSafe mb false isRbx prov d w slabSz = true →
-      (isRbx = true ∧ 264 ≤ d ∧ d + w ≤ slabSz) ∨ prov mb = true) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · unfold stepNonProcProv; simp
+    (prov p2 : Nat → Option Nat) (dst src r mb d w slabSz : Nat) (isRbx hasIdx : Bool) :
+    (264 ≤ d → d < slabSz → stepNonProcProv prov slabSz (NonProcInsn.leaRbx dst d) dst = some d) ∧
+    (r ≠ dst → stepNonProcProv prov slabSz (NonProcInsn.leaRbx dst d) r = prov r) ∧
+    (stepNonProcProv prov slabSz (NonProcInsn.addReg dst src) dst = none) ∧
+    (p2 r = none → joinNonProcProv prov p2 r = none) ∧
+    (prov mb = none → auditNonProcSlabSafe mb false true true prov d w slabSz = false) ∧
+    (auditNonProcSlabSafe mb false isRbx hasIdx prov d w slabSz = true →
+      (isRbx = true ∧ hasIdx = false ∧ 264 ≤ d ∧ d + w ≤ slabSz) ∨
+      ∃ off, prov mb = some off ∧ 264 ≤ off + d ∧ off + d + w ≤ slabSz) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h1 h2; unfold stepNonProcProv; simp [h1, h2]
   · intro hne; unfold stepNonProcProv; simp [hne]
-  · intro hnp; unfold auditNonProcSlabSafe; simp [hnp]
+  · unfold stepNonProcProv; simp
+  · intro hnone
+    unfold joinNonProcProv
+    rw [hnone]
+    cases prov r <;> rfl
+  · intro hnone
+    unfold auditNonProcSlabSafe
+    rw [hnone]
+    rfl
   · intro hok
     unfold auditNonProcSlabSafe at hok
-    cases hrbx : isRbx with
-    | false =>
-      simp [hrbx] at hok
-      exact Or.inr hok
-    | true =>
-      cases hpr : prov mb with
-      | true => exact Or.inr rfl
+    cases hpm : prov mb with
+    | none =>
+      rw [hpm] at hok
+      cases isRbx with
+      | false => simp at hok
+      | true =>
+        cases hasIdx with
+        | true => simp at hok
+        | false =>
+          simp at hok
+          exact Or.inl ⟨rfl, rfl, hok.1, hok.2⟩
+    | some off =>
+      rw [hpm] at hok
+      cases hrbx : isRbx with
       | false =>
-        simp [hrbx, hpr] at hok
-        exact Or.inl ⟨rfl, hok.1, hok.2⟩
+        simp [hrbx] at hok
+        exact Or.inr ⟨off, rfl, hok.1, hok.2⟩
+      | true =>
+        cases hidx : hasIdx with
+        | true =>
+          simp [hrbx, hidx] at hok
+          exact Or.inr ⟨off, rfl, hok.1, hok.2⟩
+        | false =>
+          simp [hrbx, hidx] at hok
+          cases hok with
+          | inl h => exact Or.inl ⟨rfl, rfl, h.1, h.2⟩
+          | inr h => exact Or.inr ⟨off, rfl, h.1, h.2⟩
 
-/-- Abstract instruction class for backward EFLAGS provenance scanning (`check-vucomi-eflags`). -/
+/-- Abstract instruction class for backward EFLAGS provenance scanning (`check-vucomi-eflags` in
+    `lib/audio_rt/x64_audit_coff.aln`), including CFG branch targets that could bypass `vucomis*`. -/
 inductive EflagsOp where
   | vucomi
   | clobber
+  | branchTarget
   | preserve
 
 /-- Backward scan from a FP parity `jcc` (`jp`/`jnp`), matching `check-vucomi-eflags` in
-    `lib/audio_rt/x64_audit_coff.aln`: succeeds iff `vucomi` is reached with zero intervening clobbers. -/
+    `lib/audio_rt/x64_audit_coff.aln`: succeeds iff `vucomi` is reached with zero intervening
+    EFLAGS clobbers and zero intervening branch targets. -/
 def checkVucomiEflags : List EflagsOp → Bool
   | [] => false
   | EflagsOp.vucomi :: _ => true
   | EflagsOp.clobber :: _ => false
+  | EflagsOp.branchTarget :: _ => false
   | EflagsOp.preserve :: rest => checkVucomiEflags rest
 
-/-- Predicate asserting every instruction in `ops` preserves EFLAGS. -/
+/-- Predicate asserting every instruction in `ops` preserves EFLAGS and is not a branch target. -/
 def allPreserveEflags : List EflagsOp → Prop
   | [] => True
   | EflagsOp.preserve :: rest => allPreserveEflags rest
@@ -690,18 +769,21 @@ def allPreserveEflags : List EflagsOp → Prop
 
 /-- Theorem 26: `vucomis*` EFLAGS provenance soundness:
     (a) a `preserve`-only prefix followed by `vucomi` passes `checkVucomiEflags`;
-    (b) any `clobber` placed after `vucomi` (i.e. encountered before `vucomi` during the backward
-        scan from `jcc`) causes `checkVucomiEflags` to reject (`= false`). -/
+    (b) any `clobber` placed between `vucomi` and `jcc` causes `checkVucomiEflags` to reject;
+    (c) any CFG `branchTarget` placed between `vucomi` and `jcc` (allowing stale EFLAGS bypass)
+        causes `checkVucomiEflags` to reject (`= false`). -/
 theorem coff_vucomis_eflags_provenance_sound
     (pre post : List EflagsOp) (hpre : allPreserveEflags pre) :
     checkVucomiEflags (pre ++ EflagsOp.vucomi :: post) = true ∧
-    checkVucomiEflags (pre ++ EflagsOp.clobber :: post) = false := by
+    checkVucomiEflags (pre ++ EflagsOp.clobber :: post) = false ∧
+    checkVucomiEflags (pre ++ EflagsOp.branchTarget :: post) = false := by
   induction pre with
-  | nil => exact ⟨rfl, rfl⟩
+  | nil => exact ⟨rfl, rfl, rfl⟩
   | cons hd tl ih =>
     cases hd with
     | vucomi => exact False.elim hpre
     | clobber => exact False.elim hpre
+    | branchTarget => exact False.elim hpre
     | preserve =>
       unfold allPreserveEflags at hpre
       exact ih hpre
@@ -766,55 +848,90 @@ theorem coff_pdata_addr32nb_and_prolog_non_reentry
 -- Part 7: M3 AudioWorklet SAB Mirroring & CLAP Batch Atomicity (Theorems 29-31)
 -- ============================================================================
 
-/-- Shared-mode AudioWorklet swap mirroring state tracking `_mirrorCursorA` and total Slot B events pushed. -/
+/-- Shared-mode AudioWorklet swap mirroring state tracking `_mirrorCursorA` and total Slot B events pushed
+    (models `_mirrorSharedEventsToSlotB` in `ext/audio_rt/web/adsp_processor.mjs`). -/
 structure MirrorState where
   cursorA : Nat
   pushedB : Nat
 
-/-- Single mirroring step: advances `_mirrorCursorA` and pushes `unitLen` events into Slot B iff
-    Slot B ring free capacity `capFreeB >= unitLen`; otherwise leaves state unchanged for retry. -/
-def mirrorStep (st : MirrorState) (unitLen capFreeB : Nat) : MirrorState :=
-  if unitLen ≤ capFreeB then
-    { cursorA := st.cursorA + unitLen, pushedB := st.pushedB + unitLen }
-  else st
+/-- Mirroring step actions matching `_mirrorSharedEventsToSlotB`:
+    - `skipInvalid`: invalid framing (`sz <= 0`), advances `si++` (`cursorA + 1`, `pushedB` unchanged);
+    - `dropUnmapped`: valid unit with `outCnt = 0` (e.g. unmapped param), advances `cursorA + unitLen`;
+    - `pushMapped`: valid unit with `0 < outCnt <= unitLen`, advances `cursorA + unitLen` and
+      `pushedB + outCnt` iff Slot B has free capacity `outCnt <= capFreeB`, else stalls for retry;
+    - `lagReset`: ring-overflow lag recovery (`(prodA - cursor) > ringCap`), resets `cursorA := consA`. -/
+inductive MirrorAction where
+  | skipInvalid
+  | dropUnmapped (unitLen : Nat)
+  | pushMapped (unitLen outCnt capFreeB : Nat)
+  | lagReset (consA : Nat)
 
-/-- Theorem 29: Shared-mode SAB mirroring monotonicity and zero-drop/zero-dup conservation:
-    (a) `_mirrorCursorA` never decreases;
-    (b) for `unitLen > 0`, `_mirrorCursorA` advances iff `unitLen <= capFreeB`;
-    (c) conservation invariant `cursorA = base + pushedB` is preserved across every step;
-    (d) stalling on a full Slot B ring (`capFreeB1 < unitLen`) and retrying once capacity opens
-        (`unitLen <= capFreeB2`) advances both `cursorA` and `pushedB` by exactly `unitLen`. -/
+/-- Single mirroring transition for `_mirrorSharedEventsToSlotB`. -/
+def mirrorStep (st : MirrorState) : MirrorAction → MirrorState
+  | MirrorAction.skipInvalid => { st with cursorA := st.cursorA + 1 }
+  | MirrorAction.dropUnmapped unitLen => { st with cursorA := st.cursorA + unitLen }
+  | MirrorAction.pushMapped unitLen outCnt capFreeB =>
+    if outCnt ≤ capFreeB then
+      { cursorA := st.cursorA + unitLen, pushedB := st.pushedB + outCnt }
+    else st
+  | MirrorAction.lagReset consA => { st with cursorA := consA }
+
+/-- Theorem 29: Shared-mode SAB mirroring invariants for `_mirrorSharedEventsToSlotB`
+    (`ext/audio_rt/web/adsp_processor.mjs`):
+    (a) between lag resets, `skipInvalid`, `dropUnmapped`, and `pushMapped` are monotonic in
+        `cursorA` and preserve the honest bound `pushedB <= cursorA - base` whenever `outCnt <= unitLen`;
+    (b) for `pushMapped` (`0 < unitLen`, `0 < outCnt <= unitLen`), `cursorA` advances iff `outCnt <= capFreeB`;
+    (c) zero duplication across full-ring retries: stalling when `capFreeB1 < outCnt` leaves state
+        unchanged and retrying once `outCnt <= capFreeB2` advances `cursorA` by `unitLen` and
+        `pushedB` by `outCnt`;
+    (d) `lagReset consA` sets `cursorA = consA` without mutating `pushedB`. -/
 theorem worklet_mirror_cursor_monotonic_no_drop_no_dup
-    (st : MirrorState) (base unitLen capFreeB capFreeB1 capFreeB2 : Nat)
-    (hpos : 0 < unitLen) (hinv : st.cursorA = base + st.pushedB)
-    (hfull : capFreeB1 < unitLen) (hopen : unitLen ≤ capFreeB2) :
-    st.cursorA ≤ (mirrorStep st unitLen capFreeB).cursorA ∧
-    ((mirrorStep st unitLen capFreeB).cursorA = st.cursorA + unitLen ↔ unitLen ≤ capFreeB) ∧
-    (mirrorStep st unitLen capFreeB).cursorA = base + (mirrorStep st unitLen capFreeB).pushedB ∧
-    (mirrorStep (mirrorStep st unitLen capFreeB1) unitLen capFreeB2).cursorA = st.cursorA + unitLen ∧
-    (mirrorStep (mirrorStep st unitLen capFreeB1) unitLen capFreeB2).pushedB = st.pushedB + unitLen := by
-  have h1 : st.cursorA ≤ (mirrorStep st unitLen capFreeB).cursorA := by
-    unfold mirrorStep
+    (st : MirrorState) (base unitLen outCnt capFreeB capFreeB1 capFreeB2 consA : Nat)
+    (hpos : 0 < unitLen) (hout : outCnt ≤ unitLen)
+    (hbase : base ≤ st.cursorA) (hinv : st.pushedB ≤ st.cursorA - base)
+    (hfull : capFreeB1 < outCnt) (hopen : outCnt ≤ capFreeB2) :
+    (st.cursorA ≤ (mirrorStep st MirrorAction.skipInvalid).cursorA ∧
+     (mirrorStep st MirrorAction.skipInvalid).pushedB ≤ (mirrorStep st MirrorAction.skipInvalid).cursorA - base) ∧
+    (st.cursorA ≤ (mirrorStep st (MirrorAction.dropUnmapped unitLen)).cursorA ∧
+     (mirrorStep st (MirrorAction.dropUnmapped unitLen)).pushedB ≤ (mirrorStep st (MirrorAction.dropUnmapped unitLen)).cursorA - base) ∧
+    (st.cursorA ≤ (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA ∧
+     (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).pushedB ≤
+       (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA - base) ∧
+    ((mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA = st.cursorA + unitLen ↔ outCnt ≤ capFreeB) ∧
+    ((mirrorStep (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB1))
+                 (MirrorAction.pushMapped unitLen outCnt capFreeB2)).cursorA = st.cursorA + unitLen ∧
+     (mirrorStep (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB1))
+                 (MirrorAction.pushMapped unitLen outCnt capFreeB2)).pushedB = st.pushedB + outCnt) ∧
+    ((mirrorStep st (MirrorAction.lagReset consA)).cursorA = consA ∧
+     (mirrorStep st (MirrorAction.lagReset consA)).pushedB = st.pushedB) := by
+  have hskip : st.cursorA ≤ (mirrorStep st MirrorAction.skipInvalid).cursorA ∧
+      (mirrorStep st MirrorAction.skipInvalid).pushedB ≤ (mirrorStep st MirrorAction.skipInvalid).cursorA - base := by
+    unfold mirrorStep; dsimp; omega
+  have hdrop : st.cursorA ≤ (mirrorStep st (MirrorAction.dropUnmapped unitLen)).cursorA ∧
+      (mirrorStep st (MirrorAction.dropUnmapped unitLen)).pushedB ≤ (mirrorStep st (MirrorAction.dropUnmapped unitLen)).cursorA - base := by
+    unfold mirrorStep; dsimp; omega
+  have hpush : st.cursorA ≤ (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA ∧
+      (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).pushedB ≤
+        (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA - base := by
+    simp only [mirrorStep]
     split
     · dsimp; omega
-    · omega
-  have h2 : (mirrorStep st unitLen capFreeB).cursorA = st.cursorA + unitLen ↔ unitLen ≤ capFreeB := by
-    unfold mirrorStep
+    · exact ⟨Nat.le_refl _, hinv⟩
+  have hiff : (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB)).cursorA = st.cursorA + unitLen ↔ outCnt ≤ capFreeB := by
+    simp only [mirrorStep]
     split
     · dsimp; constructor <;> intro _ <;> omega
     · constructor <;> intro _ <;> omega
-  have h3 : (mirrorStep st unitLen capFreeB).cursorA = base + (mirrorStep st unitLen capFreeB).pushedB := by
-    unfold mirrorStep
-    split
-    · dsimp; omega
-    · omega
-  have hnot1 : ¬ (unitLen ≤ capFreeB1) := by omega
-  have h4 : mirrorStep (mirrorStep st unitLen capFreeB1) unitLen capFreeB2 =
-      { cursorA := st.cursorA + unitLen, pushedB := st.pushedB + unitLen } := by
+  have hnot1 : ¬ (outCnt ≤ capFreeB1) := by omega
+  have hretry : mirrorStep (mirrorStep st (MirrorAction.pushMapped unitLen outCnt capFreeB1))
+      (MirrorAction.pushMapped unitLen outCnt capFreeB2) =
+      { cursorA := st.cursorA + unitLen, pushedB := st.pushedB + outCnt } := by
     unfold mirrorStep
     simp [hnot1, hopen]
-  rw [h4]
-  exact ⟨h1, h2, h3, rfl, rfl⟩
+  have hlag : (mirrorStep st (MirrorAction.lagReset consA)).cursorA = consA ∧
+      (mirrorStep st (MirrorAction.lagReset consA)).pushedB = st.pushedB := ⟨rfl, rfl⟩
+  rw [hretry]
+  exact ⟨hskip, hdrop, hpush, hiff, ⟨rfl, rfl⟩, hlag⟩
 
 /-- Bounded event unit classifier matching `classifyEventUnit(manifest, events, pos, relative, endPos)`:
     returns `-1` on empty/OOB/invalid framing, `1` for a single event, or `reqLen` for a valid
@@ -853,49 +970,118 @@ theorem worklet_classify_event_unit_bounded_framing
         refine ⟨by omega, by omega, fun hj => by omega⟩
       · simp [hlt, hreq] at hnn
 
-/-- Producer/consumer ring cursor state for atomic `ring_push_n` batch publication. -/
+/-- 32-bit unsigned modular addition `(a + b) mod 2^32`. -/
+def u32Add (a b : Nat) : Nat :=
+  (a + b) % 4294967296
+
+/-- 32-bit unsigned modular subtraction `(a - b) mod 2^32`. -/
+def u32Sub (a b : Nat) : Nat :=
+  (a % 4294967296 + 4294967296 - b % 4294967296) % 4294967296
+
+/-- Producer/consumer 32-bit wrapping ring cursor state for atomic `ring_push_n` event batch
+    publication (models `ext/audio_rt/clap/adsp_clap_adapter.c` calling `vt->ring_push_n`). -/
 structure RingProd where
   prod : Nat
   cons : Nat
   cap : Nat
 
-/-- Atomic multi-word ring push (`ring_push_n`): publishes all `cnt` words iff free capacity
-    `cap - (prod - cons) >= cnt`, otherwise publishes `0` words and returns `false`. -/
+/-- Modular 32-bit ring occupancy `(prod - cons) mod 2^32`. -/
+def ringOcc (r : RingProd) : Nat :=
+  u32Sub r.prod r.cons
+
+/-- Atomic multi-event ring push (`ring_push_n`): publishes all `cnt` events via wrapping 32-bit
+    cursor `prod' = (prod + cnt) mod 2^32` iff occupancy `<= cap` and free capacity `cap - occ >= cnt`,
+    otherwise publishes `0` events and returns `false`. -/
 def ringPushN (r : RingProd) (cnt : Nat) : RingProd × Bool :=
-  if cnt ≤ r.cap - (r.prod - r.cons) then ({ r with prod := r.prod + cnt }, true)
+  let occ := ringOcc r
+  if occ ≤ r.cap ∧ cnt ≤ r.cap - occ then
+    ({ r with prod := u32Add r.prod cnt }, true)
   else (r, false)
 
-/-- Theorem 31: CLAP multi-param note batch atomicity via single `ring_push_n`:
-    (a) for a 4-word note+param batch (`cnt = 4`), `ringPushN r 4` publishes either all `4` words
-        (`prod' = prod + 4`, `ok = true`) or `0` words (`prod' = prod`, `ok = false`), never a torn
-        partial batch (`1`, `2`, or `3` words);
-    (b) for any `cnt`, `ringPushN r cnt` preserves the ring occupancy invariant `prod' - cons' <= cap`
-        whenever `prod - cons <= cap`. -/
+/-- Theorem 31: CLAP multi-event note batch atomicity via single `ring_push_n`
+    (`ext/audio_rt/clap/adsp_clap_adapter.c`):
+    (a) for a 4-event batch (`cnt = 4`), `ringPushN r 4` publishes either all `4` events
+        (`u32Sub prod' r.prod = 4`, `ok = true`) or `0` events (`u32Sub prod' r.prod = 0`, `ok = false`),
+        never a torn partial batch (`1`, `2`, or `3` events);
+    (b) for any `cnt` with `r.cap < 2^32` and `ringOcc r <= r.cap`, `ringPushN r cnt` preserves the
+        wrapping 32-bit modular occupancy invariant `ringOcc r' <= r.cap`. -/
 theorem clap_note_batch_ring_push_n_atomic
-    (r : RingProd) (cnt : Nat) (hocc : r.prod - r.cons ≤ r.cap) :
-    (((ringPushN r 4).1.prod = r.prod + 4 ∧ (ringPushN r 4).2 = true) ∨
-     ((ringPushN r 4).1.prod = r.prod ∧ (ringPushN r 4).2 = false)) ∧
-    ((ringPushN r 4).1.prod - r.prod ≠ 1 ∧
-     (ringPushN r 4).1.prod - r.prod ≠ 2 ∧
-     (ringPushN r 4).1.prod - r.prod ≠ 3) ∧
-    (ringPushN r cnt).1.prod - (ringPushN r cnt).1.cons ≤ (ringPushN r cnt).1.cap := by
-  have h4 : ((ringPushN r 4).1.prod = r.prod + 4 ∧ (ringPushN r 4).2 = true) ∨
-            ((ringPushN r 4).1.prod = r.prod ∧ (ringPushN r 4).2 = false) := by
-    unfold ringPushN
-    split
-    · exact Or.inl ⟨rfl, rfl⟩
-    · exact Or.inr ⟨rfl, rfl⟩
-  have hnt : (ringPushN r 4).1.prod - r.prod ≠ 1 ∧
-             (ringPushN r 4).1.prod - r.prod ≠ 2 ∧
-             (ringPushN r 4).1.prod - r.prod ≠ 3 := by
+    (r : RingProd) (cnt : Nat) (hcap : r.cap < 4294967296) (hocc : ringOcc r ≤ r.cap) :
+    ((u32Sub (ringPushN r 4).1.prod r.prod = 4 ∧ (ringPushN r 4).2 = true) ∨
+     (u32Sub (ringPushN r 4).1.prod r.prod = 0 ∧ (ringPushN r 4).2 = false)) ∧
+    (u32Sub (ringPushN r 4).1.prod r.prod ≠ 1 ∧
+     u32Sub (ringPushN r 4).1.prod r.prod ≠ 2 ∧
+     u32Sub (ringPushN r 4).1.prod r.prod ≠ 3) ∧
+    ringOcc (ringPushN r cnt).1 ≤ (ringPushN r cnt).1.cap := by
+  have hM : 0 < 4294967296 := by omega
+  have h4 : (u32Sub (ringPushN r 4).1.prod r.prod = 4 ∧ (ringPushN r 4).2 = true) ∨
+            (u32Sub (ringPushN r 4).1.prod r.prod = 0 ∧ (ringPushN r 4).2 = false) := by
+    by_cases h : ringOcc r ≤ r.cap ∧ 4 ≤ r.cap - ringOcc r
+    · simp only [ringPushN, h, and_self, ↓reduceIte]
+      refine Or.inl ⟨?_, trivial⟩
+      dsimp only [u32Sub, u32Add]
+      rw [Nat.mod_mod, Nat.add_mod]
+      have ha : r.prod % 4294967296 < 4294967296 := Nat.mod_lt _ hM
+      generalize r.prod % 4294967296 = a at ha ⊢
+      have h4lt : 4 < 4294967296 := by omega
+      rw [Nat.mod_eq_of_lt h4lt]
+      by_cases hlt : a + 4 < 4294967296
+      · rw [Nat.mod_eq_of_lt hlt]
+        have heq : a + 4 + 4294967296 - a = 4294967296 + 4 := by omega
+        rw [heq, Nat.add_mod_left, Nat.mod_eq_of_lt h4lt]
+      · have hge : (a + 4) % 4294967296 = a + 4 - 4294967296 := by
+          have heq1 : a + 4 = (a + 4 - 4294967296) + 4294967296 := by omega
+          rw [heq1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]; omega
+        rw [hge]
+        have heq : a + 4 - 4294967296 + 4294967296 - a = 4 := by omega
+        rw [heq, Nat.mod_eq_of_lt h4lt]
+    · simp only [ringPushN, h, ↓reduceIte]
+      refine Or.inr ⟨?_, trivial⟩
+      dsimp only [u32Sub]
+      generalize r.prod % 4294967296 = a
+      have heq : a + 4294967296 - a = 4294967296 := by omega
+      rw [heq, Nat.mod_self]
+  have hnt : u32Sub (ringPushN r 4).1.prod r.prod ≠ 1 ∧
+             u32Sub (ringPushN r 4).1.prod r.prod ≠ 2 ∧
+             u32Sub (ringPushN r 4).1.prod r.prod ≠ 3 := by
     cases h4 with
     | inl h => rw [h.1]; omega
     | inr h => rw [h.1]; omega
-  have hinv : (ringPushN r cnt).1.prod - (ringPushN r cnt).1.cons ≤ (ringPushN r cnt).1.cap := by
-    unfold ringPushN
-    split
-    · dsimp; omega
-    · exact hocc
+  have hinv : ringOcc (ringPushN r cnt).1 ≤ (ringPushN r cnt).1.cap := by
+    by_cases hcond : ringOcc r ≤ r.cap ∧ cnt ≤ r.cap - ringOcc r
+    · simp only [ringPushN, hcond, and_self, ↓reduceIte]
+      have hcnt : cnt < 4294967296 := Nat.lt_of_le_of_lt (Nat.le_trans hcond.2 (Nat.sub_le _ _)) hcap
+      dsimp only [ringOcc, u32Sub, u32Add] at hcond ⊢
+      rw [Nat.mod_mod, Nat.add_mod, Nat.mod_eq_of_lt hcnt]
+      have ha : r.prod % 4294967296 < 4294967296 := Nat.mod_lt _ hM
+      have hb : r.cons % 4294967296 < 4294967296 := Nat.mod_lt _ hM
+      clear hocc h4 hnt
+      generalize r.prod % 4294967296 = a at ha hcond ⊢
+      generalize r.cons % 4294967296 = b at hb hcond ⊢
+      have hocc_eq : (a + 4294967296 - b) % 4294967296 =
+          if b ≤ a then a - b else a + 4294967296 - b := by
+        split
+        · have heq : a + 4294967296 - b = (a - b) + 4294967296 := by omega
+          rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+        · exact Nat.mod_eq_of_lt (by omega)
+      rw [hocc_eq] at hcond
+      by_cases hwrap : a + cnt < 4294967296
+      · rw [Nat.mod_eq_of_lt hwrap]
+        split at hcond
+        · have heq : a + cnt + 4294967296 - b = (a + cnt - b) + 4294967296 := by omega
+          rw [heq, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]; omega
+        · by_cases hge : b ≤ a + cnt
+          · exfalso; omega
+          · rw [Nat.mod_eq_of_lt (by omega)]; omega
+      · have hmod : (a + cnt) % 4294967296 = a + cnt - 4294967296 := by
+          have heq1 : a + cnt = (a + cnt - 4294967296) + 4294967296 := by omega
+          rw [heq1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]; omega
+        rw [hmod]
+        split at hcond
+        · rw [Nat.mod_eq_of_lt (by omega)]; omega
+        · exfalso; omega
+    · simp only [ringPushN, hcond, ↓reduceIte]
+      exact hocc
   exact ⟨h4, hnt, hinv⟩
 
 end AdspPhase3
