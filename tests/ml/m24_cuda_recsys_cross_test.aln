@@ -159,6 +159,10 @@
                     (eq (eval-rc-guard ptx (gated-bwd-params 4 16 2 32) 1 2) 'ok))
        (assert-true (cat "trap-big-gx-" lbl)
                     (eq (eval-rc-guard ptx (gated-bwd-params 4 16 2 32) 16777216 2) 'trap))
+       (assert-true (cat "ok-acc3-" lbl)
+                    (eq (eval-rc-guard ptx (put (gated-bwd-params 4 16 2 32) "p_accum_dx0" 3) 1 2) 'ok))
+       (assert-true (cat "trap-acc4-" lbl)
+                    (eq (eval-rc-guard ptx (put (gated-bwd-params 4 16 2 32) "p_accum_dx0" 4) 1 2) 'trap))
        (check-gated-bwd-guards dts (cdr gates))))))
 
 ;; Expands single-line .visible .entry header to multi-line .param format for ml.ptx_parse.
@@ -170,21 +174,25 @@
         ln
         (cat (sub ln 0 (fx+ lp 1)) "\n  " (s/replace-all (sub ln (fx+ lp 1) rp) ", " ",\n  ") "\n)")))))
 
-;; Splits a PTX vector register list "{%f0, %f1, %f2, %f3}" and address "[%rd32]" for scalarization.
-(def- ptxi-rw-v4 ((tr str) (is-st bool)) -> (list str)
+;; Scalarizes a 128-bit v4 global/shared load or store for ml.ptx_interp.
+(def- ptxi-rw-v4-kind ((tr str) (space str) (ty str) (is-st bool)) -> (list str)
   (let* ((lb (string-find tr "{" 0)) (rb (string-find tr "}" lb))
          (rs (s/split-str (sub tr (fx+ lb 1) rb) ","))
          (ab (string-find tr "[" 0)) (ae (string-find tr "]" ab))
-         (ad (s/trim (sub tr (fx+ ab 1) ae))))
+         (ad (s/trim (sub tr (fx+ ab 1) ae)))
+         (op (cat (if is-st "st." "ld.") space "." ty))
+         (is-sh (equal space "shared"))
+         (add-op (if is-sh "add.u32 %nzr0, " "add.u64 %nzu3, "))
+         (tmp (if is-sh "%nzr0" "%nzu3")))
     (if is-st
-      (list (cat "  st.global.f32 [" ad "], " (s/trim (nth 0 rs)) ";")
-            (cat "  add.u64 %nzu3, " ad ", 4;") (cat "  st.global.f32 [%nzu3], " (s/trim (nth 1 rs)) ";")
-            (cat "  add.u64 %nzu3, " ad ", 8;") (cat "  st.global.f32 [%nzu3], " (s/trim (nth 2 rs)) ";")
-            (cat "  add.u64 %nzu3, " ad ", 12;") (cat "  st.global.f32 [%nzu3], " (s/trim (nth 3 rs)) ";"))
-      (list (cat "  ld.global.f32 " (s/trim (nth 0 rs)) ", [" ad "];")
-            (cat "  add.u64 %nzu3, " ad ", 4;") (cat "  ld.global.f32 " (s/trim (nth 1 rs)) ", [%nzu3];")
-            (cat "  add.u64 %nzu3, " ad ", 8;") (cat "  ld.global.f32 " (s/trim (nth 2 rs)) ", [%nzu3];")
-            (cat "  add.u64 %nzu3, " ad ", 12;") (cat "  ld.global.f32 " (s/trim (nth 3 rs)) ", [%nzu3];")))))
+      (list (cat "  " op " [" ad "], " (s/trim (nth 0 rs)) ";")
+            (cat "  " add-op ad ", 4;") (cat "  " op " [" tmp "], " (s/trim (nth 1 rs)) ";")
+            (cat "  " add-op ad ", 8;") (cat "  " op " [" tmp "], " (s/trim (nth 2 rs)) ";")
+            (cat "  " add-op ad ", 12;") (cat "  " op " [" tmp "], " (s/trim (nth 3 rs)) ";"))
+      (list (cat "  " op " " (s/trim (nth 0 rs)) ", [" ad "];")
+            (cat "  " add-op ad ", 4;") (cat "  " op " " (s/trim (nth 1 rs)) ", [" tmp "];")
+            (cat "  " add-op ad ", 8;") (cat "  " op " " (s/trim (nth 2 rs)) ", [" tmp "];")
+            (cat "  " add-op ad ", 12;") (cat "  " op " " (s/trim (nth 3 rs)) ", [" tmp "];")))))
 
 ;; Rewrites one PTX line into exact ml.ptx_interp subset instructions (with optional +4B shift on %rd1).
 (def- ptxi-rw-ins ((ln str) (shift-rd1 bool)) -> (list str)
@@ -205,8 +213,32 @@
               (dst (s/trim (car ps))) (a (s/trim (cadr ps))) (b (s/trim (nth 2 ps))) (c (s/trim (nth 3 ps))))
          (list (cat "  mul.lo.u32 %nzr0, " a ", " b ";") (cat "  add.u32 " dst ", %nzr0, " c ";"))))
       ((or (s/starts-with tr "ld.global.nc.v4.f32 ") (s/starts-with tr "ld.global.v4.f32 "))
-       (ptxi-rw-v4 tr nil))
-      ((s/starts-with tr "st.global.v4.f32 ") (ptxi-rw-v4 tr t))
+       (ptxi-rw-v4-kind tr "global" "f32" nil))
+      ((s/starts-with tr "st.global.v4.f32 ") (ptxi-rw-v4-kind tr "global" "f32" t))
+      ((s/starts-with tr "st.shared.v4.f32 ") (ptxi-rw-v4-kind tr "shared" "f32" t))
+      ((or (s/starts-with tr "ld.global.nc.v4.b32 ") (s/starts-with tr "ld.global.v4.b32 "))
+       (ptxi-rw-v4-kind tr "global" "u32" nil))
+      ((s/starts-with tr "st.global.v4.b32 ") (ptxi-rw-v4-kind tr "global" "u32" t))
+      ((s/starts-with tr "mov.b32 {%h0, %h1}, ")
+       (let ((src (s/trim (sub tr 20 (fx- (len tr) 1)))))
+         (list (cat "  shl.b32 %nzr0, " src ", 16;")
+               (cat "  shr.u32 %nzr1, " src ", 16;")
+               "  shl.b32 %nzr1, %nzr1, 16;")))
+      ((and (s/starts-with tr "mov.b32 ") (s/ends-with tr ", {%h15, %h0};"))
+       (let ((dst (s/trim (sub tr 8 (string-find tr "," 8)))))
+         (list (cat "  mov.b32 " dst ", %nzr0;"))))
+      ((and (s/starts-with tr "mov.b32 ") (s/ends-with tr ", {%h15, %h1};"))
+       (let ((dst (s/trim (sub tr 8 (string-find tr "," 8)))))
+         (list (cat "  mov.b32 " dst ", %nzr1;"))))
+      ((s/starts-with tr "cvt.rn.bf16x2.f32 ")
+       (let* ((ps (s/split-str (sub tr 18 (fx- (len tr) 1)) ","))
+              (dst (s/trim (car ps))) (hi (s/trim (cadr ps))) (lo (s/trim (nth 2 ps))))
+         (list (cat "  cvt.rn.bf16.f32 %h0, " lo ";")
+               (cat "  cvt.rn.bf16.f32 %h1, " hi ";")
+               "  cvt.u32.u16 %nzr0, %h0;"
+               "  cvt.u32.u16 %nzr1, %h1;"
+               "  shl.b32 %nzr1, %nzr1, 16;"
+               (cat "  or.b32 " dst ", %nzr0, %nzr1;"))))
       ((s/starts-with tr "ld.global.nc.f32 ") (list (s/replace-all ln "ld.global.nc.f32" "ld.global.f32")))
       ((s/starts-with tr "rcp.rn.f32 ")
        (let* ((ps (s/split-str (sub tr 11 (fx- (len tr) 1)) ","))
@@ -356,6 +388,85 @@
     (check-simbuf-const "ptxi-sq-vec-once" (get (nth 1 r-ev) "out0") 4.0 1.0e-6 0 2064)
     (check-simbuf-const "ptxi-sq-sc-once" (get (nth 1 r-es) "out0") 4.0 1.0e-6 0 521)
     t))
+
+;; FP64 column-sum reference for a [sp, dd] matrix.
+(def- colsum-ref-loop ((v f64-vec) (sp i64) (dd i64) (c i64) (r i64) (acc f64)) -> f64
+  (if (fx>= r sp) acc (colsum-ref-loop v sp dd c (fx+ r 1) (f64+ acc (f64-vec-ref v (fx+ (fx* r dd) c))))))
+
+(def- colsum-ref ((v f64-vec) (sp i64) (dd i64) (c i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= c dd) out (colsum-ref v sp dd (fx+ c 1) (f64-vec-set out c (colsum-ref-loop v sp dd c 0 0.0)))))
+
+;; Runs rc_colsum_s2_f32 in ml.ptx_interp on fast SMEM or +4B-misaligned scalar path.
+(def- ptxi-check-colsum-case! ((sp i64) (dd i64) (gx i64) (mis bool) (lbl str)) -> bool
+  (let* ((v (mk-det-f64 (fx* sp dd) 77 1.0))
+         (ref (colsum-ref v sp dd 0 (f64-vec-make dd 0.0)))
+         (args (list (mk-f32-slice v 1 mis)
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 999.0) 2))
+                     (sim/sim-arg-scalar 'u32 sp) (sim/sim-arg-scalar 'u32 dd)))
+         (r (unwrap lbl (pi/ptx-launch (ptxi-norm (rc/rc-colsum-s2-ptx 'f32) mis)
+                                       (list gx 1 1) '(256 1 1) args 80000000))))
+    (check-simbuf-vs-f64 lbl (get (nth 1 r) "out") ref 1.0e-4 0 dd)))
+
+;; Runs rc_cross_bwd_none_f32 in ml.ptx_interp for a given 2-bit accum_dx0 mode (aligned vec or +4B scalar).
+(def- ptxi-check-bwd-acc-f32! ((acc i64) (want f64) (mis bool) (lbl str)) -> bool
+  (let* ((dd (if mis 32 64))
+         (dy-v (f64-vec-make dd 1.0))
+         (args (list (mk-f32-slice dy-v 1 mis)
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 2.0) 2))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 3.0) 3))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 0.5) 4))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 999.0) 5))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 1.0) 6))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 999.0) 7))
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 dd)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 acc)))
+         (r (unwrap lbl (pi/ptx-launch (ptxi-norm (rc/rc-cross-bwd-ptx 'f32 'none) mis)
+                                       '(1 1 1) '(256 1 1) args 12000000))))
+    (check-simbuf-const lbl (get (nth 1 r) "dx0") want 1.0e-6 0 dd)))
+
+;; Verifies every i32 word in a packed-bf16 SimBuf[0..n) matches expected packed bits.
+(def- check-simbuf-i32-const ((lbl str) (sb any) (want i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((got (sim/buf-i32-ref sb i)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " want=" (str want)) (fx= got want))
+      (check-simbuf-i32-const lbl sb want (fx+ i 1) n))))
+
+;; Runs rc_cross_bwd_none_bf16 vector path in ml.ptx_interp for accum_dx0 in {2, 3}.
+(def- ptxi-check-bwd-acc-bf16! ((acc i64) (want-packed i64) (lbl str)) -> bool
+  (let* ((dd 32)
+         ;; Packed bf16x2 pairs: 1.0=0x3F803F80, 2.0=0x40004000, 3.0=0x40404040, 0.5=0x3F003F00
+         (args (list (sim/sim-arg-slice 'u32 (sim/sim-buf-with-id (sim/buf-i32-make dd 1065369472) 1))
+                     (sim/sim-arg-slice 'u32 (sim/sim-buf-with-id (sim/buf-i32-make dd 1073758208) 2))
+                     (sim/sim-arg-slice 'u32 (sim/sim-buf-with-id (sim/buf-i32-make dd 1077952576) 3))
+                     (sim/sim-arg-slice 'u32 (sim/sim-buf-with-id (sim/buf-i32-make dd 1056980736) 4))
+                     (sim/sim-arg-slice 'u32 (sim/sim-buf-with-id (sim/buf-i32-make dd 0) 5))
+                     (sim/sim-arg-slice 'u32 (sim/sim-buf-with-id (sim/buf-i32-make dd 1065369472) 6))
+                     (sim/sim-arg-slice 'f32 (sim/sim-buf-with-id (sim/buf-f32-make dd 999.0) 7))
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 dd)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 acc)))
+         (r (unwrap lbl (pi/ptx-launch (ptxi-norm (rc/rc-cross-bwd-ptx 'bf16 'none) nil)
+                                       '(1 1 1) '(256 1 1) args 12000000))))
+    (check-simbuf-i32-const lbl (get (nth 1 r) "dx0") want-packed 0 (fx/ dd 2))))
+
+;; Runs CPU ml.ptx_interp regression coverage for SMEM colsum_s2 fast path and 2-bit accum_dx0 modes.
+(def- ptxi-check-colsum-fast-and-acc! () -> bool
+  (ptxi-check-colsum-case! 40 64 1 nil "ptxi-cs-vec-sp40-g1")
+  (ptxi-check-colsum-case! 40 64 2 nil "ptxi-cs-vec-sp40-g2")
+  (ptxi-check-colsum-case! 70 96 2 nil "ptxi-cs-vec-sp70-g2")
+  (ptxi-check-colsum-case! 5 64 2 nil "ptxi-cs-vec-sp5-g2")
+  (ptxi-check-colsum-case! 40 64 2 t "ptxi-cs-mis-scalar-g2")
+  (ptxi-check-bwd-acc-f32! 0 3.5 nil "ptxi-bwd-vec-acc0")
+  (ptxi-check-bwd-acc-f32! 1 4.5 nil "ptxi-bwd-vec-acc1")
+  (ptxi-check-bwd-acc-f32! 2 4.5 nil "ptxi-bwd-vec-acc2")
+  (ptxi-check-bwd-acc-f32! 3 5.5 nil "ptxi-bwd-vec-acc3")
+  (ptxi-check-bwd-acc-f32! 0 3.5 t "ptxi-bwd-sc-acc0")
+  (ptxi-check-bwd-acc-f32! 1 4.5 t "ptxi-bwd-sc-acc1")
+  (ptxi-check-bwd-acc-f32! 2 4.5 t "ptxi-bwd-sc-acc2")
+  (ptxi-check-bwd-acc-f32! 3 5.5 t "ptxi-bwd-sc-acc3")
+  ;; bf16x2: 4.5 = 0x40904090 (1083195536), 5.5 = 0x40B040B0 (1085292720)
+  (ptxi-check-bwd-acc-bf16! 2 1083195536 "ptxi-bwd-bf16-vec-acc2")
+  (ptxi-check-bwd-acc-bf16! 3 1085292720 "ptxi-bwd-bf16-vec-acc3")
+  t)
 
 ;; Verifies nctaid ceiling traps and carry-checked 32-bit wrap exit on elem1d / cross_fwd / colsum.
 (def- check-rc-grid-and-wrap! () -> bool
@@ -547,6 +658,46 @@
 ;; Pure CPU Tests (always run)
 ;; ---------------------------------------------------------------------------
 
+;; Extracts accum_dx0 mode strings (last token) from KERNEL_LAUNCH lines for kernel id bwd-kid.
+(def- plan-bwd-modes ((lines (list str)) (bwd-pfx str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (car lines)))
+      (if (s/starts-with ln bwd-pfx)
+        (let* ((toks (s/split-str ln " "))
+               (last-tok (nth (fx- (length toks) 1) toks)))
+          (plan-bwd-modes (cdr lines) bwd-pfx (cons last-tok acc)))
+        (plan-bwd-modes (cdr lines) bwd-pfx acc)))))
+
+;; Verifies DCN-V2 train plan output counts and accum_dx0 mode sequence for L=1, L=2, and L=3.
+(def- check-dcn-plan-layers! () -> bool
+  (let* ((kd (put (put (put (put (map)
+                    (rc/rc-cross-fwd-name 'bf16 'silu) 1)
+                    (rc/rc-cross-bwd-name 'bf16 'silu) 2)
+                    (rc/rc-colsum-s2-name 'bf16) 3)
+                    (rc/rc-add2-name 'bf16) 4))
+         (c1 (rc/make-rcdcnlrcfg 'bf16 'silu 64 128 32 1))
+         (c2 (rc/make-rcdcnlrcfg 'bf16 'silu 64 128 32 2))
+         (c3 (rc/make-rcdcnlrcfg 'bf16 'silu 64 128 32 3))
+         (p1f (rc/rc-dcn-lr-fwd-plan-build c1 (param-refs (rc/rc-dcn-lr-fwd-input-keys c1) 0 (map)) kd))
+         (p1t (rc/rc-dcn-lr-train-plan-build c1 (param-refs (rc/rc-dcn-lr-train-input-keys c1) 0 (map)) kd))
+         (p2f (rc/rc-dcn-lr-fwd-plan-build c2 (param-refs (rc/rc-dcn-lr-fwd-input-keys c2) 0 (map)) kd))
+         (p2t (rc/rc-dcn-lr-train-plan-build c2 (param-refs (rc/rc-dcn-lr-train-input-keys c2) 0 (map)) kd))
+         (p3f (rc/rc-dcn-lr-fwd-plan-build c3 (param-refs (rc/rc-dcn-lr-fwd-input-keys c3) 0 (map)) kd))
+         (p3t (rc/rc-dcn-lr-train-plan-build c3 (param-refs (rc/rc-dcn-lr-train-input-keys c3) 0 (map)) kd))
+         (m1 (plan-bwd-modes (rc/rcplan-lines p1t) "KERNEL_LAUNCH 2 " nil))
+         (m2 (plan-bwd-modes (rc/rcplan-lines p2t) "KERNEL_LAUNCH 2 " nil))
+         (m3 (plan-bwd-modes (rc/rcplan-lines p3t) "KERNEL_LAUNCH 2 " nil)))
+    (assert-true "dcn1-fwd-1-out" (fx= (length (rc/rcplan-out-regs p1f)) 1))
+    (assert-true "dcn1-trn-6-outs" (fx= (length (rc/rcplan-out-regs p1t)) 6))
+    (assert-true "dcn1-modes-2" (equal m1 '("s:u32:2")))
+    (assert-true "dcn2-fwd-1-out" (fx= (length (rc/rcplan-out-regs p2f)) 1))
+    (assert-true "dcn2-trn-10-outs" (fx= (length (rc/rcplan-out-regs p2t)) 10))
+    (assert-true "dcn2-modes-0-3" (equal m2 '("s:u32:0" "s:u32:3")))
+    (assert-true "dcn3-fwd-1-out" (fx= (length (rc/rcplan-out-regs p3f)) 1))
+    (assert-true "dcn3-trn-14-outs" (fx= (length (rc/rcplan-out-regs p3t)) 14))
+    (assert-true "dcn3-modes-0-1-3" (equal m3 '("s:u32:0" "s:u32:1" "s:u32:3")))
+    t))
+
 (def- test-cpu-pure () -> bool
   ;; Config bounds & fail-closed checks (including 61-bit fixnum overflow regressions)
   (assert-true "dcn-ok-f32" (rc/rc-dcn-lr-cfg-ok-p (rc/make-rcdcnlrcfg 'f32 'none 64 128 32 2)))
@@ -576,6 +727,7 @@
   (ptxi-check-cross-fwd!)
   (ptxi-check-cross-bwd!)
   (ptxi-check-colsum-elem1d!)
+  (ptxi-check-colsum-fast-and-acc!)
   ;; All 36 kernels on sm_80 and sm_90
   (let ((k80 (rc/rc-all-kernels-for "sm_80"))
         (k90 (rc/rc-all-kernels-for "sm_90")))
@@ -583,16 +735,9 @@
     (assert-true "n-k90-36" (fx= (length k90) 36))
     (check-kspecs k80)
     (check-kspecs k90))
-  ;; Pure plan structure checks
-  (let* ((cd (rc/make-rcdcnlrcfg 'bf16 'silu 64 128 32 2))
-         (kd (put (put (put (put (map)
-                    (rc/rc-cross-fwd-name 'bf16 'silu) 1)
-                    (rc/rc-cross-bwd-name 'bf16 'silu) 2)
-                    (rc/rc-colsum-s2-name 'bf16) 3)
-                    (rc/rc-add2-name 'bf16) 4))
-         (p-fwd (rc/rc-dcn-lr-fwd-plan-build cd (param-refs (rc/rc-dcn-lr-fwd-input-keys cd) 0 (map)) kd))
-         (p-trn (rc/rc-dcn-lr-train-plan-build cd (param-refs (rc/rc-dcn-lr-train-input-keys cd) 0 (map)) kd))
-         (cb (rc/make-rcbfmcfg 'f32 64 32 16))
+  ;; Pure plan structure checks (L=1, L=2, L=3 DCN-V2 + Bilinear-FM)
+  (check-dcn-plan-layers!)
+  (let* ((cb (rc/make-rcbfmcfg 'f32 64 32 16))
          (kb (put (put (put (put (map)
                     (rc/rc-sq-name 'f32) 1)
                     (rc/rc-bfm-combine-name 'f32) 2)
@@ -600,9 +745,6 @@
                     (rc/rc-bfm-bwd-merge-name 'f32) 4))
          (pb-fwd (rc/rc-bfm-fwd-plan-build cb (param-refs (rc/rc-bfm-fwd-input-keys) 0 (map)) kb))
          (pb-trn (rc/rc-bfm-train-plan-build cb (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) kb)))
-    (assert-true "dcn-fwd-1-out" (fx= (length (rc/rcplan-out-regs p-fwd)) 1))
-    ;; train outputs: out, dx0, l0_{du,dv,db,dg}, l1_{du,dv,db,dg} = 10
-    (assert-true "dcn-trn-10-outs" (fx= (length (rc/rcplan-out-regs p-trn)) 10))
     (assert-true "bfm-fwd-1-out" (fx= (length (rc/rcplan-out-regs pb-fwd)) 1))
     (assert-true "bfm-trn-3-outs" (fx= (length (rc/rcplan-out-regs pb-trn)) 3))
     t))
@@ -689,50 +831,6 @@
 
 (def- add2-f64 ((a f64-vec) (b f64-vec)) -> f64-vec
   (let* ((n (len a)) ((o !f64-vec) (f64-vec-make n 0.0))) (add2-f64-loop a b 0 n o)))
-
-;; 2-layer Low-Rank DCN-V2 FP64 oracle returning (map str f64-vec) matching RcPlan output names
-(def- dcn2-oracle ((x0 f64-vec) (u0 f64-vec) (v0 f64-vec) (b0 f64-vec) (g0 any)
-                   (u1 f64-vec) (v1 f64-vec) (b1 f64-vec) (g1 any) (dy f64-vec)
-                   (bb i64) (dd i64) (rr i64) (gate sym)) -> (map str f64-vec)
-  (let* ((tot (fx* bb dd))
-         ;; Layer 0 fwd
-         (h0 (matmul-f64 x0 u0 bb rr dd nil nil))
-         (z0 (matmul-f64 h0 v0 bb dd rr nil nil))
-         ((o0 !f64-vec) (f64-vec-make tot 0.0))
-         (x1 (dcn1-fwd-ep-loop x0 z0 b0 x0 g0 gate 0 tot dd o0))
-         ;; Layer 1 fwd
-         (h1 (matmul-f64 x1 u1 bb rr dd nil nil))
-         (z1 (matmul-f64 h1 v1 bb dd rr nil nil))
-         ((o1 !f64-vec) (f64-vec-make tot 0.0))
-         (out (dcn1-fwd-ep-loop x0 z1 b1 x1 g1 gate 0 tot dd o1))
-         ;; Layer 1 bwd
-         ((dz1-0 !f64-vec) (f64-vec-make tot 0.0))
-         ((dx0-0 !f64-vec) (f64-vec-make tot 0.0))
-         ((dg1-0 !f64-vec) (f64-vec-make tot 0.0))
-         ((db1-0 !f64-vec) (f64-vec-make dd 0.0))
-         (ep1 (dcn1-bwd-ep-loop dy x0 z1 b1 g1 gate 0 tot dd dz1-0 dx0-0 dg1-0 db1-0))
-         (dz1 (at ep1 0)) (dx0-a (at ep1 1)) (dg1 (at ep1 2)) (db1 (at ep1 3))
-         (dv1 (matmul-f64 h1 dz1 rr dd bb t nil))
-         (dh1 (matmul-f64 dz1 v1 bb rr dd nil t))
-         (du1 (matmul-f64 x1 dh1 dd rr bb t nil))
-         (dx1-br (matmul-f64 dh1 u1 bb dd rr nil t))
-         (dy1 (add2-f64 dy dx1-br))
-         ;; Layer 0 bwd (accumulating into dx0-a)
-         ((dz0-0 !f64-vec) (f64-vec-make tot 0.0))
-         ((dx0-1 !f64-vec) (add2-f64-loop dx0-a (f64-vec-make tot 0.0) 0 tot (f64-vec-make tot 0.0)))
-         ((dg0-0 !f64-vec) (f64-vec-make tot 0.0))
-         ((db0-0 !f64-vec) (f64-vec-make dd 0.0))
-         (ep0 (dcn1-bwd-ep-loop dy1 x0 z0 b0 g0 gate 0 tot dd dz0-0 dx0-1 dg0-0 db0-0))
-         (dz0 (at ep0 0)) (dx0-b (at ep0 1)) (dg0 (at ep0 2)) (db0 (at ep0 3))
-         (dv0 (matmul-f64 h0 dz0 rr dd bb t nil))
-         (dh0 (matmul-f64 dz0 v0 bb rr dd nil t))
-         (du0 (matmul-f64 x0 dh0 dd rr bb t nil))
-         (dx0-br (matmul-f64 dh0 u0 bb dd rr nil t))
-         (dx0-fin (add2-f64 (add2-f64 dy1 dx0-br) dx0-b))
-         (m0 (put (put (put (put (put (put (put (put (map) "out" out) "dx0" dx0-fin)
-                                      "l0_du" du0) "l0_dv" dv0) "l0_db" db0)
-                             "l1_du" du1) "l1_dv" dv1) "l1_db" db1)))
-    (if (eq gate 'none) m0 (put (put m0 "l0_dg" dg0) "l1_dg" dg1))))
 
 ;; Dense Bilinear-FM FP64 oracle returning (map str f64-vec)
 (def- sq-f64-loop ((a f64-vec) (i i64) (n i64) (o !f64-vec)) -> f64-vec
@@ -840,25 +938,100 @@
       (assert-true (cat lbl " bitexact " (car names)) (exact-equal-f32 v1 v2 0 (len v1)))
       (check-outputs-bitexact! sess lbl dt (cdr names) (cdr hs1) (cdr hs2)))))
 
-(def- run-dcn-live-case! ((sess rt/RtSession) (dt sym) (gate sym) (bb i64) (dd i64) (rr i64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+;; General N-layer Low-Rank DCN-V2 FP64 forward pass returning (cons out saved-layers-list).
+(def- dcn-n-fwd-loop ((x0 f64-vec) (x f64-vec) (ws (list any)) (bb i64) (dd i64) (rr i64)
+                      (gate sym) (sv (list any))) -> (pair f64-vec (list any))
+  (if (null ws) (cons x sv)
+    (let* ((w (car ws)) (u (at w 0)) (v (at w 1)) (b (at w 2)) (g (at w 3))
+           (tot (fx* bb dd))
+           (h (matmul-f64 x u bb rr dd nil nil))
+           (z (matmul-f64 h v bb dd rr nil nil))
+           ((o0 !f64-vec) (f64-vec-make tot 0.0))
+           (x-next (dcn1-fwd-ep-loop x0 z b x g gate 0 tot dd o0)))
+      (dcn-n-fwd-loop x0 x-next (cdr ws) bb dd rr gate (cons (list x h z u v b g) sv)))))
+
+;; General N-layer Low-Rank DCN-V2 FP64 backward pass (sv is reversed: layer L-1 down to 0).
+(def- dcn-n-bwd-loop ((x0 f64-vec) (dy f64-vec) (dx0-acc f64-vec) (sv (list any)) (l i64)
+                      (bb i64) (dd i64) (rr i64) (gate sym) (out-map (map str f64-vec))) -> (map str f64-vec)
+  (let* ((s (car sv)) (xl (at s 0)) (hl (at s 1)) (zl (at s 2))
+         (ul (at s 3)) (vl (at s 4)) (bl (at s 5)) (gl (at s 6))
+         (tot (fx* bb dd))
+         ((dz0 !f64-vec) (f64-vec-make tot 0.0))
+         ((dx0-cur !f64-vec) (add2-f64-loop dx0-acc (f64-vec-make tot 0.0) 0 tot (f64-vec-make tot 0.0)))
+         ((dg0 !f64-vec) (f64-vec-make tot 0.0))
+         ((db0 !f64-vec) (f64-vec-make dd 0.0))
+         (ep (dcn1-bwd-ep-loop dy x0 zl bl gl gate 0 tot dd dz0 dx0-cur dg0 db0))
+         (dz (at ep 0)) (dx0-next (at ep 1)) (dg (at ep 2)) (db (at ep 3))
+         (dv (matmul-f64 hl dz rr dd bb t nil))
+         (dh (matmul-f64 dz vl bb rr dd nil t))
+         (du (matmul-f64 xl dh dd rr bb t nil))
+         (dx-br (matmul-f64 dh ul bb dd rr nil t))
+         (m1 (put (put (put out-map (rc/rc-dcn-lr-layer-key l "du") du)
+                       (rc/rc-dcn-lr-layer-key l "dv") dv)
+                  (rc/rc-dcn-lr-layer-key l "db") db))
+         (m2 (if (eq gate 'none) m1 (put m1 (rc/rc-dcn-lr-layer-key l "dg") dg))))
+    (if (fx= l 0)
+      (put m2 "dx0" (add2-f64 (add2-f64 dy dx-br) dx0-next))
+      (dcn-n-bwd-loop x0 (add2-f64 dy dx-br) dx0-next (cdr sv) (fx- l 1) bb dd rr gate m2))))
+
+;; General L-layer Low-Rank DCN-V2 FP64 oracle returning (map str f64-vec) matching RcPlan output names.
+(def- dcn-n-oracle ((x0 f64-vec) (ws (list any)) (dy f64-vec)
+                    (bb i64) (dd i64) (rr i64) (gate sym)) -> (map str f64-vec)
+  (let* ((fres (dcn-n-fwd-loop x0 x0 ws bb dd rr gate nil))
+         (out (car fres)) (sv (cdr fres))
+         (dx0-0 (f64-vec-make (fx* bb dd) 0.0)))
+    (dcn-n-bwd-loop x0 dy dx0-0 sv (fx- (length ws) 1) bb dd rr gate (put (map) "out" out))))
+
+;; Builds deterministic per-layer weights (u v b g) for layers l..nl-1.
+(def- mk-dcn-weights ((l i64) (nl i64) (gated bool) (bb i64) (dd i64) (rr i64)) -> (list any)
+  (if (fx>= l nl) nil
+    (let ((base (fx+ 12 (fx* l 4))))
+      (cons (list (mk-det-f64 (fx* dd rr) base 0.2)
+                  (mk-det-f64 (fx* rr dd) (fx+ base 1) 0.2)
+                  (mk-det-f64 dd (fx+ base 2) 0.1)
+                  (if gated (mk-det-f64 (fx* bb dd) (fx+ base 3) 0.6) nil))
+            (mk-dcn-weights (fx+ l 1) nl gated bb dd rr)))))
+
+;; Uploads per-layer weight tensors in RcPlan input key order.
+(def- upload-dcn-weights! ((sess rt/RtSession) (ws (list any)) (gated bool) (dt sym)) -> (list i64) (!io !fs !net !try)
+  (if (null ws) nil
+    (let* ((w (car ws))
+           (hu (upload-as-dt! sess (at w 0) dt))
+           (hv (upload-as-dt! sess (at w 1) dt))
+           (hb (upload-as-dt! sess (at w 2) dt))
+           (rest (upload-dcn-weights! sess (cdr ws) gated dt)))
+      (if gated
+        (cons hu (cons hv (cons hb (cons (upload-as-dt! sess (at w 3) dt) rest))))
+        (cons hu (cons hv (cons hb rest)))))))
+
+;; Returns true when output name is a batch-summed parameter gradient (du, dv, db).
+(def- param-grad-name-p ((nm str)) -> bool
+  (or (s/ends-with nm "_du") (s/ends-with nm "_dv") (s/ends-with nm "_db")))
+
+;; Checks parity with separate tolerances for elementwise tensors (out/dx0/dg) vs batch-summed grads (du/dv/db).
+(def- check-outputs-parity-scaled! ((sess rt/RtSession) (lbl str) (dt sym) (names (list str))
+                                    (hs (list i64)) (ref-map (map str f64-vec)) (elem-tol f64) (grad-tol f64))
+  -> bool (!io !fs-ro !net !try)
+  (if (null names) t
+    (let* ((nm (car names)) (h (car hs))
+           (got (download-as-f32! sess h dt))
+           (ref (get ref-map nm))
+           (tol (if (param-grad-name-p nm) grad-tol elem-tol))
+           (md (max-abs-diff got ref 0 (len ref) 0.0)))
+      (assert-true (cat lbl " " nm " max_diff=" (str md) " tol=" (str tol)) (not (f64> md tol)))
+      (check-outputs-parity-scaled! sess lbl dt (cdr names) (cdr hs) ref-map elem-tol grad-tol))))
+
+;; Runs an L-layer Low-Rank DCN-V2 live CUDA-Graph parity + A/B/A bit-exactness test.
+(def- run-dcn-live-layers! ((sess rt/RtSession) (dt sym) (gate sym) (bb i64) (dd i64) (rr i64)
+                            (nl i64) (elem-tol f64) (grad-tol f64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((gated (not (eq gate 'none)))
-         (cfg (rc/make-rcdcnlrcfg dt gate bb dd rr 2))
+         (cfg (rc/make-rcdcnlrcfg dt gate bb dd rr nl))
          (x0 (mk-det-f64 (fx* bb dd) 11 0.5))
-         (u0 (mk-det-f64 (fx* dd rr) 12 0.2)) (v0 (mk-det-f64 (fx* rr dd) 13 0.2)) (b0 (mk-det-f64 dd 14 0.1))
-         (g0 (if gated (mk-det-f64 (fx* bb dd) 15 0.6) nil))
-         (u1 (mk-det-f64 (fx* dd rr) 16 0.2)) (v1 (mk-det-f64 (fx* rr dd) 17 0.2)) (b1 (mk-det-f64 dd 18 0.1))
-         (g1 (if gated (mk-det-f64 (fx* bb dd) 19 0.6) nil))
+         (ws (mk-dcn-weights 0 nl gated bb dd rr))
          (dy (mk-det-f64 (fx* bb dd) 20 0.4))
-         (ref (dcn2-oracle x0 u0 v0 b0 g0 u1 v1 b1 g1 dy bb dd rr gate))
-         (in-hs (if gated
-                  (list (upload-as-dt! sess x0 dt)
-                        (upload-as-dt! sess u0 dt) (upload-as-dt! sess v0 dt) (upload-as-dt! sess b0 dt) (upload-as-dt! sess g0 dt)
-                        (upload-as-dt! sess u1 dt) (upload-as-dt! sess v1 dt) (upload-as-dt! sess b1 dt) (upload-as-dt! sess g1 dt)
-                        (upload-as-dt! sess dy dt))
-                  (list (upload-as-dt! sess x0 dt)
-                        (upload-as-dt! sess u0 dt) (upload-as-dt! sess v0 dt) (upload-as-dt! sess b0 dt)
-                        (upload-as-dt! sess u1 dt) (upload-as-dt! sess v1 dt) (upload-as-dt! sess b1 dt)
-                        (upload-as-dt! sess dy dt))))
+         (ref (dcn-n-oracle x0 ws dy bb dd rr gate))
+         (w-hs (upload-dcn-weights! sess ws gated dt))
+         (in-hs (cons (upload-as-dt! sess x0 dt) (append w-hs (list (upload-as-dt! sess dy dt)))))
          (ks (rc/rc-dcn-lr-train-input-keys cfg))
          (hp (unwrap "dcn-comp"
                (rc/rc-dcn-lr-train-plan-compile!
@@ -866,19 +1039,21 @@
                  (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
                  cfg (param-refs ks 0 (map)) (length ks))))
          (o-a1 (unwrap "dcn-a1" (rc/rc-plan-run! (lambda ((pid i64) (ih (list i64)) (oh (list i64))) (rt/rt-plan-run sess pid ih oh)) hp in-hs nil)))
-         ;; B input for A/B/A replay check
          (x0b (mk-det-f64 (fx* bb dd) 99 0.7))
          (hx0b (upload-as-dt! sess x0b dt))
          (o-b  (unwrap "dcn-b"  (rc/rc-plan-run! (lambda ((pid i64) (ih (list i64)) (oh (list i64))) (rt/rt-plan-run sess pid ih oh)) hp (cons hx0b (cdr in-hs)) nil)))
          (o-a2 (unwrap "dcn-a2" (rc/rc-plan-run! (lambda ((pid i64) (ih (list i64)) (oh (list i64))) (rt/rt-plan-run sess pid ih oh)) hp in-hs nil)))
          (onames (rc/rcplan-out-names (rc/rchandle-plan hp)))
-         (lbl (cat "dcn2_" (str dt) "_" (str gate) "_D" (str dd))))
-    (check-outputs-parity! sess lbl dt onames o-a1 ref tol)
+         (lbl (cat "dcn" (str nl) "_" (str dt) "_" (str gate) "_B" (str bb) "_D" (str dd))))
+    (check-outputs-parity-scaled! sess lbl dt onames o-a1 ref elem-tol grad-tol)
     (check-outputs-bitexact! sess lbl dt onames o-a1 o-a2)
     (unwrap "f-pl" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hp))
     (free-hs! sess (append in-hs (cons hx0b (append o-a1 (append o-b o-a2)))))
     (print (cat "  PASS " lbl))
     t))
+
+(def- run-dcn-live-case! ((sess rt/RtSession) (dt sym) (gate sym) (bb i64) (dd i64) (rr i64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (run-dcn-live-layers! sess dt gate bb dd rr 2 tol tol))
 
 (def- run-bfm-live-case! ((sess rt/RtSession) (dt sym) (bb i64) (dd i64) (rr i64) (tol f64)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((cfg (rc/make-rcbfmcfg dt bb dd rr))
@@ -935,6 +1110,15 @@
     (run-dcn-live-case! sess 'bf16 'silu    128 64 16 3.5e-2)
     (run-dcn-live-case! sess 'f32  'silu     37 13  5 5.0e-4)
     (run-dcn-live-case! sess 'bf16 'sigmoid  37 13  5 3.5e-2)
+    ;; L=1 (mode 2 only) and L=3 (mode 0 -> 1 -> 3) live FP64 parity
+    (run-dcn-live-layers! sess 'f32  'none    128 64 16 1 5.0e-4 5.0e-4)
+    (run-dcn-live-layers! sess 'bf16 'silu    128 64 16 1 3.5e-2 3.5e-2)
+    (run-dcn-live-layers! sess 'f32  'sigmoid 128 64 16 3 5.0e-4 5.0e-4)
+    (run-dcn-live-layers! sess 'bf16 'silu    128 64 16 3 3.5e-2 5.0e-2)
+    ;; High-split (sp=216 > 32) multi-iter SMEM colsum_s2 + LT_GEMM_ACC parity (tightened per-output tolerances)
+    (run-dcn-live-layers! sess 'f32  'none   2048 64 16 2 1.0e-4 1.0e-4)
+    (run-dcn-live-layers! sess 'bf16 'none   2048 64 16 2 3.5e-2 0.35)
+    (run-dcn-live-layers! sess 'bf16 'silu   2048 64 16 2 3.5e-2 0.35)
     ;; Dense Bilinear-FM across all 3 dtypes + odd-width scalar fallback
     (run-bfm-live-case! sess 'f32  128 64 32 5.0e-4)
     (run-bfm-live-case! sess 'bf16 128 64 32 3.5e-2)
