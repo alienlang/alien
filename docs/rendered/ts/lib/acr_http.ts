@@ -13,16 +13,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -44,7 +42,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1603,8 +1602,8 @@ export namespace acr_http {
   }
 
   /**
-   * Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-   * pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+   * Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+   * 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
    */
   // local
   /** @caps !dyn */
@@ -1612,49 +1611,66 @@ export namespace acr_http {
     const method = httpInternMethod(method0);
     const anyMethod = al_equal(method, "*");
     const plen = al_len(path);
-    const short = (al_bool((plen >= 4n)) && al_bool((plen <= 8n)));
-    const w0 = (al_truthy(short) ? bytesU32At(path, 0n) : 0n);
-    const off1 = (al_truthy(short) ? al_wrap((plen - 4n)) : 0n);
-    const w1 = (al_truthy(short) ? bytesU32At(path, off1) : 0n);
-    return ((req) => {
-      if ((!mapp(req))) {
-        return acrHttpText(404n, "Not Found");
-      } else {
-        const m = (req.get(sym(":method")) ?? null);
-        const p = (req.get(sym(":path")) ?? null);
-        if (((al_truthy(anyMethod) || al_eq(method, m) || al_equal(method, m)) &&
-          al_truthy((
-            stringp(p)
-              ? (
-                al_truthy(short)
-                  ? (
-                    al_bool((al_len(p) === plen)) &&
-                    (al_bool((bytesU32At(p, 0n) === w0)) && al_bool((bytesU32At(p, off1) === w1)))
-                  )
-                  : (al_eq(path, p) || al_equal(path, p))
-              )
-              : null
-          )))) {
-          const out = invokeLegacyRaw(handler, req);
-          const res = ((0n === 1n) ? sym("res") : out);
-          if ((!mapp(res))) {
-            return acrHttpText(500n, "Invalid Handler Response");
-          } else if (((al_len(res) === 3n) &&
-            al_truthy((() => {
-              const st = (res.get(sym(":status")) ?? null);
-              return (al_truthy(fixnump(st)) ? (al_bool((st >= 100n)) && al_bool((st <= 999n))) : null);
-            })()) &&
-            mapp((res.get(sym(":headers")) ?? null)) &&
-            stringp((res.get(sym(":body")) ?? null)))) {
-            return out;
-          } else {
-            return normalizeHandlerMap(res);
-          }
-        } else {
+    if (((!al_truthy(anyMethod)) && (plen >= 4n) && (plen <= 8n))) {
+      const w0 = bytesU32At(path, 0n);
+      const off1 = al_wrap((plen - 4n));
+      const w1 = bytesU32At(path, al_wrap((plen - 4n)));
+      return ((req) => {
+        if ((!mapp(req))) {
           return acrHttpText(404n, "Not Found");
+        } else {
+          const m = (req.get(sym(":method")) ?? null);
+          const p = (req.get(sym(":path")) ?? null);
+          if (((al_eq(method, m) || al_equal(method, m)) &&
+            stringp(p) &&
+            (al_len(p) === plen) &&
+            (bytesU32At(p, 0n) === w0) &&
+            (bytesU32At(p, off1) === w1))) {
+            const out = invokeLegacyRaw(handler, req);
+            const res = ((0n === 1n) ? sym("res") : out);
+            if ((!mapp(res))) {
+              return acrHttpText(500n, "Invalid Handler Response");
+            } else if (((al_len(res) === 3n) &&
+              al_truthy((() => {
+                const st = (res.get(sym(":status")) ?? null);
+                return (al_truthy(fixnump(st)) ? (al_bool((st >= 100n)) && al_bool((st <= 999n))) : null);
+              })()) &&
+              mapp((res.get(sym(":headers")) ?? null)) &&
+              stringp((res.get(sym(":body")) ?? null)))) {
+              return out;
+            } else {
+              return normalizeHandlerMap(res);
+            }
+          } else {
+            return acrHttpText(404n, "Not Found");
+          }
         }
-      }
-    });
+      });
+    } else {
+      return ((req) => {
+        if ((!mapp(req))) {
+          return acrHttpText(404n, "Not Found");
+        } else {
+          const m = (req.get(sym(":method")) ?? null);
+          const p = (req.get(sym(":path")) ?? null);
+          if (((al_truthy(anyMethod) || al_eq(method, m) || al_equal(method, m)) &&
+            stringp(p) &&
+            (al_eq(path, p) || al_equal(path, p)))) {
+            const out = invokeLegacyRaw(handler, req);
+            const res = ((0n === 1n) ? sym("res") : out);
+            if ((!mapp(res))) {
+              return acrHttpText(500n, "Invalid Handler Response");
+            } else if (al_truthy(normalizedRespP(res))) {
+              return out;
+            } else {
+              return normalizeHandlerMap(res);
+            }
+          } else {
+            return acrHttpText(404n, "Not Found");
+          }
+        }
+      });
+    }
   }
 
   /**
@@ -1913,7 +1929,16 @@ export namespace acr_http {
     })())))) {
       return [0n, req, hdrs, null];
     } else {
-      const vlo = (((vlo0 < nel) && (al_at(chunk, vlo0) <= 32n)) ? httpTrimLeft(chunk, vlo0, nel) : vlo0);
+      const v1 = al_wrap((vlo0 + 1n));
+      const vlo = (
+        ((vlo0 < nel) && (al_at(chunk, vlo0) <= 32n))
+          ? (
+            ((al_at(chunk, vlo0) === 32n) && (v1 < nel) && (al_at(chunk, v1) > 32n))
+              ? v1
+              : httpTrimLeft(chunk, vlo0, nel)
+          )
+          : vlo0
+      );
       const vhi = (
         ((nel > vlo) && (al_at(chunk, al_wrap((nel - 1n))) <= 32n))
           ? httpTrimRight(chunk, vlo, nel)

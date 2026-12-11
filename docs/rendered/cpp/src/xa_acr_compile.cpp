@@ -273,8 +273,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -392,7 +391,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3626,6 +3630,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                         sexp(al_sym("i64->ptr"), al_sym("next")),
                         int64_t{56}
                       )
+                    ),
+                    sexp(
+                      al_sym("ql_d"),
+                      al_sym("i64"),
+                      sexp(
+                        al_sym("-"),
+                        sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{152}),
+                        int64_t{1}
+                      )
                     )
                   ),
                   sexp(
@@ -3642,7 +3655,46 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                     int64_t{8},
                     al_sym("nxt")
                   ),
-                  sexp(al_sym("call-void"), "rt_acr_runq_dec_locked", al_sym("w"), int64_t{1}),
+                  sexp(
+                    al_sym("store"),
+                    al_sym("i64"),
+                    sexp(al_sym("i64->ptr"), al_sym("w")),
+                    int64_t{152},
+                    al_sym("ql_d")
+                  ),
+                  sexp(
+                    al_sym("if"),
+                    sexp(al_sym("=="), al_sym("ql_d"), int64_t{0}),
+                    sexp(
+                      al_sym("if"),
+                      sexp(
+                        al_sym("<="),
+                        sexp(
+                          al_sym("load-acq"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{128064})),
+                          int64_t{0}
+                        ),
+                        sexp(
+                          al_sym("load-acq"),
+                          al_sym("i64"),
+                          sexp(al_sym("i64->ptr"), sexp(al_sym("+"), al_sym("stc"), int64_t{127936})),
+                          int64_t{0}
+                        )
+                      ),
+                      sexp(
+                        al_sym("store-rel"),
+                        al_sym("i64"),
+                        sexp(al_sym("i64->ptr"), al_sym("w")),
+                        int64_t{160},
+                        sexp(
+                          al_sym("+"),
+                          sexp(al_sym("load"), al_sym("i64"), sexp(al_sym("i64->ptr"), al_sym("w")), int64_t{160}),
+                          int64_t{1}
+                        )
+                      )
+                    )
+                  ),
                   sexp(
                     al_sym("if"),
                     sexp(al_sym("=="), al_sym("nxt"), int64_t{0}),
@@ -4066,7 +4118,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     const auto data_norm0 = al_nth(int64_t{5}, vv);
     const auto user_lfuncs = xa_air_mod_funcs(lmod1);
     const auto u_refs0 = xa_air_rt_shake_scan_mod_fns(user_lfuncs, nullptr);
-    const auto opt_user_refs0 = al_if(al_is_null(bclo_refs1), [&]() { return u_refs0; }, [&]() { return xa_rev_prepend(bclo_refs1, u_refs0); });
+    const auto has_st_put = xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs0);
+    const auto has_st_take = xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs0);
+    const auto opt_user_refs0 = xa_acr_add_stash_opt_refs(
+      u_refs0,
+      al_if(al_is_null(bclo_refs1), [&]() { return u_refs0; }, [&]() { return xa_rev_prepend(bclo_refs1, u_refs0); })
+    );
     const auto opt_user_refs1 = al_cons("rt_acr_gc_run", opt_user_refs0);
     const auto opt_user_refs = al_if(al_truthy(preempt_p), [&]() { return al_cons("rt_acr_poll_slow", opt_user_refs1); }, [&]() { return opt_user_refs1; });
     const auto asm_opt_refs = xa_acr_scan_x64_asm_refs(asm_norm, nullptr);
@@ -4090,7 +4147,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     if (al_is_null(al_nth(int64_t{0}, ver))) {
       throw std::runtime_error(al_str(al_cat("acr-compile: optional AIR verification failed: ", xa_be_x64_join_errs(al_nth(int64_t{1}, ver)))));
     } else {
-      const auto u_refs1 = xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0);
+      const auto u_refs1 = xa_acr_drop_stash_refs(xa_air_rt_shake_scan_mod_fns(opt_fns, u_refs0), nullptr);
       const auto asm_refs = xa_acr_rt_stock_asm_refs();
       const auto u_refs = al_if(al_is_null(asm_refs), [&]() { return u_refs1; }, [&]() { return xa_append_fast(asm_refs, u_refs1); });
       const auto s2 = xa_acr_c_stage2_rt(u_refs, cmod0b, bclo_refs1);
@@ -4101,7 +4158,18 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       const auto opr = xa_acr_c_compile_opt_fns(opt_fns, opt_data, merged_lbls, opt_dm, cmod0d, sst2);
       const auto cmod_opt = xa_cmod_upd(al_head(opr), al_sym(":code"), nullptr);
       const auto sst_opt0 = al_tail(opr);
-      const auto asm_live = xa_acr_shake_asm(asm_norm, int64_t{0}, shaken);
+      const auto st_ir0 = al_if(al_truthy(has_st_put), [&]() { return xa_norm_insts(sexp(sexp("label", "rt_b_recv_stash_put"), sexp("jmp", "rt_acr_recv_stash_put"))); }, [&]() { return nullptr; });
+      const auto st_ir = [&]() -> AlVal {
+        if (al_truthy(has_st_take)) {
+          return xa_append_fast(
+            st_ir0,
+            xa_norm_insts(sexp(sexp("label", "rt_b_recv_stash_take"), sexp("jmp", "rt_acr_recv_stash_take")))
+          );
+        } else {
+          return st_ir0;
+        }
+      }();
+      const auto asm_live = xa_append_fast(st_ir, xa_acr_shake_asm(asm_norm, int64_t{0}, shaken));
       const auto sst_opt = al_if(al_is_null(asm_live), [&]() { return sst_opt0; }, [&]() { return xa_stream_add_ir(asm_live, int64_t{4194304}, sst_opt0); });
       const auto f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod_opt), nullptr, nullptr);
       const auto fpr = xa_acr_c_compile_user_fns(

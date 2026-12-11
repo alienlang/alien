@@ -4369,6 +4369,7 @@ private func xaAcrRtCorePeerWake() -> Any? {
                     ["k", "i64", 0]
                 ],
                 ["if", ["or", ["<=", "nw", 1], ["==", "warr", 0]], ["ret", 0]],
+                ["fence"],
                 [
                     "while",
                     ["<", "k", "nw"],
@@ -4377,17 +4378,8 @@ private func xaAcrRtCorePeerWake() -> Any? {
                         [["peer", "i64", ["+", "warr", ["*", "k", 192]]]],
                         [
                             "if",
-                            ["!=", "peer", "w"],
-                            [
-                                "progn",
-                                ["call-void", "rt_spin_lock", "peer"],
-                                [
-                                    "let",
-                                    [["rn", "i64", ["load-acq", "i64", ["i64->ptr", "peer"], 80]]],
-                                    ["call-void", "rt_spin_unlock", "peer"],
-                                    ["if", ["!=", "rn", 0], ["ret", 1]]
-                                ]
-                            ]
+                            ["and", ["!=", "peer", "w"], ["!=", ["load-acq", "i64", ["i64->ptr", "peer"], 80], 0]],
+                            ["ret", 1]
                         ]
                     ],
                     ["set!", "k", ["+", "k", 1]]
@@ -4918,57 +4910,84 @@ private func xaAcrRtCoreIoWakeBatch() -> Any? {
                 ],
                 ["if", ["!=", ["xchg", "i64", ["i64->ptr", "w"], 0, 1], 0], ["call-void", "rt_spin_lock", "w"]],
                 [
-                    "while",
-                    ["!=", "cur", 0],
+                    "let",
+                    [["bh", "i64", 0], ["bt", "i64", 0], ["bc", "i64", 0]],
                     [
-                        "let*",
+                        "while",
+                        ["!=", "cur", 0],
                         [
-                            ["nxt", "i64", ["load", "i64", ["i64->ptr", "cur"], 0]],
-                            ["act", "i64", ["load", "i64", ["i64->ptr", "cur"], 40]]
-                        ],
-                        [
-                            "if",
-                            ["and", ["!=", "act", 0], ["==", "act", "self_act"]],
+                            "let*",
                             [
-                                "progn",
-                                ["store-rel", "i64", ["i64->ptr", "act"], 216, 1],
-                                ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1]
+                                ["nxt", "i64", ["load", "i64", ["i64->ptr", "cur"], 0]],
+                                ["act", "i64", ["load", "i64", ["i64->ptr", "cur"], 40]]
                             ],
                             [
                                 "if",
-                                [
-                                    "and",
-                                    ["!=", "act", 0],
-                                    ["==", ["load-acq", "i64", ["i64->ptr", "act"], 8], "wid"],
-                                    ["==", ["load", "i64", ["i64->ptr", "act"], 16], 5]
-                                ],
-                                [
-                                    "let",
-                                    [["take", "i64", ["if", ["and", ["==", "first_act", 0], ["!=", "take_first", 0]], 1, 0]]],
-                                    ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1],
-                                    ["store", "i64", ["i64->ptr", "act"], 128, 1],
-                                    ["store", "i64", ["i64->ptr", "act"], 16, "take"],
-                                    [
-                                        "if",
-                                        ["!=", "take", 0],
-                                        ["set!", "first_act", "act"],
-                                        ["progn", ["call-void", "rt_acr_runq_push_locked", "w", "act"], ["set!", "pushed_w", 1]]
-                                    ]
-                                ],
+                                ["and", ["!=", "act", 0], ["==", "act", "self_act"]],
                                 [
                                     "progn",
-                                    ["store", "i64", ["i64->ptr", "cur"], 0, 0],
+                                    ["store-rel", "i64", ["i64->ptr", "act"], 216, 1],
+                                    ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1]
+                                ],
+                                [
+                                    "if",
                                     [
-                                        "if",
-                                        ["==", "rest_tail", 0],
-                                        ["set!", "rest_head", "cur"],
-                                        ["store", "i64", ["i64->ptr", "rest_tail"], 0, "cur"]
+                                        "and",
+                                        ["!=", "act", 0],
+                                        ["==", ["load-acq", "i64", ["i64->ptr", "act"], 8], "wid"],
+                                        ["==", ["load", "i64", ["i64->ptr", "act"], 16], 5]
                                     ],
-                                    ["set!", "rest_tail", "cur"]
+                                    [
+                                        "let",
+                                        [["take", "i64", ["if", ["and", ["==", "first_act", 0], ["!=", "take_first", 0]], 1, 0]]],
+                                        ["store-rel", "i64", ["i64->ptr", "cur"], 56, 1],
+                                        ["store", "i64", ["i64->ptr", "act"], 128, 1],
+                                        ["store", "i64", ["i64->ptr", "act"], 16, "take"],
+                                        [
+                                            "if",
+                                            ["!=", "take", 0],
+                                            ["set!", "first_act", "act"],
+                                            [
+                                                "progn",
+                                                ["store", "i64", ["i64->ptr", "act"], 56, 0],
+                                                ["if", ["==", "bt", 0], ["set!", "bh", "act"], ["store", "i64", ["i64->ptr", "bt"], 56, "act"]],
+                                                ["set!", "bt", "act"],
+                                                ["set!", "bc", ["+", "bc", 1]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        "progn",
+                                        ["store", "i64", ["i64->ptr", "cur"], 0, 0],
+                                        [
+                                            "if",
+                                            ["==", "rest_tail", 0],
+                                            ["set!", "rest_head", "cur"],
+                                            ["store", "i64", ["i64->ptr", "rest_tail"], 0, "cur"]
+                                        ],
+                                        ["set!", "rest_tail", "cur"]
+                                    ]
                                 ]
-                            ]
-                        ],
-                        ["set!", "cur", "nxt"]
+                            ],
+                            ["set!", "cur", "nxt"]
+                        ]
+                    ],
+                    [
+                        "if",
+                        [">", "bc", 0],
+                        [
+                            "let",
+                            [["wp", "ptr", ["i64->ptr", "w"]], ["tl", "i64", ["load", "i64", ["i64->ptr", "w"], 16]]],
+                            ["store", "i64", "wp", 152, ["+", ["load", "i64", "wp", 152], "bc"]],
+                            [
+                                "if",
+                                ["==", "tl", 0],
+                                ["store", "i64", "wp", 8, "bh"],
+                                ["store", "i64", ["i64->ptr", "tl"], 56, "bh"]
+                            ],
+                            ["store", "i64", "wp", 16, "bt"],
+                            ["set!", "pushed_w", 1]
+                        ]
                     ]
                 ],
                 ["store-rel", "i64", ["i64->ptr", "w"], 0, 0],
