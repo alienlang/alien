@@ -223,7 +223,17 @@ public final class AlienPicActivity extends Activity {
                         slp.topMargin = dp(8);
                         card.addView(stats, slp);
 
-                        card.setTag(new Object[] { tvT, tvS, stats, saveBtn, emit });
+                        GradientDrawable cardBg = new GradientDrawable();
+                        cardBg.setCornerRadius(dp(16));
+                        card.setBackground(cardBg);
+                        GradientDrawable statsBg = new GradientDrawable();
+                        statsBg.setCornerRadius(dp(10));
+                        stats.setBackground(statsBg);
+                        GradientDrawable pillBg = new GradientDrawable();
+                        pillBg.setCornerRadius(dp(17));
+                        saveBtn.setBackground(pillBg);
+
+                        card.setTag(new Object[] { tvT, tvS, stats, saveBtn, emit, cardBg, statsBg, pillBg });
                         updateConfig(card, cfg);
                         return card;
                     }
@@ -237,22 +247,34 @@ public final class AlienPicActivity extends Activity {
                         Button saveBtn = (Button) refs[3];
                         final AlienNativeRegistries.NativeEventEmitter emit =
                                 (AlienNativeRegistries.NativeEventEmitter) refs[4];
+                        GradientDrawable cardBg = (GradientDrawable) refs[5];
+                        GradientDrawable statsBg = (GradientDrawable) refs[6];
+                        GradientDrawable pillBg = (GradientDrawable) refs[7];
 
                         String world = jsonField(cfg, "world");
                         String author = jsonField(cfg, "author");
                         String grav = jsonField(cfg, "gravity");
                         String atmo = jsonField(cfg, "atmosphere");
                         String likes = jsonField(cfg, "likes");
-                        String pidStr = jsonField(cfg, "post_id").replaceAll("[^0-9]", "");
-                        final int pid = pidStr.isEmpty() ? 0 : Integer.parseInt(pidStr);
+                        String rawPid = jsonField(cfg, "post_id");
+                        long parsedPid = 0L;
+                        for (int i = 0; i < rawPid.length(); i++) {
+                            char c = rawPid.charAt(i);
+                            if (c >= '0' && c <= '9') {
+                                if (parsedPid <= (Integer.MAX_VALUE - (c - '0')) / 10L) {
+                                    parsedPid = parsedPid * 10L + (c - '0');
+                                } else {
+                                    parsedPid = Integer.MAX_VALUE;
+                                    break;
+                                }
+                            }
+                        }
+                        final int pid = (int) parsedPid;
                         final boolean saved = "1".equals(jsonField(cfg, "bookmarked"));
                         boolean dark = !"0".equals(jsonField(cfg, "dark"));
 
-                        GradientDrawable bg = new GradientDrawable();
-                        bg.setColor(dark ? 0xFF211F26 : 0xFFF7F2FA);
-                        bg.setCornerRadius(dp(16));
-                        bg.setStroke(Math.max(1, dp(1)), dark ? 0xFF49454F : 0xFFCAC4D0);
-                        view.setBackground(bg);
+                        cardBg.setColor(dark ? 0xFF211F26 : 0xFFF7F2FA);
+                        cardBg.setStroke(Math.max(1, dp(1)), dark ? 0xFF49454F : 0xFFCAC4D0);
 
                         tvT.setText((world.isEmpty() ? "Alien World" : world) + " Telemetry");
                         tvT.setTextColor(dark ? 0xFFE6E0E9 : 0xFF1D1B20);
@@ -262,16 +284,10 @@ public final class AlienPicActivity extends Activity {
 
                         stats.setText("Gravity " + grav + "  |  Atmo " + atmo + "  |  Likes " + likes);
                         stats.setTextColor(dark ? 0xFFD0BCFF : 0xFF6750A4);
-                        GradientDrawable sbg = new GradientDrawable();
-                        sbg.setColor(dark ? 0x1AFFFFFF : 0x146750A4);
-                        sbg.setCornerRadius(dp(10));
-                        stats.setBackground(sbg);
+                        statsBg.setColor(dark ? 0x1AFFFFFF : 0x146750A4);
 
-                        GradientDrawable pill = new GradientDrawable();
-                        pill.setCornerRadius(dp(17));
-                        pill.setColor(saved ? (dark ? 0xFF1E4635 : 0xFFC8E6C9)
+                        pillBg.setColor(saved ? (dark ? 0xFF1E4635 : 0xFFC8E6C9)
                                 : (dark ? 0xFF4F378B : 0xFF6750A4));
-                        saveBtn.setBackground(pill);
                         saveBtn.setText(saved ? "Saved" : "Save");
                         saveBtn.setTextColor(saved ? (dark ? 0xFFA7F3D0 : 0xFF1B5E20) : Color.WHITE);
                         saveBtn.setOnClickListener(new View.OnClickListener() {

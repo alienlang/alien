@@ -4,6 +4,7 @@ import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -50,7 +51,7 @@ final class AndroidViewChromeStyle {
         AlienViewBackend.RefreshListener refreshListener();
     }
 
-    static void tintM3Children(View v, int color) {
+    static void tintM3Children(View v, int color, ColorStateList tintList) {
         if (v instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) v;
             for (int i = 0; i < vg.getChildCount(); i++) {
@@ -58,11 +59,41 @@ final class AndroidViewChromeStyle {
                 if (c instanceof PooledTextView) {
                     ((PooledTextView) c).applyColor(color);
                 } else if (c instanceof TextView) {
-                    ((TextView) c).setTextColor(color);
+                    TextView tv = (TextView) c;
+                    ColorStateList cur = tv.getTextColors();
+                    if (cur == null || cur.isStateful() || cur.getDefaultColor() != color) {
+                        tv.setTextColor(color);
+                    }
                 } else if (c instanceof ImageView) {
-                    ((ImageView) c).setColorFilter(color);
+                    ImageView iv = (ImageView) c;
+                    if (iv.getColorFilter() != null) {
+                        iv.clearColorFilter();
+                    }
+                    if (iv.getImageTintList() != tintList) {
+                        iv.setImageTintList(tintList);
+                    }
                 }
-                tintM3Children(c, color);
+                tintM3Children(c, color, tintList);
+            }
+        }
+    }
+
+    static void clearM3ChildTints(View v) {
+        if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                View c = vg.getChildAt(i);
+                if (c instanceof ImageView) {
+                    ImageView iv = (ImageView) c;
+                    ColorStateList cur = iv.getImageTintList();
+                    if (cur == AndroidViewTypes.M3_TINT_DARK || cur == AndroidViewTypes.M3_TINT_LIGHT) {
+                        iv.setImageTintList(null);
+                    }
+                    if (iv.getColorFilter() != null) {
+                        iv.clearColorFilter();
+                    }
+                }
+                clearM3ChildTints(c);
             }
         }
     }
@@ -98,7 +129,8 @@ final class AndroidViewChromeStyle {
             rec.hasRadius = true;
             rec.radiusPx = 16f * density;
             applyBackground(rec);
-            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B);
+            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
+                isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT);
         } else if ("chrome:chip".equals(role)) {
             /* Material 3 Outlined FilterChip (8dp M3 corners, 1dp outline) */
             rec.hasBgColor = true;
@@ -119,7 +151,8 @@ final class AndroidViewChromeStyle {
             rec.hasBorderWidth = false;
             rec.borderWidthPx = 0;
             applyBackground(rec);
-            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B);
+            tintM3Children(v, isDarkSurface ? 0xFFE8DEF8 : 0xFF1D192B,
+                isDarkSurface ? AndroidViewTypes.M3_TINT_DARK : AndroidViewTypes.M3_TINT_LIGHT);
         } else if ("chrome:action_btn".equals(role)) {
             /* Material 3 Tonal IconButton */
             rec.hasBgColor = true;
@@ -297,15 +330,23 @@ final class AndroidViewChromeStyle {
             rec.transformAnimator.cancel();
             rec.transformAnimator = null;
         }
+        rec.hasAnimTarget = false;
     }
 
     static void applyTransformValues(NodeRecord rec, float tx, float ty, float rotation, float scale) {
         View v = rec.view;
         int dirty = rec.dirtyFlags;
-        if (tx != 0f || (dirty & AndroidViewTypes.DIRTY_TRANSLATE_X) != 0) v.setTranslationX(tx);
-        if (ty != 0f || (dirty & AndroidViewTypes.DIRTY_TRANSLATE_Y) != 0) v.setTranslationY(ty);
-        if (rotation != 0f || (dirty & AndroidViewTypes.DIRTY_ROTATION) != 0) v.setRotation(rotation);
-        if (scale != 1f || (dirty & AndroidViewTypes.DIRTY_SCALE) != 0) {
+        if ((tx != 0f || (dirty & AndroidViewTypes.DIRTY_TRANSLATE_X) != 0) && v.getTranslationX() != tx) {
+            v.setTranslationX(tx);
+        }
+        if ((ty != 0f || (dirty & AndroidViewTypes.DIRTY_TRANSLATE_Y) != 0) && v.getTranslationY() != ty) {
+            v.setTranslationY(ty);
+        }
+        if ((rotation != 0f || (dirty & AndroidViewTypes.DIRTY_ROTATION) != 0) && v.getRotation() != rotation) {
+            v.setRotation(rotation);
+        }
+        if ((scale != 1f || (dirty & AndroidViewTypes.DIRTY_SCALE) != 0)
+                && (v.getScaleX() != scale || v.getScaleY() != scale)) {
             v.setScaleX(scale);
             v.setScaleY(scale);
         }
@@ -321,6 +362,22 @@ final class AndroidViewChromeStyle {
         final float targetTy = (rec.translateYQ4 / 16.0f) * density;
         final float targetRot = rec.rotateQ4 / 16.0f;
         final float targetScale = rec.scaleQ8 / 256.0f;
+        /* Live 120 Hz pinch/pan/scroll zero-alloc fast path (animDurationMs <= 0). */
+        if (!rec.hasInitialFrame || rec.animDurationMs <= 0) {
+            if (rec.transformAnimator != null) {
+                cancelTransformAnimation(rec);
+            }
+            applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
+            return;
+        }
+        /* Coalesce redundant prop updates targeting the same active animation endpoint, duration, and curve. */
+        if (rec.transformAnimator != null && rec.hasAnimTarget
+                && rec.animTargetTx == targetTx && rec.animTargetTy == targetTy
+                && rec.animTargetRot == targetRot && rec.animTargetScale == targetScale
+                && rec.animTargetDurationMs == rec.animDurationMs
+                && rec.animTargetCurve == rec.animCurve) {
+            return;
+        }
         if (rec.transformAnimator == null
                 && v.getTranslationX() == targetTx && v.getTranslationY() == targetTy
                 && v.getRotation() == targetRot
@@ -328,13 +385,20 @@ final class AndroidViewChromeStyle {
             return;
         }
         cancelTransformAnimation(rec);
-        if (!rec.hasInitialFrame || rec.animDurationMs <= 0 || !ValueAnimator.areAnimatorsEnabled()) {
+        if (!ValueAnimator.areAnimatorsEnabled()) {
             applyTransformValues(rec, targetTx, targetTy, targetRot, targetScale);
             return;
         }
         final float sTx = v.getTranslationX(), sTy = v.getTranslationY();
         final float sRot = v.getRotation(), sSc = v.getScaleX();
         final int curve = rec.animCurve;
+        rec.hasAnimTarget = true;
+        rec.animTargetTx = targetTx;
+        rec.animTargetTy = targetTy;
+        rec.animTargetRot = targetRot;
+        rec.animTargetScale = targetScale;
+        rec.animTargetDurationMs = rec.animDurationMs;
+        rec.animTargetCurve = curve;
         ValueAnimator va = ValueAnimator.ofFloat(0f, 1f);
         va.setDuration(rec.animDurationMs);
         va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
@@ -360,7 +424,10 @@ final class AndroidViewChromeStyle {
         va.addListener(new AnimatorListenerAdapter() {
             @Override
             public void onAnimationEnd(Animator animation) {
-                if (rec.transformAnimator == animation) rec.transformAnimator = null;
+                if (rec.transformAnimator == animation) {
+                    rec.transformAnimator = null;
+                    rec.hasAnimTarget = false;
+                }
             }
         });
         rec.transformAnimator = va;

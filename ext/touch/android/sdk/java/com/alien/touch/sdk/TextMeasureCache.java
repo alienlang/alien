@@ -7,7 +7,7 @@ import java.util.Arrays;
 /** Bounded four-way cache keyed by the original text and primitive font/constraint fields. */
 final class TextMeasureCache {
     private static final int WAYS = 4;
-    private static final int BUCKETS = 64;
+    private static final int BUCKETS = 256;
     private static final int CAPACITY = WAYS * BUCKETS;
 
     private final int[] hashes = new int[CAPACITY];
