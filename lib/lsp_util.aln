@@ -240,13 +240,21 @@
       ((let ((b (byte s i))) (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))) t)
       (t (ctl-in-p s (fx+ i 1) n))))
 
+  ;; Index of the first non-'0' byte in v[i..n), or n when every byte is '0'.
+  (def- skip-zeros ((v str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte v i) 48)) (skip-zeros v (fx+ i 1) n) i))
+
   ;; Content-Length value: the number, -1 when malformed (sign, non-digit, empty) or -2 above max-body-bytes.
   (def parse-clen ((v str)) -> i64
     (let ((n (len v)))
-      (cond
-        ((or (fx= n 0) (not (fx= (scan-digits v 0 n) n))) -1)
-        ((fx> n 9) -2)
-        (t (let ((x (uint-val v 0 n 0))) (if (fx> x (body-cap)) -2 x))))))
+      (if (or (fx= n 0) (not (fx= (scan-digits v 0 n) n)))
+        -1
+        (let* ((z (skip-zeros v 0 n))
+               (sig (fx- n z)))
+          (cond
+            ((fx= sig 0) 0)
+            ((fx> sig 9) -2)
+            (t (let ((x (uint-val v z n 0))) (if (fx> x (body-cap)) -2 x))))))))
 
   ;; True when one lowercased Content-Type parameter is not a non-UTF-8 charset.
   (def- ct-param-ok-p ((seg str)) -> bool
