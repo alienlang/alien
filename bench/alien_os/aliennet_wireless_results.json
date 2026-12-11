@@ -3,10 +3,10 @@
   "codecs": [
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 220.84,
-      "batch_mean_min_ns": 63.3,
-      "batch_mean_p50_ns": 65.39,
-      "batch_mean_p99_ns": 220.84,
+      "batch_mean_max_ns": 124.99,
+      "batch_mean_min_ns": 24.73,
+      "batch_mean_p50_ns": 24.84,
+      "batch_mean_p99_ns": 124.99,
       "batch_size": 100,
       "checksum": 20000,
       "group": "codec",
@@ -18,10 +18,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 656.5,
-      "batch_mean_min_ns": 453.99,
-      "batch_mean_p50_ns": 466.7,
-      "batch_mean_p99_ns": 656.5,
+      "batch_mean_max_ns": 296.85,
+      "batch_mean_min_ns": 189.38,
+      "batch_mean_p50_ns": 189.49,
+      "batch_mean_p99_ns": 296.85,
       "batch_size": 100,
       "checksum": 2560000,
       "group": "codec",
@@ -33,10 +33,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 4339.07,
-      "batch_mean_min_ns": 1400.22,
-      "batch_mean_p50_ns": 1558.36,
-      "batch_mean_p99_ns": 4339.07,
+      "batch_mean_max_ns": 629.46,
+      "batch_mean_min_ns": 428.75,
+      "batch_mean_p50_ns": 440.78,
+      "batch_mean_p99_ns": 629.46,
       "batch_size": 100,
       "checksum": 12800000,
       "group": "codec",
@@ -48,10 +48,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 3353.28,
-      "batch_mean_min_ns": 2528.03,
-      "batch_mean_p50_ns": 2859.13,
-      "batch_mean_p99_ns": 3353.28,
+      "batch_mean_max_ns": 651.17,
+      "batch_mean_min_ns": 475.03,
+      "batch_mean_p50_ns": 487.64,
+      "batch_mean_p99_ns": 651.17,
       "batch_size": 100,
       "checksum": 12800000,
       "group": "codec",
@@ -63,10 +63,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 655.88,
-      "batch_mean_min_ns": 387.48,
-      "batch_mean_p50_ns": 447.47,
-      "batch_mean_p99_ns": 655.88,
+      "batch_mean_max_ns": 268.81,
+      "batch_mean_min_ns": 176.37,
+      "batch_mean_p50_ns": 180.67,
+      "batch_mean_p99_ns": 268.81,
       "batch_size": 100,
       "checksum": 40000,
       "group": "codec",
@@ -78,10 +78,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 806.42,
-      "batch_mean_min_ns": 393.6,
-      "batch_mean_p50_ns": 441.56,
-      "batch_mean_p99_ns": 806.42,
+      "batch_mean_max_ns": 256.4,
+      "batch_mean_min_ns": 173.66,
+      "batch_mean_p50_ns": 174.46,
+      "batch_mean_p99_ns": 256.4,
       "batch_size": 100,
       "checksum": 40000,
       "group": "codec",
@@ -97,10 +97,10 @@
   "decision_kernel": [
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 29.44,
-      "batch_mean_min_ns": 9.54,
-      "batch_mean_p50_ns": 9.55,
-      "batch_mean_p99_ns": 29.44,
+      "batch_mean_max_ns": 14.52,
+      "batch_mean_min_ns": 4.11,
+      "batch_mean_p50_ns": 4.12,
+      "batch_mean_p99_ns": 14.52,
       "batch_size": 1000,
       "checksum": 100000,
       "group": "decision_kernel",
@@ -112,10 +112,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 20.22,
-      "batch_mean_min_ns": 8.86,
-      "batch_mean_p50_ns": 8.87,
-      "batch_mean_p99_ns": 20.22,
+      "batch_mean_max_ns": 3.82,
+      "batch_mean_min_ns": 3.77,
+      "batch_mean_p50_ns": 3.78,
+      "batch_mean_p99_ns": 3.82,
       "batch_size": 1000,
       "checksum": 0,
       "group": "decision_kernel",
@@ -127,10 +127,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 37.74,
-      "batch_mean_min_ns": 24.3,
-      "batch_mean_p50_ns": 24.38,
-      "batch_mean_p99_ns": 37.74,
+      "batch_mean_max_ns": 54.28,
+      "batch_mean_min_ns": 15.13,
+      "batch_mean_p50_ns": 15.16,
+      "batch_mean_p99_ns": 54.28,
       "batch_size": 1000,
       "checksum": 100000,
       "group": "decision_kernel",
@@ -142,10 +142,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 37.24,
-      "batch_mean_min_ns": 25.0,
-      "batch_mean_p50_ns": 25.21,
-      "batch_mean_p99_ns": 37.24,
+      "batch_mean_max_ns": 28.09,
+      "batch_mean_min_ns": 15.31,
+      "batch_mean_p50_ns": 15.45,
+      "batch_mean_p99_ns": 28.09,
       "batch_size": 1000,
       "checksum": 0,
       "group": "decision_kernel",
@@ -157,10 +157,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 51.72,
-      "batch_mean_min_ns": 28.66,
-      "batch_mean_p50_ns": 28.67,
-      "batch_mean_p99_ns": 51.72,
+      "batch_mean_max_ns": 32.97,
+      "batch_mean_min_ns": 16.46,
+      "batch_mean_p50_ns": 16.61,
+      "batch_mean_p99_ns": 32.97,
       "batch_size": 1000,
       "checksum": 100000,
       "group": "decision_kernel",
@@ -172,10 +172,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 40.61,
-      "batch_mean_min_ns": 27.93,
-      "batch_mean_p50_ns": 27.99,
-      "batch_mean_p99_ns": 40.61,
+      "batch_mean_max_ns": 43.73,
+      "batch_mean_min_ns": 15.91,
+      "batch_mean_p50_ns": 15.93,
+      "batch_mean_p99_ns": 43.73,
       "batch_size": 1000,
       "checksum": 0,
       "group": "decision_kernel",
@@ -187,10 +187,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 22.15,
-      "batch_mean_min_ns": 9.36,
-      "batch_mean_p50_ns": 9.37,
-      "batch_mean_p99_ns": 22.15,
+      "batch_mean_max_ns": 8.26,
+      "batch_mean_min_ns": 4.52,
+      "batch_mean_p50_ns": 4.53,
+      "batch_mean_p99_ns": 8.26,
       "batch_size": 1000,
       "checksum": 100000,
       "group": "decision_kernel",
@@ -202,10 +202,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 20.1,
-      "batch_mean_min_ns": 8.52,
-      "batch_mean_p50_ns": 8.52,
-      "batch_mean_p99_ns": 20.1,
+      "batch_mean_max_ns": 12.61,
+      "batch_mean_min_ns": 3.83,
+      "batch_mean_p50_ns": 3.83,
+      "batch_mean_p99_ns": 12.61,
       "batch_size": 1000,
       "checksum": 0,
       "group": "decision_kernel",
@@ -217,10 +217,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 23.23,
-      "batch_mean_min_ns": 10.56,
-      "batch_mean_p50_ns": 10.57,
-      "batch_mean_p99_ns": 23.23,
+      "batch_mean_max_ns": 5.25,
+      "batch_mean_min_ns": 5.17,
+      "batch_mean_p50_ns": 5.18,
+      "batch_mean_p99_ns": 5.25,
       "batch_size": 1000,
       "checksum": 100000,
       "group": "decision_kernel",
@@ -232,10 +232,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 22.45,
-      "batch_mean_min_ns": 9.87,
-      "batch_mean_p50_ns": 9.89,
-      "batch_mean_p99_ns": 22.45,
+      "batch_mean_max_ns": 14.21,
+      "batch_mean_min_ns": 5.16,
+      "batch_mean_p50_ns": 5.17,
+      "batch_mean_p99_ns": 14.21,
       "batch_size": 1000,
       "checksum": 0,
       "group": "decision_kernel",
@@ -247,10 +247,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 25.36,
-      "batch_mean_min_ns": 13.61,
-      "batch_mean_p50_ns": 13.63,
-      "batch_mean_p99_ns": 25.36,
+      "batch_mean_max_ns": 19.95,
+      "batch_mean_min_ns": 10.56,
+      "batch_mean_p50_ns": 10.57,
+      "batch_mean_p99_ns": 19.95,
       "batch_size": 1000,
       "checksum": 100000,
       "group": "decision_kernel",
@@ -262,10 +262,10 @@
     },
     {
       "batch_count": 100,
-      "batch_mean_max_ns": 24.72,
-      "batch_mean_min_ns": 13.28,
-      "batch_mean_p50_ns": 13.29,
-      "batch_mean_p99_ns": 24.72,
+      "batch_mean_max_ns": 24.3,
+      "batch_mean_min_ns": 10.89,
+      "batch_mean_p50_ns": 10.9,
+      "batch_mean_p99_ns": 24.3,
       "batch_size": 1000,
       "checksum": 0,
       "group": "decision_kernel",
@@ -282,27 +282,27 @@
       {
         "profile": "T1-WPAN",
         "source": "examples/alien_os/embedded/embedded_net_t1_wpan.aln",
-        "stripped_o2_bin_bytes": 7009136
+        "stripped_o2_bin_bytes": 7555872
       },
       {
         "profile": "T1-WLAN",
         "source": "examples/alien_os/embedded/embedded_net_t1_wlan.aln",
-        "stripped_o2_bin_bytes": 8449008
+        "stripped_o2_bin_bytes": 9351152
       },
       {
         "profile": "T3-HW-WLAN",
         "source": "examples/alien_os/net/net_t3_hw_wlan.aln",
-        "stripped_o2_bin_bytes": 7158816
+        "stripped_o2_bin_bytes": 7712416
       },
       {
         "profile": "T3-HW-BLE",
         "source": "examples/alien_os/net/net_t3_hw_ble.aln",
-        "stripped_o2_bin_bytes": 3674880
+        "stripped_o2_bin_bytes": 4050944
       },
       {
         "profile": "T3-HW-WWAN",
         "source": "examples/alien_os/net/net_t3_hw_wwan.aln",
-        "stripped_o2_bin_bytes": 6247600
+        "stripped_o2_bin_bytes": 6780320
       }
     ],
     "wired_wireless_closure_files": [
@@ -314,6 +314,312 @@
     "wired_wireless_closure_modules": 0
   },
   "optimization": "-O2",
+  "rivals": {
+    "c11_o3": {
+      "codecs": [
+        {
+          "batch_mean_max_ns": 16.53,
+          "batch_mean_min_ns": 16.12,
+          "batch_mean_p50_ns": 16.22,
+          "batch_mean_p99_ns": 16.53,
+          "checksum": 20000,
+          "id": "wpa3_eapol_m3_parse_and_classify"
+        },
+        {
+          "batch_mean_max_ns": 188.29,
+          "batch_mean_min_ns": 55.38,
+          "batch_mean_p50_ns": 55.49,
+          "batch_mean_p99_ns": 188.29,
+          "checksum": 2560000,
+          "id": "ble_gatt_256b_fragment_and_reasm"
+        },
+        {
+          "batch_mean_max_ns": 407.12,
+          "batch_mean_min_ns": 179.17,
+          "batch_mean_p50_ns": 184.58,
+          "batch_mean_p99_ns": 407.12,
+          "checksum": 12800000,
+          "id": "wpan_iphc_1280b_decompress_and_12frag_reasm_1slot"
+        },
+        {
+          "batch_mean_max_ns": 410.43,
+          "batch_mean_min_ns": 182.07,
+          "batch_mean_p50_ns": 187.59,
+          "batch_mean_p99_ns": 410.43,
+          "checksum": 12800000,
+          "id": "wpan_iphc_1280b_decompress_and_12frag_reasm_4slots"
+        },
+        {
+          "batch_mean_max_ns": 232.14,
+          "batch_mean_min_ns": 106.56,
+          "batch_mean_p50_ns": 108.17,
+          "batch_mean_p99_ns": 232.14,
+          "checksum": 40000,
+          "id": "wwan_ntb16_1500b_4dgram_deframe"
+        },
+        {
+          "batch_mean_max_ns": 257.98,
+          "batch_mean_min_ns": 109.56,
+          "batch_mean_p50_ns": 111.17,
+          "batch_mean_p99_ns": 257.98,
+          "checksum": 40000,
+          "id": "wwan_ntb32_1500b_4dgram_deframe"
+        }
+      ],
+      "decision_kernel": [
+        {
+          "batch_mean_max_ns": 19.38,
+          "batch_mean_min_ns": 1.84,
+          "batch_mean_p50_ns": 2.04,
+          "batch_mean_p99_ns": 19.38,
+          "checksum": 100000,
+          "id": "os_wl_wifi_auth_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 0,
+          "id": "os_wl_wifi_auth_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 1.74,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.74,
+          "checksum": 100000,
+          "id": "os_wl_eapol_rx_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.74,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.74,
+          "checksum": 0,
+          "id": "os_wl_eapol_rx_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 2.08,
+          "batch_mean_min_ns": 1.74,
+          "batch_mean_p50_ns": 2.04,
+          "batch_mean_p99_ns": 2.08,
+          "checksum": 100000,
+          "id": "os_wl_ble_att_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 14.69,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 14.69,
+          "checksum": 0,
+          "id": "os_wl_ble_att_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 100000,
+          "id": "os_wl_wpan_rx_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.74,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.74,
+          "checksum": 0,
+          "id": "os_wl_wpan_rx_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 2.08,
+          "batch_mean_min_ns": 1.75,
+          "batch_mean_p50_ns": 2.04,
+          "batch_mean_p99_ns": 2.08,
+          "checksum": 100000,
+          "id": "os_wl_wwan_pdn_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.74,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.74,
+          "checksum": 0,
+          "id": "os_wl_wwan_pdn_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 13.5,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 13.5,
+          "checksum": 100000,
+          "id": "os_wl_tx_emit_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.74,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.74,
+          "checksum": 0,
+          "id": "os_wl_tx_emit_ok_reject"
+        }
+      ],
+      "flags": "gcc -O3 -march=native",
+      "source": "bench/alien_os/aliennet_wireless_c_ref.c"
+    },
+    "rust_o3": {
+      "codecs": [
+        {
+          "batch_mean_max_ns": 12.92,
+          "batch_mean_min_ns": 12.61,
+          "batch_mean_p50_ns": 12.62,
+          "batch_mean_p99_ns": 12.92,
+          "checksum": 20000,
+          "id": "wpa3_eapol_m3_parse_and_classify"
+        },
+        {
+          "batch_mean_max_ns": 194.4,
+          "batch_mean_min_ns": 86.32,
+          "batch_mean_p50_ns": 86.43,
+          "batch_mean_p99_ns": 194.4,
+          "checksum": 2560000,
+          "id": "ble_gatt_256b_fragment_and_reasm"
+        },
+        {
+          "batch_mean_max_ns": 509.17,
+          "batch_mean_min_ns": 170.65,
+          "batch_mean_p50_ns": 172.26,
+          "batch_mean_p99_ns": 509.17,
+          "checksum": 12800000,
+          "id": "wpan_iphc_1280b_decompress_and_12frag_reasm_1slot"
+        },
+        {
+          "batch_mean_max_ns": 360.05,
+          "batch_mean_min_ns": 202.9,
+          "batch_mean_p50_ns": 205.91,
+          "batch_mean_p99_ns": 360.05,
+          "checksum": 12800000,
+          "id": "wpan_iphc_1280b_decompress_and_12frag_reasm_4slots"
+        },
+        {
+          "batch_mean_max_ns": 215.92,
+          "batch_mean_min_ns": 100.05,
+          "batch_mean_p50_ns": 103.96,
+          "batch_mean_p99_ns": 215.92,
+          "checksum": 40000,
+          "id": "wwan_ntb16_1500b_4dgram_deframe"
+        },
+        {
+          "batch_mean_max_ns": 205.51,
+          "batch_mean_min_ns": 101.15,
+          "batch_mean_p50_ns": 102.26,
+          "batch_mean_p99_ns": 205.51,
+          "checksum": 40000,
+          "id": "wwan_ntb32_1500b_4dgram_deframe"
+        }
+      ],
+      "decision_kernel": [
+        {
+          "batch_mean_max_ns": 1.84,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.84,
+          "checksum": 100000,
+          "id": "os_wl_wifi_auth_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 14.06,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 14.06,
+          "checksum": 0,
+          "id": "os_wl_wifi_auth_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 100000,
+          "id": "os_wl_eapol_rx_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 13.81,
+          "batch_mean_min_ns": 1.75,
+          "batch_mean_p50_ns": 2.04,
+          "batch_mean_p99_ns": 13.81,
+          "checksum": 0,
+          "id": "os_wl_eapol_rx_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 100000,
+          "id": "os_wl_ble_att_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 0,
+          "id": "os_wl_ble_att_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 100000,
+          "id": "os_wl_wpan_rx_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 2.08,
+          "batch_mean_min_ns": 1.75,
+          "batch_mean_p50_ns": 2.04,
+          "batch_mean_p99_ns": 2.08,
+          "checksum": 0,
+          "id": "os_wl_wpan_rx_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 13.73,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 13.73,
+          "checksum": 100000,
+          "id": "os_wl_wwan_pdn_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 0,
+          "id": "os_wl_wwan_pdn_ok_reject"
+        },
+        {
+          "batch_mean_max_ns": 2.09,
+          "batch_mean_min_ns": 1.75,
+          "batch_mean_p50_ns": 2.04,
+          "batch_mean_p99_ns": 2.09,
+          "checksum": 100000,
+          "id": "os_wl_tx_emit_ok_accept"
+        },
+        {
+          "batch_mean_max_ns": 1.75,
+          "batch_mean_min_ns": 1.69,
+          "batch_mean_p50_ns": 1.7,
+          "batch_mean_p99_ns": 1.75,
+          "checksum": 0,
+          "id": "os_wl_tx_emit_ok_reject"
+        }
+      ],
+      "flags": "rustc -C opt-level=3 -C target-cpu=native",
+      "source": "bench/alien_os/aliennet_wireless_rs_ref.rs"
+    }
+  },
   "schema": "aliennet_wireless_bench_v1",
   "spec": "docs/ALIEN-OS-WIRELESS-DESIGN.md#8.2",
   "warmup_iters": 1000,
