@@ -745,13 +745,16 @@
            (o5 (fx+ o4 (fx* 8 n)))
            (o6 (fx+ o5 (fx* 4 (fx* n rw)))))
       (if (not (fx= o6 (len b))) (res/Err (corrupt "bad length"))
-        (let* ((offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
-               (ids (bytes-to-i64-vec b o4 n)))
+        (let* ((cents (bytes-to-f32-vec b o1 (fx* nl rw)))
+               (offs (bytes-to-i64-vec b o2 (fx+ nl 1)))
+               (ids (bytes-to-i64-vec b o4 n))
+               (flat (bytes-to-f32-vec b o5 (fx* n rw))))
           (cond
             ((not (and (fix-lanes-p offs 0) (offs-ok offs 0 nl n))) (res/Err (corrupt "bad list offsets")))
             ((not (fix-lanes-p ids 0)) (res/Err (corrupt "external id outside the 61-bit range")))
-            (t (res/Ok (make-bq1index (metric-of mc) mc dim nb n (imax 1 os) nl np (bytes-to-f32-vec b o1 (fx* nl rw)) offs
-                         ids (u8-of (sub b o3 o4)) rw (bytes-to-f32-vec b o5 (fx* n rw))))))))))
+            ((not (and (finite-vec-p cents) (finite-vec-p flat))) (res/Err (corrupt "non-finite float")))
+            (t (res/Ok (make-bq1index (metric-of mc) mc dim nb n (imax 1 os) nl np cents offs
+                         ids (u8-of (sub b o3 o4)) rw flat))))))))
 
   ;; Decode a PQ8 index, rejecting truncation, bad sizes or a broken seal.
   (def pq8-decode ((data str)) -> (res/Result Pq8Index dbt/DbErr)
@@ -782,8 +785,13 @@
            (o3 (fx+ o2 (fx* n m)))
            (o4 (fx+ o3 (fx* 8 n)))
            (o5 (fx+ o4 (fx* 4 nf))))
-      (cond
-        ((not (fx= o5 (len b))) (res/Err (corrupt "bad length")))
-        ((not (fix-lanes-p (bytes-to-i64-vec b o3 n) 0)) (res/Err (corrupt "external id outside the 61-bit range")))
-        (t (res/Ok (make-pq8index (metric-of mc) mc dim m ds srw n rr (bytes-to-f32-vec b o1 (fx* (fx* m 256) srw))
-                     (u8-of (sub b o2 o3)) (bytes-to-i64-vec b o3 n) rw (bytes-to-f32-vec b o4 nf))))))))
+      (if (not (fx= o5 (len b)))
+        (res/Err (corrupt "bad length"))
+        (let* ((cents (bytes-to-f32-vec b o1 (fx* (fx* m 256) srw)))
+               (ids (bytes-to-i64-vec b o3 n))
+               (flat (bytes-to-f32-vec b o4 nf)))
+          (cond
+            ((not (fix-lanes-p ids 0)) (res/Err (corrupt "external id outside the 61-bit range")))
+            ((not (and (finite-vec-p cents) (finite-vec-p flat))) (res/Err (corrupt "non-finite float")))
+            (t (res/Ok (make-pq8index (metric-of mc) mc dim m ds srw n rr cents
+                         (u8-of (sub b o2 o3)) ids rw flat)))))))))
