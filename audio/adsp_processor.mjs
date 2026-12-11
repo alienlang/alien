@@ -5,7 +5,11 @@ import {
   ADSP_ABI,
   ADSP_EV_STRIDE,
   ADSP_OK,
+  EV_FLAG_HEAD,
+  EV_FLAG_MEMBER,
+  EV_FLAG_SINGLE,
   EV_PARAM,
+  EV_PARAM_GROUP,
   GEN_MAX,
   GEN_MIN,
   classifyEventUnit,
@@ -223,6 +227,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._prodIdx = 0;
       this._consIdx = 0;
       this._mbBase = 0;
+      this._ringBase = 0;
+      this._ringMask = 0;
       this._bus = null;
       this._pendingGap = true;
       this._lastValidGen = -1;
@@ -249,6 +255,12 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._swapFadePos = 0;
       this._paramVals = null;
       this._paramHas = null;
+      this._mirrorCursorA = 0;
+      this._mirrorPoolA = null;
+      this._mirrorPoolB = null;
+      this._mirrorIn = null;
+      this._mirrorOut = null;
+      this._mirrorMem = null;
 
       this.processCalls = 0;
       this.postDisposeProcessCalls = 0;
@@ -456,6 +468,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           prodIdx: ((m.slab_offset >>> 0) + (m.header_offsets.prod >>> 0)) >>> 2,
           consIdx: ((m.slab_offset >>> 0) + (m.header_offsets.cons >>> 0)) >>> 2,
           mbBase: m.wasm_offsets.mailbox >>> 0,
+          ringBase: m.wasm_offsets.ring >>> 0,
+          ringMask: ((m.ring_cap >>> 0) - 1) >>> 0,
           bus,
           lead: 0,
           paramVals,
@@ -562,6 +576,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._prodIdx = s.prodIdx;
       this._consIdx = s.consIdx;
       this._mbBase = s.mbBase;
+      this._ringBase = s.ringBase;
+      this._ringMask = s.ringMask;
       this._bus = s.bus;
       this._lead = s.lead;
       this._paramVals = s.paramVals;
@@ -811,7 +827,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         return;
       }
 
-      // Build O(1) A-param-id -> B-param-id map by parameter name & replicate current snapshot to slot B.
+      // Build O(1) A-param-id -> B-param-id map by parameter name (or identity when manifests omit `params`)
+      // and replicate current parameter snapshot to slot B.
       const nParamsA = this._paramHas ? this._paramHas.length : 0;
       const paramMapAtoB = new Int32Array(nParamsA);
       paramMapAtoB.fill(-1);
@@ -837,6 +854,21 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
             }
           }
         }
+      } else {
+        const nCommon = nParamsA < sb.paramHas.length ? nParamsA : sb.paramHas.length;
+        for (let id = 0; id < nCommon; id++) {
+          paramMapAtoB[id] = id;
+          if (msg.replicateParams !== false && this._paramHas[id] && sb.paramHas[id] === 0) {
+            const v = this._paramVals[id];
+            if (Number.isFinite(v)) {
+              const rc = sb.ex.param_set(id, v) | 0;
+              if (rc === ADSP_OK) {
+                sb.paramVals[id] = v;
+                sb.paramHas[id] = 1;
+              }
+            }
+          }
+        }
       }
 
       // Zero incoming slot B's pre-allocated compensation delay line and arm 512-sample pre-roll.
@@ -848,6 +880,21 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._swapId = swapId;
       this._swapPrerollLeft = ADSP_RACK_LATENCY;
       this._swapFadePos = 0;
+
+      // Pre-allocate zero-GC fixed-capacity scratch pools for shared-mode SAB ring event mirroring during the swap window.
+      if (this._variant === "shared") {
+        const cap = this._ringCap;
+        if (!this._mirrorPoolA || this._mirrorPoolA.length < cap) {
+          this._mirrorPoolA = new Array(cap);
+          this._mirrorPoolB = new Array(cap);
+          for (let k = 0; k < cap; k++) {
+            this._mirrorPoolA[k] = { kind: 0, flags: 0, target: 0, when: 0, offset: 0, group: 0, value: 0 };
+            this._mirrorPoolB[k] = { kind: 0, flags: 0, target: 0, when: 0, offset: 0, group: 0, value: 0 };
+          }
+          this._mirrorMem = new Int32Array(cap);
+        }
+        this._mirrorCursorA = Atomics.load(this._hdrI32, this._consIdx) >>> 0;
+      }
 
       this.port.postMessage({
         type: "swap_accepted",
@@ -881,7 +928,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           if (members.length === 1) {
             mapped.push({ kind: EV_PARAM, flags: EV_FLAG_SINGLE, target: members[0].target, offset: members[0].offset, group: 0, value: members[0].value });
           } else if (members.length > 1) {
-            mapped.push({ kind: EV_PARAM_GROUP, flags: EV_FLAG_HEAD, target: head.target, offset: head.offset, group: members.length, value: head.value });
+            mapped.push({ kind: EV_PARAM_GROUP, flags: EV_FLAG_HEAD, target: head.target, offset: head.offset, group: members.length + 1, value: head.value });
             for (const mm of members) mapped.push(mm);
           }
         } else if (head.kind === EV_PARAM) {
@@ -911,17 +958,208 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         for (let j = 0; j < sz; j++) {
           const e = mapped[i + j];
           writeEventRecord(dv, mb + (i + j) * ADSP_EV_STRIDE, e.kind, e.flags, e.target, when, e.group, e.value);
-          if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
-            sb.paramVals[e.target] = e.value;
-            sb.paramHas[e.target] = 1;
-          }
         }
         lead = eff;
         i += sz;
       }
       if ((sb.ex.ring_push_n(n) | 0) === ADSP_OK) {
         sb.lead = lead;
+        for (let k = 0; k < n; k++) {
+          const e = mapped[k];
+          if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
+            sb.paramVals[e.target] = e.value;
+            sb.paramHas[e.target] = 1;
+          }
+        }
       }
+    }
+
+    // Zero-allocation steady-state shared-mode parameter tracker so _handleSwap snapshots live SAB params.
+    _trackSharedParams() {
+      if (this._variant !== "shared" || !this._paramVals) return;
+      const a = this._hdrI32;
+      const prodA = Atomics.load(a, this._prodIdx) >>> 0;
+      const consA = Atomics.load(a, this._consIdx) >>> 0;
+      let cursor = this._shadowCursorA === undefined ? consA : (this._shadowCursorA >>> 0);
+      if (((prodA - cursor) >>> 0) > this._ringCap) cursor = consA;
+      const n = (prodA - cursor) >>> 0;
+      if (n === 0 || n > this._ringCap) return;
+      const dvA = this._mbDv;
+      const rBaseA = this._ringBase;
+      const rMaskA = this._ringMask;
+      const pv = this._paramVals;
+      const ph = this._paramHas;
+      const np = pv.length;
+      for (let k = 0; k < n; k++) {
+        const off = rBaseA + (((cursor + k) & rMaskA) >>> 0) * ADSP_EV_STRIDE;
+        const kind = dvA.getUint16(off + 0, true);
+        if (kind === EV_PARAM) {
+          const tgt = dvA.getUint32(off + 4, true);
+          if (tgt < np) {
+            pv[tgt] = dvA.getFloat64(off + 16, true);
+            ph[tgt] = 1;
+          }
+        }
+      }
+      this._shadowCursorA = prodA;
+    }
+
+    // Zero-allocation shared-mode SAB ring event mirroring from Slot A -> Slot B during the swap window.
+    // Commits `_mirrorCursorA` and `sb.paramVals` ONLY after confirming Slot B ring capacity (no dropped batches).
+    _mirrorSharedEventsToSlotB() {
+      const sb = this._slotB;
+      if (!sb || this._variant !== "shared" || sb.variant !== "shared") return;
+      const a = this._hdrI32;
+      const prodA = Atomics.load(a, this._prodIdx) >>> 0;
+      const consA = Atomics.load(a, this._consIdx) >>> 0;
+      let cursor = this._mirrorCursorA >>> 0;
+      if (((prodA - cursor) >>> 0) > this._ringCap) cursor = consA;
+      const n = (prodA - cursor) >>> 0;
+      if (n === 0 || n > this._ringCap) return;
+
+      const dvA = this._mbDv;
+      const rBaseA = this._ringBase;
+      const rMaskA = this._ringMask;
+      const poolA = this._mirrorPoolA;
+      const poolB = this._mirrorPoolB;
+      const memBuf = this._mirrorMem;
+
+      for (let k = 0; k < n; k++) {
+        const off = rBaseA + (((cursor + k) & rMaskA) >>> 0) * ADSP_EV_STRIDE;
+        const rec = poolA[k];
+        rec.kind = dvA.getUint16(off + 0, true);
+        rec.flags = dvA.getUint16(off + 2, true);
+        rec.target = dvA.getUint32(off + 4, true);
+        rec.when = dvA.getUint32(off + 8, true);
+        rec.group = dvA.getUint32(off + 12, true);
+        rec.value = dvA.getFloat64(off + 16, true);
+      }
+
+      const mA = this._manifest;
+      const mB = sb.manifest;
+      const pMap = this._paramMapAtoB;
+      const posA = this._ex.position() >>> 0;
+      const posB = sb.ex.position() >>> 0;
+      const gbB = mB.group_cap | 0;
+      let outCnt = 0;
+      let si = 0;
+      while (si < n) {
+        const sz = classifyEventUnit(mA, poolA, si, false, n);
+        if (sz <= 0) {
+          si++;
+          continue;
+        }
+        const head = poolA[si];
+        const delta = (head.when - posA) | 0;
+        const whenB = (posB + (delta > 0 ? delta : 0)) >>> 0;
+
+        if (head.kind === EV_PARAM_GROUP) {
+          let mCnt = 0;
+          for (let j = 1; j < sz; j++) {
+            const m = poolA[si + j];
+            if (pMap && m.target >= 0 && m.target < pMap.length && pMap[m.target] >= 0) {
+              memBuf[mCnt++] = si + j;
+            }
+          }
+          if (mCnt === 1 && outCnt < poolB.length) {
+            const m = poolA[memBuf[0]];
+            const tgt = pMap[m.target];
+            const dst = poolB[outCnt++];
+            dst.kind = EV_PARAM;
+            dst.flags = EV_FLAG_SINGLE;
+            dst.target = tgt;
+            dst.when = whenB;
+            dst.group = 0;
+            dst.value = m.value;
+          } else if (mCnt > 1 && (mCnt + 1) <= gbB && outCnt + 1 + mCnt <= poolB.length) {
+            const dstH = poolB[outCnt++];
+            dstH.kind = EV_PARAM_GROUP;
+            dstH.flags = EV_FLAG_HEAD;
+            dstH.target = head.target;
+            dstH.when = whenB;
+            dstH.group = mCnt + 1;
+            dstH.value = head.value;
+            for (let j = 0; j < mCnt; j++) {
+              const m = poolA[memBuf[j]];
+              const tgt = pMap[m.target];
+              const dstM = poolB[outCnt++];
+              dstM.kind = EV_PARAM;
+              dstM.flags = EV_FLAG_MEMBER;
+              dstM.target = tgt;
+              dstM.when = whenB;
+              dstM.group = 0;
+              dstM.value = m.value;
+            }
+          } else if (mCnt > 1 && (mCnt + 1) > gbB && outCnt + mCnt <= poolB.length) {
+            // Downgrade oversized EV_PARAM_GROUP into valid individual EV_PARAM records for Slot B.
+            for (let j = 0; j < mCnt; j++) {
+              const m = poolA[memBuf[j]];
+              const tgt = pMap[m.target];
+              const dstM = poolB[outCnt++];
+              dstM.kind = EV_PARAM;
+              dstM.flags = EV_FLAG_SINGLE;
+              dstM.target = tgt;
+              dstM.when = whenB;
+              dstM.group = 0;
+              dstM.value = m.value;
+            }
+          }
+        } else if (head.kind === EV_PARAM) {
+          if (pMap && head.target >= 0 && head.target < pMap.length && pMap[head.target] >= 0 && outCnt < poolB.length) {
+            const tgt = pMap[head.target];
+            const dst = poolB[outCnt++];
+            dst.kind = EV_PARAM;
+            dst.flags = EV_FLAG_SINGLE;
+            dst.target = tgt;
+            dst.when = whenB;
+            dst.group = 0;
+            dst.value = head.value;
+          }
+        } else if (outCnt + sz <= poolB.length) {
+          const baseOut = outCnt;
+          for (let j = 0; j < sz; j++) {
+            const src = poolA[si + j];
+            const dst = poolB[outCnt++];
+            dst.kind = src.kind;
+            dst.flags = src.flags;
+            dst.target = src.target;
+            dst.when = whenB;
+            dst.group = src.group;
+            dst.value = src.value;
+          }
+          if (classifyEventUnit(mB, poolB, baseOut, false, outCnt) !== sz) {
+            outCnt = baseOut;
+          }
+        }
+        si += sz;
+      }
+
+      if (outCnt === 0) {
+        this._mirrorCursorA = prodA;
+        return;
+      }
+      const bI32 = sb.hdrI32;
+      const prodB = Atomics.load(bI32, sb.prodIdx) >>> 0;
+      const consB = Atomics.load(bI32, sb.consIdx) >>> 0;
+      const usedB = (prodB - consB) >>> 0;
+      if (usedB > sb.ringCap || (sb.ringCap - usedB) < outCnt) {
+        // Slot B ring temporarily full: leave `_mirrorCursorA` unchanged to retry on the next quantum.
+        return;
+      }
+      const dvB = sb.mbDv;
+      const rBaseB = sb.ringBase;
+      const rMaskB = sb.ringMask;
+      for (let k = 0; k < outCnt; k++) {
+        const e = poolB[k];
+        const off = rBaseB + (((prodB + k) & rMaskB) >>> 0) * ADSP_EV_STRIDE;
+        writeEventRecord(dvB, off, e.kind, e.flags, e.target, e.when, e.group, e.value);
+        if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
+          sb.paramVals[e.target] = e.value;
+          sb.paramHas[e.target] = 1;
+        }
+      }
+      Atomics.store(bI32, sb.prodIdx, (prodB + outCnt) | 0);
+      this._mirrorCursorA = prodA;
     }
 
     _handleAnswer(events) {
@@ -1103,7 +1341,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         }
       }
 
-      // 3. Execute kernel(s) and apply rack compensation delay / dual-slot raised-cosine hot-swap.
+      // 3. Track shared-mode SAB params & mirror events to incoming Slot B before Slot A drains them.
+      if (this._variant === "shared") {
+        this._trackSharedParams();
+        if (this._slotB !== null) this._mirrorSharedEventsToSlotB();
+      }
       this.kernelCalls++;
       const rc = this._ex.process(frames) | 0;
       if (rc < 0) {
