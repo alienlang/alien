@@ -1,40 +1,24 @@
 // examples/alien_os/desktop/web/desktop_media_bridge.mjs -- OPFS storage adapter, W6 DecoderPoolController,
-// camera snapshot / live gallery / verified PNG export, and fail-closed SHA-256 Blob-pinned Worker/Worklet bridge.
+// camera/PNG bridge, V2 MediaSlotState lifecycle (M-HW-STOP), 44.1->48 kHz broker resampler, and lazy ADSP observer.
 // Zero DOM HTML sinks (no innerHTML/outerHTML/insertAdjacentHTML); <= 520 LOC.
 
 import { encodeSyntheticSnapshotPng, workerRpc } from './desktop_worker.mjs';
 import { isSafeInt } from './desktop_wm_input.mjs';
 
-const HEX64_RE = /^[0-9a-f]{64}$/;
-const TD_STRICT = new TextDecoder('utf-8', { fatal: true });
-
+const HEX64_RE = /^[0-9a-f]{64}$/, TD_STRICT = new TextDecoder('utf-8', { fatal: true }), STATIC_OR_DYN_IMPORT_RE = /(?:^|[^\w$.])import(?:\s+[\w*{'"\n]|\s*\()/m;
 function createPinnedModuleUrl(bytes, fallbackPath) {
-  if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__) {
-    return { url: URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' })), revoke: true };
-  }
-  if (globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__ || typeof URL?.createObjectURL !== 'function') {
-    return { url: fallbackPath, revoke: false };
-  }
+  if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__) return { url: URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' })), revoke: true };
+  if (globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__ || typeof URL?.createObjectURL !== 'function') return { url: fallbackPath, revoke: false };
   return null;
 }
-
-function shimAuthGuard(shim, ep0) {
-  return () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === ep0;
-}
-
+const shimAuthGuard = (shim, ep0) => () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === ep0;
 export const SEEDED_PHOTOS = [
   { id: 1, name: 'sunrise.png', tag: 'warm', rgba: 0xe87e38ff, content: 'Golden sunrise over bay' },
   { id: 2, name: 'coastline.png', tag: 'ocean', rgba: 0x2698b8ff, content: 'Pacific rocky coast' },
   { id: 7, name: 'beach.png', tag: 'sand', rgba: 0xd8b65cff, content: 'Low tide sandbar' },
   { id: 9, name: 'mountains.png', tag: 'alpine', rgba: 0x6e7ec6ff, content: 'High ridge summit' },
 ];
-
-export async function sha256HexBrowser(bytes) {
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-// Verify 8-byte PNG signature (\x89PNG\r\n\x1a\n), IHDR chunk (len=13, 1..2048 dims) and IEND trailer.
+export async function sha256HexBrowser(bytes) { return [...new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); }
 export function verifyPngBytes(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.length < 45) return { ok: false, reason: 'buffer too small for PNG' };
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -46,16 +30,8 @@ export function verifyPngBytes(bytes) {
   return { ok: true, w, h, bytes: bytes.length };
 }
 
-// OPFS persistence adapter for AlienFiles & AlienPic with graceful RAM fallback and strict framed_ro fencing.
 export class OpfsPhotoStore {
-  constructor(opts = {}) {
-    this.readOnly = Boolean(opts.readOnly);
-    this.backend = this.readOnly ? 'fenced-ro' : 'memory';
-    this.items = SEEDED_PHOTOS.map((p) => ({ ...p }));
-    this._pngBlobs = new Map();
-    this._nextId = 20;
-    this._dir = null;
-  }
+  constructor(opts = {}) { Object.assign(this, { readOnly: Boolean(opts.readOnly), backend: opts.readOnly ? 'fenced-ro' : 'memory', items: SEEDED_PHOTOS.map((p) => ({ ...p })), _pngBlobs: new Map(), _nextId: 20, _dir: null }); }
   setReadOnly(flag) { if (flag) { this.readOnly = true; this._dir = null; this.backend = 'fenced-ro'; } }
   async init() {
     if (this.readOnly) { this._dir = null; return (this.backend = 'fenced-ro'); }
@@ -65,13 +41,8 @@ export class OpfsPhotoStore {
       try {
         const parsed = JSON.parse(await (await (await this._dir.getFileHandle('files_index.json', { create: false })).getFile()).text());
         if (Array.isArray(parsed) && parsed.length > 0) {
-          this.items = parsed.slice(0, 24).map((it) => ({
-            id: Number(it.id) || this._nextId++, name: String(it.name || 'item.txt').slice(0, 20),
-            tag: String(it.tag || 'saved').slice(0, 10), rgba: (Number(it.rgba) || 0x58a6ffff) >>> 0,
-            content: String(it.content || '').slice(0, 120),
-          }));
-          const maxId = this.items.reduce((m, it) => Math.max(m, it.id), 19);
-          this._nextId = Math.max(this._nextId, maxId + 1);
+          this.items = parsed.slice(0, 24).map((it) => ({ id: Number(it.id) || this._nextId++, name: String(it.name || 'item.txt').slice(0, 20), tag: String(it.tag || 'saved').slice(0, 10), rgba: (Number(it.rgba) || 0x58a6ffff) >>> 0, content: String(it.content || '').slice(0, 120) }));
+          this._nextId = Math.max(this._nextId, this.items.reduce((m, it) => Math.max(m, it.id), 19) + 1);
         }
       } catch (_) { await this._flush(); }
       this.backend = 'opfs';
@@ -81,99 +52,53 @@ export class OpfsPhotoStore {
   _checkAuth(authOk) { return !this.readOnly && (typeof authOk !== 'function' || authOk()); }
   async _flush(items = this.items, dir = this._dir) {
     if (this.readOnly || !dir) return;
-    try {
-      const w = await (await dir.getFileHandle('files_index.json', { create: true })).createWritable();
-      await w.write(JSON.stringify(items));
-      await w.close();
-    } catch (_) { this.backend = 'memory'; this._dir = null; }
+    try { const w = await (await dir.getFileHandle('files_index.json', { create: true })).createWritable(); await w.write(JSON.stringify(items)); await w.close(); } catch (_) { this.backend = 'memory'; this._dir = null; }
   }
   list() { return this.items.map((it) => ({ ...it })); }
   listPhotos() { return this.items.filter((it) => String(it.name || '').toLowerCase().endsWith('.png')).map((it) => ({ ...it })); }
-  _findIndex(idOrName) {
-    if (typeof idOrName === 'number') return this.items.findIndex((it) => it.id === idOrName);
-    const key = String(idOrName || '');
-    return this.items.findIndex((it) => it.name === key);
-  }
-  getItem(idOrName) { const idx = this._findIndex(idOrName); return idx >= 0 ? { ...this.items[idx] } : null; }
-  getPngBytes(idOrName) {
-    const idx = this._findIndex(idOrName);
-    const raw = idx >= 0 ? this._pngBlobs.get(this.items[idx].id) : null;
-    return raw ? raw.slice() : null;
-  }
+  _findIndex(k) { return typeof k === 'number' ? this.items.findIndex((it) => it.id === k) : this.items.findIndex((it) => it.name === String(k || '')); }
+  getItem(k) { const idx = this._findIndex(k); return idx >= 0 ? { ...this.items[idx] } : null; }
+  getPngBytes(k) { const idx = this._findIndex(k); const raw = idx >= 0 ? this._pngBlobs.get(this.items[idx].id) : null; return raw ? raw.slice() : null; }
   async addItem(name, tag = 'saved', rgba = 0x58a6ffff, content = '', pngBytes = null, authOk = null) {
     if (!this._checkAuth(authOk)) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro or fenced authority refuses OPFS writes' };
-    const clean = String(name || 'note.png').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20);
-    const id = this._nextId++;
-    const item = { id, name: clean, tag: String(tag).slice(0, 10), rgba: rgba >>> 0, content: String(content || '').slice(0, 120) };
-    const nextItems = [...this.items, item];
-    const dir = this._dir;
+    const id = this._nextId++, dir = this._dir, item = { id, name: String(name || 'note.png').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20), tag: String(tag).slice(0, 10), rgba: rgba >>> 0, content: String(content || '').slice(0, 120) };
     let blobWritten = false;
     if (pngBytes instanceof Uint8Array && pngBytes.length > 0 && dir) {
-      try {
-        const fw = await (await dir.getFileHandle(`blob_${id}.png`, { create: true })).createWritable();
-        await fw.write(pngBytes); await fw.close();
-        blobWritten = true;
-      } catch (_) {}
-      if (!this._checkAuth(authOk)) {
-        if (blobWritten && !this.readOnly) { try { await dir.removeEntry(`blob_${id}.png`); } catch (_) {} }
-        return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS blob write' };
-      }
+      try { const fw = await (await dir.getFileHandle(`blob_${id}.png`, { create: true })).createWritable(); await fw.write(pngBytes); await fw.close(); blobWritten = true; } catch (_) {}
+      if (!this._checkAuth(authOk)) { if (blobWritten && !this.readOnly) { try { await dir.removeEntry(`blob_${id}.png`); } catch (_) {} } return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS blob write' }; }
     }
-    await this._flush(nextItems, dir);
-    if (!this._checkAuth(authOk)) {
-      if (dir && !this.readOnly) {
-        if (blobWritten) { try { await dir.removeEntry(`blob_${id}.png`); } catch (_) {} }
-        try { await this._flush(this.items, dir); } catch (_) {}
-      }
-      return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS add' };
-    }
-    this.items.push(item);
-    if (pngBytes instanceof Uint8Array && pngBytes.length > 0) this._pngBlobs.set(id, pngBytes.slice());
+    await this._flush([...this.items, item], dir);
+    if (!this._checkAuth(authOk)) { if (dir && !this.readOnly) { if (blobWritten) { try { await dir.removeEntry(`blob_${id}.png`); } catch (_) {} } try { await this._flush(this.items, dir); } catch (_) {} } return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS add' }; }
+    this.items.push(item); if (pngBytes instanceof Uint8Array && pngBytes.length > 0) this._pngBlobs.set(id, pngBytes.slice());
     return { ...item };
   }
-  async updateItem(idOrName, updates = {}, authOk = null) {
+  async updateItem(k, updates = {}, authOk = null) {
     if (!this._checkAuth(authOk)) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro or fenced authority refuses OPFS writes' };
-    const idx = this._findIndex(idOrName);
-    if (idx < 0) return { ok: false, code: 'ERR_ARG', detail: 'item not found' };
-    const nextItem = { ...this.items[idx] };
+    const idx = this._findIndex(k); if (idx < 0) return { ok: false, code: 'ERR_ARG', detail: 'item not found' };
+    const nextItem = { ...this.items[idx] }, dir = this._dir;
     if (typeof updates.content === 'string') nextItem.content = updates.content.replace(/[^\x20-\x7e]/g, ' ').slice(0, 120);
     if (typeof updates.tag === 'string') nextItem.tag = updates.tag.slice(0, 10);
     if (typeof updates.rgba === 'number') nextItem.rgba = updates.rgba >>> 0;
     if (typeof updates.name === 'string' && updates.name.trim().length > 0) nextItem.name = updates.name.trim().replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20);
-    const nextItems = this.items.map((it, i) => (i === idx ? nextItem : it));
-    const dir = this._dir;
-    await this._flush(nextItems, dir);
-    if (!this._checkAuth(authOk)) {
-      if (dir && !this.readOnly) { try { await this._flush(this.items, dir); } catch (_) {} }
-      return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS update' };
-    }
-    const curIdx = this._findIndex(nextItem.id);
-    if (curIdx >= 0) this.items[curIdx] = nextItem;
+    await this._flush(this.items.map((it, i) => (i === idx ? nextItem : it)), dir);
+    if (!this._checkAuth(authOk)) { if (dir && !this.readOnly) { try { await this._flush(this.items, dir); } catch (_) {} } return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS update' }; }
+    const curIdx = this._findIndex(nextItem.id); if (curIdx >= 0) this.items[curIdx] = nextItem;
     return { ok: true, item: { ...nextItem } };
   }
-  async deleteItem(idOrName, authOk = null) {
+  async deleteItem(k, authOk = null) {
     if (!this._checkAuth(authOk)) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro or fenced authority refuses OPFS writes' };
-    const idx = this._findIndex(idOrName);
-    if (idx < 0) return { ok: false, code: 'ERR_ARG', detail: 'item not found' };
-    const deleted = { ...this.items[idx] };
-    const nextItems = this.items.filter((_, i) => i !== idx);
-    const dir = this._dir;
-    await this._flush(nextItems, dir);
-    if (!this._checkAuth(authOk)) {
-      if (dir && !this.readOnly) { try { await this._flush(this.items, dir); } catch (_) {} }
-      return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS delete' };
-    }
-    const curIdx = this._findIndex(deleted.id);
-    if (curIdx >= 0) this.items.splice(curIdx, 1);
-    this._pngBlobs.delete(deleted.id);
-    if (dir && !this.readOnly) { try { await dir.removeEntry(`blob_${deleted.id}.png`); } catch (_) {} }
+    const idx = this._findIndex(k); if (idx < 0) return { ok: false, code: 'ERR_ARG', detail: 'item not found' };
+    const deleted = { ...this.items[idx] }, dir = this._dir;
+    await this._flush(this.items.filter((_, i) => i !== idx), dir);
+    if (!this._checkAuth(authOk)) { if (dir && !this.readOnly) { try { await this._flush(this.items, dir); } catch (_) {} } return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS delete' }; }
+    const curIdx = this._findIndex(deleted.id); if (curIdx >= 0) this.items.splice(curIdx, 1);
+    this._pngBlobs.delete(deleted.id); if (dir && !this.readOnly) { try { await dir.removeEntry(`blob_${deleted.id}.png`); } catch (_) {} }
     return { ok: true, deleted };
   }
 }
 
-// Falsifiable W6 Decoder Pool Controller (Section 11.3 W6).
 export class DecoderPoolController {
-  constructor(maxRetiring = 2) { this.maxRetiring = maxRetiring; this.retiringSlots = 0; this.activeJobId = 0; this.completedCount = 0; this.abortedCount = 0; }
+  constructor(maxRetiring = 2) { Object.assign(this, { maxRetiring, retiringSlots: 0, activeJobId: 0, completedCount: 0, abortedCount: 0 }); }
   canAdmit() { return this.activeJobId === 0 && this.retiringSlots < this.maxRetiring; }
   startJob(jobId) { if (!this.canAdmit()) return false; this.activeJobId = jobId; return true; }
   completeJob(jobId) { if (this.activeJobId !== jobId) return false; this.activeJobId = 0; this.completedCount++; return true; }
@@ -181,55 +106,34 @@ export class DecoderPoolController {
   onRetiringSettled() { if (this.retiringSlots <= 0) return false; this.retiringSlots--; return true; }
 }
 
-// Build a verified downloadable PNG Blob for AlienPic export (checks PNG magic + IHDR + IEND).
 export function buildExportPngBlob(store, item, lastSnap = null) {
   let png = (item && store) ? store.getPngBytes(item.id) : null;
   if (!png && lastSnap?.pngBytes instanceof Uint8Array) png = lastSnap.pngBytes.slice();
   if (!png) png = encodeSyntheticSnapshotPng(32, 24, (item?.id || lastSnap?.frame || 1) & 0xff);
-  const chk = verifyPngBytes(png);
-  if (!chk.ok) return { ok: false, code: 'ERR_CORRUPT', detail: chk.reason };
-  const rawName = item?.name || `alien_pic_${lastSnap?.frame || 1}.png`;
-  const filename = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName}.png`;
-  const blob = typeof Blob === 'function' ? new Blob([png], { type: 'image/png' }) : null;
-  return { ok: true, filename, bytes: png, blob, size: png.length, w: chk.w, h: chk.h, validPng: true };
+  const chk = verifyPngBytes(png); if (!chk.ok) return { ok: false, code: 'ERR_CORRUPT', detail: chk.reason };
+  const rawName = item?.name || `alien_pic_${lastSnap?.frame || 1}.png`, filename = rawName.toLowerCase().endsWith('.png') ? rawName : `${rawName}.png`;
+  return { ok: true, filename, bytes: png, blob: typeof Blob === 'function' ? new Blob([png], { type: 'image/png' }) : null, size: png.length, w: chk.w, h: chk.h, validPng: true };
 }
 
-// AlienFiles OPFS CRUD + Open-in-Pic handoff + AlienPic verified PNG export helpers.
 export async function createFilesEntryViaBridge(shim, rawName, content = '') {
-  const authOk = shimAuthGuard(shim, shim.authEpoch);
-  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
-  const clean = String(rawName || '').trim() || `note_${shim.opfs.list().length + 1}.txt`;
-  const added = await shim.opfs.addItem(clean, 'user', 0x3fb950ff, content, null, authOk);
-  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
-  if (!added || added.ok === false) return added || { ok: false, code: 'ERR_STATE' };
-  shim.filesInputActive = false; shim.filesNewName = '';
-  shim.selectedFileIdx = Math.max(0, shim.opfs.list().length - 1);
-  shim._refreshAppFrame('alien-files');
-  if (shim.appWindows.has('alien-pic')) shim._refreshAppFrame('alien-pic');
-  shim._notifyStatus(`Created ${added.name} (${shim.opfs.backend})`);
-  return { ok: true, item: added };
+  const authOk = shimAuthGuard(shim, shim.authEpoch); if (!authOk()) return { ok: false, code: 'ERR_STATE' };
+  const added = await shim.opfs.addItem(String(rawName || '').trim() || `note_${shim.opfs.list().length + 1}.txt`, 'user', 0x3fb950ff, content, null, authOk);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' }; if (!added || added.ok === false) return added || { ok: false, code: 'ERR_STATE' };
+  shim.filesInputActive = false; shim.filesNewName = ''; shim.selectedFileIdx = Math.max(0, shim.opfs.list().length - 1);
+  shim._refreshAppFrame('alien-files'); if (shim.appWindows.has('alien-pic')) shim._refreshAppFrame('alien-pic');
+  shim._notifyStatus(`Created ${added.name} (${shim.opfs.backend})`); return { ok: true, item: added };
 }
 
 export async function saveFileEditViaBridge(shim, newContent, targetIdOrName) {
-  const authOk = shimAuthGuard(shim, shim.authEpoch);
-  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
-  const items = shim.opfs.list();
-  const key = targetIdOrName !== undefined ? targetIdOrName : items[shim.selectedFileIdx]?.id;
-  if (key === undefined) return { ok: false, code: 'ERR_ARG' };
-  const res = await shim.opfs.updateItem(key, { content: String(newContent ?? '') }, authOk);
-  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
-  if (!res.ok) return res;
-  shim.filesEditActive = false; shim.filesEditDraft = '';
-  shim._refreshAppFrame('alien-files');
-  shim._notifyStatus(`Saved ${res.item.name}`);
-  return res;
+  const authOk = shimAuthGuard(shim, shim.authEpoch); if (!authOk()) return { ok: false, code: 'ERR_STATE' };
+  const key = targetIdOrName !== undefined ? targetIdOrName : shim.opfs.list()[shim.selectedFileIdx]?.id; if (key === undefined) return { ok: false, code: 'ERR_ARG' };
+  const res = await shim.opfs.updateItem(key, { content: String(newContent ?? '') }, authOk); if (!authOk()) return { ok: false, code: 'ERR_STATE' }; if (!res.ok) return res;
+  shim.filesEditActive = false; shim.filesEditDraft = ''; shim._refreshAppFrame('alien-files'); shim._notifyStatus(`Saved ${res.item.name}`); return res;
 }
 
 export async function deleteFilesEntryViaBridge(shim, target) {
-  const authOk = shimAuthGuard(shim, shim.authEpoch);
-  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
-  const items = shim.opfs.list();
-  let key;
+  const authOk = shimAuthGuard(shim, shim.authEpoch); if (!authOk()) return { ok: false, code: 'ERR_STATE' };
+  const items = shim.opfs.list(); let key;
   if (target === undefined) key = items[shim.selectedFileIdx]?.id;
   else if (target && typeof target === 'object') {
     if (Object.prototype.hasOwnProperty.call(target, 'id')) key = isSafeInt(target.id) ? target.id : undefined;
@@ -238,138 +142,82 @@ export async function deleteFilesEntryViaBridge(shim, target) {
   } else if (typeof target === 'number') key = isSafeInt(target) ? target : undefined;
   else if (typeof target === 'string') key = target;
   if (key === undefined) return { ok: false, code: 'ERR_ARG' };
-  const res = await shim.opfs.deleteItem(key, authOk);
-  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
-  if (!res.ok) return res;
+  const res = await shim.opfs.deleteItem(key, authOk); if (!authOk()) return { ok: false, code: 'ERR_STATE' }; if (!res.ok) return res;
   shim.filesEditActive = false; shim.filesEditDraft = '';
-  const rem = shim.opfs.list().length;
-  shim.selectedFileIdx = rem > 0 ? Math.min(shim.selectedFileIdx, rem - 1) : 0;
-  shim._refreshAppFrame('alien-files');
-  if (shim.appWindows.has('alien-pic')) shim._refreshAppFrame('alien-pic');
-  shim._notifyStatus(`Deleted ${res.deleted.name}`);
-  return res;
+  const rem = shim.opfs.list().length; shim.selectedFileIdx = rem > 0 ? Math.min(shim.selectedFileIdx, rem - 1) : 0;
+  shim._refreshAppFrame('alien-files'); if (shim.appWindows.has('alien-pic')) shim._refreshAppFrame('alien-pic');
+  shim._notifyStatus(`Deleted ${res.deleted.name}`); return res;
 }
 
 export function exportCurrentPngViaBridge(shim) {
   if (shim.halted || shim.framedRo || shim.locked) return { ok: false, code: 'ERR_STATE' };
-  const exp = buildExportPngBlob(shim.opfs, shim._activePicItem(), shim.lastSnap);
-  if (!exp.ok) return exp;
+  const exp = buildExportPngBlob(shim.opfs, shim._activePicItem(), shim.lastSnap); if (!exp.ok) return exp;
   shim.lastExportedPng = { filename: exp.filename, size: exp.size, w: exp.w, h: exp.h, validPng: true, bytes: exp.bytes, blob: exp.blob };
-  if (typeof document !== 'undefined' && typeof URL?.createObjectURL === 'function' && exp.blob) {
-    try { const href = URL.createObjectURL(exp.blob); URL.revokeObjectURL(href); } catch (_) {}
-  }
-  shim._notifyStatus(`Exported ${exp.filename} (${exp.size} B PNG)`);
-  return exp;
+  if (typeof document !== 'undefined' && typeof URL?.createObjectURL === 'function' && exp.blob) { try { const h = URL.createObjectURL(exp.blob); URL.revokeObjectURL(h); } catch (_) {} }
+  shim._notifyStatus(`Exported ${exp.filename} (${exp.size} B PNG)`); return exp;
 }
 
-// Decode AlienFiles thumbnail tiles through certified dom=17 ui_decode.wasm Worker under W6 admission + timeout cleanup.
 export async function decodeFilesTilesViaBridge(shim) {
-  const ep0 = shim.authEpoch;
-  const stillOk = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === ep0;
-  const dec = await shim.ensureCertifiedWorker('ui-decode');
-  if (!stillOk()) return 0;
-  const w = dec && shim.workers.get('ui-decode');
-  if (!w) return 0;
-  const items = shim.opfs.list();
-  let okCount = 0;
+  const stillOk = shimAuthGuard(shim, shim.authEpoch), dec = await shim.ensureCertifiedWorker('ui-decode'); if (!stillOk()) return 0;
+  const w = dec && shim.workers.get('ui-decode'); if (!w) return 0;
+  const items = shim.opfs.list(); let okCount = 0;
   for (let i = 0; i < Math.min(4, items.length); i++) {
-    const jobId = shim._workerReqSeq++;
-    if (!shim.decoderPool.startJob(jobId)) break;
+    const jobId = shim._workerReqSeq++; if (!shim.decoderPool.startJob(jobId)) break;
     try {
-      const res = await workerRpc(
-        w, { type: 'decode_tile', reqId: jobId, tileId: items[i].id, w: 96, h: 64 }, null,
-        (d) => d.reqId === jobId && (d.type === 'tile_ok' || d.type === 'tile_err'), shim.workerRpcTimeoutMs,
-      );
-      if (res.type === 'tile_ok' && shim.workers.get('ui-decode') === w && stillOk()) {
-        shim.decoderPool.completeJob(jobId); okCount++;
-      } else {
-        if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled();
-        shim._retireWorker('ui-decode', w); break;
-      }
-    } catch (_) {
-      if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled();
-      shim._retireWorker('ui-decode', w); break;
-    }
+      const res = await workerRpc(w, { type: 'decode_tile', reqId: jobId, tileId: items[i].id, w: 96, h: 64 }, null, (d) => d.reqId === jobId && (d.type === 'tile_ok' || d.type === 'tile_err'), shim.workerRpcTimeoutMs);
+      if (res.type === 'tile_ok' && shim.workers.get('ui-decode') === w && stillOk()) { shim.decoderPool.completeJob(jobId); okCount++; }
+      else { if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled(); shim._retireWorker('ui-decode', w); break; }
+    } catch (_) { if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled(); shim._retireWorker('ui-decode', w); break; }
   }
   if (stillOk()) shim.decodedTiles = okCount;
   return stillOk() ? okCount : 0;
 }
 
-// Camera snapshot pipeline with authEpoch/SAK race fences, dom=17 PNG decode, scrub-and-drop & OPFS gallery save.
 export async function captureCameraSnapshotViaBridge(shim) {
   if (shim.destroyed || shim.halted || shim.framedRo || shim.locked || !shim.camLive) return { ok: false, code: 'ERR_STATE' };
-  const snapEpoch = shim.authEpoch;
-  const stillValid = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.camLive && shim.authEpoch === snapEpoch;
-  const nextFrame = shim.camFrames + 1, inW = 32, inH = 24;
-  const png = encodeSyntheticSnapshotPng(inW, inH, nextFrame);
+  const snapEpoch = shim.authEpoch, stillValid = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.camLive && shim.authEpoch === snapEpoch;
+  const nextFrame = shim.camFrames + 1, inW = 32, inH = 24, png = encodeSyntheticSnapshotPng(inW, inH, nextFrame);
   if (!verifyPngBytes(png).ok) return { ok: false, code: 'ERR_CORRUPT' };
   let rgba = 0x4b8ec4ff, pw = inW, ph = inH, viaWorker = false;
-  const dec = await shim.ensureCertifiedWorker('ui-decode');
-  if (!stillValid()) return { ok: false, code: 'ERR_STATE' };
+  const dec = await shim.ensureCertifiedWorker('ui-decode'); if (!stillValid()) return { ok: false, code: 'ERR_STATE' };
   const w = dec && shim.workers.get('ui-decode');
   if (w) {
     const jobId = shim._workerReqSeq++;
     if (shim.decoderPool.startJob(jobId)) {
-      const pngBuf = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength);
-      let res = null;
-      try {
-        res = await workerRpc(w, { type: 'decode_png_thumb', reqId: jobId, pngBuf }, [pngBuf],
-          (d) => d.reqId === jobId && (d.type === 'png_ok' || d.type === 'png_err'), shim.workerRpcTimeoutMs);
-      } catch (_) { res = null; }
+      const pngBuf = png.buffer.slice(png.byteOffset, png.byteOffset + png.byteLength); let res = null;
+      try { res = await workerRpc(w, { type: 'decode_png_thumb', reqId: jobId, pngBuf }, [pngBuf], (d) => d.reqId === jobId && (d.type === 'png_ok' || d.type === 'png_err'), shim.workerRpcTimeoutMs); } catch (_) { res = null; }
       const scrubRes = () => { if (res?.thumbBuf instanceof ArrayBuffer && res.thumbBuf.byteLength > 0) new Uint8Array(res.thumbBuf).fill(0); };
-      if (!stillValid() || shim.workers.get('ui-decode') !== w) {
-        scrubRes(); if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled(); return { ok: false, code: 'ERR_STATE' };
-      }
-      const dimsOk = res && res.type === 'png_ok' && isSafeInt(res.w) && res.w >= 1 && res.w <= 2048 &&
-        isSafeInt(res.h) && res.h >= 1 && res.h <= 2048 && res.w === inW && res.h === inH && typeof res.rgba === 'number';
-      if (dimsOk) { shim.decoderPool.completeJob(jobId); rgba = res.rgba >>> 0; pw = res.w; ph = res.h; viaWorker = true; scrubRes(); }
+      if (!stillValid() || shim.workers.get('ui-decode') !== w) { scrubRes(); if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled(); return { ok: false, code: 'ERR_STATE' }; }
+      if (res && res.type === 'png_ok' && isSafeInt(res.w) && res.w === inW && isSafeInt(res.h) && res.h === inH && typeof res.rgba === 'number') { shim.decoderPool.completeJob(jobId); rgba = res.rgba >>> 0; pw = res.w; ph = res.h; viaWorker = true; scrubRes(); }
       else { scrubRes(); if (shim.decoderPool.abortJob(jobId)) shim.decoderPool.onRetiringSettled(); shim._retireWorker('ui-decode', w); }
     }
   }
   if (!stillValid() || (w && viaWorker && shim.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
   const saved = await shim.opfs.addItem(`snap_${nextFrame}.png`, 'cam', rgba, `Camera capture #${nextFrame}`, png, stillValid);
   if (!stillValid() || !saved || saved.ok === false || (w && viaWorker && shim.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
-  shim.camFrames = nextFrame; shim.snapRgba = rgba;
-  shim.snapInfo = `Snap #${shim.camFrames}: PNG ${pw}x${ph} (${viaWorker ? 'dom=17' : 'local'})`;
-  shim.picSelectedItemId = saved.id || 0;
+  shim.camFrames = nextFrame; shim.snapRgba = rgba; shim.snapInfo = `Snap #${shim.camFrames}: PNG ${pw}x${ph} (${viaWorker ? 'dom=17' : 'local'})`; shim.picSelectedItemId = saved.id || 0;
   shim.lastSnap = { frame: shim.camFrames, w: pw, h: ph, bytes: png.length, rgba, viaWorker, itemId: saved.id || 0, name: saved.name, pngBytes: png };
-  shim._refreshAppFrame('alien-pic');
-  if (shim.appWindows.has('alien-files')) shim._refreshAppFrame('alien-files');
-  shim._notifyStatus(shim.snapInfo);
-  return { ok: true, ...shim.lastSnap };
+  shim._refreshAppFrame('alien-pic'); if (shim.appWindows.has('alien-files')) shim._refreshAppFrame('alien-files');
+  shim._notifyStatus(shim.snapInfo); return { ok: true, ...shim.lastSnap };
 }
 
-// Play bounded chime via kernel host_audio_chime + fail-closed SHA-256 digest-pinned AudioWorklet & authority fencing.
 export async function playSpeakerChimeViaBridge(shim, freqHz = 660, durationMs = 140, getAuthGen) {
   if (shim.halted || shim.framedRo || shim.locked) return { ok: false, code: 'ERR_STATE' };
-  const gen0 = getAuthGen();
-  const stillAuth = () => !shim.halted && !shim.framedRo && !shim.locked && getAuthGen() === gen0;
-  const r = shim._guardKernel(() => shim.kernel.execHostCtrl({ op: 'host_audio_chime', freq_hz: freqHz, duration_ms: durationMs }));
-  if (!r || !r.ok) return r;
-  shim.chimeCount = r.chimes || (shim.chimeCount + 1);
-  let audioState = 'headless-muted';
+  const gen0 = getAuthGen(), stillAuth = () => !shim.halted && !shim.framedRo && !shim.locked && getAuthGen() === gen0;
+  const r = shim._guardKernel(() => shim.kernel.execHostCtrl({ op: 'host_audio_chime', freq_hz: freqHz, duration_ms: durationMs })); if (!r || !r.ok) return r;
+  shim.chimeCount = r.chimes || (shim.chimeCount + 1); let audioState = 'headless-muted';
   const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
   if (typeof Ctx === 'function') {
     const expected = shim.manifest?.worklet_sha256 || shim.manifest?.assets_sha256?.['desktop_worklet.mjs'] || shim.manifest?.web_digests?.['desktop_worklet.mjs'];
-    if (typeof expected !== 'string' || !HEX64_RE.test(expected)) {
-      shim.audioWorkletVerified = false;
-      return { ok: false, code: 'ERR_CORRUPT', detail: 'missing or malformed worklet digest', audioState: 'refused-unverified', workletVerified: false };
-    }
+    if (typeof expected !== 'string' || !HEX64_RE.test(expected)) { shim.audioWorkletVerified = false; return { ok: false, code: 'ERR_CORRUPT', detail: 'missing or malformed worklet digest', audioState: 'refused-unverified', workletVerified: false }; }
     let localCtx = null;
     try {
       if (!shim.audioWorkletVerified || !shim._workletScriptBytes || shim._workletScriptSha256 !== expected) {
-        const resp = await fetch('./desktop_worklet.mjs');
-        if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
+        const resp = await fetch('./desktop_worklet.mjs'); if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
         if (!resp || !resp.ok) return { ok: false, code: 'ERR_CORRUPT', detail: 'worklet fetch failed', audioState: 'refused-unverified', workletVerified: false };
-        const buf = await resp.arrayBuffer();
+        const bytes = new Uint8Array(await resp.arrayBuffer()); if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
+        if ((await sha256HexBrowser(bytes)) !== expected) { shim.audioWorkletVerified = false; shim._workletScriptBytes = null; shim._workletScriptSha256 = ''; return { ok: false, code: 'ERR_CORRUPT', detail: 'worklet digest mismatch', audioState: 'refused-unverified', workletVerified: false }; }
         if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
-        const bytes = new Uint8Array(buf);
-        const actual = await sha256HexBrowser(bytes);
-        if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
-        if (actual !== expected) {
-          shim.audioWorkletVerified = false; shim._workletScriptBytes = null; shim._workletScriptSha256 = '';
-          return { ok: false, code: 'ERR_CORRUPT', detail: 'worklet digest mismatch', audioState: 'refused-unverified', workletVerified: false };
-        }
         shim._workletScriptBytes = bytes; shim._workletScriptSha256 = expected; shim.audioWorkletVerified = true;
       }
       if (!shim.audioCtx) {
@@ -377,82 +225,47 @@ export async function playSpeakerChimeViaBridge(shim, freqHz = 660, durationMs =
         if (localCtx.audioWorklet && typeof localCtx.audioWorklet.addModule === 'function') {
           const pinned = createPinnedModuleUrl(shim._workletScriptBytes, './desktop_worklet.mjs');
           if (!pinned) { try { localCtx.close(); } catch (_) {} return { ok: false, code: 'ERR_STATE', detail: 'cannot create pinned worklet URL' }; }
-          try { await localCtx.audioWorklet.addModule(pinned.url); }
-          finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
+          try { await localCtx.audioWorklet.addModule(pinned.url); } finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
           if (!stillAuth()) { try { localCtx.close(); } catch (_) {} return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' }; }
-          const NodeCtor = globalThis.AudioWorkletNode;
-          if (typeof NodeCtor === 'function') {
-            const node = new NodeCtor(localCtx, 'alien-chime-synth');
-            node.connect(localCtx.destination);
-            shim.audioWorkletNode = node;
-          }
+          if (typeof globalThis.AudioWorkletNode === 'function') { const node = new globalThis.AudioWorkletNode(localCtx, 'alien-chime-synth'); node.connect(localCtx.destination); shim.audioWorkletNode = node; }
         }
         shim.audioCtx = localCtx; localCtx = null;
       }
-      const ctx = shim.audioCtx;
-      if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-        await Promise.race([ctx.resume(), new Promise((res) => setTimeout(res, 40))]);
-        if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
-      }
-      if (shim.audioWorkletNode && shim.audioCtx?.state === 'running') {
-        shim.audioWorkletNode.port.postMessage({ type: 'chime', freqHz, durationMs }); audioState = 'played';
-      } else {
-        audioState = shim.audioCtx?.state || 'suspended';
-      }
-    } catch (_) {
-      if (localCtx) { try { localCtx.close(); } catch (_) {} }
-      audioState = 'headless-muted';
-    }
+      if (shim.audioCtx && shim.audioCtx.state === 'suspended' && typeof shim.audioCtx.resume === 'function') { await Promise.race([shim.audioCtx.resume(), new Promise((res) => setTimeout(res, 40))]); if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' }; }
+      if (shim.audioWorkletNode && shim.audioCtx?.state === 'running') { shim.audioWorkletNode.port.postMessage({ type: 'chime', freqHz, durationMs }); audioState = 'played'; } else audioState = shim.audioCtx?.state || 'suspended';
+    } catch (_) { if (localCtx) { try { localCtx.close(); } catch (_) {} } audioState = 'headless-muted'; }
   }
   if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
-  shim._notifyStatus(`Audio chime #${shim.chimeCount} (${audioState})`);
-  return { ...r, audioState, workletVerified: shim.audioWorkletVerified };
+  shim._notifyStatus(`Audio chime #${shim.chimeCount} (${audioState})`); return { ...r, audioState, workletVerified: shim.audioWorkletVerified };
 }
 
-// Boot a certified TC1 Worker module (pinned Blob script+Wasm SHA-256 CID, schema, incarnation, authEpoch & timeout cleanup).
 export async function ensureCertifiedWorkerViaBridge(shim, ep, appMeta) {
-  const bootEpoch = shim.authEpoch;
-  const active = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === bootEpoch;
-  if (!active() || typeof Worker === 'undefined' || !shim.manifest) return null;
+  const active = shimAuthGuard(shim, shim.authEpoch); if (!active() || typeof Worker === 'undefined' || !shim.manifest) return null;
   if (shim.workers.has(ep) && shim.workerMeta.get(ep)?.booted) return shim.workerMeta.get(ep);
   if (shim._pendingBoots.has(ep)) return shim._pendingBoots.get(ep);
-  const meta = appMeta[ep], info = meta && shim.manifest.workers && shim.manifest.workers[meta.workerKey];
-  if (!info || typeof info.cid !== 'string' || !HEX64_RE.test(info.cid)) return null;
+  const meta = appMeta[ep], info = meta && shim.manifest.workers && shim.manifest.workers[meta.workerKey]; if (!info || typeof info.cid !== 'string' || !HEX64_RE.test(info.cid)) return null;
   const inc = shim._workerIncSeq++;
   const p = (async () => {
     let w = null;
     try {
-      const expScript = shim.manifest.worker_sha256 || shim.manifest.worker_script_sha256 ||
-        shim.manifest.assets_sha256?.['desktop_worker.mjs'] || shim.manifest.web_digests?.['desktop_worker.mjs'];
+      const expScript = shim.manifest.worker_sha256 || shim.manifest.worker_script_sha256 || shim.manifest.assets_sha256?.['desktop_worker.mjs'] || shim.manifest.web_digests?.['desktop_worker.mjs'];
       if (typeof expScript !== 'string' || !HEX64_RE.test(expScript)) return null;
       if (!shim._workerScriptVerified || !shim._workerScriptBytes || shim._workerScriptSha256 !== expScript) {
         if (typeof fetch !== 'function') return null;
-        const sResp = await fetch('./desktop_worker.mjs');
-        if (!active() || !sResp?.ok) return null;
-        const sBytes = new Uint8Array(await sResp.arrayBuffer());
-        if (!active() || (await sha256HexBrowser(sBytes)) !== expScript || !active()) return null;
+        const sResp = await fetch('./desktop_worker.mjs'); if (!active() || !sResp?.ok) return null;
+        const sBytes = new Uint8Array(await sResp.arrayBuffer()); if (!active() || (await sha256HexBrowser(sBytes)) !== expScript || !active()) return null;
         shim._workerScriptBytes = sBytes; shim._workerScriptSha256 = expScript; shim._workerScriptVerified = true;
       }
-      const wResp = await fetch(`./${info.file}`);
-      if (!active() || !wResp?.ok) return null;
-      const wasmBytes = await wResp.arrayBuffer();
-      if (!active() || (await sha256HexBrowser(new Uint8Array(wasmBytes))) !== info.cid || !active()) return null;
-      const pinned = createPinnedModuleUrl(shim._workerScriptBytes, './desktop_worker.mjs');
-      if (!pinned) return null;
+      const wResp = await fetch(`./${info.file}`); if (!active() || !wResp?.ok) return null;
+      const wasmBytes = await wResp.arrayBuffer(); if (!active() || (await sha256HexBrowser(new Uint8Array(wasmBytes))) !== info.cid || !active()) return null;
+      const pinned = createPinnedModuleUrl(shim._workerScriptBytes, './desktop_worker.mjs'); if (!pinned) return null;
       let bootRes;
-      try {
-        w = new Worker(pinned.url, { type: 'module' });
-        bootRes = await workerRpc(w, { type: 'boot', wasmBytes, expectedCid: info.cid, maxPages: info.max_pages, dom: meta.dom, gen: 1, ep },
-          [wasmBytes], (d) => d.type === 'boot_ok' || d.type === 'boot_err', shim.workerRpcTimeoutMs);
-      } finally {
-        if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} }
-      }
+      try { w = new Worker(pinned.url, { type: 'module' }); bootRes = await workerRpc(w, { type: 'boot', wasmBytes, expectedCid: info.cid, maxPages: info.max_pages, dom: meta.dom, gen: 1, ep }, [wasmBytes], (d) => d.type === 'boot_ok' || d.type === 'boot_err', shim.workerRpcTimeoutMs); }
+      finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
       const minOk = isSafeInt(bootRes.memMin) && bootRes.memMin >= 1 && (info.min_pages === undefined || bootRes.memMin === info.min_pages);
       const maxOk = isSafeInt(bootRes.memMax) && bootRes.memMax >= bootRes.memMin && bootRes.memMax === info.max_pages;
       if (bootRes.type !== 'boot_ok' || !active() || bootRes.cid !== info.cid || !minOk || !maxOk) { try { w.terminate(); } catch (_) {} return null; }
-      const reqId = shim._workerReqSeq++;
-      const stepRes = await workerRpc(w, { type: 'step', reqId, w: shim.curW, h: shim.curH }, null,
-        (d) => d.reqId === reqId && (d.type === 'step_ok' || d.type === 'step_err'), shim.workerRpcTimeoutMs);
+      const reqId = shim._workerReqSeq++, stepRes = await workerRpc(w, { type: 'step', reqId, w: shim.curW, h: shim.curH }, null, (d) => d.reqId === reqId && (d.type === 'step_ok' || d.type === 'step_err'), shim.workerRpcTimeoutMs);
       if (stepRes.type !== 'step_ok' || !active()) { try { w.terminate(); } catch (_) {} return null; }
       shim.workers.set(ep, w);
       const rec = { ep, dom: meta.dom, file: info.file, cid: bootRes.cid, cidShort: bootRes.cid.slice(0, 10), memMin: bootRes.memMin, memMax: bootRes.memMax, stepOut: stepRes.result, booted: true, incarnation: inc, worker: w };
@@ -463,39 +276,240 @@ export async function ensureCertifiedWorkerViaBridge(shim, ep, appMeta) {
   shim._pendingBoots.set(ep, p); return p;
 }
 
-// Render an app frame inside its certified TC1 Worker and commit validated CompactDisplayFrame to kernel.
 export async function refreshViaWorkerViaBridge(shim, ep) {
   if (ep === 'sec-inspector') { shim._refreshAppFrame(ep); return true; }
-  const info = shim.appWindows.get(ep), w = shim.workers.get(ep);
-  if (!info || !w || shim.destroyed || shim.locked || shim.framedRo || shim.halted) return false;
-  const snapCfgSeq = info.cfgSeq, snapSubSid = info.subSid, snapW = info.w, snapH = info.h;
-  const seq = (info.frameSeq || 1) + 1, reqId = shim._workerReqSeq++;
-  let res = null;
-  try {
-    res = await workerRpc(w, {
-      type: 'render_frame', reqId, ep, seq, w: snapW, h: snapH,
-      subW: ep === 'alien-browser' ? (info.subW || snapW - 20) : 0,
-      subH: ep === 'alien-browser' ? (info.subH || Math.max(60, snapH - 76)) : 0,
-      state: shim._appState(ep),
-    }, null, (d) => d.reqId === reqId && (d.type === 'frame_ok' || d.type === 'frame_err'), shim.workerRpcTimeoutMs);
-  } catch (_) { shim._retireWorker(ep, w); return false; }
+  const info = shim.appWindows.get(ep), w = shim.workers.get(ep); if (!info || !w || shim.destroyed || shim.locked || shim.framedRo || shim.halted) return false;
+  const snapCfgSeq = info.cfgSeq, snapSubSid = info.subSid, snapW = info.w, snapH = info.h, seq = (info.frameSeq || 1) + 1, reqId = shim._workerReqSeq++; let res = null;
+  try { res = await workerRpc(w, { type: 'render_frame', reqId, ep, seq, w: snapW, h: snapH, subW: ep === 'alien-browser' ? (info.subW || snapW - 20) : 0, subH: ep === 'alien-browser' ? (info.subH || Math.max(60, snapH - 76)) : 0, state: shim._appState(ep) }, null, (d) => d.reqId === reqId && (d.type === 'frame_ok' || d.type === 'frame_err'), shim.workerRpcTimeoutMs); }
+  catch (_) { shim._retireWorker(ep, w); return false; }
   const validBuf = (b) => b instanceof ArrayBuffer && b.byteLength > 0 && b.byteLength <= 65536;
-  if (!res || res.type !== 'frame_ok' || res.principal?.ep !== ep || !validBuf(res.frameBuf) ||
-      (res.subBuf !== null && res.subBuf !== undefined && !validBuf(res.subBuf))) {
-    shim._retireWorker(ep, w); return false;
-  }
-  if (shim.workers.get(ep) !== w || shim.appWindows.get(ep) !== info || shim.destroyed || shim.halted ||
-      shim.locked || shim.framedRo || info.cfgSeq !== snapCfgSeq || info.subSid !== snapSubSid || info.w !== snapW || info.h !== snapH) return false;
+  if (!res || res.type !== 'frame_ok' || res.principal?.ep !== ep || !validBuf(res.frameBuf) || (res.subBuf != null && !validBuf(res.subBuf))) { shim._retireWorker(ep, w); return false; }
+  if (shim.workers.get(ep) !== w || shim.appWindows.get(ep) !== info || shim.destroyed || shim.halted || shim.locked || shim.framedRo || info.cfgSeq !== snapCfgSeq || info.subSid !== snapSubSid || info.w !== snapW || info.h !== snapH) return false;
   let compact = '', subCompact = '';
-  try {
-    compact = TD_STRICT.decode(new Uint8Array(res.frameBuf));
-    if (ep === 'alien-browser' && res.subBuf && info.subSid > 0) subCompact = TD_STRICT.decode(new Uint8Array(res.subBuf));
-  } catch (_) { shim._retireWorker(ep, w); return false; }
+  try { compact = TD_STRICT.decode(new Uint8Array(res.frameBuf)); if (ep === 'alien-browser' && res.subBuf && info.subSid > 0) subCompact = TD_STRICT.decode(new Uint8Array(res.subBuf)); } catch (_) { shim._retireWorker(ep, w); return false; }
   info.frameSeq = Math.max(info.frameSeq || 1, seq); shim.workerFrames++;
-  shim._guardKernel(() => {
-    if (subCompact && info.subSid > 0) shim.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.subSid, seq: info.frameSeq, compact: subCompact });
-    const rc = shim._appExec(ep, 'ui_commit', [info.surfaceHandle, info.frameSeq, 1, compact]);
-    if (rc && rc.status === 'OK') shim.recomposeViewport(shim.curW, shim.curH);
-  });
+  shim._guardKernel(() => { if (subCompact && info.subSid > 0) shim.kernel.execHostCtrl({ op: 'host_commit_tcb_frame', sid: info.subSid, seq: info.frameSeq, compact: subCompact }); const rc = shim._appExec(ep, 'ui_commit', [info.surfaceHandle, info.frameSeq, 1, compact]); if (rc && rc.status === 'OK') shim.recomposeViewport(shim.curW, shim.curH); });
   return true;
+}
+
+// --- V2 MediaSlotState, V1 Root 15 / Permit Guards, 44.1->48 kHz Broker Resampler, & Lazy ADSP Observer ---
+export const SLOT_IDLE = 0, SLOT_PENDING = 1, SLOT_ACTIVE = 2, SLOT_RETIRING = 3, SLOT_PERMANENTLY_HELD = 4, SENSOR_CAMERA = 3, SENSOR_MIC = 4, SENSOR_OFF_ACK_MS = 500;
+export const MEDIA_CAPTURE_MODES = Object.freeze(['fixture', 'live']), MEDIA_DISPOSITION = Object.freeze({ PAUSE: 'PAUSE', TERMINAL: 'TERMINAL' });
+const PAUSE_CAUSES = new Set(['visibilitychange_hidden', 'hide', 'minimize', 'unmap', 'view_loss', 'view_epoch_bump', 'watchdog_gap', 'heartbeat_lapse', 'producer_replace', 'permit_lapse', 'power_lost_2']), posId = (x) => isSafeInt(x) && x > 0, nonNegTs = (x) => isSafeInt(x) && x >= 0;
+export const v2PermitValid = (p) => Boolean(p && p.permitSeqlockOk === 1 && p.permitValid === 1 && posId(p.permitBoot) && p.permitBoot === p.liveBoot && (p.reqSensor === SENSOR_CAMERA || p.reqSensor === SENSOR_MIC) && p.permitSensor === p.reqSensor && posId(p.permitSess) && p.permitSess === p.liveSess && posId(p.permitSessEp) && p.permitSessEp === p.liveSessEp && posId(p.permitDispEp) && p.permitDispEp === p.liveDispEp && posId(p.permitRevGen) && p.permitRevGen === p.liveRevGen && posId(p.permitPowerEp) && p.permitPowerEp === p.livePowerEp && nonNegTs(p.nowMs) && nonNegTs(p.permitExpiresMs) && p.nowMs < p.permitExpiresMs && p.viewQualified === 1);
+export const osUiV2HwMediaAcquireOk = (p) => Boolean(p && p.unlocked === 1 && p.framedRo === 0 && p.quarantined === 0 && p.slotState === SLOT_IDLE && v2PermitValid(p));
+export const osUiV2HwMediaPendingOk = (p) => Boolean(p && p.unlocked === 1 && p.framedRo === 0 && p.quarantined === 0 && p.slotState === SLOT_PENDING && posId(p.reqEpoch) && p.reqEpoch === p.liveEpoch && v2PermitValid(p));
+export const osUiV2HwMediaActiveOk = (p) => Boolean(p && p.unlocked === 1 && p.framedRo === 0 && p.quarantined === 0 && p.slotState === SLOT_ACTIVE && posId(p.reqEpoch) && p.reqEpoch === p.liveEpoch && v2PermitValid(p));
+export const osUiV2HwMediaRetireCompleteOk = (p) => Boolean(p && p.slotState === SLOT_RETIRING && p.acqSettled === 1 && p.retireFailed === 0 && (p.hasTracks === 0 || p.tracksEnded === 1) && (p.hasWorklet === 0 || p.workletDrained === 1) && (p.hasAudioCtx === 0 || p.ctxClosed === 1) && nonNegTs(p.nowMs) && nonNegTs(p.drainDeadlineMs) && p.nowMs <= p.drainDeadlineMs);
+export const classifySessionDisposition = (cause, ctx = {}) => cause === 'power_lost_4' ? ((ctx.correlatedExpiryRailOff && !ctx.duringPendingResume) ? MEDIA_DISPOSITION.PAUSE : MEDIA_DISPOSITION.TERMINAL) : (PAUSE_CAUSES.has(cause) ? MEDIA_DISPOSITION.PAUSE : MEDIA_DISPOSITION.TERMINAL);
+export class BrokerResampler441To48 {
+  constructor() { this.outBuf = new Int16Array(960); this.reset(); }
+  reset() { Object.assign(this, { posNum: 0, prevSample: 0, hasPrev: false, outLen: 0, inBlocks: 0, outBlocks: 0 }); this.outBuf.fill(0); }
+  ingestBlock(block) {
+    const n = block.length; if (n <= 0) return [];
+    const emitted = [], maxPos = (n - 1) * 160; this.inBlocks++;
+    while (this.posNum <= maxPos) {
+      let val;
+      if (this.posNum < 0) val = Math.round(this.prevSample + (block[0] - this.prevSample) * ((this.posNum + 160) / 160));
+      else { const idx = Math.floor(this.posNum / 160), rem = this.posNum - idx * 160; val = rem === 0 ? block[idx] : Math.round(block[idx] + (block[idx + 1] - block[idx]) * (rem / 160)); }
+      this.outBuf[this.outLen++] = val < -32768 ? -32768 : (val > 32767 ? 32767 : val);
+      if (this.outLen === 960) { emitted.push(this.outBuf.slice()); this.outLen = 0; this.outBlocks++; }
+      this.posNum += 147;
+    }
+    this.prevSample = block[n - 1]; this.hasPrev = true; this.posNum -= n * 160; return emitted;
+  }
+}
+
+export class DesktopAdspObserver {
+  constructor(opts = {}) {
+    Object.assign(this, { fetchFn: opts.fetchFn || ((u) => globalThis.fetch(u)), expectedProcessorSha256: opts.expectedProcessorSha256 || '', expectedWasmSha256: opts.expectedWasmSha256 || '', processorPath: opts.processorPath || './desktop_adsp_processor.mjs', wasmPath: opts.wasmPath || './alien_audio_dsp.unshared.wasm', AudioWorkletNodeCtor: opts.AudioWorkletNodeCtor || globalThis.AudioWorkletNode, createBlobUrl: opts.createBlobUrl || createPinnedModuleUrl, isMeterAllowed: opts.isMeterAllowed || (() => false), onMeter: opts.onMeter || null, onStatusChange: opts.onStatusChange || null, status: 'idle', banner: '', node: null, sourceNode: null, epoch: 0, lastMeter: null, _gen: 0 });
+  }
+  _fail(reason) { this.disconnect(false); this.status = 'unavailable'; this.banner = 'DSP meter unavailable'; this.onStatusChange?.(this.status, this.banner, reason); return { ok: false, status: this.status, banner: this.banner, reason }; }
+  clearMeters() { this.lastMeter = null; this.onMeter?.(null); }
+  disconnect(resetStatus = true) {
+    this._gen++;
+    if (this.node) {
+      try { this.node.port?.postMessage({ type: 'retire', epoch: this.epoch }); } catch (_) {}
+      try { this.sourceNode?.disconnect?.(this.node); } catch (_) {}
+      try { this.node.disconnect?.(); } catch (_) {}
+      if (this.node.port) this.node.port.onmessage = null;
+      this.node = null;
+    }
+    this.sourceNode = null; this.clearMeters();
+    if (resetStatus) { this.status = 'idle'; this.banner = ''; this.onStatusChange?.(this.status, this.banner); }
+  }
+  async attachAfterActive({ audioCtx, sourceNode = null, epoch }) {
+    if (!this.isMeterAllowed() || !audioCtx?.audioWorklet?.addModule || typeof this.AudioWorkletNodeCtor !== 'function') return this._fail('worklet_unavailable');
+    if (!HEX64_RE.test(this.expectedProcessorSha256) || !HEX64_RE.test(this.expectedWasmSha256)) return this._fail('missing_sha256_pin');
+    const gen = ++this._gen, live = () => this._gen === gen && this.isMeterAllowed();
+    this.epoch = epoch; this.status = 'loading'; this.banner = '';
+    try {
+      const pResp = await this.fetchFn(this.processorPath); if (!live() || !pResp?.ok) return this._fail('processor_fetch_failed');
+      const pBytes = new Uint8Array(await pResp.arrayBuffer()); if (!live() || (await sha256HexBrowser(pBytes)) !== this.expectedProcessorSha256) return this._fail('processor_digest_mismatch');
+      if (STATIC_OR_DYN_IMPORT_RE.test(TD_STRICT.decode(pBytes))) return this._fail('processor_nonzero_imports');
+      const wResp = await this.fetchFn(this.wasmPath); if (!live() || !wResp?.ok) return this._fail('wasm_fetch_failed');
+      const wBytes = new Uint8Array(await wResp.arrayBuffer()); if (!live() || (await sha256HexBrowser(wBytes)) !== this.expectedWasmSha256) return this._fail('wasm_digest_mismatch');
+      const pinned = this.createBlobUrl(pBytes, this.processorPath); if (!pinned) return this._fail('blob_url_unavailable');
+      try { await audioCtx.audioWorklet.addModule(pinned.url); } finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
+      if (!live()) return this._fail('superseded_during_attach');
+      const node = new this.AudioWorkletNodeCtor(audioCtx, 'alien-desktop-adsp', { processorOptions: { epoch, wasmBytes: wBytes }, numberOfInputs: 1, numberOfOutputs: 0 });
+      this.node = node; this.sourceNode = sourceNode; sourceNode?.connect?.(node);
+      if (node.port) node.port.onmessage = (ev) => {
+        const m = ev?.data; if (!m || typeof m !== 'object' || this._gen !== gen) return;
+        if (m.type === 'dsp_ready') { this.status = 'active'; this.banner = ''; this.onStatusChange?.('active', ''); return; }
+        if (m.type === 'dsp_error') { this._fail(m.detail || 'dsp_error'); return; }
+        if (m.type === 'meter_snapshot') {
+          if (m.epoch !== this.epoch || !this.isMeterAllowed()) { this.clearMeters(); return; }
+          this.lastMeter = { epoch: m.epoch, seq: m.seq, bands: Array.isArray(m.bands) ? m.bands.slice() : [] };
+          this.onMeter?.(this.lastMeter); try { node.port.postMessage({ type: 'meter_ack', epoch: m.epoch, seq: m.seq }); } catch (_) {}
+        }
+      };
+      this.status = 'active'; this.banner = ''; this.onStatusChange?.('active', ''); return { ok: true, status: this.status, node };
+    } catch (err) { return this._fail(err?.message || 'attach_exception'); }
+  }
+}
+
+export class MediaSlotController {
+  constructor(sensorId, opts = {}) {
+    if (sensorId !== SENSOR_CAMERA && sensorId !== SENSOR_MIC) throw new Error(`invalid V1 sensorId: ${sensorId}`);
+    Object.assign(this, {
+      sensorId, mode: opts.mode === 'live' ? 'live' : 'fixture', slotState: SLOT_IDLE, liveEpoch: 0, acqSettled: 1, hasTracks: 0, tracksEnded: 0, hasWorklet: 0, workletDrained: 0, hasAudioCtx: 0, ctxClosed: 0, retireFailed: 0,
+      tRetireEntry: 0, tAcqSettled: 0, tDrainStart: 0, drainDeadlineMs: 0, indicatorHeld: false, quarantined: false, capGranted: opts.capGranted !== false, capRevoked: false, pausedResumable: false, offAckCount: 0, onCount: 0,
+      nowMs: opts.nowMs || (() => Date.now()), getRoot15Ok: opts.getRoot15Ok || (() => true), getPermitState: opts.getPermitState || (() => ({})),
+      getUserMedia: opts.getUserMedia || ((c) => globalThis.navigator.mediaDevices.getUserMedia(c)), createAudioContext: opts.createAudioContext || ((o) => new (globalThis.AudioContext || globalThis.webkitAudioContext)(o)),
+      addWorkletModule: opts.addWorkletModule || ((ctx, u) => ctx.audioWorklet.addModule(u)), createWorkletNode: opts.createWorkletNode || ((ctx, nm, o) => new globalThis.AudioWorkletNode(ctx, nm, o)),
+      playVideo: opts.playVideo || null, workletUrl: opts.workletUrl || './desktop_worklet.mjs', scheduleTimer: opts.scheduleTimer || ((fn, ms) => setTimeout(fn, ms)), clearTimer: opts.clearTimer || ((id) => clearTimeout(id)),
+      onAuthOn: opts.onAuthOn || null, onAuthOff: opts.onAuthOff || null, onQuarantine: opts.onQuarantine || null, onCapRevoked: opts.onCapRevoked || null, onPermitRevoked: opts.onPermitRevoked || null, onDeliveryDisabled: opts.onDeliveryDisabled || null, onPcmBlock: opts.onPcmBlock || null, onCameraFrame: opts.onCameraFrame || null,
+      _tracks: [], _audioCtx: null, _workletNode: null, _sourceNode: null, _adspObserver: null, _resampler: new BrokerResampler441To48(), _drainPromise: null, _drainResolve: null, _workletAckResolve: null, _retiringEpoch: 0,
+    });
+  }
+  setMode(mode) { if (mode === 'fixture' || mode === 'live') this.mode = mode; return this.mode; }
+  grantCap() { this.capGranted = true; this.capRevoked = false; }
+  _guardParams(reqEpoch = this.liveEpoch) { const s = this.getPermitState() || {}; return { ...s, slotState: this.slotState, reqEpoch, liveEpoch: this.liveEpoch, reqSensor: this.sensorId, nowMs: this.nowMs(), quarantined: (s.quarantined || this.quarantined) ? 1 : 0 }; }
+  _stopTracksSync() {
+    if (this.hasTracks === 0) return;
+    try { this._sourceNode?.disconnect?.(); } catch (_) {}
+    let allEnded = true;
+    for (const t of this._tracks) { try { t.stop(); } catch (_) {} if (t.readyState !== 'ended') allEnded = false; }
+    this.tracksEnded = allEnded ? 1 : 0;
+  }
+  canSampleOrIngest(reqEpoch = this.liveEpoch) {
+    const ok = this.getRoot15Ok() && osUiV2HwMediaActiveOk(this._guardParams(reqEpoch));
+    if (!ok && this.slotState === SLOT_ACTIVE) { this._adspObserver?.clearMeters(); void this.handleDisposition('permit_lapse'); }
+    return ok;
+  }
+  sampleCameraFrame(frame) { if (!this.canSampleOrIngest(this.liveEpoch)) return { ok: false, code: 'ERR_NOT_ACTIVE', slotState: this.slotState }; this.onCameraFrame?.(frame); return { ok: true, epoch: this.liveEpoch }; }
+  ingestWorkletPcmBlock(msg) {
+    try { this._workletNode?.port?.postMessage({ type: 'return_credit', epoch: msg.epoch }); } catch (_) {}
+    if (!this.canSampleOrIngest(msg.epoch)) return { ok: false, dropped: true, slotState: this.slotState };
+    const i16 = msg.pcm instanceof Int16Array ? msg.pcm : new Int16Array(msg.pcm);
+    const out = this._audioCtx?.sampleRate === 44100 ? this._resampler.ingestBlock(i16) : [i16];
+    for (const blk of out) this.onPcmBlock?.(blk, msg.epoch);
+    return { ok: true, emitted: out.length };
+  }
+  async attachLazyAdsp(observer) { if (this.slotState !== SLOT_ACTIVE) return { ok: false, code: 'ERR_NOT_ACTIVE' }; this._adspObserver = observer; return observer.attachAfterActive({ audioCtx: this._audioCtx, sourceNode: this._sourceNode, epoch: this.liveEpoch }); }
+  async start(opts = {}) {
+    const mode = opts.mode ?? this.mode;
+    if (this.slotState !== SLOT_IDLE) return { ok: false, code: 'ERR_SLOT_BUSY', slotState: this.slotState };
+    if (!this.capGranted || this.capRevoked) return { ok: false, code: 'ERR_CAP_REVOKED', slotState: this.slotState };
+    if (!this.getRoot15Ok() || !osUiV2HwMediaAcquireOk(this._guardParams(0))) return { ok: false, code: 'ERR_PERMIT', slotState: this.slotState };
+    const myEpoch = ++this.liveEpoch;
+    Object.assign(this, { slotState: SLOT_PENDING, mode, acqSettled: mode === 'live' ? 0 : 1, hasTracks: 0, tracksEnded: 0, hasWorklet: 0, workletDrained: 0, hasAudioCtx: 0, ctxClosed: 0, retireFailed: 0, indicatorHeld: true, pausedResumable: false, _tracks: [], _audioCtx: null, _workletNode: null, _sourceNode: null });
+    this._resampler.reset();
+    const stillMine = () => this.slotState === SLOT_PENDING && this.liveEpoch === myEpoch;
+    const pendingOk = () => this.getRoot15Ok() && osUiV2HwMediaPendingOk(this._guardParams(myEpoch));
+    const checkStep = async () => { if (!stillMine()) return { ok: false, code: 'ERR_STALE_EPOCH', slotState: this.slotState }; if (!pendingOk()) { await this._beginRetire('permit_lapse'); return { ok: false, code: 'ERR_PERMIT_LOST', slotState: this.slotState }; } return null; };
+    if (mode === 'live' && this.sensorId === SENSOR_MIC && opts.preCreateAudioCtx) { this._audioCtx = this.createAudioContext({ sampleRate: 48000 }); this.hasAudioCtx = 1; }
+    let stream = null;
+    if (mode === 'live') {
+      try {
+        stream = await this.getUserMedia(opts.constraints || (this.sensorId === SENSOR_CAMERA ? { video: true } : { audio: true }));
+        this.acqSettled = 1; this.tAcqSettled = this.nowMs();
+        const tracks = stream?.getTracks ? stream.getTracks() : [];
+        if (tracks.length > 0) {
+          this._tracks = tracks; this.hasTracks = 1; this.tracksEnded = 0;
+          for (const t of tracks) t.onended = () => { if (this.liveEpoch === myEpoch && (this.slotState === SLOT_ACTIVE || this.slotState === SLOT_PENDING)) void this.handleDisposition('track_ended'); };
+        }
+      } catch (err) {
+        this.acqSettled = 1; this.tAcqSettled = this.nowMs();
+        if (this.slotState === SLOT_RETIRING) { this._kickDrainAfterAcqSettled(); return { ok: false, code: 'ERR_ACQ_REJECTED', slotState: this.slotState }; }
+        if (stillMine()) await this._beginRetire('setup_failure');
+        return { ok: false, code: 'ERR_ACQ_DENIED', detail: String(err?.message || err), slotState: this.slotState };
+      }
+      if (this.slotState === SLOT_RETIRING) { this._stopTracksSync(); this._kickDrainAfterAcqSettled(); return { ok: false, code: 'ERR_RETIRED_DURING_ACQ', slotState: this.slotState }; }
+      if (!stillMine()) { this._stopTracksSync(); return { ok: false, code: 'ERR_STALE_EPOCH', slotState: this.slotState }; }
+      const c0 = await checkStep(); if (c0) return c0;
+      try {
+        if (this.sensorId === SENSOR_CAMERA && this.playVideo) { await this.playVideo(stream); const c = await checkStep(); if (c) return c; }
+        if (this.sensorId === SENSOR_MIC) {
+          if (!this._audioCtx) { this._audioCtx = this.createAudioContext({ sampleRate: 48000 }); this.hasAudioCtx = 1; }
+          if (this._audioCtx.sampleRate !== 48000 && this._audioCtx.sampleRate !== 44100) { await this._beginRetire('setup_failure'); return { ok: false, code: 'ERR_UNSUPPORTED_RATE', fallback: 'fixture', slotState: this.slotState }; }
+          if (this._audioCtx.state === 'suspended' && typeof this._audioCtx.resume === 'function') { await this._audioCtx.resume(); const c = await checkStep(); if (c) return c; }
+          await this.addWorkletModule(this._audioCtx, this.workletUrl); const cw = await checkStep(); if (cw) return cw;
+          const node = this.createWorkletNode(this._audioCtx, 'alien-pcm-capture', { processorOptions: { epoch: myEpoch } });
+          this._workletNode = node; this.hasWorklet = 1; this.workletDrained = 0;
+          if (typeof this._audioCtx.createMediaStreamSource === 'function' && stream) { this._sourceNode = this._audioCtx.createMediaStreamSource(stream); this._sourceNode?.connect?.(node); }
+          if (node?.port) node.port.onmessage = (ev) => { const m = ev?.data; if (m?.type === 'pcm_block') this.ingestWorkletPcmBlock(m); else if (m?.type === 'retire_ack' && m.epoch === this._retiringEpoch) this._workletAckResolve?.(); };
+        }
+      } catch (err) { if (stillMine()) await this._beginRetire('setup_failure'); return { ok: false, code: 'ERR_SETUP_FAILED', detail: String(err?.message || err), slotState: this.slotState }; }
+    } else if (typeof opts.fixtureSetup === 'function') {
+      try { await opts.fixtureSetup(); } catch (err) { if (stillMine()) await this._beginRetire('setup_failure'); return { ok: false, code: 'ERR_SETUP_FAILED', detail: String(err?.message || err), slotState: this.slotState }; }
+      if (!stillMine()) return { ok: false, code: 'ERR_STALE_EPOCH', slotState: this.slotState };
+    }
+    if (!stillMine() || this.acqSettled !== 1 || !pendingOk()) { if (stillMine()) await this._beginRetire('permit_lapse'); return { ok: false, code: 'ERR_COMMIT_DENIED', slotState: this.slotState }; }
+    this.slotState = SLOT_ACTIVE; this.onCount++; this.onAuthOn?.({ sensorId: this.sensorId, epoch: myEpoch, mode: this.mode, nowMs: this.nowMs() });
+    return { ok: true, epoch: myEpoch, slotState: this.slotState, mode: this.mode };
+  }
+  handleDisposition(cause, ctx = {}) {
+    const disp = classifySessionDisposition(cause, ctx);
+    this.onPermitRevoked?.({ sensorId: this.sensorId, cause, disposition: disp }); this.onDeliveryDisabled?.({ sensorId: this.sensorId, cause, disposition: disp });
+    this._adspObserver?.clearMeters();
+    if (disp === MEDIA_DISPOSITION.TERMINAL) { this.capRevoked = true; this.capGranted = false; this.pausedResumable = false; this.onCapRevoked?.({ sensorId: this.sensorId, cause }); }
+    else this.pausedResumable = this.capGranted && !this.capRevoked;
+    if (this.slotState === SLOT_PENDING || this.slotState === SLOT_ACTIVE) return this._beginRetire(cause);
+    return Promise.resolve({ ok: true, disposition: disp, slotState: this.slotState });
+  }
+  _beginRetire(_cause) {
+    if (this.slotState === SLOT_PERMANENTLY_HELD) return Promise.resolve({ ok: false, slotState: SLOT_PERMANENTLY_HELD });
+    if (this.slotState === SLOT_RETIRING) return this._drainPromise;
+    if (this.slotState === SLOT_IDLE) return Promise.resolve({ ok: true, slotState: SLOT_IDLE });
+    this._retiringEpoch = this.liveEpoch; this.slotState = SLOT_RETIRING; this.tRetireEntry = this.nowMs();
+    this._adspObserver?.disconnect(); this._adspObserver = null; this._resampler.reset(); this._stopTracksSync();
+    this._drainPromise = new Promise((res) => { this._drainResolve = res; });
+    if (this.acqSettled === 1) this._kickDrainAfterAcqSettled();
+    return this._drainPromise;
+  }
+  _kickDrainAfterAcqSettled() { this.liveEpoch++; this.tDrainStart = Math.max(this.tRetireEntry, this.tAcqSettled); this.drainDeadlineMs = this.tDrainStart + SENSOR_OFF_ACK_MS; void this._executeDrain(); }
+  async _executeDrain() {
+    let settled = false, timerId = null;
+    const done = (res) => { if (settled) return; settled = true; if (timerId != null) this.clearTimer(timerId); const r = this._drainResolve; this._drainResolve = null; this._workletAckResolve = null; r?.(res); };
+    const latchHeld = (reason) => {
+      if (settled || this.slotState !== SLOT_RETIRING) return;
+      this.retireFailed = 1; this.slotState = SLOT_PERMANENTLY_HELD; this.quarantined = true; this.indicatorHeld = true; this.pausedResumable = false;
+      this.onQuarantine?.({ sensorId: this.sensorId, reason, nowMs: this.nowMs(), drainDeadlineMs: this.drainDeadlineMs });
+      done({ ok: false, slotState: SLOT_PERMANENTLY_HELD, offEmitted: false, reason });
+    };
+    const deadlineRace = new Promise((_, rej) => { timerId = this.scheduleTimer(() => rej(new Error('drain_deadline')), Math.max(0, this.drainDeadlineMs - this.nowMs()) + 1); });
+    try {
+      if (this.hasWorklet === 1) {
+        const ackP = new Promise((res) => { this._workletAckResolve = res; });
+        try { this._workletNode?.port?.postMessage({ type: 'retire', epoch: this._retiringEpoch }); } catch (_) {}
+        await Promise.race([ackP, deadlineRace]);
+        if (settled || this.nowMs() > this.drainDeadlineMs) { latchHeld('worklet_retire_timeout'); return; }
+        this.workletDrained = 1;
+      } else this.workletDrained = 1;
+      if (this.hasAudioCtx === 1) {
+        await Promise.race([this._audioCtx.close(), deadlineRace]);
+        if (settled || this.nowMs() > this.drainDeadlineMs) { latchHeld('audio_ctx_close_timeout'); return; }
+        this.ctxClosed = 1;
+      } else this.ctxClosed = 1;
+    } catch (err) { latchHeld(err?.message || 'drain_error'); return; }
+    if (settled) return;
+    const gateOk = osUiV2HwMediaRetireCompleteOk({ slotState: this.slotState, acqSettled: this.acqSettled, hasTracks: this.hasTracks, tracksEnded: this.tracksEnded, hasWorklet: this.hasWorklet, workletDrained: this.workletDrained, hasAudioCtx: this.hasAudioCtx, ctxClosed: this.ctxClosed, retireFailed: this.retireFailed, nowMs: this.nowMs(), drainDeadlineMs: this.drainDeadlineMs });
+    if (!gateOk) { latchHeld('retire_gate_failed'); return; }
+    this._tracks = []; this._workletNode = null; this._audioCtx = null; this._sourceNode = null;
+    this.slotState = SLOT_IDLE; this.indicatorHeld = false; this.offAckCount++;
+    this.onAuthOff?.({ sensorId: this.sensorId, nowMs: this.nowMs(), offAckCount: this.offAckCount });
+    done({ ok: true, slotState: SLOT_IDLE, offEmitted: true });
+  }
 }
