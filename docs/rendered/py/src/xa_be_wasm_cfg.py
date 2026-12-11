@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 211 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 5 effectful]
 # effects: sys-exec=2
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -739,6 +739,35 @@ def xa_be_wasm_scfg_close_loops(bi, lend, lstack, acc):
     else:
         return cons(lstack, acc)
 
+# Emit a 2-version guarded SIMD loop (`if (all_in_bounds) { unchecked } else { checked } end`) for blocks `bi, bi+1`.
+# local
+def xa_be_wasm_scfg_emit_vlh(blks, bi, ve, ls1, a1, fx, mc):
+    gr = xa_be_wasm_vlh_emit_guard(tail(ve), fx, mc, a1)
+    ls_if = cons(cons(sym("if"), -1), ls1)
+    ls_lp = cons(cons(sym("loop"), bi), ls_if)
+    a_if = xa_obj_wasm_loop(64, xa_obj_wasm_if(64, head(gr)))
+    fskip = xa_be_wasm_vlh_merge_skip(map_keys(head(ve)), head(ve), fx.get("mchk-skip"))
+    fx_f = map_put(map_put(fx, "mchk-skip", fskip), "lstack", ls_lp)
+    rf0 = xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, bi), bi, map_put(fx_f, "cur-bi", bi), tail(gr), a_if)
+    rf1 = xa_be_wasm_emit_blk(
+        xa_air_v_blk_at(blks, al_wrap((bi + 1))),
+        al_wrap((bi + 1)),
+        map_put(fx_f, "cur-bi", al_wrap((bi + 1))),
+        tail(rf0),
+        head(rf0)
+    )
+    a_el = xa_obj_wasm_loop(64, xa_obj_wasm_else(xa_obj_wasm_end(head(rf1))))
+    fx_s = map_put(fx, "lstack", ls_lp)
+    rs0 = xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, bi), bi, map_put(fx_s, "cur-bi", bi), tail(rf1), a_el)
+    rs1 = xa_be_wasm_emit_blk(
+        xa_air_v_blk_at(blks, al_wrap((bi + 1))),
+        al_wrap((bi + 1)),
+        map_put(fx_s, "cur-bi", al_wrap((bi + 1))),
+        tail(rs0),
+        head(rs0)
+    )
+    return cons(xa_obj_wasm_end(xa_obj_wasm_end(head(rs1))), tail(rs1))
+
 # Emit blocks `bi..nb-1` of a certified structured CFG, maintaining exact Wasm label stack `lstack`.
 # local
 def xa_be_wasm_scfg_emit_blks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lstack, fx, mc, acc):
@@ -768,6 +797,23 @@ def xa_be_wasm_scfg_emit_blks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
             if (al_truthy(is_lp) and (not (sp is None)) and (not al_truthy(xa_be_wasm_o(mc, "compact"))))
             else None
         )
+        hlst = (
+            (lambda lh: (None if (lh is None) else lh.get(bi)))(sp.get("lhoist"))
+            if (al_truthy(is_lp) and (not (sp is None)))
+            else None
+        )
+        ve = (
+            (lambda vlh: (None if (vlh is None) else vlh.get(bi)))(sp.get("vlh"))
+            if (al_truthy(is_lp) and
+                (gh is None) and
+                (hlst is None) and
+                (not al_truthy(xa_be_wasm_o(mc, "compact"))) and
+                (not (sp is None)) and
+                (inlif.get(bi) is None) and
+                (inlif.get(al_wrap((bi + 1))) is None) and
+                (nlbl.get(al_wrap((bi + 1))) is None))
+            else None
+        )
         if (not (gh is None)):
             le = lend.get(bi)
             gr = xa_be_wasm_scfg_emit_guarded_loop(
@@ -786,12 +832,11 @@ def xa_be_wasm_scfg_emit_blks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
                 a1
             )
             return xa_be_wasm_scfg_emit_blks(blks, al_wrap((le + 1)), nb, lend, nlbl, stgts, inlif, iskip, nth(0, gr), fx, nth(2, gr), nth(1, gr))
+        elif (not (ve is None)):
+            vr = xa_be_wasm_scfg_emit_vlh(blks, bi, ve, ls1, a1, fx, mc)
+            vcl = xa_be_wasm_scfg_close_loops(al_wrap((bi + 1)), lend, ls1, head(vr))
+            return xa_be_wasm_scfg_emit_blks(blks, al_wrap((bi + 2)), nb, lend, nlbl, stgts, inlif, iskip, head(vcl), fx, tail(vr), tail(vcl))
         else:
-            hlst = (
-                (lambda lh: (None if (lh is None) else lh.get(bi)))(sp.get("lhoist"))
-                if (al_truthy(is_lp) and (not (sp is None)))
-                else None
-            )
             hr = (cons(a1, mc) if (hlst is None) else xa_be_wasm_lhoist_emit_list(hlst, fx, mc, a1))
             ls2 = (cons(cons(sym("loop"), bi), ls1) if al_truthy(is_lp) else ls1)
             a2 = (xa_obj_wasm_loop(64, head(hr)) if al_truthy(is_lp) else head(hr))
@@ -1028,7 +1073,10 @@ def xa_be_wasm_mchk_aff_inst(ins, aff):
         dn = str(xa_air_v_dst_name(head(dsts)))
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        if (al_equal(op, "l.val.bits") or al_equal(op, "l.mov") or al_equal(op, "l.fix.word")):
+        if (al_equal(op, "l.val.bits") or
+            al_equal(op, "l.val.from.i64") or
+            al_equal(op, "l.mov") or
+            al_equal(op, "l.fix.word")):
             if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
                 vn = str(xa_air_v_op_arg1(head(args)))
                 p = aff.get(vn)
@@ -2203,11 +2251,13 @@ def xa_be_wasm_mchk_plan(blks, infos, nb, scfg, ng, valtbl):
         else xa_be_wasm_lh_all_loops(lhs, lhs, blks, lend, xa_be_wasm_lh_bidx(blks, 0, nb, {}), ng, valtbl, aff, sar3, {}, {}, {}, {})
     )
     res = xa_be_wasm_mchk_blks(blks, 0, nb, preds, lend, {}, nth(0, lh_r), {}, ng, valtbl, aff)
+    vlh = xa_be_wasm_vlh_plan(blks, nb, scfg, ng, valtbl, aff)
     sp0 = tail(res)
     sp1 = (map_put(sp0, "vp-skip", nth(1, lh_r)) if (al_len(nth(1, lh_r)) > 0) else sp0)
     sp2 = (map_put(sp1, "lhoist", nth(2, lh_r)) if (al_len(nth(2, lh_r)) > 0) else sp1)
     sp3 = (map_put(sp2, "ghoist", nth(3, lh_r)) if (al_len(nth(3, lh_r)) > 0) else sp2)
-    return cons(head(res), sp3)
+    sp4 = (map_put(sp3, "vlh", vlh) if (al_len(vlh) > 0) else sp3)
+    return cons(head(res), sp4)
 
 # True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 def xa_be_wasm_inline_mem_p(bi, fx, mc):
@@ -2454,6 +2504,8 @@ def xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc):
     ty = xa_be_wasm_imm_type(args)
     rest = (args if (ty is None) else tail(args))
     d = head(xa_air_inst_dsts(ins))
+    dn = xa_air_v_dst_name(d)
+    sk = xa_be_wasm_slot_of(dn, fx)
     mty = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) if (ty is None) else ty)
     off = (nth(1, rest) if pairp(tail(rest)) else [sym("imm-i"), 0])
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
@@ -2461,10 +2513,11 @@ def xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc):
     spans = fx.get("mchk-span")
     if ((not (skip is None)) and (not (skip.get(key) is None))):
         k = xa_air_v_op_arg1(off)
-        r = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, acc)
+        r = xa_be_wasm_unchecked_addr(nth(0, rest), k, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
+            xa_be_wasm_set_pre(
+                dn,
+                sk,
                 xa_be_wasm_mem_vt(mty),
                 fx,
                 xa_be_wasm_load_ty_o(mty, xa_be_wasm_unchecked_moff(k), head(r))
@@ -2473,22 +2526,18 @@ def xa_be_wasm_emit_load_opt(ins, bi, ii, fx, mc, acc):
         )
     elif ((not (spans is None)) and (not (spans.get(key) is None))):
         sp = spans.get(key)
-        r = xa_be_wasm_span_addr(nth(0, rest), head(sp), tail(sp), fx, mc, acc)
+        r = xa_be_wasm_span_addr(nth(0, rest), head(sp), tail(sp), fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         mo = (4096 + (xa_air_v_op_arg1(off) - head(sp)))
         return cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
-                xa_be_wasm_mem_vt(mty),
-                fx,
-                xa_be_wasm_load_ty_o(mty, mo, head(r))
-            ),
+            xa_be_wasm_set_pre(dn, sk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty_o(mty, mo, head(r))),
             tail(r)
         )
     elif al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc)):
-        r = xa_be_wasm_addr_inline(nth(0, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+        r = xa_be_wasm_addr_inline(nth(0, rest), off, xa_be_wasm_mem_width(mty), fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
+            xa_be_wasm_set_pre(
+                dn,
+                sk,
                 xa_be_wasm_mem_vt(mty),
                 fx,
                 xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
@@ -2526,6 +2575,8 @@ def xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc):
     ty = xa_be_wasm_imm_type(args)
     rest = (args if (ty is None) else tail(args))
     d = head(xa_air_inst_dsts(ins))
+    dn = xa_air_v_dst_name(d)
+    sk = xa_be_wasm_slot_of(dn, fx)
     mty = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) if (ty is None) else ty)
     off = (nth(3, rest) if (xa_list_len(rest) >= 4) else [sym("imm-i"), 0])
     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
@@ -2533,10 +2584,11 @@ def xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc):
     spans = fx.get("mchk-span")
     if ((not (skip is None)) and (not (skip.get(key) is None))):
         k = xa_air_v_op_arg1(off)
-        r = xa_be_wasm_unchecked_addrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx, mc, acc)
+        r = xa_be_wasm_unchecked_addrx(nth(0, rest), nth(1, rest), nth(2, rest), k, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
+            xa_be_wasm_set_pre(
+                dn,
+                sk,
                 xa_be_wasm_mem_vt(mty),
                 fx,
                 xa_be_wasm_load_ty_o(mty, xa_be_wasm_unchecked_moff(k), head(r))
@@ -2545,22 +2597,18 @@ def xa_be_wasm_emit_loadx_opt(ins, bi, ii, fx, mc, acc):
         )
     elif ((not (spans is None)) and (not (spans.get(key) is None))):
         sp = spans.get(key)
-        r = xa_be_wasm_span_addrx(nth(0, rest), nth(1, rest), nth(2, rest), head(sp), tail(sp), fx, mc, acc)
+        r = xa_be_wasm_span_addrx(nth(0, rest), nth(1, rest), nth(2, rest), head(sp), tail(sp), fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         mo = (4096 + (xa_air_v_op_arg1(off) - head(sp)))
         return cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
-                xa_be_wasm_mem_vt(mty),
-                fx,
-                xa_be_wasm_load_ty_o(mty, mo, head(r))
-            ),
+            xa_be_wasm_set_pre(dn, sk, xa_be_wasm_mem_vt(mty), fx, xa_be_wasm_load_ty_o(mty, mo, head(r))),
             tail(r)
         )
     elif al_truthy(xa_be_wasm_inline_mem_p(bi, fx, mc)):
-        r = xa_be_wasm_addrx_inline(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, acc)
+        r = xa_be_wasm_addrx_inline(nth(0, rest), nth(1, rest), nth(2, rest), off, xa_be_wasm_mem_width(mty), fx, mc, xa_be_wasm_slot_pre(sk, fx, acc))
         return cons(
-            xa_be_wasm_set(
-                xa_air_v_dst_name(d),
+            xa_be_wasm_set_pre(
+                dn,
+                sk,
                 xa_be_wasm_mem_vt(mty),
                 fx,
                 xa_be_wasm_load_ty_o(mty, xa_be_wasm_moff(off), head(r))
@@ -3969,24 +4017,24 @@ def xa_be_wasm_peep_i32z(rest, acc):
     else:
         op2 = head(r)
         if al_num_eq(op2, 70):
-            return cons(tail(r), cons(sym("bool"), cons(69, tail(sk))))
+            return [tail(r), sym("eqz"), cons(69, tail(sk))]
         elif (al_num_eq(op2, 106) or
             al_num_eq(op2, 107) or
             al_num_eq(op2, 114) or
             al_num_eq(op2, 115) or
             al_num_eq(op2, 26)):
-            return cons(tail(r), tail(sk))
+            return [tail(r), None, tail(sk)]
         elif al_num_eq(op2, 71):
             sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk))
             r2 = head(sk2)
             if (pairp(r2) and (not pairp(head(r2))) and (al_num_eq(head(r2), 13) or al_num_eq(head(r2), 4))):
-                return cons(r2, tail(sk2))
+                return [r2, None, tail(sk2)]
             else:
                 return None
         else:
             return None
 
-# Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, identity binop, or `drop`.
+# Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, `i64.ne` (+ `i32.eqz`/`if..else`), identity binop, or `drop`.
 # local
 def xa_be_wasm_peep_i64z(rest, acc):
     sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
@@ -3996,13 +4044,31 @@ def xa_be_wasm_peep_i64z(rest, acc):
     else:
         op2 = head(r)
         if al_num_eq(op2, 81):
-            return cons(tail(r), cons(sym("bool"), cons(80, tail(sk))))
+            return [tail(r), sym("bool"), cons(80, tail(sk))]
         elif (al_num_eq(op2, 124) or
             al_num_eq(op2, 125) or
             al_num_eq(op2, 132) or
             al_num_eq(op2, 133) or
             al_num_eq(op2, 26)):
-            return cons(tail(r), tail(sk))
+            return [tail(r), None, tail(sk)]
+        elif al_num_eq(op2, 82):
+            sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk))
+            r2 = head(sk2)
+            if (pairp(r2) and (not pairp(head(r2))) and al_num_eq(head(r2), 69)):
+                return [tail(r2), sym("bool"), cons(80, tail(sk2))]
+            elif (pairp(r2) and
+                (not pairp(head(r2))) and
+                al_num_eq(head(r2), 4) and
+                pairp(tail(r2)) and
+                (not pairp(head(tail(r2))))):
+                sp = xa_be_wasm_peep_split_if(tail(tail(r2)), 0, None, None, None)
+                if (sp is None):
+                    return [tail(r), sym("i64ne0"), cons(82, cons(0, cons(66, tail(sk))))]
+                else:
+                    reord = xa_append_fast(nth(1, sp), cons(5, xa_append_fast(nth(0, sp), cons(11, nth(2, sp)))))
+                    return [cons(4, cons(head(tail(r2)), reord)), sym("bool"), cons(80, tail(sk2))]
+            else:
+                return [tail(r), sym("i64ne0"), cons(82, cons(0, cons(66, tail(sk))))]
         else:
             return None
 
@@ -4012,7 +4078,7 @@ def xa_be_wasm_peep_eqz_bool(rest, acc):
     sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
     r = head(sk)
     if (pairp(r) and (not pairp(head(r))) and al_num_eq(head(r), 69)):
-        return cons(tail(r), tail(sk))
+        return [tail(r), sym("bool"), tail(sk)]
     else:
         return None
 
@@ -4027,7 +4093,7 @@ def xa_be_wasm_peep_eqz2(rest, acc):
         sk2 = xa_obj_wasm_pp_skip_dbg(tail(r), tail(sk))
         r2 = head(sk2)
         if (pairp(r2) and (not pairp(head(r2))) and (al_num_eq(head(r2), 13) or al_num_eq(head(r2), 4))):
-            return cons(r2, tail(sk2))
+            return [r2, None, tail(sk2)]
         else:
             return None
 
@@ -4055,67 +4121,109 @@ def xa_be_wasm_peep_split_if(xs, d, has_else, a_rev, cur):
             d2 = (al_wrap((d + 1)) if (al_num_eq(op, 2) or al_num_eq(op, 3) or al_num_eq(op, 4) or al_num_eq(op, 6)) else (al_wrap((d - 1)) if (al_num_eq(op, 11) or al_num_eq(op, 24)) else d))
             return xa_be_wasm_peep_split_if(head(cp), d2, has_else, a_rev, tail(cp))
 
-# Match `i32.eqz; if <bt> A else B end` -> `if <bt> B else A end`, preserving all `(dbg src)` markers.
+# Match `i32.eqz; if <bt> A else B end` -> `if <bt> B else A end`, splicing `if <bt>` back into `xs` for `cstk` parity.
 # local
 def xa_be_wasm_peep_eqz_if(rest, acc):
     sk = xa_obj_wasm_pp_skip_dbg(rest, acc)
     r = head(sk)
-    if (not (pairp(r) and (not pairp(head(r))) and al_num_eq(head(r), 4))):
+    if (not (pairp(r) and
+        (not pairp(head(r))) and
+        al_num_eq(head(r), 4) and
+        pairp(tail(r)) and
+        (not pairp(head(tail(r)))))):
         return None
     else:
-        cp = xa_obj_wasm_pp_copy_imm(4, tail(r), cons(4, tail(sk)))
-        sp = xa_be_wasm_peep_split_if(head(cp), 0, None, None, None)
+        sp = xa_be_wasm_peep_split_if(tail(tail(r)), 0, None, None, None)
         if (sp is None):
             return None
         else:
             reord = xa_append_fast(nth(1, sp), cons(5, xa_append_fast(nth(0, sp), cons(11, nth(2, sp)))))
-            return cons(reord, tail(cp))
+            return [cons(4, cons(head(tail(r)), reord)), None, tail(sk)]
 
-# Pass 2 of bytecode peephole: fold zero comparisons, identity ops, eqz/branch polarity, `nop`, and pure-push+`drop`.
+# True when `prev-op` proves top-of-stack is already a `0`/`1` boolean.
 # local
-def xa_be_wasm_peep_bytes(xs, prev_bool, acc):
+def xa_be_wasm_peep_bool_p(prev_op):
+    return (
+        al_eq(prev_op, sym("bool")) or
+        (
+            al_eq(prev_op, sym("eqz")) or
+            (al_eq(prev_op, sym("i64ne0")) or (pairp(prev_op) and al_eq(head(prev_op), sym("inv"))))
+        )
+    )
+
+# Classify normal emitted opcode `op` for downstream peepholes without ever inspecting raw immediate bytes.
+# local
+def xa_be_wasm_peep_next_prev(op):
+    if al_num_eq(op, 69):
+        return sym("eqz")
+    elif (xa_obj_wasm_pp_inv_cmp(op) >= 0):
+        return cons(sym("inv"), op)
+    elif ((op >= 69) and (op <= 102)):
+        return sym("bool")
+    elif al_truthy(xa_obj_wasm_pp_noreturn_p(op)):
+        return sym("noret")
+    else:
+        return None
+
+# Pass 2 of bytecode peephole: fold zero/tag comparisons, extends, `if; br; end`, `br_if 0; br L; end`, `unreachable`, `nop`, and pure-push+`drop`.
+# local
+def xa_be_wasm_peep_bytes(xs, prev_op, cstk, acc):
     if (xs is None):
         return reverse(acc)
     elif pairp(head(xs)):
-        return xa_be_wasm_peep_bytes(tail(xs), (prev_bool if al_eq(head(head(xs)), sym("dbg")) else None), cons(head(xs), acc))
+        return xa_be_wasm_peep_bytes(tail(xs), (prev_op if al_eq(head(head(xs)), sym("dbg")) else None), cstk, cons(head(xs), acc))
     elif al_num_eq(head(xs), 1):
-        return xa_be_wasm_peep_bytes(tail(xs), prev_bool, acc)
+        return xa_be_wasm_peep_bytes(tail(xs), prev_op, cstk, acc)
+    elif (al_num_eq(head(xs), 0) and al_eq(prev_op, sym("noret"))):
+        return xa_be_wasm_peep_bytes(tail(xs), sym("noret"), cstk, acc)
     else:
         op = head(xs)
         rest = tail(xs)
         m = (xa_be_wasm_peep_i32z(tail(rest), acc) if (al_num_eq(op, 65) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else (xa_be_wasm_peep_i64z(tail(rest), acc) if (al_num_eq(op, 66) and pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 0)) else ((
             lambda m0:
+                (None if (m0 is None) else [head(m0), None, tail(m0)])
+        )(xa_be_wasm_peep_i64and_ne0(rest, acc)) if al_num_eq(op, 66) else ((
+            lambda m0:
+                (None if (m0 is None) else [head(m0), head(tail(m0)), tail(tail(m0))])
+        )(xa_be_wasm_peep_ext_z(rest, acc)) if (al_num_eq(op, 172) or al_num_eq(op, 173)) else ((
+            lambda m0:
+                (None if (m0 is None) else [head(m0), None, tail(m0)])
+        )(xa_be_wasm_peep_if_br(rest, acc)) if al_num_eq(op, 4) else ((
+            lambda m0:
+                (None if (m0 is None) else [head(m0), None, tail(m0)])
+        )(xa_be_wasm_peep_brif0_br(rest, cstk, prev_op, acc)) if al_num_eq(op, 13) else ((
+            lambda m0:
                 (
-                    cons(head(m0), cons(sym("bool"), tail(m0)))
+                    m0
                     if (not (m0 is None))
                     else (
                         lambda m1:
                             (m1 if (not (m1 is None)) else xa_be_wasm_peep_eqz_if(rest, acc))
                     )(xa_be_wasm_peep_eqz2(rest, acc))
                 )
-        )((xa_be_wasm_peep_eqz_bool(rest, acc) if al_truthy(prev_bool) else None)) if al_num_eq(op, 69) else None)))
+        )((xa_be_wasm_peep_eqz_bool(rest, acc) if al_truthy(xa_be_wasm_peep_bool_p(prev_op)) else None)) if al_num_eq(op, 69) else None)))))))
         if (not (m is None)):
-            keep_b = (pairp(tail(m)) and al_eq(head(tail(m)), sym("bool")))
-            ma = (tail(tail(m)) if al_truthy(keep_b) else tail(m))
-            return xa_be_wasm_peep_bytes(head(m), keep_b, ma)
+            return xa_be_wasm_peep_bytes(nth(0, m), nth(1, m), cstk, nth(2, m))
         elif al_truthy(xa_be_wasm_peep_pure_push_p(op)):
             after = head(xa_obj_wasm_pp_copy_imm(op, rest, None))
             sk = xa_obj_wasm_pp_skip_dbg(after, acc)
             r = head(sk)
             if (pairp(r) and (not pairp(head(r))) and al_num_eq(head(r), 26)):
-                return xa_be_wasm_peep_bytes(tail(r), None, tail(sk))
+                return xa_be_wasm_peep_bytes(tail(r), None, cstk, tail(sk))
             else:
                 cp = xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc))
-                return xa_be_wasm_peep_bytes(head(cp), None, tail(cp))
+                return xa_be_wasm_peep_bytes(head(cp), None, cstk, tail(cp))
         else:
             cp = xa_obj_wasm_pp_copy_imm(op, rest, cons(op, acc))
-            return xa_be_wasm_peep_bytes(head(cp), (al_bool((op >= 69)) and al_bool((op <= 102))), tail(cp))
+            cstk2 = (cons((0 if (pairp(rest) and (not pairp(head(rest))) and al_num_eq(head(rest), 64)) else 2), cstk) if al_num_eq(op, 2) else (cons(1, cstk) if al_num_eq(op, 3) else (cons(2, cstk) if (al_num_eq(op, 4) or al_num_eq(op, 6)) else ((tail(cstk) if pairp(cstk) else None) if (al_num_eq(op, 11) or al_num_eq(op, 24)) else cstk))))
+            return xa_be_wasm_peep_bytes(head(cp), xa_be_wasm_peep_next_prev(op), cstk2, tail(cp))
 
-# Run sound post-lowering bytecode peepholes on a resolved forward Wasm body, preserving `(dbg src)` markers.
+# Run sound post-lowering bytecode peepholes and dead-void-block stripping on a resolved forward Wasm body.
 def xa_be_wasm_peep_opt(body, np):
     cnt = xa_be_wasm_peep_count(body, {}, {}, {})
     b1 = xa_be_wasm_peep_dead_rw(body, np, nth(0, cnt), nth(1, cnt), nth(2, cnt), None)
-    return xa_be_wasm_peep_bytes(b1, None, None)
+    b2 = xa_be_wasm_peep_bytes(b1, None, None, None)
+    return xa_be_wasm_peep_dead_blocks(b2)
 
 # Map local index `idx + k` -> valtype from declared local type list `locals`.
 # local
@@ -4416,7 +4524,7 @@ def xa_be_wasm_finish_one(r, tidx, amap, thunks, trap_fn):
     res1 = xa_be_wasm_peep_opt(res0, np)
     rw = xa_obj_wasm_pp_body_rw(res1, np, nth(3, r), nth(2, r), trap_fn)
     cp = xa_be_wasm_color_locals_map(head(rw), np, nth(3, r))
-    crev = head(cp)
+    crev = xa_be_wasm_post_color_peep(head(cp))
     cmap = tail(cp)
     lr = xa_obj_wasm_pp_relocal(crev, np, nth(3, r))
     lmap = (xa_be_wasm_clr_compose_lmap(map_keys(cmap), cmap, tail(lr)) if mapp(cmap) else tail(lr))
