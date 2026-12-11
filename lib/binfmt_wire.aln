@@ -259,12 +259,18 @@
       ((fx> nbytes (strpool-rem-bytes pool)) (r/Err "binfmt: decoded string bytes exceed limit"))
       (t (r/Ok (make-strpool (strpool-cache pool) (fx- (strpool-rem-bytes pool) nbytes))))))
 
+  ;; Overflow-safe exclusive scan bound min(end, start + max-len + 1), or start when max-len < 0.
+  (def- cstr-scan-end ((start i64) (end i64) (max-len i64)) -> i64
+    (if (fx< max-len 0)
+      start
+      (let ((room (fx- end start)))
+        (if (fx< max-len room) (fx+ start (fx+ max-len 1)) end))))
+
   ;; Cache-miss helper for StrPool: scans bounded NUL, charges budget, and interns under key.
   ;; Returns (values str-or-empty pool status): status 0 = ok, 1 = unterminated/oversized, 2 = budget exceeded.
   (def- strpool-intern-miss ((pool StrPool) (s str) (start i64) (end i64) (key i64) (max-len i64))
     -> (values str StrPool i64)
-    (let* ((room (fx- end start))
-           (lim (if (fx> room (fx+ max-len 1)) (fx+ start (fx+ max-len 1)) end))
+    (let* ((lim (cstr-scan-end start end max-len))
            (nul (bytes-find-byte-in s start lim 0)))
       (if (fx< nul 0)
         (values "" pool 1)
@@ -316,8 +322,7 @@
        (r/Err "binfmt: string offset out of bounds"))
       ((fx= (byte s off) 0) (r/Ok (vec "" (fx+ off 1) pool)))
       (t
-       (let* ((room (fx- end off))
-              (lim (if (fx> room (fx+ max-len 1)) (fx+ off (fx+ max-len 1)) end))
+       (let* ((lim (cstr-scan-end off end max-len))
               (nul (bytes-find-byte-in s off lim 0)))
          (if (fx< nul 0)
            (r/Err "binfmt: unterminated or oversized c-string")
@@ -333,8 +338,7 @@
             (fx< str-off 0) (fx>= str-off (fx- tbl-end tbl-off)))
       (r/Err "binfmt: string table offset out of bounds")
       (let* ((start (fx+ tbl-off str-off))
-             (room (fx- tbl-end start))
-             (lim (if (fx> room (fx+ max-len 1)) (fx+ start (fx+ max-len 1)) tbl-end))
+             (lim (cstr-scan-end start tbl-end max-len))
              (nul (bytes-find-byte-in s start lim 0)))
         (if (fx< nul 0)
           (r/Err "binfmt: unterminated or oversized string table entry")
@@ -344,8 +348,7 @@
   (def read-cstr-at ((s str) (off i64) (end i64) (max-len i64)) -> (r/Result (pair str i64) str)
     (if (or (fx< off 0) (fx>= off end) (fx> end (len s)))
       (r/Err "binfmt: string offset out of bounds")
-      (let* ((room (fx- end off))
-             (lim (if (fx> room (fx+ max-len 1)) (fx+ off (fx+ max-len 1)) end))
+      (let* ((lim (cstr-scan-end off end max-len))
              (nul (bytes-find-byte-in s off lim 0)))
         (if (fx< nul 0)
           (r/Err "binfmt: unterminated or oversized c-string")
