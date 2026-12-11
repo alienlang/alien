@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Typed match on a union containing a length-indexed vector must enforce exhaustiveness.
+(def- miss-vn ((u (or (f64-vec 4) str))) -> i64
+  (match u
+    ((: s str) (len s))))
+
+;; Calls miss-vn on a packed length-indexed vector.
+(def main () -> i64
+  (miss-vn (f64-vec-make 4 1.0)))
