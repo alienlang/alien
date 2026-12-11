@@ -1195,14 +1195,16 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
     inspect_slot(store, ed_fd, "manifest.1", &out->slot1_valid, &out->slot1_unreadable, &out->slot1_hdr, out_s1, out_n1);
 
     /* 4. Evidence-of-use check: slot1 valid, slot0 gen >= 2, log-1.adml > 36 B, or post-create engine file.
-     * Note: always run fstatat("log-1.adml") so hostile symlinks/dirs preserve ADM_ED_UNREADABLE_META precedence;
-     * when both .created and .stable decoded cleanly (and no fault hook is armed), skip only the 32 KiB
-     * fdopendir() scan whose evidence_of_use boolean is never consulted by the 6-state classifier below. */
+     * Note: always run fstatat("log-1.adml") (and readability probe on 40 B ADME-header-sized logs) so hostile
+     * symlinks/dirs/unreadable logs preserve ADM_ED_UNREADABLE_META precedence; direct adm_store_classify_edition
+     * callers (out_s0 == NULL) also always populate evidence_of_use, while adm_store_open (out_s0 != NULL) skips
+     * the 32 KiB fdopendir() scan on verified stable editions where evidence_of_use is not consulted. */
     bool ev_unreadable = false;
     if (out->slot1_valid || (out->slot0_valid && out->slot0_hdr.generation >= 2u)) {
         out->evidence_of_use = true;
     }
-    bool need_ev_scan = !(out->has_created && out->has_stable) || store->faults.fail_op != ADM_FAULT_NONE;
+    bool need_ev_scan = (out_s0 == NULL) || !(out->has_created && out->has_stable) ||
+                        store->faults.fail_op != ADM_FAULT_NONE;
     int ferr = 0;
     if (fault_should_fail(store, ADM_FAULT_STAT, "log-1.adml", &ferr)) {
         ev_unreadable = true;
@@ -1211,7 +1213,8 @@ static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const c
         if (fstatat(ed_fd, "log-1.adml", &lst, AT_SYMLINK_NOFOLLOW) == 0) {
             if (!S_ISREG(lst.st_mode)) {
                 ev_unreadable = true;
-            } else if (need_ev_scan && (uint64_t)lst.st_size > ADM_ADML_HEADER_BYTES) {
+            } else if ((uint64_t)lst.st_size > ADM_ADML_HEADER_BYTES &&
+                       (need_ev_scan || (uint64_t)lst.st_size == ADM_ADME_LOG_HEADER_BYTES)) {
                 bool sealed_hdr_only = false;
                 if ((uint64_t)lst.st_size == ADM_ADME_LOG_HEADER_BYTES) {
                     uint8_t head6[6];
