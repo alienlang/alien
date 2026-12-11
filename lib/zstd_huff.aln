@@ -62,11 +62,11 @@
     (if (fx< n 1) (values (no-huff) -1)
       (bind ((sum i64) (ones i64)) (weight-total ws 0 n 0 0)
         (if (or (fx<= sum 0) (fx>= sum 2048)) (values (no-huff) -1)
-          (let* ((depth (b/bit-length sum)) (size (fxshl 1 depth)) (gap (fx- size sum))
+          (let* ((depth (fx- 64 (i64-clz sum))) (size (fxshl 1 depth)) (gap (fx- size sum))
                  (rank1 (fx+ ones (if (fx= gap 1) 1 0))))
             (if (or (fx< rank1 2) (fx= (fxand rank1 1) 1) (fx> (fxand gap (fx- gap 1)) 0))
               (values (no-huff) -1)
-              (let ((tab (canonical ws n (b/bit-length gap) depth 1 0 0 (i32-vec-make size 0))))
+              (let ((tab (canonical ws n (fx- 64 (i64-clz gap)) depth 1 0 0 (i32-vec-make size 0))))
                 (values (make-huff depth tab (if (fx= depth 11) tab (i32-vec-make 0 0))) p))))))))
 
   ;; Decodes either Huffman tree header representation without reading past its enclosing section.
@@ -151,47 +151,92 @@
                       (funcall lookup 2) (funcall advance 2) (funcall lookup 3) (funcall each finish))
          ,body)))
 
-  ;; Finishes all four independent stream tails once any lane drops below its 56-bit look-behind margin.
+  ;; Decodes remaining tail symbols directly into out !u8-vec starting at pos; returns empty u8-vec on error.
+  (def- u8-tail-loop ((s str) (end i64) (floor i64) (cur i64) (depth i64) (tab i32-vec)
+                      (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (cond ((fx= left 0) (if (fx= cur floor) out (u8-vec-make 0 0)))
+          ((fx<= cur floor) (u8-vec-make 0 0))
+          (t (let* ((n (b/min-size depth (fx- cur floor)))
+                    (key (fxshl (f/bits-at s end (fx- cur n) n) (fx- depth n)))
+                    (entry (i32-vec-ref tab key)) (width (fxand entry 15)))
+               (if (or (fx= width 0) (fx> width n)) (u8-vec-make 0 0)
+                 (u8-tail-loop s end floor (fx- cur width) depth tab (fx- left 1) (fx+ pos 1)
+                               (u8-vec-set out pos (fxshr entry 4))))))))
+
+  ;; Consumes a 56-bit reverse reservoir writing directly into out !u8-vec at pos.
+  (def- u8-res-loop ((s str) (end i64) (floor i64) (base i64) (word i64) (avail i64) (depth i64) (mask i64)
+                     (tab i32-vec) (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (cond ((fx= left 0) (if (fx= (fx+ base avail) floor) out (u8-vec-make 0 0)))
+          ((fx< avail depth) (u8-res-refill s end floor (fx+ base avail) depth mask tab left pos out))
+          (t (let* ((entry (i32-vec-ref tab (fxand (fxshr word (fx- avail depth)) mask)))
+                    (width (fxand entry 15)))
+               (if (fx= width 0) (u8-vec-make 0 0)
+                 (u8-res-loop s end floor base word (fx- avail width) depth mask tab (fx- left 1) (fx+ pos 1)
+                              (u8-vec-set out pos (fxshr entry 4))))))))
+
+  ;; Refills up to seven bytes without crossing floor, writing directly into out !u8-vec at pos.
+  (def- u8-res-refill ((s str) (end i64) (floor i64) (cur i64) (depth i64) (mask i64) (tab i32-vec)
+                       (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= left 0) (if (fx= cur floor) out (u8-vec-make 0 0))
+      (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7)) (base (fxshl p 3)))
+        (if (fx< base floor) (u8-tail-loop s end floor cur depth tab left pos out)
+          (u8-res-loop s end floor base (bytes-u56-at s p) (fx- cur base) depth mask tab left pos out)))))
+
+  ;; Single-stream d11 quad loop writing 4 bytes at a time directly into out !u8-vec at pos.
+  (def- u8-quad-d11-one ((s str) (end i64) (floor56 i64) (cur i64) (tab i32-vec) (depth i64) (mask i64)
+                         (orig i32-vec) (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (if (and (fx>= left 4) (fx>= cur floor56))
+      (let* ((p (fx- (fxshr (fx+ cur 7) 3) 7))
+             (b0 (fxshl (bytes-u56-at s p) (fx+ 4 (fxand (fx- 0 cur) 7))))
+             (e0 (i32-vec-ref tab (fxand (fxshr b0 49) 2047))) (w0 (fxand e0 15))
+             (b1 (fxshl b0 w0))
+             (e1 (i32-vec-ref tab (fxand (fxshr b1 49) 2047))) (w1 (fxand e1 15))
+             (b2 (fxshl b1 w1))
+             (e2 (i32-vec-ref tab (fxand (fxshr b2 49) 2047))) (w2 (fxand e2 15))
+             (b3 (fxshl b2 w2))
+             (e3 (i32-vec-ref tab (fxand (fxshr b3 49) 2047)))
+             (c1 (fx- cur (fx+ (fx+ w0 w1) (fx+ w2 (fxand e3 15)))))
+             (u0 (fxor (fxor (fxshr e0 4) (fxshl (fxshr e1 4) 8))
+                       (fxor (fxshl (fxshr e2 4) 16) (fxshl (fxshr e3 4) 24)))))
+        (u8-quad-d11-one s end floor56 c1 tab depth mask orig (fx- left 4) (fx+ pos 4) (u8-vec-set-u32 out pos u0)))
+      (u8-res-refill s end (fx- floor56 56) cur depth mask orig left pos out)))
+
+  ;; Finishes all four independent stream tails directly into the single pre-allocated !u8-vec without bytes-concat.
   ;; When last == 0 (n = 6 or 9), verify the 4th stream carries no extra payload bits before its marker.
   (def- quad4-tails ((s str) (tab11 i32-vec) (qe QuadEnd)
-                     (ap i64) (cp i64) (dp i64) (ep i64) (rem i64)
-                     (as !strbuf) (cs !strbuf) (ds !strbuf) (es !strbuf)) -> (values bool str)
-    (let* ((done (fx- (quadend-rem0 qe) rem))
-           (la (fx- (quadend-left qe) done))
-           (le (fx- (quadend-last qe) done))
-           (depth (quadend-depth qe))
-           (mask (quadend-mask qe))
-           (orig (quadend-orig qe))
-           (a (quadend-a qe))
-           (c (quadend-c qe))
-           (d (quadend-d qe))
-           (e (quadend-e qe))
-           (end (quadend-end qe))
-           (x (strbuf-to-str (quad-d11-one s c (fx+ (fxshl a 3) 56) ap tab11 depth mask orig la as))))
-      (if (not (fx= (len x) (quadend-left qe)))
-        (values nil "")
-        (let ((y (strbuf-to-str (quad-d11-one s d (fx+ (fxshl c 3) 56) cp tab11 depth mask orig la cs))))
-          (if (not (fx= (len y) (quadend-left qe)))
-            (values nil "")
-            (let ((z (strbuf-to-str (quad-d11-one s e (fx+ (fxshl d 3) 56) dp tab11 depth mask orig la ds))))
+                     (ap i64) (cp i64) (dp i64) (ep i64) (done i64) (out !u8-vec)) -> (values bool str)
+    (let* ((left (quadend-left qe)) (last (quadend-last qe)) (total (fx+ (fx* left 3) last))
+           (la (fx- left done)) (le (fx- last done))
+           (depth (quadend-depth qe)) (mask (quadend-mask qe)) (orig (quadend-orig qe))
+           (a (quadend-a qe)) (c (quadend-c qe)) (d (quadend-d qe)) (e (quadend-e qe)) (end (quadend-end qe))
+           ((o1 !u8-vec) (u8-quad-d11-one s c (fx+ (fxshl a 3) 56) ap tab11 depth mask orig la done out)))
+      (if (not (fx= (u8-vec-len o1) total)) (values nil "")
+        (let (((o2 !u8-vec) (u8-quad-d11-one s d (fx+ (fxshl c 3) 56) cp tab11 depth mask orig la (fx+ left done) o1)))
+          (if (not (fx= (u8-vec-len o2) total)) (values nil "")
+            (let (((o3 !u8-vec) (u8-quad-d11-one s e (fx+ (fxshl d 3) 56) dp tab11 depth mask orig la
+                                                 (fx+ (fxshl left 1) done) o2)))
               (cond
-                ((not (fx= (len z) (quadend-left qe))) (values nil ""))
-                ((fx= (quadend-last qe) 0)
-                 (if (fx= ep (fxshl e 3)) (values t (bytes-concat (list x y z))) (values nil "")))
+                ((not (fx= (u8-vec-len o3) total)) (values nil ""))
+                ((fx= last 0)
+                 (if (fx= ep (fxshl e 3)) (values t (bytes-from-tvec o3 0 total)) (values nil "")))
                 (t
-                 (let ((w (strbuf-to-str (quad-d11-one s end (fx+ (fxshl e 3) 56) ep tab11 depth mask orig le es))))
-                   (if (fx= (len w) (quadend-last qe)) (values t (bytes-concat (list x y z w))) (values nil "")))))))))))
+                 (let (((o4 !u8-vec) (u8-quad-d11-one s end (fx+ (fxshl e 3) 56) ep tab11 depth mask orig le
+                                                      (fx+ (fx* left 3) done) o3)))
+                   (if (fx= (u8-vec-len o4) total) (values t (bytes-from-tvec o4 0 total)) (values nil "")))))))))))
 
-  ;; Full 4-lane interleaved d11 loop saturating out-of-order ILP with constant shift 49, mask 2047, and i32-vec table.
+  ;; Full 4-lane interleaved d11 loop writing directly into one affine !u8-vec with fused writable checks.
   (def- quad4-d11 ((s str) (tab i32-vec) (af56 i64) (cf56 i64) (df56 i64) (ef56 i64)
-                   (ap i64) (cp i64) (dp i64) (ep i64) (rem i64)
-                   (as !strbuf) (cs !strbuf) (ds !strbuf) (es !strbuf) (qe QuadEnd)) -> (values bool str)
+                   (ap i64) (cp i64) (dp i64) (ep i64) (i i64) (rem i64) (k i64)
+                   (out !u8-vec) (qe QuadEnd)) -> (values bool str)
     (if (and (fx>= rem 4) (fx>= ap af56) (fx>= cp cf56) (fx>= dp df56) (fx>= ep ef56))
       (decode-quad4-d11 s tab ((ap ap1 u0) (cp cp1 u1) (dp dp1 u2) (ep ep1 u3))
-        (quad4-d11 s tab af56 cf56 df56 ef56 ap1 cp1 dp1 ep1 (fx- rem 4)
-                   (strbuf-push-u32! as u0) (strbuf-push-u32! cs u1)
-                   (strbuf-push-u32! ds u2) (strbuf-push-u32! es u3) qe))
-      (quad4-tails s tab qe ap cp dp ep rem as cs ds es)))
+        (let* ((i1 (fx+ i k)) (i2 (fx+ i1 k)) (i3 (fx+ i2 k))
+               ((o1 !u8-vec) (u8-vec-set-u32 out i u0))
+               ((o2 !u8-vec) (u8-vec-set-u32 o1 i1 u1))
+               ((o3 !u8-vec) (u8-vec-set-u32 o2 i2 u2))
+               ((o4 !u8-vec) (u8-vec-set-u32 o3 i3 u3)))
+          (quad4-d11 s tab af56 cf56 df56 ef56 ap1 cp1 dp1 ep1 (fx+ i 4) (fx- rem 4) k o4 qe)))
+      (quad4-tails s tab qe ap cp dp ep i out)))
 
   ;; Single-stream d11 quad loop with constant shift 49 & mask 2047.
   (def- quad-d11-one ((s str) (end i64) (floor56 i64) (cur i64) (tab i32-vec) (depth i64) (mask i64)
@@ -212,16 +257,16 @@
         (quad-d11-one s end floor56 c1 tab depth mask orig (fx- left 4) (strbuf-push-u32! out u0)))
       (res-refill s end (fx- floor56 56) cur depth mask orig left out)))
 
-  ;; Checks all four reverse-stream end markers before launching quad4-d11.
+  ;; Checks all four reverse-stream end markers before launching quad4-d11 into one flat !u8-vec.
   (def- quad4-start ((s str) (a i64) (c i64) (d i64) (e i64) (end i64) (tab11 i32-vec)
                      (depth i64) (mask i64) (orig i32-vec) (left i64) (last i64)) -> (values bool str)
     (let ((ap (f/reverse-end s a c)) (cp (f/reverse-end s c d))
           (dp (f/reverse-end s d e)) (ep (f/reverse-end s e end)))
       (if (or (fx< ap 0) (fx< cp 0) (fx< dp 0) (fx< ep 0)) (values nil "")
-        (let* ((rem0 (b/min-size left last))
+        (let* ((rem0 (b/min-size left last)) (total (fx+ (fx* left 3) last))
                (qe (make-quadend a c d e end left last rem0 depth mask orig)))
           (quad4-d11 s tab11 (fx+ (fxshl a 3) 56) (fx+ (fxshl c 3) 56) (fx+ (fxshl d 3) 56) (fx+ (fxshl e 3) 56)
-                     ap cp dp ep rem0 (strbuf-new left) (strbuf-new left) (strbuf-new left) (strbuf-new last) qe)))))
+                     ap cp dp ep 0 rem0 left (u8-vec-make total 0) qe)))))
 
   ;; Pairing only helps when short codes cover at least half of this prefix table.
   (def- pair-coverage ((tab i32-vec) (depth i64) (mask i64) (i i64) (need i64)) -> bool

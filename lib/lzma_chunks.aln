@@ -9,7 +9,7 @@
 
   ;; Parses a checked big-endian LZMA2 length, stored minus one.
   (def- size-at ((s str) (p i64)) -> i64
-    (fx+ 1 (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1)))))
+    (fx+ 1 (bytes-u16be-at s p)))
 
   ;; Rejects reserved controls, truncated headers, and payloads crossing the caller's boundary.
   (def read-chunk ((s str) (p i64) (end i64)) -> (res/Option Chunk)
