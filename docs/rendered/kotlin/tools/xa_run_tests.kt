@@ -3952,6 +3952,18 @@ private fun xrtWave1CoreTailJobs(repo: Any?, needCd: Any?, envS: Any?): Any? {
         ),
         xrtMkJob(
             "temp-cmd",
+            "p9-wasm-frame-f64-acr-obj",
+            "",
+            listOf(
+                repo,
+                needCd,
+                "p9t1",
+                xrtAlnScript(repo, "tests/multi_target/p9_wasm_frame_f64_acr_obj_test.aln", null),
+                envS
+            )
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "m8-simd-copy-bce-a64",
             "",
             listOf(

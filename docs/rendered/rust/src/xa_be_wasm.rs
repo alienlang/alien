@@ -1263,7 +1263,8 @@ pub fn xa_be_wasm_gc_scan_term(tm: Val, known: Val, gc: Val, cs: Val) -> Val {
     if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) {
         let r = xa_be_wasm_gc_call(xa_air_v_callee_name(xa_air_term_args(tm)), (op == "tailcall.rt"), known, gc, cs);
         cons(al_or(head(r), || (!xa_be_wasm_retguard(xa_air_term_attrs(tm)).is_none())), tail(r))
-    } else if ((op == "br") ||
+    } else if ((op == "jump") ||
+        (op == "br") ||
         (op == "br.cond") ||
         (op == "switch") ||
         (op == "trap") ||
@@ -4187,7 +4188,12 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     } else {
         mc0
     };
-    let mc0c = map_put(mc0b, "nogc", xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns))));
+    let nogc0 = xa_be_wasm_nogc_set(xa_append_fast(ufns, xa_append_fast(rfns, own_fns)));
+    let mc0c = map_put(map_put(mc0b, "nogc", nogc0), "noframe-nat", xa_be_wasm_noframe_nat_set(
+        xa_append_fast(ufns, xa_append_fast(rfns, own_fns)),
+        nogc0,
+        xa_be_wasm_o(mc0b, "no-tail-call")
+    ));
     let stub_specs = xa_be_wasm_stub_specs();
     let r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
     let r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0), true);

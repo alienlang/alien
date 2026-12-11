@@ -1490,12 +1490,11 @@
     (list "rt_acr_lib_shutdown_poisoned" nil (list "i64"))
     (list "rt_acr_lib_shutdown" nil (list "i64"))))
 
-;; Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime.
+;; Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib".
 (def xa-acr-lib-td (td lib-p)
   (let ((td0 (cond
-               ((not lib-p) td)
                ((and (xa-tgt-linux-p td) (xa-tgt-x64-p td)) (xa-tgt-lookup "x86-64-linux-android"))
-               ((xa-tgt-linux-p td) (xa-tgt-lookup "aarch64-linux-android"))
+               ((and lib-p (xa-tgt-linux-p td)) (xa-tgt-lookup "aarch64-linux-android"))
                (t td))))
     (if (not lib-p)
       td0
@@ -1561,13 +1560,14 @@
      (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (list 7 "rt_acr_lib_shutdown") acc)))
     (t (xa-acr-lib-shutdown-gate-x64 (cdr ir) (cons (car ir) acc)))))
 
-;; Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+;; Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
 (def- xa-acr-x64-shani-tramp-ir (t2 rt-mod opt-fns user-lfuncs)
   (let* ((refs (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs rt-mod)
                  (xa-air-rt-shake-scan-mod-fns opt-fns
                    (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))))
-         (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2)))
-    (if (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs))) (xa-air-m4b-tramp-shani-only-ir t2b) t2b)))
+         (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2))
+         (t2c (if (not (null (xa-air-rt-in-list-p "rt_x64_detect_avx2_fma" refs))) (xa-rt-x64-detect-avx2-onto t2b) t2b)))
+    (if (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs))) (xa-air-m4b-tramp-shani-only-ir t2c) t2c)))
 
 ;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 ;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,

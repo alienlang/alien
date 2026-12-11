@@ -1783,6 +1783,35 @@
          (st4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cr)) src) (cdr cr))))
     (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st4)))
 
+;; Lower `(f64 x)` on a value proven non-string (`int`, `bigint`, `f64`, `number`, etc.) via inline fixnum
+;; conversion + cold `rt_f64_unbox` (zero `rt_b_f64` / string-parser pull-in), keeping unboxed when `elidebox` hits.
+(def xa-air-h2l-emit-f64-num (num-op dst facts attrs st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list num-op) st))
+         (w (car wr))
+         (tgr (xa-air-h2l-emit-fresh "i64" "l.and" (list (list 'var w) (list 'imm-i 7)) (cdr wr)))
+         (ifr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car tgr)) (list 'imm-i 0)) (cdr tgr)))
+         (brf (xa-air-h2l-fresh-blk (cdr ifr)))
+         (fblk (car brf))
+         (brs (xa-air-h2l-fresh-blk (cdr brf)))
+         (sblk (car brs))
+         (brj (xa-air-h2l-fresh-blk (cdr brs)))
+         (jblk (car brj))
+         (fvr (xa-air-h2l-fresh-val (cdr brj)))
+         (f_res (car fvr))
+         (st1 (xa-air-h2l-close-blk (xa-air-h2l-br-term (car ifr) fblk nil sblk nil src) (cdr fvr)))
+         (st2 (xa-air-h2l-open-blk fblk nil nil st1))
+         (sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var w) (list 'imm-i 3)) st2))
+         (cvr (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.i64" (list (list 'var (car sr))) (cdr sr)))
+         (st3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car cvr)) src) (cdr cvr)))
+         (st4 (xa-air-h2l-open-blk sblk nil (list "cold") st3))
+         (uvr (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") num-op) st4))
+         (st5 (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car uvr)) src) (cdr uvr)))
+         (st6 (xa-air-h2l-open-blk jblk (list (list f_res "f64" nil)) nil st5)))
+    (if (and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st6)))
+      (xa-air-h2l-st-set-f64map st6 (xa-sb-put dst f_res (xa-air-h2l-st-f64map st6)))
+      (cdr (xa-air-h2l-box-f64-to f_res dst facts attrs st6)))))
+
 ;; Lower an elided-box `(f64 x)` on a dynamic value directly into an unboxed `f64` join value (inline
 ;; fixnum convert or cold `rt_b_f64` + unbox).
 (def xa-air-h2l-emit-f64-dyn-unboxed (num-op dst st)
@@ -2408,10 +2437,14 @@
     ((and (equal cname "rt_b_f64") (fx= (xa-list-len args) 2)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
      (let* ((b-const (xa-air-h2l-const-fixnum (nth 1 args) valtbl blocks))
-            (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks))))
+            (kfix1 (or (not (null b-const)) (xa-air-h2l-arg-fix-p 1 ak1 orig-args args kmap valtbl blocks)))
+            (non-str (or (not (xa-air-h2l-op-may-be-kind-p (nth 1 orig-args) kmap valtbl blocks "string"))
+                         (not (xa-air-h2l-op-may-be-kind-p (nth 1 args) kmap valtbl blocks "string")))))
        (cond
          (kfix1
           (xa-air-h2l-emit-f64-from-fix (nth 1 args) b-const dst facts attrs st0))
+         (non-str
+          (xa-air-h2l-emit-f64-num (nth 1 args) dst facts attrs st0))
          ((and (not (null dst)) (xa-sb-has-p dst (xa-air-h2l-st-elidebox st0)))
           (xa-air-h2l-emit-f64-dyn-unboxed (nth 1 args) dst st0))
          (t

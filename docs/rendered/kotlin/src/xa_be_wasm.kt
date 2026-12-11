@@ -1260,7 +1260,12 @@ fun xaBeWasmGcScanTerm(tm: Any?, known: Any?, gc: Any?, cs: Any?): Any? {
             val r = xaBeWasmGcCall(xaAirVCalleeName(xaAirTermArgs(tm)), op == "tailcall.rt", known, gc, cs)
             return Pair((r.first != null || xaBeWasmRetguard(xaAirTermAttrs(tm)) != null), r.second)
         }
-        (op == "br" || op == "br.cond" || op == "switch" || op == "trap" || op == "unreachable") -> {
+        (op == "jump" ||
+            op == "br" ||
+            op == "br.cond" ||
+            op == "switch" ||
+            op == "trap" ||
+            op == "unreachable") -> {
             return Pair(gc, cs)
         }
         (op == "ret" || op == "ret.u") -> {
@@ -5252,7 +5257,12 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
             mc0
         }
     }
-    val mc0c = (mc0b + ("nogc" to xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))))
+    val nogc0 = xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns)))
+    val mc0c = ((mc0b + ("nogc" to nogc0)) + ("noframe-nat" to xaBeWasmNoframeNatSet(
+        xaAppendFast(ufns, xaAppendFast(rfns, ownFns)),
+        nogc0,
+        xaBeWasmO(mc0b, "no-tail-call")
+    )))
     val stubSpecs = xaBeWasmStubSpecs()
     val r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
     val r1 = xaBeWasmRegAir(ufns, r0.second, r0.first, true)

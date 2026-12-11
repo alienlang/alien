@@ -1930,6 +1930,27 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_ext_bytes_crc32c") ||
             (rtn == "rt_ext_bytes_cmp_str_range")) {
             "fix"
+        } else if ((rtn == "rt_b_i64_vec_ref") ||
+            (rtn == "rt_i64_to_val") ||
+            (rtn == "rt_u64_to_val") ||
+            (rtn == "rt_b_f64_to_int") ||
+            (rtn == "rt_b_int") ||
+            (rtn == "rt_ffi_i64_to_val") ||
+            (rtn == "rt_ffi_u64_to_val") ||
+            (rtn == "rt_ffi_read_i64") ||
+            (rtn == "rt_ffi_read_i32") ||
+            (rtn == "rt_ffi_read_u32") ||
+            (rtn == "rt_ffi_read_u8") ||
+            (rtn == "rt_ffi_read_u32_be") ||
+            (rtn == "rt_ffi_read_u64_be")) {
+            "int"
+        } else if ((rtn == "rt_add2") ||
+            (rtn == "rt_sub2") ||
+            (rtn == "rt_mul2") ||
+            (rtn == "rt_div2") ||
+            (rtn == "rt_mod2") ||
+            (rtn == "rt_neg")) {
+            "number"
         } else if (rtn == "rt_b_future") {
             "future"
         } else if ((rtn == "rt_b_len") ||

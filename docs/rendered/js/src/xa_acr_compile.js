@@ -2504,9 +2504,9 @@ function xaAcrLibExpectedSigs() {
   ];
 }
 
-/** Library td: "acr-lib" leads its impl chain; x86-64-linux and aarch64-linux libraries use the Android pthread runtime. */
+/** Object td: x86-64-linux and aarch64-linux ACR objects use the tc-r15/pthread runtime; library objects lead with "acr-lib". */
 function xaAcrLibTd(td, libP) {
-  const td0 = ((!al_truthy(libP)) ? td : ((al_truthy(xaTgtLinuxP(td)) && al_truthy(xaTgtX64P(td))) ? xaTgtLookup("x86-64-linux-android") : (al_truthy(xaTgtLinuxP(td)) ? xaTgtLookup("aarch64-linux-android") : td)));
+  const td0 = ((al_truthy(xaTgtLinuxP(td)) && al_truthy(xaTgtX64P(td))) ? xaTgtLookup("x86-64-linux-android") : ((al_truthy(libP) && al_truthy(xaTgtLinuxP(td))) ? xaTgtLookup("aarch64-linux-android") : td));
   if ((!al_truthy(libP))) {
     return td0;
   } else {
@@ -2608,7 +2608,7 @@ function xaAcrLibShutdownGateX64(ir, acc) {
   }
 }
 
-/** Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs. */
+/** Emit x86-64 CRC32C, AVX2-detect, and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs. */
 // local
 function xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs) {
   const refs = xaAirRtShakeScanModFns(
@@ -2616,10 +2616,15 @@ function xaAcrX64ShaniTrampIr(t2, rtMod, optFns, userLfuncs) {
     xaAirRtShakeScanModFns(optFns, xaAirRtShakeScanModFns(userLfuncs, null))
   );
   const t2b = ((!(xaAirRtInListP("rt_crc32c_hw", refs) === null)) ? xaRtCrc32cHwOnto(t2) : t2);
+  const t2c = (
+    (!(xaAirRtInListP("rt_x64_detect_avx2_fma", refs) === null))
+      ? xaRtX64DetectAvx2Onto(t2b)
+      : t2b
+  );
   if ((!(xaAirRtInListP("rt_sha256_blocks_shani", refs) === null))) {
-    return xaAirM4bTrampShaniOnlyIr(t2b);
+    return xaAirM4bTrampShaniOnlyIr(t2c);
   } else {
-    return t2b;
+    return t2c;
   }
 }
 

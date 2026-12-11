@@ -4300,11 +4300,20 @@ func xaAirVCheckOpCapsEff(_ op: Any?, _ args: Any?, _ attrs: Any?, _ src: Any?, 
     let hasAttrEff = aeres.0
     let attrEff = aeres.1
     let extraCap = xaAirVOpExtraCap(info)
-    let ffiI2pP = (opstr == "l.i64.to.ptr" &&
-        ({
-            let ca = xaAirVGetAttr(attrs, "cap")
-            return (ca != nil && String(ca.1) == "ffi")
-        }()))
+    let ffiI2pP = ({
+        let ca = xaAirVGetAttr(attrs, "cap")
+        return (ca != nil &&
+            String(ca.1) == "ffi" &&
+            (opstr == "l.i64.to.ptr" ||
+                opstr == "call.ext" ||
+                (opstr == "l.sym.addr" &&
+                    pairp(args) &&
+                    xaAirVOpTag(args.0) == "imm-sym" &&
+                    ({
+                        let sn = String(xaAirVOpArg1(args.0))
+                        return (Int64(sn.count) >= 11 && stringEqAt(sn, 0, "__alien_cb_") != nil)
+                    }()) != nil)))
+    }())
     let e0 = ({
         if (privP == nil && ffiI2pP == nil && !((opFlags & 1024) == 0)) {
             return xaAirVPushErr(

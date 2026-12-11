@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2]).
+-export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_nf_scan_insts/10, xa_be_wasm_nf_scan_term/9, xa_be_wasm_nf_scan_blks/11, xa_be_wasm_nf_summaries/5, xa_be_wasm_nf_all_in_p/2, xa_be_wasm_nf_tail_rev/2, xa_be_wasm_nf_outside_seeds/3, xa_be_wasm_nf_tail_close/3, xa_be_wasm_nf_keep_not_bad/3, xa_be_wasm_nf_step/4, xa_be_wasm_nf_step_raw/4, xa_be_wasm_noframe_nat_set/3, xa_be_wasm_insts_no_sp_p/4, xa_be_wasm_all_sp_cold_p/4, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params_loop/6, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2]).
 
 %% True when outlined shadow-frame prologue/epilogue helpers may be emitted strictly as a matched pair.
 %% Disabled for functions with catch/try handlers (`has-hnd`) so `$fp`/`tprev` always use local-based restoration.
@@ -41,6 +41,303 @@ xa_be_wasm_epi(Fx, Mc, Acc) ->
                 gset(xa_be_wasm_g_ssp())
             )
         end
+    end.
+
+%% Scan instructions of one block for acyclic bounded-depth `noframe-nat` analysis: tracks `(all-bad all-cs hot-bad hot-cs)`.
+%% Under `cold-wrap`, safepoints in `(attrs cold)` blocks push their own `__wasm_pro`, so they are excluded from `hot-cs`.
+xa_be_wasm_nf_scan_insts(Insts, I, N, ColdP, Known, Nogc, Ab, Ac, Hb, Hc) ->
+    case (I >= N) of
+        true -> [Ab, Ac, Hb, Hc];
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            case (not al_truthy(xa_be_wasm_call_op_p(Op))) of
+                true -> xa_be_wasm_nf_scan_insts(Insts, al_wrap((I + 1)), N, ColdP, Known, Nogc, Ab, Ac, Hb, Hc);
+                false ->
+                    DirP = ((Op =:= "call") orelse (Op =:= "call.u") orelse (Op =:= "call.rt")),
+                    Nm = case al_truthy(DirP) of
+                        true -> xa_air_v_callee_name(xa_air_inst_args(Ins));
+                        false -> nil
+                    end,
+                    RtLeaf = case (Op =:= "call.rt") of
+                        true ->
+                            case is_list(Nm) of true -> xa_be_wasm_rt_nogc_p(Nm); false -> nil end;
+                        false -> nil
+                    end,
+                    KnownP = case al_truthy(DirP) of
+                        true ->
+                            (is_list(Nm) andalso (not al_null(maps:get(Nm, Known, nil))));
+                        false -> nil
+                    end,
+                    CwrapSp = case al_truthy(ColdP) of true -> xa_be_wasm_safepoint_p(Ins, Nogc); false -> nil end,
+                    Ab1 = case Ab of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            ((not al_truthy(RtLeaf)) andalso (not al_truthy(KnownP)))
+                    end,
+                    Ac1 = case (al_truthy(KnownP) andalso (not al_truthy(RtLeaf))) of
+                        true -> al_cons(Nm, Ac);
+                        false -> Ac
+                    end,
+                    Hb1 = case al_truthy(CwrapSp) of
+                        true -> Hb;
+                        false ->
+                            case Hb of
+                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                _ ->
+                                    ((not al_truthy(RtLeaf)) andalso (not al_truthy(KnownP)))
+                            end
+                    end,
+                    Hc1 = case (al_truthy(CwrapSp) orelse al_truthy(RtLeaf) orelse (not al_truthy(KnownP))) of
+                        true -> Hc;
+                        false -> al_cons(Nm, Hc)
+                    end,
+                    xa_be_wasm_nf_scan_insts(Insts, al_wrap((I + 1)), N, ColdP, Known, Nogc, Ab1, Ac1, Hb1, Hc1)
+            end
+    end.
+
+%% Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
+%% Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
+%% calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
+xa_be_wasm_nf_scan_term(Tm, ColdP, NoTcP, Known, Ab, Ac, Hb, Hc, Tc) ->
+    case (Tm =:= nil orelse Tm =:= []) of
+        true -> [Ab, Ac, Hb, Hc, Tc];
+        false ->
+            Op = al_str(xa_air_term_op(Tm)),
+            case ((Op =:= "tailcall") orelse (Op =:= "tailcall.u") orelse (Op =:= "tailcall.rt")) of
+                true -> Nm = xa_air_v_callee_name(xa_air_term_args(Tm)),
+                RtLeaf = case (Op =:= "tailcall.rt") of
+                    true ->
+                        case is_list(Nm) of true -> xa_be_wasm_rt_nogc_p(Nm); false -> nil end;
+                    false -> nil
+                end,
+                KnownP = (is_list(Nm) andalso (not al_null(maps:get(Nm, Known, nil)))),
+                Bad = ((not al_truthy(RtLeaf)) andalso (not al_truthy(KnownP))),
+                case al_truthy(NoTcP) of
+                    true ->
+                        Ac1 = case (al_truthy(KnownP) andalso (not al_truthy(RtLeaf))) of
+                            true -> al_cons(Nm, Ac);
+                            false -> Ac
+                        end,
+                        Hc1 = case (al_truthy(KnownP) andalso (not al_truthy(RtLeaf))) of
+                            true -> al_cons(Nm, Hc);
+                            false -> Hc
+                        end,
+                        [
+                            case Ab of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Bad end,
+                            Ac1,
+                            case Hb of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Bad end,
+                            Hc1,
+                            Tc
+                        ];
+                    false ->
+                        Tc1 = case (al_truthy(KnownP) andalso (not al_truthy(RtLeaf))) of
+                            true -> al_cons(Nm, Tc);
+                            false -> Tc
+                        end,
+                        [
+                            case Ab of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Bad end,
+                            Ac,
+                            case Hb of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> Bad end,
+                            Hc,
+                            Tc1
+                        ]
+                end;
+                false -> case (Op =:= "tailcall.clo") of
+                    true -> [true, Ac, true, Hc, Tc];
+                    false -> [Ab, Ac, Hb, Hc, Tc]
+                end
+            end
+    end.
+
+%% Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
+xa_be_wasm_nf_scan_blks(Blks, I, N, NoTcP, Known, Nogc, Ab, Ac, Hb, Hc, Tc) ->
+    case (I >= N) of
+        true -> [Ab, Ac, Hb, Hc, Tc];
+        false ->
+            B = xa_air_v_blk_at(Blks, I),
+            ColdP = xa_air_v_has_attr_p(xa_air_blk_attrs(B), "cold"),
+            Insts = xa_air_blk_insts(B),
+            R1 = xa_be_wasm_nf_scan_insts(Insts, 0, xa_air_v_ninsts(Insts), ColdP, Known, Nogc, Ab, Ac, Hb, Hc),
+            R2 = xa_be_wasm_nf_scan_term(
+                xa_air_blk_term(B),
+                ColdP,
+                NoTcP,
+                Known,
+                al_nth(0, R1),
+                al_nth(1, R1),
+                al_nth(2, R1),
+                al_nth(3, R1),
+                Tc
+            ),
+            xa_be_wasm_nf_scan_blks(
+                Blks,
+                al_wrap((I + 1)),
+                N,
+                NoTcP,
+                Known,
+                Nogc,
+                al_nth(0, R2),
+                al_nth(1, R2),
+                al_nth(2, R2),
+                al_nth(3, R2),
+                al_nth(4, R2)
+            )
+    end.
+
+%% Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
+xa_be_wasm_nf_summaries(Fns, Known, Nogc, NoTcP, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Fns),
+            Blks = xa_air_fn_blocks(F),
+            R = xa_be_wasm_nf_scan_blks(Blks, 0, xa_air_v_nblks(Blks), NoTcP, Known, Nogc, nil, nil, nil, nil, nil),
+            xa_be_wasm_nf_summaries(
+                al_cdr(Fns),
+                Known,
+                Nogc,
+                NoTcP,
+                al_cons(al_cons(xa_air_fn_name(F), R), Acc)
+            )
+    end.
+
+%% True when every callee name in `cs` is present in set `prev`.
+xa_be_wasm_nf_all_in_p(Cs, Prev) ->
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> true;
+        false -> case al_null(maps:get(al_car(Cs), Prev, nil)) of
+            true -> nil;
+            false -> xa_be_wasm_nf_all_in_p(al_cdr(Cs), Prev)
+        end
+    end.
+
+%% Build reverse tail-call adjacency map `callee -> (callers ...)` from summaries `sums`.
+xa_be_wasm_nf_tail_rev(Sums, Rev) ->
+    case (Sums =:= nil orelse Sums =:= []) of
+        true -> Rev;
+        false ->
+            S = al_car(Sums),
+            xa_be_wasm_nf_tail_rev(al_cdr(Sums), xa_be_wasm_gc_add_callers(al_nth(5, S), al_nth(0, S), Rev))
+    end.
+
+%% Collect summary names absent from candidate set `cand` as worklist seeds for tail-closure pruning.
+xa_be_wasm_nf_outside_seeds(Sums, Cand, Acc) ->
+    case (Sums =:= nil orelse Sums =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_nth(0, al_car(Sums)),
+            xa_be_wasm_nf_outside_seeds(
+                al_cdr(Sums),
+                Cand,
+                case al_null(maps:get(Nm, Cand, nil)) of
+                    true -> al_cons(Nm, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Greatest-fixpoint tail closure of `cand`: removes every function that can reach a node outside `cand` via
+%% zero-weight tail-call edges (rejecting mixed `call` + `return_call` cycles like `F -> call G -> return_call F`).
+xa_be_wasm_nf_tail_close(Sums, Cand, TailRev) ->
+    Seeds = xa_be_wasm_nf_outside_seeds(Sums, Cand, nil),
+    Bad = xa_be_wasm_gc_close(Seeds, TailRev, #{}),
+    xa_be_wasm_nf_keep_not_bad(Sums, Bad, #{}).
+
+%% Keep every summary name in `sums` absent from pruned set `bad`.
+xa_be_wasm_nf_keep_not_bad(Sums, Bad, Acc) ->
+    case (Sums =:= nil orelse Sums =:= []) of
+        true -> Acc;
+        false ->
+            Nm = al_nth(0, al_car(Sums)),
+            xa_be_wasm_nf_keep_not_bad(
+                al_cdr(Sums),
+                Bad,
+                case al_null(maps:get(Nm, Bad, nil)) of
+                    true -> al_put(Acc, Nm, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% One bottom-up bounded-depth step (`use-hot` selects hot-only non-tail edges for `cold-wrap`), closed under tail edges.
+xa_be_wasm_nf_step(Sums, Prev, UseHot, TailRev) ->
+    xa_be_wasm_nf_tail_close(Sums, xa_be_wasm_nf_step_raw(Sums, Prev, UseHot, #{}), TailRev).
+
+%% Raw local depth check before tail-edge closure.
+xa_be_wasm_nf_step_raw(Sums, Prev, UseHot, Acc) ->
+    case (Sums =:= nil orelse Sums =:= []) of
+        true -> Acc;
+        false ->
+            S = al_car(Sums),
+            Nm = al_nth(0, S),
+            Bad = case al_truthy(UseHot) of
+                true -> al_nth(3, S);
+                false -> al_nth(1, S)
+            end,
+            Cs = case al_truthy(UseHot) of
+                true -> al_nth(4, S);
+                false -> al_nth(2, S)
+            end,
+            xa_be_wasm_nf_step_raw(
+                al_cdr(Sums),
+                Prev,
+                UseHot,
+                case ((not al_truthy(Bad)) andalso al_truthy(xa_be_wasm_nf_all_in_p(Cs, Prev))) of
+                    true -> al_put(Acc, Nm, true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
+%% elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
+%% `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
+xa_be_wasm_noframe_nat_set(Fns, Nogc, NoTcP) ->
+    Known = xa_be_wasm_fn_name_set(Fns, #{}),
+    Sums = xa_be_wasm_nf_summaries(Fns, Known, Nogc, NoTcP, nil),
+    Trev = xa_be_wasm_nf_tail_rev(Sums, #{}),
+    D0 = xa_be_wasm_nf_step(Sums, #{}, nil, Trev),
+    D1 = xa_be_wasm_nf_step(Sums, D0, nil, Trev),
+    D2 = xa_be_wasm_nf_step(Sums, D1, nil, Trev),
+    Hd0 = xa_be_wasm_nf_step(Sums, #{}, true, Trev),
+    Hd2 = xa_be_wasm_nf_step(Sums, D1, true, Trev),
+    [Hd0, Hd2, D2].
+
+%% True when no instruction in `insts` is a safepoint under `nogc`.
+xa_be_wasm_insts_no_sp_p(Insts, I, N, Nogc) ->
+    case (I >= N) of
+        true -> true;
+        false -> case al_truthy(xa_be_wasm_safepoint_p(xa_air_v_inst_at(Insts, I), Nogc)) of
+            true -> nil;
+            false -> xa_be_wasm_insts_no_sp_p(Insts, al_wrap((I + 1)), N, Nogc)
+        end
+    end.
+
+%% True when every safepoint in `blks` lies inside an `(attrs cold)` block and no terminator has a ret-guard or
+%% `tailcall.clo` (safe to shrink-wrap `__wasm_pro` / `__wasm_epi` strictly around cold safepoint instructions).
+xa_be_wasm_all_sp_cold_p(Blks, I, N, Nogc) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            B = xa_air_v_blk_at(Blks, I),
+            ColdP = xa_air_v_has_attr_p(xa_air_blk_attrs(B), "cold"),
+            Tm = xa_air_blk_term(B),
+            Top = case (Tm =:= nil orelse Tm =:= []) of
+                true -> "";
+                false -> al_str(xa_air_term_op(Tm))
+            end,
+            TmBad = ((not (Tm =:= nil orelse Tm =:= [])) andalso
+                ((Top =:= "tailcall.clo") orelse (not al_null(xa_be_wasm_retguard(xa_air_term_attrs(Tm)))))),
+            Insts = xa_air_blk_insts(B),
+            case al_truthy(TmBad) of
+                true -> nil;
+                false -> case ((not al_truthy(ColdP)) andalso
+                    (not al_truthy(xa_be_wasm_insts_no_sp_p(Insts, 0, xa_air_v_ninsts(Insts), Nogc)))) of
+                    true -> nil;
+                    false -> xa_be_wasm_all_sp_cold_p(Blks, al_wrap((I + 1)), N, Nogc)
+                end
+            end
     end.
 
 %% Emit the frame prologue via outlined `__wasm_pro0` (strictly N=0, R=0, tot=16) or `__wasm_pro`, paired with epilogue.
@@ -1330,29 +1627,85 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
         true -> [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 127, 127, 127, 123, 123];
         false -> [126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126, 126, 127, 127, 127]
     end,
-    Nat = case al_truthy(al_nth(4, Scan)) of
+    Nat0 = case al_truthy(al_nth(4, Scan)) of
         true -> xa_be_wasm_native_reserve(al_wrap((Np + al_wrap((xa_list_len(Temps) + xa_list_len(al_nth(3, Al)))))));
         false -> 0
     end,
-    Framed = case (al_wrap((K + S)) > 0) of
-        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-        _ ->
-            case (R > 0) of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+    NfSets = maps:get("noframe-nat", Mc, nil),
+    FnNm = xa_air_fn_name(Fn),
+    NoNatPure = ((al_wrap((K + S)) =:= 0) andalso
+        (R =:= 0) andalso
+        (not al_truthy(al_nth(3, Scan))) andalso
+        (Nat0 =< 2048) andalso
+        (is_list(NfSets) andalso NfSets =/= []) andalso
+        (not al_null(maps:get(FnNm, al_nth(2, NfSets), nil)))),
+    CwNfOk = ((is_list(NfSets) andalso NfSets =/= []) andalso
+        ((not al_null(maps:get(FnNm, al_nth(0, NfSets), nil))) orelse
+            ((Nat0 =< 2048) andalso (not al_null(maps:get(FnNm, al_nth(1, NfSets), nil)))))),
+    ColdWrap = case (not al_truthy(NoNatPure)) of
+        true ->
+            case (not al_truthy(RtP)) of
+                true ->
+                    case (K > 0) of
+                        true ->
+                            case (S =:= 0) of
+                                true ->
+                                    case (R =:= 0) of
+                                        true ->
+                                            case (not al_truthy(al_nth(3, Scan))) of
+                                                true ->
+                                                    case (not al_truthy(HasHnd)) of
+                                                        true ->
+                                                            case al_truthy(CwNfOk) of
+                                                                true ->
+                                                                    xa_be_wasm_all_sp_cold_p(Blks, 0, Nb, maps:get("nogc", Mc, nil));
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Nat = case al_truthy(NoNatPure) of
+        true -> 0;
+        false -> Nat0
+    end,
+    Srm1 = case al_truthy(ColdWrap) of
+        true -> #{};
+        false -> Srm
+    end,
+    Framed = case al_truthy(ColdWrap) of
+        true -> nil;
+        false ->
+            case (al_wrap((K + S)) > 0) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case al_nth(3, Scan) of
-                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                    case (R > 0) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            (Nat > 0)
+                            case al_nth(3, Scan) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    (Nat > 0)
+                            end
                     end
             end
     end,
     Rets = xa_air_fn_rets(Fn),
     _Th1 = #{},
-    _Th2 = xa_be_wasm_mput("name", xa_air_fn_name(Fn), _Th1),
+    _Th2 = xa_be_wasm_mput("name", FnNm, _Th1),
     _Th3 = xa_be_wasm_mput("valtbl", Valtbl, _Th2),
     _Th4 = xa_be_wasm_mput("kconst", Kc, _Th3),
-    _Th5 = xa_be_wasm_mput("tree", xa_be_wasm_build_trees(Blks, Nb, Kc, Srm, al_car(Sl)), _Th4),
+    _Th5 = xa_be_wasm_mput("tree", xa_be_wasm_build_trees(Blks, Nb, Kc, Srm1, al_car(Sl)), _Th4),
     _Th6 = xa_be_wasm_mput("vpair-pos", al_car(Vpair), _Th5),
     _Th7 = xa_be_wasm_mput("dead-add16", al_cdr(Vpair), _Th6),
     _Th8 = xa_be_wasm_mput("nloop-hdr", al_car(Nloops), _Th7),
@@ -1400,26 +1753,34 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
         _Th36
     ),
     _Th38 = xa_be_wasm_mput("slots", al_car(Sl), _Th37),
-    _Th39 = xa_be_wasm_mput("slot-res", Srm, _Th38),
+    _Th39 = xa_be_wasm_mput("slot-res", Srm1, _Th38),
     _Th40 = xa_be_wasm_mput("K", K, _Th39),
     _Th41 = xa_be_wasm_mput("S", S, _Th40),
     _Th42 = xa_be_wasm_mput("N", al_wrap((K + S)), _Th41),
     _Th43 = xa_be_wasm_mput("R", al_wrap((xa_be_wasm_align(R, 16) + Nat)), _Th42),
     _Th44 = xa_be_wasm_mput("alloca", al_nth(2, Scan), _Th43),
     _Th45 = xa_be_wasm_mput("framed", Framed, _Th44),
-    _Th46 = xa_be_wasm_mput("has-hnd", HasHnd, _Th45),
-    _Th47 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"), _Th46),
-    _Th48 = xa_be_wasm_mput("across", Across, _Th47),
-    _Th49 = xa_be_wasm_mput("ssync", xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams, al_car(Sl)), _Th48),
-    _Th50 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th49),
-    _Th51 = xa_be_wasm_mput("bparams", Bparams, _Th50),
-    _Th52 = xa_be_wasm_mput("nb", Nb, _Th51),
-    _Th53 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th52),
-    _Th54 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th53),
-    _Th55 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th54),
-    _Th56 = xa_be_wasm_mput("label-levels", Levels, _Th55),
-    _Th57 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th56),
-    _Th58 = xa_be_wasm_mput(
+    _Th46 = xa_be_wasm_mput("cold-wrap", ColdWrap, _Th45),
+    _Th47 = xa_be_wasm_mput("has-hnd", HasHnd, _Th46),
+    _Th48 = xa_be_wasm_mput("noguard", xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "noguard"), _Th47),
+    _Th49 = xa_be_wasm_mput("across", Across, _Th48),
+    _Th50 = xa_be_wasm_mput(
+        "ssync",
+        case al_truthy(ColdWrap) of
+            true -> #{};
+            false -> xa_be_wasm_ssync_skip(Blks, Infos, Nb, Across, Bparams, al_car(Sl))
+        end,
+        _Th49
+    ),
+    _Th51 = xa_be_wasm_mput("bidx", al_nth(1, Cfg), _Th50),
+    _Th52 = xa_be_wasm_mput("bparams", Bparams, _Th51),
+    _Th53 = xa_be_wasm_mput("nb", Nb, _Th52),
+    _Th54 = xa_be_wasm_mput("back", (al_len(Back) > 0), _Th53),
+    _Th55 = xa_be_wasm_mput("dispatch", al_car(Dispatch), _Th54),
+    _Th56 = xa_be_wasm_mput("dispatch-depths", al_cdr(Dispatch), _Th55),
+    _Th57 = xa_be_wasm_mput("label-levels", Levels, _Th56),
+    _Th58 = xa_be_wasm_mput("nlabels", al_len(al_car(Layout)), _Th57),
+    _Th59 = xa_be_wasm_mput(
         "res",
         begin
             Info = case al_null(maps:get("fns", Mc, nil)) of
@@ -1431,12 +1792,12 @@ xa_be_wasm_mk_fx(Fn, Dm, Flm, RtP, Mc) ->
                 false -> xa_be_wasm_info_rvts(Info)
             end
         end,
-        _Th57
+        _Th58
     ),
-    _Th59 = xa_be_wasm_mput("rets", Rets, _Th58),
-    _Th60 = xa_be_wasm_mput("dm", Dm, _Th59),
-    _Th61 = xa_be_wasm_mput("flm", Flm, _Th60),
-    xa_be_wasm_mput("rt-p", RtP, _Th61).
+    _Th60 = xa_be_wasm_mput("rets", Rets, _Th59),
+    _Th61 = xa_be_wasm_mput("dm", Dm, _Th60),
+    _Th62 = xa_be_wasm_mput("flm", Flm, _Th61),
+    xa_be_wasm_mput("rt-p", RtP, _Th62).
 
 %% Emit one block's instructions and terminator, wrapping native 2-block loops in a direct Wasm `loop ... br 0 ... end`.
 xa_be_wasm_emit_blk(B, Bi, Fx, Mc, Acc) ->
@@ -1487,15 +1848,24 @@ xa_be_wasm_emit_insts(Insts, I, N, Bi, Fx, Mc, Acc) ->
                         true -> al_cons([dbg, Src], Acc);
                         false -> Acc
                     end,
-                    R_1 = xa_be_wasm_lower_inst(Ins, Bi, I, Fx, Mc, Acc0),
+                    Cw = case al_truthy(maps:get("cold-wrap", Fx, nil)) of
+                        true ->
+                            xa_be_wasm_safepoint_p(Ins, maps:get("nogc", Mc, nil));
+                        false -> nil
+                    end,
+                    Acc1 = case al_truthy(Cw) of
+                        true -> xa_be_wasm_pro(al_put(Fx, "framed", true), Mc, Acc0);
+                        false -> Acc0
+                    end,
+                    R_1 = xa_be_wasm_lower_inst(Ins, Bi, I, Fx, Mc, Acc1),
+                    A0 = case al_truthy(Cw) of
+                        true -> xa_be_wasm_epi(al_put(Fx, "framed", true), al_cdr(R_1), al_car(R_1));
+                        false -> al_car(R_1)
+                    end,
                     A1 = case (al_truthy(maps:get("use-tlim8", Fx, nil)) andalso
                         al_truthy(xa_be_wasm_may_grow_p(Ins, maps:get("nogc", al_cdr(R_1), nil)))) of
-                        true ->
-                            xa_obj_wasm_local_set(
-                                maps:get("tlim8", Fx, nil),
-                                xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), al_car(R_1))
-                            );
-                        false -> al_car(R_1)
+                        true -> xa_obj_wasm_local_set(maps:get("tlim8", Fx, nil), xa_obj_wasm_global_get(xa_be_wasm_g_lim(8), A0));
+                        false -> A0
                     end,
                     xa_be_wasm_emit_insts(Insts, al_wrap((I + 1)), N, Bi, Fx, al_cdr(R_1), A1)
                 end
