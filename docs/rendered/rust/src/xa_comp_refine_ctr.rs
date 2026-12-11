@@ -17,15 +17,36 @@ alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, us
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 
-/// True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+/// True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+/// compound linear length expression headed by `+`, `-` or `*`.
 pub fn xa_ref_len_idx_p(x: Val) -> Val {
-    ((numberp(x) && (!f64p(x))) || (symbolp(x) && (!x.is_none())))
+    if (numberp(x) && (!f64p(x))) {
+        true
+    } else {
+        if (symbolp(x) && (!x.is_none())) {
+            true
+        } else {
+            if pairp(x) {
+                if al_truthy(&(xa_proper_list_p(x))) {
+                    if symbolp(head(x)) {
+                        (if (!head(x).is_none()) { xa_str_in(head(x).to_string(), "+", "-", "*") } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-/// `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-/// both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-/// including a head the unit declares itself.
+/// `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+/// `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+/// other type, including a head the unit declares itself.
 pub fn xa_ref_ctr_parts(rawt: Val, tnames: Val) -> Val {
     if (pairp(rawt) &&
         al_truthy(&(xa_proper_list_p(rawt))) &&
@@ -37,13 +58,13 @@ pub fn xa_ref_ctr_parts(rawt: Val, tnames: Val) -> Val {
             None
         } else if ((n == 2) && al_truthy(&(xa_str_in(h, "list", "vec", "pvec")))) {
             vec![h, None, nth(1, rawt)]
-        } else if ((n == 2) && (h == "vector")) {
+        } else if ((n == 2) && al_truthy(&(xa_str_in(h, "vector", "&vec")))) {
             vec!["vec", None, nth(1, rawt)]
         } else if ((n == 3) &&
-            al_truthy(&(xa_str_in(h, "vec", "vector"))) &&
+            al_truthy(&(xa_str_in(h, "vec", "vector", "&vec"))) &&
             al_truthy(&(xa_ref_len_idx_p(nth(2, rawt))))) {
             vec!["vec", None, nth(1, rawt)]
-        } else if ((n == 3) && (h == "map")) {
+        } else if ((n == 3) && al_truthy(&(xa_str_in(h, "map", "&map")))) {
             vec!["map", nth(1, rawt), nth(2, rawt)]
         } else if ((n == 2) && (h == "!vec")) {
             vec!["uniq", None, nth(1, rawt)]
@@ -59,25 +80,29 @@ pub fn xa_ref_ctr_parts(rawt: Val, tnames: Val) -> Val {
     }
 }
 
-/// True for an alias target the container-alias table follows: a container form (whose head the unit does not
-/// redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+/// True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+/// not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 pub fn xa_ref_talias_target_p(tgt: Val, tnames: Val) -> Val {
-    if (!(xa_ref_ctr_parts(tgt, tnames)).is_none()) {
-        true
-    } else {
-        if (symbolp(tgt) && (!tgt.is_none()) && (!(al_eq(tgt, true)))) {
+    if xa_bor_type_p(tgt).is_none() {
+        if (!(xa_ref_ctr_parts(tgt, tnames)).is_none()) {
             true
         } else {
-            if pairp(tgt) {
-                if al_truthy(&(xa_proper_list_p(tgt))) {
-                    (if (xa_list_len(tgt) == 2) { xa_rec_sym_is_p(head(tgt), "?") } else { None })
+            if (symbolp(tgt) && (!tgt.is_none()) && (!(al_eq(tgt, true)))) {
+                true
+            } else {
+                if pairp(tgt) {
+                    if al_truthy(&(xa_proper_list_p(tgt))) {
+                        (if (xa_list_len(tgt) == 2) { xa_rec_sym_is_p(head(tgt), "?") } else { None })
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
             }
         }
+    } else {
+        None
     }
 }
 
@@ -410,7 +435,7 @@ pub fn xa_ref_ctr_helper(nm: Val) -> Val {
         vec![
             sym("def-"),
             sym("__xa_ref_all_vec"),
-            vec![sym("v"), sym("f"), sym("i"), sym("n")],
+            vec![vec![sym("v"), string_to_symbol("&vec")], sym("f"), sym("i"), sym("n")],
             vec![
                 sym("if"),
                 vec![sym("__xa_b_fx<"), sym("i"), sym("n")],
@@ -451,7 +476,7 @@ pub fn xa_ref_ctr_helper(nm: Val) -> Val {
         vec![
             sym("def-"),
             sym("__xa_ref_all_map"),
-            vec![sym("m"), sym("ks"), sym("kf"), sym("vf")],
+            vec![vec![sym("m"), string_to_symbol("&map")], sym("ks"), sym("kf"), sym("vf")],
             vec![
                 sym("if"),
                 vec![sym("__xa_b_pairp"), sym("ks")],
@@ -1090,20 +1115,24 @@ pub fn xa_ref_chk_mark(nm: Val, mark: Val) -> Val {
     }
 }
 
-/// True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+/// True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 pub fn xa_ref_mark_top_type_p(x: Val) -> Val {
     let uw = xa_ref_unwrap_opt(x, 0);
     let t0 = head(uw);
-    al_or(
-        xa_rec_type_p(t0),
-        || (
-            ((tail(uw) > 0) && (symbolp(t0) && ((!t0.is_none()) && (!(al_eq(t0, true)))))) ||
-            ((!(xa_ref_ctr_parts(t0, None)).is_none()) && (!(head(xa_ref_ctr_parts(t0, None)) == "uniq")))
+    if xa_bor_type_p(t0).is_none() {
+        al_or(
+            xa_rec_type_p(t0),
+            || (
+                ((tail(uw) > 0) && (symbolp(t0) && ((!t0.is_none()) && (!(al_eq(t0, true)))))) ||
+                ((!(xa_ref_ctr_parts(t0, None)).is_none()) && (!(head(xa_ref_ctr_parts(t0, None)) == "uniq")))
+            )
         )
-    )
+    } else {
+        None
+    }
 }
 
-/// Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+/// Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 /// record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 pub fn xa_ref_chk_type_mark(stk: Val, nm: Val, n: Val) -> Val {
     if stk.is_none() {
@@ -1112,6 +1141,8 @@ pub fn xa_ref_chk_type_mark(stk: Val, nm: Val, n: Val) -> Val {
         let x = head(stk);
         let rem = tail(stk);
         if (n > xa_ref_mark_lim()) {
+            xa_ref_mark_err(nm)
+        } else if al_truthy(&(xa_bor_type_p(x))) {
             xa_ref_mark_err(nm)
         } else if (symbolp(x) || al_truthy(&(xa_ref_len_idx_p(x)))) {
             xa_ref_chk_type_mark(rem, nm, (n + 1))

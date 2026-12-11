@@ -13,10 +13,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -26,16 +26,37 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 
-# True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+# True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+# compound linear length expression headed by `+`, `-` or `*`.
 def xa_ref_len_idx_p(x):
-    return ((numberp(x) and al_bool((not f64p(x)))) or (symbolp(x) and al_bool((not (x is None)))))
+    return (
+        True
+        if (numberp(x) and (not f64p(x)))
+        else (
+            True
+            if (symbolp(x) and (not (x is None)))
+            else (
+                (
+                    (
+                        (xa_str_in(str(head(x)), "+", "-", "*") if (not (head(x) is None)) else None)
+                        if symbolp(head(x))
+                        else None
+                    )
+                    if al_truthy(xa_proper_list_p(x))
+                    else None
+                )
+                if pairp(x)
+                else None
+            )
+        )
+    )
 
 # Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-# `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-# both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-# including a head the unit declares itself.
+# `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+# `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+# other type, including a head the unit declares itself.
 def xa_ref_ctr_parts(rawt, tnames):
     if (pairp(rawt) and
         al_truthy(xa_proper_list_p(rawt)) and
@@ -47,13 +68,13 @@ def xa_ref_ctr_parts(rawt, tnames):
             return None
         elif (al_equal(n, 2) and al_truthy(xa_str_in(h, "list", "vec", "pvec"))):
             return [h, None, nth(1, rawt)]
-        elif (al_equal(n, 2) and al_equal(h, "vector")):
+        elif (al_equal(n, 2) and al_truthy(xa_str_in(h, "vector", "&vec"))):
             return ["vec", None, nth(1, rawt)]
         elif (al_equal(n, 3) and
-            al_truthy(xa_str_in(h, "vec", "vector")) and
+            al_truthy(xa_str_in(h, "vec", "vector", "&vec")) and
             al_truthy(xa_ref_len_idx_p(nth(2, rawt)))):
             return ["vec", None, nth(1, rawt)]
-        elif (al_equal(n, 3) and al_equal(h, "map")):
+        elif (al_equal(n, 3) and al_truthy(xa_str_in(h, "map", "&map"))):
             return ["map", nth(1, rawt), nth(2, rawt)]
         elif (al_equal(n, 2) and al_equal(h, "!vec")):
             return ["uniq", None, nth(1, rawt)]
@@ -66,25 +87,29 @@ def xa_ref_ctr_parts(rawt, tnames):
     else:
         return None
 
-# True for an alias target the container-alias table follows: a container form (whose head the unit does not
-# redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+# True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+# not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 def xa_ref_talias_target_p(tgt, tnames):
     return (
-        True
-        if (not (xa_ref_ctr_parts(tgt, tnames) is None))
-        else (
+        (
             True
-            if (symbolp(tgt) and (not (tgt is None)) and (not al_eq(tgt, True)))
+            if (not (xa_ref_ctr_parts(tgt, tnames) is None))
             else (
-                (
-                    (xa_rec_sym_is_p(head(tgt), "?") if al_equal(xa_list_len(tgt), 2) else None)
-                    if al_truthy(xa_proper_list_p(tgt))
+                True
+                if (symbolp(tgt) and (not (tgt is None)) and (not al_eq(tgt, True)))
+                else (
+                    (
+                        (xa_rec_sym_is_p(head(tgt), "?") if al_equal(xa_list_len(tgt), 2) else None)
+                        if al_truthy(xa_proper_list_p(tgt))
+                        else None
+                    )
+                    if pairp(tgt)
                     else None
                 )
-                if pairp(tgt)
-                else None
             )
         )
+        if (xa_bor_type_p(tgt) is None)
+        else None
     )
 
 # Container-alias table entry of a 0-arity `(type Name T)` whose target `xa-ref-talias-target-p` accepts.
@@ -369,7 +394,7 @@ def xa_ref_ctr_helper(nm):
         return [
             sym("def-"),
             sym("__xa_ref_all_vec"),
-            [sym("v"), sym("f"), sym("i"), sym("n")],
+            [[sym("v"), string_to_symbol("&vec")], sym("f"), sym("i"), sym("n")],
             [
                 sym("if"),
                 [sym("__xa_b_fx<"), sym("i"), sym("n")],
@@ -410,7 +435,7 @@ def xa_ref_ctr_helper(nm):
         return [
             sym("def-"),
             sym("__xa_ref_all_map"),
-            [sym("m"), sym("ks"), sym("kf"), sym("vf")],
+            [[sym("m"), string_to_symbol("&map")], sym("ks"), sym("kf"), sym("vf")],
             [
                 sym("if"),
                 [sym("__xa_b_pairp"), sym("ks")],
@@ -968,25 +993,29 @@ def xa_ref_chk_mark(nm, mark):
     else:
         return xa_ref_mark_err(nm)
 
-# True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+# True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 def xa_ref_mark_top_type_p(x):
     uw = xa_ref_unwrap_opt(x, 0)
     t0 = head(uw)
-    return al_or(
-        xa_rec_type_p(t0),
-        lambda: (
-            (
-                al_bool((tail(uw) > 0)) and
-                (symbolp(t0) and (al_bool((not (t0 is None))) and al_bool((not al_eq(t0, True)))))
-            ) or
-            (
-                al_bool((not (xa_ref_ctr_parts(t0, None) is None))) and
-                al_bool((not al_equal(head(xa_ref_ctr_parts(t0, None)), "uniq")))
+    return (
+        al_or(
+            xa_rec_type_p(t0),
+            lambda: (
+                (
+                    al_bool((tail(uw) > 0)) and
+                    (symbolp(t0) and (al_bool((not (t0 is None))) and al_bool((not al_eq(t0, True)))))
+                ) or
+                (
+                    al_bool((not (xa_ref_ctr_parts(t0, None) is None))) and
+                    al_bool((not al_equal(head(xa_ref_ctr_parts(t0, None)), "uniq")))
+                )
             )
         )
+        if (xa_bor_type_p(t0) is None)
+        else None
     )
 
-# Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+# Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 # record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 def xa_ref_chk_type_mark(stk, nm, n):
     if (stk is None):
@@ -995,6 +1024,8 @@ def xa_ref_chk_type_mark(stk, nm, n):
         x = head(stk)
         rem = tail(stk)
         if (n > xa_ref_mark_lim()):
+            return xa_ref_mark_err(nm)
+        elif al_truthy(xa_bor_type_p(x)):
             return xa_ref_mark_err(nm)
         elif (symbolp(x) or al_truthy(xa_ref_len_idx_p(x))):
             return xa_ref_chk_type_mark(rem, nm, (n + 1))

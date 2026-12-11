@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 68 fns, 0 structs | 1 effectful]
+// [Alien pure view (js) | 69 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -32,7 +30,8 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -199,30 +198,6 @@ function xaNteHelpers(ns, st, hm) {
   }
 }
 
-/** Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set. */
-function xaNteBinders(stk, acc) {
-  if ((stk === null)) {
-    return acc;
-  } else {
-    const e = head(stk);
-    if ((symbolp(e) && (!(e === null)))) {
-      return xaNteBinders(tail(stk), acc);
-    } else if ((pairp(e) === null)) {
-      return xaNteBinders(tail(stk), acc);
-    } else if ((symbolp(head(e)) && al_equal(al_str(head(e)), "quote"))) {
-      return xaNteBinders(tail(stk), acc);
-    } else if ((symbolp(head(e)) &&
-      al_truthy(xaStrIn(al_str(head(e)), "let", "let*", "lambda", "mv-let", "bind")) &&
-      pairp(tail(e)))) {
-      return xaNteBinders(xaRevPrepend(tail(tail(e)), tail(stk)), xaNteBindNames(nth(1n, e), acc));
-    } else if (al_truthy(xaProperListP(e))) {
-      return xaNteBinders(xaRevPrepend(e, tail(stk)), acc);
-    } else {
-      return xaNteBinders(tail(stk), acc);
-    }
-  }
-}
-
 /** Adds the names a binding list or parameter list binds. */
 function xaNteBindNames(bs, acc) {
   if ((bs === null)) {
@@ -360,7 +335,10 @@ function xaNteCall(h, args, cx) {
   }
 }
 
-/** Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept. */
+/**
+ * Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+ * and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
+ */
 function xaNteExpr(e, cx) {
   if ((pairp(e) === null)) {
     return e;
@@ -370,10 +348,14 @@ function xaNteExpr(e, cx) {
     return xaNteList(e, cx, null);
   } else {
     const hn = stringDowncase(al_str(head(e)));
-    if (al_equal(hn, "quote")) {
+    if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return e;
     } else if ((al_truthy(xaNtCastHeadP(hn)) && pairp(tail(e)) && pairp(tail(tail(e))))) {
       return xaNteExpr(nth(2n, e), cx);
+    } else if ((al_equal(hn, "case") && pairp(tail(e)))) {
+      return cons(head(e), cons(head(xaNteList([nth(1n, e)], cx, null)), xaNteCaseCls(tail(tail(e)), cx, null)));
+    } else if (al_equal(hn, "cond")) {
+      return cons(head(e), xaNteCondCls(tail(e), cx, null));
     } else if ((al_equal(hn, "let") && pairp(tail(e)) && al_truthy(xaProperListP(nth(1n, e))))) {
       return xaNteLet(e, cx);
     } else if ((al_equal(hn, "let*") && pairp(tail(e)) && al_truthy(xaProperListP(nth(1n, e))))) {
@@ -407,10 +389,37 @@ function xaNteExpr(e, cx) {
   }
 }
 
-/** Context `cx` with the names a binder list binds removed from the kind environment. */
+/** Erases `case` clause bodies while keeping each clause's datum key head verbatim. */
+function xaNteCaseCls(cls, cx, acc) {
+  if ((cls === null)) {
+    return reverse(acc);
+  } else if ((pairp(cls) === null)) {
+    return xaRevPrepend(acc, cls);
+  } else if ((pairp(head(cls)) && al_truthy(xaProperListP(head(cls))))) {
+    return xaNteCaseCls(tail(cls), cx, cons(cons(head(head(cls)), xaNteList(tail(head(cls)), cx, null)), acc));
+  } else {
+    return xaNteCaseCls(tail(cls), cx, cons(head(cls), acc));
+  }
+}
+
+/** Erases each test and body expression of `cond` clauses without treating the clause pair as a call. */
+function xaNteCondCls(cls, cx, acc) {
+  if ((cls === null)) {
+    return reverse(acc);
+  } else if ((pairp(cls) === null)) {
+    return xaRevPrepend(acc, cls);
+  } else if ((pairp(head(cls)) && al_truthy(xaProperListP(head(cls))))) {
+    return xaNteCondCls(tail(cls), cx, cons(xaNteList(head(cls), cx, null), acc));
+  } else {
+    return xaNteCondCls(tail(cls), cx, cons(head(cls), acc));
+  }
+}
+
+/** Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows. */
 function xaNteCxForget(cx, bs) {
   const env = xaNteForgetEnv(mapKeys(xaNteBindNames(bs, new Map())), nth(4n, cx));
-  return [nth(0n, cx), nth(1n, cx), nth(2n, cx), nth(3n, cx), env, nth(5n, cx), nth(6n, cx)];
+  const shad = xaNteBindNames(bs, nth(6n, cx));
+  return [nth(0n, cx), nth(1n, cx), nth(2n, cx), nth(3n, cx), env, nth(5n, cx), shad];
 }
 
 /** Removes every name of `ns` from kind environment `env`. */
@@ -423,7 +432,7 @@ function xaNteForgetEnv(ns, env) {
 }
 
 /**
- * Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+ * Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
  * `(bindings . cx)` with the body context.
  */
 function xaNteLetstarBinds(bs, cx, acc) {
@@ -431,22 +440,25 @@ function xaNteLetstarBinds(bs, cx, acc) {
     return cons(xaRevPrepend(acc, bs), cx);
   } else if ((pairp(head(bs)) && al_truthy(xaProperListP(head(bs))))) {
     const b = cons(head(head(bs)), xaNteList(tail(head(bs)), cx, null));
-    return xaNteLetstarBinds(tail(bs), xaNteCxEnv(cx, xaNteLetEnv([b], nth(4n, cx), cx)), cons(b, acc));
+    const nenv = xaNteLetEnv([b], nth(4n, cx), cx);
+    const nshad = xaNteBindNames([b], nth(6n, cx));
+    return xaNteLetstarBinds(tail(bs), xaNteCxEnvShad(cx, nenv, nshad), cons(b, acc));
   } else {
     return xaNteLetstarBinds(tail(bs), cx, cons(head(bs), acc));
   }
 }
 
-/** Context `cx` with kind environment `env`. */
-function xaNteCxEnv(cx, env) {
-  return [nth(0n, cx), nth(1n, cx), nth(2n, cx), nth(3n, cx), env, nth(5n, cx), nth(6n, cx)];
+/** Context `cx` with updated kind environment `env` and lexical shadow set `shad`. */
+function xaNteCxEnvShad(cx, env, shad) {
+  return [nth(0n, cx), nth(1n, cx), nth(2n, cx), nth(3n, cx), env, nth(5n, cx), shad];
 }
 
-/** Erases a `let`, recording each binder whose initializer has a known base kind for the body. */
+/** Erases a `let`, recording each binder's known base kind and lexical shadow for the body. */
 function xaNteLet(e, cx) {
   const bs = xaNteLetBinds(nth(1n, e), cx, null);
   const lenv = xaNteLetEnv(bs, nth(4n, cx), cx);
-  const cx2 = [nth(0n, cx), nth(1n, cx), nth(2n, cx), nth(3n, cx), lenv, nth(5n, cx), nth(6n, cx)];
+  const shad = xaNteBindNames(bs, nth(6n, cx));
+  const cx2 = [nth(0n, cx), nth(1n, cx), nth(2n, cx), nth(3n, cx), lenv, nth(5n, cx), shad];
   return cons(head(e), cons(bs, xaNteList(tail(tail(e)), cx2, null)));
 }
 
@@ -516,7 +528,7 @@ function xaNteFuns(names, funs, hm, ft, st, notc) {
     } else {
       const fe = xaSbGetVal(head(names), ft);
       const penv = xaNteParamEnv(nth(2n, frec), (pairp(fe) ? head(fe) : null), new Map());
-      const shad = xaNteBinders(nth(3n, frec), xaNteBindNames(nth(2n, frec), new Map()));
+      const shad = xaNteBindNames(nth(2n, frec), new Map());
       const cx = [hm, ft, st, null, penv, notc, shad];
       const nbody = xaNteList(nth(3n, frec), cx, null);
       const nrec = cons(
@@ -567,7 +579,7 @@ function xaNteCmodWith(mod, ft, st) {
   const ntops = (
     (tops === null)
       ? tops
-      : xaNteList(tops, [hm2, ft1, st, null, new Map(), notc, xaNteBinders(tops, new Map())], null)
+      : xaNteList(tops, [hm2, ft1, st, null, new Map(), notc, new Map()], null)
   );
   const pfx = xaCmodXcmobjpfx(mod);
   const ord = (

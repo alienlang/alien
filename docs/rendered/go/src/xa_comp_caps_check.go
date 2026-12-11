@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1934,7 +1948,7 @@ func xaUqEvalFnArgs(args any, idx any, pu any, fname any, env any, dead any, uid
 	} else {
 		pt := func() any { if (pu == nil) { return nil }; return alHead(pu) }()
 		rpu := func() any { if (pu == nil) { return nil }; return alTail(pu) }()
-		a0 := func() any { if alTruthy(xaBorSlotP(pt)) { return alHead(xaNtUnprojArgs([]any{alHead(args)}, xaNthSafe(4, state), nil)) }; return alHead(args) }()
+		a0 := func() any { if alTruthy(xaBorSlotP(pt)) { return alHead(xaNtUnprojArgs([]any{alHead(args)}, xaNthSafe(4, state), xaUqEnvVars(env), nil)) }; return alHead(args) }()
 		return xaUqEval(
 			a0,
 			alAnd(xaBorSlotP(pt), func() any { return symbolp(a0) }),
@@ -2001,7 +2015,7 @@ func xaUqEvalRoArgsLoop(args any, env any, dead any, uid any, kstk any, state an
 
 // Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 func xaUqEvalRoArgs(args0 any, env any, dead any, uid any, kstk any, state any) any {
-	args := xaNtUnprojArgs(args0, xaNthSafe(4, state), nil)
+	args := xaNtUnprojArgs(args0, xaNthSafe(4, state), xaUqEnvVars(env), nil)
 	bs := xaUqCollectRoBorrows(args, env, nil)
 	return xaUqEvalRoArgsLoop(
 		args,
@@ -2017,7 +2031,7 @@ func xaUqEvalRoArgs(args0 any, env any, dead any, uid any, kstk any, state any) 
 // borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 // `!T` owners), guards `v` against sibling consumption, and returns fresh.
 func xaUqEvalVecPush(bhn any, args any, env any, dead any, uid any, kstk any, state any) any {
-	roArg := xaNtUnprojArgs([]any{nth(0, args)}, xaNthSafe(4, state), nil)
+	roArg := xaNtUnprojArgs([]any{nth(0, args)}, xaNthSafe(4, state), xaUqEnvVars(env), nil)
 	bs := xaUqCollectRoBorrows(roArg, env, nil)
 	rbase := xaUqVecxResBase(args, env)
 	k1 := alCons([]any{alSym("ret-fresh"), rbase}, kstk)
@@ -2102,7 +2116,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 			if ((alEqual(bhn, "map-get-or") || alEqual(bhn, "get-or") || alEqual(bhn, "vec-get-or")) &&
 				alEqual(xaListLen(args), 3) &&
 				(alTruthy(isBi) || (stypes == nil) || (xaSbGetVal(alCat(" ?user_std:", bhn), stypes) == nil))) {
-				roPair := alCons(alHead(xaNtUnprojArgs([]any{nth(0, args)}, stypes, nil)), []any{nth(1, args)})
+				roPair := alCons(alHead(xaNtUnprojArgs([]any{nth(0, args)}, stypes, vars, nil)), []any{nth(1, args)})
 				bs := xaUqCollectRoBorrows(roPair, env, nil)
 				k1 := alCons([]any{alSym("ret-shared")}, kstk)
 				k2 := func() any { if (bs == nil) { return k1 }; return alCons([]any{alSym("chk-borrows"), bs}, k1) }()
@@ -2132,7 +2146,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					uhit := xaUqUtblGet(hn, utbl)
 					pu := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alHead(alTail(uhit)) }()
 					ru := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alTail(alTail(uhit)) }()
-					bs := xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4, state), nil), pu, env, nil)
+					bs := xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4, state), vars, nil), pu, env, nil)
 					k1 := alCons([]any{alSym("ret-fn"), ru}, kstk)
 					return xaUqEvalFnArgs(
 						args,

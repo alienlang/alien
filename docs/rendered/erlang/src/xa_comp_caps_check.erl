@@ -1831,7 +1831,7 @@ xa_uq_eval_fn_args(Args, Idx, Pu, Fname, Env, Dead, Uid, Kstk, State) ->
                 false -> al_cdr(Pu)
             end,
             A0 = case al_truthy(xa_bor_slot_p(Pt)) of
-                true -> al_car(xa_nt_unproj_args([al_car(Args)], xa_nth_safe(4, State), nil));
+                true -> al_car(xa_nt_unproj_args([al_car(Args)], xa_nth_safe(4, State), xa_uq_env_vars(Env), nil));
                 false -> al_car(Args)
             end,
             xa_uq_eval(
@@ -1886,7 +1886,7 @@ xa_uq_eval_ro_args_loop(Args, Env, Dead, Uid, Kstk, State) ->
 
 %% Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 xa_uq_eval_ro_args(Args0, Env, Dead, Uid, Kstk, State) ->
-    Args = xa_nt_unproj_args(Args0, xa_nth_safe(4, State), nil),
+    Args = xa_nt_unproj_args(Args0, xa_nth_safe(4, State), xa_uq_env_vars(Env), nil),
     Bs = xa_uq_collect_ro_borrows(Args, Env, nil),
     xa_uq_eval_ro_args_loop(
         Args,
@@ -1904,7 +1904,7 @@ xa_uq_eval_ro_args(Args0, Env, Dead, Uid, Kstk, State) ->
 %% borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 %% `!T` owners), guards `v` against sibling consumption, and returns fresh.
 xa_uq_eval_vec_push(Bhn, Args, Env, Dead, Uid, Kstk, State) ->
-    RoArg = xa_nt_unproj_args([al_nth(0, Args)], xa_nth_safe(4, State), nil),
+    RoArg = xa_nt_unproj_args([al_nth(0, Args)], xa_nth_safe(4, State), xa_uq_env_vars(Env), nil),
     Bs = xa_uq_collect_ro_borrows(RoArg, Env, nil),
     Rbase = xa_uq_vecx_res_base(Args, Env),
     K1 = al_cons(['ret-fresh', Rbase], Kstk),
@@ -1956,7 +1956,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                         (Stypes =:= nil orelse Stypes =:= []) orelse
                                         al_null(xa_sb_get_val((" ?user_std:" ++ Bhn), Stypes)))) of
                                     true ->
-                                        RoPair = [al_car(xa_nt_unproj_args([al_nth(0, Args)], Stypes, nil)) | [al_nth(1, Args)]],
+                                        RoPair = [al_car(xa_nt_unproj_args([al_nth(0, Args)], Stypes, Vars, nil)) | [al_nth(1, Args)]],
                                         Bs = xa_uq_collect_ro_borrows(RoPair, Env, nil),
                                         K1 = al_cons(['ret-shared'], Kstk),
                                         K2 = case (Bs =:= nil orelse Bs =:= []) of
@@ -1993,7 +1993,7 @@ xa_uq_eval_call(Hn, Args, BorrowP, Env, Dead, Uid, Kstk, State) ->
                                                     true -> nil;
                                                     false -> al_cdr(al_cdr(Uhit))
                                                 end,
-                                                Bs_1 = xa_bor_collect_lent(xa_nt_unproj_args(Args, xa_nth_safe(4, State), nil), Pu, Env, nil),
+                                                Bs_1 = xa_bor_collect_lent(xa_nt_unproj_args(Args, xa_nth_safe(4, State), Vars, nil), Pu, Env, nil),
                                                 K1_1 = al_cons(['ret-fn', Ru], Kstk),
                                                 xa_uq_eval_fn_args(
                                                     Args,

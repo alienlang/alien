@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -459,6 +473,12 @@ func xaMtyClasses(m any, st0 any) any {
 		} else {
 			return []any{"NIL", "PAIR"}
 		}
+	} else if (pairp(m) && alEqual(alHead(m), "vn")) {
+		if alEqual(nth(1, m), "vec") {
+			return []any{"VEC"}
+		} else {
+			return []any{alCat("K:", nth(1, m))}
+		}
 	} else if (pairp(m) && alEqual(alHead(m), "fn")) {
 		return []any{"K:fn"}
 	} else {
@@ -675,6 +695,8 @@ func xaMtyVecSymP(m any, hk any, cx any) any {
 		pairp(nth(2, m)) &&
 		(xaMtyNtMemberP(m, nth(1, cx)) == nil)) {
 		return xaMtyHdrMemsP(xaMtyMembers(alHead(nth(2, m)), nth(0, cx)), hk, nth(1, cx))
+	} else if (pairp(m) && alEqual(alHead(m), "vn") && alEqual(nth(1, m), "vec")) {
+		return xaMtyHdrMemsP(xaMtyMembers(nth(2, m), nth(0, cx)), hk, nth(1, cx))
 	} else {
 		return true
 	}
@@ -857,6 +879,12 @@ func xaMtyTmMayP(tm any, m any, cls any, cx any) any {
 			return xaMtyNtMayP(nm, m, cls, cx)
 		} else {
 			return xaMtyNomMayP(nm, m, cls, cx)
+		}
+	} else if (pairp(tm) && alEqual(alHead(tm), "vn")) {
+		if alEqual(nth(1, tm), "vec") {
+			return xaMtyVecpClsP(cls)
+		} else {
+			return alEqual(cls, alCat("K:", nth(1, tm)))
 		}
 	} else if (pairp(tm) && alEqual(alHead(tm), "fn")) {
 		return alEqual(cls, "K:fn")
@@ -1680,7 +1708,7 @@ func xaMtyRawStructP(nm any, cx any) any {
 // arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 // classes of their own (`xa-mty-classes`).
 func xaMtyRigidP(m any) any {
-	return (pairp(m) && (!(alTruthy(xaStrIn(alHead(m), "uv", "g", "m", "h", "fn")))))
+	return (pairp(m) && (!(alTruthy(xaStrIn(alHead(m), "uv", "g", "m", "h", "fn", "vn")))))
 }
 
 // True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -1747,6 +1775,13 @@ func xaMtyVecSlots(m any, n any, cx any) any {
 			return alTail(nth(2, m))
 		} else {
 			return alSym("none")
+		}
+	} else if (pairp(m) && alEqual(alHead(m), "vn") && alEqual(nth(1, m), "vec")) {
+		ln := xaVluDerefLen(nth(3, m), nth(0, cx))
+		if (numberp(ln) && (!(alEqual(ln, (n + 1))))) {
+			return alSym("none")
+		} else {
+			return xaMtyRepN(nth(2, m), n, nil)
 		}
 	} else if (pairp(m) && alEqual(alHead(m), "h")) {
 		return xaMtyHetSlots(

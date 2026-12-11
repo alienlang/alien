@@ -8,28 +8,49 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 
-/** True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol. */
+/**
+ * True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+ * compound linear length expression headed by `+`, `-` or `*`.
+ */
 function xaRefLenIdxP(x) {
-  return ((numberp(x) && al_bool((!f64p(x)))) || (symbolp(x) && al_bool((!(x === null)))));
+  return (
+    (numberp(x) && (!f64p(x)))
+      ? true
+      : (
+        (symbolp(x) && (!(x === null)))
+          ? true
+          : (
+            pairp(x)
+              ? (
+                al_truthy(xaProperListP(x))
+                  ? (
+                    symbolp(head(x))
+                      ? ((!(head(x) === null)) ? xaStrIn(al_str(head(x)), "+", "-", "*") : null)
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+      )
+  );
 }
 
 /**
  * Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
- * `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
- * both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
- * including a head the unit declares itself.
+ * `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+ * `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+ * other type, including a head the unit declares itself.
  */
 function xaRefCtrParts(rawt, tnames) {
   if ((pairp(rawt) &&
@@ -42,13 +63,13 @@ function xaRefCtrParts(rawt, tnames) {
       return null;
     } else if ((al_equal(n, 2n) && al_truthy(xaStrIn(h, "list", "vec", "pvec")))) {
       return [h, null, nth(1n, rawt)];
-    } else if ((al_equal(n, 2n) && al_equal(h, "vector"))) {
+    } else if ((al_equal(n, 2n) && al_truthy(xaStrIn(h, "vector", "&vec")))) {
       return ["vec", null, nth(1n, rawt)];
     } else if ((al_equal(n, 3n) &&
-      al_truthy(xaStrIn(h, "vec", "vector")) &&
+      al_truthy(xaStrIn(h, "vec", "vector", "&vec")) &&
       al_truthy(xaRefLenIdxP(nth(2n, rawt))))) {
       return ["vec", null, nth(1n, rawt)];
-    } else if ((al_equal(n, 3n) && al_equal(h, "map"))) {
+    } else if ((al_equal(n, 3n) && al_truthy(xaStrIn(h, "map", "&map")))) {
       return ["map", nth(1n, rawt), nth(2n, rawt)];
     } else if ((al_equal(n, 2n) && al_equal(h, "!vec"))) {
       return ["uniq", null, nth(1n, rawt)];
@@ -65,26 +86,30 @@ function xaRefCtrParts(rawt, tnames) {
 }
 
 /**
- * True for an alias target the container-alias table follows: a container form (whose head the unit does not
- * redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+ * True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+ * not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
  */
 function xaRefTaliasTargetP(tgt, tnames) {
   return (
-    (!(xaRefCtrParts(tgt, tnames) === null))
-      ? true
-      : (
-        (symbolp(tgt) && (!(tgt === null)) && (!(al_eq(tgt, true))))
+    (xaBorTypeP(tgt) === null)
+      ? (
+        (!(xaRefCtrParts(tgt, tnames) === null))
           ? true
           : (
-            pairp(tgt)
-              ? (
-                al_truthy(xaProperListP(tgt))
-                  ? (al_equal(xaListLen(tgt), 2n) ? xaRecSymIsP(head(tgt), "?") : null)
+            (symbolp(tgt) && (!(tgt === null)) && (!(al_eq(tgt, true))))
+              ? true
+              : (
+                pairp(tgt)
+                  ? (
+                    al_truthy(xaProperListP(tgt))
+                      ? (al_equal(xaListLen(tgt), 2n) ? xaRecSymIsP(head(tgt), "?") : null)
+                      : null
+                  )
                   : null
               )
-              : null
           )
       )
+      : null
   );
 }
 
@@ -451,7 +476,7 @@ function xaRefCtrHelper(nm) {
     return [
       sym("def-"),
       sym("__xa_ref_all_vec"),
-      [sym("v"), sym("f"), sym("i"), sym("n")],
+      [[sym("v"), stringToSymbol("&vec")], sym("f"), sym("i"), sym("n")],
       [
         sym("if"),
         [sym("__xa_b_fx<"), sym("i"), sym("n")],
@@ -492,7 +517,7 @@ function xaRefCtrHelper(nm) {
     return [
       sym("def-"),
       sym("__xa_ref_all_map"),
-      [sym("m"), sym("ks"), sym("kf"), sym("vf")],
+      [[sym("m"), stringToSymbol("&map")], sym("ks"), sym("kf"), sym("vf")],
       [
         sym("if"),
         [sym("__xa_b_pairp"), sym("ks")],
@@ -1146,27 +1171,31 @@ function xaRefChkMark(nm, mark) {
   }
 }
 
-/** True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form. */
+/** True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form. */
 function xaRefMarkTopTypeP(x) {
   const uw = xaRefUnwrapOpt(x, 0n);
   const t0 = head(uw);
-  return al_or(
-    xaRecTypeP(t0),
-    () => (
-      (
-        al_bool((tail(uw) > 0n)) &&
-        (symbolp(t0) && (al_bool((!(t0 === null))) && al_bool((!(al_eq(t0, true))))))
-      ) ||
-      (
-        al_bool((!(xaRefCtrParts(t0, null) === null))) &&
-        al_bool((!(al_equal(head(xaRefCtrParts(t0, null)), "uniq"))))
+  return (
+    (xaBorTypeP(t0) === null)
+      ? al_or(
+        xaRecTypeP(t0),
+        () => (
+          (
+            al_bool((tail(uw) > 0n)) &&
+            (symbolp(t0) && (al_bool((!(t0 === null))) && al_bool((!(al_eq(t0, true))))))
+          ) ||
+          (
+            al_bool((!(xaRefCtrParts(t0, null) === null))) &&
+            al_bool((!(al_equal(head(xaRefCtrParts(t0, null)), "uniq"))))
+          )
+        )
       )
-    )
+      : null
   );
 }
 
 /**
- * Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+ * Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
  * record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
  */
 function xaRefChkTypeMark(stk, nm, n) {
@@ -1176,6 +1205,8 @@ function xaRefChkTypeMark(stk, nm, n) {
     const x = head(stk);
     const rem = tail(stk);
     if ((n > xaRefMarkLim())) {
+      return xaRefMarkErr(nm);
+    } else if (al_truthy(xaBorTypeP(x))) {
       return xaRefMarkErr(nm);
     } else if ((symbolp(x) || al_truthy(xaRefLenIdxP(x)))) {
       return xaRefChkTypeMark(rem, nm, (n + 1n));

@@ -236,8 +236,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -362,7 +361,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -3318,43 +3322,76 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-[[nodiscard]] AlVal xa_nt_proj_step_p(auto a, auto st) {
-  return (al_is_pair(a) &&
-    al_is_sym(al_head(a)) &&
-    (!al_is_null(al_head(a))) &&
-    al_is_pair(al_tail(a)) &&
-    al_is_null(al_tail(al_tail(a))) &&
-    (!(al_is_null(xa_nt_affine_acc_name(al_str(al_head(a)), xa_sb_get_val(" ?nt_names", st), st)))));
+/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+/// its head is not lexically shadowed in `vars`.
+[[nodiscard]] AlVal xa_nt_proj_step_p(auto a, auto st, auto vars) {
+  return al_and(
+    al_is_pair(a),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_sym(al_head(a)),
+        [&]() -> AlVal {
+          return al_and(
+            (!al_is_null(al_head(a))),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_pair(al_tail(a)),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_null(al_tail(al_tail(a))),
+                    [&]() -> AlVal {
+                      return [&]() -> AlVal {
+                        const auto s = al_str(al_head(a));
+                        const auto low = al_string_downcase(s);
+                        return (al_is_null(xa_sb_has_p(s, vars)) &&
+                          al_is_null(xa_sb_has_p(low, vars)) &&
+                          (!(al_is_null(xa_nt_affine_acc_name(low, xa_sb_get_val(" ?nt_names", st), st)))));
+                      }();
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
-/// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-[[nodiscard]] AlVal xa_nt_proj_root(auto a, auto st) {
-  if (al_is_null(xa_nt_proj_step_p(a, st))) {
+/// Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+/// or nil.
+[[nodiscard]] AlVal xa_nt_proj_root(auto a, auto st, auto vars) {
+  if (al_is_null(xa_nt_proj_step_p(a, st, vars))) {
     return nullptr;
   } else if (al_is_sym(al_nth(int64_t{1}, a)) && (!(al_is_null(al_nth(int64_t{1}, a))))) {
     return al_nth(int64_t{1}, a);
   } else {
-    return xa_nt_proj_root(al_nth(int64_t{1}, a), st);
+    return xa_nt_proj_root(al_nth(int64_t{1}, a), st, vars);
   }
 }
 
-/// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-/// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-[[nodiscard]] AlVal xa_nt_proj_call_p(auto a, auto st) {
-  return (!(al_is_null(xa_nt_proj_root(a, st))));
+/// True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+/// (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+[[nodiscard]] AlVal xa_nt_proj_call_p(auto a, auto st, auto vars) {
+  return (!(al_is_null(xa_nt_proj_root(a, st, vars))));
 }
 
-/// Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-[[nodiscard]] AlVal xa_nt_unproj_args(auto args, auto st, auto acc) {
+/// Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+[[nodiscard]] AlVal xa_nt_unproj_args(auto args, auto st, auto vars, auto acc) {
   if (al_is_null(st) || al_is_null(xa_sb_has_p(" ?nt", st))) {
     return args;
   } else if (al_is_null(al_is_pair(args))) {
     return xa_rev_prepend(acc, args);
-  } else if (al_truthy(xa_nt_proj_call_p(al_head(args), st))) {
-    return xa_nt_unproj_args(al_tail(args), st, al_cons(xa_nt_proj_root(al_head(args), st), acc));
+  } else if (al_truthy(xa_nt_proj_call_p(al_head(args), st, vars))) {
+    return xa_nt_unproj_args(
+      al_tail(args),
+      st,
+      vars,
+      al_cons(xa_nt_proj_root(al_head(args), st, vars), acc)
+    );
   } else {
-    return xa_nt_unproj_args(al_tail(args), st, al_cons(al_head(args), acc));
+    return xa_nt_unproj_args(al_tail(args), st, vars, al_cons(al_head(args), acc));
   }
 }
 

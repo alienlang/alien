@@ -13,10 +13,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -26,12 +26,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2169,49 +2169,68 @@ def xa_nt_affine_acc_name(hn, ns, st):
     else:
         return xa_nt_affine_acc_name(hn, tail(ns), st)
 
-# True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-def xa_nt_proj_step_p(a, st):
+# True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+# its head is not lexically shadowed in `vars`.
+def xa_nt_proj_step_p(a, st, vars):
     return (
-        pairp(a) and
         (
-            symbolp(head(a)) and
             (
-                al_bool((not (head(a) is None))) and
                 (
-                    pairp(tail(a)) and
                     (
-                        al_bool((tail(tail(a)) is None)) and
-                        al_bool((not (xa_nt_affine_acc_name(str(head(a)), xa_sb_get_val(" ?nt_names", st), st) is None)))
+                        (
+                            lambda s:
+                                (
+                                    lambda low:
+                                        (
+                                            al_bool((xa_sb_has_p(s, vars) is None)) and
+                                            (
+                                                al_bool((xa_sb_has_p(low, vars) is None)) and
+                                                al_bool((not (xa_nt_affine_acc_name(low, xa_sb_get_val(" ?nt_names", st), st) is None)))
+                                            )
+                                        )
+                                )(string_downcase(s))
+                        )(str(head(a)))
+                        if (tail(tail(a)) is None)
+                        else None
                     )
+                    if pairp(tail(a))
+                    else None
                 )
+                if (not (head(a) is None))
+                else None
             )
+            if symbolp(head(a))
+            else None
         )
+        if pairp(a)
+        else None
     )
 
-# Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-def xa_nt_proj_root(a, st):
-    if (xa_nt_proj_step_p(a, st) is None):
+# Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+# or nil.
+def xa_nt_proj_root(a, st, vars):
+    if (xa_nt_proj_step_p(a, st, vars) is None):
         return None
     elif (symbolp(nth(1, a)) and (not (nth(1, a) is None))):
         return nth(1, a)
     else:
-        return xa_nt_proj_root(nth(1, a), st)
+        return xa_nt_proj_root(nth(1, a), st, vars)
 
-# True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-# read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-def xa_nt_proj_call_p(a, st):
-    return al_bool((not (xa_nt_proj_root(a, st) is None)))
+# True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+# (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+def xa_nt_proj_call_p(a, st, vars):
+    return al_bool((not (xa_nt_proj_root(a, st, vars) is None)))
 
-# Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-def xa_nt_unproj_args(args, st, acc):
+# Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+def xa_nt_unproj_args(args, st, vars, acc):
     if ((st is None) or (xa_sb_has_p(" ?nt", st) is None)):
         return args
     elif (pairp(args) is None):
         return xa_rev_prepend(acc, args)
-    elif al_truthy(xa_nt_proj_call_p(head(args), st)):
-        return xa_nt_unproj_args(tail(args), st, cons(xa_nt_proj_root(head(args), st), acc))
+    elif al_truthy(xa_nt_proj_call_p(head(args), st, vars)):
+        return xa_nt_unproj_args(tail(args), st, vars, cons(xa_nt_proj_root(head(args), st, vars), acc))
     else:
-        return xa_nt_unproj_args(tail(args), st, cons(head(args), acc))
+        return xa_nt_unproj_args(tail(args), st, vars, cons(head(args), acc))
 
 # Module qualification of a `!`- or `&`-prefixed type symbol: the name after the prefix is qualified like any type
 # name (`!buf` -> `!bufs/buf` for an imported newtype), while builtin `!vec` / `&vec` forms are kept.

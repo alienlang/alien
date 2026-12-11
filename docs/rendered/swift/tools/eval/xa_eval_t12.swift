@@ -2043,7 +2043,13 @@ func xaeT12CtrRefElems(_ u: Any?, _ smap: Any?) -> Any? {
 /// True for the length index of a length-indexed `(vec E N)`: an integer literal or a symbol (a header length
 /// variable), as the compiler's `xa-ref-len-idx-p` reads it.
 func xaeT12LenIdxP(_ x: Any?) -> Bool {
-    return (integerp(x) != nil || (symbolp(x) && x != nil))
+    return (integerp(x) != nil ||
+        (symbolp(x) && x != nil) ||
+        (pairp(x) &&
+            xaeProperListP(x) != nil &&
+            symbolp(x.0) &&
+            x.0 != nil &&
+            (String(x.0) == "+" || String(x.0) == "-" || String(x.0) == "*")))
 }
 
 /// `xae-t12-fv-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.

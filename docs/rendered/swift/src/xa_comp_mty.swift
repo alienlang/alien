@@ -286,6 +286,12 @@ func xaMtyClasses(_ m: Any?, _ st0: Any?) -> Any? {
         } else {
             return ["NIL", "PAIR"]
         }
+    } else if (pairp(m) && m.0 == "vn") {
+        if nth(1, m) == "vec" {
+            return ["VEC"]
+        } else {
+            return ["K:" + nth(1, m)]
+        }
     } else if (pairp(m) && m.0 == "fn") {
         return ["K:fn"]
     } else {
@@ -471,6 +477,8 @@ func xaMtyVecpClsP(_ cls: Any?) -> Any? {
 func xaMtyVecSymP(_ m: Any?, _ hk: Any?, _ cx: Any?) -> Any? {
     if (pairp(m) && m.0 == "g" && pairp(nth(2, m)) && (xaMtyNtMemberP(m, nth(1, cx))) == nil) {
         return xaMtyHdrMemsP(xaMtyMembers((nth(2, m)).0, nth(0, cx)), hk, nth(1, cx))
+    } else if (pairp(m) && m.0 == "vn" && nth(1, m) == "vec") {
+        return xaMtyHdrMemsP(xaMtyMembers(nth(2, m), nth(0, cx)), hk, nth(1, cx))
     } else {
         return true
     }
@@ -630,6 +638,12 @@ func xaMtyTmMayP(_ tm: Any?, _ m: Any?, _ cls: Any?, _ cx: Any?) -> Any? {
             return xaMtyNtMayP(nm, m, cls, cx)
         } else {
             return xaMtyNomMayP(nm, m, cls, cx)
+        }
+    } else if (pairp(tm) && tm.0 == "vn") {
+        if nth(1, tm) == "vec" {
+            return xaMtyVecpClsP(cls)
+        } else {
+            return cls == "K:" + nth(1, tm)
         }
     } else if (pairp(tm) && tm.0 == "fn") {
         return cls == "K:fn"
@@ -1327,7 +1341,7 @@ func xaMtyRawStructP(_ nm: Any?, _ cx: Any?) -> Any? {
 /// arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
 /// classes of their own (`xa-mty-classes`).
 func xaMtyRigidP(_ m: Any?) -> Any? {
-    return (pairp(m) && !(xaStrIn(m.0, "uv", "g", "m", "h", "fn") != nil))
+    return (pairp(m) && !(xaStrIn(m.0, "uv", "g", "m", "h", "fn", "vn") != nil))
 }
 
 /// True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
@@ -1388,6 +1402,13 @@ func xaMtyVecSlots(_ m: Any?, _ n: Any?, _ cx: Any?) -> Any? {
             return (nth(2, m)).1
         } else {
             return "none"
+        }
+    } else if (pairp(m) && m.0 == "vn" && nth(1, m) == "vec") {
+        let ln = xaVluDerefLen(nth(3, m), nth(0, cx))
+        if (numberp(ln) && !(ln == (n + 1))) {
+            return "none"
+        } else {
+            return xaMtyRepN(nth(2, m), n, nil)
         }
     } else if (pairp(m) && m.0 == "h") {
         return xaMtyHetSlots((pairp(m.1.1) ? nth(2, m) : nil), 1, n, nil)

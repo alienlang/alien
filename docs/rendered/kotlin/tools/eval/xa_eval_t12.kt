@@ -2343,7 +2343,13 @@ fun xaeT12CtrRefElems(u: Any?, smap: Any?): Any? {
 // True for the length index of a length-indexed `(vec E N)`: an integer literal or a symbol (a header length
 // variable), as the compiler's `xa-ref-len-idx-p` reads it.
 fun xaeT12LenIdxP(x: Any?): Boolean {
-    return (integerp(x) != null || (symbolp(x) && x != null))
+    return (integerp(x) != null ||
+        (symbolp(x) && x != null) ||
+        (pairp(x) &&
+            xaeProperListP(x) != null &&
+            symbolp(x.first) &&
+            x.first != null &&
+            (x.first.toString() == "+" || x.first.toString() == "-" || x.first.toString() == "*")))
 }
 
 // `xae-t12-fv-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.

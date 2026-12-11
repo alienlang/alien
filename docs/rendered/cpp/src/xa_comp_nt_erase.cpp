@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 68 fns, 0 structs | 1 effectful]
+// [Alien pure view (cpp) | 69 fns, 0 structs | 1 effectful]
 
 #include <any>
 #include <cstddef>
@@ -238,8 +238,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -357,7 +356,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -444,13 +448,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_nte_dedupe(auto ms, auto acc);
 [[nodiscard]] AlVal xa_nte_ftab_loop(auto ks, auto ft, auto st);
 [[nodiscard]] AlVal xa_nte_st0_loop(auto ks, auto st, auto st0);
-[[nodiscard]] AlVal xa_nte_bind_names(auto bs, auto acc);
 [[nodiscard]] AlVal xa_nte_kind_of(auto e, auto cx);
 [[nodiscard]] AlVal xa_nte_call_kind(auto hn, auto e, auto cx);
+[[nodiscard]] AlVal xa_nte_case_cls(auto cls, auto cx, auto acc);
+[[nodiscard]] AlVal xa_nte_cond_cls(auto cls, auto cx, auto acc);
 [[nodiscard]] AlVal xa_nte_cx_forget(auto cx, auto bs);
 [[nodiscard]] AlVal xa_nte_forget_env(auto ns, auto env);
 [[nodiscard]] AlVal xa_nte_letstar_binds(auto bs, auto cx, auto acc);
-[[nodiscard]] AlVal xa_nte_cx_env(auto cx, auto env);
+[[nodiscard]] AlVal xa_nte_cx_env_shad(auto cx, auto env, auto shad);
 [[nodiscard]] AlVal xa_nte_let(auto e, auto cx);
 [[nodiscard]] AlVal xa_nte_let_binds(auto bs, auto cx, auto acc);
 [[nodiscard]] AlVal xa_nte_let_env(auto bs, auto env, auto cx);
@@ -638,33 +643,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-[[nodiscard]] AlVal xa_nte_binders(auto stk, auto acc) {
-  if (al_is_null(stk)) {
-    return acc;
-  } else {
-    const auto e = al_head(stk);
-    if (al_is_sym(e) && (!al_is_null(e))) {
-      return xa_nte_binders(al_tail(stk), acc);
-    } else if (al_is_null(al_is_pair(e))) {
-      return xa_nte_binders(al_tail(stk), acc);
-    } else if (al_is_sym(al_head(e)) && al_equal(al_str(al_head(e)), "quote")) {
-      return xa_nte_binders(al_tail(stk), acc);
-    } else if (al_is_sym(al_head(e)) &&
-      al_truthy(xa_str_in(al_str(al_head(e)), "let", "let*", "lambda", "mv-let", "bind")) &&
-      al_is_pair(al_tail(e))) {
-      return xa_nte_binders(
-        xa_rev_prepend(al_tail(al_tail(e)), al_tail(stk)),
-        xa_nte_bind_names(al_nth(int64_t{1}, e), acc)
-      );
-    } else if (al_truthy(xa_proper_list_p(e))) {
-      return xa_nte_binders(xa_rev_prepend(e, al_tail(stk)), acc);
-    } else {
-      return xa_nte_binders(al_tail(stk), acc);
-    }
-  }
-}
-
 /// Adds the names a binding list or parameter list binds.
 [[nodiscard]] AlVal xa_nte_bind_names(auto bs, auto acc) {
   if (al_is_null(bs)) {
@@ -811,7 +789,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+/// Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+/// and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 [[nodiscard]] AlVal xa_nte_expr(auto e, auto cx) {
   if (al_is_null(al_is_pair(e))) {
     return e;
@@ -821,12 +800,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return xa_nte_list(e, cx, nullptr);
   } else {
     const auto hn = al_string_downcase(al_str(al_head(e)));
-    if (al_equal(hn, "quote")) {
+    if (al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit")) {
       return e;
     } else if (al_truthy(xa_nt_cast_head_p(hn)) &&
       al_is_pair(al_tail(e)) &&
       al_is_pair(al_tail(al_tail(e)))) {
       return xa_nte_expr(al_nth(int64_t{2}, e), cx);
+    } else if (al_equal(hn, "case") && al_is_pair(al_tail(e))) {
+      return al_cons(al_head(e), al_cons(al_head(xa_nte_list(al_list(al_nth(int64_t{1}, e)), cx, nullptr)), xa_nte_case_cls(al_tail(al_tail(e)), cx, nullptr)));
+    } else if (al_equal(hn, "cond")) {
+      return al_cons(al_head(e), xa_nte_cond_cls(al_tail(e), cx, nullptr));
     } else if (al_equal(hn, "let") &&
       al_is_pair(al_tail(e)) &&
       al_truthy(xa_proper_list_p(al_nth(int64_t{1}, e)))) {
@@ -859,9 +842,40 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Context `cx` with the names a binder list binds removed from the kind environment.
+/// Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+[[nodiscard]] AlVal xa_nte_case_cls(auto cls, auto cx, auto acc) {
+  if (al_is_null(cls)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_is_pair(cls))) {
+    return xa_rev_prepend(acc, cls);
+  } else if (al_is_pair(al_head(cls)) && al_truthy(xa_proper_list_p(al_head(cls)))) {
+    return xa_nte_case_cls(
+      al_tail(cls),
+      cx,
+      al_cons(al_cons(al_head(al_head(cls)), xa_nte_list(al_tail(al_head(cls)), cx, nullptr)), acc)
+    );
+  } else {
+    return xa_nte_case_cls(al_tail(cls), cx, al_cons(al_head(cls), acc));
+  }
+}
+
+/// Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+[[nodiscard]] AlVal xa_nte_cond_cls(auto cls, auto cx, auto acc) {
+  if (al_is_null(cls)) {
+    return al_reverse(acc);
+  } else if (al_is_null(al_is_pair(cls))) {
+    return xa_rev_prepend(acc, cls);
+  } else if (al_is_pair(al_head(cls)) && al_truthy(xa_proper_list_p(al_head(cls)))) {
+    return xa_nte_cond_cls(al_tail(cls), cx, al_cons(xa_nte_list(al_head(cls), cx, nullptr), acc));
+  } else {
+    return xa_nte_cond_cls(al_tail(cls), cx, al_cons(al_head(cls), acc));
+  }
+}
+
+/// Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 [[nodiscard]] AlVal xa_nte_cx_forget(auto cx, auto bs) {
   const auto env = xa_nte_forget_env(al_map_keys(xa_nte_bind_names(bs, AlMap{})), al_nth(int64_t{4}, cx));
+  const auto shad = xa_nte_bind_names(bs, al_nth(int64_t{6}, cx));
   return al_list(
     al_nth(int64_t{0}, cx),
     al_nth(int64_t{1}, cx),
@@ -869,7 +883,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{3}, cx),
     env,
     al_nth(int64_t{5}, cx),
-    al_nth(int64_t{6}, cx)
+    shad
   );
 }
 
@@ -882,25 +896,23 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+/// Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 /// `(bindings . cx)` with the body context.
 [[nodiscard]] AlVal xa_nte_letstar_binds(auto bs, auto cx, auto acc) {
   if (al_is_null(al_is_pair(bs))) {
     return al_cons(xa_rev_prepend(acc, bs), cx);
   } else if (al_is_pair(al_head(bs)) && al_truthy(xa_proper_list_p(al_head(bs)))) {
     const auto b = al_cons(al_head(al_head(bs)), xa_nte_list(al_tail(al_head(bs)), cx, nullptr));
-    return xa_nte_letstar_binds(
-      al_tail(bs),
-      xa_nte_cx_env(cx, xa_nte_let_env(al_list(b), al_nth(int64_t{4}, cx), cx)),
-      al_cons(b, acc)
-    );
+    const auto nenv = xa_nte_let_env(al_list(b), al_nth(int64_t{4}, cx), cx);
+    const auto nshad = xa_nte_bind_names(al_list(b), al_nth(int64_t{6}, cx));
+    return xa_nte_letstar_binds(al_tail(bs), xa_nte_cx_env_shad(cx, nenv, nshad), al_cons(b, acc));
   } else {
     return xa_nte_letstar_binds(al_tail(bs), cx, al_cons(al_head(bs), acc));
   }
 }
 
-/// Context `cx` with kind environment `env`.
-[[nodiscard]] AlVal xa_nte_cx_env(auto cx, auto env) {
+/// Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+[[nodiscard]] AlVal xa_nte_cx_env_shad(auto cx, auto env, auto shad) {
   return al_list(
     al_nth(int64_t{0}, cx),
     al_nth(int64_t{1}, cx),
@@ -908,14 +920,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{3}, cx),
     env,
     al_nth(int64_t{5}, cx),
-    al_nth(int64_t{6}, cx)
+    shad
   );
 }
 
-/// Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+/// Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 [[nodiscard]] AlVal xa_nte_let(auto e, auto cx) {
   const auto bs = xa_nte_let_binds(al_nth(int64_t{1}, e), cx, nullptr);
   const auto lenv = xa_nte_let_env(bs, al_nth(int64_t{4}, cx), cx);
+  const auto shad = xa_nte_bind_names(bs, al_nth(int64_t{6}, cx));
   const auto cx2 = al_list(
     al_nth(int64_t{0}, cx),
     al_nth(int64_t{1}, cx),
@@ -923,7 +936,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_nth(int64_t{3}, cx),
     lenv,
     al_nth(int64_t{5}, cx),
-    al_nth(int64_t{6}, cx)
+    shad
   );
   return al_cons(al_head(e), al_cons(bs, xa_nte_list(al_tail(al_tail(e)), cx2, nullptr)));
 }
@@ -1024,10 +1037,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_if(al_is_pair(fe), [&]() { return al_head(fe); }, [&]() { return nullptr; }),
         AlMap{}
       );
-      const auto shad = xa_nte_binders(
-        al_nth(int64_t{3}, frec),
-        xa_nte_bind_names(al_nth(int64_t{2}, frec), AlMap{})
-      );
+      const auto shad = xa_nte_bind_names(al_nth(int64_t{2}, frec), AlMap{});
       const auto cx = al_list(hm, ft, st, nullptr, penv, notc, shad);
       const auto nbody = xa_nte_list(al_nth(int64_t{3}, frec), cx, nullptr);
       const auto nrec = al_cons(al_nth(int64_t{0}, frec), al_cons(al_nth(int64_t{1}, frec), al_cons(al_nth(int64_t{2}, frec), al_cons(nbody, al_tail(al_tail(al_tail(al_tail(frec))))))));
@@ -1070,17 +1080,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto ft1 = xa_nte_ftab(ft, st);
   const auto funs = xa_nte_funs(xa_cmod_xcmfunord(mod), xa_cmod_xcmfuns(mod), hm2, ft1, st, notc);
   const auto tops = xa_cmod_xcmtops(mod);
-  const auto ntops = [&]() -> AlVal {
-    if (al_is_null(tops)) {
-      return tops;
-    } else {
-      return xa_nte_list(
-        tops,
-        al_list(hm2, ft1, st, nullptr, AlMap{}, notc, xa_nte_binders(tops, AlMap{})),
-        nullptr
-      );
-    }
-  }();
+  const auto ntops = al_if(al_is_null(tops), [&]() { return tops; }, [&]() { return xa_nte_list(tops, al_list(hm2, ft1, st, nullptr, AlMap{}, notc, AlMap{}), nullptr); });
   const auto pfx = xa_cmod_xcmobjpfx(mod);
   const auto ord = al_if((al_is_str(pfx) && (al_len(pfx) > int64_t{0})), [&]() { return xa_cmod_xcmfunord(mod); }, [&]() { return xa_nte_live_ord(xa_cmod_xcmfunord(mod), funs, hm2, ntops, xa_cmod_xcmexports(mod)); });
   const auto v = al_tail(al_tail(al_tail(mod)));

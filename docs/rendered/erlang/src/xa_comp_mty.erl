@@ -330,9 +330,15 @@ xa_mty_classes(M, St0) ->
                         true -> ["VEC"];
                         false -> ["NIL", "PAIR"]
                     end;
-                    false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "fn")) of
-                        true -> ["K:fn"];
-                        false -> ["ANY"]
+                    false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "vn")) of
+                        true -> case (al_nth(1, M) =:= "vec") of
+                            true -> ["VEC"];
+                            false -> [("K:" ++ al_nth(1, M))]
+                        end;
+                        false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "fn")) of
+                            true -> ["K:fn"];
+                            false -> ["ANY"]
+                        end
                     end
                 end
             end
@@ -545,7 +551,10 @@ xa_mty_vec_sym_p(M, Hk, Cx) ->
         al_pairp(al_nth(2, M)) andalso
         al_null(xa_mty_nt_member_p(M, al_nth(1, Cx)))) of
         true -> xa_mty_hdr_mems_p(xa_mty_members(al_car(al_nth(2, M)), al_nth(0, Cx)), Hk, al_nth(1, Cx));
-        false -> true
+        false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "vn") andalso (al_nth(1, M) =:= "vec")) of
+            true -> xa_mty_hdr_mems_p(xa_mty_members(al_nth(2, M), al_nth(0, Cx)), Hk, al_nth(1, Cx));
+            false -> true
+        end
     end.
 
 %% True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
@@ -751,9 +760,15 @@ xa_mty_tm_may_p(Tm, M, Cls, Cx) ->
                                 end
                             end
                         end;
-                        false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "fn")) of
-                            true -> (Cls =:= "K:fn");
-                            false -> true
+                        false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "vn")) of
+                            true -> case (al_nth(1, Tm) =:= "vec") of
+                                true -> xa_mty_vecp_cls_p(Cls);
+                                false -> (Cls =:= ("K:" ++ al_nth(1, Tm)))
+                            end;
+                            false -> case ((is_list(Tm) andalso Tm =/= []) andalso (al_car(Tm) =:= "fn")) of
+                                true -> (Cls =:= "K:fn");
+                                false -> true
+                            end
                         end
                     end
                 end
@@ -1600,7 +1615,7 @@ xa_mty_raw_struct_p(Nm, Cx) ->
 %% classes of their own (`xa-mty-classes`).
 xa_mty_rigid_p(M) ->
     ((is_list(M) andalso M =/= []) andalso
-        (not al_truthy(xa_str_in(al_car(M), "uv", "g", "m", "h", "fn")))).
+        (not al_truthy(xa_str_in(al_car(M), "uv", "g", "m", "h", "fn", "vn")))).
 
 %% True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
 %% every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
@@ -1663,17 +1678,24 @@ xa_mty_vec_slots(M, N, Cx) ->
                     true -> al_cdr(al_nth(2, M));
                     false -> none
                 end;
-                false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "h")) of
-                    true -> xa_mty_het_slots(
-                        case al_pairp(al_cdr(al_cdr(M))) of
-                            true -> al_nth(2, M);
-                            false -> nil
-                        end,
-                        1,
-                        N,
-                        nil
-                    );
-                    false -> xa_mty_rep_n(nil, N, nil)
+                false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "vn") andalso (al_nth(1, M) =:= "vec")) of
+                    true -> Ln = xa_vlu_deref_len(al_nth(3, M), al_nth(0, Cx)),
+                    case (is_number(Ln) andalso (not (Ln =:= (N + 1)))) of
+                        true -> none;
+                        false -> xa_mty_rep_n(al_nth(2, M), N, nil)
+                    end;
+                    false -> case ((is_list(M) andalso M =/= []) andalso (al_car(M) =:= "h")) of
+                        true -> xa_mty_het_slots(
+                            case al_pairp(al_cdr(al_cdr(M))) of
+                                true -> al_nth(2, M);
+                                false -> nil
+                            end,
+                            1,
+                            N,
+                            nil
+                        );
+                        false -> xa_mty_rep_n(nil, N, nil)
+                    end
                 end
             end
         end

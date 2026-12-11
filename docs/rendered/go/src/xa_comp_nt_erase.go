@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 68 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -72,6 +75,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -295,30 +309,6 @@ func xaNteHelpers(ns any, st any, hm any) any {
 	}
 }
 
-// Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-func xaNteBinders(stk any, acc any) any {
-	if (stk == nil) {
-		return acc
-	} else {
-		e := alHead(stk)
-		if (symbolp(e) && (!(e == nil))) {
-			return xaNteBinders(alTail(stk), acc)
-		} else if (pairp(e) == nil) {
-			return xaNteBinders(alTail(stk), acc)
-		} else if (symbolp(alHead(e)) && alEqual(alStr(alHead(e)), "quote")) {
-			return xaNteBinders(alTail(stk), acc)
-		} else if (symbolp(alHead(e)) &&
-			alTruthy(xaStrIn(alStr(alHead(e)), "let", "let*", "lambda", "mv-let", "bind")) &&
-			pairp(alTail(e))) {
-			return xaNteBinders(xaRevPrepend(alTail(alTail(e)), alTail(stk)), xaNteBindNames(nth(1, e), acc))
-		} else if alTruthy(xaProperListP(e)) {
-			return xaNteBinders(xaRevPrepend(e, alTail(stk)), acc)
-		} else {
-			return xaNteBinders(alTail(stk), acc)
-		}
-	}
-}
-
 // Adds the names a binding list or parameter list binds.
 func xaNteBindNames(bs any, acc any) any {
 	if (bs == nil) {
@@ -455,7 +445,8 @@ func xaNteCall(h any, args any, cx any) any {
 	}
 }
 
-// Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+// Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+// and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 func xaNteExpr(e any, cx any) any {
 	if (pairp(e) == nil) {
 		return e
@@ -465,10 +456,14 @@ func xaNteExpr(e any, cx any) any {
 		return xaNteList(e, cx, nil)
 	} else {
 		hn := stringDowncase(alStr(alHead(e)))
-		if alEqual(hn, "quote") {
+		if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
 			return e
 		} else if (alTruthy(xaNtCastHeadP(hn)) && pairp(alTail(e)) && pairp(alTail(alTail(e)))) {
 			return xaNteExpr(nth(2, e), cx)
+		} else if (alEqual(hn, "case") && pairp(alTail(e))) {
+			return alCons(alHead(e), alCons(alHead(xaNteList([]any{nth(1, e)}, cx, nil)), xaNteCaseCls(alTail(alTail(e)), cx, nil)))
+		} else if alEqual(hn, "cond") {
+			return alCons(alHead(e), xaNteCondCls(alTail(e), cx, nil))
 		} else if (alEqual(hn, "let") && pairp(alTail(e)) && alTruthy(xaProperListP(nth(1, e)))) {
 			return xaNteLet(e, cx)
 		} else if (alEqual(hn, "let*") && pairp(alTail(e)) && alTruthy(xaProperListP(nth(1, e)))) {
@@ -493,10 +488,41 @@ func xaNteExpr(e any, cx any) any {
 	}
 }
 
-// Context `cx` with the names a binder list binds removed from the kind environment.
+// Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+func xaNteCaseCls(cls any, cx any, acc any) any {
+	if (cls == nil) {
+		return reverse(acc)
+	} else if (pairp(cls) == nil) {
+		return xaRevPrepend(acc, cls)
+	} else if (pairp(alHead(cls)) && alTruthy(xaProperListP(alHead(cls)))) {
+		return xaNteCaseCls(
+			alTail(cls),
+			cx,
+			alCons(alCons(alHead(alHead(cls)), xaNteList(alTail(alHead(cls)), cx, nil)), acc),
+		)
+	} else {
+		return xaNteCaseCls(alTail(cls), cx, alCons(alHead(cls), acc))
+	}
+}
+
+// Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+func xaNteCondCls(cls any, cx any, acc any) any {
+	if (cls == nil) {
+		return reverse(acc)
+	} else if (pairp(cls) == nil) {
+		return xaRevPrepend(acc, cls)
+	} else if (pairp(alHead(cls)) && alTruthy(xaProperListP(alHead(cls)))) {
+		return xaNteCondCls(alTail(cls), cx, alCons(xaNteList(alHead(cls), cx, nil), acc))
+	} else {
+		return xaNteCondCls(alTail(cls), cx, alCons(alHead(cls), acc))
+	}
+}
+
+// Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 func xaNteCxForget(cx any, bs any) any {
 	env := xaNteForgetEnv(mapKeys(xaNteBindNames(bs, map[any]any{})), nth(4, cx))
-	return []any{nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), nth(6, cx)}
+	shad := xaNteBindNames(bs, nth(6, cx))
+	return []any{nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), shad}
 }
 
 // Removes every name of `ns` from kind environment `env`.
@@ -508,33 +534,32 @@ func xaNteForgetEnv(ns any, env any) any {
 	}
 }
 
-// Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+// Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 // `(bindings . cx)` with the body context.
 func xaNteLetstarBinds(bs any, cx any, acc any) any {
 	if (pairp(bs) == nil) {
 		return alCons(xaRevPrepend(acc, bs), cx)
 	} else if (pairp(alHead(bs)) && alTruthy(xaProperListP(alHead(bs)))) {
 		b := alCons(alHead(alHead(bs)), xaNteList(alTail(alHead(bs)), cx, nil))
-		return xaNteLetstarBinds(
-			alTail(bs),
-			xaNteCxEnv(cx, xaNteLetEnv([]any{b}, nth(4, cx), cx)),
-			alCons(b, acc),
-		)
+		nenv := xaNteLetEnv([]any{b}, nth(4, cx), cx)
+		nshad := xaNteBindNames([]any{b}, nth(6, cx))
+		return xaNteLetstarBinds(alTail(bs), xaNteCxEnvShad(cx, nenv, nshad), alCons(b, acc))
 	} else {
 		return xaNteLetstarBinds(alTail(bs), cx, alCons(alHead(bs), acc))
 	}
 }
 
-// Context `cx` with kind environment `env`.
-func xaNteCxEnv(cx any, env any) any {
-	return []any{nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), nth(6, cx)}
+// Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+func xaNteCxEnvShad(cx any, env any, shad any) any {
+	return []any{nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), env, nth(5, cx), shad}
 }
 
-// Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+// Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 func xaNteLet(e any, cx any) any {
 	bs := xaNteLetBinds(nth(1, e), cx, nil)
 	lenv := xaNteLetEnv(bs, nth(4, cx), cx)
-	cx2 := []any{nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), lenv, nth(5, cx), nth(6, cx)}
+	shad := xaNteBindNames(bs, nth(6, cx))
+	cx2 := []any{nth(0, cx), nth(1, cx), nth(2, cx), nth(3, cx), lenv, nth(5, cx), shad}
 	return alCons(alHead(e), alCons(bs, xaNteList(alTail(alTail(e)), cx2, nil)))
 }
 
@@ -622,7 +647,7 @@ func xaNteFuns(names any, funs any, hm any, ft any, st any, notc any) any {
 				func() any { if pairp(fe) { return alHead(fe) }; return nil }(),
 				map[any]any{},
 			)
-			shad := xaNteBinders(nth(3, frec), xaNteBindNames(nth(2, frec), map[any]any{}))
+			shad := xaNteBindNames(nth(2, frec), map[any]any{})
 			cx := []any{hm, ft, st, nil, penv, notc, shad}
 			nbody := xaNteList(nth(3, frec), cx, nil)
 			nrec := alCons(nth(0, frec), alCons(nth(1, frec), alCons(nth(2, frec), alCons(nbody, alTail(alTail(alTail(alTail(frec))))))))
@@ -665,17 +690,7 @@ func xaNteCmodWith(mod any, ft any, st any) any {
 	ft1 := xaNteFtab(ft, st)
 	funs := xaNteFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), hm2, ft1, st, notc)
 	tops := xaCmodXcmtops(mod)
-	ntops := func() any {
-		if (tops == nil) {
-			return tops
-		} else {
-			return xaNteList(
-				tops,
-				[]any{hm2, ft1, st, nil, map[any]any{}, notc, xaNteBinders(tops, map[any]any{})},
-				nil,
-			)
-		}
-	}()
+	ntops := func() any { if (tops == nil) { return tops }; return xaNteList(tops, []any{hm2, ft1, st, nil, map[any]any{}, notc, map[any]any{}}, nil) }()
 	pfx := xaCmodXcmobjpfx(mod)
 	ord := func() any { if (stringp(pfx) && (alLen(pfx) > 0)) { return xaCmodXcmfunord(mod) }; return xaNteLiveOrd(xaCmodXcmfunord(mod), funs, hm2, ntops, xaCmodXcmexports(mod)) }()
 	v := alTail(alTail(alTail(mod)))
