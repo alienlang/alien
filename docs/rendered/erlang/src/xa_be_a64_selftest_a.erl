@@ -2114,6 +2114,7 @@ xa_be_a64_r3_codegen_selftest_full_air_l_compilation(FrCnt) ->
                                             ((xa_be_a64_rt_fixed_arity_1("rt_b_cons") == 2) andalso
                                                 (xa_be_a64_rt_fixed_arity_1("rt_b_self") == 0) andalso
                                                 (xa_be_a64_rt_fixed_arity_1("rt_jit_invoke_tramp") == 7) andalso
+                                                (xa_be_a64_rt_fixed_arity_1("rt_b_bytes_find_non_ascii") == 2) andalso
                                                 (xa_be_a64_rt_fixed_arity_1("rt_unknown_xyz") == -1));
                                         false -> nil
                                     end;

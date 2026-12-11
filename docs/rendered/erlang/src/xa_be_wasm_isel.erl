@@ -1502,7 +1502,10 @@ xa_be_wasm_shift(Ins, Kind, Fx, Mc, Acc) ->
     Zm = xa_be_wasm_zmask(Dt),
     A1 = case ((Kind =:= "shr") andalso (not (Zm =:= nil orelse Zm =:= []))) of
         true -> al_cons(131, xa_obj_wasm_i64_const(Zm, al_car(R0)));
-        false -> al_car(R0)
+        false -> case ((Kind =:= "sar") andalso (not (Zm =:= nil orelse Zm =:= []))) of
+            true -> xa_be_wasm_wrap(Dt, al_car(R0));
+            false -> al_car(R0)
+        end
     end,
     R1 = xa_be_wasm_op(al_nth(1, Args), 126, nil, Fx, al_cdr(R0), A1),
     Opc = case (Kind =:= "shl") of

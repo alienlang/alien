@@ -1441,7 +1441,7 @@ function xaBeWasmShift(ins, kind, fx, mc, acc) {
   const dt = xaBeWasmTyname(xaAirVDstType(d));
   const r0 = xaBeWasmOp(nth(0n, args), 126n, null, fx, mc, xaBeWasmSlotPre(sk, fx, acc));
   const zm = xaBeWasmZmask(dt);
-  const a1 = ((al_equal(kind, "shr") && (!(zm === null))) ? cons(131n, xaObjWasmI64Const(zm, head(r0))) : head(r0));
+  const a1 = ((al_equal(kind, "shr") && (!(zm === null))) ? cons(131n, xaObjWasmI64Const(zm, head(r0))) : ((al_equal(kind, "sar") && (!(zm === null))) ? xaBeWasmWrap(dt, head(r0)) : head(r0)));
   const r1 = xaBeWasmOp(nth(1n, args), 126n, null, fx, tail(r0), a1);
   const opc = (al_equal(kind, "shl") ? 134n : (al_equal(kind, "shr") ? 136n : 135n));
   return cons(xaBeWasmSetPre(dn, sk, 126n, fx, xaBeWasmWrap(dt, cons(opc, head(r1)))), tail(r1));

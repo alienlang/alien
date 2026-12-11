@@ -147,8 +147,8 @@
            (if (not ok)
              (cons nil nil)
              (let* ((raw-sz (len (read-file wasm-out)))
-                    (ok1 (chk (and (fx> raw-sz 1000) (fx<= raw-sz 200000))
-                              (cat "wasm32 size out of expected bounds: " (str raw-sz)) ok))
+                    (ok1 (chk (and (fx> raw-sz 1000) (fx<= raw-sz 145000))
+                              (cat "wasm32 size out of expected bounds (<= 145000 B): " (str raw-sz)) ok))
                     (node-bin (sh/which "node")))
                (if (null node-bin)
                  (progn

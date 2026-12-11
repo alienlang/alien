@@ -1576,6 +1576,8 @@ func xaBeWasmShift(ins any, kind any, fx any, mc any, acc any) any {
 	a1 := func() any {
 		if (alEqual(kind, "shr") && (!(zm == nil))) {
 			return alCons(131, xaObjWasmI64Const(zm, alHead(r0)))
+		} else if (alEqual(kind, "sar") && (!(zm == nil))) {
+			return xaBeWasmWrap(dt, alHead(r0))
 		} else {
 			return alHead(r0)
 		}

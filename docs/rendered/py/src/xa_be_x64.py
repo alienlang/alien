@@ -868,7 +868,6 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
     elif al_equal(__xar_case_k, 114):
         if (al_equal(rt_name, "rt_b_reverse") or
             al_equal(rt_name, "rt_b_read_file") or
-            al_equal(rt_name, "rt_b_sys_random_bytes") or
             al_equal(rt_name, "rt_b_recv_timeout") or
             al_equal(rt_name, "rt_b_recv_deadline") or
             al_equal(rt_name, "rt_b_recv_mbox_raw") or
@@ -899,6 +898,7 @@ def xa_be_x64_rt_fixed_arity_b_hi(rt_name, c5):
             al_equal(rt_name, "rt_b_sys_mkdir") or
             al_equal(rt_name, "rt_b_sys_unlink") or
             al_equal(rt_name, "rt_b_sys_readdir") or
+            al_equal(rt_name, "rt_b_sys_random_bytes") or
             al_equal(rt_name, "rt_b_slice_to_string") or
             al_equal(rt_name, "rt_b_slice_to_symbol") or
             al_equal(rt_name, "rt_b_shm_ring_attach") or

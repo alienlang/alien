@@ -1433,7 +1433,7 @@ pub fn xa_be_wasm_shift(ins: Val, kind: Val, fx: Val, mc: Val, acc: Val) -> Val 
     let dt = xa_be_wasm_tyname(xa_air_v_dst_type(d));
     let r0 = xa_be_wasm_op(nth(0, args), 126, None, fx, mc, xa_be_wasm_slot_pre(sk, fx, acc));
     let zm = xa_be_wasm_zmask(dt);
-    let a1 = (if ((kind == "shr") && (!zm.is_none())) { cons(131, xa_obj_wasm_i64_const(zm, head(r0))) } else { head(r0) });
+    let a1 = (if ((kind == "shr") && (!zm.is_none())) { cons(131, xa_obj_wasm_i64_const(zm, head(r0))) } else { (if ((kind == "sar") && (!zm.is_none())) { xa_be_wasm_wrap(dt, head(r0)) } else { head(r0) }) });
     let r1 = xa_be_wasm_op(nth(1, args), 126, None, fx, tail(r0), a1);
     let opc = (if (kind == "shl") { 134 } else { (if (kind == "shr") { 136 } else { 135 }) });
     cons(xa_be_wasm_set_pre(dn, sk, 126, fx, xa_be_wasm_wrap(dt, cons(opc, head(r1)))), tail(r1))
