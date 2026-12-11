@@ -983,14 +983,29 @@
         "fsqrt" "fsin" "fcos" "fptan" "fpatan" "fprem" "fscale" "frndint" "fyl2x" "f2xm1" "fcmov"
         "ftst" "fxam" "finit" "fninit" "fclex" "fnclex" "fwait" "fsave" "fnsave" "frstor" "ffree"
         "fdecstp" "fincstp" "fnop" "fiadd" "fisub" "fimul" "fidiv" "ficom" "femms" "fxsave" "fxrstor"
+        "fbld" "fbstp" "fxtract" "frstpm" "fsetpm" "fndisi" "fneni" "clts"
         "emms" "wait" "xsave" "xrstor" "xsetbv" "xgetbv" "ldmxcsr" "stmxcsr" "vldmxcsr" "vstmxcsr"
         "movaps" "movups" "movdqa" "movdqu" "pxor" "vmov" "vpxor" "vzeroupper" "vzeroall"
         "kmov" "kand" "kor" "kxor" "knot" "kadd" "kshift" "ktest" "kortest"))
 
+;; True when token `tok` is an x86-64 instruction prefix printed before the opcode mnemonic by objdump.
+(def- x86-insn-prefix-p ((tok str)) -> bool
+  (or (s/starts-with tok "rex")
+      (not (null (member tok (list "data16" "data32" "addr16" "addr32" "lock" "rep" "repe" "repz"
+                                   "repne" "repnz" "bnd" "notrack" "xacquire" "xrelease"
+                                   "cs" "ds" "es" "fs" "gs" "ss"))))))
+
+;; Drop leading x86-64 prefix tokens from `parts` so the real opcode mnemonic is always inspected.
+(def- strip-x86-prefixes ((parts (list str))) -> (list str)
+  (cond
+    ((null parts) nil)
+    ((and (pairp (cdr parts)) (x86-insn-prefix-p (car parts))) (strip-x86-prefixes (cdr parts)))
+    (t parts)))
+
 ;; True when disassembled instruction `insn` violates the zero-SIMD/x87 policy (`strict-leaf` bans FPU save/restore too).
 (def- forbidden-simd-insn-p ((insn str) (strict-leaf bool)) -> bool
   (let* ((clean (strip-insn-tail insn))
-         (parts (s/split-ws clean))
+         (parts (strip-x86-prefixes (s/split-ws clean)))
          (mn (if (pairp parts) (car parts) ""))
          (ops (if (pairp parts) (string-join (cdr parts) " ") "")))
     (cond
@@ -1000,16 +1015,17 @@
       ((has-any-prefix-p mn (simd-ban-mnem-prefixes)) t)
       (t nil))))
 
-;; Scan objdump -d lines and return the first line carrying a forbidden SIMD/x87/mask instruction, or "".
-(def- find-simd-line ((lines (list str)) (strict-leaf bool)) -> str
-  (if (null lines) ""
+;; Scan objdump -d lines and return `(cons insn-count first-bad-line)` so empty disassemblies fail closed.
+(def- scan-zero-simd-lines ((lines (list str)) (strict-leaf bool) (cnt i64) (bad str)) -> (pair i64 str)
+  (if (null lines) (cons cnt bad)
     (let* ((ln (car lines))
            (t1 (string-find ln "\t" 0))
            (t2 (if (fx>= t1 0) (string-find ln "\t" (fx+ t1 1)) -1))
-           (insn (if (fx>= t2 0) (sub ln (fx+ t2 1) (len ln)) "")))
-      (if (and (fx> (len insn) 0) (forbidden-simd-insn-p insn strict-leaf))
-        ln
-        (find-simd-line (cdr lines) strict-leaf)))))
+           (insn (if (fx>= t2 0) (s/trim (sub ln (fx+ t2 1) (len ln))) ""))
+           (has-i (fx> (len insn) 0))
+           (ncnt (if has-i (fx+ cnt 1) cnt))
+           (nbad (if (and (fx= (len bad) 0) has-i (forbidden-simd-insn-p insn strict-leaf)) ln bad)))
+      (scan-zero-simd-lines (cdr lines) strict-leaf ncnt nbad))))
 
 ;; Run one objdump -d audit on `target` (optional `-j section`), emitting PQ-ZERO-SIMD PASS or honest [SKIP]/FAIL.
 (def- check-zero-simd-target ((target str) (section str) (scope str) (strict-leaf bool) (req-simd bool))
@@ -1023,11 +1039,19 @@
              (r (sh/exec-timeout 60 nil argv "")))
         (if (not (fx= (at r 0) 0))
           (progn (print-err (cat "FAIL: objdump -d failed on " target " (" scope "): " (at r 2))) nil)
-          (let ((bad (find-simd-line (s/split-lines (at r 1)) strict-leaf)))
-            (if (fx= (len bad) 0)
-              (progn (print (cat "PQ-ZERO-SIMD PASS target=" target " scope=" scope " simd_fp_insns=0")) t)
-              (progn (print-err (cat "FAIL: forbidden SIMD/FP/x87 instruction in " target " (" scope "): " bad))
-                     nil))))))))
+          (let* ((sc (scan-zero-simd-lines (s/split-lines (at r 1)) strict-leaf 0 ""))
+                 (insns (car sc))
+                 (bad (cdr sc)))
+            (cond
+              ((fx<= insns 0)
+               (progn (print-err (cat "FAIL: objdump -d disassembled 0 instructions in " target " (" scope ")"))
+                      nil))
+              ((fx= (len bad) 0)
+               (progn (print (cat "PQ-ZERO-SIMD PASS target=" target " scope=" scope " simd_fp_insns=0 insns=" (str insns)))
+                      t))
+              (t
+               (progn (print-err (cat "FAIL: forbidden SIMD/FP/x87 instruction in " target " (" scope "): " bad))
+                      nil)))))))))
 
 ;; Verify Section 2.5 link-time fail-closed gate: CAPSTONE_PQ_STAGE1=1 without mldsa65-leaf.x64.o must fail to link.
 (def- check-pq-link-fail-closed ((work str) (ld str)) -> bool (!fs-ro !fs !io !exec)
@@ -1262,13 +1286,25 @@
     ((or (s/starts-with (car args) "-") (equal (car args) "") (fx> (len work) 0)) nil)
     (t (parse-build-args (cdr args) pq req-simd (car args)))))
 
-;; Dispatches gate-only `--check-mir` or a full clean, MIR-gated build into WORKDIR (with optional --pq-stage1).
+;; Standalone zero-SIMD audit mode (`--check-zero-simd TARGET SECTION SCOPE`): exits 0 on PASS, 1 on FAIL, 2 on usage.
+(def- check-zero-simd-main ((args (list str))) -> i64 (!fs-ro !io !exec)
+  (if (not (fx= (length args) 3))
+    (progn (print-err "usage: build_unified.aln --check-zero-simd TARGET SECTION SCOPE") 2)
+    (let* ((target (nth 0 args))
+           (sec0 (nth 1 args))
+           (sec (if (equal sec0 "-") "" sec0))
+           (scope (nth 2 args))
+           (strict-leaf (not (equal scope "kernel"))))
+      (if (check-zero-simd-target target sec scope strict-leaf nil) 0 1))))
+
+;; Dispatches gate-only `--check-mir`, `--check-zero-simd`, or a full clean, MIR-gated build into WORKDIR.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
   (let* ((args (cdr (sys-argv)))
          (env-pq (equal (sh/getenv "CAPSTONE_PQ_STAGE1") "1"))
-         (usage-msg "usage: build_unified.aln [--pq-stage1] [--require-zero-simd] WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER]"))
+         (usage-msg "usage: build_unified.aln [--pq-stage1] [--require-zero-simd] WORKDIR | build_unified.aln --check-mir WORKDIR [VERIFIER] | build_unified.aln --check-zero-simd TARGET SECTION SCOPE"))
     (cond
       ((and (pairp args) (equal (car args) "--check-mir")) (check-mir-main (cdr args)))
+      ((and (pairp args) (equal (car args) "--check-zero-simd")) (check-zero-simd-main (cdr args)))
       (t
        (let ((parsed (parse-build-args args env-pq nil "")))
          (if (null parsed)
