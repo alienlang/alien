@@ -34,8 +34,20 @@
   ;; Small integer/float utility helpers.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  (def- fmax ((a f64) (b f64)) -> f64
+    (cond
+      ((not (f64= b b)) a)
+      ((f64> a b) a)
+      (t b)))
   (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Sanitize PCM sample: maps NaN to 0.0 and clamps Inf/extreme magnitudes to [-1e4, 1e4].
+  (def- sanitize-pcm ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) 0.0)
+      ((f64< x -10000.0) -10000.0)
+      ((f64> x 10000.0) 10000.0)
+      (t x)))
 
   ;; Floor of `x` to `i64` (saturating safely on NaN, Inf, or out-of-range values).
   (def- floor-i64 ((x f64)) -> i64
@@ -88,7 +100,7 @@
     -> (values f64-vec f64)
     (if (fx>= i n)
       (values dst mem)
-      (let* ((x (f64-vec-ref pcm (fx+ (fx* i ch) c)))
+      (let* ((x (sanitize-pcm (f64-vec-ref pcm (fx+ (fx* i ch) c))))
              (y (f64* (ct/CELT-SIG-SCALE) (f64- x (f64* (ct/CELT-PREEMPH) mem)))))
         (preemph-ch pcm (f64-vec-set dst (fx+ 120 i) y) (fx+ i 1) n ch c x))))
 

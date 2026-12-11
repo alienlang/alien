@@ -43,6 +43,24 @@
         -1)
       -1))
 
+  ;; True when `ix` is statically guaranteed non-negative in 32-bit signed arithmetic.
+  (def- ix-nonneg-p ((ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IConst c) (fx>= c 0))
+      ((ir/IVar _) t)
+      ((ir/IClamp lo _ _) (fx>= lo 0))
+      ((ir/IMask k _) (and (fx>= k 0) (fx<= k 30)))
+      ((ir/IMulc c a) (and (fx>= c 0) (ix-nonneg-p a)))
+      ((ir/IAdd a b) (and (ix-nonneg-p a) (ix-nonneg-p b)))))
+
+  ;; True when `ix` is non-negative and provably a multiple of 4 elements (`16`-byte aligned for `a64_audit`).
+  (def- inv-aligned-nonneg-p ((ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IConst c) (and (fx>= c 0) (fx= (fxand c 3) 0)))
+      ((ir/IMulc c a) (and (fx>= c 0) (fx= (fxand c 3) 0) (ix-nonneg-p a)))
+      ((ir/IAdd a b) (and (inv-aligned-nonneg-p a) (inv-aligned-nonneg-p b)))
+      (_ nil)))
+
   ;; True when `ix` does not mention `vn`.
   (def- ix-free-p ((ix ir/IExpr) (vn str)) -> bool
     (match ix
@@ -95,7 +113,7 @@
   (def- match-gemv-stmt ((env (map str ra/LocSlot)) (vn str) (xnm str) (st ir/Stmt)) -> (? GemvStep)
     (match st
       ((ir/SSet anm rhs)
-        (if (equal anm xnm) nil
+        (if (or (equal anm xnm) (equal anm vn)) nil
         (if-some (sl (map-get env anm))
           (if (and (ra/LocSlot-is-reg sl) (equal (ra/LocSlot-ty sl) (ir/TF32x4)))
             (let ((reg (ra/LocSlot-idx sl))
@@ -129,7 +147,7 @@
                 (let ((wrn (car (car p0))) (ix (cdr (car p0))) (fused (cdr p0)))
                   (if-some (sp (split-lin-ix ix vn))
                     (let ((inv (car sp)) (stride (car (cdr sp))) (coff (cdr (cdr sp))))
-                      (if (and (fx>= stride 0) (fx= (fxand stride 3) 0)
+                      (if (and (fx>= stride 0) (fx= (fxand stride 3) 0) (fx<= (fx* stride 4) 16777216)
                                (fx>= coff 0) (fx= (fxand coff 3) 0) (fx<= (fx* coff 4) 65520))
                         (make-GemvStep reg wrn inv stride coff fused)
                         nil))
@@ -215,7 +233,8 @@
                  (let* ((r1 (nth 0 pr)) (ix1 (nth 1 pr)) (r2 (nth 2 pr)) (ix2 (nth 3 pr)) (fused (nth 4 pr))
                         (o1 (slab-f32-off p r1)) (o2 (slab-f32-off p r2))
                         (s1 (split-lin-ix ix1 vn)) (s2 (split-lin-ix ix2 vn)))
-                   (if (or (fx< o1 0) (fx< o2 0) (null s1) (null s2))
+                   (if (or (fx< o1 0) (fx< o2 0) (not (fx= (fxand o1 15) 0)) (not (fx= (fxand o2 15) 0))
+                           (null s1) (null s2))
                      nil
                      (let* ((inv1 (car s1)) (st1 (car (cdr s1))) (c1 (cdr (cdr s1)))
                             (inv2 (car s2)) (st2 (car (cdr s2))) (c2 (cdr (cdr s2)))
@@ -224,6 +243,7 @@
                        (if (or (not (fx= st1 4)) (not (fx= st2 4))
                                (fx< c1 0) (fx< c2 0)
                                (not (fx= (fxand c1 3) 0)) (not (fx= (fxand c2 3) 0))
+                               (not (inv-aligned-nonneg-p inv1)) (not (inv-aligned-nonneg-p inv2))
                                (and (not c1-p) (not c2-p)))
                          nil
                          (let* ((b0 (if c1-p
@@ -268,7 +288,7 @@
                           (inv (GemvStep-inv g0))
                           (stride (GemvStep-stride g0))
                           (fused (GemvStep-fused g0)))
-                     (if (or (fx< w-off 0) (not (fx= (fxand w-off 15) 0)))
+                     (if (or (fx< w-off 0) (not (fx= (fxand w-off 15) 0)) (not (inv-aligned-nonneg-p inv)))
                        nil
                        (let* ((b0 (emit-inv-ptr b 1 w-off inv eval-ix-fn))
                               (b1 (buf/b-add-off b0 0 19 src-off 16))
