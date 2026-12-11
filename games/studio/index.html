@@ -176,7 +176,10 @@
       return audioLoadP;
     }
 
+    const sliderTimers = new Set();
     function rebuildAutoSliders() {
+      for (const tid of sliderTimers) clearTimeout(tid);
+      sliderTimers.clear();
       while (autoSliders.firstChild) autoSliders.removeChild(autoSliders.firstChild);
       const src = codeEditor.value;
       const re = /\(set-param\s+(\d+)\s+(-?\d+(?:\.\d+)?)\)/g;
@@ -186,8 +189,8 @@
         const rawSlot = m[1];
         const slot = Number(rawSlot), val = Number(m[2]);
         if (!Number.isSafeInteger(slot) || slot < 0 || slot >= 64 || !Number.isFinite(val) || Math.abs(val) > 1e6) continue;
-        if (seenSlots.has(rawSlot)) continue;
-        seenSlots.add(rawSlot);
+        if (seenSlots.has(slot)) continue;
+        seenSlots.add(slot);
         count++;
         const hi = Math.max(Math.abs(val) * 2.5, 4.0);
         const lo = val < 0 ? val * 2.5 : 0;
@@ -206,11 +209,16 @@
           const nv = Number(inp.value);
           lbl.textContent = `param[${slot}] = ${nv.toFixed(2)}`;
           codeEditor.value = codeEditor.value.replace(
-            new RegExp(`\\(set-param\\s+${rawSlot}\\s+-?\\d+(?:\\.\\d+)?\\)`, 'g'),
-            `(set-param ${rawSlot} ${nv.toFixed(2)})`
+            new RegExp(`\\(set-param\\s+0*${slot}\\s+-?\\d+(?:\\.\\d+)?\\)`, 'g'),
+            `(set-param ${slot} ${nv.toFixed(2)})`
           );
-          clearTimeout(debounceT);
-          debounceT = setTimeout(() => { compileAndApply(codeEditor.value, `Slider[${slot}]`).catch(() => {}); }, 45);
+          if (debounceT) { clearTimeout(debounceT); sliderTimers.delete(debounceT); }
+          debounceT = setTimeout(() => {
+            sliderTimers.delete(debounceT);
+            debounceT = 0;
+            compileAndApply(codeEditor.value, `Slider[${slot}]`).catch(() => {});
+          }, 45);
+          sliderTimers.add(debounceT);
         });
         wrap.appendChild(lbl);
         wrap.appendChild(inp);
@@ -375,6 +383,9 @@
     async function bootSelected(gameId) {
       if (!ALLOWED_GAMES.has(gameId)) return;
       const ep = ++bootEpoch;
+      mutEpoch++;
+      mutBusy = false;
+      pendingAgov = null;
       statusPill.textContent = 'LOADING';
       const resp = await fetch(`../${gameId}/${gameId}.wasm`);
       const bytes = new Uint8Array(await resp.arrayBuffer());
@@ -432,11 +443,20 @@
             const tel = host.readTelemetry();
             if (tel) {
               mutBusy = true;
-              const copy = new Float64Array(tel);
-              worker.postMessage({ type: 'run', id: ++workerReqId, epoch: mutEpoch, tick: tickNum, telemetry: copy.buffer }, [copy.buffer]);
+              host.mutatorGen = (host.mutatorGen + 1) >>> 0;
+              worker.postMessage({
+                type: 'run',
+                id: ++workerReqId,
+                epoch: mutEpoch,
+                telemetry: tel,
+                params: host.params,
+                gen: host.mutatorGen,
+              });
             }
           }
-          const res = await host.stepAndRender(aginObj, 16667, pendingAgov);
+          const ovr = pendingAgov;
+          pendingAgov = null;
+          const res = await host.stepAndRender(aginObj, 16667, ovr);
           if (res) {
             host.render(res);
             if (!audio.muted) audio.dispatchAgdl(res);
@@ -449,6 +469,7 @@
               chaosTimer = 0;
               const p = PRESETS[chaosIdx++ % PRESETS.length];
               codeEditor.value = p.src;
+              rebuildAutoSliders();
               compileAndApply(p.src, `Chaos:${p.name}`).catch(() => {});
             }
           }

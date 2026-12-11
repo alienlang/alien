@@ -188,6 +188,14 @@ export class AlienAudioRtEngine {
     if (this.ctx && this.ctx.state === 'suspended') {
       try { this.ctx.resume(); } catch (_) {}
     }
+    if (!this._visBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._visBound = true;
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && this.ctx && !this.muted && this.ctx.state === 'suspended') {
+          try { Promise.resolve(this.ctx.resume()).catch(() => {}); } catch (_) {}
+        }
+      });
+    }
     if (this.ctx && this.wasmModule && !this.workletNode) this._initWorklet();
     this.enabled = true;
     return !!this.ctx;
@@ -309,7 +317,8 @@ export class AlienAudioRtEngine {
     }
     if (frame.commitSeq === this.lastDispatchedCommitSeq) return 0;
     this.lastDispatchedCommitSeq = frame.commitSeq;
-    if (Number.isFinite(frame.activeMutatorGen)) this.setMutatorGen(frame.activeMutatorGen);
+    const mg = Number.isFinite(frame.mutatorGen) ? frame.mutatorGen : frame.activeMutatorGen;
+    if (Number.isFinite(mg)) this.setMutatorGen(mg);
     let played = 0;
     if (frame.dv && Number.isFinite(frame.totalBytes) && frame.totalBytes >= 40) {
       const dv = frame.dv;

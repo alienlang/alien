@@ -58,7 +58,9 @@ export class FramePacer {
   tick(tsMs) {
     if (!Number.isFinite(tsMs)) return 0;
     if (this.lastTs === null) { this.lastTs = tsMs; return 0; }
-    const dt = Math.max(0.1, Math.min(250, tsMs - this.lastTs));
+    const raw = tsMs - this.lastTs;
+    if (raw <= 0) return 0;
+    const dt = Math.max(0.1, Math.min(250, raw));
     this.lastTs = tsMs;
     this.record(dt);
     return dt;
@@ -130,14 +132,15 @@ export function decodeAgmpFromLocation(search) {
 }
 
 export function encodeReplayShareUrl(baseUrl, seed, compactInputs) {
-  const cap = Math.min(compactInputs.length, 300);
+  const list = Array.isArray(compactInputs) ? compactInputs : [];
+  const cap = Math.min(list.length, 300);
   const buf = new Uint8Array(8 + cap * 10);
   const dv = new DataView(buf.buffer);
   dv.setUint32(0, seed >>> 0, true);
   dv.setUint32(4, cap >>> 0, true);
   let o = 8;
   for (let i = 0; i < cap; i++) {
-    const r = compactInputs[i];
+    const r = list[i] || [];
     dv.setUint16(o, (r[0] || 0) & 0xffff, true);
     dv.setUint16(o + 2, (r[1] || 0) & 0xffff, true);
     dv.setInt16(o + 4, Math.max(-32768, Math.min(32767, Math.round(r[2] || 0))), true);
@@ -178,5 +181,39 @@ export function decodeReplayFromLocation(search) {
     return { seed, inputs };
   } catch (_) {
     return null;
+  }
+}
+
+// Standard Gamepad API poller returning canonical AGIN v1 key bitmask (UP=1, DOWN=2, LEFT=4, RIGHT=8, ACTION=16).
+export function pollGamepadMask() {
+  try {
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return 0;
+    const pads = navigator.getGamepads();
+    if (!pads) return 0;
+    let mask = 0;
+    for (let i = 0; i < pads.length; i++) {
+      const p = pads[i];
+      if (!p || !p.connected) continue;
+      const ax0 = p.axes && p.axes.length > 0 ? p.axes[0] : 0;
+      const ax1 = p.axes && p.axes.length > 1 ? p.axes[1] : 0;
+      const b = p.buttons || [];
+      if (ax1 < -0.35 || (b[12] && b[12].pressed)) mask |= 1;
+      if (ax1 > 0.35 || (b[13] && b[13].pressed)) mask |= 2;
+      if (ax0 < -0.35 || (b[14] && b[14].pressed)) mask |= 4;
+      if (ax0 > 0.35 || (b[15] && b[15].pressed)) mask |= 8;
+      if ((b[0] && b[0].pressed) || (b[1] && b[1].pressed) || (b[2] && b[2].pressed) || (b[7] && b[7].pressed)) mask |= 16;
+    }
+    return mask;
+  } catch (_) {
+    return 0;
+  }
+}
+
+export function prefersReducedMotion() {
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && !!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch (_) {
+    return false;
   }
 }
