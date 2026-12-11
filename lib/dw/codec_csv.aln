@@ -125,27 +125,48 @@
          (res/Err (s/DwErrOverflow (cat "i32 out of range: " cell)))
          (res/Ok (s/DwValI32 x))))))
 
-  ;; Parse one CSV cell according to DwColDef.
+  ;; Parse one CSV cell according to DwColDef, enforcing symmetric DwDec64, finite DwF32, and DW-MAX-CELL-BYTES caps.
   (def- parse-cell ((cd s/DwColDef) (cell str)) -> (res/Result s/DwVal s/DwErr)
     (if (and (s/dwcoldef-nullable cd) (or (fx= (len cell) 0) (equal cell "NULL") (equal cell "\\N")))
       (res/Ok (s/DwValNull))
       (match (s/dwcoldef-type cd)
         (s/DwI64 (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
         (s/DwTsUs (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValI64 x)))))
-        ((s/DwDec64 sc) (match (parse-i64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValDec64 x sc)))))
+        ((s/DwDec64 sc)
+         (match (parse-i64-str cell)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (s/dw-dec-valid-p x)
+              (res/Ok (s/DwValDec64 x sc))
+              (res/Err (s/DwErrOverflow (cat "decimal out of symmetric i61 range: " cell)))))))
         (s/DwI32 (parse-i32-cell cell))
         (s/DwDate32 (parse-i32-cell cell))
         (s/DwF64 (match (parse-f64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValF64 x)))))
-        (s/DwF32 (match (parse-f64-str cell) ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (s/DwValF32 x)))))
+        (s/DwF32
+         (match (parse-f64-str cell)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (or (f64< x -3.4028234663852886e38) (f64> x 3.4028234663852886e38))
+              (res/Err (s/DwErrOverflow (cat "f32 overflow: " cell)))
+              (res/Ok (s/DwValF32 x))))))
         (s/DwBool
          (let ((lo (string-downcase cell)))
            (cond
              ((or (equal lo "true") (equal lo "1") (equal lo "t")) (res/Ok (s/DwValBool t)))
              ((or (equal lo "false") (equal lo "0") (equal lo "f")) (res/Ok (s/DwValBool nil)))
              (t (res/Err (s/DwErrTypeError (cat "invalid bool: " cell)))))))
-        (s/DwStrDict (res/Ok (s/DwValStr cell)))
-        (s/DwStrView (res/Ok (s/DwValStr cell)))
-        (s/DwBytes (res/Ok (s/DwValBytes cell)))
+        (s/DwStrDict
+         (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
+           (res/Err (s/DwErrValueTooLarge "CSV string cell exceeds DW-MAX-CELL-BYTES"))
+           (res/Ok (s/DwValStr cell))))
+        (s/DwStrView
+         (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
+           (res/Err (s/DwErrValueTooLarge "CSV string cell exceeds DW-MAX-CELL-BYTES"))
+           (res/Ok (s/DwValStr cell))))
+        (s/DwBytes
+         (if (fx> (len cell) (s/DW-MAX-CELL-BYTES))
+           (res/Err (s/DwErrValueTooLarge "CSV bytes cell exceeds DW-MAX-CELL-BYTES"))
+           (res/Ok (s/DwValBytes cell))))
         (_ (res/Err (s/DwErrUnsupported "CSV unsupported for composite ML column"))))))
 
   ;; Convert string fields into typed row (pvec DwVal).
