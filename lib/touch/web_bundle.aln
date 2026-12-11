@@ -828,23 +828,46 @@
       ((am-unsafe-use-line? (str-trim (car lines))) t)
       (t (am-unsafe-use-lines? (cdr lines)))))
 
-  ;; Check whether any consumer module imports from ./am_web_protocol.mjs using anything
+  ;; True iff a named-import specifier list inside `{ ... }` contains only plain identifiers separated by commas/spaces
+  ;; (no `as` aliasing, comments, wildcards, or non-identifier tokens).
+  (def- plain-named-imports? ((s str) (i i64) (n i64)) -> bool
+    (if (>= i n)
+      t
+      (let ((c (byte s i)))
+        (cond
+          ((or (= c 32) (= c 44)) (plain-named-imports? s (fx+ i 1) n))
+          ((wlex/ident-byte? c)
+           (let ((id (wlex/first-ident (sub s i n) 0)))
+             (if (or (= (len id) 0) (equal id "as"))
+               nil
+               (plain-named-imports? s (fx+ i (len id)) n))))
+          (t nil)))))
+
+  ;; True iff a line referencing ./am_web_codec.mjs is strictly `import {<plain idents>} from "./am_web_codec.mjs";`.
+  (def- safe-codec-import-line? ((ln str)) -> bool
+    (let* ((pfx "import {")
+           (sfx "} from \"./am_web_codec.mjs\";")
+           (pl (len pfx))
+           (sl (len sfx))
+           (n (len ln)))
+      (and (str-starts-with ln pfx)
+           (>= n (fx+ pl sl))
+           (equal (sub ln (fx- n sl) n) sfx)
+           (plain-named-imports? (sub ln pl (fx- n sl)) 0 (fx- (fx- n sl) pl)))))
+
+  ;; Check whether any consumer module references ./am_web_protocol.mjs using anything
   ;; other than "import * as AM from \"./am_web_protocol.mjs\";", or accesses ./am_web_codec.mjs
   ;; via namespace import, export-star, dynamic import, or aliased AM binding (which can expose AM[key]).
   (def- proto-fold-safe-lines? ((lines (list str))) -> bool
     (if (null lines) t
       (let ((ln (str-trim (car lines))))
         (cond
-          ((and (str-starts-with ln "import ") (str-contains ln "\"./am_web_protocol.mjs\""))
+          ((or (str-contains ln "\"./am_web_protocol.mjs\"") (str-contains ln "'./am_web_protocol.mjs'"))
            (if (equal ln "import * as AM from \"./am_web_protocol.mjs\";")
              (proto-fold-safe-lines? (cdr lines))
              nil))
-          ((str-contains ln "\"./am_web_codec.mjs\"")
-           (if (and (str-starts-with ln "import ")
-                    (str-contains ln "{") (str-contains ln "}")
-                    (not (str-contains ln "*"))
-                    (not (str-contains ln "import("))
-                    (not (str-contains ln " as ")))
+          ((or (str-contains ln "\"./am_web_codec.mjs\"") (str-contains ln "'./am_web_codec.mjs'"))
+           (if (safe-codec-import-line? ln)
              (proto-fold-safe-lines? (cdr lines))
              nil))
           (t (proto-fold-safe-lines? (cdr lines)))))))
