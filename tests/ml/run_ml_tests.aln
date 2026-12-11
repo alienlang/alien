@@ -1830,6 +1830,10 @@
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_oai_fuzz_soak_test.aln")
         (list (cons "ALIEN_ML_SHM" "0"))
         "M15_TP4_OAI_FUZZ_SOAK_PASS")
+      (run-marker-check repo-dir "MSL-13 alien-serve CLI, OpenAI stop / max_completion_tokens / multi-part chat & tight-KV LIFO preemption (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_tp4_serve_ux_preempt_test.aln")
+        (list (cons "ALIEN_ML_SHM" "0"))
+        "M15_TP4_SERVE_UX_PREEMPT_PASS")
       (run-marker-check repo-dir "MSL-13b 4-GPU 235B MoE live HTTP/SSE serving parity, 16:1 GQA & KV churn check (GPU / CPU-SKIP)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln")
         (list (cons "ALIEN_ML_SHM" "0"))
