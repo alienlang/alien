@@ -248,6 +248,22 @@ try {
   assert.equal(bmpThumb.decoded.width, 4);
   assert.equal(bmpThumb.decoded.height, 4);
 
+  // Verify WebP region crop succeeds and GIF region crop falls back with accurate JPEG/PNG/WebP notice
+  const webpCrop = decodeStudioSource(media, samples.webp.bytes, { autoOrient: true, thumbScale: 1, crop: 'center50' });
+  assert.equal(webpCrop.isRegionCrop, true, 'WebP region crop must succeed natively');
+  assert.equal(webpCrop.cropFallback, false);
+  assert.equal(webpCrop.decoded.width, 96);
+  assert.equal(webpCrop.decoded.height, 72);
+
+  const gifCrop = decodeStudioSource(media, gifBytes, { autoOrient: true, thumbScale: 1, crop: 'center50' });
+  assert.equal(gifCrop.cropFallback, true, 'GIF region crop must fall back to full decode');
+  assert.ok(gifCrop.cropDetail.includes('JPEG/PNG/WebP'), `expected JPEG/PNG/WebP notice, got ${gifCrop.cropDetail}`);
+
+  const bmpCrop = decodeStudioSource(media, bmpBytes, { autoOrient: true, thumbScale: 1, crop: 'center50' });
+  assert.equal(bmpCrop.cropFallback, true, 'BMP region crop must fall back to full decode');
+  assert.equal(bmpCrop.decoded.width, 4);
+  assert.equal(bmpCrop.decoded.height, 4);
+
   // 4g. Verify EXIF readout & crop mode label on EXIF-6 JPEG region crop (M2)
   const cropExif6 = decodeStudioSource(media, samples.exif6.bytes, {
     autoOrient: true,
