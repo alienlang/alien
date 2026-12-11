@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 181 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1238,7 +1238,7 @@ function xaBeA64CcswInsnsMask(xs, callUseM, mask) {
 }
 
 /**
- * Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+ * Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
  * `items`, returning `(cons entry-copy-alist remaining-items)`.
  */
 function xaBeA64CcswEntryCopies(items, acc) {
@@ -1250,8 +1250,9 @@ function xaBeA64CcswEntryCopies(items, acc) {
       (nth(1n, it) >= 19n) &&
       (nth(1n, it) <= 25n) &&
       (nth(2n, it) >= 0n) &&
-      (nth(2n, it) <= 7n))) {
-      return xaBeA64CcswEntryCopies(tail(items), ((nth(2n, it) >= 1n) ? cons(cons(nth(1n, it), nth(2n, it)), acc) : acc));
+      (nth(2n, it) <= 7n) &&
+      (xaBeA64PeepAlGet(nth(1n, it), acc) === null))) {
+      return xaBeA64CcswEntryCopies(tail(items), cons(cons(nth(1n, it), nth(2n, it)), acc));
     } else {
       return cons(reverse(acc), items);
     }
@@ -1269,31 +1270,60 @@ function xaBeA64CcswCsList(m, r, acc) {
   }
 }
 
-/**
- * Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
- * preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
- */
-function xaBeA64CcswAssign(csList, ecAl, restMask, usedM, remapM) {
+/** Bitmask of non-`x0` argument registers (`x1..x7`) read by leading entry copies in `ec-al`. */
+// local
+function xaBeA64CcswEcSrcMask(ecAl, m) {
+  if ((ecAl === null)) {
+    return m;
+  } else {
+    const r = tail(head(ecAl));
+    return xaBeA64CcswEcSrcMask(tail(ecAl), ((r >= 1n) ? (m | al_wrap((1n << (r & 63n)))) : m));
+  }
+}
+
+/** Pass 1 of register assignment: coalesce `cs -> ec` (`1 <= ec <= 7`, dropped as a NOP) when untouched in `rest-mask`. */
+// local
+function xaBeA64CcswAssignPrefs(csList, ecAl, restMask, usedM, remapM) {
   if ((csList === null)) {
-    return remapM;
+    return cons(usedM, remapM);
   } else {
     const cs = head(csList);
     const ec = xaBeA64PeepAlGet(cs, ecAl);
-    const pref = (((!(ec === null)) && (((restMask | usedM) & al_wrap((1n << (ec & 63n)))) === 0n)) ? ec : -1n);
-    const tr = (
-      (pref >= 0n)
-        ? pref
-        : xaBeA64RcsPickFree(
-          (restMask | usedM),
-          [9n, 10n, 11n, 12n, 13n, 14n, 15n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n]
-        )
+    const ok = (
+      al_bool((!(ec === null))) &&
+      (al_bool((ec >= 1n)) && al_bool((((restMask | usedM) & al_wrap((1n << (ec & 63n)))) === 0n)))
+    );
+    return xaBeA64CcswAssignPrefs(tail(csList), ecAl, restMask, (al_truthy(ok) ? (usedM | al_wrap((1n << (ec & 63n)))) : usedM), (al_truthy(ok) ? mapPut(remapM, cs, ec) : remapM));
+  }
+}
+
+/** Pass 2 of register assignment: allocate distinct caller-saved GPRs avoiding `forbid-m` (body + entry-copy sources). */
+// local
+function xaBeA64CcswAssignRest(csList, forbidM, usedM, remapM) {
+  if ((csList === null)) {
+    return remapM;
+  } else if (remapM.has(head(csList))) {
+    return xaBeA64CcswAssignRest(tail(csList), forbidM, usedM, remapM);
+  } else {
+    const tr = xaBeA64RcsPickFree(
+      (forbidM | usedM),
+      [9n, 10n, 11n, 12n, 13n, 14n, 15n, 8n, 7n, 6n, 5n, 4n, 3n, 2n, 1n]
     );
     if ((tr < 0n)) {
       return null;
     } else {
-      return xaBeA64CcswAssign(tail(csList), ecAl, restMask, (usedM | al_wrap((1n << (tr & 63n)))), mapPut(remapM, cs, tr));
+      return xaBeA64CcswAssignRest(tail(csList), forbidM, (usedM | al_wrap((1n << (tr & 63n)))), mapPut(remapM, head(csList), tr));
     }
   }
+}
+
+/**
+ * Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+ * coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
+ */
+function xaBeA64CcswAssign(csList, ecAl, restMask, usedM, remapM) {
+  const p1 = xaBeA64CcswAssignPrefs(csList, ecAl, restMask, usedM, remapM);
+  return xaBeA64CcswAssignRest(csList, (restMask | xaBeA64CcswEcSrcMask(ecAl, 0n)), head(p1), tail(p1));
 }
 
 /**
