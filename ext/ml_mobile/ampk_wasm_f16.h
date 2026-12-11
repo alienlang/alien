@@ -60,4 +60,49 @@ static inline void ampk_wasm_f16x8_to_f32x4x2(const uint8_t *p, v128_t *out0, v1
     *out1 = wasm_v128_or(s1, mag1);
 }
 
+/* Cold scalar fallback for subnormal, underflow, overflow, inf, NaN, or tail lanes in ampk_wasm_store_f16_row. */
+__attribute__((noinline, unused))
+static int ampk_wasm_f32_to_f16_slow_n(const float *src, uint8_t *dst, uint32_t count) {
+    for (uint32_t k = 0u; k < count; k++) {
+        uint16_t h = ampk_f32_to_f16(src[k]);
+        if ((h & 0x7C00u) == 0x7C00u) return AMPK_ERR_NONFINITE;
+        ampk_store_u16(dst + 2u * k, h);
+    }
+    return AMPK_OK;
+}
+
+/* Fast SIMD128 f32 -> f16 row store for normal binary16 and +-0.0 lanes (exact scalar fallback for
+ * subnormals, underflow, overflow, inf, NaN, and n % 4 tails). Zero relaxed-SIMD opcodes. */
+static inline int ampk_wasm_store_f16_row(const float *src, uint8_t *dst, uint32_t n) {
+    uint32_t j = 0u;
+    const v128_t abs_mask = wasm_i32x4_splat(0x7FFFFFFF);
+    const v128_t min_norm = wasm_i32x4_splat(0x38800000);
+    const v128_t norm_span = wasm_i32x4_splat(0x0EFFF000);
+    const v128_t bias = wasm_i32x4_splat(0x38000000);
+    const v128_t rbase = wasm_i32x4_splat(0x0FFF);
+    const v128_t one = wasm_i32x4_splat(1);
+    const v128_t zero = wasm_i32x4_splat(0);
+    const v128_t smask = wasm_i32x4_splat(0x8000);
+    for (; j + 4u <= n; j += 4u) {
+        v128_t x = wasm_v128_load(src + j);
+        v128_t ax = wasm_v128_and(x, abs_mask);
+        v128_t is_zero = wasm_i32x4_eq(ax, zero);
+        v128_t non_norm = wasm_u32x4_ge(wasm_i32x4_sub(ax, min_norm), norm_span);
+        if (__builtin_expect(wasm_v128_any_true(wasm_v128_andnot(non_norm, is_zero)), 0)) {
+            int rc = ampk_wasm_f32_to_f16_slow_n(src + j, dst + 2u * j, 4u);
+            if (rc != AMPK_OK) return rc;
+            continue;
+        }
+        v128_t shifted = wasm_i32x4_sub(ax, bias);
+        v128_t lsb = wasm_v128_and(wasm_u32x4_shr(ax, 13), one);
+        v128_t mag = wasm_v128_andnot(
+            wasm_u32x4_shr(wasm_i32x4_add(shifted, wasm_i32x4_add(rbase, lsb)), 13), is_zero);
+        v128_t sign = wasm_v128_and(wasm_u32x4_shr(x, 16), smask);
+        v128_t h32 = wasm_v128_or(sign, mag);
+        wasm_v128_store64_lane(dst + 2u * j, wasm_u16x8_narrow_i32x4(h32, h32), 0);
+    }
+    if (j < n) return ampk_wasm_f32_to_f16_slow_n(src + j, dst + 2u * j, n - j);
+    return AMPK_OK;
+}
+
 #endif /* AMPK_WASM_F16_H */

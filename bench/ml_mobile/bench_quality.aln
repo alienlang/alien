@@ -19,7 +19,7 @@
           WhisperReplay make-whisperreplay whisperreplay-ok whisperreplay-reason whisperreplay-edits whisperreplay-w-ref whisperreplay-wer
           VisionReplay make-visionreplay visionreplay-ok visionreplay-reason visionreplay-all-valid visionreplay-mean-cos visionreplay-min-cos
           validate-corpus corpus-is-placeholder? lookup-fp32-ref lookup-sanity-nll-cap
-          verify-whisper-settings
+          verify-whisper-settings required-control-pin-keys
           derive-exec-id-24 derive-quality-key-fields derive-quality-key-hash expected-quality-key-for-row
           offset-invariant-nll canonical-argmax
           whisper-normalize levenshtein-words
@@ -1445,7 +1445,7 @@
          ((res/Some cm) (bj/obj-obj cm sched))))))
 
   ;; Required canonical control fields pinned in models.json (zero free degrees of freedom).
-  (def- required-control-pin-keys () -> (list str)
+  (def required-control-pin-keys () -> (list str)
     (list "version" "build_flags" "engine_sha256" "exec_artifact_sha256" "runtime_params_sha256"
           "weights_mode" "repack" "tier" "threads" "prefill_chunk" "flash_attn" "context"))
 
@@ -1471,7 +1471,7 @@
           ((res/None) nil)
           ((res/Some pm)
            (and (all-keys-present? pm (required-control-pin-keys))
-                (match-pin-fields refrow pm (map-keys pm))))))))
+                (match-pin-fields refrow pm (required-control-pin-keys))))))))
 
   ;; True iff every field pinned in pm equals the corresponding field in row under JCS.
   (def- match-pin-fields ((row bj/JObjMap) (pm bj/JObjMap) (ks (list str))) -> bool
@@ -1609,7 +1609,7 @@
                      ((res/None) nil)
                      ((res/Some pm)
                       (and (all-keys-present? pm (required-control-pin-keys))
-                           (match-pin-fields rrow pm (map-keys pm)))))))
+                           (match-pin-fields rrow pm (required-control-pin-keys)))))))
       (and base-ok fbs-ok pin-ok)))
 
   ;; Evaluate Whisper quality gate using strictly corpus-pinned exact-integer WER rationals on (edits, W_ref).
@@ -1780,8 +1780,8 @@
         (match xnn-pin
           ((res/None) nil)
           ((res/Some pm)
-           (and (all-keys-present? pm (list "runtime_params_sha256" "threads"))
-                (match-pin-fields qrow pm (map-keys pm))))))))
+           (let ((xks (list "runtime_params_sha256" "threads")))
+             (and (all-keys-present? pm xks) (match-pin-fields qrow pm xks))))))))
 
   ;; Check two quality rows share identical model/corpus/kv/prompt/chunk/flash/context (binding check #4).
   (def- share-probe-workload? ((a bj/JObjMap) (b bj/JObjMap)) -> bool
