@@ -100,7 +100,7 @@ async function main() {
       node_v8: nodeBench.g2a_collide_200,
       bun_jsc: bunBench.g2a_collide_200 || bunBench,
       go_wasm_gc_divider: goBench.status === 'PASS' ? goBench.g2 : goBench,
-      compiler_ceiling_note: 'Post-5d709cb76 preheader g_memlim hoisting (mchk 2->0 in g2-find-hit, 4->0 in g2-int): #1 on Node V8 (13.62 ms, 45.41 us/tick, 1.10x vs JS, 1.32x vs Go) and -31% faster on Bun JSC (14.44 ms vs 21.05 ms prior, 1.24x vs Go; >345x under 16.67 ms 60 Hz budget).',
+      compiler_ceiling_note: 'Post-28f688aee preheader b32/tiv32 hoist + use-tlim8 inline-mem: #1 on Node V8 (13.14 ms, 43.80 us/tick, 1.08x vs JS, 1.34x vs Go) and 14.00 ms on Bun JSC (1.26x vs Go; remaining Bun JSC delta tracked under P9-3 Wasm32 nogc shadow-frame elision).',
     },
     g3_payload_footprint: {
       plasma_rift_wasm: gz9('build/games/plasma_rift.wasm'),

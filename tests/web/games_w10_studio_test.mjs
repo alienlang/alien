@@ -317,6 +317,18 @@ async function verify2000AgmpV2DifferentialOracle() {
 async function main() {
   await verifyStudioPageAndShareLinks();
   verifyCanvas2DHardening();
+  // Verify Android Java <-> JNI 7/7 native symbol parity and Studio 60Hz sparkline HUD.
+  const javaSrc = fs.readFileSync(path.join(ROOT, 'ext/game/android/java/org/alienlang/games/AlienGamesActivity.java'), 'utf8');
+  const jniSrc = fs.readFileSync(path.join(ROOT, 'ext/game/android/jni/alien_game_jni.c'), 'utf8');
+  const nativeDecls = [...javaSrc.matchAll(/static\s+native\s+\S+\s+([A-Za-z0-9_]+)\s*\(/g)].map((m) => m[1]);
+  assert.strictEqual(nativeDecls.length, 7, `expected 7 Android native JNI methods, got ${nativeDecls.length}`);
+  for (const fn of nativeDecls) {
+    assert.ok(jniSrc.includes(`Java_org_alienlang_games_AlienGameBridge_${fn}(`), `missing JNI C export for ${fn}`);
+  }
+  const studioHtml = fs.readFileSync(path.join(ROOT, 'ext/game/web/games_studio.html'), 'utf8');
+  assert.ok(studioHtml.includes('id="t-step"') && studioHtml.includes('id="t-mem"') && studioHtml.includes('stepUsHistory'),
+    'Studio missing 60Hz step-time/heap sparkline HUD');
+
   const hashes = await verifyAll9GamesBootAndDeterministicHash();
   const xisa = await verifyCrossIsaLockstep();
   const fuzzed = verify100kRollbackAndPacketFuzzer();

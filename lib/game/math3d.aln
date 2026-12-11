@@ -41,9 +41,9 @@
 
   ;; Multiply RGB of packed 0xRRGGBBAA by lighting scalar k in [0, 2], preserving alpha.
   (def m3-shade-rgba ((rgba i64) (k f64)) -> i64
-    (let* ((r (f64* (f64 (fxand (fxshr rgba 24) 255)) (f64* k 0.00392156862745098)))
-           (g (f64* (f64 (fxand (fxshr rgba 16) 255)) (f64* k 0.00392156862745098)))
-           (b (f64* (f64 (fxand (fxshr rgba 8) 255)) (f64* k 0.00392156862745098)))
+    (let* ((r (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba 24) 255)) (f64* k 0.00392156862745098)))
+           (g (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba 16) 255)) (f64* k 0.00392156862745098)))
+           (b (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba 8) 255)) (f64* k 0.00392156862745098)))
            (a (fxand rgba 255)))
       (m3-pack-rgba (ch-byte r) (ch-byte g) (ch-byte b) a)))
 
@@ -51,12 +51,12 @@
   (def m3-shade-specular ((rgba i64) (diff f64) (spec f64) (rim-rgba i64)) -> i64
     (let* ((s (m3-clamp01 spec))
            (s2 (f64* s s))
-           (r0 (f64* (f64 (fxand (fxshr rgba 24) 255)) (f64* diff 0.00392156862745098)))
-           (g0 (f64* (f64 (fxand (fxshr rgba 16) 255)) (f64* diff 0.00392156862745098)))
-           (b0 (f64* (f64 (fxand (fxshr rgba 8) 255)) (f64* diff 0.00392156862745098)))
-           (rr (f64* (f64 (fxand (fxshr rim-rgba 24) 255)) 0.00392156862745098))
-           (rg (f64* (f64 (fxand (fxshr rim-rgba 16) 255)) 0.00392156862745098))
-           (rb (f64* (f64 (fxand (fxshr rim-rgba 8) 255)) 0.00392156862745098))
+           (r0 (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba 24) 255)) (f64* diff 0.00392156862745098)))
+           (g0 (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba 16) 255)) (f64* diff 0.00392156862745098)))
+           (b0 (f64* (gcore/ag-i64->f64 (fxand (fxshr rgba 8) 255)) (f64* diff 0.00392156862745098)))
+           (rr (f64* (gcore/ag-i64->f64 (fxand (fxshr rim-rgba 24) 255)) 0.00392156862745098))
+           (rg (f64* (gcore/ag-i64->f64 (fxand (fxshr rim-rgba 16) 255)) 0.00392156862745098))
+           (rb (f64* (gcore/ag-i64->f64 (fxand (fxshr rim-rgba 8) 255)) 0.00392156862745098))
            (a (fxand rgba 255)))
       (m3-pack-rgba
         (ch-byte (f64+ r0 (f64* (f64+ rr 0.35) s2)))
@@ -74,13 +74,13 @@
   ;; Blend packed RGBA toward fog RGBA by t in [0, 1].
   (def m3-fog-rgba ((rgba i64) (fog i64) (t f64)) -> i64
     (let* ((u (m3-clamp01 t))
-           (r0 (f64 (fxand (fxshr rgba 24) 255)))
-           (g0 (f64 (fxand (fxshr rgba 16) 255)))
-           (b0 (f64 (fxand (fxshr rgba 8) 255)))
+           (r0 (gcore/ag-i64->f64 (fxand (fxshr rgba 24) 255)))
+           (g0 (gcore/ag-i64->f64 (fxand (fxshr rgba 16) 255)))
+           (b0 (gcore/ag-i64->f64 (fxand (fxshr rgba 8) 255)))
            (a0 (fxand rgba 255))
-           (r1 (f64 (fxand (fxshr fog 24) 255)))
-           (g1 (f64 (fxand (fxshr fog 16) 255)))
-           (b1 (f64 (fxand (fxshr fog 8) 255))))
+           (r1 (gcore/ag-i64->f64 (fxand (fxshr fog 24) 255)))
+           (g1 (gcore/ag-i64->f64 (fxand (fxshr fog 16) 255)))
+           (b1 (gcore/ag-i64->f64 (fxand (fxshr fog 8) 255))))
       (m3-pack-rgba
         (f64->int (m3-lerp r0 r1 u))
         (f64->int (m3-lerp g0 g1 u))
@@ -179,7 +179,7 @@
                         (c-ring i64) (c-glow i64) (lw f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 8)
       db
-      (let* ((a0 (f64+ ang (f64* (f64 k) 0.7853981633974483)))
+      (let* ((a0 (f64+ ang (f64* (gcore/ag-i64->f64 k) 0.7853981633974483)))
              (a1 (f64+ a0 0.7853981633974483))
              (wx0 (f64+ gx (f64* (gcore/ag-cos a0) r))) (wy0 (f64+ gy (f64* (gcore/ag-sin a0) r)))
              (wx1 (f64+ gx (f64* (gcore/ag-cos a1) r))) (wy1 (f64+ gy (f64* (gcore/ag-sin a1) r)))
@@ -231,13 +231,13 @@
     (if (fx>= k 7)
       db
       (let* ((cb (gcore/ag-cos bank)) (sb (gcore/ag-sin bank))
-             (t0 (f64* (f64 k) 0.14)) (t1 (f64* (f64 (fx+ k 1)) 0.14))
+             (t0 (f64* (gcore/ag-i64->f64 k) 0.14)) (t1 (f64* (gcore/ag-i64->f64 (fx+ k 1)) 0.14))
              (drift0 (f64* (f64* bank -18.0) (f64* t0 t0)))
              (drift1 (f64* (f64* bank -18.0) (f64* t1 t1)))
              (bc (m3-clamp01 boost))
-             (z0 (f64+ 18.0 (f64* (f64 k) (f64+ 9.5 (f64* bc 6.5)))))
-             (z1 (f64+ 18.0 (f64* (f64 (fx+ k 1)) (f64+ 9.5 (f64* bc 6.5)))))
-             (fade (m3-clamp01 (f64- 1.0 (f64* (f64 k) 0.135))))
+             (z0 (f64+ 18.0 (f64* (gcore/ag-i64->f64 k) (f64+ 9.5 (f64* bc 6.5)))))
+             (z1 (f64+ 18.0 (f64* (gcore/ag-i64->f64 (fx+ k 1)) (f64+ 9.5 (f64* bc 6.5)))))
+             (fade (m3-clamp01 (f64- 1.0 (f64* (gcore/ag-i64->f64 k) 0.135))))
              (w0 (f64* (f64+ 4.5 (f64* bc 3.0)) fade))
              (w1 (f64* w0 0.72))
              (a (ch-byte (f64* fade (f64/ (f64+ 135.0 (f64* bc 80.0)) 255.0))))
@@ -315,8 +315,8 @@
                        (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 8)
       db
-      (let* ((a0 (f64+ rot (f64* (f64 k) 0.7853981633974483)))
-             (a1 (f64+ rot (f64* (f64 (fx+ k 1)) 0.7853981633974483)))
+      (let* ((a0 (f64+ rot (f64* (gcore/ag-i64->f64 k) 0.7853981633974483)))
+             (a1 (f64+ rot (f64* (gcore/ag-i64->f64 (fx+ k 1)) 0.7853981633974483)))
              (x0 (m3-proj-x (f64+ wx (f64* rad (gcore/ag-cos a0))) (f64+ wy (f64* rad (gcore/ag-sin a0))) wz cx focal cr sr))
              (y0 (m3-proj-y (f64+ wx (f64* rad (gcore/ag-cos a0))) (f64+ wy (f64* rad (gcore/ag-sin a0))) wz cy focal cr sr))
              (x1 (m3-proj-x (f64+ wx (f64* rad (gcore/ag-cos a1))) (f64+ wy (f64* rad (gcore/ag-sin a1))) wz cx focal cr sr))
@@ -371,7 +371,7 @@
                       (cx f64) (cy f64) (focal f64) (cr f64) (sr f64)) -> gdraw/AgDrawBuf
     (if (fx>= k 6)
       db
-      (let* ((ang (f64+ (f64* (f64 k) 1.0471975511965976) (f64* age 0.12)))
+      (let* ((ang (f64+ (f64* (gcore/ag-i64->f64 k) 1.0471975511965976) (f64* age 0.12)))
              (dist (f64+ 0.35 (f64* age 0.14)))
              (px (m3-proj-x (f64+ wx (f64* dist (gcore/ag-cos ang))) (f64+ wy (f64* dist (gcore/ag-sin ang))) wz cx focal cr sr))
              (py (m3-proj-y (f64+ wx (f64* dist (gcore/ag-cos ang))) (f64+ wy (f64* dist (gcore/ag-sin ang))) wz cy focal cr sr))
