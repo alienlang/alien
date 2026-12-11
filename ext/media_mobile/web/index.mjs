@@ -200,6 +200,9 @@ export class AlienMediaWasm {
    * @param {{ expectedProfile?: 0 | 1, inCap?: number, outCap?: number }} [options]
    */
   constructor(wasmSource, options = {}) {
+    if (options === null || typeof options !== 'object') {
+      throw new AlienMediaError(AMM_ERR_INVALID_ARG, 'amm: options must be an object');
+    }
     const mod =
       wasmSource instanceof WebAssembly.Module
         ? wasmSource
@@ -251,6 +254,16 @@ export class AlienMediaWasm {
     if (!inPtr || !outPtr || !limPtr || !metaPtr || !errPtr) {
       throw new AlienMediaError(AMM_ERR_OOM, 'failed to allocate Wasm32 exchange buffers');
     }
+    const memLen = e.memory.buffer.byteLength;
+    if (
+      inPtr + inCap > memLen ||
+      outPtr + outCap > memLen ||
+      limPtr + 56 > memLen ||
+      metaPtr + 24 > memLen ||
+      errPtr + 512 > memLen
+    ) {
+      throw new AlienMediaError(AMM_ERR_TRAPPED, 'Wasm32 exchange buffers exceed linear memory');
+    }
 
     this._instance = inst;
     this._exports = e;
@@ -299,6 +312,22 @@ export class AlienMediaWasm {
     throw new AlienMediaError(AMM_ERR_TRAPPED, reason);
   }
 
+  _checkSpan(ptr, byteLen, label) {
+    const e = this._exports;
+    if (!e || ptr + byteLen > e.memory.buffer.byteLength) {
+      this._poison(`amm: Wasm32 ${label} span exceeds linear memory`);
+    }
+  }
+
+  _checkErrCode(rc, label) {
+    if (!Number.isSafeInteger(rc) || rc < -9) {
+      this._poison(`amm: ${label} returned invalid status ${rc}`);
+    }
+    if (rc < 0) {
+      throw new AlienMediaError(-rc, this._readLastError());
+    }
+  }
+
   _readLastError() {
     const e = this._exports;
     if (!e) return '';
@@ -327,6 +356,7 @@ export class AlienMediaWasm {
     if (!Number.isSafeInteger(copied) || copied < 0 || copied > cap) {
       this._poison(`amm: amm_wasm_last_error_copy returned invalid length ${copied}`);
     }
+    this._checkSpan(this._errPtr, copied, 'error');
     const view = new Uint8Array(e.memory.buffer, this._errPtr, copied);
     return textDecoder.decode(view);
   }
@@ -362,8 +392,9 @@ export class AlienMediaWasm {
     const rc = Number(
       this._callGuarded((e) => e.amm_wasm_exif_orient(this._inPtr, inLenBig)),
     );
-    if (rc < 0) {
-      throw new AlienMediaError(-rc, this._readLastError());
+    this._checkErrCode(rc, 'exifOrientation');
+    if (rc < 1 || rc > 8) {
+      this._poison(`amm: exifOrientation returned out-of-range orientation ${rc}`);
     }
     return rc;
   }
@@ -399,11 +430,13 @@ export class AlienMediaWasm {
         ),
       ),
     );
-    if (rc < 0) {
-      throw new AlienMediaError(-rc, this._readLastError());
+    this._checkErrCode(rc, 'decode');
+    if (rc !== 1) {
+      this._poison(`amm: decode returned unexpected status ${rc}`);
     }
 
     // Reacquire views over exports.memory.buffer AFTER the Wasm call (handles memory.grow).
+    this._checkSpan(this._metaPtr, 24, 'decode metadata');
     const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 24);
     const width = dv.getUint32(0, true);
     const height = dv.getUint32(4, true);
@@ -414,6 +447,7 @@ export class AlienMediaWasm {
     if (outLen > this._outCap) {
       this._poison(`amm: decode output length ${outLen} exceeds exchange cap ${this._outCap}`);
     }
+    this._checkSpan(this._outPtr, outLen, 'decode output');
     const pixels = new Uint8Array(this._exports.memory.buffer, this._outPtr, outLen).slice();
 
     return {
@@ -482,15 +516,18 @@ export class AlienMediaWasm {
         ),
       ),
     );
-    if (rc < 0) {
-      throw new AlienMediaError(-rc, this._readLastError());
+    this._checkErrCode(rc, 'encode');
+    if (rc !== 1) {
+      this._poison(`amm: encode returned unexpected status ${rc}`);
     }
 
+    this._checkSpan(this._metaPtr, 24, 'encode metadata');
     const dv = new DataView(this._exports.memory.buffer, this._metaPtr, 24);
     const outLen = dv.getUint32(20, true);
     if (outLen > this._outCap) {
       this._poison(`amm: encode output length ${outLen} exceeds exchange cap ${this._outCap}`);
     }
+    this._checkSpan(this._outPtr, outLen, 'encode output');
     return new Uint8Array(this._exports.memory.buffer, this._outPtr, outLen).slice();
   }
 
@@ -559,9 +596,11 @@ export class AlienMediaWasm {
         ),
       ),
     );
-    if (rc < 0) {
-      throw new AlienMediaError(-rc, this._readLastError());
+    this._checkErrCode(rc, 'cameraGrade');
+    if (rc !== 1) {
+      this._poison(`amm: cameraGrade returned unexpected status ${rc}`);
     }
+    this._checkSpan(this._outPtr, dstBytes, 'cameraGrade output');
     return new Uint8Array(this._exports.memory.buffer, this._outPtr, dstBytes).slice();
   }
 

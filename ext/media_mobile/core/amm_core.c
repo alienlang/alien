@@ -622,9 +622,21 @@ AmmLimits amm_limits_default(void) {
     return lim;
 }
 
+static void amm_latch_trapped(void) {
+    pthread_mutex_lock(&g_cmd_mu);
+    g_trapped = true;
+    pthread_cond_broadcast(&g_idle_cv);
+    pthread_mutex_unlock(&g_cmd_mu);
+}
+
 AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_orientation) {
     if (out_orientation == NULL) {
         amm_set_tls_err("amm: out_orientation is NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (in != NULL && in_len > 0u &&
+        amm_spans_overlap(in, in_len, out_orientation, sizeof(*out_orientation))) {
+        amm_set_tls_err("amm: overlapping exif arguments");
         return AMM_ERR_INVALID_ARG;
     }
     *out_orientation = 1u;
@@ -647,6 +659,17 @@ AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_ori
 AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, AmmImage *out) {
     if (out == NULL || out->struct_size != (uint32_t)sizeof(AmmImage) || out->data != NULL) {
         amm_set_tls_err("amm: out must be non-NULL, initialized, with out->data == NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    size_t lim_span = 0u;
+    if (limits != NULL) {
+        lim_span = (limits->struct_size == (uint32_t)sizeof(AmmLimits))
+                       ? sizeof(AmmLimits)
+                       : sizeof(uint32_t);
+    }
+    if ((in != NULL && in_len > 0u && amm_spans_overlap(in, in_len, out, sizeof(*out))) ||
+        (limits != NULL && amm_spans_overlap(limits, lim_span, out, sizeof(*out)))) {
+        amm_set_tls_err("amm: overlapping decode arguments");
         return AMM_ERR_INVALID_ARG;
     }
     amm_image_init(out);
@@ -685,8 +708,9 @@ AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, A
     uint32_t pfmt = amm_load_u32_le(req.meta_wire + 12);
     uint32_t ori_word = amm_load_u32_le(req.meta_wire + 16);
     uint32_t olen = amm_load_u32_le(req.meta_wire + 20);
-    if ((size_t)olen != req.alloc_ctx.len) {
+    if (req.alloc_ctx.buf == NULL || (size_t)olen != req.alloc_ctx.len) {
         free(req.alloc_ctx.buf);
+        amm_latch_trapped();
         amm_set_tls_err("amm: internal decode output length mismatch");
         return AMM_ERR_TRAPPED;
     }
@@ -808,8 +832,9 @@ AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32
         return rc;
     }
     size_t olen = (size_t)amm_load_u32_le(req.meta_wire + 20);
-    if (olen != req.alloc_ctx.len) {
+    if (req.alloc_ctx.buf == NULL || olen != req.alloc_ctx.len) {
         free(req.alloc_ctx.buf);
+        amm_latch_trapped();
         amm_set_tls_err("amm: internal encode output length mismatch");
         return AMM_ERR_TRAPPED;
     }

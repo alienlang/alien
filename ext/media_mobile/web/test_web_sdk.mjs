@@ -741,6 +741,40 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
   assert.equal(trapSdk5.trapped, true);
   assert.equal(trapSdk5.disposed, true);
 
+  assert.throws(
+    () => new AlienMediaWasm(decodeBytes, null),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+
+  // WebP-LL small exact maxOutputBytes (80 B accepts 1x1 44 B output; 20 B rejects with LIMIT_EXCEEDED).
+  {
+    const px1 = new Uint8Array([10, 20, 30, 255]);
+    const wllSmall = fullSdk.encode(px1, 1, 1, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75, {
+      maxOutputBytes: 80,
+    });
+    assert.ok(wllSmall.length > 0 && wllSmall.length <= 80);
+    assert.throws(
+      () => fullSdk.encode(px1, 1, 1, AMM_PIX_RGBA8, AMM_FMT_WEBP_LL, 75, { maxOutputBytes: 20 }),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_LIMIT_EXCEEDED,
+    );
+  }
+
+  // Test unexpected positive/out-of-range status codes poison & discard the Wasm instance!
+  for (const [fnName, retVal, callFn] of [
+    ['amm_wasm_exif_orient', 9n, (s) => s.exifOrientation(jpegOri6)],
+    ['amm_wasm_decode', 2n, (s) => s.decode(pngFixture)],
+    ['amm_wasm_decode', -99n, (s) => s.decode(pngFixture)],
+  ]) {
+    const trapBadRc = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+    trapBadRc._exports = { ...trapBadRc._exports, [fnName]: () => retVal };
+    assert.throws(
+      () => callFn(trapBadRc),
+      (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+    );
+    assert.equal(trapBadRc.trapped, true);
+    assert.equal(trapBadRc.disposed, true);
+  }
+
   fullSdk.dispose();
 }
 
