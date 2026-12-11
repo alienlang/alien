@@ -121,6 +121,7 @@
       (_ (sl/ADM-ABI-ERR-NO-RESP))))
 
   ;; Direct in-process point PK lookup returning raw Mv body [found, row-or-null] or typed ABI error code.
+  ;; Uses O(1) single-slice copy from PackedChunk when pk >= 0 hits a packed delta chunk.
   (def (fast-get-body r m) ((st (ss/CoreState r m)) (tid i64) (pk i64)) -> (res/Result str i64)
     (let ((eng (ss/corestate-eng st)))
       (cond
@@ -128,17 +129,196 @@
          (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
         ((en/engine-poisoned eng) (res/Err (sl/ADM-ABI-ERR-POISONED)))
         (t
-         (match (en/eng-get-row eng tid pk)
-           ((res/Err ee)
-            (match ee
-              ((en/EngNotFound) (res/Err (sl/ADM-ABI-ERR-NOT-FOUND)))
-              ((en/EngPoisoned) (res/Err (sl/ADM-ABI-ERR-POISONED)))
-              ((en/EngInvalidState) (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
-              (_ (res/Err (sl/ADM-ABI-ERR-NO-RESP)))))
-           ((res/Ok r0) (res/Ok (sc/encode-get-body r0))))))))
+         (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
+           (if (null ts)
+             (res/Err (sl/ADM-ABI-ERR-NOT-FOUND))
+             (let ((pc (if (fx>= pk 0) (get-or (en/tablesnap-packed-chunks ts) (fxshr pk 6) nil) nil)))
+               (if (not (null pc))
+                 (let* ((off (fxand pk 63))
+                        (offs (cd/packedchunk-offs pc))
+                        (o0 (i32-vec-ref offs off))
+                        (o1 (i32-vec-ref offs (fx+ off 1))))
+                   (if (fx> o1 o0)
+                     (let* (((sb0 !strbuf) (strbuf-new (fx+ 6 (fx- o1 o0))))
+                            ((sb1 !strbuf) (strbuf-push-u32! sb0 519))
+                            ((sb2 !strbuf) (strbuf-push-u16! sb1 512))
+                            ((sb3 !strbuf) (strbuf-push-slice! sb2 (cd/packedchunk-data pc) o0 o1)))
+                       (res/Ok (strbuf-to-str sb3)))
+                     (match (en/tablesnap-get-row ts pk)
+                       ((res/Err ee)
+                        (match ee
+                          ((en/EngNotFound) (res/Err (sl/ADM-ABI-ERR-NOT-FOUND)))
+                          ((en/EngPoisoned) (res/Err (sl/ADM-ABI-ERR-POISONED)))
+                          ((en/EngInvalidState) (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
+                          (_ (res/Err (sl/ADM-ABI-ERR-NO-RESP)))))
+                       ((res/Ok r0) (res/Ok (sc/encode-get-body r0))))))
+                 (match (en/tablesnap-get-row ts pk)
+                   ((res/Err ee)
+                    (match ee
+                      ((en/EngNotFound) (res/Err (sl/ADM-ABI-ERR-NOT-FOUND)))
+                      ((en/EngPoisoned) (res/Err (sl/ADM-ABI-ERR-POISONED)))
+                      ((en/EngInvalidState) (res/Err (sl/ADM-ABI-ERR-NOT-OPEN)))
+                      (_ (res/Err (sl/ADM-ABI-ERR-NO-RESP)))))
+                   ((res/Ok r0) (res/Ok (sc/encode-get-body r0))))))))))))
+
+  ;; Push one DbVal into sb using named linear bindings for fast in-place strbuf appends.
+  (def- push-mv-val-fast! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
+    (match v
+      ((dbt/DbNull) (strbuf-push-byte! sb 0))
+      ((dbt/DbBool b) (strbuf-push-byte! sb (if b 2 1)))
+      ((dbt/DbInt n)
+       (let (((s1 !strbuf) (strbuf-push-byte! sb 3))) (strbuf-push-u64! s1 n)))
+      ((dbt/DbReal f)
+       (let (((s1 !strbuf) (strbuf-push-byte! sb 4))) (strbuf-push-f64! s1 (val/canonicalize-f64 f))))
+      ((dbt/DbText s)
+       (let* (((s1 !strbuf) (strbuf-push-byte! sb 5)) ((s2 !strbuf) (strbuf-push-u32! s1 (len s))))
+         (strbuf-push-str! s2 s)))
+      ((dbt/DbBytes bs)
+       (let* (((s1 !strbuf) (strbuf-push-byte! sb 6)) ((s2 !strbuf) (strbuf-push-u32! s1 (len bs))))
+         (strbuf-push-str! s2 bs)))))
+
+  ;; Push DbVals[i..n) into sb (100% tail-recursive).
+  (def- push-mv-vals-fast! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-mv-vals-fast! (push-mv-val-fast! sb (vec-ref vs i)) vs (fx+ i 1) n)))
+
+  ;; True iff schema cols is non-null 3-col (int, int, str) so chunk scan can inline all pushes without match-on-sb.
+  (def- cols-iit-nonnull-p ((cols (list dbt/ColDef))) -> bool
+    (if (or (null cols) (null (cdr cols)) (null (cdr (cdr cols))) (not (null (cdr (cdr (cdr cols))))))
+      nil
+      (let ((c0 (car cols)) (c1 (car (cdr cols))) (c2 (car (cdr (cdr cols)))))
+        (and (not (dbt/coldef-nullable c0)) (not (dbt/coldef-nullable c1)) (not (dbt/coldef-nullable c2))
+             (or (eq (dbt/coldef-type c0) 'i64) (eq (dbt/coldef-type c0) 'int))
+             (or (eq (dbt/coldef-type c1) 'i64) (eq (dbt/coldef-type c1) 'int))
+             (or (eq (dbt/coldef-type c2) 'str) (eq (dbt/coldef-type c2) 'text))))))
+
+  ;; Single-pass 64-slot chunk range encoder specialized for non-null (int, int, str) tables using only inlined
+  ;; word stores (zero strbuf-push-byte! calls, tight self-recursive loop).
+  (def- push-chunk-range-iit ((cm (map i64 (vec (? dbt/DbRow)))) (cur i64) (rem i64) (lim i64) (cnt i64)
+                              (cid i64) (cv (? (vec (? dbt/DbRow)))) (sb !strbuf)) -> (values str i64)
+    (if (or (fx<= rem 0) (fx>= cnt lim))
+      (values (strbuf-to-str sb) cnt)
+      (let* ((ncid (fxshr cur 6))
+             (v (if (fx= ncid cid) cv (get-or cm ncid nil)))
+             (r (if (null v) nil (vec-ref v (fxand cur 63)))))
+        (if (null r)
+          (push-chunk-range-iit cm (fx+ cur 1) (fx- rem 1) lim cnt ncid v sb)
+          (let* ((vs (dbt/dbrow-vals r))
+                 (v0 (match (vec-ref vs 0) ((dbt/DbInt x) x) (_ 0)))
+                 (v1 (match (vec-ref vs 1) ((dbt/DbInt x) x) (_ 0)))
+                 (v2 (match (vec-ref vs 2) ((dbt/DbText s) s) (_ "")))
+                 ((s1 !strbuf) (strbuf-push-u32! sb 519))
+                 ((s2 !strbuf) (strbuf-push-u16! s1 768))
+                 ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
+                 ((s4 !strbuf) (strbuf-push-u32! s3 775))
+                 ((s5 !strbuf) (strbuf-push-u16! s4 768))
+                 ((s6 !strbuf) (strbuf-push-u64! s5 v0))
+                 ((s7 !strbuf) (strbuf-push-u56! s6 (fxor 3 (fxshl (fxand v1 281474976710655) 8))))
+                 ((s8 !strbuf) (strbuf-push-u56! s7 (fxor (fxor (fxand (fxshr v1 48) 65535) 327680)
+                                                          (fxshl (len v2) 24))))
+                 ((s9 !strbuf) (strbuf-push-str! s8 v2)))
+            (push-chunk-range-iit cm (fx+ cur 1) (fx- rem 1) lim (fx+ cnt 1) ncid v s9))))))
+
+  ;; Single-pass 64-slot chunk range encoder for arbitrary table schemas (100% tail-recursive).
+  (def- push-chunk-range-gen ((cm (map i64 (vec (? dbt/DbRow)))) (cur i64) (rem i64) (lim i64) (cnt i64)
+                              (cid i64) (cv (? (vec (? dbt/DbRow)))) (sb !strbuf)) -> (values str i64)
+    (if (or (fx<= rem 0) (fx>= cnt lim))
+      (values (strbuf-to-str sb) cnt)
+      (let* ((ncid (fxshr cur 6))
+             (v (if (fx= ncid cid) cv (get-or cm ncid nil)))
+             (r (if (null v) nil (vec-ref v (fxand cur 63)))))
+        (if (null r)
+          (push-chunk-range-gen cm (fx+ cur 1) (fx- rem 1) lim cnt ncid v sb)
+          (let* ((vs (dbt/dbrow-vals r))
+                 (n (vec-len vs))
+                 ((s1 !strbuf) (strbuf-push-u32! sb 519))
+                 ((s2 !strbuf) (strbuf-push-u16! s1 768))
+                 ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk r)))
+                 ((s4 !strbuf) (strbuf-push-byte! s3 7))
+                 ((s5 !strbuf) (strbuf-push-u32! s4 n))
+                 ((s6 !strbuf) (push-mv-vals-fast! s5 vs 0 n)))
+            (push-chunk-range-gen cm (fx+ cur 1) (fx- rem 1) lim (fx+ cnt 1) ncid v s6))))))
+
+  ;; Finalize chunk-encoded range body, patching the MvList count header only when cnt < eff-lim.
+  (def- finish-chunk-range ((s str) (cnt i64) (eff-lim i64)) -> str
+    (if (fx= cnt eff-lim)
+      s
+      (let* (((hb0 !strbuf) (strbuf-new 5))
+             ((hb1 !strbuf) (strbuf-push-byte! hb0 7))
+             ((hb2 !strbuf) (strbuf-push-u32! hb1 cnt)))
+        (cat (strbuf-to-str hb2) (sub s 5 (len s))))))
+
+  ;; Find smallest index j in [off..end] with cnts[j] - cnts[off] == need (used when lim truncates mid-chunk).
+  (def- find-cnt-cutoff ((cnts u8-vec) (base-cnt i64) (j i64) (end i64) (need i64)) -> i64
+    (if (or (fx>= j end) (fx>= (fx- (u8-vec-ref cnts j) base-cnt) need))
+      j
+      (find-cnt-cutoff cnts base-cnt (fx+ j 1) end need)))
+
+  ;; Bulk-slice packed 64-slot chunks across [cur..cur+rem) up to lim rows; returns (values str cnt ok?).
+  ;; Falls back (ok?=nil) if any non-empty chunk in the span was skipped from packing (> 64 KiB cap).
+  (def- push-packed-range ((pm (map i64 cd/PackedChunk)) (cm (map i64 (vec (? dbt/DbRow))))
+                           (cur i64) (rem i64) (lim i64) (cnt i64) (sb !strbuf)) -> (values str i64 bool)
+    (if (or (fx<= rem 0) (fx>= cnt lim))
+      (values (strbuf-to-str sb) cnt t)
+      (let* ((cid (fxshr cur 6))
+             (off (fxand cur 63))
+             (room (fx- 64 off))
+             (step (if (fx< rem room) rem room))
+             (end (fx+ off step))
+             (pc (get-or pm cid nil)))
+        (if (null pc)
+          (if (has cm cid)
+            (values "" 0 nil)
+            (push-packed-range pm cm (fx+ cur step) (fx- rem step) lim cnt sb))
+          (let* ((cnts (cd/packedchunk-cnts pc))
+                 (c0 (u8-vec-ref cnts off))
+                 (avail (fx- (u8-vec-ref cnts end) c0))
+                 (need (fx- lim cnt)))
+            (cond
+              ((fx<= avail 0)
+               (push-packed-range pm cm (fx+ cur step) (fx- rem step) lim cnt sb))
+              ((fx<= avail need)
+               (let* ((offs (cd/packedchunk-offs pc))
+                      (o0 (i32-vec-ref offs off))
+                      (o1 (i32-vec-ref offs end))
+                      ((sb1 !strbuf) (strbuf-push-slice! sb (cd/packedchunk-data pc) o0 o1)))
+                 (push-packed-range pm cm (fx+ cur step) (fx- rem step) lim (fx+ cnt avail) sb1)))
+              (t
+               (let* ((cut (find-cnt-cutoff cnts c0 (fx+ off 1) end need))
+                      (offs (cd/packedchunk-offs pc))
+                      (o0 (i32-vec-ref offs off))
+                      (o1 (i32-vec-ref offs cut))
+                      ((sb1 !strbuf) (strbuf-push-slice! sb (cd/packedchunk-data pc) o0 o1)))
+                 (values (strbuf-to-str sb1) lim t)))))))))
+
+  ;; Encode non-negative narrow delta-only PK range [lo..hi] directly from packed 64-slot chunks (O(1) slices)
+  ;; with seamless fallback to per-row chunk scan for unpacked >64 KiB chunks.
+  (def- encode-chunk-range-body ((ts en/TableSnap) (lo i64) (span i64) (lim i64)) -> str
+    (let* ((safe-span (if (fx< span 1) 1 span))
+           (eff-lim (cond ((fx<= lim 0) safe-span) ((fx> lim safe-span) safe-span) (t lim)))
+           (cm (en/tablesnap-delta-chunks ts))
+           (pm (en/tablesnap-packed-chunks ts))
+           (cap (fx+ 5 (fx* eff-lim 96)))
+           ((psb0 !strbuf) (strbuf-new cap))
+           ((psb1 !strbuf) (strbuf-push-byte! psb0 7))
+           ((psb2 !strbuf) (strbuf-push-u32! psb1 eff-lim)))
+      (bind (ps pcnt pok) (push-packed-range pm cm lo safe-span eff-lim 0 psb2)
+        (cond
+          (pok (finish-chunk-range ps pcnt eff-lim))
+          ((cols-iit-nonnull-p (dbt/tableschema-cols (val/mobiletable-schema (en/tablesnap-table ts))))
+           (let* (((sb0 !strbuf) (strbuf-new cap))
+                  ((sb1 !strbuf) (strbuf-push-byte! sb0 7))
+                  ((sb2 !strbuf) (strbuf-push-u32! sb1 eff-lim)))
+             (bind (s cnt) (push-chunk-range-iit cm lo safe-span eff-lim 0 -1 nil sb2)
+               (finish-chunk-range s cnt eff-lim))))
+          (t
+           (let* (((sb0 !strbuf) (strbuf-new cap))
+                  ((sb1 !strbuf) (strbuf-push-byte! sb0 7))
+                  ((sb2 !strbuf) (strbuf-push-u32! sb1 eff-lim)))
+             (bind (s cnt) (push-chunk-range-gen cm lo safe-span eff-lim 0 -1 nil sb2)
+               (finish-chunk-range s cnt eff-lim))))))))
 
   ;; Direct in-process PK range scan returning raw Mv rows list [rows...] or typed ABI error code.
-  ;; Uses narrow delta scan for span <= 256, O(N log N) budgeted overlay merge for lim > 0, and bounded qry-exec.
+  ;; Uses 64-slot chunked scan for non-negative delta spans <= 256, narrow delta scan otherwise, and budgeted overlay.
   (def (fast-range-body r m) ((st (ss/CoreState r m)) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
     (let ((eng (ss/corestate-eng st)))
       (cond
@@ -155,6 +335,8 @@
                    (span (qr/narrow-span-or-neg lo hi 256))
                    (cap-lim (fx+ (pr/ADMP-MAX-LIST-ITEMS) 1)))
                (cond
+                 ((and (null sv) (fx>= span 1) (fx>= lo 0))
+                  (res/Ok (encode-chunk-range-body ts lo span lim)))
                  ((and (null sv) (fx>= span 1))
                   (res/Ok (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) lo hi span lim)))
                  ((fx> lim 0)
