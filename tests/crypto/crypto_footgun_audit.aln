@@ -89,7 +89,21 @@
       ;; Public JWT header base64url prefix ("{\"alg\":\"...\"}") check before signature verification.
       (and (equal p "lib/webauth.aln") (equal fnm "jwt-header-slice-p") (equal x '(string-eq-at token 0 expected)))
       ;; cron's mac is macro-expanded schedule text, not a message authentication code.
-      (and (equal p "lib/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))))
+      (and (equal p "lib/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))
+      ;; Ethernet 6-byte IPv6 multicast MAC prefix (33:33::), not a message authentication code.
+      (and (equal p "lib/os_net_l2l3.aln") (equal fnm "mac-ipv6-mcast-p")
+           (member x '((fx= (byte mac 0) 51) (fx= (byte mac 1) 51))))
+      ;; Public integer frame/state/replay/recovery counters and signature byte-length checks (i64).
+      (and (equal p "lib/game/agmp_remote.aln") (equal fnm "agmp1-verify-frame")
+           (equal x '(fx= session-id (agmp1state-session-id st))))
+      (and (equal p "lib/game/remote_agmp_guard.aln") (equal fnm "g14-remote-sig-len")
+           (equal x '(fx= sig-bytes 64)))
+      (and (equal p "lib/os_hal_core.aln") (equal fnm "hal-handoff-enabling-to-draining")
+           (member x '((fx= expected-state (GS-FENCED)) (fx= expected-state (GS-RUNNING)) (fx= s expected-state))))
+      (and (equal p "lib/os_hal_flash_ej.aln") (equal fnm "pinned-p")
+           (equal x '(fx= token (ejreplay-token r))))
+      (and (equal p "lib/os_ui_hw_sm.aln") (equal fnm "os-ui-sm-p3-recovery-allowed")
+           (equal x '(fx= recovery-token expected-token)))))
 
 ;; Clock reads are suspicious inside generators or bindings that name secret material, not deadlines.
 (def- entropy-name-p ((n str)) -> bool
@@ -135,9 +149,11 @@
      (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
     ((equal p "lib/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
+    ((equal p "lib/os_net_ws.aln") (and (equal fnm "os-net-ws-compute-accept") (equal n "sha1")))
     ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
     ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
-    ((equal p "lib/webauth.aln") (and (equal fnm "otp-mac") (equal n "bytes-hmac-sha1")))
+    ((equal p "lib/webauth.aln")
+     (and (member fnm '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) (equal n "bytes-hmac-sha1")))
     ;; Compatibility primitives only; call sites elsewhere are checked independently.
     ((equal p "lib/crypto_hash.aln")
      (or (and (equal fnm "sha1-hex") (equal n "sha1"))
@@ -150,6 +166,12 @@
     ;; Explicit X.509 legacy support, disabled by default; SHA-1 also parses historical OIDs and computes SKI.
     ((member p '("lib/x509.aln" "lib/x509_crypto.aln" "lib/x509_verify.aln"))
      (member n '("sha1" "rsa-sha1" "allow-sha1" "verifyopts-allow-sha1-leaf")))
+    ;; Explicit CRL legacy OID/struct/policy plumbing only (disabled by default; never exempts direct hash calls).
+    ((equal p "lib/x509_crl.aln")
+     (or (and (equal fnm "") (member n '("allow-sha1" "crlverifyopts-allow-sha1")))
+         (and (equal fnm "hash-oid->sym") (equal n "sha1"))
+         (and (equal fnm "parse-sig-alg") (member n '("sha1" "rsa-sha1")))
+         (and (equal fnm "x509-crl-verify") (equal n "crlverifyopts-allow-sha1"))))
     ;; Existing PostgreSQL compatibility debt. Do not allow other weak algorithms here.
     ((equal p "lib/acr_pg.aln")
      (or (and (equal fnm "pg-startup-loop") (equal n "pg-md5-password"))
@@ -224,9 +246,16 @@
              ((and security (or (s/starts-with n "xorshift") (equal n "lcg") (s/starts-with n "lcg-"))
                    (not (and (equal p "lib/db/embed_wasm.aln") (equal n "lcg-next")))) "weak-prng")
              ;; Algorithm data can be quoted; qualified references can also be used via funcall.
-             ((and (or (and security (or (weak-p n) (equal n "rc2")))
+             ((and (or (and security (or (weak-p n)
+                                         (and (equal n "rc2")
+                                              (not (and (not (s/contains (str x) "/"))
+                                                        (or (and (equal p "lib/os_net_core_state_v3.aln")
+                                                                 (equal fnm "v3-close-live-listener"))
+                                                            (and (equal p "lib/os_wm.aln")
+                                                                 (equal fnm "os-wm-dispatch-event"))))))))
                        (and (s/contains (str x) "/") (weak-p n)))
-                   (not (legacy-p p fnm n))) "legacy-alg")
+                   (not (and (not (and (equal p "lib/x509_crl.aln") (s/contains (str x) "/")))
+                             (legacy-p p fnm n)))) "legacy-alg")
              (t nil))))
     (t nil)))
 
@@ -247,6 +276,7 @@
             (not (and (equal p "lib/x509_verify.aln")
                       (or (equal (arg x 7) '(verifyopts-allow-sha1-leaf o))
                           (and (equal fnm "verifyopts-with-allow-sha1-leaf") (equal (arg x 7) 'allow)))))) "sha1-default")
+      ((and (equal op "make-crlverifyopts") (not (null (arg x 4)))) "sha1-default")
       ((and (equal op "make-tlsclientcfg") (not (null (arg x 11)))
             (not (and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal (arg x 11) 'insecure)))) "tls-default")
       ((and (equal p "lib/acr_tls.aln") (equal fnm "acr-tls-connect-opts") (equal op "insecure")
@@ -257,7 +287,12 @@
             (not (public-comparison-p p fnm x))) "non-ct-compare")
       ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
             ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
-            (not (and (equal p "lib/ml/trainer.aln") (equal x '(sha1 (at w-res 2)))))) "legacy-alg")
+            (not (and (equal p "lib/ml/trainer.aln") (equal x '(sha1 (at w-res 2)))))
+            ;; Non-crypto local let*-binding variables named `rc2` (row count / retired contacts, 1-expr binding only).
+            (not (and (equal op "rc2") (not (s/contains (str (car x)) "/"))
+                      (pairp (cdr x)) (null (cdr (cdr x)))
+                      (or (and (equal p "lib/os_net_core_state_v3.aln") (equal fnm "v3-close-live-listener"))
+                          (and (equal p "lib/os_wm.aln") (equal fnm "os-wm-dispatch-event")))))) "legacy-alg")
       ((and security (entropy-name-p op) (pairp (cdr x))
             (clock-p (cdr x) (aliases-clocks aliases)) (not (clock-exception-p p x))) "clock-rng")
       (t nil))))

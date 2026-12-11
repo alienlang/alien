@@ -2067,7 +2067,10 @@ pub fn xcb_pure_tail_p(c: XaiCfgMap, i: i64, n: i64) -> bool {
         xcb_pure_tail_p(c, al_wrap((i + 1)), al_wrap((n + 1)))
     } else if ((op == 2) && ((nth(2, ins) == 5) || (nth(2, ins) == 4))) {
         xcb_pure_tail_p(c, al_wrap((i + 1)), al_wrap((n + 1)))
-    } else if (((op == 7) || (op == 8)) && numberp(nth(1, ins)) && c.get("lmap").contains_key(nth(1, ins))) {
+    } else if (((op == 7) || (op == 8)) &&
+        (numberp(nth(1, ins)) ||
+            (stringp(nth(1, ins)) && al_truthy(&(xav_str_starts_with_p(nth(1, ins), "."))))) &&
+        c.get("lmap").contains_key(nth(1, ins))) {
         xcb_pure_tail_p(c, c.get("lmap").get(nth(1, ins)), al_wrap((n + 1)))
     } else {
         None
@@ -2080,7 +2083,15 @@ pub fn xcb_step_jcc(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let fl = xcb_flags(st);
     let dec = xcb_decide(nth(1, ins), al_at(fl, 1));
     let tgt = nth(2, ins);
-    let local = (numberp(tgt) && c.get("lmap").contains_key(tgt));
+    let local = if al_truthy(&(if numberp(tgt) {
+            true
+        } else {
+            (if stringp(tgt) { xav_str_starts_with_p(tgt, ".") } else { None })
+        })) {
+        c.get("lmap").contains_key(tgt)
+    } else {
+        None
+    };
     let sel = if al_truthy(&(local)) {
         if al_truthy(&(xct_declass_p(c, c.get("fnname")))) {
             if al_truthy(&(xcb_pure_tail_p(c, c.get("lmap").get(tgt), 0))) {
@@ -2202,7 +2213,10 @@ pub fn xcb_step_jmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         } else {
             (xct_viol(c, concat(xcb_where(c, idx), ": ret with unbalanced or untracked stack (fail closed)")), st, 3, None)
         }
-    } else if (((op == 7) || (op == 8)) && numberp(nth(1, ins)) && c.get("lmap").contains_key(nth(1, ins))) {
+    } else if (((op == 7) || (op == 8)) &&
+        (numberp(nth(1, ins)) ||
+            (stringp(nth(1, ins)) && al_truthy(&(xav_str_starts_with_p(nth(1, ins), "."))))) &&
+        c.get("lmap").contains_key(nth(1, ins))) {
         (c, st, 2, c.get("lmap").get(nth(1, ins)))
     } else if ((op == 7) && stringp(nth(1, ins))) {
         (xcb_tail(c, st, nth(1, ins), idx), st, 3, None)
