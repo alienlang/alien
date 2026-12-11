@@ -396,8 +396,38 @@
         (cv s-uniq "uniqueItems len=9 [...NaN,NaN]" a9 t)
         (cv s-mult "multipleOf 10^4200 on float 1.5" (jp/JFloat 1.5) nil)))))
 
+;; Builds an object nested d levels deep with key "a" around leaf.
+(def- nest-jobj ((d i64) (leaf jp/JVal)) -> jp/JVal
+  (if (fx<= d 0) leaf (nest-jobj (fx- d 1) (jp/JObj (put (map) "a" leaf)))))
+
+;; Iterative O(1)-stack json-diff-ops, json-merge-diff and json-merge-patch parity at deep nesting (512 / 1020 levels).
+(def case-r391 () -> str
+  (let* ((a512 (nest-jobj 512 (jp/JInt 1)))
+         (b512 (nest-jobj 512 (jp/JInt 2)))
+         (a1020 (nest-jobj 1020 (jp/JInt 1)))
+         (b1020 (nest-jobj 1020 (jp/JInt 2)))
+         (a1025 (nest-jobj 1025 (jp/JInt 1)))
+         (b1025 (nest-jobj 1025 (jp/JInt 2)))
+         (po (res/ok-val (jpt/patch-opts 500000 1024 10000000)))
+         (d512 (jpt/json-diff-ops a512 b512))
+         (md1020 (jpt/json-merge-diff a1020 b1020))
+         (md1025 (jpt/json-merge-diff a1025 b1025))
+         (mp1025 (jpt/json-merge-patch a1025 b1025)))
+    (verdict "R391"
+      (->> nil
+        (ck (match d512
+              ((res/Ok ops) (match (jpt/json-patch-apply-ops a512 ops po) ((res/Ok v) (jpt/json-identical? v b512)) ((res/Err _) nil)))
+              ((res/Err _) nil))
+            "json-diff-ops round-trips 512-deep nested objects")
+        (ck (match md1020
+              ((res/Ok p) (match (jpt/json-merge-patch a1020 p) ((res/Ok v) (jpt/json-identical? v b1020)) ((res/Err _) nil)))
+              ((res/Err _) nil))
+            "json-merge-diff + json-merge-patch round-trips 1020-deep nested objects")
+        (ck (err? md1025) "json-merge-diff rejects 1025-deep nested objects")
+        (ck (err? mp1025) "json-merge-patch rejects 1025-deep nested objects")))))
+
 ;; Runs every group.
 (def main () -> str
   (progn
-    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361)
+    (case-c1) (case-h1) (case-h2) (case-h3) (case-h4) (case-l1) (case-m1) (case-m2) (case-m3) (case-m4) (case-l2) (case-r306) (case-r361) (case-r391)
     "ALL_TESTS_PASSED"))
