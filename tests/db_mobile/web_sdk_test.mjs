@@ -3155,23 +3155,181 @@ await test('R2 Phase 2 Part 2 Web SDK: status map, act-30 immutable snapshot, se
     assert.equal((await db2.stats()).manifestGen, genBefore, `failed ${mode} readback must not bump manifestGen`);
   }
 
-  // Healthy ADMS v2 checkpoint + reopen with { openVerify: 'lazy-block' } succeeds and reads exact rows!
+  // Healthy ADMS v2 checkpoint + Sol #2: writable lazy reopen -> 3 heap checkpoints -> GET, RANGE, WRITE, 4th ckpt!
   await db2.maintainCheckpoint();
   assert.equal((await db2.stats()).manifestGen, genBefore + 1n);
   await db2.close();
 
-  const dbLazy = await AlienDBMobile.open({
+  const dbLazyW = await AlienDBMobile.open({
     name: 'R2P2WebV2Db',
     profile: 'core',
-    requireWritable: false,
+    requireWritable: true,
     openVerify: 'lazy-block',
+    segFormat: 2,
     host,
   });
-  const got1 = await dbLazy.get(1n, 1n);
-  const got150 = await dbLazy.get(1n, 150n);
+  for (let ci = 0; ci < 3; ci++) {
+    await dbLazyW.maintainCheckpoint();
+  }
+  const got1 = await dbLazyW.get(1n, 1n);
+  const got150 = await dbLazyW.get(1n, 150n);
   assert.equal(got1?.pk, 1n);
   assert.equal(got150?.pk, 150n);
-  await dbLazy.close();
+  await dbLazyW.write([{ kind: 'insert', tableId: 1n, row: { pk: 901n, values: [901n, 'post-3-ckpt', 9n] } }]);
+  await dbLazyW.maintainCheckpoint();
+  await dbLazyW.close();
+
+  // Sol #7 / Opus M6: CRC-consistent malformed ADRS directory MUST be rejected by Web OPFS readback!
+  const dbBadDir = await AlienDBMobile.open({
+    name: 'R2P2WebV2Db',
+    profile: 'core',
+    requireWritable: true,
+    segFormat: 2,
+    host,
+  });
+  const genBadDir = (await dbBadDir.stats()).manifestGen;
+  host._ckptPostFlushHook = async (session, segName) => {
+    const ent = await session._acquireHandle(segName, false);
+    const sz = ent.handle.getSize();
+    const buf = new Uint8Array(sz);
+    ent.handle.read(buf, { at: 0 });
+    const dv = new DataView(buf.buffer);
+    const ver = dv.getUint32(4, true);
+    const payLen = Number(dv.getBigUint64(64, true));
+    if (ver === 2 && payLen >= 48) {
+      const dirOff = dv.getUint32(80 + 12, true);
+      dv.setUint32(80 + dirOff + 8, 999999, true); // corrupt nrows while recomputing valid CRCs!
+      const b0Len = Math.min(65536, payLen);
+      const nb = (payLen + 65535) >>> 16;
+      const ftOff = 80 + payLen;
+      const ftLen = 20 + nb * 4;
+      dv.setUint32(ftOff + 16, crc32c(buf, 80, b0Len), true);
+      const metaBuf = new Uint8Array(80 + ftLen - 4);
+      metaBuf.set(buf.subarray(0, 80), 0);
+      metaBuf.set(buf.subarray(ftOff, ftOff + ftLen - 4), 80);
+      dv.setUint32(ftOff + ftLen - 4, crc32c(metaBuf, 0, metaBuf.byteLength), true);
+      ent.handle.write(buf, { at: 0 });
+      ent.handle.flush();
+    }
+  };
+  await assert.rejects(
+    dbBadDir.maintainCheckpoint(),
+    (err) => err instanceof AlienDBError && err.code === 'database-corrupt',
+    'CRC-consistent malformed ADRS directory must be rejected by OPFS readback',
+  );
+  host._ckptPostFlushHook = null;
+  assert.equal((await dbBadDir.stats()).manifestGen, genBadDir, 'bad ADRS dir must not bump manifestGen');
+  await dbBadDir.close();
+
+  // Sol #11: Web open-end persistence failure read-only retry MUST preserve openVerify: 'lazy-block'
+  // (corrupt untouched block 1 + fail open-end writeManifestSlot -> falls back to RO open & reads block 0 cleanly!).
+  {
+    const edDir = host.adapter._findEditionDir?.('R2P2WebV2Db');
+    if (edDir) {
+      let latestSeg = null;
+      for (const [fn] of edDir.files) {
+        if (fn.startsWith('seg-') && fn.endsWith('-0.adms') && (!latestSeg || fn > latestSeg)) {
+          latestSeg = fn;
+        }
+      }
+      if (latestSeg) {
+        const f = edDir.files.get(latestSeg);
+        if (f && f.data && f.data.byteLength > 80 + 70000) {
+          f.data[80 + 70000] ^= 1;
+          const origWriteMan = host.adapter.writeManifestSlot?.bind(host.adapter);
+          let tripped = false;
+          // Inject failure on open-end writeManifestSlot via session prototype if present.
+          const origOpen = host.adapter.openEdition?.bind(host.adapter);
+          if (origOpen) {
+            host.adapter.openEdition = async (...args) => {
+              const ctx = await origOpen(...args);
+              const origCreateSess = ctx.createSession.bind(ctx);
+              ctx.createSession = (...sargs) => {
+                const sess = origCreateSess(...sargs);
+                const origWm = sess.writeManifestSlot.bind(sess);
+                sess.writeManifestSlot = async (...wargs) => {
+                  if (!tripped) {
+                    tripped = true;
+                    throw new AlienDBError('io', 'injected open-end manifest write failure');
+                  }
+                  return await origWm(...wargs);
+                };
+                return sess;
+              };
+              return ctx;
+            };
+            try {
+              const dbFallback = await AlienDBMobile.open({
+                name: 'R2P2WebV2Db',
+                profile: 'core',
+                requireWritable: false,
+                openVerify: 'lazy-block',
+                host,
+              });
+              assert.equal(dbFallback.readOnly, true, 'Sol #11 open-end failure falls back to readOnly');
+              const r1 = await dbFallback.get(1n, 1n);
+              assert.equal(r1?.pk, 1n, 'Sol #11 RO retry preserved lazy-block and reads untouched block 0');
+              await dbFallback.close();
+            } finally {
+              host.adapter.openEdition = origOpen;
+            }
+          }
+          if (origWriteMan) host.adapter.writeManifestSlot = origWriteMan;
+        }
+      }
+    }
+  }
+
+  // Sol #5: ADRG register segment post-flush tamper MUST fail checkpoint & leave manifest unchanged on Web!
+  const SYNC_SCHEMA = [
+    {
+      id: 1n,
+      name: 'sync_notes',
+      version: 1n,
+      pkColumn: 'id',
+      syncGranularity: 'cell',
+      columns: [
+        { id: 1n, name: 'id', type: 'i64', nullable: false },
+        { id: 2n, name: 'body', type: 'str', nullable: false, maxBytes: 256n },
+      ],
+    },
+  ];
+  await AlienDBMobile.create({
+    name: 'R2P2WebAdrgDb',
+    durabilityMode: 'full',
+    tables: SYNC_SCHEMA,
+    profile: 'core',
+    host,
+  });
+  const dbRg = await AlienDBMobile.open({
+    name: 'R2P2WebAdrgDb',
+    profile: 'core',
+    requireWritable: true,
+    host,
+  });
+  await dbRg.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'sync-v1'] } }]);
+  const rgGen0 = (await dbRg.stats()).manifestGen;
+  host._ckptPostFlushHook = async (session, segName) => {
+    if (!segName.endsWith('-2.adms')) return;
+    const ent = await session._acquireHandle(segName, false);
+    const b = new Uint8Array(1);
+    ent.handle.read(b, { at: 85 });
+    b[0] ^= 1;
+    ent.handle.write(b, { at: 85 });
+    ent.handle.flush();
+  };
+  await assert.rejects(
+    dbRg.maintainCheckpoint(),
+    (err) => err instanceof AlienDBError && err.code === 'database-corrupt',
+    'tampered ADRG segment must fail Web checkpoint before manifest write',
+  );
+  host._ckptPostFlushHook = null;
+  assert.equal((await dbRg.stats()).manifestGen, rgGen0, 'tampered ADRG must not bump manifestGen');
+  await dbRg.maintainCheckpoint();
+  assert.equal((await dbRg.stats()).manifestGen, rgGen0 + 1n);
+  await dbRg.close();
+  await AlienDBMobile.destroy('R2P2WebAdrgDb', { host });
+
   await AlienDBMobile.destroy('R2P2WebV2Db', { host });
 
   // 5. Sealed Web open with segFormat: 2 fails with 'bad-arg' BEFORE forwarding options;
