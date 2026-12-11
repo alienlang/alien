@@ -437,6 +437,29 @@
          (rc1 (mm/pager-mmap-close u8)))
     (chk "pager_mmap run/scan-mask edges" (and (fx= rc0 0) (fx= rc1 0) ok-sparse ok-min ok-wide ok-neg ok-miss))))
 
+;; Regression checks for pager_inline NaN/Inf/dirty-bitmap rejection and pager_schema large-i64 secondary index prefix.
+(def- inline-and-prefix-hardening-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((_mk (xa-try (lambda () (sys-mkdir dir))))
+         (nan-b (strbuf-to-str (strbuf-push-u32! (strbuf-push-f64! (strbuf-push-byte! (strbuf-new 13) 1) (f64/ 0.0 0.0)) 0)))
+         (pinf-b (strbuf-to-str (strbuf-push-u32! (strbuf-push-f64! (strbuf-push-byte! (strbuf-new 13) 1) (f64/ 1.0 0.0)) 0)))
+         (ninf-b (strbuf-to-str (strbuf-push-u32! (strbuf-push-f64! (strbuf-push-byte! (strbuf-new 13) 1) (f64/ -1.0 0.0)) 0)))
+         (dirty-bm (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 6) 252) 0) 0)))
+         (ok-codec (and (null (il/inl-decode-bytes nan-b 2 2 1))
+                        (null (il/inl-decode-bytes pinf-b 2 2 1))
+                        (null (il/inl-decode-bytes ninf-b 2 2 1))
+                        (null (il/inl-decode-bytes dirty-bm 1 1 1))))
+         (cols (list (ps/make-pcol "v" 'i64)))
+         (big 1152921504606846970)
+         ((s0 !i64-vec) (ps/pschema-idx-create (ps/pschema-open dir cols 16 0) 0))
+         ((s1 !i64-vec) (ps/pschema-put (ps/pschema-put s0 (dbt/make-dbrow 1 (vec (dbt/DbInt big)))) (dbt/make-dbrow 2 (vec (dbt/DbInt 100)))))
+         ((s2 !i64-vec) (ps/pschema-idx-range s1 0 (dbt/DbInt 1000) (dbt/DbInt 1152921504606846975) 10 -1))
+         (rcnt (i64-vec-ref s2 (ps/pschema-ix-count)))
+         ((s3 !i64-vec) (ps/pschema-idx-lookup s2 0 (dbt/DbInt big) 10 -1))
+         (lcnt (i64-vec-ref s3 (ps/pschema-ix-count)))
+         (rc (ps/pschema-close s3)))
+    (chk "inline non-finite/dirty-bitmap + schema large-i64 prefix"
+         (and ok-codec (fx= rcnt 1) (fx= lcnt 1) (fx= rc 0)))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Driver
 ;; ---------------------------------------------------------------------------
@@ -456,8 +479,9 @@
                       (g2 (gap-case (cat root "/g2") 2))
                       (g3 (gap-case (cat root "/g3") 3))
                       (g4 (gap-case (cat root "/g4") 4))
-                      (me (mmap-edge-case (cat root "/me"))))
-                 (and c0 i0 i1 cr jc g0 g1 g2 g3 g4 me))))
+                      (me (mmap-edge-case (cat root "/me")))
+                      (hp (inline-and-prefix-hardening-case (cat root "/hp"))))
+                 (and c0 i0 i1 cr jc g0 g1 g2 g3 g4 me hp))))
          (_rm (if (fx> (len root) 0) (sys-exec (list "rm" "-rf" "--" root) "") (list 0 "" ""))))
     (if ok
       (let ((_ (print "[PASS] w12_pager_inline_test: inline leaves, heap overflow, crash, jsonb opt-in, gap leaves"))) 0)
