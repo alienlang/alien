@@ -3074,7 +3074,8 @@ template <typename V = AlVal>
         const auto dq = al_if((al_mod(dlo, int64_t{8}) == int64_t{0}), [&]() { return al_div(dlo, int64_t{8}); }, [&]() { return int64_t{999}; });
         const auto dq_ok = ((dq >= int64_t{-64}) &&
           (dq <= int64_t{63}) &&
-          ((!(al_nth(int64_t{3}, m1) == int64_t{28})) || (dlo >= int64_t{232})));
+          ((!(al_nth(int64_t{3}, m1) == int64_t{28})) || (dlo >= int64_t{232})) &&
+          (!((al_nth(int64_t{3}, m1) == int64_t{29}) && (dlo >= int64_t{-16}) && (dlo <= int64_t{8}))));
         if (!al_truthy(dq_ok)) {
           return nullptr;
         } else if (al_truthy(sfwd) || al_truthy(srev)) {
@@ -5173,7 +5174,10 @@ template <typename V = AlVal>
       al_equal(al_nth(int64_t{1}, ins), r) &&
       al_equal(al_nth(int64_t{4}, ins), int64_t{0}) &&
       (al_nth(int64_t{2}, ins) < int64_t{31}) &&
-      al_truthy(xa_be_a64_post_mids_no_write_p(mids_fwd, xa_be_a64_peep_gbit(al_nth(int64_t{2}, ins))))) {
+      (al_is_null(mids_fwd) ||
+        ((al_nth(int64_t{2}, ins) >= int64_t{0}) &&
+          (al_nth(int64_t{2}, ins) <= int64_t{28}) &&
+          al_truthy(xa_be_a64_post_mids_no_write_p(mids_fwd, xa_be_a64_peep_gbit(al_nth(int64_t{2}, ins))))))) {
       const auto bit = (al_fx_sub(int64_t{64}, al_nth(int64_t{3}, ins)) & int64_t{63});
       return al_cons(al_list(
         (al_eq(bop, al_sym("cbz")) ? al_sym("tbz") : al_sym("tbnz")),
@@ -5252,6 +5256,8 @@ template <typename V = AlVal>
   const auto d = [&]() -> AlVal {
     if (al_eq(op, al_sym("movk"))) {
       return xa_be_a64_peep_gbit(al_nth(int64_t{1}, ins));
+    } else if (al_eq(op, al_sym("bl")) || al_eq(op, al_sym("blr"))) {
+      return (al_shr(ud, int64_t{29}) | int64_t{262144});
     } else if (ud == int64_t{536870911}) {
       return int64_t{536870911};
     } else {
@@ -5264,6 +5270,7 @@ template <typename V = AlVal>
   } else if (al_eq(op, al_sym("movz")) &&
     (al_nth(int64_t{1}, ins) < int64_t{29}) &&
     (al_nth(int64_t{3}, ins) == int64_t{0}) &&
+    (al_nth(int64_t{2}, ins) >= int64_t{0}) &&
     (al_nth(int64_t{2}, ins) <= int64_t{1})) {
     return (b1a | xa_be_a64_peep_gbit(al_nth(int64_t{1}, ins)));
   } else if (al_eq(op, al_sym("and-bm")) &&
