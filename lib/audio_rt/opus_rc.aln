@@ -103,9 +103,15 @@
     (rem i64)
     (error bool))
 
+  ;; Return `d` with its `error` flag set.
+  (def- dec-set-err ((d EcDec)) -> EcDec
+    (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d) (ecdec-end-window d)
+                (ecdec-nend-bits d) (ecdec-nbits-total d) (ecdec-offs d) (ecdec-rng d) (ecdec-val d)
+                (ecdec-ext d) (ecdec-rem d) t))
+
   ;; Renormalize `EcDec` until `rng > EC_CODE_BOT`, feeding zero bytes past `storage`.
   (def- dec-normalize ((d EcDec)) -> EcDec
-    (if (fx> (ecdec-rng d) (EC-CODE-BOT))
+    (if (or (fx> (ecdec-rng d) (EC-CODE-BOT)) (fx<= (ecdec-rng d) 0))
       d
       (let* ((offs (ecdec-offs d))
              (stor (ecdec-storage d))
@@ -121,14 +127,17 @@
                       (ecdec-nend-bits d) (fx+ (ecdec-nbits-total d) 8) new-offs new-rng new-val
                       (ecdec-ext d) next-b (ecdec-error d))))))
 
-  ;; Initialize an `EcDec` over slice `[base, base + storage)` of `buf`.
+  ;; Initialize an `EcDec` over slice `[base, base + storage)` of `buf` (clamped safely to `buf` bounds).
   (def ec-dec-init-slice ((buf str) (base i64) (storage i64)) -> EcDec
-    (let* ((s (if (fx< storage 0) 0 storage))
+    (let* ((blen (len buf))
+           (b-clamped (cond ((fx< base 0) 0) ((fx> base blen) blen) (t base)))
+           (max-s (fx- blen b-clamped))
+           (s (cond ((fx< storage 0) 0) ((fx> storage max-s) max-s) (t storage)))
            (has0 (fx> s 0))
-           (b0 (if has0 (byte buf base) 0))
+           (b0 (if has0 (byte buf b-clamped) 0))
            (offs0 (if has0 1 0))
            (val0 (fx- 127 (fxshr b0 1))))
-      (dec-normalize (make-ecdec buf base s 0 0 0 9 offs0 128 val0 0 b0 nil))))
+      (dec-normalize (make-ecdec buf b-clamped s 0 0 0 9 offs0 128 val0 0 b0 nil))))
 
   ;; Initialize an `EcDec` over the full string `buf`.
   (def ec-dec-init ((buf str)) -> EcDec
@@ -158,26 +167,34 @@
 
   ;; Decode cumulative frequency value in `[0, ft)` (`ec_decode`), returning `(values sym new-dec)`.
   (def ec-decode ((d EcDec) (ft i64)) -> (values i64 EcDec)
-    (let* ((ext (fx/ (ecdec-rng d) ft))
-           (s (fx/ (ecdec-val d) ext))
-           (sp1 (fx+ s 1))
-           (m (if (fx< sp1 ft) sp1 ft))
-           (d1 (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
-                           (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
-                           (ecdec-offs d) (ecdec-rng d) (ecdec-val d) ext (ecdec-rem d) (ecdec-error d))))
-      (values (fx- ft m) d1)))
+    (if (or (fx<= ft 0) (fx<= (ecdec-rng d) 0))
+      (values 0 (dec-set-err d))
+      (let ((ext (fx/ (ecdec-rng d) ft)))
+        (if (fx<= ext 0)
+          (values 0 (dec-set-err d))
+          (let* ((s (fx/ (ecdec-val d) ext))
+                 (sp1 (fx+ s 1))
+                 (m (if (fx< sp1 ft) sp1 ft))
+                 (d1 (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
+                                 (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
+                                 (ecdec-offs d) (ecdec-rng d) (ecdec-val d) ext (ecdec-rem d) (ecdec-error d))))
+            (values (fx- ft m) d1))))))
 
   ;; Decode cumulative frequency value in `[0, 2^bits)` (`ec_decode_bin`), returning `(values sym new-dec)`.
   (def ec-decode-bin ((d EcDec) (bits i64)) -> (values i64 EcDec)
-    (let* ((ft (fxshl 1 bits))
-           (ext (fxshr (ecdec-rng d) bits))
-           (s (fx/ (ecdec-val d) ext))
-           (sp1 (fx+ s 1))
-           (m (if (fx< sp1 ft) sp1 ft))
-           (d1 (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
-                           (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
-                           (ecdec-offs d) (ecdec-rng d) (ecdec-val d) ext (ecdec-rem d) (ecdec-error d))))
-      (values (fx- ft m) d1)))
+    (if (or (fx< bits 0) (fx> bits 23) (fx<= (ecdec-rng d) 0))
+      (values 0 (dec-set-err d))
+      (let* ((ft (fxshl 1 bits))
+             (ext (fxshr (ecdec-rng d) bits)))
+        (if (fx<= ext 0)
+          (values 0 (dec-set-err d))
+          (let* ((s (fx/ (ecdec-val d) ext))
+                 (sp1 (fx+ s 1))
+                 (m (if (fx< sp1 ft) sp1 ft))
+                 (d1 (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
+                                 (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
+                                 (ecdec-offs d) (ecdec-rng d) (ecdec-val d) ext (ecdec-rem d) (ecdec-error d))))
+            (values (fx- ft m) d1))))))
 
   ;; Update decoder interval after `ec-decode`/`ec-decode-bin` (`ec_dec_update`).
   (def ec-dec-update ((d EcDec) (fl i64) (fh i64) (ft i64)) -> EcDec
@@ -192,17 +209,19 @@
 
   ;; Decode a single bit with `P(1) = 1 / 2^logp` (`ec_dec_bit_logp`).
   (def ec-dec-bit-logp ((d EcDec) (logp i64)) -> (values i64 EcDec)
-    (let* ((r (ecdec-rng d))
-           (dv (ecdec-val d))
-           (s (fxshr r logp))
-           (ret (if (fx< dv s) 1 0))
-           (nval (if (fx= ret 0) (fx- dv s) dv))
-           (nrng (if (fx= ret 1) s (fx- r s))))
-      (values ret
-              (dec-normalize
-                (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
-                            (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
-                            (ecdec-offs d) nrng nval (ecdec-ext d) (ecdec-rem d) (ecdec-error d))))))
+    (if (or (fx< logp 0) (fx> logp 30) (fx<= (ecdec-rng d) 0))
+      (values 0 (dec-set-err d))
+      (let* ((r (ecdec-rng d))
+             (dv (ecdec-val d))
+             (s (fxshr r logp))
+             (ret (if (fx< dv s) 1 0))
+             (nval (if (fx= ret 0) (fx- dv s) dv))
+             (nrng (if (fx= ret 1) s (fx- r s))))
+        (values ret
+                (dec-normalize
+                  (make-ecdec (ecdec-buf d) (ecdec-base d) (ecdec-storage d) (ecdec-end-offs d)
+                              (ecdec-end-window d) (ecdec-nend-bits d) (ecdec-nbits-total d)
+                              (ecdec-offs d) nrng nval (ecdec-ext d) (ecdec-rem d) (ecdec-error d)))))))
 
   ;; Walk an inverse CDF vector starting at `base-idx` until `dval >= r * icdf[base-idx + ret]`.
   (def- dec-icdf-loop ((icdf i64-vec) (base-idx i64) (r i64) (dval i64) (s i64) (ret i64)) -> (values i64 i64 i64)
@@ -261,24 +280,26 @@
 
   ;; Decode a uniformly distributed integer in `[0, ft)` (`ec_dec_uint`, `ft > 1`).
   (def ec-dec-uint ((d EcDec) (ft-in i64)) -> (values i64 EcDec)
-    (let* ((ft1 (fx- ft-in 1))
-           (ftb0 (ec-ilog ft1)))
-      (if (fx> ftb0 (EC-UINT-BITS))
-        (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
-               (ft (fx+ (fxshr ft1 ftb) 1)))
-          (bind (s d1) (ec-decode d ft)
-            (let ((d2 (ec-dec-update d1 s (fx+ s 1) ft)))
-              (bind (lo d3) (ec-dec-bits d2 ftb)
-                (let ((tv (fxor (fxshl s ftb) lo)))
-                  (if (fx<= tv ft1)
-                    (values tv d3)
-                    (values ft1
-                            (make-ecdec (ecdec-buf d3) (ecdec-base d3) (ecdec-storage d3) (ecdec-end-offs d3)
-                                        (ecdec-end-window d3) (ecdec-nend-bits d3) (ecdec-nbits-total d3)
-                                        (ecdec-offs d3) (ecdec-rng d3) (ecdec-val d3) (ecdec-ext d3)
-                                        (ecdec-rem d3) t))))))))
-        (bind (s d1) (ec-decode d ft-in)
-          (values s (ec-dec-update d1 s (fx+ s 1) ft-in))))))
+    (if (fx<= ft-in 1)
+      (values 0 (if (fx< ft-in 1) (dec-set-err d) d))
+      (let* ((ft1 (fx- ft-in 1))
+             (ftb0 (ec-ilog ft1)))
+        (if (fx> ftb0 (EC-UINT-BITS))
+          (let* ((ftb (fx- ftb0 (EC-UINT-BITS)))
+                 (ft (fx+ (fxshr ft1 ftb) 1)))
+            (bind (s d1) (ec-decode d ft)
+              (let ((d2 (ec-dec-update d1 s (fx+ s 1) ft)))
+                (bind (lo d3) (ec-dec-bits d2 ftb)
+                  (let ((tv (fxor (fxshl s ftb) lo)))
+                    (if (fx<= tv ft1)
+                      (values tv d3)
+                      (values ft1
+                              (make-ecdec (ecdec-buf d3) (ecdec-base d3) (ecdec-storage d3) (ecdec-end-offs d3)
+                                          (ecdec-end-window d3) (ecdec-nend-bits d3) (ecdec-nbits-total d3)
+                                          (ecdec-offs d3) (ecdec-rng d3) (ecdec-val d3) (ecdec-ext d3)
+                                          (ecdec-rem d3) t))))))))
+          (bind (s d1) (ec-decode d ft-in)
+            (values s (ec-dec-update d1 s (fx+ s 1) ft-in)))))))
 
   ;; ===========================================================================
   ;; Range Encoder (`EcEnc`) -- RFC 6716 section 4.1 / `celt/entenc.c`
@@ -363,7 +384,7 @@
 
   ;; Renormalize `EcEnc` until `rng > EC_CODE_BOT` (`ec_enc_normalize`).
   (def- enc-normalize ((e EcEnc)) -> EcEnc
-    (if (fx> (ecenc-rng e) (EC-CODE-BOT))
+    (if (or (fx> (ecenc-rng e) (EC-CODE-BOT)) (fx<= (ecenc-rng e) 0))
       e
       (let* ((e1 (enc-carry-out e (fxshr (ecenc-val e) (EC-CODE-SHIFT))))
              (nval (fxand (fxshl (ecenc-val e1) 8) (TOP-MASK)))

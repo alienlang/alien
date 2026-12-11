@@ -7,6 +7,7 @@
 (import audio_rt.opus_rc :as rc)
 (import audio_rt.opus_celt_tables :as ct)
 (import audio_rt.opus_ogg :as ogg)
+(import audio_rt.opus_silk_enc :as senc)
 (import audio_rt.opus :as opus)
 (import audio_rt.check :as ck)
 (import audio_rt.bounds :as bn)
@@ -435,7 +436,74 @@
        (check-xcorr-sched)
        (check-resamp-sched)))
 
-;; Run all 5 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
+;; ===========================================================================
+;; Group 6: Hostile Opus Packet, Non-Finite PCM, Range-Coder & Ogg Regressions
+;; ===========================================================================
+
+;; Fill an `!f64-vec` of length `n` with constant float `x`.
+(def- fill-const-f64 ((v !f64-vec) (i i64) (n i64) (x f64)) -> f64-vec
+  (if (fx>= i n) v (fill-const-f64 (f64-vec-set v i x) (fx+ i 1) n x)))
+
+;; Verify encoder rejects non-finite PCM (`NaN`, `+Inf`, `-Inf`) and safely clamps extreme finite PCM.
+(def- check-enc-nonfinite ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (nsam i64)) -> bool
+  (match (opus/opus-encoder-new ch mode bw 64000)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (let* ((tot (fx* nsam ch))
+            (nan-v (f64/ 0.0 0.0))
+            (inf-v (f64/ 1.0 0.0))
+            (ninf-v (f64/ -1.0 0.0))
+            (p-nan (fill-const-f64 (f64-vec-make tot 0.0) 0 tot nan-v))
+            (p-inf (fill-const-f64 (f64-vec-make tot 0.0) 0 tot inf-v))
+            (p-ninf (fill-const-f64 (f64-vec-make tot 0.0) 0 tot ninf-v))
+            (p-huge (fill-const-f64 (f64-vec-make tot 0.0) 0 tot 1e20)))
+       (and (is-err-p (opus/opus-encode-packet enc p-nan nsam))
+            (is-err-p (opus/opus-encode-packet enc p-inf nsam))
+            (is-err-p (opus/opus-encode-packet enc p-ninf nsam))
+            (match (opus/opus-encode-packet enc p-huge nsam) ((res/Ok _) t) (_ nil)))))))
+
+;; Test hostile Hybrid oversized redundancy, range-coder defensive guards, non-finite PCM, and multi-page Ogg.
+(def- test-group-6-adversarial () -> bool
+  (let* ((se0 (senc/silk-enc-new 1 16))
+         (ec0 (rc/ec-enc-init 16))
+         (ec1 (bind (_s1 e1) (senc/silk-encode-with-ec se0 (f64-vec-make 480 0.0) 20 32 ec0) e1))
+         (ec2 (rc/ec-enc-uint (rc/ec-enc-bit-logp (rc/ec-enc-bit-logp ec1 1 12) 0 1) 255 256))
+         (hframe (bind (b _e) (rc/ec-enc-done ec2) b))
+         (hpkt (match (toc/opus-packet-serialize 12 nil (list hframe)) ((res/Ok p) p) (_ "")))
+         (hyb-oob-ok
+           (match (opus/opus-decoder-new 2)
+             ((res/Err _) nil)
+             ((res/Ok dec)
+              (match (opus/opus-decode-packet dec hpkt)
+                ((res/Ok dp) (fx= (opus/opusdecodedpacket-frames dp) 480))
+                (_ nil)))))
+         ;; Defensive range-coder guards: out-of-bounds slice, ft=0, bits=30, logp=31, uint ft=0.
+         (d-oob (rc/ec-dec-init-slice "ab" 10 50))
+         (d-ft0 (bind (_s d1) (rc/ec-decode (rc/ec-dec-init "abcd") 0) (rc/ecdec-error d1)))
+         (d-bin30 (bind (_s d1) (rc/ec-decode-bin (rc/ec-dec-init "abcd") 30) (rc/ecdec-error d1)))
+         (d-lp31 (bind (_s d1) (rc/ec-dec-bit-logp (rc/ec-dec-init "abcd") 31) (rc/ecdec-error d1)))
+         (d-u0 (bind (_s d1) (rc/ec-dec-uint (rc/ec-dec-init "abcd") 0) (rc/ecdec-error d1)))
+         ;; Multi-page Ogg Opus decode (20 pages, 19200 frames) verifies O(N) chunk reassembly + exact trim.
+         (multi-ogg-ok
+           (match (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000)
+             ((res/Err _) nil)
+             ((res/Ok e0)
+              (let ((pcm (gen-pcm 19200 1 0 (f64-vec-make 19200 0.0))))
+                (match (opus/opus-encode-ogg e0 pcm 19200 777 "AlienOpus")
+                  ((res/Err _) nil)
+                  ((res/Ok raw)
+                   (match (opus/opus-decode-ogg raw)
+                     ((res/Ok out) (fx= (opus/opusoggaudio-frames out) 19200))
+                     (_ nil)))))))))
+    (and hyb-oob-ok
+         (fx= (rc/ecdec-storage d-oob) 0)
+         d-ft0 d-bin30 d-lp31 d-u0
+         (check-enc-nonfinite (toc/ModeCelt) (toc/BwFb) 2 960)
+         (check-enc-nonfinite (toc/ModeSilk) (toc/BwWb) 1 960)
+         (check-enc-nonfinite (toc/ModeHybrid) (toc/BwFb) 2 960)
+         multi-ogg-ok)))
+
+;; Run all 6 pure Opus test groups; returns `0` on full pass or 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (test-group-1-toc)) 1)
@@ -443,4 +511,5 @@
     ((not (test-group-3-codec)) 3)
     ((not (test-group-4-ogg)) 4)
     ((not (test-group-5-dsp)) 5)
+    ((not (test-group-6-adversarial)) 6)
     (t 0)))
