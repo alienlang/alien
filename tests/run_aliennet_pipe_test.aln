@@ -1337,9 +1337,14 @@
                                       busy-eps (t1mod/t1state-rx-hold t1-0) (t1mod/t1state-next-ip-id t1-0)))
          (o5 (t1mod/net-t1-open st-t1 t1-busy c-cnt csid "udp://collector.lan:9000"))
          (st-o5 (t1mod/t1callresult-broker o5))
+         (t1-hi (t1mod/net-t1-state-new 1 link 100000 50))
+         (t1-z (t1mod/net-t1-state-new 1 link 0 50))
          (ok (chk (and (equal (abi/netoutcome-code (t1mod/t1callresult-outcome o5)) "ERR_LIMIT")
-                       (fx= (cs/netbrokerstate-total-conns st-o5) 0))
-                  "net-t1-open retires pre-admitted ConnRecord on busy-slots ERR_LIMIT (zero leak)" ok))
+                       (fx= (cs/netbrokerstate-total-conns st-o5) 0)
+                       (fx= (l2/ratewindow-limit (t1mod/t1state-icmp-rate t1-hi)) (l2/ICMP-MAX-ECHO-PER-SEC))
+                       (fx= (l2/ratewindow-window-start-ms (t1mod/t1state-icmp-rate t1-hi)) 100000)
+                       (fx= (l2/ratewindow-limit (t1mod/t1state-icmp-rate t1-z)) (l2/ICMP-MAX-ECHO-PER-SEC)))
+                  "net-t1-open retires pre-admitted ConnRecord on busy-slots ERR_LIMIT & T1 ICMP rate limit == 10/s" ok))
          ;; 6. A fault fence on the single native interface (ifc_up = 0, epoch bumped) must make the next S1 resolve
          ;;    fail closed at H-DNS (ifc_reset) instead of binding to pseudo-interface 0 and claiming a tuple there.
          (pf (boot-t2-native))
