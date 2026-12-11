@@ -6,7 +6,9 @@
   (import result :as r)
   (export HmmForward hmmforward-log-likelihood hmmforward-log-alpha HmmPosterior
           hmmposterior-log-likelihood hmmposterior-gamma hmmposterior-xi HmmPath
-          hmmpath-log-score hmmpath-states forward backward posterior state-posterior viterbi)
+          hmmpath-log-score hmmpath-states HmmFitStats hmmfitstats-log-likelihood hmmfitstats-pi
+          hmmfitstats-xi hmmfitstats-sym dense-bw-estep
+          forward backward posterior state-posterior viterbi)
 
   ;; Rows contain normalized log probabilities; the likelihood includes all row scales.
   (struct HmmForward (log-likelihood f64) (log-alpha f64-vec))
@@ -16,6 +18,9 @@
 
   ;; One maximum-score state path, in observation order.
   (struct HmmPath (log-score f64) (states i32-vec))
+
+  ;; Sufficient statistics accumulated in linear space without materializing gamma or xi lattices.
+  (struct HmmFitStats (log-likelihood f64) (pi f64-vec) (xi f64-vec) (sym f64-vec))
 
   ;; Inline finite test; the exported p/finite? would box its argument on every call.
   (defmacro fin? (x)
@@ -365,14 +370,16 @@
         (f64-vec-set out (fx+ off j) (f64/ (f64* (f64-vec-ref pred j) (f64-vec-ref e (fx+ eo j))) z)))))
 
   ;; Scaled dense forward pass: weighs, normalizes into the lattice, then propagates through the column panel;
-  ;; pred is reused for every frame and the compensated log-likelihood carries every row scale.
+  ;; returns -inf if any frame normalizer falls to <= 1e-50 so callers can fall back to log-space safely.
   (def- dense-fwd ((g DenseHmm) (pf f64-vec) (i i64) (n i64) (ll f64) (err f64) (pred !f64-vec) (out !f64-vec))
-    -> (pair f64 f64-vec)
+    -> (values f64 f64-vec)
     (let* ((k (densehmm-states g)) (e (densehmm-emission g)) (eo (fx* k (i32-vec-ref (densehmm-observed g) i)))
-           (z (weigh-sum pred e eo 0 k 0.0)) (y (f64- (m/log z) err)) (next (f64+ ll y)) (off (fx* i k))
-           ((o1 !f64-vec) (weigh-norm! pred e eo z off 0 k out)))
-      (if (fx>= (fx+ i 1) n) (cons next o1)
-        (dense-fwd g pf (fx+ i 1) n next (f64- (f64- next ll) y) (tree-mv0! pf o1 off k pred) o1))))
+           (z (weigh-sum pred e eo 0 k 0.0)))
+      (if (not (f64> z 1e-50)) (values (f64/ -1.0 0.0) out)
+        (let* ((y (f64- (m/log z) err)) (next (f64+ ll y)) (off (fx* i k))
+               ((o1 !f64-vec) (weigh-norm! pred e eo z off 0 k out)))
+          (if (fx>= (fx+ i 1) n) (values next o1)
+            (dense-fwd g pf (fx+ i 1) n next (f64- (f64- next ll) y) (tree-mv0! pf o1 off k pred) o1))))))
 
   ;; Writes gamma for a frame from bounded linear alpha and beta messages.
   (def- scaled-gamma! ((a f64-vec) (b &f64-vec) (off i64) (k i64) (i i64) (z f64) (out !f64-vec)) -> !f64-vec
@@ -412,12 +419,107 @@
   ;; Runs both dense passes; each builds its own panel so the two never coexist with the lattices.
   (def- dense-posterior ((d i64) (ids i32-vec) (em f64-vec) (a f64-vec) (pi f64-vec) (k i64) (n i64)) -> HmmPosterior
     (let* ((kk (fx* k k)) (nk (fx* n k))
-           (g (make-DenseHmm ids (by-symbol! em d k 0 (fx* k d) (f64-vec-make (fx* k d) 0.0)) a k))
-           (fa (dense-fwd g (panel! a k 1 k 8 0 (f64-vec-make kk 0.0)) 0 n 0.0 0.0
-                 (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0)))
-           (gamma (dense-bwd g (panel! a 1 k k 8 0 (f64-vec-make kk 0.0)) (cdr fa) (fx- n 1) (f64-vec-make k 1.0)
-                    (f64-vec-make k 0.0) (f64-vec-make k 0.0) (f64-vec-make nk 0.0))))
-      (make-HmmPosterior (car fa) gamma (f64-vec-make 0 0.0))))
+           (g (make-DenseHmm ids (by-symbol! em d k 0 (fx* k d) (f64-vec-make (fx* k d) 0.0)) a k)))
+      (bind (ll alpha) (dense-fwd g (panel! a k 1 k 8 0 (f64-vec-make kk 0.0)) 0 n 0.0 0.0
+                         (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0))
+        (let ((gamma (dense-bwd g (panel! a 1 k k 8 0 (f64-vec-make kk 0.0)) alpha (fx- n 1) (f64-vec-make k 1.0)
+                       (f64-vec-make k 0.0) (f64-vec-make k 0.0) (f64-vec-make nk 0.0))))
+          (make-HmmPosterior ll gamma (f64-vec-make 0 0.0))))))
+
+  ;; Accumulates 4 outer-product rows simultaneously in step-1 BCE order (reads w1[j] once for 4 rows).
+  (def- bw-outer4! ((outer !f64-vec) (w1 &f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                    (o0 i64) (o1 i64) (o2 i64) (o3 i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) outer
+      (let* ((wj (f64-vec-ref w1 j))
+             (q0 (fx+ o0 j)) (q1 (fx+ o1 j)) (q2 (fx+ o2 j)) (q3 (fx+ o3 j))
+             ((t0 !f64-vec) (f64-vec-set outer q0 (f64+ (f64-vec-ref outer q0) (f64* s0 wj))))
+             ((t1 !f64-vec) (f64-vec-set t0 q1 (f64+ (f64-vec-ref t0 q1) (f64* s1 wj))))
+             ((t2 !f64-vec) (f64-vec-set t1 q2 (f64+ (f64-vec-ref t1 q2) (f64* s2 wj))))
+             ((t3 !f64-vec) (f64-vec-set t2 q3 (f64+ (f64-vec-ref t2 q3) (f64* s3 wj)))))
+        (bw-outer4! t3 w1 s0 s1 s2 s3 o0 o1 o2 o3 (fx+ j 1) k))))
+
+  ;; Accumulates one outer-product row outer[o0 + j] += sc * w1[j] in step-1 BCE order.
+  (def- bw-outer1! ((outer !f64-vec) (w1 &f64-vec) (sc f64) (o0 i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) outer
+      (let ((q (fx+ o0 j)))
+        (bw-outer1! (f64-vec-set outer q (f64+ (f64-vec-ref outer q) (f64* sc (f64-vec-ref w1 j))))
+          w1 sc o0 (fx+ j 1) k))))
+
+  ;; Accumulates rank-1 transition outer products for frame off into outer[0..k*k).
+  (def- bw-outer! ((outer !f64-vec) (a f64-vec) (w1 &f64-vec) (off i64) (inv-z f64) (u i64) (k i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ u 4) k)
+       (let* ((s0 (f64* (f64-vec-ref a (fx+ off u)) inv-z))
+              (s1 (f64* (f64-vec-ref a (fx+ off (fx+ u 1))) inv-z))
+              (s2 (f64* (f64-vec-ref a (fx+ off (fx+ u 2))) inv-z))
+              (s3 (f64* (f64-vec-ref a (fx+ off (fx+ u 3))) inv-z))
+              (o0 (fx* u k)))
+         (bw-outer! (bw-outer4! outer w1 s0 s1 s2 s3 o0 (fx+ o0 k) (fx+ o0 (fx* 2 k)) (fx+ o0 (fx* 3 k)) 0 k)
+           a w1 off inv-z (fx+ u 4) k)))
+      ((fx< u k)
+       (bw-outer! (bw-outer1! outer w1 (f64* (f64-vec-ref a (fx+ off u)) inv-z) (fx* u k) 0 k)
+         a w1 off inv-z (fx+ u 1) k))
+      (t outer)))
+
+  ;; Adds terminal frame posteriors alpha[off..off+k) directly into symbol-major counts sym-cnt[so..so+k).
+  (def- bw-add-last! ((sym-cnt !f64-vec) (a f64-vec) (off i64) (so i64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) sym-cnt
+      (let ((q (fx+ so j)))
+        (bw-add-last! (f64-vec-set sym-cnt q (f64+ (f64-vec-ref sym-cnt q) (f64-vec-ref a (fx+ off j))))
+          a off so (fx+ j 1) k))))
+
+  ;; Adds frame posteriors gamma[u] = alpha[off+u]*d1[u]*inv-z directly into sym-cnt[so + u].
+  (def- bw-add-sym! ((sym-cnt !f64-vec) (a f64-vec) (d1 &f64-vec) (off i64) (so i64) (inv-z f64) (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k) sym-cnt
+      (let ((q (fx+ so j)) (g (f64* (f64* (f64-vec-ref a (fx+ off j)) (f64-vec-ref d1 j)) inv-z)))
+        (bw-add-sym! (f64-vec-set sym-cnt q (f64+ (f64-vec-ref sym-cnt q) g)) a d1 off so inv-z (fx+ j 1) k))))
+
+  ;; Copies frame-0 posteriors into pi-cnt[0..k) (either terminal alpha when n=1, or scaled alpha*d1*inv-z).
+  (def- bw-write-pi! ((pi-cnt !f64-vec) (a f64-vec) (d1 &f64-vec) (inv-z f64) (only1 bool) (j i64) (k i64)) -> f64-vec
+    (if (fx>= j k) pi-cnt
+      (let ((g (if only1 (f64-vec-ref a j) (f64* (f64* (f64-vec-ref a j) (f64-vec-ref d1 j)) inv-z))))
+        (bw-write-pi! (f64-vec-set pi-cnt j g) a d1 inv-z only1 (fx+ j 1) k))))
+
+  ;; Multiplies accumulated transition outer products by transition matrix A in place: outer[q] *= A[q].
+  (def- mul-in! ((outer !f64-vec) (a f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) outer (mul-in! (f64-vec-set outer i (f64* (f64-vec-ref outer i) (f64-vec-ref a i))) a (fx+ i 1) n)))
+
+  ;; Fused backward Baum-Welch sweep accumulating outer[k*k], sym-cnt[d*k], and pi-cnt[k] without materializing xi/gamma.
+  (def- dense-bw-bwd ((g DenseHmm) (pb f64-vec) (alpha f64-vec) (ll f64) (i i64) (b !f64-vec) (w !f64-vec)
+                      (dst !f64-vec) (outer !f64-vec) (sym-cnt !f64-vec)) -> (r/Option HmmFitStats)
+    (let* ((k (densehmm-states g)) (ids (densehmm-observed g)) (eo (fx* k (i32-vec-ref ids (fx+ i 1))))
+           ((w1 !f64-vec) (weigh-in! b (densehmm-emission g) eo 0 k w))
+           ((d1 !f64-vec) (tree-mv0! pb w1 0 k dst))
+           (bz (total d1 0 k 0.0)) (off (fx* i k)) (z (dot-row d1 alpha off 0 k 0.0)))
+      (if (not (and (f64> bz 1e-50) (f64> z 1e-50))) (r/None)
+        (let* ((inv-z (f64/ 1.0 z)) (so (fx* k (i32-vec-ref ids i)))
+               ((o1 !f64-vec) (bw-outer! outer alpha w1 off inv-z 0 k))
+               ((s1 !f64-vec) (bw-add-sym! sym-cnt alpha d1 off so inv-z 0 k)))
+          (if (fx= i 0)
+            (let* ((a (densehmm-transition g))
+                   (pi-cnt (bw-write-pi! (f64-vec-make k 0.0) alpha d1 inv-z nil 0 k))
+                   (xi-sum (mul-in! o1 a 0 (fx* k k))))
+              (r/Some (make-HmmFitStats ll pi-cnt xi-sum s1)))
+            (dense-bw-bwd g pb alpha ll (fx- i 1) (divide-in! bz 0 k d1) w1 b o1 s1))))))
+
+  ;; Zero-xi-lattice Rabiner-scaled linear Baum-Welch E-step guarded by a 1e-50 per-frame normalizer floor.
+  (def dense-bw-estep ((d i64) (ids i32-vec) (em f64-vec) (a f64-vec) (pi f64-vec)
+                       (k i64) (n i64)) -> (r/Option HmmFitStats)
+    (let* ((kk (fx* k k)) (kd (fx* k d)) (nk (fx* n k))
+           (sym-em (by-symbol! em d k 0 kd (f64-vec-make kd 0.0)))
+           (g (make-DenseHmm ids sym-em a k)))
+      (bind (ll alpha) (dense-fwd g (panel! a k 1 k 8 0 (f64-vec-make kk 0.0)) 0 n 0.0 0.0
+                         (copy-vec! pi 0 k (f64-vec-make k 0.0)) (f64-vec-make nk 0.0))
+        (if (not (fin? ll)) (r/None)
+          (let* ((last-off (fx* (fx- n 1) k))
+                 (last-so (fx* k (i32-vec-ref ids (fx- n 1))))
+                 ((s0 !f64-vec) (bw-add-last! (f64-vec-make kd 0.0) alpha last-off last-so 0 k)))
+            (if (fx= n 1)
+              (r/Some (make-HmmFitStats ll (bw-write-pi! (f64-vec-make k 0.0) alpha alpha 1.0 t 0 k)
+                        (f64-vec-make kk 0.0) s0))
+              (dense-bw-bwd g (panel! a 1 k k 8 0 (f64-vec-make kk 0.0)) alpha ll (fx- n 2)
+                (f64-vec-make k 1.0) (f64-vec-make k 0.0) (f64-vec-make k 0.0)
+                (f64-vec-make kk 0.0) s0)))))))
 
   ;; Uses an ordinary scaled lattice only when its probability lower bound proves no underflow.
   (def state-posterior ((in h/HmmInput) (model h/Hmm) (obs h/HmmObservations)
@@ -537,9 +639,9 @@
   (def- vit-emit! ((em f64-vec) (off i64) (k i64) (j i64) (sc !f64-vec)) -> !f64-vec
     (if (fx>= j k) sc (vit-emit! em off k (fx+ j 1) (f64-vec-set sc j (f64+ (f64-vec-ref sc j) (f64-vec-ref em (fx+ off j)))))))
 
-  ;; Selects the lowest ending state among equal maximum log-scores.
-  (def- terminal ((v &f64-vec) (off i64) (i i64) (k i64) (best i64) (score f64)) -> (pair i64 f64)
-    (if (fx>= i k) (cons best score)
+  ;; Selects the lowest ending state among equal maximum log-scores (unboxed register return).
+  (def- terminal ((v &f64-vec) (off i64) (i i64) (k i64) (best i64) (score f64)) -> (values i64 f64)
+    (if (fx>= i k) (values best score)
       (let ((x (f64-vec-ref v (fx+ off i))))
         (if (f64> x score) (terminal v off (fx+ i 1) k i x)
           (terminal v off (fx+ i 1) k best score)))))
@@ -549,17 +651,15 @@
     (if (fx< i 0) out
       (trace! w k (fx- i 1) (i32-vec-ref w (fx+ (fx* i k) j)) (i32-vec-set out i j))))
 
-  ;; One Viterbi frame per call: column sweeps over the 8-wide log-transition panel find, for every destination,
-  ;; the same maximum and lowest maximizing source as the original per-destination 4-way tree scan (log scores are
-  ;; finite or -inf, never NaN). v holds the previous best scores without their emissions (eo is that frame's
-  ;; offset), and sc is the reused 2k-lane workspace of scores and witness indices.
+  ;; One Viterbi frame per call over the 8-wide log-transition panel with zero per-frame allocation.
   (def- vit-frames ((q f64-vec) (em f64-vec) (k i64) (off i64) (end i64) (eo i64) (v !f64-vec) (sc !f64-vec)
                     (w !i32-vec)) -> (r/Result HmmPath str)
     (if (fx>= off end)
-      (let* (((last !f64-vec) (vit-emit! em eo k 0 v)) (best (terminal last 0 0 k 0 (f64/ -1.0 0.0))) (n (fx/ end k)))
-        (if (fin? (cdr best))
-          (r/Ok (make-HmmPath (cdr best) (trace! w k (fx- n 1) (car best) (i32-vec-make n 0))))
-          (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
+      (let (((last !f64-vec) (vit-emit! em eo k 0 v)) (n (fx/ end k)))
+        (bind (best score) (terminal last 0 0 k 0 (f64/ -1.0 0.0))
+          (if (fin? score)
+            (r/Ok (make-HmmPath score (trace! w k (fx- n 1) best (i32-vec-make n 0))))
+            (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score"))))
       (let* (((s1 !f64-vec) (vit-frame! q v em eo k sc))
              ((w1 !i32-vec) (vit-witness! s1 off k 0 w)))
         (vit-frames q em k (fx+ off k) end off s1 v w1))))
@@ -569,9 +669,9 @@
     (let* ((k (h/hmminput-states in)) (n (fx* k (h/hmminput-frames in))) (kk (fx* k k))
            (li (h/hmminput-log-initial in)) (em (h/hmminput-emissions in)))
       (if (fx= k n)
-        (let ((best (terminal (alpha-start! li em 0 k (f64-vec-make k 0.0)) 0 0 k 0 (f64/ -1.0 0.0))))
-          (if (fin? (cdr best))
-            (r/Ok (make-HmmPath (cdr best) (i32-vec-make 1 (car best))))
+        (bind (best score) (terminal (alpha-start! li em 0 k (f64-vec-make k 0.0)) 0 0 k 0 (f64/ -1.0 0.0))
+          (if (fin? score)
+            (r/Ok (make-HmmPath score (i32-vec-make 1 best)))
             (r/Err "hmm: impossible observation sequence or nonfinite Viterbi score")))
         (vit-frames (panel! (h/hmminput-log-transition in) k 1 k 8 0 (f64-vec-make kk 0.0)) em k k n 0
           (copy-vec! li 0 k (f64-vec-make (fx* 2 k) 0.0)) (f64-vec-make (fx* 2 k) 0.0) (i32-vec-make n 0))))))
