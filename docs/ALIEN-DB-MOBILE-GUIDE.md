@@ -20,14 +20,14 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
   </picture>
 </p>
 
-- **`local`** (ABI level `0`; `558.6 KiB` raw / **`229.7 KiB` `gzip -9`** on `wasm32 -O1`, `98.8 KiB` smaller than `sql.js`; **`343.1 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+- **`local`** (ABI level `0`; `487.2 KiB` raw / **`189.3 KiB` `gzip -9`** on `wasm32 -O1`, `139.2 KiB` smaller than `sql.js`; **`350.0 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Local-only embedded database: tables, MVCC snapshots, zero-copy `ext-bytes` POSIX `mmap` `ADRS v2` `RowSegView`, `ADML` log and crash recovery, AQL queries, live subscriptions, and handle shell. Rejects synced schemas, `ADRG` segments, sync opcodes, search, and vector ops with `unsupported-profile`.
-- **`core`** (ABI level `1`; `782.4 KiB` raw / **`315.3 KiB` `gzip -9`** on `wasm32 -O1`; **`447.9 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+- **`core`** (ABI level `1`; `667.8 KiB` raw / **`254.0 KiB` `gzip -9`** on `wasm32 -O1`; **`455.0 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `local`, plus LWW/HLC registers and local-first Merkle-tree sync (`ADMC` v1).
   - Live linked native binaries measured: **`454.3 KiB` `gzip -9`** stripped Apple Silicon app-binary delta (`AlienDBMobileCore.xcframework`), **`453.2 KiB` `gzip -9`** stripped Android NDK r27b 16 KiB-aligned `libaliendb_mobile.so` (`arm64-v8a`, `1,685,024 B` stripped raw).
-- **`search`** (ABI level `2`; `1,037.3 KiB` raw / **`424.8 KiB` `gzip -9`** on `wasm32 -O1`; **`574.4 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+- **`search`** (ABI level `2`; `887.9 KiB` raw / **`338.5 KiB` `gzip -9`** on `wasm32 -O1`; **`579.1 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `core`, plus Unicode normalization, unboxed CSR `CompactSeg` BM25 instant prefix search, zero-copy `ext-bytes` paired `ADMF`/`ADMD` segments (`SegMapped`), and the 64 KiB keystroke prefix cache.
-- **`full`** (ABI level `3`; `1,182.8 KiB` raw / **`489.2 KiB` `gzip -9`** on `wasm32 -O1`; **`652.2 KiB`** `.text+.data` `gzip -9` on `aarch64`):
+- **`full`** (ABI level `3`; `1,018.8 KiB` raw / **`395.4 KiB` `gzip -9`** on `wasm32 -O1`; **`656.4 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `search`, plus the local HNSW vector index sidecar (`db_mobile.vector`), persistent `ADMH v1` HNSW snapshots (`db_mobile.vector_seg`), and Reciprocal Rank Fusion (RRF) hybrid search.
 - **`seal` add-on (`ADME v1`)**:
   - Opt-in authenticated encryption wired end-to-end across C11 (`adm_db_{create,open,sync_step,sync_pass}_sealed`, `adm_db_sync_{seal,open}`), Swift (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), Kotlin/JNI (`createSealed`, `openSealed`, `syncStepSealed`, `syncPassSealed`, `syncSeal`, `syncOpen`), and Web ESM (`seal: { dbId, dekAtRest, dekSync? }` lazy-loading `profile_seal.wasm` with `0 B` overhead on unsealed profiles). Authenticates and encrypts manifests (with `minGeneration` rollback defense and returned authenticated `manifestGeneration`), log headers/frames, `ADMS` segments, and direction-bound `ADMC` sync envelopes (`lib/db_mobile/{seal,seal_ffi,seal_key_native,seal_key_wasm,profile_seal,profile_seal_native}.aln`), verified against Level-A AIR-L and Level-B post-RA MIR constant-time taint checks (`6/6` passing). Build native libraries with seal linked using `--with-seal` on `build_xcframework.sh` / `build_android_so.sh`.

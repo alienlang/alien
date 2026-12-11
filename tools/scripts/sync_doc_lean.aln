@@ -745,11 +745,68 @@
                      (sdl-check-span-pub-tot doc-rel ln s end lim tok (at info 0) (at info 1) errs))))
           (sdl-check-cli-refs-loop doc-rel ln s end fmap bnmap e1)))))
 
-  ;; Walks docs/cli-and-tooling.md checking bench/verify/*.lean refs and verify-ml-mobile / verify-audio-rt totals.
+  ;; Sums #(pub tot) across direct bench/verify/os/*.lean entries whose basename starts with pfx1 or pfx2.
+  (def- sdl-sum-os-prefix-loop ((keys (list str)) (fmap (map str (vec i64))) (pfx1 str) (pfx2 str)
+                                (pub i64) (tot i64)) -> (vec i64)
+    (if (null keys)
+      (vec pub tot)
+      (let* ((rel (car keys))
+             (hit (and (s/starts-with rel "bench/verify/os/")
+                       (not (s/starts-with rel "bench/verify/os/extract/"))
+                       (let ((bn (sdl-basename rel)))
+                         (or (s/starts-with bn pfx1) (s/starts-with bn pfx2))))))
+        (if hit
+          (let ((v (get-or fmap rel (vec 0 0))))
+            (sdl-sum-os-prefix-loop (cdr keys) fmap pfx1 pfx2 (fx+ pub (at v 0)) (fx+ tot (at v 1))))
+          (sdl-sum-os-prefix-loop (cdr keys) fmap pfx1 pfx2 pub tot)))))
+
+  ;; Checks "P public" and optional "/ T total" or "(T total)" within s[lo..hi) without double-reporting.
+  (def- sdl-check-pub-tot-flex ((doc-rel str) (ln i64) (s str) (lo i64) (hi i64)
+                                (label str) (live-pub i64) (live-tot i64)
+                                (errs (list str))) -> (list str)
+    (let ((pub-pos (string-find s " public" lo)))
+      (if (or (fx< pub-pos 0) (fx>= pub-pos hi))
+        errs
+        (let ((doc-pub (sdl-int-before s lo pub-pos)))
+          (if (null doc-pub)
+            (sdl-check-pub-tot-flex doc-rel ln s (fx+ pub-pos 7) hi label live-pub live-tot errs)
+            (let* ((e1 (if (fx= doc-pub live-pub)
+                         errs
+                         (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                    " public theorem count '" (str doc-pub) "' (live has "
+                                    (str live-pub) ")")
+                               errs)))
+                   (tail-start (fx+ pub-pos 7))
+                   (tail-end (if (fx< hi (len s)) hi (len s)))
+                   (tail (if (fx< tail-start tail-end) (sub s tail-start tail-end) ""))
+                   (sl-pos (string-find tail " / " 0))
+                   (lp-pos (bytes-find-byte tail 0 40))
+                   (tot-pos (string-find tail " total" 0)))
+              (cond
+                ((and (fx>= sl-pos 0) (fx<= sl-pos 3) (fx> tot-pos sl-pos))
+                 (let ((doc-tot (sdl-int-before tail (fx+ sl-pos 3) tot-pos)))
+                   (if (or (null doc-tot) (fx= doc-tot live-tot))
+                     e1
+                     (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                " total theorem count '" (str doc-tot) "' (live has "
+                                (str live-tot) ")")
+                           e1))))
+                ((and (fx>= lp-pos 0) (fx<= lp-pos 3) (fx> tot-pos lp-pos))
+                 (let ((doc-tot (sdl-int-before tail (fx+ lp-pos 1) tot-pos)))
+                   (if (or (null doc-tot) (fx= doc-tot live-tot))
+                     e1
+                     (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                " total theorem count '" (str doc-tot) "' (live has "
+                                (str live-tot) ")")
+                           e1))))
+                (t e1))))))))
+
+  ;; Walks docs/cli-and-tooling.md checking bench/verify/*.lean refs and verify-{ml-mobile,audio-rt,os-ui} totals.
   (def- sdl-check-cli-doc-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
                                 (prev-blank bool) (in-indent bool) (sec str)
                                 (bmap (map str (vec i64))) (fmap (map str (vec i64)))
-                                (bnmap (map str (vec i64))) (errs (list str))) -> (list str)
+                                (bnmap (map str (vec i64))) (ui-cnt (vec i64))
+                                (errs (list str))) -> (list str)
     (if (null lines)
       errs
       (let* ((raw-line (car lines))
@@ -766,6 +823,7 @@
                          ((fx= (len clean) 0) sec)
                          ((s/starts-with clean "- make verify-ml-mobile:") "ml_mobile")
                          ((s/starts-with clean "- make verify-audio-rt:") "audio_rt")
+                         ((s/starts-with clean "- make verify-os-ui:") "os_ui")
                          ((or (s/starts-with clean "- ") (s/starts-with clean "#")) "")
                          (t sec)))
              (e1 (if (fx= (len clean) 0)
@@ -783,9 +841,13 @@
                            (ap (string-find clean "--verify-acr-file (" 0)))
                       (sdl-check-span-pub-tot "docs/cli-and-tooling.md" ln clean ap (len clean)
                         "bench/verify/audio_rt/" (at av 1) (at av 2) e1)))
+                   ((and (equal next-sec "os_ui") (fx> (at ui-cnt 0) 0)
+                         (s/contains clean " public / ") (s/contains clean " total"))
+                    (sdl-check-span-pub-tot "docs/cli-and-tooling.md" ln clean 0 (len clean)
+                      "AlienOS Desktop (verify-os-ui)" (at ui-cnt 0) (at ui-cnt 1) e1))
                    (t e1))))
         (sdl-check-cli-doc-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
-          is-blank (or ind-now (and in-indent is-blank)) next-sec bmap fmap bnmap e2))))
+          is-blank (or ind-now (and in-indent is-blank)) next-sec bmap fmap bnmap ui-cnt e2))))
 
   ;; Returns the byte offset immediately after the last " and " strictly before end-pos in s, or 0 if none.
   (def- sdl-last-and-before ((s str) (pos i64) (end-pos i64) (last i64)) -> i64
@@ -936,10 +998,18 @@
              (e4 (if (fx> (len clean) 0)
                    (sdl-check-readme-db-file ln clean "bench/verify/db/AlienDbExtractedProof.lean"
                      "AlienDbExtractedProof.lean" fmap e3)
-                   e3)))
+                   e3))
+             (e5 (if (and (fx> (len clean) 0) (has bmap "media")
+                          (s/contains clean "MEDIA-GUIDE.md")
+                          (s/contains clean "Lean 4 proofs"))
+                   (let* ((mv (get-or bmap "media" (vec 0 0 0)))
+                          (mp (string-find clean "MEDIA-GUIDE.md" 0)))
+                     (sdl-check-pub-tot-flex "README.md" ln clean mp (len clean)
+                       "bench/verify/media/" (at mv 1) (at mv 2) e4))
+                   e4)))
         (sdl-check-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
           is-blank (or ind-now (and in-indent is-blank)) bmap fmap ex-pub ex-tot tc-pub
-          next-icon next-key e4))))
+          next-icon next-key e5))))
 
   ;; Walks docs/ALIEN-OS-FORMAL-EXTRACT.md checking UnifiedRefinementProofs.lean and extract total counts.
   (def- sdl-check-os-extract-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
@@ -1021,10 +1091,12 @@
         (sdl-check-bench-doc-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
           is-blank (or ind-now (and in-indent is-blank)) fmap t-pub t-tot e2))))
 
-  ;; Walks docs/README.md checking `make verify-os-capstone P public / T total` against live OsCapstoneBridge.lean.
+  ;; Walks docs/README.md checking Capstone, Mobile Media, AlienOS Desktop, and Whole-OS V1 proof counts.
   (def- sdl-check-docs-readme-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
                                     (prev-blank bool) (in-indent bool)
-                                    (fmap (map str (vec i64))) (errs (list str))) -> (list str)
+                                    (bmap (map str (vec i64))) (fmap (map str (vec i64)))
+                                    (ui-cnt (vec i64)) (wh-cnt (vec i64))
+                                    (errs (list str))) -> (list str)
     (if (null lines)
       errs
       (let* ((raw-line (car lines))
@@ -1045,9 +1117,99 @@
                    errs
                    (let ((cv (get-or fmap cap-rel (vec 0 0))))
                      (sdl-check-span-pub-tot "docs/README.md" ln clean (fx+ mp 23) (len clean)
-                       "OsCapstoneBridge.lean" (at cv 0) (at cv 1) errs)))))
+                       "OsCapstoneBridge.lean" (at cv 0) (at cv 1) errs))))
+             (e2 (if (and (fx> (len clean) 0) (has bmap "media")
+                          (s/contains clean "(MEDIA-GUIDE.md)"))
+                   (let ((mv (get-or bmap "media" (vec 0 0 0))))
+                     (sdl-check-pub-tot-flex "docs/README.md" ln clean 0 (len clean)
+                       "bench/verify/media/" (at mv 1) (at mv 2) e1))
+                   e1))
+             (e3 (if (and (fx> (len clean) 0) (fx> (at ui-cnt 0) 0)
+                          (or (s/contains clean "(ALIEN-OS-DESKTOP-GUIDE.md)")
+                              (s/contains clean "(ALIEN-OS-DESKTOP-SHELL-DESIGN.md)")))
+                   (sdl-check-pub-tot-flex "docs/README.md" ln clean 0 (len clean)
+                     "AlienOS Desktop (verify-os-ui)" (at ui-cnt 0) (at ui-cnt 1) e2)
+                   e2))
+             (wh-pos (if (and (fx> (len clean) 0) (fx> (at wh-cnt 0) 0)
+                              (s/contains clean "(ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md)"))
+                       (string-find clean " public/total theorems" 0)
+                       -1))
+             (e4 (if (fx<= wh-pos 0)
+                   e3
+                   (let ((got (sdl-int-before clean 0 wh-pos)))
+                     (if (or (null got)
+                             (and (fx= got (at wh-cnt 0)) (fx= got (at wh-cnt 1))))
+                       e3
+                       (cons (cat "[LEAN-INVENTORY] docs/README.md:" (str ln)
+                                  ": stale AlienOS Whole-OS V1 public/total theorem count '"
+                                  (str got) "' (live has " (str (at wh-cnt 0))
+                                  " public / " (str (at wh-cnt 1)) " total)")
+                             e3))))))
         (sdl-check-docs-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
-          is-blank (or ind-now (and in-indent is-blank)) fmap e1))))
+          is-blank (or ind-now (and in-indent is-blank)) bmap fmap ui-cnt wh-cnt e4))))
+
+  ;; Walks one pillar doc checking live public/total Lean counts according to mode ("media", "why_media", or "os_ui").
+  (def- sdl-check-pillar-lean-loop ((doc-rel str) (mode str) (lines (list str)) (ln i64)
+                                    (fence (? i64)) (in-comm bool) (prev-blank bool) (in-indent bool)
+                                    (label str) (live-pub i64) (live-tot i64)
+                                    (errs (list str))) -> (list str)
+    (if (null lines)
+      errs
+      (let* ((raw-line (car lines))
+             (is-blank (equal (s/trim raw-line) ""))
+             (ind-now (and (null fence) (not in-comm) (or prev-blank in-indent) (sdl-indented-code-p raw-line)))
+             (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
+             (in-f (or ind-now (at fr 0)))
+             (nf (if ind-now nil (at fr 1)))
+             (cr (if in-f (vec "" in-comm)
+                   (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
+             (vis (str (at cr 0)))
+             (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (tr (if (fx> (len clean) 0) (s/trim clean) ""))
+             (e1 (cond
+                   ((or (fx= (len clean) 0) (fx<= live-pub 0)) errs)
+                   ((and (equal mode "media")
+                         (s/contains clean " public") (s/contains clean " total")
+                         (or (s/contains clean "Lean 4 proofs")
+                             (s/contains clean "MediaExtracted.lean")))
+                    (sdl-check-pub-tot-flex doc-rel ln clean 0 (len clean) label live-pub live-tot errs))
+                   ((and (equal mode "why_media")
+                         (s/contains clean "Wasm32 SDK:") (s/contains clean "Lean 4 proofs"))
+                    (sdl-check-pub-tot-flex doc-rel ln clean 0 (len clean) label live-pub live-tot errs))
+                   ((and (equal mode "os_ui") (s/starts-with tr "- ") (s/contains tr " public theorems"))
+                    (let* ((pp (string-find tr " public theorems" 2))
+                           (st (if (fx> pp 2) (sdl-int-start-before tr 2 pp) -1))
+                           (got (if (fx= st 2) (sdl-int-before tr 2 pp) nil)))
+                      (if (or (null got) (fx= got live-pub))
+                        errs
+                        (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                   " public theorem count '" (str got) "' (live has "
+                                   (str live-pub) ")")
+                              errs))))
+                   ((and (equal mode "os_ui") (s/starts-with tr "- ") (s/contains tr " total theorems"))
+                    (let* ((tp (string-find tr " total theorems" 2))
+                           (st (if (fx> tp 2) (sdl-int-start-before tr 2 tp) -1))
+                           (got (if (fx= st 2) (sdl-int-before tr 2 tp) nil)))
+                      (if (or (null got) (fx= got live-tot))
+                        errs
+                        (cons (cat "[LEAN-INVENTORY] " doc-rel ":" (str ln) ": stale " label
+                                   " total theorem count '" (str got) "' (live has "
+                                   (str live-tot) ")")
+                              errs))))
+                   (t errs))))
+        (sdl-check-pillar-lean-loop doc-rel mode (cdr lines) (fx+ ln 1) nf (at cr 1)
+          is-blank (or ind-now (and in-indent is-blank)) label live-pub live-tot e1))))
+
+  ;; Reads optional pillar doc doc-rel and verifies its Lean counts via sdl-check-pillar-lean-loop.
+  (def- sdl-check-pillar-doc ((root str) (doc-rel str) (mode str) (label str)
+                              (live-pub i64) (live-tot i64)) -> (list str) (!fs-ro !try)
+    (let ((rd (sdl-read-safe-file root doc-rel)))
+      (cond
+        ((eq (car rd) 'err) (list (str (cdr rd))))
+        ((eq (car rd) 'ok)
+         (reverse (sdl-check-pillar-lean-loop doc-rel mode (s/split-lines (str (cdr rd))) 1 nil nil t nil
+                    label live-pub live-tot nil)))
+        (t nil))))
 
   ;; Checks every "N public theorems" occurrence on an aggregate ACR summary line against live acr-pub.
   (def- sdl-check-acr-line-all ((ln i64) (clean str) (pos i64) (acr-pub i64)
@@ -1088,12 +1250,16 @@
         (sdl-check-acr-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
           is-blank (or ind-now (and in-indent is-blank)) acr-pub e1))))
 
-  ;; Runs cross-doc Lean proof checks across README, benchmarks, docs/README, OS extract, ACR README, and cli-and-tooling.
+  ;; Runs cross-doc Lean proof checks across core and pillar guides against live bench/verify/** files.
   (def- sdl-check-cross-docs ((root str) (cli-lines (list str)) (bmap (map str (vec i64)))
                               (fmap (map str (vec i64))) (bnmap (map str (vec i64)))
                               (ex-pub i64) (ex-tot i64)) -> (list str) (!fs-ro !try)
-    (let* ((e-cli (if (null cli-lines) nil
-                    (reverse (sdl-check-cli-doc-loop cli-lines 1 nil nil t nil "" bmap fmap bnmap nil))))
+    (let* ((fkeys (map-keys fmap))
+           (ui-cnt (sdl-sum-os-prefix-loop fkeys fmap "OsUi" "AlienOsDesktop" 0 0))
+           (wh-cnt (sdl-sum-os-prefix-loop fkeys fmap "OsWholeSystem" "AlienOsWholeSystem" 0 0))
+           (med-v (get-or bmap "media" (vec 0 0 0)))
+           (e-cli (if (null cli-lines) nil
+                    (reverse (sdl-check-cli-doc-loop cli-lines 1 nil nil t nil "" bmap fmap bnmap ui-cnt nil))))
            (tc-rd (sdl-read-safe-file root "lib/touch/verify_touch_theorems.lean"))
            (tc-cnt (if (eq (car tc-rd) 'ok) (sdl-analyze-lean-text (str (cdr tc-rd))) (vec 0 0)))
            (rm-rd (sdl-read-safe-file root "README.md"))
@@ -1122,7 +1288,7 @@
                    ((eq (car dr-rd) 'err) (list (str (cdr dr-rd))))
                    ((eq (car dr-rd) 'ok)
                     (reverse (sdl-check-docs-readme-loop (s/split-lines (str (cdr dr-rd))) 1 nil nil t nil
-                               fmap nil)))
+                               bmap fmap ui-cnt wh-cnt nil)))
                    (t nil)))
            (acr-pub (if (has bmap "acr") (at (get-or bmap "acr" (vec 0 0 0)) 1) 0))
            (ar-rd (sdl-read-safe-file root "bench/verify/acr/README.md"))
@@ -1131,8 +1297,19 @@
                    ((eq (car ar-rd) 'ok)
                     (reverse (sdl-check-acr-readme-loop (s/split-lines (str (cdr ar-rd))) 1 nil nil t nil
                                acr-pub nil)))
-                   (t nil))))
-      (append e-cli (append e-rm (append e-ox (append e-bm (append e-dr e-ar)))))))
+                   (t nil)))
+           (e-mg (sdl-check-pillar-doc root "docs/MEDIA-GUIDE.md" "media" "bench/verify/media/"
+                   (at med-v 1) (at med-v 2)))
+           (e-wf (sdl-check-pillar-doc root "docs/WHY-ALIEN-IS-FAST.md" "why_media" "bench/verify/media/"
+                   (at med-v 1) (at med-v 2)))
+           (e-dg (sdl-check-pillar-doc root "docs/ALIEN-OS-DESKTOP-GUIDE.md" "os_ui"
+                   "AlienOS Desktop (verify-os-ui)" (at ui-cnt 0) (at ui-cnt 1))))
+      (append e-cli
+        (append e-rm
+          (append e-ox
+            (append e-bm
+              (append e-dr
+                (append e-ar (append e-mg (append e-wf e-dg))))))))))
 
   ;; Verifies bench/verify/** and lib/{browser,touch}/ Lean 4 proof counts against docs.
   (def sdl-check-lean-inventory ((root str)) -> (list str) (!fs-ro !try)
