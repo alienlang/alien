@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 181 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_sw_rewrite_pfx/11, xa_be_a64_sw_dead_lbls/6, xa_be_a64_sw_drop_dead_exits/4, xa_be_a64_sw_scan_pure_loop/6, xa_be_a64_sw_find_lbl_tail/2, xa_be_a64_sw_classify_loop_tgts/9, xa_be_a64_sw_alloc_lbl_map/4, xa_be_a64_sw_clone_loop_insns/3, xa_be_a64_sw_emit_loop_exits/6, xa_be_a64_sw_emit_loop_frs/4, xa_be_a64_sw_try_pure_loop/7, xa_be_a64_tco_fn_ok_p/3, xa_be_a64_tco_match_epi/5, xa_be_a64_tco_collect_epis/2, xa_be_a64_tco_rewrite/4, xa_be_a64_tco_rt_ok_p/1, xa_be_a64_peep_sibling_tco/4, xa_be_a64_ccsw_cold_callee_p/1, xa_be_a64_ccsw_reads_flags_p/1, xa_be_a64_ccsw_setup_ok_p/4, xa_be_a64_ccsw_parse_cold_blk/8, xa_be_a64_ccsw_match_hot_epi/2, xa_be_a64_ccsw_partition/5, xa_be_a64_ccsw_rt_arg_mask/1, xa_be_a64_ccsw_items_mask/3, xa_be_a64_ccsw_insns_mask/3, xa_be_a64_ccsw_entry_copies/2, xa_be_a64_ccsw_cs_list/3, xa_be_a64_ccsw_assign/5, xa_be_a64_ccsw_solve_cold_lives/6, xa_be_a64_ccsw_find_bl_live/3, xa_be_a64_ccsw_extract_bl_lives/7, xa_be_a64_ccsw_cold_lbl_set/2, xa_be_a64_ccsw_slot_pairs/5, xa_be_a64_ccsw_emit_saves/2, xa_be_a64_ccsw_emit_loads/2, xa_be_a64_ccsw_emit_nils/3, xa_be_a64_ccsw_subst_list/3, xa_be_a64_ccsw_emit_bridge_a/7, xa_be_a64_ccsw_bl/2, xa_be_a64_ccsw_emit_items/9, xa_be_a64_cold_call_sw_ex/7, xa_be_a64_cold_call_sw/6, xa_be_a64_shrink_wrap/5, xa_be_a64_jtbl_reg_bref/5, xa_be_a64_jtbl_reg_arms/5, xa_be_a64_collect_jtbl_blks/7, xa_be_a64_find_shared_epi/7, xa_be_a64_emit_fn_body_ex/17, xa_be_a64_emit_fn_body/14, xa_be_a64_sv_scan_blks/5, xa_be_a64_sv_init_loop/4, xa_be_a64_sv_deps_ok_p/2, xa_be_a64_sv_prune_pass/4, xa_be_a64_sv_fixpoint/2, xa_be_a64_compute_sv_lbls/2, xa_be_a64_peep_sink_cold_mov/1, xa_be_a64_peep_final_reloads/3, xa_be_a64_ra_remat_nhr_ipra/8, xa_be_a64_ra_remat_nhr/6, xa_be_a64_ra_remat_ipra/6, xa_be_a64_ra_remat/5, xa_be_a64_remat_st_loop/3, xa_be_a64_remat_selftest/0, xa_be_a64_compile_fn_with_tgt_sv_nhr_ipra/10, xa_be_a64_compile_fn_ev/7, xa_be_a64_compile_fn_with_tgt_sv_nhr/9, xa_be_a64_compile_fn_with_tgt_ipra/9, xa_be_a64_compile_fn_with_tgt_sv/8, xa_be_a64_compile_fn_with_tgt/7, xa_be_a64_compile_fn_opts/6, xa_be_a64_compile_fn/5, xa_be_a64_build_data_map_loop/2, xa_be_a64_compile_mod_loop_with_tgt/8, xa_be_a64_compile_mod_loop_opts/7, xa_be_a64_compile_mod_loop/6, xa_be_a64_cmod_chunk_init/2, xa_be_a64_cmod_merge_final/10, xa_be_a64_par_take_drop/3, xa_be_a64_par_merge_intern/2, xa_be_a64_par_split_tasks_sv/14, xa_be_a64_par_split_tasks/13, xa_be_a64_par_compile_chunk/1, xa_be_a64_par_merge_res/14, xa_be_a64_compile_mod_par/6, xa_be_a64_compile_fns_packed_loop_sv/9, xa_be_a64_compile_fns_packed_loop_nhr/10, xa_be_a64_compile_fns_packed_loop/8, xa_be_a64_par_compile_packed_chunk/1, xa_be_a64_par_merge_packed_res/14, xa_be_a64_compile_mod_packed_par/6, xa_be_a64_compile_mod_packed_par_nhr/7, xa_be_a64_compile_full_rt_packed/5, xa_be_a64_ast_sv_builtin_p/1, xa_be_a64_ast_sv_push_cond/3, xa_be_a64_ast_sv_push_case/3, xa_be_a64_ast_sv_push_all/3, xa_be_a64_ast_sv_expr_loop/4, xa_be_a64_ast_sv_init/5, xa_be_a64_compute_ast_sv_lbls/3, xa_be_a64_split_fused_chunks_loop/13, xa_be_a64_dedup_refs_loop/3, xa_be_a64_par_fused_chunk_loop/17, xa_be_a64_par_fused_chunk/1, xa_be_a64_par_merge_fused_res/17, xa_be_a64_compile_mod_par_opts/7, xa_be_a64_compile_mod_full_opts/7, xa_be_a64_compile_mod_opts/5, xa_be_a64_compile_mod/4]).
 
@@ -1211,7 +1211,7 @@ xa_be_a64_ccsw_insns_mask(Xs, CallUseM, Mask) ->
             xa_be_a64_ccsw_insns_mask(al_cdr(Xs), CallUseM, M1)
     end.
 
-%% Collect leading entry copies `(mov-rr cs arg_r)` (recording `1 <= arg_r <= 7`, skipping `arg_r == 0`) at start of
+%% Collect leading entry copies `(mov-rr cs arg_r)` (stopping on duplicate `cs`) at start of
 %% `items`, returning `(cons entry-copy-alist remaining-items)`.
 xa_be_a64_ccsw_entry_copies(Items, Acc) ->
     case (Items =:= nil orelse Items =:= []) of
@@ -1222,15 +1222,9 @@ xa_be_a64_ccsw_entry_copies(Items, Acc) ->
                 (al_nth(1, It) >= 19) andalso
                 (al_nth(1, It) =< 25) andalso
                 (al_nth(2, It) >= 0) andalso
-                (al_nth(2, It) =< 7)) of
-                true ->
-                    xa_be_a64_ccsw_entry_copies(
-                        al_cdr(Items),
-                        case (al_nth(2, It) >= 1) of
-                            true -> al_cons(al_cons(al_nth(1, It), al_nth(2, It)), Acc);
-                            false -> Acc
-                        end
-                    );
+                (al_nth(2, It) =< 7) andalso
+                al_null(xa_be_a64_peep_al_get(al_nth(1, It), Acc))) of
+                true -> xa_be_a64_ccsw_entry_copies(al_cdr(Items), al_cons(al_cons(al_nth(1, It), al_nth(2, It)), Acc));
                 false -> al_cons(lists:reverse(Acc), Items)
             end
     end.
@@ -1245,35 +1239,79 @@ xa_be_a64_ccsw_cs_list(M, R, Acc) ->
         end
     end.
 
-%% Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
-%% preferring an entry-copy source `arg_r` when `arg_r` is completely untouched in `rest-mask`. Returns `remap-m` or nil.
-xa_be_a64_ccsw_assign(CsList, EcAl, RestMask, UsedM, RemapM) ->
+%% Bitmask of non-`x0` argument registers (`x1..x7`) read by leading entry copies in `ec-al`.
+% local
+xa_be_a64_ccsw_ec_src_mask(EcAl, M) ->
+    case (EcAl =:= nil orelse EcAl =:= []) of
+        true -> M;
+        false ->
+            R = al_cdr(al_car(EcAl)),
+            xa_be_a64_ccsw_ec_src_mask(
+                al_cdr(EcAl),
+                case (R >= 1) of
+                    true -> (M bor al_wrap((1 bsl (R band 63))));
+                    false -> M
+                end
+            )
+    end.
+
+%% Pass 1 of register assignment: coalesce `cs -> ec` (`1 <= ec <= 7`, dropped as a NOP) when untouched in `rest-mask`.
+% local
+xa_be_a64_ccsw_assign_prefs(CsList, EcAl, RestMask, UsedM, RemapM) ->
     case (CsList =:= nil orelse CsList =:= []) of
-        true -> RemapM;
+        true -> al_cons(UsedM, RemapM);
         false ->
             Cs = al_car(CsList),
             Ec = xa_be_a64_peep_al_get(Cs, EcAl),
-            Pref = case ((not (Ec =:= nil orelse Ec =:= [])) andalso
-                (((RestMask bor UsedM) band al_wrap((1 bsl (Ec band 63)))) =:= 0)) of
-                true -> Ec;
-                false -> -1
-            end,
-            Tr = case (Pref >= 0) of
-                true -> Pref;
-                false -> xa_be_a64_rcs_pick_free((RestMask bor UsedM), [9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1])
-            end,
+            Ok = ((not (Ec =:= nil orelse Ec =:= [])) andalso
+                (Ec >= 1) andalso
+                (((RestMask bor UsedM) band al_wrap((1 bsl (Ec band 63)))) =:= 0)),
+            xa_be_a64_ccsw_assign_prefs(
+                al_cdr(CsList),
+                EcAl,
+                RestMask,
+                case al_truthy(Ok) of
+                    true -> (UsedM bor al_wrap((1 bsl (Ec band 63))));
+                    false -> UsedM
+                end,
+                case al_truthy(Ok) of
+                    true -> al_put(RemapM, Cs, Ec);
+                    false -> RemapM
+                end
+            )
+    end.
+
+%% Pass 2 of register assignment: allocate distinct caller-saved GPRs avoiding `forbid-m` (body + entry-copy sources).
+% local
+xa_be_a64_ccsw_assign_rest(CsList, ForbidM, UsedM, RemapM) ->
+    case (CsList =:= nil orelse CsList =:= []) of
+        true -> RemapM;
+        false -> case maps:is_key(al_car(CsList), RemapM) of
+            true -> xa_be_a64_ccsw_assign_rest(al_cdr(CsList), ForbidM, UsedM, RemapM);
+            false -> Tr = xa_be_a64_rcs_pick_free((ForbidM bor UsedM), [9, 10, 11, 12, 13, 14, 15, 8, 7, 6, 5, 4, 3, 2, 1]),
             case (Tr < 0) of
                 true -> nil;
                 false ->
-                    xa_be_a64_ccsw_assign(
+                    xa_be_a64_ccsw_assign_rest(
                         al_cdr(CsList),
-                        EcAl,
-                        RestMask,
+                        ForbidM,
                         (UsedM bor al_wrap((1 bsl (Tr band 63)))),
-                        al_put(RemapM, Cs, Tr)
+                        al_put(RemapM, al_car(CsList), Tr)
                     )
             end
+        end
     end.
+
+%% Assign distinct unused caller-saved GPRs (`x9..x15, x8..x1`, never `x0`) to each `cs` in `cs-list`,
+%% coalescing self-moves first and keeping fallback targets disjoint from entry-copy source regs. Returns `remap-m` or nil.
+xa_be_a64_ccsw_assign(CsList, EcAl, RestMask, UsedM, RemapM) ->
+    P1 = xa_be_a64_ccsw_assign_prefs(CsList, EcAl, RestMask, UsedM, RemapM),
+    xa_be_a64_ccsw_assign_rest(
+        CsList,
+        (RestMask bor xa_be_a64_ccsw_ec_src_mask(EcAl, 0)),
+        al_car(P1),
+        al_cdr(P1)
+    ).
 
 %% Compute `live_after_bl` for every cold block label in `rest` via exact 29-bit liveness; returns `cold-live-m` or nil
 %% if any callee-saved reg is live at entry or any caller-saved `x1..x17` is live across a cold `bl`.

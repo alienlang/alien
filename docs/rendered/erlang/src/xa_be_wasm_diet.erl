@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 133 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -5852,7 +5852,174 @@ xa_be_wasm_num_vec_params(Fn, Cmod) ->
         false -> #{}
     end.
 
-%% Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+%% Collect AIR parameter names declared as a known ADT in `st0` (`var -> "struct:<adt>"`) under `--strict-types`.
+% local
+xa_be_wasm_adt_params_loop(Aps, Rts, St0, Acc) ->
+    case ((Aps =:= nil orelse Aps =:= []) orelse (Rts =:= nil orelse Rts =:= [])) of
+        true -> Acc;
+        false ->
+            Ap = xa_air_v_param_name(al_car(Aps)),
+            Rt = al_car(Rts),
+            Tn = case is_list(Rt) of
+                true -> string:lowercase(Rt);
+                false -> case (is_atom(Rt) andalso (not (Rt =:= nil orelse Rt =:= []))) of
+                    true -> string:lowercase(al_str(Rt));
+                    false -> nil
+                end
+            end,
+            IsAdt = ((not (Tn =:= nil orelse Tn =:= [])) andalso (not al_null(xa_sb_get_val(("data:" ++ Tn), St0)))),
+            xa_be_wasm_adt_params_loop(
+                al_cdr(Aps),
+                al_cdr(Rts),
+                St0,
+                case al_truthy(IsAdt) of
+                    true -> al_put(Acc, Ap, ("struct:" ++ Tn));
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Return map of parameter names in `fn` statically declared as a known ADT (`var -> "struct:<adt>"`) under `--strict-types`.
+% local
+xa_be_wasm_adt_params(Fn, Cmod) ->
+    Tt = case (Cmod =:= nil orelse Cmod =:= []) of
+        true -> nil;
+        false -> xa_cmod_typtbl(Cmod)
+    end,
+    St0 = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt))
+    end,
+    Grec = case ((not (St0 =:= nil orelse St0 =:= [])) andalso al_truthy(xa_cmod_strict_types_p(Cmod))) of
+        true -> xa_sb_get_val((" ?gfn:" ++ string:lowercase(xa_air_fn_name(Fn))), St0);
+        false -> nil
+    end,
+    case ((is_list(Grec) andalso Grec =/= []) andalso al_pairp(al_car(Grec))) of
+        true -> xa_be_wasm_adt_params_loop(xa_air_fn_params(Fn), al_car(Grec), St0, #{});
+        false -> #{}
+    end.
+
+%% Propagate static ADT var types through `h.refine` within block instructions `i..n-1`.
+% local
+xa_be_wasm_prop_adt_insts(Insts, I, N, Adtp) ->
+    case (I >= N) of
+        true -> Adtp;
+        false ->
+            Ins = xa_air_v_inst_at(Insts, I),
+            Ds = xa_air_inst_dsts(Ins),
+            Args = xa_air_inst_args(Ins),
+            Adtp1 = case ((is_list(Ds) andalso Ds =/= []) andalso
+                al_null(al_cdr(Ds)) andalso
+                (al_str(xa_air_inst_op(Ins)) =:= "h.refine") andalso
+                (is_list(Args) andalso Args =/= []) andalso
+                (xa_air_v_op_tag(al_car(Args)) =:= var)) of
+                true ->
+                    Tkey = maps:get(xa_air_v_op_arg1(al_car(Args)), Adtp, nil),
+                    case (Tkey =:= nil orelse Tkey =:= []) of
+                        true -> Adtp;
+                        false -> al_put(Adtp, xa_air_v_dst_name(al_car(Ds)), Tkey)
+                    end;
+                false -> Adtp
+            end,
+            xa_be_wasm_prop_adt_insts(Insts, al_wrap((I + 1)), N, Adtp1)
+    end.
+
+%% Return common ADT type key if every incoming edge passes `pn` itself or a var with the exact same ADT key in `adtp`.
+% local
+xa_be_wasm_common_adt_key(Iedges, K, Pn, Adtp, Acc) ->
+    case (Iedges =:= nil orelse Iedges =:= []) of
+        true -> Acc;
+        false ->
+            Op = al_nth(K, al_cdr(al_car(Iedges))),
+            case (not ((is_list(Op) andalso Op =/= []) andalso (xa_air_v_op_tag(Op) =:= var))) of
+                true -> nil;
+                false ->
+                    Vn = xa_air_v_op_arg1(Op),
+                    case (Vn =:= Pn) of
+                        true -> xa_be_wasm_common_adt_key(al_cdr(Iedges), K, Pn, Adtp, Acc);
+                        false ->
+                            Tk = maps:get(Vn, Adtp, nil),
+                            case (Tk =:= nil orelse Tk =:= []) of
+                                true -> nil;
+                                false -> case (Acc =:= nil orelse Acc =:= []) of
+                                    true -> xa_be_wasm_common_adt_key(al_cdr(Iedges), K, Pn, Adtp, Tk);
+                                    false -> case (Acc =:= Tk) of
+                                        true -> xa_be_wasm_common_adt_key(al_cdr(Iedges), K, Pn, Adtp, Acc);
+                                        false -> nil
+                                    end
+                                end
+                            end
+                    end
+            end
+    end.
+
+%% Update `adtp` with block parameters `ps` from index `k` that unanimously carry one static ADT type key.
+% local
+xa_be_wasm_bparam_adt_loop(Ps, K, Iedges, Adtp) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Adtp;
+        false ->
+            Pn = xa_air_v_param_name(al_car(Ps)),
+            Tk = case al_null(maps:get(Pn, Adtp, nil)) of
+                true -> xa_be_wasm_common_adt_key(Iedges, K, Pn, Adtp, nil);
+                false -> nil
+            end,
+            xa_be_wasm_bparam_adt_loop(
+                al_cdr(Ps),
+                al_wrap((K + 1)),
+                Iedges,
+                case (Tk =:= nil orelse Tk =:= []) of
+                    true -> Adtp;
+                    false -> al_put(Adtp, Pn, Tk)
+                end
+            )
+    end.
+
+%% One pass propagating static ADT var types across `h.refine` and block params of reachable non-handler blocks.
+% local
+xa_be_wasm_prop_adt_pass(Blks, Bi, Nb, Reach, InCnt, Rincs, Adtp) ->
+    case (Bi >= Nb) of
+        true -> Adtp;
+        false ->
+            B = xa_air_v_blk_at(Blks, Bi),
+            Bn = xa_air_blk_name(B),
+            case al_null(maps:get(Bn, Reach, nil)) of
+                true -> xa_be_wasm_prop_adt_pass(Blks, al_wrap((Bi + 1)), Nb, Reach, InCnt, Rincs, Adtp);
+                false ->
+                    Ps = xa_air_blk_params(B),
+                    Ic = maps:get(Bn, InCnt, nil),
+                    Iedges = case ((Bi =:= 0) orelse
+                        (Ps =:= nil orelse Ps =:= []) orelse
+                        (Ic =:= nil orelse Ic =:= []) orelse
+                        al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(B), "handler"))) of
+                        true -> nil;
+                        false ->
+                            Es = maps:get(Bn, Rincs, nil),
+                            case ((not (Es =:= nil orelse Es =:= [])) andalso (xa_list_len(Es) =:= Ic)) of
+                                true -> Es;
+                                false -> nil
+                            end
+                    end,
+                    Adtp1 = case (Iedges =:= nil orelse Iedges =:= []) of
+                        true -> Adtp;
+                        false -> xa_be_wasm_bparam_adt_loop(Ps, 0, Iedges, Adtp)
+                    end,
+                    Is = xa_air_blk_insts(B),
+                    Adtp2 = xa_be_wasm_prop_adt_insts(Is, 0, xa_air_v_ninsts(Is), Adtp1),
+                    xa_be_wasm_prop_adt_pass(Blks, al_wrap((Bi + 1)), Nb, Reach, InCnt, Rincs, Adtp2)
+            end
+    end.
+
+%% Propagate static ADT var types to fixed point across reachable blocks.
+% local
+xa_be_wasm_prop_adt_vars(Blks, Nb, Reach, InCnt, Rincs, Adtp) ->
+    Adtp1 = xa_be_wasm_prop_adt_pass(Blks, 0, Nb, Reach, InCnt, Rincs, Adtp),
+    case (al_len(Adtp1) > al_len(Adtp)) of
+        true -> xa_be_wasm_prop_adt_vars(Blks, Nb, Reach, InCnt, Rincs, Adtp1);
+        false -> Adtp1
+    end.
+
+%% Look up `(cons adt-key field-type-list)` for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
 % local
 xa_be_wasm_adt_ftypes(TagW, St0) ->
     case ((St0 =:= nil orelse St0 =:= []) orelse (not ((TagW band 7) =:= 0))) of
@@ -5870,15 +6037,15 @@ xa_be_wasm_adt_ftypes(TagW, St0) ->
                             Idx = al_wrap((Tagk - al_car(Dhit))),
                             Vmeta = al_nth(1, Dhit),
                             case ((Idx >= 0) andalso (Idx < xa_list_len(Vmeta))) of
-                                true -> al_nth(3, al_nth(Idx, Vmeta));
+                                true -> al_cons(Dstr, al_nth(3, al_nth(Idx, Vmeta)));
                                 false -> nil
                             end
                     end
             end
     end.
 
-%% Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
-%% (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+%% Collect `(val -> (cons src field0-off))` for `l.load (imm-type "val") src 11` (plain-vec slot 0 -> field 0 at 19)
+%% and `l.load (imm-type "val") src 3` (record slot 0 -> field 0 at 11), plus `(val -> imm-i)` map.
 % local
 xa_be_wasm_collect_tag_loads_insts(Insts, I, N, Lm, Km) ->
     case (I >= N) of
@@ -5902,7 +6069,11 @@ xa_be_wasm_collect_tag_loads_insts(Insts, I, N, Lm, Km) ->
                             Off = xa_air_v_op_arg1(al_nth(2, Args)),
                             ((Off =:= 11) orelse (Off =:= 3))
                         end)) of
-                        true -> al_put(Lm, Dn, xa_air_v_op_arg1(al_nth(1, Args)));
+                        true ->
+                            al_put(Lm, Dn, al_cons(xa_air_v_op_arg1(al_nth(1, Args)), case (xa_air_v_op_arg1(al_nth(2, Args)) =:= 3) of
+    true -> 11;
+    false -> 19
+end));
                         false -> Lm
                     end,
                     Km1 = case ((Op =:= "h.const") andalso
@@ -5997,10 +6168,10 @@ xa_be_wasm_bparam_tag_loads(Blks, Bi, Nb, Reach, InCnt, Rincs, Lm) ->
     end.
 
 %% Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
-%% (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
-%% `(cons 'adt (cons sv ftypes))` or nil.
+%% (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm` and `sv`'s static ADT type in
+%% `adtp` matches `tag-w`), returning `(cons 'fix v)` or `(cons 'adt (cons sv (cons field0-off ftypes)))` or nil.
 % local
-xa_be_wasm_blk_num_guard(Insts, I, N, CondNm, St0, Lm, Bm, Am, Em) ->
+xa_be_wasm_blk_num_guard(Insts, I, N, CondNm, St0, Lm, Adtp, Bm, Am, Em) ->
     case (I >= N) of
         true -> maps:get(CondNm, Em, nil);
         false ->
@@ -6039,6 +6210,7 @@ xa_be_wasm_blk_num_guard(Insts, I, N, CondNm, St0, Lm, Bm, Am, Em) ->
                 true -> al_put(Em, Dn, al_cons(fix, maps:get(xa_air_v_op_arg1(al_car(Args)), Am1, nil)));
                 false -> case (al_truthy(Dn) andalso
                     (not (St0 =:= nil orelse St0 =:= [])) andalso
+                    (not (Adtp =:= nil orelse Adtp =:= [])) andalso
                     (Op =:= "l.eq") andalso
                     al_pairp(al_cdr(Args)) andalso
                     (xa_air_v_op_tag(al_car(Args)) =:= var) andalso
@@ -6048,16 +6220,22 @@ xa_be_wasm_blk_num_guard(Insts, I, N, CondNm, St0, Lm, Bm, Am, Em) ->
                         ((not (Bv =:= nil orelse Bv =:= [])) andalso (not al_null(maps:get(Bv, Lm, nil))))
                     end)) of
                     true -> Bv_1 = maps:get(xa_air_v_op_arg1(al_car(Args)), Bm1, nil),
-                    Sv = maps:get(Bv_1, Lm, nil),
-                    Fts = xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(al_nth(1, Args)), St0),
-                    case (Fts =:= nil orelse Fts =:= []) of
-                        true -> Em;
-                        false -> al_put(Em, Dn, [adt | al_cons(Sv, Fts)])
+                    Lp = maps:get(Bv_1, Lm, nil),
+                    Sv = al_car(Lp),
+                    Boff = al_cdr(Lp),
+                    SvTy = maps:get(Sv, Adtp, nil),
+                    Aft = case (SvTy =:= nil orelse SvTy =:= []) of
+                        true -> nil;
+                        false -> xa_be_wasm_adt_ftypes(xa_air_v_op_arg1(al_nth(1, Args)), St0)
+                    end,
+                    case ((not (Aft =:= nil orelse Aft =:= [])) andalso (al_car(Aft) =:= SvTy)) of
+                        true -> al_put(Em, Dn, [adt | [Sv | al_cons(Boff, al_cdr(Aft))]]);
+                        false -> Em
                     end;
                     false -> Em
                 end
             end,
-            xa_be_wasm_blk_num_guard(Insts, al_wrap((I + 1)), N, CondNm, St0, Lm, Bm1, Am1, Em1)
+            xa_be_wasm_blk_num_guard(Insts, al_wrap((I + 1)), N, CondNm, St0, Lm, Adtp, Bm1, Am1, Em1)
     end.
 
 %% True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
@@ -6116,14 +6294,14 @@ xa_be_wasm_seed_succ_fx(Fg, Sn, Entry, Bn, InCnt, Fxv) ->
 %% Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
 %% plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
 % local
-xa_be_wasm_seed_num_guards(Blks, Bi, Nb, Entry, Reach, InCnt, St0, Lm, Fg, Ag) ->
+xa_be_wasm_seed_num_guards(Blks, Bi, Nb, Entry, Reach, InCnt, St0, Lm, Adtp, Fg, Ag) ->
     case (Bi >= Nb) of
         true -> al_cons(Fg, Ag);
         false ->
             B = xa_air_v_blk_at(Blks, Bi),
             Bn = xa_air_blk_name(B),
             case al_null(maps:get(Bn, Reach, nil)) of
-                true -> xa_be_wasm_seed_num_guards(Blks, al_wrap((Bi + 1)), Nb, Entry, Reach, InCnt, St0, Lm, Fg, Ag);
+                true -> xa_be_wasm_seed_num_guards(Blks, al_wrap((Bi + 1)), Nb, Entry, Reach, InCnt, St0, Lm, Adtp, Fg, Ag);
                 false ->
                     Insts = xa_air_blk_insts(B),
                     Ni = xa_air_v_ninsts(Insts),
@@ -6153,7 +6331,18 @@ xa_be_wasm_seed_num_guards(Blks, Bi, Nb, Entry, Reach, InCnt, St0, Lm, Fg, Ag) -
                         end,
                         Pr0 = case ((not (Tn =:= Entry)) andalso (not (Tn =:= Bn)) andalso (not (Tn =:= Fn)) andalso (Ic =:= 1)) of
                             true ->
-                                G = xa_be_wasm_blk_num_guard(Insts, 0, Ni, xa_air_v_op_arg1(al_car(Targs)), St0, Lm, #{}, #{}, #{}),
+                                G = xa_be_wasm_blk_num_guard(
+                                    Insts,
+                                    0,
+                                    Ni,
+                                    xa_air_v_op_arg1(al_car(Targs)),
+                                    St0,
+                                    Lm,
+                                    Adtp,
+                                    #{},
+                                    #{},
+                                    #{}
+                                ),
                                 case (G =:= nil orelse G =:= []) of
                                     true -> al_cons(Fg, Ag);
                                     false -> case (al_car(G) =:= fix) of
@@ -6182,6 +6371,7 @@ xa_be_wasm_seed_num_guards(Blks, Bi, Nb, Entry, Reach, InCnt, St0, Lm, Fg, Ag) -
                         InCnt,
                         St0,
                         Lm,
+                        Adtp,
                         al_car(Res),
                         al_cdr(Res)
                     )
@@ -6240,22 +6430,26 @@ xa_be_wasm_nm_insts(Insts, I, N, Nvp, Km, Agm, Nm) ->
                                                                                                     true ->
                                                                                                         case (not al_null(maps:get(Srcv, Agm, nil))) of
                                                                                                             true ->
-                                                                                                                case (Off >= 19) of
-                                                                                                                    true ->
-                                                                                                                        case ((al_wrap((Off - 19)) band 7) =:= 0) of
-                                                                                                                            true ->
-                                                                                                                                begin
-                                                                                                                                    Fts = maps:get(Srcv, Agm, nil),
-                                                                                                                                    K = (al_wrap((Off - 19)) bsr 3),
-                                                                                                                                    case (K >= 0) of
-                                                                                                                                        true ->
-                                                                                                                                            case (K < xa_list_len(Fts)) of true -> xa_be_wasm_num_ty_p(al_nth(K, Fts)); false -> nil end;
-                                                                                                                                        false -> nil
-                                                                                                                                    end
-                                                                                                                                end;
-                                                                                                                            false -> nil
-                                                                                                                        end;
-                                                                                                                    false -> nil
+                                                                                                                begin
+                                                                                                                    Age = maps:get(Srcv, Agm, nil),
+                                                                                                                    Boff = al_car(Age),
+                                                                                                                    Fts = al_cdr(Age),
+                                                                                                                    case (Off >= Boff) of
+                                                                                                                        true ->
+                                                                                                                            case ((al_wrap((Off - Boff)) band 7) =:= 0) of
+                                                                                                                                true ->
+                                                                                                                                    begin
+                                                                                                                                        K = (al_wrap((Off - Boff)) bsr 3),
+                                                                                                                                        case (K >= 0) of
+                                                                                                                                            true ->
+                                                                                                                                                case (K < xa_list_len(Fts)) of true -> xa_be_wasm_num_ty_p(al_nth(K, Fts)); false -> nil end;
+                                                                                                                                            false -> nil
+                                                                                                                                        end
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end
                                                                                                                 end;
                                                                                                             false -> nil
                                                                                                         end;
@@ -6296,27 +6490,31 @@ xa_be_wasm_nm_insts(Insts, I, N, Nvp, Km, Agm, Nm) ->
                                                                                                                     true ->
                                                                                                                         case (not al_null(maps:get(Srcv_1, Agm, nil))) of
                                                                                                                             true ->
-                                                                                                                                case (xa_air_v_op_tag(al_nth(2, Args)) =:= var) of
+                                                                                                                                case (al_car(maps:get(Srcv_1, Agm, nil)) =:= 19) of
                                                                                                                                     true ->
-                                                                                                                                        begin
-                                                                                                                                            Iv = maps:get(xa_air_v_op_arg1(al_nth(2, Args)), Km, nil),
-                                                                                                                                            case is_number(Iv) of
-                                                                                                                                                true ->
-                                                                                                                                                    case (Iv >= 1) of
+                                                                                                                                        case (xa_air_v_op_tag(al_nth(2, Args)) =:= var) of
+                                                                                                                                            true ->
+                                                                                                                                                begin
+                                                                                                                                                    Iv = maps:get(xa_air_v_op_arg1(al_nth(2, Args)), Km, nil),
+                                                                                                                                                    case is_number(Iv) of
                                                                                                                                                         true ->
-                                                                                                                                                            begin
-                                                                                                                                                                Fts_1 = maps:get(Srcv_1, Agm, nil),
-                                                                                                                                                                K_1 = al_wrap((Iv - 1)),
-                                                                                                                                                                case (K_1 < xa_list_len(Fts_1)) of
-                                                                                                                                                                    true ->
-                                                                                                                                                                        xa_be_wasm_num_ty_p(al_nth(K_1, Fts_1));
-                                                                                                                                                                    false -> nil
-                                                                                                                                                                end
+                                                                                                                                                            case (Iv >= 1) of
+                                                                                                                                                                true ->
+                                                                                                                                                                    begin
+                                                                                                                                                                        Fts_1 = al_cdr(maps:get(Srcv_1, Agm, nil)),
+                                                                                                                                                                        K_1 = al_wrap((Iv - 1)),
+                                                                                                                                                                        case (K_1 < xa_list_len(Fts_1)) of
+                                                                                                                                                                            true ->
+                                                                                                                                                                                xa_be_wasm_num_ty_p(al_nth(K_1, Fts_1));
+                                                                                                                                                                            false -> nil
+                                                                                                                                                                        end
+                                                                                                                                                                    end;
+                                                                                                                                                                false -> nil
                                                                                                                                                             end;
                                                                                                                                                         false -> nil
-                                                                                                                                                    end;
-                                                                                                                                                false -> nil
-                                                                                                                                            end
+                                                                                                                                                    end
+                                                                                                                                                end;
+                                                                                                                                            false -> nil
                                                                                                                                         end;
                                                                                                                                     false -> nil
                                                                                                                                 end;
@@ -6714,7 +6912,12 @@ xa_be_wasm_spec_f64_fns(Fns, Cmod, St0, Acc) ->
                         Tl = xa_be_wasm_collect_tag_loads_blks(Blks, 0, Nb, Reach, #{}, #{}),
                         Lm = xa_be_wasm_bparam_tag_loads(Blks, 0, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), al_car(Tl)),
                         Km = al_cdr(Tl),
-                        Gs = xa_be_wasm_seed_num_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), St0, Lm, #{}, #{}),
+                        Adtp0 = xa_be_wasm_adt_params(Fn, Cmod),
+                        Adtp = case (al_len(Adtp0) =:= 0) of
+                            true -> Adtp0;
+                            false -> xa_be_wasm_prop_adt_vars(Blks, Nb, Reach, al_nth(0, Rcfg), al_nth(2, Rcfg), Adtp0)
+                        end,
+                        Gs = xa_be_wasm_seed_num_guards(Blks, 0, Nb, Entry, Reach, al_nth(0, Rcfg), St0, Lm, Adtp, #{}, #{}),
                         FgEff = xa_be_wasm_compute_eff(Blks, Nb, Entry, Reach, al_nth(1, Rcfg), al_car(Gs)),
                         AgEff = case (al_len(al_cdr(Gs)) =:= 0) of
                             true -> #{};

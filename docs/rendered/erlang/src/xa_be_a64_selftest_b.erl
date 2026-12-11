@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 61 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 62 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0, xa_be_a64_scalar_dens_selftest/0]).
+-export([xa_be_a64_parcopy_mixed_selftest/0, xa_be_a64_cmp0_tst_case/1, xa_be_a64_shcmp_reuse_selftest/0, xa_be_a64_cmp0_tst_selftest/0, xa_be_a64_r11_nil_bump/3, xa_be_a64_r11_nil_mark/3, xa_be_a64_r11_nil_walk/4, xa_be_a64_r11_nil_once_p/3, xa_be_a64_r11_nil_exact_p/2, xa_be_a64_r11_nil_sweep/2, xa_be_a64_r11_nops/2, xa_be_a64_r11_select_edge_p/0, xa_be_a64_r11_rotate_edge_p/0, xa_be_a64_r11_addr_edge_p/0, xa_be_a64_r11_reload_edge_p/0, xa_be_a64_r11_peep_edge_selftest/0, xa_be_a64_r6_codegen_selftest/0, xa_be_a64_pad_reloads_roots_scan/2, xa_be_a64_pad_reloads_roots_p/2, xa_be_a64_r12_selftest/0, xa_be_a64_ccsw_ec_clobber_selftest/0, xa_be_a64_selftest/0, xa_be_a64_raw_mv_peep_selftest/0, xa_be_a64_rotate_selftest/0, xa_be_a64_mmio_selftest/0, xa_be_a64_w13a_fn_src/3, xa_be_a64_w13a_fn/3, xa_be_a64_w13a_op_flags/3, xa_be_a64_w13a_op_flags_insts/3, xa_be_a64_w13a_call_flags/3, xa_be_a64_w13a_csp_is_p/4, xa_be_a64_w13a_mir_checks/0, xa_be_a64_w13a_compile/2, xa_be_a64_w13a_emit_checks/0, xa_be_a64_w13a_ev_fixture/0, xa_be_a64_w13a_ev_checks/0, xa_be_a64_w13a_csp_selftest/0, xa_be_a64_w256_selftest/0, xa_be_a64_scalar_dens_selftest/0]).
 
 %% Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
 %% instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
@@ -1393,6 +1393,185 @@ xa_be_a64_r16_branch_selftest() ->
         false -> nil
     end.
 
+%% Verify `xa-be-a64-cold-call-sw` never clobbers a later entry-copy source register (`x1..x7`)
+%% when remapping an earlier callee-saved register (e.g. `(mov-rr 19 0) (mov-rr 20 7)`).
+xa_be_a64_ccsw_ec_clobber_selftest() ->
+    Fr2 = al_vec([
+        'a64-frame',
+        nil,
+        nil,
+        0,
+        0,
+        0,
+        0,
+        nil,
+        [["x19" | -16], ["x20" | -24]],
+        nil,
+        nil,
+        nil,
+        -48,
+        -64,
+        -80,
+        -96,
+        32,
+        nil,
+        nil,
+        nil,
+        nil,
+        0,
+        0,
+        nil,
+        24,
+        nil,
+        0,
+        nil
+    ]),
+    Fr3 = al_vec([
+        'a64-frame',
+        nil,
+        nil,
+        0,
+        0,
+        0,
+        0,
+        nil,
+        [["x19" | -16], ["x20" | -24], ["x21" | -32]],
+        nil,
+        nil,
+        nil,
+        -48,
+        -64,
+        -80,
+        -96,
+        32,
+        nil,
+        nil,
+        nil,
+        nil,
+        0,
+        0,
+        nil,
+        32,
+        nil,
+        0,
+        nil
+    ]),
+    Body = [
+        ['add-i', 8, 1, 1],
+        ['add-i', 9, 2, 1],
+        ['add-i', 10, 3, 1],
+        ['add-i', 11, 4, 1],
+        ['add-i', 12, 4, 2],
+        ['add-r', 13, 8, 9],
+        ['add-r', 14, 10, 11],
+        ['add-r', 15, 12, 13],
+        ['add-r', 0, 14, 15],
+        [cbnz, 1, 99]
+    ],
+    Ir2 = xa_append_fast(
+        [
+            [lbl, "ccsw_ec2"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            ['stur-x', 31, 29, -8],
+            ['stur-x', 19, 29, -16],
+            ['stur-x', 20, 29, -24],
+            ['mov-rr', 19, 0],
+            ['mov-rr', 20, 7]
+        ],
+        xa_append_fast(
+            Body,
+            [
+                ['add-r', 0, 19, 20],
+                ['str-x', 31, 28, 224],
+                ['ldur-x', 19, 29, -16],
+                ['ldur-x', 20, 29, -24],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret],
+                [lbl, 99],
+                ['mov-rr', 0, 19],
+                ['mov-rr', 1, 20],
+                [bl, "rt_add2"],
+                ['add-r', 0, 0, 19],
+                ['add-r', 0, 0, 20],
+                ['str-x', 31, 28, 224],
+                ['ldur-x', 19, 29, -16],
+                ['ldur-x', 20, 29, -24],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]
+        )
+    ),
+    Out2 = xa_be_a64_cold_call_sw(Ir2, Fr2, nil, nil, nil, xa_cmod_new()),
+    Ok2 = case al_truthy(xa_be_a64_ir_has_exact_op_p(Out2, ['mov-rr', 6, 0])) of
+        true ->
+            case (not al_truthy(xa_be_a64_ir_has_exact_op_p(Out2, ['mov-rr', 7, 0]))) of
+                true ->
+                    case (not al_truthy(xa_be_a64_ir_has_exact_op_p(Out2, ['mov-rr', 6, 7]))) of
+                        true ->
+                            xa_be_a64_ir_has_exact_op_p(Out2, ['add-r', 0, 6, 7]);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Ir3 = xa_append_fast(
+        [
+            [lbl, "ccsw_ec3"],
+            ['stp-pre', 29, 30, 31, -2],
+            ['mov-rr', 29, 31],
+            ['sub-i', 31, 31, 32],
+            ['stur-x', 31, 29, -8],
+            ['stur-x', 19, 29, -16],
+            ['stur-x', 20, 29, -24],
+            ['stur-x', 21, 29, -32],
+            ['mov-rr', 19, 0],
+            ['mov-rr', 20, 7],
+            ['mov-rr', 21, 7]
+        ],
+        xa_append_fast(
+            Body,
+            [
+                ['add-r', 0, 19, 20],
+                ['add-r', 0, 0, 21],
+                ['str-x', 31, 28, 224],
+                ['ldur-x', 19, 29, -16],
+                ['ldur-x', 20, 29, -24],
+                ['ldur-x', 21, 29, -32],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret],
+                [lbl, 99],
+                ['mov-rr', 0, 19],
+                ['mov-rr', 1, 20],
+                [bl, "rt_add2"],
+                ['add-r', 0, 0, 21],
+                ['str-x', 31, 28, 224],
+                ['ldur-x', 19, 29, -16],
+                ['ldur-x', 20, 29, -24],
+                ['ldur-x', 21, 29, -32],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]
+        )
+    ),
+    Out3 = xa_be_a64_cold_call_sw(Ir3, Fr3, nil, nil, nil, xa_cmod_new()),
+    Ok3 = case (not al_truthy(xa_be_a64_ir_has_exact_op_p(Out3, ['mov-rr', 7, 0]))) of
+        true ->
+            case al_truthy(xa_be_a64_ir_has_exact_op_p(Out3, ['mov-rr', 6, 0])) of
+                true ->
+                    xa_be_a64_ir_has_exact_op_p(Out3, ['mov-rr', 5, 7]);
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok2) of true -> Ok3; false -> nil end.
+
 %% Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 %% full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 xa_be_a64_selftest() ->
@@ -1534,6 +1713,7 @@ xa_be_a64_selftest() ->
         al_truthy(xa_be_a64_cmp0_tst_selftest()) andalso
         al_truthy(xa_be_a64_shcmp_reuse_selftest()) andalso
         al_truthy(xa_be_a64_r12_selftest()) andalso
+        al_truthy(xa_be_a64_ccsw_ec_clobber_selftest()) andalso
         is_list(xa_be_a64_leaf_selftest()) andalso
         al_null(al_car(BadChk)) andalso
         al_null(al_car(BadBig)) andalso

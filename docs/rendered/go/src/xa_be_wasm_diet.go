@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -9329,7 +9329,169 @@ func xaBeWasmNumVecParams(fn any, cmod any) any {
 	}
 }
 
-// Look up ADT variant field-type list for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
+// Collect AIR parameter names declared as a known ADT in `st0` (`var -> "struct:<adt>"`) under `--strict-types`.
+// local
+func xaBeWasmAdtParamsLoop(aps any, rts any, st0 any, acc any) any {
+	if ((aps == nil) || (rts == nil)) {
+		return acc
+	} else {
+		ap := xaAirVParamName(alHead(aps))
+		rt := alHead(rts)
+		tn := func() any {
+			if stringp(rt) {
+				return stringDowncase(rt)
+			} else if (symbolp(rt) && (!(rt == nil))) {
+				return stringDowncase(alStr(rt))
+			} else {
+				return nil
+			}
+		}()
+		isAdt := ((!(tn == nil)) && (!(xaSbGetVal(alCat("data:", tn), st0) == nil)))
+		return xaBeWasmAdtParamsLoop(
+			alTail(aps),
+			alTail(rts),
+			st0,
+			func() any { if alTruthy(isAdt) { return alPut(acc, ap, alCat("struct:", tn)) }; return acc }(),
+		)
+	}
+}
+
+// Return map of parameter names in `fn` statically declared as a known ADT (`var -> "struct:<adt>"`) under `--strict-types`.
+// local
+func xaBeWasmAdtParams(fn any, cmod any) any {
+	tt := func() any { if (cmod == nil) { return nil }; return xaCmodTyptbl(cmod) }()
+	st0 := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	grec := func() any { if ((!(st0 == nil)) && alTruthy(xaCmodStrictTypesP(cmod))) { return xaSbGetVal(alCat(" ?gfn:", stringDowncase(xaAirFnName(fn))), st0) }; return nil }()
+	if (pairp(grec) && pairp(alHead(grec))) {
+		return xaBeWasmAdtParamsLoop(xaAirFnParams(fn), alHead(grec), st0, map[any]any{})
+	} else {
+		return map[any]any{}
+	}
+}
+
+// Propagate static ADT var types through `h.refine` within block instructions `i..n-1`.
+// local
+func xaBeWasmPropAdtInsts(insts any, i any, n any, adtp any) any {
+	if (i >= n) {
+		return adtp
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		ds := xaAirInstDsts(ins)
+		args := xaAirInstArgs(ins)
+		adtp1 := func() any {
+			if (pairp(ds) &&
+				(alTail(ds) == nil) &&
+				alEqual(alStr(xaAirInstOp(ins)), "h.refine") &&
+				pairp(args) &&
+				alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
+				tkey := alGet(adtp, xaAirVOpArg1(alHead(args)))
+				if (tkey == nil) {
+					return adtp
+				} else {
+					return alPut(adtp, xaAirVDstName(alHead(ds)), tkey)
+				}
+			} else {
+				return adtp
+			}
+		}()
+		return xaBeWasmPropAdtInsts(insts, alWrap((i + 1)), n, adtp1)
+	}
+}
+
+// Return common ADT type key if every incoming edge passes `pn` itself or a var with the exact same ADT key in `adtp`.
+// local
+func xaBeWasmCommonAdtKey(iedges any, k any, pn any, adtp any, acc any) any {
+	if (iedges == nil) {
+		return acc
+	} else {
+		op := nth(k, alTail(alHead(iedges)))
+		if (!(pairp(op) && alEq(xaAirVOpTag(op), alSym("var")))) {
+			return nil
+		} else {
+			vn := xaAirVOpArg1(op)
+			if alEqual(vn, pn) {
+				return xaBeWasmCommonAdtKey(alTail(iedges), k, pn, adtp, acc)
+			} else {
+				tk := alGet(adtp, vn)
+				if (tk == nil) {
+					return nil
+				} else if (acc == nil) {
+					return xaBeWasmCommonAdtKey(alTail(iedges), k, pn, adtp, tk)
+				} else if alEqual(acc, tk) {
+					return xaBeWasmCommonAdtKey(alTail(iedges), k, pn, adtp, acc)
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Update `adtp` with block parameters `ps` from index `k` that unanimously carry one static ADT type key.
+// local
+func xaBeWasmBparamAdtLoop(ps any, k any, iedges any, adtp any) any {
+	if (ps == nil) {
+		return adtp
+	} else {
+		pn := xaAirVParamName(alHead(ps))
+		tk := func() any { if (alGet(adtp, pn) == nil) { return xaBeWasmCommonAdtKey(iedges, k, pn, adtp, nil) }; return nil }()
+		return xaBeWasmBparamAdtLoop(
+			alTail(ps),
+			alWrap((k + 1)),
+			iedges,
+			func() any { if (tk == nil) { return adtp }; return alPut(adtp, pn, tk) }(),
+		)
+	}
+}
+
+// One pass propagating static ADT var types across `h.refine` and block params of reachable non-handler blocks.
+// local
+func xaBeWasmPropAdtPass(blks any, bi any, nb any, reach any, inCnt any, rincs any, adtp any) any {
+	if (bi >= nb) {
+		return adtp
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		bn := xaAirBlkName(b)
+		if (alGet(reach, bn) == nil) {
+			return xaBeWasmPropAdtPass(blks, alWrap((bi + 1)), nb, reach, inCnt, rincs, adtp)
+		} else {
+			ps := xaAirBlkParams(b)
+			ic := alGet(inCnt, bn)
+			iedges := func() any {
+				if ((bi == 0) ||
+					(ps == nil) ||
+					(ic == nil) ||
+					alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(b), "handler"))) {
+					return nil
+				} else {
+					es := alGet(rincs, bn)
+					if ((!(es == nil)) && (xaListLen(es) == ic)) {
+						return es
+					} else {
+						return nil
+					}
+				}
+			}()
+			adtp1 := func() any { if (iedges == nil) { return adtp }; return xaBeWasmBparamAdtLoop(ps, 0, iedges, adtp) }()
+			is := xaAirBlkInsts(b)
+			adtp2 := xaBeWasmPropAdtInsts(is, 0, xaAirVNinsts(is), adtp1)
+			return xaBeWasmPropAdtPass(blks, alWrap((bi + 1)), nb, reach, inCnt, rincs, adtp2)
+		}
+	}
+}
+
+// Propagate static ADT var types to fixed point across reachable blocks.
+// local
+func xaBeWasmPropAdtVars(blks any, nb any, reach any, inCnt any, rincs any, adtp any) any {
+	adtp1 := xaBeWasmPropAdtPass(blks, 0, nb, reach, inCnt, rincs, adtp)
+	if (alLen(adtp1) > alLen(adtp)) {
+		return xaBeWasmPropAdtVars(blks, nb, reach, inCnt, rincs, adtp1)
+	} else {
+		return adtp1
+	}
+}
+
+// Look up `(cons adt-key field-type-list)` for tagged fixnum `tag-w` (`tagk = tag-w >> 3`) in `st0`, else nil.
 // local
 func xaBeWasmAdtFtypes(tagW any, st0 any) any {
 	if ((st0 == nil) || (!((tagW & 7) == 0))) {
@@ -9347,7 +9509,7 @@ func xaBeWasmAdtFtypes(tagW any, st0 any) any {
 				idx := alWrap((tagk - alHead(dhit)))
 				vmeta := nth(1, dhit)
 				if ((idx >= 0) && (idx < xaListLen(vmeta))) {
-					return nth(3, nth(idx, vmeta))
+					return alCons(dstr, nth(3, nth(idx, vmeta)))
 				} else {
 					return nil
 				}
@@ -9356,8 +9518,8 @@ func xaBeWasmAdtFtypes(tagW any, st0 any) any {
 	}
 }
 
-// Collect `(val -> src-vec)` map for `l.load (imm-type "val") src 11` (plain-vec slot 0) and `l.load (imm-type "val") src 3`
-// (record slot 0; excludes `(len v)` which is `l.load (imm-type "i64") src 3`), plus `(val -> imm-i)` map.
+// Collect `(val -> (cons src field0-off))` for `l.load (imm-type "val") src 11` (plain-vec slot 0 -> field 0 at 19)
+// and `l.load (imm-type "val") src 3` (record slot 0 -> field 0 at 11), plus `(val -> imm-i)` map.
 // local
 func xaBeWasmCollectTagLoadsInsts(insts any, i any, n any, lm any, km any) any {
 	if (i >= n) {
@@ -9382,7 +9544,7 @@ func xaBeWasmCollectTagLoadsInsts(insts any, i any, n any, lm any, km any) any {
 						off := xaAirVOpArg1(nth(2, args))
 						return (alEqual(off, 11) || alEqual(off, 3))
 					}())) {
-					return alPut(lm, dn, xaAirVOpArg1(nth(1, args)))
+					return alPut(lm, dn, alCons(xaAirVOpArg1(nth(1, args)), func() any { if alEqual(xaAirVOpArg1(nth(2, args)), 3) { return 11 }; return 19 }()))
 				} else {
 					return lm
 				}
@@ -9478,10 +9640,10 @@ func xaBeWasmBparamTagLoads(blks any, bi any, nb any, reach any, inCnt any, rinc
 }
 
 // Scan block instructions for tag-0 fixnum guard (`(l.eq (l.and (l.val.bits v) 7) 0)`) or ADT variant tag check
-// (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm`), returning `(cons 'fix v)` or
-// `(cons 'adt (cons sv ftypes))` or nil.
+// (`(l.eq (l.val.bits tag_v) tag-w)` where `tag_v` is a slot-0 load of `sv` in `lm` and `sv`'s static ADT type in
+// `adtp` matches `tag-w`), returning `(cons 'fix v)` or `(cons 'adt (cons sv (cons field0-off ftypes)))` or nil.
 // local
-func xaBeWasmBlkNumGuard(insts any, i any, n any, condNm any, st0 any, lm any, bm any, am any, em any) any {
+func xaBeWasmBlkNumGuard(insts any, i any, n any, condNm any, st0 any, lm any, adtp any, bm any, am any, em any) any {
 	if (i >= n) {
 		return alGet(em, condNm)
 	} else {
@@ -9524,6 +9686,7 @@ func xaBeWasmBlkNumGuard(insts any, i any, n any, condNm any, st0 any, lm any, b
 				return alPut(em, dn, alCons(alSym("fix"), alGet(am1, xaAirVOpArg1(alHead(args)))))
 			} else if (alTruthy(dn) &&
 				(!(st0 == nil)) &&
+				(!(adtp == nil)) &&
 				alEqual(op, "l.eq") &&
 				pairp(alTail(args)) &&
 				alEq(xaAirVOpTag(alHead(args)), alSym("var")) &&
@@ -9533,18 +9696,21 @@ func xaBeWasmBlkNumGuard(insts any, i any, n any, condNm any, st0 any, lm any, b
 					return ((!(bv == nil)) && (!(alGet(lm, bv) == nil)))
 				}())) {
 				bv := alGet(bm1, xaAirVOpArg1(alHead(args)))
-				sv := alGet(lm, bv)
-				fts := xaBeWasmAdtFtypes(xaAirVOpArg1(nth(1, args)), st0)
-				if (fts == nil) {
-					return em
+				lp := alGet(lm, bv)
+				sv := alHead(lp)
+				boff := alTail(lp)
+				svTy := alGet(adtp, sv)
+				aft := func() any { if (svTy == nil) { return nil }; return xaBeWasmAdtFtypes(xaAirVOpArg1(nth(1, args)), st0) }()
+				if ((!(aft == nil)) && alEqual(alHead(aft), svTy)) {
+					return alPut(em, dn, alCons(alSym("adt"), alCons(sv, alCons(boff, alTail(aft)))))
 				} else {
-					return alPut(em, dn, alCons(alSym("adt"), alCons(sv, fts)))
+					return em
 				}
 			} else {
 				return em
 			}
 		}()
-		return xaBeWasmBlkNumGuard(insts, alWrap((i + 1)), n, condNm, st0, lm, bm1, am1, em1)
+		return xaBeWasmBlkNumGuard(insts, alWrap((i + 1)), n, condNm, st0, lm, adtp, bm1, am1, em1)
 	}
 }
 
@@ -9604,14 +9770,14 @@ func xaBeWasmSeedSuccFx(fg any, sn any, entry any, bn any, inCnt any, fxv any) a
 // Seed single-predecessor true-branch targets with tag-0 fixnum guards (`fg`) and ADT variant guards (`ag`),
 // plus single-predecessor successors of blocks calling trapping `rt_b_fx_*` comparisons (never the block entry itself).
 // local
-func xaBeWasmSeedNumGuards(blks any, bi any, nb any, entry any, reach any, inCnt any, st0 any, lm any, fg any, ag any) any {
+func xaBeWasmSeedNumGuards(blks any, bi any, nb any, entry any, reach any, inCnt any, st0 any, lm any, adtp any, fg any, ag any) any {
 	if (bi >= nb) {
 		return alCons(fg, ag)
 	} else {
 		b := xaAirVBlkAt(blks, bi)
 		bn := xaAirBlkName(b)
 		if (alGet(reach, bn) == nil) {
-			return xaBeWasmSeedNumGuards(blks, alWrap((bi + 1)), nb, entry, reach, inCnt, st0, lm, fg, ag)
+			return xaBeWasmSeedNumGuards(blks, alWrap((bi + 1)), nb, entry, reach, inCnt, st0, lm, adtp, fg, ag)
 		} else {
 			insts := xaAirBlkInsts(b)
 			ni := xaAirVNinsts(insts)
@@ -9644,6 +9810,7 @@ func xaBeWasmSeedNumGuards(blks any, bi any, nb any, entry any, reach any, inCnt
 								xaAirVOpArg1(alHead(targs)),
 								st0,
 								lm,
+								adtp,
 								map[any]any{},
 								map[any]any{},
 								map[any]any{},
@@ -9677,6 +9844,7 @@ func xaBeWasmSeedNumGuards(blks any, bi any, nb any, entry any, reach any, inCnt
 				inCnt,
 				st0,
 				lm,
+				adtp,
 				alHead(res),
 				alTail(res),
 			)
@@ -9746,26 +9914,30 @@ func xaBeWasmNmInsts(insts any, i any, n any, nvp any, km any, agm any, nm any) 
 																									return alAnd(
 																										(!(alGet(agm, srcv) == nil)),
 																										func() any {
-																											return alAnd(
-																												(off >= 19),
-																												func() any {
-																													return alAnd(
-																														((alWrap((off - 19)) & 7) == 0),
-																														func() any {
-																															return func() any {
-																																fts := alGet(agm, srcv)
-																																k := alShr(alWrap((off - 19)), 3)
-																																return alAnd(
-																																	(k >= 0),
-																																	func() any {
-																																		return alAnd((k < xaListLen(fts)), func() any { return xaBeWasmNumTyP(nth(k, fts)) })
-																																	},
-																																)
-																															}()
-																														},
-																													)
-																												},
-																											)
+																											return func() any {
+																												age := alGet(agm, srcv)
+																												boff := alHead(age)
+																												fts := alTail(age)
+																												return alAnd(
+																													(off >= boff),
+																													func() any {
+																														return alAnd(
+																															((alWrap((off - boff)) & 7) == 0),
+																															func() any {
+																																return func() any {
+																																	k := alShr(alWrap((off - boff)), 3)
+																																	return alAnd(
+																																		(k >= 0),
+																																		func() any {
+																																			return alAnd((k < xaListLen(fts)), func() any { return xaBeWasmNumTyP(nth(k, fts)) })
+																																		},
+																																	)
+																																}()
+																															},
+																														)
+																													},
+																												)
+																											}()
 																										},
 																									)
 																								},
@@ -9812,26 +9984,31 @@ func xaBeWasmNmInsts(insts any, i any, n any, nvp any, km any, agm any, nm any) 
 																													(!(alGet(agm, srcv) == nil)),
 																													func() any {
 																														return alAnd(
-																															alEq(xaAirVOpTag(nth(2, args)), alSym("var")),
+																															(alHead(alGet(agm, srcv)) == 19),
 																															func() any {
-																																return func() any {
-																																	iv := alGet(km, xaAirVOpArg1(nth(2, args)))
-																																	return alAnd(
-																																		numberp(iv),
-																																		func() any {
+																																return alAnd(
+																																	alEq(xaAirVOpTag(nth(2, args)), alSym("var")),
+																																	func() any {
+																																		return func() any {
+																																			iv := alGet(km, xaAirVOpArg1(nth(2, args)))
 																																			return alAnd(
-																																				(iv >= 1),
+																																				numberp(iv),
 																																				func() any {
-																																					return func() any {
-																																						fts := alGet(agm, srcv)
-																																						k := alWrap((iv - 1))
-																																						return alAnd((k < xaListLen(fts)), func() any { return xaBeWasmNumTyP(nth(k, fts)) })
-																																					}()
+																																					return alAnd(
+																																						(iv >= 1),
+																																						func() any {
+																																							return func() any {
+																																								fts := alTail(alGet(agm, srcv))
+																																								k := alWrap((iv - 1))
+																																								return alAnd((k < xaListLen(fts)), func() any { return xaBeWasmNumTyP(nth(k, fts)) })
+																																							}()
+																																						},
+																																					)
 																																				},
 																																			)
-																																		},
-																																	)
-																																}()
+																																		}()
+																																	},
+																																)
 																															},
 																														)
 																													},
@@ -10225,6 +10402,8 @@ func xaBeWasmSpecF64Fns(fns any, cmod any, st0 any, acc any) any {
 					tl := xaBeWasmCollectTagLoadsBlks(blks, 0, nb, reach, map[any]any{}, map[any]any{})
 					lm := xaBeWasmBparamTagLoads(blks, 0, nb, reach, nth(0, rcfg), nth(2, rcfg), alHead(tl))
 					km := alTail(tl)
+					adtp0 := xaBeWasmAdtParams(fn, cmod)
+					adtp := func() any { if (alLen(adtp0) == 0) { return adtp0 }; return xaBeWasmPropAdtVars(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), adtp0) }()
 					gs := xaBeWasmSeedNumGuards(
 						blks,
 						0,
@@ -10234,6 +10413,7 @@ func xaBeWasmSpecF64Fns(fns any, cmod any, st0 any, acc any) any {
 						nth(0, rcfg),
 						st0,
 						lm,
+						adtp,
 						map[any]any{},
 						map[any]any{},
 					)
