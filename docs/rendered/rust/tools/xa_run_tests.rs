@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 173 fns, 0 structs | 90 effectful]
+// [Alien pure view (rust) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -3196,48 +3196,49 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
                 env_s
             ])
         ]
-    );
-    def_(
-        xrt_wave1_core_tail_jobs,
-        repo(need_cd, env_s),
-        vec![
-            xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", vec![
-                repo,
-                need_cd,
-                "p5t4",
-                xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", vec![
-                repo,
-                need_cd,
-                "p6t4",
-                xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", vec![
-                repo,
-                need_cd,
-                "o2licmsroa",
-                xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "o2-gvn-shl3-gcd-opt", "", vec![
-                repo,
-                need_cd,
-                "o2gvnshl3",
-                xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", None),
-                env_s
-            ]),
-            xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", vec![
-                repo,
-                need_cd,
-                "x64uarch",
-                xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", None),
-                env_s
-            ])
-        ]
     )
+}
+
+/// Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+// local
+fn xrt_wave1_core_tail_jobs(repo: Val, need_cd: Val, env_s: Val) -> Val {
+    vec![
+        xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", vec![
+            repo,
+            need_cd,
+            "p5t4",
+            xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", vec![
+            repo,
+            need_cd,
+            "p6t4",
+            xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", vec![
+            repo,
+            need_cd,
+            "o2licmsroa",
+            xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "o2-gvn-shl3-gcd-opt", "", vec![
+            repo,
+            need_cd,
+            "o2gvnshl3",
+            xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "x64-uarch-codegen", "", vec![
+            repo,
+            need_cd,
+            "x64uarch",
+            xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", None),
+            env_s
+        ])
+    ]
 }
 
 /// Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in

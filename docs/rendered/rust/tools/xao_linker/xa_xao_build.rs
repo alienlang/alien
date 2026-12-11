@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 204 fns, 0 structs | 67 effectful]
+// [Alien pure view (rust) | 205 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -4296,14 +4296,14 @@ fn xal_dbg_extract_maps(tc_mode: String, pos: i64, acc: Vec<XalStrpair>) -> Vec<
     }
 }
 
-/// Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+/// Format `s` as an Alien double-quoted string literal escaping `\`, `"`, `\n`, `\r`, `\t` and dropping raw controls.
 // local
 fn xal_dbg_lisp_str_loop(s: String, i: i64, n: i64, acc: XalStrlist) -> String {
     if (i >= n) {
         concat("\"", bytes_concat(reverse(acc)), "\"")
     } else {
         let c = al_at(s, i);
-        xal_dbg_lisp_str_loop(s, al_wrap((i + 1)), n, (if (c == 92) { cons("\\\\", acc) } else { (if (c == 34) { cons("\\\"", acc) } else { (if (c == 10) { cons("\\n", acc) } else { cons(bytes_byte(c), acc) }) }) }))
+        xal_dbg_lisp_str_loop(s, al_wrap((i + 1)), n, (if (c == 92) { cons("\\\\", acc) } else { (if (c == 34) { cons("\\\"", acc) } else { (if (c == 10) { cons("\\n", acc) } else { (if (c == 13) { cons("\\r", acc) } else { (if (c == 9) { cons("\\t", acc) } else { (if ((c < 32) || (c == 127)) { acc } else { cons(bytes_byte(c), acc) }) }) }) }) }) }))
     }
 }
 
@@ -4384,27 +4384,55 @@ fn xal_dbg_elf_valid_p(bs: Val) -> bool {
     )
 }
 
-/// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+/// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot, placing compiler-side flags after `--`.
 // local
 fn xal_dbg_compile_argv(comp_bin: String, target: String, tc_mode: String, man_path: String, out_elf: String, dbg_spec: String) -> XalStrlist {
     let is_a64 = (target == "aarch64-linux");
     let o2 = xal_o2_mode_p(tc_mode);
     let acr = xal_acr_mode_of(tc_mode);
     let vir = xal_verify_ir_mode_p(tc_mode);
+    let plus = string_find(tc_mode, "+", 0);
+    let tcm = if (plus < 0) {
+        tc_mode
+    } else {
+        (&tc_mode[0..plus] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    };
     let entry = (if (!(acr == "")) { (if al_truthy(&(is_a64)) { "xa-acr-compile-a64-elf-opts" } else { "xa-acr-compile-elf-opts" }) } else { (if al_truthy(&(vir)) { "xa-compile-air-elf-verified" } else { (if al_truthy(&(is_a64)) { "xa-compile-air-a64-elf-dbg" } else { "xa-compile-air-m4b-elf-dbg" }) }) });
-    let args_s = (if (!(acr == "")) { concat("(", (if al_truthy(&(o2)) { "t " } else { "nil " }), (if (acr == "acr-coop") { "nil " } else { "t " }), "nil \"all\" nil ", dbg_spec, ")") } else { (if al_truthy(&(vir)) { concat("(\"all\" t nil nil ", (if al_truthy(&(o2)) { "t " } else { "nil " }), "nil nil ", (if al_truthy(&(is_a64)) { "t " } else { "nil " }), dbg_spec, ")") } else { concat("(\"all\" t nil nil ", (if al_truthy(&(o2)) { "t " } else { "nil " }), "nil nil ", dbg_spec, ")") }) });
+    let args_s = (if (!(acr == "")) { concat("(", (if al_truthy(&(o2)) { "t " } else { "nil " }), (if (acr == "acr-coop") { "nil " } else { "t " }), "nil \"all\" nil ", dbg_spec, ")") } else { (if al_truthy(&(vir)) { concat("(\"all\" t nil t ", (if al_truthy(&(o2)) { "t " } else { "nil " }), "nil nil ", (if al_truthy(&(is_a64)) { "t " } else { "nil " }), dbg_spec, ")") } else { concat("(\"all\" t nil t ", (if al_truthy(&(o2)) { "t " } else { "nil " }), "nil nil ", dbg_spec, ")") }) });
     let b0 = vec![comp_bin, "--call", entry, "--aln-manifest", man_path, "--args", args_s, "--out-elf", out_elf];
-    let b1 = (if (string_find(tc_mode, "strict", 0) >= 0) { append(b0, vec!["--strict-types"]) } else { (if (string_find(tc_mode, "notc", 0) >= 0) { append(b0, vec!["--no-typecheck"]) } else { b0 }) });
-    let b2 = if (string_find(tc_mode, "+fp-contract=fast", 0) >= 0) {
-        append(b1, vec!["--fp-contract=fast"])
+    let b1 = (if (tcm == "strict") { append(b0, vec!["--strict-types"]) } else { (if (tcm == "notc") { append(b0, vec!["--no-typecheck"]) } else { b0 }) });
+    let lse = (if al_truthy(&(is_a64)) { xal_a64_lse_dd_flag(tc_mode) } else { None });
+    let dp = (if al_truthy(&(is_a64)) { xal_a64_dp_dd_flag(tc_mode) } else { None });
+    let fpc = (string_find(tc_mode, "+fp-contract=fast", 0) >= 0);
+    let extra = append(
+        (if al_truthy(&(vir)) { vec!["--verify-ir"] } else { None }),
+        append(
+            (if al_truthy(&(fpc)) { vec!["--fp-contract=fast"] } else { None }),
+            append(
+                (if al_truthy(&(lse)) { vec![lse] } else { None }),
+                (if al_truthy(&(dp)) { vec![dp] } else { None })
+            )
+        )
+    );
+    if al_truthy(&(extra)) {
+        append(b1, cons("--", extra))
     } else {
         b1
-    };
-    let lse = (if al_truthy(&(is_a64)) { xal_a64_lse_dd_flag(tc_mode) } else { None });
-    if al_truthy(&(lse)) {
-        append(b2, vec![lse])
+    }
+}
+
+/// Re-verify every manifest source file still matches its pre-compile digest before publishing to the cache.
+// local
+// !caps: (!fs-ro !try)
+fn xal_dbg_hashes_match_p(ps: XalStrlist, hs: XalStrlist) -> bool {
+    if ps.is_none() {
+        hs.is_none()
+    } else if hs.is_none() {
+        None
+    } else if (xal_read_matching_source(head(ps), head(hs))).is_none() {
+        None
     } else {
-        b2
+        xal_dbg_hashes_match_p(tail(ps), tail(hs))
     }
 }
 
@@ -4497,69 +4525,85 @@ fn xal_dbg_ensure_elf(target: String, abs_paths: XalStrlist, ord_hashes: XalStrl
             let tmp_sha = concat(sha_path, ".tmp.", tag);
             let pmaps = xal_dbg_extract_maps(tc_mode, 0, None);
             let dspec = concat("(", xal_dbg_lisp_str_loop(cwd, 0, cwd.len(), None), " ", xal_dbg_lisp_slist(reverse(abs_paths), None), " () ", xal_dbg_lisp_plist(pmaps, None), " nil)");
-            let _wm = bytes_write_file(bytes_concat(xal_macho_man_lines(abs_paths, None)), tmp_man, 384);
-            let ex = sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "");
-            xa_try(
-                (|| {
-                    sys_unlink(tmp_man)
-                })
-            );
-            if (!(head(ex) == 0)) {
+            let wm_ok = bytes_write_file(bytes_concat(xal_macho_man_lines(abs_paths, None)), tmp_man, 384);
+            if (!al_truthy(&(wm_ok))) {
                 xa_try(
                     (|| {
-                        sys_unlink(tmp_elf)
+                        sys_unlink(tmp_man)
                     })
                 );
-                (None, None, concat("-g ELF64 compile failed: ", nth(2, ex), head(tail(ex))))
+                (None, None, "Cannot write temporary manifest for -g ELF64 build")
             } else {
-                let bs0 = xal_read_input(tmp_elf);
-                if (!al_truthy(&(xal_dbg_elf_valid_p(bs0)))) {
+                let ex = sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "");
+                xa_try(
+                    (|| {
+                        sys_unlink(tmp_man)
+                    })
+                );
+                if (!(head(ex) == 0)) {
                     xa_try(
                         (|| {
                             sys_unlink(tmp_elf)
                         })
                     );
-                    (None, None, "Invalid ELF64 binary emitted for -g build")
+                    (None, None, concat("-g ELF64 compile failed: ", nth(2, ex), head(tail(ex))))
+                } else if (!(al_truthy(&(xal_dbg_hashes_match_p(abs_paths, ord_hashes))))) {
+                    xa_try(
+                        (|| {
+                            sys_unlink(tmp_elf)
+                        })
+                    );
+                    (None, None, "Source changed during -g ELF64 build")
                 } else {
-                    let bs = xal_dbg_patch_bss_size(bs0, bss_size);
-                    if bs.is_none() {
+                    let bs0 = xal_read_input(tmp_elf);
+                    if (!al_truthy(&(xal_dbg_elf_valid_p(bs0)))) {
                         xa_try(
                             (|| {
                                 sys_unlink(tmp_elf)
                             })
                         );
-                        (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                        (None, None, "Invalid ELF64 binary emitted for -g build")
                     } else {
-                        let wrote_p = (if (bss_size == 180224) { true } else { bytes_write_file(bs, tmp_elf, 384) });
-                        let dig = xal_sha256_hex(concat("ELF-DBG-V1\n", dkey, "\n", bs));
-                        let ch_ok = if al_truthy(&(wrote_p)) {
-                            (head(sys_exec(vec!["/bin/chmod", "0600", tmp_elf], "")) == 0)
-                        } else {
-                            None
-                        };
-                        let pub_ok = if al_truthy(&(ch_ok)) {
-                            if al_truthy(&(bytes_write_file(dig, tmp_sha, 384))) {
-                                (if al_truthy(&(sys_rename(tmp_elf, elf_path))) { sys_rename(tmp_sha, sha_path) } else { None })
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        };
-                        if al_truthy(&(pub_ok)) {
-                            (bs, None, None)
-                        } else {
+                        let bs = xal_dbg_patch_bss_size(bs0, bss_size);
+                        if bs.is_none() {
                             xa_try(
                                 (|| {
                                     sys_unlink(tmp_elf)
                                 })
                             );
-                            xa_try(
-                                (|| {
-                                    sys_unlink(tmp_sha)
-                                })
-                            );
-                            (None, None, concat("Cannot publish cached -g ELF64 binary: ", elf_path))
+                            (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                        } else {
+                            let wrote_p = (if (bss_size == 180224) { true } else { bytes_write_file(bs, tmp_elf, 384) });
+                            let dig = xal_sha256_hex(concat("ELF-DBG-V1\n", dkey, "\n", bs));
+                            let ch_ok = if al_truthy(&(wrote_p)) {
+                                (head(sys_exec(vec!["/bin/chmod", "0600", tmp_elf], "")) == 0)
+                            } else {
+                                None
+                            };
+                            let pub_ok = if al_truthy(&(ch_ok)) {
+                                if al_truthy(&(bytes_write_file(dig, tmp_sha, 384))) {
+                                    (if al_truthy(&(sys_rename(tmp_elf, elf_path))) { sys_rename(tmp_sha, sha_path) } else { None })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if al_truthy(&(pub_ok)) {
+                                (bs, None, None)
+                            } else {
+                                xa_try(
+                                    (|| {
+                                        sys_unlink(tmp_elf)
+                                    })
+                                );
+                                xa_try(
+                                    (|| {
+                                        sys_unlink(tmp_sha)
+                                    })
+                                );
+                                (None, None, concat("Cannot publish cached -g ELF64 binary: ", elf_path))
+                            }
                         }
                     }
                 }

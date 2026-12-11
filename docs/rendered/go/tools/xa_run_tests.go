@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 173 fns, 0 structs | 90 effectful]
+// [Alien pure view (go) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -53,6 +53,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -3267,7 +3281,7 @@ func xrtWave1DwarfJobs(repo any, needCd any, envS any) any {
 // Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 // local
 func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any, envS any, envM5b any) any {
-	append(
+	return append(
 		xrtWave1DwarfJobs(repo, needCd, envS),
 		[]any{
 			xrtCmdJob(
@@ -3967,72 +3981,73 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 			),
 		},
 	)
-	return def_2(
-		xrtWave1CoreTailJobs,
-		repo(needCd, envS),
-		[]any{
-			xrtMkJob(
-				alSym("temp-cmd"),
-				"p5-diag-macro-link",
-				"",
-				[]any{
-					repo,
-					needCd,
-					"p5t4",
-					xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
-					envS,
-				},
-			),
-			xrtMkJob(
-				alSym("temp-cmd"),
-				"p6-warn-zero-waiver-xao-dbg",
-				"",
-				[]any{
-					repo,
-					needCd,
-					"p6t4",
-					xrtAlnScript(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nil),
-					envS,
-				},
-			),
-			xrtMkJob(
-				alSym("temp-cmd"),
-				"o2-licm-loopsroa-soundness",
-				"",
-				[]any{
-					repo,
-					needCd,
-					"o2licmsroa",
-					xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
-					envS,
-				},
-			),
-			xrtMkJob(
-				alSym("temp-cmd"),
-				"o2-gvn-shl3-gcd-opt",
-				"",
-				[]any{
-					repo,
-					needCd,
-					"o2gvnshl3",
-					xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nil),
-					envS,
-				},
-			),
-			xrtMkJob(
-				alSym("temp-cmd"),
-				"x64-uarch-codegen",
-				"",
-				[]any{
-					repo,
-					needCd,
-					"x64uarch",
-					xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
-					envS,
-				},
-			),
-		},
-	)
+}
+
+// Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+// local
+func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
+	return []any{
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p5-diag-macro-link",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p5t4",
+				xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"p6-warn-zero-waiver-xao-dbg",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"p6t4",
+				xrtAlnScript(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"o2-licm-loopsroa-soundness",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"o2licmsroa",
+				xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"o2-gvn-shl3-gcd-opt",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"o2gvnshl3",
+				xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"x64-uarch-codegen",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"x64uarch",
+				xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
+				envS,
+			},
+		),
+	}
 }
 
 // Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
