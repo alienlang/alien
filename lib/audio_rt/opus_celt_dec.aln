@@ -36,7 +36,8 @@
     (pf-tapset i64)
     (pf-tapset-old i64)
     (rng i64)
-    (loss-duration i64))
+    (loss-duration i64)
+    (tbl ct/CeltTables))
 
   ;; Construct a fresh CELT decoder state for `channels` (`1` or `2`).
   (def celt-dec-new ((channels i64)) -> CeltDecState
@@ -48,7 +49,8 @@
                          (f64-vec-make 42 -28.0)
                          (f64-vec-make 42 -28.0)
                          (f64-vec-make 2 0.0)
-                         0 0 0.0 0.0 0 0 0 0)))
+                         0 0 0.0 0.0 0 0 0 0
+                         (ct/celt-tables-new))))
 
   ;; Reset CELT decoder state while preserving output channel count.
   (def celt-dec-reset ((st CeltDecState)) -> CeltDecState
@@ -122,14 +124,14 @@
             (unquant-coarse-loop (fx+ i 1) end ch d1 budget pm pm-base s-icdf coef beta np0 p1 v1))))))
 
   ;; Decode coarse energy (`unquant_coarse_energy`).
-  (def- unquant-coarse-energy ((start i64) (end i64) (obe f64-vec) (intra bool)
+  (def- unquant-coarse-energy ((tbl ct/CeltTables) (start i64) (end i64) (obe f64-vec) (intra bool)
                                (dec rc/EcDec) (ch i64) (lm i64)) -> (values f64-vec rc/EcDec)
-    (let* ((pm (ct/celt-e-prob-model))
+    (let* ((pm (ct/celttables-e-prob-model tbl))
            (pm-base (fx* (fx+ (fxshl lm 1) (if intra 1 0)) 42))
            (coef (if intra 0.0 (ct/celt-pred-coef lm)))
            (beta (if intra (ct/celt-beta-intra) (ct/celt-beta-coef lm)))
            (budget (fxshl (rc/ecdec-storage dec) 3)))
-      (unquant-coarse-loop start end ch dec budget pm pm-base (ct/celt-small-energy-icdf) coef beta 0.0 0.0 obe)))
+      (unquant-coarse-loop start end ch dec budget pm pm-base (ct/celttables-small-energy-icdf tbl) coef beta 0.0 0.0 obe)))
 
   ;; Decode fine energy bits over `i = start .. end - 1` (`unquant_fine_energy`).
   (def- unquant-fine-loop ((i i64) (end i64) (ch i64) (fq i64-vec) (obe f64-vec) (dec rc/EcDec))
@@ -427,12 +429,12 @@
                              (i64-vec-set bits j bj1) (i64-vec-set ebits j ef) (i64-vec-set fprio j fp1))))))))
 
   ;; Exact `clt_compute_allocation` (decode mode).
-  (def- compute-allocation-dec ((start i64) (end i64) (offs i64-vec) (cap i64-vec) (trim i64)
+  (def- compute-allocation-dec ((tbl ct/CeltTables) (start i64) (end i64) (offs i64-vec) (cap i64-vec) (trim i64)
                                 (tot-in i64) (ch i64) (lm i64) (dec rc/EcDec))
     -> (values i64 i64 i64 i64 i64-vec i64-vec i64-vec rc/EcDec)
-    (let* ((eb (ct/celt-ebands))
-           (av (ct/celt-alloc-vectors))
-           (logn (ct/celt-logn))
+    (let* ((eb (ct/celttables-ebands tbl))
+           (av (ct/celttables-alloc-vectors tbl))
+           (logn (ct/celttables-logn tbl))
            (tot0 (imax tot-in 0))
            (skip-rsv (if (fx>= tot0 8) 8 0))
            (tot1 (fx- tot0 skip-rsv))
@@ -542,11 +544,10 @@
     (fill i64))
 
   ;; Decode split angle `itheta` and return `(values ThetaRes new-dec)`.
-  (def- decode-theta ((band i64) (n i64) (b i64) (nb i64) (b0 i64) (lm i64)
+  (def- decode-theta ((logn i64-vec) (band i64) (n i64) (b i64) (nb i64) (b0 i64) (lm i64)
                       (stereo bool) (intens i64) (rem-bits i64) (fill i64) (dec rc/EcDec))
     -> (values ThetaRes rc/EcDec)
-    (let* ((logn (ct/celt-logn))
-           (pcap (fx+ (i64-vec-ref logn band) (fxshl lm 3)))
+    (let* ((pcap (fx+ (i64-vec-ref logn band) (fxshl lm 3)))
            (off (fx- (fxshr pcap 1) (if (and stereo (fx= n 2)) (ct/CELT-QTHETA-OFFSET-TWOPHASE) (ct/CELT-QTHETA-OFFSET))))
            (qn0 (compute-qn n b off pcap stereo))
            (qn (if (and stereo (fx>= band intens)) 1 qn0))
@@ -610,11 +611,10 @@
         (fit-pulses-budget cidx cb band lm (fx- q 1) rem))))
 
   ;; Recursive mono partition decoder (`quant_partition`, decode mode).
-  (def- decode-partition ((band i64) (n i64) (b i64) (nb i64) (lb (? f64-vec)) (lm i64) (gain f64)
+  (def- decode-partition ((cidx i64-vec) (cb i64-vec) (logn i64-vec) (band i64) (n i64) (b i64) (nb i64)
+                          (lb (? f64-vec)) (lm i64) (gain f64)
                           (fill i64) (spread i64) (rem-bits i64) (seed i64) (dec rc/EcDec)) -> (values f64-vec i64 i64 i64 rc/EcDec)
-    (let* ((cidx (ct/celt-cache-index))
-           (cb (ct/celt-cache-bits))
-           (off (i64-vec-ref cidx (fx+ (fx* (fx+ lm 1) 21) band)))
+    (let* ((off (i64-vec-ref cidx (fx+ (fx* (fx+ lm 1) 21) band)))
            (max-b (i64-vec-ref cb (fx+ off (i64-vec-ref cb off)))))
       (if (and (not (fx= lm -1)) (fx> b (fx+ max-b 12)) (fx> n 2))
         (let* ((nh (fxshr n 1))
@@ -622,7 +622,7 @@
                (fill1 (if (fx= nb 1) (fxor (fxand fill 1) (fxshl (fxand fill 1) 1)) fill))
                (b0 nb)
                (nb1 (fxshr (fx+ nb 1) 1)))
-          (bind (tr d1) (decode-theta band nh b nb1 b0 lm1 nil 0 rem-bits fill1 dec)
+          (bind (tr d1) (decode-theta logn band nh b nb1 b0 lm1 nil 0 rem-bits fill1 dec)
             (let* ((itheta (thetares-itheta tr))
                    (imid (thetares-imid tr))
                    (iside (thetares-iside tr))
@@ -644,20 +644,20 @@
                    (lb1 (if (null lb) nil (slice-f64 lb nh nh))))
               (if (fx>= mbits0 sbits0)
                 (bind (vx cm0 rem2 sd2 d2)
-                  (decode-partition band nh mbits0 nb1 lb0 lm1 (f64* gain mid) fill2 spread rem1 seed d1)
+                  (decode-partition cidx cb logn band nh mbits0 nb1 lb0 lm1 (f64* gain mid) fill2 spread rem1 seed d1)
                   (let* ((reb (fx- mbits0 (fx- rem1 rem2)))
                          (sbits (if (and (fx> reb 24) (not (fx= itheta 0))) (fx+ sbits0 (fx- reb 24)) sbits0)))
                     (bind (vy cm1 rem3 sd3 d3)
-                      (decode-partition band nh sbits nb1 lb1 lm1 (f64* gain side) (fxshr fill2 nb1)
+                      (decode-partition cidx cb logn band nh sbits nb1 lb1 lm1 (f64* gain side) (fxshr fill2 nb1)
                                         spread rem2 sd2 d2)
                       (values (concat-halves vx vy nh) (fxor cm0 (fxshl cm1 (fxshr b0 1))) rem3 sd3 d3))))
                 (bind (vy cm1 rem2 sd2 d2)
-                  (decode-partition band nh sbits0 nb1 lb1 lm1 (f64* gain side) (fxshr fill2 nb1)
+                  (decode-partition cidx cb logn band nh sbits0 nb1 lb1 lm1 (f64* gain side) (fxshr fill2 nb1)
                                     spread rem1 seed d1)
                   (let* ((reb (fx- sbits0 (fx- rem1 rem2)))
                          (mbits (if (and (fx> reb 24) (not (fx= itheta 16384))) (fx+ mbits0 (fx- reb 24)) mbits0)))
                     (bind (vx cm0 rem3 sd3 d3)
-                      (decode-partition band nh mbits nb1 lb0 lm1 (f64* gain mid) fill2 spread rem2 sd2 d2)
+                      (decode-partition cidx cb logn band nh mbits nb1 lb0 lm1 (f64* gain mid) fill2 spread rem2 sd2 d2)
                       (values (concat-halves vx vy nh) (fxor cm0 (fxshl cm1 (fxshr b0 1))) rem3 sd3 d3))))))))
         (let ((q0 (ct/celt-bits2pulses cidx cb band lm b)))
           (bind (q rem1) (fit-pulses-budget cidx cb band lm q0 rem-bits)
@@ -720,7 +720,8 @@
       (undo-recombine (fx+ k 1) rec n0 (bit-deinterleave-4 cm) (ct/celt-haar1 v 0 (fxshr n0 k) (fxshl 1 k)))))
 
   ;; Decode a single mono band (`quant_band`, decode mode).
-  (def- decode-band ((band i64) (n i64) (b i64) (nb-in i64) (lb-in (? f64-vec)) (lm i64) (gain f64)
+  (def- decode-band ((cidx i64-vec) (cb i64-vec) (logn i64-vec) (band i64) (n i64) (b i64) (nb-in i64)
+                     (lb-in (? f64-vec)) (lm i64) (gain f64)
                      (fill-in i64) (spread i64) (tf-chg i64) (rem-bits i64) (seed i64) (dec rc/EcDec))
     -> (values f64-vec i64 i64 i64 rc/EcDec)
     (if (fx= n 1)
@@ -739,14 +740,16 @@
                                                           0 (fxshr n-b0 rec) (fxshl b0 rec) long-blk)
                            lb2)))
                 (bind (v0 cm0 rem1 sd1 d1)
-                  (decode-partition band n b b0 lb3 lm gain fill2 spread rem-bits seed dec)
-                  (let (((v1 !f64-vec) (if (fx> b0 1)
-                                         (ct/celt-interleave-hadamard (clone-f64 v0 (f64-vec-make n 0.0) 0 n)
-                                                                      0 (fxshr n-b0 rec) (fxshl b0 rec) long-blk)
-                                         (clone-f64 v0 (f64-vec-make n 0.0) 0 n))))
-                    (bind (v2 cm1) (undo-timediv 0 tdiv n-b0 b0 cm0 v1)
-                      (bind (v3 cm2) (undo-recombine 0 rec n cm1 (clone-f64 v2 (f64-vec-make n 0.0) 0 n))
-                        (values v3 (fxand cm2 (fx- (fxshl 1 (fxshl b0 rec)) 1)) rem1 sd1 d1))))))))))))
+                  (decode-partition cidx cb logn band n b b0 lb3 lm gain fill2 spread rem-bits seed dec)
+                  (if (and (fx<= b0 1) (fx= tdiv 0) (fx= rec 0))
+                    (values v0 (fxand cm0 (fx- (fxshl 1 b0) 1)) rem1 sd1 d1)
+                    (let (((v1 !f64-vec) (if (fx> b0 1)
+                                           (ct/celt-interleave-hadamard (clone-f64 v0 (f64-vec-make n 0.0) 0 n)
+                                                                        0 (fxshr n-b0 rec) (fxshl b0 rec) long-blk)
+                                           (clone-f64 v0 (f64-vec-make n 0.0) 0 n))))
+                      (bind (v2 cm1) (undo-timediv 0 tdiv n-b0 b0 cm0 v1)
+                        (bind (v3 cm2) (undo-recombine 0 rec n cm1 (clone-f64 v2 (f64-vec-make n 0.0) 0 n))
+                          (values v3 (fxand cm2 (fx- (fxshl 1 (fxshl b0 rec)) 1)) rem1 sd1 d1)))))))))))))
 
   ;; Dual dot product `(sum(X*Y), sum(Y*Y))` for `stereo_merge`.
   (def- dual-dot ((x f64-vec) (y f64-vec) (i i64) (n i64) (xp f64) (yy f64)) -> (values f64 f64)
@@ -787,7 +790,8 @@
                        (f64/ 1.0 (f64sqrt el)) (f64/ 1.0 (f64sqrt er)) (if inv -1.0 1.0))))))
 
   ;; Decode one stereo band (`quant_band_stereo`, decode mode). Returns `(values xl xr mid-for-norm cm rem seed dec)`.
-  (def- decode-band-stereo ((band i64) (n i64) (b i64) (nb i64) (lb (? f64-vec)) (lm i64)
+  (def- decode-band-stereo ((cidx i64-vec) (cb i64-vec) (logn i64-vec) (band i64) (n i64) (b i64) (nb i64)
+                            (lb (? f64-vec)) (lm i64)
                             (fill-in i64) (spread i64) (tf-chg i64) (intens i64)
                             (rem-bits i64) (seed i64) (dec rc/EcDec))
     -> (values f64-vec f64-vec f64-vec i64 i64 i64 rc/EcDec)
@@ -799,7 +803,7 @@
           (let ((vx (f64-vec-set (f64-vec-make 1 0.0) 0 (if (fx= s0 0) 1.0 -1.0)))
                 (vy (f64-vec-set (f64-vec-make 1 0.0) 0 (if (fx= s1 0) 1.0 -1.0))))
             (values vx vy vx 1 rem2 seed d2))))
-      (bind (tr d1) (decode-theta band n b nb nb lm t intens rem-bits fill-in dec)
+      (bind (tr d1) (decode-theta logn band n b nb nb lm t intens rem-bits fill-in dec)
         (let* ((itheta (thetares-itheta tr))
                (imid (thetares-imid tr))
                (iside (thetares-iside tr))
@@ -818,7 +822,7 @@
               (bind (sgn0 d2) (if (fx> sbits 0) (rc/ec-dec-bits d1 1) (values 0 d1))
                 (let ((sgn (f64 (fx- 1 (fxshl sgn0 1)))))
                   (bind (x2 cm rem2 sd2 d3)
-                    (decode-band band 2 mbits nb lb lm 1.0 fill-in spread tf-chg rem1 seed d2)
+                    (decode-band cidx cb logn band 2 mbits nb lb lm 1.0 fill-in spread tf-chg rem1 seed d2)
                     (let* ((y2 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 (f64* (f64- 0.0 sgn) (f64-vec-ref x2 1)))
                                             1 (f64* sgn (f64-vec-ref x2 0))))
                            (mx (if sw y2 x2))
@@ -835,19 +839,19 @@
                    (rem1 (fx- rem-bits qalloc)))
               (if (fx>= mbits0 sbits0)
                 (bind (vx cm0 rem2 sd2 d2)
-                  (decode-band band n mbits0 nb lb lm 1.0 fill1 spread tf-chg rem1 seed d1)
+                  (decode-band cidx cb logn band n mbits0 nb lb lm 1.0 fill1 spread tf-chg rem1 seed d1)
                   (let* ((reb (fx- mbits0 (fx- rem1 rem2)))
                          (sbits (if (and (fx> reb 24) (not (fx= itheta 0))) (fx+ sbits0 (fx- reb 24)) sbits0)))
                     (bind (vy cm1 rem3 sd3 d3)
-                      (decode-band band n sbits nb nil lm side (fxshr fill1 nb) spread tf-chg rem2 sd2 d2)
+                      (decode-band cidx cb logn band n sbits nb nil lm side (fxshr fill1 nb) spread tf-chg rem2 sd2 d2)
                       (bind (xl xr) (stereo-merge-bands vx vy mid n (not (fx= inv 0)))
                         (values xl xr vx (fxor cm0 cm1) rem3 sd3 d3)))))
                 (bind (vy cm1 rem2 sd2 d2)
-                  (decode-band band n sbits0 nb nil lm side (fxshr fill1 nb) spread tf-chg rem1 seed d1)
+                  (decode-band cidx cb logn band n sbits0 nb nil lm side (fxshr fill1 nb) spread tf-chg rem1 seed d1)
                   (let* ((reb (fx- sbits0 (fx- rem1 rem2)))
                          (mbits (if (and (fx> reb 24) (not (fx= itheta 16384))) (fx+ mbits0 (fx- reb 24)) mbits0)))
                     (bind (vx cm0 rem3 sd3 d3)
-                      (decode-band band n mbits nb lb lm 1.0 fill1 spread tf-chg rem2 sd2 d2)
+                      (decode-band cidx cb logn band n mbits nb lb lm 1.0 fill1 spread tf-chg rem2 sd2 d2)
                       (bind (xl xr) (stereo-merge-bands vx vy mid n (not (fx= inv 0)))
                         (values xl xr vx (fxor cm0 cm1) rem3 sd3 d3))))))))))))
 
@@ -890,11 +894,12 @@
         (apply-hybrid-fold (f64-vec-set norm (fx+ n1 k) v) n1 n2 (fx+ k 1)))))
 
   ;; Decode all CELT bands `[start, end)` (`quant_all_bands`, decode mode).
-  (def- decode-all-bands-loop ((i i64) (start i64) (end i64) (ch i64) (lm i64) (m i64) (nb i64)
+  (def- decode-all-bands-loop ((cidx i64-vec) (cb i64-vec) (logn i64-vec)
+                               (i i64) (start i64) (end i64) (ch i64) (lm i64) (m i64) (nb i64)
                                (n-tot i64) (eb i64-vec) (pulses i64-vec) (tf-res i64-vec)
                                (spread i64) (dual-st i64) (intens i64) (tot-bits i64) (coded-bands i64)
                                (bal i64) (lb-off i64) (upd-lb bool) (norm-off i64) (norm-sz i64)
-                               (x-vec f64-vec) (norm1 f64-vec) (norm2 f64-vec) (cms i64-vec)
+                               (x-vec !f64-vec) (norm1 f64-vec) (norm2 f64-vec) (cms i64-vec)
                                (seed i64) (dec rc/EcDec)) -> (values f64-vec i64-vec i64 rc/EcDec)
     (if (fx>= i end)
       (values x-vec cms seed dec)
@@ -939,11 +944,10 @@
         (cond
           ((not (fx= dual1 0))
            (bind (vx xcm rem1 sd1 d1)
-             (decode-band i n (fxshr b 1) nb lb-x lm 1.0 x-cm0 spread tf-chg rem-bits seed dec)
+             (decode-band cidx cb logn i n (fxshr b 1) nb lb-x lm 1.0 x-cm0 spread tf-chg rem-bits seed dec)
              (bind (vy ycm _rem2 sd2 d2)
-               (decode-band i n (fxshr b 1) nb lb-y lm 1.0 y-cm0 spread tf-chg rem1 sd1 d1)
-               (let* (((xv1 !f64-vec) (copy-f64-slice (clone-f64 x-vec (f64-vec-make (fx* ch n-tot) 0.0) 0 (fx* ch n-tot))
-                                                      bi vx 0 0 n))
+               (decode-band cidx cb logn i n (fxshr b 1) nb lb-y lm 1.0 y-cm0 spread tf-chg rem1 sd1 d1)
+               (let* (((xv1 !f64-vec) (copy-f64-slice x-vec bi vx 0 0 n))
                       ((xv2 !f64-vec) (copy-f64-slice xv1 (fx+ n-tot bi) vy 0 0 n))
                       (n1-c (if last n1-b
                               (write-norm-band (clone-f64 n1-b (f64-vec-make norm-sz 0.0) 0 norm-sz)
@@ -953,33 +957,31 @@
                                                (fx- bi norm-off) vy 0 n sc-n)))
                       ((cmv !i64-vec) (i64-vec-set (i64-vec-set (clone-i64 cms (i64-vec-make 42 0) 0 42)
                                                                 (fx* i ch) xcm) (fx+ (fx* i ch) 1) ycm)))
-                 (decode-all-bands-loop (fx+ i 1) start end ch lm m nb n-tot eb pulses tf-res spread dual1 intens
+                 (decode-all-bands-loop cidx cb logn (fx+ i 1) start end ch lm m nb n-tot eb pulses tf-res spread dual1 intens
                                         tot-bits coded-bands (fx+ bal1 (fx+ (i64-vec-ref pulses i) tell))
                                         nlb-off (fx> b (fxshl n 3)) norm-off norm-sz xv2 n1-c n2-c cmv sd2 d2)))))
           ((fx= ch 2)
            (bind (vx vy vmid xcm _rem1 sd1 d1)
-             (decode-band-stereo i n b nb lb-x lm (fxor x-cm0 y-cm0) spread tf-chg intens rem-bits seed dec)
-             (let* (((xv1 !f64-vec) (copy-f64-slice (clone-f64 x-vec (f64-vec-make (fx* ch n-tot) 0.0) 0 (fx* ch n-tot))
-                                                    bi vx 0 0 n))
+             (decode-band-stereo cidx cb logn i n b nb lb-x lm (fxor x-cm0 y-cm0) spread tf-chg intens rem-bits seed dec)
+             (let* (((xv1 !f64-vec) (copy-f64-slice x-vec bi vx 0 0 n))
                     ((xv2 !f64-vec) (copy-f64-slice xv1 (fx+ n-tot bi) vy 0 0 n))
                     (n1-c (if last n1-b
                             (write-norm-band (clone-f64 n1-b (f64-vec-make norm-sz 0.0) 0 norm-sz)
                                              (fx- bi norm-off) vmid 0 n sc-n)))
                     ((cmv !i64-vec) (i64-vec-set (i64-vec-set (clone-i64 cms (i64-vec-make 42 0) 0 42)
                                                               (fx* i ch) xcm) (fx+ (fx* i ch) 1) xcm)))
-               (decode-all-bands-loop (fx+ i 1) start end ch lm m nb n-tot eb pulses tf-res spread dual1 intens
+               (decode-all-bands-loop cidx cb logn (fx+ i 1) start end ch lm m nb n-tot eb pulses tf-res spread dual1 intens
                                       tot-bits coded-bands (fx+ bal1 (fx+ (i64-vec-ref pulses i) tell))
                                       nlb-off (fx> b (fxshl n 3)) norm-off norm-sz xv2 n1-c n2-a cmv sd1 d1))))
           (t
            (bind (vx xcm _rem1 sd1 d1)
-             (decode-band i n b nb lb-x lm 1.0 x-cm0 spread tf-chg rem-bits seed dec)
-             (let* (((xv1 !f64-vec) (copy-f64-slice (clone-f64 x-vec (f64-vec-make n-tot 0.0) 0 n-tot)
-                                                    bi vx 0 0 n))
+             (decode-band cidx cb logn i n b nb lb-x lm 1.0 x-cm0 spread tf-chg rem-bits seed dec)
+             (let* (((xv1 !f64-vec) (copy-f64-slice x-vec bi vx 0 0 n))
                     (n1-c (if last n1-b
                             (write-norm-band (clone-f64 n1-b (f64-vec-make norm-sz 0.0) 0 norm-sz)
                                              (fx- bi norm-off) vx 0 n sc-n)))
                     ((cmv !i64-vec) (i64-vec-set (clone-i64 cms (i64-vec-make 42 0) 0 42) i xcm)))
-               (decode-all-bands-loop (fx+ i 1) start end ch lm m nb n-tot eb pulses tf-res spread dual1 intens
+               (decode-all-bands-loop cidx cb logn (fx+ i 1) start end ch lm m nb n-tot eb pulses tf-res spread dual1 intens
                                       tot-bits coded-bands (fx+ bal1 (fx+ (i64-vec-ref pulses i) tell))
                                       nlb-off (fx> b (fxshl n 3)) norm-off norm-sz xv1 n1-c n2-a cmv sd1 d1))))))))
 
@@ -1059,12 +1061,12 @@
         (denorm-bands-loop (fx+ i 1) end m eb em x x-off loge e-off (denorm-bins x x-off freq j0 j1 g)))))
 
   ;; Run `nb` IMDCT blocks (`1` long block or `M` short `120`-pt blocks) into `dmem[out-off..]`.
-  (def- imdct-blocks ((b i64) (nb i64) (blk-sz i64) (freq f64-vec) (win f64-vec)
+  (def- imdct-blocks ((tbl ct/CeltTables) (b i64) (nb i64) (blk-sz i64) (freq f64-vec)
                       (dmem !f64-vec) (out-off i64)) -> !f64-vec
     (if (fx>= b nb)
       dmem
-      (imdct-blocks (fx+ b 1) nb blk-sz freq win
-                    (ct/celt-mdct-backward freq b dmem (fx+ out-off (fx* blk-sz b)) win blk-sz nb)
+      (imdct-blocks tbl (fx+ b 1) nb blk-sz freq
+                    (ct/celt-mdct-backward-fast tbl freq b dmem (fx+ out-off (fx* blk-sz b)) blk-sz nb)
                     out-off)))
 
   ;; Shift decode ring buffer left by `n` samples for channel `c` (`DECODE_BUFFER_SIZE - N + 120` samples).
@@ -1143,18 +1145,33 @@
       (plc-decay-e obe bge (f64-vec-set dst i (fmax (f64-vec-ref bge i) (f64- (f64-vec-ref obe i) decay)))
                    (fx+ i 1) decay)))
 
+  ;; Apply de-emphasis filter for stereo channels in a single zero-clone pass into interleaved `pcm`.
+  (def- deemph-stereo ((dmem f64-vec) (off0 i64) (off1 i64) (pcm !f64-vec) (i i64) (n i64)
+                       (m0 f64) (m1 f64)) -> (values f64-vec f64 f64)
+    (if (fx>= i n)
+      (values pcm m0 m1)
+      (let* ((t0 (f64+ (f64-vec-ref dmem (fx+ off0 i)) m0))
+             (t1 (f64+ (f64-vec-ref dmem (fx+ off1 i)) m1))
+             (nm0 (f64* (ct/CELT-PREEMPH) t0))
+             (nm1 (f64* (ct/CELT-PREEMPH) t1))
+             (p (fxshl i 1))
+             ((p1 !f64-vec) (f64-vec-set pcm p (f64/ t0 (ct/CELT-SIG-SCALE)))))
+        (deemph-stereo dmem off0 off1 (f64-vec-set p1 (fx+ p 1) (f64/ t1 (ct/CELT-SIG-SCALE)))
+                       (fx+ i 1) n nm0 nm1))))
+
   ;; Perform synthesis IMDCT + optional comb postfilter + de-emphasis for all output channels.
   (def- synth-and-output ((st CeltDecState) (x f64-vec) (obe f64-vec) (start i64) (end i64)
                           (stream-ch i64) (lm i64) (is-tr bool) (silence bool)
                           (pf-pitch i64) (pf-gain f64) (pf-tap i64) (apply-pf bool)) -> (values f64-vec f64-vec f64-vec)
     (let* ((cc (celtdecstate-channels st))
+           (tbl (celtdecstate-tbl st))
            (m (fxshl 1 lm))
            (n (fxshl 120 lm))
            (nb (if is-tr m 1))
            (blk-sz (if is-tr 120 n))
-           (eb (ct/celt-ebands))
-           (em (ct/celt-emeans))
-           (win (ct/celt-window120))
+           (eb (ct/celttables-ebands tbl))
+           (em (ct/celttables-emeans tbl))
+           (win (ct/celttables-window120 tbl))
            (dm0 (celtdecstate-decode-mem st))
            ((dm1 !f64-vec) (shift-dmem dm0 (f64-vec-make (fx* cc (DEC-STRIDE)) 0.0) 0 n))
            ((dm2 !f64-vec) (if (fx= cc 2) (shift-dmem dm0 dm1 1 n) dm1))
@@ -1173,8 +1190,8 @@
                  (t
                   (denorm-bands-loop start end m eb em x n obe 21 (f64-vec-make n 0.0))))
                f0))
-           ((dm3 !f64-vec) (imdct-blocks 0 nb blk-sz f0 win dm2 out0))
-           (dm4 (if (fx= cc 2) (imdct-blocks 0 nb blk-sz f1 win dm3 (fx+ (DEC-STRIDE) out0)) dm3))
+           ((dm3 !f64-vec) (imdct-blocks tbl 0 nb blk-sz f0 dm2 out0))
+           ((dm4 !f64-vec) (if (fx= cc 2) (imdct-blocks tbl 0 nb blk-sz f1 dm3 (fx+ (DEC-STRIDE) out0)) dm3))
            (dm5
              (if (not apply-pf)
                dm4
@@ -1184,8 +1201,7 @@
                       (g1 (celtdecstate-pf-gain st))
                       (t0 (celtdecstate-pf-tapset-old st))
                       (t1 (celtdecstate-pf-tapset st))
-                      ((da !f64-vec) (ct/celt-comb-filter (clone-f64 dm4 (f64-vec-make (fx* cc (DEC-STRIDE)) 0.0) 0 (fx* cc (DEC-STRIDE)))
-                                                          out0 p0 p1 120 g0 g1 t0 t1 win 120))
+                      ((da !f64-vec) (ct/celt-comb-filter dm4 out0 p0 p1 120 g0 g1 t0 t1 win 120))
                       ((db !f64-vec) (if (fx> lm 0)
                                        (ct/celt-comb-filter da (fx+ out0 120) p1 pf-pitch (fx- n 120)
                                                             g1 pf-gain t1 pf-tap win 120)
@@ -1199,11 +1215,11 @@
                                         p1 pf-pitch (fx- n 120) g1 pf-gain t1 pf-tap win 120)
                    dc))))
            (pmem (celtdecstate-preemph-mem st)))
-      (bind (pcm1 m0) (deemph-ch dm5 out0 (f64-vec-make (fx* cc n) 0.0) 0 n cc 0 (f64-vec-ref pmem 0))
-        (if (fx= cc 2)
-          (bind (pcm2 m1) (deemph-ch dm5 (fx+ (DEC-STRIDE) out0) (clone-f64 pcm1 (f64-vec-make (fx* cc n) 0.0) 0 (fx* cc n))
-                                     0 n cc 1 (f64-vec-ref pmem 1))
-            (values pcm2 dm5 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1)))
+      (if (fx= cc 2)
+        (bind (pcm2 m0 m1) (deemph-stereo dm5 out0 (fx+ (DEC-STRIDE) out0) (f64-vec-make (fxshl n 1) 0.0)
+                                          0 n (f64-vec-ref pmem 0) (f64-vec-ref pmem 1))
+          (values pcm2 dm5 (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1)))
+        (bind (pcm1 m0) (deemph-ch dm5 out0 (f64-vec-make n 0.0) 0 n 1 0 (f64-vec-ref pmem 0))
           (values pcm1 dm5 (f64-vec-set (f64-vec-make 2 0.0) 0 m0))))))
 
   ;; Apply loss-recovery energy safety clamp after PLC (`celt/celt_decoder.c` lines 1152-1179).
@@ -1230,11 +1246,12 @@
   (def- decode-celt-plc ((st CeltDecState) (dec rc/EcDec) (lm i64) (start i64) (end i64))
     -> (values f64-vec CeltDecState rc/EcDec)
     (let* ((cc (celtdecstate-channels st))
+           (tbl (celtdecstate-tbl st))
            (m (fxshl 1 lm))
            (n (fxshl 120 lm))
            (decay (if (fx= (celtdecstate-loss-duration st) 0) 1.5 0.5))
            (obe1 (plc-decay-e (celtdecstate-old-band-e st) (celtdecstate-bg-log-e st) (f64-vec-make 42 0.0) 0 decay)))
-      (bind (x-plc sd1) (plc-noise-bands start end cc 0 lm n (ct/celt-ebands) (f64-vec-make (fx* cc n) 0.0) (celtdecstate-rng st))
+      (bind (x-plc sd1) (plc-noise-bands start end cc 0 lm n (ct/celttables-ebands tbl) (f64-vec-make (fx* cc n) 0.0) (celtdecstate-rng st))
         (bind (pcm dm-new pm-new) (synth-and-output st x-plc obe1 start end cc lm nil nil 0 0.0 0 nil)
           (values pcm
                   (make-celtdecstate cc dm-new obe1 (celtdecstate-old-log-e st) (celtdecstate-old-log-e2 st)
@@ -1242,11 +1259,12 @@
                                      (celtdecstate-pf-period-old st) (celtdecstate-pf-gain st)
                                      (celtdecstate-pf-gain-old st) (celtdecstate-pf-tapset st)
                                      (celtdecstate-pf-tapset-old st) sd1
-                                     (imin 10000 (fx+ (celtdecstate-loss-duration st) m)))
+                                     (imin 10000 (fx+ (celtdecstate-loss-duration st) m))
+                                     tbl)
                   dec)))))
 
   ;; Decode CELT frame header flags (silence, postfilter pitch/gain/tapset, transient, intra).
-  (def- decode-celt-header ((dec rc/EcDec) (tot-bits i64) (lm i64) (start i64))
+  (def- decode-celt-header ((tbl ct/CeltTables) (dec rc/EcDec) (tot-bits i64) (lm i64) (start i64))
     -> (values bool i64 f64 i64 bool bool rc/EcDec)
     (let ((tell0 (rc/ec-dec-tell dec)))
       (bind (sil d1)
@@ -1264,7 +1282,7 @@
                     (bind (p-lo dc) (rc/ec-dec-bits db (fx+ 4 oct))
                       (bind (qg dd) (rc/ec-dec-bits dc 3)
                         (bind (ts de) (if (fx<= (fx+ (rc/ec-dec-tell dd) 2) tot-bits)
-                                        (rc/ec-dec-icdf dd (ct/celt-tapset-icdf) 0 2)
+                                        (rc/ec-dec-icdf dd (ct/celttables-tapset-icdf tbl) 0 2)
                                         (values 0 dd))
                           (values (fx- (fx+ (fxshl 16 oct) p-lo) 1) (f64* 0.09375 (f64 (fx+ qg 1))) ts de)))))))
               (values 0 0.0 0 d2))
@@ -1300,7 +1318,7 @@
               (values pcm
                       (make-celtdecstate cc dm-new obe-f ole-f ole2-f bge-f pm-new
                                          pf-pitch p-old pf-gain g-old pf-tap t-old
-                                         (rc/ecdec-rng d15) 0)
+                                         (rc/ecdec-rng d15) 0 (celtdecstate-tbl st))
                       d15)))))))
 
   ;; Decode one CELT frame (or PLC when `is-plc` or `len-bytes <= 1`), returning `(values pcm new-state new-dec)`.
@@ -1309,42 +1327,46 @@
     -> (values f64-vec CeltDecState rc/EcDec)
     (if (or is-plc (fx<= len-bytes 1))
       (decode-celt-plc st dec lm start end)
-      (let* ((m (fxshl 1 lm))
+      (let* ((tbl (celtdecstate-tbl st))
+             (m (fxshl 1 lm))
              (n (fxshl 120 lm))
-             (eb (ct/celt-ebands))
+             (eb (ct/celttables-ebands tbl))
+             (cidx (ct/celttables-cache-index tbl))
+             (cb-tab (ct/celttables-cache-bits tbl))
+             (logn (ct/celttables-logn tbl))
              (obe0 (if (fx= stream-ch 1)
                      (merge-mono-obe (celtdecstate-old-band-e st) (f64-vec-make 42 0.0) 0)
                      (celtdecstate-old-band-e st)))
              (tot-bits (fxshl len-bytes 3)))
-        (bind (sil pf-pitch pf-gain pf-tap is-tr intra d5) (decode-celt-header dec tot-bits lm start)
+        (bind (sil pf-pitch pf-gain pf-tap is-tr intra d5) (decode-celt-header tbl dec tot-bits lm start)
           (let ((obe-s (if (and (not intra) (not (fx= (celtdecstate-loss-duration st) 0)))
                          (apply-loss-safety 0 start end lm (celtdecstate-loss-duration st)
                                             obe0 (celtdecstate-old-log-e st) (celtdecstate-old-log-e2 st)
                                             (f64-vec-make 42 0.0))
                          obe0)))
-            (bind (obe1 d6) (unquant-coarse-energy start end obe-s intra d5 stream-ch lm)
+            (bind (obe1 d6) (unquant-coarse-energy tbl start end obe-s intra d5 stream-ch lm)
               (bind (tf-res d7) (tf-decode start end is-tr lm d6)
                 (bind (spread d8)
                   (if (fx<= (fx+ (rc/ec-dec-tell d7) 4) tot-bits)
-                    (rc/ec-dec-icdf d7 (ct/celt-spread-icdf) 0 5)
+                    (rc/ec-dec-icdf d7 (ct/celttables-spread-icdf tbl) 0 5)
                     (values 2 d7))
-                  (let ((cap (ct/celt-init-caps eb (ct/celt-cache-caps) lm stream-ch)))
+                  (let ((cap (ct/celt-init-caps eb (ct/celttables-cache-caps tbl) lm stream-ch)))
                     (bind (offs tot-f1 d9)
                       (decode-dynalloc start end eb cap stream-ch lm (fxshl tot-bits 3) 6 (i64-vec-make 21 0) d8)
                       (bind (trim d10)
                         (if (fx<= (fx+ (rc/ec-dec-tell-frac d9) 48) tot-f1)
-                          (rc/ec-dec-icdf d9 (ct/celt-trim-icdf) 0 7)
+                          (rc/ec-dec-icdf d9 (ct/celttables-trim-icdf tbl) 0 7)
                           (values 5 d9))
                         (let* ((bits0 (fx- (fx- (fxshl tot-bits 3) (rc/ec-dec-tell-frac d10)) 1))
                                (ac-rsv (if (and is-tr (fx>= lm 2) (fx>= bits0 (fxshl (fx+ lm 2) 3))) 8 0))
                                (bits1 (fx- bits0 ac-rsv)))
                           (bind (cb intens dual-st bal pulses fq fp d11)
-                            (compute-allocation-dec start end offs cap trim bits1 stream-ch lm d10)
+                            (compute-allocation-dec tbl start end offs cap trim bits1 stream-ch lm d10)
                             (bind (obe2 d12) (unquant-fine-loop start end stream-ch fq obe1 d11)
                               (let* ((norm-off (fx* m (i64-vec-ref eb start)))
                                      (norm-sz (imax 1 (fx- (fx* m (i64-vec-ref eb 20)) norm-off))))
                                 (bind (x0 cms sd1 d13)
-                                  (decode-all-bands-loop start start end stream-ch lm m (if is-tr m 1) n eb
+                                  (decode-all-bands-loop cidx cb-tab logn start start end stream-ch lm m (if is-tr m 1) n eb
                                                          pulses tf-res spread dual-st intens
                                                          (fx- (fxshl tot-bits 3) ac-rsv) cb bal 0 t
                                                          norm-off norm-sz (f64-vec-make (fx* stream-ch n) 0.0)
