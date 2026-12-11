@@ -4,27 +4,50 @@
  * zero Wasm imports, pure-Alien Wasm32 evidence class) strictly off the real-time audio thread.
  */
 
-let opusInst = null;
-let exportInst = null;
+const MAX_EXPORT_SAMPLES = 2880000;
+const MAX_PCM_BYTES = MAX_EXPORT_SAMPLES * 2;
+const MAX_OPUS_FRAMES = 500;
 
-async function ensureOpus() {
-  if (opusInst) return opusInst;
-  const resp = await fetch("./opus_audition.wasm");
-  if (!resp.ok) throw new Error(`fetch opus_audition.wasm failed (${resp.status})`);
-  const bytes = await resp.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  opusInst = instance;
-  return opusInst;
+let opusInstPromise = null;
+let exportInstPromise = null;
+let opusBase = 0;
+let exportBase = 0;
+let exportCap = 0;
+let workQueue = Promise.resolve();
+
+function ensureOpus() {
+  if (!opusInstPromise) {
+    opusInstPromise = (async () => {
+      const resp = await fetch("./opus_audition.wasm");
+      if (!resp.ok) throw new Error(`fetch opus_audition.wasm failed (${resp.status})`);
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      return instance;
+    })().catch((err) => {
+      opusInstPromise = null;
+      opusBase = 0;
+      throw err;
+    });
+  }
+  return opusInstPromise;
 }
 
-async function ensureExport() {
-  if (exportInst) return exportInst;
-  const resp = await fetch("./audio_export.wasm");
-  if (!resp.ok) throw new Error(`fetch audio_export.wasm failed (${resp.status})`);
-  const bytes = await resp.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  exportInst = instance;
-  return exportInst;
+function ensureExport() {
+  if (!exportInstPromise) {
+    exportInstPromise = (async () => {
+      const resp = await fetch("./audio_export.wasm");
+      if (!resp.ok) throw new Error(`fetch audio_export.wasm failed (${resp.status})`);
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      return instance;
+    })().catch((err) => {
+      exportInstPromise = null;
+      exportBase = 0;
+      exportCap = 0;
+      throw err;
+    });
+  }
+  return exportInstPromise;
 }
 
 function allocScratch(mem, minBytes) {
@@ -33,24 +56,37 @@ function allocScratch(mem, minBytes) {
   return basePage * 65536;
 }
 
-let opusBase = 0;
-let exportBase = 0;
-let exportCap = 0;
+function requireIntRange(val, min, max, name) {
+  const n = Number(val);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`invalid ${name}: ${val}`);
+  }
+  return n;
+}
 
-self.onmessage = async (ev) => {
-  const msg = ev.data || {};
+function requirePcmI16(buf) {
+  if (!(buf instanceof ArrayBuffer)) {
+    throw new Error("invalid pcmBuffer: expected ArrayBuffer");
+  }
+  if (buf.byteLength < 2 || (buf.byteLength & 1) !== 0 || buf.byteLength > MAX_PCM_BYTES) {
+    throw new Error(`invalid pcmBuffer byteLength: ${buf.byteLength}`);
+  }
+  return new Int16Array(buf);
+}
+
+async function handleMessage(msg) {
   const id = msg.id || 0;
   try {
     if (msg.cmd === "opus_audition") {
+      const channels = requireIntRange(msg.channels ?? 2, 1, 2, "channels");
+      const bitrate = requireIntRange(msg.bitrate ?? 64000, 6000, 510000, "bitrate");
+      const pcmI16 = requirePcmI16(msg.pcmBuffer);
+      const frameSamples = 960;
+      const stride = frameSamples * channels;
+      const nFrames = Math.min(MAX_OPUS_FRAMES, Math.max(1, Math.floor(pcmI16.length / stride)));
       const inst = await ensureOpus();
       const ex = inst.exports;
       const mem = ex.memory;
-      const channels = Number(msg.channels || 2);
-      const bitrate = Number(msg.bitrate || 64000);
-      const pcmI16 = new Int16Array(msg.pcmBuffer);
-      const frameSamples = 960;
-      const stride = frameSamples * channels;
-      const nFrames = Math.max(1, Math.floor(pcmI16.length / stride));
       if (!opusBase) opusBase = allocScratch(mem, 65536);
       const inOff = opusBase;
       const outOff = opusBase + 16384;
@@ -60,7 +96,10 @@ self.onmessage = async (ev) => {
       let totalPktBytes = 0;
       const t0 = performance.now();
       for (let f = 0; f < nFrames; f++) {
-        new Int16Array(mem.buffer, inOff, stride).set(pcmI16.subarray(f * stride, (f + 1) * stride));
+        const inView = new Int16Array(mem.buffer, inOff, stride);
+        const slice = pcmI16.subarray(f * stride, Math.min(pcmI16.length, (f + 1) * stride));
+        if (slice.length < stride) inView.fill(0);
+        inView.set(slice);
         const nb = Number(ex.opus_audition_frame(inOff, outOff, BigInt(frameSamples)));
         if (nb <= 0) throw new Error(`opus_audition_frame rc=${nb}`);
         totalPktBytes += nb;
@@ -86,14 +125,17 @@ self.onmessage = async (ev) => {
     }
 
     if (msg.cmd === "export_audio") {
+      const fmt = msg.format === "flac" ? "flac" : "wav";
+      const channels = requireIntRange(msg.channels ?? 2, 1, 2, "channels");
+      const sampleRate = requireIntRange(msg.sampleRate ?? 48000, 8000, 192000, "sampleRate");
+      const level = requireIntRange(msg.level ?? 5, 0, 8, "level");
+      const pcmI16 = requirePcmI16(msg.pcmBuffer);
+      if (pcmI16.length % channels !== 0) {
+        throw new Error("pcmBuffer sample count not divisible by channels");
+      }
       const inst = await ensureExport();
       const ex = inst.exports;
       const mem = ex.memory;
-      const fmt = msg.format === "flac" ? "flac" : "wav";
-      const channels = Number(msg.channels || 2);
-      const sampleRate = Number(msg.sampleRate || 48000);
-      const level = Number(msg.level ?? 5);
-      const pcmI16 = new Int16Array(msg.pcmBuffer);
       const pcmBytes = pcmI16.byteLength;
       const outCap = pcmBytes + 65536;
       const needBytes = pcmBytes + outCap + 4096;
@@ -108,8 +150,13 @@ self.onmessage = async (ev) => {
       const encLen = fmt === "flac"
         ? Number(ex.audio_export_encode_flac(inOff, BigInt(pcmI16.length), BigInt(sampleRate), BigInt(channels), BigInt(level)))
         : Number(ex.audio_export_encode_wav(inOff, BigInt(pcmI16.length), BigInt(sampleRate), BigInt(channels)));
-      if (encLen <= 0) throw new Error(`audio_export_encode_${fmt} rc=${encLen}`);
+      if (!Number.isInteger(encLen) || encLen <= 0 || encLen > outCap) {
+        throw new Error(`audio_export_encode_${fmt} rc=${encLen}`);
+      }
       const copied = Number(ex.audio_export_copy_out(outOff, BigInt(outCap)));
+      if (!Number.isInteger(copied) || copied !== encLen || copied <= 0 || copied > outCap) {
+        throw new Error(`audio_export_copy_out mismatch copied=${copied} expected=${encLen}`);
+      }
       const outBytes = new Uint8Array(copied);
       outBytes.set(new Uint8Array(mem.buffer, outOff, copied));
       const elapsedMs = performance.now() - t0;
@@ -124,4 +171,9 @@ self.onmessage = async (ev) => {
   } catch (err) {
     self.postMessage({ id, ok: false, error: err && err.message ? err.message : String(err) });
   }
+}
+
+self.onmessage = (ev) => {
+  const msg = ev && ev.data && typeof ev.data === "object" ? ev.data : {};
+  workQueue = workQueue.then(() => handleMessage(msg));
 };
