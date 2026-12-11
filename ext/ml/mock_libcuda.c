@@ -1607,6 +1607,12 @@ CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name)
     if (!hmod->image || !mock_ptx_has_entry(hmod->image, name)) {
         return CUDA_ERROR_NOT_FOUND;
     }
+    for (struct CUfunc_st *it = hmod->funcs; it; it = it->next) {
+        if (strcmp(it->name, name) == 0) {
+            *hfunc = it;
+            return CUDA_SUCCESS;
+        }
+    }
     struct CUfunc_st *f = (struct CUfunc_st *)calloc(1, sizeof(*f));
     if (!f) {
         return CUDA_ERROR_OUT_OF_MEMORY;
