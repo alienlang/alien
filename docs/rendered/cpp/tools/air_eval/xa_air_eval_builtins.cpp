@@ -315,8 +315,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -473,7 +472,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -736,6 +740,24 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           al_nth(int64_t{9}, fr),
           al_nth(int64_t{10}, fr),
           al_nth(int64_t{11}, fr)
+        ), al_tail(cstk));
+      } else if (al_eq(al_head(al_head(cstk)), al_sym("fold-frame"))) {
+        const auto fr = al_head(cstk);
+        return al_cons(al_list(
+          al_sym("fold-frame"),
+          al_nth(int64_t{1}, fr),
+          al_nth(int64_t{2}, fr),
+          al_nth(int64_t{3}, fr),
+          al_nth(int64_t{4}, fr),
+          al_nth(int64_t{5}, fr),
+          al_nth(int64_t{6}, fr),
+          al_nth(int64_t{7}, fr),
+          xaire_rg_add(rg, al_nth(int64_t{8}, fr)),
+          al_nth(int64_t{9}, fr),
+          al_nth(int64_t{10}, fr),
+          al_nth(int64_t{11}, fr),
+          al_nth(int64_t{12}, fr),
+          al_nth(int64_t{13}, fr)
         ), al_tail(cstk));
       } else {
         const auto fr = al_head(cstk);
@@ -1530,25 +1552,30 @@ inline AlVal al_write_stdout(const std::string&) { return nullptr; }
           );
         }
       } else if (al_eq(al_head(fr), al_sym("fold-frame"))) {
-        const auto st_out = xaire_restore_try_st(fr, al_tail(cstk), xaire_st_astk(st), dgen, st);
-        const auto acc_v = al_if(al_is_pair(rvals1), [&]() { return al_head(rvals1); }, [&]() { return nullptr; });
-        const auto rem_es = al_nth(int64_t{13}, fr);
-        if (al_is_null(rem_es)) {
-          return xaire_return_rvals(
-            al_list(acc_v),
-            al_nth(int64_t{7}, fr),
-            al_truthy(al_nth(int64_t{9}, fr)),
-            st_out
-          );
+        if (al_is_null(okrg)) {
+          return xaire_unwind_trap(rvals1, st);
         } else {
-          return xaire_step_map_fold(
-            al_nth(int64_t{12}, fr),
-            acc_v,
-            rem_es,
-            al_nth(int64_t{7}, fr),
-            al_truthy(al_nth(int64_t{9}, fr)),
-            st_out
-          );
+          const auto ua = xaire_unwind_arenas_to(xaire_st_astk(st), al_nth(int64_t{11}, fr), dgen);
+          const auto st_out = xaire_restore_try_st(fr, al_tail(cstk), al_head(ua), al_tail(ua), st);
+          const auto acc_v = al_if(al_is_pair(rvals1), [&]() { return al_head(rvals1); }, [&]() { return nullptr; });
+          const auto rem_es = al_nth(int64_t{13}, fr);
+          if (al_is_null(rem_es)) {
+            return xaire_return_rvals(
+              al_list(acc_v),
+              al_nth(int64_t{7}, fr),
+              al_truthy(al_nth(int64_t{9}, fr)),
+              st_out
+            );
+          } else {
+            return xaire_step_map_fold(
+              al_nth(int64_t{12}, fr),
+              acc_v,
+              rem_es,
+              al_nth(int64_t{7}, fr),
+              al_truthy(al_nth(int64_t{9}, fr)),
+              st_out
+            );
+          }
         }
       } else if (al_is_null(okrg)) {
         return xaire_unwind_trap(rvals1, st);

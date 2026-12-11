@@ -2714,7 +2714,9 @@ pub fn xaire_eval_simd(inst: XaaeAnyList, st: XaaeState) -> Val {
                                 (!(al_truthy(&(xaire_tag_head_p(v1, sym("xaire-vec")))))) ||
                                 (!(al_truthy(&(xaire_tag_head_p(v2, sym("xaire-vec")))))) ||
                                 (!(nth(1, v0) == nth(1, v1))) ||
-                                (!(nth(1, v0) == nth(1, v2)))) {
+                                (!(nth(1, v0) == nth(1, v2))) ||
+                                (!(xaire_list_len(nth(2, v0)) == xaire_list_len(nth(2, v1)))) ||
+                                (!(xaire_list_len(nth(2, v0)) == xaire_list_len(nth(2, v2))))) {
                                 xaire_trap("type", "v.fma expects matching xaire-vec operands")
                             } else {
                                 let ety = nth(1, v0);
