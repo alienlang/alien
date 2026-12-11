@@ -8219,7 +8219,11 @@ static int rt_wh_wav_load(RtState *st, char **a, char *errcode, char *errbuf, si
     }
     int fd = rt_pg_open_read(&ref);
     rt_pg_release(&ref);
-    if (fd < 0) return rt_wh_err(errcode, "ERR_IO", errbuf, errsz, "cannot open wav: %s", a[0]);
+    if (fd < 0) return rt_wh_err(errcode, "ERR_IO", errbuf, errsz, "%s", RT_PG_MSG_OPEN);
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd); return rt_wh_err(errcode, "ERR_INVALID_ARG", errbuf, errsz, "wav path is not a regular file");
+    }
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { close(fd); return rt_wh_err(errcode, "ERR_IO", errbuf, errsz, "fdopen failed"); }
     if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return rt_wh_err(errcode, "ERR_IO", errbuf, errsz, "wav seek failed"); }
