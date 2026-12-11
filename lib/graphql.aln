@@ -28,7 +28,7 @@
           gql-parse gql-parse-opts gql-print gql-print-opts gql-print-compact
           gql-validate gql-validate-opts gql-analyze
           gqlanalysis-depth gqlanalysis-fields gqlanalysis-aliases gqlanalysis-directives gqlanalysis-complexity
-          gql-operations gql-fragment-names gql-equal? gql-definition-count)
+          gql-operations gql-fragment-names gql-equal? gql-definition-count gql-defs)
 
   ;; ---------------------------------------------------------------------------
   ;; Pure integer limit clamping and saturating metric arithmetic (zero f64)
@@ -147,6 +147,9 @@
 
   ;; Number of top-level definitions in doc.
   (def gql-definition-count ((doc GqlDoc)) -> i64 (len (gqldoc-defs doc)))
+
+  ;; Top-level AST definitions of doc in source order (read-only view of the parsed immutable AST).
+  (def gql-defs ((doc GqlDoc)) -> (list ast/GDef) (gqldoc-defs doc))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure Wasm32-native lexer, diagnostics, and resource accounting (zero catch-return)
