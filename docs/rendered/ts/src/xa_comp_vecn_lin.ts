@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -32,7 +30,8 @@ function al_idx(i: any): number { // integer index (BigInt) -> JS Number for arr
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1112,7 +1111,10 @@ export function xaVlinSvMakeSubtag(rtn: unknown): unknown {
 export function xaVlinSvSetSubtag(rtn: unknown): unknown {
   if ((al_equal(rtn, "rt_b_f64_vec_set") || al_equal(rtn, "rt_fbip_f64_vec_set"))) {
     return 56n;
-  } else if ((al_equal(rtn, "rt_b_i64_vec_set") || al_equal(rtn, "rt_fbip_i64_vec_set"))) {
+  } else if ((al_equal(rtn, "rt_b_i64_vec_set") ||
+    al_equal(rtn, "rt_fbip_i64_vec_set") ||
+    al_equal(rtn, "rt_b_i64_vec_jpeg_fdct8x8") ||
+    al_equal(rtn, "rt_fbip_i64_vec_jpeg_fdct8x8"))) {
     return 136n;
   } else if ((al_equal(rtn, "rt_b_f32_vec_set") || al_equal(rtn, "rt_fbip_f32_vec_set"))) {
     return 88n;
@@ -1121,7 +1123,11 @@ export function xaVlinSvSetSubtag(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_u8_vec_resample_h") ||
     al_equal(rtn, "rt_fbip_u8_vec_resample_h") ||
     al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") ||
-    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block"))) {
+    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block") ||
+    al_equal(rtn, "rt_b_i32_vec_vp8l_xform") ||
+    al_equal(rtn, "rt_fbip_i32_vec_vp8l_xform") ||
+    al_equal(rtn, "rt_b_i32_vec_jpeg_idct8x8") ||
+    al_equal(rtn, "rt_fbip_i32_vec_jpeg_idct8x8"))) {
     return 184n;
   } else if ((al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||
@@ -1148,7 +1154,11 @@ export function xaVlinSvSetSubtag(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_u8_vec_macc_u8") ||
     al_equal(rtn, "rt_fbip_u8_vec_macc_u8") ||
     al_equal(rtn, "rt_b_u8_vec_resample_v16") ||
-    al_equal(rtn, "rt_fbip_u8_vec_resample_v16"))) {
+    al_equal(rtn, "rt_fbip_u8_vec_resample_v16") ||
+    al_equal(rtn, "rt_b_u8_vec_png_unfilter_row") ||
+    al_equal(rtn, "rt_fbip_u8_vec_png_unfilter_row") ||
+    al_equal(rtn, "rt_b_u8_vec_vp8_lpf") ||
+    al_equal(rtn, "rt_fbip_u8_vec_vp8_lpf"))) {
     return 248n;
   } else if ((al_equal(rtn, "rt_b_vec_set") || al_equal(rtn, "rt_fbip_vec_set"))) {
     return 104n;

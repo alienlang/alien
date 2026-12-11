@@ -564,14 +564,14 @@ fun xavStepFpmCore(ins: List<Any?>, rsp: Long, framed: Boolean, fpm: XaiFpMap, r
                 }
             }
         }
-        38L, 135L, 143L -> {
+        38L, 135L, 143L, 245L -> {
             val d = xavI1(ins)
             val w = run {
                 when (op) {
                     38L -> {
                         1L
                     }
-                    143L -> {
+                    143L, 245L -> {
                         2L
                     }
                     else -> {
@@ -586,7 +586,7 @@ fun xavStepFpmCore(ins: List<Any?>, rsp: Long, framed: Boolean, fpm: XaiFpMap, r
                 return xavFpmLoadDst(f0, fpm, d, xavI2(ins), xavI3(ins), w)
             }
         }
-        40L, 42L, 44L, 187L, 120L -> {
+        40L, 42L, 44L, 187L, 120L, 246L, 247L -> {
             val d = xavI1(ins)
             val f0 = xavFpmDelReg(fpm, xavI1(ins))
             if (d == 4L ||
@@ -715,8 +715,20 @@ fun xavFpmUsPut(fpm: XaiFpMap, u: Any?): XaiFpMap {
 // provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 fun xavFpmBareP(fpm: XaiFpMap): Boolean {
     val n = fpm.size
-    return (n == 0L ||
-        n == ((if (fpm.containsKey(40L)) 1L else 0L) + (if (fpm.containsKey(41L)) 1L else 0L)))
+    when {
+        n == 0L -> {
+            return true
+        }
+        n > 2L -> {
+            return null
+        }
+        n == 1L -> {
+            return (fpm.containsKey(40L) || fpm.containsKey(41L))
+        }
+        else -> {
+            return (fpm.containsKey(40L) && fpm.containsKey(41L))
+        }
+    }
 }
 
 // Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
@@ -886,118 +898,153 @@ fun xavAmirHpR12OkP(ins: List<Any?>, fpm: XaiFpMap, r12b: Long): Boolean {
     }
 }
 
-// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+// Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing
+// onto `fpm-out` with zero list/map allocations when headroom state is absent or unchanged.
 fun xavAmirHpStep(ins: List<Any?>, op: Long, wmask: Long, r12BorrowedP: Boolean, fpm: XaiFpMap, fpmOut: XaiFpMap): XaiFpMap {
     if (r12BorrowedP) {
-        return xavFpmHpPut(fpmOut, null)
+        if (fpmOut == fpm && xavFpmHp(fpm) == null) {
+            return fpmOut
+        } else {
+            return xavFpmHpPut(fpmOut, null)
+        }
     } else {
         val hp = xavFpmHp(fpm)
-        val rem = if (hp == null) 0L else nth(0L, hp)
-        val grant = if (hp == null) 0L else nth(1L, hp)
-        val rk = if (hp == null) 0L else nth(2L, hp)
-        val hc = if (hp == null) 0L else nth(3L, hp)
-        val pre = if (hp == null) null else nth(4L, hp)
-        val rk1 = run {
-            when {
-                (op == 4L && xavI1(ins) == 7L) -> {
-                    val k = xavI2(ins)
-                    if (fixnump(k) != null && k > 0L && (k and 7L) == 0L) {
-                        k
-                    } else {
-                        0L
-                    }
-                }
-                !((wmask and 128L) == 0L) -> {
-                    0L
-                }
-                else -> {
-                    rk
-                }
+        if (hp == null && !(op == 4L || op == 14L || op == 1L)) {
+            if (fpmOut == fpm) {
+                return fpmOut
+            } else {
+                return xavFpmHpPut(fpmOut, null)
             }
-        }
-        when {
-            !((wmask and 8192L) == 0L) -> {
-                return xavFpmHpPut(fpmOut, listOf(0L, 0L, rk1, 0L, null))
-            }
-            !((wmask and 4096L) == 0L) -> {
-                val rem1 = run {
-                    when {
-                        (op == 11L && xavI1(ins) == 12L && fixnump(xavI2(ins)) != null && rem >= xavI2(ins)) -> {
-                            rem - xavI2(ins)
-                        }
-                        (op == 14L &&
-                            xavI1(ins) == 12L &&
-                            xavI2(ins) == 0L &&
-                            fixnump(xavI3(ins)) != null &&
-                            grant >= xavI3(ins)) -> {
-                            grant - xavI3(ins)
-                        }
-                        (op == 14L &&
-                            xavI1(ins) == 12L &&
-                            xavI2(ins) == 12L &&
-                            fixnump(xavI3(ins)) != null &&
-                            rem >= xavI3(ins)) -> {
-                            rem - xavI3(ins)
-                        }
-                        else -> {
+        } else {
+            val rem = if (hp == null) 0L else nth(0L, hp)
+            val grant = if (hp == null) 0L else nth(1L, hp)
+            val rk = if (hp == null) 0L else nth(2L, hp)
+            val hc = if (hp == null) 0L else nth(3L, hp)
+            val pre = if (hp == null) null else nth(4L, hp)
+            val rk1 = run {
+                when {
+                    (op == 4L && xavI1(ins) == 7L) -> {
+                        val k = xavI2(ins)
+                        if (fixnump(k) != null && k > 0L && (k and 7L) == 0L) {
+                            k
+                        } else {
                             0L
                         }
                     }
+                    !((wmask and 128L) == 0L) -> {
+                        0L
+                    }
+                    else -> {
+                        rk
+                    }
                 }
-                return xavFpmHpPut(fpmOut, listOf(rem1, 0L, rk1, 0L, null))
             }
-            else -> {
-                val grant1 = if ((wmask and 1L) == 0L) grant else 0L
-                val hc1 = hc and ((wmask xor 65535L) and 65535L)
-                val pre0 = if (pre == null) null else xavHpPreDelMask(pre, wmask, null)
-                val pre1 = run {
-                    when {
-                        (op == 14L &&
-                            !(xavI1(ins) == 12L) &&
-                            fixnump(xavI3(ins)) != null &&
-                            xavI3(ins) > 0L &&
-                            (xavI3(ins) and 7L) == 0L) -> {
-                            val b = xavI2(ins)
-                            when {
-                                b == 12L -> {
-                                    xavHpPrePut(pre0, xavI1(ins), xavI3(ins), null)
-                                }
-                                xavHpPreGet(pre, b) >= 0L -> {
-                                    xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, b) + xavI3(ins), null)
-                                }
-                                else -> {
-                                    pre0
-                                }
+            when {
+                !((wmask and 8192L) == 0L) -> {
+                    if (hp == null && rk1 == 0L && fpmOut == fpm) {
+                        return fpmOut
+                    } else {
+                        return xavFpmHpPut(fpmOut, listOf(0L, 0L, rk1, 0L, null))
+                    }
+                }
+                !((wmask and 4096L) == 0L) -> {
+                    val rem1 = run {
+                        when {
+                            (op == 11L && xavI1(ins) == 12L && fixnump(xavI2(ins)) != null && rem >= xavI2(ins)) -> {
+                                rem - xavI2(ins)
+                            }
+                            (op == 14L &&
+                                xavI1(ins) == 12L &&
+                                xavI2(ins) == 0L &&
+                                fixnump(xavI3(ins)) != null &&
+                                grant >= xavI3(ins)) -> {
+                                grant - xavI3(ins)
+                            }
+                            (op == 14L &&
+                                xavI1(ins) == 12L &&
+                                xavI2(ins) == 12L &&
+                                fixnump(xavI3(ins)) != null &&
+                                rem >= xavI3(ins)) -> {
+                                rem - xavI3(ins)
+                            }
+                            else -> {
+                                0L
                             }
                         }
-                        (op == 11L &&
-                            !(xavI1(ins) == 12L) &&
-                            fixnump(xavI2(ins)) != null &&
-                            xavI2(ins) > 0L &&
-                            (xavI2(ins) and 7L) == 0L &&
-                            xavHpPreGet(pre, xavI1(ins)) >= 0L) -> {
-                            xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, xavI1(ins)) + xavI2(ins), null)
+                    }
+                    if (hp == null && rem1 == 0L && rk1 == 0L && fpmOut == fpm) {
+                        return fpmOut
+                    } else {
+                        return xavFpmHpPut(fpmOut, listOf(rem1, 0L, rk1, 0L, null))
+                    }
+                }
+                else -> {
+                    val grant1 = if ((wmask and 1L) == 0L) grant else 0L
+                    val hc1 = hc and ((wmask xor 65535L) and 65535L)
+                    val pre0 = if (pre == null) null else xavHpPreDelMask(pre, wmask, null)
+                    val pre1 = run {
+                        when {
+                            (op == 14L &&
+                                !(xavI1(ins) == 12L) &&
+                                fixnump(xavI3(ins)) != null &&
+                                xavI3(ins) > 0L &&
+                                (xavI3(ins) and 7L) == 0L) -> {
+                                val b = xavI2(ins)
+                                when {
+                                    b == 12L -> {
+                                        xavHpPrePut(pre0, xavI1(ins), xavI3(ins), null)
+                                    }
+                                    xavHpPreGet(pre, b) >= 0L -> {
+                                        xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, b) + xavI3(ins), null)
+                                    }
+                                    else -> {
+                                        pre0
+                                    }
+                                }
+                            }
+                            (op == 11L &&
+                                !(xavI1(ins) == 12L) &&
+                                fixnump(xavI2(ins)) != null &&
+                                xavI2(ins) > 0L &&
+                                (xavI2(ins) and 7L) == 0L &&
+                                xavHpPreGet(pre, xavI1(ins)) >= 0L) -> {
+                                xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, xavI1(ins)) + xavI2(ins), null)
+                            }
+                            (op == 1L && !(xavI1(ins) == 12L)) -> {
+                                val s = xavI2(ins)
+                                when {
+                                    s == 12L -> {
+                                        xavHpPrePut(pre0, xavI1(ins), 0L, null)
+                                    }
+                                    xavHpPreGet(pre, s) >= 0L -> {
+                                        xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), null)
+                                    }
+                                    else -> {
+                                        pre0
+                                    }
+                                }
+                            }
+                            else -> {
+                                pre0
+                            }
                         }
-                        (op == 1L && !(xavI1(ins) == 12L)) -> {
-                            val s = xavI2(ins)
-                            when {
-                                s == 12L -> {
-                                    xavHpPrePut(pre0, xavI1(ins), 0L, null)
-                                }
-                                xavHpPreGet(pre, s) >= 0L -> {
-                                    xavHpPrePut(pre0, xavI1(ins), xavHpPreGet(pre, s), null)
-                                }
-                                else -> {
-                                    pre0
-                                }
+                    }
+                    when {
+                        (fpmOut == fpm && grant1 == grant && rk1 == rk && hc1 == hc && pre1 == pre) -> {
+                            return fpmOut
+                        }
+                        (rem == 0L && grant1 == 0L && rk1 == 0L && hc1 == 0L && pre1 == null) -> {
+                            if (hp == null && fpmOut == fpm) {
+                                return fpmOut
+                            } else {
+                                return xavFpmHpPut(fpmOut, null)
                             }
                         }
                         else -> {
-                            pre0
+                            return xavFpmHpPut(fpmOut, listOf(rem, grant1, rk1, hc1, pre1))
                         }
                     }
                 }
-                return xavFpmHpPut(fpmOut, listOf(rem, grant1, rk1, hc1, pre1))
             }
         }
     }
@@ -1549,10 +1596,10 @@ fun xavInstRwMasks(ins: Any?): Any? {
             val s = xavI2(ins)
             return listOf(xavBitm(d) or xavBitm(s), xavBitm(d), 0L, 0L)
         }
-        40L, 42L, 44L, 187L, 120L -> {
+        40L, 42L, 44L, 187L, 120L, 246L, 247L -> {
             return listOf(xavBitm(xavI2(ins)) or xavBitm(xavI3(ins)), xavBitm(xavI1(ins)), 0L, 0L)
         }
-        41L, 43L, 45L, 188L, 190L -> {
+        41L, 43L, 45L, 188L, 190L, 248L -> {
             return listOf(xavBitm(xavI1(ins)) or (xavBitm(xavI2(ins)) or xavBitm(xavI3(ins))), 0L, 0L, 0L)
         }
         52L -> {
@@ -2004,7 +2051,10 @@ fun xavMemAccessInfo(ins: Any?): Any? {
         40L -> {
             return listOf(6L, xavI2(ins), 0L, 1L)
         }
-        42L -> {
+        246L -> {
+            return listOf(6L, xavI2(ins), 0L, 2L)
+        }
+        42L, 247L -> {
             return listOf(6L, xavI2(ins), 0L, 4L)
         }
         44L -> {
@@ -2028,7 +2078,7 @@ fun xavMemAccessInfo(ins: Any?): Any? {
         41L -> {
             return listOf(7L, xavI1(ins), 0L, 1L)
         }
-        43L -> {
+        43L, 248L -> {
             return listOf(7L, xavI1(ins), 0L, 4L)
         }
         45L -> {
@@ -2113,7 +2163,7 @@ fun xavRtNonfxRetP(tgt: Any?): Any? {
 fun xavUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevNfx: Long, rsp: Long, framed: Boolean, nslots: Long, vk: Long, rslots: XaiRslotsMap, r10Alloc: Boolean, nfx: Long, codeLbls: XaiStrSet, fpm: XaiFpMap): Any? {
     val op = ins.first
     when (op) {
-        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 183L, 235L, 236L -> {
+        38L, 40L, 42L, 56L, 69L, 78L, 189L, 80L, 84L, 93L, 120L, 132L, 135L, 137L, 138L, 207L, 139L, 183L, 235L, 236L, 245L, 246L, 247L -> {
             val d = xavI1(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
@@ -2731,7 +2781,7 @@ fun xavGprWriteSuperset(ins: List<Any?>): Long {
         19L -> {
             return xavBitm(xavI1(ins)) or 16L
         }
-        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 60L, 71L, 75L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 136L, 142L, 144L, 150L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 230L, 231L, 232L, 234L, 237L, 239L, 240L, 241L, 242L -> {
+        0L, 3L, 5L, 6L, 7L, 8L, 10L, 13L, 17L, 21L, 22L, 28L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 46L, 47L, 48L, 49L, 50L, 51L, 191L, 60L, 71L, 75L, 79L, 81L, 82L, 83L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 94L, 95L, 96L, 97L, 98L, 99L, 100L, 101L, 102L, 105L, 106L, 107L, 108L, 109L, 110L, 111L, 112L, 113L, 114L, 115L, 116L, 117L, 118L, 119L, 121L, 122L, 123L, 124L, 125L, 126L, 127L, 128L, 129L, 130L, 131L, 133L, 134L, 136L, 142L, 144L, 150L, 151L, 152L, 153L, 154L, 155L, 156L, 157L, 158L, 159L, 160L, 161L, 162L, 164L, 165L, 166L, 167L, 168L, 169L, 170L, 171L, 172L, 173L, 174L, 175L, 176L, 178L, 179L, 180L, 181L, 184L, 185L, 186L, 192L, 193L, 194L, 195L, 196L, 197L, 198L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 208L, 209L, 210L, 211L, 212L, 213L, 214L, 215L, 216L, 217L, 218L, 219L, 220L, 221L, 222L, 223L, 224L, 225L, 226L, 230L, 231L, 232L, 234L, 237L, 239L, 240L, 241L, 242L -> {
             return 0L
         }
         else -> {
@@ -2963,7 +3013,7 @@ fun xavImplIdiomW(imap: XaiInstVec, lo: Long, idx: Long, f: Long): Long {
 // True when x86-64 MIR opcode `op` never writes to stack or heap memory (fail-closed allowlist for must frame-slot equality).
 private fun xavSlotEqPureOpP(op: Long): Boolean {
     when (op) {
-        0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 16L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 31L, 34L, 35L, 36L, 38L, 40L, 42L, 44L, 52L, 56L, 60L, 63L, 69L, 70L, 75L, 76L, 78L, 79L, 80L, 81L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 95L, 97L, 99L, 100L, 101L, 102L, 114L, 116L, 117L, 118L, 119L, 120L, 135L, 139L, 140L, 141L, 143L, 145L, 148L, 152L, 153L, 154L, 155L, 156L, 157L, 163L, 168L, 169L, 170L, 179L, 180L, 181L, 184L, 185L, 187L, 192L, 193L, 195L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L -> {
+        0L, 1L, 2L, 4L, 5L, 6L, 7L, 8L, 10L, 11L, 12L, 13L, 14L, 15L, 16L, 21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 31L, 34L, 35L, 36L, 38L, 40L, 42L, 44L, 52L, 56L, 60L, 63L, 69L, 70L, 75L, 76L, 78L, 79L, 80L, 81L, 82L, 83L, 84L, 85L, 86L, 87L, 88L, 89L, 90L, 91L, 92L, 93L, 94L, 95L, 97L, 99L, 100L, 101L, 102L, 114L, 116L, 117L, 118L, 119L, 120L, 135L, 139L, 140L, 141L, 143L, 145L, 148L, 152L, 153L, 154L, 155L, 156L, 157L, 163L, 168L, 169L, 170L, 179L, 180L, 181L, 184L, 185L, 187L, 192L, 193L, 195L, 199L, 200L, 201L, 202L, 203L, 204L, 205L, 206L, 245L, 246L, 247L -> {
             return true
         }
         else -> {

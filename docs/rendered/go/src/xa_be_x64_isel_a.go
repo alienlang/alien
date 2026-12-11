@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1465,28 +1479,29 @@ func xaBeX64LoadFromMem(dstXloc any, ty any, baseReg any, disp any, fr any, st a
 	}
 }
 
-// Clean 16-bit load via movsx r64, word ptr [base+disp] (Op 143)
-func xaBeX64LoadI16Safe(dstXloc any, baseReg any, disp any, fr any, st any) any {
+// Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
+func xaBeX64LoadI16Safe(dstXloc any, baseReg any, disp any, zextP any, fr any, st any) any {
 	dg := xaBeX64OpGprId(dstXloc)
+	opc := func() any { if alTruthy(zextP) { return 245 }; return 143 }()
 	if (dg >= 0) {
-		return xaBeX64Emit([]any{143, dg, baseReg, disp}, st)
+		return xaBeX64Emit([]any{opc, dg, baseReg, disp}, st)
 	} else if (!(baseReg == 11)) {
 		__th_1 := st
-		__th_2 := xaBeX64Emit([]any{143, 11, baseReg, disp}, __th_1)
+		__th_2 := xaBeX64Emit([]any{opc, 11, baseReg, disp}, __th_1)
 		return xaBeX64StoreGpr(dstXloc, 11, __th_2)
 	} else {
 		t0 := xaBeX64PickGprTemp([]any{baseReg})
 		tmp1 := xaBeX64FrTmp1(fr)
 		__th_1 := st
 		__th_2 := xaBeX64Emit([]any{3, 5, tmp1, t0}, __th_1)
-		__th_3 := xaBeX64Emit([]any{143, t0, baseReg, disp}, __th_2)
+		__th_3 := xaBeX64Emit([]any{opc, t0, baseReg, disp}, __th_2)
 		__th_4 := xaBeX64StoreGpr(dstXloc, t0, __th_3)
 		return xaBeX64Emit([]any{2, t0, 5, tmp1}, __th_4)
 	}
 }
 
 // Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-func xaBeX64LoadI16Atomic(dstXloc any, opBase any, opOff any, locMap any, vmap any, fr any, dataMap any, st any) any {
+func xaBeX64LoadI16Atomic(dstXloc any, opBase any, opOff any, zextP any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	dg := xaBeX64OpGprId(dstXloc)
 	needSaveRcx := (!(dg == 1))
 	t0 := func() any { if ((dg >= 0) && (!(dg == 1))) { return dg }; return xaBeX64PickGprTemp([]any{1}) }()
@@ -1495,7 +1510,7 @@ func xaBeX64LoadI16Atomic(dstXloc any, opBase any, opOff any, locMap any, vmap a
 	tmp3 := xaBeX64FrTmp3(fr)
 	s0 := func() any { if alTruthy(needSaveRcx) { return xaBeX64Emit([]any{3, 5, tmp1, 1}, st) }; return st }()
 	s1 := func() any { if alTruthy(needSaveT0) { return xaBeX64Emit([]any{3, 5, tmp3, t0}, s0) }; return s0 }()
-	s2 := func() any {
+	s2a := func() any {
 		__th_1 := s1
 		__th_2 := xaBeX64EmitAddrAdd(11, opBase, opOff, locMap, vmap, fr, dataMap, __th_1)
 		__th_3 := xaBeX64Emit([]any{1, 1, 11}, __th_2)
@@ -1504,9 +1519,9 @@ func xaBeX64LoadI16Atomic(dstXloc any, opBase any, opOff any, locMap any, vmap a
 		__th_6 := xaBeX64Emit([]any{31, 11, -8}, __th_5)
 		__th_7 := xaBeX64Emit([]any{2, t0, 11, 0}, __th_6)
 		__th_8 := xaBeX64Emit([]any{58, t0}, __th_7)
-		__th_9 := xaBeX64Emit([]any{31, t0, 65535}, __th_8)
-		return xaBeX64WrapRegWidth(t0, "i16", true, __th_9)
+		return xaBeX64Emit([]any{31, t0, 65535}, __th_8)
 	}()
+	s2 := func() any { if alTruthy(zextP) { return s2a }; return xaBeX64WrapRegWidth(t0, "i16", true, s2a) }()
 	s3 := func() any { if alTruthy(needSaveRcx) { return xaBeX64Emit([]any{2, 1, 5, tmp1}, s2) }; return s2 }()
 	s4 := xaBeX64StoreGpr(dstXloc, t0, s3)
 	if alTruthy(needSaveT0) {
@@ -1537,7 +1552,7 @@ func xaBeX64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 	og := func() any { if alTruthy(oVarP) { return xaBeX64OpGprId(xaBeX64VregLoc(xaAirVOpArg1(opOff), locMap, vmap, fr)) }; return -1 }()
 	dg := xaBeX64OpGprId(dstXloc)
 	if (alTruthy(atomP) && alEqual(mty, "i16")) {
-		return xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, locMap, vmap, fr, dataMap, st)
+		return xaBeX64LoadI16Atomic(dstXloc, opBase, opOff, zextP, locMap, vmap, fr, dataMap, st)
 	} else if ((bg >= 0) && alTruthy(offImmP)) {
 		disp := xaAirVOpArg1(opOff)
 		if (alTruthy(zextP) && alEqual(mty, "i8")) {
@@ -1551,7 +1566,7 @@ func xaBeX64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 			__th_2 := xaBeX64Emit([]any{135, rd, bg, disp}, __th_1)
 			return xaBeX64StoreGpr(dstXloc, rd, __th_2)
 		} else if alEqual(mty, "i16") {
-			return xaBeX64LoadI16Safe(dstXloc, bg, disp, fr, st)
+			return xaBeX64LoadI16Safe(dstXloc, bg, disp, zextP, fr, st)
 		} else {
 			return xaBeX64LoadFromMem(dstXloc, mty, bg, disp, fr, st)
 		}
@@ -1578,14 +1593,24 @@ func xaBeX64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 			__th_3 := xaBeX64WrapRegWidth(rd, "i8", true, __th_2)
 			return xaBeX64StoreGpr(dstXloc, rd, __th_3)
 		}
-	} else if (alTruthy(xaBeX64W64P(mty)) &&
+	} else if ((alTruthy(xaBeX64W64P(mty)) ||
+			(alTruthy(zextP) && (alEqual(mty, "i16") || alEqual(mty, "i32")))) &&
 		(alTruthy(xaBeX64SibRegsOkP(bg, og)) || alTruthy(xaBeX64SibRegsOkP(og, bg)))) {
 		swapBo := (!(alTruthy(xaBeX64SibRegsOkP(bg, og))))
 		rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+		opc := func() any {
+			if alEqual(mty, "i16") {
+				return 246
+			} else if alEqual(mty, "i32") {
+				return 247
+			} else {
+				return 187
+			}
+		}()
 		__th_1 := st
 		__th_2 := xaBeX64Emit(
 			[]any{
-				187,
+				opc,
 				rd,
 				func() any { if alTruthy(swapBo) { return og }; return bg }(),
 				func() any { if alTruthy(swapBo) { return bg }; return og }(),
@@ -1612,7 +1637,7 @@ func xaBeX64EmitLoadEx(dstXloc any, args any, dty any, atomP any, zextP any, loc
 				__th_2 := xaBeX64Emit([]any{135, rd, areg, disp}, __th_1)
 				return xaBeX64StoreGpr(dstXloc, rd, __th_2)
 			} else if alEqual(mty, "i16") {
-				return xaBeX64LoadI16Safe(dstXloc, areg, disp, fr, st1)
+				return xaBeX64LoadI16Safe(dstXloc, areg, disp, zextP, fr, st1)
 			} else {
 				return xaBeX64LoadFromMem(dstXloc, mty, areg, disp, fr, st1)
 			}
@@ -2123,6 +2148,26 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 			__th_1,
 		)
 		return xaBeX64StoreGpr(dstXloc, rd, __th_2)
+	} else if (alTruthy(sibOk) &&
+		(scVal == 1) &&
+		(alEqual(mty, "i32") || (alTruthy(zextP) && alEqual(mty, "i16")))) {
+		rd := func() any { if (dg >= 0) { return dg }; return 11 }()
+		opc := func() any { if alEqual(mty, "i16") { return 246 }; return 247 }()
+		st0 := func() any {
+			if alTruthy(sibLoadIdx) {
+				return xaBeX64LoadOpGpr(opIdx, 11, locMap, vmap, fr, nil, dataMap, st)
+			} else if alTruthy(sibLoadBase) {
+				return xaBeX64LoadOpGpr(opBase, 11, locMap, vmap, fr, nil, dataMap, st)
+			} else {
+				return st
+			}
+		}()
+		st1 := xaBeX64Emit(
+			func() any { if (dispVal == 0) { return []any{opc, rd, sibB, sibI} }; return []any{opc, rd, sibB, sibI, dispVal} }(),
+			st0,
+		)
+		st2 := func() any { if alTruthy(zextP) { return st1 }; return xaBeX64WrapRegWidth(rd, "i32", true, st1) }()
+		return xaBeX64StoreGpr(dstXloc, rd, st2)
 	} else if (alTruthy(sibOk) && (scVal == 1) && alEqual(mty, "i8")) {
 		rd := func() any { if (dg >= 0) { return dg }; return 11 }()
 		st0 := func() any {
@@ -2230,7 +2275,7 @@ func xaBeX64EmitLoadxEx(dstXloc any, args any, dty any, zextP any, locMap any, v
 				__th_2 := xaBeX64Emit([]any{135, rd, areg, 0}, __th_1)
 				return xaBeX64StoreGpr(dstXloc, rd, __th_2)
 			} else if alEqual(mty, "i16") {
-				return xaBeX64LoadI16Safe(dstXloc, areg, 0, fr, st1)
+				return xaBeX64LoadI16Safe(dstXloc, areg, 0, zextP, fr, st1)
 			} else {
 				return xaBeX64LoadFromMem(dstXloc, mty, areg, 0, fr, st1)
 			}
@@ -2299,6 +2344,8 @@ func xaBeX64EmitStorex(args any, valtbl any, locMap any, vmap any, fr any, dataM
 			return 188
 		} else if (alTruthy(sibOk) && (scVal == 4) && alEqual(mty, "i32")) {
 			return 43
+		} else if (alTruthy(sibOk) && (scVal == 1) && alEqual(mty, "i32")) {
+			return 248
 		} else if (alTruthy(sibOk) && (scVal == 1) && alEqual(mty, "i8")) {
 			return 41
 		} else {
@@ -3795,6 +3842,16 @@ func xaBeX64EmitCallRt(dsts any, args any, locMap any, vmap any, fr any, valtbl 
 		return xaBeX64EmitInNursery(alHead(dsts), alHead(cargs), locMap, vmap, fr, dataMap, st0)
 	} else if (alEqual(rtName, "rt_w1d_vec_writable") && (xaListLen(cargs) == 1) && (xaListLen(dsts) == 1)) {
 		return xaBeX64EmitVecWritable(alHead(dsts), alHead(cargs), locMap, vmap, fr, dataMap, st0)
+	} else if (alEqual(rtName, "rt_w1d_hash_seed") && (cargs == nil) && (xaListLen(dsts) == 1)) {
+		dloc := xaBeX64VregLoc(xaAirVDstName(alHead(dsts)), locMap, vmap, fr)
+		dg := xaBeX64OpGprId(dloc)
+		if (dg >= 0) {
+			return xaBeX64Emit([]any{16, dg, "rt_hash_seed"}, st0)
+		} else {
+			__th_1 := st0
+			__th_2 := xaBeX64Emit([]any{16, 11, "rt_hash_seed"}, __th_1)
+			return xaBeX64StoreGpr(dloc, 11, __th_2)
+		}
 	} else if alTruthy(varP) {
 		argc := xaListLen(cargs)
 		st1 := xaBeX64StageArgvLoop(cargs, 0, argc, fr, locMap, vmap, dataMap, st0)

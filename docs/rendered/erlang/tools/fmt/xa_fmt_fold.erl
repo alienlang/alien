@@ -3162,7 +3162,10 @@ xaf_xform_items_loop(Items, Bound, Flags, Orig, N) ->
             Nd = xaf_item_node(It),
             case (al_at(Nd, 0) =:= list) of
                 true ->
-                    {values, Chg, Nd2} = xaf_xform_node(Nd, Bound, Flags),
+                    {values, Chg, Nd2} = case al_truthy(al_at(Flags, 4)) of
+                        true -> xaf_xform_node(Nd, Bound, Flags);
+                        false -> xaf_xform_node_inner(Nd, Bound, Flags)
+                    end,
                     case al_truthy(Chg) of
                         true ->
                             xaf_xform_items_changed(

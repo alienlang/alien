@@ -1775,7 +1775,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_uq_ro_upd_idx(auto hn, auto argc) {
   if (al_equal(argc, int64_t{8}) && al_equal(hn, "f32-vec-dot-batch")) {
     return int64_t{7};
-  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-byte-op")) {
+  } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "u8-vec-png-unfilter-row")) {
+    return int64_t{2};
+  } else if ((al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-byte-op")) ||
+    (al_equal(argc, int64_t{6}) &&
+      al_truthy(xa_str_in(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf")))) {
     return int64_t{1};
   } else if ((al_equal(argc, int64_t{8}) &&
       al_truthy(xa_str_in(
@@ -1792,10 +1796,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         "u8-vec-interleave",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
-        "i32-vec-argon2-fill-block"
+        "i32-vec-argon2-fill-block",
+        "i64-vec-jpeg-fdct8x8"
       ))) ||
     (al_equal(argc, int64_t{6}) && al_truthy(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
-    (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy"))) {
+    (al_equal(argc, int64_t{5}) &&
+      al_truthy(xa_str_in(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8")))) {
     return int64_t{0};
   } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "f32-vec-dot-rows")) {
     return int64_t{6};
@@ -1854,6 +1860,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       "u8-vec-deinterleave",
       "u8-vec-interleave",
       "u8-vec-macc-u8",
+      "u8-vec-png-unfilter-row",
+      "i32-vec-vp8l-xform",
+      "i64-vec-jpeg-fdct8x8",
       "secret-slot-aead-seal-into",
       "secret-slot-aead-open-into",
       "i32-vec-argon2-fill-block"

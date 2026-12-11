@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -138,6 +141,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2895,7 +2909,7 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 		func() any { if (alAt(ntr, 1) == nil) { return smap1d }; return alPut(smap1d, alSym("__t21n_dflt"), alAt(ntr, 1)) }(),
 	)
 	evalForms := func() any { if alTruthy(xaeGenvCtr(genv)) { return xaeT12eWrProgram(alAt(ntr, 0), smap1) }; return alAt(ntr, 0) }()
-	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expandedT15))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
+	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, alSym("plain-maps")) }; return g1 }()
 	v, ng := xaeEvalFormsLoop(xaeTraitOrder(evalForms), g2, nil)
 	smap2 := xaeGenvStructs(ng)
 	xaeImplChkPending(reverse(alMapGetOr(smap2, alSym("__xat_pending_sup"), nil)), smap2)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 65 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,11 +50,15 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
 }
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -122,6 +126,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -867,44 +882,137 @@ func xafRawSkipWs(src string, i int64, n int64) int64 {
 	}
 }
 
+// Skip a balanced S-expression starting with `depth >= 1`, returning `(values 'fb p)` early if it passes `limit`.
+// local
+func xafRawSkipBalancedLim(src string, i int64, n int64, limit int64, depth int64) (any, any) {
+	if (i >= n) {
+		return nil, n
+	} else {
+		c0 := alAt(src, i)
+		p := func() any {
+			if ((c0 == 41) || (c0 == 40)) {
+				return i
+			} else if (c0 == 32) {
+				j := alWrap((i + 1))
+				if ((j < n) &&
+					alTruthy(func() any {
+						c1 := alAt(src, j)
+						return ((c1 > 32) && (!(c1 == 59)))
+					}())) {
+					return j
+				} else {
+					return xafRawSkipWs(src, j, n)
+				}
+			} else if ((c0 > 32) && (!(c0 == 59))) {
+				return i
+			} else {
+				return xafRawSkipWs(src, i, n)
+			}
+		}()
+		if (p >= n) {
+			return nil, n
+		} else if (p > limit) {
+			return alSym("fb"), p
+		} else {
+			c := alAt(src, p)
+			if (c == 41) {
+				if (depth <= 1) {
+					return true, alWrap((p + 1))
+				} else {
+					return xafRawSkipBalancedLim(src, alWrap((p + 1)), n, limit, alWrap((depth - 1)))
+				}
+			} else if (c == 40) {
+				return xafRawSkipBalancedLim(src, alWrap((p + 1)), n, limit, alWrap((depth + 1)))
+			} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
+				return xafRawSkipBalancedLim(src, alWrap((p + 2)), n, limit, alWrap((depth + 1)))
+			} else if ((c == 34) || (c == 124)) {
+				ok, endPos, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, c, -1)
+				if (ok == nil) {
+					return nil, n
+				} else {
+					return xafRawSkipBalancedLim(src, endPos, n, limit, depth)
+				}
+			} else if ((c == 39) || (c == 96)) {
+				return xafRawSkipBalancedLim(src, alWrap((p + 1)), n, limit, depth)
+			} else if (c == 44) {
+				step := func() any { if ((alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64)) { return 2 }; return 1 }()
+				return xafRawSkipBalancedLim(src, alWrap((p + step)), n, limit, depth)
+			} else {
+				end := bytesScanAtom(src, p)
+				return xafRawSkipBalancedLim(
+					src,
+					func() any { if (end <= p) { return alWrap((p + 1)) }; return end }(),
+					n,
+					limit,
+					depth,
+				)
+			}
+		}
+	}
+}
+
 // Skip a balanced S-expression starting with `depth >= 1` after `(` or `#(`, returning `(values ok next-pos)` without CST allocation.
 // local
 func xafRawSkipBalanced(src string, i int64, n int64, depth int64) (any, any) {
-	p := xafRawSkipWs(src, i, n)
-	if (p >= n) {
+	if (i >= n) {
 		return nil, n
 	} else {
-		c := alAt(src, p)
-		if (c == 41) {
-			if (depth <= 1) {
-				return true, alWrap((p + 1))
+		c0 := alAt(src, i)
+		p := func() any {
+			if ((c0 == 41) || (c0 == 40)) {
+				return i
+			} else if (c0 == 32) {
+				j := alWrap((i + 1))
+				if ((j < n) &&
+					alTruthy(func() any {
+						c1 := alAt(src, j)
+						return ((c1 > 32) && (!(c1 == 59)))
+					}())) {
+					return j
+				} else {
+					return xafRawSkipWs(src, j, n)
+				}
+			} else if ((c0 > 32) && (!(c0 == 59))) {
+				return i
 			} else {
-				return xafRawSkipBalanced(src, alWrap((p + 1)), n, alWrap((depth - 1)))
+				return xafRawSkipWs(src, i, n)
 			}
-		} else if (c == 40) {
-			return xafRawSkipBalanced(src, alWrap((p + 1)), n, alWrap((depth + 1)))
-		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
-			return xafRawSkipBalanced(src, alWrap((p + 2)), n, alWrap((depth + 1)))
-		} else if ((c == 34) || (c == 124)) {
-			ok, endPos, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, c, 0)
-			if (ok == nil) {
-				return nil, n
-			} else {
-				return xafRawSkipBalanced(src, endPos, n, depth)
-			}
-		} else if ((c == 39) || (c == 96)) {
-			return xafRawSkipBalanced(src, alWrap((p + 1)), n, depth)
-		} else if (c == 44) {
-			step := func() any { if ((alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64)) { return 2 }; return 1 }()
-			return xafRawSkipBalanced(src, alWrap((p + step)), n, depth)
+		}()
+		if (p >= n) {
+			return nil, n
 		} else {
-			end := bytesScanAtom(src, p)
-			return xafRawSkipBalanced(
-				src,
-				func() any { if (end <= p) { return alWrap((p + 1)) }; return end }(),
-				n,
-				depth,
-			)
+			c := alAt(src, p)
+			if (c == 41) {
+				if (depth <= 1) {
+					return true, alWrap((p + 1))
+				} else {
+					return xafRawSkipBalanced(src, alWrap((p + 1)), n, alWrap((depth - 1)))
+				}
+			} else if (c == 40) {
+				return xafRawSkipBalanced(src, alWrap((p + 1)), n, alWrap((depth + 1)))
+			} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
+				return xafRawSkipBalanced(src, alWrap((p + 2)), n, alWrap((depth + 1)))
+			} else if ((c == 34) || (c == 124)) {
+				ok, endPos, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, c, -1)
+				if (ok == nil) {
+					return nil, n
+				} else {
+					return xafRawSkipBalanced(src, endPos, n, depth)
+				}
+			} else if ((c == 39) || (c == 96)) {
+				return xafRawSkipBalanced(src, alWrap((p + 1)), n, depth)
+			} else if (c == 44) {
+				step := func() any { if ((alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 64)) { return 2 }; return 1 }()
+				return xafRawSkipBalanced(src, alWrap((p + step)), n, depth)
+			} else {
+				end := bytesScanAtom(src, p)
+				return xafRawSkipBalanced(
+					src,
+					func() any { if (end <= p) { return alWrap((p + 1)) }; return end }(),
+					n,
+					depth,
+				)
+			}
 		}
 	}
 }
@@ -924,7 +1032,7 @@ func xafRawSkipDatum(src string, i int64, n int64) (any, any) {
 		} else if ((c == 35) && (alWrap((p + 1)) < n) && (alAt(src, alWrap((p + 1))) == 40)) {
 			return xafRawSkipBalanced(src, alWrap((p + 2)), n, 1)
 		} else if ((c == 34) || (c == 124)) {
-			ok, endPos, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, c, 0)
+			ok, endPos, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, c, -1)
 			if (ok == nil) {
 				return nil, n
 			} else {
@@ -979,14 +1087,14 @@ func xafScanUqAndSkip(src string, i int64, n int64, depth int64, atHead bool, ha
 				return xafScanUqAndSkip(src, end, n, depth, nil, hasUq)
 			}
 		} else if (c == 34) {
-			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 34, 0)
+			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 34, -1)
 			if (ok == nil) {
 				return nil, n, hasUq
 			} else {
 				return xafScanUqAndSkip(src, end, n, depth, nil, hasUq)
 			}
 		} else if (c == 124) {
-			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 124, 0)
+			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 124, -1)
 			if (ok == nil) {
 				return nil, n, hasUq
 			} else {
@@ -1016,9 +1124,9 @@ func xafScanUqAndSkip(src string, i int64, n int64, depth int64, atHead bool, ha
 				if alTruthy(hasUq) {
 					return true
 				} else if ((c == 33) && (alWrap((end - p)) > 1)) {
-					return (!(alTruthy(xafCapSymP(xafFastDowncase(alSub(src, p, end))))))
+					return (!(alTruthy(xafCapSymP(stringDowncase(alSub(src, p, end))))))
 				} else if (alTruthy(atHead) && (alWrap((end - p)) == 6) && ((c == 105) || (c == 73))) {
-					return alEqual(xafFastDowncase(alSub(src, p, end)), "import")
+					return alEqual(stringDowncase(alSub(src, p, end)), "import")
 				} else {
 					return nil
 				}
@@ -1049,7 +1157,7 @@ func xafRawPeekDefunName(src string, i int64, n int64) any {
 			if ((c == 40) || (c == 41) || (c == 34) || (c == 39) || (c == 96) || (c == 44)) {
 				return nil
 			} else if (c == 124) {
-				ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 124, 0)
+				ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 124, -1)
 				if alTruthy(ok) {
 					return xafBarLow(alSub(src, p, end))
 				} else {
@@ -1058,10 +1166,10 @@ func xafRawPeekDefunName(src string, i int64, n int64) any {
 			} else {
 				end := bytesScanAtom(src, p)
 				raw := alSub(src, p, end)
-				if (((c == 45) || (c == 43) || ((c >= 48) && (c <= 57))) && alTruthy(xafAtomIsNumP(raw))) {
+				if ((c <= 57) && ((c >= 48) || (c == 45) || (c == 43)) && alTruthy(xafAtomIsNumP(raw))) {
 					return nil
 				} else {
-					return xafFastDowncase(raw)
+					return stringDowncase(raw)
 				}
 			}
 		}
@@ -1096,18 +1204,34 @@ func xafPrescanDecl(src string, pos int64, n int64, decls [][]any, ldefs map[any
 // Skip a non-declaration list, confirming the first suspected unique type or import against exact CST syntax.
 // local
 func xafPrescanListBody(src string, start int64, body int64, n int64, decls [][]any, ldefs map[any]any, hasUq bool, scanUq bool) any {
-	ok, end, foundUq := xafScanUqAndSkip(src, body, n, 1, nil, scanUq)
-	if (ok == nil) {
-		return alValues(alSym("err"), nil, ldefs, hasUq)
-	} else if ((!alTruthy(hasUq)) && alTruthy(foundUq)) {
-		cf := xafStreamConfirmUq(src, start, n)
-		if alEq(cf, alSym("err")) {
+	if alTruthy(scanUq) {
+		ok, end := xafRawSkipBalanced(src, body, n, 1)
+		if (ok == nil) {
 			return alValues(alSym("err"), nil, ldefs, hasUq)
+		} else if (!alTruthy(hasUq)) {
+			cf := xafStreamConfirmUq(src, start, n)
+			if alEq(cf, alSym("err")) {
+				return alValues(alSym("err"), nil, ldefs, hasUq)
+			} else {
+				return xafStreamPrescan(src, end, n, decls, ldefs, alEq(cf, alSym("yes")))
+			}
 		} else {
-			return xafStreamPrescan(src, end, n, decls, ldefs, alEq(cf, alSym("yes")))
+			return xafStreamPrescan(src, end, n, decls, ldefs, true)
 		}
 	} else {
-		return xafStreamPrescan(src, end, n, decls, ldefs, hasUq)
+		ok, end, foundUq := xafScanUqAndSkip(src, body, n, 1, nil, nil)
+		if (ok == nil) {
+			return alValues(alSym("err"), nil, ldefs, hasUq)
+		} else if ((!alTruthy(hasUq)) && alTruthy(foundUq)) {
+			cf := xafStreamConfirmUq(src, start, n)
+			if alEq(cf, alSym("err")) {
+				return alValues(alSym("err"), nil, ldefs, hasUq)
+			} else {
+				return xafStreamPrescan(src, end, n, decls, ldefs, alEq(cf, alSym("yes")))
+			}
+		} else {
+			return xafStreamPrescan(src, end, n, decls, ldefs, hasUq)
+		}
 	}
 }
 
@@ -1137,14 +1261,14 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 				return xafStreamPrescan(src, end, n, decls, ldefs, hasUq)
 			}
 		} else if (c == 34) {
-			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 34, 0)
+			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 34, -1)
 			if (ok == nil) {
 				return alSym("err"), nil, ldefs, hasUq
 			} else {
 				return xafStreamPrescan(src, end, n, decls, ldefs, hasUq)
 			}
 		} else if (c == 124) {
-			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 124, 0)
+			ok, end, _ := xafSkipLitLoop(src, alWrap((p + 1)), n, 124, -1)
 			if (ok == nil) {
 				return alSym("err"), nil, ldefs, hasUq
 			} else {
@@ -1179,12 +1303,12 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 				} else {
 					hend := bytesScanAtom(src, hp)
 					hlen := alWrap((hend - hp))
-					hn := xafFastDowncase(alSub(src, hp, hend))
+					hn := stringDowncase(alSub(src, hp, hend))
 					if alEqual(hn, "module") {
-						ok, end := xafRawSkipBalanced(src, hend, n, 1)
+						ok, end := xafRawSkipBalancedLim(src, hend, n, alWrap((p + alShr(n, 2))), 1)
 						if (ok == nil) {
 							return alSym("err"), nil, ldefs, hasUq
-						} else if (alWrap((alWrap((end - p)) * 4)) > n) {
+						} else if (alEq(ok, alSym("fb")) || (alWrap((alWrap((end - p)) * 4)) > n)) {
 							return alSym("fallback"), nil, ldefs, hasUq
 						} else {
 							return xafPrescanDecl(src, p, n, decls, ldefs, hasUq)
@@ -1222,7 +1346,7 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 				func() any {
 					return ((c == 33) &&
 						(alWrap((end - p)) > 1) &&
-						(!(alTruthy(xafCapSymP(xafFastDowncase(alSub(src, p, end)))))))
+						(!(alTruthy(xafCapSymP(stringDowncase(alSub(src, p, end)))))))
 				},
 			)
 			return xafStreamPrescan(src, end, n, decls, ldefs, nuq)
@@ -1230,19 +1354,27 @@ func xafStreamPrescan(src string, i int64, n int64, decls [][]any, ldefs map[any
 	}
 }
 
-// Pass 2 of streaming formatter: parse and check one top-level form at a time inside its own small arena.
+// Pass 2 of streaming formatter: parse, check structural indentation (when `chk-ind`), and check flattening one top-level form at a time inside its own arena.
 // local
-func xafStreamCheckLoop(src string, pos int64, n int64, ls int64, b0 map[any]any, flags []any) AlSym {
+func xafStreamCheckLoop(src string, pos int64, n int64, ls int64, b0 map[any]any, flags []any, chkInd bool) AlSym {
 	step := func() any {
 		// with-arena
 		st, it, nextPos, nextLs := xafParseOneLoop(src, pos, n, ls, nil, nil, nil)
 		if alEq(st, alSym("eof")) {
-			return []any{alSym("eof"), nextPos, nextLs}
+			if (alTruthy(chkInd) && (!(xafIndGapEdits(src, pos, n, 0, 0, nil) == nil))) {
+				return []any{alSym("changed"), nextPos, nextLs}
+			} else {
+				return []any{alSym("eof"), nextPos, nextLs}
+			}
 		} else if alEq(st, alSym("err")) {
 			return []any{alSym("err"), 0, 0}
 		} else {
 			nd := xafItemNode(it)
-			if alEqual(xafListHeadLow(nd), "type") {
+			if (alTruthy(chkInd) &&
+				((!(xafIndGapEdits(src, pos, xafNodeStart(nd), 0, 0, nil) == nil)) ||
+					(!(xafIndTopEdits(src, nd) == nil)))) {
+				return []any{alSym("changed"), nextPos, nextLs}
+			} else if alEqual(xafListHeadLow(nd), "type") {
 				chg, _ := xafXformTypeDeclNode(nd, b0, flags)
 				return []any{
 					func() any { if alTruthy(chg) { return alSym("changed") }; return alSym("ok") }(),
@@ -1261,7 +1393,7 @@ func xafStreamCheckLoop(src string, pos int64, n int64, ls int64, b0 map[any]any
 	}()
 	st := alAt(step, 0)
 	if alEq(st, alSym("ok")) {
-		return xafStreamCheckLoop(src, alAt(step, 1), n, alAt(step, 2), b0, flags)
+		return xafStreamCheckLoop(src, alAt(step, 1), n, alAt(step, 2), b0, flags, chkInd)
 	} else if alEq(st, alSym("eof")) {
 		return alSym("clean")
 	} else if alEq(st, alSym("changed")) {
@@ -1408,20 +1540,37 @@ func xafIndSkipHws(src string, i int64, end int64) int64 {
 	}
 }
 
+// Return column of `pos` when only horizontal whitespace precedes it on its line, or -1 otherwise.
+// local
+func xafIndLeadColLoop(src string, i int64, pos int64) int64 {
+	if (i <= 0) {
+		return pos
+	} else if (alAt(src, alWrap((i - 1))) == 10) {
+		return alWrap((pos - i))
+	} else if alTruthy(xafIndHwsP(alAt(src, alWrap((i - 1))))) {
+		return xafIndLeadColLoop(src, alWrap((i - 1)), pos)
+	} else {
+		return -1
+	}
+}
+
 // Shift spans for the line-leading `;` comments in the gap [i, end) between items: each moves to `target` unless the
-// shift `pd` of the enclosing span already puts it there.
+// shift `pd` of the enclosing span already puts it there. Uses bounded SIMD scan to skip comment-free gaps immediately.
 // local
 func xafIndGapEdits(src string, i int64, end int64, target int64, pd int64, acc [][]any) [][]any {
-	p := xafIndSkipHws(src, i, end)
-	if (p >= end) {
-		return reverse(acc)
-	} else if (!(alAt(src, p) == 59)) {
-		return xafIndGapEdits(src, alWrap((p + 1)), end, target, pd, acc)
+	p := bytesFindByteIn(src, i, end, 59)
+	if (p < 0) {
+		if (acc == nil) {
+			return nil
+		} else {
+			return reverse(acc)
+		}
 	} else {
-		nl := bytesFindByte(src, p, 10)
-		eol := func() any { if ((nl < 0) || (nl > end)) { return end }; return nl }()
-		delta := alWrap((target - alWrap((p - alWrap((xafFindLastNl(src, alWrap((p - 1))) + 1))))))
-		rec := alAnd((!(delta == pd)), func() any { return xafIndLeadP(src, p) })
+		nl := bytesFindByteIn(src, p, end, 10)
+		eol := func() any { if (nl < 0) { return end }; return nl }()
+		col := xafIndLeadColLoop(src, p, p)
+		delta := alWrap((target - col))
+		rec := ((col >= 0) && (!(delta == pd)))
 		return xafIndGapEdits(
 			src,
 			eol,
@@ -1655,9 +1804,25 @@ func xafIndentNormalize(src string) any {
 	}
 }
 
-// Public formatting pipeline: canonicalize structural indentation (Section 5c), then flatten the result, so `-i`,
-// stdout and `--check` all compare against the same text; "changed" means exactly that the output bytes differ.
-func xafFormatSource(src string, flags []any) any {
+// Check whether every top-level item and comment gap in already-parsed `items` already conforms to structural indentation.
+// local
+func xafIndItemsCleanP(src string, pos int64, n int64, items [][]any) bool {
+	if (items == nil) {
+		return (xafIndGapEdits(src, pos, n, 0, 0, nil) == nil)
+	} else {
+		nd := xafItemNode(alHead(items))
+		if ((!(xafIndGapEdits(src, pos, xafNodeStart(nd), 0, 0, nil) == nil)) ||
+			(!(xafIndTopEdits(src, nd) == nil))) {
+			return nil
+		} else {
+			return xafIndItemsCleanP(src, xafNodeEnd(nd), n, alTail(items))
+		}
+	}
+}
+
+// Full two-phase fallback: canonicalize structural indentation, then flatten the normalized text.
+// local
+func xafFormatSourceSlow(src string, flags []any) any {
 	norm := xafIndentNormalize(src)
 	if alEq(norm, alSym("drift")) {
 		return alValues(nil, "internal error: indentation normalization would change the program (scanner/reader disagreement)", nil)
@@ -1669,6 +1834,70 @@ func xafFormatSource(src string, flags []any) any {
 			return alValues(ok, chg, out)
 		} else {
 			return alValues(true, (!(alEqual(src, out))), out)
+		}
+	}
+}
+
+// Single-parse fast path for small or `--fold-macros` inputs: check indentation on the parsed CST before formatting.
+// local
+func xafFormatSourceSmall(src string, flags []any) any {
+	n := alLen(src)
+	sbEnd := xafShebangEnd(src)
+	start := func() any { if ((sbEnd > 0) && (alAt(src, alWrap((sbEnd - 1))) == 10)) { return alWrap((sbEnd - 1)) }; return sbEnd }()
+	res := func() any {
+		// with-arena
+		ok, items, trail := xafParseCst(src)
+		if (ok == nil) {
+			return []any{alSym("parse-err"), items, nil}
+		} else if (!(alTruthy(xafIndItemsCleanP(src, start, n, items)))) {
+			return []any{alSym("ind-dirty"), nil, nil}
+		} else {
+			fok, chg, out := xafFormatParsed(src, flags, items, trail)
+			return []any{fok, chg, out}
+		}
+	}()
+	if alEq(alAt(res, 0), alSym("ind-dirty")) {
+		return xafFormatSourceSlow(src, flags)
+	} else if alEq(alAt(res, 0), alSym("parse-err")) {
+		ref := xafRefParse(src)
+		if alTruthy(alHead(ref)) {
+			return alValues(nil, alCat("internal reader disagreement (parse-lisp accepts this source): ", alAt(res, 1)), nil)
+		} else {
+			return alValues(nil, alTail(ref), nil)
+		}
+	} else if (alTruthy(alAt(res, 0)) && alTruthy(alAt(res, 1))) {
+		return xafStabilizeOut(src, alAt(res, 2), flags, 3)
+	} else {
+		return alValues(alAt(res, 0), alAt(res, 1), alAt(res, 2))
+	}
+}
+
+// Public formatting pipeline: fuse structural indentation checks with the single streaming/full CST pass on clean inputs,
+// falling back to full two-phase indent normalization + flattening whenever any indentation or flattening edit triggers.
+func xafFormatSource(src string, flags []any) any {
+	n := alLen(src)
+	if (alTruthy(alVecGetOr(flags, 4, nil)) || (n <= 4096)) {
+		return xafFormatSourceSmall(src, flags)
+	} else {
+		sbEnd := xafShebangEnd(src)
+		start := func() any { if ((sbEnd > 0) && (alAt(src, alWrap((sbEnd - 1))) == 10)) { return alWrap((sbEnd - 1)) }; return sbEnd }()
+		pst, decls, ldefs, hasUq0 := xafStreamPrescan(src, sbEnd, n, nil, map[any]any{}, nil)
+		if alEq(pst, alSym("fallback")) {
+			return xafFormatSourceSmall(src, flags)
+		} else if alEq(pst, alSym("err")) {
+			return xafFormatSourceSlow(src, flags)
+		} else {
+			hasUq := alOr(hasUq0, func() any { return xafItemsHaveUqOrImpLoop(decls, nil) })
+			initB00 := alPut(map[any]any{}, "__xaf_src__", src)
+			initB0 := func() any { if alTruthy(hasUq) { return alPut(initB00, "__xaf_uq_file__", true) }; return initB00 }()
+			initB := func() any { if (alLen(ldefs) > 0) { return alPut(initB0, "__xaf_ldef_set__", ldefs) }; return initB0 }()
+			b0, _, _ := xafCollectMacrosWithMods(decls, initB)
+			res := xafStreamCheckLoop(src, start, n, sbEnd, b0, flags, true)
+			if alEq(res, alSym("clean")) {
+				return alValues(true, nil, src)
+			} else {
+				return xafFormatSourceSlow(src, flags)
+			}
 		}
 	}
 }
@@ -1693,7 +1922,7 @@ func xafFormatFlatten(src string, flags []any) any {
 			initB0 := func() any { if alTruthy(hasUq) { return alPut(initB00, "__xaf_uq_file__", true) }; return initB00 }()
 			initB := func() any { if (alLen(ldefs) > 0) { return alPut(initB0, "__xaf_ldef_set__", ldefs) }; return initB0 }()
 			b0, _, _ := xafCollectMacrosWithMods(decls, initB)
-			res := xafStreamCheckLoop(src, start, n, sbEnd, b0, flags)
+			res := xafStreamCheckLoop(src, start, n, sbEnd, b0, flags, nil)
 			if alEq(res, alSym("clean")) {
 				return alValues(true, nil, src)
 			} else {

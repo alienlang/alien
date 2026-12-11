@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 208 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 210 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -126,6 +129,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -205,6 +219,7 @@ func alListHeadOr(xs any, d any) any {
 	}
 }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alList(xs ...any) []any { return xs }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alMapGetOr(m any, k any, d any) any {
 	mp, ok := m.(map[any]any)
@@ -235,6 +250,8 @@ func alCatchReturn(fn func() any) (res any) {
 	return fn()
 }
 func alReturnVal(v any) any { panic(v) }
+func alQuasiquote(x any) any { return x }
+func alUnquote(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
 func alNarrow[T any](x any) T {
 	var zero T
@@ -442,9 +459,21 @@ func xaeSingle(v any) any {
 	}
 }
 
-// Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
+// Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check).
 func xaeFix61p(n any) any {
-	return ((n >= -1152921504606846976) && (n <= 1152921504606846975))
+	return fixnump(n)
+}
+
+// Inline single-value extraction macro avoiding function-call overhead on non-pair values.
+// macro
+func xaeSingleM(v any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("_v#"), alUnquote(v))), alList(alSym("if"), alList(alSym("and"), alList(alSym("pairp"), alSym("_v#")), alList(alSym("eq"), alList(alSym("car"), alSym("_v#")), alSym("xae-mv-sentinel"))), alList(alSym("list-head-or"), alList(alSym("cdr"), alSym("_v#")), nil), alSym("_v#"))))
+}
+
+// Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression.
+// macro
+func xaeDepthLimitM(d any, genv any) any {
+	return alQuasiquote(alList(alSym("and"), alList(alSym("fx>="), alUnquote(d), 2500), alList(alSym("or"), alList(alSym("fx>="), alUnquote(d), 12000), alList(alSym("at"), alUnquote(genv), 4))))
 }
 
 // Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
@@ -464,17 +493,60 @@ func xaeToFix61(n any) any {
 // Interpreted closures and builtins are represented as native 0-arg pure closures
 // returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 // all behave with 100% exact parity without tag collisions or escaping effects.
-// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+// True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+// local
+func xaeExprNoTcP(e any) bool {
+	if (!pairp(e)) {
+		return true
+	} else if (!symbolp(alHead(e))) {
+		return nil
+	} else {
+		__xar_case_k := alHead(e)
+		switch __xar_case_k {
+		case alSym("+"), alSym("-"), alSym("*"), alSym("="), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("fx+"), alSym("fx-"), alSym("fx*"), alSym("fx="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("f64+"), alSym("f64-"), alSym("cons"), alSym("car"), alSym("cdr"), alSym("cadr"), alSym("cddr"), alSym("list"), alSym("null"), alSym("not"), alSym("eq"), alSym("equal"), alSym("numberp"), alSym("symbolp"), alSym("pairp"), alSym("stringp"), alSym("quote"):
+			return true
+		case alSym("if"):
+			return (pairp(alTail(e)) &&
+				pairp(alTail(alTail(e))) &&
+				alTruthy(xaeExprNoTcP(alHead(alTail(alTail(e))))) &&
+				((alTail(alTail(alTail(e))) == nil) ||
+					(pairp(alTail(alTail(alTail(e)))) &&
+						(alTail(alTail(alTail(alTail(e)))) == nil) &&
+						alTruthy(xaeExprNoTcP(alHead(alTail(alTail(alTail(e)))))))))
+		default:
+			return nil
+		}
+	}
+}
+
+// True when the last expression of implicit progn `body` cannot tail-call a user closure.
+// local
+func xaeBodyNoTcP(body any) bool {
+	if (!pairp(body)) {
+		return true
+	} else if (alTail(body) == nil) {
+		return xaeExprNoTcP(alHead(body))
+	} else {
+		return xaeBodyNoTcP(alTail(body))
+	}
+}
+
+// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+// bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
 func xaeCloFlags(reqs any, ens any, decs any, ptypes any, rt any, restIdx int64) int64 {
 	f0 := func() any { if ((!(reqs == nil)) || (!(ens == nil)) || (!(decs == nil))) { return 1 }; return 0 }()
 	f1 := func() any { if (!(ptypes == nil)) { return (f0 | 2) }; return f0 }()
 	hasRt := ((!(rt == nil)) &&
 		(alEqual(rt, "any") || alEqual(rt, "bool") || (!alTruthy(xaePtTrivialP(rt)))))
 	f2 := func() any { if alTruthy(hasRt) { return (f1 | 4) }; return f1 }()
-	if (restIdx >= 0) {
-		return (f2 | 16)
+	f3 := func() any { if (restIdx >= 0) { return (f2 | 16) }; return f2 }()
+	if (((!(ptypes == nil)) || alTruthy(hasRt)) &&
+		(alTruthy(xaeT21SigHasLinP(ptypes, rt)) ||
+			alTruthy(xaeT12AnyLenvarP(ptypes)) ||
+			alTruthy(xaeT12LenvarPtP(rt)))) {
+		return (f3 | 64)
 	} else {
-		return f2
+		return f3
 	}
 }
 
@@ -521,6 +593,7 @@ func xaeGenvMarkHotIf(sym AlSym, genv []any) []any {
 func xaeMakeCloTrc(params any, body any, lenv XaeLenv, genv []any, name any, reqs any, ens any, decs any, ptypes any, rt any, restIdx int64, caps any) XaeCallable {
 	f0 := xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx)
 	f1 := func() any { if (alTruthy(xaeAnyHotBiP(params)) || alTruthy(xaeLenvHasHotBiP(lenv, nil))) { return (f0 | 32) }; return f0 }()
+	f2 := func() any { if ((!((f1 & 4) == 0)) && alTruthy(xaeBodyNoTcP(body))) { return (f1 | 128) }; return f1 }()
 	desc := []any{
 		alSym("xae-clo"),
 		params,
@@ -533,7 +606,7 @@ func xaeMakeCloTrc(params any, body any, lenv XaeLenv, genv []any, name any, req
 		decs,
 		ptypes,
 		rt,
-		f1,
+		f2,
 		restIdx,
 		caps,
 	}
@@ -806,11 +879,13 @@ func xaeGenvWithArenaDepth(genv []any, nad int64) []any {
 	return alNarrow[[]any](alPut(genv, 15, nad))
 }
 
-// Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
-// of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
-// `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+// Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
 func xaeGenvCaps(genv []any) int64 {
-	return alVecGetOr(genv, 18, xaeCapsAll())
+	if (alLen(genv) > 18) {
+		return alAt(genv, 18)
+	} else {
+		return 767
+	}
 }
 
 // Returns updated evaluator state with a replaced capability context.
@@ -818,23 +893,39 @@ func xaeGenvWithCaps(genv []any, c int64) []any {
 	return alNarrow[[]any](alPut(genv, 18, c))
 }
 
-// Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
+// Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames).
 func xaeLenvFind[K any, V any](sym K, lenv []struct{ Head K; Tail V }) any {
 	if (lenv == nil) {
 		return nil
 	} else {
-		ent := alHead(lenv)
-		rest := alTail(lenv)
-		if alEq(alHead(ent), sym) {
-			return ent
-		} else if (rest == nil) {
+		e0 := alHead(lenv)
+		r1 := alTail(lenv)
+		if alEq(alHead(e0), sym) {
+			return e0
+		} else if (r1 == nil) {
 			return nil
 		} else {
-			next := alHead(rest)
-			if alEq(alHead(next), sym) {
-				return next
+			e1 := alHead(r1)
+			r2 := alTail(r1)
+			if alEq(alHead(e1), sym) {
+				return e1
+			} else if (r2 == nil) {
+				return nil
 			} else {
-				return xaeLenvFind(sym, alTail(rest))
+				e2 := alHead(r2)
+				r3 := alTail(r2)
+				if alEq(alHead(e2), sym) {
+					return e2
+				} else if (r3 == nil) {
+					return nil
+				} else {
+					e3 := alHead(r3)
+					if alEq(alHead(e3), sym) {
+						return e3
+					} else {
+						return xaeLenvFind(sym, alTail(r3))
+					}
+				}
 			}
 		}
 	}
@@ -2848,15 +2939,18 @@ func xaeRecvMboxUntil(deadline any, genv any) any {
 	}
 }
 
-// Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+// Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive.
 // !caps: !actors
 func xaeRecvLoop(genv any) any {
-	return xaeRecvRawBlocking(genv)
+	return xaeRecvRawBlocking(func() any { if alEq(alAt(genv, 17), alSym("plain-maps")) { return alPut(genv, 17, nil) }; return genv }())
 }
 
-// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages.
 // !caps: !actors
 func xaeRecvTimeoutLoop(ms any, genv any) any {
-	return xaeRecvRawTimeout(ms, genv)
+	return xaeRecvRawTimeout(
+		ms,
+		func() any { if alEq(alAt(genv, 17), alSym("plain-maps")) { return alPut(genv, 17, nil) }; return genv }(),
+	)
 }
 

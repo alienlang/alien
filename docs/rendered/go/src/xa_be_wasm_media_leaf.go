@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 148 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1361,7 +1361,25 @@ func xaR4wResampleV16Rec() any {
 	}
 }
 
-// Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden.
+// Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
+// local
+func xaBeWasmMediaLeafKnownP(nm any) any {
+	return (alEqual(nm, "rt_r4_byte_op_hw") ||
+		alEqual(nm, "rt_r4_swizzle4_hw") ||
+		alEqual(nm, "rt_r4_deinterleave_hw") ||
+		alEqual(nm, "rt_r4_interleave_hw") ||
+		alEqual(nm, "rt_r4_macc_u8_hw") ||
+		alEqual(nm, "rt_r4_resample_h_hw") ||
+		alEqual(nm, "rt_r4_resample_v16_hw") ||
+		alEqual(nm, "rt_r5_png_unfilter_hw") ||
+		alEqual(nm, "rt_r5_vp8l_xform_hw") ||
+		alEqual(nm, "rt_r5_idct8x8_hw") ||
+		alEqual(nm, "rt_r5_fdct8x8_hw") ||
+		alEqual(nm, "rt_r5_vp8_lpf_hw"))
+}
+
+// Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+// rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
 func xaBeWasmMediaLeafRec(nm any, ns any) any {
 	if alEqual(nm, "rt_media_hw_probe") {
 		return []any{
@@ -1371,6 +1389,11 @@ func xaBeWasmMediaLeafRec(nm any, ns any) any {
 			nil,
 			xaObjWasmI64Const(func() any { if alTruthy(ns) { return 0 }; return 1 }(), nil),
 		}
+	} else if (stringp(nm) &&
+		(alLen(nm) >= 6) &&
+		(alTruthy(stringEqAt(nm, 0, "rt_r4_")) || alTruthy(stringEqAt(nm, 0, "rt_r5_"))) &&
+		(!alTruthy(xaBeWasmMediaLeafKnownP(nm)))) {
+		panic(alCat("xa-be-wasm-media-leaf-rec: unknown wasm media leaf ", nm))
 	} else if alTruthy(ns) {
 		return nil
 	} else if alEqual(nm, "rt_r4_byte_op_hw") {
@@ -1388,7 +1411,7 @@ func xaBeWasmMediaLeafRec(nm any, ns any) any {
 	} else if alEqual(nm, "rt_r4_resample_v16_hw") {
 		return xaR4wResampleV16Rec()
 	} else {
-		return nil
+		return xaBeWasmR5MediaLeafRec(nm)
 	}
 }
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 47 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 11 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
 -export([xal_emit_rip/5, xal_emit_raw/3, xal_self_test_build_obj2/0, xal_run_self_test_sigs/0, xal_run_self_test_xif/0, xal_run_self_test_t15_records/0, xal_run_self_test_t7_types/0, xal_run_self_test_t7_multi_unit_eff/0, xal_run_self_test_w8_fixes/0, xal_run_self_test_t9a_types/0, xal_run_self_test_t9b_types/0, xal_run_self_test_t9c_types/0, xal_run_self_test_t11_types/0, xal_run_self_test_xif_closure/0, xal_st_uniq_link_checks/0, xal_st_dollar_u_checks/0, xal_st_cap_roundtrip/1, xal_st_cap_link_checks/0, xal_st_cap_link_verdicts/16, xal_mktemp_dir/1, xal_rm_temp_dir/1, xal_rc_expected_defs/2, xal_rc_map_same/3, xal_rc_check_text/2, xal_rc_corpus_path/0, xal_st_reader_parity/0, xal_run_self_test/0, xal_st_defs_bin/2, xal_st_dup_obj/3, xal_run_self_test_t14_tgen/0, xal_st_any_valid_meta_p/1, xal_st_has_p/2, xal_st_t14_lib/0, xal_st_xif_t14_cross_unit/2, xal_st_dbg_parity/0]).
@@ -2182,6 +2182,7 @@ xal_st_synth_dbg_elf(WithBss, EiClass, EiData, BssAddr) ->
     end.
 
 %% Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+% !caps: !try
 % -spec xal_st_dbg_parity() -> string() | nil.
 xal_st_dbg_parity() ->
     OkMac = xal_err_of(
@@ -2305,7 +2306,50 @@ end));
                                 (not (ElfBe =:= nil orelse ElfBe =:= [])) orelse
                                 (not (ElfDrift =:= nil orelse ElfDrift =:= []))) of
                                 true -> "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed";
-                                false -> nil
+                                false -> case (not (xal_elf_u64le((bytes_u32(0) ++ bytes_u32(268435456)), 0) =:= -1)) of
+                                    true -> "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value";
+                                    false -> case (not al_null(xa_xao_ae_evex(xal_bytes_of([98, 13, 125, 72, 111, 192]), 0, 0, 6))) of
+                                        true -> "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits";
+                                        false -> case (not al_null(xa_xao_ae_evex(xal_bytes_of([98, 1, 121, 72, 111, 192]), 0, 0, 6))) of
+                                            true -> "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit";
+                                            false -> case al_truthy(al_at(xa_xao_ae_def_offs((bytes_u32(0) ++ bytes_u32(99) ++ "abc"), 0, nil), 0)) of
+                                                true -> "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen";
+                                                false -> case al_truthy(begin
+                                                    Wdef = (bytes_u32(0) ++ bytes_u32(10) ++ "__air_w_f1"),
+                                                    Rdup = xa_xao_abi_entry_owners_bin((Wdef ++ Wdef), 0, al_wrap((2 * al_len(Wdef))), 0, #{}),
+                                                    al_null(al_at(Rdup, 1))
+                                                end) of
+                                                    true -> "dbg-parity self-test: duplicate __air_w_* within one object was not rejected";
+                                                    false -> case al_truthy(begin
+                                                        Obj = xal_build_obj(
+                                                            "o_trunc_",
+                                                            nil,
+                                                            nil,
+                                                            xal_bytes_of([195]),
+                                                            nil,
+                                                            nil,
+                                                            "",
+                                                            nil,
+                                                            "",
+                                                            nil,
+                                                            "",
+                                                            nil,
+                                                            nil,
+                                                            nil
+                                                        ),
+                                                        BadObj = al_put(Obj, 7, (bytes_u32(0) ++ bytes_u32(99) ++ "ab")),
+                                                        BadRaw = xal_encode_xao2(BadObj),
+                                                        {values, Dec, _Err} = xal_decode_xao2_safe(BadRaw),
+                                                        (not (Dec =:= nil orelse Dec =:= []))
+                                                    end) of
+                                                        true -> "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode";
+                                                        false -> nil
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
                             end
                         end
                     end

@@ -924,11 +924,11 @@
 (def xav-fp-decode-one ((s str) (p i64) (end i64) (pc i64)) -> vec
   (xav-fp-dec-pfx s p p end pc nil nil nil nil nil))
 
-;; Convert a list to a vector in O(N).
-(def- xav-fp-l2v-loop ((xs list) (v vec) (i i64)) -> vec
-  (if (null xs) v (xav-fp-l2v-loop (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+;; Convert a list to a vector in O(N) via in-place `!vec` updates.
+(def- xav-fp-l2v-loop ((xs list) (v (!vec any)) (i i64)) -> vec
+  (if (null xs) v (xav-fp-l2v-loop (cdr xs) (put v i (car xs)) (fx+ i 1))))
 
-;; Allocate and fill a vector from list `xs`.
+;; Allocate and fill a vector from list `xs` in O(N).
 (def- xav-fp-list-to-vec ((xs list)) -> vec
   (xav-fp-l2v-loop xs (vec-make (xav-list-len xs) nil) 0))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 89 fns, 16 structs | 27 effectful]
+// [Alien pure view (cpp) | 91 fns, 16 structs | 28 effectful]
 
 #include <any>
 #include <cstddef>
@@ -252,6 +252,12 @@ template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) 
     return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
   } else { return al_div(a, b); }
 }
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
+  } else { (void)a; (void)b; return AlVal{}; }
+}
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -296,8 +302,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -395,7 +400,12 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -546,7 +556,7 @@ using H2WriterAck = std::variant<H2WDone, H2WCloseResult>;
 struct H2MgrStopped;
 using H2SrvMgrReply = std::variant<H2MgrStopped>;
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode, h2wsendinfo, srv-send-resp, srv-note-open, srv-on-rst
 
 // namespace net = acr_net  (import acr_net)
 // using namespace acr_h2_hpack  (import acr_h2_hpack)
@@ -797,10 +807,12 @@ struct H2SrvState {
   std::unordered_map<AlPid<H2WorkerMsg>, int64_t> workers;
   std::vector<AlPid<H2WorkerMsg>> idle;
   std::unordered_map<int64_t, AlPid<H2WorkerMsg>> wsid;
+  int64_t streams_opened;
+  int64_t rst_recv;
 };
 
-[[nodiscard]] inline H2SrvState make_h2srvstate(AlPid<H2WriterCmd> writer, AlPid<H2ReaderMsg> reader, Hpackctx hpack, std::unordered_map<int64_t, H2SrvStream> streams, std::unordered_map<int64_t, int64_t> active, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_win, int64_t conn_consumed, int64_t last_sid, int64_t peer_init_win, int64_t peer_max_frame, int64_t peer_hdr_tbl, bool got_settings, int64_t max_body, int64_t max_streams, int64_t buffered, int64_t buf_max, int64_t ctl_pending, int64_t ctl_recv, int64_t rd_consumed, std::unordered_map<AlPid<H2WorkerMsg>, int64_t> workers, std::vector<AlPid<H2WorkerMsg>> idle, std::unordered_map<int64_t, AlPid<H2WorkerMsg>> wsid) {
-  return H2SrvState{std::move(writer), std::move(reader), std::move(hpack), std::move(streams), std::move(active), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_win), std::move(conn_consumed), std::move(last_sid), std::move(peer_init_win), std::move(peer_max_frame), std::move(peer_hdr_tbl), std::move(got_settings), std::move(max_body), std::move(max_streams), std::move(buffered), std::move(buf_max), std::move(ctl_pending), std::move(ctl_recv), std::move(rd_consumed), std::move(workers), std::move(idle), std::move(wsid)};
+[[nodiscard]] inline H2SrvState make_h2srvstate(AlPid<H2WriterCmd> writer, AlPid<H2ReaderMsg> reader, Hpackctx hpack, std::unordered_map<int64_t, H2SrvStream> streams, std::unordered_map<int64_t, int64_t> active, int64_t cont_sid, std::vector<std::string> cont_chunks, bool cont_es, int64_t conn_win, int64_t conn_consumed, int64_t last_sid, int64_t peer_init_win, int64_t peer_max_frame, int64_t peer_hdr_tbl, bool got_settings, int64_t max_body, int64_t max_streams, int64_t buffered, int64_t buf_max, int64_t ctl_pending, int64_t ctl_recv, int64_t rd_consumed, std::unordered_map<AlPid<H2WorkerMsg>, int64_t> workers, std::vector<AlPid<H2WorkerMsg>> idle, std::unordered_map<int64_t, AlPid<H2WorkerMsg>> wsid, int64_t streams_opened, int64_t rst_recv) {
+  return H2SrvState{std::move(writer), std::move(reader), std::move(hpack), std::move(streams), std::move(active), std::move(cont_sid), std::move(cont_chunks), std::move(cont_es), std::move(conn_win), std::move(conn_consumed), std::move(last_sid), std::move(peer_init_win), std::move(peer_max_frame), std::move(peer_hdr_tbl), std::move(got_settings), std::move(max_body), std::move(max_streams), std::move(buffered), std::move(buf_max), std::move(ctl_pending), std::move(ctl_recv), std::move(rd_consumed), std::move(workers), std::move(idle), std::move(wsid), std::move(streams_opened), std::move(rst_recv)};
 }
 
 /// Messages handled by the server manager / connection tracker actor.
@@ -878,6 +890,7 @@ struct H2SrvState;
 struct H2ParsedHeaders;
 struct ReadFrameRes;
 [[nodiscard]] H2ParsedHeaders finish_parsed_headers(H2ParsedHeaders ph, int64_t mode, std::unordered_map<std::string, bool> seen);
+[[nodiscard]] H2SrvState srv_worker_cancel(H2SrvState ss, int64_t sid);
 [[nodiscard]] H2SrvState srv_worker_done(H2SrvState ss, int64_t sid, AlPid<H2WorkerMsg> w, bool reuse);
 [[nodiscard]] H2SrvState srv_worker_down(H2SrvState ss, AlPid<H2WorkerMsg> p);
 
@@ -1805,6 +1818,34 @@ struct ReadFrameRes;
   );
 }
 
+/// Record a newly opened client stream for CVE-2023-44487 rapid-reset rate accounting.
+[[nodiscard]] H2SrvState srv_note_open(H2SrvState ss) {
+  return h2srvstate_with_streams_opened(ss, al_fx_add(ss.streams_opened, int64_t{1}));
+}
+
+/// Handle a client RST_STREAM on non-idle sid; terminate with GOAWAY(ENHANCE_YOUR_CALM) on rapid-reset floods
+/// (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
+// effects: (!io !actors)
+[[nodiscard]] std::optional<H2SrvState> srv_on_rst(H2SrvState ss, int64_t sid) {
+  const auto rst1 = al_fx_add(ss.rst_recv, int64_t{1});
+  const auto lim = al_fx_add(al_shr(ss.streams_opened, int64_t{1}), int64_t{1000});
+  if (rst1 > lim) {
+    return srv_goaway_calm(ss, "rapid reset flood");
+  } else {
+    (void)(al_send(ss.writer, H2WCancelStream{sid}));
+    return srv_worker_cancel(
+      h2srvstate_with_rst_recv(
+        h2srvstate_with_active(
+          srv_drop_stream(ss, sid),
+          active_clear(ss.active, sid, int64_t{1})
+        ),
+        rst1
+      ),
+      sid
+    );
+  }
+}
+
 /// Handle a non-ACK SETTINGS frame from the client.
 // effects: (!io !actors)
 [[nodiscard]] std::optional<H2SrvState> srv_on_settings(H2SrvState ss, std::string payload) {
@@ -2162,11 +2203,11 @@ struct ReadFrameRes;
 // effects: !actors
 [[nodiscard]] bool srv_send_resp(AlPid<H2WriterCmd> writer, int64_t sid, int64_t status, std::unordered_map<std::string, std::string> headers, std::string body) {
   {
-    [[maybe_unused]] const auto _x_xar_t18_tmp475 = resp_early_hints_info(status, headers);
-    if (al_is_null(_x_xar_t18_tmp475)) {
+    [[maybe_unused]] const auto _x_xar_t18_tmp486 = resp_early_hints_info(status, headers);
+    if (al_is_null(_x_xar_t18_tmp486)) {
       (void)(nullptr);
     } else {
-      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp475);
+      const auto info = ([]<typename T>(const T& x) { if constexpr (requires { x.has_value(); *x; }) return *x; else return x; })(_x_xar_t18_tmp486);
       (void)(al_send(writer, H2WSendInfo{sid, info}));
     }
   }

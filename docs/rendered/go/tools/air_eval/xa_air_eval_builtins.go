@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 88 fns, 0 structs | 39 effectful]
+// [Alien pure view (go) | 93 fns, 0 structs | 45 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -278,8 +278,8 @@ func xaireVarResultsP(attrs XaaeAnyList) bool {
 }
 
 // Determines whether a call site should pad/truncate multi-value returns (indirect/MV/builtin calls or `var-results` callees).
-func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeState) bool {
-	ins := alVecRef(nth(3, xaireStBlk(st)), xaireStPc(st))
+func xaireCallFillsResultsP(calleeFn []any, st XaaeState) bool {
+	ins := alVecRef(alAt(xaireStBlk(st), 3), xaireStPc(st))
 	op := nth(2, ins)
 	args := nth(3, ins)
 	rname := func() any { if (alEqual(op, "call.rt") && pairp(args)) { return nth(1, alHead(args)) }; return nil }()
@@ -287,8 +287,8 @@ func xaireCallFillsResultsP(calleeFn XaaeAnyList, st XaaeState) bool {
 		alEqual(op, "h.mv.call") ||
 		alEqual(rname, "rt_b_funcall") ||
 		alEqual(rname, "rt_b_apply") ||
-		alTruthy(xaireVarResultsP(nth(7, calleeFn))) ||
-		(xaireListLen(nth(3, calleeFn)) >= 1))
+		alTruthy(xaireVarResultsP(alAt(calleeFn, 7))) ||
+		(xaireListLen(alAt(calleeFn, 3)) >= 1))
 }
 
 // Removes any existing occurrence of guard kind `k` from a pending ret-guard list before move-to-front insertion.
@@ -454,7 +454,7 @@ func xaireApplyFrameRgs(rgs any, rvals any, dgen any, mem any) (any, any) {
 
 // Invokes an AIR function (with optional active closure), performing O(1) TCO frame replacement
 // on tail calls and trapping if a tail call occurs inside an active catch or arena region.
-func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
+func xaireExecCallClo(calleeFn []any, argVals XaaeAnyList, cloV any, dsts XaaeAnyList, isTail bool, st XaaeState) (any, any) {
 	cfid := xaireStCfid(st)
 	kstk := xaireStKstk(st)
 	astk := xaireStAstk(st)
@@ -463,36 +463,35 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 			(pairp(astk) && (alTail(alHead(astk)) == cfid)))) {
 		return nil, []any{alSym("trap"), "user", "tailcall illegal inside active catch or arena region"}
 	} else {
-		fparams := nth(2, calleeFn)
-		bmap := nth(4, calleeFn)
-		entryName := nth(5, calleeFn)
-		eblk := alGet(bmap, entryName)
+		cfn, fmap1 := xaireEnsureFn(calleeFn, xaireStFmap(st))
+		fparams := alAt(cfn, 2)
+		eblk := alAt(cfn, 8)
 		ok, env1 := xaireBindParamsLoop(
 	fparams,
 	argVals,
-	map[any]any{},
+	xaireNewRegs(alAt(cfn, 9), alAt(cfn, 10)),
 	xaireStChkf(st),
 	xaireStDgen(st),
 	xaireStMem(st),
-	nth(1, calleeFn),
+	alAt(cfn, 1),
 )
 		if (ok == nil) {
 			return nil, env1
 		} else {
 			ok2, env2 := xaireBindParamsLoop(
-	nth(2, eblk),
+	alAt(eblk, 2),
 	argVals,
 	env1,
 	xaireStChkf(st),
 	xaireStDgen(st),
 	xaireStMem(st),
-	alCat(nth(1, calleeFn), ":entry"),
+	alCat(alAt(cfn, 1), ":entry"),
 )
 			if (ok2 == nil) {
 				return nil, env2
 			} else if alTruthy(isTail) {
 				return true, []any{
-					calleeFn,
+					cfn,
 					eblk,
 					0,
 					env2,
@@ -508,7 +507,7 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 					(alVecRef(st, 13) - 1),
 					(alVecRef(st, 14) + 1),
 					alVecRef(st, 15),
-					alVecRef(st, 16),
+					fmap1,
 					alVecRef(st, 17),
 					alVecRef(st, 18),
 					cfid,
@@ -525,11 +524,11 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 					dsts,
 					cfid,
 					xaireStCurClo(st),
-					xaireCallFillsResultsP(calleeFn, st),
+					xaireCallFillsResultsP(cfn, st),
 					nil,
 				}
 				return true, []any{
-					calleeFn,
+					cfn,
 					eblk,
 					0,
 					env2,
@@ -545,7 +544,7 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 					(alVecRef(st, 13) - 1),
 					(alVecRef(st, 14) + 1),
 					alVecRef(st, 15),
-					alVecRef(st, 16),
+					fmap1,
 					alVecRef(st, 17),
 					(nfid + 1),
 					nfid,
@@ -558,7 +557,7 @@ func xaireExecCallClo(calleeFn XaaeAnyList, argVals XaaeAnyList, cloV any, dsts 
 }
 
 // Direct non-closure wrapper around `xaire-exec-call-clo` for `call`, `call.u`, `tailcall`, and `tailcall.u`.
-func xaireExecCall(calleeFn XaaeAnyList, argVals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) any {
+func xaireExecCall(calleeFn []any, argVals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeState) any {
 	return xaireExecCallClo(calleeFn, argVals, nil, dsts, isTail, st)
 }
 
@@ -956,13 +955,31 @@ func xaireCallBuiltinVals(bname string, vals XaaeAnyList, st XaaeState) any {
 // AIR SSA identifiers are strings. Symbol keys keep the result-count
 // tables separate from every identifier the parser can introduce.
 func xaireSaveResultCount(env XaaeEnvMap, kind AlSym, name string, count any) XaaeEnvMap {
-	counts := alMapGetOr(env, kind, map[any]any{})
-	return alNarrow[XaaeEnvMap](alPut(env, kind, alPut(counts, name, count)))
+	if vecp(env) {
+		rc0 := alAt(env, 0)
+		rc := func() any { if (rc0 == nil) { return map[any]any{} }; return rc0 }()
+		counts := alMapGetOr(rc, kind, map[any]any{})
+		return vecSet(env, 0, alPut(rc, kind, alPut(counts, name, count)))
+	} else {
+		counts := alMapGetOr(env, kind, map[any]any{})
+		return alNarrow[XaaeEnvMap](alPut(env, kind, alPut(counts, name, count)))
+	}
 }
 
-// Looks up a recorded dynamic multi-value result count from an environment's symbol-keyed table.
+// Looks up a recorded dynamic multi-value result count from slot 0 (`vec` env) or symbol key `kind` (`map` env).
 func xaireReadResultCount(env XaaeEnvMap, kind AlSym, name string) any {
-	counts := alGet(env, kind)
+	counts := func() any {
+		if vecp(env) {
+			rc := alAt(env, 0)
+			if (rc == nil) {
+				return nil
+			} else {
+				return alGet(rc, kind)
+			}
+		} else {
+			return alGet(env, kind)
+		}
+	}()
 	if (counts == nil) {
 		return nil
 	} else {
@@ -1025,12 +1042,12 @@ func xaireInstsHasCloSelfP(insts XaaeAnyVec, i int64, n int64) bool {
 }
 
 // Checks whether a parsed AIR function's entry block accesses its closure via `l.clo.self`.
-func xaireFnUsesCloSelfP(fn XaaeAnyList) bool {
-	eblk := alGet(nth(4, fn), nth(5, fn))
+func xaireFnUsesCloSelfP(fn []any) bool {
+	eblk := alAt(fn, 8)
 	if (eblk == nil) {
 		return nil
 	} else {
-		insts := nth(3, eblk)
+		insts := alAt(eblk, 3)
 		return xaireInstsHasCloSelfP(insts, 0, alLen(insts))
 	}
 }
@@ -1122,7 +1139,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 	mem := xaireStMem(st)
 	chkf := xaireStChkf(st)
 	if (!alTruthy(isTail)) {
-		ins := alVecRef(nth(3, blk), pc)
+		ins := alVecRef(alAt(blk, 3), pc)
 		facts := nth(4, ins)
 		ok2, nenv := xaireBindDstsLoop(
 	dsts,
@@ -1132,7 +1149,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 	chkf,
 	dgen,
 	mem,
-	nth(1, fn),
+	alAt(fn, 1),
 )
 		if (ok2 == nil) {
 			return xaireUnwindTrap(nenv, st)
@@ -1186,7 +1203,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 				rfid := nth(5, fr)
 				rclo := nth(6, fr)
 				nkstk := xaireDropCatchesForFrame(xaireStKstk(st), rfid)
-				rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
+				rins := alVecRef(alAt(rblk, 3), alWrap((rpc - 1)))
 				rfacts := nth(4, rins)
 				ok2, nenv := func() any {
 	if (rdsts == nil) {
@@ -1200,7 +1217,7 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 			chkf,
 			dgen,
 			mem,
-			nth(1, rfn),
+			alAt(rfn, 1),
 		)
 	}
 }()
@@ -1640,15 +1657,17 @@ func xaireExecCloCall(cloV any, callArgs XaaeAnyList, dsts XaaeAnyList, isTail b
 		isBclo := (pairp(alTail(alTail(alTail(dc)))) && alEq(nth(3, dc), alSym("builtin")))
 		callee := func() any { if alTruthy(isBclo) { return nil }; return alGet(xaireStFmap(st), cname) }()
 		if (!(callee == nil)) {
-			nparams := xaireListLen(nth(2, callee))
+			callee1, fmap1 := xaireEnsureFn(callee, xaireStFmap(st))
+			st1 := func() any { if alEq(fmap1, xaireStFmap(st)) { return st }; return alPut(st, 16, fmap1) }()
+			nparams := xaireListLen(alAt(callee1, 2))
 			ncaps := xaireListLen(caps)
 			nargs := xaireListLen(callArgs)
 			if (nparams == nargs) {
-				return xaireExecCallClo(callee, callArgs, cloV, dsts, isTail, st)
-			} else if ((ncaps > 0) && (!alTruthy(xaireFnUsesCloSelfP(callee))) && (nparams == (ncaps + nargs))) {
-				return xaireExecCallClo(callee, xaireAppend(caps, callArgs), cloV, dsts, isTail, st)
-			} else if ((ncaps > 0) && (!alTruthy(xaireFnUsesCloSelfP(callee))) && (nparams == (1 + nargs))) {
-				return xaireExecCallClo(callee, alCons(dc, callArgs), cloV, dsts, isTail, st)
+				return xaireExecCallClo(callee1, callArgs, cloV, dsts, isTail, st1)
+			} else if ((ncaps > 0) && (!alTruthy(xaireFnUsesCloSelfP(callee1))) && (nparams == (ncaps + nargs))) {
+				return xaireExecCallClo(callee1, xaireAppend(caps, callArgs), cloV, dsts, isTail, st1)
+			} else if ((ncaps > 0) && (!alTruthy(xaireFnUsesCloSelfP(callee1))) && (nparams == (1 + nargs))) {
+				return xaireExecCallClo(callee1, alCons(dc, callArgs), cloV, dsts, isTail, st1)
 			} else {
 				return alValues(nil, []any{alSym("trap"), "arity", alCat("call.clo arity mismatch to ", cname)})
 			}
@@ -1731,7 +1750,7 @@ func xaireFlattenApplyArgs(args XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, ac
 // opcode-group handlers (expects `inst` and `st` in scope).
 // macro
 func xaireWithInstCtx(body ...any) any {
-	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("dsts"), alList(alSym("nth"), 1, alSym("inst"))), alList(alSym("op"), alList(alSym("nth"), 2, alSym("inst"))), alList(alSym("args"), alList(alSym("nth"), 3, alSym("inst"))), alList(alSym("facts"), alList(alSym("nth"), 4, alSym("inst"))), alList(alSym("fn"), alList(alSym("xaire-st-fn"), alSym("st"))), alList(alSym("blk"), alList(alSym("xaire-st-blk"), alSym("st"))), alList(alSym("pc"), alList(alSym("xaire-st-pc"), alSym("st"))), alList(alSym("env"), alList(alSym("xaire-st-env"), alSym("st"))), alList(alSym("vt"), alList(alSym("nth"), 6, alSym("fn"))), alList(alSym("astk"), alList(alSym("xaire-st-astk"), alSym("st"))), alList(alSym("ngen"), alList(alSym("xaire-st-ngen"), alSym("st"))), alList(alSym("dgen"), alList(alSym("xaire-st-dgen"), alSym("st"))), alList(alSym("mem"), alList(alSym("xaire-st-mem"), alSym("st"))), alList(alSym("chkf"), alList(alSym("xaire-st-chkf"), alSym("st"))), alList(alSym("mdata"), alList(alSym("xaire-st-data"), alSym("st"))), alList(alSym("fmap"), alList(alSym("xaire-st-fmap"), alSym("st")))), alUnquoteSplice(body)))
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("dsts"), alList(alSym("nth"), 1, alSym("inst"))), alList(alSym("op"), alList(alSym("nth"), 2, alSym("inst"))), alList(alSym("args"), alList(alSym("nth"), 3, alSym("inst"))), alList(alSym("facts"), alList(alSym("nth"), 4, alSym("inst"))), alList(alSym("fn"), alList(alSym("xaire-st-fn"), alSym("st"))), alList(alSym("blk"), alList(alSym("xaire-st-blk"), alSym("st"))), alList(alSym("pc"), alList(alSym("xaire-st-pc"), alSym("st"))), alList(alSym("env"), alList(alSym("xaire-st-env"), alSym("st"))), alList(alSym("vt"), alList(alSym("at"), alSym("fn"), 6)), alList(alSym("astk"), alList(alSym("xaire-st-astk"), alSym("st"))), alList(alSym("ngen"), alList(alSym("xaire-st-ngen"), alSym("st"))), alList(alSym("dgen"), alList(alSym("xaire-st-dgen"), alSym("st"))), alList(alSym("mem"), alList(alSym("xaire-st-mem"), alSym("st"))), alList(alSym("chkf"), alList(alSym("xaire-st-chkf"), alSym("st"))), alList(alSym("mdata"), alList(alSym("xaire-st-data"), alSym("st"))), alList(alSym("fmap"), alList(alSym("xaire-st-fmap"), alSym("st")))), alUnquoteSplice(body)))
 }
 
 // AIR-H constants, `h.null?`/`h.is` kind predicates, `h.check` and `h.refine` fact checks.
@@ -1749,14 +1768,14 @@ func xaireExecHPred(inst XaaeAnyList, st XaaeState) any {
 					op0 := nth(0, args)
 					t0 := alHead(op0)
 					if alEq(t0, alSym("imm-i")) {
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(1, op0)}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(1, op0)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
 							return alValues(true, xaireStWithPc(st, fn, blk, alWrap((pc + 1)), nenv))
 						}
 					} else if alEq(t0, alSym("imm-f")) {
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(1, op0)}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(1, op0)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -1767,7 +1786,7 @@ func xaireExecHPred(inst XaaeAnyList, st XaaeState) any {
 						if (ok == nil) {
 							return alValues(nil, vals)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -1788,7 +1807,7 @@ func xaireExecHPred(inst XaaeAnyList, st XaaeState) any {
 						if (okd == nil) {
 							return alValues(nil, dv)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkB1((dv == nil))}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkB1((dv == nil))}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -1810,7 +1829,7 @@ func xaireExecHPred(inst XaaeAnyList, st XaaeState) any {
 						if (okk == nil) {
 							return alValues(nil, res)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkB1(res)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkB1(res)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -1834,7 +1853,7 @@ func xaireExecHPred(inst XaaeAnyList, st XaaeState) any {
 						} else if (res == nil) {
 							return alValues(nil, []any{alSym("trap"), "type", alCat("h.check failed: expected ", kname)})
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -1852,11 +1871,11 @@ func xaireExecHPred(inst XaaeAnyList, st XaaeState) any {
 					if (ok == nil) {
 						return alValues(nil, val0)
 					} else {
-						okc, err := func() any { if alTruthy(chkf) { return xaireCheckFact(val0, rfact, env, dgen, mem, alCat(nth(1, fn), " h.refine")) }; return alValues(true, nil) }()
+						okc, err := func() any { if alTruthy(chkf) { return xaireCheckFact(val0, rfact, env, dgen, mem, alCat(alAt(fn, 1), " h.refine")) }; return alValues(true, nil) }()
 						if (okc == nil) {
 							return alValues(nil, err)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{val0}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{val0}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -1900,7 +1919,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 								if (ok3 == nil) {
 									return alValues(nil, res)
 								} else {
-									ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok4 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -1927,7 +1946,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 							if (ok3 == nil) {
 								return alValues(nil, res)
 							} else {
-								ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok4 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -1953,7 +1972,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 							if (ok3 == nil) {
 								return alValues(nil, res)
 							} else {
-								ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok4 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -1976,7 +1995,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 							return alValues(nil, []any{alSym("trap"), "type", "h.f64.box expects f64"})
 						} else {
 							res := xaireWrapArena(fv, astk)
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2009,7 +2028,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 							if (!f64p(fv)) {
 								return alValues(nil, []any{alSym("trap"), "type", "h.f64.unbox expects boxed f64 or int"})
 							} else {
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkF64(fv)}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkF64(fv)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -2028,7 +2047,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 						return alValues(nil, vals)
 					} else {
 						res := xaireWrapArena(alCons(nth(0, vals), nth(1, vals)), astk)
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -2048,7 +2067,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 						if (okd == nil) {
 							return alValues(nil, dv)
 						} else if (dv == nil) {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{nil}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{nil}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2058,7 +2077,7 @@ func xaireExecHArith(inst XaaeAnyList, st XaaeState) any {
 							return alValues(nil, []any{alSym("trap"), "type", alCat(op, ": expected pair")})
 						} else {
 							res := func() any { if alEqual(op, "h.car") { return alHead(dv) }; return alTail(dv) }()
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2088,7 +2107,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 					return alValues(nil, vals)
 				} else {
 					res := xaireWrapArena(xaireListToVec(vals), astk)
-					ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+					ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 					if (ok2 == nil) {
 						return alValues(nil, nenv)
 					} else {
@@ -2107,7 +2126,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 						if (okd == nil) {
 							return alValues(nil, dv)
 						} else if vecp(dv) {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{alLen(dv)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{alLen(dv)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2122,7 +2141,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
@@ -2144,7 +2163,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 							if (vlen == nil) {
 								return alValues(nil, []any{alSym("trap"), "type", "h.vec.len expects vec or struct"})
 							} else {
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{vlen}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{vlen}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -2172,7 +2191,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 							if (oki == nil) {
 								return alValues(nil, idx)
 							} else {
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{alVecRef(dv, idx)}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{alVecRef(dv, idx)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -2185,7 +2204,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 							if (oki == nil) {
 								return alValues(nil, idx)
 							} else {
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(idx, fs)}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(idx, fs)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -2209,7 +2228,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
@@ -2237,7 +2256,7 @@ func xaireExecHVec(inst XaaeAnyList, st XaaeState) any {
 											}
 										}
 									}()
-									ok2, nenv := xaireBindDstsLoop(dsts, []any{rv}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok2, nenv := xaireBindDstsLoop(dsts, []any{rv}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -2284,7 +2303,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 								return alValues(nil, idx)
 							} else {
 								res := xaireWrapArena(vecSet(dv, idx, nth(2, vals)), astk)
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -2320,7 +2339,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 										func() any { if alTruthy(keepRaw) { return xaireMkStruct(sk, nfs) }; return xaireListToVec(nfs) }(),
 										astk,
 									)
-									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -2339,7 +2358,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 								} else {
 									nv := xaireListToVec(xaireHrefVecToList(mem, addr, 0, vlen, nil))
 									res := xaireWrapArena(vecSet(nv, idx, nth(2, vals)), astk)
-									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -2351,7 +2370,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 								if (oks == nil) {
 									return alValues(nil, res)
 								} else {
-									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, xaireStMem(st1), nth(1, fn))
+									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, xaireStMem(st1), alAt(fn, 1))
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -2380,7 +2399,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 						} else if (!stringp(dv)) {
 							return alValues(nil, []any{alSym("trap"), "type", "h.str.len expects string"})
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{alLen(dv)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{alLen(dv)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2407,7 +2426,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 							if (oki == nil) {
 								return alValues(nil, idx)
 							} else {
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{alAt(dv, idx)}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{alAt(dv, idx)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -2429,7 +2448,7 @@ func xaireExecHVecSetStr(inst XaaeAnyList, st XaaeState) any {
 						return alValues(nil, []any{alSym("trap"), "type", "h.str.cat expects strings"})
 					} else {
 						res := xaireWrapArena(bytesConcat(dvals), astk)
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -2482,7 +2501,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
@@ -2517,7 +2536,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 									return alValues(nil, []any{alSym("trap"), "type", alCat(op, " expects map")})
 								} else {
 									res := xaireWrapArena(xaireMapPutKey(dm, dk, nth(2, vals), mem), astk)
-									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -2542,7 +2561,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 							return alValues(nil, revl)
 						} else {
 							res := xaireWrapArena(revl, astk)
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2560,7 +2579,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 					return alValues(nil, vals)
 				} else {
 					res := xaireWrapArena(xaireMkStruct(kname, vals), astk)
-					ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+					ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 					if (ok2 == nil) {
 						return alValues(nil, nenv)
 					} else {
@@ -2593,7 +2612,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 									if ((idx < 0) || (idx >= xaireListLen(fs))) {
 										return alValues(nil, []any{alSym("trap"), "bounds", "h.struct.get index out of bounds"})
 									} else {
-										ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(idx, fs)}, env, facts, chkf, dgen, mem, nth(1, fn))
+										ok2, nenv := xaireBindDstsLoop(dsts, []any{nth(idx, fs)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 										if (ok2 == nil) {
 											return alValues(nil, nenv)
 										} else {
@@ -2605,7 +2624,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 								if ((idx < 0) || (idx >= alLen(ds))) {
 									return alValues(nil, []any{alSym("trap"), "bounds", "h.struct.get index out of bounds"})
 								} else {
-									ok2, nenv := xaireBindDstsLoop(dsts, []any{alVecRef(ds, idx)}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok2, nenv := xaireBindDstsLoop(dsts, []any{alVecRef(ds, idx)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok2 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -2629,7 +2648,7 @@ func xaireExecHMapStruct(inst XaaeAnyList, st XaaeState) any {
 					} else {
 						clo := func() any { if (stringp(cname) && (alLen(cname) > 7) && alEqual(alSub(cname, 0, 7), "__xa_b_")) { return []any{alSym("xaire-clo"), alSub(cname, 7, alLen(cname)), caps, alSym("builtin")} }; return xaireMkClo(cname, caps) }()
 						res := xaireWrapArena(clo, astk)
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -2701,7 +2720,7 @@ func xaireExecHRegion(inst XaaeAnyList, st XaaeState) any {
 					if (ok == nil) {
 						return alValues(nil, vals)
 					} else {
-						ok2, nenv := func() any { if (dsts == nil) { return alValues(true, env) }; return xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1, fn)) }()
+						ok2, nenv := func() any { if (dsts == nil) { return alValues(true, env) }; return xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, alAt(fn, 1)) }()
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -2792,7 +2811,7 @@ func xaireExecHRegion(inst XaaeAnyList, st XaaeState) any {
 							ndgen := alPut(dgen, curGen, true)
 							count := xaireResultCountAttr(nth(6, inst), args, env)
 							renv := func() any { if (pairp(dsts) && pairp(alTail(dsts))) { return xaireSaveResultCount(env, alSym("xaire-call-results"), nth(0, alHead(dsts)), count) }; return env }()
-							ok2, nenv := xaireBindDstsLoop(dsts, evacVals, renv, facts, chkf, ndgen, nmem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, evacVals, renv, facts, chkf, ndgen, nmem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -2997,7 +3016,7 @@ func xaireExecHCalls(inst XaaeAnyList, st XaaeState) any {
 						if (okr == nil) {
 							return alValues(nil, rvals)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, rvals, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, rvals, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3069,7 +3088,7 @@ func xaireExecLInt(inst XaaeAnyList, st XaaeState) any {
 								if (ok3 == nil) {
 									return alValues(nil, res)
 								} else {
-									ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok4 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -3100,7 +3119,7 @@ func xaireExecLInt(inst XaaeAnyList, st XaaeState) any {
 								if (ok3 == nil) {
 									return alValues(nil, res)
 								} else {
-									ok4, nenv := xaireBindDstsLoop(dsts, res, env, facts, chkf, dgen, mem, nth(1, fn))
+									ok4, nenv := xaireBindDstsLoop(dsts, res, env, facts, chkf, dgen, mem, alAt(fn, 1))
 									if (ok4 == nil) {
 										return alValues(nil, nenv)
 									} else {
@@ -3143,7 +3162,7 @@ func xaireExecLInt(inst XaaeAnyList, st XaaeState) any {
 								rv,
 								func() any { if pairp(dsts) { return nth(1, alHead(dsts)) }; return "i64" }(),
 							)
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3169,7 +3188,7 @@ func xaireExecLInt(inst XaaeAnyList, st XaaeState) any {
 								return alValues(nil, ib)
 							} else {
 								res := xaireEvalLCmp(op, ia, ib)
-								ok3, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok3, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok3 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -3188,7 +3207,7 @@ func xaireExecLInt(inst XaaeAnyList, st XaaeState) any {
 						return alValues(nil, vals)
 					} else {
 						res := func() any { if alTruthy(xaireB1TrueP(nth(0, vals))) { return nth(1, vals) }; return nth(2, vals) }()
-						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok2 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -3225,7 +3244,7 @@ func xaireExecLInt(inst XaaeAnyList, st XaaeState) any {
 								}
 							}()
 							res := xaireMkIntTyped(rv, mty)
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3336,7 +3355,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 						if (okr == nil) {
 							return alValues(nil, res)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3390,7 +3409,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 									}
 								}
 							}()
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(w64)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(w64)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3411,7 +3430,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 						if (oki == nil) {
 							return alValues(nil, w)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireFixWordToVal(w)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireFixWordToVal(w)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3430,7 +3449,7 @@ func xaireExecLConv(inst XaaeAnyList, st XaaeState) any {
 					if (ok3 == nil) {
 						return alValues(nil, res)
 					} else {
-						ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+						ok4, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 						if (ok4 == nil) {
 							return alValues(nil, nenv)
 						} else {
@@ -3473,7 +3492,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 								return alValues(nil, fb)
 							} else {
 								res := xaireMkB1(xaireFcmp(pred, fa, fb))
-								ok3, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok3, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok3 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -3492,7 +3511,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 				if (ok2 == nil) {
 					return alValues(nil, nenv)
@@ -3504,7 +3523,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 				if (cclo == nil) {
 					return alValues(nil, []any{alSym("trap"), "type", "l.clo.self called outside closure invocation"})
 				} else {
-					ok2, nenv := xaireBindDstsLoop(dsts, []any{cclo}, env, facts, chkf, dgen, mem, nth(1, fn))
+					ok2, nenv := xaireBindDstsLoop(dsts, []any{cclo}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 					if (ok2 == nil) {
 						return alValues(nil, nenv)
 					} else {
@@ -3524,7 +3543,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 					if (ok2 == nil) {
 						return alValues(nil, nenv)
@@ -3544,7 +3563,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 						if (oki == nil) {
 							return alValues(nil, iv)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(iv)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(iv)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3565,7 +3584,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 						if (oki == nil) {
 							return alValues(nil, iv)
 						} else {
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkPtr(iv)}, env, facts, chkf, dgen, mem, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkPtr(iv)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3590,7 +3609,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 							if (oko == nil) {
 								return alValues(nil, off)
 							} else {
-								ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkPtr((b + off))}, env, facts, chkf, dgen, mem, nth(1, fn))
+								ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkPtr((b + off))}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 								if (ok2 == nil) {
 									return alValues(nil, nenv)
 								} else {
@@ -3620,7 +3639,7 @@ func xaireExecLWord(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
@@ -3655,7 +3674,7 @@ func xaireExecLRt(inst XaaeAnyList, st XaaeState) any {
 			chkf,
 			dgen,
 			mem,
-			nth(1, fn),
+			alAt(fn, 1),
 		)
 				if (ok2 == nil) {
 					return alValues(nil, nenv)
@@ -3703,7 +3722,7 @@ func xaireExecLRt(inst XaaeAnyList, st XaaeState) any {
 						}
 					}
 				}()
-				ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(hl)}, env, facts, chkf, dgen, mem, nth(1, fn))
+				ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(hl)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 				if (ok2 == nil) {
 					return alValues(nil, nenv)
 				} else {
@@ -3738,7 +3757,7 @@ func xaireExecLRt(inst XaaeAnyList, st XaaeState) any {
 				}
 			case alSym("l.fp.get"):
 				fp := (140737488355328 - ((1 + xaireStCfid(st)) * 64))
-				ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(fp)}, env, facts, chkf, dgen, mem, nth(1, fn))
+				ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(fp)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 				if (ok2 == nil) {
 					return alValues(nil, nenv)
 				} else {
@@ -3752,7 +3771,7 @@ func xaireExecLRt(inst XaaeAnyList, st XaaeState) any {
 				} else {
 					sname := nth(1, nth(0, args))
 					addr := (4194304 + (xaireStrHash56(alCat("SYM:", sname)) * 8))
-					ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(addr)}, env, facts, chkf, dgen, mem, nth(1, fn))
+					ok2, nenv := xaireBindDstsLoop(dsts, []any{xaireMkI64(addr)}, env, facts, chkf, dgen, mem, alAt(fn, 1))
 					if (ok2 == nil) {
 						return alValues(nil, nenv)
 					} else {
@@ -3780,7 +3799,7 @@ func xaireExecLRt(inst XaaeAnyList, st XaaeState) any {
 							m1 := xaireZeroMemLoop(mem, base, 0, asz)
 							ntc := alPut(tc, -2, nsp)
 							res := xaireMkPtr(base)
-							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, m1, nth(1, fn))
+							ok2, nenv := xaireBindDstsLoop(dsts, []any{res}, env, facts, chkf, dgen, m1, alAt(fn, 1))
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
 							} else {
@@ -3952,7 +3971,7 @@ func xaireRetResultCount(attrs XaaeAnyList, env XaaeEnvMap) any {
 // its extracted terminator handlers (expects `term` and `st` in scope).
 // macro
 func xaireWithTermCtx(body ...any) any {
-	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("op"), alList(alSym("nth"), 1, alSym("term"))), alList(alSym("args"), alList(alSym("nth"), 2, alSym("term"))), alList(alSym("fn"), alList(alSym("xaire-st-fn"), alSym("st"))), alList(alSym("env"), alList(alSym("xaire-st-env"), alSym("st"))), alList(alSym("vt"), alList(alSym("nth"), 6, alSym("fn"))), alList(alSym("dgen"), alList(alSym("xaire-st-dgen"), alSym("st"))), alList(alSym("mem"), alList(alSym("xaire-st-mem"), alSym("st"))), alList(alSym("chkf"), alList(alSym("xaire-st-chkf"), alSym("st"))), alList(alSym("mdata"), alList(alSym("xaire-st-data"), alSym("st"))), alList(alSym("fmap"), alList(alSym("xaire-st-fmap"), alSym("st")))), alUnquoteSplice(body)))
+	return alQuasiquote(alList(alSym("let*"), alList(alList(alSym("op"), alList(alSym("nth"), 1, alSym("term"))), alList(alSym("args"), alList(alSym("nth"), 2, alSym("term"))), alList(alSym("fn"), alList(alSym("xaire-st-fn"), alSym("st"))), alList(alSym("env"), alList(alSym("xaire-st-env"), alSym("st"))), alList(alSym("vt"), alList(alSym("at"), alSym("fn"), 6)), alList(alSym("dgen"), alList(alSym("xaire-st-dgen"), alSym("st"))), alList(alSym("mem"), alList(alSym("xaire-st-mem"), alSym("st"))), alList(alSym("chkf"), alList(alSym("xaire-st-chkf"), alSym("st"))), alList(alSym("mdata"), alList(alSym("xaire-st-data"), alSym("st"))), alList(alSym("fmap"), alList(alSym("xaire-st-fmap"), alSym("st")))), alUnquoteSplice(body)))
 }
 
 // `ret` terminator: forwards dynamic MV counts, applies frame return guards and resumes the
@@ -4000,7 +4019,7 @@ func xaireTermRet(term XaaeAnyList, st XaaeState) any {
 							ad := xaireDropArenasForFrame(xaireStAstk(st), dgen, xaireStCfid(st))
 							nastk := alHead(ad)
 							ndgen := alTail(ad)
-							rins := alVecRef(nth(3, rblk), alWrap((rpc - 1)))
+							rins := alVecRef(alAt(rblk, 3), alWrap((rpc - 1)))
 							rfacts := nth(4, rins)
 							ok2, nenv := func() any {
 			if (rdsts == nil) {
@@ -4014,7 +4033,7 @@ func xaireTermRet(term XaaeAnyList, st XaaeState) any {
 					chkf,
 					ndgen,
 					mem,
-					nth(1, rfn),
+					alAt(rfn, 1),
 				)
 			}
 		}()
@@ -4163,11 +4182,11 @@ func xaireTermCatchRet(term XaaeAnyList, st XaaeState) any {
 						nhp := nth(1, nev)
 						nagen := nth(2, nev)
 						nasize := nth(3, nev)
-						hblk := alGet(nth(4, targetFn), hname)
+						hblk := alGet(alAt(targetFn, 4), hname)
 						if (hblk == nil) {
 							return alValues(nil, []any{alSym("trap"), "user", alCat("catch handler block not found: ", hname)})
 						} else {
-							hparams := nth(2, hblk)
+							hparams := alAt(hblk, 2)
 							np := xaireListLen(hparams)
 							nv := xaireListLen(evacVals)
 							ne := xaireListLen(extra)
@@ -4191,7 +4210,7 @@ func xaireTermCatchRet(term XaaeAnyList, st XaaeState) any {
 			chkf,
 			ndgen,
 			nmem,
-			alCat(nth(1, targetFn), ":", hname),
+			alCat(alAt(targetFn, 1), ":", hname),
 		)
 							if (ok2 == nil) {
 								return alValues(nil, nenv)
@@ -4414,7 +4433,7 @@ func xaireFmtTrapVals(vals XaaeAnyList, dgen XaaeGenSet, mem XaaeMemMap, acc Xaa
 
 // Syncs unpacked hot-loop registers `(fn, blk, pc, env, fuel, cyc)` back into the 22-slot engine state vector.
 // local
-func xaireSyncSt(st XaaeState, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap, fuel int64, cyc int64) XaaeState {
+func xaireSyncSt(st XaaeState, fn []any, blk []any, pc int64, env XaaeEnvMap, fuel int64, cyc int64) XaaeState {
 	return []any{
 		fn,
 		blk,
@@ -4441,430 +4460,78 @@ func xaireSyncSt(st XaaeState, fn XaaeAnyList, blk XaaeAnyList, pc int64, env Xa
 	}
 }
 
-// Fast-path lookup for a `'var` operand (or `'imm-i`/`'imm-nil`/`'imm-t`) in `xaire-bind-call-fast`/`xaire-bind-edge-fast`.
-// local
-func xaireEvalEdgeOp(op XaaeAnyList, srcEnv XaaeEnvMap, mdata XaaeStrMap, vt XaaeStrMap) (any, any) {
-	if alEq(alHead(op), alSym("var")) {
-		v := alMapGetOr(srcEnv, alHead(alTail(op)), xaireMissingOperand)
-		if alEq(v, xaireMissingOperand) {
-			return nil, nil
-		} else {
-			return true, v
-		}
-	} else {
-		return xaireEvalOp(op, srcEnv, mdata, vt)
-	}
-}
-
-// Evaluates 0..3 edge/call operands against `src-env` and binds them in parallel into `dst-env` without an intermediate list.
-// local
-func xaireBindEdgeFast(params XaaeAnyList, argOps XaaeAnyList, srcEnv XaaeEnvMap, dstEnv XaaeEnvMap, mdata XaaeStrMap, vt XaaeStrMap) any {
-	if ((params == nil) && (argOps == nil)) {
-		return alValues(true, dstEnv)
-	} else if (pairp(params) && pairp(argOps)) {
-		p1 := alTail(params)
-		a1 := alTail(argOps)
-		if ((p1 == nil) && (a1 == nil)) {
-			ok0, v0 := xaireEvalEdgeOp(alHead(argOps), srcEnv, mdata, vt)
-			if (ok0 == nil) {
-				return alValues(nil, nil)
-			} else {
-				return alValues(true, alPut(dstEnv, alHead(alHead(params)), v0))
-			}
-		} else if (pairp(p1) && pairp(a1)) {
-			p2 := alTail(p1)
-			a2 := alTail(a1)
-			if ((p2 == nil) && (a2 == nil)) {
-				ok0, v0 := xaireEvalEdgeOp(alHead(argOps), srcEnv, mdata, vt)
-				if (ok0 == nil) {
-					return alValues(nil, nil)
-				} else {
-					ok1, v1 := xaireEvalEdgeOp(alHead(a1), srcEnv, mdata, vt)
-					if (ok1 == nil) {
-						return alValues(nil, nil)
-					} else {
-						return alValues(true, alPut(alPut(dstEnv, alHead(alHead(params)), v0), alHead(alHead(p1)), v1))
-					}
-				}
-			} else if (pairp(p2) && (alTail(p2) == nil) && pairp(a2) && (alTail(a2) == nil)) {
-				ok0, v0 := xaireEvalEdgeOp(alHead(argOps), srcEnv, mdata, vt)
-				if (ok0 == nil) {
-					return alValues(nil, nil)
-				} else {
-					ok1, v1 := xaireEvalEdgeOp(alHead(a1), srcEnv, mdata, vt)
-					if (ok1 == nil) {
-						return alValues(nil, nil)
-					} else {
-						ok2, v2 := xaireEvalEdgeOp(alHead(a2), srcEnv, mdata, vt)
-						if (ok2 == nil) {
-							return alValues(nil, nil)
-						} else {
-							return alValues(true, alPut(alPut(alPut(dstEnv, alHead(alHead(params)), v0), alHead(alHead(p1)), v1), alHead(alHead(p2)), v2))
-						}
-					}
-				}
-			} else {
-				return alValues(nil, nil)
-			}
-		} else {
-			return alValues(nil, nil)
-		}
-	} else {
-		return alValues(nil, nil)
-	}
-}
-
-// Evaluates 0..3 call operands against `src-env` and binds both `fparams` and `eparams` into a fresh frame map in one pass.
-// local
-func xaireBindCallFast(fparams XaaeAnyList, eparams XaaeAnyList, argOps XaaeAnyList, srcEnv XaaeEnvMap, mdata XaaeStrMap, vt XaaeStrMap) any {
-	if ((fparams == nil) && (eparams == nil) && (argOps == nil)) {
-		return alValues(true, map[any]any{})
-	} else if (pairp(fparams) && pairp(eparams) && pairp(argOps)) {
-		f1 := alTail(fparams)
-		e1 := alTail(eparams)
-		a1 := alTail(argOps)
-		fn0 := alHead(alHead(fparams))
-		en0 := alHead(alHead(eparams))
-		if ((f1 == nil) && (e1 == nil) && (a1 == nil)) {
-			op0 := alHead(argOps)
-			v0 := func() any { if alEq(alHead(op0), alSym("var")) { return alMapGetOr(srcEnv, alHead(alTail(op0)), xaireMissingOperand) }; return xaireMissingOperand }()
-			if (!(alEq(v0, xaireMissingOperand))) {
-				m0 := alPut(map[any]any{}, fn0, v0)
-				return alValues(true, func() any { if alEqual(fn0, en0) { return m0 }; return alPut(m0, en0, v0) }())
-			} else {
-				ok0, rv0 := xaireEvalOp(op0, srcEnv, mdata, vt)
-				if (ok0 == nil) {
-					return alValues(nil, nil)
-				} else {
-					m0 := alPut(map[any]any{}, fn0, rv0)
-					return alValues(true, func() any { if alEqual(fn0, en0) { return m0 }; return alPut(m0, en0, rv0) }())
-				}
-			}
-		} else if (pairp(f1) && pairp(e1) && pairp(a1)) {
-			f2 := alTail(f1)
-			e2 := alTail(e1)
-			a2 := alTail(a1)
-			fn1 := alHead(alHead(f1))
-			en1 := alHead(alHead(e1))
-			if ((f2 == nil) && (e2 == nil) && (a2 == nil)) {
-				op0 := alHead(argOps)
-				op1 := alHead(a1)
-				v0 := func() any { if alEq(alHead(op0), alSym("var")) { return alMapGetOr(srcEnv, alHead(alTail(op0)), xaireMissingOperand) }; return xaireMissingOperand }()
-				v1 := func() any { if alEq(alHead(op1), alSym("var")) { return alMapGetOr(srcEnv, alHead(alTail(op1)), xaireMissingOperand) }; return xaireMissingOperand }()
-				if ((!(alEq(v0, xaireMissingOperand))) && (!(alEq(v1, xaireMissingOperand)))) {
-					m0 := alPut(alPut(map[any]any{}, fn0, v0), fn1, v1)
-					m1 := func() any { if alEqual(fn0, en0) { return m0 }; return alPut(m0, en0, v0) }()
-					return alValues(true, func() any { if alEqual(fn1, en1) { return m1 }; return alPut(m1, en1, v1) }())
-				} else {
-					ok0, rv0 := xaireEvalOp(op0, srcEnv, mdata, vt)
-					if (ok0 == nil) {
-						return alValues(nil, nil)
-					} else {
-						ok1, rv1 := xaireEvalOp(op1, srcEnv, mdata, vt)
-						if (ok1 == nil) {
-							return alValues(nil, nil)
-						} else {
-							m0 := alPut(alPut(map[any]any{}, fn0, rv0), fn1, rv1)
-							m1 := func() any { if alEqual(fn0, en0) { return m0 }; return alPut(m0, en0, rv0) }()
-							return alValues(true, func() any { if alEqual(fn1, en1) { return m1 }; return alPut(m1, en1, rv1) }())
-						}
-					}
-				}
-			} else if (pairp(f2) &&
-				(alTail(f2) == nil) &&
-				pairp(e2) &&
-				(alTail(e2) == nil) &&
-				pairp(a2) &&
-				(alTail(a2) == nil)) {
-				fn2 := alHead(alHead(f2))
-				en2 := alHead(alHead(e2))
-				op0 := alHead(argOps)
-				op1 := alHead(a1)
-				op2 := alHead(a2)
-				v0 := func() any { if alEq(alHead(op0), alSym("var")) { return alMapGetOr(srcEnv, alHead(alTail(op0)), xaireMissingOperand) }; return xaireMissingOperand }()
-				v1 := func() any { if alEq(alHead(op1), alSym("var")) { return alMapGetOr(srcEnv, alHead(alTail(op1)), xaireMissingOperand) }; return xaireMissingOperand }()
-				v2 := func() any { if alEq(alHead(op2), alSym("var")) { return alMapGetOr(srcEnv, alHead(alTail(op2)), xaireMissingOperand) }; return xaireMissingOperand }()
-				if ((!(alEq(v0, xaireMissingOperand))) &&
-					(!(alEq(v1, xaireMissingOperand))) &&
-					(!(alEq(v2, xaireMissingOperand)))) {
-					m0 := alPut(alPut(alPut(map[any]any{}, fn0, v0), fn1, v1), fn2, v2)
-					m1 := func() any { if alEqual(fn0, en0) { return m0 }; return alPut(m0, en0, v0) }()
-					m2 := func() any { if alEqual(fn1, en1) { return m1 }; return alPut(m1, en1, v1) }()
-					return alValues(true, func() any { if alEqual(fn2, en2) { return m2 }; return alPut(m2, en2, v2) }())
-				} else {
-					ok0, rv0 := xaireEvalOp(op0, srcEnv, mdata, vt)
-					if (ok0 == nil) {
-						return alValues(nil, nil)
-					} else {
-						ok1, rv1 := xaireEvalOp(op1, srcEnv, mdata, vt)
-						if (ok1 == nil) {
-							return alValues(nil, nil)
-						} else {
-							ok2, rv2 := xaireEvalOp(op2, srcEnv, mdata, vt)
-							if (ok2 == nil) {
-								return alValues(nil, nil)
-							} else {
-								m0 := alPut(alPut(alPut(map[any]any{}, fn0, rv0), fn1, rv1), fn2, rv2)
-								m1 := func() any { if alEqual(fn0, en0) { return m0 }; return alPut(m0, en0, rv0) }()
-								m2 := func() any { if alEqual(fn1, en1) { return m1 }; return alPut(m1, en1, rv1) }()
-								return alValues(true, func() any { if alEqual(fn2, en2) { return m2 }; return alPut(m2, en2, rv2) }())
-							}
-						}
-					}
-				}
-			} else {
-				return alValues(nil, nil)
-			}
-		} else {
-			return alValues(nil, nil)
-		}
-	} else {
-		return alValues(nil, nil)
-	}
-}
-
-// Fast-path lookup macro for an SSA variable operand in `env`, returning `xaire-missing-operand` when non-var or unbound.
+// Fast-path lookup macro for an SSA variable operand in string-keyed map `env`.
 // macro
-func xaireFastVar(op any, env any) any {
-	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("_xfv_op"), alUnquote(op))), alList(alSym("if"), alList(alSym("eq"), alList(alSym("car"), alSym("_xfv_op")), alList(alSym("quote"), alSym("var"))), alList(alSym("get-or"), alUnquote(env), alList(alSym("cadr"), alSym("_xfv_op")), alSym("xaire-missing-operand")), alSym("xaire-missing-operand"))))
+func xaireMapVar(op any, env any) any {
+	return alQuasiquote(alList(alSym("let"), alList(alList(alSym("_xmv_op"), alUnquote(op))), alList(alSym("if"), alList(alSym("eq"), alList(alSym("car"), alSym("_xmv_op")), alList(alSym("quote"), alSym("var"))), alList(alSym("get-or"), alUnquote(env), alList(alSym("cadr"), alSym("_xmv_op")), alSym("xaire-missing-operand")), alSym("xaire-missing-operand"))))
 }
 
-// Cold fallback for instructions/terminators that mutate memory, stack, or take slow/trapping paths.
+// Fast-path 0..3 edge parameter binder for string-keyed map `env` (`nregs > 48`), reading all operands before writes.
 // local
-// !caps: (!io !try)
-func xaireStepSlowInst(inst XaaeAnyList, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
-	st1 := xaireSyncSt(st, fn, blk, pc, env, fuel, cyc)
-	ok, res := xaireExecInst(inst, st1)
-	if (!(ok == nil)) {
-		nfn := alVecRef(res, 0)
-		nblk := alVecRef(res, 1)
-		ninsts := nth(3, nblk)
-		return xaireStepLoopFast(
-			nfn,
-			nblk,
-			ninsts,
-			alLen(ninsts),
-			alVecRef(res, 2),
-			alVecRef(res, 3),
-			alVecRef(res, 13),
-			alVecRef(res, 14),
-			res,
-		)
-	} else {
-		ok2, res2 := xaireUnwindTrap(res, st1)
-		if (!(ok2 == nil)) {
-			nfn := alVecRef(res2, 0)
-			nblk := alVecRef(res2, 1)
-			ninsts := nth(3, nblk)
-			return xaireStepLoopFast(
-				nfn,
-				nblk,
-				ninsts,
-				alLen(ninsts),
-				alVecRef(res2, 2),
-				alVecRef(res2, 3),
-				alVecRef(res2, 13),
-				alVecRef(res2, 14),
-				res2,
-			)
-		} else if (pairp(res2) && alEq(alHead(res2), alSym("xaire-halt"))) {
-			return alValues(nth(1, res2), nth(2, res2))
+func xaireBindEdgeMap(bps XaaeAnyList, eops XaaeAnyList, env map[any]any, mdata XaaeStrMap, vt XaaeStrMap) any {
+	if ((bps == nil) && (eops == nil)) {
+		return alValues(true, env)
+	} else if ((bps == nil) || (eops == nil)) {
+		return alValues(nil, nil)
+	} else if ((alTail(bps) == nil) && (alTail(eops) == nil)) {
+		ok0, rv0 := xaireEvalOp(alHead(eops), env, mdata, vt)
+		if (ok0 == nil) {
+			return alValues(nil, nil)
 		} else {
-			return alValues(res2, xaireStTc(st1))
+			return alValues(true, alPut(env, alHead(alHead(bps)), rv0))
 		}
+	} else if (pairp(alTail(bps)) &&
+		(alTail(alTail(bps)) == nil) &&
+		pairp(alTail(eops)) &&
+		(alTail(alTail(eops)) == nil)) {
+		ok0, rv0 := xaireEvalOp(alHead(eops), env, mdata, vt)
+		if (ok0 == nil) {
+			return alValues(nil, nil)
+		} else {
+			ok1, rv1 := xaireEvalOp(alHead(alTail(eops)), env, mdata, vt)
+			if (ok1 == nil) {
+				return alValues(nil, nil)
+			} else {
+				return alValues(true, alPut(alPut(env, alHead(alHead(bps)), rv0), alHead(alHead(alTail(bps))), rv1))
+			}
+		}
+	} else {
+		return alValues(nil, nil)
 	}
 }
 
-// Cold fallback for terminators not handled inline by `xaire-step-loop-fast`.
+// Fast-path pure AIR-H binary arithmetic and comparison step on string-keyed map `env` (`nregs > 48`).
 // local
 // !caps: (!io !try)
-func xaireStepSlowTerm(term XaaeAnyList, fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
-	st1 := xaireSyncSt(st, fn, blk, pc, env, fuel, cyc)
-	ok, res := xaireExecTerm(term, st1)
-	if (!(ok == nil)) {
-		nfn := alVecRef(res, 0)
-		nblk := alVecRef(res, 1)
-		ninsts := nth(3, nblk)
-		return xaireStepLoopFast(
-			nfn,
-			nblk,
-			ninsts,
-			alLen(ninsts),
-			alVecRef(res, 2),
-			alVecRef(res, 3),
-			alVecRef(res, 13),
-			alVecRef(res, 14),
-			res,
-		)
+func xaireStepMapBinop(tag AlSym, dnm string, args XaaeAnyList, inst XaaeAnyList, fn []any, blk []any, insts []any, ninsts int64, pc int64, env map[any]any, fuel int64, cyc int64, st XaaeState) any {
+	if (!(pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil))) {
+		return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
 	} else {
-		ok2, res2 := xaireUnwindTrap(res, st1)
-		if (!(ok2 == nil)) {
-			nfn := alVecRef(res2, 0)
-			nblk := alVecRef(res2, 1)
-			ninsts := nth(3, nblk)
-			return xaireStepLoopFast(
-				nfn,
-				nblk,
-				ninsts,
-				alLen(ninsts),
-				alVecRef(res2, 2),
-				alVecRef(res2, 3),
-				alVecRef(res2, 13),
-				alVecRef(res2, 14),
-				res2,
-			)
-		} else if (pairp(res2) && alEq(alHead(res2), alSym("xaire-halt"))) {
-			return alValues(nth(1, res2), nth(2, res2))
-		} else {
-			return alValues(res2, xaireStTc(st1))
-		}
-	}
-}
-
-// Fast-path instruction step: executes single-destination pure AIR-H constants, arithmetic and comparisons
-// on unboxed operands in place, deferring everything else to `xaire-step-slow-inst`.
-// local
-// !caps: (!io !try)
-func xaireStepFastInst(fn XaaeAnyList, blk XaaeAnyList, insts []any, ninsts int64, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
-	inst := alVecRef(insts, pc)
-	tag := alHead(inst)
-	dsts := alHead(alTail(inst))
-	args := alHead(alTail(alTail(alTail(inst))))
-	facts := alHead(alTail(alTail(alTail(alTail(inst)))))
-	chkf := xaireStChkf(st)
-	if (pairp(dsts) && (alTail(dsts) == nil) && ((chkf == nil) || (facts == nil))) {
-		dnm := alHead(alHead(dsts))
+		v0 := xaireMapVar(alHead(args), env)
+		v1 := xaireMapVar(alHead(alTail(args)), env)
 		__xar_case_k := tag
 		switch __xar_case_k {
-		case alSym("h.const"):
-			if pairp(args) {
-				op0 := alHead(args)
-				t0 := alHead(op0)
-				if (alEq(t0, alSym("imm-i")) || alEq(t0, alSym("imm-f"))) {
-					return xaireStepLoopFast(
-						fn,
-						blk,
-						insts,
-						ninsts,
-						alWrap((pc + 1)),
-						alPut(env, dnm, alHead(alTail(op0))),
-						alWrap((fuel - 1)),
-						alWrap((cyc + 1)),
-						st,
-					)
-				} else {
-					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-				}
-			} else {
-				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-			}
 		case alSym("h.add"), alSym("h.sub"), alSym("h.mul"), alSym("h.div"), alSym("h.mod"):
-			if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
-				v0 := xaireFastVar(alHead(args), env)
-				v1 := xaireFastVar(alHead(alTail(args)), env)
-				if (numberp(v0) &&
-					numberp(v1) &&
-					(((!(alEq(tag, alSym("h.div")))) && (!(alEq(tag, alSym("h.mod"))))) || (!(v1 == 0)))) {
-					r := func() any {
-						__xar_case_k_2 := tag
-						switch __xar_case_k_2 {
-						case alSym("h.add"):
-							return (v0 + v1)
-						case alSym("h.sub"):
-							return (v0 - v1)
-						case alSym("h.mul"):
-							return (v0 * v1)
-						case alSym("h.div"):
-							return alDiv(v0, v1)
-						default:
-							return alMod(v0, v1)
-						}
-					}()
-					if ((xaireStAstk(st) == nil) || alTruthy(xaireFixnumP(r))) {
-						return xaireStepLoopFast(
-							fn,
-							blk,
-							insts,
-							ninsts,
-							alWrap((pc + 1)),
-							alPut(env, dnm, r),
-							alWrap((fuel - 1)),
-							alWrap((cyc + 1)),
-							st,
-						)
-					} else {
-						return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+			if (numberp(v0) &&
+				numberp(v1) &&
+				(((!(alEq(tag, alSym("h.div")))) && (!(alEq(tag, alSym("h.mod"))))) || (!(v1 == 0)))) {
+				r := func() any {
+					__xar_case_k_2 := tag
+					switch __xar_case_k_2 {
+					case alSym("h.add"):
+						return (v0 + v1)
+					case alSym("h.sub"):
+						return (v0 - v1)
+					case alSym("h.mul"):
+						return (v0 * v1)
+					case alSym("h.div"):
+						return alDiv(v0, v1)
+					default:
+						return alMod(v0, v1)
 					}
-				} else {
-					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-				}
-			} else {
-				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-			}
-		case alSym("h.lt"), alSym("h.le"), alSym("h.gt"), alSym("h.ge"), alSym("h.num.eq"):
-			if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
-				v0 := xaireFastVar(alHead(args), env)
-				v1 := xaireFastVar(alHead(alTail(args)), env)
-				if (numberp(v0) && numberp(v1)) {
-					b := func() any {
-						__xar_case_k_2 := tag
-						switch __xar_case_k_2 {
-						case alSym("h.lt"):
-							return (v0 < v1)
-						case alSym("h.le"):
-							return (v0 <= v1)
-						case alSym("h.gt"):
-							return (v0 > v1)
-						case alSym("h.ge"):
-							return (v0 >= v1)
-						default:
-							return (v0 == v1)
-						}
-					}()
-					return xaireStepLoopFast(
-						fn,
-						blk,
-						insts,
-						ninsts,
-						alWrap((pc + 1)),
-						alPut(env, dnm, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
-						alWrap((fuel - 1)),
-						alWrap((cyc + 1)),
-						st,
-					)
-				} else {
-					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-				}
-			} else {
-				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-			}
-		case alSym("h.fx.add"), alSym("h.fx.sub"), alSym("h.fx.mul"), alSym("h.fx.and"), alSym("h.fx.or"), alSym("h.fx.xor"), alSym("h.fx.shl"), alSym("h.fx.shr"):
-			if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
-				v0 := xaireFastVar(alHead(args), env)
-				v1 := xaireFastVar(alHead(alTail(args)), env)
-				if (alTruthy(xaireFixnumP(v0)) && alTruthy(xaireFixnumP(v1))) {
-					r := func() any {
-						__xar_case_k_2 := tag
-						switch __xar_case_k_2 {
-						case alSym("h.fx.add"):
-							return alWrap((v0 + v1))
-						case alSym("h.fx.sub"):
-							return alWrap((v0 - v1))
-						case alSym("h.fx.mul"):
-							return alWrap((v0 * v1))
-						case alSym("h.fx.and"):
-							return (v0 & v1)
-						case alSym("h.fx.or"):
-							return (v0 | v1)
-						case alSym("h.fx.xor"):
-							return (v0 ^ v1)
-						case alSym("h.fx.shl"):
-							return alWrap(alShl(v0, (v1 & 63)))
-						default:
-							return alShr(v0, (v1 & 63))
-						}
-					}()
-					return xaireStepLoopFast(
+				}()
+				if ((xaireStAstk(st) == nil) || alTruthy(xaireFixnumP(r))) {
+					return xaireStepMapInst(
 						fn,
 						blk,
 						insts,
@@ -4881,136 +4548,160 @@ func xaireStepFastInst(fn XaaeAnyList, blk XaaeAnyList, insts []any, ninsts int6
 			} else {
 				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
 			}
+		case alSym("h.lt"), alSym("h.le"), alSym("h.gt"), alSym("h.ge"), alSym("h.num.eq"):
+			if (numberp(v0) && numberp(v1)) {
+				b := func() any {
+					__xar_case_k_2 := tag
+					switch __xar_case_k_2 {
+					case alSym("h.lt"):
+						return (v0 < v1)
+					case alSym("h.le"):
+						return (v0 <= v1)
+					case alSym("h.gt"):
+						return (v0 > v1)
+					case alSym("h.ge"):
+						return (v0 >= v1)
+					default:
+						return (v0 == v1)
+					}
+				}()
+				return xaireStepMapInst(
+					fn,
+					blk,
+					insts,
+					ninsts,
+					alWrap((pc + 1)),
+					alPut(env, dnm, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+					alWrap((fuel - 1)),
+					alWrap((cyc + 1)),
+					st,
+				)
+			} else {
+				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+			}
+		case alSym("h.fx.add"), alSym("h.fx.sub"), alSym("h.fx.mul"), alSym("h.fx.and"), alSym("h.fx.or"), alSym("h.fx.xor"), alSym("h.fx.shl"), alSym("h.fx.shr"):
+			if (alTruthy(xaireFixnumP(v0)) && alTruthy(xaireFixnumP(v1))) {
+				r := func() any {
+					__xar_case_k_2 := tag
+					switch __xar_case_k_2 {
+					case alSym("h.fx.add"):
+						return alWrap((v0 + v1))
+					case alSym("h.fx.sub"):
+						return alWrap((v0 - v1))
+					case alSym("h.fx.mul"):
+						return alWrap((v0 * v1))
+					case alSym("h.fx.and"):
+						return (v0 & v1)
+					case alSym("h.fx.or"):
+						return (v0 | v1)
+					case alSym("h.fx.xor"):
+						return (v0 ^ v1)
+					case alSym("h.fx.shl"):
+						return alWrap(alShl(v0, (v1 & 63)))
+					default:
+						return alShr(v0, (v1 & 63))
+					}
+				}()
+				return xaireStepMapInst(
+					fn,
+					blk,
+					insts,
+					ninsts,
+					alWrap((pc + 1)),
+					alPut(env, dnm, r),
+					alWrap((fuel - 1)),
+					alWrap((cyc + 1)),
+					st,
+				)
+			} else {
+				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+			}
 		case alSym("h.fx.eq"), alSym("h.fx.lt"), alSym("h.fx.le"), alSym("h.fx.gt"), alSym("h.fx.ge"):
-			if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
-				v0 := xaireFastVar(alHead(args), env)
-				v1 := xaireFastVar(alHead(alTail(args)), env)
-				if (alTruthy(xaireFixnumP(v0)) && alTruthy(xaireFixnumP(v1))) {
-					b := func() any {
-						__xar_case_k_2 := tag
-						switch __xar_case_k_2 {
-						case alSym("h.fx.eq"):
-							return (v0 == v1)
-						case alSym("h.fx.lt"):
-							return (v0 < v1)
-						case alSym("h.fx.le"):
-							return (v0 <= v1)
-						case alSym("h.fx.gt"):
-							return (v0 > v1)
-						default:
-							return (v0 >= v1)
-						}
-					}()
-					return xaireStepLoopFast(
-						fn,
-						blk,
-						insts,
-						ninsts,
-						alWrap((pc + 1)),
-						alPut(env, dnm, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
-						alWrap((fuel - 1)),
-						alWrap((cyc + 1)),
-						st,
-					)
-				} else {
-					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-				}
+			if (alTruthy(xaireFixnumP(v0)) && alTruthy(xaireFixnumP(v1))) {
+				b := func() any {
+					__xar_case_k_2 := tag
+					switch __xar_case_k_2 {
+					case alSym("h.fx.eq"):
+						return (v0 == v1)
+					case alSym("h.fx.lt"):
+						return (v0 < v1)
+					case alSym("h.fx.le"):
+						return (v0 <= v1)
+					case alSym("h.fx.gt"):
+						return (v0 > v1)
+					default:
+						return (v0 >= v1)
+					}
+				}()
+				return xaireStepMapInst(
+					fn,
+					blk,
+					insts,
+					ninsts,
+					alWrap((pc + 1)),
+					alPut(env, dnm, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+					alWrap((fuel - 1)),
+					alWrap((cyc + 1)),
+					st,
+				)
 			} else {
 				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
 			}
 		case alSym("h.eq"), alSym("h.ne"):
-			if (pairp(args) && pairp(alTail(args)) && (alTail(alTail(args)) == nil)) {
-				v0 := xaireFastVar(alHead(args), env)
-				v1 := xaireFastVar(alHead(alTail(args)), env)
-				if ((!(alEq(v0, xaireMissingOperand))) &&
-					(!(alEq(v1, xaireMissingOperand))) &&
-					(!pairp(v0)) &&
-					(!pairp(v1))) {
-					b := func() any { if alEq(tag, alSym("h.eq")) { return alEq(v0, v1) }; return (!(alEq(v0, v1))) }()
-					return xaireStepLoopFast(
-						fn,
-						blk,
-						insts,
-						ninsts,
-						alWrap((pc + 1)),
-						alPut(env, dnm, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
-						alWrap((fuel - 1)),
-						alWrap((cyc + 1)),
-						st,
-					)
-				} else {
-					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-				}
-			} else {
-				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-			}
-		case alSym("h.null?"):
-			if (pairp(args) && (alTail(args) == nil)) {
-				v0 := xaireFastVar(alHead(args), env)
-				if ((!(alEq(v0, xaireMissingOperand))) && (!pairp(v0))) {
-					return xaireStepLoopFast(
-						fn,
-						blk,
-						insts,
-						ninsts,
-						alWrap((pc + 1)),
-						alPut(env, dnm, func() any { if (v0 == nil) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
-						alWrap((fuel - 1)),
-						alWrap((cyc + 1)),
-						st,
-					)
-				} else {
-					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
-				}
+			if ((!(alEq(v0, xaireMissingOperand))) &&
+				(!(alEq(v1, xaireMissingOperand))) &&
+				(!pairp(v0)) &&
+				(!pairp(v1))) {
+				b := func() any { if alEq(tag, alSym("h.eq")) { return alEq(v0, v1) }; return (!(alEq(v0, v1))) }()
+				return xaireStepMapInst(
+					fn,
+					blk,
+					insts,
+					ninsts,
+					alWrap((pc + 1)),
+					alPut(env, dnm, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+					alWrap((fuel - 1)),
+					alWrap((cyc + 1)),
+					st,
+				)
 			} else {
 				return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
 			}
 		default:
 			return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
 		}
-	} else {
-		return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
 	}
 }
 
-// Fast-path terminator step: follows `br`, `jump` and plain `tailcall` edges without state-vector copies,
-// deferring checked-fact runs and every other terminator to `xaire-step-slow-term`.
+// Fast-path terminator step on string-keyed map `env` (`nregs > 48`) for `br` and `jump` with zero `st` copies.
 // local
 // !caps: (!io !try)
-func xaireStepFastTerm(fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
-	term := nth(4, blk)
+func xaireStepMapTerm(fn []any, blk []any, pc int64, env map[any]any, fuel int64, cyc int64, st XaaeState) any {
+	term := alAt(blk, 4)
 	ttag := alHead(term)
 	targs := alHead(alTail(alTail(term)))
-	chkf := xaireStChkf(st)
-	if (!(chkf == nil)) {
+	if (!(xaireStChkf(st) == nil)) {
 		return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
 	} else {
 		__xar_case_k := ttag
 		switch __xar_case_k {
 		case alSym("br"):
 			if (pairp(targs) && pairp(alTail(targs)) && pairp(alTail(alTail(targs)))) {
-				cnd := xaireFastVar(alHead(targs), env)
+				cnd := xaireMapVar(alHead(targs), env)
 				if alEq(cnd, xaireMissingOperand) {
 					return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
 				} else {
 					bref := func() any { if alTruthy(xaireB1TrueP(cnd)) { return alHead(alTail(targs)) }; return alHead(alTail(alTail(targs))) }()
-					tblk := alGet(nth(4, fn), alHead(alTail(bref)))
+					tblk := alGet(alAt(fn, 4), alHead(alTail(bref)))
 					if (tblk == nil) {
 						return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
 					} else {
-						ok, nenv := xaireBindEdgeFast(
-	nth(2, tblk),
-	alHead(alTail(alTail(bref))),
-	env,
-	env,
-	xaireStData(st),
-	nth(6, fn),
-)
+						ok, nenv := xaireBindEdgeMap(alAt(tblk, 2), alHead(alTail(alTail(bref))), env, xaireStData(st), alAt(fn, 6))
 						if (ok == nil) {
 							return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
 						} else {
-							ni := nth(3, tblk)
-							return xaireStepLoopFast(fn, tblk, ni, alLen(ni), 0, nenv, alWrap((fuel - 1)), alWrap((cyc + 1)), st)
+							ni := alAt(tblk, 3)
+							return xaireStepMapInst(fn, tblk, ni, alLen(ni), 0, nenv, alWrap((fuel - 1)), alWrap((cyc + 1)), st)
 						}
 					}
 				}
@@ -5023,60 +4714,16 @@ func xaireStepFastTerm(fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap
 				alEq(alHead(alHead(targs)), alSym("blk-ref")) &&
 				(alMapGetOr(env, alSym("xaire-join-results"), nil) == nil)) {
 				bref := alHead(targs)
-				tblk := alGet(nth(4, fn), alHead(alTail(bref)))
+				tblk := alGet(alAt(fn, 4), alHead(alTail(bref)))
 				if (tblk == nil) {
 					return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
 				} else {
-					ok, nenv := xaireBindEdgeFast(
-	nth(2, tblk),
-	alHead(alTail(alTail(bref))),
-	env,
-	env,
-	xaireStData(st),
-	nth(6, fn),
-)
+					ok, nenv := xaireBindEdgeMap(alAt(tblk, 2), alHead(alTail(alTail(bref))), env, xaireStData(st), alAt(fn, 6))
 					if (ok == nil) {
 						return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
 					} else {
-						ni := nth(3, tblk)
-						return xaireStepLoopFast(fn, tblk, ni, alLen(ni), 0, nenv, alWrap((fuel - 1)), alWrap((cyc + 1)), st)
-					}
-				}
-			} else {
-				return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
-			}
-		case alSym("tailcall"), alSym("tailcall.u"):
-			if ((alHead(alTail(alTail(alTail(term)))) == nil) &&
-				(xaireStKstk(st) == nil) &&
-				(xaireStAstk(st) == nil) &&
-				pairp(targs) &&
-				(!(alHead(alTail(alHead(targs))) == nil))) {
-				callee := alGet(xaireStFmap(st), alHead(alTail(alHead(targs))))
-				if (callee == nil) {
-					return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
-				} else {
-					eblk := alGet(nth(4, callee), nth(5, callee))
-					if (!(eblk == nil)) {
-						ok, env2 := xaireBindCallFast(nth(2, callee), nth(2, eblk), alTail(targs), env, xaireStData(st), nth(6, fn))
-						if (ok == nil) {
-							return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
-						} else {
-							ni := nth(3, eblk)
-							st2 := func() any { if (xaireStCurClo(st) == nil) { return st }; return alPut(st, 21, nil) }()
-							return xaireStepLoopFast(
-								callee,
-								eblk,
-								ni,
-								alLen(ni),
-								0,
-								env2,
-								alWrap((fuel - 1)),
-								alWrap((cyc + 1)),
-								st2,
-							)
-						}
-					} else {
-						return xaireStepSlowTerm(term, fn, blk, pc, env, fuel, cyc, st)
+						ni := alAt(tblk, 3)
+						return xaireStepMapInst(fn, tblk, ni, alLen(ni), 0, nenv, alWrap((fuel - 1)), alWrap((cyc + 1)), st)
 					}
 				}
 			} else {
@@ -5088,17 +4735,686 @@ func xaireStepFastTerm(fn XaaeAnyList, blk XaaeAnyList, pc int64, env XaaeEnvMap
 	}
 }
 
-// Unpacked tail-recursive hot step loop keeping `(fn, blk, insts, ninsts, pc, env, fuel, cyc)` in registers:
-// charges fuel, then steps via `xaire-step-fast-inst` or `xaire-step-fast-term` with zero state-vector copies.
+// Unpacked tail-recursive hot step loop for large functions (`nregs > 48`) on string-keyed map `env`
+// with zero `st` copies on fast ops and zero vector copies on slow ops.
 // local
 // !caps: (!io !try)
-func xaireStepLoopFast(fn XaaeAnyList, blk XaaeAnyList, insts []any, ninsts int64, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
+func xaireStepMapInst(fn []any, blk []any, insts []any, ninsts int64, pc int64, env map[any]any, fuel int64, cyc int64, st XaaeState) any {
 	if (fuel <= 0) {
 		return alValues([]any{alSym("trap"), "fuel", "fuel limit exhausted"}, xaireStTc(st))
-	} else if (pc < ninsts) {
-		return xaireStepFastInst(fn, blk, insts, ninsts, pc, env, fuel, cyc, st)
+	} else if (pc >= ninsts) {
+		return xaireStepMapTerm(fn, blk, pc, env, fuel, cyc, st)
 	} else {
-		return xaireStepFastTerm(fn, blk, pc, env, fuel, cyc, st)
+		inst := alAt(insts, pc)
+		tag := alHead(inst)
+		dsts := alHead(alTail(inst))
+		args := alHead(alTail(alTail(alTail(inst))))
+		facts := alHead(alTail(alTail(alTail(alTail(inst)))))
+		if (pairp(dsts) && (alTail(dsts) == nil) && ((xaireStChkf(st) == nil) || (facts == nil))) {
+			dnm := alHead(alHead(dsts))
+			if alEq(tag, alSym("h.const")) {
+				if (pairp(args) && (alTail(args) == nil)) {
+					op0 := alHead(args)
+					t0 := alHead(op0)
+					if (alEq(t0, alSym("imm-i")) || alEq(t0, alSym("imm-f"))) {
+						return xaireStepMapInst(
+							fn,
+							blk,
+							insts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(env, dnm, alHead(alTail(op0))),
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+					}
+				} else {
+					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+				}
+			} else if alEq(tag, alSym("h.null?")) {
+				if (pairp(args) && (alTail(args) == nil)) {
+					v0 := xaireMapVar(alHead(args), env)
+					if ((!(alEq(v0, xaireMissingOperand))) && (!pairp(v0))) {
+						return xaireStepMapInst(
+							fn,
+							blk,
+							insts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(env, dnm, func() any { if (v0 == nil) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+					}
+				} else {
+					return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+				}
+			} else {
+				return xaireStepMapBinop(tag, dnm, args, inst, fn, blk, insts, ninsts, pc, env, fuel, cyc, st)
+			}
+		} else {
+			return xaireStepSlowInst(inst, fn, blk, pc, env, fuel, cyc, st)
+		}
+	}
+}
+
+// Re-enters the `!vec` (`nregs <= 48`) or map (`nregs > 48`) fast step loop from an updated state vector `res`.
+// local
+// !caps: (!io !try)
+func xaireResumeFast(res XaaeState) any {
+	nfn := alVecRef(res, 0)
+	nblk := alVecRef(res, 1)
+	env := alVecRef(res, 3)
+	if vecp(env) {
+		nfinsts := alAt(nblk, 5)
+		return xaireStepFastInst(
+			nfn,
+			nblk,
+			nfinsts,
+			alLen(nfinsts),
+			alVecRef(res, 2),
+			xaireThawRegs(env),
+			alAt(nfn, 12),
+			alVecRef(res, 13),
+			alVecRef(res, 14),
+			res,
+		)
+	} else {
+		ni := alAt(nblk, 3)
+		return xaireStepMapInst(
+			nfn,
+			nblk,
+			ni,
+			alLen(ni),
+			alVecRef(res, 2),
+			env,
+			alVecRef(res, 13),
+			alVecRef(res, 14),
+			res,
+		)
+	}
+}
+
+// Cold fallback for instructions that mutate memory, stack, check facts, or take slow/trapping paths.
+// local
+// !caps: (!io !try)
+func xaireStepSlowInst(inst XaaeAnyList, fn []any, blk []any, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
+	st1 := xaireSyncSt(st, fn, blk, pc, env, fuel, cyc)
+	ok, res := xaireExecInst(inst, st1)
+	if (!(ok == nil)) {
+		return xaireResumeFast(res)
+	} else {
+		ok2, res2 := xaireUnwindTrap(res, st1)
+		if (!(ok2 == nil)) {
+			return xaireResumeFast(res2)
+		} else if (pairp(res2) && alEq(alHead(res2), alSym("xaire-halt"))) {
+			return alValues(nth(1, res2), nth(2, res2))
+		} else {
+			return alValues(res2, xaireStTc(st1))
+		}
+	}
+}
+
+// Cold fallback for terminators not handled inline by `xaire-step-fast-term`.
+// local
+// !caps: (!io !try)
+func xaireStepSlowTerm(term XaaeAnyList, fn []any, blk []any, pc int64, env XaaeEnvMap, fuel int64, cyc int64, st XaaeState) any {
+	st1 := xaireSyncSt(st, fn, blk, pc, env, fuel, cyc)
+	ok, res := xaireExecTerm(term, st1)
+	if (!(ok == nil)) {
+		return xaireResumeFast(res)
+	} else {
+		ok2, res2 := xaireUnwindTrap(res, st1)
+		if (!(ok2 == nil)) {
+			return xaireResumeFast(res2)
+		} else if (pairp(res2) && alEq(alHead(res2), alSym("xaire-halt"))) {
+			return alValues(nth(1, res2), nth(2, res2))
+		} else {
+			return alValues(res2, xaireStTc(st1))
+		}
+	}
+}
+
+// Fast-path 64-bit AIR-L integer ALU and comparison step writing in place into `!vec` `regs`.
+// local
+// !caps: (!io !try)
+// !unique: regs: (!vec any)
+func xaireStepFastLInst(fi []any, fn []any, blk []any, finsts []any, ninsts int64, pc int64, regs []any, blks []any, fuel int64, cyc int64, st XaaeState) any {
+	fop := alAt(fi, 0)
+	dsl := alAt(fi, 1)
+	o0 := alAt(fi, 2)
+	o1 := alAt(fi, 3)
+	v0 := func() any { if alTruthy(fixnump(o0)) { return alAt(regs, o0) }; return o0 }()
+	v1 := func() any { if alTruthy(fixnump(o1)) { return alAt(regs, o1) }; return o1 }()
+	if (pairp(v0) &&
+		alEq(alHead(v0), alSym("xaire-i64")) &&
+		pairp(v1) &&
+		alEq(alHead(v1), alSym("xaire-i64"))) {
+		ia := alHead(alTail(v0))
+		ib := alHead(alTail(v1))
+		if (fop <= 30) {
+			r := func() any {
+				__xar_case_k := fop
+				switch __xar_case_k {
+				case 28:
+					return xaireMkI64((ia + ib))
+				case 29:
+					return xaireMkI64((ia - ib))
+				default:
+					return xaireMkI64((ia * ib))
+				}
+			}()
+			return xaireStepFastInst(
+				fn,
+				blk,
+				finsts,
+				ninsts,
+				alWrap((pc + 1)),
+				alPut(regs, dsl, r),
+				blks,
+				alWrap((fuel - 1)),
+				alWrap((cyc + 1)),
+				st,
+			)
+		} else {
+			b := func() any {
+				__xar_case_k := fop
+				switch __xar_case_k {
+				case 31:
+					return (ia == ib)
+				case 32:
+					return (!(ia == ib))
+				case 33:
+					return (ia < ib)
+				case 34:
+					return (ia <= ib)
+				case 35:
+					return (ia > ib)
+				default:
+					return (ia >= ib)
+				}
+			}()
+			return xaireStepFastInst(
+				fn,
+				blk,
+				finsts,
+				ninsts,
+				alWrap((pc + 1)),
+				alPut(regs, dsl, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+				blks,
+				alWrap((fuel - 1)),
+				alWrap((cyc + 1)),
+				st,
+			)
+		}
+	} else {
+		return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+	}
+}
+
+// Self-tail-recursive hot instruction loop: charges fuel and executes pre-compiled dense opcodes in place on `!vec` `regs`.
+// local
+// !caps: (!io !try)
+// !unique: regs: (!vec any)
+func xaireStepFastInst(fn []any, blk []any, finsts []any, ninsts int64, pc int64, regs []any, blks []any, fuel int64, cyc int64, st XaaeState) any {
+	if (fuel <= 0) {
+		return alValues([]any{alSym("trap"), "fuel", "fuel limit exhausted"}, xaireStTc(st))
+	} else if (pc >= ninsts) {
+		return xaireStepFastTerm(fn, blk, pc, regs, blks, fuel, cyc, st)
+	} else {
+		fi := alAt(finsts, pc)
+		if (fi == nil) {
+			return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+		} else {
+			fop := alAt(fi, 0)
+			if (fop >= 28) {
+				return xaireStepFastLInst(fi, fn, blk, finsts, ninsts, pc, regs, blks, fuel, cyc, st)
+			} else {
+				dsl := alAt(fi, 1)
+				a0 := alAt(fi, 2)
+				a1 := alAt(fi, 3)
+				__xar_case_k := fop
+				switch __xar_case_k {
+				case 1:
+					return xaireStepFastInst(
+						fn,
+						blk,
+						finsts,
+						ninsts,
+						alWrap((pc + 1)),
+						alPut(regs, dsl, a0),
+						blks,
+						alWrap((fuel - 1)),
+						alWrap((cyc + 1)),
+						st,
+					)
+				case 2, 3, 4, 5, 6:
+					v0 := alAt(regs, a0)
+					v1 := alAt(regs, a1)
+					if (numberp(v0) && numberp(v1) && ((fop < 5) || (!(v1 == 0)))) {
+						r := func() any {
+							__xar_case_k_2 := fop
+							switch __xar_case_k_2 {
+							case 2:
+								return (v0 + v1)
+							case 3:
+								return (v0 - v1)
+							case 4:
+								return (v0 * v1)
+							case 5:
+								return alDiv(v0, v1)
+							default:
+								return alMod(v0, v1)
+							}
+						}()
+						if ((xaireStAstk(st) == nil) || alTruthy(xaireFixnumP(r))) {
+							return xaireStepFastInst(
+								fn,
+								blk,
+								finsts,
+								ninsts,
+								alWrap((pc + 1)),
+								alPut(regs, dsl, r),
+								blks,
+								alWrap((fuel - 1)),
+								alWrap((cyc + 1)),
+								st,
+							)
+						} else {
+							return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+						}
+					} else {
+						return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+					}
+				case 7, 8, 9, 10, 11:
+					v0 := alAt(regs, a0)
+					v1 := alAt(regs, a1)
+					if (numberp(v0) && numberp(v1)) {
+						b := func() any {
+							__xar_case_k_2 := fop
+							switch __xar_case_k_2 {
+							case 7:
+								return (v0 < v1)
+							case 8:
+								return (v0 <= v1)
+							case 9:
+								return (v0 > v1)
+							case 10:
+								return (v0 >= v1)
+							default:
+								return (v0 == v1)
+							}
+						}()
+						return xaireStepFastInst(
+							fn,
+							blk,
+							finsts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(regs, dsl, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+							blks,
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+					}
+				case 12, 13, 14, 15, 16, 17, 18, 19:
+					v0 := alAt(regs, a0)
+					v1 := alAt(regs, a1)
+					if (alTruthy(xaireFixnumP(v0)) && alTruthy(xaireFixnumP(v1))) {
+						r := func() any {
+							__xar_case_k_2 := fop
+							switch __xar_case_k_2 {
+							case 12:
+								return alWrap((v0 + v1))
+							case 13:
+								return alWrap((v0 - v1))
+							case 14:
+								return alWrap((v0 * v1))
+							case 15:
+								return (v0 & v1)
+							case 16:
+								return (v0 | v1)
+							case 17:
+								return (v0 ^ v1)
+							case 18:
+								return alWrap(alShl(v0, (v1 & 63)))
+							default:
+								return alShr(v0, (v1 & 63))
+							}
+						}()
+						return xaireStepFastInst(
+							fn,
+							blk,
+							finsts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(regs, dsl, r),
+							blks,
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+					}
+				case 20, 21, 22, 23, 24:
+					v0 := alAt(regs, a0)
+					v1 := alAt(regs, a1)
+					if (alTruthy(xaireFixnumP(v0)) && alTruthy(xaireFixnumP(v1))) {
+						b := func() any {
+							__xar_case_k_2 := fop
+							switch __xar_case_k_2 {
+							case 20:
+								return (v0 == v1)
+							case 21:
+								return (v0 < v1)
+							case 22:
+								return (v0 <= v1)
+							case 23:
+								return (v0 > v1)
+							default:
+								return (v0 >= v1)
+							}
+						}()
+						return xaireStepFastInst(
+							fn,
+							blk,
+							finsts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(regs, dsl, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+							blks,
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+					}
+				case 25, 26:
+					v0 := alAt(regs, a0)
+					v1 := alAt(regs, a1)
+					if ((!(alEq(v0, xaireMissingOperand))) &&
+						(!(alEq(v1, xaireMissingOperand))) &&
+						(!pairp(v0)) &&
+						(!pairp(v1))) {
+						b := func() any { if (fop == 25) { return alEq(v0, v1) }; return (!(alEq(v0, v1))) }()
+						return xaireStepFastInst(
+							fn,
+							blk,
+							finsts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(regs, dsl, func() any { if alTruthy(b) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+							blks,
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+					}
+				default:
+					v0 := alAt(regs, a0)
+					if ((!(alEq(v0, xaireMissingOperand))) && (!pairp(v0))) {
+						return xaireStepFastInst(
+							fn,
+							blk,
+							finsts,
+							ninsts,
+							alWrap((pc + 1)),
+							alPut(regs, dsl, func() any { if (v0 == nil) { return []any{alSym("xaire-b1"), true} }; return []any{alSym("xaire-b1"), nil} }()),
+							blks,
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st,
+						)
+					} else {
+						return xaireStepSlowInst(alAt(alAt(blk, 3), pc), fn, blk, pc, regs, fuel, cyc, st)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Transfers control along a pre-resolved `br`/`jump` edge, binding 0..3 edge parameters in parallel on `!vec` `regs`.
+// local
+// !caps: (!io !try)
+// !unique: regs: (!vec any)
+func xaireStepFastEdge(fn []any, blk []any, pc int64, regs []any, blks []any, fuel int64, cyc int64, st XaaeState, bid int64, ps []any, as []any) any {
+	np := alLen(ps)
+	tblk := alAt(blks, bid)
+	__xar_case_k := np
+	switch __xar_case_k {
+	case 0:
+		nf := alAt(tblk, 5)
+		return xaireStepFastInst(
+			fn,
+			tblk,
+			nf,
+			alLen(nf),
+			0,
+			regs,
+			blks,
+			alWrap((fuel - 1)),
+			alWrap((cyc + 1)),
+			st,
+		)
+	case 1:
+		v0 := alAt(regs, alAt(as, 0))
+		if alEq(v0, xaireMissingOperand) {
+			return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+		} else {
+			nf := alAt(tblk, 5)
+			return xaireStepFastInst(
+				fn,
+				tblk,
+				nf,
+				alLen(nf),
+				0,
+				alPut(regs, alAt(ps, 0), v0),
+				blks,
+				alWrap((fuel - 1)),
+				alWrap((cyc + 1)),
+				st,
+			)
+		}
+	case 2:
+		v0 := alAt(regs, alAt(as, 0))
+		v1 := alAt(regs, alAt(as, 1))
+		if (alEq(v0, xaireMissingOperand) || alEq(v1, xaireMissingOperand)) {
+			return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+		} else {
+			nf := alAt(tblk, 5)
+			return xaireStepFastInst(
+				fn,
+				tblk,
+				nf,
+				alLen(nf),
+				0,
+				alPut(alPut(regs, alAt(ps, 0), v0), alAt(ps, 1), v1),
+				blks,
+				alWrap((fuel - 1)),
+				alWrap((cyc + 1)),
+				st,
+			)
+		}
+	default:
+		v0 := alAt(regs, alAt(as, 0))
+		v1 := alAt(regs, alAt(as, 1))
+		v2 := alAt(regs, alAt(as, 2))
+		if (alEq(v0, xaireMissingOperand) ||
+			alEq(v1, xaireMissingOperand) ||
+			alEq(v2, xaireMissingOperand)) {
+			return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+		} else {
+			nf := alAt(tblk, 5)
+			return xaireStepFastInst(
+				fn,
+				tblk,
+				nf,
+				alLen(nf),
+				0,
+				alPut(alPut(alPut(regs, alAt(ps, 0), v0), alAt(ps, 1), v1), alAt(ps, 2), v2),
+				blks,
+				alWrap((fuel - 1)),
+				alWrap((cyc + 1)),
+				st,
+			)
+		}
+	}
+}
+
+// Binds 0..3 tail-call arguments into callee's fresh or reused register file `!vec` for both func and entry params.
+// local
+// !unique: r0: (!vec any), -> (!vec any)
+func xaireWriteTcallRegs(r0 []any, fps []any, eps []any, na int64, v0 any, v1 any, v2 any) []any {
+	__xar_case_k := na
+	switch __xar_case_k {
+	case 0:
+		return r0
+	case 1:
+		f0 := alAt(fps, 0)
+		e0 := alAt(eps, 0)
+		if (f0 == e0) {
+			return alNarrow[[]any](alPut(r0, f0, v0))
+		} else {
+			return alNarrow[[]any](alPut(alPut(r0, f0, v0), e0, v0))
+		}
+	case 2:
+		f0 := alAt(fps, 0)
+		f1 := alAt(fps, 1)
+		e0 := alAt(eps, 0)
+		e1 := alAt(eps, 1)
+		var r1 []any = alPut(alPut(r0, f0, v0), f1, v1) // !unique
+		var r2 []any = func() any { if (f0 == e0) { return r1 }; return alPut(r1, e0, v0) }() // !unique
+		if (f1 == e1) {
+			return r2
+		} else {
+			return alNarrow[[]any](alPut(r2, e1, v1))
+		}
+	default:
+		f0 := alAt(fps, 0)
+		f1 := alAt(fps, 1)
+		f2 := alAt(fps, 2)
+		e0 := alAt(eps, 0)
+		e1 := alAt(eps, 1)
+		e2 := alAt(eps, 2)
+		var r1 []any = alPut(alPut(alPut(r0, f0, v0), f1, v1), f2, v2) // !unique
+		var r2 []any = func() any { if (f0 == e0) { return r1 }; return alPut(r1, e0, v0) }() // !unique
+		var r3 []any = func() any { if (f1 == e1) { return r2 }; return alPut(r2, e1, v1) }() // !unique
+		if (f2 == e2) {
+			return r3
+		} else {
+			return alNarrow[[]any](alPut(r3, e2, v2))
+		}
+	}
+}
+
+// Executes a pre-compiled `tailcall`/`tailcall.u` with zero-allocation `!vec` reuse on self-tailcalls.
+// local
+// !caps: (!io !try)
+// !unique: regs: (!vec any)
+func xaireStepFastTcall(fn []any, blk []any, pc int64, regs []any, fuel int64, cyc int64, st XaaeState, selfP bool, cname string, as []any) any {
+	if ((!(xaireStKstk(st) == nil)) || (!(xaireStAstk(st) == nil))) {
+		return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+	} else {
+		callee0 := func() any { if alTruthy(selfP) { return fn }; return alGet(xaireStFmap(st), cname) }()
+		if (callee0 == nil) {
+			return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+		} else {
+			callee, fmap1 := func() any { if alTruthy(selfP) { return alValues(fn, xaireStFmap(st)) }; return xaireEnsureFn(callee0, xaireStFmap(st)) }()
+			stM := func() any { if alEq(fmap1, xaireStFmap(st)) { return st }; return alPut(st, 16, fmap1) }()
+			if ((!alTruthy(selfP)) && (alAt(callee, 9) == 0)) {
+				return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, stM)
+			} else {
+				eblk := alAt(callee, 8)
+				fps := alAt(callee, 11)
+				eps := alAt(eblk, 7)
+				na := alLen(as)
+				if ((!(na == alLen(fps))) || (!(na == alLen(eps)))) {
+					return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, stM)
+				} else {
+					v0 := func() any { if (na >= 1) { return alAt(regs, alAt(as, 0)) }; return nil }()
+					v1 := func() any { if (na >= 2) { return alAt(regs, alAt(as, 1)) }; return nil }()
+					v2 := func() any { if (na >= 3) { return alAt(regs, alAt(as, 2)) }; return nil }()
+					miss := (((na >= 1) && alEq(v0, xaireMissingOperand)) ||
+						((na >= 2) && alEq(v1, xaireMissingOperand)) ||
+						((na >= 3) && alEq(v2, xaireMissingOperand)))
+					if alTruthy(miss) {
+						return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, stM)
+					} else {
+						nf := alAt(eblk, 5)
+						st2 := func() any { if (xaireStCurClo(stM) == nil) { return stM }; return alPut(stM, 21, nil) }()
+						var r2 []any = xaireWriteTcallRegs(
+							func() any { if alTruthy(selfP) { return xaireClearRegs(regs, alAt(callee, 9)) }; return xaireNewRegsMut(alAt(callee, 9), alAt(callee, 10)) }(),
+							fps,
+							eps,
+							na,
+							v0,
+							v1,
+							v2,
+						) // !unique
+						return xaireStepFastInst(
+							callee,
+							eblk,
+							nf,
+							alLen(nf),
+							0,
+							r2,
+							alAt(callee, 12),
+							alWrap((fuel - 1)),
+							alWrap((cyc + 1)),
+							st2,
+						)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Fast-path terminator step: follows pre-compiled `br`, `jump` and `tailcall*` edges directly via block IDs.
+// local
+// !caps: (!io !try)
+// !unique: regs: (!vec any)
+func xaireStepFastTerm(fn []any, blk []any, pc int64, regs []any, blks []any, fuel int64, cyc int64, st XaaeState) any {
+	ft := alAt(blk, 6)
+	if ((ft == nil) || (!(xaireStChkf(st) == nil))) {
+		return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+	} else {
+		__xar_case_k := alAt(ft, 0)
+		switch __xar_case_k {
+		case 1:
+			cnd := alAt(regs, alAt(ft, 1))
+			if alEq(cnd, xaireMissingOperand) {
+				return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+			} else if alTruthy(xaireB1TrueP(cnd)) {
+				return xaireStepFastEdge(fn, blk, pc, regs, blks, fuel, cyc, st, alAt(ft, 2), alAt(ft, 3), alAt(ft, 4))
+			} else {
+				return xaireStepFastEdge(fn, blk, pc, regs, blks, fuel, cyc, st, alAt(ft, 5), alAt(ft, 6), alAt(ft, 7))
+			}
+		case 2:
+			if (alAt(regs, 0) == nil) {
+				return xaireStepFastEdge(fn, blk, pc, regs, blks, fuel, cyc, st, alAt(ft, 1), alAt(ft, 2), alAt(ft, 3))
+			} else {
+				return xaireStepSlowTerm(alAt(blk, 4), fn, blk, pc, regs, fuel, cyc, st)
+			}
+		case 4:
+			return xaireStepFastTcall(fn, blk, pc, regs, fuel, cyc, st, true, alAt(ft, 1), alAt(ft, 2))
+		default:
+			return xaireStepFastTcall(fn, blk, pc, regs, fuel, cyc, st, nil, alAt(ft, 1), alAt(ft, 2))
+		}
 	}
 }
 
@@ -5106,20 +5422,7 @@ func xaireStepLoopFast(fn XaaeAnyList, blk XaaeAnyList, insts []any, ninsts int6
 // local
 // !caps: (!io !try)
 func xaireStepLoop(st XaaeState) any {
-	fn := xaireStFn(st)
-	blk := xaireStBlk(st)
-	insts := nth(3, blk)
-	return xaireStepLoopFast(
-		fn,
-		blk,
-		insts,
-		alLen(insts),
-		xaireStPc(st),
-		xaireStEnv(st),
-		xaireStFuel(st),
-		xaireStCyc(st),
-		st,
-	)
+	return xaireResumeFast(st)
 }
 
 // Coerces a parsed CLI literal argument into the raw AIR-L wrapper expected by an entry parameter's declared type.
@@ -5243,23 +5546,31 @@ func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt *string, cliArgs XaaeAnyList
 			return alListHeadOr(forder, "xa_main")
 		}
 	}()
-	entryFn := alGet(fmap, fname)
-	if (entryFn == nil) {
+	entryFn0 := alGet(fmap, fname)
+	if (entryFn0 == nil) {
 		return []any{alSym("trap"), "user", alCat("function not found: ", fname)}, ""
 	} else {
+		entryFn, fmap1 := xaireEnsureFn(entryFn0, fmap)
 		mdata, mem := xaireMaterializeRawDataLoop(mapKeys(mdata0), mdata0, map[any]any{}, 134217728)
-		fparams := nth(2, entryFn)
+		fparams := alAt(entryFn, 2)
 		cargs := xaireCoerceCliArgs(cliArgs, fparams, nil)
-		bmap := nth(4, entryFn)
-		eblk := alGet(bmap, nth(5, entryFn))
+		eblk := alAt(entryFn, 8)
 		tc0 := xaireTcInit()
 		tc := func() any { if alTruthy(captureIo) { return alPut(tc0, -3, alCons(alSym("capture"), nil)) }; return tc0 }()
-		ok, env1 := xaireBindParamsLoop(fparams, cargs, map[any]any{}, checkFacts, map[any]any{}, mem, fname)
+		ok, env1 := xaireBindParamsLoop(
+	fparams,
+	cargs,
+	xaireNewRegs(alAt(entryFn, 9), alAt(entryFn, 10)),
+	checkFacts,
+	map[any]any{},
+	mem,
+	fname,
+)
 		if (ok == nil) {
 			return env1, ""
 		} else {
 			ok2, env2 := xaireBindParamsLoop(
-	nth(2, eblk),
+	alAt(eblk, 2),
 	cargs,
 	env1,
 	checkFacts,
@@ -5288,7 +5599,7 @@ func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt *string, cliArgs XaaeAnyList
 		fuel,
 		0,
 		mdata,
-		fmap,
+		fmap1,
 		checkFacts,
 		1,
 		0,
@@ -5296,12 +5607,12 @@ func xaireEvalModuleOpts(mod XaaeAnyList, fnNameOpt *string, cliArgs XaaeAnyList
 		nil,
 	},
 )
-				erets := nth(3, entryFn)
+				erets := alAt(entryFn, 3)
 				en := xaireListLen(erets)
 				fres := func() any {
 					if (pairp(res) &&
 						alEq(alHead(res), alSym("done")) &&
-						(!(alTruthy(xaireVarResultsP(nth(7, entryFn))))) &&
+						(!(alTruthy(xaireVarResultsP(alAt(entryFn, 7))))) &&
 						(en >= 1) &&
 						(xaireListLen(alTail(res)) < en)) {
 						return alCons(alSym("done"), xaireFitMvVals(alTail(res), en, nil))

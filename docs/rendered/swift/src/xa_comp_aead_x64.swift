@@ -1570,8 +1570,15 @@ private func xaAeadGcmTailOnto(_ acc: Any?, _ nr: Any?, _ p: Any?) -> Any? {
         subRi(1, 16),
         jmp(p + "_bulk1"),
         label(p + "_rem"),
+        movRm(8, 4, 272),
+        movRm(0, 8, 104),
         cmpRi(1, 0),
+        jcc("ne", p + "_rem_go"),
+        cmpRi(9, 0),
+        jcc("ne", p + "_payload_done"),
+        cmpRi(0, 0),
         jcc("e", p + "_payload_done"),
+        label(p + "_rem_go"),
         movdquXm(12, 4, 304),
         padddXx(11, 12),
         movdqaXx(0, 11),
@@ -1584,6 +1591,8 @@ private func xaAeadGcmTailOnto(_ acc: Any?, _ nr: Any?, _ p: Any?) -> Any? {
         pxorXx(1, 1),
         movdquMx(4, 288, 1),
         xorRr(10, 10),
+        cmpRi(1, 0),
+        jcc("e", p + "_rem_tail"),
         label(p + "_rem_lp"),
         movzxRm8(0, 6, 0),
         movRr(11, 4),
@@ -1603,6 +1612,25 @@ private func xaAeadGcmTailOnto(_ acc: Any?, _ nr: Any?, _ p: Any?) -> Any? {
         addRi(10, 1),
         cmpRr(10, 1),
         jcc("b", p + "_rem_lp"),
+        label(p + "_rem_tail"),
+        cmpRi(9, 0),
+        jcc("ne", p + "_rem_gh"),
+        movRm(8, 4, 272),
+        movRm(0, 8, 104),
+        cmpRi(0, 0),
+        jcc("e", p + "_rem_gh"),
+        andRi(0, 255),
+        movRr(11, 4),
+        addRi(11, 256),
+        addRr(11, 10),
+        movzxRm8(8, 11, 0),
+        xorRr(8, 0),
+        movMr8(2, 0, 8),
+        movRr(11, 4),
+        addRi(11, 288),
+        addRr(11, 10),
+        movMr8(11, 0, 8),
+        label(p + "_rem_gh"),
         movdquXm(0, 4, 288)
     )
     return xaAeadGhashBlock(a6, 0)
@@ -1808,6 +1836,13 @@ private func xaRtAeadGcmOnto(_ acc: Any?, _ nr: Any?, _ name: Any?, _ p: Any?) -
         label(p + "_payload_done"),
         movRm(8, 4, 272),
         movRm(0, 8, 40),
+        cmpRi(9, 0),
+        jcc("ne", p + "_len_nt"),
+        movRm(10, 8, 104),
+        cmpRi(10, 0),
+        jcc("e", p + "_len_nt"),
+        addRi(0, 1),
+        label(p + "_len_nt"),
         shlRi(0, 3),
         movMr(4, 256, 0),
         movRm(0, 8, 24),
@@ -3701,6 +3736,8 @@ func xaRtAeadNeededP(_ rtNames: Any?) -> Any? {
         (xaSbHasP("rt_fbip_secret_slot_aead_seal_into", rtNames)) != nil ||
         (xaSbHasP("rt_b_secret_slot_aead_open_into", rtNames)) != nil ||
         (xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames)) != nil ||
+        (xaSbHasP("rt_b_secret_slot_tls13_seal", rtNames)) != nil ||
+        (xaSbHasP("rt_b_secret_slot_tls13_open", rtNames)) != nil ||
         (xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames)) != nil ||
         (xaSbHasP("rt_b_secret_slot_hmac_into", rtNames)) != nil ||
         (xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames)) != nil ||

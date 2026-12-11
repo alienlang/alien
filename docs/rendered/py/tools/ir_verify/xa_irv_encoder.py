@@ -9,10 +9,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -22,12 +22,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -154,13 +154,19 @@ def xav_gen_sib_for_base(base: int, idxs: XaiIntList, acc: list[Any]) -> list[An
         __th_15 = cons([187, 13, base, idx], __th_14)
         __th_16 = cons([188, base, idx, 2], __th_15)
         __th_17 = cons([188, base, idx, 15], __th_16)
-        __th_18 = cons([190, base, idx, 3, 0, 26], __th_17)
-        __th_19 = cons([190, base, idx, 14, 0, 23], __th_18)
-        __th_20 = cons([196, 0, base, idx, 0, 0], __th_19)
-        __th_21 = cons([196, 15, base, idx, 0, 3], __th_20)
-        __th_22 = cons([197, 8, base, idx, 0, 2], __th_21)
-        __th_23 = cons([197, 7, base, idx, 0, 1], __th_22)
-        return xav_gen_sib_for_base(base, tail(idxs), __th_23)
+        __th_18 = cons([246, 0, base, idx], __th_17)
+        __th_19 = cons([246, 15, base, idx], __th_18)
+        __th_20 = cons([247, 0, base, idx], __th_19)
+        __th_21 = cons([247, 12, base, idx], __th_20)
+        __th_22 = cons([248, base, idx, 1], __th_21)
+        __th_23 = cons([248, base, idx, 14], __th_22)
+        __th_24 = cons([190, base, idx, 3, 0, 26], __th_23)
+        __th_25 = cons([190, base, idx, 14, 0, 23], __th_24)
+        __th_26 = cons([196, 0, base, idx, 0, 0], __th_25)
+        __th_27 = cons([196, 15, base, idx, 0, 3], __th_26)
+        __th_28 = cons([197, 8, base, idx, 0, 2], __th_27)
+        __th_29 = cons([197, 7, base, idx, 0, 1], __th_28)
+        return xav_gen_sib_for_base(base, tail(idxs), __th_29)
 
 # Sweep all SIB indexed load/store opcodes (40..45, 187, 188, 190, 196, 197) across tricky bases and non-rsp indices.
 def xav_gen_sib_all(bases: XaiIntList, idxs: XaiIntList, acc: list[Any]) -> list[Any]:
@@ -325,26 +331,30 @@ def xav_gen_r5_ops(ccs: XaiStrList, a0: list[Any]) -> list[Any]:
     __th_3 = xav_gen_cross(141, [regs16], __th_2)
     __th_4 = xav_gen_cross(142, [tb, ds, [-1, -2147483648, 0, 127, 2147483647]], __th_3)
     __th_5 = xav_gen_cross(143, [[0, 8, 15], tb, ds], __th_4)
-    __th_6 = xav_gen_cross(144, [tb, ds, [0, 3, 4, 5, 8, 12, 15]], __th_5)
-    __th_7 = xav_gen_cross(145, [[8, 16, 32], [0, 5, 8, 15], regs16], __th_6)
-    __th_8 = xav_gen_cross(148, [dst, [0, 3, 4, 5, 12, 13], ti, [0, 1, 2, 3], ids], __th_7)
-    __th_9 = xav_gen_cross(150, [[0, 8, 4096, 65496, 63424, 2147483647], [-1, -2147483648, 0, 2147483647, 7]], __th_8)
-    __th_10 = xav_gen_cross(40, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_9)
-    __th_11 = xav_gen_cross(41, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_10)
-    __th_12 = xav_gen_cross(42, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_11)
-    __th_13 = xav_gen_cross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_12)
-    __th_14 = xav_gen_cross(44, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_13)
-    __th_15 = xav_gen_cross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_14)
-    __th_16 = xav_gen_cross(187, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_15)
-    __th_17 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_16)
-    __th_18 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids, [23, 24, 25, 26, 27]], __th_17)
-    __th_19 = xav_gen_cross(120, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_18)
-    __th_20 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_19)
-    __th_21 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_20)
-    __th_22 = xav_gen_cross(210, [[0, 7, 8, 15], [0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], vds, [0, 3], [0, 1, 2, 3]], __th_21)
-    __th_23 = xav_gen_cross(211, [[0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], [0, 7, 8, 15], vds, [0, 3], [0, 1, 2, 3]], __th_22)
-    __th_24 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_23)
-    __th_25 = xav_gen_rr_ops([
+    __th_6 = xav_gen_cross(245, [[0, 8, 15], tb, ds], __th_5)
+    __th_7 = xav_gen_cross(144, [tb, ds, [0, 3, 4, 5, 8, 12, 15]], __th_6)
+    __th_8 = xav_gen_cross(145, [[8, 16, 32], [0, 5, 8, 15], regs16], __th_7)
+    __th_9 = xav_gen_cross(148, [dst, [0, 3, 4, 5, 12, 13], ti, [0, 1, 2, 3], ids], __th_8)
+    __th_10 = xav_gen_cross(150, [[0, 8, 4096, 65496, 63424, 2147483647], [-1, -2147483648, 0, 2147483647, 7]], __th_9)
+    __th_11 = xav_gen_cross(40, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_10)
+    __th_12 = xav_gen_cross(41, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_11)
+    __th_13 = xav_gen_cross(42, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_12)
+    __th_14 = xav_gen_cross(43, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_13)
+    __th_15 = xav_gen_cross(44, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_14)
+    __th_16 = xav_gen_cross(45, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_15)
+    __th_17 = xav_gen_cross(187, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_16)
+    __th_18 = xav_gen_cross(188, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_17)
+    __th_19 = xav_gen_cross(246, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_18)
+    __th_20 = xav_gen_cross(247, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_19)
+    __th_21 = xav_gen_cross(248, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids], __th_20)
+    __th_22 = xav_gen_cross(190, [[0, 4, 5, 12, 13], [1, 5, 12, 15], dst, ids, [23, 24, 25, 26, 27]], __th_21)
+    __th_23 = xav_gen_cross(120, [dst, [0, 4, 5, 12, 13], [1, 5, 12, 15], ids], __th_22)
+    __th_24 = xav_gen_cross(196, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_23)
+    __th_25 = xav_gen_cross(197, [[0, 7, 8, 15], [0, 4, 5, 12, 13], [1, 5, 12, 15], ids, [0, 1, 2, 3]], __th_24)
+    __th_26 = xav_gen_cross(210, [[0, 7, 8, 15], [0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], vds, [0, 3], [0, 1, 2, 3]], __th_25)
+    __th_27 = xav_gen_cross(211, [[0, 4, 5, 8, 12, 13], [0, 1, 5, 8, 12, 13], [0, 7, 8, 15], vds, [0, 3], [0, 1, 2, 3]], __th_26)
+    __th_28 = xav_gen_sse_mem(151, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_27)
+    __th_29 = xav_gen_rr_ops([
         152,
         153,
         154,
@@ -374,25 +384,25 @@ def xav_gen_r5_ops(ccs: XaiStrList, a0: list[Any]) -> list[Any]:
         240,
         241,
         242
-    ], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_24)
-    __th_26 = xav_gen_cross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], __th_25)
-    __th_27 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_26)
-    __th_28 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_27)
-    __th_29 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_28)
-    __th_30 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_29)
-    __th_31 = xav_gen_cross(163, [regs16, regs16], __th_30)
-    __th_32 = xav_gen_rr_ops([164, 165, 166, 167, 168, 169, 170, 173], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_31)
-    __th_33 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_32)
-    __th_34 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_33)
-    __th_35 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_34)
-    __th_36 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_35)
-    __th_37 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_36)
-    __th_38 = xav_gen_cross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_37)
-    __th_39 = xav_gen_cross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_38)
-    __th_40 = xav_gen_rr_ops([214], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0), cons(9, 9)], __th_39)
-    __th_41 = xav_gen_fpx_ops(__th_40)
-    __th_42 = xav_gen_cross(177, [regs16], __th_41)
-    return xav_gen_cross(178, [regs16], __th_42)
+    ], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_28)
+    __th_30 = xav_gen_cross(239, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 1, 2, 3]], __th_29)
+    __th_31 = xav_gen_cross(155, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 14, 27, 177, 255]], __th_30)
+    __th_32 = xav_gen_cross(157, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 4, 8, 12, 16, 255]], __th_31)
+    __th_33 = xav_gen_cross(161, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_32)
+    __th_34 = xav_gen_cross(162, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_33)
+    __th_35 = xav_gen_cross(163, [regs16, regs16], __th_34)
+    __th_36 = xav_gen_rr_ops([164, 165, 166, 167, 168, 169, 170, 173], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0)], __th_35)
+    __th_37 = xav_gen_sse_mem(171, [0, 7, 8, 12, 15], [0, 4, 5, 12, 13], [0, 16, -16, 256], __th_36)
+    __th_38 = xav_gen_cross(172, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_37)
+    __th_39 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_38)
+    __th_40 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_39)
+    __th_41 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], __th_40)
+    __th_42 = xav_gen_cross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_41)
+    __th_43 = xav_gen_cross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], __th_42)
+    __th_44 = xav_gen_rr_ops([214], [cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0), cons(9, 9)], __th_43)
+    __th_45 = xav_gen_fpx_ops(__th_44)
+    __th_46 = xav_gen_cross(177, [regs16], __th_45)
+    return xav_gen_cross(178, [regs16], __th_46)
 
 # Exercise both REX/VEX extension bits and each VEX.vvvv extension independently.
 # local

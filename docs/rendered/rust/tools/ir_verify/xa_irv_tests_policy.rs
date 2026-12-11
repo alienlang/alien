@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 83 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -243,6 +243,24 @@ fn xav_pol_pos_cases() -> Vec<Val> {
                 vec![4, 7, 0],
                 vec![4, 6, 0],
                 vec![9, "rt_ffi_read_u8"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ])
+        ],
+        vec![
+            "v1-pos-strict-u64-helpers",
+            true,
+            xav_pol_dump("xfn_v1p7", 0, vec![
+                vec![0, "xfn_v1p7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![9, "rt_w1d_val_to_low_u64"],
+                vec![1, 7, 0],
+                vec![9, "rt_w1d_u64_to_val"],
+                vec![15, 0, "rt_clo_u64_add"],
+                vec![11, 0, 4],
                 vec![1, 4, 5],
                 vec![19, 5],
                 vec![21]
@@ -7839,6 +7857,175 @@ fn xav_pol_neg_vscr_cases() -> Vec<Val> {
     ]
 }
 
+/// Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
+/// capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
+// local
+fn xav_pol_neg_r360_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "r360-neg-i64-bit-raw-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n1", 1, vec![
+                vec![0, "xfn_r360n1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![20, 7],
+                vec![4, 7, 16],
+                vec![9, "rt_b_i64_bit_raw"],
+                vec![3, 5, -16, 0],
+                vec![4, 7, 7],
+                vec![9, "rt_b_str"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "r360-neg-cmp-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n2", 1, vec![
+                vec![0, "xfn_r360n2"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![20, 7],
+                vec![4, 7, 8],
+                vec![4, 6, 16],
+                vec![9, "rt_cmp"],
+                vec![3, 5, -16, 0],
+                vec![4, 7, 7],
+                vec![9, "rt_b_str"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "r360-neg-f64-unbox-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n3", 1, vec![
+                vec![0, "xfn_r360n3"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![20, 7],
+                vec![4, 7, 8],
+                vec![9, "rt_f64_unbox"],
+                vec![3, 5, -16, 0],
+                vec![4, 7, 7],
+                vec![9, "rt_b_str"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "r360-neg-arena-enter-gc-forge",
+            None,
+            xav_pol_dump("xfn_r360n4", 1, vec![
+                vec![0, "xfn_r360n4"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 1],
+                vec![20, 7],
+                vec![9, "rt_arena_enter"],
+                vec![3, 5, -16, 0],
+                vec![4, 7, 7],
+                vec![9, "rt_b_str"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        vec![
+            "r360-neg-strict-secret-slot-random",
+            true,
+            xav_pol_dump("xfn_r360n5", 0, vec![
+                vec![0, "xfn_r360n5"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 256],
+                vec![9, "rt_b_secret_slot_random"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_secret_slot_random"
+        ],
+        vec![
+            "r360-neg-strict-make-pid",
+            true,
+            xav_pol_dump("xfn_r360n6", 0, vec![
+                vec![0, "xfn_r360n6"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 8],
+                vec![9, "rt_b_make_pid"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden effectful runtime routine under --strict-unpriv: rt_b_make_pid"
+        ],
+        vec![
+            "r360-neg-strict-clo-pal-mmap",
+            true,
+            xav_pol_dump("xfn_r360n7", 0, vec![
+                vec![0, "xfn_r360n7"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![15, 0, "rt_clo_pal_mmap"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "forbidden lea-rip of effectful builtin closure under --strict-unpriv: rt_clo_pal_mmap"
+        ],
+        vec![
+            "r360-neg-tiera-fbip-lib",
+            None,
+            xav_pol_dump("xfn_r360n8", 0, vec![
+                vec![0, "xfn_r360n8"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 0],
+                vec![9, "rt_fbip_lib_init"],
+                vec![4, 0, 7],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "non-user-callable runtime routine: rt_fbip_lib_init"
+        ],
+        vec![
+            "r360-neg-raw-map-get-raw",
+            None,
+            xav_pol_dump("xfn_r360n9", 0, vec![
+                vec![0, "xfn_r360n9"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![4, 7, 4098],
+                vec![4, 6, 7],
+                vec![9, "rt_b_map_get_raw"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "raw/unboxed value passed in rdi to rt_b_map_get_raw"
+        ]
+    ]
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
@@ -7941,7 +8128,10 @@ pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
                                                                     xav_pol_neg_link_adr_cases(),
                                                                     append(
                                                                         xav_pol_neg_vscr_cases(),
-                                                                        append(xav_pol_neg_vscr_ext_cases(), xav_pol_neg_r191_low4_cases())
+                                                                        append(
+                                                                            xav_pol_neg_vscr_ext_cases(),
+                                                                            append(xav_pol_neg_r191_low4_cases(), xav_pol_neg_r360_cases())
+                                                                        )
                                                                     )
                                                                 )
                                                             )

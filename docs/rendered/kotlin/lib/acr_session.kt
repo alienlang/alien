@@ -205,7 +205,8 @@ object AcrSession {
         }
     }
 
-    // Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+    // Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
+    // immediately if the peer is already dead with its DOWN previously consumed.
     // !caps: !actors
     private fun <A, B> sessionSpend(endpoint: SessionPeer<A, B>): Boolean {
         val owner = endpoint.local
@@ -241,31 +242,77 @@ object AcrSession {
             if (dead != null) {
                 return null
             } else {
-                val __msg = alRecv() // recv-match
-                when {
-                    __msg is SessionWire.Sessionack && __msg.from == peer -> {
-                        val from = __msg.from
-                        val count = __msg.count
-                        if (count > 1L) {
-                            send(owner, SessionWire.Sessionack(from, count - 1L))
+                val fast = run {
+                    val __msg = alRecvTimeout(0L) // recv-match
+                    if (__msg == null) {
+                        "none"
+                    } else {
+                        when {
+                            __msg is SessionWire.Sessionack && __msg.from == peer -> {
+                                val from = __msg.from
+                                val count = __msg.count
+                                if (count > 1L) {
+                                    send(owner, SessionWire.Sessionack(from, count - 1L))
+                                }
+                                "ok"
+                            }
+                            __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                                val from = __msg.from
+                                val reason = __msg.reason
+                                send(owner, SessionWire.Sessionpeerdown(from, reason))
+                                "dead"
+                            }
+                            __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                                val from = __msg[1]
+                                val reason = __msg[2]
+                                sessionDrainAcks(peer)
+                                send(owner, SessionWire.Sessionpeerdown(from, reason))
+                                "dead"
+                            }
+                            else -> {
+                                null
+                            }
                         }
+                    }
+                }
+                when {
+                    fast == "ok" -> {
                         return true
                     }
-                    __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
-                        val from = __msg.from
-                        val reason = __msg.reason
-                        send(owner, SessionWire.Sessionpeerdown(from, reason))
+                    fast == "dead" -> {
                         return null
                     }
-                    __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
-                        val from = __msg[1]
-                        val reason = __msg[2]
-                        sessionDrainAcks(peer)
-                        send(owner, SessionWire.Sessionpeerdown(from, reason))
+                    !__acr_rt_pid_alive(peer) -> {
                         return null
                     }
                     else -> {
-                        error("non-exhaustive")
+                        val __msg = alRecv() // recv-match
+                        when {
+                            __msg is SessionWire.Sessionack && __msg.from == peer -> {
+                                val from = __msg.from
+                                val count = __msg.count
+                                if (count > 1L) {
+                                    send(owner, SessionWire.Sessionack(from, count - 1L))
+                                }
+                                return true
+                            }
+                            __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                                val from = __msg.from
+                                val reason = __msg.reason
+                                send(owner, SessionWire.Sessionpeerdown(from, reason))
+                                return null
+                            }
+                            __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                                val from = __msg[1]
+                                val reason = __msg[2]
+                                sessionDrainAcks(peer)
+                                send(owner, SessionWire.Sessionpeerdown(from, reason))
+                                return null
+                            }
+                            else -> {
+                                error("non-exhaustive")
+                            }
+                        }
                     }
                 }
             }
@@ -294,33 +341,79 @@ object AcrSession {
         if (!(self() == owner)) {
             return SessionClosed("not-owner")
         } else {
-            val __msg = alRecv() // recv-match
+            val queued = run {
+                val __msg = alRecvTimeout(0L) // recv-match
+                if (__msg == null) {
+                    null
+                } else {
+                    when {
+                        __msg is SessionWire.Sessiondata && __msg.from == peer -> {
+                            val from = __msg.from
+                            val value = __msg.value
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            SessionReply(value)
+                        }
+                        __msg is SessionWire.Select && __msg.from == peer -> {
+                            val from = __msg.from
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            SessionClosed("protocol")
+                        }
+                        __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                            val from = __msg.from
+                            val reason = __msg.reason
+                            sessionDrainAcks(peer)
+                            SessionClosed(reason)
+                        }
+                        __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                            val from = __msg[1]
+                            val reason = __msg[2]
+                            sessionDrainAcks(peer)
+                            SessionClosed(reason)
+                        }
+                        else -> {
+                            null
+                        }
+                    }
+                }
+            }
             when {
-                __msg is SessionWire.Sessiondata && __msg.from == peer -> {
-                    val from = __msg.from
-                    val value = __msg.value
-                    sessionReturnCredit(owner, peer, peerId, cap)
-                    return SessionReply(value)
+                queued != null -> {
+                    return queued
                 }
-                __msg is SessionWire.Select && __msg.from == peer -> {
-                    val from = __msg.from
-                    sessionReturnCredit(owner, peer, peerId, cap)
-                    return SessionClosed("protocol")
-                }
-                __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
-                    val from = __msg.from
-                    val reason = __msg.reason
+                !__acr_rt_pid_alive(peer) -> {
                     sessionDrainAcks(peer)
-                    return SessionClosed(reason)
-                }
-                __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
-                    val from = __msg[1]
-                    val reason = __msg[2]
-                    sessionDrainAcks(peer)
-                    return SessionClosed(reason)
+                    return SessionClosed("closed")
                 }
                 else -> {
-                    error("non-exhaustive")
+                    val __msg = alRecv() // recv-match
+                    when {
+                        __msg is SessionWire.Sessiondata && __msg.from == peer -> {
+                            val from = __msg.from
+                            val value = __msg.value
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            return SessionReply(value)
+                        }
+                        __msg is SessionWire.Select && __msg.from == peer -> {
+                            val from = __msg.from
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            return SessionClosed("protocol")
+                        }
+                        __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                            val from = __msg.from
+                            val reason = __msg.reason
+                            sessionDrainAcks(peer)
+                            return SessionClosed(reason)
+                        }
+                        __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                            val from = __msg[1]
+                            val reason = __msg[2]
+                            sessionDrainAcks(peer)
+                            return SessionClosed(reason)
+                        }
+                        else -> {
+                            error("non-exhaustive")
+                        }
+                    }
                 }
             }
         }
@@ -347,81 +440,190 @@ object AcrSession {
         if (!(self() == owner)) {
             return SessionClosed("not-owner")
         } else {
-            val __msg = alRecv() // recv-match
+            val queued = run {
+                val __msg = alRecvTimeout(0L) // recv-match
+                if (__msg == null) {
+                    null
+                } else {
+                    when {
+                        __msg is SessionWire.Select && __msg.from == peer -> {
+                            val from = __msg.from
+                            val right = __msg.right
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            Offer(right)
+                        }
+                        __msg is SessionWire.Sessiondata && __msg.from == peer -> {
+                            val from = __msg.from
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            SessionClosed("protocol")
+                        }
+                        __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                            val from = __msg.from
+                            val reason = __msg.reason
+                            sessionDrainAcks(peer)
+                            SessionClosed(reason)
+                        }
+                        __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                            val from = __msg[1]
+                            val reason = __msg[2]
+                            sessionDrainAcks(peer)
+                            SessionClosed(reason)
+                        }
+                        else -> {
+                            null
+                        }
+                    }
+                }
+            }
             when {
-                __msg is SessionWire.Select && __msg.from == peer -> {
-                    val from = __msg.from
-                    val right = __msg.right
-                    sessionReturnCredit(owner, peer, peerId, cap)
-                    return Offer(right)
+                queued != null -> {
+                    return queued
                 }
-                __msg is SessionWire.Sessiondata && __msg.from == peer -> {
-                    val from = __msg.from
-                    sessionReturnCredit(owner, peer, peerId, cap)
-                    return SessionClosed("protocol")
-                }
-                __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
-                    val from = __msg.from
-                    val reason = __msg.reason
+                !__acr_rt_pid_alive(peer) -> {
                     sessionDrainAcks(peer)
-                    return SessionClosed(reason)
-                }
-                __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
-                    val from = __msg[1]
-                    val reason = __msg[2]
-                    sessionDrainAcks(peer)
-                    return SessionClosed(reason)
+                    return SessionClosed("closed")
                 }
                 else -> {
-                    error("non-exhaustive")
+                    val __msg = alRecv() // recv-match
+                    when {
+                        __msg is SessionWire.Select && __msg.from == peer -> {
+                            val from = __msg.from
+                            val right = __msg.right
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            return Offer(right)
+                        }
+                        __msg is SessionWire.Sessiondata && __msg.from == peer -> {
+                            val from = __msg.from
+                            sessionReturnCredit(owner, peer, peerId, cap)
+                            return SessionClosed("protocol")
+                        }
+                        __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                            val from = __msg.from
+                            val reason = __msg.reason
+                            sessionDrainAcks(peer)
+                            return SessionClosed(reason)
+                        }
+                        __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                            val from = __msg[1]
+                            val reason = __msg[2]
+                            sessionDrainAcks(peer)
+                            return SessionClosed(reason)
+                        }
+                        else -> {
+                            error("non-exhaustive")
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
+    // Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+    // SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
     // !caps: !actors
     private fun <M> sessionJoinPeer(peer: Any? /* pid<M> */): Any? /* Boolean | SessionClosed */ {
-        val __msg = alRecv() // recv-match
+        val step = run {
+            val __msg = alRecvTimeout(0L) // recv-match
+            if (__msg == null) {
+                "empty"
+            } else {
+                when {
+                    __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                        val from = __msg.from
+                        val reason = __msg.reason
+                        sessionDrainAcks(peer)
+                        if (reason == "normal") {
+                            true
+                        } else {
+                            SessionClosed(reason)
+                        }
+                    }
+                    __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                        val from = __msg[1]
+                        val reason = __msg[2]
+                        sessionDrainAcks(peer)
+                        if (reason == "normal") {
+                            true
+                        } else {
+                            SessionClosed(reason)
+                        }
+                    }
+                    __msg is SessionWire.Sessionack && __msg.from == peer -> {
+                        val from = __msg.from
+                        "more"
+                    }
+                    __msg is SessionWire.Sessionpending && __msg.from == peer -> {
+                        val from = __msg.from
+                        "more"
+                    }
+                    __msg is SessionWire.Sessiondata && __msg.from == peer -> {
+                        val from = __msg.from
+                        "more"
+                    }
+                    __msg is SessionWire.Select && __msg.from == peer -> {
+                        val from = __msg.from
+                        "more"
+                    }
+                    else -> {
+                        null
+                    }
+                }
+            }
+        }
         when {
-            __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
-                val from = __msg.from
-                val reason = __msg.reason
+            step == "more" -> {
+                return sessionJoinPeer(peer)
+            }
+            !(step == "empty") -> {
+                return step
+            }
+            !__acr_rt_pid_alive(peer) -> {
                 sessionDrainAcks(peer)
-                if (reason == "normal") {
-                    return true
-                } else {
-                    return SessionClosed(reason)
-                }
-            }
-            __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
-                val from = __msg[1]
-                val reason = __msg[2]
-                sessionDrainAcks(peer)
-                if (reason == "normal") {
-                    return true
-                } else {
-                    return SessionClosed(reason)
-                }
-            }
-            __msg is SessionWire.Sessionack && __msg.from == peer -> {
-                val from = __msg.from
-                return sessionJoinPeer(peer)
-            }
-            __msg is SessionWire.Sessionpending && __msg.from == peer -> {
-                val from = __msg.from
-                return sessionJoinPeer(peer)
-            }
-            __msg is SessionWire.Sessiondata && __msg.from == peer -> {
-                val from = __msg.from
-                return sessionJoinPeer(peer)
-            }
-            __msg is SessionWire.Select && __msg.from == peer -> {
-                val from = __msg.from
-                return sessionJoinPeer(peer)
+                return SessionClosed("closed")
             }
             else -> {
-                error("non-exhaustive")
+                val __msg = alRecv() // recv-match
+                when {
+                    __msg is SessionWire.Sessionpeerdown && __msg.from == peer -> {
+                        val from = __msg.from
+                        val reason = __msg.reason
+                        sessionDrainAcks(peer)
+                        if (reason == "normal") {
+                            return true
+                        } else {
+                            return SessionClosed(reason)
+                        }
+                    }
+                    __msg is List<*> && __msg.size == 3 && __msg[0] == "down" && __msg[1] == peer -> {
+                        val from = __msg[1]
+                        val reason = __msg[2]
+                        sessionDrainAcks(peer)
+                        if (reason == "normal") {
+                            return true
+                        } else {
+                            return SessionClosed(reason)
+                        }
+                    }
+                    __msg is SessionWire.Sessionack && __msg.from == peer -> {
+                        val from = __msg.from
+                        return sessionJoinPeer(peer)
+                    }
+                    __msg is SessionWire.Sessionpending && __msg.from == peer -> {
+                        val from = __msg.from
+                        return sessionJoinPeer(peer)
+                    }
+                    __msg is SessionWire.Sessiondata && __msg.from == peer -> {
+                        val from = __msg.from
+                        return sessionJoinPeer(peer)
+                    }
+                    __msg is SessionWire.Select && __msg.from == peer -> {
+                        val from = __msg.from
+                        return sessionJoinPeer(peer)
+                    }
+                    else -> {
+                        error("non-exhaustive")
+                    }
+                }
             }
         }
     }

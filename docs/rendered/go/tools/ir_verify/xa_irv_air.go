@@ -47,6 +47,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -97,6 +100,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -767,7 +781,10 @@ func xavAirParseBlocksLoop(forms any, bid int64, blks []any, b2i XaiStrIntMap, b
 		return alValues(nil, nil, nil, nil, nil, alCat(fnName, ": malformed block list (dotted tail)"))
 	} else {
 		f := alHead(forms)
-		if (!(pairp(f) && alEqual(xavAirId(alHead(f)), "block") && (xavListLen(f) >= 3))) {
+		if (!(pairp(f) &&
+			alEqual(xavAirId(alHead(f)), "block") &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f))))) {
 			return alValues(nil, nil, nil, nil, nil, alCat(fnName, ": expected (block <name> (<params>...) ...)"))
 		} else {
 			bname := xavAirId(nth(1, f))
@@ -2296,6 +2313,31 @@ func xavAirBuiltinCloNames() XaiStrList {
 		"u8-vec-set-u56",
 		"secret-slot-aead-seal-into",
 		"secret-slot-aead-open-into",
+		"u64",
+		"u64->i64",
+		"u64-not",
+		"u64-bswap",
+		"u64+",
+		"u64-",
+		"u64*",
+		"u64-mulhi",
+		"u64-div",
+		"u64-rem",
+		"u64-add-carry",
+		"u64-sub-borrow",
+		"u64-and",
+		"u64-or",
+		"u64-xor",
+		"u64-shl",
+		"u64-shr",
+		"u64-sar",
+		"u64-rotl",
+		"u64-rotr",
+		"u64=",
+		"u64<",
+		"u64<=",
+		"u64>",
+		"u64>=",
 		"u8-vec-u16-at",
 		"u8-vec-u32-at",
 		"u8-vec-u56-at",
@@ -4372,7 +4414,13 @@ func xavAirItemsPrivilegedP(items any) bool {
 
 // Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass.
 func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
-	if (!(pairp(fform) && alEqual(xavAirId(alHead(fform)), "func") && (xavListLen(fform) >= 6))) {
+	if (!(pairp(fform) &&
+		alEqual(xavAirId(alHead(fform)), "func") &&
+		pairp(alTail(fform)) &&
+		pairp(alTail(alTail(fform))) &&
+		pairp(alTail(alTail(alTail(fform)))) &&
+		pairp(alTail(alTail(alTail(alTail(fform))))) &&
+		pairp(alTail(alTail(alTail(alTail(alTail(fform)))))))) {
 		return nil, "malformed (func ...) form"
 	} else {
 		fnName := xavAirId(nth(1, fform))
@@ -4456,15 +4504,20 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
 								} else if (!(tyErr == nil)) {
 									return nil, tyErr
 								} else {
-									blkM := xavAirIndexBlksM(blks, map[any]any{})
-									eDefd := xavAirP1AddParamPtrs(fparams, map[any]any{})
-									in0 := alPut(map[any]any{}, 0, []any{eDefd, map[any]any{}, map[any]any{}})
-									p1Steps := xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(valTy))
-									p1Err := xavAirP1WlLoop([]any{0}, blkM, b2i, fnEffMap, in0, fnName, p1Steps)
-									if (!(p1Err == nil)) {
-										return nil, p1Err
-									} else {
+									nptrs := xavAirCountPtrVals(valTy)
+									if (nptrs == 0) {
 										return true, "OK"
+									} else {
+										blkM := xavAirIndexBlksM(blks, map[any]any{})
+										eDefd := xavAirP1AddParamPtrs(fparams, map[any]any{})
+										in0 := alPut(map[any]any{}, 0, []any{eDefd, map[any]any{}, map[any]any{}})
+										p1Steps := xavAirP1StepBound(xavListLen(blks), nptrs)
+										p1Err := xavAirP1WlLoop([]any{0}, blkM, b2i, fnEffMap, in0, fnName, p1Steps)
+										if (!(p1Err == nil)) {
+											return nil, p1Err
+										} else {
+											return true, "OK"
+										}
 									}
 								}
 							}

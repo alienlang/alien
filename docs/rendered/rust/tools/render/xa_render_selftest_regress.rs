@@ -3217,24 +3217,39 @@ pub fn xar_st_cpp_regress(td: Val) -> Val {
             let cpp_code = xar_st_m_rs(reg_src, tail(pres_reg), "cpp", true);
             cpp_code
         };
-        let txt_ok = xar_st_m_chk(
-            reg_res,
-            _has(
-                "OkT",
-                "ErrT",
-                "AlBox<Chain>",
-                "AlBox<IList>",
-                "std::monostate",
-                "[[noreturn]]",
-                "std::string(\"a\\000b\", 3)",
-                "?\\?=",
-                "\\342\\200\\256",
-                "xar_init_",
-                "[]() -> int",
-                "// effects: !io"
-            ),
-            _no("... return", "__xar_", "__v")
+        let dunder_kw = xar_cpp_kw_map();
+        let dunder_ok = (
+            (xar_cpp_sanitize_ident("a__b", dunder_kw) == "a_x_b") &&
+            (
+                (xar_cpp_sanitize_ident("a___b", dunder_kw) == "a_x_x_b") &&
+                (
+                    (xar_cpp_sanitize_ident("a____b", dunder_kw) == "a_x_x_x_b") &&
+                    (string_find(xar_cpp_sanitize_ident("a_____b", dunder_kw), "__", 0) < 0)
+                )
+            )
         );
+        let txt_ok = if al_truthy(&(dunder_ok)) {
+            xar_st_m_chk(
+                reg_res,
+                _has(
+                    "OkT",
+                    "ErrT",
+                    "AlBox<Chain>",
+                    "AlBox<IList>",
+                    "std::monostate",
+                    "[[noreturn]]",
+                    "std::string(\"a\\000b\", 3)",
+                    "?\\?=",
+                    "\\342\\200\\256",
+                    "xar_init_",
+                    "[]() -> int",
+                    "// effects: !io"
+                ),
+                _no("... return", "__xar_", "__v")
+            )
+        } else {
+            None
+        };
         let cp = xar_path_join(td, "cpp_regress.cpp");
         write_file(cp, concat(reg_res, driver_cpp));
         let (g_ok, g_err) = xar_compile_run_cpp("g++", cp, td, "CPP20_REGRESS_OK\n");

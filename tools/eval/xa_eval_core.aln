@@ -152,9 +152,20 @@
     (list-head-or (cdr v) nil)
     v))
 
-;; Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
+;; Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check).
 (def xae-fix61p (n)
-  (and (>= n -1152921504606846976) (<= n 1152921504606846975)))
+  (fixnump n))
+
+;; Inline single-value extraction macro avoiding function-call overhead on non-pair values.
+(defmacro xae-single-m (v)
+  `(let ((_v# ,v))
+     (if (and (pairp _v#) (eq (car _v#) xae-mv-sentinel))
+       (list-head-or (cdr _v#) nil)
+       _v#)))
+
+;; Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression.
+(defmacro xae-depth-limit-m (d genv)
+  `(and (fx>= ,d 2500) (or (fx>= ,d 12000) (at ,genv 4))))
 
 ;; Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
 (def xae-to-fix61 (n)
@@ -172,14 +183,43 @@
 ;; Interpreted closures and builtins are represented as native 0-arg pure closures
 ;; returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 ;; all behave with 100% exact parity without tag collisions or escaping effects.
-;; Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+;; True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+(def- xae-expr-no-tc-p (e) -> bool
+  (cond
+    ((not (pairp e)) t)
+    ((not (symbolp (car e))) nil)
+    (t
+     (case (car e)
+       ((+ - * = < > <= >= fx+ fx- fx* fx= fx< fx> fx<= fx>= f64+ f64-
+         cons car cdr cadr cddr list null not eq equal numberp symbolp pairp stringp quote) t)
+       (if (and (pairp (cdr e)) (pairp (cddr e))
+                (xae-expr-no-tc-p (car (cddr e)))
+                (or (null (cdr (cddr e)))
+                    (and (pairp (cdr (cddr e))) (null (cddr (cddr e))) (xae-expr-no-tc-p (cadr (cddr e)))))))
+       (else nil)))))
+
+;; True when the last expression of implicit progn `body` cannot tail-call a user closure.
+(def- xae-body-no-tc-p (body) -> bool
+  (cond
+    ((not (pairp body)) t)
+    ((null (cdr body)) (xae-expr-no-tc-p (car body)))
+    (t (xae-body-no-tc-p (cdr body)))))
+
+;; Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+;; bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
 (def xae-clo-flags (reqs ens decs ptypes rt (rest-idx i64)) -> i64
   (let* ((f0 (if (or (not (null reqs)) (not (null ens)) (not (null decs))) 1 0))
          (f1 (if (not (null ptypes)) (fxor f0 2) f0))
          (has-rt (and (not (null rt))
                       (or (equal rt "any") (equal rt "bool") (not (xae-pt-trivial-p rt)))))
-         (f2 (if has-rt (fxor f1 4) f1)))
-    (if (fx>= rest-idx 0) (fxor f2 16) f2)))
+         (f2 (if has-rt (fxor f1 4) f1))
+         (f3 (if (fx>= rest-idx 0) (fxor f2 16) f2)))
+    (if (and (or (not (null ptypes)) has-rt)
+             (or (xae-t21-sig-has-lin-p ptypes rt)
+                 (xae-t12-any-lenvar-p ptypes)
+                 (xae-t12-lenvar-pt-p rt)))
+      (fxor f3 64)
+      f3)))
 
 ;; Checks whether any symbol in a parameter or variable list shadows a hot builtin eligible for direct dispatch.
 (def- xae-any-hot-bi-p (xs) -> bool
@@ -205,7 +245,8 @@
   -> xae-callable
   (let* ((f0 (xae-clo-flags reqs ens decs ptypes rt rest-idx))
          (f1 (if (or (xae-any-hot-bi-p params) (xae-lenv-has-hot-bi-p lenv nil)) (fxor f0 32) f0))
-         (desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt f1 rest-idx caps)))
+         (f2 (if (and (not (fx= (fxand f1 4) 0)) (xae-body-no-tc-p body)) (fxor f1 128) f1))
+         (desc (vec 'xae-clo params body lenv genv name reqs ens decs ptypes rt f2 rest-idx caps)))
     (lambda () desc)))
 
 ;; Builds an interpreted closure that keeps its caller's capability context (impl methods, accessors, wrappers).
@@ -336,26 +377,34 @@
 (def xae-genv-with-nest-try ((genv vec) (nt i64)) -> vec (put genv 14 nt))
 ;; Returns updated evaluator state with the active with-arena nesting depth updated.
 (def xae-genv-with-arena-depth ((genv vec) (nad i64)) -> vec (put genv 15 nad))
-;; Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
-;; of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
-;; `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
-(def xae-genv-caps ((genv vec)) -> i64 (vec-get-or genv 18 (xae-caps-all)))
+;; Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
+(def xae-genv-caps ((genv vec)) -> i64 (if (fx> (len genv) 18) (at genv 18) 767))
 ;; Returns updated evaluator state with a replaced capability context.
 (def xae-genv-with-caps ((genv vec) (c i64)) -> vec (put genv 18 c))
 
-;; Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
+;; Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames).
 (def (xae-lenv-find k v) ((sym k) (lenv (list (pair k v)))) -> any
   (if (null lenv)
     nil
-    (let ((ent (car lenv)) (rest (cdr lenv)))
+    (let ((e0 (car lenv)) (r1 (cdr lenv)))
       (cond
-        ((eq (car ent) sym) ent)
-        ((null rest) nil)
+        ((eq (car e0) sym) e0)
+        ((null r1) nil)
         (t
-         (let ((next (car rest)))
-           (if (eq (car next) sym)
-             next
-             (xae-lenv-find sym (cdr rest)))))))))
+         (let ((e1 (car r1)) (r2 (cdr r1)))
+           (cond
+             ((eq (car e1) sym) e1)
+             ((null r2) nil)
+             (t
+              (let ((e2 (car r2)) (r3 (cdr r2)))
+                (cond
+                  ((eq (car e2) sym) e2)
+                  ((null r3) nil)
+                  (t
+                   (let ((e3 (car r3)))
+                     (if (eq (car e3) sym)
+                       e3
+                       (xae-lenv-find sym (cdr r3)))))))))))))))
 
 ;; Private missing-binding marker keeps bound nil distinct from an absent global.
 (def xae-unbound-sentinel () nil)
@@ -1692,10 +1741,10 @@
              (xae-recv-mbox-until deadline genv)
              (values (cons (car hit) (xae-wire-unpack (cdr hit))) genv))))))))
 
-;; Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+;; Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive.
 (def xae-recv-loop (genv) !actors
-  (xae-recv-raw-blocking genv))
+  (xae-recv-raw-blocking (if (eq (at genv 17) 'plain-maps) (put genv 17 nil) genv)))
 
-;; Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+;; Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages.
 (def xae-recv-timeout-loop (ms genv) !actors
-  (xae-recv-raw-timeout ms genv))
+  (xae-recv-raw-timeout ms (if (eq (at genv 17) 'plain-maps) (put genv 17 nil) genv)))

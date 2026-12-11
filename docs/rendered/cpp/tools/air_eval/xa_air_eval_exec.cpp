@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 60 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 88 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -451,6 +451,7 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+inline std::vector<AlVal> al_vec_make(int64_t n, AlVal v) { return std::vector<AlVal>(static_cast<std::size_t>(n > 0 ? n : 0), std::move(v)); }
 template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
   if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
     using E = typename C::value_type;
@@ -513,6 +514,16 @@ template <typename M, typename K> inline auto al_get(const M& m, const K& k) {
     return AlVal{};
   } else { (void)m; (void)k; return AlVal{}; }
 }
+template <typename M, typename K, typename D> inline auto al_map_get_or(const M& m, const K& k, const D& d) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    auto it = m.find(static_cast<typename DM::key_type>(k));
+    return it != m.end() ? it->second : static_cast<typename DM::mapped_type>(d);
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_map_get_or(*mp, k, d);
+    return AlVal(d);
+  } else { (void)m; (void)k; return AlVal(d); }
+}
 template <typename M, typename K, typename V> inline auto al_put(const M& m, const K& k, const V& v) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -574,6 +585,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 [[nodiscard]] AlVal xaire_eval_l_mem_atomic(XaaeAnyList inst, XaaeState st);
 [[nodiscard]] XaaeMemMap xaire_alloc_fill_loop(XaaeMemMap mem, AlVal base, AlVal off, AlVal limit, AlVal v);
 [[nodiscard]] AlVal xaire_eval_simd_lanes(XaaeAnyList inst, XaaeState st);
+[[nodiscard]] XaaeAnyList xaire_resolve_ops(XaaeAnyList ops, XaaeStrMap smap, XaaeAnyList acc);
 
 /// Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
 /// `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
@@ -1351,7 +1363,14 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   return xaire_with_rt_ctx(
     [&]() -> AlVal {
       const auto xar_case_k = rname;
-      if (al_equal(xar_case_k, "rt_b_map_get") || al_equal(xar_case_k, "rt_b_map_get_sym_raw") || al_equal(xar_case_k, "rt_b_map_get_raw")) {
+      if (al_equal(xar_case_k, "rt_w1d_hash_seed")) {
+        return xaire_req_arity(
+          int64_t{0},
+          "rt_w1d_hash_seed",
+          vals,
+          al_values(true, al_list(xaire_mk_i64(int64_t{0})))
+        );
+      } else if (al_equal(xar_case_k, "rt_b_map_get") || al_equal(xar_case_k, "rt_b_map_get_sym_raw") || al_equal(xar_case_k, "rt_b_map_get_raw")) {
         return xaire_req_arity(
           int64_t{2},
           rname,
@@ -2047,11 +2066,11 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   } else if (al_is_str(dv) &&
     al_equal(mty, "i8") &&
     (scale == int64_t{1}) &&
-    (disp == int64_t{14}) &&
-    (idx >= int64_t{0}) &&
-    (idx <= al_len(dv))) {
+    ((idx + (disp - int64_t{14})) >= int64_t{0}) &&
+    ((idx + (disp - int64_t{14})) <= al_len(dv))) {
+    const auto p = (idx + (disp - int64_t{14}));
     return std::make_tuple(true, xaire_mk_int_typed(
-      al_if((idx < al_len(dv)), [&]() { return al_at(dv, idx); }, [&]() { return int64_t{0}; }),
+      al_if((p < al_len(dv)), [&]() { return al_at(dv, p); }, [&]() { return int64_t{0}; }),
       "i8"
     ));
   } else if (al_is_str(dv) && (al_equal(mty, "i16") || al_equal(mty, "i32") || al_equal(mty, "i64"))) {
@@ -2835,7 +2854,7 @@ template <typename A = AlVal>
         xaire_st_chkf(st),
         xaire_st_dgen(st),
         xaire_st_mem(st),
-        al_nth(int64_t{1}, fn)
+        al_at_c<1>(fn)
       )
     ))(),
     al_values(true, xaire_st_with_pc(st, fn, xaire_st_blk(st), al_fx_add(xaire_st_pc(st), int64_t{1}), nenv))
@@ -2862,7 +2881,7 @@ template <typename A = AlVal>
         xaire_st_chkf(st),
         xaire_st_dgen(st),
         nm,
-        al_nth(int64_t{1}, fn)
+        al_at_c<1>(fn)
       )
     ))(),
     al_values(true, xaire_st_with_mem(
@@ -2911,7 +2930,7 @@ template <typename A = AlVal>
       sexp(al_sym("fn"), sexp(al_sym("xaire-st-fn"), al_sym("st"))),
       sexp(al_sym("pc"), sexp(al_sym("xaire-st-pc"), al_sym("st"))),
       sexp(al_sym("env"), sexp(al_sym("xaire-st-env"), al_sym("st"))),
-      sexp(al_sym("vt"), sexp(al_sym("nth"), int64_t{6}, al_sym("fn"))),
+      sexp(al_sym("vt"), sexp(al_sym("at"), al_sym("fn"), int64_t{6})),
       sexp(al_sym("dgen"), sexp(al_sym("xaire-st-dgen"), al_sym("st"))),
       sexp(al_sym("agen"), sexp(al_sym("xaire-st-agen"), al_sym("st"))),
       sexp(al_sym("asize"), sexp(al_sym("xaire-st-asize"), al_sym("st"))),
@@ -3396,7 +3415,7 @@ template <typename A = AlVal>
       sexp(al_sym("blk"), sexp(al_sym("xaire-st-blk"), al_sym("st"))),
       sexp(al_sym("pc"), sexp(al_sym("xaire-st-pc"), al_sym("st"))),
       sexp(al_sym("env"), sexp(al_sym("xaire-st-env"), al_sym("st"))),
-      sexp(al_sym("vt"), sexp(al_sym("nth"), int64_t{6}, al_sym("fn"))),
+      sexp(al_sym("vt"), sexp(al_sym("at"), al_sym("fn"), int64_t{6})),
       sexp(al_sym("dgen"), sexp(al_sym("xaire-st-dgen"), al_sym("st"))),
       sexp(al_sym("agen"), sexp(al_sym("xaire-st-agen"), al_sym("st"))),
       sexp(al_sym("mem"), sexp(al_sym("xaire-st-mem"), al_sym("st"))),
@@ -3921,5 +3940,726 @@ template <typename A = AlVal>
       }
     }()
   );
+}
+
+/// Allocates a fresh mutable register-file `!vec` (for `nregs <= 48`) with slot 0 = nil, slot 1 = slot-map, slots 2..n-1 = unbound.
+// !unique: -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xaire_new_regs_mut(int64_t nregs, XaaeStrMap smap) {
+  const std::vector<AlVal> v = al_vec_make(nregs, xaire_missing_operand); // !unique
+  return al_put(al_put(v, int64_t{0}, nullptr), int64_t{1}, smap);
+}
+
+/// Allocates an initial SSA environment: dense `vec` when `nregs` is in `2..48`, or empty `(map)` for large functions (`nregs == 0`).
+[[nodiscard]] XaaeEnvMap xaire_new_regs(int64_t nregs, AlVal smap) {
+  if ((nregs >= int64_t{2}) && (nregs <= int64_t{48})) {
+    const std::vector<AlVal> v = al_vec_make(nregs, xaire_missing_operand); // !unique
+    return al_put(al_put(v, int64_t{0}, nullptr), int64_t{1}, smap);
+  } else {
+    return AlMap{};
+  }
+}
+
+/// Resets SSA slots `i..n-1` of a reused register-file `!vec` back to unbound in place (zero allocation).
+// local
+// !unique: v: (!vec any), -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xaire_clear_regs_loop(std::vector<AlVal> v, int64_t i, int64_t n) {
+  if (i >= n) {
+    return v;
+  } else {
+    return xaire_clear_regs_loop(al_put(v, i, xaire_missing_operand), al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Clears MV-count slot 0 and SSA slots `2..n-1` in place for zero-allocation self-tailcall reuse.
+// !unique: v: (!vec any), -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xaire_clear_regs(std::vector<AlVal> v, int64_t n) {
+  return xaire_clear_regs_loop(al_put(v, int64_t{0}, nullptr), int64_t{2}, n);
+}
+
+/// Copies elements `i..n-1` from an immutable register-file `vec` into a fresh mutable `!vec`.
+// local
+// !unique: dst: (!vec any), -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xaire_thaw_regs_loop(std::vector<AlVal> src, std::vector<AlVal> dst, int64_t i, int64_t n) {
+  if (i >= n) {
+    return dst;
+  } else {
+    return xaire_thaw_regs_loop(src, al_put(dst, i, al_at(src, i)), al_fx_add(i, int64_t{1}), n);
+  }
+}
+
+/// Thaws a snapshot register-file `vec` into a fresh `!vec` for in-place execution in `xaire-step-loop-fast`.
+// !unique: -> (!vec any)
+[[nodiscard]] std::vector<AlVal> xaire_thaw_regs(XaaeEnvMap env) {
+  const auto n = al_len(env);
+  return xaire_thaw_regs_loop(env, al_vec_make(n, xaire_missing_operand), int64_t{0}, n);
+}
+
+/// Interns an SSA name into `smap` at dense slot `nxt` (`>= 2`) if absent.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_slot_add(std::string nm, XaaeStrMap smap, int64_t nxt) {
+  if (al_has(smap, nm)) {
+    return std::make_tuple(smap, nxt);
+  } else {
+    return std::make_tuple(al_put(smap, nm, nxt), al_fx_add(nxt, int64_t{1}));
+  }
+}
+
+/// Assigns dense register slots to every parameter in `params`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_collect_params_slots(XaaeAnyList params, XaaeStrMap smap, int64_t nxt) {
+  if (al_is_null(params)) {
+    return std::make_tuple(smap, nxt);
+  } else {
+    const auto [m1, n1] = xaire_slot_add(al_head(al_head(params)), smap, nxt);
+    return xaire_collect_params_slots(al_tail(params), m1, n1);
+  }
+}
+
+/// Assigns dense register slots to every instruction destination in `dsts`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_collect_dsts_slots(XaaeAnyList dsts, XaaeStrMap smap, int64_t nxt) {
+  if (al_is_null(dsts)) {
+    return std::make_tuple(smap, nxt);
+  } else {
+    const auto [m1, n1] = xaire_slot_add(al_head(al_head(dsts)), smap, nxt);
+    return xaire_collect_dsts_slots(al_tail(dsts), m1, n1);
+  }
+}
+
+/// Assigns dense register slots to all instruction destinations in a block, bailing out early once `nxt > 48`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_collect_insts_slots(XaaeAnyVec insts, int64_t i, int64_t n, XaaeStrMap smap, int64_t nxt) {
+  if ((i >= n) || (nxt > int64_t{48})) {
+    return std::make_tuple(smap, nxt);
+  } else {
+    const auto [m1, n1] = xaire_collect_dsts_slots(al_nth(int64_t{1}, al_at(insts, i)), smap, nxt);
+    return xaire_collect_insts_slots(insts, al_fx_add(i, int64_t{1}), n, m1, n1);
+  }
+}
+
+/// Walks blocks of a function assigning dense slots, bailing out immediately once `nxt > 48` (large function fallback).
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_collect_blks_slots(XaaeAnyList blks, XaaeStrMap smap, int64_t nxt) {
+  if (al_is_null(blks) || (nxt > int64_t{48})) {
+    return std::make_tuple(smap, nxt);
+  } else {
+    const auto blk = al_head(blks);
+    const auto insts = al_nth(int64_t{3}, blk);
+    const auto [m1, n1] = xaire_collect_params_slots(al_nth(int64_t{2}, blk), smap, nxt);
+    if (n1 > int64_t{48}) {
+      return std::make_tuple(m1, n1);
+    } else {
+      const auto [m2, n2] = xaire_collect_insts_slots(insts, int64_t{0}, al_len(insts), m1, n1);
+      return xaire_collect_blks_slots(al_tail(blks), m2, n2);
+    }
+  }
+}
+
+/// Attaches pre-resolved dense slots onto every `'var` operand (recursing into `blk-ref` and `sw-arm` args).
+// local
+[[nodiscard]] AlVal xaire_resolve_op(AlVal op, XaaeStrMap smap) {
+  if (!al_is_pair(op)) {
+    return op;
+  } else {
+    const auto tag = al_head(op);
+    if (al_eq(tag, al_sym("var"))) {
+      const auto nm = al_head(al_tail(op));
+      return al_list(al_sym("var"), nm, al_map_get_or(smap, nm, int64_t{-1}));
+    } else if (al_eq(tag, al_sym("blk-ref"))) {
+      return al_list(
+        al_sym("blk-ref"),
+        al_head(al_tail(op)),
+        xaire_resolve_ops(al_nth(int64_t{2}, op), smap, nullptr)
+      );
+    } else if (al_eq(tag, al_sym("sw-arm"))) {
+      return al_list(
+        al_sym("sw-arm"),
+        al_head(al_tail(op)),
+        xaire_resolve_op(al_nth(int64_t{2}, op), smap)
+      );
+    } else {
+      return op;
+    }
+  }
+}
+
+/// Maps `xaire-resolve-op` over an operand list, preserving order.
+// local
+[[nodiscard]] XaaeAnyList xaire_resolve_ops(XaaeAnyList ops, XaaeStrMap smap, XaaeAnyList acc) {
+  if (al_is_null(ops)) {
+    return al_reverse(acc);
+  } else {
+    return xaire_resolve_ops(
+      al_tail(ops),
+      smap,
+      al_cons(xaire_resolve_op(al_head(ops), smap), acc)
+    );
+  }
+}
+
+/// Attaches dense slots onto every parameter entry `(nm ty facts)` -> `(nm ty facts slot)`.
+// local
+[[nodiscard]] XaaeAnyList xaire_resolve_params(XaaeAnyList params, XaaeStrMap smap, XaaeAnyList acc) {
+  if (al_is_null(params)) {
+    return al_reverse(acc);
+  } else {
+    const auto p = al_head(params);
+    return xaire_resolve_params(
+      al_tail(params),
+      smap,
+      al_cons(al_list(
+        al_nth(int64_t{0}, p),
+        al_nth(int64_t{1}, p),
+        al_nth(int64_t{2}, p),
+        al_map_get_or(smap, al_nth(int64_t{0}, p), int64_t{-1})
+      ), acc)
+    );
+  }
+}
+
+/// Attaches dense slots onto every destination entry `(nm ty)` -> `(nm ty slot)`.
+// local
+[[nodiscard]] XaaeAnyList xaire_resolve_dsts(XaaeAnyList dsts, XaaeStrMap smap, XaaeAnyList acc) {
+  if (al_is_null(dsts)) {
+    return al_reverse(acc);
+  } else {
+    const auto d = al_head(dsts);
+    return xaire_resolve_dsts(
+      al_tail(dsts),
+      smap,
+      al_cons(al_list(
+        al_nth(int64_t{0}, d),
+        al_nth(int64_t{1}, d),
+        al_map_get_or(smap, al_nth(int64_t{0}, d), int64_t{-1})
+      ), acc)
+    );
+  }
+}
+
+/// Collects the integer slot vector for a resolved parameter list.
+// local
+[[nodiscard]] std::vector<AlVal> xaire_param_slots_vec(XaaeAnyList params, XaaeAnyList acc) {
+  if (al_is_null(params)) {
+    return xaire_list_to_vec(al_reverse(acc));
+  } else {
+    return xaire_param_slots_vec(
+      al_tail(params),
+      al_cons(al_nth(int64_t{3}, al_head(params)), acc)
+    );
+  }
+}
+
+/// Maps fast-path AIR-H and 64-bit AIR-L opcodes to dense integer jump-table tags (`0` = slow path).
+// local
+[[nodiscard]] int64_t xaire_fop_code(AlVal tag, AlVal dty) {
+  const auto xar_case_k = tag;
+  if (al_equal(xar_case_k, al_sym("h.const"))) {
+    return int64_t{1};
+  } else if (al_equal(xar_case_k, al_sym("h.add"))) {
+    return int64_t{2};
+  } else if (al_equal(xar_case_k, al_sym("h.sub"))) {
+    return int64_t{3};
+  } else if (al_equal(xar_case_k, al_sym("h.mul"))) {
+    return int64_t{4};
+  } else if (al_equal(xar_case_k, al_sym("h.div"))) {
+    return int64_t{5};
+  } else if (al_equal(xar_case_k, al_sym("h.mod"))) {
+    return int64_t{6};
+  } else if (al_equal(xar_case_k, al_sym("h.lt"))) {
+    return int64_t{7};
+  } else if (al_equal(xar_case_k, al_sym("h.le"))) {
+    return int64_t{8};
+  } else if (al_equal(xar_case_k, al_sym("h.gt"))) {
+    return int64_t{9};
+  } else if (al_equal(xar_case_k, al_sym("h.ge"))) {
+    return int64_t{10};
+  } else if (al_equal(xar_case_k, al_sym("h.num.eq"))) {
+    return int64_t{11};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.add"))) {
+    return int64_t{12};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.sub"))) {
+    return int64_t{13};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.mul"))) {
+    return int64_t{14};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.and"))) {
+    return int64_t{15};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.or"))) {
+    return int64_t{16};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.xor"))) {
+    return int64_t{17};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.shl"))) {
+    return int64_t{18};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.shr"))) {
+    return int64_t{19};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.eq"))) {
+    return int64_t{20};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.lt"))) {
+    return int64_t{21};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.le"))) {
+    return int64_t{22};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.gt"))) {
+    return int64_t{23};
+  } else if (al_equal(xar_case_k, al_sym("h.fx.ge"))) {
+    return int64_t{24};
+  } else if (al_equal(xar_case_k, al_sym("h.eq"))) {
+    return int64_t{25};
+  } else if (al_equal(xar_case_k, al_sym("h.ne"))) {
+    return int64_t{26};
+  } else if (al_equal(xar_case_k, al_sym("h.null?"))) {
+    return int64_t{27};
+  } else if (al_equal(xar_case_k, al_sym("l.add"))) {
+    if (al_equal(dty, "i64")) {
+      return int64_t{28};
+    } else {
+      return int64_t{0};
+    }
+  } else if (al_equal(xar_case_k, al_sym("l.sub"))) {
+    if (al_equal(dty, "i64")) {
+      return int64_t{29};
+    } else {
+      return int64_t{0};
+    }
+  } else if (al_equal(xar_case_k, al_sym("l.mul"))) {
+    if (al_equal(dty, "i64")) {
+      return int64_t{30};
+    } else {
+      return int64_t{0};
+    }
+  } else if (al_equal(xar_case_k, al_sym("l.eq"))) {
+    return int64_t{31};
+  } else if (al_equal(xar_case_k, al_sym("l.ne"))) {
+    return int64_t{32};
+  } else if (al_equal(xar_case_k, al_sym("l.lt"))) {
+    return int64_t{33};
+  } else if (al_equal(xar_case_k, al_sym("l.le"))) {
+    return int64_t{34};
+  } else if (al_equal(xar_case_k, al_sym("l.gt"))) {
+    return int64_t{35};
+  } else if (al_equal(xar_case_k, al_sym("l.ge"))) {
+    return int64_t{36};
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Extracts a resolved `'var` slot (`>= 2`), or `-1` for non-var/unresolved operands.
+// local
+[[nodiscard]] int64_t xaire_op_var_slot(AlVal op) {
+  if (al_is_pair(op) && al_eq(al_head(op), al_sym("var")) && al_is_pair(al_tail(al_tail(op)))) {
+    return al_nth(int64_t{2}, op);
+  } else {
+    return int64_t{-1};
+  }
+}
+
+/// Extracts either a resolved `'var` slot (`>= 2`) or a pre-wrapped `imm-i` `(xaire-i64 val)` for AIR-L fast ops.
+// local
+[[nodiscard]] AlVal xaire_l_fast_opnd(AlVal op) {
+  if (al_is_pair(op)) {
+    const auto t0 = al_head(op);
+    if (al_eq(t0, al_sym("var")) &&
+      al_is_pair(al_tail(al_tail(op))) &&
+      (al_nth(int64_t{2}, op) >= int64_t{2})) {
+      return al_nth(int64_t{2}, op);
+    } else if (al_eq(t0, al_sym("imm-i"))) {
+      return xaire_mk_i64(al_head(al_tail(op)));
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Pre-compiles one resolved instruction into `#(fop dslot a0 a1)` for `xaire-step-fast-inst`, or `nil` for slow fallback.
+// local
+[[nodiscard]] AlVal xaire_compile_finst(XaaeAnyList inst) {
+  const auto dsts = al_head(al_tail(inst));
+  const auto args = al_nth(int64_t{3}, inst);
+  const auto facts = al_nth(int64_t{4}, inst);
+  if (!(al_is_pair(dsts) && al_is_null(al_tail(dsts)) && al_is_null(facts))) {
+    return nullptr;
+  } else {
+    const auto d0 = al_head(dsts);
+    const auto dty = al_nth(int64_t{1}, d0);
+    const auto dsl = al_nth(int64_t{2}, d0);
+    const auto fop = xaire_fop_code(al_head(inst), dty);
+    if ((fop <= int64_t{0}) || (dsl < int64_t{2})) {
+      return nullptr;
+    } else if (fop == int64_t{1}) {
+      if (al_is_pair(args) && al_is_null(al_tail(args))) {
+        const auto op0 = al_head(args);
+        const auto t0 = al_head(op0);
+        if (al_eq(t0, al_sym("imm-i")) ||
+          al_eq(t0, al_sym("imm-f")) ||
+          al_eq(t0, al_sym("imm-str")) ||
+          al_eq(t0, al_sym("imm-quote"))) {
+          return std::vector<AlVal>{int64_t{1}, dsl, al_head(al_tail(op0)), int64_t{0}};
+        } else if (al_eq(t0, al_sym("imm-nil"))) {
+          return std::vector<AlVal>{int64_t{1}, dsl, nullptr, int64_t{0}};
+        } else if (al_eq(t0, al_sym("imm-t"))) {
+          return std::vector<AlVal>{int64_t{1}, dsl, true, int64_t{0}};
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else if (fop == int64_t{27}) {
+      if (al_is_pair(args) && al_is_null(al_tail(args))) {
+        const auto s0 = xaire_op_var_slot(al_head(args));
+        if (s0 >= int64_t{2}) {
+          return std::vector<AlVal>{int64_t{27}, dsl, s0, int64_t{0}};
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else if (fop >= int64_t{28}) {
+      if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
+        const auto o0 = xaire_l_fast_opnd(al_head(args));
+        const auto o1 = xaire_l_fast_opnd(al_head(al_tail(args)));
+        if ((!al_is_null(o0)) && (!al_is_null(o1))) {
+          return std::vector<AlVal>{fop, dsl, o0, o1};
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else if (al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))) {
+      const auto s0 = xaire_op_var_slot(al_head(args));
+      const auto s1 = xaire_op_var_slot(al_head(al_tail(args)));
+      if ((s0 >= int64_t{2}) && (s1 >= int64_t{2})) {
+        return std::vector<AlVal>{fop, dsl, s0, s1};
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Resolves all instructions of a block into `(values resolved-insts-vec finsts-vec)` using in-place `!vec` fills.
+// local
+// !unique: rvec: (!vec any), fvec: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_compile_insts_loop(std::vector<AlVal> src, int64_t i, int64_t n, XaaeStrMap smap, std::vector<AlVal> rvec, std::vector<AlVal> fvec) {
+  if (i >= n) {
+    return std::make_tuple(rvec, fvec);
+  } else {
+    const auto ins = al_at(src, i);
+    const auto rins = al_list(
+      al_nth(int64_t{0}, ins),
+      xaire_resolve_dsts(al_nth(int64_t{1}, ins), smap, nullptr),
+      al_nth(int64_t{2}, ins),
+      xaire_resolve_ops(al_nth(int64_t{3}, ins), smap, nullptr),
+      al_nth(int64_t{4}, ins),
+      al_nth(int64_t{5}, ins),
+      al_nth(int64_t{6}, ins)
+    );
+    const auto fi = xaire_compile_finst(rins);
+    return xaire_compile_insts_loop(
+      src,
+      al_fx_add(i, int64_t{1}),
+      n,
+      smap,
+      al_put(rvec, i, rins),
+      al_put(fvec, i, fi)
+    );
+  }
+}
+
+/// Extracts a 0..3-element vector of resolved `'var` slot indices for fast edge/call binding, or `nil` on mismatch.
+// local
+[[nodiscard]] AlVal xaire_edge_arg_slots(XaaeAnyList aops, int64_t want) {
+  if (want == int64_t{0}) {
+    if (al_is_null(aops)) {
+      return std::vector<AlVal>{};
+    } else {
+      return nullptr;
+    }
+  } else if (want == int64_t{1}) {
+    if (al_is_pair(aops) && al_is_null(al_tail(aops))) {
+      const auto s0 = xaire_op_var_slot(al_head(aops));
+      if (s0 >= int64_t{2}) {
+        return std::vector<AlVal>{s0};
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (want == int64_t{2}) {
+    if (al_is_pair(aops) && al_is_pair(al_tail(aops)) && al_is_null(al_tail(al_tail(aops)))) {
+      const auto s0 = xaire_op_var_slot(al_head(aops));
+      const auto s1 = xaire_op_var_slot(al_head(al_tail(aops)));
+      if ((s0 >= int64_t{2}) && (s1 >= int64_t{2})) {
+        return std::vector<AlVal>{s0, s1};
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (want == int64_t{3}) {
+    if (al_is_pair(aops) &&
+      al_is_pair(al_tail(aops)) &&
+      al_is_pair(al_tail(al_tail(aops))) &&
+      al_is_null(al_tail(al_tail(al_tail(aops))))) {
+      const auto s0 = xaire_op_var_slot(al_head(aops));
+      const auto s1 = xaire_op_var_slot(al_head(al_tail(aops)));
+      const auto s2 = xaire_op_var_slot(al_nth(int64_t{2}, aops));
+      if ((s0 >= int64_t{2}) && (s1 >= int64_t{2}) && (s2 >= int64_t{2})) {
+        return std::vector<AlVal>{s0, s1, s2};
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Pre-compiles a block terminator (`br`, `jump`, `tailcall*`) with direct target block IDs and slot vectors, or `nil`.
+// local
+[[nodiscard]] AlVal xaire_compile_fterm(std::string fname, XaaeAnyList term, XaaeStrMap bid_map, XaaeStrMap bps_map) {
+  const auto ttag = al_head(term);
+  const auto targs = al_nth(int64_t{2}, term);
+  const auto xar_case_k = ttag;
+  if (al_equal(xar_case_k, al_sym("br"))) {
+    if (al_is_pair(targs) && al_is_pair(al_tail(targs)) && al_is_pair(al_tail(al_tail(targs)))) {
+      const auto csl = xaire_op_var_slot(al_head(targs));
+      const auto bt = al_head(al_tail(targs));
+      const auto bf = al_nth(int64_t{2}, targs);
+      const auto idt = al_map_get_or(bid_map, al_head(al_tail(bt)), int64_t{-1});
+      const auto idf = al_map_get_or(bid_map, al_head(al_tail(bf)), int64_t{-1});
+      if ((csl >= int64_t{2}) && (idt >= int64_t{0}) && (idf >= int64_t{0})) {
+        const auto pst = al_get(bps_map, al_head(al_tail(bt)));
+        const auto psf = al_get(bps_map, al_head(al_tail(bf)));
+        const auto ast = xaire_edge_arg_slots(al_nth(int64_t{2}, bt), al_len(pst));
+        const auto asf = xaire_edge_arg_slots(al_nth(int64_t{2}, bf), al_len(psf));
+        if ((!al_is_null(ast)) && (!al_is_null(asf))) {
+          return std::vector<AlVal>{int64_t{1}, csl, idt, pst, ast, idf, psf, asf};
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(xar_case_k, al_sym("jump"))) {
+    if (al_is_null(al_if(al_is_pair(al_tail(al_tail(al_tail(term)))), [&]() { return al_nth(int64_t{3}, term); }, [&]() { return nullptr; })) &&
+      al_is_pair(targs) &&
+      al_eq(al_head(al_head(targs)), al_sym("blk-ref"))) {
+      const auto br = al_head(targs);
+      const auto id = al_map_get_or(bid_map, al_head(al_tail(br)), int64_t{-1});
+      if (id >= int64_t{0}) {
+        const auto ps = al_get(bps_map, al_head(al_tail(br)));
+        const auto as = xaire_edge_arg_slots(al_nth(int64_t{2}, br), al_len(ps));
+        if (!al_is_null(as)) {
+          return std::vector<AlVal>{int64_t{2}, id, ps, as};
+        } else {
+          return nullptr;
+        }
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else if (al_equal(xar_case_k, al_sym("tailcall")) || al_equal(xar_case_k, al_sym("tailcall.u"))) {
+    if (al_is_null(al_if(al_is_pair(al_tail(al_tail(al_tail(term)))), [&]() { return al_nth(int64_t{3}, term); }, [&]() { return nullptr; })) &&
+      al_is_pair(targs) &&
+      al_is_str(al_head(al_tail(al_head(targs))))) {
+      const auto cname = al_head(al_tail(al_head(targs)));
+      const auto ca = al_tail(targs);
+      const auto na = xaire_list_len(ca);
+      const auto as = al_if((na <= int64_t{3}), [&]() { return xaire_edge_arg_slots(ca, na); }, [&]() { return nullptr; });
+      if (!al_is_null(as)) {
+        if (al_equal(cname, fname)) {
+          return std::vector<AlVal>{int64_t{4}, cname, as};
+        } else {
+          return std::vector<AlVal>{int64_t{3}, cname, as};
+        }
+      } else {
+        return nullptr;
+      }
+    } else {
+      return nullptr;
+    }
+  } else {
+    return nullptr;
+  }
+}
+
+/// Indexes parsed blocks by integer ID `0..nb-1` and pre-resolves each block's parameter slot vector.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xaire_index_blks_loop(XaaeAnyList blks, int64_t bid, XaaeStrMap smap, XaaeStrMap bid_map, XaaeStrMap bps_map) {
+  if (al_is_null(blks)) {
+    return std::make_tuple(bid_map, bps_map, bid);
+  } else {
+    const auto blk = al_head(blks);
+    const auto bn = al_nth(int64_t{1}, blk);
+    const auto rps = xaire_resolve_params(al_nth(int64_t{2}, blk), smap, nullptr);
+    return xaire_index_blks_loop(
+      al_tail(blks),
+      al_fx_add(bid, int64_t{1}),
+      smap,
+      al_put(bid_map, bn, bid),
+      al_put(bps_map, bn, xaire_param_slots_vec(rps, nullptr))
+    );
+  }
+}
+
+/// Finalizes all blocks of a function into 8-slot `blk` vectors stored in both `blk-map` and `blks-vec`.
+// local
+// !unique: bvec: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_build_blks_loop(std::string fname, XaaeAnyList blks, int64_t bid, XaaeStrMap smap, XaaeStrMap bid_map, XaaeStrMap bps_map, XaaeStrMap bmap, std::vector<AlVal> bvec) {
+  if (al_is_null(blks)) {
+    return std::make_tuple(bmap, bvec);
+  } else {
+    const auto blk = al_head(blks);
+    const auto bn = al_nth(int64_t{1}, blk);
+    const auto rps = xaire_resolve_params(al_nth(int64_t{2}, blk), smap, nullptr);
+    const auto insts = al_nth(int64_t{3}, blk);
+    const auto ni = al_len(insts);
+    const auto term0 = al_nth(int64_t{4}, blk);
+    const auto tattrs = al_if(al_is_pair(al_tail(al_tail(al_tail(term0)))), [&]() { return al_nth(int64_t{3}, term0); }, [&]() { return nullptr; });
+    const auto rterm = al_list(
+      al_nth(int64_t{0}, term0),
+      al_nth(int64_t{1}, term0),
+      xaire_resolve_ops(al_nth(int64_t{2}, term0), smap, nullptr),
+      tattrs
+    );
+    const auto fterm = xaire_compile_fterm(fname, rterm, bid_map, bps_map);
+    const auto [rinsts, finsts] = xaire_compile_insts_loop(
+      insts,
+      int64_t{0},
+      ni,
+      smap,
+      al_vec_make(ni, nullptr),
+      al_vec_make(ni, nullptr)
+    );
+    const auto bobj = std::vector<AlVal>{
+      al_sym("blk"),
+      bn,
+      rps,
+      rinsts,
+      rterm,
+      finsts,
+      fterm,
+      al_get(bps_map, bn),
+    };
+    return xaire_build_blks_loop(
+      fname,
+      al_tail(blks),
+      al_fx_add(bid, int64_t{1}),
+      smap,
+      bid_map,
+      bps_map,
+      al_put(bmap, bn, bobj),
+      al_put(bvec, bid, bobj)
+    );
+  }
+}
+
+/// Builds lightweight 8-slot `blk` vectors in `blk-map` for large functions (`> 48` SSA slots) with zero per-instruction pre-pass.
+// local
+[[nodiscard]] XaaeStrMap xaire_build_raw_blks_loop(XaaeAnyList blks, XaaeStrMap bmap) {
+  if (al_is_null(blks)) {
+    return bmap;
+  } else {
+    const auto blk = al_head(blks);
+    const auto bn = al_nth(int64_t{1}, blk);
+    const auto bobj = std::vector<AlVal>{
+      al_sym("blk"),
+      bn,
+      al_nth(int64_t{2}, blk),
+      al_nth(int64_t{3}, blk),
+      al_nth(int64_t{4}, blk),
+      nullptr,
+      nullptr,
+      nullptr,
+    };
+    return xaire_build_raw_blks_loop(al_tail(blks), al_put(bmap, bn, bobj));
+  }
+}
+
+/// Compiles parsed function metadata and block list into a 13-slot `fn` vector: dense `!vec` slots + fast opcodes when
+/// `nregs <= 48`, or lightweight raw `blk` vectors (`nregs = 0`, string-map env) when `nregs > 48` with O(nb) cost.
+[[nodiscard]] std::vector<AlVal> xaire_compile_fn(std::string fname, XaaeAnyList fparams, XaaeAnyList rets, XaaeAnyList blks, std::string entry_bname, XaaeStrMap valtypes, XaaeAnyList attrs) {
+  const auto [sm0, n0] = xaire_collect_params_slots(fparams, AlMap{}, int64_t{2});
+  const auto [smap, nregs] = xaire_collect_blks_slots(blks, sm0, n0);
+  if (nregs > int64_t{48}) {
+    const auto bmap = xaire_build_raw_blks_loop(blks, AlMap{});
+    return std::vector<AlVal>{
+      al_sym("fn"),
+      fname,
+      fparams,
+      rets,
+      bmap,
+      entry_bname,
+      valtypes,
+      attrs,
+      al_get(bmap, entry_bname),
+      int64_t{0},
+      nullptr,
+      nullptr,
+      nullptr,
+    };
+  } else {
+    const auto rfparams = xaire_resolve_params(fparams, smap, nullptr);
+    const auto fpslots = xaire_param_slots_vec(rfparams, nullptr);
+    const auto [bid_map, bps_map, nb] = xaire_index_blks_loop(blks, int64_t{0}, smap, AlMap{}, AlMap{});
+    const auto [bmap, bvec] = xaire_build_blks_loop(
+      fname,
+      blks,
+      int64_t{0},
+      smap,
+      bid_map,
+      bps_map,
+      AlMap{},
+      al_vec_make(nb, nullptr)
+    );
+    return std::vector<AlVal>{
+      al_sym("fn"),
+      fname,
+      rfparams,
+      rets,
+      bmap,
+      entry_bname,
+      valtypes,
+      attrs,
+      al_get(bmap, entry_bname),
+      nregs,
+      smap,
+      fpslots,
+      bvec,
+    };
+  }
+}
+
+/// Lazily compiles a parsed `fn` descriptor on first invocation (`slot 9 == -1`) and caches it in `fmap`.
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_ensure_fn(std::vector<AlVal> fn, XaaeStrMap fmap) {
+  if (al_at_c<9>(fn) >= int64_t{0}) {
+    return std::make_tuple(fn, fmap);
+  } else {
+    const auto cfn = xaire_compile_fn(
+      al_at_c<1>(fn),
+      al_at_c<2>(fn),
+      al_at_c<3>(fn),
+      al_at_c<10>(fn),
+      al_at_c<5>(fn),
+      al_at_c<6>(fn),
+      al_at_c<7>(fn)
+    );
+    return std::make_tuple(cfn, al_put(fmap, al_at_c<1>(fn), cfn));
+  }
 }
 

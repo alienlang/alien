@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 148 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -316,6 +316,13 @@ template <typename T> inline bool al_is_pair(const T& x) {
   if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
   else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_is_int(const T& x) {
@@ -2339,7 +2346,25 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   );
 }
 
-/// Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden.
+/// Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
+// local
+[[nodiscard]] AlVal xa_be_wasm_media_leaf_known_p(auto nm) {
+  return (al_equal(nm, "rt_r4_byte_op_hw") ||
+    al_equal(nm, "rt_r4_swizzle4_hw") ||
+    al_equal(nm, "rt_r4_deinterleave_hw") ||
+    al_equal(nm, "rt_r4_interleave_hw") ||
+    al_equal(nm, "rt_r4_macc_u8_hw") ||
+    al_equal(nm, "rt_r4_resample_h_hw") ||
+    al_equal(nm, "rt_r4_resample_v16_hw") ||
+    al_equal(nm, "rt_r5_png_unfilter_hw") ||
+    al_equal(nm, "rt_r5_vp8l_xform_hw") ||
+    al_equal(nm, "rt_r5_idct8x8_hw") ||
+    al_equal(nm, "rt_r5_fdct8x8_hw") ||
+    al_equal(nm, "rt_r5_vp8_lpf_hw"));
+}
+
+/// Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+/// rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
 [[nodiscard]] AlVal xa_be_wasm_media_leaf_rec(auto nm, auto ns) {
   if (al_equal(nm, "rt_media_hw_probe")) {
     return al_list(
@@ -2349,6 +2374,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       nullptr,
       xa_obj_wasm_i64_const((al_truthy(ns) ? int64_t{0} : int64_t{1}), nullptr)
     );
+  } else if (al_is_str(nm) &&
+    (al_len(nm) >= int64_t{6}) &&
+    (al_string_eq_at(nm, int64_t{0}, "rt_r4_") || al_string_eq_at(nm, int64_t{0}, "rt_r5_")) &&
+    (!al_truthy(xa_be_wasm_media_leaf_known_p(nm)))) {
+    throw std::runtime_error(al_str(al_cat("xa-be-wasm-media-leaf-rec: unknown wasm media leaf ", nm)));
   } else if (al_truthy(ns)) {
     return nullptr;
   } else if (al_equal(nm, "rt_r4_byte_op_hw")) {
@@ -2366,7 +2396,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   } else if (al_equal(nm, "rt_r4_resample_v16_hw")) {
     return xa_r4w_resample_v16_rec();
   } else {
-    return nullptr;
+    return xa_be_wasm_r5_media_leaf_rec(nm);
   }
 }
 

@@ -897,7 +897,10 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
 pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
     if ((argc == 8) && (hn == "f32-vec-dot-batch")) {
         7
-    } else if ((argc == 8) && (hn == "u8-vec-byte-op")) {
+    } else if ((argc == 9) && (hn == "u8-vec-png-unfilter-row")) {
+        2
+    } else if (((argc == 8) && (hn == "u8-vec-byte-op")) ||
+        ((argc == 6) && al_truthy(&(xa_str_in(hn, "i32-vec-vp8l-xform", "u8-vec-vp8-lpf"))))) {
         1
     } else if (((argc == 8) &&
             al_truthy(&(xa_str_in(hn, "u8-vec-blit-2d", "u8-vec-macc-u8", "u8-vec-resample-h", "u8-vec-resample-v16")))) ||
@@ -908,10 +911,11 @@ pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
                 "u8-vec-interleave",
                 "secret-slot-aead-seal-into",
                 "secret-slot-aead-open-into",
-                "i32-vec-argon2-fill-block"
+                "i32-vec-argon2-fill-block",
+                "i64-vec-jpeg-fdct8x8"
             )))) ||
         ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4")))) ||
-        ((argc == 5) && (hn == "u8-vec-copy"))) {
+        ((argc == 5) && al_truthy(&(xa_str_in(hn, "u8-vec-copy", "i32-vec-jpeg-idct8x8"))))) {
         0
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
@@ -968,6 +972,9 @@ pub fn xa_uq_ro_upd_borrows(hn: Val, ro: Val, targ: Val, env: Val) -> Val {
             "u8-vec-deinterleave",
             "u8-vec-interleave",
             "u8-vec-macc-u8",
+            "u8-vec-png-unfilter-row",
+            "i32-vec-vp8l-xform",
+            "i64-vec-jpeg-fdct8x8",
             "secret-slot-aead-seal-into",
             "secret-slot-aead-open-into",
             "i32-vec-argon2-fill-block"

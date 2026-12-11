@@ -588,7 +588,7 @@ pub fn xav_air_parse_blocks_loop(forms: Val, bid: i64, blks: Vec<Val>, b2i: XaiS
         (None, None, None, None, None, concat(fn_name, ": malformed block list (dotted tail)"))
     } else {
         let f = head(forms);
-        if (!(pairp(f) && (xav_air_id(head(f)) == "block") && (xav_list_len(f) >= 3))) {
+        if (!(pairp(f) && (xav_air_id(head(f)) == "block") && pairp(tail(f)) && pairp(tail(tail(f))))) {
             (None, None, None, None, None, concat(fn_name, ": expected (block <name> (<params>...) ...)"))
         } else {
             let bname = xav_air_id(nth(1, f));
@@ -2103,6 +2103,31 @@ pub fn xav_air_builtin_clo_names() -> XaiStrList {
         "u8-vec-set-u56",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
+        "u64",
+        "u64->i64",
+        "u64-not",
+        "u64-bswap",
+        "u64+",
+        "u64-",
+        "u64*",
+        "u64-mulhi",
+        "u64-div",
+        "u64-rem",
+        "u64-add-carry",
+        "u64-sub-borrow",
+        "u64-and",
+        "u64-or",
+        "u64-xor",
+        "u64-shl",
+        "u64-shr",
+        "u64-sar",
+        "u64-rotl",
+        "u64-rotr",
+        "u64=",
+        "u64<",
+        "u64<=",
+        "u64>",
+        "u64>=",
         "u8-vec-u16-at",
         "u8-vec-u32-at",
         "u8-vec-u56-at",
@@ -4150,7 +4175,13 @@ pub fn xav_air_items_privileged_p(items: Val) -> bool {
 
 /// Verify a single parsed AIR (func ...) form; `menv` is (vec op-map sig-map builtin-clo-set) for the type-discipline pass.
 pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet, menv: Vec<Val>) -> Val {
-    if (!(pairp(fform) && (xav_air_id(head(fform)) == "func") && (xav_list_len(fform) >= 6))) {
+    if (!(pairp(fform) &&
+        (xav_air_id(head(fform)) == "func") &&
+        pairp(tail(fform)) &&
+        pairp(tail(tail(fform))) &&
+        pairp(tail(tail(tail(fform)))) &&
+        pairp(tail(tail(tail(tail(fform))))) &&
+        pairp(tail(tail(tail(tail(tail(fform)))))))) {
         (None, "malformed (func ...) form")
     } else {
         let fn_name = xav_air_id(nth(1, fform));
@@ -4231,15 +4262,20 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet, menv: Vec<Val>)
                                 } else if (!ty_err.is_none()) {
                                     (None, ty_err)
                                 } else {
-                                    let blk_m = xav_air_index_blks_m(blks, HashMap::new());
-                                    let e_defd = xav_air_p1_add_param_ptrs(fparams, HashMap::new());
-                                    let in0 = map_put(HashMap::new(), 0, vec![e_defd, HashMap::new(), HashMap::new()]);
-                                    let p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(val_ty));
-                                    let p1_err = xav_air_p1_wl_loop(vec![0], blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps);
-                                    if (!p1_err.is_none()) {
-                                        (None, p1_err)
-                                    } else {
+                                    let nptrs = xav_air_count_ptr_vals(val_ty);
+                                    if (nptrs == 0) {
                                         (true, "OK")
+                                    } else {
+                                        let blk_m = xav_air_index_blks_m(blks, HashMap::new());
+                                        let e_defd = xav_air_p1_add_param_ptrs(fparams, HashMap::new());
+                                        let in0 = map_put(HashMap::new(), 0, vec![e_defd, HashMap::new(), HashMap::new()]);
+                                        let p1_steps = xav_air_p1_step_bound(xav_list_len(blks), nptrs);
+                                        let p1_err = xav_air_p1_wl_loop(vec![0], blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps);
+                                        if (!p1_err.is_none()) {
+                                            (None, p1_err)
+                                        } else {
+                                            (true, "OK")
+                                        }
                                     }
                                 }
                             }

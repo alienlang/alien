@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 28 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11133,6 +11133,47 @@ func xavAirNegGroup45() []any {
 	}
 }
 
+// Fail-closed MIR negative tests for u64 raw-return R1 separation and tagged-val argument provenance.
+// local
+func xavAirNegU64Cases() any {
+	return []any{
+		xavAmirNeg(
+			"air-mir-neg-u64-unbox-raw-root",
+			"xfn_u64w_674b",
+			1,
+			true,
+			[]any{0, "xfn_u64w_674b"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 1},
+			[]any{12, 4, 8},
+			[]any{142, 5, -16, 7},
+			[]any{9, "rt_w1d_val_to_low_u64"},
+			[]any{3, 5, -16, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-u64-raw-to-val-arg",
+			"xfn_u64w_674c",
+			0,
+			true,
+			[]any{0, "xfn_u64w_674c"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 0},
+			[]any{9, "rt_w1d_val_to_low_u64"},
+			[]any{1, 7, 0},
+			[]any{9, "rt_w1d_val_to_low_u64"},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+	}
+}
+
 // Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 func xavAirNegativeTests() any {
 	return xavAmirCatSegs(
@@ -11198,6 +11239,7 @@ func xavAirNegativeTests() any {
 			xavAirNegGroup49(),
 			xavAirNegGroup50(),
 			xavAirNegGroup51(),
+			xavAirNegU64Cases(),
 		},
 		nil,
 	)

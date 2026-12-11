@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 147 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 148 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1226,10 +1226,51 @@ def xa_r4w_resample_v16_rec():
         body
     ]
 
-# Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden.
+# Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name.
+# local
+def xa_be_wasm_media_leaf_known_p(nm):
+    return (
+        al_equal(nm, "rt_r4_byte_op_hw") or
+        (
+            al_equal(nm, "rt_r4_swizzle4_hw") or
+            (
+                al_equal(nm, "rt_r4_deinterleave_hw") or
+                (
+                    al_equal(nm, "rt_r4_interleave_hw") or
+                    (
+                        al_equal(nm, "rt_r4_macc_u8_hw") or
+                        (
+                            al_equal(nm, "rt_r4_resample_h_hw") or
+                            (
+                                al_equal(nm, "rt_r4_resample_v16_hw") or
+                                (
+                                    al_equal(nm, "rt_r5_png_unfilter_hw") or
+                                    (
+                                        al_equal(nm, "rt_r5_vp8l_xform_hw") or
+                                        (
+                                            al_equal(nm, "rt_r5_idct8x8_hw") or
+                                            (al_equal(nm, "rt_r5_fdct8x8_hw") or al_equal(nm, "rt_r5_vp8_lpf_hw"))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+# rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
 def xa_be_wasm_media_leaf_rec(nm, ns):
     if al_equal(nm, "rt_media_hw_probe"):
         return [nm, [126], [126], None, xa_obj_wasm_i64_const((0 if al_truthy(ns) else 1), None)]
+    elif (stringp(nm) and
+        (al_len(nm) >= 6) and
+        (al_truthy(string_eq_at(nm, 0, "rt_r4_")) or al_truthy(string_eq_at(nm, 0, "rt_r5_"))) and
+        (not al_truthy(xa_be_wasm_media_leaf_known_p(nm)))):
+        raise RuntimeError(("xa-be-wasm-media-leaf-rec: unknown wasm media leaf " + nm))
     elif al_truthy(ns):
         return None
     elif al_equal(nm, "rt_r4_byte_op_hw"):
@@ -1247,7 +1288,7 @@ def xa_be_wasm_media_leaf_rec(nm, ns):
     elif al_equal(nm, "rt_r4_resample_v16_hw"):
         return xa_r4w_resample_v16_rec()
     else:
-        return None
+        return xa_be_wasm_r5_media_leaf_rec(nm)
 
 # AIR fixture (part A) with negative diamond/bounds/strbuf/veclen counterexamples that MUST NOT outline.
 # local

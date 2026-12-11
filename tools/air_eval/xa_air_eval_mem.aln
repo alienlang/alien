@@ -1117,10 +1117,10 @@
       (xaire-reg-insts-types insts (fx+ i 1) n
         (xaire-reg-dsts-types (nth 1 ins) (nth 2 ins) (nth 3 ins) valtypes)))))
 
-;; Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-(def xaire-parse-blocks-loop ((bforms xaae-any-list) (blk-map xaae-str-map) (first-blk any) (valtypes xaae-str-map)) -> xaae-parse-res
+;; Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`.
+(def xaire-parse-blocks-loop ((bforms xaae-any-list) (blks-rev xaae-any-list) (first-blk any) (valtypes xaae-str-map)) -> xaae-parse-res
   (if (null bforms)
-    (xaire-ok (list blk-map first-blk valtypes))
+    (xaire-ok (list (reverse blks-rev) first-blk valtypes))
     (let ((br1 (xaire-parse-block (car bforms))))
       (if (xaire-err-p br1)
         br1
@@ -1130,9 +1130,9 @@
                (vt1 (xaire-reg-params-types (nth 2 blk) valtypes))
                (insts (nth 3 blk))
                (vt2 (xaire-reg-insts-types insts 0 (vec-len insts) vt1)))
-          (xaire-parse-blocks-loop (cdr bforms) (put blk-map bn blk) fb vt2))))))
+          (xaire-parse-blocks-loop (cdr bforms) (cons blk blks-rev) fb vt2))))))
 
-;; Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+;; Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector.
 (def xaire-parse-func ((form any)) -> xaae-parse-res
   (if (not (and (pairp form) (xaire-proper-list-p form) (fx>= (xaire-list-len form) 4)))
     (xaire-err "malformed func")
@@ -1162,13 +1162,13 @@
                         (bforms (if has-attrs (cdr body0) body0)))
                    (if (null bforms)
                      (xaire-err "func requires at least one block")
-                     (let ((br1 (xaire-parse-blocks-loop bforms (map) nil (xaire-reg-params-types (cdr pr) (map)))))
+                     (let ((br1 (xaire-parse-blocks-loop bforms nil nil (xaire-reg-params-types (cdr pr) (map)))))
                        (if (xaire-err-p br1)
                          br1
                          (let ((bi (cdr br1)))
                            (xaire-ok
-                             (list 'fn fname (cdr pr) (cdr rr)
-                               (nth 0 bi) (nth 1 bi) (nth 2 bi) (if has-attrs (cdr (car body0)) nil)))))))))))))))))
+                             (vec 'fn fname (cdr pr) (cdr rr) nil (nth 1 bi) (nth 2 bi)
+                                  (if has-attrs (cdr (car body0)) nil) nil -1 (nth 0 bi) nil nil))))))))))))))))
 
 ;; Checks that a data payload element is an integer byte in 0..255.
 (def xaire-byte-int-p ((x any)) -> bool
@@ -1284,8 +1284,8 @@
                  fr
                  (let ((fn (cdr fr)))
                    (xaire-parse-mod-items (cdr items) data-map
-                     (put fn-map (nth 1 fn) fn)
-                     (cons (nth 1 fn) fn-order))))))
+                     (put fn-map (at fn 1) fn)
+                     (cons (at fn 1) fn-order))))))
             (t (xaire-err (cat "unknown module item " (if (stringp hd) hd ""))))))))))
 
 ;; Parses a full AIR-H/AIR-L module string into a `mod` record, reporting syntax or schema errors without crashing.
@@ -1388,7 +1388,7 @@
 (def- xaire-st-cur-clo ((st xaae-state)) (vec-ref st 21))
 
 ;; Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
-(def- xaire-st-with-pc ((st xaae-state) (fn xaae-any-list) (blk xaae-any-list) (pc i64) (env xaae-env-map)) -> xaae-state
+(def- xaire-st-with-pc ((st xaae-state) (fn vec) (blk vec) (pc i64) (env xaae-env-map)) -> xaae-state
   (vec fn blk pc env (vec-ref st 4) (vec-ref st 5) (vec-ref st 6) (vec-ref st 7)
         (vec-ref st 8) (vec-ref st 9) (vec-ref st 10) (vec-ref st 11) (vec-ref st 12)
         (- (vec-ref st 13) 1) (+ (vec-ref st 14) 1) (vec-ref st 15) (vec-ref st 16)
@@ -1414,15 +1414,17 @@
       (values t x)
       (values nil (list 'trap "type" (cat op ": expected f64, got " (xaire-format-val v)))))))
 
-;; Marks a failed environment lookup without confusing it with a bound AIR nil value.
-(def- xaire-missing-operand () nil)
-
-;; Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+;; Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps.
 (def- xaire-eval-op ((op xaae-any-list) (env xaae-env-map) (mod-data xaae-str-map) (valtypes xaae-str-map))
   (case (car op)
     (var
-     (let* ((nm (cadr op))
-            (v (get-or env nm xaire-missing-operand)))
+     (let* ((r1 (cdr op))
+            (nm (car r1))
+            (v (if (vecp env)
+                 (let* ((r2 (cdr r1))
+                        (sl (if (pairp r2) (car r2) (get-or (at env 1) nm -1))))
+                   (if (fx>= sl 2) (at env sl) xaire-missing-operand))
+                 (get-or env nm xaire-missing-operand))))
        (if (eq v xaire-missing-operand)
          (values nil (list 'trap "user" (cat "undefined SSA variable: " nm)))
          (values t v))))
@@ -1476,15 +1478,36 @@
       ((eq tag 'imm-f) "f64")
       (t "val"))))
 
+;; Writes parameter bindings in place into a thawed register-file `!vec` with arity checking.
+(def- xaire-bind-params-mut ((params xaae-any-list) (vals xaae-any-list) (regs (!vec any)) (ctx str))
+  (cond
+    ((and (null params) (null vals)) (values t regs))
+    ((or (null params) (null vals))
+     (values nil (list 'trap "arity" (cat ctx ": parameter arity mismatch"))))
+    (t
+     (let* ((p (car params))
+            (sl (nth 3 p)))
+       (xaire-bind-params-mut (cdr params) (cdr vals)
+         (if (fx>= sl 2) (put regs sl (car vals)) regs) ctx)))))
+
+;; Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies.
+(def- xaire-bind-params-map ((params xaae-any-list) (vals xaae-any-list) (env map) (ctx str))
+  (cond
+    ((and (null params) (null vals)) (values t env))
+    ((or (null params) (null vals))
+     (values nil (list 'trap "arity" (cat ctx ": parameter arity mismatch"))))
+    (t
+     (xaire-bind-params-map (cdr params) (cdr vals)
+       (put env (car (car params)) (car vals)) ctx))))
+
 ;; Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
 (def- xaire-bind-params-env ((params xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (ctx str))
   (cond
     ((and (null params) (null vals)) (values t env))
     ((or (null params) (null vals))
      (values nil (list 'trap "arity" (cat ctx ": parameter arity mismatch"))))
-    (t
-     (xaire-bind-params-env (cdr params) (cdr vals)
-       (put env (nth 0 (car params)) (car vals)) ctx))))
+    ((vecp env) (xaire-bind-params-mut params vals (xaire-thaw-regs env) ctx))
+    (t (xaire-bind-params-map params vals env ctx))))
 
 ;; Runs `--check-facts` assertions on every parameter after the full parameter environment has been bound.
 (def xaire-check-params-facts ((params xaae-any-list) (env xaae-env-map) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
@@ -1495,10 +1518,11 @@
            (facts (nth 2 p)))
       (if (null facts)
         (xaire-check-params-facts (cdr params) env dead-gens mem ctx)
-        (bind (ok err) (xaire-check-facts-list (get env nm) facts env dead-gens mem (cat ctx " param " nm))
-          (if (null ok)
-            (values nil err)
-            (xaire-check-params-facts (cdr params) env dead-gens mem ctx)))))))
+        (let ((pv (if (vecp env) (at env (nth 3 p)) (get-or env nm xaire-missing-operand))))
+          (bind (ok err) (xaire-check-facts-list pv facts env dead-gens mem (cat ctx " param " nm))
+            (if (null ok)
+              (values nil err)
+              (xaire-check-params-facts (cdr params) env dead-gens mem ctx))))))))
 
 ;; Binds function or block parameters with arity checking and optional `--check-facts` verification.
 (def xaire-bind-params-loop ((params xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (chk-facts bool) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
@@ -1510,46 +1534,72 @@
        (bind (ok2 err) (xaire-check-params-facts params nenv dead-gens mem ctx)
          (if (null ok2) (values nil err) (values t nenv)))))))
 
+;; Writes multi-destination bindings into a thawed register-file `!vec` in place.
+(def- xaire-bind-dsts-mut ((dsts xaae-any-list) (vals xaae-any-list) (regs (!vec any)) (ctx str))
+  (cond
+    ((null dsts) (values t regs))
+    ((null vals) (values nil (list 'trap "arity" (cat ctx ": missing return value"))))
+    (t
+     (let ((sl (nth 2 (car dsts))))
+       (xaire-bind-dsts-mut (cdr dsts) (cdr vals)
+         (if (fx>= sl 2) (put regs sl (car vals)) regs) ctx)))))
+
+;; Writes multi-destination bindings into a string-keyed environment map in O(k).
+(def- xaire-bind-dsts-map ((dsts xaae-any-list) (vals xaae-any-list) (env map) (ctx str))
+  (cond
+    ((null dsts) (values t env))
+    ((null vals) (values nil (list 'trap "arity" (cat ctx ": missing return value"))))
+    (t
+     (xaire-bind-dsts-map (cdr dsts) (cdr vals)
+       (put env (car (car dsts)) (car vals)) ctx))))
+
 ;; Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
 (def- xaire-bind-dsts-loop ((dsts xaae-any-list) (vals xaae-any-list) (env xaae-env-map) (facts xaae-any-list) (chk-facts bool) (dead-gens xaae-gen-set) (mem xaae-mem-map) (ctx str))
   (cond
     ((null dsts) (values t env))
     ((null vals) (values nil (list 'trap "arity" (cat ctx ": missing return value"))))
-    (t
+    ((null (cdr dsts))
      (let* ((d (car dsts))
             (nm (car d))
             (v (car vals))
-            (env1 (put env nm v))
-            (rest (cdr dsts)))
-       (cond
-         ((and chk-facts (not (null facts)))
-          (bind (ok err)
-            (xaire-check-facts-list v facts env1 dead-gens mem (cat ctx " dst " nm))
-            (cond
-              ((null ok) (values nil err))
-              ((null rest) (values t env1))
-              (t
-               (xaire-bind-dsts-loop rest (cdr vals) env1 nil chk-facts dead-gens mem ctx)))))
-         ((null rest) (values t env1))
-         (t
-          (xaire-bind-dsts-loop rest (cdr vals) env1 nil chk-facts dead-gens mem ctx)))))))
+            (env1 (if (vecp env)
+                    (let ((sl (nth 2 d))) (if (fx>= sl 2) (vec-set env sl v) env))
+                    (put env nm v))))
+       (if (and chk-facts (not (null facts)))
+         (bind (ok err) (xaire-check-facts-list v facts env1 dead-gens mem (cat ctx " dst " nm))
+           (if (null ok) (values nil err) (values t env1)))
+         (values t env1))))
+    (t
+     (let* ((d0 (car dsts))
+            (nm0 (car d0))
+            (v0 (car vals)))
+       (bind (ok1 env1)
+         (if (vecp env)
+           (xaire-bind-dsts-mut dsts vals (xaire-thaw-regs env) ctx)
+           (xaire-bind-dsts-map dsts vals env ctx))
+         (cond
+           ((null ok1) (values nil env1))
+           ((and chk-facts (not (null facts)))
+            (bind (ok2 err) (xaire-check-facts-list v0 facts env1 dead-gens mem (cat ctx " dst " nm0))
+              (if (null ok2) (values nil err) (values t env1))))
+           (t (values t env1))))))))
 
 ;; Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-(def xaire-jump-to-blk ((st xaae-state) (fn xaae-any-list) (bname str) (edge-arg-ops xaae-any-list))
-  (let* ((blk-map (nth 4 fn))
+(def xaire-jump-to-blk ((st xaae-state) (fn vec) (bname str) (edge-arg-ops xaae-any-list))
+  (let* ((blk-map (at fn 4))
          (tblk (get blk-map bname)))
     (if (null tblk)
       (values nil (list 'trap "user" (cat "unknown block: " bname)))
       (let* ((env (xaire-st-env st))
-             (vt (nth 6 fn))
+             (vt (at fn 6))
              (mdata (xaire-st-data st)))
         (bind (ok eargs) (xaire-eval-ops edge-arg-ops env mdata vt)
           (if (null ok)
             (values nil eargs)
             (bind (ok2 nenv)
-              (xaire-bind-params-loop (nth 2 tblk) eargs env
+              (xaire-bind-params-loop (at tblk 2) eargs env
                 (xaire-st-chkf st) (xaire-st-dgen st) (xaire-st-mem st)
-                (cat (nth 1 fn) ":" bname))
+                (cat (at fn 1) ":" bname))
               (if (null ok2)
                 (values nil nenv)
                 (values t (xaire-st-with-pc st fn tblk 0 nenv))))))))))
@@ -2352,7 +2402,7 @@
                    (if ok3 (values t (list (xaire-wrap-arena (del m (xaire-map-key k mem)) astk))) (values nil err)))))))))))))
 
 ;; Builds the map in source order so the last occurrence of each key wins.
-(def xaire-rt-map-pairs (xs (m xaae-env-map) (dgen xaae-gen-set) (agen xaae-int-map)
+(def xaire-rt-map-pairs (xs (m xaae-any-map) (dgen xaae-gen-set) (agen xaae-int-map)
                          (mem xaae-mem-map) (astk xaae-arena-stack))
   (bind (ok v) (xaire-deref-mem xs dgen mem)
     (cond

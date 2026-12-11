@@ -1775,6 +1775,10 @@ pub fn xa_builtin_info_i32(name: Val) -> Val {
         vec![5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
     } else if (name == "i32-vec-argon2-fill-block") {
         vec![7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"]
+    } else if (name == "i32-vec-vp8l-xform") {
+        vec![6, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform"]
+    } else if (name == "i32-vec-jpeg-idct8x8") {
+        vec![5, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8"]
     } else {
         None
     }
@@ -1812,6 +1816,8 @@ pub fn xa_builtin_info_i(name: Val) -> Val {
         vec![4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"]
     } else if (name == "i64-vec-ecc") {
         vec![4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"]
+    } else if (name == "i64-vec-jpeg-fdct8x8") {
+        vec![7, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8"]
     } else if (name == "i64-popcnt") {
         vec![1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     } else if (name == "i64-ctz") {
@@ -1878,6 +1884,10 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"]
     } else if (name == "u8-vec-resample-v16") {
         vec![8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"]
+    } else if (name == "u8-vec-png-unfilter-row") {
+        vec![9, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row"]
+    } else if (name == "u8-vec-vp8-lpf") {
+        vec![6, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -4083,14 +4093,17 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 3) &&
                     al_truthy(&(xa_str_in(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec")))) ||
                 ((argc == 4) &&
-                    al_truthy(&(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
+                    al_truthy(&(xa_str_in(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) ||
+                ((argc == 7) && (hname == "i64-vec-jpeg-fdct8x8"))) {
                 "i64-vec"
             } else if (((argc == 1) && (hname == "i32-vec-from-list")) ||
                 ((argc == 2) && al_truthy(&(xa_str_in(hname, "i32-vec-make", "i32-vec-add")))) ||
                 ((argc == 3) &&
                     al_truthy(&(xa_str_in(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec")))) ||
                 ((argc == 4) && (hname == "i32-vec-filter-sel")) ||
-                ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel")))) ||
+                ((argc == 5) &&
+                    al_truthy(&(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8")))) ||
+                ((argc == 6) && (hname == "i32-vec-vp8l-xform")) ||
                 ((argc == 7) &&
                     al_truthy(&(xa_str_in(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block")))) ||
                 ((argc == 8) && (hname == "u8-vec-resample-h")) ||
@@ -4105,10 +4118,11 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 5) &&
                     al_truthy(&(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy")))) ||
                 ((argc == 6) &&
-                    al_truthy(&(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4")))) ||
+                    al_truthy(&(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf")))) ||
                 ((argc == 7) && al_truthy(&(xa_str_in(hname, "u8-vec-deinterleave", "u8-vec-interleave")))) ||
                 ((argc == 8) &&
-                    al_truthy(&(xa_str_in(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"))))) {
+                    al_truthy(&(xa_str_in(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")))) ||
+                ((argc == 9) && (hname == "u8-vec-png-unfilter-row"))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
                 "opt:str"

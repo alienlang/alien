@@ -418,8 +418,11 @@
 ;; provenance, label, catch or no-heap-regs rule reads, so the empty-fpm fast paths of the MIR step stay exact.
 (def xav-fpm-bare-p ((fpm xai-fp-map)) -> bool
   (let ((n (map-len fpm)))
-    (or (fx= n 0)
-        (fx= n (fx+ (if (has fpm 40) 1 0) (if (has fpm 41) 1 0))))))
+    (cond
+      ((fx= n 0) t)
+      ((fx> n 2) nil)
+      ((fx= n 1) (or (has fpm 40) (has fpm 41)))
+      (t (and (has fpm 40) (has fpm 41))))))
 
 ;; Nursery headroom state (fpm key 41): `(list hp-rem alloc-grant rdi-k hp-cand hp-pre)` or nil when all empty.
 (def xav-fpm-hp ((fpm xai-fp-map))
@@ -507,56 +510,64 @@
               (not (fx= (fxand hc (xav-bit src)) 0)))))
       (t nil))))
 
-;; Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing onto `fpm-out`.
+;; Step nursery headroom `fpm[41]` across one non-call x86-64 instruction `ins`, reading old state from `fpm` and writing
+;; onto `fpm-out` with zero list/map allocations when headroom state is absent or unchanged.
 (def xav-amir-hp-step ((ins list) (op i64) (wmask i64) (r12-borrowed-p bool) (fpm xai-fp-map) (fpm-out xai-fp-map)) -> xai-fp-map
   (if r12-borrowed-p
-    (xav-fpm-hp-put fpm-out nil)
-    (let* ((hp (xav-fpm-hp fpm))
-           (rem (if (null hp) 0 (nth 0 hp)))
-           (grant (if (null hp) 0 (nth 1 hp)))
-           (rk (if (null hp) 0 (nth 2 hp)))
-           (hc (if (null hp) 0 (nth 3 hp)))
-           (pre (if (null hp) nil (nth 4 hp)))
-           (rk1 (cond
-                  ((and (fx= op 4) (fx= (xav-i1 ins) 7))
-                   (let ((k (xav-i2 ins))) (if (and (fixnump k) (fx> k 0) (fx= (fxand k 7) 0)) k 0)))
-                  ((not (fx= (fxand wmask 128) 0)) 0)
-                  (t rk))))
-      (cond
-        ((not (fx= (fxand wmask 8192) 0))
-         (xav-fpm-hp-put fpm-out (list 0 0 rk1 0 nil)))
-        ((not (fx= (fxand wmask 4096) 0))
-         (let ((rem1 (cond
-                       ((and (fx= op 11) (fx= (xav-i1 ins) 12) (fixnump (xav-i2 ins)) (fx>= rem (xav-i2 ins)))
-                        (fx- rem (xav-i2 ins)))
-                       ((and (fx= op 14) (fx= (xav-i1 ins) 12) (fx= (xav-i2 ins) 0) (fixnump (xav-i3 ins)) (fx>= grant (xav-i3 ins)))
-                        (fx- grant (xav-i3 ins)))
-                       ((and (fx= op 14) (fx= (xav-i1 ins) 12) (fx= (xav-i2 ins) 12) (fixnump (xav-i3 ins)) (fx>= rem (xav-i3 ins)))
-                        (fx- rem (xav-i3 ins)))
-                       (t 0))))
-           (xav-fpm-hp-put fpm-out (list rem1 0 rk1 0 nil))))
-        (t
-         (let* ((grant1 (if (fx= (fxand wmask 1) 0) grant 0))
-                (hc1 (fxand hc (fxand (fxxor wmask 65535) 65535)))
-                (pre0 (if (null pre) nil (xav-hp-pre-del-mask pre wmask nil)))
-                (pre1 (cond
-                        ((and (fx= op 14) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0) (fx= (fxand (xav-i3 ins) 7) 0))
-                         (let ((b (xav-i2 ins)))
-                           (cond
-                             ((fx= b 12) (xav-hp-pre-put pre0 (xav-i1 ins) (xav-i3 ins) nil))
-                             ((fx>= (xav-hp-pre-get pre b) 0) (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre b) (xav-i3 ins)) nil))
-                             (t pre0))))
-                        ((and (fx= op 11) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i2 ins)) (fx> (xav-i2 ins) 0) (fx= (fxand (xav-i2 ins) 7) 0)
-                              (fx>= (xav-hp-pre-get pre (xav-i1 ins)) 0))
-                         (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre (xav-i1 ins)) (xav-i2 ins)) nil))
-                        ((and (fx= op 1) (not (fx= (xav-i1 ins) 12)))
-                         (let ((s (xav-i2 ins)))
-                           (cond
-                             ((fx= s 12) (xav-hp-pre-put pre0 (xav-i1 ins) 0 nil))
-                             ((fx>= (xav-hp-pre-get pre s) 0) (xav-hp-pre-put pre0 (xav-i1 ins) (xav-hp-pre-get pre s) nil))
-                             (t pre0))))
-                        (t pre0))))
-           (xav-fpm-hp-put fpm-out (list rem grant1 rk1 hc1 pre1))))))))
+    (if (and (eq fpm-out fpm) (null (xav-fpm-hp fpm))) fpm-out (xav-fpm-hp-put fpm-out nil))
+    (let ((hp (xav-fpm-hp fpm)))
+      (if (and (null hp) (not (or (fx= op 4) (fx= op 14) (fx= op 1))))
+        (if (eq fpm-out fpm) fpm-out (xav-fpm-hp-put fpm-out nil))
+        (let* ((rem (if (null hp) 0 (nth 0 hp)))
+               (grant (if (null hp) 0 (nth 1 hp)))
+               (rk (if (null hp) 0 (nth 2 hp)))
+               (hc (if (null hp) 0 (nth 3 hp)))
+               (pre (if (null hp) nil (nth 4 hp)))
+               (rk1 (cond
+                      ((and (fx= op 4) (fx= (xav-i1 ins) 7))
+                       (let ((k (xav-i2 ins))) (if (and (fixnump k) (fx> k 0) (fx= (fxand k 7) 0)) k 0)))
+                      ((not (fx= (fxand wmask 128) 0)) 0)
+                      (t rk))))
+          (cond
+            ((not (fx= (fxand wmask 8192) 0))
+             (if (and (null hp) (fx= rk1 0) (eq fpm-out fpm)) fpm-out (xav-fpm-hp-put fpm-out (list 0 0 rk1 0 nil))))
+            ((not (fx= (fxand wmask 4096) 0))
+             (let ((rem1 (cond
+                           ((and (fx= op 11) (fx= (xav-i1 ins) 12) (fixnump (xav-i2 ins)) (fx>= rem (xav-i2 ins)))
+                            (fx- rem (xav-i2 ins)))
+                           ((and (fx= op 14) (fx= (xav-i1 ins) 12) (fx= (xav-i2 ins) 0) (fixnump (xav-i3 ins)) (fx>= grant (xav-i3 ins)))
+                            (fx- grant (xav-i3 ins)))
+                           ((and (fx= op 14) (fx= (xav-i1 ins) 12) (fx= (xav-i2 ins) 12) (fixnump (xav-i3 ins)) (fx>= rem (xav-i3 ins)))
+                            (fx- rem (xav-i3 ins)))
+                           (t 0))))
+               (if (and (null hp) (fx= rem1 0) (fx= rk1 0) (eq fpm-out fpm)) fpm-out (xav-fpm-hp-put fpm-out (list rem1 0 rk1 0 nil)))))
+            (t
+             (let* ((grant1 (if (fx= (fxand wmask 1) 0) grant 0))
+                    (hc1 (fxand hc (fxand (fxxor wmask 65535) 65535)))
+                    (pre0 (if (null pre) nil (xav-hp-pre-del-mask pre wmask nil)))
+                    (pre1 (cond
+                            ((and (fx= op 14) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i3 ins)) (fx> (xav-i3 ins) 0) (fx= (fxand (xav-i3 ins) 7) 0))
+                             (let ((b (xav-i2 ins)))
+                               (cond
+                                 ((fx= b 12) (xav-hp-pre-put pre0 (xav-i1 ins) (xav-i3 ins) nil))
+                                 ((fx>= (xav-hp-pre-get pre b) 0) (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre b) (xav-i3 ins)) nil))
+                                 (t pre0))))
+                            ((and (fx= op 11) (not (fx= (xav-i1 ins) 12)) (fixnump (xav-i2 ins)) (fx> (xav-i2 ins) 0) (fx= (fxand (xav-i2 ins) 7) 0)
+                                  (fx>= (xav-hp-pre-get pre (xav-i1 ins)) 0))
+                             (xav-hp-pre-put pre0 (xav-i1 ins) (fx+ (xav-hp-pre-get pre (xav-i1 ins)) (xav-i2 ins)) nil))
+                            ((and (fx= op 1) (not (fx= (xav-i1 ins) 12)))
+                             (let ((s (xav-i2 ins)))
+                               (cond
+                                 ((fx= s 12) (xav-hp-pre-put pre0 (xav-i1 ins) 0 nil))
+                                 ((fx>= (xav-hp-pre-get pre s) 0) (xav-hp-pre-put pre0 (xav-i1 ins) (xav-hp-pre-get pre s) nil))
+                                 (t pre0))))
+                            (t pre0))))
+               (cond
+                 ((and (eq fpm-out fpm) (fx= grant1 grant) (fx= rk1 rk) (fx= hc1 hc) (eq pre1 pre))
+                  fpm-out)
+                 ((and (fx= rem 0) (fx= grant1 0) (fx= rk1 0) (fx= hc1 0) (null pre1))
+                  (if (and (null hp) (eq fpm-out fpm)) fpm-out (xav-fpm-hp-put fpm-out nil)))
+                 (t (xav-fpm-hp-put fpm-out (list rem grant1 rk1 hc1 pre1))))))))))))
 
 ;; Step nursery headroom `fpm[41]` across a call to `tgt`: `rt_alloc` grants `alloc-grant = rdi-k` when `0 < rdi-k <= 32768`
 ;; (requests > 32768 B route to old-gen via `rt_w2s_large_old_p` and leave `r12` unchanged); any other call clears.

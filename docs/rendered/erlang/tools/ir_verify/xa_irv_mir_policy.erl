@@ -3,7 +3,7 @@
 -export([xav_rt_strict_unpriv_p/1, xav_make_rt_tables_opts/1, xav_make_rt_tables_image/0, xav_rt_image_fpx_p/1, xav_amir_build_jspan_map/2, xav_ubnd_del_reg/3, xav_ubnd_del_mask/3, xav_ubnd_tighten/4, xav_ubnd_eq_p/4, xav_ubnd_merge/4, xav_ubnd_step_inst/3, xav_ubnd_branch_edge/5, xav_ubnd_mark_edges/5, xav_amir_jtbl_load_site/5, xav_amir_jtbl_bounds_err/6, xav_amir_rt_callable_p/1, xav_amir_rt_strict_unpriv_p/1, xav_amir_clo_strict_unpriv_p/1, xav_amir_strict_cross_unit_lbl_p/2, xav_amir_rt_variadic_p/1, xav_amir_check_mask_regs/10, xav_amir_vec_scratch_size/1, xav_amir_vec_scratch_err/5, xav_amir_call_prov_err/6, xav_amir_ret_prov_err/3, xav_amir_mv_need_mask/1, xav_amir_clob_spill_p/5, xav_amir_clob_dead_step/11, xav_amir_clob_slot_err/9, xav_amir_clob_dead_err/7, xav_amir_tg_clob_err/5, xav_cfi_has_p/3, xav_cfa_put/5, xav_cfb_put/6, xav_cfm_get/2, xav_cfm_put/3, xav_cfm_merge/2, xav_cfm_eq_p/2, xav_amir_st_cfie/5, xav_amir_st_cfi/4, xav_cfe_en_p/1, xav_amir_st_cfi_of/2, xav_amir_cfi_join/2, xav_amir_cfi_elig_p/2, xav_amir_cfi_mem_key/3, xav_amir_cfi_load_bits/3, xav_amir_cfi_store_map/3, xav_amir_cfi_regs/9, xav_amir_cfi_call/2, xav_amir_cfi_words/8, xav_amir_cfi_env_step/4, xav_amir_cfi_rt_kind/1, xav_amir_cfi_sink_err/3, xav_amir_clo_guard_info/7, xav_amir_mark_clo_edges/3, xav_amir_cfi_env_err/6, xav_amir_arity_need/1, xav_amir_fuel_tick_err/3, xav_amir_entry_edges_err/1]).
 
 %% Return true when `rt-tbls` carries the 7th-element `--strict-unpriv` policy flag (slot 5 is Wave-10 `mir-nhr`).
-% -spec xav_rt_strict_unpriv_p(list()) -> boolean().
+% -spec xav_rt_strict_unpriv_p(any()) -> boolean().
 xav_rt_strict_unpriv_p(RtTbls) ->
     (not al_null(xav_rt_tbl(RtTbls, 6, nil))).
 
@@ -18,7 +18,7 @@ xav_make_rt_tables_image() ->
     (xav_make_rt_tables() ++ [#{}, nil, true]).
 
 %% Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
-% -spec xav_rt_image_fpx_p(list()) -> boolean().
+% -spec xav_rt_image_fpx_p(any()) -> boolean().
 xav_rt_image_fpx_p(RtTbls) ->
     (not al_null(xav_rt_tbl(RtTbls, 7, nil))).
 
@@ -471,7 +471,11 @@ xav_amir_rt_core_allow_p(Lbl) ->
                 118 -> ((Lbl =:= "rt_val_to_i64") orelse (Lbl =:= "rt_val_to_raw_i64"));
                 119 -> ((Lbl =:= "rt_w1d_in_nursery") orelse
                     (Lbl =:= "rt_w1d_vec_writable") orelse
-                    (Lbl =:= "rt_w1d_strbuf_writable"));
+                    (Lbl =:= "rt_w1d_strbuf_writable") orelse
+                    (Lbl =:= "rt_w1d_hash_seed") orelse
+                    (Lbl =:= "rt_w1d_u64_to_val") orelse
+                    (Lbl =:= "rt_w1d_i64_to_val") orelse
+                    (Lbl =:= "rt_w1d_val_to_low_u64"));
                 _ -> nil
             end
     end.
@@ -592,14 +596,15 @@ xav_amir_rt_internal_err_p(Lbl) ->
     end.
 
 %% Tier A fast path for an `rt_*` string already cleared by `internal-unwind-p` and `rt-data-lbl-p`.
-%% Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers matched by `xav-trap-label-p`.
+%% Explicitly excludes runtime-internal argument-taking `rt_err_*` helpers and `pal_`/`lib_` sub-prefixes.
 % local
 % -spec xav_amir_rt_callable_fast_p(string()) -> boolean().
 xav_amir_rt_callable_fast_p(Lbl) ->
     case al_truthy(xav_amir_rt_internal_err_p(Lbl)) of
         true -> nil;
         false -> case al_truthy(string_eq_at(Lbl, 0, "rt_b_")) of
-            true -> true;
+            true -> ((not al_truthy(string_eq_at(Lbl, 5, "pal_"))) andalso
+                (not al_truthy(string_eq_at(Lbl, 5, "lib_"))));
             false -> case al_truthy(xav_trap_label_p(Lbl)) of
                 true -> true;
                 false -> case al_truthy(string_eq_at(Lbl, 0, "rt_err_")) of
@@ -607,7 +612,8 @@ xav_amir_rt_callable_fast_p(Lbl) ->
                     false -> case al_truthy(string_eq_at(Lbl, 0, "rt_prim_")) of
                         true -> true;
                         false -> case al_truthy(string_eq_at(Lbl, 0, "rt_fbip_")) of
-                            true -> true;
+                            true -> ((not al_truthy(string_eq_at(Lbl, 8, "pal_"))) andalso
+                                (not al_truthy(string_eq_at(Lbl, 8, "lib_"))));
                             false -> case al_truthy(string_eq_at(Lbl, 0, "rt_ffi_")) of
                                 true -> xav_amir_rt_ffi_allow_p(Lbl);
                                 false -> case al_truthy(string_eq_at(Lbl, 0, "rt_acr_")) of
@@ -681,94 +687,110 @@ xav_amir_effectful_builtin_suffix_p(Suf) ->
                 108 -> case string_eq_at(Suf, 0, "link") of
                     AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
                     _ ->
-                        string_eq_at(Suf, 0, "load")
+                        case string_eq_at(Suf, 0, "load") of
+                            AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                            _ ->
+                                string_eq_at(Suf, 0, "lib_")
+                        end
                 end;
                 109 -> case string_eq_at(Suf, 0, "mmap_") of
-                    AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                    AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
                     _ ->
                         case string_eq_at(Suf, 0, "monitor") of
-                            AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                            AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
                             _ ->
-                                string_eq_at(Suf, 0, "monotonic_")
+                                case string_eq_at(Suf, 0, "monotonic_") of
+                                    AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                                    _ ->
+                                        string_eq_at(Suf, 0, "make_pid")
+                                end
                         end
                 end;
                 110 -> string_eq_at(Suf, 0, "node_");
                 112 -> case string_eq_at(Suf, 0, "proc_") of
-                    AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                    AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                     _ ->
                         case string_eq_at(Suf, 0, "print") of
-                            AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
+                            AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
                             _ ->
                                 case string_eq_at(Suf, 0, "pid_alive") of
-                                    AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
+                                    AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
                                     _ ->
                                         case string_eq_at(Suf, 0, "par_run") of
-                                            AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                            AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
                                             _ ->
                                                 case string_eq_at(Suf, 0, "pmap") of
-                                                    AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
+                                                    AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
                                                     _ ->
-                                                        string_eq_at(Suf, 0, "pfold")
+                                                        case string_eq_at(Suf, 0, "pfold") of
+                                                            AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                                                            _ ->
+                                                                string_eq_at(Suf, 0, "pal_")
+                                                        end
                                                 end
                                         end
                                 end
                         end
                 end;
                 114 -> case string_eq_at(Suf, 0, "read_") of
-                    AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
+                    AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
                     _ ->
                         string_eq_at(Suf, 0, "recv")
                 end;
                 115 -> case string_eq_at(Suf, 0, "sys_") of
-                    AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
+                    AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
                     _ ->
                         case string_eq_at(Suf, 0, "shm_") of
-                            AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
+                            AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
                             _ ->
                                 case string_eq_at(Suf, 0, "spawn") of
-                                    AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
+                                    AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
                                     _ ->
                                         case string_eq_at(Suf, 0, "send") of
-                                            AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
+                                            AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
                                             _ ->
                                                 case string_eq_at(Suf, 0, "self") of
-                                                    AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
+                                                    AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
                                                     _ ->
-                                                        string_eq_at(Suf, 0, "sleep")
+                                                        case string_eq_at(Suf, 0, "sleep") of
+                                                            AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                                                            _ ->
+                                                                string_eq_at(Suf, 0, "secret_slot_random")
+                                                        end
                                                 end
                                         end
                                 end
                         end
                 end;
                 116 -> case string_eq_at(Suf, 0, "tcp_") of
-                    AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
+                    AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
                     _ ->
                         case string_eq_at(Suf, 0, "tcp6_") of
-                            AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
+                            AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
                             _ ->
                                 string_eq_at(Suf, 0, "trap_exit")
                         end
                 end;
                 117 -> case string_eq_at(Suf, 0, "udp_") of
-                    AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
+                    AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
                     _ ->
                         case string_eq_at(Suf, 0, "unix_") of
-                            AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
+                            AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
                             _ ->
                                 case string_eq_at(Suf, 0, "uring_") of
-                                    AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
+                                    AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
                                     _ ->
                                         string_eq_at(Suf, 0, "unlink")
                                 end
                         end
                 end;
                 119 -> case string_eq_at(Suf, 0, "write_") of
-                    AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
+                    AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
                     _ ->
                         string_eq_at(Suf, 0, "wall_")
                 end;
                 120 -> case string_eq_at(Suf, 0, "xa_jit_") of
-                    AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
+                    AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
                     _ ->
                         string_eq_at(Suf, 0, "xa_try")
                 end;
@@ -1110,6 +1132,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_sha384") orelse
             (Nm =:= "rt_b_bytes_sha1") orelse
             (Nm =:= "rt_b_bytes_hmac_sha256_init") orelse
+            (Nm =:= "rt_b_bytes_sha256_midstate") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
@@ -1164,7 +1187,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                         (Nm =:= "rt_b_bytes_keccak_sponge") orelse
                         (Nm =:= "rt_b_bytes_keccak_xof4x")) of
                         true -> 4;
-                        false -> case (Nm =:= "rt_b_bytes_blake2b_param") of
+                        false -> case ((Nm =:= "rt_b_bytes_blake2b_param") orelse (Nm =:= "rt_b_bytes_sha256_from_midstate")) of
                             true -> 5;
                             false -> -1
                         end
@@ -1368,7 +1391,10 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
             true -> 0;
             false -> case (Nm =:= "rt_b_monotonic_ns") of
                 true -> 0;
-                false -> case ((Nm =:= "rt_b_map_put") orelse (Nm =:= "rt_b_map_fold")) of
+                false -> case ((Nm =:= "rt_b_map_put") orelse
+                    (Nm =:= "rt_b_map_fold") orelse
+                    (Nm =:= "rt_b_map_get_id_sub") orelse
+                    (Nm =:= "rt_b_map_get_str_sub")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_b_mapp") orelse
                         (Nm =:= "rt_b_map_len") orelse
@@ -1460,9 +1486,13 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
             true -> 0;
             false -> case ((Nm =:= "rt_b_secret_slot_aead_seal_into") orelse (Nm =:= "rt_b_secret_slot_aead_open_into")) of
                 true -> 6;
-                false -> case ((Nm =:= "rt_b_secret_slot_aead_seal") orelse (Nm =:= "rt_b_secret_slot_aead_open")) of
+                false -> case ((Nm =:= "rt_b_secret_slot_aead_seal") orelse
+                    (Nm =:= "rt_b_secret_slot_aead_open") orelse
+                    (Nm =:= "rt_b_secret_slot_tls13_seal")) of
                     true -> 5;
-                    false -> case ((Nm =:= "rt_b_sys_fd_write_bytes") orelse (Nm =:= "rt_b_secret_slot_hkdf_expand")) of
+                    false -> case ((Nm =:= "rt_b_sys_fd_write_bytes") orelse
+                        (Nm =:= "rt_b_secret_slot_hkdf_expand") orelse
+                        (Nm =:= "rt_b_secret_slot_tls13_open")) of
                         true -> 4;
                         false -> case (Nm =:= "rt_b_strbuf_push_slice") of
                             true -> 4;
@@ -1538,49 +1568,78 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
         end;
         117 -> case (Nm =:= "rt_b_uring_probe") of
             true -> 0;
-            false -> case ((Nm =:= "rt_b_uring_open") orelse (Nm =:= "rt_b_uring_close")) of
+            false -> case ((Nm =:= "rt_b_u64") orelse
+                (Nm =:= "rt_b_u64_to_i64") orelse
+                (Nm =:= "rt_b_u64_not") orelse
+                (Nm =:= "rt_b_u64_bswap")) of
                 true -> 1;
-                false -> case ((Nm =:= "rt_b_uring_batch_pwrite_sync") orelse
-                    (Nm =:= "rt_b_uring_ring_pread_u8") orelse
-                    (Nm =:= "rt_b_u8_vec_fill")) of
-                    true -> 4;
-                    false -> case ((Nm =:= "rt_b_uring_ring_pwrite_sync") orelse
-                        (Nm =:= "rt_b_u8_vec_copy_str_2d") orelse
-                        (Nm =:= "rt_b_u8_vec_copy") orelse
-                        (Nm =:= "rt_b_u8_vec_eq_range")) of
-                        true -> 5;
-                        false -> case ((Nm =:= "rt_b_unix_read_line_bounded") orelse
-                            (Nm =:= "rt_b_unix_write_bounded") orelse
-                            (Nm =:= "rt_b_u8_vec_set") orelse
-                            (Nm =:= "rt_b_u8_vec_set_u16") orelse
-                            (Nm =:= "rt_b_u8_vec_set_u32") orelse
-                            (Nm =:= "rt_b_u8_vec_set_u56") orelse
-                            (Nm =:= "rt_b_u8_vec_find") orelse
-                            (Nm =:= "rt_b_u8_vec_copy_str") orelse
-                            (Nm =:= "rt_b_uring_batch_pread_u8")) of
-                            true -> 3;
-                            false -> case ((Nm =:= "rt_b_unix_write") orelse
-                                (Nm =:= "rt_b_u8_vec_make") orelse
-                                (Nm =:= "rt_b_u8_vec_ref") orelse
-                                (Nm =:= "rt_b_u8_vec_u16_at") orelse
-                                (Nm =:= "rt_b_u8_vec_u32_at") orelse
-                                (Nm =:= "rt_b_u8_vec_u56_at")) of
-                                true -> 2;
-                                false -> case ((Nm =:= "rt_b_unix_listen") orelse
-                                    (Nm =:= "rt_b_unix_accept") orelse
-                                    (Nm =:= "rt_b_unix_connect") orelse
-                                    (Nm =:= "rt_b_unix_read_line") orelse
-                                    (Nm =:= "rt_b_unix_close") orelse
-                                    (Nm =:= "rt_b_u8_vecp") orelse
-                                    (Nm =:= "rt_b_u8_vec_from_list") orelse
-                                    (Nm =:= "rt_b_u8_vec_len") orelse
-                                    (Nm =:= "rt_b_u8_vec_sum")) of
-                                    true -> 1;
-                                    false -> case ((Nm =:= "rt_b_u8_vec_adc_rows") orelse
-                                        (Nm =:= "rt_b_u8_vec_hamming_rows") orelse
-                                        (Nm =:= "rt_b_u8_vec_blit_2d")) of
-                                        true -> 6;
-                                        false -> -1
+                false -> case ((Nm =:= "rt_b_u64_add") orelse
+                    (Nm =:= "rt_b_u64_sub") orelse
+                    (Nm =:= "rt_b_u64_mul") orelse
+                    (Nm =:= "rt_b_u64_mulhi") orelse
+                    (Nm =:= "rt_b_u64_div") orelse
+                    (Nm =:= "rt_b_u64_rem") orelse
+                    (Nm =:= "rt_b_u64_add_carry") orelse
+                    (Nm =:= "rt_b_u64_sub_borrow") orelse
+                    (Nm =:= "rt_b_u64_and") orelse
+                    (Nm =:= "rt_b_u64_or") orelse
+                    (Nm =:= "rt_b_u64_xor") orelse
+                    (Nm =:= "rt_b_u64_shl") orelse
+                    (Nm =:= "rt_b_u64_shr") orelse
+                    (Nm =:= "rt_b_u64_sar") orelse
+                    (Nm =:= "rt_b_u64_rotl") orelse
+                    (Nm =:= "rt_b_u64_rotr") orelse
+                    (Nm =:= "rt_b_u64_eq") orelse
+                    (Nm =:= "rt_b_u64_lt") orelse
+                    (Nm =:= "rt_b_u64_le") orelse
+                    (Nm =:= "rt_b_u64_gt") orelse
+                    (Nm =:= "rt_b_u64_ge")) of
+                    true -> 2;
+                    false -> case ((Nm =:= "rt_b_uring_open") orelse (Nm =:= "rt_b_uring_close")) of
+                        true -> 1;
+                        false -> case ((Nm =:= "rt_b_uring_batch_pwrite_sync") orelse
+                            (Nm =:= "rt_b_uring_ring_pread_u8") orelse
+                            (Nm =:= "rt_b_u8_vec_fill")) of
+                            true -> 4;
+                            false -> case ((Nm =:= "rt_b_uring_ring_pwrite_sync") orelse
+                                (Nm =:= "rt_b_u8_vec_copy_str_2d") orelse
+                                (Nm =:= "rt_b_u8_vec_copy") orelse
+                                (Nm =:= "rt_b_u8_vec_eq_range")) of
+                                true -> 5;
+                                false -> case ((Nm =:= "rt_b_unix_read_line_bounded") orelse
+                                    (Nm =:= "rt_b_unix_write_bounded") orelse
+                                    (Nm =:= "rt_b_u8_vec_set") orelse
+                                    (Nm =:= "rt_b_u8_vec_set_u16") orelse
+                                    (Nm =:= "rt_b_u8_vec_set_u32") orelse
+                                    (Nm =:= "rt_b_u8_vec_set_u56") orelse
+                                    (Nm =:= "rt_b_u8_vec_find") orelse
+                                    (Nm =:= "rt_b_u8_vec_copy_str") orelse
+                                    (Nm =:= "rt_b_uring_batch_pread_u8")) of
+                                    true -> 3;
+                                    false -> case ((Nm =:= "rt_b_unix_write") orelse
+                                        (Nm =:= "rt_b_u8_vec_make") orelse
+                                        (Nm =:= "rt_b_u8_vec_ref") orelse
+                                        (Nm =:= "rt_b_u8_vec_u16_at") orelse
+                                        (Nm =:= "rt_b_u8_vec_u32_at") orelse
+                                        (Nm =:= "rt_b_u8_vec_u56_at")) of
+                                        true -> 2;
+                                        false -> case ((Nm =:= "rt_b_unix_listen") orelse
+                                            (Nm =:= "rt_b_unix_accept") orelse
+                                            (Nm =:= "rt_b_unix_connect") orelse
+                                            (Nm =:= "rt_b_unix_read_line") orelse
+                                            (Nm =:= "rt_b_unix_close") orelse
+                                            (Nm =:= "rt_b_u8_vecp") orelse
+                                            (Nm =:= "rt_b_u8_vec_from_list") orelse
+                                            (Nm =:= "rt_b_u8_vec_len") orelse
+                                            (Nm =:= "rt_b_u8_vec_sum")) of
+                                            true -> 1;
+                                            false -> case ((Nm =:= "rt_b_u8_vec_adc_rows") orelse
+                                                (Nm =:= "rt_b_u8_vec_hamming_rows") orelse
+                                                (Nm =:= "rt_b_u8_vec_blit_2d")) of
+                                                true -> 6;
+                                                false -> -1
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1992,6 +2051,10 @@ xav_amir_rt_arity(Tgt) ->
                                 (Tgt =:= "rt_w1d_in_nursery") orelse
                                 (Tgt =:= "rt_w1d_vec_writable") orelse
                                 (Tgt =:= "rt_w1d_strbuf_writable") orelse
+                                (Tgt =:= "rt_w1d_hash_seed") orelse
+                                (Tgt =:= "rt_w1d_u64_to_val") orelse
+                                (Tgt =:= "rt_w1d_i64_to_val") orelse
+                                (Tgt =:= "rt_w1d_val_to_low_u64") orelse
                                 (Tgt =:= "rt_f64_unbox") orelse
                                 (Tgt =:= "rt_i64_to_val") orelse
                                 (Tgt =:= "rt_u64_to_val") orelse
@@ -2084,7 +2147,7 @@ xav_amir_staged_cnt_pos_p(St, R) ->
 %% a function of the dump has its computed mask, any other callee (another unit, never verified here) every GPR but
 %% rsp/rbp/r12/r13 (53199, fail closed).
 % local
-% -spec xav_amir_user_callee_mask(any(), list()) -> integer().
+% -spec xav_amir_user_callee_mask(any(), any()) -> integer().
 xav_amir_user_callee_mask(Tgt, RtTbls) ->
     Amap = xav_rt_tbl(RtTbls, 7, nil),
     case ((not (Amap =:= nil orelse Amap =:= [])) andalso maps:is_key(Tgt, Amap)) of
@@ -2224,6 +2287,7 @@ xav_amir_vec_scratch_err(St, Sz, Tgt, FnName, Idx) ->
 % -spec xav_amir_rt_val_arg_n(string()) -> integer().
 xav_amir_rt_val_arg_n(Tgt) ->
     case ((Tgt =:= "rt_err_i64_val") orelse
+        (Tgt =:= "rt_w1d_val_to_low_u64") orelse
         (Tgt =:= "rt_neg") orelse
         (Tgt =:= "rt_f64_unbox") orelse
         (Tgt =:= "rt_val_to_i64") orelse
@@ -2286,6 +2350,7 @@ xav_amir_rt_val_arg_n(Tgt) ->
                             false -> 0
                         end;
                         105 -> case ((Tgt =:= "rt_b_int") orelse
+                            (Tgt =:= "rt_b_i64_bit_raw") orelse
                             (Tgt =:= "rt_b_i64_vecp") orelse
                             (Tgt =:= "rt_b_i64_vec_len") orelse
                             (Tgt =:= "rt_b_i32_vecp") orelse
@@ -2307,6 +2372,10 @@ xav_amir_rt_val_arg_n(Tgt) ->
                             true -> 1;
                             false -> case ((Tgt =:= "rt_b_map_get") orelse
                                 (Tgt =:= "rt_b_map_has") orelse
+                                (Tgt =:= "rt_b_map_get_raw") orelse
+                                (Tgt =:= "rt_b_map_has_raw") orelse
+                                (Tgt =:= "rt_b_map_get_sym_raw") orelse
+                                (Tgt =:= "rt_b_map_has_sym_raw") orelse
                                 (Tgt =:= "rt_b_map_del") orelse
                                 (Tgt =:= "rt_b_map_merge") orelse
                                 (Tgt =:= "rt_b_member")) of
@@ -2371,9 +2440,37 @@ xav_amir_rt_val_arg_n(Tgt) ->
                                 end
                             end
                         end;
-                        117 -> case ((Tgt =:= "rt_b_u8_vecp") orelse (Tgt =:= "rt_b_u8_vec_len")) of
+                        117 -> case ((Tgt =:= "rt_b_u8_vecp") orelse
+                            (Tgt =:= "rt_b_u8_vec_len") orelse
+                            (Tgt =:= "rt_b_u64") orelse
+                            (Tgt =:= "rt_b_u64_to_i64") orelse
+                            (Tgt =:= "rt_b_u64_not") orelse
+                            (Tgt =:= "rt_b_u64_bswap")) of
                             true -> 1;
-                            false -> 0
+                            false -> case ((Tgt =:= "rt_b_u64_add") orelse
+                                (Tgt =:= "rt_b_u64_sub") orelse
+                                (Tgt =:= "rt_b_u64_mul") orelse
+                                (Tgt =:= "rt_b_u64_mulhi") orelse
+                                (Tgt =:= "rt_b_u64_div") orelse
+                                (Tgt =:= "rt_b_u64_rem") orelse
+                                (Tgt =:= "rt_b_u64_add_carry") orelse
+                                (Tgt =:= "rt_b_u64_sub_borrow") orelse
+                                (Tgt =:= "rt_b_u64_and") orelse
+                                (Tgt =:= "rt_b_u64_or") orelse
+                                (Tgt =:= "rt_b_u64_xor") orelse
+                                (Tgt =:= "rt_b_u64_shl") orelse
+                                (Tgt =:= "rt_b_u64_shr") orelse
+                                (Tgt =:= "rt_b_u64_sar") orelse
+                                (Tgt =:= "rt_b_u64_rotl") orelse
+                                (Tgt =:= "rt_b_u64_rotr") orelse
+                                (Tgt =:= "rt_b_u64_eq") orelse
+                                (Tgt =:= "rt_b_u64_lt") orelse
+                                (Tgt =:= "rt_b_u64_le") orelse
+                                (Tgt =:= "rt_b_u64_gt") orelse
+                                (Tgt =:= "rt_b_u64_ge")) of
+                                true -> 2;
+                                false -> 0
+                            end
                         end;
                         118 -> case ((Tgt =:= "rt_b_vecp") orelse (Tgt =:= "rt_b_vec_len")) of
                             true -> 1;
@@ -2415,7 +2512,7 @@ xav_amir_rt_val_arg_err(Tgt, Vk, FnName, Idx) ->
 %% callee's live-on-entry mask) and indirect `call-r`/`jmp-r`. Enforces TC, local-code-label, exact-label,
 %% frame-pointer, call-clobbered-dead and raw-in-val-arg rules (with audited exceptions for `rt_alloc_clo`,
 %% `rt_tail_guard`, `rt_call_clo`, variadic staged arrays, and stack-scratch vector soft helpers).
-% -spec xav_amir_call_prov_err(integer(), any(), xai_amir_st(), list(), string(), integer()) -> string().
+% -spec xav_amir_call_prov_err(integer(), any(), xai_amir_st(), any(), string(), integer()) -> string().
 xav_amir_call_prov_err(Op, Tgt, St, RtTbls, FnName, Idx) ->
     Fpm = al_at(St, 10),
     Dm = xav_cd_dead(al_at(St, 13)),
@@ -2937,7 +3034,7 @@ xav_amir_clob_dead_err(Ins, Mkind, Base, Rsp, Framed, Fpm, C0) ->
 %% callee's live-on-entry mask when the same-block `lea-rip r11` names a user function, rax/rdi/rsi for the rt_b_apply
 %% and rt_b_funcall dispatchers, otherwise rax/r10 plus the closure arity proven by a `(2 r clo 12) (10 r K)` check, all
 %% six SysV arguments when unproven) must not be a call-clobbered dead register (r11 itself is checked as an argument).
-% -spec xav_amir_tg_clob_err(xai_amir_st(), xai_inst_vec(), list(), string(), integer()) -> string().
+% -spec xav_amir_tg_clob_err(xai_amir_st(), xai_inst_vec(), any(), string(), integer()) -> string().
 xav_amir_tg_clob_err(St, Imap, RtTbls, FnName, Idx) ->
     C0 = xav_cd_dead(al_at(St, 13)),
     case (C0 =:= 0) of
@@ -4361,7 +4458,7 @@ xav_amir_mark_clo_edges(Edges, Gi, Acc) ->
 %% by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
 %% another unit is verified there, against the same rule for its own callers.
 % local
-% -spec xav_amir_env_reader_p(any(), list()) -> boolean().
+% -spec xav_amir_env_reader_p(any(), any()) -> boolean().
 xav_amir_env_reader_p(Lbl, RtTbls) ->
     Amap = xav_rt_tbl(RtTbls, 7, nil),
     (is_list(Lbl) andalso
@@ -4455,7 +4552,7 @@ xav_amir_half_ok_p(St, Imap, Idx) ->
 %% transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
 %% while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
 %% Also verifies that `rt_f16_widen_v`'s `half` selector in `rsi` is proven in `{0, 1}`.
-% -spec xav_amir_cfi_env_err(list(), xai_amir_st(), xai_inst_vec(), list(), integer(), string()) -> string().
+% -spec xav_amir_cfi_env_err(list(), xai_amir_st(), xai_inst_vec(), any(), integer(), string()) -> string().
 xav_amir_cfi_env_err(Ins, St, Imap, RtTbls, Idx, FnName) ->
     Op = al_car(Ins),
     Tgt = case ((Op =:= 7) orelse (Op =:= 8) orelse (Op =:= 9)) of
@@ -4580,7 +4677,7 @@ xav_amir_arity_need(M) ->
 %% address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
 %% define (but in Tier A another unit's export) fail closed.
 % local
-% -spec xav_amir_alloc_clo_err(xai_amir_st(), xai_inst_vec(), integer(), list()) -> string().
+% -spec xav_amir_alloc_clo_err(xai_amir_st(), xai_inst_vec(), integer(), any()) -> string().
 xav_amir_alloc_clo_err(St, Imap, Idx, RtTbls) ->
     case (not al_truthy(xav_cfi_has_p(al_at(St, 14), 32, 7))) of
         true -> "";

@@ -1063,7 +1063,10 @@ func xaVlinSvMakeSubtag(_ rtn: Any?) -> Any? {
 func xaVlinSvSetSubtag(_ rtn: Any?) -> Any? {
     if (rtn == "rt_b_f64_vec_set" || rtn == "rt_fbip_f64_vec_set") {
         return 56
-    } else if (rtn == "rt_b_i64_vec_set" || rtn == "rt_fbip_i64_vec_set") {
+    } else if (rtn == "rt_b_i64_vec_set" ||
+        rtn == "rt_fbip_i64_vec_set" ||
+        rtn == "rt_b_i64_vec_jpeg_fdct8x8" ||
+        rtn == "rt_fbip_i64_vec_jpeg_fdct8x8") {
         return 136
     } else if (rtn == "rt_b_f32_vec_set" || rtn == "rt_fbip_f32_vec_set") {
         return 88
@@ -1072,7 +1075,11 @@ func xaVlinSvSetSubtag(_ rtn: Any?) -> Any? {
         rtn == "rt_b_u8_vec_resample_h" ||
         rtn == "rt_fbip_u8_vec_resample_h" ||
         rtn == "rt_b_i32_vec_argon2_fill_block" ||
-        rtn == "rt_fbip_i32_vec_argon2_fill_block") {
+        rtn == "rt_fbip_i32_vec_argon2_fill_block" ||
+        rtn == "rt_b_i32_vec_vp8l_xform" ||
+        rtn == "rt_fbip_i32_vec_vp8l_xform" ||
+        rtn == "rt_b_i32_vec_jpeg_idct8x8" ||
+        rtn == "rt_fbip_i32_vec_jpeg_idct8x8") {
         return 184
     } else if (rtn == "rt_b_u8_vec_set" ||
         rtn == "rt_fbip_u8_vec_set" ||
@@ -1099,7 +1106,11 @@ func xaVlinSvSetSubtag(_ rtn: Any?) -> Any? {
         rtn == "rt_b_u8_vec_macc_u8" ||
         rtn == "rt_fbip_u8_vec_macc_u8" ||
         rtn == "rt_b_u8_vec_resample_v16" ||
-        rtn == "rt_fbip_u8_vec_resample_v16") {
+        rtn == "rt_fbip_u8_vec_resample_v16" ||
+        rtn == "rt_b_u8_vec_png_unfilter_row" ||
+        rtn == "rt_fbip_u8_vec_png_unfilter_row" ||
+        rtn == "rt_b_u8_vec_vp8_lpf" ||
+        rtn == "rt_fbip_u8_vec_vp8_lpf") {
         return 248
     } else if (rtn == "rt_b_vec_set" || rtn == "rt_fbip_vec_set") {
         return 104

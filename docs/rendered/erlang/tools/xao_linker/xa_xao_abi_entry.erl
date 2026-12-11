@@ -424,7 +424,9 @@ xa_xao_ae_evex(Tx, S, P, N) ->
     case (al_wrap((P + 4)) >= N) of
         true -> nil;
         false ->
-            Mp = (al_at(Tx, al_wrap((P + 1))) band 7),
+            P0 = al_at(Tx, al_wrap((P + 1))),
+            P1 = al_at(Tx, al_wrap((P + 2))),
+            Mp = (P0 band 7),
             B = al_at(Tx, al_wrap((P + 4))),
             Imm = ((Mp =:= 3) orelse
                 ((Mp =:= 1) andalso
@@ -433,7 +435,9 @@ xa_xao_ae_evex(Tx, S, P, N) ->
                         (B =:= 196) orelse
                         (B =:= 197) orelse
                         (B =:= 198)))),
-            case (not ((Mp =:= 1) orelse (Mp =:= 2) orelse (Mp =:= 3))) of
+            case ((not ((P0 band 12) =:= 0)) orelse
+                ((P1 band 4) =:= 0) orelse
+                (not ((Mp =:= 1) orelse (Mp =:= 2) orelse (Mp =:= 3)))) of
                 true -> nil;
                 false ->
                     xa_xao_ae_finish(
@@ -665,14 +669,21 @@ xa_xao_ae_local_text_tgts(Rbin, Pos, Acc) ->
             )
     end.
 
-%% Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+%% Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+%% and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
 % -spec xa_xao_ae_def_offs(string(), integer(), list()) -> list().
 xa_xao_ae_def_offs(Bin, Pos, Acc) ->
-    case (al_wrap((Pos + 8)) > al_len(Bin)) of
-        true -> Acc;
-        false ->
-            Slen = bytes_u32_at(Bin, al_wrap((Pos + 4))),
-            xa_xao_ae_def_offs(Bin, al_wrap((al_wrap((Pos + 8)) + Slen)), al_cons(bytes_u32_at(Bin, Pos), Acc))
+    N = al_len(Bin),
+    case (Pos =:= N) of
+        true -> al_vec([true, Acc]);
+        false -> case (al_wrap((Pos + 8)) > N) of
+            true -> al_vec([nil, nil]);
+            false -> Slen = bytes_u32_at(Bin, al_wrap((Pos + 4))),
+            case ((Slen < 0) orelse (Slen > al_wrap((N - al_wrap((Pos + 8)))))) of
+                true -> al_vec([nil, nil]);
+                false -> xa_xao_ae_def_offs(Bin, al_wrap((al_wrap((Pos + 8)) + Slen)), al_cons(bytes_u32_at(Bin, Pos), Acc))
+            end
+        end
     end.
 
 %% First offset of `offs` that is not a decoded instruction boundary of `iv`, else -1.
@@ -713,27 +724,34 @@ xa_xao_ae_x64_layout(Obj) ->
             ]);
         false ->
             Iv = al_at(D, 0),
-            Defs = xa_xao_ae_def_offs(
+            Dr = xa_xao_ae_def_offs(
                 al_at(Obj, 7),
                 0,
                 xa_xao_ae_local_text_tgts(al_at(Obj, 11), 0, xa_xao_ae_local_text_tgts(al_at(Obj, 12), 0, nil))
             ),
-            Nb = xa_xao_ae_off_not_boundary(Iv, Defs),
-            Fb = case (Nb >= 0) of
-                true -> -1;
-                false -> xa_xao_ae_field_bad(Iv, xa_xao_ae_all_offs(al_at(Obj, 11), 0, nil))
+            DefsOk = al_at(Dr, 0),
+            Nb = case al_truthy(DefsOk) of
+                true -> xa_xao_ae_off_not_boundary(Iv, al_at(Dr, 1));
+                false -> -1
             end,
-            case (Nb >= 0) of
-                true -> al_vec([
-                    ("Link error: " ++ (Oid ++ (": text definition at " ++ (al_str(Nb) ++ " is not on a decoded instruction boundary")))),
-                    Iv
-                ]);
-                false -> case (Fb >= 0) of
+            Fb = case (al_truthy(DefsOk) andalso (Nb < 0)) of
+                true -> xa_xao_ae_field_bad(Iv, xa_xao_ae_all_offs(al_at(Obj, 11), 0, nil));
+                false -> -1
+            end,
+            case (not al_truthy(DefsOk)) of
+                true -> al_vec([("Link error: " ++ (Oid ++ ": malformed or truncated text_defs table")), Iv]);
+                false -> case (Nb >= 0) of
                     true -> al_vec([
-                        ("Link error: " ++ (Oid ++ (": text relocation at " ++ (al_str(Fb) ++ " splits a decoded instruction")))),
+                        ("Link error: " ++ (Oid ++ (": text definition at " ++ (al_str(Nb) ++ " is not on a decoded instruction boundary")))),
                         Iv
                     ]);
-                    false -> al_vec([nil, Iv])
+                    false -> case (Fb >= 0) of
+                        true -> al_vec([
+                            ("Link error: " ++ (Oid ++ (": text relocation at " ++ (al_str(Fb) ++ " splits a decoded instruction")))),
+                            Iv
+                        ]);
+                        false -> al_vec([nil, Iv])
+                    end
                 end
             end
     end.
@@ -1200,7 +1218,7 @@ xa_xao_abi_entry_rel_ok_p(Sym, Oi, Obj, Iobjs, IsA64, Owners) ->
     al_null(xa_xao_ae_rel_diag(Sym, Oi, Obj, al_vec([Iobjs, IsA64, Owners]))).
 
 %% `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-%% `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+%% `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 % -spec xa_xao_abi_entry_owners_bin(string(), integer(), integer(), integer(), xal_intmap()) -> list().
 xa_xao_abi_entry_owners_bin(Bin, Pos, N, Oi, Owners) ->
     case (Pos >= N) of
@@ -1216,7 +1234,7 @@ xa_xao_abi_entry_owners_bin(Bin, Pos, N, Oi, Owners) ->
             end,
             case (not al_truthy(WP)) of
                 true -> xa_xao_abi_entry_owners_bin(Bin, al_wrap((S0 + Slen)), N, Oi, Owners);
-                false -> case ((not (Prev =:= nil orelse Prev =:= [])) andalso (not (Prev =:= Oi))) of
+                false -> case (not (Prev =:= nil orelse Prev =:= [])) of
                     true -> al_vec([
                         Owners,
                         ("Link error: guard-eliding worker alias " ++ Sym ++ " is defined twice or by a foreign object")
@@ -1226,8 +1244,8 @@ xa_xao_abi_entry_owners_bin(Bin, Pos, N, Oi, Owners) ->
             end
     end.
 
-%% `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-%% (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+%% `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+%% `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 % -spec xa_xao_abi_entry_owners(list(xal_idxobjpair()), xal_intmap()) -> list().
 xa_xao_abi_entry_owners(Iobjs, Owners) ->
     case (Iobjs =:= nil orelse Iobjs =:= []) of
@@ -1235,7 +1253,7 @@ xa_xao_abi_entry_owners(Iobjs, Owners) ->
         false ->
             Oi = al_car(al_car(Iobjs)),
             Obj = al_cdr(al_car(Iobjs)),
-            case (al_truthy(al_at(Obj, 2)) orelse (not al_truthy(xal_obj_has_local_pfx(al_at(Obj, 0))))) of
+            case al_truthy(al_at(Obj, 2)) of
                 true -> xa_xao_abi_entry_owners(al_cdr(Iobjs), Owners);
                 false ->
                     R1 = xa_xao_abi_entry_owners_bin(al_at(Obj, 7), 0, al_len(al_at(Obj, 7)), Oi, Owners),

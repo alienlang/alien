@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 208 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 6 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -202,9 +202,21 @@ pub fn xae_single(v: Val) -> Val {
     }
 }
 
-/// Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range.
+/// Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check).
 pub fn xae_fix61p(n: Val) -> Val {
-    ((n >= -1152921504606846976) && (n <= 1152921504606846975))
+    fixnump(n)
+}
+
+/// Inline single-value extraction macro avoiding function-call overhead on non-pair values.
+// macro
+pub fn xae_single_m(v: Val) -> Val {
+    vec![sym("let"), vec![vec![sym("_v#"), v]], vec![sym("if"), vec![sym("and"), vec![sym("pairp"), sym("_v#")], vec![sym("eq"), vec![sym("car"), sym("_v#")], sym("xae-mv-sentinel")]], vec![sym("list-head-or"), vec![sym("cdr"), sym("_v#")], None], sym("_v#")]]
+}
+
+/// Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression.
+// macro
+pub fn xae_depth_limit_m(d: Val, genv: Val) -> Val {
+    vec![sym("and"), vec![sym("fx>="), d, 2500], vec![sym("or"), vec![sym("fx>="), d, 12000], vec![sym("at"), genv, 4]]]
 }
 
 /// Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range.
@@ -224,7 +236,63 @@ pub fn xae_to_fix61(n: Val) -> Val {
 /// Interpreted closures and builtins are represented as native 0-arg pure closures
 /// returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
 /// all behave with 100% exact parity without tag collisions or escaping effects.
-/// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+/// True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+// local
+fn xae_expr_no_tc_p(e: Val) -> bool {
+    if (!pairp(e)) {
+        true
+    } else if (!symbolp(head(e))) {
+        None
+    } else {
+        let __xar_case_k = head(e);
+        if __xar_case_k == sym("+") || __xar_case_k == sym("-") || __xar_case_k == sym("*") || __xar_case_k == sym("=") || __xar_case_k == sym("<") || __xar_case_k == sym(">") || __xar_case_k == sym("<=") || __xar_case_k == sym(">=") || __xar_case_k == sym("fx+") || __xar_case_k == sym("fx-") || __xar_case_k == sym("fx*") || __xar_case_k == sym("fx=") || __xar_case_k == sym("fx<") || __xar_case_k == sym("fx>") || __xar_case_k == sym("fx<=") || __xar_case_k == sym("fx>=") || __xar_case_k == sym("f64+") || __xar_case_k == sym("f64-") || __xar_case_k == sym("cons") || __xar_case_k == sym("car") || __xar_case_k == sym("cdr") || __xar_case_k == sym("cadr") || __xar_case_k == sym("cddr") || __xar_case_k == sym("list") || __xar_case_k == sym("null") || __xar_case_k == sym("not") || __xar_case_k == sym("eq") || __xar_case_k == sym("equal") || __xar_case_k == sym("numberp") || __xar_case_k == sym("symbolp") || __xar_case_k == sym("pairp") || __xar_case_k == sym("stringp") || __xar_case_k == sym("quote") {
+            true
+        } else if __xar_case_k == sym("if") {
+            if pairp(tail(e)) {
+                if pairp(tail(tail(e))) {
+                    if al_truthy(&(xae_expr_no_tc_p(head(tail(tail(e)))))) {
+                        if tail(tail(tail(e))).is_none() {
+                            true
+                        } else {
+                            if pairp(tail(tail(tail(e)))) {
+                                if tail(tail(tail(tail(e)))).is_none() {
+                                    xae_expr_no_tc_p(head(tail(tail(tail(e)))))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when the last expression of implicit progn `body` cannot tail-call a user closure.
+// local
+fn xae_body_no_tc_p(body: Val) -> bool {
+    if (!pairp(body)) {
+        true
+    } else if tail(body).is_none() {
+        xae_expr_no_tc_p(head(body))
+    } else {
+        xae_body_no_tc_p(tail(body))
+    }
+}
+
+/// Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+/// bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
 pub fn xae_clo_flags(reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_idx: i64) -> i64 {
     let f0 = (if ((!reqs.is_none()) || (!ens.is_none()) || (!decs.is_none())) { 1 } else { 0 });
     let f1 = (if (!ptypes.is_none()) { (f0 | 2) } else { f0 });
@@ -233,10 +301,14 @@ pub fn xae_clo_flags(reqs: Val, ens: Val, decs: Val, ptypes: Val, rt: Val, rest_
         ((rt == "any") || ((rt == "bool") || (!al_truthy(&(xae_pt_trivial_p(rt))))))
     );
     let f2 = (if al_truthy(&(has_rt)) { (f1 | 4) } else { f1 });
-    if (rest_idx >= 0) {
-        (f2 | 16)
+    let f3 = (if (rest_idx >= 0) { (f2 | 16) } else { f2 });
+    if (((!ptypes.is_none()) || al_truthy(&(has_rt))) &&
+        (al_truthy(&(xae_t21_sig_has_lin_p(ptypes, rt))) ||
+            al_truthy(&(xae_t12_any_lenvar_p(ptypes))) ||
+            al_truthy(&(xae_t12_lenvar_pt_p(rt))))) {
+        (f3 | 64)
     } else {
-        f2
+        f3
     }
 }
 
@@ -287,6 +359,7 @@ pub fn xae_make_clo_trc(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, n
     } else {
         f0
     };
+    let f2 = (if ((!((f1 & 4) == 0)) && al_truthy(&(xae_body_no_tc_p(body)))) { (f1 | 128) } else { f1 });
     let desc = vec![
         sym("xae-clo"),
         params,
@@ -299,7 +372,7 @@ pub fn xae_make_clo_trc(params: Val, body: Val, lenv: XaeLenv, genv: Vec<Val>, n
         decs,
         ptypes,
         rt,
-        f1,
+        f2,
         rest_idx,
         caps
     ];
@@ -579,11 +652,13 @@ pub fn xae_genv_with_arena_depth(genv: Vec<Val>, nad: i64) -> Vec<Val> {
     map_put(genv, 15, nad)
 }
 
-/// Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
-/// of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
-/// `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
+/// Reads the running function's capability context (slot 18) without `vec-get-or` overhead.
 pub fn xae_genv_caps(genv: Vec<Val>) -> i64 {
-    al_vec_get_or(genv, 18, xae_caps_all())
+    if (genv.len() > 18) {
+        al_at(genv, 18)
+    } else {
+        767
+    }
 }
 
 /// Returns updated evaluator state with a replaced capability context.
@@ -591,23 +666,39 @@ pub fn xae_genv_with_caps(genv: Vec<Val>, c: i64) -> Vec<Val> {
     map_put(genv, 18, c)
 }
 
-/// Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses.
+/// Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames).
 pub fn xae_lenv_find<K, V>(sym_2: K, lenv: Vec<(K, V)>) -> Val {
     if lenv.is_none() {
         None
     } else {
-        let ent = head(lenv);
-        let rest = tail(lenv);
-        if al_eq(head(ent), sym_2) {
-            ent
-        } else if rest.is_none() {
+        let e0 = head(lenv);
+        let r1 = tail(lenv);
+        if al_eq(head(e0), sym_2) {
+            e0
+        } else if r1.is_none() {
             None
         } else {
-            let next = head(rest);
-            if al_eq(head(next), sym_2) {
-                next
+            let e1 = head(r1);
+            let r2 = tail(r1);
+            if al_eq(head(e1), sym_2) {
+                e1
+            } else if r2.is_none() {
+                None
             } else {
-                xae_lenv_find(sym_2, tail(rest))
+                let e2 = head(r2);
+                let r3 = tail(r2);
+                if al_eq(head(e2), sym_2) {
+                    e2
+                } else if r3.is_none() {
+                    None
+                } else {
+                    let e3 = head(r3);
+                    if al_eq(head(e3), sym_2) {
+                        e3
+                    } else {
+                        xae_lenv_find(sym_2, tail(r3))
+                    }
+                }
             }
         }
     }
@@ -2567,15 +2658,15 @@ pub fn xae_recv_mbox_until(deadline: Val, genv: Val) -> Val {
     }
 }
 
-/// Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+/// Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive.
 // !caps: !actors
 pub fn xae_recv_loop(genv: Val) -> Val {
-    xae_recv_raw_blocking(genv)
+    xae_recv_raw_blocking((if al_eq(al_at(genv, 17), sym("plain-maps")) { map_put(genv, 17, None) } else { genv }))
 }
 
-/// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order.
+/// Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages.
 // !caps: !actors
 pub fn xae_recv_timeout_loop(ms: Val, genv: Val) -> Val {
-    xae_recv_raw_timeout(ms, genv)
+    xae_recv_raw_timeout(ms, (if al_eq(al_at(genv, 17), sym("plain-maps")) { map_put(genv, 17, None) } else { genv }))
 }
 

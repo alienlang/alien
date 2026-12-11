@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 185 fns, 0 structs | 4 effectful]
+// [Alien pure view (cpp) | 188 fns, 0 structs | 4 effectful]
 
 #include <any>
 #include <cstddef>
@@ -304,8 +304,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -440,10 +439,27 @@ template <std::size_t I, typename C> inline auto al_at_c(const C& c) {
 }
 template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { return al_at(c, i); }
 template <typename C, typename I> inline auto al_vec_ref(const C& c, const I& i) { return al_at(c, i); }
+template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& idx, const V& v) {
+  if constexpr (requires { c.size(); c[std::size_t{0}]; typename C::value_type; }) {
+    using E = typename C::value_type;
+    const int64_t k = al_int(idx);
+    if (k >= 0 && k < static_cast<int64_t>(c.size())) {
+      if constexpr (std::is_integral_v<E> && !std::is_same_v<E, bool>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_int(v));
+      else if constexpr (std::is_floating_point_v<E>) c[static_cast<std::size_t>(k)] = static_cast<E>(al_f64(v));
+      else c[static_cast<std::size_t>(k)] = static_cast<E>(v);
+    }
+  } else { (void)idx; (void)v; }
+  return c;
+}
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -601,7 +617,7 @@ using XaaeState = std::vector<AlVal>;
 [[nodiscard]] AlVal xaire_parse_len_lin_terms(AlVal xs, AlVal acc);
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_deref_live_href(AlVal v, XaaeGenSet dgen, XaaeIntMap agen);
 [[nodiscard]] std::string xaire_rt_type_name(AlVal v, XaaeMemMap mem);
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_rt_map_pairs(auto xs, XaaeEnvMap m, XaaeGenSet dgen, XaaeIntMap agen, XaaeMemMap mem, XaaeArenaStack astk);
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_rt_map_pairs(auto xs, XaaeAnyMap m, XaaeGenSet dgen, XaaeIntMap agen, XaaeMemMap mem, XaaeArenaStack astk);
 
 /// Initial virtual heap bump pointer (0x10000000) above the raw data segment.
 [[nodiscard]] int64_t xaire_hp_init() {
@@ -2532,10 +2548,10 @@ template <typename A = AlVal>
   }
 }
 
-/// Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-[[nodiscard]] XaaeParseRes xaire_parse_blocks_loop(XaaeAnyList bforms, XaaeStrMap blk_map, AlVal first_blk, XaaeStrMap valtypes) {
+/// Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`.
+[[nodiscard]] XaaeParseRes xaire_parse_blocks_loop(XaaeAnyList bforms, XaaeAnyList blks_rev, AlVal first_blk, XaaeStrMap valtypes) {
   if (al_is_null(bforms)) {
-    return xaire_ok(al_list(blk_map, first_blk, valtypes));
+    return xaire_ok(al_list(al_reverse(blks_rev), first_blk, valtypes));
   } else {
     const auto br1 = xaire_parse_block(al_head(bforms));
     if (xaire_err_p(br1)) {
@@ -2547,12 +2563,12 @@ template <typename A = AlVal>
       const auto vt1 = xaire_reg_params_types(al_nth(int64_t{2}, blk), valtypes);
       const auto insts = al_nth(int64_t{3}, blk);
       const auto vt2 = xaire_reg_insts_types(insts, int64_t{0}, al_len(insts), vt1);
-      return xaire_parse_blocks_loop(al_tail(bforms), al_put(blk_map, bn, blk), fb, vt2);
+      return xaire_parse_blocks_loop(al_tail(bforms), al_cons(blk, blks_rev), fb, vt2);
     }
   }
 }
 
-/// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+/// Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector.
 [[nodiscard]] XaaeParseRes xaire_parse_func(AlVal form) {
   if (!(al_is_pair(form) &&
     al_truthy(xaire_proper_list_p(form)) &&
@@ -2613,7 +2629,7 @@ template <typename A = AlVal>
           } else {
             const auto br1 = xaire_parse_blocks_loop(
               bforms,
-              AlMap{},
+              nullptr,
               nullptr,
               xaire_reg_params_types(al_tail(pr), AlMap{})
             );
@@ -2622,16 +2638,21 @@ template <typename A = AlVal>
             } else {
               const auto bi = al_tail(br1);
               return xaire_ok(
-                al_list(
+                std::vector<AlVal>{
                   al_sym("fn"),
                   fname,
                   al_tail(pr),
                   al_tail(rr),
-                  al_nth(int64_t{0}, bi),
+                  nullptr,
                   al_nth(int64_t{1}, bi),
                   al_nth(int64_t{2}, bi),
-                  al_if(al_truthy(has_attrs), [&]() { return al_tail(al_head(body0)); }, [&]() { return nullptr; })
-                )
+                  al_if(al_truthy(has_attrs), [&]() { return al_tail(al_head(body0)); }, [&]() { return nullptr; }),
+                  nullptr,
+                  int64_t{-1},
+                  al_nth(int64_t{0}, bi),
+                  nullptr,
+                  nullptr,
+                }
               );
             }
           }
@@ -2822,8 +2843,8 @@ template <typename A = AlVal>
           return xaire_parse_mod_items(
             al_tail(items),
             data_map,
-            al_put(fn_map, al_nth(int64_t{1}, fn), fn),
-            al_cons(al_nth(int64_t{1}, fn), fn_order)
+            al_put(fn_map, al_at_c<1>(fn), fn),
+            al_cons(al_at_c<1>(fn), fn_order)
           );
         }
       } else {
@@ -3010,7 +3031,7 @@ template <typename A = AlVal>
 
 /// Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
 // local
-[[nodiscard]] XaaeState xaire_st_with_pc(XaaeState st, XaaeAnyList fn, XaaeAnyList blk, int64_t pc, XaaeEnvMap env) {
+[[nodiscard]] XaaeState xaire_st_with_pc(XaaeState st, std::vector<AlVal> fn, std::vector<AlVal> blk, int64_t pc, XaaeEnvMap env) {
   return XaaeState{
     fn,
     blk,
@@ -3090,19 +3111,26 @@ template <typename A = AlVal>
   }
 }
 
-/// Marks a failed environment lookup without confusing it with a bound AIR nil value.
-// local
-[[nodiscard]] AlVal xaire_missing_operand() {
-  return nullptr;
-}
-
-/// Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+/// Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_eval_op(XaaeAnyList op, XaaeEnvMap env, XaaeStrMap mod_data, [[maybe_unused]] XaaeStrMap valtypes) {
   const auto xar_case_k = al_head(op);
   if (al_equal(xar_case_k, al_sym("var"))) {
-    const auto nm = al_head(al_tail(op));
-    const auto v = al_map_get_or(env, nm, xaire_missing_operand);
+    const auto r1 = al_tail(op);
+    const auto nm = al_head(r1);
+    const auto v = [&]() -> AlVal {
+      if (al_is_vec(env)) {
+        const auto r2 = al_tail(r1);
+        const auto sl = al_if(al_is_pair(r2), [&]() { return al_head(r2); }, [&]() { return al_map_get_or(al_at_c<1>(env), nm, int64_t{-1}); });
+        if (sl >= int64_t{2}) {
+          return al_at(env, sl);
+        } else {
+          return xaire_missing_operand;
+        }
+      } else {
+        return al_map_get_or(env, nm, xaire_missing_operand);
+      }
+    }();
     if (al_eq(v, xaire_missing_operand)) {
       return std::make_tuple(nullptr, al_list(al_sym("trap"), "user", al_cat("undefined SSA variable: ", nm)));
     } else {
@@ -3192,6 +3220,43 @@ template <typename A = AlVal>
   }
 }
 
+/// Writes parameter bindings in place into a thawed register-file `!vec` with arity checking.
+// local
+// !unique: regs: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_params_mut(XaaeAnyList params, XaaeAnyList vals, std::vector<AlVal> regs, std::string ctx) {
+  if (al_is_null(params) && al_is_null(vals)) {
+    return std::make_tuple(true, regs);
+  } else if (al_is_null(params) || al_is_null(vals)) {
+    return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat(ctx, ": parameter arity mismatch")));
+  } else {
+    const auto p = al_head(params);
+    const auto sl = al_nth(int64_t{3}, p);
+    return xaire_bind_params_mut(
+      al_tail(params),
+      al_tail(vals),
+      al_if((sl >= int64_t{2}), [&]() { return al_put(regs, sl, al_head(vals)); }, [&]() { return regs; }),
+      ctx
+    );
+  }
+}
+
+/// Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_params_map(XaaeAnyList params, XaaeAnyList vals, AlMap env, std::string ctx) {
+  if (al_is_null(params) && al_is_null(vals)) {
+    return std::make_tuple(true, env);
+  } else if (al_is_null(params) || al_is_null(vals)) {
+    return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat(ctx, ": parameter arity mismatch")));
+  } else {
+    return xaire_bind_params_map(
+      al_tail(params),
+      al_tail(vals),
+      al_put(env, al_head(al_head(params)), al_head(vals)),
+      ctx
+    );
+  }
+}
+
 /// Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_params_env(XaaeAnyList params, XaaeAnyList vals, XaaeEnvMap env, std::string ctx) {
@@ -3199,13 +3264,10 @@ template <typename A = AlVal>
     return std::make_tuple(true, env);
   } else if (al_is_null(params) || al_is_null(vals)) {
     return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat(ctx, ": parameter arity mismatch")));
+  } else if (al_is_vec(env)) {
+    return xaire_bind_params_mut(params, vals, xaire_thaw_regs(env), ctx);
   } else {
-    return xaire_bind_params_env(
-      al_tail(params),
-      al_tail(vals),
-      al_put(env, al_nth(int64_t{0}, al_head(params)), al_head(vals)),
-      ctx
-    );
+    return xaire_bind_params_map(params, vals, env, ctx);
   }
 }
 
@@ -3220,14 +3282,8 @@ template <typename A = AlVal>
     if (al_is_null(facts)) {
       return xaire_check_params_facts(al_tail(params), env, dead_gens, mem, ctx);
     } else {
-      const auto [ok, err] = xaire_check_facts_list(
-        al_get(env, nm),
-        facts,
-        env,
-        dead_gens,
-        mem,
-        al_cat(ctx, " param ", nm)
-      );
+      const auto pv = al_if(al_is_vec(env), [&]() { return al_at(env, al_nth(int64_t{3}, p)); }, [&]() { return al_map_get_or(env, nm, xaire_missing_operand); });
+      const auto [ok, err] = xaire_check_facts_list(pv, facts, env, dead_gens, mem, al_cat(ctx, " param ", nm));
       if (al_is_null(ok)) {
         return std::make_tuple(nullptr, err);
       } else {
@@ -3254,6 +3310,42 @@ template <typename A = AlVal>
   }
 }
 
+/// Writes multi-destination bindings into a thawed register-file `!vec` in place.
+// local
+// !unique: regs: (!vec any)
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_dsts_mut(XaaeAnyList dsts, XaaeAnyList vals, std::vector<AlVal> regs, std::string ctx) {
+  if (al_is_null(dsts)) {
+    return std::make_tuple(true, regs);
+  } else if (al_is_null(vals)) {
+    return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat(ctx, ": missing return value")));
+  } else {
+    const auto sl = al_nth(int64_t{2}, al_head(dsts));
+    return xaire_bind_dsts_mut(
+      al_tail(dsts),
+      al_tail(vals),
+      al_if((sl >= int64_t{2}), [&]() { return al_put(regs, sl, al_head(vals)); }, [&]() { return regs; }),
+      ctx
+    );
+  }
+}
+
+/// Writes multi-destination bindings into a string-keyed environment map in O(k).
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_dsts_map(XaaeAnyList dsts, XaaeAnyList vals, AlMap env, std::string ctx) {
+  if (al_is_null(dsts)) {
+    return std::make_tuple(true, env);
+  } else if (al_is_null(vals)) {
+    return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat(ctx, ": missing return value")));
+  } else {
+    return xaire_bind_dsts_map(
+      al_tail(dsts),
+      al_tail(vals),
+      al_put(env, al_head(al_head(dsts)), al_head(vals)),
+      ctx
+    );
+  }
+}
+
 /// Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
 // local
 [[nodiscard]] std::tuple<AlVal, AlVal> xaire_bind_dsts_loop(XaaeAnyList dsts, XaaeAnyList vals, XaaeEnvMap env, XaaeAnyList facts, bool chk_facts, XaaeGenSet dead_gens, XaaeMemMap mem, std::string ctx) {
@@ -3261,51 +3353,80 @@ template <typename A = AlVal>
     return std::make_tuple(true, env);
   } else if (al_is_null(vals)) {
     return std::make_tuple(nullptr, al_list(al_sym("trap"), "arity", al_cat(ctx, ": missing return value")));
-  } else {
+  } else if (al_is_null(al_tail(dsts))) {
     const auto d = al_head(dsts);
     const auto nm = al_head(d);
     const auto v = al_head(vals);
-    const auto env1 = al_put(env, nm, v);
-    const auto rest = al_tail(dsts);
+    const auto env1 = [&]() -> AlVal {
+      if (al_is_vec(env)) {
+        const auto sl = al_nth(int64_t{2}, d);
+        if (sl >= int64_t{2}) {
+          return al_vec_set(env, sl, v);
+        } else {
+          return env;
+        }
+      } else {
+        return al_put(env, nm, v);
+      }
+    }();
     if (chk_facts && (!al_is_null(facts))) {
       const auto [ok, err] = xaire_check_facts_list(v, facts, env1, dead_gens, mem, al_cat(ctx, " dst ", nm));
       if (al_is_null(ok)) {
         return std::make_tuple(nullptr, err);
-      } else if (al_is_null(rest)) {
-        return std::make_tuple(true, env1);
       } else {
-        return xaire_bind_dsts_loop(rest, al_tail(vals), env1, nullptr, chk_facts, dead_gens, mem, ctx);
+        return std::make_tuple(true, env1);
       }
-    } else if (al_is_null(rest)) {
-      return std::make_tuple(true, env1);
     } else {
-      return xaire_bind_dsts_loop(rest, al_tail(vals), env1, nullptr, chk_facts, dead_gens, mem, ctx);
+      return std::make_tuple(true, env1);
+    }
+  } else {
+    const auto d0 = al_head(dsts);
+    const auto nm0 = al_head(d0);
+    const auto v0 = al_head(vals);
+    const auto [ok1, env1] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (al_is_vec(env)) {
+        return xaire_bind_dsts_mut(dsts, vals, xaire_thaw_regs(env), ctx);
+      } else {
+        return xaire_bind_dsts_map(dsts, vals, env, ctx);
+      }
+    }();
+    if (al_is_null(ok1)) {
+      return std::make_tuple(nullptr, env1);
+    } else if (chk_facts && (!al_is_null(facts))) {
+      const auto [ok2, err] = xaire_check_facts_list(v0, facts, env1, dead_gens, mem, al_cat(ctx, " dst ", nm0));
+      if (al_is_null(ok2)) {
+        return std::make_tuple(nullptr, err);
+      } else {
+        return std::make_tuple(true, env1);
+      }
+    } else {
+      return std::make_tuple(true, env1);
     }
   }
 }
 
 /// Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_jump_to_blk(XaaeState st, XaaeAnyList fn, std::string bname, XaaeAnyList edge_arg_ops) {
-  const auto blk_map = al_nth(int64_t{4}, fn);
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_jump_to_blk(XaaeState st, std::vector<AlVal> fn, std::string bname, XaaeAnyList edge_arg_ops) {
+  const auto blk_map = al_at_c<4>(fn);
   const auto tblk = al_get(blk_map, bname);
   if (al_is_null(tblk)) {
     return std::make_tuple(nullptr, al_list(al_sym("trap"), "user", al_cat("unknown block: ", bname)));
   } else {
     const auto env = xaire_st_env(st);
-    const auto vt = al_nth(int64_t{6}, fn);
+    const auto vt = al_at_c<6>(fn);
     const auto mdata = xaire_st_data(st);
     const auto [ok, eargs] = xaire_eval_ops(edge_arg_ops, env, mdata, vt);
     if (al_is_null(ok)) {
       return std::make_tuple(nullptr, eargs);
     } else {
       const auto [ok2, nenv] = xaire_bind_params_loop(
-        al_nth(int64_t{2}, tblk),
+        al_at_c<2>(tblk),
         eargs,
         env,
         al_truthy(xaire_st_chkf(st)),
         xaire_st_dgen(st),
         xaire_st_mem(st),
-        al_cat(al_nth(int64_t{1}, fn), ":", bname)
+        al_cat(al_at_c<1>(fn), ":", bname)
       );
       if (al_is_null(ok2)) {
         return std::make_tuple(nullptr, nenv);
@@ -4787,7 +4908,7 @@ template <typename A = AlVal>
 }
 
 /// Builds the map in source order so the last occurrence of each key wins.
-[[nodiscard]] std::tuple<AlVal, AlVal> xaire_rt_map_pairs(auto xs, XaaeEnvMap m, XaaeGenSet dgen, XaaeIntMap agen, XaaeMemMap mem, XaaeArenaStack astk) {
+[[nodiscard]] std::tuple<AlVal, AlVal> xaire_rt_map_pairs(auto xs, XaaeAnyMap m, XaaeGenSet dgen, XaaeIntMap agen, XaaeMemMap mem, XaaeArenaStack astk) {
   const auto [ok, v] = xaire_deref_mem(xs, dgen, mem);
   if (al_is_null(ok)) {
     return std::make_tuple(nullptr, v);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 90 fns, 0 structs | 42 effectful]
+// [Alien pure view (ts) | 90 fns, 0 structs | 43 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7,16 +7,14 @@ const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ??
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -38,7 +36,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -729,10 +728,10 @@ function xaeEvalCallSlow(hd: unknown, args: unknown, lenv: unknown, genv: unknow
   }
 }
 
-/** Returns t iff no hot builtin has been globally redefined or lexically shadowed. */
-// local
-function xaeHotUnshadowedP(genv: readonly unknown[]): boolean {
-  return al_bool((xaeGenvHotRedef(genv) === 0n));
+/** Inline check that no hot builtin has been globally redefined or lexically shadowed (slot 16 == 0). */
+// macro
+export function xaeHotUnshadowedP(genv: unknown): unknown {
+  return [sym("fx="), [sym("at"), genv, 16n], 0n];
 }
 
 /** Evaluates a single hot operand once, using the caller's binder only inside the fast expression. */
@@ -742,7 +741,7 @@ export function xaeHotUnary(ctx: unknown, arg: unknown, expr: unknown): unknown 
   const lenv = nth(2n, ctx);
   const genv = nth(3n, ctx);
   const depth = nth(4n, ctx);
-  return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("null"), [sym("cdr"), args]], [sym("xae-hot-unshadowed-p"), genv]], [sym("bind"), [arg, sym("ng#")], [sym("xae-eval-nt-d"), [sym("car"), args], lenv, genv, depth], [sym("values"), expr, sym("ng#")]], [sym("xae-eval-call-slow"), ...ctx]];
+  return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("null"), [sym("cdr"), args]], [sym("fx="), [sym("at"), genv, 16n], 0n]], [sym("bind"), [arg, sym("ng#")], [sym("xae-eval-nt-d"), [sym("car"), args], lenv, genv, depth], [sym("values"), expr, sym("ng#")]], [sym("xae-eval-call-slow"), ...ctx]];
 }
 
 /** Binds two operands after shape validation, preserving operand order and the resulting environment. */
@@ -760,7 +759,7 @@ export function xaeBindEvaluatedPair(ctx: unknown, names: unknown, body: unknown
 export function xaeHotBinary(ctx: unknown, names: unknown, body: unknown): unknown {
   const args = nth(1n, ctx);
   const genv = nth(3n, ctx);
-  return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("pairp"), [sym("cdr"), args]], [sym("null"), [sym("cddr"), args]], [sym("xae-hot-unshadowed-p"), genv]], [sym("xae-bind-evaluated-pair"), ctx, names, body], [sym("xae-eval-call-slow"), ...ctx]];
+  return [sym("if"), [sym("and"), [sym("pairp"), args], [sym("pairp"), [sym("cdr"), args]], [sym("null"), [sym("cddr"), args]], [sym("fx="), [sym("at"), genv, 16n], 0n]], [sym("xae-bind-evaluated-pair"), ctx, names, body], [sym("xae-eval-call-slow"), ...ctx]];
 }
 
 /** Keeps native numeric fast paths specialized and falls back to the original handler for type errors. */
@@ -781,7 +780,7 @@ export function xaeHotBinop(ctx: unknown, op: unknown, kind: unknown, fallback: 
       }
       case sym("fix"):
       {
-        return [sym("and"), [sym("numberp"), a], [sym("xae-fix61p"), a], [sym("numberp"), b], [sym("xae-fix61p"), b]];
+        return [sym("and"), [sym("fixnump"), a], [sym("fixnump"), b]];
       }
       default:
       {
@@ -1368,15 +1367,304 @@ function xaeEvalLiteralShiftD(hd: unknown, args: unknown, lenv: unknown, genv: u
   }
 }
 
-/** Dispatches forms directly while preserving unboxed evaluator depth and unshadowed builtin fast paths. */
+/** Dense integer jump-table dispatch (codes 1..65 from `genv` slot 19) for all secondary hot builtins and special forms. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeEvalSpecialCodeD(code: bigint, hd: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  switch (code) {
+    case 1n:
+    {
+      return xaeEvalHotByteD(hd, args, lenv, genv, d);
+    }
+    case 2n:
+    {
+      return xaeEvalHotModD(hd, args, lenv, genv, d);
+    }
+    case 3n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), Star, int, xaeBMul);
+    }
+    case 4n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), Lt, int, xaeBLt);
+    }
+    case 5n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), Gt, int, xaeBGt);
+    }
+    case 6n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), LtEq, int, xaeBLe);
+    }
+    case 7n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), GtEq, int, xaeBGe);
+    }
+    case 8n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(xaeSafeCdr(a, "cadr"), "cadr"));
+    }
+    case 9n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(xaeSafeCdr(a, "cddr"), "cddr"));
+    }
+    case 10n:
+    {
+      return xaeEvalHotNthD(hd, args, lenv, genv, d);
+    }
+    case 11n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, numberp(a));
+    }
+    case 12n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, symbolp(a));
+    }
+    case 13n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, pairp(a));
+    }
+    case 14n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, stringp(a));
+    }
+    case 15n:
+    {
+      return xaeEvalHotEqualD(hd, args, lenv, genv, d);
+    }
+    case 16n:
+    {
+      return xaeEvalHotMapGetD(hd, args, lenv, genv, d);
+    }
+    case 17n:
+    {
+      return xaeEvalHotMapPutD(hd, args, lenv, genv, d);
+    }
+    case 18n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), fxStar, fix, xaeBFxMul);
+    }
+    case 19n:
+    {
+      if (al_truthy(xaeHotUnshadowedP(genv))) {
+        return xaeEvalArgsD(args, lenv, genv, d);
+      } else {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      }
+    }
+    case 20n:
+    {
+      return xaeHotUnary(hd(args, lenv, genv, d), a, al_bool((a === null)));
+    }
+    case 21n:
+    {
+      return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), [al_eq(a, b), ng2]);
+    }
+    case 22n:
+    {
+      return xaeEvalHotFuncallD(hd, args, lenv, genv, d);
+    }
+    case 23n:
+    {
+      return xaeEvalHotApplyD(hd, args, lenv, genv, d);
+    }
+    case 24n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), f64Plus, float, xaeBF64Add);
+    }
+    case 25n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), f64, float, xaeBF64Sub);
+    }
+    case 26n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), fxGt, fix, xaeBFxGt);
+    }
+    case 27n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), fxLtEq, fix, xaeBFxLe);
+    }
+    case 28n:
+    {
+      return xaeHotBinop(hd(args, lenv, genv, d), fxGtEq, fix, xaeBFxGe);
+    }
+    case 29n:
+    {
+      if ((pairp(args) && (tail(args) === null))) {
+        return [head(args), genv];
+      } else {
+        return xaeRaise("quote expects 1 arg");
+      }
+    }
+    case 30n:
+    {
+      return xaeEvalFfiCallback(args);
+    }
+    case 31n:
+    {
+      return xaeEvalParLetD(args, lenv, genv, d);
+    }
+    case 32n:
+    {
+      return xaeEvalValuesD(args, lenv, genv, d);
+    }
+    case 33n:
+    {
+      return xaeEvalBindD(hd, args, lenv, genv, d);
+    }
+    case 34n:
+    {
+      return xaeEvalSeqD(args, lenv, genv, d);
+    }
+    case 35n:
+    {
+      return xaeEvalWithArenaD(args, lenv, genv, d);
+    }
+    case 36n:
+    {
+      return xaeEvalAndD(args, lenv, genv, d);
+    }
+    case 37n:
+    {
+      return xaeEvalOrD(args, lenv, genv, d);
+    }
+    case 38n:
+    {
+      return xaeEvalCondClausesD(args, lenv, genv, d);
+    }
+    case 39n:
+    {
+      return xaeEvalCaseD(args, lenv, genv, d);
+    }
+    case 40n:
+    {
+      return xaeEvalLambdaForm(args, lenv, genv);
+    }
+    case 41n:
+    {
+      return xaeEvalLetstarD(args, lenv, genv, d);
+    }
+    case 42n:
+    {
+      return xaeEvalFutureForm(args, lenv, genv);
+    }
+    case 43n:
+    {
+      return xaeEvalQuasiquoteD(args, lenv, genv, d);
+    }
+    case 44n:
+    {
+      return xaeRaise("unquote (,) outside quasiquote");
+    }
+    case 45n:
+    {
+      return xaeRaise("unquote-splicing (,@) outside quasiquote");
+    }
+    case 46n:
+    {
+      return xaeEvalThreadD(args, lenv, genv, d);
+    }
+    case 47n:
+    {
+      return xaeRaise(("Pure error: Alien is strictly pure; " + al_str(hd) + " is not supported"));
+    }
+    case 48n:
+    {
+      return xaeEvalCatchReturnD(args, lenv, genv, d);
+    }
+    case 49n:
+    {
+      const gSync = xaeSyncDepth(genv, d);
+      const [v, ng1] = (pairp(args) ? xaeEvalRaw(head(args), lenv, gSync) : [null, gSync]);
+      if (al_truthy(xaeGenvBarrier(ng1))) {
+        return xaeRaise("return-val outside catch-return");
+      } else {
+        throw [xaeRetSentinel, v, ng1];
+      }
+    }
+    case 50n:
+    {
+      xaeCheckSymList(args, "export");
+      return [null, genv];
+    }
+    case 51n:
+    {
+      return xaeEvalNontopDeclD(hd, args, lenv, genv, d);
+    }
+    case 52n:
+    {
+      return xaeT18bEvalPackDynD(args, lenv, genv, d);
+    }
+    case 53n:
+    {
+      return xaeEvalTraitCheckForm(args, lenv, genv);
+    }
+    case 54n:
+    {
+      return xaeT12eEvalRefAllD(args, lenv, genv, d);
+    }
+    case 55n:
+    {
+      return xaeT21aEvalNtOkP(args, lenv, genv, d);
+    }
+    case 56n:
+    {
+      if ((al_truthy(xaeLenvFind(hd, lenv)) || (al_at(genv, 0n)).has(hd))) {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      } else if ((pairp(args) && pairp(tail(args)))) {
+        return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
+      } else {
+        return xaeEvalNontopDeclD(hd, args, lenv, genv, d);
+      }
+    }
+    case 57n:
+    {
+      return xaeEvalMatchD(args, lenv, genv, d);
+    }
+    case 58n:
+    {
+      return xaeEvalRecvMatchD(args, lenv, (al_eq(al_at(genv, 17n), sym("plain-maps")) ? mapPut(genv, 17n, null) : genv), d);
+    }
+    case 59n:
+    {
+      return xaeT18EvalSomeD(stringDowncase(al_str(hd)), args, lenv, genv, d);
+    }
+    case 60n:
+    {
+      return xaeT18EvalIfmatchD(stringDowncase(al_str(hd)), args, lenv, genv, d);
+    }
+    case 61n:
+    {
+      return xaeRaise("Module error: module must be at top level");
+    }
+    case 62n:
+    {
+      return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)");
+    }
+    case 63n:
+    {
+      return [vec(...args), genv];
+    }
+    case 64n:
+    {
+      return xaeEvalInternalBuiltinD(hd, args, lenv, genv, d);
+    }
+    case 65n:
+    {
+      return xaeEvalLiteralShiftD(hd, args, lenv, genv, d);
+    }
+    default:
+    {
+      return xaeEvalCallSlow(hd, args, lenv, genv, d);
+    }
+  }
+}
+
+/** Dispatches the top 12 hottest forms inline and routes all other symbols in O(1) via `genv` slot 19 jump table. */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   switch (hd) {
-    case sym("byte"):
-    {
-      return xaeEvalHotByteD(hd, args, lenv, genv, d);
-    }
     case sym("if"):
     {
       return xaeEvalIfD(args, lenv, genv, d);
@@ -1393,119 +1681,9 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     {
       return xaeEvalHotAddD(hd, args, lenv, genv, d);
     }
-    case sym("mod"):
+    case sym("let"):
     {
-      return xaeEvalHotModD(hd, args, lenv, genv, d);
-    }
-    case sym("*"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), Star, int, xaeBMul);
-    }
-    case sym("<"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), Lt, int, xaeBLt);
-    }
-    case sym(">"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), Gt, int, xaeBGt);
-    }
-    case sym("<="):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), LtEq, int, xaeBLe);
-    }
-    case sym(">="):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), GtEq, int, xaeBGe);
-    }
-    case sym("cons"):
-    {
-      return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), [cons(a, b), ng2]);
-    }
-    case sym("car"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(a, "car"));
-    }
-    case sym("cdr"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(a, "cdr"));
-    }
-    case sym("cadr"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(xaeSafeCdr(a, "cadr"), "cadr"));
-    }
-    case sym("cddr"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(xaeSafeCdr(a, "cddr"), "cddr"));
-    }
-    case sym("nth"):
-    {
-      return xaeEvalHotNthD(hd, args, lenv, genv, d);
-    }
-    case sym("numberp"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, numberp(a));
-    }
-    case sym("symbolp"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, symbolp(a));
-    }
-    case sym("pairp"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, pairp(a));
-    }
-    case sym("stringp"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, stringp(a));
-    }
-    case sym("equal"):
-    {
-      return xaeEvalHotEqualD(hd, args, lenv, genv, d);
-    }
-    case sym("map-get"):
-    case sym("get"):
-    {
-      return xaeEvalHotMapGetD(hd, args, lenv, genv, d);
-    }
-    case sym("map-put"):
-    {
-      return xaeEvalHotMapPutD(hd, args, lenv, genv, d);
-    }
-    case sym("fx*"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), fxStar, fix, xaeBFxMul);
-    }
-    case sym("list"):
-    {
-      if (al_truthy(xaeHotUnshadowedP(genv))) {
-        return xaeEvalArgsD(args, lenv, genv, d);
-      } else {
-        return xaeEvalCallSlow(hd, args, lenv, genv, d);
-      }
-    }
-    case sym("null"):
-    case sym("not"):
-    {
-      return xaeHotUnary(hd(args, lenv, genv, d), a, al_bool((a === null)));
-    }
-    case sym("eq"):
-    {
-      return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), [al_eq(a, b), ng2]);
-    }
-    case sym("funcall"):
-    {
-      return xaeEvalHotFuncallD(hd, args, lenv, genv, d);
-    }
-    case sym("apply"):
-    {
-      return xaeEvalHotApplyD(hd, args, lenv, genv, d);
-    }
-    case sym("f64+"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), f64Plus, float, xaeBF64Add);
-    }
-    case sym("f64-"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), f64, float, xaeBF64Sub);
+      return xaeEvalLetD(args, lenv, genv, d);
     }
     case sym("fx+"):
     {
@@ -1523,222 +1701,30 @@ function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv: unknow
     {
       return xaeHotBinop(hd(args, lenv, genv, d), fxLt, fix, xaeBFxLt);
     }
-    case sym("fx>"):
-    {
-      return xaeHotBinop(hd(args, lenv, genv, d), fxGt, fix, xaeBFxGt);
-    }
     case sym("fx<="):
     {
       return xaeHotBinop(hd(args, lenv, genv, d), fxLtEq, fix, xaeBFxLe);
     }
-    case sym("fx>="):
+    case sym("cons"):
     {
-      return xaeHotBinop(hd(args, lenv, genv, d), fxGtEq, fix, xaeBFxGe);
+      return xaeHotBinary(hd(args, lenv, genv, d), a(b, ng2), [cons(a, b), ng2]);
     }
-    case sym("quote"):
+    case sym("car"):
     {
-      if ((pairp(args) && (tail(args) === null))) {
-        return [head(args), genv];
-      } else {
-        return xaeRaise("quote expects 1 arg");
-      }
+      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCar(a, "car"));
     }
-    case sym("ffi-callback"):
+    case sym("cdr"):
     {
-      return xaeEvalFfiCallback(args);
-    }
-    case sym("let"):
-    {
-      return xaeEvalLetD(args, lenv, genv, d);
-    }
-    case sym("par-let"):
-    {
-      return xaeEvalParLetD(args, lenv, genv, d);
-    }
-    case sym("values"):
-    {
-      return xaeEvalValuesD(args, lenv, genv, d);
-    }
-    case sym("mv-let"):
-    case sym("bind"):
-    {
-      return xaeEvalBindD(hd, args, lenv, genv, d);
-    }
-    case sym("progn"):
-    {
-      return xaeEvalSeqD(args, lenv, genv, d);
-    }
-    case sym("with-arena"):
-    {
-      return xaeEvalWithArenaD(args, lenv, genv, d);
-    }
-    case sym("and"):
-    {
-      return xaeEvalAndD(args, lenv, genv, d);
-    }
-    case sym("or"):
-    {
-      return xaeEvalOrD(args, lenv, genv, d);
-    }
-    case sym("cond"):
-    {
-      return xaeEvalCondClausesD(args, lenv, genv, d);
-    }
-    case sym("case"):
-    {
-      return xaeEvalCaseD(args, lenv, genv, d);
-    }
-    case sym("lambda"):
-    {
-      return xaeEvalLambdaForm(args, lenv, genv);
-    }
-    case sym("let*"):
-    {
-      return xaeEvalLetstarD(args, lenv, genv, d);
-    }
-    case sym("future"):
-    {
-      return xaeEvalFutureForm(args, lenv, genv);
-    }
-    case sym("quasiquote"):
-    {
-      return xaeEvalQuasiquoteD(args, lenv, genv, d);
-    }
-    case sym("unquote"):
-    {
-      return xaeRaise("unquote (,) outside quasiquote");
-    }
-    case sym("unquote-splicing"):
-    {
-      return xaeRaise("unquote-splicing (,@) outside quasiquote");
-    }
-    case sym("->>"):
-    {
-      return xaeEvalThreadD(args, lenv, genv, d);
-    }
-    case sym("defvar"):
-    case sym("setq"):
-    case sym("while"):
-    {
-      return xaeRaise(("Pure error: Alien is strictly pure; " + al_str(hd) + " is not supported"));
-    }
-    case sym("catch-return"):
-    {
-      return xaeEvalCatchReturnD(args, lenv, genv, d);
-    }
-    case sym("return-val"):
-    {
-      const gSync = xaeSyncDepth(genv, d);
-      const [v, ng1] = (pairp(args) ? xaeEvalRaw(head(args), lenv, gSync) : [null, gSync]);
-      if (al_truthy(xaeGenvBarrier(ng1))) {
-        return xaeRaise("return-val outside catch-return");
-      } else {
-        throw [xaeRetSentinel, v, ng1];
-      }
-    }
-    case sym("export"):
-    {
-      xaeCheckSymList(args, "export");
-      return [null, genv];
-    }
-    case sym("defun"):
-    case sym("defun-local"):
-    case sym("def"):
-    case sym("def-"):
-    case sym("extern-c"):
-    case sym("export-c"):
-    case sym("defstruct"):
-    case sym("struct"):
-    case sym("data"):
-    case sym("trait"):
-    case sym("impl"):
-    {
-      return xaeEvalNontopDeclD(hd, args, lenv, genv, d);
-    }
-    case sym("pack-dyn"):
-    {
-      return xaeT18bEvalPackDynD(args, lenv, genv, d);
-    }
-    case sym("__xae_b_tcon_chk"):
-    {
-      return xaeEvalTraitCheckForm(args, lenv, genv);
-    }
-    case sym("__xae_b_ref_all"):
-    {
-      return xaeT12eEvalRefAllD(args, lenv, genv, d);
-    }
-    case sym("__xae_b_nt_ok_p"):
-    {
-      return xaeT21aEvalNtOkP(args, lenv, genv, d);
-    }
-    case sym("newtype"):
-    {
-      if ((al_truthy(xaeLenvFind(hd, lenv)) || xaeGenvBindings(genv).has(hd))) {
-        return xaeEvalCallSlow(hd, args, lenv, genv, d);
-      } else if ((pairp(args) && pairp(tail(args)))) {
-        return xaeRaise("newtype: a newtype declaration is only allowed at top level or directly inside a module");
-      } else {
-        return xaeEvalNontopDeclD(hd, args, lenv, genv, d);
-      }
-    }
-    case sym("match"):
-    {
-      return xaeEvalMatchD(args, lenv, genv, d);
-    }
-    case sym("recv-match"):
-    {
-      return xaeEvalRecvMatchD(args, lenv, genv, d);
-    }
-    case sym("if-some"):
-    case sym("when-some"):
-    {
-      return xaeT18EvalSomeD(stringDowncase(al_str(hd)), args, lenv, genv, d);
-    }
-    case sym("if-match"):
-    case sym("when-match"):
-    {
-      return xaeT18EvalIfmatchD(stringDowncase(al_str(hd)), args, lenv, genv, d);
-    }
-    case sym("module"):
-    {
-      return xaeRaise("Module error: module must be at top level");
-    }
-    case sym("import"):
-    {
-      return xaeRaise("Module error: (import ...) is only allowed at top level or inside (module ...)");
-    }
-    case sym("__xa_vec_lit"):
-    {
-      return [vec(...args), genv];
-    }
-    case sym("__xae_b_vec"):
-    case sym("__xae_b_vecp"):
-    case sym("__xae_b_vec-len"):
-    case sym("__xae_b_vec-ref"):
-    case sym("__xae_b_vec-set"):
-    case sym("__xae_b_plain-vec-p"):
-    case sym("__xae_b_raw-f64-struct-p"):
-    case sym("__xae_b_raw-i64-struct-p"):
-    case sym("__xae_b_eq"):
-    case sym("__xae_b_fx="):
-    case sym("__xae_b_fx>="):
-    case sym("__xae_b_fx<"):
-    case sym("__xae_b_fx-"):
-    case sym("__xae_b_fx+"):
-    case sym("__xae_b_>="):
-    case sym("__xae_b_<"):
-    case sym("__xae_b_numberp"):
-    {
-      return xaeEvalInternalBuiltinD(hd, args, lenv, genv, d);
-    }
-    case sym("fxshl"):
-    case sym("fxshr"):
-    {
-      return xaeEvalLiteralShiftD(hd, args, lenv, genv, d);
+      return xaeHotUnary(hd(args, lenv, genv, d), a, xaeSafeCdr(a, "cdr"));
     }
     default:
     {
-      return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      const code = al_map_get_or(al_at(genv, 19n), hd, 0n);
+      if ((code === 0n)) {
+        return xaeEvalCallSlow(hd, args, lenv, genv, d);
+      } else {
+        return xaeEvalSpecialCodeD(code, hd, args, lenv, genv, d);
+      }
     }
   }
 }
@@ -2162,13 +2148,19 @@ export function xaeEvalThreadStepsD(steps: unknown, val: unknown, lenv: unknown,
   }
 }
 
-/** Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies. */
+/** Core tail-position expression evaluator threading unboxed depth `d` with inline 2-frame lexical hit fast path. */
 // local
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeEvalRawD(expr: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
   if (symbolp(expr)) {
-    const v = xaeEnvLookup(expr, lenv, genv);
-    return [(al_truthy(functionp(v)) ? xaeChkNotTraitValue(expr, v) : v), genv];
+    if ((pairp(lenv) && al_eq(head(head(lenv)), expr))) {
+      return [tail(head(lenv)), genv];
+    } else if ((pairp(lenv) && pairp(tail(lenv)) && al_eq(head(head(tail(lenv))), expr))) {
+      return [tail(head(tail(lenv))), genv];
+    } else {
+      const v = xaeEnvLookup(expr, lenv, genv);
+      return [(al_truthy(functionp(v)) ? xaeChkNotTraitValue(expr, v) : v), genv];
+    }
   } else if ((!pairp(expr))) {
     return [expr, genv];
   } else {

@@ -2512,6 +2512,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     } else {
       return "i64-vec";
     }
+  } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "u8-vec-png-unfilter-row")) {
+    if (al_equal(idx, int64_t{2}) || al_equal(idx, int64_t{6})) {
+      return "u8-vec";
+    } else if (al_equal(idx, int64_t{4})) {
+      return int64_t{0};
+    } else {
+      return int64_t{1};
+    }
+  } else if (al_equal(argc, int64_t{6}) && al_equal(hn, "u8-vec-vp8-lpf")) {
+    if (al_equal(idx, int64_t{1})) {
+      return "u8-vec";
+    } else {
+      return int64_t{1};
+    }
   } else {
     return nullptr;
   }

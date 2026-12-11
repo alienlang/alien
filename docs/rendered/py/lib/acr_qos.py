@@ -24,10 +24,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -37,12 +37,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -57,6 +57,8 @@ import acr_supervisor as sup
 import result as res
 
 import acr_qos_affinity as qa
+
+import acr_ref as ref
 
 # Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
 # local
@@ -141,15 +143,18 @@ def acr_qos__qos_tick_past(t0: int) -> bool:
     else:
         return acr_qos__qos_tick_past(t0)
 
-# Per-actor strictly increasing correlation ref: the CLOCK_MONOTONIC tick, returned only after the
-# clock has moved past it, so two calls in one actor never share a ref; requests pair it with the
-# requester pid, which makes (pid, ref) unique across actors too.
+# Process-wide unique correlation ref via acr-make-ref (falling back to a moved CLOCK_MONOTONIC
+# tick only on stock runtime), eliminating busy-wait spinning and cross-call ref collisions.
 # local
-# !caps: !io
+# !caps: (!io !actors)
 def acr_qos__qos_fresh_ref() -> int:
-    t0 = sys_time_ns()
-    acr_qos__qos_tick_past(t0)
-    return t0
+    r = ref.acr_make_ref()
+    if (not (r is None)):
+        return r
+    else:
+        t0 = sys_time_ns()
+        acr_qos__qos_tick_past(t0)
+        return t0
 
 # Liveness proxy body: trap exits and link p (a reaped p reports `exit ... noproc` at once), then
 # unlink and report, so the caller's own links, monitors, and trap flag stay untouched.
@@ -174,16 +179,16 @@ def acr_qos__qos_probe_body[M](p: Pid[M], to: Pid[AcrQos__QosProbeMsg], ref: int
 # local
 # !caps: (!io !actors)
 def acr_qos__qos_alive_p[M](p: Pid[M]) -> bool:
-    ref = acr_qos__qos_fresh_ref()
+    ref_2 = acr_qos__qos_fresh_ref()
     me: Pid[AcrQos__QosProbeMsg] = self()
-    spawn((lambda : acr_qos__qos_probe_body(p, me, ref)), None)
+    spawn((lambda : acr_qos__qos_probe_body(p, me, ref_2)), None)
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
         return True
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case AcrQos__QosProbe(r2, alive) if al_num_eq(r2, ref):
+            case AcrQos__QosProbe(r2, alive) if al_num_eq(r2, ref_2):
                 return alive
 
 # Exponential liveness-probe backoff in ms: 25, 50, ... capped at 2000.
@@ -1027,25 +1032,25 @@ def acr_qos__qos_stop_drain[A, R](st: AcrQos__QosSt[A, R], stoppers: list[tuple[
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case AcrQos__QosSubmit(ref, lane, _, from_, _):
+            case AcrQos__QosSubmit(ref_2, lane, _, from_, _):
                 id = al_wrap((acr_qos__qosst_seq(st) + 1))
-                acr_qos__qos_send(from_, AcrQos__QosSubmitted(ref, id, None))
+                acr_qos__qos_send(from_, AcrQos__QosSubmitted(ref_2, id, None))
                 acr_qos__qos_send(from_, AcrQos__QosFailed(acr_qos__qos_me(), id, acr_qos__qos_lane_norm(lane)))
                 return acr_qos__qos_stop_drain(acr_qos__qos_st_set_ids(st, id, acr_qos__qosst_abandoned(st)), stoppers)
-            case AcrQos__QosSetPrio(ref, _, _, from_):
-                acr_qos__qos_send(from_, AcrQos__QosPrioAck(ref, None))
+            case AcrQos__QosSetPrio(ref_2, _, _, from_):
+                acr_qos__qos_send(from_, AcrQos__QosPrioAck(ref_2, None))
                 return acr_qos__qos_stop_drain(st, stoppers)
-            case AcrQos__QosCancel(ref, _, from_):
-                acr_qos__qos_send(from_, AcrQos__QosCancelAck(ref, sym(":gone")))
+            case AcrQos__QosCancel(ref_2, _, from_):
+                acr_qos__qos_send(from_, AcrQos__QosCancelAck(ref_2, sym(":gone")))
                 return acr_qos__qos_stop_drain(st, stoppers)
-            case AcrQos__QosAddLane(ref, _, _, from_):
-                acr_qos__qos_send(from_, AcrQos__QosLaneAck(ref, -1))
+            case AcrQos__QosAddLane(ref_2, _, _, from_):
+                acr_qos__qos_send(from_, AcrQos__QosLaneAck(ref_2, -1))
                 return acr_qos__qos_stop_drain(st, stoppers)
-            case AcrQos__QosStatsReq(ref, from_):
-                acr_qos__qos_send(from_, AcrQos__QosStatsAck(ref, acr_qos__qos_snapshot(st)))
+            case AcrQos__QosStatsReq(ref_2, from_):
+                acr_qos__qos_send(from_, AcrQos__QosStatsAck(ref_2, acr_qos__qos_snapshot(st)))
                 return acr_qos__qos_stop_drain(st, stoppers)
-            case AcrQos__QosSchedStop(ref, from_):
-                return acr_qos__qos_stop_drain(st, cons(cons(ref, from_), stoppers))
+            case AcrQos__QosSchedStop(ref_2, from_):
+                return acr_qos__qos_stop_drain(st, cons(cons(ref_2, from_), stoppers))
             case _:
                 return acr_qos__qos_stop_drain(st, stoppers)
 
@@ -1068,8 +1073,8 @@ def acr_qos__qos_stop_wait[A, R](st: AcrQos__QosSt[A, R], deadline: int, stopper
         acr_qos__qos_ack_stoppers(acr_qos__qos_stop_drain(st, stoppers), True)
         return sym("stopped")
     else:
-        left = al_wrap((al_wrap((deadline - sys_time_ns())) // 1000000))
-        __xar_msg = recv_timeout((0 if (left < 0) else left))  # recv-match
+        left = acr_qos__qos_ms_left(deadline)
+        __xar_msg = recv_timeout(left)  # recv-match
         if __xar_msg is None:
             st1 = acr_qos__qos_fail_all_busy(st, map_keys(acr_qos__qosst_busy(st)))
             acr_qos__qos_ack_stoppers(acr_qos__qos_stop_drain(st1, stoppers), None)
@@ -1081,8 +1086,8 @@ def acr_qos__qos_stop_wait[A, R](st: AcrQos__QosSt[A, R], deadline: int, stopper
                     return acr_qos__qos_stop_wait(tail(acr_qos__qos_complete(st, w, id, v, wait, run)), deadline, stoppers)
                 case [_xa_m0, dead, _] if (_xa_m0 == sym("exit") and (al_truthy(pidp(dead)) and (dead in acr_qos__qosst_classes(st)))):
                     return acr_qos__qos_stop_wait(acr_qos__qos_forget_worker(acr_qos__qos_fail_busy(st, dead), dead), deadline, stoppers)
-                case AcrQos__QosSchedStop(ref, from_):
-                    return acr_qos__qos_stop_wait(st, deadline, cons(cons(ref, from_), stoppers))
+                case AcrQos__QosSchedStop(ref_2, from_):
+                    return acr_qos__qos_stop_wait(st, deadline, cons(cons(ref_2, from_), stoppers))
 
 # Begin stop: fail every queued task, kill every worker, and wait up to 5 s for their exits.
 # local
@@ -1102,8 +1107,8 @@ def acr_qos__qos_stop_begin[A, R](st: AcrQos__QosSt[A, R], ref: int, from_: Pid[
 def acr_qos__qos_sched_loop[A, R](me: Pid[AcrQos__QosCmd[A, R]], worker_fn: Callable[[A], R], st: AcrQos__QosSt[A, R]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrQos__QosSubmit(ref, lane, arg, from_, sub_ns):
-            return acr_qos__qos_sched_loop(me, worker_fn, acr_qos__qos_admit(st, ref, acr_qos__make_qostask(
+        case AcrQos__QosSubmit(ref_2, lane, arg, from_, sub_ns):
+            return acr_qos__qos_sched_loop(me, worker_fn, acr_qos__qos_admit(st, ref_2, acr_qos__make_qostask(
                 al_wrap((acr_qos__qosst_seq(st) + 1)),
                 acr_qos__qos_lane_norm(lane),
                 arg,
@@ -1117,23 +1122,23 @@ def acr_qos__qos_sched_loop[A, R](me: Pid[AcrQos__QosCmd[A, R]], worker_fn: Call
                 if al_truthy(head(c))
                 else tail(c)
             ))
-        case AcrQos__QosSetPrio(ref, id, lane, from_):
+        case AcrQos__QosSetPrio(ref_2, id, lane, from_):
             rp = acr_qos__qos_reprio(st, id, acr_qos__qos_lane_norm(lane), from_)
             out = head(rp)
-            acr_qos__qos_send(from_, AcrQos__QosPrioAck(ref, (al_eq(out, sym(":moved")) or al_eq(out, sym(":same")))))
+            acr_qos__qos_send(from_, AcrQos__QosPrioAck(ref_2, (al_eq(out, sym(":moved")) or al_eq(out, sym(":same")))))
             return acr_qos__qos_sched_loop(me, worker_fn, (acr_qos__qos_pump(tail(rp)) if al_eq(out, sym(":moved")) else tail(rp)))
-        case AcrQos__QosCancel(ref, id, from_):
-            return acr_qos__qos_sched_loop(me, worker_fn, acr_qos__qos_on_cancel(st, ref, id, from_))
-        case AcrQos__QosAddLane(ref, lane, n, from_):
+        case AcrQos__QosCancel(ref_2, id, from_):
+            return acr_qos__qos_sched_loop(me, worker_fn, acr_qos__qos_on_cancel(st, ref_2, id, from_))
+        case AcrQos__QosAddLane(ref_2, lane, n, from_):
             cls = (sym(":any") if al_eq(lane, sym(":any")) else acr_qos__qos_lane_norm(lane))
             st1 = acr_qos__qos_add_workers(st, me, worker_fn, cls, n)
-            acr_qos__qos_send(from_, AcrQos__QosLaneAck(ref, al_len(acr_qos__qosst_classes(st1))))
+            acr_qos__qos_send(from_, AcrQos__QosLaneAck(ref_2, al_len(acr_qos__qosst_classes(st1))))
             return acr_qos__qos_sched_loop(me, worker_fn, st1)
-        case AcrQos__QosStatsReq(ref, from_):
-            acr_qos__qos_send(from_, AcrQos__QosStatsAck(ref, acr_qos__qos_snapshot(st)))
+        case AcrQos__QosStatsReq(ref_2, from_):
+            acr_qos__qos_send(from_, AcrQos__QosStatsAck(ref_2, acr_qos__qos_snapshot(st)))
             return acr_qos__qos_sched_loop(me, worker_fn, st)
-        case AcrQos__QosSchedStop(ref, from_):
-            return acr_qos__qos_stop_begin(st, ref, from_)
+        case AcrQos__QosSchedStop(ref_2, from_):
+            return acr_qos__qos_stop_begin(st, ref_2, from_)
         case [_xa_m0, dead, _] if _xa_m0 == sym("exit"):
             if (al_truthy(pidp(dead)) and (dead in acr_qos__qosst_classes(st))):
                 cls = acr_qos__qosst_classes(st).get(dead)
@@ -1341,9 +1346,9 @@ def acr_qos__qos_reply_val[R](rep: AcrQos__QosReply[R]) -> R | None:
 # !caps: (!io !actors)
 def acr_qos__qos_call_abandon[A, R](sched: Pid[AcrQos__QosCmd[A, R]], id: int) -> R | None:
     me: Pid[AcrQos__QosReply[R]] = self()
-    ref = acr_qos__qos_fresh_ref()
-    send(sched, AcrQos__QosCancel(ref, id, me))
-    acr_qos__qos_ctl_wait(sched, ref, 25)
+    ref_2 = acr_qos__qos_fresh_ref()
+    send(sched, AcrQos__QosCancel(ref_2, id, me))
+    acr_qos__qos_ctl_wait(sched, ref_2, 25)
     late: AcrQos__QosReply[R] | None = tail(acr_qos__qos_await_drain(sched, id))
     if (late is None):
         return None
@@ -1657,7 +1662,7 @@ def acr_qos__qos_guard_start[M](id: str, w: Pid[M], gate: Pid[AcrQos__QosGuardMs
 def acr_qos__qos_spawn_quota[M, R](sup_pid: Pid[AcrQos__QosNotice], id: str, quota: int, body: Callable[[AcrQos__QosMeter], R]) -> AcrQos__QosHandle[M]:
     qkb = (0 if (quota > 0) else acr_qos__qosconfig_heap_quota_kb(acr_qos__qos_config()))
     q = (quota if (quota > 0) else (al_wrap((qkb * 1024)) if (qkb > 0) else 67108864))
-    ref = acr_qos__qos_fresh_ref()
+    ref_2 = acr_qos__qos_fresh_ref()
     me: Pid[AcrQos__QosHandoff[M]] = self()
     w0: Pid[M] = spawn(
         (lambda : (
@@ -1673,7 +1678,7 @@ def acr_qos__qos_spawn_quota[M, R](sup_pid: Pid[AcrQos__QosNotice], id: str, quo
                                             if (__xar_msg is None)
                                             else (lambda __xar_m: (True if isinstance(__xar_m, AcrQos__QosUsage) else None))(__xar_msg[1])
                                         )
-                                )(recv_timeout(10000)), send(me, AcrQos__QosHandoffMsg(ref, wm, g)), body(acr_qos__make_qosmeter(g, q, 0, 0, 0)))[-1]
+                                )(recv_timeout(10000)), send(me, AcrQos__QosHandoffMsg(ref_2, wm, g)), body(acr_qos__make_qosmeter(g, q, 0, 0, 0)))[-1]
                         )(spawn((lambda : acr_qos__qos_guard_start(id, wm, wg, q, sup_pid)), None))
                 )(self())
         )(self())),
@@ -1685,7 +1690,7 @@ def acr_qos__qos_spawn_quota[M, R](sup_pid: Pid[AcrQos__QosNotice], id: str, quo
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case AcrQos__QosHandoffMsg(r2, w, g) if (al_num_eq(r2, ref) and al_equal(w, w0)):
+            case AcrQos__QosHandoffMsg(r2, w, g) if (al_num_eq(r2, ref_2) and al_equal(w, w0)):
                 return acr_qos__make_qoshandle(id, w, g)
 
 # Outcome of a send attempt.
@@ -2089,11 +2094,13 @@ def acr_qos__qos_cs_take[V](st0: AcrQos__QosChanSt[V], ref: int, block: bool, fr
         acr_qos__qos_send(from_, AcrQos__QosRItem(ref, AcrQos__QosRecvDenied()))
         return acr_qos__qos_cs_bump(st0, "denied", 1)
     else:
-        st = acr_qos__qos_cs_norm((
-            acr_qos__qos_cs_bind(st0, from_)
-            if ((c is None) and (not al_truthy(acr_qos__qoschanst_closed(st0))))
-            else st0
-        ))
+        st_n = acr_qos__qos_cs_norm(st0)
+        has_item = al_bool((not (acr_qos__qoschanst_front(st_n) is None)))
+        st = (
+            acr_qos__qos_cs_bind(st_n, from_)
+            if ((c is None) and ((not al_truthy(acr_qos__qoschanst_closed(st_n))) or al_truthy(has_item)))
+            else st_n
+        )
         front = acr_qos__qoschanst_front(st)
         if (not (front is None)):
             if al_truthy(acr_qos__qos_send(from_, AcrQos__QosRGot(ref, head(front)))):
@@ -2152,49 +2159,49 @@ def acr_qos__qos_chan_next[V](st: AcrQos__QosChanSt[V]) -> str:
 def acr_qos__qos_chan_loop[V](st: AcrQos__QosChanSt[V]) -> str:
     __xar_msg = recv()  # recv-match
     match __xar_msg:
-        case AcrQos__QosPut(ref, x, block, from_):
-            return acr_qos__qos_chan_next(acr_qos__qos_cs_put(st, ref, x, block, from_))
-        case AcrQos__QosPutCancel(ref, from_):
-            hit = acr_qos__qos_unpark(acr_qos__qos_cs_parked(st), ref, from_, None)
-            acr_qos__qos_send(from_, AcrQos__QosRCancelAck(ref, head(hit)))
+        case AcrQos__QosPut(ref_2, x, block, from_):
+            return acr_qos__qos_chan_next(acr_qos__qos_cs_put(st, ref_2, x, block, from_))
+        case AcrQos__QosPutCancel(ref_2, from_):
+            hit = acr_qos__qos_unpark(acr_qos__qos_cs_parked(st), ref_2, from_, None)
+            acr_qos__qos_send(from_, AcrQos__QosRCancelAck(ref_2, head(hit)))
             if al_truthy(head(hit)):
                 acr_qos__qos_send(acr_qos__qoschanst_watcher(st), AcrQos__QosUnwatch(from_))
                 return acr_qos__qos_chan_next(acr_qos__qos_cs_bump(acr_qos__qos_cs_park(st, tail(hit), None, al_wrap((acr_qos__qoschanst_npark(st) - 1))), "timeouts", 1))
             else:
                 return acr_qos__qos_chan_next(st)
-        case AcrQos__QosTake(ref, block, from_):
-            return acr_qos__qos_chan_next(acr_qos__qos_cs_take(st, ref, block, from_))
-        case AcrQos__QosTakeCancel(ref, from_):
+        case AcrQos__QosTake(ref_2, block, from_):
+            return acr_qos__qos_chan_next(acr_qos__qos_cs_take(st, ref_2, block, from_))
+        case AcrQos__QosTakeCancel(ref_2, from_):
             w = acr_qos__qoschanst_waiter(st)
             hit = (
                 al_bool((not (w is None))) and
                 (
-                    al_bool(al_num_eq(acr_qos__qoswaiter_ref(w), ref)) and
+                    al_bool(al_num_eq(acr_qos__qoswaiter_ref(w), ref_2)) and
                     al_equal(acr_qos__qoswaiter_reply_to(w), from_)
                 )
             )
-            acr_qos__qos_send(from_, AcrQos__QosRCancelAck(ref, hit))
+            acr_qos__qos_send(from_, AcrQos__QosRCancelAck(ref_2, hit))
             return acr_qos__qos_chan_next((acr_qos__qos_cs_bump(acr_qos__qos_cs_wait(st, None), "timeouts", 1) if al_truthy(hit) else st))
-        case AcrQos__QosBind(ref, c):
+        case AcrQos__QosBind(ref_2, c):
             cur = acr_qos__qoschanst_consumer(st)
             if (al_truthy(acr_qos__qoschanst_dead(st)) or al_truthy(acr_qos__qoschanst_closed(st))):
-                acr_qos__qos_send(c, AcrQos__QosRBind(ref, None))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref_2, None))
                 return acr_qos__qos_chan_next(st)
             elif (cur is None):
-                acr_qos__qos_send(c, AcrQos__QosRBind(ref, True))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref_2, True))
                 return acr_qos__qos_chan_next(acr_qos__qos_cs_bind(st, c))
             elif al_equal(cur, c):
-                acr_qos__qos_send(c, AcrQos__QosRBind(ref, True))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref_2, True))
                 return acr_qos__qos_chan_next(st)
             else:
-                acr_qos__qos_send(c, AcrQos__QosRBind(ref, None))
+                acr_qos__qos_send(c, AcrQos__QosRBind(ref_2, None))
                 return acr_qos__qos_chan_next(acr_qos__qos_cs_bump(st, "bind_rejected", 1))
-        case AcrQos__QosCStats(ref, from_):
-            acr_qos__qos_send(from_, AcrQos__QosRStats(ref, acr_qos__qos_cs_snapshot(st)))
+        case AcrQos__QosCStats(ref_2, from_):
+            acr_qos__qos_send(from_, AcrQos__QosRStats(ref_2, acr_qos__qos_cs_snapshot(st)))
             return acr_qos__qos_chan_next(st)
-        case AcrQos__QosCClose(ref, from_):
+        case AcrQos__QosCClose(ref_2, from_):
             st1 = acr_qos__qos_cs_close(st)
-            acr_qos__qos_send(from_, AcrQos__QosRAck(ref))
+            acr_qos__qos_send(from_, AcrQos__QosRAck(ref_2))
             return acr_qos__qos_chan_next(st1)
         case AcrQos__QosWatchDown(who):
             return acr_qos__qos_chan_next(acr_qos__qos_cs_down(st, who))
@@ -2451,9 +2458,9 @@ def acr_qos__qos_chan_bind[V](ch: Pid[AcrQos__QosChanCmd[V]]) -> bool:
 # !caps: (!io !actors)
 def acr_qos__qos_try_send[V](ch: Pid[AcrQos__QosChanCmd[V]], x: V) -> AcrQos__QosSendResult:
     me: Pid[AcrQos__QosChanReply[V]] = self()
-    ref = acr_qos__qos_fresh_ref()
-    send(ch, AcrQos__QosPut(ref, x, None, me))
-    return acr_qos__qos_sent_of(tail(acr_qos__qos_cw_wait(ch, ref, 25, -1)))
+    ref_2 = acr_qos__qos_fresh_ref()
+    send(ch, AcrQos__QosPut(ref_2, x, None, me))
+    return acr_qos__qos_sent_of(tail(acr_qos__qos_cw_wait(ch, ref_2, 25, -1)))
 
 # Blocking send honoring back-pressure: waits (up to timeout-ms; < 0 waits forever) until the depth
 # falls to the low watermark, waking immediately with QosDeadConsumer or QosClosed. QosTimedOut
@@ -2461,12 +2468,12 @@ def acr_qos__qos_try_send[V](ch: Pid[AcrQos__QosChanCmd[V]], x: V) -> AcrQos__Qo
 # !caps: (!io !actors)
 def acr_qos__qos_send_backpressure[V](ch: Pid[AcrQos__QosChanCmd[V]], x: V, timeout_ms: int) -> AcrQos__QosSendResult:
     me: Pid[AcrQos__QosChanReply[V]] = self()
-    ref = acr_qos__qos_fresh_ref()
-    send(ch, AcrQos__QosPut(ref, x, True, me))
-    w = acr_qos__qos_cw_wait(ch, ref, 25, acr_qos__qos_deadline(timeout_ms))
+    ref_2 = acr_qos__qos_fresh_ref()
+    send(ch, AcrQos__QosPut(ref_2, x, True, me))
+    w = acr_qos__qos_cw_wait(ch, ref_2, 25, acr_qos__qos_deadline(timeout_ms))
     if al_eq(head(w), sym(":timeout")):
-        send(ch, AcrQos__QosPutCancel(ref, me))
-        return acr_qos__qos_send_settle(ch, ref, None, None)
+        send(ch, AcrQos__QosPutCancel(ref_2, me))
+        return acr_qos__qos_send_settle(ch, ref_2, None, None)
     else:
         return acr_qos__qos_sent_of(tail(w))
 
@@ -2476,12 +2483,12 @@ def acr_qos__qos_send_backpressure[V](ch: Pid[AcrQos__QosChanCmd[V]], x: V, time
 # !caps: (!io !actors)
 def acr_qos__qos_recv[V](ch: Pid[AcrQos__QosChanCmd[V]], timeout_ms: int) -> AcrQos__QosRecvResult[V]:
     me: Pid[AcrQos__QosChanReply[V]] = self()
-    ref = acr_qos__qos_fresh_ref()
-    send(ch, AcrQos__QosTake(ref, al_bool((not al_num_eq(timeout_ms, 0))), me))
-    w = acr_qos__qos_cw_wait(ch, ref, 25, (acr_qos__qos_deadline(timeout_ms) if (timeout_ms > 0) else -1))
+    ref_2 = acr_qos__qos_fresh_ref()
+    send(ch, AcrQos__QosTake(ref_2, al_bool((not al_num_eq(timeout_ms, 0))), me))
+    w = acr_qos__qos_cw_wait(ch, ref_2, 25, (acr_qos__qos_deadline(timeout_ms) if (timeout_ms > 0) else -1))
     if al_eq(head(w), sym(":timeout")):
-        send(ch, AcrQos__QosTakeCancel(ref, me))
-        return acr_qos__qos_recv_settle(ch, ref, None, None)
+        send(ch, AcrQos__QosTakeCancel(ref_2, me))
+        return acr_qos__qos_recv_settle(ch, ref_2, None, None)
     else:
         return acr_qos__qos_item_of(tail(w))
 
@@ -2496,8 +2503,8 @@ def acr_qos__qos_chan_stats[V](ch: Pid[AcrQos__QosChanCmd[V]]) -> AcrQos__QosCha
 # !caps: (!io !actors)
 def acr_qos__qos_chan_close[V](ch: Pid[AcrQos__QosChanCmd[V]]) -> bool:
     me: Pid[AcrQos__QosChanReply[V]] = self()
-    ref = acr_qos__qos_fresh_ref()
-    send(ch, AcrQos__QosCClose(ref, me))
-    acr_qos__qos_cw_wait(ch, ref, 25, -1)
+    ref_2 = acr_qos__qos_fresh_ref()
+    send(ch, AcrQos__QosCClose(ref_2, me))
+    acr_qos__qos_cw_wait(ch, ref_2, 25, -1)
     return True
 

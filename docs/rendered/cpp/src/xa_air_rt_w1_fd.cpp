@@ -315,7 +315,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
       "rt_d_w1f_crc32_ieee_s8",
       "raw",
       xa_air_rt_w1f_crc_ieee_s8_bytes()
-    )
+    ),
+    al_list(al_sym("data"), "rt_d_w1r5_qrecip", "raw", xa_air_rt_w1r5_qrecip_bytes())
   );
 }
 
@@ -12412,6 +12413,6 @@ template <typename C> inline auto al_reverse(const C& xs) {
     xa_air_rt_w1f_resample_v16_sw_routine(),
     xa_air_rt_w1f_resample_v16_chk_routine(),
     xa_air_rt_w1f_resample_v16_routine()
-  ), al_append(xa_air_rt_w1f_r4_hw_stubs(), al_append(xa_air_rt_w1f_u8_interleave_sw_routines(), xa_air_rt_w1f_r4_entries())));
+  ), al_append(xa_air_rt_w1f_r4_hw_stubs(), al_append(xa_air_rt_w1f_u8_interleave_sw_routines(), al_append(xa_air_rt_w1f_r4_entries(), xa_air_rt_w1r5_routines()))));
 }
 

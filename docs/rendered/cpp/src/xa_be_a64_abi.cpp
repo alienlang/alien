@@ -297,8 +297,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -449,7 +448,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -740,7 +744,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_slice_eq") ||
             al_equal(rt_name, "rt_val_to_i64") ||
             al_equal(rt_name, "rt_ryu_ent_mv") ||
-            al_equal(rt_name, "rt_ryu_format"));
+            al_equal(rt_name, "rt_ryu_format") ||
+            al_equal(rt_name, "rt_err_u8_rng"));
         }
         case int64_t{14}:
         {
@@ -749,7 +754,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_char_code") ||
             al_equal(rt_name, "rt_b_slice_ref") ||
             al_equal(rt_name, "rt_arena_enter") ||
-            al_equal(rt_name, "rt_big_cmp_abs"));
+            al_equal(rt_name, "rt_big_cmp_abs") ||
+            al_equal(rt_name, "rt_err_i32_rng"));
         }
         case int64_t{15}:
         {
@@ -771,7 +777,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             al_equal(rt_name, "rt_b_u8_vec_find") ||
             al_equal(rt_name, "rt_b_map_get_raw") ||
             al_equal(rt_name, "rt_b_map_has_raw") ||
-            al_equal(rt_name, "rt_arena_exit_mv"));
+            al_equal(rt_name, "rt_arena_exit_mv") ||
+            al_equal(rt_name, "rt_w1d_hash_seed"));
         }
         case int64_t{17}:
         {
@@ -794,13 +801,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           return (al_equal(rt_name, "rt_b_recv_stash_put") ||
             al_equal(rt_name, "rt_b_shm_ring_close") ||
-            al_equal(rt_name, "rt_w1d_vec_writable"));
+            al_equal(rt_name, "rt_w1d_vec_writable") ||
+            al_equal(rt_name, "rt_b_map_get_id_sub"));
         }
         case int64_t{20}:
         {
           return (al_equal(rt_name, "rt_map_get_str_range") ||
             al_equal(rt_name, "rt_b_map_get_sym_raw") ||
             al_equal(rt_name, "rt_b_map_has_sym_raw") ||
+            al_equal(rt_name, "rt_b_map_get_str_sub") ||
             al_equal(rt_name, "rt_b_bytes_find_byte") ||
             al_equal(rt_name, "rt_b_recv_stash_take") ||
             al_equal(rt_name, "rt_b_shm_ring_attach") ||
@@ -1020,7 +1029,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           if (al_equal(rt_name, "rt_b_cli_args") ||
             al_equal(rt_name, "rt_b_make_map") ||
-            al_equal(rt_name, "rt_b_sys_argv")) {
+            al_equal(rt_name, "rt_b_sys_argv") ||
+            al_equal(rt_name, "rt_err_u8_rng")) {
             return int64_t{0};
           } else if (al_equal(rt_name, "rt_arena_exit") ||
             al_equal(rt_name, "rt_b_f32_vecp") ||
@@ -1049,7 +1059,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         }
         case int64_t{14}:
         {
-          if (al_equal(rt_name, "rt_arena_enter") || al_equal(rt_name, "rt_b_read_line")) {
+          if (al_equal(rt_name, "rt_arena_enter") ||
+            al_equal(rt_name, "rt_b_read_line") ||
+            al_equal(rt_name, "rt_err_i32_rng")) {
             return int64_t{0};
           } else if (al_equal(rt_name, "rt_b_bytes_u32") ||
             al_equal(rt_name, "rt_b_bytes_u64") ||
@@ -1237,7 +1249,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           al_equal(rt_name, "rt_b_shm_ring_close") ||
           al_equal(rt_name, "rt_b_unix_read_line")) {
           return int64_t{1};
-        } else if (al_equal(rt_name, "rt_str_range_to_str") || al_equal(rt_name, "rt_str_range_to_sym")) {
+        } else if (al_equal(rt_name, "rt_str_range_to_str") ||
+          al_equal(rt_name, "rt_str_range_to_sym") ||
+          al_equal(rt_name, "rt_b_map_get_id_sub")) {
           return int64_t{3};
         } else if (al_equal(rt_name, "rt_jit_invoke_tramp")) {
           return int64_t{7};
@@ -1264,6 +1278,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           return int64_t{2};
         } else if (al_equal(rt_name, "rt_b_bytes_find_byte") ||
           al_equal(rt_name, "rt_b_bytes_patch_u32") ||
+          al_equal(rt_name, "rt_b_map_get_str_sub") ||
           al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") ||
           al_equal(rt_name, "rt_sha1_blocks_shani")) {
           return int64_t{3};

@@ -3176,7 +3176,11 @@ fn xaf_xform_items_loop(items: Vec<Vec<Val>>, bound: HashMap<Val, Val>, flags: V
         let it = head(items);
         let nd = xaf_item_node(it);
         if al_eq(al_at(nd, 0), sym("list")) {
-            let (chg, nd2) = xaf_xform_node(nd, bound, flags);
+            let (chg, nd2) = if al_truthy(&(al_at(flags, 4))) {
+    xaf_xform_node(nd, bound, flags)
+} else {
+    xaf_xform_node_inner(nd, bound, flags)
+};
             if al_truthy(&(chg)) {
                 xaf_xform_items_changed(tail(items), bound, flags, cons(xaf_item_with_node(it, nd2), xaf_xform_items_prefix(orig, n, None)))
             } else {

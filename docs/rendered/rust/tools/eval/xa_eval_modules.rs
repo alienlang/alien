@@ -4631,7 +4631,7 @@ pub fn xae_prescan_collect_loop(forms: Val, smap: Val, sd_seen: Val, al_seen: Va
                     } else if sd_seen.contains_key(nm) {
                         xae_raise(concat("Type error: duplicate type definition ", nm))
                     } else {
-                        let sm1 = map_put(map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_params:", nm)), tps), string_to_symbol(concat("__typ_alias:", nm)), vec![tps, rhs]);
+                        let sm1 = map_put(map_put(map_put(map_put(smap, sym("__xae_has_alias"), true), string_to_symbol(concat("__typ_decl:", nm)), ar), string_to_symbol(concat("__typ_params:", nm)), tps), string_to_symbol(concat("__typ_alias:", nm)), vec![tps, rhs]);
                         xae_prescan_collect_loop(tail(forms), sm1, sd_seen, map_put(al_seen, nm, true), cons(nm, al_names))
                     }
                 }

@@ -20,7 +20,7 @@
 ;; Fast non-tail evaluation threading unboxed depth `d` without allocating a genv copy per subexpression.
 (def xae-eval-nt-raw-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (pairp expr)
-    (if (xae-depth-limit-p d genv)
+    (if (xae-depth-limit-m d genv)
       (xae-raise "Maximum recursion depth exceeded")
       (xae-eval-raw-d expr lenv genv (fx+ d 1)))
     (xae-eval-raw-d expr lenv genv d)))
@@ -30,17 +30,21 @@
 (def xae-eval-nt-raw (expr lenv genv) (!io !fs !net !exec !actors !jit !try)
   (xae-eval-nt-raw-d expr lenv genv (xae-genv-depth genv)))
 
-;; Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+;; Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path.
 (def- xae-eval-nt-d (expr lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
     ((symbolp expr)
-     (let ((v (xae-env-lookup expr lenv genv)))
-       (values (if (functionp v) (xae-chk-not-trait-value expr v) v) genv)))
+     (cond
+       ((and (pairp lenv) (eq (car (car lenv)) expr)) (values (cdr (car lenv)) genv))
+       ((and (pairp lenv) (pairp (cdr lenv)) (eq (car (cadr lenv)) expr)) (values (cdr (cadr lenv)) genv))
+       (t
+        (let ((v (xae-env-lookup expr lenv genv)))
+          (values (if (functionp v) (xae-chk-not-trait-value expr v) v) genv)))))
     ((pairp expr)
-     (if (xae-depth-limit-p d genv)
+     (if (xae-depth-limit-m d genv)
        (xae-raise "Maximum recursion depth exceeded")
        (bind (v ng) (xae-eval-raw-d expr lenv genv (fx+ d 1))
-         (values (xae-single v) ng))))
+         (values (xae-single-m v) ng))))
     (t (values expr genv))))
 
 ;; Evaluates atoms directly and truncates any multi-value expression result to its first value.
@@ -133,25 +137,35 @@
     ((null bnds) (values body-env genv))
     ((pairp bnds)
      (let* ((b (car bnds))
-            (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
-                    (if (symbolp (car b)) (car b) (xae-t21a-extract-bind-lhs (car b) (xae-genv-structs genv)))
-                    nil)))
-       (if (not (null vsym))
-         (let ((key (string-downcase (str vsym))))
-           (if (and seen (has seen key))
-             (xae-raise (cat "Duplicate binding " (str vsym) " in " who))
-             (bind (v ng0) (xae-eval-nt-d (cadr b) lenv genv d)
-               (let ((rest (cdr bnds))
-                     (ng1 (xae-genv-mark-hot-if vsym ng0))
-                     (next-env (cons (cons vsym v) body-env)))
-                 (bind (_ok ng) (xae-t12-check-typed-binder (car b) (cons (cons vsym v) lenv) ng1 who)
-                   (if (null rest)
-                     (values next-env ng)
-                     (xae-eval-let-bnds-d rest lenv ng d next-env (put (or seen (map)) key t) who)))))))
-         (xae-raise (cat "Invalid " who " binding: " (xae-format-sexp b))))))
+            (rest (cdr bnds)))
+       (if (and (null seen) (null rest) (pairp b) (symbolp (car b)) (not (null (car b)))
+                (pairp (cdr b)) (null (cddr b)))
+         (let ((vsym (car b)))
+           (bind (v ng0) (xae-eval-nt-d (cadr b) lenv genv d)
+             (values (cons (cons vsym v) body-env) (xae-genv-mark-hot-if vsym ng0))))
+         (let* ((lhs (if (pairp b) (car b) nil))
+                (vsym (if (and (pairp b) (pairp (cdr b)) (null (cddr b)))
+                        (if (symbolp lhs) lhs (xae-t21a-extract-bind-lhs lhs (xae-genv-structs genv)))
+                        nil)))
+           (if (not (null vsym))
+             (let ((key (string-downcase (str vsym))))
+               (if (and seen (has seen key))
+                 (xae-raise (cat "Duplicate binding " (str vsym) " in " who))
+                 (bind (v ng0) (xae-eval-nt-d (cadr b) lenv genv d)
+                   (let ((ng1 (xae-genv-mark-hot-if vsym ng0))
+                         (next-env (cons (cons vsym v) body-env)))
+                     (if (symbolp lhs)
+                       (if (null rest)
+                         (values next-env ng1)
+                         (xae-eval-let-bnds-d rest lenv ng1 d next-env (put (or seen (map)) key t) who))
+                       (bind (_ok ng) (xae-t12-check-typed-binder lhs (cons (cons vsym v) lenv) ng1 who)
+                         (if (null rest)
+                           (values next-env ng)
+                           (xae-eval-let-bnds-d rest lenv ng d next-env (put (or seen (map)) key t) who))))))))
+             (xae-raise (cat "Invalid " who " binding: " (xae-format-sexp b))))))))
     (t (xae-raise (cat "Malformed " who " bindings list")))))
 
-;; Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
+;; Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders.
 (def xae-eval-letstar-bnds-d (bnds lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (cond
     ((null bnds) (values lenv genv))
@@ -164,8 +178,10 @@
              (bind (v ng0) (xae-eval-nt-d (cadr b) lenv genv d)
                (let ((nlenv (cons (cons vsym v) lenv))
                      (ng1 (xae-genv-mark-hot-if vsym ng0)))
-                 (bind (_ok ng2) (xae-t12-check-typed-binder lhs nlenv ng1 "let*")
-                   (xae-eval-letstar-bnds-d (cdr bnds) nlenv ng2 d))))
+                 (if (symbolp lhs)
+                   (xae-eval-letstar-bnds-d (cdr bnds) nlenv ng1 d)
+                   (bind (_ok ng2) (xae-t12-check-typed-binder lhs nlenv ng1 "let*")
+                     (xae-eval-letstar-bnds-d (cdr bnds) nlenv ng2 d)))))
              (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b)))))
          (xae-raise (cat "Invalid let* binding: " (xae-format-sexp b))))))
     (t (xae-raise "Malformed let* bindings list"))))
@@ -445,12 +461,15 @@
 ;; non-tail frame, at most one per distinct narrowing along a call chain since contexts only shrink); otherwise it
 ;; stays a tail call.
 (def- xae-apply-clo-caps-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (let* ((ctx (xae-genv-caps genv))
-         (nctx (xae-caps-narrow ctx (xae-caps-resolve (vec-get-or desc 13 -1) arg-vals genv))))
-    (if (fx= nctx ctx)
+  (let ((dc (if (fx> (len desc) 13) (at desc 13) -1)))
+    (if (and (fixnump dc) (fx< dc 0))
       (xae-apply-clo-d desc arg-vals genv d)
-      (bind (res ng) (xae-apply-clo-d desc arg-vals (xae-genv-with-caps genv nctx) d)
-        (values res (xae-genv-with-caps ng ctx))))))
+      (let* ((ctx (if (fx> (len genv) 18) (at genv 18) 767))
+             (nctx (xae-caps-narrow ctx (if (fixnump dc) dc (xae-caps-resolve dc arg-vals genv)))))
+        (if (fx= nctx ctx)
+          (xae-apply-clo-d desc arg-vals genv d)
+          (bind (res ng) (xae-apply-clo-d desc arg-vals (put genv 18 nctx) d)
+            (values res (put ng 18 ctx))))))))
 
 ;; Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
 (def- xae-apply-desc-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -459,82 +478,90 @@
       ((eq kind 'xae-clo) (xae-apply-clo-caps-d desc arg-vals genv d))
       (t (xae-apply-desc-other-d kind desc arg-vals genv d)))))
 
-;; Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+;; Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts.
 (def- xae-apply-clo-d (desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
-  (progn
-       (let* ((params (at desc 1))
-              (body (at desc 2))
-              (clenv (at desc 3))
-              (cgenv (at desc 4))
-              (cname (at desc 5))
-              (flags (at desc 11))
-              (same-env (eq (xae-genv-id cgenv) (xae-genv-id genv))))
-         (if (and (fx= flags 0) same-env)
-           (let ((call-lenv (xae-bind-params-fast params arg-vals clenv cname)))
-             (if (and (pairp body) (null (cdr body)))
-               (xae-eval-raw-d (car body) call-lenv genv d)
-               (xae-eval-seq-d body call-lenv genv d)))
-           (let* ((reqs (at desc 6))
-                  (ens (at desc 7))
-                  (decs (at desc 8))
-                  (ptypes (at desc 9))
-                  (raw-rt (at desc 10))
-                  (use-genv0 (if same-env genv
-                               (xae-genv-with-caps (xae-genv-with-arena-depth
-                                 (xae-genv-with-nest-try
-                                   (xae-genv-with-try-depth
-                                     (xae-genv-with-barrier
-                                       (xae-genv-with-depth cgenv d)
-                                       (xae-genv-barrier genv))
-                                     (xae-genv-try-depth genv))
-                                   (xae-genv-nest-try genv))
-                                 (xae-genv-arena-depth genv)) (xae-genv-caps genv))))
-                  (use-genv (if (and (not (fx= (fxand flags 32) 0)) (fx= (xae-genv-hot-redef use-genv0) 0))
-                              (put use-genv0 16 1)
-                              use-genv0))
-                  (chk-ctr (xae-genv-ctr use-genv))
-                  (has-rt (not (fx= (fxand flags 4) 0)))
-                  (eff-args (if (fx= (fxand flags 16) 0)
-                              arg-vals
-                              (xae-pack-rest-args arg-vals (at desc 12) cname)))
-                  (call-lenv (xae-bind-params-fast params eff-args clenv cname))
-                  (_ptchk (if (not (fx= (fxand flags 2) 0))
-                            (if (fx= (fxand flags 8) 0)
-                              (progn
-                                (xae-check-ptypes ptypes eff-args (xae-genv-structs use-genv) cname)
-                                (xae-t21-check-entry-guards ptypes raw-rt eff-args cname))
-                              (xae-check-lam-ptypes params ptypes eff-args (xae-genv-structs use-genv)))
-                            nil))
-                  (rt (if (and has-rt (fx= (fxand flags 8) 0))
-                        (xae-t21-rt-lenvar raw-rt ptypes eff-args)
-                        raw-rt)))
-             (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
-               (if has-rt
-                 (xae-eval-seq-rt-d body call-lenv use-genv rt cname d)
-                 (xae-eval-seq-d body call-lenv use-genv d))
-               (let ((g-sync (xae-sync-depth use-genv d)))
-                 (bind (_rq ng1) (if (or (null reqs) (null chk-ctr))
-                                   (values t g-sync)
-                                   (xae-check-contract-list reqs call-lenv g-sync "requires" cname))
-                   (bind (_dc ng2) (if (or (null decs) (null chk-ctr))
-                                     (values t ng1)
-                                     (xae-check-decreases-list decs call-lenv ng1 cname))
-                     (if (or (null ens) (null chk-ctr))
-                       (if same-env
-                         (let ((ng2u (xae-unsync-depth use-genv g-sync ng2)))
-                           (if has-rt
-                             (xae-eval-seq-rt-d body call-lenv ng2u rt cname d)
-                             (xae-eval-seq-d body call-lenv ng2u d)))
-                         (bind (res _ng3) (if has-rt
-                                            (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
-                                            (xae-eval-seq-d body call-lenv ng2 d))
-                           (values res genv)))
-                       (bind (res ng3) (if has-rt
-                                         (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
-                                         (xae-eval-seq-d body call-lenv ng2 d))
-                         (let ((ens-lenv (xae-t12-bind-ens-results res call-lenv)))
-                           (bind (_en ng4) (xae-check-contract-list ens ens-lenv ng3 "ensures" cname)
-                             (values res (if same-env (xae-unsync-depth use-genv g-sync ng4) genv)))))))))))))))
+  (let* ((params (at desc 1))
+         (body (at desc 2))
+         (clenv (at desc 3))
+         (cgenv (at desc 4))
+         (cname (at desc 5))
+         (flags (at desc 11))
+         (same-env (eq (at cgenv 7) (at genv 7))))
+    (cond
+      ((and (fx= flags 0) same-env)
+       (let ((call-lenv (xae-bind-params-fast params arg-vals clenv cname)))
+         (if (and (pairp body) (null (cdr body)))
+           (xae-eval-raw-d (car body) call-lenv genv d)
+           (xae-eval-seq-d body call-lenv genv d))))
+      ((and same-env (fx= (fxand flags -135) 0))
+       (let ((call-lenv (xae-bind-params-fast params arg-vals clenv cname)))
+         (if (not (fx= (fxand flags 2) 0))
+           (xae-check-ptypes (at desc 9) arg-vals (at genv 5) cname)
+           nil)
+         (xae-call-typed-body-d body call-lenv genv flags (at desc 10) cname d)))
+      (t
+       (let* ((reqs (at desc 6))
+              (ens (at desc 7))
+              (decs (at desc 8))
+              (ptypes (at desc 9))
+              (raw-rt (at desc 10))
+              (use-genv0 (if same-env genv
+                           (xae-genv-with-caps (xae-genv-with-arena-depth
+                             (xae-genv-with-nest-try
+                               (xae-genv-with-try-depth
+                                 (xae-genv-with-barrier
+                                   (xae-genv-with-depth cgenv d)
+                                   (xae-genv-barrier genv))
+                                 (xae-genv-try-depth genv))
+                               (xae-genv-nest-try genv))
+                             (xae-genv-arena-depth genv)) (xae-genv-caps genv))))
+              (use-genv (if (and (not (fx= (fxand flags 32) 0)) (fx= (at use-genv0 16) 0))
+                          (put use-genv0 16 1)
+                          use-genv0))
+              (chk-ctr (xae-genv-ctr use-genv))
+              (has-rt (not (fx= (fxand flags 4) 0)))
+              (has-lg (not (fx= (fxand flags 64) 0)))
+              (eff-args (if (fx= (fxand flags 16) 0)
+                          arg-vals
+                          (xae-pack-rest-args arg-vals (at desc 12) cname)))
+              (call-lenv (xae-bind-params-fast params eff-args clenv cname))
+              (_ptchk (if (not (fx= (fxand flags 2) 0))
+                        (if (fx= (fxand flags 8) 0)
+                          (progn
+                            (xae-check-ptypes ptypes eff-args (at use-genv 5) cname)
+                            (if has-lg (xae-t21-check-entry-guards ptypes raw-rt eff-args cname) t))
+                          (xae-check-lam-ptypes params ptypes eff-args (at use-genv 5)))
+                        nil))
+              (rt (if (and has-rt has-lg (fx= (fxand flags 8) 0))
+                    (xae-t21-rt-lenvar raw-rt ptypes eff-args)
+                    raw-rt)))
+         (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
+           (if has-rt
+             (xae-eval-seq-rt-d body call-lenv use-genv rt cname d)
+             (xae-eval-seq-d body call-lenv use-genv d))
+           (let ((g-sync (xae-sync-depth use-genv d)))
+             (bind (_rq ng1) (if (or (null reqs) (null chk-ctr))
+                               (values t g-sync)
+                               (xae-check-contract-list reqs call-lenv g-sync "requires" cname))
+               (bind (_dc ng2) (if (or (null decs) (null chk-ctr))
+                                 (values t ng1)
+                                 (xae-check-decreases-list decs call-lenv ng1 cname))
+                 (if (or (null ens) (null chk-ctr))
+                   (if same-env
+                     (let ((ng2u (xae-unsync-depth use-genv g-sync ng2)))
+                       (if has-rt
+                         (xae-eval-seq-rt-d body call-lenv ng2u rt cname d)
+                         (xae-eval-seq-d body call-lenv ng2u d)))
+                     (bind (res _ng3) (if has-rt
+                                        (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
+                                        (xae-eval-seq-d body call-lenv ng2 d))
+                       (values res genv)))
+                   (bind (res ng3) (if has-rt
+                                     (xae-eval-seq-rt-d body call-lenv ng2 rt cname d)
+                                     (xae-eval-seq-d body call-lenv ng2 d))
+                     (let ((ens-lenv (xae-t12-bind-ens-results res call-lenv)))
+                       (bind (_en ng4) (xae-check-contract-list ens ens-lenv ng3 "ensures" cname)
+                         (values res (if same-env (xae-unsync-depth use-genv g-sync ng4) genv)))))))))))))))
 
 ;; Tail-applies a builtin, raw constructor or trait dispatcher descriptor.
 (def- xae-apply-desc-other-d (kind desc arg-vals genv (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -577,8 +604,8 @@
             (n (xae-proper-list-len-loop arg-vals 0)))
        (if (not (fx= n ar))
          (xae-raise (cat "Type error: trait method " m " expects " (str ar) " arguments"))
-         (let* ((smap (xae-genv-structs genv))
-                (trec (xae-lookup-trait tr smap)))
+         (let* ((smap (at genv 5))
+                (trec (get smap (if (fx> (len desc) 5) (at desc 5) (xae-trait-key tr)))))
            (cond
              ((and (fx= self 0) (pairp arg-vals) (xae-t18b-dyn-val-p (car arg-vals)))
               (xae-t18b-disp-dyn (car arg-vals) tr m arg-vals smap genv d))
@@ -586,20 +613,21 @@
               (xae-t15-disp-mp trec tr m arg-vals smap genv d))
              (t
               (let* ((sv (nth self arg-vals))
-                    (rty (xae-trait-disp-key tr m self arg-vals smap))
-                    (ty (if (null rty) (xae-trait-val-tyname sv smap) rty))
-                    (impl (if (null rty) nil (xae-lookup-impl tr ty smap))))
-               (if (null impl)
-                 (xae-raise (cat "Type error: type " ty " does not implement trait " tr
-                                 " (calling trait method " m ")"))
-                 (let ((fn (if (null (get impl (sym m)))
-                             nil
-                             (get (xae-genv-bindings genv) (xae-impl-fn-sym tr ty m)))))
-                   (if (not (functionp fn))
-                     (xae-raise (cat "Type error: impl of trait " tr " for type " ty
-                                     " defines no method " m))
-                     (let ((_at (xae-trait-chk-arg-tys tr m ty arg-vals smap)))
-                       (xae-apply-tail-d fn arg-vals genv d))))))))))))
+                     (rty (xae-trait-disp-key-trec trec tr m self arg-vals smap))
+                     (ty (if (null rty) (xae-trait-val-tyname sv smap) rty))
+                     (impl (if (null rty) nil (xae-lookup-impl tr ty smap))))
+                (if (null impl)
+                  (xae-raise (cat "Type error: type " ty " does not implement trait " tr
+                                  " (calling trait method " m ")"))
+                  (let* ((msym (if (fx> (len desc) 6) (at desc 6) (sym m)))
+                         (fn (if (null (get impl msym))
+                               nil
+                               (get (at genv 0) (xae-impl-fn-sym tr ty m)))))
+                    (if (not (functionp fn))
+                      (xae-raise (cat "Type error: impl of trait " tr " for type " ty
+                                      " defines no method " m))
+                      (let ((_at (xae-trait-chk-arg-tys-trec trec tr m ty arg-vals smap)))
+                        (xae-apply-tail-d fn arg-vals genv d))))))))))))
     (t (xae-raise "Not callable"))))
 
 ;; Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
@@ -665,17 +693,91 @@
                                   (cons (cons (car p2) v2) (cons (cons (car p1) v1) (cons (cons (car params) v0) clenv)))) ng4 d))))))
                      (t (xae-eval-call-args-d desc args lenv genv d))))))))))))))
 
-;; Directly evaluates up to four arguments for a plain same-environment closure.
+;; Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
+;; hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
+(def- xae-call-typed-body-d (body frame genv (flags i64) rt cname (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (cond
+    ((fx= (fxand flags 4) 0)
+     (xae-call-plain-body body frame genv d))
+    ((and (not (fx= (fxand flags 128) 0)) (fx= (at genv 16) 0)
+          (let ((cur (at genv 10))) (or (null cur) (not (fx= (car cur) d)))))
+     (if (xae-depth-limit-m d genv)
+       (xae-raise "Maximum recursion depth exceeded")
+       (bind (res ng) (if (and (pairp body) (null (cdr body)))
+                        (xae-eval-raw-d (car body) frame genv (fx+ d 1))
+                        (xae-eval-seq-d body frame genv (fx+ d 1)))
+         (values (if (and (eq rt 1) (fixnump res))
+                   res
+                   (xae-check-rets (list rt) res (at ng 5) cname))
+                 ng))))
+    (t (xae-eval-seq-rt-d body frame genv rt cname d))))
+
+;; Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors.
+(defmacro xae-pt-ok-fast (pt v)
+  `(or (eq ,pt 0) (and (eq ,pt 1) (fixnump ,v))))
+
+;; Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
+;; without allocating an argument list or calling `xae-apply-clo-d`.
+(def- xae-call-typed-d (desc args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let ((params (at desc 1)) (body (at desc 2)) (clenv (at desc 3))
+        (cname (at desc 5)) (pts (at desc 9)) (rt (at desc 10)) (flags (at desc 11)))
+    (cond
+      ((and (null params) (null args))
+       (xae-call-typed-body-d body clenv genv flags rt cname d))
+      ((not (and (pairp params) (pairp args)))
+       (xae-eval-call-args-d desc args lenv genv d))
+      (t
+       (let ((p1 (cdr params)) (a1 (cdr args)))
+         (cond
+           ((and (null p1) (null a1))
+            (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+              (if (and (not (fx= (fxand flags 2) 0)) (pairp pts) (not (xae-pt-ok-fast (car pts) v0)))
+                (xae-check-ptypes pts (list v0) (at ng1 5) cname)
+                nil)
+              (xae-call-typed-body-d body (cons (cons (car params) v0) clenv) ng1 flags rt cname d)))
+           ((not (and (pairp p1) (pairp a1)))
+            (xae-eval-call-args-d desc args lenv genv d))
+           (t
+            (let ((p2 (cdr p1)) (a2 (cdr a1)))
+              (cond
+                ((and (null p2) (null a2))
+                 (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+                   (bind (v1 ng2) (xae-eval-nt-d (car a1) lenv ng1 d)
+                     (if (and (not (fx= (fxand flags 2) 0)) (pairp pts)
+                              (or (not (xae-pt-ok-fast (car pts) v0))
+                                  (and (pairp (cdr pts)) (not (xae-pt-ok-fast (cadr pts) v1)))))
+                       (xae-check-ptypes pts (list v0 v1) (at ng2 5) cname)
+                       nil)
+                     (xae-call-typed-body-d body
+                       (cons (cons (car p1) v1) (cons (cons (car params) v0) clenv)) ng2 flags rt cname d))))
+                ((and (pairp p2) (null (cdr p2)) (pairp a2) (null (cdr a2)))
+                 (bind (v0 ng1) (xae-eval-nt-d (car args) lenv genv d)
+                   (bind (v1 ng2) (xae-eval-nt-d (car a1) lenv ng1 d)
+                     (bind (v2 ng3) (xae-eval-nt-d (car a2) lenv ng2 d)
+                       (if (not (fx= (fxand flags 2) 0))
+                         (xae-check-ptypes pts (list v0 v1 v2) (at ng3 5) cname)
+                         nil)
+                       (xae-call-typed-body-d body
+                         (cons (cons (car p2) v2) (cons (cons (car p1) v1) (cons (cons (car params) v0) clenv)))
+                         ng3 flags rt cname d)))))
+                (t (xae-eval-call-args-d desc args lenv genv d)))))))))))
+
+;; Directly evaluates up to four arguments for a plain or simple-typed same-environment closure.
 (def- xae-call-fn-direct-d (fn args lenv genv (d i64)) (!io !fs !net !exec !actors !jit !try)
   (if (not (functionp fn))
     (bind (_arg-vals _ng) (xae-eval-args-d args lenv genv d)
       (xae-raise "Not callable"))
     (let ((desc (funcall fn)))
       (if (and (eq (at desc 0) 'xae-clo)
-               (fx= (at desc 11) 0)
-               (eq (xae-genv-id (at desc 4)) (xae-genv-id genv))
-               (xae-caps-keeps-p (xae-genv-caps genv) (vec-get-or desc 13 -1)))
-        (xae-call-plain-d desc args lenv genv d)
+               (eq (at (at desc 4) 7) (at genv 7))
+               (let ((dc (if (fx> (len desc) 13) (at desc 13) -1)))
+                 (or (and (fixnump dc) (fx< dc 0))
+                     (xae-caps-keeps-p (if (fx> (len genv) 18) (at genv 18) 767) dc))))
+        (let ((fl (at desc 11)))
+          (cond
+            ((fx= fl 0) (xae-call-plain-d desc args lenv genv d))
+            ((fx= (fxand fl -135) 0) (xae-call-typed-d desc args lenv genv d))
+            (t (xae-eval-call-args-d desc args lenv genv d))))
         (xae-eval-call-args-d desc args lenv genv d)))))
 
 ;; Tail-applies builtins or interpreted closures, enforcing arity, runtime type guards, contracts, and typed TCO.

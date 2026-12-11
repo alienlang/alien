@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -274,7 +274,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                                         al_equal(rt_name, "rt_b_slice_eq") or
                                         (
                                             al_equal(rt_name, "rt_val_to_i64") or
-                                            (al_equal(rt_name, "rt_ryu_ent_mv") or al_equal(rt_name, "rt_ryu_format"))
+                                            (
+                                                al_equal(rt_name, "rt_ryu_ent_mv") or
+                                                (al_equal(rt_name, "rt_ryu_format") or al_equal(rt_name, "rt_err_u8_rng"))
+                                            )
                                         )
                                     )
                                 )
@@ -292,7 +295,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                         al_equal(rt_name, "rt_b_char_code") or
                         (
                             al_equal(rt_name, "rt_b_slice_ref") or
-                            (al_equal(rt_name, "rt_arena_enter") or al_equal(rt_name, "rt_big_cmp_abs"))
+                            (
+                                al_equal(rt_name, "rt_arena_enter") or
+                                (al_equal(rt_name, "rt_big_cmp_abs") or al_equal(rt_name, "rt_err_i32_rng"))
+                            )
                         )
                     )
                 )
@@ -328,7 +334,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                                         al_equal(rt_name, "rt_b_u8_vec_find") or
                                         (
                                             al_equal(rt_name, "rt_b_map_get_raw") or
-                                            (al_equal(rt_name, "rt_b_map_has_raw") or al_equal(rt_name, "rt_arena_exit_mv"))
+                                            (
+                                                al_equal(rt_name, "rt_b_map_has_raw") or
+                                                (al_equal(rt_name, "rt_arena_exit_mv") or al_equal(rt_name, "rt_w1d_hash_seed"))
+                                            )
                                         )
                                     )
                                 )
@@ -365,7 +374,10 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
         elif al_equal(__xar_case_k, 19):
             return (
                 al_equal(rt_name, "rt_b_recv_stash_put") or
-                (al_equal(rt_name, "rt_b_shm_ring_close") or al_equal(rt_name, "rt_w1d_vec_writable"))
+                (
+                    al_equal(rt_name, "rt_b_shm_ring_close") or
+                    (al_equal(rt_name, "rt_w1d_vec_writable") or al_equal(rt_name, "rt_b_map_get_id_sub"))
+                )
             )
         elif al_equal(__xar_case_k, 20):
             return (
@@ -375,10 +387,13 @@ def xa_be_a64_rt_nogc_p(rt_name: str) -> bool:
                     (
                         al_equal(rt_name, "rt_b_map_has_sym_raw") or
                         (
-                            al_equal(rt_name, "rt_b_bytes_find_byte") or
+                            al_equal(rt_name, "rt_b_map_get_str_sub") or
                             (
-                                al_equal(rt_name, "rt_b_recv_stash_take") or
-                                (al_equal(rt_name, "rt_b_shm_ring_attach") or al_equal(rt_name, "rt_sha1_blocks_shani"))
+                                al_equal(rt_name, "rt_b_bytes_find_byte") or
+                                (
+                                    al_equal(rt_name, "rt_b_recv_stash_take") or
+                                    (al_equal(rt_name, "rt_b_shm_ring_attach") or al_equal(rt_name, "rt_sha1_blocks_shani"))
+                                )
                             )
                         )
                     )
@@ -562,7 +577,8 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
         elif al_equal(__xar_case_k, 13):
             if (al_equal(rt_name, "rt_b_cli_args") or
                 al_equal(rt_name, "rt_b_make_map") or
-                al_equal(rt_name, "rt_b_sys_argv")):
+                al_equal(rt_name, "rt_b_sys_argv") or
+                al_equal(rt_name, "rt_err_u8_rng")):
                 return 0
             elif (al_equal(rt_name, "rt_arena_exit") or
                 al_equal(rt_name, "rt_b_f32_vecp") or
@@ -588,7 +604,9 @@ def xa_be_a64_rt_fixed_arity_1(rt_name):
             else:
                 return -1
         elif al_equal(__xar_case_k, 14):
-            if (al_equal(rt_name, "rt_arena_enter") or al_equal(rt_name, "rt_b_read_line")):
+            if (al_equal(rt_name, "rt_arena_enter") or
+                al_equal(rt_name, "rt_b_read_line") or
+                al_equal(rt_name, "rt_err_i32_rng")):
                 return 0
             elif (al_equal(rt_name, "rt_b_bytes_u32") or
                 al_equal(rt_name, "rt_b_bytes_u64") or
@@ -755,7 +773,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             al_equal(rt_name, "rt_b_shm_ring_close") or
             al_equal(rt_name, "rt_b_unix_read_line")):
             return 1
-        elif (al_equal(rt_name, "rt_str_range_to_str") or al_equal(rt_name, "rt_str_range_to_sym")):
+        elif (al_equal(rt_name, "rt_str_range_to_str") or
+            al_equal(rt_name, "rt_str_range_to_sym") or
+            al_equal(rt_name, "rt_b_map_get_id_sub")):
             return 3
         elif al_equal(rt_name, "rt_jit_invoke_tramp"):
             return 7
@@ -779,6 +799,7 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
             return 2
         elif (al_equal(rt_name, "rt_b_bytes_find_byte") or
             al_equal(rt_name, "rt_b_bytes_patch_u32") or
+            al_equal(rt_name, "rt_b_map_get_str_sub") or
             al_equal(rt_name, "rt_ffi_f64_dot_ptr_u") or
             al_equal(rt_name, "rt_sha1_blocks_shani")):
             return 3

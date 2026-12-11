@@ -1,13 +1,12 @@
-% [Alien pure view (erlang) | 93 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 4 effectful]
 -module(alien_mod).
--export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
+-export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/5, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
-%% Inline fast-path macro for `xav-amir-step-fpm-fast`: avoids a 10-arg call (4 `gs:[512..]` extra-args) on ~85% of
-%% instructions where `fpm` is empty but for key 40 (xav-fpm-bare-p), `nhr-cs3 == 0`, and `ins` cannot introduce a
-%% frame/TC/code-label entry.
+%% Inline fast-path macro for `xav-amir-step-fpm-fast`: uses precomputed `bare` (`xav-fpm-bare-p fpm`) to avoid
+%% redundant `fpm` probes and 10-arg calls on ~85% of instructions.
 % @macro
-xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3) ->
-    ['if', ['and', ['xav-fpm-bare-p', Fpm], ['fx=', NhrCs3, 0], ['not', ['or', ['fx=', Op, 15], ['fx=', Op, 16], ['fx=', Op, 53], ['fx=', Op, 70], ['fx=', Op, 76], ['fx=', Op, 148], ['and', ['fx=', Op, 1], ['let', [['_s', ['xav-i2', Ins]]], ['or', ['fx=', '_s', 4], ['fx=', '_s', 5]]]], ['and', ['fx=', Op, 14], ['let', [['_b', ['xav-i2', Ins]]], ['or', ['fx=', '_b', 4], ['fx=', '_b', 5]]]], ['and', ['not', ['fx=', Wmask, 0]], ['not', ['fx=', [fxand, Rmask, 48], 0]]]]]], Fpm, ['xav-amir-step-fpm-fast', Ins, PrevIns, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3]].
+xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, Bare, L2b, Rmask, Wmask, CodeLbls, NhrCs3) ->
+    ['if', ['and', Bare, ['fx=', NhrCs3, 0], ['not', ['or', ['fx=', Op, 15], ['fx=', Op, 16], ['fx=', Op, 53], ['fx=', Op, 70], ['fx=', Op, 76], ['fx=', Op, 148], ['and', ['fx=', Op, 1], ['let', [['_s', ['xav-i2', Ins]]], ['or', ['fx=', '_s', 4], ['fx=', '_s', 5]]]], ['and', ['fx=', Op, 14], ['let', [['_b', ['xav-i2', Ins]]], ['or', ['fx=', '_b', 4], ['fx=', '_b', 5]]]], ['and', ['not', ['fx=', Wmask, 0]], ['not', ['fx=', [fxand, Rmask, 48], 0]]]]]], Fpm, ['xav-amir-step-fpm-fast', Ins, PrevIns, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3]].
 
 %% Final post-state of `ins` stepped from `st` with the stage fields given, built in ONE allocation with three folds:
 %% every GPR holding a local code label or exact label address (fpm keys 36, 37) turns raw (kind 2, no non-fixnum,
@@ -243,12 +242,16 @@ xav_amir_xidx_taint_p(Fpm, Rsp, Framed, B, I) ->
 
 %% Return incoming Tier-2 stack-argument byte count for `fn-name` from `rt-tbls` slot 15 (0 when absent).
 % local
-% -spec xav_amir_fn_t2_in_b(list(), string()) -> integer().
+% -spec xav_amir_fn_t2_in_b(any(), string()) -> integer().
 xav_amir_fn_t2_in_b(RtTbls, FnName) ->
-    M = xav_rt_tbl(RtTbls, 15, nil),
-    case ((not (M =:= nil orelse M =:= [])) andalso maps:is_key(FnName, M)) of
-        true -> maps:get(FnName, M, nil);
-        false -> 0
+    case ((is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) andalso (al_len(RtTbls) >= 22)) of
+        true -> al_at(RtTbls, 20);
+        false ->
+            M = xav_rt_tbl(RtTbls, 15, nil),
+            case ((not (M =:= nil orelse M =:= [])) andalso maps:is_key(FnName, M)) of
+                true -> maps:get(FnName, M, nil);
+                false -> 0
+            end
     end.
 
 %% True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
@@ -299,7 +302,7 @@ xav_amir_link_taint_fpm(F, Ins, Op, Mkind, Base, Disp, Width, Rsp, Framed, RbpSa
 %% Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 %% post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 %% and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
-% -spec xav_amir_step_inst(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), list(), xai_str_set(), integer()) -> any().
+% -spec xav_amir_step_inst(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), any(), xai_str_set(), integer()) -> any().
 xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, IsJtblLast, L2b, RtTbls, CodeLbls, Need) ->
     Op = al_car(Ins),
     Rsp = al_at(St, 0),
@@ -730,56 +733,51 @@ xav_amir_nhr_read_ok_p(Ins, PrevIns, Op, R, Framed, RbpSaved, MetaNgc, Flags, Fp
 %% same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written on EVERY path since the
 %% save or the last reload from its slot (`dirty == 1, partial == 0`; the caller-bits flag unions at joins).
 % local
-% -spec xav_amir_nhr_read_err(list(), any(), xai_amir_st(), string(), integer(), any(), list(), integer(), boolean()) -> string().
+% -spec xav_amir_nhr_read_err(list(), any(), xai_amir_st(), string(), integer(), any(), any(), integer(), boolean()) -> string().
 xav_amir_nhr_read_err(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsUncountedCsSave) ->
-    case ((Rmask band 12288) =:= 0) of
+    case (((Rmask band 12288) =:= 0) orelse (not al_truthy(xav_rt_in_nhr_p(RtTbls, FnName)))) of
         true -> "";
         false ->
-            Mnhr = xav_rt_tbl(RtTbls, 5, nil),
-            case ((Mnhr =:= nil orelse Mnhr =:= []) orelse (not maps:is_key(FnName, Mnhr))) of
-                true -> "";
-                false ->
-                    Op = al_car(Ins),
-                    Flags = al_at(St, 2),
-                    Framed = xav_flag_pm(Flags, 1),
-                    RbpSaved = xav_flag_pm(Flags, 4),
-                    Fpm = al_at(St, 10),
-                    Soffs = al_at(St, 7),
-                    Bad12 = ((not ((Rmask band 4096) =:= 0)) andalso
-                        (not al_truthy(xav_amir_nhr_read_ok_p(
-                            Ins,
-                            PrevIns,
-                            Op,
-                            12,
-                            Framed,
-                            RbpSaved,
-                            MetaNgc,
-                            Flags,
-                            Fpm,
-                            Soffs,
-                            IsUncountedCsSave
-                        )))),
-                    Bad13 = ((not ((Rmask band 8192) =:= 0)) andalso
-                        (not al_truthy(xav_amir_nhr_read_ok_p(
-                            Ins,
-                            PrevIns,
-                            Op,
-                            13,
-                            Framed,
-                            RbpSaved,
-                            MetaNgc,
-                            Flags,
-                            Fpm,
-                            Soffs,
-                            IsUncountedCsSave
-                        )))),
-                    case al_truthy(Bad12) of
-                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function");
-                        false -> case al_truthy(Bad13) of
-                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function");
-                            false -> ""
-                        end
-                    end
+            Op = al_car(Ins),
+            Flags = al_at(St, 2),
+            Framed = xav_flag_pm(Flags, 1),
+            RbpSaved = xav_flag_pm(Flags, 4),
+            Fpm = al_at(St, 10),
+            Soffs = al_at(St, 7),
+            Bad12 = ((not ((Rmask band 4096) =:= 0)) andalso
+                (not al_truthy(xav_amir_nhr_read_ok_p(
+                    Ins,
+                    PrevIns,
+                    Op,
+                    12,
+                    Framed,
+                    RbpSaved,
+                    MetaNgc,
+                    Flags,
+                    Fpm,
+                    Soffs,
+                    IsUncountedCsSave
+                )))),
+            Bad13 = ((not ((Rmask band 8192) =:= 0)) andalso
+                (not al_truthy(xav_amir_nhr_read_ok_p(
+                    Ins,
+                    PrevIns,
+                    Op,
+                    13,
+                    Framed,
+                    RbpSaved,
+                    MetaNgc,
+                    Flags,
+                    Fpm,
+                    Soffs,
+                    IsUncountedCsSave
+                )))),
+            case al_truthy(Bad12) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function");
+                false -> case al_truthy(Bad13) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function");
+                    false -> ""
+                end
             end
     end.
 
@@ -792,7 +790,7 @@ xav_amir_nhr_read_err(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, Rmask, IsU
 %% exact restore `(2 12|13 5 <own slot>)` may load a slot (it sets the caller-bits flag, xav-amir-nhr-step-cs). "" or
 %% why.
 % local
-% -spec xav_amir_nhr_stack_read_err(list(), integer(), integer(), integer(), integer(), any(), integer(), boolean(), boolean(), any(), xai_fp_map(), list(), string()) -> string().
+% -spec xav_amir_nhr_stack_read_err(list(), integer(), integer(), integer(), integer(), any(), integer(), boolean(), boolean(), any(), xai_fp_map(), any(), string()) -> string().
 xav_amir_nhr_stack_read_err(Ins, Mkind, Base, Disp, Width, Be, Rsp, Framed, RbpSaved, Soffs, Fpm, RtTbls, FnName) ->
     Sib = (Mkind =:= 6),
     case (al_truthy(case al_truthy(Sib) of
@@ -801,10 +799,7 @@ xav_amir_nhr_stack_read_err(Ins, Mkind, Base, Disp, Width, Be, Rsp, Framed, RbpS
                     al_null(xav_fp_base_ea(xav_i3(Ins), Rsp, Framed, Fpm)));
             false -> (Be =:= nil orelse Be =:= [])
         end) orelse
-        al_truthy(begin
-            Mnhr = xav_rt_tbl(RtTbls, 5, nil),
-            ((Mnhr =:= nil orelse Mnhr =:= []) orelse (not maps:is_key(FnName, Mnhr)))
-        end)) of
+        (not al_truthy(xav_rt_in_nhr_p(RtTbls, FnName)))) of
         true -> "";
         false -> case al_truthy(Sib) of
             true -> "R4 violation: SIB load through a frame register in no-heap-regs function";
@@ -851,17 +846,16 @@ xav_amir_nhr_lane_load_p(Ins, Soffs, Lo) ->
 %% keep a byte of a live r12/r13 save slot (state `st`, xav-amir-nhr-lane-load-p): the slot bytes must all be shifted
 %% out at once by the lane idiom of xav-amir-us-shift-out-p, as the unwritten bytes of the same over-read are.
 % local
-% -spec xav_amir_nhr_slot_lane_err(list(), xai_amir_st(), integer(), xai_inst_vec(), integer(), list(), string()) -> string().
+% -spec xav_amir_nhr_slot_lane_err(list(), xai_amir_st(), integer(), xai_inst_vec(), integer(), any(), string()) -> string().
 xav_amir_nhr_slot_lane_err(Ins, St, A, Imap, Idx, RtTbls, FnName) ->
     Soffs = al_at(St, 7),
     K = case al_truthy(xav_flag_pm(al_at(St, 2), 1)) of
         true -> 8;
         false -> 0
     end,
-    Mnhr = xav_rt_tbl(RtTbls, 5, nil),
+    InNhr = xav_rt_in_nhr_p(RtTbls, FnName),
     case ((Soffs =:= nil orelse Soffs =:= []) orelse
-        (Mnhr =:= nil orelse Mnhr =:= []) orelse
-        (not maps:is_key(FnName, Mnhr)) orelse
+        (not al_truthy(InNhr)) orelse
         (not al_truthy(xav_amir_nhr_lane_load_p(Ins, Soffs, al_wrap((A + K))))) orelse
         (not al_truthy(xav_amir_soffs_r1213_overlap_p(Soffs, al_wrap((A + K)), al_wrap((A + al_wrap((K + 8)))))))) of
         true -> "";
@@ -902,7 +896,7 @@ xav_amir_nhr_slot_lane_err(Ins, St, A, Imap, Idx, RtTbls, FnName) ->
 %% written since (fpm key 40). The one exemption is the lane idiom of xav-amir-us-shift-out-p, whose unwritten bytes
 %% never reach anything but bits shifted out at once.
 % local
-% -spec xav_amir_stack_read_err(list(), integer(), xai_amir_st(), xai_inst_vec(), integer(), list(), string()) -> string().
+% -spec xav_amir_stack_read_err(list(), integer(), xai_amir_st(), xai_inst_vec(), integer(), any(), string()) -> string().
 xav_amir_stack_read_err(Ins, Op, St, Imap, Idx, RtTbls, FnName) ->
     {values, Mkind, Base, Disp, Width} = xav_amir_mem_info(Ins),
     Rsp = al_at(St, 0),
@@ -1066,17 +1060,21 @@ xav_amir_us_step(Ins, Op, Mkind, Base, Disp, Width, Rsp, Framed, Fpm, Fpm1) ->
                     end
                 end
             end,
-            Uf = xav_fpm_us(Fpm1),
-            case ((U1 =:= Uf) orelse (U1 =:= Uf)) of
+            case ((U1 =:= U0) andalso (Fpm1 =:= Fpm)) of
                 true -> Fpm1;
-                false -> xav_fpm_us_put(Fpm1, U1)
+                false ->
+                    Uf = xav_fpm_us(Fpm1),
+                    case ((U1 =:= Uf) orelse (U1 =:= Uf)) of
+                        true -> Fpm1;
+                        false -> xav_fpm_us_put(Fpm1, U1)
+                    end
             end
     end.
 
 %% Second check stage of xav-amir-step-inst: escape, TC-write, code-label and rip-label store/load, root-word and
 %% r13/r12/rbp write checks, in their original order; `mi-bits`/`disp`/`be` carry stage 1's facts with zero heap alloc.
 % local
-% -spec xav_amir_step_regs(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), list(), xai_str_set(), integer(), integer(), integer(), integer(), any(), integer()) -> any().
+% -spec xav_amir_step_regs(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), any(), xai_str_set(), integer(), integer(), integer(), integer(), any(), integer()) -> any().
 xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, IsJtblLast, L2b, RtTbls, CodeLbls, Rmask, Wmask, MiBits, Disp, Be, Sw) ->
     Op = al_car(Ins),
     Rsp = al_at(St, 0),
@@ -1118,10 +1116,7 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                 Disp,
                 Width,
                 Be,
-                begin
-                    Rm = xav_rt_tbl(RtTbls, 16, nil),
-                    ((not (Rm =:= nil orelse Rm =:= [])) andalso maps:is_key(FnName, Rm))
-                end
+                xav_rt_in_raw_mv_p(RtTbls, FnName)
             )
     end,
     NhrRerr = case (Rerr =:= "") of
@@ -1140,10 +1135,7 @@ xav_amir_step_regs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                     true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to nursery limit reg r13")};
                     false -> case ((not ((Wmask band 4096) =:= 0)) andalso
                         (not al_truthy(xav_amir_nhr_saved_p(Fpm, 12))) andalso
-                        (al_truthy(begin
-                                Mnhr = xav_rt_tbl(RtTbls, 5, nil),
-                                ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr))
-                            end) orelse
+                        (al_truthy(xav_rt_in_nhr_p(RtTbls, FnName)) orelse
                             (not al_truthy(xav_amir_hp_r12_ok_p(Ins, Fpm, R12b))))) of
                         true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": unauthorized write to nursery pointer r12")};
                         false -> case (not (NhrRerr =:= "")) of
@@ -1319,7 +1311,7 @@ xav_amir_nhr_step_cs(NhrCs0, Op, Ins, IsUncountedCsSave, IsCpPush, IsCpPop, RmDs
 %% Third stage of xav-amir-step-inst: rejects writes to unsaved callee-saved registers, then computes the dirty bits,
 %% saved offsets, alloc/r12 masks, aux word and frame map and dispatches the opcode transfer with zero heap vecs.
 % local
-% -spec xav_amir_step_cs(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), list(), xai_str_set(), integer(), integer(), integer(), integer(), integer()) -> any().
+% -spec xav_amir_step_cs(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), any(), boolean(), xai_str_int_map(), any(), xai_str_set(), integer(), integer(), integer(), integer(), integer()) -> any().
 xav_amir_step_cs(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, MetaNgc, IsJtblLast, L2b, RtTbls, CodeLbls, Rmask, Wmask, MiBits, Disp, Sw) ->
     Op = al_car(Ins),
     Rsp = al_at(St, 0),
@@ -1368,10 +1360,8 @@ end)),
                 true -> xav_amir_soffs_put(Soffs, xav_i3(Ins), Disp);
                 false -> Soffs
             end,
-            InMirNhr = begin
-                Mnhr = xav_rt_tbl(RtTbls, 5, nil),
-                ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr))
-            end,
+            InMirNhr = xav_rt_in_nhr_p(RtTbls, FnName),
+            FpmBare = xav_fpm_bare_p(Fpm),
             IsCpPush = case (Op =:= 18) of
                 true ->
                     xav_amir_compact_push_cs_p(xav_i1(Ins), Framed, RbpSaved, MetaNgc, Flags, Fpm, Soffs1, InMirNhr);
@@ -1443,7 +1433,7 @@ end)),
                 true ->
                     case al_truthy(IsWr) of
                         true ->
-                            case (not al_truthy(xav_fpm_bare_p(Fpm))) of
+                            case (not al_truthy(FpmBare)) of
                                 true ->
                                     xav_amir_tcb_mv_write_p(Fpm, Base, Disp, Width);
                                 false -> nil
@@ -1509,7 +1499,7 @@ end)),
             end,
             W12 = (not ((Wmask band 4096) =:= 0)),
             W13 = (not ((Wmask band 8192) =:= 0)),
-            NhrCs0 = case (al_len(Fpm) =:= 0) of
+            NhrCs0 = case al_truthy(FpmBare) of
                 true -> 0;
                 false -> al_map_get_or(Fpm, 39, 0)
             end,
@@ -1576,7 +1566,20 @@ end)),
                 false -> Aux0
             end,
             Fpm1 = xav_amir_link_taint_fpm(
-                xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3),
+                xav_amir_step_fpm_inline(
+                    Ins,
+                    PrevIns,
+                    Op,
+                    Rsp,
+                    Framed,
+                    Fpm,
+                    FpmBare,
+                    L2b,
+                    Rmask,
+                    Wmask,
+                    CodeLbls,
+                    NhrCs3
+                ),
                 Ins,
                 Op,
                 Mkind,
@@ -2315,7 +2318,7 @@ xav_amir_step_rsp(Ins, PrevIns, St, FnName, Idx, L2b, CodeLbls, Sw, F4, Soffs1, 
 
 %% Build the post-call MIR state for a verified returning call (`is-gc-call` / optional verifier IPRA summary).
 % local
-% -spec xav_amir_call_post_st(list(), any(), xai_amir_st(), string(), any(), boolean(), list(), xai_str_int_map(), xai_str_set(), integer(), integer(), any(), integer(), integer(), integer()) -> xai_amir_st().
+% -spec xav_amir_call_post_st(list(), any(), xai_amir_st(), string(), any(), boolean(), any(), xai_str_int_map(), xai_str_set(), integer(), integer(), any(), integer(), integer(), integer()) -> xai_amir_st().
 xav_amir_call_post_st(Ins, PrevIns, St, FnName, Tgt, IsGcCall, RtTbls, L2b, CodeLbls, Sw, F4, Soffs1, Am1, B1, Aux1) ->
     Rsp = al_at(St, 0),
     Nslots = al_at(St, 1),
@@ -2326,13 +2329,20 @@ xav_amir_call_post_st(Ins, PrevIns, St, FnName, Tgt, IsGcCall, RtTbls, L2b, Code
     Ubnds = al_at(St, 11),
     Um = al_at(St, 12),
     Framed = xav_flag_pm(al_at(St, 2), 1),
-    MirNhr = xav_rt_tbl(RtTbls, 5, nil),
     MirIpra = xav_rt_tbl(RtTbls, 13, nil),
-    IpraCallP = ((al_car(Ins) =:= 9) andalso
-        is_list(Tgt) andalso
-        (not (MirIpra =:= nil orelse MirIpra =:= [])) andalso
-        maps:is_key(FnName, MirIpra) andalso
-        maps:is_key(Tgt, MirIpra)),
+    IpraCallP = case (al_car(Ins) =:= 9) of
+        true ->
+            case is_list(Tgt) of
+                true ->
+                    case al_truthy(xav_rt_in_ipra_p(RtTbls, FnName)) of
+                        true ->
+                            ((not (MirIpra =:= nil orelse MirIpra =:= [])) andalso maps:is_key(Tgt, MirIpra));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
     WIpra = case al_truthy(IpraCallP) of
         true -> maps:get(Tgt, MirIpra, nil);
         false -> 0
@@ -2364,7 +2374,7 @@ end, 0, 0};
         true -> xav_vk_set(xav_vk_set(xav_vk_set(Vk1a, 2, 1), 1, 1), 8, 1);
         false -> Vk1a
     end,
-    InMirNhr = ((not (MirNhr =:= nil orelse MirNhr =:= [])) andalso maps:is_key(FnName, MirNhr)),
+    InMirNhr = xav_rt_in_nhr_p(RtTbls, FnName),
     R12NhrP = case InMirNhr of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
@@ -2492,13 +2502,13 @@ end ++ " after mov rsp, rbp freed the frame header [rbp-8] that rbp still names"
 %% callees; unframed compact `push r12`/`r13` callers allow only trap-free `mir-nhr` callees (`tk == 0`), or
 %% `ipra-noreturn` fatal traps (`tk <= 1`) inside closed-world `--strict-unpriv` no-TC dumps. Returns `""` or why.
 % local
-% -spec xav_amir_nhr_call_err(integer(), any(), boolean(), xai_fp_map(), boolean(), boolean(), list(), string(), integer()) -> string().
+% -spec xav_amir_nhr_call_err(integer(), any(), boolean(), xai_fp_map(), boolean(), boolean(), any(), string(), integer()) -> string().
 xav_amir_nhr_call_err(Op, Tgt, Framed, Fpm, IsTrap, IsLocalNogc, RtTbls, FnName, Idx) ->
     case ((al_len(Fpm) =:= 0) orelse
         ((not maps:is_key(38, Fpm)) andalso (al_map_get_or(Fpm, 39, 0) =:= 0))) of
         true -> "";
         false ->
-            StrictNoalloc = al_nth(0, RtTbls),
+            StrictNoalloc = xav_rt_tbl(RtTbls, 0, #{}),
             MirNhr = xav_rt_tbl(RtTbls, 5, nil),
             StrictP = xav_rt_strict_unpriv_p(RtTbls),
             DumpNoTc = xav_rt_tbl(RtTbls, 14, nil),
@@ -2547,7 +2557,7 @@ xav_amir_nhr_call_err(Op, Tgt, Framed, Fpm, IsTrap, IsLocalNogc, RtTbls, FnName,
 
 %% Transfer for call (9) / call-r (59): R1 and R4 checks at the safepoint, then the post-call clobbered state.
 % local
-% -spec xav_amir_step_call(list(), any(), xai_amir_st(), string(), integer(), any(), list(), xai_str_int_map(), xai_str_set(), integer(), integer(), any(), integer(), integer(), integer()) -> any().
+% -spec xav_amir_step_call(list(), any(), xai_amir_st(), string(), integer(), any(), any(), xai_str_int_map(), xai_str_set(), integer(), integer(), any(), integer(), integer(), integer()) -> any().
 xav_amir_step_call(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, L2b, CodeLbls, Sw, F4, Soffs1, Am1, B1, Aux1) ->
     Op = al_car(Ins),
     Rsp = al_at(St, 0),
@@ -2558,7 +2568,7 @@ xav_amir_step_call(Ins, PrevIns, St, FnName, Idx, MetaNgc, RtTbls, L2b, CodeLbls
     Fpm = al_at(St, 10),
     Framed = xav_flag_pm(Flags, 1),
     HasPushi = xav_flag_pm(Flags, 2),
-    StrictNoalloc = al_nth(0, RtTbls),
+    StrictNoalloc = xav_rt_tbl(RtTbls, 0, #{}),
     MirNhr = xav_rt_tbl(RtTbls, 5, nil),
     GcLo = al_wrap((-8 * al_wrap((Nslots + 1)))),
     Nhi = case (xav_hi(Flags) > Nslots) of
@@ -2746,7 +2756,7 @@ xav_amir_cs_unrestored_p(F4, Fpm1, Soffs1) ->
 %% declared `r12`/`r13` saves, the frame header word (xav-amir-fp-hdr-err) and `xav-amir-nhr-call-err` in a single
 %% evaluation. Returns `""` on pass or why.
 % local
-% -spec xav_amir_trap_jmp_err(integer(), any(), xai_amir_st(), boolean(), xai_fp_map(), list(), string(), integer()) -> string().
+% -spec xav_amir_trap_jmp_err(integer(), any(), xai_amir_st(), boolean(), xai_fp_map(), any(), string(), integer()) -> string().
 xav_amir_trap_jmp_err(Op, Tgt, St, Framed, Fpm, RtTbls, FnName, Idx) ->
     case ((Tgt =:= "rt_unwind_return") andalso (not (xav_amir_deliver_err(St, 1) =:= ""))) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": " ++ xav_amir_deliver_err(St, 1));
@@ -2766,7 +2776,7 @@ xav_amir_trap_jmp_err(Op, Tgt, St, Framed, Fpm, RtTbls, FnName, Idx) ->
 %% Transfer for conditional tail jcc, ret (21), jmp (7/8) and jmp-r (60) R3 checks; every other instruction updates
 %% the value kinds and raw slots (xav-amir-update-vkind). `wm-fl` packs wmask (0..15), is-jtbl-last (bit 16), mv-cmov-p (bit 17).
 % local
-% -spec xav_amir_step_ctl(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), xai_str_int_map(), xai_str_set(), list(), integer(), integer(), any(), integer(), integer(), integer(), xai_fp_map(), integer(), integer()) -> any().
+% -spec xav_amir_step_ctl(list(), any(), integer(), integer(), integer(), xai_amir_st(), string(), integer(), xai_str_int_map(), xai_str_set(), any(), integer(), integer(), any(), integer(), integer(), integer(), xai_fp_map(), integer(), integer()) -> any().
 xav_amir_step_ctl(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, L2b, CodeLbls, RtTbls, WmFl, F4, Soffs1, Am1, B1, Aux1, Fpm1, Cd1, Sw) ->
     Op = al_car(Ins),
     Rsp = al_at(St, 0),
@@ -3490,7 +3500,7 @@ xav_amir_skip_lbls(Imap, Idx, End) ->
 %% step through xav-amir-nhr-read-err: a chain of such compares and branches rebuilds all 64 bits of a caller's unsaved
 %% heap register in an untainted register.
 % local
-% -spec xav_amir_nhr_flag_read_p(list(), integer(), list(), string()) -> boolean().
+% -spec xav_amir_nhr_flag_read_p(list(), integer(), any(), string()) -> boolean().
 xav_amir_nhr_flag_read_p(Ins, Op, RtTbls, FnName) ->
     case al_truthy(begin
         A = xav_i1(Ins),
@@ -3512,10 +3522,7 @@ xav_amir_nhr_flag_read_p(Ins, Op, RtTbls, FnName) ->
         end
     end) of
         true ->
-            begin
-                Mnhr = xav_rt_tbl(RtTbls, 5, nil),
-                ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr))
-            end;
+            xav_rt_in_nhr_p(RtTbls, FnName);
         false -> nil
     end.
 
@@ -3529,7 +3536,7 @@ xav_amir_nhr_flag_read_p(Ins, Op, RtTbls, FnName) ->
 %% multi-value count sites, bit 1 the closure CFI words only in functions with a CFI sink (xav-amir-verify-fn), bit 2
 %% (an r10 reader) the guarded-closure check on every edge back into the entry block (xav-amir-entry-edges-ok-p);
 %% `jspan-map` bounds every other jump-table load (xav-amir-pre-step-err).
-% -spec xav_amir_exec_blk(integer(), integer(), xai_inst_vec(), xai_amir_st(), string(), any(), boolean(), any(), integer(), xai_str_int_map(), list(), xai_str_set(), xai_edge_list(), any(), integer(), integer(), integer(), list(), integer(), xai_str_int_map()) -> any().
+% -spec xav_amir_exec_blk(integer(), integer(), xai_inst_vec(), xai_amir_st(), string(), any(), boolean(), any(), integer(), xai_str_int_map(), any(), xai_str_set(), xai_edge_list(), any(), integer(), integer(), integer(), list(), integer(), xai_str_int_map()) -> any().
 xav_amir_exec_blk(Idx, End, Imap, St, FnName, MetaNgc, IsJtbl, Jinfo, NextTailK, L2b, RtTbls, CodeLbls, CatchEdges, PrevIns, PrevVk, PrevAux, PrevNfx, Lrip, Need, JspanMap) ->
     case (Idx >= End) of
         true -> {values, true, St, CatchEdges, nil};
@@ -3806,7 +3813,7 @@ end};
 %% `cfi-p` (`jtl`: the jump-table dispatch of the block), then, unless `need` bit 3 asks for the run without it
 %% (xav-amir-wl-run), the stack read guard xav-amir-stack-read-err (`rt-tbls` for the Tier-2 window). "" or why.
 % local
-% -spec xav_amir_post_step_err(list(), integer(), xai_amir_st(), xai_inst_vec(), string(), integer(), boolean(), boolean(), integer(), list()) -> string().
+% -spec xav_amir_post_step_err(list(), integer(), xai_amir_st(), xai_inst_vec(), string(), integer(), boolean(), boolean(), integer(), any()) -> string().
 xav_amir_post_step_err(Ins, Op, St, Imap, FnName, Idx, CfiP, Jtl, Need, RtTbls) ->
     Ce = case al_truthy(CfiP) of
         true -> xav_amir_cfi_sink_err(Ins, St, Jtl);
@@ -3848,7 +3855,7 @@ xav_amir_jtbl_lrip_p(Lrip, R) ->
 %% Without `cfi-p` (a function with no CFI sink, xav-amir-verify-fn) neither closure check can fire: every transfer to
 %% rt_alloc_clo is a static CFI sink (xav-inst-needs-cfi-p).
 % local
-% -spec xav_amir_pre_step_err(list(), integer(), xai_amir_st(), xai_inst_vec(), list(), xai_str_int_map(), list(), string(), integer(), boolean()) -> string().
+% -spec xav_amir_pre_step_err(list(), integer(), xai_amir_st(), xai_inst_vec(), list(), xai_str_int_map(), any(), string(), integer(), boolean()) -> string().
 xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx, CfiP) ->
     case ((Op =:= 44) andalso (not (Lrip =:= nil orelse Lrip =:= []))) of
         true -> Ent = xav_amir_lrip_ent(Lrip, xav_i2(Ins)),
@@ -3902,25 +3909,28 @@ xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx, Cf
     end.
 
 %% Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
-% -spec xav_amir_prop_edges(xai_edge_list(), xai_state_map(), xai_int_list(), string()) -> any().
-xav_amir_prop_edges(Edges, InStates, Wl, FnName) ->
+%% Propagate outgoing edge states into `in-states` (`!vec` of length `nb + 2`: `0..nb-1` = block states, `nb` = worklist,
+%% `nb+1` = error string or nil) in O(1) per edge with zero map allocations.
+% !unique: InStates: (!vec any), -> (!vec any)
+% -spec xav_amir_prop_edges(xai_edge_list(), list(any()), integer(), xai_int_list(), string()) -> list(any()).
+xav_amir_prop_edges(Edges, InStates, Nb, Wl, FnName) ->
     case (Edges =:= nil orelse Edges =:= []) of
-        true -> {values, true, InStates, Wl, nil};
+        true -> al_put(al_put(InStates, Nb, Wl), al_wrap((Nb + 1)), nil);
         false ->
             E = al_car(Edges),
             Tgt = al_car(E),
             St = al_cdr(E),
-            Old = maps:get(Tgt, InStates, nil),
+            Old = al_at(InStates, Tgt),
             case (Old =:= nil orelse Old =:= []) of
-                true -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, St), al_cons(Tgt, Wl), FnName);
+                true -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, St), Nb, al_cons(Tgt, Wl), FnName);
                 false -> case (Old =:= St) of
-                    true -> xav_amir_prop_edges(al_cdr(Edges), InStates, Wl, FnName);
+                    true -> xav_amir_prop_edges(al_cdr(Edges), InStates, Nb, Wl, FnName);
                     false -> {values, Ok, Mrg} = xav_amir_st_merge(Old, St, FnName, Tgt),
                     case (Ok =:= nil orelse Ok =:= []) of
-                        true -> {values, nil, InStates, Wl, Mrg};
+                        true -> al_put(al_put(InStates, Nb, Wl), al_wrap((Nb + 1)), Mrg);
                         false -> case al_truthy(xav_amir_st_eq_p(Old, Mrg)) of
-                            true -> xav_amir_prop_edges(al_cdr(Edges), InStates, Wl, FnName);
-                            false -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, Mrg), al_cons(Tgt, Wl), FnName)
+                            true -> xav_amir_prop_edges(al_cdr(Edges), InStates, Nb, Wl, FnName);
+                            false -> xav_amir_prop_edges(al_cdr(Edges), al_put(InStates, Tgt, Mrg), Nb, al_cons(Tgt, Wl), FnName)
                         end
                     end
                 end
@@ -4549,7 +4559,8 @@ xav_amir_blk_desc(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap, J
 
 %% Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants,
 %% fixnum edges, jump-table bounds, catch-ret unwinds, and catch edges with per-block static fact caching.
-% -spec xav_amir_wl_loop(xai_int_list(), integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), xai_state_map(), string(), any(), list(), xai_str_set(), boolean(), xai_jtbl_map(), xai_str_int_map(), xai_str_set(), integer(), map(), integer(), map()) -> any().
+% !unique: InStates: (!vec any), Bcache: (!vec any)
+% -spec xav_amir_wl_loop(xai_int_list(), integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), list(any()), string(), any(), any(), xai_str_set(), boolean(), xai_jtbl_map(), xai_str_int_map(), xai_str_set(), integer(), map(), integer(), list(any())) -> any().
 xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTbls, CodeLbls, HasJtblMeta, JtblMap, JspanMap, SeenJtbls, Steps, EqM, Need, Bcache) ->
     case (Wl =:= nil orelse Wl =:= []) of
         true -> case al_truthy(HasJtblMeta) of
@@ -4565,7 +4576,7 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
             true -> {values, nil, (FnName ++ ": AIR MIR CFG verifier exceeded iteration bound")};
             false -> B = al_car(Wl),
             Rem = al_cdr(Wl),
-            Cached = maps:get(B, Bcache, nil),
+            Cached = al_at(Bcache, B),
             {values, OkD, Desc} = case (not (Cached =:= nil orelse Cached =:= [])) of
                 true -> {values, true, Cached};
                 false ->
@@ -4604,7 +4615,7 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                         S,
                         E,
                         Imap,
-                        maps:get(B, InStates, nil),
+                        al_at(InStates, B),
                         FnName,
                         MetaNgc,
                         IsJtbl,
@@ -4690,40 +4701,41 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                                         false -> xav_append_fast(Ce2, Cedges)
                                     end
                             end,
-                            {values, OkP, Is2, Wl2, ErrP} = begin
-                                Ee = case ((Need band 4) =:= 0) of
-                                    true -> "";
-                                    false -> xav_amir_entry_edges_err(AllEdges)
-                                end,
-                                case (Ee =:= "") of
-                                    true -> xav_amir_prop_edges(AllEdges, InStates, Rem, FnName);
-                                    false -> {values, nil, InStates, Rem, (FnName ++ "@" ++ al_str(al_wrap((E - 1))) ++ ": " ++ Ee)}
-                                end
+                            Ee = case ((Need band 4) =:= 0) of
+                                true -> "";
+                                false -> xav_amir_entry_edges_err(AllEdges)
                             end,
-                            case (OkP =:= nil orelse OkP =:= []) of
-                                true -> {values, nil, ErrP};
+                            case (not (Ee =:= "")) of
+                                true -> {values, nil, (FnName ++ "@" ++ al_str(al_wrap((E - 1))) ++ ": " ++ Ee)};
                                 false ->
-                                    xav_amir_wl_loop(
-                                        Wl2,
-                                        Nb,
-                                        Bmap,
-                                        Imap,
-                                        Llist,
-                                        L2b,
-                                        Is2,
-                                        FnName,
-                                        MetaNgc,
-                                        RtTbls,
-                                        CodeLbls,
-                                        HasJtblMeta,
-                                        JtblMap,
-                                        JspanMap,
-                                        Seen2,
-                                        al_wrap((Steps - 1)),
-                                        EqM,
-                                        Need,
-                                        Bcache2
-                                    )
+                                    Is2 = xav_amir_prop_edges(AllEdges, InStates, Nb, Rem, FnName),
+                                    ErrP = al_at(Is2, al_wrap((Nb + 1))),
+                                    case (not (ErrP =:= nil orelse ErrP =:= [])) of
+                                        true -> {values, nil, ErrP};
+                                        false ->
+                                            Wl2 = al_at(Is2, Nb),
+                                            xav_amir_wl_loop(
+                                                Wl2,
+                                                Nb,
+                                                Bmap,
+                                                Imap,
+                                                Llist,
+                                                L2b,
+                                                Is2,
+                                                FnName,
+                                                MetaNgc,
+                                                RtTbls,
+                                                CodeLbls,
+                                                HasJtblMeta,
+                                                JtblMap,
+                                                JspanMap,
+                                                Seen2,
+                                                al_wrap((Steps - 1)),
+                                                EqM,
+                                                Need,
+                                                Bcache2
+                                            )
+                                    end
                             end
                     end
             end
@@ -4852,9 +4864,18 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP, AllowFpx) ->
 %% second pass, xav-amir-mir-fail-msg). The block-visit budget grows with
 %% the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 %% frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
+%% Allocate fresh `!vec` state table of size `nb + 2` seeded with entry state `st0` at block 0.
 % local
-% -spec xav_amir_wl_run(integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), xai_state_map(), string(), any(), list(), xai_str_set(), boolean(), xai_jtbl_map(), xai_str_int_map(), map(), integer()) -> any().
-xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, In0, FnName, MetaNgc, RtTbls, CodeLbls, HasJt, JtblMap, JspanMap, EqM, Need) ->
+% !unique: -> (!vec any)
+% -spec xav_amir_init_in_vec(integer(), xai_amir_st()) -> list(any()).
+xav_amir_init_in_vec(Nb, St0) ->
+    V = al_vec(lists:duplicate(al_wrap((Nb + 2)), nil)),
+    al_put(V, 0, St0).
+
+%% Run the MIR CFG worklist verifier for one function, retrying without the stack-read guard to preserve diagnostic priority.
+% local
+% -spec xav_amir_wl_run(integer(), xai_blk_vec(), xai_inst_vec(), list(), xai_str_int_map(), xai_amir_st(), string(), any(), any(), xai_str_set(), boolean(), xai_jtbl_map(), xai_str_int_map(), map(), integer()) -> any().
+xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, St0, FnName, MetaNgc, RtTbls, CodeLbls, HasJt, JtblMap, JspanMap, EqM, Need) ->
     Fuel = al_wrap((40000 + al_wrap((64 * Nb)))),
     {values, Ok, Msg} = xav_amir_wl_loop(
         [0],
@@ -4863,7 +4884,7 @@ xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, In0, FnName, MetaNgc, RtTbls, CodeLb
         Imap,
         Llist,
         L2b,
-        In0,
+        xav_amir_init_in_vec(Nb, St0),
         FnName,
         MetaNgc,
         RtTbls,
@@ -4878,7 +4899,7 @@ xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, In0, FnName, MetaNgc, RtTbls, CodeLb
             true -> (Need bor 8);
             false -> Need
         end,
-        #{}
+        al_vec(lists:duplicate(Nb, nil))
     ),
     case al_truthy(Ok) of
         true -> {values, true, Msg};
@@ -4890,7 +4911,7 @@ xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, In0, FnName, MetaNgc, RtTbls, CodeLb
                 Imap,
                 Llist,
                 L2b,
-                In0,
+                xav_amir_init_in_vec(Nb, St0),
                 FnName,
                 MetaNgc,
                 RtTbls,
@@ -4902,7 +4923,7 @@ xav_amir_wl_run(Nb, Bmap, Imap, Llist, L2b, In0, FnName, MetaNgc, RtTbls, CodeLb
                 Fuel,
                 EqM,
                 (Need bor 8),
-                #{}
+                al_vec(lists:duplicate(Nb, nil))
             ),
             {values, nil, case al_truthy(Ok2) of
     true -> Msg;
@@ -4919,7 +4940,76 @@ end}
 %% runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults. A tracked function starts
 %% with r10 a guarded closure, and an r10 reader with the EN mark that it is the very closure it was entered with
 %% (xav-cfe-en-p; only a reader's self transfers consult it).
-% -spec xav_amir_verify_fn(any(), xai_str_set(), list(), xai_str_set()) -> any().
+%% Populate per-function cached slots `18..21` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`, `in-mir-ipra`) on a 22-slot vec `rt-tbls`.
+% local
+% -spec xav_amir_fn_rt_tbls(any(), string()) -> list().
+xav_amir_fn_rt_tbls(RtTbls, FnName) ->
+    Mnhr = xav_rt_tbl(RtTbls, 5, nil),
+    InNhr = ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr)),
+    Rm = xav_rt_tbl(RtTbls, 16, nil),
+    InRm = ((not (Rm =:= nil orelse Rm =:= [])) andalso maps:is_key(FnName, Rm)),
+    T2m = xav_rt_tbl(RtTbls, 15, nil),
+    T2b = case ((not (T2m =:= nil orelse T2m =:= [])) andalso maps:is_key(FnName, T2m)) of
+        true -> maps:get(FnName, T2m, nil);
+        false -> 0
+    end,
+    Mip = xav_rt_tbl(RtTbls, 13, nil),
+    InIp = ((not (Mip =:= nil orelse Mip =:= [])) andalso maps:is_key(FnName, Mip)),
+    case ((is_tuple(RtTbls) andalso element(1, RtTbls) =:= al_vec) andalso (al_len(RtTbls) >= 22)) of
+        true ->
+            al_vec([
+                al_at(RtTbls, 0),
+                al_at(RtTbls, 1),
+                al_at(RtTbls, 2),
+                al_at(RtTbls, 3),
+                al_at(RtTbls, 4),
+                Mnhr,
+                al_at(RtTbls, 6),
+                al_at(RtTbls, 7),
+                al_at(RtTbls, 8),
+                al_at(RtTbls, 9),
+                al_at(RtTbls, 10),
+                al_at(RtTbls, 11),
+                al_at(RtTbls, 12),
+                Mip,
+                al_at(RtTbls, 14),
+                T2m,
+                Rm,
+                al_at(RtTbls, 17),
+                InNhr,
+                InRm,
+                T2b,
+                InIp
+            ]);
+        false ->
+            al_vec([
+                xav_rt_tbl(RtTbls, 0, #{}),
+                xav_rt_tbl(RtTbls, 1, #{}),
+                xav_rt_tbl(RtTbls, 2, #{}),
+                xav_rt_tbl(RtTbls, 3, #{}),
+                xav_rt_tbl(RtTbls, 4, #{}),
+                Mnhr,
+                xav_rt_tbl(RtTbls, 6, nil),
+                xav_rt_tbl(RtTbls, 7, nil),
+                xav_rt_tbl(RtTbls, 8, nil),
+                xav_rt_tbl(RtTbls, 9, nil),
+                xav_rt_tbl(RtTbls, 10, nil),
+                xav_rt_tbl(RtTbls, 11, nil),
+                xav_rt_tbl(RtTbls, 12, nil),
+                Mip,
+                xav_rt_tbl(RtTbls, 14, nil),
+                T2m,
+                Rm,
+                xav_rt_tbl(RtTbls, 17, nil),
+                InNhr,
+                InRm,
+                T2b,
+                InIp
+            ])
+    end.
+
+%% Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
+% -spec xav_amir_verify_fn(any(), xai_str_set(), any(), xai_str_set()) -> any().
 xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
     Flen = case (is_list(Fent) andalso Fent =/= []) of
         true -> xav_list_len(Fent);
@@ -4930,7 +5020,8 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
         false ->
             FnName = al_str(al_nth(0, Fent)),
             MetaNgc = al_nth(1, Fent),
-            Icache = xav_rt_tbl(RtTbls, 9, nil),
+            Ftbls = xav_amir_fn_rt_tbls(RtTbls, FnName),
+            Icache = al_at(Ftbls, 9),
             IdxRes = case ((not (Icache =:= nil orelse Icache =:= [])) andalso maps:is_key(FnName, Icache)) of
                 true -> maps:get(FnName, Icache, nil);
                 false -> xav_index_fn(al_nth(4, Fent))
@@ -4946,9 +5037,22 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
                 true -> 72057594037927936;
                 false -> 0
             end,
-            CfiP = ((not al_null(al_nth(8, IdxRes))) orelse maps:is_key(FnName, xav_rt_tbl(RtTbls, 10, #{}))),
-            RootV = al_map_get_or(xav_rt_tbl(RtTbls, 11, #{}), FnName, nil),
-            ReaderP = xav_amir_env_reader_p(FnName, RtTbls),
+            CfiP = case (not al_null(al_nth(8, IdxRes))) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    begin
+                        Ec = al_at(Ftbls, 10),
+                        ((not (Ec =:= nil orelse Ec =:= [])) andalso maps:is_key(FnName, Ec))
+                    end
+            end,
+            RootV = begin
+                Er = al_at(Ftbls, 11),
+                case (Er =:= nil orelse Er =:= []) of
+                    true -> nil;
+                    false -> al_map_get_or(Er, FnName, nil)
+                end
+            end,
+            ReaderP = xav_amir_env_reader_p(FnName, Ftbls),
             Need = ((case al_truthy(al_nth(6, IdxRes)) of
     true -> 1;
     false -> 0
@@ -4959,27 +5063,24 @@ end) bor case al_truthy(ReaderP) of
     true -> 4;
     false -> 0
 end),
-            Am0 = begin
-                Mnhr = xav_rt_tbl(RtTbls, 5, nil),
-                case ((not (Mnhr =:= nil orelse Mnhr =:= [])) andalso maps:is_key(FnName, Mnhr)) of
-                    true -> 0;
-                    false -> 4096
-                end
+            Am0 = case al_truthy(al_at(Ftbls, 18)) of
+                true -> 0;
+                false -> 4096
             end,
-            In0 = al_put(#{}, 0, case al_truthy(CfiP) of
-    true ->
-        xav_amir_st_cfie(
-            xav_amir_mk_st(0, 0, 0, Am0, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, Cd0),
-            2049,
-            1024,
-            nil,
-            case al_truthy(ReaderP) of
-                true -> 4294967296;
-                false -> 0
-            end
-        );
-    false -> xav_amir_mk_st(0, 0, 0, Am0, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, Cd0)
-end),
+            In0 = case al_truthy(CfiP) of
+                true ->
+                    xav_amir_st_cfie(
+                        xav_amir_mk_st(0, 0, 0, Am0, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, Cd0),
+                        2049,
+                        1024,
+                        nil,
+                        case al_truthy(ReaderP) of
+                            true -> 4294967296;
+                            false -> 0
+                        end
+                    );
+                false -> xav_amir_mk_st(0, 0, 0, Am0, 0, 1515543125, 0, nil, 0, 0, #{}, #{}, 0, Cd0)
+            end,
             {values, Vok, Vmsg, Vn} = case (Flen =:= 6) of
                 true ->
                     {values, Jok, Jerr, JtblMap, Claimed} = xav_amir_build_jtbl_map(al_nth(5, Fent), L2b, FnName, #{}, #{}),
@@ -5000,7 +5101,7 @@ end),
                                         In0,
                                         FnName,
                                         MetaNgc,
-                                        RtTbls,
+                                        Ftbls,
                                         CodeLbls,
                                         true,
                                         JtblMap,
@@ -5024,7 +5125,7 @@ end),
                         In0,
                         FnName,
                         MetaNgc,
-                        RtTbls,
+                        Ftbls,
                         CodeLbls,
                         nil,
                         #{},
@@ -5107,7 +5208,7 @@ xav_amir_collect_entries(Fents, M) ->
     end.
 
 %% Verify every lowered x86-64 MIR function in a module dump, accumulating total function and instruction counts.
-% -spec xav_amir_verify_fns_loop(list(), xai_str_set(), list(), xai_str_set(), integer(), integer()) -> any().
+% -spec xav_amir_verify_fns_loop(list(), xai_str_set(), any(), xai_str_set(), integer(), integer()) -> any().
 xav_amir_verify_fns_loop(Fents, FnEntries, RtTbls, CodeLbls, Nf, Ni) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> {values, true, "OK", Nf, Ni};
@@ -5150,8 +5251,8 @@ xav_amir_pre_insts(Insts, Idx, Fname, CodeLbls, Owners, DupErr, Ll) ->
             case (not ((Alen > 0) andalso
                 is_number(al_car(Ins)) andalso
                 (al_car(Ins) >= 0) andalso
-                (al_car(Ins) =< 244))) of
-                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..244): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
+                (al_car(Ins) =< 248))) of
+                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..248): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
                 false -> case ((not (al_car(Ins) =:= 0)) orelse (Alen < 2)) of
                     true -> xav_amir_pre_insts(al_cdr(Insts), al_wrap((Idx + 1)), Fname, CodeLbls, Owners, DupErr, Ll);
                     false -> L = xav_i1(Ins),
@@ -5293,7 +5394,7 @@ end, CodeLbls, DupErr, Llmaps}
     end.
 
 %% Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
-% -spec xav_verify_air_form_rt(any(), list()) -> any().
+% -spec xav_verify_air_form_rt(any(), any()) -> any().
 xav_verify_air_form_rt(Form, RtTbls) ->
     case (not (is_list(Form) andalso Form =/= [])) of
         true -> {values, nil, "AIR dump root must be a list", 0, 0, 0};
@@ -5350,7 +5451,7 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                                     MirNhr = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
                                                         (DupErr =:= nil orelse DupErr =:= []) andalso
                                                         (BErr =:= nil orelse BErr =:= [])) of
-                                                        true -> xav_amir_compute_nhr_set(MirFns, al_nth(0, RtTbls), Icache);
+                                                        true -> xav_amir_compute_nhr_set(MirFns, xav_rt_tbl(RtTbls, 0, #{}), Icache);
                                                         false -> #{}
                                                     end,
                                                     MirIpra = case ((not (MirFns =:= nil orelse MirFns =:= [])) andalso
@@ -5365,12 +5466,12 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                                         true -> xav_amir_dump_no_tc_p(MirFns);
                                                         false -> nil
                                                     end,
-                                                    Tbls = [
-                                                        al_nth(0, RtTbls),
-                                                        al_nth(1, RtTbls),
-                                                        al_nth(2, RtTbls),
-                                                        al_nth(3, RtTbls),
-                                                        al_nth(4, RtTbls),
+                                                    Tbls = al_vec([
+                                                        xav_rt_tbl(RtTbls, 0, #{}),
+                                                        xav_rt_tbl(RtTbls, 1, #{}),
+                                                        xav_rt_tbl(RtTbls, 2, #{}),
+                                                        xav_rt_tbl(RtTbls, 3, #{}),
+                                                        xav_rt_tbl(RtTbls, 4, #{}),
                                                         MirNhr,
                                                         StrictP,
                                                         FnAmasks,
@@ -5382,8 +5483,13 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                                                         MirIpra,
                                                         DumpNoTc,
                                                         xav_t2_in_bytes_map(al_nth(4, Form), Lmod, #{}),
-                                                        xav_t2_raw_mv_set(al_nth(4, Form), Lmod)
-                                                    ],
+                                                        xav_t2_raw_mv_set(al_nth(4, Form), Lmod),
+                                                        nil,
+                                                        nil,
+                                                        nil,
+                                                        0,
+                                                        nil
+                                                    ]),
                                                     {values, OkM, MsgM, MFns, MInsts} = case (MirFns =:= nil orelse MirFns =:= []) of
                                                         true -> {values, true, "OK", 0, 0};
                                                         false -> case (not (DupErr =:= nil orelse DupErr =:= [])) of
@@ -5424,9 +5530,19 @@ end, al_wrap((NfH + NfL)), MFns, MInsts};
 %% stack read guard off (rt-tbls slot 17) and that evidence fails, as the guard only rejects what every other rule
 %% accepts and so must not hide a Tier-2 diagnostic; else `msg` itself as an MIR error.
 % local
-% -spec xav_amir_mir_fail_msg(any(), any(), list(), any(), any(), any(), string(), string()) -> string().
+% -spec xav_amir_mir_fail_msg(any(), any(), any(), any(), any(), any(), string(), string()) -> string().
 xav_amir_mir_fail_msg(MirFns, FnEntries, Tbls, CodeLbls, Form, Lmod, Mode, Msg) ->
-    {values, OkG, _Mg, _Gf, _Gi} = xav_amir_verify_fns_loop(MirFns, FnEntries, (Tbls ++ [true]), CodeLbls, 0, 0),
+    {values, OkG, _Mg, _Gf, _Gi} = xav_amir_verify_fns_loop(
+        MirFns,
+        FnEntries,
+        case (is_tuple(Tbls) andalso element(1, Tbls) =:= al_vec) of
+            true -> al_put(Tbls, 17, true);
+            false -> (Tbls ++ [true])
+        end,
+        CodeLbls,
+        0,
+        0
+    ),
     case (not al_truthy(OkG)) of
         true -> ("[" ++ Mode ++ " MIR] " ++ Msg);
         false ->
@@ -5442,7 +5558,7 @@ xav_amir_mir_fail_msg(MirFns, FnEntries, Tbls, CodeLbls, Form, Lmod, Mode, Msg) 
     end.
 
 %% Verify the parsed forms of one dump file: exactly one dump form, since a trailing form would never be verified.
-% -spec xav_verify_air_forms_rt(list(), list(), string()) -> {boolean(), string(), integer(), integer(), integer()}.
+% -spec xav_verify_air_forms_rt(list(), any(), string()) -> {boolean(), string(), integer(), integer(), integer()}.
 xav_verify_air_forms_rt(Forms, RtTbls, What) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> {values, nil, ("empty AIR file: " ++ What), 0, 0, 0};
@@ -5452,10 +5568,9 @@ xav_verify_air_forms_rt(Forms, RtTbls, What) ->
         end
     end.
 
-%% Read, parse (builtin native reader under xa-try), and verify an `.airdump` S-expression file using pre-built
-%% runtime tables (trailing forms are rejected rather than silently left unverified).
+%% Read, parse (pure `try-parse-lisp`), and verify an `.airdump` S-expression file using pre-built runtime tables.
 % !caps: (!fs-ro !try)
-% -spec xav_verify_air_file_rt(string(), list()) -> {boolean(), string(), integer(), integer(), integer()}.
+% -spec xav_verify_air_file_rt(string(), any()) -> {boolean(), string(), integer(), integer(), integer()}.
 xav_verify_air_file_rt(AirPath, RtTbls) ->
     case (not al_truthy(xav_file_exists_p(AirPath))) of
         true -> {values, nil, ("AIR file not found: " ++ AirPath), 0, 0, 0};
@@ -5464,7 +5579,7 @@ xav_verify_air_file_rt(AirPath, RtTbls) ->
             case (not ((is_tuple(Rf) andalso element(1, Rf) =:= al_vec) andalso (al_at(Rf, 0) =:= ok))) of
                 true -> {values, nil, ("AIR parse error in " ++ AirPath ++ ": " ++ al_str(al_at(Rf, 1))), 0, 0, 0};
                 false ->
-                    Pr = al_try(fun() -> parse_lisp(al_at(Rf, 1)) end),
+                    Pr = al_try_parse_lisp(al_at(Rf, 1)),
                     case (not ((is_tuple(Pr) andalso element(1, Pr) =:= al_vec) andalso (al_at(Pr, 0) =:= ok))) of
                         true -> {values, nil, ("AIR parse error in " ++ AirPath ++ ": " ++ al_str(al_at(Pr, 1))), 0, 0, 0};
                         false -> xav_verify_air_forms_rt(al_at(Pr, 1), RtTbls, AirPath)
@@ -5481,7 +5596,7 @@ xav_verify_air_file(AirPath) ->
 %% Dump `-O2` AIR-H/AIR-L/MIR (running GC slot counts, xa-be-x64-gcd) for one source and verify it with pre-built
 %% runtime tables, like xav-verify-lisp-air-rt.
 % !caps: (!fs-ro !exec !try)
-% -spec xav_verify_lisp_air_o2_rt(string(), string(), string(), string(), list()) -> any().
+% -spec xav_verify_lisp_air_o2_rt(string(), string(), string(), string(), any()) -> any().
 xav_verify_lisp_air_o2_rt(Comp, LispPath, Td, Tag, RtTbls) ->
     Ap = xav_path_join(Td, (Tag ++ ".airdump")),
     {values, OkD, MsgD} = xav_run_cmd(
@@ -5495,7 +5610,7 @@ xav_verify_lisp_air_o2_rt(Comp, LispPath, Td, Tag, RtTbls) ->
 
 %% Dump and verify a `.aln` source file under AIR or M4b using pre-built runtime tables.
 % !caps: (!fs-ro !exec !try)
-% -spec xav_verify_lisp_air_rt(string(), string(), string(), string(), boolean(), list()) -> any().
+% -spec xav_verify_lisp_air_rt(string(), string(), string(), string(), boolean(), any()) -> any().
 xav_verify_lisp_air_rt(Comp, LispPath, Td, Tag, M4bP, RtTbls) ->
     Ap = xav_path_join(Td, (Tag ++ ".airdump")),
     FnName = case al_truthy(M4bP) of
@@ -5542,6 +5657,9 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_try_parse_lisp(S) when is_list(S) -> alien_rt:try_parse_lisp(S);
+al_try_parse_lisp(_) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

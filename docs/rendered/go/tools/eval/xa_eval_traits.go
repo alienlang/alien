@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 235 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -124,6 +127,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -490,8 +504,8 @@ func xaeTraitJoinKeys(ps any, args any, tp string, tr string, smap any, acc stri
 // variable, joining their keys with the most-specific join of xae-tcon-bind-loop (fixnum with BigInt selects int,
 // an int or i64 with an f64 under a num impl selects num). When the keys do not join (or the join has no impl) the
 // self argument decides, and the argument checks then report the mismatch. Returns nil when no impl applies.
-func xaeTraitDispKey(tr string, m string, self int64, argVals any, smap any) any {
-	trec := xaeLookupTrait(tr, smap)
+// Fast trait dispatch helper reusing pre-fetched `trec` to avoid duplicate trait registry lookups and symbol interning.
+func xaeTraitDispKeyTrec(trec any, tr string, m string, self int64, argVals any, smap any) any {
 	rec := func() any { if (trec == nil) { return nil }; return xaeTraitMethodRec(alAt(trec, 2), m) }()
 	j := func() any { if (rec == nil) { return "" }; return xaeTraitJoinKeys(alAt(rec, 1), argVals, alAt(trec, 1), tr, smap, "") }()
 	if ((!(alEqual(j, ""))) && (!(xaeLookupImpl(tr, j, smap) == nil))) {
@@ -499,6 +513,11 @@ func xaeTraitDispKey(tr string, m string, self int64, argVals any, smap any) any
 	} else {
 		return xaeTraitResolveVal(tr, nth(self, argVals), smap)
 	}
+}
+
+// Resolves the concrete impl type name for a trait method call via `xae-lookup-trait` and `xae-trait-disp-key-trec`.
+func xaeTraitDispKey(tr string, m string, self int64, argVals any, smap any) any {
+	return xaeTraitDispKeyTrec(xaeLookupTrait(tr, smap), tr, m, self, argVals, smap)
 }
 
 // Registry key of a parameterized impl's element constraints #(kind position-names position-traits).
@@ -740,8 +759,8 @@ func xaeTraitChkArgLoop(ps any, args any, tp string, ty string, tr string, m str
 
 // Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
 // parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
-func xaeTraitChkArgTys(tr string, m string, ty string, argVals any, smap any) bool {
-	trec := xaeLookupTrait(tr, smap)
+// Fast argument-type check reusing pre-fetched `trec` to skip redundant trait table interning.
+func xaeTraitChkArgTysTrec(trec any, tr string, m string, ty string, argVals any, smap any) bool {
 	if (trec == nil) {
 		return true
 	} else {
@@ -754,10 +773,14 @@ func xaeTraitChkArgTys(tr string, m string, ty string, argVals any, smap any) bo
 	}
 }
 
-// Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
-// still honouring lexical shadowing (a let/param binding of the name is found before this global).
+// Checks dispatched trait-method arguments against the trait signature, delegating to `xae-trait-chk-arg-tys-trec`.
+func xaeTraitChkArgTys(tr string, m string, ty string, argVals any, smap any) bool {
+	return xaeTraitChkArgTysTrec(xaeLookupTrait(tr, smap), tr, m, ty, argVals, smap)
+}
+
+// Wraps a trait method in a dispatcher descriptor closure with pre-interned trait registry key and method symbol.
 func xaeMakeTraitDisp(tr string, m string, self int64, ar int64) XaeCallable {
-	desc := []any{alSym("xae-trait-disp"), tr, m, self, ar}
+	desc := []any{alSym("xae-trait-disp"), tr, m, self, ar, xaeTraitKey(tr), alSym(m)}
 	return func() any {
 		return desc
 	}

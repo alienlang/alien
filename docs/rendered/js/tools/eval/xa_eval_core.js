@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 208 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 210 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7,16 +7,14 @@ const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.descriptio
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,7 +36,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -283,9 +282,21 @@ function xaeSingle(v) {
   }
 }
 
-/** Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range. */
+/** Checks whether an integer fits in Alien's signed 61-bit tagged fixnum range (O(1) tag check). */
 function xaeFix61p(n) {
-  return (al_bool((n >= -1152921504606846976n)) && al_bool((n <= 1152921504606846975n)));
+  return fixnump(n);
+}
+
+/** Inline single-value extraction macro avoiding function-call overhead on non-pair values. */
+// macro
+function xaeSingleM(v) {
+  return [sym("let"), [[sym("_v#"), v]], [sym("if"), [sym("and"), [sym("pairp"), sym("_v#")], [sym("eq"), [sym("car"), sym("_v#")], sym("xae-mv-sentinel")]], [sym("list-head-or"), [sym("cdr"), sym("_v#")], null], sym("_v#")]];
+}
+
+/** Inline recursion-depth cap check macro avoiding non-inlined helper calls on every expression. */
+// macro
+function xaeDepthLimitM(d, genv) {
+  return [sym("and"), [sym("fx>="), d, 2500n], [sym("or"), [sym("fx>="), d, 12000n], [sym("at"), genv, 4n]]];
 }
 
 /** Wraps an arbitrary-precision integer modulo 2^61 into signed 61-bit fixnum range. */
@@ -306,7 +317,101 @@ function xaeToFix61(n) {
  * Interpreted closures and builtins are represented as native 0-arg pure closures
  * returning a descriptor vector, so native functionp/vecp/pairp/mapp/pidp/eq/equal
  * all behave with 100% exact parity without tag collisions or escaping effects.
- * Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type, bit4=is-variadic (bit3=typed-lambda, bit5=shadows-hot-bi).
+ * True when tail expression `e` cannot perform a tail call to a user closure (assuming hot builtins are unshadowed).
+ */
+// local
+/** @returns {boolean} */
+function xaeExprNoTcP(e) {
+  if ((!pairp(e))) {
+    return true;
+  } else if ((!symbolp(head(e)))) {
+    return null;
+  } else {
+    switch (head(e)) {
+      case sym("+"):
+      case sym("-"):
+      case sym("*"):
+      case sym("="):
+      case sym("<"):
+      case sym(">"):
+      case sym("<="):
+      case sym(">="):
+      case sym("fx+"):
+      case sym("fx-"):
+      case sym("fx*"):
+      case sym("fx="):
+      case sym("fx<"):
+      case sym("fx>"):
+      case sym("fx<="):
+      case sym("fx>="):
+      case sym("f64+"):
+      case sym("f64-"):
+      case sym("cons"):
+      case sym("car"):
+      case sym("cdr"):
+      case sym("cadr"):
+      case sym("cddr"):
+      case sym("list"):
+      case sym("null"):
+      case sym("not"):
+      case sym("eq"):
+      case sym("equal"):
+      case sym("numberp"):
+      case sym("symbolp"):
+      case sym("pairp"):
+      case sym("stringp"):
+      case sym("quote"):
+      {
+        return true;
+      }
+      case sym("if"):
+      {
+        return (
+          pairp(tail(e))
+            ? (
+              pairp(tail(tail(e)))
+                ? (
+                  al_truthy(xaeExprNoTcP(head(tail(tail(e)))))
+                    ? (
+                      (tail(tail(tail(e))) === null)
+                        ? true
+                        : (
+                          pairp(tail(tail(tail(e))))
+                            ? ((tail(tail(tail(tail(e)))) === null) ? xaeExprNoTcP(head(tail(tail(tail(e))))) : null)
+                            : null
+                        )
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when the last expression of implicit progn `body` cannot tail-call a user closure. */
+// local
+/** @returns {boolean} */
+function xaeBodyNoTcP(body) {
+  if ((!pairp(body))) {
+    return true;
+  } else if ((tail(body) === null)) {
+    return xaeExprNoTcP(head(body));
+  } else {
+    return xaeBodyNoTcP(tail(body));
+  }
+}
+
+/**
+ * Precomputes closure dispatch bitmask: bit0=has-contracts, bit1=has-ptypes, bit2=has-ret-type,
+ * bit4=is-variadic, bit6=has-length-guards, bit7=body-no-tail-call (bit3=typed-lambda, bit5=shadows-hot-bi).
  */
 /** @param {bigint} restIdx @returns {bigint} */
 function xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx) {
@@ -317,10 +422,14 @@ function xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx) {
     (al_equal(rt, "any") || (al_equal(rt, "bool") || al_bool((!al_truthy(xaePtTrivialP(rt))))))
   );
   const f2 = (al_truthy(hasRt) ? (f1 | 4n) : f1);
-  if ((restIdx >= 0n)) {
-    return (f2 | 16n);
+  const f3 = ((restIdx >= 0n) ? (f2 | 16n) : f2);
+  if ((((!(ptypes === null)) || al_truthy(hasRt)) &&
+    (al_truthy(xaeT21SigHasLinP(ptypes, rt)) ||
+      al_truthy(xaeT12AnyLenvarP(ptypes)) ||
+      al_truthy(xaeT12LenvarPtP(rt))))) {
+    return (f3 | 64n);
   } else {
-    return f2;
+    return f3;
   }
 }
 
@@ -373,7 +482,8 @@ function xaeGenvMarkHotIf(sym_2, genv) {
 function xaeMakeCloTrc(params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, restIdx, caps) {
   const f0 = xaeCloFlags(reqs, ens, decs, ptypes, rt, restIdx);
   const f1 = ((al_truthy(xaeAnyHotBiP(params)) || al_truthy(xaeLenvHasHotBiP(lenv, null))) ? (f0 | 32n) : f0);
-  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f1, restIdx, caps];
+  const f2 = (((!((f1 & 4n) === 0n)) && al_truthy(xaeBodyNoTcP(body))) ? (f1 | 128n) : f1);
+  const desc = [sym("xae-clo"), params, body, lenv, genv, name, reqs, ens, decs, ptypes, rt, f2, restIdx, caps];
   return (() => {
     return desc;
   });
@@ -696,14 +806,14 @@ function xaeGenvWithArenaDepth(genv, nad) {
   return mapPut(genv, 15n, nad);
 }
 
-/**
- * Reads the running function's capability context (slot 18): the compiler's capability bitmask (`xa-cap-one-mask`)
- * of the effects the running user function may perform, with bit 256 marking a `!dyn` trust region (see
- * `xae-caps-narrow` in tools/eval/xa_eval_caps.aln). A fresh environment allows every capability.
- */
+/** Reads the running function's capability context (slot 18) without `vec-get-or` overhead. */
 /** @param {readonly unknown[]} genv @returns {bigint} */
 function xaeGenvCaps(genv) {
-  return al_vec_get_or(genv, 18n, xaeCapsAll());
+  if ((al_len(genv) > 18n)) {
+    return al_at(genv, 18n);
+  } else {
+    return 767n;
+  }
 }
 
 /** Returns updated evaluator state with a replaced capability context. */
@@ -712,24 +822,40 @@ function xaeGenvWithCaps(genv, c) {
   return mapPut(genv, 18n, c);
 }
 
-/** Searches lexical bindings by symbol identity. Two entries per turn reduce loop overhead on misses. */
+/** Searches lexical bindings by symbol identity (4x unrolled to minimize loop calls on deeper frames). */
 /** @template K, V @param {K} sym_2 @param {readonly [K, V][]} lenv @returns {unknown} */
 function xaeLenvFind(sym_2, lenv) {
   if ((lenv === null)) {
     return null;
   } else {
-    const ent = head(lenv);
-    const rest = tail(lenv);
-    if (al_eq(head(ent), sym_2)) {
-      return ent;
-    } else if ((rest === null)) {
+    const e0 = head(lenv);
+    const r1 = tail(lenv);
+    if (al_eq(head(e0), sym_2)) {
+      return e0;
+    } else if ((r1 === null)) {
       return null;
     } else {
-      const next = head(rest);
-      if (al_eq(head(next), sym_2)) {
-        return next;
+      const e1 = head(r1);
+      const r2 = tail(r1);
+      if (al_eq(head(e1), sym_2)) {
+        return e1;
+      } else if ((r2 === null)) {
+        return null;
       } else {
-        return xaeLenvFind(sym_2, tail(rest));
+        const e2 = head(r2);
+        const r3 = tail(r2);
+        if (al_eq(head(e2), sym_2)) {
+          return e2;
+        } else if ((r3 === null)) {
+          return null;
+        } else {
+          const e3 = head(r3);
+          if (al_eq(head(e3), sym_2)) {
+            return e3;
+          } else {
+            return xaeLenvFind(sym_2, tail(r3));
+          }
+        }
       }
     }
   }
@@ -2889,15 +3015,15 @@ function xaeRecvMboxUntil(deadline, genv) {
   }
 }
 
-/** Serves (recv) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order. */
+/** Serves (recv) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps since a raw struct may arrive. */
 /** @caps !actors */
 function xaeRecvLoop(genv) {
-  return xaeRecvRawBlocking(genv);
+  return xaeRecvRawBlocking((al_eq(al_at(genv, 17n), sym("plain-maps")) ? mapPut(genv, 17n, null) : genv));
 }
 
-/** Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash so unwinds preserve FIFO order. */
+/** Serves (recv-timeout) directly via the host actor mailbox and TLS[65480] stash, clearing plain-maps for actor messages. */
 /** @caps !actors */
 function xaeRecvTimeoutLoop(ms, genv) {
-  return xaeRecvRawTimeout(ms, genv);
+  return xaeRecvRawTimeout(ms, (al_eq(al_at(genv, 17n), sym("plain-maps")) ? mapPut(genv, 17n, null) : genv));
 }
 

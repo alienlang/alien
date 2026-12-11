@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 252 fns, 0 structs | 41 effectful]
+// [Alien pure view (rust) | 255 fns, 0 structs | 41 effectful]
 // effects: sys-exec=9, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -2095,6 +2095,60 @@ fn xal_xao7_slices(raw: String, pv: Vec<Val>, i: i64, end: i64, tail_2: Val) -> 
     }
 }
 
+/// Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips).
+// local
+fn xal_validate_defs_bin(bin: String, pos: i64, end: i64, max_off: i64) -> bool {
+    if (pos >= end) {
+        (pos == end)
+    } else if (al_wrap((pos + 8)) > end) {
+        None
+    } else {
+        let off = bytes_u32_at(bin, pos);
+        let slen = bytes_u32_at(bin, al_wrap((pos + 4)));
+        if (((max_off >= 0) && (off > max_off)) ||
+            (slen > 268435456) ||
+            (slen > al_wrap((end - al_wrap((pos + 8)))))) {
+            None
+        } else {
+            xal_validate_defs_bin(bin, al_wrap((al_wrap((pos + 8)) + slen)), end, max_off)
+        }
+    }
+}
+
+/// Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+// local
+fn xal_validate_syms_bin(bin: String, pos: i64, end: i64) -> bool {
+    if (pos >= end) {
+        (pos == end)
+    } else if (al_wrap((pos + 4)) > end) {
+        None
+    } else {
+        let slen = bytes_u32_at(bin, pos);
+        if ((slen > 268435456) || (slen > al_wrap((end - al_wrap((pos + 4)))))) {
+            None
+        } else {
+            xal_validate_syms_bin(bin, al_wrap((al_wrap((pos + 4)) + slen)), end)
+        }
+    }
+}
+
+/// Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
+// local
+fn xal_validate_u64_tbl_bin(bin: String, pos: i64, end: i64) -> bool {
+    if (pos >= end) {
+        (pos == end)
+    } else if (al_wrap((pos + 4)) > end) {
+        None
+    } else {
+        let slen = bytes_u32_at(bin, pos);
+        if ((slen > 268435456) || (al_wrap((slen + 8)) > al_wrap((end - al_wrap((pos + 4)))))) {
+            None
+        } else {
+            xal_validate_u64_tbl_bin(bin, al_wrap((al_wrap((pos + 12)) + slen)), end)
+        }
+    }
+}
+
 /// Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
 /// XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
 /// 26); an `XAO7` object decodes with both empty.
@@ -2111,6 +2165,8 @@ pub fn xal_decode_xao2(raw: String) -> Val {
         let pv = xal_xao7_bounds(raw, (if al_truthy(&(is8)) { xal_t18c_xao8_sec_names() } else { xal_xao7_sec_names() }), 8, hdr, None);
         let l_id = al_wrap((al_at(pv, 1) - al_at(pv, 0)));
         let l_tb = al_wrap((al_at(pv, 3) - al_at(pv, 2)));
+        let l_gb = al_wrap((al_at(pv, 4) - al_at(pv, 3)));
+        let l_mb = al_wrap((al_at(pv, 5) - al_at(pv, 4)));
         let l_cb = al_wrap((al_at(pv, 6) - al_at(pv, 5)));
         let l_tr = al_wrap((al_at(pv, 11) - al_at(pv, 10)));
         let l_cr = al_wrap((al_at(pv, 12) - al_at(pv, 11)));
@@ -2129,6 +2185,16 @@ pub fn xal_decode_xao2(raw: String) -> Val {
         } else if ((!ute.is_none()) &&
             ((ute < 0) || (ute > l_tb) || (al_truthy(&(is_a64)) && (!((ute & 3) == 0))))) {
             panic!("{}", "Malformed XAO7 user_text_end");
+        } else if (!(al_truthy(&(xal_validate_defs_bin(raw, al_at(pv, 6), al_at(pv, 7), l_tb))) &&
+            al_truthy(&(xal_validate_defs_bin(raw, al_at(pv, 7), al_at(pv, 8), l_gb))) &&
+            al_truthy(&(xal_validate_defs_bin(raw, al_at(pv, 8), al_at(pv, 9), l_mb))) &&
+            al_truthy(&(xal_validate_defs_bin(raw, al_at(pv, 9), al_at(pv, 10), l_cb))) &&
+            al_truthy(&(xal_validate_syms_bin(raw, al_at(pv, 12), al_at(pv, 13)))) &&
+            al_truthy(&(xal_validate_defs_bin(raw, al_at(pv, 14), al_at(pv, 15), -1))) &&
+            al_truthy(&(xal_validate_u64_tbl_bin(raw, al_at(pv, 15), al_at(pv, 16)))) &&
+            al_truthy(&(xal_validate_u64_tbl_bin(raw, al_at(pv, 16), al_at(pv, 17)))) &&
+            al_truthy(&(xal_validate_u64_tbl_bin(raw, al_at(pv, 17), al_at(pv, 18)))))) {
+            panic!("{}", "Malformed XAO7 packed symbol or metadata table");
         } else if (!(al_truthy(&(xal_validate_cchk_bin(raw, al_at(pv, 18), al_at(pv, 19)))))) {
             panic!("{}", "Malformed XAO7 cchk section");
         } else if (!(al_truthy(&(xal_validate_btbl_bin(raw, al_at(pv, 19), al_at(pv, 20), l_cb))))) {

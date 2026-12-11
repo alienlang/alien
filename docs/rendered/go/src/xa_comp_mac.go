@@ -1933,6 +1933,10 @@ func xaBuiltinInfoI32(name any) any {
 		return []any{5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"}
 	} else if alEqual(name, "i32-vec-argon2-fill-block") {
 		return []any{7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"}
+	} else if alEqual(name, "i32-vec-vp8l-xform") {
+		return []any{6, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform"}
+	} else if alEqual(name, "i32-vec-jpeg-idct8x8") {
+		return []any{5, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8"}
 	} else {
 		return nil
 	}
@@ -1970,6 +1974,8 @@ func xaBuiltinInfoI(name any) any {
 		return []any{4, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"}
 	} else if alEqual(name, "i64-vec-ecc") {
 		return []any{4, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"}
+	} else if alEqual(name, "i64-vec-jpeg-fdct8x8") {
+		return []any{7, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8"}
 	} else if alEqual(name, "i64-popcnt") {
 		return []any{1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"}
 	} else if alEqual(name, "i64-ctz") {
@@ -2036,6 +2042,10 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"}
 	} else if alEqual(name, "u8-vec-resample-v16") {
 		return []any{8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"}
+	} else if alEqual(name, "u8-vec-png-unfilter-row") {
+		return []any{9, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row"}
+	} else if alEqual(name, "u8-vec-vp8-lpf") {
+		return []any{6, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -4635,14 +4645,17 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 3) &&
 					alTruthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
 				(alEqual(argc, 4) &&
-					alTruthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc")))) {
+					alTruthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) ||
+				(alEqual(argc, 7) && alEqual(hname, "i64-vec-jpeg-fdct8x8"))) {
 				return "i64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "i32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||
 				(alEqual(argc, 3) &&
 					alTruthy(xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
 				(alEqual(argc, 4) && alEqual(hname, "i32-vec-filter-sel")) ||
-				(alEqual(argc, 5) && alTruthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
+				(alEqual(argc, 5) &&
+					alTruthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8"))) ||
+				(alEqual(argc, 6) && alEqual(hname, "i32-vec-vp8l-xform")) ||
 				(alEqual(argc, 7) && alTruthy(xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block"))) ||
 				(alEqual(argc, 8) && alEqual(hname, "u8-vec-resample-h")) ||
 				(alEqual(argc, 10) && alEqual(hname, "f32-vec-rng-select"))) {
@@ -4663,10 +4676,11 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 5) &&
 					alTruthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
 				(alEqual(argc, 6) &&
-					alTruthy(xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+					alTruthy(xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf"))) ||
 				(alEqual(argc, 7) && alTruthy(xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave"))) ||
 				(alEqual(argc, 8) &&
-					alTruthy(xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")))) {
+					alTruthy(xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"))) ||
+				(alEqual(argc, 9) && alEqual(hname, "u8-vec-png-unfilter-row"))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {
 				return "opt:str"

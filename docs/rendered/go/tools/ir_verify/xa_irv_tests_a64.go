@@ -48,6 +48,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -330,6 +333,24 @@ func xavA64PosCases() []any {
 					[]any{alSym("stp-pre"), 29, 30, 31, -2},
 					[]any{alSym("mov-rr"), 29, 31},
 					[]any{alSym("bl"), "rt_ffi_read_u8"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-strict-u64-helpers",
+			true,
+			xavA64Dump(
+				"xfn_a64p9",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64p9"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("bl"), "rt_w1d_val_to_low_u64"},
+					[]any{alSym("bl"), "rt_w1d_u64_to_val"},
+					[]any{alSym("adr-lbl-add"), 0, "rt_clo_u64_add", 4},
 					[]any{alSym("mov-rr"), 31, 29},
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
 					[]any{alSym("ret")},

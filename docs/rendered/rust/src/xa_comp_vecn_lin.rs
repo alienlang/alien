@@ -1125,7 +1125,10 @@ pub fn xa_vlin_sv_make_subtag(rtn: Val) -> Val {
 pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
     if ((rtn == "rt_b_f64_vec_set") || (rtn == "rt_fbip_f64_vec_set")) {
         56
-    } else if ((rtn == "rt_b_i64_vec_set") || (rtn == "rt_fbip_i64_vec_set")) {
+    } else if ((rtn == "rt_b_i64_vec_set") ||
+        (rtn == "rt_fbip_i64_vec_set") ||
+        (rtn == "rt_b_i64_vec_jpeg_fdct8x8") ||
+        (rtn == "rt_fbip_i64_vec_jpeg_fdct8x8")) {
         136
     } else if ((rtn == "rt_b_f32_vec_set") || (rtn == "rt_fbip_f32_vec_set")) {
         88
@@ -1134,7 +1137,11 @@ pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
         (rtn == "rt_b_u8_vec_resample_h") ||
         (rtn == "rt_fbip_u8_vec_resample_h") ||
         (rtn == "rt_b_i32_vec_argon2_fill_block") ||
-        (rtn == "rt_fbip_i32_vec_argon2_fill_block")) {
+        (rtn == "rt_fbip_i32_vec_argon2_fill_block") ||
+        (rtn == "rt_b_i32_vec_vp8l_xform") ||
+        (rtn == "rt_fbip_i32_vec_vp8l_xform") ||
+        (rtn == "rt_b_i32_vec_jpeg_idct8x8") ||
+        (rtn == "rt_fbip_i32_vec_jpeg_idct8x8")) {
         184
     } else if ((rtn == "rt_b_u8_vec_set") ||
         (rtn == "rt_fbip_u8_vec_set") ||
@@ -1161,7 +1168,11 @@ pub fn xa_vlin_sv_set_subtag(rtn: Val) -> Val {
         (rtn == "rt_b_u8_vec_macc_u8") ||
         (rtn == "rt_fbip_u8_vec_macc_u8") ||
         (rtn == "rt_b_u8_vec_resample_v16") ||
-        (rtn == "rt_fbip_u8_vec_resample_v16")) {
+        (rtn == "rt_fbip_u8_vec_resample_v16") ||
+        (rtn == "rt_b_u8_vec_png_unfilter_row") ||
+        (rtn == "rt_fbip_u8_vec_png_unfilter_row") ||
+        (rtn == "rt_b_u8_vec_vp8_lpf") ||
+        (rtn == "rt_fbip_u8_vec_vp8_lpf")) {
         248
     } else if ((rtn == "rt_b_vec_set") || (rtn == "rt_fbip_vec_set")) {
         104
