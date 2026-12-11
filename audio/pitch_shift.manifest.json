@@ -5,11 +5,11 @@
   "fp_profile": "unfused",
   "target": "wasm32",
   "abi_version": 1,
-  "layout_hash": "859616998850297765",
-  "layout_hash_hex": "0bedf91b235bffa5",
+  "layout_hash": "768143495377290542",
+  "layout_hash_hex": "0aa8fe70727d852e",
   "wasm_pages": 3,
-  "slab_offset": 16512,
-  "slab_bytes": 128384,
+  "slab_offset": 5248,
+  "slab_bytes": 140672,
   "slab_align": 128,
   "channels_in": 2,
   "channels_out": 2,
@@ -23,14 +23,14 @@
   "param_count": 1,
   "table_count": 0,
   "bank_count": 0,
-  "work_budget": 1035964,
+  "work_budget": 1322960,
   "work_ceiling": 134217728,
   "header_offsets": { "magic": 0, "init": 4, "hash": 8, "size": 16, "prod": 128, "cons": 256, "pos": 260 },
   "wasm_offsets": {
-    "mailbox": 144896,
-    "ring": 140464,
-    "io_in": [136368, 137392],
-    "io_out": [138416, 139440],
+    "mailbox": 145920,
+    "ring": 141456,
+    "io_in": [137360, 138384],
+    "io_out": [139408, 140432],
     "table_stage": [],
     "bank_stage": []
   },
@@ -38,8 +38,8 @@
   "banks": [],
   "event_kinds": { "param": 1, "param_group": 2, "bank": 3, "bank_coef": 4 },
   "artifacts": {
-    "wasm_unshared": { "file": "adsp_pitch_shift_s_48k_unfused.unshared.wasm", "sha256": "430eac82db98d19ed37a0164e2539c93698994013bef368d8e78c23a8f617517" },
-    "wasm_shared": { "file": "adsp_pitch_shift_s_48k_unfused.shared.wasm", "sha256": "b41f1b1c83d38340fde0d5f7e368a9c48cf32f83459b6411a32bb60dc6132af8" },
-    "certificate": { "file": "adsp_pitch_shift_s_48k_unfused.cert.lean", "sha256": "798b14ec6e025e12b3c0c7b9fb3800346adc206e79f93d0b6a88712e36faa73f" }
+    "wasm_unshared": { "file": "adsp_pitch_shift_s_48k_unfused.unshared.wasm", "sha256": "9628487fab563db0b2e54440aa4efa014c0bba91f8730b93530476d93ca0ce80" },
+    "wasm_shared": { "file": "adsp_pitch_shift_s_48k_unfused.shared.wasm", "sha256": "455922f1aaba7c62f381f640fa813b27243fddfe6b6720804106b40c71102c96" },
+    "certificate": { "file": "adsp_pitch_shift_s_48k_unfused.cert.lean", "sha256": "2f50a2457ebd576b89a68b54619178b1a456cf036094b3303ff93cc2a92f212f" }
   }
 }

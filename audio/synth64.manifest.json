@@ -38,8 +38,8 @@
   "banks": [],
   "event_kinds": { "param": 1, "param_group": 2, "bank": 3, "bank_coef": 4 },
   "artifacts": {
-    "wasm_unshared": { "file": "adsp_w3_synth64_unfused.unshared.wasm", "sha256": "52373d4fadbdb257a07eb89e7f45dbc2130c34307a57c2dbb20d491734bfdb56" },
-    "wasm_shared": { "file": "adsp_w3_synth64_unfused.shared.wasm", "sha256": "459dca8cbc756e0b348085b4ae2da20ee9cdca4d65d7ef81989c7f18094d9428" },
+    "wasm_unshared": { "file": "adsp_w3_synth64_unfused.unshared.wasm", "sha256": "3b9246959df3447a8299e3706a9e8b46cad724e6086d55bba68975a013758466" },
+    "wasm_shared": { "file": "adsp_w3_synth64_unfused.shared.wasm", "sha256": "24d6d602ded13f492e81c2869b81fa2e481a1091571c98e341a67190a359b0b1" },
     "certificate": { "file": "adsp_w3_synth64_unfused.cert.lean", "sha256": "96dbf82dff1082f5777d6fd9627a501bd3ed31b887392f228e7661b2df797a88" }
   }
 }

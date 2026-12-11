@@ -38,8 +38,8 @@
   "banks": [{ "id": 0, "name": "eq8", "size": 40, "unit_size": 5, "partial": true, "log_to_phys": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39] }],
   "event_kinds": { "param": 1, "param_group": 2, "bank": 3, "bank_coef": 4 },
   "artifacts": {
-    "wasm_unshared": { "file": "adsp_w1_biquad8_unfused.unshared.wasm", "sha256": "1a2cfae7a201b42470efa89f9d299cf0399870ca5be8a6633bc49fed42020cfe" },
-    "wasm_shared": { "file": "adsp_w1_biquad8_unfused.shared.wasm", "sha256": "383bdcff4ca5466df19eae12ca3219f653f0835c7fd981f83c7c2535a1f5b2e9" },
+    "wasm_unshared": { "file": "adsp_w1_biquad8_unfused.unshared.wasm", "sha256": "b4c8eac0c01ac95eb7cb2320941c6edd488020f929dee4baaee9ea3787523f0f" },
+    "wasm_shared": { "file": "adsp_w1_biquad8_unfused.shared.wasm", "sha256": "726939052a9b02e9b40aa9ffd81034ea6a26dbd34750c0cf88b40b8a4cbde96a" },
     "certificate": { "file": "adsp_w1_biquad8_unfused.cert.lean", "sha256": "fd96303a3439589341d3f35e72191632b287843e02a2774c86778697ea4fec92" }
   }
 }

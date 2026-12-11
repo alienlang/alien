@@ -28,7 +28,32 @@ export const STUDIO_MODULE_KEYS = Object.freeze([
   "pitch_shift",
   "multiband_comp3",
   "chorus",
+  "w8b_neural_ns",
+  "fm4_synth",
+  "wt_synth",
+  "granular",
+  "zdf_ladder",
+  "tape_sat",
+  "shimmer_delay",
 ]);
+
+/** Build an 8-frame x 256-sample band-limited morphing wavetable atlas for `wt_synth` KTable 0. */
+export function buildWavetableAtlas() {
+  const out = new Float32Array(8 * 256);
+  for (let f = 0; f < 8; f++) {
+    const maxHarm = 1 + f * 3;
+    for (let i = 0; i < 256; i++) {
+      const ph = (2 * Math.PI * i) / 256;
+      let v = 0;
+      for (let h = 1; h <= maxHarm; h++) {
+        const w = (f % 2 === 0) ? (1 / h) : ((h % 2 === 1) ? (1 / (h * h)) : 0);
+        v += w * Math.sin(h * ph);
+      }
+      out[f * 256 + i] = Math.fround(v * 0.55);
+    }
+  }
+  return [{ id: 0, values: out }];
+}
 
 const NOTES = [
   { midi: 60, name: "C4", sharp: false }, { midi: 61, name: "C#4", sharp: true },
@@ -47,19 +72,25 @@ const PROCESSOR_NAME = "adsp-audio-worklet";
 
 /**
  * Compute 5-coeff Jury-stable EQ biquad (b0, b1, b2, a1, a2) for W1 biquad8 bank updates.
- * Guarantees margin >= 0.002 (> biquad8's 0.001 Jury limit) across all 8 bands and -12..+12 dB.
+ * Guarantees margin >= 0.002 (> biquad8's 0.001 Jury limit) across all 8 bands and -12..+12 dB,
+ * sanitizing non-finite or out-of-range inputs to unity [1, 0, 0, 0, 0].
  */
 export function peakingCoeffs(freq, sr, gainDb, q = 1.2) {
-  if (Math.abs(gainDb) < 1e-6) return [1, 0, 0, 0, 0];
+  if (!Number.isFinite(freq) || !Number.isFinite(sr) || !Number.isFinite(gainDb) || !Number.isFinite(q)) {
+    return [1, 0, 0, 0, 0];
+  }
+  if (freq <= 0 || sr <= 0 || q <= 0 || Math.abs(gainDb) < 1e-6) return [1, 0, 0, 0, 0];
+  const clampedGain = Math.max(-24, Math.min(24, gainDb));
   // Sub-500 Hz bands use a 1st-order shelf (a2=0, 1+a1 >= 0.015) so poles never approach z=+1 too closely.
   if (freq < 500) {
-    const g = Math.pow(10, gainDb / 20);
+    const g = Math.pow(10, clampedGain / 20);
     const p = Math.min(0.985, Math.max(0.5, Math.exp((-2 * Math.PI * freq) / Math.max(8000, sr))));
     const b0 = 1 + (g - 1) * (1 - p);
     const b1 = -p;
-    return [b0, b1, 0, -p, 0];
+    const out = [b0, b1, 0, -p, 0];
+    return biquadSectionAdmissible(out) ? out : [1, 0, 0, 0, 0];
   }
-  const A = Math.pow(10, gainDb / 40);
+  const A = Math.pow(10, clampedGain / 40);
   const w0 = (2 * Math.PI * Math.min(freq, sr * 0.45)) / sr;
   const cw = Math.cos(w0);
   const alpha = Math.sin(w0) / (2 * q);
@@ -74,7 +105,8 @@ export function peakingCoeffs(freq, sr, gainDb, q = 1.2) {
     a1 *= r;
     a2 *= r * r;
   }
-  return [b0, b1, b2, a1, a2];
+  const out = [b0, b1, b2, a1, a2];
+  return biquadSectionAdmissible(out) ? out : [1, 0, 0, 0, 0];
 }
 
 /** Check Schur-Cohn stability margin (> 0.001) and magnitude bound (<= 100) for a 5-coeff biquad section. */
@@ -105,12 +137,13 @@ export function buildParamEvents(paramPairs, mode = "unshared", whenFrame = 0) {
   const isShared = mode === "shared";
   const stamp = isShared ? (whenFrame >>> 0) : 0;
   return paramPairs.map(({ id, value }) => {
+    const num = Number(value);
     const rec = {
       kind: EV_PARAM,
       flags: EV_FLAG_SINGLE,
       target: id >>> 0,
       group: 0,
-      value: Number(value),
+      value: Number.isFinite(num) ? num : 0.0,
     };
     if (isShared) rec.when = stamp;
     else rec.offset = stamp;
@@ -122,6 +155,7 @@ export function buildParamEvents(paramPairs, mode = "unshared", whenFrame = 0) {
 export function buildBankBandEvents(bankId, bandIdx, coeffs5, mode = "unshared", whenFrame = 0) {
   const isShared = mode === "shared";
   const stamp = isShared ? (whenFrame >>> 0) : 0;
+  const safeCoeffs = biquadSectionAdmissible(coeffs5) ? coeffs5 : [1, 0, 0, 0, 0];
   const base = (bandIdx | 0) * 5;
   const head = {
     kind: EV_BANK,
@@ -139,7 +173,7 @@ export function buildBankBandEvents(bankId, bandIdx, coeffs5, mode = "unshared",
       flags: EV_FLAG_MEMBER,
       target: (base + k) >>> 0,
       group: 0,
-      value: Number(coeffs5[k]),
+      value: Number(safeCoeffs[k]),
     };
     if (isShared) m.when = stamp;
     else m.offset = stamp;
@@ -394,6 +428,8 @@ export function buildModuleSetupOptions(key, manifest, sr = 48000, opts = {}) {
     const tlen = manifest.tables[0].length;
     const nDirs = Math.max(1, Math.floor(tlen / 528));
     setup.setupTables = buildHrtfAtlasTable(nDirs, 1, sr, opts.elevDeg || 0);
+  } else if (key === "wt_synth" && Array.isArray(manifest.tables) && manifest.tables.length >= 1) {
+    setup.setupTables = buildWavetableAtlas();
   }
   return setup;
 }
@@ -428,20 +464,21 @@ export function sendBankUpdate(handle, bankId, coeffs) {
   return ADSP_OK;
 }
 
-/** Compute RMS amplitude of a Float32Array time-domain buffer. */
+/** Compute RMS amplitude of a Float32Array time-domain buffer (ignoring non-finite samples). */
 export function computeRms(buf) {
   let acc = 0;
   for (let i = 0; i < buf.length; i++) {
     const v = buf[i];
-    acc += v * v;
+    if (Number.isFinite(v)) acc += v * v;
   }
   return Math.sqrt(acc / Math.max(1, buf.length));
 }
 
 /** Compute non-negative attenuation / ERLE in dB from pre and post RMS levels. */
 export function computeDbReduction(preRms, postRms) {
-  if (!(preRms > 1e-5)) return 0;
-  const ratio = preRms / Math.max(postRms, 1e-6);
+  if (!Number.isFinite(preRms) || !(preRms > 1e-5)) return 0;
+  const safePost = Number.isFinite(postRms) ? postRms : 0;
+  const ratio = preRms / Math.max(safePost, 1e-6);
   return Math.max(0, Math.min(60, 20 * Math.log10(ratio)));
 }
 
@@ -459,7 +496,20 @@ const state = {
     hrtf: true,
     mbcomp: false,
     fx: false,
+    ladder: true,
+    tape: true,
+    gran: true,
+    shimmer: true,
   },
+  activeSource: "synth64",
+  neuralNsOn: true,
+  seqSteps: [1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1],
+  seqNotes: [60, 64, 67, 71, 72, 67, 64, 60, 62, 65, 69, 72, 74, 71, 67, 64],
+  seqTimer: null,
+  seqPos: 0,
+  worker: null,
+  workerReqId: 0,
+  workerPending: new Map(),
   arpTimer: null,
   arpStep: 0,
   probeTimer: null,
@@ -472,7 +522,9 @@ const state = {
   activeIr: "hall",
   elevDeg: 0,
   swappingIr: false,
+  pendingIr: null,
   swappingHrtf: false,
+  pendingElev: null,
   voiceOscs: null,
 };
 
@@ -637,14 +689,15 @@ function pushAllEqBands() {
 }
 
 function pushChorusParams() {
-  const h = state.handles.chorus;
-  if (!h) return;
   const rate = Number($("p-chorus-rate").value);
   const depth = Number($("p-chorus-depth").value);
-  const mix = state.bypass.chorus ? 0.0 : Number($("p-chorus-mix").value);
+  const rawMix = Number($("p-chorus-mix").value);
   $("val-chorus-rate").textContent = rate.toFixed(2);
   $("val-chorus-depth").textContent = depth.toFixed(1);
-  $("val-chorus-mix").textContent = String(Math.round(Number($("p-chorus-mix").value) * 100));
+  $("val-chorus-mix").textContent = String(Math.round(rawMix * 100));
+  const h = state.handles.chorus;
+  if (!h) return;
+  const mix = state.bypass.chorus ? 0.0 : rawMix;
   checkRc("chorus", sendParamUpdates(h, [
     { id: 0, value: rate },
     { id: 1, value: depth },
@@ -731,8 +784,12 @@ function updateMultibandBypassGains() {
 
 async function swapConvolverIr(kind) {
   state.activeIr = kind;
-  if (!state.ctx || !state.nodes.fxSendBus || !state.nodes.convWet || state.swappingIr) {
+  if (!state.ctx || !state.nodes.fxSendBus || !state.nodes.convWet) {
     setStatus(`1s Convolver IR preset selected: ${kind}`);
+    return;
+  }
+  if (state.swappingIr) {
+    state.pendingIr = kind;
     return;
   }
   state.swappingIr = true;
@@ -745,6 +802,7 @@ async function swapConvolverIr(kind) {
     state.handles.convolver_1s = newH;
     if (oldH) {
       try { state.nodes.fxSendBus.disconnect(oldH.inputGains[0]); } catch (_) {}
+      try { oldH.node.disconnect(state.nodes.convWet); } catch (_) {}
       await oldH.retire();
     }
     setStatus(`1s Convolver KTable IR active: ${kind}`);
@@ -752,12 +810,23 @@ async function swapConvolverIr(kind) {
     setStatus(`Convolver IR upload error: ${err.message}`);
   } finally {
     state.swappingIr = false;
+    if (state.pendingIr && state.pendingIr !== kind) {
+      const next = state.pendingIr;
+      state.pendingIr = null;
+      swapConvolverIr(next);
+    } else {
+      state.pendingIr = null;
+    }
   }
 }
 
 async function swapHrtfElevation(elevDeg) {
   state.elevDeg = elevDeg;
-  if (!state.ctx || !state.nodes.hrtfMonoIn || !state.nodes.hrtfWet || state.swappingHrtf) return;
+  if (!state.ctx || !state.nodes.hrtfMonoIn || !state.nodes.hrtfWet) return;
+  if (state.swappingHrtf) {
+    state.pendingElev = elevDeg;
+    return;
+  }
   state.swappingHrtf = true;
   try {
     const oldH = state.handles.binaural_hrtf;
@@ -768,12 +837,20 @@ async function swapHrtfElevation(elevDeg) {
     pushHrtfAzimuth();
     if (oldH) {
       try { state.nodes.hrtfMonoIn.disconnect(oldH.inputGains[0]); } catch (_) {}
+      try { oldH.node.disconnect(state.nodes.hrtfWet); } catch (_) {}
       await oldH.retire();
     }
   } catch (err) {
     setStatus(`HRTF elevation swap error: ${err.message}`);
   } finally {
     state.swappingHrtf = false;
+    if (state.pendingElev !== null && state.pendingElev !== elevDeg) {
+      const next = state.pendingElev;
+      state.pendingElev = null;
+      swapHrtfElevation(next);
+    } else {
+      state.pendingElev = null;
+    }
   }
 }
 
@@ -955,12 +1032,57 @@ async function startEngine() {
     const mbDry = ctx.createGain();
     const mbWet = ctx.createGain();
 
-    h.synth64.node.connect(h.biquad8.inputGains[0]);
+    const srcBus = ctx.createGain();
+    const srcGains = {
+      synth64: ctx.createGain(),
+      fm4_synth: ctx.createGain(),
+      wt_synth: ctx.createGain(),
+    };
+    srcGains.synth64.gain.value = 1.0;
+    srcGains.fm4_synth.gain.value = 0.0;
+    srcGains.wt_synth.gain.value = 0.0;
+    h.synth64.node.connect(srcGains.synth64);
+    h.fm4_synth.node.connect(srcGains.fm4_synth);
+    h.wt_synth.node.connect(srcGains.wt_synth);
+    srcGains.synth64.connect(srcBus);
+    srcGains.fm4_synth.connect(srcBus);
+    srcGains.wt_synth.connect(srcBus);
+
+    // Optional ZDF Ladder + 31-Tap Tape Sat insert
+    const ladderDry = ctx.createGain();
+    const ladderWet = ctx.createGain();
+    const preTapeBus = ctx.createGain();
+    const tapeDry = ctx.createGain();
+    const tapeWet = ctx.createGain();
+    const preEqBus = ctx.createGain();
+    srcBus.connect(ladderDry);
+    srcBus.connect(h.zdf_ladder.inputGains[0]);
+    h.zdf_ladder.node.connect(ladderWet);
+    ladderDry.connect(preTapeBus);
+    ladderWet.connect(preTapeBus);
+    preTapeBus.connect(tapeDry);
+    preTapeBus.connect(h.tape_sat.inputGains[0]);
+    h.tape_sat.node.connect(tapeWet);
+    tapeDry.connect(preEqBus);
+    tapeWet.connect(preEqBus);
+
+    const granDry = ctx.createGain();
+    const granWet = ctx.createGain();
+    const shimWet = ctx.createGain();
+
+    preEqBus.connect(h.biquad8.inputGains[0]);
     h.biquad8.node.connect(h.chorus.inputGains[0]);
     h.chorus.node.connect(h.pitch_shift.inputGains[0]);
 
-    h.pitch_shift.node.connect(hrtfDry);
-    h.pitch_shift.node.connect(hrtfMonoIn);
+    h.pitch_shift.node.connect(granDry);
+    h.pitch_shift.node.connect(h.granular.inputGains[0]);
+    h.granular.node.connect(granWet);
+
+    const preHrtfBus = ctx.createGain();
+    granDry.connect(preHrtfBus);
+    granWet.connect(preHrtfBus);
+    preHrtfBus.connect(hrtfDry);
+    preHrtfBus.connect(hrtfMonoIn);
     hrtfMonoIn.connect(h.binaural_hrtf.inputGains[0]);
     h.binaural_hrtf.node.connect(hrtfWet);
     hrtfDry.connect(fxSendBus);
@@ -969,11 +1091,14 @@ async function startEngine() {
     fxSendBus.connect(dryFx);
     fxSendBus.connect(h.freeverb.inputGains[0]);
     fxSendBus.connect(h.convolver_1s.inputGains[0]);
+    fxSendBus.connect(h.shimmer_delay.inputGains[0]);
     dryFx.connect(postFxBus);
     h.freeverb.node.connect(rvbWet);
     rvbWet.connect(postFxBus);
     h.convolver_1s.node.connect(convWet);
     convWet.connect(postFxBus);
+    h.shimmer_delay.node.connect(shimWet);
+    shimWet.connect(postFxBus);
 
     postFxBus.connect(mbDry);
     postFxBus.connect(h.multiband_comp3.inputGains[0]);
@@ -1022,8 +1147,9 @@ async function startEngine() {
     aecSendAnalyser.fftSize = 512;
     aecSplitter.connect(aecSendAnalyser, 1);
 
-    // Route post-AEC send into W8 NS, W7 VAD, and Neural RNN-VAD
+    // Route post-AEC send into W8 NS, W8b Neural NS (RNNoise), W7 VAD, and Neural RNN-VAD
     aecSplitter.connect(h.ns_48k.inputGains[0], 1);
+    aecSplitter.connect(h.w8b_neural_ns.inputGains[0], 1);
     const nsOutAnalyser = ctx.createAnalyser();
     nsOutAnalyser.fftSize = 512;
     h.ns_48k.node.connect(nsOutAnalyser);
@@ -1043,9 +1169,14 @@ async function startEngine() {
     voiceSink.gain.value = 0.0;
     const voiceMonGain = ctx.createGain();
     voiceMonGain.gain.value = 0.0;
+    const neuralNsMon = ctx.createGain();
+    neuralNsMon.gain.value = 0.0;
     h.ns_48k.node.connect(voiceMonGain);
+    h.w8b_neural_ns.node.connect(neuralNsMon);
     voiceMonGain.connect(ctx.destination);
+    neuralNsMon.connect(ctx.destination);
     aecSplitter.connect(voiceSink, 0);
+    h.w8b_neural_ns.node.connect(voiceSink);
     w7VadAnalyser.connect(voiceSink);
     rnnVadAnalyser.connect(voiceSink);
     voiceSink.connect(ctx.destination);
@@ -1053,6 +1184,14 @@ async function startEngine() {
     state.nodes = {
       analyser,
       master,
+      srcGains,
+      ladderDry,
+      ladderWet,
+      tapeDry,
+      tapeWet,
+      granDry,
+      granWet,
+      shimWet,
       hrtfMonoIn,
       hrtfDry,
       hrtfWet,
@@ -1065,6 +1204,7 @@ async function startEngine() {
       mbWet,
       voiceMicBus,
       voiceMonGain,
+      neuralNsMon,
       aecMicAnalyser,
       aecSendAnalyser,
       nsOutAnalyser,
@@ -1079,6 +1219,7 @@ async function startEngine() {
     pushMultibandParams();
     pushFreeverbParams();
     pushNsParams();
+    pushP3FxParams();
     updateSpatialMixGains();
     updateMultibandBypassGains();
     updateVoiceLabGains();
@@ -1090,9 +1231,10 @@ async function startEngine() {
     $("btn-mic").disabled = false;
     $("btn-voice-run").disabled = false;
     $("btn-voice-mon").disabled = false;
+    if ($("btn-seq")) $("btn-seq").disabled = false;
     btn.textContent = "Engine Live";
     btn.classList.add("active");
-    setStatus(`Live: 12/12 wasm32 SIMD128 (${state.variant === "shared" ? "SAB" : "MessagePort"})`);
+    setStatus(`Live: 19/19 wasm32 SIMD128 + 2 Worker Wasm (${state.variant === "shared" ? "SAB" : "MessagePort"})`);
 
     // Play a short welcoming chord
     [60, 64, 67, 71].forEach((m, i) => {
@@ -1103,6 +1245,18 @@ async function startEngine() {
     startWorkletProbeLoop();
   } catch (err) {
     console.error(err);
+    for (const k of Object.keys(state.handles)) {
+      const hd = state.handles[k];
+      if (hd && typeof hd.retire === "function") {
+        try { await hd.retire(); } catch (_) {}
+      }
+      delete state.handles[k];
+    }
+    if (state.ctx && typeof state.ctx.close === "function") {
+      try { await state.ctx.close(); } catch (_) {}
+    }
+    state.ctx = null;
+    updateModuleChips();
     setStatus(`Error: ${err.message}`);
     btn.disabled = false;
   }
@@ -1202,8 +1356,10 @@ function startVisualizerLoop() {
       const vadOn = $("t-vad").checked;
       const aecOn = $("t-aec").checked;
       const nsOn = $("t-ns").checked;
-      const rnnProb = vadOn ? Math.max(0, Math.min(1, rnnBuf[rnnBuf.length - 1])) : 0;
-      const w7Gate = vadOn ? Math.max(0, Math.min(1, w7Buf[w7Buf.length - 1])) : 0;
+      const rawRnn = rnnBuf[rnnBuf.length - 1];
+      const rawW7 = w7Buf[w7Buf.length - 1];
+      const rnnProb = vadOn && Number.isFinite(rawRnn) ? Math.max(0, Math.min(1, rawRnn)) : 0;
+      const w7Gate = vadOn && Number.isFinite(rawW7) ? Math.max(0, Math.min(1, rawW7)) : 0;
       const preAec = computeRms(micBuf);
       const postAec = computeRms(sendBuf);
       const postNs = computeRms(nsBuf);
@@ -1356,6 +1512,7 @@ async function init() {
   });
   $("t-ns").addEventListener("change", pushNsParams);
   $("p-ns-level").addEventListener("input", pushNsParams);
+  initV3ModularAndWorkerUi();
 
   // Desktop keyboard shortcuts (A W S E D F T G Y H U J K)
   const keyMap = { a: 60, w: 61, s: 62, e: 63, d: 64, f: 65, t: 66, g: 67, y: 68, h: 69, u: 70, j: 71, k: 72 };
@@ -1372,4 +1529,239 @@ async function init() {
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {
   init();
+}
+
+function pushP3FxParams() {
+  if (!state.ctx) return;
+  const t = state.ctx.currentTime;
+  const n = state.nodes;
+  if (n.ladderDry && n.ladderWet) {
+    n.ladderDry.gain.setTargetAtTime(state.bypass.ladder ? 1.0 : 0.0, t, 0.015);
+    n.ladderWet.gain.setTargetAtTime(state.bypass.ladder ? 0.0 : 1.0, t, 0.015);
+  }
+  if (n.tapeDry && n.tapeWet) {
+    n.tapeDry.gain.setTargetAtTime(state.bypass.tape ? 1.0 : 0.0, t, 0.015);
+    n.tapeWet.gain.setTargetAtTime(state.bypass.tape ? 0.0 : 1.0, t, 0.015);
+  }
+  if (n.granDry && n.granWet) {
+    const gm = state.bypass.gran ? 0.0 : Number(($("p-gran-mix") && $("p-gran-mix").value) || 0.35);
+    n.granDry.gain.setTargetAtTime(1.0 - gm * 0.5, t, 0.015);
+    n.granWet.gain.setTargetAtTime(gm, t, 0.015);
+  }
+  if (n.shimWet) {
+    const sw = state.bypass.shimmer ? 0.0 : Number(($("p-shim-wet") && $("p-shim-wet").value) || 0.30);
+    n.shimWet.gain.setTargetAtTime(sw, t, 0.015);
+  }
+  if (state.handles.zdf_ladder && $("p-zdf-cut") && $("p-zdf-res")) {
+    const cut = Number($("p-zdf-cut").value);
+    const res = Number($("p-zdf-res").value);
+    if ($("val-zdf-cut")) $("val-zdf-cut").textContent = String(cut);
+    if ($("val-zdf-res")) $("val-zdf-res").textContent = res.toFixed(2);
+    sendParamUpdates(state.handles.zdf_ladder, [{ id: 0, value: cut }, { id: 1, value: res }]);
+  }
+  if (state.handles.tape_sat && $("p-tape-drv")) {
+    const drv = Number($("p-tape-drv").value);
+    if ($("val-tape-drv")) $("val-tape-drv").textContent = drv.toFixed(1);
+    sendParamUpdates(state.handles.tape_sat, [{ id: 0, value: drv }]);
+  }
+  if ($("p-gran-mix") && $("val-gran-mix")) {
+    $("val-gran-mix").textContent = String(Math.round(Number($("p-gran-mix").value) * 100));
+  }
+  if ($("p-shim-wet") && $("val-shim-wet")) {
+    $("val-shim-wet").textContent = String(Math.round(Number($("p-shim-wet").value) * 100));
+  }
+  if (state.handles.wt_synth && $("p-wt-morph")) {
+    sendParamUpdates(state.handles.wt_synth, [{ id: 16, value: Number($("p-wt-morph").value) }]);
+  }
+}
+
+function selectRackSource(srcKey) {
+  state.activeSource = srcKey;
+  document.querySelectorAll(".src-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.src === srcKey);
+  });
+  if (state.nodes.srcGains && state.ctx) {
+    const t = state.ctx.currentTime;
+    for (const k of ["synth64", "fm4_synth", "wt_synth"]) {
+      const g = state.nodes.srcGains[k];
+      if (g) g.gain.setTargetAtTime(k === srcKey ? 1.0 : 0.0, t, 0.015);
+    }
+  }
+}
+
+function getStudioWorker() {
+  if (state.worker) return state.worker;
+  const w = new Worker("./studio_worker.mjs", { type: "module" });
+  w.onmessage = (ev) => {
+    const d = ev.data || {};
+    const entry = state.workerPending.get(d.id);
+    if (!entry) return;
+    state.workerPending.delete(d.id);
+    if (d.ok) entry.resolve(d);
+    else entry.reject(new Error(d.error || "worker failed"));
+  };
+  state.worker = w;
+  return w;
+}
+
+function callStudioWorker(msg, transfer = []) {
+  const id = ++state.workerReqId;
+  return new Promise((resolve, reject) => {
+    state.workerPending.set(id, { resolve, reject });
+    getStudioWorker().postMessage({ ...msg, id }, transfer);
+  });
+}
+
+function synthDemoPcmI16(seconds = 1.0, sr = 48000) {
+  const frames = Math.floor(seconds * sr);
+  const pcm = new Int16Array(frames * 2);
+  const chord = [261.63, 329.63, 392.0, 493.88];
+  for (let i = 0; i < frames; i++) {
+    const t = i / sr;
+    const env = Math.min(1, t * 25) * Math.exp(-t * 1.4);
+    let l = 0;
+    let r = 0;
+    for (let k = 0; k < chord.length; k++) {
+      const ph = 2 * Math.PI * chord[k] * t;
+      l += Math.sin(ph) * (k % 2 === 0 ? 0.28 : 0.16);
+      r += Math.sin(ph + 0.35) * (k % 2 === 1 ? 0.28 : 0.16);
+    }
+    pcm[i * 2] = Math.max(-32767, Math.min(32767, Math.round(l * env * 22000)));
+    pcm[i * 2 + 1] = Math.max(-32767, Math.min(32767, Math.round(r * env * 22000)));
+  }
+  return pcm;
+}
+
+function initV3ModularAndWorkerUi() {
+  const seqEl = $("sequencer");
+  if (seqEl) {
+    seqEl.textContent = "";
+    for (let i = 0; i < 16; i++) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = `seq-step${state.seqSteps[i] ? " on" : ""}`;
+      b.textContent = String(i + 1);
+      b.dataset.step = String(i);
+      b.addEventListener("click", () => {
+        state.seqSteps[i] = state.seqSteps[i] ? 0 : 1;
+        b.classList.toggle("on", !!state.seqSteps[i]);
+      });
+      seqEl.appendChild(b);
+    }
+  }
+  document.querySelectorAll(".src-btn").forEach((b) => {
+    b.addEventListener("click", () => selectRackSource(b.dataset.src || "synth64"));
+  });
+  const toggleBtn = (id, key, label) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("click", () => {
+      state.bypass[key] = !state.bypass[key];
+      el.textContent = `${label}: ${state.bypass[key] ? "Bypass" : "Active"}`;
+      el.classList.toggle("active", !state.bypass[key]);
+      pushP3FxParams();
+    });
+  };
+  toggleBtn("btn-bypass-ladder", "ladder", "Ladder");
+  toggleBtn("btn-bypass-tape", "tape", "Tape");
+  toggleBtn("btn-bypass-gran", "gran", "Gran");
+  toggleBtn("btn-bypass-shimmer", "shimmer", "Shimmer");
+  ["p-zdf-cut", "p-zdf-res", "p-tape-drv", "p-gran-mix", "p-shim-wet", "p-wt-morph"].forEach((id) => {
+    if ($(id)) $(id).addEventListener("input", pushP3FxParams);
+  });
+  if ($("btn-neural-ns")) {
+    $("btn-neural-ns").addEventListener("click", () => {
+      state.neuralNsOn = !state.neuralNsOn;
+      $("btn-neural-ns").textContent = state.neuralNsOn ? "Neural Denoise: ON" : "Neural Denoise: OFF";
+      $("btn-neural-ns").classList.toggle("active", state.neuralNsOn);
+      if (state.nodes.neuralNsMon && state.nodes.voiceMonGain && state.ctx) {
+        const t = state.ctx.currentTime;
+        const on = state.voiceMonitor ? 0.5 : 0.0;
+        state.nodes.neuralNsMon.gain.setTargetAtTime(state.neuralNsOn ? on : 0.0, t, 0.02);
+        state.nodes.voiceMonGain.gain.setTargetAtTime(state.neuralNsOn ? 0.0 : on, t, 0.02);
+      }
+    });
+  }
+  if ($("p-bpm") && $("val-bpm")) {
+    $("p-bpm").addEventListener("input", () => { $("val-bpm").textContent = $("p-bpm").value; });
+  }
+  if ($("btn-seq")) {
+    $("btn-seq").addEventListener("click", () => {
+      if (state.seqTimer) {
+        clearInterval(state.seqTimer);
+        state.seqTimer = null;
+        $("btn-seq").textContent = "16-Step Seq: OFF";
+        $("btn-seq").classList.remove("active");
+        document.querySelectorAll(".seq-step.now").forEach((el) => el.classList.remove("now"));
+        return;
+      }
+      $("btn-seq").textContent = "16-Step Seq: ON";
+      $("btn-seq").classList.add("active");
+      const tick = () => {
+        const s = state.seqPos % 16;
+        state.seqPos = (s + 1) % 16;
+        document.querySelectorAll(".seq-step").forEach((el, idx) => el.classList.toggle("now", idx === s));
+        if (state.seqSteps[s]) {
+          const m = state.seqNotes[s];
+          triggerNote(m, 0.72);
+          setTimeout(() => triggerNote(m, 0.0), 110);
+        }
+      };
+      const bpm = Number(($("p-bpm") && $("p-bpm").value) || 118);
+      state.seqTimer = setInterval(tick, Math.round(60000 / bpm / 4));
+      tick();
+    });
+  }
+  document.querySelectorAll(".opus-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      document.querySelectorAll(".opus-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const bps = Number(btn.dataset.bps || 64000);
+      const st = $("opus-status");
+      if (st) st.textContent = `Encoding ${bps / 1000} kbps Opus in Worker...`;
+      try {
+        const pcm = synthDemoPcmI16(0.6, 48000);
+        const res = await callStudioWorker({ cmd: "opus_audition", channels: 2, bitrate: bps, pcmBuffer: pcm.buffer }, [pcm.buffer]);
+        if (st) st.textContent = `Opus ${bps / 1000} kbps: ${res.avgPktBytes.toFixed(1)} B/20ms (${res.elapsedMs.toFixed(1)} ms)`;
+        if (state.ctx) {
+          const dec = new Int16Array(res.outBuffer);
+          const nfr = Math.floor(dec.length / 2);
+          const ab = state.ctx.createBuffer(2, nfr, 48000);
+          const ch0 = ab.getChannelData(0);
+          const ch1 = ab.getChannelData(1);
+          for (let i = 0; i < nfr; i++) { ch0[i] = dec[i * 2] / 32768; ch1[i] = dec[i * 2 + 1] / 32768; }
+          const bs = state.ctx.createBufferSource();
+          bs.buffer = ab;
+          bs.connect(state.ctx.destination);
+          bs.start();
+        }
+      } catch (err) {
+        if (st) st.textContent = `Opus Worker error: ${err.message}`;
+      }
+    });
+  });
+  const bindExport = (btnId, fmt) => {
+    const el = $(btnId);
+    if (!el) return;
+    el.addEventListener("click", async () => {
+      const st = $("export-status");
+      if (st) st.textContent = `Encoding ${fmt.toUpperCase()} in Worker...`;
+      try {
+        const pcm = synthDemoPcmI16(1.0, 48000);
+        const res = await callStudioWorker({ cmd: "export_audio", format: fmt, channels: 2, sampleRate: 48000, level: 5, pcmBuffer: pcm.buffer }, [pcm.buffer]);
+        if (st) st.textContent = `${fmt.toUpperCase()} ready: ${(res.bytes / 1024).toFixed(1)} KB (${res.elapsedMs.toFixed(1)} ms)`;
+        const blob = new Blob([res.fileBuffer], { type: fmt === "flac" ? "audio/flac" : "audio/wav" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `alien-audio-studio.${fmt}`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } catch (err) {
+        if (st) st.textContent = `Export error: ${err.message}`;
+      }
+    });
+  };
+  bindExport("btn-export-wav", "wav");
+  bindExport("btn-export-flac", "flac");
 }
