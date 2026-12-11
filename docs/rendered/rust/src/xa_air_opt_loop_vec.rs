@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -5129,8 +5129,8 @@ pub fn xa_air_opt_lv_st_fn(name: Val, body: Val, back: Val) -> Val {
     concat("  (func ", name, " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n", "      (jump (hdr d (i 0))))\n", "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", body, "    (block st ()\n", "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (xm f64) (l.fmul xa k))\n", "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n", "      (jump (lat dv)))\n", "    (block lat ((mv val ((kind f64-vec))))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump ", back, "))\n", "    (block done ()\n", "      (ret dv)))\n")
 }
 
-/// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
-/// min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
+/// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map, second-value
+/// min/max, and soundness guard checks over the transformed loop self-test module `m`: nil when all pass, else failures.
 pub fn xa_air_opt_lv_st_checks(m: Val) -> Val {
     xa_air_opt_licm_st_fails(
         vec![
@@ -5158,9 +5158,99 @@ pub fn xa_air_opt_lv_st_checks(m: Val) -> Val {
                 (xa_air_opt_loop_st_n(m, "lp_amin", "v.min") == 0),
                 "loop-vec-fmm-carry-kept"
             ),
-            xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_fcache", "v.min") == 1), "loop-vec-fmm-cache")
+            xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_fcache", "v.min") == 1), "loop-vec-fmm-cache"),
+            xa_air_opt_licm_st_check(xa_air_opt_lv_st_sar_ovf_ok_p(), "loop-sar-u-ovf-kept"),
+            xa_air_opt_licm_st_check(xa_air_opt_lv_st_vsum_dom_ok_p(), "vsum-jump-dom-kept")
         ],
         None
     )
+}
+
+/// Verify `xa-air-opt-loop-fn` does not BCE-version `(l.sub (l.sar (l.add x 80) 3) base)` where `x + 80` can wrap.
+// local
+fn xa_air_opt_lv_st_sar_ovf_ok_p() -> Val {
+    let s = "(air-module m (func f ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) -> (i64) (attrs loop-opt) (block entry ((v val ((kind u8-vec))) (i0 val (fix)) (lim val (fix)) (base i64)) (= (ln i64) (l.load (type i64) v (i 3))) (jump hdr i0 (i 0))) (block hdr ((bi val (fix)) (acc i64)) (attrs loop-header) (= (x i64) (l.val.bits bi)) (= (lm i64) (l.val.bits lim)) (= (c b1) (l.lt x lm)) (br c bd done)) (block bd () (= (x1 i64) (l.add x (i 80))) (= (u1 i64) (l.sar x1 (i 3))) (= (idx i64) (l.sub u1 base)) (= (ok b1) (l.ult idx ln)) (br ok rd oob)) (block rd () (= (b i8) (l.loadx (type i8) v idx (i 1) (i 11))) (= (bu i64) (l.zext (type i64) b)) (= (nacc i64) (l.add acc bu)) (= (nx i64) (l.add x (i 8))) (= (nbi val) (l.fix.word nx) (attr tag0 t)) (jump hdr nbi nacc)) (block oob () (attrs cold) (trap (sym bounds))) (block done () (ret acc))))";
+    let m0 = tail(xa_air_parse_mod(head(xa_std_parse_lisp(s))));
+    let f1 = xa_air_opt_loop_fn(head(xa_air_mod_funcs(m0)));
+    (xa_air_opt_loop_st_count(xa_air_fn_blocks(f1), 0, xa_air_fn_blocks(f1).len(), sym("loop-header"), 0) == 1)
+}
+
+/// Verify `xa-air-opt-licm-vsum-fn` does not clone a `jump` exit block when the post-loop block uses header/exit defs.
+// local
+fn xa_air_opt_lv_st_vsum_dom_ok_p() -> Val {
+    let s = "(air-module m (func f ((v val ((kind u8-vec))) (n i64) (acc0 i64)) -> (i64) (attrs (effects read write alloc move hp trap div) loop-opt) (block entry ((v val ((kind u8-vec))) (n i64) (acc0 i64)) (jump hdr (i 0) acc0)) (block hdr ((i i64) (acc i64)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c ex bd)) (block ex () (= (ev i64) (l.add acc (i 7))) (jump after)) (block after () (= (out i64) (l.add ev i)) (ret out)) (block bd () (= (s val) (call.rt (sym rt_b_u8_vec_sum) v)) (= (sw i64) (l.val.bits s)) (= (su i64) (l.sar sw (i 3))) (= (nacc i64) (l.add acc su)) (= (ni i64) (l.add i (i 1))) (jump hdr ni nacc))))";
+    let m0 = tail(xa_air_parse_mod(head(xa_std_parse_lisp(s))));
+    let f0 = head(xa_air_mod_funcs(m0));
+    let f1 = xa_air_opt_licm_vsum_fn(f0);
+    let m1 = xa_air_mk_mod(xa_air_mod_name(m0), xa_air_mod_attrs(m0), xa_air_mod_data(m0), vec![f1]);
+    (if al_eq(f1, f0) { head(xa_air_verify_mod(m1)) } else { None })
+}
+
+/// Top-level `'u` linear form `(1 nil nil q+c)` for `(l.sar (l.add|l.sub X (8*q)) 3)` or that shift plus/minus a small
+/// constant `|c| <= 2^20` (no invariant terms or negative scale, so `0 <= u + q + c < len` guarantees `X + 8*q` never wraps).
+pub fn xa_air_opt_loop_idx_sar_u(i: Val, iv: Val, fx: Val) -> Val {
+    let op = xa_air_opt_loop_def_op(i, fx);
+    let as_ = xa_air_opt_loop_def_args(i, fx);
+    if (!(xa_list_len(as_) == 2)) {
+        None
+    } else if ((op == "l.sar") && (xa_air_opt_loop_imm(nth(1, as_)) == 3)) {
+        xa_air_opt_loop_lin_sar_u(nth(0, as_), iv, fx)
+    } else if ((op == "l.add") || (op == "l.sub")) {
+        let sub_p = (op == "l.sub");
+        let a0 = nth(0, as_);
+        let a1 = nth(1, as_);
+        let k0 = xa_air_opt_loop_imm(a0);
+        let k1 = xa_air_opt_loop_imm(a1);
+        let sr = (if (numberp(k1) && (k1 >= -1048576) && (k1 <= 1048576)) { cons(a0, (if al_truthy(&(sub_p)) { (0 - k1) } else { k1 })) } else { (if ((!al_truthy(&(sub_p))) && numberp(k0) && (k0 >= -1048576) && (k0 <= 1048576)) { cons(a1, k0) } else { None }) });
+        let base = (if sr.is_none() { None } else { xa_air_opt_loop_idx_sar_u_base(head(sr), iv, fx) });
+        if base.is_none() {
+            None
+        } else {
+            vec![1, None, None, al_wrap((nth(3, base) + tail(sr)))]
+        }
+    } else {
+        None
+    }
+}
+
+/// Unwrap `(l.sar x 3)` into `xa-air-opt-loop-lin-sar-u`, else nil.
+// local
+fn xa_air_opt_loop_idx_sar_u_base(a: Val, iv: Val, fx: Val) -> Val {
+    let as_ = xa_air_opt_loop_def_args(a, fx);
+    if ((xa_air_opt_loop_def_op(a, fx) == "l.sar") &&
+        (xa_list_len(as_) == 2) &&
+        (xa_air_opt_loop_imm(nth(1, as_)) == 3)) {
+        xa_air_opt_loop_lin_sar_u(nth(0, as_), iv, fx)
+    } else {
+        None
+    }
+}
+
+/// Linear form `(1 nil nil q)` in `'u` for `(l.sar (l.add|l.sub X (8*q)) 3)` over a tagged IV `X` (`|q| <= 2^20`),
+/// unifying multi-word byte offsets (`bytes-u32-at s (+ i 4)` first & last-byte checks) into one BCE group.
+pub fn xa_air_opt_loop_lin_sar_u(x: Val, iv: Val, fx: Val) -> Val {
+    let op = xa_air_opt_loop_def_op(x, fx);
+    let as_ = xa_air_opt_loop_def_args(x, fx);
+    let sub_p = (op == "l.sub");
+    if (!(((op == "l.add") || al_truthy(&(sub_p))) && (xa_list_len(as_) == 2))) {
+        None
+    } else {
+        let a0 = nth(0, as_);
+        let a1 = nth(1, as_);
+        let k0 = xa_air_opt_loop_imm(a0);
+        let k1 = xa_air_opt_loop_imm(a1);
+        let pn = iv[1];
+        let k = (if (numberp(k1) && al_truthy(&(xa_air_opt_loop_x_p(a0, pn, true, fx)))) { (if al_truthy(&(sub_p)) { (0 - k1) } else { k1 }) } else { (if ((!al_truthy(&(sub_p))) && numberp(k0) && al_truthy(&(xa_air_opt_loop_x_p(a1, pn, true, fx)))) { k0 } else { None }) });
+        if (numberp(k) && ((k & 7) == 0)) {
+            let q = (k >> 3);
+            if ((q >= -1048576) && (q <= 1048576)) {
+                vec![1, None, None, q]
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
 }
 

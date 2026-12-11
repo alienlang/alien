@@ -14,13 +14,13 @@
   <rect x="16.0" y="128.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="128.0" width="12.3" height="10.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="162.0" font-size="14.5" font-weight="700" fill="#f0f6fc">iOS 26.2 Alien</text>
-  <text x="370.0" y="162.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">8.42 ms (287.0x)</text>
+  <text x="370.0" y="162.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">5.58 ms (265.5x)</text>
   <rect x="16.0" y="170.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
   <rect x="16.0" y="170.0" width="19.4" height="10.0" rx="4" fill="#2dd4bf"/>
   <text x="16.0" y="204.0" font-size="14.5" font-weight="600" fill="#94a3b8">iOS SwiftUI</text>
-  <text x="370.0" y="204.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">2416.5 ms (reset)</text>
+  <text x="370.0" y="204.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1481.6 ms (reset)</text>
   <rect x="16.0" y="212.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="212.0" width="144.7" height="10.0" rx="4" fill="#f59e0b"/>
+  <rect x="16.0" y="212.0" width="88.5" height="10.0" rx="4" fill="#f59e0b"/>
   <text x="16.0" y="246.0" font-size="14.5" font-weight="600" fill="#94a3b8">Android Native</text>
   <text x="370.0" y="246.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">5905.2 ms (reset)</text>
   <rect x="16.0" y="254.0" width="354.0" height="10.0" rx="4" fill="#21262d"/>
