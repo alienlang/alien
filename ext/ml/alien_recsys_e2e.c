@@ -44,8 +44,9 @@ static void *rs_produce(void *arg) {
     RsInput *in = arg;
     const RsConfig *c = in->cfg;
     const RsPlan *p = &in->engine->plan;
-    for (uint32_t step = 0; step < c->warmup + c->steps; ++step) {
-        unsigned slot = step % RS_RING;
+    uint64_t total_steps = (uint64_t)c->warmup + (uint64_t)c->steps;
+    for (uint64_t step = 0; step < total_steps; ++step) {
+        unsigned slot = (unsigned)(step % RS_RING);
         pthread_mutex_lock(&in->lock);
         while (in->ready[slot] && !in->stop) pthread_cond_wait(&in->changed, &in->lock);
         bool stop = in->stop;
@@ -55,7 +56,7 @@ static void *rs_produce(void *arg) {
         for (uint32_t rank = 0; rank < c->gpu_count && result == RS_SHARD_OK; ++rank) {
             RsBatch b = rs_batch(p, in->engine->rank[rank].ring[slot]);
             if (in->shard) result = rs_shard_next(in->shard, c->batch, c->dense, c->tables, c->pool, b.x, b.ids, b.y, b.w);
-            else rs_synthetic(b, c, p, step, rank);
+            else rs_synthetic(b, c, p, (uint32_t)step, rank);
         }
         pthread_mutex_lock(&in->lock);
         in->ready[slot] = result == RS_SHARD_OK;
@@ -179,7 +180,7 @@ static bool rs_report(const RsEngine *e, const RsConfig *c, double start, double
     const char *keys[] = {"compile_startup_ms", "steady_step_ms", "p50_ms", "p95_ms", "qps_global",
                           "peak_hbm_gb", "cpu_util_cores"};
     const double vals[] = {start, total / c->steps, samples[(c->steps - 1) / 2],
-                           samples[(c->steps * 95 + 99) / 100 - 1],
+                           samples[(size_t)(((uint64_t)c->steps * 95u + 99u) / 100u - 1u)],
                            1000.0 * c->steps * c->batch * c->gpu_count / total,
                            (double)e->plan.bytes * c->gpu_count / 1e9, cpu / wall};
     fputs("{\n", f);
@@ -209,12 +210,13 @@ static bool rs_loop(RsInput *in, double startup, double *samples) {
     RsMetric m[RS_TASKS] = {{0}};
     const RsLayer *last = &e->plan.layers[RS_LAYERS - 1];
     double wall = 0, cpu = 0;
-    for (uint32_t i = 0; i < c->warmup + c->steps; ++i) {
-        unsigned slot = i % RS_RING;
+    uint64_t total_steps = (uint64_t)c->warmup + (uint64_t)c->steps;
+    for (uint64_t i = 0; i < total_steps; ++i) {
+        unsigned slot = (unsigned)(i % RS_RING);
         if (i == c->warmup) { wall = rs_time(CLOCK_MONOTONIC); cpu = rs_time(CLOCK_PROCESS_CPUTIME_ID); }
         double start = rs_time(CLOCK_MONOTONIC);
         if (!rs_input_acquire(in, slot)) {
-            fprintf(stderr, "ALDW %s at step %u\n", in->result == RS_SHARD_EOF ? "shard exhausted" : "frame rejected", i);
+            fprintf(stderr, "ALDW %s at step %" PRIu64 "\n", in->result == RS_SHARD_EOF ? "shard exhausted" : "frame rejected", i);
             return false;
         }
         if (!rs_engine_step(e, c, slot)) return false;
@@ -223,7 +225,7 @@ static bool rs_loop(RsInput *in, double startup, double *samples) {
         for (uint32_t j = 0; j < c->gpu_count; ++j) {
             const RsRank *rank = &e->rank[j];
             if (!rs_metrics(measured ? m : NULL, rank->output, rs_batch(&e->plan, rank->ring[slot]), c->batch, last->n)) {
-                fprintf(stderr, "nonfinite logits at step %u device %u\n", i, c->gpus[j]);
+                fprintf(stderr, "nonfinite logits at step %" PRIu64 " device %u\n", i, c->gpus[j]);
                 return false;
             }
         }
