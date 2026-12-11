@@ -1335,37 +1335,44 @@
              ((null op-disp) 0)
              (disp-imm-ok (xa-air-v-op-arg1 op-disp))
              (t 0)))
-         (forb0 (if (fx>= bg 0) (list areg bg) (list areg)))
-         (forb1 (if (fx>= sg 0) (cons sg forb0) forb0))
-         (forb (if (fx>= dg 0) (cons dg forb1) forb1))
-         (t0 (xa-be-x64-pick-gpr-temp forb))
-         (tmp1 (xa-be-x64-fr-tmp1 fr))
-         (st0 (xa-be-x64-emit (list 3 5 tmp1 t0) st))
-         (st1 (xa-be-x64-load-op-gpr op-idx t0 loc-map vmap fr nil data-map st0))
-         (st2
-           (cond
-             ((fx= sc-val 1) st1)
-             ((fx= sc-val 2) (xa-be-x64-emit (list 34 t0 1) st1))
-             ((fx= sc-val 4) (xa-be-x64-emit (list 34 t0 2) st1))
-             ((fx= sc-val 8) (xa-be-x64-emit (list 34 t0 3) st1))
-             ((and (fx>= sc-val 0) (xa-be-x64-i32-fits sc-val)) (xa-be-x64-emit (list 77 t0 t0 sc-val) st1))
-             (t
-              (->> st1
-                (xa-be-x64-load-op-gpr op-sc 11 loc-map vmap fr nil data-map)
-                (xa-be-x64-emit (list 37 t0 11))))))
-         ;; Notice op-sc / op-disp could live in areg if disp isn't immediate, so handle op-disp -> r11 before loading op-base -> areg!
-         (st3 (if (and (not (null op-disp)) (not disp-imm-ok))
-                (->> st2
-                  (xa-be-x64-load-op-gpr op-disp 11 loc-map vmap fr nil data-map)
-                  (xa-be-x64-emit (list 23 t0 11)))
-                st2))
-         (st4 (->> st3
-                (xa-be-x64-load-op-gpr op-base areg loc-map vmap fr nil data-map)
-                (xa-be-x64-emit (list 23 areg t0))))
-         (st5 (if (and disp-imm-ok (not (fx= disp-val 0)))
-                (xa-be-x64-emit (list 11 areg disp-val) st4)
-                st4)))
-    (xa-be-x64-emit (list 2 t0 5 tmp1) st5)))
+         (lsc (cond ((fx= sc-val 1) 0) ((fx= sc-val 2) 1) ((fx= sc-val 4) 2) ((fx= sc-val 8) 3) (t -1)))
+         (use-r11-t0 (and (not (fx= areg 11)) (not (fx= bg 11)) (fx>= sc-val 0) (xa-be-x64-i32-fits sc-val) disp-imm-ok)))
+    ;; Fast zero-spill SIB path using scratch r11 (never touches arg/env regs like rcx/r10).
+    (if (and (fx>= bg 0) (not (fx= bg 11)) (fx>= lsc 0) disp-imm-ok)
+      (->> st
+        (xa-be-x64-load-op-gpr op-idx 11 loc-map vmap fr nil data-map)
+        (xa-be-x64-emit (list 148 areg bg 11 lsc disp-val)))
+      (let* ((forb0 (if (fx>= bg 0) (list areg bg) (list areg)))
+             (forb1 (if (fx>= sg 0) (cons sg forb0) forb0))
+             (forb (if (fx>= dg 0) (cons dg forb1) forb1))
+             (t0 (if use-r11-t0 11 (xa-be-x64-pick-gpr-temp forb)))
+             (tmp1 (xa-be-x64-fr-tmp1 fr))
+             (st0 (if use-r11-t0 st (xa-be-x64-emit (list 3 5 tmp1 t0) st)))
+             (st1 (xa-be-x64-load-op-gpr op-idx t0 loc-map vmap fr nil data-map st0))
+             (st2
+               (cond
+                 ((fx= sc-val 1) st1)
+                 ((fx= sc-val 2) (xa-be-x64-emit (list 34 t0 1) st1))
+                 ((fx= sc-val 4) (xa-be-x64-emit (list 34 t0 2) st1))
+                 ((fx= sc-val 8) (xa-be-x64-emit (list 34 t0 3) st1))
+                 ((and (fx>= sc-val 0) (xa-be-x64-i32-fits sc-val)) (xa-be-x64-emit (list 77 t0 t0 sc-val) st1))
+                 (t
+                  (->> st1
+                    (xa-be-x64-load-op-gpr op-sc 11 loc-map vmap fr nil data-map)
+                    (xa-be-x64-emit (list 37 t0 11))))))
+             ;; Notice op-sc / op-disp could live in areg if disp isn't immediate, so handle op-disp -> r11 before loading op-base -> areg!
+             (st3 (if (and (not (null op-disp)) (not disp-imm-ok))
+                    (->> st2
+                      (xa-be-x64-load-op-gpr op-disp 11 loc-map vmap fr nil data-map)
+                      (xa-be-x64-emit (list 23 t0 11)))
+                    st2))
+             (st4 (->> st3
+                    (xa-be-x64-load-op-gpr op-base areg loc-map vmap fr nil data-map)
+                    (xa-be-x64-emit (list 23 areg t0))))
+             (st5 (if (and disp-imm-ok (not (fx= disp-val 0)))
+                    (xa-be-x64-emit (list 11 areg disp-val) st4)
+                    st4)))
+        (if use-r11-t0 st5 (xa-be-x64-emit (list 2 t0 5 tmp1) st5))))))
 
 ;; Extract an optional disp32 displacement for x86-64 SIB addressing, or nil if dynamic/out-of-range.
 (def xa-be-x64-sib-disp-val (op-disp)
