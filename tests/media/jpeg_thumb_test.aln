@@ -218,7 +218,22 @@
          (s3 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
     (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof s1 ent s2 ent s3 ent (bytes-byte 255) (bytes-byte 217))))
 
-;; Tests non-allowlisted fallbacks: 4:2:2, true 4x4/1x1, (2x2, 2x2, 1x1), multi-scan (0 1; 2;), and CMYK.
+;; Builds a valid 3-scan non-interleaved SOF0 4:4:4 JPEG (scans 0; 1; 2;) for multi-scan thumbnail fallback regression.
+(def- build-multiscan-444-3scan-jpeg ((w i64) (h i64)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
+         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
+                                (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+         (ent (bytes-from-tvec (u8-vec-make 32 0) 0 32))
+         (s1 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+         (s2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+         (s3 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
+    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof s1 ent s2 ent s3 ent (bytes-byte 255) (bytes-byte 217))))
+
+;; Tests non-allowlisted fallbacks: 4:2:2, true 4x4/1x1, (2x2, 2x2, 1x1), multi-scan (0 1; 2;) & 3-scan 4:4:4, and CMYK.
 (def- test-non-allowlist-fallback () -> i64 (!io)
   (let* ((ilim (img/image-default-limits))
          (lim (mt/tile-default-limits))
@@ -226,6 +241,7 @@
          (j4x4 (build-4x4-1x1-jpeg 32 32))
          (j221 (build-custom-sof-jpeg 192 32 32 3 2 2 2 2 1 1))
          (jms (build-multiscan-01-2-jpeg 16 16))
+         (jms3 (build-multiscan-444-3scan-jpeg 64 64))
          (jcmyk (build-custom-sof-jpeg 192 32 24 4 1 1 1 1 1 1))
          (d422 (unwrap-ok (jth/jpeg-decode-scaled j422 4 ilim) "422 fallback"))
          (d4x4 (unwrap-ok (jth/jpeg-decode-scaled j4x4 4 ilim) "4x4/1x1 fallback"))
@@ -234,6 +250,7 @@
          (t422 (unwrap-ok (mt/media-decode-thumbnail j422 8 8 t lim) "422 thumb"))
          (t4x4 (unwrap-ok (mt/media-decode-thumbnail j4x4 8 8 t lim) "4x4/1x1 thumb"))
          (t221 (unwrap-ok (mt/media-decode-thumbnail j221 8 8 t lim) "(2x2,2x2,1x1) thumb"))
+         (tms3 (unwrap-ok (mt/media-decode-thumbnail-meta jms3 16 16 nil lim) "64x64 3-scan 444 thumb"))
          (tcmyk (unwrap-ok (mt/media-decode-thumbnail jcmyk 8 8 t lim) "CMYK thumb")))
     (check (and (fx= (img/image-width d422) 32) (fx= (img/image-height d422) 24)) "422 stays 32x24")
     (check (and (fx= (img/image-width d4x4) 32) (fx= (img/image-height d4x4) 32)) "4x4/1x1 stays 32x32")
@@ -242,6 +259,9 @@
     (check (and (fx= (mf/frame-width t422) 8) (fx= (mf/frame-height t422) 6)) "422 thumb 8x6")
     (check (and (fx= (mf/frame-width t4x4) 8) (fx= (mf/frame-height t4x4) 8)) "4x4/1x1 thumb 8x8")
     (check (and (fx= (mf/frame-width t221) 8) (fx= (mf/frame-height t221) 8)) "(2x2,2x2,1x1) thumb 8x8")
+    (check (and (fx= (mf/frame-width (mt/thumbresult-frame tms3)) 16)
+                (fx= (mf/frame-height (mt/thumbresult-frame tms3)) 16))
+           "64x64 3-scan 444 thumb fallback produces 16x16")
     (check (and (fx= (mf/frame-width tcmyk) 8) (fx= (mf/frame-height tcmyk) 6)
                 (eq (mf/frame-format tcmyk) 'rgb8)) "CMYK thumb normalized to 8x6 rgb8"))
   0)

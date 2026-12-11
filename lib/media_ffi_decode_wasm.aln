@@ -29,7 +29,9 @@
 
 ;; Validates a Wasm32 linear-memory span [p, p + n) in full-width int before narrowing.
 (def- span-range-ok? ((p int) (n int)) -> bool
-  (and (> p 0) (>= n 0) (<= p 4294967295) (<= n 268435456) (<= n (- 4294967295 p))))
+  (and (fixnump p) (fixnump n)
+       (fx> p 0) (fx>= n 0) (fx<= p 4294967295) (fx<= n 268435456)
+       (fx<= n (fx- 4294967295 p))))
 
 ;; Verifies a range-checked Wasm32 linear-memory span [p, p + n) against live memory.size.
 ;; Note: wasm32-web forbids !try and has no user-level memory.size builtin, so out-of-live-memory
@@ -40,9 +42,10 @@
 
 ;; Returns true iff two positive Wasm32 linear-memory spans [p1, p1+n1) and [p2, p2+n2) do not overlap.
 (def- spans-disjoint? ((p1 int) (n1 int) (p2 int) (n2 int)) -> bool
-  (and (not (= p1 p2))
-       (or (<= (+ p1 n1) p2)
-           (<= (+ p2 n2) p1))))
+  (and (fixnump p1) (fixnump n1) (fixnump p2) (fixnump n2)
+       (not (fx= p1 p2))
+       (or (fx<= (fx+ p1 n1) p2)
+           (fx<= (fx+ p2 n2) p1))))
 
 ;; Zeroes all 24 bytes of a validated meta_ptr buffer.
 (def- zero-meta! ((meta-ptr int)) -> i64 !ffi
@@ -152,7 +155,11 @@
            (match (mex/exif-webp-orientation data)
              ((res/Ok o) (ok-ret o))
              ((res/Err e) (set-err (classify-decode-err e) e))))
-          ((or (eq fmt 'png) (eq fmt 'gif) (eq fmt 'bmp))
+          ((eq fmt 'png)
+           (match (mex/exif-png-orientation data)
+             ((res/Ok o) (ok-ret o))
+             ((res/Err e) (set-err (classify-decode-err e) e))))
+          ((or (eq fmt 'gif) (eq fmt 'bmp))
            (ok-ret 1))
           (t (set-err -2 "amm: unsupported image format")))))))
 

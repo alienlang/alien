@@ -5,7 +5,8 @@
   (export exif-parse-tiff-orientation-opt
           exif-parse-tiff-orientation
           exif-parse-tiff-orientation-u8
-          exif-jpeg-orientation)
+          exif-jpeg-orientation
+          exif-png-orientation)
 
   (import result :as res)
   (import media_exif_geom :as eg)
@@ -194,4 +195,33 @@
     (let ((n (len data)))
       (if (or (fx< n 2) (not (fx= (byte data 0) 255)) (not (fx= (byte data 1) 216)))
         (res/Err "exif: invalid JPEG SOI")
-        (scan-jpeg-app1 data n 2 0)))))
+        (scan-jpeg-app1 data n 2 0))))
+
+  ;; Walks PNG chunks up to IEND looking for the first eXIf chunk; returns Ok 1 when absent.
+  (def- scan-png-exif ((data str) (n i64) (pos i64) (chunks i64)) -> (res/Result i64 str)
+    (cond
+      ((fx>= pos n) (res/Ok 1))
+      ((fx>= chunks 65536) (res/Err "exif: too many PNG chunks"))
+      ((fx> (fx+ pos 12) n) (res/Err "exif: truncated PNG chunk"))
+      (t (let* ((clen (rd32-str data pos nil))
+                (off (fx+ pos 8))
+                (end (fx+ off clen))
+                (nxt (fx+ end 4)))
+           (cond
+             ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n))
+              (res/Err "exif: truncated PNG chunk"))
+             ((string-eq-at data (fx+ pos 4) "IEND") (res/Ok 1))
+             ((string-eq-at data (fx+ pos 4) "eXIf")
+              (exif-parse-tiff-orientation data off clen))
+             (t (scan-png-exif data n nxt (fx+ chunks 1))))))))
+
+  ;; Strictly parses EXIF orientation (1..8) from a PNG stream eXIf chunk; returns Ok 1 when absent.
+  (def exif-png-orientation ((data str)) -> (res/Result i64 str)
+    (let ((n (len data)))
+      (if (or (fx< n 8)
+              (not (and (fx= (byte data 0) 137) (fx= (byte data 1) 80)
+                        (fx= (byte data 2) 78) (fx= (byte data 3) 71)
+                        (fx= (byte data 4) 13) (fx= (byte data 5) 10)
+                        (fx= (byte data 6) 26) (fx= (byte data 7) 10))))
+        (res/Err "exif: invalid PNG signature")
+        (scan-png-exif data n 8 0)))))

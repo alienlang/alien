@@ -548,6 +548,9 @@ Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail(JNIEnv *env, jclass cls, j
                                                       jint maxW, jint maxH, jboolean autoOrient,
                                                       jintArray outMeta6) {
     (void)cls;
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
     if (outMeta6 == NULL) {
         amm_jni_throw(env, AMM_ERR_INVALID_ARG, "amm_jni: outMeta6 must have length >= 6");
         return NULL;
@@ -597,6 +600,14 @@ Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail(JNIEnv *env, jclass cls, j
         return NULL;
     }
 
+    if (img.width > (uint32_t)INT32_MAX || img.height > (uint32_t)INT32_MAX ||
+        img.pixel_format > (uint32_t)INT32_MAX) {
+        amm_image_free(&img);
+        amm_jni_throw(env, AMM_ERR_LIMIT_EXCEEDED, "amm_jni: decoded thumbnail metadata exceeds signed jint range");
+        return NULL;
+    }
+
+    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
     jint meta[6];
     meta[0] = (jint)img.width;
     meta[1] = (jint)img.height;
@@ -604,14 +615,15 @@ Java_dev_alien_media_AlienMedia_nativeDecodeThumbnail(JNIEnv *env, jclass cls, j
     meta[3] = (jint)img.pixel_format;
     meta[4] = (jint)img.orientation;
     meta[5] = (jint)img.orientation_applied;
-    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
-    if ((*env)->ExceptionCheck(env)) {
-        amm_image_free(&img);
+    amm_image_free(&img);
+    if (out == NULL) {
         return NULL;
     }
-
-    jbyteArray out = amm_jni_copy_out(env, img.data, img.len);
-    amm_image_free(&img);
+    (*env)->SetIntArrayRegion(env, outMeta6, 0, 6, meta);
+    if ((*env)->ExceptionCheck(env)) {
+        (*env)->DeleteLocalRef(env, out);
+        return NULL;
+    }
     return out;
 #endif
 }

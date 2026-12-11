@@ -399,44 +399,28 @@
 
   ;; Emits coefficient magnitude >= 5 (after p[3]=1) using CAT1..CAT6 trees.
   (def- emit-mag-ge5! ((p1 !u8-vec) (cfg EncCfg) (probs u8-vec) (pbase i64) (mag i64)) -> !u8-vec
-    (cond
-      ((fx<= mag 6)
-       (let (((w1 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 0)
-                                                 (u8-vec-ref probs (fx+ pbase 7)) 0)))
-         (be/vp8-bool-enc-bit! w1 159 (fx- mag 5))))
-      ((fx<= mag 10)
-       (let* (((w1 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 0)
-                                                  (u8-vec-ref probs (fx+ pbase 7)) 1))
-              (d (fx- mag 7)))
-         (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! w1 165 (fxand (fxshr d 1) 1)) 145 (fxand d 1))))
-      ((fx<= mag 18)
-       (let (((w1 !u8-vec) (be/vp8-bool-enc-bit!
-                             (be/vp8-bool-enc-bit!
-                               (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 1)
-                               (u8-vec-ref probs (fx+ pbase 8)) 0)
-                             (u8-vec-ref probs (fx+ pbase 9)) 0)))
-         (emit-cat-bits! w1 (enccfg-c3 cfg) (fx- mag 11) 0 3)))
-      ((fx<= mag 34)
-       (let (((w1 !u8-vec) (be/vp8-bool-enc-bit!
-                             (be/vp8-bool-enc-bit!
-                               (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 1)
-                               (u8-vec-ref probs (fx+ pbase 8)) 0)
-                             (u8-vec-ref probs (fx+ pbase 9)) 1)))
-         (emit-cat-bits! w1 (enccfg-c4 cfg) (fx- mag 19) 0 4)))
-      ((fx<= mag 66)
-       (let (((w1 !u8-vec) (be/vp8-bool-enc-bit!
-                             (be/vp8-bool-enc-bit!
-                               (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 1)
-                               (u8-vec-ref probs (fx+ pbase 8)) 1)
-                             (u8-vec-ref probs (fx+ pbase 10)) 0)))
-         (emit-cat-bits! w1 (enccfg-c5 cfg) (fx- mag 35) 0 5)))
-      (t
-       (let (((w1 !u8-vec) (be/vp8-bool-enc-bit!
-                             (be/vp8-bool-enc-bit!
-                               (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 1)
-                               (u8-vec-ref probs (fx+ pbase 8)) 1)
-                             (u8-vec-ref probs (fx+ pbase 10)) 1)))
-         (emit-cat-bits! w1 (enccfg-c6 cfg) (fx- mag 67) 0 11)))))
+    (if (fx<= mag 10)
+      (let (((w0 !u8-vec) (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 0)))
+        (if (fx<= mag 6)
+          (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! w0 (u8-vec-ref probs (fx+ pbase 7)) 0)
+                                159 (fx- mag 5))
+          (let (((w1 !u8-vec) (be/vp8-bool-enc-bit! w0 (u8-vec-ref probs (fx+ pbase 7)) 1))
+                (d (fx- mag 7)))
+            (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! w1 165 (fxand (fxshr d 1) 1)) 145 (fxand d 1)))))
+      (let (((w0 !u8-vec) (be/vp8-bool-enc-bit! p1 (u8-vec-ref probs (fx+ pbase 6)) 1)))
+        (if (fx<= mag 34)
+          (let (((w1 !u8-vec) (be/vp8-bool-enc-bit! w0 (u8-vec-ref probs (fx+ pbase 8)) 0)))
+            (if (fx<= mag 18)
+              (emit-cat-bits! (be/vp8-bool-enc-bit! w1 (u8-vec-ref probs (fx+ pbase 9)) 0)
+                              (enccfg-c3 cfg) (fx- mag 11) 0 3)
+              (emit-cat-bits! (be/vp8-bool-enc-bit! w1 (u8-vec-ref probs (fx+ pbase 9)) 1)
+                              (enccfg-c4 cfg) (fx- mag 19) 0 4)))
+          (let (((w1 !u8-vec) (be/vp8-bool-enc-bit! w0 (u8-vec-ref probs (fx+ pbase 8)) 1)))
+            (if (fx<= mag 66)
+              (emit-cat-bits! (be/vp8-bool-enc-bit! w1 (u8-vec-ref probs (fx+ pbase 10)) 0)
+                              (enccfg-c5 cfg) (fx- mag 35) 0 5)
+              (emit-cat-bits! (be/vp8-bool-enc-bit! w1 (u8-vec-ref probs (fx+ pbase 10)) 1)
+                              (enccfg-c6 cfg) (fx- mag 67) 0 11)))))))
 
   ;; Emits one non-zero coefficient token (magnitude 1..2047 + sign bit) after p[1]=1.
   (def- emit-nz-coeff! ((p1 !u8-vec) (cfg EncCfg) (probs u8-vec) (pbase i64) (v i64)) -> !u8-vec

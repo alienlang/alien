@@ -64,7 +64,9 @@
 
 ;; Validates a Wasm32 linear-memory span [p, p + n) in full-width int before narrowing.
 (def- span-range-ok? ((p int) (n int)) -> bool
-  (and (> p 0) (>= n 0) (<= p 4294967295) (<= n 268435456) (<= n (- 4294967295 p))))
+  (and (fixnump p) (fixnump n)
+       (fx> p 0) (fx>= n 0) (fx<= p 4294967295) (fx<= n 268435456)
+       (fx<= n (fx- 4294967295 p))))
 
 ;; Verifies a range-checked Wasm32 linear-memory span [p, p + n) against live memory.size.
 ;; Note: wasm32-web forbids !try and has no user-level memory.size builtin, so out-of-live-memory
@@ -75,9 +77,10 @@
 
 ;; Returns true iff two positive Wasm32 linear-memory spans [p1, p1+n1) and [p2, p2+n2) do not overlap.
 (def- spans-disjoint? ((p1 int) (n1 int) (p2 int) (n2 int)) -> bool
-  (and (not (= p1 p2))
-       (or (<= (+ p1 n1) p2)
-           (<= (+ p2 n2) p1))))
+  (and (fixnump p1) (fixnump n1) (fixnump p2) (fixnump n2)
+       (not (fx= p1 p2))
+       (or (fx<= (fx+ p1 n1) p2)
+           (fx<= (fx+ p2 n2) p1))))
 
 ;; Zeroes all 24 bytes of a validated meta_ptr buffer.
 (def- zero-meta! ((meta-ptr int)) -> i64 !ffi
@@ -177,7 +180,7 @@
 
 ;; Parses EXIF orientation (1..8) from encoded image bytes; returns 1..8 ok, <0 -AmmError, 0 trap.
 (def amm-wasm-exif-orient ((in-ptr int) (in-len int)) -> i64 !ffi
-  (if (or (<= in-len 0) (not (span-range-ok? in-ptr in-len)))
+  (if (or (not (span-range-ok? in-ptr in-len)) (fx<= (to-fx in-len) 0))
     (set-err -1 "amm: invalid input span")
     (let ((n (to-fx in-len)))
       (check-span-live! in-ptr n)
@@ -193,7 +196,11 @@
            (match (mex/exif-webp-orientation data)
              ((res/Ok o) (ok-ret o))
              ((res/Err e) (set-err (classify-decode-err e) e))))
-          ((or (eq fmt 'png) (eq fmt 'gif) (eq fmt 'bmp))
+          ((eq fmt 'png)
+           (match (mex/exif-png-orientation data)
+             ((res/Ok o) (ok-ret o))
+             ((res/Err e) (set-err (classify-decode-err e) e))))
+          ((or (eq fmt 'gif) (eq fmt 'bmp))
            (ok-ret 1))
           (t (set-err -2 "amm: unsupported image format")))))))
 
@@ -228,8 +235,8 @@
 
 ;; Returns true iff 4 spans (in, limits, out, meta) are all valid and out/meta are disjoint from all other spans.
 (def- spans4-ok? ((in-ptr int) (in-len int) (lim-ptr int) (out-ptr int) (out-cap int) (meta-ptr int)) -> bool
-  (and (> in-len 0)
-       (span-range-ok? in-ptr in-len)
+  (and (span-range-ok? in-ptr in-len)
+       (fx> (to-fx in-len) 0)
        (span-range-ok? lim-ptr 56)
        (span-range-ok? out-ptr out-cap)
        (span-range-ok? meta-ptr 24)
@@ -432,8 +439,8 @@
                             (y-stride int) (uv-stride int) (dst-w int) (dst-h int)
                             (preset-id int) (frame-seed int) (out-ptr int) (out-cap int)) -> i64 !ffi
   (cond
-    ((or (<= nv21-len 0)
-         (not (span-range-ok? nv21-ptr nv21-len))
+    ((or (not (span-range-ok? nv21-ptr nv21-len))
+         (fx<= (to-fx nv21-len) 0)
          (not (span-range-ok? out-ptr out-cap))
          (not (spans-disjoint? out-ptr out-cap nv21-ptr nv21-len)))
      (set-err -1 "amm: invalid or overlapping span"))
@@ -446,32 +453,33 @@
             (sh (to-fx src-h))
             (dw (to-fx dst-w))
             (dh (to-fx dst-h))
+            (nlen (to-fx nv21-len))
+            (ocap (to-fx out-cap))
             (uv-w (fxshr (fx+ sw 1) 1))
             (uv-h (fxshr (fx+ sh 1) 1))
             (uv-row (fxshl uv-w 1))
-            (dst-bytes (* (* dst-w dst-h) 4)))
+            (dst-bytes (fxshl (fx* dw dh) 2)))
        (cond
          ((or (not (in-range? y-stride sw 67108864))
               (not (in-range? uv-stride uv-row 67108864)))
           (set-err -1 "amm: invalid NV21 stride"))
-         ((or (> dst-bytes 67108864) (< out-cap dst-bytes))
+         ((or (fx> dst-bytes 67108864) (fx< ocap dst-bytes))
           (set-err -3 "amm: output capacity too small for RGBA8 frame"))
          (t
           (let* ((ys (to-fx y-stride))
                  (uvs (to-fx uv-stride))
-                 (y-bytes (* src-h y-stride))
-                 (uv-bytes (+ (* (- uv-h 1) uv-stride) uv-row))
-                 (need-nv21 (+ y-bytes uv-bytes)))
-            (if (or (> need-nv21 268435456) (not (= nv21-len need-nv21)))
+                 (y-bytes (fx* sh ys))
+                 (uv-bytes (fx+ (fx* (fx- uv-h 1) uvs) uv-row))
+                 (need-nv21 (fx+ y-bytes uv-bytes)))
+            (if (or (fx> need-nv21 268435456) (not (fx= nlen need-nv21)))
               (set-err -1 "amm: NV21 buffer length does not match required plane span")
-              (let ((nlen (to-fx nv21-len))
-                    (ocap (to-fx out-cap)))
+              (progn
                 (check-span-live! nv21-ptr nlen)
                 (check-span-live! out-ptr ocap)
-                (camera-grade-run nv21-ptr (to-fx y-bytes) (to-fx uv-bytes)
+                (camera-grade-run nv21-ptr y-bytes uv-bytes
                                   sw sh ys uvs uv-w uv-h dw dh
                                   (to-fx preset-id) (to-fx frame-seed)
-                                  out-ptr ocap (to-fx dst-bytes)))))))))))
+                                  out-ptr ocap dst-bytes))))))))))
 
 ;; Returns UTF-8 byte length of last diagnostic string.
 (def amm-wasm-last-error-len () -> i64 !ffi
@@ -529,8 +537,8 @@
 
 ;; Returns true iff (in, out, meta) spans are all valid and pairwise disjoint.
 (def- spans3-ok? ((in-ptr int) (in-len int) (out-ptr int) (out-cap int) (m-ptr int) (m-len int)) -> bool
-  (and (> in-len 0)
-       (span-range-ok? in-ptr in-len)
+  (and (span-range-ok? in-ptr in-len)
+       (fx> (to-fx in-len) 0)
        (span-range-ok? out-ptr out-cap)
        (span-range-ok? m-ptr m-len)
        (spans-disjoint? out-ptr out-cap m-ptr m-len)
@@ -557,8 +565,8 @@
 
 ;; Probes container headers writing 8x u32 LE [fmt, w, h, ch, bit_depth, inter, prog, ori]; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-wasm-probe ((in-ptr int) (in-len int) (out-meta8-ptr int)) -> i64 !ffi
-  (if (or (<= in-len 0)
-          (not (span-range-ok? in-ptr in-len))
+  (if (or (not (span-range-ok? in-ptr in-len))
+          (fx<= (to-fx in-len) 0)
           (not (span-range-ok? out-meta8-ptr 32))
           (not (spans-disjoint? in-ptr in-len out-meta8-ptr 32)))
     (set-err -1 "amm: invalid or overlapping span")
