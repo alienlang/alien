@@ -1077,9 +1077,8 @@ func xaAirRaChkIvsLoop(ivs any, locMap any, target any, countedP any, kRoots any
 }
 
 // Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-// slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-// `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-func xaAirRaChkBucketSorted(sortedIvs any, prevIv any, loc any, adjM any, errs any) any {
+// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+func xaAirRaChkBucketSorted(sortedIvs any, prevIv any, loc any, adjM any, ccm any, errs any) any {
 	if (sortedIvs == nil) {
 		return errs
 	} else {
@@ -1087,12 +1086,15 @@ func xaAirRaChkBucketSorted(sortedIvs any, prevIv any, loc any, adjM any, errs a
 		if ((!(prevIv == nil)) &&
 			(alVecRef(cur, 2) <= alVecRef(prevIv, 3)) &&
 			(!((alVecRef(cur, 2) == alVecRef(prevIv, 3)) &&
-				alHas(adjM, alCons(alVecRef(cur, 0), alVecRef(prevIv, 0)))))) {
+				alHas(adjM, alCons(alVecRef(cur, 0), alVecRef(prevIv, 0))))) &&
+			(!((!(ccm == nil)) &&
+				(xaAirRaChkCls(alVecRef(cur, 0), ccm) == xaAirRaChkCls(alVecRef(prevIv, 0), ccm))))) {
 			return xaAirRaChkBucketSorted(
 				alTail(sortedIvs),
 				func() any { if (alVecRef(cur, 3) >= alVecRef(prevIv, 3)) { return cur }; return prevIv }(),
 				loc,
 				adjM,
+				ccm,
 				alCons(alCat("overlap at loc ", alCat(formatSexp(loc), alCat(" between vregs ", alCat(alStr(alVecRef(prevIv, 0)), alCat(" and ", alStr(alVecRef(cur, 0))))))), errs),
 			)
 		} else {
@@ -1101,6 +1103,7 @@ func xaAirRaChkBucketSorted(sortedIvs any, prevIv any, loc any, adjM any, errs a
 				func() any { if ((prevIv == nil) || (alVecRef(cur, 3) >= alVecRef(prevIv, 3))) { return cur }; return prevIv }(),
 				loc,
 				adjM,
+				ccm,
 				errs,
 			)
 		}
@@ -1140,15 +1143,15 @@ func xaAirRaChkAdjEcs(ecs any, m any) any {
 }
 
 // Runs non-overlap verification across every physical register and stack slot bucket.
-func xaAirRaChkAllBuckets(keys any, buckets any, adjM any, errs any) any {
+func xaAirRaChkAllBuckets(keys any, buckets any, adjM any, ccm any, errs any) any {
 	if (keys == nil) {
 		return errs
 	} else {
 		loc := alHead(keys)
 		ivs := alGet(buckets, loc)
 		sorted := xaAirRaSort(ivs, alSym("iv-start"))
-		errs1 := xaAirRaChkBucketSorted(sorted, nil, loc, adjM, errs)
-		return xaAirRaChkAllBuckets(alTail(keys), buckets, adjM, errs1)
+		errs1 := xaAirRaChkBucketSorted(sorted, nil, loc, adjM, ccm, errs)
+		return xaAirRaChkAllBuckets(alTail(keys), buckets, adjM, ccm, errs1)
 	}
 }
 
@@ -2100,12 +2103,17 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 				)
 			},
 		)
-		errs1 := func() any {
+		colocP := alOr(
+			spP,
+			func() any {
+				return alOr(callP, func() any { return alOr(cspP, func() any { return (!((fl & 32) == 0)) }) })
+			},
+		)
+		errs1a := func() any {
 			if (!alTruthy(specialP)) {
 				return errs
 			} else {
-				__th_1 := errs
-				__th_2 := xaAirRaChkPreciseVids(
+				return xaAirRaChkPreciseVids(
 					mapKeys(live),
 					dset,
 					spP,
@@ -2118,11 +2126,11 @@ func xaAirRaChkPreciseInsts(minsts any, i any, blkStart any, live any, occ any, 
 					target,
 					countedP,
 					ipos,
-					__th_1,
+					errs,
 				)
-				return xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, __th_2)
 			}
 		}()
+		errs1 := func() any { if (!alTruthy(colocP)) { return errs1a }; return xaAirRaChkColoc(mapKeys(live), xaAirRaChkLiveKill(defs, live), occ, locMap, ipos, errs1a) }()
 		errs2 := func() any {
 			__th_1 := errs1
 			__th_2 := xaAirRaChkDefInterf(defs, dset, live, occ, locMap, ccm, map[any]any{}, ipos, __th_1)
@@ -2557,6 +2565,7 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 		mapKeys(buckets),
 		buckets,
 		xaAirRaChkAdjBlks(alVecRef(mfn, 3), 0, alLen(alVecRef(mfn, 3)), map[any]any{}),
+		xaAirRaChkCcRoots(mfn, order),
 		errs10,
 	)
 	errs12 := xaAirRaChkMovesFlags(xaAirRaResMoves(res), xaAirRaIvinfoFlagRanges(ivinfo), errs11)

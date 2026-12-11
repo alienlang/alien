@@ -2763,7 +2763,18 @@ template <typename A = AlVal>
     int64_t{0},
     nullptr
   );
-  return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags);
+  const auto mop = [&]() -> AlVal {
+    if (al_equal(opstr, "l.fix.word") &&
+      al_truthy([&]() -> AlVal {
+        const auto ta = xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0");
+        return ((!al_is_null(ta)) && (!al_is_null(al_tail(ta))));
+      }())) {
+      return "l.fix.word.t0";
+    } else {
+      return opstr;
+    }
+  }();
+  return xa_air_ra_mk_minst(mop, uses, defs, clobbers, flags);
 }
 
 /// Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
@@ -3143,7 +3154,12 @@ template <typename A = AlVal>
     const auto blk = xa_air_v_blk_at(blocks, i);
     const auto bname = xa_air_blk_name(blk);
     const auto battrs = xa_air_blk_attrs(blk);
-    const auto cold_p = xa_air_v_has_attr_p(battrs, "cold");
+    const auto cold_p = al_or(
+      xa_air_v_has_attr_p(battrs, "cold"),
+      [&]() -> AlVal {
+        return xa_air_v_has_attr_p(battrs, "pwf-cold");
+      }
+    );
     const auto handler_p = xa_air_v_has_attr_p(battrs, "handler");
     const auto params = al_vec_ref(bpvids, i);
     const auto insts = xa_air_blk_insts(blk);

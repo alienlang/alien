@@ -910,6 +910,8 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
     val hoistBclo = if (pairp(wt2)) wt2.first else null
     val hoistTgt = if (pairp(wt2) && pairp(wt2.second)) wt2.second.first else null
     val kdCtx = if (pairp(wt2) && pairp(wt2.second) && pairp(cddr(wt2))) cddr(wt2).first else null
+    val wt5 = if (pairp(wt2) && pairp(wt2.second) && pairp(cddr(wt2))) cddr(wt2).second else null
+    val ptwFacts = if (pairp(wt5)) wt5.first else null
     val m0 = xaCmodUpd(
         cmodw,
         _code,
@@ -948,7 +950,7 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
     }
     val target = if (hoistTgt == null) xaAirRaTargetX64() else hoistTgt
     val pctx = if (prof == null) null else Pair(xaCmodXcmfuns(m0), topFn)
-    val res = xaAirM4bParFusedChunkLoop(
+    val res = xaAirM4bParFusedChunkLoopEx(
         chunkHfuncs,
         dataKinds,
         fnLblMap,
@@ -964,7 +966,8 @@ fun xaAirM4bParFusedHfuncChunk(task: Any?): Any? {
         emptyMap(),
         null,
         pctx,
-        kdCtx
+        kdCtx,
+        ptwFacts
     )
     val mf = nth(0L, res)
     val csst = nth(1L, res)
@@ -1419,7 +1422,8 @@ fun xaAirM4bFinishHmodPar(cmod0: Any?, topFn: Any?, prof: Any?, hfuncs: Any?, mo
     val uChunks = xaAirLptPartition(uWeighted, nchunks)
     val kUser = xaListLen(uChunks)
     val target = xaAirRaTargetX64()
-    val wopts = listOf(preJitP, prof, bcloTbl, target, kdCtx)
+    val ptwFacts = if (lSp.first == null) null else Pair(xaBeX64ComputeNogcFns(lSp.first), xaBeX64ComputeNhrFns(lSp.first))
+    val wopts = listOf(preJitP, prof, bcloTbl, target, kdCtx, ptwFacts)
     if (preJitP != null) {
         val uTasks = xaAirM4bMkHfnTasks(
             uChunks, 0L, id0, cmodw, dataKinds, fnLblMap, dataMap, topFn, wopts, "hfn",

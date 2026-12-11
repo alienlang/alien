@@ -1171,8 +1171,13 @@
          (tied0-ok (and x64-p (xa-air-ra-bridge-is-x64-2addr-p opstr)
                         (xa-air-ra-bridge-raw-arg0-var-p raw-args)
                         (pairp uses) (pairp def-vids)))
-         (defs (xa-air-ra-bridge-build-defs def-vids 0 vrep-m opstr target call-p nil tied0-ok x64-p 0 0 nil)))
-    (xa-air-ra-mk-minst opstr uses defs clobbers flags)))
+         (defs (xa-air-ra-bridge-build-defs def-vids 0 vrep-m opstr target call-p nil tied0-ok x64-p 0 0 nil))
+         (mop (if (and (equal opstr "l.fix.word")
+                       (let ((ta (xa-air-v-get-attr (xa-air-inst-attrs ins) "tag0")))
+                         (and (not (null ta)) (not (null (cdr ta))))))
+                "l.fix.word.t0"
+                opstr)))
+    (xa-air-ra-mk-minst mop uses defs clobbers flags)))
 
 ;; Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
 (def xa-air-ra-bridge-insts-loop (insts i n vmap vrep-m target acc)

@@ -516,6 +516,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 [[nodiscard]] AlVal xa_air_ra_fast_mark_ec_pairs(auto pairs, auto cross_m);
 [[nodiscard]] AlVal xa_air_ra_chk_adj_ecs(auto ecs, auto m);
+[[nodiscard]] AlVal xa_air_ra_chk_cls(auto v, auto ccm);
 [[nodiscard]] AlVal xa_air_ra_chk_save_slots(auto pairs, auto gc_floor, auto n_gc_slots, auto gc_cap_p, auto owned_m, auto target, auto seen, auto pos, auto errs);
 [[nodiscard]] AlVal xa_air_ra_chk_pairs_raw_sizes(auto pairs, auto m);
 [[nodiscard]] AlVal xa_air_ra_check_result_core(auto mfn, auto target, auto res, auto pr);
@@ -1459,9 +1460,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Checks a location's start-sorted interval list for any overlapping live intervals assigned to the same register or
-/// slot. The one tolerated touch: a block parameter starting exactly where an edge-copy source of it ends (`adj-m` holds
-/// `(param . source)` pairs), which shares the register by making that edge copy a self-move.
-[[nodiscard]] AlVal xa_air_ra_chk_bucket_sorted(auto sorted_ivs, auto prev_iv, auto loc, auto adj_m, auto errs) {
+/// slot. Tolerates an edge-copy boundary touch (`adj-m`) and co-located pure copies of the same class (`ccm`).
+[[nodiscard]] AlVal xa_air_ra_chk_bucket_sorted(auto sorted_ivs, auto prev_iv, auto loc, auto adj_m, auto ccm, auto errs) {
   if (al_is_null(sorted_ivs)) {
     return errs;
   } else {
@@ -1469,12 +1469,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     if ((!al_is_null(prev_iv)) &&
       (al_at_c<2>(cur) <= al_at_c<3>(prev_iv)) &&
       (!((al_at_c<2>(cur) == al_at_c<3>(prev_iv)) &&
-        al_has(adj_m, al_cons(al_at_c<0>(cur), al_at_c<0>(prev_iv)))))) {
+        al_has(adj_m, al_cons(al_at_c<0>(cur), al_at_c<0>(prev_iv))))) &&
+      (!((!al_is_null(ccm)) &&
+        (xa_air_ra_chk_cls(al_at_c<0>(cur), ccm) == xa_air_ra_chk_cls(al_at_c<0>(prev_iv), ccm))))) {
       return xa_air_ra_chk_bucket_sorted(
         al_tail(sorted_ivs),
         al_if((al_at_c<3>(cur) >= al_at_c<3>(prev_iv)), [&]() { return cur; }, [&]() { return prev_iv; }),
         loc,
         adj_m,
+        ccm,
         al_cons(al_cat("overlap at loc ", al_cat(al_format_sexp(loc), al_cat(" between vregs ", al_cat(al_str(al_at_c<0>(prev_iv)), al_cat(" and ", al_str(al_at_c<0>(cur))))))), errs)
       );
     } else {
@@ -1483,6 +1486,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_if((al_is_null(prev_iv) || (al_at_c<3>(cur) >= al_at_c<3>(prev_iv))), [&]() { return cur; }, [&]() { return prev_iv; }),
         loc,
         adj_m,
+        ccm,
         errs
       );
     }
@@ -1530,15 +1534,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Runs non-overlap verification across every physical register and stack slot bucket.
-[[nodiscard]] AlVal xa_air_ra_chk_all_buckets(auto keys, auto buckets, auto adj_m, auto errs) {
+[[nodiscard]] AlVal xa_air_ra_chk_all_buckets(auto keys, auto buckets, auto adj_m, auto ccm, auto errs) {
   if (al_is_null(keys)) {
     return errs;
   } else {
     const auto loc = al_head(keys);
     const auto ivs = al_get(buckets, loc);
     const auto sorted = xa_air_ra_sort(ivs, al_sym("iv-start"));
-    const auto errs1 = xa_air_ra_chk_bucket_sorted(sorted, nullptr, loc, adj_m, errs);
-    return xa_air_ra_chk_all_buckets(al_tail(keys), buckets, adj_m, errs1);
+    const auto errs1 = xa_air_ra_chk_bucket_sorted(sorted, nullptr, loc, adj_m, ccm, errs);
+    return xa_air_ra_chk_all_buckets(al_tail(keys), buckets, adj_m, ccm, errs1);
   }
 }
 
@@ -2591,12 +2595,22 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     );
-    const auto errs1 = [&]() -> AlVal {
+    const auto coloc_p = al_or(
+      sp_p,
+      [&]() -> AlVal {
+        return al_or(
+          call_p,
+          [&]() -> AlVal {
+            return al_or(csp_p, [&]() -> AlVal { return (!((fl & int64_t{32}) == int64_t{0})); });
+          }
+        );
+      }
+    );
+    const auto errs1a = [&]() -> AlVal {
       if (!al_truthy(special_p)) {
         return errs;
       } else {
-        [[maybe_unused]] const auto _x_th_1 = errs;
-        [[maybe_unused]] const auto _x_th_2 = xa_air_ra_chk_precise_vids(
+        return xa_air_ra_chk_precise_vids(
           al_map_keys(live),
           dset,
           sp_p,
@@ -2609,15 +2623,21 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           target,
           counted_p,
           ipos,
-          _x_th_1
+          errs
         );
+      }
+    }();
+    const auto errs1 = [&]() -> AlVal {
+      if (!al_truthy(coloc_p)) {
+        return errs1a;
+      } else {
         return xa_air_ra_chk_coloc(
           al_map_keys(live),
           xa_air_ra_chk_live_kill(defs, live),
           occ,
           loc_map,
           ipos,
-          _x_th_2
+          errs1a
         );
       }
     }();
@@ -3127,6 +3147,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_map_keys(buckets),
     buckets,
     xa_air_ra_chk_adj_blks(al_at_c<3>(mfn), int64_t{0}, al_len(al_at_c<3>(mfn)), AlMap{}),
+    xa_air_ra_chk_cc_roots(mfn, order),
     errs10
   );
   const auto errs12 = xa_air_ra_chk_moves_flags(

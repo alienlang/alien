@@ -1093,6 +1093,8 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 	hoistBclo := func() any { if pairp(wt2) { return alHead(wt2) }; return nil }()
 	hoistTgt := func() any { if (pairp(wt2) && pairp(alTail(wt2))) { return alHead(alTail(wt2)) }; return nil }()
 	kdCtx := func() any { if (pairp(wt2) && pairp(alTail(wt2)) && pairp(alTail(alTail(wt2)))) { return alHead(alTail(alTail(wt2))) }; return nil }()
+	wt5 := func() any { if (pairp(wt2) && pairp(alTail(wt2)) && pairp(alTail(alTail(wt2)))) { return alTail(alTail(alTail(wt2))) }; return nil }()
+	ptwFacts := func() any { if pairp(wt5) { return alHead(wt5) }; return nil }()
 	m0 := xaCmodUpd(
 		cmodw,
 		_code,
@@ -1127,7 +1129,7 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 	}()
 	target := func() any { if (hoistTgt == nil) { return xaAirRaTargetX64() }; return hoistTgt }()
 	pctx := func() any { if (prof == nil) { return nil }; return alCons(xaCmodXcmfuns(m0), topFn) }()
-	res := xaAirM4bParFusedChunkLoop(
+	res := xaAirM4bParFusedChunkLoopEx(
 		chunkHfuncs,
 		dataKinds,
 		fnLblMap,
@@ -1144,6 +1146,7 @@ func xaAirM4bParFusedHfuncChunk(task any) any {
 		nil,
 		pctx,
 		kdCtx,
+		ptwFacts,
 	)
 	mf := nth(0, res)
 	csst := nth(1, res)
@@ -1605,7 +1608,8 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	uChunks := xaAirLptPartition(uWeighted, nchunks)
 	kUser := xaListLen(uChunks)
 	target := xaAirRaTargetX64()
-	wopts := []any{preJitP, prof, bcloTbl, target, kdCtx}
+	ptwFacts := func() any { if (alHead(lSp) == nil) { return nil }; return alCons(xaBeX64ComputeNogcFns(alHead(lSp)), xaBeX64ComputeNhrFns(alHead(lSp))) }()
+	wopts := []any{preJitP, prof, bcloTbl, target, kdCtx, ptwFacts}
 	if alTruthy(preJitP) {
 		uTasks := xaAirM4bMkHfnTasks(
 			uChunks,

@@ -796,19 +796,46 @@
           (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
             (xa-par-reset-code new-mod) nsst nsdefs target nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx))))))
 
-;; Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
-;; 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
+;; Union two optional string-set maps (`a` and `b`), returning nil when both are empty.
+(def- xa-air-m4b-union-sets (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    (t (xa-air-m4b-union-keys (map-keys b) a))))
+
+(def- xa-air-m4b-union-keys (ks acc)
+  (if (null ks) acc (xa-air-m4b-union-keys (cdr ks) (put acc (car ks) t))))
+
+;; Merge chunk-local `nhr-ctx` with precomputed whole-PTW `nhr-m` (`nil` or map).
+(def- xa-air-m4b-merge-nhr-ctx (nhr-ctx ptw-nhr target)
+  (cond
+    ((null ptw-nhr) nhr-ctx)
+    ((and (pairp nhr-ctx) (xa-cmod-map-p (car nhr-ctx)))
+     (cons (xa-air-m4b-union-sets (car nhr-ctx) ptw-nhr) (cdr nhr-ctx)))
+    (t (cons ptw-nhr (xa-air-ra-target-x64-for-nhr target)))))
+
+;; Fused M4b worker inner loop with optional precomputed whole-PTW `(ptw-nogc . ptw-nhr)` facts.
+(def xa-air-m4b-par-fused-chunk-loop-ex (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
+                                         jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx ptw-facts)
+  (let ((ptw-nogc (if (pairp ptw-facts) (car ptw-facts) nil))
+        (ptw-nhr (if (pairp ptw-facts) (cdr ptw-facts) nil)))
+    (if (fx> (xa-list-len hfuncs) 128)
+      (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
+        (if (null ptw-nhr) (cons 'local (xa-air-ra-target-x64-for-nhr target))
+          (cons ptw-nhr (xa-air-ra-target-x64-for-nhr target)))
+        jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
+      (let* ((lr (xa-air-m4b-par-fused-lower-loop hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx nil))
+             (lfuncs (nth 0 lr))
+             (nogc-fns (xa-air-m4b-union-sets (xa-be-x64-compute-nogc-fns lfuncs) ptw-nogc))
+             (nhr-ctx (xa-air-m4b-merge-nhr-ctx (xa-be-x64-mk-nhr-ctx lfuncs target) ptw-nhr target))
+             (br (xa-air-m4b-par-fused-be-loop lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)))
+        (list (nth 0 br) (nth 1 br) (nth 2 br) (nth 1 lr) (nth 2 lr) (nth 3 lr) (nth 4 lr))))))
+
+;; Fused M4b worker inner loop (wrapper without precomputed PTW facts).
 (def xa-air-m4b-par-fused-chunk-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
                                       jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
-  (if (fx> (xa-list-len hfuncs) 32)
-    (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
-      (cons 'local (xa-air-ra-target-x64-for-nhr target)) jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
-    (let* ((lr (xa-air-m4b-par-fused-lower-loop hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx nil))
-           (lfuncs (nth 0 lr))
-           (nogc-fns (xa-be-x64-compute-nogc-fns lfuncs))
-           (nhr-ctx (xa-be-x64-mk-nhr-ctx lfuncs target))
-           (br (xa-air-m4b-par-fused-be-loop lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)))
-      (list (nth 0 br) (nth 1 br) (nth 2 br) (nth 1 lr) (nth 2 lr) (nth 3 lr) (nth 4 lr)))))
+  (xa-air-m4b-par-fused-chunk-loop-ex hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
+    jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx nil))
 
 ;; Whether source-level instrumentation requires preserving M4b calls as written.
 (def xa-air-m4b-no-inline-p (cmod prof)

@@ -2110,6 +2110,7 @@ def xa_air_ra_op_hint_kind(op, x64_p, one_use_p):
         if (al_truthy(one_use_p) and
             (n >= 10) and
             ((al_num_eq(c, 118) and (al_equal(op, "l.val.bits") or al_equal(op, "l.val.from.i64"))) or
+                (al_num_eq(c, 102) and al_equal(op, "l.fix.word.t0")) or
                 (al_num_eq(c, 105) and al_equal(op, "l.i64.to.ptr")) or
                 (al_num_eq(c, 112) and al_equal(op, "l.ptr.to.i64")))):
             return 4
@@ -2158,7 +2159,13 @@ def xa_air_ra_copy_op_p(op):
             al_bool(al_num_eq(al_at(op, 0), 108)) and
             (
                 al_equal(op, "l.i64.to.ptr") or
-                (al_equal(op, "l.ptr.to.i64") or (al_equal(op, "l.val.bits") or al_equal(op, "l.val.from.i64")))
+                (
+                    al_equal(op, "l.ptr.to.i64") or
+                    (
+                        al_equal(op, "l.val.bits") or
+                        (al_equal(op, "l.val.from.i64") or al_equal(op, "l.fix.word.t0"))
+                    )
+                )
             )
         )
     )
