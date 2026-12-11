@@ -346,7 +346,15 @@
         (chk "R1 C2 bfrange destination over 4 bytes" (equal (cmap-text "1 beginbfrange\n<01> <02> <00410042004300440045>\nendbfrange" "BT /F1 12 Tf 72 700 Td <0102> Tj ET")
                                                              "ABCDEABCDF"))
         (chk "R1 C2 bfchar destination over 64 bytes ignored" (equal (cmap-text (cat "1 beginbfchar\n<41> <" (rep "0042" 40) ">\nendbfchar") "BT /F1 12 Tf 72 700 Td (A) Tj ET") "A"))
-        (chk "R1 L bfrange array entries decode like bfchar" (equal (cmap-text "1 beginbfrange\n<01> <02> [<41> <0042>]\nendbfrange" "BT /F1 12 Tf 72 700 Td <0102> Tj ET") "AB"))))
+        (chk "R1 L bfrange array entries decode like bfchar" (equal (cmap-text "1 beginbfrange\n<01> <02> [<41> <0042>]\nendbfrange" "BT /F1 12 Tf 72 700 Td <0102> Tj ET") "AB"))
+        (chk "O(1) stack on 15,000-escape PDF literal string"
+             (match (po/parse-object (cat "(" (rep "\\n" 15000) ")"))
+               ((r/Ok (po/PStr v)) (and (fx= (len v) 15000) (fx= (byte v 0) 10) (fx= (byte v 14999) 10)))
+               (_ nil)))
+        (chk "O(1) stack on 15,000-row PNG Up predictor"
+             (match (pf/png-unpredict (rep (cat (bytes-byte 2) (bytes-byte 1)) 15000) 1 1 8 100000)
+               ((r/Ok out) (and (fx= (len out) 15000) (fx= (byte out 0) 1) (fx= (byte out 14999) 152)))
+               (_ nil)))))
 
 ;; Entry point: every check must pass.
 (def main () -> str
