@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 266 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 267 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4392,9 +4392,20 @@ def xa_air_opt_l_fns_pre_loop(fns, acc):
     else:
         return xa_air_opt_l_fns_pre_loop(tail(fns), cons(xa_air_opt_l_fn_pre(head(fns)), acc))
 
-# Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+# Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+# local
+def xa_air_wproof_l_check_pre_ipa(fns, acc):
+    if (fns is None):
+        return reverse(acc)
+    else:
+        fn = head(fns)
+        return xa_air_wproof_l_check_pre_ipa(tail(fns), cons((fn if (xa_air_wproof_calls_of(fn) is None) else xa_air_wproof_l_check(fn)), acc))
+
+# Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+# before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 def xa_air_ptw_post_fns_data(fns, mod_data):
-    fns1 = xa_air_ipa_len_range_l_mod(fns, mod_data)
+    fns0 = xa_air_wproof_l_check_pre_ipa(fns, None)
+    fns1 = xa_air_ipa_len_range_l_mod(fns0, mod_data)
     fns2 = xa_air_ipa_svnm_promote_x64(fns1)
     return xa_air_ptw_post_fns(fns2, None)
 

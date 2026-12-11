@@ -2410,7 +2410,8 @@ fun xaAirWproofSelftest(): Any? {
             )
         )).first) == null),
         Pair("bounds", xaAirWproofStBoundsP()),
-        Pair("peer-drop", xaAirWproofStPeerDropP())
+        Pair("peer-drop", xaAirWproofStPeerDropP()),
+        Pair("ipa-partner", xaAirWproofIpaStP())
     )
     return xaAirWproofStFails(cs, null)
 }

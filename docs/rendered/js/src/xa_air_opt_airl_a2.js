@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 183 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3057,7 +3057,7 @@ function xaAirIpa2ScanData(stk, escM) {
   }
 }
 
-/** Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped. */
+/** Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped. */
 // local
 function xaAirIpa2EscOps(ops, escM) {
   if ((ops === null)) {
@@ -3066,7 +3066,10 @@ function xaAirIpa2EscOps(ops, escM) {
     const op = head(ops);
     const tg = (pairp(op) ? head(op) : null);
     if (al_eq(tg, sym("imm-sym"))) {
-      return xaAirIpa2EscOps(tail(ops), mapPut(escM, al_str(nth(1n, op)), true));
+      const s = al_str(nth(1n, op));
+      const pt = xaAirWproofPartner(s);
+      const e1 = mapPut(escM, s, true);
+      return xaAirIpa2EscOps(tail(ops), ((pt === null) ? e1 : mapPut(e1, pt, true)));
     } else if (al_eq(tg, sym("blk-ref"))) {
       return xaAirIpa2EscOps(xaAppendFast(nth(2n, op), tail(ops)), escM);
     } else if (al_eq(tg, sym("sw-arm"))) {
@@ -3284,6 +3287,24 @@ function xaAirIpaPlCheckArgs(args, keyPfx, idx, arity, lm, m, chg) {
   }
 }
 
+/** Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner. */
+// local
+function xaAirIpaPlCheckSite(tgt, args, cands, lm, nppl, chg) {
+  const cfn = (cands.get(tgt) ?? null);
+  const pr1 = (
+    (cfn === null)
+      ? cons(nppl, chg)
+      : xaAirIpaPlCheckArgs(args, (tgt + ":"), 0n, xaListLen(xaAirFnParams(cfn)), lm, nppl, chg)
+  );
+  const pt = xaAirWproofPartner(tgt);
+  const pfn = ((pt === null) ? null : (cands.get(pt) ?? null));
+  if ((pfn === null)) {
+    return pr1;
+  } else {
+    return xaAirIpaPlCheckArgs(args, (pt + ":"), 0n, xaListLen(xaAirFnParams(pfn)), lm, head(pr1), tail(pr1));
+  }
+}
+
 /** Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`. */
 // local
 /** @param {bigint} i @param {bigint} n */
@@ -3303,11 +3324,7 @@ function xaAirIpaPlInsts(insts, i, n, cands, rpl, lm, nppl, chg) {
     );
     const tgt = (al_truthy(isCall) ? al_str(xaAirVOpArg1(head(args))) : null);
     const cfn = ((tgt === null) ? null : (cands.get(tgt) ?? null));
-    const pr = (
-      (cfn === null)
-        ? cons(nppl, chg)
-        : xaAirIpaPlCheckArgs(tail(args), (tgt + ":"), 0n, xaListLen(xaAirFnParams(cfn)), lm, nppl, chg)
-    );
+    const pr = ((tgt === null) ? cons(nppl, chg) : xaAirIpaPlCheckSite(tgt, tail(args), cands, lm, nppl, chg));
     const isPl = ((!al_truthy(one)) ? null : ((al_equal(op, "h.const") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-nil"))) ? true : ((al_equal(op, "h.cons") && pairp(args) && pairp(tail(args))) ? xaAirIpaPlOpP(nth(1n, args), lm) : (((al_equal(op, "h.cdr") || al_equal(op, "h.refine")) && pairp(args)) ? xaAirIpaPlOpP(head(args), lm) : ((!(cfn === null)) ? al_bool((!((rpl.get(tgt) ?? null) === null))) : null)))));
     return xaAirIpaPlInsts(insts, al_wrap((i + 1n)), n, cands, rpl, (al_truthy(isPl) ? mapPut(lm, d0, true) : lm), head(pr), tail(pr));
   }
@@ -3369,11 +3386,7 @@ function xaAirIpaPlBlk(fn, b, cands, ppl, rpl, bpl, nppl, nrpl, nbpl, chg, lm) {
   );
   const tgt = (al_truthy(isTc) ? al_str(xaAirVOpArg1(head(targs))) : null);
   const cfn = ((tgt === null) ? null : (cands.get(tgt) ?? null));
-  const tcPr = (
-    (cfn === null)
-      ? cons(np2, ch2)
-      : xaAirIpaPlCheckArgs(tail(targs), (tgt + ":"), 0n, xaListLen(xaAirFnParams(cfn)), lm1, np2, ch2)
-  );
+  const tcPr = ((tgt === null) ? cons(np2, ch2) : xaAirIpaPlCheckSite(tgt, tail(targs), cands, lm1, np2, ch2));
   const wasR = al_bool((!((nrpl.get(nm) ?? null) === null)));
   const badR = (
     al_truthy(wasR)
@@ -4052,6 +4065,27 @@ function xaAirIpaLrMergeCall(tgt, blkEdgeP, args, ps, idx, lm, vrm, nplen, nprng
   }
 }
 
+/**
+ * Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+ * later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+ */
+// local
+function xaAirIpaLrMergeSite(tgt, args, cands, lm, vrm, nplen, nprng, widenP, chg) {
+  const cfn = (cands.get(tgt) ?? null);
+  const mr1 = (
+    (cfn === null)
+      ? [nplen, nprng, chg]
+      : xaAirIpaLrMergeCall(tgt, null, args, xaAirFnParams(cfn), 0n, lm, vrm, nplen, nprng, widenP, chg)
+  );
+  const pt = xaAirWproofPartner(tgt);
+  const pfn = ((pt === null) ? null : (cands.get(pt) ?? null));
+  if ((pfn === null)) {
+    return mr1;
+  } else {
+    return xaAirIpaLrMergeCall(pt, null, args, xaAirFnParams(pfn), 0n, lm, vrm, nth(0n, mr1), nth(1n, mr1), widenP, nth(2n, mr1));
+  }
+}
+
 /** Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA. */
 // local
 /** @param {bigint} i @param {bigint} n */
@@ -4072,9 +4106,9 @@ function xaAirIpaLrInsts(insts, i, n, valtbl, cands, rlenM, lm, rm, vrm, vbitsM,
     const tgt = (al_truthy(isCall) ? al_str(xaAirVOpArg1(head(args))) : null);
     const cfn = ((tgt === null) ? null : (cands.get(tgt) ?? null));
     const mr = (
-      (cfn === null)
+      (tgt === null)
         ? [nplen, nprng, chg]
-        : xaAirIpaLrMergeCall(tgt, null, tail(args), xaAirFnParams(cfn), 0n, lm, vrm, nplen, nprng, widenP, chg)
+        : xaAirIpaLrMergeSite(tgt, tail(args), cands, lm, vrm, nplen, nprng, widenP, chg)
     );
     const lm1 = ((!al_truthy(one)) ? lm : ((al_equal(op, "call.rt") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym"))) ? (() => {
       const rtn = al_str(xaAirVOpArg1(head(args)));
@@ -4408,11 +4442,7 @@ function xaAirIpaLrFnRpo(fn, rpo, pi, cands, plen, rlen, blen, prng, brng, predS
       al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))) {
       const tgt = al_str(xaAirVOpArg1(head(targs)));
       const cfn = (cands.get(tgt) ?? null);
-      const mr = (
-        (cfn === null)
-          ? [np1, npr1, ch1]
-          : xaAirIpaLrMergeCall(tgt, null, tail(targs), xaAirFnParams(cfn), 0n, lm1, vrm1, np1, npr1, widenP, ch1)
-      );
+      const mr = xaAirIpaLrMergeSite(tgt, tail(targs), cands, lm1, vrm1, np1, npr1, widenP, ch1);
       const oldRl = (nrlen.get(nm) ?? null);
       const newRl = (
         cands.has(nm)
@@ -4826,6 +4856,17 @@ function xaAirIpaSvnmX64RtOkP(rtn) {
   );
 }
 
+/** Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`. */
+// local
+function xaAirIpaSvnmAddDep(tgt, deps) {
+  const pt = xaAirWproofPartner(tgt);
+  if ((pt === null)) {
+    return cons(tgt, deps);
+  } else {
+    return cons(pt, cons(tgt, deps));
+  }
+}
+
 /**
  * Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
  * non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
@@ -4841,7 +4882,7 @@ function xaAirIpaSvnmX64Insts(insts, i, n, deps) {
     const args = xaAirInstArgs(ins);
     if ((al_equal(op, "call") || al_equal(op, "call.u"))) {
       if ((pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))) {
-        return xaAirIpaSvnmX64Insts(insts, al_wrap((i + 1n)), n, cons(al_str(xaAirVOpArg1(head(args))), deps));
+        return xaAirIpaSvnmX64Insts(insts, al_wrap((i + 1n)), n, xaAirIpaSvnmAddDep(al_str(xaAirVOpArg1(head(args))), deps));
       } else {
         return sym("bad");
       }
@@ -4898,7 +4939,7 @@ function xaAirIpaSvnmX64Blks(blks, b, nb, deps) {
     const targs = ((tm === null) ? null : xaAirTermArgs(tm));
     const d2 = (al_eq(d1, sym("bad")) ? sym("bad") : ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) ? (
       (pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
-        ? cons(al_str(xaAirVOpArg1(head(targs))), d1)
+        ? xaAirIpaSvnmAddDep(al_str(xaAirVOpArg1(head(targs))), d1)
         : sym("bad")
     ) : ((al_equal(top, "ret") && (xaListLen(targs) <= 1n)) ? d1 : ((al_equal(top, "jump") ||
       al_equal(top, "br") ||

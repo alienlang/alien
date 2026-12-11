@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 261 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4405,7 +4405,7 @@ pub fn xa_air_l_tag_mod_locals(fns: Val, cmod: Val, tfn: Val, cb_map: Val) -> Va
     xa_air_l_tag_mod_locals_loop(fns, locals, exports, expc_m, cb_set, tfn, None)
 }
 
-/// Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist).
+/// Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped.
 // local
 fn xa_air_opt_kd_mark_esc_ops(stk: Val, esc_m: Val) -> Val {
     if stk.is_none() {
@@ -4415,7 +4415,10 @@ fn xa_air_opt_kd_mark_esc_ops(stk: Val, esc_m: Val) -> Val {
         let r = tail(stk);
         let tg = xa_air_v_op_tag(a);
         if al_eq(tg, sym("imm-sym")) {
-            xa_air_opt_kd_mark_esc_ops(r, map_put(esc_m, xa_air_v_op_arg1(a).to_string(), true))
+            let s = xa_air_v_op_arg1(a).to_string();
+            let pt = xa_air_wproof_partner(s);
+            let e1 = map_put(esc_m, s, true);
+            xa_air_opt_kd_mark_esc_ops(r, (if pt.is_none() { e1 } else { map_put(e1, pt, true) }))
         } else if al_eq(tg, sym("blk-ref")) {
             xa_air_opt_kd_mark_esc_ops(xa_append_fast(xa_air_v_op_arg2(a), r), esc_m)
         } else if al_eq(tg, sym("sw-arm")) {
@@ -4514,18 +4517,30 @@ fn xa_air_opt_kd_join_tuples(a: Val, b: Val, acc: Val) -> Val {
     }
 }
 
-/// Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`.
+/// Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`.
 // local
-fn xa_air_opt_kd_add_seed(tgt: Val, tup: Val, seed_m: Val) -> Val {
+fn xa_air_opt_kd_add_one(tgt: Val, tup: Val, seed_m: Val) -> Val {
     if (!seed_m.contains_key(tgt)) {
         map_put(seed_m, tgt, tup)
     } else {
         let old = seed_m.get(tgt);
-        if (xa_list_len(old) == xa_list_len(tup)) {
+        if ((!(al_eq(old, sym("bad")))) && (xa_list_len(old) == xa_list_len(tup))) {
             map_put(seed_m, tgt, xa_air_opt_kd_join_tuples(old, tup, None))
         } else {
             map_put(seed_m, tgt, sym("bad"))
         }
+    }
+}
+
+/// Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol).
+// local
+fn xa_air_opt_kd_add_seed(tgt: Val, tup: Val, seed_m: Val) -> Val {
+    let sm1 = xa_air_opt_kd_add_one(tgt, tup, seed_m);
+    let pt = xa_air_wproof_partner(tgt);
+    if pt.is_none() {
+        sm1
+    } else {
+        xa_air_opt_kd_add_one(pt, tup, sm1)
     }
 }
 

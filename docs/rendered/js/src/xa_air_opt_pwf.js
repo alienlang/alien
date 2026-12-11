@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 260 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 261 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4538,7 +4538,7 @@ function xaAirLTagModLocals(fns, cmod, tfn, cbMap) {
   return xaAirLTagModLocalsLoop(fns, locals, exports, expcM, cbSet, tfn, null);
 }
 
-/** Mark any `imm-sym` in operand worklist `stk` as escaped in `esc-m` (tail-recursive worklist). */
+/** Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) in operand worklist `stk` as escaped. */
 // local
 function xaAirOptKdMarkEscOps(stk, escM) {
   if ((stk === null)) {
@@ -4548,7 +4548,10 @@ function xaAirOptKdMarkEscOps(stk, escM) {
     const r = tail(stk);
     const tg = xaAirVOpTag(a);
     if (al_eq(tg, sym("imm-sym"))) {
-      return xaAirOptKdMarkEscOps(r, mapPut(escM, al_str(xaAirVOpArg1(a)), true));
+      const s = al_str(xaAirVOpArg1(a));
+      const pt = xaAirWproofPartner(s);
+      const e1 = mapPut(escM, s, true);
+      return xaAirOptKdMarkEscOps(r, ((pt === null) ? e1 : mapPut(e1, pt, true)));
     } else if (al_eq(tg, sym("blk-ref"))) {
       return xaAirOptKdMarkEscOps(xaAppendFast(xaAirVOpArg2(a), r), escM);
     } else if (al_eq(tg, sym("sw-arm"))) {
@@ -4645,18 +4648,30 @@ function xaAirOptKdJoinTuples(a, b, acc) {
   }
 }
 
-/** Record one external direct call to `tgt` with evaluated arg tuple `tup` into `seed-m`. */
+/** Record one direct call's evaluated arg tuple `tup` into `seed-m` under `tgt`. */
 // local
-function xaAirOptKdAddSeed(tgt, tup, seedM) {
+function xaAirOptKdAddOne(tgt, tup, seedM) {
   if ((!seedM.has(tgt))) {
     return mapPut(seedM, tgt, tup);
   } else {
     const old = (seedM.get(tgt) ?? null);
-    if ((xaListLen(old) === xaListLen(tup))) {
+    if (((!(al_eq(old, sym("bad")))) && (xaListLen(old) === xaListLen(tup)))) {
       return mapPut(seedM, tgt, xaAirOptKdJoinTuples(old, tup, null));
     } else {
       return mapPut(seedM, tgt, sym("bad"));
     }
+  }
+}
+
+/** Record one external direct call to `tgt` (and its checked wproof fallback partner, if `tgt` is a worker symbol). */
+// local
+function xaAirOptKdAddSeed(tgt, tup, seedM) {
+  const sm1 = xaAirOptKdAddOne(tgt, tup, seedM);
+  const pt = xaAirWproofPartner(tgt);
+  if ((pt === null)) {
+    return sm1;
+  } else {
+    return xaAirOptKdAddOne(pt, tup, sm1);
   }
 }
 

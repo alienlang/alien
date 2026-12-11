@@ -3176,6 +3176,7 @@ func xaAirWproofSelftest() any {
 		)) == nil)),
 		alCons("bounds", xaAirWproofStBoundsP()),
 		alCons("peer-drop", xaAirWproofStPeerDropP()),
+		alCons("ipa-partner", xaAirWproofIpaStP()),
 	}
 	return xaAirWproofStFails(cs, nil)
 }

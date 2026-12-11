@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3059,7 +3059,7 @@ pub fn xa_air_ipa2_scan_data(stk: Val, esc_m: Val) -> Val {
     }
 }
 
-/// Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+/// Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 // local
 fn xa_air_ipa2_esc_ops(ops: Val, esc_m: Val) -> Val {
     if ops.is_none() {
@@ -3068,7 +3068,10 @@ fn xa_air_ipa2_esc_ops(ops: Val, esc_m: Val) -> Val {
         let op = head(ops);
         let tg = (if pairp(op) { head(op) } else { None });
         if al_eq(tg, sym("imm-sym")) {
-            xa_air_ipa2_esc_ops(tail(ops), map_put(esc_m, (nth(1, op)).to_string(), true))
+            let s = (nth(1, op)).to_string();
+            let pt = xa_air_wproof_partner(s);
+            let e1 = map_put(esc_m, s, true);
+            xa_air_ipa2_esc_ops(tail(ops), (if pt.is_none() { e1 } else { map_put(e1, pt, true) }))
         } else if al_eq(tg, sym("blk-ref")) {
             xa_air_ipa2_esc_ops(xa_append_fast(nth(2, op), tail(ops)), esc_m)
         } else if al_eq(tg, sym("sw-arm")) {
@@ -3294,6 +3297,24 @@ fn xa_air_ipa_pl_check_args(args: Val, key_pfx: Val, idx: i64, arity: i64, lm: V
     }
 }
 
+/// Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+// local
+fn xa_air_ipa_pl_check_site(tgt: Val, args: Val, cands: Val, lm: Val, nppl: Val, chg: Val) -> Val {
+    let cfn = cands.get(tgt);
+    let pr1 = if cfn.is_none() {
+        cons(nppl, chg)
+    } else {
+        xa_air_ipa_pl_check_args(args, concat(tgt, ":"), 0, xa_list_len(xa_air_fn_params(cfn)), lm, nppl, chg)
+    };
+    let pt = xa_air_wproof_partner(tgt);
+    let pfn = (if pt.is_none() { None } else { cands.get(pt) });
+    if pfn.is_none() {
+        pr1
+    } else {
+        xa_air_ipa_pl_check_args(args, concat(pt, ":"), 0, xa_list_len(xa_air_fn_params(pfn)), lm, head(pr1), tail(pr1))
+    }
+}
+
 /// Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 // local
 fn xa_air_ipa_pl_insts(insts: Val, i: i64, n: i64, cands: Val, rpl: Val, lm: Val, nppl: Val, chg: Val) -> Val {
@@ -3312,10 +3333,10 @@ fn xa_air_ipa_pl_insts(insts: Val, i: i64, n: i64, cands: Val, rpl: Val, lm: Val
         );
         let tgt = (if al_truthy(&(is_call)) { xa_air_v_op_arg1(head(args)).to_string() } else { None });
         let cfn = (if tgt.is_none() { None } else { cands.get(tgt) });
-        let pr = if cfn.is_none() {
+        let pr = if tgt.is_none() {
             cons(nppl, chg)
         } else {
-            xa_air_ipa_pl_check_args(tail(args), concat(tgt, ":"), 0, xa_list_len(xa_air_fn_params(cfn)), lm, nppl, chg)
+            xa_air_ipa_pl_check_site(tgt, tail(args), cands, lm, nppl, chg)
         };
         let is_pl = (if (!al_truthy(&(one))) { None } else { (if ((op == "h.const") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-nil"))) { true } else { (if ((op == "h.cons") && pairp(args) && pairp(tail(args))) { xa_air_ipa_pl_op_p(nth(1, args), lm) } else { (if (((op == "h.cdr") || (op == "h.refine")) && pairp(args)) { xa_air_ipa_pl_op_p(head(args), lm) } else { (if (!cfn.is_none()) { (!rpl.get(tgt).is_none()) } else { None }) }) }) }) });
         xa_air_ipa_pl_insts(insts, al_wrap((i + 1)), n, cands, rpl, (if al_truthy(&(is_pl)) { map_put(lm, d0, true) } else { lm }), head(pr), tail(pr))
@@ -3382,10 +3403,10 @@ fn xa_air_ipa_pl_blk(fn_: Val, b: Val, cands: Val, ppl: Val, rpl: Val, bpl: Val,
     );
     let tgt = (if al_truthy(&(is_tc)) { xa_air_v_op_arg1(head(targs)).to_string() } else { None });
     let cfn = (if tgt.is_none() { None } else { cands.get(tgt) });
-    let tc_pr = if cfn.is_none() {
+    let tc_pr = if tgt.is_none() {
         cons(np2, ch2)
     } else {
-        xa_air_ipa_pl_check_args(tail(targs), concat(tgt, ":"), 0, xa_list_len(xa_air_fn_params(cfn)), lm1, np2, ch2)
+        xa_air_ipa_pl_check_site(tgt, tail(targs), cands, lm1, np2, ch2)
     };
     let was_r = (!nrpl.get(nm).is_none());
     let bad_r = if al_truthy(&(was_r)) {
@@ -4068,6 +4089,25 @@ fn xa_air_ipa_lr_merge_call(tgt: Val, blk_edge_p: Val, args: Val, ps: Val, idx: 
     }
 }
 
+/// Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+/// later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+// local
+fn xa_air_ipa_lr_merge_site(tgt: Val, args: Val, cands: Val, lm: Val, vrm: Val, nplen: Val, nprng: Val, widen_p: Val, chg: Val) -> Val {
+    let cfn = cands.get(tgt);
+    let mr1 = if cfn.is_none() {
+        vec![nplen, nprng, chg]
+    } else {
+        xa_air_ipa_lr_merge_call(tgt, None, args, xa_air_fn_params(cfn), 0, lm, vrm, nplen, nprng, widen_p, chg)
+    };
+    let pt = xa_air_wproof_partner(tgt);
+    let pfn = (if pt.is_none() { None } else { cands.get(pt) });
+    if pfn.is_none() {
+        mr1
+    } else {
+        xa_air_ipa_lr_merge_call(pt, None, args, xa_air_fn_params(pfn), 0, lm, vrm, nth(0, mr1), nth(1, mr1), widen_p, nth(2, mr1))
+    }
+}
+
 /// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 // local
 fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, rlen_m: Val, lm: Val, rm: Val, vrm: Val, vbits_m: Val, addk_m: Val, cmp_m: Val, nplen: Val, nprng: Val, widen_p: Val, chg: Val) -> Val {
@@ -4086,10 +4126,10 @@ fn xa_air_ipa_lr_insts(insts: Val, i: i64, n: i64, valtbl: Val, cands: Val, rlen
         );
         let tgt = (if al_truthy(&(is_call)) { xa_air_v_op_arg1(head(args)).to_string() } else { None });
         let cfn = (if tgt.is_none() { None } else { cands.get(tgt) });
-        let mr = if cfn.is_none() {
+        let mr = if tgt.is_none() {
             vec![nplen, nprng, chg]
         } else {
-            xa_air_ipa_lr_merge_call(tgt, None, tail(args), xa_air_fn_params(cfn), 0, lm, vrm, nplen, nprng, widen_p, chg)
+            xa_air_ipa_lr_merge_site(tgt, tail(args), cands, lm, vrm, nplen, nprng, widen_p, chg)
         };
         let lm1 = (if (!al_truthy(&(one))) { lm } else { (if ((op == "call.rt") && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) { {
             let rtn = xa_air_v_op_arg1(head(args)).to_string();
@@ -4415,11 +4455,7 @@ fn xa_air_ipa_lr_fn_rpo(fn_: Val, rpo: Val, pi: Val, cands: Val, plen: Val, rlen
             al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
             let tgt = xa_air_v_op_arg1(head(targs)).to_string();
             let cfn = cands.get(tgt);
-            let mr = if cfn.is_none() {
-                vec![np1, npr1, ch1]
-            } else {
-                xa_air_ipa_lr_merge_call(tgt, None, tail(targs), xa_air_fn_params(cfn), 0, lm1, vrm1, np1, npr1, widen_p, ch1)
-            };
+            let mr = xa_air_ipa_lr_merge_site(tgt, tail(targs), cands, lm1, vrm1, np1, npr1, widen_p, ch1);
             let old_rl = nrlen.get(nm);
             let new_rl = if cands.contains_key(nm) {
                 xa_air_ipa_lr_len_meet(old_rl, (if cfn.is_none() { sym("bot") } else { rlen.get(tgt) }))
@@ -4852,6 +4888,17 @@ fn xa_air_ipa_svnm_x64_rt_ok_p(rtn: Val) -> Val {
     )
 }
 
+/// Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+// local
+fn xa_air_ipa_svnm_add_dep(tgt: Val, deps: Val) -> Val {
+    let pt = xa_air_wproof_partner(tgt);
+    if pt.is_none() {
+        cons(tgt, deps)
+    } else {
+        cons(pt, cons(tgt, deps))
+    }
+}
+
 /// Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 /// non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 // local
@@ -4864,7 +4911,7 @@ fn xa_air_ipa_svnm_x64_insts(insts: Val, i: i64, n: i64, deps: Val) -> Val {
         let args = xa_air_inst_args(ins);
         if ((op == "call") || (op == "call.u")) {
             if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
-                xa_air_ipa_svnm_x64_insts(insts, al_wrap((i + 1)), n, cons(xa_air_v_op_arg1(head(args)).to_string(), deps))
+                xa_air_ipa_svnm_x64_insts(insts, al_wrap((i + 1)), n, xa_air_ipa_svnm_add_dep(xa_air_v_op_arg1(head(args)).to_string(), deps))
             } else {
                 sym("bad")
             }
@@ -4916,7 +4963,7 @@ fn xa_air_ipa_svnm_x64_blks(blks: Val, b: i64, nb: i64, deps: Val) -> Val {
         let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
         let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
         let d2 = (if al_eq(d1, sym("bad")) { sym("bad") } else { (if ((top == "tailcall") || (top == "tailcall.u")) { if (pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
-            cons(xa_air_v_op_arg1(head(targs)).to_string(), d1)
+            xa_air_ipa_svnm_add_dep(xa_air_v_op_arg1(head(targs)).to_string(), d1)
         } else {
             sym("bad")
         } } else { (if ((top == "ret") && (xa_list_len(targs) <= 1)) { d1 } else { (if ((top == "jump") ||

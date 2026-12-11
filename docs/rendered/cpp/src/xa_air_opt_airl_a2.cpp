@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 183 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4089,7 +4089,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Mark any `imm-sym` inside operand list `ops` (recursing into `blk-ref`/`sw-arm`) as escaped.
+/// Mark any `imm-sym` (and its checked wproof partner, if a worker symbol) inside operand list `ops` as escaped.
 // local
 [[nodiscard]] AlVal xa_air_ipa2_esc_ops(auto ops, auto esc_m) {
   if (al_is_null(ops)) {
@@ -4098,7 +4098,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto op = al_head(ops);
     const auto tg = al_if(al_is_pair(op), [&]() { return al_head(op); }, [&]() { return nullptr; });
     if (al_eq(tg, al_sym("imm-sym"))) {
-      return xa_air_ipa2_esc_ops(al_tail(ops), al_put(esc_m, al_str(al_nth(int64_t{1}, op)), true));
+      const auto s = al_str(al_nth(int64_t{1}, op));
+      const auto pt = xa_air_wproof_partner(s);
+      const auto e1 = al_put(esc_m, s, true);
+      return xa_air_ipa2_esc_ops(
+        al_tail(ops),
+        al_if(al_is_null(pt), [&]() { return e1; }, [&]() { return al_put(e1, pt, true); })
+      );
     } else if (al_eq(tg, al_sym("blk-ref"))) {
       return xa_air_ipa2_esc_ops(xa_append_fast(al_nth(int64_t{2}, op), al_tail(ops)), esc_m);
     } else if (al_eq(tg, al_sym("sw-arm"))) {
@@ -4361,6 +4367,42 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Prune `plist` param facts on candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner.
+// local
+[[nodiscard]] AlVal xa_air_ipa_pl_check_site(auto tgt, auto args, auto cands, auto lm, auto nppl, auto chg) {
+  const auto cfn = al_get(cands, tgt);
+  const auto pr1 = [&]() -> AlVal {
+    if (al_is_null(cfn)) {
+      return al_cons(nppl, chg);
+    } else {
+      return xa_air_ipa_pl_check_args(
+        args,
+        al_cat(tgt, ":"),
+        int64_t{0},
+        xa_list_len(xa_air_fn_params(cfn)),
+        lm,
+        nppl,
+        chg
+      );
+    }
+  }();
+  const auto pt = xa_air_wproof_partner(tgt);
+  const auto pfn = al_if(al_is_null(pt), [&]() { return nullptr; }, [&]() { return al_get(cands, pt); });
+  if (al_is_null(pfn)) {
+    return pr1;
+  } else {
+    return xa_air_ipa_pl_check_args(
+      args,
+      al_cat(pt, ":"),
+      int64_t{0},
+      xa_list_len(xa_air_fn_params(pfn)),
+      lm,
+      al_head(pr1),
+      al_tail(pr1)
+    );
+  }
+}
+
 /// Transfer one block's instructions for `plist` GFP, pruning callee params in `nppl`.
 // local
 [[nodiscard]] AlVal xa_air_ipa_pl_insts(auto insts, int64_t i, int64_t n, auto cands, auto rpl, auto lm, auto nppl, auto chg) {
@@ -4378,21 +4420,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")));
     const auto tgt = al_if(al_truthy(is_call), [&]() { return al_str(xa_air_v_op_arg1(al_head(args))); }, [&]() { return nullptr; });
     const auto cfn = al_if(al_is_null(tgt), [&]() { return nullptr; }, [&]() { return al_get(cands, tgt); });
-    const auto pr = [&]() -> AlVal {
-      if (al_is_null(cfn)) {
-        return al_cons(nppl, chg);
-      } else {
-        return xa_air_ipa_pl_check_args(
-          al_tail(args),
-          al_cat(tgt, ":"),
-          int64_t{0},
-          xa_list_len(xa_air_fn_params(cfn)),
-          lm,
-          nppl,
-          chg
-        );
-      }
-    }();
+    const auto pr = al_if(al_is_null(tgt), [&]() { return al_cons(nppl, chg); }, [&]() { return xa_air_ipa_pl_check_site(tgt, al_tail(args), cands, lm, nppl, chg); });
     const auto is_pl = [&]() -> AlVal {
       if (!al_truthy(one)) {
         return nullptr;
@@ -4527,21 +4555,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("imm-sym")));
   const auto tgt = al_if(al_truthy(is_tc), [&]() { return al_str(xa_air_v_op_arg1(al_head(targs))); }, [&]() { return nullptr; });
   const auto cfn = al_if(al_is_null(tgt), [&]() { return nullptr; }, [&]() { return al_get(cands, tgt); });
-  const auto tc_pr = [&]() -> AlVal {
-    if (al_is_null(cfn)) {
-      return al_cons(np2, ch2);
-    } else {
-      return xa_air_ipa_pl_check_args(
-        al_tail(targs),
-        al_cat(tgt, ":"),
-        int64_t{0},
-        xa_list_len(xa_air_fn_params(cfn)),
-        lm1,
-        np2,
-        ch2
-      );
-    }
-  }();
+  const auto tc_pr = al_if(al_is_null(tgt), [&]() { return al_cons(np2, ch2); }, [&]() { return xa_air_ipa_pl_check_site(tgt, al_tail(targs), cands, lm1, np2, ch2); });
   const auto was_r = (!(al_is_null(al_get(nrpl, nm))));
   const auto bad_r = al_and(
     was_r,
@@ -5546,6 +5560,51 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Merge call arguments into candidate `tgt` and, for a W13-C worker symbol, its checked fallback partner so any
+/// later `xa-air-wproof-l-check` demotion cannot invalidate inferred `(len-is K)` or `(range lo hi)` facts.
+// local
+[[nodiscard]] AlVal xa_air_ipa_lr_merge_site(auto tgt, auto args, auto cands, auto lm, auto vrm, auto nplen, auto nprng, auto widen_p, auto chg) {
+  const auto cfn = al_get(cands, tgt);
+  const auto mr1 = [&]() -> AlVal {
+    if (al_is_null(cfn)) {
+      return al_list(nplen, nprng, chg);
+    } else {
+      return xa_air_ipa_lr_merge_call(
+        tgt,
+        nullptr,
+        args,
+        xa_air_fn_params(cfn),
+        int64_t{0},
+        lm,
+        vrm,
+        nplen,
+        nprng,
+        widen_p,
+        chg
+      );
+    }
+  }();
+  const auto pt = xa_air_wproof_partner(tgt);
+  const auto pfn = al_if(al_is_null(pt), [&]() { return nullptr; }, [&]() { return al_get(cands, pt); });
+  if (al_is_null(pfn)) {
+    return mr1;
+  } else {
+    return xa_air_ipa_lr_merge_call(
+      pt,
+      nullptr,
+      args,
+      xa_air_fn_params(pfn),
+      int64_t{0},
+      lm,
+      vrm,
+      al_nth(int64_t{0}, mr1),
+      al_nth(int64_t{1}, mr1),
+      widen_p,
+      al_nth(int64_t{2}, mr1)
+    );
+  }
+}
+
 /// Transfer instructions in one AIR-L block for `(len-is K)` + `(range lo hi)` IPA.
 // local
 [[nodiscard]] AlVal xa_air_ipa_lr_insts(auto insts, int64_t i, int64_t n, auto valtbl, auto cands, auto rlen_m, auto lm, auto rm, auto vrm, auto vbits_m, auto addk_m, auto cmp_m, auto nplen, auto nprng, auto widen_p, auto chg) {
@@ -5563,25 +5622,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")));
     const auto tgt = al_if(al_truthy(is_call), [&]() { return al_str(xa_air_v_op_arg1(al_head(args))); }, [&]() { return nullptr; });
     const auto cfn = al_if(al_is_null(tgt), [&]() { return nullptr; }, [&]() { return al_get(cands, tgt); });
-    const auto mr = [&]() -> AlVal {
-      if (al_is_null(cfn)) {
-        return al_list(nplen, nprng, chg);
-      } else {
-        return xa_air_ipa_lr_merge_call(
-          tgt,
-          nullptr,
-          al_tail(args),
-          xa_air_fn_params(cfn),
-          int64_t{0},
-          lm,
-          vrm,
-          nplen,
-          nprng,
-          widen_p,
-          chg
-        );
-      }
-    }();
+    const auto mr = al_if(al_is_null(tgt), [&]() { return al_list(nplen, nprng, chg); }, [&]() { return xa_air_ipa_lr_merge_site(tgt, al_tail(args), cands, lm, vrm, nplen, nprng, widen_p, chg); });
     const auto lm1 = [&]() -> AlVal {
       if (!al_truthy(one)) {
         return lm;
@@ -6280,25 +6321,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("imm-sym"))) {
       const auto tgt = al_str(xa_air_v_op_arg1(al_head(targs)));
       const auto cfn = al_get(cands, tgt);
-      const auto mr = [&]() -> AlVal {
-        if (al_is_null(cfn)) {
-          return al_list(np1, npr1, ch1);
-        } else {
-          return xa_air_ipa_lr_merge_call(
-            tgt,
-            nullptr,
-            al_tail(targs),
-            xa_air_fn_params(cfn),
-            int64_t{0},
-            lm1,
-            vrm1,
-            np1,
-            npr1,
-            widen_p,
-            ch1
-          );
-        }
-      }();
+      const auto mr = xa_air_ipa_lr_merge_site(tgt, al_tail(targs), cands, lm1, vrm1, np1, npr1, widen_p, ch1);
       const auto old_rl = al_get(nrlen, nm);
       const auto new_rl = [&]() -> AlVal {
         if (al_has(cands, nm)) {
@@ -7089,6 +7112,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
+/// Record callee `tgt` and, for a W13-C worker symbol, its checked fallback partner in `deps`.
+// local
+[[nodiscard]] AlVal xa_air_ipa_svnm_add_dep(auto tgt, auto deps) {
+  const auto pt = xa_air_wproof_partner(tgt);
+  if (al_is_null(pt)) {
+    return al_cons(tgt, deps);
+  } else {
+    return al_cons(pt, al_cons(tgt, deps));
+  }
+}
+
 /// Strict positive allowlist for instructions guaranteed never to dirty `gs:[224]`:
 /// non-TLS/non-syscall `l.*`, SIMD `v.*`, `h.const`, `h.refine`, direct `call`/`call.u`, and audited `call.rt`.
 // local
@@ -7105,7 +7139,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           insts,
           al_fx_add(i, int64_t{1}),
           n,
-          al_cons(al_str(xa_air_v_op_arg1(al_head(args))), deps)
+          xa_air_ipa_svnm_add_dep(al_str(xa_air_v_op_arg1(al_head(args))), deps)
         );
       } else {
         return al_sym("bad");
@@ -7152,7 +7186,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return al_sym("bad");
       } else if (al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) {
         if (al_is_pair(targs) && al_eq(xa_air_v_op_tag(al_head(targs)), al_sym("imm-sym"))) {
-          return al_cons(al_str(xa_air_v_op_arg1(al_head(targs))), d1);
+          return xa_air_ipa_svnm_add_dep(al_str(xa_air_v_op_arg1(al_head(targs))), d1);
         } else {
           return al_sym("bad");
         }
