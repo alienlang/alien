@@ -3183,6 +3183,13 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       "x64uarch",
       xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "zero-gap-codegen", "", [
+      repo,
+      needCd,
+      "zerogapcg",
+      xrtAlnScript(repo, "tests/multi_target/zero_gap_codegen_test.aln", null),
+      envS
     ])
   ];
 }

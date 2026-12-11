@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -868,6 +868,51 @@ func xaBeA64PeepPostCpStep(ins any, copyM any) any {
 	}
 }
 
+// Unscale narrow-load tagged-shift roundtrip `(load32/16/8 d ...); (ubfm d d 61 60); (add-i/sub-i d d 8*K); (sbfm d d 3 63)`
+// into `(load d ...); (add-i/sub-i d d K)` (exact: 32-bit/narrow values cannot overflow bit 63 under `lsl #3 + imm12`).
+// local
+func xaBeA64PeepUnscaleNarrow(ins any, rest any) any {
+	op := alHead(ins)
+	if (!(alTruthy(func() any {
+			__xar_case_k := op
+			switch __xar_case_k {
+			case alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldrsw-rx"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldr-rw"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldr-rh"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldrsh-rx"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldr-rb"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldrsb-rx"):
+				return true
+			default:
+				return nil
+			}
+		}()) &&
+		pairp(rest) &&
+		pairp(alTail(rest)) &&
+		pairp(alTail(alTail(rest))))) {
+		return nil
+	} else {
+		d := nth(1, ins)
+		i1 := nth(0, rest)
+		i2 := nth(1, rest)
+		i3 := nth(2, rest)
+		if (numberp(d) &&
+			(d < 29) &&
+			alEqual(i1, []any{alSym("ubfm"), d, d, 61, 60}) &&
+			(alEq(alHead(i2), alSym("add-i")) || alEq(alHead(i2), alSym("sub-i"))) &&
+			alEqual(nth(1, i2), d) &&
+			alEqual(nth(2, i2), d) &&
+			numberp(nth(3, i2)) &&
+			((nth(3, i2) & 7) == 0) &&
+			alEqual(i3, []any{alSym("sbfm"), d, d, 3, 63})) {
+			k := alShr(nth(3, i2), 3)
+			tail := alTail(alTail(alTail(rest)))
+			if (k == 0) {
+				return alCons(ins, tail)
+			} else {
+				return alCons(ins, alCons([]any{alHead(i2), d, d, k}, tail))
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
 // Forward post-RA rewrite loop over final IR: unref-label drop, copy-redundant/self/dead/folded moves, 1-step retarget,
 // frame reload forwarding, branch inversion, `cbz`/`cbnz`/`tbz`/`tbnz`, range/swidth/select/adds/mul-add/shift-ALU.
 // local
@@ -1178,6 +1223,17 @@ func xaBeA64PeepPostLoopEx(xs any, refM any, flagM any, backM any, x16OkP any, c
 			(!(xaBeA64PeepFoldShiftAluEx(ins, ins1, alTail(rest)) == nil))) {
 			return xaBeA64PeepPostLoopEx(
 				alCons(xaBeA64PeepFoldShiftAluEx(ins, ins1, alTail(rest)), alTail(rest)),
+				refM,
+				flagM,
+				backM,
+				x16OkP,
+				copyM,
+				acc,
+				true,
+			)
+		} else if (!(xaBeA64PeepUnscaleNarrow(ins, rest) == nil)) {
+			return xaBeA64PeepPostLoopEx(
+				xaBeA64PeepUnscaleNarrow(ins, rest),
 				refM,
 				flagM,
 				backM,
@@ -2332,6 +2388,14 @@ func xaBeA64HcImmWeight(op any, idx any, c any) int64 {
 		if ((c >= 0) && (c <= 4095)) {
 			return 0
 		} else if ((c >= -4095) && (c < 0) && (!(alEqual(op, "l.sub") && (idx == 0)))) {
+			return 0
+		} else if ((c < 0) || (c > 65535)) {
+			return 6
+		} else {
+			return 2
+		}
+	} else if (alEqual(op, "l.and") || alEqual(op, "l.or") || alEqual(op, "l.xor")) {
+		if (alEqual(c, 0) || alEqual(c, -1) || (!(xaBeA64EncodeBitmask(c) == nil))) {
 			return 0
 		} else if ((c < 0) || (c > 65535)) {
 			return 6

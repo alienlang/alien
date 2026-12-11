@@ -5151,6 +5151,9 @@ fun xaBeWasmPeepExtZ(rest: Any?, acc: Any?): Any? {
         !(pairp(r1) && !pairp(r1.first)) -> {
             return null
         }
+        r1.first == 167L -> {
+            return Pair(r1.second, Pair(null, sk1.second))
+        }
         r1.first == 80L -> {
             return Pair(r1.second, Pair("eqz", Pair(69L, sk1.second)))
         }

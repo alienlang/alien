@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 63 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2385,7 +2385,7 @@ function xaBeX64LvDeadSextP(w, r, xs, ls, steps) {
       (nth(3n, x) === r) &&
       (!(nth(1n, x) === r)))) {
       return al_bool(((lx & rbit) === 0n));
-    } else if ((((xop === 41n) || ((xop === 43n) && (w >= 32n))) &&
+    } else if ((((xop === 41n) || (((xop === 43n) || (xop === 248n)) && (w >= 32n))) &&
       (nth(3n, x) === r) &&
       (!(nth(1n, x) === r)) &&
       (!(nth(2n, x) === r)))) {
@@ -2751,13 +2751,201 @@ function xaBeX64LvNzLbls(blks, i, nb, m) {
   }
 }
 
+/** Per-opcode backward liveness folds for `xa-be-x64-lv-rewrite-blk`, falling through to `xa-be-x64-lv-rw-extra`. */
+// local
+function xaBeX64LvRwOp(ins, op, rem, live, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask, localSlotM) {
+  const hit = (() => {
+    switch (op) {
+      case 10n:
+      case 28n:
+      {
+        return xaBeX64LvRwTest(ins, rem, live, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      }
+      case 140n:
+      {
+        return xaBeX64LvRwSetcc(ins, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      }
+      case 38n:
+      case 40n:
+      case 135n:
+      case 42n:
+      {
+        const r = nth(1n, ins);
+        if (((op === 42n) &&
+          (o0Op === 145n) &&
+          (nth(1n, o0) === 32n) &&
+          (nth(3n, o0) === r) &&
+          ((nth(2n, o0) === r) || ((l0 & al_wrap((1n << (r & 63n)))) === 0n)))) {
+          const nd = nth(2n, o0);
+          const nins = (
+            pairp(tail(tail(tail(tail(ins)))))
+              ? [120n, nd, nth(2n, ins), nth(3n, ins), nth(4n, ins)]
+              : [120n, nd, nth(2n, ins), nth(3n, ins)]
+          );
+          return [
+            rem,
+            xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask),
+            cons(nins, tail(out)),
+            cons(l0, tail(outLives))
+          ];
+        } else if (((o0Op === 34n) &&
+          (nth(1n, o0) === r) &&
+          (!(r === 4n)) &&
+          (!(r === 5n)) &&
+          numberp(nth(2n, o0)) &&
+          (nth(2n, o0) >= 1n) &&
+          (nth(2n, o0) <= 3n))) {
+          const k = nth(2n, o0);
+          const ch = xaBeX64LvShlCmpChain(
+            r,
+            k,
+            al_wrap((al_wrap((1n << (k & 63n))) - 1n)),
+            tail(out),
+            tail(outLives),
+            lblToBid,
+            liveInM,
+            8n,
+            null
+          );
+          if ((ch === null)) {
+            return null;
+          } else {
+            const res = xaBeX64LvPrependRewritten(xaAppendFast(nth(0n, ch), [ins]), nth(1n, ch), nth(2n, ch), nth(3n, ch), lblToBid, liveInM, callArityM, retMask);
+            return [rem, nth(0n, res), nth(1n, res), nth(2n, res)];
+          }
+        } else {
+          return null;
+        }
+      }
+      case 15n:
+      {
+        const r = nth(1n, ins);
+        if ((((l0 & al_wrap((1n << (r & 63n)))) === 0n) &&
+          (((o0Op === 2n) && (nth(2n, o0) === r) && (nth(3n, o0) === 0n)) ||
+            ((o0Op === 3n) &&
+              (nth(1n, o0) === r) &&
+              (nth(2n, o0) === 0n) &&
+              (!(nth(3n, o0) === r)) &&
+              (!(nth(3n, o0) === 11n)) &&
+              ((l0 & 2048n) === 0n))))) {
+          const lbl = nth(2n, ins);
+          const nins = ((o0Op === 2n) ? [16n, nth(1n, o0), lbl] : [17n, lbl, nth(3n, o0)]);
+          const nlive = xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask);
+          return [rem, nlive, cons(nins, tail(out)), cons(l0, tail(outLives))];
+        } else {
+          return null;
+        }
+      }
+      case 11n:
+      case 12n:
+      {
+        const d = nth(1n, ins);
+        const dp = ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))));
+        if (((o0Op === 23n) &&
+          (nth(1n, o0) === d) &&
+          (!(d === 4n)) &&
+          (!(d === 5n)) &&
+          al_truthy((() => {
+            const s = nth(2n, o0);
+            return (al_bool((!(s === d))) && (al_bool((!(s === 4n))) && al_bool((!(s === 5n)))));
+          })()) &&
+          ((l0 & 65536n) === 0n) &&
+          al_truthy(xaBeX64I32Fits(dp)))) {
+          const f = [148n, d, d, nth(2n, o0), 0n, dp];
+          return [
+            rem,
+            xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
+            cons(f, tail(out)),
+            cons(l0, tail(outLives))
+          ];
+        } else {
+          return null;
+        }
+      }
+      case 14n:
+      {
+        return xaBeX64LvRwLea(ins, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      }
+      case 23n:
+      {
+        const f = xaBeX64LvFoldAddSib(nth(1n, ins), nth(2n, ins), o0, l0);
+        if ((f === null)) {
+          return null;
+        } else {
+          return [
+            rem,
+            xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
+            cons(f, tail(out)),
+            cons(l0, tail(outLives))
+          ];
+        }
+      }
+      case 34n:
+      {
+        const f = xaBeX64LvFoldShlAdd(nth(1n, ins), nth(2n, ins), o0, l0);
+        if ((f === null)) {
+          return null;
+        } else {
+          return [
+            rem,
+            xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
+            cons(f, tail(out)),
+            cons(l0, tail(outLives))
+          ];
+        }
+      }
+      case 148n:
+      {
+        const f = xaBeX64LvFoldLeasib(ins, o0, l0);
+        if ((f === null)) {
+          return null;
+        } else {
+          return [
+            rem,
+            xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
+            cons(f, tail(out)),
+            cons(l0, tail(outLives))
+          ];
+        }
+      }
+      case 1n:
+      {
+        return xaBeX64LvRwMov(ins, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })();
+  if ((!(hit === null))) {
+    return hit;
+  } else {
+    return xaBeX64LvRwExtra(
+      ins,
+      op,
+      rem,
+      o0,
+      o0Op,
+      l0,
+      out,
+      outLives,
+      lblToBid,
+      liveInM,
+      callArityM,
+      retMask,
+      localSlotM
+    );
+  }
+}
+
 /**
  * Rewrite one basic block backwards using exact 17-bit liveness (`out-lives` parallels `out`, holding the exact
  * live-after mask of each instruction in `out`): dead-def deletion, zero-idiom `xor32`, dead-dst `and->test`,
  * `setcc+movzx+test+jcc/cmovcc` collapse, zero-test elision, `lea`/`add`/`shl`/`lea-sib` SIB folding, multi-cmp
- * `movzx/movl+shl+cmp` elision, spill-cache promotion, and producer-to-copy retargeting.
+ * `movzx/movl+shl+cmp` elision, spill-cache promotion, emergency-scratch elimination, and producer-to-copy retargeting.
  */
-function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR) {
+function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM) {
   if ((revInsts === null)) {
     return xaBeX64LvFinishBlk(nzR, out, outLives);
   } else {
@@ -2816,10 +3004,10 @@ function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, c
               : null
           );
         })())))) {
-      return xaBeX64LvRewriteBlk(rem, live, out, outLives, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+      return xaBeX64LvRewriteBlk(rem, live, out, outLives, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
     } else if ((out === null)) {
       const nlive = xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask);
-      return xaBeX64LvRewriteBlk(rem, nlive, cons(ins, out), cons(live, outLives), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+      return xaBeX64LvRewriteBlk(rem, nlive, cons(ins, out), cons(live, outLives), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
     } else {
       const o0 = head(out);
       const o0Op = head(o0);
@@ -2856,174 +3044,11 @@ function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, c
           }
         })();
         const res = xaBeX64LvPrependRewritten(allRev, lLd, tailO, tailL, lblToBid, liveInM, callArityM, retMask);
-        return xaBeX64LvRewriteBlk(rem, nth(0n, res), nth(1n, res), nth(2n, res), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+        return xaBeX64LvRewriteBlk(rem, nth(0n, res), nth(1n, res), nth(2n, res), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
       } else {
-        const opHit = (() => {
-          switch (op) {
-            case 10n:
-            case 28n:
-            {
-              return xaBeX64LvRwTest(ins, rem, live, o0, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
-            }
-            case 140n:
-            {
-              return xaBeX64LvRwSetcc(ins, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask);
-            }
-            case 38n:
-            case 40n:
-            case 135n:
-            case 42n:
-            {
-              const r = nth(1n, ins);
-              if (((op === 42n) &&
-                (o0Op === 145n) &&
-                (nth(1n, o0) === 32n) &&
-                (nth(3n, o0) === r) &&
-                ((nth(2n, o0) === r) || ((l0 & al_wrap((1n << (r & 63n)))) === 0n)))) {
-                const nd = nth(2n, o0);
-                const nins = (
-                  pairp(tail(tail(tail(tail(ins)))))
-                    ? [120n, nd, nth(2n, ins), nth(3n, ins), nth(4n, ins)]
-                    : [120n, nd, nth(2n, ins), nth(3n, ins)]
-                );
-                return [
-                  rem,
-                  xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask),
-                  cons(nins, tail(out)),
-                  cons(l0, tail(outLives))
-                ];
-              } else if (((o0Op === 34n) &&
-                (nth(1n, o0) === r) &&
-                (!(r === 4n)) &&
-                (!(r === 5n)) &&
-                numberp(nth(2n, o0)) &&
-                (nth(2n, o0) >= 1n) &&
-                (nth(2n, o0) <= 3n))) {
-                const k = nth(2n, o0);
-                const ch = xaBeX64LvShlCmpChain(
-                  r,
-                  k,
-                  al_wrap((al_wrap((1n << (k & 63n))) - 1n)),
-                  tail(out),
-                  tail(outLives),
-                  lblToBid,
-                  liveInM,
-                  8n,
-                  null
-                );
-                if ((ch === null)) {
-                  return null;
-                } else {
-                  const res = xaBeX64LvPrependRewritten(xaAppendFast(nth(0n, ch), [ins]), nth(1n, ch), nth(2n, ch), nth(3n, ch), lblToBid, liveInM, callArityM, retMask);
-                  return [rem, nth(0n, res), nth(1n, res), nth(2n, res)];
-                }
-              } else {
-                return null;
-              }
-            }
-            case 15n:
-            {
-              const r = nth(1n, ins);
-              if ((((l0 & al_wrap((1n << (r & 63n)))) === 0n) &&
-                (((o0Op === 2n) && (nth(2n, o0) === r) && (nth(3n, o0) === 0n)) ||
-                  ((o0Op === 3n) &&
-                    (nth(1n, o0) === r) &&
-                    (nth(2n, o0) === 0n) &&
-                    (!(nth(3n, o0) === r)) &&
-                    (!(nth(3n, o0) === 11n)) &&
-                    ((l0 & 2048n) === 0n))))) {
-                const lbl = nth(2n, ins);
-                const nins = ((o0Op === 2n) ? [16n, nth(1n, o0), lbl] : [17n, lbl, nth(3n, o0)]);
-                const nlive = xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask);
-                return [rem, nlive, cons(nins, tail(out)), cons(l0, tail(outLives))];
-              } else {
-                return null;
-              }
-            }
-            case 11n:
-            case 12n:
-            {
-              const d = nth(1n, ins);
-              const dp = ((op === 11n) ? nth(2n, ins) : al_wrap((0n - nth(2n, ins))));
-              if (((o0Op === 23n) &&
-                (nth(1n, o0) === d) &&
-                (!(d === 4n)) &&
-                (!(d === 5n)) &&
-                al_truthy((() => {
-                  const s = nth(2n, o0);
-                  return (al_bool((!(s === d))) && (al_bool((!(s === 4n))) && al_bool((!(s === 5n)))));
-                })()) &&
-                ((l0 & 65536n) === 0n) &&
-                al_truthy(xaBeX64I32Fits(dp)))) {
-                const f = [148n, d, d, nth(2n, o0), 0n, dp];
-                return [
-                  rem,
-                  xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
-                  cons(f, tail(out)),
-                  cons(l0, tail(outLives))
-                ];
-              } else {
-                return null;
-              }
-            }
-            case 14n:
-            {
-              return xaBeX64LvRwLea(ins, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
-            }
-            case 23n:
-            {
-              const f = xaBeX64LvFoldAddSib(nth(1n, ins), nth(2n, ins), o0, l0);
-              if ((f === null)) {
-                return null;
-              } else {
-                return [
-                  rem,
-                  xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
-                  cons(f, tail(out)),
-                  cons(l0, tail(outLives))
-                ];
-              }
-            }
-            case 34n:
-            {
-              const f = xaBeX64LvFoldShlAdd(nth(1n, ins), nth(2n, ins), o0, l0);
-              if ((f === null)) {
-                return null;
-              } else {
-                return [
-                  rem,
-                  xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
-                  cons(f, tail(out)),
-                  cons(l0, tail(outLives))
-                ];
-              }
-            }
-            case 148n:
-            {
-              const f = xaBeX64LvFoldLeasib(ins, o0, l0);
-              if ((f === null)) {
-                return null;
-              } else {
-                return [
-                  rem,
-                  xaBeX64LvStep(f, l0, lblToBid, liveInM, callArityM, retMask),
-                  cons(f, tail(out)),
-                  cons(l0, tail(outLives))
-                ];
-              }
-            }
-            case 1n:
-            {
-              return xaBeX64LvRwMov(ins, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask);
-            }
-            default:
-            {
-              return null;
-            }
-          }
-        })();
+        const opHit = xaBeX64LvRwOp(ins, op, rem, live, o0, o0Op, l0, out, outLives, lblToBid, liveInM, callArityM, retMask, localSlotM);
         if ((!(opHit === null))) {
-          return xaBeX64LvRewriteBlk(nth(0n, opHit), nth(1n, opHit), nth(2n, opHit), nth(3n, opHit), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+          return xaBeX64LvRewriteBlk(nth(0n, opHit), nth(1n, opHit), nth(2n, opHit), nth(3n, opHit), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
         } else {
           const mv1 = (
             (o0Op === 1n)
@@ -3031,7 +3056,7 @@ function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, c
               : null
           );
           if ((!(mv1 === null))) {
-            return xaBeX64LvRewriteBlk(nth(0n, mv1), nth(1n, mv1), nth(2n, mv1), nth(3n, mv1), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+            return xaBeX64LvRewriteBlk(nth(0n, mv1), nth(1n, mv1), nth(2n, mv1), nth(3n, mv1), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
           } else {
             const mv2 = (
               pairp(tail(out))
@@ -3039,14 +3064,14 @@ function xaBeX64LvRewriteBlk(revInsts, live, out, outLives, lblToBid, liveInM, c
                 : null
             );
             if ((!(mv2 === null))) {
-              return xaBeX64LvRewriteBlk(rem, nth(0n, mv2), nth(1n, mv2), nth(2n, mv2), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+              return xaBeX64LvRewriteBlk(rem, nth(0n, mv2), nth(1n, mv2), nth(2n, mv2), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
             } else {
               const nlive = (
                 ((op === 140n) && (o0Op === 141n) && (nth(1n, o0) === nth(2n, ins)))
                   ? ((l0 & (131071n ^ al_wrap((1n << (nth(2n, ins) & 63n))))) | 65536n)
                   : xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask)
               );
-              return xaBeX64LvRewriteBlk(rem, nlive, cons(ins, out), cons(live, outLives), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
+              return xaBeX64LvRewriteBlk(rem, nlive, cons(ins, out), cons(live, outLives), lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
             }
           }
         }
@@ -3113,21 +3138,26 @@ function xaBeX64LvRwSetcc(ins, rem, o0, out, outLives, lblToBid, liveInM, callAr
         return [rem, nlive, cons(ins, cons(o0, cons(njcc, tailO))), cons(lzx, cons(lj, cons(l2, tailL)))];
       }
     } else {
-      const m = xaBeX64LvFindCmovPre(r, tail(out), tail(outLives), 2n, null);
-      if ((m === null)) {
-        return null;
+      const ex = xaBeX64LvRwSetccExtra(ins, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask);
+      if ((!(ex === null))) {
+        return ex;
       } else {
-        const preTs = nth(0n, m);
-        const postTs = nth(1n, m);
-        const cmov = nth(2n, m);
-        const lCmov = nth(3n, m);
-        const tailO = nth(4n, m);
-        const tailL = nth(5n, m);
-        const effCc = (al_equal(nth(1n, cmov), "e") ? xaBeX64InvertCc(nth(1n, ins)) : nth(1n, ins));
-        const cmovRw = [76n, effCc, nth(2n, cmov), nth(3n, cmov)];
-        const revSeq = cons(cmovRw, xaAppendFast(reverse(postTs), reverse(preTs)));
-        const res = xaBeX64LvPrependRewritten(revSeq, lCmov, tailO, tailL, lblToBid, liveInM, callArityM, retMask);
-        return [rem, nth(0n, res), nth(1n, res), nth(2n, res)];
+        const m = xaBeX64LvFindCmovPre(r, tail(out), tail(outLives), 2n, null);
+        if ((m === null)) {
+          return null;
+        } else {
+          const preTs = nth(0n, m);
+          const postTs = nth(1n, m);
+          const cmov = nth(2n, m);
+          const lCmov = nth(3n, m);
+          const tailO = nth(4n, m);
+          const tailL = nth(5n, m);
+          const effCc = (al_equal(nth(1n, cmov), "e") ? xaBeX64InvertCc(nth(1n, ins)) : nth(1n, ins));
+          const cmovRw = [76n, effCc, nth(2n, cmov), nth(3n, cmov)];
+          const revSeq = cons(cmovRw, xaAppendFast(reverse(postTs), reverse(preTs)));
+          const res = xaBeX64LvPrependRewritten(revSeq, lCmov, tailO, tailL, lblToBid, liveInM, callArityM, retMask);
+          return [rem, nth(0n, res), nth(1n, res), nth(2n, res)];
+        }
       }
     }
   } else {
@@ -3255,13 +3285,13 @@ function xaBeX64LvRwMov(ins, rem, o0, o0Op, l0, out, outLives, lblToBid, liveInM
     (((l0 & al_wrap((1n << (r & 63n)))) === 0n) || al_truthy(xaBeX64LvMovOvwP(o0, o0Op, r))))) {
     const nins = xaBeX64LvRwMovSubst(o0, o0Op, r, s, al_bool(((l0 & al_wrap((1n << (r & 63n)))) === 0n)));
     if ((nins === null)) {
-      return null;
+      return xaBeX64LvFoldMovRmwSt(r, s, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask);
     } else {
       const nlive = xaBeX64LvStep(nins, l0, lblToBid, liveInM, callArityM, retMask);
       return [rem, nlive, cons(nins, tail(out)), cons(l0, tail(outLives))];
     }
   } else {
-    return null;
+    return xaBeX64LvFoldMovRmwSt(r, s, rem, o0, out, outLives, lblToBid, liveInM, callArityM, retMask);
   }
 }
 
@@ -3508,7 +3538,7 @@ function xaBeX64LvRwMovSubst(o0, o0Op, r, s, rDeadP) {
  * Keep the accumulated suffix out of the block rewriter so its local folds cannot cross labels.
  */
 // local
-function xaBeX64LvEmitBlks(blks, i, nb, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzM, acc) {
+function xaBeX64LvEmitBlks(blks, i, nb, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzM, localSlotM, acc) {
   if ((i < 0n)) {
     return acc;
   } else {
@@ -3534,8 +3564,8 @@ function xaBeX64LvEmitBlks(blks, i, nb, lblToBid, liveInM, callArityM, retMask, 
         })()
         : -1n
     );
-    const rwInsts = xaBeX64LvRewriteBlk(al_vec_ref(blk, 2n), liveOut, null, null, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR);
-    return xaBeX64LvEmitBlks(blks, al_wrap((i - 1n)), nb, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzM, xaAppendFast(lbls, xaAppendFast(rwInsts, acc)));
+    const rwInsts = xaBeX64LvRewriteBlk(al_vec_ref(blk, 2n), liveOut, null, null, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzR, localSlotM);
+    return xaBeX64LvEmitBlks(blks, al_wrap((i - 1n)), nb, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzM, localSlotM, xaAppendFast(lbls, xaAppendFast(rwInsts, acc)));
   }
 }
 
@@ -3549,27 +3579,31 @@ function xaBeX64LivenessOptR3(irList, refM, coldFirst, callArityM, safeSlotMin, 
   if ((irList === null)) {
     return irList;
   } else {
-    const sp = xaBeX64LvSplit(irList, refM, coldFirst, 0n, null, null, null, mvRetP, null, new Map());
+    const dcl = xaBeX64LvDupColdLoad(irList, refM, coldFirst);
+    const ir0 = head(dcl);
+    const ref0 = tail(dcl);
+    const lslots = xaBeX64LvLocalSlots(ir0, safeSlotMin);
+    const sp = xaBeX64LvSplit(ir0, ref0, coldFirst, 0n, null, null, null, mvRetP, null, new Map());
     const blksRaw = nth(0n, sp);
     const lblToBid = nth(1n, sp);
     const retMask = (al_truthy(nth(2n, sp)) ? 61759n : 61497n);
     if ((blksRaw === null)) {
-      return irList;
+      return ir0;
     } else if (((tail(blksRaw) === null) && (!(al_truthy(al_at(head(blksRaw), 4n)))))) {
       const b0 = head(blksRaw);
       const rev0 = al_vec_ref(b0, 2n);
       const lop = (pairp(rev0) ? head(head(rev0)) : -1n);
       const selfJmp = ((al_bool((lop === 7n)) || al_bool((lop === 8n))) && al_bool(lblToBid.has(nth(1n, head(rev0)))));
       if ((!al_truthy(selfJmp))) {
-        const rw0 = xaBeX64LvRewriteBlk(rev0, 0n, null, null, lblToBid, null, callArityM, retMask, safeSlotMin, -1n);
+        const rw0 = xaBeX64LvRewriteBlk(rev0, 0n, null, null, lblToBid, null, callArityM, retMask, safeSlotMin, -1n, lslots);
         return xaAppendFast(al_vec_ref(b0, 1n), rw0);
       } else {
         const blks = xaBeX64LvPrepBlks(blksRaw, lblToBid, callArityM, retMask, null);
         const liveInM = xaBeX64LvSolve(blks, 1n);
         if ((liveInM === null)) {
-          return irList;
+          return ir0;
         } else {
-          return xaBeX64LvEmitBlks(blks, 0n, 1n, lblToBid, liveInM, callArityM, retMask, safeSlotMin, null, null);
+          return xaBeX64LvEmitBlks(blks, 0n, 1n, lblToBid, liveInM, callArityM, retMask, safeSlotMin, null, lslots, null);
         }
       }
     } else {
@@ -3577,10 +3611,11 @@ function xaBeX64LivenessOptR3(irList, refM, coldFirst, callArityM, safeSlotMin, 
       const nb = al_len(blks);
       const liveInM = xaBeX64LvSolve(blks, nb);
       if ((liveInM === null)) {
-        return irList;
+        return ir0;
       } else {
         const nzM = ((nb > 1n) ? xaBeX64LvNzLbls(blks, 0n, nb, new Map()) : null);
-        return xaBeX64LvEmitBlks(blks, al_wrap((nb - 1n)), nb, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzM, null);
+        const outIr = xaBeX64LvEmitBlks(blks, al_wrap((nb - 1n)), nb, lblToBid, liveInM, callArityM, retMask, safeSlotMin, nzM, lslots, null);
+        return xaBeX64LvSinkSetccCold(outIr, coldFirst, lblToBid, liveInM);
       }
     }
   }
