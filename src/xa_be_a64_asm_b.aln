@@ -2182,9 +2182,13 @@
          (fxshl (fxor (xa-be-a64-peep-gbit (cadr ins))
                   (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
            29)))
-      ((stp-off stp-pre)
+      (stp-off
        (fxor (xa-be-a64-peep-gbit (cadr ins))
          (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))))
+      (stp-pre
+       (fxor (fxor (xa-be-a64-peep-gbit (cadr ins))
+               (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
+         (fxshl (xa-be-a64-peep-gbit (nth 3 ins)) 29)))
       ((stp-d-off ldp-d-off stp-q-off ldp-q-off v-dup-gpr)
        (xa-be-a64-peep-gbit (nth 3 ins)))
       (bl
