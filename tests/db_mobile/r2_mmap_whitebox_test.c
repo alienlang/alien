@@ -350,6 +350,7 @@ int main(void) {
             memcpy(save_names[i], db->mapped_segs[i].name, 64u);
             save_toks[i] = db->mapped_segs[i].slot_tok;
         }
+        CHECK(db_ensure_mapped_cap(db, ADM_MAX_SEG_META), "P4 reserve full mapped_segs table");
         for (uint32_t i = save_n; i < ADM_MAX_SEG_META; i++) {
             snprintf(db->mapped_segs[i].name, sizeof(db->mapped_segs[i].name), "zz-wb-fake-%u.adms", i);
             db->mapped_segs[i].slot_tok = INT64_C(0x7fff000000) + (int64_t)i;

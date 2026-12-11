@@ -14,14 +14,16 @@
     u60-to-dec add-u60 mul-u60 sort-i64
     push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
-    admw-encode admw-encode-validated admw-decode adml-write-frame-encode
+    admw-encode admw-encode-validated admw-decode adml-write-frame-encode adml-write-frame-parts
     admm-encode admm-decode
     adrs-encode adrs-decode
     mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
     fast-validate-row-enc-bytes chunk-copy-mut! chunks-from-map chunks-from-map-charged
     CHUNK-PACK-MIN-ROWS CHUNK-VEC-BYTES PACKED-CHUNK-FIXED-BYTES packed-chunk-bytes row-mv-wire-size
     PackedChunk packedchunk-data packedchunk-offs packedchunk-cnts pack-chunk-mv put-packed-chunk
-    flush-dirty-chunks)
+    flush-dirty-chunks apply-delta-batch
+    delta-lookup delta-has materialize-delta-map split-map-to-chunks-charged
+    open-cid-mut! count-cid-live flush-open-cid finalize-chunk-packs count-chunks-rows)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -663,10 +665,10 @@
                    ((OpDel _ _) 13))))
         (ops-admw-size (cdr ops) (fx+ acc add)))))
 
-  ;; Fused single-buffer ADML(ADMW) write-frame encoder (zero intermediate 95 KiB ADMW payload copy!).
-  ;; Matches lg/adml-frame-encode(salt, 1, lsn, admw-encode-validated(ops)) byte-for-byte.
-  (def adml-write-frame-encode ((salt str) (lsn i64) (ops (list WriteOp)) (max-frame-bytes i64))
-      -> (res/Result str CodecErr)
+  ;; Zero-copy single-buffer ADML(ADMW) frame prefix [h16, hcrc, ADMW payload] + trailer fcrc (no 85 KiB copy!).
+  ;; Byte-for-byte equivalent to adml-write-frame-encode when fcrc is appended as u32 LE.
+  (def adml-write-frame-parts ((salt str) (lsn i64) (ops (list WriteOp)) (max-frame-bytes i64))
+      -> (res/Result (pair str i64) CodecErr)
     (let ((nops (len ops)))
       (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))
               (not (fx= (len salt) 8)) (fx< lsn 1) (fx> lsn (dbt/DB-U60-MAX)))
@@ -675,15 +677,26 @@
                (tot (fx+ plen 24)))
           (if (fx> tot max-frame-bytes)
             (res/Err (CodecBadArg))
-            (let* (((sb0 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new tot) plen) 1) lsn))
-                   (h16 (strbuf-to-str sb0))
+            (let* (((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
+                   (h16 (strbuf-to-str sbh))
                    (hcrc (crc32c-str (crc32c-str 0 salt 0 8) h16 0 16))
-                   ((sb1 !strbuf) (strbuf-push-u32! sb0 hcrc))
-                   ((sb2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! sb1 "ADMW") (ADMW-VERSION)) nops))
-                   ((sb3 !strbuf) (push-ops! sb2 ops))
-                   (raw0 (strbuf-to-str sb3))
+                   ((sb0 !strbuf) (strbuf-push-u32!
+                                    (strbuf-push-u32!
+                                      (strbuf-push-str!
+                                        (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx- tot 4)) h16) hcrc)
+                                        "ADMW")
+                                      (ADMW-VERSION))
+                                    nops))
+                   (raw0 (strbuf-to-str (push-ops! sb0 ops)))
                    (fcrc (crc32c-str hcrc raw0 20 plen)))
-              (res/Ok (strbuf-to-str (strbuf-push-u32! sb3 fcrc)))))))))
+              (res/Ok (cons raw0 fcrc))))))))
+
+  ;; Fused single-buffer ADML(ADMW) write-frame encoder matching lg/adml-frame-encode byte-for-byte.
+  (def adml-write-frame-encode ((salt str) (lsn i64) (ops (list WriteOp)) (max-frame-bytes i64))
+      -> (res/Result str CodecErr)
+    (match (adml-write-frame-parts salt lsn ops max-frame-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (cat (car pr) (bytes-u32 (cdr pr)))))))
 
   ;; Decode nops WriteOps from raw[off..end) (100% tail-recursive).
   (def- dec-ops-loop ((raw str) (off i64) (end i64) (rem i64) (acc (list WriteOp)))
@@ -1357,4 +1370,228 @@
         (if (not (null mono))
           (flush-dirty-pairs mono delta chunks pchunks chb 0)
           (let ((dirty (group-pks-by-cid touched (map))))
-            (flush-dirty-cids (map-keys dirty) dirty delta chunks pchunks chb 0)))))))
+            (flush-dirty-cids (map-keys dirty) dirty delta chunks pchunks chb 0))))))
+
+  ;; Delete keys in ks from persistent delta map (100% tail-recursive).
+  (def- del-keys-loop ((ks (list i64)) (m (map i64 dbt/DbRow))) -> (map i64 dbt/DbRow)
+    (if (null ks) m (del-keys-loop (cdr ks) (del m (car ks)))))
+
+  ;; Commit affine batch puts (`adds`) and deletes (`dels`) onto persistent `delta` via O(N)-in-place `map-merge`.
+  (def apply-delta-batch ((delta (map i64 dbt/DbRow)) (adds (map i64 dbt/DbRow)) (dels (map i64 bool)))
+      -> (map i64 dbt/DbRow)
+    (let ((d1 (if (fx= (map-len dels) 0) delta (del-keys-loop (map-keys dels) delta))))
+      (if (fx= (map-len adds) 0) d1 (map-merge d1 adds))))
+
+  ;; O(1) row lookup across disjoint (delta-rows, delta-chunks) storage (checks dense 64-slot chunk first for pk>=0).
+  (def delta-lookup ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))) (pk i64)) -> (? dbt/DbRow)
+    (if (fx>= pk 0)
+      (let ((ck (get-or chunks (fxshr pk 6) nil)))
+        (if (not (null ck))
+          (vec-ref ck (fxand pk 63))
+          (if (fx= (map-len delta) 0) nil (get-or delta pk nil))))
+      (if (fx= (map-len delta) 0) nil (get-or delta pk nil))))
+
+  ;; O(1) presence test across disjoint (delta-rows, delta-chunks) storage.
+  (def delta-has ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))) (pk i64)) -> bool
+    (not (null (delta-lookup delta chunks pk))))
+
+  ;; Fold slots [i..64) of one 64-slot chunk into affine !map (100% tail-recursive).
+  (def- mat-chunk-slots ((cv (vec (? dbt/DbRow))) (base i64) (i i64) (out (!map i64 dbt/DbRow))) -> (!map i64 dbt/DbRow)
+    (if (fx>= i 64)
+      out
+      (let ((r (vec-ref cv i)))
+        (mat-chunk-slots cv base (fx+ i 1) (if (null r) out (put out (fx+ base i) r))))))
+
+  ;; Fold all chunks in cids into affine !map (100% tail-recursive).
+  (def- mat-chunks-loop ((cids (list i64)) (chunks (map i64 (vec (? dbt/DbRow)))) (out (!map i64 dbt/DbRow)))
+      -> (map i64 dbt/DbRow)
+    (if (null cids)
+      out
+      (let ((cid (car cids)))
+        (mat-chunks-loop (cdr cids) chunks (mat-chunk-slots (get chunks cid) (fxshl cid 6) 0 out)))))
+
+  ;; Materialize unified (map i64 dbt/DbRow) combining disjoint sparse delta-rows and dense delta-chunks.
+  (def materialize-delta-map ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
+      -> (map i64 dbt/DbRow)
+    (if (fx= (map-len chunks) 0)
+      delta
+      (let ((cm (mat-chunks-loop (map-keys chunks) chunks (map))))
+        (if (fx= (map-len delta) 0) cm (map-merge cm delta)))))
+
+  ;; Count total live rows across all dense 64-slot chunks (100% tail-recursive).
+  (def- count-chunks-loop ((cids (list i64)) (chunks (map i64 (vec (? dbt/DbRow)))) (acc i64)) -> i64
+    (if (null cids)
+      acc
+      (count-chunks-loop (cdr cids) chunks (fx+ acc (count-chunk-live (get chunks (car cids)) 0 0)))))
+
+  ;; Count total live rows stored across dense delta-chunks.
+  (def count-chunks-rows ((chunks (map i64 (vec (? dbt/DbRow))))) -> i64
+    (if (fx= (map-len chunks) 0) 0 (count-chunks-loop (map-keys chunks) chunks 0)))
+
+  ;; Delete slots [i..64) of chunk base from sparse delta map when promoting to dense (100% tail-recursive).
+  (def- del-cid-from-delta ((delta (map i64 dbt/DbRow)) (base i64) (i i64)) -> (map i64 dbt/DbRow)
+    (if (or (fx>= i 64) (fx= (map-len delta) 0))
+      delta
+      (let ((pk (fx+ base i)))
+        (del-cid-from-delta (if (has delta pk) (del delta pk) delta) base (fx+ i 1)))))
+
+  ;; Split a unified row map into disjoint (sparse-delta, dense-chunks, chb) for migration/recovery rebuilds.
+  (def- split-groups-loop ((cids (list i64)) (grp (map i64 (list i64))) (rmap (map i64 dbt/DbRow))
+                           (sp (map i64 dbt/DbRow)) (cm (map i64 (vec (? dbt/DbRow)))) (chb i64))
+      -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) i64)
+    (if (null cids)
+      (values sp cm chb)
+      (let* ((cid (car cids)) (slots (get grp cid)))
+        (if (not (slots-at-least-p slots (CHUNK-PACK-MIN-ROWS)))
+          (split-groups-loop (cdr cids) grp rmap sp cm chb)
+          (let* ((base (fxshl cid 6))
+                 (cv (fill-chunk-from-delta rmap base 0 (vec-make 64 nil)))
+                 (sp1 (del-cid-from-delta sp base 0))
+                 (nchb (add-u60 chb (CHUNK-VEC-BYTES))))
+            (split-groups-loop (cdr cids) grp rmap sp1 (put cm cid cv) nchb))))))
+
+  ;; Partition a row map into disjoint sparse delta-rows, dense 64-slot delta-chunks, and exact chunk-heap-bytes.
+  (def split-map-to-chunks-charged ((rmap (map i64 dbt/DbRow)))
+      -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) i64)
+    (if (fx= (map-len rmap) 0)
+      (values rmap (map) 0)
+      (let ((grp (group-pks-by-cid (map-keys rmap) (map))))
+        (split-groups-loop (map-keys grp) grp rmap rmap (map) 0))))
+
+  ;; Load sparse rows [base..base+63] from delta into fresh mutable !vec (100% tail-recursive).
+  (def- load-sparse-chunk! ((delta (map i64 dbt/DbRow)) (base i64) (i i64) (dst (!vec (? dbt/DbRow))))
+      -> (!vec (? dbt/DbRow))
+    (if (fx>= i 64)
+      dst
+      (let ((r (get-or delta (fx+ base i) nil)))
+        (load-sparse-chunk! delta base (fx+ i 1) (if (null r) dst (vec-set dst i r))))))
+
+  ;; Count live rows in [base..base+63] of sparse delta map (100% tail-recursive).
+  (def- count-sparse-chunk ((delta (map i64 dbt/DbRow)) (base i64) (i i64) (cnt i64)) -> i64
+    (if (fx>= i 64)
+      cnt
+      (count-sparse-chunk delta base (fx+ i 1) (if (has delta (fx+ base i)) (fx+ cnt 1) cnt))))
+
+  ;; Open chunk cid into a mutable 64-slot !vec for in-place batch writes (top-level !vec return, zero values-!).
+  (def open-cid-mut! ((cid i64) (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
+      -> (!vec (? dbt/DbRow))
+    (let ((old-cv (get-or chunks cid nil)))
+      (if (not (null old-cv))
+        (chunk-copy-mut! old-cv)
+        (if (fx= (map-len delta) 0)
+          (vec-make 64 nil)
+          (load-sparse-chunk! delta (fxshl cid 6) 0 (vec-make 64 nil))))))
+
+  ;; Return (values was-in-chunks init-live-count) for chunk cid matching open-cid-mut!.
+  (def count-cid-live ((cid i64) (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))))
+      -> (values bool i64)
+    (let ((old-cv (get-or chunks cid nil)))
+      (if (not (null old-cv))
+        (values t (count-chunk-live old-cv 0 0))
+        (if (fx= (map-len delta) 0)
+          (values nil 0)
+          (values nil (count-sparse-chunk delta (fxshl cid 6) 0 0))))))
+
+  ;; Sync a sparse (< CHUNK-PACK-MIN-ROWS) chunk's 64 slots back to delta map (100% tail-recursive).
+  (def- sync-sparse-to-delta ((cv (vec (? dbt/DbRow))) (base i64) (i i64) (delta (map i64 dbt/DbRow)))
+      -> (map i64 dbt/DbRow)
+    (if (fx>= i 64)
+      delta
+      (let ((r (vec-ref cv i)) (pk (fx+ base i)))
+        (sync-sparse-to-delta cv base (fx+ i 1)
+          (if (null r)
+            (if (has delta pk) (del delta pk) delta)
+            (put delta pk r))))))
+
+  ;; Flush an open mutable 64-slot chunk back to disjoint (delta, chunks, dirty-cids) without packing yet.
+  ;; Zero-touch chunks (e.g. absent-PK delete probes) leave chunks & dirty-cids untouched so PackedChunk stays intact.
+  (def flush-open-cid ((cid i64) (cv (!vec (? dbt/DbRow))) (was-in bool) (live i64) (touches i64)
+                       (delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
+                       (dirty (list (pair i64 i64))))
+      -> (values (map i64 dbt/DbRow) (map i64 (vec (? dbt/DbRow))) (list (pair i64 i64)))
+    (cond
+      ((or (fx< cid 0) (fx<= touches 0)) (values delta chunks dirty))
+      (was-in
+       (if (fx= live 0)
+         (values delta (del chunks cid) (cons (cons cid touches) dirty))
+         (values delta (put chunks cid cv) (cons (cons cid touches) dirty))))
+      ((fx>= live (CHUNK-PACK-MIN-ROWS))
+       (let ((d1 (if (fx= (map-len delta) 0) delta (del-cid-from-delta delta (fxshl cid 6) 0))))
+         (values d1 (put chunks cid cv) (cons (cons cid touches) dirty))))
+      (t
+       (values (sync-sparse-to-delta cv (fxshl cid 6) 0 delta) chunks dirty))))
+
+  ;; Check whether dirty (cid . touches) list has strictly descending unique cids (0-HAMT fast path).
+  (def- dirty-strictly-desc-p ((xs (list (pair i64 i64))) (prev i64)) -> bool
+    (if (null xs)
+      t
+      (let ((c (car (car xs))))
+        (if (fx>= c prev) nil (dirty-strictly-desc-p (cdr xs) c)))))
+
+  ;; Deduplicate dirty (cid . touches) pairs by summing touches per unique cid (fallback for revisited chunks).
+  (def- dedup-dirty-cids ((xs (list (pair i64 i64))) (acc (!map i64 i64))) -> (map i64 i64)
+    (if (null xs)
+      acc
+      (let* ((pr (car xs)) (c (car pr)) (t0 (cdr pr)) (old (get-or acc c 0)))
+        (dedup-dirty-cids (cdr xs) (put acc c (fx+ old t0))))))
+
+  ;; Finalize one dirty chunk cid against pre-batch orig-chunks/orig-pchunks (updates pchunks, chb, sup once).
+  (def- fin-one-cid ((cid i64) (touches i64) (orig-c (map i64 (vec (? dbt/DbRow)))) (orig-p (map i64 PackedChunk))
+                     (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk)) (chb i64) (sup i64))
+      -> (values (map i64 PackedChunk) i64 i64)
+    (let* ((ocv (get-or orig-c cid nil))
+           (opc (get-or orig-p cid nil))
+           (old-b (fx+ (if (null ocv) 0 (CHUNK-VEC-BYTES))
+                       (if (null opc) 0 (packed-chunk-bytes opc))))
+           (ncv (get-or chunks cid nil)))
+      (cond
+        ((null ncv)
+         (if (null ocv)
+           (values pchunks chb sup)
+           (values (if (null opc) pchunks (del pchunks cid)) (fx- chb old-b) (add-u60 sup old-b))))
+        ((or (null ocv) (fx>= touches (CHUNK-PACK-MIN-ROWS)))
+         (let ((sup1 (if (null ocv) sup (add-u60 sup old-b))))
+           (bind (_cnt pc1) (pack-chunk-single-pass ncv)
+             (if (not (null pc1))
+               (let ((new-b (fx+ (CHUNK-VEC-BYTES) (packed-chunk-bytes pc1))))
+                 (values (put pchunks cid pc1) (add-u60 (fx- chb old-b) new-b) sup1))
+               (values (if (null opc) pchunks (del pchunks cid))
+                       (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1)))))
+        (t
+         (let ((sup1 (add-u60 sup old-b)))
+           (values (if (null opc) pchunks (del pchunks cid))
+                   (add-u60 (fx- chb old-b) (CHUNK-VEC-BYTES)) sup1))))))
+
+  ;; Finalize unique dirty pairs list directly without HAMT (100% tail-recursive).
+  (def- fin-dirty-pairs ((prs (list (pair i64 i64))) (orig-c (map i64 (vec (? dbt/DbRow))))
+                         (orig-p (map i64 PackedChunk)) (chunks (map i64 (vec (? dbt/DbRow))))
+                         (pchunks (map i64 PackedChunk)) (chb i64) (sup i64))
+      -> (values (map i64 PackedChunk) i64 i64)
+    (if (or (null prs) (fx< chb 0) (fx< sup 0))
+      (values pchunks chb sup)
+      (let ((pr (car prs)))
+        (bind (p1 b1 s1) (fin-one-cid (car pr) (cdr pr) orig-c orig-p chunks pchunks chb sup)
+          (fin-dirty-pairs (cdr prs) orig-c orig-p chunks p1 b1 s1)))))
+
+  ;; Finalize deduplicated dirty cid map keys (100% tail-recursive).
+  (def- fin-dirty-keys ((ks (list i64)) (dm (map i64 i64)) (orig-c (map i64 (vec (? dbt/DbRow))))
+                        (orig-p (map i64 PackedChunk)) (chunks (map i64 (vec (? dbt/DbRow))))
+                        (pchunks (map i64 PackedChunk)) (chb i64) (sup i64))
+      -> (values (map i64 PackedChunk) i64 i64)
+    (if (or (null ks) (fx< chb 0) (fx< sup 0))
+      (values pchunks chb sup)
+      (let ((c (car ks)))
+        (bind (p1 b1 s1) (fin-one-cid c (get dm c) orig-c orig-p chunks pchunks chb sup)
+          (fin-dirty-keys (cdr ks) dm orig-c orig-p chunks p1 b1 s1)))))
+
+  ;; Pack & charge all dirty chunks touched during one chunk-direct apply-tid-run batch (at most once per unique cid).
+  (def finalize-chunk-packs ((orig-c (map i64 (vec (? dbt/DbRow)))) (orig-p (map i64 PackedChunk))
+                             (chunks (map i64 (vec (? dbt/DbRow)))) (pchunks (map i64 PackedChunk))
+                             (chb i64) (dirty (list (pair i64 i64)))) -> (values (map i64 PackedChunk) i64 i64)
+    (cond
+      ((null dirty) (values pchunks chb 0))
+      ((dirty-strictly-desc-p (cdr dirty) (car (car dirty)))
+       (fin-dirty-pairs dirty orig-c orig-p chunks pchunks chb 0))
+      (t
+       (let ((dm (dedup-dirty-cids dirty (map))))
+         (fin-dirty-keys (map-keys dm) dm orig-c orig-p chunks pchunks chb 0))))))

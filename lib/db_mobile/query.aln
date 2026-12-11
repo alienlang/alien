@@ -524,35 +524,38 @@
       (t (let ((d (fx- hi lo))) (if (fx< d max-span) (fx+ d 1) -1)))))
 
   ;; Direct O(span) PK-range probe for QPredTrue via single get-or lookup (zero map-keys, zero eval-pred3).
-  (def- direct-range-loop-true ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (cap i64) (seen i64)
-                                (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) QryErr)
-    (let ((r (get-or rmap cur nil)))
+  ;; Direct O(span) PK-range probe across disjoint (delta, chunks) with QPredTrue (zero map rebuild or map-keys).
+  (def- direct-range-loop-true ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
+                                (cur i64) (hi i64) (cap i64) (seen i64) (acc (list dbt/DbRow)))
+      -> (res/Result (list dbt/DbRow) QryErr)
+    (let ((r (cd/delta-lookup delta chunks cur)))
       (cond
         ((null r)
          (if (fx= cur hi)
            (res/Ok (reverse acc))
-           (direct-range-loop-true rmap (fx+ cur 1) hi cap seen acc)))
+           (direct-range-loop-true delta chunks (fx+ cur 1) hi cap seen acc)))
         ((fx>= seen cap) (res/Err (QryWorkLimit)))
         ((fx= cur hi) (res/Ok (reverse (cons r acc))))
         (t
-         (direct-range-loop-true rmap (fx+ cur 1) hi cap (fx+ seen 1) (cons r acc))))))
+         (direct-range-loop-true delta chunks (fx+ cur 1) hi cap (fx+ seen 1) (cons r acc))))))
 
-  ;; Direct O(span) PK-range probe via single get-or lookup without ever calling `map-keys` (100% tail-recursive).
+  ;; Direct O(span) PK-range probe across disjoint (delta, chunks) without calling `map-keys` (100% tail-recursive).
   ;; Enforces <= cap matching rows (failing QryWorkLimit on overflow per section 6.2).
-  (def- direct-range-loop ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (cap i64) (seen i64) (pred QPred)
-                           (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) QryErr)
-    (let ((r (get-or rmap cur nil)))
+  (def- direct-range-loop ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
+                           (cur i64) (hi i64) (cap i64) (seen i64) (pred QPred) (acc (list dbt/DbRow)))
+      -> (res/Result (list dbt/DbRow) QryErr)
+    (let ((r (cd/delta-lookup delta chunks cur)))
       (cond
         ((null r)
          (if (fx= cur hi)
            (res/Ok (reverse acc))
-           (direct-range-loop rmap (fx+ cur 1) hi cap seen pred acc)))
+           (direct-range-loop delta chunks (fx+ cur 1) hi cap seen pred acc)))
         ((fx>= seen cap) (res/Err (QryWorkLimit)))
         (t
          (let ((acc1 (if (fx= (eval-pred3 pred r) 1) (cons r acc) acc)))
            (if (fx= cur hi)
              (res/Ok (reverse acc1))
-             (direct-range-loop rmap (fx+ cur 1) hi cap (fx+ seen 1) pred acc1)))))))
+             (direct-range-loop delta chunks (fx+ cur 1) hi cap (fx+ seen 1) pred acc1)))))))
 
   ;; Bounded PK-range filter over sorted PKs detecting > max-rows overflow (fails QryWorkLimit per section 6.2).
   (def- range-pks-loop ((pks (list i64)) (lo i64) (hi i64) (cap i64) (cnt i64) (acc (list i64)))
@@ -591,7 +594,7 @@
                           (extra-h-fixed i64) (b QryBudget) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) QryErr))
     (let* ((rc (en/tablesnap-row-count ts))
-           (dlen (map-len (en/tablesnap-delta-rows ts)))
+           (dlen (fx+ (map-len (en/tablesnap-delta-rows ts)) (cd/count-chunks-rows (en/tablesnap-delta-chunks ts))))
            (lg-d (ceil-log2 (if (fx> dlen 1) dlen 1) 1))
            (dk-trav-w (cd/mul-u60 dlen (QRY-MIN-COL-WIDTH)))
            (dk-sort-w (cd/mul-u60 (cd/mul-u60 dlen lg-d) (QRY-MIN-COL-WIDTH)))
@@ -619,7 +622,7 @@
         (t (let* ((tid (dbt/tableschema-id (val/mobiletable-schema (en/tablesnap-table ts))))
                   (max-skips (fx/ (fx- (qrybudget-max-work b) tot-w) (QRY-MIN-COL-WIDTH)))
                   (rr (rsv/row-seg-range-overlay-budgeted-vcache (en/tablesnap-seg-view ts) tid
-                                                                 (en/tablesnap-delta-rows ts)
+                                                                 (en/tablesnap-all-delta-rows ts)
                                                                  (en/tablesnap-tombstones ts) lo hi probe-n max-skips vc))
                   (vc1 (vv/vblkresult-vcache rr))
                   (d1 (vv/vblkresult-dirty rr)))
@@ -675,7 +678,8 @@
               (run-seg-pk-range ts lo hi pred pred-w sort-w row-mem extra-w-per-row extra-w-fixed
                                 extra-h-per-row extra-h-fixed b vc))
              (t
-              (let* ((rmap (en/tablesnap-delta-rows ts))
+              (let* ((delta (en/tablesnap-delta-rows ts))
+                     (chunks (en/tablesnap-delta-chunks ts))
                      (cap (qrybudget-max-rows b))
                      (probe-n (if (fx<= rc cap) rc (fx+ cap 1)))
                      (span (narrow-span-or-neg lo hi probe-n)))
@@ -697,8 +701,8 @@
                        (vv/make-vblkresult vc nil nil (res/Err (QryWorkLimit))))
                       (t (vv/make-vblkresult vc nil nil
                            (match (match pred
-                                    ((QPredTrue) (direct-range-loop-true rmap lo hi cap 0 nil))
-                                    (_ (direct-range-loop rmap lo hi cap 0 pred nil)))
+                                    ((QPredTrue) (direct-range-loop-true delta chunks lo hi cap 0 nil))
+                                    (_ (direct-range-loop delta chunks lo hi cap 0 pred nil)))
                              ((res/Err e) (res/Err e))
                              ((res/Ok rs) (res/Ok (cons rs (cons tot-w tot-h)))))))))
                   (let* ((lg-rc (ceil-log2 (if (fx> rc 1) rc 1) 1))
@@ -722,11 +726,12 @@
                        (vv/make-vblkresult vc nil nil (res/Err (QryWorkLimit))))
                       ((or (fx< tot-h 0) (fx> tot-h (qrybudget-max-heap b)))
                        (vv/make-vblkresult vc nil nil (res/Err (QryWorkLimit))))
-                      (t (vv/make-vblkresult vc nil nil
-                           (match (range-pks-loop (sort-i64-fast (map-keys rmap)) lo hi cap 0 nil)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok pks) (res/Ok (cons (filter-pks-loop pks rmap pred nil)
-                                                         (cons tot-w tot-h))))))))))))))
+                      (t (let ((rmap (en/tablesnap-all-delta-rows ts)))
+                           (vv/make-vblkresult vc nil nil
+                             (match (range-pks-loop (sort-i64-fast (map-keys rmap)) lo hi cap 0 nil)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok pks) (res/Ok (cons (filter-pks-loop pks rmap pred nil)
+                                                           (cons tot-w tot-h)))))))))))))))
           ((AccScan)
            (if (fx> rc (qrybudget-max-rows b))
              (vv/make-vblkresult vc nil nil (res/Err (QryWorkLimit)))

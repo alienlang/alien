@@ -487,7 +487,7 @@
                                           ((or (not (sg/structentry-available se)) (fx> cut-rows 0))
                                            (srch/search-mark-unavailable idx0))
                                           ((has pub-tbls tid)
-                                           (let* ((ts (get pub-tbls tid)) (rs (en/tablesnap-delta-rows ts)))
+                                           (let* ((ts (get pub-tbls tid)) (rs (en/tablesnap-all-delta-rows ts)))
                                              (replay-delta-search idx0 rs (cd/sort-i64 (map-keys rs) nil))))
                                           (t idx0))))
                                  (recover-search-structs (cdr structs) m0 smap hm open-verify cut-tbls pub-tbls defs
@@ -505,7 +505,7 @@
                                  (let* ((idx1 (if (and (srch/search-index-available-p idx0) (has pub-tbls tid))
                                                 (let* ((ts (get pub-tbls tid))
                                                        (i1 (replay-tombs-search idx0 (map-keys (en/tablesnap-tombstones ts))))
-                                                       (rs (en/tablesnap-delta-rows ts)))
+                                                       (rs (en/tablesnap-all-delta-rows ts)))
                                                   (replay-delta-search i1 rs (cd/sort-i64 (map-keys rs) nil)))
                                                 idx0)))
                                    (recover-search-structs (cdr structs) m0 smap hm open-verify cut-tbls pub-tbls defs
