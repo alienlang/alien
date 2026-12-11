@@ -81,7 +81,7 @@ struct adsp_auv3_active_ctx {
   uint32_t channels_out;
 
   /* Preallocated disjoint planar scratch channels:
-   * - `in_scratch_mem`: channels_in * max_frames floats
+   * - `in_scratch_mem`: channels_in * h_max floats (supports pullInputBlock across full host render!)
    * - `out_scratch_mem`: channels_out * h_max floats (supports `mData == NULL` assignment across full host render!) */
   float *in_scratch_mem;
   float *out_scratch_mem;
@@ -218,14 +218,14 @@ static inline int adsp_auv3_adapter_allocate(struct adsp_auv3_adapter *ad,
   }
 
   if (ctx->channels_in > 0u) {
-    ctx->in_scratch_mem = (float *)calloc((size_t)ctx->channels_in * (size_t)ctx->max_frames, sizeof(float));
+    ctx->in_scratch_mem = (float *)calloc((size_t)ctx->channels_in * (size_t)ctx->h_max, sizeof(float));
     if (!ctx->in_scratch_mem) {
       adsp_slab_free(ctx->slab, ctx->slab_bytes, ctx->slab_mlocked);
       free(ctx);
       return 0;
     }
     for (uint32_t c = 0u; c < ctx->channels_in; ++c) {
-      ctx->in_ptrs[c] = ctx->in_scratch_mem + (size_t)c * (size_t)ctx->max_frames;
+      ctx->in_ptrs[c] = ctx->in_scratch_mem + (size_t)c * (size_t)ctx->h_max;
     }
   }
   if (ctx->channels_out > 0u) {
