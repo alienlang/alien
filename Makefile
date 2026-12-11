@@ -1221,13 +1221,12 @@ verify-touch: build/alien-compiler build/alien build/alien-run
 	[ -f lib/touch/verify_touch_theorems.lean ] || { echo "ERROR: missing lib/touch/verify_touch_theorems.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file lib/touch/verify_touch_theorems.lean
 
-# Verify the AlienBrowser security theorems (lib/browser/verify_sec_theorems.lean) with the canonical proof gate.
+# Verify the AlienBrowser security contracts (verify_sec.aln + verify_sec_v18.aln) and theorems (lib/browser/verify_sec_theorems.lean).
 # FAILS, exit 1, if lean is missing.
-verify-browser: build/alien-compiler build/alien build/alien-run
+verify-browser: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln lib/browser/verify_sec_theorems.lean
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	[ -f lib/browser/verify_sec_theorems.lean ] || { echo "ERROR: missing lib/browser/verify_sec_theorems.lean" >&2; exit 1; }; \
-	./bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean
+	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean
 
 # AlienGames Lean 4 files (generated extraction + proofs; referenced by verify-game and check-test-hygiene).
 GAME_LEAN_FILES := bench/verify/game/GameExtracted.lean bench/verify/game/GameProofs.lean
@@ -1269,14 +1268,15 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 
 # Run every single-file domain proof gate concurrently (VERIFY_JOBS workers) after one run_verify pre-build and the
 # contracts_demo.lean freshness check. FAILS, exit 1, if lean is missing or any gate rejects its file.
-verify-domains: build/alien-compiler build/alien build/alien-lean build/alien-run
+verify-domains: build/alien-compiler build/alien build/alien-verify build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
+	for req in $(VERIFY_DOMAIN_FILES) $(MEDIA_LEAN_FILES) lib/browser/verify_sec.aln lib/browser/verify_sec_v18.aln bench/verify/db/AlienDbExtracted.lean bench/verify/db/AlienDbExtractedContract.txt bench/verify/db/AlienDbSafetyContract.txt bench/verify/media/MediaContract.txt bench/verify/web/AlienWebWave7Safety.pins tests/web/w7_vectors.sexp bench/verify/web/AlienWebWave8Safety.pins tests/web/w8_vectors.sexp; do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
 	$(CONTRACTS_FRESH_SH); \
+	./build/alien-run --lib-dir lib tests/browser/verify_browser_proofs.aln --require-lean --extracted-only; \
 	printf '%s\n' $(VERIFY_DOMAIN_FILES) | xargs -d '\n' -P "$(VERIFY_JOBS)" -I{} sh -c 'echo "[verify-domains] $$1"; ./bench/verify/run_verify.aln --verify-acr-file "$$1" || { echo "ERROR: proof gate rejected $$1" >&2; exit 255; }' _ {}
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,

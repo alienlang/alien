@@ -36,7 +36,7 @@
   (import browser.legacy_parse :as lh)
   (import browser.css_core :as css)
   (import browser.web_style :as ws)
-  (import browser.web_media_core :as wm)
+  (import browser.web_media_cold :as wm)
   (import browser.web_grid_table :as wgt)
   (import browser.web_paint_v11 :as wp)
   (import browser.web_v12 :as w12)

@@ -16,6 +16,9 @@
 (import browser.js_vm :as js)
 (import browser.js_compile :as jc)
 (import browser.js_dom_v15 :as d15)
+(import browser.js_es6_desugar :as es6)
+(import browser.js_dom_v18 :as d18)
+(import browser.js_sched_v18 :as sch18)
 (import browser.web_canvas2d :as c2d)
 
 ;; Maximum HTML/state input bytes accepted by Wasm JS FFI entrypoints (4 MiB).
@@ -1237,6 +1240,41 @@
 (export-c "browser_js_read_canvas_rgba" browser-js-read-canvas-rgba
   ((nav-seq i64) (inc i64) (cturn i64) (uid i64) (gen i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
+(def- jstr-arr-v18 ((xs (list str)) (first bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* (((b1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((b2 !strbuf) (strbuf-push-str! b1 (json/quote-str (car xs)))))
+      (jstr-arr-v18 (cdr xs) nil b2))))
+
+;; V18 ES6 + fuel-bounded Event Loop evaluation endpoint (`js_es6_desugar` + `js_sched_v18`).
+(def browser-js-v18-eval-es6-json ((src-ptr any) (src-len i64) (orig-ptr any) (orig-len i64)
+                                   (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< src-len 0) (fx> src-len 65536) (fx< orig-len 0) (fx> orig-len 512)
+         (fx< out-cap 0) (and (fx> src-len 0) (ffi-ptr-null? src-ptr))
+         (and (fx> orig-len 0) (ffi-ptr-null? orig-ptr))) -1)
+    (t
+     (with-arena
+       (let* ((src (if (fx= src-len 0) "" (ffi-read-str src-ptr src-len)))
+              (orig (if (fx= orig-len 0) "https://alien.local" (ffi-read-str orig-ptr orig-len)))
+              (lims (lim/browser-default-limits))
+              (r0 (js/js-realm-new (map)))
+              (ev0 (sch18/v18-sched-new orig orig nil nil)))
+         (match (sch18/v18-sched-eval ev0 src r0 lims t)
+           ((res/Err ep)
+            (write-out (cat "{\"ok\":false,\"terminated\":" (if (sch18/eventloopv18-terminated (car ep)) "true" "false")
+                            ",\"error\":" (json/quote-str (cdr ep)) "}") out-buf out-cap))
+           ((res/Ok pr)
+            (let* ((ev1 (car pr)) (r1 (cdr pr))
+                   (logs (js/jsrealm-logs r1)))
+              (write-out (cat "{\"ok\":true,\"version\":18,\"steps\":" (str (sch18/eventloopv18-steps-used ev1))
+                              ",\"logs\":" (jstr-arr-v18 logs t (strbuf-push-byte! (strbuf-new 32) 91)) "}")
+                         out-buf out-cap)))))))))
+
 (export-c "browser_js_put_image_snap_v17" browser-js-put-image-snap-v17
   ((nav-seq i64) (inc i64) (node-uid i64) (img-req-id i64) (w i64) (h i64) (tainted i64)
    (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
+
+(export-c "browser_js_v18_eval_es6_json" browser-js-v18-eval-es6-json
+  ((src-ptr c-ptr) (src-len i64) (orig-ptr c-ptr) (orig-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
