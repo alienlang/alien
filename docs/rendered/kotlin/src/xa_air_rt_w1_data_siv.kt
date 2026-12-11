@@ -3549,8 +3549,8 @@ private fun xaAirRtW1dSslotTls13Ops(): Any? {
                             "i32",
                             listOf(
                                 "xor",
-                                listOf("load", "i32", "ivbuf", 4L),
-                                listOf("bswap32", listOf("trunc", "i32", listOf("shr", "seq", 32L)))
+                                listOf("zext", "i64", listOf("load", "i32", "ivbuf", 4L)),
+                                listOf("zext", "i64", listOf("bswap32", listOf("trunc", "i32", listOf("shr", "seq", 32L))))
                             )
                         )
                     ),
@@ -3564,8 +3564,8 @@ private fun xaAirRtW1dSslotTls13Ops(): Any? {
                             "i32",
                             listOf(
                                 "xor",
-                                listOf("load", "i32", "ivbuf", 8L),
-                                listOf("bswap32", listOf("trunc", "i32", "seq"))
+                                listOf("zext", "i64", listOf("load", "i32", "ivbuf", 8L)),
+                                listOf("zext", "i64", listOf("bswap32", listOf("trunc", "i32", "seq")))
                             )
                         )
                     ),

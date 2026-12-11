@@ -4881,10 +4881,14 @@ func xaAirRtW1dSslotTls13Ops() any {
 							alSym("i32"),
 							[]any{
 								alSym("xor"),
-								[]any{alSym("load"), alSym("i32"), alSym("ivbuf"), 4},
+								[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("ivbuf"), 4}},
 								[]any{
-									alSym("bswap32"),
-									[]any{alSym("trunc"), alSym("i32"), []any{alSym("shr"), alSym("seq"), 32}},
+									alSym("zext"),
+									alSym("i64"),
+									[]any{
+										alSym("bswap32"),
+										[]any{alSym("trunc"), alSym("i32"), []any{alSym("shr"), alSym("seq"), 32}},
+									},
 								},
 							},
 						},
@@ -4899,8 +4903,12 @@ func xaAirRtW1dSslotTls13Ops() any {
 							alSym("i32"),
 							[]any{
 								alSym("xor"),
-								[]any{alSym("load"), alSym("i32"), alSym("ivbuf"), 8},
-								[]any{alSym("bswap32"), []any{alSym("trunc"), alSym("i32"), alSym("seq")}},
+								[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i32"), alSym("ivbuf"), 8}},
+								[]any{
+									alSym("zext"),
+									alSym("i64"),
+									[]any{alSym("bswap32"), []any{alSym("trunc"), alSym("i32"), alSym("seq")}},
+								},
 							},
 						},
 					},

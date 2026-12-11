@@ -4573,7 +4573,7 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
     }())
     let allAirFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
     let nogc0 = xaBeWasmNogcSet(allAirFns)
-    let mc0c = (((mc0b.merging(["nogc": nogc0]) { _, new in new }).merging(["nat-leaf": xaBeWasmNatLeafSet(allAirFns, nogc0)]) { _, new in new }).merging(["noframe-nat": xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))]) { _, new in new }).merging(["mvn-obs": xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap)]) { _, new in new }
+    let mc0c = ((mc0b.merging(["nogc": nogc0]) { _, new in new }).merging(["nat-leaf": xaBeWasmNatLeafSet(allAirFns, nogc0)]) { _, new in new }).merging(["mvn-obs": xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap)]) { _, new in new }
     let stubSpecs = xaBeWasmStubSpecs()
     let r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
     let r1 = xaBeWasmRegAir(ufns, r0.1, r0.0, true)
@@ -4607,8 +4607,9 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
     }())
     let mc1 = ({
         let __th_1 = r5.0
-        let __th_2 = xaBeWasmMput("lbl2name", lbl2, __th_1)
-        return xaBeWasmMput("data-lbls", dlbls2, __th_2)
+        let __th_2 = xaBeWasmMput("noframe-nat", xaBeWasmNoframeNatSet(allAirFns, nogc0, r5.0), __th_1)
+        let __th_3 = xaBeWasmMput("lbl2name", lbl2, __th_2)
+        return xaBeWasmMput("data-lbls", dlbls2, __th_3)
     }())
     let cu = xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, nil, mc1)
     let cr = xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, cu.1)

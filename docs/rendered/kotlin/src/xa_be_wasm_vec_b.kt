@@ -5542,7 +5542,15 @@ private fun xaBeWasmVShadowOne(f: Any?, maxSlots: Any?, availBytes: Any?, mc: An
             }
         }
     }
-    val scan = if (availBytes <= 0L) null else xaBeWasmScanFn(blks, 0L, nb, mc, 0L, 0L, emptyMap(), null, null)
+    val fnRes = run {
+        val info = if (mc == null || mc["fns"] == null) null else xaBeWasmFnInfo(xaAirFnName(f), mc)
+        if (info == null) {
+            xaBeWasmResVts(xaAirFnRets(f))
+        } else {
+            xaBeWasmInfoRvts(info)
+        }
+    }
+    val scan = if (availBytes <= 0L) null else xaBeWasmScanFn(blks, 0L, nb, fnRes, mc, 0L, 0L, emptyMap(), null, null)
     val s = if (scan == null) 0L else nth(0L, scan)
     val r = if (scan == null) 0L else nth(1L, scan)
     val hasCall = if (scan == null) null else nth(4L, scan)

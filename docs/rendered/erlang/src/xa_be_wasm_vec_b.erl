@@ -5440,9 +5440,19 @@ xa_be_wasm_v_shadow_one(F, MaxSlots, AvailBytes, Mc) ->
                 false -> G
             end
     end,
+    FnRes = begin
+        Info = case ((Mc =:= nil orelse Mc =:= []) orelse al_null(maps:get("fns", Mc, nil))) of
+            true -> nil;
+            false -> xa_be_wasm_fn_info(xa_air_fn_name(F), Mc)
+        end,
+        case (Info =:= nil orelse Info =:= []) of
+            true -> xa_be_wasm_res_vts(xa_air_fn_rets(F));
+            false -> xa_be_wasm_info_rvts(Info)
+        end
+    end,
     Scan = case (AvailBytes =< 0) of
         true -> nil;
-        false -> xa_be_wasm_scan_fn(Blks, 0, Nb, Mc, 0, 0, #{}, nil, nil)
+        false -> xa_be_wasm_scan_fn(Blks, 0, Nb, FnRes, Mc, 0, 0, #{}, nil, nil)
     end,
     S = case (Scan =:= nil orelse Scan =:= []) of
         true -> 0;

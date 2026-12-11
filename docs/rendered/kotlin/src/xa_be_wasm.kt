@@ -5244,7 +5244,7 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
     }
     val allAirFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns))
     val nogc0 = xaBeWasmNogcSet(allAirFns)
-    val mc0c = ((((mc0b + ("nogc" to nogc0)) + ("nat-leaf" to xaBeWasmNatLeafSet(allAirFns, nogc0))) + ("noframe-nat" to xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call")))) + ("mvn-obs" to xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap)))
+    val mc0c = (((mc0b + ("nogc" to nogc0)) + ("nat-leaf" to xaBeWasmNatLeafSet(allAirFns, nogc0))) + ("mvn-obs" to xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap)))
     val stubSpecs = xaBeWasmStubSpecs()
     val r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
     val r1 = xaBeWasmRegAir(ufns, r0.second, r0.first, true)
@@ -5278,8 +5278,9 @@ fun xaBeWasmCompileModOptsV(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?,
     }
     val mc1 = run {
         val __th_1 = r5.first
-        val __th_2 = xaBeWasmMput("lbl2name", lbl2, __th_1)
-        xaBeWasmMput("data-lbls", dlbls2, __th_2)
+        val __th_2 = xaBeWasmMput("noframe-nat", xaBeWasmNoframeNatSet(allAirFns, nogc0, r5.first), __th_1)
+        val __th_3 = xaBeWasmMput("lbl2name", lbl2, __th_2)
+        xaBeWasmMput("data-lbls", dlbls2, __th_3)
     }
     val cu = xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, null, mc1)
     val cr = xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, cu.second)
