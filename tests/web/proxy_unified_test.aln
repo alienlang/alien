@@ -1381,6 +1381,20 @@
            (equal (proxy/clientinfo-host ci-b4) "safe.example.com")))
     10))
 
+;; Regression pins: upstream HTTP/1.1 status-line bare-LF/CR/NUL/CTL smuggling and 1xx interim bare-LF smuggling fail closed with 502.
+(def- test-upstream-status-line-smuggling () -> i64 (!io !actors)
+  (let* ((r-lf (fwd-body (fwd-raw "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello" 4096 4096)))
+         (r-cr (fwd-body (fwd-raw "HTTP/1.1 200 OK\rX-Smug: 1\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (r-ctl (fwd-body (fwd-raw (cat "HTTP/1.1 200 OK" (bytes-byte 127) "\r\nContent-Length: 2\r\n\r\nok") 4096 4096)))
+         (r-1xx-lf (fwd-body (fwd-raw "HTTP/1.1 100 Continue\nX-Injected: 1\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" 4096 4096)))
+         (r-1xx-ok (fwd-body (fwd-raw "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok" 4096 4096))))
+    (chk "upstream-status-bare-lf-502" (equal r-lf "<err 502>"))
+    (chk "upstream-status-bare-cr-502" (equal r-cr "<err 502>"))
+    (chk "upstream-status-ctl-del-502" (equal r-ctl "<err 502>"))
+    (chk "upstream-1xx-bare-lf-502" (equal r-1xx-lf "<err 502>"))
+    (chk "upstream-1xx-clean-ok" (equal r-1xx-ok "ok"))
+    5))
+
 ;; Run all pure unit tests and live ACR loopback tests for web.proxy and web.unified.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (let* ((n1 (test-ip-cidr-pure))
@@ -1401,7 +1415,8 @@
          (n16 (test-fwd-unbalanced-quotes))
          (n17 (test-fwd-walk-invariants))
          (n18 (test-fwd-dialect-and-malformed-regress))
+         (n19 (test-upstream-status-line-smuggling))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
-                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))) (fx+ n17 n18)))))
+                   (fx+ (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))) (fx+ (fx+ n17 n18) n19)))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))

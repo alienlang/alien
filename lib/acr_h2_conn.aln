@@ -211,14 +211,23 @@
   ;; 2. RFC 9113 Section 8.2 / 8.3 Header Field Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+  ;; Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+  (def- lower-tchar-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 45) (fx= c 95) (fx= c 46) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38)
+        (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 94) (fx= c 96) (fx= c 124) (fx= c 126)))
+
+  ;; Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
+  (def- token-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (lower-tchar-p c)))
+
+  ;; Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
   (def- hdr-name-ok-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (fx<= c 32) (fx>= c 127) (and (fx>= c 65) (fx<= c 90)) (fx= c 58))
-          nil
-          (hdr-name-ok-loop s (fx+ i 1) n)))))
+    (cond
+      ((fx>= i n) t)
+      ((lower-tchar-p (byte s i)) (hdr-name-ok-loop s (fx+ i 1) n))
+      (t nil)))
 
   ;; Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
   (def- hdr-name-ok ((name str)) -> bool
@@ -228,20 +237,84 @@
         ((fx= (byte name 0) 58) (and (fx> n 1) (hdr-name-ok-loop name 1 n)))
         (t (hdr-name-ok-loop name 0 n)))))
 
-  ;; Check field-value bytes from i for NUL, CR, or LF.
+  ;; Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only.
   (def- hdr-value-ok-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((c (byte s i)))
-        (if (or (fx= c 0) (fx= c 10) (fx= c 13))
+        (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126)) (fx>= c 128))
+          (hdr-value-ok-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Return t when s[i..n) consists solely of RFC 9110 token bytes.
+  (def- token-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (token-byte-p (byte s i)) (token-ok-loop s (fx+ i 1) n))))
+
+  ;; Return t when s is a non-empty RFC 9110 token (for :method).
+  (def- token-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (token-ok-loop s 0 (len s))))
+
+  ;; Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes.
+  (def- scheme-tail-ok ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57)) (fx= c 43) (fx= c 45) (fx= c 46))
+          (scheme-tail-ok s (fx+ i 1) n)
+          nil))))
+
+  ;; Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+  (def- scheme-ok ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0)
+           (let ((c0 (byte s 0)))
+             (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122))))
+           (scheme-tail-ok s 1 n))))
+
+  ;; Return t when s[i..n) contains no SP or HTAB bytes.
+  (def- no-ws-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9)) nil (no-ws-loop s (fx+ i 1) n)))))
+
+  ;; Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+  (def- authority-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 64) (fx= c 47) (fx= c 63) (fx= c 35))
           nil
-          (hdr-value-ok-loop s (fx+ i 1) n)))))
+          (authority-loop s (fx+ i 1) n)))))
+
+  ;; Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+  (def- authority-ok ((s str)) -> bool
+    (and (fx> (len s) 0) (authority-loop s 0 (len s))))
+
+  ;; Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
+  (def- ascii-ci-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let* ((ca (byte a i))
+             (cb (byte b i))
+             (la (if (and (fx>= ca 65) (fx<= ca 90)) (fx+ ca 32) ca))
+             (lb (if (and (fx>= cb 65) (fx<= cb 90)) (fx+ cb 32) cb)))
+        (if (fx= la lb) (ascii-ci-eq-loop a b (fx+ i 1) n) nil))))
+
+  ;; Return t when a and b match under ASCII case-insensitive equality.
+  (def- ascii-ci-eq ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (ascii-ci-eq-loop a b 0 (len a))))
+
+  ;; Return t when scheme is "http" or "https" (ASCII case-insensitive).
+  (def- http-scheme-p ((scheme str)) -> bool
+    (or (ascii-ci-eq scheme "http") (ascii-ci-eq scheme "https")))
 
   ;; Return t for space or horizontal tab.
   (def- hdr-ws-p ((c i64)) -> bool
     (or (fx= c 32) (fx= c 9)))
 
-  ;; Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+  ;; Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace.
   (def- hdr-value-ok ((v str)) -> bool
     (let ((n (len v)))
       (if (fx= n 0)
@@ -289,13 +362,19 @@
   (def- ph-fail ((ph H2ParsedHeaders) (detail str)) -> H2ParsedHeaders
     (h2parsedheaders-with-err ph detail))
 
-  ;; Record one request pseudo-header, rejecting unknown names (mode 0 only).
+  ;; Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
   (def- ph-set-req-pseudo ((ph H2ParsedHeaders) (k str) (v str)) -> H2ParsedHeaders
     (cond
-      ((equal k ":method") (h2parsedheaders-with-method ph v))
-      ((equal k ":path") (h2parsedheaders-with-path ph v))
-      ((equal k ":scheme") (h2parsedheaders-with-scheme ph v))
-      ((equal k ":authority") (h2parsedheaders-with-authority ph v))
+      ((equal k ":method")
+       (if (token-ok v) (h2parsedheaders-with-method ph v) (ph-fail ph "invalid :method")))
+      ((equal k ":path")
+       (if (and (fx> (len v) 0) (no-ws-loop v 0 (len v)))
+         (h2parsedheaders-with-path ph v)
+         (ph-fail ph "invalid :path")))
+      ((equal k ":scheme")
+       (if (scheme-ok v) (h2parsedheaders-with-scheme ph v) (ph-fail ph "invalid :scheme")))
+      ((equal k ":authority")
+       (if (authority-ok v) (h2parsedheaders-with-authority ph v) (ph-fail ph "invalid :authority")))
       (t (ph-fail ph (cat "unknown request pseudo-header " k)))))
 
   ;; Record one content-length field, rejecting malformed or conflicting duplicates.
@@ -336,26 +415,41 @@
                  (ph-fail ph (cat "unknown response pseudo-header " k))))
               (t (parse-hdr-loop rest mode nil (put seen k t) (ph-set-req-pseudo ph k v) frags))))
            ((conn-specific-hdr-p k) (ph-fail ph (cat "connection-specific header " k)))
-           ((and (equal k "te") (not (equal v "trailers"))) (ph-fail ph "TE other than trailers"))
+           ((equal k "te")
+            (if (or (not (equal v "trailers")) (has frags "te"))
+              (ph-fail ph "TE other than single trailers")
+              (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))
+           ((and (fx= mode 0) (equal k "host"))
+            (if (or (has frags "host") (not (authority-ok v)))
+              (ph-fail ph "duplicate or invalid host header")
+              (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))
            ((equal k "content-length") (parse-hdr-loop rest mode t seen (ph-add-clen ph v) frags))
            (t (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))))))
 
-  ;; Apply the required pseudo-header rules once all fields of a block were validated, joining any
-  ;; repeated field exactly once.
+  ;; Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
   (def- finish-parsed-headers ((ph H2ParsedHeaders) (mode i64) (seen (map str bool))) -> H2ParsedHeaders
-    (let ((method (h2parsedheaders-method ph)))
+    (let* ((method (h2parsedheaders-method ph))
+           (path (h2parsedheaders-path ph))
+           (scheme (h2parsedheaders-scheme ph))
+           (auth (h2parsedheaders-authority ph))
+           (hdrs (h2parsedheaders-headers ph))
+           (host-v (if (has hdrs "host") (get hdrs "host") "")))
       (cond
         ((fx= mode 1)
          (if (fx< (h2parsedheaders-status ph) 100) (ph-fail ph "missing or invalid :status") ph))
         ((fx= mode 2) ph)
         ((or (not (has seen ":method")) (fx= (len method) 0)) (ph-fail ph "missing :method"))
+        ((and (has seen ":authority") (has hdrs "host") (not (ascii-ci-eq auth host-v)))
+         (ph-fail ph "conflicting :authority and host"))
         ((equal method "CONNECT")
-         (if (or (has seen ":scheme") (has seen ":path") (fx= (len (h2parsedheaders-authority ph)) 0))
+         (if (or (has seen ":scheme") (has seen ":path") (fx= (len auth) 0))
            (ph-fail ph "malformed CONNECT request")
            ph))
         ((or (not (has seen ":scheme")) (not (has seen ":path"))) (ph-fail ph "missing :scheme or :path"))
-        ((or (fx= (len (h2parsedheaders-path ph)) 0) (fx= (len (h2parsedheaders-scheme ph)) 0))
-         (ph-fail ph "empty :path or :scheme"))
+        ((or (fx= (len path) 0) (fx= (len scheme) 0)) (ph-fail ph "empty :path or :scheme"))
+        ((and (http-scheme-p scheme)
+              (not (or (fx= (byte path 0) 47) (and (equal method "OPTIONS") (equal path "*")))))
+         (ph-fail ph "invalid :path form for http/https"))
         (t ph))))
 
   ;; Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
