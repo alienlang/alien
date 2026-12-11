@@ -198,7 +198,8 @@
              (let ((sv (en/tablesnap-seg-view ts)))
                (cond
                  ((or (null sv) (not (rsv/rowsegview-is-lazy-p sv))
-                      (has (en/tablesnap-delta-rows ts) pk) (has (en/tablesnap-tombstones ts) pk))
+                      (cd/delta-has (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts) pk)
+                      (has (en/tablesnap-tombstones ts) pk))
                   (values nil 1 0 0))
                  (t
                   (let ((vc (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
@@ -436,11 +437,12 @@
                   (let ((enc (encode-chunk-range-body ts lo span lim)))
                     (cons nil (if (null enc) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc)))))
                  ((and (null sv) (fx>= span 1))
-                  (let ((enc (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) lo hi span lim)))
+                  (let ((enc (sc/encode-delta-range-body (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts)
+                                                         lo hi span lim)))
                     (cons nil (if (null enc) (res/Err (sl/ADM-ABI-ERR-TOO-LARGE)) (res/Ok enc)))))
                  ((fx> lim 0)
                   (let* ((eff-lim (if (fx> lim cap-lim) cap-lim lim))
-                         (vr (rsv/row-seg-range-overlay-budgeted-vcache sv tid (en/tablesnap-delta-rows ts)
+                         (vr (rsv/row-seg-range-overlay-budgeted-vcache sv tid (en/tablesnap-all-delta-rows ts)
                                                                         (en/tablesnap-tombstones ts) lo hi eff-lim
                                                                         1000000 vc))
                          (dirty (vv/vblkresult-dirty vr))
@@ -1380,23 +1382,24 @@
                (t
                 (let* ((st (ss/core-state-commit-vcache (ss/core-state-clear-step-meta st0) vc1 d1 nil))
                        (eng-vc (en/eng-with-vcache eng vc1))
-                       (svr (en/eng-stage-write-vcache eng-vc wops free-b))
+                       (svr (en/eng-stage-write-parts-vcache eng-vc wops free-b))
                        (st-s (ss/core-state-commit-vcache st (vv/vblkresult-vcache svr) (vv/vblkresult-dirty svr)
                                                           (vv/vblkresult-corrupt-id svr))))
                   (match (vv/vblkresult-val svr)
                     ((res/Err ee) (ss/core-fail-out st-s (sc/status-from-eng ee) (en/eng-err-msg ee)))
-                    ((res/Ok sr)
-                     (let* ((eng1 (en/stageresult-engine sr))
+                    ((res/Ok pr)
+                     (let* ((sr (car pr)) (fcrc (cdr pr))
+                            (eng1 (en/stageresult-engine sr))
                             (lsn (en/stageresult-lsn sr))
-                            (swi (ss/make-stagedwriteinfo tids wops drops 0 0 nil))
+                            (swi (ss/make-stagedwriteinfo tids nil drops 0 0 nil))
                             (st-vc (ss/core-state-with-r2 st-s (ss/r2-with-vcache (ss/corestate-r2 st-s)
                                                                                   (en/engine-vcache eng1))))
                             (st1 (ss/core-state-with-ready-step st-vc eng1 (ss/corestate-live st-vc) 0 0 0
                                                                 (ss/corestate-pending-flush-lsn st-vc)
                                                                 (put (ss/corestate-staged-tids st-vc) lsn swi)
                                                                 lsn nil nil))
-                            (resp (sc/encode-write-ok-resp lsn (en/stageresult-frame-bytes sr)
-                                                           (en/stageresult-flush-before-publish sr) tids)))
+                            (resp (sc/encode-write-ok-resp-parts lsn (en/stageresult-frame-bytes sr) fcrc
+                                                                 (en/stageresult-flush-before-publish sr) tids)))
                        (ss/make-stepout st1 resp nil))))))))))))))
 
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it on LocalState.
