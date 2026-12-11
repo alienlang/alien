@@ -1503,22 +1503,28 @@ def xa_air_ra_bridge_is_x64_2addr_p(opstr):
                                         (
                                             al_equal(opstr, "l.sub.ovf") or
                                             (
-                                                al_equal(opstr, "h.fx.add") or
+                                                al_equal(opstr, "l.add.c") or
                                                 (
-                                                    al_equal(opstr, "h.fx.sub") or
+                                                    al_equal(opstr, "l.sub.c") or
                                                     (
-                                                        al_equal(opstr, "h.fx.and") or
+                                                        al_equal(opstr, "h.fx.add") or
                                                         (
-                                                            al_equal(opstr, "h.fx.or") or
+                                                            al_equal(opstr, "h.fx.sub") or
                                                             (
-                                                                al_equal(opstr, "h.fx.xor") or
+                                                                al_equal(opstr, "h.fx.and") or
                                                                 (
-                                                                    al_equal(opstr, "l.fadd") or
+                                                                    al_equal(opstr, "h.fx.or") or
                                                                     (
-                                                                        al_equal(opstr, "l.fsub") or
+                                                                        al_equal(opstr, "h.fx.xor") or
                                                                         (
-                                                                            al_equal(opstr, "l.fmul") or
-                                                                            (al_equal(opstr, "l.fdiv") or (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")))
+                                                                            al_equal(opstr, "l.fadd") or
+                                                                            (
+                                                                                al_equal(opstr, "l.fsub") or
+                                                                                (
+                                                                                    al_equal(opstr, "l.fmul") or
+                                                                                    (al_equal(opstr, "l.fdiv") or (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")))
+                                                                                )
+                                                                            )
                                                                         )
                                                                     )
                                                                 )
@@ -2697,7 +2703,7 @@ def xa_air_ra_tgt_cold_calls_p(target):
     )
 
 # `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+# (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 # handler, catch or arena region.
 def xa_air_ra_xc_mark_exit_calls(air_fn, target):
     blocks = xa_air_fn_blocks(air_fn)

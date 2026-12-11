@@ -1694,6 +1694,8 @@ xa_air_ra_bridge_is_x64_2addr_p(Opstr) ->
         (Opstr =:= "l.sar") orelse
         (Opstr =:= "l.add.ovf") orelse
         (Opstr =:= "l.sub.ovf") orelse
+        (Opstr =:= "l.add.c") orelse
+        (Opstr =:= "l.sub.c") orelse
         (Opstr =:= "h.fx.add") orelse
         (Opstr =:= "h.fx.sub") orelse
         (Opstr =:= "h.fx.and") orelse
@@ -3634,7 +3636,7 @@ xa_air_ra_tgt_cold_calls_p(Target) ->
     end.
 
 %% `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on targets with cold-safepoint calls
-%% (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than two calls, or it has a
+%% (xa-air-ra-tgt-cold-calls-p), or `air-fn` itself when there are none, they hold more than 24 calls, or it has a
 %% handler, catch or arena region.
 xa_air_ra_xc_mark_exit_calls(AirFn, Target) ->
     Blocks = xa_air_fn_blocks(AirFn),

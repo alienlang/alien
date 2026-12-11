@@ -717,11 +717,11 @@
 
 ;; Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 ;; collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
-(def- xa-air-m4b-par-fused-lower-loop (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx acc)
+(def- xa-air-m4b-par-fused-lower-loop (hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx acc)
   (if (null hfuncs)
     (list (reverse acc) jit-p bclo-seen bclo-acc rt-acc)
     (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
-           (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
+           (afn2 (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data afn1 data-kinds) kd-ctx))
            (afn3 (xa-air-opt-l-fn afn2))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
@@ -740,7 +740,7 @@
                  (cons rt-seen rt-acc)
                  (xa-air-m4b-dedup-refs-loop fn-refs rt-seen rt-acc))))
       (xa-air-m4b-par-fused-lower-loop (cdr hfuncs) data-kinds bclo-tbl
-        jit1 nb-seen nb-acc (car rr) (cdr rr) pctx (cons afn4 acc)))))
+        jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx (cons afn4 acc)))))
 
 ;; Compile and stream already-lowered chunk `lfuncs` with chunk-wide GC and no-heap-regs facts.
 (def- xa-air-m4b-par-fused-be-loop (lfuncs fn-lbl-map data-map mod sst sdefs target nogc-fns nhr-ctx)
@@ -764,11 +764,11 @@
 ;; Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 ;; codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
 (def- xa-air-m4b-par-fused-stream-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target nhr-ctx
-                                        jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
+                                        jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
   (if (null hfuncs)
     (list mod sst sdefs jit-p bclo-seen bclo-acc rt-acc)
     (let* ((afn1 (xa-air-opt-h-fn-dk (car hfuncs) data-kinds))
-           (afn2 (xa-air-h2l-fn-with-data afn1 data-kinds))
+           (afn2 (xa-air-opt-kd-apply-one (xa-air-h2l-fn-with-data afn1 data-kinds) kd-ctx))
            (afn3 (xa-air-opt-l-fn afn2))
            (afn4 (if (null pctx) afn3 (xa-air-attach-prof-fid-one afn3 (car pctx) (cdr pctx))))
            (blks (xa-air-fn-blocks afn3))
@@ -799,16 +799,16 @@
                (nsst (car streamed))
                (nsdefs (cdr streamed)))
           (xa-air-m4b-par-fused-stream-loop (cdr hfuncs) data-kinds fn-lbl-map data-map bclo-tbl
-            (xa-par-reset-code new-mod) nsst nsdefs target nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx))))))
+            (xa-par-reset-code new-mod) nsst nsdefs target nhr-ctx jit1 nb-seen nb-acc (car rr) (cdr rr) pctx kd-ctx))))))
 
 ;; Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 ;; 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
 (def xa-air-m4b-par-fused-chunk-loop (hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
-                                      jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
+                                      jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
   (if (fx> (xa-list-len hfuncs) 32)
     (xa-air-m4b-par-fused-stream-loop hfuncs data-kinds fn-lbl-map data-map bclo-tbl mod sst sdefs target
-      (cons 'local (xa-air-ra-target-x64-for-nhr target)) jit-p bclo-seen bclo-acc rt-seen rt-acc pctx)
-    (let* ((lr (xa-air-m4b-par-fused-lower-loop hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx nil))
+      (cons 'local (xa-air-ra-target-x64-for-nhr target)) jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx)
+    (let* ((lr (xa-air-m4b-par-fused-lower-loop hfuncs data-kinds bclo-tbl jit-p bclo-seen bclo-acc rt-seen rt-acc pctx kd-ctx nil))
            (lfuncs (nth 0 lr))
            (nogc-fns (xa-be-x64-compute-nogc-fns lfuncs))
            (nhr-ctx (xa-be-x64-mk-nhr-ctx lfuncs target))
@@ -1582,7 +1582,7 @@
              (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
              (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
              (res (xa-air-m4b-par-fused-chunk-loop hfuncs1 data-kinds fn-lbl-map data-map bclo-tbl
-                    m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx))
+                    m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx nil))
              (mf (nth 0 res))
              (csst (nth 1 res))
              (sdefs (nth 2 res))
@@ -2171,6 +2171,7 @@
          (wt2 (cdr (cdr wopts)))
          (hoist-bclo (if (pairp wt2) (car wt2) nil))
          (hoist-tgt (if (and (pairp wt2) (pairp (cdr wt2))) (car (cdr wt2)) nil))
+         (kd-ctx (if (and (pairp wt2) (pairp (cdr wt2)) (pairp (cddr wt2))) (car (cddr wt2)) nil))
          (m0 (xa-cmod-upd cmodw :code nil :cold nil :id base-id :lams nil
                :symord nil :strord nil :bigord nil :quos nil :data nil
                :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg cmodw) base-id)))
@@ -2178,7 +2179,7 @@
          (target (if (null hoist-tgt) (xa-air-ra-target-x64) hoist-tgt))
          (pctx (if (null prof) nil (cons (xa-cmod-xcmfuns m0) top-fn)))
          (res (xa-air-m4b-par-fused-chunk-loop chunk-hfuncs data-kinds fn-lbl-map data-map bclo-tbl
-                m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx))
+                m0 (xa-stream-new 0 nil) nil target init-jit-p (map) nil (map) nil pctx kd-ctx))
          (mf (nth 0 res))
          (csst (nth 1 res))
          (sdefs (nth 2 res))
@@ -2436,6 +2437,7 @@
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (wcr (xa-air-wproof-certify-fns-opt hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
          (data-kinds (cdr wcr))
+         (kd-ctx (xa-air-opt-kd-collect-seeds (car wcr) mod-data))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
          (f-sp (xa-air-split-top-fn (car wcr) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
          (u-hfns (car f-sp))
@@ -2454,7 +2456,7 @@
          (u-chunks (xa-air-lpt-partition u-weighted nchunks))
          (k-user (xa-list-len u-chunks))
          (target (xa-air-ra-target-x64))
-         (wopts (list pre-jit-p prof bclo-tbl target)))
+         (wopts (list pre-jit-p prof bclo-tbl target kd-ctx)))
     (if pre-jit-p
       (let* ((u-tasks (xa-air-m4b-mk-hfn-tasks u-chunks 0 id0 cmodw data-kinds fn-lbl-map data-map top-fn wopts 'hfn nil))
              (top-task (if (null top-hfns)
@@ -2630,7 +2632,7 @@
          (defs (nth 1 (cdr sr)))
          (pure-clo (xa-air-l-cmod-pure-clo-p cmod t))
          (hd (xa-air-m4b-lower-defs-par defs sigs top-fn pure-clo))
-         (fns (car hd))
+         (fns (xa-air-l-tag-mod-locals (car hd) cmod top-fn nil))
          (data (cdr hd))
          (kinds (xa-air-opt-h-inline-build-data-kinds data (map)))
          (ct (xa-air-m4b-inline-final-cands

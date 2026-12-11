@@ -2785,7 +2785,7 @@ def xa_be_x64_try_mul_mulh(ins0, ins1, ctx, st):
                 lo_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(lo_d), loc_map, vmap, fr)
                 hi_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(hi_d), loc_map, vmap, fr)
                 if al_equal(lo_xloc, hi_xloc):
-                    return None
+                    raise RuntimeError("xa-be-x64-try-mul-mulh: fused lo/hi share location")
                 else:
                     mul_op = (63 if al_equal((op1 if al_truthy(fwd_p) else op0), "l.umulh") else 64)
                     return xa_be_x64_emit_mul_wide(mul_op, x0, y0, lo_xloc, hi_xloc, loc_map, vmap, fr, data_map, st)
@@ -2877,6 +2877,14 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 115))
             else None
         )
+        adc = (
+            xa_be_x64_try_addc_adc(insts, i, n, ctx, st)
+            if (al_truthy(has_next) and
+                al_num_eq(c0, 108) and
+                al_num_eq(c2, 97) and
+                al_equal(opstr, "l.add.c"))
+            else None
+        )
         lek = (
             xa_be_x64_fusible_load_ext_kind(ins, ins1, al_at(ctx, 8))
             if (al_truthy(has_next) and al_num_eq(c0, 108) and al_num_eq(c2, 108))
@@ -2893,6 +2901,8 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 1)), n, bstart, air_fn, ctx, xa_be_x64_emit_rmw(rmw, ctx, st))
         elif (not (rot is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 3)), n, bstart, air_fn, ctx, rot)
+        elif (not (adc is None)):
+            return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 4)), n, bstart, air_fn, ctx, adc)
         elif (not (vfused is None)):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, vfused)
         elif (not (ts_st is None)):
@@ -2931,8 +2941,8 @@ def xa_be_x64_lower_blk_insts(insts, i, n, bstart, air_fn, ctx, st0):
             return xa_be_x64_lower_blk_insts(insts, al_wrap((i + 2)), n, bstart, air_fn, ctx, st1)
         else:
             mm_st = (
-                xa_be_x64_try_mul_mulh(ins, ins1, ctx, st)
-                if (al_truthy(has_next) and al_num_eq(c0, 108) and (al_num_eq(c2, 109) or al_num_eq(c2, 117)))
+                xa_be_x64_try_mul_mulh(ins, xa_air_v_inst_at(insts, al_wrap((i + 1))), ctx, st)
+                if ((al_wrap((i + 1)) < n) and al_num_eq(c0, 108) and (al_num_eq(c2, 109) or al_num_eq(c2, 117)))
                 else None
             )
             if (not (mm_st is None)):

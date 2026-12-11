@@ -2626,7 +2626,7 @@
                      (if raw-ok (xa-be-x64-trim-framed-cs ir1) ir1)
                      (xa-be-x64-crf-rewrite ir2 saves (xa-be-x64-crf-push-rev kept pad8 nil)
                        (xa-be-x64-crf-pop-rev kept pad8) pad-traps tail-opt nil nil))))))))
-    (xa-be-x64-uarch-post res fr has-fp-get-p)))
+    (xa-be-x64-uarch-post (xa-be-x64-pp-add-jcc-pass res) fr has-fp-get-p)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 8d. Scalar XMM machine peepholes (functions whose XMM use never reaches bits 127:64)

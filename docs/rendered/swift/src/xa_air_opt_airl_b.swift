@@ -3475,21 +3475,21 @@ func xaAirOptLScParamsLoop(_ bparams: Any?, _ j: Any?, _ edges: Any?, _ bpSet: A
         let pty = xaAirVParamType(p)
         let pfacts = xaAirVParamFacts(p)
         let vfacts = xaAirVValFacts(pname, valtbl)
-        let rep = ((xaAirOptLScProtectedFactP(pfacts) != nil || xaAirOptLScProtectedFactP(vfacts) != nil) ? nil : xaAirOptLScCheckParam(edges, j, pname, nil))
-        let rootOp = ((rep != nil && !(bpSet.index(forKey: rep) != nil)) ? xaAirOptSubstResolve(["var", rep], subst, 0) : nil)
-        let rootNm = ((pairp(rootOp) && rootOp.0 == "var") ? cadr(rootOp) : nil)
-        let ve = ((rootNm != nil && !(bpSet.index(forKey: rootNm) != nil)) ? valtbl[rootNm] : nil)
-        let defRpo = (ve == nil ? nil : xaAirOptRnGet(rpoNum, nth(3, ve)))
-        let ok = (ve != nil &&
-            defRpo != nil &&
-            defRpo < bRpo &&
-            xaAirTypeEqP(pty, nth(1, ve)) != nil &&
-            xaAirOptLScFactsCompatP(pfacts, nth(2, ve)) != nil &&
-            xaAirOptLScFactsCompatP(vfacts, nth(2, ve)) != nil &&
-            !(xaAirOptTagsHasP(nth(2, ve), "unique") != nil) &&
-            !(xaAirOptTagsHasP(nth(2, ve), "young") != nil) &&
-            !(xaAirVValImmutableP(rootNm, valtbl, origBlocks) != nil))
-        if ok != nil {
+        let rootOp = xaWordLScResolveParam(
+            pname,
+            pty,
+            pfacts,
+            vfacts,
+            edges,
+            j,
+            bpSet,
+            bRpo,
+            rpoNum,
+            valtbl,
+            origBlocks,
+            subst
+        )
+        if rootOp != nil {
             return xaAirOptLScParamsLoop(
                 bparams.1,
                 j + 1,
@@ -4959,7 +4959,7 @@ func xaAirOptLFn(_ fn0: Any?) -> Any? {
 /// strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
 /// reduction folds the branches they decide.
 func xaAirOptLFnCore(_ fn0: Any?) -> Any? {
-    let fn = xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0)))))
+    let fn = xaWordLCseAddcFn(xaAirOptLDomPropFn(xaAirOptKdFn(xaAirOptKbFn(xaAirOptKbF64Fn(xaAirOptLKindGuardFold(fn0))))))
     let blocks0 = xaAirFnBlocks(fn)
     let valtbl0 = xaAirFnValtbl(fn)
     let blkidx0 = xaAirFnBlkidx(fn)
