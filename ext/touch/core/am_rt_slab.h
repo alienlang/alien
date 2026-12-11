@@ -38,6 +38,13 @@ static void slab_take_arena(SlabCursor *c, AmArena *dst, size_t bytes, uint8_t i
     if (dst != NULL) am_arena_init(dst, p, bytes, id);
 }
 
+#ifdef AM_RT_AOT_ONLY
+static void slab_take_slot(SlabCursor *c, void **dst, size_t bytes) {
+    uint8_t *p = slab_take(c, bytes);
+    if (dst != NULL) *dst = p;
+}
+#endif
+
 /* Computes the slab size and, when app != NULL, carves every buffer.
  * cfg MUST be non-NULL and have already passed am_slab_config_valid(). */
 static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
@@ -55,6 +62,26 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
                         (uint8_t)(AM_ARENA_OLD_0 + i));
     }
     slab_take_arena(&c, app ? &app->scratch : NULL, cfg->layout_scratch_bytes, AM_ARENA_SCRATCH_ID);
+#ifdef AM_RT_AOT_ONLY
+    slab_take_slot(&c, app ? (void **)&app->patch_buf : NULL, cfg->patch_buf_bytes);
+    slab_take_slot(&c, app ? (void **)&app->effect_buf : NULL, cfg->effect_buf_bytes);
+    for (uint32_t i = 0; i < 2U; ++i) {
+        slab_take_slot(&c, app ? (void **)&app->tree_buf[i] : NULL, cfg->tree_snapshot_bytes);
+    }
+    slab_take_slot(&c, app ? (void **)&app->mmq_buf : NULL, cfg->mmq_buf_bytes);
+    slab_take_slot(&c, app ? (void **)&app->fwd_frame : NULL, 4U * fwd_pair_words(cfg->frame_arena_bytes));
+    slab_take_slot(&c, app ? (void **)&app->fwd_nursery : NULL, 4U * fwd_pair_words(cfg->state_nursery_bytes));
+    slab_take_slot(&c, app ? (void **)&app->fwd_old : NULL, 4U * fwd_single_words(cfg->old_gen_bytes));
+    slab_take_slot(&c, app ? (void **)&app->fwd_code[0] : NULL, 4U * fwd_pair_words(cfg->code_str_arena_bytes));
+#ifndef ALIEN_TOUCH_RELEASE
+    slab_take_slot(&c, app ? (void **)&app->reload_buf : NULL, cfg->reload_amst_bytes);
+#endif
+    slab_take_slot(&c, app ? (void **)&app->mcache : NULL, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
+    slab_take_slot(&c, app ? (void **)&app->mcache_pool : NULL, cfg->mcache_pool_bytes);
+    slab_take_slot(&c, app ? (void **)&app->code[0].strs : NULL, (size_t)cfg->bc_max_strs * sizeof(AmVal));
+    slab_take_arena(&c, app ? &app->code[0].str_arena : NULL, cfg->code_str_arena_bytes, AM_ARENA_CODE);
+    if (app != NULL) app->code[1].str_arena.arena_id = AM_ARENA_CODE;
+#else
     uint8_t *p = slab_take(&c, cfg->patch_buf_bytes);
     if (app != NULL) app->patch_buf = p;
     p = slab_take(&c, cfg->effect_buf_bytes);
@@ -71,29 +98,12 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     if (app != NULL) app->fwd_nursery = (uint32_t *)(void *)p;
     p = slab_take(&c, 4U * fwd_single_words(cfg->old_gen_bytes));
     if (app != NULL) app->fwd_old = (uint32_t *)(void *)p;
-    /* AOT-only builds (ALIEN_TOUCH_AOT_ONLY / AM_WASM_AOT_ONLY) never load an
-     * AMBC module, never run the VM interpreter, and never reload into slot 1,
-     * so vm_regs / verify_scratch / per-slot bc,consts / slot 1 strs & str_arena
-     * & fwd_code[1] are all unused. Skipping them in the slab plan cuts the
-     * WIDGET tier under -DALIEN_TOUCH_AOT_ONLY to <= 520 KiB (>= 42% smaller
-     * than the 908,096 B -DALIEN_TOUCH_RELEASE baseline); the surviving slot 0
-     * strs + str_arena are the AOT-interned literal pool. */
     for (uint32_t i = 0; i < 2U; ++i) {
-#ifdef AM_RT_AOT_ONLY
-        if (i == 1U) {
-            if (app != NULL) app->fwd_code[i] = NULL;
-            continue;
-        }
-#endif
         p = slab_take(&c, 4U * fwd_pair_words(cfg->code_str_arena_bytes));
         if (app != NULL) app->fwd_code[i] = (uint32_t *)(void *)p;
     }
-#ifdef AM_RT_AOT_ONLY
-    if (app != NULL) app->verify_scratch = NULL;
-#else
     p = slab_take(&c, cfg->bc_verify_scratch_bytes);
     if (app != NULL) app->verify_scratch = p;
-#endif
 #ifndef ALIEN_TOUCH_RELEASE
     p = slab_take(&c, cfg->reload_amst_bytes);
     if (app != NULL) app->reload_buf = p;
@@ -102,37 +112,9 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
     if (app != NULL) app->mcache = (AmMEntry *)(void *)p;
     p = slab_take(&c, cfg->mcache_pool_bytes);
     if (app != NULL) app->mcache_pool = p;
-#ifdef AM_RT_AOT_ONLY
-    if (app != NULL) app->vm_regs = NULL;
-#else
     p = slab_take(&c, (size_t)AM_VM_REG_WORDS * sizeof(AmVal));
     if (app != NULL) app->vm_regs = (AmVal *)(void *)p;
-#endif
     for (uint32_t i = 0; i < 2U; ++i) {
-#ifdef AM_RT_AOT_ONLY
-        /* Slot 0 keeps strs + str_arena for am_rt_const_str interning; slot 1
-         * is never loaded in AOT-only, so neither its bc/consts/strs nor its
-         * code str_arena are needed. The AmCodeSlot's str_arena struct still
-         * exists in-struct, but we zero-init it below so gc_add_src can skip
-         * the empty arena cleanly (its ->used == 0 and ->base == NULL). */
-        if (app != NULL) {
-            app->code[i].bc = NULL;
-            app->code[i].consts = NULL;
-        }
-        if (i == 1U) {
-            if (app != NULL) {
-                app->code[i].strs = NULL;
-                am_memset(&app->code[i].str_arena, 0, sizeof(app->code[i].str_arena));
-                app->code[i].str_arena.arena_id = AM_ARENA_CODE;
-            }
-            continue;
-        }
-        p = slab_take(&c, (size_t)cfg->bc_max_strs * sizeof(AmVal));
-        if (app != NULL) app->code[i].strs = (AmVal *)(void *)p;
-        p = slab_take(&c, cfg->code_str_arena_bytes);
-        if (app != NULL) am_arena_init(&app->code[i].str_arena, p,
-                                       cfg->code_str_arena_bytes, AM_ARENA_CODE);
-#else
         p = slab_take(&c, cfg->bc_max_bytes);
         if (app != NULL) app->code[i].bc = p;
         p = slab_take(&c, (size_t)cfg->bc_max_consts * sizeof(AmVal));
@@ -142,8 +124,8 @@ static size_t slab_plan(AmApp *app, uint8_t *base, const AmSlabConfig *cfg) {
         p = slab_take(&c, cfg->code_str_arena_bytes);
         if (app != NULL) am_arena_init(&app->code[i].str_arena, p,
                                        cfg->code_str_arena_bytes, AM_ARENA_CODE);
-#endif
     }
+#endif
     return (c.off + (AM_SLAB_ALIGN - 1U)) & ~(size_t)(AM_SLAB_ALIGN - 1U);
 }
 
@@ -189,6 +171,11 @@ static AmApp *app_init_in(uint32_t profile, void *mem, size_t len, uint32_t poli
     app->slab = (uint8_t *)mem;
     app->slab_free = fr;
     am_memset(app->mcache, 0, (size_t)cfg->mcache_slots * sizeof(AmMEntry));
+#ifdef AM_RT_AOT_ONLY
+    for (uint32_t i = 0; i < 2U; ++i) {
+        am_memset(app->tree_buf[i], 0, sizeof(AmTreeHdr));
+    }
+#else
     app->mcache_count = 0;
     app->mcache_pool_used = 0;
     app->mcache_env_gen = 0;
@@ -197,16 +184,17 @@ static AmApp *app_init_in(uint32_t profile, void *mem, size_t len, uint32_t poli
         app->code[i].loaded = false;
     }
     app->committed_view_epoch = 0;
-    app->next_view_epoch = 1;
-    app->committed_code_epoch = 1;
     app->committed_frame_seq = 0;
     app->committed_measure_env_gen = 0;
+    app->turn_state = AM_TURN_IDLE;
+#endif
+    app->next_view_epoch = 1;
+    app->committed_code_epoch = 1;
     app->committed_vp.scale = AM_SCALE_Q4_MIN;
     app->committed_state = AM_NIL;
     app->next_effect_id = 1;
     app->force_full_reset = true;
     app->next_token = 1;
-    app->turn_state = AM_TURN_IDLE;
     am_ctx_setup(app, &app->ctx, NULL);
     return app;
 }
@@ -255,10 +243,16 @@ uint32_t am_app_profile(const AmApp *app) {
 
 void am_app_destroy(AmApp *app) {
     if (app == NULL || app->magic != AM_APP_MAGIC) return;
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+    if (atomic_load_explicit(&app->busy, memory_order_relaxed) != 0U) return;
+#else
     if (app->owner_tid != am_current_tid()) return;
     if (atomic_load(&app->busy) != 0U) return;
+#endif
     app->magic = 0;
+#ifndef AM_WASM_AOT_ONLY
     if (app->owns_slab && app->slab_free != NULL) app->slab_free(app->slab);
+#endif
 }
 
 
