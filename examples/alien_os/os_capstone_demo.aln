@@ -299,16 +299,20 @@
                              " floor=" (str wctr1) " root=" mroot " (" pay ")")))))))))
 
   ;; Cleanly recover a latched `hw_frozen=1` fault after independently recomputing the expected
-  ;; `TPM_H_FRESH` anchor (`fresh_gen >= 1`, `write_ctr >= 3`, `write_ctr_floor == write_ctr`, and
-  ;; `sha256:hex_tag(fresh_gen, write_ctr - 1)..`) and verifying `merkle_root` against it.
+  ;; `TPM_H_FRESH` anchor (`fresh_gen >= 1`, `write_ctr_floor == write_ctr`, exact phase-coupled
+  ;; `write_ctr` (`fgen + 2` in `IDLE`, `fgen + 3` in `SEALED`), and `merkle-for fgen`) and
+  ;; verifying `merkle_root` against it so recovery works cleanly in both `IDLE` and `SEALED` phases.
   (def- cmd-ks-recover ((st (map str any))) -> (vec any)
     (let ((cs (s6-cap st)))
       (if (null cs) (err-no-vtpm st)
         (let* ((v21-u (put (get cs "v21") "hw_frozen" 0))
                (fgen (num-fld v21-u "fresh_gen")) (wctr (num-fld v21-u "write_ctr"))
                (wfl (num-fld v21-u "write_ctr_floor"))
-               (exp-root (if (and (fx>= fgen 1) (fx>= wctr 3) (fx= wfl wctr))
-                           (cat "sha256:" (hex-tag fgen (fx- wctr 1)) "..") ""))
+               (phase (get-or v21-u "cow_phase" ""))
+               (ctr-ok (and (fx>= fgen 1) (fx= wfl wctr)
+                            (or (and (equal phase "IDLE") (fx= wctr (fx+ fgen 2)))
+                                (and (equal phase "SEALED") (fx= wctr (fx+ fgen 3))))))
+               (exp-root (if ctr-ok (merkle-for fgen) ""))
                (chk (if (equal exp-root "") (vec nil v21-u "invalid TPM_H_FRESH counter invariant")
                       (aosk-verify-sector-check v21-u fgen wfl exp-root))))
           (if (not (at chk 0))
