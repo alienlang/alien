@@ -558,7 +558,7 @@ def xa_air_opt_l_idx_add_entry(op, args, add_m, valtbl):
             return None
         else:
             prev = add_m.get(head(pair))
-            if (prev is None):
+            if ((prev is None) or al_eq(head(prev), sym("shl"))):
                 return pair
             else:
                 sum_2 = (tail(prev) + tail(pair))
@@ -567,7 +567,20 @@ def xa_air_opt_l_idx_add_entry(op, args, add_m, valtbl):
                 else:
                     return pair
 
-# Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+# Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+# local
+def xa_air_opt_l_idx_shl_scale(tyop, k: int) -> int:
+    ts = str(xa_air_v_op_arg1(tyop))
+    if (al_num_eq(k, 2) and al_equal(ts, "i32")):
+        return 4
+    elif (al_num_eq(k, 3) and
+        (al_equal(ts, "i64") or al_equal(ts, "val") or al_equal(ts, "ptr") or al_equal(ts, "f64"))):
+        return 8
+    else:
+        return 0
+
+# Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+# and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 # local
 def xa_air_opt_l_idx_fold_loadx(ins, args, add_m):
     n = xa_list_len(args)
@@ -587,8 +600,26 @@ def xa_air_opt_l_idx_fold_loadx(ins, args, add_m):
             f64p(sc) or
             (not al_truthy(xa_air_l_fixnum_fits(sc))) or
             (not numberp(d)) or
-            f64p(d) or
-            (not (al_num_eq(sc, 1) or al_num_eq(sc, 2) or al_num_eq(sc, 4) or al_num_eq(sc, 8)))):
+            f64p(d)):
+            return None
+        elif al_eq(head(hit), sym("shl")):
+            nsc = (xa_air_opt_l_idx_shl_scale(nth(0, args), nth(2, hit)) if al_num_eq(sc, 1) else 0)
+            if (nsc > 0):
+                return xa_air_mk_inst(
+                    xa_air_inst_dsts(ins),
+                    "l.loadx",
+                    (
+                        [nth(0, args), nth(1, args), [sym("var"), nth(1, hit)], [sym("imm-i"), nsc], nth(4, args)]
+                        if al_num_eq(n, 5)
+                        else [nth(0, args), nth(1, args), [sym("var"), nth(1, hit)], [sym("imm-i"), nsc]]
+                    ),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                )
+            else:
+                return None
+        elif (not (al_num_eq(sc, 1) or al_num_eq(sc, 2) or al_num_eq(sc, 4) or al_num_eq(sc, 8))):
             return None
         else:
             nd = (d + (tail(hit) * sc))
@@ -620,6 +651,7 @@ def xa_air_opt_l_idx_fold_storex(ins, args, add_m):
         d = (0 if al_num_eq(n, 5) else (xa_air_v_op_arg1(nth(4, args)) if al_eq(xa_air_v_op_tag(nth(4, args)), sym("imm-i")) else None))
         vop = (nth(5, args) if al_num_eq(n, 6) else nth(4, args))
         if ((hit is None) or
+            al_eq(head(hit), sym("shl")) or
             (d is None) or
             (not numberp(sc)) or
             f64p(sc) or
@@ -665,7 +697,23 @@ def xa_air_opt_l_idx_insts(insts: list[Any], i: int, n: int, valtbl, add_m, acc,
         )(xa_air_opt_l_idx_add_entry(op, args, add_m, valtbl)) if ((al_equal(op, "l.add") or al_equal(op, "l.sub")) and
             pairp(dsts) and
             (tail(dsts) is None) and
-            al_equal(xa_air_v_dst_type(head(dsts)), "i64")) else add_m))
+            al_equal(xa_air_v_dst_type(head(dsts)), "i64")) else (map_put(add_m, xa_air_v_dst_name(head(dsts)), [sym("shl"), xa_air_v_op_arg1(nth(0, args)), xa_air_v_op_arg1(nth(1, args))]) if (al_equal(op, "l.shl") and
+            (attrs is None) and
+            pairp(dsts) and
+            (tail(dsts) is None) and
+            al_equal(xa_air_v_dst_type(head(dsts)), "i64") and
+            pairp(args) and
+            pairp(tail(args)) and
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) and
+            al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(xa_air_v_op_arg1(nth(0, args)), valtbl), "i64")) and
+            al_truthy((
+                lambda k:
+                    (
+                        numberp(k) and
+                        (al_bool((not f64p(k))) and (al_bool(al_num_eq(k, 2)) or al_bool(al_num_eq(k, 3))))
+                    )
+            )(xa_air_v_op_arg1(nth(1, args))))) else add_m)))
         return xa_air_opt_l_idx_insts(insts, al_wrap((i + 1)), n, valtbl, nadd, nacc, chg1)
 
 # Applies `xa-air-opt-l-idx-insts` across blocks `b..nb-1`, returning `(blocks . changed)`.
@@ -2210,7 +2258,7 @@ def xa_air_opt_l_lut_idx_hi(idx_op, av_m, fx, max_hi: int):
                         (not f64p(tail(vk))) and
                         al_truthy(xa_air_l_fixnum_fits(tail(vk))) and
                         (tail(vk) >= 0) and
-                        (tail(vk) <= 64))
+                        (tail(vk) <= 65536))
                     else None
                 )
                 if ((not (hx is None)) and ((hx + tail(vk)) <= max_hi)):
@@ -2272,17 +2320,6 @@ def xa_air_opt_l_lut_collect(bids, h: int, body, largs, fx, av_m, grp):
             )
             return xa_air_opt_l_lut_collect(tail(bids), h, body, largs, fx, av_m, map_put(grp, gk, ne))
 
-# Picks the LUT group with the most check blocks (requiring at least 3 checks).
-# local
-def xa_air_opt_l_lut_best_grp(ks, grp, best):
-    if (ks is None):
-        return best
-    else:
-        e = grp.get(head(ks))
-        n = xa_list_len(nth(3, e))
-        bn = (2 if (best is None) else xa_list_len(nth(3, best)))
-        return xa_air_opt_l_lut_best_grp(tail(ks), grp, (e if (n > bn) else best))
-
 # Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 # local
 def xa_air_opt_l_lut_try_hdr(h, fn, fx, av_m):
@@ -2294,7 +2331,7 @@ def xa_air_opt_l_lut_try_hdr(h, fn, fx, av_m):
     outs = xa_air_opt_licm_outside_preds(preds_m.get(h), body, None)
     hname = xa_air_blk_name(al_vec_ref(blocks, h))
     pre = (head(outs) if (pairp(outs) and (tail(outs) is None)) else None)
-    if ((pre is None) or (xa_list_len(bids) > 200) or (string_find(hname, "_lut", 0) >= 0)):
+    if ((pre is None) or (xa_list_len(bids) > 160) or (string_find(hname, "_lut", 0) >= 0)):
         return None
     else:
         lp = [h, body, bids, head(latches), pre, hname, None, None]
@@ -2306,33 +2343,15 @@ def xa_air_opt_l_lut_try_hdr(h, fn, fx, av_m):
         else:
             largs = xa_air_opt_licm_edge_args(latches, blocks, hname, None)
             grp = xa_air_opt_l_lut_collect(bids, h, body, largs, fx, av_m, {})
-            best = xa_air_opt_l_lut_best_grp(map_keys(grp), grp, None)
-            if (best is None):
+            gs = xa_air_opt_l_lut_pick_groups(map_keys(grp), grp, None, 0, 0)
+            if (gs is None):
                 return None
             else:
-                v = nth(0, best)
-                form = nth(1, best)
-                umax = nth(2, best)
-                ck_bids = nth(3, best)
+                ck_bids = xa_air_opt_l_lut_all_bids(gs, None)
                 dk = xa_air_opt_loop_disp(lp, fx, {})
                 am = dk[2]
-                vop = (am.get(v) if (v in am) else [sym("var"), v])
-                tk0 = dk[3]
-                ms0 = xa_air_opt_loop_ms(tk0)
-                l0 = xa_air_opt_loop_emit(
-                    ms0,
-                    "lut_l",
-                    "i64",
-                    "l.load",
-                    [[sym("imm-type"), "i64"], vop, [sym("imm-i"), (6 if al_eq(form, sym("str6")) else 3)]],
-                    fx
-                )
-                l1 = (
-                    xa_air_opt_loop_emit(tail(l0), "lut_s", "i64", "l.shl", [head(l0), [sym("imm-i"), 3]], fx)
-                    if al_eq(form, sym("pvec3s"))
-                    else l0
-                )
-                ok = xa_air_opt_loop_emit(tail(l1), "lut_ok", "b1", "l.ult", [[sym("imm-i"), umax], head(l1)], fx)
+                ms0 = xa_air_opt_loop_ms(dk[3])
+                ok = xa_air_opt_l_lut_emit_conds(gs, am, ms0, None, fx)
                 cl = xa_air_opt_loop_clone(xa_air_opt_loop_cur_blks(tail(rg), {}, blocks, None), fx, "_lut", tail(ok)[1])
                 bmap = cl[1]
                 cblks = xa_air_opt_loop_force(cl[0], ck_bids, blocks, bmap, 1)
@@ -2377,8 +2396,8 @@ def xa_air_opt_l_lut_loop_hdrs(hdrs, fn, fx, av_m):
             else:
                 return xa_air_opt_l_lut_loop_hdrs(tail(hdrs), fn, fx, av_m)
 
-# `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-# into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+# `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+# into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 def xa_air_opt_l_lut_bce_fn(fn):
     blocks = xa_air_fn_blocks(fn)
     nb = al_len(blocks)
@@ -2412,12 +2431,12 @@ def xa_air_opt_l_o2_pre(fn):
     else:
         return xa_air_opt_l_lut_bce_fn(xa_air_opt_l_ubnd_fuse_fn(xa_air_opt_l_fabs_fn(fn)))
 
-# Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+# Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 def xa_air_opt_l_o2_post(fn):
     if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
         return fn
     else:
-        return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(fn))
+        return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(fn)))
 
 # Extracts a single verified scalar/container fact ("fix" or (kind K)) from a `ret` operand, else nil.
 # local

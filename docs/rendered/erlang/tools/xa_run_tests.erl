@@ -4031,6 +4031,18 @@ xrt_wave1_core_tail_jobs(Repo, NeedCd, EnvS) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "o2-air-midlevel-opt",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o2airmid",
+                xrt_aln_script(Repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "x64-uarch-codegen",
             "",
             al_vec([

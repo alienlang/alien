@@ -649,7 +649,7 @@ private fun xaAirOptLIdxAddEntry(op: Any?, args: Any?, addM: Any?, valtbl: Any?)
             return null
         } else {
             val prev = addM[pair.first]
-            if (prev == null) {
+            if (prev == null || prev.first == "shl") {
                 return pair
             } else {
                 val sum = prev.second + pair.second
@@ -663,7 +663,24 @@ private fun xaAirOptLIdxAddEntry(op: Any?, args: Any?, addM: Any?, valtbl: Any?)
     }
 }
 
-// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095.
+// Returns native scaled-index byte scale `4` (`i32`, `k=2`) or `8` (`i64`/`val`/`ptr`/`f64`, `k=3`) for `(l.shl x k)`, else 0.
+private fun xaAirOptLIdxShlScale(tyop: Any?, k: Long): Long {
+    val ts = xaAirVOpArg1(tyop).toString()
+    when {
+        (k == 2L && ts == "i32") -> {
+            return 4L
+        }
+        (k == 3L && (ts == "i64" || ts == "val" || ts == "ptr" || ts == "f64")) -> {
+            return 8L
+        }
+        else -> {
+            return 0L
+        }
+    }
+}
+
+// Folds `(l.loadx (type T) base (l.add x k) sc [d])` into `(l.loadx (type T) base x sc (d + k*sc))` when disp is 0..4095,
+// and folds `(l.loadx (type T) base (l.shl x k) 1 [d])` into `(l.loadx (type T) base x (1<<k) [d])` for native scales.
 private fun xaAirOptLIdxFoldLoadx(ins: Any?, args: Any?, addM: Any?): Any? {
     val n = xaListLen(args)
     if (n < 4L ||
@@ -688,34 +705,66 @@ private fun xaAirOptLIdxFoldLoadx(ins: Any?, args: Any?, addM: Any?): Any? {
                 }
             }
         }
-        if (hit == null ||
-            d == null ||
-            !numberp(sc) ||
-            f64p(sc) ||
-            !(xaAirLFixnumFits(sc) != null) ||
-            !numberp(d) ||
-            f64p(d) ||
-            !(sc == 1L || sc == 2L || sc == 4L || sc == 8L)) {
-            return null
-        } else {
-            val nd = d + (hit.second * sc)
-            if (nd >= 0L && nd <= 4095L) {
-                return xaAirMkInst(
-                    xaAirInstDsts(ins),
-                    "l.loadx",
-                    listOf(
-                        nth(0L, args),
-                        nth(1L, args),
-                        listOf("var", hit.first),
-                        nth(3L, args),
-                        listOf("imm-i", nd)
-                    ),
-                    xaAirInstFacts(ins),
-                    xaAirInstSrc(ins),
-                    xaAirInstAttrs(ins)
-                )
-            } else {
+        when {
+            (hit == null ||
+                d == null ||
+                !numberp(sc) ||
+                f64p(sc) ||
+                !(xaAirLFixnumFits(sc) != null) ||
+                !numberp(d) ||
+                f64p(d)) -> {
                 return null
+            }
+            hit.first == "shl" -> {
+                val nsc = if (sc == 1L) xaAirOptLIdxShlScale(nth(0L, args), nth(2L, hit)) else 0L
+                if (nsc > 0L) {
+                    return xaAirMkInst(
+                        xaAirInstDsts(ins),
+                        "l.loadx",
+                        run {
+                            if (n == 5L) {
+                                listOf(
+                                    nth(0L, args),
+                                    nth(1L, args),
+                                    listOf("var", nth(1L, hit)),
+                                    listOf("imm-i", nsc),
+                                    nth(4L, args)
+                                )
+                            } else {
+                                listOf(nth(0L, args), nth(1L, args), listOf("var", nth(1L, hit)), listOf("imm-i", nsc))
+                            }
+                        },
+                        xaAirInstFacts(ins),
+                        xaAirInstSrc(ins),
+                        xaAirInstAttrs(ins)
+                    )
+                } else {
+                    return null
+                }
+            }
+            !(sc == 1L || sc == 2L || sc == 4L || sc == 8L) -> {
+                return null
+            }
+            else -> {
+                val nd = d + (hit.second * sc)
+                if (nd >= 0L && nd <= 4095L) {
+                    return xaAirMkInst(
+                        xaAirInstDsts(ins),
+                        "l.loadx",
+                        listOf(
+                            nth(0L, args),
+                            nth(1L, args),
+                            listOf("var", hit.first),
+                            nth(3L, args),
+                            listOf("imm-i", nd)
+                        ),
+                        xaAirInstFacts(ins),
+                        xaAirInstSrc(ins),
+                        xaAirInstAttrs(ins)
+                    )
+                } else {
+                    return null
+                }
             }
         }
     }
@@ -748,6 +797,7 @@ private fun xaAirOptLIdxFoldStorex(ins: Any?, args: Any?, addM: Any?): Any? {
         }
         val vop = if (n == 6L) nth(5L, args) else nth(4L, args)
         if (hit == null ||
+            hit.first == "shl" ||
             d == null ||
             !numberp(sc) ||
             f64p(sc) ||
@@ -838,6 +888,22 @@ private fun xaAirOptLIdxInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?,
                     } else {
                         (addM + (xaAirVDstName(dsts.first) to e))
                     }
+                }
+                (op == "l.shl" &&
+                    attrs == null &&
+                    pairp(dsts) &&
+                    dsts.second == null &&
+                    xaAirVDstType(dsts.first) == "i64" &&
+                    pairp(args) &&
+                    pairp(args.second) &&
+                    xaAirVOpTag(nth(0L, args)) == "var" &&
+                    xaAirVOpTag(nth(1L, args)) == "imm-i" &&
+                    xaAirVTypeIsP(xaAirVValType(xaAirVOpArg1(nth(0L, args)), valtbl), "i64") != null &&
+                    run {
+                        val k = xaAirVOpArg1(nth(1L, args))
+                        (numberp(k) && !f64p(k) && (k == 2L || k == 3L))
+                    }) -> {
+                    (addM + (xaAirVDstName(dsts.first) to listOf("shl", xaAirVOpArg1(nth(0L, args)), xaAirVOpArg1(nth(1L, args)))))
                 }
                 else -> {
                     addM
@@ -2664,7 +2730,7 @@ private fun xaAirOptLLutIdxHi(idxOp: Any?, avM: Any?, fx: Any?, maxHi: Long): An
                         !f64p(vk.second) &&
                         xaAirLFixnumFits(vk.second) != null &&
                         vk.second >= 0L &&
-                        vk.second <= 64L) {
+                        vk.second <= 65536L) {
                         xaAirOptLKbNonnegHi(avM[vk.first], maxHi)
                     } else {
                         null
@@ -2716,18 +2782,6 @@ private fun xaAirOptLLutCollect(bids: Any?, h: Long, body: Any?, largs: Any?, fx
     }
 }
 
-// Picks the LUT group with the most check blocks (requiring at least 3 checks).
-private fun xaAirOptLLutBestGrp(ks: Any?, grp: Any?, best: Any?): Any? {
-    if (ks == null) {
-        return best
-    } else {
-        val e = grp[ks.first]
-        val n = xaListLen(nth(3L, e))
-        val bn = if (best == null) 2L else xaListLen(nth(3L, best))
-        return xaAirOptLLutBestGrp(ks.second, grp, if (n > bn) e else best)
-    }
-}
-
 // Versions one natural loop header `h` for KnownBits-bounded LUT bounds checks, returning `new-fn` or nil.
 private fun xaAirOptLLutTryHdr(h: Any?, fn: Any?, fx: Any?, avM: Any?): Any? {
     val blocks = fx[0]
@@ -2738,7 +2792,7 @@ private fun xaAirOptLLutTryHdr(h: Any?, fn: Any?, fx: Any?, avM: Any?): Any? {
     val outs = xaAirOptLicmOutsidePreds(predsM[h], body, null)
     val hname = xaAirBlkName(blocks[h.toInt()])
     val pre = if (pairp(outs) && outs.second == null) outs.first else null
-    if (pre == null || xaListLen(bids) > 200L || stringFind(hname, "_lut", 0L) >= 0L) {
+    if (pre == null || xaListLen(bids) > 160L || stringFind(hname, "_lut", 0L) >= 0L) {
         return null
     } else {
         val lp = listOf(h, body, bids, latches.first, pre, hname, null, null)
@@ -2750,36 +2804,15 @@ private fun xaAirOptLLutTryHdr(h: Any?, fn: Any?, fx: Any?, avM: Any?): Any? {
         } else {
             val largs = xaAirOptLicmEdgeArgs(latches, blocks, hname, null)
             val grp = xaAirOptLLutCollect(bids, h, body, largs, fx, avM, emptyMap())
-            val best = xaAirOptLLutBestGrp(mapKeys(grp), grp, null)
-            if (best == null) {
+            val gs = xaAirOptLLutPickGroups(mapKeys(grp), grp, null, 0L, 0L)
+            if (gs == null) {
                 return null
             } else {
-                val v = nth(0L, best)
-                val form = nth(1L, best)
-                val umax = nth(2L, best)
-                val ckBids = nth(3L, best)
+                val ckBids = xaAirOptLLutAllBids(gs, null)
                 val dk = xaAirOptLoopDisp(lp, fx, emptyMap())
                 val am = dk[2]
-                val vop = if (am.containsKey(v)) am[v] else listOf("var", v)
-                val tk0 = dk[3]
-                val ms0 = xaAirOptLoopMs(tk0)
-                val l0 = xaAirOptLoopEmit(
-                    ms0,
-                    "lut_l",
-                    "i64",
-                    "l.load",
-                    listOf(listOf("imm-type", "i64"), vop, listOf("imm-i", if (form == "str6") 6L else 3L)),
-                    fx
-                )
-                val l1 = if (form == "pvec3s") xaAirOptLoopEmit(l0.second, "lut_s", "i64", "l.shl", listOf(l0.first, listOf("imm-i", 3L)), fx) else l0
-                val ok = xaAirOptLoopEmit(
-                    l1.second,
-                    "lut_ok",
-                    "b1",
-                    "l.ult",
-                    listOf(listOf("imm-i", umax), l1.first),
-                    fx
-                )
+                val ms0 = xaAirOptLoopMs(dk[3])
+                val ok = xaAirOptLLutEmitConds(gs, am, ms0, null, fx)
                 val cl = xaAirOptLoopClone(
                     xaAirOptLoopCurBlks(rg.second, emptyMap(), blocks, null),
                     fx,
@@ -2839,8 +2872,8 @@ private fun xaAirOptLLutLoopHdrs(hdrs: Any?, fn: Any?, fx: Any?, avM: Any?): Any
     }
 }
 
-// `-O2` KnownBits-bounded LUT loop versioning: hoists `>= 3` bounded lookup-table checks on an invariant string/pvec
-// into a single preheader check `Umax <u len(V)` (zero trip-count threshold) with an untouched fallback loop.
+// `-O2` KnownBits-bounded LUT loop versioning: hoists bounded lookup-table checks on invariant strings/pvecs
+// into a single combined preheader check `AND_i (Umax_i <u len(V_i))` with an untouched fallback loop.
 fun xaAirOptLLutBceFn(fn: Any?): Any? {
     val blocks = xaAirFnBlocks(fn)
     val nb = blocks.size
@@ -2880,12 +2913,12 @@ fun xaAirOptLO2Pre(fn: Any?): Any? {
     }
 }
 
-// Post-loop `-O2` AIR-L passes (2-result `*.ovf` dispatch CSE and `l.loadx`/`l.storex` constant-add disp folding).
+// Post-loop `-O2` AIR-L passes (shift-through-bitwise factoring, 2-result `*.ovf` CSE, `l.loadx`/`l.storex` disp fold).
 fun xaAirOptLO2Post(fn: Any?): Any? {
     if (!(xaAirOptLoopEnabledP(fn) != null)) {
         return fn
     } else {
-        return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(fn))
+        return xaAirOptLIdxDispFn(xaAirOptLOvfCseFn(xaAirOptLShlFactorFn(fn)))
     }
 }
 

@@ -1129,22 +1129,7 @@ func xaAirOptLicmSelInsts(insts any, i int64, n int64, cx any, st any, prefixOk 
 		constP := xaAirOptLicmNoVarsP(xaAirInstArgs(ins))
 		c := func() any { if (alTruthy(skipP) && (!alTruthy(constP))) { return nil }; return xaAirOptLicmCand(ins, cx, nth(1, st), prefixOk) }()
 		dn := func() any { if (c == nil) { return nil }; return nth(0, alHead(xaAirInstDsts(ins))) }()
-		want := alAnd(
-			(!(c == nil)),
-			func() any {
-				return alAnd(
-					(!alTruthy(skipP)),
-					func() any {
-						return alAnd(
-							(!(alTruthy(alVecRef(cx, 5)))),
-							func() any {
-								return alAnd((!(alTruthy(alVecRef(cx, 10)))), func() any { return xaAirOptLicmFconstP(c) })
-							},
-						)
-					},
-				)
-			},
-		)
+		want := xaAirOptLicmWantP(c, skipP, cx)
 		late := ((!(c == nil)) &&
 			(!alTruthy(prefixOk)) &&
 			alEq(xaAirOptLicmOpClass(xaAirOptLicmOpstr(xaAirInstOp(c))), alSym("load")))
@@ -1542,7 +1527,8 @@ func xaAirOptLicmNeedSet(insts any, need any) any {
 // it and records the merges.
 func xaAirOptLicmCommit(pre any, bids any, dd any, opt any, bm any, cx any, gs any) any {
 	groups := nth(2, dd)
-	us := xaAirOptLicmBudget(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx)
+	opt1 := xaAirOptLicmTrimOpt(nth(0, dd), groups, nth(1, dd), opt, bids, bm, cx)
+	us := xaAirOptLicmBudget(nth(0, dd), groups, nth(1, dd), opt1, bids, bm, cx)
 	if (us == nil) {
 		return gs
 	} else {
@@ -1902,7 +1888,7 @@ func xaAirOptLicmMergeDups(dups any, dn any, merged any) any {
 // 3 callee-saved root registers serve values live across calls, and cold calls save caller-saved registers around
 // themselves), and has 15 SysV XMMs but only 6 on Win64, so both caps keep a margin on every target.
 func xaAirOptLicmGpCap() int64 {
-	return 8
+	return 9
 }
 
 // FP register cap (see xa-air-opt-licm-gp-cap).
@@ -2304,9 +2290,10 @@ func xaAirOptLicmPkBlks(bids any, bm any, blocks any, sums any, lin any, hs any,
 // fixpoint over the body (an invariant read anywhere in the loop is live around the whole cycle) and the largest
 // number of simultaneously live GP and FP values at any point of a non-cold block.
 func xaAirOptLicmPressure(bids any, bm any, blocks any, blkidx any, body any, hs any, msub any, valtbl any) any {
-	sums := xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, msub, map[any]any{})
+	amap := xaAirOptLicmAliasMap(bids, bm, blocks, hs, msub)
+	sums := xaAirOptLicmLvSums(bids, bm, blocks, blkidx, body, hs, amap, map[any]any{})
 	lin := xaAirOptLicmLvFix(reverse(bids), sums, map[any]any{}, 0)
-	return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, msub, valtbl, 0, 0)
+	return xaAirOptLicmPkBlks(bids, bm, blocks, sums, lin, hs, amap, valtbl, 0, 0)
 }
 
 // Indices (from the front) of the last `want` optional instructions of `rev` (the moved list reversed, `i` the index
@@ -2397,7 +2384,7 @@ func xaAirOptLicmDropIdx(us any, i int64, idx any, dropped any, acc any) any {
 func xaAirOptLicmBudget(us any, groups any, subst any, opt any, bids any, bm any, cx any) any {
 	if ((us == nil) || (alLen(opt) == 0)) {
 		return us
-	} else if (!(alTruthy(xaAirOptLicmSmallP(bids, bm, 0, 0)))) {
+	} else if (!(alTruthy(xaAirOptLicmSmallHotP(bids, bm, alVecRef(cx, 4), 0, 0)))) {
 		return xaAirOptLicmDropOpt(us, opt, map[any]any{}, nil)
 	} else {
 		return xaAirOptLicmBudgetMeasure(us, groups, subst, opt, bids, bm, cx)

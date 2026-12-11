@@ -1596,11 +1596,14 @@ fn xa_air_opt_l_sr_binop_facts(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, blo
         numberp(tail(cb)) &&
         (!f64p(tail(cb))) &&
         ((xa_air_v_op_type(a0, valtbl)).to_string() == "i64")) { map_put(def_m, d0, vec![sym("add-imm"), a0, (0 - tail(cb))]) } else { xa_air_opt_l_sr_record_bit_def(def_m, d0, opstr, a0, a1, ca, cb, valtbl) }) }) }) });
-    let is_f61 = (if (opstr == "l.sar") { if (!cb.is_none()) {
-        (if al_truthy(&(xa_air_l_fixnum_fits(tail(cb)))) { ((tail(cb) & 63) >= 3) } else { None })
-    } else {
-        None
-    } } else { (if (opstr == "l.shr") { if (!cb.is_none()) {
+    let is_f61 = (if (opstr == "l.sar") { al_or(
+        if (!cb.is_none()) {
+            (if al_truthy(&(xa_air_l_fixnum_fits(tail(cb)))) { ((tail(cb) & 63) >= 3) } else { None })
+        } else {
+            None
+        },
+        || xa_air_opt_l_op_fit61_p(a0, fit61_m, valtbl)
+    ) } else { (if (opstr == "l.shr") { if (!cb.is_none()) {
         (if al_truthy(&(xa_air_l_fixnum_fits(tail(cb)))) { ((tail(cb) & 63) >= 4) } else { None })
     } else {
         None
@@ -1694,8 +1697,8 @@ fn xa_air_opt_l_sr_binop_bits(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, bloc
     } else if ((opstr == "l.sar") &&
         (!cb.is_none()) &&
         (tail(cb) == 3) &&
-        (!(xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks)).is_none())) {
-        let mr = xa_air_opt_l_match_sar3_add(a0, def_m, valtbl, blocks);
+        (!(xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks)).is_none())) {
+        let mr = xa_air_opt_l_match_sar3_add_ext(a0, def_m, valtbl, blocks);
         let nins = xa_air_mk_inst(dsts, "l.add", vec![head(mr), vec![sym("imm-i"), tail(mr)]], facts, isrc, attrs);
         xa_air_opt_l_sr_insts(insts, al_wrap((i + 1)), n, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, map_put(def_m, d0, vec![sym("add-imm"), head(mr), tail(mr)]), subst, vec![map_put(fit61_m, d0, true), alloc_m, fstore1], tmp_id, xa_air_opt_l_sr_acc(insts, i, nins, acc, chg, true), true)
     } else if ((opstr == "l.mul") &&

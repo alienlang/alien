@@ -2635,10 +2635,15 @@ func xaAirOptLSrBinopFacts(insts []any, i int64, n int64, valtbl any, blocks any
 	}()
 	isF61 := func() any {
 		if alEqual(opstr, "l.sar") {
-			return alAnd(
-				(!(cb == nil)),
+			return alOr(
+				alAnd(
+					(!(cb == nil)),
+					func() any {
+						return alAnd(xaAirLFixnumFits(alTail(cb)), func() any { return ((alTail(cb) & 63) >= 3) })
+					},
+				),
 				func() any {
-					return alAnd(xaAirLFixnumFits(alTail(cb)), func() any { return ((alTail(cb) & 63) >= 3) })
+					return xaAirOptLOpFit61P(a0, fit61M, valtbl)
 				},
 			)
 		} else if alEqual(opstr, "l.shr") {
@@ -2811,8 +2816,8 @@ func xaAirOptLSrBinopBits(insts []any, i int64, n int64, valtbl any, blocks any,
 	} else if (alEqual(opstr, "l.sar") &&
 		(!(cb == nil)) &&
 		(alTail(cb) == 3) &&
-		(!(xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks) == nil))) {
-		mr := xaAirOptLMatchSar3Add(a0, defM, valtbl, blocks)
+		(!(xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks) == nil))) {
+		mr := xaAirOptLMatchSar3AddExt(a0, defM, valtbl, blocks)
 		nins := xaAirMkInst(
 			dsts,
 			"l.add",

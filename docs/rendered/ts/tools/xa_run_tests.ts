@@ -3186,6 +3186,13 @@ function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): un
       xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "o2-air-midlevel-opt", "", [
+      repo,
+      needCd,
+      "o2airmid",
+      xrtAlnScript(repo, "tests/multi_target/o2_air_midlevel_opt_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "x64-uarch-codegen", "", [
       repo,
       needCd,

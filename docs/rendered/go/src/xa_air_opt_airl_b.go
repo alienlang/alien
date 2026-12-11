@@ -1072,7 +1072,7 @@ func xaAirOptGvnSandboxKey(args any, attrs any) any {
 // stretch its live range over the hot path (often into a spill slot stored on every iteration) to save work that
 // rarely runs.
 // local
-func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any, tests any, acc any, chg any, hi any, valtbl any, vctx any) any {
+func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any, tests any, acc any, chg any, hi any, valtbl any, vctx any, lb1 any) any {
 	if (i >= n) {
 		return []any{
 			func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(),
@@ -1081,6 +1081,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 			tests,
 			chg,
 			vctx,
+			lb1,
 		}
 	} else {
 		orig := alVecRef(insts, i)
@@ -1175,6 +1176,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 				hi,
 				valtbl,
 				vctx1,
+				xaAirOptGvnLb1Next(op, attrs, lb1),
 			)
 		} else {
 			dst := alHead(dsts)
@@ -1226,9 +1228,11 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					hi,
 					valtbl,
 					vctx1,
+					lb1,
 				)
 			} else if (pairp(hit) &&
 				alTruthy(xaAirTypeEqP(xaAirVDstType(dst), nth(1, hit))) &&
+				(alTruthy(hi) || (!alTruthy(pred)) || alHas(lb1, alHead(hit))) &&
 				((facts == nil) || alEqual(facts, nth(2, hit)))) {
 				return xaAirOptGvnInsts(
 					insts,
@@ -1243,6 +1247,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					hi,
 					valtbl,
 					vctx1,
+					lb1,
 				)
 			} else {
 				nacc := func() any {
@@ -1268,6 +1273,7 @@ func xaAirOptGvnInsts(insts []any, i int64, n int64, av any, cold any, subst any
 					hi,
 					valtbl,
 					vctx2,
+					func() any { if ((!alTruthy(hi)) && alTruthy(pred)) { return alPut(lb1, name, true) }; return lb1 }(),
 				)
 			}
 		}
@@ -1485,6 +1491,7 @@ func xaAirOptGvnRpoOpt(rpo any, blocks []any, predM any, exitM any, subst any, t
 					hi,
 					valtbl,
 					vctx,
+					map[any]any{},
 				)
 				av := nth(1, ir)
 				nsubst := nth(2, ir)
@@ -1495,7 +1502,7 @@ func xaAirOptGvnRpoOpt(rpo any, blocks []any, predM any, exitM any, subst any, t
 				edP := alOr(nth(4, ir), func() any { return (!(alEq(nterm, term0))) })
 				noS := xaAirOptGvnNoSuccP(nterm)
 				foldedJ := ((!alTruthy(noS)) && (!(alEq(nterm, term))) && alEqual(alStr(xaAirTermOp(nterm)), "jump"))
-				br0 := func() any { if (alTruthy(noS) || alTruthy(foldedJ)) { return nil }; return xaAirOptGvnBranch(nterm, av, ntests) }()
+				br0 := func() any { if (alTruthy(noS) || alTruthy(foldedJ)) { return nil }; return xaAirOptGvnBranchEx(nterm, av, ntests, nth(6, ir)) }()
 				br1 := func() any {
 					if alTruthy(foldedJ) {
 						return alCons(alSym("only"), xaAirVOpArg1(alHead(xaAirTermArgs(nterm))))
@@ -1706,6 +1713,7 @@ func xaAirOptGvnOptAuxV(blocks any, blkidx any, rrOpt any, hi any, valtbl any, h
 			nil,
 			valtbl,
 			func() any { if alTruthy(vtrackP) { return []any{map[any]any{}, map[any]any{}, map[any]any{}, map[any]any{}} }; return nil }(),
+			map[any]any{},
 		)
 		nsubst := nth(2, ir)
 		term := func() any { if (alLen(nsubst) == 0) { return term0 }; return xaAirOptSubstTerm(term0, nsubst) }()
@@ -5777,10 +5785,8 @@ func xaAirOptLMod(lmod any) any {
 		return xaAirErr("xa-air-opt-l-mod: expected air-mod record")
 	} else {
 		fns0 := xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod))
-		fns1 := xaAirPtwPostFnsData(
-			xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod)),
-			xaAirModData(lmod),
-		)
+		fns0b := xaAirPtwModPassSafe(xaAirOptLFnsPreLoop(fns0, nil), xaAirModData(lmod))
+		fns1 := xaAirPtwPostFnsData(fns0b, xaAirModData(lmod))
 		privP := xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged")
 		fns := xaAirLFixEffectsOpts(fns1, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
