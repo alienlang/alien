@@ -14,6 +14,9 @@
 (import crypto :as c)
 (import acr_tls_crypto :as tc)
 (import acr_quic_sansio_core :as qso)
+(import acr_quic_sansio :as qsio)
+(import os_net_quic_access :as qa)
+(import os_net_quic_v1 :as qv1)
 
 ;; Unwrap Ok or abort with error.
 (def- (must a) ((v (r/Result a str))) -> a
@@ -215,9 +218,94 @@
              (r/ok-p r-ed))
         "Wrong PIN & wrong SAN fail ERR_RIGHTS; raw 32B Ed25519 pin accepted" n)))
 
+;; Test full pure os_net_quic_v1 + acr_quic_sansio QuicCryptoPort drop-in integration (placeholder cr0 bootstrap,
+;; real RFC 9001 Initial/Handshake/1-RTT AEAD, os_net_quic_v1 state machine, KeyUpdate & scrub!).
+(def- test-os-net-quic-port-e2e ((n0 i64)) -> i64
+  (let* ((odcid "ALN3DCID")
+         (cscid "ALN3SCID")
+         (sscid "SRV3SCID")
+         (rtok "0123456789abcdef")
+         (cseed (c/sha256 "osnet-port-cli"))
+         (sseed (c/sha256 "osnet-port-srv"))
+         (port (qsio/acr-quic-sansio-port odcid cscid cseed))
+         ;; Placeholder cr0 with opaque-handle=1, hs-state="" (exact os_net_quic_host bootstrap!)
+         (cr0 (qv1/make-quiccryptoctx 1 1 (qv1/QUIC-SUITE-GCM128) (qa/QUIC-AEAD-LIMIT-GCM) 0 0 0 0 nil nil 1 ""))
+         (pol0 (qv1/make-quictlspolicy "h3.example" nil 0))
+         (st0-pr (must ((qv1/quiccryptoport-tls-step port) cr0 (qa/QUIC-SPACE-INITIAL) "" pol0)))
+         (cr1 (car st0-pr))
+         (ch (qv1/quictlsstep-tx-crypto-init (cdr st0-pr)))
+         (srv (must (qsio/acr-quic-sansio-build-server-flight ch "h3.example" odcid sscid "" rtok sseed)))
+         (pol (qv1/make-quictlspolicy "h3.example" (list (qso/qsosrvflight-leaf-pin srv)) 0))
+         (c0 (qv1/os-net-quic-conn-with-tls-policy
+               (must (qv1/os-net-quic-conn-new "93.184.216.34" 443 "h3.example" odcid cscid 4 cr1)) pol))
+         (c0b (must (qv1/os-net-quic-apply-tls-step c0 cr1 (cdr st0-pr))))
+         (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
+         (ipr (must (qv1/os-net-quic-emit-initial c0b port auth ch)))
+         (c1 (car ipr))
+         ;; Seal Server Initial CRYPTO(SH) with server Initial keys ([32..64) of srv init-slot)
+         (init-pl (must (qv1/os-net-quic-encode-frame (qv1/QFrmCrypto 0 (qso/qsosrvflight-sh srv)))))
+         (init-ct
+           (let* ((x (qso/qso-srv-open-1rtt (qso/qsosrvflight-init-slot srv) 0 "SCID:SRV3SCID" ""))
+                  (s-in (secret-slot-slice (qso/qsosrvflight-init-slot srv) 32 32))
+                  (ks (secret-slot-hkdf-expand 1 s-in (cat (bytes-byte 0) (bytes-byte 16) (bytes-byte 14) "tls13 quic key" (bytes-byte 0)) 16))
+                  (iv (secret-slot-hkdf-iv12 1 s-in (cat (bytes-byte 0) (bytes-byte 12) (bytes-byte 13) "tls13 quic iv" (bytes-byte 0))))
+                  (ct (secret-slot-aead-seal 1 ks iv "SCID:SRV3SCID" init-pl))
+                  (_w1 (secret-slot-wipe! ks))
+                  (_w2 (secret-slot-wipe! s-in)))
+             (if (null x) ct ct)))
+         (c2 (must (qv1/os-net-quic-on-datagram c1 port "93.184.216.34" 443
+                     (qa/QUIC-SPACE-INITIAL) 0 0 16 "SCID:SRV3SCID" init-ct "RAW" 10)))
+         ;; Seal Server Handshake CRYPTO(EE+Cert+CV+Fin) with server Handshake keys ([32..64) of srv hs-slot)
+         (hs-pl (must (qv1/os-net-quic-encode-frame (qv1/QFrmCrypto 0 (qso/qsosrvflight-hs-flight srv)))))
+         (hs-ct (let* ((s-hs (secret-slot-slice (qso/qsosrvflight-hs-slot srv) 32 32))
+                       (ks (secret-slot-hkdf-expand 1 s-hs (cat (bytes-byte 0) (bytes-byte 16) (bytes-byte 14) "tls13 quic key" (bytes-byte 0)) 16))
+                       (iv (secret-slot-hkdf-iv12 1 s-hs (cat (bytes-byte 0) (bytes-byte 12) (bytes-byte 13) "tls13 quic iv" (bytes-byte 0))))
+                       (ct (secret-slot-aead-seal 1 ks iv "HSHDR" hs-pl))
+                       (_w1 (secret-slot-wipe! ks)) (_w2 (secret-slot-wipe! s-hs)))
+                  ct))
+         (c3 (must (qv1/os-net-quic-on-datagram c2 port "93.184.216.34" 443
+                     (qa/QUIC-SPACE-HANDSHAKE) 0 0 16 "HSHDR" hs-ct "RAW" 20)))
+         ;; Seal 1-RTT HANDSHAKE_DONE from server
+         (hd-pl (must (qv1/os-net-quic-encode-frame (qv1/QFrmHandshakeDone))))
+         (srv-app0 (qso/qsosrvflight-app-slot srv))
+         (hd-ct (let ((x (qsio/acr-quic-sansio-srv-seal-1rtt srv-app0 0 "1HDR" hd-pl))) (if (null x) "" x)))
+         (c4 (must (qv1/os-net-quic-on-datagram c3 port "93.184.216.34" 443
+                     (qa/QUIC-SPACE-1RTT) 0 0 16 "1HDR" hd-ct "RAW" 30)))
+         ;; Neon HIGH-2: failed ku-commit on invalid token preserves retained HS slot on error!
+         (bad-vtok (qv1/make-verifiedcandtoken 999 1 0 1 1 0 t))
+         (cr4-pre (qv1/quicconn-crypto c4))
+         (n0b (ck (and (r/err-p ((qv1/quiccryptoport-ku-commit-rx-and-respond-tx port) cr4-pre bad-vtok))
+                       (r/ok-p ((qv1/quiccryptoport-seal-hs port) cr4-pre 1 "HSHDR" "retransmit")))
+                  "Neon HIGH-2: failed ku-commit preserves retained HS slot on error" n0))
+         ;; Trigger peer KeyUpdate over os_net_quic_v1 Q8 commit path!
+         (srv-app1 (qsio/acr-quic-sansio-srv-ku-advance! srv-app0 t nil))
+         (ku-pl (must (qv1/os-net-quic-encode-frame (qv1/QFrmPing))))
+         (ku-ct (let ((x (qsio/acr-quic-sansio-srv-seal-1rtt srv-app1 5 "1HDR_KU" ku-pl))) (if (null x) "" x)))
+         (c5 (must (qv1/os-net-quic-on-datagram c4 port "93.184.216.34" 443
+                     (qa/QUIC-SPACE-1RTT) 1 5 16 "1HDR_KU" ku-ct "RAW" 40)))
+         (cr5 (qv1/quicconn-crypto c5))
+         (n (ck (and (fx= (qv1/quicconn-state c5) (qa/QUIC-STATE-ESTABLISHED))
+                     (qv1/quicconn-verified-id-fin c5) (qv1/quicconn-hs-confirmed c5)
+                     (fx= (qv1/quiccryptoctx-rx-ku-epoch cr5) 1)
+                     (fx= (qv1/quiccryptoctx-tx-ku-epoch cr5) 1)
+                     (qsio/acr-quic-sansio-slots-live-p cr5))
+                "os_net_quic_v1 + acr_quic_sansio live E2E handshake + HANDSHAKE_DONE + Q8 KU" n0b))
+         ;; Neon HIGH-1: calling tls-step(INITIAL, "") on an established post-retire ctx must fail ERR_STATE (no slot leak/reset!)
+         (cr5-ret (qsio/acr-quic-sansio-ku-retire-prev! cr5))
+         (n (ck (and (r/err-p ((qv1/quiccryptoport-tls-step port) cr5-ret (qa/QUIC-SPACE-INITIAL) "" pol))
+                     (qsio/acr-quic-sansio-slots-live-p cr5-ret))
+                "Neon HIGH-1: established 1-RTT ctx rejects placeholder bootstrap without leaking slot" n))
+         (cr-sc ((qv1/quiccryptoport-scrub-keys! port) cr5-ret))
+         (_ws1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
+         (_ws2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
+         (_ws3 (secret-slot-wipe! srv-app1)))
+    (ck (and (qv1/quiccryptoctx-scrubbed cr-sc) (not (qsio/acr-quic-sansio-slots-live-p cr-sc)))
+        "os_net_quic_v1 QuicCryptoPort scrub wipes all slots" n)))
+
 ;; Entrypoint returning ACR_QUIC_SANSIO_TESTS_PASSED on full pass.
 (def main () -> str
   (let* ((n1 (test-handshake-and-ku 0 1 0))
          (n2 (test-handshake-and-ku 2 0 n1))
-         (n3 (test-retry-and-policy n2)))
-    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n3) " checks")))
+         (n3 (test-retry-and-policy n2))
+         (n4 (test-os-net-quic-port-e2e n3)))
+    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n4) " checks")))

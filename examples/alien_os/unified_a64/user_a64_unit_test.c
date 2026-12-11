@@ -23,7 +23,7 @@ static uint32_t g_unit_blk_reply_err = CAP_ERR_OK;
 static uint16_t g_unit_blk_last_op = OP_BLK_READ_4K;
 static uint64_t g_unit_blk_last_va = 0ULL;
 static uint32_t g_unit_blk_ebusy_left = 0U;
-static uint32_t g_unit_blk_bad_reply_mode = 0U; /* 1=wrong op, 2=missing reply bit, 3=src_word=0 */
+static uint32_t g_unit_blk_bad_reply_mode = 0U; /* 1=wrong op, 2=missing reply bit, 3=src_word=0, 4=missing x2 page */
 
 int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
                           uint64_t a3, uint64_t a4, uint64_t a5,
@@ -60,7 +60,7 @@ int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
       *out_x1 = (g_unit_blk_bad_reply_mode == 3U) ? 0ULL : A64_IPC_SRC_PACK(A64_DOM_BLK, 1ULL);
     }
     if (out_x2 != NULL) {
-      *out_x2 = g_unit_blk_last_va;
+      *out_x2 = (g_unit_blk_bad_reply_mode == 4U) ? 0ULL : g_unit_blk_last_va;
     }
     uint32_t oc = (g_unit_blk_reply_err == CAP_ERR_OK)
                     ? (uint32_t)A64_OUTCOME_COMMITTED
@@ -96,6 +96,7 @@ extern uint32_t a64_files_get_dom_hwm(uint32_t dom_id);
 extern uint32_t a64_files_get_dom_eff_sinks(uint32_t dom_id);
 extern uint32_t a64_files_get_dom_last_sinks(uint32_t dom_id);
 extern uint8_t *a64_files_io_sec_buf(void);
+extern uint32_t a64_files_get_io_sec_mapped(void);
 extern uint32_t a64_files_get_store_fenced(void);
 extern uint32_t a64_files_get_mounted(void);
 extern uint32_t a64_files_handle_req(uint32_t src_dom, uint64_t src_gen, uint64_t msg,
@@ -428,10 +429,11 @@ static void run_live_files_dispatch_checks(void) {
                            NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK &&
       g_unit_blk_ebusy_left == 0U, 164);
   CHK(io_sec[0] == 'A' && io_sec[7] == '1' && u_rd32_le(io_sec, 0x0cU) == 512U, 165);
-  /* Stale sector from live block-reply -> CAP_ERR_AOSK_STALE */
+  /* Stale sector from live block-reply -> CAP_ERR_AOSK_STALE + io_sec scrubbed */
   init_valid_aosk_sector(g_aosk_sec, 0U, 512U, 41ULL, 41ULL, 7U, 9U);
   CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
                            NULL, 0U, &rep, &out_sinks) == CAP_ERR_AOSK_STALE, 166);
+  CHK(buf_all_byte(io_sec, A64_AOSKBLK1_SECTOR_BYTES, 0x00U) == 1, 205);
   /* Device fault + M-1 bad replies (wrong op, missing reply bit, src_word=0) -> CAP_ERR_DEV_FAULT */
   g_unit_blk_reply_err = CAP_ERR_DEV_FAULT;
   CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
@@ -464,10 +466,31 @@ static void run_live_files_dispatch_checks(void) {
       a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x01U, 173);
   CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, 4433U, 64U),
                            NULL, 0U, &rep, &out_sinks) == CAP_ERR_RIGHTS, 174);
+  /* Tainted FILES (eff_sinks=0x01) must be DENIED WRITE/CREATE into wider-sink obj 1 (sinks=0x03) */
+  CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 2U, 1U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_RIGHTS, 206);
+  CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_FS_CREATE, 2U, 1U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_RIGHTS, 207);
+  CHK(a64_files_handle_req(A64_DOM_FILES, 1ULL, a64_ipc_pack_req(OP_FS_WRITE, 3U, 3U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK, 208);
+  CHK(a64_files_handle_req(0U, 1ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 3U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_PERM, 209);
+  CHK(a64_files_handle_req(A64_DOM_KERNEL, 1ULL, a64_ipc_pack_req(OP_FS_CTL_SET_DOM_POLICY, 0U, 1U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_ARG, 210);
   /* FILES respawns with gen=2 -> eff_sinks resets to ceiling 0x03 -> OP_NET_UDP_DIAL_SEND admitted again */
   CHK(a64_files_handle_req(A64_DOM_FILES, 2ULL, a64_ipc_pack_req(OP_NET_UDP_DIAL_SEND, 4433U, 64U),
                            NULL, 0U, &rep, &out_sinks) == CAP_ERR_OK &&
       a64_files_get_dom_eff_sinks(A64_DOM_FILES) == 0x03U, 175);
+  /* Missing page-move reply (x2 == 0) marks io_sec unmapped so next read fails closed without touching it */
+  g_unit_blk_bad_reply_mode = 4U;
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_DEV_FAULT &&
+      a64_files_get_io_sec_mapped() == 0U, 211);
+  g_unit_blk_bad_reply_mode = 0U;
+  uint32_t svc_before = g_unit_svc_calls;
+  CHK(a64_files_handle_req(A64_DOM_INIT, 2ULL, a64_ipc_pack_req(OP_FS_READ, 3U, 2U),
+                           NULL, 0U, &rep, &out_sinks) == CAP_ERR_DEV_FAULT &&
+      g_unit_svc_calls == svc_before, 212);
   g_unit_blk_reply_sec = NULL;
 }
 
@@ -632,6 +655,8 @@ int run_all_user_unit_checks(void) {
   CHK(a64_files_udp_export_admit(A64_DOM_FILES, 0x0a000202U, 4433U, 0U) == CAP_ERR_SIZE, 66);
   CHK(a64_files_udp_export_admit(A64_DOM_FILES, 0x0a000202U, 4433U, 1401U) == CAP_ERR_SIZE, 67);
   CHK(a64_files_udp_export_admit(A64_DOM_NIC, 0x0a000202U, 4433U, 64U) == CAP_ERR_PERM, 68);
+  CHK(a64_files_udp_export_admit(A64_DOM_FILES, 0x0a0002ffU, 4433U, 64U) == CAP_ERR_PERM, 213);
+  CHK(a64_files_udp_export_admit(A64_DOM_FILES, 0x0a000200U, 4433U, 64U) == CAP_ERR_PERM, 214);
 
   /* 4. user_a64_nic: IPC admission & AOSN1-A64 Ethernet/IPv4/UDP frame encoder + RFC 791 checksum */
   CHK(a64_nic_admit_ipc(A64_DOM_KERNEL, OP_NIC_TX_RX_CTRL) == CAP_ERR_OK, 70);
@@ -652,12 +677,14 @@ int run_all_user_unit_checks(void) {
   CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x7f000001U, 49152U, 4433U, payload, 12U) == 0U, 86);
   CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x0a000202U, 49152U, 0U, payload, 12U) == 0U, 87);
   CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x0a000202U, 49152U, 4433U, payload, 1401U) == 0U, 88);
+  CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x0a0002ffU, 49152U, 4433U, payload, 12U) == 0U, 215);
+  CHK(a64_nic_build_udp_frame(g_frame, 256U, 0x0a00020fU, 0x0a000200U, 49152U, 4433U, payload, 12U) == 0U, 216);
 
   run_ifc_and_aoskblk1_checks();
   run_live_files_dispatch_checks();
   run_live_a64_mldsa65_pq_checks();
 
-  return (g_checks == 171U) ? 0 : 250;
+  return (g_checks == 183U) ? 0 : 250;
 }
 
 __attribute__((section(".text.start")))
@@ -665,7 +692,7 @@ void _start(void) {
   int rc = run_all_user_unit_checks();
   if (rc == 0) {
     static const char ok_msg[] =
-      "PASS qemu-aarch64 EL0 + C-PQ1 ML-DSA-65 unit suite (171/171 checks: init+blk+files+nic+IFC+AOSKBLK1+live-dispatch+IPC-taint+ML-DSA-65+NEG-13)\n";
+      "PASS qemu-aarch64 EL0 + C-PQ1 ML-DSA-65 unit suite (183/183 checks: init+blk+files+nic+IFC+AOSKBLK1+live-dispatch+IPC-taint+ML-DSA-65+NEG-13)\n";
     linux_write(ok_msg, sizeof(ok_msg) - 1U);
   }
   linux_exit((uint64_t)rc);

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3231,9 +3231,23 @@ pub fn xa_obj_cli_wasm_pages(raw: Val, flag: Val) -> Val {
     }
 }
 
+/// Parse a decimal KiB stack size in 128..16384 for `--wasm-stack-size`.
+pub fn xa_obj_cli_wasm_stack_kib(raw: Val, flag: Val) -> Val {
+    let n = if ((raw.len() == 0) || (raw.len() > 10) || (!(string_find(raw, ":", 0) == -1))) {
+        None
+    } else {
+        xa_parse_uint_until(concat(raw, ":"), 0, al_wrap((raw.len() + 1)), 58, 0, None)
+    };
+    if (n.is_none() || (n < 128) || (n > 16384)) {
+        panic!("{}", concat(flag, " expects a KiB stack size from 128 to 16384, got: ", raw));
+    } else {
+        n
+    }
+}
+
 /// Parse one opt-in wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
 /// --wasm-compact, --wasm-strip, --wasm-import-memory, --wasm-min-pages <1..65536>, --wasm-max-pages <1..65536>,
-/// and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
+/// --wasm-stack-size <128..16384>, and the --wasm-embedded preset (all five embedded flags, minimal pages unless set).
 pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
     let wo = {
         let m = opts.get("wasm");
@@ -3248,6 +3262,10 @@ pub fn xa_obj_cli_wasm_opt(a: Val, rest: Val, opts: Val) -> Val {
         let raw = (if rest.is_none() { "" } else { head(rest) });
         let n = xa_obj_cli_wasm_pages(raw, a);
         xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, k, n)))
+    } else if (k == "stack-size") {
+        let raw = (if rest.is_none() { "" } else { head(rest) });
+        let n = xa_obj_cli_wasm_stack_kib(raw, a);
+        xa_obj_cli_parse(tail(rest), map_put(opts, "wasm", map_put(wo, "stack-kib", n)))
     } else if (k == "embedded") {
         xa_obj_cli_parse(rest, map_put(opts, "wasm", map_put(map_put(map_put(map_put(map_put(map_put(wo, "min-pages", {
             let n = wo.get("min-pages");
