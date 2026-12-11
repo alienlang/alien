@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4427,18 +4427,19 @@ func xaAirM4bDropCwAttr(attrs any, acc any) any {
 	}
 }
 
-// Strip `"closed-world"` from any function in `fns` named in `excl` (e.g. called from `top-defs` in another chunk).
+// Strip `"closed-world"` from any function in `fns` not in `allow` so cross-chunk callers keep their legacy ABI.
 // local
-func xaAirM4bRmvStripExcl(fns any, excl any, acc any) any {
+func xaAirM4bRmvKeepCw(fns any, allow any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
 		fn := alHead(fns)
-		return xaAirM4bRmvStripExcl(
+		return xaAirM4bRmvKeepCw(
 			alTail(fns),
-			excl,
+			allow,
 			alCons(func() any {
-				if alHas(excl, xaAirFnName(fn)) {
+				if (alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "closed-world")) &&
+					(!(alHas(allow, xaAirFnName(fn))))) {
 					return xaAirMkFn(
 						xaAirFnName(fn),
 						xaAirFnParams(fn),
@@ -4459,11 +4460,17 @@ func xaAirM4bRmvStripExcl(fns any, excl any, acc any) any {
 	}
 }
 
-// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`, excluding `excl`.
-func xaAirM4bO1UnboxRmvFnsExcl(fns any, dataKinds any, excl any) any {
-	fns0 := func() any { if ((excl == nil) || (alLen(excl) == 0)) { return fns }; return xaAirM4bRmvStripExcl(fns, excl, nil) }()
+// Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.
+// When `allow` is non-nil (chunk-0 parallel `-O1`), only workers in `allow` keep `"closed-world"` so non-co-located
+// workers (such as `raw-f64-v2` helpers called from other chunks) keep their legacy ABI.
+func xaAirM4bO1UnboxRmvFnsAllow(fns any, dataKinds any, allow any) any {
+	fns0 := func() any { if (allow == nil) { return fns }; return xaAirM4bRmvKeepCw(fns, allow, nil) }()
 	if (!alTruthy(xaAirM4bRmvAnyP(fns0))) {
-		return xaAirW13bPromoteMod(fns0, dataKinds)
+		if (allow == nil) {
+			return xaAirW13bPromoteMod(fns0, dataKinds)
+		} else {
+			return fns0
+		}
 	} else {
 		cands := xaAirM4bRmvCollectCands(fns0, map[any]any{})
 		fns1 := func() any {
@@ -4507,7 +4514,7 @@ func xaAirM4bO1UnboxRmvFnsExcl(fns any, dataKinds any, excl any) any {
 
 // Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod` (`raw-mv` + `(attr abi ...)`).
 func xaAirM4bO1UnboxRmvFns(fns any, dataKinds any) any {
-	return xaAirM4bO1UnboxRmvFnsExcl(fns, dataKinds, nil)
+	return xaAirM4bO1UnboxRmvFnsAllow(fns, dataKinds, nil)
 }
 
 // Fast AST screen for `-O1` tiny trap-free leaf helpers (pre-gated by `xa-air-expr-weight-loop` so large functions exit
@@ -4933,9 +4940,25 @@ func xaAirM4bTopRmvExcl(topDefs any, omap any, acc any) any {
 	}
 }
 
+// Collect `_rmv` / `_rmv6` worker names present in `omap` and not excluded by `rmv-excl` (safe to promote in chunk 0).
+// local
+func xaAirM4bRmvAllowSet(keys any, omap any, rmvExcl any, acc any) any {
+	if (keys == nil) {
+		return acc
+	} else {
+		w := alGet(omap, alHead(keys))
+		return xaAirM4bRmvAllowSet(
+			alTail(keys),
+			omap,
+			rmvExcl,
+			func() any { if (stringp(w) && (!(alHas(rmvExcl, w)))) { return alPut(acc, w, true) }; return acc }(),
+		)
+	}
+}
+
 // Prepare `-O1` parallel fused-chunk metadata on the parent: lower only tiny trap-free leaf defs (with `base-did = 0`)
 // and co-locate any `_rmv` workers with all of their referencing defs in chunk 0.
-// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-excl)`.
+// Returns `(list u-chunks has-rmv-chunk o1-leaves o1-micro leaf-data rmv-allow)`.
 func xaAirM4bO1ParPrep(cmod0 any, fnSigs any, defs any, topDefs any, topFn any, pureClo any, nchunks any) any {
 	plan0 := xaAirM4bO1InlinePlan(cmod0)
 	plan := func() any { if (alLen(plan0) == 0) { return plan0 }; return xaAirM4bInlinePlanDuals(mapKeys(plan0), fnSigs, plan0) }()
@@ -4975,7 +4998,8 @@ func xaAirM4bO1ParPrep(cmod0 any, fnSigs any, defs any, topDefs any, topFn any, 
 	rmvW := xaAirM4bRmvDefWorkers(defs, map[any]any{})
 	omap := func() any { if (alLen(rmvW) == 0) { return map[any]any{} }; return xaAirM4bRmvOwnerMap(mapKeys(fnSigs), fnSigs, rmvW, map[any]any{}) }()
 	rmvExcl := func() any { if (alLen(omap) == 0) { return map[any]any{} }; return xaAirM4bTopRmvExcl(topDefs, omap, map[any]any{}) }()
-	sp := func() any { if (alLen(omap) == 0) { return nil }; return xaAirM4bSplitRmvDefs(defs, omap, nil, nil) }()
+	rmvAllow := func() any { if (alLen(omap) == 0) { return map[any]any{} }; return xaAirM4bRmvAllowSet(mapKeys(omap), omap, rmvExcl, map[any]any{}) }()
+	sp := func() any { if (alLen(rmvAllow) == 0) { return nil }; return xaAirM4bSplitRmvDefs(defs, omap, nil, nil) }()
 	useRc := ((!(sp == nil)) && (!(alHead(sp) == nil)) && (xaListLen(alHead(sp)) <= 128))
 	chunks := func() any {
 		if alTruthy(useRc) {
@@ -4994,7 +5018,7 @@ func xaAirM4bO1ParPrep(cmod0 any, fnSigs any, defs any, topDefs any, topFn any, 
 			return xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), nchunks)
 		}
 	}()
-	return []any{chunks, useRc, nth(0, lres), nth(1, lres), nth(2, lres), rmvExcl}
+	return []any{chunks, useRc, nth(0, lres), nth(1, lres), nth(2, lres), rmvAllow}
 }
 
 // Run per-chunk `-O1` bounded trap-free tiny leaf inlining and (on chunk 0) closed-world `_rmv` unboxing in parallel.
@@ -5002,7 +5026,7 @@ func xaAirM4bO1ChunkOpt(hfuncs any, o1Ctx any, dataKinds any) any {
 	leaves := nth(0, o1Ctx)
 	micro := nth(1, o1Ctx)
 	rmvP := nth(3, o1Ctx)
-	rmvExcl := nth(4, o1Ctx)
+	rmvAllow := nth(4, o1Ctx)
 	h1 := func() any {
 		if (alLen(leaves) == 0) {
 			return hfuncs
@@ -5040,7 +5064,7 @@ func xaAirM4bO1ChunkOpt(hfuncs any, o1Ctx any, dataKinds any) any {
 		}
 	}()
 	if alTruthy(rmvP) {
-		return xaAirM4bO1UnboxRmvFnsExcl(h1, dataKinds, rmvExcl)
+		return xaAirM4bO1UnboxRmvFnsAllow(h1, dataKinds, rmvAllow)
 	} else {
 		return h1
 	}
