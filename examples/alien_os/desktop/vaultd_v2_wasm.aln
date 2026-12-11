@@ -255,15 +255,34 @@
     (ffi-read-str sp (if (fx> sl max-n) max-n sl))))
 
 (def- entries-json-loop ((es (list abi/VaultPlainEntry)) (with-sec bool) (first bool) (sb !strbuf)) -> str
-  (if (null es) (strbuf-to-str sb)
+  (if (null es)
+    (strbuf-to-str sb)
     (let* ((e (car es))
-           (row (cat "{\"label\":\"" (json-esc (abi/vaultplainentry-label e)) "\","
+           (cid (abi/vaultplainentry-category e))
+           (ck (abi/vaultplainentry-cred-kind e))
+           (sec-kv
+             (cond
+               ((not with-sec) "")
+               ((fx= ck (ui/VLT-KIND-SITE-TOTP))
+                (cat "\"secret_hex\":\"" (to-hex (abi/vaultplainentry-secret e)) "\","
+                     "\"totp_alg\":" (i64-str (abi/vaultplainentry-totp-alg e)) ","
+                     "\"totp_period\":" (i64-str (abi/vaultplainentry-totp-period e)) ","
+                     "\"totp_digits\":" (i64-str (abi/vaultplainentry-totp-digits e)) ","))
+               (t
+                (cat "\"secret\":\"" (json-esc (abi/vaultplainentry-secret e)) "\","
+                     (if (fx= ck (ui/VLT-KIND-SITE-API-KEY))
+                       (cat "\"method_mask\":" (i64-str (abi/vaultplainentry-method-mask e)) ","
+                            "\"header_kind\":" (i64-str (abi/vaultplainentry-header-kind e)) ",")
+                       "")))))
+           (row (cat "{\"cat\":" (i64-str cid) ","
+                     "\"label\":\"" (json-esc (abi/vaultplainentry-label e)) "\","
                      "\"username\":\"" (json-esc (abi/vaultplainentry-username e)) "\","
                      "\"target\":\"" (json-esc (abi/vaultplainentry-target e)) "\","
-                     (if with-sec (cat "\"secret\":\"" (json-esc (abi/vaultplainentry-secret e)) "\",") "")
-                     "\"kind\":" (i64-str (abi/vaultplainentry-cred-kind e)) ","
+                     "\"path\":\"" (json-esc (abi/vaultplainentry-path e)) "\","
+                     sec-kv
+                     "\"kind\":" (i64-str ck) ","
                      "\"delegable\":" (jbool (not (fx= (abi/vaultplainentry-delegable e) 0))) ","
-                     "\"portable\":" (jbool (vimp/vlt-v2-kind-eligible-p (abi/vaultplainentry-category e) (abi/vaultplainentry-cred-kind e))) "}")))
+                     "\"portable\":" (jbool (vimp/vlt-v2-kind-eligible-p cid ck)) "}")))
       (entries-json-loop (cdr es) with-sec nil
         (if first (strbuf-push-str! sb row) (strbuf-push-str! (strbuf-push-byte! sb 44) row))))))
 
@@ -311,15 +330,23 @@
                  "\"entries\":[" (entries-json-loop es (fx= include-sec 1) t (strbuf-new 512)) "]}")
             out-ptr out-cap)))))))
 
-;; 5. Live User-Driven Encrypted AOSVLTBK1 Export (sealed with the user's passphrase via Argon2id!)
-;; Fail-closed on missing/short seed (< 32 B), empty/oversized passphrase or CSV (zero public default fallbacks!).
+(def- trim-ws-l ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (not (or (fx= (byte s i) 32) (fx= (byte s i) 9) (fx= (byte s i) 10) (fx= (byte s i) 13))))
+    i (trim-ws-l s (fx+ i 1) n)))
+
+(def- is-rk1-key-p ((s str)) -> bool
+  (let ((lo (trim-ws-l s 0 (len s))))
+    (and (fx>= (fx- (len s) lo) 11) (equal (sub s lo (fx+ lo 11)) "AOSVLT-RK1-"))))
+
+;; 5. Live User-Driven Encrypted AOSVLTBK1 Export (seals with RK1 kit if key starts with AOSVLT-RK1-, else Passphrase Argon2id!)
+;; Fail-closed on missing/short seed (< 32 B), empty/oversized passphrase/key or CSV (zero public default fallbacks!).
 (def vlt-v2-wasm-backup-export-restore ((pass-ptr any) (pass-len i64) (seed-ptr any) (seed-len i64)
                                         (csv-ptr any) (csv-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (ffi-ptr-null? seed-ptr) (fx< seed-len 32) (fx> seed-len 256))
      (write-out "{\"ok\":false,\"error\":\"ERR_RNG: backup export requires 32..256 B host CSPRNG seed\"}" out-ptr out-cap))
     ((or (ffi-ptr-null? pass-ptr) (fx< pass-len 1) (fx> pass-len 128))
-     (write-out "{\"ok\":false,\"error\":\"ERR_ARG: backup passphrase must be 1..128 B\"}" out-ptr out-cap))
+     (write-out "{\"ok\":false,\"error\":\"ERR_ARG: backup passphrase or AOSVLT-RK1 key must be 1..128 B\"}" out-ptr out-cap))
     ((or (ffi-ptr-null? csv-ptr) (fx<= csv-len 0) (fx> csv-len 65536))
      (write-out "{\"ok\":false,\"error\":\"ERR_LIMIT: backup CSV must be 1..65536 B\"}" out-ptr out-cap))
     (t
@@ -331,28 +358,49 @@
        (match (vimp/vlt-import-csv csv 1000)
          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
          ((res/Ok es)
-          (match (vimp/vlt-rk1-generate rng)
-            ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-            ((res/Ok rkp)
-             (let ((rk-str (cdr rkp)))
-               (match (vimp/vlt-backup-export-passphrase uuid16 es pass 64 1 1 t rng)
+          (if (is-rk1-key-p pass)
+            (match (vimp/vlt-backup-export-rk1 uuid16 es pass rng)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+              ((res/Ok bk)
+               (match (vimp/vlt-backup-restore-rk1 bk pass)
                  ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-                 ((res/Ok bk)
-                  (match (vimp/vlt-backup-restore-passphrase bk pass t)
-                    ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
-                    ((res/Ok rest)
-                     (let ((wrong-rej (res/err-p (vimp/vlt-backup-restore-passphrase bk (cat pass "!") t))))
-                       (write-out
-                         (cat "{\"ok\":true,\"seal_mode\":\"passphrase_argon2id\","
-                              "\"wrong_pass_rejected\":" (jbool wrong-rej) ","
-                              "\"rk1_kit\":\"" (json-esc rk-str) "\","
-                              "\"backup_bytes\":" (i64-str (len bk)) ","
-                              "\"backup_hex\":\"" (to-hex bk) "\","
-                              "\"exported_count\":" (i64-str (len es)) ","
-                              "\"restored_count\":" (i64-str (len rest)) "}")
-                         out-ptr out-cap)))))))))))))))
+                 ((res/Ok rest)
+                  (let* ((fi (fx+ (trim-ws-l pass 0 (len pass)) 11))
+                         (rk-bad (cat (sub pass 0 fi) (if (equal (sub pass fi (fx+ fi 1)) "A") "B" "A") (sub pass (fx+ fi 1) (len pass))))
+                         (wrong-rej (res/err-p (vimp/vlt-backup-restore-rk1 bk rk-bad))))
+                    (write-out
+                      (cat "{\"ok\":true,\"seal_mode\":\"rk1_kit\","
+                           "\"rk1_matches_backup\":true,"
+                           "\"wrong_pass_rejected\":" (jbool wrong-rej) ","
+                           "\"rk1_kit\":\"" (json-esc pass) "\","
+                           "\"backup_bytes\":" (i64-str (len bk)) ","
+                           "\"backup_hex\":\"" (to-hex bk) "\","
+                           "\"exported_count\":" (i64-str (len es)) ","
+                           "\"restored_count\":" (i64-str (len rest)) "}")
+                      out-ptr out-cap))))))
+            (match (vimp/vlt-rk1-generate rng)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+              ((res/Ok rkp)
+               (let ((rk-str (cdr rkp)))
+                 (match (vimp/vlt-backup-export-passphrase uuid16 es pass 64 1 1 t rng)
+                   ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+                   ((res/Ok bk)
+                    (match (vimp/vlt-backup-restore-passphrase bk pass t)
+                      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
+                      ((res/Ok rest)
+                       (let ((wrong-rej (res/err-p (vimp/vlt-backup-restore-passphrase bk (cat pass "!") t))))
+                         (write-out
+                           (cat "{\"ok\":true,\"seal_mode\":\"passphrase_argon2id\","
+                                "\"rk1_matches_backup\":false,"
+                                "\"wrong_pass_rejected\":" (jbool wrong-rej) ","
+                                "\"rk1_kit\":\"" (json-esc rk-str) "\","
+                                "\"backup_bytes\":" (i64-str (len bk)) ","
+                                "\"backup_hex\":\"" (to-hex bk) "\","
+                                "\"exported_count\":" (i64-str (len es)) ","
+                                "\"restored_count\":" (i64-str (len rest)) "}")
+                           out-ptr out-cap))))))))))))))))
 
-;; 6. Track R2-3: Live Uploaded `.aosvltbk1` Backup File Restore (auto-detects RK1 kit vs Passphrase)!
+;; 6. Track R2-3: Live Uploaded `.aosvltbk1` Backup File Restore (authoritatively dispatches on header flags!).
 (def vlt-v2-wasm-backup-restore-file ((hex-ptr any) (hex-len i64) (key-ptr any) (key-len i64)
                                       (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
@@ -367,9 +415,13 @@
        (match (hex-dec-loop h 0 (len h) (strbuf-new (fxshr (len h) 1)))
          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
          ((res/Ok bk)
-          (let ((rest (if (and (fx>= (len k) 11) (equal (sub k 0 11) "AOSVLT-RK1-"))
-                        (vimp/vlt-backup-restore-rk1 bk k)
-                        (vimp/vlt-backup-restore-passphrase bk k t))))
+          (let ((rest (if (fx< (len bk) 94)
+                        (res/Err "ERR_FORMAT: AOSVLTBK1 size")
+                        (let ((fl (bytes-u32-at bk 14)))
+                          (cond
+                            ((fx= fl (vimp/AOSVLTBK1-FLAG-RK1)) (vimp/vlt-backup-restore-rk1 bk k))
+                            ((fx= fl 0) (vimp/vlt-backup-restore-passphrase bk k t))
+                            (t (res/Err "ERR_FORMAT: unsupported AOSVLTBK1 flags")))))))
             (match rest
               ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
               ((res/Ok es)
