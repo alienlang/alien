@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 207 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 208 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2922,17 +2922,41 @@ func xaFfiAlignUp(off any, align any) any {
 	}
 }
 
-// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]`.
-func xaFfiClassifyWin64Loop(ps any, idx any, acc any) any {
+// Classify Win64 x86-64 arguments: single positional slot 0..3 in regs, 4..15 at `[rsp + 32 + (slot - 4)*8]` (`c-bytes` takes 2 slots).
+func xaFfiClassifyWin64At(ps any, idx any, pos any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
 	} else {
 		ty := xaFfiParamTyOf(alHead(ps))
 		sz := xaFfiTypeSize(ty)
-		cls := func() any { if (idx < 4) { return func() any { if alTruthy(xaFfiTypeIsFprP(ty)) { return "fpr" }; return "gpr" }() }; return "stack" }()
-		slot := func() any { if (idx < 4) { return idx }; return alWrap((32 + alWrap((alWrap((idx - 4)) * 8)))) }()
-		return xaFfiClassifyWin64Loop(alTail(ps), alWrap((idx + 1)), alCons([]any{idx, cls, slot, sz}, acc))
+		if alEqual(ty, "c-bytes") {
+			pCls := func() any { if (pos < 4) { return "gpr" }; return "stack" }()
+			pSlot := func() any { if (pos < 4) { return pos }; return alWrap((32 + alWrap((alWrap((pos - 4)) * 8)))) }()
+			p1 := alWrap((pos + 1))
+			lCls := func() any { if (p1 < 4) { return "gpr" }; return "stack" }()
+			lSlot := func() any { if (p1 < 4) { return p1 }; return alWrap((32 + alWrap((alWrap((p1 - 4)) * 8)))) }()
+			return xaFfiClassifyWin64At(
+				alTail(ps),
+				alWrap((idx + 1)),
+				alWrap((pos + 2)),
+				alCons([]any{idx, "cbytes", alCons(pCls, pSlot), alCons(lCls, lSlot)}, acc),
+			)
+		} else {
+			cls := func() any { if (pos < 4) { return func() any { if alTruthy(xaFfiTypeIsFprP(ty)) { return "fpr" }; return "gpr" }() }; return "stack" }()
+			slot := func() any { if (pos < 4) { return pos }; return alWrap((32 + alWrap((alWrap((pos - 4)) * 8)))) }()
+			return xaFfiClassifyWin64At(
+				alTail(ps),
+				alWrap((idx + 1)),
+				alWrap((pos + 1)),
+				alCons([]any{idx, cls, slot, sz}, acc),
+			)
+		}
 	}
+}
+
+// Wrapper for Win64 argument classification starting at positional slot `idx`.
+func xaFfiClassifyWin64Loop(ps any, idx any, acc any) any {
+	return xaFfiClassifyWin64At(ps, idx, idx, acc)
 }
 
 // Classify independent-counter 8-byte-stack ABI arguments (SysV x86-64 with max-gpr=6; Linux AAPCS64 with max-gpr=8).
