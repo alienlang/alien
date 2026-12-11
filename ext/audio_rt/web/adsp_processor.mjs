@@ -5,6 +5,7 @@ import {
   ADSP_ABI,
   ADSP_EV_STRIDE,
   ADSP_OK,
+  EV_PARAM,
   GEN_MAX,
   GEN_MIN,
   classifyEventUnit,
@@ -13,6 +14,23 @@ import {
   validateManifestLayoutBounds,
   writeEventRecord,
 } from "./adsp_ring.mjs";
+
+// Phase 3 Track D (§6.3) modular dual-slot rack hot-swap constants.
+export const ADSP_RACK_LATENCY = 512;
+export const ADSP_SWAP_FADE_FRAMES = 64;
+
+// Build exact endpoint-continuous 64-frame raised-cosine blend table:
+// w(t) = 0.5 - 0.5 * cos(pi * t / 63), with w(0) === 0.0 and w(63) === 1.0 exact.
+export function buildSwapFadeTable() {
+  const tbl = new Float64Array(ADSP_SWAP_FADE_FRAMES);
+  const denom = ADSP_SWAP_FADE_FRAMES - 1;
+  for (let t = 0; t < ADSP_SWAP_FADE_FRAMES; t++) {
+    tbl[t] = 0.5 - 0.5 * Math.cos((Math.PI * t) / denom);
+  }
+  tbl[0] = 0.0;
+  tbl[denom] = 1.0;
+  return tbl;
+}
 
 const REQUIRED_FN_EXPORTS = [
   "abi_version",
@@ -155,6 +173,31 @@ function zeroAllOutputs(outputs) {
   }
 }
 
+// Apply persistent power-of-two (512-frame) compensation delay line across all output channels (zero allocation).
+function applyCompDelay(srcViews, rings, wp0, delay, dstViews, frames) {
+  const nCh = srcViews.length;
+  if (delay <= 0) {
+    for (let c = 0; c < nCh; c++) dstViews[c].set(srcViews[c]);
+    return wp0;
+  }
+  const mask = ADSP_RACK_LATENCY - 1;
+  const off = ADSP_RACK_LATENCY - delay;
+  let wpEnd = wp0;
+  for (let c = 0; c < nCh; c++) {
+    const src = srcViews[c];
+    const dst = dstViews[c];
+    const ring = rings[c];
+    let p = wp0;
+    for (let i = 0; i < frames; i++) {
+      dst[i] = ring[(p + off) & mask];
+      ring[p] = src[i];
+      p = (p + 1) & mask;
+    }
+    wpEnd = p;
+  }
+  return wpEnd;
+}
+
 // Build an AudioWorkletProcessor subclass bound to the given host base class and clock getters.
 export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFrame) {
   return class AdspAudioWorkletProcessor extends BaseClass {
@@ -163,6 +206,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._ready = false;
       this._disposed = false;
       this._variant = "unshared";
+      this._sampleRate = 0;
       this._manifest = null;
       this._ex = null;
       this._memBuf = null;
@@ -186,6 +230,25 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._grantOut = false;
       this._grantMsg = null;
 
+      // Dual-slot modular rack hot-swap state (active only when processorOptions.rackMode === true).
+      this._rackMode = false;
+      this._rackLatency = ADSP_RACK_LATENCY;
+      this._compA = null;
+      this._compB = null;
+      this._compWpA = 0;
+      this._compWpB = 0;
+      this._delayA = 0;
+      this._delayB = 0;
+      this._scratchA = null;
+      this._scratchB = null;
+      this._fadeTable = null;
+      this._slotB = null;
+      this._swapId = 0;
+      this._swapPrerollLeft = 0;
+      this._swapFadePos = 0;
+      this._paramVals = null;
+      this._paramHas = null;
+
       this.processCalls = 0;
       this.postDisposeProcessCalls = 0;
       this.kernelCalls = 0;
@@ -195,6 +258,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this.raisedStamps = 0;
       this.rejectedAnswers = 0;
       this.captureAbsentQuanta = 0;
+      this.swapCount = 0;
+      this.rejectedSwaps = 0;
 
       this.port.onmessage = (ev) => this._onMessage(ev.data);
       try {
@@ -210,27 +275,21 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this.port.postMessage({ type: "error", code, message });
     }
 
-    _initFromOptions(po) {
+    _instantiateSlot(po, sr, qSize) {
       if (!po || !po.manifest || po.manifest.schema !== "adsp-wasm32-bundle-v1") {
-        this._failStart("MANIFEST", "missing or invalid adsp-wasm32-bundle-v1 manifest");
-        return;
+        return { ok: false, code: "MANIFEST", message: "missing or invalid adsp-wasm32-bundle-v1 manifest" };
       }
       const m = po.manifest;
       const variant = po.variant === "shared" ? "shared" : "unshared";
-      const qSize = Number.isInteger(po.renderQuantumSize) && po.renderQuantumSize > 0
-        ? po.renderQuantumSize
-        : 128;
       const bus = resolveBusLayout(m, po.busLayout);
       if (!bus) {
-        this._failStart("BUS_LAYOUT", "bus layout missing or disagrees with manifest");
-        return;
+        return { ok: false, code: "BUS_LAYOUT", message: "bus layout missing or disagrees with manifest" };
       }
 
       let mod = po.wasmModule || null;
       if (!mod) {
         if (!(po.wasmBytes instanceof Uint8Array)) {
-          this._failStart("MODULE", "missing wasmModule and wasmBytes");
-          return;
+          return { ok: false, code: "MODULE", message: "missing wasmModule and wasmBytes" };
         }
         mod = new WebAssembly.Module(po.wasmBytes);
       }
@@ -238,49 +297,41 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       const inst = new WebAssembly.Instance(mod);
       const ex = inst.exports;
       if (!(ex.memory instanceof WebAssembly.Memory)) {
-        this._failStart("EXPORT", "missing or invalid memory export");
-        return;
+        return { ok: false, code: "EXPORT", message: "missing or invalid memory export" };
       }
       for (let i = 0; i < REQUIRED_FN_EXPORTS.length; i++) {
         if (typeof ex[REQUIRED_FN_EXPORTS[i]] !== "function") {
-          this._failStart("EXPORT", `missing or non-function export ${REQUIRED_FN_EXPORTS[i]}`);
-          return;
+          return { ok: false, code: "EXPORT", message: `missing or non-function export ${REQUIRED_FN_EXPORTS[i]}` };
         }
       }
 
       const buf = ex.memory.buffer;
       const isSab = typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
       if ((variant === "shared") !== isSab) {
-        this._failStart("MEMORY_VARIANT", `memory buffer does not match ${variant} variant`);
-        return;
+        return { ok: false, code: "MEMORY_VARIANT", message: `memory buffer does not match ${variant} variant` };
       }
 
       const boundsErr = validateManifestLayoutBounds(m, buf.byteLength);
       if (boundsErr) {
-        this._failStart("LAYOUT_BOUNDS", boundsErr);
-        return;
+        return { ok: false, code: "LAYOUT_BOUNDS", message: boundsErr };
       }
 
       let manifestHash;
       try {
         if (typeof m.layout_hash !== "string" || !/^[0-9]+$/.test(m.layout_hash)) {
-          this._failStart("LAYOUT_HASH", "malformed manifest layout_hash");
-          return;
+          return { ok: false, code: "LAYOUT_HASH", message: "malformed manifest layout_hash" };
         }
         manifestHash = BigInt(m.layout_hash);
       } catch (err) {
-        this._failStart("LAYOUT_HASH", String(err));
-        return;
+        return { ok: false, code: "LAYOUT_HASH", message: String(err) };
       }
 
       // §5.6: compare EVERY scalar and indexed getter with the manifest BEFORE `init` or any setup write.
       if ((ex.abi_version() | 0) !== ADSP_ABI || m.abi_version !== ADSP_ABI) {
-        this._failStart("ABI", "ABI version mismatch");
-        return;
+        return { ok: false, code: "ABI", message: "ABI version mismatch" };
       }
       if (BigInt.asUintN(64, ex.layout_hash()) !== manifestHash) {
-        this._failStart("LAYOUT_HASH", "module layout_hash does not match manifest");
-        return;
+        return { ok: false, code: "LAYOUT_HASH", message: "module layout_hash does not match manifest" };
       }
       if (
         (ex.slab_offset() >>> 0) !== m.slab_offset ||
@@ -292,8 +343,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         (ex.ring_capacity() >>> 0) !== m.ring_cap ||
         (ex.mailbox_offset() >>> 0) !== m.wasm_offsets.mailbox
       ) {
-        this._failStart("GETTER_MISMATCH", "module scalar getters disagree with manifest");
-        return;
+        return { ok: false, code: "GETTER_MISMATCH", message: "module scalar getters disagree with manifest" };
       }
 
       const chIn = m.channels_in;
@@ -303,24 +353,21 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       for (let i = 0; i < chIn; i++) {
         const a = ex.io_in_offset(i) | 0;
         if (a < 0 || a !== m.wasm_offsets.io_in[i]) {
-          this._failStart("IO_IN_ADDR", `io_in_offset(${i}) mismatch`);
-          return;
+          return { ok: false, code: "IO_IN_ADDR", message: `io_in_offset(${i}) mismatch` };
         }
         inAddrs[i] = a;
       }
       for (let i = 0; i < chOut; i++) {
         const a = ex.io_out_offset(i) | 0;
         if (a < 0 || a !== m.wasm_offsets.io_out[i]) {
-          this._failStart("IO_OUT_ADDR", `io_out_offset(${i}) mismatch`);
-          return;
+          return { ok: false, code: "IO_OUT_ADDR", message: `io_out_offset(${i}) mismatch` };
         }
         outAddrs[i] = a;
       }
 
       const nTables = Array.isArray(m.tables) ? m.tables.length : 0;
       if (m.table_count !== nTables || !Array.isArray(m.wasm_offsets.table_stage) || m.wasm_offsets.table_stage.length !== nTables) {
-        this._failStart("TABLE_META", "manifest table metadata mismatch");
-        return;
+        return { ok: false, code: "TABLE_META", message: "manifest table metadata mismatch" };
       }
       for (let t = 0; t < nTables; t++) {
         const off = ex.table_stage_offset(t) | 0;
@@ -333,15 +380,13 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           !Number.isInteger(tb.length) || tb.length <= 0 ||
           (off & 3) !== 0 || off + tb.length * 4 > buf.byteLength
         ) {
-          this._failStart("TABLE_STAGE_ADDR", `table_stage_offset(${t}) mismatch or out of bounds`);
-          return;
+          return { ok: false, code: "TABLE_STAGE_ADDR", message: `table_stage_offset(${t}) mismatch or out of bounds` };
         }
       }
 
       const nBanks = Array.isArray(m.banks) ? m.banks.length : 0;
       if (m.bank_count !== nBanks || !Array.isArray(m.wasm_offsets.bank_stage) || m.wasm_offsets.bank_stage.length !== nBanks) {
-        this._failStart("BANK_META", "manifest bank metadata mismatch");
-        return;
+        return { ok: false, code: "BANK_META", message: "manifest bank metadata mismatch" };
       }
       for (let b = 0; b < nBanks; b++) {
         const off = ex.bank_stage_offset(b) | 0;
@@ -354,79 +399,179 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           !Number.isInteger(bk.size) || bk.size <= 0 ||
           (off & 7) !== 0 || off + bk.size * 8 > buf.byteLength
         ) {
-          this._failStart("BANK_STAGE_ADDR", `bank_stage_offset(${b}) mismatch or out of bounds`);
-          return;
+          return { ok: false, code: "BANK_STAGE_ADDR", message: `bank_stage_offset(${b}) mismatch or out of bounds` };
         }
       }
 
       const maxFrames = m.max_frames;
       if (maxFrames < qSize) {
-        this._failStart("QUANTUM_SIZE", `max_frames (${maxFrames}) < renderQuantumSize (${qSize})`);
-        return;
+        return { ok: false, code: "QUANTUM_SIZE", message: `max_frames (${maxFrames}) < renderQuantumSize (${qSize})` };
       }
 
+      const irc = ex.init(sr) | 0;
+      if (irc !== ADSP_OK) {
+        return { ok: false, code: "INIT", message: `kernel init(${sr}) failed with rc=${irc}` };
+      }
+
+      const setupErr = this._applySetupSlot(ex, buf, m, po);
+      if (setupErr) return setupErr;
+
+      const inViews = new Array(chIn);
+      const outViews = new Array(chOut);
+      for (let i = 0; i < chIn; i++) inViews[i] = new Float32Array(buf, inAddrs[i], qSize);
+      for (let i = 0; i < chOut; i++) outViews[i] = new Float32Array(buf, outAddrs[i], qSize);
+
+      const nParams = Number.isInteger(m.param_count) && m.param_count > 0 ? m.param_count : 0;
+      const paramVals = new Float64Array(nParams);
+      const paramHas = new Uint8Array(nParams);
+      if (Array.isArray(po.setupParams)) {
+        for (let i = 0; i < po.setupParams.length; i++) {
+          const sp = po.setupParams[i];
+          if (sp && sp.id >= 0 && sp.id < nParams) {
+            paramVals[sp.id] = sp.value;
+            paramHas[sp.id] = 1;
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        slot: {
+          variant,
+          manifest: m,
+          ex,
+          memBuf: buf,
+          hdrI32: new Int32Array(buf),
+          mbDv: new DataView(buf),
+          ioInAddrs: inAddrs,
+          ioOutAddrs: outAddrs,
+          ioInViews: inViews,
+          ioOutViews: outViews,
+          viewFrames: qSize,
+          maxFrames,
+          latencyFrames: m.latency_frames | 0,
+          ringCap: m.ring_cap >>> 0,
+          groupCap: m.group_cap | 0,
+          prodIdx: ((m.slab_offset >>> 0) + (m.header_offsets.prod >>> 0)) >>> 2,
+          consIdx: ((m.slab_offset >>> 0) + (m.header_offsets.cons >>> 0)) >>> 2,
+          mbBase: m.wasm_offsets.mailbox >>> 0,
+          bus,
+          lead: 0,
+          paramVals,
+          paramHas,
+        },
+      };
+    }
+
+    _initFromOptions(po) {
+      const qSize = po && Number.isInteger(po.renderQuantumSize) && po.renderQuantumSize > 0
+        ? po.renderQuantumSize
+        : 128;
       const sr = getSampleRate();
       if (!Number.isInteger(sr) || sr <= 0) {
         this._failStart("INIT", `unsupported non-integer sampleRate (${sr})`);
         return;
       }
-      const irc = ex.init(sr) | 0;
-      if (irc !== ADSP_OK) {
-        this._failStart("INIT", `kernel init(${sr}) failed with rc=${irc}`);
+      const rackMode = Boolean(po && po.rackMode);
+      if (rackMode && po && po.manifest) {
+        const lat = po.manifest.latency_frames;
+        if (!Number.isInteger(lat) || lat < 0 || lat > ADSP_RACK_LATENCY) {
+          this._failStart("RACK_LATENCY", `initial latency_frames (${lat}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+          return;
+        }
+      }
+      const res = this._instantiateSlot(po, sr, qSize);
+      if (!res.ok) {
+        this._failStart(res.code, res.message);
+        return;
+      }
+      const s = res.slot;
+      if (rackMode && (s.latencyFrames < 0 || s.latencyFrames > ADSP_RACK_LATENCY)) {
+        this._failStart("RACK_LATENCY", `initial latency_frames (${s.latencyFrames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
         return;
       }
 
-      if (!this._applySetup(ex, buf, m, po)) return;
-
-      this._variant = variant;
-      this._manifest = m;
-      this._ex = ex;
-      this._memBuf = buf;
-      this._hdrI32 = new Int32Array(buf);
-      this._mbDv = new DataView(buf);
-      this._ioInAddrs = inAddrs;
-      this._ioOutAddrs = outAddrs;
-      this._maxFrames = maxFrames;
-      this._ringCap = m.ring_cap >>> 0;
-      this._groupCap = m.group_cap | 0;
-      this._prodIdx = ((m.slab_offset >>> 0) + (m.header_offsets.prod >>> 0)) >>> 2;
-      this._consIdx = ((m.slab_offset >>> 0) + (m.header_offsets.cons >>> 0)) >>> 2;
-      this._mbBase = m.wasm_offsets.mailbox >>> 0;
-      this._bus = bus;
+      this._sampleRate = sr;
+      this._applyActiveSlot(s);
       this._pendingGap = true;
       this._lastValidGen = -1;
-      this._lead = 0;
       this._grantOut = false;
       this._grantMsg = { type: "grant", slots: this._groupCap };
-      this._buildViews(qSize);
+      this._rackMode = rackMode;
+
+      if (rackMode) {
+        const chOut = s.manifest.channels_out;
+        this._compA = new Array(chOut);
+        this._compB = new Array(chOut);
+        this._scratchA = new Array(chOut);
+        this._scratchB = new Array(chOut);
+        for (let c = 0; c < chOut; c++) {
+          this._compA[c] = new Float32Array(ADSP_RACK_LATENCY);
+          this._compB[c] = new Float32Array(ADSP_RACK_LATENCY);
+          this._scratchA[c] = new Float32Array(s.maxFrames);
+          this._scratchB[c] = new Float32Array(s.maxFrames);
+        }
+        this._compWpA = 0;
+        this._compWpB = 0;
+        this._delayA = ADSP_RACK_LATENCY - s.latencyFrames;
+        this._delayB = 0;
+        this._fadeTable = buildSwapFadeTable();
+      }
       this._ready = true;
 
-      if (variant === "shared") {
+      const reportedLatency = rackMode ? ADSP_RACK_LATENCY : s.latencyFrames;
+      if (s.variant === "shared") {
         this.port.postMessage({
           type: "ready",
           variant: "shared",
           sampleRate: sr,
-          maxFrames,
-          latencyFrames: m.latency_frames | 0,
-          memoryBuffer: buf,
+          maxFrames: s.maxFrames,
+          latencyFrames: reportedLatency,
+          rackMode,
+          memoryBuffer: s.memBuf,
         });
       } else {
         this.port.postMessage({
           type: "ready",
           variant: "unshared",
           sampleRate: sr,
-          maxFrames,
-          latencyFrames: m.latency_frames | 0,
+          maxFrames: s.maxFrames,
+          latencyFrames: reportedLatency,
+          rackMode,
         });
         this._maybeGrant();
       }
     }
 
-    _applySetup(ex, buf, m, po) {
+    _applyActiveSlot(s) {
+      this._variant = s.variant;
+      this._manifest = s.manifest;
+      this._ex = s.ex;
+      this._memBuf = s.memBuf;
+      this._hdrI32 = s.hdrI32;
+      this._mbDv = s.mbDv;
+      this._ioInAddrs = s.ioInAddrs;
+      this._ioOutAddrs = s.ioOutAddrs;
+      this._ioInViews = s.ioInViews;
+      this._ioOutViews = s.ioOutViews;
+      this._viewFrames = s.viewFrames;
+      this._maxFrames = s.maxFrames;
+      this._ringCap = s.ringCap;
+      this._groupCap = s.groupCap;
+      this._prodIdx = s.prodIdx;
+      this._consIdx = s.consIdx;
+      this._mbBase = s.mbBase;
+      this._bus = s.bus;
+      this._lead = s.lead;
+      this._paramVals = s.paramVals;
+      this._paramHas = s.paramHas;
+      this._grantMsg = { type: "grant", slots: s.groupCap };
+    }
+
+    _applySetupSlot(ex, buf, m, po) {
       if (po.setupParams !== undefined && po.setupParams !== null) {
         if (!Array.isArray(po.setupParams)) {
-          this._failStart("SETUP_PARAM", "setupParams must be an array");
-          return false;
+          return { ok: false, code: "SETUP_PARAM", message: "setupParams must be an array" };
         }
         for (let i = 0; i < po.setupParams.length; i++) {
           const sp = po.setupParams[i];
@@ -437,89 +582,69 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
             sp.id >= m.param_count ||
             typeof sp.value !== "number"
           ) {
-            this._failStart("SETUP_PARAM", `invalid setupParams[${i}]`);
-            return false;
+            return { ok: false, code: "SETUP_PARAM", message: `invalid setupParams[${i}]` };
           }
           const rc = ex.param_set(sp.id, sp.value) | 0;
           if (rc !== ADSP_OK) {
-            this._failStart("SETUP_PARAM", `param_set(${sp.id}) failed rc=${rc}`);
-            return false;
+            return { ok: false, code: "SETUP_PARAM", message: `param_set(${sp.id}) failed rc=${rc}` };
           }
         }
       }
 
       if (po.setupTables !== undefined && po.setupTables !== null) {
         if (!Array.isArray(po.setupTables)) {
-          this._failStart("SETUP_TABLE", "setupTables must be an array");
-          return false;
+          return { ok: false, code: "SETUP_TABLE", message: "setupTables must be an array" };
         }
         for (let i = 0; i < po.setupTables.length; i++) {
           const st = po.setupTables[i];
           if (!st || !Number.isInteger(st.id) || st.id < 0 || st.id >= m.table_count) {
-            this._failStart("SETUP_TABLE", `invalid setupTables[${i}] id`);
-            return false;
+            return { ok: false, code: "SETUP_TABLE", message: `invalid setupTables[${i}] id` };
           }
           const tb = m.tables[st.id];
           const vals = st.values;
-          if (
-            !vals ||
-            typeof vals.length !== "number" ||
-            vals.length !== tb.length
-          ) {
-            this._failStart("SETUP_TABLE", `setupTables[${i}] length mismatch`);
-            return false;
+          if (!vals || typeof vals.length !== "number" || vals.length !== tb.length) {
+            return { ok: false, code: "SETUP_TABLE", message: `setupTables[${i}] length mismatch` };
           }
           const off = m.wasm_offsets.table_stage[st.id];
           if ((off & 3) !== 0 || off + tb.length * 4 > buf.byteLength) {
-            this._failStart("SETUP_TABLE", `setupTables[${i}] stage out of bounds`);
-            return false;
+            return { ok: false, code: "SETUP_TABLE", message: `setupTables[${i}] stage out of bounds` };
           }
           const view = new Float32Array(buf, off, tb.length);
           view.set(vals);
           const rc = ex.table_commit(st.id, tb.length) | 0;
           if (rc !== ADSP_OK) {
-            this._failStart("SETUP_TABLE", `table_commit(${st.id}) failed rc=${rc}`);
-            return false;
+            return { ok: false, code: "SETUP_TABLE", message: `table_commit(${st.id}) failed rc=${rc}` };
           }
         }
       }
 
       if (po.setupBanks !== undefined && po.setupBanks !== null) {
         if (!Array.isArray(po.setupBanks)) {
-          this._failStart("SETUP_BANK", "setupBanks must be an array");
-          return false;
+          return { ok: false, code: "SETUP_BANK", message: "setupBanks must be an array" };
         }
         for (let i = 0; i < po.setupBanks.length; i++) {
           const sb = po.setupBanks[i];
           if (!sb || !Number.isInteger(sb.id) || sb.id < 0 || sb.id >= m.bank_count) {
-            this._failStart("SETUP_BANK", `invalid setupBanks[${i}] id`);
-            return false;
+            return { ok: false, code: "SETUP_BANK", message: `invalid setupBanks[${i}] id` };
           }
           const bk = m.banks[sb.id];
           const coeffs = sb.coeffs;
-          if (
-            !coeffs ||
-            typeof coeffs.length !== "number" ||
-            coeffs.length !== bk.size
-          ) {
-            this._failStart("SETUP_BANK", `setupBanks[${i}] length mismatch`);
-            return false;
+          if (!coeffs || typeof coeffs.length !== "number" || coeffs.length !== bk.size) {
+            return { ok: false, code: "SETUP_BANK", message: `setupBanks[${i}] length mismatch` };
           }
           const off = m.wasm_offsets.bank_stage[sb.id];
           if ((off & 7) !== 0 || off + bk.size * 8 > buf.byteLength) {
-            this._failStart("SETUP_BANK", `setupBanks[${i}] stage out of bounds`);
-            return false;
+            return { ok: false, code: "SETUP_BANK", message: `setupBanks[${i}] stage out of bounds` };
           }
           const view = new Float64Array(buf, off, bk.size);
           view.set(coeffs);
           const rc = ex.bank_commit(sb.id, bk.size) | 0;
           if (rc !== ADSP_OK) {
-            this._failStart("SETUP_BANK", `bank_commit(${sb.id}) failed rc=${rc}`);
-            return false;
+            return { ok: false, code: "SETUP_BANK", message: `bank_commit(${sb.id}) failed rc=${rc}` };
           }
         }
       }
-      return true;
+      return null;
     }
 
     _buildViews(frames) {
@@ -533,6 +658,16 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._ioInViews = inV;
       this._ioOutViews = outV;
       this._viewFrames = frames;
+      if (this._slotB !== null) {
+        const sb = this._slotB;
+        const bIn = new Array(sb.ioInAddrs.length);
+        const bOut = new Array(sb.ioOutAddrs.length);
+        for (let i = 0; i < sb.ioInAddrs.length; i++) bIn[i] = new Float32Array(sb.memBuf, sb.ioInAddrs[i], frames);
+        for (let i = 0; i < sb.ioOutAddrs.length; i++) bOut[i] = new Float32Array(sb.memBuf, sb.ioOutAddrs[i], frames);
+        sb.ioInViews = bIn;
+        sb.ioOutViews = bOut;
+        sb.viewFrames = frames;
+      }
     }
 
     _freeSlots() {
@@ -567,6 +702,11 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           kernelCalls: this.kernelCalls,
           currentFrame: getCurrentFrame(),
           disposed: this._disposed,
+          rackMode: this._rackMode,
+          swapCount: this.swapCount,
+          rejectedSwaps: this.rejectedSwaps,
+          swapActive: this._slotB !== null,
+          activeLatencyFrames: this._manifest ? (this._manifest.latency_frames | 0) : -1,
         });
         return;
       }
@@ -575,12 +715,156 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         this._disposed = true;
         this._ready = false;
         this._ex = null;
+        this._slotB = null;
         this._grantOut = false;
         this.port.postMessage({ type: "disposed" });
         return;
       }
+      if (msg.type === "swap") {
+        this._handleSwap(msg);
+        return;
+      }
       if (msg.type === "answer" && this._variant === "unshared" && this._ready) {
         this._handleAnswer(msg.events);
+      }
+    }
+
+    _rejectSwap(swapId, code, message) {
+      this.rejectedSwaps++;
+      this.port.postMessage({ type: "swap_rejected", swapId, code, message });
+    }
+
+    // Dual-slot modular rack hot-swap admission gate (§6.3):
+    // requires equal channels_in/out/sample_rate/max_frames + bus layout AND latency_frames <= L_rack (512).
+    _handleSwap(msg) {
+      const swapId = msg.swapId ?? 0;
+      if (!this._rackMode) {
+        this._rejectSwap(swapId, "RACK_DISABLED", "hot-swap requires processorOptions.rackMode === true");
+        return;
+      }
+      if (!this._ready || !this._manifest) {
+        this._rejectSwap(swapId, "NOT_READY", "processor is not ready");
+        return;
+      }
+      if (this._slotB !== null) {
+        this._rejectSwap(swapId, "SWAP_BUSY", "a dual-slot swap is already in progress");
+        return;
+      }
+      const mA = this._manifest;
+      const mB = msg.manifest;
+      if (!mB || mB.schema !== "adsp-wasm32-bundle-v1") {
+        this._rejectSwap(swapId, "MANIFEST", "missing or invalid incoming manifest");
+        return;
+      }
+      if (mB.channels_in !== mA.channels_in) {
+        this._rejectSwap(swapId, "CHANNELS_IN", `channels_in mismatch (${mB.channels_in} !== ${mA.channels_in})`);
+        return;
+      }
+      if (mB.channels_out !== mA.channels_out) {
+        this._rejectSwap(swapId, "CHANNELS_OUT", `channels_out mismatch (${mB.channels_out} !== ${mA.channels_out})`);
+        return;
+      }
+      if (mB.max_frames !== mA.max_frames) {
+        this._rejectSwap(swapId, "MAX_FRAMES", `max_frames mismatch (${mB.max_frames} !== ${mA.max_frames})`);
+        return;
+      }
+      if (!Number.isInteger(mB.latency_frames) || mB.latency_frames < 0 || mB.latency_frames > ADSP_RACK_LATENCY) {
+        this._rejectSwap(swapId, "RACK_LATENCY", `latency_frames (${mB.latency_frames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+        return;
+      }
+      const inVariant = msg.variant === "shared" ? "shared" : "unshared";
+      if (inVariant !== this._variant) {
+        this._rejectSwap(swapId, "VARIANT", `variant mismatch (${inVariant} !== ${this._variant})`);
+        return;
+      }
+      if (!busesMatch(mA.buses, mB.buses)) {
+        this._rejectSwap(swapId, "BUS_LAYOUT", "incoming bus layout does not match active slot");
+        return;
+      }
+
+      let res;
+      try {
+        res = this._instantiateSlot(msg, this._sampleRate, this._viewFrames || 128);
+      } catch (err) {
+        this._rejectSwap(swapId, "EXCEPTION", String(err));
+        return;
+      }
+      if (!res.ok) {
+        this._rejectSwap(swapId, res.code, res.message);
+        return;
+      }
+      const sb = res.slot;
+      if (sb.latencyFrames < 0 || sb.latencyFrames > ADSP_RACK_LATENCY) {
+        this._rejectSwap(swapId, "RACK_LATENCY", `module latency_frames (${sb.latencyFrames}) exceeds L_rack (${ADSP_RACK_LATENCY})`);
+        return;
+      }
+
+      // Replicate matching parameter snapshot from slot A (by param name) unless explicitly disabled.
+      if (msg.replicateParams !== false && Array.isArray(mA.params) && Array.isArray(mB.params) && this._paramHas) {
+        for (let i = 0; i < mA.params.length; i++) {
+          const pA = mA.params[i];
+          if (!pA || !this._paramHas[pA.id]) continue;
+          for (let j = 0; j < mB.params.length; j++) {
+            const pB = mB.params[j];
+            if (pB && pB.name === pA.name && sb.paramHas[pB.id] === 0) {
+              const rc = sb.ex.param_set(pB.id, this._paramVals[pA.id]) | 0;
+              if (rc === ADSP_OK) {
+                sb.paramVals[pB.id] = this._paramVals[pA.id];
+                sb.paramHas[pB.id] = 1;
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      // Zero incoming slot B's pre-allocated compensation delay line and arm 512-sample pre-roll.
+      for (let c = 0; c < this._compB.length; c++) this._compB[c].fill(0);
+      this._compWpB = 0;
+      this._delayB = ADSP_RACK_LATENCY - sb.latencyFrames;
+      this._slotB = sb;
+      this._swapId = swapId;
+      this._swapPrerollLeft = ADSP_RACK_LATENCY;
+      this._swapFadePos = 0;
+
+      this.port.postMessage({
+        type: "swap_accepted",
+        swapId,
+        latencyFrames: sb.latencyFrames,
+        rackLatency: ADSP_RACK_LATENCY,
+      });
+    }
+
+    _replicateEventsToSlotB(snap) {
+      const sb = this._slotB;
+      if (!sb || sb.variant !== "unshared") return;
+      const mB = sb.manifest;
+      if (validateEventBatch(mB, snap, true) !== ADSP_OK) return;
+      const pos = sb.ex.position() >>> 0;
+      let lead = sb.lead;
+      const dv = sb.mbDv;
+      const mb = sb.mbBase;
+      const n = snap.length;
+      let i = 0;
+      while (i < n) {
+        const sz = classifyEventUnit(mB, snap, i, true);
+        if (sz <= 0) return;
+        const off = snap[i].offset | 0;
+        const eff = off < lead ? lead : off;
+        const when = (pos + eff) >>> 0;
+        for (let j = 0; j < sz; j++) {
+          const e = snap[i + j];
+          writeEventRecord(dv, mb + (i + j) * ADSP_EV_STRIDE, e.kind, e.flags, e.target, when, e.group, e.value);
+          if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
+            sb.paramVals[e.target] = e.value;
+            sb.paramHas[e.target] = 1;
+          }
+        }
+        lead = eff;
+        i += sz;
+      }
+      if ((sb.ex.ring_push_n(n) | 0) === ADSP_OK) {
+        sb.lead = lead;
       }
     }
 
@@ -617,6 +901,10 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           for (let j = 0; j < sz; j++) {
             const e = snap[i + j];
             writeEventRecord(dv, mb + (i + j) * ADSP_EV_STRIDE, e.kind, e.flags, e.target, when, e.group, e.value);
+            if (e.kind === EV_PARAM && this._paramVals && e.target >= 0 && e.target < this._paramVals.length) {
+              this._paramVals[e.target] = e.value;
+              this._paramHas[e.target] = 1;
+            }
           }
           lead = eff;
           i += sz;
@@ -625,6 +913,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         if (rc === ADSP_OK) {
           this._lead = lead;
           this.raisedStamps += raised;
+          if (this._slotB !== null) this._replicateEventsToSlotB(snap);
         } else {
           this.rejectedAnswers++;
         }
@@ -758,7 +1047,7 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         }
       }
 
-      // 3. Execute kernel.
+      // 3. Execute kernel(s) and apply rack compensation delay / dual-slot raised-cosine hot-swap.
       this.kernelCalls++;
       const rc = this._ex.process(frames) | 0;
       if (rc < 0) {
@@ -768,13 +1057,120 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         return true;
       }
 
-      // 4. Copy outputs back and advance lead / capture generation state.
       const outV = this._ioOutViews;
-      for (let b = 0; b < nOutBuses; b++) {
-        const ob = outputs[b];
-        const w = outW[b];
-        const base = outBase[b];
-        for (let c = 0; c < w; c++) ob[c].set(outV[base + c]);
+      if (!this._rackMode) {
+        // 4a. Non-rack steady-state path: zero extra delay, zero allocation.
+        for (let b = 0; b < nOutBuses; b++) {
+          const ob = outputs[b];
+          const w = outW[b];
+          const base = outBase[b];
+          for (let c = 0; c < w; c++) ob[c].set(outV[base + c]);
+        }
+      } else {
+        // 4b. Modular rack path: persistent 512-frame latency alignment + dual-slot raised-cosine crossfade.
+        const scrA = this._scratchA;
+        this._compWpA = applyCompDelay(outV, this._compA, this._compWpA, this._delayA, scrA, frames);
+
+        const sb = this._slotB;
+        if (sb === null) {
+          for (let b = 0; b < nOutBuses; b++) {
+            const ob = outputs[b];
+            const w = outW[b];
+            const base = outBase[b];
+            for (let c = 0; c < w; c++) {
+              const dst = ob[c];
+              const src = scrA[base + c];
+              for (let i = 0; i < frames; i++) dst[i] = src[i];
+            }
+          }
+        } else {
+          // Replicate exact sanitized inputs to incoming slot B.
+          const bInV = sb.ioInViews;
+          for (let i = 0; i < inV.length; i++) bInV[i].set(inV[i]);
+          const rcB = sb.ex.process(frames) | 0;
+          if (rcB < 0) {
+            this.kernelErrors++;
+            this._slotB = null;
+            this.port.postMessage({ type: "swap_aborted", swapId: this._swapId, rc: rcB });
+            for (let b = 0; b < nOutBuses; b++) {
+              const ob = outputs[b];
+              const w = outW[b];
+              const base = outBase[b];
+              for (let c = 0; c < w; c++) {
+                const dst = ob[c];
+                const src = scrA[base + c];
+                for (let i = 0; i < frames; i++) dst[i] = src[i];
+              }
+            }
+          } else {
+            const scrB = this._scratchB;
+            this._compWpB = applyCompDelay(sb.ioOutViews, this._compB, this._compWpB, this._delayB, scrB, frames);
+            const fadeTbl = this._fadeTable;
+            let preroll = this._swapPrerollLeft;
+            let fadePos = this._swapFadePos;
+            for (let i = 0; i < frames; i++) {
+              if (preroll > 0) {
+                for (let b = 0; b < nOutBuses; b++) {
+                  const ob = outputs[b];
+                  const w = outW[b];
+                  const base = outBase[b];
+                  for (let c = 0; c < w; c++) ob[c][i] = scrA[base + c][i];
+                }
+                preroll--;
+              } else if (fadePos < ADSP_SWAP_FADE_FRAMES) {
+                const wt = fadeTbl[fadePos];
+                const omw = 1.0 - wt;
+                for (let b = 0; b < nOutBuses; b++) {
+                  const ob = outputs[b];
+                  const w = outW[b];
+                  const base = outBase[b];
+                  for (let c = 0; c < w; c++) {
+                    const idx = base + c;
+                    ob[c][i] = omw * scrA[idx][i] + wt * scrB[idx][i];
+                  }
+                }
+                fadePos++;
+              } else {
+                for (let b = 0; b < nOutBuses; b++) {
+                  const ob = outputs[b];
+                  const w = outW[b];
+                  const base = outBase[b];
+                  for (let c = 0; c < w; c++) ob[c][i] = scrB[base + c][i];
+                }
+              }
+            }
+            this._swapPrerollLeft = preroll;
+            this._swapFadePos = fadePos;
+            if (sb.lead > frames) sb.lead -= frames;
+            else sb.lead = 0;
+
+            // Retire A quiescently strictly AFTER t == 63 completes (fadePos === 64).
+            if (fadePos >= ADSP_SWAP_FADE_FRAMES) {
+              const oldComp = this._compA;
+              this._compA = this._compB;
+              this._compB = oldComp;
+              this._compWpA = this._compWpB;
+              this._compWpB = 0;
+              this._delayA = this._delayB;
+              this._delayB = 0;
+              this._applyActiveSlot(sb);
+              this._slotB = null;
+              this._swapPrerollLeft = 0;
+              this._swapFadePos = 0;
+              this.swapCount++;
+              const doneId = this._swapId;
+              this._grantOut = false;
+              const doneMsg = {
+                type: "swap_complete",
+                swapId: doneId,
+                latencyFrames: this._manifest.latency_frames | 0,
+                rackLatency: ADSP_RACK_LATENCY,
+              };
+              if (this._variant === "shared") doneMsg.memoryBuffer = this._memBuf;
+              this.port.postMessage(doneMsg);
+            }
+          }
+        }
       }
 
       if (this._lead > frames) this._lead -= frames;
