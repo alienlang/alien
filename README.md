@@ -61,7 +61,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a> · <a href="docs/assets/alien-games-showcase.gif">Live GIF</a>)<br>
       • A pure, deterministic 2D &amp; 3D Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
-      • <strong>1.26x</strong> faster than JS on 6.5k-entity Wasm32, <strong>26.0x</strong> smaller Wasm than Go, <strong>1.72 ms</strong> live hot-reload, <strong>130</strong> public Lean proofs.
+      • <strong>4/4 #1</strong> vs JS &amp; Go (<strong>1.36x</strong> JS / <strong>1.65x</strong> Go on 6.5k-entity; <strong>1.09x</strong> Bun &amp; <strong>1.37x</strong> Node on 200-circle), <strong>26.6x</strong> smaller Wasm than Go, <strong>1.76 ms</strong> live hot-reload, <strong>140</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -538,21 +538,21 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames (`lib/game/`, 37 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
+**AlienGames (`lib/game/`, 39 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms reactive live coding.
 
-- **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **9.08 ms** Node V8 (`30.26 us/tick`, **1.26x** faster than JS `11.42 ms`, **1.52x** faster than Go Wasm `13.81 ms`) across 6,512 entities x 300 ticks
-  - **9.33 ms** Bun JSC (`31.11 us/tick`, **1.26x** faster than JS `11.75 ms`, **1.48x** faster than Go Wasm) on the same 6,512-entity simulation
-  - **13.14 ms** Node V8 (`43.80 us/tick`, **1.08x** faster than JS `14.14 ms`, **1.34x** faster than Go) on 200-circle pairwise collision (`380x` under 60 Hz budget)
-  - **14.00 ms** Bun JSC (`46.67 us/tick`, **1.26x** faster than Go; Bun JS leads at `11.06 ms`) on 200-circle collision
-  - **22.4 KiB** gz9 benchmark kernel (**26.02x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
-  - **40.3-52.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (starting at `40.3 KiB` for *Void Sentinel 3D* and `45.0 KiB` for *Plasma Rift*)
+- **Zero-import Wasm32 performance & footprint (4/4 = 100% #1; [benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
+  - **8.27 ms** Node V8 (`27.56 us/tick`, **1.36x** faster than JS `11.21 ms`, **1.65x** faster than Go Wasm `13.60 ms`) across 6,512 entities x 300 ticks
+  - **9.30 ms** Bun JSC (`31.00 us/tick`, **1.20x** faster than JS `11.18 ms`, **1.46x** faster than Go Wasm) on the same 6,512-entity simulation
+  - **9.85 ms** Bun JSC (`32.84 us/tick`, **1.09x** faster than JS `10.70 ms`, **1.78x** faster than Go Wasm `17.53 ms`) on 200-circle pairwise collision (`508x` under 60 Hz budget)
+  - **10.17 ms** Node V8 (`33.91 us/tick`, **1.37x** faster than JS `13.93 ms`, **1.72x** faster than Go Wasm) on the same 200-circle collision kernel
+  - **21.9 KiB** gz9 benchmark kernel (**26.59x** smaller than Go Wasm `583.2 KiB`) and **8.5 KiB** gz9 web host
+  - **35.5-43.6 KiB** gz9 across all 9 live 2D & 3D arcade titles (starting at `35.5 KiB` for *Void Sentinel 3D* and `39.0 KiB` for *Plasma Rift*)
 - **Live coding, 3D graphics, rollback netcode & verification:**
-  - **1.72 ms** p50 (`2.81 ms` max) live `.aln` mid-gameplay hot-reload via a **35.4 KiB** gz9 zero-import in-browser compiler with Live Studio auto-sliders, live `AudioWorklet` synth patching, and shareable Ghost Racing links
+  - **1.76 ms** p50 (`6.08 ms` max) live `.aln` mid-gameplay hot-reload via a **30.0 KiB** gz9 zero-import in-browser compiler with Live Studio auto-sliders, live `AudioWorklet` synth patching, and shareable Ghost Racing links
   - Unified WebGL2 16-bit Z-buffer + dynamic point-light + HDR-bloom renderer (`11.3 KiB` gz9) and off-thread 64-voice `AudioWorklet` synth (`3.7 KiB` gz9)
   - Native `arm64` Apple Metal Z32 HDR iOS `.app` and Android `GLES3`/`AudioTrack` JNI hosts, Gamepad API, offline PWA, and bit-exact cross-ISA rollback P2P netcode
-  - **130** public (**137** total) machine-checked Lean 4 proofs over 19 extracted guard kernels ([proofs](bench/verify/game/GameProofs.lean))
+  - **140** public (**148** total) machine-checked Lean 4 proofs over 21 extracted guard kernels (`G-P1..G-P20`; [proofs](bench/verify/game/GameProofs.lean))
   - **20,000-case** reactive fuzzer and **2,000-program** Wasm 1.0 differential oracle
 
 ![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](docs/assets/alien-games-showcase.gif)

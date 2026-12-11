@@ -1490,4 +1490,83 @@ def game_android_jni_guard_g18_jni_sr_clamp (__xal_var_sr : AVal) : AVal :=
 @[simp] def game_android_jni_guard_g18_jni_sr_clamp_typed (__xal_var_sr : Int) : Int :=
   (if _h : (aFxWrap __xal_var_sr) < (aFxWrap 8000) then 44100 else (if _h : (aFxWrap __xal_var_sr) > (aFxWrap 96000) then 96000 else __xal_var_sr))
 
+/-- Alien type: (iv : Int) -> (end_b : Int) -> Int -/
+def game_wasm_f64x2_guard_g19_u32_no_wrap_p (__xal_var_iv : AVal) (__xal_var_end_45_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_iv) (aGuard (aIn61 __xal_var_end_45_b) (aRet61 (if aTruth (if aTruth (aFxGe __xal_var_iv (AVal.int 0)) then (if aTruth (aFxLe __xal_var_iv (AVal.int 2147483632)) then (if aTruth (aFxGe __xal_var_end_45_b (AVal.int 0)) then (aFxLe __xal_var_end_45_b (AVal.int 2147483632)) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))
+
+@[simp] def game_wasm_f64x2_guard_g19_u32_no_wrap_p_typed (__xal_var_iv : Int) (__xal_var_end_45_b : Int) : Int :=
+  (if _h : ((((decide ((aFxWrap __xal_var_iv) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_iv) <= (aFxWrap 2147483632)))) && (decide ((aFxWrap __xal_var_end_45_b) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_end_45_b) <= (aFxWrap 2147483632)))) then 1 else 0)
+
+/-- Alien type: (tiv : Int) -> (end_b : Int) -> Int -/
+def game_wasm_f64x2_guard_g19_tlim_safe_p (__xal_var_tiv : AVal) (__xal_var_end_45_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tiv) (aGuard (aIn61 __xal_var_end_45_b) (aRet61 (if aTruth (if aTruth (aFxGe __xal_var_tiv (AVal.int 0)) then (if aTruth (aFxLe (aFxAdd __xal_var_tiv (AVal.int 16)) __xal_var_end_45_b) then (aFxLe __xal_var_end_45_b (AVal.int 2147483632)) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))
+
+@[simp] def game_wasm_f64x2_guard_g19_tlim_safe_p_typed (__xal_var_tiv : Int) (__xal_var_end_45_b : Int) : Int :=
+  (if _h : (((decide ((aFxWrap __xal_var_tiv) >= (aFxWrap 0))) && (decide ((aFxWrap (aFxAddInt __xal_var_tiv 16)) <= (aFxWrap __xal_var_end_45_b)))) && (decide ((aFxWrap __xal_var_end_45_b) <= (aFxWrap 2147483632)))) then 1 else 0)
+
+/-- Alien type: (tiv : Int) -> (m : Int) -> Int -/
+def game_wasm_f64x2_guard_g19_bitmask_hit_offset (__xal_var_tiv : AVal) (__xal_var_m : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tiv) (aGuard (aIn61 __xal_var_m) (aRet61 (if aTruth (aFxEq (aFxMod __xal_var_m (AVal.int 2)) (AVal.int 1)) then __xal_var_tiv else (aFxAdd __xal_var_tiv (AVal.int 8))))))
+
+def game_wasm_f64x2_guard_g19_bitmask_hit_offset_int (__xal_var_tiv : Int) (__xal_var_m : Int) : Int :=
+  (if (aFxWrap (aFxModInt __xal_var_m 2)) = (aFxWrap 1) then __xal_var_tiv else (aFxAddInt __xal_var_tiv 8))
+
+@[simp] def game_wasm_f64x2_guard_g19_bitmask_hit_offset_typed (__xal_var_tiv : Int) (__xal_var_m : Int) : Int :=
+  (if _h : (aFxWrap (aFxModInt __xal_var_m 2)) = (aFxWrap 1) then __xal_var_tiv else (aFxAddInt __xal_var_tiv 8))
+
+/-- Alien type: (tiv : Int) -> (end_b : Int) -> (vlen : Int) -> Int -/
+def game_wasm_f64x2_guard_g19_lane_pair_in_bounds_p (__xal_var_tiv : AVal) (__xal_var_end_45_b : AVal) (__xal_var_vlen : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tiv) (aGuard (aIn61 __xal_var_end_45_b) (aGuard (aIn61 __xal_var_vlen) (aRet61 (if aTruth (if aTruth (aFxGe __xal_var_tiv (AVal.int 0)) then (if aTruth (aFxEq (aFxMod __xal_var_tiv (AVal.int 8)) (AVal.int 0)) then (if aTruth (aFxEq (aFxMod __xal_var_end_45_b (AVal.int 8)) (AVal.int 0)) then (if aTruth (aFxLe (aFxAdd __xal_var_tiv (AVal.int 16)) __xal_var_end_45_b) then (aFxLe __xal_var_end_45_b (aFxMul __xal_var_vlen (AVal.int 8))) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0))))))
+
+@[simp] def game_wasm_f64x2_guard_g19_lane_pair_in_bounds_p_typed (__xal_var_tiv : Int) (__xal_var_end_45_b : Int) (__xal_var_vlen : Int) : Int :=
+  (if _h : (((((decide ((aFxWrap __xal_var_tiv) >= (aFxWrap 0))) && (decide ((aFxWrap (aFxModInt __xal_var_tiv 8)) = (aFxWrap 0)))) && (decide ((aFxWrap (aFxModInt __xal_var_end_45_b 8)) = (aFxWrap 0)))) && (decide ((aFxWrap (aFxAddInt __xal_var_tiv 16)) <= (aFxWrap __xal_var_end_45_b)))) && (decide ((aFxWrap __xal_var_end_45_b) <= (aFxWrap (aFxMulInt __xal_var_vlen 8))))) then 1 else 0)
+
+/-- Alien type: (tiv : Int) -> (end_b : Int) -> Int -/
+def game_wasm_f64x2_guard_g19_tail_at_most_one_p (__xal_var_tiv : AVal) (__xal_var_end_45_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tiv) (aGuard (aIn61 __xal_var_end_45_b) (aRet61 (if aTruth (if aTruth (aFxGe __xal_var_tiv (AVal.int 0)) then (if aTruth (aFxEq (aFxMod __xal_var_tiv (AVal.int 8)) (AVal.int 0)) then (if aTruth (aFxEq (aFxMod __xal_var_end_45_b (AVal.int 8)) (AVal.int 0)) then (if aTruth (aFxLe __xal_var_tiv __xal_var_end_45_b) then (aFxLt __xal_var_end_45_b (aFxAdd __xal_var_tiv (AVal.int 16))) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))
+
+@[simp] def game_wasm_f64x2_guard_g19_tail_at_most_one_p_typed (__xal_var_tiv : Int) (__xal_var_end_45_b : Int) : Int :=
+  (if _h : (((((decide ((aFxWrap __xal_var_tiv) >= (aFxWrap 0))) && (decide ((aFxWrap (aFxModInt __xal_var_tiv 8)) = (aFxWrap 0)))) && (decide ((aFxWrap (aFxModInt __xal_var_end_45_b 8)) = (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_tiv) <= (aFxWrap __xal_var_end_45_b)))) && (decide ((aFxWrap __xal_var_end_45_b) < (aFxWrap (aFxAddInt __xal_var_tiv 16))))) then 1 else 0)
+
+/-- Alien type: (writes : Int) -> (allocs : Int) -> (calls : Int) -> (handlers : Int) -> Int -/
+def game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p (__xal_var_writes : AVal) (__xal_var_allocs : AVal) (__xal_var_calls : AVal) (__xal_var_handlers : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_writes) (aGuard (aIn61 __xal_var_allocs) (aGuard (aIn61 __xal_var_calls) (aGuard (aIn61 __xal_var_handlers) (aRet61 (if aTruth (if aTruth (aFxEq __xal_var_writes (AVal.int 0)) then (if aTruth (aFxEq __xal_var_allocs (AVal.int 0)) then (if aTruth (aFxEq __xal_var_calls (AVal.int 0)) then (aFxEq __xal_var_handlers (AVal.int 0)) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))))
+
+@[simp] def game_ptw_ipa_guard_g20_ro_callee_preserves_pwf_p_typed (__xal_var_writes : Int) (__xal_var_allocs : Int) (__xal_var_calls : Int) (__xal_var_handlers : Int) : Int :=
+  (if _h : ((((decide ((aFxWrap __xal_var_writes) = (aFxWrap 0))) && (decide ((aFxWrap __xal_var_allocs) = (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_calls) = (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_handlers) = (aFxWrap 0)))) then 1 else 0)
+
+/-- Alien type: (sb : Int) -> (t0 : Int) -> (s0 : Int) -> (w0 : Int) -> (t1 : Int) -> (s1 : Int) -> (w1 : Int) -> (sub : Int) -> Int -/
+def game_ptw_ipa_guard_g20_ptw_two_param_ok_p (__xal_var_sb : AVal) (__xal_var_t0 : AVal) (__xal_var_s0 : AVal) (__xal_var_w0 : AVal) (__xal_var_t1 : AVal) (__xal_var_s1 : AVal) (__xal_var_w1 : AVal) (__xal_var_sub : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_sb) (aGuard (aIn61 __xal_var_t0) (aGuard (aIn61 __xal_var_s0) (aGuard (aIn61 __xal_var_w0) (aGuard (aIn61 __xal_var_t1) (aGuard (aIn61 __xal_var_s1) (aGuard (aIn61 __xal_var_w1) (aGuard (aIn61 __xal_var_sub) (aRet61 (if aTruth (if aTruth (aNot (aFxEq __xal_var_sb (AVal.int 2))) then (if aTruth (aFxEq __xal_var_t0 (AVal.int 5)) then (if aTruth (aFxEq __xal_var_s0 __xal_var_sub) then (if aTruth (aNot (aFxEq __xal_var_w0 (AVal.int 0))) then (if aTruth (aFxEq __xal_var_t1 (AVal.int 5)) then (if aTruth (aFxEq __xal_var_s1 __xal_var_sub) then (aNot (aFxEq __xal_var_w1 (AVal.int 0))) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0)))))))))))
+
+@[simp] def game_ptw_ipa_guard_g20_ptw_two_param_ok_p_typed (__xal_var_sb : Int) (__xal_var_t0 : Int) (__xal_var_s0 : Int) (__xal_var_w0 : Int) (__xal_var_t1 : Int) (__xal_var_s1 : Int) (__xal_var_w1 : Int) (__xal_var_sub : Int) : Int :=
+  (if _h : (((((((!(decide ((aFxWrap __xal_var_sb) = (aFxWrap 2)))) && (decide ((aFxWrap __xal_var_t0) = (aFxWrap 5)))) && (decide ((aFxWrap __xal_var_s0) = (aFxWrap __xal_var_sub)))) && (!(decide ((aFxWrap __xal_var_w0) = (aFxWrap 0))))) && (decide ((aFxWrap __xal_var_t1) = (aFxWrap 5)))) && (decide ((aFxWrap __xal_var_s1) = (aFxWrap __xal_var_sub)))) && (!(decide ((aFxWrap __xal_var_w1) = (aFxWrap 0))))) then 1 else 0)
+
+/-- Alien type: (in_cands : Int) -> (callee_rk : Int) -> Int -/
+def game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk (__xal_var_in_45_cands : AVal) (__xal_var_callee_45_rk : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_in_45_cands) (aGuard (aIn61 __xal_var_callee_45_rk) (aRet61 (if aTruth (aFxEq __xal_var_in_45_cands (AVal.int 1)) then __xal_var_callee_45_rk else (AVal.int 0)))))
+
+def game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_int (__xal_var_in_45_cands : Int) (__xal_var_callee_45_rk : Int) : Int :=
+  (if (aFxWrap __xal_var_in_45_cands) = (aFxWrap 1) then __xal_var_callee_45_rk else 0)
+
+@[simp] def game_ptw_ipa_guard_g20_ptw_ext_tailcall_retk_typed (__xal_var_in_45_cands : Int) (__xal_var_callee_45_rk : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_in_45_cands) = (aFxWrap 1) then __xal_var_callee_45_rk else 0)
+
+/-- Alien type: (lpres : Int) -> (arg_len : Int) -> (ret_len : Int) -> Int -/
+def game_ptw_ipa_guard_g20_lpres_len_ok_p (__xal_var_lpres : AVal) (__xal_var_arg_45_len : AVal) (__xal_var_ret_45_len : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_lpres) (aGuard (aIn61 __xal_var_arg_45_len) (aGuard (aIn61 __xal_var_ret_45_len) (aRet61 (if aTruth (if aTruth (aFxEq __xal_var_lpres (AVal.int 1)) then (if aTruth (aFxGe __xal_var_arg_45_len (AVal.int 0)) then (aFxEq __xal_var_ret_45_len __xal_var_arg_45_len) else AVal.nil) else AVal.nil) then (AVal.int 1) else (AVal.int 0))))))
+
+@[simp] def game_ptw_ipa_guard_g20_lpres_len_ok_p_typed (__xal_var_lpres : Int) (__xal_var_arg_45_len : Int) (__xal_var_ret_45_len : Int) : Int :=
+  (if _h : (((decide ((aFxWrap __xal_var_lpres) = (aFxWrap 1))) && (decide ((aFxWrap __xal_var_arg_45_len) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_ret_45_len) = (aFxWrap __xal_var_arg_45_len)))) then 1 else 0)
+
+/-- Alien type: (hi : Int) -> Int -/
+def game_ptw_ipa_guard_g20_widen_hi_thresh (__xal_var_hi : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_hi) (aRet61 (if aTruth (aFxLe __xal_var_hi (AVal.int 1048576)) then (AVal.int 1048576) else (AVal.int (-1)))))
+
+def game_ptw_ipa_guard_g20_widen_hi_thresh_int (__xal_var_hi : Int) : Int :=
+  (if (aFxWrap __xal_var_hi) <= (aFxWrap 1048576) then 1048576 else (-1))
+
+@[simp] def game_ptw_ipa_guard_g20_widen_hi_thresh_typed (__xal_var_hi : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_hi) <= (aFxWrap 1048576) then 1048576 else (-1))
+
 end GameExtracted

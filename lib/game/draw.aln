@@ -35,15 +35,15 @@
   (def- can-push? ((db AgDrawBuf) (rec-bytes i64)) -> bool
     (let ((m (agdrawbuf-meta db)))
       (and (not (agdrawbuf-overflow db))
-           (gagdl/agdl-can-append? (at m 7) (at m 6) rec-bytes))))
+           (gagdl/agdl-can-append? (i32-vec-ref m 7) (i32-vec-ref m 6) rec-bytes))))
 
   (def- mark-ovf ((db AgDrawBuf)) -> AgDrawBuf
     (make-agdrawbuf (agdrawbuf-meta db) t (agdrawbuf-body db)))
 
   (def- advance ((db AgDrawBuf) (rec-bytes i64) (sb strbuf)) -> AgDrawBuf
     (let* ((m (agdrawbuf-meta db))
-           (m1 (i32-vec-set m 6 (fx+ (at m 6) 1)))
-           (m2 (i32-vec-set m1 7 (fx+ (at m 7) rec-bytes))))
+           (m1 (i32-vec-set m 6 (fx+ (i32-vec-ref m 6) 1)))
+           (m2 (i32-vec-set m1 7 (fx+ (i32-vec-ref m 7) rec-bytes))))
       (make-agdrawbuf m2 nil sb)))
 
   (def- pf ((sb strbuf) (x f64)) -> strbuf
@@ -151,9 +151,9 @@
       (let* ((m (agdrawbuf-meta db))
              (body-str (strbuf-to-str (agdrawbuf-body db)))
              (total (fx+ 40 (len body-str)))
-             (cnt (at m 6)))
-        (if (or (not (fx= total (at m 7)))
-                (not (gagdl/agdl-valid-header? 1 cnt total (at m 0) (at m 1) (at m 2))))
+             (cnt (i32-vec-ref m 6)))
+        (if (or (not (fx= total (i32-vec-ref m 7)))
+                (not (gagdl/agdl-valid-header? 1 cnt total (i32-vec-ref m 0) (i32-vec-ref m 1) (i32-vec-ref m 2))))
           ""
           (let* (((sb0 !strbuf) (strbuf-new total))
                  ((sb1 !strbuf) (strbuf-push-u32! sb0 1279543105)) ;; "AGDL"
@@ -161,11 +161,11 @@
                  ((sb3 !strbuf) (strbuf-push-u16! sb2 0))
                  ((sb4 !strbuf) (strbuf-push-u32! sb3 cnt))
                  ((sb5 !strbuf) (strbuf-push-u32! sb4 total))
-                 ((sb6 !strbuf) (strbuf-push-u32! sb5 (at m 0)))
-                 ((sb7 !strbuf) (strbuf-push-u32! sb6 (at m 1)))
-                 ((sb8 !strbuf) (strbuf-push-u32! sb7 (at m 2)))
-                 ((sb9 !strbuf) (strbuf-push-u32! sb8 (at m 3)))
-                 ((sb10 !strbuf) (strbuf-push-u32! sb9 (at m 4)))
-                 ((sb11 !strbuf) (strbuf-push-u32! sb10 (at m 5)))
+                 ((sb6 !strbuf) (strbuf-push-u32! sb5 (i32-vec-ref m 0)))
+                 ((sb7 !strbuf) (strbuf-push-u32! sb6 (i32-vec-ref m 1)))
+                 ((sb8 !strbuf) (strbuf-push-u32! sb7 (i32-vec-ref m 2)))
+                 ((sb9 !strbuf) (strbuf-push-u32! sb8 (i32-vec-ref m 3)))
+                 ((sb10 !strbuf) (strbuf-push-u32! sb9 (i32-vec-ref m 4)))
+                 ((sb11 !strbuf) (strbuf-push-u32! sb10 (i32-vec-ref m 5)))
                  ((sb12 !strbuf) (strbuf-push-str! sb11 body-str)))
             (strbuf-to-str sb12)))))))
