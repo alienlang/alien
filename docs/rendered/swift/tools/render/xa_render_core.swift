@@ -875,12 +875,18 @@ func xarCompactStrLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ acc: Any?
             let acc2 = xarCoreMFlush(s, seg, i, acc)
             return xarCompactStrLoop(s, i + 1, n, i + 1, (lastWs != nil ? acc2 : (" ", acc2)), true)
         } else if cc >= 128 {
-            let k = xarUtf8SeqLen(s, i, n)
-            if k > 0 {
-                return xarCompactStrLoop(s, i + k, n, seg, acc, nil)
-            } else {
+            let bk = xarCppBidiLen(s, i, n)
+            if bk > 0 {
                 let acc2 = xarCoreMFlush(s, seg, i, acc)
-                return xarCompactStrLoop(s, i + 1, n, i + 1, ("?", acc2), nil)
+                return xarCompactStrLoop(s, i + bk, n, i + bk, ("?", acc2), nil)
+            } else {
+                let k = xarUtf8SeqLen(s, i, n)
+                if k > 0 {
+                    return xarCompactStrLoop(s, i + k, n, seg, acc, nil)
+                } else {
+                    let acc2 = xarCoreMFlush(s, seg, i, acc)
+                    return xarCompactStrLoop(s, i + 1, n, i + 1, ("?", acc2), nil)
+                }
             }
         } else {
             return xarCompactStrLoop(s, i + 1, n, seg, acc, nil)
@@ -888,7 +894,7 @@ func xarCompactStrLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ acc: Any?
     }
 }
 
-/// Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+/// Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 /// and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 func xarSanitizeCommentLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ isBlock: Any?, _ acc: Any?) -> Any? {
     if i >= n {
@@ -917,12 +923,18 @@ func xarSanitizeCommentLoop(_ s: Any?, _ i: Any?, _ n: Any?, _ seg: Any?, _ isBl
             let acc2 = xarCoreMFlush(s, seg, i + 1, acc)
             return xarSanitizeCommentLoop(s, i + 1, n, i + 1, isBlock, (" ", acc2))
         } else if cc >= 128 {
-            let k = xarUtf8SeqLen(s, i, n)
-            if k > 0 {
-                return xarSanitizeCommentLoop(s, i + k, n, seg, isBlock, acc)
-            } else {
+            let bk = xarCppBidiLen(s, i, n)
+            if bk > 0 {
                 let acc2 = xarCoreMFlush(s, seg, i, acc)
-                return xarSanitizeCommentLoop(s, i + 1, n, i + 1, isBlock, ("?", acc2))
+                return xarSanitizeCommentLoop(s, i + bk, n, i + bk, isBlock, ("?", acc2))
+            } else {
+                let k = xarUtf8SeqLen(s, i, n)
+                if k > 0 {
+                    return xarSanitizeCommentLoop(s, i + k, n, seg, isBlock, acc)
+                } else {
+                    let acc2 = xarCoreMFlush(s, seg, i, acc)
+                    return xarSanitizeCommentLoop(s, i + 1, n, i + 1, isBlock, ("?", acc2))
+                }
             }
         } else {
             return xarSanitizeCommentLoop(s, i + 1, n, seg, isBlock, acc)

@@ -61,7 +61,7 @@ xar_t12_sym_tick_join(Names, Acc) ->
 %% `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 % -spec xar_t12_sym_cmt(any()) -> string().
 xar_t12_sym_cmt(Names) ->
-    (" /* " ++ xar_sanitize_comment(xar_t12_sym_tick_join(Names, nil), true) ++ " */").
+    (" /* " ++ xar_cpp_sanitize_comment(xar_t12_sym_tick_join(Names, nil), true) ++ " */").
 
 %% Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
 %% TypeScript/JavaScript literal unions both need.
@@ -168,7 +168,7 @@ xar_t12_prim_vec_len_sym(Args, Stbl, Tpset) ->
 %% `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 % -spec xar_t12_len_cmt_s(string()) -> string().
 xar_t12_len_cmt_s(S) ->
-    (" /* len=" ++ xar_sanitize_comment(S, true) ++ " */").
+    (" /* len=" ++ xar_cpp_sanitize_comment(S, true) ++ " */").
 
 %% Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
 % -spec xar_t12_len_ident(string(), any()) -> string().
@@ -491,7 +491,7 @@ xar_t12_refine_decorate(Base, Note, Lang) ->
         true -> ("Annotated[" ++ Base ++ ", " ++ xar_escape_str(Note) ++ "]");
         false -> case ((Lang =:= "js") orelse (Lang =:= "erl")) of
             true -> Base;
-            false -> (Base ++ " /* " ++ xar_sanitize_comment(Note, true) ++ " */")
+            false -> (Base ++ " /* " ++ xar_cpp_sanitize_comment(Note, true) ++ " */")
         end
     end.
 

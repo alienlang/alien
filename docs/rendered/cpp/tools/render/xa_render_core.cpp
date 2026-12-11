@@ -1705,19 +1705,32 @@ template <typename A = AlVal>
         true
       );
     } else if (cc >= int64_t{128}) {
-      const auto k = xar_utf8_seq_len(s, i, n);
-      if (k > int64_t{0}) {
-        return xar_compact_str_loop(s, al_fx_add(i, k), n, seg, acc, nullptr);
-      } else {
+      const auto bk = xar_cpp_bidi_len(s, i, n);
+      if (bk > int64_t{0}) {
         const auto acc2 = xar_core_m_flush(s, seg, i, acc);
         return xar_compact_str_loop(
           s,
-          al_fx_add(i, int64_t{1}),
+          al_fx_add(i, bk),
           n,
-          al_fx_add(i, int64_t{1}),
+          al_fx_add(i, bk),
           al_cons("?", acc2),
           nullptr
         );
+      } else {
+        const auto k = xar_utf8_seq_len(s, i, n);
+        if (k > int64_t{0}) {
+          return xar_compact_str_loop(s, al_fx_add(i, k), n, seg, acc, nullptr);
+        } else {
+          const auto acc2 = xar_core_m_flush(s, seg, i, acc);
+          return xar_compact_str_loop(
+            s,
+            al_fx_add(i, int64_t{1}),
+            n,
+            al_fx_add(i, int64_t{1}),
+            al_cons("?", acc2),
+            nullptr
+          );
+        }
       }
     } else {
       return xar_compact_str_loop(s, al_fx_add(i, int64_t{1}), n, seg, acc, nullptr);
@@ -1725,7 +1738,7 @@ template <typename A = AlVal>
   }
 }
 
-/// Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+/// Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 /// and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 [[nodiscard]] AlVal xar_sanitize_comment_loop(auto s, auto i, auto n, auto seg, auto is_block, auto acc) {
   if (i >= n) {
@@ -1782,19 +1795,32 @@ template <typename A = AlVal>
         al_cons(" ", acc2)
       );
     } else if (cc >= int64_t{128}) {
-      const auto k = xar_utf8_seq_len(s, i, n);
-      if (k > int64_t{0}) {
-        return xar_sanitize_comment_loop(s, al_fx_add(i, k), n, seg, is_block, acc);
-      } else {
+      const auto bk = xar_cpp_bidi_len(s, i, n);
+      if (bk > int64_t{0}) {
         const auto acc2 = xar_core_m_flush(s, seg, i, acc);
         return xar_sanitize_comment_loop(
           s,
-          al_fx_add(i, int64_t{1}),
+          al_fx_add(i, bk),
           n,
-          al_fx_add(i, int64_t{1}),
+          al_fx_add(i, bk),
           is_block,
           al_cons("?", acc2)
         );
+      } else {
+        const auto k = xar_utf8_seq_len(s, i, n);
+        if (k > int64_t{0}) {
+          return xar_sanitize_comment_loop(s, al_fx_add(i, k), n, seg, is_block, acc);
+        } else {
+          const auto acc2 = xar_core_m_flush(s, seg, i, acc);
+          return xar_sanitize_comment_loop(
+            s,
+            al_fx_add(i, int64_t{1}),
+            n,
+            al_fx_add(i, int64_t{1}),
+            is_block,
+            al_cons("?", acc2)
+          );
+        }
       }
     } else {
       return xar_sanitize_comment_loop(s, al_fx_add(i, int64_t{1}), n, seg, is_block, acc);

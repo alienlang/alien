@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 63 fns, 0 structs | 25 effectful]
-// effects: sys-exec=8
+// [Alien pure view (go) | 64 fns, 0 structs | 26 effectful]
+// effects: sys-exec=10
 package alien
 
 // Alien semantics helpers used below
@@ -3713,6 +3713,99 @@ func xarStAuditLenNan(td any) any {
 					func() any { if alTruthy(ok) { return alCat("py/js al_len(nil) + NaN al_equal + go AlPair len/equal ok", xarLiveSkipNote(pyDet, jsDet)) }; return alCat("py=", pyDet, " js=", jsDet, " go_txt=", xarStMTf(goTxt), " go=", goDet) }(),
 				)
 			}(),
+		)
+	}
+}
+
+// Verify FFI code-injection guards (Rust export-c/extern-c), cross-language comment/JSDoc breakout
+// neutralization (extern-c/export-c, T18B effects, T12/T15 JSDoc), C++20 trigraph/line-splice/bidi safety.
+// !caps: (!io !fs !exec !try)
+func xarStRenderEscInject(td any) any {
+	rlo := alCat(bytesByte(226), bytesByte(128), bytesByte(174))
+	src := alCat(";; doc ", rlo, " */\n", "(def my-fn () -> i64 42)\n", "(export-c \"foo() { evil(); } fn bar\" my-fn () -> i64)\n", "(extern-c ext-fn \"ext\\\"fn\" ((x |i64\nEVIL_PARAM|)) -> |void\nEVIL_RET\\\\|)\n", "(def bidi-fn ((x '|a*/b??=c", rlo, "d|)) -> '|ok??=1| '|ok??=1|)\n", "(trait (Store s |!*/ EVIL_EFF /*\nEVIL_EFF2|)\n", "  (def get-v ((x s) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| |!*/ EVIL_EFF /*\nEVIL_EFF2|))\n", "(impl (Store '|*/ EVIL_IMPL /*|)\n", "  (def get-v ((x '|*/ EVIL_IMPL /*|) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| '|*/ EVIL_RET2 /*|))\n", "(trait (Conv a b) (:type Elem) (def cvt ((x a)) -> b))\n", "(impl (Conv '|*/ EVIL_T15 /*| i64) (:type Elem '|*/ EVIL_ASSOC /*|)\n", "  (def cvt ((x '|*/ EVIL_T15 /*|)) -> i64 1))\n")
+	pres := xarParseLisp(src)
+	if (alHead(pres) == nil) {
+		return xarStReport("render-esc-inject", nil, alCat("parse error: ", alTail(pres)))
+	} else {
+		fs := alTail(pres)
+		rs := xarStMRs(src, fs, "rust", nil)
+		py := xarStMRs(src, fs, "py", nil)
+		js := xarStMRs(src, fs, "js", nil)
+		cpp := xarStMRs(src, fs, "cpp", nil)
+		go_ := xarStMRgo(src, fs, nil)
+		erl := xarStMRs(src, fs, "erl", nil)
+		sw := xarStMRs(src, fs, "swift", nil)
+		kt := xarStMRs(src, fs, "kotlin", nil)
+		rsOk := xarStMChk(
+			rs,
+			_has("#[export_name = \"foo() { evil(); } fn bar\"]"),
+			_no("fn foo() {", "\nevil_param", "\nevil_eff2", rlo),
+		)
+		pyOk := xarStMChk(py, _no("\nevil_param", "\nevil_ret", "\nevil_eff2", alCat("# doc ", rlo)))
+		jsOk := xarStMChk(
+			js,
+			_no(
+				"\nevil_param",
+				"\nevil_eff2",
+				"*/ evil_eff",
+				"*/ evil_sym",
+				"*/ evil_impl",
+				"*/ evil_t15",
+				rlo,
+			),
+		)
+		cppOk := xarStMChk(cpp, _has("\\ //"), _no("\nevil_param", "\nevil_eff2", "??=", rlo))
+		otherOk := alAnd(
+			xarStMChk(go_, _no("\nevil_param", "\nevil_eff2", rlo)),
+			func() any {
+				return alAnd(
+					xarStMChk(erl, _no("\nevil_param", "\nevil_eff2", rlo)),
+					func() any {
+						return alAnd(
+							xarStMChk(sw, _no("\nevil_param", "\nevil_eff2", rlo)),
+							func() any {
+								return xarStMChk(kt, _no("\nevil_param", "\nevil_eff2", rlo))
+							},
+						)
+					},
+				)
+			},
+		)
+		pyb := xarWhichCached("python3", td)
+		nodeb := xarWhichCached("node", td)
+		pyf := xarPathJoin(td, "esc_inj.py")
+		jsf := xarPathJoin(td, "esc_inj.js")
+		_wp := writeFile(pyf, py)
+		_wj := writeFile(jsf, js)
+		pySyn := func() any { if ((pyb == nil) || (alLen(pyb) == 0)) { return true }; return (alHead(sysExec([]any{pyb, "-m", "py_compile", pyf}, "")) == 0) }()
+		jsSyn := func() any { if ((nodeb == nil) || (alLen(nodeb) == 0)) { return true }; return (alHead(sysExec([]any{nodeb, "--check", jsf}, "")) == 0) }()
+		ok := alAnd(
+			rsOk,
+			func() any {
+				return alAnd(
+					pyOk,
+					func() any {
+						return alAnd(
+							jsOk,
+							func() any {
+								return alAnd(
+									cppOk,
+									func() any {
+										return alAnd(otherOk, func() any { return alAnd(pySyn, func() any { return jsSyn }) })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		xarSafeUnlink(pyf)
+		xarSafeUnlink(jsf)
+		return xarStReport(
+			"render-esc-inject",
+			ok,
+			func() any { if alTruthy(ok) { return "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok" }; return alCat("rs=", xarStMTf(rsOk), " py=", xarStMTf(pyOk), " js=", xarStMTf(jsOk), " cpp=", xarStMTf(cppOk), " other=", xarStMTf(otherOk), " pysyn=", xarStMTf(pySyn), " jssyn=", xarStMTf(jsSyn)) }(),
 		)
 	}
 }

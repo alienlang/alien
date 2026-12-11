@@ -87,12 +87,20 @@ private fun xarSkSanitizeBlkLoop(s: String, i: Long, n: Long, seg: Long, acc: An
                 }) -> {
                 return xarSkSanitizeBlkLoop(s, i + 1L, n, i + 1L, Pair(" ", xarCgeFlush(s, seg, i + 1L, acc)))
             }
+            xarCoreMLsPsP(s, i, n, cc) != null -> {
+                return xarSkSanitizeBlkLoop(s, i + 3L, n, i + 3L, Pair(" ", xarCgeFlush(s, seg, i, acc)))
+            }
             cc >= 128L -> {
-                val k = xarUtf8SeqLen(s, i, n)
-                if (k > 0L) {
-                    return xarSkSanitizeBlkLoop(s, i + k, n, seg, acc)
+                val bk = xarCppBidiLen(s, i, n)
+                if (bk > 0L) {
+                    return xarSkSanitizeBlkLoop(s, i + bk, n, i + bk, Pair("?", xarCgeFlush(s, seg, i, acc)))
                 } else {
-                    return xarSkSanitizeBlkLoop(s, i + 1L, n, i + 1L, Pair("?", xarCgeFlush(s, seg, i, acc)))
+                    val k = xarUtf8SeqLen(s, i, n)
+                    if (k > 0L) {
+                        return xarSkSanitizeBlkLoop(s, i + k, n, seg, acc)
+                    } else {
+                        return xarSkSanitizeBlkLoop(s, i + 1L, n, i + 1L, Pair("?", xarCgeFlush(s, seg, i, acc)))
+                    }
                 }
             }
             else -> {

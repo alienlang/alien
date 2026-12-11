@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 145 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -508,7 +508,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 [[nodiscard]] XarStrlist xar_export_names(auto args, XarStrlist acc);
 [[nodiscard]] AlVal xar_indent_block(auto s, auto pad);
 [[nodiscard]] bool xar_ffi_cfn_ty_p(auto ty);
-[[nodiscard]] std::string xar_ffi_cfn_text(auto ty, std::string lang);
+[[nodiscard]] std::string xar_ffi_cfn_text(auto ty, std::string lang, auto kw);
 [[nodiscard]] AlVal xar_ffi_cb_norm_qq(auto e, int64_t depth);
 [[nodiscard]] AlVal xar_ffi_cb_norm_items(auto xs, auto acc);
 [[nodiscard]] AlVal xar_ffi_cb_norm_clauses(auto xs, auto acc);
@@ -2305,7 +2305,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
       return al_cat(bodies, "# ", note, cnote, "\nclass ", label, xar_py_tgen(tvars, bounds, env, stbl, kw, nullptr), ":\n", al_if(al_is_null(tbl), [&]() { return "    pass\n"; }, [&]() { return xar_impl_py_binds(tbl, nullptr); }), "\n", fwd);
     } else if (al_equal(lang, "js")) {
       const auto bodies = xar_render_impl_bodies(renamed, env, stbl, lang, nullptr);
-      return al_cat(bodies, "/** ", note, cnote, al_if(al_is_null(tvars), [&]() { return ""; }, [&]() { return al_cat(" @template ", al_string_join(tvars, ", ")); }), " @type {", tname, "<", tystr, ">} */\n", "const ", label, " = Object.freeze({", al_if(al_is_null(tbl), [&]() { return ""; }, [&]() { return al_cat(" ", xar_impl_obj_entries(tbl, nullptr), " "); }), "});\n\n", fwd);
+      return al_cat(bodies, "/** ", note, xar_sanitize_comment(cnote, true), al_if(al_is_null(tvars), [&]() { return ""; }, [&]() { return al_cat(" @template ", al_string_join(tvars, ", ")); }), " @type {", tname, "<", xar_sanitize_comment(tystr, true), ">} */\n", "const ", label, " = Object.freeze({", al_if(al_is_null(tbl), [&]() { return ""; }, [&]() { return al_cat(" ", xar_impl_obj_entries(tbl, nullptr), " "); }), "});\n\n", fwd);
     } else if (al_equal(lang, "ts") && (!al_is_null(tvars))) {
       const auto bodies = xar_render_impl_bodies(renamed, env, stbl, lang, nullptr);
       const auto ents = xar_ts_impl_entries(f, ty, tbl, xar_impl_tpset_of(tvars, f), env, stbl, kw);
@@ -3405,8 +3405,8 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   }
 }
 
-/// Map an Alien FFI boundary type name to its Rust C-ABI type string.
-[[nodiscard]] std::string xar_ffi_rust_ty(std::string tname) {
+/// Map an Alien FFI boundary type name to its sanitized Rust C-ABI type string.
+[[nodiscard]] std::string xar_ffi_rust_ty(std::string tname, auto kw) {
   if (al_equal(tname, "i64") || al_equal(tname, "int")) {
     return "i64";
   } else if (al_equal(tname, "u64")) {
@@ -3415,6 +3415,18 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return "i32";
   } else if (al_equal(tname, "u32")) {
     return "u32";
+  } else if (al_equal(tname, "i16")) {
+    return "i16";
+  } else if (al_equal(tname, "u16")) {
+    return "u16";
+  } else if (al_equal(tname, "i8")) {
+    return "i8";
+  } else if (al_equal(tname, "u8")) {
+    return "u8";
+  } else if (al_equal(tname, "isize")) {
+    return "isize";
+  } else if (al_equal(tname, "usize")) {
+    return "usize";
   } else if (al_equal(tname, "f64")) {
     return "f64";
   } else if (al_equal(tname, "f32")) {
@@ -3428,7 +3440,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   } else if (al_equal(tname, "void")) {
     return "()";
   } else {
-    return tname;
+    return xar_pascal_ident(tname, kw);
   }
 }
 
@@ -3442,11 +3454,11 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     const auto pty = al_if((al_is_pair(p) && al_is_pair(al_tail(p))), [&]() { return al_head(al_tail(p)); }, [&]() { return nullptr; });
     const auto ts = [&]() -> AlVal {
       if (xar_ffi_cfn_ty_p(pty)) {
-        return xar_ffi_cfn_text(pty, al_narrow<std::string>(lang));
+        return xar_ffi_cfn_text(pty, al_narrow<std::string>(lang), kw);
       } else if (al_is_null(pty)) {
         return "i64";
       } else if (al_equal(lang, "rust")) {
-        return xar_ffi_rust_ty(al_string_downcase(al_str(pty)));
+        return xar_ffi_rust_ty(al_string_downcase(al_str(pty)), kw);
       } else {
         return al_string_downcase(al_str(pty));
       }
@@ -3466,7 +3478,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 }
 
 /// Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
-[[nodiscard]] AlVal xar_ffi_cfn_member_tys(auto ps, auto lang, auto acc) {
+[[nodiscard]] AlVal xar_ffi_cfn_member_tys(auto ps, auto lang, auto kw, auto acc) {
   if (!al_is_pair(ps)) {
     return al_reverse(acc);
   } else {
@@ -3475,18 +3487,19 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
     return xar_ffi_cfn_member_tys(
       al_tail(ps),
       lang,
-      al_cons(al_if(al_equal(lang, "rust"), [&]() { return xar_ffi_rust_ty(t0); }, [&]() { return t0; }), acc)
+      kw,
+      al_cons(al_if(al_equal(lang, "rust"), [&]() { return xar_ffi_rust_ty(t0, kw); }, [&]() { return t0; }), acc)
     );
   }
 }
 
 /// Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
-[[nodiscard]] std::string xar_ffi_cfn_text(auto ty, std::string lang) {
+[[nodiscard]] std::string xar_ffi_cfn_text(auto ty, std::string lang, auto kw) {
   const auto ps = al_head(al_tail(ty));
   const auto rty = al_string_downcase(al_str(al_nth(int64_t{3}, ty)));
-  const auto mts = al_string_join(xar_ffi_cfn_member_tys(ps, lang, nullptr), ", ");
+  const auto mts = al_string_join(xar_ffi_cfn_member_tys(ps, lang, kw, nullptr), ", ");
   if (al_equal(lang, "rust")) {
-    return al_cat("extern \"C\" fn(", mts, ")", al_if(al_equal(rty, "void"), [&]() { return ""; }, [&]() { return al_cat(" -> ", xar_ffi_rust_ty(rty)); }));
+    return al_cat("extern \"C\" fn(", mts, ")", al_if(al_equal(rty, "void"), [&]() { return ""; }, [&]() { return al_cat(" -> ", xar_ffi_rust_ty(rty, kw)); }));
   } else {
     return al_cat("c-fn(", mts, ") -> ", rty);
   }
@@ -3494,7 +3507,7 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
 
 /// Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
 [[nodiscard]] std::string xar_ffi_cb_sig_text(auto ps, auto rty) {
-  return al_cat(al_string_join(xar_ffi_cfn_member_tys(ps, "alien", nullptr), ","), "->", al_string_downcase(al_str(rty)));
+  return al_cat(al_string_join(xar_ffi_cfn_member_tys(ps, "alien", AlMap{}, nullptr), ","), "->", al_string_downcase(al_str(rty)));
 }
 
 /// Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
@@ -3665,7 +3678,17 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   }
 }
 
-/// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+/// Sanitize one single-line FFI comment payload using C++20 rules (trailing `\` splice + trigraphs + bidi) when `lang` is `"cpp"`.
+// local
+[[nodiscard]] std::string xar_ffi_san_line(std::string s, std::string lang) {
+  if (al_equal(lang, "cpp")) {
+    return xar_cpp_sanitize_comment(s, nullptr);
+  } else {
+    return xar_sanitize_comment(s, nullptr);
+  }
+}
+
+/// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 [[nodiscard]] std::string xar_render_extern_c(auto f, auto env, auto lang) {
   const auto kw = xar_env_kw(env);
   const auto aname = al_if(al_is_pair(al_tail(f)), [&]() { return al_str(al_head(al_tail(f))); }, [&]() { return "extern_fn"; });
@@ -3675,21 +3698,26 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   const auto rname = xar_ffi_ret_name(rtail);
   const auto san = xar_sanitize_ident(aname, lang, kw);
   const auto pstr = xar_ffi_fmt_params_loop(ps, lang, kw, nullptr);
-  const auto csan = xar_sanitize_comment(csym, nullptr);
   if (al_equal(lang, "rust")) {
-    const auto ret_s = al_if(al_equal(rname, "void"), [&]() { return ""; }, [&]() { return al_cat(" -> ", xar_ffi_rust_ty(rname)); });
+    const auto ret_s = al_if(al_equal(rname, "void"), [&]() { return ""; }, [&]() { return al_cat(" -> ", xar_ffi_rust_ty(rname, kw)); });
     const auto lnk = al_if(al_equal(san, csym), [&]() { return ""; }, [&]() { return al_cat("    #[link_name = ", xar_escape_str(csym), "]\n"); });
     return al_cat("// !caps: !ffi\nextern \"C\" {\n", lnk, "    pub fn ", san, "(", pstr, ")", ret_s, ";\n}\n\n");
-  } else if (al_equal(lang, "py")) {
-    return al_cat("# !caps: !ffi\n# extern-c: ", xar_sanitize_comment(aname, nullptr), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n");
-  } else if (al_equal(lang, "erl")) {
-    return al_cat("% !caps: !ffi\n% extern-c: ", xar_sanitize_comment(aname, nullptr), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n");
   } else {
-    return al_cat("// !caps: !ffi\n// extern-c: ", xar_sanitize_comment(aname, nullptr), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n");
+    const auto body = xar_ffi_san_line(
+      al_cat(aname, " -> \"", csym, "\"(", pstr, ") -> ", rname),
+      al_narrow<std::string>(lang)
+    );
+    if (al_equal(lang, "py")) {
+      return al_cat("# !caps: !ffi\n# extern-c: ", body, "\n\n");
+    } else if (al_equal(lang, "erl")) {
+      return al_cat("% !caps: !ffi\n% extern-c: ", body, "\n\n");
+    } else {
+      return al_cat("// !caps: !ffi\n// extern-c: ", body, "\n\n");
+    }
   }
 }
 
-/// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+/// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 [[nodiscard]] std::string xar_render_export_c(auto f, auto env, auto lang) {
   const auto kw = xar_env_kw(env);
   const auto csym = al_if(al_is_pair(al_tail(f)), [&]() { return al_str(al_head(al_tail(f))); }, [&]() { return "export_fn"; });
@@ -3698,21 +3726,27 @@ template <typename C> inline std::string al_bytes_concat(const C& xs) {
   const auto rtail = al_if((xar_proper_list_len(f) >= int64_t{5}), [&]() { return al_tail(al_tail(al_tail(al_tail(f)))); }, [&]() { return nullptr; });
   const auto rname = xar_ffi_ret_name(rtail);
   const auto pstr = xar_ffi_fmt_params_loop(ps, lang, kw, nullptr);
-  const auto csan = xar_sanitize_comment(csym, nullptr);
-  const auto asan = xar_sanitize_comment(afn, nullptr);
   if (al_equal(lang, "rust")) {
+    const auto c_san = xar_sanitize_ident(csym, "rust", kw);
+    const auto attr = al_if(al_equal(c_san, csym), [&]() { return "#[no_mangle]\n"; }, [&]() { return al_cat("#[export_name = ", xar_escape_str(csym), "]\n"); });
     const auto fn_san = xar_sanitize_ident(afn, "rust", kw);
     const auto args_s = xar_ffi_arg_names_loop(ps, "rust", kw, nullptr);
     const auto is_void = al_equal(rname, "void");
-    const auto ret_s = al_if(al_truthy(is_void), [&]() { return ""; }, [&]() { return al_cat(" -> ", xar_ffi_rust_ty(rname)); });
+    const auto ret_s = al_if(al_truthy(is_void), [&]() { return ""; }, [&]() { return al_cat(" -> ", xar_ffi_rust_ty(rname, kw)); });
     const auto call_s = al_cat(fn_san, "(", args_s, ")", (al_truthy(is_void) ? ";" : ""));
-    return al_cat("#[no_mangle]\npub extern \"C\" fn ", csym, "(", pstr, ")", ret_s, " {\n    ", call_s, "\n}\n\n");
-  } else if (al_equal(lang, "py")) {
-    return al_cat("# export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n");
-  } else if (al_equal(lang, "erl")) {
-    return al_cat("% export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n");
+    return al_cat(attr, "pub extern \"C\" fn ", c_san, "(", pstr, ")", ret_s, " {\n    ", call_s, "\n}\n\n");
   } else {
-    return al_cat("// export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n");
+    const auto body = xar_ffi_san_line(
+      al_cat("\"", csym, "\" -> ", afn, "(", pstr, ") -> ", rname),
+      al_narrow<std::string>(lang)
+    );
+    if (al_equal(lang, "py")) {
+      return al_cat("# export-c: ", body, "\n\n");
+    } else if (al_equal(lang, "erl")) {
+      return al_cat("% export-c: ", body, "\n\n");
+    } else {
+      return al_cat("// export-c: ", body, "\n\n");
+    }
   }
 }
 

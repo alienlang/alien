@@ -3937,7 +3937,8 @@ inline AlVal al_monitor(const AlVal&) { return nullptr; }
       {
         const auto a = xar_st_rev_parity(td);
         const auto b = xar_st_audit_len_nan(td);
-        return al_and(a, [&]() -> AlVal { return b; });
+        const auto c = xar_st_render_esc_inject(td);
+        return al_and(a, [&]() -> AlVal { return al_and(b, [&]() -> AlVal { return c; }); });
       }
       case int64_t{27}:
       {

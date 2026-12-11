@@ -311,13 +311,13 @@ pub fn xar_t18b_trait_effs(f: Val) -> Val {
     }
 }
 
-/// Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+/// Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 pub fn xar_t18b_trait_eff_comment(f: Val, pfx: String) -> String {
     let es = xar_t18b_trait_effs(f);
     if es.is_none() {
         ""
     } else {
-        concat(pfx, "Effects: ", string_join(
+        let raw = string_join(
             xar_map_list(
                 es,
                 (|e| {
@@ -325,7 +325,9 @@ pub fn xar_t18b_trait_eff_comment(f: Val, pfx: String) -> String {
                 })
             ),
             " "
-        ), "\n")
+        );
+        let is_blk = (pfx == " * ");
+        concat(pfx, "Effects: ", xar_cpp_sanitize_comment(raw, is_blk), "\n")
     }
 }
 

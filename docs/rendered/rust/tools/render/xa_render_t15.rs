@@ -3138,14 +3138,17 @@ pub fn xar_t15_erl_where_comment(hdr: Val, env: Val, stbl: Val) -> String {
     if cs.is_none() {
         ""
     } else {
-        concat("% where ", string_join(
-            xar_map_list(
-                cs,
-                (|c| {
-                    xar_t15_erl_fmt_constraint(c, env, stbl, None)
-                })
+        concat("% where ", xar_sanitize_comment(
+            string_join(
+                xar_map_list(
+                    cs,
+                    (|c| {
+                        xar_t15_erl_fmt_constraint(c, env, stbl, None)
+                    })
+                ),
+                ", "
             ),
-            ", "
+            None
         ), "\n")
     }
 }
@@ -3288,21 +3291,24 @@ pub fn xar_t15_erl_render_impl(f: Val, env: Val, stbl: Val, doc: Val, annotate: 
     let req_cmt = if icons.is_none() {
         ""
     } else {
-        concat("% requires: ", string_join(
-            xar_map_list(
-                icons,
-                (|c| {
-                    xar_t15_erl_fmt_constraint(c, env, stbl, tpset)
-                })
+        concat("% requires: ", xar_sanitize_comment(
+            string_join(
+                xar_map_list(
+                    icons,
+                    (|c| {
+                        xar_t15_erl_fmt_constraint(c, env, stbl, tpset)
+                    })
+                ),
+                ", "
             ),
-            ", "
+            None
         ), "\n")
     };
     let acmt = bytes_concat(
         xar_map_list(
             xar_t15_assocs(f),
             (|a| {
-                concat("% type ", xar_erl_tvar_name(string_downcase(head(tail(a)).to_string())), " = ", xar_erl_render_type(nth(2, a), env, stbl, tpset), "\n")
+                concat("% type ", xar_erl_tvar_name(string_downcase(head(tail(a)).to_string())), " = ", xar_sanitize_comment(xar_erl_render_type(nth(2, a), env, stbl, tpset), None), "\n")
             })
         )
     );
@@ -5292,7 +5298,7 @@ pub fn xar_t15_pjtr_trait(f: Val, env: Val, stbl: Val, lang: String) -> String {
                 (|s| {
                     let sn = xar_trait_pascal_in(head(s).to_string(), env, stbl_tp, kw, "js");
                     let sa = xar_t15_pjtr_render_super_app(s, env, stbl_tp, kw, "js");
-                    concat(" * @see ", sn, " supertrait: every ", tname, " impl also implements ", sa, "\n")
+                    concat(" * @see ", sn, " supertrait: every ", tname, " impl also implements ", xar_sanitize_comment(sa, true), "\n")
                 })
             )
         );
@@ -5434,9 +5440,9 @@ pub fn xar_t15_pjtr_impl(f: Val, env: Val, stbl: Val, lang: String) -> String {
         let bodies = xar_render_impl_bodies(renamed, env, stbl, "js", None);
         let obj = concat("Object.freeze({", (if tbl.is_none() { "" } else { concat(" ", xar_impl_obj_entries(tbl, None), " ") }), "})");
         if tvars.is_none() {
-            concat(bodies, "/** ", note, " @type {", tname, "<", targs_s, ">} */\n", "const ", label, " = ", obj, ";\n\n")
+            concat(bodies, "/** ", note, " @type {", tname, "<", xar_sanitize_comment(targs_s, true), ">} */\n", "const ", label, " = ", obj, ";\n\n")
         } else {
-            concat(bodies, "/** ", note, cnote, " @template ", string_join(tvars, ", "), " @returns {", tname, "<", targs_s, ">} */\n", "const ", label, " = () => ", obj, ";\n\n")
+            concat(bodies, "/** ", note, xar_sanitize_comment(cnote, true), " @template ", string_join(tvars, ", "), " @returns {", tname, "<", xar_sanitize_comment(targs_s, true), ">} */\n", "const ", label, " = () => ", obj, ";\n\n")
         }
     } else if (lang == "ts") {
         let bodies = xar_render_impl_bodies(renamed, env, stbl, "ts", None);
@@ -5445,7 +5451,7 @@ pub fn xar_t15_pjtr_impl(f: Val, env: Val, stbl: Val, lang: String) -> String {
         if tvars.is_none() {
             concat(bodies, "/** ", note, " */\nexport const ", label, tann, " = {", ents, "};\n\n")
         } else {
-            concat(bodies, "/** ", note, cnote, " */\nexport const ", label, " = <", string_join(tvars, ", "), ">()", tann, " => ({", ents, "});\n\n")
+            concat(bodies, "/** ", note, xar_sanitize_comment(cnote, true), " */\nexport const ", label, " = <", string_join(tvars, ", "), ">()", tann, " => ({", ents, "});\n\n")
         }
     } else if al_truthy(&(has_trait)) {
         let st_d = xar_stbl_rust_dyn(stbl_ip, "rust");

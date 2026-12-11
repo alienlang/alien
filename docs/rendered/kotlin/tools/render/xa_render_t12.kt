@@ -60,7 +60,7 @@ private fun xarT12SymTickJoin(names: Any?, acc: Any?): Any? {
 
 // `/* 'get | 'post */` provenance comment appended by Rust, Go and C++20, sanitized against block-comment breakout.
 fun xarT12SymCmt(names: Any?): String {
-    return " /* " + xarSanitizeComment(xarT12SymTickJoin(names, null), true) + " */"
+    return " /* " + xarCppSanitizeComment(xarT12SymTickJoin(names, null), true) + " */"
 }
 
 // Join member names as double-quoted string literals, the shape Python `Literal[...]` and the
@@ -166,7 +166,7 @@ fun xarT12PrimVecLenSym(args: Any?, stbl: Any?, tpset: Any?): String {
 
 // `/* len=N */` provenance comment for a symbolic length, sanitized against block-comment breakout.
 fun xarT12LenCmtS(s: String): String {
-    return " /* len=" + xarSanitizeComment(s, true) + " */"
+    return " /* len=" + xarCppSanitizeComment(s, true) + " */"
 }
 
 // Comment spelling of a symbolic or compound vector length, pascal-casing variable identifiers while keeping compound forms intact.
@@ -476,7 +476,7 @@ fun xarT12RefineDecorate(base: String, note: String, lang: String): String {
             return base
         }
         else -> {
-            return base + " /* " + xarSanitizeComment(note, true) + " */"
+            return base + " /* " + xarCppSanitizeComment(note, true) + " */"
         }
     }
 }

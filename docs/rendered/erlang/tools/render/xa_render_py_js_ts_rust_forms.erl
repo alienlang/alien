@@ -122,10 +122,13 @@ end ++ ")" ++ case (Rt =:= nil orelse Rt =:= []) of
     false -> (" -> " ++ Rt)
 end ++ ": ...\n");
                     false -> case (Lang =:= "js") of
-                        true -> (" * @property {(" ++ Ps ++ ") => " ++ case (Rt =:= nil orelse Rt =:= []) of
-    true -> "any";
-    false -> Rt
-end ++ "} " ++ Nm ++ "\n");
+                        true -> (" * @property {(" ++ xar_sanitize_comment(Ps, true) ++ ") => " ++ xar_sanitize_comment(
+    case (Rt =:= nil orelse Rt =:= []) of
+        true -> "any";
+        false -> Rt
+    end,
+    true
+) ++ "} " ++ Nm ++ "\n");
                         false -> case (Lang =:= "ts") of
                             true -> ("  " ++ Nm ++ "(" ++ Ps ++ "): " ++ case (Rt =:= nil orelse Rt =:= []) of
     true -> "unknown";

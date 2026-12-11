@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 63 fns, 0 structs | 25 effectful]
-% effects: sys-exec=8
+% [Alien pure view (erlang) | 64 fns, 0 structs | 26 effectful]
+% effects: sys-exec=10
 -module(alien_mod).
--export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_audit_len_nan/1, xar_st_t9b_src/0]).
+-export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_audit_len_nan/1, xar_st_render_esc_inject/1, xar_st_t9b_src/0]).
 
 %% Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
 %% and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
@@ -3261,6 +3261,104 @@ xar_st_audit_len_nan(Td) ->
                             false -> ("py=" ++ PyDet ++ " js=" ++ JsDet ++ " go_txt=" ++ xar_st_m_tf(GoTxt) ++ " go=" ++ GoDet)
                         end
                     )
+                end
+            )
+    end.
+
+%% Verify FFI code-injection guards (Rust export-c/extern-c), cross-language comment/JSDoc breakout
+%% neutralization (extern-c/export-c, T18B effects, T12/T15 JSDoc), C++20 trigraph/line-splice/bidi safety.
+% !caps: (!io !fs !exec !try)
+xar_st_render_esc_inject(Td) ->
+    Rlo = (bytes_byte(226) ++ bytes_byte(128) ++ bytes_byte(174)),
+    Src = (";; doc " ++ Rlo ++ " */\n" ++ "(def my-fn () -> i64 42)\n" ++ "(export-c \"foo() { evil(); } fn bar\" my-fn () -> i64)\n" ++ "(extern-c ext-fn \"ext\\\"fn\" ((x |i64\nEVIL_PARAM|)) -> |void\nEVIL_RET\\\\|)\n" ++ "(def bidi-fn ((x '|a*/b??=c" ++ Rlo ++ "d|)) -> '|ok??=1| '|ok??=1|)\n" ++ "(trait (Store s |!*/ EVIL_EFF /*\nEVIL_EFF2|)\n" ++ "  (def get-v ((x s) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| |!*/ EVIL_EFF /*\nEVIL_EFF2|))\n" ++ "(impl (Store '|*/ EVIL_IMPL /*|)\n" ++ "  (def get-v ((x '|*/ EVIL_IMPL /*|) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| '|*/ EVIL_RET2 /*|))\n" ++ "(trait (Conv a b) (:type Elem) (def cvt ((x a)) -> b))\n" ++ "(impl (Conv '|*/ EVIL_T15 /*| i64) (:type Elem '|*/ EVIL_ASSOC /*|)\n" ++ "  (def cvt ((x '|*/ EVIL_T15 /*|)) -> i64 1))\n"),
+    Pres = xar_parse_lisp(Src),
+    case al_null(al_car(Pres)) of
+        true -> xar_st_report("render-esc-inject", nil, ("parse error: " ++ al_cdr(Pres)));
+        false ->
+            Fs = al_cdr(Pres),
+            Rs = xar_st_m_rs(Src, Fs, "rust", nil),
+            Py = xar_st_m_rs(Src, Fs, "py", nil),
+            Js = xar_st_m_rs(Src, Fs, "js", nil),
+            Cpp = xar_st_m_rs(Src, Fs, "cpp", nil),
+            Go = xar_st_m_rgo(Src, Fs, nil),
+            Erl = xar_st_m_rs(Src, Fs, "erl", nil),
+            Sw = xar_st_m_rs(Src, Fs, "swift", nil),
+            Kt = xar_st_m_rs(Src, Fs, "kotlin", nil),
+            RsOk = xar_st_m_chk(
+                Rs,
+                a__has("#[export_name = \"foo() { evil(); } fn bar\"]"),
+                a__no("fn foo() {", "\nevil_param", "\nevil_eff2", Rlo)
+            ),
+            PyOk = xar_st_m_chk(Py, a__no("\nevil_param", "\nevil_ret", "\nevil_eff2", ("# doc " ++ Rlo))),
+            JsOk = xar_st_m_chk(
+                Js,
+                a__no(
+                    "\nevil_param",
+                    "\nevil_eff2",
+                    "*/ evil_eff",
+                    "*/ evil_sym",
+                    "*/ evil_impl",
+                    "*/ evil_t15",
+                    Rlo
+                )
+            ),
+            CppOk = xar_st_m_chk(Cpp, a__has("\\ //"), a__no("\nevil_param", "\nevil_eff2", "??=", Rlo)),
+            OtherOk = case al_truthy(xar_st_m_chk(Go, a__no("\nevil_param", "\nevil_eff2", Rlo))) of
+                true ->
+                    case al_truthy(xar_st_m_chk(Erl, a__no("\nevil_param", "\nevil_eff2", Rlo))) of
+                        true ->
+                            case al_truthy(xar_st_m_chk(Sw, a__no("\nevil_param", "\nevil_eff2", Rlo))) of
+                                true ->
+                                    xar_st_m_chk(Kt, a__no("\nevil_param", "\nevil_eff2", Rlo));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Pyb = xar_which_cached("python3", Td),
+            Nodeb = xar_which_cached("node", Td),
+            Pyf = xar_path_join(Td, "esc_inj.py"),
+            Jsf = xar_path_join(Td, "esc_inj.js"),
+            _Wp = write_file(Pyf, Py),
+            _Wj = write_file(Jsf, Js),
+            PySyn = case ((Pyb =:= nil orelse Pyb =:= []) orelse (al_len(Pyb) =:= 0)) of
+                true -> true;
+                false -> (al_car(sys_exec([Pyb, "-m", "py_compile", Pyf], "")) =:= 0)
+            end,
+            JsSyn = case ((Nodeb =:= nil orelse Nodeb =:= []) orelse (al_len(Nodeb) =:= 0)) of
+                true -> true;
+                false -> (al_car(sys_exec([Nodeb, "--check", Jsf], "")) =:= 0)
+            end,
+            Ok = case al_truthy(RsOk) of
+                true ->
+                    case al_truthy(PyOk) of
+                        true ->
+                            case al_truthy(JsOk) of
+                                true ->
+                                    case al_truthy(CppOk) of
+                                        true ->
+                                            case al_truthy(OtherOk) of
+                                                true ->
+                                                    case al_truthy(PySyn) of true -> JsSyn; false -> nil end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            xar_safe_unlink(Pyf),
+            xar_safe_unlink(Jsf),
+            xar_st_report(
+                "render-esc-inject",
+                Ok,
+                case al_truthy(Ok) of
+                    true -> "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok";
+                    false -> ("rs=" ++ xar_st_m_tf(RsOk) ++ " py=" ++ xar_st_m_tf(PyOk) ++ " js=" ++ xar_st_m_tf(JsOk) ++ " cpp=" ++ xar_st_m_tf(CppOk) ++ " other=" ++ xar_st_m_tf(OtherOk) ++ " pysyn=" ++ xar_st_m_tf(PySyn) ++ " jssyn=" ++ xar_st_m_tf(JsSyn))
                 end
             )
     end.
