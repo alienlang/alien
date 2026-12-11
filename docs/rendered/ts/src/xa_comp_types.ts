@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -194,19 +193,27 @@ export function xaTypF64TestVars(stk: unknown, env: unknown, funs: unknown, mset
     const rem = tail(stk);
     if ((pairp(test) && symbolp(head(test)))) {
       const hn = al_str(head(test));
+      const c0 = ((al_len(hn) > 0n) ? al_at(hn, 0n) : 0n);
       const args = tail(test);
-      if (((al_truthy(truth) && al_equal(hn, "and")) || ((truth === null) && al_equal(hn, "or")))) {
+      if (((al_truthy(truth) && (c0 === 97n) && al_equal(hn, "and")) ||
+        ((truth === null) && (c0 === 111n) && al_equal(hn, "or")))) {
         return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc);
-      } else if ((!(xaSymMonoEqFact(hn, args, env, funs, mset, truth) === null))) {
-        return xaTypF64TestVars(rem, env, funs, mset, cons(xaSymMonoEqFact(hn, args, env, funs, mset, truth), acc));
-      } else if ((pairp(args) && (tail(args) === null))) {
-        const name = xaBiName(hn);
+      } else if ((((c0 === 101n) || (c0 === 95n)) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        (tail(tail(args)) === null))) {
+        const eqf = xaSymMonoEqFact(hn, args, env, funs, mset, truth);
+        return xaTypF64TestVars(rem, env, funs, mset, ((eqf === null) ? acc : cons(eqf, acc)));
+      } else if ((pairp(args) &&
+        (tail(args) === null) &&
+        ((c0 === 110n) || (c0 === 102n) || (c0 === 105n) || (c0 === 95n)))) {
+        const isAl = ((c0 === 95n) ? xaBiAliasP(hn) : null);
+        const name = (al_truthy(isAl) ? xaBiName(hn) : hn);
         const isnot = al_equal(name, "not");
         const tgt = (symbolp(head(args)) ? xaTypScalarPredFact(name, truth) : null);
         if ((!(al_truthy(isnot) || al_truthy(tgt)))) {
           return xaTypF64TestVars(rem, env, funs, mset, acc);
-        } else if (((!al_truthy(xaBiAliasP(hn))) &&
-          (al_truthy(xaSbHasP(hn, env)) || al_truthy(xaSbHasP(hn, funs))))) {
+        } else if (((!al_truthy(isAl)) && (al_truthy(xaSbHasP(hn, env)) || al_truthy(xaSbHasP(hn, funs))))) {
           return xaTypF64TestVars(rem, env, funs, mset, acc);
         } else if (al_truthy(isnot)) {
           return xaTypF64TestVars(cons(cons(head(args), al_bool((truth === null))), rem), env, funs, mset, acc);
@@ -1941,12 +1948,19 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
           return 1n;
         } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "i64-vec-len", "i64-vec-sum")))) {
           return "i64-vec";
-        } else if (((al_equal(argc, 2n) && al_equal(hn, "i64-vec-ref")) ||
-          (al_equal(argc, 3n) && al_equal(hn, "i64-vec-set")))) {
+        } else if ((al_equal(argc, 2n) && al_equal(hn, "i64-vec-ref"))) {
           if (al_equal(idx, 0n)) {
             return "i64-vec";
           } else {
             return 1n;
+          }
+        } else if ((al_equal(argc, 3n) && al_equal(hn, "i64-vec-set"))) {
+          if (al_equal(idx, 0n)) {
+            return "i64-vec";
+          } else if (al_equal(idx, 1n)) {
+            return 1n;
+          } else {
+            return "int";
           }
         } else {
           const ty = xaTypBuiltinVec3Arg(hn, argc, idx);
@@ -1961,7 +1975,7 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
       {
         const ty = xaTypBuiltinVec3Arg(hn, argc, idx);
         if ((ty === null)) {
-          return 0n;
+          return xaWordArgType(hn, argc, idx);
         } else {
           return ty;
         }

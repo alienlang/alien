@@ -135,20 +135,37 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
             case ((is_list(Test) andalso Test =/= []) andalso is_atom(al_car(Test))) of
                 true ->
                     Hn = al_str(al_car(Test)),
+                    C0 = case (al_len(Hn) > 0) of
+                        true -> al_at(Hn, 0);
+                        false -> 0
+                    end,
                     Args = al_cdr(Test),
-                    case ((al_truthy(Truth) andalso (Hn =:= "and")) orelse
-                        ((Truth =:= nil orelse Truth =:= []) andalso (Hn =:= "or"))) of
+                    case ((al_truthy(Truth) andalso (C0 =:= 97) andalso (Hn =:= "and")) orelse
+                        ((Truth =:= nil orelse Truth =:= []) andalso (C0 =:= 111) andalso (Hn =:= "or"))) of
                         true -> xa_typ_f64_test_vars(xa_typ_f64_push_tests(Args, Truth, Rem), Env, Funs, Mset, Acc);
-                        false -> case (not al_null(xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset, Truth))) of
-                            true -> xa_typ_f64_test_vars(
+                        false -> case (((C0 =:= 101) orelse (C0 =:= 95)) andalso
+                            (is_list(Args) andalso Args =/= []) andalso
+                            al_pairp(al_cdr(Args)) andalso
+                            al_null(al_cdr(al_cdr(Args)))) of
+                            true -> Eqf = xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset, Truth),
+                            xa_typ_f64_test_vars(
                                 Rem,
                                 Env,
                                 Funs,
                                 Mset,
-                                al_cons(xa_sym_mono_eq_fact(Hn, Args, Env, Funs, Mset, Truth), Acc)
+                                case (Eqf =:= nil orelse Eqf =:= []) of
+                                    true -> Acc;
+                                    false -> al_cons(Eqf, Acc)
+                                end
                             );
-                            false -> case ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                                true -> Name = xa_bi_name(Hn),
+                            false -> case ((is_list(Args) andalso Args =/= []) andalso
+                                al_null(al_cdr(Args)) andalso
+                                ((C0 =:= 110) orelse (C0 =:= 102) orelse (C0 =:= 105) orelse (C0 =:= 95))) of
+                                true -> IsAl = case (C0 =:= 95) of true -> xa_bi_alias_p(Hn); false -> nil end,
+                                Name = case al_truthy(IsAl) of
+                                    true -> xa_bi_name(Hn);
+                                    false -> Hn
+                                end,
                                 Isnot = (Name =:= "not"),
                                 Tgt = case is_atom(al_car(Args)) of
                                     true -> xa_typ_scalar_pred_fact(Name, Truth);
@@ -156,7 +173,7 @@ xa_typ_f64_test_vars(Stk, Env, Funs, Mset, Acc) ->
                                 end,
                                 case (not (al_truthy(Isnot) orelse al_truthy(Tgt))) of
                                     true -> xa_typ_f64_test_vars(Rem, Env, Funs, Mset, Acc);
-                                    false -> case ((not al_truthy(xa_bi_alias_p(Hn))) andalso
+                                    false -> case ((not al_truthy(IsAl)) andalso
                                         (al_truthy(xa_sb_has_p(Hn, Env)) orelse al_truthy(xa_sb_has_p(Hn, Funs)))) of
                                         true -> xa_typ_f64_test_vars(Rem, Env, Funs, Mset, Acc);
                                         false -> case al_truthy(Isnot) of
@@ -2147,16 +2164,24 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                         true -> 1;
                         false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "i64-vec-len", "i64-vec-sum"))) of
                             true -> "i64-vec";
-                            false -> case (((Argc =:= 2) andalso (Hn =:= "i64-vec-ref")) orelse
-                                ((Argc =:= 3) andalso (Hn =:= "i64-vec-set"))) of
+                            false -> case ((Argc =:= 2) andalso (Hn =:= "i64-vec-ref")) of
                                 true -> case (Idx =:= 0) of
                                     true -> "i64-vec";
                                     false -> 1
                                 end;
-                                false -> Ty_1 = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
-                                case (Ty_1 =:= nil orelse Ty_1 =:= []) of
-                                    true -> 0;
-                                    false -> Ty_1
+                                false -> case ((Argc =:= 3) andalso (Hn =:= "i64-vec-set")) of
+                                    true -> case (Idx =:= 0) of
+                                        true -> "i64-vec";
+                                        false -> case (Idx =:= 1) of
+                                            true -> 1;
+                                            false -> "int"
+                                        end
+                                    end;
+                                    false -> Ty_1 = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
+                                    case (Ty_1 =:= nil orelse Ty_1 =:= []) of
+                                        true -> 0;
+                                        false -> Ty_1
+                                    end
                                 end
                             end
                         end
@@ -2164,7 +2189,7 @@ xa_typ_builtin_arg_type(Hn, Argc, Idx) ->
                 end;
                 117 -> Ty_2 = xa_typ_builtin_vec3_arg(Hn, Argc, Idx),
                 case (Ty_2 =:= nil orelse Ty_2 =:= []) of
-                    true -> 0;
+                    true -> xa_word_arg_type(Hn, Argc, Idx);
                     false -> Ty_2
                 end;
                 AlCase_1 when AlCase_1 =:= 98; AlCase_1 =:= 99; AlCase_1 =:= 104; AlCase_1 =:= 110; AlCase_1 =:= 115; AlCase_1 =:= 116 -> case ((Argc =:= 1) andalso (Hn =:= "strbuf-new")) of

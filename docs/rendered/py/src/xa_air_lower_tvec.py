@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 274 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 283 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,9 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -206,9 +209,11 @@ def xa_air_h2l_emit_tvec_ref(ek, rtn, x_op, i_op, known, const_k, known_fix, inb
     if (al_truthy(inb) and
         al_truthy(known) and
         (not (const_k is None)) and
-        (not al_eq(ek, sym("i64")))):
+        ((not al_eq(ek, sym("i64"))) or al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st))))):
         er = xa_air_h2l_tvec_load_raw(ek, x_op, None, const_k, st)
-        if al_eq(ek, sym("f64")):
+        if al_eq(ek, sym("i64")):
+            return xa_word_u64_put_map(dst, head(er), True, tail(er))
+        elif al_eq(ek, sym("f64")):
             return tail(xa_air_h2l_box_f64_to(head(er), dst, facts, attrs, tail(er)))
         elif al_eq(ek, sym("f32")):
             wr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], tail(er))
@@ -287,19 +292,27 @@ def xa_air_h2l_tvec_ref_finish(ek, rtn, x_op, i_op, er, sblk, jblk, src, dst, fa
 # Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 # `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 def xa_air_h2l_emit_tvec_ref_chk(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st):
-    if al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs)):
+    if al_truthy(xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs, dst, st)):
         return xa_air_h2l_emit_tvec_ref_trap(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
     else:
         return xa_air_h2l_emit_tvec_ref_join(ek, rtn, x_op, i_op, known, const_k, known_fix, inb, dst, facts, attrs, st)
 
 # True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
 # receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
-# `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
+# `fxuse` proves an `h.fx.*` consumer or `elide-u64` elides the box for a `u64` consumer.
 # local
-def xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs):
+def xa_air_h2l_tvec_trap_p(ek, rtn, known, attrs, dst, st):
     return (
         (known if al_truthy(known) else al_bool((not al_equal(rtn, "rt_b_at"))))
-        if ((not al_eq(ek, sym("i64"))) or (not (xa_air_v_get_attr(attrs, "fxuse") is None)))
+        if al_truthy((
+            True
+            if (not al_eq(ek, sym("i64")))
+            else (
+                True
+                if (not (xa_air_v_get_attr(attrs, "fxuse") is None))
+                else xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st))
+            )
+        ))
         else None
     )
 
@@ -468,6 +481,8 @@ def xa_air_h2l_tvec_ref_finish_tr(ek, er, dst, facts, attrs, st):
     elif al_eq(ek, sym("f32")):
         wr = xa_air_h2l_emit_fresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], st)
         return tail(xa_air_h2l_box_f64_to(head(wr), dst, facts, attrs, tail(wr)))
+    elif (al_eq(ek, sym("i64")) and al_truthy(xa_sb_has_p(dst, xa_air_h2l_st_elideu64(st)))):
+        return xa_word_u64_put_map(dst, head(er), True, st)
     elif al_eq(ek, sym("i64")):
         src = xa_air_h2l_st_src(st)
         brt = xa_air_h2l_ensure_type_trap_blk("int", src, st)
@@ -600,6 +615,25 @@ def xa_air_h2l_emit_packed_set_store(ek, v, i_var, x, known_x, fail, src, st):
             None,
             tail(lane)
         )
+    elif (al_eq(ek, sym("i64")) and
+        al_eq(xa_air_v_op_tag(x), sym("var")) and
+        al_truthy(xa_sb_has_p(xa_air_v_op_arg1(x), xa_air_h2l_st_elideu64(st))) and
+        (not (xa_word_u64_lookup_signed(x, st) is None))):
+        return xa_air_h2l_emit_facts(
+            None,
+            "l.storex",
+            [
+                [sym("imm-type"), ty],
+                v,
+                [sym("var"), i_var],
+                [sym("imm-i"), sc],
+                [sym("imm-i"), 11],
+                [sym("var"), xa_word_u64_lookup_signed(x, st)]
+            ],
+            None,
+            None,
+            st
+        )
     else:
         s6 = (st if al_truthy(known_x) else xa_air_h2l_emit_fix_guard(x, fail, src, st))
         xw = xa_air_h2l_emit_fresh("i64", "l.val.bits", [x], s6)
@@ -649,6 +683,13 @@ def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     idx = nth(2, args)
     x = nth(3, args)
     uv_x = (xa_air_h2l_lookup_unboxed_f64(x, st) if al_truthy(xa_air_h2l_tvec_float_p(ek)) else None)
+    u64_x = (
+        xa_word_u64_lookup_signed(x, st)
+        if (al_eq(ek, sym("i64")) and
+            al_eq(xa_air_v_op_tag(x), sym("var")) and
+            al_truthy(xa_sb_has_p(xa_air_v_op_arg1(x), xa_air_h2l_st_elideu64(st))))
+        else None
+    )
     bits_p = xa_air_h2l_tvec_bits_idx_p(ek)
     src = xa_air_h2l_st_src(st)
     slow = xa_air_h2l_fresh_blk(st)
@@ -692,14 +733,18 @@ def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     s7 = xa_air_h2l_emit_packed_set_store(ek, v, head(i), x, (known_x if al_truthy(known_x) else al_bool((not (uv_x is None)))), fail, src, s5)
     s8 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [xa_air_v_op_arg1(v)], src), s7)
     s9 = xa_air_h2l_open_blk(fail, None, ["cold"], s8)
-    ret = (
-        (
-            lambda bx:
-                xa_air_h2l_emit_fresh("val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], tail(bx))
-        )(xa_air_h2l_box_f64_to(uv_x, None, None, None, s9))
-        if (not (uv_x is None))
-        else xa_air_h2l_emit_fresh("val", "call.rt", args, s9)
-    )
+    ret = ((
+        lambda bx:
+            xa_air_h2l_emit_fresh("val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], tail(bx))
+    )(xa_air_h2l_box_f64_to(uv_x, None, None, None, s9)) if (not (uv_x is None)) else ((
+        lambda bx:
+            xa_air_h2l_emit_fresh("val", "call.rt", [nth(0, args), v, idx, [sym("var"), head(bx)]], tail(bx))
+    )(xa_air_h2l_emit_fresh(
+            "val",
+            "call.rt",
+            [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64_x]],
+            s9
+        )) if (not (u64_x is None)) else xa_air_h2l_emit_fresh("val", "call.rt", args, s9)))
     s10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
     return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s10)
 
@@ -1008,29 +1053,10 @@ def xa_air_wproof_scan_blks(blocks, b, nb, valtbl, subst, lenof):
         s1 = xa_air_wproof_subst_insts(insts, 0, al_len(insts), subst)
         return xa_air_wproof_scan_blks(blocks, al_wrap((b + 1)), nb, valtbl, s1, xa_air_wproof_lenof_insts(insts, 0, al_len(insts), s1, valtbl, blocks, lenof))
 
-# Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
-# substitution, length map, and dense successor vector are computed once before any relation or path query.
+# Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs dag-rnv)` of an AIR-H function; the
+# substitution, length map, dense successor vector, and DAG rank vector are computed once before any query.
 def xa_air_wproof_h_info(fn):
-    blocks = xa_air_fn_blocks(fn)
-    nb = al_len(blocks)
-    valtbl = xa_air_fn_valtbl(fn)
-    subst = xa_air_wproof_subst_of(fn)
-    lenof = xa_air_wproof_scan_lenof_blks(blocks, 0, nb, valtbl, subst, {})
-    cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn))
-    preds = nth(0, cr)
-    return [
-        fn,
-        blocks,
-        valtbl,
-        subst,
-        lenof,
-        preds,
-        nth(1, cr),
-        nth(2, cr),
-        -1,
-        {},
-        xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None))
-    ]
+    return xa_air_wproof_h_info_opts(fn, True, True)
 
 # Exact Pillar C normal form of AIR-H operand `op` in the function of analysis record `fi`, or nil.
 def xa_air_wproof_h_eval(fi, op):
@@ -1357,28 +1383,104 @@ def xa_air_wproof_blk_sites(blocks, b, nb, names, acc):
             else a1
         ))
 
+# Scan `insts[i..n)` collecting module call sites and witness-source bitmask (1: `h.num.eq`, 2: len ctor, 4: callee in `nm`).
+# local
+def xa_air_wproof_inst_sites_fl(insts, i: int, n: int, b: int, names, nm, acc, fl: int):
+    if (i >= n):
+        return cons(acc, fl)
+    else:
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        args = xa_air_inst_args(ins)
+        cn = (xa_air_v_callee_name(args) if (al_equal(op, "call") or al_equal(op, "call.u")) else None)
+        hit = (
+            (
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+                if al_truthy(xa_sb_has_p(cn, names))
+                else None
+            )
+            if stringp(cn)
+            else None
+        )
+        f1 = ((fl | 1) if al_equal(op, "h.num.eq") else ((fl | 2) if (al_equal(op, "h.vec.new") or
+            (al_equal(op, "call.rt") and
+                pairp(args) and
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) and
+                al_truthy(xa_air_wproof_make_rt_p(str(xa_air_v_op_arg1(head(args))))))) else fl))
+        f2 = ((f1 | 4) if (al_truthy(hit) and al_num_eq((f1 & 4), 0) and (not (nm.get(cn) is None))) else f1)
+        return xa_air_wproof_inst_sites_fl(insts, al_wrap((i + 1)), n, b, names, nm, (cons([b, i, cn, tail(args)], acc) if al_truthy(hit) else acc), f2)
+
+# Scan blocks `b..nb-1` collecting `(sites . flags)` in one pass for `xa-air-wproof-fn-sites`.
+# local
+def xa_air_wproof_blk_sites_fl(blocks, b: int, nb: int, names, nm, acc, fl: int):
+    if (b >= nb):
+        return cons(reverse(acc), fl)
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        r = xa_air_wproof_inst_sites_fl(insts, 0, al_len(insts), b, names, nm, acc, fl)
+        a1 = head(r)
+        f1 = tail(r)
+        term = xa_air_blk_term(blk)
+        top = ("" if (term is None) else (lambda o: (o if stringp(o) else str(o)))(xa_air_term_op(term)))
+        targs = (None if (term is None) else xa_air_term_args(term))
+        cn = (
+            xa_air_v_callee_name(targs)
+            if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
+            else None
+        )
+        hit = (
+            (
+                al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))
+                if al_truthy(xa_sb_has_p(cn, names))
+                else None
+            )
+            if stringp(cn)
+            else None
+        )
+        f2 = ((f1 | 4) if (al_truthy(hit) and al_num_eq((f1 & 4), 0) and (not (nm.get(cn) is None))) else f1)
+        return xa_air_wproof_blk_sites_fl(blocks, al_wrap((b + 1)), nb, names, nm, (cons([b, -1, cn, tail(targs)], a1) if al_truthy(hit) else a1), f2)
+
+# Attach nil facts to every site in `ss` when the caller has neither W1/W2 length sources nor any shape-needing callee.
+# local
+def xa_air_wproof_nil_sites(ss, acc):
+    if (ss is None):
+        return reverse(acc)
+    else:
+        s = head(ss)
+        return xa_air_wproof_nil_sites(tail(ss), cons([s[0], s[1], s[2], s[3], None], acc))
+
 # Sites of one function with their W1/W2 facts: `(vec b i callee args facts)`; `nm` maps a callee to the `shape`
 # facts its struct guards need (xa-air-wproof-shape-needs).
 def xa_air_wproof_fn_sites(fn, names, nm):
     blocks = xa_air_fn_blocks(fn)
-    ss = xa_air_wproof_blk_sites(blocks, 0, al_len(blocks), names, None)
+    sr = xa_air_wproof_blk_sites_fl(blocks, 0, al_len(blocks), names, nm, None, 0)
+    ss = head(sr)
+    fl = tail(sr)
     if (ss is None):
         return None
+    elif al_num_eq(fl, 0):
+        return xa_air_wproof_nil_sites(ss, None)
     else:
-        fi = xa_air_wproof_h_info(fn)
-        ins = xa_air_wproof_rels_walk(fi, fi[6], None, {})
-        return xa_air_wproof_sites_facts(fi, ss, ins, nm, None)
+        has_eq = al_bool((not al_num_eq((fl & 1), 0)))
+        has_len = al_bool((not al_num_eq((fl & 3), 0)))
+        has_sh = al_bool((not al_num_eq((fl & 4), 0)))
+        fi = xa_air_wproof_h_info_opts(fn, has_eq, has_sh)
+        ins = (xa_air_wproof_rels_walk(fi, fi[6], None, {}) if al_truthy(has_eq) else {})
+        return xa_air_wproof_sites_facts_fl(fi, ss, ins, nm, has_len, None)
 
-# Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
-# declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
-def xa_air_wproof_sites_facts(fi, ss, ins, nm, acc):
+# Attach the W1/W2 facts of each site of `ss`, skipping length solving when `has-len` is nil and skipping `shape-raw`
+# when the callee declares no struct shape needs in `nm`.
+# local
+def xa_air_wproof_sites_facts_fl(fi, ss, ins, nm, has_len, acc):
     if (ss is None):
         return reverse(acc)
     else:
         s = head(ss)
         cneeds = nm.get(s[2])
-        fs = xa_air_wproof_site_facts_opt(fi, s[0], s[1], s[3], ins, None, True)
-        return xa_air_wproof_sites_facts(fi, tail(ss), ins, nm, cons(
+        fs = (xa_air_wproof_site_facts_opt(fi, s[0], s[1], s[3], ins, None, al_bool((not (cneeds is None)))) if al_truthy(has_len) else (None if (cneeds is None) else xa_air_wproof_shape_raw(fi, xa_air_wproof_arg_roots(s[3], fi[3], None), None, s[0], s[1], 0, None)))
+        return xa_air_wproof_sites_facts_fl(fi, tail(ss), ins, nm, has_len, cons(
             [
                 s[0],
                 s[1],
@@ -1392,6 +1494,11 @@ def xa_air_wproof_sites_facts(fi, ss, ins, nm, acc):
             ],
             acc
         ))
+
+# Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+# declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
+def xa_air_wproof_sites_facts(fi, ss, ins, nm, acc):
+    return xa_air_wproof_sites_facts_fl(fi, ss, ins, nm, True, acc)
 
 # Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
 # the site lists `sl` (`(caller . sites)`), into `em` (callee -> facts).
@@ -1671,31 +1778,73 @@ def xa_air_wproof_term_idx_free_p(ts, i):
 def xa_air_wproof_site_key(b, i):
     return (str(b) + (":" + str(i)))
 
+# True when `fs` already holds at least one raw `("shape" "*" ...)` site atom set.
+# local
+def xa_air_wproof_has_raw_shape_p(fs):
+    if (fs is None):
+        return None
+    elif (al_truthy(xa_air_wproof_shape_p(tail(head(fs)))) and al_equal(nth(1, tail(head(fs))), "*")):
+        return True
+    else:
+        return xa_air_wproof_has_raw_shape_p(tail(fs))
+
+# True when any site in `ss` calls a callee present in twin map `tw`.
+# local
+def xa_air_wproof_sites_hit_tw_p(ss, tw):
+    if (ss is None):
+        return None
+    elif (head(ss)[2] in tw):
+        return True
+    else:
+        return xa_air_wproof_sites_hit_tw_p(tail(ss), tw)
+
 # Retargeted sites of one body: map `"b:i"` -> `(twin wits)` for each site of `ss` whose callee has a twin
 # (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 # `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 # twin, a `shape` entry fact by containment of its atoms.
 def xa_air_wproof_retarget(ss, tw, gefs, cps, subst, fi, acc):
+    return xa_air_wproof_retarget_fn_opt(ss, tw, gefs, cps, subst, fi, None, acc)
+
+# `xa-air-wproof-retarget` with lazy `shape-raw` fallback via `fn` if a W3 twin carries a shape fact for a non-`nm` callee.
+# local
+def xa_air_wproof_retarget_fn_opt(ss, tw, gefs, cps, subst, fi, fn, acc):
     if (ss is None):
         return acc
     else:
         s = head(ss)
         efs = tw.get(s[2])
-        roots = (None if (efs is None) else xa_air_wproof_arg_roots(s[3], subst, None))
-        w3 = (
-            None
-            if ((efs is None) or
-                (gefs is None) or
-                (not al_truthy(xa_air_wproof_kf_p(fi, {}, 0, -1, s[0], s[1]))))
-            else xa_air_wproof_w3_facts(gefs, cps, roots, xa_air_wproof_pos_map(roots, 0, {}), None)
-        )
-        have0 = xa_air_wproof_facts_union(s[4], w3)
-        have = xa_air_wproof_facts_union(have0, xa_air_wproof_shape_up(efs, have0, None))
-        return xa_air_wproof_retarget(tail(ss), tw, gefs, cps, subst, fi, (
-            map_put(acc, xa_air_wproof_site_key(s[0], s[1]), [xa_air_wproof_twin_name(s[2]), xa_air_wproof_wits(efs, s[4], None)])
-            if (pairp(efs) and al_truthy(xa_air_wproof_facts_sub_p(efs, have)))
-            else acc
-        ))
+        if (efs is None):
+            return xa_air_wproof_retarget_fn_opt(tail(ss), tw, gefs, cps, subst, fi, fn, acc)
+        else:
+            roots = xa_air_wproof_arg_roots(s[3], subst, None)
+            w3 = (
+                None
+                if ((gefs is None) or (not al_truthy(xa_air_wproof_kf_p(fi, {}, 0, -1, s[0], s[1]))))
+                else xa_air_wproof_w3_facts(gefs, cps, roots, xa_air_wproof_pos_map(roots, 0, {}), None)
+            )
+            sfs0 = s[4]
+            sfs = (
+                xa_air_wproof_shape_raw(
+                    (xa_air_wproof_h_info(fn) if (fi is None) else fi),
+                    roots,
+                    None,
+                    s[0],
+                    s[1],
+                    0,
+                    sfs0
+                )
+                if ((not (fn is None)) and
+                    al_truthy(xa_air_wproof_any_shape_p(efs)) and
+                    (not al_truthy(xa_air_wproof_has_raw_shape_p(sfs0))))
+                else sfs0
+            )
+            have0 = xa_air_wproof_facts_union(sfs, w3)
+            have = xa_air_wproof_facts_union(have0, xa_air_wproof_shape_up(efs, have0, None))
+            return xa_air_wproof_retarget_fn_opt(tail(ss), tw, gefs, cps, subst, fi, fn, (
+                map_put(acc, xa_air_wproof_site_key(s[0], s[1]), [xa_air_wproof_twin_name(s[2]), xa_air_wproof_wits(efs, sfs, None)])
+                if al_truthy(xa_air_wproof_facts_sub_p(efs, have))
+                else acc
+            ))
 
 # Witness entries `(I KIND FACT)` of entry facts `efs` (`w12` when a constructor or guard proved it, else `w3`).
 def xa_air_wproof_wits(efs, w12, acc):
@@ -1711,22 +1860,30 @@ def xa_air_wproof_wits(efs, w12, acc):
             acc
         ))
 
-# Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`.
+# Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
+# no call targeting `tw`.
 def xa_air_wproof_all_sites(sl, fm, tw, acc):
     if (sl is None):
         return acc
     else:
         f = head(head(sl))
         ss = tail(head(sl))
-        fn = fm.get(f)
-        subst = ({} if (ss is None) else xa_air_wproof_subst_of(fn))
-        gefs = tw.get(f)
-        a1 = map_put(acc, f, xa_air_wproof_retarget(ss, tw, None, None, subst, None, {}))
-        return xa_air_wproof_all_sites(tail(sl), fm, tw, (
-            a1
-            if (gefs is None)
-            else map_put(a1, xa_air_wproof_twin_name(f), xa_air_wproof_retarget(ss, tw, gefs, xa_air_fn_params(fn), subst, xa_air_wproof_h_info(fn), {}))
-        ))
+        if (not al_truthy(xa_air_wproof_sites_hit_tw_p(ss, tw))):
+            return xa_air_wproof_all_sites(tail(sl), fm, tw, acc)
+        else:
+            fn = fm.get(f)
+            subst = xa_air_wproof_subst_of(fn)
+            gefs = tw.get(f)
+            bm = xa_air_wproof_retarget_fn_opt(ss, tw, None, None, subst, None, fn, {})
+            a1 = (map_put(acc, f, bm) if (al_len(bm) > 0) else acc)
+            return xa_air_wproof_all_sites(tail(sl), fm, tw, (
+                a1
+                if (gefs is None)
+                else (
+                    lambda tm:
+                        (map_put(a1, xa_air_wproof_twin_name(f), tm) if (al_len(tm) > 0) else a1)
+                )(xa_air_wproof_retarget_fn_opt(ss, tw, gefs, xa_air_fn_params(fn), subst, xa_air_wproof_h_info(fn), fn, {}))
+            ))
 
 # Refine/check substitution of AIR-H or AIR-L function `fn`, extended with its copy parameters
 # (xa-air-wproof-param-alias).
@@ -1838,20 +1995,6 @@ def xa_air_wproof_assemble(fns, tw, sm, live, accf, tbl):
                 t1
             ))
 
-# Twins reachable only through W3 (a strongly connected component entered from outside by W2): up to `k` rounds
-# that intersect, per callee still without a twin, the W1/W2/W3 facts of its sites inside the bodies of the twins
-# `tw` already picked, and add the callees whose fitting facts pass the trial.
-def xa_air_wproof_w3_rounds(sl, fm, dk, tw, k, nm):
-    if (k <= 0):
-        return tw
-    else:
-        em = xa_air_wproof_w3_cands(sl, fm, tw, {}, nm)
-        ntw = (tw if al_num_eq(al_len(em), 0) else xa_air_wproof_pick_twins(map_keys(em), em, fm, dk, tw))
-        if al_num_eq(al_len(ntw), al_len(tw)):
-            return tw
-        else:
-            return xa_air_wproof_w3_rounds(sl, fm, dk, ntw, al_wrap((k - 1)), nm)
-
 # Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 # in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
 def xa_air_wproof_w3_cands(sl, fm, tw, em, nm):
@@ -1915,25 +2058,6 @@ def xa_air_wproof_site_lists(fns, names, nm, acc):
         return reverse(acc)
     else:
         return xa_air_wproof_site_lists(tail(fns), names, nm, cons(cons(xa_air_fn_name(head(fns)), xa_air_wproof_fn_sites(head(fns), names, nm)), acc))
-
-# Certification on final AIR-H functions `fns`: `(fns' . table)` with the live twins inserted, or nil when no twin
-# survives (no fact certified, no trial gain, or no site enters it).
-def xa_air_wproof_analyze(fns, dk):
-    fm = xa_air_wproof_fn_map(fns, {})
-    nm = xa_air_wproof_needs_map(fns, {})
-    sl = xa_air_wproof_site_lists(fns, fm, nm, None)
-    em = xa_air_wproof_entry_facts(sl, {})
-    tw0 = ({} if al_num_eq(al_len(em), 0) else xa_air_wproof_pick_twins(map_keys(em), em, fm, dk, {}))
-    tw = (tw0 if al_num_eq(al_len(tw0), 0) else xa_air_wproof_w3_rounds(sl, fm, dk, tw0, 4, nm))
-    if al_num_eq(al_len(tw), 0):
-        return None
-    else:
-        sm = xa_air_wproof_all_sites(sl, fm, tw, {})
-        live = xa_air_wproof_live(map_keys(fm), sm, {})
-        if al_num_eq(al_len(live), 0):
-            return None
-        else:
-            return xa_air_wproof_assemble(fns, tw, sm, live, None, {})
 
 # True when AIR-H function list `fns` may hold a certifiable site: some function both calls a module function and
 # holds a W1/W2 source (`h.num.eq`, `h.vec.new`, a vector constructor, a tagged allocation or a kind test). A false
@@ -2057,34 +2181,87 @@ def xa_air_wproof_final_h(fns, dk):
         )
         return xa_air_opt_hl_merge_loop(res, 0, al_len(res), None)
 
+# W3 rounds starting from Stage-A `sl-w` and `tw0`, computing site lists only for twins not already in `sl-w`.
+# When `k` hits 0, still populate `sl` for any twins newly picked in the final round so their call sites retarget.
+# local
+def xa_air_wproof_w3_rounds_inc(sl, sl_m, fm, dk, tw, k, nm):
+    sl1 = xa_air_wproof_sl_add_twins(map_keys(tw), fm, nm, sl_m, sl)
+    if (k <= 0):
+        return cons(tw, sl1)
+    else:
+        sl_m1 = xa_air_wproof_sl_keys(sl1, {})
+        em = xa_air_wproof_w3_cands(sl1, fm, tw, {}, nm)
+        ntw = (tw if al_num_eq(al_len(em), 0) else xa_air_wproof_pick_twins(map_keys(em), em, fm, dk, tw))
+        if al_num_eq(al_len(ntw), al_len(tw)):
+            return cons(tw, sl1)
+        else:
+            return xa_air_wproof_w3_rounds_inc(sl1, sl_m1, fm, dk, ntw, al_wrap((k - 1)), nm)
+
+# Two-stage lazy certifier: finalizes only potential witness callers and struct-guard functions first, then only
+# candidate loop-kernel callees in `em`, reusing Stage-A `nm`, `sl-w`, and `tw0` if any twin survives trial.
+# local
+def xa_air_wproof_certify_core(fns, data_kinds, keep_fin):
+    fm0 = xa_air_wproof_fn_map_u(fns, {})
+    sfs_m = xa_air_wproof_struct_set(fns, {})
+    has_st = al_bool((al_len(sfs_m) > 0))
+    sp = xa_air_wproof_stage_a_split(fns, fm0, sfs_m, has_st, None, None, None)
+    stg = nth(0, sp)
+    wcs = nth(1, sp)
+    sfs = nth(2, sp)
+    if (wcs is None):
+        return cons(fns, data_kinds)
+    else:
+        fin_a = xa_air_wproof_final_h(stg, data_kinds)
+        fin_m0 = xa_air_wproof_fn_map_u(fin_a, {})
+        nm = (
+            {}
+            if (sfs is None)
+            else xa_air_wproof_needs_map(xa_air_wproof_lookup_fns(sfs, fin_m0, None), {})
+        )
+        sl_w = xa_air_wproof_site_lists(xa_air_wproof_lookup_fns(wcs, fin_m0, None), fm0, nm, None)
+        em = xa_air_wproof_entry_facts(sl_w, {})
+        if al_num_eq(al_len(em), 0):
+            return cons((xa_air_wproof_merge_final(fns, fin_m0, None) if al_truthy(keep_fin) else fns), data_kinds)
+        else:
+            eks = xa_air_wproof_free_keys(map_keys(em), fm0, None)
+            pc = xa_air_wproof_pick_cands(eks, fm0, fin_m0, None)
+            fin_m1 = (
+                fin_m0
+                if (pc is None)
+                else xa_air_wproof_fn_map_add(xa_air_wproof_final_h(pc, data_kinds), fin_m0)
+            )
+            tw0 = xa_air_wproof_pick_twins(eks, em, fin_m1, data_kinds, {})
+            if al_num_eq(al_len(tw0), 0):
+                return cons((xa_air_wproof_merge_final(fns, fin_m1, None) if al_truthy(keep_fin) else fns), data_kinds)
+            else:
+                rest = xa_air_wproof_unfinalized(fns, fin_m1, None)
+                fin_m2 = (
+                    fin_m1
+                    if (rest is None)
+                    else xa_air_wproof_fn_map_add(xa_air_wproof_final_h(rest, data_kinds), fin_m1)
+                )
+                fns1 = xa_air_wproof_merge_final(fns, fin_m2, None)
+                wr = xa_air_wproof_w3_rounds_inc(sl_w, xa_air_wproof_sl_keys(sl_w, {}), fin_m2, data_kinds, tw0, 4, nm)
+                tw = head(wr)
+                sl = tail(wr)
+                sm = xa_air_wproof_all_sites(sl, fin_m2, tw, {})
+                live = xa_air_wproof_live(map_keys(fin_m2), sm, {})
+                if al_num_eq(al_len(live), 0):
+                    return cons((fns1 if al_truthy(keep_fin) else fns), data_kinds)
+                else:
+                    r = xa_air_wproof_assemble(fns1, tw, sm, live, None, {})
+                    return cons(head(r), xa_sb_put(xa_air_wproof_tbl_key(), tail(r), data_kinds))
+
 # Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
 # with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
 # certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
 def xa_air_wproof_certify_fns(fns, data_kinds):
-    names = xa_air_wproof_fn_map(fns, {})
-    if (not al_truthy(xa_air_wproof_pre_p(fns, names))):
-        return cons(fns, data_kinds)
-    else:
-        fns1 = xa_air_wproof_final_h(fns, data_kinds)
-        r = xa_air_wproof_analyze(fns1, data_kinds)
-        if (r is None):
-            return cons(fns, data_kinds)
-        else:
-            return cons(head(r), xa_sb_put(xa_air_wproof_tbl_key(), tail(r), data_kinds))
+    return xa_air_wproof_certify_core(fns, data_kinds, None)
 
-# Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
-# already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+# Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains any
+# already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on them.
 def xa_air_wproof_certify_fns_opt(fns, data_kinds):
-    names = xa_air_wproof_fn_map(fns, {})
-    if (not al_truthy(xa_air_wproof_pre_p(fns, names))):
-        return cons(fns, data_kinds)
-    else:
-        fns1 = xa_air_wproof_final_h(fns, data_kinds)
-        r = xa_air_wproof_analyze(fns1, data_kinds)
-        if (r is None):
-            return cons(fns1, data_kinds)
-        else:
-            return cons(head(r), xa_sb_put(xa_air_wproof_tbl_key(), tail(r), data_kinds))
+    return xa_air_wproof_certify_core(fns, data_kinds, True)
 
 # True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
 def xa_air_wproof_claim_p(f):
@@ -2317,31 +2494,37 @@ def xa_air_wproof_refs_blks(blocks, b, nb, tbl, bases):
 def xa_air_wproof_refs_insts(insts, i, n, tbl, bases):
     if (i >= n):
         return None
-    elif al_truthy((
-        lambda ins:
-            (
-                xa_air_wproof_cert_callee_p(xa_air_v_callee_name(xa_air_inst_args(ins)), tbl, bases)
-                if al_truthy((lambda o: (al_equal(o, "call") or al_equal(o, "call.u")))(str(xa_air_inst_op(ins))))
-                else None
-            )
-    )(al_vec_ref(insts, i))):
-        return True
     else:
-        return xa_air_wproof_refs_insts(insts, al_wrap((i + 1)), n, tbl, bases)
+        ins = al_vec_ref(insts, i)
+        isv = vecp(ins)
+        o0 = (ins[2] if al_truthy(isv) else xa_air_inst_op(ins))
+        o = (o0 if stringp(o0) else str(o0))
+        if ((al_equal(o, "call") or al_equal(o, "call.u")) and
+            al_truthy(xa_air_wproof_cert_callee_p(xa_air_v_callee_name((ins[3] if al_truthy(isv) else xa_air_inst_args(ins))), tbl, bases))):
+            return True
+        else:
+            return xa_air_wproof_refs_insts(insts, al_wrap((i + 1)), n, tbl, bases)
 
 # True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 # function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
 def xa_air_wproof_cert_callee_p(cn, tbl, bases):
-    e = (xa_sb_get_val(cn, tbl) if stringp(cn) else None)
-    return (
-        (
-            True
-            if al_eq(e[0], sym("twin"))
-            else ((al_eq(e[0], sym("base")) and stringp(e[4])) if al_truthy(bases) else None)
+    if ((not stringp(cn)) or
+        ((bases is None) and
+            (not ((al_len(cn) >= 8) and
+                al_num_eq(al_at(cn, 0), 95) and
+                al_truthy(string_eq_at(cn, 0, "__air_u_")))))):
+        return None
+    else:
+        e = xa_sb_get_val(cn, tbl)
+        return (
+            (
+                True
+                if al_eq(e[0], sym("twin"))
+                else ((al_eq(e[0], sym("base")) and stringp(e[4])) if al_truthy(bases) else None)
+            )
+            if (not (e is None))
+            else None
         )
-        if (not (e is None))
-        else None
-    )
 
 # First step of the H2L funnel (xa-air-h2l-fn-with-data): with no certificate table every claim is inert and no site
 # is retargeted; with an entry whose pinned text differs from `fn`, or with no entry while `fn` calls a certified
@@ -2587,22 +2770,25 @@ def xa_air_wproof_vec_subtag_p(k):
         )
     )
 
-# Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1`.
-def xa_air_wproof_l_pdefs(blocks, b, nb, acc):
+# Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
+# !unique: acc: !map, -> !map
+def xa_air_wproof_l_pdefs(blocks, b, nb, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
         return acc
     else:
         return xa_air_wproof_l_pdefs(blocks, al_wrap((b + 1)), nb, xa_air_wproof_l_pdef_ps(xa_air_blk_params(al_vec_ref(blocks, b)), b, 0, acc))
 
 # Definitions of the parameters `ps` (position `j` on) of block `b`.
-def xa_air_wproof_l_pdef_ps(ps, b, j, acc):
+# !unique: acc: !map, -> !map
+def xa_air_wproof_l_pdef_ps(ps, b, j, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (ps is None):
         return acc
     else:
-        return xa_air_wproof_l_pdef_ps(tail(ps), b, al_wrap((j + 1)), xa_sb_put(xa_air_v_param_name(head(ps)), cons(b, j), acc))
+        return xa_air_wproof_l_pdef_ps(tail(ps), b, al_wrap((j + 1)), map_put(acc, xa_air_v_param_name(head(ps)), cons(b, j)))
 
-# Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1`.
-def xa_air_wproof_l_edges(blocks, b, nb, acc):
+# Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1` using in-place `!map`.
+# !unique: acc: !map, -> !map
+def xa_air_wproof_l_edges(blocks, b, nb, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
         return acc
     else:
@@ -2610,13 +2796,15 @@ def xa_air_wproof_l_edges(blocks, b, nb, acc):
         return xa_air_wproof_l_edges(blocks, al_wrap((b + 1)), nb, (acc if (term is None) else xa_air_wproof_l_edge_ops(xa_air_term_args(term), b, acc)))
 
 # Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
-def xa_air_wproof_l_edge_ops(ops, b, acc):
+# !unique: acc: !map, -> !map
+def xa_air_wproof_l_edge_ops(ops, b, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (ops is None):
         return acc
     else:
         o = head(ops)
         if al_eq(xa_air_v_op_tag(o), sym("blk-ref")):
-            return xa_air_wproof_l_edge_ops(tail(ops), b, xa_sb_put(nth(1, o), cons(cons(b, nth(2, o)), xa_sb_get_val(nth(1, o), acc)), acc))
+            k = nth(1, o)
+            return xa_air_wproof_l_edge_ops(tail(ops), b, map_put(acc, k, cons(cons(b, nth(2, o)), acc.get(k))))
         elif (pairp(o) and al_eq(head(o), sym("sw-arm"))):
             return xa_air_wproof_l_edge_ops(cons(nth(2, o), tail(ops)), b, acc)
         else:
@@ -2628,6 +2816,16 @@ def xa_air_wproof_l_info(fn):
     nb = al_len(blocks)
     cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn))
     preds = nth(0, cr)
+    rpo = nth(1, cr)
+    sm = xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None))
+    dag_rnv = (
+        (
+            lambda rnv:
+                (rnv if al_truthy(xa_air_wproof_dag_p(sm, rnv, 0, nb)) else None)
+        )(xa_air_opt_rpo_rank(rpo, nb))
+        if (nb <= xa_air_opt_dense_cap())
+        else None
+    )
     return [
         fn,
         blocks,
@@ -2635,11 +2833,12 @@ def xa_air_wproof_l_info(fn):
         xa_air_wproof_subst_of(fn),
         cons(xa_air_wproof_l_pdefs(blocks, 0, nb, {}), xa_air_wproof_l_edges(blocks, 0, nb, {})),
         preds,
-        nth(1, cr),
+        rpo,
         nth(2, cr),
         -1,
         {},
-        xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None))
+        sm,
+        dag_rnv
     ]
 
 # Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
@@ -2655,7 +2854,8 @@ def xa_air_wproof_fi_at(fi, b):
         fi[7],
         b,
         fi[9],
-        (fi[10] if (al_len(fi) > 10) else None)
+        (fi[10] if (al_len(fi) > 10) else None),
+        (fi[11] if (al_len(fi) > 11) else None)
     ]
 
 # Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
@@ -2671,7 +2871,8 @@ def xa_air_wproof_fi_ws(fi, ws):
         fi[7],
         fi[8],
         ws,
-        (fi[10] if (al_len(fi) > 10) else None)
+        (fi[10] if (al_len(fi) > 10) else None),
+        (fi[11] if (al_len(fi) > 11) else None)
     ]
 
 # True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
@@ -3887,29 +4088,47 @@ def xa_air_wproof_succs_v(preds, b: int, nb: int, sm: list[Any]) -> list[Any]:
     else:
         return xa_air_wproof_succs_v(preds, al_wrap((b + 1)), nb, xa_air_wproof_succ_add_v(preds.get(b), b, sm))
 
+# Dense `!i64-vec` forward reachability marking `seen` on push so each block enters `work` at most once.
+# local
+# !unique: seen: !i64-vec
+def xa_air_wproof_reach_v_push(ns, work, nbr: list[Any], seen: list[int], acc):
+    if pairp(ns):
+        y = head(ns)
+        if al_num_eq(al_vec_ref(seen, y), 0):
+            return xa_air_wproof_reach_v_push(tail(ns), cons(y, work), nbr, i64_vec_set(seen, y, 1), cons(y, acc))
+        else:
+            return xa_air_wproof_reach_v_push(tail(ns), work, nbr, seen, acc)
+    elif (work is None):
+        return cons(seen, acc)
+    else:
+        return xa_air_wproof_reach_v_push(al_vec_ref(nbr, head(work)), tail(work), nbr, seen, acc)
+
 # Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
 # local
 # !unique: seen: !i64-vec
 def xa_air_wproof_reach_v(work, nbr: list[Any], seen: list[int], acc):
-    if (work is None):
-        return cons(seen, acc)
-    elif (not al_num_eq(al_vec_ref(seen, head(work)), 0)):
-        return xa_air_wproof_reach_v(tail(work), nbr, seen, acc)
+    return xa_air_wproof_reach_v_push(work, None, nbr, seen, acc)
+
+# Dense `!i64-vec` backward reachability marking `seen` on push through predecessor map `nbr`.
+# local
+# !unique: seen: !i64-vec, -> !i64-vec
+def xa_air_wproof_reach_m_push(ns, work, nbr, seen: list[int]) -> list[int]:
+    if pairp(ns):
+        y = head(ns)
+        if al_num_eq(al_vec_ref(seen, y), 0):
+            return xa_air_wproof_reach_m_push(tail(ns), cons(y, work), nbr, i64_vec_set(seen, y, 1))
+        else:
+            return xa_air_wproof_reach_m_push(tail(ns), work, nbr, seen)
+    elif (work is None):
+        return seen
     else:
-        x = head(work)
-        return xa_air_wproof_reach_v(xa_append_fast(al_vec_ref(nbr, x), tail(work)), nbr, i64_vec_set(seen, x, 1), cons(x, acc))
+        return xa_air_wproof_reach_m_push(nbr.get(head(work)), tail(work), nbr, seen)
 
 # Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
 # local
 # !unique: seen: !i64-vec, -> !i64-vec
 def xa_air_wproof_reach_m(work, nbr, seen: list[int]) -> list[int]:
-    if (work is None):
-        return seen
-    elif (not al_num_eq(al_vec_ref(seen, head(work)), 0)):
-        return xa_air_wproof_reach_m(tail(work), nbr, seen)
-    else:
-        x = head(work)
-        return xa_air_wproof_reach_m(xa_append_fast(nbr.get(x), tail(work)), nbr, i64_vec_set(seen, x, 1))
+    return xa_air_wproof_reach_m_push(work, None, nbr, seen)
 
 # True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
 # local
@@ -3939,29 +4158,33 @@ def xa_air_wproof_kf_p(fi, own, q, j, p, upto):
         (not al_truthy(xa_air_wproof_kf_insts_p(fi, own, qis, al_wrap((j + 1)), pn)))):
         return None
     else:
-        sm = (
-            fi[10]
-            if ((al_len(fi) > 10) and vecp(fi[10]))
-            else xa_air_wproof_succs_v(fi[5], 0, nb, xa_air_mk_vec_fill(nb, None))
-        )
-        qsuccs = al_vec_ref(sm, q)
-        if (qsuccs is None):
+        dr = (fi[11] if (al_len(fi) > 11) else None)
+        if ((not (dr is None)) and (al_vec_ref(dr, q) >= 0) and (al_vec_ref(dr, q) >= al_vec_ref(dr, p))):
             return direct
         else:
-            fwr = xa_air_wproof_reach_v(qsuccs, sm, ([0] * nb), None)
-            around = al_bool((not al_num_eq(al_vec_ref(head(fwr), p), 0)))
-            if (not al_truthy(around)):
+            sm = (
+                fi[10]
+                if ((al_len(fi) > 10) and vecp(fi[10]))
+                else xa_air_wproof_succs_v(fi[5], 0, nb, xa_air_mk_vec_fill(nb, None))
+            )
+            qsuccs = al_vec_ref(sm, q)
+            if (qsuccs is None):
                 return direct
             else:
-                return (
-                    (
-                        xa_air_wproof_mid_kf_v(fi, own, tail(fwr), xa_air_wproof_reach_m(fi[5].get(p), fi[5], ([0] * nb)))
-                        if al_truthy(xa_air_wproof_kf_insts_p(fi, own, pis, 0, pn))
+                fwr = xa_air_wproof_reach_v(qsuccs, sm, ([0] * nb), None)
+                around = al_bool((not al_num_eq(al_vec_ref(head(fwr), p), 0)))
+                if (not al_truthy(around)):
+                    return direct
+                else:
+                    return (
+                        (
+                            xa_air_wproof_mid_kf_v(fi, own, tail(fwr), xa_air_wproof_reach_m(fi[5].get(p), fi[5], ([0] * nb)))
+                            if al_truthy(xa_air_wproof_kf_insts_p(fi, own, pis, 0, pn))
+                            else None
+                        )
+                        if al_truthy(xa_air_wproof_kf_insts_p(fi, own, qis, al_wrap((j + 1)), al_len(qis)))
                         else None
                     )
-                    if al_truthy(xa_air_wproof_kf_insts_p(fi, own, qis, al_wrap((j + 1)), al_len(qis)))
-                    else None
-                )
 
 # True when every block of `ks` that can also reach the target (`bk`) is kill-free as a whole.
 def xa_air_wproof_mid_kf_p(fi, own, ks, bk):

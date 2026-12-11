@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 100 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 101 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -115,12 +115,14 @@ def xa_gtyp_eval(expr, env, kstk, state, dyn):
                 else:
                     return xa_gtyp_cont("future", env, kstk, state, dyn)
             elif al_equal(__xar_case_k, sym("if")):
-                if al_equal(xa_list_len(args), 3):
-                    return xa_gtyp_eval(head(args), env, cons([5, args, env, None], kstk), state, dyn)
-                elif al_equal(xa_list_len(args), 2):
-                    return xa_gtyp_eval(head(args), env, cons([5, [head(args), nth(1, args), None], env, True], kstk), state, dyn)
-                elif (args is None):
+                if (args is None):
                     return xa_gtyp_cont(None, env, kstk, state, dyn)
+                elif (not pairp(tail(args))):
+                    return xa_gtyp_eval(head(args), env, cons([4, xa_gtyp_push_pairs_env(tail(args), env), None, None], kstk), state, dyn)
+                elif (tail(tail(args)) is None):
+                    return xa_gtyp_eval(head(args), env, cons([5, [head(args), head(tail(args)), None], env, True], kstk), state, dyn)
+                elif (pairp(tail(tail(args))) and (tail(tail(tail(args))) is None)):
+                    return xa_gtyp_eval(head(args), env, cons([5, args, env, None], kstk), state, dyn)
                 else:
                     return xa_gtyp_eval(head(args), env, cons([4, xa_gtyp_push_pairs_env(tail(args), env), None, None], kstk), state, dyn)
             elif al_equal(__xar_case_k, sym("cond")):
@@ -1186,63 +1188,6 @@ def xa_gtyp_name_sym_set(names, nset, acc: dict[Any, Any]) -> dict[Any, Any]:
         a1: dict[Any, Any] = map_put(acc, string_to_symbol(fn), canon)  # !unique
         return xa_gtyp_name_sym_set(tail(names), nset, (a1 if al_equal(low, fn) else map_put(a1, string_to_symbol(low), canon)))
 
-# Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-# to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
-# !unique: seen: !map
-def xa_gtyp_body_callees(x, stk, nset, nsym, self, self_s, self_ls, seen: dict[Any, Any], acc, selfr):
-    has_tail = pairp(x)
-    hd = (head(x) if al_truthy(has_tail) else x)
-    tl = (tail(x) if al_truthy(has_tail) else None)
-    if (al_truthy(has_tail) and pairp(hd)):
-        return xa_gtyp_body_callees(hd, (stk if (tl is None) else cons(tl, stk)), nset, nsym, self, self_s, self_ls, seen, acc, selfr)
-    elif (symbolp(hd) and (not (hd is None))):
-        if (al_eq(hd, self_s) or al_eq(hd, self_ls)):
-            if al_truthy(tl):
-                return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, seen, acc, True)
-            elif (stk is None):
-                return cons(True, acc)
-            else:
-                return xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self, self_s, self_ls, seen, acc, True)
-        else:
-            r0 = nsym.get(hd)
-            if (not (r0 is None)):
-                add = al_bool((not (r0 in seen)))
-                a1 = (cons(r0, acc) if al_truthy(add) else acc)
-                if al_truthy(tl):
-                    return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, (map_put(seen, r0, True) if al_truthy(add) else seen), a1, selfr)
-                elif (stk is None):
-                    return cons(selfr, a1)
-                else:
-                    return xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self, self_s, self_ls, (map_put(seen, r0, True) if al_truthy(add) else seen), a1, selfr)
-            else:
-                s = str(hd)
-                slen = al_len(s)
-                if al_truthy(xa_str_has_upper_p(s, 0, slen)):
-                    k = string_downcase(s)
-                    is_self = al_equal(k, self)
-                    r = (nset.get(k) if (not al_truthy(is_self)) else None)
-                    add = (al_bool((not (r in seen))) if al_truthy(r) else None)
-                    a1 = (cons(r, acc) if al_truthy(add) else acc)
-                    s1 = (selfr if al_truthy(selfr) else is_self)
-                    if al_truthy(tl):
-                        return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, (map_put(seen, r, True) if al_truthy(add) else seen), a1, s1)
-                    elif (stk is None):
-                        return cons(s1, a1)
-                    else:
-                        return xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self, self_s, self_ls, (map_put(seen, r, True) if al_truthy(add) else seen), a1, s1)
-                elif al_truthy(tl):
-                    return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, seen, acc, selfr)
-                elif (stk is None):
-                    return cons(selfr, acc)
-                else:
-                    return xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self, self_s, self_ls, seen, acc, selfr)
-    elif al_truthy(tl):
-        return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, seen, acc, selfr)
-    elif (stk is None):
-        return cons(selfr, acc)
-    else:
-        return xa_gtyp_body_callees(head(stk), tail(stk), nset, nsym, self, self_s, self_ls, seen, acc, selfr)
-
 # Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
 # !unique: acc: !map, -> !map
 def xa_gtyp_name_set(names, acc: dict[Any, Any]) -> dict[Any, Any]:
@@ -1265,24 +1210,98 @@ def xa_gtyp_infer_names_idx(names, funs, gidx, acc):
         rawret = (None if (gidx is None) else tail(gidx.get(fn)))
         return xa_gtyp_infer_names_idx(tail(names), funs, gidx, (cons(fn, acc) if (al_truthy(body) and (rawret is None)) else acc))
 
-# Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
-# A dependency on a declared function can still order inferred functions through its body; the reverse map is
-# rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-# !unique: deps: !map, selfs: !map
-def xa_gtyp_call_graph(ns, nset, nsym, funs, deps: dict[Any, Any], selfs: dict[Any, Any]):
+# Advance fused call-graph builder to the next non-empty function body in `ns`.
+# local
+# !unique: nsym: !map, seen: !map, deps: !map, selfs: !map
+def xa_gtyp_cg_next(ns, nset, funs, fid: int, nsym: dict[Any, Any], seen: dict[Any, Any], deps: dict[Any, Any], selfs: dict[Any, Any]):
     if (ns is None):
         return cons(deps, selfs)
     else:
         fn = head(ns)
         body = nth(3, funs.get(fn))
-        low = string_downcase(fn)
-        rel = (
-            xa_gtyp_body_callees(body, None, nset, nsym, low, string_to_symbol(fn), string_to_symbol(low), {}, None, None)
-            if al_truthy(body)
-            else None
-        )
-        cs = (None if (rel is None) else tail(rel))
-        return xa_gtyp_call_graph(tail(ns), nset, nsym, funs, (map_put(deps, fn, cs) if al_truthy(cs) else deps), (map_put(selfs, fn, True) if (al_truthy(rel) and al_truthy(head(rel))) else selfs))
+        if (body is None):
+            return xa_gtyp_cg_next(tail(ns), nset, funs, fid, nsym, seen, deps, selfs)
+        else:
+            low = string_downcase(fn)
+            return xa_gtyp_cg_walk(body, None, [tail(ns), nset, funs, fn, low, string_to_symbol(fn), string_to_symbol(low)], fid, None, None, nsym, seen, deps, selfs)
+
+# Fused body-callee walker across all functions: caches non-function symbol misses as `0` in `!map` `nsym` across the
+# module (eliminating repeated `str`/`xa-str-has-upper-p` scans) and reuses one epoch-stamped `!map` `seen`.
+# local
+# !unique: nsym: !map, seen: !map, deps: !map, selfs: !map
+def xa_gtyp_cg_walk(x, stk, info, fid: int, acc, selfr, nsym: dict[Any, Any], seen: dict[Any, Any], deps: dict[Any, Any], selfs: dict[Any, Any]):
+    has_tail = pairp(x)
+    hd = (head(x) if al_truthy(has_tail) else x)
+    tl = (tail(x) if al_truthy(has_tail) else None)
+    if (al_truthy(has_tail) and pairp(hd)):
+        return xa_gtyp_cg_walk(hd, (stk if (tl is None) else cons(tl, stk)), info, fid, acc, selfr, nsym, seen, deps, selfs)
+    elif (symbolp(hd) and (not (hd is None))):
+        if (al_eq(hd, info[5]) or al_eq(hd, info[6])):
+            if al_truthy(tl):
+                return xa_gtyp_cg_walk(tl, stk, info, fid, acc, True, nsym, seen, deps, selfs)
+            elif (stk is None):
+                fn = info[3]
+                return xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, seen, (map_put(deps, fn, acc) if al_truthy(acc) else deps), map_put(selfs, fn, True))
+            else:
+                return xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, True, nsym, seen, deps, selfs)
+        else:
+            r0 = nsym.get(hd)
+            if al_eq(r0, 0):
+                if al_truthy(tl):
+                    return xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, nsym, seen, deps, selfs)
+                elif (stk is None):
+                    fn = info[3]
+                    return xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, seen, (map_put(deps, fn, acc) if al_truthy(acc) else deps), (map_put(selfs, fn, True) if al_truthy(selfr) else selfs))
+                else:
+                    return xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, selfr, nsym, seen, deps, selfs)
+            elif (not (r0 is None)):
+                add = al_bool((not al_equal(seen.get(r0), fid)))
+                a1 = (cons(r0, acc) if al_truthy(add) else acc)
+                if al_truthy(tl):
+                    return xa_gtyp_cg_walk(tl, stk, info, fid, a1, selfr, nsym, (map_put(seen, r0, fid) if al_truthy(add) else seen), deps, selfs)
+                elif (stk is None):
+                    fn = info[3]
+                    return xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, (map_put(seen, r0, fid) if al_truthy(add) else seen), (map_put(deps, fn, a1) if al_truthy(a1) else deps), (map_put(selfs, fn, True) if al_truthy(selfr) else selfs))
+                else:
+                    return xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, a1, selfr, nsym, (map_put(seen, r0, fid) if al_truthy(add) else seen), deps, selfs)
+            else:
+                s = str(hd)
+                slen = al_len(s)
+                if al_truthy(xa_str_has_upper_p(s, 0, slen)):
+                    k = string_downcase(s)
+                    is_self = al_equal(k, info[4])
+                    r = (info[1].get(k) if (not al_truthy(is_self)) else None)
+                    add = (al_bool((not al_equal(seen.get(r), fid))) if al_truthy(r) else None)
+                    a1 = (cons(r, acc) if al_truthy(add) else acc)
+                    s1 = (selfr if al_truthy(selfr) else is_self)
+                    if al_truthy(tl):
+                        return xa_gtyp_cg_walk(tl, stk, info, fid, a1, s1, (nsym if (al_truthy(is_self) or al_truthy(r)) else map_put(nsym, hd, 0)), (map_put(seen, r, fid) if al_truthy(add) else seen), deps, selfs)
+                    elif (stk is None):
+                        fn = info[3]
+                        return xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), (nsym if (al_truthy(is_self) or al_truthy(r)) else map_put(nsym, hd, 0)), (map_put(seen, r, fid) if al_truthy(add) else seen), (map_put(deps, fn, a1) if al_truthy(a1) else deps), (map_put(selfs, fn, True) if al_truthy(s1) else selfs))
+                    else:
+                        return xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, a1, s1, (nsym if (al_truthy(is_self) or al_truthy(r)) else map_put(nsym, hd, 0)), (map_put(seen, r, fid) if al_truthy(add) else seen), deps, selfs)
+                elif al_truthy(tl):
+                    return xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, map_put(nsym, hd, 0), seen, deps, selfs)
+                elif (stk is None):
+                    fn = info[3]
+                    return xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), map_put(nsym, hd, 0), seen, (map_put(deps, fn, acc) if al_truthy(acc) else deps), (map_put(selfs, fn, True) if al_truthy(selfr) else selfs))
+                else:
+                    return xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, selfr, map_put(nsym, hd, 0), seen, deps, selfs)
+    elif al_truthy(tl):
+        return xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, nsym, seen, deps, selfs)
+    elif (stk is None):
+        fn = info[3]
+        return xa_gtyp_cg_next(info[0], info[1], info[2], al_wrap((fid + 1)), nsym, seen, (map_put(deps, fn, acc) if al_truthy(acc) else deps), (map_put(selfs, fn, True) if al_truthy(selfr) else selfs))
+    else:
+        return xa_gtyp_cg_walk(head(stk), tail(stk), info, fid, acc, selfr, nsym, seen, deps, selfs)
+
+# Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+# A dependency on a declared function can still order inferred functions through its body; the reverse map is
+# rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+# !unique: nsym: !map, deps: !map, selfs: !map
+def xa_gtyp_call_graph(ns, nset, nsym: dict[Any, Any], funs, deps: dict[Any, Any], selfs: dict[Any, Any]):
+    return xa_gtyp_cg_next(ns, nset, funs, 1, nsym, {}, deps, selfs)
 
 # Records `fn` as a caller of every callee in `cs` in the reverse call map.
 # !unique: rdeps: !map, -> !map
@@ -1585,7 +1604,7 @@ def xa_gtyp_check_mod_lim(names, funs, tops, ft2, st0, msets, wlim):
 # read entry).
 def xa_gtyp_infer_mod(names, eligible, funs, ft2, st0, has_gen, msets, wlim, f1):
     nset = xa_gtyp_name_set(names, {})
-    nsym = xa_gtyp_name_sym_set(names, nset, {})
+    nsym: dict[Any, Any] = xa_gtyp_name_sym_set(names, nset, {})  # !unique
     nn = al_len(names)
     cg = xa_gtyp_call_graph(names, nset, nsym, funs, {}, {})
     deps = head(cg)

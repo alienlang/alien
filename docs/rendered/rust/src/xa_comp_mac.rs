@@ -329,13 +329,17 @@ pub fn xa_trace_matches_p(tfn: Val, fname: String) -> bool {
 }
 
 /// Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
-pub fn xa_nth_safe(n: Val, xs: Val) -> Val {
-    if pairp(xs).is_none() {
+pub fn xa_nth_safe(n: i64, xs: Val) -> Val {
+    if (!pairp(xs)) {
         None
     } else if (n == 0) {
         head(xs)
+    } else if (!pairp(tail(xs))) {
+        None
+    } else if (n == 1) {
+        head(tail(xs))
     } else {
-        xa_nth_safe((n - 1), tail(xs))
+        xa_nth_safe(al_wrap((n - 2)), tail(tail(xs)))
     }
 }
 
@@ -1883,7 +1887,7 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
     } else if (name == "u8-vec-adc-rows") {
         vec![6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 

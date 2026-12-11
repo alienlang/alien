@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 241 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -827,10 +826,600 @@ function xaAirLStRestoreLam(st, stEnd, fnSigs1, nlifted) {
   ]);
 }
 
+/** Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data). */
+// local
+/** @param {bigint} vid @returns {string} */
+function xaAirLNumStrHi(vid) {
+  if ((vid < 96n)) {
+    if ((vid < 80n)) {
+      if ((vid < 72n)) {
+        switch (vid) {
+          case 64n:
+          {
+            return "64";
+          }
+          case 65n:
+          {
+            return "65";
+          }
+          case 66n:
+          {
+            return "66";
+          }
+          case 67n:
+          {
+            return "67";
+          }
+          case 68n:
+          {
+            return "68";
+          }
+          case 69n:
+          {
+            return "69";
+          }
+          case 70n:
+          {
+            return "70";
+          }
+          default:
+          {
+            return "71";
+          }
+        }
+      } else {
+        switch (vid) {
+          case 72n:
+          {
+            return "72";
+          }
+          case 73n:
+          {
+            return "73";
+          }
+          case 74n:
+          {
+            return "74";
+          }
+          case 75n:
+          {
+            return "75";
+          }
+          case 76n:
+          {
+            return "76";
+          }
+          case 77n:
+          {
+            return "77";
+          }
+          case 78n:
+          {
+            return "78";
+          }
+          default:
+          {
+            return "79";
+          }
+        }
+      }
+    } else if ((vid < 88n)) {
+      switch (vid) {
+        case 80n:
+        {
+          return "80";
+        }
+        case 81n:
+        {
+          return "81";
+        }
+        case 82n:
+        {
+          return "82";
+        }
+        case 83n:
+        {
+          return "83";
+        }
+        case 84n:
+        {
+          return "84";
+        }
+        case 85n:
+        {
+          return "85";
+        }
+        case 86n:
+        {
+          return "86";
+        }
+        default:
+        {
+          return "87";
+        }
+      }
+    } else {
+      switch (vid) {
+        case 88n:
+        {
+          return "88";
+        }
+        case 89n:
+        {
+          return "89";
+        }
+        case 90n:
+        {
+          return "90";
+        }
+        case 91n:
+        {
+          return "91";
+        }
+        case 92n:
+        {
+          return "92";
+        }
+        case 93n:
+        {
+          return "93";
+        }
+        case 94n:
+        {
+          return "94";
+        }
+        default:
+        {
+          return "95";
+        }
+      }
+    }
+  } else if ((vid < 112n)) {
+    if ((vid < 104n)) {
+      switch (vid) {
+        case 96n:
+        {
+          return "96";
+        }
+        case 97n:
+        {
+          return "97";
+        }
+        case 98n:
+        {
+          return "98";
+        }
+        case 99n:
+        {
+          return "99";
+        }
+        case 100n:
+        {
+          return "100";
+        }
+        case 101n:
+        {
+          return "101";
+        }
+        case 102n:
+        {
+          return "102";
+        }
+        default:
+        {
+          return "103";
+        }
+      }
+    } else {
+      switch (vid) {
+        case 104n:
+        {
+          return "104";
+        }
+        case 105n:
+        {
+          return "105";
+        }
+        case 106n:
+        {
+          return "106";
+        }
+        case 107n:
+        {
+          return "107";
+        }
+        case 108n:
+        {
+          return "108";
+        }
+        case 109n:
+        {
+          return "109";
+        }
+        case 110n:
+        {
+          return "110";
+        }
+        default:
+        {
+          return "111";
+        }
+      }
+    }
+  } else if ((vid < 120n)) {
+    switch (vid) {
+      case 112n:
+      {
+        return "112";
+      }
+      case 113n:
+      {
+        return "113";
+      }
+      case 114n:
+      {
+        return "114";
+      }
+      case 115n:
+      {
+        return "115";
+      }
+      case 116n:
+      {
+        return "116";
+      }
+      case 117n:
+      {
+        return "117";
+      }
+      case 118n:
+      {
+        return "118";
+      }
+      default:
+      {
+        return "119";
+      }
+    }
+  } else {
+    switch (vid) {
+      case 120n:
+      {
+        return "120";
+      }
+      case 121n:
+      {
+        return "121";
+      }
+      case 122n:
+      {
+        return "122";
+      }
+      case 123n:
+      {
+        return "123";
+      }
+      case 124n:
+      {
+        return "124";
+      }
+      case 125n:
+      {
+        return "125";
+      }
+      case 126n:
+      {
+        return "126";
+      }
+      default:
+      {
+        return "127";
+      }
+    }
+  }
+}
+
+/** Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`. */
+// local
+/** @param {bigint} vid @returns {string} */
+function xaAirLNumStr(vid) {
+  if (((vid < 0n) || (vid >= 128n))) {
+    return numberToString(vid);
+  } else if ((vid >= 64n)) {
+    return xaAirLNumStrHi(vid);
+  } else if ((vid < 32n)) {
+    if ((vid < 16n)) {
+      if ((vid < 8n)) {
+        switch (vid) {
+          case 0n:
+          {
+            return "0";
+          }
+          case 1n:
+          {
+            return "1";
+          }
+          case 2n:
+          {
+            return "2";
+          }
+          case 3n:
+          {
+            return "3";
+          }
+          case 4n:
+          {
+            return "4";
+          }
+          case 5n:
+          {
+            return "5";
+          }
+          case 6n:
+          {
+            return "6";
+          }
+          default:
+          {
+            return "7";
+          }
+        }
+      } else {
+        switch (vid) {
+          case 8n:
+          {
+            return "8";
+          }
+          case 9n:
+          {
+            return "9";
+          }
+          case 10n:
+          {
+            return "10";
+          }
+          case 11n:
+          {
+            return "11";
+          }
+          case 12n:
+          {
+            return "12";
+          }
+          case 13n:
+          {
+            return "13";
+          }
+          case 14n:
+          {
+            return "14";
+          }
+          default:
+          {
+            return "15";
+          }
+        }
+      }
+    } else if ((vid < 24n)) {
+      switch (vid) {
+        case 16n:
+        {
+          return "16";
+        }
+        case 17n:
+        {
+          return "17";
+        }
+        case 18n:
+        {
+          return "18";
+        }
+        case 19n:
+        {
+          return "19";
+        }
+        case 20n:
+        {
+          return "20";
+        }
+        case 21n:
+        {
+          return "21";
+        }
+        case 22n:
+        {
+          return "22";
+        }
+        default:
+        {
+          return "23";
+        }
+      }
+    } else {
+      switch (vid) {
+        case 24n:
+        {
+          return "24";
+        }
+        case 25n:
+        {
+          return "25";
+        }
+        case 26n:
+        {
+          return "26";
+        }
+        case 27n:
+        {
+          return "27";
+        }
+        case 28n:
+        {
+          return "28";
+        }
+        case 29n:
+        {
+          return "29";
+        }
+        case 30n:
+        {
+          return "30";
+        }
+        default:
+        {
+          return "31";
+        }
+      }
+    }
+  } else if ((vid < 48n)) {
+    if ((vid < 40n)) {
+      switch (vid) {
+        case 32n:
+        {
+          return "32";
+        }
+        case 33n:
+        {
+          return "33";
+        }
+        case 34n:
+        {
+          return "34";
+        }
+        case 35n:
+        {
+          return "35";
+        }
+        case 36n:
+        {
+          return "36";
+        }
+        case 37n:
+        {
+          return "37";
+        }
+        case 38n:
+        {
+          return "38";
+        }
+        default:
+        {
+          return "39";
+        }
+      }
+    } else {
+      switch (vid) {
+        case 40n:
+        {
+          return "40";
+        }
+        case 41n:
+        {
+          return "41";
+        }
+        case 42n:
+        {
+          return "42";
+        }
+        case 43n:
+        {
+          return "43";
+        }
+        case 44n:
+        {
+          return "44";
+        }
+        case 45n:
+        {
+          return "45";
+        }
+        case 46n:
+        {
+          return "46";
+        }
+        default:
+        {
+          return "47";
+        }
+      }
+    }
+  } else if ((vid < 56n)) {
+    switch (vid) {
+      case 48n:
+      {
+        return "48";
+      }
+      case 49n:
+      {
+        return "49";
+      }
+      case 50n:
+      {
+        return "50";
+      }
+      case 51n:
+      {
+        return "51";
+      }
+      case 52n:
+      {
+        return "52";
+      }
+      case 53n:
+      {
+        return "53";
+      }
+      case 54n:
+      {
+        return "54";
+      }
+      default:
+      {
+        return "55";
+      }
+    }
+  } else {
+    switch (vid) {
+      case 56n:
+      {
+        return "56";
+      }
+      case 57n:
+      {
+        return "57";
+      }
+      case 58n:
+      {
+        return "58";
+      }
+      case 59n:
+      {
+        return "59";
+      }
+      case 60n:
+      {
+        return "60";
+      }
+      case 61n:
+      {
+        return "61";
+      }
+      case 62n:
+      {
+        return "62";
+      }
+      default:
+      {
+        return "63";
+      }
+    }
+  }
+}
+
 /** Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set. */
 function xaAirLFreshValLoop(pfx, vid, used) {
-  const cand = (pfx + numberToString(vid));
-  if ((al_bool(used.has(cand)) === null)) {
+  const cand = (pfx + xaAirLNumStr(vid));
+  if (((used === null) || (al_bool(used.has(cand)) === null))) {
     return cons(cand, al_wrap((vid + 1n)));
   } else {
     return xaAirLFreshValLoop(pfx, al_wrap((vid + 1n)), used);
@@ -1556,19 +2145,29 @@ function xaAirLRetGuardsFromType(rawret) {
 
 /** Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`. */
 function xaAirLLetBindName(b) {
-  if ((!(pairp(b) && al_truthy(xaAirProperListP(b))))) {
+  if ((!pairp(b))) {
     return null;
-  } else if (((xaListLen(b) === 2n) && symbolp(head(b)))) {
-    return [symbolToString(head(b)), nth(1n, b)];
-  } else if (((xaListLen(b) === 2n) &&
-    pairp(head(b)) &&
-    al_truthy(xaAirProperListP(head(b))) &&
-    symbolp(head(head(b))))) {
-    return [symbolToString(head(head(b))), nth(1n, b)];
-  } else if (((xaListLen(b) === 3n) && symbolp(head(b)) && al_truthy(xaAirLBangSymP(nth(1n, b))))) {
-    return [symbolToString(head(b)), nth(2n, b)];
   } else {
-    return null;
+    const b1 = tail(b);
+    if ((!pairp(b1))) {
+      return null;
+    } else {
+      const b2 = tail(b1);
+      const hd = head(b);
+      if ((b2 === null)) {
+        if (symbolp(hd)) {
+          return [symbolToString(hd), head(b1)];
+        } else if ((pairp(hd) && symbolp(head(hd)) && al_truthy(xaAirProperListP(tail(hd))))) {
+          return [symbolToString(head(hd)), head(b1)];
+        } else {
+          return null;
+        }
+      } else if ((pairp(b2) && (tail(b2) === null) && symbolp(hd) && al_truthy(xaAirLBangSymP(head(b1))))) {
+        return [symbolToString(hd), head(b2)];
+      } else {
+        return null;
+      }
+    }
   }
 }
 
@@ -2350,6 +2949,16 @@ function xaAirLBuildMvCandSet(defs, acc) {
   }
 }
 
+/** Last proper element of non-empty list `xs` without reversing. */
+// local
+function xaAirLLastCar(xs) {
+  if (pairp(tail(xs))) {
+    return xaAirLLastCar(tail(xs));
+  } else {
+    return head(xs);
+  }
+}
+
 /** Filter unannotated definitions down to those whose bodies can potentially return multiple values. */
 function xaAirLFilterMvDefs(defs, mvSet, fnRetMap, acc) {
   if ((defs === null)) {
@@ -2361,7 +2970,8 @@ function xaAirLFilterMvDefs(defs, mvSet, fnRetMap, acc) {
     if ((al_truthy(isMain) || al_truthy(hasRet))) {
       return xaAirLFilterMvDefs(tail(defs), mvSet, fnRetMap, acc);
     } else {
-      const lastB = head(reverse(nth(4n, d)));
+      const b = nth(4n, d);
+      const lastB = (pairp(b) ? xaAirLLastCar(b) : null);
       const env0 = xaAirLSeedParamNamesSet(nth(9n, d), new Map());
       const keep = xaAirLExprCanMvLoop([[sym("tail"), lastB, env0, null]], mvSet, fnRetMap);
       return xaAirLFilterMvDefs(tail(defs), mvSet, fnRetMap, (al_truthy(keep) ? cons(d, acc) : acc));
@@ -4197,9 +4807,9 @@ function xaAirLGkExpand(gk) {
   }
 }
 
-/** True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`). */
+/** True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`). */
 function xaAirLIntKindP(k) {
-  return (al_equal(k, "fix") || al_equal(k, "bigint"));
+  return (al_equal(k, "fix") || (al_equal(k, "bigint") || al_equal(k, "int")));
 }
 
 /**

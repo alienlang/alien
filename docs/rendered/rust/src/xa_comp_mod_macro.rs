@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 220 fns, 0 structs | 19 effectful]
+// [Alien pure view (rust) | 221 fns, 0 structs | 20 effectful]
 // effects: xa-jit-call=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2781,7 +2781,14 @@ fn xa_umac_sym_in_rmeta_p(s: Val, rmeta: Val) -> Val {
         let cand = (if (c < 60) { (!((al_at(rmeta, 1) & al_wrap((1 << (c & 63)))) == 0)) } else { (if (c < 120) { (!((al_at(rmeta, 2) & al_wrap((1 << (al_wrap((c - 60)) & 63)))) == 0)) } else { (if (c < 128) { (!((al_at(rmeta, 3) & al_wrap((1 << (al_wrap((c - 120)) & 63)))) == 0)) } else { al_at(rmeta, 4) }) }) });
         if al_truthy(&(cand)) {
             let rset = al_at(rmeta, 0);
-            al_or(xa_sb_has_p(raw, rset), || xa_sb_has_p(string_downcase(raw), rset))
+            al_or(
+                xa_sb_has_p(raw, rset),
+                || if al_truthy(&(xa_str_has_upper_p(raw, 0, n))) {
+                    xa_sb_has_p(string_downcase(raw), rset)
+                } else {
+                    None
+                }
+            )
         } else {
             None
         }
@@ -2793,12 +2800,13 @@ fn xa_umac_sym_in_rmeta_p(s: Val, rmeta: Val) -> Val {
 fn xa_umac_mentions_fast_spine(x: Val, rem: Val, rmeta: Val) -> Val {
     if pairp(x) {
         let hd = head(x);
+        let tl = tail(x);
         if pairp(hd) {
-            xa_umac_mentions_fast_spine(hd, cons(tail(x), rem), rmeta)
+            xa_umac_mentions_fast_spine(hd, (if tl.is_none() { rem } else { cons(tl, rem) }), rmeta)
         } else if (symbolp(hd) && al_truthy(&(xa_umac_sym_in_rmeta_p(hd, rmeta)))) {
             true
         } else {
-            xa_umac_mentions_fast_spine(tail(x), rem, rmeta)
+            xa_umac_mentions_fast_spine(tl, rem, rmeta)
         }
     } else if (symbolp(x) && al_truthy(&(xa_umac_sym_in_rmeta_p(x, rmeta)))) {
         true
@@ -3440,12 +3448,7 @@ pub fn xa_umac_collect_noncand_syms(forms: Val, cmap: Val, dups: Val, acc: Val) 
     if forms.is_none() {
         acc
     } else {
-        let f = head(forms);
-        if al_truthy(&(xa_umac_is_prunable_cand_p(f, cmap, dups))) {
-            xa_umac_collect_noncand_syms(tail(forms), cmap, dups, acc)
-        } else {
-            xa_umac_collect_noncand_syms(tail(forms), cmap, dups, xa_umac_all_syms_in_loop(vec![f], cmap, acc))
-        }
+        xa_umac_syms_in_next(forms, cmap, dups, xa_umac_cmap_syms(map_keys(cmap), HashMap::new()), acc)
     }
 }
 
@@ -4668,6 +4671,31 @@ pub fn xa_mod_localize_gen_privs(forms: Val, pm: Val) -> Val {
     xa_mod_localize_priv_defs(forms, pm, None)
 }
 
+/// Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+// local
+// !caps: !jit
+fn xa_expand_user_macros_safe_body(forms0: Val, allow_stash: Val, ifm: Val) -> Val {
+    let pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
+    let hasm = nth(0, pr);
+    let mforms = nth(1, pr);
+    let start_id = nth(2, pr);
+    let imp_unqual = nth(3, pr);
+    let scope = nth(4, pr);
+    let zero_mg = nth(5, pr);
+    let res = xa_umac_run_pass_core_gm(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual, (if al_truthy(&(zero_mg)) { HashMap::new() } else { None }));
+    if head(res).is_none() {
+        res
+    } else {
+        let out0 = nth(0, tail(res));
+        let hset = nth(1, tail(res));
+        let out1 = (if al_truthy(&(hasm)) { xa_mod_enforce_privs(xa_mh_strip(out0)) } else { out0 });
+        let _chk = xa_check_no_internal_ops_opts(out1, allow_stash);
+        let _msc = xa_umac_chk_scope_traits(out1, scope);
+        let out = xa_umac_prune_dead_helpers(out1, hset);
+        cons(true, cons(out, xa_umac_out_privmap(hasm, out0)))
+    }
+}
+
 /// Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 /// dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 /// `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
@@ -4676,25 +4704,7 @@ pub fn xa_expand_user_macros_safe_opts(forms0: Val, allow_stash: Val, ifm: Val) 
     if (xa_umac_scan_mf_top(forms0, None, None)).is_none() {
         cons(true, cons(forms0, None))
     } else {
-        let pr = xa_umac_prep_opts(forms0, allow_stash, ifm);
-        let hasm = nth(0, pr);
-        let mforms = nth(1, pr);
-        let start_id = nth(2, pr);
-        let imp_unqual = nth(3, pr);
-        let scope = nth(4, pr);
-        let zero_mg = nth(5, pr);
-        let res = xa_umac_run_pass_core_gm(mforms, start_id, 0, None, None, xa_umac_total_fuel(), ifm, None, imp_unqual, (if al_truthy(&(zero_mg)) { HashMap::new() } else { None }));
-        if head(res).is_none() {
-            res
-        } else {
-            let out0 = nth(0, tail(res));
-            let hset = nth(1, tail(res));
-            let out1 = (if al_truthy(&(hasm)) { xa_mod_enforce_privs(xa_mh_strip(out0)) } else { out0 });
-            let _chk = xa_check_no_internal_ops_opts(out1, allow_stash);
-            let _msc = xa_umac_chk_scope_traits(out1, scope);
-            let out = xa_umac_prune_dead_helpers(out1, hset);
-            cons(true, cons(out, xa_umac_out_privmap(hasm, out0)))
-        }
+        xa_expand_user_macros_safe_body(forms0, allow_stash, ifm)
     }
 }
 
@@ -4803,7 +4813,7 @@ pub fn xa_expand_user_macros_pm(forms0: Val, allow_stash: Val, ifm: Val) -> Val 
     if (xa_umac_scan_mf_top(forms1, None, None)).is_none() {
         cons(forms1, spm)
     } else {
-        let r = xa_expand_user_macros_safe_opts(forms1, allow_stash, ifm);
+        let r = xa_expand_user_macros_safe_body(forms1, allow_stash, ifm);
         if al_truthy(&(head(r))) {
             cons(
                 xa_nt_desugar_forms(head(tail(r))),

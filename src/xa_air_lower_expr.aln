@@ -816,7 +816,7 @@
     m
     (let* ((k (car ks))
            (sig (xa-sb-get-val k fn-sigs)))
-      (xa-air-l-fnsigs-retmap-keys (cdr ks) fn-sigs (xa-sb-put k (nth 1 sig) m)))))
+      (xa-air-l-fnsigs-retmap-keys (cdr ks) fn-sigs (if (pairp sig) (xa-sb-put k (nth 1 sig) m) m)))))
 
 ;; Project the module `fn-sigs` table down to a `name -> retcnt` map for return-arity inference.
 (def xa-air-l-fnsigs-to-retmap (fn-sigs)
@@ -1994,33 +1994,42 @@
                (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
                  (nth 0 st) (nth 1 st) (nth 2 st))))))))))
 
-;; Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
-;; `rt_fbip_map_put` and zero per-block helper tuple allocations.
-(def- xa-air-l-build-blks-u (raw-blks (blk-id i64) loophdr self-tgt blk-acc bparams (cur-b i64) insts (i i64) (ni i64) dsts iop ifacts (valtbl !map) valord-rev (vid i64) (blkidx !map))
+;; Drain multi-destination instruction `dsts` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
+(def- xa-air-l-build-blks-md (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) insts (i i64) (ni i64) dsts iop ifacts (valtbl !map) valord-rev (vid i64) (blkidx !map))
+  (if (pairp dsts)
+    (let ((d (car dsts)))
+      (xa-air-l-build-blks-md raw-blks blk-id lh-tgt blk-acc cur-b insts i ni (cdr dsts) iop ifacts
+        (put valtbl (car d) (list vid (car (cdr d)) ifacts cur-b (fx- i 1) iop))
+        (cons (car d) valord-rev) (fx+ vid 1) blkidx))
+    (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts i ni valtbl valord-rev vid blkidx)))
+
+;; Drain block parameters `bparams` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
+(def- xa-air-l-build-blks-bp (raw-blks (blk-id i64) lh-tgt blk-acc bparams (cur-b i64) insts (ni i64) (valtbl !map) valord-rev (vid i64) (blkidx !map))
+  (if (pairp bparams)
+    (let ((p (car bparams)))
+      (xa-air-l-build-blks-bp raw-blks blk-id lh-tgt blk-acc (cdr bparams) cur-b insts ni
+        (put valtbl (car p) (list vid (car (cdr p)) (nth 2 p) cur-b -1 "param"))
+        (cons (car p) valord-rev) (fx+ vid 1) blkidx))
+    (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts 0 ni valtbl valord-rev vid blkidx)))
+
+;; Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: 12-arg hot per-instruction loop (`(fx< i ni)` first)
+;; with `bparams` and rare multi-dst split to sibling tail-recursive helpers to cut stack spills and branches.
+(def- xa-air-l-build-blks-u (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) insts (i i64) (ni i64) (valtbl !map) valord-rev (vid i64) (blkidx !map))
   (cond
-    ((pairp dsts)
-     (let ((d (car dsts)))
-       (xa-air-l-build-blks-u raw-blks blk-id loophdr self-tgt blk-acc nil cur-b insts i ni (cdr dsts) iop ifacts
-         (put valtbl (car d) (list vid (car (cdr d)) ifacts cur-b (fx- i 1) iop))
-         (cons (car d) valord-rev) (fx+ vid 1) blkidx)))
-    ((pairp bparams)
-     (let ((p (car bparams)))
-       (xa-air-l-build-blks-u raw-blks blk-id loophdr self-tgt blk-acc (cdr bparams) cur-b insts i ni nil nil nil
-         (put valtbl (car p) (list vid (car (cdr p)) (nth 2 p) cur-b -1 "param"))
-         (cons (car p) valord-rev) (fx+ vid 1) blkidx)))
     ((fx< i ni)
      (let* ((ins (vec-ref insts i))
-            (ds (xa-air-inst-dsts ins)))
+            (isv (vecp ins))
+            (ds (if isv (vec-ref ins 1) (xa-air-inst-dsts ins))))
        (if (null ds)
-         (xa-air-l-build-blks-u raw-blks blk-id loophdr self-tgt blk-acc nil cur-b insts (fx+ i 1) ni nil nil nil valtbl valord-rev vid blkidx)
-         (let ((op (xa-air-inst-op ins))
-               (facts (xa-air-inst-facts ins))
+         (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts (fx+ i 1) ni valtbl valord-rev vid blkidx)
+         (let ((op (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
+               (facts (if isv (vec-ref ins 4) (xa-air-inst-facts ins)))
                (d0 (car ds)))
            (if (null (cdr ds))
-             (xa-air-l-build-blks-u raw-blks blk-id loophdr self-tgt blk-acc nil cur-b insts (fx+ i 1) ni nil nil nil
+             (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts (fx+ i 1) ni
                (put valtbl (car d0) (list vid (car (cdr d0)) facts cur-b i op))
                (cons (car d0) valord-rev) (fx+ vid 1) blkidx)
-             (xa-air-l-build-blks-u raw-blks blk-id loophdr self-tgt blk-acc nil cur-b insts (fx+ i 1) ni ds op facts valtbl valord-rev vid blkidx))))))
+             (xa-air-l-build-blks-md raw-blks blk-id lh-tgt blk-acc cur-b insts (fx+ i 1) ni ds op facts valtbl valord-rev vid blkidx))))))
     ((null raw-blks)
      (list (reverse blk-acc) valtbl (reverse valord-rev) blkidx))
     (t
@@ -2034,16 +2043,18 @@
             (insts-vec (xa-air-list-to-vec (if (pairp r2) (car r2) nil)))
             (term (if (pairp r3) (car r3) nil))
             (battrs0 (car r4))
-            (battrs (if (and loophdr (equal bname self-tgt)) (cons "loop-header" battrs0) battrs0))
-            (blk (xa-air-mk-blk blk-id bname bps insts-vec term battrs)))
-       (xa-air-l-build-blks-u (cdr raw-blks) (fx+ blk-id 1) loophdr self-tgt
-         (cons blk blk-acc) bps blk-id insts-vec 0 (vec-len insts-vec) nil nil nil
-         valtbl valord-rev vid (put blkidx bname blk-id))))))
+            (battrs (if (and (not (null lh-tgt)) (equal bname lh-tgt)) (cons "loop-header" battrs0) battrs0))
+            (blk (xa-air-mk-blk blk-id bname bps insts-vec term battrs))
+            (nv (vec-len insts-vec))
+            ((bidx1 !map) (put blkidx bname blk-id)))
+       (if (pairp bps)
+         (xa-air-l-build-blks-bp (cdr raw-blks) (fx+ blk-id 1) lh-tgt (cons blk blk-acc) bps blk-id insts-vec nv valtbl valord-rev vid bidx1)
+         (xa-air-l-build-blks-u (cdr raw-blks) (fx+ blk-id 1) lh-tgt (cons blk blk-acc) blk-id insts-vec 0 nv valtbl valord-rev vid bidx1))))))
 
 ;; Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 ;; building `valtbl`, `valord`, and `blkidx`.
 (def xa-air-l-build-blks-loop (raw-blks blk-id loophdr self-tgt blk-acc valtbl valord-rev vid blkidx)
-  (xa-air-l-build-blks-u raw-blks blk-id loophdr self-tgt blk-acc nil blk-id nil 0 0 nil nil nil
+  (xa-air-l-build-blks-u raw-blks blk-id (if loophdr self-tgt nil) blk-acc blk-id nil 0 0
     (if (fx= (map-len valtbl) 0) (map) (xa-air-copy-to-umap (map-keys valtbl) valtbl (map))) valord-rev vid
     (if (fx= (map-len blkidx) 0) (map) (xa-air-copy-to-umap (map-keys blkidx) blkidx (map)))))
 
@@ -2162,6 +2173,12 @@
   (let ((rcc (xa-air-l-rcc-of (xa-air-l-st-fn st) (xa-air-l-st-fnsigs st))))
     (if (null rcc) "val" (cdr rcc))))
 
+;; Populate reserved SSA parameter-name set using in-place `!map` without allocating an unused identity env map.
+(def- xa-air-l-seed-param-used (params (used !map)) -> !map
+  (if (null params)
+    used
+    (xa-air-l-seed-param-used (cdr params) (put used (car (car params)) t))))
+
 ;; Lower one top-level function definition into a complete AIR-H function record, including parameter
 ;; guards, body lowering, and block finalization.
 (def xa-air-l-lower-def (def-item st)
@@ -2174,10 +2191,12 @@
          (pguards (nth 6 def-item))
          (rguards (nth 7 def-item))
          (raw-pnames (nth 9 def-item))
-         (fbip-pnames (if (fx> (xa-list-len def-item) 10) (nth 10 def-item) nil))
-         (kst (if (fx> (xa-list-len def-item) 11) (nth 11 def-item) nil)))
+         (dlen (xa-list-len def-item))
+         (plen (xa-list-len params))
+         (fbip-pnames (if (fx> dlen 10) (nth 10 def-item) nil))
+         (kst (if (fx> dlen 11) (nth 11 def-item) nil)))
     (cond
-      ((fx> (xa-list-len params) 1030)
+      ((fx> plen 1030)
        (cons (xa-air-err (cat "air-lower: Too many function parameters (max 1030) in " fname)) st))
       ((fx> retcnt 8)
        (cons (xa-air-err "values: more than 8 return values not supported") st))
@@ -2189,14 +2208,15 @@
               (has-pguards (xa-air-l-has-nonnil-p pguards))
               (use-body0 (or has-pguards raw-p (xa-air-l-params-have-facts-p params)))
               (self-tgt (if use-body0 "body_0" "entry"))
-              (sq (xa-air-l-scan-setq-names body))
+              (sqm (get (xa-air-l-st-fnsigs st) 0))
+              (sqh (if (mapp sqm) (xa-sb-get-val fname sqm) nil))
+              (sq (cond ((eq sqh t) nil) ((not (null sqh)) sqh) (t (xa-air-l-scan-setq-names body))))
               (root (xa-air-l-dual-root fname (xa-air-l-st-fnsigs st)))
               (s1 (xa-air-l-s1-plan root body params raw-pnames ptys sq is-main))
-              (eu0 (xa-air-l-seed-param-env params (map) (map)))
-              (used0 (cdr eu0))
-              (st0 (xa-air-l-st-reset-fn st fname (xa-list-len params) retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
+              (used0 (xa-air-l-seed-param-used params (map)))
+              (st0 (xa-air-l-st-reset-fn st fname plen retcnt used0 caps rguards self-tgt (if has-pguards pguards nil)))
               (st0b (xa-air-l-st-set-opts st0 (xa-air-l-st-pureclop st0) is-main sq root))
-              (st0a (if (fx> (xa-list-len def-item) 13) (xa-air-l-st-set-dbg st0b (nth 13 def-item)) st0b))
+              (st0a (if (fx> dlen 13) (xa-air-l-st-set-dbg st0b (nth 13 def-item)) st0b))
               (st-ent (xa-air-l-open-blk "entry" eparams nil st0a))
               (prep (if (not use-body0)
                       (let ((eu (xa-air-l-seed-param-env-mut params raw-pnames (map) used0 st-ent)))
@@ -2208,7 +2228,7 @@
                                       (list (list 'blk-ref "body_0" (xa-air-l-map-vars gvars nil)))
                                       nil nil)
                                     (cdr gr)))
-                             (bvr (xa-air-l-fresh-vals-loop "bp_" (xa-list-len params) st1 nil))
+                             (bvr (xa-air-l-fresh-vals-loop "bp_" plen st1 nil))
                              (bpnames (car bvr))
                              (bxr (if raw-p (xa-air-l-rcc-box-names bpnames ptys (cdr bvr) nil) (cons bpnames (cdr bvr))))
                              (st2 (cdr bxr))

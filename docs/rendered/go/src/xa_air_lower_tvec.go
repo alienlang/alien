@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 274 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 283 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -368,9 +382,14 @@ func xaAirH2lTvecLoadRaw(ek any, xOp any, uiOp any, constK any, st any) any {
 // `f64-unbox-map`; narrow integers ('i32/'u8) sign/zero-extend directly to fixnums without an
 // overflow branch.
 func xaAirH2lEmitTvecRef(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
-	if (alTruthy(inb) && alTruthy(known) && (!(constK == nil)) && (!(alEq(ek, alSym("i64"))))) {
+	if (alTruthy(inb) &&
+		alTruthy(known) &&
+		(!(constK == nil)) &&
+		((!(alEq(ek, alSym("i64")))) || alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(st))))) {
 		er := xaAirH2lTvecLoadRaw(ek, xOp, nil, constK, st)
-		if alEq(ek, alSym("f64")) {
+		if alEq(ek, alSym("i64")) {
+			return xaWordU64PutMap(dst, alHead(er), true, alTail(er))
+		} else if alEq(ek, alSym("f64")) {
 			return alTail(xaAirH2lBoxF64To(alHead(er), dst, facts, attrs, alTail(er)))
 		} else if alEq(ek, alSym("f32")) {
 			wr := xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), alHead(er)}}, alTail(er))
@@ -481,7 +500,7 @@ func xaAirH2lTvecRefFinish(ek any, rtn any, xOp any, iOp any, er any, sblk any, 
 // Emit the checked form of a typed element read (`xa-air-h2l-emit-tvec-ref`), skipping the bounds comparison when
 // `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
 func xaAirH2lEmitTvecRefChk(ek any, rtn any, xOp any, iOp any, known any, constK any, knownFix any, inb any, dst any, facts any, attrs any, st any) any {
-	if alTruthy(xaAirH2lTvecTrapP(ek, rtn, known, attrs)) {
+	if alTruthy(xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st)) {
 		return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
 	} else {
 		return xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st)
@@ -490,11 +509,21 @@ func xaAirH2lEmitTvecRefChk(ek any, rtn any, xOp any, iOp any, known any, constK
 
 // True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
 // receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
-// `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
+// `fxuse` proves an `h.fx.*` consumer or `elide-u64` elides the box for a `u64` consumer.
 // local
-func xaAirH2lTvecTrapP(ek any, rtn any, known any, attrs any) any {
+func xaAirH2lTvecTrapP(ek any, rtn any, known any, attrs any, dst any, st any) any {
 	return alAnd(
-		((!(alEq(ek, alSym("i64")))) || (!(xaAirVGetAttr(attrs, "fxuse") == nil))),
+		alOr(
+			(!(alEq(ek, alSym("i64")))),
+			func() any {
+				return alOr(
+					(!(xaAirVGetAttr(attrs, "fxuse") == nil)),
+					func() any {
+						return xaSbHasP(dst, xaAirH2lStElideu64(st))
+					},
+				)
+			},
+		),
 		func() any {
 			return alOr(known, func() any { return (!(alEqual(rtn, "rt_b_at"))) })
 		},
@@ -715,6 +744,8 @@ func xaAirH2lTvecRefFinishTr(ek any, er any, dst any, facts any, attrs any, st a
 	} else if alEq(ek, alSym("f32")) {
 		wr := xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", []any{[]any{alSym("var"), alHead(er)}}, st)
 		return alTail(xaAirH2lBoxF64To(alHead(wr), dst, facts, attrs, alTail(wr)))
+	} else if (alEq(ek, alSym("i64")) && alTruthy(xaSbHasP(dst, xaAirH2lStElideu64(st)))) {
+		return xaWordU64PutMap(dst, alHead(er), true, st)
 	} else if alEq(ek, alSym("i64")) {
 		src := xaAirH2lStSrc(st)
 		brt := xaAirH2lEnsureTypeTrapBlk("int", src, st)
@@ -861,6 +892,25 @@ func xaAirH2lEmitPackedSetStore(ek any, v any, iVar any, x any, knownX any, fail
 			nil,
 			alTail(lane),
 		)
+	} else if (alEq(ek, alSym("i64")) &&
+		alEq(xaAirVOpTag(x), alSym("var")) &&
+		alTruthy(xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st))) &&
+		(!(xaWordU64LookupSigned(x, st) == nil))) {
+		return xaAirH2lEmitFacts(
+			nil,
+			"l.storex",
+			[]any{
+				[]any{alSym("imm-type"), ty},
+				v,
+				[]any{alSym("var"), iVar},
+				[]any{alSym("imm-i"), sc},
+				[]any{alSym("imm-i"), 11},
+				[]any{alSym("var"), xaWordU64LookupSigned(x, st)},
+			},
+			nil,
+			nil,
+			st,
+		)
 	} else {
 		s6 := func() any { if alTruthy(knownX) { return st }; return xaAirH2lEmitFixGuard(x, fail, src, st) }()
 		xw := xaAirH2lEmitFresh("i64", "l.val.bits", []any{x}, s6)
@@ -941,6 +991,15 @@ func xaAirH2lEmitPackedSet(ek any, args any, knownV any, knownI any, knownX any,
 	idx := nth(2, args)
 	x := nth(3, args)
 	uvX := func() any { if alTruthy(xaAirH2lTvecFloatP(ek)) { return xaAirH2lLookupUnboxedF64(x, st) }; return nil }()
+	u64X := func() any {
+		if (alEq(ek, alSym("i64")) &&
+			alEq(xaAirVOpTag(x), alSym("var")) &&
+			alTruthy(xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st)))) {
+			return xaWordU64LookupSigned(x, st)
+		} else {
+			return nil
+		}
+	}()
 	bitsP := xaAirH2lTvecBitsIdxP(ek)
 	src := xaAirH2lStSrc(st)
 	slow := xaAirH2lFreshBlk(st)
@@ -1034,6 +1093,19 @@ func xaAirH2lEmitPackedSet(ek any, args any, knownV any, knownI any, knownX any,
 	ret := func() any {
 		if (!(uvX == nil)) {
 			bx := xaAirH2lBoxF64To(uvX, nil, nil, nil, s9)
+			return xaAirH2lEmitFresh(
+				"val",
+				"call.rt",
+				[]any{nth(0, args), v, idx, []any{alSym("var"), alHead(bx)}},
+				alTail(bx),
+			)
+		} else if (!(u64X == nil)) {
+			bx := xaAirH2lEmitFresh(
+				"val",
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_w1d_i64_to_val"}, []any{alSym("var"), u64X}},
+				s9,
+			)
 			return xaAirH2lEmitFresh(
 				"val",
 				"call.rt",
@@ -1460,29 +1532,10 @@ func xaAirWproofScanBlks(blocks any, b any, nb any, valtbl any, subst any, lenof
 	}
 }
 
-// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
-// substitution, length map, and dense successor vector are computed once before any relation or path query.
+// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs dag-rnv)` of an AIR-H function; the
+// substitution, length map, dense successor vector, and DAG rank vector are computed once before any query.
 func xaAirWproofHInfo(fn any) any {
-	blocks := xaAirFnBlocks(fn)
-	nb := alLen(blocks)
-	valtbl := xaAirFnValtbl(fn)
-	subst := xaAirWproofSubstOf(fn)
-	lenof := xaAirWproofScanLenofBlks(blocks, 0, nb, valtbl, subst, map[any]any{})
-	cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
-	preds := nth(0, cr)
-	return []any{
-		fn,
-		blocks,
-		valtbl,
-		subst,
-		lenof,
-		preds,
-		nth(1, cr),
-		nth(2, cr),
-		-1,
-		map[any]any{},
-		xaAirWproofSuccsV(preds, 0, nb, xaAirMkVecFill(nb, nil)),
-	}
+	return xaAirWproofHInfoOpts(fn, true, true)
 }
 
 // Exact Pillar C normal form of AIR-H operand `op` in the function of analysis record `fi`, or nil.
@@ -1892,34 +1945,180 @@ func xaAirWproofBlkSites(blocks any, b any, nb any, names any, acc any) any {
 	}
 }
 
+// Scan `insts[i..n)` collecting module call sites and witness-source bitmask (1: `h.num.eq`, 2: len ctor, 4: callee in `nm`).
+// local
+func xaAirWproofInstSitesFl(insts any, i int64, n int64, b int64, names any, nm any, acc any, fl int64) any {
+	if (i >= n) {
+		return alCons(acc, fl)
+	} else {
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		args := xaAirInstArgs(ins)
+		cn := func() any { if (alEqual(op, "call") || alEqual(op, "call.u")) { return xaAirVCalleeName(args) }; return nil }()
+		hit := alAnd(
+			stringp(cn),
+			func() any {
+				return alAnd(
+					xaSbHasP(cn, names),
+					func() any {
+						return alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))
+					},
+				)
+			},
+		)
+		f1 := func() any {
+			if alEqual(op, "h.num.eq") {
+				return (fl | 1)
+			} else if (alEqual(op, "h.vec.new") ||
+				(alEqual(op, "call.rt") &&
+					pairp(args) &&
+					alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
+					alTruthy(xaAirWproofMakeRtP(alStr(xaAirVOpArg1(alHead(args))))))) {
+				return (fl | 2)
+			} else {
+				return fl
+			}
+		}()
+		f2 := func() any { if (alTruthy(hit) && ((f1 & 4) == 0) && (!(alGet(nm, cn) == nil))) { return (f1 | 4) }; return f1 }()
+		return xaAirWproofInstSitesFl(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			names,
+			nm,
+			func() any { if alTruthy(hit) { return alCons([]any{b, i, cn, alTail(args)}, acc) }; return acc }(),
+			f2,
+		)
+	}
+}
+
+// Scan blocks `b..nb-1` collecting `(sites . flags)` in one pass for `xa-air-wproof-fn-sites`.
+// local
+func xaAirWproofBlkSitesFl(blocks any, b int64, nb int64, names any, nm any, acc any, fl int64) any {
+	if (b >= nb) {
+		return alCons(reverse(acc), fl)
+	} else {
+		blk := alVecRef(blocks, b)
+		insts := xaAirBlkInsts(blk)
+		r := xaAirWproofInstSitesFl(insts, 0, alLen(insts), b, names, nm, acc, fl)
+		a1 := alHead(r)
+		f1 := alTail(r)
+		term := xaAirBlkTerm(blk)
+		top := func() any {
+			if (term == nil) {
+				return ""
+			} else {
+				o := xaAirTermOp(term)
+				if stringp(o) {
+					return o
+				} else {
+					return alStr(o)
+				}
+			}
+		}()
+		targs := func() any { if (term == nil) { return nil }; return xaAirTermArgs(term) }()
+		cn := func() any { if (alEqual(top, "tailcall") || alEqual(top, "tailcall.u")) { return xaAirVCalleeName(targs) }; return nil }()
+		hit := alAnd(
+			stringp(cn),
+			func() any {
+				return alAnd(
+					xaSbHasP(cn, names),
+					func() any {
+						return alEq(xaAirVOpTag(alHead(targs)), alSym("imm-sym"))
+					},
+				)
+			},
+		)
+		f2 := func() any { if (alTruthy(hit) && ((f1 & 4) == 0) && (!(alGet(nm, cn) == nil))) { return (f1 | 4) }; return f1 }()
+		return xaAirWproofBlkSitesFl(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			names,
+			nm,
+			func() any { if alTruthy(hit) { return alCons([]any{b, -1, cn, alTail(targs)}, a1) }; return a1 }(),
+			f2,
+		)
+	}
+}
+
+// Attach nil facts to every site in `ss` when the caller has neither W1/W2 length sources nor any shape-needing callee.
+// local
+func xaAirWproofNilSites(ss any, acc any) any {
+	if (ss == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(ss)
+		return xaAirWproofNilSites(
+			alTail(ss),
+			alCons([]any{alVecRef(s, 0), alVecRef(s, 1), alVecRef(s, 2), alVecRef(s, 3), nil}, acc),
+		)
+	}
+}
+
 // Sites of one function with their W1/W2 facts: `(vec b i callee args facts)`; `nm` maps a callee to the `shape`
 // facts its struct guards need (xa-air-wproof-shape-needs).
 func xaAirWproofFnSites(fn any, names any, nm any) any {
 	blocks := xaAirFnBlocks(fn)
-	ss := xaAirWproofBlkSites(blocks, 0, alLen(blocks), names, nil)
+	sr := xaAirWproofBlkSitesFl(blocks, 0, alLen(blocks), names, nm, nil, 0)
+	ss := alHead(sr)
+	fl := alTail(sr)
 	if (ss == nil) {
 		return nil
+	} else if (fl == 0) {
+		return xaAirWproofNilSites(ss, nil)
 	} else {
-		fi := xaAirWproofHInfo(fn)
-		ins := xaAirWproofRelsWalk(fi, alVecRef(fi, 6), nil, map[any]any{})
-		return xaAirWproofSitesFacts(fi, ss, ins, nm, nil)
+		hasEq := (!((fl & 1) == 0))
+		hasLen := (!((fl & 3) == 0))
+		hasSh := (!((fl & 4) == 0))
+		fi := xaAirWproofHInfoOpts(fn, hasEq, hasSh)
+		ins := func() any { if alTruthy(hasEq) { return xaAirWproofRelsWalk(fi, alVecRef(fi, 6), nil, map[any]any{}) }; return map[any]any{} }()
+		return xaAirWproofSitesFactsFl(fi, ss, ins, nm, hasLen, nil)
 	}
 }
 
-// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
-// declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
-func xaAirWproofSitesFacts(fi any, ss any, ins any, nm any, acc any) any {
+// Attach the W1/W2 facts of each site of `ss`, skipping length solving when `has-len` is nil and skipping `shape-raw`
+// when the callee declares no struct shape needs in `nm`.
+// local
+func xaAirWproofSitesFactsFl(fi any, ss any, ins any, nm any, hasLen any, acc any) any {
 	if (ss == nil) {
 		return reverse(acc)
 	} else {
 		s := alHead(ss)
 		cneeds := alGet(nm, alVecRef(s, 2))
-		fs := xaAirWproofSiteFactsOpt(fi, alVecRef(s, 0), alVecRef(s, 1), alVecRef(s, 3), ins, nil, true)
-		return xaAirWproofSitesFacts(
+		fs := func() any {
+			if alTruthy(hasLen) {
+				return xaAirWproofSiteFactsOpt(
+					fi,
+					alVecRef(s, 0),
+					alVecRef(s, 1),
+					alVecRef(s, 3),
+					ins,
+					nil,
+					(!(cneeds == nil)),
+				)
+			} else if (cneeds == nil) {
+				return nil
+			} else {
+				return xaAirWproofShapeRaw(
+					fi,
+					xaAirWproofArgRoots(alVecRef(s, 3), alVecRef(fi, 3), nil),
+					nil,
+					alVecRef(s, 0),
+					alVecRef(s, 1),
+					0,
+					nil,
+				)
+			}
+		}()
+		return xaAirWproofSitesFactsFl(
 			fi,
 			alTail(ss),
 			ins,
 			nm,
+			hasLen,
 			alCons([]any{
 				alVecRef(s, 0),
 				alVecRef(s, 1),
@@ -1929,6 +2128,12 @@ func xaAirWproofSitesFacts(fi any, ss any, ins any, nm any, acc any) any {
 			}, acc),
 		)
 	}
+}
+
+// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+// declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
+func xaAirWproofSitesFacts(fi any, ss any, ins any, nm any, acc any) any {
+	return xaAirWproofSitesFactsFl(fi, ss, ins, nm, true, acc)
 }
 
 // Candidate entry facts per callee: the intersection of the facts of every site that witnesses at least one, over
@@ -2283,37 +2488,89 @@ func xaAirWproofSiteKey(b any, i any) any {
 	return alCat(alStr(b), alCat(":", alStr(i)))
 }
 
+// True when `fs` already holds at least one raw `("shape" "*" ...)` site atom set.
+// local
+func xaAirWproofHasRawShapeP(fs any) any {
+	if (fs == nil) {
+		return nil
+	} else if (alTruthy(xaAirWproofShapeP(alTail(alHead(fs)))) && alEqual(nth(1, alTail(alHead(fs))), "*")) {
+		return true
+	} else {
+		return xaAirWproofHasRawShapeP(alTail(fs))
+	}
+}
+
+// True when any site in `ss` calls a callee present in twin map `tw`.
+// local
+func xaAirWproofSitesHitTwP(ss any, tw any) any {
+	if (ss == nil) {
+		return nil
+	} else if alHas(tw, alVecRef(alHead(ss), 2)) {
+		return true
+	} else {
+		return xaAirWproofSitesHitTwP(alTail(ss), tw)
+	}
+}
+
 // Retargeted sites of one body: map `"b:i"` -> `(twin wits)` for each site of `ss` whose callee has a twin
 // (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
 // `gefs` and parameters `cps`, only when the entry reaches the site kill-free in the twin's record `fi`) contain every entry fact of that
 // twin, a `shape` entry fact by containment of its atoms.
 func xaAirWproofRetarget(ss any, tw any, gefs any, cps any, subst any, fi any, acc any) any {
+	return xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, nil, acc)
+}
+
+// `xa-air-wproof-retarget` with lazy `shape-raw` fallback via `fn` if a W3 twin carries a shape fact for a non-`nm` callee.
+// local
+func xaAirWproofRetargetFnOpt(ss any, tw any, gefs any, cps any, subst any, fi any, fn any, acc any) any {
 	if (ss == nil) {
 		return acc
 	} else {
 		s := alHead(ss)
 		efs := alGet(tw, alVecRef(s, 2))
-		roots := func() any { if (efs == nil) { return nil }; return xaAirWproofArgRoots(alVecRef(s, 3), subst, nil) }()
-		w3 := func() any {
-			if ((efs == nil) ||
-				(gefs == nil) ||
-				(!(alTruthy(xaAirWproofKfP(fi, map[any]any{}, 0, -1, alVecRef(s, 0), alVecRef(s, 1)))))) {
-				return nil
-			} else {
-				return xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, map[any]any{}), nil)
-			}
-		}()
-		have0 := xaAirWproofFactsUnion(alVecRef(s, 4), w3)
-		have := xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, nil))
-		return xaAirWproofRetarget(
-			alTail(ss),
-			tw,
-			gefs,
-			cps,
-			subst,
-			fi,
-			func() any { if (pairp(efs) && alTruthy(xaAirWproofFactsSubP(efs, have))) { return alPut(acc, xaAirWproofSiteKey(alVecRef(s, 0), alVecRef(s, 1)), []any{xaAirWproofTwinName(alVecRef(s, 2)), xaAirWproofWits(efs, alVecRef(s, 4), nil)}) }; return acc }(),
-		)
+		if (efs == nil) {
+			return xaAirWproofRetargetFnOpt(alTail(ss), tw, gefs, cps, subst, fi, fn, acc)
+		} else {
+			roots := xaAirWproofArgRoots(alVecRef(s, 3), subst, nil)
+			w3 := func() any {
+				if ((gefs == nil) ||
+					(!(alTruthy(xaAirWproofKfP(fi, map[any]any{}, 0, -1, alVecRef(s, 0), alVecRef(s, 1)))))) {
+					return nil
+				} else {
+					return xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0, map[any]any{}), nil)
+				}
+			}()
+			sfs0 := alVecRef(s, 4)
+			sfs := func() any {
+				if ((!(fn == nil)) &&
+					alTruthy(xaAirWproofAnyShapeP(efs)) &&
+					(!alTruthy(xaAirWproofHasRawShapeP(sfs0)))) {
+					return xaAirWproofShapeRaw(
+						func() any { if (fi == nil) { return xaAirWproofHInfo(fn) }; return fi }(),
+						roots,
+						nil,
+						alVecRef(s, 0),
+						alVecRef(s, 1),
+						0,
+						sfs0,
+					)
+				} else {
+					return sfs0
+				}
+			}()
+			have0 := xaAirWproofFactsUnion(sfs, w3)
+			have := xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, nil))
+			return xaAirWproofRetargetFnOpt(
+				alTail(ss),
+				tw,
+				gefs,
+				cps,
+				subst,
+				fi,
+				fn,
+				func() any { if alTruthy(xaAirWproofFactsSubP(efs, have)) { return alPut(acc, xaAirWproofSiteKey(alVecRef(s, 0), alVecRef(s, 1)), []any{xaAirWproofTwinName(alVecRef(s, 2)), xaAirWproofWits(efs, sfs, nil)}) }; return acc }(),
+			)
+		}
 	}
 }
 
@@ -2334,23 +2591,49 @@ func xaAirWproofWits(efs any, w12 any, acc any) any {
 	}
 }
 
-// Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`.
+// Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
+// no call targeting `tw`.
 func xaAirWproofAllSites(sl any, fm any, tw any, acc any) any {
 	if (sl == nil) {
 		return acc
 	} else {
 		f := alHead(alHead(sl))
 		ss := alTail(alHead(sl))
-		fn := alGet(fm, f)
-		subst := func() any { if (ss == nil) { return map[any]any{} }; return xaAirWproofSubstOf(fn) }()
-		gefs := alGet(tw, f)
-		a1 := alPut(acc, f, xaAirWproofRetarget(ss, tw, nil, nil, subst, nil, map[any]any{}))
-		return xaAirWproofAllSites(
-			alTail(sl),
-			fm,
-			tw,
-			func() any { if (gefs == nil) { return a1 }; return alPut(a1, xaAirWproofTwinName(f), xaAirWproofRetarget(ss, tw, gefs, xaAirFnParams(fn), subst, xaAirWproofHInfo(fn), map[any]any{})) }(),
-		)
+		if (!(alTruthy(xaAirWproofSitesHitTwP(ss, tw)))) {
+			return xaAirWproofAllSites(alTail(sl), fm, tw, acc)
+		} else {
+			fn := alGet(fm, f)
+			subst := xaAirWproofSubstOf(fn)
+			gefs := alGet(tw, f)
+			bm := xaAirWproofRetargetFnOpt(ss, tw, nil, nil, subst, nil, fn, map[any]any{})
+			a1 := func() any { if (alLen(bm) > 0) { return alPut(acc, f, bm) }; return acc }()
+			return xaAirWproofAllSites(
+				alTail(sl),
+				fm,
+				tw,
+				func() any {
+					if (gefs == nil) {
+						return a1
+					} else {
+						tm := xaAirWproofRetargetFnOpt(
+							ss,
+							tw,
+							gefs,
+							xaAirFnParams(fn),
+							subst,
+							xaAirWproofHInfo(fn),
+							fn,
+							map[any]any{},
+						)
+						if (alLen(tm) > 0) {
+							return alPut(a1, xaAirWproofTwinName(f), tm)
+						} else {
+							return a1
+						}
+					}
+				}(),
+			)
+		}
 	}
 }
 
@@ -2513,23 +2796,6 @@ func xaAirWproofAssemble(fns any, tw any, sm any, live any, accf any, tbl any) a
 	}
 }
 
-// Twins reachable only through W3 (a strongly connected component entered from outside by W2): up to `k` rounds
-// that intersect, per callee still without a twin, the W1/W2/W3 facts of its sites inside the bodies of the twins
-// `tw` already picked, and add the callees whose fitting facts pass the trial.
-func xaAirWproofW3Rounds(sl any, fm any, dk any, tw any, k any, nm any) any {
-	if (k <= 0) {
-		return tw
-	} else {
-		em := xaAirWproofW3Cands(sl, fm, tw, map[any]any{}, nm)
-		ntw := func() any { if (alLen(em) == 0) { return tw }; return xaAirWproofPickTwins(mapKeys(em), em, fm, dk, tw) }()
-		if (alLen(ntw) == alLen(tw)) {
-			return tw
-		} else {
-			return xaAirWproofW3Rounds(sl, fm, dk, ntw, alWrap((k - 1)), nm)
-		}
-	}
-}
-
 // Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
 // in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
 func xaAirWproofW3Cands(sl any, fm any, tw any, em any, nm any) any {
@@ -2635,28 +2901,6 @@ func xaAirWproofSiteLists(fns any, names any, nm any, acc any) any {
 			nm,
 			alCons(alCons(xaAirFnName(alHead(fns)), xaAirWproofFnSites(alHead(fns), names, nm)), acc),
 		)
-	}
-}
-
-// Certification on final AIR-H functions `fns`: `(fns' . table)` with the live twins inserted, or nil when no twin
-// survives (no fact certified, no trial gain, or no site enters it).
-func xaAirWproofAnalyze(fns any, dk any) any {
-	fm := xaAirWproofFnMap(fns, map[any]any{})
-	nm := xaAirWproofNeedsMap(fns, map[any]any{})
-	sl := xaAirWproofSiteLists(fns, fm, nm, nil)
-	em := xaAirWproofEntryFacts(sl, map[any]any{})
-	tw0 := func() any { if (alLen(em) == 0) { return map[any]any{} }; return xaAirWproofPickTwins(mapKeys(em), em, fm, dk, map[any]any{}) }()
-	tw := func() any { if (alLen(tw0) == 0) { return tw0 }; return xaAirWproofW3Rounds(sl, fm, dk, tw0, 4, nm) }()
-	if (alLen(tw) == 0) {
-		return nil
-	} else {
-		sm := xaAirWproofAllSites(sl, fm, tw, map[any]any{})
-		live := xaAirWproofLive(mapKeys(fm), sm, map[any]any{})
-		if (alLen(live) == 0) {
-			return nil
-		} else {
-			return xaAirWproofAssemble(fns, tw, sm, live, nil, map[any]any{})
-		}
 	}
 }
 
@@ -2810,39 +3054,84 @@ func xaAirWproofFinalH(fns any, dk any) any {
 	}
 }
 
-// Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
-// with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
-// certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
-func xaAirWproofCertifyFns(fns any, dataKinds any) any {
-	names := xaAirWproofFnMap(fns, map[any]any{})
-	if (!(alTruthy(xaAirWproofPreP(fns, names)))) {
-		return alCons(fns, dataKinds)
+// W3 rounds starting from Stage-A `sl-w` and `tw0`, computing site lists only for twins not already in `sl-w`.
+// When `k` hits 0, still populate `sl` for any twins newly picked in the final round so their call sites retarget.
+// local
+func xaAirWproofW3RoundsInc(sl any, slM any, fm any, dk any, tw any, k any, nm any) any {
+	sl1 := xaAirWproofSlAddTwins(mapKeys(tw), fm, nm, slM, sl)
+	if (k <= 0) {
+		return alCons(tw, sl1)
 	} else {
-		fns1 := xaAirWproofFinalH(fns, dataKinds)
-		r := xaAirWproofAnalyze(fns1, dataKinds)
-		if (r == nil) {
-			return alCons(fns, dataKinds)
+		slM1 := xaAirWproofSlKeys(sl1, map[any]any{})
+		em := xaAirWproofW3Cands(sl1, fm, tw, map[any]any{}, nm)
+		ntw := func() any { if (alLen(em) == 0) { return tw }; return xaAirWproofPickTwins(mapKeys(em), em, fm, dk, tw) }()
+		if (alLen(ntw) == alLen(tw)) {
+			return alCons(tw, sl1)
 		} else {
-			return alCons(alHead(r), xaSbPut(xaAirWproofTblKey(), alTail(r), dataKinds))
+			return xaAirWproofW3RoundsInc(sl1, slM1, fm, dk, ntw, alWrap((k - 1)), nm)
 		}
 	}
 }
 
-// Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
-// already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
-func xaAirWproofCertifyFnsOpt(fns any, dataKinds any) any {
-	names := xaAirWproofFnMap(fns, map[any]any{})
-	if (!(alTruthy(xaAirWproofPreP(fns, names)))) {
+// Two-stage lazy certifier: finalizes only potential witness callers and struct-guard functions first, then only
+// candidate loop-kernel callees in `em`, reusing Stage-A `nm`, `sl-w`, and `tw0` if any twin survives trial.
+// local
+func xaAirWproofCertifyCore(fns any, dataKinds any, keepFin any) any {
+	fm0 := xaAirWproofFnMapU(fns, map[any]any{})
+	sfsM := xaAirWproofStructSet(fns, map[any]any{})
+	hasSt := (alLen(sfsM) > 0)
+	sp := xaAirWproofStageASplit(fns, fm0, sfsM, hasSt, nil, nil, nil)
+	stg := nth(0, sp)
+	wcs := nth(1, sp)
+	sfs := nth(2, sp)
+	if (wcs == nil) {
 		return alCons(fns, dataKinds)
 	} else {
-		fns1 := xaAirWproofFinalH(fns, dataKinds)
-		r := xaAirWproofAnalyze(fns1, dataKinds)
-		if (r == nil) {
-			return alCons(fns1, dataKinds)
+		finA := xaAirWproofFinalH(stg, dataKinds)
+		finM0 := xaAirWproofFnMapU(finA, map[any]any{})
+		nm := func() any { if (sfs == nil) { return map[any]any{} }; return xaAirWproofNeedsMap(xaAirWproofLookupFns(sfs, finM0, nil), map[any]any{}) }()
+		slW := xaAirWproofSiteLists(xaAirWproofLookupFns(wcs, finM0, nil), fm0, nm, nil)
+		em := xaAirWproofEntryFacts(slW, map[any]any{})
+		if (alLen(em) == 0) {
+			return alCons(func() any { if alTruthy(keepFin) { return xaAirWproofMergeFinal(fns, finM0, nil) }; return fns }(), dataKinds)
 		} else {
-			return alCons(alHead(r), xaSbPut(xaAirWproofTblKey(), alTail(r), dataKinds))
+			eks := xaAirWproofFreeKeys(mapKeys(em), fm0, nil)
+			pc := xaAirWproofPickCands(eks, fm0, finM0, nil)
+			finM1 := func() any { if (pc == nil) { return finM0 }; return xaAirWproofFnMapAdd(xaAirWproofFinalH(pc, dataKinds), finM0) }()
+			tw0 := xaAirWproofPickTwins(eks, em, finM1, dataKinds, map[any]any{})
+			if (alLen(tw0) == 0) {
+				return alCons(func() any { if alTruthy(keepFin) { return xaAirWproofMergeFinal(fns, finM1, nil) }; return fns }(), dataKinds)
+			} else {
+				rest := xaAirWproofUnfinalized(fns, finM1, nil)
+				finM2 := func() any { if (rest == nil) { return finM1 }; return xaAirWproofFnMapAdd(xaAirWproofFinalH(rest, dataKinds), finM1) }()
+				fns1 := xaAirWproofMergeFinal(fns, finM2, nil)
+				wr := xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, map[any]any{}), finM2, dataKinds, tw0, 4, nm)
+				tw := alHead(wr)
+				sl := alTail(wr)
+				sm := xaAirWproofAllSites(sl, finM2, tw, map[any]any{})
+				live := xaAirWproofLive(mapKeys(finM2), sm, map[any]any{})
+				if (alLen(live) == 0) {
+					return alCons(func() any { if alTruthy(keepFin) { return fns1 }; return fns }(), dataKinds)
+				} else {
+					r := xaAirWproofAssemble(fns1, tw, sm, live, nil, map[any]any{})
+					return alCons(alHead(r), xaSbPut(xaAirWproofTblKey(), alTail(r), dataKinds))
+				}
+			}
 		}
 	}
+}
+
+// Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
+// with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
+// certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
+func xaAirWproofCertifyFns(fns any, dataKinds any) any {
+	return xaAirWproofCertifyCore(fns, dataKinds, nil)
+}
+
+// Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains any
+// already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on them.
+func xaAirWproofCertifyFnsOpt(fns any, dataKinds any) any {
+	return xaAirWproofCertifyCore(fns, dataKinds, true)
 }
 
 // True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper).
@@ -3135,44 +3424,50 @@ func xaAirWproofRefsBlks(blocks any, b any, nb any, tbl any, bases any) any {
 func xaAirWproofRefsInsts(insts any, i any, n any, tbl any, bases any) any {
 	if (i >= n) {
 		return nil
-	} else if alTruthy(func() any {
-		ins := alVecRef(insts, i)
-		return alAnd(
-			func() any {
-				o := alStr(xaAirInstOp(ins))
-				return (alEqual(o, "call") || alEqual(o, "call.u"))
-			}(),
-			func() any {
-				return xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirInstArgs(ins)), tbl, bases)
-			},
-		)
-	}()) {
-		return true
 	} else {
-		return xaAirWproofRefsInsts(insts, alWrap((i + 1)), n, tbl, bases)
+		ins := alVecRef(insts, i)
+		isv := vecp(ins)
+		o0 := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
+		o := func() any { if stringp(o0) { return o0 }; return alStr(o0) }()
+		if ((alEqual(o, "call") || alEqual(o, "call.u")) &&
+			alTruthy(xaAirWproofCertCalleeP(
+				xaAirVCalleeName(func() any { if alTruthy(isv) { return alVecRef(ins, 3) }; return xaAirInstArgs(ins) }()),
+				tbl,
+				bases,
+			))) {
+			return true
+		} else {
+			return xaAirWproofRefsInsts(insts, alWrap((i + 1)), n, tbl, bases)
+		}
 	}
 }
 
 // True when callee name `cn` is a twin of the table `tbl` or, with `bases`, a base the table gave a twin. A user
 // function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
 func xaAirWproofCertCalleeP(cn any, tbl any, bases any) any {
-	e := func() any { if stringp(cn) { return xaSbGetVal(cn, tbl) }; return nil }()
-	return alAnd(
-		(!(e == nil)),
-		func() any {
-			return alOr(
-				alEq(alVecRef(e, 0), alSym("twin")),
-				func() any {
-					return alAnd(
-						bases,
-						func() any {
-							return (alEq(alVecRef(e, 0), alSym("base")) && stringp(alVecRef(e, 4)))
-						},
-					)
-				},
-			)
-		},
-	)
+	if ((!stringp(cn)) ||
+		((bases == nil) &&
+			(!((alLen(cn) >= 8) && (alAt(cn, 0) == 95) && alTruthy(stringEqAt(cn, 0, "__air_u_")))))) {
+		return nil
+	} else {
+		e := xaSbGetVal(cn, tbl)
+		return alAnd(
+			(!(e == nil)),
+			func() any {
+				return alOr(
+					alEq(alVecRef(e, 0), alSym("twin")),
+					func() any {
+						return alAnd(
+							bases,
+							func() any {
+								return (alEq(alVecRef(e, 0), alSym("base")) && stringp(alVecRef(e, 4)))
+							},
+						)
+					},
+				)
+			},
+		)
+	}
 }
 
 // First step of the H2L funnel (xa-air-h2l-fn-with-data): with no certificate table every claim is inert and no site
@@ -3456,8 +3751,9 @@ func xaAirWproofVecSubtagP(k any) any {
 	return (numberp(k) && ((k == 104) || (k == 56) || (k == 88) || (k == 136) || (k == 184) || (k == 248)))
 }
 
-// Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1`.
-func xaAirWproofLPdefs(blocks any, b any, nb any, acc any) any {
+// Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`.
+// !unique: acc: !map, -> !map
+func xaAirWproofLPdefs(blocks any, b any, nb any, acc map[any]any) map[any]any {
 	if (b >= nb) {
 		return acc
 	} else {
@@ -3471,7 +3767,8 @@ func xaAirWproofLPdefs(blocks any, b any, nb any, acc any) any {
 }
 
 // Definitions of the parameters `ps` (position `j` on) of block `b`.
-func xaAirWproofLPdefPs(ps any, b any, j any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaAirWproofLPdefPs(ps any, b any, j any, acc map[any]any) map[any]any {
 	if (ps == nil) {
 		return acc
 	} else {
@@ -3479,13 +3776,14 @@ func xaAirWproofLPdefPs(ps any, b any, j any, acc any) any {
 			alTail(ps),
 			b,
 			alWrap((j + 1)),
-			xaSbPut(xaAirVParamName(alHead(ps)), alCons(b, j), acc),
+			alPut(acc, xaAirVParamName(alHead(ps)), alCons(b, j)),
 		)
 	}
 }
 
-// Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1`.
-func xaAirWproofLEdges(blocks any, b any, nb any, acc any) any {
+// Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1` using in-place `!map`.
+// !unique: acc: !map, -> !map
+func xaAirWproofLEdges(blocks any, b any, nb any, acc map[any]any) map[any]any {
 	if (b >= nb) {
 		return acc
 	} else {
@@ -3500,17 +3798,15 @@ func xaAirWproofLEdges(blocks any, b any, nb any, acc any) any {
 }
 
 // Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`.
-func xaAirWproofLEdgeOps(ops any, b any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaAirWproofLEdgeOps(ops any, b any, acc map[any]any) map[any]any {
 	if (ops == nil) {
 		return acc
 	} else {
 		o := alHead(ops)
 		if alEq(xaAirVOpTag(o), alSym("blk-ref")) {
-			return xaAirWproofLEdgeOps(
-				alTail(ops),
-				b,
-				xaSbPut(nth(1, o), alCons(alCons(b, nth(2, o)), xaSbGetVal(nth(1, o), acc)), acc),
-			)
+			k := nth(1, o)
+			return xaAirWproofLEdgeOps(alTail(ops), b, alPut(acc, k, alCons(alCons(b, nth(2, o)), alGet(acc, k))))
 		} else if (pairp(o) && alEq(alHead(o), alSym("sw-arm"))) {
 			return xaAirWproofLEdgeOps(alCons(nth(2, o), alTail(ops)), b, acc)
 		} else {
@@ -3525,6 +3821,20 @@ func xaAirWproofLInfo(fn any) any {
 	nb := alLen(blocks)
 	cr := xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn))
 	preds := nth(0, cr)
+	rpo := nth(1, cr)
+	sm := xaAirWproofSuccsV(preds, 0, nb, xaAirMkVecFill(nb, nil))
+	dagRnv := func() any {
+		if (nb <= xaAirOptDenseCap()) {
+			rnv := xaAirOptRpoRank(rpo, nb)
+			if alTruthy(xaAirWproofDagP(sm, rnv, 0, nb)) {
+				return rnv
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}()
 	return []any{
 		fn,
 		blocks,
@@ -3532,11 +3842,12 @@ func xaAirWproofLInfo(fn any) any {
 		xaAirWproofSubstOf(fn),
 		alCons(xaAirWproofLPdefs(blocks, 0, nb, map[any]any{}), xaAirWproofLEdges(blocks, 0, nb, map[any]any{})),
 		preds,
-		nth(1, cr),
+		rpo,
 		nth(2, cr),
 		-1,
 		map[any]any{},
-		xaAirWproofSuccsV(preds, 0, nb, xaAirMkVecFill(nb, nil)),
+		sm,
+		dagRnv,
 	}
 }
 
@@ -3554,6 +3865,7 @@ func xaAirWproofFiAt(fi any, b any) any {
 		b,
 		alVecRef(fi, 9),
 		func() any { if (alLen(fi) > 10) { return alVecRef(fi, 10) }; return nil }(),
+		func() any { if (alLen(fi) > 11) { return alVecRef(fi, 11) }; return nil }(),
 	}
 }
 
@@ -3571,6 +3883,7 @@ func xaAirWproofFiWs(fi any, ws any) any {
 		alVecRef(fi, 8),
 		ws,
 		func() any { if (alLen(fi) > 10) { return alVecRef(fi, 10) }; return nil }(),
+		func() any { if (alLen(fi) > 11) { return alVecRef(fi, 11) }; return nil }(),
 	}
 }
 
@@ -5020,22 +5333,46 @@ func xaAirWproofSuccsV(preds any, b int64, nb int64, sm []any) []any {
 	}
 }
 
+// Dense `!i64-vec` forward reachability marking `seen` on push so each block enters `work` at most once.
+// local
+// !unique: seen: !i64-vec
+func xaAirWproofReachVPush(ns any, work any, nbr []any, seen []int64, acc any) any {
+	if pairp(ns) {
+		y := alHead(ns)
+		if (alVecRef(seen, y) == 0) {
+			return xaAirWproofReachVPush(alTail(ns), alCons(y, work), nbr, i64VecSet(seen, y, 1), alCons(y, acc))
+		} else {
+			return xaAirWproofReachVPush(alTail(ns), work, nbr, seen, acc)
+		}
+	} else if (work == nil) {
+		return alCons(seen, acc)
+	} else {
+		return xaAirWproofReachVPush(alVecRef(nbr, alHead(work)), alTail(work), nbr, seen, acc)
+	}
+}
+
 // Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
 // local
 // !unique: seen: !i64-vec
 func xaAirWproofReachV(work any, nbr []any, seen []int64, acc any) any {
-	if (work == nil) {
-		return alCons(seen, acc)
-	} else if (!(alVecRef(seen, alHead(work)) == 0)) {
-		return xaAirWproofReachV(alTail(work), nbr, seen, acc)
+	return xaAirWproofReachVPush(work, nil, nbr, seen, acc)
+}
+
+// Dense `!i64-vec` backward reachability marking `seen` on push through predecessor map `nbr`.
+// local
+// !unique: seen: !i64-vec, -> !i64-vec
+func xaAirWproofReachMPush(ns any, work any, nbr any, seen []int64) []int64 {
+	if pairp(ns) {
+		y := alHead(ns)
+		if (alVecRef(seen, y) == 0) {
+			return xaAirWproofReachMPush(alTail(ns), alCons(y, work), nbr, i64VecSet(seen, y, 1))
+		} else {
+			return xaAirWproofReachMPush(alTail(ns), work, nbr, seen)
+		}
+	} else if (work == nil) {
+		return seen
 	} else {
-		x := alHead(work)
-		return xaAirWproofReachV(
-			xaAppendFast(alVecRef(nbr, x), alTail(work)),
-			nbr,
-			i64VecSet(seen, x, 1),
-			alCons(x, acc),
-		)
+		return xaAirWproofReachMPush(alGet(nbr, alHead(work)), alTail(work), nbr, seen)
 	}
 }
 
@@ -5043,14 +5380,7 @@ func xaAirWproofReachV(work any, nbr []any, seen []int64, acc any) any {
 // local
 // !unique: seen: !i64-vec, -> !i64-vec
 func xaAirWproofReachM(work any, nbr any, seen []int64) []int64 {
-	if (work == nil) {
-		return seen
-	} else if (!(alVecRef(seen, alHead(work)) == 0)) {
-		return xaAirWproofReachM(alTail(work), nbr, seen)
-	} else {
-		x := alHead(work)
-		return xaAirWproofReachM(xaAppendFast(alGet(nbr, x), alTail(work)), nbr, i64VecSet(seen, x, 1))
-	}
+	return xaAirWproofReachMPush(work, nil, nbr, seen)
 }
 
 // True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
@@ -5082,32 +5412,37 @@ func xaAirWproofKfP(fi any, own any, q any, j any, p any, upto any) any {
 	if (alTruthy(direct) && (!(alTruthy(xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), pn))))) {
 		return nil
 	} else {
-		sm := func() any { if ((alLen(fi) > 10) && vecp(alVecRef(fi, 10))) { return alVecRef(fi, 10) }; return xaAirWproofSuccsV(alVecRef(fi, 5), 0, nb, xaAirMkVecFill(nb, nil)) }()
-		qsuccs := alVecRef(sm, q)
-		if (qsuccs == nil) {
+		dr := func() any { if (alLen(fi) > 11) { return alVecRef(fi, 11) }; return nil }()
+		if ((!(dr == nil)) && (alVecRef(dr, q) >= 0) && (alVecRef(dr, q) >= alVecRef(dr, p))) {
 			return direct
 		} else {
-			fwr := xaAirWproofReachV(qsuccs, sm, i64VecMake(nb, 0), nil)
-			around := (!(alVecRef(alHead(fwr), p) == 0))
-			if (!alTruthy(around)) {
+			sm := func() any { if ((alLen(fi) > 10) && vecp(alVecRef(fi, 10))) { return alVecRef(fi, 10) }; return xaAirWproofSuccsV(alVecRef(fi, 5), 0, nb, xaAirMkVecFill(nb, nil)) }()
+			qsuccs := alVecRef(sm, q)
+			if (qsuccs == nil) {
 				return direct
 			} else {
-				return alAnd(
-					xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), alLen(qis)),
-					func() any {
-						return alAnd(
-							xaAirWproofKfInstsP(fi, own, pis, 0, pn),
-							func() any {
-								return xaAirWproofMidKfV(
-									fi,
-									own,
-									alTail(fwr),
-									xaAirWproofReachM(alGet(alVecRef(fi, 5), p), alVecRef(fi, 5), i64VecMake(nb, 0)),
-								)
-							},
-						)
-					},
-				)
+				fwr := xaAirWproofReachV(qsuccs, sm, i64VecMake(nb, 0), nil)
+				around := (!(alVecRef(alHead(fwr), p) == 0))
+				if (!alTruthy(around)) {
+					return direct
+				} else {
+					return alAnd(
+						xaAirWproofKfInstsP(fi, own, qis, alWrap((j + 1)), alLen(qis)),
+						func() any {
+							return alAnd(
+								xaAirWproofKfInstsP(fi, own, pis, 0, pn),
+								func() any {
+									return xaAirWproofMidKfV(
+										fi,
+										own,
+										alTail(fwr),
+										xaAirWproofReachM(alGet(alVecRef(fi, 5), p), alVecRef(fi, 5), i64VecMake(nb, 0)),
+									)
+								},
+							)
+						},
+					)
+				}
 			}
 		}
 	}

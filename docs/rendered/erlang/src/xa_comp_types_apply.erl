@@ -1193,32 +1193,43 @@ xa_gtyp_apply_call_val(Hn, ArgsOrig, ArgVals0, Env, State, Dyn) ->
                         St0 = al_at(State, 3),
                         Isinf = al_at(State, 6),
                         Ghit = xa_gtyp_raw_signature(Hn, State),
+                        IsSp = xa_gtyp_std_poly_p(Hn),
+                        Ustd = case al_truthy(IsSp) of
+                            true ->
+                                ((not al_null(al_at(State, 13))) andalso
+                                    (not al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))));
+                            false -> nil
+                        end,
+                        IsUfn = case al_truthy(IsSp) of
+                            true -> nil;
+                            false ->
+                                case (not (Ghit =:= nil orelse Ghit =:= [])) of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        xa_sb_has_p(Hn, Funs)
+                                end
+                        end,
                         case al_truthy(xa_gtrec_op_site_p(
                             Hn,
                             Argc,
                             ArgsOrig,
                             ArgVals,
-                            case al_truthy(xa_gtyp_std_poly_p(Hn)) of
-                                true ->
-                                    ((not al_null(al_at(State, 13))) andalso
-                                        (not al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))));
-                                false ->
-                                    case Ghit of
-                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                        _ ->
-                                            xa_sb_has_p(Hn, Funs)
-                                    end
+                            case al_truthy(IsSp) of
+                                true -> Ustd;
+                                false -> IsUfn
                             end,
                             al_car(Dyn)
                         )) of
                             true -> _Sl = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
                             xa_gtyp_rec_upd_keep_neg(Hn, ArgVals, xa_gtrec_op(Hn, ArgsOrig, ArgVals, State, Dyn), State);
-                            false -> case (al_truthy(xa_gtyp_std_poly_p(Hn)) andalso
-                                (al_null(al_at(State, 13)) orelse al_null(xa_sb_get_val((" ?user_std:" ++ Hn), St0))) andalso
+                            false -> case (al_truthy(IsSp) andalso
+                                (not al_truthy(Ustd)) andalso
                                 al_truthy(xa_gtyp_rawsig_untyped_p(Ghit))) of
                                 true -> _Sl_1 = xa_gtyp_chk_strict_lam_args(ArgsOrig, nil, State, Dyn),
                                 xa_gtyp_eval_std_poly(Hn, Argc, ArgsOrig, ArgVals, State, Dyn);
-                                false -> case (al_truthy(Ghit) orelse al_truthy(xa_sb_has_p(Hn, Funs))) of
+                                false -> case (al_truthy(IsUfn) orelse
+                                    (al_truthy(IsSp) andalso
+                                        ((not (Ghit =:= nil orelse Ghit =:= [])) orelse al_truthy(xa_sb_has_p(Hn, Funs))))) of
                                     true -> xa_gtyp_apcv_user(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc, Ghit, Curfn, Ft2, St0, Isinf);
                                     false -> xa_gtyp_apcv_bi(Hn, ArgsOrig, ArgVals, Env, State, Dyn, Argc)
                                 end
@@ -2539,13 +2550,19 @@ xa_gtyp_eval_uniq(Args, Env, Kstk, State, Dyn) ->
 %% Fast zero-frame evaluator for atomic arguments (literals and non-scheme local variables); returns `('ok . typ)` or `nil`.
 xa_gtyp_try_atom_val(E, Lex) ->
     case (E =:= nil orelse E =:= []) of
-        true -> al_cons(ok, "nil");
+        true -> [ok | "nil"];
         false -> case is_float(E) of
-            true -> al_cons(ok, "f64");
+            true -> [ok | "f64"];
             false -> case is_number(E) of
-                true -> al_cons(ok, xa_gtyp_int_lit_type(E));
+                true -> case al_truthy(xa_fixnum_fits(E)) of
+                    true -> [ok | "i64"];
+                    false -> case ((E >= -9223372036854775808) andalso (E =< 9223372036854775807)) of
+                        true -> [ok];
+                        false -> [ok | "int"]
+                    end
+                end;
                 false -> case is_list(E) of
-                    true -> al_cons(ok, "str");
+                    true -> [ok | "str"];
                     false -> case is_atom(E) of
                         true -> Nm = al_str(E),
                         Bh = xa_avl_get(Nm, Lex),
@@ -2553,10 +2570,13 @@ xa_gtyp_try_atom_val(E, Lex) ->
                             true -> Typ = al_cdr(Bh),
                             case ((is_list(Typ) andalso Typ =/= []) andalso (al_car(Typ) =:= "poly")) of
                                 true -> nil;
-                                false -> al_cons(ok, Typ)
+                                false -> case (Typ =:= nil orelse Typ =:= []) of
+                                    true -> [ok];
+                                    false -> al_cons(ok, Typ)
+                                end
                             end;
                             false -> case (E =:= true) of
-                                true -> al_cons(ok, "bool");
+                                true -> [ok | "bool"];
                                 false -> nil
                             end
                         end;

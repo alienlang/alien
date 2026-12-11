@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 100 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 101 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -272,8 +272,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -397,7 +396,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -509,6 +513,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_gtyp_chk_push_all(auto xs, auto env, auto exp_, auto rem);
 [[nodiscard]] AlVal xa_gtyp_infer_one(auto fn, auto params, auto body, auto ptypes, auto sktmap, auto funs, auto ft2, auto st0, auto mset, auto grtbl, auto wlim, auto w);
 [[nodiscard]] AlVal xa_gtyp_infer_names_idx(auto names, auto funs, auto gidx, auto acc);
+[[nodiscard]] AlVal xa_gtyp_cg_walk(auto x, auto stk, auto info, int64_t fid, auto acc, auto selfr, AlMap nsym, AlMap seen, AlMap deps, AlMap selfs);
 [[nodiscard]] AlVal xa_gtyp_chk_defuns_idx(auto names, auto funs, auto ft2, auto st0, auto has_gen, auto gidx, auto midx, auto tpidx, auto efidx, auto fnidx, auto msets, auto grtbl, auto wlim, auto w);
 [[nodiscard]] AlVal xa_gtyp_infer_mod(auto names, auto eligible, auto funs, auto ft2, auto st0, auto has_gen, auto msets, auto wlim, auto f1);
 [[nodiscard]] AlVal xa_typ_chk_defuns(auto names, auto funs, auto ftypes, auto stypes, auto msets);
@@ -637,7 +642,35 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           return xa_gtyp_cont("future", env, kstk, state, dyn);
         }
       } else if (al_equal(xar_case_k, al_sym("if"))) {
-        if (al_equal(xa_list_len(args), int64_t{3})) {
+        if (al_is_null(args)) {
+          return xa_gtyp_cont(nullptr, env, kstk, state, dyn);
+        } else if (!al_is_pair(al_tail(args))) {
+          return xa_gtyp_eval(
+            al_head(args),
+            env,
+            al_cons(std::vector<AlVal>{
+              int64_t{4},
+              xa_gtyp_push_pairs_env(al_tail(args), env),
+              nullptr,
+              nullptr,
+            }, kstk),
+            state,
+            dyn
+          );
+        } else if (al_is_null(al_tail(al_tail(args)))) {
+          return xa_gtyp_eval(
+            al_head(args),
+            env,
+            al_cons(std::vector<AlVal>{
+              int64_t{5},
+              al_list(al_head(args), al_head(al_tail(args)), nullptr),
+              env,
+              true,
+            }, kstk),
+            state,
+            dyn
+          );
+        } else if (al_is_pair(al_tail(al_tail(args))) && al_is_null(al_tail(al_tail(al_tail(args))))) {
           return xa_gtyp_eval(
             al_head(args),
             env,
@@ -645,21 +678,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
             state,
             dyn
           );
-        } else if (al_equal(xa_list_len(args), int64_t{2})) {
-          return xa_gtyp_eval(
-            al_head(args),
-            env,
-            al_cons(std::vector<AlVal>{
-              int64_t{5},
-              al_list(al_head(args), al_nth(int64_t{1}, args), nullptr),
-              env,
-              true,
-            }, kstk),
-            state,
-            dyn
-          );
-        } else if (al_is_null(args)) {
-          return xa_gtyp_cont(nullptr, env, kstk, state, dyn);
         } else {
           return xa_gtyp_eval(
             al_head(args),
@@ -2390,159 +2408,6 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-/// to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
-// !unique: seen: !map
-[[nodiscard]] AlVal xa_gtyp_body_callees(auto x, auto stk, auto nset, auto nsym, auto self, auto self_s, auto self_ls, AlMap seen, auto acc, auto selfr) {
-  const auto has_tail = al_is_pair(x);
-  const auto hd = al_if(al_truthy(has_tail), [&]() { return al_head(x); }, [&]() { return x; });
-  const auto tl = al_if(al_truthy(has_tail), [&]() { return al_tail(x); }, [&]() { return nullptr; });
-  if (al_truthy(has_tail) && al_is_pair(hd)) {
-    return xa_gtyp_body_callees(
-      hd,
-      al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(tl, stk); }),
-      nset,
-      nsym,
-      self,
-      self_s,
-      self_ls,
-      seen,
-      acc,
-      selfr
-    );
-  } else if (al_is_sym(hd) && (!al_is_null(hd))) {
-    if (al_eq(hd, self_s) || al_eq(hd, self_ls)) {
-      if (al_truthy(tl)) {
-        return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, seen, acc, true);
-      } else if (al_is_null(stk)) {
-        return al_cons(true, acc);
-      } else {
-        return xa_gtyp_body_callees(
-          al_head(stk),
-          al_tail(stk),
-          nset,
-          nsym,
-          self,
-          self_s,
-          self_ls,
-          seen,
-          acc,
-          true
-        );
-      }
-    } else {
-      const auto r0 = al_get(nsym, hd);
-      if (!al_is_null(r0)) {
-        const auto add = (!(al_has(seen, r0)));
-        const auto a1 = al_if(al_truthy(add), [&]() { return al_cons(r0, acc); }, [&]() { return acc; });
-        if (al_truthy(tl)) {
-          return xa_gtyp_body_callees(
-            tl,
-            stk,
-            nset,
-            nsym,
-            self,
-            self_s,
-            self_ls,
-            al_if(al_truthy(add), [&]() { return al_put(seen, r0, true); }, [&]() { return seen; }),
-            a1,
-            selfr
-          );
-        } else if (al_is_null(stk)) {
-          return al_cons(selfr, a1);
-        } else {
-          return xa_gtyp_body_callees(
-            al_head(stk),
-            al_tail(stk),
-            nset,
-            nsym,
-            self,
-            self_s,
-            self_ls,
-            al_if(al_truthy(add), [&]() { return al_put(seen, r0, true); }, [&]() { return seen; }),
-            a1,
-            selfr
-          );
-        }
-      } else {
-        const auto s = al_str(hd);
-        const auto slen = al_len(s);
-        if (al_truthy(xa_str_has_upper_p(s, int64_t{0}, slen))) {
-          const auto k = al_string_downcase(s);
-          const auto is_self = al_equal(k, self);
-          const auto r = al_and((!al_truthy(is_self)), [&]() -> AlVal { return al_get(nset, k); });
-          const auto add = al_and(r, [&]() -> AlVal { return (!(al_has(seen, r))); });
-          const auto a1 = al_if(al_truthy(add), [&]() { return al_cons(r, acc); }, [&]() { return acc; });
-          const auto s1 = al_or(selfr, [&]() -> AlVal { return is_self; });
-          if (al_truthy(tl)) {
-            return xa_gtyp_body_callees(
-              tl,
-              stk,
-              nset,
-              nsym,
-              self,
-              self_s,
-              self_ls,
-              al_if(al_truthy(add), [&]() { return al_put(seen, r, true); }, [&]() { return seen; }),
-              a1,
-              s1
-            );
-          } else if (al_is_null(stk)) {
-            return al_cons(s1, a1);
-          } else {
-            return xa_gtyp_body_callees(
-              al_head(stk),
-              al_tail(stk),
-              nset,
-              nsym,
-              self,
-              self_s,
-              self_ls,
-              al_if(al_truthy(add), [&]() { return al_put(seen, r, true); }, [&]() { return seen; }),
-              a1,
-              s1
-            );
-          }
-        } else if (al_truthy(tl)) {
-          return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, seen, acc, selfr);
-        } else if (al_is_null(stk)) {
-          return al_cons(selfr, acc);
-        } else {
-          return xa_gtyp_body_callees(
-            al_head(stk),
-            al_tail(stk),
-            nset,
-            nsym,
-            self,
-            self_s,
-            self_ls,
-            seen,
-            acc,
-            selfr
-          );
-        }
-      }
-    }
-  } else if (al_truthy(tl)) {
-    return xa_gtyp_body_callees(tl, stk, nset, nsym, self, self_s, self_ls, seen, acc, selfr);
-  } else if (al_is_null(stk)) {
-    return al_cons(selfr, acc);
-  } else {
-    return xa_gtyp_body_callees(
-      al_head(stk),
-      al_tail(stk),
-      nset,
-      nsym,
-      self,
-      self_s,
-      self_ls,
-      seen,
-      acc,
-      selfr
-    );
-  }
-}
-
 /// Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
 // !unique: acc: !map, -> !map
 [[nodiscard]] AlMap xa_gtyp_name_set(auto names, AlMap acc) {
@@ -2583,45 +2448,285 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
-/// A dependency on a declared function can still order inferred functions through its body; the reverse map is
-/// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-// !unique: deps: !map, selfs: !map
-[[nodiscard]] AlVal xa_gtyp_call_graph(auto ns, auto nset, auto nsym, auto funs, AlMap deps, AlMap selfs) {
+/// Advance fused call-graph builder to the next non-empty function body in `ns`.
+// local
+// !unique: nsym: !map, seen: !map, deps: !map, selfs: !map
+[[nodiscard]] AlVal xa_gtyp_cg_next(auto ns, auto nset, auto funs, int64_t fid, AlMap nsym, AlMap seen, AlMap deps, AlMap selfs) {
   if (al_is_null(ns)) {
     return al_cons(deps, selfs);
   } else {
     const auto fn = al_head(ns);
     const auto body = al_nth(int64_t{3}, al_get(funs, fn));
-    const auto low = al_string_downcase(fn);
-    const auto rel = [&]() -> AlVal {
-      if (al_truthy(body)) {
-        return xa_gtyp_body_callees(
-          body,
-          nullptr,
-          nset,
+    if (al_is_null(body)) {
+      return xa_gtyp_cg_next(al_tail(ns), nset, funs, fid, nsym, seen, deps, selfs);
+    } else {
+      const auto low = al_string_downcase(fn);
+      return xa_gtyp_cg_walk(
+        body,
+        nullptr,
+        std::vector<AlVal>{al_tail(ns), nset, funs, fn, low, al_sym(fn), al_sym(low)},
+        fid,
+        nullptr,
+        nullptr,
+        nsym,
+        seen,
+        deps,
+        selfs
+      );
+    }
+  }
+}
+
+/// Fused body-callee walker across all functions: caches non-function symbol misses as `0` in `!map` `nsym` across the
+/// module (eliminating repeated `str`/`xa-str-has-upper-p` scans) and reuses one epoch-stamped `!map` `seen`.
+// local
+// !unique: nsym: !map, seen: !map, deps: !map, selfs: !map
+[[nodiscard]] AlVal xa_gtyp_cg_walk(auto x, auto stk, auto info, int64_t fid, auto acc, auto selfr, AlMap nsym, AlMap seen, AlMap deps, AlMap selfs) {
+  const auto has_tail = al_is_pair(x);
+  const auto hd = al_if(al_truthy(has_tail), [&]() { return al_head(x); }, [&]() { return x; });
+  const auto tl = al_if(al_truthy(has_tail), [&]() { return al_tail(x); }, [&]() { return nullptr; });
+  if (al_truthy(has_tail) && al_is_pair(hd)) {
+    return xa_gtyp_cg_walk(
+      hd,
+      al_if(al_is_null(tl), [&]() { return stk; }, [&]() { return al_cons(tl, stk); }),
+      info,
+      fid,
+      acc,
+      selfr,
+      nsym,
+      seen,
+      deps,
+      selfs
+    );
+  } else if (al_is_sym(hd) && (!al_is_null(hd))) {
+    if (al_eq(hd, al_at_c<5>(info)) || al_eq(hd, al_at_c<6>(info))) {
+      if (al_truthy(tl)) {
+        return xa_gtyp_cg_walk(tl, stk, info, fid, acc, true, nsym, seen, deps, selfs);
+      } else if (al_is_null(stk)) {
+        const auto fn = al_at_c<3>(info);
+        return xa_gtyp_cg_next(
+          al_at_c<0>(info),
+          al_at_c<1>(info),
+          al_at_c<2>(info),
+          al_fx_add(fid, int64_t{1}),
           nsym,
-          low,
-          al_sym(fn),
-          al_sym(low),
-          {},
-          nullptr,
-          nullptr
+          seen,
+          al_if(al_truthy(acc), [&]() { return al_put(deps, fn, acc); }, [&]() { return deps; }),
+          al_put(selfs, fn, true)
         );
       } else {
-        return nullptr;
+        return xa_gtyp_cg_walk(
+          al_head(stk),
+          al_tail(stk),
+          info,
+          fid,
+          acc,
+          true,
+          nsym,
+          seen,
+          deps,
+          selfs
+        );
       }
-    }();
-    const auto cs = al_if(al_is_null(rel), [&]() { return nullptr; }, [&]() { return al_tail(rel); });
-    return xa_gtyp_call_graph(
-      al_tail(ns),
-      nset,
+    } else {
+      const auto r0 = al_get(nsym, hd);
+      if (al_eq(r0, int64_t{0})) {
+        if (al_truthy(tl)) {
+          return xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, nsym, seen, deps, selfs);
+        } else if (al_is_null(stk)) {
+          const auto fn = al_at_c<3>(info);
+          return xa_gtyp_cg_next(
+            al_at_c<0>(info),
+            al_at_c<1>(info),
+            al_at_c<2>(info),
+            al_fx_add(fid, int64_t{1}),
+            nsym,
+            seen,
+            al_if(al_truthy(acc), [&]() { return al_put(deps, fn, acc); }, [&]() { return deps; }),
+            al_if(al_truthy(selfr), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
+          );
+        } else {
+          return xa_gtyp_cg_walk(
+            al_head(stk),
+            al_tail(stk),
+            info,
+            fid,
+            acc,
+            selfr,
+            nsym,
+            seen,
+            deps,
+            selfs
+          );
+        }
+      } else if (!al_is_null(r0)) {
+        const auto add = (!(al_equal(al_get(seen, r0), fid)));
+        const auto a1 = al_if(al_truthy(add), [&]() { return al_cons(r0, acc); }, [&]() { return acc; });
+        if (al_truthy(tl)) {
+          return xa_gtyp_cg_walk(
+            tl,
+            stk,
+            info,
+            fid,
+            a1,
+            selfr,
+            nsym,
+            al_if(al_truthy(add), [&]() { return al_put(seen, r0, fid); }, [&]() { return seen; }),
+            deps,
+            selfs
+          );
+        } else if (al_is_null(stk)) {
+          const auto fn = al_at_c<3>(info);
+          return xa_gtyp_cg_next(
+            al_at_c<0>(info),
+            al_at_c<1>(info),
+            al_at_c<2>(info),
+            al_fx_add(fid, int64_t{1}),
+            nsym,
+            al_if(al_truthy(add), [&]() { return al_put(seen, r0, fid); }, [&]() { return seen; }),
+            al_if(al_truthy(a1), [&]() { return al_put(deps, fn, a1); }, [&]() { return deps; }),
+            al_if(al_truthy(selfr), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
+          );
+        } else {
+          return xa_gtyp_cg_walk(
+            al_head(stk),
+            al_tail(stk),
+            info,
+            fid,
+            a1,
+            selfr,
+            nsym,
+            al_if(al_truthy(add), [&]() { return al_put(seen, r0, fid); }, [&]() { return seen; }),
+            deps,
+            selfs
+          );
+        }
+      } else {
+        const auto s = al_str(hd);
+        const auto slen = al_len(s);
+        if (al_truthy(xa_str_has_upper_p(s, int64_t{0}, slen))) {
+          const auto k = al_string_downcase(s);
+          const auto is_self = al_equal(k, al_at_c<4>(info));
+          const auto r = al_and((!al_truthy(is_self)), [&]() -> AlVal { return al_get(al_at_c<1>(info), k); });
+          const auto add = al_and(r, [&]() -> AlVal { return (!(al_equal(al_get(seen, r), fid))); });
+          const auto a1 = al_if(al_truthy(add), [&]() { return al_cons(r, acc); }, [&]() { return acc; });
+          const auto s1 = al_or(selfr, [&]() -> AlVal { return is_self; });
+          if (al_truthy(tl)) {
+            return xa_gtyp_cg_walk(
+              tl,
+              stk,
+              info,
+              fid,
+              a1,
+              s1,
+              al_if((al_truthy(is_self) || al_truthy(r)), [&]() { return nsym; }, [&]() { return al_put(nsym, hd, int64_t{0}); }),
+              al_if(al_truthy(add), [&]() { return al_put(seen, r, fid); }, [&]() { return seen; }),
+              deps,
+              selfs
+            );
+          } else if (al_is_null(stk)) {
+            const auto fn = al_at_c<3>(info);
+            return xa_gtyp_cg_next(
+              al_at_c<0>(info),
+              al_at_c<1>(info),
+              al_at_c<2>(info),
+              al_fx_add(fid, int64_t{1}),
+              al_if((al_truthy(is_self) || al_truthy(r)), [&]() { return nsym; }, [&]() { return al_put(nsym, hd, int64_t{0}); }),
+              al_if(al_truthy(add), [&]() { return al_put(seen, r, fid); }, [&]() { return seen; }),
+              al_if(al_truthy(a1), [&]() { return al_put(deps, fn, a1); }, [&]() { return deps; }),
+              al_if(al_truthy(s1), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
+            );
+          } else {
+            return xa_gtyp_cg_walk(
+              al_head(stk),
+              al_tail(stk),
+              info,
+              fid,
+              a1,
+              s1,
+              al_if((al_truthy(is_self) || al_truthy(r)), [&]() { return nsym; }, [&]() { return al_put(nsym, hd, int64_t{0}); }),
+              al_if(al_truthy(add), [&]() { return al_put(seen, r, fid); }, [&]() { return seen; }),
+              deps,
+              selfs
+            );
+          }
+        } else if (al_truthy(tl)) {
+          return xa_gtyp_cg_walk(
+            tl,
+            stk,
+            info,
+            fid,
+            acc,
+            selfr,
+            al_put(nsym, hd, int64_t{0}),
+            seen,
+            deps,
+            selfs
+          );
+        } else if (al_is_null(stk)) {
+          const auto fn = al_at_c<3>(info);
+          return xa_gtyp_cg_next(
+            al_at_c<0>(info),
+            al_at_c<1>(info),
+            al_at_c<2>(info),
+            al_fx_add(fid, int64_t{1}),
+            al_put(nsym, hd, int64_t{0}),
+            seen,
+            al_if(al_truthy(acc), [&]() { return al_put(deps, fn, acc); }, [&]() { return deps; }),
+            al_if(al_truthy(selfr), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
+          );
+        } else {
+          return xa_gtyp_cg_walk(
+            al_head(stk),
+            al_tail(stk),
+            info,
+            fid,
+            acc,
+            selfr,
+            al_put(nsym, hd, int64_t{0}),
+            seen,
+            deps,
+            selfs
+          );
+        }
+      }
+    }
+  } else if (al_truthy(tl)) {
+    return xa_gtyp_cg_walk(tl, stk, info, fid, acc, selfr, nsym, seen, deps, selfs);
+  } else if (al_is_null(stk)) {
+    const auto fn = al_at_c<3>(info);
+    return xa_gtyp_cg_next(
+      al_at_c<0>(info),
+      al_at_c<1>(info),
+      al_at_c<2>(info),
+      al_fx_add(fid, int64_t{1}),
       nsym,
-      funs,
-      al_if(al_truthy(cs), [&]() { return al_put(deps, fn, cs); }, [&]() { return deps; }),
-      al_if((al_truthy(rel) && al_truthy(al_head(rel))), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
+      seen,
+      al_if(al_truthy(acc), [&]() { return al_put(deps, fn, acc); }, [&]() { return deps; }),
+      al_if(al_truthy(selfr), [&]() { return al_put(selfs, fn, true); }, [&]() { return selfs; })
+    );
+  } else {
+    return xa_gtyp_cg_walk(
+      al_head(stk),
+      al_tail(stk),
+      info,
+      fid,
+      acc,
+      selfr,
+      nsym,
+      seen,
+      deps,
+      selfs
     );
   }
+}
+
+/// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+/// A dependency on a declared function can still order inferred functions through its body; the reverse map is
+/// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+// !unique: nsym: !map, deps: !map, selfs: !map
+[[nodiscard]] AlVal xa_gtyp_call_graph(auto ns, auto nset, AlMap nsym, auto funs, AlMap deps, AlMap selfs) {
+  return xa_gtyp_cg_next(ns, nset, funs, int64_t{1}, nsym, {}, deps, selfs);
 }
 
 /// Records `fn` as a caller of every callee in `cs` in the reverse call map.
@@ -3166,7 +3271,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// read entry).
 [[nodiscard]] AlVal xa_gtyp_infer_mod(auto names, auto eligible, auto funs, auto ft2, auto st0, auto has_gen, auto msets, auto wlim, auto f1) {
   const auto nset = xa_gtyp_name_set(names, {});
-  const auto nsym = xa_gtyp_name_sym_set(names, nset, {});
+  const AlMap nsym = xa_gtyp_name_sym_set(names, nset, {}); // !unique
   const auto nn = al_len(names);
   const auto cg = xa_gtyp_call_graph(names, nset, nsym, funs, {}, {});
   const auto deps = al_head(cg);

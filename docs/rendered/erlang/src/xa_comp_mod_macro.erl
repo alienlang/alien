@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 220 fns, 0 structs | 19 effectful]
+% [Alien pure view (erlang) | 221 fns, 0 structs | 20 effectful]
 % effects: xa-jit-call=2
 -module(alien_mod).
 -export([xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_vec/3, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_fev_add_tdecl/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_priv_pairs/3, xa_umac_line_ok_p/1, xa_umac_pack_tab/3, xa_xao_before_sep_macs/2, xa_mod_update_privmeta/3, xa_umac_tbl_fns/3, xa_umac_compile_ready/12, xa_mres_split/1, xa_mres_member/1, xa_mres_field_names/3, xa_mres_vfield_names/3, xa_mres_variant_names/2, xa_mres_form_names/3, xa_mres_put_all/2, xa_mres_index/2, xa_mres_owners/3, xa_mres_pack_names/3, xa_mres_pack/3, xa_umac_mres_table/3, xa_umac_walker_src/0, xa_umac_digits_p/3, xa_umac_mac_fn_name_p/1, xa_umac_shd_head_p/2, xa_umac_shd_syms_p/1, xa_umac_shd_bind/2, xa_umac_shd_bind_bs/2, xa_umac_shd_bnds_ok_p/1, xa_umac_shd_cls_ok_p/1, xa_umac_shd_revon/2, xa_umac_shd_seq/3, xa_umac_shd_seq_rev/3, xa_umac_shd_bwk/5, xa_umac_shd_cls/4, xa_umac_shd_ex/4, xa_umac_shd_run/3, xa_umac_shd_exprs/3, xa_umac_shd_argbs_p/1, xa_umac_shd_argbs/4, xa_umac_shd_macfn/3, xa_umac_shd_top/2, xa_umac_shield_forms/2, xa_umac_shd_top_loop/3, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_stage0_host_p/0, xa_umac_scratch_caps/0, xa_umac_run_batch/5, xa_umac_res_used/1, xa_umac_depth_err_p/1, xa_umac_unflat_pop/3, xa_umac_unflat_loop/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_tag_forms/3, xa_umac_chk_progn_defmacro_loop/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_if/3, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_core/9, xa_umac_run_pass_if/7, xa_umac_run_pass_h/6, xa_umac_run_pass_try_mpm/8, xa_umac_run_pass_try_core/7, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_umac_out_privmap/2, xa_mod_localize_gen_privs/2, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_try_core/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_pm/3, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_is_qq_form_p/1, xa_fmt_src_vec_mode/1, xa_fmt_src_push_rev_modes/6, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/4, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/4, xa_fmt_src_list_modes/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4]).
@@ -2480,7 +2480,11 @@ xa_umac_sym_in_rmeta_p(S, Rmeta) ->
                     case xa_sb_has_p(Raw, Rset) of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            xa_sb_has_p(string:lowercase(Raw), Rset)
+                            case al_truthy(xa_str_has_upper_p(Raw, 0, N)) of
+                                true ->
+                                    xa_sb_has_p(string:lowercase(Raw), Rset);
+                                false -> nil
+                            end
                     end;
                 false -> nil
             end
@@ -2491,11 +2495,19 @@ xa_umac_sym_in_rmeta_p(S, Rmeta) ->
 xa_umac_mentions_fast_spine(X, Rem, Rmeta) ->
     case (is_list(X) andalso X =/= []) of
         true -> Hd = al_car(X),
+        Tl = al_cdr(X),
         case (is_list(Hd) andalso Hd =/= []) of
-            true -> xa_umac_mentions_fast_spine(Hd, al_cons(al_cdr(X), Rem), Rmeta);
+            true -> xa_umac_mentions_fast_spine(
+                Hd,
+                case (Tl =:= nil orelse Tl =:= []) of
+                    true -> Rem;
+                    false -> al_cons(Tl, Rem)
+                end,
+                Rmeta
+            );
             false -> case (is_atom(Hd) andalso al_truthy(xa_umac_sym_in_rmeta_p(Hd, Rmeta))) of
                 true -> true;
-                false -> xa_umac_mentions_fast_spine(al_cdr(X), Rem, Rmeta)
+                false -> xa_umac_mentions_fast_spine(Tl, Rem, Rmeta)
             end
         end;
         false -> case (is_atom(X) andalso al_truthy(xa_umac_sym_in_rmeta_p(X, Rmeta))) of
@@ -3175,12 +3187,7 @@ xa_umac_all_syms_in_loop(Stk, Cmap, Out) ->
 xa_umac_collect_noncand_syms(Forms, Cmap, Dups, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Acc;
-        false ->
-            F = al_car(Forms),
-            case al_truthy(xa_umac_is_prunable_cand_p(F, Cmap, Dups)) of
-                true -> xa_umac_collect_noncand_syms(al_cdr(Forms), Cmap, Dups, Acc);
-                false -> xa_umac_collect_noncand_syms(al_cdr(Forms), Cmap, Dups, xa_umac_all_syms_in_loop([F], Cmap, Acc))
-            end
+        false -> xa_umac_syms_in_next(Forms, Cmap, Dups, xa_umac_cmap_syms(maps:keys(Cmap), #{}), Acc)
     end.
 
 %% Compute the transitive set of private macro helpers still referenced by surviving runtime code.
@@ -4732,6 +4739,47 @@ xa_umac_out_privmap(Hasm, Forms) ->
 xa_mod_localize_gen_privs(Forms, Pm) ->
     xa_mod_localize_priv_defs(Forms, Pm, nil).
 
+%% Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+% local
+% !caps: !jit
+xa_expand_user_macros_safe_body(Forms0, AllowStash, Ifm) ->
+    Pr = xa_umac_prep_opts(Forms0, AllowStash, Ifm),
+    Hasm = al_nth(0, Pr),
+    Mforms = al_nth(1, Pr),
+    StartId = al_nth(2, Pr),
+    ImpUnqual = al_nth(3, Pr),
+    Scope = al_nth(4, Pr),
+    ZeroMg = al_nth(5, Pr),
+    Res = xa_umac_run_pass_core_gm(
+        Mforms,
+        StartId,
+        0,
+        nil,
+        nil,
+        xa_umac_total_fuel(),
+        Ifm,
+        nil,
+        ImpUnqual,
+        case al_truthy(ZeroMg) of
+            true -> #{};
+            false -> nil
+        end
+    ),
+    case al_null(al_car(Res)) of
+        true -> Res;
+        false ->
+            Out0 = al_nth(0, al_cdr(Res)),
+            Hset = al_nth(1, al_cdr(Res)),
+            Out1 = case al_truthy(Hasm) of
+                true -> xa_mod_enforce_privs(xa_mh_strip(Out0));
+                false -> Out0
+            end,
+            _Chk = xa_check_no_internal_ops_opts(Out1, AllowStash),
+            _Msc = xa_umac_chk_scope_traits(Out1, Scope),
+            Out = xa_umac_prune_dead_helpers(Out1, Hset),
+            [true | al_cons(Out, xa_umac_out_privmap(Hasm, Out0))]
+    end.
+
 %% Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 %% dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
 %% `(t forms . privmap)` (see `xa-umac-out-privmap`) or `(nil . err-msg)`.
@@ -4739,43 +4787,7 @@ xa_mod_localize_gen_privs(Forms, Pm) ->
 xa_expand_user_macros_safe_opts(Forms0, AllowStash, Ifm) ->
     case al_null(xa_umac_scan_mf_top(Forms0, nil, nil)) of
         true -> [true | [Forms0]];
-        false ->
-            Pr = xa_umac_prep_opts(Forms0, AllowStash, Ifm),
-            Hasm = al_nth(0, Pr),
-            Mforms = al_nth(1, Pr),
-            StartId = al_nth(2, Pr),
-            ImpUnqual = al_nth(3, Pr),
-            Scope = al_nth(4, Pr),
-            ZeroMg = al_nth(5, Pr),
-            Res = xa_umac_run_pass_core_gm(
-                Mforms,
-                StartId,
-                0,
-                nil,
-                nil,
-                xa_umac_total_fuel(),
-                Ifm,
-                nil,
-                ImpUnqual,
-                case al_truthy(ZeroMg) of
-                    true -> #{};
-                    false -> nil
-                end
-            ),
-            case al_null(al_car(Res)) of
-                true -> Res;
-                false ->
-                    Out0 = al_nth(0, al_cdr(Res)),
-                    Hset = al_nth(1, al_cdr(Res)),
-                    Out1 = case al_truthy(Hasm) of
-                        true -> xa_mod_enforce_privs(xa_mh_strip(Out0));
-                        false -> Out0
-                    end,
-                    _Chk = xa_check_no_internal_ops_opts(Out1, AllowStash),
-                    _Msc = xa_umac_chk_scope_traits(Out1, Scope),
-                    Out = xa_umac_prune_dead_helpers(Out1, Hset),
-                    [true | al_cons(Out, xa_umac_out_privmap(Hasm, Out0))]
-            end
+        false -> xa_expand_user_macros_safe_body(Forms0, AllowStash, Ifm)
     end.
 
 %% Daemon-safe (`xa-try`) newtype desugar around `xa-expand-user-macros-try-core`, returning its `(t forms . privmap)`
@@ -4879,7 +4891,7 @@ xa_expand_user_macros_pm(Forms0, AllowStash, Ifm) ->
     case al_null(xa_umac_scan_mf_top(Forms1, nil, nil)) of
         true -> al_cons(Forms1, Spm);
         false ->
-            R = xa_expand_user_macros_safe_opts(Forms1, AllowStash, Ifm),
+            R = xa_expand_user_macros_safe_body(Forms1, AllowStash, Ifm),
             case al_truthy(al_car(R)) of
                 true ->
                     al_cons(xa_nt_desugar_forms(al_car(al_cdr(R))), case al_null(al_cdr(al_cdr(R))) of

@@ -969,22 +969,16 @@ func xaGtypApplyCallVal(_ hn: Any?, _ args_orig: Any?, _ arg_vals0: Any?, _ env:
             let st0 = state[3]
             let isinf = state[6]
             let ghit = xaGtypRawSignature(hn, state)
-            if xaGtrecOpSiteP(
-                hn,
-                argc,
-                args_orig,
-                arg_vals,
-                (xaGtypStdPolyP(hn) != nil ? (state[13] != nil && (xaSbGetVal(" ?user_std:" + hn, st0)) != nil) : (ghit != nil || xaSbHasP(hn, funs) != nil)),
-                dyn.0
-            ) != nil {
+            let isSp = xaGtypStdPolyP(hn)
+            let ustd = (isSp != nil ? (state[13] != nil && (xaSbGetVal(" ?user_std:" + hn, st0)) != nil) : nil)
+            let isUfn = (isSp != nil ? nil : (ghit != nil || xaSbHasP(hn, funs) != nil))
+            if xaGtrecOpSiteP(hn, argc, args_orig, arg_vals, (isSp != nil ? ustd : isUfn), dyn.0) != nil {
                 let _sl = xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
                 return xaGtypRecUpdKeepNeg(hn, arg_vals, xaGtrecOp(hn, args_orig, arg_vals, state, dyn), state)
-            } else if (xaGtypStdPolyP(hn) != nil &&
-                (state[13] == nil || (xaSbGetVal(" ?user_std:" + hn, st0)) == nil) &&
-                xaGtypRawsigUntypedP(ghit) != nil) {
+            } else if (isSp != nil && !(ustd != nil) && xaGtypRawsigUntypedP(ghit) != nil) {
                 let _sl = xaGtypChkStrictLamArgs(args_orig, nil, state, dyn)
                 return xaGtypEvalStdPoly(hn, argc, args_orig, arg_vals, state, dyn)
-            } else if (ghit != nil || xaSbHasP(hn, funs) != nil) {
+            } else if (isUfn != nil || (isSp != nil && (ghit != nil || xaSbHasP(hn, funs) != nil))) {
                 return xaGtypApcvUser(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, curfn, ft2, st0, isinf)
             } else {
                 return xaGtypApcvBi(hn, args_orig, arg_vals, env, state, dyn, argc)
@@ -2080,7 +2074,13 @@ func xaGtypTryAtomVal(_ e: Any?, _ lex: Any?) -> Any? {
     } else if f64p(e) {
         return ("ok", "f64")
     } else if numberp(e) {
-        return ("ok", xaGtypIntLitType(e))
+        if xaFixnumFits(e) != nil {
+            return ("ok", "i64")
+        } else if (e >= -9223372036854775808 && e <= 9223372036854775807) {
+            return ["ok"]
+        } else {
+            return ("ok", "int")
+        }
     } else if stringp(e) {
         return ("ok", "str")
     } else if symbolp(e) {
@@ -2090,6 +2090,8 @@ func xaGtypTryAtomVal(_ e: Any?, _ lex: Any?) -> Any? {
             let typ = bh.1
             if (pairp(typ) && typ.0 == "poly") {
                 return nil
+            } else if typ == nil {
+                return ["ok"]
             } else {
                 return ("ok", typ)
             }

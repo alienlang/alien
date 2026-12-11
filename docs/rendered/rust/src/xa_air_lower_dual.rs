@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 213 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1300,11 +1300,65 @@ pub fn xa_air_l_dual_t1_cap(cmod: Val) -> Val {
     }
 }
 
+/// Collect `!map` of definitions whose `rcc` carries more than `t1-cap` raw `f64` parameters.
+// local
+// !unique: acc: !map, -> !map
+fn xa_air_l_dual_t2_cands(defs: Val, fs: Val, t1_cap: i64, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if defs.is_none() {
+        acc
+    } else {
+        let nm = nth(0, head(defs));
+        let rcc = (if stringp(nm) { xa_air_l_rcc_of(nm, fs) } else { None });
+        xa_air_l_dual_t2_cands(tail(defs), fs, t1_cap, if (pairp(rcc) && pairp(head(rcc)) && (xa_air_l_dual_count_f64(head(rcc), 0) > t1_cap)) {
+            map_put(acc, nm, true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Build per-function `!map` from `defs` and `sqs` (`fname -> (or sq t)`) so `xa-air-l-lower-def` skips re-scanning `body`.
+// !unique: acc: !map, -> !map
+pub fn xa_air_l_cw_setq_map(defs: Val, sqs: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if (defs.is_none() || sqs.is_none()) {
+        acc
+    } else {
+        let nm = nth(0, head(defs));
+        let sq = head(sqs);
+        xa_air_l_cw_setq_map(tail(defs), tail(sqs), (if stringp(nm) { map_put(acc, nm, (if sq.is_none() { true } else { sq })) } else { acc }))
+    }
+}
+
+/// Push pair elements of a (possibly improper) list onto a worklist, skipping atoms with zero allocation.
+pub fn xa_air_l_rcc_push_items(e: Val, stk: Val) -> Val {
+    if pairp(e) {
+        xa_air_l_rcc_push_items(tail(e), (if pairp(head(e)) { cons(head(e), stk) } else { stk }))
+    } else {
+        stk
+    }
+}
+
+/// Possibly-tail positions of an expression list body: push its last proper element without reversing.
+pub fn xa_air_l_rcc_push_last(body: Val, stk: Val) -> Val {
+    if (!pairp(body)) {
+        stk
+    } else if pairp(tail(body)) {
+        xa_air_l_rcc_push_last(tail(body), stk)
+    } else {
+        cons(head(body), stk)
+    }
+}
+
 /// Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
 pub fn xa_air_l_dual_demote_t2_tails(defs: Val, fs: Val, t1_cap: Val) -> Val {
-    let tmap = xa_air_l_rcc_tail_map(defs, fs, None, HashMap::new());
-    let ks = map_keys(tmap);
-    xa_air_l_dual_demote_t2_loop(ks, tmap, t1_cap, fs)
+    let cands = xa_air_l_dual_t2_cands(defs, fs, t1_cap, HashMap::new());
+    if (cands.len() == 0) {
+        fs
+    } else {
+        let tmap = xa_air_l_rcc_tail_map(defs, cands, None, HashMap::new());
+        let ks = map_keys(tmap);
+        xa_air_l_dual_demote_t2_loop(ks, tmap, t1_cap, fs)
+    }
 }
 
 /// Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
@@ -1954,71 +2008,74 @@ pub fn xa_air_w13b_fn_esc_attr_p(fn_: Val) -> Val {
     )
 }
 
-/// Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
-pub fn xa_air_w13b_esc_flat_ops(ops: Val, fm: Val, esc: Val) -> Val {
+/// Record any symbol operands referencing module functions in a flat operand list `ops` into `!map` `esc`.
+// local
+// !unique: esc: !map, -> !map
+fn xa_air_w13b_esc_flat_u(ops: Val, fm: Val, esc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if ops.is_none() {
         esc
     } else {
         let op = head(ops);
-        xa_air_w13b_esc_flat_ops(tail(ops), fm, if (al_eq(xa_air_v_op_tag(op), sym("imm-sym")) &&
-                fm.contains_key(xa_air_v_op_arg1(op).to_string())) {
-            map_put(esc, xa_air_v_op_arg1(op).to_string(), true)
+        if al_eq(xa_air_v_op_tag(op), sym("imm-sym")) {
+            let s = xa_air_v_op_arg1(op).to_string();
+            xa_air_w13b_esc_flat_u(tail(ops), fm, (if fm.contains_key(s) { map_put(esc, s, true) } else { esc }))
         } else {
-            esc
-        })
+            xa_air_w13b_esc_flat_u(tail(ops), fm, esc)
+        }
     }
 }
 
-/// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
-pub fn xa_air_w13b_esc_ops(ops: Val, fm: Val, esc: Val) -> Val {
+/// Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `!map` `esc`.
+// local
+// !unique: esc: !map, -> !map
+fn xa_air_w13b_esc_ops_u(ops: Val, fm: Val, esc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if ops.is_none() {
         esc
     } else {
         let op = head(ops);
         let tag = xa_air_v_op_tag(op);
-        if (al_eq(tag, sym("imm-sym")) && fm.contains_key(xa_air_v_op_arg1(op).to_string())) {
-            xa_air_w13b_esc_ops(tail(ops), fm, map_put(esc, xa_air_v_op_arg1(op).to_string(), true))
+        if al_eq(tag, sym("imm-sym")) {
+            let s = xa_air_v_op_arg1(op).to_string();
+            xa_air_w13b_esc_ops_u(tail(ops), fm, (if fm.contains_key(s) { map_put(esc, s, true) } else { esc }))
         } else if al_eq(tag, sym("blk-ref")) {
-            xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(op), fm, esc))
+            xa_air_w13b_esc_ops_u(tail(ops), fm, xa_air_w13b_esc_flat_u(xa_air_v_op_arg2(op), fm, esc))
         } else if (al_eq(tag, sym("sw-arm")) && al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref"))) {
-            xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc))
+            xa_air_w13b_esc_ops_u(tail(ops), fm, xa_air_w13b_esc_flat_u(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc))
         } else {
-            xa_air_w13b_esc_ops(tail(ops), fm, esc)
+            xa_air_w13b_esc_ops_u(tail(ops), fm, esc)
         }
     }
 }
 
-/// Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
-/// State `st` is `(esc nstail tedges bad-mv)`.
-pub fn xa_air_w13b_scan_insts(insts: Val, i: Val, n: Val, fname: Val, fm: Val, st: Val) -> Val {
-    if (i >= n) {
-        st
-    } else {
+/// Fused in-place `!map` module/block/instruction scanner for W13-B (zero per-instruction state-list allocations).
+// local
+// !unique: esc: !map, nstail: !map, tedges: !map, bad_mv: !map
+fn xa_air_w13b_scan_u(funcs: Val, blks: Val, b: i64, nb: i64, insts: Val, i: i64, ni: i64, fname: Val, fm: Val, esc: HashMap<Val, Val>, nstail: HashMap<Val, Val>, tedges: HashMap<Val, Val>, bad_mv: HashMap<Val, Val>) -> Val {
+    if (i < ni) {
         let ins = al_vec_ref(insts, i);
-        let op = xa_air_inst_op(ins).to_string();
-        let args = xa_air_inst_args(ins);
-        let esc = nth(0, st);
-        let bad_mv = nth(3, st);
+        let isv = vecp(ins);
+        let op0 = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
+        let op = (if stringp(op0) { op0 } else { op0.to_string() });
+        let args = (if al_truthy(&(isv)) { ins[3] } else { xa_air_inst_args(ins) });
         let is_dir = ((op == "call") || (op == "call.u"));
         let cname = if (al_truthy(&(is_dir)) && pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))) {
             xa_air_v_op_arg1(head(args)).to_string()
         } else {
             None
         };
-        let esc1 = xa_air_w13b_esc_ops((if al_truthy(&(is_dir)) { (if pairp(args) { tail(args) } else { None }) } else { args }), fm, esc);
-        let esc2 = if ((!cname.is_none()) &&
-                fm.contains_key(cname) &&
-                (!(xa_list_len(tail(args)) == xa_list_len(xa_air_fn_params(fm.get(cname)))))) {
+        let esc1: HashMap<Val, Val> = xa_air_w13b_esc_ops_u((if al_truthy(&(is_dir)) { (if pairp(args) { tail(args) } else { None }) } else { args }), fm, esc); // !unique
+        let callee = (if cname.is_none() { None } else { fm.get(cname) });
+        let esc2: HashMap<Val, Val> = if ((!callee.is_none()) && (!(xa_list_len(tail(args)) == xa_list_len(xa_air_fn_params(callee))))) {
             map_put(esc1, cname, true)
         } else {
             esc1
-        };
-        let bad1 = if ((!cname.is_none()) && fm.contains_key(cname)) {
+        }; // !unique
+        let bad1: HashMap<Val, Val> = if (!callee.is_none()) {
             {
-                let callee = fm.get(cname);
                 let crets = xa_air_fn_rets(callee);
-                let dsts = xa_air_inst_dsts(ins);
-                if ((xa_list_len(crets) >= 2) && (!(al_truthy(&(xa_air_w13b_dsts_match_p(dsts, crets)))))) {
+                if (pairp(crets) &&
+                    pairp(tail(crets)) &&
+                    (!(al_truthy(&(xa_air_w13b_dsts_match_p((if al_truthy(&(isv)) { ins[1] } else { xa_air_inst_dsts(ins) }), crets)))))) {
                     map_put(bad_mv, cname, true)
                 } else {
                     bad_mv
@@ -2026,8 +2083,56 @@ pub fn xa_air_w13b_scan_insts(insts: Val, i: Val, n: Val, fname: Val, fm: Val, s
             }
         } else {
             bad_mv
+        }; // !unique
+        xa_air_w13b_scan_u(funcs, blks, b, nb, insts, al_wrap((i + 1)), ni, fname, fm, esc2, nstail, tedges, bad1)
+    } else if (b < nb) {
+        let blk = al_vec_ref(blks, b);
+        let tm = xa_air_blk_term(blk);
+        let top0 = xa_air_term_op(tm);
+        let top = (if stringp(top0) { top0 } else { top0.to_string() });
+        let targs = xa_air_term_args(tm);
+        let is_tc = ((top == "tailcall") || (top == "tailcall.u"));
+        let cname = if (al_truthy(&(is_tc)) && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+            xa_air_v_op_arg1(head(targs)).to_string()
+        } else {
+            None
         };
-        xa_air_w13b_scan_insts(insts, al_wrap((i + 1)), n, fname, fm, vec![esc2, nth(1, st), nth(2, st), bad1])
+        let esc1: HashMap<Val, Val> = xa_air_w13b_esc_ops_u((if al_truthy(&(is_tc)) { (if pairp(targs) { tail(targs) } else { None }) } else { targs }), fm, esc); // !unique
+        let callee = (if cname.is_none() { None } else { fm.get(cname) });
+        let esc2: HashMap<Val, Val> = if ((!callee.is_none()) && (!(xa_list_len(tail(targs)) == xa_list_len(xa_air_fn_params(callee))))) {
+            map_put(esc1, cname, true)
+        } else {
+            esc1
+        }; // !unique
+        let ns_p = ((!cname.is_none()) && (!(cname == fname)));
+        let nst1: HashMap<Val, Val> = (if al_truthy(&(ns_p)) { map_put(nstail, cname, true) } else { nstail }); // !unique
+        let ted1: HashMap<Val, Val> = (if al_truthy(&(ns_p)) { map_put(tedges, fname, cons(cname, tedges.get(fname))) } else { (if ((top == "tailcall.clo") || (top == "tailcall.rt")) { map_put(tedges, fname, cons(sym("non-direct"), tedges.get(fname))) } else { tedges }) }); // !unique
+        let has_catch = al_or(
+            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
+            || ((top == "h.catch.enter") || (top == "h.catch-ret"))
+        );
+        let bad1: HashMap<Val, Val> = (if al_truthy(&(has_catch)) { map_put(bad_mv, fname, true) } else { bad_mv }); // !unique
+        let nb1 = al_wrap((b + 1));
+        if (nb1 < nb) {
+            let iv = xa_air_blk_insts(al_vec_ref(blks, nb1));
+            xa_air_w13b_scan_u(funcs, blks, nb1, nb, iv, 0, iv.len(), fname, fm, esc2, nst1, ted1, bad1)
+        } else {
+            xa_air_w13b_scan_u(funcs, blks, nb1, nb, None, 0, 0, fname, fm, esc2, nst1, ted1, bad1)
+        }
+    } else if funcs.is_none() {
+        vec![esc, nstail, tedges, bad_mv]
+    } else {
+        let fn_ = head(funcs);
+        let nm = xa_air_fn_name(fn_);
+        let esc0: HashMap<Val, Val> = (if al_truthy(&(xa_air_w13b_fn_esc_attr_p(fn_))) { map_put(esc, nm, true) } else { esc }); // !unique
+        let nblks = xa_air_fn_blocks(fn_);
+        let nnb = nblks.len();
+        if (nnb > 0) {
+            let iv = xa_air_blk_insts(nblks[0]);
+            xa_air_w13b_scan_u(tail(funcs), nblks, 0, nnb, iv, 0, iv.len(), nm, fm, esc0, nstail, tedges, bad_mv)
+        } else {
+            xa_air_w13b_scan_u(tail(funcs), nblks, 0, 0, None, 0, 0, nm, fm, esc0, nstail, tedges, bad_mv)
+        }
     }
 }
 
@@ -2044,67 +2149,33 @@ pub fn xa_air_w13b_dsts_match_p(dsts: Val, crets: Val) -> Val {
     }
 }
 
-/// Scan all blocks of function `fn` for escapes, non-self tailcalls, tailcall edges, catch/handler blocks, and MV calls.
-pub fn xa_air_w13b_scan_blks(blks: Val, b: Val, nb: Val, fname: Val, fm: Val, st: Val) -> Val {
-    if (b >= nb) {
-        st
-    } else {
-        let blk = al_vec_ref(blks, b);
-        let insts = xa_air_blk_insts(blk);
-        let st1 = xa_air_w13b_scan_insts(insts, 0, insts.len(), fname, fm, st);
-        let tm = xa_air_blk_term(blk);
-        let top = xa_air_term_op(tm).to_string();
-        let targs = xa_air_term_args(tm);
-        let esc = nth(0, st1);
-        let nstail = nth(1, st1);
-        let tedges = nth(2, st1);
-        let bad_mv = nth(3, st1);
-        let is_tc = ((top == "tailcall") || (top == "tailcall.u"));
-        let cname = if (al_truthy(&(is_tc)) && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
-            xa_air_v_op_arg1(head(targs)).to_string()
-        } else {
-            None
-        };
-        let esc1 = xa_air_w13b_esc_ops((if al_truthy(&(is_tc)) { (if pairp(targs) { tail(targs) } else { None }) } else { targs }), fm, esc);
-        let esc2 = if ((!cname.is_none()) &&
-                fm.contains_key(cname) &&
-                (!(xa_list_len(tail(targs)) == xa_list_len(xa_air_fn_params(fm.get(cname)))))) {
-            map_put(esc1, cname, true)
-        } else {
-            esc1
-        };
-        let nst1 = if ((!cname.is_none()) && (!(cname == fname))) {
-            map_put(nstail, cname, true)
-        } else {
-            nstail
-        };
-        let prev_te = xa_air_w13b_mget(tedges, fname);
-        let ted1 = (if ((!cname.is_none()) && (!(cname == fname))) { map_put(tedges, fname, cons(cname, prev_te)) } else { (if ((top == "tailcall.clo") || (top == "tailcall.rt")) { map_put(tedges, fname, cons(sym("non-direct"), prev_te)) } else { tedges }) });
-        let has_catch = al_or(
-            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
-            || ((top == "h.catch.enter") || (top == "h.catch-ret"))
-        );
-        let bad1 = (if al_truthy(&(has_catch)) { map_put(bad_mv, fname, true) } else { bad_mv });
-        xa_air_w13b_scan_blks(blks, al_wrap((b + 1)), nb, fname, fm, vec![esc2, nst1, ted1, bad1])
-    }
-}
-
 /// Scan all functions of module `funcs` into `(esc nstail tedges bad-mv)`.
 pub fn xa_air_w13b_scan_mod(funcs: Val, fm: Val, st: Val) -> Val {
-    if funcs.is_none() {
-        st
+    let e0 = nth(0, st);
+    let n0 = nth(1, st);
+    let t0 = nth(2, st);
+    let b0 = nth(3, st);
+    let esc: HashMap<Val, Val> = if (e0.len() == 0) {
+        HashMap::new()
     } else {
-        let fn_ = head(funcs);
-        let nm = xa_air_fn_name(fn_);
-        let esc0 = if al_truthy(&(xa_air_w13b_fn_esc_attr_p(fn_))) {
-            map_put(nth(0, st), nm, true)
-        } else {
-            nth(0, st)
-        };
-        let blks = xa_air_fn_blocks(fn_);
-        let st1 = xa_air_w13b_scan_blks(blks, 0, blks.len(), nm, fm, vec![esc0, nth(1, st), nth(2, st), nth(3, st)]);
-        xa_air_w13b_scan_mod(tail(funcs), fm, st1)
-    }
+        xa_air_copy_to_umap(map_keys(e0), e0, HashMap::new())
+    }; // !unique
+    let nst: HashMap<Val, Val> = if (n0.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_copy_to_umap(map_keys(n0), n0, HashMap::new())
+    }; // !unique
+    let ted: HashMap<Val, Val> = if (t0.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_copy_to_umap(map_keys(t0), t0, HashMap::new())
+    }; // !unique
+    let bad: HashMap<Val, Val> = if (b0.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_copy_to_umap(map_keys(b0), b0, HashMap::new())
+    }; // !unique
+    xa_air_w13b_scan_u(funcs, None, 0, 0, None, 0, 0, "", fm, esc, nst, ted, bad)
 }
 
 /// True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).

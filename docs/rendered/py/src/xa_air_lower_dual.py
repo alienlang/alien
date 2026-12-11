@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1174,11 +1174,56 @@ def xa_air_l_dual_t1_cap(cmod):
     else:
         return 15
 
+# Collect `!map` of definitions whose `rcc` carries more than `t1-cap` raw `f64` parameters.
+# local
+# !unique: acc: !map, -> !map
+def xa_air_l_dual_t2_cands(defs, fs, t1_cap: int, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (defs is None):
+        return acc
+    else:
+        nm = nth(0, head(defs))
+        rcc = (xa_air_l_rcc_of(nm, fs) if stringp(nm) else None)
+        return xa_air_l_dual_t2_cands(tail(defs), fs, t1_cap, (
+            map_put(acc, nm, True)
+            if (pairp(rcc) and pairp(head(rcc)) and (xa_air_l_dual_count_f64(head(rcc), 0) > t1_cap))
+            else acc
+        ))
+
+# Build per-function `!map` from `defs` and `sqs` (`fname -> (or sq t)`) so `xa-air-l-lower-def` skips re-scanning `body`.
+# !unique: acc: !map, -> !map
+def xa_air_l_cw_setq_map(defs, sqs, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if ((defs is None) or (sqs is None)):
+        return acc
+    else:
+        nm = nth(0, head(defs))
+        sq = head(sqs)
+        return xa_air_l_cw_setq_map(tail(defs), tail(sqs), (map_put(acc, nm, (True if (sq is None) else sq)) if stringp(nm) else acc))
+
+# Push pair elements of a (possibly improper) list onto a worklist, skipping atoms with zero allocation.
+def xa_air_l_rcc_push_items(e, stk):
+    if pairp(e):
+        return xa_air_l_rcc_push_items(tail(e), (cons(head(e), stk) if pairp(head(e)) else stk))
+    else:
+        return stk
+
+# Possibly-tail positions of an expression list body: push its last proper element without reversing.
+def xa_air_l_rcc_push_last(body, stk):
+    if (not pairp(body)):
+        return stk
+    elif pairp(tail(body)):
+        return xa_air_l_rcc_push_last(tail(body), stk)
+    else:
+        return cons(head(body), stk)
+
 # Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
 def xa_air_l_dual_demote_t2_tails(defs, fs, t1_cap):
-    tmap = xa_air_l_rcc_tail_map(defs, fs, None, {})
-    ks = map_keys(tmap)
-    return xa_air_l_dual_demote_t2_loop(ks, tmap, t1_cap, fs)
+    cands = xa_air_l_dual_t2_cands(defs, fs, t1_cap, {})
+    if al_num_eq(al_len(cands), 0):
+        return fs
+    else:
+        tmap = xa_air_l_rcc_tail_map(defs, cands, None, {})
+        ks = map_keys(tmap)
+        return xa_air_l_dual_demote_t2_loop(ks, tmap, t1_cap, fs)
 
 # Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
 def xa_air_l_dual_demote_t2_loop(ks, tmap, t1_cap, fs):
@@ -1727,78 +1772,125 @@ def xa_air_w13b_fn_esc_attr_p(fn):
         )
     )
 
-# Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
-def xa_air_w13b_esc_flat_ops(ops, fm, esc):
+# Record any symbol operands referencing module functions in a flat operand list `ops` into `!map` `esc`.
+# local
+# !unique: esc: !map, -> !map
+def xa_air_w13b_esc_flat_u(ops, fm, esc: dict[Any, Any]) -> dict[Any, Any]:
     if (ops is None):
         return esc
     else:
         op = head(ops)
-        return xa_air_w13b_esc_flat_ops(tail(ops), fm, (
-            map_put(esc, str(xa_air_v_op_arg1(op)), True)
-            if (al_eq(xa_air_v_op_tag(op), sym("imm-sym")) and (str(xa_air_v_op_arg1(op)) in fm))
-            else esc
-        ))
+        if al_eq(xa_air_v_op_tag(op), sym("imm-sym")):
+            s = str(xa_air_v_op_arg1(op))
+            return xa_air_w13b_esc_flat_u(tail(ops), fm, (map_put(esc, s, True) if (s in fm) else esc))
+        else:
+            return xa_air_w13b_esc_flat_u(tail(ops), fm, esc)
 
-# Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
-def xa_air_w13b_esc_ops(ops, fm, esc):
+# Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `!map` `esc`.
+# local
+# !unique: esc: !map, -> !map
+def xa_air_w13b_esc_ops_u(ops, fm, esc: dict[Any, Any]) -> dict[Any, Any]:
     if (ops is None):
         return esc
     else:
         op = head(ops)
         tag = xa_air_v_op_tag(op)
-        if (al_eq(tag, sym("imm-sym")) and (str(xa_air_v_op_arg1(op)) in fm)):
-            return xa_air_w13b_esc_ops(tail(ops), fm, map_put(esc, str(xa_air_v_op_arg1(op)), True))
+        if al_eq(tag, sym("imm-sym")):
+            s = str(xa_air_v_op_arg1(op))
+            return xa_air_w13b_esc_ops_u(tail(ops), fm, (map_put(esc, s, True) if (s in fm) else esc))
         elif al_eq(tag, sym("blk-ref")):
-            return xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(op), fm, esc))
+            return xa_air_w13b_esc_ops_u(tail(ops), fm, xa_air_w13b_esc_flat_u(xa_air_v_op_arg2(op), fm, esc))
         elif (al_eq(tag, sym("sw-arm")) and al_eq(xa_air_v_op_tag(xa_air_v_op_arg2(op)), sym("blk-ref"))):
-            return xa_air_w13b_esc_ops(tail(ops), fm, xa_air_w13b_esc_flat_ops(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc))
+            return xa_air_w13b_esc_ops_u(tail(ops), fm, xa_air_w13b_esc_flat_u(xa_air_v_op_arg2(xa_air_v_op_arg2(op)), fm, esc))
         else:
-            return xa_air_w13b_esc_ops(tail(ops), fm, esc)
+            return xa_air_w13b_esc_ops_u(tail(ops), fm, esc)
 
-# Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
-# State `st` is `(esc nstail tedges bad-mv)`.
-def xa_air_w13b_scan_insts(insts, i, n, fname, fm, st):
-    if (i >= n):
-        return st
-    else:
+# Fused in-place `!map` module/block/instruction scanner for W13-B (zero per-instruction state-list allocations).
+# local
+# !unique: esc: !map, nstail: !map, tedges: !map, bad_mv: !map
+def xa_air_w13b_scan_u(funcs, blks, b: int, nb: int, insts, i: int, ni: int, fname, fm, esc: dict[Any, Any], nstail: dict[Any, Any], tedges: dict[Any, Any], bad_mv: dict[Any, Any]):
+    if (i < ni):
         ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
-        args = xa_air_inst_args(ins)
-        esc = nth(0, st)
-        bad_mv = nth(3, st)
+        isv = vecp(ins)
+        op0 = (ins[2] if al_truthy(isv) else xa_air_inst_op(ins))
+        op = (op0 if stringp(op0) else str(op0))
+        args = (ins[3] if al_truthy(isv) else xa_air_inst_args(ins))
         is_dir = (al_equal(op, "call") or al_equal(op, "call.u"))
         cname = (
             str(xa_air_v_op_arg1(head(args)))
             if (al_truthy(is_dir) and pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")))
             else None
         )
-        esc1 = xa_air_w13b_esc_ops(((tail(args) if pairp(args) else None) if al_truthy(is_dir) else args), fm, esc)
-        esc2 = (
+        esc1: dict[Any, Any] = xa_air_w13b_esc_ops_u(((tail(args) if pairp(args) else None) if al_truthy(is_dir) else args), fm, esc)  # !unique
+        callee = (None if (cname is None) else fm.get(cname))
+        esc2: dict[Any, Any] = (
             map_put(esc1, cname, True)
-            if ((not (cname is None)) and
-                (cname in fm) and
-                (not al_num_eq(xa_list_len(tail(args)), xa_list_len(xa_air_fn_params(fm.get(cname))))))
+            if ((not (callee is None)) and
+                (not al_num_eq(xa_list_len(tail(args)), xa_list_len(xa_air_fn_params(callee)))))
             else esc1
-        )
-        bad1 = (
+        )  # !unique
+        bad1: dict[Any, Any] = (
             (
-                lambda callee:
+                lambda crets:
                     (
-                        lambda crets:
-                            (
-                                lambda dsts:
-                                    (
-                                        map_put(bad_mv, cname, True)
-                                        if ((xa_list_len(crets) >= 2) and (not al_truthy(xa_air_w13b_dsts_match_p(dsts, crets))))
-                                        else bad_mv
-                                    )
-                            )(xa_air_inst_dsts(ins))
-                    )(xa_air_fn_rets(callee))
-            )(fm.get(cname))
-            if ((not (cname is None)) and (cname in fm))
+                        map_put(bad_mv, cname, True)
+                        if (pairp(crets) and
+                            pairp(tail(crets)) and
+                            (not al_truthy(xa_air_w13b_dsts_match_p((ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins)), crets))))
+                        else bad_mv
+                    )
+            )(xa_air_fn_rets(callee))
+            if (not (callee is None))
             else bad_mv
+        )  # !unique
+        return xa_air_w13b_scan_u(funcs, blks, b, nb, insts, al_wrap((i + 1)), ni, fname, fm, esc2, nstail, tedges, bad1)
+    elif (b < nb):
+        blk = al_vec_ref(blks, b)
+        tm = xa_air_blk_term(blk)
+        top0 = xa_air_term_op(tm)
+        top = (top0 if stringp(top0) else str(top0))
+        targs = xa_air_term_args(tm)
+        is_tc = (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
+        cname = (
+            str(xa_air_v_op_arg1(head(targs)))
+            if (al_truthy(is_tc) and pairp(targs) and al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
+            else None
         )
-        return xa_air_w13b_scan_insts(insts, al_wrap((i + 1)), n, fname, fm, [esc2, nth(1, st), nth(2, st), bad1])
+        esc1: dict[Any, Any] = xa_air_w13b_esc_ops_u(((tail(targs) if pairp(targs) else None) if al_truthy(is_tc) else targs), fm, esc)  # !unique
+        callee = (None if (cname is None) else fm.get(cname))
+        esc2: dict[Any, Any] = (
+            map_put(esc1, cname, True)
+            if ((not (callee is None)) and
+                (not al_num_eq(xa_list_len(tail(targs)), xa_list_len(xa_air_fn_params(callee)))))
+            else esc1
+        )  # !unique
+        ns_p = (al_bool((not (cname is None))) and al_bool((not al_equal(cname, fname))))
+        nst1: dict[Any, Any] = (map_put(nstail, cname, True) if al_truthy(ns_p) else nstail)  # !unique
+        ted1: dict[Any, Any] = (map_put(tedges, fname, cons(cname, tedges.get(fname))) if al_truthy(ns_p) else (map_put(tedges, fname, cons(sym("non-direct"), tedges.get(fname))) if (al_equal(top, "tailcall.clo") or al_equal(top, "tailcall.rt")) else tedges))  # !unique
+        has_catch = al_or(
+            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
+            lambda: (al_equal(top, "h.catch.enter") or al_equal(top, "h.catch-ret"))
+        )
+        bad1: dict[Any, Any] = (map_put(bad_mv, fname, True) if al_truthy(has_catch) else bad_mv)  # !unique
+        nb1 = al_wrap((b + 1))
+        if (nb1 < nb):
+            iv = xa_air_blk_insts(al_vec_ref(blks, nb1))
+            return xa_air_w13b_scan_u(funcs, blks, nb1, nb, iv, 0, al_len(iv), fname, fm, esc2, nst1, ted1, bad1)
+        else:
+            return xa_air_w13b_scan_u(funcs, blks, nb1, nb, None, 0, 0, fname, fm, esc2, nst1, ted1, bad1)
+    elif (funcs is None):
+        return [esc, nstail, tedges, bad_mv]
+    else:
+        fn = head(funcs)
+        nm = xa_air_fn_name(fn)
+        esc0: dict[Any, Any] = (map_put(esc, nm, True) if al_truthy(xa_air_w13b_fn_esc_attr_p(fn)) else esc)  # !unique
+        nblks = xa_air_fn_blocks(fn)
+        nnb = al_len(nblks)
+        if (nnb > 0):
+            iv = xa_air_blk_insts(nblks[0])
+            return xa_air_w13b_scan_u(tail(funcs), nblks, 0, nnb, iv, 0, al_len(iv), nm, fm, esc0, nstail, tedges, bad_mv)
+        else:
+            return xa_air_w13b_scan_u(tail(funcs), nblks, 0, 0, None, 0, 0, nm, fm, esc0, nstail, tedges, bad_mv)
 
 # True when destination bindings `dsts` match return rep list `crets` in exact length and type order.
 def xa_air_w13b_dsts_match_p(dsts, crets):
@@ -1811,60 +1903,17 @@ def xa_air_w13b_dsts_match_p(dsts, crets):
     else:
         return None
 
-# Scan all blocks of function `fn` for escapes, non-self tailcalls, tailcall edges, catch/handler blocks, and MV calls.
-def xa_air_w13b_scan_blks(blks, b, nb, fname, fm, st):
-    if (b >= nb):
-        return st
-    else:
-        blk = al_vec_ref(blks, b)
-        insts = xa_air_blk_insts(blk)
-        st1 = xa_air_w13b_scan_insts(insts, 0, al_len(insts), fname, fm, st)
-        tm = xa_air_blk_term(blk)
-        top = str(xa_air_term_op(tm))
-        targs = xa_air_term_args(tm)
-        esc = nth(0, st1)
-        nstail = nth(1, st1)
-        tedges = nth(2, st1)
-        bad_mv = nth(3, st1)
-        is_tc = (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))
-        cname = (
-            str(xa_air_v_op_arg1(head(targs)))
-            if (al_truthy(is_tc) and pairp(targs) and al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")))
-            else None
-        )
-        esc1 = xa_air_w13b_esc_ops(((tail(targs) if pairp(targs) else None) if al_truthy(is_tc) else targs), fm, esc)
-        esc2 = (
-            map_put(esc1, cname, True)
-            if ((not (cname is None)) and
-                (cname in fm) and
-                (not al_num_eq(xa_list_len(tail(targs)), xa_list_len(xa_air_fn_params(fm.get(cname))))))
-            else esc1
-        )
-        nst1 = (
-            map_put(nstail, cname, True)
-            if ((not (cname is None)) and (not al_equal(cname, fname)))
-            else nstail
-        )
-        prev_te = xa_air_w13b_mget(tedges, fname)
-        ted1 = (map_put(tedges, fname, cons(cname, prev_te)) if ((not (cname is None)) and (not al_equal(cname, fname))) else (map_put(tedges, fname, cons(sym("non-direct"), prev_te)) if (al_equal(top, "tailcall.clo") or al_equal(top, "tailcall.rt")) else tedges))
-        has_catch = al_or(
-            xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"),
-            lambda: (al_equal(top, "h.catch.enter") or al_equal(top, "h.catch-ret"))
-        )
-        bad1 = (map_put(bad_mv, fname, True) if al_truthy(has_catch) else bad_mv)
-        return xa_air_w13b_scan_blks(blks, al_wrap((b + 1)), nb, fname, fm, [esc2, nst1, ted1, bad1])
-
 # Scan all functions of module `funcs` into `(esc nstail tedges bad-mv)`.
 def xa_air_w13b_scan_mod(funcs, fm, st):
-    if (funcs is None):
-        return st
-    else:
-        fn = head(funcs)
-        nm = xa_air_fn_name(fn)
-        esc0 = (map_put(nth(0, st), nm, True) if al_truthy(xa_air_w13b_fn_esc_attr_p(fn)) else nth(0, st))
-        blks = xa_air_fn_blocks(fn)
-        st1 = xa_air_w13b_scan_blks(blks, 0, al_len(blks), nm, fm, [esc0, nth(1, st), nth(2, st), nth(3, st)])
-        return xa_air_w13b_scan_mod(tail(funcs), fm, st1)
+    e0 = nth(0, st)
+    n0 = nth(1, st)
+    t0 = nth(2, st)
+    b0 = nth(3, st)
+    esc: dict[Any, Any] = ({} if al_num_eq(al_len(e0), 0) else xa_air_copy_to_umap(map_keys(e0), e0, {}))  # !unique
+    nst: dict[Any, Any] = ({} if al_num_eq(al_len(n0), 0) else xa_air_copy_to_umap(map_keys(n0), n0, {}))  # !unique
+    ted: dict[Any, Any] = ({} if al_num_eq(al_len(t0), 0) else xa_air_copy_to_umap(map_keys(t0), t0, {}))  # !unique
+    bad: dict[Any, Any] = ({} if al_num_eq(al_len(b0), 0) else xa_air_copy_to_umap(map_keys(b0), b0, {}))  # !unique
+    return xa_air_w13b_scan_u(funcs, None, 0, 0, None, 0, 0, "", fm, esc, nst, ted, bad)
 
 # True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).
 def xa_air_w13b_param_only_unbox_p(blks, b, nb, pname, seen):

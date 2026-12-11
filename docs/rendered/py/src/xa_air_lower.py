@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 241 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -701,10 +701,316 @@ def xa_air_l_st_restore_lam(st, st_end, fn_sigs1, nlifted):
         c[26]
     ])
 
+# Zero-allocation decimal string for SSA indices 64..127 (binary dispatch into static RO-data).
+# local
+def xa_air_l_num_str_hi(vid: int) -> str:
+    if (vid < 96):
+        if (vid < 80):
+            if (vid < 72):
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 64):
+                    return "64"
+                elif al_equal(__xar_case_k, 65):
+                    return "65"
+                elif al_equal(__xar_case_k, 66):
+                    return "66"
+                elif al_equal(__xar_case_k, 67):
+                    return "67"
+                elif al_equal(__xar_case_k, 68):
+                    return "68"
+                elif al_equal(__xar_case_k, 69):
+                    return "69"
+                elif al_equal(__xar_case_k, 70):
+                    return "70"
+                else:
+                    return "71"
+            else:
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 72):
+                    return "72"
+                elif al_equal(__xar_case_k, 73):
+                    return "73"
+                elif al_equal(__xar_case_k, 74):
+                    return "74"
+                elif al_equal(__xar_case_k, 75):
+                    return "75"
+                elif al_equal(__xar_case_k, 76):
+                    return "76"
+                elif al_equal(__xar_case_k, 77):
+                    return "77"
+                elif al_equal(__xar_case_k, 78):
+                    return "78"
+                else:
+                    return "79"
+        elif (vid < 88):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 80):
+                return "80"
+            elif al_equal(__xar_case_k, 81):
+                return "81"
+            elif al_equal(__xar_case_k, 82):
+                return "82"
+            elif al_equal(__xar_case_k, 83):
+                return "83"
+            elif al_equal(__xar_case_k, 84):
+                return "84"
+            elif al_equal(__xar_case_k, 85):
+                return "85"
+            elif al_equal(__xar_case_k, 86):
+                return "86"
+            else:
+                return "87"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 88):
+                return "88"
+            elif al_equal(__xar_case_k, 89):
+                return "89"
+            elif al_equal(__xar_case_k, 90):
+                return "90"
+            elif al_equal(__xar_case_k, 91):
+                return "91"
+            elif al_equal(__xar_case_k, 92):
+                return "92"
+            elif al_equal(__xar_case_k, 93):
+                return "93"
+            elif al_equal(__xar_case_k, 94):
+                return "94"
+            else:
+                return "95"
+    elif (vid < 112):
+        if (vid < 104):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 96):
+                return "96"
+            elif al_equal(__xar_case_k, 97):
+                return "97"
+            elif al_equal(__xar_case_k, 98):
+                return "98"
+            elif al_equal(__xar_case_k, 99):
+                return "99"
+            elif al_equal(__xar_case_k, 100):
+                return "100"
+            elif al_equal(__xar_case_k, 101):
+                return "101"
+            elif al_equal(__xar_case_k, 102):
+                return "102"
+            else:
+                return "103"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 104):
+                return "104"
+            elif al_equal(__xar_case_k, 105):
+                return "105"
+            elif al_equal(__xar_case_k, 106):
+                return "106"
+            elif al_equal(__xar_case_k, 107):
+                return "107"
+            elif al_equal(__xar_case_k, 108):
+                return "108"
+            elif al_equal(__xar_case_k, 109):
+                return "109"
+            elif al_equal(__xar_case_k, 110):
+                return "110"
+            else:
+                return "111"
+    elif (vid < 120):
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 112):
+            return "112"
+        elif al_equal(__xar_case_k, 113):
+            return "113"
+        elif al_equal(__xar_case_k, 114):
+            return "114"
+        elif al_equal(__xar_case_k, 115):
+            return "115"
+        elif al_equal(__xar_case_k, 116):
+            return "116"
+        elif al_equal(__xar_case_k, 117):
+            return "117"
+        elif al_equal(__xar_case_k, 118):
+            return "118"
+        else:
+            return "119"
+    else:
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 120):
+            return "120"
+        elif al_equal(__xar_case_k, 121):
+            return "121"
+        elif al_equal(__xar_case_k, 122):
+            return "122"
+        elif al_equal(__xar_case_k, 123):
+            return "123"
+        elif al_equal(__xar_case_k, 124):
+            return "124"
+        elif al_equal(__xar_case_k, 125):
+            return "125"
+        elif al_equal(__xar_case_k, 126):
+            return "126"
+        else:
+            return "127"
+
+# Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
+# local
+def xa_air_l_num_str(vid: int) -> str:
+    if ((vid < 0) or (vid >= 128)):
+        return number_to_string(vid)
+    elif (vid >= 64):
+        return xa_air_l_num_str_hi(vid)
+    elif (vid < 32):
+        if (vid < 16):
+            if (vid < 8):
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 0):
+                    return "0"
+                elif al_equal(__xar_case_k, 1):
+                    return "1"
+                elif al_equal(__xar_case_k, 2):
+                    return "2"
+                elif al_equal(__xar_case_k, 3):
+                    return "3"
+                elif al_equal(__xar_case_k, 4):
+                    return "4"
+                elif al_equal(__xar_case_k, 5):
+                    return "5"
+                elif al_equal(__xar_case_k, 6):
+                    return "6"
+                else:
+                    return "7"
+            else:
+                __xar_case_k = vid
+                if al_equal(__xar_case_k, 8):
+                    return "8"
+                elif al_equal(__xar_case_k, 9):
+                    return "9"
+                elif al_equal(__xar_case_k, 10):
+                    return "10"
+                elif al_equal(__xar_case_k, 11):
+                    return "11"
+                elif al_equal(__xar_case_k, 12):
+                    return "12"
+                elif al_equal(__xar_case_k, 13):
+                    return "13"
+                elif al_equal(__xar_case_k, 14):
+                    return "14"
+                else:
+                    return "15"
+        elif (vid < 24):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 16):
+                return "16"
+            elif al_equal(__xar_case_k, 17):
+                return "17"
+            elif al_equal(__xar_case_k, 18):
+                return "18"
+            elif al_equal(__xar_case_k, 19):
+                return "19"
+            elif al_equal(__xar_case_k, 20):
+                return "20"
+            elif al_equal(__xar_case_k, 21):
+                return "21"
+            elif al_equal(__xar_case_k, 22):
+                return "22"
+            else:
+                return "23"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 24):
+                return "24"
+            elif al_equal(__xar_case_k, 25):
+                return "25"
+            elif al_equal(__xar_case_k, 26):
+                return "26"
+            elif al_equal(__xar_case_k, 27):
+                return "27"
+            elif al_equal(__xar_case_k, 28):
+                return "28"
+            elif al_equal(__xar_case_k, 29):
+                return "29"
+            elif al_equal(__xar_case_k, 30):
+                return "30"
+            else:
+                return "31"
+    elif (vid < 48):
+        if (vid < 40):
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 32):
+                return "32"
+            elif al_equal(__xar_case_k, 33):
+                return "33"
+            elif al_equal(__xar_case_k, 34):
+                return "34"
+            elif al_equal(__xar_case_k, 35):
+                return "35"
+            elif al_equal(__xar_case_k, 36):
+                return "36"
+            elif al_equal(__xar_case_k, 37):
+                return "37"
+            elif al_equal(__xar_case_k, 38):
+                return "38"
+            else:
+                return "39"
+        else:
+            __xar_case_k = vid
+            if al_equal(__xar_case_k, 40):
+                return "40"
+            elif al_equal(__xar_case_k, 41):
+                return "41"
+            elif al_equal(__xar_case_k, 42):
+                return "42"
+            elif al_equal(__xar_case_k, 43):
+                return "43"
+            elif al_equal(__xar_case_k, 44):
+                return "44"
+            elif al_equal(__xar_case_k, 45):
+                return "45"
+            elif al_equal(__xar_case_k, 46):
+                return "46"
+            else:
+                return "47"
+    elif (vid < 56):
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 48):
+            return "48"
+        elif al_equal(__xar_case_k, 49):
+            return "49"
+        elif al_equal(__xar_case_k, 50):
+            return "50"
+        elif al_equal(__xar_case_k, 51):
+            return "51"
+        elif al_equal(__xar_case_k, 52):
+            return "52"
+        elif al_equal(__xar_case_k, 53):
+            return "53"
+        elif al_equal(__xar_case_k, 54):
+            return "54"
+        else:
+            return "55"
+    else:
+        __xar_case_k = vid
+        if al_equal(__xar_case_k, 56):
+            return "56"
+        elif al_equal(__xar_case_k, 57):
+            return "57"
+        elif al_equal(__xar_case_k, 58):
+            return "58"
+        elif al_equal(__xar_case_k, 59):
+            return "59"
+        elif al_equal(__xar_case_k, 60):
+            return "60"
+        elif al_equal(__xar_case_k, 61):
+            return "61"
+        elif al_equal(__xar_case_k, 62):
+            return "62"
+        else:
+            return "63"
+
 # Scan forward from the value counter until finding a prefixed SSA name absent from the reserved set.
 def xa_air_l_fresh_val_loop(pfx, vid, used):
-    cand = (pfx + number_to_string(vid))
-    if (al_bool((cand in used)) is None):
+    cand = (pfx + xa_air_l_num_str(vid))
+    if ((used is None) or (al_bool((cand in used)) is None)):
         return cons(cand, al_wrap((vid + 1)))
     else:
         return xa_air_l_fresh_val_loop(pfx, al_wrap((vid + 1)), used)
@@ -1304,21 +1610,26 @@ def xa_air_l_ret_guards_from_type(rawret):
 
 # Parse a `let`/`let*` binding (`(x e)`, `((x T) e)`, or `(x !T e)`) into `(name rhs-expr)`.
 def xa_air_l_let_bind_name(b):
-    if (not (pairp(b) and al_truthy(xa_air_proper_list_p(b)))):
+    if (not pairp(b)):
         return None
-    elif (al_num_eq(xa_list_len(b), 2) and symbolp(head(b))):
-        return [symbol_to_string(head(b)), nth(1, b)]
-    elif (al_num_eq(xa_list_len(b), 2) and
-        pairp(head(b)) and
-        al_truthy(xa_air_proper_list_p(head(b))) and
-        symbolp(head(head(b)))):
-        return [symbol_to_string(head(head(b))), nth(1, b)]
-    elif (al_num_eq(xa_list_len(b), 3) and
-        symbolp(head(b)) and
-        al_truthy(xa_air_l_bang_sym_p(nth(1, b)))):
-        return [symbol_to_string(head(b)), nth(2, b)]
     else:
-        return None
+        b1 = tail(b)
+        if (not pairp(b1)):
+            return None
+        else:
+            b2 = tail(b1)
+            hd = head(b)
+            if (b2 is None):
+                if symbolp(hd):
+                    return [symbol_to_string(hd), head(b1)]
+                elif (pairp(hd) and symbolp(head(hd)) and al_truthy(xa_air_proper_list_p(tail(hd)))):
+                    return [symbol_to_string(head(hd)), head(b1)]
+                else:
+                    return None
+            elif (pairp(b2) and (tail(b2) is None) and symbolp(hd) and al_truthy(xa_air_l_bang_sym_p(head(b1)))):
+                return [symbol_to_string(hd), head(b2)]
+            else:
+                return None
 
 # Recognize special forms that are lowered structurally rather than called as ordinary functions or `->>` steps.
 def xa_air_l_special_form_p(hn):
@@ -2027,6 +2338,14 @@ def xa_air_l_build_mv_cand_set(defs, acc):
         d = head(defs)
         return xa_air_l_build_mv_cand_set(tail(defs), (acc if (al_truthy(nth(5, d)) or al_truthy(nth(8, d))) else xa_sb_put(nth(0, d), True, acc)))
 
+# Last proper element of non-empty list `xs` without reversing.
+# local
+def xa_air_l_last_car(xs):
+    if pairp(tail(xs)):
+        return xa_air_l_last_car(tail(xs))
+    else:
+        return head(xs)
+
 # Filter unannotated definitions down to those whose bodies can potentially return multiple values.
 def xa_air_l_filter_mv_defs(defs, mv_set, fn_ret_map, acc):
     if (defs is None):
@@ -2038,7 +2357,8 @@ def xa_air_l_filter_mv_defs(defs, mv_set, fn_ret_map, acc):
         if (al_truthy(is_main) or al_truthy(has_ret)):
             return xa_air_l_filter_mv_defs(tail(defs), mv_set, fn_ret_map, acc)
         else:
-            last_b = head(reverse(nth(4, d)))
+            b = nth(4, d)
+            last_b = (xa_air_l_last_car(b) if pairp(b) else None)
             env0 = xa_air_l_seed_param_names_set(nth(9, d), {})
             keep = xa_air_l_expr_can_mv_loop([[sym("tail"), last_b, env0, None]], mv_set, fn_ret_map)
             return xa_air_l_filter_mv_defs(tail(defs), mv_set, fn_ret_map, (cons(d, acc) if al_truthy(keep) else acc))
@@ -3659,9 +3979,9 @@ def xa_air_l_gk_expand(gk):
     else:
         return gk
 
-# True for the kinds the `int` guard accepts: a tagged fixnum or a heap BigInt (never `f64`).
+# True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
 def xa_air_l_int_kind_p(k):
-    return (al_equal(k, "fix") or al_equal(k, "bigint"))
+    return (al_equal(k, "fix") or (al_equal(k, "bigint") or al_equal(k, "int")))
 
 # True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
 # `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.

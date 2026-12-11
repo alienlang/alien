@@ -2407,7 +2407,7 @@ pub fn xa_air_l_plan_builtin(fn_name: Val, argc: Val, args: Val, env: Val, fn_si
 /// Resolve a symbol call following Lisp-1 precedence: `__xa_b_` aliases, lexical bindings (closure call),
 /// user functions, then builtins.
 pub fn xa_air_l_plan_call_opts(fn_name: Val, argc: Val, args: Val, env: Val, fn_sigs: Val, in_tail: Val, want_mv: Val, pure_clo_ok: Val) -> Val {
-    if al_truthy(&(xa_bi_alias_p(fn_name))) {
+    if ((fn_name.len() > 0) && (al_at(fn_name, 0) == 95) && al_truthy(&(xa_bi_alias_p(fn_name)))) {
         xa_air_l_plan_builtin_opts(xa_bi_name(fn_name), argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
     } else if al_truthy(&(xa_sb_has_p(fn_name, env))) {
         if (argc > 1030) {
@@ -2415,45 +2415,66 @@ pub fn xa_air_l_plan_call_opts(fn_name: Val, argc: Val, args: Val, env: Val, fn_
         } else {
             xa_air_ok(vec![sym("call-clo-sym"), vec![in_tail, want_mv]])
         }
-    } else if al_truthy(&(xa_sb_has_p(fn_name, fn_sigs))) {
-        let sig = xa_sb_get_val(fn_name, fn_sigs);
-        let arity = nth(0, sig);
-        let retcnt = nth(1, sig);
-        let fcaps = nth(2, sig);
-        if (!(argc == arity)) {
-            xa_air_l_arity_err(fn_name, arity, arity, argc)
-        } else if ((xa_list_len(sig) > 6) && al_eq(nth(6, sig), sym("extern-c"))) {
-            xa_air_ok(vec![sym("call-ext"), vec![nth(7, sig), nth(8, sig), nth(9, sig), in_tail, want_mv]])
-        } else if (argc > 1030) {
-            xa_air_err("Too many call arguments (max 1030)")
-        } else {
-            let wn = xa_air_l_dual_target(sig);
-            let s = (if wn.is_none() { sig } else { xa_sb_get_val(wn, fn_sigs) });
-            xa_air_ok(
-                vec![
-                    sym("call-fn"),
-                    vec![
-                        (if wn.is_none() { fn_name } else { wn }),
-                        retcnt,
-                        fcaps,
-                        in_tail,
-                        want_mv,
-                        nth(3, s),
-                        nth(4, s),
-                        (if (xa_list_len(s) > 5) { nth(5, s) } else { None }),
-                        (if ((xa_list_len(s) > 7) && al_eq(nth(6, s), sym("sacc"))) { nth(7, s) } else { None })
-                    ]
-                ]
-            )
-        }
-    } else if ((fn_name == "t") || (fn_name == "nil")) {
-        if (argc > 1030) {
-            xa_air_err("Too many call arguments (max 1030)")
-        } else {
-            xa_air_ok(vec![sym("call-clo-sym"), vec![in_tail, want_mv]])
-        }
     } else {
-        xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
+        let sig = xa_sb_get_val(fn_name, fn_sigs);
+        if pairp(sig) {
+            let arity = head(sig);
+            let t1 = tail(sig);
+            let retcnt = head(t1);
+            let t2 = tail(t1);
+            let fcaps = head(t2);
+            let t3 = tail(t2);
+            let t4 = (if pairp(t3) { tail(t3) } else { None });
+            let t5 = (if pairp(t4) { tail(t4) } else { None });
+            let t6 = (if pairp(t5) { tail(t5) } else { None });
+            if (!(argc == arity)) {
+                xa_air_l_arity_err(fn_name, arity, arity, argc)
+            } else if (pairp(t6) && al_eq(head(t6), sym("extern-c"))) {
+                let t7 = tail(t6);
+                let t8 = tail(t7);
+                xa_air_ok(vec![sym("call-ext"), vec![head(t7), head(t8), head(tail(t8)), in_tail, want_mv]])
+            } else if (argc > 1030) {
+                xa_air_err("Too many call arguments (max 1030)")
+            } else {
+                let wn = if (pairp(t6) && al_eq(head(t6), sym("dual")) && pairp(tail(t6))) {
+                    head(tail(t6))
+                } else {
+                    None
+                };
+                let s3 = (if wn.is_none() { t3 } else { tail(tail(tail(xa_sb_get_val(wn, fn_sigs)))) });
+                let s4 = tail(s3);
+                let s5 = tail(s4);
+                let s6 = (if pairp(s5) { tail(s5) } else { None });
+                xa_air_ok(
+                    vec![
+                        sym("call-fn"),
+                        vec![
+                            (if wn.is_none() { fn_name } else { wn }),
+                            retcnt,
+                            fcaps,
+                            in_tail,
+                            want_mv,
+                            head(s3),
+                            head(s4),
+                            (if pairp(s5) { head(s5) } else { None }),
+                            if (pairp(s6) && al_eq(head(s6), sym("sacc")) && pairp(tail(s6))) {
+                                head(tail(s6))
+                            } else {
+                                None
+                            }
+                        ]
+                    ]
+                )
+            }
+        } else if ((fn_name == "t") || (fn_name == "nil")) {
+            if (argc > 1030) {
+                xa_air_err("Too many call arguments (max 1030)")
+            } else {
+                xa_air_ok(vec![sym("call-clo-sym"), vec![in_tail, want_mv]])
+            }
+        } else {
+            xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv, pure_clo_ok)
+        }
     }
 }
 
@@ -2498,14 +2519,16 @@ pub fn xa_air_l_push_list_items(xs: Val, item_tag: Val, extra: Val, acc: Val) ->
     }
 }
 
-/// Queue only potential assignment-containing children, preserving the scanner's visit order.
+/// Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
 // local
-fn xa_air_l_push_setq_forms(xs: Val, acc: Val) -> Val {
+fn xa_air_l_push_setq_proper(xs: Val, orig: Val, acc: Val) -> Val {
     if xs.is_none() {
         acc
+    } else if (!pairp(xs)) {
+        orig
     } else {
         let e = head(xs);
-        xa_air_l_push_setq_forms(tail(xs), (if pairp(e) { cons(e, acc) } else { acc }))
+        xa_air_l_push_setq_proper(tail(xs), orig, (if pairp(e) { cons(e, acc) } else { acc }))
     }
 }
 
@@ -2515,11 +2538,7 @@ pub fn xa_air_l_push_cond_scan(cls: Val, acc: Val) -> Val {
         acc
     } else {
         let cl = head(cls);
-        if (!(pairp(cl) && al_truthy(&(xa_air_proper_list_p(cl))))) {
-            xa_air_l_push_cond_scan(tail(cls), acc)
-        } else {
-            xa_air_l_push_cond_scan(tail(cls), xa_air_l_push_setq_forms(cl, acc))
-        }
+        xa_air_l_push_cond_scan(tail(cls), (if pairp(cl) { xa_air_l_push_setq_proper(cl, acc, acc) } else { acc }))
     }
 }
 
@@ -2529,11 +2548,7 @@ pub fn xa_air_l_push_case_scan(cls: Val, acc: Val) -> Val {
         acc
     } else {
         let cl = head(cls);
-        if (!(pairp(cl) && al_truthy(&(xa_air_proper_list_p(cl))))) {
-            xa_air_l_push_case_scan(tail(cls), acc)
-        } else {
-            xa_air_l_push_case_scan(tail(cls), xa_air_l_push_setq_forms(tail(cl), acc))
-        }
+        xa_air_l_push_case_scan(tail(cls), (if pairp(cl) { xa_air_l_push_setq_proper(tail(cl), acc, acc) } else { acc }))
     }
 }
 
@@ -2544,27 +2559,39 @@ pub fn xa_air_l_scan_setq_loop(stk: Val, acc: Val) -> Val {
     } else {
         let e = head(stk);
         let rem = tail(stk);
-        if (!(pairp(e) && al_truthy(&(xa_air_proper_list_p(e))))) {
+        if (!pairp(e)) {
             xa_air_l_scan_setq_loop(rem, acc)
         } else if (!symbolp(head(e))) {
-            xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(e, rem), acc)
+            xa_air_l_scan_setq_loop(xa_air_l_push_setq_proper(e, rem, rem), acc)
         } else {
             let hn = head(e);
             let args = tail(e);
             if (al_eq(hn, sym("quote")) || al_eq(hn, sym("lambda")) || al_eq(hn, sym("__xa_vec_lit"))) {
                 xa_air_l_scan_setq_loop(rem, acc)
             } else if al_eq(hn, sym("__xa_setq")) {
-                let nm = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
-                let nacc = (if nm.is_none() { acc } else { xa_sb_put(nm, true, acc) });
-                let rhs = nth(1, args);
-                xa_air_l_scan_setq_loop((if pairp(rhs) { cons(rhs, rem) } else { rem }), nacc)
+                if (!al_truthy(&(xa_air_proper_list_p(args)))) {
+                    xa_air_l_scan_setq_loop(rem, acc)
+                } else {
+                    let nm = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
+                    let nacc = (if nm.is_none() { acc } else { xa_sb_put(nm, true, acc) });
+                    let rhs = nth(1, args);
+                    xa_air_l_scan_setq_loop((if pairp(rhs) { cons(rhs, rem) } else { rem }), nacc)
+                }
             } else if al_eq(hn, sym("case")) {
-                let tail_2 = xa_air_l_push_case_scan(tail(args), rem);
-                xa_air_l_scan_setq_loop((if pairp(head(args)) { cons(head(args), tail_2) } else { tail_2 }), acc)
+                if (!al_truthy(&(xa_air_proper_list_p(args)))) {
+                    xa_air_l_scan_setq_loop(rem, acc)
+                } else {
+                    let tail_2 = xa_air_l_push_case_scan(tail(args), rem);
+                    xa_air_l_scan_setq_loop((if pairp(head(args)) { cons(head(args), tail_2) } else { tail_2 }), acc)
+                }
             } else if al_eq(hn, sym("cond")) {
-                xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(args, rem), acc)
+                if (!al_truthy(&(xa_air_proper_list_p(args)))) {
+                    xa_air_l_scan_setq_loop(rem, acc)
+                } else {
+                    xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(args, rem), acc)
+                }
             } else {
-                xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(args, rem), acc)
+                xa_air_l_scan_setq_loop(xa_air_l_push_setq_proper(args, rem, rem), acc)
             }
         }
     }

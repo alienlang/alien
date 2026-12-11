@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -103,6 +106,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1536,7 +1550,11 @@ func xaAirLFnsigsRetmapKeys(ks any, fnSigs any, m any) any {
 	} else {
 		k := alHead(ks)
 		sig := xaSbGetVal(k, fnSigs)
-		return xaAirLFnsigsRetmapKeys(alTail(ks), fnSigs, xaSbPut(k, nth(1, sig), m))
+		return xaAirLFnsigsRetmapKeys(
+			alTail(ks),
+			fnSigs,
+			func() any { if pairp(sig) { return xaSbPut(k, nth(1, sig), m) }; return m }(),
+		)
 	}
 }
 
@@ -3315,20 +3333,17 @@ func xaAirLRegInstsVt(insts any, i any, n any, blkId any, valtbl any, valordRev 
 	}
 }
 
-// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
-// `rt_fbip_map_put` and zero per-block helper tuple allocations.
+// Drain multi-destination instruction `dsts` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
 // local
 // !unique: valtbl: !map, blkidx: !map
-func xaAirLBuildBlksU(rawBlks any, blkId int64, loophdr any, selfTgt any, blkAcc any, bparams any, curB int64, insts any, i int64, ni int64, dsts any, iop any, ifacts any, valtbl map[any]any, valordRev any, vid int64, blkidx map[any]any) any {
+func xaAirLBuildBlksMd(rawBlks any, blkId int64, lhTgt any, blkAcc any, curB int64, insts any, i int64, ni int64, dsts any, iop any, ifacts any, valtbl map[any]any, valordRev any, vid int64, blkidx map[any]any) any {
 	if pairp(dsts) {
 		d := alHead(dsts)
-		return xaAirLBuildBlksU(
+		return xaAirLBuildBlksMd(
 			rawBlks,
 			blkId,
-			loophdr,
-			selfTgt,
+			lhTgt,
 			blkAcc,
-			nil,
 			curB,
 			insts,
 			i,
@@ -3341,82 +3356,111 @@ func xaAirLBuildBlksU(rawBlks any, blkId int64, loophdr any, selfTgt any, blkAcc
 			alWrap((vid + 1)),
 			blkidx,
 		)
-	} else if pairp(bparams) {
-		p := alHead(bparams)
+	} else {
 		return xaAirLBuildBlksU(
 			rawBlks,
 			blkId,
-			loophdr,
-			selfTgt,
+			lhTgt,
 			blkAcc,
-			alTail(bparams),
 			curB,
 			insts,
 			i,
 			ni,
-			nil,
-			nil,
-			nil,
+			valtbl,
+			valordRev,
+			vid,
+			blkidx,
+		)
+	}
+}
+
+// Drain block parameters `bparams` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
+// local
+// !unique: valtbl: !map, blkidx: !map
+func xaAirLBuildBlksBp(rawBlks any, blkId int64, lhTgt any, blkAcc any, bparams any, curB int64, insts any, ni int64, valtbl map[any]any, valordRev any, vid int64, blkidx map[any]any) any {
+	if pairp(bparams) {
+		p := alHead(bparams)
+		return xaAirLBuildBlksBp(
+			rawBlks,
+			blkId,
+			lhTgt,
+			blkAcc,
+			alTail(bparams),
+			curB,
+			insts,
+			ni,
 			alPut(valtbl, alHead(p), []any{vid, alHead(alTail(p)), nth(2, p), curB, -1, "param"}),
 			alCons(alHead(p), valordRev),
 			alWrap((vid + 1)),
 			blkidx,
 		)
-	} else if (i < ni) {
+	} else {
+		return xaAirLBuildBlksU(
+			rawBlks,
+			blkId,
+			lhTgt,
+			blkAcc,
+			curB,
+			insts,
+			0,
+			ni,
+			valtbl,
+			valordRev,
+			vid,
+			blkidx,
+		)
+	}
+}
+
+// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: 12-arg hot per-instruction loop (`(fx< i ni)` first)
+// with `bparams` and rare multi-dst split to sibling tail-recursive helpers to cut stack spills and branches.
+// local
+// !unique: valtbl: !map, blkidx: !map
+func xaAirLBuildBlksU(rawBlks any, blkId int64, lhTgt any, blkAcc any, curB int64, insts any, i int64, ni int64, valtbl map[any]any, valordRev any, vid int64, blkidx map[any]any) any {
+	if (i < ni) {
 		ins := alVecRef(insts, i)
-		ds := xaAirInstDsts(ins)
+		isv := vecp(ins)
+		ds := func() any { if alTruthy(isv) { return alVecRef(ins, 1) }; return xaAirInstDsts(ins) }()
 		if (ds == nil) {
 			return xaAirLBuildBlksU(
 				rawBlks,
 				blkId,
-				loophdr,
-				selfTgt,
+				lhTgt,
 				blkAcc,
-				nil,
 				curB,
 				insts,
 				alWrap((i + 1)),
 				ni,
-				nil,
-				nil,
-				nil,
 				valtbl,
 				valordRev,
 				vid,
 				blkidx,
 			)
 		} else {
-			op := xaAirInstOp(ins)
-			facts := xaAirInstFacts(ins)
+			op := func() any { if alTruthy(isv) { return alVecRef(ins, 2) }; return xaAirInstOp(ins) }()
+			facts := func() any { if alTruthy(isv) { return alVecRef(ins, 4) }; return xaAirInstFacts(ins) }()
 			d0 := alHead(ds)
 			if (alTail(ds) == nil) {
 				return xaAirLBuildBlksU(
 					rawBlks,
 					blkId,
-					loophdr,
-					selfTgt,
+					lhTgt,
 					blkAcc,
-					nil,
 					curB,
 					insts,
 					alWrap((i + 1)),
 					ni,
-					nil,
-					nil,
-					nil,
 					alPut(valtbl, alHead(d0), []any{vid, alHead(alTail(d0)), facts, curB, i, op}),
 					alCons(alHead(d0), valordRev),
 					alWrap((vid + 1)),
 					blkidx,
 				)
 			} else {
-				return xaAirLBuildBlksU(
+				return xaAirLBuildBlksMd(
 					rawBlks,
 					blkId,
-					loophdr,
-					selfTgt,
+					lhTgt,
 					blkAcc,
-					nil,
 					curB,
 					insts,
 					alWrap((i + 1)),
@@ -3444,27 +3488,41 @@ func xaAirLBuildBlksU(rawBlks any, blkId int64, loophdr any, selfTgt any, blkAcc
 		instsVec := xaAirListToVec(func() any { if pairp(r2) { return alHead(r2) }; return nil }())
 		term := func() any { if pairp(r3) { return alHead(r3) }; return nil }()
 		battrs0 := alHead(r4)
-		battrs := func() any { if (alTruthy(loophdr) && alEqual(bname, selfTgt)) { return alCons("loop-header", battrs0) }; return battrs0 }()
+		battrs := func() any { if ((!(lhTgt == nil)) && alEqual(bname, lhTgt)) { return alCons("loop-header", battrs0) }; return battrs0 }()
 		blk := xaAirMkBlk(blkId, bname, bps, instsVec, term, battrs)
-		return xaAirLBuildBlksU(
-			alTail(rawBlks),
-			alWrap((blkId + 1)),
-			loophdr,
-			selfTgt,
-			alCons(blk, blkAcc),
-			bps,
-			blkId,
-			instsVec,
-			0,
-			alLen(instsVec),
-			nil,
-			nil,
-			nil,
-			valtbl,
-			valordRev,
-			vid,
-			alPut(blkidx, bname, blkId),
-		)
+		nv := alLen(instsVec)
+		var bidx1 map[any]any = alPut(blkidx, bname, blkId) // !unique
+		if pairp(bps) {
+			return xaAirLBuildBlksBp(
+				alTail(rawBlks),
+				alWrap((blkId + 1)),
+				lhTgt,
+				alCons(blk, blkAcc),
+				bps,
+				blkId,
+				instsVec,
+				nv,
+				valtbl,
+				valordRev,
+				vid,
+				bidx1,
+			)
+		} else {
+			return xaAirLBuildBlksU(
+				alTail(rawBlks),
+				alWrap((blkId + 1)),
+				lhTgt,
+				alCons(blk, blkAcc),
+				blkId,
+				instsVec,
+				0,
+				nv,
+				valtbl,
+				valordRev,
+				vid,
+				bidx1,
+			)
+		}
 	}
 }
 
@@ -3474,17 +3532,12 @@ func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAc
 	return xaAirLBuildBlksU(
 		rawBlks,
 		blkId,
-		loophdr,
-		selfTgt,
+		func() any { if alTruthy(loophdr) { return selfTgt }; return nil }(),
 		blkAcc,
-		nil,
 		blkId,
 		nil,
 		0,
 		0,
-		nil,
-		nil,
-		nil,
 		func() any { if (alLen(valtbl) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(valtbl), valtbl, map[any]any{}) }(),
 		valordRev,
 		vid,
@@ -3697,6 +3750,17 @@ func xaAirLRccCurRty(st any) any {
 	}
 }
 
+// Populate reserved SSA parameter-name set using in-place `!map` without allocating an unused identity env map.
+// local
+// !unique: used: !map, -> !map
+func xaAirLSeedParamUsed(params any, used map[any]any) map[any]any {
+	if (params == nil) {
+		return used
+	} else {
+		return xaAirLSeedParamUsed(alTail(params), alPut(used, alHead(alHead(params)), true))
+	}
+}
+
 // Lower one top-level function definition into a complete AIR-H function record, including parameter
 // guards, body lowering, and block finalization.
 func xaAirLLowerDef(defItem any, st any) any {
@@ -3709,9 +3773,11 @@ func xaAirLLowerDef(defItem any, st any) any {
 	pguards := nth(6, defItem)
 	rguards := nth(7, defItem)
 	rawPnames := nth(9, defItem)
-	fbipPnames := func() any { if (xaListLen(defItem) > 10) { return nth(10, defItem) }; return nil }()
-	kst := func() any { if (xaListLen(defItem) > 11) { return nth(11, defItem) }; return nil }()
-	if (xaListLen(params) > 1030) {
+	dlen := xaListLen(defItem)
+	plen := xaListLen(params)
+	fbipPnames := func() any { if (dlen > 10) { return nth(10, defItem) }; return nil }()
+	kst := func() any { if (dlen > 11) { return nth(11, defItem) }; return nil }()
+	if (plen > 1030) {
 		return alCons(xaAirErr(alCat("air-lower: Too many function parameters (max 1030) in ", fname)), st)
 	} else if (retcnt > 8) {
 		return alCons(xaAirErr("values: more than 8 return values not supported"), st)
@@ -3728,15 +3794,24 @@ func xaAirLLowerDef(defItem any, st any) any {
 			},
 		)
 		selfTgt := func() any { if alTruthy(useBody0) { return "body_0" }; return "entry" }()
-		sq := xaAirLScanSetqNames(body)
+		sqm := alGet(xaAirLStFnsigs(st), 0)
+		sqh := func() any { if mapp(sqm) { return xaSbGetVal(fname, sqm) }; return nil }()
+		sq := func() any {
+			if alEq(sqh, true) {
+				return nil
+			} else if (!(sqh == nil)) {
+				return sqh
+			} else {
+				return xaAirLScanSetqNames(body)
+			}
+		}()
 		root := xaAirLDualRoot(fname, xaAirLStFnsigs(st))
 		s1 := xaAirLS1Plan(root, body, params, rawPnames, ptys, sq, isMain)
-		eu0 := xaAirLSeedParamEnv(params, map[any]any{}, map[any]any{})
-		used0 := alTail(eu0)
+		used0 := xaAirLSeedParamUsed(params, map[any]any{})
 		st0 := xaAirLStResetFn(
 			st,
 			fname,
-			xaListLen(params),
+			plen,
 			retcnt,
 			used0,
 			caps,
@@ -3745,7 +3820,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 			func() any { if alTruthy(hasPguards) { return pguards }; return nil }(),
 		)
 		st0b := xaAirLStSetOpts(st0, xaAirLStPureclop(st0), isMain, sq, root)
-		st0a := func() any { if (xaListLen(defItem) > 13) { return xaAirLStSetDbg(st0b, nth(13, defItem)) }; return st0b }()
+		st0a := func() any { if (dlen > 13) { return xaAirLStSetDbg(st0b, nth(13, defItem)) }; return st0b }()
 		stEnt := xaAirLOpenBlk("entry", eparams, nil, st0a)
 		prep := func() any {
 			if (!alTruthy(useBody0)) {
@@ -3763,7 +3838,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 					),
 					alTail(gr),
 				)
-				bvr := xaAirLFreshValsLoop("bp_", xaListLen(params), st1, nil)
+				bvr := xaAirLFreshValsLoop("bp_", plen, st1, nil)
 				bpnames := alHead(bvr)
 				bxr := func() any { if alTruthy(rawP) { return xaAirLRccBoxNames(bpnames, ptys, alTail(bvr), nil) }; return alCons(bpnames, alTail(bvr)) }()
 				st2 := alTail(bxr)

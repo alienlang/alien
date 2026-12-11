@@ -1167,25 +1167,19 @@ fun xaGtypApplyCallVal(hn: Any?, args_orig: Any?, arg_vals0: Any?, env: Any?, st
                 val st0 = state[3]
                 val isinf = state[6]
                 val ghit = xaGtypRawSignature(hn, state)
+                val isSp = xaGtypStdPolyP(hn)
+                val ustd = if (isSp != null) (state[13] != null && (xaSbGetVal(" ?user_std:" + hn, st0)) != null) else null
+                val isUfn = if (isSp != null) null else (ghit != null || xaSbHasP(hn, funs) != null)
                 when {
-                    xaGtrecOpSiteP(
-                        hn,
-                        argc,
-                        args_orig,
-                        arg_vals,
-                        if (xaGtypStdPolyP(hn) != null) (state[13] != null && (xaSbGetVal(" ?user_std:" + hn, st0)) != null) else (ghit != null || xaSbHasP(hn, funs) != null),
-                        dyn.first
-                    ) != null -> {
+                    xaGtrecOpSiteP(hn, argc, args_orig, arg_vals, if (isSp != null) ustd else isUfn, dyn.first) != null -> {
                         val _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn)
                         return xaGtypRecUpdKeepNeg(hn, arg_vals, xaGtrecOp(hn, args_orig, arg_vals, state, dyn), state)
                     }
-                    (xaGtypStdPolyP(hn) != null &&
-                        (state[13] == null || (xaSbGetVal(" ?user_std:" + hn, st0)) == null) &&
-                        xaGtypRawsigUntypedP(ghit) != null) -> {
+                    (isSp != null && !(ustd != null) && xaGtypRawsigUntypedP(ghit) != null) -> {
                         val _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn)
                         return xaGtypEvalStdPoly(hn, argc, args_orig, arg_vals, state, dyn)
                     }
-                    (ghit != null || xaSbHasP(hn, funs) != null) -> {
+                    (isUfn != null || (isSp != null && (ghit != null || xaSbHasP(hn, funs) != null))) -> {
                         return xaGtypApcvUser(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, curfn, ft2, st0, isinf)
                     }
                     else -> {
@@ -2444,7 +2438,17 @@ fun xaGtypTryAtomVal(e: Any?, lex: Any?): Any? {
             return Pair("ok", "f64")
         }
         numberp(e) -> {
-            return Pair("ok", xaGtypIntLitType(e))
+            when {
+                xaFixnumFits(e) != null -> {
+                    return Pair("ok", "i64")
+                }
+                (e >= -9223372036854775808L && e <= 9223372036854775807L) -> {
+                    return listOf("ok")
+                }
+                else -> {
+                    return Pair("ok", "int")
+                }
+            }
         }
         stringp(e) -> {
             return Pair("ok", "str")
@@ -2455,10 +2459,16 @@ fun xaGtypTryAtomVal(e: Any?, lex: Any?): Any? {
             when {
                 bh != null -> {
                     val typ = bh.second
-                    if (pairp(typ) && typ.first == "poly") {
-                        return null
-                    } else {
-                        return Pair("ok", typ)
+                    when {
+                        (pairp(typ) && typ.first == "poly") -> {
+                            return null
+                        }
+                        typ == null -> {
+                            return listOf("ok")
+                        }
+                        else -> {
+                            return Pair("ok", typ)
+                        }
                     }
                 }
                 e == true -> {

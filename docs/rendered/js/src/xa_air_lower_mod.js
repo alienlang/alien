@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 238 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 235 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -1177,12 +1176,22 @@ function xaAirLCmodParseOpts(opts) {
 
 /** True for the kinds a `list` guard accepts (`pair`, `nil`, or the `list` union itself). */
 function xaAirLCwListKP(k) {
-  return (al_equal(k, "pair") || (al_equal(k, "nil") || al_equal(k, "list")));
+  return (
+    al_equal(k, "pair") ||
+    (al_equal(k, "nil") || (al_equal(k, "list") || (al_equal(k, "plist") || al_equal(k, "ppair"))))
+  );
 }
 
-/** True for the kinds a `number` guard accepts (fixnum, bigint, boxed `f64`, or the `number` union itself). */
+function xaAirLCwPlistKP(k) {
+  return (al_equal(k, "nil") || (al_equal(k, "plist") || al_equal(k, "ppair")));
+}
+
+/** True for the kinds a `number` guard accepts (fixnum, bigint, int union, boxed `f64`, or the `number` union itself). */
 function xaAirLCwNumKP(k) {
-  return (al_equal(k, "fix") || (al_equal(k, "bigint") || (al_equal(k, "f64") || al_equal(k, "number"))));
+  return (
+    al_equal(k, "fix") ||
+    (al_equal(k, "bigint") || (al_equal(k, "int") || (al_equal(k, "f64") || al_equal(k, "number"))))
+  );
 }
 
 /**
@@ -1384,6 +1393,8 @@ function xaAirLCwNonnil(k) {
     return tail(k1);
   } else if (al_equal(k1, "list")) {
     return "pair";
+  } else if (al_equal(k1, "plist")) {
+    return "ppair";
   } else {
     return k1;
   }
@@ -1406,8 +1417,13 @@ function xaAirLCwWrapOpt(j) {
     return sym("none");
   } else if (al_eq(j, sym("bot"))) {
     return "nil";
-  } else if ((al_equal(j, "nil") || al_equal(j, "list") || al_truthy(xaAirLCwOptP(j)))) {
+  } else if ((al_equal(j, "nil") ||
+    al_equal(j, "list") ||
+    al_equal(j, "plist") ||
+    al_truthy(xaAirLCwOptP(j)))) {
     return j;
+  } else if (al_equal(j, "ppair")) {
+    return "plist";
   } else if (al_equal(j, "pair")) {
     return "list";
   } else {
@@ -1443,8 +1459,12 @@ function xaAirLCwJoinNonopt(a, b) {
     }
   } else if (((!stringp(a)) || (!stringp(b)))) {
     return sym("none");
+  } else if ((al_truthy(xaAirLCwPlistKP(a)) && al_truthy(xaAirLCwPlistKP(b)))) {
+    return "plist";
   } else if ((al_truthy(xaAirLCwListKP(a)) && al_truthy(xaAirLCwListKP(b)))) {
     return "list";
+  } else if ((al_truthy(xaAirLIntKindP(a)) && al_truthy(xaAirLIntKindP(b)))) {
+    return "int";
   } else if ((al_truthy(xaAirLCwNumKP(a)) && al_truthy(xaAirLCwNumKP(b)))) {
     return "number";
   } else if ((al_truthy(xaAirLCwVecKP(a)) && al_truthy(xaAirLCwVecKP(b)))) {
@@ -1514,6 +1534,10 @@ function xaAirLCwSatP(k, g) {
     return null;
   } else if (al_equal(k, g)) {
     return true;
+  } else if (al_equal(g, "plist")) {
+    return xaAirLCwPlistKP(k);
+  } else if (al_equal(g, "pair")) {
+    return (al_equal(k, "pair") || al_equal(k, "ppair"));
   } else if (al_equal(g, "list")) {
     return xaAirLCwListKP(k);
   } else if (al_equal(g, "int")) {
@@ -1600,13 +1624,31 @@ function xaAirLCwBiKind(bn, argc, kinds) {
     } else {
       return "vec";
     }
+  } else if (al_equal(bn, "cons")) {
+    const k1 = ((pairp(kinds) && pairp(tail(kinds))) ? nth(1n, kinds) : sym("none"));
+    if (al_eq(k1, sym("bot"))) {
+      return sym("bot");
+    } else if (al_truthy(xaAirLCwPlistKP(k1))) {
+      return "ppair";
+    } else {
+      return "pair";
+    }
+  } else if (al_equal(bn, "cdr")) {
+    const k0 = (pairp(kinds) ? head(kinds) : sym("none"));
+    if (al_eq(k0, sym("bot"))) {
+      return sym("bot");
+    } else if (al_truthy(xaAirLCwPlistKP(k0))) {
+      return "plist";
+    } else {
+      return sym("none");
+    }
   } else if ((!(hop === null))) {
     return xaAirLCwFactKind(xaAirOptHDefProvenFact(hop, null));
   } else if (al_equal(bn, "list")) {
     if ((argc === 0n)) {
       return "nil";
     } else {
-      return "pair";
+      return "ppair";
     }
   } else if (al_equal(bn, "vec")) {
     return [sym("s"), sym("tup"), argc];
@@ -1651,50 +1693,8 @@ function xaAirLCwBiKind(bn, argc, kinds) {
     if ((bi === null)) {
       return sym("none");
     } else {
-      return xaAirLCwFactKind(xaAirOptHRtProvenFact(nth(2n, bi)));
+      return xaWordU64CwRtKind(nth(2n, bi));
     }
-  }
-}
-
-/**
- * Struct kind of a raw struct constructor `(__xa_raw_{f64,i64}_struct 'tag f1 ... fn)`: its `n` fields and tag are
- * exactly what the struct guard checks (the plain raw kind when the tag is not a symbol).
- */
-function xaAirLCwRawCtorKind(f64P, args, argc) {
-  const tg = (pairp(args) ? xaAirLUnwrapTagSym(head(args)) : null);
-  if ((symbolp(tg) && (!(tg === null)) && (argc >= 2n))) {
-    return [
-      sym("s"),
-      (al_truthy(f64P) ? sym("raw-f64-struct") : sym("raw-i64-struct")),
-      al_wrap((argc - 1n)),
-      symbolToString(tg)
-    ];
-  } else if (al_truthy(f64P)) {
-    return "raw-f64-struct";
-  } else {
-    return "raw-i64-struct";
-  }
-}
-
-/**
- * Struct/tuple kind of a builtin `(vec x0 ...)` call: boxed struct when `x0` is a quoted non-nil symbol, ADT tag range
- * with exact length when `x0` is a fixnum literal, else plain tuple `(S tup argc)`.
- */
-function xaAirLCwVecLitKind(args, argc) {
-  const a0 = (pairp(args) ? head(args) : null);
-  if ((argc < 1n)) {
-    return [sym("s"), sym("tup"), 0n];
-  } else if ((pairp(a0) &&
-    al_truthy(xaAirProperListP(a0)) &&
-    (xaListLen(a0) === 2n) &&
-    al_truthy(xaAirLSymEq(head(a0), "quote")) &&
-    symbolp(nth(1n, a0)) &&
-    (!(nth(1n, a0) === null)))) {
-    return [sym("s"), sym("struct"), al_wrap((argc - 1n)), symbolToString(nth(1n, a0))];
-  } else if ((numberp(a0) && (!f64p(a0)) && al_truthy(xaAirLFixnumFits(a0)))) {
-    return [sym("r"), a0, a0, argc];
-  } else {
-    return [sym("s"), sym("tup"), argc];
   }
 }
 
@@ -1748,7 +1748,11 @@ function xaAirLCwRetKindRk(sig, rk) {
     if ((!((tail(rg) === null) && al_equal(nth(1n, sig), 1n)))) {
       return sym("none");
     } else if (stringp(head(rg))) {
-      return head(rg);
+      if ((al_equal(head(rg), "list") && (al_eq(rk, sym("bot")) || al_truthy(xaAirLCwPlistKP(rk))))) {
+        return rk;
+      } else {
+        return head(rg);
+      }
     } else {
       return xaAirLCwRetDescKind(head(rg));
     }
@@ -2089,10 +2093,12 @@ function xaAirLCwRefineAtom(tst, env, ctx) {
     (!(al_eq(tst, true))) &&
     al_truthy((() => {
       const vk = xaSbGetVal(symbolToString(tst), head(env));
-      return (al_equal(vk, "list") ? true : xaAirLCwOptP(vk));
+      return (al_equal(vk, "list") ? true : (al_equal(vk, "plist") ? true : xaAirLCwOptP(vk)));
     })()))) {
     const vk = xaSbGetVal(symbolToString(tst), head(env));
-    if (al_equal(vk, "list")) {
+    if (al_equal(vk, "plist")) {
+      return cons(xaAirLCwNarrow(tst, "ppair", env), xaAirLCwNarrow(tst, "nil", env));
+    } else if (al_equal(vk, "list")) {
       return cons(xaAirLCwNarrow(tst, "pair", env), xaAirLCwNarrow(tst, "nil", env));
     } else {
       return cons(xaAirLCwNarrow(tst, tail(vk), env), xaAirLCwNarrow(tst, "nil", env));
@@ -2332,12 +2338,14 @@ function xaAirLCwThread(steps, env, ks, vs, ctx) {
  * function (a direct call site, or an escape on an arity mismatch), then builtin.
  */
 function xaAirLCwEvCall(hn, args, argc, env, ks, vs, ctx) {
-  if (((al_equal(hn, "vec") || al_equal(hn, "__xa_b_vec")) &&
+  const c0 = ((al_len(hn) > 0n) ? al_at(hn, 0n) : 0n);
+  const isAl = ((c0 === 95n) ? xaBiAliasP(hn) : null);
+  if (((((c0 === 118n) && al_equal(hn, "vec")) || (al_truthy(isAl) && al_equal(hn, "__xa_b_vec"))) &&
     (!(al_truthy(xaSbHasP(hn, head(env))))) &&
-    (al_truthy(xaBiAliasP(hn)) || (!(al_truthy(xaSbHasP(hn, al_vec_ref(ctx, 1n)))))) &&
+    (al_truthy(isAl) || (!(al_truthy(xaSbHasP(hn, al_vec_ref(ctx, 1n)))))) &&
     (!(xaAirLCwVecLitKind(args, argc) === null)))) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, xaAirLCwVecLitKind(args, argc)], ks)), vs, ctx);
-  } else if (al_truthy(xaBiAliasP(hn))) {
+  } else if (al_truthy(isAl)) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons(xaRecCwBiFrame(xaBiName(hn), args, argc), ks)), vs, ctx);
   } else if (al_truthy(xaSbHasP(hn, head(env)))) {
     return xaAirLCwRun(xaAirLCwPushArgs(args, env, cons([sym("popn"), argc, sym("none")], ks)), vs, ctx);
@@ -2564,7 +2572,11 @@ function xaAirLCwEv(e, env, ks, vs, ctx) {
     return xaAirLCwRun(ks, cons("nil", vs), ctx);
   } else if (symbolp(e)) {
     const nm = symbolToString(e);
-    const vk = (al_truthy(xaBiAliasP(nm)) ? null : xaSbGetVal(nm, head(env)));
+    const vk = (
+      ((al_len(nm) > 0n) && (al_at(nm, 0n) === 95n) && al_truthy(xaBiAliasP(nm)))
+        ? null
+        : xaSbGetVal(nm, head(env))
+    );
     if ((!(vk === null))) {
       return xaAirLCwRun(ks, cons(vk, vs), ctx);
     } else {
@@ -2646,7 +2658,13 @@ function xaAirLCwBiDepP(bn) {
     al_equal(bn, "put") ||
     (
       al_equal(bn, "at") ||
-      (al_equal(bn, "list") || (al_equal(bn, "vec") || al_equal(bn, "vec-set")))
+      (
+        al_equal(bn, "list") ||
+        (
+          al_equal(bn, "vec") ||
+          (al_equal(bn, "vec-set") || (al_equal(bn, "cons") || al_equal(bn, "cdr")))
+        )
+      )
     )
   );
 }
@@ -2768,6 +2786,7 @@ function xaAirLCwRun(ks, vs, ctx) {
 }
 
 /** Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`). */
+/** @param {ReadonlyMap<unknown, unknown>} vm @unique vm: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirLCwParamEnv(rnames, pguards, sq, vm) {
   if ((!pairp(rnames))) {
     return vm;
@@ -2775,7 +2794,7 @@ function xaAirLCwParamEnv(rnames, pguards, sq, vm) {
     const nm = head(rnames);
     const g = (pairp(pguards) ? head(pguards) : null);
     const k = (((g === null) || ((!(sq === null)) && al_truthy(xaSbHasP(nm, sq)))) ? sym("none") : g);
-    return xaAirLCwParamEnv(tail(rnames), (pairp(pguards) ? tail(pguards) : null), sq, xaSbPut(nm, k, vm));
+    return xaAirLCwParamEnv(tail(rnames), (pairp(pguards) ? tail(pguards) : null), sq, mapPut(vm, nm, k));
   }
 }
 
@@ -2835,14 +2854,17 @@ function xaAirLCwStripDefs(defs, acc) {
 /**
  * Definitions whose call results are inferred from their bodies: neither the entry function nor return-guarded.
  * Maps each such name to `(def . setq-set)` (`sqs` lists the setq sets of `defs`).
+ * Inferred definitions: every unguarded single-value def (plus `"list"`-guarded defs for proper-list refinement).
  */
 function xaAirLCwInferDefs(defs, sqs, dm, acc) {
   if ((defs === null)) {
     return cons(dm, reverse(acc));
   } else {
     const d = head(defs);
+    const rg = nth(7n, d);
+    const listRg = (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "list")));
     if (((!(nth(5n, d) === null)) ||
-      pairp(nth(7n, d)) ||
+      (pairp(rg) && (!al_truthy(listRg))) ||
       (!(stringp(nth(0n, d)))) ||
       al_truthy(xaSbHasP(nth(0n, d), dm)))) {
       return xaAirLCwInferDefs(tail(defs), tail(sqs), dm, acc);
@@ -2932,13 +2954,13 @@ function xaAirLCwTselfLoop(stk, self) {
       return null;
     } else if ((!pairp(e))) {
       return xaAirLCwTselfLoop(rem, self);
-    } else if ((!al_truthy(xaAirProperListP(e)))) {
-      return xaAirLCwTselfLoop(xaAirLCwTselfAll(e, rem), self);
     } else {
       const hd = head(e);
       const args = tail(e);
-      const argc = xaListLen(tail(e));
-      if (al_eq(hd, self)) {
+      const argc = xaAirLCwPlen(args, 0n);
+      if ((argc < 0n)) {
+        return xaAirLCwTselfLoop(xaAirLCwTselfAll(e, rem), self);
+      } else if (al_eq(hd, self)) {
         if (al_truthy(tl)) {
           return xaAirLCwTselfLoop(xaAirLCwTselfAll(args, rem), self);
         } else {
@@ -3469,24 +3491,6 @@ function xaAirLRccBodyBadP(stk) {
     } else {
       return xaAirLRccBodyBadP(xaAirLRccPushItems(e, tail(stk)));
     }
-  }
-}
-
-/** Push the elements of a (possibly improper) list onto a worklist. */
-function xaAirLRccPushItems(e, stk) {
-  if (pairp(e)) {
-    return xaAirLRccPushItems(tail(e), cons(head(e), stk));
-  } else {
-    return stk;
-  }
-}
-
-/** Possibly-tail positions of an expression list body: push its last form. */
-function xaAirLRccPushLast(body, stk) {
-  if (pairp(body)) {
-    return cons(head(reverse(body)), stk);
-  } else {
-    return stk;
   }
 }
 
@@ -4300,7 +4304,7 @@ function xaAirLRccApply(defs, ctx, fcap, fnSigs) {
   const rset = (
     (al_len(rset0) === 0n)
       ? rset0
-      : xaAirLRccRetFix(xaAirLRccTailMap(defs, fnSigs, xaAirLDualSkip(ctx), new Map()), rset0, al_wrap((al_len(rset0) + 2n)))
+      : xaAirLRccRetFix(xaAirLRccTailMap(defs, rset0, xaAirLDualSkip(ctx), new Map()), rset0, al_wrap((al_len(rset0) + 2n)))
   );
   const pm = (
     (al_len(pm0) === 0n)
@@ -4395,19 +4399,20 @@ function xaAirLCwApply(sd, cmod, tfn) {
     } else {
       const sqs = xaAirLCwSetqSets(defs, null);
       const sr = xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, new Map()));
-      if ((al_len(dset) > 0n)) {
-        return xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn);
-      } else {
-        return [
-          xaAirLRccApply(defs, head(sr), xaAirLRccFpCap(cmod), fnSigs),
-          xaCwhApplyDefs(
-            xaAirLCwRewriteDefs(defs, head(sr), tail(sr), cmod, tfn, null),
-            sqs,
-            al_vec_ref(head(sr), 10n),
-            null
-          )
-        ];
-      }
+      const res = (
+        (al_len(dset) > 0n)
+          ? xaAirLDualFinish(defs, sqs, sr, dset, fnSigs, cmod, tfn)
+          : [
+            xaAirLRccApply(defs, head(sr), xaAirLRccFpCap(cmod), fnSigs),
+            xaCwhApplyDefs(
+              xaAirLCwRewriteDefs(defs, head(sr), tail(sr), cmod, tfn, null),
+              sqs,
+              al_vec_ref(head(sr), 10n),
+              null
+            )
+          ]
+      );
+      return cons(mapPut(head(res), 0n, xaAirLCwSetqMap(defs, sqs, new Map())), tail(res));
     }
   }
 }

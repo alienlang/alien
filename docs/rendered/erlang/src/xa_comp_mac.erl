@@ -249,12 +249,19 @@ xa_trace_matches_p(Tfn, Fname) ->
     end.
 
 %% Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
+% -spec xa_nth_safe(integer(), any()) -> any().
 xa_nth_safe(N, Xs) ->
-    case al_null((is_list(Xs) andalso Xs =/= [])) of
+    case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
         false -> case (N =:= 0) of
             true -> al_car(Xs);
-            false -> xa_nth_safe((N - 1), al_cdr(Xs))
+            false -> case (not al_pairp(al_cdr(Xs))) of
+                true -> nil;
+                false -> case (N =:= 1) of
+                    true -> al_car(al_cdr(Xs));
+                    false -> xa_nth_safe(al_wrap((N - 2)), al_cdr(al_cdr(Xs)))
+                end
+            end
         end
     end.
 
@@ -2058,7 +2065,7 @@ xa_builtin_info_u8(Name) ->
                                                                                                                         true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
                                                                                                                         false -> case (Name =:= "u8-vec-adc-rows") of
                                                                                                                             true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
-                                                                                                                            false -> nil
+                                                                                                                            false -> xa_word_builtin_info(Name)
                                                                                                                         end
                                                                                                                     end
                                                                                                                 end

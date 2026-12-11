@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -346,13 +345,17 @@ export function xaTraceMatchesP(tfn: unknown, fname: string): boolean {
 }
 
 /** Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples. */
-export function xaNthSafe(n: unknown, xs: unknown): unknown {
-  if ((pairp(xs) === null)) {
+export function xaNthSafe(n: bigint, xs: unknown): unknown {
+  if ((!pairp(xs))) {
     return null;
-  } else if (al_equal(n, 0n)) {
+  } else if ((n === 0n)) {
     return head(xs);
+  } else if ((!pairp(tail(xs)))) {
+    return null;
+  } else if ((n === 1n)) {
+    return head(tail(xs));
   } else {
-    return xaNthSafe((n - 1n), tail(xs));
+    return xaNthSafe(al_wrap((n - 2n)), tail(tail(xs)));
   }
 }
 
@@ -1923,7 +1926,7 @@ export function xaBuiltinInfoU8(name: unknown): unknown {
   } else if (al_equal(name, "u8-vec-adc-rows")) {
     return [6n, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -4119,9 +4122,9 @@ export function xaTypBuiltinRetStr(hname: unknown, argc: unknown): unknown {
 
 /** Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops. */
 export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
-  const fx = xaTypBuiltinRetFix(hname, argc);
-  if ((!(al_equal(fx, 0n)))) {
-    return fx;
+  const fx_2 = xaTypBuiltinRetFix(hname, argc);
+  if ((!(al_equal(fx_2, 0n)))) {
+    return fx_2;
   } else {
     const bl = xaTypBuiltinRetBool(hname, argc);
     if ((!(al_equal(bl, 0n)))) {

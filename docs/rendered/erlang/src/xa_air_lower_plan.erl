@@ -2196,28 +2196,56 @@ xa_air_l_plan_builtin(FnName, Argc, Args, Env, FnSigs, InTail, WantMv) ->
 %% Resolve a symbol call following Lisp-1 precedence: `__xa_b_` aliases, lexical bindings (closure call),
 %% user functions, then builtins.
 xa_air_l_plan_call_opts(FnName, Argc, Args, Env, FnSigs, InTail, WantMv, PureCloOk) ->
-    case al_truthy(xa_bi_alias_p(FnName)) of
+    case ((al_len(FnName) > 0) andalso
+        (al_at(FnName, 0) =:= 95) andalso
+        al_truthy(xa_bi_alias_p(FnName))) of
         true -> xa_air_l_plan_builtin_opts(xa_bi_name(FnName), Argc, Args, Env, FnSigs, InTail, WantMv, PureCloOk);
         false -> case al_truthy(xa_sb_has_p(FnName, Env)) of
             true -> case (Argc > 1030) of
                 true -> xa_air_err("Too many call arguments (max 1030)");
                 false -> xa_air_ok(['call-clo-sym', [InTail, WantMv]])
             end;
-            false -> case al_truthy(xa_sb_has_p(FnName, FnSigs)) of
-                true -> Sig = xa_sb_get_val(FnName, FnSigs),
-                Arity = al_nth(0, Sig),
-                Retcnt = al_nth(1, Sig),
-                Fcaps = al_nth(2, Sig),
+            false -> Sig = xa_sb_get_val(FnName, FnSigs),
+            case (is_list(Sig) andalso Sig =/= []) of
+                true -> Arity = al_car(Sig),
+                T1 = al_cdr(Sig),
+                Retcnt = al_car(T1),
+                T2 = al_cdr(T1),
+                Fcaps = al_car(T2),
+                T3 = al_cdr(T2),
+                T4 = case (is_list(T3) andalso T3 =/= []) of
+                    true -> al_cdr(T3);
+                    false -> nil
+                end,
+                T5 = case (is_list(T4) andalso T4 =/= []) of
+                    true -> al_cdr(T4);
+                    false -> nil
+                end,
+                T6 = case (is_list(T5) andalso T5 =/= []) of
+                    true -> al_cdr(T5);
+                    false -> nil
+                end,
                 case (not (Argc =:= Arity)) of
                     true -> xa_air_l_arity_err(FnName, Arity, Arity, Argc);
-                    false -> case ((xa_list_len(Sig) > 6) andalso (al_nth(6, Sig) =:= 'extern-c')) of
-                        true -> xa_air_ok(['call-ext', [al_nth(7, Sig), al_nth(8, Sig), al_nth(9, Sig), InTail, WantMv]]);
+                    false -> case ((is_list(T6) andalso T6 =/= []) andalso (al_car(T6) =:= 'extern-c')) of
+                        true -> T7 = al_cdr(T6),
+                        T8 = al_cdr(T7),
+                        xa_air_ok(['call-ext', [al_car(T7), al_car(T8), al_car(al_cdr(T8)), InTail, WantMv]]);
                         false -> case (Argc > 1030) of
                             true -> xa_air_err("Too many call arguments (max 1030)");
-                            false -> Wn = xa_air_l_dual_target(Sig),
-                            S = case (Wn =:= nil orelse Wn =:= []) of
-                                true -> Sig;
-                                false -> xa_sb_get_val(Wn, FnSigs)
+                            false -> Wn = case ((is_list(T6) andalso T6 =/= []) andalso (al_car(T6) =:= dual) andalso al_pairp(al_cdr(T6))) of
+                                true -> al_car(al_cdr(T6));
+                                false -> nil
+                            end,
+                            S3 = case (Wn =:= nil orelse Wn =:= []) of
+                                true -> T3;
+                                false -> al_cdr(al_cdr(al_cdr(xa_sb_get_val(Wn, FnSigs))))
+                            end,
+                            S4 = al_cdr(S3),
+                            S5 = al_cdr(S4),
+                            S6 = case (is_list(S5) andalso S5 =/= []) of
+                                true -> al_cdr(S5);
+                                false -> nil
                             end,
                             xa_air_ok(
                                 [
@@ -2231,14 +2259,14 @@ xa_air_l_plan_call_opts(FnName, Argc, Args, Env, FnSigs, InTail, WantMv, PureClo
                                         Fcaps,
                                         InTail,
                                         WantMv,
-                                        al_nth(3, S),
-                                        al_nth(4, S),
-                                        case (xa_list_len(S) > 5) of
-                                            true -> al_nth(5, S);
+                                        al_car(S3),
+                                        al_car(S4),
+                                        case (is_list(S5) andalso S5 =/= []) of
+                                            true -> al_car(S5);
                                             false -> nil
                                         end,
-                                        case ((xa_list_len(S) > 7) andalso (al_nth(6, S) =:= sacc)) of
-                                            true -> al_nth(7, S);
+                                        case ((is_list(S6) andalso S6 =/= []) andalso (al_car(S6) =:= sacc) andalso al_pairp(al_cdr(S6))) of
+                                            true -> al_car(al_cdr(S6));
                                             false -> nil
                                         end
                                     ]
@@ -2327,20 +2355,23 @@ xa_air_l_push_list_items(Xs, ItemTag, Extra, Acc) ->
             )
     end.
 
-%% Queue only potential assignment-containing children, preserving the scanner's visit order.
+%% Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
 % local
-xa_air_l_push_setq_forms(Xs, Acc) ->
+xa_air_l_push_setq_proper(Xs, Orig, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
-        false ->
-            E = al_car(Xs),
-            xa_air_l_push_setq_forms(
+        false -> case (not (is_list(Xs) andalso Xs =/= [])) of
+            true -> Orig;
+            false -> E = al_car(Xs),
+            xa_air_l_push_setq_proper(
                 al_cdr(Xs),
+                Orig,
                 case (is_list(E) andalso E =/= []) of
                     true -> al_cons(E, Acc);
                     false -> Acc
                 end
             )
+        end
     end.
 
 %% Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
@@ -2349,10 +2380,13 @@ xa_air_l_push_cond_scan(Cls, Acc) ->
         true -> Acc;
         false ->
             Cl = al_car(Cls),
-            case (not ((is_list(Cl) andalso Cl =/= []) andalso al_truthy(xa_air_proper_list_p(Cl)))) of
-                true -> xa_air_l_push_cond_scan(al_cdr(Cls), Acc);
-                false -> xa_air_l_push_cond_scan(al_cdr(Cls), xa_air_l_push_setq_forms(Cl, Acc))
-            end
+            xa_air_l_push_cond_scan(
+                al_cdr(Cls),
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xa_air_l_push_setq_proper(Cl, Acc, Acc);
+                    false -> Acc
+                end
+            )
     end.
 
 %% Queue all `case` clause body forms onto the `__xa_setq` scanner worklist.
@@ -2361,10 +2395,13 @@ xa_air_l_push_case_scan(Cls, Acc) ->
         true -> Acc;
         false ->
             Cl = al_car(Cls),
-            case (not ((is_list(Cl) andalso Cl =/= []) andalso al_truthy(xa_air_proper_list_p(Cl)))) of
-                true -> xa_air_l_push_case_scan(al_cdr(Cls), Acc);
-                false -> xa_air_l_push_case_scan(al_cdr(Cls), xa_air_l_push_setq_forms(al_cdr(Cl), Acc))
-            end
+            xa_air_l_push_case_scan(
+                al_cdr(Cls),
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xa_air_l_push_setq_proper(al_cdr(Cl), Acc, Acc);
+                    false -> Acc
+                end
+            )
     end.
 
 %% Find `__xa_setq` targets without descending into quoted data or nested lambdas.
@@ -2374,43 +2411,54 @@ xa_air_l_scan_setq_loop(Stk, Acc) ->
         false ->
             E = al_car(Stk),
             Rem = al_cdr(Stk),
-            case (not ((is_list(E) andalso E =/= []) andalso al_truthy(xa_air_proper_list_p(E)))) of
+            case (not (is_list(E) andalso E =/= [])) of
                 true -> xa_air_l_scan_setq_loop(Rem, Acc);
                 false -> case (not is_atom(al_car(E))) of
-                    true -> xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(E, Rem), Acc);
+                    true -> xa_air_l_scan_setq_loop(xa_air_l_push_setq_proper(E, Rem, Rem), Acc);
                     false -> Hn = al_car(E),
                     Args = al_cdr(E),
                     case ((Hn =:= quote) orelse (Hn =:= lambda) orelse (Hn =:= '__xa_vec_lit')) of
                         true -> xa_air_l_scan_setq_loop(Rem, Acc);
                         false -> case (Hn =:= '__xa_setq') of
-                            true -> Nm = case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
-                                true -> al_str(al_car(Args));
-                                false -> nil
-                            end,
-                            Nacc = case (Nm =:= nil orelse Nm =:= []) of
-                                true -> Acc;
-                                false -> xa_sb_put(Nm, true, Acc)
-                            end,
-                            Rhs = al_nth(1, Args),
-                            xa_air_l_scan_setq_loop(
-                                case (is_list(Rhs) andalso Rhs =/= []) of
-                                    true -> al_cons(Rhs, Rem);
-                                    false -> Rem
-                                end,
-                                Nacc
-                            );
-                            false -> case (Hn =:= 'case') of
-                                true -> Tail = xa_air_l_push_case_scan(al_cdr(Args), Rem),
-                                xa_air_l_scan_setq_loop(
-                                    case al_pairp(al_car(Args)) of
-                                        true -> al_cons(al_car(Args), Tail);
-                                        false -> Tail
+                            true -> case (not al_truthy(xa_air_proper_list_p(Args))) of
+                                true -> xa_air_l_scan_setq_loop(Rem, Acc);
+                                false ->
+                                    Nm = case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
+                                        true -> al_str(al_car(Args));
+                                        false -> nil
                                     end,
-                                    Acc
-                                );
+                                    Nacc = case (Nm =:= nil orelse Nm =:= []) of
+                                        true -> Acc;
+                                        false -> xa_sb_put(Nm, true, Acc)
+                                    end,
+                                    Rhs = al_nth(1, Args),
+                                    xa_air_l_scan_setq_loop(
+                                        case (is_list(Rhs) andalso Rhs =/= []) of
+                                            true -> al_cons(Rhs, Rem);
+                                            false -> Rem
+                                        end,
+                                        Nacc
+                                    )
+                            end;
+                            false -> case (Hn =:= 'case') of
+                                true -> case (not al_truthy(xa_air_proper_list_p(Args))) of
+                                    true -> xa_air_l_scan_setq_loop(Rem, Acc);
+                                    false ->
+                                        Tail = xa_air_l_push_case_scan(al_cdr(Args), Rem),
+                                        xa_air_l_scan_setq_loop(
+                                            case al_pairp(al_car(Args)) of
+                                                true -> al_cons(al_car(Args), Tail);
+                                                false -> Tail
+                                            end,
+                                            Acc
+                                        )
+                                end;
                                 false -> case (Hn =:= 'cond') of
-                                    true -> xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(Args, Rem), Acc);
-                                    false -> xa_air_l_scan_setq_loop(xa_air_l_push_setq_forms(Args, Rem), Acc)
+                                    true -> case (not al_truthy(xa_air_proper_list_p(Args))) of
+                                        true -> xa_air_l_scan_setq_loop(Rem, Acc);
+                                        false -> xa_air_l_scan_setq_loop(xa_air_l_push_cond_scan(Args, Rem), Acc)
+                                    end;
+                                    false -> xa_air_l_scan_setq_loop(xa_air_l_push_setq_proper(Args, Rem, Rem), Acc)
                                 end
                             end
                         end

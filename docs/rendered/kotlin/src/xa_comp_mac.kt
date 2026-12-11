@@ -264,16 +264,22 @@ fun xaTraceMatchesP(tfn: Any?, fname: String): Boolean {
 }
 
 // Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
-fun xaNthSafe(n: Any?, xs: Any?): Any? {
+fun xaNthSafe(n: Long, xs: Any?): Any? {
     when {
-        pairp(xs) == null -> {
+        !pairp(xs) -> {
             return null
         }
         n == 0L -> {
             return xs.first
         }
+        !pairp(xs.second) -> {
+            return null
+        }
+        n == 1L -> {
+            return xs.second.first
+        }
         else -> {
-            return xaNthSafe(n - 1L, xs.second)
+            return xaNthSafe(n - 2L, xs.second.second)
         }
     }
 }
@@ -2303,7 +2309,7 @@ fun xaBuiltinInfoU8(name: Any?): Any? {
             return listOf(6L, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows")
         }
         else -> {
-            return null
+            return xaWordBuiltinInfo(name)
         }
     }
 }
@@ -5155,9 +5161,9 @@ fun xaTypBuiltinRetStr(hname: Any?, argc: Any?): Any? {
 
 // Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
 fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
-    val fx = xaTypBuiltinRetFix(hname, argc)
-    if (!(fx == 0L)) {
-        return fx
+    val fx_2 = xaTypBuiltinRetFix(hname, argc)
+    if (!(fx_2 == 0L)) {
+        return fx_2
     } else {
         val bl = xaTypBuiltinRetBool(hname, argc)
         if (!(bl == 0L)) {

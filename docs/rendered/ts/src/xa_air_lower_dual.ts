@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 210 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -1373,11 +1376,65 @@ export function xaAirLDualT1Cap(cmod: unknown): unknown {
   }
 }
 
+/** Collect `!map` of definitions whose `rcc` carries more than `t1-cap` raw `f64` parameters. */
+// local
+/** @unique acc: !map, -> !map */
+function xaAirLDualT2Cands(defs: unknown, fs: unknown, t1Cap: bigint, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if ((defs === null)) {
+    return acc;
+  } else {
+    const nm = nth(0n, head(defs));
+    const rcc = (stringp(nm) ? xaAirLRccOf(nm, fs) : null);
+    return xaAirLDualT2Cands(tail(defs), fs, t1Cap, (
+      (pairp(rcc) && pairp(head(rcc)) && (xaAirLDualCountF64(head(rcc), 0n) > t1Cap))
+        ? mapPut(acc, nm, true)
+        : acc
+    ));
+  }
+}
+
+/** Build per-function `!map` from `defs` and `sqs` (`fname -> (or sq t)`) so `xa-air-l-lower-def` skips re-scanning `body`. */
+/** @unique acc: !map, -> !map */
+export function xaAirLCwSetqMap(defs: unknown, sqs: unknown, acc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
+  if (((defs === null) || (sqs === null))) {
+    return acc;
+  } else {
+    const nm = nth(0n, head(defs));
+    const sq = head(sqs);
+    return xaAirLCwSetqMap(tail(defs), tail(sqs), (stringp(nm) ? mapPut(acc, nm, ((sq === null) ? true : sq)) : acc));
+  }
+}
+
+/** Push pair elements of a (possibly improper) list onto a worklist, skipping atoms with zero allocation. */
+export function xaAirLRccPushItems(e: unknown, stk: unknown): unknown {
+  if (pairp(e)) {
+    return xaAirLRccPushItems(tail(e), (pairp(head(e)) ? cons(head(e), stk) : stk));
+  } else {
+    return stk;
+  }
+}
+
+/** Possibly-tail positions of an expression list body: push its last proper element without reversing. */
+export function xaAirLRccPushLast(body: unknown, stk: unknown): unknown {
+  if ((!pairp(body))) {
+    return stk;
+  } else if (pairp(tail(body))) {
+    return xaAirLRccPushLast(tail(body), stk);
+  } else {
+    return cons(head(body), stk);
+  }
+}
+
 /** Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`. */
 export function xaAirLDualDemoteT2Tails(defs: unknown, fs: unknown, t1Cap: unknown): unknown {
-  const tmap = xaAirLRccTailMap(defs, fs, null, new Map());
-  const ks = mapKeys(tmap);
-  return xaAirLDualDemoteT2Loop(ks, tmap, t1Cap, fs);
+  const cands = xaAirLDualT2Cands(defs, fs, t1Cap, new Map());
+  if ((al_len(cands) === 0n)) {
+    return fs;
+  } else {
+    const tmap = xaAirLRccTailMap(defs, cands, null, new Map());
+    const ks = mapKeys(tmap);
+    return xaAirLDualDemoteT2Loop(ks, tmap, t1Cap, fs);
+  }
 }
 
 /** Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`. */
@@ -2020,81 +2077,131 @@ export function xaAirW13bFnEscAttrP(fn: unknown): unknown {
   );
 }
 
-/** Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`. */
-export function xaAirW13bEscFlatOps(ops: unknown, fm: unknown, esc: unknown): unknown {
+/** Record any symbol operands referencing module functions in a flat operand list `ops` into `!map` `esc`. */
+// local
+/** @unique esc: !map, -> !map */
+function xaAirW13bEscFlatU(ops: unknown, fm: unknown, esc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((ops === null)) {
     return esc;
   } else {
     const op = head(ops);
-    return xaAirW13bEscFlatOps(tail(ops), fm, (
-      (al_eq(xaAirVOpTag(op), sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))
-        ? mapPut(esc, al_str(xaAirVOpArg1(op)), true)
-        : esc
-    ));
+    if (al_eq(xaAirVOpTag(op), sym("imm-sym"))) {
+      const s = al_str(xaAirVOpArg1(op));
+      return xaAirW13bEscFlatU(tail(ops), fm, (fm.has(s) ? mapPut(esc, s, true) : esc));
+    } else {
+      return xaAirW13bEscFlatU(tail(ops), fm, esc);
+    }
   }
 }
 
-/** Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`. */
-export function xaAirW13bEscOps(ops: unknown, fm: unknown, esc: unknown): unknown {
+/** Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `!map` `esc`. */
+// local
+/** @unique esc: !map, -> !map */
+function xaAirW13bEscOpsU(ops: unknown, fm: unknown, esc: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((ops === null)) {
     return esc;
   } else {
     const op = head(ops);
     const tag = xaAirVOpTag(op);
-    if ((al_eq(tag, sym("imm-sym")) && fm.has(al_str(xaAirVOpArg1(op))))) {
-      return xaAirW13bEscOps(tail(ops), fm, mapPut(esc, al_str(xaAirVOpArg1(op)), true));
+    if (al_eq(tag, sym("imm-sym"))) {
+      const s = al_str(xaAirVOpArg1(op));
+      return xaAirW13bEscOpsU(tail(ops), fm, (fm.has(s) ? mapPut(esc, s, true) : esc));
     } else if (al_eq(tag, sym("blk-ref"))) {
-      return xaAirW13bEscOps(tail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(op), fm, esc));
+      return xaAirW13bEscOpsU(tail(ops), fm, xaAirW13bEscFlatU(xaAirVOpArg2(op), fm, esc));
     } else if ((al_eq(tag, sym("sw-arm")) && al_eq(xaAirVOpTag(xaAirVOpArg2(op)), sym("blk-ref")))) {
-      return xaAirW13bEscOps(tail(ops), fm, xaAirW13bEscFlatOps(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc));
+      return xaAirW13bEscOpsU(tail(ops), fm, xaAirW13bEscFlatU(xaAirVOpArg2(xaAirVOpArg2(op)), fm, esc));
     } else {
-      return xaAirW13bEscOps(tail(ops), fm, esc);
+      return xaAirW13bEscOpsU(tail(ops), fm, esc);
     }
   }
 }
 
-/**
- * Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
- * State `st` is `(esc nstail tedges bad-mv)`.
- */
-export function xaAirW13bScanInsts(insts: unknown, i: unknown, n: unknown, fname: unknown, fm: unknown, st: unknown): unknown {
-  if ((i >= n)) {
-    return st;
-  } else {
+/** Fused in-place `!map` module/block/instruction scanner for W13-B (zero per-instruction state-list allocations). */
+// local
+/** @unique esc: !map, nstail: !map, tedges: !map, badMv: !map */
+function xaAirW13bScanU(funcs: unknown, blks: unknown, b: bigint, nb: bigint, insts: unknown, i: bigint, ni: bigint, fname: unknown, fm: unknown, esc: ReadonlyMap<unknown, unknown>, nstail: ReadonlyMap<unknown, unknown>, tedges: ReadonlyMap<unknown, unknown>, badMv: ReadonlyMap<unknown, unknown>): unknown {
+  if ((i < ni)) {
     const ins = al_vec_ref(insts, i);
-    const op = al_str(xaAirInstOp(ins));
-    const args = xaAirInstArgs(ins);
-    const esc = nth(0n, st);
-    const badMv = nth(3n, st);
+    const isv = vecp(ins);
+    const op0 = (al_truthy(isv) ? al_vec_ref(ins, 2n) : xaAirInstOp(ins));
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    const args = (al_truthy(isv) ? al_vec_ref(ins, 3n) : xaAirInstArgs(ins));
     const isDir = (al_equal(op, "call") || al_equal(op, "call.u"));
     const cname = (
       (al_truthy(isDir) && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
         ? al_str(xaAirVOpArg1(head(args)))
         : null
     );
-    const esc1 = xaAirW13bEscOps((al_truthy(isDir) ? (pairp(args) ? tail(args) : null) : args), fm, esc);
-    const esc2 = (
-      ((!(cname === null)) &&
-        fm.has(cname) &&
-        (!(xaListLen(tail(args)) === xaListLen(xaAirFnParams((fm.get(cname) ?? null))))))
+    const esc1: ReadonlyMap<unknown, unknown> = xaAirW13bEscOpsU((al_truthy(isDir) ? (pairp(args) ? tail(args) : null) : args), fm, esc); // !unique
+    const callee = ((cname === null) ? null : (fm.get(cname) ?? null));
+    const esc2: ReadonlyMap<unknown, unknown> = (
+      ((!(callee === null)) && (!(xaListLen(tail(args)) === xaListLen(xaAirFnParams(callee)))))
         ? mapPut(esc1, cname, true)
         : esc1
-    );
-    const bad1 = (
-      ((!(cname === null)) && fm.has(cname))
+    ); // !unique
+    const bad1: ReadonlyMap<unknown, unknown> = (
+      (!(callee === null))
         ? (() => {
-          const callee = (fm.get(cname) ?? null);
           const crets = xaAirFnRets(callee);
-          const dsts = xaAirInstDsts(ins);
-          if (((xaListLen(crets) >= 2n) && (!(al_truthy(xaAirW13bDstsMatchP(dsts, crets)))))) {
+          if ((pairp(crets) &&
+            pairp(tail(crets)) &&
+            (!(al_truthy(xaAirW13bDstsMatchP((al_truthy(isv) ? al_vec_ref(ins, 1n) : xaAirInstDsts(ins)), crets)))))) {
             return mapPut(badMv, cname, true);
           } else {
             return badMv;
           }
         })()
         : badMv
+    ); // !unique
+    return xaAirW13bScanU(funcs, blks, b, nb, insts, al_wrap((i + 1n)), ni, fname, fm, esc2, nstail, tedges, bad1);
+  } else if ((b < nb)) {
+    const blk = al_vec_ref(blks, b);
+    const tm = xaAirBlkTerm(blk);
+    const top0 = xaAirTermOp(tm);
+    const top = (stringp(top0) ? top0 : al_str(top0));
+    const targs = xaAirTermArgs(tm);
+    const isTc = (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"));
+    const cname = (
+      (al_truthy(isTc) && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
+        ? al_str(xaAirVOpArg1(head(targs)))
+        : null
     );
-    return xaAirW13bScanInsts(insts, al_wrap((i + 1n)), n, fname, fm, [esc2, nth(1n, st), nth(2n, st), bad1]);
+    const esc1: ReadonlyMap<unknown, unknown> = xaAirW13bEscOpsU((al_truthy(isTc) ? (pairp(targs) ? tail(targs) : null) : targs), fm, esc); // !unique
+    const callee = ((cname === null) ? null : (fm.get(cname) ?? null));
+    const esc2: ReadonlyMap<unknown, unknown> = (
+      ((!(callee === null)) && (!(xaListLen(tail(targs)) === xaListLen(xaAirFnParams(callee)))))
+        ? mapPut(esc1, cname, true)
+        : esc1
+    ); // !unique
+    const nsP = (al_bool((!(cname === null))) && al_bool((!(al_equal(cname, fname)))));
+    const nst1: ReadonlyMap<unknown, unknown> = (al_truthy(nsP) ? mapPut(nstail, cname, true) : nstail); // !unique
+    const ted1: ReadonlyMap<unknown, unknown> = (al_truthy(nsP) ? mapPut(tedges, fname, cons(cname, (tedges.get(fname) ?? null))) : ((al_equal(top, "tailcall.clo") || al_equal(top, "tailcall.rt")) ? mapPut(tedges, fname, cons(sym("non-direct"), (tedges.get(fname) ?? null))) : tedges)); // !unique
+    const hasCatch = al_or(
+      xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
+      () => (al_equal(top, "h.catch.enter") || al_equal(top, "h.catch-ret"))
+    );
+    const bad1: ReadonlyMap<unknown, unknown> = (al_truthy(hasCatch) ? mapPut(badMv, fname, true) : badMv); // !unique
+    const nb1 = al_wrap((b + 1n));
+    if ((nb1 < nb)) {
+      const iv = xaAirBlkInsts(al_vec_ref(blks, nb1));
+      return xaAirW13bScanU(funcs, blks, nb1, nb, iv, 0n, al_len(iv), fname, fm, esc2, nst1, ted1, bad1);
+    } else {
+      return xaAirW13bScanU(funcs, blks, nb1, nb, null, 0n, 0n, fname, fm, esc2, nst1, ted1, bad1);
+    }
+  } else if ((funcs === null)) {
+    return [esc, nstail, tedges, badMv];
+  } else {
+    const fn = head(funcs);
+    const nm = xaAirFnName(fn);
+    const esc0: ReadonlyMap<unknown, unknown> = (al_truthy(xaAirW13bFnEscAttrP(fn)) ? mapPut(esc, nm, true) : esc); // !unique
+    const nblks = xaAirFnBlocks(fn);
+    const nnb = al_len(nblks);
+    if ((nnb > 0n)) {
+      const iv = xaAirBlkInsts(al_vec_ref(nblks, 0n));
+      return xaAirW13bScanU(tail(funcs), nblks, 0n, nnb, iv, 0n, al_len(iv), nm, fm, esc0, nstail, tedges, badMv);
+    } else {
+      return xaAirW13bScanU(tail(funcs), nblks, 0n, 0n, null, 0n, 0n, nm, fm, esc0, nstail, tedges, badMv);
+    }
   }
 }
 
@@ -2111,59 +2218,17 @@ export function xaAirW13bDstsMatchP(dsts: unknown, crets: unknown): unknown {
   }
 }
 
-/** Scan all blocks of function `fn` for escapes, non-self tailcalls, tailcall edges, catch/handler blocks, and MV calls. */
-export function xaAirW13bScanBlks(blks: unknown, b: unknown, nb: unknown, fname: unknown, fm: unknown, st: unknown): unknown {
-  if ((b >= nb)) {
-    return st;
-  } else {
-    const blk = al_vec_ref(blks, b);
-    const insts = xaAirBlkInsts(blk);
-    const st1 = xaAirW13bScanInsts(insts, 0n, al_len(insts), fname, fm, st);
-    const tm = xaAirBlkTerm(blk);
-    const top = al_str(xaAirTermOp(tm));
-    const targs = xaAirTermArgs(tm);
-    const esc = nth(0n, st1);
-    const nstail = nth(1n, st1);
-    const tedges = nth(2n, st1);
-    const badMv = nth(3n, st1);
-    const isTc = (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"));
-    const cname = (
-      (al_truthy(isTc) && pairp(targs) && al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")))
-        ? al_str(xaAirVOpArg1(head(targs)))
-        : null
-    );
-    const esc1 = xaAirW13bEscOps((al_truthy(isTc) ? (pairp(targs) ? tail(targs) : null) : targs), fm, esc);
-    const esc2 = (
-      ((!(cname === null)) &&
-        fm.has(cname) &&
-        (!(xaListLen(tail(targs)) === xaListLen(xaAirFnParams((fm.get(cname) ?? null))))))
-        ? mapPut(esc1, cname, true)
-        : esc1
-    );
-    const nst1 = (((!(cname === null)) && (!(al_equal(cname, fname)))) ? mapPut(nstail, cname, true) : nstail);
-    const prevTe = xaAirW13bMget(tedges, fname);
-    const ted1 = (((!(cname === null)) && (!(al_equal(cname, fname)))) ? mapPut(tedges, fname, cons(cname, prevTe)) : ((al_equal(top, "tailcall.clo") || al_equal(top, "tailcall.rt")) ? mapPut(tedges, fname, cons(sym("non-direct"), prevTe)) : tedges));
-    const hasCatch = al_or(
-      xaAirVHasAttrP(xaAirBlkAttrs(blk), "handler"),
-      () => (al_equal(top, "h.catch.enter") || al_equal(top, "h.catch-ret"))
-    );
-    const bad1 = (al_truthy(hasCatch) ? mapPut(badMv, fname, true) : badMv);
-    return xaAirW13bScanBlks(blks, al_wrap((b + 1n)), nb, fname, fm, [esc2, nst1, ted1, bad1]);
-  }
-}
-
 /** Scan all functions of module `funcs` into `(esc nstail tedges bad-mv)`. */
 export function xaAirW13bScanMod(funcs: unknown, fm: unknown, st: unknown): unknown {
-  if ((funcs === null)) {
-    return st;
-  } else {
-    const fn = head(funcs);
-    const nm = xaAirFnName(fn);
-    const esc0 = (al_truthy(xaAirW13bFnEscAttrP(fn)) ? mapPut(nth(0n, st), nm, true) : nth(0n, st));
-    const blks = xaAirFnBlocks(fn);
-    const st1 = xaAirW13bScanBlks(blks, 0n, al_len(blks), nm, fm, [esc0, nth(1n, st), nth(2n, st), nth(3n, st)]);
-    return xaAirW13bScanMod(tail(funcs), fm, st1);
-  }
+  const e0 = nth(0n, st);
+  const n0 = nth(1n, st);
+  const t0 = nth(2n, st);
+  const b0 = nth(3n, st);
+  const esc: ReadonlyMap<unknown, unknown> = ((al_len(e0) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(e0), e0, new Map())); // !unique
+  const nst: ReadonlyMap<unknown, unknown> = ((al_len(n0) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(n0), n0, new Map())); // !unique
+  const ted: ReadonlyMap<unknown, unknown> = ((al_len(t0) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(t0), t0, new Map())); // !unique
+  const bad: ReadonlyMap<unknown, unknown> = ((al_len(b0) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(b0), b0, new Map())); // !unique
+  return xaAirW13bScanU(funcs, null, 0n, 0n, null, 0n, 0n, "", fm, esc, nst, ted, bad);
 }
 
 /** True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use). */

@@ -251,8 +251,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -377,7 +376,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -631,24 +635,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto rem = al_tail(stk);
     if (al_is_pair(test) && al_is_sym(al_head(test))) {
       const auto hn = al_str(al_head(test));
+      const auto c0 = al_if((al_len(hn) > int64_t{0}), [&]() { return al_at_c<0>(hn); }, [&]() { return int64_t{0}; });
       const auto args = al_tail(test);
-      if ((al_truthy(truth) && al_equal(hn, "and")) || (al_is_null(truth) && al_equal(hn, "or"))) {
+      if ((al_truthy(truth) && (c0 == int64_t{97}) && al_equal(hn, "and")) ||
+        (al_is_null(truth) && (c0 == int64_t{111}) && al_equal(hn, "or"))) {
         return xa_typ_f64_test_vars(xa_typ_f64_push_tests(args, truth, rem), env, funs, mset, acc);
-      } else if (!(al_is_null(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth)))) {
+      } else if (((c0 == int64_t{101}) || (c0 == int64_t{95})) &&
+        al_is_pair(args) &&
+        al_is_pair(al_tail(args)) &&
+        al_is_null(al_tail(al_tail(args)))) {
+        const auto eqf = xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth);
         return xa_typ_f64_test_vars(
           rem,
           env,
           funs,
           mset,
-          al_cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth), acc)
+          al_if(al_is_null(eqf), [&]() { return acc; }, [&]() { return al_cons(eqf, acc); })
         );
-      } else if (al_is_pair(args) && al_is_null(al_tail(args))) {
-        const auto name = xa_bi_name(hn);
+      } else if (al_is_pair(args) &&
+        al_is_null(al_tail(args)) &&
+        ((c0 == int64_t{110}) ||
+          (c0 == int64_t{102}) ||
+          (c0 == int64_t{105}) ||
+          (c0 == int64_t{95}))) {
+        const auto is_al = al_and((c0 == int64_t{95}), [&]() -> AlVal { return xa_bi_alias_p(hn); });
+        const auto name = al_if(al_truthy(is_al), [&]() { return xa_bi_name(hn); }, [&]() { return hn; });
         const auto isnot = al_equal(name, "not");
         const auto tgt = al_if(al_is_sym(al_head(args)), [&]() { return xa_typ_scalar_pred_fact(name, truth); }, [&]() { return nullptr; });
         if (!(al_truthy(isnot) || al_truthy(tgt))) {
           return xa_typ_f64_test_vars(rem, env, funs, mset, acc);
-        } else if ((!al_truthy(xa_bi_alias_p(hn))) &&
+        } else if ((!al_truthy(is_al)) &&
           (al_truthy(xa_sb_has_p(hn, env)) || al_truthy(xa_sb_has_p(hn, funs)))) {
           return xa_typ_f64_test_vars(rem, env, funs, mset, acc);
         } else if (al_truthy(isnot)) {
@@ -2668,12 +2684,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return int64_t{1};
           } else if (al_equal(argc, int64_t{1}) && al_truthy(xa_str_in(hn, "i64-vec-len", "i64-vec-sum"))) {
             return "i64-vec";
-          } else if ((al_equal(argc, int64_t{2}) && al_equal(hn, "i64-vec-ref")) ||
-            (al_equal(argc, int64_t{3}) && al_equal(hn, "i64-vec-set"))) {
+          } else if (al_equal(argc, int64_t{2}) && al_equal(hn, "i64-vec-ref")) {
             if (al_equal(idx, int64_t{0})) {
               return "i64-vec";
             } else {
               return int64_t{1};
+            }
+          } else if (al_equal(argc, int64_t{3}) && al_equal(hn, "i64-vec-set")) {
+            if (al_equal(idx, int64_t{0})) {
+              return "i64-vec";
+            } else if (al_equal(idx, int64_t{1})) {
+              return int64_t{1};
+            } else {
+              return "int";
             }
           } else {
             const auto ty = xa_typ_builtin_vec3_arg(hn, argc, idx);
@@ -2688,7 +2711,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         {
           const auto ty = xa_typ_builtin_vec3_arg(hn, argc, idx);
           if (al_is_null(ty)) {
-            return int64_t{0};
+            return xa_word_arg_type(hn, argc, idx);
           } else {
             return ty;
           }

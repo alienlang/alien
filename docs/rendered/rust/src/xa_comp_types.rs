@@ -151,18 +151,24 @@ pub fn xa_typ_f64_test_vars(stk: Val, env: Val, funs: Val, mset: Val, acc: Val) 
         let rem = tail(stk);
         if (pairp(test) && symbolp(head(test))) {
             let hn = head(test).to_string();
+            let c0 = (if (hn.len() > 0) { al_at(hn, 0) } else { 0 });
             let args = tail(test);
-            if ((al_truthy(&(truth)) && (hn == "and")) || (truth.is_none() && (hn == "or"))) {
+            if ((al_truthy(&(truth)) && (c0 == 97) && (hn == "and")) ||
+                (truth.is_none() && (c0 == 111) && (hn == "or"))) {
                 xa_typ_f64_test_vars(xa_typ_f64_push_tests(args, truth, rem), env, funs, mset, acc)
-            } else if (!(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth)).is_none()) {
-                xa_typ_f64_test_vars(rem, env, funs, mset, cons(xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth), acc))
-            } else if (pairp(args) && tail(args).is_none()) {
-                let name = xa_bi_name(hn);
+            } else if (((c0 == 101) || (c0 == 95)) && pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none()) {
+                let eqf = xa_sym_mono_eq_fact(hn, args, env, funs, mset, truth);
+                xa_typ_f64_test_vars(rem, env, funs, mset, (if eqf.is_none() { acc } else { cons(eqf, acc) }))
+            } else if (pairp(args) &&
+                tail(args).is_none() &&
+                ((c0 == 110) || (c0 == 102) || (c0 == 105) || (c0 == 95))) {
+                let is_al = (if (c0 == 95) { xa_bi_alias_p(hn) } else { None });
+                let name = (if al_truthy(&(is_al)) { xa_bi_name(hn) } else { hn });
                 let isnot = (name == "not");
                 let tgt = (if symbolp(head(args)) { xa_typ_scalar_pred_fact(name, truth) } else { None });
                 if (!(al_truthy(&(isnot)) || al_truthy(&(tgt)))) {
                     xa_typ_f64_test_vars(rem, env, funs, mset, acc)
-                } else if ((!al_truthy(&(xa_bi_alias_p(hn)))) &&
+                } else if ((!al_truthy(&(is_al))) &&
                     (al_truthy(&(xa_sb_has_p(hn, env))) || al_truthy(&(xa_sb_has_p(hn, funs))))) {
                     xa_typ_f64_test_vars(rem, env, funs, mset, acc)
                 } else if al_truthy(&(isnot)) {
@@ -1867,11 +1873,19 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                     1
                 } else if ((argc == 1) && al_truthy(&(xa_str_in(hn, "i64-vec-len", "i64-vec-sum")))) {
                     "i64-vec"
-                } else if (((argc == 2) && (hn == "i64-vec-ref")) || ((argc == 3) && (hn == "i64-vec-set"))) {
+                } else if ((argc == 2) && (hn == "i64-vec-ref")) {
                     if (idx == 0) {
                         "i64-vec"
                     } else {
                         1
+                    }
+                } else if ((argc == 3) && (hn == "i64-vec-set")) {
+                    if (idx == 0) {
+                        "i64-vec"
+                    } else if (idx == 1) {
+                        1
+                    } else {
+                        "int"
                     }
                 } else {
                     let ty = xa_typ_builtin_vec3_arg(hn, argc, idx);
@@ -1885,7 +1899,7 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
             117 => {
                 let ty = xa_typ_builtin_vec3_arg(hn, argc, idx);
                 if ty.is_none() {
-                    0
+                    xa_word_arg_type(hn, argc, idx)
                 } else {
                     ty
                 }

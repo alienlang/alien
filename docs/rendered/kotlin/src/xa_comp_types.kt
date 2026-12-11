@@ -169,29 +169,26 @@ fun xaTypF64TestVars(stk: Any?, env: Any?, funs: Any?, mset: Any?, acc: Any?): A
         val rem = stk.second
         if (pairp(test) && symbolp(test.first)) {
             val hn = test.first.toString()
+            val c0 = if (hn.length > 0L) charCodeAt(hn, 0L) else 0L
             val args = test.second
             when {
-                ((truth != null && hn == "and") || (truth == null && hn == "or")) -> {
+                ((truth != null && c0 == 97L && hn == "and") || (truth == null && c0 == 111L && hn == "or")) -> {
                     return xaTypF64TestVars(xaTypF64PushTests(args, truth, rem), env, funs, mset, acc)
                 }
-                (xaSymMonoEqFact(hn, args, env, funs, mset, truth)) != null -> {
-                    return xaTypF64TestVars(
-                        rem,
-                        env,
-                        funs,
-                        mset,
-                        Pair(xaSymMonoEqFact(hn, args, env, funs, mset, truth), acc)
-                    )
+                ((c0 == 101L || c0 == 95L) && pairp(args) && pairp(args.second) && args.second.second == null) -> {
+                    val eqf = xaSymMonoEqFact(hn, args, env, funs, mset, truth)
+                    return xaTypF64TestVars(rem, env, funs, mset, if (eqf == null) acc else Pair(eqf, acc))
                 }
-                (pairp(args) && args.second == null) -> {
-                    val name = xaBiName(hn)
+                (pairp(args) && args.second == null && (c0 == 110L || c0 == 102L || c0 == 105L || c0 == 95L)) -> {
+                    val isAl = (c0 == 95L && xaBiAliasP(hn) != null)
+                    val name = if (isAl != null) xaBiName(hn) else hn
                     val isnot = name == "not"
                     val tgt = if (symbolp(args.first)) xaTypScalarPredFact(name, truth) else null
                     when {
                         !(isnot != null || tgt != null) -> {
                             return xaTypF64TestVars(rem, env, funs, mset, acc)
                         }
-                        (!(xaBiAliasP(hn) != null) && (xaSbHasP(hn, env) != null || xaSbHasP(hn, funs) != null)) -> {
+                        (!(isAl != null) && (xaSbHasP(hn, env) != null || xaSbHasP(hn, funs) != null)) -> {
                             return xaTypF64TestVars(rem, env, funs, mset, acc)
                         }
                         isnot != null -> {
@@ -2150,11 +2147,24 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                     (argc == 1L && xaStrIn(hn, "i64-vec-len", "i64-vec-sum") != null) -> {
                         return "i64-vec"
                     }
-                    ((argc == 2L && hn == "i64-vec-ref") || (argc == 3L && hn == "i64-vec-set")) -> {
+                    (argc == 2L && hn == "i64-vec-ref") -> {
                         if (idx == 0L) {
                             return "i64-vec"
                         } else {
                             return 1L
+                        }
+                    }
+                    (argc == 3L && hn == "i64-vec-set") -> {
+                        when {
+                            idx == 0L -> {
+                                return "i64-vec"
+                            }
+                            idx == 1L -> {
+                                return 1L
+                            }
+                            else -> {
+                                return "int"
+                            }
                         }
                     }
                     else -> {
@@ -2170,7 +2180,7 @@ fun xaTypBuiltinArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
             117L -> {
                 val ty = xaTypBuiltinVec3Arg(hn, argc, idx)
                 if (ty == null) {
-                    return 0L
+                    return xaWordArgType(hn, argc, idx)
                 } else {
                     return ty
                 }

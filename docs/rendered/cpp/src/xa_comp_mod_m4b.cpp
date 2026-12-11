@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 218 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -196,6 +196,30 @@ template <typename T> inline bool al_list_empty(const T& x) {
   else return al_is_null(x);
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
@@ -304,8 +328,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -445,7 +468,12 @@ template <typename C, typename I, typename V> inline C al_vec_set(C c, const I& 
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -672,86 +700,73 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
-/// `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
-[[nodiscard]] AlVal xa_qs_src_word(auto lbl, auto tag, auto st) {
-  const auto hit = xa_sb_get_val(lbl, al_at_c<1>(st));
-  if (al_is_null(hit)) {
-    const auto idx = al_at_c<3>(st);
-    [[maybe_unused]] const auto _chk = [&]() -> AlVal {
-      if (idx >= int64_t{536870912}) {
-        throw std::runtime_error(al_str("xa-qs-src-word: source table index overflow"));
-      } else {
-        return nullptr;
-      }
-    }();
-    const auto st1 = al_put(al_put(al_put(st, int64_t{1}, xa_sb_put(lbl, idx, al_at_c<1>(st))), int64_t{2}, al_cons(lbl, al_at_c<2>(st))), int64_t{3}, al_fx_add(idx, int64_t{1}));
-    return al_cons((al_shl(idx, int64_t{3}) | tag), st1);
-  } else {
-    return al_cons((al_shl(hit, int64_t{3}) | tag), st);
-  }
-}
-
-/// Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+/// Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
 // local
-[[nodiscard]] AlVal xa_qs_wide_word(auto x, auto st) {
-  const auto hit = al_get(al_at_c<4>(st), x);
-  if (!al_is_null(hit)) {
-    return xa_qs_src_word(hit, int64_t{2}, st);
-  } else {
-    const auto wi = al_at_c<6>(st);
-    const auto lbl = xa_obj_sym("xqw_", wi, al_at_c<0>(st));
-    const auto st1 = al_put(al_put(al_put(st, int64_t{4}, al_put(al_at_c<4>(st), x, lbl)), int64_t{5}, al_cons(al_cons(lbl, (x * int64_t{8})), al_at_c<5>(st))), int64_t{6}, al_fx_add(wi, int64_t{1}));
-    return xa_qs_src_word(lbl, int64_t{2}, st1);
-  }
-}
-
-/// Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
-[[nodiscard]] AlVal xa_qs_enc_atom(auto x, auto st) {
-  if (al_is_null(x)) {
-    return al_cons(int64_t{7}, st);
-  } else if (al_is_f64(x)) {
-    const auto pr = xa_cmod_add_quote(x, al_at_c<0>(st));
-    return xa_qs_src_word(
+[[nodiscard]] AlVal xa_qs_atom_info(auto x, auto qmod, auto wide_m, auto wide_rev, auto nwide) {
+  if (al_is_f64(x)) {
+    const auto pr = xa_cmod_add_quote(x, qmod);
+    return al_list(
       xa_obj_sym("xq_", al_head(pr), al_tail(pr)),
       int64_t{2},
-      al_put(st, int64_t{0}, al_tail(pr))
+      al_tail(pr),
+      wide_m,
+      wide_rev,
+      nwide
     );
   } else if (al_is_int(x)) {
-    if ((x >= int64_t{-268435456}) && (x <= int64_t{268435455})) {
-      const auto w0 = al_fx_mul(x, int64_t{8});
-      return al_cons(al_if((w0 < int64_t{0}), [&]() { return (w0 + int64_t{4294967296LL}); }, [&]() { return w0; }), st);
-    } else if (al_truthy(xa_fixnum_fits(x))) {
-      return xa_qs_wide_word(x, st);
+    if (al_truthy(xa_fixnum_fits(x))) {
+      const auto hit = al_get(wide_m, x);
+      if (!al_is_null(hit)) {
+        return al_list(hit, int64_t{2}, qmod, wide_m, wide_rev, nwide);
+      } else {
+        const auto lbl = xa_obj_sym("xqw_", nwide, qmod);
+        return al_list(
+          lbl,
+          int64_t{2},
+          qmod,
+          al_put(wide_m, x, lbl),
+          al_cons(al_cons(lbl, (x * int64_t{8})), wide_rev),
+          al_fx_add(nwide, int64_t{1})
+        );
+      }
     } else {
-      const auto pr = xa_cmod_intern_big(al_str(x), al_at_c<0>(st));
-      return xa_qs_src_word(
+      const auto pr = xa_cmod_intern_big(al_str(x), qmod);
+      return al_list(
         xa_obj_sym("xbig_", al_head(pr), al_tail(pr)),
         int64_t{2},
-        al_put(st, int64_t{0}, al_tail(pr))
+        al_tail(pr),
+        wide_m,
+        wide_rev,
+        nwide
       );
     }
   } else if (al_is_str(x)) {
     if (al_len(x) == int64_t{0}) {
-      return xa_qs_src_word("rt_val_empty_str", int64_t{2}, st);
+      return al_list("rt_val_empty_str", int64_t{2}, qmod, wide_m, wide_rev, nwide);
     } else {
-      const auto pr = xa_cmod_intern_str(x, al_at_c<0>(st));
-      return xa_qs_src_word(
+      const auto pr = xa_cmod_intern_str(x, qmod);
+      return al_list(
         xa_obj_sym("xstr_", al_head(pr), al_tail(pr)),
         int64_t{4},
-        al_put(st, int64_t{0}, al_tail(pr))
+        al_tail(pr),
+        wide_m,
+        wide_rev,
+        nwide
       );
     }
   } else {
     const auto low = al_string_downcase(al_str(x));
     if (al_equal(low, "t")) {
-      return xa_qs_src_word("rt_val_t", int64_t{2}, st);
+      return al_list("rt_val_t", int64_t{2}, qmod, wide_m, wide_rev, nwide);
     } else {
-      const auto pr = xa_cmod_intern_sym(low, al_at_c<0>(st));
-      return xa_qs_src_word(
+      const auto pr = xa_cmod_intern_sym(low, qmod);
+      return al_list(
         xa_obj_sym("xsym_", al_head(pr), al_tail(pr)),
         int64_t{2},
-        al_put(st, int64_t{0}, al_tail(pr))
+        al_tail(pr),
+        wide_m,
+        wide_rev,
+        nwide
       );
     }
   }
@@ -778,56 +793,197 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+/// Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+/// (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
 // local
-[[nodiscard]] AlVal xa_qs_intern_pair(auto car_w, auto cdr_w, auto st) {
-  const auto fast_p = ((car_w < int64_t{1073741824}) && (cdr_w < int64_t{1073741824}));
-  const auto k = al_if(al_truthy(fast_p), [&]() { return (al_shl(car_w, int64_t{30}) | cdr_w); }, [&]() { return ((car_w * int64_t{4294967296LL}) + cdr_w); });
-  const auto slot = (al_truthy(fast_p) ? int64_t{7} : int64_t{8});
-  const auto tbl = al_at(st, slot);
-  const auto hit = al_get(tbl, k);
-  if (!al_is_null(hit)) {
-    return al_cons((al_shl(hit, int64_t{3}) | int64_t{1}), st);
-  } else {
-    const auto idx = al_at_c<10>(st);
-    [[maybe_unused]] const auto _chk = [&]() -> AlVal {
-      if (idx >= int64_t{536870912}) {
-        throw std::runtime_error(al_str("xa-qs-intern-pair: DAG cell index overflow"));
-      } else {
-        return nullptr;
-      }
-    }();
-    const auto b1 = xa_qs_push_cell(car_w, cdr_w, al_at_c<9>(st));
-    const auto st1 = al_put(al_put(al_put(st, slot, al_put(tbl, k, idx)), int64_t{9}, b1), int64_t{10}, al_fx_add(idx, int64_t{1}));
-    return al_cons((al_shl(idx, int64_t{3}) | int64_t{1}), st1);
-  }
-}
-
-/// Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
-// local
-[[nodiscard]] AlVal xa_qs_hc_loop(auto stk, auto w_stk, auto st) {
+// !unique: src_m: !map, hc_f: !map, hc_s: !map, misc: !vec
+[[nodiscard]] AlVal xa_qs_hc_u(auto sq, auto roots_rev, auto qid, auto stk, auto w_stk, auto mark, AlMap src_m, AlMap hc_f, AlMap hc_s, std::vector<AlVal> misc, auto bytes_rev, int64_t ncells) {
   if (al_is_null(stk)) {
-    return al_cons(al_shr(al_head(w_stk), int64_t{3}), st);
+    const auto roots1 = al_cons(al_cons(qid, al_shr(al_head(w_stk), int64_t{3})), roots_rev);
+    if (al_is_null(sq)) {
+      return std::vector<AlVal>{
+        al_reverse(roots1),
+        std::vector<AlVal>{
+          al_at_c<0>(misc),
+          src_m,
+          al_at_c<1>(misc),
+          al_at_c<2>(misc),
+          al_at_c<3>(misc),
+          al_at_c<4>(misc),
+          al_at_c<5>(misc),
+          hc_f,
+          hc_s,
+          bytes_rev,
+          ncells,
+        },
+      };
+    } else {
+      const auto ent = al_head(sq);
+      return xa_qs_hc_u(
+        al_tail(sq),
+        roots1,
+        al_head(ent),
+        al_list(al_tail(ent)),
+        nullptr,
+        mark,
+        src_m,
+        hc_f,
+        hc_s,
+        misc,
+        bytes_rev,
+        ncells
+      );
+    }
   } else {
     const auto top = al_head(stk);
     const auto rem = al_tail(stk);
-    if (al_head(top) == int64_t{0}) {
-      const auto x = al_tail(top);
-      if (al_is_pair(x)) {
-        return xa_qs_hc_loop(
-          al_cons(al_cons(int64_t{0}, al_head(x)), al_cons(al_cons(int64_t{0}, al_tail(x)), al_cons(al_cons(int64_t{1}, nullptr), rem))),
-          w_stk,
-          st
+    if (al_eq(top, mark)) {
+      const auto cdr_w = al_head(w_stk);
+      const auto w1 = al_tail(w_stk);
+      const auto car_w = al_head(w1);
+      const auto w2 = al_tail(w1);
+      const auto fast_p = ((car_w < int64_t{1073741824}) && (cdr_w < int64_t{1073741824}));
+      const auto k = al_if(al_truthy(fast_p), [&]() { return (al_shl(car_w, int64_t{30}) | cdr_w); }, [&]() { return ((car_w * int64_t{4294967296LL}) + cdr_w); });
+      const auto hit = al_if(al_truthy(fast_p), [&]() { return al_get(hc_f, k); }, [&]() { return al_get(hc_s, k); });
+      if (!al_is_null(hit)) {
+        return xa_qs_hc_u(
+          sq,
+          roots_rev,
+          qid,
+          rem,
+          al_cons((al_shl(hit, int64_t{3}) | int64_t{1}), w2),
+          mark,
+          src_m,
+          hc_f,
+          hc_s,
+          misc,
+          bytes_rev,
+          ncells
         );
       } else {
-        const auto r = xa_qs_enc_atom(x, st);
-        return xa_qs_hc_loop(rem, al_cons(al_head(r), w_stk), al_tail(r));
+        [[maybe_unused]] const auto _chk = [&]() -> AlVal {
+          if (ncells >= int64_t{536870912}) {
+            throw std::runtime_error(al_str("xa-qs-intern-pair: DAG cell index overflow"));
+          } else {
+            return nullptr;
+          }
+        }();
+        return xa_qs_hc_u(
+          sq,
+          roots_rev,
+          qid,
+          rem,
+          al_cons((al_shl(ncells, int64_t{3}) | int64_t{1}), w2),
+          mark,
+          src_m,
+          al_if(al_truthy(fast_p), [&]() { return al_put(hc_f, k, ncells); }, [&]() { return hc_f; }),
+          al_if(al_truthy(fast_p), [&]() { return hc_s; }, [&]() { return al_put(hc_s, k, ncells); }),
+          misc,
+          xa_qs_push_cell(car_w, cdr_w, bytes_rev),
+          al_fx_add(ncells, int64_t{1})
+        );
       }
+    } else if (al_is_pair(top)) {
+      return xa_qs_hc_u(
+        sq,
+        roots_rev,
+        qid,
+        al_cons(al_head(top), al_cons(al_tail(top), al_cons(mark, rem))),
+        w_stk,
+        mark,
+        src_m,
+        hc_f,
+        hc_s,
+        misc,
+        bytes_rev,
+        ncells
+      );
+    } else if (al_is_null(top)) {
+      return xa_qs_hc_u(
+        sq,
+        roots_rev,
+        qid,
+        rem,
+        al_cons(int64_t{7}, w_stk),
+        mark,
+        src_m,
+        hc_f,
+        hc_s,
+        misc,
+        bytes_rev,
+        ncells
+      );
+    } else if (al_is_int(top) &&
+      (!al_is_f64(top)) &&
+      (top >= int64_t{-268435456}) &&
+      (top <= int64_t{268435455})) {
+      const auto w0 = al_fx_mul(top, int64_t{8});
+      return xa_qs_hc_u(
+        sq,
+        roots_rev,
+        qid,
+        rem,
+        al_cons(al_if((w0 < int64_t{0}), [&]() { return (w0 + int64_t{4294967296LL}); }, [&]() { return w0; }), w_stk),
+        mark,
+        src_m,
+        hc_f,
+        hc_s,
+        misc,
+        bytes_rev,
+        ncells
+      );
     } else {
-      const auto cdr_w = al_head(w_stk);
-      const auto car_w = al_head(al_tail(w_stk));
-      const auto r = xa_qs_intern_pair(car_w, cdr_w, st);
-      return xa_qs_hc_loop(rem, al_cons(al_head(r), al_tail(al_tail(w_stk))), al_tail(r));
+      const auto info = xa_qs_atom_info(
+        top,
+        al_at_c<0>(misc),
+        al_at_c<3>(misc),
+        al_at_c<4>(misc),
+        al_at_c<5>(misc)
+      );
+      const auto lbl = al_nth(int64_t{0}, info);
+      const auto tag = al_nth(int64_t{1}, info);
+      const std::vector<AlVal> m1 = al_vec_set(al_vec_set(al_vec_set(al_vec_set(misc, int64_t{0}, al_nth(int64_t{2}, info)), int64_t{3}, al_nth(int64_t{3}, info)), int64_t{4}, al_nth(int64_t{4}, info)), int64_t{5}, al_nth(int64_t{5}, info)); // !unique
+      const auto hit = al_get(src_m, lbl);
+      if (!al_is_null(hit)) {
+        return xa_qs_hc_u(
+          sq,
+          roots_rev,
+          qid,
+          rem,
+          al_cons((al_shl(hit, int64_t{3}) | tag), w_stk),
+          mark,
+          src_m,
+          hc_f,
+          hc_s,
+          m1,
+          bytes_rev,
+          ncells
+        );
+      } else {
+        const auto idx = al_at_c<2>(m1);
+        [[maybe_unused]] const auto _chk = [&]() -> AlVal {
+          if (idx >= int64_t{536870912}) {
+            throw std::runtime_error(al_str("xa-qs-src-word: source table index overflow"));
+          } else {
+            return nullptr;
+          }
+        }();
+        const std::vector<AlVal> m2 = al_vec_set(al_vec_set(m1, int64_t{1}, al_cons(lbl, al_at_c<1>(m1))), int64_t{2}, al_fx_add(idx, int64_t{1})); // !unique
+        return xa_qs_hc_u(
+          sq,
+          roots_rev,
+          qid,
+          rem,
+          al_cons((al_shl(idx, int64_t{3}) | tag), w_stk),
+          mark,
+          al_put(src_m, lbl, idx),
+          hc_f,
+          hc_s,
+          m2,
+          bytes_rev,
+          ncells
+        );
+      }
     }
   }
 }
@@ -838,11 +994,33 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return std::vector<AlVal>{al_reverse(roots_rev), st};
   } else {
     const auto ent = al_head(sq);
-    const auto r = xa_qs_hc_loop(al_list(al_cons(int64_t{0}, al_tail(ent))), nullptr, st);
-    return xa_qs_images_loop(
+    const auto s1 = al_at_c<1>(st);
+    const auto s7 = al_at_c<7>(st);
+    const auto s8 = al_at_c<8>(st);
+    const AlMap src_m = al_if((al_len(s1) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_copy_to_umap(al_map_keys(s1), s1, AlMap{}); }); // !unique
+    const AlMap hc_f = al_if((al_len(s7) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_copy_to_umap(al_map_keys(s7), s7, AlMap{}); }); // !unique
+    const AlMap hc_s = al_if((al_len(s8) == int64_t{0}), [&]() { return AlMap{}; }, [&]() { return xa_air_copy_to_umap(al_map_keys(s8), s8, AlMap{}); }); // !unique
+    const std::vector<AlVal> misc = std::vector<AlVal>{
+      al_at_c<0>(st),
+      al_at_c<2>(st),
+      al_at_c<3>(st),
+      al_at_c<4>(st),
+      al_at_c<5>(st),
+      al_at_c<6>(st),
+    }; // !unique
+    return xa_qs_hc_u(
       al_tail(sq),
-      al_cons(al_cons(al_head(ent), al_head(r)), roots_rev),
-      al_tail(r)
+      roots_rev,
+      al_head(ent),
+      al_list(al_tail(ent)),
+      nullptr,
+      std::vector<AlVal>{},
+      src_m,
+      hc_f,
+      hc_s,
+      misc,
+      al_at_c<9>(st),
+      al_at_c<10>(st)
     );
   }
 }
@@ -3192,27 +3370,53 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
+// local
+[[nodiscard]] int64_t xa_air_expr_weight_walk(auto x, auto stk, int64_t w, int64_t lim) {
+  if (w >= lim) {
+    return w;
+  } else if (al_is_pair(x)) {
+    const auto hd = al_head(x);
+    const auto tl = al_tail(x);
+    if (al_eq(hd, al_sym("quote"))) {
+      const auto w2 = al_fx_add(w, int64_t{2});
+      if ((w2 >= lim) || al_is_null(stk)) {
+        return w2;
+      } else {
+        return xa_air_expr_weight_walk(al_head(stk), al_tail(stk), w2, lim);
+      }
+    } else if (al_is_pair(hd)) {
+      return xa_air_expr_weight_walk(
+        hd,
+        al_if(al_is_pair(tl), [&]() { return al_cons(tl, stk); }, [&]() { return stk; }),
+        al_fx_add(w, int64_t{1}),
+        lim
+      );
+    } else if (al_is_pair(tl)) {
+      return xa_air_expr_weight_walk(tl, stk, al_fx_add(w, int64_t{1}), lim);
+    } else if (al_is_null(stk)) {
+      return al_fx_add(w, int64_t{1});
+    } else {
+      return xa_air_expr_weight_walk(al_head(stk), al_tail(stk), al_fx_add(w, int64_t{1}), lim);
+    }
+  } else if (al_is_null(stk)) {
+    return w;
+  } else {
+    return xa_air_expr_weight_walk(al_head(stk), al_tail(stk), w, lim);
+  }
+}
+
 /// Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
 [[nodiscard]] AlVal xa_air_expr_weight_loop(auto stk, auto w, auto lim) {
   if (al_is_null(stk) || (w >= lim)) {
     return w;
   } else {
-    const auto x = al_head(stk);
-    const auto rem = al_tail(stk);
-    if (al_is_pair(x)) {
-      const auto hd = al_head(x);
-      if (al_eq(hd, al_sym("quote"))) {
-        return xa_air_expr_weight_loop(rem, al_fx_add(w, int64_t{2}), lim);
-      } else {
-        return xa_air_expr_weight_loop(
-          al_cons(hd, al_cons(al_tail(x), rem)),
-          al_fx_add(w, int64_t{1}),
-          lim
-        );
-      }
-    } else {
-      return xa_air_expr_weight_loop(rem, w, lim);
-    }
+    return xa_air_expr_weight_walk(
+      al_head(stk),
+      al_tail(stk),
+      al_narrow<int64_t>(w),
+      al_narrow<int64_t>(lim)
+    );
   }
 }
 

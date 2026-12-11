@@ -798,11 +798,45 @@
       ((and (not (null td)) (xa-tgt-a64-p td)) 16)
       (t 15))))
 
+;; Collect `!map` of definitions whose `rcc` carries more than `t1-cap` raw `f64` parameters.
+(def- xa-air-l-dual-t2-cands (defs fs (t1-cap i64) (acc !map)) -> !map
+  (if (null defs)
+    acc
+    (let* ((nm (nth 0 (car defs)))
+           (rcc (if (stringp nm) (xa-air-l-rcc-of nm fs) nil)))
+      (xa-air-l-dual-t2-cands (cdr defs) fs t1-cap
+        (if (and (pairp rcc) (pairp (car rcc)) (fx> (xa-air-l-dual-count-f64 (car rcc) 0) t1-cap))
+          (put acc nm t) acc)))))
+
+;; Build per-function `!map` from `defs` and `sqs` (`fname -> (or sq t)`) so `xa-air-l-lower-def` skips re-scanning `body`.
+(def xa-air-l-cw-setq-map (defs sqs (acc !map)) -> !map
+  (if (or (null defs) (null sqs))
+    acc
+    (let ((nm (nth 0 (car defs)))
+          (sq (car sqs)))
+      (xa-air-l-cw-setq-map (cdr defs) (cdr sqs) (if (stringp nm) (put acc nm (if (null sq) t sq)) acc)))))
+
+;; Push pair elements of a (possibly improper) list onto a worklist, skipping atoms with zero allocation.
+(def xa-air-l-rcc-push-items (e stk)
+  (if (pairp e)
+    (xa-air-l-rcc-push-items (cdr e) (if (pairp (car e)) (cons (car e) stk) stk))
+    stk))
+
+;; Possibly-tail positions of an expression list body: push its last proper element without reversing.
+(def xa-air-l-rcc-push-last (body stk)
+  (cond
+    ((not (pairp body)) stk)
+    ((pairp (cdr body)) (xa-air-l-rcc-push-last (cdr body) stk))
+    (t (cons (car body) stk))))
+
 ;; Demote Tier-2 (`> t1-cap`) raw `f64` parameters on any callee reached by a non-self tail call in `defs`.
 (def xa-air-l-dual-demote-t2-tails (defs fs t1-cap)
-  (let* ((tmap (xa-air-l-rcc-tail-map defs fs nil (map)))
-         (ks (map-keys tmap)))
-    (xa-air-l-dual-demote-t2-loop ks tmap t1-cap fs)))
+  (let ((cands (xa-air-l-dual-t2-cands defs fs t1-cap (map))))
+    (if (fx= (map-len cands) 0)
+      fs
+      (let* ((tmap (xa-air-l-rcc-tail-map defs cands nil (map)))
+             (ks (map-keys tmap)))
+        (xa-air-l-dual-demote-t2-loop ks tmap t1-cap fs)))))
 
 ;; Helper loop for xa-air-l-dual-demote-t2-tails: cap raw `f64` params of non-self tail-called callees at `t1-cap`.
 (def xa-air-l-dual-demote-t2-loop (ks tmap t1-cap fs)
@@ -1217,59 +1251,103 @@
         (xa-air-v-has-attr-p attrs "isr")
         (xa-air-v-has-attr-p attrs "abi-entry"))))
 
-;; Record any symbol operands referencing module functions in a flat operand list `ops` into `esc`.
-(def xa-air-w13b-esc-flat-ops (ops fm esc)
+;; Record any symbol operands referencing module functions in a flat operand list `ops` into `!map` `esc`.
+(def- xa-air-w13b-esc-flat-u (ops fm (esc !map)) -> !map
   (if (null ops)
     esc
     (let ((op (car ops)))
-      (xa-air-w13b-esc-flat-ops (cdr ops) fm
-        (if (and (eq (xa-air-v-op-tag op) 'imm-sym) (has fm (str (xa-air-v-op-arg1 op))))
-          (put esc (str (xa-air-v-op-arg1 op)) t)
-          esc)))))
+      (if (eq (xa-air-v-op-tag op) 'imm-sym)
+        (let ((s (str (xa-air-v-op-arg1 op))))
+          (xa-air-w13b-esc-flat-u (cdr ops) fm (if (has fm s) (put esc s t) esc)))
+        (xa-air-w13b-esc-flat-u (cdr ops) fm esc)))))
 
-;; Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `esc`.
-(def xa-air-w13b-esc-ops (ops fm esc)
+;; Record any symbol operands referencing module functions in `ops` (including `blk-ref`/`sw-arm` args) into `!map` `esc`.
+(def- xa-air-w13b-esc-ops-u (ops fm (esc !map)) -> !map
   (if (null ops)
     esc
     (let* ((op (car ops))
            (tag (xa-air-v-op-tag op)))
       (cond
-        ((and (eq tag 'imm-sym) (has fm (str (xa-air-v-op-arg1 op))))
-         (xa-air-w13b-esc-ops (cdr ops) fm (put esc (str (xa-air-v-op-arg1 op)) t)))
+        ((eq tag 'imm-sym)
+         (let ((s (str (xa-air-v-op-arg1 op))))
+           (xa-air-w13b-esc-ops-u (cdr ops) fm (if (has fm s) (put esc s t) esc))))
         ((eq tag 'blk-ref)
-         (xa-air-w13b-esc-ops (cdr ops) fm (xa-air-w13b-esc-flat-ops (xa-air-v-op-arg2 op) fm esc)))
+         (xa-air-w13b-esc-ops-u (cdr ops) fm (xa-air-w13b-esc-flat-u (xa-air-v-op-arg2 op) fm esc)))
         ((and (eq tag 'sw-arm) (eq (xa-air-v-op-tag (xa-air-v-op-arg2 op)) 'blk-ref))
-         (xa-air-w13b-esc-ops (cdr ops) fm (xa-air-w13b-esc-flat-ops (xa-air-v-op-arg2 (xa-air-v-op-arg2 op)) fm esc)))
-        (t (xa-air-w13b-esc-ops (cdr ops) fm esc))))))
+         (xa-air-w13b-esc-ops-u (cdr ops) fm (xa-air-w13b-esc-flat-u (xa-air-v-op-arg2 (xa-air-v-op-arg2 op)) fm esc)))
+        (t (xa-air-w13b-esc-ops-u (cdr ops) fm esc))))))
 
-;; Scan block instructions for escaped function symbols, non-exact MV calls, catch blocks, and call-site arity/dst checks.
-;; State `st` is `(esc nstail tedges bad-mv)`.
-(def xa-air-w13b-scan-insts (insts i n fname fm st)
-  (if (fx>= i n)
-    st
-    (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
-           (esc (nth 0 st))
-           (bad-mv (nth 3 st))
-           (is-dir (or (equal op "call") (equal op "call.u")))
-           (cname (if (and is-dir (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-                    (str (xa-air-v-op-arg1 (car args)))
-                    nil))
-           (esc1 (xa-air-w13b-esc-ops (if is-dir (if (pairp args) (cdr args) nil) args) fm esc))
-           (esc2 (if (and (not (null cname)) (has fm cname)
-                          (not (fx= (xa-list-len (cdr args)) (xa-list-len (xa-air-fn-params (get fm cname))))))
-                   (put esc1 cname t)
-                   esc1))
-           (bad1 (if (and (not (null cname)) (has fm cname))
-                   (let* ((callee (get fm cname))
-                          (crets (xa-air-fn-rets callee))
-                          (dsts (xa-air-inst-dsts ins)))
-                     (if (and (fx>= (xa-list-len crets) 2) (not (xa-air-w13b-dsts-match-p dsts crets)))
-                       (put bad-mv cname t)
-                       bad-mv))
-                   bad-mv)))
-      (xa-air-w13b-scan-insts insts (fx+ i 1) n fname fm (list esc2 (nth 1 st) (nth 2 st) bad1)))))
+;; Fused in-place `!map` module/block/instruction scanner for W13-B (zero per-instruction state-list allocations).
+(def- xa-air-w13b-scan-u (funcs blks (b i64) (nb i64) insts (i i64) (ni i64) fname fm (esc !map) (nstail !map) (tedges !map) (bad-mv !map))
+  (cond
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i))
+            (isv (vecp ins))
+            (op0 (if isv (vec-ref ins 2) (xa-air-inst-op ins)))
+            (op (if (stringp op0) op0 (str op0)))
+            (args (if isv (vec-ref ins 3) (xa-air-inst-args ins)))
+            (is-dir (or (equal op "call") (equal op "call.u")))
+            (cname (if (and is-dir (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+                     (str (xa-air-v-op-arg1 (car args)))
+                     nil))
+            ((esc1 !map) (xa-air-w13b-esc-ops-u (if is-dir (if (pairp args) (cdr args) nil) args) fm esc))
+            (callee (if (null cname) nil (get fm cname)))
+            ((esc2 !map) (if (and (not (null callee))
+                                  (not (fx= (xa-list-len (cdr args)) (xa-list-len (xa-air-fn-params callee)))))
+                           (put esc1 cname t)
+                           esc1))
+            ((bad1 !map) (if (not (null callee))
+                           (let ((crets (xa-air-fn-rets callee)))
+                             (if (and (pairp crets) (pairp (cdr crets))
+                                      (not (xa-air-w13b-dsts-match-p (if isv (vec-ref ins 1) (xa-air-inst-dsts ins)) crets)))
+                               (put bad-mv cname t)
+                               bad-mv))
+                           bad-mv)))
+       (xa-air-w13b-scan-u funcs blks b nb insts (fx+ i 1) ni fname fm esc2 nstail tedges bad1)))
+    ((fx< b nb)
+     (let* ((blk (vec-ref blks b))
+            (tm (xa-air-blk-term blk))
+            (top0 (xa-air-term-op tm))
+            (top (if (stringp top0) top0 (str top0)))
+            (targs (xa-air-term-args tm))
+            (is-tc (or (equal top "tailcall") (equal top "tailcall.u")))
+            (cname (if (and is-tc (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+                     (str (xa-air-v-op-arg1 (car targs)))
+                     nil))
+            ((esc1 !map) (xa-air-w13b-esc-ops-u (if is-tc (if (pairp targs) (cdr targs) nil) targs) fm esc))
+            (callee (if (null cname) nil (get fm cname)))
+            ((esc2 !map) (if (and (not (null callee))
+                                  (not (fx= (xa-list-len (cdr targs)) (xa-list-len (xa-air-fn-params callee)))))
+                           (put esc1 cname t)
+                           esc1))
+            (ns-p (and (not (null cname)) (not (equal cname fname))))
+            ((nst1 !map) (if ns-p (put nstail cname t) nstail))
+            ((ted1 !map) (cond
+                           (ns-p (put tedges fname (cons cname (get tedges fname))))
+                           ((or (equal top "tailcall.clo") (equal top "tailcall.rt"))
+                            (put tedges fname (cons 'non-direct (get tedges fname))))
+                           (t tedges)))
+            (has-catch (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
+                           (equal top "h.catch.enter")
+                           (equal top "h.catch-ret")))
+            ((bad1 !map) (if has-catch (put bad-mv fname t) bad-mv))
+            (nb1 (fx+ b 1)))
+       (if (fx< nb1 nb)
+         (let ((iv (xa-air-blk-insts (vec-ref blks nb1))))
+           (xa-air-w13b-scan-u funcs blks nb1 nb iv 0 (vec-len iv) fname fm esc2 nst1 ted1 bad1))
+         (xa-air-w13b-scan-u funcs blks nb1 nb nil 0 0 fname fm esc2 nst1 ted1 bad1))))
+    ((null funcs)
+     (list esc nstail tedges bad-mv))
+    (t
+     (let* ((fn (car funcs))
+            (nm (xa-air-fn-name fn))
+            ((esc0 !map) (if (xa-air-w13b-fn-esc-attr-p fn) (put esc nm t) esc))
+            (nblks (xa-air-fn-blocks fn))
+            (nnb (vec-len nblks)))
+       (if (fx> nnb 0)
+         (let ((iv (xa-air-blk-insts (vec-ref nblks 0))))
+           (xa-air-w13b-scan-u (cdr funcs) nblks 0 nnb iv 0 (vec-len iv) nm fm esc0 nstail tedges bad-mv))
+         (xa-air-w13b-scan-u (cdr funcs) nblks 0 0 nil 0 0 nm fm esc0 nstail tedges bad-mv))))))
 
 ;; True when destination bindings `dsts` match return rep list `crets` in exact length and type order.
 (def xa-air-w13b-dsts-match-p (dsts crets)
@@ -1280,51 +1358,17 @@
      (xa-air-w13b-dsts-match-p (cdr dsts) (cdr crets)))
     (t nil)))
 
-;; Scan all blocks of function `fn` for escapes, non-self tailcalls, tailcall edges, catch/handler blocks, and MV calls.
-(def xa-air-w13b-scan-blks (blks b nb fname fm st)
-  (if (fx>= b nb)
-    st
-    (let* ((blk (vec-ref blks b))
-           (insts (xa-air-blk-insts blk))
-           (st1 (xa-air-w13b-scan-insts insts 0 (vec-len insts) fname fm st))
-           (tm (xa-air-blk-term blk))
-           (top (str (xa-air-term-op tm)))
-           (targs (xa-air-term-args tm))
-           (esc (nth 0 st1))
-           (nstail (nth 1 st1))
-           (tedges (nth 2 st1))
-           (bad-mv (nth 3 st1))
-           (is-tc (or (equal top "tailcall") (equal top "tailcall.u")))
-           (cname (if (and is-tc (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
-                    (str (xa-air-v-op-arg1 (car targs)))
-                    nil))
-           (esc1 (xa-air-w13b-esc-ops (if is-tc (if (pairp targs) (cdr targs) nil) targs) fm esc))
-           (esc2 (if (and (not (null cname)) (has fm cname)
-                          (not (fx= (xa-list-len (cdr targs)) (xa-list-len (xa-air-fn-params (get fm cname))))))
-                   (put esc1 cname t)
-                   esc1))
-           (nst1 (if (and (not (null cname)) (not (equal cname fname))) (put nstail cname t) nstail))
-           (prev-te (xa-air-w13b-mget tedges fname))
-           (ted1 (cond
-                   ((and (not (null cname)) (not (equal cname fname))) (put tedges fname (cons cname prev-te)))
-                   ((or (equal top "tailcall.clo") (equal top "tailcall.rt")) (put tedges fname (cons 'non-direct prev-te)))
-                   (t tedges)))
-           (has-catch (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
-                          (equal top "h.catch.enter")
-                          (equal top "h.catch-ret")))
-           (bad1 (if has-catch (put bad-mv fname t) bad-mv)))
-      (xa-air-w13b-scan-blks blks (fx+ b 1) nb fname fm (list esc2 nst1 ted1 bad1)))))
-
 ;; Scan all functions of module `funcs` into `(esc nstail tedges bad-mv)`.
 (def xa-air-w13b-scan-mod (funcs fm st)
-  (if (null funcs)
-    st
-    (let* ((fn (car funcs))
-           (nm (xa-air-fn-name fn))
-           (esc0 (if (xa-air-w13b-fn-esc-attr-p fn) (put (nth 0 st) nm t) (nth 0 st)))
-           (blks (xa-air-fn-blocks fn))
-           (st1 (xa-air-w13b-scan-blks blks 0 (vec-len blks) nm fm (list esc0 (nth 1 st) (nth 2 st) (nth 3 st)))))
-      (xa-air-w13b-scan-mod (cdr funcs) fm st1))))
+  (let* ((e0 (nth 0 st))
+         (n0 (nth 1 st))
+         (t0 (nth 2 st))
+         (b0 (nth 3 st))
+         ((esc !map) (if (fx= (map-len e0) 0) (map) (xa-air-copy-to-umap (map-keys e0) e0 (map))))
+         ((nst !map) (if (fx= (map-len n0) 0) (map) (xa-air-copy-to-umap (map-keys n0) n0 (map))))
+         ((ted !map) (if (fx= (map-len t0) 0) (map) (xa-air-copy-to-umap (map-keys t0) t0 (map))))
+         ((bad !map) (if (fx= (map-len b0) 0) (map) (xa-air-copy-to-umap (map-keys b0) b0 (map)))))
+    (xa-air-w13b-scan-u funcs nil 0 0 nil 0 0 "" fm esc nst ted bad)))
 
 ;; True when `pname` is used ONLY as the operand of `h.f64.unbox` across all blocks of `fn` (and has >= 1 such use).
 (def xa-air-w13b-param-only-unbox-p (blks b nb pname seen)

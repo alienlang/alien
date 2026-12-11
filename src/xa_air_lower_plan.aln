@@ -1285,40 +1285,51 @@
 (def xa-air-l-plan-call-opts (fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok)
   (cond
     ;; 0. __xa_b_<builtin> aliases bypass shadowing
-    ((xa-bi-alias-p fn-name)
+    ((and (fx> (len fn-name) 0) (fx= (char-code-at fn-name 0) 95) (xa-bi-alias-p fn-name))
      (xa-air-l-plan-builtin-opts (xa-bi-name fn-name) argc args env fn-sigs in-tail want-mv pure-clo-ok))
     ;; 1. Lexical binding shadows functions and builtins
     ((xa-sb-has-p fn-name env)
      (if (fx> argc 1030)
        (xa-air-err "Too many call arguments (max 1030)")
        (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
-    ;; 2. User-defined functions and extern-c declarations shadow builtins
-    ((xa-sb-has-p fn-name fn-sigs)
-     (let* ((sig (xa-sb-get-val fn-name fn-sigs))
-            (arity (nth 0 sig))
-            (retcnt (nth 1 sig))
-            (fcaps (nth 2 sig)))
+    ;; 2. User-defined functions and extern-c declarations shadow builtins (single lookup + single spine walk)
+    (t
+     (let ((sig (xa-sb-get-val fn-name fn-sigs)))
        (cond
-         ((not (fx= argc arity))
-          (xa-air-l-arity-err fn-name arity arity argc))
-         ((and (fx> (xa-list-len sig) 6) (eq (nth 6 sig) 'extern-c))
-          (xa-air-ok (list 'call-ext (list (nth 7 sig) (nth 8 sig) (nth 9 sig) in-tail want-mv))))
-         ((fx> argc 1030)
-          (xa-air-err "Too many call arguments (max 1030)"))
+         ((pairp sig)
+          (let* ((arity (car sig))
+                 (t1 (cdr sig))
+                 (retcnt (car t1))
+                 (t2 (cdr t1))
+                 (fcaps (car t2))
+                 (t3 (cdr t2))
+                 (t4 (if (pairp t3) (cdr t3) nil))
+                 (t5 (if (pairp t4) (cdr t4) nil))
+                 (t6 (if (pairp t5) (cdr t5) nil)))
+            (cond
+              ((not (fx= argc arity))
+               (xa-air-l-arity-err fn-name arity arity argc))
+              ((and (pairp t6) (eq (car t6) 'extern-c))
+               (let* ((t7 (cdr t6)) (t8 (cdr t7)))
+                 (xa-air-ok (list 'call-ext (list (car t7) (car t8) (car (cdr t8)) in-tail want-mv)))))
+              ((fx> argc 1030)
+               (xa-air-err "Too many call arguments (max 1030)"))
+              (t
+               ;; A dual-entry function (xa-air-l-dual-target) is called through its raw worker.
+               (let* ((wn (if (and (pairp t6) (eq (car t6) 'dual) (pairp (cdr t6))) (car (cdr t6)) nil))
+                      (s3 (if (null wn) t3 (cdr (cdr (cdr (xa-sb-get-val wn fn-sigs))))))
+                      (s4 (cdr s3))
+                      (s5 (cdr s4))
+                      (s6 (if (pairp s5) (cdr s5) nil)))
+                 (xa-air-ok (list 'call-fn (list (if (null wn) fn-name wn) retcnt fcaps in-tail want-mv
+                                                 (car s3) (car s4) (if (pairp s5) (car s5) nil)
+                                                 (if (and (pairp s6) (eq (car s6) 'sacc) (pairp (cdr s6))) (car (cdr s6)) nil)))))))))
+         ((or (equal fn-name "t") (equal fn-name "nil"))
+          (if (fx> argc 1030)
+            (xa-air-err "Too many call arguments (max 1030)")
+            (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
          (t
-          ;; A dual-entry function (xa-air-l-dual-target) is called through its raw worker.
-          (let* ((wn (xa-air-l-dual-target sig))
-                 (s (if (null wn) sig (xa-sb-get-val wn fn-sigs))))
-            (xa-air-ok (list 'call-fn (list (if (null wn) fn-name wn) retcnt fcaps in-tail want-mv (nth 3 s) (nth 4 s)
-                                            (if (fx> (xa-list-len s) 5) (nth 5 s) nil)
-                                            (if (and (fx> (xa-list-len s) 7) (eq (nth 6 s) 'sacc)) (nth 7 s) nil)))))))))
-    ;; 2b. Unshadowed boolean/nil constants evaluate as values and trap at runtime with "Not callable"
-    ((or (equal fn-name "t") (equal fn-name "nil"))
-     (if (fx> argc 1030)
-       (xa-air-err "Too many call arguments (max 1030)")
-       (xa-air-ok (list 'call-clo-sym (list in-tail want-mv)))))
-    ;; 3. Builtins & primitives LAST
-    (t (xa-air-l-plan-builtin-opts fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok))))
+          (xa-air-l-plan-builtin-opts fn-name argc args env fn-sigs in-tail want-mv pure-clo-ok)))))))
 
 ;; Plan a symbol call with `pure-clo-ok` disabled.
 (def xa-air-l-plan-call (fn-name argc args env fn-sigs in-tail want-mv)
@@ -1351,30 +1362,27 @@
     (xa-air-l-push-list-items (cdr xs) item-tag extra
       (cons (if (null item-tag) (car xs) (list (car xs) extra)) acc))))
 
-;; Queue only potential assignment-containing children, preserving the scanner's visit order.
-(def- xa-air-l-push-setq-forms (xs acc)
-  (if (null xs)
-    acc
-    (let ((e (car xs)))
-      (xa-air-l-push-setq-forms (cdr xs) (if (pairp e) (cons e acc) acc)))))
+;; Queue pair children of `xs` while validating proper-list termination in one pass, returning `orig` if improper.
+(def- xa-air-l-push-setq-proper (xs orig acc)
+  (cond
+    ((null xs) acc)
+    ((not (pairp xs)) orig)
+    (t (let ((e (car xs)))
+         (xa-air-l-push-setq-proper (cdr xs) orig (if (pairp e) (cons e acc) acc))))))
 
 ;; Queue all `cond` clause test and body forms onto the `__xa_setq` scanner worklist.
 (def xa-air-l-push-cond-scan (cls acc)
   (if (null cls)
     acc
     (let ((cl (car cls)))
-      (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
-        (xa-air-l-push-cond-scan (cdr cls) acc)
-        (xa-air-l-push-cond-scan (cdr cls) (xa-air-l-push-setq-forms cl acc))))))
+      (xa-air-l-push-cond-scan (cdr cls) (if (pairp cl) (xa-air-l-push-setq-proper cl acc acc) acc)))))
 
 ;; Queue all `case` clause body forms onto the `__xa_setq` scanner worklist.
 (def xa-air-l-push-case-scan (cls acc)
   (if (null cls)
     acc
     (let ((cl (car cls)))
-      (if (not (and (pairp cl) (xa-air-proper-list-p cl)))
-        (xa-air-l-push-case-scan (cdr cls) acc)
-        (xa-air-l-push-case-scan (cdr cls) (xa-air-l-push-setq-forms (cdr cl) acc))))))
+      (xa-air-l-push-case-scan (cdr cls) (if (pairp cl) (xa-air-l-push-setq-proper (cdr cl) acc acc) acc)))))
 
 ;; Find `__xa_setq` targets without descending into quoted data or nested lambdas.
 (def xa-air-l-scan-setq-loop (stk acc)
@@ -1382,10 +1390,10 @@
     acc
     (let ((e (car stk)) (rem (cdr stk)))
       (cond
-        ((not (and (pairp e) (xa-air-proper-list-p e)))
+        ((not (pairp e))
          (xa-air-l-scan-setq-loop rem acc))
         ((not (symbolp (car e)))
-         (xa-air-l-scan-setq-loop (xa-air-l-push-setq-forms e rem) acc))
+         (xa-air-l-scan-setq-loop (xa-air-l-push-setq-proper e rem rem) acc))
         (t
          (let ((hn (car e))
                (args (cdr e)))
@@ -1393,17 +1401,23 @@
              ((or (eq hn 'quote) (eq hn 'lambda) (eq hn '__xa_vec_lit))
               (xa-air-l-scan-setq-loop rem acc))
              ((eq hn '__xa_setq)
-              (let* ((nm (if (and (pairp args) (symbolp (car args))) (symbol-to-string (car args)) nil))
-                     (nacc (if (null nm) acc (xa-sb-put nm t acc)))
-                     (rhs (nth 1 args)))
-                (xa-air-l-scan-setq-loop (if (pairp rhs) (cons rhs rem) rem) nacc)))
+              (if (not (xa-air-proper-list-p args))
+                (xa-air-l-scan-setq-loop rem acc)
+                (let* ((nm (if (and (pairp args) (symbolp (car args))) (symbol-to-string (car args)) nil))
+                       (nacc (if (null nm) acc (xa-sb-put nm t acc)))
+                       (rhs (nth 1 args)))
+                  (xa-air-l-scan-setq-loop (if (pairp rhs) (cons rhs rem) rem) nacc))))
              ((eq hn 'case)
-              (let ((tail (xa-air-l-push-case-scan (cdr args) rem)))
-                (xa-air-l-scan-setq-loop (if (pairp (car args)) (cons (car args) tail) tail) acc)))
+              (if (not (xa-air-proper-list-p args))
+                (xa-air-l-scan-setq-loop rem acc)
+                (let ((tail (xa-air-l-push-case-scan (cdr args) rem)))
+                  (xa-air-l-scan-setq-loop (if (pairp (car args)) (cons (car args) tail) tail) acc))))
              ((eq hn 'cond)
-              (xa-air-l-scan-setq-loop (xa-air-l-push-cond-scan args rem) acc))
+              (if (not (xa-air-proper-list-p args))
+                (xa-air-l-scan-setq-loop rem acc)
+                (xa-air-l-scan-setq-loop (xa-air-l-push-cond-scan args rem) acc)))
              (t
-              (xa-air-l-scan-setq-loop (xa-air-l-push-setq-forms args rem) acc)))))))))
+              (xa-air-l-scan-setq-loop (xa-air-l-push-setq-proper args rem rem) acc)))))))))
 
 ;; Pre-scan a function or lambda body (which may be entirely immutable) for `__xa_setq` targets.
 (def xa-air-l-scan-setq-names (body)

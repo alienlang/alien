@@ -964,26 +964,32 @@ pub fn xa_gtyp_apply_call_val(hn: Val, args_orig: Val, arg_vals0: Val, env: Val,
             let st0 = state[3];
             let isinf = state[6];
             let ghit = xa_gtyp_raw_signature(hn, state);
+            let is_sp = xa_gtyp_std_poly_p(hn);
+            let ustd = if al_truthy(&(is_sp)) {
+                ((!state[13].is_none()) && (!(xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()))
+            } else {
+                None
+            };
+            let is_ufn = if al_truthy(&(is_sp)) {
+                None
+            } else {
+                (if (!ghit.is_none()) { true } else { xa_sb_has_p(hn, funs) })
+            };
             if al_truthy(&(xa_gtrec_op_site_p(
                 hn,
                 argc,
                 args_orig,
                 arg_vals,
-                if al_truthy(&(xa_gtyp_std_poly_p(hn))) {
-                    ((!state[13].is_none()) && (!(xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()))
-                } else {
-                    (if al_truthy(&(ghit)) { ghit } else { xa_sb_has_p(hn, funs) })
-                },
+                (if al_truthy(&(is_sp)) { ustd } else { is_ufn }),
                 head(dyn_)
             ))) {
                 let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
                 xa_gtyp_rec_upd_keep_neg(hn, arg_vals, xa_gtrec_op(hn, args_orig, arg_vals, state, dyn_), state)
-            } else if (al_truthy(&(xa_gtyp_std_poly_p(hn))) &&
-                (state[13].is_none() || (xa_sb_get_val(concat(" ?user_std:", hn), st0)).is_none()) &&
-                al_truthy(&(xa_gtyp_rawsig_untyped_p(ghit)))) {
+            } else if (al_truthy(&(is_sp)) && (!al_truthy(&(ustd))) && al_truthy(&(xa_gtyp_rawsig_untyped_p(ghit)))) {
                 let _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn_);
                 xa_gtyp_eval_std_poly(hn, argc, args_orig, arg_vals, state, dyn_)
-            } else if (al_truthy(&(ghit)) || al_truthy(&(xa_sb_has_p(hn, funs)))) {
+            } else if (al_truthy(&(is_ufn)) ||
+                (al_truthy(&(is_sp)) && ((!ghit.is_none()) || al_truthy(&(xa_sb_has_p(hn, funs)))))) {
                 xa_gtyp_apcv_user(hn, args_orig, arg_vals, env, state, dyn_, argc, ghit, curfn, ft2, st0, isinf)
             } else {
                 xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn_, argc)
@@ -2121,7 +2127,13 @@ pub fn xa_gtyp_try_atom_val(e: Val, lex: Val) -> Val {
     } else if f64p(e) {
         cons(sym("ok"), "f64")
     } else if numberp(e) {
-        cons(sym("ok"), xa_gtyp_int_lit_type(e))
+        if al_truthy(&(xa_fixnum_fits(e))) {
+            cons(sym("ok"), "i64")
+        } else if ((e >= -9223372036854775808) && (e <= 9223372036854775807)) {
+            vec![sym("ok")]
+        } else {
+            cons(sym("ok"), "int")
+        }
     } else if stringp(e) {
         cons(sym("ok"), "str")
     } else if symbolp(e) {
@@ -2131,6 +2143,8 @@ pub fn xa_gtyp_try_atom_val(e: Val, lex: Val) -> Val {
             let typ = tail(bh);
             if (pairp(typ) && (head(typ) == "poly")) {
                 None
+            } else if typ.is_none() {
+                vec![sym("ok")]
             } else {
                 cons(sym("ok"), typ)
             }

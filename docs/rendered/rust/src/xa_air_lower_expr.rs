@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 164 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1277,7 +1277,7 @@ pub fn xa_air_l_fnsigs_retmap_keys(ks: Val, fn_sigs: Val, m: Val) -> Val {
     } else {
         let k = head(ks);
         let sig = xa_sb_get_val(k, fn_sigs);
-        xa_air_l_fnsigs_retmap_keys(tail(ks), fn_sigs, xa_sb_put(k, nth(1, sig), m))
+        xa_air_l_fnsigs_retmap_keys(tail(ks), fn_sigs, (if pairp(sig) { xa_sb_put(k, nth(1, sig), m) } else { m }))
     }
 }
 
@@ -3012,30 +3012,49 @@ pub fn xa_air_l_reg_insts_vt(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Va
     }
 }
 
-/// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
-/// `rt_fbip_map_put` and zero per-block helper tuple allocations.
+/// Drain multi-destination instruction `dsts` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
 // local
 // !unique: valtbl: !map, blkidx: !map
-fn xa_air_l_build_blks_u(raw_blks: Val, blk_id: i64, loophdr: Val, self_tgt: Val, blk_acc: Val, bparams: Val, cur_b: i64, insts: Val, i: i64, ni: i64, dsts: Val, iop: Val, ifacts: Val, valtbl: HashMap<Val, Val>, valord_rev: Val, vid: i64, blkidx: HashMap<Val, Val>) -> Val {
+fn xa_air_l_build_blks_md(raw_blks: Val, blk_id: i64, lh_tgt: Val, blk_acc: Val, cur_b: i64, insts: Val, i: i64, ni: i64, dsts: Val, iop: Val, ifacts: Val, valtbl: HashMap<Val, Val>, valord_rev: Val, vid: i64, blkidx: HashMap<Val, Val>) -> Val {
     if pairp(dsts) {
         let d = head(dsts);
-        xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, i, ni, tail(dsts), iop, ifacts, map_put(valtbl, head(d), vec![vid, head(tail(d)), ifacts, cur_b, al_wrap((i - 1)), iop]), cons(head(d), valord_rev), al_wrap((vid + 1)), blkidx)
-    } else if pairp(bparams) {
+        xa_air_l_build_blks_md(raw_blks, blk_id, lh_tgt, blk_acc, cur_b, insts, i, ni, tail(dsts), iop, ifacts, map_put(valtbl, head(d), vec![vid, head(tail(d)), ifacts, cur_b, al_wrap((i - 1)), iop]), cons(head(d), valord_rev), al_wrap((vid + 1)), blkidx)
+    } else {
+        xa_air_l_build_blks_u(raw_blks, blk_id, lh_tgt, blk_acc, cur_b, insts, i, ni, valtbl, valord_rev, vid, blkidx)
+    }
+}
+
+/// Drain block parameters `bparams` into `!map` `valtbl` and `valord-rev`, then resume `xa-air-l-build-blks-u`.
+// local
+// !unique: valtbl: !map, blkidx: !map
+fn xa_air_l_build_blks_bp(raw_blks: Val, blk_id: i64, lh_tgt: Val, blk_acc: Val, bparams: Val, cur_b: i64, insts: Val, ni: i64, valtbl: HashMap<Val, Val>, valord_rev: Val, vid: i64, blkidx: HashMap<Val, Val>) -> Val {
+    if pairp(bparams) {
         let p = head(bparams);
-        xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, tail(bparams), cur_b, insts, i, ni, None, None, None, map_put(valtbl, head(p), vec![vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
-    } else if (i < ni) {
+        xa_air_l_build_blks_bp(raw_blks, blk_id, lh_tgt, blk_acc, tail(bparams), cur_b, insts, ni, map_put(valtbl, head(p), vec![vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
+    } else {
+        xa_air_l_build_blks_u(raw_blks, blk_id, lh_tgt, blk_acc, cur_b, insts, 0, ni, valtbl, valord_rev, vid, blkidx)
+    }
+}
+
+/// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: 12-arg hot per-instruction loop (`(fx< i ni)` first)
+/// with `bparams` and rare multi-dst split to sibling tail-recursive helpers to cut stack spills and branches.
+// local
+// !unique: valtbl: !map, blkidx: !map
+fn xa_air_l_build_blks_u(raw_blks: Val, blk_id: i64, lh_tgt: Val, blk_acc: Val, cur_b: i64, insts: Val, i: i64, ni: i64, valtbl: HashMap<Val, Val>, valord_rev: Val, vid: i64, blkidx: HashMap<Val, Val>) -> Val {
+    if (i < ni) {
         let ins = al_vec_ref(insts, i);
-        let ds = xa_air_inst_dsts(ins);
+        let isv = vecp(ins);
+        let ds = (if al_truthy(&(isv)) { ins[1] } else { xa_air_inst_dsts(ins) });
         if ds.is_none() {
-            xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, valtbl, valord_rev, vid, blkidx)
+            xa_air_l_build_blks_u(raw_blks, blk_id, lh_tgt, blk_acc, cur_b, insts, al_wrap((i + 1)), ni, valtbl, valord_rev, vid, blkidx)
         } else {
-            let op = xa_air_inst_op(ins);
-            let facts = xa_air_inst_facts(ins);
+            let op = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
+            let facts = (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) });
             let d0 = head(ds);
             if tail(ds).is_none() {
-                xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, map_put(valtbl, head(d0), vec![vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
+                xa_air_l_build_blks_u(raw_blks, blk_id, lh_tgt, blk_acc, cur_b, insts, al_wrap((i + 1)), ni, map_put(valtbl, head(d0), vec![vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
             } else {
-                xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, ds, op, facts, valtbl, valord_rev, vid, blkidx)
+                xa_air_l_build_blks_md(raw_blks, blk_id, lh_tgt, blk_acc, cur_b, insts, al_wrap((i + 1)), ni, ds, op, facts, valtbl, valord_rev, vid, blkidx)
             }
         }
     } else if raw_blks.is_none() {
@@ -3051,20 +3070,26 @@ fn xa_air_l_build_blks_u(raw_blks: Val, blk_id: i64, loophdr: Val, self_tgt: Val
         let insts_vec = xa_air_list_to_vec((if pairp(r2) { head(r2) } else { None }));
         let term = (if pairp(r3) { head(r3) } else { None });
         let battrs0 = head(r4);
-        let battrs = if (al_truthy(&(loophdr)) && (bname == self_tgt)) {
+        let battrs = if ((!lh_tgt.is_none()) && (bname == lh_tgt)) {
             cons("loop-header", battrs0)
         } else {
             battrs0
         };
         let blk = xa_air_mk_blk(blk_id, bname, bps, insts_vec, term, battrs);
-        xa_air_l_build_blks_u(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), bps, blk_id, insts_vec, 0, insts_vec.len(), None, None, None, valtbl, valord_rev, vid, map_put(blkidx, bname, blk_id))
+        let nv = insts_vec.len();
+        let bidx1: HashMap<Val, Val> = map_put(blkidx, bname, blk_id); // !unique
+        if pairp(bps) {
+            xa_air_l_build_blks_bp(tail(raw_blks), al_wrap((blk_id + 1)), lh_tgt, cons(blk, blk_acc), bps, blk_id, insts_vec, nv, valtbl, valord_rev, vid, bidx1)
+        } else {
+            xa_air_l_build_blks_u(tail(raw_blks), al_wrap((blk_id + 1)), lh_tgt, cons(blk, blk_acc), blk_id, insts_vec, 0, nv, valtbl, valord_rev, vid, bidx1)
+        }
     }
 }
 
 /// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 /// building `valtbl`, `valord`, and `blkidx`.
 pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_tgt: Val, blk_acc: Val, valtbl: Val, valord_rev: Val, vid: Val, blkidx: Val) -> Val {
-    xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, blk_id, None, 0, 0, None, None, None, if (valtbl.len() == 0) {
+    xa_air_l_build_blks_u(raw_blks, blk_id, (if al_truthy(&(loophdr)) { self_tgt } else { None }), blk_acc, blk_id, None, 0, 0, if (valtbl.len() == 0) {
         HashMap::new()
     } else {
         xa_air_copy_to_umap(map_keys(valtbl), valtbl, HashMap::new())
@@ -3234,6 +3259,17 @@ pub fn xa_air_l_rcc_cur_rty(st: Val) -> Val {
     }
 }
 
+/// Populate reserved SSA parameter-name set using in-place `!map` without allocating an unused identity env map.
+// local
+// !unique: used: !map, -> !map
+fn xa_air_l_seed_param_used(params: Val, used: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if params.is_none() {
+        used
+    } else {
+        xa_air_l_seed_param_used(tail(params), map_put(used, head(head(params)), true))
+    }
+}
+
 /// Lower one top-level function definition into a complete AIR-H function record, including parameter
 /// guards, body lowering, and block finalization.
 pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
@@ -3246,9 +3282,11 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
     let pguards = nth(6, def_item);
     let rguards = nth(7, def_item);
     let raw_pnames = nth(9, def_item);
-    let fbip_pnames = (if (xa_list_len(def_item) > 10) { nth(10, def_item) } else { None });
-    let kst = (if (xa_list_len(def_item) > 11) { nth(11, def_item) } else { None });
-    if (xa_list_len(params) > 1030) {
+    let dlen = xa_list_len(def_item);
+    let plen = xa_list_len(params);
+    let fbip_pnames = (if (dlen > 10) { nth(10, def_item) } else { None });
+    let kst = (if (dlen > 11) { nth(11, def_item) } else { None });
+    if (plen > 1030) {
         cons(xa_air_err(concat("air-lower: Too many function parameters (max 1030) in ", fname)), st)
     } else if (retcnt > 8) {
         cons(xa_air_err("values: more than 8 return values not supported"), st)
@@ -3264,15 +3302,16 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
             (if al_truthy(&(raw_p)) { raw_p } else { xa_air_l_params_have_facts_p(params) })
         };
         let self_tgt = (if al_truthy(&(use_body0)) { "body_0" } else { "entry" });
-        let sq = xa_air_l_scan_setq_names(body);
+        let sqm = xa_air_l_st_fnsigs(st).get(0);
+        let sqh = (if mapp(sqm) { xa_sb_get_val(fname, sqm) } else { None });
+        let sq = (if al_eq(sqh, true) { None } else { (if (!sqh.is_none()) { sqh } else { xa_air_l_scan_setq_names(body) }) });
         let root = xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st));
         let s1 = xa_air_l_s1_plan(root, body, params, raw_pnames, ptys, sq, is_main);
-        let eu0 = xa_air_l_seed_param_env(params, HashMap::new(), HashMap::new());
-        let used0 = tail(eu0);
+        let used0 = xa_air_l_seed_param_used(params, HashMap::new());
         let st0 = xa_air_l_st_reset_fn(
             st,
             fname,
-            xa_list_len(params),
+            plen,
             retcnt,
             used0,
             caps,
@@ -3281,7 +3320,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
             (if al_truthy(&(has_pguards)) { pguards } else { None })
         );
         let st0b = xa_air_l_st_set_opts(st0, xa_air_l_st_pureclop(st0), is_main, sq, root);
-        let st0a = (if (xa_list_len(def_item) > 13) { xa_air_l_st_set_dbg(st0b, nth(13, def_item)) } else { st0b });
+        let st0a = (if (dlen > 13) { xa_air_l_st_set_dbg(st0b, nth(13, def_item)) } else { st0b });
         let st_ent = xa_air_l_open_blk("entry", eparams, None, st0a);
         let prep = if (!al_truthy(&(use_body0))) {
             {
@@ -3301,7 +3340,7 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
                     ),
                     tail(gr)
                 );
-                let bvr = xa_air_l_fresh_vals_loop("bp_", xa_list_len(params), st1, None);
+                let bvr = xa_air_l_fresh_vals_loop("bp_", plen, st1, None);
                 let bpnames = head(bvr);
                 let bxr = if al_truthy(&(raw_p)) {
                     xa_air_l_rcc_box_names(bpnames, ptys, tail(bvr), None)

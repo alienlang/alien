@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -441,13 +455,17 @@ func xaTraceMatchesP(tfn any, fname string) bool {
 }
 
 // Bounds-safe list indexing helper for reading optional trailing slots of versioned metadata tuples.
-func xaNthSafe(n any, xs any) any {
-	if (pairp(xs) == nil) {
+func xaNthSafe(n int64, xs any) any {
+	if (!pairp(xs)) {
 		return nil
-	} else if alEqual(n, 0) {
+	} else if (n == 0) {
 		return alHead(xs)
+	} else if (!pairp(alTail(xs))) {
+		return nil
+	} else if (n == 1) {
+		return alHead(alTail(xs))
 	} else {
-		return xaNthSafe((n - 1), alTail(xs))
+		return xaNthSafe(alWrap((n - 2)), alTail(alTail(xs)))
 	}
 }
 
@@ -2027,7 +2045,7 @@ func xaBuiltinInfoU8(name any) any {
 	} else if alEqual(name, "u8-vec-adc-rows") {
 		return []any{6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -4545,9 +4563,9 @@ func xaTypBuiltinRetStr(hname any, argc any) any {
 
 // Infers the gradual return type of a builtin call at a given arity across scalar, typed-vec, map, slice, and pid ops.
 func xaTypBuiltinRet(hname any, argc any) any {
-	fx := xaTypBuiltinRetFix(hname, argc)
-	if (!(alEqual(fx, 0))) {
-		return fx
+	fx_2 := xaTypBuiltinRetFix(hname, argc)
+	if (!(alEqual(fx_2, 0))) {
+		return fx_2
 	} else {
 		bl := xaTypBuiltinRetBool(hname, argc)
 		if (!(alEqual(bl, 0))) {

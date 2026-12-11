@@ -167,6 +167,7 @@ struct AlPair {
 };
 
 inline AlSym al_sym(std::string s) { return AlSym{std::move(s)}; }
+template <typename... Args> inline AlVal sexp(Args&&...) { return {}; }
 template <typename T> using al_list_decay_t = std::conditional_t<std::is_same_v<std::decay_t<T>, const char*>, std::string, std::decay_t<T>>;
 template <typename... Args> struct al_list_elem { using type = void; };
 template <typename T, typename... Rest> struct al_list_elem<T, Rest...> { using type = std::conditional_t<(std::is_same_v<al_list_decay_t<T>, al_list_decay_t<Rest>> && ...), al_list_decay_t<T>, void>; };
@@ -242,8 +243,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -368,7 +368,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1766,19 +1771,22 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto st0 = al_at_c<3>(state);
       const auto isinf = al_at_c<6>(state);
       const auto ghit = xa_gtyp_raw_signature(hn, state);
+      const auto is_sp = xa_gtyp_std_poly_p(hn);
+      const auto ustd = [&]() -> AlVal {
+        if (al_truthy(is_sp)) {
+          return ((!al_is_null(al_at_c<13>(state))) &&
+            (!(al_is_null(xa_sb_get_val(al_cat(" ?user_std:", hn), st0)))));
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto is_ufn = al_if(al_truthy(is_sp), [&]() { return nullptr; }, [&]() { return al_or((!al_is_null(ghit)), [&]() -> AlVal { return xa_sb_has_p(hn, funs); }); });
       if (al_truthy(xa_gtrec_op_site_p(
         hn,
         argc,
         args_orig,
         arg_vals,
-        [&]() -> AlVal {
-          if (al_truthy(xa_gtyp_std_poly_p(hn))) {
-            return ((!al_is_null(al_at_c<13>(state))) &&
-              (!(al_is_null(xa_sb_get_val(al_cat(" ?user_std:", hn), st0)))));
-          } else {
-            return al_or(ghit, [&]() -> AlVal { return xa_sb_has_p(hn, funs); });
-          }
-        }(),
+        al_if(al_truthy(is_sp), [&]() { return ustd; }, [&]() { return is_ufn; }),
         al_head(dyn)
       ))) {
         [[maybe_unused]] const auto _sl = xa_gtyp_chk_strict_lam_args(args_orig, nullptr, state, dyn);
@@ -1788,13 +1796,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
           xa_gtrec_op(hn, args_orig, arg_vals, state, dyn),
           state
         );
-      } else if (al_truthy(xa_gtyp_std_poly_p(hn)) &&
-        (al_is_null(al_at_c<13>(state)) ||
-          al_is_null(xa_sb_get_val(al_cat(" ?user_std:", hn), st0))) &&
-        al_truthy(xa_gtyp_rawsig_untyped_p(ghit))) {
+      } else if (al_truthy(is_sp) && (!al_truthy(ustd)) && al_truthy(xa_gtyp_rawsig_untyped_p(ghit))) {
         [[maybe_unused]] const auto _sl = xa_gtyp_chk_strict_lam_args(args_orig, nullptr, state, dyn);
         return xa_gtyp_eval_std_poly(hn, argc, args_orig, arg_vals, state, dyn);
-      } else if (al_truthy(ghit) || al_truthy(xa_sb_has_p(hn, funs))) {
+      } else if (al_truthy(is_ufn) ||
+        (al_truthy(is_sp) && ((!al_is_null(ghit)) || al_truthy(xa_sb_has_p(hn, funs))))) {
         return xa_gtyp_apcv_user(
           hn,
           args_orig,
@@ -3165,7 +3171,13 @@ template <typename A = AlVal, typename B = AlVal>
   } else if (al_is_f64(e)) {
     return al_cons(al_sym("ok"), "f64");
   } else if (al_is_int(e)) {
-    return al_cons(al_sym("ok"), xa_gtyp_int_lit_type(e));
+    if (al_truthy(xa_fixnum_fits(e))) {
+      return al_cons(al_sym("ok"), "i64");
+    } else if ((e >= int64_t{-9223372036854775807LL-1}) && (e <= int64_t{9223372036854775807LL})) {
+      return sexp(al_sym("ok"));
+    } else {
+      return al_cons(al_sym("ok"), "int");
+    }
   } else if (al_is_str(e)) {
     return al_cons(al_sym("ok"), "str");
   } else if (al_is_sym(e)) {
@@ -3175,6 +3187,8 @@ template <typename A = AlVal, typename B = AlVal>
       const auto typ = al_tail(bh);
       if (al_is_pair(typ) && al_equal(al_head(typ), "poly")) {
         return nullptr;
+      } else if (al_is_null(typ)) {
+        return sexp(al_sym("ok"));
       } else {
         return al_cons(al_sym("ok"), typ);
       }

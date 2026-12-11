@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 243 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 248 fns, 0 structs | 16 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,7 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -42,8 +42,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1773,6 +1773,42 @@ def xa_par_pack_str_word(s, lo, hi, shift, acc):
     else:
         return xa_par_pack_str_word(s, al_wrap((lo + 1)), hi, al_wrap((shift + 8)), (acc | al_wrap((al_at(s, lo) << (shift & 63)))))
 
+# Count total packed `i64-vec` words in reversed code accumulator `cacc` with zero allocations.
+# local
+def xa_par_count_cacc(cacc, acc: int) -> int:
+    if (cacc is None):
+        return acc
+    else:
+        el = head(cacc)
+        return xa_par_count_cacc(tail(cacc), al_wrap((acc + (al_wrap((al_wrap((al_len(el) + 5)) // 6)) if stringp(el) else 1))))
+
+# Fill `!i64-vec` `out` in reverse from `dst` downward for string bytes `[0, pos)` of `s`, then resume `xa-par-fill-cacc`.
+# local
+# !unique: out: !i64-vec
+def xa_par_fill_str(s, pos: int, cacc, rev_idx: int, dst: int, out: list[int], rels_fwd):
+    if (pos <= 0):
+        return xa_par_fill_cacc(cacc, rev_idx, dst, out, rels_fwd)
+    else:
+        k = (6 if (pos >= 6) else pos)
+        lo = al_wrap((pos - k))
+        w = xa_par_pack_str_word(s, lo, pos, 0, al_wrap((k << 56)))
+        return xa_par_fill_str(s, lo, cacc, al_wrap((rev_idx + 1)), al_wrap((dst - 1)), i64_vec_set(out, dst, w), rels_fwd)
+
+# Fill `!i64-vec` `out` in place from `dst` downward while collecting indexed relocations in `rels-fwd`.
+# local
+# !unique: out: !i64-vec
+def xa_par_fill_cacc(cacc, rev_idx: int, dst: int, out: list[int], rels_fwd):
+    if (cacc is None):
+        return [rev_idx, out, rels_fwd]
+    else:
+        el = head(cacc)
+        if pairp(el):
+            return xa_par_fill_cacc(tail(cacc), al_wrap((rev_idx + 1)), al_wrap((dst - 1)), out, cons(cons(rev_idx, el), rels_fwd))
+        elif stringp(el):
+            return xa_par_fill_str(el, al_len(el), tail(cacc), rev_idx, dst, out, rels_fwd)
+        else:
+            return xa_par_fill_cacc(tail(cacc), al_wrap((rev_idx + 1)), al_wrap((dst - 1)), i64_vec_set(out, dst, el), rels_fwd)
+
 # Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 # local
 def xa_par_pack_str(s, pos, cacc, rev_idx, pk_fwd, rels_fwd):
@@ -1786,7 +1822,13 @@ def xa_par_pack_str(s, pos, cacc, rev_idx, pk_fwd, rels_fwd):
 
 # Pack a chunk's mixed byte-word/relocation accumulator into a compact `i64-vec` plus an indexed relocation list for fast worker transfer.
 def xa_par_pack_cacc(cacc, rev_idx, pk_fwd, rels_fwd):
-    if (cacc is None):
+    if (al_num_eq(rev_idx, 0) and (pk_fwd is None) and (rels_fwd is None)):
+        total = xa_par_count_cacc(cacc, 0)
+        if al_num_eq(total, 0):
+            return [0, ([0] * 0), None]
+        else:
+            return xa_par_fill_cacc(cacc, 0, al_wrap((total - 1)), ([0] * total), None)
+    elif (cacc is None):
         return [rev_idx, list(pk_fwd), rels_fwd]
     else:
         el = head(cacc)
@@ -1884,47 +1926,79 @@ def xa_par_preintern_case_cls(cls, mod, stk):
         else:
             return xa_par_preintern_case_cls(tail(cls), mod, stk)
 
-# Classify a pair head for pre-interning: 1 for `quote`, 2 for `case`, else 0 (symbols are interned lowercased,
-# so comparing the head symbol with `eq` matches the downcased-name test without building strings).
-def xa_par_preintern_head(hd):
-    if al_eq(hd, sym("quote")):
-        return 1
-    elif al_eq(hd, sym("case")):
-        return 2
-    else:
-        return 0
-
-# Pre-intern one node; descend into its left child without consing it onto the traversal stack.
+# Pre-intern one node directly along list spines, skipping symbol/fixnum heads with zero stack consing while
+# preserving exact left-to-right literal intern order.
 def xa_par_preintern_node(cur, rem, mod):
-    if stringp(cur):
-        return xa_par_preintern_loop(rem, tail(xa_cmod_intern_str(cur, mod)))
-    elif numberp(cur):
-        if al_truthy(xa_fixnum_fits(cur)):
-            return xa_par_preintern_loop(rem, mod)
-        else:
-            return xa_par_preintern_loop(rem, tail(xa_cmod_intern_big(str(cur), mod)))
-    elif pairp(cur):
+    if pairp(cur):
         hd = head(cur)
         tl = tail(cur)
-        name = xa_par_preintern_head(hd)
-        if al_num_eq(name, 1):
-            return xa_par_preintern_loop(rem, (
+        if al_eq(hd, sym("quote")):
+            m1 = (
                 (
                     lambda qv:
                         (tail(xa_cmod_intern_str(qv, mod)) if stringp(qv) else ((mod if al_truthy(xa_fixnum_fits(qv)) else tail(xa_cmod_intern_big(str(qv), mod))) if numberp(qv) else (tail(xa_cmod_intern_sym(str(qv), mod)) if (symbolp(qv) and (not (qv is None)) and (not al_eq(qv, True))) else mod)))
                 )(head(tl))
                 if pairp(tl)
                 else mod
-            ))
-        elif (al_num_eq(name, 2) and pairp(tl)):
+            )
+            if (rem is None):
+                return m1
+            else:
+                return xa_par_preintern_node(head(rem), tail(rem), m1)
+        elif (al_eq(hd, sym("case")) and pairp(tl)):
             pr = xa_par_preintern_case_cls(tail(tl), mod, cons(head(tl), rem))
             return xa_par_preintern_loop(tail(pr), head(pr))
+        elif pairp(hd):
+            return xa_par_preintern_node(hd, (rem if (tl is None) else cons(tl, rem)), mod)
+        elif (symbolp(hd) or (hd is None)):
+            if (not (tl is None)):
+                return xa_par_preintern_node(tl, rem, mod)
+            elif (rem is None):
+                return mod
+            else:
+                return xa_par_preintern_node(head(rem), tail(rem), mod)
+        elif stringp(hd):
+            m1 = tail(xa_cmod_intern_str(hd, mod))
+            if (not (tl is None)):
+                return xa_par_preintern_node(tl, rem, m1)
+            elif (rem is None):
+                return m1
+            else:
+                return xa_par_preintern_node(head(rem), tail(rem), m1)
+        elif numberp(hd):
+            m1 = (mod if al_truthy(xa_fixnum_fits(hd)) else tail(xa_cmod_intern_big(str(hd), mod)))
+            if (not (tl is None)):
+                return xa_par_preintern_node(tl, rem, m1)
+            elif (rem is None):
+                return m1
+            else:
+                return xa_par_preintern_node(head(rem), tail(rem), m1)
+        elif vecp(hd):
+            return xa_par_preintern_loop(xa_par_push_vec(hd, (al_len(hd) - 1), (rem if (tl is None) else cons(tl, rem))), mod)
+        elif (not (tl is None)):
+            return xa_par_preintern_node(tl, rem, mod)
+        elif (rem is None):
+            return mod
         else:
-            return xa_par_preintern_node(hd, cons(tl, rem), mod)
+            return xa_par_preintern_node(head(rem), tail(rem), mod)
+    elif stringp(cur):
+        m1 = tail(xa_cmod_intern_str(cur, mod))
+        if (rem is None):
+            return m1
+        else:
+            return xa_par_preintern_node(head(rem), tail(rem), m1)
+    elif numberp(cur):
+        m1 = (mod if al_truthy(xa_fixnum_fits(cur)) else tail(xa_cmod_intern_big(str(cur), mod)))
+        if (rem is None):
+            return m1
+        else:
+            return xa_par_preintern_node(head(rem), tail(rem), m1)
     elif vecp(cur):
         return xa_par_preintern_loop(xa_par_push_vec(cur, (al_len(cur) - 1), rem), mod)
+    elif (rem is None):
+        return mod
     else:
-        return xa_par_preintern_loop(rem, mod)
+        return xa_par_preintern_node(head(rem), tail(rem), mod)
 
 # Visit literals in source order so parallel workers share the same pre-assigned IDs.
 def xa_par_preintern_loop(stk, mod):
@@ -3911,4 +3985,105 @@ def xa_umac_fchk_out_l(stk, args, mid, am, hn, ctx, gm, bud):
             return xa_umac_fchk_out_l(rem, args, mid, am, hn, ctx, gm, b1)
         else:
             return None
+
+# Build symbol-keyed `!map` `csym` from candidate map key list `ks` (lowercase symbol -> lowercase name string).
+# !unique: acc: !map, -> !map
+def xa_umac_cmap_syms(ks, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (ks is None):
+        return acc
+    else:
+        return xa_umac_cmap_syms(tail(ks), map_put(acc, string_to_symbol(head(ks)), head(ks)))
+
+# Direct-spine candidate symbol collector caching lowercase non-candidate symbols as `0` in `!map` `csym`.
+# local
+# !unique: csym: !map
+def xa_umac_syms_in_walk(forms, cmap, dups, x, stk, csym: dict[Any, Any], out):
+    if pairp(x):
+        hd = head(x)
+        tl = tail(x)
+        if pairp(hd):
+            return xa_umac_syms_in_walk(forms, cmap, dups, hd, (stk if (tl is None) else cons(tl, stk)), csym, out)
+        elif (symbolp(hd) and (not (hd is None))):
+            r0 = csym.get(hd)
+            if al_eq(r0, 0):
+                if (not (tl is None)):
+                    return xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, csym, out)
+                elif pairp(stk):
+                    return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+                else:
+                    return xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+            elif (not (r0 is None)):
+                o1 = cons(r0, out)
+                if (not (tl is None)):
+                    return xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, csym, o1)
+                elif pairp(stk):
+                    return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, o1)
+                else:
+                    return xa_umac_syms_in_next(forms, cmap, dups, csym, o1)
+            else:
+                s = str(hd)
+                up = xa_str_has_upper_p(s, 0, al_len(s))
+                low = (string_downcase(s) if al_truthy(up) else s)
+                hit = (xa_sb_has_p(low, cmap) if al_truthy(up) else None)
+                o1 = (cons(low, out) if al_truthy(hit) else out)
+                c1: dict[Any, Any] = map_put(csym, hd, (low if al_truthy(hit) else 0))  # !unique
+                if (not (tl is None)):
+                    return xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, c1, o1)
+                elif pairp(stk):
+                    return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), c1, o1)
+                else:
+                    return xa_umac_syms_in_next(forms, cmap, dups, c1, o1)
+        elif vecp(hd):
+            return xa_umac_syms_in_walk(forms, cmap, dups, (None if (tl is None) else tl), xa_umac_push_vec(hd, 0, al_len(hd), stk), csym, out)
+        elif (not (tl is None)):
+            return xa_umac_syms_in_walk(forms, cmap, dups, tl, stk, csym, out)
+        elif pairp(stk):
+            return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+        else:
+            return xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+    elif (symbolp(x) and (not (x is None))):
+        r0 = csym.get(x)
+        if al_eq(r0, 0):
+            if pairp(stk):
+                return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+            else:
+                return xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+        elif (not (r0 is None)):
+            if pairp(stk):
+                return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, cons(r0, out))
+            else:
+                return xa_umac_syms_in_next(forms, cmap, dups, csym, cons(r0, out))
+        else:
+            s = str(x)
+            up = xa_str_has_upper_p(s, 0, al_len(s))
+            low = (string_downcase(s) if al_truthy(up) else s)
+            hit = (xa_sb_has_p(low, cmap) if al_truthy(up) else None)
+            o1 = (cons(low, out) if al_truthy(hit) else out)
+            c1: dict[Any, Any] = map_put(csym, x, (low if al_truthy(hit) else 0))  # !unique
+            if pairp(stk):
+                return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), c1, o1)
+            else:
+                return xa_umac_syms_in_next(forms, cmap, dups, c1, o1)
+    elif vecp(x):
+        s1 = xa_umac_push_vec(x, 0, al_len(x), stk)
+        if pairp(s1):
+            return xa_umac_syms_in_walk(forms, cmap, dups, head(s1), tail(s1), csym, out)
+        else:
+            return xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+    elif pairp(stk):
+        return xa_umac_syms_in_walk(forms, cmap, dups, head(stk), tail(stk), csym, out)
+    else:
+        return xa_umac_syms_in_next(forms, cmap, dups, csym, out)
+
+# Advance fused non-candidate symbol scan to the next non-prunable top-level form.
+# !unique: csym: !map
+def xa_umac_syms_in_next(forms, cmap, dups, csym: dict[Any, Any], out):
+    if (forms is None):
+        return out
+    else:
+        f = head(forms)
+        if al_truthy(xa_umac_is_prunable_cand_p(f, cmap, dups)):
+            return xa_umac_syms_in_next(tail(forms), cmap, dups, csym, out)
+        else:
+            return xa_umac_syms_in_walk(tail(forms), cmap, dups, f, None, csym, out)
 

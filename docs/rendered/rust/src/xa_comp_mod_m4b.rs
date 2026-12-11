@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 218 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -125,69 +125,46 @@ pub fn xa_qs_rewrite_ir(ir: Val, lbls: Val, acc: Val) -> Val {
     }
 }
 
-/// Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
-/// `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
-pub fn xa_qs_src_word(lbl: Val, tag: Val, st: Val) -> Val {
-    let hit = xa_sb_get_val(lbl, al_at(st, 1));
-    if hit.is_none() {
-        let idx = al_at(st, 3);
-        let _chk = if (idx >= 536870912) {
-            panic!("{}", "xa-qs-src-word: source table index overflow")
-        } else {
-            None
-        };
-        let st1 = map_put(map_put(map_put(st, 1, xa_sb_put(lbl, idx, al_at(st, 1))), 2, cons(lbl, al_at(st, 2))), 3, al_wrap((idx + 1)));
-        cons((al_wrap((idx << 3)) | tag), st1)
-    } else {
-        cons((al_wrap((hit << 3)) | tag), st)
-    }
-}
-
-/// Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`.
+/// Resolve non-pair, non-nil, non-small-fixnum atom `x` to `(list lbl tag qmod1 wide-m1 wide-rev1 nwide1)` for `xa-qs-hc-u`.
 // local
-fn xa_qs_wide_word(x: Val, st: Val) -> Val {
-    let hit = (al_at(st, 4)).get(x);
-    if (!hit.is_none()) {
-        xa_qs_src_word(hit, 2, st)
-    } else {
-        let wi = al_at(st, 6);
-        let lbl = xa_obj_sym("xqw_", wi, al_at(st, 0));
-        let st1 = map_put(map_put(map_put(st, 4, map_put(al_at(st, 4), x, lbl)), 5, cons(cons(lbl, (x * 8)), al_at(st, 5))), 6, al_wrap((wi + 1)));
-        xa_qs_src_word(lbl, 2, st1)
-    }
-}
-
-/// Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s.
-pub fn xa_qs_enc_atom(x: Val, st: Val) -> Val {
-    if x.is_none() {
-        cons(7, st)
-    } else if f64p(x) {
-        let pr = xa_cmod_add_quote(x, al_at(st, 0));
-        xa_qs_src_word(xa_obj_sym("xq_", head(pr), tail(pr)), 2, map_put(st, 0, tail(pr)))
+fn xa_qs_atom_info(x: Val, qmod: Val, wide_m: Val, wide_rev: Val, nwide: Val) -> Val {
+    if f64p(x) {
+        let pr = xa_cmod_add_quote(x, qmod);
+        vec![xa_obj_sym("xq_", head(pr), tail(pr)), 2, tail(pr), wide_m, wide_rev, nwide]
     } else if numberp(x) {
-        if ((x >= -268435456) && (x <= 268435455)) {
-            let w0 = al_wrap((x * 8));
-            cons((if (w0 < 0) { (w0 + 4294967296) } else { w0 }), st)
-        } else if al_truthy(&(xa_fixnum_fits(x))) {
-            xa_qs_wide_word(x, st)
+        if al_truthy(&(xa_fixnum_fits(x))) {
+            let hit = wide_m.get(x);
+            if (!hit.is_none()) {
+                vec![hit, 2, qmod, wide_m, wide_rev, nwide]
+            } else {
+                let lbl = xa_obj_sym("xqw_", nwide, qmod);
+                vec![
+                    lbl,
+                    2,
+                    qmod,
+                    map_put(wide_m, x, lbl),
+                    cons(cons(lbl, (x * 8)), wide_rev),
+                    al_wrap((nwide + 1))
+                ]
+            }
         } else {
-            let pr = xa_cmod_intern_big(x.to_string(), al_at(st, 0));
-            xa_qs_src_word(xa_obj_sym("xbig_", head(pr), tail(pr)), 2, map_put(st, 0, tail(pr)))
+            let pr = xa_cmod_intern_big(x.to_string(), qmod);
+            vec![xa_obj_sym("xbig_", head(pr), tail(pr)), 2, tail(pr), wide_m, wide_rev, nwide]
         }
     } else if stringp(x) {
         if (x.len() == 0) {
-            xa_qs_src_word("rt_val_empty_str", 2, st)
+            vec!["rt_val_empty_str", 2, qmod, wide_m, wide_rev, nwide]
         } else {
-            let pr = xa_cmod_intern_str(x, al_at(st, 0));
-            xa_qs_src_word(xa_obj_sym("xstr_", head(pr), tail(pr)), 4, map_put(st, 0, tail(pr)))
+            let pr = xa_cmod_intern_str(x, qmod);
+            vec![xa_obj_sym("xstr_", head(pr), tail(pr)), 4, tail(pr), wide_m, wide_rev, nwide]
         }
     } else {
         let low = string_downcase(x.to_string());
         if (low == "t") {
-            xa_qs_src_word("rt_val_t", 2, st)
+            vec!["rt_val_t", 2, qmod, wide_m, wide_rev, nwide]
         } else {
-            let pr = xa_cmod_intern_sym(low, al_at(st, 0));
-            xa_qs_src_word(xa_obj_sym("xsym_", head(pr), tail(pr)), 2, map_put(st, 0, tail(pr)))
+            let pr = xa_cmod_intern_sym(low, qmod);
+            vec![xa_obj_sym("xsym_", head(pr), tail(pr)), 2, tail(pr), wide_m, wide_rev, nwide]
         }
     }
 }
@@ -213,54 +190,88 @@ fn xa_qs_push_cell(car_w: Val, cdr_w: Val, acc: Val) -> Val {
     }
 }
 
-/// Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`.
+/// Fused in-place `!map`/`!vec` bottom-up DAG hash-conser for static quotes using unique `(vec)` sentinel `mark`
+/// (collision-free since `xa-qs-static-p` rejects vectors), eliminating per-pair vector/HAMT copies and tag conses.
 // local
-fn xa_qs_intern_pair(car_w: Val, cdr_w: Val, st: Val) -> Val {
-    let fast_p = ((car_w < 1073741824) && (cdr_w < 1073741824));
-    let k = if al_truthy(&(fast_p)) {
-        (al_wrap((car_w << 30)) | cdr_w)
-    } else {
-        ((car_w * 4294967296) + cdr_w)
-    };
-    let slot = (if al_truthy(&(fast_p)) { 7 } else { 8 });
-    let tbl = al_at(st, slot);
-    let hit = tbl.get(k);
-    if (!hit.is_none()) {
-        cons((al_wrap((hit << 3)) | 1), st)
-    } else {
-        let idx = al_at(st, 10);
-        let _chk = if (idx >= 536870912) {
-            panic!("{}", "xa-qs-intern-pair: DAG cell index overflow")
-        } else {
-            None
-        };
-        let b1 = xa_qs_push_cell(car_w, cdr_w, al_at(st, 9));
-        let st1 = map_put(map_put(map_put(st, slot, map_put(tbl, k, idx)), 9, b1), 10, al_wrap((idx + 1)));
-        cons((al_wrap((idx << 3)) | 1), st1)
-    }
-}
-
-/// Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`.
-// local
-fn xa_qs_hc_loop(stk: Val, w_stk: Val, st: Val) -> Val {
+// !unique: src_m: !map, hc_f: !map, hc_s: !map, misc: !vec
+fn xa_qs_hc_u(sq: Val, roots_rev: Val, qid: Val, stk: Val, w_stk: Val, mark: Val, src_m: HashMap<Val, Val>, hc_f: HashMap<Val, Val>, hc_s: HashMap<Val, Val>, misc: Vec<Val>, bytes_rev: Val, ncells: i64) -> Val {
     if stk.is_none() {
-        cons((head(w_stk) >> 3), st)
+        let roots1 = cons(cons(qid, (head(w_stk) >> 3)), roots_rev);
+        if sq.is_none() {
+            vec![
+                reverse(roots1),
+                vec![
+                    al_at(misc, 0),
+                    src_m,
+                    al_at(misc, 1),
+                    al_at(misc, 2),
+                    al_at(misc, 3),
+                    al_at(misc, 4),
+                    al_at(misc, 5),
+                    hc_f,
+                    hc_s,
+                    bytes_rev,
+                    ncells
+                ]
+            ]
+        } else {
+            let ent = head(sq);
+            xa_qs_hc_u(tail(sq), roots1, head(ent), vec![tail(ent)], None, mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        }
     } else {
         let top = head(stk);
         let rem = tail(stk);
-        if (head(top) == 0) {
-            let x = tail(top);
-            if pairp(x) {
-                xa_qs_hc_loop(cons(cons(0, head(x)), cons(cons(0, tail(x)), cons(cons(1, None), rem))), w_stk, st)
-            } else {
-                let r = xa_qs_enc_atom(x, st);
-                xa_qs_hc_loop(rem, cons(head(r), w_stk), tail(r))
-            }
-        } else {
+        if al_eq(top, mark) {
             let cdr_w = head(w_stk);
-            let car_w = head(tail(w_stk));
-            let r = xa_qs_intern_pair(car_w, cdr_w, st);
-            xa_qs_hc_loop(rem, cons(head(r), tail(tail(w_stk))), tail(r))
+            let w1 = tail(w_stk);
+            let car_w = head(w1);
+            let w2 = tail(w1);
+            let fast_p = ((car_w < 1073741824) && (cdr_w < 1073741824));
+            let k = if al_truthy(&(fast_p)) {
+                (al_wrap((car_w << 30)) | cdr_w)
+            } else {
+                ((car_w * 4294967296) + cdr_w)
+            };
+            let hit = (if al_truthy(&(fast_p)) { hc_f.get(k) } else { hc_s.get(k) });
+            if (!hit.is_none()) {
+                xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((hit << 3)) | 1), w2), mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+            } else {
+                let _chk = if (ncells >= 536870912) {
+                    panic!("{}", "xa-qs-intern-pair: DAG cell index overflow")
+                } else {
+                    None
+                };
+                xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((ncells << 3)) | 1), w2), mark, src_m, (if al_truthy(&(fast_p)) { map_put(hc_f, k, ncells) } else { hc_f }), (if al_truthy(&(fast_p)) { hc_s } else { map_put(hc_s, k, ncells) }), misc, xa_qs_push_cell(car_w, cdr_w, bytes_rev), al_wrap((ncells + 1)))
+            }
+        } else if pairp(top) {
+            xa_qs_hc_u(sq, roots_rev, qid, cons(head(top), cons(tail(top), cons(mark, rem))), w_stk, mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        } else if top.is_none() {
+            xa_qs_hc_u(sq, roots_rev, qid, rem, cons(7, w_stk), mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        } else if (numberp(top) && (!f64p(top)) && (top >= -268435456) && (top <= 268435455)) {
+            let w0 = al_wrap((top * 8));
+            xa_qs_hc_u(sq, roots_rev, qid, rem, cons((if (w0 < 0) { (w0 + 4294967296) } else { w0 }), w_stk), mark, src_m, hc_f, hc_s, misc, bytes_rev, ncells)
+        } else {
+            let info = xa_qs_atom_info(top, al_at(misc, 0), al_at(misc, 3), al_at(misc, 4), al_at(misc, 5));
+            let lbl = nth(0, info);
+            let tag = nth(1, info);
+            let m1: Vec<Val> = vec_set(
+                vec_set(vec_set(vec_set(misc, 0, nth(2, info)), 3, nth(3, info)), 4, nth(4, info)),
+                5,
+                nth(5, info)
+            ); // !unique
+            let hit = src_m.get(lbl);
+            if (!hit.is_none()) {
+                xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((hit << 3)) | tag), w_stk), mark, src_m, hc_f, hc_s, m1, bytes_rev, ncells)
+            } else {
+                let idx = al_at(m1, 2);
+                let _chk = if (idx >= 536870912) {
+                    panic!("{}", "xa-qs-src-word: source table index overflow")
+                } else {
+                    None
+                };
+                let m2: Vec<Val> = vec_set(vec_set(m1, 1, cons(lbl, al_at(m1, 1))), 2, al_wrap((idx + 1))); // !unique
+                xa_qs_hc_u(sq, roots_rev, qid, rem, cons((al_wrap((idx << 3)) | tag), w_stk), mark, map_put(src_m, lbl, idx), hc_f, hc_s, m2, bytes_rev, ncells)
+            }
         }
     }
 }
@@ -271,8 +282,26 @@ pub fn xa_qs_images_loop(sq: Val, roots_rev: Val, st: Val) -> Val {
         vec![reverse(roots_rev), st]
     } else {
         let ent = head(sq);
-        let r = xa_qs_hc_loop(vec![cons(0, tail(ent))], None, st);
-        xa_qs_images_loop(tail(sq), cons(cons(head(ent), head(r)), roots_rev), tail(r))
+        let s1 = al_at(st, 1);
+        let s7 = al_at(st, 7);
+        let s8 = al_at(st, 8);
+        let src_m: HashMap<Val, Val> = if (s1.len() == 0) {
+            HashMap::new()
+        } else {
+            xa_air_copy_to_umap(map_keys(s1), s1, HashMap::new())
+        }; // !unique
+        let hc_f: HashMap<Val, Val> = if (s7.len() == 0) {
+            HashMap::new()
+        } else {
+            xa_air_copy_to_umap(map_keys(s7), s7, HashMap::new())
+        }; // !unique
+        let hc_s: HashMap<Val, Val> = if (s8.len() == 0) {
+            HashMap::new()
+        } else {
+            xa_air_copy_to_umap(map_keys(s8), s8, HashMap::new())
+        }; // !unique
+        let misc: Vec<Val> = vec![al_at(st, 0), al_at(st, 2), al_at(st, 3), al_at(st, 4), al_at(st, 5), al_at(st, 6)]; // !unique
+        xa_qs_hc_u(tail(sq), roots_rev, head(ent), vec![tail(ent)], None, vec![], src_m, hc_f, hc_s, misc, al_at(st, 9), al_at(st, 10))
     }
 }
 
@@ -2124,23 +2153,43 @@ fn xa_air_m4b_merge_jumps(fn_: Val) -> Val {
     }
 }
 
+/// Direct-spine AST node weight walker skipping atoms and single-tail pushes, capping at `lim`.
+// local
+fn xa_air_expr_weight_walk(x: Val, stk: Val, w: i64, lim: i64) -> i64 {
+    if (w >= lim) {
+        w
+    } else if pairp(x) {
+        let hd = head(x);
+        let tl = tail(x);
+        if al_eq(hd, sym("quote")) {
+            let w2 = al_wrap((w + 2));
+            if ((w2 >= lim) || stk.is_none()) {
+                w2
+            } else {
+                xa_air_expr_weight_walk(head(stk), tail(stk), w2, lim)
+            }
+        } else if pairp(hd) {
+            xa_air_expr_weight_walk(hd, (if pairp(tl) { cons(tl, stk) } else { stk }), al_wrap((w + 1)), lim)
+        } else if pairp(tl) {
+            xa_air_expr_weight_walk(tl, stk, al_wrap((w + 1)), lim)
+        } else if stk.is_none() {
+            al_wrap((w + 1))
+        } else {
+            xa_air_expr_weight_walk(head(stk), tail(stk), al_wrap((w + 1)), lim)
+        }
+    } else if stk.is_none() {
+        w
+    } else {
+        xa_air_expr_weight_walk(head(stk), tail(stk), w, lim)
+    }
+}
+
 /// Estimate unquoted AST node weight of an expression, skipping inside `(quote ...)` and capping at `lim`.
 pub fn xa_air_expr_weight_loop(stk: Val, w: Val, lim: Val) -> Val {
     if (stk.is_none() || (w >= lim)) {
         w
     } else {
-        let x = head(stk);
-        let rem = tail(stk);
-        if pairp(x) {
-            let hd = head(x);
-            if al_eq(hd, sym("quote")) {
-                xa_air_expr_weight_loop(rem, al_wrap((w + 2)), lim)
-            } else {
-                xa_air_expr_weight_loop(cons(hd, cons(tail(x), rem)), al_wrap((w + 1)), lim)
-            }
-        } else {
-            xa_air_expr_weight_loop(rem, w, lim)
-        }
+        xa_air_expr_weight_walk(head(stk), tail(stk), w, lim)
     }
 }
 

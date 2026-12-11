@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 274 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 283 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -32,7 +30,15 @@ function al_idx(i) { // integer index (BigInt) -> JS Number for array/string acc
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -247,9 +253,14 @@ function xaAirH2lTvecLoadRaw(ek, xOp, uiOp, constK, st) {
  * overflow branch.
  */
 function xaAirH2lEmitTvecRef(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
-  if ((al_truthy(inb) && al_truthy(known) && (!(constK === null)) && (!(al_eq(ek, sym("i64")))))) {
+  if ((al_truthy(inb) &&
+    al_truthy(known) &&
+    (!(constK === null)) &&
+    ((!(al_eq(ek, sym("i64")))) || al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st)))))) {
     const er = xaAirH2lTvecLoadRaw(ek, xOp, null, constK, st);
-    if (al_eq(ek, sym("f64"))) {
+    if (al_eq(ek, sym("i64"))) {
+      return xaWordU64PutMap(dst, head(er), true, tail(er));
+    } else if (al_eq(ek, sym("f64"))) {
       return tail(xaAirH2lBoxF64To(head(er), dst, facts, attrs, tail(er)));
     } else if (al_eq(ek, sym("f32"))) {
       const wr = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], tail(er));
@@ -327,7 +338,7 @@ function xaAirH2lTvecRefFinish(ek, rtn, xOp, iOp, er, sblk, jblk, src, dst, fact
  * `inb` proves the constant index in range; a read whose every failing check raises takes the call-free trap form.
  */
 function xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st) {
-  if (al_truthy(xaAirH2lTvecTrapP(ek, rtn, known, attrs))) {
+  if (al_truthy(xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st))) {
     return xaAirH2lEmitTvecRefTrap(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
   } else {
     return xaAirH2lEmitTvecRefJoin(ek, rtn, xOp, iOp, known, constK, knownFix, inb, dst, facts, attrs, st);
@@ -337,12 +348,16 @@ function xaAirH2lEmitTvecRefChk(ek, rtn, xOp, iOp, known, constK, knownFix, inb,
 /**
  * True when every failing check of a typed element read raises (an explicit `rt_b_*_vec_ref`, or `at` on a proven
  * receiver) and no lane needs a returning call: an i64 lane outside the fixnum range boxes through `rtn` unless
- * `fxuse` proves the immediately following instruction is an `h.fx.*` op that traps `int` on any non-fixnum.
+ * `fxuse` proves an `h.fx.*` consumer or `elide-u64` elides the box for a `u64` consumer.
  */
 // local
-function xaAirH2lTvecTrapP(ek, rtn, known, attrs) {
+function xaAirH2lTvecTrapP(ek, rtn, known, attrs, dst, st) {
   return (
-    ((!(al_eq(ek, sym("i64")))) || (!(xaAirVGetAttr(attrs, "fxuse") === null)))
+    al_truthy((
+      (!(al_eq(ek, sym("i64"))))
+        ? true
+        : ((!(xaAirVGetAttr(attrs, "fxuse") === null)) ? true : xaSbHasP(dst, xaAirH2lStElideu64(st)))
+    ))
       ? (al_truthy(known) ? known : al_bool((!(al_equal(rtn, "rt_b_at")))))
       : null
   );
@@ -501,6 +516,8 @@ function xaAirH2lTvecRefFinishTr(ek, er, dst, facts, attrs, st) {
   } else if (al_eq(ek, sym("f32"))) {
     const wr = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(er)]], st);
     return tail(xaAirH2lBoxF64To(head(wr), dst, facts, attrs, tail(wr)));
+  } else if ((al_eq(ek, sym("i64")) && al_truthy(xaSbHasP(dst, xaAirH2lStElideu64(st))))) {
+    return xaWordU64PutMap(dst, head(er), true, st);
   } else if (al_eq(ek, sym("i64"))) {
     const src = xaAirH2lStSrc(st);
     const brt = xaAirH2lEnsureTypeTrapBlk("int", src, st);
@@ -620,6 +637,25 @@ function xaAirH2lEmitPackedSetStore(ek, v, iVar, x, knownX, fail, src, st) {
       null,
       tail(lane)
     );
+  } else if ((al_eq(ek, sym("i64")) &&
+    al_eq(xaAirVOpTag(x), sym("var")) &&
+    al_truthy(xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st))) &&
+    (!(xaWordU64LookupSigned(x, st) === null)))) {
+    return xaAirH2lEmitFacts(
+      null,
+      "l.storex",
+      [
+        [sym("imm-type"), ty],
+        v,
+        [sym("var"), iVar],
+        [sym("imm-i"), sc],
+        [sym("imm-i"), 11n],
+        [sym("var"), xaWordU64LookupSigned(x, st)]
+      ],
+      null,
+      null,
+      st
+    );
   } else {
     const s6 = (al_truthy(knownX) ? st : xaAirH2lEmitFixGuard(x, fail, src, st));
     const xw = xaAirH2lEmitFresh("i64", "l.val.bits", [x], s6);
@@ -665,6 +701,13 @@ function xaAirH2lEmitPackedSet(ek, args, knownV, knownI, knownX, dst, st) {
   const idx = nth(2n, args);
   const x = nth(3n, args);
   const uvX = (al_truthy(xaAirH2lTvecFloatP(ek)) ? xaAirH2lLookupUnboxedF64(x, st) : null);
+  const u64X = (
+    (al_eq(ek, sym("i64")) &&
+      al_eq(xaAirVOpTag(x), sym("var")) &&
+      al_truthy(xaSbHasP(xaAirVOpArg1(x), xaAirH2lStElideu64(st))))
+      ? xaWordU64LookupSigned(x, st)
+      : null
+  );
   const bitsP = xaAirH2lTvecBitsIdxP(ek);
   const src = xaAirH2lStSrc(st);
   const slow = xaAirH2lFreshBlk(st);
@@ -704,14 +747,13 @@ function xaAirH2lEmitPackedSet(ek, args, knownV, knownI, knownX, dst, st) {
   const s7 = xaAirH2lEmitPackedSetStore(ek, v, head(i), x, (al_truthy(knownX) ? knownX : al_bool((!(uvX === null)))), fail, src, s5);
   const s8 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [xaAirVOpArg1(v)], src), s7);
   const s9 = xaAirH2lOpenBlk(fail, null, ["cold"], s8);
-  const ret = (
-    (!(uvX === null))
-      ? (() => {
-        const bx = xaAirH2lBoxF64To(uvX, null, null, null, s9);
-        return xaAirH2lEmitFresh("val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], tail(bx));
-      })()
-      : xaAirH2lEmitFresh("val", "call.rt", args, s9)
-  );
+  const ret = ((!(uvX === null)) ? (() => {
+    const bx = xaAirH2lBoxF64To(uvX, null, null, null, s9);
+    return xaAirH2lEmitFresh("val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], tail(bx));
+  })() : ((!(u64X === null)) ? (() => {
+    const bx = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), "rt_w1d_i64_to_val"], [sym("var"), u64X]], s9);
+    return xaAirH2lEmitFresh("val", "call.rt", [nth(0n, args), v, idx, [sym("var"), head(bx)]], tail(bx));
+  })() : xaAirH2lEmitFresh("val", "call.rt", args, s9)));
   const s10 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
   return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s10);
 }
@@ -1091,30 +1133,11 @@ function xaAirWproofScanBlks(blocks, b, nb, valtbl, subst, lenof) {
 }
 
 /**
- * Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
- * substitution, length map, and dense successor vector are computed once before any relation or path query.
+ * Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs dag-rnv)` of an AIR-H function; the
+ * substitution, length map, dense successor vector, and DAG rank vector are computed once before any query.
  */
 function xaAirWproofHInfo(fn) {
-  const blocks = xaAirFnBlocks(fn);
-  const nb = al_len(blocks);
-  const valtbl = xaAirFnValtbl(fn);
-  const subst = xaAirWproofSubstOf(fn);
-  const lenof = xaAirWproofScanLenofBlks(blocks, 0n, nb, valtbl, subst, new Map());
-  const cr = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn));
-  const preds = nth(0n, cr);
-  return [
-    fn,
-    blocks,
-    valtbl,
-    subst,
-    lenof,
-    preds,
-    nth(1n, cr),
-    nth(2n, cr),
-    -1n,
-    new Map(),
-    xaAirWproofSuccsV(preds, 0n, nb, xaAirMkVecFill(nb, null))
-  ];
+  return xaAirWproofHInfoOpts(fn, true, true);
 }
 
 /** Exact Pillar C normal form of AIR-H operand `op` in the function of analysis record `fi`, or nil. */
@@ -1499,34 +1522,125 @@ function xaAirWproofBlkSites(blocks, b, nb, names, acc) {
   }
 }
 
+/** Scan `insts[i..n)` collecting module call sites and witness-source bitmask (1: `h.num.eq`, 2: len ctor, 4: callee in `nm`). */
+// local
+/** @param {bigint} i @param {bigint} n @param {bigint} b @param {bigint} fl */
+function xaAirWproofInstSitesFl(insts, i, n, b, names, nm, acc, fl) {
+  if ((i >= n)) {
+    return cons(acc, fl);
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    const args = xaAirInstArgs(ins);
+    const cn = ((al_equal(op, "call") || al_equal(op, "call.u")) ? xaAirVCalleeName(args) : null);
+    const hit = (
+      stringp(cn)
+        ? (al_truthy(xaSbHasP(cn, names)) ? al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) : null)
+        : null
+    );
+    const f1 = (al_equal(op, "h.num.eq") ? (fl | 1n) : ((al_equal(op, "h.vec.new") ||
+      (al_equal(op, "call.rt") &&
+        pairp(args) &&
+        al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
+        al_truthy(xaAirWproofMakeRtP(al_str(xaAirVOpArg1(head(args))))))) ? (fl | 2n) : fl));
+    const f2 = ((al_truthy(hit) && ((f1 & 4n) === 0n) && (!((nm.get(cn) ?? null) === null))) ? (f1 | 4n) : f1);
+    return xaAirWproofInstSitesFl(insts, al_wrap((i + 1n)), n, b, names, nm, (al_truthy(hit) ? cons([b, i, cn, tail(args)], acc) : acc), f2);
+  }
+}
+
+/** Scan blocks `b..nb-1` collecting `(sites . flags)` in one pass for `xa-air-wproof-fn-sites`. */
+// local
+/** @param {bigint} b @param {bigint} nb @param {bigint} fl */
+function xaAirWproofBlkSitesFl(blocks, b, nb, names, nm, acc, fl) {
+  if ((b >= nb)) {
+    return cons(reverse(acc), fl);
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const r = xaAirWproofInstSitesFl(insts, 0n, al_len(insts), b, names, nm, acc, fl);
+    const a1 = head(r);
+    const f1 = tail(r);
+    const term = xaAirBlkTerm(blk);
+    const top = (
+      (term === null)
+        ? ""
+        : (() => {
+          const o = xaAirTermOp(term);
+          if (stringp(o)) {
+            return o;
+          } else {
+            return al_str(o);
+          }
+        })()
+    );
+    const targs = ((term === null) ? null : xaAirTermArgs(term));
+    const cn = ((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")) ? xaAirVCalleeName(targs) : null);
+    const hit = (
+      stringp(cn)
+        ? (al_truthy(xaSbHasP(cn, names)) ? al_eq(xaAirVOpTag(head(targs)), sym("imm-sym")) : null)
+        : null
+    );
+    const f2 = ((al_truthy(hit) && ((f1 & 4n) === 0n) && (!((nm.get(cn) ?? null) === null))) ? (f1 | 4n) : f1);
+    return xaAirWproofBlkSitesFl(blocks, al_wrap((b + 1n)), nb, names, nm, (al_truthy(hit) ? cons([b, -1n, cn, tail(targs)], a1) : a1), f2);
+  }
+}
+
+/** Attach nil facts to every site in `ss` when the caller has neither W1/W2 length sources nor any shape-needing callee. */
+// local
+function xaAirWproofNilSites(ss, acc) {
+  if ((ss === null)) {
+    return reverse(acc);
+  } else {
+    const s = head(ss);
+    return xaAirWproofNilSites(tail(ss), cons([al_vec_ref(s, 0n), al_vec_ref(s, 1n), al_vec_ref(s, 2n), al_vec_ref(s, 3n), null], acc));
+  }
+}
+
 /**
  * Sites of one function with their W1/W2 facts: `(vec b i callee args facts)`; `nm` maps a callee to the `shape`
  * facts its struct guards need (xa-air-wproof-shape-needs).
  */
 function xaAirWproofFnSites(fn, names, nm) {
   const blocks = xaAirFnBlocks(fn);
-  const ss = xaAirWproofBlkSites(blocks, 0n, al_len(blocks), names, null);
+  const sr = xaAirWproofBlkSitesFl(blocks, 0n, al_len(blocks), names, nm, null, 0n);
+  const ss = head(sr);
+  const fl = tail(sr);
   if ((ss === null)) {
     return null;
+  } else if ((fl === 0n)) {
+    return xaAirWproofNilSites(ss, null);
   } else {
-    const fi = xaAirWproofHInfo(fn);
-    const ins = xaAirWproofRelsWalk(fi, al_vec_ref(fi, 6n), null, new Map());
-    return xaAirWproofSitesFacts(fi, ss, ins, nm, null);
+    const hasEq = al_bool((!((fl & 1n) === 0n)));
+    const hasLen = al_bool((!((fl & 3n) === 0n)));
+    const hasSh = al_bool((!((fl & 4n) === 0n)));
+    const fi = xaAirWproofHInfoOpts(fn, hasEq, hasSh);
+    const ins = (al_truthy(hasEq) ? xaAirWproofRelsWalk(fi, al_vec_ref(fi, 6n), null, new Map()) : new Map());
+    return xaAirWproofSitesFactsFl(fi, ss, ins, nm, hasLen, null);
   }
 }
 
 /**
- * Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
- * declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
+ * Attach the W1/W2 facts of each site of `ss`, skipping length solving when `has-len` is nil and skipping `shape-raw`
+ * when the callee declares no struct shape needs in `nm`.
  */
-function xaAirWproofSitesFacts(fi, ss, ins, nm, acc) {
+// local
+function xaAirWproofSitesFactsFl(fi, ss, ins, nm, hasLen, acc) {
   if ((ss === null)) {
     return reverse(acc);
   } else {
     const s = head(ss);
     const cneeds = (nm.get(al_vec_ref(s, 2n)) ?? null);
-    const fs = xaAirWproofSiteFactsOpt(fi, al_vec_ref(s, 0n), al_vec_ref(s, 1n), al_vec_ref(s, 3n), ins, null, true);
-    return xaAirWproofSitesFacts(fi, tail(ss), ins, nm, cons(
+    const fs = (al_truthy(hasLen) ? xaAirWproofSiteFactsOpt(fi, al_vec_ref(s, 0n), al_vec_ref(s, 1n), al_vec_ref(s, 3n), ins, null, al_bool((!(cneeds === null)))) : ((cneeds === null) ? null : xaAirWproofShapeRaw(
+      fi,
+      xaAirWproofArgRoots(al_vec_ref(s, 3n), al_vec_ref(fi, 3n), null),
+      null,
+      al_vec_ref(s, 0n),
+      al_vec_ref(s, 1n),
+      0n,
+      null
+    )));
+    return xaAirWproofSitesFactsFl(fi, tail(ss), ins, nm, hasLen, cons(
       [
         al_vec_ref(s, 0n),
         al_vec_ref(s, 1n),
@@ -1537,6 +1651,14 @@ function xaAirWproofSitesFacts(fi, ss, ins, nm, acc) {
       acc
     ));
   }
+}
+
+/**
+ * Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+ * declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
+ */
+function xaAirWproofSitesFacts(fi, ss, ins, nm, acc) {
+  return xaAirWproofSitesFactsFl(fi, ss, ins, nm, true, acc);
 }
 
 /**
@@ -1874,6 +1996,30 @@ function xaAirWproofSiteKey(b, i) {
   return (al_str(b) + (":" + al_str(i)));
 }
 
+/** True when `fs` already holds at least one raw `("shape" "*" ...)` site atom set. */
+// local
+function xaAirWproofHasRawShapeP(fs) {
+  if ((fs === null)) {
+    return null;
+  } else if ((al_truthy(xaAirWproofShapeP(tail(head(fs)))) && al_equal(nth(1n, tail(head(fs))), "*"))) {
+    return true;
+  } else {
+    return xaAirWproofHasRawShapeP(tail(fs));
+  }
+}
+
+/** True when any site in `ss` calls a callee present in twin map `tw`. */
+// local
+function xaAirWproofSitesHitTwP(ss, tw) {
+  if ((ss === null)) {
+    return null;
+  } else if (tw.has(al_vec_ref(head(ss), 2n))) {
+    return true;
+  } else {
+    return xaAirWproofSitesHitTwP(tail(ss), tw);
+  }
+}
+
 /**
  * Retargeted sites of one body: map `"b:i"` -> `(twin wits)` for each site of `ss` whose callee has a twin
  * (`tw`: callee -> entry facts) and whose witnessed facts (W1/W2, plus the W3 facts of a twin body with entry facts
@@ -1881,26 +2027,51 @@ function xaAirWproofSiteKey(b, i) {
  * twin, a `shape` entry fact by containment of its atoms.
  */
 function xaAirWproofRetarget(ss, tw, gefs, cps, subst, fi, acc) {
+  return xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, null, acc);
+}
+
+/** `xa-air-wproof-retarget` with lazy `shape-raw` fallback via `fn` if a W3 twin carries a shape fact for a non-`nm` callee. */
+// local
+function xaAirWproofRetargetFnOpt(ss, tw, gefs, cps, subst, fi, fn, acc) {
   if ((ss === null)) {
     return acc;
   } else {
     const s = head(ss);
     const efs = (tw.get(al_vec_ref(s, 2n)) ?? null);
-    const roots = ((efs === null) ? null : xaAirWproofArgRoots(al_vec_ref(s, 3n), subst, null));
-    const w3 = (
-      ((efs === null) ||
-        (gefs === null) ||
-        (!(al_truthy(xaAirWproofKfP(fi, new Map(), 0n, -1n, al_vec_ref(s, 0n), al_vec_ref(s, 1n))))))
-        ? null
-        : xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0n, new Map()), null)
-    );
-    const have0 = xaAirWproofFactsUnion(al_vec_ref(s, 4n), w3);
-    const have = xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, null));
-    return xaAirWproofRetarget(tail(ss), tw, gefs, cps, subst, fi, (
-      (pairp(efs) && al_truthy(xaAirWproofFactsSubP(efs, have)))
-        ? mapPut(acc, xaAirWproofSiteKey(al_vec_ref(s, 0n), al_vec_ref(s, 1n)), [xaAirWproofTwinName(al_vec_ref(s, 2n)), xaAirWproofWits(efs, al_vec_ref(s, 4n), null)])
-        : acc
-    ));
+    if ((efs === null)) {
+      return xaAirWproofRetargetFnOpt(tail(ss), tw, gefs, cps, subst, fi, fn, acc);
+    } else {
+      const roots = xaAirWproofArgRoots(al_vec_ref(s, 3n), subst, null);
+      const w3 = (
+        ((gefs === null) ||
+          (!(al_truthy(xaAirWproofKfP(fi, new Map(), 0n, -1n, al_vec_ref(s, 0n), al_vec_ref(s, 1n))))))
+          ? null
+          : xaAirWproofW3Facts(gefs, cps, roots, xaAirWproofPosMap(roots, 0n, new Map()), null)
+      );
+      const sfs0 = al_vec_ref(s, 4n);
+      const sfs = (
+        ((!(fn === null)) &&
+          al_truthy(xaAirWproofAnyShapeP(efs)) &&
+          (!al_truthy(xaAirWproofHasRawShapeP(sfs0))))
+          ? xaAirWproofShapeRaw(
+            ((fi === null) ? xaAirWproofHInfo(fn) : fi),
+            roots,
+            null,
+            al_vec_ref(s, 0n),
+            al_vec_ref(s, 1n),
+            0n,
+            sfs0
+          )
+          : sfs0
+      );
+      const have0 = xaAirWproofFactsUnion(sfs, w3);
+      const have = xaAirWproofFactsUnion(have0, xaAirWproofShapeUp(efs, have0, null));
+      return xaAirWproofRetargetFnOpt(tail(ss), tw, gefs, cps, subst, fi, fn, (
+        al_truthy(xaAirWproofFactsSubP(efs, have))
+          ? mapPut(acc, xaAirWproofSiteKey(al_vec_ref(s, 0n), al_vec_ref(s, 1n)), [xaAirWproofTwinName(al_vec_ref(s, 2n)), xaAirWproofWits(efs, sfs, null)])
+          : acc
+      ));
+    }
   }
 }
 
@@ -1916,22 +2087,37 @@ function xaAirWproofWits(efs, w12, acc) {
   }
 }
 
-/** Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`. */
+/**
+ * Retarget maps of every body: base `f` -> map, and twin `__air_u_f` -> map for the twins in `tw`, skipping callers with
+ * no call targeting `tw`.
+ */
 function xaAirWproofAllSites(sl, fm, tw, acc) {
   if ((sl === null)) {
     return acc;
   } else {
     const f = head(head(sl));
     const ss = tail(head(sl));
-    const fn = (fm.get(f) ?? null);
-    const subst = ((ss === null) ? new Map() : xaAirWproofSubstOf(fn));
-    const gefs = (tw.get(f) ?? null);
-    const a1 = mapPut(acc, f, xaAirWproofRetarget(ss, tw, null, null, subst, null, new Map()));
-    return xaAirWproofAllSites(tail(sl), fm, tw, (
-      (gefs === null)
-        ? a1
-        : mapPut(a1, xaAirWproofTwinName(f), xaAirWproofRetarget(ss, tw, gefs, xaAirFnParams(fn), subst, xaAirWproofHInfo(fn), new Map()))
-    ));
+    if ((!(al_truthy(xaAirWproofSitesHitTwP(ss, tw))))) {
+      return xaAirWproofAllSites(tail(sl), fm, tw, acc);
+    } else {
+      const fn = (fm.get(f) ?? null);
+      const subst = xaAirWproofSubstOf(fn);
+      const gefs = (tw.get(f) ?? null);
+      const bm = xaAirWproofRetargetFnOpt(ss, tw, null, null, subst, null, fn, new Map());
+      const a1 = ((al_len(bm) > 0n) ? mapPut(acc, f, bm) : acc);
+      return xaAirWproofAllSites(tail(sl), fm, tw, (
+        (gefs === null)
+          ? a1
+          : (() => {
+            const tm = xaAirWproofRetargetFnOpt(ss, tw, gefs, xaAirFnParams(fn), subst, xaAirWproofHInfo(fn), fn, new Map());
+            if ((al_len(tm) > 0n)) {
+              return mapPut(a1, xaAirWproofTwinName(f), tm);
+            } else {
+              return a1;
+            }
+          })()
+      ));
+    }
   }
 }
 
@@ -2061,25 +2247,6 @@ function xaAirWproofAssemble(fns, tw, sm, live, accf, tbl) {
 }
 
 /**
- * Twins reachable only through W3 (a strongly connected component entered from outside by W2): up to `k` rounds
- * that intersect, per callee still without a twin, the W1/W2/W3 facts of its sites inside the bodies of the twins
- * `tw` already picked, and add the callees whose fitting facts pass the trial.
- */
-function xaAirWproofW3Rounds(sl, fm, dk, tw, k, nm) {
-  if ((k <= 0n)) {
-    return tw;
-  } else {
-    const em = xaAirWproofW3Cands(sl, fm, tw, new Map(), nm);
-    const ntw = ((al_len(em) === 0n) ? tw : xaAirWproofPickTwins(mapKeys(em), em, fm, dk, tw));
-    if ((al_len(ntw) === al_len(tw))) {
-      return tw;
-    } else {
-      return xaAirWproofW3Rounds(sl, fm, dk, ntw, al_wrap((k - 1n)), nm);
-    }
-  }
-}
-
-/**
  * Candidate entry facts (callee -> `('set . facts)`) of callees without a twin, from the sites of the caller bodies
  * in `sl` that have a twin in `tw` (facts witnessed there by W1/W2 or forwarded by W3).
  */
@@ -2158,30 +2325,6 @@ function xaAirWproofSiteLists(fns, names, nm, acc) {
     return reverse(acc);
   } else {
     return xaAirWproofSiteLists(tail(fns), names, nm, cons(cons(xaAirFnName(head(fns)), xaAirWproofFnSites(head(fns), names, nm)), acc));
-  }
-}
-
-/**
- * Certification on final AIR-H functions `fns`: `(fns' . table)` with the live twins inserted, or nil when no twin
- * survives (no fact certified, no trial gain, or no site enters it).
- */
-function xaAirWproofAnalyze(fns, dk) {
-  const fm = xaAirWproofFnMap(fns, new Map());
-  const nm = xaAirWproofNeedsMap(fns, new Map());
-  const sl = xaAirWproofSiteLists(fns, fm, nm, null);
-  const em = xaAirWproofEntryFacts(sl, new Map());
-  const tw0 = ((al_len(em) === 0n) ? new Map() : xaAirWproofPickTwins(mapKeys(em), em, fm, dk, new Map()));
-  const tw = ((al_len(tw0) === 0n) ? tw0 : xaAirWproofW3Rounds(sl, fm, dk, tw0, 4n, nm));
-  if ((al_len(tw) === 0n)) {
-    return null;
-  } else {
-    const sm = xaAirWproofAllSites(sl, fm, tw, new Map());
-    const live = xaAirWproofLive(mapKeys(fm), sm, new Map());
-    if ((al_len(live) === 0n)) {
-      return null;
-    } else {
-      return xaAirWproofAssemble(fns, tw, sm, live, null, new Map());
-    }
   }
 }
 
@@ -2319,42 +2462,95 @@ function xaAirWproofFinalH(fns, dk) {
 }
 
 /**
- * Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
- * with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
- * certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
+ * W3 rounds starting from Stage-A `sl-w` and `tw0`, computing site lists only for twins not already in `sl-w`.
+ * When `k` hits 0, still populate `sl` for any twins newly picked in the final round so their call sites retarget.
  */
-function xaAirWproofCertifyFns(fns, dataKinds) {
-  const names = xaAirWproofFnMap(fns, new Map());
-  if ((!(al_truthy(xaAirWproofPreP(fns, names))))) {
-    return cons(fns, dataKinds);
+// local
+function xaAirWproofW3RoundsInc(sl, slM, fm, dk, tw, k, nm) {
+  const sl1 = xaAirWproofSlAddTwins(mapKeys(tw), fm, nm, slM, sl);
+  if ((k <= 0n)) {
+    return cons(tw, sl1);
   } else {
-    const fns1 = xaAirWproofFinalH(fns, dataKinds);
-    const r = xaAirWproofAnalyze(fns1, dataKinds);
-    if ((r === null)) {
-      return cons(fns, dataKinds);
+    const slM1 = xaAirWproofSlKeys(sl1, new Map());
+    const em = xaAirWproofW3Cands(sl1, fm, tw, new Map(), nm);
+    const ntw = ((al_len(em) === 0n) ? tw : xaAirWproofPickTwins(mapKeys(em), em, fm, dk, tw));
+    if ((al_len(ntw) === al_len(tw))) {
+      return cons(tw, sl1);
     } else {
-      return cons(head(r), xaSbPut(xaAirWproofTblKey(), tail(r), dataKinds));
+      return xaAirWproofW3RoundsInc(sl1, slM1, fm, dk, ntw, al_wrap((k - 1n)), nm);
     }
   }
 }
 
 /**
- * Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
- * already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+ * Two-stage lazy certifier: finalizes only potential witness callers and struct-guard functions first, then only
+ * candidate loop-kernel callees in `em`, reusing Stage-A `nm`, `sl-w`, and `tw0` if any twin survives trial.
  */
-function xaAirWproofCertifyFnsOpt(fns, dataKinds) {
-  const names = xaAirWproofFnMap(fns, new Map());
-  if ((!(al_truthy(xaAirWproofPreP(fns, names))))) {
+// local
+function xaAirWproofCertifyCore(fns, dataKinds, keepFin) {
+  const fm0 = xaAirWproofFnMapU(fns, new Map());
+  const sfsM = xaAirWproofStructSet(fns, new Map());
+  const hasSt = al_bool((al_len(sfsM) > 0n));
+  const sp = xaAirWproofStageASplit(fns, fm0, sfsM, hasSt, null, null, null);
+  const stg = nth(0n, sp);
+  const wcs = nth(1n, sp);
+  const sfs = nth(2n, sp);
+  if ((wcs === null)) {
     return cons(fns, dataKinds);
   } else {
-    const fns1 = xaAirWproofFinalH(fns, dataKinds);
-    const r = xaAirWproofAnalyze(fns1, dataKinds);
-    if ((r === null)) {
-      return cons(fns1, dataKinds);
+    const finA = xaAirWproofFinalH(stg, dataKinds);
+    const finM0 = xaAirWproofFnMapU(finA, new Map());
+    const nm = (
+      (sfs === null)
+        ? new Map()
+        : xaAirWproofNeedsMap(xaAirWproofLookupFns(sfs, finM0, null), new Map())
+    );
+    const slW = xaAirWproofSiteLists(xaAirWproofLookupFns(wcs, finM0, null), fm0, nm, null);
+    const em = xaAirWproofEntryFacts(slW, new Map());
+    if ((al_len(em) === 0n)) {
+      return cons((al_truthy(keepFin) ? xaAirWproofMergeFinal(fns, finM0, null) : fns), dataKinds);
     } else {
-      return cons(head(r), xaSbPut(xaAirWproofTblKey(), tail(r), dataKinds));
+      const eks = xaAirWproofFreeKeys(mapKeys(em), fm0, null);
+      const pc = xaAirWproofPickCands(eks, fm0, finM0, null);
+      const finM1 = ((pc === null) ? finM0 : xaAirWproofFnMapAdd(xaAirWproofFinalH(pc, dataKinds), finM0));
+      const tw0 = xaAirWproofPickTwins(eks, em, finM1, dataKinds, new Map());
+      if ((al_len(tw0) === 0n)) {
+        return cons((al_truthy(keepFin) ? xaAirWproofMergeFinal(fns, finM1, null) : fns), dataKinds);
+      } else {
+        const rest = xaAirWproofUnfinalized(fns, finM1, null);
+        const finM2 = ((rest === null) ? finM1 : xaAirWproofFnMapAdd(xaAirWproofFinalH(rest, dataKinds), finM1));
+        const fns1 = xaAirWproofMergeFinal(fns, finM2, null);
+        const wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, new Map()), finM2, dataKinds, tw0, 4n, nm);
+        const tw = head(wr);
+        const sl = tail(wr);
+        const sm = xaAirWproofAllSites(sl, finM2, tw, new Map());
+        const live = xaAirWproofLive(mapKeys(finM2), sm, new Map());
+        if ((al_len(live) === 0n)) {
+          return cons((al_truthy(keepFin) ? fns1 : fns), dataKinds);
+        } else {
+          const r = xaAirWproofAssemble(fns1, tw, sm, live, null, new Map());
+          return cons(head(r), xaSbPut(xaAirWproofTblKey(), tail(r), dataKinds));
+        }
+      }
     }
   }
+}
+
+/**
+ * Module-wide certifier on final AIR-H, run before any chunk split, slice split or LPT partition: `(fns . data-kinds)`
+ * with the live twins inserted and the certificate table under the reserved data-kinds key. A module without a
+ * certifiable site, or whose analysis keeps no twin, comes back unchanged (byte identity).
+ */
+function xaAirWproofCertifyFns(fns, dataKinds) {
+  return xaAirWproofCertifyCore(fns, dataKinds, null);
+}
+
+/**
+ * Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains any
+ * already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on them.
+ */
+function xaAirWproofCertifyFnsOpt(fns, dataKinds) {
+  return xaAirWproofCertifyCore(fns, dataKinds, true);
 }
 
 /** True for a W13-C claim fact the gate strips from parameters (`len-lin`, `shape`, the internal `cert` wrapper). */
@@ -2629,20 +2825,17 @@ function xaAirWproofRefsBlks(blocks, b, nb, tbl, bases) {
 function xaAirWproofRefsInsts(insts, i, n, tbl, bases) {
   if ((i >= n)) {
     return null;
-  } else if (al_truthy((() => {
-    const ins = al_vec_ref(insts, i);
-    return (
-      al_truthy((() => {
-        const o = al_str(xaAirInstOp(ins));
-        return (al_equal(o, "call") || al_equal(o, "call.u"));
-      })())
-        ? xaAirWproofCertCalleeP(xaAirVCalleeName(xaAirInstArgs(ins)), tbl, bases)
-        : null
-    );
-  })())) {
-    return true;
   } else {
-    return xaAirWproofRefsInsts(insts, al_wrap((i + 1n)), n, tbl, bases);
+    const ins = al_vec_ref(insts, i);
+    const isv = vecp(ins);
+    const o0 = (al_truthy(isv) ? al_vec_ref(ins, 2n) : xaAirInstOp(ins));
+    const o = (stringp(o0) ? o0 : al_str(o0));
+    if (((al_equal(o, "call") || al_equal(o, "call.u")) &&
+      al_truthy(xaAirWproofCertCalleeP(xaAirVCalleeName((al_truthy(isv) ? al_vec_ref(ins, 3n) : xaAirInstArgs(ins))), tbl, bases)))) {
+      return true;
+    } else {
+      return xaAirWproofRefsInsts(insts, al_wrap((i + 1n)), n, tbl, bases);
+    }
   }
 }
 
@@ -2651,20 +2844,26 @@ function xaAirWproofRefsInsts(insts, i, n, tbl, bases) {
  * function whose name merely looks like a worker (`__air_u_x`) is an ordinary table entry and neither.
  */
 function xaAirWproofCertCalleeP(cn, tbl, bases) {
-  const e = (stringp(cn) ? xaSbGetVal(cn, tbl) : null);
-  return (
-    (!(e === null))
-      ? (
-        al_eq(al_vec_ref(e, 0n), sym("twin"))
-          ? true
-          : (
-            al_truthy(bases)
-              ? (al_eq(al_vec_ref(e, 0n), sym("base")) && stringp(al_vec_ref(e, 4n)))
-              : null
-          )
-      )
-      : null
-  );
+  if (((!stringp(cn)) ||
+    ((bases === null) &&
+      (!((al_len(cn) >= 8n) && (al_at(cn, 0n) === 95n) && al_truthy(stringEqAt(cn, 0n, "__air_u_"))))))) {
+    return null;
+  } else {
+    const e = xaSbGetVal(cn, tbl);
+    return (
+      (!(e === null))
+        ? (
+          al_eq(al_vec_ref(e, 0n), sym("twin"))
+            ? true
+            : (
+              al_truthy(bases)
+                ? (al_eq(al_vec_ref(e, 0n), sym("base")) && stringp(al_vec_ref(e, 4n)))
+                : null
+            )
+        )
+        : null
+    );
+  }
 }
 
 /**
@@ -2945,7 +3144,8 @@ function xaAirWproofVecSubtagP(k) {
   );
 }
 
-/** Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1`. */
+/** Block-parameter definitions (name -> `(block . position)`) of blocks `b..nb-1` using in-place `!map`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLPdefs(blocks, b, nb, acc) {
   if ((b >= nb)) {
     return acc;
@@ -2955,15 +3155,17 @@ function xaAirWproofLPdefs(blocks, b, nb, acc) {
 }
 
 /** Definitions of the parameters `ps` (position `j` on) of block `b`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLPdefPs(ps, b, j, acc) {
   if ((ps === null)) {
     return acc;
   } else {
-    return xaAirWproofLPdefPs(tail(ps), b, al_wrap((j + 1n)), xaSbPut(xaAirVParamName(head(ps)), cons(b, j), acc));
+    return xaAirWproofLPdefPs(tail(ps), b, al_wrap((j + 1n)), mapPut(acc, xaAirVParamName(head(ps)), cons(b, j)));
   }
 }
 
-/** Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1`. */
+/** Incoming edges (block name -> list of `(pred . args)`) of blocks `b..nb-1` using in-place `!map`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLEdges(blocks, b, nb, acc) {
   if ((b >= nb)) {
     return acc;
@@ -2974,13 +3176,15 @@ function xaAirWproofLEdges(blocks, b, nb, acc) {
 }
 
 /** Record the `blk-ref` operands of `ops` (switch arms included) as incoming edges from block `b`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirWproofLEdgeOps(ops, b, acc) {
   if ((ops === null)) {
     return acc;
   } else {
     const o = head(ops);
     if (al_eq(xaAirVOpTag(o), sym("blk-ref"))) {
-      return xaAirWproofLEdgeOps(tail(ops), b, xaSbPut(nth(1n, o), cons(cons(b, nth(2n, o)), xaSbGetVal(nth(1n, o), acc)), acc));
+      const k = nth(1n, o);
+      return xaAirWproofLEdgeOps(tail(ops), b, mapPut(acc, k, cons(cons(b, nth(2n, o)), (acc.get(k) ?? null))));
     } else if ((pairp(o) && al_eq(head(o), sym("sw-arm")))) {
       return xaAirWproofLEdgeOps(cons(nth(2n, o), tail(ops)), b, acc);
     } else {
@@ -2995,6 +3199,20 @@ function xaAirWproofLInfo(fn) {
   const nb = al_len(blocks);
   const cr = xaAirOptBlksPri(blocks, xaAirFnBlkidx(fn));
   const preds = nth(0n, cr);
+  const rpo = nth(1n, cr);
+  const sm = xaAirWproofSuccsV(preds, 0n, nb, xaAirMkVecFill(nb, null));
+  const dagRnv = (
+    (nb <= xaAirOptDenseCap())
+      ? (() => {
+        const rnv = xaAirOptRpoRank(rpo, nb);
+        if (al_truthy(xaAirWproofDagP(sm, rnv, 0n, nb))) {
+          return rnv;
+        } else {
+          return null;
+        }
+      })()
+      : null
+  );
   return [
     fn,
     blocks,
@@ -3002,11 +3220,12 @@ function xaAirWproofLInfo(fn) {
     xaAirWproofSubstOf(fn),
     cons(xaAirWproofLPdefs(blocks, 0n, nb, new Map()), xaAirWproofLEdges(blocks, 0n, nb, new Map())),
     preds,
-    nth(1n, cr),
+    rpo,
     nth(2n, cr),
     -1n,
     new Map(),
-    xaAirWproofSuccsV(preds, 0n, nb, xaAirMkVecFill(nb, null))
+    sm,
+    dagRnv
   ];
 }
 
@@ -3023,7 +3242,8 @@ function xaAirWproofFiAt(fi, b) {
     al_vec_ref(fi, 7n),
     b,
     al_vec_ref(fi, 9n),
-    ((al_len(fi) > 10n) ? al_vec_ref(fi, 10n) : null)
+    ((al_len(fi) > 10n) ? al_vec_ref(fi, 10n) : null),
+    ((al_len(fi) > 11n) ? al_vec_ref(fi, 11n) : null)
   ];
 }
 
@@ -3040,7 +3260,8 @@ function xaAirWproofFiWs(fi, ws) {
     al_vec_ref(fi, 7n),
     al_vec_ref(fi, 8n),
     ws,
-    ((al_len(fi) > 10n) ? al_vec_ref(fi, 10n) : null)
+    ((al_len(fi) > 10n) ? al_vec_ref(fi, 10n) : null),
+    ((al_len(fi) > 11n) ? al_vec_ref(fi, 11n) : null)
   ];
 }
 
@@ -4405,17 +4626,46 @@ function xaAirWproofSuccsV(preds, b, nb, sm) {
   }
 }
 
+/** Dense `!i64-vec` forward reachability marking `seen` on push so each block enters `work` at most once. */
+// local
+/** @param {readonly unknown[]} nbr @param {bigint[]} seen @unique seen: !i64-vec */
+function xaAirWproofReachVPush(ns, work, nbr, seen, acc) {
+  if (pairp(ns)) {
+    const y = head(ns);
+    if ((al_vec_ref(seen, y) === 0n)) {
+      return xaAirWproofReachVPush(tail(ns), cons(y, work), nbr, i64VecSet(seen, y, 1n), cons(y, acc));
+    } else {
+      return xaAirWproofReachVPush(tail(ns), work, nbr, seen, acc);
+    }
+  } else if ((work === null)) {
+    return cons(seen, acc);
+  } else {
+    return xaAirWproofReachVPush(al_vec_ref(nbr, head(work)), tail(work), nbr, seen, acc);
+  }
+}
+
 /** Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`. */
 // local
 /** @param {readonly unknown[]} nbr @param {bigint[]} seen @unique seen: !i64-vec */
 function xaAirWproofReachV(work, nbr, seen, acc) {
-  if ((work === null)) {
-    return cons(seen, acc);
-  } else if ((!(al_vec_ref(seen, head(work)) === 0n))) {
-    return xaAirWproofReachV(tail(work), nbr, seen, acc);
+  return xaAirWproofReachVPush(work, null, nbr, seen, acc);
+}
+
+/** Dense `!i64-vec` backward reachability marking `seen` on push through predecessor map `nbr`. */
+// local
+/** @param {bigint[]} seen @unique seen: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirWproofReachMPush(ns, work, nbr, seen) {
+  if (pairp(ns)) {
+    const y = head(ns);
+    if ((al_vec_ref(seen, y) === 0n)) {
+      return xaAirWproofReachMPush(tail(ns), cons(y, work), nbr, i64VecSet(seen, y, 1n));
+    } else {
+      return xaAirWproofReachMPush(tail(ns), work, nbr, seen);
+    }
+  } else if ((work === null)) {
+    return seen;
   } else {
-    const x = head(work);
-    return xaAirWproofReachV(xaAppendFast(al_vec_ref(nbr, x), tail(work)), nbr, i64VecSet(seen, x, 1n), cons(x, acc));
+    return xaAirWproofReachMPush((nbr.get(head(work)) ?? null), tail(work), nbr, seen);
   }
 }
 
@@ -4423,14 +4673,7 @@ function xaAirWproofReachV(work, nbr, seen, acc) {
 // local
 /** @param {bigint[]} seen @unique seen: !i64-vec, -> !i64-vec @returns {bigint[]} */
 function xaAirWproofReachM(work, nbr, seen) {
-  if ((work === null)) {
-    return seen;
-  } else if ((!(al_vec_ref(seen, head(work)) === 0n))) {
-    return xaAirWproofReachM(tail(work), nbr, seen);
-  } else {
-    const x = head(work);
-    return xaAirWproofReachM(xaAppendFast((nbr.get(x) ?? null), tail(work)), nbr, i64VecSet(seen, x, 1n));
-  }
+  return xaAirWproofReachMPush(work, null, nbr, seen);
 }
 
 /** True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole. */
@@ -4465,29 +4708,34 @@ function xaAirWproofKfP(fi, own, q, j, p, upto) {
   if ((al_truthy(direct) && (!(al_truthy(xaAirWproofKfInstsP(fi, own, qis, al_wrap((j + 1n)), pn)))))) {
     return null;
   } else {
-    const sm = (
-      ((al_len(fi) > 10n) && vecp(al_vec_ref(fi, 10n)))
-        ? al_vec_ref(fi, 10n)
-        : xaAirWproofSuccsV(al_vec_ref(fi, 5n), 0n, nb, xaAirMkVecFill(nb, null))
-    );
-    const qsuccs = al_vec_ref(sm, q);
-    if ((qsuccs === null)) {
+    const dr = ((al_len(fi) > 11n) ? al_vec_ref(fi, 11n) : null);
+    if (((!(dr === null)) && (al_vec_ref(dr, q) >= 0n) && (al_vec_ref(dr, q) >= al_vec_ref(dr, p)))) {
       return direct;
     } else {
-      const fwr = xaAirWproofReachV(qsuccs, sm, new Array(al_idx(nb)).fill(0n), null);
-      const around = al_bool((!(al_vec_ref(head(fwr), p) === 0n)));
-      if ((!al_truthy(around))) {
+      const sm = (
+        ((al_len(fi) > 10n) && vecp(al_vec_ref(fi, 10n)))
+          ? al_vec_ref(fi, 10n)
+          : xaAirWproofSuccsV(al_vec_ref(fi, 5n), 0n, nb, xaAirMkVecFill(nb, null))
+      );
+      const qsuccs = al_vec_ref(sm, q);
+      if ((qsuccs === null)) {
         return direct;
       } else {
-        return (
-          al_truthy(xaAirWproofKfInstsP(fi, own, qis, al_wrap((j + 1n)), al_len(qis)))
-            ? (
-              al_truthy(xaAirWproofKfInstsP(fi, own, pis, 0n, pn))
-                ? xaAirWproofMidKfV(fi, own, tail(fwr), xaAirWproofReachM(((al_vec_ref(fi, 5n)).get(p) ?? null), al_vec_ref(fi, 5n), new Array(al_idx(nb)).fill(0n)))
-                : null
-            )
-            : null
-        );
+        const fwr = xaAirWproofReachV(qsuccs, sm, new Array(al_idx(nb)).fill(0n), null);
+        const around = al_bool((!(al_vec_ref(head(fwr), p) === 0n)));
+        if ((!al_truthy(around))) {
+          return direct;
+        } else {
+          return (
+            al_truthy(xaAirWproofKfInstsP(fi, own, qis, al_wrap((j + 1n)), al_len(qis)))
+              ? (
+                al_truthy(xaAirWproofKfInstsP(fi, own, pis, 0n, pn))
+                  ? xaAirWproofMidKfV(fi, own, tail(fwr), xaAirWproofReachM(((al_vec_ref(fi, 5n)).get(p) ?? null), al_vec_ref(fi, 5n), new Array(al_idx(nb)).fill(0n)))
+                  : null
+              )
+              : null
+          );
+        }
       }
     }
   }

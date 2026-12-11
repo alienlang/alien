@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,12 +30,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 
 # Higher-order builtin typing (`xa-gtyp-eval-ho-bi-core`) after `apply` through an unknown or bare `fn` callee checks
 # its arguments as `any` parameters would (`xa-gtyp-chk-apply-unk-callee`); returns `nil` if unhandled.
@@ -925,29 +925,24 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
             st0 = state[3]
             isinf = state[6]
             ghit = xa_gtyp_raw_signature(hn, state)
-            if al_truthy(xa_gtrec_op_site_p(
-                hn,
-                argc,
-                args_orig,
-                arg_vals,
+            is_sp = xa_gtyp_std_poly_p(hn)
+            ustd = (
                 (
-                    (
-                        al_bool((not (state[13] is None))) and
-                        al_bool((not (xa_sb_get_val((" ?user_std:" + hn), st0) is None)))
-                    )
-                    if al_truthy(xa_gtyp_std_poly_p(hn))
-                    else (ghit if al_truthy(ghit) else xa_sb_has_p(hn, funs))
-                ),
-                head(dyn)
-            )):
+                    al_bool((not (state[13] is None))) and
+                    al_bool((not (xa_sb_get_val((" ?user_std:" + hn), st0) is None)))
+                )
+                if al_truthy(is_sp)
+                else None
+            )
+            is_ufn = (None if al_truthy(is_sp) else (True if (not (ghit is None)) else xa_sb_has_p(hn, funs)))
+            if al_truthy(xa_gtrec_op_site_p(hn, argc, args_orig, arg_vals, (ustd if al_truthy(is_sp) else is_ufn), head(dyn))):
                 _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
                 return xa_gtyp_rec_upd_keep_neg(hn, arg_vals, xa_gtrec_op(hn, args_orig, arg_vals, state, dyn), state)
-            elif (al_truthy(xa_gtyp_std_poly_p(hn)) and
-                ((state[13] is None) or (xa_sb_get_val((" ?user_std:" + hn), st0) is None)) and
-                al_truthy(xa_gtyp_rawsig_untyped_p(ghit))):
+            elif (al_truthy(is_sp) and (not al_truthy(ustd)) and al_truthy(xa_gtyp_rawsig_untyped_p(ghit))):
                 _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
                 return xa_gtyp_eval_std_poly(hn, argc, args_orig, arg_vals, state, dyn)
-            elif (al_truthy(ghit) or al_truthy(xa_sb_has_p(hn, funs))):
+            elif (al_truthy(is_ufn) or
+                (al_truthy(is_sp) and ((not (ghit is None)) or al_truthy(xa_sb_has_p(hn, funs))))):
                 return xa_gtyp_apcv_user(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, curfn, ft2, st0, isinf)
             else:
                 return xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc)
@@ -1980,7 +1975,12 @@ def xa_gtyp_try_atom_val(e, lex):
     elif f64p(e):
         return cons(sym("ok"), "f64")
     elif numberp(e):
-        return cons(sym("ok"), xa_gtyp_int_lit_type(e))
+        if al_truthy(xa_fixnum_fits(e)):
+            return cons(sym("ok"), "i64")
+        elif ((e >= -9223372036854775808) and (e <= 9223372036854775807)):
+            return [sym("ok")]
+        else:
+            return cons(sym("ok"), "int")
     elif stringp(e):
         return cons(sym("ok"), "str")
     elif symbolp(e):
@@ -1990,6 +1990,8 @@ def xa_gtyp_try_atom_val(e, lex):
             typ = tail(bh)
             if (pairp(typ) and al_equal(head(typ), "poly")):
                 return None
+            elif (typ is None):
+                return [sym("ok")]
             else:
                 return cons(sym("ok"), typ)
         elif al_eq(e, True):

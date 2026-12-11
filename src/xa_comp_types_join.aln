@@ -267,15 +267,29 @@
 (def xa-gtyp-join2-strict (t1 t2 dyn strict-p)
   (xa-gtyp-join-top-keep-neg t1 t2 (xa-gtyp-join-eval t1 t2 nil dyn 0 strict-p)))
 
-;; Rebinds a local and replaces its variant/alias facts while advancing the binding version.
+;; Rebinds a local and replaces its variant/alias facts while advancing the binding version; a fresh (non-shadowing)
+;; name skips the metadata updates, but a shadowing rebind always advances the version so stale aliases stay dead.
 (def xa-gtyp-env-rebind (vn tp alias env)
-  (let* ((tm (xa-avl-put vn tp (car env)))
+  (let* ((tm0 (car env))
+         (shd (and (not (null tm0)) (xa-sb-has-p vn tm0)))
+         (tm (xa-avl-put vn tp tm0))
          (vt0 (cdr env))
-         (vkey (cat " ?ver:" vn))
-         (ver (xa-sb-get-val vkey vt0))
-         (nver (if (or ver (xa-sb-has-p vkey vt0)) (+ ver 1) 1))
-         (vt1 (xa-avl-put vn nil vt0)))
-    (cons tm (put (put (put vt1 (cat " ?al:" vn) alias) (cat " ?le:" vn) nil) vkey nver))))
+         (vempty (or (null vt0) (fx= (map-len vt0) 0))))
+    (cond
+      ((not shd)
+       (cons tm (cond ((not (null alias)) (xa-avl-put (cat " ?al:" vn) alias vt0)) ((null vt0) (map)) (t vt0))))
+      (vempty
+       (cons tm (put (if (null alias) (map) (xa-avl-put (cat " ?al:" vn) alias (map))) (cat " ?ver:" vn) 1)))
+      (t
+       (let* ((vkey (cat " ?ver:" vn))
+              (ver (xa-sb-get-val vkey vt0))
+              (nver (if (or ver (xa-sb-has-p vkey vt0)) (+ ver 1) 1))
+              (vt1 (if (xa-sb-has-p vn vt0) (put vt0 vn nil) vt0))
+              (akey (cat " ?al:" vn))
+              (vt2 (if (or (not (null alias)) (xa-sb-has-p akey vt1)) (put vt1 akey alias) vt1))
+              (lkey (cat " ?le:" vn))
+              (vt3 (if (xa-sb-has-p lkey vt2) (put vt2 lkey nil) vt2)))
+         (cons tm (put vt3 vkey nver)))))))
 
 ;; Updates a variable's generic type and invalidates variant facts or aliases from its old binding.
 (def xa-gtyp-env-put (vn tp env)
@@ -289,8 +303,11 @@
               (if (and (not (equal rnm vn))
                     (null (xa-sb-has-p rnm mset))
                     (xa-sb-has-p rnm (car evalenv)))
-                (let ((evh (xa-sb-get (cat " ?ver:" rnm) (cdr evalenv))))
-                  (cons rnm (if (null evh) 0 (cdr evh))))
+                (let ((vt (cdr evalenv)))
+                  (if (or (null vt) (fx= (map-len vt) 0))
+                    (cons rnm 0)
+                    (let ((evh (xa-sb-get (cat " ?ver:" rnm) vt)))
+                      (cons rnm (if (null evh) 0 (cdr evh))))))
                 nil))
             nil)))
     (xa-gtyp-env-rebind vn tp alias cenv)))
@@ -310,13 +327,22 @@
           (xa-gtyp-refine-alias-chain tgt rt vfields env2 vt2 (- steps 1))
           (cons env2 vt2))))))
 
+;; In-place `!map` fast builder for initial function parameter environments when `env` starts empty.
+(def- xa-gtyp-env-bind-params-u (params ptypes (tm !map)) -> !map
+  (if (null params)
+    tm
+    (xa-gtyp-env-bind-params-u (cdr params) (if (null ptypes) nil (cdr ptypes))
+      (put tm (str (car params)) (if (null ptypes) nil (car ptypes))))))
+
 ;; Binds formal parameters to their instantiated generic types in the local generic type environment.
 (def xa-gtyp-env-bind-params (params ptypes env)
-  (if (null params)
-    env
-    (let* ((tp (if (null ptypes) nil (car ptypes)))
-           (rp (if (null ptypes) nil (cdr ptypes))))
-      (xa-gtyp-env-bind-params (cdr params) rp (xa-gtyp-env-put (str (car params)) tp env)))))
+  (cond
+    ((null params) env)
+    ((and (null (car env)) (null (cdr env))) (cons (xa-gtyp-env-bind-params-u params ptypes (map)) (map)))
+    (t
+     (let* ((tp (if (null ptypes) nil (car ptypes)))
+            (rp (if (null ptypes) nil (cdr ptypes))))
+       (xa-gtyp-env-bind-params (cdr params) rp (xa-gtyp-env-put (str (car params)) tp env))))))
 
 ;; Tests whether union member `m` is an instance of the ADT `dstr` (`"struct:<name>"`) a variant tag belongs to.
 (def xa-gtyp-adt-of-tag-p (m dstr)

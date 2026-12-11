@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v, i) { // negative i counts from the end; out of range is an error
@@ -1006,29 +1005,23 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
       const st0 = al_vec_ref(state, 3n);
       const isinf = al_vec_ref(state, 6n);
       const ghit = xaGtypRawSignature(hn, state);
-      if (al_truthy(xaGtrecOpSiteP(
-        hn,
-        argc,
-        args_orig,
-        arg_vals,
-        (
-          al_truthy(xaGtypStdPolyP(hn))
-            ? (
-              al_bool((!(al_vec_ref(state, 13n) === null))) &&
-              al_bool((!(xaSbGetVal((" ?user_std:" + hn), st0) === null)))
-            )
-            : (al_truthy(ghit) ? ghit : xaSbHasP(hn, funs))
-        ),
-        head(dyn)
-      ))) {
+      const isSp = xaGtypStdPolyP(hn);
+      const ustd = (
+        al_truthy(isSp)
+          ? (
+            al_bool((!(al_vec_ref(state, 13n) === null))) &&
+            al_bool((!(xaSbGetVal((" ?user_std:" + hn), st0) === null)))
+          )
+          : null
+      );
+      const isUfn = (al_truthy(isSp) ? null : ((!(ghit === null)) ? true : xaSbHasP(hn, funs)));
+      if (al_truthy(xaGtrecOpSiteP(hn, argc, args_orig, arg_vals, (al_truthy(isSp) ? ustd : isUfn), head(dyn)))) {
         const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
         return xaGtypRecUpdKeepNeg(hn, arg_vals, xaGtrecOp(hn, args_orig, arg_vals, state, dyn), state);
-      } else if ((al_truthy(xaGtypStdPolyP(hn)) &&
-        ((al_vec_ref(state, 13n) === null) || (xaSbGetVal((" ?user_std:" + hn), st0) === null)) &&
-        al_truthy(xaGtypRawsigUntypedP(ghit)))) {
+      } else if ((al_truthy(isSp) && (!al_truthy(ustd)) && al_truthy(xaGtypRawsigUntypedP(ghit)))) {
         const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
         return xaGtypEvalStdPoly(hn, argc, args_orig, arg_vals, state, dyn);
-      } else if ((al_truthy(ghit) || al_truthy(xaSbHasP(hn, funs)))) {
+      } else if ((al_truthy(isUfn) || (al_truthy(isSp) && ((!(ghit === null)) || al_truthy(xaSbHasP(hn, funs)))))) {
         return xaGtypApcvUser(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, curfn, ft2, st0, isinf);
       } else {
         return xaGtypApcvBi(hn, args_orig, arg_vals, env, state, dyn, argc);
@@ -2200,7 +2193,13 @@ function xaGtypTryAtomVal(e, lex) {
   } else if (f64p(e)) {
     return cons(sym("ok"), "f64");
   } else if (numberp(e)) {
-    return cons(sym("ok"), xaGtypIntLitType(e));
+    if (al_truthy(xaFixnumFits(e))) {
+      return cons(sym("ok"), "i64");
+    } else if (((e >= -9223372036854775808n) && (e <= 9223372036854775807n))) {
+      return [sym("ok")];
+    } else {
+      return cons(sym("ok"), "int");
+    }
   } else if (stringp(e)) {
     return cons(sym("ok"), "str");
   } else if (symbolp(e)) {
@@ -2210,6 +2209,8 @@ function xaGtypTryAtomVal(e, lex) {
       const typ = tail(bh);
       if ((pairp(typ) && al_equal(head(typ), "poly"))) {
         return null;
+      } else if ((typ === null)) {
+        return [sym("ok")];
       } else {
         return cons(sym("ok"), typ);
       }
