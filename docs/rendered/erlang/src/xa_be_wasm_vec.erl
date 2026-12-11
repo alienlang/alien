@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 183 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 184 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_gd_fresh/4, xa_be_wasm_diet_guards_mod/3]).
 
@@ -4225,13 +4225,41 @@ xa_be_wasm_vmem_addr32(Base, Off, Fx, Mc, Acc) ->
             [A, al_cdr(R1), 0]
     end.
 
-%% Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+%% True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+% local
+xa_be_wasm_vpair_skip_p(Bop, Oop, Fx) ->
+    Bi = maps:get("cur-bi", Fx, nil),
+    case ((not (Bi =:= nil orelse Bi =:= [])) andalso
+        (xa_air_v_op_tag(Bop) =:= var) andalso
+        (xa_air_v_op_tag(Oop) =:= var)) of
+        true ->
+            Vk = (al_str(Bi) ++ (":" ++ (al_str(xa_air_v_op_arg1(Bop)) ++ (":" ++ al_str(xa_air_v_op_arg1(Oop)))))),
+            Vp1 = maps:get("vp-skip", Fx, nil),
+            Sp = maps:get("mchk-span", Fx, nil),
+            Vp2 = case (Sp =:= nil orelse Sp =:= []) of
+                true -> nil;
+                false -> maps:get("vp-skip", Sp, nil)
+            end,
+            (((not (Vp1 =:= nil orelse Vp1 =:= [])) andalso (not al_null(maps:get(Vk, Vp1, nil)))) orelse
+                ((not (Vp2 =:= nil orelse Vp2 =:= [])) andalso (not al_null(maps:get(Vk, Vp2, nil)))));
+        false -> nil
+    end.
+
+%% Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 xa_be_wasm_emit_vpair(Ins0, Ins1, Fx, Mc, Acc) ->
     Op = al_str(xa_air_inst_op(Ins0)),
     A0 = xa_air_inst_args(Ins0),
     A1 = xa_air_inst_args(Ins1),
     Ti = maps:get("ti", Fx, nil),
-    R0 = xa_be_wasm_vmem_addr32(al_nth(1, A0), al_nth(2, A0), Fx, Mc, Acc),
+    Bop = al_nth(1, A0),
+    Oop = al_nth(2, A0),
+    R0 = case al_truthy(xa_be_wasm_vpair_skip_p(Bop, Oop, Fx)) of
+        true ->
+            Rb = xa_be_wasm_op(Bop, 126, nil, Fx, Mc, Acc),
+            Ro = xa_be_wasm_op(Oop, 126, nil, Fx, al_cdr(Rb), xa_obj_wasm_op(167, al_car(Rb))),
+            [xa_obj_wasm_op(106, xa_obj_wasm_op(167, al_car(Ro))), al_cdr(Ro), 0];
+        false -> xa_be_wasm_vmem_addr32(Bop, Oop, Fx, Mc, Acc)
+    end,
     Mo = al_nth(2, R0),
     case (Op =:= "v.load") of
         true ->

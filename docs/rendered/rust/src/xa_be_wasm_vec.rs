@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 183 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 184 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3823,13 +3823,43 @@ fn xa_be_wasm_vmem_addr32(base: Val, off: Val, fx: Val, mc: Val, acc: Val) -> Va
     }
 }
 
-/// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked i32 pointer and `offset=mo` / `offset=mo+16`.
+/// True when a 32-byte `vpair` access `(base, off)` in the current block is proven in-bounds by a hoisted loop preheader.
+// local
+fn xa_be_wasm_vpair_skip_p(bop: Val, oop: Val, fx: Val) -> Val {
+    let bi = fx.get("cur-bi");
+    if ((!bi.is_none()) &&
+        al_eq(xa_air_v_op_tag(bop), sym("var")) &&
+        al_eq(xa_air_v_op_tag(oop), sym("var"))) {
+        let vk = concat(bi.to_string(), concat(":", concat(xa_air_v_op_arg1(bop).to_string(), concat(":", xa_air_v_op_arg1(oop).to_string()))));
+        let vp1 = fx.get("vp-skip");
+        let sp = fx.get("mchk-span");
+        let vp2 = (if sp.is_none() { None } else { sp.get("vp-skip") });
+        (
+            ((!vp1.is_none()) && (!vp1.get(vk).is_none())) ||
+            ((!vp2.is_none()) && (!vp2.get(vk).is_none()))
+        )
+    } else {
+        None
+    }
+}
+
+/// Emit a fused 2x128-bit `v.load` or `v.store` pair sharing one checked (or preheader-proven) i32 pointer.
 pub fn xa_be_wasm_emit_vpair(ins0: Val, ins1: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let op = xa_air_inst_op(ins0).to_string();
     let a0 = xa_air_inst_args(ins0);
     let a1 = xa_air_inst_args(ins1);
     let ti = fx.get("ti");
-    let r0 = xa_be_wasm_vmem_addr32(nth(1, a0), nth(2, a0), fx, mc, acc);
+    let bop = nth(1, a0);
+    let oop = nth(2, a0);
+    let r0 = if al_truthy(&(xa_be_wasm_vpair_skip_p(bop, oop, fx))) {
+        {
+            let rb = xa_be_wasm_op(bop, 126, None, fx, mc, acc);
+            let ro = xa_be_wasm_op(oop, 126, None, fx, tail(rb), xa_obj_wasm_op(167, head(rb)));
+            vec![xa_obj_wasm_op(106, xa_obj_wasm_op(167, head(ro))), tail(ro), 0]
+        }
+    } else {
+        xa_be_wasm_vmem_addr32(bop, oop, fx, mc, acc)
+    };
     let mo = nth(2, r0);
     if (op == "v.load") {
         let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins0)));

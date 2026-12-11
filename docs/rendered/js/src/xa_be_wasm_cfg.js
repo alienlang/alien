@@ -9,16 +9,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -40,7 +38,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -712,7 +711,6 @@ function xaBeWasmScfgEmitMidTerm(tm, mid, join, fx_2, mc, acc) {
 }
 
 /** Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`. */
-// local
 function xaBeWasmScfgEmitInlif(blks, bi, il, fx_2, mc, acc) {
   const mid = nth(0n, il);
   const join = nth(1n, il);
@@ -862,7 +860,6 @@ function xaBeWasmScfgDepth(kind, target, d, lstack) {
 }
 
 /** Open `(block 64)` for each target in `ts` (already descending), pushing `(cons 'blk t)` onto `lstack`. */
-// local
 function xaBeWasmScfgOpenBlks(ts, lstack, acc) {
   if ((ts === null)) {
     return cons(lstack, acc);
@@ -872,7 +869,6 @@ function xaBeWasmScfgOpenBlks(ts, lstack, acc) {
 }
 
 /** Close any loops on top of `lstack` whose `lend` equals `bi`. */
-// local
 function xaBeWasmScfgCloseLoops(bi, lend, lstack, acc) {
   if ((pairp(lstack) &&
     al_eq(head(head(lstack)), sym("loop")) &&
@@ -907,32 +903,50 @@ function xaBeWasmScfgEmitBlks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
     const ls1 = (al_truthy(closeB) ? tail(lstack) : lstack);
     const a1 = (al_truthy(closeB) ? xaObjWasmEnd(acc) : acc);
     const isLp = al_bool((!((lend.get(bi) ?? null) === null)));
-    const hlst = (
-      al_truthy(isLp)
+    const sp = (al_truthy(isLp) ? (fx_2.get("mchk-span") ?? null) : null);
+    const gh = (
+      (al_truthy(isLp) && (!(sp === null)) && (!(al_truthy(xaBeWasmO(mc, "compact")))))
         ? (() => {
-          const sp = (fx_2.get("mchk-span") ?? null);
-          const lh = ((sp === null) ? null : (sp.get("lhoist") ?? null));
-          if ((lh === null)) {
+          const gm = (sp.get("ghoist") ?? null);
+          if ((gm === null)) {
             return null;
           } else {
-            return (lh.get(bi) ?? null);
+            return (gm.get(bi) ?? null);
           }
         })()
         : null
     );
-    const hr = ((hlst === null) ? cons(a1, mc) : xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1));
-    const ls2 = (al_truthy(isLp) ? cons(cons(sym("loop"), bi), ls1) : ls1);
-    const a2 = (al_truthy(isLp) ? xaObjWasmLoop(64n, head(hr)) : head(hr));
-    const opn = (al_truthy(isLp) ? xaBeWasmScfgOpenBlks((stgts.get(bi) ?? null), ls2, a2) : cons(ls2, a2));
-    const fx1 = mapPut(mapPut(fx_2, "lstack", head(opn)), "cur-bi", bi);
-    const il = (inlif.get(bi) ?? null);
-    const r = (
-      (il === null)
-        ? xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, fx1, tail(hr), tail(opn))
-        : xaBeWasmScfgEmitInlif(blks, bi, il, fx1, tail(hr), tail(opn))
-    );
-    const cl = xaBeWasmScfgCloseLoops(bi, lend, head(opn), head(r));
-    return xaBeWasmScfgEmitBlks(blks, al_wrap((bi + 1n)), nb, lend, nlbl, stgts, inlif, iskip, head(cl), fx_2, tail(r), tail(cl));
+    if ((!(gh === null))) {
+      const le = (lend.get(bi) ?? null);
+      const gr = xaBeWasmScfgEmitGuardedLoop(blks, bi, le, lend, nlbl, stgts, inlif, iskip, gh, ls1, fx_2, mc, a1);
+      return xaBeWasmScfgEmitBlks(blks, al_wrap((le + 1n)), nb, lend, nlbl, stgts, inlif, iskip, nth(0n, gr), fx_2, nth(2n, gr), nth(1n, gr));
+    } else {
+      const hlst = (
+        (al_truthy(isLp) && (!(sp === null)))
+          ? (() => {
+            const lh = (sp.get("lhoist") ?? null);
+            if ((lh === null)) {
+              return null;
+            } else {
+              return (lh.get(bi) ?? null);
+            }
+          })()
+          : null
+      );
+      const hr = ((hlst === null) ? cons(a1, mc) : xaBeWasmLhoistEmitList(hlst, fx_2, mc, a1));
+      const ls2 = (al_truthy(isLp) ? cons(cons(sym("loop"), bi), ls1) : ls1);
+      const a2 = (al_truthy(isLp) ? xaObjWasmLoop(64n, head(hr)) : head(hr));
+      const opn = (al_truthy(isLp) ? xaBeWasmScfgOpenBlks((stgts.get(bi) ?? null), ls2, a2) : cons(ls2, a2));
+      const fx1 = mapPut(mapPut(fx_2, "lstack", head(opn)), "cur-bi", bi);
+      const il = (inlif.get(bi) ?? null);
+      const r = (
+        (il === null)
+          ? xaBeWasmEmitBlk(xaAirVBlkAt(blks, bi), bi, fx1, tail(hr), tail(opn))
+          : xaBeWasmScfgEmitInlif(blks, bi, il, fx1, tail(hr), tail(opn))
+      );
+      const cl = xaBeWasmScfgCloseLoops(bi, lend, head(opn), head(r));
+      return xaBeWasmScfgEmitBlks(blks, al_wrap((bi + 1n)), nb, lend, nlbl, stgts, inlif, iskip, head(cl), fx_2, tail(r), tail(cl));
+    }
   }
 }
 
@@ -1140,7 +1154,9 @@ function xaBeWasmMayGrowP(ins, ng) {
     return true;
   } else if (al_equal(op, "call.rt")) {
     const nm = xaAirVCalleeName(xaAirInstArgs(ins));
-    return al_bool((!(al_equal(nm, "rt_w1d_vec_writable") || al_equal(nm, "rt_w1d_in_nursery"))));
+    return al_bool((!(al_equal(nm, "rt_w1d_vec_writable") ||
+      al_equal(nm, "rt_w1d_in_nursery") ||
+      al_equal(nm, "rt_w1d_hash_seed"))));
   } else {
     return null;
   }
@@ -1545,8 +1561,9 @@ function xaBeWasmMchkInsts(insts, ii, n, bi, cur, skip, spans, ng, valtbl, aff) 
         const k0 = nth(4n, acc);
         const om = (cur.get(bnm) ?? null);
         const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
-        if (((!((skip.get(key) ?? null) === null)) ||
-          ((!(om === null)) && al_truthy(xaBeWasmMchkCoveredP(mapKeys(om), om, k, w))))) {
+        if ((!((skip.get(key) ?? null) === null))) {
+          return xaBeWasmMchkInsts(insts, al_wrap((ii + 1n)), n, bi, xaBeWasmMchkAdd(cur, bnm, k, w), skip, spans, ng, valtbl, aff);
+        } else if (((!(om === null)) && al_truthy(xaBeWasmMchkCoveredP(mapKeys(om), om, k, w)))) {
           return xaBeWasmMchkInsts(insts, al_wrap((ii + 1n)), n, bi, cur, mapPut(skip, key, true), spans, ng, valtbl, aff);
         } else {
           const sp = (
@@ -1583,51 +1600,109 @@ function xaBeWasmMchkBlks(blks, bi, nb, preds, lend, outs, skip, spans, ng, valt
   }
 }
 
-/** Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars and whether any store occurs. */
+/** Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars, stores, and trapping ops. */
 // local
-function xaBeWasmLhScanInsts(insts, ii, n, ng, defs, hasSt) {
+function xaBeWasmLhScanInsts(insts, ii, n, ng, defs, hasSt, hasTrap) {
   if ((ii >= n)) {
-    return [true, defs, hasSt];
+    return [true, defs, hasSt, hasTrap];
   } else {
     const ins = xaAirVInstAt(insts, ii);
     const op = al_str(xaAirInstOp(ins));
     if ((al_truthy(xaBeWasmSafepointP(ins, ng)) || al_truthy(xaBeWasmMayGrowP(ins, ng)))) {
-      return [null, defs, hasSt];
+      return [null, defs, hasSt, hasTrap];
     } else {
       const st2 = (
         al_truthy(hasSt)
           ? hasSt
           : (
             al_equal(op, "l.store") ||
-            (al_equal(op, "l.store.rel") || (al_equal(op, "l.store.sc") || al_equal(op, "l.storex")))
+            (
+              al_equal(op, "l.store.rel") ||
+              (
+                al_equal(op, "l.store.sc") ||
+                (
+                  al_equal(op, "l.store.vol") ||
+                  (
+                    al_equal(op, "l.storex") ||
+                    (
+                      al_equal(op, "v.store") ||
+                      (
+                        al_equal(op, "l.tc.store") ||
+                        (
+                          al_equal(op, "l.memcpy") ||
+                          (
+                            al_equal(op, "l.memset") ||
+                            (al_equal(op, "l.cas") || (al_equal(op, "l.xchg") || al_equal(op, "l.xadd")))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+      );
+      const tr2 = (
+        al_truthy(hasTrap)
+          ? hasTrap
+          : (
+            al_equal(op, "l.sdiv") ||
+            (al_equal(op, "l.srem") || (al_equal(op, "l.udiv") || al_equal(op, "l.urem")))
           )
       );
       const ds = xaAirInstDsts(ins);
       const defs2 = (pairp(ds) ? mapPut(defs, al_str(xaAirVDstName(head(ds))), true) : defs);
-      return xaBeWasmLhScanInsts(insts, al_wrap((ii + 1n)), n, ng, defs2, st2);
+      return xaBeWasmLhScanInsts(insts, al_wrap((ii + 1n)), n, ng, defs2, st2, tr2);
     }
   }
 }
 
-/** Check blocks `bi..le` for purity/no-grow/single-exit-at-header and collect vars defined inside `H+1..E`. */
+/** True when terminator `tm` has no hidden back-edges (`jump`/`br`/`ret`/`tailcall`/`trap`/`unreachable`). */
 // local
-function xaBeWasmLhScanBlks(blks, bi, lh, le, bidx, ng, defs, hasSt) {
+function xaBeWasmLhTermSafeP(tm) {
+  if ((tm === null)) {
+    return null;
+  } else {
+    const op = al_str(xaAirTermOp(tm));
+    return (
+      al_equal(op, "jump") ||
+      (
+        al_equal(op, "br") ||
+        (
+          al_equal(op, "ret") ||
+          (al_equal(op, "tailcall") || (al_equal(op, "trap") || al_equal(op, "unreachable")))
+        )
+      )
+    );
+  }
+}
+
+/** Scan blocks `bi..le` for purity/no-grow, collecting `(list ok defs has-st has-early has-trap ninsts)`. */
+// local
+function xaBeWasmLhScanBlks(blks, bi, lh, le, bidx, ng, defs, hasSt, hasEarly, hasTrap, ninsts) {
   if ((bi > le)) {
-    return [true, defs, hasSt];
+    return [true, defs, hasSt, hasEarly, hasTrap, ninsts];
   } else {
     const b = xaAirVBlkAt(blks, bi);
     const insts = xaAirBlkInsts(b);
+    const ni = xaAirVNinsts(insts);
     const defs0 = ((bi === lh) ? defs : xaBeWasmLhAddParams(xaAirBlkParams(b), defs));
-    const ir = xaBeWasmLhScanInsts(insts, 0n, xaAirVNinsts(insts), ng, defs0, hasSt);
+    const ir = xaBeWasmLhScanInsts(insts, 0n, ni, ng, defs0, hasSt, hasTrap);
     if ((!(al_truthy(nth(0n, ir))))) {
-      return [null, defs, hasSt];
+      return [null, defs, hasSt, hasEarly, hasTrap, ninsts];
     } else {
       const tm = xaAirBlkTerm(b);
-      const okTm = ((bi === lh) ? true : xaBeWasmLhTermInLoopP(tm, lh, le, bidx));
-      if ((!al_truthy(okTm))) {
-        return [null, defs, hasSt];
+      const safeTm = ((bi === lh) ? true : xaBeWasmLhTermSafeP(tm));
+      if ((!al_truthy(safeTm))) {
+        return [null, defs, hasSt, hasEarly, hasTrap, ninsts];
       } else {
-        return xaBeWasmLhScanBlks(blks, al_wrap((bi + 1n)), lh, le, bidx, ng, nth(1n, ir), nth(2n, ir));
+        const early2 = (
+          al_truthy(hasEarly)
+            ? hasEarly
+            : (al_bool((!(bi === lh))) && al_bool((!(al_truthy(xaBeWasmLhTermInLoopP(tm, lh, le, bidx))))))
+        );
+        return xaBeWasmLhScanBlks(blks, al_wrap((bi + 1n)), lh, le, bidx, ng, nth(1n, ir), nth(2n, ir), early2, nth(3n, ir), al_wrap((ninsts + ni)));
       }
     }
   }
@@ -1936,7 +2011,6 @@ function xaBeWasmLhChkEdges(edges, ivPi, ivNm, hps, aff, invMap, wantStep) {
 }
 
 /** True when variable `nm` is loop-invariant in `H..E` (either invariant header param or defined outside `H..E`). */
-// local
 function xaBeWasmLhInvP(nm, defs, hpm, invMap) {
   if ((!((hpm.get(nm) ?? null) === null))) {
     return al_bool((!((invMap.get(nm) ?? null) === null)));
@@ -1946,7 +2020,6 @@ function xaBeWasmLhInvP(nm, defs, hpm, invMap) {
 }
 
 /** Match index var `inm` against loop counter `iv-nm` either directly (`sh = 0`) or via `(l.sar iv 3)` (`sh = 3`). */
-// local
 function xaBeWasmLhMatchIdx(inm, sc, offVal, ivNm, aff, sar3) {
   const nm = xaBeWasmMchkNormIdx(inm, sc, offVal, aff);
   if (al_equal(head(nm), ivNm)) {
@@ -1965,7 +2038,6 @@ function xaBeWasmLhMatchIdx(inm, sc, offVal, ivNm, aff, sar3) {
 }
 
 /** Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses. */
-// local
 function xaBeWasmLhCollectChain(blks, cur, lh, le, bidx, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands) {
   const b = xaAirVBlkAt(blks, cur);
   const insts = xaAirBlkInsts(b);
@@ -1983,15 +2055,21 @@ function xaBeWasmLhCollectChain(blks, cur, lh, le, bidx, ivNm, defs, hpm, invMap
   }
 }
 
-/** Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed accesses. */
-// local
+/** Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses. */
 function xaBeWasmLhCollectInsts(insts, ii, n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands) {
   if ((ii >= n)) {
     return cands;
   } else {
     const ins = xaAirVInstAt(insts, ii);
     const op = al_str(xaAirInstOp(ins));
-    if ((!(al_equal(op, "l.loadx") || al_equal(op, "l.storex")))) {
+    if ((al_equal(op, "v.load") || al_equal(op, "v.store"))) {
+      const vc = xaBeWasmLhMatchVpair(insts, ii, n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands);
+      if ((!(vc === null))) {
+        return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 2n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vc);
+      } else {
+        return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 1n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands);
+      }
+    } else if ((!(al_equal(op, "l.loadx") || al_equal(op, "l.storex")))) {
       return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 1n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands);
     } else {
       const args = xaAirInstArgs(ins);
@@ -2034,7 +2112,7 @@ function xaBeWasmLhCollectInsts(insts, ii, n, bi, isBody, ivNm, defs, hpm, invMa
           const key = al_wrap((al_wrap((bi * 4294967296n)) + ii));
           const ent = (
             (prev === null)
-              ? [bsym, sc, sh, k, e, [key], isBody]
+              ? [bsym, sc, sh, k, e, [key], isBody, null]
               : [
                 bsym,
                 sc,
@@ -2042,7 +2120,8 @@ function xaBeWasmLhCollectInsts(insts, ii, n, bi, isBody, ivNm, defs, hpm, invMa
                 ((k < nth(3n, prev)) ? k : nth(3n, prev)),
                 ((e > nth(4n, prev)) ? e : nth(4n, prev)),
                 cons(key, nth(5n, prev)),
-                al_or(nth(6n, prev), () => isBody)
+                al_or(nth(6n, prev), () => isBody),
+                nth(7n, prev)
               ]
           );
           return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 1n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, mapPut(cands, ck, ent));
@@ -2055,7 +2134,6 @@ function xaBeWasmLhCollectInsts(insts, ii, n, bi, isBody, ivNm, defs, hpm, invMa
 }
 
 /** Mark all instruction keys in `ks` in `skip`. */
-// local
 function xaBeWasmLhMarkSkip(ks, skip) {
   if ((ks === null)) {
     return skip;
@@ -2064,30 +2142,14 @@ function xaBeWasmLhMarkSkip(ks, skip) {
   }
 }
 
-/** Commit valid candidate spans from `cands` into `(cons skip hoist-list)` for loop header `lh`. */
+/** Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`. */
 // local
-function xaBeWasmLhCommit(cks, cands, ivSym, limOp, step, skip, hacc) {
-  if ((cks === null)) {
-    return cons(skip, hacc);
-  } else {
-    const e = (cands.get(head(cks)) ?? null);
-    const lo = nth(3n, e);
-    const hi = nth(4n, e);
-    if ((al_truthy(nth(6n, e)) && ((hi - lo) <= 4096n) && (hi > lo))) {
-      return xaBeWasmLhCommit(tail(cks), cands, ivSym, limOp, step, xaBeWasmLhMarkSkip(nth(5n, e), skip), cons([nth(0n, e), ivSym, limOp, nth(1n, e), nth(2n, e), step, lo, hi], hacc));
-    } else {
-      return xaBeWasmLhCommit(tail(cks), cands, ivSym, limOp, step, skip, hacc);
-    }
-  }
-}
-
-/** Analyze one certified loop `lh..le` for hoistable `l.loadx`/`l.storex` bounds checks, returning `(cons skip lhoist)`. */
-// local
-function xaBeWasmLhOneLoop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoist) {
+function xaBeWasmLhOneLoop(blks, lh, le, allHs, bidx, ng, valtbl, aff, sar3, skip, vpSkip, lhoist, ghoist) {
   const hb = xaAirVBlkAt(blks, lh);
   const tm = xaAirBlkTerm(hb);
+  const unch = [skip, vpSkip, lhoist, ghoist];
   if (((tm === null) || (!(al_equal(al_str(xaAirTermOp(tm)), "br"))))) {
-    return cons(skip, lhoist);
+    return unch;
   } else {
     const targs = xaAirTermArgs(tm);
     const ti0 = (bidx.get(al_str(xaAirVOpArg1(nth(1n, targs)))) ?? null);
@@ -2100,7 +2162,7 @@ function xaBeWasmLhOneLoop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
     const bodyTrue = (al_truthy(exit1) ? in0 : null);
     const bodyBi = (al_truthy(exitTrue) ? ti1 : (al_truthy(bodyTrue) ? ti0 : -1n));
     if ((bodyBi < 0n)) {
-      return cons(skip, lhoist);
+      return unch;
     } else {
       const hinsts = xaAirBlkInsts(hb);
       const ca = head(xaAirTermArgs(tm));
@@ -2110,12 +2172,16 @@ function xaBeWasmLhOneLoop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
           : null
       );
       const cop = ((cins === null) ? "" : al_str(xaAirInstOp(cins)));
-      const cmpOk = al_or(
+      const ltP = al_or(
         (al_truthy(exitTrue) ? al_equal(cop, "l.ge") : null),
         () => (al_truthy(bodyTrue) ? al_equal(cop, "l.lt") : null)
       );
-      if ((!al_truthy(cmpOk))) {
-        return cons(skip, lhoist);
+      const leP = al_or(
+        (al_truthy(exitTrue) ? al_equal(cop, "l.gt") : null),
+        () => (al_truthy(bodyTrue) ? al_equal(cop, "l.le") : null)
+      );
+      if ((!(al_truthy(ltP) || al_truthy(leP)))) {
+        return unch;
       } else {
         const cargs = xaAirInstArgs(cins);
         const lhs = nth(0n, cargs);
@@ -2129,12 +2195,12 @@ function xaBeWasmLhOneLoop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
         const ivNm = (((!(ivAp === null)) && (tail(ivAp) === 0n)) ? head(ivAp) : null);
         const ivPi = ((ivNm === null) ? -1n : xaBeWasmLhParamIdx(hps, ivNm, 0n));
         if ((ivPi < 0n)) {
-          return cons(skip, lhoist);
+          return unch;
         } else {
-          const sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, new Map(), null);
+          const sc = xaBeWasmLhScanBlks(blks, lh, lh, le, bidx, ng, new Map(), null, null, null, 0n);
           const isWfh = xaAirVHasAttrP(xaAirBlkAttrs(hb), "lv-wfh");
-          if (((!(al_truthy(nth(0n, sc)))) || ((!al_truthy(isWfh)) && al_truthy(nth(2n, sc))))) {
-            return cons(skip, lhoist);
+          if ((!(al_truthy(nth(0n, sc))))) {
+            return unch;
           } else {
             const defs = nth(1n, sc);
             const hpm = xaBeWasmLhAddParams(hps, new Map());
@@ -2166,30 +2232,66 @@ function xaBeWasmLhOneLoop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
             );
             const limOk = (
               (!(invMap === null))
-                ? (
-                  (al_eq(xaAirVOpTag(limNorm), sym("imm-i")) &&
-                    (xaAirVOpArg1(limNorm) > 0n) &&
-                    (xaAirVOpArg1(limNorm) <= 34359738368n))
-                    ? true
-                    : (
-                      al_eq(xaAirVOpTag(limNorm), sym("var"))
-                        ? xaBeWasmLhInvP(al_str(xaAirVOpArg1(limNorm)), defs, hpm, invMap)
-                        : null
-                    )
+                ? al_or(
+                  (
+                    al_eq(xaAirVOpTag(limNorm), sym("imm-i"))
+                      ? (
+                        al_truthy((
+                          al_truthy(leP)
+                            ? al_bool((xaAirVOpArg1(limNorm) >= -34359738368n))
+                            : al_bool((xaAirVOpArg1(limNorm) > -34359738368n))
+                        ))
+                          ? al_bool((xaAirVOpArg1(limNorm) <= 34359738368n))
+                          : null
+                      )
+                      : null
+                  ),
+                  () => (
+                    al_eq(xaAirVOpTag(limNorm), sym("var"))
+                      ? xaBeWasmLhInvP(al_str(xaAirVOpArg1(limNorm)), defs, hpm, invMap)
+                      : null
+                  )
                 )
                 : null
             );
             if ((!al_truthy(limOk))) {
-              return cons(skip, lhoist);
+              return unch;
             } else {
               const ivSym = xaAirVDstName(nth(ivPi, hps));
-              const cands = xaBeWasmLhCollectChain(blks, bodyBi, lh, le, bidx, ivNm, defs, hpm, invMap, valtbl, aff, sar3, new Map());
-              const cm = xaBeWasmLhCommit(mapKeys(cands), cands, ivSym, limNorm, step, skip, null);
-              if ((tail(cm) === null)) {
-                return cons(skip, lhoist);
-              } else {
-                return cons(head(cm), mapPut(lhoist, lh, tail(cm)));
-              }
+              const trapOk = (
+                (!(al_truthy(nth(3n, sc))))
+                  ? (
+                    (!(al_truthy(nth(4n, sc))))
+                      ? (al_truthy(isWfh) ? isWfh : al_bool((!(al_truthy(nth(2n, sc))))))
+                      : null
+                  )
+                  : null
+              );
+              return xaBeWasmLhPlanLoop(
+                blks,
+                lh,
+                le,
+                bodyBi,
+                bidx,
+                allHs,
+                ivSym,
+                ivNm,
+                limNorm,
+                step,
+                leP,
+                trapOk,
+                nth(5n, sc),
+                defs,
+                hpm,
+                invMap,
+                valtbl,
+                aff,
+                sar3,
+                skip,
+                vpSkip,
+                lhoist,
+                ghoist
+              );
             }
           }
         }
@@ -2200,13 +2302,13 @@ function xaBeWasmLhOneLoop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
 
 /** Run loop-invariant indexed bounds-check hoisting across all loops in `lend`. */
 // local
-function xaBeWasmLhAllLoops(hs, blks, lend, bidx, ng, valtbl, aff, sar3, skip, lhoist) {
+function xaBeWasmLhAllLoops(hs, allHs, blks, lend, bidx, ng, valtbl, aff, sar3, skip, vpSkip, lhoist, ghoist) {
   if ((hs === null)) {
-    return cons(skip, lhoist);
+    return [skip, vpSkip, lhoist, ghoist];
   } else {
     const lh = head(hs);
-    const r = xaBeWasmLhOneLoop(blks, lh, (lend.get(lh) ?? null), bidx, ng, valtbl, aff, sar3, skip, lhoist);
-    return xaBeWasmLhAllLoops(tail(hs), blks, lend, bidx, ng, valtbl, aff, sar3, head(r), tail(r));
+    const r = xaBeWasmLhOneLoop(blks, lh, (lend.get(lh) ?? null), allHs, bidx, ng, valtbl, aff, sar3, skip, vpSkip, lhoist, ghoist);
+    return xaBeWasmLhAllLoops(tail(hs), allHs, blks, lend, bidx, ng, valtbl, aff, sar3, nth(0n, r), nth(1n, r), nth(2n, r), nth(3n, r));
   }
 }
 
@@ -2221,7 +2323,6 @@ function xaBeWasmLhBidx(blks, bi, nb, m) {
 }
 
 /** Apply optional arithmetic shift right by 3 (`sh = 3`) and power-of-two stride `sc` (`1`, `2`, `4`, or `8`) to `i64`. */
-// local
 function xaBeWasmLhoistScale(sc, sh, acc) {
   const a0 = ((sh === 3n) ? xaObjWasmOp(135n, xaObjWasmI64Const(3n, acc)) : acc);
   if ((sc === 1n)) {
@@ -2235,16 +2336,15 @@ function xaBeWasmLhoistScale(sc, sh, acc) {
   }
 }
 
-/** Push exact last loop-counter value `iv_max` (`lim - 1` for step 1, else `(lim-1) - ((lim-1-iv_0) & (step-1))`). */
-// local
-function xaBeWasmLhoistPushIvmax(ivOp, limOp, step, fx_2, mc, acc) {
+/** Push exact last loop-counter value `iv_max` (`hi - ((hi - iv_0) & (step - 1))`, where `hi = lim` if `le-p` else `lim - 1`). */
+function xaBeWasmLhoistPushIvmax(ivOp, limOp, step, leP, fx_2, mc, acc) {
   const r0 = xaBeWasmOp(limOp, 126n, null, fx_2, mc, acc);
-  const a0 = xaObjWasmOp(125n, xaObjWasmI64Const(1n, head(r0)));
+  const a0 = (al_truthy(leP) ? head(r0) : xaObjWasmOp(125n, xaObjWasmI64Const(1n, head(r0))));
   if ((step === 1n)) {
     return cons(a0, tail(r0));
   } else {
     const r1 = xaBeWasmOp(limOp, 126n, null, fx_2, tail(r0), a0);
-    const a1 = xaObjWasmOp(125n, xaObjWasmI64Const(1n, head(r1)));
+    const a1 = (al_truthy(leP) ? head(r1) : xaObjWasmOp(125n, xaObjWasmI64Const(1n, head(r1))));
     const r2 = xaBeWasmOp(ivOp, 126n, null, fx_2, tail(r1), a1);
     const a2 = (() => {
       const __th_1 = head(r2);
@@ -2257,7 +2357,7 @@ function xaBeWasmLhoistPushIvmax(ivOp, limOp, step, fx_2, mc, acc) {
   }
 }
 
-/** Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi)` before `loop`. */
+/** Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi le-p)` before `loop`. */
 // local
 function xaBeWasmLhoistEmitOne(ent, fx_2, mc, acc) {
   const baseOp = [sym("var"), nth(0n, ent)];
@@ -2268,13 +2368,14 @@ function xaBeWasmLhoistEmitOne(ent, fx_2, mc, acc) {
   const step = nth(5n, ent);
   const lo = nth(6n, ent);
   const hi = nth(7n, ent);
+  const leP = nth(8n, ent);
   const span = (hi - lo);
   const isImm = al_eq(xaAirVOpTag(limOp), sym("imm-i"));
   const r0 = xaBeWasmOp(ivOp, 126n, null, fx_2, mc, acc);
   const r1 = xaBeWasmOp(limOp, 126n, null, fx_2, tail(r0), head(r0));
   const a1 = (() => {
     const __th_1 = head(r1);
-    const __th_2 = xaObjWasmOp(83n, __th_1);
+    const __th_2 = xaObjWasmOp((al_truthy(leP) ? 87n : 83n), __th_1);
     return xaObjWasmIf(64n, __th_2);
   })();
   const r2 = xaBeWasmOp(ivOp, 126n, null, fx_2, tail(r1), a1);
@@ -2293,7 +2394,7 @@ function xaBeWasmLhoistEmitOne(ent, fx_2, mc, acc) {
           (() => {
             const __th_1 = head(rl);
             const __th_2 = xaObjWasmI64Const(34359738368n, __th_1);
-            const __th_3 = xaObjWasmOp(86n, __th_2);
+            const __th_3 = xaObjWasmOp(85n, __th_2);
             return xaBeWasmOobBr(__th_3);
           })(),
           tail(rl)
@@ -2312,7 +2413,8 @@ function xaBeWasmLhoistEmitOne(ent, fx_2, mc, acc) {
   })();
   const r5 = xaBeWasmOp(baseOp, 126n, null, fx_2, tail(r4b), a4);
   if ((al_truthy(isImm) && (step === 1n) && (sh === 0n))) {
-    const hiOff = (((xaAirVOpArg1(limOp) - 1n) * sc) + (lo - 4096n));
+    const lv = xaAirVOpArg1(limOp);
+    const hiOff = (((al_truthy(leP) ? lv : (lv - 1n)) * sc) + (lo - 4096n));
     return cons(
       (() => {
         const __th_1 = head(r5);
@@ -2325,7 +2427,7 @@ function xaBeWasmLhoistEmitOne(ent, fx_2, mc, acc) {
       tail(r5)
     );
   } else {
-    const r6 = xaBeWasmLhoistPushIvmax(ivOp, limOp, step, fx_2, tail(r5), head(r5));
+    const r6 = xaBeWasmLhoistPushIvmax(ivOp, limOp, step, leP, fx_2, tail(r5), head(r5));
     const a6b = xaBeWasmLhoistScale(sc, sh, head(r6));
     return cons(
       (() => {
@@ -2357,20 +2459,20 @@ function xaBeWasmLhoistEmitList(hlst, fx_2, mc, acc) {
 function xaBeWasmMchkPlan(blks, infos, nb, scfg, ng, valtbl) {
   const preds = xaBeWasmSsyncPreds(infos, 0n, nb, new Map());
   const lend = ((scfg === null) ? new Map() : nth(1n, scfg));
+  const lhs = (((scfg === null) || (al_len(lend) === 0n)) ? null : mapKeys(lend));
   const aff = xaBeWasmMchkAffBlks(blks, 0n, nb, new Map());
-  const sar3 = (
-    ((scfg === null) || (al_len(lend) === 0n))
-      ? new Map()
-      : xaBeWasmLhSar3Blks(blks, 0n, nb, aff, new Map())
-  );
+  const sar3 = ((lhs === null) ? new Map() : xaBeWasmLhSar3Blks(blks, 0n, nb, aff, new Map()));
   const lhR = (
-    ((scfg === null) || (al_len(lend) === 0n))
-      ? cons(new Map(), new Map())
-      : xaBeWasmLhAllLoops(mapKeys(lend), blks, lend, xaBeWasmLhBidx(blks, 0n, nb, new Map()), ng, valtbl, aff, sar3, new Map(), new Map())
+    (lhs === null)
+      ? [new Map(), new Map(), new Map(), new Map()]
+      : xaBeWasmLhAllLoops(lhs, lhs, blks, lend, xaBeWasmLhBidx(blks, 0n, nb, new Map()), ng, valtbl, aff, sar3, new Map(), new Map(), new Map(), new Map())
   );
-  const res = xaBeWasmMchkBlks(blks, 0n, nb, preds, lend, new Map(), head(lhR), new Map(), ng, valtbl, aff);
-  const spans = ((al_len(tail(lhR)) > 0n) ? mapPut(tail(res), "lhoist", tail(lhR)) : tail(res));
-  return cons(head(res), spans);
+  const res = xaBeWasmMchkBlks(blks, 0n, nb, preds, lend, new Map(), nth(0n, lhR), new Map(), ng, valtbl, aff);
+  const sp0 = tail(res);
+  const sp1 = ((al_len(nth(1n, lhR)) > 0n) ? mapPut(sp0, "vp-skip", nth(1n, lhR)) : sp0);
+  const sp2 = ((al_len(nth(2n, lhR)) > 0n) ? mapPut(sp1, "lhoist", nth(2n, lhR)) : sp1);
+  const sp3 = ((al_len(nth(3n, lhR)) > 0n) ? mapPut(sp2, "ghoist", nth(3n, lhR)) : sp2);
+  return cons(head(res), sp3);
 }
 
 /** True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls. */
