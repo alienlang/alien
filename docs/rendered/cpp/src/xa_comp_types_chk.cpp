@@ -4837,7 +4837,17 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                               return al_or(
                                 xa_sb_has_p(" ?has_ho", st0),
                                 [&]() -> AlVal {
-                                  return xa_sb_has_p(" ?has_ho_strong", st0);
+                                  return al_or(
+                                    xa_sb_has_p(" ?has_ho_strong", st0),
+                                    [&]() -> AlVal {
+                                      return al_and(
+                                        xa_nte_needed_p(st0),
+                                        [&]() -> AlVal {
+                                          return al_is_null(xa_sb_has_p(" ?nt_erased", st0));
+                                        }
+                                      );
+                                    }
+                                  );
                                 }
                               );
                             }

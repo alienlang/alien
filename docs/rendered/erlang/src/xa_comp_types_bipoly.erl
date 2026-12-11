@@ -4896,6 +4896,7 @@ xa_gtyp_chk_apply_each_claim(Hn, Ets, Tk, State, Dyn) ->
     _Bs = xa_gtyp_chk_apply_sinks(Hn, Ets, Tk, State, Dyn),
     Sp = al_at(State, 10),
     case (al_truthy(xa_gtyp_eff_claim_p([Tk], al_car(Dyn), 0)) orelse
+        al_truthy(xa_gtyp_type_has_nt_p(Tk, al_at(State, 3), al_car(Dyn))) orelse
         (al_truthy(Sp) andalso
             (al_truthy(xa_gtyp_type_has_typed_pid_p(Tk, al_car(Dyn))) orelse
                 al_truthy(xa_gtyp_type_has_fn_p(Tk, al_car(Dyn)))))) of
@@ -4939,7 +4940,7 @@ xa_gtyp_chk_apply_sinks(Hn, Ets, Tk, State, Dyn) ->
             xa_gtyp_chk_apply_sinks(Hn, al_cdr(Ets), Tk, State, Dyn)
     end.
 
-%% Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
+%% Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, newtype, strict typed-pid, or strict function parameter `tk`.
 xa_gtyp_chk_apply_hard_loop(Hn, Ets, Tk, State, Dyn) ->
     case (Ets =:= nil orelse Ets =:= []) of
         true -> Dyn;
@@ -4948,7 +4949,8 @@ xa_gtyp_chk_apply_hard_loop(Hn, Ets, Tk, State, Dyn) ->
             case ((Ta =:= nil orelse Ta =:= []) andalso
                 al_truthy(al_at(State, 10)) andalso
                 (al_truthy(xa_gtyp_type_has_typed_pid_p(Tk, al_car(Dyn))) orelse
-                    al_truthy(xa_gtyp_type_has_fn_p(Tk, al_car(Dyn))))) of
+                    al_truthy(xa_gtyp_type_has_fn_p(Tk, al_car(Dyn))) orelse
+                    al_truthy(xa_gtyp_type_has_nt_p(Tk, al_at(State, 3), al_car(Dyn))))) of
                 true -> error(("Type error in " ++ (al_at(State, 0) ++ (": argument to " ++ (Hn ++ (" expected " ++ (xa_gtyp_fmt_eval(Tk, al_car(Dyn), nil) ++ ", got any")))))));
                 false ->
                     xa_gtyp_chk_apply_hard_loop(

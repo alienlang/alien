@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 64 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -303,6 +303,74 @@ export function xaGtypTypeHasFnP(t0: unknown, subst: unknown): unknown {
     return null;
   } else {
     return xaGtypTypeHasFnLoop([d], subst);
+  }
+}
+
+/**
+ * Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+ * generic newtype application).
+ */
+export function xaGtypTypeHasNtLoop(stk: unknown, st0: unknown, subst: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const d = xaGtypDeref(head(stk), subst);
+    const rem = tail(stk);
+    if ((d === null)) {
+      return xaGtypTypeHasNtLoop(rem, st0, subst);
+    } else if (stringp(d)) {
+      if (al_truthy(xaNtCodeP(d))) {
+        return true;
+      } else {
+        return xaGtypTypeHasNtLoop(rem, st0, subst);
+      }
+    } else if ((!pairp(d))) {
+      return xaGtypTypeHasNtLoop(rem, st0, subst);
+    } else if ((al_equal(head(d), "g") || al_equal(head(d), "m"))) {
+      if ((stringp(nth(1n, d)) && (!(xaNtRep(nth(1n, d), st0) === null)))) {
+        return true;
+      } else {
+        const s1 = xaRevPrepend(nth(2n, d), rem);
+        const lits = xaNthSafe(3n, d);
+        const s2 = (pairp(lits) ? xaRevPrepend(lits, s1) : s1);
+        return xaGtypTypeHasNtLoop(s2, st0, subst);
+      }
+    } else if (al_equal(head(d), "h")) {
+      const lits = xaNthSafe(2n, d);
+      return xaGtypTypeHasNtLoop((pairp(lits) ? xaRevPrepend(lits, rem) : rem), st0, subst);
+    } else if ((al_equal(head(d), "?") && pairp(tail(d)))) {
+      return xaGtypTypeHasNtLoop(cons(nth(1n, d), rem), st0, subst);
+    } else if (al_truthy(xaGtypOrP(d))) {
+      return xaGtypTypeHasNtLoop(xaRevPrepend(nth(1n, d), rem), st0, subst);
+    } else if (al_truthy(xaGtypVnP(d))) {
+      return xaGtypTypeHasNtLoop(cons(nth(2n, d), rem), st0, subst);
+    } else if ((al_equal(head(d), "u") && pairp(tail(tail(d))))) {
+      return xaGtypTypeHasNtLoop(cons(nth(1n, d), cons(nth(2n, d), rem)), st0, subst);
+    } else if ((al_equal(head(d), "fn") && pairp(tail(tail(d))))) {
+      return xaGtypTypeHasNtLoop(cons(nth(2n, d), xaRevPrepend(nth(1n, d), rem)), st0, subst);
+    } else if ((al_equal(head(d), "values") && pairp(tail(d)))) {
+      return xaGtypTypeHasNtLoop(xaRevPrepend(nth(1n, d), rem), st0, subst);
+    } else {
+      return xaGtypTypeHasNtLoop(rem, st0, subst);
+    }
+  }
+}
+
+/** True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none). */
+export function xaGtypTypeHasNtP(t0: unknown, st0: unknown, subst: unknown): unknown {
+  if ((xaNteNeededP(st0) === null)) {
+    return null;
+  } else {
+    const d = xaGtypDeref(t0, subst);
+    if ((d === null)) {
+      return null;
+    } else if (stringp(d)) {
+      return xaNtCodeP(d);
+    } else if ((!pairp(d))) {
+      return null;
+    } else {
+      return xaGtypTypeHasNtLoop([d], st0, subst);
+    }
   }
 }
 
