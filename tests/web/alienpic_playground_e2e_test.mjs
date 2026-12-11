@@ -121,8 +121,8 @@ const flush = (ms = 25) => new Promise((r) => setTimeout(r, ms));
 
 // 1. Verify static bundle files & Profile B CSP hygiene (zero inline JS/CSS, zero innerHTML).
 const requiredFiles = [
-  "index.html", "playground.css", "playground_engine.mjs", "playground_editor.mjs", "playground_app.mjs",
-  "playground_os_host.mjs", "playground_os_ui.mjs",
+  "index.html", "playground.css", "playground_wasm_rt.mjs", "playground_engine.mjs", "playground_editor.mjs",
+  "playground_app.mjs", "playground_live_host.mjs", "playground_os_host.mjs", "playground_os_ui.mjs",
   "alien_touch_vm_dev.wasm", "alien_touch_compiler.wasm", "alienpic_backend.wasm", "alien_os.wasm",
   "alienpic_live.ambc", "alienpic_live.aln", "backend_default.aln",
   "alien_touch_web.mjs", "am_web_dev_client.mjs", "assets/photo_0.jpg", "assets/photo_23.jpg",
@@ -139,13 +139,22 @@ for (const name of fs.readdirSync(DIST)) {
 }
 const html = fs.readFileSync(path.join(DIST, "index.html"), "utf8");
 assert(html.includes("'wasm-unsafe-eval'"), "Profile B CSP must include 'wasm-unsafe-eval'");
+assert(html.includes("require-trusted-types-for 'script'"), "Profile B CSP must enforce Trusted Types");
+assert(html.includes("trusted-types alien-pg-worker alien-pg-ssr"), "Profile B CSP must pin Trusted Types policy names");
 assert(!html.includes("'unsafe-eval'"), "CSP must never include 'unsafe-eval'");
 assert(!html.includes("style="), "index.html must not contain inline styles");
-for (const jsFile of ["playground_engine.mjs", "playground_editor.mjs", "playground_app.mjs"]) {
+for (const jsFile of fs.readdirSync(DIST).filter((n) => n.startsWith("playground_") && n.endsWith(".mjs"))) {
   const src = fs.readFileSync(path.join(DIST, jsFile), "utf8");
   assert(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `${jsFile} must never use DOM HTML sink APIs`);
 }
-console.log("[PASS] 1. Static bundle completeness, Profile B CSP & zero-innerHTML hygiene");
+for (const wasmFile of [
+  "alien_touch_vm_dev.wasm", "alien_touch_compiler.wasm", "alienpic_backend.wasm",
+  "alienpic_warehouse.wasm", "alienpic_ml.wasm", "alienpic_llm.wasm", "alien_os.wasm",
+]) {
+  const m = new WebAssembly.Module(fs.readFileSync(path.join(DIST, wasmFile)));
+  assert.equal(WebAssembly.Module.imports(m).length, 0, `${wasmFile} must have 0 host imports`);
+}
+console.log("[PASS] 1. Static bundle completeness, Profile B + Trusted Types CSP, 0-import Wasm & zero-innerHTML hygiene");
 
 // 2. Import built ES modules from DIST and instantiate all 3 Wasm modules.
 const { createPlaygroundEngine } = await import(pathToFileURL(path.join(DIST, "playground_engine.mjs")).href);
@@ -1351,7 +1360,303 @@ assert.equal(staleAiExec.ok, false, "Pending AI Confirm token bound to pre-crash
 osEngine.close();
 console.log("[PASS] 15. AlienOS 2-phase linear IPC (ERR_MOVED + detached ArrayBuffer) & live multi-domain crash/respawn verified");
 
+// 16. Uniform Wasm32 Host Hardening: unsigned pointer-bounds/overlap validation, resize caps,
+//     fail-closed trap recovery across stateless & stateful AlienOS hosts, and Trusted Types policies.
+const {
+  assertWasmRegion,
+  assertDisjointRegions,
+  readWasmCString,
+  createStatelessWasmCaller,
+  createTrustedWorkerUrl,
+  assignTrustedSsrSrcdoc,
+} = await import(pathToFileURL(path.join(DIST, "playground_wasm_rt.mjs")).href);
+
+{
+  const mem = new WebAssembly.Memory({ initial: 1 }); // 65,536 B
+  assertWasmRegion(mem, 16, 65520, "exact-end");
+  assert.throws(() => assertWasmRegion(mem, 0, 1, "null"), /out of bounds/i);
+  assert.throws(() => assertWasmRegion(mem, -16, 4, "neg"), /out of bounds/i);
+  assert.throws(() => assertWasmRegion(mem, 65530, 8, "oob"), /out of bounds/i);
+  assert.throws(() => assertWasmRegion(mem, 0x100000000, 1, "u32-hi"), /out of bounds/i);
+  assertDisjointRegions(100, 100, 200, 100, "adjacent-ok");
+  assert.throws(() => assertDisjointRegions(100, 101, 200, 100, "overlap"), /overlapping/i);
+  new Uint8Array(mem.buffer, 32, 6).set([65, 76, 73, 69, 78, 0]);
+  assert.equal(readWasmCString(mem, 32), "ALIEN");
+  assert.equal(readWasmCString(mem, 0), "");
+  assert.equal(readWasmCString(mem, 999999), "");
+
+  // Adversarial stateless Wasm host scenarios: trap, OOB ptr, overlap ptr, resize bomb, rc > cap.
+  let mode = "ok";
+  let freeCalls = 0;
+  let allocCalls = 0;
+  let instCount = 0;
+  const caller = createStatelessWasmCaller({
+    label: "adversarial",
+    maxResizeBytes: 1024 * 1024,
+    instantiate: () => {
+      instCount++;
+      const memory = new WebAssembly.Memory({ initial: 2 });
+      let bump = 1024;
+      return {
+        exports: {
+          memory,
+          alien_wasm_alloc(n) {
+            allocCalls++;
+            if (mode === "oob_in" && allocCalls === 1) return memory.buffer.byteLength + 64;
+            if (mode === "overlap_out" && allocCalls === 2) return 1024;
+            const p = bump;
+            bump += Math.max(16, Number(n));
+            return p;
+          },
+          alien_wasm_free() { freeCalls++; },
+          op(ip, il, op, cap) {
+            if (mode === "trap") throw new WebAssembly.RuntimeError("unreachable");
+            if (mode === "resize_bomb") return -50000000n;
+            if (mode === "rc_oob") return BigInt(Number(cap) + 17);
+            const txt = new TextEncoder().encode('{"ok":true,"n":42}');
+            new Uint8Array(memory.buffer, op, txt.length).set(txt);
+            return BigInt(txt.length);
+          },
+        },
+      };
+    },
+  });
+  assert.equal(caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }).n, 42);
+  const baseInst = instCount;
+
+  // (a) Trap skips free(), recycles instance, and subsequent call succeeds!
+  mode = "trap"; freeCalls = 0;
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }), WebAssembly.RuntimeError);
+  assert.equal(freeCalls, 0, "Trapped Wasm instance must skip alien_wasm_free()");
+  assert.equal(instCount, baseInst + 1, "Trapped Wasm instance must recycle immediately");
+  mode = "ok";
+  assert.equal(caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }).n, 42);
+
+  // (b) OOB pointer rejected before memory write & recycled
+  mode = "oob_in"; allocCalls = 0;
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }), /out of bounds/i);
+  assert.equal(instCount, baseInst + 2);
+
+  // (c) Overlapping output pointer rejected & recycled
+  mode = "overlap_out"; allocCalls = 0;
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }), /overlapping/i);
+  assert.equal(instCount, baseInst + 3);
+
+  // (d) Resize-cap bomb (-50 MB) rejected before alloc & recycled
+  mode = "resize_bomb";
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }), /invalid resize cap/i);
+  assert.equal(instCount, baseInst + 4);
+
+  // (e) Output length rc > cap rejected before slicing & recycled
+  mode = "rc_oob";
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 256 }), /output length out of bounds/i);
+  assert.equal(instCount, baseInst + 5);
+
+  // (e2) Failed recycle clears exp = null (never retains poisoned instance on transient OOM!)
+  let failNextInst = true;
+  const oomCaller = createStatelessWasmCaller({
+    label: "oom_recycle",
+    instantiate: () => {
+      if (!failNextInst) {
+        failNextInst = true;
+        throw new Error("transient OOM");
+      }
+      failNextInst = false;
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      return {
+        exports: {
+          memory,
+          alien_wasm_alloc: () => 1024,
+          alien_wasm_free: () => {},
+          op: () => { throw new WebAssembly.RuntimeError("unreachable"); },
+        },
+      };
+    },
+  });
+  assert.throws(() => oomCaller.callJson("op", new TextEncoder().encode("{}"), { initCap: 64 }), /transient OOM/);
+  assert.equal(oomCaller.getStats().memoryBytes, 0, "Failed recycle must clear exp = null instead of keeping trapped instance");
+
+  // (f) Real AlienOS stateful host trap recovery:
+  //     (f1) Persistent trapping kernel -> MUST fail closed (recovered: false, faulted: true)
+  //     (f2) Transient 1-shot trapping kernel -> MUST recover cleanly (recovered: true, bootId=2, framed_ro preserved, subsequent calls ok: true!)
+  const bootJson = new TextEncoder().encode(
+    '{"ok":true,"principals":{"init":{"dom":"init","gen":1,"tok":"t1"},"shell":{"dom":"shell","gen":1,"tok":"t2"}}}'
+  );
+  const okReadJson = new TextEncoder().encode(
+    '{"ok":true,"output":{"items":[],"next_cursor":"","truncated":false,"tick":1,"framed_ro":true},"effects":[]}'
+  );
+  function uleb(v) {
+    const out = [];
+    do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+    return out;
+  }
+  function sleb(v) {
+    const out = [];
+    let more = true;
+    while (more) {
+      let b = v & 0x7f;
+      v >>= 7;
+      if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) more = false;
+      else b |= 0x80;
+      out.push(b);
+    }
+    return out;
+  }
+  function sec(id, body) { return [id, ...uleb(body.length), ...body]; }
+  function strBytes(s) { const b = [...new TextEncoder().encode(s)]; return [...uleb(b.length), ...b]; }
+  function fnBody(locals, instrs) {
+    const b = [...locals, ...instrs, 0x0b];
+    return [...uleb(b.length), ...b];
+  }
+  function buildSyntheticOsWasm(persistentTrap) {
+    const typeSec = sec(1, [
+      5,
+      0x60, 1, 0x7f, 1, 0x7f,
+      0x60, 2, 0x7f, 0x7f, 0,
+      0x60, 6, 0x7e, 0x7e, 0x7f, 0x7e, 0x7f, 0x7e, 1, 0x7e,
+      0x60, 2, 0x7f, 0x7e, 1, 0x7e,
+      0x60, 3, 0x7e, 0x7f, 0x7e, 1, 0x7e,
+    ]);
+    const funcSec = sec(3, [5, 0, 1, 2, 3, 4]);
+    const memSec = sec(5, [1, 0, 16]);
+    // g0: bump=4096, g1: lastBootId=0, g2: execCount=0
+    const globSec = sec(6, [
+      3,
+      0x7f, 1, 0x41, ...sleb(4096), 0x0b,
+      0x7f, 1, 0x41, 0, 0x0b,
+      0x7f, 1, 0x41, 0, 0x0b,
+    ]);
+    const expSec = sec(7, [
+      6,
+      ...strBytes("memory"), 2, 0,
+      ...strBytes("alien_wasm_alloc"), 0, 0,
+      ...strBytes("alien_wasm_free"), 0, 1,
+      ...strBytes("os_k_boot"), 0, 2,
+      ...strBytes("os_k_exec"), 0, 3,
+      ...strBytes("os_k_read"), 0, 4,
+    ]);
+    const bAlloc = fnBody([1, 1, 0x7f], [
+      0x23, 0, 0x21, 1,
+      0x20, 1, 0x20, 0, 0x6a, 0x41, 16, 0x6a, 0x24, 0,
+      0x20, 1,
+    ]);
+    const bFree = fnBody([0], []);
+    // os_k_boot(bid, flags, inp, inl, outp, cap): g1 = i32.wrap(bid); g2 = 0; copy bootJson@32 -> outp; return len
+    const bBoot = fnBody([1, 1, 0x7f], [
+      0x20, 0, 0xa7, 0x24, 1,
+      0x41, 0, 0x24, 2,
+      0x41, 0, 0x21, 6,
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 6, 0x41, ...sleb(bootJson.length), 0x4f, 0x0d, 1,
+          0x20, 4, 0x20, 6, 0x6a,
+          0x20, 6, 0x41, 32, 0x6a, 0x2d, 0, 0,
+          0x3a, 0, 0,
+          0x20, 6, 0x41, 1, 0x6a, 0x21, 6,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+      0x42, ...sleb(bootJson.length),
+    ]);
+    // os_k_exec(inp, inl): if persistentTrap -> unreachable; else if (g1 == 1 && i32.wrap(inl) >= 220) unreachable; return 0
+    const bExec = persistentTrap
+      ? fnBody([0], [0x00])
+      : fnBody([0], [
+          0x23, 1, 0x41, 1, 0x46,
+          0x20, 1, 0xa7, 0x41, ...sleb(220), 0x4e,
+          0x71,
+          0x04, 0x40,
+            0x00,
+          0x0b,
+          0x42, 0,
+        ]);
+    // os_k_read(reqId, outp, cap): copy okReadJson@256 -> outp; return len
+    const bRead = fnBody([1, 1, 0x7f], [
+      0x41, 0, 0x21, 3,
+      0x02, 0x40,
+        0x03, 0x40,
+          0x20, 3, 0x41, ...sleb(okReadJson.length), 0x4f, 0x0d, 1,
+          0x20, 1, 0x20, 3, 0x6a,
+          0x20, 3, 0x41, ...sleb(256), 0x6a, 0x2d, 0, 0,
+          0x3a, 0, 0,
+          0x20, 3, 0x41, 1, 0x6a, 0x21, 3,
+          0x0c, 0,
+        0x0b,
+      0x0b,
+      0x42, ...sleb(okReadJson.length),
+    ]);
+    const codeSec = sec(10, [5, ...bAlloc, ...bFree, ...bBoot, ...bExec, ...bRead]);
+    const dataSec = sec(11, [
+      2,
+      0, 0x41, 32, 0x0b, ...uleb(bootJson.length), ...bootJson,
+      0, 0x41, ...sleb(256), 0x0b, ...uleb(okReadJson.length), ...okReadJson,
+    ]);
+    return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...typeSec, ...funcSec, ...memSec, ...globSec, ...expSec, ...codeSec, ...dataSec]);
+  }
+
+  // (f1) Persistent trapping kernel MUST fail closed (recovered: false, faulted: true)
+  const persistTrapWasm = buildSyntheticOsWasm(true);
+  assert.equal(WebAssembly.validate(persistTrapWasm), true);
+  const persistOsHost = await createAlienOsHost({ osWasmBytes: persistTrapWasm, framedReadOnly: true });
+  assert.equal(persistOsHost.getWasmStats().kernelFaulted, true, "Persistent trap during boot snapshot must fault kernel fail-closed");
+  const persistCall = persistOsHost.execAs("init", "probe_trap", []);
+  assert.equal(persistCall.ok, false);
+  assert.equal(persistCall.recovered, false, "Faulted kernel must NEVER claim recovered: true");
+
+  // (f2) One-shot transient trap on boot_id=1 (payload >= 220 B) MUST recover cleanly on boot_id=2!
+  const transientTrapWasm = buildSyntheticOsWasm(false);
+  assert.equal(WebAssembly.validate(transientTrapWasm), true);
+  const transientOsHost = await createAlienOsHost({ osWasmBytes: transientTrapWasm, framedReadOnly: true });
+  assert.equal(transientOsHost.getWasmStats().kernelFaulted, false, "Clean boot must not fault kernel");
+  assert.equal(transientOsHost.getBootId(), 1);
+  const recRes = transientOsHost.execAs("init", "probe_oneshot_trap", ["x".repeat(240)]);
+  assert.equal(recRes.ok, false);
+  assert.equal(recRes.recovered, true, "Transient trap must recover cleanly onto fresh kernel instance");
+  assert.equal(recRes.faulted, false);
+  assert.equal(transientOsHost.getBootId(), 2, "Recovered kernel must advance monotonic bootId");
+  assert.equal(transientOsHost.getWasmStats().trapRecoveryCount, 1);
+  assert.equal(transientOsHost.getWasmStats().kernelFaulted, false);
+  assert.equal(transientOsHost.isFramedReadOnly(), true, "framed_ro sticky latch must survive Wasm trap recovery");
+  const afterRec = transientOsHost.execAs("init", "post_recovery_ping", ["x".repeat(240)]);
+  assert.equal(afterRec.ok, true, "Kernel must remain fully operable after transient trap recovery");
+
+  // (g) Trusted Types policy enforcement (same-dir allowlisted Workers, no query/hash, sandbox="" + <!doctype html> SSR)
+  const createdPolicies = [];
+  const origTT = globalThis.trustedTypes;
+  globalThis.trustedTypes = {
+    createPolicy(name, rules) {
+      createdPolicies.push(name);
+      return {
+        createScriptURL: (u, b) => ({ __tt: name, url: rules.createScriptURL(u, b) }),
+        createHTML: (h) => ({ __tt: name, html: rules.createHTML(h) }),
+      };
+    },
+  };
+  try {
+    const okWorker = createTrustedWorkerUrl("./playground_wh_worker.mjs", "https://alienlang.github.io/alien/playground/playground_wh_client.mjs");
+    assert.equal(okWorker.__tt, "alien-pg-worker");
+    assert.equal(okWorker.url, "https://alienlang.github.io/alien/playground/playground_wh_worker.mjs");
+    assert.throws(() => createTrustedWorkerUrl("https://evil.example/playground_wh_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /origin mismatch/i);
+    assert.throws(() => createTrustedWorkerUrl("/other-repo/playground_wh_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /Unauthorized worker/i);
+    assert.throws(() => createTrustedWorkerUrl("./playground_wh_worker.mjs?x=1", "https://alienlang.github.io/alien/playground/a.mjs"), /query\/hash rejected/i);
+    assert.throws(() => createTrustedWorkerUrl("./evil_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /Unauthorized worker/i);
+
+    const safeFrame = { getAttribute: (k) => (k === "sandbox" ? "" : null), srcdoc: null };
+    assignTrustedSsrSrcdoc(safeFrame, "<!doctype html><html><body>Safe</body></html>");
+    assert.equal(safeFrame.srcdoc.__tt, "alien-pg-ssr");
+    assert.equal(safeFrame.srcdoc.html, "<!doctype html><html><body>Safe</body></html>");
+    assert.throws(() => assignTrustedSsrSrcdoc(safeFrame, "<script>alert(1)</script>"), /<!doctype html>/i);
+    const unsafeFrame = { getAttribute: (k) => (k === "sandbox" ? "allow-scripts" : null), srcdoc: null };
+    assert.throws(() => assignTrustedSsrSrcdoc(unsafeFrame, "<!doctype html><html><body>Bad</body></html>"), /non-sandboxed/i);
+    assert(createdPolicies.includes("alien-pg-worker") && createdPolicies.includes("alien-pg-ssr"));
+  } finally {
+    if (origTT === undefined) delete globalThis.trustedTypes;
+    else globalThis.trustedTypes = origTT;
+  }
+}
+console.log("[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/resize-cap/trap recovery) & Trusted Types verified");
+
 host.destroy();
 engine.close();
 engine2.close();
-console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (15/15 groups)!");
+console.log("\n[ALL PASS] AlienPic Full-Stack Wasm Playground on AlienOS E2E suite passed (16/16 groups)!");

@@ -10,6 +10,7 @@
 //   - Separate workerReady flag + 3-tuple admission checks (workerGen, resetEpoch, catalogRev)
 
 import { bytesToBase64 } from "./playground_packs.mjs";
+import { createTrustedWorkerUrl } from "./playground_wasm_rt.mjs";
 
 const WH_IDB_NAME = "alien_playground_wh_delta_v2";
 const WH_IDB_STORE = "state";
@@ -290,7 +291,7 @@ export function createWarehouseClient({
     const gen = workerGen;
     const w = createWorker
       ? createWorker(gen)
-      : new Worker(new URL("./playground_wh_worker.mjs", import.meta.url), { type: "module" });
+      : new Worker(createTrustedWorkerUrl("./playground_wh_worker.mjs", import.meta.url), { type: "module" });
     worker = w;
 
     w.onmessage = (ev) => {

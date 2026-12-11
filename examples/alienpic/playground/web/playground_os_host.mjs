@@ -3,9 +3,17 @@
 // Drives the live stateful AlienOS Wasm microkernel (lib/os_service.aln + lib/os_ref*.aln)
 // strictly through the normative Section 10.2 ABI: os_k_boot / os_k_exec / os_k_read.
 
+import {
+  assertDisjointRegions,
+  assertWasmRegion,
+  compileWasmModule,
+  readWasmCString,
+} from "./playground_wasm_rt.mjs";
+
 const TE = new TextEncoder();
 const TD = new TextDecoder();
 const CTR_MAX = 4503599627370495; // 2^52 - 1 (exact in JS double + Alien i64)
+const OS_MAX_RESIZE_BYTES = 4 * 1024 * 1024;
 const CRASHABLE_DOMAINS = new Set(["aliendb", "aliendw", "alienml", "alienai", "alienpic-ui"]);
 
 // Rights bitmask constants (docs/ALIEN-OS-API.md section 3.1)
@@ -204,18 +212,29 @@ export async function createAlienOsHost({
   onDomainCrashRequest = null,
   isDomainLazyIdle = null,
 } = {}) {
-  const mod = await WebAssembly.instantiate(osWasmBytes, makeWasmImports());
-  const exp = mod.instance.exports;
+  const osWasmMod = await compileWasmModule(osWasmBytes);
 
-  // Hard security gate: live multi-domain kernel MUST export stateful os_k_* ONLY, never legacy os_step_json!
-  if (typeof exp.os_step_json === "function" || typeof exp.os_boot_json === "function") {
-    throw new Error("ERR_ABI: live AlienOS kernel must not export legacy caller-forged os_step_json / os_boot_json");
-  }
-  if (typeof exp.os_k_boot !== "function" || typeof exp.os_k_exec !== "function" || typeof exp.os_k_read !== "function") {
-    throw new Error("ERR_ABI: AlienOS Wasm binary missing required os_k_boot / os_k_exec / os_k_read exports");
+  function instantiateOsExports() {
+    const inst = new WebAssembly.Instance(osWasmMod, makeWasmImports());
+    const e = inst.exports;
+    // Hard security gate: live multi-domain kernel MUST export stateful os_k_* ONLY, never legacy os_step_json!
+    if (typeof e.os_step_json === "function" || typeof e.os_boot_json === "function") {
+      throw new Error("ERR_ABI: live AlienOS kernel must not export legacy caller-forged os_step_json / os_boot_json");
+    }
+    if (typeof e.os_k_boot !== "function" || typeof e.os_k_exec !== "function" || typeof e.os_k_read !== "function") {
+      throw new Error("ERR_ABI: AlienOS Wasm binary missing required os_k_boot / os_k_exec / os_k_read exports");
+    }
+    if (!e.memory || typeof e.alien_wasm_alloc !== "function" || typeof e.alien_wasm_free !== "function") {
+      throw new Error("ERR_ABI: AlienOS Wasm binary missing required memory / allocator exports");
+    }
+    return e;
   }
 
-  const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
+  let exp = instantiateOsExports();
+  let trapRecoveryCount = 0;
+  let inTrapRecovery = false;
+  let recoveryNestedTrap = false;
+  let kernelFaulted = false;
   const HOST_FRAMED_RO = Boolean(framedReadOnly);
   const manifest = buildPlaygroundOsManifest({ framedReadOnly: HOST_FRAMED_RO, initialFiles });
   const manifestText = JSON.stringify(manifest);
@@ -231,85 +250,197 @@ export async function createAlienOsHost({
   const ipcLocks = new Map();
   const crashLocks = new Map();
 
-  function allocBytes(bytes) {
+  function allocBytes(cur, bytes, label) {
     const n = Math.max(1, bytes.length);
-    const ptr = alloc(n);
-    if (!ptr) throw new Error("ERR_OOM: AlienOS Wasm alloc failed");
-    if (bytes.length > 0) new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
+    const ptr = cur.alien_wasm_alloc(n);
+    assertWasmRegion(cur.memory, ptr, n, label);
+    if (bytes.length > 0) new Uint8Array(cur.memory.buffer, ptr, bytes.length).set(bytes);
     return { ptr, len: bytes.length, allocLen: n };
   }
 
   function callOsBoot(bId, flags, manStr) {
+    const cur = exp;
+    const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
     const manBytes = TE.encode(manStr);
-    const inBuf = manBytes.length > 0 ? allocBytes(manBytes) : { ptr: 0, len: 0, allocLen: 0 };
+    const inBuf = manBytes.length > 0 ? allocBytes(cur, manBytes, "os.boot.in") : { ptr: 0, len: 0, allocLen: 0 };
     let cap = 16384;
-    let outPtr = alloc(cap);
-    if (!outPtr) {
-      if (inBuf.ptr) free(inBuf.ptr, inBuf.allocLen);
-      throw new Error("ERR_OOM: AlienOS Wasm boot out alloc failed");
-    }
+    let outPtr = 0;
+    let clean = false;
     try {
-      let rc = Number(exp.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
+      outPtr = alloc(cap);
+      assertWasmRegion(memory, outPtr, cap, "os.boot.out");
+      if (inBuf.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, "os.boot");
+      let rc = Number(cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
       if (rc <= -17) {
+        const nextCap = -rc - 1;
+        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) {
+          throw new Error(`ERR_BOOT: invalid resize cap=${nextCap}`);
+        }
         free(outPtr, cap);
         outPtr = 0;
-        cap = -rc - 1;
+        cap = nextCap;
         outPtr = alloc(cap);
-        if (!outPtr) throw new Error("ERR_OOM: AlienOS Wasm boot resize alloc failed");
-        rc = Number(exp.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
+        assertWasmRegion(memory, outPtr, cap, "os.boot.resize");
+        if (inBuf.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, "os.boot.resize");
+        rc = Number(cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
       }
-      if (rc < 0 || rc > cap) throw new Error(`ERR_BOOT: os_k_boot failed rc=${rc}`);
+      if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
+        const detail = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
+        throw new Error(`ERR_BOOT: os_k_boot failed rc=${rc}${detail ? ` (${detail})` : ""}`);
+      }
+      assertWasmRegion(memory, outPtr, rc, "os.boot.ret");
       const jsonStr = TD.decode(new Uint8Array(memory.buffer, outPtr, rc));
-      return JSON.parse(jsonStr);
+      const parsed = JSON.parse(jsonStr);
+      clean = true;
+      return parsed;
     } finally {
-      if (outPtr) free(outPtr, cap);
-      if (inBuf.ptr) free(inBuf.ptr, inBuf.allocLen);
+      if (clean) {
+        try {
+          if (outPtr) free(outPtr, cap);
+          if (inBuf.ptr) free(inBuf.ptr, inBuf.allocLen);
+        } catch { /* recovered on next call if poisoned */ }
+      }
     }
   }
 
   function callOsRead(reqId) {
+    const cur = exp;
+    const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
     let cap = 16384;
-    let outPtr = alloc(cap);
-    if (!outPtr) throw new Error("ERR_OOM: AlienOS Wasm read alloc failed");
+    let outPtr = 0;
+    let clean = false;
     try {
-      let rc = Number(exp.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
+      outPtr = alloc(cap);
+      assertWasmRegion(memory, outPtr, cap, "os.read.out");
+      let rc = Number(cur.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
       if (rc <= -17) {
+        const nextCap = -rc - 1;
+        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) {
+          throw new Error(`ERR_READ: invalid resize cap=${nextCap}`);
+        }
         free(outPtr, cap);
         outPtr = 0;
-        cap = -rc - 1;
+        cap = nextCap;
         outPtr = alloc(cap);
-        if (!outPtr) throw new Error("ERR_OOM: AlienOS Wasm read resize alloc failed");
-        rc = Number(exp.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
+        assertWasmRegion(memory, outPtr, cap, "os.read.resize");
+        rc = Number(cur.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
       }
-      if (rc < 0 || rc > cap) throw new Error(`ERR_READ: os_k_read(${reqId}) failed rc=${rc}`);
-      return JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
+      if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
+        const detail = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
+        throw new Error(`ERR_READ: os_k_read(${reqId}) failed rc=${rc}${detail ? ` (${detail})` : ""}`);
+      }
+      assertWasmRegion(memory, outPtr, rc, "os.read.ret");
+      const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
+      clean = true;
+      return parsed;
     } finally {
-      if (outPtr) free(outPtr, cap);
+      if (clean && outPtr) {
+        try { free(outPtr, cap); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  function recoverFromTrap(reason) {
+    if (inTrapRecovery) {
+      recoveryNestedTrap = true;
+      return { ok: false, recovered: false, faulted: true, bootId, error: `ERR_WASM_TRAP_NESTED: ${reason}`, effects: [] };
+    }
+    inTrapRecovery = true;
+    recoveryNestedTrap = false;
+    try {
+      exp = null;
+      exp = instantiateOsExports();
+      trapRecoveryCount++;
+      bootId++;
+      const booted = callOsBoot(bootId, roLatched ? 1 : 0, manifestText);
+      if (!booted.ok) {
+        throw new Error(`ERR_TRAP_RECOVERY: AlienOS kernel failed re-boot: ${booted.error || reason}`);
+      }
+      bootId = Number(booted.boot_id || bootId);
+      principals = booted.principals || {};
+      slotIndex = new Map();
+      ipcHistory.length = 0;
+      refreshSnapshot();
+      if (recoveryNestedTrap) {
+        throw new Error(`snapshot trapped during recovery (${reason})`);
+      }
+      // Fail-closed re-enforcement of every operator-revoked object on the freshly recovered kernel instance!
+      for (const obj of [...opRevokedObjs]) {
+        const slot = findSlot("init", obj, OS_G);
+        if (!slot) throw new Error(`missing init grant slot to re-revoke ${obj}`);
+        const rv = execAs("init", "cap_revoke_object", [obj]);
+        if (!rv.ok || recoveryNestedTrap) {
+          throw new Error(`re-revoke ${obj} failed during recovery: ${rv.error || "trapped"}`);
+        }
+      }
+      if (opRevokedObjs.size > 0) {
+        refreshSnapshot();
+        if (recoveryNestedTrap) throw new Error("post-revoke snapshot trapped during recovery");
+      }
+      kernelFaulted = false;
+      return {
+        ok: false,
+        recovered: true,
+        faulted: false,
+        bootId,
+        error: `ERR_WASM_TRAP_RECOVERED: ${reason}`,
+        effects: [],
+      };
+    } catch (recErr) {
+      // Fail closed: never leave a poisoned or un-revoked kernel instance reachable!
+      exp = null;
+      kernelFaulted = true;
+      principals = {};
+      slotIndex = new Map();
+      return {
+        ok: false,
+        recovered: false,
+        faulted: true,
+        bootId,
+        error: `ERR_WASM_TRAP_RECOVERY_FAILED: ${String(recErr?.message || recErr)}`,
+        effects: [],
+      };
+    } finally {
+      inTrapRecovery = false;
     }
   }
 
   function execRaw(principalObj, op, args = []) {
+    if (kernelFaulted || !exp) {
+      return { ok: false, recovered: false, faulted: true, error: "ERR_KERNEL_FAULTED: AlienOS kernel halted after failed trap recovery", effects: [] };
+    }
     if (nextReqId > CTR_MAX) {
       return { ok: false, error: "ERR_LIMIT: req_id counter exhausted", effects: [] };
     }
     const reqId = nextReqId++;
     const payload = JSON.stringify({ req_id: reqId, principal: principalObj, op, args });
     const bytes = TE.encode(payload);
-    const inBuf = allocBytes(bytes);
-    let rc;
+    const cur = exp;
+    let inBuf = null;
+    let clean = false;
     try {
-      rc = Number(exp.os_k_exec(inBuf.ptr, BigInt(inBuf.len)));
+      inBuf = allocBytes(cur, bytes, "os.exec.in");
+      const rc = Number(cur.os_k_exec(inBuf.ptr, BigInt(inBuf.len)));
+      clean = true;
+      if (rc < 0) {
+        return { ok: false, preCommit: true, rc, error: `ERR_PRECOMMIT(${rc})`, effects: [] };
+      }
+      return callOsRead(reqId);
+    } catch (err) {
+      clean = false;
+      return recoverFromTrap(String(err?.message || err));
     } finally {
-      free(inBuf.ptr, inBuf.allocLen);
+      if (clean && inBuf && inBuf.ptr) {
+        try { cur.alien_wasm_free(inBuf.ptr, inBuf.allocLen); } catch { /* ignore */ }
+      }
     }
-    if (rc < 0) {
-      return { ok: false, preCommit: true, rc, error: `ERR_PRECOMMIT(${rc})`, effects: [] };
-    }
-    return callOsRead(reqId);
   }
 
   /** Execute one kernel op as an authenticated domain using the broker-bound principal. */
   function execAs(dom, op, args = []) {
+    if (kernelFaulted || !exp) {
+      return { ok: false, recovered: false, faulted: true, error: "ERR_KERNEL_FAULTED: AlienOS kernel halted after failed trap recovery", effects: [] };
+    }
     const p = principals[dom];
     if (!p) return { ok: false, error: `ERR_PRINCIPAL: unknown domain ${dom}`, effects: [] };
     return execRaw(p, op, args);
@@ -1077,6 +1208,11 @@ export async function createAlienOsHost({
   return {
     getBootId: () => bootId,
     isFramedReadOnly: () => roLatched,
+    getWasmStats: () => ({
+      trapRecoveryCount,
+      kernelFaulted,
+      memoryBytes: exp && exp.memory ? exp.memory.buffer.byteLength : 0,
+    }),
     getPrincipal: (dom) => principals[dom] ? { ...principals[dom] } : null,
     getDomainGen: (dom) => Number(principals[dom]?.gen || 1),
     getSnapshot: () => cachedSnapshot || refreshSnapshot({ notify: false }),

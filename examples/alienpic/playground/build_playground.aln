@@ -5,6 +5,7 @@
 ;;; Output: dist/alienpic-playground/ (static files, GitHub Pages ready, zero backend server).
 
 (import sh :as sh)
+(import str :as s)
 (import crypto :as crypto)
 (import touch.bc_emit :as bc)
 (import touch.web_bundle :as wb)
@@ -18,6 +19,120 @@
   (let ((r (sh/exec-cmd argv "")))
     (if (= (at r 0) 0) (at r 1)
       (error (cat "build_playground: " (car argv) " failed\n" (at r 1) (at r 2))))))
+
+;; Decode an unsigned 32-bit LEB128 value starting at p, returning (val . next-pos).
+(def- wasm-u32-leb ((b str) (p i64) (mult i64) (acc i64)) -> (pair i64 i64)
+  (let ((n (len b)))
+    (need (and (< p n) (<= mult 268435456)) "truncated or overflowing Wasm LEB128")
+    (let* ((v (byte b p))
+           (lo (if (< v 128) v (- v 128)))
+           (next (+ acc (* lo mult))))
+      (need (<= next 4294967295) "Wasm u32 LEB128 exceeds 32 bits")
+      (if (< v 128)
+        (cons next (+ p 1))
+        (wasm-u32-leb b (+ p 1) (* mult 128) next)))))
+
+;; Map Wasm section ID to canonical WebAssembly 2.0 + EH ordering rank (0 = custom).
+;; Spec order: Type(1), Import(2), Function(3), Table(4), Memory(5), Tag(13), Global(6),
+;; Export(7), Start(8), Element(9), DataCount(12), Code(10), Data(11).
+(def- wasm-sec-rank ((id i64)) -> i64
+  (cond
+    ((= id 0) 0) ((= id 1) 1) ((= id 2) 2) ((= id 3) 3)
+    ((= id 4) 4) ((= id 5) 5) ((= id 13) 6) ((= id 6) 7)
+    ((= id 7) 8) ((= id 8) 9) ((= id 9) 10) ((= id 12) 11)
+    ((= id 10) 12) ((= id 11) 13) (t -1)))
+
+;; Check whether a string appears in a list of strings.
+(def- str-in-list ((s str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (str-in-list s (cdr xs)))))
+
+;; Parse export section entries and accumulate exported symbol names.
+(def- wasm-parse-exports ((b str) (p i64) (end i64) (rem i64) (acc (list str))) -> (list str)
+  (if (= rem 0)
+    (progn (need (= p end) "Wasm export section trailing bytes") acc)
+    (let* ((nl (wasm-u32-leb b p 1 0))
+           (ns (cdr nl))
+           (ne (+ ns (car nl)))
+           (_ (need (<= ne end) "Wasm export name truncated"))
+           (nm (sub b ns ne))
+           (kp (+ ne 1))
+           (_ (need (<= kp end) "Wasm export kind truncated"))
+           (ix (wasm-u32-leb b kp 1 0)))
+      (need (<= (cdr ix) end) "Wasm export index truncated")
+      (wasm-parse-exports b (cdr ix) end (- rem 1) (cons nm acc)))))
+
+;; Walk every section of a Wasm binary, enforcing canonical order, 0 imports, and stripped metadata.
+(def- wasm-walk-sections ((b str) (p i64) (last-rank i64) (allow-name bool) (exps (list str))) -> (list str)
+  (let ((n (len b)))
+    (if (= p n)
+      exps
+      (let* ((id (byte b p))
+             (rk (wasm-sec-rank id))
+             (_ (need (>= rk 0) (cat "unknown Wasm section id=" (str id))))
+             (sz (wasm-u32-leb b (+ p 1) 1 0))
+             (body (cdr sz))
+             (end (+ body (car sz)))
+             (_ (need (<= end n) "truncated Wasm section")))
+        (cond
+          ((= id 0)
+           (let* ((nl (wasm-u32-leb b body 1 0))
+                  (ns (cdr nl))
+                  (ne (+ ns (car nl)))
+                  (_ (need (<= ne end) "truncated Wasm custom section name"))
+                  (cname (sub b ns ne)))
+             (need (not (equal cname "producers")) "forbidden Wasm custom section: producers")
+             (need (not (equal cname "sourceMappingURL")) "forbidden Wasm custom section: sourceMappingURL")
+             (need (or allow-name (not (equal cname "name"))) "unexpected unstripped Wasm custom section: name")
+             (wasm-walk-sections b end last-rank allow-name exps)))
+          ((= id 2)
+           (let ((cnt (wasm-u32-leb b body 1 0)))
+             (need (= (car cnt) 0) (cat "Wasm module must have 0 imports (found " (str (car cnt)) ")"))
+             (need (= (cdr cnt) end) "Wasm import section trailing bytes")
+             (need (> rk last-rank) "out-of-order Wasm import section")
+             (wasm-walk-sections b end rk allow-name exps)))
+          ((= id 7)
+           (need (> rk last-rank) "out-of-order Wasm export section")
+           (let* ((cnt (wasm-u32-leb b body 1 0))
+                  (parsed (wasm-parse-exports b (cdr cnt) end (car cnt) exps)))
+             (wasm-walk-sections b end rk allow-name parsed)))
+          (t
+           (need (> rk last-rank) (cat "out-of-order Wasm section id=" (str id)))
+           (wasm-walk-sections b end rk allow-name exps)))))))
+
+;; Reject forbidden provenance or internal substrings anywhere in a published binary.
+(def- check-no-provenance ((path str) (b str) (pats (list str))) -> bool
+  (if (null pats)
+    t
+    (progn
+      (need (not (s/contains b (car pats))) (cat "forbidden provenance string '" (car pats) "' in " path))
+      (check-no-provenance path b (cdr pats)))))
+
+;; Assert every required export exists and every forbidden export is absent.
+(def- check-export-lists ((path str) (exps (list str)) (req (list str)) (forbid (list str))) -> bool
+  (cond
+    ((not (null req))
+     (need (str-in-list (car req) exps) (cat path " missing required export: " (car req)))
+     (check-export-lists path exps (cdr req) forbid))
+    ((not (null forbid))
+     (need (not (str-in-list (car forbid) exps)) (cat path " exports forbidden symbol: " (car forbid)))
+     (check-export-lists path exps nil (cdr forbid)))
+    (t t)))
+
+;; Fail-closed Wasm32 post-build gate: magic/version, canonical sections, 0 imports, stripped metadata, exports, and 0 provenance.
+(def- verify-wasm-file ((path str) (allow-name bool) (req-exps (list str)) (forbid-exps (list str)))
+  -> bool (!fs-ro !try)
+  (let* ((b (read-file path))
+         (n (len b)))
+    (need (and (>= n 8) (= (byte b 0) 0) (equal (sub b 1 4) "asm")
+               (= (byte b 4) 1) (= (byte b 5) 0) (= (byte b 6) 0) (= (byte b 7) 0))
+      (cat "invalid Wasm magic/version in " path))
+    (let ((exps (wasm-walk-sections b 8 0 allow-name nil)))
+      (check-export-lists path exps req-exps forbid-exps)
+      (check-no-provenance path b
+        (list "ssh://" "git@" "/home/" "/Users/" "/data/" "llvm-project" "clang")))))
 
 ;; Measure gzip-9 byte size of a file on disk.
 (def- gz-bytes ((path str)) -> i64 !exec
@@ -84,9 +199,11 @@
          (out-assets (cat out-dir "/assets"))
          (out-brand (cat out-dir "/assets/brand"))
          (out-packs (cat out-dir "/packs"))
-         (alien-bin (let ((b (cat root "/build/alien"))) (if (sh/file-p b) b "alien")))
-         (alien-run (let ((b (cat root "/build/alien-run"))) (if (sh/file-p b) b "alien-run")))
-         (play-js (list "playground_packs.mjs"
+         (alien-bin (cat root "/build/alien"))
+         (alien-run (cat root "/build/alien-run"))
+         (_ (need (and (sh/file-p alien-bin) (sh/file-p alien-run))
+              "build/alien and build/alien-run must exist (run make build/alien build/alien-run; no stale PATH fallback)"))
+         (play-js (list "playground_wasm_rt.mjs" "playground_packs.mjs"
                         "playground_wh_worker.mjs" "playground_ml_worker.mjs" "playground_llm_worker.mjs"
                         "playground_wh_client.mjs" "playground_engine.mjs"
                         "playground_editor.mjs"
@@ -180,6 +297,22 @@
     (copy-files pic-assets out-assets photos)
     (stage-all-packs packs-src out-packs)
     (need (sh/write-atomic (cat out-dir "/.nojekyll") "" 420) "write .nojekyll failed")
+    ;; 9. Fail-closed Wasm32 post-build gate across all 7 binaries (0 imports, canonical sections, stripped metadata, required exports, 0 provenance)
+    (verify-wasm-file (cat out-dir "/alien_touch_vm_dev.wasm") t
+      (list "memory" "am_wasm_init" "am_wasm_hot_reload") nil)
+    (verify-wasm-file (cat out-dir "/alien_touch_compiler.wasm") nil
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ambc_compile" "ambc_schema_hash") nil)
+    (verify-wasm-file (cat out-dir "/alienpic_backend.wasm") nil
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "backend_seed" "backend_handle" "backend_check" "backend_compact") nil)
+    (verify-wasm-file (cat out-dir "/alienpic_warehouse.wasm") nil
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "wh_query_aql" "wh_summary_fast" "wh_validate_import" "wh_extract_ml_split") nil)
+    (verify-wasm-file (cat out-dir "/alienpic_ml.wasm") nil
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "ml_validate_pack" "ml_train_step" "ml_eval_split" "ml_score_online") nil)
+    (verify-wasm-file (cat out-dir "/alienpic_llm.wasm") nil
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "llm_validate_pack" "llm_generate" "llm_parity_check") nil)
+    (verify-wasm-file (cat out-dir "/alien_os.wasm") nil
+      (list "memory" "alien_wasm_alloc" "alien_wasm_free" "os_k_boot" "os_k_exec" "os_k_read")
+      (list "os_step_json" "os_boot_json"))
     (let* ((vm-gz (gz-bytes (cat out-dir "/alien_touch_vm_dev.wasm")))
            (cmp-gz (gz-bytes (cat out-dir "/alien_touch_compiler.wasm")))
            (be-gz (gz-bytes (cat out-dir "/alienpic_backend.wasm")))
