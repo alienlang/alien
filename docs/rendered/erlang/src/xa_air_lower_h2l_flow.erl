@@ -2583,7 +2583,15 @@ xa_air_h2l_insts_loop(Insts, I, N, Valtbl, Blocks, St) ->
     case (I >= N) of
         true -> St;
         false ->
-            Ins = xa_air_h2l_maybe_fxuse_inst(al_at(Insts, I), Insts, I, N, Valtbl, Blocks, St),
+            Ins0 = al_at(Insts, I),
+            Op0 = case (is_tuple(Ins0) andalso element(1, Ins0) =:= al_vec) of
+                true -> al_at(Ins0, 2);
+                false -> xa_air_inst_op(Ins0)
+            end,
+            Ins = case ((Op0 =:= "call.rt") orelse (Op0 =:= 'call.rt')) of
+                true -> xa_air_h2l_maybe_fxuse_inst(Ins0, Insts, I, N, Valtbl, Blocks, St);
+                false -> Ins0
+            end,
             xa_air_h2l_insts_loop(
                 Insts,
                 al_wrap((I + 1)),
@@ -2667,15 +2675,18 @@ xa_air_h2l_fp_mat_vt(Ps, Subst, Valtbl) ->
 %% `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
 xa_air_h2l_blks_loop_term(Blocks, B, Nb, Valtbl, Bvt, Fp, Up, Seed, Insts, Term, St1, St) ->
     St2 = xa_air_h2l_vs_leave(B, xa_air_h2l_insts_loop(Insts, 0, al_len(Insts), Bvt, Blocks, St1)),
+    Sub2 = xa_air_h2l_st_subst(St2),
     Nterm = case (Term =:= nil orelse Term =:= []) of
         true -> nil;
-        false ->
-            xa_air_mk_term(
-                xa_air_term_op(Term),
-                xa_air_h2l_subst_ops(xa_air_term_args(Term), xa_air_h2l_st_subst(St2)),
-                xa_air_term_src(Term),
-                xa_air_term_attrs(Term)
-            )
+        false -> case (al_len(Sub2) =:= 0) of
+            true -> Term;
+            false -> Targs = xa_air_term_args(Term),
+            Ntargs = xa_air_h2l_subst_ops(Targs, Sub2),
+            case (Ntargs =:= Targs) of
+                true -> Term;
+                false -> xa_air_mk_term(xa_air_term_op(Term), Ntargs, xa_air_term_src(Term), xa_air_term_attrs(Term))
+            end
+        end
     end,
     xa_air_h2l_blks_loop(
         Blocks,
@@ -3510,12 +3521,26 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
         true -> al_cons([Avail, Ml, Plain], Acc);
         false ->
             Ins = al_at(Insts, I),
-            Op0 = xa_air_inst_op(Ins),
+            Isv = (is_tuple(Ins) andalso element(1, Ins) =:= al_vec),
+            Op0 = case al_truthy(Isv) of
+                true -> al_at(Ins, 2);
+                false -> xa_air_inst_op(Ins)
+            end,
             Op = case is_list(Op0) of
                 true -> Op0;
                 false -> al_str(Op0)
             end,
-            D = xa_air_h2l_vs_desc(Op, Ins, Subst, Valtbl, Blocks),
+            C0 = case (al_len(Op) > 0) of
+                true -> al_at(Op, 0);
+                false -> 0
+            end,
+            D = case (((C0 =:= 99) andalso (Op =:= "call.rt")) orelse
+                ((C0 =:= 104) andalso
+                    (al_len(Op) >= 6) andalso
+                    (al_truthy(string_eq_at(Op, 0, "h.vec.")) orelse (Op =:= "h.str.len")))) of
+                true -> xa_air_h2l_vs_desc(Op, Ins, Subst, Valtbl, Blocks);
+                false -> nil
+            end,
             case (D =:= nil orelse D =:= []) of
                 true ->
                     Vl = case (al_truthy(CseOk) andalso (al_len(Vne) > 0)) of
@@ -3528,6 +3553,10 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                     end,
                     case (not (Fwd =:= nil orelse Fwd =:= [])) of
                         true ->
+                            Dsts = case al_truthy(Isv) of
+                                true -> al_at(Ins, 1);
+                                false -> xa_air_inst_dsts(Ins)
+                            end,
                             xa_air_h2l_vs_insts(
                                 Insts,
                                 al_wrap((I + 1)),
@@ -3542,7 +3571,7 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                 Plain,
                                 Vne,
                                 al_vec([
-                                    xa_sb_put(al_car(al_car(xa_air_inst_dsts(Ins))), Fwd, al_at(Acc, 0)),
+                                    xa_sb_put(al_car(al_car(Dsts)), Fwd, al_at(Acc, 0)),
                                     al_at(Acc, 1),
                                     al_at(Acc, 2),
                                     al_at(Acc, 3),
@@ -3557,16 +3586,36 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                 true -> nil;
                                 false -> xa_air_h2l_vs_cmp_truth(Op, Ins, Valtbl, Blocks, Lenof, Ml)
                             end,
-                            Dsts = xa_air_inst_dsts(Ins),
-                            Args = xa_air_inst_args(Ins),
-                            IsConstVec = ((Op =:= "h.const") andalso
-                                (is_list(Dsts) andalso Dsts =/= []) andalso
-                                al_null(al_cdr(Dsts)) andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') andalso
-                                (xa_sb_get_val(al_str(xa_air_v_op_arg1(al_car(Args))), DataMap) =:= "vec")),
+                            IsHc = ((C0 =:= 104) andalso (Op =:= "h.const")),
+                            IsConstVec = case al_truthy(IsHc) of
+                                true ->
+                                    begin
+                                        Dsts_1 = case al_truthy(Isv) of
+                                            true -> al_at(Ins, 1);
+                                            false -> xa_air_inst_dsts(Ins)
+                                        end,
+                                        Args = case al_truthy(Isv) of
+                                            true -> al_at(Ins, 3);
+                                            false -> xa_air_inst_args(Ins)
+                                        end,
+                                        ((is_list(Dsts_1) andalso Dsts_1 =/= []) andalso
+                                            al_null(al_cdr(Dsts_1)) andalso
+                                            (is_list(Args) andalso Args =/= []) andalso
+                                            (xa_air_v_op_tag(al_car(Args)) =:= 'imm-data') andalso
+                                            (xa_sb_get_val(al_str(xa_air_v_op_arg1(al_car(Args))), DataMap) =:= "vec"))
+                                    end;
+                                false -> nil
+                            end,
                             Nplain = case al_truthy(IsConstVec) of
-                                true -> xa_sb_put(al_car(al_car(Dsts)), true, Plain);
+                                true ->
+                                    xa_sb_put(
+                                        al_car(al_car(case al_truthy(Isv) of
+                                            true -> al_at(Ins, 1);
+                                            false -> xa_air_inst_dsts(Ins)
+                                        end)),
+                                        true,
+                                        Plain
+                                    );
                                 false -> Plain
                             end,
                             Nvne = case ((al_len(Vne) > 0) andalso al_truthy(xa_air_h2l_vs_call_clobbers_p(Ins))) of
@@ -3578,7 +3627,15 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                 false -> xa_air_h2l_vs_dyn_vec_root(Ins, Subst)
                             end,
                             Pi = case ((not (Dr =:= nil orelse Dr =:= [])) andalso al_truthy(xa_sb_has_p(Dr, Nplain))) of
-                                true -> xa_sb_put(al_car(al_car(Dsts)), true, al_at(Acc, 4));
+                                true ->
+                                    xa_sb_put(
+                                        al_car(al_car(case al_truthy(Isv) of
+                                            true -> al_at(Ins, 1);
+                                            false -> xa_air_inst_dsts(Ins)
+                                        end)),
+                                        true,
+                                        al_at(Acc, 4)
+                                    );
                                 false -> al_at(Acc, 4)
                             end,
                             Nacc = case ((Ct =:= nil orelse Ct =:= []) andalso (Pi =:= al_at(Acc, 4))) of
@@ -3590,29 +3647,97 @@ xa_air_h2l_vs_insts(Insts, I, N, Subst, Valtbl, Blocks, DataMap, CseOk, Avail, M
                                         al_at(Acc, 2),
                                         case (Ct =:= nil orelse Ct =:= []) of
                                             true -> al_at(Acc, 3);
-                                            false -> xa_sb_put(al_car(al_car(Dsts)), Ct, al_at(Acc, 3))
+                                            false ->
+                                                xa_sb_put(
+                                                    al_car(al_car(case al_truthy(Isv) of
+                                                        true -> al_at(Ins, 1);
+                                                        false -> xa_air_inst_dsts(Ins)
+                                                    end)),
+                                                    Ct,
+                                                    al_at(Acc, 3)
+                                                )
                                         end,
                                         Pi,
                                         al_at(Acc, 5),
                                         al_at(Acc, 6)
                                     ])
                             end,
-                            Bi = xa_air_h2l_bce_inst(Op, Ins, Subst, Valtbl, Blocks, Ml, Nacc),
-                            xa_air_h2l_vs_insts(
-                                Insts,
-                                al_wrap((I + 1)),
-                                N,
-                                Subst,
-                                Valtbl,
-                                Blocks,
-                                DataMap,
-                                CseOk,
-                                Avail,
-                                al_car(Bi),
-                                Nplain,
-                                Nvne,
-                                al_cdr(Bi)
-                            )
+                            case ((C0 =:= 104) andalso ((Op =:= "h.fx.add") orelse (Op =:= "h.add"))) of
+                                true -> Ml1 = xa_air_wproof_lin_add_off(
+                                    Op,
+                                    Ins,
+                                    Subst,
+                                    Valtbl,
+                                    Blocks,
+                                    xa_air_h2l_bce_add_fact(Op, Ins, Subst, Valtbl, Blocks, Ml)
+                                ),
+                                xa_air_h2l_vs_insts(
+                                    Insts,
+                                    al_wrap((I + 1)),
+                                    N,
+                                    Subst,
+                                    Valtbl,
+                                    Blocks,
+                                    DataMap,
+                                    CseOk,
+                                    Avail,
+                                    Ml1,
+                                    Nplain,
+                                    Nvne,
+                                    Nacc
+                                );
+                                false -> case (((C0 =:= 104) andalso ((Op =:= "h.vec.ref") orelse (Op =:= "h.str.byte"))) orelse
+                                    ((C0 =:= 99) andalso (Op =:= "call.rt"))) of
+                                    true -> Vr = xa_air_h2l_bce_var_read(Op, Ins, Subst, Valtbl, Blocks),
+                                    Nacc2 = case ((not (Vr =:= nil orelse Vr =:= [])) andalso
+                                        al_truthy(xa_air_h2l_bce_inb_p(al_car(Vr), al_cdr(Vr), Ml))) of
+                                        true ->
+                                            vec_set(
+                                                Nacc,
+                                                1,
+                                                xa_sb_put(
+                                                    al_car(al_car(case al_truthy(Isv) of
+                                                        true -> al_at(Ins, 1);
+                                                        false -> xa_air_inst_dsts(Ins)
+                                                    end)),
+                                                    true,
+                                                    al_at(Nacc, 1)
+                                                )
+                                            );
+                                        false -> Nacc
+                                    end,
+                                    xa_air_h2l_vs_insts(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        Subst,
+                                        Valtbl,
+                                        Blocks,
+                                        DataMap,
+                                        CseOk,
+                                        Avail,
+                                        Ml,
+                                        Nplain,
+                                        Nvne,
+                                        Nacc2
+                                    );
+                                    false -> xa_air_h2l_vs_insts(
+                                        Insts,
+                                        al_wrap((I + 1)),
+                                        N,
+                                        Subst,
+                                        Valtbl,
+                                        Blocks,
+                                        DataMap,
+                                        CseOk,
+                                        Avail,
+                                        Ml,
+                                        Nplain,
+                                        Nvne,
+                                        Nacc
+                                    )
+                                end
+                            end
                     end;
                 false ->
                     Tag = al_nth(0, D),

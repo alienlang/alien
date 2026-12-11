@@ -3480,20 +3480,36 @@ func xaGtypQuoteContElem(_ fr: Any?, _ rem: Any?, _ val: Any?, _ dyn: Any?) -> A
     let todo = nth(5, fr)
     let nrm = nth(6, fr)
     let wasHet = acc == "__het__"
-    let sval = ((acc == "init" || wasHet != nil || val == nil) ? nil : xaGtypStripVecTp(val))
+    let sval = ({
+        if (acc == "init" || wasHet != nil || val == nil) {
+            return nil
+        } else if stringp(val) {
+            return val
+        } else {
+            return xaGtypStripVecTp(val)
+        }
+    }())
     if (sval != nil && sval == acc) {
         let hr = ((hds == "bad" || xaGtypOrMemberP(val, hds) != nil) ? (hds, hn) : xaGtypQuoteAddHdsRaw(val, dyn.0, hds, hn))
         return xaGtypQuoteElemNext(acc, hasany, hr.0, hr.1, todo, rem, dyn, nrm)
     } else {
         let subst = dyn.0
-        let d2 = (wasHet != nil ? nil : xaGtypQuoteWd(val, subst))
+        let d2 = ({
+            if wasHet != nil {
+                return nil
+            } else if stringp(val) {
+                return val
+            } else {
+                return xaGtypQuoteWd(val, subst)
+            }
+        }())
         if (!(wasHet != nil) &&
             !(acc == "init") &&
             acc != nil &&
             !(acc == "__err__") &&
             d2 == acc &&
             ((pairp(nrm) && nrm.0 == subst) || xaGtypQuoteWd(acc, subst) == acc)) {
-            let hr = xaGtypQuoteAddHdsRaw(val, subst, hds, hn)
+            let hr = (hds == "bad" ? ("bad", hn) : xaGtypQuoteAddHdsRaw(val, subst, hds, hn))
             return xaGtypQuoteElemNext(acc, hasany, hr.0, hr.1, todo, rem, dyn, [subst])
         } else {
             return xaGtypQuoteJoinElem(
@@ -3522,6 +3538,8 @@ func xaGtypQuoteJoinElem(_ acc: Any?, _ hasany: Any?, _ hds: Any?, _ hn: Any?, _
         if nacc == "__het__" {
             let h0 = ((wasHet != nil || hds == "bad" || xaGtypQuoteCloseHds(hds, dyn1.0) != nil) ? hds : "bad")
             return xaGtypQuoteAddHds(val, dyn1.0, h0, hn)
+        } else if hds == "bad" {
+            return ("bad", hn)
         } else {
             return xaGtypQuoteAddHdsRaw(val, dyn1.0, hds, hn)
         }

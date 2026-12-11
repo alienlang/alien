@@ -1045,7 +1045,9 @@ func i64TtlDispatch(tab []int64, tn []int32, w []int64, cmd EtsI64Cmd, nowNs int
 		} else {
 			nms := func() any { if (nowNs > 0) { return nowMs }; return alWrap(alDiv(sysTimeNs(), 1000000)) }()
 			var w1 []int64 = wh.wheelAdvance(w, nms) // !unique
-			return i64TtlPut(tab, tn, w1, key, val, true, i64CalcExp(nms, ttlMs), from, ref_2)
+			wcur := wh.wheelCur(w1)
+			effMs := func() any { if (nms < wcur) { return wcur }; return nms }()
+			return i64TtlPut(tab, tn, w1, key, val, true, i64CalcExp(effMs, ttlMs), from, ref_2)
 		}
 	}
 	if __xar_v, ok := __xar_m.(EtsI64CmdGet); ok {

@@ -4726,12 +4726,15 @@ pub fn xa_air_h2l_check_known_p(kind: Val, x_op: Val, kmap: Val) -> Val {
 
 /// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
-    let dsts = xa_air_inst_dsts(ins);
-    let op0 = xa_air_inst_op(ins);
+    let isv = vecp(ins);
+    let dsts = (if al_truthy(&(isv)) { ins[1] } else { xa_air_inst_dsts(ins) });
+    let op0 = (if al_truthy(&(isv)) { ins[2] } else { xa_air_inst_op(ins) });
     let op = (if stringp(op0) { op0 } else { op0.to_string() });
-    let src = xa_air_inst_src(ins);
-    let st0 = xa_air_h2l_st_set_src(st, src);
-    let action = xa_air_h2l_vs_action(dsts, xa_air_h2l_st_vs(st0));
+    let src = (if al_truthy(&(isv)) { ins[5] } else { xa_air_inst_src(ins) });
+    let c0st = st[5];
+    let st0 = (if al_eq(c0st[3], src) { st } else { xa_air_h2l_st_set_src(st, src) });
+    let vs = xa_air_h2l_st_vs(st0);
+    let action = (if vs.is_none() { None } else { xa_air_h2l_vs_action(dsts, vs) });
     if al_eq(action, sym("skip")) {
         st0
     } else if (!action.is_none()) {
@@ -4744,35 +4747,66 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
             st0
         )
     } else {
-        let orig_args = xa_air_inst_args(ins);
-        let subst = xa_air_h2l_st_subst(st0);
+        let orig_args = (if al_truthy(&(isv)) { ins[3] } else { xa_air_inst_args(ins) });
+        let subst = st0[5][2];
         let args = if (orig_args.is_none() || (subst.len() == 0)) {
             orig_args
         } else {
             xa_air_h2l_subst_scan(orig_args, orig_args, subst)
         };
-        if (op == "h.const") {
-            xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0))
-        } else if ((op == "call") &&
-            (!(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0)).is_none())) {
-            xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0), dsts, args, xa_air_inst_attrs(ins), st0)
-        } else if (al_truthy(&(string_eq_at(op, 0, "l."))) || (op == "call") || (op == "call.clo")) {
-            let a0 = xa_air_inst_attrs(ins);
-            let a1 = if ((op == "call") && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
-                xa_air_h2l_drop_attr(a0, "bmask")
+        let c0 = (if (op.len() > 0) { al_at(op, 0) } else { 0 });
+        if ((c0 == 104) && (op == "h.const")) {
+            let st1 = xa_air_h2l_emit_inst(ins, st0);
+            if (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-data"))) {
+                xa_air_h2l_f64_const_raw(dsts, args, st1)
             } else {
-                a0
-            };
+                st1
+            }
+        } else if ((c0 == 99) && (op == "call")) {
+            let a0 = (if al_truthy(&(isv)) { ins[6] } else { xa_air_inst_attrs(ins) });
+            let gc = xa_air_h2l_getor_callee(args, dsts, a0, valtbl, blocks, st0);
+            if (!gc.is_none()) {
+                xa_air_h2l_lower_get_or(gc, dsts, args, a0, st0)
+            } else {
+                let a1 = if ((!a0.is_none()) && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
+                    xa_air_h2l_drop_attr(a0, "bmask")
+                } else {
+                    a0
+                };
+                xa_air_h2l_emit_inst(
+                    if (al_eq(args, orig_args) && al_eq(a1, a0)) {
+                        ins
+                    } else {
+                        xa_air_mk_inst(
+                            dsts,
+                            op0,
+                            args,
+                            (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) }),
+                            src,
+                            a1
+                        )
+                    },
+                    st0
+                )
+            }
+        } else if (((c0 == 108) && al_truthy(&(string_eq_at(op, 0, "l.")))) || ((c0 == 99) && (op == "call.clo"))) {
             xa_air_h2l_emit_inst(
-                if (al_eq(args, orig_args) && al_eq(a1, a0)) {
+                if al_eq(args, orig_args) {
                     ins
                 } else {
-                    xa_air_mk_inst(dsts, op0, args, xa_air_inst_facts(ins), src, a1)
+                    xa_air_mk_inst(
+                        dsts,
+                        op0,
+                        args,
+                        (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) }),
+                        src,
+                        (if al_truthy(&(isv)) { ins[6] } else { xa_air_inst_attrs(ins) })
+                    )
                 },
                 st0
             )
         } else {
-            xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, xa_air_inst_facts(ins), src, xa_air_inst_attrs(ins), subst, valtbl, blocks, st0)
+            xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, (if al_truthy(&(isv)) { ins[4] } else { xa_air_inst_facts(ins) }), src, (if al_truthy(&(isv)) { ins[6] } else { xa_air_inst_attrs(ins) }), subst, valtbl, blocks, st0)
         }
     }
 }

@@ -3637,7 +3637,12 @@ private fun xaAcrRtAbiSpawnPublish(): Any? {
                             "i64",
                             listOf(
                                 "if",
-                                listOf("or", "sim_main", listOf("==", "w", "cur_w")),
+                                listOf(
+                                    "or",
+                                    "sim_main",
+                                    listOf("==", "w", "cur_w"),
+                                    listOf("==", listOf("load-acq", "i64", listOf("i64->ptr", "w"), 176L), 0L)
+                                ),
                                 0L,
                                 listOf("call", "rt_acr_claim_worker_wake_ex", "w")
                             )
@@ -3651,22 +3656,9 @@ private fun xaAcrRtAbiSpawnPublish(): Any? {
                             "and",
                             listOf("or", listOf(">", "ql", 1L), listOf("==", "wake", 0L)),
                             listOf(
-                                "or",
-                                listOf(
-                                    "!=",
-                                    listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
-                                    0L
-                                ),
-                                listOf(
-                                    "if",
-                                    listOf(
-                                        ">",
-                                        listOf("load", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_live_actors")), 0L),
-                                        256L
-                                    ),
-                                    listOf("or", listOf("<=", "ql", 2L), listOf("==", listOf("and", "ql", 255L), 0L)),
-                                    listOf("or", listOf("<=", "ql", 4L), listOf("==", listOf("and", "ql", 15L), 0L))
-                                )
+                                "!=",
+                                listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "acr_idle_sleepers")), 0L),
+                                0L
                             )
                         ),
                         listOf("call-void", "rt_acr_wake_sleeping_peer", "w")

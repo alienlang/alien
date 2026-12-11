@@ -1435,12 +1435,13 @@
     (reverse acc)
     (xa-air-wproof-final-loop (cdr fns) dk (cons (xa-air-wproof-mark-final (xa-air-opt-h-fn-dk (car fns) dk)) acc))))
 
-;; Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+;; Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 (def xa-air-wproof-final-h (fns dk)
   (let ((n (xa-list-len fns)))
     (if (fx< n 24)
       (xa-air-wproof-final-loop fns dk nil)
-      (let ((res (pmap-vec xa-air-wproof-final-chunk (xa-air-opt-hl-split-loop fns 0 8 (fx/ n 8) (fxmod n 8) dk nil))))
+      (let* ((nw (if (fx>= n 128) 16 8))
+             (res (pmap-vec xa-air-wproof-final-chunk (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) dk nil))))
         (xa-air-opt-hl-merge-loop res 0 (vec-len res) nil)))))
 
 ;; W3 rounds starting from Stage-A `sl-w` and `tw0`, computing site lists only for twins not already in `sl-w`.
@@ -1468,8 +1469,7 @@
          (sfs (nth 2 sp)))
     (if (null wcs)
       (cons fns data-kinds)
-      (let* ((fin-a (xa-air-wproof-final-h stg data-kinds))
-             (fin-m0 (xa-air-wproof-fn-map-u fin-a (map)))
+      (let* ((fin-m0 (xa-air-wproof-final-h-map stg data-kinds (map)))
              (nm (if (null sfs) (map) (xa-air-wproof-needs-map (xa-air-wproof-lookup-fns sfs fin-m0 nil) (map))))
              (sl-w (xa-air-wproof-site-lists (xa-air-wproof-lookup-fns wcs fin-m0 nil) fm0 nm nil))
              (em (xa-air-wproof-entry-facts sl-w (map))))
@@ -1477,12 +1477,12 @@
           (cons (if keep-fin (xa-air-wproof-merge-final fns fin-m0 nil) fns) data-kinds)
           (let* ((eks (xa-air-wproof-free-keys (map-keys em) fm0 nil))
                  (pc (xa-air-wproof-pick-cands eks fm0 fin-m0 nil))
-                 (fin-m1 (if (null pc) fin-m0 (xa-air-wproof-fn-map-add (xa-air-wproof-final-h pc data-kinds) fin-m0)))
+                 (fin-m1 (if (null pc) fin-m0 (xa-air-wproof-final-h-map pc data-kinds fin-m0)))
                  (tw0 (xa-air-wproof-pick-twins eks em fin-m1 data-kinds (map))))
             (if (fx= (map-len tw0) 0)
               (cons (if keep-fin (xa-air-wproof-merge-final fns fin-m1 nil) fns) data-kinds)
               (let* ((rest (xa-air-wproof-unfinalized fns fin-m1 nil))
-                     (fin-m2 (if (null rest) fin-m1 (xa-air-wproof-fn-map-add (xa-air-wproof-final-h rest data-kinds) fin-m1)))
+                     (fin-m2 (if (null rest) fin-m1 (xa-air-wproof-final-h-map rest data-kinds fin-m1)))
                      (fns1 (xa-air-wproof-merge-final fns fin-m2 nil))
                      (wr (xa-air-wproof-w3-rounds-inc sl-w (xa-air-wproof-sl-keys sl-w (map)) fin-m2 data-kinds tw0 4 nm))
                      (tw (car wr))

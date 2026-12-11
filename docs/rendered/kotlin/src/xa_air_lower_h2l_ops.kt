@@ -4615,12 +4615,15 @@ fun xaAirH2lCheckKnownP(kind: Any?, xOp: Any?, kmap: Any?): Any? {
 
 // Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
-    val dsts = xaAirInstDsts(ins)
-    val op0 = xaAirInstOp(ins)
+    val isv = vecp(ins)
+    val dsts = if (isv != null) ins[1] else xaAirInstDsts(ins)
+    val op0 = if (isv != null) ins[2] else xaAirInstOp(ins)
     val op = if (stringp(op0)) op0 else op0.toString()
-    val src = xaAirInstSrc(ins)
-    val st0 = xaAirH2lStSetSrc(st, src)
-    val action = xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
+    val src = if (isv != null) ins[5] else xaAirInstSrc(ins)
+    val c0st = st[5]
+    val st0 = if (c0st[3] == src) st else xaAirH2lStSetSrc(st, src)
+    val vs = xaAirH2lStVs(st0)
+    val action = if (vs == null) null else xaAirH2lVsAction(dsts, vs)
     when {
         action == "skip" -> {
             return st0
@@ -4636,28 +4639,48 @@ fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
             )
         }
         else -> {
-            val origArgs = xaAirInstArgs(ins)
-            val subst = xaAirH2lStSubst(st0)
+            val origArgs = if (isv != null) ins[3] else xaAirInstArgs(ins)
+            val subst = st0[5][2]
             val args = if (origArgs == null || subst.size == 0L) origArgs else xaAirH2lSubstScan(origArgs, origArgs, subst)
+            val c0 = if (op.size > 0L) charCodeAt(op, 0L) else 0L
             when {
-                op == "h.const" -> {
-                    return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
+                (c0 == 104L && op == "h.const") -> {
+                    val st1 = xaAirH2lEmitInst(ins, st0)
+                    if (pairp(args) && xaAirVOpTag(args.first) == "imm-data") {
+                        return xaAirH2lF64ConstRaw(dsts, args, st1)
+                    } else {
+                        return st1
+                    }
                 }
-                (op == "call" &&
-                    (xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0)) != null) -> {
-                    return xaAirH2lLowerGetOr(
-                        xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0),
-                        dsts,
-                        args,
-                        xaAirInstAttrs(ins),
-                        st0
-                    )
+                (c0 == 99L && op == "call") -> {
+                    val a0 = if (isv != null) ins[6] else xaAirInstAttrs(ins)
+                    val gc = xaAirH2lGetorCallee(args, dsts, a0, valtbl, blocks, st0)
+                    if (gc != null) {
+                        return xaAirH2lLowerGetOr(gc, dsts, args, a0, st0)
+                    } else {
+                        val a1 = if (a0 != null && (xaAirVGetAttr(a0, "bmask")) != null) xaAirH2lDropAttr(a0, "bmask") else a0
+                        return xaAirH2lEmitInst(
+                            if (args == origArgs && a1 == a0) ins else xaAirMkInst(dsts, op0, args, if (isv != null) ins[4] else xaAirInstFacts(ins), src, a1),
+                            st0
+                        )
+                    }
                 }
-                (stringEqAt(op, 0L, "l.") != null || op == "call" || op == "call.clo") -> {
-                    val a0 = xaAirInstAttrs(ins)
-                    val a1 = if (op == "call" && (xaAirVGetAttr(a0, "bmask")) != null) xaAirH2lDropAttr(a0, "bmask") else a0
+                ((c0 == 108L && stringEqAt(op, 0L, "l.") != null) || (c0 == 99L && op == "call.clo")) -> {
                     return xaAirH2lEmitInst(
-                        if (args == origArgs && a1 == a0) ins else xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1),
+                        run {
+                            if (args == origArgs) {
+                                ins
+                            } else {
+                                xaAirMkInst(
+                                    dsts,
+                                    op0,
+                                    args,
+                                    if (isv != null) ins[4] else xaAirInstFacts(ins),
+                                    src,
+                                    if (isv != null) ins[6] else xaAirInstAttrs(ins)
+                                )
+                            }
+                        },
                         st0
                     )
                 }
@@ -4669,9 +4692,9 @@ fun xaAirH2lInst(ins: Any?, valtbl: Any?, blocks: Any?, st: Any?): Any? {
                         dsts,
                         origArgs,
                         args,
-                        xaAirInstFacts(ins),
+                        if (isv != null) ins[4] else xaAirInstFacts(ins),
                         src,
-                        xaAirInstAttrs(ins),
+                        if (isv != null) ins[6] else xaAirInstAttrs(ins),
                         subst,
                         valtbl,
                         blocks,

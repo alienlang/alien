@@ -29,6 +29,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN,
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if (a is b or a == b) else None
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
     return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
@@ -1672,7 +1675,13 @@ def xa_air_h2l_insts_loop(insts, i, n, valtbl, blocks, st):
     if (i >= n):
         return st
     else:
-        ins = xa_air_h2l_maybe_fxuse_inst(al_vec_ref(insts, i), insts, i, n, valtbl, blocks, st)
+        ins0 = al_vec_ref(insts, i)
+        op0 = (ins0[2] if vecp(ins0) else xa_air_inst_op(ins0))
+        ins = (
+            xa_air_h2l_maybe_fxuse_inst(ins0, insts, i, n, valtbl, blocks, st)
+            if (al_equal(op0, "call.rt") or al_eq(op0, sym("call.rt")))
+            else ins0
+        )
         return xa_air_h2l_insts_loop(insts, al_wrap((i + 1)), n, valtbl, blocks, xa_air_h2l_inst(ins, valtbl, blocks, st))
 
 # Lower every basic block of a function from AIR-H to AIR-L, resetting `f64-unbox-map` per block (to the raw
@@ -1723,16 +1732,18 @@ def xa_air_h2l_fp_mat_vt(ps, subst, valtbl):
 # `bvt` is the value table for this block's instructions (`valtbl` plus any re-boxed parameter).
 def xa_air_h2l_blks_loop_term(blocks, b, nb, valtbl, bvt, fp, up, seed, insts, term, st1, st):
     st2 = xa_air_h2l_vs_leave(b, xa_air_h2l_insts_loop(insts, 0, al_len(insts), bvt, blocks, st1))
-    nterm = (
-        None
-        if (term is None)
-        else xa_air_mk_term(
-            xa_air_term_op(term),
-            xa_air_h2l_subst_ops(xa_air_term_args(term), xa_air_h2l_st_subst(st2)),
-            xa_air_term_src(term),
-            xa_air_term_attrs(term)
-        )
-    )
+    sub2 = xa_air_h2l_st_subst(st2)
+    nterm = (None if (term is None) else (term if al_num_eq(al_len(sub2), 0) else (
+        lambda targs:
+            (
+                lambda ntargs:
+                    (
+                        term
+                        if al_eq(ntargs, targs)
+                        else xa_air_mk_term(xa_air_term_op(term), ntargs, xa_air_term_src(term), xa_air_term_attrs(term))
+                    )
+            )(xa_air_h2l_subst_ops(targs, sub2))
+    )(xa_air_term_args(term))))
     return xa_air_h2l_blks_loop(blocks, al_wrap((b + 1)), nb, valtbl, fp, up, seed, xa_air_h2l_st_set_subst(
         xa_word_u64_close_both(nterm, fp, up, valtbl, blocks, st2),
         xa_air_h2l_st_subst(st)
@@ -2382,22 +2393,24 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
         return cons([avail, ml, plain], acc)
     else:
         ins = al_vec_ref(insts, i)
-        op0 = xa_air_inst_op(ins)
+        isv = vecp(ins)
+        op0 = (ins[2] if al_truthy(isv) else xa_air_inst_op(ins))
         op = (op0 if stringp(op0) else str(op0))
-        d = xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)
+        c0 = (al_at(op, 0) if (al_len(op) > 0) else 0)
+        d = (
+            xa_air_h2l_vs_desc(op, ins, subst, valtbl, blocks)
+            if ((al_num_eq(c0, 99) and al_equal(op, "call.rt")) or
+                (al_num_eq(c0, 104) and
+                    (al_len(op) >= 6) and
+                    (al_truthy(string_eq_at(op, 0, "h.vec.")) or al_equal(op, "h.str.len"))))
+            else None
+        )
         if (d is None):
             vl = (xa_air_h2l_vs_vload_slot(ins, subst) if (al_truthy(cse_ok) and (al_len(vne) > 0)) else None)
             fwd = (None if (vl is None) else xa_air_h2l_vs_vne_get(head(vl), tail(vl), vne))
             if (not (fwd is None)):
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [
-                    xa_sb_put(head(head(xa_air_inst_dsts(ins))), fwd, acc[0]),
-                    acc[1],
-                    acc[2],
-                    acc[3],
-                    acc[4],
-                    acc[5],
-                    acc[6]
-                ])
+                dsts = (ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins))
+                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, plain, vne, [xa_sb_put(head(head(dsts)), fwd, acc[0]), acc[1], acc[2], acc[3], acc[4], acc[5], acc[6]])
             else:
                 lenof = acc[2]
                 ct = (
@@ -2405,29 +2418,36 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                     if al_num_eq(al_len(lenof), 0)
                     else xa_air_h2l_vs_cmp_truth(op, ins, valtbl, blocks, lenof, ml)
                 )
-                dsts = xa_air_inst_dsts(ins)
-                args = xa_air_inst_args(ins)
+                is_hc = (al_bool(al_num_eq(c0, 104)) and al_equal(op, "h.const"))
                 is_const_vec = (
-                    al_equal(op, "h.const") and
                     (
-                        pairp(dsts) and
-                        (
-                            al_bool((tail(dsts) is None)) and
+                        lambda dsts, args:
                             (
-                                pairp(args) and
+                                pairp(dsts) and
                                 (
-                                    al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) and
-                                    al_equal(xa_sb_get_val(str(xa_air_v_op_arg1(head(args))), data_map), "vec")
+                                    al_bool((tail(dsts) is None)) and
+                                    (
+                                        pairp(args) and
+                                        (
+                                            al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")) and
+                                            al_equal(xa_sb_get_val(str(xa_air_v_op_arg1(head(args))), data_map), "vec")
+                                        )
+                                    )
                                 )
                             )
-                        )
-                    )
+                    )((ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins)), (ins[3] if al_truthy(isv) else xa_air_inst_args(ins)))
+                    if al_truthy(is_hc)
+                    else None
                 )
-                nplain = (xa_sb_put(head(head(dsts)), True, plain) if al_truthy(is_const_vec) else plain)
+                nplain = (
+                    xa_sb_put(head(head((ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins)))), True, plain)
+                    if al_truthy(is_const_vec)
+                    else plain
+                )
                 nvne = ({} if ((al_len(vne) > 0) and al_truthy(xa_air_h2l_vs_call_clobbers_p(ins))) else vne)
                 dr = (None if al_num_eq(al_len(nplain), 0) else xa_air_h2l_vs_dyn_vec_root(ins, subst))
                 pi = (
-                    xa_sb_put(head(head(dsts)), True, acc[4])
+                    xa_sb_put(head(head((ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins)))), True, acc[4])
                     if ((not (dr is None)) and al_truthy(xa_sb_has_p(dr, nplain)))
                     else acc[4]
                 )
@@ -2438,14 +2458,41 @@ def xa_air_h2l_vs_insts(insts, i, n, subst, valtbl, blocks, data_map, cse_ok, av
                         acc[0],
                         acc[1],
                         acc[2],
-                        (acc[3] if (ct is None) else xa_sb_put(head(head(dsts)), ct, acc[3])),
+                        (
+                            acc[3]
+                            if (ct is None)
+                            else xa_sb_put(head(head((ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins)))), ct, acc[3])
+                        ),
                         pi,
                         acc[5],
                         acc[6]
                     ]
                 )
-                bi = xa_air_h2l_bce_inst(op, ins, subst, valtbl, blocks, ml, nacc)
-                return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, head(bi), nplain, nvne, tail(bi))
+                if (al_num_eq(c0, 104) and (al_equal(op, "h.fx.add") or al_equal(op, "h.add"))):
+                    ml1 = xa_air_wproof_lin_add_off(
+                        op,
+                        ins,
+                        subst,
+                        valtbl,
+                        blocks,
+                        xa_air_h2l_bce_add_fact(op, ins, subst, valtbl, blocks, ml)
+                    )
+                    return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml1, nplain, nvne, nacc)
+                elif ((al_num_eq(c0, 104) and (al_equal(op, "h.vec.ref") or al_equal(op, "h.str.byte"))) or
+                    (al_num_eq(c0, 99) and al_equal(op, "call.rt"))):
+                    vr = xa_air_h2l_bce_var_read(op, ins, subst, valtbl, blocks)
+                    nacc2 = (
+                        vec_set(
+                            nacc,
+                            1,
+                            xa_sb_put(head(head((ins[1] if al_truthy(isv) else xa_air_inst_dsts(ins)))), True, nacc[1])
+                        )
+                        if ((not (vr is None)) and al_truthy(xa_air_h2l_bce_inb_p(head(vr), tail(vr), ml)))
+                        else nacc
+                    )
+                    return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc2)
+                else:
+                    return xa_air_h2l_vs_insts(insts, al_wrap((i + 1)), n, subst, valtbl, blocks, data_map, cse_ok, avail, ml, nplain, nvne, nacc)
         else:
             tag = nth(0, d)
             root = nth(1, d)

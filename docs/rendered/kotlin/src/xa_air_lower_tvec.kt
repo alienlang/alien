@@ -2783,13 +2783,14 @@ fun xaAirWproofFinalLoop(fns: Any?, dk: Any?, acc: Any?): Any? {
     }
 }
 
-// Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+// Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 fun xaAirWproofFinalH(fns: Any?, dk: Any?): Any? {
     val n = xaListLen(fns)
     if (n < 24L) {
         return xaAirWproofFinalLoop(fns, dk, null)
     } else {
-        val res = pmapVec(xaAirWproofFinalChunk, xaAirOptHlSplitLoop(fns, 0L, 8L, n / 8L, n % 8L, dk, null))
+        val nw = if (n >= 128L) 16L else 8L
+        val res = pmapVec(xaAirWproofFinalChunk, xaAirOptHlSplitLoop(fns, 0L, nw, n / nw, n % nw, dk, null))
         return xaAirOptHlMergeLoop(res, 0L, res.size, null)
     }
 }
@@ -2825,8 +2826,7 @@ private fun xaAirWproofCertifyCore(fns: Any?, dataKinds: Any?, keepFin: Any?): A
     if (wcs == null) {
         return Pair(fns, dataKinds)
     } else {
-        val finA = xaAirWproofFinalH(stg, dataKinds)
-        val finM0 = xaAirWproofFnMapU(finA, emptyMap())
+        val finM0 = xaAirWproofFinalHMap(stg, dataKinds, emptyMap())
         val nm = if (sfs == null) emptyMap() else xaAirWproofNeedsMap(xaAirWproofLookupFns(sfs, finM0, null), emptyMap())
         val slW = xaAirWproofSiteLists(xaAirWproofLookupFns(wcs, finM0, null), fm0, nm, null)
         val em = xaAirWproofEntryFacts(slW, emptyMap())
@@ -2835,13 +2835,13 @@ private fun xaAirWproofCertifyCore(fns: Any?, dataKinds: Any?, keepFin: Any?): A
         } else {
             val eks = xaAirWproofFreeKeys(mapKeys(em), fm0, null)
             val pc = xaAirWproofPickCands(eks, fm0, finM0, null)
-            val finM1 = if (pc == null) finM0 else xaAirWproofFnMapAdd(xaAirWproofFinalH(pc, dataKinds), finM0)
+            val finM1 = if (pc == null) finM0 else xaAirWproofFinalHMap(pc, dataKinds, finM0)
             val tw0 = xaAirWproofPickTwins(eks, em, finM1, dataKinds, emptyMap())
             if (tw0.size == 0L) {
                 return Pair(if (keepFin != null) xaAirWproofMergeFinal(fns, finM1, null) else fns, dataKinds)
             } else {
                 val rest = xaAirWproofUnfinalized(fns, finM1, null)
-                val finM2 = if (rest == null) finM1 else xaAirWproofFnMapAdd(xaAirWproofFinalH(rest, dataKinds), finM1)
+                val finM2 = if (rest == null) finM1 else xaAirWproofFinalHMap(rest, dataKinds, finM1)
                 val fns1 = xaAirWproofMergeFinal(fns, finM2, null)
                 val wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, emptyMap()), finM2, dataKinds, tw0, 4L, nm)
                 val tw = wr.first

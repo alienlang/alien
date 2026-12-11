@@ -14,35 +14,32 @@ fun xaAirLWideCallForm(fexpr: Any?, args: Any?): Any? {
 
 // Lower list expressions, sending special forms and ordinary calls through separate dispatchers.
 fun xaAirLEvalCall(expr: Any?, env: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
-    if (!(xaAirProperListP(expr) != null)) {
-        return xaAirLCont(listOf("err", "air-lower: improper list in call"), kstk, st)
-    } else {
-        val hd = expr.first
-        val args = expr.second
-        if (!symbolp(hd)) {
-            if (xaListLen(args) > 1030L) {
+    val hd = expr.first
+    val args = expr.second
+    val argc = xaAirLCwPlen(args, 0L)
+    when {
+        argc < 0L -> {
+            return xaAirLCont(listOf("err", "air-lower: improper list in call"), kstk, st)
+        }
+        !symbolp(hd) -> {
+            if (argc > 1030L) {
                 return xaAirLEval(xaAirLWideCallForm(hd, args), env, inTail, wantMv, kstk, st)
             } else {
                 return xaAirLEvalArgs(Pair(hd, args), env, "call-clo", listOf(inTail, wantMv), kstk, st)
             }
-        } else {
-            val hn = symbolToString(hd)
-            val argc = xaListLen(args)
+        }
+        else -> {
             val fnSigs = xaAirLStFnsigs(st)
-            val c0 = if (hn.size > 0L) charCodeAt(hn, 0L) else 0L
-            if (xaAirLSpecialC0P(c0) != null) {
-                return xaAirLEvalCallLiteral(expr, hd, hn, argc, c0, args, env, fnSigs, inTail, wantMv, kstk, st)
-            } else {
-                return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
-            }
+            return xaAirLEvalCallControl(expr, hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
         }
     }
 }
 
-// Lower literals, lambdas and internal forms before dispatching surface control forms.
-fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
+// Lower literals, lambdas and internal forms before falling through to region/planned calls.
+// Preserves the original `expr` cons identity for `__xa_vec_lit` data-label deduplication.
+fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
     when {
-        hn == "quote" -> {
+        hd == "quote" -> {
             if (!(argc == 1L)) {
                 return xaAirLCont(listOf("err", "air-lower: quote expects 1 arg"), kstk, st)
             } else {
@@ -50,14 +47,18 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 return xaAirLReturn(listOf("ok", qr.first), inTail, wantMv, kstk, qr.second)
             }
         }
-        (c0 == 95L && hn == "__xa_vec_lit") -> {
+        (hd == "__xa_vec_lit" &&
+            run {
+                val hn = "__xa_vec_lit"
+                hn == "__xa_vec_lit"
+            }) -> {
             val r = xaAirLEmitVecDataSrc(expr, xaAirListToVec(args), st)
             return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
         }
-        (c0 == 95L && hn == "__xa_ffi_cb") -> {
+        hd == "__xa_ffi_cb" -> {
             return xaAirLLowerFfiCb(expr, inTail, wantMv, kstk, st)
         }
-        (c0 == 95L && hn == "__xa_uniq") -> {
+        hd == "__xa_uniq" -> {
             when {
                 argc < 2L -> {
                     return xaAirLCont(listOf("err", "air-lower: malformed __xa_uniq"), kstk, st)
@@ -73,7 +74,7 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 }
             }
         }
-        hn == "lambda" -> {
+        hd == "lambda" -> {
             if (argc < 2L) {
                 return xaAirLCont(listOf("err", "air-lower: lambda requires params and body"), kstk, st)
             } else {
@@ -85,7 +86,7 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 }
             }
         }
-        (c0 == 95L && hn == "__xa_while") -> {
+        hd == "__xa_while" -> {
             if (argc < 1L) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_while requires condition"), kstk, st)
             } else {
@@ -111,7 +112,7 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 )
             }
         }
-        (c0 == 95L && hn == "__xa_setq") -> {
+        hd == "__xa_setq" -> {
             if (!(argc == 2L && symbolp(args.first))) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_setq requires var and expr"), kstk, st)
             } else {
@@ -131,21 +132,21 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 }
             }
         }
-        (c0 == 95L && hn == "__xa_raw_f64_struct") -> {
+        hd == "__xa_raw_f64_struct" -> {
             if (argc < 1L) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_raw_f64_struct expects tag"), kstk, st)
             } else {
                 return xaAirLEvalArgs(args.second, env, "raw-f64-struct", listOf(args.first, inTail, wantMv), kstk, st)
             }
         }
-        (c0 == 95L && hn == "__xa_raw_i64_struct") -> {
+        hd == "__xa_raw_i64_struct" -> {
             if (argc < 1L) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_raw_i64_struct expects tag"), kstk, st)
             } else {
                 return xaAirLEvalArgs(args.second, env, "raw-i64-struct", listOf(args.first, inTail, wantMv), kstk, st)
             }
         }
-        (c0 == 95L && hn == "__xa_raw_f64_ref") -> {
+        hd == "__xa_raw_f64_ref" -> {
             if (!(argc == 2L)) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_raw_f64_ref expects 2 args"), kstk, st)
             } else {
@@ -163,7 +164,7 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 )
             }
         }
-        (c0 == 95L && hn == "__xa_raw_i64_ref") -> {
+        hd == "__xa_raw_i64_ref" -> {
             if (!(argc == 2L)) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_raw_i64_ref expects 2 args"), kstk, st)
             } else {
@@ -181,22 +182,23 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
                 )
             }
         }
-        (c0 == 95L && hn == "__xa_self_hdr" && argc == 1L) -> {
+        (hd == "__xa_self_hdr" && argc == 1L) -> {
             return xaAirLS1Open(args.first, env, inTail, wantMv, kstk, st)
         }
-        (c0 == 95L && hn == "__xa_lam_ret") -> {
+        hd == "__xa_lam_ret" -> {
             val nr = xaAirLEmitNil(st)
             return xaAirLReturn(listOf("ok", nr.first), inTail, wantMv, kstk, nr.second)
         }
-        (c0 == 95L && hn == "__xa_plain_vec_p") -> {
+        hd == "__xa_plain_vec_p" -> {
             if (!(argc == 1L)) {
                 return xaAirLCont(listOf("err", "air-lower: __xa_plain_vec_p expects 1 arg"), kstk, st)
             } else {
                 return xaAirLEval(nth(0L, args), env, null, 1L, Pair(listOf("plain-vec-p", inTail, wantMv), kstk), st)
             }
         }
-        (c0 == 95L && (hn == "__xa_raw_f64_struct_p" || hn == "__xa_raw_i64_struct_p")) -> {
-            val sub = if (hn == "__xa_raw_f64_struct_p") 120L else 152L
+        (hd == "__xa_raw_f64_struct_p" || hd == "__xa_raw_i64_struct_p") -> {
+            val sub = if (hd == "__xa_raw_f64_struct_p") 120L else 152L
+            val hn = symbolToString(hd)
             if (!(argc == 3L)) {
                 return xaAirLCont(listOf("err", "air-lower: " + hn + " expects 3 args"), kstk, st)
             } else {
@@ -223,43 +225,40 @@ fun xaAirLEvalCallLiteral(expr: Any?, hd: Any?, hn: Any?, argc: Any?, c0: Any?, 
             }
         }
         else -> {
-            return xaAirLEvalCallControl(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+            return xaAirLEvalCallRegion(hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
         }
     }
 }
 
-// Lower lexical bindings, branches, sequencing and multiple-value forms.
-fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
+// Lower lexical bindings, branches, sequencing and multiple-value forms via pointer-`eq` symbol dispatch.
+fun xaAirLEvalCallControl(expr: Any?, hd: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
     when {
-        hn == "->>" -> {
-            if (argc < 1L) {
-                return xaAirLCont(listOf("err", "air-lower: ->> requires at least 1 argument"), kstk, st)
+        hd == "if" -> {
+            if (argc < 2L || argc > 3L) {
+                return xaAirLCont(listOf("err", "air-lower: if expects 2 or 3 arguments"), kstk, st)
             } else {
-                val vr = xaAirLValidateThreadSteps(args.second)
-                when {
-                    xaAirErrP(vr) != null -> {
-                        return xaAirLCont(listOf("err", vr.second), kstk, st)
-                    }
-                    args.second == null -> {
-                        return xaAirLEval(args.first, env, inTail, wantMv, kstk, st)
-                    }
-                    else -> {
-                        return xaAirLEval(
-                            args.first,
-                            env,
-                            null,
-                            1L,
-                            Pair(listOf("thread-step", args.second, env, inTail, wantMv), kstk),
-                            st
-                        )
-                    }
-                }
+                val tst = nth(0L, args)
+                val thn = nth(1L, args)
+                val els = if (argc == 3L) nth(2L, args) else null
+                val brt = xaAirLFreshBlk("thn_", st)
+                val thnB = brt.first
+                val bre = xaAirLFreshBlk("els_", brt.second)
+                val elsB = bre.first
+                val st1 = xaAirOptKbSpGuard(tst, env, thnB, bre.second)
+                val vg = xaVlinSvIfGuard(tst, env, fnSigs, st1)
+                return xaAirLEvalCond(
+                    tst,
+                    env,
+                    thnB,
+                    elsB,
+                    true,
+                    true,
+                    Pair(listOf("if-after-test", thnB, elsB, thn, els, env, inTail, wantMv, vg), kstk),
+                    st1
+                )
             }
         }
-        hn == "progn" -> {
-            return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st)
-        }
-        hn == "let" -> {
+        hd == "let" -> {
             when {
                 argc < 1L -> {
                     return xaAirLCont(listOf("err", "air-lower: let requires bindings"), kstk, st)
@@ -291,7 +290,7 @@ fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                 }
             }
         }
-        hn == "let*" -> {
+        hd == "let*" -> {
             when {
                 argc < 1L -> {
                     return xaAirLCont(listOf("err", "air-lower: let* requires bindings"), kstk, st)
@@ -320,32 +319,7 @@ fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                 }
             }
         }
-        hn == "if" -> {
-            if (argc < 2L || argc > 3L) {
-                return xaAirLCont(listOf("err", "air-lower: if expects 2 or 3 arguments"), kstk, st)
-            } else {
-                val tst = nth(0L, args)
-                val thn = nth(1L, args)
-                val els = if (argc == 3L) nth(2L, args) else null
-                val brt = xaAirLFreshBlk("thn_", st)
-                val thnB = brt.first
-                val bre = xaAirLFreshBlk("els_", brt.second)
-                val elsB = bre.first
-                val st1 = xaAirOptKbSpGuard(tst, env, thnB, bre.second)
-                val vg = xaVlinSvIfGuard(tst, env, fnSigs, st1)
-                return xaAirLEvalCond(
-                    tst,
-                    env,
-                    thnB,
-                    elsB,
-                    true,
-                    true,
-                    Pair(listOf("if-after-test", thnB, elsB, thn, els, env, inTail, wantMv, vg), kstk),
-                    st1
-                )
-            }
-        }
-        hn == "cond" -> {
+        hd == "cond" -> {
             if (args == null) {
                 val nr = xaAirLEmitNil(st)
                 return xaAirLReturn(listOf("ok", nr.first), inTail, wantMv, kstk, nr.second)
@@ -356,21 +330,7 @@ fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                 return xaAirLStepCondClause(args, env, inTail, wantMv, jblk, 0L, kstk, st1)
             }
         }
-        hn == "case" -> {
-            if (argc < 1L) {
-                return xaAirLCont(listOf("err", "air-lower: case expects subject"), kstk, st)
-            } else {
-                return xaAirLEval(
-                    args.first,
-                    env,
-                    null,
-                    1L,
-                    Pair(listOf("case-subj", args.second, env, inTail, wantMv), kstk),
-                    st
-                )
-            }
-        }
-        hn == "and" -> {
+        hd == "and" -> {
             when {
                 args == null -> {
                     val tr = xaAirLEmitT(st)
@@ -394,7 +354,7 @@ fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                 }
             }
         }
-        hn == "or" -> {
+        hd == "or" -> {
             when {
                 args == null -> {
                     val nr = xaAirLEmitNil(st)
@@ -418,14 +378,56 @@ fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
                 }
             }
         }
-        hn == "values" -> {
+        hd == "progn" -> {
+            return xaAirLEvalSeq(args, env, inTail, wantMv, kstk, st)
+        }
+        hd == "case" -> {
+            if (argc < 1L) {
+                return xaAirLCont(listOf("err", "air-lower: case expects subject"), kstk, st)
+            } else {
+                return xaAirLEval(
+                    args.first,
+                    env,
+                    null,
+                    1L,
+                    Pair(listOf("case-subj", args.second, env, inTail, wantMv), kstk),
+                    st
+                )
+            }
+        }
+        hd == "->>" -> {
+            if (argc < 1L) {
+                return xaAirLCont(listOf("err", "air-lower: ->> requires at least 1 argument"), kstk, st)
+            } else {
+                val vr = xaAirLValidateThreadSteps(args.second)
+                when {
+                    xaAirErrP(vr) != null -> {
+                        return xaAirLCont(listOf("err", vr.second), kstk, st)
+                    }
+                    args.second == null -> {
+                        return xaAirLEval(args.first, env, inTail, wantMv, kstk, st)
+                    }
+                    else -> {
+                        return xaAirLEval(
+                            args.first,
+                            env,
+                            null,
+                            1L,
+                            Pair(listOf("thread-step", args.second, env, inTail, wantMv), kstk),
+                            st
+                        )
+                    }
+                }
+            }
+        }
+        hd == "values" -> {
             if (argc > 8L) {
                 return xaAirLCont(listOf("err", "values: more than 8 return values not supported"), kstk, st)
             } else {
                 return xaAirLEvalArgs(args, env, "values", listOf(inTail, wantMv), kstk, st)
             }
         }
-        (hn == "mv-let" || hn == "bind") -> {
+        (hd == "mv-let" || hd == "bind") -> {
             if (argc < 2L || !(xaAirProperListP(args.first) != null)) {
                 return xaAirLCont(listOf("err", "air-lower: mv-let requires var list and producer"), kstk, st)
             } else {
@@ -461,15 +463,15 @@ fun xaAirLEvalCallControl(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?,
             }
         }
         else -> {
-            return xaAirLEvalCallRegion(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+            return xaAirLEvalCallLiteral(expr, hd, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
         }
     }
 }
 
 // Lower regions and nonlocal returns, preserving ordinary call precedence when no special form matches.
-fun xaAirLEvalCallRegion(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
+fun xaAirLEvalCallRegion(hd: Any?, argc: Any?, args: Any?, env: Any?, fnSigs: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st: Any?): Any? {
     when {
-        hn == "with-arena" -> {
+        hd == "with-arena" -> {
             if (args == null) {
                 val nr = xaAirLEmitNil(st)
                 return xaAirLReturn(listOf("ok", nr.first), inTail, wantMv, kstk, nr.second)
@@ -481,7 +483,7 @@ fun xaAirLEvalCallRegion(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?, 
                 return xaAirLEvalSeq(args, env, null, bmv, Pair(listOf("arena-end", oldAd, inTail, wantMv), kstk), st2)
             }
         }
-        hn == "catch-return" -> {
+        hd == "catch-return" -> {
             if (args == null) {
                 val nr = xaAirLEmitNil(st)
                 return xaAirLReturn(listOf("ok", nr.first), inTail, wantMv, kstk, nr.second)
@@ -513,7 +515,7 @@ fun xaAirLEvalCallRegion(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?, 
                 }
             }
         }
-        hn == "return-val" -> {
+        hd == "return-val" -> {
             val cs = xaAirLStCstack(st)
             when {
                 argc > 1L -> {
@@ -538,7 +540,7 @@ fun xaAirLEvalCallRegion(hd: Any?, hn: Any?, argc: Any?, args: Any?, env: Any?, 
             }
         }
         else -> {
-            return xaAirLEvalCallPlanned(hd, hn, argc, args, env, fnSigs, inTail, wantMv, kstk, st)
+            return xaAirLEvalCallPlanned(hd, symbolToString(hd), argc, args, env, fnSigs, inTail, wantMv, kstk, st)
         }
     }
 }
@@ -1480,58 +1482,59 @@ fun xaAirLEval(expr: Any?, env: Any?, inTail: Any?, wantMv: Any?, kstk: Any?, st
         }
         symbolp(expr) -> {
             val nm = symbolToString(expr)
-            val isAlias = xaBiAliasP(nm)
-            val bnm = if (isAlias != null) xaBiName(nm) else nm
+            val isAlias = (nm.size > 0L && charCodeAt(nm, 0L) == 95L && xaBiAliasP(nm) != null)
             val vh = if (isAlias != null) null else xaSbGetVal(nm, env)
-            val fh = if (isAlias != null) null else xaSbGetVal(nm, xaAirLStFnsigs(st))
-            when {
-                vh != null -> {
-                    return xaAirLReturn(listOf("ok", xaAirLLookupVar(vh, st)), inTail, wantMv, kstk, st)
-                }
-                fh != null -> {
-                    val fcaps = if (xaAirVDynThunkP(nm) != null) 0L else nth(2L, fh)
-                    val attrs = xaAirLCapsAttrs(fcaps)
-                    val st0 = xaAirLStAddCap(st, fcaps)
-                    val r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", listOf(listOf("imm-sym", nm)), attrs, st0)
-                    return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
-                }
-                (xaAirLBuiltinSymP(bnm) != null && xaAirLInlineOnlyBuiltinP(bnm) != null) -> {
-                    val lr = xaAirLLowerLambda(
-                        listOf("__xa_fp_x"),
-                        listOf(listOf(sym("__xa_b_" + bnm), "__xa_fp_x")),
-                        null,
-                        st
-                    )
-                    if (xaAirErrP(lr.first) != null) {
-                        return xaAirLCont(listOf("err", lr.first.second), kstk, lr.second)
-                    } else {
-                        return xaAirLReturn(listOf("ok", lr.first.second), inTail, wantMv, kstk, lr.second)
+            if (vh != null) {
+                return xaAirLReturn(listOf("ok", xaAirLLookupVar(vh, st)), inTail, wantMv, kstk, st)
+            } else {
+                val bnm = if (isAlias != null) xaBiName(nm) else nm
+                val fh = if (isAlias != null) null else xaSbGetVal(nm, xaAirLStFnsigs(st))
+                when {
+                    fh != null -> {
+                        val fcaps = if (xaAirVDynThunkP(nm) != null) 0L else nth(2L, fh)
+                        val attrs = xaAirLCapsAttrs(fcaps)
+                        val st0 = xaAirLStAddCap(st, fcaps)
+                        val r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", listOf(listOf("imm-sym", nm)), attrs, st0)
+                        return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
                     }
-                }
-                (xaAirLBuiltinSymP(bnm) != null &&
-                    bnm == "ffi-ext-bytes-wrap" &&
-                    xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != null) -> {
-                    return xaAirLCont(listOf("err", "ffi-ext-bytes-wrap is not supported on wasm32"), kstk, st)
-                }
-                xaAirLBuiltinSymP(bnm) != null -> {
-                    val bi = xaAirLRtBuiltin(bnm)
-                    val cap0 = if (bi == null) xaOpRequiredCap(bnm) else nth(3L, bi)
-                    val cap = if (cap0 == "dyn" && xaAirLPureCloOkP(st) != null) null else cap0
-                    val attrs = if (cap == null) null else listOf(listOf("cap", cap))
-                    val st0 = if (cap == null) st else xaAirLStAddCap(st, xaAirCapBit(cap))
-                    val r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", listOf(listOf("imm-sym", nm)), attrs, st0)
-                    return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
-                }
-                nm == "t" -> {
-                    val r = xaAirLEmitT(st)
-                    return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
-                }
-                nm == "nil" -> {
-                    val r = xaAirLEmitNil(st)
-                    return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
-                }
-                else -> {
-                    return xaAirLCont(listOf("err", "Unbound variable: " + nm), kstk, st)
+                    (xaAirLBuiltinSymP(bnm) != null && xaAirLInlineOnlyBuiltinP(bnm) != null) -> {
+                        val lr = xaAirLLowerLambda(
+                            listOf("__xa_fp_x"),
+                            listOf(listOf(sym("__xa_b_" + bnm), "__xa_fp_x")),
+                            null,
+                            st
+                        )
+                        if (xaAirErrP(lr.first) != null) {
+                            return xaAirLCont(listOf("err", lr.first.second), kstk, lr.second)
+                        } else {
+                            return xaAirLReturn(listOf("ok", lr.first.second), inTail, wantMv, kstk, lr.second)
+                        }
+                    }
+                    (xaAirLBuiltinSymP(bnm) != null &&
+                        bnm == "ffi-ext-bytes-wrap" &&
+                        xaSbHasP(" ?wasm", xaAirLStFnsigs(st)) != null) -> {
+                        return xaAirLCont(listOf("err", "ffi-ext-bytes-wrap is not supported on wasm32"), kstk, st)
+                    }
+                    xaAirLBuiltinSymP(bnm) != null -> {
+                        val bi = xaAirLRtBuiltin(bnm)
+                        val cap0 = if (bi == null) xaOpRequiredCap(bnm) else nth(3L, bi)
+                        val cap = if (cap0 == "dyn" && xaAirLPureCloOkP(st) != null) null else cap0
+                        val attrs = if (cap == null) null else listOf(listOf("cap", cap))
+                        val st0 = if (cap == null) st else xaAirLStAddCap(st, xaAirCapBit(cap))
+                        val r = xaAirLEmit1Attrs("clo", "val", "h.clo.new", listOf(listOf("imm-sym", nm)), attrs, st0)
+                        return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
+                    }
+                    nm == "t" -> {
+                        val r = xaAirLEmitT(st)
+                        return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
+                    }
+                    nm == "nil" -> {
+                        val r = xaAirLEmitNil(st)
+                        return xaAirLReturn(listOf("ok", r.first), inTail, wantMv, kstk, r.second)
+                    }
+                    else -> {
+                        return xaAirLCont(listOf("err", "Unbound variable: " + nm), kstk, st)
+                    }
                 }
             }
         }
