@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 7 effectful]
+# [Alien pure view (python) | 190 fns, 0 structs | 7 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2387,6 +2387,274 @@ def xa_dw_cfi_funcs(fs, lo, acc):
         f = head(fs)
         return xa_dw_cfi_funcs(tail(fs), lo, cons([al_wrap((al_at(f, 0) - lo)), al_wrap((al_at(f, 1) - al_at(f, 0))), al_at(f, 6)], acc))
 
+# True when `[off + p, off + p + 10)` of `s` is `push rbx; push rbp; push r12; push r13; push r14; push r15`.
+def xa_dw_x64_ffi_pro_p(s, off, fnlen, p):
+    return (
+        al_bool((al_wrap((p + 10)) <= fnlen)) and
+        (
+            al_bool(al_num_eq(al_at(s, al_wrap((off + p))), 83)) and
+            (
+                al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 1))))), 85)) and
+                (
+                    al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 2))))), 65)) and
+                    (
+                        al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 3))))), 84)) and
+                        (
+                            al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 4))))), 65)) and
+                            (
+                                al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 5))))), 85)) and
+                                (
+                                    al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 6))))), 65)) and
+                                    (
+                                        al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 7))))), 86)) and
+                                        (
+                                            al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 8))))), 65)) and
+                                            al_bool(al_num_eq(al_at(s, al_wrap((off + al_wrap((p + 9))))), 87))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Find the offset of the x86-64 6-push C-ABI trampoline prologue in `evs`, or -1.
+def xa_dw_x64_ffi_find_pro(s, off, fnlen, evs):
+    if (evs is None):
+        return -1
+    elif al_truthy((
+        lambda p:
+            (
+                xa_dw_x64_ffi_pro_p(s, off, fnlen, p)
+                if al_num_eq(xa_dwc_pk_kind(tail(head(evs))), 1)
+                else None
+            )
+    )(head(head(evs)))):
+        return head(head(evs))
+    else:
+        return xa_dw_x64_ffi_find_pro(s, off, fnlen, tail(evs))
+
+# Bit (0..4) in the 5-bit C callee-saved mask for x86-64 hardware reg `r` (`rbx/r12..r15`), or -1.
+def xa_dw_x64_ffi_bit(r):
+    if al_num_eq(r, 3):
+        return 1
+    elif al_num_eq(r, 12):
+        return 2
+    elif al_num_eq(r, 13):
+        return 4
+    elif al_num_eq(r, 14):
+        return 8
+    elif al_num_eq(r, 15):
+        return 16
+    else:
+        return 0
+
+# Merge two `(cfa-st . cmask)` states with the same strong/weak priority as `xa-dwc-merge`.
+def xa_dw_x64_ffi_merge(old, new):
+    if (old is None):
+        return new
+    elif (new is None):
+        return old
+    else:
+        ow = xa_dwc_st_weak_p(head(old))
+        nw = xa_dwc_st_weak_p(head(new))
+        if (al_truthy(nw) and (not al_truthy(ow))):
+            return old
+        elif (al_truthy(ow) and (not al_truthy(nw))):
+            return new
+        else:
+            return cons(xa_dwc_merge(head(old), head(new)), (tail(old) & tail(new)))
+
+# Update fallback `body` state `(cfa-st . cmask)` for unreached catch-handler blocks.
+def xa_dw_x64_ffi_body(in_, body):
+    c = head(in_)
+    if (xa_dwc_st_fp(c) < 0):
+        return body
+    elif ((not al_num_eq(tail(body), 0)) and al_num_eq(tail(in_), 0)):
+        return body
+    elif (not al_truthy(xa_dwc_st_weak_p(c))):
+        return cons(xa_dwc_st_strip(c), tail(in_))
+    elif (xa_dwc_st_fp(head(body)) < 0):
+        return cons(xa_dwc_st_strip(c), tail(in_))
+    else:
+        return body
+
+# Emit `DW_CFA_offset` / `DW_CFA_restore` diffs between `prev-cm` and `cur-cm` for `rbx/r12..r15`.
+def xa_dw_x64_ffi_emit_cm(prev_cm, cur_cm, specs, ops):
+    if (specs is None):
+        return ops
+    else:
+        sp = head(specs)
+        b = nth(0, sp)
+        was = al_bool((not al_num_eq((prev_cm & b), 0)))
+        now = al_bool((not al_num_eq((cur_cm & b), 0)))
+        ops1 = (ops if al_eq(was, now) else (xa_dwc_uleb(nth(2, sp), cons((128 | nth(1, sp)), ops)) if al_truthy(now) else cons((192 | nth(1, sp)), ops)))
+        return xa_dw_x64_ffi_emit_cm(prev_cm, cur_cm, tail(specs), ops1)
+
+# Emit CFI rule + C callee-saved register changes from `(prev-r . prev-cm)` to `(cur-r . cur-cm)`.
+def xa_dw_x64_ffi_emit_rule(prev_r, prev_cm, cur_r, cur_cm, ops):
+    specs = [[1, 3, 2], [2, 12, 4], [4, 13, 5], [8, 14, 6], [16, 15, 7]]
+    cm2 = (0 if al_num_eq(cur_r, 0) else cur_cm)
+    o1 = (ops if al_num_eq(prev_r, cur_r) else xa_dwc_emit_rule(prev_r, cur_r, ops, None, None))
+    return xa_dw_x64_ffi_emit_cm(prev_cm, cm2, specs, o1)
+
+# Record a branch edge `(cfa . cmask)` into `pending` map: `(pending1 . changed-p)`.
+def xa_dw_x64_ffi_edge(pending, ev, fnlen, p, out):
+    tg = xa_dwc_ev_target(ev, fnlen, None)
+    if (tg < 0):
+        return cons(pending, None)
+    else:
+        ov = pending.get(tg)
+        nv = xa_dw_x64_ffi_merge(ov, out)
+        if al_equal(ov, nv):
+            return cons(pending, None)
+        else:
+            return cons(map_put(pending, tg, nv), al_bool((tg <= p)))
+
+# One forward CFI sweep over an x86-64 C-ABI FFI wrapper: `#(ops pending changed)`.
+def xa_dw_x64_ffi_sweep(pts, evs, all, pending, fnlen, pro, cur, prev_r, prev_cm, loc, body, changed, ops):
+    if (pts is None):
+        return [ops, pending, changed]
+    else:
+        p = head(pts)
+        in0 = xa_dw_x64_ffi_merge(cur, pending.get(p))
+        in_ = (cons(xa_dwc_st_weak(head(body)), tail(body)) if (in0 is None) else in0)
+        rule = xa_dwc_rule(head(in_))
+        cm = (0 if al_num_eq(rule, 0) else tail(in_))
+        moved = (al_bool((not al_num_eq(rule, prev_r))) or al_bool((not al_num_eq(cm, prev_cm))))
+        ops2 = (
+            xa_dw_x64_ffi_emit_rule(prev_r, prev_cm, rule, cm, xa_dwc_emit_advance(al_wrap((p - loc)), ops))
+            if al_truthy(moved)
+            else ops
+        )
+        body2 = xa_dw_x64_ffi_body(in_, body)
+        if (not (pairp(evs) and al_num_eq(head(head(evs)), p))):
+            return xa_dw_x64_ffi_sweep(tail(pts), evs, all, pending, fnlen, pro, in_, rule, cm, (p if al_truthy(moved) else loc), body2, changed, ops2)
+        else:
+            pk = tail(head(evs))
+            kind = xa_dwc_pk_kind(pk)
+            arg = xa_dwc_pk_arg(pk)
+            cfa1 = xa_dwc_step_ev(head(in_), pk, kind, tail(evs), all, fnlen, None)
+            bit = xa_dw_x64_ffi_bit(arg)
+            cm1 = ((tail(in_) | bit) if (al_num_eq(kind, 1) and (p >= pro) and (p < al_wrap((pro + 10))) and (not al_num_eq(bit, 0))) else ((tail(in_) & (bit ^ 31)) if (al_num_eq(kind, 2) and (not al_num_eq(bit, 0))) else tail(in_)))
+            out = cons(cfa1, cm1)
+            rec = xa_dw_x64_ffi_edge(pending, head(evs), fnlen, p, out)
+            cur2 = (None if al_truthy(xa_dwc_path_end_p(kind)) else (cons(xa_dwc_st_weak(cfa1), cm1) if al_num_eq(kind, 18) else out))
+            return xa_dw_x64_ffi_sweep(tail(pts), tail(evs), all, head(rec), fnlen, pro, cur2, rule, cm, (p if al_truthy(moved) else loc), body2, (changed if al_truthy(changed) else tail(rec)), ops2)
+
+# Fixed-point wrapper for `xa-dw-x64-ffi-sweep` (at most `left` iterations).
+def xa_dw_x64_ffi_fix(pts, evs, pending, fnlen, pro, seed, left):
+    r = xa_dw_x64_ffi_sweep(pts, evs, evs, pending, fnlen, pro, seed, xa_dwc_rule_entry(None), 0, 0, seed, None, None)
+    if (not al_truthy(al_at(r, 2))):
+        if (al_at(r, 0) is None):
+            return [0]
+        else:
+            return al_at(r, 0)
+    elif (left <= 0):
+        return None
+    else:
+        return xa_dw_x64_ffi_fix(pts, evs, al_at(r, 1), fnlen, pro, seed, al_wrap((left - 1)))
+
+# Reversed CFI instructions for an x86-64 `export-c` / `ffi-callback` wrapper `[off, off+fnlen)`, or nil if not one.
+def xa_dw_x64_ffi_fn_ops(s, off, fnlen):
+    dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, None)
+    evs = (reverse(tail(dec)) if al_truthy(head(dec)) else None)
+    pro = (-1 if (evs is None) else xa_dw_x64_ffi_find_pro(s, off, fnlen, evs))
+    if (pro < 0):
+        return None
+    else:
+        tgts = xa_dwc_dedup(xa_dwc_isort(xa_dwc_fn_targets(evs, fnlen, None, None)), -1, None)
+        if (not al_truthy(xa_dwc_fn_check_targets(s, off, al_wrap((off + fnlen)), off, tgts, None))):
+            return None
+        else:
+            pts = xa_dwc_dedup(xa_dwc_merge_asc(cons(0, xa_dwc_ev_points(evs, fnlen, None)), tgts, None), -1, None)
+            return xa_dw_x64_ffi_fix(pts, evs, {}, fnlen, pro, cons(xa_dwc_st_entry(), 0), 8)
+
+# Reversed CFI instructions for one function, using FFI C callee-saved CFI for `export-c` / `ffi-callback` wrappers.
+def xa_dw_fn_ops(s, off, fnlen, seed_kind, a64):
+    if (al_num_eq(seed_kind, 0) and (fnlen > 0)):
+        ffi = (xa_dwa_ffi_fn_ops(s, off, fnlen) if al_truthy(a64) else xa_dw_x64_ffi_fn_ops(s, off, fnlen))
+        if (not (ffi is None)):
+            return ffi
+        else:
+            return xa_dwc_fn_ops(s, off, fnlen, seed_kind, a64)
+    else:
+        return xa_dwc_fn_ops(s, off, fnlen, seed_kind, a64)
+
+# Build `.debug_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed relocs)`.
+def xa_dw_frames_loop(s, base, funcs, pos, acc, rel, nf, nbad, a64):
+    if (funcs is None):
+        return [("" if (acc is None) else bytes_concat(reverse(acc))), nf, nbad, reverse(rel)]
+    else:
+        f = head(funcs)
+        off = nth(0, f)
+        flen = nth(1, f)
+        ops = (None if (flen <= 0) else xa_dw_fn_ops(s, off, flen, nth(2, f), a64))
+        if (ops is None):
+            return xa_dw_frames_loop(s, base, tail(funcs), pos, acc, rel, nf, (nbad if (flen <= 0) else al_wrap((nbad + 1))), a64)
+        else:
+            fde = xa_dwc_fde(al_wrap((base + off)), flen, ops)
+            return xa_dw_frames_loop(s, base, tail(funcs), al_wrap((pos + al_len(fde))), cons(fde, acc), cons(cons(al_wrap((pos + 8)), off), rel), al_wrap((nf + 1)), nbad, a64)
+
+# Assemble `.debug_frame` (including C callee-saved CFI for FFI wrappers): `#(section fde-count failed-count loc-relocs)`.
+def xa_dw_debug_frame(s, base, funcs, a64):
+    cie = xa_dwc_cie(a64)
+    r = xa_dw_frames_loop(s, base, funcs, al_len(cie), None, None, 0, 0, a64)
+    return [bytes_concat([cie, al_at(r, 0)]), al_at(r, 1), al_at(r, 2), al_at(r, 3)]
+
+# Assemble `.eh_frame` CIE (version 1, augmentation `"zR"`, FDE encoding `DW_EH_PE_pcrel | DW_EH_PE_sdata4` = 0x1b).
+def xa_dw_eh_cie(a64):
+    body = reverse(
+        (
+            [0, 0, 0, 0, 1, 122, 82, 0, 4, 120, 30, 1, 27, 12, 31, 0, 8, 30]
+            if al_truthy(a64)
+            else [0, 0, 0, 0, 1, 122, 82, 0, 1, 120, 16, 1, 27, 12, 7, 8, 144, 1]
+        )
+    )
+    n = al_wrap((4 + al_len(body)))
+    padded = xa_dwc_pad8(n, body)
+    total = al_wrap((n + al_wrap((al_len(padded) - al_len(body)))))
+    return xa_dwc_bytes(append(padded, xa_dwc_uint(al_wrap((total - 4)), 4, None)))
+
+# One `.eh_frame` FDE (self-relative `cie-ptr`, 4-byte PC-relative `pc_begin` zeroed for RELA, 4-byte `flen`, aug len 0).
+def xa_dw_eh_fde(cie_ptr, flen, ops):
+    n = al_wrap((17 + al_len(ops)))
+    pad = (al_wrap((8 - (n & 7))) & 7)
+    hdr = xa_dwc_uint(
+        0,
+        1,
+        xa_dwc_uint(
+            flen,
+            4,
+            xa_dwc_uint(0, 4, xa_dwc_uint(cie_ptr, 4, xa_dwc_uint(al_wrap((al_wrap((n + pad)) - 4)), 4, None)))
+        )
+    )
+    return xa_dwc_bytes(xa_dwc_pad8(n, append(ops, hdr)))
+
+# Build `.eh_frame` FDEs using `xa-dw-fn-ops`: `#(fde-bytes count failed pc32-relocs)`.
+def xa_dw_eh_frames_loop(s, funcs, pos, acc, rel, nf, nbad, a64):
+    if (funcs is None):
+        return [("" if (acc is None) else bytes_concat(reverse(acc))), nf, nbad, reverse(rel)]
+    else:
+        f = head(funcs)
+        off = nth(0, f)
+        flen = nth(1, f)
+        ops = (None if (flen <= 0) else xa_dw_fn_ops(s, off, flen, nth(2, f), a64))
+        if (ops is None):
+            return xa_dw_eh_frames_loop(s, tail(funcs), pos, acc, rel, nf, (nbad if (flen <= 0) else al_wrap((nbad + 1))), a64)
+        else:
+            fde = xa_dw_eh_fde(al_wrap((pos + 4)), flen, ops)
+            return xa_dw_eh_frames_loop(s, tail(funcs), al_wrap((pos + al_len(fde))), cons(fde, acc), cons([al_wrap((pos + 8)), 2, sym("text"), off], rel), al_wrap((nf + 1)), nbad, a64)
+
+# Assemble `.eh_frame` for ELF64 relocatable objects (Linux and Android): `#(section fde-count failed-count pc32-relocs)`.
+def xa_dw_eh_frame(s, funcs, a64):
+    cie = xa_dw_eh_cie(a64)
+    r = xa_dw_eh_frames_loop(s, funcs, al_len(cie), None, None, 0, 0, a64)
+    return [bytes_concat([cie, al_at(r, 0)]), al_at(r, 1), al_at(r, 2), al_at(r, 3)]
+
 # Section list of a `-g` static ELF: headers over the image's .text/.data/.bss, then the DWARF sections `dw`
 # (`#(info line ranges aranges)`), CFI, `.symtab`/`.strtab` and `.shstrtab` (filled in by `xa-dw-assemble`).
 # `lay` is `#(code-off code-end data-off data-size data-memsize data-vaddr)`, vbase 0x400000.
@@ -2442,7 +2710,7 @@ def xa_dwarf_elf_from_capture(cap, dbg, a64):
         al_wrap((al_len(rsrcs) + 1))
     ]
     fs = xa_dw_fill_lines(xa_dw_fn_records(xa_dwc_isort(map_keys(lmap)), hi, ctx, None), al_at(sc, 2))
-    frames = xa_dwc_debug_frame(al_sub(img, codeoff, al_at(parts, 2)), lo, xa_dw_cfi_funcs(fs, lo, None), a64)
+    frames = xa_dw_debug_frame(al_sub(img, codeoff, al_at(parts, 2)), lo, xa_dw_cfi_funcs(fs, lo, None), a64)
     disp = xa_dw_display(dbg)
     ufs = xa_dw_filter_user(fs, True, None)
     dctx = (al_at(cap, 4) if (al_len(cap) > 4) else None)

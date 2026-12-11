@@ -2257,7 +2257,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_sys_fd_write_ptr") ||
         al_equal(nm, "rt_b_strbuf_push_backref") ||
         al_equal(nm, "rt_b_secret_slot_hmac_into") ||
-        al_equal(nm, "rt_b_secret_slot_hkdf_iv12")) {
+        al_equal(nm, "rt_b_secret_slot_hkdf_iv12") ||
+        al_equal(nm, "rt_b_secret_slot_slice")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_string_ref") ||
         al_equal(nm, "rt_b_string_join") ||
@@ -2270,6 +2271,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_slice_eq") ||
         al_equal(nm, "rt_b_secret_slot_aes128_ecb") ||
         al_equal(nm, "rt_b_secret_slot_ct_eq") ||
+        al_equal(nm, "rt_b_secret_slot_concat") ||
         al_truthy(xav_str_starts_with_p(nm, "rt_b_strbuf_push_"))) {
         return int64_t{2};
       } else if (al_equal(nm, "rt_b_symbolp") ||
@@ -2300,6 +2302,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_secret_slot_from_bytes") ||
         al_equal(nm, "rt_b_secret_slot_random") ||
         al_equal(nm, "rt_b_secret_slot_len") ||
+        al_equal(nm, "rt_b_secret_slot_live_p") ||
         al_equal(nm, "rt_b_secret_slot_wipe") ||
         al_equal(nm, "rt_b_strbuf_len") ||
         al_equal(nm, "rt_b_strbuf_to_str") ||

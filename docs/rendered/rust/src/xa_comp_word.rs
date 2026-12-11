@@ -94,6 +94,12 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![1, "rt_b_secret_slot_random", "rt_clo_secret_slot_random"]
     } else if (name == "secret-slot-len") {
         vec![1, "rt_b_secret_slot_len", "rt_clo_secret_slot_len"]
+    } else if (name == "secret-slot-live-p") {
+        vec![1, "rt_b_secret_slot_live_p", "rt_clo_secret_slot_live_p"]
+    } else if (name == "secret-slot-slice") {
+        vec![3, "rt_b_secret_slot_slice", "rt_clo_secret_slot_slice"]
+    } else if (name == "secret-slot-concat") {
+        vec![2, "rt_b_secret_slot_concat", "rt_clo_secret_slot_concat"]
     } else if (name == "secret-slot-wipe!") {
         vec![1, "rt_b_secret_slot_wipe", "rt_clo_secret_slot_wipe"]
     } else if (name == "secret-slot-aead-seal") {
@@ -328,6 +334,10 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
     } else if ((argc == 1) &&
         al_truthy(&(xa_str_in(hn, "secret-slot-from-bytes", "secret-slot-random", "secret-slot-len")))) {
         1
+    } else if ((argc == 2) && (hn == "secret-slot-concat")) {
+        1
+    } else if ((argc == 3) && (hn == "secret-slot-slice")) {
+        1
     } else if ((argc == 5) && (hn == "secret-slot-aead-seal")) {
         "str"
     } else if ((argc == 7) && (hn == "secret-slot-aead-seal-into")) {
@@ -409,7 +419,11 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
     } else if ((argc == 1) && (hn == "secret-slot-from-bytes")) {
         "str"
     } else if ((argc == 1) &&
-        al_truthy(&(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-wipe!")))) {
+        al_truthy(&(xa_str_in(hn, "secret-slot-random", "secret-slot-len", "secret-slot-live-p", "secret-slot-wipe!")))) {
+        1
+    } else if ((argc == 2) && (hn == "secret-slot-concat")) {
+        1
+    } else if ((argc == 3) && (hn == "secret-slot-slice")) {
         1
     } else if ((argc == 5) && al_truthy(&(xa_str_in(hn, "secret-slot-aead-seal", "secret-slot-aead-open")))) {
         if (idx < 2) {
@@ -603,6 +617,8 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
             "rt_b_secret_slot_from_bytes",
             "rt_b_secret_slot_random",
             "rt_b_secret_slot_len",
+            "rt_b_secret_slot_slice",
+            "rt_b_secret_slot_concat",
             "rt_b_secret_slot_hmac_into",
             "rt_b_secret_slot_hkdf_expand"
         )))) {
@@ -774,6 +790,7 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
                             "rt_b_bytes_hmac_sha256_mac",
                             "rt_b_secret_slot_aes128_ecb",
                             "rt_b_secret_slot_ct_eq",
+                            "rt_b_secret_slot_concat",
                             "rt_ext_bytes_u8_at",
                             "rt_ext_bytes_u16_at",
                             "rt_ext_bytes_u32_at",
@@ -830,6 +847,7 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
                     "rt_b_secret_slot_from_bytes",
                     "rt_b_secret_slot_random",
                     "rt_b_secret_slot_len",
+                    "rt_b_secret_slot_live_p",
                     "rt_b_secret_slot_wipe"
                 )
             }
@@ -863,6 +881,7 @@ pub fn xa_word_rt_arity3_p(rtn: Val) -> Val {
         "rt_crc32_ieee_hw",
         "rt_b_secret_slot_hmac_into",
         "rt_b_secret_slot_hkdf_iv12",
+        "rt_b_secret_slot_slice",
         "rt_b_u8_vec_set_u16",
         "rt_fbip_u8_vec_set_u16",
         "rt_b_u8_vec_set_u32",
