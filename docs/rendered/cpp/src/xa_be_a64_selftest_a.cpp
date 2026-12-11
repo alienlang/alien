@@ -3483,6 +3483,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
                       return ((xa_be_a64_rt_fixed_arity_1("rt_b_cons") == int64_t{2}) &&
                         (xa_be_a64_rt_fixed_arity_1("rt_b_self") == int64_t{0}) &&
                         (xa_be_a64_rt_fixed_arity_1("rt_jit_invoke_tramp") == int64_t{7}) &&
+                        (xa_be_a64_rt_fixed_arity_1("rt_b_bytes_find_non_ascii") == int64_t{2}) &&
                         (xa_be_a64_rt_fixed_arity_1("rt_unknown_xyz") == int64_t{-1}));
                     }
                   );
