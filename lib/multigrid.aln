@@ -116,13 +116,17 @@
   ;; Two positive scales define a piecewise-constant medium split across an x-face.
   (struct Stencil (nx i64) (ny i64) (nz i64) (ax f64) (ay f64) (lo f64) (hi f64) (face f64))
 
-  ;; Emits a single row in ascending column order and folds missing boundary neighbors into the diagonal.
-  (def- emit ((s Stencil) (i i64) (n i64) (lane i64) (w i64) (p !i32-vec) (ix !i32-vec) (data !f64-vec)) -> sc/CsrMatrix
-    (cond
-      ((fx= i n) (sc/make-csrmatrix n n (i32-vec-set p i w) ix data))
-      ((fx= lane 7) (emit s (fx+ i 1) n 0 w (i32-vec-set p (fx+ i 1) w) ix data))
-      (t (let* ((nx (stencil-nx s)) (ny (stencil-ny s)) (nz (stencil-nz s)) (xy (fx* nx ny))
-                (x (fxmod i nx)) (y (fxmod (fx/ i nx) ny)) (z (fx/ i xy)) (split (fx/ nx 2))
+  ;; Emits one CSR stencil entry per lane across (z, y, x) without integer division or modulo.
+  (def- emit-row ((s Stencil) (x i64) (y i64) (z i64) (i i64) (lane i64) (w i64)
+                  (p !i32-vec) (ix !i32-vec) (data !f64-vec)) -> sc/CsrMatrix
+    (let ((nx (stencil-nx s)) (ny (stencil-ny s)) (nz (stencil-nz s)))
+      (cond
+        ((fx>= z nz) (sc/make-csrmatrix i i (i32-vec-set p i w) ix data))
+        ((fx>= y ny) (emit-row s 0 0 (fx+ z 1) i 0 w p ix data))
+        ((fx>= x nx) (emit-row s 0 (fx+ y 1) z i 0 w p ix data))
+        ((fx= lane 7) (emit-row s (fx+ x 1) y z (fx+ i 1) 0 w (i32-vec-set p (fx+ i 1) w) ix data))
+        (t
+         (let* ((xy (fx* nx ny)) (split (fxshr nx 1))
                 (m (if (fx< x split) (stencil-lo s) (stencil-hi s)))
                 (wx0 (f64* (stencil-ax s) (if (fx= x split) (stencil-face s) m)))
                 (wx1 (f64* (stencil-ax s) (if (fx= (fx+ x 1) split) (stencil-face s) m)))
@@ -139,8 +143,8 @@
                          ((fx= lane 2) (f64- 0.0 wx0))
                          ((fx= lane 4) (f64- 0.0 wx1))
                          (t (f64+ (f64+ wx0 wx1) (f64+ (f64+ wy wy) (f64+ wz wz)))))))
-           (if (fx< j 0) (emit s i n (fx+ lane 1) w p ix data)
-             (emit s i n (fx+ lane 1) (fx+ w 1) p (i32-vec-set ix w j) (f64-vec-set data w v)))))))
+           (if (fx< j 0) (emit-row s x y z i (fx+ lane 1) w p ix data)
+             (emit-row s x y z i (fx+ lane 1) (fx+ w 1) p (i32-vec-set ix w j) (f64-vec-set data w v))))))))
 
   ;; Checks the exact stored entry count and coefficient range before allocating any CSR buffers.
   (def- build ((nx int) (ny int) (nz int) (ax f64) (ay f64) (lo f64) (hi f64) (lim MultigridLimits))
@@ -157,8 +161,8 @@
               (upper (f64* (f64* large 2.0) (f64+ (f64+ ax ay) (if (fx= z 1) 0.0 1.0)))))
          (if (and (fx<= nnz (narrow (multigridlimits-max-nnz lim)))
                   (f64> small 0.0) (f64> (f64* small ax) 0.0) (f64> (f64* small ay) 0.0) (sc/finite-p upper))
-           (res/Ok (emit (make-stencil x y z ax ay lo hi face) 0 n 0 0
-                         (i32-vec-make (fx+ n 1) 0) (i32-vec-make nnz 0) (f64-vec-make nnz 0.0)))
+           (res/Ok (emit-row (make-stencil x y z ax ay lo hi face) 0 0 0 0 0 0
+                             (i32-vec-make (fx+ n 1) 0) (i32-vec-make nnz 0) (f64-vec-make nnz 0.0)))
            (res/Err "multigrid: stencil entries or coefficients exceed limits"))))))
 
   ;; Five-point Dirichlet Laplacian with nx*ny free nodes and unit lattice spacing.
