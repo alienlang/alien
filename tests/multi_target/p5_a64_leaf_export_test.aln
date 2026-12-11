@@ -155,9 +155,10 @@
              (rows (s/split-lines (p5-run (list od "-d" "-r" "--no-show-raw-insn" obj)))))
         (if apple (p5-check "Mach-O zero svc and x18/w18" (p5-clean rows '("svc") '("x18" "w18"))) nil)
         (p5-audit-syms '("leaf_add_i64" "leaf_add_int" "leaf_add_huge" "leaf_is_gt" "leaf_is_eq"
-                         "leaf_bool_id" "leaf_mix6" "leaf_sum_loop" "leaf_on_err" "leaf_noop" "leaf_id")
+                         "leaf_bool_id" "leaf_mix6" "leaf_sum_loop" "leaf_on_err" "leaf_noop" "leaf_id"
+                         "gen_f64_add")
           table rows apple t)
-        (p5-audit-syms '("gen_f64_add" "gen_cstr_len" "gen_alloc" "gen_throw" "gen_call")
+        (p5-audit-syms '("gen_cstr_len" "gen_alloc" "gen_throw" "gen_call")
           table rows apple nil)))
     obj))
 

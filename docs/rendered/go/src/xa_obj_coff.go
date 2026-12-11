@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 48 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 108 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,8 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -48,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1178,5 +1194,1904 @@ func xaObjCoffEmitDbg(bundle0 any, dbg any, extra any) any {
 		extra,
 	)
 	return xaObjCoffEmitWithDsecs(bundle, dsecs)
+}
+
+// True when any FFI parameter descriptor in `params` has C type `"f64"`.
+func xaBeLeafHasF64P(params any) any {
+	if (params == nil) {
+		return nil
+	} else if alEqual(xaBeX64ParamFty(alHead(params)), "f64") {
+		return true
+	} else {
+		return xaBeLeafHasF64P(alTail(params))
+	}
+}
+
+// Count GPR (integer/pointer/bool) and FPR (`f64`) parameters in `params`, returning `(ngpr . nfpr)`.
+func xaBeLeafCountRegs(params any, ng any, nf any) any {
+	if (params == nil) {
+		return alCons(ng, nf)
+	} else if alEqual(xaBeX64ParamFty(alHead(params)), "f64") {
+		return xaBeLeafCountRegs(alTail(params), ng, alWrap((nf + 1)))
+	} else {
+		return xaBeLeafCountRegs(alTail(params), alWrap((ng + 1)), nf)
+	}
+}
+
+// True when AIR operand `o` is `(var name)`.
+func xaBeLeafOpVarP(o any) any {
+	return (pairp(o) && alEq(alHead(o), alSym("var")) && pairp(alTail(o)) && stringp(nth(1, o)))
+}
+
+// True when AIR operand `o` is `(imm-i v)`.
+func xaBeLeafOpImmiP(o any, v any) any {
+	return (pairp(o) && alEq(alHead(o), alSym("imm-i")) && alEqual(nth(1, o), v))
+}
+
+// True when AIR operand `o` is `(imm-type ty)`.
+func xaBeLeafOpTyP(o any, ty any) any {
+	return (pairp(o) && alEq(alHead(o), alSym("imm-type")) && alEqual(alStr(nth(1, o)), ty))
+}
+
+// Chase `f64-subst` replacement chains with a bounded step count.
+func xaBeLeafUbResolve(nm any, subst any, fuel any) any {
+	if ((fuel <= 0) || (!(alHas(subst, nm)))) {
+		return nm
+	} else {
+		return xaBeLeafUbResolve(alGet(subst, nm), subst, alWrap((fuel - 1)))
+	}
+}
+
+// Pure scalar AIR-L opcode allowlist for unboxed `f64` and integer/bool leaf clones.
+func xaBeLeafUbOpOkP(op any) any {
+	return alOr(
+		xaBeX64LeafAirOpOkP(op),
+		func() any {
+			return xaBeX64LeafInP(
+				op,
+				[]any{
+					"l.fadd",
+					"l.fsub",
+					"l.fmul",
+					"l.fdiv",
+					"l.fsqrt",
+					"l.fmin",
+					"l.fmax",
+					"l.fcmp",
+					"l.cvt.f64.i64",
+					"l.bitcast",
+				},
+			)
+		},
+	)
+}
+
+// Check all blocks for unique block names and unique SSA definitions, building `name -> blk-index` or `'fail`.
+func xaBeLeafUbChkSsa(blks any, b any, nb any, entry any, defs any, bidx any) any {
+	if (b >= nb) {
+		return alCons(defs, bidx)
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		bnm := xaAirBlkName(blk)
+		dup := ((b > 0) && (alHas(bidx, bnm) || alEqual(bnm, entry)))
+		bps := func() any { if (b == 0) { return nil }; return xaAirBlkParams(blk) }()
+		d1 := func() any { if alTruthy(dup) { return alSym("fail") }; return xaBeX64LeafAddDefs(bps, defs) }()
+		insts := xaAirBlkInsts(blk)
+		d2 := func() any { if alEq(d1, alSym("fail")) { return alSym("fail") }; return xaBeLeafUbChkInsts(insts, 0, xaAirVNinsts(insts), d1) }()
+		if alEq(d2, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbChkSsa(blks, alWrap((b + 1)), nb, entry, d2, alPut(bidx, bnm, b))
+		}
+	}
+}
+
+// Add all instruction destination SSA names of `insts[i..n)` into `defs`, failing on duplicates.
+func xaBeLeafUbChkInsts(insts any, i any, n any, defs any) any {
+	if (i >= n) {
+		return defs
+	} else {
+		d1 := xaBeX64LeafAddDefs(xaAirInstDsts(xaAirVInstAt(insts, i)), defs)
+		if alEq(d1, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbChkInsts(insts, alWrap((i + 1)), n, d1)
+		}
+	}
+}
+
+// Seed initial `(f64-val fix-val f64-params)` maps from AIR params `fps` and FFI params `params`.
+func xaBeLeafUbSeed(fps any, params any, fv any, fxv any, fp any) any {
+	if ((fps == nil) || (params == nil)) {
+		return []any{fv, fxv, fp}
+	} else {
+		pn := xaAirVParamName(alHead(fps))
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			return xaBeLeafUbSeed(alTail(fps), alTail(params), alPut(fv, pn, pn), fxv, alPut(fp, pn, true))
+		} else if alTruthy(xaBeX64LeafIntFtyP(fty)) {
+			return xaBeLeafUbSeed(alTail(fps), alTail(params), fv, alPut(fxv, pn, true), fp)
+		} else {
+			return xaBeLeafUbSeed(alTail(fps), alTail(params), fv, fxv, fp)
+		}
+	}
+}
+
+// Match a binary op comparing `(var x)` with `(imm-i c)` in either operand order, returning `(x . c)` or nil.
+func xaBeLeafUbVarImm(a0 any, a1 any) any {
+	if (alTruthy(xaBeLeafOpVarP(a0)) &&
+		pairp(a1) &&
+		alEq(alHead(a1), alSym("imm-i")) &&
+		numberp(nth(1, a1))) {
+		return alCons(nth(1, a0), nth(1, a1))
+	} else if (alTruthy(xaBeLeafOpVarP(a1)) &&
+		pairp(a0) &&
+		alEq(alHead(a0), alSym("imm-i")) &&
+		numberp(nth(1, a0))) {
+		return alCons(nth(1, a1), nth(1, a0))
+	} else {
+		return nil
+	}
+}
+
+// Analyze one AIR-L instruction `ins` in block `bid`, updating unboxing state vector `st` (11 slots) or `'fail`.
+// Slots: 0=f64-val 1=fix-val 2=k-tag 3=k-hdr 4=k-const 5=k-b1 6=f64-subst 7=drop-defs 8=opt-drop 9=allocs 10=sel-f64.
+func xaBeLeafUbScanInst(ins any, bid any, st any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	dsts := xaAirInstDsts(ins)
+	d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+	a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+	a1 := func() any { if (pairp(args) && pairp(alTail(args))) { return nth(1, args) }; return nil }()
+	fv := alAt(st, 0)
+	fxv := alAt(st, 1)
+	kt := alAt(st, 2)
+	kh := alAt(st, 3)
+	kc := alAt(st, 4)
+	kb := alAt(st, 5)
+	fs := alAt(st, 6)
+	dd := alAt(st, 7)
+	od := alAt(st, 8)
+	al := alAt(st, 9)
+	sf := alAt(st, 10)
+	if (alEqual(op, "h.refine") && alTruthy(d0) && alTruthy(xaBeLeafOpVarP(a0))) {
+		v := nth(1, a0)
+		if alHas(fv, v) {
+			return []any{alPut(fv, d0, alGet(fv, v)), fxv, kt, kh, kc, kb, fs, alPut(dd, d0, true), od, al, sf}
+		} else if alHas(fxv, v) {
+			return []any{fv, alPut(fxv, d0, true), kt, kh, kc, kb, fs, dd, od, al, sf}
+		} else {
+			return st
+		}
+	} else if (alEqual(op, "l.val.bits") && alTruthy(d0) && alTruthy(xaBeLeafOpVarP(a0))) {
+		v := nth(1, a0)
+		if alHas(fv, v) {
+			return []any{fv, fxv, alPut(kt, d0, 5), kh, kc, kb, fs, alPut(dd, d0, true), od, al, sf}
+		} else if alHas(fxv, v) {
+			return []any{fv, fxv, alPut(kt, d0, 0), kh, kc, kb, fs, dd, od, al, sf}
+		} else {
+			return st
+		}
+	} else if (alEqual(op, "l.or") &&
+		alTruthy(d0) &&
+		alTruthy(xaBeLeafOpVarP(a0)) &&
+		alTruthy(xaBeLeafOpVarP(a1))) {
+		if (alEqual(alGet(kt, nth(1, a0)), 0) && alEqual(alGet(kt, nth(1, a1)), 0)) {
+			return []any{fv, fxv, alPut(kt, d0, 0), kh, kc, kb, fs, dd, od, al, sf}
+		} else {
+			return st
+		}
+	} else if alEqual(op, "l.load") {
+		a2 := func() any { if (xaListLen(args) >= 3) { return nth(2, args) }; return nil }()
+		if (alTruthy(d0) &&
+			alTruthy(xaBeLeafOpTyP(a0, "i64")) &&
+			alTruthy(xaBeLeafOpVarP(a1)) &&
+			alHas(fv, nth(1, a1)) &&
+			alTruthy(xaBeLeafOpImmiP(a2, -5))) {
+			return []any{fv, fxv, kt, alPut(kh, d0, true), kc, kb, fs, alPut(dd, d0, true), od, al, sf}
+		} else if (alTruthy(d0) &&
+			alTruthy(xaBeLeafOpTyP(a0, "f64")) &&
+			alTruthy(xaBeLeafOpVarP(a1)) &&
+			alHas(fv, nth(1, a1)) &&
+			alTruthy(xaBeLeafOpImmiP(a2, 3))) {
+			return []any{
+				fv,
+				fxv,
+				kt,
+				kh,
+				kc,
+				kb,
+				alPut(fs, d0, xaBeLeafUbResolve(alGet(fv, nth(1, a1)), fs, 32)),
+				alPut(dd, d0, true),
+				od,
+				al,
+				sf,
+			}
+		} else {
+			return alSym("fail")
+		}
+	} else if (alEqual(op, "l.and") && alTruthy(d0)) {
+		vi := xaBeLeafUbVarImm(a0, a1)
+		if (vi == nil) {
+			return st
+		} else if (alEqual(alTail(vi), 7) && alEqual(alGet(kt, alHead(vi)), 5)) {
+			return []any{fv, fxv, kt, kh, alPut(kc, d0, 5), kb, fs, alPut(dd, d0, true), od, al, sf}
+		} else if (alEqual(alTail(vi), 7) && alEqual(alGet(kt, alHead(vi)), 0)) {
+			return []any{fv, fxv, kt, kh, alPut(kc, d0, 0), kb, fs, dd, alPut(od, d0, true), al, sf}
+		} else if (alEqual(alTail(vi), 248) && alHas(kh, alHead(vi))) {
+			return []any{fv, fxv, kt, kh, alPut(kc, d0, 216), kb, fs, alPut(dd, d0, true), od, al, sf}
+		} else {
+			return st
+		}
+	} else if ((alEqual(op, "l.eq") || alEqual(op, "l.ne")) && alTruthy(d0)) {
+		vi := xaBeLeafUbVarImm(a0, a1)
+		if (alTruthy(vi) && alHas(kc, alHead(vi))) {
+			eqp := alEqual(alGet(kc, alHead(vi)), alTail(vi))
+			bv := func() any { if alEqual(op, "l.eq") { return eqp }; return (!alTruthy(eqp)) }()
+			kb1 := alPut(kb, d0, func() any { if alTruthy(bv) { return alSym("true") }; return alSym("false") }())
+			if alHas(dd, alHead(vi)) {
+				return []any{fv, fxv, kt, kh, kc, kb1, fs, alPut(dd, d0, true), od, al, sf}
+			} else {
+				return []any{fv, fxv, kt, kh, kc, kb1, fs, dd, alPut(od, d0, true), al, sf}
+			}
+		} else {
+			return st
+		}
+	} else if (alEqual(op, "l.alloc") &&
+		alTruthy(d0) &&
+		alTruthy(xaBeLeafOpImmiP(a0, 16)) &&
+		alTruthy(xaBeLeafOpImmiP(a1, 4312))) {
+		return []any{
+			fv,
+			fxv,
+			kt,
+			kh,
+			kc,
+			kb,
+			fs,
+			alPut(dd, d0, true),
+			od,
+			alPut(al, d0, []any{alSym("alloc"), bid, nil}),
+			sf,
+		}
+	} else if alEqual(op, "l.store") {
+		a2 := func() any { if (xaListLen(args) >= 4) { return nth(2, args) }; return nil }()
+		a3 := func() any { if (xaListLen(args) >= 4) { return nth(3, args) }; return nil }()
+		p := func() any { if alTruthy(xaBeLeafOpVarP(a1)) { return nth(1, a1) }; return nil }()
+		ae := func() any { if (alTruthy(p) && alHas(al, p)) { return alGet(al, p) }; return nil }()
+		if ((dsts == nil) &&
+			alTruthy(xaBeLeafOpTyP(a0, "f64")) &&
+			alTruthy(ae) &&
+			alEq(nth(0, ae), alSym("alloc")) &&
+			alEqual(nth(1, ae), bid) &&
+			alTruthy(xaBeLeafOpImmiP(a2, 8)) &&
+			alTruthy(xaBeLeafOpVarP(a3))) {
+			return []any{
+				fv,
+				fxv,
+				kt,
+				kh,
+				kc,
+				kb,
+				fs,
+				dd,
+				od,
+				alPut(al, p, []any{alSym("stored"), bid, xaBeLeafUbResolve(nth(1, a3), fs, 32)}),
+				sf,
+			}
+		} else {
+			return alSym("fail")
+		}
+	} else if alEqual(op, "l.tag") {
+		p := func() any { if alTruthy(xaBeLeafOpVarP(a0)) { return nth(1, a0) }; return nil }()
+		ae := func() any { if (alTruthy(p) && alHas(al, p)) { return alGet(al, p) }; return nil }()
+		if (alTruthy(d0) &&
+			alTruthy(ae) &&
+			alEq(nth(0, ae), alSym("stored")) &&
+			alEqual(nth(1, ae), bid) &&
+			alTruthy(xaBeLeafOpImmiP(a1, 5))) {
+			return []any{
+				alPut(fv, d0, nth(2, ae)),
+				fxv,
+				kt,
+				kh,
+				kc,
+				kb,
+				fs,
+				alPut(dd, d0, true),
+				od,
+				alPut(al, p, []any{alSym("tagged"), bid, nth(2, ae)}),
+				sf,
+			}
+		} else {
+			return alSym("fail")
+		}
+	} else if alEqual(op, "call.rt") {
+		if (alTruthy(d0) &&
+			(xaListLen(args) == 2) &&
+			pairp(a0) &&
+			alEq(alHead(a0), alSym("imm-sym")) &&
+			alEqual(alStr(nth(1, a0)), "rt_f64_box") &&
+			alTruthy(xaBeLeafOpVarP(a1))) {
+			return []any{
+				alPut(fv, d0, xaBeLeafUbResolve(nth(1, a1), fs, 32)),
+				fxv,
+				kt,
+				kh,
+				kc,
+				kb,
+				fs,
+				alPut(dd, d0, true),
+				od,
+				al,
+				sf,
+			}
+		} else {
+			return alSym("fail")
+		}
+	} else if (alEqual(op, "l.select") &&
+		alTruthy(d0) &&
+		(xaListLen(args) == 3) &&
+		alTruthy(xaBeLeafOpVarP(a1)) &&
+		alTruthy(xaBeLeafOpVarP(nth(2, args))) &&
+		alHas(fv, nth(1, a1)) &&
+		alHas(fv, nth(1, nth(2, args)))) {
+		fa := xaBeLeafUbResolve(alGet(fv, nth(1, a1)), fs, 32)
+		fb := xaBeLeafUbResolve(alGet(fv, nth(1, nth(2, args))), fs, 32)
+		return []any{alPut(fv, d0, d0), fxv, kt, kh, kc, kb, fs, dd, od, al, alPut(sf, d0, []any{a0, fa, fb})}
+	} else if alTruthy(xaBeLeafUbOpOkP(op)) {
+		return st
+	} else {
+		return alSym("fail")
+	}
+}
+
+// Scan all instructions `insts[i..n)` of block `bid`, threading unboxing state `st`.
+func xaBeLeafUbScanInsts(insts any, i any, n any, bid any, st any) any {
+	if (alEq(st, alSym("fail")) || (i >= n)) {
+		return st
+	} else {
+		return xaBeLeafUbScanInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			bid,
+			xaBeLeafUbScanInst(xaAirVInstAt(insts, i), bid, st),
+		)
+	}
+}
+
+// BFS over reachable blocks starting from worklist `wl`, folding proven-constant `br` terminators to `jump`.
+// Returns `(vis folded st)` or `'fail` when a reachable block traps, jumps to entry, or fails instruction checks.
+func xaBeLeafUbScanBlks(blks any, bidx any, entry any, wl any, vis any, folded any, st any) any {
+	if (wl == nil) {
+		return []any{vis, folded, st}
+	} else {
+		bi := alHead(wl)
+		if alHas(vis, bi) {
+			return xaBeLeafUbScanBlks(blks, bidx, entry, alTail(wl), vis, folded, st)
+		} else {
+			blk := xaAirVBlkAt(blks, bi)
+			insts := xaAirBlkInsts(blk)
+			st1 := xaBeLeafUbScanInsts(insts, 0, xaAirVNinsts(insts), bi, st)
+			if alEq(st1, alSym("fail")) {
+				return alSym("fail")
+			} else {
+				tm := xaAirBlkTerm(blk)
+				top := alStr(xaAirTermOp(tm))
+				targs := xaAirTermArgs(tm)
+				vis1 := alPut(vis, bi, true)
+				if (alEqual(top, "ret") && (xaListLen(targs) == 1)) {
+					return xaBeLeafUbScanBlks(blks, bidx, entry, alTail(wl), vis1, folded, st1)
+				} else if (alEqual(top, "jump") &&
+					(xaListLen(targs) == 1) &&
+					alTruthy(xaBeX64LeafBrefP(alHead(targs))) &&
+					(!(alEqual(nth(1, alHead(targs)), entry))) &&
+					alHas(bidx, nth(1, alHead(targs)))) {
+					return xaBeLeafUbScanBlks(
+						blks,
+						bidx,
+						entry,
+						alCons(alGet(bidx, nth(1, alHead(targs))), alTail(wl)),
+						vis1,
+						folded,
+						st1,
+					)
+				} else if (alEqual(top, "br") &&
+					(xaListLen(targs) == 3) &&
+					alTruthy(xaBeLeafOpVarP(alHead(targs))) &&
+					alTruthy(xaBeX64LeafBrefP(nth(1, targs))) &&
+					alTruthy(xaBeX64LeafBrefP(nth(2, targs)))) {
+					cv := alGet(alAt(st1, 5), nth(1, alHead(targs)))
+					rt := nth(1, targs)
+					rf := nth(2, targs)
+					if alEq(cv, alSym("true")) {
+						if (alEqual(nth(1, rt), entry) || (!(alHas(bidx, nth(1, rt))))) {
+							return alSym("fail")
+						} else {
+							return xaBeLeafUbScanBlks(
+								blks,
+								bidx,
+								entry,
+								alCons(alGet(bidx, nth(1, rt)), alTail(wl)),
+								vis1,
+								alPut(folded, bi, xaAirMkTerm("jump", []any{rt}, xaAirTermSrc(tm), xaAirTermAttrs(tm))),
+								st1,
+							)
+						}
+					} else if alEq(cv, alSym("false")) {
+						if (alEqual(nth(1, rf), entry) || (!(alHas(bidx, nth(1, rf))))) {
+							return alSym("fail")
+						} else {
+							return xaBeLeafUbScanBlks(
+								blks,
+								bidx,
+								entry,
+								alCons(alGet(bidx, nth(1, rf)), alTail(wl)),
+								vis1,
+								alPut(folded, bi, xaAirMkTerm("jump", []any{rf}, xaAirTermSrc(tm), xaAirTermAttrs(tm))),
+								st1,
+							)
+						}
+					} else if (alEqual(nth(1, rt), entry) ||
+						alEqual(nth(1, rf), entry) ||
+						(!(alHas(bidx, nth(1, rt)))) ||
+						(!(alHas(bidx, nth(1, rf))))) {
+						return alSym("fail")
+					} else {
+						return xaBeLeafUbScanBlks(
+							blks,
+							bidx,
+							entry,
+							alCons(alGet(bidx, nth(1, rt)), alCons(alGet(bidx, nth(1, rf)), alTail(wl))),
+							vis1,
+							folded,
+							st1,
+						)
+					}
+				} else {
+					return alSym("fail")
+				}
+			}
+		}
+	}
+}
+
+// Verify that every recognized `l.alloc` candidate in `al` reached its `'tagged` state.
+func xaBeLeafUbAllocsOkP(ks any, al any) any {
+	if (ks == nil) {
+		return true
+	} else if alEq(nth(0, alGet(al, alHead(ks))), alSym("tagged")) {
+		return xaBeLeafUbAllocsOkP(alTail(ks), al)
+	} else {
+		return nil
+	}
+}
+
+// Collect non-entry reachable block parameters and incoming edges `(target . args)` from folded terminators.
+func xaBeLeafUbEdges(blks any, b any, nb any, vis any, folded any, edges any, bpm any, pns any) any {
+	if (b >= nb) {
+		return []any{edges, bpm, pns}
+	} else if (!(alHas(vis, b))) {
+		return xaBeLeafUbEdges(blks, alWrap((b + 1)), nb, vis, folded, edges, bpm, pns)
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		bps := func() any { if (b == 0) { return nil }; return xaAirBlkParams(blk) }()
+		bnames := xaBeX64LeafNames(bps, nil)
+		bpm1 := func() any { if (b == 0) { return bpm }; return alPut(bpm, xaAirBlkName(blk), bnames) }()
+		pns1 := xaRevPrepend(bnames, pns)
+		tm := func() any { if alHas(folded, b) { return alGet(folded, b) }; return xaAirBlkTerm(blk) }()
+		top := alStr(xaAirTermOp(tm))
+		ta := xaAirTermArgs(tm)
+		e1 := func() any {
+			if alEqual(top, "jump") {
+				return alCons(alCons(nth(1, alHead(ta)), nth(2, alHead(ta))), edges)
+			} else if alEqual(top, "br") {
+				return alCons(alCons(nth(1, nth(1, ta)), nth(2, nth(1, ta))), alCons(alCons(nth(1, nth(2, ta)), nth(2, nth(2, ta))), edges))
+			} else {
+				return edges
+			}
+		}()
+		return xaBeLeafUbEdges(blks, alWrap((b + 1)), nb, vis, folded, e1, bpm1, pns1)
+	}
+}
+
+// Promote non-entry reachable `val` block parameters whose every incoming edge passes an `f64-val`, returning
+// `(f64-val-updated . f64-bparams-map)` or `'fail` on edge mismatch.
+func xaBeLeafUbBparams(blks any, nb any, vis any, folded any, fv0 any) any {
+	er := xaBeLeafUbEdges(blks, 0, nb, vis, folded, nil, map[any]any{}, nil)
+	srcs := xaBeX64LeafEdgeSrcs(nth(0, er), nth(1, er), map[any]any{})
+	if alEq(srcs, alSym("fail")) {
+		return alSym("fail")
+	} else {
+		rules := xaBeX64LeafBparamRules(nth(2, er), srcs, nil)
+		seed := xaBeX64LeafFmInit(rules, fv0)
+		fm := xaBeX64LeafFmFix(rules, seed, alWrap((xaListLen(rules) + 1)))
+		if alEq(fm, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbBparamCollect(nth(2, er), fm, fv0, map[any]any{})
+		}
+	}
+}
+
+// Add surviving promoted `f64` block parameters from `pns` into `(fv . fbp)`.
+func xaBeLeafUbBparamCollect(pns any, fm any, fv any, fbp any) any {
+	if (pns == nil) {
+		return alCons(fv, fbp)
+	} else {
+		p := alHead(pns)
+		if ((!(alGet(fm, p) == nil)) && (!(alHas(fv, p)))) {
+			return xaBeLeafUbBparamCollect(alTail(pns), fm, alPut(fv, p, p), alPut(fbp, p, true))
+		} else {
+			return xaBeLeafUbBparamCollect(alTail(pns), fm, fv, fbp)
+		}
+	}
+}
+
+// Rewrite a single AIR operand, substituting `(var v)` through `fs` (and `fv` when `unbox-p` is true).
+func xaBeLeafUbRwOp(o any, fv any, fs any, unboxP any) any {
+	if alTruthy(xaBeLeafOpVarP(o)) {
+		v := nth(1, o)
+		v1 := func() any { if (alTruthy(unboxP) && alHas(fv, v)) { return alGet(fv, v) }; return v }()
+		return []any{alSym("var"), xaBeLeafUbResolve(v1, fs, 32)}
+	} else {
+		return o
+	}
+}
+
+// Rewrite an instruction's operand list through `fs`.
+func xaBeLeafUbRwOps(os any, fv any, fs any, acc any) any {
+	if (os == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeLeafUbRwOps(alTail(os), fv, fs, alCons(xaBeLeafUbRwOp(alHead(os), fv, fs, nil), acc))
+	}
+}
+
+// Rewrite edge argument operands against target block parameter names `pns`, unboxing promoted `f64` params.
+func xaBeLeafUbRwEargs(pns any, args any, fv any, fs any, fbp any, acc any) any {
+	if ((pns == nil) || (args == nil)) {
+		return reverse(acc)
+	} else {
+		return xaBeLeafUbRwEargs(
+			alTail(pns),
+			alTail(args),
+			fv,
+			fs,
+			fbp,
+			alCons(xaBeLeafUbRwOp(alHead(args), fv, fs, alHas(fbp, alHead(pns))), acc),
+		)
+	}
+}
+
+// Rewrite a block reference `(blk-ref name args)`.
+func xaBeLeafUbRwBref(br any, bpm any, fv any, fs any, fbp any) any {
+	bn := nth(1, br)
+	return []any{alSym("blk-ref"), bn, xaBeLeafUbRwEargs(alGet(bpm, bn), nth(2, br), fv, fs, fbp, nil)}
+}
+
+// Rewrite one block's terminator, unboxing `ret` operands when `ret-f64-p` is set.
+func xaBeLeafUbRwTerm(tm any, bpm any, fv any, fs any, fbp any, retF64P any) any {
+	top := alStr(xaAirTermOp(tm))
+	ta := xaAirTermArgs(tm)
+	if alEqual(top, "ret") {
+		return xaAirMkTerm(
+			"ret",
+			[]any{xaBeLeafUbRwOp(alHead(ta), fv, fs, retF64P)},
+			xaAirTermSrc(tm),
+			xaAirTermAttrs(tm),
+		)
+	} else if alEqual(top, "jump") {
+		return xaAirMkTerm(
+			"jump",
+			[]any{xaBeLeafUbRwBref(alHead(ta), bpm, fv, fs, fbp)},
+			xaAirTermSrc(tm),
+			xaAirTermAttrs(tm),
+		)
+	} else if alEqual(top, "br") {
+		return xaAirMkTerm(
+			"br",
+			[]any{
+				xaBeLeafUbRwOp(alHead(ta), fv, fs, nil),
+				xaBeLeafUbRwBref(nth(1, ta), bpm, fv, fs, fbp),
+				xaBeLeafUbRwBref(nth(2, ta), bpm, fv, fs, fbp),
+			},
+			xaAirTermSrc(tm),
+			xaAirTermAttrs(tm),
+		)
+	} else {
+		return tm
+	}
+}
+
+// Rewrite parameter list `ps`, changing parameter types to `"f64"` for every name in `fmap`.
+func xaBeLeafUbRwParams(ps any, fmap any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		pn := xaAirVParamName(p)
+		return xaBeLeafUbRwParams(
+			alTail(ps),
+			fmap,
+			alCons(func() any { if alHas(fmap, pn) { return []any{pn, "f64", nil} }; return []any{pn, xaAirVParamType(p), nil} }(), acc),
+		)
+	}
+}
+
+// Rewrite block instructions `insts[i..n)`, dropping unboxed/boxed/guard defs and rewriting `select-f64`.
+func xaBeLeafUbRwInsts(insts any, i any, n any, dd any, sf any, fv any, fs any, al any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
+		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		args := xaAirInstArgs(ins)
+		if (alTruthy(d0) && alHas(dd, d0)) {
+			return xaBeLeafUbRwInsts(insts, alWrap((i + 1)), n, dd, sf, fv, fs, al, acc)
+		} else if (alEqual(op, "l.store") &&
+			(xaListLen(args) >= 4) &&
+			alTruthy(xaBeLeafOpVarP(nth(1, args))) &&
+			alHas(al, nth(1, nth(1, args)))) {
+			return xaBeLeafUbRwInsts(insts, alWrap((i + 1)), n, dd, sf, fv, fs, al, acc)
+		} else if (alTruthy(d0) && alHas(sf, d0)) {
+			se := alGet(sf, d0)
+			return xaBeLeafUbRwInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				dd,
+				sf,
+				fv,
+				fs,
+				al,
+				alCons(xaAirMkInst(
+					[]any{[]any{d0, "f64"}},
+					"l.select",
+					[]any{
+						xaBeLeafUbRwOp(nth(0, se), fv, fs, nil),
+						[]any{alSym("var"), xaBeLeafUbResolve(nth(1, se), fs, 32)},
+						[]any{alSym("var"), xaBeLeafUbResolve(nth(2, se), fs, 32)},
+					},
+					nil,
+					xaAirInstSrc(ins),
+					nil,
+				), acc),
+			)
+		} else {
+			return xaBeLeafUbRwInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				dd,
+				sf,
+				fv,
+				fs,
+				al,
+				alCons(xaAirMkInst(
+					dsts,
+					op,
+					xaBeLeafUbRwOps(args, fv, fs, nil),
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				), acc),
+			)
+		}
+	}
+}
+
+// Rewrite all reachable blocks `b..nb-1` into a list of clean AIR-L blocks.
+func xaBeLeafUbRwBlks(blks any, b any, nb any, vis any, folded any, bpm any, fp any, fbp any, fv any, fs any, dd any, sf any, al any, retF64P any, acc any) any {
+	if (b >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else if (!(alHas(vis, b))) {
+		return xaBeLeafUbRwBlks(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			vis,
+			folded,
+			bpm,
+			fp,
+			fbp,
+			fv,
+			fs,
+			dd,
+			sf,
+			al,
+			retF64P,
+			acc,
+		)
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		tm0 := func() any { if alHas(folded, b) { return alGet(folded, b) }; return xaAirBlkTerm(blk) }()
+		bps := xaBeLeafUbRwParams(
+			xaAirBlkParams(blk),
+			func() any { if (b == 0) { return fp }; return fbp }(),
+			nil,
+		)
+		insts := xaBeLeafUbRwInsts(
+			xaAirBlkInsts(blk),
+			0,
+			xaAirVNinsts(xaAirBlkInsts(blk)),
+			dd,
+			sf,
+			fv,
+			fs,
+			al,
+			nil,
+		)
+		tm := xaBeLeafUbRwTerm(tm0, bpm, fv, fs, fbp, retF64P)
+		return xaBeLeafUbRwBlks(
+			blks,
+			alWrap((b + 1)),
+			nb,
+			vis,
+			folded,
+			bpm,
+			fp,
+			fbp,
+			fv,
+			fs,
+			dd,
+			sf,
+			al,
+			retF64P,
+			alCons(xaAirMkBlk(-1, xaAirBlkName(blk), bps, insts, tm, nil), acc),
+		)
+	}
+}
+
+// Check that two AIR parameter lists match in length, SSA names, and declared types.
+func xaBeLeafUbParamsMatchP(ps1 any, ps2 any) any {
+	if ((ps1 == nil) && (ps2 == nil)) {
+		return true
+	} else if ((ps1 == nil) || (ps2 == nil)) {
+		return nil
+	} else if (alEqual(xaAirVParamName(alHead(ps1)), xaAirVParamName(alHead(ps2))) &&
+		alEqual(alStr(xaAirVParamType(alHead(ps1))), alStr(xaAirVParamType(alHead(ps2))))) {
+		return xaBeLeafUbParamsMatchP(alTail(ps1), alTail(ps2))
+	} else {
+		return nil
+	}
+}
+
+// Check that rewritten entry AIR params `fps` match FFI `params` (`"f64"` iff FFI `"f64"`, else `"val"`).
+func xaBeLeafUbParamsFfiOkP(fps any, params any) any {
+	if ((fps == nil) && (params == nil)) {
+		return true
+	} else if ((fps == nil) || (params == nil)) {
+		return nil
+	} else if alTruthy(func() any {
+		want := func() any { if alEqual(xaBeX64ParamFty(alHead(params)), "f64") { return "f64" }; return "val" }()
+		return alEqual(alStr(xaAirVParamType(alHead(fps))), want)
+	}()) {
+		return xaBeLeafUbParamsFfiOkP(alTail(fps), alTail(params))
+	} else {
+		return nil
+	}
+}
+
+// Add block parameter or instruction destination SSA names to `vt` (`name -> 'f64 | 'non-f64`), rejecting dupes/`f32`.
+func xaBeLeafUbAddVtype(ps any, vt any) any {
+	if (ps == nil) {
+		return vt
+	} else {
+		nm := xaAirVDstName(alHead(ps))
+		ty := alStr(xaAirVDstType(alHead(ps)))
+		if ((nm == nil) || alHas(vt, nm) || alEqual(ty, "f32")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbAddVtype(
+				alTail(ps),
+				alPut(vt, nm, func() any { if alEqual(ty, "f64") { return alSym("f64") }; return alSym("non-f64") }()),
+			)
+		}
+	}
+}
+
+// Collect `'f64 | 'non-f64` kinds for block parameter list `ps` in order.
+func xaBeLeafUbParamKinds(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeLeafUbParamKinds(
+			alTail(ps),
+			alCons(func() any { if alEqual(alStr(xaAirVParamType(alHead(ps))), "f64") { return alSym("f64") }; return alSym("non-f64") }(), acc),
+		)
+	}
+}
+
+// Collect exact AIR type strings for block parameter list `ps` in order.
+func xaBeLeafUbParamTys(ps any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeLeafUbParamTys(alTail(ps), alCons(alStr(xaAirVParamType(alHead(ps))), acc))
+	}
+}
+
+// Record all single-dst instruction outputs of `insts[i..n)` into `vt`, failing on multi-dst/0-dst/duplicates.
+func xaBeLeafUbVtInsts(insts any, i any, n any, vt any) any {
+	if (i >= n) {
+		return vt
+	} else {
+		dsts := xaAirInstDsts(xaAirVInstAt(insts, i))
+		vt1 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaBeLeafUbAddVtype(dsts, vt) }; return alSym("fail") }()
+		if alEq(vt1, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbVtInsts(insts, alWrap((i + 1)), n, vt1)
+		}
+	}
+}
+
+// Build `(vtype bpt bpty)` from every block param and instruction dst of rewritten `lfn`, or `'fail`.
+func xaBeLeafUbBuildVt(blks any, b any, nb any, entry any, vt any, bpt any, bpty any) any {
+	if (b >= nb) {
+		return []any{vt, bpt, bpty}
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		bnm := xaAirBlkName(blk)
+		bps := xaAirBlkParams(blk)
+		dup := ((b > 0) && (alHas(bpt, bnm) || alEqual(bnm, entry)))
+		vt1 := func() any { if alTruthy(dup) { return alSym("fail") }; return xaBeLeafUbAddVtype(bps, vt) }()
+		insts := xaAirBlkInsts(blk)
+		vt2 := func() any { if alEq(vt1, alSym("fail")) { return alSym("fail") }; return xaBeLeafUbVtInsts(insts, 0, xaAirVNinsts(insts), vt1) }()
+		if alEq(vt2, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbBuildVt(
+				blks,
+				alWrap((b + 1)),
+				nb,
+				entry,
+				vt2,
+				func() any { if (b == 0) { return bpt }; return alPut(bpt, bnm, xaBeLeafUbParamKinds(bps, nil)) }(),
+				func() any { if (b == 0) { return bpty }; return alPut(bpty, bnm, xaBeLeafUbParamTys(bps, nil)) }(),
+			)
+		}
+	}
+}
+
+// Classify AIR operand `o` via `vt` as `'f64`, `'non-f64`, `'meta`, or `'bad` (undefined var or disallowed literal).
+func xaBeLeafUbOpKind(o any, vt any) any {
+	if (!pairp(o)) {
+		return alSym("bad")
+	} else {
+		tag := alHead(o)
+		if alEq(tag, alSym("var")) {
+			if (pairp(alTail(o)) && stringp(nth(1, o)) && alHas(vt, nth(1, o))) {
+				return alGet(vt, nth(1, o))
+			} else {
+				return alSym("bad")
+			}
+		} else if alEq(tag, alSym("imm-f")) {
+			return alSym("f64")
+		} else if (alEq(tag, alSym("imm-i")) || alEq(tag, alSym("imm-nil")) || alEq(tag, alSym("imm-t"))) {
+			return alSym("non-f64")
+		} else if (alEq(tag, alSym("imm-type")) || alEq(tag, alSym("imm-sym")) || alEq(tag, alSym("imm-fact"))) {
+			return alSym("meta")
+		} else {
+			return alSym("bad")
+		}
+	}
+}
+
+// Return the exact AIR type string of operand `o` from `valtbl`, or `""` when unknown.
+func xaBeLeafUbOpTyStr(o any, valtbl any) any {
+	ty := xaAirVOpType(o, valtbl)
+	if (ty == nil) {
+		return ""
+	} else {
+		return alStr(ty)
+	}
+}
+
+// Verify that every operand in `os` is `'non-f64` with a raw integer (or optionally `ptr`) AIR type.
+func xaBeLeafUbAllRawIntP(os any, vt any, valtbl any, allowPtrP any) any {
+	if (os == nil) {
+		return true
+	} else if (alEq(xaBeLeafUbOpKind(alHead(os), vt), alSym("non-f64")) &&
+		alTruthy(func() any {
+			ty := xaBeLeafUbOpTyStr(alHead(os), valtbl)
+			return alOr(
+				xaAirVRawIntTypeP(ty),
+				func() any {
+					return alAnd(allowPtrP, func() any { return alEqual(ty, "ptr") })
+				},
+			)
+		}())) {
+		return xaBeLeafUbAllRawIntP(alTail(os), vt, valtbl, allowPtrP)
+	} else {
+		return nil
+	}
+}
+
+// Verify exact arity and `'f64`/exact-type parity of edge arguments `args` against target param kinds `ks` and `tys`.
+func xaBeLeafUbEargsOkP(args any, ks any, tys any, vt any, valtbl any) any {
+	if ((args == nil) && (ks == nil) && (tys == nil)) {
+		return true
+	} else if ((args == nil) || (ks == nil) || (tys == nil)) {
+		return nil
+	} else if (alEq(xaBeLeafUbOpKind(alHead(args), vt), alHead(ks)) &&
+		alEqual(xaBeLeafUbOpTyStr(alHead(args), valtbl), alHead(tys))) {
+		return xaBeLeafUbEargsOkP(alTail(args), alTail(ks), alTail(tys), vt, valtbl)
+	} else {
+		return nil
+	}
+}
+
+// Verify one block-ref terminator edge `(blk-ref tgt args)` against target block parameter signatures.
+func xaBeLeafUbEdgeOkP(br any, entry any, bpt any, bpty any, vt any, valtbl any) any {
+	return alAnd(
+		xaBeX64LeafBrefP(br),
+		func() any {
+			return func() any {
+				tgt := nth(1, br)
+				return alAnd(
+					(!(alEqual(tgt, entry))),
+					func() any {
+						return alAnd(
+							alHas(bpt, tgt),
+							func() any {
+								return xaBeLeafUbEargsOkP(nth(2, br), alGet(bpt, tgt), alGet(bpty, tgt), vt, valtbl)
+							},
+						)
+					},
+				)
+			}()
+		},
+	)
+}
+
+// Strictly type-check one rewritten leaf instruction (destination + every operand) against `vt` and `valtbl`.
+func xaBeLeafUbVInstP(ins any, vt any, valtbl any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	nargs := xaListLen(args)
+	dsts := xaAirInstDsts(ins)
+	dty := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return alStr(xaAirVDstType(alHead(dsts))) }; return "" }()
+	a0 := func() any { if pairp(args) { return alHead(args) }; return nil }()
+	a1 := func() any { if (nargs >= 2) { return nth(1, args) }; return nil }()
+	return alAnd(
+		xaBeLeafUbOpOkP(op),
+		func() any {
+			return alAnd(
+				(alLen(dty) > 0),
+				func() any {
+					return func() any {
+						if alEqual(op, "h.const") {
+							return (alEqual(dty, "val") &&
+								(nargs == 1) &&
+								pairp(a0) &&
+								(alEq(alHead(a0), alSym("imm-i")) ||
+									alEq(alHead(a0), alSym("imm-nil")) ||
+									alEq(alHead(a0), alSym("imm-t"))))
+						} else if alEqual(op, "h.refine") {
+							return (alEqual(dty, "val") &&
+								(nargs == 2) &&
+								alEq(xaBeLeafUbOpKind(a0, vt), alSym("non-f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "val") &&
+								pairp(a1) &&
+								alEq(alHead(a1), alSym("imm-fact")))
+						} else if alEqual(op, "l.val.bits") {
+							return (alEqual(dty, "i64") &&
+								(nargs == 1) &&
+								alEq(xaBeLeafUbOpKind(a0, vt), alSym("non-f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "val"))
+						} else if alEqual(op, "l.fix.word") {
+							return (alEqual(dty, "val") &&
+								(nargs == 1) &&
+								alEq(xaBeLeafUbOpKind(a0, vt), alSym("non-f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "i64"))
+						} else if alEqual(op, "l.select") {
+							return alAnd(
+								(nargs == 3),
+								func() any {
+									return alAnd(
+										(!(alEqual(dty, "f32"))),
+										func() any {
+											return alAnd(
+												alEq(xaBeLeafUbOpKind(a0, vt), alSym("non-f64")),
+												func() any {
+													return alAnd(
+														alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "b1"),
+														func() any {
+															return func() any {
+																a2 := nth(2, args)
+																wk := func() any { if alEqual(dty, "f64") { return alSym("f64") }; return alSym("non-f64") }()
+																return (alEq(xaBeLeafUbOpKind(a1, vt), wk) &&
+																	alEq(xaBeLeafUbOpKind(a2, vt), wk) &&
+																	alEqual(xaBeLeafUbOpTyStr(a1, valtbl), dty) &&
+																	alEqual(xaBeLeafUbOpTyStr(a2, valtbl), dty))
+															}()
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						} else if alTruthy(xaBeX64LeafInP(op, []any{"l.fadd", "l.fsub", "l.fmul", "l.fdiv", "l.fmin", "l.fmax"})) {
+							return (alEqual(dty, "f64") &&
+								(nargs == 2) &&
+								alEq(xaBeLeafUbOpKind(a0, vt), alSym("f64")) &&
+								alEq(xaBeLeafUbOpKind(a1, vt), alSym("f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "f64") &&
+								alEqual(xaBeLeafUbOpTyStr(a1, valtbl), "f64"))
+						} else if alEqual(op, "l.fsqrt") {
+							return (alEqual(dty, "f64") &&
+								(nargs == 1) &&
+								alEq(xaBeLeafUbOpKind(a0, vt), alSym("f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "f64"))
+						} else if alEqual(op, "l.fcmp") {
+							rem := func() any { if (pairp(args) && alEq(xaAirVOpTag(a0), alSym("imm-sym"))) { return alTail(args) }; return args }()
+							return (alEqual(dty, "b1") &&
+								(xaListLen(rem) == 2) &&
+								alEq(xaBeLeafUbOpKind(nth(0, rem), vt), alSym("f64")) &&
+								alEq(xaBeLeafUbOpKind(nth(1, rem), vt), alSym("f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(nth(0, rem), valtbl), "f64") &&
+								alEqual(xaBeLeafUbOpTyStr(nth(1, rem), valtbl), "f64"))
+						} else if alEqual(op, "l.cvt.f64.i64") {
+							return (alEqual(dty, "f64") &&
+								(nargs == 1) &&
+								alEq(xaBeLeafUbOpKind(a0, vt), alSym("non-f64")) &&
+								alEqual(xaBeLeafUbOpTyStr(a0, valtbl), "i64"))
+						} else if alEqual(op, "l.bitcast") {
+							return alAnd(
+								(alEqual(dty, "f64") || alEqual(dty, "i64")),
+								func() any {
+									return alAnd(
+										(nargs == 2),
+										func() any {
+											return alAnd(
+												xaBeLeafOpTyP(a0, dty),
+												func() any {
+													return func() any {
+														k1 := xaBeLeafUbOpKind(a1, vt)
+														t1 := xaBeLeafUbOpTyStr(a1, valtbl)
+														return ((alEq(k1, alSym("f64")) || alEq(k1, alSym("non-f64"))) &&
+															(alEqual(t1, "f64") || alEqual(t1, "i64")))
+													}()
+												},
+											)
+										},
+									)
+								},
+							)
+						} else if alTruthy(xaBeX64LeafInP(op, []any{"l.zext", "l.sext", "l.trunc"})) {
+							hasTy := (pairp(args) && alEq(xaAirVOpTag(a0), alSym("imm-type")))
+							src := func() any { if alTruthy(hasTy) { return a1 }; return a0 }()
+							st := xaBeLeafUbOpTyStr(src, valtbl)
+							return alAnd(
+								xaAirVRawIntTypeP(dty),
+								func() any {
+									return alAnd(
+										func() any { if alTruthy(hasTy) { return alAnd((nargs == 2), func() any { return xaBeLeafOpTyP(a0, dty) }) }; return (nargs == 1) }(),
+										func() any {
+											return alAnd(
+												alEq(xaBeLeafUbOpKind(src, vt), alSym("non-f64")),
+												func() any {
+													return alOr(xaAirVRawIntTypeP(st), func() any { return (alEqual(op, "l.zext") && alEqual(st, "b1")) })
+												},
+											)
+										},
+									)
+								},
+							)
+						} else if alTruthy(xaBeX64LeafInP(
+							op,
+							[]any{"l.eq", "l.ne", "l.lt", "l.le", "l.gt", "l.ge", "l.ult", "l.ule", "l.ugt", "l.uge"},
+						)) {
+							return alAnd(
+								alEqual(dty, "b1"),
+								func() any {
+									return alAnd((nargs == 2), func() any { return xaBeLeafUbAllRawIntP(args, vt, valtbl, true) })
+								},
+							)
+						} else {
+							return alAnd(
+								xaAirVRawIntTypeP(dty),
+								func() any {
+									return alAnd((nargs >= 1), func() any { return xaBeLeafUbAllRawIntP(args, vt, valtbl, nil) })
+								},
+							)
+						}
+					}()
+				},
+			)
+		},
+	)
+}
+
+// Verify all instructions `i..n-1` of one rewritten leaf block, also collecting fixnum rules onto `rules`.
+func xaBeLeafUbVInsts(insts any, i any, n any, vt any, valtbl any, rules any) any {
+	if (i >= n) {
+		return rules
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		dsts := xaAirInstDsts(ins)
+		d0 := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstName(alHead(dsts)) }; return nil }()
+		if (!(alTruthy(xaBeLeafUbVInstP(ins, vt, valtbl)))) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbVInsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				vt,
+				valtbl,
+				xaBeX64LeafInstRule(alStr(xaAirInstOp(ins)), xaAirInstArgs(ins), d0, rules),
+			)
+		}
+	}
+}
+
+// Independently verify every block, instruction, terminator, and edge of rewritten `lfn` against `vt`/`bpt`/`bpty`.
+func xaBeLeafUbVerifyBlks(blks any, b any, nb any, entry any, vt any, bpt any, bpty any, valtbl any, retAirTy any, rules any, edges any, rets any, bpm any, pns any) any {
+	if (b >= nb) {
+		return []any{rules, edges, rets, bpm, pns}
+	} else {
+		blk := xaAirVBlkAt(blks, b)
+		bps := func() any { if (b == 0) { return nil }; return xaAirBlkParams(blk) }()
+		bnames := xaBeX64LeafNames(bps, nil)
+		bpm1 := func() any { if (b == 0) { return bpm }; return alPut(bpm, xaAirBlkName(blk), bnames) }()
+		pns1 := xaRevPrepend(bnames, pns)
+		insts := xaAirBlkInsts(blk)
+		r1 := xaBeLeafUbVInsts(insts, 0, xaAirVNinsts(insts), vt, valtbl, rules)
+		tm := xaAirBlkTerm(blk)
+		top := alStr(xaAirTermOp(tm))
+		ta := xaAirTermArgs(tm)
+		retK := func() any { if alEqual(retAirTy, "f64") { return alSym("f64") }; return alSym("non-f64") }()
+		if alEq(r1, alSym("fail")) {
+			return alSym("fail")
+		} else if (alEqual(top, "ret") &&
+			(xaListLen(ta) == 1) &&
+			(alTruthy(xaBeLeafOpVarP(alHead(ta))) ||
+				(alEqual(retAirTy, "f64") && pairp(alHead(ta)) && alEq(alHead(alHead(ta)), alSym("imm-f")))) &&
+			alEq(xaBeLeafUbOpKind(alHead(ta), vt), retK) &&
+			alEqual(xaBeLeafUbOpTyStr(alHead(ta), valtbl), retAirTy)) {
+			return xaBeLeafUbVerifyBlks(
+				blks,
+				alWrap((b + 1)),
+				nb,
+				entry,
+				vt,
+				bpt,
+				bpty,
+				valtbl,
+				retAirTy,
+				r1,
+				edges,
+				alCons(alHead(ta), rets),
+				bpm1,
+				pns1,
+			)
+		} else if (alEqual(top, "jump") &&
+			(xaListLen(ta) == 1) &&
+			alTruthy(xaBeLeafUbEdgeOkP(alHead(ta), entry, bpt, bpty, vt, valtbl))) {
+			return xaBeLeafUbVerifyBlks(
+				blks,
+				alWrap((b + 1)),
+				nb,
+				entry,
+				vt,
+				bpt,
+				bpty,
+				valtbl,
+				retAirTy,
+				r1,
+				alCons(alCons(nth(1, alHead(ta)), nth(2, alHead(ta))), edges),
+				rets,
+				bpm1,
+				pns1,
+			)
+		} else if (alEqual(top, "br") &&
+			(xaListLen(ta) == 3) &&
+			alEq(xaBeLeafUbOpKind(alHead(ta), vt), alSym("non-f64")) &&
+			alEqual(xaBeLeafUbOpTyStr(alHead(ta), valtbl), "b1") &&
+			alTruthy(xaBeLeafUbEdgeOkP(nth(1, ta), entry, bpt, bpty, vt, valtbl)) &&
+			alTruthy(xaBeLeafUbEdgeOkP(nth(2, ta), entry, bpt, bpty, vt, valtbl))) {
+			return xaBeLeafUbVerifyBlks(
+				blks,
+				alWrap((b + 1)),
+				nb,
+				entry,
+				vt,
+				bpt,
+				bpty,
+				valtbl,
+				retAirTy,
+				r1,
+				alCons(alCons(nth(1, nth(1, ta)), nth(2, nth(1, ta))), alCons(alCons(nth(1, nth(2, ta)), nth(2, nth(2, ta))), edges)),
+				rets,
+				bpm1,
+				pns1,
+			)
+		} else {
+			return alSym("fail")
+		}
+	}
+}
+
+// Independently verify rewritten leaf AIR-L function `lfn` against FFI `params` and `ret-ty` (fail-closed on any type mismatch).
+func xaBeLeafUbVerifyFn(lfn any, params any, retTy any, retAirTy any) any {
+	blks := xaAirFnBlocks(lfn)
+	nb := xaAirVNblks(blks)
+	valtbl := xaAirFnValtbl(lfn)
+	fps := xaAirFnParams(lfn)
+	b0 := func() any { if (nb > 0) { return xaAirVBlkAt(blks, 0) }; return nil }()
+	vtr := func() any {
+		if ((b0 == nil) ||
+			(!(alTruthy(xaBeLeafUbParamsMatchP(fps, xaAirBlkParams(b0))))) ||
+			(!(alTruthy(xaBeLeafUbParamsFfiOkP(fps, params))))) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbBuildVt(blks, 0, nb, xaAirBlkName(b0), map[any]any{}, map[any]any{}, map[any]any{})
+		}
+	}()
+	vr := func() any {
+		if alEq(vtr, alSym("fail")) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbVerifyBlks(
+				blks,
+				0,
+				nb,
+				xaAirBlkName(b0),
+				nth(0, vtr),
+				nth(1, vtr),
+				nth(2, vtr),
+				valtbl,
+				retAirTy,
+				xaBeX64LeafParamRules(fps, params, nil),
+				nil,
+				nil,
+				map[any]any{},
+				nil,
+			)
+		}
+	}()
+	if (alEq(vr, alSym("fail")) || (nth(2, vr) == nil)) {
+		return nil
+	} else {
+		srcs := xaBeX64LeafEdgeSrcs(nth(1, vr), nth(3, vr), map[any]any{})
+		if alEq(srcs, alSym("fail")) {
+			return nil
+		} else if (alEqual(retTy, "i64") || alEqual(retTy, "int")) {
+			rules := xaBeX64LeafBparamRules(nth(4, vr), srcs, nth(0, vr))
+			fm := xaBeX64LeafFmFix(rules, xaBeX64LeafFmInit(rules, map[any]any{}), alWrap((xaListLen(rules) + 1)))
+			return alAnd((!(alEq(fm, alSym("fail")))), func() any { return xaBeX64LeafAllFixP(nth(2, vr), fm) })
+		} else {
+			return true
+		}
+	}
+}
+
+// Check whether `ret` values across reachable blocks `vis` are all unboxed `f64` (for `void` returning `f64`).
+func xaBeLeafUbRetsF64P(blks any, b any, nb any, vis any, fv any) any {
+	if (b >= nb) {
+		return true
+	} else if (!(alHas(vis, b))) {
+		return xaBeLeafUbRetsF64P(blks, alWrap((b + 1)), nb, vis, fv)
+	} else {
+		tm := xaAirBlkTerm(xaAirVBlkAt(blks, b))
+		if alEqual(alStr(xaAirTermOp(tm)), "ret") {
+			a0 := alHead(xaAirTermArgs(tm))
+			return alAnd(
+				xaBeLeafOpVarP(a0),
+				func() any {
+					return alAnd(
+						alHas(fv, nth(1, a0)),
+						func() any {
+							return xaBeLeafUbRetsF64P(blks, alWrap((b + 1)), nb, vis, fv)
+						},
+					)
+				},
+			)
+		} else {
+			return xaBeLeafUbRetsF64P(blks, alWrap((b + 1)), nb, vis, fv)
+		}
+	}
+}
+
+// Unbox an `export-c` AIR-L function `fn` with scalar `f64`/int/bool FFI signature `(params, ret-ty)` into a pure
+// register-only AIR-L leaf function (unboxed `f64` params/returns, dead entry guards folded, `f64` boxes eliminated),
+// returning the rebuilt verified AIR-L function or `nil` when any proof obligation fails.
+func xaBeLeafUnboxAir(fn any, params any, retTy any) any {
+	fps := xaAirFnParams(fn)
+	rets := xaAirFnRets(fn)
+	blks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blks)
+	b0 := func() any { if (nb > 0) { return xaAirVBlkAt(blks, 0) }; return nil }()
+	defs0 := xaBeX64LeafAddDefs(fps, map[any]any{})
+	ssa := func() any {
+		if ((b0 == nil) ||
+			alEq(defs0, alSym("fail")) ||
+			(!alTruthy(xaBeX64LeafAllValP(fps))) ||
+			(!(pairp(rets) && (alTail(rets) == nil) && alTruthy(xaAirVTypeIsP(alHead(rets), "val")))) ||
+			(!(xaListLen(fps) == xaListLen(params))) ||
+			(!(alEqual(xaBeX64LeafNames(xaAirBlkParams(b0), nil), xaBeX64LeafNames(fps, nil))))) {
+			return alSym("fail")
+		} else {
+			return xaBeLeafUbChkSsa(blks, 0, nb, xaAirBlkName(b0), defs0, map[any]any{})
+		}
+	}()
+	if alEq(ssa, alSym("fail")) {
+		return nil
+	} else {
+		sd := xaBeLeafUbSeed(fps, params, map[any]any{}, map[any]any{}, map[any]any{})
+		st0 := []any{
+			nth(0, sd),
+			nth(1, sd),
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+			map[any]any{},
+		}
+		sc := xaBeLeafUbScanBlks(
+			blks,
+			alTail(ssa),
+			xaAirBlkName(b0),
+			[]any{0},
+			map[any]any{},
+			map[any]any{},
+			st0,
+		)
+		if alEq(sc, alSym("fail")) {
+			return nil
+		} else {
+			vis := nth(0, sc)
+			folded := nth(1, sc)
+			st1 := nth(2, sc)
+			al := alAt(st1, 9)
+			bp := func() any { if alTruthy(xaBeLeafUbAllocsOkP(mapKeys(al), al)) { return xaBeLeafUbBparams(blks, nb, vis, folded, alAt(st1, 0)) }; return alSym("fail") }()
+			if alEq(bp, alSym("fail")) {
+				return nil
+			} else {
+				fv := alHead(bp)
+				fbp := alTail(bp)
+				er := xaBeLeafUbEdges(blks, 0, nb, vis, folded, nil, map[any]any{}, nil)
+				retF64P := alOr(
+					alEqual(retTy, "f64"),
+					func() any {
+						return alAnd(alEqual(retTy, "void"), func() any { return xaBeLeafUbRetsF64P(blks, 0, nb, vis, fv) })
+					},
+				)
+				retAirTy := func() any { if alTruthy(retF64P) { return "f64" }; return "val" }()
+				nfps := xaBeLeafUbRwParams(fps, nth(2, sd), nil)
+				nblks := xaBeLeafUbRwBlks(
+					blks,
+					0,
+					nb,
+					vis,
+					folded,
+					nth(1, er),
+					nth(2, sd),
+					fbp,
+					fv,
+					alAt(st1, 6),
+					alAt(st1, 7),
+					alAt(st1, 10),
+					al,
+					retF64P,
+					nil,
+				)
+				fn0 := xaAirMkFn(xaAirFnName(fn), nfps, []any{retAirTy}, 0, 0, nblks, nil, nil, nil, []any{"noguard"})
+				lfn := xaAirOptRebuildFn(fn0, nblks)
+				if alTruthy(xaBeLeafUbVerifyFn(lfn, params, retTy, retAirTy)) {
+					return lfn
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// SysV x86-64 volatile-only RA target for compiling register-only leaf clones (zero callee-saved registers).
+func xaBeX64LeafRaTgtSysv() any {
+	return xaAirRaMkTarget(
+		"x86-64",
+		nil,
+		nil,
+		[]any{"rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10"},
+		[]any{
+			"xmm0",
+			"xmm1",
+			"xmm2",
+			"xmm3",
+			"xmm4",
+			"xmm5",
+			"xmm6",
+			"xmm7",
+			"xmm8",
+			"xmm9",
+			"xmm10",
+			"xmm11",
+			"xmm12",
+			"xmm13",
+			"xmm14",
+		},
+		nil,
+		[]any{"rbx", "rbp", "rsp", "r12", "r13", "r14", "r15"},
+		[]any{"r11", "xmm15"},
+		8,
+		[]any{"rdi", "rsi", "rdx", "rcx", "r8", "r9"},
+		[]any{"rax", "rdx", "rcx", "r8"},
+	)
+}
+
+// Win64 x86-64 volatile-only RA target for compiling register-only leaf clones (zero rdi/rsi/rbx/rbp/r12..r15/xmm6..15).
+func xaBeX64LeafRaTgtWin64() any {
+	return xaAirRaMkTarget(
+		"x86-64",
+		nil,
+		nil,
+		[]any{"rax", "rcx", "rdx", "r8", "r9", "r10"},
+		[]any{"xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"},
+		nil,
+		[]any{"rbx", "rbp", "rsp", "rsi", "rdi", "r12", "r13", "r14", "r15"},
+		[]any{"r11"},
+		8,
+		[]any{"rcx", "rdx", "r8", "r9"},
+		[]any{"rax", "rdx", "rcx", "r8"},
+	)
+}
+
+// Check an x86-64 export-c signature against target ABI limits: Win64 <= 4 positional args, SysV <= 6 GPR + <= 8 XMM.
+func xaBeX64LeafSigOkTdP(params any, retTy any, win64P any, gi any, fi any) any {
+	if (params == nil) {
+		return xaBeX64LeafInP(retTy, []any{"i64", "int", "bool", "void", "f64"})
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			if alTruthy(func() any { if alTruthy(win64P) { return (alWrap((gi + fi)) < 4) }; return (fi < 8) }()) {
+				return xaBeX64LeafSigOkTdP(alTail(params), retTy, win64P, gi, alWrap((fi + 1)))
+			} else {
+				return nil
+			}
+		} else if (alTruthy(xaBeX64LeafIntFtyP(fty)) || alEqual(fty, "bool")) {
+			if alTruthy(func() any { if alTruthy(win64P) { return (alWrap((gi + fi)) < 4) }; return (gi < 6) }()) {
+				return xaBeX64LeafSigOkTdP(alTail(params), retTy, win64P, alWrap((gi + 1)), fi)
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return the argument GPRs holding tagged fixnums after leaf-entry packing and tagging (skipping `f64` params).
+func xaBeX64LeafFixRegsTd(params any, regs any, gi any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			return xaBeX64LeafFixRegsTd(alTail(params), regs, gi, acc)
+		} else if alTruthy(xaBeX64LeafIntFtyP(fty)) {
+			return xaBeX64LeafFixRegsTd(alTail(params), regs, alWrap((gi + 1)), alCons(nth(gi, regs), acc))
+		} else {
+			return xaBeX64LeafFixRegsTd(alTail(params), regs, alWrap((gi + 1)), acc)
+		}
+	}
+}
+
+// Count `i64`/`int` parameters in `params` for 61-bit range-check bias amortization.
+func xaBeX64LeafCntI64(params any, n any) any {
+	if (params == nil) {
+		return n
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		return xaBeX64LeafCntI64(
+			alTail(params),
+			func() any { if (alEqual(fty, "i64") || alEqual(fty, "int")) { return alWrap((n + 1)) }; return n }(),
+		)
+	}
+}
+
+// Range-check integer/pointer arguments into `r11` without modifying any C argument GPR or XMM register.
+// On Win64, slot `pos` is in `(rcx rdx r8 r9)`; on SysV, integer slot `gi` is in `(rdi rsi rdx rcx r8 r9)`.
+func xaBeX64LeafChkLoopTd(params any, pos any, gi any, win64P any, useBias any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			return xaBeX64LeafChkLoopTd(alTail(params), alWrap((pos + 1)), gi, win64P, useBias, acc)
+		} else {
+			reg := func() any { if alTruthy(win64P) { return nth(pos, []any{1, 2, 8, 9}) }; return nth(gi, []any{7, 6, 2, 1, 8, 9}) }()
+			if (alTruthy(useBias) && (alEqual(fty, "i64") || alEqual(fty, "int"))) {
+				__th_1 := acc
+				__th_2 := alCons([]any{148, 0, reg, 10, 0, 0}, __th_1)
+				__th_3 := alCons([]any{35, 0, 61}, __th_2)
+				__th_4 := alCons([]any{25, 11, 0}, __th_3)
+				return xaBeX64LeafChkLoopTd(
+					alTail(params),
+					alWrap((pos + 1)),
+					alWrap((gi + 1)),
+					win64P,
+					useBias,
+					__th_4,
+				)
+			} else if (alEqual(fty, "i64") || alEqual(fty, "int")) {
+				__th_1 := acc
+				__th_2 := alCons([]any{1, 0, reg}, __th_1)
+				__th_3 := alCons([]any{34, 0, 3}, __th_2)
+				__th_4 := alCons([]any{36, 0, 3}, __th_3)
+				__th_5 := alCons([]any{27, 0, reg}, __th_4)
+				__th_6 := alCons([]any{25, 11, 0}, __th_5)
+				return xaBeX64LeafChkLoopTd(
+					alTail(params),
+					alWrap((pos + 1)),
+					alWrap((gi + 1)),
+					win64P,
+					useBias,
+					__th_6,
+				)
+			} else if (alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+				__th_1 := acc
+				__th_2 := alCons([]any{1, 0, reg}, __th_1)
+				__th_3 := alCons([]any{35, 0, 60}, __th_2)
+				__th_4 := alCons([]any{25, 11, 0}, __th_3)
+				return xaBeX64LeafChkLoopTd(
+					alTail(params),
+					alWrap((pos + 1)),
+					alWrap((gi + 1)),
+					win64P,
+					useBias,
+					__th_4,
+				)
+			} else {
+				return xaBeX64LeafChkLoopTd(alTail(params), alWrap((pos + 1)), alWrap((gi + 1)), win64P, useBias, acc)
+			}
+		}
+	}
+}
+
+// Emit target-aware 61-bit range checks for all integer/pointer params onto reversed accumulator `acc`.
+func xaBeX64LeafChkArgsTd(params any, win64P any, acc any) any {
+	useBias := (xaBeX64LeafCntI64(params, 0) >= 2)
+	a0 := func() any { if alTruthy(useBias) { return alCons([]any{4, 10, 1152921504606846976}, acc) }; return acc }()
+	return xaBeX64LeafChkLoopTd(params, 0, 0, win64P, useBias, a0)
+}
+
+// Pack Win64 positional arguments (`pos -> gi` for GPRs, `pos -> fi` for XMMs; always `gi <= pos` and `fi <= pos` so
+// ascending order is cycle-free) and tag integer/bool scalars in place for both SysV and Win64 leaf entries.
+func xaBeX64LeafTagArgsTd(params any, pos any, gi any, fi any, win64P any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		fty := xaBeX64ParamFty(alHead(params))
+		if alEqual(fty, "f64") {
+			a1 := func() any { if (alTruthy(win64P) && (!(fi == pos))) { return alCons([]any{94, fi, pos}, acc) }; return acc }()
+			return xaBeX64LeafTagArgsTd(alTail(params), alWrap((pos + 1)), gi, alWrap((fi + 1)), win64P, a1)
+		} else {
+			src := func() any { if alTruthy(win64P) { return nth(pos, []any{1, 2, 8, 9}) }; return nth(gi, []any{7, 6, 2, 1, 8, 9}) }()
+			reg := func() any { if alTruthy(win64P) { return nth(gi, []any{1, 2, 8, 9}) }; return src }()
+			a0 := func() any { if (!(reg == src)) { return alCons([]any{1, reg, src}, acc) }; return acc }()
+			a1 := func() any {
+				if (alEqual(fty, "i64") || alEqual(fty, "int") || alEqual(fty, "u64") || alEqual(fty, "c-ptr")) {
+					return alCons([]any{34, reg, 3}, a0)
+				} else if alEqual(fty, "i32") {
+					return alCons([]any{34, reg, 3}, alCons([]any{145, 32, reg, reg}, a0))
+				} else if alEqual(fty, "u32") {
+					return alCons([]any{34, reg, 3}, alCons([]any{56, reg, reg}, a0))
+				} else if alEqual(fty, "bool") {
+					__th_1 := a0
+					__th_2 := alCons([]any{141, reg}, __th_1)
+					__th_3 := alCons([]any{28, reg, reg}, __th_2)
+					__th_4 := alCons([]any{4, 11, 7}, __th_3)
+					__th_5 := alCons([]any{16, 10, "rt_val_t"}, __th_4)
+					__th_6 := alCons([]any{76, "ne", 11, 10}, __th_5)
+					return alCons([]any{1, reg, 11}, __th_6)
+				} else {
+					panic(alCat("xa-be-x64-leaf-tag-args-td: unsupported type: ", fty))
+				}
+			}()
+			return xaBeX64LeafTagArgsTd(alTail(params), alWrap((pos + 1)), alWrap((gi + 1)), fi, win64P, a1)
+		}
+	}
+}
+
+// Patch direct `(150 70048 0)` clears in Android `tc-r15` export trampolines to `xa-be-x64-tramp-clear-err-onto`
+// so `rt_lib_err_active` stays balanced after caught errors and leaf fast paths resume immediately.
+func xaBeX64LeafPatchR15Err(xs any, cSym any, k any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else if alEqual(alHead(xs), []any{150, 70048, 0}) {
+		return xaBeX64LeafPatchR15Err(
+			alTail(xs),
+			cSym,
+			alWrap((k + 1)),
+			xaBeX64TrampClearErrOnto(alCat(".Ltramp_r15ce_", alCat(cSym, alCat("_", alStr(k)))), acc),
+		)
+	} else {
+		return xaBeX64LeafPatchR15Err(alTail(xs), cSym, k, alCons(alHead(xs), acc))
+	}
+}
+
+// Emit a target-aware x86-64 `--lib` leaf-entry trampoline (Linux SysV, Android `tc-r15`, or Win64 COFF).
+// On Win64, the slow trampoline begins at non-dot local label `xa_lf_slow_<c-sym>` so `xa-obj-x64-collect-unwind`
+// emits exact `.pdata`/`.xdata` SEH unwind info for the framed slow path while `c-sym` remains a frameless leaf.
+func xaBeX64LeafEmitTrampTd(cSym any, alienFn any, params any, retTy any, onErr any, clone any, td any) any {
+	win64P := alAnd((!(td == nil)), func() any { return xaTgtWin64AbiP(td) })
+	tcR15P := alAnd((!(td == nil)), func() any { return xaTgtTcR15P(td) })
+	lSlow := alCat(func() any { if alTruthy(win64P) { return "xa_lf_slow_" }; return ".Ltramp_slow_" }(), cSym)
+	slow0 := func() any {
+		if alTruthy(win64P) {
+			return xaBeX64EmitExportCTrampWin64Err(cSym, alienFn, params, retTy, onErr)
+		} else if alTruthy(tcR15P) {
+			return xaBeX64LeafPatchR15Err(
+				xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, true, onErr),
+				cSym,
+				0,
+				nil,
+			)
+		} else {
+			return xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, nil, onErr)
+		}
+	}()
+	g0 := func() any {
+		__th_1 := []any{[]any{0, cSym}}
+		__th_2 := alCons([]any{16, 11, "rt_lib_init_state"}, __th_1)
+		__th_3 := alCons([]any{33, 11, 1}, __th_2)
+		__th_4 := alCons([]any{16, 10, "rt_lib_err_active"}, __th_3)
+		__th_5 := alCons([]any{25, 11, 10}, __th_4)
+		__th_6 := alCons([]any{16, 10, "rt_lib_init_errbuf"}, __th_5)
+		__th_7 := alCons([]any{31, 10, 255}, __th_6)
+		return alCons([]any{25, 11, 10}, __th_7)
+	}()
+	g1 := alCons([]any{5, "ne", lSlow}, xaBeX64LeafChkArgsTd(params, win64P, g0))
+	g2 := xaBeX64LeafTagArgsTd(params, 0, 0, 0, win64P, g1)
+	if alEqual(alHead(slow0), []any{0, cSym}) {
+		return xaRevPrepend(g2, xaAppendFast(clone, alCons([]any{0, lSlow}, alTail(slow0))))
+	} else {
+		panic(alCat("xa-be-x64-leaf-emit-tramp-td: general trampoline must start at its C symbol: ", cSym))
+	}
+}
+
+// True when x86-64 MIR instruction `ins` unconditionally defines GPR `r` without reading `r` first.
+func xaBeX64LeafPureDefP(ins any, r any) any {
+	op := alHead(ins)
+	if alEqual(op, 145) {
+		return (alEqual(nth(2, ins), r) && (!(alEqual(nth(3, ins), r))))
+	} else if (!(alEqual(nth(1, ins), r))) {
+		return nil
+	} else if alTruthy(xaBeX64LeafInP(op, []any{4, 16, 80})) {
+		return true
+	} else if alTruthy(xaBeX64LeafInP(op, []any{1, 14, 56, 77})) {
+		return (!(alEqual(nth(2, ins), r)))
+	} else if alEqual(op, 148) {
+		return ((!(alEqual(nth(2, ins), r))) && (!(alEqual(nth(3, ins), r))))
+	} else if alTruthy(xaBeX64LeafInP(op, []any{27, 163})) {
+		return alEqual(nth(2, ins), r)
+	} else {
+		return nil
+	}
+}
+
+// Tail-recursive worklist walk proving GPR `r` is never read before being defined on any path in `wl`.
+func xaBeX64LeafR11DeadWl(wl any, r any, tails any, seen any) any {
+	if (wl == nil) {
+		return true
+	} else {
+		xs := alHead(wl)
+		rest := alTail(wl)
+		if (xs == nil) {
+			return xaBeX64LeafR11DeadWl(rest, r, tails, seen)
+		} else if (!pairp(alHead(xs))) {
+			return nil
+		} else if alEqual(alHead(alHead(xs)), 21) {
+			return xaBeX64LeafR11DeadWl(rest, r, tails, seen)
+		} else if alEqual(alHead(alHead(xs)), 0) {
+			l := nth(1, alHead(xs))
+			if alHas(seen, l) {
+				return xaBeX64LeafR11DeadWl(rest, r, tails, seen)
+			} else {
+				return xaBeX64LeafR11DeadWl(alCons(alTail(xs), rest), r, tails, alPut(seen, l, true))
+			}
+		} else if alEqual(alHead(alHead(xs)), 7) {
+			tgt := nth(1, alHead(xs))
+			if alHas(seen, tgt) {
+				return xaBeX64LeafR11DeadWl(rest, r, tails, seen)
+			} else if alHas(tails, tgt) {
+				return xaBeX64LeafR11DeadWl(alCons(alGet(tails, tgt), rest), r, tails, alPut(seen, tgt, true))
+			} else {
+				return nil
+			}
+		} else if alEqual(alHead(alHead(xs)), 5) {
+			tgt := nth(2, alHead(xs))
+			if alHas(seen, tgt) {
+				return xaBeX64LeafR11DeadWl(alCons(alTail(xs), rest), r, tails, seen)
+			} else if alHas(tails, tgt) {
+				return xaBeX64LeafR11DeadWl(
+					alCons(alTail(xs), alCons(alGet(tails, tgt), rest)),
+					r,
+					tails,
+					alPut(seen, tgt, true),
+				)
+			} else {
+				return nil
+			}
+		} else if alTruthy(xaBeX64LeafPureDefP(alHead(xs), r)) {
+			return xaBeX64LeafR11DeadWl(rest, r, tails, seen)
+		} else if alTruthy(xaBeX64LeafReadsRegP(alHead(xs), r)) {
+			return nil
+		} else {
+			return xaBeX64LeafR11DeadWl(alCons(alTail(xs), rest), r, tails, seen)
+		}
+	}
+}
+
+// Prove GPR `r` (specifically `r11` after a dropped entry stack guard) is never read before being defined on any path.
+func xaBeX64LeafR11DeadP(xs any, r any, tails any, seen any) any {
+	return xaBeX64LeafR11DeadWl([]any{xs}, r, tails, seen)
+}
+
+// Compile an unboxed or Win64-volatile AIR-L leaf candidate `lfn` into x86-64 MIR and verify/clone it; nil on reject.
+func xaBeX64LeafCompileClone(lfn any, flbl any, cSym any, params any, retTy any, win64P any, td any) any {
+	raTgt := func() any { if alTruthy(win64P) { return xaBeX64LeafRaTgtWin64() }; return xaBeX64LeafRaTgtSysv() }()
+	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
+	cr := xaBeX64CompileFnRaSvTdNhr(
+		lfn,
+		fm,
+		map[any]any{},
+		xaCmodNew(),
+		nil,
+		true,
+		raTgt,
+		map[any]any{},
+		td,
+		nil,
+		nil,
+	)
+	if alTruthy(xaAirErrP(cr)) {
+		return nil
+	} else {
+		pl := alTail(cr)
+		ir := nth(0, pl)
+		cmOut := nth(1, pl)
+		if (!(xaCmodXcmdata(cmOut) == nil)) {
+			return nil
+		} else {
+			return xaBeX64LeafCloneIrOpts(
+				ir,
+				flbl,
+				alCat(".Lleaf_", cSym),
+				alCat(".Llf_", alCat(cSym, "_")),
+				xaBeX64LeafFixRegsTd(
+					params,
+					func() any { if alTruthy(win64P) { return []any{1, 2, 8, 9} }; return []any{7, 6, 2, 1, 8, 9} }(),
+					0,
+					nil,
+				),
+				retTy,
+				win64P,
+			)
+		}
+	}
+}
+
+// AAPCS64 volatile-only RA target for compiling register-only `f64` leaf clones (zero x18..x30 or d8..d15).
+func xaBeA64LeafRaTgt() any {
+	return xaAirRaMkTarget(
+		"aarch64",
+		nil,
+		nil,
+		[]any{
+			"x0",
+			"x1",
+			"x2",
+			"x3",
+			"x4",
+			"x5",
+			"x6",
+			"x7",
+			"x8",
+			"x9",
+			"x10",
+			"x11",
+			"x12",
+			"x13",
+			"x14",
+			"x15",
+		},
+		[]any{
+			"d0",
+			"d1",
+			"d2",
+			"d3",
+			"d4",
+			"d5",
+			"d6",
+			"d7",
+			"d16",
+			"d17",
+			"d18",
+			"d19",
+			"d20",
+			"d21",
+			"d22",
+			"d23",
+			"d24",
+			"d25",
+			"d26",
+			"d27",
+			"d28",
+			"d29",
+		},
+		nil,
+		[]any{
+			"x18",
+			"x19",
+			"x20",
+			"x21",
+			"x22",
+			"x23",
+			"x24",
+			"x25",
+			"x26",
+			"x27",
+			"x28",
+			"x29",
+			"x30",
+			"sp",
+			"d8",
+			"d9",
+			"d10",
+			"d11",
+			"d12",
+			"d13",
+			"d14",
+			"d15",
+		},
+		[]any{"x16", "x17"},
+		16,
+		[]any{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"},
+		[]any{"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"},
+	)
+}
+
+// Compile an unboxed AArch64 AIR-L leaf candidate `lfn` and verify/clone it; returns nil on any rejection.
+func xaBeA64LeafCompileClone(lfn any, flbl any, cSym any, ps any, rt any) any {
+	fm := alPut(map[any]any{}, xaAirFnName(lfn), []any{flbl, ""})
+	cr := xaBeA64CompileFnWithTgtSvNhr(
+		lfn,
+		fm,
+		map[any]any{},
+		xaCmodNew(),
+		nil,
+		true,
+		xaBeA64LeafRaTgt(),
+		map[any]any{},
+		nil,
+	)
+	if alTruthy(xaAirErrP(cr)) {
+		return nil
+	} else {
+		pl := alTail(cr)
+		ir := nth(0, pl)
+		cmOut := nth(1, pl)
+		rc := xaBeLeafCountRegs(ps, 0, 0)
+		if (!(xaCmodXcmdata(cmOut) == nil)) {
+			return nil
+		} else {
+			return xaBeA64LeafCloneFp(ir, flbl, cSym, xaBeA64LeafFixRegs(ps, 0, nil), alHead(rc), alTail(rc), rt)
+		}
+	}
 }
 
