@@ -117,11 +117,22 @@
         (fft/complex-vec-new (f64-vec-add (fft/complexvec-re left) (fft/complexvec-re right))
           (f64-vec-add (fft/complexvec-im left) (fft/complexvec-im right))))))
 
+  ;; Fill a 2D row-major field over (y, x) without divisions or tail funcall guard overhead.
+  (def- fill2-row ((f (fn (f64 f64) f64)) (sx f64) (yval f64) (x i64) (w i64) (base i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= x w) out
+      (fill2-row f sx yval (fx+ x 1) w base (f64-vec-set out (fx+ base x) (funcall f (f64* sx (f64 x)) yval)))))
+
+  ;; Walk rows y = 0..h-1 to populate a 2D periodic field without integer modulo/division.
+  (def- fill2-rows ((f (fn (f64 f64) f64)) (sx f64) (sy f64) (w i64) (y i64) (h i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= y h) out
+      (fill2-rows f sx sy w (fx+ y 1) h (fill2-row f sx (f64* sy (f64 y)) 0 w (fx* y w) out))))
+
   ;; Build a field from separately normalized angular axes on a checked rectangular grid.
   (def- field2 ((nx int) (ny int) (f (fn (f64 f64) f64)) (lim SpectralPdeLimits)) -> (r/Result f64-vec str)
     (if (not (and (e/spde-shape? nx ny lim) (fixnump ny) (fx>= ny 4))) (r/Err "spectral PDE: invalid 2D preset grid")
-      (let* ((w (fixed nx)) (h (fixed ny)) (sx (f64/ 6.283185307179586 (f64 w))) (sy (f64/ 6.283185307179586 (f64 h))))
-        (preset (fx* w h) (lambda ((j i64)) -> f64 (funcall f (f64* sx (f64 (fxmod j w))) (f64* sy (f64 (fx/ j w)))))))))
+      (let* ((w (fixed nx)) (h (fixed ny)) (sx (f64/ 6.283185307179586 (f64 w))) (sy (f64/ 6.283185307179586 (f64 h)))
+             (u (fill2-rows f sx sy w 0 h (f64-vec-make (fx* w h) 0.0))))
+        (if (e/spde-finite-vector? u) (r/Ok u) (r/Err "spectral PDE: preset overflow")))))
 
   ;; Sample a single Taylor-Green vorticity eigenmode on the periodic rectangle.
   (def spde-taylor-green ((nx int) (ny int) (amplitude f64) (lim SpectralPdeLimits)) -> (r/Result f64-vec str)

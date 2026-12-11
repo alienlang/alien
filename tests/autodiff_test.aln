@@ -416,8 +416,50 @@
     (cat (transcript "pose" (lm/nlsqresult-x p)) " " (transcript "mixture" (lm/nlsqresult-x g)) " "
          (transcript "active-box" (lm/nlsqresult-x r)))))
 
+;; Records a 1,200+ node reverse tape crossing four 256-node VChunk flushes with deep refs and +-1 add/sub/neg steps.
+(def- chunk-rev-loop ((t0 rev/Tape) (step i64) (steps i64) (c-id i64)) -> rev/Tape
+  (if (fx>= step steps) t0
+    (let* ((prev (rev/ad-tape-last t0)) (inp (fxmod step 4))
+           (deep (if (fx> prev 260) (fx- prev 257) inp))
+           (t1 (rev/ad-tape-add t0 prev inp))
+           (n1 (rev/ad-tape-last t1))
+           (t2 (if (fx= (fxand step 1) 0) (rev/ad-tape-sub t1 n1 deep) (rev/ad-tape-sub t1 deep n1)))
+           (n2 (rev/ad-tape-last t2))
+           (t3 (rev/ad-tape-mul t2 n2 c-id))
+           (n3 (rev/ad-tape-last t3))
+           (t4 (if (fx= (fxmod step 3) 0) (rev/ad-tape-neg t3 n3) (rev/ad-tape-add t3 n3 (fxmod (fx+ step 2) 4)))))
+      (chunk-rev-loop t4 (fx+ step 1) steps c-id))))
+
+;; Forward-mode dual replay of the exact 1,200+ node DAG in chunk-rev-loop for exact gradient verification.
+(def- chunk-fwd-loop ((vals (!vec ad/Dual)) (sz i64) (step i64) (steps i64) (c-id i64)) -> ad/Dual
+  (if (fx>= step steps) (at vals (fx- sz 1))
+    (let* ((prev (fx- sz 1)) (inp (fxmod step 4))
+           (deep (if (fx> prev 260) (fx- prev 257) inp))
+           (d1 (ad/dual-add (at vals prev) (at vals inp)))
+           ((v1 (!vec ad/Dual)) (put vals sz d1))
+           (d2 (if (fx= (fxand step 1) 0) (ad/dual-sub d1 (at v1 deep)) (ad/dual-sub (at v1 deep) d1)))
+           ((v2 (!vec ad/Dual)) (put v1 (fx+ sz 1) d2))
+           (d3 (ad/dual-mul d2 (at v2 c-id)))
+           ((v3 (!vec ad/Dual)) (put v2 (fx+ sz 2) d3))
+           (d4 (if (fx= (fxmod step 3) 0) (ad/dual-neg d3) (ad/dual-add d3 (at v3 (fxmod (fx+ step 2) 4))))))
+      (chunk-fwd-loop (put v3 (fx+ sz 3) d4) (fx+ sz 4) (fx+ step 1) steps c-id))))
+
+;; Verifies chunked 1,200-node reverse sweep (add/sub/neg kinds across VChunk boundaries) against forward-mode duals.
+(def- chunk-tape-pin () -> str
+  (let* ((x (fv (list 0.3125 -0.4375 0.625 -0.1875))) (l (ad/ad-limits)) (steps 300)
+         (rf (lambda ((t0 rev/Tape) (_n i64)) -> rev/Tape
+               (let ((t1 (rev/ad-tape-const t0 0.5))) (chunk-rev-loop t1 0 steps (rev/ad-tape-last t1)))))
+         (ff (lambda ((v (vec ad/Dual))) -> ad/Dual
+               (let* (((buf (!vec ad/Dual)) (vec-make (fx+ 5 (fx* 4 steps)) (ad/make-dual 0.0 0.0)))
+                      ((b0 (!vec ad/Dual)) (put (put (put (put (put buf 0 (at v 0)) 1 (at v 1)) 2 (at v 2)) 3 (at v 3)) 4 (ad/make-dual 0.5 0.0))))
+                 (chunk-fwd-loop b0 5 0 steps 4))))
+         (gr (ok (rev/ad-rev-grad rf x l)))
+         (gf (ok (ad/ad-fwd-grad ff x l))))
+    (near gr gf 1.0e-12 "chunked 1200-node reverse tape")
+    (transcript "chunk-1200-rev" gr)))
+
 ;; Emits unrounded observables for byte-level parity and a stable runner marker.
 (def main () -> str
   (cat (string-join (rule-tests) "\n") "\n" (vector-tests) "\n" (rosen-20) "\n" (named-objectives) "\n"
-       (solver-tests) "\n" (more-fits) "\n"
+       (solver-tests) "\n" (more-fits) "\n" (chunk-tape-pin) "\n"
        "autodiff: 49 scalar compositions, 1 vector Jacobian/VJP, 9 fits ALL_TESTS_PASSED"))

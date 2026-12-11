@@ -80,6 +80,22 @@
 ;; Direct product oracle, independent of spectral multiplication.
 (def- product ((x f64)) -> f64 (f64* (s10 x) (ec5 x)))
 
+;; Measures max |cheb-eval-vec(p, xs)[i] - cheb-eval(p, xs[i])| across all batched 4-point lanes and remainder.
+(def- eval-vec-parity ((p ch/ChebFun) (xs f64-vec) (vs f64-vec) (i i64) (n i64) (e f64)) -> f64
+  (if (fx>= i n) e
+    (let ((d (q/abs-f (f64- (f64-vec-ref vs i) (ok (ch/cheb-eval p (f64-vec-ref xs i)))))))
+      (eval-vec-parity p xs vs (fx+ i 1) n (q/max-f e d)))))
+
+;; Pins odd-degree (7) and even-degree (8) 9-point batched Clenshaw (4+4+1) against single-point cheb-eval.
+(def- batched-clenshaw-pin () -> bool !io
+  (let* ((xs (f64-vec-from-list (list -0.7 -0.45 -0.2 0.05 0.3 0.55 0.8 1.05 1.3)))
+         (p-odd (ok (ch/cheb-new (f64-vec-from-list (list 0.7 -0.4 0.3 -0.2 0.15 -0.1 0.05 -0.03)) -0.7 1.3)))
+         (p-ev (ok (ch/cheb-new (f64-vec-from-list (list 0.7 -0.4 0.3 -0.2 0.15 -0.1 0.05 -0.03 0.02)) -0.7 1.3)))
+         (v-odd (ok (ch/cheb-eval-vec p-odd xs)))
+         (v-ev (ok (ch/cheb-eval-vec p-ev xs))))
+    (and (check "clenshaw4_odd9" (eval-vec-parity p-odd xs v-odd 0 9 0.0) 1.0e-14)
+         (check "clenshaw4_even9" (eval-vec-parity p-ev xs v-ev 0 9 0.0) 1.0e-14))))
+
 ;; Exercises unequal degree padding, non-power-of-two data, and basic coefficient arithmetic.
 (def- calc-suite () -> bool !io
   (let* ((l (ch/cheb-default-limits))
@@ -94,6 +110,7 @@
          (calc "atan" at10 dat10 -0.25 0.35 (f64- (iat10 0.35) (iat10 -0.25)))
          (check "product" (max-error mul product 0 0.0) 1.0e-13)
          (check "norm" (q/abs-f (f64- (ok (ch/cheb-norm-l2 u l)) (f64sqrt (f64/ 2.0 3.0)))) 1.0e-14)
+         (batched-clenshaw-pin)
          (or (and (f64= (at v 0) -1.0) (f64= (at v 1) 0.0) (f64= (at v 2) 0.25) (f64= (at v 3) 1.0)) (error "vector arithmetic")))))
 
 ;; Exactly 63 real zeros, at integer multiples of pi/100.
