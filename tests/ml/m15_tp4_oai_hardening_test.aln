@@ -10,6 +10,7 @@
 
 (import ml.tp4_oai_server :as srv)
 (import ml.tp4_awq_engine :as tp4)
+(import sh :as sh)
 (import ml.tp4_70b_grpo :as gr)
 (import ml.tp4_70b_grpo_model :as gm)
 (import ml.tp4_70b_grpo_rollout :as gro)
@@ -243,13 +244,46 @@
     (check! "aged-SRPF mixed abort leaks 0 KV blocks or rows" (and (nth 0 lc) (fx= (nth 1 lc) 128) (fx= (nth 2 lc) 0))))
   t)
 
+;; Verifies fail-closed head-map lookup, head-rr-list bounds, and zero-desync draining in tp4-read-toks0-pair!.
+(def- test-head-map-and-toks-pair () -> bool (!io !fs !fs-ro !net !exec !try)
+  (check! "head-rr-list(64) == (1 16 32 64)" (equal (tp4/tp4-head-rr-list 64) (list 1 16 32 64)))
+  (assert-throws! "head-rr-list rejects max-rr=0" (xa-try (lambda () (tp4/tp4-head-rr-list 0))))
+  (assert-throws! "head-rr-list rejects max-rr=-4" (xa-try (lambda () (tp4/tp4-head-rr-list -4))))
+  (check! "run-head-map! nl=0 is no-op" (tp4/tp4-run-head-map! nil (map) (list 1 16) 0))
+  (assert-throws! "run-head-map! rejects nl > max(rrs)"
+                  (xa-try (lambda () (tp4/tp4-run-head-map! nil (map 1 (list) 16 (list)) (list 1 16) 17))))
+  (assert-throws! "run-head-map! rejects missing hmap entry"
+                  (xa-try (lambda () (tp4/tp4-run-head-map! nil (map 1 (list)) (list 1 16) 10))))
+  ;; Real AF_UNIX socket test: pipelined r0 ERR drains r1 reply so subsequent reads see SENTINEL (zero desync).
+  (sh/with-temp-dir "tp4_tok_pair"
+    (lambda ((tdir str)) -> i64
+      (let* ((spath (sh/path-join tdir "r0.sock"))
+             (lfd (unix-listen spath))
+             (cfd (unix-connect spath))
+             (sfd (unix-accept lfd))
+             (_w (unix-write sfd "ERR 0 ERR_INTERNAL boom\nOK 999 42\nSENTINEL\n"))
+             (r-err (xa-try (lambda () (tp4/tp4-read-toks0-pair-fd! cfd 1 1 2 1))))
+             (next-ln (unix-read-line-bounded cfd 256 2000)))
+        (assert-throws! "read-toks0-pair-fd! raises on r0 ERR" r-err)
+        (check! "read-toks0-pair-fd! drains r1 reply before raising (zero socket desync)"
+                (or (equal next-ln "SENTINEL") (equal next-ln "SENTINEL\n")))
+        ;; Closed peer EOF must raise a clean error (not crash s/rstrip-nl on nil).
+        (unix-close sfd)
+        (let ((r-eof (xa-try (lambda () (tp4/tp4-read-toks0-pair-fd! cfd 1 1 2 1)))))
+          (assert-throws! "read-toks0-pair-fd! fails cleanly on peer EOF" r-eof))
+        (unix-close cfd)
+        (unix-close lfd)
+        0)))
+  t)
+
 ;; Main entrypoint for m15_tp4_oai_hardening_test.
-(def main () -> i64 (!io !fs-ro !net !try)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (test-mid-prefill-abort)
   (test-oai-validation)
   (test-oai-boundaries)
   (test-engine-bounds)
   (test-grpo-hardening)
   (test-aged-srpf-and-buckets)
+  (test-head-map-and-toks-pair)
   (print "M15_TP4_OAI_HARDENING_PASS")
   0)
