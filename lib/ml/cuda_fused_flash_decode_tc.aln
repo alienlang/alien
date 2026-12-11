@@ -11,7 +11,11 @@
 
   ;; Canonical PTX entry symbol name for the D=128 TensorCore fast path.
   (def ffd-tc-name ((dt sym) (paged bool)) -> str
-    (let ((tag (if (eq dt 'bf16) "bf16" (if (eq dt 'f16) "f16" (error "cuda_fused_flash_decode_tc: bad dt")))))
+    (let ((tag
+            (cond
+              ((eq dt 'bf16) "bf16")
+              ((eq dt 'f16) "f16")
+              (t (error "cuda_fused_flash_decode_tc: bad dt")))))
       (cat (if paged "ffd_splitk_tc_paged_d128_" "ffd_splitk_tc_d128_") tag)))
 
   ;; Thread block size (2 warps = 64 threads, split over D=0..63 & D=64..127).
@@ -22,7 +26,10 @@
 
   ;; Return PTX MMA/cvt dtype suffix ("bf16" or "f16").
   (def- mma-dt ((dt sym)) -> str
-    (if (eq dt 'bf16) "bf16" (if (eq dt 'f16) "f16" (error "cuda_fused_flash_decode_tc: bad dt"))))
+    (cond
+      ((eq dt 'bf16) "bf16")
+      ((eq dt 'f16) "f16")
+      (t (error "cuda_fused_flash_decode_tc: bad dt"))))
 
   ;; Emit PTX ISA header for sm_80 or sm_90 targets.
   (def- ptx-hdr ((arch str)) -> (list str)
@@ -49,15 +56,22 @@
         (cons (cat "  mov.f32 " c0 ", 0f00000000; mov.f32 " c1 ", 0f00000000;")
               (emit-zero-o-lp (fx+ i 1))))))
 
-  ;; Compute paged K/V global pointers (%rd23, %rd24) for 16-token-aligned tile treg.
-  (def- emit-paged-ptrs ((treg str)) -> (list str)
-    (list
-      (cat "  div.u32 %r46, " treg ", %r8; rem.u32 %r47, " treg ", %r8;")
-      "  mad.lo.u32 %r48, %r11, %r7, %r46; mul.wide.u32 %rd25, %r48, 4; add.u64 %rd25, %rd6, %rd25;"
-      "  ld.global.nc.u32 %r49, [%rd25]; setp.ge.u32 %p0, %r49, %r51; @%p0 trap;"
-      "  mad.lo.u32 %r49, %r49, %r3, %r18; mad.lo.u32 %r49, %r49, %r8, %r47; add.u32 %r49, %r49, %r26;"
-      "  mul.wide.u32 %rd25, %r49, 256; add.u64 %rd25, %rd25, %rd22;"
-      "  add.u64 %rd23, %rd2, %rd25; add.u64 %rd24, %rd4, %rd25;"))
+  ;; Compute 64-bit paged K/V global pointers (%rd23, %rd24) for 16-token-aligned tile treg.
+  (def- emit-paged-ptrs ((arch str) (treg str)) -> (list str)
+    (append
+      (list
+        (cat "  div.u32 %r46, " treg ", %r8; rem.u32 %r47, " treg ", %r8;")
+        "  mad.lo.u32 %r48, %r11, %r7, %r46; mul.wide.u32 %rd25, %r48, 4; add.u64 %rd25, %rd6, %rd25;"
+        "  ld.global.nc.u32 %r49, [%rd25]; setp.ge.u32 %p0, %r49, %r51; @%p0 trap;")
+      (if (equal arch "sm_80")
+        (list
+          "  mad.lo.u32 %r46, %r18, %r8, %r47; add.u32 %r46, %r46, %r26; cvt.u64.u32 %rd25, %r46;"
+          "  mul.lo.u32 %r46, %r3, %r8; mad.wide.u32 %rd25, %r49, %r46, %rd25;"
+          "  shl.b64 %rd25, %rd25, 8; add.u64 %rd25, %rd25, %rd22;")
+        (list
+          "  mad.lo.u32 %r46, %r18, %r8, %r47; add.u32 %r46, %r46, %r26; mul.wide.u32 %rd25, %r46, 256; add.u64 %rd25, %rd25, %rd22;"
+          "  mul.lo.u32 %r46, %r3, %r8; shl.b32 %r46, %r46, 8; mad.wide.u32 %rd25, %r49, %r46, %rd25;"))
+      (list "  add.u64 %rd23, %rd2, %rd25; add.u64 %rd24, %rd4, %rd25;")))
 
   ;; Emit 4 straight-line 16B cp.async loads into ring slot offset slotreg (0, 4096, or 8192).
   (def- emit-cp-fast ((slotreg str) (gptr str)) -> (list str)
@@ -123,10 +137,10 @@
         "  add.u32 %r47, %r46, 1; setp.ge.u32 %p1, %r47, %r20; selp.f32 %f5, 0fff800000, %f5, %p1;"
         "  add.u32 %r47, %r46, 8; setp.ge.u32 %p1, %r47, %r20; selp.f32 %f2, 0fff800000, %f2, %p1;"
         "  add.u32 %r47, %r46, 9; setp.ge.u32 %p1, %r47, %r20; selp.f32 %f3, 0fff800000, %f3, %p1;"
-        "  max.f32 %f8, %f4, %f5; max.f32 %f9, %f2, %f3; max.f32 %f8, %f8, %f9;"
-        "  shfl.sync.bfly.b32 %f9, %f8, 2, 31, 0xffffffff; max.f32 %f8, %f8, %f9;"
-        "  shfl.sync.bfly.b32 %f9, %f8, 1, 31, 0xffffffff; max.f32 %f8, %f8, %f9;"
-        "  max.f32 %f9, %f14, %f8; setp.gt.f32 %p1, %f9, 0fff800000;"
+        "  max.NaN.f32 %f8, %f4, %f5; max.NaN.f32 %f9, %f2, %f3; max.NaN.f32 %f8, %f8, %f9;"
+        "  shfl.sync.bfly.b32 %f9, %f8, 2, 31, 0xffffffff; max.NaN.f32 %f8, %f8, %f9;"
+        "  shfl.sync.bfly.b32 %f9, %f8, 1, 31, 0xffffffff; max.NaN.f32 %f8, %f8, %f9;"
+        "  max.NaN.f32 %f9, %f14, %f8; setp.gtu.f32 %p1, %f9, 0fff800000;"
         "  sub.f32 %f10, %f14, %f9; ex2.approx.f32 %f10, %f10; selp.f32 %f10, %f10, 0f3f800000, %p1;"
         "  sub.f32 %f4, %f4, %f9; ex2.approx.f32 %f4, %f4; selp.f32 %f4, %f4, 0f00000000, %p1;"
         "  sub.f32 %f5, %f5, %f9; ex2.approx.f32 %f5, %f5; selp.f32 %f5, %f5, 0f00000000, %p1;"
@@ -173,7 +187,7 @@
           "L_TC_ST:"
           "  cp.async.wait_group 0; bar.sync 0;"
           "  @!%p2 bra L_TC_EB;"
-          "  setp.gt.f32 %p3, %f15, 0f00000000; mov.f32 %f13, 0f00000000; mov.f32 %f12, 0fff800000;"
+          "  setp.gtu.f32 %p3, %f15, 0f00000000; mov.f32 %f13, 0f00000000; mov.f32 %f12, 0fff800000;"
           "  @!%p3 bra L_TC_SMW;"
           "  div.rn.f32 %f13, 0f3f800000, %f15; lg2.approx.f32 %f12, %f15; add.f32 %f12, %f12, %f14; mul.f32 %f12, %f12, 0f3f317218;"
           "L_TC_SMW:"
@@ -218,7 +232,7 @@
         (if paged
           "  .param .u32 sB, .param .u32 sHq, .param .u32 sHkv, .param .u32 sTkv, .param .u32 sS, .param .u32 sPSize, .param .f32 sScale"
           "  .param .u32 sB, .param .u32 sHq, .param .u32 sHkv, .param .u32 sTkv, .param .u32 sS, .param .f32 sScale")
-        ") {"
+        (if (and paged (equal arch "sm_80")) ") .maxnreg 78 {" ") {")
         "  .reg .pred %p<5>;"
         "  .reg .b32 %rb<24>;"
         "  .reg .u32 %r<54>;"
@@ -228,12 +242,18 @@
         "  .shared .align 16 .u8 sm_q[2048];"
         "  .shared .align 16 .f32 sm_s[256];"
         "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 64; @%p0 trap;"
+        "  mov.u32 %r0, %ntid.y; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"
+        "  mov.u32 %r0, %ntid.z; setp.ne.u32 %p0, %r0, 1; @%p0 trap;"
         "  ld.param.u32 %r1, [sB]; ld.param.u32 %r2, [sHq]; ld.param.u32 %r3, [sHkv];"
         "  ld.param.u32 %r5, [sTkv]; ld.param.u32 %r6, [sS]; ld.param.f32 %f0, [sScale];"
+        "  mov.u32 %r0, %nctaid.x; setp.ne.u32 %p0, %r0, %r6; @%p0 trap;"
+        "  mov.u32 %r0, %nctaid.y; setp.ne.u32 %p0, %r0, %r3; @%p0 trap;"
+        "  mov.u32 %r0, %nctaid.z; setp.ne.u32 %p0, %r0, %r1; @%p0 trap;"
         "  mul.f32 %f0, %f0, 0f3fb8aa3b;"
+        "  setp.leu.f32 %p0, %f0, 0f00000000; @%p0 trap; setp.geu.f32 %p0, %f0, 0f7f800000; @%p0 trap;"
         "  setp.eq.u32 %p0, %r1, 0; @%p0 trap; setp.gt.u32 %p0, %r1, 1024; @%p0 trap;"
         "  setp.eq.u32 %p0, %r2, 0; @%p0 trap; setp.gt.u32 %p0, %r2, 128; @%p0 trap;"
-        "  setp.eq.u32 %p0, %r3, 0; @%p0 trap;"
+        "  setp.eq.u32 %p0, %r3, 0; @%p0 trap; setp.gt.u32 %p0, %r3, %r2; @%p0 trap;"
         "  setp.eq.u32 %p0, %r5, 0; @%p0 trap; setp.gt.u32 %p0, %r5, 131072; @%p0 trap;"
         "  setp.eq.u32 %p0, %r6, 0; @%p0 trap; setp.gt.u32 %p0, %r6, 64; @%p0 trap;"
         "  div.u32 %r4, %r2, %r3; mul.lo.u32 %r46, %r4, %r3; setp.ne.u32 %p0, %r2, %r46; @%p0 trap;"
@@ -255,7 +275,7 @@
             "  add.u32 %r7, %r5, %r8; sub.u32 %r7, %r7, 1; div.u32 %r7, %r7, %r8;"
             "  mul.wide.u32 %rd26, %r1, %r7;"
             "  mul.wide.u32 %rd27, %r3, %r8; shl.b64 %rd27, %rd27, 7;"
-            "  min.u64 %rd28, %rd3, %rd5; div.u64 %rd28, %rd28, %rd27; cvt.u32.u64 %r51, %rd28;")
+            "  min.u64 %rd28, %rd3, %rd5; div.u64 %rd28, %rd28, %rd27; min.u64 %rd28, %rd28, 4294967295; cvt.u32.u64 %r51, %rd28;")
           (chk-buf "%rd6" "%rd7" "%rd26" 3)
           (chk-buf "%rd2" "%rd3" "%rd27" 15)
           (chk-buf "%rd4" "%rd5" "%rd27" 15))
@@ -267,13 +287,10 @@
       (chk-buf "%rd10" "%rd11" "%rd15" 3)))
 
   ;; Emit split-range calculation, swizzle bases, and ring-buffer pointer setup.
-  (def- emit-setup ((paged bool)) -> (list str)
+  (def- emit-setup ((arch str) (paged bool)) -> (list str)
     (append
       (list
         "  mov.u32 %r9, %ctaid.x; mov.u32 %r18, %ctaid.y; mov.u32 %r11, %ctaid.z; mov.u32 %r12, %tid.x;"
-        "  setp.ge.u32 %p0, %r9, %r6; @%p0 bra L_TC_RET;"
-        "  setp.ge.u32 %p0, %r18, %r3; @%p0 bra L_TC_RET;"
-        "  setp.ge.u32 %p0, %r11, %r1; @%p0 bra L_TC_RET;"
         "  shr.u32 %r32, %r12, 5; and.b32 %r15, %r12, 31;"
         "  shr.u32 %r22, %r15, 2; and.b32 %r23, %r15, 3; mov.b32 %rb19, 0;"
         "  setp.lt.u32 %p2, %r22, %r4;"
@@ -298,7 +315,7 @@
         "  and.b32 %r46, %r44, 1; shl.b32 %r46, %r46, 3; or.b32 %r46, %r46, %r45; shl.b32 %r46, %r46, 8; add.u32 %r42, %r28, %r46;"
         "  shr.u32 %r46, %r44, 1; xor.b32 %r43, %r45, %r46; xor.b32 %r43, %r43, %r33; shl.b32 %r43, %r43, 4;")
       (if paged
-        (emit-paged-ptrs "%r19")
+        (emit-paged-ptrs arch "%r19")
         (list
           "  add.u32 %r46, %r19, %r26; mul.wide.u32 %rd21, %r24, %r5; cvt.u64.u32 %rd25, %r46;"
           "  add.u64 %rd21, %rd21, %rd25; shl.b64 %rd21, %rd21, 8; add.u64 %rd21, %rd21, %rd22;"
@@ -325,14 +342,14 @@
       (join-nl
         (append
           (emit-entry-hdr arch dt paged)
-          (emit-setup paged)
+          (emit-setup arch paged)
           (emit-cp-slot "PK0" "%r29" "%r19" "%rd23")
           (list "  cp.async.commit_group;")
           (emit-cp-slot "PV0" "%r31" "%r19" "%rd24")
           (list
             "  cp.async.commit_group;"
             "  add.u32 %r34, %r19, 16; setp.ge.u32 %p0, %r34, %r20; @%p0 bra L_TC_PK1;")
-          (if paged (emit-paged-ptrs "%r34") (list "  add.u64 %rd23, %rd23, 4096;"))
+          (if paged (emit-paged-ptrs arch "%r34") (list "  add.u64 %rd23, %rd23, 4096;"))
           (emit-cp-slot "PK1" "%r33" "%r34" "%rd23")
           (list "L_TC_PK1:" "  cp.async.commit_group;")
           (emit-load-q)
@@ -362,12 +379,11 @@
             "  bar.sync 0;"
             "  mov.u32 %r19, %r34; setp.ge.u32 %p0, %r19, %r20; @%p0 bra L_TC_ST;"
             "  add.u32 %r34, %r19, 16; setp.ge.u32 %p0, %r34, %r20; @%p0 bra L_TC_NK;")
-          (if paged (emit-paged-ptrs "%r34") (list "  add.u64 %rd23, %rd23, 4096;"))
+          (if paged (emit-paged-ptrs arch "%r34") (list "  add.u64 %rd23, %rd23, 4096;"))
           (emit-cp-slot "NK" "%r31" "%r34" "%rd23")
           (list
             "L_TC_NK:"
             "  cp.async.commit_group;"
             "  mov.u32 %r46, %r29; mov.u32 %r29, %r33; mov.u32 %r33, %r31; mov.u32 %r31, %r46;"
             "  bra L_TC_T;")
-          (emit-epilogue paged)))))
-)
+          (emit-epilogue paged))))))
