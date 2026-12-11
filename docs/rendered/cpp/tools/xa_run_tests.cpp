@@ -3817,6 +3817,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "export-c-zerocopy-cstr",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
     )
   );
 }

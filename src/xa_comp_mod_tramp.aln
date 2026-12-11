@@ -2716,3 +2716,266 @@
         ((and (fx= op 39) (fx= (nth 1 ins) 4) (fx= (nth 2 ins) n) (fx= (nth 3 ins) 0))
          (xa-rt-bmi2-probe-key (cdr ir) imm (cons (bytes-byte (fxand imm 255)) acc) (fx+ n 1)))
         (t (xa-rt-bmi2-probe-key (cdr ir) imm acc n))))))
+
+;;; ============================================================================
+;;; Zero-Copy Borrowed c-str Leaf Trampoline Wrapper Emitter (x86-64 Linux --lib)
+;;; ============================================================================
+
+;; Report whether target descriptor `td` enables the x86-64 Linux ELF zero-copy `c-str` leaf entry.
+(def xa-ffi-cstr-leaf-target-p (td)
+  (or (null td)
+      (and (xa-tgt-x64-p td) (not (xa-tgt-win64-abi-p td)) (not (xa-tgt-android-p td)))))
+
+;; Report whether `ret-ty` is a scalar C return type supported by the zero-copy `c-str` leaf wrapper.
+(def xa-ffi-cstr-ret-ok-p (ret-ty)
+  (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32" "bool" "void")))
+
+;; Report whether `ret-ty` requires the AIR-L closure to prove a tagged fixnum return value.
+(def xa-ffi-cstr-ret-fix-p (ret-ty)
+  (xa-be-x64-leaf-in-p ret-ty '("i64" "int" "u64" "c-ptr" "i32" "u32")))
+
+;; Check `export-c` signature eligibility: 1..6 SysV GPR params with at least one `c-str` and a supported scalar return.
+(def xa-ffi-cstr-sig-ok-p (params ret-ty n has-cstr)
+  (if (null params)
+    (and has-cstr (xa-ffi-cstr-ret-ok-p ret-ty))
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (cond
+        ((fx>= n 6) nil)
+        ((equal fty "c-str") (xa-ffi-cstr-sig-ok-p (cdr params) ret-ty (fx+ n 1) t))
+        ((or (xa-be-x64-leaf-int-fty-p fty) (equal fty "bool"))
+         (xa-ffi-cstr-sig-ok-p (cdr params) ret-ty (fx+ n 1) has-cstr))
+        (t nil)))))
+
+;; Return SysV GPR numbers holding `c-str` parameters at root entry.
+(def- xa-ffi-cstr-cstr-regs (params gi acc)
+  (if (null params)
+    acc
+    (xa-ffi-cstr-cstr-regs (cdr params) (fx+ gi 1)
+      (if (equal (xa-be-x64-param-fty (car params)) "c-str")
+        (cons (nth gi '(7 6 2 1 8 9)) acc)
+        acc))))
+
+;; Count `c-str` parameters in `params`.
+(def- xa-ffi-cstr-cnt-cstr (params n)
+  (if (null params)
+    n
+    (xa-ffi-cstr-cnt-cstr (cdr params)
+      (if (equal (xa-be-x64-param-fty (car params)) "c-str") (fx+ n 1) n))))
+
+;; Compute wrapper stack frame size `W >= raw` with `W % 16 == 8` (24 bytes for single `c-str` arg).
+(def- xa-ffi-cstr-frame-size (ng nc)
+  (if (and (fx= ng 1) (fx= nc 1))
+    24
+    (let* ((raw (fx+ (fx* ng 8) (fx* nc 24)))
+           (rem (fxand raw 15)))
+      (if (fx<= rem 8) (fx+ (fx- raw rem) 8) (fx+ (fx- raw rem) 24)))))
+
+;; Emit NULL checks (`test r, r; je l-slow`) for every `c-str` parameter register onto reversed `acc`.
+(def- xa-ffi-cstr-null-chks (params gi l-slow acc)
+  (if (null params)
+    acc
+    (let ((fty (xa-be-x64-param-fty (car params)))
+          (reg (nth gi '(7 6 2 1 8 9))))
+      (xa-ffi-cstr-null-chks (cdr params) (fx+ gi 1) l-slow
+        (if (equal fty "c-str")
+          (cons (list 5 "e" l-slow) (cons (list 28 reg reg) acc))
+          acc)))))
+
+;; Save all original SysV C GPR arguments to `[rsp + i*8]` (or `[rsp + 16]` for the single `c-str` fast frame).
+(def- xa-ffi-cstr-save-args (ng nc i acc)
+  (cond
+    ((and (fx= ng 1) (fx= nc 1)) (cons (list 3 4 16 7) acc))
+    ((fx>= i ng) acc)
+    (t (xa-ffi-cstr-save-args ng nc (fx+ i 1) (cons (list 3 4 (fx* i 8) (nth i '(7 6 2 1 8 9))) acc)))))
+
+;; Restore all original SysV C GPR arguments from the wrapper frame onto reversed `acc`.
+(def- xa-ffi-cstr-restore-args (ng nc i acc)
+  (cond
+    ((and (fx= ng 1) (fx= nc 1)) (cons (list 2 7 4 16) acc))
+    ((fx>= i ng) acc)
+    (t (xa-ffi-cstr-restore-args ng nc (fx+ i 1) (cons (list 2 (nth i '(7 6 2 1 8 9)) 4 (fx* i 8)) acc)))))
+
+;; Emit `rt_lib_cstr_len` + 24-byte stack descriptor stores for each `c-str` parameter onto reversed `acc`.
+(def- xa-ffi-cstr-emit-descs (params gi ng nc doff l-bail first-p acc)
+  (cond
+    ((null params) acc)
+    ((not (equal (xa-be-x64-param-fty (car params)) "c-str"))
+     (xa-ffi-cstr-emit-descs (cdr params) (fx+ gi 1) ng nc doff l-bail first-p acc))
+    (t
+     (let* ((one-cstr (and (fx= ng 1) (fx= nc 1)))
+            (a0 (if (and first-p (fx= gi 0)) acc (cons (list 2 7 4 (fx* gi 8)) acc)))
+            (a1 (->> a0
+                  (cons (list 9 "rt_lib_cstr_len"))
+                  (cons (list 28 0 0))
+                  (cons (list 5 "s" l-bail))
+                  (cons (list 142 4 doff -1))
+                  (cons (list 3 4 (fx+ doff 8) 0))))
+            (a2 (if one-cstr a1
+                  (cons (list 3 4 (fx+ doff 16) 11) (cons (list 2 11 4 (fx* gi 8)) a1)))))
+       (xa-ffi-cstr-emit-descs (cdr params) (fx+ gi 1) ng nc (fx+ doff 24) l-bail nil a2)))))
+
+;; Load Alien argument registers `rdi..r9` from saved C args and stack borrowed descriptors onto reversed `acc`.
+(def- xa-ffi-cstr-load-args (params gi ng nc doff acc)
+  (if (null params)
+    acc
+    (let* ((fty (xa-be-x64-param-fty (car params)))
+           (reg (nth gi '(7 6 2 1 8 9))))
+      (cond
+        ((equal fty "c-str")
+         (xa-ffi-cstr-load-args (cdr params) (fx+ gi 1) ng nc (fx+ doff 24)
+           (cons (list 14 reg 4 (fx+ doff 2)) acc)))
+        ((or (equal fty "i64") (equal fty "int") (equal fty "u64") (equal fty "c-ptr"))
+         (xa-ffi-cstr-load-args (cdr params) (fx+ gi 1) ng nc doff
+           (cons (list 34 reg 3) (cons (list 2 reg 4 (fx* gi 8)) acc))))
+        ((equal fty "i32")
+         (xa-ffi-cstr-load-args (cdr params) (fx+ gi 1) ng nc doff
+           (cons (list 34 reg 3) (cons (list 145 32 reg reg) (cons (list 2 reg 4 (fx* gi 8)) acc)))))
+        ((equal fty "u32")
+         (xa-ffi-cstr-load-args (cdr params) (fx+ gi 1) ng nc doff
+           (cons (list 34 reg 3) (cons (list 56 reg reg) (cons (list 2 reg 4 (fx* gi 8)) acc)))))
+        ((equal fty "bool")
+         (xa-ffi-cstr-load-args (cdr params) (fx+ gi 1) ng nc doff
+           (->> acc
+             (cons (list 38 reg 4 (fx* gi 8)))
+             (cons (list 141 reg))
+             (cons (list 28 reg reg))
+             (cons (list 4 11 7))
+             (cons (list 16 10 "rt_val_t"))
+             (cons (list 76 "ne" 11 10))
+             (cons (list 1 reg 11)))))
+        (t (xa-ffi-cstr-load-args (cdr params) (fx+ gi 1) ng nc doff acc))))))
+
+;; Emit scalar C return conversion and range-check bailout for `ret-ty` onto reversed `acc`.
+(def- xa-ffi-cstr-ret-conv (ret-ty l-bail acc)
+  (cond
+    ((or (equal ret-ty "i64") (equal ret-ty "int"))
+     (cons (list 36 0 3) acc))
+    ((or (equal ret-ty "u64") (equal ret-ty "c-ptr"))
+     (cons (list 5 "s" l-bail) (cons (list 28 0 0) (cons (list 36 0 3) acc))))
+    ((equal ret-ty "i32")
+     (->> acc
+       (cons (list 36 0 3))
+       (cons (list 145 32 11 0))
+       (cons (list 22 0 11))
+       (cons (list 5 "ne" l-bail))))
+    ((equal ret-ty "u32")
+     (->> acc
+       (cons (list 36 0 3))
+       (cons (list 1 11 0))
+       (cons (list 35 11 32))
+       (cons (list 28 11 11))
+       (cons (list 5 "ne" l-bail))))
+    ((equal ret-ty "bool")
+     (cons (list 141 0) (cons (list 140 "ne" 0) (cons (list 10 0 7) acc))))
+    (t acc)))
+
+;; Assign unique STB_LOCAL clone symbols `xa_cz_<c-sym>_<k>` so each clone receives its own DWARF FDE.
+(def- xa-ffi-cstr-cl-map (order c-sym k m)
+  (if (null order)
+    m
+    (xa-ffi-cstr-cl-map (cdr order) c-sym (fx+ k 1)
+      (put m (car order) (cat "xa_cz_" (cat c-sym (cat "_" (str k))))))))
+
+;; Clone every verified user function in `order`, returning concatenated MIR or nil if any clone fails.
+(def- xa-ffi-cstr-clone-all (order idx cl-map only-bor root-lbl root-cregs c-sym k acc)
+  (if (null order)
+    (xa-obj-flatten-irs-rev (reverse acc) nil)
+    (let* ((hlbl (car order))
+           (hit (get idx hlbl))
+           (l-cl (get cl-map hlbl))
+           (pfx (cat ".Lcz_b_" (cat c-sym (cat "_" (cat (str k) "_")))))
+           (cregs (if (equal hlbl root-lbl) root-cregs nil))
+           (cir (if (null hit) nil (xa-ffi-cstr-clone-one hlbl (cdr hit) cl-map only-bor cregs l-cl pfx))))
+      (if (null cir)
+        nil
+        (xa-ffi-cstr-clone-all (cdr order) idx cl-map only-bor root-lbl root-cregs c-sym (fx+ k 1) (cons cir acc))))))
+
+;; Emit inline page-safe 0..32B SSE2 strnlen fast path (3 aligned 16B loads cover 0..32B at any alignment), else call.
+(def- xa-ffi-cstr-emit-len-fast (l-len0 l-len1 l-lens l-dn acc)
+  (xa-rev-prepend
+    (list (list 1 0 7) (list 31 0 -16) (list 1 1 7) (list 31 1 15) (list 168 0 0)
+          (list 81 1 0 0) (list 82 1 0) (list 84 11 1) (list 58 11) (list 28 11 11) (list 5 "ne" l-len0)
+          (list 81 1 0 16) (list 82 1 0) (list 84 2 1) (list 28 2 2) (list 5 "ne" l-len1)
+          (list 81 1 0 32) (list 82 1 0) (list 84 2 1) (list 28 2 2) (list 5 "e" l-lens)
+          (list 189 0 2) (list 11 0 32) (list 24 0 1) (list 0 l-dn) (list 142 4 0 -1) (list 3 4 8 0))
+    acc))
+
+;; Emit cold inline-strnlen tails (`l-len0` for chunk 0, `l-len1` for chunk 1, `l-lens` calling `rt_lib_cstr_len`).
+(def- xa-ffi-cstr-emit-len-tails (l-len0 l-len1 l-lens l-dn l-bail acc)
+  (xa-rev-prepend
+    (list (list 0 l-len0) (list 189 0 11) (list 7 l-dn)
+          (list 0 l-len1) (list 189 0 2) (list 11 0 16) (list 24 0 1) (list 7 l-dn)
+          (list 0 l-lens) (list 9 "rt_lib_cstr_len") (list 28 0 0) (list 5 "s" l-bail) (list 7 l-dn))
+    acc))
+
+;; Assemble the zero-copy `c-str` leaf-entry trampoline ahead of `slow0`, placing `xa_cz_*` FDEs after `slow0`.
+(def- xa-ffi-cstr-emit-tramp (c-sym flbl params ret-ty on-err l-cl0 clones)
+  (let* ((l-slow (cat ".Ltramp_slow_" c-sym))
+         (l-bail (cat ".Lcz_bail_" c-sym))
+         (slow0 (xa-be-x64-emit-export-c-tramp-sysv-v2-err c-sym flbl params ret-ty nil on-err))
+         (ng (xa-list-len params))
+         (nc (xa-ffi-cstr-cnt-cstr params 0))
+         (one-cstr (and (fx= ng 1) (fx= nc 1)))
+         (w (xa-ffi-cstr-frame-size ng nc))
+         (doff0 (if one-cstr 0 (fx* ng 8)))
+         (l-len0 (cat ".Lcz_l0_" c-sym))
+         (l-len1 (cat ".Lcz_l1_" c-sym))
+         (l-lens (cat ".Lcz_ls_" c-sym))
+         (l-dn (cat ".Lcz_ld_" c-sym))
+         (g0 (xa-rev-prepend
+               (list (list 0 c-sym) (list 16 11 "rt_lib_init_state") (list 33 11 1)
+                     (list 16 10 "rt_lib_err_active") (list 25 11 10)
+                     (list 16 10 "rt_lib_init_errbuf") (list 31 10 255) (list 25 11 10))
+               nil))
+         (g1 (xa-ffi-cstr-null-chks params 0 l-slow
+               (cons (list 5 "ne" l-slow) (xa-be-x64-leaf-chk-args-td params nil g0))))
+         (g1b (xa-ffi-cstr-save-args ng nc 0 (cons (list 12 4 w) g1)))
+         (g1c (if one-cstr
+                (xa-ffi-cstr-emit-len-fast l-len0 l-len1 l-lens l-dn g1b)
+                (xa-ffi-cstr-emit-descs params 0 ng nc doff0 l-bail t g1b)))
+         (g2a (->> g1c
+                (xa-ffi-cstr-load-args params 0 ng nc doff0)
+                (cons (list 9 l-cl0))
+                (cons (list 10 0 15))
+                (cons (list 5 "e" l-bail))
+                (xa-ffi-cstr-ret-conv ret-ty l-bail)
+                (cons (list 11 4 w))
+                (cons (list 21))))
+         (g2b (if one-cstr (xa-ffi-cstr-emit-len-tails l-len0 l-len1 l-lens l-dn l-bail g2a) g2a))
+         (g2 (->> (cons (list 0 l-bail) g2b)
+               (xa-ffi-cstr-restore-args ng nc 0)
+               (cons (list 11 4 w))
+               (cons (list 7 l-slow)))))
+    (if (equal (car slow0) (list 0 c-sym))
+      (xa-rev-prepend g2 (xa-append-fast (cons (list 0 l-slow) (cdr slow0)) clones))
+      (error (cat "xa-ffi-cstr-emit-tramp: general trampoline must start at its C symbol: " c-sym)))))
+
+;; Dispatch x86-64 `--lib` leaf trampoline: scalar/f64 leaf first, falling back to zero-copy borrowed `c-str` leaf.
+(def xa-ffi-cstr-leaf-or-scalar (d flbl fn-lbl-map idx td)
+  (let ((s (xa-be-x64-leaf-tramp-try d flbl idx td)))
+    (if (not (null s)) s (xa-ffi-cstr-leaf-tramp-try d flbl fn-lbl-map idx td))))
+
+;; Try to build a TC-free zero-copy borrowed `c-str` leaf trampoline for export `d`, returning MIR or nil when declined.
+(def xa-ffi-cstr-leaf-tramp-try (d flbl fn-lbl-map idx td)
+  (let* ((params (xa-ffi-exp-params d))
+         (ret-ty (str (xa-ffi-exp-ret d)))
+         (c-sym (xa-ffi-exp-c-sym d))
+         (hit (get idx flbl)))
+    (if (not (and (xa-ffi-cstr-leaf-target-p td)
+                  (pairp hit)
+                  (xa-ffi-cstr-sig-ok-p params ret-ty 0 nil)
+                  (equal (string-downcase (str (xa-air-fn-name (car hit))))
+                    (string-downcase (str (xa-ffi-exp-alien-fn d))))))
+      nil
+      (let ((ar (xa-ffi-cstr-air-closure-ok flbl params ret-ty fn-lbl-map idx)))
+        (if (null ar)
+          nil
+          (let* ((order (nth 0 ar))
+                 (only-bor (not (nth 1 ar)))
+                 (rcalled (nth 2 ar))
+                 (cl-map (xa-ffi-cstr-cl-map order c-sym 0 (map)))
+                 (cregs (if rcalled nil (xa-ffi-cstr-cstr-regs params 0 nil)))
+                 (clones (xa-ffi-cstr-clone-all order idx cl-map only-bor flbl cregs c-sym 0 nil)))
+            (if (null clones)
+              nil
+              (xa-ffi-cstr-emit-tramp c-sym flbl params ret-ty (xa-ffi-exp-on-error d) (get cl-map flbl) clones))))))))

@@ -3231,6 +3231,14 @@ func xrtMtMlJobs(cfg any) any {
 			wd,
 			180,
 		),
+		xrtCmdJob(
+			"export-c-zerocopy-cstr",
+			"",
+			xrtAlnScript(repo, "tests/multi_target/export_c_zerocopy_cstr_test.aln", nil),
+			env,
+			wd,
+			180,
+		),
 	}
 }
 

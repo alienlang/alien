@@ -1341,7 +1341,7 @@ xa_be_x64_emit_export_c_tramps_loop_opt(Exps, LibPfx, Td, FnLblMap, Idx, OutP, A
             Flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(D), FnLblMap),
             Lir = case (Idx =:= nil orelse Idx =:= []) of
                 true -> nil;
-                false -> xa_be_x64_leaf_tramp_try(D, Flbl, Idx, Td)
+                false -> xa_ffi_cstr_leaf_or_scalar(D, Flbl, FnLblMap, Idx, Td)
             end,
             R15Gen = case (Lir =:= nil orelse Lir =:= []) of
                 true ->

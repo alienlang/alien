@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 266 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1387,17 +1387,89 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
+/// call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
+/// arena depth, GC state, or any object header/address).
+[[nodiscard]] AlVal xa_air_pwf_safe_inst_ro_p(auto ins, auto ro_fns) {
+  const auto op = xa_air_pwf_op(ins);
+  if (al_equal(op, "call") && (!al_is_null(ro_fns))) {
+    const auto args = xa_air_inst_args(ins);
+    return (al_is_pair(args) &&
+      al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
+      al_has(ro_fns, al_str(xa_air_v_op_arg1(al_head(args)))));
+  } else {
+    return xa_air_pwf_safe_inst_p(ins);
+  }
+}
+
+/// Collect module functions that are strictly read-only leaves (no handlers, no calls, no stores, no allocs).
+[[nodiscard]] AlVal xa_air_pwf_ro_insts_p(auto insts, auto i, auto n) {
+  if (i >= n) {
+    return true;
+  } else {
+    const auto op = xa_air_pwf_op(xa_air_v_inst_at(insts, i));
+    if (al_truthy(xa_air_pwf_safe_op_p(op)) &&
+      (!(al_equal(op, "l.store"))) &&
+      (!(al_equal(op, "l.storex")))) {
+      return xa_air_pwf_ro_insts_p(insts, al_fx_add(i, int64_t{1}), n);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+[[nodiscard]] AlVal xa_air_pwf_ro_blks_p(auto blocks, auto b, auto nb) {
+  if (b >= nb) {
+    return true;
+  } else {
+    const auto blk = al_vec_ref(blocks, b);
+    const auto term = xa_air_blk_term(blk);
+    const auto top = al_if(al_is_null(term), [&]() { return ""; }, [&]() { return al_str(xa_air_term_op(term)); });
+    if ((!(al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler")))) &&
+      (al_equal(top, "jump") ||
+        al_equal(top, "br") ||
+        al_equal(top, "switch") ||
+        al_equal(top, "ret") ||
+        al_equal(top, "trap") ||
+        al_equal(top, "unreachable")) &&
+      al_truthy(xa_air_pwf_ro_insts_p(
+        xa_air_blk_insts(blk),
+        int64_t{0},
+        xa_air_v_ninsts(xa_air_blk_insts(blk))
+      ))) {
+      return xa_air_pwf_ro_blks_p(blocks, al_fx_add(b, int64_t{1}), nb);
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+[[nodiscard]] AlVal xa_air_pwf_ro_fns(auto fns, auto acc) {
+  if (al_is_null(fns)) {
+    return acc;
+  } else {
+    const auto fn = al_head(fns);
+    const auto blks = xa_air_fn_blocks(fn);
+    const auto nb = (al_is_vec(blks) ? al_len(blks) : int64_t{0});
+    return xa_air_pwf_ro_fns(
+      al_tail(fns),
+      al_if(((nb > int64_t{0}) && al_truthy(xa_air_pwf_ro_blks_p(blks, int64_t{0}, nb))), [&]() { return al_put(acc, xa_air_fn_name(fn), true); }, [&]() { return acc; })
+    );
+  }
+}
+
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 /// ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
-[[nodiscard]] AlVal xa_air_pwf_xfer(auto insts, auto i, auto n, auto st) {
+[[nodiscard]] AlVal xa_air_pwf_xfer(auto insts, auto i, auto n, auto st, auto ro_fns) {
   if (i >= n) {
     return st;
-  } else if (al_truthy(xa_air_pwf_safe_inst_p(xa_air_v_inst_at(insts, i)))) {
+  } else if (al_truthy(xa_air_pwf_safe_inst_ro_p(xa_air_v_inst_at(insts, i), ro_fns))) {
     return xa_air_pwf_xfer(
       insts,
       al_fx_add(i, int64_t{1}),
       n,
-      xa_air_pwf_kill(st, xa_air_pwf_dst(xa_air_v_inst_at(insts, i)))
+      xa_air_pwf_kill(st, xa_air_pwf_dst(xa_air_v_inst_at(insts, i))),
+      ro_fns
     );
   } else {
     return AlMap{};
@@ -2076,7 +2148,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 /// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 /// a seeded state).
-[[nodiscard]] AlVal xa_air_pwf_walk(auto rpo, auto blocks, auto preds, auto irr, auto rn, auto wsite, auto exits, auto fl, auto pass2, auto hdrs, auto ev) {
+[[nodiscard]] AlVal xa_air_pwf_walk(auto rpo, auto blocks, auto preds, auto irr, auto rn, auto wsite, auto exits, auto fl, auto pass2, auto hdrs, auto ev, auto ro_fns) {
   if (al_is_null(rpo)) {
     return al_list(exits, fl, hdrs);
   } else {
@@ -2107,7 +2179,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }();
     const auto insts = xa_air_blk_insts(blk);
-    const auto st = xa_air_pwf_xfer(insts, int64_t{0}, xa_air_v_ninsts(insts), al_head(jr));
+    const auto st = xa_air_pwf_xfer(insts, int64_t{0}, xa_air_v_ninsts(insts), al_head(jr), ro_fns);
     return xa_air_pwf_walk(
       al_tail(rpo),
       blocks,
@@ -2119,7 +2191,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_tail(jr),
       pass2,
       al_if(al_truthy(carry), [&]() { return al_put(hdrs, b, true); }, [&]() { return hdrs; }),
-      ev
+      ev,
+      ro_fns
     );
   }
 }
@@ -2502,7 +2575,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 /// paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 /// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
-[[nodiscard]] AlVal xa_air_pwf_walks(auto rr, auto blocks, auto preds, auto irr, auto wsite, auto fl0, auto sites) {
+[[nodiscard]] AlVal xa_air_pwf_walks(auto rr, auto blocks, auto preds, auto irr, auto wsite, auto fl0, auto sites, auto ro_fns) {
   const auto ev = xa_air_pwf_every_hdrs(
     al_head(rr),
     blocks,
@@ -2523,7 +2596,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     fl0,
     nullptr,
     AlMap{},
-    ev
+    ev,
+    ro_fns
   );
   if (al_len(al_nth(int64_t{2}, w1)) == int64_t{0}) {
     return w1;
@@ -2547,7 +2621,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ),
       dom,
       AlMap{},
-      ev
+      ev,
+      ro_fns
     );
     const auto fl2 = al_nth(int64_t{1}, w2);
     if (al_is_null(al_nth(int64_t{1}, fl2))) {
@@ -2570,7 +2645,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         ),
         dom,
         AlMap{},
-        ev
+        ev,
+        ro_fns
       );
     }
   }
@@ -2612,7 +2688,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 /// the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
-[[nodiscard]] AlVal xa_air_pwf_run(auto fn, auto blocks, auto nb) {
+[[nodiscard]] AlVal xa_air_pwf_run(auto fn, auto blocks, auto nb, auto ro_fns) {
   const auto blkidx = xa_air_fn_blkidx(fn);
   const auto cfg = xa_air_pwf_cfg(blocks, int64_t{0}, nb, blkidx, AlMap{}, AlMap{});
   const auto preds = al_head(cfg);
@@ -2631,7 +2707,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_tail(cfg),
         xa_air_pwf_wsite(sites, AlMap{}),
         al_list(int64_t{0}, nullptr, xa_air_fn_valtbl(fn), blkidx, AlMap{}),
-        sites
+        sites,
+        ro_fns
       );
     }
   }();
@@ -2690,17 +2767,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-/// header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
-/// heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
-/// parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
-/// the copy is kept only when the pass rewrote something.
-[[nodiscard]] AlVal xa_air_opt_pwf_fn(auto fn) {
+/// header), preserving proofs across calls to strictly read-only leaves in `ro-fns`.
+[[nodiscard]] AlVal xa_air_opt_pwf_fn_ro(auto fn, auto ro_fns) {
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = (al_is_vec(blocks) ? al_len(blocks) : int64_t{0});
   if ((nb < int64_t{4}) || (!(al_truthy(xa_air_pwf_any_probe_p(blocks, int64_t{0}, nb))))) {
     return fn;
   } else if (!(al_truthy(xa_air_pwf_entry_loop_p(blocks, int64_t{0}, nb, xa_air_blk_name(al_at_c<0>(blocks)))))) {
-    return xa_air_pwf_run(fn, blocks, nb);
+    return xa_air_pwf_run(fn, blocks, nb, ro_fns);
   } else {
     const auto fn1 = xa_air_opt_rebuild_fn(
       fn,
@@ -2714,13 +2788,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       )
     );
     const auto b1 = xa_air_fn_blocks(fn1);
-    const auto fn2 = xa_air_pwf_run(fn1, b1, al_len(b1));
+    const auto fn2 = xa_air_pwf_run(fn1, b1, al_len(b1), ro_fns);
     if (al_eq(fn2, fn1)) {
       return fn;
     } else {
       return fn2;
     }
   }
+}
+
+[[nodiscard]] AlVal xa_air_opt_pwf_fn(auto fn) {
+  return xa_air_opt_pwf_fn_ro(fn, nullptr);
 }
 
 /// True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).
