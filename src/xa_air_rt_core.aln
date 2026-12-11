@@ -2107,7 +2107,7 @@
                   (progn (vzeroupper) (ret (nil))))))
             (vzeroupper)
             (ret (true))))
-        (portable (tailcall "rt_w1d_eq_bytes_val" (ptr->i64 pa) n (ptr->i64 pb) n))))
+        (portable (tailcall "rt_w1d_eq_bytes_val" (ptr->i64 a) n (ptr->i64 b) n))))
 
     ;; Tail-callable i64 (1/0) wrapper around `rt_w1x_eq_bytes_avx_val` so `rt_w1x_eq_bytes` stays a 0-prologue leaf.
     (routine "rt_w1x_eq_bytes_avx" ((pa i64) (pb i64) (n i64)) -> (i64)
