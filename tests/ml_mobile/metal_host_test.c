@@ -374,6 +374,9 @@ static int test_envelope_9_terms(const char *q_path) {
     CHECK(dem.P > 0u && dem.dispatches > 0u && dem.bindings_per_cmd > 0u && dem.max_grid_x > 0u &&
           dem.scratch_bytes > 0u && dem.spans >= 2u && dem.wrapped_bytes > 0u && dem.pipelines >= 4u &&
           dem.vocab > 0u, "all 9 demand terms positive");
+    uint32_t want_v_gx = (dem.vocab + 15u) / 16u;
+    CHECK(dem.max_grid_x >= want_v_gx && dem.max_grid_x < ((dem.vocab + 3u) / 4u),
+          "decode/LOGITS max_grid_x tracks 16 rows/TG encoder formula");
     ampk_close(ref);
 
     ampk_budget_info cpu_copy, cpu_map;
@@ -521,8 +524,8 @@ static int test_plan_dtype_and_reduction(const char *q_path, const char *f16_pat
     fake = *m;
     fake.pi.meta = mcopy;
     CHECK(ampk_metal_plan_eligible(&fake, &gen, NULL, &r) == 0 && r == AMPK_MTL_REJ_REDUCTION_LEN, "head_dim > 256");
-    static const uint32_t hd_case[3] = {256u, 257u, 0u};
-    for (int i = 0; i < 3; i++) {
+    static const uint32_t hd_case[5] = {256u, 257u, 0u, 24u, 40u};
+    for (int i = 0; i < 5; i++) {
         memcpy(mcopy, m->pi.meta, sizeof(mcopy));
         ampk_store_u32(mcopy + AMPK_M_HEAD_DIM, hd_case[i]);
         fake = *m;
@@ -530,7 +533,7 @@ static int test_plan_dtype_and_reduction(const char *q_path, const char *f16_pat
         r = AMPK_MTL_OK;
         int ok = ampk_metal_plan_eligible(&fake, &gen, NULL, &r);
         CHECK(i == 0 ? (r != AMPK_MTL_REJ_REDUCTION_LEN) : (ok == 0 && r == AMPK_MTL_REJ_REDUCTION_LEN),
-              "head_dim cap boundary (256 passes, 257 and 0 rejected)");
+              "head_dim cap & mod-16 boundary (256 passes; 257, 0, 24, 40 rejected)");
     }
 
     ampk_close(m);
