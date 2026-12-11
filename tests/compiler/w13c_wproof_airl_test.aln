@@ -381,9 +381,62 @@
                "shape + W1 h.vec.new len-lin facts survive AIR-L revalidation" (s/trunc km 300 "...")))
          (lc (func-text kair "lang-caller"))
          (f5 (report (and (fx> (len lc) 0) (not (has-p lc "wproof"))) "shape: vecp / vec-len / slot-0 guards are no W2 witness"
-               (s/trunc lc 300 "..."))))
+               (s/trunc lc 300 "...")))
+         (f6 (check-w3-shape-non-sfs alien comp rdir work)))
     (print (cat "[INFO] shape MIR: checked norm2=" (cat (str c0) (cat " twin=" (str c1)))))
-    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+    (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
+
+;; Raw AIR-H fixture: `h` has no `__struct_pt` (not in `sfs-m`) and gets a W3 `shape` twin via `g`, while non-`wcs`
+;; caller `f` constructs a raw `Pt` via `l.alloc`/`l.tag` (no `h.vec.new`/`h.num.eq`) and tail-calls `h` directly.
+(def- w3-shape-non-sfs-air () -> str
+  (cat "(air-module m1\n  (attrs target-independent)\n"
+       "  (func h ((p val) (n val)) -> (val)\n    (attrs (effects read trap div noreturn) loop-opt)\n"
+       "    (block entry ((p val) (n val))\n      (attrs loop-header)\n      (= (z val) (h.const (i 0)))\n"
+       "      (= (done b1) (h.fx.le n z))\n      (br done retb body))\n"
+       "    (block body ()\n      (= (is_r b1) (h.is (kind raw-f64-struct) p))\n      (br is_r ok bad))\n"
+       "    (block ok ()\n      (= (one val) (h.const (i 1)))\n      (= (n2 val) (h.fx.sub n one))\n      (jump entry p n2))\n"
+       "    (block bad ()\n      (trap (sym type)))\n    (block retb ()\n      (ret n)))\n"
+       "  (func g ((p val) (n val)) -> (val)\n    (attrs (effects read trap div noreturn) loop-opt)\n"
+       "    (block entry ((p val) (n val))\n      (= (pb i64) (l.val.bits p))\n      (= (pt i64) (l.and pb (i 7)))\n"
+       "      (= (k0 b1) (l.eq pt (i 5)))\n      (br k0 b0 bad))\n"
+       "    (block b0 ()\n      (= (hd i64) (l.load (type i64) p (i -5)))\n      (= (sb i64) (l.and hd (i 248)))\n"
+       "      (= (k1 b1) (l.eq sb (i 120)))\n      (br k1 b1 bad))\n"
+       "    (block b1 ()\n      (= (sz i64) (l.shr hd (i 8)))\n      (= (k2 b1) (l.eq sz (i 32)))\n      (br k2 b2 bad))\n"
+       "    (block b2 ()\n      (= (s0 val) (l.load (type val) p (i 3)))\n      (= (sy val) (h.const (sym __struct_pt)))\n"
+       "      (= (b0v i64) (l.val.bits s0))\n      (= (b1v i64) (l.val.bits sy))\n      (= (k3 b1) (l.eq b0v b1v))\n      (br k3 b3 bad))\n"
+       "    (block b3 ()\n      (= (r val) (call (sym h) p n))\n      (ret r))\n    (block bad ()\n      (trap (sym type))))\n"
+       "  (func mk_g ((n val)) -> (val)\n    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((n val))\n      (= (sy val) (h.const (sym __struct_pt)))\n      (= (ptr0 ptr) (l.alloc (i 32) (i 8312)))\n"
+       "      (l.store (type val) ptr0 (i 8) sy)\n      (= (p val) (l.tag ptr0 (i 5)))\n      (tailcall (sym g) p n)))\n"
+       "  (func f ((n val)) -> (val)\n    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n"
+       "    (block entry ((n val))\n      (= (sy val) (h.const (sym __struct_pt)))\n      (= (ptr0 ptr) (l.alloc (i 32) (i 8312)))\n"
+       "      (l.store (type val) ptr0 (i 8) sy)\n      (= (p val) (l.tag ptr0 (i 5)))\n      (tailcall (sym h) p n))))\n"))
+
+;; Regression checks for non-`sfs-m` W3 `shape` twins: non-`wcs` shape callers still retarget to `__air_u_h`, and
+;; base (non-twin) callers emit `w12` (never `w3`) after `shape-up` cooking.
+(def- check-w3-shape-non-sfs ((alien str) (comp str) (rdir str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((fp (join-path work "w3_shape_non_sfs.air"))
+         (_w (write-file fp (w3-shape-non-sfs-air)))
+         (rr (sh/exec-cmd (list "timeout" "120" comp "--call" "xa-air-h2l-text" "--file-arg" fp) ""))
+         (raw-s (cat (at rr 1) (at rr 2)))
+         (pr (try-parse-lisp raw-s))
+         (out (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (stringp (car (at pr 1)))) (car (at pr 1)) raw-s))
+         (rf (func-text out "f"))
+         (rg (func-text out "g"))
+         (rtg (func-text out "__air_u_g"))
+         (a1 (report (and (fx= (at rr 0) 0) (has-p rf "(tailcall (sym __air_u_h) ") (has-p rf "(0 w12 (shape __struct_pt))")
+                          (not (has-p rf "(0 w3 (shape")))
+               "w3-shape non-sfs-m: non-wcs caller retargets to __air_u_h with w12" (s/trunc rf 300 "...")))
+         (a2 (report (and (fx= (at rr 0) 0) (has-p rg "(call (sym __air_u_h) ") (has-p rg "(0 w12 (shape __struct_pt))")
+                          (not (has-p rg "(0 w3 (shape")) (has-p rtg "(0 w3 (shape __struct_pt))"))
+               "w3-shape non-sfs-m: base caller g emits w12 and twin __air_u_g keeps w3" (s/trunc rg 300 "...")))
+         (sair (emit-airl alien (list "-O2") (join-path rdir "w13c_w3_shape_non_sfs_ok.aln") (join-path work "w3_shape_non_sfs.l")))
+         (sf (func-text sair "f"))
+         (stg (func-text sair "__air_u_g"))
+         (a3 (report (and (has-p sf "(tailcall (sym __air_u_h) ") (has-p sf "(0 w12 (shape __struct_pt))")
+                          (not (has-p sf "(0 w3 (shape")) (has-p stg "(0 w3 (shape __struct_pt))"))
+               "w3-shape non-sfs-m: source base caller f emits w12 and twin __air_u_g keeps w3" (s/trunc sf 300 "..."))))
+    (fx+ a1 (fx+ a2 a3))))
 
 ;; Section 3c: `alien-air-eval --check-facts` on parsed `len-lin` / `shape` claims (pass, fail and the rejected `cert`).
 (def- check-facts-eval ((ev str) (work str)) -> i64 (!io !fs !exec)
