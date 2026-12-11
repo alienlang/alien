@@ -180,21 +180,23 @@
   ;; ASCIIHex, ASCII85, RunLength
   ;; ---------------------------------------------------------------------------
 
-  ;; ASCIIHexDecode body loop: stops at '>', skips whitespace, pads an odd final digit.
-  (def- ahx-loop ((s str) (i i64) (n i64) (hi i64) (sb !strbuf)) -> (r/Result str str)
+  ;; ASCIIHexDecode body loop: stops at '>', skips whitespace, pads an odd final digit, and checks max-out before growth.
+  (def- ahx-loop ((s str) (i i64) (n i64) (hi i64) (sb !strbuf) (max-out i64)) -> (r/Result str str)
     (if (or (fx>= i n) (fx= (byte s i) 62))
-      (r/Ok (strbuf-to-str (if (fx>= hi 0) (strbuf-push-byte! sb (fx* hi 16)) sb)))
+      (if (fx>= hi 0)
+        (if (fx>= (strbuf-len sb) max-out) (r/Err (too-big)) (r/Ok (strbuf-to-str (strbuf-push-byte! sb (fx* hi 16)))))
+        (r/Ok (strbuf-to-str sb)))
       (let* ((c (byte s i)) (v (po/hex-val c)))
-        (cond ((po/ws? c) (ahx-loop s (fx+ i 1) n hi sb))
+        (cond ((po/ws? c) (ahx-loop s (fx+ i 1) n hi sb max-out))
               ((fx< v 0) (r/Err "pdf: invalid ASCIIHexDecode digit"))
-              ((fx< hi 0) (ahx-loop s (fx+ i 1) n v sb))
-              (t (ahx-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fx+ (fx* hi 16) v))))))))
+              ((fx< hi 0) (ahx-loop s (fx+ i 1) n v sb max-out))
+              ((fx>= (strbuf-len sb) max-out) (r/Err (too-big)))
+              (t (ahx-loop s (fx+ i 1) n -1 (strbuf-push-byte! sb (fx+ (fx* hi 16) v)) max-out))))))
 
-  ;; Decodes ASCIIHexDecode data (output is at most half the input, so the budget is checked up front).
+  ;; Decodes ASCIIHexDecode data within max-out bytes (budget enforced before every emitted byte).
   (def asciihex-decode ((s str) (max-out i64)) -> (r/Result str str)
-    (match (ahx-loop s 0 (len s) -1 (strbuf-new (fx+ (cap-len (fxshr (len s) 1) max-out) 1)))
-      ((r/Ok o) (if (fx> (len o) max-out) (r/Err (too-big)) (r/Ok o)))
-      ((r/Err e) (r/Err e))))
+    (if (fx< max-out 0) (r/Err (too-big))
+      (ahx-loop s 0 (len s) -1 (strbuf-new (fx+ (cap-len (fxshr (len s) 1) max-out) 1)) max-out)))
 
   ;; The smaller of an expected size and the output budget (never negative), for buffer preallocation.
   (def- cap-len ((n i64) (max-out i64)) -> i64 (let ((m (if (fx< n max-out) n max-out))) (if (fx< m 0) 0 m)))
@@ -323,9 +325,10 @@
                           max-out))
                (t (lzw-loop s (fx+ bp w) tb size cur early (strbuf-push-str! sb cur) max-out))))))))
 
-  ;; Decodes LZWDecode data within max-out bytes; early is the /EarlyChange flag (default 1).
+  ;; Decodes LZWDecode data within max-out bytes; early is the /EarlyChange flag (strictly 0 or 1 per ISO 32000-1).
   (def lzw-decode ((s str) (early i64) (max-out i64)) -> (r/Result str str)
-    (lzw-loop s 0 (map) 258 "" early (strbuf-new (fx+ (cap-len (fx* (len s) 2) max-out) 16)) max-out))
+    (if (not (or (fx= early 0) (fx= early 1))) (r/Err "pdf: invalid LZW EarlyChange")
+      (lzw-loop s 0 (map) 258 "" early (strbuf-new (fx+ (cap-len (fx* (len s) 2) max-out) 16)) max-out)))
 
   ;; ---------------------------------------------------------------------------
   ;; Filter chains
