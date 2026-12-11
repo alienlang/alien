@@ -1206,6 +1206,126 @@
                      "--file" src "--out-obj" (cat dir "/bad_mh.o")))))
     (+ n1 n2 n3 n4)))
 
+;; Source exercising closed-world tag-pruned `equal` across all subtypes (NaN, BigInt, map, slice, typed vecs, structs, depth).
+(def- c2-eq-all-src () -> str
+  (cat "(struct SInt ((a i64) (b i64)))\n"
+       "(struct SFlt ((x f64) (y f64)))\n"
+       "(def- mk-deep ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-deep (fx- n 1) (cons acc nil))))\n"
+       "(def- mk-list ((n i64) (acc any)) -> any (if (fx<= n 0) acc (mk-list (fx- n 1) (cons n acc))))\n"
+       "(def eq-all () -> i64\n"
+       "  (let* ((nan (f64/ 0.0 0.0))\n"
+       "         (b1 (* 1000000000000 1000000000000))\n"
+       "         (b2 (* 1000000000000 1000000000000))\n"
+       "         (b3 (+ b1 1))\n"
+       "         (s1 (slice \"abcdef\" 1 4)) (s2 (slice \"xxbcdyy\" 2 5)) (s3 (slice \"abcdef\" 2 5))\n"
+       "         (m1 (put (put (map) \"k\" 1) \"m\" 2)) (m2 (put (put (map) \"m\" 2) \"k\" 1)) (m3 (put m1 \"k\" 9))\n"
+       "         (u1 (u8-vec-make 4 7)) (u2 (u8-vec-make 4 7)) (u3 (u8-vec-set u1 2 9))\n"
+       "         (i3a (i32-vec-make 3 5)) (i3b (i32-vec-make 3 5)) (i3c (i32-vec-set i3a 1 6))\n"
+       "         (i6a (i64-vec-make 3 11)) (i6b (i64-vec-make 3 11)) (i6c (i64-vec-set i6a 0 12))\n"
+       "         (f3a (f32-vec-make 3 1.5)) (f3b (f32-vec-make 3 1.5)) (f3n (f32-vec-set f3a 1 nan))\n"
+       "         (f6a (f64-vec-make 3 2.5)) (f6b (f64-vec-make 3 2.5)) (f6n (f64-vec-set f6a 2 nan))\n"
+       "         (si1 (make-sint 3 4)) (si2 (make-sint 3 4)) (si3 (make-sint 3 5))\n"
+       "         (sf1 (make-sflt 1.5 2.5)) (sf2 (make-sflt 1.5 2.5)) (sfn (make-sflt nan 2.5))\n"
+       "         (pnan (cons nan 1)) (vnan (vec nan))\n"
+       "         (l1 (mk-list 120 nil)) (l2 (mk-list 120 nil))\n"
+       "         (ok (and (equal b1 b2) (not (equal b1 b3))\n"
+       "                  (equal s1 s2) (not (equal s1 s3))\n"
+       "                  (equal m1 m2) (not (equal m1 m3))\n"
+       "                  (equal u1 u2) (not (equal u1 u3))\n"
+       "                  (equal i3a i3b) (not (equal i3a i3c))\n"
+       "                  (equal i6a i6b) (not (equal i6a i6c))\n"
+       "                  (equal f3a f3b) (not (equal f3n f3n))\n"
+       "                  (equal f6a f6b) (not (equal f6n f6n))\n"
+       "                  (equal si1 si2) (not (equal si1 si3))\n"
+       "                  (equal sf1 sf2) (not (equal sfn sfn))\n"
+       "                  (not (equal nan nan)) (not (equal pnan pnan)) (not (equal vnan vnan))\n"
+       "                  (equal l1 l2) (equal (vec \"ab\" 'sym 9) (vec (cat \"a\" \"b\") 'sym 9)))))\n"
+       "    (if ok 1 0)))\n"
+       "(def eq-depth () -> i64\n"
+       "  (let ((a (mk-deep 600 nil)) (b (mk-deep 600 nil))) (if (equal a b) 1 0)))\n"
+       "(export-c \"eq_all\" eq-all () -> i64)\n"
+       "(export-c \"eq_depth\" eq-depth () -> i64)\n"))
+
+;; Embedded C2 checks: tight MCU 300 KiB buffer churn (no OOM under 48 pages), compact 2-gen GC stress + weak syms,
+;; exhaustive tag-pruned `equal` parity (incl. NaN & depth trap), and T0 `embedded_min.wasm` compact size ratchet.
+(def- run-c2-diet-gc-eq-checks ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((csrc (cat dir "/c2_churn.aln")) (cwasm (cat dir "/c2_churn.wasm")) (cjs (cat dir "/c2_churn.mjs"))
+         (esrc (cat dir "/c2_eq.aln")) (ewasm (cat dir "/c2_eq.wasm")) (ejs (cat dir "/c2_eq.mjs"))
+         (gsrc (cat dir "/c2_gc.aln")) (gwasm (cat dir "/c2_gc.wasm")) (gjs (cat dir "/c2_gc.mjs"))
+         (emwasm (cat dir "/c2_emin.wasm"))
+         (_w0 (write-file csrc
+                (cat "(def- churn ((n i64) (acc i64)) -> i64\n"
+                     "  (if (fx<= n 0) acc (let* ((v (u8-vec-make 300000 7)) (s (u8-vec-ref v 0))) (churn (fx- n 1) (fx+ acc s)))))\n"
+                     "(def xa-cli-main () -> i64 (churn 200 0))\n")))
+         (_w1 (write-file esrc (c2-eq-all-src)))
+         (_w2 (write-file gsrc
+                (cat "(def- sym-churn ((n i64) (keep any)) -> any\n"
+                     "  (if (fx<= n 0) keep\n"
+                     "    (let ((_d (string-to-symbol (cat \"tmp_sym_\" (str n)))))\n"
+                     "      (sym-churn (fx- n 1) (cons (vec n (cat \"s\" (str n))) keep)))))\n"
+                     "(def gc-check () -> i64\n"
+                     "  (let* ((s0 (string-to-symbol \"keep_alive_sym\"))\n"
+                     "         (xs (sym-churn 400 nil))\n"
+                     "         (s1 (string-to-symbol \"KEEP_ALIVE_SYM\")))\n"
+                     "    (if (and (eq s0 s1) (fx= (len xs) 400)) 1 0)))\n"
+                     "(export-c \"gc_check\" gc-check () -> i64)\n")))
+         (_b0 (emb-run "build c2 300KiB churn (--wasm-max-pages 48 --verify-ir)"
+                (list "./build/alien" "--target" "wasm32-unknown-unknown" "-O2" "--wasm-embedded"
+                      "--wasm-max-pages" "48" "--verify-ir" "--file" csrc "--out-obj" cwasm)))
+         (_b1 (emb-run "build c2 eq-all (--wasm-embedded --verify-ir)"
+                (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded"
+                      "--verify-ir" "--file" esrc "--out-obj" ewasm)))
+         (_b2 (emb-run "build c2 gc-stress (--wasm-embedded --verify-ir)"
+                (list "./build/alien" "--target" "wasm32-unknown-unknown" "--lib" "-O2" "--wasm-embedded"
+                      "--verify-ir" "--file" gsrc "--out-obj" gwasm)))
+         (_b3 (emb-run "build c2 T0 embedded_min (--wasm-embedded --verify-ir)"
+                (list "./build/alien" "--target" "wasm32-web" "--wasm-embedded" "--caps" "none" "-O2"
+                      "--lib-dir" "lib" "--verify-ir" "--file" "examples/alien_os/embedded/embedded_min.aln"
+                      "--out-obj" emwasm)))
+         (craw (len (read-file cwasm)))
+         (cgz (int (trim-ws (emb-run "c2 churn gz9" (list "sh" "-c" (cat "gzip -9 -c \"" cwasm "\" | wc -c"))))))
+         (emraw (len (read-file emwasm)))
+         (emgz (int (trim-ws (emb-run "c2 emin gz9" (list "sh" "-c" (cat "gzip -9 -c \"" emwasm "\" | wc -c"))))))
+         (n0 (if (and (fx<= craw 15000) (fx<= cgz 7000) (fx<= emraw 52000) (fx<= emgz 20500))
+               (progn
+                 (print (cat "[PASS] c2 compact sizes: churn=" (str craw) "/" (str cgz)
+                             " B, T0_embedded_min=" (str emraw) "/" (str emgz) " B"))
+                 1)
+               (error (cat "c2 size ratchet exceeded: churn=" (str craw) "/" (str cgz)
+                           " emin=" (str emraw) "/" (str emgz)))))
+         (_j0 (write-file cjs
+                (cat "import fs from 'node:fs';\n"
+                     "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                     "const e = instance.exports;\n"
+                     "const r = e.main();\n"
+                     "const pgs = e.memory.buffer.byteLength / 65536;\n"
+                     "if (r !== 1400 || pgs > 42) throw new Error('churn bad: r=' + r + ' pgs=' + pgs);\n"
+                     "console.log('c2-churn=ok');\n")))
+         (_j1 (write-file ejs
+                (cat "import fs from 'node:fs';\n"
+                     "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                     "const e = instance.exports; e.alien_lib_init();\n"
+                     "if (e.eq_all() !== 1n) throw new Error('eq_all failed');\n"
+                     "let trapped = false; try { e.eq_depth(); } catch (_) { trapped = true; }\n"
+                     "const m = new Uint8Array(e.memory.buffer); let em = '';\n"
+                     "for (let q = e.alien_last_error(); q && m[q]; ++q) em += String.fromCharCode(m[q]);\n"
+                     "if (!trapped || !em.includes('recursion depth') || e.eq_all() !== 1n)\n"
+                     "  throw new Error('eq_depth bad: ' + JSON.stringify({trapped, em}));\n"
+                     "console.log('c2-eq=ok');\n")))
+         (_j2 (write-file gjs
+                (cat "import fs from 'node:fs';\n"
+                     "const {instance} = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                     "const e = instance.exports; e.alien_lib_init(); e.alien_wasm_gc_stress(1);\n"
+                     "if (e.gc_check() !== 1n || e.alien_wasm_gc_stress_count() < 50) throw new Error('gc_stress failed');\n"
+                     "console.log('c2-gc=ok');\n")))
+         (n1 (+ (run-live-check "node" "c2-churn" (list cjs cwasm) "c2-churn=ok")
+                (run-live-check "bun" "c2-churn" (list cjs cwasm) "c2-churn=ok")))
+         (n2 (+ (run-live-check "node" "c2-eq" (list ejs ewasm) "c2-eq=ok")
+                (run-live-check "bun" "c2-eq" (list ejs ewasm) "c2-eq=ok")))
+         (n3 (+ (run-live-check "node" "c2-gc" (list gjs gwasm) "c2-gc=ok")
+                (run-live-check "bun" "c2-gc" (list gjs gwasm) "c2-gc=ok"))))
+    (+ n0 n1 n2 n3)))
+
 ;; Build all fixtures in a private scratch directory and run every check.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io)
   (let* ((_tools (if (and (sh/file-p "./build/alien-compiler") (sh/file-p "./build/alien")) nil
@@ -1223,7 +1343,8 @@
          (r1 (run-r1-regressions dir))
          (hc (run-wasm-hardening-checks dir))
          (c1w (run-c1-wasm-checks dir))
-         (c1m (run-c1-max-heap-checks dir)))
+         (c1m (run-c1-max-heap-checks dir))
+         (c2 (run-c2-diet-gc-eq-checks dir)))
     (sh/rm-rf dir)
-    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1 hc c1w c1m)) " FAIL=0"))
+    (print (cat "wasm32 embedded: PASS=" (str (+ (car built) rej runs tc1 h1m2 r1 hc c1w c1m c2)) " FAIL=0"))
     0))
