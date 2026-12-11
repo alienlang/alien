@@ -19,6 +19,27 @@ final class TextMeasureCache {
     private final MeasuredSize[] sizes = new MeasuredSize[CAPACITY];
     private final byte[] nextWay = new byte[BUCKETS];
 
+    /**
+     * Fast-path gate for single-line {@code paint.measureText}: admits printable ASCII
+     * ({@code 0x20..0x7E}), precomposed Latin-1 / Extended-A/B ({@code 0xA0..0x024F}, excluding
+     * soft hyphen {@code 0x00AD}), and General Punctuation dashes/quotes/bullets/ellipsis
+     * ({@code 0x2010..0x2027}, stopping strictly before U+2028/U+2029 line/paragraph separators
+     * and U+202A..U+202E bidi controls).
+     */
+    static boolean isSimpleSingleLineLtr(String s) {
+        int len = s.length();
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c >= 0x20 && c <= 0x7E) continue;
+            if ((c >= 0xA0 && c <= 0x024F && c != 0x00AD)
+                    || (c >= 0x2010 && c <= 0x2027)) {
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
     static int hash(int fontId, int sizeAndWeight, int width, int maxLines, String text) {
         int h = 31 * fontId + sizeAndWeight;
         h = 31 * h + width;

@@ -648,15 +648,9 @@ final class AndroidViewTypes {
             || "chrome:fab".equals(role);
     }
 
+    /** Single-line LTR fast-measure gate (ASCII + precomposed Latin-1/Ext-A/B + General Punctuation). */
     static boolean isSimplePrintableAscii(String s) {
-        int len = s.length();
-        for (int i = 0; i < len; i++) {
-            char c = s.charAt(i);
-            if (c < 0x20 || c >= 0x7F) {
-                return false;
-            }
-        }
-        return true;
+        return TextMeasureCache.isSimpleSingleLineLtr(s);
     }
 
     /** Return the primary interactive/scrollable View for accessibility, test-id, and tap binding. */
@@ -772,7 +766,7 @@ final class AndroidViewTypes {
         private int boxPoolCount;
         private final ImageView[] imagePool = new ImageView[MAX_VIEW_POOL];
         private int imagePoolCount;
-        private final PooledButton[] buttonPool = new PooledButton[32];
+        private final PooledButton[] buttonPool = new PooledButton[MAX_VIEW_POOL];
         private int buttonPoolCount;
         private final View[] spacerPool = new View[32];
         private int spacerPoolCount;
