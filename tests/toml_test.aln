@@ -489,6 +489,19 @@
               (match (toml/toml-parse-opts fs huge-opts)
                 ((res/Err _) nil)
                 ((res/Ok v2) (toml/toml-equal? v v2))))))))
+      (ck "depth 1024 inline-table and dotted-key parse+format roundtrip"
+        (let ((d-it (cat "a = " (rep "{x = " 1024) "1" (rep "}" 1024)))
+              (d-dot (cat (rep "a." 1023) "b = 1\n")))
+          (and (match (toml/toml-parse-opts d-it huge-opts)
+                 ((res/Ok v) (match (toml/toml-format v)
+                               ((res/Ok fs) (match (toml/toml-parse-opts fs huge-opts)
+                                              ((res/Ok v2) (toml/toml-equal? v v2)) (_ nil))) (_ nil)))
+                 (_ nil))
+               (match (toml/toml-parse-opts d-dot huge-opts)
+                 ((res/Ok v) (match (toml/toml-format v)
+                               ((res/Ok fs) (match (toml/toml-parse-opts fs huge-opts)
+                                              ((res/Ok v2) (toml/toml-equal? v v2)) (_ nil))) (_ nil)))
+                 (_ nil)))))
       ;; max-keys exact boundary
       (ck "max-keys 2 ok"
         (match (toml/toml-parse-opts "a = 1\nb = 2" k2) ((res/Ok _) t) ((res/Err _) nil)))
