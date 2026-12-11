@@ -146,18 +146,19 @@ function verifyAdrsFullStructMem(pay, payLen) {
     return false;
   }
   let prevEnd = expRows;
+  let prevTid = 0n;
   for (let i = 0; i < nt; i++) {
     const deOff = dirOff + i * 24;
     const tid = decodeCanonicalI61LE(pay, deOff);
-    if (tid === null || tid < 1n) return false;
+    if (tid === null || tid <= prevTid || tid > 2147483647n) return false;
     const nrows = u32LELocal(pay, deOff + 8);
     const pkOff = u32LELocal(pay, deOff + 12);
     const offsOff = u32LELocal(pay, deOff + 16);
     const endOff = u32LELocal(pay, deOff + 20);
-    if (nrows > 1000000 || pkOff < prevEnd) return false;
+    if (nrows > 1000000 || pkOff !== prevEnd) return false;
     const expOffs = pkOff + nrows * 8;
     const dataStart = expOffs + (nrows + 1) * 4;
-    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen) return false;
+    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen || endOff - dataStart < nrows * 2) return false;
     let prevPk = null;
     for (let j = 0; j < nrows; j++) {
       const pk = decodeCanonicalI61LE(pay, pkOff + j * 8);
@@ -172,9 +173,10 @@ function verifyAdrsFullStructMem(pay, payLen) {
       prevO = oi;
     }
     if (prevO !== endOff) return false;
+    prevTid = tid;
     prevEnd = endOff;
   }
-  return true;
+  return prevEnd === payLen;
 }
 
 /** Bounded full ADRS v2 structural validator over a SyncAccessHandle (payload starts at file offset 80). */
@@ -201,19 +203,20 @@ function verifyAdrsFullStructSh(sh, payLen, chunkBuf) {
     return false;
   }
   let prevEnd = expRows;
+  let prevTid = 0n;
   for (let i = 0; i < nt; i++) {
     const de = readExact(80 + dirOff + i * 24, 24);
     if (!de) return false;
     const tid = decodeCanonicalI61LE(de, 0);
-    if (tid === null || tid < 1n) return false;
+    if (tid === null || tid <= prevTid || tid > 2147483647n) return false;
     const nrows = u32LELocal(de, 8);
     const pkOff = u32LELocal(de, 12);
     const offsOff = u32LELocal(de, 16);
     const endOff = u32LELocal(de, 20);
-    if (nrows > 1000000 || pkOff < prevEnd) return false;
+    if (nrows > 1000000 || pkOff !== prevEnd) return false;
     const expOffs = pkOff + nrows * 8;
     const dataStart = expOffs + (nrows + 1) * 4;
-    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen) return false;
+    if (offsOff !== expOffs || dataStart > endOff || endOff > payLen || endOff - dataStart < nrows * 2) return false;
     let prevPk = null;
     let remPks = nrows;
     let curPkOff = 80 + pkOff;
@@ -251,9 +254,10 @@ function verifyAdrsFullStructSh(sh, payLen, chunkBuf) {
       remOffs -= batch;
     }
     if (prevO !== endOff) return false;
+    prevTid = tid;
     prevEnd = endOff;
   }
-  return true;
+  return prevEnd === payLen;
 }
 
 /** Verify inner ADMS v1 plaintext (exact length, kind, version=1, 3-way trailer, full ADRS structure for ROWS). */
@@ -1345,7 +1349,7 @@ export class AlienDBWorkerHost {
       this._openDbs.set(dbId, dbRec);
       if (!finalReadOnly && Boolean(needFence)) {
         try {
-          await this.checkpoint(dbId);
+          await this.maintainCheckpoint(dbId);
           finalManifestGen = dbRec.manifestGeneration;
         } catch (fenceErr) {
           this._openDbs.delete(dbId);
