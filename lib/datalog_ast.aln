@@ -446,7 +446,7 @@
           (merge-rows l r arity nil)))))
 
   ;; Verifies every atom ID in tups[0..n) lies strictly within [0, nvals) to prevent cross-DB OOB raises.
-  (def- rel-ids-in-bounds? ((tups i32-vec) (i i64) (n i64) (nvals i64)) -> bool
+  (def- rel-ids-in-bounds? ((tups &i32-vec) (i i64) (n i64) (nvals i64)) -> bool
     (cond
       ((fx>= i n) t)
       (t (let ((id (i32-vec-ref tups i)))
@@ -455,7 +455,7 @@
              (rel-ids-in-bounds? tups (fx+ i 1) n nvals))))))
 
   ;; Decodes one interned row from tuples[base..base+arity) into a DlVal vector.
-  (def- decode-row ((tups i32-vec) (base i64) (i i64) (arity i64) (vals (pvec DlVal))
+  (def- decode-row ((tups &i32-vec) (base i64) (i i64) (arity i64) (vals (pvec DlVal))
                     (dst (!vec DlVal))) -> (vec DlVal)
     (if (fx>= i arity)
       dst
@@ -463,7 +463,7 @@
         (decode-row tups base (fx+ i 1) arity vals (vec-set dst i (pvec-ref vals id))))))
 
   ;; Decodes all count rows of rel into a list of DlVal vectors.
-  (def- decode-rel-rows ((tups i32-vec) (row i64) (cnt i64) (arity i64) (vals (pvec DlVal))
+  (def- decode-rel-rows ((tups &i32-vec) (row i64) (cnt i64) (arity i64) (vals (pvec DlVal))
                          (acc (list (vec DlVal)))) -> (list (vec DlVal))
     (if (fx>= row cnt)
       acc
@@ -580,9 +580,12 @@
           (push-db-digest sb db (cdr rels))
           (let* ((pred (dlrel-pred rel))
                  (ar (dlrel-arity rel))
-                 ((sb1 !strbuf) (strbuf-push-str! sb (cat "P" (str (len pred)) ":" pred "/" (str ar) "/" (str (len rows)) "\n")))
-                 ((sb2 !strbuf) (push-digest-rows sb1 ar rows)))
-            (push-db-digest sb2 db (cdr rels)))))))
+                 ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 80) (str (len pred))) 58))
+                 ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb1 pred) 47))
+                 ((sb3 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb2 (str ar)) 47))
+                 ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb3 (str (len rows))) 10))
+                 ((sb5 !strbuf) (push-digest-rows sb4 ar rows)))
+            (push-db-digest sb5 db (cdr rels)))))))
 
   ;; Computes the deterministic, type-tagged, collision-free SHA-256 hex digest of a database.
   (def dl-db-digest ((db DlDb)) -> str

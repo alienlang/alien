@@ -155,10 +155,72 @@
                 (fx= (i32-vec-ref wide 0) 1) (fx= (i32-vec-ref wide 1) 16777215) (fx= (i32-vec-ref wide 2) 16777216))
       "radix upper bounds")))
 
+;; Independent Wagner-Fischer byte edit distance for short FST edge-case verification.
+(def- wf-row ((p str) (b i64) (j i64) (diag i64) (left i64) (row !i32-vec)) -> !i32-vec
+  (if (fx= j (len row)) row
+    (let* ((up (i32-vec-ref row j)) (sub (fx+ diag (if (fx= b (byte p (fx- j 1))) 0 1)))
+           (ins (fx+ left 1)) (del (fx+ up 1))
+           (m0 (if (fx< ins del) ins del)) (d (if (fx< sub m0) sub m0)))
+      (wf-row p b (fx+ j 1) up d (put row j d)))))
+
+;; Initializes the zero-th Wagner-Fischer row to [0..m].
+(def- wf-init ((row !i32-vec) (i i64)) -> !i32-vec
+  (if (fx= i (len row)) row (wf-init (put row i i) (fx+ i 1))))
+
+;; Runs exact unpruned DP between byte strings a and b.
+(def- wf-dist-loop ((a str) (b str) (i i64) (row !i32-vec)) -> i64
+  (if (fx= i (len a)) (i32-vec-ref row (len b))
+    (let* ((next (fx+ i 1)) (diag (i32-vec-ref row 0)))
+      (wf-dist-loop a b next (wf-row b (byte a i) 1 diag next (put row 0 next))))))
+
+;; Exact byte Levenshtein distance oracle for FST reach-mode edge cases.
+(def- wf-dist ((a str) (b str)) -> i64
+  (wf-dist-loop a b 0 (wf-init (i32-vec-make (fx+ (len b) 1) 0) 0)))
+
+;; Verifies FST fuzzy hits match exact DP in strictly ascending lexicographic order.
+(def- check-fst-oracle ((xs (vec (pair str i64))) (q str) (k i64) (i i64) (hits (list (fst/FstHit i64)))) -> bool
+  (if (fx= i (len xs)) (null hits)
+    (let* ((e (at xs i)) (d (wf-dist (car e) q)))
+      (if (fx> d k) (check-fst-oracle xs q k (fx+ i 1) hits)
+        (and (not (null hits))
+             (equal (fst/fsthit-key (car hits)) (car e))
+             (fx= (fst/fsthit-value (car hits)) (cdr e))
+             (fx= (fst/fsthit-distance (car hits)) d)
+             (check-fst-oracle xs q k (fx+ i 1) (cdr hits)))))))
+
+;; Checks all three radii 0..2 for each query in qs against the unpruned DP oracle.
+(def- check-fst-queries ((f (fst/Fst i64)) (xs (vec (pair str i64))) (qs (list str))) -> bool
+  (if (null qs) t
+    (let ((q (car qs)))
+      (and (check-fst-oracle xs q 0 0 (ok (fst/fst-fuzzy-search f q 0)))
+           (check-fst-oracle xs q 1 0 (ok (fst/fst-fuzzy-search f q 1)))
+           (check-fst-oracle xs q 2 0 (ok (fst/fst-fuzzy-search f q 2)))
+           (check-fst-queries f xs (cdr qs))))))
+
+;; Exercises search-reach edge cases: n=0,1,2,8,9,10, duplicates, multi-bit L2 ordering, caps, binary bytes, shallow trie.
+(def- fst-reach-edges () -> bool
+  (let* ((xs (vec (cons "" 0) (cons (bytes-byte 0) 1) (cons (cat (bytes-byte 0) (bytes-byte 255)) 2)
+                  (cons "a" 3) (cons "aa" 4) (cons "aaa" 5) (cons "aaaa" 6) (cons "ab" 7)
+                  (cons "aba" 8) (cons "ababab" 9) (cons "abx" 10) (cons "aby" 11) (cons "b" 12)
+                  (cons "ba" 13) (cons "bab" 14) (cons "bb" 15) (cons "xxa" 16) (cons "xxba" 17)
+                  (cons "yy1234567" 18) (cons "zz12345678" 19) (cons (bytes-byte 255) 20)))
+         (f (ok (fst/fst-build xs)))
+         (shallow (ok (fst/fst-build (vec (cons "a" 0) (cons "b" 1) (cons "cd" 2)))))
+         (cap0 (ok (fst/fst-build-with-limits xs (ok (l/automata-limits 100 1000 0 1000)))))
+         (cap1 (ok (fst/fst-build-with-limits xs (ok (l/automata-limits 100 1000 1 1000)))))
+         (qs (list "" (bytes-byte 0) (bytes-byte 255) "a" "aa" "aaa" "ba" "ab" "xy" "ababab"
+                   "xx123456" "yy1234567" "zz12345678" "123456789" "aaaaaaaaa" "ababababa")))
+    (and (check (check-fst-queries f xs qs) "FST reach-mode full DP parity")
+         (check (null (ok (fst/fst-fuzzy-search shallow "123456789" 2))) "FST shallow max_depth < n-2")
+         (check (err (fst/fst-fuzzy-search cap0 "" 2)) "FST cap=0 exact error")
+         (check (err (fst/fst-fuzzy-search cap1 "aa" 2)) "FST cap=1 overflow error")
+         (check (fx= (len (ok (fst/fst-fuzzy-search cap1 "zz12345678" 0))) 1) "FST cap=1 exact ok"))))
+
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
-  (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds)
+  (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges)
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz")
            (cross-cutoff "abcdefghijklmnopqrstuvwxyz0123456789")
+           (cross-cutoff "abcdefghijklmnopqrstuvwxyz0")
            (trials (ok (fm/fm-encode (ok (fm/fm-build (bytes-ascending 0 (strbuf-new 256)))))) 31991 0))
     "TRIALS=50000 DECODE_ATTEMPTS=150000 ALL_TESTS_PASSED" (error "automata edge validation failed")))

@@ -138,8 +138,26 @@
          (cm (ok (g/graph-louvain gr 1 1 nil))))
     (check (= (g/community-count cm) 16777216) "large-graph Louvain split workspace")))
 
+;; M4: Tight max-cells betweenness must respect the cell budget and match 1-worker results bit-for-bit.
+(def- ring4-edges ((i i64) (n i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i n) (values u v)
+    (let ((p (fxshl i 1)))
+      (ring4-edges (fx+ i 1) n
+        (i32-vec-set (i32-vec-set u p i) (fx+ p 1) i)
+        (i32-vec-set (i32-vec-set v p (fxmod (fx+ i 1) n)) (fx+ p 1) (fxmod (fx+ i 2) n))))))
+
+;; Checks parallel Brandes bit-exact parity across the DAG/fallback budget boundary.
+(def main-m4-brandes-budget () -> bool
+  (bind ((su i32-vec) (sv i32-vec)) (ring4-edges 0 100 (i32-vec-make 200 0) (i32-vec-make 200 0))
+    (let* ((tight (ok (g/graph-analytics-limits 100 400 4412)))
+           (gr (ok (g/graph-build 100 su sv (f64-vec-make 0 0.0) t tight)))
+           (b1 (ok (c/graph-betweenness gr nil 1)))
+           (b4 (ok (c/graph-betweenness gr nil 4))))
+      (check (and (fx= (len b1) 100) (f64= (f64-vec-ref b1 0) (f64-vec-ref b4 0))
+                  (f64= (f64-vec-ref b1 50) (f64-vec-ref b4 50))) "tight-budget Brandes 1c vs 4c parity"))))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
-  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain))
+  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget))
     "GRAPH_REVIEW_OK"
     (error "graph review failed")))

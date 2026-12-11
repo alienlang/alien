@@ -35,31 +35,41 @@
 
   ;; True iff byte b is an ASCII alphanumeric character (0-9, A-Z, a-z).
   (def ascii-alnum? ((b i64)) -> bool
-    (or (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 48) (fx<= b 57))))
+    (let ((lb (fxor b 32)))
+      (or (and (fx>= lb 97) (fx<= lb 122))
+          (and (fx>= b 48) (fx<= b 57)))))
+
+  ;; Fast ASCII alphanumeric check for bytes guaranteed in [0..255].
+  (def- alnum-byte? ((b i64)) -> bool
+    (let ((lb (fxor b 32)))
+      (or (fx<= (fxand (fx- lb 97) 255) 25)
+          (fx<= (fxand (fx- b 48) 255) 9))))
 
   ;; Lowercases an ASCII byte (A-Z -> a-z); leaves all other bytes unchanged.
   (def ascii-lower ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
 
-  ;; Inner loop for FNV-1a hash of lowercased ASCII bytes in s[i..hi).
+  ;; Fast ASCII lowercase for bytes guaranteed in [0..255] (1 branch).
+  (def- lower-byte ((b i64)) -> i64
+    (if (fx<= (fxand (fx- b 65) 255) 25) (fx+ b 32) b))
+
+  ;; Inner loop for FNV-1a hash of lowercased ASCII bytes in s[i..hi) (masked to 60 bits at exit).
   (def- hash-ascii-loop ((s str) (i i64) (hi i64) (h i64)) -> i64
     (if (fx>= i hi)
-      h
-      (let* ((b (ascii-lower (byte s i)))
-             (h1 (fxand (fx* (fxxor h b) 1099511628211) 1152921504606846975)))
+      (fxand h 1152921504606846975)
+      (let* ((b (lower-byte (byte s i)))
+             (h1 (fx* (fxxor h b) 1099511628211)))
         (hash-ascii-loop s (fx+ i 1) hi h1))))
 
   ;; Computes a deterministic 60-bit FNV-1a hash of ASCII-lowercased bytes s[lo..hi) with zero allocation.
   (def hash-ascii-slice ((s str) (lo i64) (hi i64)) -> i64
     (hash-ascii-loop s lo hi 146959810393466560))
 
-  ;; Inner loop for FNV-1a hash of raw bytes in s[i..hi).
+  ;; Inner loop for FNV-1a hash of raw bytes in s[i..hi) (masked to 60 bits at exit).
   (def- hash-bytes-loop ((s str) (i i64) (hi i64) (h i64)) -> i64
     (if (fx>= i hi)
-      h
-      (let ((h1 (fxand (fx* (fxxor h (byte s i)) 1099511628211) 1152921504606846975)))
+      (fxand h 1152921504606846975)
+      (let ((h1 (fx* (fxxor h (byte s i)) 1099511628211)))
         (hash-bytes-loop s (fx+ i 1) hi h1))))
 
   ;; Computes a deterministic 60-bit FNV-1a hash of exact bytes s[lo..hi) with zero allocation.
@@ -70,7 +80,7 @@
   (def- eq-ascii-u8-loop ((s str) (lo i64) (buf u8-vec) (boff i64) (k i64) (n i64)) -> bool
     (cond
       ((fx>= k n) t)
-      ((not (fx= (ascii-lower (byte s (fx+ lo k))) (u8-vec-ref buf (fx+ boff k)))) nil)
+      ((not (fx= (lower-byte (byte s (fx+ lo k))) (u8-vec-ref buf (fx+ boff k)))) nil)
       (t (eq-ascii-u8-loop s lo buf boff (fx+ k 1) n))))
 
   ;; True iff ASCII-lowercased s[lo..hi) equals the blen bytes at buf[boff..boff+blen).
@@ -82,7 +92,7 @@
   (def- eq-ascii-str-loop ((s str) (lo i64) (b str) (blo i64) (k i64) (n i64)) -> bool
     (cond
       ((fx>= k n) t)
-      ((not (fx= (ascii-lower (byte s (fx+ lo k))) (byte b (fx+ blo k)))) nil)
+      ((not (fx= (lower-byte (byte s (fx+ lo k))) (byte b (fx+ blo k)))) nil)
       (t (eq-ascii-str-loop s lo b blo (fx+ k 1) n))))
 
   ;; True iff ASCII-lowercased s[lo..hi) equals exact bytes b[blo..bhi).
@@ -142,14 +152,14 @@
   (def- has-ascii-upper? ((s str) (i i64) (hi i64)) -> bool
     (cond
       ((fx>= i hi) nil)
-      ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) t)
+      ((fx<= (fxand (fx- (byte s i) 65) 255) 25) t)
       (t (has-ascii-upper? s (fx+ i 1) hi))))
 
   ;; Writes lowercased ASCII bytes s[i..hi) into sb.
   (def- lower-ascii-into ((s str) (i i64) (hi i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i hi)
       sb
-      (lower-ascii-into s (fx+ i 1) hi (strbuf-push-byte! sb (ascii-lower (byte s i))))))
+      (lower-ascii-into s (fx+ i 1) hi (strbuf-push-byte! sb (lower-byte (byte s i))))))
 
   ;; Extracts s[lo..hi) lowercased; avoids strbuf allocation when the slice is already lowercase.
   (def slice-lower-ascii ((s str) (lo i64) (hi i64)) -> str
@@ -317,13 +327,13 @@
 
   ;; Advances past non-alphanumeric ASCII bytes starting at i.
   (def- skip-ascii-sep ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (ascii-alnum? (byte s i)))
+    (if (or (fx>= i n) (alnum-byte? (byte s i)))
       i
       (skip-ascii-sep s (fx+ i 1) n)))
 
   ;; Advances across alphanumeric ASCII bytes starting at i.
   (def- scan-ascii-tok ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (ascii-alnum? (byte s i))))
+    (if (or (fx>= i n) (not (alnum-byte? (byte s i))))
       i
       (scan-ascii-tok s (fx+ i 1) n)))
 

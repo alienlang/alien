@@ -44,10 +44,10 @@
     (if (fx>= u n) sum
       (dot (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
-  ;; Precomputes scaled vector t[v] = inv[v] * a[v] once per SpMV (100% bit-exact, halves inner-loop loads).
-  (def- scale-inv-a ((inv f64-vec) (a &f64-vec) (u i64) (n i64) (out !f64-vec)) -> !f64-vec
+  ;; Precomputes scaled vector t[v] = inv[v] * a[v] once per SpMV (100% bit-exact, 5-GP BCE + PWF loop).
+  (def- scale-inv-a ((out !f64-vec) (inv f64-vec) (a &f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) out
-      (scale-inv-a inv a (fx+ u 1) n (f64-vec-set out u (f64* (f64-vec-ref inv u) (f64-vec-ref a u))))))
+      (scale-inv-a (f64-vec-set out u (f64* (f64-vec-ref inv u) (f64-vec-ref a u))) inv a (fx+ u 1) n)))
 
   ;; Accumulates one unweighted sparse normalized adjacency row using pre-scaled t[v] = inv[v] * a[v].
   (def- apply-row-unit ((sum f64) (adj i32-vec) (tvec &f64-vec) (p i64) (end i64)) -> f64
@@ -60,25 +60,25 @@
       (let ((v (i32-vec-ref adj p)))
         (apply-row-w (f64+ sum (f64* (f64-vec-ref w p) (f64-vec-ref tvec v))) adj w tvec (fx+ p 1) end))))
 
-  ;; Applies I-L/2 over hoisted CSR buffers and pre-scaled tvec, writing into unique out in place.
-  (def- shifted-loop ((off i32-vec) (adj i32-vec) (w f64-vec) (inv f64-vec) (tvec &f64-vec) (unit bool)
-                      (a &f64-vec) (u i64) (n i64) (lo i64) (out !f64-vec)) -> !f64-vec
+  ;; Applies I-L/2 over pre-scaled tvec into unique out in a 6-GP-param zero-spill outer loop.
+  (def- shifted-loop ((out !f64-vec) (k Kernel) (tvec &f64-vec) (a &f64-vec) (u i64) (n i64)) -> !f64-vec
     (if (fx>= u n) out
-      (let* ((hi (i32-vec-ref off (fx+ u 1))) (iu (f64-vec-ref inv u)) (x (f64-vec-ref a u))
+      (let* ((off (kernel-off k)) (iu (f64-vec-ref (kernel-inv k) u)) (x (f64-vec-ref a u))
              (y (if (f64= iu 0.0) x
-                  (let ((s (if unit (apply-row-unit 0.0 adj tvec lo hi) (apply-row-w 0.0 adj w tvec lo hi))))
+                  (let* ((lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (w (kernel-w k))
+                         (s (if (fx= (len w) 0) (apply-row-unit 0.0 (kernel-adj k) tvec lo hi)
+                              (apply-row-w 0.0 (kernel-adj k) w tvec lo hi))))
                     (f64* 0.5 (f64+ x (f64* iu s)))))))
-        (shifted-loop off adj w inv tvec unit a (fx+ u 1) n hi (f64-vec-set out u y)))))
+        (shifted-loop (f64-vec-set out u y) k tvec a (fx+ u 1) n))))
 
   ;; Applies I-L/2 into unique out reusing caller scratch tmp for inv[v] * a[v] (zero per-iter allocations).
   (def- shifted-into ((k Kernel) (a &f64-vec) (n i64) (tmp &f64-vec) (out !f64-vec)) -> !f64-vec
-    (let ((w (kernel-w k)))
-      (shifted-loop (kernel-off k) (kernel-adj k) w (kernel-inv k) tmp (fx= (len w) 0) a 0 n 0 out)))
+    (shifted-loop out k tmp a 0 n))
 
-  ;; Applies I-L/2, hoisting Kernel fields out of the row loop.
+  ;; Applies I-L/2, pre-scaling inv * a once before the row loop.
   (def- shifted ((k Kernel) (a f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
-    (let* ((w (kernel-w k)) (tvec (scale-inv-a (kernel-inv k) a 0 n (f64-vec-make n 0.0))))
-      (shifted-loop (kernel-off k) (kernel-adj k) w (kernel-inv k) tvec (fx= (len w) 0) a u n 0 out)))
+    (let ((tvec (scale-inv-a (f64-vec-make n 0.0) (kernel-inv k) a 0 n)))
+      (shifted-loop out k tvec a u n)))
 
   ;; Measures the residual of the original, unprojected eigenproblem over borrowed vectors.
   (def- residual ((sum f64) (rho f64) (a &f64-vec) (b &f64-vec) (u i64) (n i64)) -> f64
@@ -91,9 +91,9 @@
     (if (fx>= u n) sum
       (dot-b (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) a b (fx+ u 1) n)))
 
-  ;; Normalizes src into dst in place without allocating a fresh vector each power iteration.
-  (def- scale-into ((c f64) (src &f64-vec) (u i64) (n i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= u n) dst (scale-into c src (fx+ u 1) n (f64-vec-set dst u (f64* c (f64-vec-ref src u))))))
+  ;; Normalizes src into dst in place without allocating a fresh vector each power iteration (4-GP BCE + PWF).
+  (def- scale-into ((dst !f64-vec) (c f64) (src &f64-vec) (u i64) (n i64)) -> !f64-vec
+    (if (fx>= u n) dst (scale-into (f64-vec-set dst u (f64* c (f64-vec-ref src u))) c src (fx+ u 1) n)))
 
   ;; Copies a scaled vector, or subtracts a multiple of a second vector.
   (def- combine ((ca f64) (cb f64) (a f64-vec) (b f64-vec) (u i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -101,20 +101,16 @@
       (let ((x (f64+ (f64* ca (f64-vec-ref a u)) (f64* cb (f64-vec-ref b u)))))
         (combine ca cb a b (fx+ u 1) n (put out u x)))))
 
-  ;; Computes dot(a, b) in CPS and transitions straight to in-place subtraction.
-  (def- dot-and-sub ((sum f64) (basis (vec f64-vec)) (b f64-vec) (j i64) (count i64) (u i64) (n i64) (a !f64-vec)) -> !f64-vec
-    (if (fx>= u n) (sub-scaled-u sum basis b j count 0 n a)
-      (dot-and-sub (f64+ sum (f64* (f64-vec-ref a u) (f64-vec-ref b u))) basis b j count (fx+ u 1) n a)))
-
-  ;; Subtracts w * b from a in place in a BCE- and writable-versioning-eligible loop.
-  (def- sub-scaled-u ((w f64) (basis (vec f64-vec)) (b f64-vec) (j i64) (count i64) (u i64) (n i64) (a !f64-vec)) -> !f64-vec
-    (if (fx>= u n) (orthogonalize-u basis (fx+ j 1) count n a)
-      (sub-scaled-u w basis b j count (fx+ u 1) n (f64-vec-set a u (f64- (f64-vec-ref a u) (f64* w (f64-vec-ref b u)))))))
+  ;; Subtracts w * b from a in place in a 4-GP-param zero-spill BCE + PWF loop.
+  (def- sub-scaled-u ((a !f64-vec) (w f64) (b f64-vec) (u i64) (n i64)) -> !f64-vec
+    (if (fx>= u n) a
+      (sub-scaled-u (f64-vec-set a u (f64- (f64-vec-ref a u) (f64* w (f64-vec-ref b u)))) w b (fx+ u 1) n)))
 
   ;; Modified Gram-Schmidt deflation removes already computed eigenmodes in place.
   (def- orthogonalize-u ((basis (vec f64-vec)) (j i64) (count i64) (n i64) (a !f64-vec)) -> !f64-vec
     (if (fx>= j count) a
-      (dot-and-sub 0.0 basis (at basis j) j count 0 n a)))
+      (let* ((b (at basis j)) (w (dot-b 0.0 a b 0 n)))
+        (orthogonalize-u basis (fx+ j 1) count n (sub-scaled-u a w b 0 n)))))
 
   ;; Copies an immutable vector into a fresh unique buffer for in-place deflation.
   (def- clone-f64 ((src f64-vec) (u i64) (n i64) (out !f64-vec)) -> !f64-vec
@@ -158,8 +154,8 @@
                     (tol f64) (steps i64)) -> (r/Result Fiedler str)
     (let* ((n (kernel-n k)) (norm (f64sqrt (dot-b 0.0 x x 0 n))))
       (if (not (f64< 1e-15 norm)) (r/Err "graph: spectral iteration lost its search direction")
-        (let* (((v1 !f64-vec) (scale-into (f64/ 1.0 norm) x 0 n v))
-               ((t1 !f64-vec) (scale-inv-a (kernel-inv k) v1 0 n tmp))
+        (let* (((v1 !f64-vec) (scale-into v (f64/ 1.0 norm) x 0 n))
+               ((t1 !f64-vec) (scale-inv-a tmp (kernel-inv k) v1 0 n))
                ((nxt !f64-vec) (shifted-into k v1 n t1 x))
                (rho (f64/ (dot-b 0.0 nxt v1 0 n) (dot-b 0.0 v1 v1 0 n)))
                ((proj !f64-vec) (if (fx= count 0) nxt
