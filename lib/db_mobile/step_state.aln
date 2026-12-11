@@ -11,6 +11,11 @@
     r2extstate-chunk-name r2extstate-chunk-parts r2extstate-chunk-bytes
     r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
     r2extstate-ckpt-attached-ext r2extstate-ckpt-attached-mapped r2extstate-ckpt-rebased-snap
+    r2extstate-owner-id r2extstate-open-verify r2extstate-seg-format r2extstate-verified-blocks
+    r2extstate-corrupt-segs r2extstate-loaded-seg-vers
+    r2-init-open r2-with-loaded-mapped r2-with-chunk r2-with-open-defs r2-with-loaded-seg-vers
+    r2-with-vcache r2-with-seg-format r2-mark-corrupt r2-start-ckpt r2-attach-ckpt
+    r2-finish-open-clear r2-clear-ckpt-transient r2-clear-ckpt-retain r2-clear-all-cache
     CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
     corestate-pending-group-lsn corestate-pending-flush-lsn corestate-sel-slot corestate-sel-manifest
@@ -24,7 +29,8 @@
     corestate-r2
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
-    core-state-with-ready-step core-state-with-pending-flush core-state-with-r2
+    core-state-with-ready-step core-state-with-pending-flush core-state-with-r2 core-state-commit-vcache
+    core-state-quarantined-p core-state-seg-corrupt-p core-state-table-quarantined-p core-state-live-seg-ids
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-op-allowed-during-ckpt-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
@@ -34,6 +40,8 @@
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
   (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
   (import db_mobile.engine :as en)
   (import db_mobile.live :as lv)
   (import db_mobile.step_codec :as sc)
@@ -66,7 +74,9 @@
     (group-id i64)
     (is-group bool))
 
-  ;; R2 extension state: host-mapped flags, single in-flight chunked load parts, pre-replay SearchDefs, and active ckpt.
+  ;; R2 extension state: host-mapped flags, in-flight chunked load parts, pre-replay SearchDefs, active ckpt,
+  ;; and ADMS v2 persistent handle policy/verification state (owner-id, open-verify, seg-format, verified-blocks,
+  ;; corrupt-segs, loaded-seg-vers). Always update via field-preserving r2-* helpers so verified-blocks survives.
   (struct R2ExtState
     (loaded-mapped (map str bool))
     (chunk-name str)
@@ -77,11 +87,129 @@
     (ckpt-out-segs (map str str))
     (ckpt-attached-ext (map str ext-bytes))
     (ckpt-attached-mapped (map str bool))
-    (ckpt-rebased-snap (? en/DbSnap)))
+    (ckpt-rebased-snap (? en/DbSnap))
+    (owner-id i64)
+    (open-verify i64)
+    (seg-format i64)
+    (verified-blocks vv/VerifiedCache)
+    (corrupt-segs (map vv/VerifiedSegId bool))
+    (loaded-seg-vers (map str i64)))
 
-  ;; Empty R2 extension state.
+  ;; Empty R2 extension state (default owner-id=0, open-verify=0, seg-format=1, empty VerifiedCache).
   (def r2-ext-empty () -> R2ExtState
-    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil))
+    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil 0 0 1 (vv/vv-cache-new 0) (map) (map)))
+
+  ;; Initialize R2ExtState cleanly on handle-open-begin or handle-create with unique owner-id, open-verify, seg-format.
+  (def r2-init-open ((owner-id i64) (open-verify i64) (seg-format i64)) -> R2ExtState
+    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil owner-id open-verify
+                     (if (fx= seg-format 2) 2 1) (vv/vv-cache-new owner-id) (map) (map)))
+
+  ;; Record host-mapped flag for loaded segment nm while preserving all ADMS v2 state.
+  (def r2-with-loaded-mapped ((r2 R2ExtState) (nm str) (hm bool)) -> R2ExtState
+    (make-r2extstate (put (r2extstate-loaded-mapped r2) nm hm) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Update in-flight load-chunk state while preserving all ADMS v2 state.
+  (def r2-with-chunk ((r2 R2ExtState) (nm str) (parts (list str)) (nbytes i64)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) nm parts nbytes (r2extstate-open-search-defs r2)
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Update pre-replay open-search-defs while preserving all ADMS v2 state.
+  (def r2-with-open-defs ((r2 R2ExtState) (defs (list pr/Mv))) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) defs
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Update loaded-seg-vers and verified-blocks during finalize-load while preserving all other ADMS v2 state.
+  (def r2-with-loaded-seg-vers ((r2 R2ExtState) (svers (map str i64)) (vc vv/VerifiedCache)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     vc (r2extstate-corrupt-segs r2) svers))
+
+  ;; Update verified-blocks while preserving all other fields.
+  (def r2-with-vcache ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Update seg-format mirror while preserving all other fields.
+  (def r2-with-seg-format ((r2 R2ExtState) (fmt i64)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (if (fx= fmt 2) 2 1)
+                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Latch a corrupt VerifiedSegId into corrupt-segs (entering degraded read-only quarantine).
+  (def r2-mark-corrupt ((r2 R2ExtState) (cid vv/VerifiedSegId)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                     (r2extstate-ckpt-active r2) (r2extstate-ckpt-out-segs r2) (r2extstate-ckpt-attached-ext r2)
+                     (r2extstate-ckpt-attached-mapped r2) (r2extstate-ckpt-rebased-snap r2)
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (r2extstate-verified-blocks r2) (put (r2extstate-corrupt-segs r2) cid t)
+                     (r2extstate-loaded-seg-vers r2)))
+
+  ;; Enter active checkpoint state preserving owner-id, open-verify, seg-format, verified-blocks, and corrupt-segs.
+  (def r2-start-ckpt ((r2 R2ExtState) (outs (map str str)) (vc vv/VerifiedCache)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil t outs (map) (map) nil
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     vc (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Attach pre-manifest checkpoint replacement ext-bytes while preserving all ADMS v2 state.
+  (def r2-attach-ckpt ((r2 R2ExtState) (nm str) (eb ext-bytes) (hm bool) (snap1 en/DbSnap)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) (r2extstate-chunk-name r2)
+                     (r2extstate-chunk-parts r2) (r2extstate-chunk-bytes r2) (r2extstate-open-search-defs r2)
+                     t (r2extstate-ckpt-out-segs r2) (put (r2extstate-ckpt-attached-ext r2) nm eb)
+                     (put (r2extstate-ckpt-attached-mapped r2) nm hm) snap1
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (r2extstate-verified-blocks r2) (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Clear open-time transient buffers upon finishing open while preserving owner-id, open-verify, seg-format,
+  ;; verified-blocks, and corrupt-segs!
+  (def r2-finish-open-clear ((r2 R2ExtState) (vc vv/VerifiedCache)) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     vc (r2extstate-corrupt-segs r2) (map)))
+
+  ;; Clear active-checkpoint transient buffers and evict eligible-for-release seg keys from verified-blocks
+  ;; (dropping their entry-raw ext-bytes roots BEFORE may_unmap while keeping non-released entries intact!).
+  (def r2-clear-ckpt-transient ((r2 R2ExtState) (evict-keys (list str))) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (vv/vv-cache-evict-keys (r2extstate-verified-blocks r2) evict-keys)
+                     (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Clear active-checkpoint transient buffers and retain ONLY verified-blocks entries referenced by live-ids
+  ;; (prevents evicting live heap views while also reclaiming previously deferred mapped views once unreferenced!).
+  (def r2-clear-ckpt-retain ((r2 R2ExtState) (live-ids (map vv/VerifiedSegId bool))) -> R2ExtState
+    (make-r2extstate (r2extstate-loaded-mapped r2) "" nil 0 nil nil (map) (map) (map) nil
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (vv/vv-cache-retain-ids (r2extstate-verified-blocks r2) live-ids)
+                     (r2extstate-corrupt-segs r2) (r2extstate-loaded-seg-vers r2)))
+
+  ;; Clear all verified-blocks entries (dropping every entry-raw root on close, poison, or failed-open drain).
+  (def r2-clear-all-cache ((r2 R2ExtState)) -> R2ExtState
+    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil
+                     (r2extstate-owner-id r2) (r2extstate-open-verify r2) (r2extstate-seg-format r2)
+                     (vv/vv-clear-cache (r2extstate-verified-blocks r2)) (r2extstate-corrupt-segs r2) (map)))
 
   ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
   (struct (CoreState r m)
@@ -277,16 +405,84 @@
       (core-state-with-live st (lv/live-invalidate-struct (corestate-live st) pub struct-id)
                             (corestate-sub-specs st))))
 
-  ;; Return a copy of st transitioned into PHASE-POISONED.
+  ;; True iff handle has latched any corrupt segment and entered degraded read-only quarantine.
+  (def (core-state-quarantined-p r m) ((st (CoreState r m))) -> bool
+    (not (null (map-keys (r2extstate-corrupt-segs (corestate-r2 st))))))
+
+  ;; True iff opaque VerifiedSegId id is in the quarantined corrupt-segs set.
+  (def (core-state-seg-corrupt-p r m) ((st (CoreState r m)) (id (? vv/VerifiedSegId))) -> bool
+    (and (not (null id)) (has (r2extstate-corrupt-segs (corestate-r2 st)) id)))
+
+  ;; True iff table tid in published snapshot uses a quarantined RowSegView.
+  (def (core-state-table-quarantined-p r m) ((st (CoreState r m)) (tid i64)) -> bool
+    (let ((eng (corestate-eng st)))
+      (if (null eng)
+        nil
+        (let ((ts (get-or (en/dbsnap-tables (en/engine-pub-snap eng)) tid nil)))
+          (if (null ts)
+            nil
+            (let ((sv (en/tablesnap-seg-view ts)))
+              (and (not (null sv)) (core-state-seg-corrupt-p st (rsv/rowsegview-id sv)))))))))
+
+  ;; Commit updated VerifiedCache and/or newly discovered corrupt VerifiedSegId into CoreState & Engine.
+  ;; Warm hits (dirty == nil && cid == nil) return st unchanged with zero allocation.
+  (def (core-state-commit-vcache r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
+                                       (cid (? vv/VerifiedSegId))) -> (CoreState r m)
+    (if (and (not dirty) (null cid))
+      st
+      (let* ((r20 (corestate-r2 st))
+             (r21 (if dirty (r2-with-vcache r20 vc) r20))
+             (r22 (if (null cid) r21 (r2-mark-corrupt r21 cid)))
+             (eng0 (corestate-eng st))
+             (st1 (if (and dirty (not (null eng0)))
+                    (core-state-with-eng st (en/eng-with-vcache eng0 vc))
+                    st)))
+        (core-state-with-r2 st1 r22))))
+
+  ;; Collect all lazy RowSegView VerifiedSegIds present in a table map (100% tail-recursive).
+  (def- collect-tbls-seg-ids ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
+    (if (null tids)
+      acc
+      (let* ((sv (en/tablesnap-seg-view (get tbls (car tids))))
+             (id (if (null sv) nil (rsv/rowsegview-id sv))))
+        (collect-tbls-seg-ids (cdr tids) tbls (if (null id) acc (put acc id t))))))
+
+  ;; Collect all lazy RowSegView VerifiedSegIds present in a DbSnap.
+  (def- collect-snap-seg-ids ((snap en/DbSnap) (acc (map vv/VerifiedSegId bool))) -> (map vv/VerifiedSegId bool)
+    (let ((tbls (en/dbsnap-tables snap))) (collect-tbls-seg-ids (map-keys tbls) tbls acc)))
+
+  ;; Collect all lazy RowSegView VerifiedSegIds across staged entries (100% tail-recursive).
+  (def- collect-staged-seg-ids ((xs (list en/StagedEntry)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
+    (if (null xs) acc (collect-staged-seg-ids (cdr xs) (collect-snap-seg-ids (en/stagedentry-snap (car xs)) acc))))
+
+  ;; Collect all lazy RowSegView VerifiedSegIds across pub-unflushed entries (100% tail-recursive).
+  (def- collect-unfl-seg-ids ((xs (list en/PubUnflushed)) (acc (map vv/VerifiedSegId bool)))
+      -> (map vv/VerifiedSegId bool)
+    (if (null xs) acc (collect-unfl-seg-ids (cdr xs) (collect-snap-seg-ids (en/pubunflushed-snap (car xs)) acc))))
+
+  ;; Collect exact set of VerifiedSegIds referenced by ANY live snapshot of eng or cut-tbls.
+  (def core-state-live-seg-ids ((eng en/Engine) (cut-tbls (map i64 en/TableSnap))) -> (map vv/VerifiedSegId bool)
+    (let* ((a0 (collect-snap-seg-ids (en/engine-pub-snap eng) (map)))
+           (a1 (collect-snap-seg-ids (en/engine-dur-snap eng) a0))
+           (a2 (collect-snap-seg-ids (en/engine-staged-head-snap eng) a1))
+           (a3 (collect-staged-seg-ids (en/engine-staged eng) a2))
+           (a4 (collect-unfl-seg-ids (en/engine-pub-unflushed eng) a3)))
+      (collect-tbls-seg-ids (map-keys cut-tbls) cut-tbls a4)))
+
+  ;; Return a copy of st transitioned into PHASE-POISONED (clears verified-blocks to drop all entry-raw roots).
   (def (core-state-poison r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
-    (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-POISONED) eng
-                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
-                    (corestate-sync-mgr st) 0 0 (corestate-sel-slot st) (corestate-sel-manifest st)
-                    (corestate-require-writable st) t t (corestate-open-free-bytes st) (corestate-gc-headroom st)
-                    (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st) nil
-                    (corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0 (corestate-active-structs st)
-                    (corestate-active-reg-seg st) nil
-                    (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil (r2-ext-empty)))
+    (let* ((r2-clr (r2-clear-all-cache (corestate-r2 st)))
+           (eng1 (if (null eng) nil (en/eng-with-vcache eng (r2extstate-verified-blocks r2-clr)))))
+      (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-POISONED) eng1
+                      (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                      (corestate-sync-mgr st) 0 0 (corestate-sel-slot st) (corestate-sel-manifest st)
+                      (corestate-require-writable st) t t (corestate-open-free-bytes st) (corestate-gc-headroom st)
+                      (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st) nil
+                      (corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0 (corestate-active-structs st)
+                      (corestate-active-reg-seg st) nil
+                      (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil r2-clr)))
 
   ;; True iff handle is READY, writable, has no staged transactions, no active checkpoint, and durable == published.
   (def (core-state-quiescent-p r m) ((st (CoreState r m))) -> bool
@@ -401,11 +597,12 @@
          (let* ((segs (if (null extra-seg)
                         (sg/manifest-segs m)
                         (append (drop-reg-segs (sg/manifest-segs m) nil) (list extra-seg))))
-                (m2 (sg/make-manifest (sg/manifest-generation m) (sg/manifest-dur-mode m) (sg/manifest-dur-class m)
-                                      (sg/manifest-heap-budget m) (sg/manifest-schema-fp m)
-                                      (sg/manifest-schema-version m) (sg/manifest-cut-lsn m)
-                                      (sg/manifest-durable-frontier m) (sg/manifest-active-log-seq m)
-                                      structs segs (sg/manifest-logs m))))
+                (m2 (sg/make-manifest-feat (sg/manifest-generation m) (sg/manifest-dur-mode m)
+                                           (sg/manifest-dur-class m) (sg/manifest-heap-budget m)
+                                           (sg/manifest-schema-fp m) (sg/manifest-schema-version m)
+                                           (sg/manifest-cut-lsn m) (sg/manifest-durable-frontier m)
+                                           (sg/manifest-active-log-seq m) structs segs (sg/manifest-logs m)
+                                           (sg/manifest-feat-flags m))))
            (match (sg/admn-encode m2)
              ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
              ((res/Ok b2) (res/Ok b2))))))))

@@ -5,14 +5,14 @@
   (export
     STATUS-OK STATUS-BAD-REQUEST STATUS-NOT-OPEN STATUS-ALREADY-OPEN STATUS-UNSUPPORTED-PROFILE
     STATUS-DURABILITY-UNAVAILABLE STATUS-SCHEMA-TOO-NEW STATUS-SCHEMA-OLDER STATUS-INDEX-UNAVAILABLE
-    STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND STATUS-BUSY
+    STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND STATUS-BUSY STATUS-CORRUPT
     PROFILE-LOCAL PROFILE-CORE PROFILE-SEARCH PROFILE-FULL
     status-from-proto status-from-eng status-from-qry status-from-live status-from-rec status-from-sync
     status-from-admc status-from-search status-from-search-seg status-from-vec
     mv-at mv-as-int mv-as-bool-tag mv-as-str mv-as-bytes mv-as-real mv-as-list
     mv-list-0
     mv-ok-resp mv-err-resp
-    fast-decode-get-req fast-decode-write-req
+    fast-decode-get-req fast-decode-write-req fast-decode-write-req-vcache
     encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-range-body-checked
     encode-delta-range-body encode-write-ok-resp
     i64-list-to-mv str-list-to-mv mv-to-str-list mv-to-i64-list
@@ -27,6 +27,7 @@
   (import db_mobile.validate :as val)
   (import db_mobile.codec :as cd)
   (import db_mobile.segment :as sg)
+  (import db_mobile.verified_view :as vv)
   (import db_mobile.engine :as en)
   (import db_mobile.query :as qr)
   (import db_mobile.live :as lv)
@@ -70,17 +71,22 @@
   (def STATUS-NOT-FOUND () -> i64 912)
   ;; Operation rejected because an exclusive streamed checkpoint attempt is currently active.
   (def STATUS-BUSY () -> i64 913)
+  ;; Runtime ADMS v2 block-CRC mismatch, P5 corruption, or degraded read-only quarantine rejection.
+  (def STATUS-CORRUPT () -> i64 914)
 
   ;; Map ProtoErr to ADMR status range 1..16.
   (def status-from-proto ((e pr/ProtoErr)) -> i64 (pr/proto-err-code e))
-  ;; Map EngErr to ADMR status range 101..114.
-  (def status-from-eng ((e en/EngErr)) -> i64 (fx+ 100 (en/eng-err-code e)))
-  ;; Map QryErr to ADMR status range 201..210.
-  (def status-from-qry ((e qr/QryErr)) -> i64 (fx+ 200 (qr/qry-err-code e)))
+  ;; Map EngErr to ADMR status range 101..114, emitting STATUS-CORRUPT (914) for runtime EngBadPayload.
+  (def status-from-eng ((e en/EngErr)) -> i64
+    (match e ((en/EngBadPayload) (STATUS-CORRUPT)) (_ (fx+ 100 (en/eng-err-code e)))))
+  ;; Map QryErr to ADMR status range 201..210, emitting STATUS-CORRUPT (914) for runtime QryBadPayload.
+  (def status-from-qry ((e qr/QryErr)) -> i64
+    (match e ((qr/QryBadPayload) (STATUS-CORRUPT)) (_ (fx+ 200 (qr/qry-err-code e)))))
   ;; Map LiveErr to ADMR status range 301..307.
   (def status-from-live ((e lv/LiveErr)) -> i64 (fx+ 300 (lv/live-err-code e)))
-  ;; Map RecErr to ADMR status range 401..412.
-  (def status-from-rec ((e rc/RecErr)) -> i64 (fx+ 400 (rc/rec-err-code e)))
+  ;; Map RecErr to ADMR status range 401..412, emitting STATUS-CORRUPT (914) for RecSegmentCorrupt.
+  (def status-from-rec ((e rc/RecErr)) -> i64
+    (match e ((rc/RecSegmentCorrupt) (STATUS-CORRUPT)) (_ (fx+ 400 (rc/rec-err-code e)))))
   ;; Map SyncErr integer code to ADMR status range 501..516 without importing sync.
   (def status-from-sync ((code i64)) -> i64 (fx+ 500 code))
   ;; Map AdmcErr integer code to ADMR status range 551..566 without importing sync_codec.
@@ -976,65 +982,69 @@
                   (fast-dec-dbvals raw s1 end (fx+ i 1) ncols (vec-set out i (dbt/DbBytes (sub raw s0 s1))))))))
            (t (values out off nil)))))))
 
-  ;; Decode nops direct monotone-PK insert/upsert ops from raw[off..end) without Mv or seen-map allocations;
-  ;; returns (values ops-list tids-list drops-list next-off status-code) where status-code = 0 ok, -1 fallback, >0 err.
-  ;; Strictly requires ascending PKs per table run (non-monotone or cross-table re-entry falls back to admq-decode).
+  ;; Decode nops direct monotone-PK insert/upsert ops threading VerifiedCache; propagates STATUS-CORRUPT & corrupt-id.
   (def- fast-dec-wops-loop ((eng en/Engine) (raw str) (off i64) (end i64) (i i64) (n i64)
                             (cur-tid i64) (cur-ts (? en/TableSnap)) (has-prev bool) (prev-pk i64)
-                            (ops (list cd/WriteOp)) (tids (list i64)) (drops (list (pair i64 i64)))) -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64)
+                            (ops (list cd/WriteOp)) (tids (list i64)) (drops (list (pair i64 i64)))
+                            (vc vv/VerifiedCache) (dirty bool))
+      -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 vv/VerifiedCache bool (? vv/VerifiedSegId))
     (cond
-      ((fx>= i n) (values (reverse ops) (reverse tids) (reverse drops) off 0))
+      ((fx>= i n) (values (reverse ops) (reverse tids) (reverse drops) off 0 vc dirty nil))
       ((or (fx> (fx+ off 23) end)
            (not (fx= (char-code-at raw off) 7))
            (not (fx= (bytes-u32-at raw (fx+ off 1)) 3))
            (not (fx= (char-code-at raw (fx+ off 5)) 3))
            (not (fx= (char-code-at raw (fx+ off 14)) 3)))
-       (values nil nil nil off -1))
+       (values nil nil nil off -1 vc dirty nil))
       (t
        (bind (kind ok1) (cd/read-i61 raw (fx+ off 6))
          (bind (tid ok2) (cd/read-i61 raw (fx+ off 15))
            (if (or (not ok1) (not ok2) (not (or (fx= kind 1) (fx= kind 2))))
-             (values nil nil nil off -1)
+             (values nil nil nil off -1 vc dirty nil)
              (let ((p (fx+ off 23)))
                (if (or (fx> (fx+ p 20) end)
                        (not (fx= (char-code-at raw p) 7))
                        (not (fx= (bytes-u32-at raw (fx+ p 1)) 2))
                        (not (fx= (char-code-at raw (fx+ p 5)) 3))
                        (not (fx= (char-code-at raw (fx+ p 14)) 7)))
-                 (values nil nil nil off -1)
+                 (values nil nil nil off -1 vc dirty nil)
                  (bind (pk ok3) (cd/read-i61 raw (fx+ p 6))
                    (let ((nc (bytes-u32-at raw (fx+ p 15))))
                      (if (or (not ok3) (fx< nc 1) (fx> nc (val/MAX-COLS)))
-                       (values nil nil nil off -1)
+                       (values nil nil nil off -1 vc dirty nil)
                        (let ((same (and (not (null cur-ts)) (fx= tid cur-tid))))
                          (if (or (and has-prev (not same)) (and same has-prev (fx<= pk prev-pk)))
-                           (values nil nil nil off -1)
+                           (values nil nil nil off -1 vc dirty nil)
                            (bind (vs p2 ok4) (fast-dec-dbvals raw (fx+ p 19) end 0 nc (vec-make nc (dbt/DbNull)))
                              (if (not ok4)
-                               (values nil nil nil off -1)
+                               (values nil nil nil off -1 vc dirty nil)
                                (let ((ts0 (if same cur-ts (get-or (en/dbsnap-tables (en/engine-staged-head-snap eng))
                                                                   tid nil))))
                                  (if (null ts0)
-                                   (values nil nil nil off (status-from-eng (en/EngNotFound)))
-                                   (match (en/tablesnap-get-row ts0 pk)
-                                     ((res/Err _) (values nil nil nil off -1))
-                                     ((res/Ok cur)
-                                      (if (and (fx= kind 1) (not (null cur)))
-                                        (values nil nil nil off (STATUS-DUPLICATE-KEY))
-                                        (let* ((row (dbt/make-dbrow pk vs))
-                                               (ntids (cons tid tids))
-                                               (nd (if (and (fx= kind 2) (not (null cur)))
-                                                     (cons (cons tid pk) drops)
-                                                     drops)))
-                                          (fast-dec-wops-loop eng raw p2 end (fx+ i 1) n tid ts0 t pk
-                                                              (cons (cd/OpPut tid row) ops) ntids
-                                                              nd))))))))))))))))))))))
+                                   (values nil nil nil off (status-from-eng (en/EngNotFound)) vc dirty nil)
+                                   (let* ((rg (en/tablesnap-get-row-vcache ts0 pk vc))
+                                          (vc1 (vv/vblkresult-vcache rg))
+                                          (d1 (or dirty (vv/vblkresult-dirty rg))))
+                                     (match (vv/vblkresult-val rg)
+                                       ((res/Err ee)
+                                        (values nil nil nil off (status-from-eng ee) vc1 d1 (vv/vblkresult-corrupt-id rg)))
+                                       ((res/Ok cur)
+                                        (if (and (fx= kind 1) (not (null cur)))
+                                          (values nil nil nil off (STATUS-DUPLICATE-KEY) vc1 d1 nil)
+                                          (let* ((row (dbt/make-dbrow pk vs))
+                                                 (ntids (cons tid tids))
+                                                 (nd (if (and (fx= kind 2) (not (null cur)))
+                                                       (cons (cons tid pk) drops)
+                                                       drops)))
+                                            (fast-dec-wops-loop eng raw p2 end (fx+ i 1) n tid ts0 t pk
+                                                                (cons (cd/OpPut tid row) ops) ntids
+                                                                nd vc1 d1)))))))))))))))))))))))
 
-  ;; Zero-Mv-allocation fast decode of a local ADMQ OP-WRITE [ops-list, free-b, pt?] request.
-  ;; Preflights complete wire shape, tail validity, and exact proto.aln heap charge before consulting staged state.
-  ;; Returns (values ops tids drops free-b pt status) where status: 0=ok, -1=fallback to admq-decode, >0=ADMR error.
-  (def fast-decode-write-req ((eng en/Engine) (raw str) (budget i64)) -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 i64)
-    (let ((rlen (len raw)))
+  ;; Zero-Mv-allocation fast decode of a local ADMQ OP-WRITE threading VerifiedCache (7 return values; vr holds vcache/dirty/cid).
+  (def fast-decode-write-req-vcache ((eng en/Engine) (raw str) (budget i64) (vc vv/VerifiedCache))
+      -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 i64 (vv/VblkResult bool))
+    (let ((rlen (len raw))
+          (no-vr (vv/make-vblkresult vc nil nil nil)))
       (if (or (fx< rlen 36) (fx> rlen (pr/ADMQ-MAX-BYTES))
               (not (string-eq-at raw 0 "ADMQ"))
               (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
@@ -1042,7 +1052,7 @@
               (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
               (not (fx= (char-code-at raw 16) 7))
               (not (fx= (char-code-at raw 21) 7)))
-        (values nil nil nil 0 0 -1)
+        (values nil nil nil 0 0 -1 no-vr)
         (let* ((outer (bytes-u32-at raw 17))
                (nops (bytes-u32-at raw 22))
                (end (fx- rlen 4))
@@ -1054,24 +1064,31 @@
                   (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))
                   (fx< eff need0)
                   (not (fx= (bytes-u32-at raw end) (bytes-crc32c raw 0 end))))
-            (values nil nil nil 0 0 -1)
+            (values nil nil nil 0 0 -1 no-vr)
             (bind (p1 ok-pre) (fast-preflight-wops raw 26 end 0 nops 0 nil 0 (fx- eff need0))
               (let ((tail-need (if (fx= outer 2) 9 18)))
                 (if (or (not ok-pre)
                         (not (fx= (fx+ p1 tail-need) end))
                         (not (fx= (char-code-at raw p1) 3)))
-                  (values nil nil nil 0 0 -1)
+                  (values nil nil nil 0 0 -1 no-vr)
                   (bind (fb ok-fb) (cd/read-i61 raw (fx+ p1 1))
                     (cond
-                      ((or (not ok-fb) (fx< fb 0)) (values nil nil nil 0 0 -1))
+                      ((or (not ok-fb) (fx< fb 0)) (values nil nil nil 0 0 -1 no-vr))
                       ((and (fx= outer 3) (not (fx= (char-code-at raw (fx+ p1 9)) 3)))
-                       (values nil nil nil 0 0 -1))
+                       (values nil nil nil 0 0 -1 no-vr))
                       (t
                        (bind (pt ok-pt) (if (fx= outer 2) (values 0 t) (cd/read-i61 raw (fx+ p1 10)))
                          (if (or (not ok-pt) (fx< pt 0))
-                           (values nil nil nil 0 0 -1)
-                           (bind (ops tids drops _p2 st)
-                             (fast-dec-wops-loop eng raw 26 end 0 nops 0 nil nil 0 nil nil nil)
-                             (if (not (fx= st 0))
-                               (values nil nil nil 0 0 st)
-                               (values ops tids drops fb pt 0)))))))))))))))))
+                           (values nil nil nil 0 0 -1 no-vr)
+                           (bind (ops tids drops _p2 st vc1 d1 cid)
+                             (fast-dec-wops-loop eng raw 26 end 0 nops 0 nil nil 0 nil nil nil vc nil)
+                             (let ((vr1 (vv/make-vblkresult vc1 d1 cid (fx= st 0))))
+                               (if (not (fx= st 0))
+                                 (values nil nil nil 0 0 st vr1)
+                                 (values ops tids drops fb pt 0 vr1)))))))))))))))))
+
+  ;; Compatibility wrapper for fast-decode-write-req using eng's attached VerifiedCache.
+  (def fast-decode-write-req ((eng en/Engine) (raw str) (budget i64))
+      -> (values (list cd/WriteOp) (list i64) (list (pair i64 i64)) i64 i64 i64)
+    (bind (ops tids drops fb pt st _vr) (fast-decode-write-req-vcache eng raw budget (en/engine-vcache eng))
+      (values ops tids drops fb pt st))))
