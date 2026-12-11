@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -122,6 +125,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2340,7 +2354,15 @@ func xaeT12CtrRefElems(u any, smap any) any {
 // True for the length index of a length-indexed `(vec E N)`: an integer literal or a symbol (a header length
 // variable), as the compiler's `xa-ref-len-idx-p` reads it.
 func xaeT12LenIdxP(x any) bool {
-	return (alTruthy(integerp(x)) || (symbolp(x) && (!(x == nil))))
+	return (alTruthy(integerp(x)) ||
+		(symbolp(x) && (!(x == nil))) ||
+		(pairp(x) &&
+			alTruthy(xaeProperListP(x)) &&
+			symbolp(alHead(x)) &&
+			(!(alHead(x) == nil)) &&
+			(alEqual(alStr(alHead(x)), "+") ||
+				alEqual(alStr(alHead(x)), "-") ||
+				alEqual(alStr(alHead(x)), "*"))))
 }
 
 // `xae-t12-fv-push-spec` over the field types of a record (`xae-t12-rec-leaves`), none of them a record.

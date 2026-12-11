@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_nte_needed_p/1, xa_nte_name_code/2, xa_nte_opt/1, xa_nte_code/2, xa_nte_codes/3, xa_nte_union/2, xa_nte_dedupe/2, xa_nte_ftab/2, xa_nte_ftab_loop/3, xa_nte_st0/1, xa_nte_st0_loop/3, xa_nte_names/1, xa_nte_add_helpers/3, xa_nte_helpers/3, xa_nte_binders/2, xa_nte_bind_names/2, xa_nte_known_p/3, xa_nte_kind_of/2, xa_nte_call_kind/3, xa_nte_guard_expr/4, xa_nte_call/3, xa_nte_expr/2, xa_nte_cx_forget/2, xa_nte_forget_env/2, xa_nte_letstar_binds/3, xa_nte_cx_env/2, xa_nte_let/2, xa_nte_let_binds/3, xa_nte_let_env/3, xa_nte_list/3, xa_nte_param_env/3, xa_nte_funs/6, xa_nte_unmark/1, xa_nte_unmark_list/2, xa_nte_cmod_with/3, xa_nte_syms/3, xa_nte_ref_syms/4, xa_nte_live_ord/5, xa_nte_live_ord_loop/5, xa_nte_drop_refined/2, xa_nte_drop_refined_loop/3, xa_nte_cmod/1, xa_nte_finish/1, xa_nte_finish_funs/2, xa_nte_code_left_p/1, xa_nte_ft_left/2, xa_nte_cast_left_p/2, xa_nte_fn_cast_left/2, xa_nte_assert_done/1, xa_nte_stage/5, xa_nte_valid_meta_p/1, xa_nte_lc_name_p/1, xa_nte_lc_names_p/1, xa_nte_clean_p/1, xa_nte_meta_names/2, xa_nte_strip_sigil/1, xa_nte_mentions_p/2, xa_nte_iface_t21_p/3, xa_nte_item_t21_p/2, xa_nte_item_names/2, xa_nte_chk_groups/5, xa_nte_has_units_p/1, xa_nte_items/1, xa_nte_has_t21_marker_p/1, xa_nte_user_spell/1, xa_nte_spell_list/2, xa_nte_rw_items/2, xa_nte_rw_items_loop/3]).
+-export([xa_nte_needed_p/1, xa_nte_name_code/2, xa_nte_opt/1, xa_nte_code/2, xa_nte_codes/3, xa_nte_union/2, xa_nte_dedupe/2, xa_nte_ftab/2, xa_nte_ftab_loop/3, xa_nte_st0/1, xa_nte_st0_loop/3, xa_nte_names/1, xa_nte_add_helpers/3, xa_nte_helpers/3, xa_nte_bind_names/2, xa_nte_known_p/3, xa_nte_kind_of/2, xa_nte_call_kind/3, xa_nte_guard_expr/4, xa_nte_call/3, xa_nte_expr/2, xa_nte_case_cls/3, xa_nte_cond_cls/3, xa_nte_cx_forget/2, xa_nte_forget_env/2, xa_nte_letstar_binds/3, xa_nte_cx_env_shad/3, xa_nte_let/2, xa_nte_let_binds/3, xa_nte_let_env/3, xa_nte_list/3, xa_nte_param_env/3, xa_nte_funs/6, xa_nte_unmark/1, xa_nte_unmark_list/2, xa_nte_cmod_with/3, xa_nte_syms/3, xa_nte_ref_syms/4, xa_nte_live_ord/5, xa_nte_live_ord_loop/5, xa_nte_drop_refined/2, xa_nte_drop_refined_loop/3, xa_nte_cmod/1, xa_nte_finish/1, xa_nte_finish_funs/2, xa_nte_code_left_p/1, xa_nte_ft_left/2, xa_nte_cast_left_p/2, xa_nte_fn_cast_left/2, xa_nte_assert_done/1, xa_nte_stage/5, xa_nte_valid_meta_p/1, xa_nte_lc_name_p/1, xa_nte_lc_names_p/1, xa_nte_clean_p/1, xa_nte_meta_names/2, xa_nte_strip_sigil/1, xa_nte_mentions_p/2, xa_nte_iface_t21_p/3, xa_nte_item_t21_p/2, xa_nte_item_names/2, xa_nte_chk_groups/5, xa_nte_has_units_p/1, xa_nte_items/1, xa_nte_has_t21_marker_p/1, xa_nte_user_spell/1, xa_nte_spell_list/2, xa_nte_rw_items/2, xa_nte_rw_items_loop/3]).
 
 %% True when stypes `st` declares at least one newtype, so the module needs erasure.
 xa_nte_needed_p(St) ->
@@ -158,32 +158,6 @@ xa_nte_helpers(Ns, St, Hm) ->
         false -> xa_nte_helpers(al_cdr(Ns), St, xa_nte_add_helpers(al_car(Ns), St, Hm))
     end.
 
-%% Symbols bound anywhere in a body (parameters, `let` / `lambda` / `mv-let` / `bind` binders), as a name set.
-xa_nte_binders(Stk, Acc) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Acc;
-        false ->
-            E = al_car(Stk),
-            case (is_atom(E) andalso (not (E =:= nil orelse E =:= []))) of
-                true -> xa_nte_binders(al_cdr(Stk), Acc);
-                false -> case al_null((is_list(E) andalso E =/= [])) of
-                    true -> xa_nte_binders(al_cdr(Stk), Acc);
-                    false -> case (is_atom(al_car(E)) andalso (al_str(al_car(E)) =:= "quote")) of
-                        true -> xa_nte_binders(al_cdr(Stk), Acc);
-                        false -> case (is_atom(al_car(E)) andalso
-                            al_truthy(xa_str_in(al_str(al_car(E)), "let", "let*", "lambda", "mv-let", "bind")) andalso
-                            al_pairp(al_cdr(E))) of
-                            true -> xa_nte_binders(xa_rev_prepend(al_cdr(al_cdr(E)), al_cdr(Stk)), xa_nte_bind_names(al_nth(1, E), Acc));
-                            false -> case al_truthy(xa_proper_list_p(E)) of
-                                true -> xa_nte_binders(xa_rev_prepend(E, al_cdr(Stk)), Acc);
-                                false -> xa_nte_binders(al_cdr(Stk), Acc)
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
 %% Adds the names a binding list or parameter list binds.
 xa_nte_bind_names(Bs, Acc) ->
     case (Bs =:= nil orelse Bs =:= []) of
@@ -315,7 +289,8 @@ xa_nte_call(H, Args, Cx) ->
         end
     end.
 
-%% Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data is kept.
+%% Erases one expression: casts vanish, unshadowed helper calls become guard identities, quoted data, vector literals,
+%% and `case` datum keys are kept verbatim, and `cond` clauses are erased element by element.
 xa_nte_expr(E, Cx) ->
     case al_null((is_list(E) andalso E =/= [])) of
         true -> E;
@@ -324,32 +299,38 @@ xa_nte_expr(E, Cx) ->
             false -> case al_null(al_car(E)) of
                 true -> xa_nte_list(E, Cx, nil);
                 false -> Hn = string:lowercase(al_str(al_car(E))),
-                case (Hn =:= "quote") of
+                case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                     true -> E;
                     false -> case (al_truthy(xa_nt_cast_head_p(Hn)) andalso
                         al_pairp(al_cdr(E)) andalso
                         al_pairp(al_cdr(al_cdr(E)))) of
                         true -> xa_nte_expr(al_nth(2, E), Cx);
-                        false -> case ((Hn =:= "let") andalso al_pairp(al_cdr(E)) andalso al_truthy(xa_proper_list_p(al_nth(1, E)))) of
-                            true -> xa_nte_let(E, Cx);
-                            false -> case ((Hn =:= "let*") andalso al_pairp(al_cdr(E)) andalso al_truthy(xa_proper_list_p(al_nth(1, E)))) of
-                                true -> R = xa_nte_letstar_binds(al_nth(1, E), Cx, nil),
-                                [al_car(E) | al_cons(al_car(R), xa_nte_list(al_cdr(al_cdr(E)), al_cdr(R), nil))];
-                                false -> case (al_truthy(xa_str_in(Hn, "lambda", "fn-lambda")) andalso al_pairp(al_cdr(E))) of
-                                    true -> [al_car(E) | al_cons(al_nth(1, E), xa_nte_list(al_cdr(al_cdr(E)), xa_nte_cx_forget(Cx, al_nth(1, E)), nil))];
-                                    false -> case (al_truthy(xa_str_in(Hn, "mv-let", "bind", "multiple-value-bind")) andalso
-                                        al_pairp(al_cdr(E)) andalso
-                                        al_pairp(al_cdr(al_cdr(E)))) of
-                                        true -> [al_car(E) | [al_nth(1, E) | al_cons(al_car(xa_nte_list([al_nth(2, E)], Cx, nil)), xa_nte_list(al_cdr(al_cdr(al_cdr(E))), xa_nte_cx_forget(Cx, al_nth(1, E)), nil))]];
-                                        false -> H = xa_sb_get_val(Hn, al_nth(0, Cx)),
-                                        Args = xa_nte_list(al_cdr(E), Cx, nil),
-                                        R_1 = case ((is_list(H) andalso H =/= []) andalso al_null(xa_sb_has_p(Hn, al_nth(6, Cx)))) of
-                                            true -> xa_nte_call(H, Args, Cx);
-                                            false -> nil
-                                        end,
-                                        case (R_1 =:= nil orelse R_1 =:= []) of
-                                            true -> al_cons(al_car(E), Args);
-                                            false -> R_1
+                        false -> case ((Hn =:= "case") andalso al_pairp(al_cdr(E))) of
+                            true -> [al_car(E) | al_cons(al_car(xa_nte_list([al_nth(1, E)], Cx, nil)), xa_nte_case_cls(al_cdr(al_cdr(E)), Cx, nil))];
+                            false -> case (Hn =:= "cond") of
+                                true -> al_cons(al_car(E), xa_nte_cond_cls(al_cdr(E), Cx, nil));
+                                false -> case ((Hn =:= "let") andalso al_pairp(al_cdr(E)) andalso al_truthy(xa_proper_list_p(al_nth(1, E)))) of
+                                    true -> xa_nte_let(E, Cx);
+                                    false -> case ((Hn =:= "let*") andalso al_pairp(al_cdr(E)) andalso al_truthy(xa_proper_list_p(al_nth(1, E)))) of
+                                        true -> R = xa_nte_letstar_binds(al_nth(1, E), Cx, nil),
+                                        [al_car(E) | al_cons(al_car(R), xa_nte_list(al_cdr(al_cdr(E)), al_cdr(R), nil))];
+                                        false -> case (al_truthy(xa_str_in(Hn, "lambda", "fn-lambda")) andalso al_pairp(al_cdr(E))) of
+                                            true -> [al_car(E) | al_cons(al_nth(1, E), xa_nte_list(al_cdr(al_cdr(E)), xa_nte_cx_forget(Cx, al_nth(1, E)), nil))];
+                                            false -> case (al_truthy(xa_str_in(Hn, "mv-let", "bind", "multiple-value-bind")) andalso
+                                                al_pairp(al_cdr(E)) andalso
+                                                al_pairp(al_cdr(al_cdr(E)))) of
+                                                true -> [al_car(E) | [al_nth(1, E) | al_cons(al_car(xa_nte_list([al_nth(2, E)], Cx, nil)), xa_nte_list(al_cdr(al_cdr(al_cdr(E))), xa_nte_cx_forget(Cx, al_nth(1, E)), nil))]];
+                                                false -> H = xa_sb_get_val(Hn, al_nth(0, Cx)),
+                                                Args = xa_nte_list(al_cdr(E), Cx, nil),
+                                                R_1 = case ((is_list(H) andalso H =/= []) andalso al_null(xa_sb_has_p(Hn, al_nth(6, Cx)))) of
+                                                    true -> xa_nte_call(H, Args, Cx);
+                                                    false -> nil
+                                                end,
+                                                case (R_1 =:= nil orelse R_1 =:= []) of
+                                                    true -> al_cons(al_car(E), Args);
+                                                    false -> R_1
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -361,10 +342,41 @@ xa_nte_expr(E, Cx) ->
         end
     end.
 
-%% Context `cx` with the names a binder list binds removed from the kind environment.
+%% Erases `case` clause bodies while keeping each clause's datum key head verbatim.
+xa_nte_case_cls(Cls, Cx, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
+            true -> xa_rev_prepend(Acc, Cls);
+            false -> case (al_pairp(al_car(Cls)) andalso al_truthy(xa_proper_list_p(al_car(Cls)))) of
+                true -> xa_nte_case_cls(
+                    al_cdr(Cls),
+                    Cx,
+                    al_cons(al_cons(al_car(al_car(Cls)), xa_nte_list(al_cdr(al_car(Cls)), Cx, nil)), Acc)
+                );
+                false -> xa_nte_case_cls(al_cdr(Cls), Cx, al_cons(al_car(Cls), Acc))
+            end
+        end
+    end.
+
+%% Erases each test and body expression of `cond` clauses without treating the clause pair as a call.
+xa_nte_cond_cls(Cls, Cx, Acc) ->
+    case (Cls =:= nil orelse Cls =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Cls) andalso Cls =/= [])) of
+            true -> xa_rev_prepend(Acc, Cls);
+            false -> case (al_pairp(al_car(Cls)) andalso al_truthy(xa_proper_list_p(al_car(Cls)))) of
+                true -> xa_nte_cond_cls(al_cdr(Cls), Cx, al_cons(xa_nte_list(al_car(Cls), Cx, nil), Acc));
+                false -> xa_nte_cond_cls(al_cdr(Cls), Cx, al_cons(al_car(Cls), Acc))
+            end
+        end
+    end.
+
+%% Context `cx` with the names a binder list binds removed from the kind environment and added to lexical shadows.
 xa_nte_cx_forget(Cx, Bs) ->
     Env = xa_nte_forget_env(maps:keys(xa_nte_bind_names(Bs, #{})), al_nth(4, Cx)),
-    [al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx), Env, al_nth(5, Cx), al_nth(6, Cx)].
+    Shad = xa_nte_bind_names(Bs, al_nth(6, Cx)),
+    [al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx), Env, al_nth(5, Cx), Shad].
 
 %% Removes every name of `ns` from kind environment `env`.
 xa_nte_forget_env(Ns, Env) ->
@@ -373,31 +385,30 @@ xa_nte_forget_env(Ns, Env) ->
         false -> xa_nte_forget_env(al_cdr(Ns), maps:remove(al_car(Ns), Env))
     end.
 
-%% Erases `let*` bindings in order, each initializer seeing the kinds of the earlier binders; returns
+%% Erases `let*` bindings in order, each initializer seeing the kinds and shadows of earlier binders; returns
 %% `(bindings . cx)` with the body context.
 xa_nte_letstar_binds(Bs, Cx, Acc) ->
     case al_null((is_list(Bs) andalso Bs =/= [])) of
         true -> al_cons(xa_rev_prepend(Acc, Bs), Cx);
         false -> case (al_pairp(al_car(Bs)) andalso al_truthy(xa_proper_list_p(al_car(Bs)))) of
             true -> B = al_cons(al_car(al_car(Bs)), xa_nte_list(al_cdr(al_car(Bs)), Cx, nil)),
-            xa_nte_letstar_binds(
-                al_cdr(Bs),
-                xa_nte_cx_env(Cx, xa_nte_let_env([B], al_nth(4, Cx), Cx)),
-                al_cons(B, Acc)
-            );
+            Nenv = xa_nte_let_env([B], al_nth(4, Cx), Cx),
+            Nshad = xa_nte_bind_names([B], al_nth(6, Cx)),
+            xa_nte_letstar_binds(al_cdr(Bs), xa_nte_cx_env_shad(Cx, Nenv, Nshad), al_cons(B, Acc));
             false -> xa_nte_letstar_binds(al_cdr(Bs), Cx, al_cons(al_car(Bs), Acc))
         end
     end.
 
-%% Context `cx` with kind environment `env`.
-xa_nte_cx_env(Cx, Env) ->
-    [al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx), Env, al_nth(5, Cx), al_nth(6, Cx)].
+%% Context `cx` with updated kind environment `env` and lexical shadow set `shad`.
+xa_nte_cx_env_shad(Cx, Env, Shad) ->
+    [al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx), Env, al_nth(5, Cx), Shad].
 
-%% Erases a `let`, recording each binder whose initializer has a known base kind for the body.
+%% Erases a `let`, recording each binder's known base kind and lexical shadow for the body.
 xa_nte_let(E, Cx) ->
     Bs = xa_nte_let_binds(al_nth(1, E), Cx, nil),
     Lenv = xa_nte_let_env(Bs, al_nth(4, Cx), Cx),
-    Cx2 = [al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx), Lenv, al_nth(5, Cx), al_nth(6, Cx)],
+    Shad = xa_nte_bind_names(Bs, al_nth(6, Cx)),
+    Cx2 = [al_nth(0, Cx), al_nth(1, Cx), al_nth(2, Cx), al_nth(3, Cx), Lenv, al_nth(5, Cx), Shad],
     [al_car(E) | al_cons(Bs, xa_nte_list(al_cdr(al_cdr(E)), Cx2, nil))].
 
 %% Erased binding list of a `let`.
@@ -506,7 +517,7 @@ xa_nte_funs(Names, Funs, Hm, Ft, St, Notc) ->
                         end,
                         #{}
                     ),
-                    Shad = xa_nte_binders(al_nth(3, Frec), xa_nte_bind_names(al_nth(2, Frec), #{})),
+                    Shad = xa_nte_bind_names(al_nth(2, Frec), #{}),
                     Cx = [Hm, Ft, St, nil, Penv, Notc, Shad],
                     Nbody = xa_nte_list(al_nth(3, Frec), Cx, nil),
                     Nrec = [al_nth(0, Frec) | [al_nth(1, Frec) | [al_nth(2, Frec) | al_cons(Nbody, al_cdr(al_cdr(al_cdr(al_cdr(Frec)))))]]],
@@ -552,7 +563,7 @@ xa_nte_cmod_with(Mod, Ft, St) ->
     Tops = xa_cmod_xcmtops(Mod),
     Ntops = case (Tops =:= nil orelse Tops =:= []) of
         true -> Tops;
-        false -> xa_nte_list(Tops, [Hm2, Ft1, St, nil, #{}, Notc, xa_nte_binders(Tops, #{})], nil)
+        false -> xa_nte_list(Tops, [Hm2, Ft1, St, nil, #{}, Notc, #{}], nil)
     end,
     Pfx = xa_cmod_xcmobjpfx(Mod),
     Ord = case (is_list(Pfx) andalso (al_len(Pfx) > 0)) of

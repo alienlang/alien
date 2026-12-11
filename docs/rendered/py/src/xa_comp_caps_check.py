@@ -21,10 +21,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -34,12 +34,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1331,7 +1331,7 @@ def xa_uq_eval_fn_args(args, idx, pu, fname, env, dead, uid, kstk, state):
         pt = (None if (pu is None) else head(pu))
         rpu = (None if (pu is None) else tail(pu))
         a0 = (
-            head(xa_nt_unproj_args([head(args)], xa_nth_safe(4, state), None))
+            head(xa_nt_unproj_args([head(args)], xa_nth_safe(4, state), xa_uq_env_vars(env), None))
             if al_truthy(xa_bor_slot_p(pt))
             else head(args)
         )
@@ -1374,7 +1374,7 @@ def xa_uq_eval_ro_args_loop(args, env, dead, uid, kstk, state):
 
 # Entry point for read-only builtin argument evaluation that guards all borrowed `!T` symbols against sibling consumption.
 def xa_uq_eval_ro_args(args0, env, dead, uid, kstk, state):
-    args = xa_nt_unproj_args(args0, xa_nth_safe(4, state), None)
+    args = xa_nt_unproj_args(args0, xa_nth_safe(4, state), xa_uq_env_vars(env), None)
     bs = xa_uq_collect_ro_borrows(args, env, None)
     return xa_uq_eval_ro_args_loop(args, env, dead, uid, (kstk if (bs is None) else cons([sym("chk-borrows"), bs], kstk)), state)
 
@@ -1382,7 +1382,7 @@ def xa_uq_eval_ro_args(args0, env, dead, uid, kstk, state):
 # borrows its owner `b`), treats the pushed element `x` as a storing position (rejecting `&T` borrows and consuming
 # `!T` owners), guards `v` against sibling consumption, and returns fresh.
 def xa_uq_eval_vec_push(bhn, args, env, dead, uid, kstk, state):
-    ro_arg = xa_nt_unproj_args([nth(0, args)], xa_nth_safe(4, state), None)
+    ro_arg = xa_nt_unproj_args([nth(0, args)], xa_nth_safe(4, state), xa_uq_env_vars(env), None)
     bs = xa_uq_collect_ro_borrows(ro_arg, env, None)
     rbase = xa_uq_vecx_res_base(args, env)
     k1 = cons([sym("ret-fresh"), rbase], kstk)
@@ -1418,7 +1418,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
             if ((al_equal(bhn, "map-get-or") or al_equal(bhn, "get-or") or al_equal(bhn, "vec-get-or")) and
                 al_equal(xa_list_len(args), 3) and
                 (al_truthy(is_bi) or (stypes is None) or (xa_sb_get_val((" ?user_std:" + bhn), stypes) is None))):
-                ro_pair = cons(head(xa_nt_unproj_args([nth(0, args)], stypes, None)), [nth(1, args)])
+                ro_pair = cons(head(xa_nt_unproj_args([nth(0, args)], stypes, vars, None)), [nth(1, args)])
                 bs = xa_uq_collect_ro_borrows(ro_pair, env, None)
                 k1 = cons([sym("ret-shared")], kstk)
                 k2 = (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1))
@@ -1437,7 +1437,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     uhit = xa_uq_utbl_get(hn, utbl)
                     pu = (None if ((uhit is None) or (tail(uhit) is None)) else head(tail(uhit)))
                     ru = (None if ((uhit is None) or (tail(uhit) is None)) else tail(tail(uhit)))
-                    bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), None), pu, env, None)
+                    bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), vars, None), pu, env, None)
                     k1 = cons([sym("ret-fn"), ru], kstk)
                     return xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1)), state)
                 else:

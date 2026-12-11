@@ -2827,39 +2827,47 @@ fun xaNtAffineAccName(hn: Any?, ns: Any?, st: Any?): Any? {
     }
 }
 
-// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-fun xaNtProjStepP(a: Any?, st: Any?): Any? {
+// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+// its head is not lexically shadowed in `vars`.
+fun xaNtProjStepP(a: Any?, st: Any?, vars: Any?): Any? {
     return (pairp(a) &&
         symbolp(a.first) &&
         a.first != null &&
         pairp(a.second) &&
         a.second.second == null &&
-        (xaNtAffineAccName(a.first.toString(), xaSbGetVal(" ?nt_names", st), st)) != null)
+        run {
+            val s = a.first.toString()
+            val low = stringDowncase(s)
+            ((xaSbHasP(s, vars)) == null &&
+                (xaSbHasP(low, vars)) == null &&
+                (xaNtAffineAccName(low, xaSbGetVal(" ?nt_names", st), st)) != null)
+        })
 }
 
-// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-fun xaNtProjRoot(a: Any?, st: Any?): Any? {
+// Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+// or nil.
+fun xaNtProjRoot(a: Any?, st: Any?, vars: Any?): Any? {
     when {
-        (xaNtProjStepP(a, st)) == null -> {
+        (xaNtProjStepP(a, st, vars)) == null -> {
             return null
         }
         (symbolp(nth(1L, a)) && (nth(1L, a)) != null) -> {
             return nth(1L, a)
         }
         else -> {
-            return xaNtProjRoot(nth(1L, a), st)
+            return xaNtProjRoot(nth(1L, a), st, vars)
         }
     }
 }
 
-// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-fun xaNtProjCallP(a: Any?, st: Any?): Any? {
-    return (xaNtProjRoot(a, st)) != null
+// True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+// (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+fun xaNtProjCallP(a: Any?, st: Any?, vars: Any?): Any? {
+    return (xaNtProjRoot(a, st, vars)) != null
 }
 
-// Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-fun xaNtUnprojArgs(args: Any?, st: Any?, acc: Any?): Any? {
+// Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+fun xaNtUnprojArgs(args: Any?, st: Any?, vars: Any?, acc: Any?): Any? {
     when {
         (st == null || (xaSbHasP(" ?nt", st)) == null) -> {
             return args
@@ -2867,11 +2875,11 @@ fun xaNtUnprojArgs(args: Any?, st: Any?, acc: Any?): Any? {
         pairp(args) == null -> {
             return xaRevPrepend(acc, args)
         }
-        xaNtProjCallP(args.first, st) != null -> {
-            return xaNtUnprojArgs(args.second, st, Pair(xaNtProjRoot(args.first, st), acc))
+        xaNtProjCallP(args.first, st, vars) != null -> {
+            return xaNtUnprojArgs(args.second, st, vars, Pair(xaNtProjRoot(args.first, st, vars), acc))
         }
         else -> {
-            return xaNtUnprojArgs(args.second, st, Pair(args.first, acc))
+            return xaNtUnprojArgs(args.second, st, vars, Pair(args.first, acc))
         }
     }
 }

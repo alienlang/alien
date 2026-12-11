@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -84,15 +87,41 @@ func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 
-// True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+// True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+// compound linear length expression headed by `+`, `-` or `*`.
 func xaRefLenIdxP(x any) any {
-	return ((numberp(x) && (!f64p(x))) || (symbolp(x) && (!(x == nil))))
+	return alOr(
+		(numberp(x) && (!f64p(x))),
+		func() any {
+			return alOr(
+				(symbolp(x) && (!(x == nil))),
+				func() any {
+					return alAnd(
+						pairp(x),
+						func() any {
+							return alAnd(
+								xaProperListP(x),
+								func() any {
+									return alAnd(
+										symbolp(alHead(x)),
+										func() any {
+											return alAnd((!(alHead(x) == nil)), func() any { return xaStrIn(alStr(alHead(x)), "+", "-", "*") })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-// `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-// both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-// including a head the unit declares itself.
+// `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+// `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+// other type, including a head the unit declares itself.
 func xaRefCtrParts(rawt any, tnames any) any {
 	if (pairp(rawt) &&
 		alTruthy(xaProperListP(rawt)) &&
@@ -104,11 +133,13 @@ func xaRefCtrParts(rawt any, tnames any) any {
 			return nil
 		} else if (alEqual(n, 2) && alTruthy(xaStrIn(h, "list", "vec", "pvec"))) {
 			return []any{h, nil, nth(1, rawt)}
-		} else if (alEqual(n, 2) && alEqual(h, "vector")) {
+		} else if (alEqual(n, 2) && alTruthy(xaStrIn(h, "vector", "&vec"))) {
 			return []any{"vec", nil, nth(1, rawt)}
-		} else if (alEqual(n, 3) && alTruthy(xaStrIn(h, "vec", "vector")) && alTruthy(xaRefLenIdxP(nth(2, rawt)))) {
+		} else if (alEqual(n, 3) &&
+			alTruthy(xaStrIn(h, "vec", "vector", "&vec")) &&
+			alTruthy(xaRefLenIdxP(nth(2, rawt)))) {
 			return []any{"vec", nil, nth(1, rawt)}
-		} else if (alEqual(n, 3) && alEqual(h, "map")) {
+		} else if (alEqual(n, 3) && alTruthy(xaStrIn(h, "map", "&map"))) {
 			return []any{"map", nth(1, rawt), nth(2, rawt)}
 		} else if (alEqual(n, 2) && alEqual(h, "!vec")) {
 			return []any{"uniq", nil, nth(1, rawt)}
@@ -124,22 +155,27 @@ func xaRefCtrParts(rawt any, tnames any) any {
 	}
 }
 
-// True for an alias target the container-alias table follows: a container form (whose head the unit does not
-// redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+// True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+// not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 func xaRefTaliasTargetP(tgt any, tnames any) any {
-	return alOr(
-		(!(xaRefCtrParts(tgt, tnames) == nil)),
+	return alAnd(
+		(xaBorTypeP(tgt) == nil),
 		func() any {
 			return alOr(
-				(symbolp(tgt) && (!(tgt == nil)) && (!(alEq(tgt, true)))),
+				(!(xaRefCtrParts(tgt, tnames) == nil)),
 				func() any {
-					return alAnd(
-						pairp(tgt),
+					return alOr(
+						(symbolp(tgt) && (!(tgt == nil)) && (!(alEq(tgt, true)))),
 						func() any {
 							return alAnd(
-								xaProperListP(tgt),
+								pairp(tgt),
 								func() any {
-									return alAnd(alEqual(xaListLen(tgt), 2), func() any { return xaRecSymIsP(alHead(tgt), "?") })
+									return alAnd(
+										xaProperListP(tgt),
+										func() any {
+											return alAnd(alEqual(xaListLen(tgt), 2), func() any { return xaRecSymIsP(alHead(tgt), "?") })
+										},
+									)
 								},
 							)
 						},
@@ -519,7 +555,7 @@ func xaRefCtrHelper(nm any) any {
 		return []any{
 			alSym("def-"),
 			alSym("__xa_ref_all_vec"),
-			[]any{alSym("v"), alSym("f"), alSym("i"), alSym("n")},
+			[]any{[]any{alSym("v"), alSym("&vec")}, alSym("f"), alSym("i"), alSym("n")},
 			[]any{
 				alSym("if"),
 				[]any{alSym("__xa_b_fx<"), alSym("i"), alSym("n")},
@@ -578,7 +614,7 @@ func xaRefCtrHelper(nm any) any {
 		return []any{
 			alSym("def-"),
 			alSym("__xa_ref_all_map"),
-			[]any{alSym("m"), alSym("ks"), alSym("kf"), alSym("vf")},
+			[]any{[]any{alSym("m"), alSym("&map")}, alSym("ks"), alSym("kf"), alSym("vf")},
 			[]any{
 				alSym("if"),
 				[]any{alSym("__xa_b_pairp"), alSym("ks")},
@@ -1199,20 +1235,25 @@ func xaRefChkMark(nm any, mark any) any {
 	}
 }
 
-// True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+// True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 func xaRefMarkTopTypeP(x any) any {
 	uw := xaRefUnwrapOpt(x, 0)
 	t0 := alHead(uw)
-	return alOr(
-		xaRecTypeP(t0),
+	return alAnd(
+		(xaBorTypeP(t0) == nil),
 		func() any {
-			return (((alTail(uw) > 0) && symbolp(t0) && (!(t0 == nil)) && (!(alEq(t0, true)))) ||
-				((!(xaRefCtrParts(t0, nil) == nil)) && (!(alEqual(alHead(xaRefCtrParts(t0, nil)), "uniq")))))
+			return alOr(
+				xaRecTypeP(t0),
+				func() any {
+					return (((alTail(uw) > 0) && symbolp(t0) && (!(t0 == nil)) && (!(alEq(t0, true)))) ||
+						((!(xaRefCtrParts(t0, nil) == nil)) && (!(alEqual(alHead(xaRefCtrParts(t0, nil)), "uniq")))))
+				},
+			)
 		},
 	)
 }
 
-// Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+// Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 // record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 func xaRefChkTypeMark(stk any, nm any, n any) any {
 	if (stk == nil) {
@@ -1221,6 +1262,8 @@ func xaRefChkTypeMark(stk any, nm any, n any) any {
 		x := alHead(stk)
 		rem := alTail(stk)
 		if (n > xaRefMarkLim()) {
+			return xaRefMarkErr(nm)
+		} else if alTruthy(xaBorTypeP(x)) {
 			return xaRefMarkErr(nm)
 		} else if (symbolp(x) || alTruthy(xaRefLenIdxP(x))) {
 			return xaRefChkTypeMark(rem, nm, (n + 1))

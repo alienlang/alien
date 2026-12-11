@@ -236,8 +236,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -387,15 +386,46 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_ref_ctab_opt_p(auto t0, auto rtab, auto n);
 [[nodiscard]] AlVal xa_ref_export_loop(auto forms, auto rtab, auto tnames, auto acc);
 
-/// True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+/// True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+/// compound linear length expression headed by `+`, `-` or `*`.
 [[nodiscard]] AlVal xa_ref_len_idx_p(auto x) {
-  return ((al_is_int(x) && (!al_is_f64(x))) || (al_is_sym(x) && (!al_is_null(x))));
+  return al_or(
+    (al_is_int(x) && (!al_is_f64(x))),
+    [&]() -> AlVal {
+      return al_or(
+        (al_is_sym(x) && (!al_is_null(x))),
+        [&]() -> AlVal {
+          return al_and(
+            al_is_pair(x),
+            [&]() -> AlVal {
+              return al_and(
+                xa_proper_list_p(x),
+                [&]() -> AlVal {
+                  return al_and(
+                    al_is_sym(al_head(x)),
+                    [&]() -> AlVal {
+                      return al_and(
+                        (!al_is_null(al_head(x))),
+                        [&]() -> AlVal {
+                          return xa_str_in(al_str(al_head(x)), "+", "-", "*");
+                        }
+                      );
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-/// `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-/// both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-/// including a head the unit declares itself.
+/// `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+/// `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+/// other type, including a head the unit declares itself.
 [[nodiscard]] AlVal xa_ref_ctr_parts(auto rawt, auto tnames) {
   if (al_is_pair(rawt) &&
     al_truthy(xa_proper_list_p(rawt)) &&
@@ -407,13 +437,13 @@ inline std::string al_string_downcase(std::string s) {
       return nullptr;
     } else if (al_equal(n, int64_t{2}) && al_truthy(xa_str_in(h, "list", "vec", "pvec"))) {
       return al_list(h, nullptr, al_nth(int64_t{1}, rawt));
-    } else if (al_equal(n, int64_t{2}) && al_equal(h, "vector")) {
+    } else if (al_equal(n, int64_t{2}) && al_truthy(xa_str_in(h, "vector", "&vec"))) {
       return al_list("vec", nullptr, al_nth(int64_t{1}, rawt));
     } else if (al_equal(n, int64_t{3}) &&
-      al_truthy(xa_str_in(h, "vec", "vector")) &&
+      al_truthy(xa_str_in(h, "vec", "vector", "&vec")) &&
       al_truthy(xa_ref_len_idx_p(al_nth(int64_t{2}, rawt)))) {
       return al_list("vec", nullptr, al_nth(int64_t{1}, rawt));
-    } else if (al_equal(n, int64_t{3}) && al_equal(h, "map")) {
+    } else if (al_equal(n, int64_t{3}) && al_truthy(xa_str_in(h, "map", "&map"))) {
       return al_list("map", al_nth(int64_t{1}, rawt), al_nth(int64_t{2}, rawt));
     } else if (al_equal(n, int64_t{2}) && al_equal(h, "!vec")) {
       return al_list("uniq", nullptr, al_nth(int64_t{1}, rawt));
@@ -431,25 +461,30 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// True for an alias target the container-alias table follows: a container form (whose head the unit does not
-/// redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+/// True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+/// not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 [[nodiscard]] AlVal xa_ref_talias_target_p(auto tgt, auto tnames) {
-  return al_or(
-    (!(al_is_null(xa_ref_ctr_parts(tgt, tnames)))),
+  return al_and(
+    al_is_null(xa_bor_type_p(tgt)),
     [&]() -> AlVal {
       return al_or(
-        (al_is_sym(tgt) && (!al_is_null(tgt)) && (!(al_eq(tgt, true)))),
+        (!(al_is_null(xa_ref_ctr_parts(tgt, tnames)))),
         [&]() -> AlVal {
-          return al_and(
-            al_is_pair(tgt),
+          return al_or(
+            (al_is_sym(tgt) && (!al_is_null(tgt)) && (!(al_eq(tgt, true)))),
             [&]() -> AlVal {
               return al_and(
-                xa_proper_list_p(tgt),
+                al_is_pair(tgt),
                 [&]() -> AlVal {
                   return al_and(
-                    al_equal(xa_list_len(tgt), int64_t{2}),
+                    xa_proper_list_p(tgt),
                     [&]() -> AlVal {
-                      return xa_rec_sym_is_p(al_head(tgt), "?");
+                      return al_and(
+                        al_equal(xa_list_len(tgt), int64_t{2}),
+                        [&]() -> AlVal {
+                          return xa_rec_sym_is_p(al_head(tgt), "?");
+                        }
+                      );
                     }
                   );
                 }
@@ -859,10 +894,10 @@ inline std::string al_string_downcase(std::string s) {
       )
     );
   } else if (al_equal(nm, "__xa_ref_all_vec")) {
-    return sexp(
+    return al_list(
       al_sym("def-"),
       al_sym("__xa_ref_all_vec"),
-      sexp(al_sym("v"), al_sym("f"), al_sym("i"), al_sym("n")),
+      al_list(al_list(al_sym("v"), al_sym("&vec")), al_sym("f"), al_sym("i"), al_sym("n")),
       sexp(
         al_sym("if"),
         sexp(al_sym("__xa_b_fx<"), al_sym("i"), al_sym("n")),
@@ -926,10 +961,10 @@ inline std::string al_string_downcase(std::string s) {
       )
     );
   } else {
-    return sexp(
+    return al_list(
       al_sym("def-"),
       al_sym("__xa_ref_all_map"),
-      sexp(al_sym("m"), al_sym("ks"), al_sym("kf"), al_sym("vf")),
+      al_list(al_list(al_sym("m"), al_sym("&map")), al_sym("ks"), al_sym("kf"), al_sym("vf")),
       sexp(
         al_sym("if"),
         sexp(al_sym("__xa_b_pairp"), al_sym("ks")),
@@ -1698,21 +1733,26 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+/// True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 [[nodiscard]] AlVal xa_ref_mark_top_type_p(auto x) {
   const auto uw = xa_ref_unwrap_opt(x, int64_t{0});
   const auto t0 = al_head(uw);
-  return al_or(
-    xa_rec_type_p(t0),
+  return al_and(
+    al_is_null(xa_bor_type_p(t0)),
     [&]() -> AlVal {
-      return (((al_tail(uw) > int64_t{0}) && al_is_sym(t0) && (!al_is_null(t0)) && (!(al_eq(t0, true)))) ||
-        ((!(al_is_null(xa_ref_ctr_parts(t0, nullptr)))) &&
-          (!(al_equal(al_head(xa_ref_ctr_parts(t0, nullptr)), "uniq")))));
+      return al_or(
+        xa_rec_type_p(t0),
+        [&]() -> AlVal {
+          return (((al_tail(uw) > int64_t{0}) && al_is_sym(t0) && (!al_is_null(t0)) && (!(al_eq(t0, true)))) ||
+            ((!(al_is_null(xa_ref_ctr_parts(t0, nullptr)))) &&
+              (!(al_equal(al_head(xa_ref_ctr_parts(t0, nullptr)), "uniq")))));
+        }
+      );
     }
   );
 }
 
-/// Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+/// Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 /// record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 [[nodiscard]] AlVal xa_ref_chk_type_mark(auto stk, auto nm, auto n) {
   if (al_is_null(stk)) {
@@ -1721,6 +1761,8 @@ inline std::string al_string_downcase(std::string s) {
     const auto x = al_head(stk);
     const auto rem = al_tail(stk);
     if (n > xa_ref_mark_lim()) {
+      return xa_ref_mark_err(nm);
+    } else if (al_truthy(xa_bor_type_p(x))) {
       return xa_ref_mark_err(nm);
     } else if (al_is_sym(x) || al_truthy(xa_ref_len_idx_p(x))) {
       return xa_ref_chk_type_mark(rem, nm, (n + int64_t{1}));

@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2577,55 +2576,76 @@ export function xaNtAffineAccName(hn: unknown, ns: unknown, st: unknown): unknow
   }
 }
 
-/** True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand. */
-export function xaNtProjStepP(a: unknown, st: unknown): unknown {
+/**
+ * True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+ * its head is not lexically shadowed in `vars`.
+ */
+export function xaNtProjStepP(a: unknown, st: unknown, vars: unknown): unknown {
   return (
-    pairp(a) &&
-    (
-      symbolp(head(a)) &&
-      (
-        al_bool((!(head(a) === null))) &&
-        (
-          pairp(tail(a)) &&
-          (
-            al_bool((tail(tail(a)) === null)) &&
-            al_bool((!(xaNtAffineAccName(al_str(head(a)), xaSbGetVal(" ?nt_names", st), st) === null)))
+    pairp(a)
+      ? (
+        symbolp(head(a))
+          ? (
+            (!(head(a) === null))
+              ? (
+                pairp(tail(a))
+                  ? (
+                    (tail(tail(a)) === null)
+                      ? (() => {
+                        const s = al_str(head(a));
+                        const low = stringDowncase(s);
+                        return (
+                          al_bool((xaSbHasP(s, vars) === null)) &&
+                          (
+                            al_bool((xaSbHasP(low, vars) === null)) &&
+                            al_bool((!(xaNtAffineAccName(low, xaSbGetVal(" ?nt_names", st), st) === null)))
+                          )
+                        );
+                      })()
+                      : null
+                  )
+                  : null
+              )
+              : null
           )
-        )
+          : null
       )
-    )
+      : null
   );
 }
 
-/** Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil. */
-export function xaNtProjRoot(a: unknown, st: unknown): unknown {
-  if ((xaNtProjStepP(a, st) === null)) {
+/**
+ * Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+ * or nil.
+ */
+export function xaNtProjRoot(a: unknown, st: unknown, vars: unknown): unknown {
+  if ((xaNtProjStepP(a, st, vars) === null)) {
     return null;
   } else if ((symbolp(nth(1n, a)) && (!(nth(1n, a) === null)))) {
     return nth(1n, a);
   } else {
-    return xaNtProjRoot(nth(1n, a), st);
+    return xaNtProjRoot(nth(1n, a), st, vars);
   }
 }
 
 /**
- * True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
- * read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+ * True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+ * (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
  */
-export function xaNtProjCallP(a: unknown, st: unknown): unknown {
-  return al_bool((!(xaNtProjRoot(a, st) === null)));
+export function xaNtProjCallP(a: unknown, st: unknown, vars: unknown): unknown {
+  return al_bool((!(xaNtProjRoot(a, st, vars) === null)));
 }
 
-/** Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project. */
-export function xaNtUnprojArgs(args: unknown, st: unknown, acc: unknown): unknown {
+/** Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project. */
+export function xaNtUnprojArgs(args: unknown, st: unknown, vars: unknown, acc: unknown): unknown {
   if (((st === null) || (xaSbHasP(" ?nt", st) === null))) {
     return args;
   } else if ((pairp(args) === null)) {
     return xaRevPrepend(acc, args);
-  } else if (al_truthy(xaNtProjCallP(head(args), st))) {
-    return xaNtUnprojArgs(tail(args), st, cons(xaNtProjRoot(head(args), st), acc));
+  } else if (al_truthy(xaNtProjCallP(head(args), st, vars))) {
+    return xaNtUnprojArgs(tail(args), st, vars, cons(xaNtProjRoot(head(args), st, vars), acc));
   } else {
-    return xaNtUnprojArgs(tail(args), st, cons(head(args), acc));
+    return xaNtUnprojArgs(tail(args), st, vars, cons(head(args), acc));
   }
 }
 

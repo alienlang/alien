@@ -2516,53 +2516,70 @@ pub fn xa_nt_affine_acc_name(hn: Val, ns: Val, st: Val) -> Val {
     }
 }
 
-/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
-pub fn xa_nt_proj_step_p(a: Val, st: Val) -> Val {
-    (
-        pairp(a) &&
-        (
-            symbolp(head(a)) &&
-            (
-                (!head(a).is_none()) &&
-                (
-                    pairp(tail(a)) &&
-                    (
-                        tail(tail(a)).is_none() &&
-                        (!(xa_nt_affine_acc_name(head(a).to_string(), xa_sb_get_val(" ?nt_names", st), st)).is_none())
-                    )
-                )
-            )
-        )
-    )
+/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand and
+/// its head is not lexically shadowed in `vars`.
+pub fn xa_nt_proj_step_p(a: Val, st: Val, vars: Val) -> Val {
+    if pairp(a) {
+        if symbolp(head(a)) {
+            if (!head(a).is_none()) {
+                if pairp(tail(a)) {
+                    if tail(tail(a)).is_none() {
+                        {
+                            let s = head(a).to_string();
+                            let low = string_downcase(s);
+                            (
+                                (xa_sb_has_p(s, vars)).is_none() &&
+                                (
+                                    (xa_sb_has_p(low, vars)).is_none() &&
+                                    (!(xa_nt_affine_acc_name(low, xa_sb_get_val(" ?nt_names", st), st)).is_none())
+                                )
+                            )
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
-/// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
-pub fn xa_nt_proj_root(a: Val, st: Val) -> Val {
-    if (xa_nt_proj_step_p(a, st)).is_none() {
+/// Variable projected by a chain of unshadowed borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`),
+/// or nil.
+pub fn xa_nt_proj_root(a: Val, st: Val, vars: Val) -> Val {
+    if (xa_nt_proj_step_p(a, st, vars)).is_none() {
         None
     } else if (symbolp(nth(1, a)) && (!(nth(1, a)).is_none())) {
         nth(1, a)
     } else {
-        xa_nt_proj_root(nth(1, a), st)
+        xa_nt_proj_root(nth(1, a), st, vars)
     }
 }
 
-/// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
-/// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
-pub fn xa_nt_proj_call_p(a: Val, st: Val) -> Val {
-    (!(xa_nt_proj_root(a, st)).is_none())
+/// True when `a` is a chain of unshadowed borrowable newtype field accessors over one variable: in a borrow position
+/// (a read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+pub fn xa_nt_proj_call_p(a: Val, st: Val, vars: Val) -> Val {
+    (!(xa_nt_proj_root(a, st, vars)).is_none())
 }
 
-/// Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
-pub fn xa_nt_unproj_args(args: Val, st: Val, acc: Val) -> Val {
+/// Read-only builtin operands with unshadowed borrow-projecting accessor calls replaced by the variable they project.
+pub fn xa_nt_unproj_args(args: Val, st: Val, vars: Val, acc: Val) -> Val {
     if (st.is_none() || (xa_sb_has_p(" ?nt", st)).is_none()) {
         args
     } else if pairp(args).is_none() {
         xa_rev_prepend(acc, args)
-    } else if al_truthy(&(xa_nt_proj_call_p(head(args), st))) {
-        xa_nt_unproj_args(tail(args), st, cons(xa_nt_proj_root(head(args), st), acc))
+    } else if al_truthy(&(xa_nt_proj_call_p(head(args), st, vars))) {
+        xa_nt_unproj_args(tail(args), st, vars, cons(xa_nt_proj_root(head(args), st, vars), acc))
     } else {
-        xa_nt_unproj_args(tail(args), st, cons(head(args), acc))
+        xa_nt_unproj_args(tail(args), st, vars, cons(head(args), acc))
     }
 }
 
