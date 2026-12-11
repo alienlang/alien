@@ -108,7 +108,7 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 ## 6. Security and Formal Verification
 
 - **Mechanized Lean 4 Proofs (`bench/verify/media/`):**
-  - **73** public (**149** total) theorems in [`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) and [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) with **0** `sorry` and **0** `sorryAx`, verified by `make verify-media`.
+  - **73** public (**152** total) theorems in [`MediaExtracted.lean`](../bench/verify/media/MediaExtracted.lean) and [`MediaProofs.lean`](../bench/verify/media/MediaProofs.lean) with **0** `sorry` and **0** `sorryAx`, verified by `make verify-media`.
   - Proves PNG scanline byte math, Adam7 partition/scatter bounds, branchless Paeth equivalence, packed/planar frame dimension guards, bilinear and exact-overlap area resize weights, plane byte-span disjointness, Q14 BT.601/BT.709 YUV-to-RGB accuracy within 1, 3D tetrahedral LUT weights and identity, VP8 macroblock/token/ANMF bounds, JPEG MCU/DQT/Kraft DHT invariants, EXIF TIFF IFD0 bounds, bijective D4 orientation transforms over all positive dimensions, and VP8 lossy encoder qindex/bool-step/RIFF bounds.
   - Enforces zero extraction drift and strict 14-root decode-only import isolation via [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln).
 - **Fail-Closed Hostile-Input Defense:** Every container parser and codec enforces explicit input, dimension, pixel, byte, frame, and work budgets before allocating output rasters, rejecting decompression bombs, malformed EXIF offsets, and truncated streams deterministically.

@@ -2113,6 +2113,85 @@
                (cat (nth 1 r-ok) (nth 2 r-ok)))))
     t))
 
+;; Verify [LEAN-INVENTORY] catches stale Mobile Media, AlienOS Desktop, and Whole-OS V1 counts across pillar docs.
+(def- test-sync-lean-pillar-drift ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/lean_pillar_repo"))
+         (_mk (r13-exec (list "mkdir" "-p"
+                              (cat repo "/docs")
+                              (cat repo "/bench/verify/media")
+                              (cat repo "/bench/verify/os"))))
+         (_m1 (write-file (cat repo "/bench/verify/media/MediaProofs.lean")
+                "theorem m1 : True := trivial\ntheorem m2 : True := trivial\nprivate theorem m3 : True := trivial\n"))
+         (_u1 (write-file (cat repo "/bench/verify/os/OsUiSafety.lean")
+                "theorem u1 : True := trivial\nprivate theorem u2 : True := trivial\n"))
+         (_u2 (write-file (cat repo "/bench/verify/os/AlienOsDesktopCert.lean")
+                "theorem u3 : True := trivial\n"))
+         (_w1 (write-file (cat repo "/bench/verify/os/OsWholeSystemSafety.lean")
+                "theorem w1 : True := trivial\ntheorem w2 : True := trivial\n"))
+         (_vs (write-file (cat repo "/docs/verification-and-security.md")
+                (cat "# Verify\n\n### Complete Lean 4 Verification Inventory\n\n"
+                     "In Lean 4, across `bench/verify/**/*.lean`, **4** Lean 4 proof files prove **6 public / 8 total**.\n\n"
+                     "- **Media:**\n  - **Directory / Files:** [`bench/verify/media/`](../bench/verify/media/)\n"
+                     "  - **Files:** 1\n  - **Public Theorems:** 2\n  - **Total Theorems:** 3\n"
+                     "- **OS:**\n  - **Directory / Files:** [`bench/verify/os/`](../bench/verify/os/)\n"
+                     "  - **Files:** 3\n  - **Public Theorems:** 4\n  - **Total Theorems:** 5\n"
+                     "- **Total:**\n  - **Directory / Files:** `bench/verify/**/*.lean`\n"
+                     "  - **Files:** **4**\n  - **Public Theorems:** **6**\n  - **Total Theorems:** **8**\n")))
+         (_rm-b (write-file (cat repo "/README.md")
+                  "# Repo\n\n- [Media](docs/MEDIA-GUIDE.md), `9` public (`10` total) Lean 4 proofs.\n"))
+         (_dr-b (write-file (cat repo "/docs/README.md")
+                  (cat "# Docs\n\n- [Verify](verification-and-security.md)\n- [CLI](cli-and-tooling.md)\n"
+                       "- [Media](MEDIA-GUIDE.md): 9 public (10 total) Lean 4 proofs.\n"
+                       "- [Desktop](ALIEN-OS-DESKTOP-GUIDE.md): 9 public (10 total) Lean 4.36.0 proofs.\n"
+                       "- [Whole](ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md): (9 public/total theorems).\n"
+                       "- [Fast](WHY-ALIEN-IS-FAST.md)\n")))
+         (_cl-b (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- **`make verify-os-ui`:**\n  - Verifies 2 modules (**9 public / 10 total** theorems).\n"))
+         (_mg-b (write-file (cat repo "/docs/MEDIA-GUIDE.md")
+                  "# Media\n\n- **9** public (**10** total) Lean 4 proofs.\n"))
+         (_wf-b (write-file (cat repo "/docs/WHY-ALIEN-IS-FAST.md")
+                  "# Fast\n\n- Zero-import decode-only Wasm32 SDK: backed by **9 public / 10 total** Lean 4 proofs.\n"))
+         (_dg-b (write-file (cat repo "/docs/ALIEN-OS-DESKTOP-GUIDE.md")
+                  "# Desktop\n\n  - **9** public theorems\n  - **10** total theorems\n"))
+         (_wd (write-file (cat repo "/docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md") "# Whole\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (eb (nth 2 r-bad))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains eb "README.md:3: stale bench/verify/media/ public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/README.md:5: stale bench/verify/media/ total theorem count '10' (live has 3)")
+                              (r13-contains eb "docs/README.md:6: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/README.md:7: stale AlienOS Whole-OS V1 public/total theorem count '9' (live has 2 public / 2 total)")
+                              (r13-contains eb "docs/cli-and-tooling.md:4: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/MEDIA-GUIDE.md:3: stale bench/verify/media/ total theorem count '10' (live has 3)")
+                              (r13-contains eb "docs/WHY-ALIEN-IS-FAST.md:3: stale bench/verify/media/ public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/ALIEN-OS-DESKTOP-GUIDE.md:3: stale AlienOS Desktop (verify-os-ui) public theorem count '9' (live has 2)")
+                              (r13-contains eb "docs/ALIEN-OS-DESKTOP-GUIDE.md:4: stale AlienOS Desktop (verify-os-ui) total theorem count '10' (live has 3)"))
+               "sync-doc-lean catches stale Mobile Media, AlienOS Desktop, and Whole-OS V1 counts"
+               (cat (nth 1 r-bad) eb)))
+         (_rm-o (write-file (cat repo "/README.md")
+                  "# Repo\n\n- [Media](docs/MEDIA-GUIDE.md), `2` public (`3` total) Lean 4 proofs.\n"))
+         (_dr-o (write-file (cat repo "/docs/README.md")
+                  (cat "# Docs\n\n- [Verify](verification-and-security.md)\n- [CLI](cli-and-tooling.md)\n"
+                       "- [Media](MEDIA-GUIDE.md): 2 public (3 total) Lean 4 proofs.\n"
+                       "- [Desktop](ALIEN-OS-DESKTOP-GUIDE.md): 2 public (3 total) Lean 4.36.0 proofs.\n"
+                       "- [Whole](ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md): (2 public/total theorems).\n"
+                       "- [Fast](WHY-ALIEN-IS-FAST.md)\n")))
+         (_cl-o (write-file (cat repo "/docs/cli-and-tooling.md")
+                  "# CLI\n\n- **`make verify-os-ui`:**\n  - Verifies 2 modules (**2 public / 3 total** theorems).\n"))
+         (_mg-o (write-file (cat repo "/docs/MEDIA-GUIDE.md")
+                  "# Media\n\n- **2** public (**3** total) Lean 4 proofs.\n"))
+         (_wf-o (write-file (cat repo "/docs/WHY-ALIEN-IS-FAST.md")
+                  "# Fast\n\n- Zero-import decode-only Wasm32 SDK: backed by **2 public / 3 total** Lean 4 proofs.\n"))
+         (_dg-o (write-file (cat repo "/docs/ALIEN-OS-DESKTOP-GUIDE.md")
+                  "# Desktop\n\n  - **2** public theorems\n  - **3** total theorems\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-lean passes when Mobile Media, AlienOS Desktop, and Whole-OS V1 counts match"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
 ;; Verify [CODE-HOME-LEAK] catches hardcoded /home/<user>/ and /Users/<user>/ paths in tools/scripts/ and tests/.
 (def- test-sync-code-home-leaks ((root str) (work str)) -> bool (!io !fs !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -2602,6 +2681,7 @@ theorem t2 : True := trivial
                  (test-sync-doc-dup-lines root work)
                  (test-sync-doc-verify-braces root work)
                  (test-sync-lean-cross-docs root work)
+                 (test-sync-lean-pillar-drift root work)
                  (test-sync-code-home-leaks root work)
                  (test-sync-x64-opcode-max root work)
                  (test-sync-bench-output-count root work)
