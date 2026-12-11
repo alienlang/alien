@@ -3752,6 +3752,12 @@ function xaAirLRtBuiltinEb(hn) {
     return [3n, 3n, "rt_ext_bytes_eq_str_at", null];
   } else if (al_equal(hn, "ext-bytes-cmp-str-range")) {
     return [4n, 4n, "rt_ext_bytes_cmp_str_range", null];
+  } else if (al_equal(hn, "ext-bytes-f32-dot-at")) {
+    return [4n, 4n, "rt_ext_bytes_f32_dot_at", null];
+  } else if (al_equal(hn, "ext-bytes-f32-l2-at")) {
+    return [4n, 4n, "rt_ext_bytes_f32_l2_at", null];
+  } else if (al_equal(hn, "ext-bytes-f32-dot-batch")) {
+    return [9n, 9n, "rt_b_ext_bytes_f32_dot_batch", null];
   } else {
     return null;
   }

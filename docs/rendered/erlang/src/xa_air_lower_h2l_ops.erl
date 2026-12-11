@@ -4412,14 +4412,32 @@ xa_air_h2l_lower_rt_number(Ins, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl,
 %% True for an `f64-vec-sum` / `f64-vec-dot` runtime call with a destination and val operands: it lowers through the
 %% raw-f64 entry (`xa-air-h2l-emit-f64v-red`), and the box-elision scan treats its result as an f64 box candidate.
 xa_air_h2l_f64v_red_p(Cname, Args, Dst, Valtbl) ->
-    ((not (Dst =:= nil orelse Dst =:= [])) andalso
-        (((Cname =:= "rt_b_f64_vec_sum") andalso
+    case (not (Dst =:= nil orelse Dst =:= [])) of
+        true ->
+            case ((Cname =:= "rt_b_f64_vec_sum") andalso
                 (xa_list_len(Args) =:= 2) andalso
-                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) orelse
-            ((Cname =:= "rt_b_f64_vec_dot") andalso
-                (xa_list_len(Args) =:= 3) andalso
-                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
-                (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")))).
+                (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val")) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case ((Cname =:= "rt_b_f64_vec_dot") andalso
+                        (xa_list_len(Args) =:= 3) andalso
+                        (xa_air_v_op_type(al_nth(1, Args), Valtbl) =:= "val") andalso
+                        (xa_air_v_op_type(al_nth(2, Args), Valtbl) =:= "val")) of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case ((Cname =:= "rt_ext_bytes_f32_dot_at") orelse (Cname =:= "rt_ext_bytes_f32_l2_at")) of
+                                true ->
+                                    case (xa_list_len(Args) =:= 5) of
+                                        true ->
+                                            xa_air_h2l_all_val_ops_p(al_cdr(Args), Valtbl);
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end
+                    end
+            end;
+        false -> nil
+    end.
 
 %% Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
 %% checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.

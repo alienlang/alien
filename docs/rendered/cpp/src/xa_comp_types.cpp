@@ -2615,6 +2615,27 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             } else {
               return int64_t{1};
             }
+          } else if (al_equal(argc, int64_t{4}) &&
+            al_truthy(xa_str_in(hn, "ext-bytes-f32-dot-at", "ext-bytes-f32-l2-at"))) {
+            if (al_equal(idx, int64_t{0})) {
+              return "ext-bytes";
+            } else if (al_equal(idx, int64_t{2})) {
+              return "f32-vec";
+            } else {
+              return int64_t{1};
+            }
+          } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "ext-bytes-f32-dot-batch")) {
+            if (al_equal(idx, int64_t{0})) {
+              return "f32-vec";
+            } else if (al_equal(idx, int64_t{1})) {
+              return "ext-bytes";
+            } else if (al_equal(idx, int64_t{5})) {
+              return "i32-vec";
+            } else if (al_equal(idx, int64_t{8})) {
+              return "f64-vec";
+            } else {
+              return int64_t{1};
+            }
           } else {
             return int64_t{0};
           }

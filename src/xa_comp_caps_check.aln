@@ -565,6 +565,7 @@
 (def xa-uq-ro-upd-idx (hn argc)
   (cond
     ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
+    ((and (equal argc 9) (equal hn "ext-bytes-f32-dot-batch")) 8)
     ((and (equal argc 9) (equal hn "u8-vec-png-unfilter-row")) 2)
     ((or (and (equal argc 8) (equal hn "u8-vec-byte-op"))
          (and (equal argc 6) (xa-str-in hn "i32-vec-vp8l-xform" "u8-vec-vp8-lpf"))) 1)
@@ -1081,7 +1082,7 @@
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
-                        (and (equal argc 4) (xa-str-in bhn "crc32c-u8-vec" "crc32-ieee-u8-vec" "adler32-update"))
+                        (and (equal argc 4) (xa-str-in bhn "crc32c-u8-vec" "crc32-ieee-u8-vec" "adler32-update" "ext-bytes-f32-dot-at" "ext-bytes-f32-l2-at"))
                         (and (equal argc 5) (xa-str-in bhn "fd-pwrite-u8" "fd-pwrite-u8-slice" "f32-vec-dot-at" "u8-vec-eq-range")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
                      ((>= (xa-uq-ro-upd-idx bhn argc) 0)

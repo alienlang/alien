@@ -830,6 +830,8 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
 pub fn xa_air_l_ro_upd_idx(bn: Val, argc: Val) -> Val {
     if ((argc == 8) && (bn == "f32-vec-dot-batch")) {
         7
+    } else if ((argc == 9) && (bn == "ext-bytes-f32-dot-batch")) {
+        8
     } else if ((argc == 9) && (bn == "u8-vec-png-unfilter-row")) {
         2
     } else if (((argc == 8) && (bn == "u8-vec-byte-op")) ||

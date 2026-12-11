@@ -3283,7 +3283,13 @@ def xa_air_l_rcc_known_f64_p(e, fpar, fn_sigs):
                                                                 al_equal(hn, "ffi-read-f32") or
                                                                 (
                                                                     al_equal(hn, "ffi-f64-dot-ptr") or
-                                                                    (al_equal(hn, "f32-vec-dot") or al_equal(hn, "f32-vec-dot-at"))
+                                                                    (
+                                                                        al_equal(hn, "f32-vec-dot") or
+                                                                        (
+                                                                            al_equal(hn, "f32-vec-dot-at") or
+                                                                            (al_equal(hn, "ext-bytes-f32-dot-at") or al_equal(hn, "ext-bytes-f32-l2-at"))
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )

@@ -1864,6 +1864,8 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             "vec"
         } else if ((rtn == "rt_b_f64_vec_ref") ||
             (rtn == "rt_b_f32_vec_ref") ||
+            (rtn == "rt_ext_bytes_f32_dot_at") ||
+            (rtn == "rt_ext_bytes_f32_l2_at") ||
             (rtn == "rt_ffi_read_f64") ||
             (rtn == "rt_ffi_read_f32") ||
             (rtn == "rt_ffi_f64_dot_ptr") ||

@@ -2458,7 +2458,10 @@
                 (equal (xa-air-v-op-type (nth 1 args) valtbl) "val"))
            (and (equal cname "rt_b_f64_vec_dot") (fx= (xa-list-len args) 3)
                 (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
-                (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")))))
+                (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
+           (and (or (equal cname "rt_ext_bytes_f32_dot_at") (equal cname "rt_ext_bytes_f32_l2_at"))
+                (fx= (xa-list-len args) 5)
+                (xa-air-h2l-all-val-ops-p (cdr args) valtbl)))))
 
 ;; Lower `f64-vec-sum` / `f64-vec-dot` through its raw-f64 runtime entry (`rt_b_f64_vec_sum_u` / `_dot_u`, the same
 ;; checks and charges): the result joins `f64-unbox-map`, and its box is built only when a boxed use remains.
