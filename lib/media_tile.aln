@@ -1,0 +1,1268 @@
+;;; lib/media_tile.aln -- Low-RAM streaming/tiled 48MP+ PNG & Baseline/Sequential JPEG decoder and fast media probe.
+;;; Pure (--caps none --strict-types), wasm32-clean, strictly isolated from decode-only roots.
+
+(module media_tile
+  (export MediaProbe mediaprobe-p make-mediaprobe
+          mediaprobe-format mediaprobe-width mediaprobe-height mediaprobe-channels
+          mediaprobe-bit-depth mediaprobe-interlaced mediaprobe-progressive mediaprobe-orientation
+          TileLimits tilelimits-p make-tilelimits tile-default-limits
+          tilelimits-max-input-bytes tilelimits-max-img-w tilelimits-max-img-h
+          tilelimits-max-roi-pixels tilelimits-max-roi-bytes tilelimits-max-working-bytes
+          tilelimits-max-work tilelimits-validate-tail
+          tile-png-scratch-bytes tile-jpeg-scratch-bytes
+          media-probe media-decode-region media-decode-strips)
+
+  (import result :as res)
+  (import media_tile_geom :as mtg)
+  (import media_frame :as mf)
+  (import media_exif_tiff :as mex)
+  (import deflate_stream :as ds)
+  (import png_unfilter :as pu)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_scan :as jscan)
+
+  ;; Header-only container probe descriptor (pure container facts; orientation 1..8, default 1).
+  (struct MediaProbe
+    (format sym)
+    (width i64)
+    (height i64)
+    (channels i64)
+    (bit-depth i64)
+    (interlaced bool)
+    (progressive bool)
+    (orientation i64))
+
+  ;; Resource and tail-validation limits for media-probe, media-decode-region, and media-decode-strips.
+  (struct TileLimits
+    (max-input-bytes i64)
+    (max-img-w i64)
+    (max-img-h i64)
+    (max-roi-pixels i64)
+    (max-roi-bytes i64)
+    (max-working-bytes i64)
+    (max-work i64)
+    (validate-tail bool))
+
+  ;; Default streaming/tiled limits: 64 MiB input, 32768x32768 image, 16 Mi px / 16 MiB ROI, 16 MiB scratch, 512M work.
+  (def tile-default-limits () -> TileLimits
+    (make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 nil))
+
+  ;; Audited PNG streaming working-memory ledger in bytes (2 scanlines + 64 B/span + 256 KiB fixed inflate/step tables).
+  (def tile-png-scratch-bytes ((iw i64) (store-bpp i64) (span-cnt i64)) -> i64
+    (fx+ (fx+ (fx* 2 (fx+ (fx* iw store-bpp) 1)) (fx* span-cnt 64)) 262144))
+
+  ;; Audited JPEG streaming working-memory ledger in bytes (3 i32 planes across 8*max-v+4 rows + 384 KiB DHT/MCU tables).
+  (def tile-jpeg-scratch-bytes ((iw i64) (max-v i64)) -> i64
+    (fx+ (fx* (fx+ iw 32) (fx* 12 (fx+ (fx* 8 max-v) 4))) 393216))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Common scalar, byte-order, and CRC-32 helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Freezes an affine !u8-vec into an immutable u8-vec.
+  (def- freeze-u8 ((v !u8-vec)) -> u8-vec v)
+
+  ;; Big-endian unsigned 16-bit integer at s[p..p+2).
+  (def- be16 ((s str) (p i64)) -> i64
+    (fxor (fxshl (byte s p) 8) (byte s (fx+ p 1))))
+
+  ;; Big-endian unsigned 32-bit integer at s[p..p+4).
+  (def- be32 ((s str) (p i64)) -> i64
+    (fxor (fxor (fxshl (byte s p) 24) (fxshl (byte s (fx+ p 1)) 16))
+          (fxor (fxshl (byte s (fx+ p 2)) 8) (byte s (fx+ p 3)))))
+
+  ;; Little-endian unsigned 16-bit integer at s[p..p+2).
+  (def- le16 ((s str) (p i64)) -> i64
+    (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+
+  ;; Little-endian unsigned 24-bit integer at s[p..p+3).
+  (def- le24 ((s str) (p i64)) -> i64
+    (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)) (fxshl (byte s (fx+ p 2)) 16)))
+
+  ;; Little-endian unsigned 32-bit integer at s[p..p+4).
+  (def- le32 ((s str) (p i64)) -> i64
+    (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
+          (fxor (fxshl (byte s (fx+ p 2)) 16) (fxshl (byte s (fx+ p 3)) 24))))
+
+  ;; Signed 32-bit little-endian integer at s[p..p+4).
+  (def- le32s ((s str) (p i64)) -> i64
+    (let ((u (le32 s p)))
+      (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+  ;; Validates TileLimits ceilings and caller input size before any container parsing.
+  (def- check-limits-input ((data str) (lim TileLimits)) -> (res/Result i64 str)
+    (let ((n (len data))
+          (mi (tilelimits-max-input-bytes lim))
+          (mw (tilelimits-max-img-w lim))
+          (mh (tilelimits-max-img-h lim))
+          (mwb (tilelimits-max-working-bytes lim))
+          (mwrk (tilelimits-max-work lim)))
+      (cond
+        ((or (fx< mi 1) (fx> mi 67108864)) (res/Err "tile: invalid max-input-bytes limit"))
+        ((or (fx< mw 1) (fx> mw 32768) (fx< mh 1) (fx> mh 32768)) (res/Err "tile: invalid max-img dimension limit"))
+        ((or (fx< mwb 0) (fx> mwb 67108864)) (res/Err "tile: invalid max-working-bytes limit"))
+        ((fx< mwrk 1) (res/Err "tile: invalid max-work limit"))
+        ((fx> n mi) (res/Err "tile: input exceeds max-input-bytes"))
+        (t (res/Ok n)))))
+
+  ;; Computes one CRC-32 lookup table entry for byte i via 8 polynomial shifts (0xEDB88320).
+  (def- crc32-entry ((c i64) (b i64)) -> i64
+    (if (fx>= b 8)
+      c
+      (let ((c1 (if (fx= (fxand c 1) 1) (fxxor (fxshr c 1) 3988292384) (fxshr c 1))))
+        (crc32-entry c1 (fx+ b 1)))))
+
+  ;; Builds the 256-entry IEEE 802.3 CRC-32 lookup table.
+  (def- make-crc32-tab ((v !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i 256) v (make-crc32-tab (i64-vec-set v i (crc32-entry i 0)) (fx+ i 1))))
+
+  ;; Updates running CRC-32 state across s[pos..end) using precomputed 256-entry table.
+  (def- crc32-range ((tab i64-vec) (s str) (pos i64) (end i64) (c i64)) -> i64
+    (if (fx>= pos end)
+      c
+      (let ((idx (fxand (fxxor c (byte s pos)) 255)))
+        (crc32-range tab s (fx+ pos 1) end (fxxor (fxshr c 8) (i64-vec-ref tab idx))))))
+
+  ;; Computes IEEE 802.3 CRC-32 over s[start..end).
+  (def- crc32-slice ((tab i64-vec) (s str) (start i64) (end i64)) -> i64
+    (fxxor (crc32-range tab s start end 4294967295) 4294967295))
+
+  ;; True iff s begins with the 8-byte PNG signature.
+  (def- png-sig? ((s str)) -> bool
+    (and (fx>= (len s) 8)
+         (fx= (byte s 0) 137) (fx= (byte s 1) 80) (fx= (byte s 2) 78) (fx= (byte s 3) 71)
+         (fx= (byte s 4) 13) (fx= (byte s 5) 10) (fx= (byte s 6) 26) (fx= (byte s 7) 10)))
+
+  ;; True iff s begins with the 2-byte JPEG SOI marker.
+  (def- jpeg-sig? ((s str)) -> bool
+    (and (fx>= (len s) 2) (fx= (byte s 0) 255) (fx= (byte s 1) 216)))
+
+  ;; True iff s begins with a WebP RIFF header ("RIFF....WEBP").
+  (def- webp-sig? ((s str)) -> bool
+    (and (fx>= (len s) 12) (string-eq-at s 0 "RIFF") (string-eq-at s 8 "WEBP")))
+
+  ;; True iff s begins with a GIF87a or GIF89a header.
+  (def- gif-sig? ((s str)) -> bool
+    (and (fx>= (len s) 6) (or (string-eq-at s 0 "GIF87a") (string-eq-at s 0 "GIF89a"))))
+
+  ;; True iff s begins with a BMP "BM" signature.
+  (def- bmp-sig? ((s str)) -> bool
+    (and (fx>= (len s) 2) (fx= (byte s 0) 66) (fx= (byte s 1) 77)))
+
+  ;; True iff (ct, bd) is a valid PNG color-type / bit-depth pair per ISO/IEC 15948.
+  (def- png-valid-ct-bd? ((ct i64) (bd i64)) -> bool
+    (cond
+      ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 2) (or (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
+      ((fx= ct 4) (or (fx= bd 8) (fx= bd 16)))
+      ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
+      (t nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Header-only media-probe across PNG, JPEG, WebP, GIF, and BMP
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scans PNG pre-IDAT chunks for tRNS and eXIf orientation, bounded by chunk count and rem-work.
+  (def- probe-png-chunks ((data str) (n i64) (pos i64) (ct i64) (has-trns bool) (ori i64)
+                          (chunks i64) (rw i64)) -> (res/Result (pair bool i64) str)
+    (cond
+      ((fx>= pos n) (res/Ok (cons has-trns ori)))
+      ((fx>= chunks 65536) (res/Err "tile: too many PNG chunks in probe"))
+      ((fx< rw 12) (res/Err "tile: work budget exceeded"))
+      ((fx> (fx+ pos 12) n) (res/Err "tile: truncated PNG chunk"))
+      (t (let* ((clen (be32 data pos))
+                (off (fx+ pos 8))
+                (end (fx+ off clen))
+                (nxt (fx+ end 4)))
+           (cond
+             ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (res/Err "tile: truncated PNG chunk"))
+             ((or (string-eq-at data (fx+ pos 4) "IDAT") (string-eq-at data (fx+ pos 4) "IEND"))
+              (res/Ok (cons has-trns ori)))
+             ((string-eq-at data (fx+ pos 4) "tRNS")
+              (let ((tr (if (fx= ct 3) (fx> clen 0) t)))
+                (probe-png-chunks data n nxt ct (or has-trns tr) ori (fx+ chunks 1) (fx- rw 12))))
+             ((and (string-eq-at data (fx+ pos 4) "eXIf") (fx= ori 0))
+              (let ((o1 (match (mex/exif-parse-tiff-orientation-opt data off clen)
+                          ((res/Ok o) o)
+                          ((res/Err _) 0))))
+                (probe-png-chunks data n nxt ct has-trns o1 (fx+ chunks 1) (fx- rw 12))))
+             (t (probe-png-chunks data n nxt ct has-trns ori (fx+ chunks 1) (fx- rw 12))))))))
+
+  ;; Probes PNG header (IHDR + pre-IDAT tRNS/eXIf) returning pinned (channels, bit-depth) descriptor.
+  (def- probe-png ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
+    (if (or (fx< n 33) (not (string-eq-at data 12 "IHDR")) (not (fx= (be32 data 8) 13)))
+      (res/Err "tile: invalid PNG IHDR header")
+      (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
+            (ct (byte data 25)) (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
+        (cond
+          ((or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim)))
+           (res/Err "tile: PNG dimensions out of bounds"))
+          ((or (not (png-valid-ct-bd? ct bd)) (not (fx= cm 0)) (not (fx= fm 0)) (not (or (fx= im 0) (fx= im 1))))
+           (res/Err "tile: invalid PNG IHDR parameters"))
+          (t (match (probe-png-chunks data n 33 ct nil 0 1 (tilelimits-max-work lim))
+               ((res/Err e) (res/Err e))
+               ((res/Ok pr)
+                (let* ((tr (car pr))
+                       (ori (if (fx> (cdr pr) 0) (cdr pr) 1))
+                       (ch (cond ((fx= ct 0) (if tr 2 1))
+                                 ((fx= ct 2) (if tr 4 3))
+                                 ((fx= ct 3) (if tr 4 3))
+                                 ((fx= ct 4) 2)
+                                 (t 4)))
+                       (obd (if (fx= ct 3) 8 bd)))
+                  (res/Ok (make-mediaprobe 'png w h ch obd (fx= im 1) nil ori))))))))))
+
+  ;; Skips repeated 0xFF bytes in JPEG probe header while charging rem-work.
+  (def- probe-jpg-skip-ff ((data str) (n i64) (pos i64) (rw i64)) -> (values i64 i64 i64)
+    (cond
+      ((fx>= pos n) (values -1 pos rw))
+      ((fx< rw 1) (values -3 pos 0))
+      (t (let ((b (byte data pos)) (rw1 (fx- rw 1)))
+           (cond
+             ((fx= b 255) (probe-jpg-skip-ff data n (fx+ pos 1) rw1))
+             ((fx= b 0) (values -2 pos rw1))
+             (t (values b (fx+ pos 1) rw1)))))))
+
+  ;; Scans pre-SOS JPEG markers for SOF0/SOF1/SOF2 and first APP1 EXIF orientation.
+  (def- probe-jpeg-loop ((data str) (n i64) (pos i64) (lim TileLimits) (has-sof bool)
+                         (w i64) (h i64) (nf i64) (prog bool) (ori i64) (segs i64)
+                         (rw i64)) -> (res/Result MediaProbe str)
+    (cond
+      ((fx>= pos n)
+       (if has-sof (res/Ok (make-mediaprobe 'jpeg w h nf 8 nil prog (if (fx> ori 0) ori 1)))
+         (res/Err "tile: missing JPEG SOF header")))
+      ((fx< rw 1) (res/Err "tile: work budget exceeded"))
+      ((not (fx= (byte data pos) 255)) (res/Err "tile: expected JPEG marker prefix 0xFF"))
+      (t (bind ((mk i64) (p1 i64) (rw1 i64)) (probe-jpg-skip-ff data n (fx+ pos 1) (fx- rw 1))
+           (cond
+             ((fx= mk -3) (res/Err "tile: work budget exceeded"))
+             ((fx= mk -1) (res/Err "tile: unexpected end of JPEG header"))
+             ((fx= mk -2) (res/Err "tile: invalid JPEG marker"))
+             ((or (fx= mk 217) (fx= mk 218))
+              (if has-sof (res/Ok (make-mediaprobe 'jpeg w h nf 8 nil prog (if (fx> ori 0) ori 1)))
+                (res/Err "tile: missing JPEG SOF header")))
+             ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
+              (probe-jpeg-loop data n p1 lim has-sof w h nf prog ori segs rw1))
+             ((or (fx= mk 195) (fx= mk 199) (fx= mk 203) (fx= mk 207)
+                  (fx= mk 201) (fx= mk 202) (fx= mk 204)
+                  (fx= mk 197) (fx= mk 198) (fx= mk 205) (fx= mk 206) (fx= mk 222))
+              (res/Err "tile: unsupported JPEG SOF marker"))
+             ((fx> (fx+ p1 2) n) (res/Err "tile: truncated JPEG segment"))
+             ((fx< rw1 2) (res/Err "tile: work budget exceeded"))
+             (t (let ((slen (be16 data p1)))
+                  (cond
+                    ((or (fx< slen 2) (fx> (fx+ p1 slen) n)) (res/Err "tile: invalid JPEG segment length"))
+                    ((fx< rw1 slen) (res/Err "tile: work budget exceeded"))
+                    (t (let ((off (fx+ p1 2)) (end (fx+ p1 slen)) (rw2 (fx- rw1 slen)))
+                         (cond
+                           ((or (fx= mk 192) (fx= mk 193) (fx= mk 194))
+                            (if (fx< (fx- end off) 6)
+                              (res/Err "tile: truncated JPEG SOF")
+                              (let ((prec (byte data off)) (sh (be16 data (fx+ off 1)))
+                                    (sw (be16 data (fx+ off 3))) (snf (byte data (fx+ off 5))))
+                                (cond
+                                  ((not (fx= prec 8)) (res/Err "tile: unsupported JPEG sample precision"))
+                                  ((or (fx< sw 1) (fx> sw (tilelimits-max-img-w lim))
+                                       (fx< sh 1) (fx> sh (tilelimits-max-img-h lim)))
+                                   (res/Err "tile: JPEG dimensions out of bounds"))
+                                  ((not (or (fx= snf 1) (fx= snf 3) (fx= snf 4)))
+                                   (res/Err "tile: unsupported JPEG component count"))
+                                  ((not (fx= (fx- end off) (fx+ 6 (fx* 3 snf))))
+                                   (res/Err "tile: invalid JPEG SOF length"))
+                                  (t (probe-jpeg-loop data n end lim t sw sh snf (fx= mk 194) ori
+                                                      (fx+ segs 1) rw2))))))
+                           ((and (fx= mk 225) (fx= ori 0) (fx<= segs 256) (fx<= end 1048576))
+                            (let ((o1 (jcol/parse-exif-orientation data off end)))
+                              (probe-jpeg-loop data n end lim has-sof w h nf prog o1 (fx+ segs 1) rw2)))
+                           (t (probe-jpeg-loop data n end lim has-sof w h nf prog ori (fx+ segs 1) rw2)))))))))))))
+
+  ;; Walks WebP VP8X RIFF chunks (<= 65,536) to locate image chunk kind (VP8 /VP8L) and EXIF orientation.
+  (def- probe-webp-vp8x-chunks ((data str) (riff-end i64) (pos i64) (img-fmt sym) (ori i64)
+                                (chunks i64) (rw i64)) -> (res/Result (pair sym i64) str)
+    (cond
+      ((fx>= pos riff-end) (res/Ok (cons img-fmt ori)))
+      ((fx>= chunks 65536) (res/Err "tile: too many WebP chunks"))
+      ((fx< rw 8) (res/Err "tile: work budget exceeded"))
+      ((fx> (fx+ pos 8) riff-end) (res/Err "tile: truncated WebP chunk"))
+      (t (let* ((clen (le32 data (fx+ pos 4)))
+                (off (fx+ pos 8))
+                (padded (fx+ clen (fxand clen 1)))
+                (nxt (fx+ off padded)))
+           (if (or (fx< clen 0) (fx> nxt riff-end))
+             (res/Err "tile: truncated WebP chunk")
+             (let* ((f1 (cond
+                          ((not (eq img-fmt 'none)) img-fmt)
+                          ((string-eq-at data pos "VP8L") 'webp-ll)
+                          ((string-eq-at data pos "VP8 ") 'webp-vp8)
+                          (t 'none)))
+                    (o1 (if (and (fx= ori 0) (string-eq-at data pos "EXIF"))
+                          (let ((eo (if (and (fx>= clen 6) (string-eq-at data off "Exif")
+                                             (fx= (byte data (fx+ off 4)) 0) (fx= (byte data (fx+ off 5)) 0))
+                                      (fx+ off 6) off))
+                                (el (if (and (fx>= clen 6) (string-eq-at data off "Exif")
+                                             (fx= (byte data (fx+ off 4)) 0) (fx= (byte data (fx+ off 5)) 0))
+                                      (fx- clen 6) clen)))
+                            (match (mex/exif-parse-tiff-orientation-opt data eo el)
+                              ((res/Ok o) o)
+                              ((res/Err _) 0)))
+                          ori)))
+               (probe-webp-vp8x-chunks data riff-end nxt f1 o1 (fx+ chunks 1) (fx- rw 8))))))))
+
+  ;; Probes WebP RIFF container (VP8 , VP8L, VP8X still, and VP8X animation).
+  (def- probe-webp ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
+    (if (fx< n 20)
+      (res/Err "tile: truncated WebP header")
+      (let* ((rlen (le32 data 4))
+             (riff-end (fx+ 8 rlen)))
+        (if (or (fx< rlen 12) (fx> riff-end n))
+          (res/Err "tile: invalid WebP RIFF size")
+          (let ((clen (le32 data 16)))
+            (cond
+              ((string-eq-at data 12 "VP8 ")
+               (if (or (fx< clen 10) (fx> (fx+ 20 clen) riff-end)
+                       (not (fx= (fxand (byte data 20) 1) 0))
+                       (not (fx= (byte data 23) 157)) (not (fx= (byte data 24) 1)) (not (fx= (byte data 25) 42)))
+                 (res/Err "tile: invalid WebP VP8 keyframe header")
+                 (let ((w (fxand (le16 data 26) 16383)) (h (fxand (le16 data 28) 16383)))
+                   (if (or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim)))
+                     (res/Err "tile: WebP dimensions out of bounds")
+                     (res/Ok (make-mediaprobe 'webp-vp8 w h 3 8 nil nil 1))))))
+              ((string-eq-at data 12 "VP8L")
+               (if (or (fx< clen 5) (fx> (fx+ 20 clen) riff-end) (not (fx= (byte data 20) 47)))
+                 (res/Err "tile: invalid WebP VP8L header")
+                 (let* ((bits (le32 data 21))
+                        (w (fx+ (fxand bits 16383) 1))
+                        (h (fx+ (fxand (fxshr bits 14) 16383) 1))
+                        (alpha (not (fx= (fxand (fxshr bits 28) 1) 0))))
+                   (if (or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim)))
+                     (res/Err "tile: WebP dimensions out of bounds")
+                     (res/Ok (make-mediaprobe 'webp-ll w h (if alpha 4 3) 8 nil nil 1))))))
+              ((string-eq-at data 12 "VP8X")
+               (if (or (fx< clen 10) (fx> (fx+ 20 clen) riff-end))
+                 (res/Err "tile: invalid WebP VP8X header")
+                 (let* ((flags (byte data 20))
+                        (anim (not (fx= (fxand flags 2) 0)))
+                        (alpha (not (fx= (fxand flags 16) 0)))
+                        (w (fx+ (le24 data 24) 1))
+                        (h (fx+ (le24 data 27) 1))
+                        (nxt (fx+ 20 (fx+ clen (fxand clen 1)))))
+                   (if (or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim)))
+                     (res/Err "tile: WebP dimensions out of bounds")
+                     (match (probe-webp-vp8x-chunks data riff-end nxt 'none 0 1 (tilelimits-max-work lim))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok pr)
+                         (let ((ori (if (fx> (cdr pr) 0) (cdr pr) 1)))
+                           (cond
+                             (anim
+                              (res/Ok (make-mediaprobe 'webp-anim w h 4 8 nil nil ori)))
+                             ((eq (car pr) 'none)
+                              (res/Err "tile: WebP VP8X missing image chunk"))
+                             (t
+                              (res/Ok (make-mediaprobe (car pr) w h (if alpha 4 3) 8 nil nil ori)))))))))))
+              (t (res/Err "tile: unsupported WebP chunk"))))))))
+
+  ;; Probes GIF header (logical screen dimensions -> channels=4, bit-depth=8).
+  (def- probe-gif ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
+    (if (fx< n 13)
+      (res/Err "tile: truncated GIF header")
+      (let ((w (le16 data 6)) (h (le16 data 8)))
+        (if (or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim)))
+          (res/Err "tile: GIF dimensions out of bounds")
+          (res/Ok (make-mediaprobe 'gif w h 4 8 nil nil 1))))))
+
+  ;; Probes BMP header (CORE/INFO/V4/V5 DIB -> channels = 4 if bpp==32 else 3, bit-depth=8).
+  (def- probe-bmp ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
+    (if (fx< n 26)
+      (res/Err "tile: truncated BMP header")
+      (let ((dib (le32 data 14)))
+        (cond
+          ((fx= dib 12)
+           (let ((w (le16 data 18)) (h (le16 data 20)) (bpp (le16 data 24)))
+             (if (or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim))
+                     (not (or (fx= bpp 1) (fx= bpp 4) (fx= bpp 8) (fx= bpp 24))))
+               (res/Err "tile: invalid BMP header")
+               (res/Ok (make-mediaprobe 'bmp w h 3 8 nil nil 1)))))
+          ((and (fx>= dib 40) (fx>= n 30))
+           (let* ((w (le32s data 18))
+                  (hr (le32s data 22))
+                  (h (if (fx< hr 0) (fx- 0 hr) hr))
+                  (bpp (le16 data 28)))
+             (if (or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim))
+                     (not (or (fx= bpp 1) (fx= bpp 4) (fx= bpp 8) (fx= bpp 16) (fx= bpp 24) (fx= bpp 32))))
+               (res/Err "tile: invalid BMP header")
+               (res/Ok (make-mediaprobe 'bmp w h (if (fx= bpp 32) 4 3) 8 nil nil 1)))))
+          (t (res/Err "tile: unsupported BMP DIB header"))))))
+
+  ;; Fast header-only container probe supporting PNG, JPEG, WebP, GIF, and BMP.
+  (def media-probe ((data str) (lim TileLimits)) -> (res/Result MediaProbe str)
+    (match (check-limits-input data lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (cond
+         ((png-sig? data) (probe-png data n lim))
+         ((jpeg-sig? data)
+          (if (fx< n 4)
+            (res/Err "tile: truncated JPEG header")
+            (probe-jpeg-loop data n 2 lim nil 0 0 0 nil 0 0 (fx- (tilelimits-max-work lim) 2))))
+         ((webp-sig? data) (probe-webp data n lim))
+         ((gif-sig? data) (probe-gif data n lim))
+         ((bmp-sig? data) (probe-bmp data n lim))
+         (t (res/Err "tile: unrecognized image format"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PNG streaming decoder (non-interlaced 8-bit Gray/RGB/Palette8/RGBA)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parsed PNG streaming header + collected IDAT byte slices.
+  (struct PngTileHdr
+    (w i64)
+    (h i64)
+    (ct i64)
+    (store-bpp i64)
+    (out-bpp i64)
+    (out-fmt sym)
+    (has-plte bool)
+    (plte u8-vec)
+    (plte-n i64)
+    (has-trns bool)
+    (trns u8-vec)
+    (idats (list (pair i64 i64)))
+    (idat-cnt i64)
+    (rem-work i64))
+
+  ;; Copies n bytes from str s[off..off+n) into fresh u8-vec dst.
+  (def- copy-str-u8 ((s str) (off i64) (n i64) (dst !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i n) (freeze-u8 dst) (copy-str-u8 s off n (u8-vec-set dst i (byte s (fx+ off i))) (fx+ i 1))))
+
+  ;; Verifies chunk CRC-32 over data[pos+4 .. pos+8+clen) against stored CRC at data[pos+8+clen..+4).
+  (def- png-crc-ok? ((ctab i64-vec) (data str) (pos i64) (clen i64)) -> bool
+    (let ((want (be32 data (fx+ (fx+ pos 8) clen)))
+          (got (crc32-slice ctab data (fx+ pos 4) (fx+ (fx+ pos 8) clen))))
+      (fx= want got)))
+
+  ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while charging rem-work.
+  (def- png-scan-chunks ((ctab i64-vec) (data str) (n i64) (pos i64) (hdr PngTileHdr) (val-tail bool)
+                         (idat-st i64) (rev-idats (list (pair i64 i64))) (cnt i64)
+                         (rw i64)) -> (res/Result PngTileHdr str)
+    (cond
+      ((fx>= pos n) (res/Err "tile: PNG missing IEND chunk"))
+      ((fx< rw 12) (res/Err "tile: work budget exceeded"))
+      ((fx> (fx+ pos 12) n) (res/Err "tile: truncated PNG chunk"))
+      (t (let* ((clen (be32 data pos))
+                (off (fx+ pos 8))
+                (end (fx+ off clen))
+                (nxt (fx+ end 4))
+                (rw1 (fx- rw 12)))
+           (cond
+             ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (res/Err "tile: truncated PNG chunk"))
+             ((string-eq-at data (fx+ pos 4) "IEND")
+              (cond
+                ((not (fx= clen 0)) (res/Err "tile: invalid PNG IEND length"))
+                ((and val-tail (not (png-crc-ok? ctab data pos clen))) (res/Err "tile: invalid PNG IEND CRC"))
+                ((fx<= cnt 0) (res/Err "tile: PNG missing IDAT chunk"))
+                ((and (fx= (pngtilehdr-ct hdr) 3) (not (pngtilehdr-has-plte hdr)))
+                 (res/Err "tile: indexed PNG missing PLTE chunk"))
+                (t (res/Ok (pngtilehdr-with-rem-work
+                             (pngtilehdr-with-idat-cnt
+                               (pngtilehdr-with-idats hdr (reverse rev-idats)) cnt)
+                             rw1)))))
+             ((string-eq-at data (fx+ pos 4) "IDAT")
+              (cond
+                ((fx= idat-st 2) (res/Err "tile: non-contiguous PNG IDAT chunks"))
+                ((fx>= cnt 16384) (res/Err "tile: PNG exceeds 16384 IDAT chunk limit"))
+                ((and val-tail (fx< rw1 clen)) (res/Err "tile: work budget exceeded"))
+                ((and val-tail (not (png-crc-ok? ctab data pos clen))) (res/Err "tile: invalid PNG IDAT CRC"))
+                (t (let ((rw2 (if val-tail (fx- rw1 clen) rw1)))
+                     (png-scan-chunks ctab data n nxt hdr val-tail 1
+                                      (cons (cons off end) rev-idats) (fx+ cnt 1) rw2)))))
+             ((string-eq-at data (fx+ pos 4) "PLTE")
+              (cond
+                ((pngtilehdr-has-plte hdr) (res/Err "tile: duplicate PNG PLTE chunk"))
+                ((fx> idat-st 0) (res/Err "tile: PNG PLTE after IDAT"))
+                ((fx= (pngtilehdr-ct hdr) 0) (res/Err "tile: PLTE forbidden for grayscale PNG"))
+                ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0)))
+                 (res/Err "tile: invalid PNG PLTE length"))
+                ((fx< rw1 clen) (res/Err "tile: work budget exceeded"))
+                ((not (png-crc-ok? ctab data pos clen)) (res/Err "tile: invalid PNG PLTE CRC"))
+                (t (let* ((pv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
+                          (h1 (pngtilehdr-with-plte-n (pngtilehdr-with-plte (pngtilehdr-with-has-plte hdr t) pv)
+                                                      (fx/ clen 3))))
+                     (png-scan-chunks ctab data n nxt h1 val-tail idat-st rev-idats cnt (fx- rw1 clen))))))
+             ((string-eq-at data (fx+ pos 4) "tRNS")
+              (let ((ct (pngtilehdr-ct hdr)))
+                (cond
+                  ((not (fx= ct 3)) (res/Err "tile: non-palette PNG tRNS unsupported in streaming mode"))
+                  ((pngtilehdr-has-trns hdr) (res/Err "tile: duplicate PNG tRNS chunk"))
+                  ((fx> idat-st 0) (res/Err "tile: PNG tRNS after IDAT"))
+                  ((not (pngtilehdr-has-plte hdr)) (res/Err "tile: PNG tRNS before PLTE"))
+                  ((fx> clen (pngtilehdr-plte-n hdr)) (res/Err "tile: PNG tRNS exceeds PLTE entries"))
+                  ((fx< rw1 clen) (res/Err "tile: work budget exceeded"))
+                  ((not (png-crc-ok? ctab data pos clen)) (res/Err "tile: invalid PNG tRNS CRC"))
+                  ((fx= clen 0) (png-scan-chunks ctab data n nxt hdr val-tail idat-st rev-idats cnt rw1))
+                  (t (let* ((tv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
+                            (h1 (pngtilehdr-with-out-fmt
+                                  (pngtilehdr-with-out-bpp
+                                    (pngtilehdr-with-trns (pngtilehdr-with-has-trns hdr t) tv) 4) 'rgba8)))
+                       (png-scan-chunks ctab data n nxt h1 val-tail idat-st rev-idats cnt (fx- rw1 clen)))))))
+             (t (let ((nst (if (fx= idat-st 1) 2 idat-st)))
+                  (png-scan-chunks ctab data n nxt hdr val-tail nst rev-idats cnt rw1))))))))
+
+  ;; Parses PNG header and validates streaming matrix (non-interlaced 8-bit Gray/RGB/Pal8/RGBA).
+  (def- png-parse-tile-hdr ((data str) (n i64) (lim TileLimits)) -> (res/Result PngTileHdr str)
+    (let ((ctab (make-crc32-tab (i64-vec-make 256 0) 0))
+          (rw0 (tilelimits-max-work lim)))
+      (cond
+        ((or (fx< n 33) (not (string-eq-at data 12 "IHDR")) (not (fx= (be32 data 8) 13)))
+         (res/Err "tile: invalid PNG IHDR header"))
+        ((fx< rw0 33) (res/Err "tile: work budget exceeded"))
+        ((not (png-crc-ok? ctab data 8 13)) (res/Err "tile: invalid PNG IHDR CRC"))
+        (t (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
+                 (ct (byte data 25)) (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
+             (cond
+               ((or (fx< w 1) (fx> w (tilelimits-max-img-w lim)) (fx< h 1) (fx> h (tilelimits-max-img-h lim)))
+                (res/Err "tile: PNG dimensions out of bounds"))
+               ((not (fx= im 0)) (res/Err "tile: interlaced PNG unsupported in streaming mode"))
+               ((not (fx= bd 8)) (res/Err "tile: non-8-bit PNG unsupported in streaming mode"))
+               ((or (not (fx= cm 0)) (not (fx= fm 0))) (res/Err "tile: invalid PNG compression or filter method"))
+               ((fx= ct 4) (res/Err "tile: GrayAlpha PNG unsupported in streaming mode"))
+               ((not (or (fx= ct 0) (fx= ct 2) (fx= ct 3) (fx= ct 6)))
+                (res/Err "tile: unsupported PNG color type"))
+               (t (let* ((sbpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) 1) (t 4)))
+                         (obpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) 3) (t 4)))
+                         (ofmt (cond ((fx= ct 0) 'gray8) ((fx= ct 2) 'rgb8) ((fx= ct 3) 'rgb8) (t 'rgba8)))
+                         (h0 (make-pngtilehdr w h ct sbpp obpp ofmt nil (u8-vec-make 0 0) 0 nil
+                                              (u8-vec-make 0 0) nil 0 (fx- rw0 33))))
+                    (png-scan-chunks ctab data n 33 h0 (tilelimits-validate-tail lim) 0 nil 0 (fx- rw0 33))))))))))
+
+  ;; Validates every palette index in scanline buf[base..base+iw) is < plte-n.
+  (def- check-pal-row ((buf &u8-vec) (base i64) (i i64) (iw i64) (pn i64)) -> bool
+    (cond
+      ((fx>= i iw) t)
+      ((fx>= (u8-vec-ref buf (fx+ base i)) pn) nil)
+      (t (check-pal-row buf base (fx+ i 1) iw pn))))
+
+  ;; Expands palette8 pixels [rx..rx+rw) from unfiltered row buf[base..] into affine dst[doff..).
+  (def- expand-pal-roi ((buf &u8-vec) (base i64) (plte u8-vec) (trns u8-vec) (has-trns bool)
+                        (rx i64) (i i64) (rw i64) (dst !u8-vec) (doff i64)) -> !u8-vec
+    (if (fx>= i rw)
+      dst
+      (let* ((idx (u8-vec-ref buf (fx+ base (fx+ rx i))))
+             (p3 (fx* idx 3))
+             (r (u8-vec-ref plte p3))
+             (g (u8-vec-ref plte (fx+ p3 1)))
+             (b (u8-vec-ref plte (fx+ p3 2)))
+             ((d1 !u8-vec) (u8-vec-set dst doff r))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) g))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) b)))
+        (if has-trns
+          (let ((a (if (fx< idx (u8-vec-len trns)) (u8-vec-ref trns idx) 255)))
+            (expand-pal-roi buf base plte trns t rx (fx+ i 1) rw (u8-vec-set d3 (fx+ doff 3) a) (fx+ doff 4)))
+          (expand-pal-roi buf base plte trns nil rx (fx+ i 1) rw d3 (fx+ doff 3))))))
+
+  ;; Copies bytes from str s[0..k) into affine !u8-vec dst[off..off+k).
+  (def- copy-str-into-u8 ((s str) (k i64) (dst !u8-vec) (off i64)) -> !u8-vec
+    (if (fx<= k 0) dst (u8-vec-copy-str dst off s)))
+
+  ;; Computes upfront PNG dynamic-block work reservation (max_blocks + 64 + 2) * 2048, or (cons -1 0) if rw insufficient.
+  (def- png-zlib-reserve ((hdr PngTileHdr)) -> (pair i64 i64)
+    (let* ((rb (fx* (pngtilehdr-w hdr) (pngtilehdr-store-bpp hdr)))
+           (exp-bytes (fx* (pngtilehdr-h hdr) (fx+ 1 rb)))
+           (rw (pngtilehdr-rem-work hdr)))
+      (if (fx< rw (fx* 67 2048))
+        (cons -1 0)
+        (let* ((raw-mb (fx/ (fx- rw (fx* 66 2048)) 4096))
+               (cap-mb (fx+ 1 (fx/ exp-bytes 1024)))
+               (max-blks (imin (imax 1 raw-mb) cap-mb))
+               (reserve (fx* (fx+ (fx+ max-blks 64) 2) 2048)))
+          (if (fx< rw reserve) (cons -1 0) (cons max-blks (fx- rw reserve)))))))
+
+  ;; Drains remaining zlib stream after the last scanline (verifying exact length and Adler-32 trailer).
+  (def- png-drain-zlib-tail ((zs ds/ZlibStream) (rw i64)) -> (res/Result i64 str)
+    (let ((st0 (ds/zlib-stream-out zs)))
+      (cond
+        ((fx= (ds/zlibstep-status st0) 1) (res/Ok rw))
+        ((fx= (ds/zlibstep-status st0) -1) (res/Err (ds/zlibstep-err-msg st0)))
+        ((fx< rw 2) (res/Err "tile: work budget exceeded"))
+        (t (let* ((sc (imin 16384 (fxshr rw 1)))
+                  ((zs1 ds/ZlibStream) (ds/zlib-stream-step! zs sc 1))
+                  (st (ds/zlib-stream-out zs1))
+                  (code (ds/zlibstep-status st))
+                  (prod (ds/zlibstep-produced st))
+                  (rw1 (fx- rw (fx+ (ds/zlibstep-consumed st) prod))))
+             (cond
+               ((fx= code -1) (res/Err (ds/zlibstep-err-msg st)))
+               ((fx< rw1 0) (res/Err "tile: work budget exceeded"))
+               ((fx> prod 0) (res/Err "tile: excess PNG scanline data"))
+               ((fx= code 1) (res/Ok rw1))
+               (t (png-drain-zlib-tail zs1 rw1))))))))
+
+  ;; Copies n bytes from borrowed &u8-vec src[soff..soff+n) into affine dst[doff..doff+n).
+  (def- copy-borrowed-u8 ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      dst
+      (copy-borrowed-u8 src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+  ;; Copies ROI pixels [rx..rx+rw) of unfiltered row pp[cur-off..] into dst at doff.
+  (def- png-copy-roi-row ((pp &u8-vec) (cur-off i64) (hdr PngTileHdr) (rx i64) (rw i64)
+                          (dst !u8-vec) (doff i64)) -> !u8-vec
+    (if (fx= (pngtilehdr-ct hdr) 3)
+      (expand-pal-roi pp cur-off (pngtilehdr-plte hdr) (pngtilehdr-trns hdr) (pngtilehdr-has-trns hdr)
+                      rx 0 rw dst doff)
+      (let ((sbpp (pngtilehdr-store-bpp hdr)))
+        (copy-borrowed-u8 pp (fx+ cur-off (fx* rx sbpp)) dst doff 0 (fx* rw sbpp)))))
+
+  ;; Streams PNG scanlines for ROI [rx..rx+rw) x [ry..ry+rh), stopping at ry+rh unless validate-tail=t.
+  (def- png-region-loop ((zs ds/ZlibStream) (hdr PngTileHdr) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                         (stop-y i64) (val-tail bool) (y i64) (fill i64) (rb i64) (rw i64)
+                         (raw !u8-vec) (pp !u8-vec) (dst !u8-vec)) -> (res/Result u8-vec str)
+    (let ((need (fx+ 1 rb)))
+      (cond
+        ((fx>= y stop-y)
+         (if val-tail
+           (match (png-drain-zlib-tail zs rw)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (res/Ok (freeze-u8 dst))))
+           (res/Ok (freeze-u8 dst))))
+        ((fx< fill need)
+         (if (fx< rw 2)
+           (res/Err "tile: work budget exceeded")
+           (let* ((sc (imin 16384 (fxshr rw 1)))
+                  (wo (imin sc (fx- need fill)))
+                  ((zs1 ds/ZlibStream) (ds/zlib-stream-step! zs sc wo))
+                  (st (ds/zlib-stream-out zs1))
+                  (code (ds/zlibstep-status st))
+                  (prod (ds/zlibstep-produced st))
+                  (rw1 (fx- rw (fx+ (ds/zlibstep-consumed st) prod))))
+             (cond
+               ((fx= code -1) (res/Err (ds/zlibstep-err-msg st)))
+               ((fx< rw1 0) (res/Err "tile: work budget exceeded"))
+               (t (let* (((raw1 !u8-vec) (if (fx> prod 0) (copy-str-into-u8 (ds/zlibstep-bytes st) prod raw fill) raw))
+                         (fill1 (fx+ fill prod)))
+                    (if (and (fx= code 1) (fx< fill1 need))
+                      (res/Err "tile: truncated PNG scanline data")
+                      (png-region-loop zs1 hdr rx ry rw-px rh stop-y val-tail y fill1 rb rw1 raw1 pp dst))))))))
+        ((fx< rw rb) (res/Err "tile: work budget exceeded"))
+        (t (let ((ft (u8-vec-ref raw 0)))
+             (if (or (fx< ft 0) (fx> ft 4))
+               (res/Err "tile: invalid PNG filter byte")
+               (let* ((rw2 (fx- rw rb))
+                      (cur-off (if (fx= (fxand y 1) 0) 0 rb))
+                      (prev-off (if (fx= (fxand y 1) 0) rb 0))
+                      ((pp1 !u8-vec) (pu/unfilter-u8-to-u8! (freeze-u8 raw) 0 pp cur-off prev-off (fx> y 0) rb (pngtilehdr-store-bpp hdr))))
+                 (if (and (fx= (pngtilehdr-ct hdr) 3)
+                          (not (check-pal-row pp1 cur-off 0 (pngtilehdr-w hdr) (pngtilehdr-plte-n hdr))))
+                   (res/Err "tile: PNG palette index out of range")
+                   (let (((dst1 !u8-vec)
+                          (if (and (fx>= y ry) (fx< y (fx+ ry rh)))
+                            (let ((doff (fx* (fx- y ry) (fx* rw-px (pngtilehdr-out-bpp hdr)))))
+                              (png-copy-roi-row pp1 cur-off hdr rx rw-px dst doff))
+                            dst)))
+                     (png-region-loop zs hdr rx ry rw-px rh stop-y val-tail (fx+ y 1) 0 rb rw2
+                                      (u8-vec-make need 0) pp1 dst1))))))))))
+
+  ;; Decodes a PNG ROI into a packed mf/Frame under TileLimits.
+  (def- decode-png-region ((data str) (n i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                           (lim TileLimits)) -> (res/Result mf/Frame str)
+    (match (png-parse-tile-hdr data n lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok hdr)
+       (let ((iw (pngtilehdr-w hdr)) (ih (pngtilehdr-h hdr))
+             (sbpp (pngtilehdr-store-bpp hdr)) (obpp (pngtilehdr-out-bpp hdr)))
+         (cond
+           ((not (mtg/roi-valid? iw ih rx ry rw-px rh)) (res/Err "tile: ROI out of bounds"))
+           ((not (mtg/roi-admit? rw-px rh obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
+            (res/Err "tile: ROI exceeds pixel or byte limit"))
+           ((not (mtg/tile-png-work-mem-ok? iw sbpp (pngtilehdr-idat-cnt hdr) (tilelimits-max-working-bytes lim)))
+            (res/Err "tile: working memory budget exceeded"))
+           (t (let ((zr (png-zlib-reserve hdr)))
+                (if (fx< (car zr) 0)
+                  (res/Err "tile: work budget exceeded")
+                  (let* ((rb (fx* iw sbpp))
+                         (exp-bytes (fx* ih (fx+ 1 rb)))
+                         ((zs ds/ZlibStream) (ds/zlib-stream-init-slices-with-cap
+                                               data (pngtilehdr-idats hdr) exp-bytes (car zr) 64 nil 16384))
+                         (st0 (ds/zlib-stream-out zs)))
+                    (if (fx= (ds/zlibstep-status st0) -1)
+                      (res/Err (ds/zlibstep-err-msg st0))
+                      (let* ((val-tail (tilelimits-validate-tail lim))
+                             (stop-y (if val-tail ih (fx+ ry rh)))
+                             (out-nb (fx* (fx* rw-px rh) obpp)))
+                        (match (png-region-loop zs hdr rx ry rw-px rh stop-y val-tail 0 0 rb (cdr zr)
+                                                (u8-vec-make (fx+ 1 rb) 0) (u8-vec-make (fx* 2 rb) 0)
+                                                (u8-vec-make out-nb 0))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pix)
+                           (mf/frame-make-packed rw-px rh (pngtilehdr-out-fmt hdr) pix
+                                                 (mf/frame-limits rw-px rh (fx* rw-px rh) out-nb)))))))))))))))
+
+  ;; Streams PNG scanlines into horizontal strips of height <= strip-h, folding each strip via fold.
+  (def- (png-strips-loop a) ((zs ds/ZlibStream) (hdr PngTileHdr) (strip-h i64) (val-tail bool)
+                             (y i64) (fill i64) (sy i64) (cur-sh i64) (rb i64) (rw i64)
+                             (raw !u8-vec) (pp !u8-vec) (sbuf !u8-vec) (acc a)
+                             (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
+    (let ((ih (pngtilehdr-h hdr)) (iw (pngtilehdr-w hdr)) (obpp (pngtilehdr-out-bpp hdr))
+          (need (fx+ 1 rb)))
+      (cond
+        ((fx>= y ih)
+         (if val-tail
+           (match (png-drain-zlib-tail zs rw)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (res/Ok acc)))
+           (res/Ok acc)))
+        ((fx< fill need)
+         (if (fx< rw 2)
+           (res/Err "tile: work budget exceeded")
+           (let* ((sc (imin 16384 (fxshr rw 1)))
+                  (wo (imin sc (fx- need fill)))
+                  ((zs1 ds/ZlibStream) (ds/zlib-stream-step! zs sc wo))
+                  (st (ds/zlib-stream-out zs1))
+                  (code (ds/zlibstep-status st))
+                  (prod (ds/zlibstep-produced st))
+                  (rw1 (fx- rw (fx+ (ds/zlibstep-consumed st) prod))))
+             (cond
+               ((fx= code -1) (res/Err (ds/zlibstep-err-msg st)))
+               ((fx< rw1 0) (res/Err "tile: work budget exceeded"))
+               (t (let* (((raw1 !u8-vec) (if (fx> prod 0) (copy-str-into-u8 (ds/zlibstep-bytes st) prod raw fill) raw))
+                         (fill1 (fx+ fill prod)))
+                    (if (and (fx= code 1) (fx< fill1 need))
+                      (res/Err "tile: truncated PNG scanline data")
+                      (png-strips-loop zs1 hdr strip-h val-tail y fill1 sy cur-sh rb rw1 raw1 pp sbuf acc fold))))))))
+        ((fx< rw rb) (res/Err "tile: work budget exceeded"))
+        (t (let ((ft (u8-vec-ref raw 0)))
+             (if (or (fx< ft 0) (fx> ft 4))
+               (res/Err "tile: invalid PNG filter byte")
+               (let* ((rw2 (fx- rw rb))
+                      (cur-off (if (fx= (fxand y 1) 0) 0 rb))
+                      (prev-off (if (fx= (fxand y 1) 0) rb 0))
+                      ((pp1 !u8-vec) (pu/unfilter-u8-to-u8! (freeze-u8 raw) 0 pp cur-off prev-off (fx> y 0) rb (pngtilehdr-store-bpp hdr))))
+                 (if (and (fx= (pngtilehdr-ct hdr) 3)
+                          (not (check-pal-row pp1 cur-off 0 iw (pngtilehdr-plte-n hdr))))
+                   (res/Err "tile: PNG palette index out of range")
+                   (let* ((doff (fx* (fx- y sy) (fx* iw obpp)))
+                          ((sbuf1 !u8-vec) (png-copy-roi-row pp1 cur-off hdr 0 iw sbuf doff))
+                          (ny (fx+ y 1)))
+                     (if (fx= (fx- ny sy) cur-sh)
+                       (let ((snb (fx* (fx* iw cur-sh) obpp)))
+                         (match (mf/frame-make-packed iw cur-sh (pngtilehdr-out-fmt hdr) (freeze-u8 sbuf1)
+                                                      (mf/frame-limits iw cur-sh (fx* iw cur-sh) snb))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok fr-out)
+                            (let* ((acc1 (funcall fold acc sy fr-out))
+                                   (nsh (if (fx< ny ih) (mtg/strip-height-for ih ny strip-h) 0))
+                                   ((nsbuf !u8-vec) (u8-vec-make (fx* (fx* iw nsh) obpp) 0)))
+                              (png-strips-loop zs hdr strip-h val-tail ny 0 ny nsh rb rw2
+                                               (u8-vec-make need 0) pp1 nsbuf acc1 fold)))))
+                       (png-strips-loop zs hdr strip-h val-tail ny 0 sy cur-sh rb rw2
+                                        (u8-vec-make need 0) pp1 sbuf1 acc fold)))))))))))
+
+  ;; Streams a PNG image into strips of height <= strip-h under TileLimits.
+  (def- (decode-png-strips a) ((data str) (n i64) (strip-h i64) (lim TileLimits) (init a)
+                               (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
+    (match (png-parse-tile-hdr data n lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok hdr)
+       (let* ((iw (pngtilehdr-w hdr)) (ih (pngtilehdr-h hdr))
+              (sbpp (pngtilehdr-store-bpp hdr)) (obpp (pngtilehdr-out-bpp hdr))
+              (sh0 (mtg/strip-height-for ih 0 strip-h)))
+         (cond
+           ((not (mtg/roi-admit? iw sh0 obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
+            (res/Err "tile: strip exceeds pixel or byte limit"))
+           ((not (mtg/tile-png-work-mem-ok? iw sbpp (pngtilehdr-idat-cnt hdr) (tilelimits-max-working-bytes lim)))
+            (res/Err "tile: working memory budget exceeded"))
+           (t (let ((zr (png-zlib-reserve hdr)))
+                (if (fx< (car zr) 0)
+                  (res/Err "tile: work budget exceeded")
+                  (let* ((rb (fx* iw sbpp))
+                         (exp-bytes (fx* ih (fx+ 1 rb)))
+                         ((zs ds/ZlibStream) (ds/zlib-stream-init-slices-with-cap
+                                               data (pngtilehdr-idats hdr) exp-bytes (car zr) 64 nil 16384))
+                         (st0 (ds/zlib-stream-out zs)))
+                    (if (fx= (ds/zlibstep-status st0) -1)
+                      (res/Err (ds/zlibstep-err-msg st0))
+                      (png-strips-loop zs hdr strip-h (tilelimits-validate-tail lim) 0 0 0 sh0 rb (cdr zr)
+                                       (u8-vec-make (fx+ 1 rb) 0) (u8-vec-make (fx* 2 rb) 0)
+                                       (u8-vec-make (fx* (fx* iw sh0) obpp) 0) init fold)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; JPEG streaming decoder (single-scan SOF0/SOF1 with all-component vertical halo)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encodes component upsampling factor matching lib/jpeg.aln scale-code.
+  (def- jpg-scale-code ((hi i64) (mh i64)) -> i64
+    (if (fx= (fxmod mh hi) 0) (fx/ mh hi) (fx- 0 (fxor (fxshl hi 3) mh))))
+
+  ;; Builds 20-element jpeg_color geometry table from JpegHeader (for nf=1 uses 1x1 block geometry).
+  (def- jpg-build-geom ((hdr jpg/JpegHeader) (i i64) (g !i64-vec)) -> i64-vec
+    (let ((nf (jpg/jpegheader-ncomp hdr)))
+      (if (fx>= i nf)
+        g
+        (let* ((b (fx* i 5))
+               (stride4 (if (fx= nf 1)
+                          (fxshl (i64-vec-ref (jpg/jpegheader-comp-cbw hdr) 0) 1)
+                          (fxshl (i64-vec-ref (jpg/jpegheader-comp-bw hdr) i) 1)))
+               (cw (if (fx= nf 1) (jpg/jpegheader-w hdr) (i64-vec-ref (jpg/jpegheader-comp-cw hdr) i)))
+               (ch (if (fx= nf 1) (jpg/jpegheader-h hdr) (i64-vec-ref (jpg/jpegheader-comp-ch hdr) i)))
+               (hs (if (fx= nf 1) 1 (jpg-scale-code (i64-vec-ref (jpg/jpegheader-comp-h hdr) i) (jpg/jpegheader-max-h hdr))))
+               (vs (if (fx= nf 1) 1 (jpg-scale-code (i64-vec-ref (jpg/jpegheader-comp-v hdr) i) (jpg/jpegheader-max-v hdr))))
+               ((g1 !i64-vec) (i64-vec-set g b stride4))
+               ((g2 !i64-vec) (i64-vec-set g1 (fx+ b 1) cw))
+               ((g3 !i64-vec) (i64-vec-set g2 (fx+ b 2) ch))
+               ((g4 !i64-vec) (i64-vec-set g3 (fx+ b 3) hs)))
+          (jpg-build-geom hdr (fx+ i 1) (i64-vec-set g4 (fx+ b 4) vs))))))
+
+  ;; Builds ScanCtx from JpegHeader (for nf=1 overrides comp-bw[0] = comp-cbw[0] so stride4 matches 1-block-per-MCU).
+  (def- jpg-make-scanctx ((data str) (hdr jpg/JpegHeader)) -> jscan/ScanCtx
+    (let* ((nf (jpg/jpegheader-ncomp hdr))
+           (bw (if (fx= nf 1) (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-bw hdr))))
+      (jscan/make-scanctx
+        data (len data) nf (jpg/jpegheader-ns hdr)
+        (jpg/jpegheader-sc-idx hdr) (jpg/jpegheader-sc-td hdr) (jpg/jpegheader-sc-ta hdr)
+        (jpg/jpegheader-comp-h hdr) (jpg/jpegheader-comp-v hdr) (jpg/jpegheader-comp-qt hdr)
+        bw (jpg/jpegheader-comp-cbw hdr) (jpg/jpegheader-comp-cbh hdr)
+        (jpg/jpegheader-mcu-cols hdr) (jpg/jpegheader-mcu-rows hdr) (jpg/jpegheader-dri hdr)
+        0 63 0 0 (jpg/jpegheader-qts hdr) (jpg/jpegheader-dc-tabs hdr) (jpg/jpegheader-ac-tabs hdr))))
+
+  ;; Allocates a 1-MCU-row packed i32-vec plane for component ci (or empty when skip-idct? or ci >= nf).
+  (def- jpg-alloc-row-plane ((hdr jpg/JpegHeader) (ci i64) (skip-idct? bool)) -> !i32-vec
+    (let ((nf (jpg/jpegheader-ncomp hdr)))
+      (if (or skip-idct? (fx>= ci nf))
+        (i32-vec-make 0 0)
+        (let* ((bw (if (fx= nf 1)
+                     (i64-vec-ref (jpg/jpegheader-comp-cbw hdr) 0)
+                     (i64-vec-ref (jpg/jpegheader-comp-bw hdr) ci)))
+               (vi (if (fx= nf 1) 1 (i64-vec-ref (jpg/jpegheader-comp-v hdr) ci)))
+               (stride4 (fxshl bw 1)))
+          (i32-vec-make (fx* stride4 (fxshl vi 3)) 0)))))
+
+  ;; Copies nwords i32 words from src[soff..] into affine dst[doff..].
+  (def- copy-i32-slice ((src i32-vec) (soff i64) (dst !i32-vec) (doff i64) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      dst
+      (copy-i32-slice src soff (i32-vec-set dst (fx+ doff i) (i32-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+  ;; Freezes an affine !i32-vec into an immutable i32-vec.
+  (def- freeze-i32 ((v !i32-vec)) -> i32-vec v)
+
+  ;; True iff nf==3 and any component has vertical sampling factor v_c < max_v.
+  (def- jpg-has-vsub? ((hdr jpg/JpegHeader)) -> bool
+    (if (fx= (jpg/jpegheader-ncomp hdr) 1)
+      nil
+      (let ((mv (jpg/jpegheader-max-v hdr)) (vs (jpg/jpegheader-comp-v hdr)))
+        (or (fx< (i64-vec-ref vs 0) mv) (fx< (i64-vec-ref vs 1) mv) (fx< (i64-vec-ref vs 2) mv)))))
+
+  ;; Extracts the last sample row (stride4 i32s) of component ci from a 1-MCU-row plane for top-halo handoff.
+  (def- jpg-extract-last-row ((plane i32-vec) (stride4 i64) (vi i64)) -> i32-vec
+    (if (fx<= (i32-vec-len plane) 0)
+      (i32-vec-make 0 0)
+      (let ((soff (fx* (fx- (fxshl vi 3) 1) stride4)))
+        (freeze-i32 (copy-i32-slice plane soff (i32-vec-make stride4 0) 0 0 stride4)))))
+
+  ;; Builds padded (8*vi + 2)-row plane for a vertically subsampled component ci using top-row and next-plane row 0.
+  (def- jpg-pad-vsub-plane ((cur i32-vec) (top-row i32-vec) (nxt i32-vec) (has-top bool) (has-bot bool)
+                            (stride4 i64) (vi i64)) -> i32-vec
+    (let* ((rows (fxshl vi 3))
+           (cur-words (fx* rows stride4))
+           (tot-words (fx* (fx+ rows 2) stride4))
+           ((d0 !i32-vec) (i32-vec-make tot-words 0))
+           ((d1 !i32-vec) (if (and has-top (fx> (i32-vec-len top-row) 0))
+                            (copy-i32-slice top-row 0 d0 0 0 stride4)
+                            (copy-i32-slice cur 0 d0 0 0 stride4)))
+           ((d2 !i32-vec) (copy-i32-slice cur 0 d1 stride4 0 cur-words))
+           (bot-off (fx* (fx+ rows 1) stride4))
+           ((d3 !i32-vec) (if (and has-bot (fx> (i32-vec-len nxt) 0))
+                            (copy-i32-slice nxt 0 d2 bot-off 0 stride4)
+                            (copy-i32-slice cur (fx* (fx- rows 1) stride4) d2 bot-off 0 stride4))))
+      (freeze-i32 d3)))
+
+  ;; Builds padded/unpadded planes and ybases for rendering MCU row mr with exact top/bottom vertical halo.
+  (def- jpg-prep-render-planes ((hdr jpg/JpegHeader) (mr i64) (cur-ps (vec i32-vec)) (top-rows (vec i32-vec))
+                                (nxt-ps (vec i32-vec)) (has-top bool) (has-bot bool))
+    -> (pair (vec i32-vec) i64-vec)
+    (let* ((nf (jpg/jpegheader-ncomp hdr))
+           (mv (if (fx= nf 1) 1 (jpg/jpegheader-max-v hdr)))
+           (vs (jpg/jpegheader-comp-v hdr))
+           (bws (jpg/jpegheader-comp-bw hdr))
+           (prep-c (lambda ((ci i64)) -> (pair i32-vec i64)
+                     (if (fx>= ci nf)
+                       (cons (i32-vec-make 0 0) 0)
+                       (let ((vi (if (fx= nf 1) 1 (i64-vec-ref vs ci)))
+                             (p (vec-ref cur-ps ci)))
+                         (if (fx< vi mv)
+                           (let ((s4 (fxshl (i64-vec-ref bws ci) 1)))
+                             (cons (jpg-pad-vsub-plane p (vec-ref top-rows ci) (vec-ref nxt-ps ci)
+                                                       has-top has-bot s4 vi)
+                                   (fx- (fx* mr (fxshl vi 3)) 1)))
+                           (cons p (fx* mr (fxshl vi 3))))))))
+           (c0 (funcall prep-c 0)) (c1 (funcall prep-c 1)) (c2 (funcall prep-c 2))
+           ((yb0 !i64-vec) (i64-vec-make 4 0))
+           ((yb1 !i64-vec) (i64-vec-set yb0 0 (cdr c0)))
+           ((yb2 !i64-vec) (i64-vec-set yb1 1 (cdr c1)))
+           (yb (i64-vec-set yb2 2 (cdr c2))))
+      (cons (vec (car c0) (car c1) (car c2) (i32-vec-make 0 0)) yb)))
+
+  ;; Updates top-halo last rows for all vertically subsampled components from cur-ps.
+  (def- jpg-save-top-rows ((hdr jpg/JpegHeader) (cur-ps (vec i32-vec))) -> (vec i32-vec)
+    (let* ((nf (jpg/jpegheader-ncomp hdr))
+           (mv (if (fx= nf 1) 1 (jpg/jpegheader-max-v hdr)))
+           (vs (jpg/jpegheader-comp-v hdr))
+           (bws (jpg/jpegheader-comp-bw hdr))
+           (save-c (lambda ((ci i64)) -> i32-vec
+                     (if (or (fx>= ci nf) (not (fx< (if (fx= nf 1) 1 (i64-vec-ref vs ci)) mv)))
+                       (i32-vec-make 0 0)
+                       (jpg-extract-last-row (vec-ref cur-ps ci) (fxshl (i64-vec-ref bws ci) 1)
+                                             (i64-vec-ref vs ci))))))
+      (vec (funcall save-c 0) (funcall save-c 1) (funcall save-c 2))))
+
+  ;; Renders ROI pixel rows [y..ye) inside MCU row mr into affine dst (caller pre-verifies work budget).
+  (def- jpg-render-roi-rows ((planes (vec i32-vec)) (geom i64-vec) (yb i64-vec) (tabs jcol/YccTabs)
+                             (mode i64) (iw i64) (out-bpp i64) (rx i64) (ry i64) (rw-px i64)
+                             (y i64) (ye i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= y ye)
+      dst
+      (let* ((row-cost (fx* iw out-bpp))
+             (full-row (jcol/render-color-strip-u8 planes geom yb tabs mode iw row-cost y (fx+ y 1)))
+             (doff (fx* (fx- y ry) (fx* rw-px out-bpp)))
+             ((dst1 !u8-vec) (u8-vec-copy dst doff full-row (fx* rx out-bpp) (fx* rw-px out-bpp))))
+        (jpg-render-roi-rows planes geom yb tabs mode iw out-bpp rx ry rw-px (fx+ y 1) ye dst1))))
+
+  ;; Post-scan JPEG marker validator for validate-tail=t: inspects pending-mk + trailing markers to EOI, rejecting second SOS.
+  (def- jpg-validate-eoi ((data str) (n i64) (pos i64) (pmk i64) (rw i64)) -> (res/Result i64 str)
+    (cond
+      ((not (fx= pmk 0))
+       (cond
+         ((fx= pmk 217) (res/Ok rw))
+         ((fx= pmk 218) (res/Err "tile: multi-scan JPEG unsupported in streaming mode"))
+         ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
+          (jpg-validate-eoi data n pos 0 rw))
+         ((fx= pmk -1) (res/Err "tile: truncated JPEG (missing EOI)"))
+         ((fx> (fx+ pos 2) n) (res/Err "tile: truncated JPEG trailing marker"))
+         ((fx< rw 2) (res/Err "tile: work budget exceeded"))
+         (t (let ((slen (be16 data pos)))
+              (cond
+                ((or (fx< slen 2) (fx> (fx+ pos slen) n)) (res/Err "tile: invalid JPEG trailing segment"))
+                ((fx< rw slen) (res/Err "tile: work budget exceeded"))
+                (t (jpg-validate-eoi data n (fx+ pos slen) 0 (fx- rw slen))))))))
+      ((fx>= pos n) (res/Err "tile: truncated JPEG (missing EOI)"))
+      ((fx< rw 1) (res/Err "tile: work budget exceeded"))
+      (t (let ((b (byte data pos)) (rw1 (fx- rw 1)))
+           (if (not (fx= b 255))
+             (jpg-validate-eoi data n (fx+ pos 1) 0 rw1)
+             (bind ((mk i64) (p1 i64) (rw2 i64)) (probe-jpg-skip-ff data n (fx+ pos 1) rw1)
+               (cond
+                 ((fx= mk -3) (res/Err "tile: work budget exceeded"))
+                 ((fx= mk -1) (res/Err "tile: truncated JPEG (missing EOI)"))
+                 ((fx= mk -2) (jpg-validate-eoi data n p1 0 rw2))
+                 (t (jpg-validate-eoi data n p1 mk rw2)))))))))
+
+  ;; Bundles immutable JPEG streaming context shared across MCU-row loops.
+  (struct JpgTileCtx
+    (data str)
+    (hdr jpg/JpegHeader)
+    (sctx jscan/ScanCtx)
+    (geom i64-vec)
+    (tabs jcol/YccTabs)
+    (mode i64)
+    (out-bpp i64)
+    (out-fmt sym)
+    (mcu-px-h i64)
+    (mcu-rows i64)
+    (has-vsub bool))
+
+  ;; Validates JPEG header for streaming (single-scan SOF0/SOF1, Nf in {1,3}, Ns==Nf) and builds JpgTileCtx.
+  (def- jpg-init-tile-ctx ((data str) (lim TileLimits)) -> (res/Result (pair JpgTileCtx i64) str)
+    (match (jpg/jpeg-parse-header data (tilelimits-max-img-w lim) (tilelimits-max-img-h lim)
+                                  (tilelimits-max-working-bytes lim) (tilelimits-max-work lim))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((hdr (car pr)) (rw (cdr pr))
+              (nf (jpg/jpegheader-ncomp hdr)) (ns (jpg/jpegheader-ns hdr)))
+         (cond
+           ((jpg/jpegheader-progressive hdr) (res/Err "tile: progressive JPEG unsupported in streaming mode"))
+           ((not (or (fx= nf 1) (fx= nf 3))) (res/Err "tile: 4-component JPEG unsupported in streaming mode"))
+           ((not (fx= ns nf)) (res/Err "tile: multi-scan JPEG unsupported in streaming mode"))
+           (t (let* ((cs (jpg/resolve-colorspace hdr))
+                     (geom (jpg-build-geom hdr 0 (i64-vec-make 20 1)))
+                     (mode (jcol/pick-color-mode nf cs geom))
+                     (obpp (if (fx= nf 1) 1 3))
+                     (ofmt (if (fx= nf 1) 'gray8 'rgb8))
+                     (mpxh (if (fx= nf 1) 8 (fxshl (jpg/jpegheader-max-v hdr) 3)))
+                     (mrows (if (fx= nf 1)
+                              (i64-vec-ref (jpg/jpegheader-comp-cbh hdr) 0)
+                              (jpg/jpegheader-mcu-rows hdr)))
+                     (tctx (make-jpgtilectx data hdr (jpg-make-scanctx data hdr) geom (jcol/make-ycc-tabs)
+                                            mode obpp ofmt mpxh mrows (jpg-has-vsub? hdr))))
+                (res/Ok (cons tctx rw)))))))))
+
+  ;; Work cost for rendering ROI rows inside MCU row mr: (y1 - y0) * iw * out-bpp.
+  (def- jpg-roi-mr-cost ((tctx JpgTileCtx) (mr i64) (ry i64) (rh i64)) -> i64
+    (let* ((hdr (jpgtilectx-hdr tctx))
+           (mpxh (jpgtilectx-mcu-px-h tctx))
+           (y0 (imax ry (fx* mr mpxh)))
+           (y1 (imin (fx+ ry rh) (imin (jpg/jpegheader-h hdr) (fx* (fx+ mr 1) mpxh)))))
+      (if (fx>= y0 y1) 0 (fx* (fx- y1 y0) (fx* (jpg/jpegheader-w hdr) (jpgtilectx-out-bpp tctx))))))
+
+  ;; Renders buffered MCU row pend-mr (overlapping ROI [ry..ry+rh)) using top-rows and optional nxt-ps for bottom halo.
+  (def- jpg-flush-roi-mr ((tctx JpgTileCtx) (pend-mr i64) (pend-ps (vec i32-vec)) (top-rows (vec i32-vec))
+                          (nxt-ps (vec i32-vec)) (has-bot bool) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                          (dst !u8-vec)) -> !u8-vec
+    (let* ((hdr (jpgtilectx-hdr tctx))
+           (mpxh (jpgtilectx-mcu-px-h tctx))
+           (y0 (imax ry (fx* pend-mr mpxh)))
+           (y1 (imin (fx+ ry rh) (imin (jpg/jpegheader-h hdr) (fx* (fx+ pend-mr 1) mpxh)))))
+      (if (fx>= y0 y1)
+        dst
+        (let ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows nxt-ps (fx> pend-mr 0) has-bot)))
+          (jpg-render-roi-rows (car pr) (jpgtilectx-geom tctx) (cdr pr) (jpgtilectx-tabs tctx)
+                               (jpgtilectx-mode tctx) (jpg/jpegheader-w hdr) (jpgtilectx-out-bpp tctx)
+                               rx ry rw-px y0 y1 dst)))))
+
+  ;; Updates McuRowState rem-work field to rw.
+  (def- rs-with-rw ((rs jscan/McuRowState) (rw i64)) -> jscan/McuRowState
+    (jscan/make-mcurowstate
+      (jscan/mcurowstate-pos rs) (jscan/mcurowstate-bb rs) (jscan/mcurowstate-bc rs)
+      (jscan/mcurowstate-pending-mk rs) rw (jscan/mcurowstate-dc-preds rs)
+      (jscan/mcurowstate-rst-left rs) (jscan/mcurowstate-rst-next rs) (jscan/mcurowstate-scan-done rs)))
+
+  ;; Empty 3-plane vector used when top or bottom halo planes are absent.
+  (def- empty-planes3 () -> (vec i32-vec)
+    (let ((e (i32-vec-make 0 0))) (vec e e e)))
+
+  ;; Streams JPEG MCU rows 0..stop-mr, rendering ROI [rx..rx+rw) x [ry..ry+rh) with exact 1-row top/bottom vertical halo.
+  (def- jpg-region-loop ((tctx JpgTileCtx) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                         (idct-s i64) (idct-e i64) (stop-mr i64) (val-tail bool)
+                         (mr i64) (rstate jscan/McuRowState) (has-pend bool) (pend-mr i64)
+                         (pend-ps (vec i32-vec)) (top-rows (vec i32-vec)) (dst !u8-vec)) -> (res/Result u8-vec str)
+    (let ((hdr (jpgtilectx-hdr tctx)))
+      (if (fx> mr stop-mr)
+        (let ((cost (if has-pend (jpg-roi-mr-cost tctx pend-mr ry rh) 0))
+              (rw0 (jscan/mcurowstate-rem-work rstate)))
+          (if (fx< rw0 cost)
+            (res/Err "tile: work budget exceeded")
+            (let (((dst1 !u8-vec) (if has-pend
+                                    (jpg-flush-roi-mr tctx pend-mr pend-ps top-rows (empty-planes3) nil rx ry rw-px rh dst)
+                                    dst)))
+              (if val-tail
+                (match (jpg-validate-eoi (jpgtilectx-data tctx) (len (jpgtilectx-data tctx))
+                                         (jscan/mcurowstate-pos rstate) (jscan/mcurowstate-pending-mk rstate)
+                                         (fx- rw0 cost))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (res/Ok (freeze-u8 dst1))))
+                (res/Ok (freeze-u8 dst1))))))
+        (let ((skip (or (fx< mr idct-s) (fx> mr idct-e))))
+          (match (jscan/decode-base-mcu-row! (jpgtilectx-sctx tctx) mr rstate skip
+                                             (jpg-alloc-row-plane hdr 0 skip)
+                                             (jpg-alloc-row-plane hdr 1 skip)
+                                             (jpg-alloc-row-plane hdr 2 skip))
+            ((res/Err e) (res/Err e))
+            ((res/Ok mout)
+              (let* ((rs1 (jscan/mcurowout-state mout))
+                     (cur-ps (jscan/mcurowout-planes mout)))
+                (if skip
+                  (jpg-region-loop tctx rx ry rw-px rh idct-s idct-e stop-mr val-tail
+                                   (fx+ mr 1) rs1 has-pend pend-mr pend-ps top-rows dst)
+                  (let ((cost1 (if has-pend (jpg-roi-mr-cost tctx pend-mr ry rh) 0))
+                        (rw1 (jscan/mcurowstate-rem-work rs1)))
+                    (if (fx< rw1 cost1)
+                      (res/Err "tile: work budget exceeded")
+                      (let* (((dst1 !u8-vec) (if has-pend
+                                               (jpg-flush-roi-mr tctx pend-mr pend-ps top-rows cur-ps t rx ry rw-px rh dst)
+                                               dst))
+                             (rw2 (fx- rw1 cost1))
+                             (rs2 (rs-with-rw rs1 rw2))
+                             (top1 (if has-pend (jpg-save-top-rows hdr pend-ps) top-rows))
+                             (mpxh (jpgtilectx-mcu-px-h tctx))
+                             (in-roi (and (fx< (fx* mr mpxh) (fx+ ry rh)) (fx> (fx* (fx+ mr 1) mpxh) ry))))
+                        (cond
+                          ((not in-roi)
+                           (jpg-region-loop tctx rx ry rw-px rh idct-s idct-e stop-mr val-tail
+                                            (fx+ mr 1) rs2 nil 0 (empty-planes3) (jpg-save-top-rows hdr cur-ps) dst1))
+                          ((or (not (jpgtilectx-has-vsub tctx)) (fx= mr idct-e))
+                           (let ((cost2 (jpg-roi-mr-cost tctx mr ry rh)))
+                             (if (fx< rw2 cost2)
+                               (res/Err "tile: work budget exceeded")
+                               (let (((dst2 !u8-vec) (jpg-flush-roi-mr tctx mr cur-ps top1 (empty-planes3) nil rx ry rw-px rh dst1)))
+                                 (jpg-region-loop tctx rx ry rw-px rh idct-s idct-e stop-mr val-tail
+                                                  (fx+ mr 1) (rs-with-rw rs2 (fx- rw2 cost2)) nil 0 (empty-planes3)
+                                                  (jpg-save-top-rows hdr cur-ps) dst2)))))
+                          (t
+                           (jpg-region-loop tctx rx ry rw-px rh idct-s idct-e stop-mr val-tail
+                                            (fx+ mr 1) rs2 t mr cur-ps top1 dst1))))))))))))))
+
+  ;; Decodes a JPEG ROI into a packed mf/Frame under TileLimits.
+  (def- decode-jpeg-region ((data str) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                            (lim TileLimits)) -> (res/Result mf/Frame str)
+    (match (jpg-init-tile-ctx data lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((tctx (car pr)) (rw0 (cdr pr)) (hdr (jpgtilectx-hdr tctx))
+              (iw (jpg/jpegheader-w hdr)) (ih (jpg/jpegheader-h hdr))
+              (obpp (jpgtilectx-out-bpp tctx)) (mpxh (jpgtilectx-mcu-px-h tctx))
+              (mrows (jpgtilectx-mcu-rows tctx)))
+         (cond
+           ((not (mtg/roi-valid? iw ih rx ry rw-px rh)) (res/Err "tile: ROI out of bounds"))
+           ((not (mtg/roi-admit? rw-px rh obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
+            (res/Err "tile: ROI exceeds pixel or byte limit"))
+           ((not (mtg/tile-jpeg-work-mem-ok? iw (jpg/jpegheader-max-v hdr) (tilelimits-max-working-bytes lim)))
+            (res/Err "tile: working memory budget exceeded"))
+           (t (let* ((first-mr (fx/ ry mpxh))
+                     (last-mr (fx/ (fx- (fx+ ry rh) 1) mpxh))
+                     (vsub (jpgtilectx-has-vsub tctx))
+                     (mv (jpg/jpegheader-max-v hdr))
+                     (idct-s (if (and vsub (fx> first-mr 0) (fx< (fx- ry (fx* first-mr mpxh)) mv))
+                               (fx- first-mr 1) first-mr))
+                     (idct-e (if (and vsub (fx< (fx+ last-mr 1) mrows)
+                                      (fx> (fx+ ry rh) (fx- (fx* (fx+ last-mr 1) mpxh) mv)))
+                               (fx+ last-mr 1) last-mr))
+                     (val-tail (tilelimits-validate-tail lim))
+                     (stop-mr (if val-tail (fx- mrows 1) idct-e))
+                     (dri (jpg/jpegheader-dri hdr))
+                     (rs0 (jscan/make-mcurowstate (jpg/jpegheader-sos-pos hdr) 0 0 0 rw0
+                                                  (i64-vec-make 4 0) dri 0 nil))
+                     (out-nb (fx* (fx* rw-px rh) obpp)))
+                (match (jpg-region-loop tctx rx ry rw-px rh idct-s idct-e stop-mr val-tail
+                                        0 rs0 nil 0 (empty-planes3) (empty-planes3) (u8-vec-make out-nb 0))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pix)
+                   (mf/frame-make-packed rw-px rh (jpgtilectx-out-fmt tctx) pix
+                                         (mf/frame-limits rw-px rh (fx* rw-px rh) out-nb)))))))))))
+
+  ;; Emits pixel rows [y..ye) of one JPEG MCU row into strips, then tail-calls jpg-strips-loop for next MCU row.
+  (def- (jpg-emit-strip-rows a) ((tctx JpgTileCtx) (planes (vec i32-vec)) (yb i64-vec)
+                                 (strip-h i64) (val-tail bool) (y i64) (ye i64)
+                                 (next-mr i64) (rstate jscan/McuRowState) (next-has-pend bool)
+                                 (next-pend-mr i64) (next-pend-ps (vec i32-vec)) (next-top (vec i32-vec))
+                                 (sy i64) (cur-sh i64) (sbuf !u8-vec) (acc a)
+                                 (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
+    (if (fx>= y ye)
+      (jpg-strips-loop tctx strip-h val-tail next-mr rstate next-has-pend next-pend-mr next-pend-ps next-top
+                       sy cur-sh sbuf acc fold)
+      (let* ((hdr (jpgtilectx-hdr tctx))
+             (iw (jpg/jpegheader-w hdr)) (ih (jpg/jpegheader-h hdr))
+             (obpp (jpgtilectx-out-bpp tctx)) (row-cost (fx* iw obpp))
+             (rw (jscan/mcurowstate-rem-work rstate)))
+        (if (fx< rw row-cost)
+          (res/Err "tile: work budget exceeded")
+          (let* ((full-row (jcol/render-color-strip-u8 planes (jpgtilectx-geom tctx) yb (jpgtilectx-tabs tctx)
+                                                       (jpgtilectx-mode tctx) iw row-cost y (fx+ y 1)))
+                 (doff (fx* (fx- y sy) row-cost))
+                 ((sbuf1 !u8-vec) (u8-vec-copy sbuf doff full-row 0 row-cost))
+                 (ny (fx+ y 1))
+                 (rs1 (rs-with-rw rstate (fx- rw row-cost))))
+            (if (fx= (fx- ny sy) cur-sh)
+              (let ((snb (fx* cur-sh row-cost)))
+                (match (mf/frame-make-packed iw cur-sh (jpgtilectx-out-fmt tctx) (freeze-u8 sbuf1)
+                                             (mf/frame-limits iw cur-sh (fx* iw cur-sh) snb))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok fr-out)
+                   (let* ((acc1 (funcall fold acc sy fr-out))
+                          (nsh (if (fx< ny ih) (mtg/strip-height-for ih ny strip-h) 0))
+                          ((nsbuf !u8-vec) (u8-vec-make (fx* nsh row-cost) 0)))
+                     (jpg-emit-strip-rows tctx planes yb strip-h val-tail ny ye next-mr rs1
+                                          next-has-pend next-pend-mr next-pend-ps next-top
+                                          ny nsh nsbuf acc1 fold)))))
+              (jpg-emit-strip-rows tctx planes yb strip-h val-tail ny ye next-mr rs1
+                                   next-has-pend next-pend-mr next-pend-ps next-top
+                                   sy cur-sh sbuf1 acc fold)))))))
+
+  ;; Streams JPEG MCU rows 0..mrows-1 into strips of height <= strip-h with exact 1-row top/bottom vertical halo.
+  (def- (jpg-strips-loop a) ((tctx JpgTileCtx) (strip-h i64) (val-tail bool) (mr i64)
+                             (rstate jscan/McuRowState) (has-pend bool) (pend-mr i64)
+                             (pend-ps (vec i32-vec)) (top-rows (vec i32-vec))
+                             (sy i64) (cur-sh i64) (sbuf !u8-vec) (acc a)
+                             (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
+    (let* ((hdr (jpgtilectx-hdr tctx))
+           (mrows (jpgtilectx-mcu-rows tctx))
+           (mpxh (jpgtilectx-mcu-px-h tctx))
+           (ih (jpg/jpegheader-h hdr)))
+      (if (fx>= mr mrows)
+        (cond
+          (has-pend
+           (let* ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows (empty-planes3) (fx> pend-mr 0) nil))
+                  (y0 (fx* pend-mr mpxh)) (y1 (imin ih (fx* (fx+ pend-mr 1) mpxh))))
+             (jpg-emit-strip-rows tctx (car pr) (cdr pr) strip-h val-tail y0 y1 mr rstate nil 0 (empty-planes3) (empty-planes3)
+                                  sy cur-sh sbuf acc fold)))
+          (val-tail
+           (match (jpg-validate-eoi (jpgtilectx-data tctx) (len (jpgtilectx-data tctx))
+                                    (jscan/mcurowstate-pos rstate) (jscan/mcurowstate-pending-mk rstate)
+                                    (jscan/mcurowstate-rem-work rstate))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (res/Ok acc))))
+          (t (res/Ok acc)))
+        (match (jscan/decode-base-mcu-row! (jpgtilectx-sctx tctx) mr rstate nil
+                                           (jpg-alloc-row-plane hdr 0 nil)
+                                           (jpg-alloc-row-plane hdr 1 nil)
+                                           (jpg-alloc-row-plane hdr 2 nil))
+          ((res/Err e) (res/Err e))
+          ((res/Ok mout)
+           (let* ((rs1 (jscan/mcurowout-state mout))
+                  (cur-ps (jscan/mcurowout-planes mout)))
+             (cond
+               (has-pend
+                (let* ((pr (jpg-prep-render-planes hdr pend-mr pend-ps top-rows cur-ps (fx> pend-mr 0) t))
+                       (y0 (fx* pend-mr mpxh)) (y1 (imin ih (fx* (fx+ pend-mr 1) mpxh)))
+                       (top1 (jpg-save-top-rows hdr pend-ps)))
+                  (jpg-emit-strip-rows tctx (car pr) (cdr pr) strip-h val-tail y0 y1 (fx+ mr 1) rs1
+                                       t mr cur-ps top1 sy cur-sh sbuf acc fold)))
+               ((not (jpgtilectx-has-vsub tctx))
+                (let* ((pr (jpg-prep-render-planes hdr mr cur-ps top-rows (empty-planes3) (fx> mr 0) nil))
+                       (y0 (fx* mr mpxh)) (y1 (imin ih (fx* (fx+ mr 1) mpxh))))
+                  (jpg-emit-strip-rows tctx (car pr) (cdr pr) strip-h val-tail y0 y1 (fx+ mr 1) rs1
+                                       nil 0 (empty-planes3) (jpg-save-top-rows hdr cur-ps) sy cur-sh sbuf acc fold)))
+               (t (jpg-strips-loop tctx strip-h val-tail (fx+ mr 1) rs1 t mr cur-ps top-rows
+                                   sy cur-sh sbuf acc fold)))))))))
+
+  ;; Streams a JPEG image into strips of height <= strip-h under TileLimits.
+  (def- (decode-jpeg-strips a) ((data str) (strip-h i64) (lim TileLimits) (init a)
+                                (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
+    (match (jpg-init-tile-ctx data lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((tctx (car pr)) (rw0 (cdr pr)) (hdr (jpgtilectx-hdr tctx))
+              (iw (jpg/jpegheader-w hdr)) (ih (jpg/jpegheader-h hdr))
+              (obpp (jpgtilectx-out-bpp tctx))
+              (sh0 (mtg/strip-height-for ih 0 strip-h)))
+         (cond
+           ((not (mtg/roi-admit? iw sh0 obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
+            (res/Err "tile: strip exceeds pixel or byte limit"))
+           ((not (mtg/tile-jpeg-work-mem-ok? iw (jpg/jpegheader-max-v hdr) (tilelimits-max-working-bytes lim)))
+            (res/Err "tile: working memory budget exceeded"))
+           (t (let ((rs0 (jscan/make-mcurowstate (jpg/jpegheader-sos-pos hdr) 0 0 0 rw0
+                                                 (i64-vec-make 4 0) (jpg/jpegheader-dri hdr) 0 nil)))
+                (jpg-strips-loop tctx strip-h (tilelimits-validate-tail lim) 0 rs0 nil 0 (empty-planes3) (empty-planes3)
+                                 0 sh0 (u8-vec-make (fx* (fx* iw sh0) obpp) 0) init fold))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public streaming region and strip entrypoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Decodes stored-orientation ROI [rx, rx+rw) x [ry, ry+rh) from PNG or single-scan SOF0/SOF1 JPEG in bounded RAM.
+  (def media-decode-region ((data str) (rx i64) (ry i64) (rw i64) (rh i64)
+                            (lim TileLimits)) -> (res/Result mf/Frame str)
+    (match (check-limits-input data lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok n)
+       (cond
+         ((png-sig? data) (decode-png-region data n rx ry rw rh lim))
+         ((jpeg-sig? data) (decode-jpeg-region data rx ry rw rh lim))
+         (t (res/Err "tile: streaming decode supports only PNG and single-scan SOF0/SOF1 JPEG"))))))
+
+  ;; Streams PNG or single-scan SOF0/SOF1 JPEG into horizontal strips (1 <= strip-h <= 1024), folding each strip.
+  (def (media-decode-strips a) ((data str) (strip-h i64) (lim TileLimits) (init a)
+                                (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
+    (if (or (fx< strip-h 1) (fx> strip-h 1024))
+      (res/Err "tile: strip height must be in 1..1024")
+      (match (check-limits-input data lim)
+        ((res/Err e) (res/Err e))
+        ((res/Ok n)
+         (cond
+           ((png-sig? data) (decode-png-strips data n strip-h lim init fold))
+           ((jpeg-sig? data) (decode-jpeg-strips data strip-h lim init fold))
+           (t (res/Err "tile: streaming decode supports only PNG and single-scan SOF0/SOF1 JPEG"))))))))

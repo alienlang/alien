@@ -1,6 +1,6 @@
-;;; lib/media_ffi_full_wasm.aln -- Zero-import Wasm32 full FFI entrypoint for ext/media_mobile/ (Wave 11).
-;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 22 exact exports).
-;;; Includes decode, EXIF, encode (PNG, WebP-LL, WebP-VP8, JPEG), and NV21 camera grading.
+;;; lib/media_ffi_full_wasm.aln -- Zero-import Wasm32 full FFI entrypoint for ext/media_mobile/ (Wave 12).
+;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 25 exact exports).
+;;; Includes decode, EXIF, encode (PNG, WebP-LL, WebP-VP8, JPEG), NV21 camera grading, probe, decode-region, and extract-meta.
 
 (import result :as res)
 (import image :as img)
@@ -17,6 +17,8 @@
 (import media_resize :as mres)
 (import media_filter :as mfilt)
 (import media_pipeline :as mp)
+(import media_tile :as mt)
+(import media_meta :as mm)
 
 ;; Module state persisted in ffi-state: last error string and lazily cached LUT.
 (struct WasmFullState
@@ -102,9 +104,10 @@
 (def- classify-decode-err ((e str)) -> i64
   (cond
     ((or (has-sub? e "unsupported") (has-sub? e "unknown")) -2)
-    ((or (has-sub? e "invalid orient-mode") (has-sub? e "must be >= 1")) -1)
+    ((or (has-sub? e "invalid orient-mode") (has-sub? e "must be >= 1") (has-sub? e "ROI out of bounds")) -1)
     ((or (has-sub? e "limit") (has-sub? e "exceed") (has-sub? e "budget")
-         (has-sub? e "too many") (has-sub? e "too large") (has-sub? e "max-frames"))
+         (has-sub? e "too many") (has-sub? e "too large") (has-sub? e "max-frames")
+         (has-sub? e "dimensions out of bounds"))
      -3)
     (t -4)))
 
@@ -492,6 +495,147 @@
         0)
       n)))
 
+;; Maps MediaProbe format symbol to frozen AMM_FMT_* code (1..7).
+(def- probe-fmt-code ((fmt sym)) -> i64
+  (cond
+    ((eq fmt 'png) 1)
+    ((eq fmt 'webp-ll) 2)
+    ((eq fmt 'webp-vp8) 3)
+    ((eq fmt 'jpeg) 4)
+    ((eq fmt 'gif) 5)
+    ((eq fmt 'bmp) 6)
+    ((eq fmt 'webp-anim) 7)
+    (t 0)))
+
+;; Writes 8x u32 LE words into a validated 32-byte linear-memory buffer.
+(def- write-u32x8! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)
+                    (w4 i64) (w5 i64) (w6 i64) (w7 i64)) -> i64 !ffi
+  (let* (((b0 !u8-vec) (u8-vec-make 32 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
+         ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
+         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5))
+         ((b7 !u8-vec) (u8-vec-set-u32 b6 24 w6))
+         ((b8 !u8-vec) (u8-vec-set-u32 b7 28 w7)))
+    (ffi-write-bytes ptr 32 b8)
+    0))
+
+;; Writes 4x u32 LE words into a validated 16-byte linear-memory buffer.
+(def- write-u32x4! ((ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64 !ffi
+  (let* (((b0 !u8-vec) (u8-vec-make 16 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3)))
+    (ffi-write-bytes ptr 16 b4)
+    0))
+
+;; Probes container headers writing 8x u32 LE [fmt, w, h, ch, bit_depth, inter, prog, ori]; returns +1 ok, <0 -AmmError, 0 trap.
+(def amm-wasm-probe ((in-ptr int) (in-len int) (out-meta8-ptr int)) -> i64 !ffi
+  (if (or (<= in-len 0)
+          (not (span-range-ok? in-ptr in-len))
+          (not (span-range-ok? out-meta8-ptr 32))
+          (not (spans-disjoint? in-ptr in-len out-meta8-ptr 32)))
+    (set-err -1 "amm: invalid or overlapping span")
+    (let ((in-n (to-fx in-len)))
+      (check-span-live! in-ptr in-n)
+      (check-span-live! out-meta8-ptr 32)
+      (if (fx> in-n 67108864)
+        (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err -3 "amm: input exceeds 64 MiB probe limit"))
+        (let ((data (ffi-read-str in-ptr in-n)))
+          (match (mt/media-probe data (mt/tile-default-limits))
+            ((res/Err e)
+             (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err (classify-decode-err e) e)))
+            ((res/Ok pr)
+             (write-u32x8! out-meta8-ptr
+                           (probe-fmt-code (mt/mediaprobe-format pr))
+                           (mt/mediaprobe-width pr)
+                           (mt/mediaprobe-height pr)
+                           (mt/mediaprobe-channels pr)
+                           (mt/mediaprobe-bit-depth pr)
+                           (if (mt/mediaprobe-interlaced pr) 1 0)
+                           (if (mt/mediaprobe-progressive pr) 1 0)
+                           (mt/mediaprobe-orientation pr))
+             (ok-ret 1))))))))
+
+;; Decodes a stored-orientation ROI into out_ptr and 32-byte out_meta8_ptr; writes required byte_len on -3 size-discovery.
+(def amm-wasm-decode-region ((in-ptr int) (in-len int) (rx int) (ry int) (rw int) (rh int)
+                             (out-ptr int) (out-cap int) (out-meta8-ptr int)) -> i64 !ffi
+  (if (or (<= in-len 0)
+          (not (span-range-ok? in-ptr in-len))
+          (not (span-range-ok? out-ptr out-cap))
+          (not (span-range-ok? out-meta8-ptr 32))
+          (not (spans-disjoint? out-ptr out-cap out-meta8-ptr 32))
+          (not (spans-disjoint? out-ptr out-cap in-ptr in-len))
+          (not (spans-disjoint? out-meta8-ptr 32 in-ptr in-len)))
+    (set-err -1 "amm: invalid or overlapping span")
+    (let ((in-n (to-fx in-len))
+          (ocap (to-fx out-cap)))
+      (check-span-live! in-ptr in-n)
+      (check-span-live! out-ptr ocap)
+      (check-span-live! out-meta8-ptr 32)
+      (cond
+        ((or (not (in-range? rx 0 32768)) (not (in-range? ry 0 32768))
+             (not (in-range? rw 1 32768)) (not (in-range? rh 1 32768)))
+         (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err -1 "amm: invalid ROI coordinates")))
+        ((fx> in-n 67108864)
+         (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err -3 "amm: input exceeds 64 MiB limit")))
+        (t
+         (let ((data (ffi-read-str in-ptr in-n)))
+           (match (mt/media-decode-region data (to-fx rx) (to-fx ry) (to-fx rw) (to-fx rh) (mt/tile-default-limits))
+             ((res/Err e)
+              (progn (write-u32x8! out-meta8-ptr 0 0 0 0 0 0 0 0) (set-err (classify-decode-err e) e)))
+             ((res/Ok fr)
+              (let* ((buf (mf/frame-buffer fr 0))
+                     (blen (u8-vec-len buf)))
+                (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
+                  (write-u32x8! out-meta8-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt 1 0 blen 0)
+                  (if (fx> blen ocap)
+                    (set-err -3 "amm: decoded region exceeds out_cap")
+                    (progn
+                      (ffi-write-bytes out-ptr ocap buf)
+                      (ok-ret 1)))))))))))))
+
+;; Extracts ICC/EXIF/XMP into contiguous out_ptr and 16-byte out_lens4_ptr; writes lengths on -3 size-discovery.
+(def amm-wasm-extract-meta ((in-ptr int) (in-len int) (out-ptr int) (out-cap int) (out-lens4-ptr int)) -> i64 !ffi
+  (if (or (<= in-len 0)
+          (not (span-range-ok? in-ptr in-len))
+          (not (span-range-ok? out-ptr out-cap))
+          (not (span-range-ok? out-lens4-ptr 16))
+          (not (spans-disjoint? out-ptr out-cap out-lens4-ptr 16))
+          (not (spans-disjoint? out-ptr out-cap in-ptr in-len))
+          (not (spans-disjoint? out-lens4-ptr 16 in-ptr in-len)))
+    (set-err -1 "amm: invalid or overlapping span")
+    (let ((in-n (to-fx in-len))
+          (ocap (to-fx out-cap)))
+      (check-span-live! in-ptr in-n)
+      (check-span-live! out-ptr ocap)
+      (check-span-live! out-lens4-ptr 16)
+      (if (fx> in-n 67108864)
+        (progn (write-u32x4! out-lens4-ptr 0 0 0 0) (set-err -3 "amm: input exceeds 64 MiB extract_meta limit"))
+        (let ((data (ffi-read-str in-ptr in-n)))
+          (match (mm/media-extract-meta data (mm/meta-default-limits))
+            ((res/Err e)
+             (progn (write-u32x4! out-lens4-ptr 0 0 0 0) (set-err (classify-decode-err e) e)))
+            ((res/Ok m)
+             (let* ((icc (mm/mediameta-icc m))
+                    (exif (mm/mediameta-exif m))
+                    (xmp (mm/mediameta-xmp m))
+                    (n0 (if (null icc) 0 (len icc)))
+                    (n1 (if (null exif) 0 (len exif)))
+                    (n2 (if (null xmp) 0 (len xmp)))
+                    (tot (fx+ (fx+ n0 n1) n2)))
+               (write-u32x4! out-lens4-ptr n0 n1 n2 tot)
+               (if (fx> tot ocap)
+                 (set-err -3 "amm: extracted metadata exceeds out_cap")
+                 (progn
+                   (if (fx> n0 0) (ffi-write-bytes out-ptr ocap icc) 0)
+                   (if (fx> n1 0) (ffi-write-bytes (ffi-ptr-add out-ptr n0) (fx- ocap n0) exif) 0)
+                   (if (fx> n2 0) (ffi-write-bytes (ffi-ptr-add out-ptr (fx+ n0 n1)) (fx- ocap (fx+ n0 n1)) xmp) 0)
+                   (ok-ret 1)))))))))))
+
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64)
 (export-c "amm_wasm_decode" amm-wasm-decode
@@ -503,5 +647,12 @@
 (export-c "amm_wasm_camera_grade" amm-wasm-camera-grade
           ((nv21-ptr c-ptr) (nv21-len i64) (src-w i64) (src-h i64) (y-stride i64) (uv-stride i64)
            (dst-w i64) (dst-h i64) (preset-id i64) (frame-seed i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "amm_wasm_probe" amm-wasm-probe
+          ((in-ptr c-ptr) (in-len i64) (out-meta8-ptr c-ptr)) -> i64)
+(export-c "amm_wasm_decode_region" amm-wasm-decode-region
+          ((in-ptr c-ptr) (in-len i64) (rx i64) (ry i64) (rw i64) (rh i64)
+           (out-ptr c-ptr) (out-cap i64) (out-meta8-ptr c-ptr)) -> i64)
+(export-c "amm_wasm_extract_meta" amm-wasm-extract-meta
+          ((in-ptr c-ptr) (in-len i64) (out-ptr c-ptr) (out-cap i64) (out-lens4-ptr c-ptr)) -> i64)
 (export-c "amm_wasm_last_error_len" amm-wasm-last-error-len () -> i64)
 (export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64)

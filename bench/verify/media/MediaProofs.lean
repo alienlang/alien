@@ -4670,6 +4670,492 @@ theorem p16_vp8_enc_final_caps_safe (w h part0_len part1_len max_out : Int)
   · cases hok
 
 -- ===========================================================================
+-- P17: Animated WebP encoder geometry & budget invariants (lib/webp_anim_enc_geom.aln)
+-- ===========================================================================
+
+private theorem aBool_eq_aTrue_iff (b : Bool) : aBool b = aTrue ↔ b = true := by
+  cases b <;> simp [aBool, aTrue]
+
+private theorem aTruth_aBool_eq_true {b : Bool} (h : aTruth (aBool b) = true) : b = true := by
+  cases b
+  · simp [aBool, aTruth] at h
+  · rfl
+
+private theorem ite_nil_eq_aTrue {c : Bool} {e : AVal} (h : (if c then e else AVal.nil) = aTrue) :
+    c = true ∧ e = aTrue := by
+  cases hc : c
+  · rw [hc] at h; simp [aTrue] at h
+  · rw [hc] at h; exact ⟨rfl, h⟩
+
+private theorem mul_le_of_le_ediv {a b c : Int} (hb : 1 ≤ b) (h : a ≤ c / b) :
+    a * b ≤ c := by
+  have h1 : a * b ≤ (c / b) * b := Int.mul_le_mul_of_nonneg_right h (by omega)
+  have h2 : (c / b) * b ≤ c := by
+    have hmod := Int.emod_nonneg c (show b ≠ 0 by omega)
+    have hdiv := Int.mul_ediv_add_emod c b
+    have hcomm : b * (c / b) = (c / b) * b := Int.mul_comm b (c / b)
+    omega
+  omega
+
+theorem p17_anim_dims_u14 (cw ch mw mh mpx : Int)
+    (hcw0 : -1152921504606846976 ≤ cw) (hcw1 : cw < 1152921504606846976)
+    (hch0 : -1152921504606846976 ≤ ch) (hch1 : ch < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mw) (hmw1 : mw < 1152921504606846976)
+    (hmh0 : -1152921504606846976 ≤ mh) (hmh1 : mh < 1152921504606846976)
+    (hmpx0 : -1152921504606846976 ≤ mpx) (hmpx1 : mpx < 1152921504606846976) :
+    webp_anim_enc_geom_anim_dims_ok_p (AVal.int cw) (AVal.int ch) (AVal.int mw) (AVal.int mh) (AVal.int mpx) = aTrue →
+      1 ≤ cw ∧ cw ≤ 16383 ∧ 1 ≤ ch ∧ ch ≤ 16383 ∧ cw * ch ≤ mpx := by
+  intro hok
+  unfold webp_anim_enc_geom_anim_dims_ok_p at hok
+  have hgcw := in61_of_bounds cw hcw0 hcw1
+  have hgch := in61_of_bounds ch hch0 hch1
+  have hgmw := in61_of_bounds mw hmw0 hmw1
+  have hgmh := in61_of_bounds mh hmh0 hmh1
+  have hgmpx := in61_of_bounds mpx hmpx0 hmpx1
+  have hfcw := isFix_of_bounds cw hcw0 hcw1
+  have hfch := isFix_of_bounds ch hch0 hch1
+  have hfmw := isFix_of_bounds mw hmw0 hmw1
+  have hfmh := isFix_of_bounds mh hmh0 hmh1
+  have hfmpx := isFix_of_bounds mpx hmpx0 hmpx1
+  simp only [aGuard, hgcw, hgch, hgmw, hgmh, hgmpx, ite_true] at hok
+  have ⟨h1, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h2, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h3, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h4, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h5, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h6, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h7, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h8, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h9, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h10, h11⟩ := ite_nil_eq_aTrue hok
+  simp only [aFxGe, aFxLe, hfcw, hfch, hfmw, hfmh, hfmpx, isFix_c 1, isFix_c 16383, isFix_c 268435456,
+             Bool.and_self, ite_true] at h1 h2 h3 h4 h5 h6 h7 h8 h9 h10
+  have hmw_lo : 1 ≤ mw := by have := aTruth_aBool_eq_true h1; simp only [decide_eq_true_eq] at this; omega
+  have hmw_hi : mw ≤ 16383 := by have := aTruth_aBool_eq_true h2; simp only [decide_eq_true_eq] at this; omega
+  have hmh_lo : 1 ≤ mh := by have := aTruth_aBool_eq_true h3; simp only [decide_eq_true_eq] at this; omega
+  have hmh_hi : mh ≤ 16383 := by have := aTruth_aBool_eq_true h4; simp only [decide_eq_true_eq] at this; omega
+  have hmpx_lo : 1 ≤ mpx := by have := aTruth_aBool_eq_true h5; simp only [decide_eq_true_eq] at this; omega
+  have hmpx_hi : mpx ≤ 268435456 := by have := aTruth_aBool_eq_true h6; simp only [decide_eq_true_eq] at this; omega
+  have hcw_lo : 1 ≤ cw := by have := aTruth_aBool_eq_true h7; simp only [decide_eq_true_eq] at this; omega
+  have hcw_hi : cw ≤ mw := by have := aTruth_aBool_eq_true h8; simp only [decide_eq_true_eq] at this; omega
+  have hch_lo : 1 ≤ ch := by have := aTruth_aBool_eq_true h9; simp only [decide_eq_true_eq] at this; omega
+  have hch_hi : ch ≤ mh := by have := aTruth_aBool_eq_true h10; simp only [decide_eq_true_eq] at this; omega
+  have hch_ne : (ch == 0) = false := by
+    cases h : (ch == 0)
+    · rfl
+    · have : ch = 0 := eq_of_beq h; omega
+  have hfd_b := fdiv_nonneg_bounds mpx ch (by omega) hch_lo
+  have hfd_wrap : aFxWrap (Int.fdiv mpx ch) = Int.fdiv mpx ch := wrap_id _ (by omega) (by omega)
+  have hfd_fix : aIsFix (Int.fdiv mpx ch) = true := isFix_of_bounds _ (by omega) (by omega)
+  simp only [aFxDiv, hfmpx, hfch, hch_ne, Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false,
+             hfd_wrap, aFxLe, hfcw, hfd_fix, ite_true, aBool_eq_aTrue_iff, decide_eq_true_eq] at h11
+  rw [Int.fdiv_eq_ediv_of_nonneg mpx (by omega)] at h11
+  have hmul : cw * ch ≤ mpx := mul_le_of_le_ediv hch_lo h11
+  exact ⟨hcw_lo, by omega, hch_lo, by omega, hmul⟩
+
+theorem p17_anim_rect_in_bounds (cw ch x y w h : Int)
+    (hcw0 : -1152921504606846976 ≤ cw) (hcw1 : cw < 1152921504606846976)
+    (hch0 : -1152921504606846976 ≤ ch) (hch1 : ch < 1152921504606846976)
+    (hx0 : -1152921504606846976 ≤ x) (hx1 : x < 1152921504606846976)
+    (hy0 : -1152921504606846976 ≤ y) (hy1 : y < 1152921504606846976)
+    (hw0 : -1152921504606846976 ≤ w) (hw1 : w < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ h) (hh1 : h < 1152921504606846976) :
+    webp_anim_enc_geom_anim_rect_ok_p_typed cw ch x y w h = true →
+      0 ≤ x ∧ 0 ≤ y ∧ 1 ≤ w ∧ 1 ≤ h ∧ x + w ≤ cw ∧ y + h ≤ ch ∧ x % 2 = 0 ∧ y % 2 = 0 := by
+  intro hok
+  unfold webp_anim_enc_geom_anim_rect_ok_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hcw_lo, hcw_hi⟩, hch_lo⟩, hch_hi⟩, hx_lo⟩, hx_hi⟩, hy_lo⟩, hy_hi⟩,
+                   hx_ev⟩, hy_ev⟩, hw_lo⟩, hw_hi⟩, hh_lo⟩, hh_hi⟩
+  rw [wrap_id cw hcw0 hcw1, wrap_c 1] at hcw_lo
+  rw [wrap_id cw hcw0 hcw1, wrap_c 16383] at hcw_hi
+  rw [wrap_id ch hch0 hch1, wrap_c 1] at hch_lo
+  rw [wrap_id ch hch0 hch1, wrap_c 16383] at hch_hi
+  rw [wrap_id x hx0 hx1, wrap_c 0] at hx_lo
+  rw [wrap_id x hx0 hx1, sub_id cw 1 hcw0 hcw1 (by decide) (by decide) (by omega) (by omega),
+      wrap_id (cw - 1) (by omega) (by omega)] at hx_hi
+  rw [wrap_id y hy0 hy1, wrap_c 0] at hy_lo
+  rw [wrap_id y hy0 hy1, sub_id ch 1 hch0 hch1 (by decide) (by decide) (by omega) (by omega),
+      wrap_id (ch - 1) (by omega) (by omega)] at hy_hi
+  rw [and_one_nonneg x hx_lo (by omega), wrap_id (x % 2) (by omega) (by omega), wrap_c 0] at hx_ev
+  rw [and_one_nonneg y hy_lo (by omega), wrap_id (y % 2) (by omega) (by omega), wrap_c 0] at hy_ev
+  rw [wrap_id w hw0 hw1, wrap_c 1] at hw_lo
+  rw [wrap_id w hw0 hw1, sub_id cw x hcw0 hcw1 hx0 hx1 (by omega) (by omega),
+      wrap_id (cw - x) (by omega) (by omega)] at hw_hi
+  rw [wrap_id h hh0 hh1, wrap_c 1] at hh_lo
+  rw [wrap_id h hh0 hh1, sub_id ch y hch0 hch1 hy0 hy1 (by omega) (by omega),
+      wrap_id (ch - y) (by omega) (by omega)] at hh_hi
+  omega
+
+theorem p17_anim_duration_u24 (dur : Int)
+    (hd0 : -1152921504606846976 ≤ dur) (hd1 : dur < 1152921504606846976) :
+    webp_anim_enc_geom_anim_duration_ok_p_typed dur = true →
+      0 ≤ dur ∧ dur ≤ 16777215 := by
+  intro hok
+  unfold webp_anim_enc_geom_anim_duration_ok_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨hlo, hhi⟩
+  rw [wrap_id dur hd0 hd1, wrap_c 0] at hlo
+  rw [wrap_id dur hd0 hd1, wrap_c 16777215] at hhi
+  exact ⟨hlo, hhi⟩
+
+theorem p17_anim_budget_monotone (idx mf cpx fpx mcpx cbytes fbytes mob cdur dur : Int)
+    (hi0 : -1152921504606846976 ≤ idx) (hi1 : idx < 1152921504606846976)
+    (hmf0 : -1152921504606846976 ≤ mf) (hmf1 : mf < 1152921504606846976)
+    (hcp0 : -1152921504606846976 ≤ cpx) (hcp1 : cpx < 1152921504606846976)
+    (hfp0 : -1152921504606846976 ≤ fpx) (hfp1 : fpx < 1152921504606846976)
+    (hmc0 : -1152921504606846976 ≤ mcpx) (hmc1 : mcpx < 1152921504606846976)
+    (hcb0 : -1152921504606846976 ≤ cbytes) (hcb1 : cbytes < 1152921504606846976)
+    (hfb0 : -1152921504606846976 ≤ fbytes) (hfb1 : fbytes < 1152921504606846976)
+    (hmo0 : -1152921504606846976 ≤ mob) (hmo1 : mob < 1152921504606846976)
+    (hcd0 : -1152921504606846976 ≤ cdur) (hcd1 : cdur < 1152921504606846976)
+    (hd0 : -1152921504606846976 ≤ dur) (hd1 : dur < 1152921504606846976) :
+    webp_anim_enc_geom_anim_frame_budget_ok_p_typed idx mf cpx fpx mcpx cbytes fbytes mob = true →
+    webp_anim_enc_geom_anim_cum_dur_ok_p_typed cdur dur = true →
+      idx + 1 ≤ mf ∧ cpx + fpx ≤ mcpx ∧ cbytes + fbytes ≤ mob ∧ cdur + dur ≤ 2147483647 := by
+  intro hb hcd
+  unfold webp_anim_enc_geom_anim_frame_budget_ok_p_typed at hb
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
+  rcases hb with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hmf_lo, hmf_hi⟩, hi_lo⟩, hi_lt⟩, hmc_lo⟩, hmc_hi⟩, hcp_lo⟩, hcp_hi⟩,
+                  hfp_lo⟩, hfp_hi⟩, hmo_lo⟩, hmo_hi⟩, hcb_lo⟩, hcb_hi⟩, hfb_lo⟩, hfb_hi⟩
+  rw [wrap_id idx hi0 hi1, wrap_id mf hmf0 hmf1] at hi_lt
+  rw [wrap_id mcpx hmc0 hmc1, wrap_c 1] at hmc_lo
+  rw [wrap_id mcpx hmc0 hmc1, wrap_c 268435456] at hmc_hi
+  rw [wrap_id cpx hcp0 hcp1, wrap_c 0] at hcp_lo
+  rw [wrap_id cpx hcp0 hcp1, wrap_id mcpx hmc0 hmc1] at hcp_hi
+  rw [wrap_id fpx hfp0 hfp1, sub_id mcpx cpx hmc0 hmc1 hcp0 hcp1 (by omega) (by omega),
+      wrap_id (mcpx - cpx) (by omega) (by omega)] at hfp_hi
+  rw [wrap_id mob hmo0 hmo1, wrap_c 1] at hmo_lo
+  rw [wrap_id mob hmo0 hmo1, wrap_c 67108864] at hmo_hi
+  rw [wrap_id cbytes hcb0 hcb1, wrap_c 0] at hcb_lo
+  rw [wrap_id cbytes hcb0 hcb1, wrap_id mob hmo0 hmo1] at hcb_hi
+  rw [wrap_id fbytes hfb0 hfb1, sub_id mob cbytes hmo0 hmo1 hcb0 hcb1 (by omega) (by omega),
+      wrap_id (mob - cbytes) (by omega) (by omega)] at hfb_hi
+  unfold webp_anim_enc_geom_anim_cum_dur_ok_p_typed at hcd
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hcd
+  rcases hcd with ⟨⟨⟨⟨hcd_lo, hcd_hi⟩, hd_lo⟩, hd_hi⟩, hcd_sum⟩
+  rw [wrap_id cdur hcd0 hcd1, wrap_c 0] at hcd_lo
+  rw [wrap_id cdur hcd0 hcd1, wrap_c 2147483647] at hcd_hi
+  rw [wrap_id dur hd0 hd1, sub_id 2147483647 cdur (by decide) (by decide) hcd0 hcd1 (by omega) (by omega),
+      wrap_id (2147483647 - cdur) (by omega) (by omega)] at hcd_sum
+  omega
+
+theorem p17_anim_riff_chunk_even (payload : Int)
+    (hp0 : 0 ≤ payload) (hp1 : payload ≤ 67108864) :
+    webp_anim_enc_geom_anim_riff_chunk_size_typed payload = 8 + payload + payload % 2 ∧
+    webp_anim_enc_geom_anim_riff_chunk_size_typed payload % 2 = 0 := by
+  have heq : webp_anim_enc_geom_anim_riff_chunk_size_typed payload = 8 + payload + payload % 2 := by
+    unfold webp_anim_enc_geom_anim_riff_chunk_size_typed
+    rw [and_one_nonneg payload hp0 (by omega),
+        add_id payload (payload % 2) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id 8 (payload + payload % 2) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  rw [heq]
+  exact ⟨rfl, by omega⟩
+
+-- ===========================================================================
+-- P18: Unified metadata container & length invariants (lib/media_meta_geom.aln)
+-- ===========================================================================
+
+theorem p18_icc_seq_range (seq cnt : Int)
+    (hs0 : -1152921504606846976 ≤ seq) (hs1 : seq < 1152921504606846976)
+    (hc0 : -1152921504606846976 ≤ cnt) (hc1 : cnt < 1152921504606846976) :
+    media_meta_geom_meta_icc_seq_ok_p_typed seq cnt = true →
+      1 ≤ seq ∧ seq ≤ cnt ∧ cnt ≤ 255 := by
+  intro hok
+  unfold media_meta_geom_meta_icc_seq_ok_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨hc_lo, hc_hi⟩, hs_lo⟩, hs_le⟩
+  rw [wrap_id cnt hc0 hc1, wrap_c 255] at hc_hi
+  rw [wrap_id seq hs0 hs1, wrap_c 1] at hs_lo
+  rw [wrap_id seq hs0 hs1, wrap_id cnt hc0 hc1] at hs_le
+  exact ⟨hs_lo, hs_le, hc_hi⟩
+
+theorem p18_icc_total_bounded (total seg max_icc : Int)
+    (ht0 : -1152921504606846976 ≤ total) (ht1 : total < 1152921504606846976)
+    (hs0 : -1152921504606846976 ≤ seg) (hs1 : seg < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_icc) (hm1 : max_icc < 1152921504606846976) :
+    media_meta_geom_meta_icc_total_ok_p_typed total seg max_icc = true →
+      0 ≤ total + seg ∧ total + seg ≤ max_icc ∧ max_icc ≤ 16777216 := by
+  intro hok
+  unfold media_meta_geom_meta_icc_total_ok_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨⟨⟨hm_lo, hm_hi⟩, ht_lo⟩, ht_hi⟩, hs_lo⟩, hs_hi⟩
+  rw [wrap_id max_icc hm0 hm1, wrap_c 0] at hm_lo
+  rw [wrap_id max_icc hm0 hm1, wrap_c 16777216] at hm_hi
+  rw [wrap_id total ht0 ht1, wrap_c 0] at ht_lo
+  rw [wrap_id total ht0 ht1, wrap_id max_icc hm0 hm1] at ht_hi
+  rw [wrap_id seg hs0 hs1, wrap_c 0] at hs_lo
+  rw [wrap_id seg hs0 hs1, sub_id max_icc total hm0 hm1 ht0 ht1 (by omega) (by omega),
+      wrap_id (max_icc - total) (by omega) (by omega)] at hs_hi
+  omega
+
+theorem p18_meta_chunk_len_bounded (plen max_b : Int)
+    (hp0 : -1152921504606846976 ≤ plen) (hp1 : plen < 1152921504606846976)
+    (hm0 : -1152921504606846976 ≤ max_b) (hm1 : max_b < 1152921504606846976) :
+    media_meta_geom_meta_chunk_len_ok_p_typed plen max_b = true →
+      0 ≤ plen ∧ plen ≤ max_b ∧ max_b ≤ 16777216 := by
+  intro hok
+  unfold media_meta_geom_meta_chunk_len_ok_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨hm_lo, hm_hi⟩, hp_lo⟩, hp_hi⟩
+  rw [wrap_id max_b hm0 hm1, wrap_c 16777216] at hm_hi
+  rw [wrap_id plen hp0 hp1, wrap_c 0] at hp_lo
+  rw [wrap_id plen hp0 hp1, wrap_id max_b hm0 hm1] at hp_hi
+  exact ⟨hp_lo, hp_hi, hm_hi⟩
+
+theorem p18_jpeg_seg_u16 (plen hlen : Int)
+    (hp0 : -1152921504606846976 ≤ plen) (hp1 : plen < 1152921504606846976)
+    (hh0 : -1152921504606846976 ≤ hlen) (hh1 : hlen < 1152921504606846976) :
+    media_meta_geom_meta_jpeg_seg_len_ok_p_typed plen hlen = true →
+      0 ≤ plen ∧ 2 + hlen + plen ≤ 65535 := by
+  intro hok
+  unfold media_meta_geom_meta_jpeg_seg_len_ok_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨hh_lo, hh_hi⟩, hp_lo⟩, hp_hi⟩
+  rw [wrap_id hlen hh0 hh1, wrap_c 0] at hh_lo
+  rw [wrap_id hlen hh0 hh1, wrap_c 256] at hh_hi
+  rw [wrap_id plen hp0 hp1, wrap_c 0] at hp_lo
+  rw [wrap_id plen hp0 hp1, sub_id 65533 hlen (by decide) (by decide) hh0 hh1 (by omega) (by omega),
+      wrap_id (65533 - hlen) (by omega) (by omega)] at hp_hi
+  omega
+
+-- ===========================================================================
+-- P19: Streaming tiled ROI, strip progress, & working-memory caps (lib/media_tile_geom.aln)
+-- ===========================================================================
+
+theorem p19_roi_contained (iw ih rx ry rw rh : Int)
+    (hiw0 : -1152921504606846976 ≤ iw) (hiw1 : iw < 1152921504606846976)
+    (hih0 : -1152921504606846976 ≤ ih) (hih1 : ih < 1152921504606846976)
+    (hrx0 : -1152921504606846976 ≤ rx) (hrx1 : rx < 1152921504606846976)
+    (hry0 : -1152921504606846976 ≤ ry) (hry1 : ry < 1152921504606846976)
+    (hrw0 : -1152921504606846976 ≤ rw) (hrw1 : rw < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ rh) (hrh1 : rh < 1152921504606846976) :
+    media_tile_geom_roi_valid_p_typed iw ih rx ry rw rh = true →
+      0 ≤ rx ∧ 0 ≤ ry ∧ 1 ≤ rw ∧ 1 ≤ rh ∧ rx + rw ≤ iw ∧ ry + rh ≤ ih := by
+  intro hok
+  unfold media_tile_geom_roi_valid_p_typed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hiw_lo, hiw_hi⟩, hih_lo⟩, hih_hi⟩, hrx_lo⟩, hrx_hi⟩, hry_lo⟩, hry_hi⟩,
+                   hrw_lo⟩, hrw_hi⟩, hrh_lo⟩, hrh_hi⟩
+  rw [wrap_id iw hiw0 hiw1, wrap_c 1] at hiw_lo
+  rw [wrap_id iw hiw0 hiw1, wrap_c 32768] at hiw_hi
+  rw [wrap_id ih hih0 hih1, wrap_c 1] at hih_lo
+  rw [wrap_id ih hih0 hih1, wrap_c 32768] at hih_hi
+  rw [wrap_id rx hrx0 hrx1, wrap_c 0] at hrx_lo
+  rw [wrap_id rx hrx0 hrx1, sub_id iw 1 hiw0 hiw1 (by decide) (by decide) (by omega) (by omega),
+      wrap_id (iw - 1) (by omega) (by omega)] at hrx_hi
+  rw [wrap_id ry hry0 hry1, wrap_c 0] at hry_lo
+  rw [wrap_id ry hry0 hry1, sub_id ih 1 hih0 hih1 (by decide) (by decide) (by omega) (by omega),
+      wrap_id (ih - 1) (by omega) (by omega)] at hry_hi
+  rw [wrap_id rw hrw0 hrw1, wrap_c 1] at hrw_lo
+  rw [wrap_id rw hrw0 hrw1, sub_id iw rx hiw0 hiw1 hrx0 hrx1 (by omega) (by omega),
+      wrap_id (iw - rx) (by omega) (by omega)] at hrw_hi
+  rw [wrap_id rh hrh0 hrh1, wrap_c 1] at hrh_lo
+  rw [wrap_id rh hrh0 hrh1, sub_id ih ry hih0 hih1 hry0 hry1 (by omega) (by omega),
+      wrap_id (ih - ry) (by omega) (by omega)] at hrh_hi
+  omega
+
+theorem p19_roi_admit_bounds (rw rh bpp mpx mbytes : Int)
+    (hrw0 : -1152921504606846976 ≤ rw) (hrw1 : rw < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ rh) (hrh1 : rh < 1152921504606846976)
+    (hb0 : -1152921504606846976 ≤ bpp) (hb1 : bpp < 1152921504606846976)
+    (hmp0 : -1152921504606846976 ≤ mpx) (hmp1 : mpx < 1152921504606846976)
+    (hmb0 : -1152921504606846976 ≤ mbytes) (hmb1 : mbytes < 1152921504606846976) :
+    media_tile_geom_roi_admit_p (AVal.int rw) (AVal.int rh) (AVal.int bpp) (AVal.int mpx) (AVal.int mbytes) = aTrue →
+      rw * rh ≤ mpx ∧ rw * rh * bpp ≤ mbytes := by
+  intro hok
+  unfold media_tile_geom_roi_admit_p at hok
+  have hgrw := in61_of_bounds rw hrw0 hrw1
+  have hgrh := in61_of_bounds rh hrh0 hrh1
+  have hgb := in61_of_bounds bpp hb0 hb1
+  have hgmp := in61_of_bounds mpx hmp0 hmp1
+  have hgmb := in61_of_bounds mbytes hmb0 hmb1
+  have hfrw := isFix_of_bounds rw hrw0 hrw1
+  have hfrh := isFix_of_bounds rh hrh0 hrh1
+  have hfb := isFix_of_bounds bpp hb0 hb1
+  have hfmp := isFix_of_bounds mpx hmp0 hmp1
+  have hfmb := isFix_of_bounds mbytes hmb0 hmb1
+  simp only [aGuard, hgrw, hgrh, hgb, hgmp, hgmb, ite_true] at hok
+  have ⟨h1, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h2, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h3, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h4, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h5, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h6, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h7, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h8, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h9, hok⟩ := ite_nil_eq_aTrue hok
+  have ⟨h10, h11⟩ := ite_nil_eq_aTrue hok
+  simp only [aFxGe, aFxLe, aFxEq, hfrw, hfrh, hfb, hfmp, hfmb, isFix_c 1, isFix_c 3, isFix_c 4,
+             isFix_c 32768, isFix_c 67108864, Bool.and_self, ite_true] at h1 h2 h3 h4 h5 h6 h7 h8 h9
+  have hrw_lo : 1 ≤ rw := by have := aTruth_aBool_eq_true h1; simp only [decide_eq_true_eq] at this; omega
+  have hrw_hi : rw ≤ 32768 := by have := aTruth_aBool_eq_true h2; simp only [decide_eq_true_eq] at this; omega
+  have hrh_lo : 1 ≤ rh := by have := aTruth_aBool_eq_true h3; simp only [decide_eq_true_eq] at this; omega
+  have hrh_hi : rh ≤ 32768 := by have := aTruth_aBool_eq_true h4; simp only [decide_eq_true_eq] at this; omega
+  have hbpp_v : bpp = 1 ∨ bpp = 3 ∨ bpp = 4 := by
+    by_cases hb1eq : bpp = 1
+    · exact Or.inl hb1eq
+    · simp only [hb1eq, decide_false, aBool, ite_false, aTruth] at h5
+      by_cases hb3eq : bpp = 3
+      · exact Or.inr (Or.inl hb3eq)
+      · simp only [hb3eq, decide_false, aBool, ite_false, aTruth] at h5
+        by_cases hb4eq : bpp = 4
+        · exact Or.inr (Or.inr hb4eq)
+        · simp only [hb4eq, decide_false, aBool, ite_false, aTruth] at h5
+          cases h5
+  have hmp_lo : 1 ≤ mpx := by have := aTruth_aBool_eq_true h6; simp only [decide_eq_true_eq] at this; omega
+  have hmp_hi : mpx ≤ 67108864 := by have := aTruth_aBool_eq_true h7; simp only [decide_eq_true_eq] at this; omega
+  have hmb_lo : 1 ≤ mbytes := by have := aTruth_aBool_eq_true h8; simp only [decide_eq_true_eq] at this; omega
+  have hmb_hi : mbytes ≤ 67108864 := by have := aTruth_aBool_eq_true h9; simp only [decide_eq_true_eq] at this; omega
+  have hrh_ne : (rh == 0) = false := by
+    cases h : (rh == 0)
+    · rfl
+    · have : rh = 0 := eq_of_beq h; omega
+  have hfd1_b := fdiv_nonneg_bounds mpx rh (by omega) hrh_lo
+  have hfd1_wrap : aFxWrap (Int.fdiv mpx rh) = Int.fdiv mpx rh := wrap_id _ (by omega) (by omega)
+  have hfd1_fix : aIsFix (Int.fdiv mpx rh) = true := isFix_of_bounds _ (by omega) (by omega)
+  simp only [aFxDiv, hfmp, hfrh, hrh_ne, Bool.and_self, Bool.not_true, Bool.false_eq_true, ite_false,
+             hfd1_wrap, aFxLe, hfrw, hfd1_fix, ite_true] at h10
+  have hrw_div : rw ≤ Int.fdiv mpx rh := by have := aTruth_aBool_eq_true h10; simp only [decide_eq_true_eq] at this; omega
+  rw [Int.fdiv_eq_ediv_of_nonneg mpx (by omega)] at hrw_div
+  have hpx_le : rw * rh ≤ mpx := mul_le_of_le_ediv hrh_lo hrw_div
+  have hpx_lo : 1 ≤ rw * rh := by
+    have : 1 * 1 ≤ rw * rh := Int.mul_le_mul hrw_lo hrh_lo (by omega) (by omega)
+    omega
+  have hpx_eq : aFxMulInt rw rh = rw * rh :=
+    mul_id rw rh hrw0 hrw1 hrh0 hrh1 (by omega) (by omega)
+  have hpx_fix : aIsFix (rw * rh) = true := isFix_of_bounds _ (by omega) (by omega)
+  have hbpp_lo : 1 ≤ bpp := by rcases hbpp_v with rfl | rfl | rfl <;> omega
+  have hbpp_ne : (bpp == 0) = false := by
+    cases h : (bpp == 0)
+    · rfl
+    · have : bpp = 0 := eq_of_beq h; omega
+  have hfd2_b := fdiv_nonneg_bounds mbytes bpp (by omega) hbpp_lo
+  have hfd2_wrap : aFxWrap (Int.fdiv mbytes bpp) = Int.fdiv mbytes bpp := wrap_id _ (by omega) (by omega)
+  have hfd2_fix : aIsFix (Int.fdiv mbytes bpp) = true := isFix_of_bounds _ (by omega) (by omega)
+  simp only [aFxMul, hfrw, hfrh, Bool.and_self, ite_true, hpx_eq,
+             aFxDiv, hfmb, hfb, hbpp_ne, Bool.not_true, Bool.false_eq_true, ite_false,
+             hfd2_wrap, aFxLe, hpx_fix, hfd2_fix, aBool_eq_aTrue_iff, decide_eq_true_eq] at h11
+  rw [Int.fdiv_eq_ediv_of_nonneg mbytes (by omega)] at h11
+  have hbytes_le : (rw * rh) * bpp ≤ mbytes := mul_le_of_le_ediv hbpp_lo h11
+  exact ⟨hpx_le, hbytes_le⟩
+
+theorem p19_roi_pixel_offset_in_bounds (rw rh bpp x y : Int)
+    (hrw0 : -1152921504606846976 ≤ rw) (hrw1 : rw < 1152921504606846976)
+    (hrh0 : -1152921504606846976 ≤ rh) (hrh1 : rh < 1152921504606846976)
+    (hb0 : -1152921504606846976 ≤ bpp) (hb1 : bpp < 1152921504606846976)
+    (hx0 : -1152921504606846976 ≤ x) (hx1 : x < 1152921504606846976)
+    (hy0 : -1152921504606846976 ≤ y) (hy1 : y < 1152921504606846976) :
+    media_tile_geom_roi_pixel_offset_ok_p_typed rw rh bpp x y = true →
+      0 ≤ (y * rw + x) * bpp ∧ (y * rw + x) * bpp + bpp ≤ rw * rh * bpp := by
+  intro hok
+  unfold media_tile_geom_roi_pixel_offset_ok_p_typed at hok
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hok
+  rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨hrw_lo, hrw_hi⟩, hrh_lo⟩, hrh_hi⟩, hbpp⟩, hx_lo⟩, hx_lt⟩, hy_lo⟩, hy_lt⟩
+  rw [wrap_id rw hrw0 hrw1, wrap_c 1] at hrw_lo
+  rw [wrap_id rw hrw0 hrw1, wrap_c 32768] at hrw_hi
+  rw [wrap_id rh hrh0 hrh1, wrap_c 1] at hrh_lo
+  rw [wrap_id rh hrh0 hrh1, wrap_c 32768] at hrh_hi
+  rw [wrap_id x hx0 hx1, wrap_c 0] at hx_lo
+  rw [wrap_id x hx0 hx1, wrap_id rw hrw0 hrw1] at hx_lt
+  rw [wrap_id y hy0 hy1, wrap_c 0] at hy_lo
+  rw [wrap_id y hy0 hy1, wrap_id rh hrh0 hrh1] at hy_lt
+  have hbpp_v : bpp = 1 ∨ bpp = 3 ∨ bpp = 4 := by
+    rcases hbpp with (h1 | h3) | h4
+    · rw [wrap_id bpp hb0 hb1, wrap_c 1] at h1; exact Or.inl h1
+    · rw [wrap_id bpp hb0 hb1, wrap_c 3] at h3; exact Or.inr (Or.inl h3)
+    · rw [wrap_id bpp hb0 hb1, wrap_c 4] at h4; exact Or.inr (Or.inr h4)
+  have hbpp_pos : 1 ≤ bpp := by rcases hbpp_v with rfl | rfl | rfl <;> omega
+  have hyrw_lo : 0 ≤ y * rw := Int.mul_nonneg hy_lo (by omega)
+  have hpx_lt : y * rw + x + 1 ≤ rw * rh := by
+    have h1 : (y + 1) * rw ≤ rh * rw := Int.mul_le_mul_of_nonneg_right (by omega) (by omega)
+    have h2 : (y + 1) * rw = y * rw + rw := by rw [Int.add_mul, Int.one_mul]
+    have h3 : rh * rw = rw * rh := Int.mul_comm rh rw
+    omega
+  have hlo : 0 ≤ (y * rw + x) * bpp := Int.mul_nonneg (by omega) (by omega)
+  have hhi : (y * rw + x) * bpp + bpp ≤ rw * rh * bpp := by
+    have h1 : (y * rw + x + 1) * bpp ≤ (rw * rh) * bpp :=
+      Int.mul_le_mul_of_nonneg_right hpx_lt (by omega)
+    have h2 : (y * rw + x + 1) * bpp = (y * rw + x) * bpp + bpp := by
+      rw [Int.add_mul, Int.one_mul]
+    omega
+  exact ⟨hlo, hhi⟩
+
+theorem p19_strip_height_progress (ih y sh : Int)
+    (hih0 : 1 ≤ ih) (hih1 : ih ≤ 32768)
+    (hy0 : 0 ≤ y) (hy1 : y < ih)
+    (hsh0 : 1 ≤ sh) (hsh1 : sh ≤ 1024) :
+    let h := media_tile_geom_strip_height_for_typed ih y sh
+    1 ≤ h ∧ h ≤ sh ∧ y + h ≤ ih := by
+  dsimp only []
+  unfold media_tile_geom_strip_height_for_typed
+  rw [sub_id ih y (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id sh (by omega) (by omega),
+      wrap_id (ih - y) (by omega) (by omega)]
+  split <;> omega
+
+theorem p19_tile_work_mem_caps (iw sbpp scnt mv mwb : Int)
+    (hiw0 : -1152921504606846976 ≤ iw) (hiw1 : iw < 1152921504606846976)
+    (hsb0 : -1152921504606846976 ≤ sbpp) (hsb1 : sbpp < 1152921504606846976)
+    (hsc0 : -1152921504606846976 ≤ scnt) (hsc1 : scnt < 1152921504606846976)
+    (hmv0 : -1152921504606846976 ≤ mv) (hmv1 : mv < 1152921504606846976)
+    (hmw0 : -1152921504606846976 ≤ mwb) (hmw1 : mwb < 1152921504606846976) :
+    (media_tile_geom_tile_png_work_mem_ok_p_typed iw sbpp scnt mwb = true →
+      2 * (iw * sbpp + 1) + scnt * 64 + 262144 ≤ mwb) ∧
+    (media_tile_geom_tile_jpeg_work_mem_ok_p_typed iw mv mwb = true →
+      (iw + 32) * 12 * (8 * mv + 4) + 393216 ≤ mwb) := by
+  constructor
+  · intro hok
+    unfold media_tile_geom_tile_png_work_mem_ok_p_typed at hok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    rcases hok with ⟨⟨⟨⟨⟨⟨⟨⟨hiw_lo, hiw_hi⟩, hsb_lo⟩, hsb_hi⟩, hsc_lo⟩, hsc_hi⟩, hmw_lo⟩, hmw_hi⟩, hle⟩
+    rw [wrap_id iw hiw0 hiw1, wrap_c 1] at hiw_lo
+    rw [wrap_id iw hiw0 hiw1, wrap_c 32768] at hiw_hi
+    rw [wrap_id sbpp hsb0 hsb1, wrap_c 1] at hsb_lo
+    rw [wrap_id sbpp hsb0 hsb1, wrap_c 4] at hsb_hi
+    rw [wrap_id scnt hsc0 hsc1, wrap_c 1] at hsc_lo
+    rw [wrap_id scnt hsc0 hsc1, wrap_c 16384] at hsc_hi
+    rw [wrap_id mwb hmw0 hmw1, wrap_c 0] at hmw_lo
+    rw [wrap_id mwb hmw0 hmw1, wrap_c 67108864] at hmw_hi
+    have hm1_lo : 1 ≤ iw * sbpp := by
+      have : 1 * 1 ≤ iw * sbpp := Int.mul_le_mul hiw_lo hsb_lo (by omega) (by omega)
+      omega
+    have hm1_hi : iw * sbpp ≤ 32768 * 4 := mul_le_prod (by omega) hiw_hi (by omega) hsb_hi
+    rw [mul_id iw sbpp hiw0 hiw1 hsb0 hsb1 (by omega) (by omega),
+        add_id (iw * sbpp) 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 2 (iw * sbpp + 1) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id scnt 64 hsc0 hsc1 (by decide) (by decide) (by omega) (by omega),
+        add_id (2 * (iw * sbpp + 1)) (scnt * 64) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id (2 * (iw * sbpp + 1) + scnt * 64) 262144 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        wrap_id (2 * (iw * sbpp + 1) + scnt * 64 + 262144) (by omega) (by omega),
+        wrap_id mwb hmw0 hmw1] at hle
+    exact hle
+  · intro hok
+    unfold media_tile_geom_tile_jpeg_work_mem_ok_p_typed at hok
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+    rcases hok with ⟨⟨⟨⟨⟨⟨hiw_lo, hiw_hi⟩, hmv_lo⟩, hmv_hi⟩, hmw_lo⟩, hmw_hi⟩, hle⟩
+    rw [wrap_id iw hiw0 hiw1, wrap_c 1] at hiw_lo
+    rw [wrap_id iw hiw0 hiw1, wrap_c 32768] at hiw_hi
+    rw [wrap_id mv hmv0 hmv1, wrap_c 1] at hmv_lo
+    rw [wrap_id mv hmv0 hmv1, wrap_c 4] at hmv_hi
+    rw [wrap_id mwb hmw0 hmw1, wrap_c 0] at hmw_lo
+    rw [wrap_id mwb hmw0 hmw1, wrap_c 67108864] at hmw_hi
+    have hplane_lo : 0 ≤ (iw + 32) * (12 * (8 * mv + 4)) := Int.mul_nonneg (by omega) (by omega)
+    have hplane_hi : (iw + 32) * (12 * (8 * mv + 4)) ≤ 32800 * (12 * 36) :=
+      mul_le_prod (by omega) (by omega) (by omega) (by omega)
+    rw [add_id iw 32 hiw0 hiw1 (by decide) (by decide) (by omega) (by omega),
+        mul_id 8 mv (by decide) (by decide) hmv0 hmv1 (by omega) (by omega),
+        add_id (8 * mv) 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        mul_id 12 (8 * mv + 4) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        mul_id (iw + 32) (12 * (8 * mv + 4)) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+        add_id ((iw + 32) * (12 * (8 * mv + 4))) 393216 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+        wrap_id ((iw + 32) * (12 * (8 * mv + 4)) + 393216) (by omega) (by omega),
+        wrap_id mwb hmw0 hmw1] at hle
+    have hassoc : (iw + 32) * 12 * (8 * mv + 4) = (iw + 32) * (12 * (8 * mv + 4)) := Int.mul_assoc _ _ _
+    omega
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -4732,5 +5218,19 @@ theorem p16_vp8_enc_final_caps_safe (w h part0_len part1_len max_out : Int)
 #print axioms p16_vp8_enc_qindex_range
 #print axioms p16_vp8_enc_bool_step_range
 #print axioms p16_vp8_enc_final_caps_safe
+#print axioms p17_anim_dims_u14
+#print axioms p17_anim_rect_in_bounds
+#print axioms p17_anim_duration_u24
+#print axioms p17_anim_budget_monotone
+#print axioms p17_anim_riff_chunk_even
+#print axioms p18_icc_seq_range
+#print axioms p18_icc_total_bounded
+#print axioms p18_meta_chunk_len_bounded
+#print axioms p18_jpeg_seg_u16
+#print axioms p19_roi_contained
+#print axioms p19_roi_admit_bounds
+#print axioms p19_roi_pixel_offset_in_bounds
+#print axioms p19_strip_height_progress
+#print axioms p19_tile_work_mem_caps
 
 end MediaProofs
