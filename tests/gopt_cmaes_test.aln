@@ -291,9 +291,29 @@
         (direct-scale-oracle "direct-extreme-lipschitz-scale" ramp-unit 1.7e308 1.0e-4 301 -1.7e308 1.0e304)
         (direct-scale-oracle "direct-extreme-factor-scale" trough-unit 1.7e308 0.2 151 -1.7e308 2.0e305)))
 
+;; Verify tight lane-cap CMA-ES matches default-cap CMA-ES bit-for-bit (cap-independent eigensolver).
+(def- cma-cap-parity? () -> bool
+  (match (g/gopt-limits 100 10000)
+    ((r/Err _) nil)
+    ((r/Ok l-tight)
+     (let* ((lo (f64-vec-make 10 -4.0)) (hi (f64-vec-make 10 4.0)) (x0 (f64-vec-make 10 2.1))
+            (r1 (c/gopt-cmaes-solve ellipse x0 lo hi 0.8 17 2000 1.0e-12 t 'penalty 'none 0 l-tight))
+            (r2 (c/gopt-cmaes-solve ellipse x0 lo hi 0.8 17 2000 1.0e-12 t 'penalty 'none 0 (g/gopt-default-limits))))
+       (match r1
+         ((r/Err _) nil)
+         ((r/Ok q1)
+          (match r2
+            ((r/Err _) nil)
+            ((r/Ok q2)
+             (and (equal (f64->bits (at q1 1)) (f64->bits (at q2 1)))
+                  (equal (bytes-from-tvec (at q1 0) 0 10) (bytes-from-tvec (at q2 0) 0 10))
+                  (equal (at q1 2) (at q2 2))
+                  (equal (at q1 3) (at q2 3)))))))))))
+
 ;; Parameter pins are independent of optimization quality and catch off-by-one default populations.
 (def- params () -> bool
   (and (equal (c/gopt-cmaes-popsize 10) (r/Ok 10)) (equal (c/gopt-cmaes-popsize 20) (r/Ok 12))
+       (cma-cap-parity?)
        (match (c/gopt-cmaes-chi 10)
          ((r/Err _) nil) ((r/Ok q) (f64< (g/gopt-abs (f64- q 3.084327759799864)) 1.0e-14)))))
 
