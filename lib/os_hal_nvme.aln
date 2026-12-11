@@ -583,13 +583,12 @@
               (res/Ok (make-nvmeprpplan iova next-page nil byte-len dma-lo dma-hi))))
            (t
             (let* ((rem-bytes (fx- byte-len first-rem))
-                   (rem-pages (fx/ (fx+ rem-bytes 4095) 4096))
-                   (overlaps (not (or (fx<= (fx+ prp-list-iova 4096) iova)
-                                      (fx>= prp-list-iova (fx+ iova byte-len))))))
+                   (rem-pages (fx/ (fx+ rem-bytes 4095) 4096)))
               (cond
                 ((fx> rem-pages (NVME-MAX-PRP-LIST)) (res/Err "ERR_LIMIT"))
                 ((or (not (fx= (fxand prp-list-iova 4095) 0)) (fx< prp-list-iova dma-lo)
-                     (fx> 4096 (fx- dma-hi prp-list-iova)) (fx> (fx* rem-pages 4096) (fx- dma-hi next-page)) overlaps)
+                     (fx> 4096 (fx- dma-hi prp-list-iova)) (fx> (fx* rem-pages 4096) (fx- dma-hi next-page))
+                     (not (disj-p prp-list-iova 4096 iova byte-len)))
                  (res/Err "ERR_ARG"))
                 (t (res/Ok (make-nvmeprpplan iova prp-list-iova
                              (build-prp-pages next-page rem-pages nil) byte-len dma-lo dma-hi)))))))))))
@@ -640,10 +639,9 @@
              ((fx<= bl (fx+ first-rem 4096))
               (and (fx= (fxand p2 4095) 0) (fx>= p2 dlo) (fx<= 4096 (fx- dhi p2))
                    (not (fx= p2 p1-pg)) (null ps)))
-             (t (let* ((rem-pgs (fx/ (fx+ (fx- bl first-rem) 4095) 4096))
-                       (ovlp (not (or (fx<= (fx+ p2 4096) p1) (fx>= p2 (fx+ p1 bl))))))
+             (t (let ((rem-pgs (fx/ (fx+ (fx- bl first-rem) 4095) 4096)))
                   (and (fx<= rem-pgs (NVME-MAX-PRP-LIST)) (fx= (fxand p2 4095) 0)
-                       (fx>= p2 dlo) (fx<= 4096 (fx- dhi p2)) (not ovlp)
+                       (fx>= p2 dlo) (fx<= 4096 (fx- dhi p2)) (disj-p p2 4096 p1 bl)
                        (fx= (length ps) rem-pgs) (prp-list-ok-p ps dlo dhi p1-pg p2 (map)))))))))
   ;; Build a 64-byte READ/WRITE SQE from a validated NvmePrpPlan and NvmeQual, enforcing exact byte-length
   ;; match against count * lba-size, DMA window/PRP non-overlap, MDTS (max-xfer-lbas), and Root 7 confinement.
@@ -913,29 +911,24 @@
                   (nvmequeuestate-sq-tail aq2) (nvmequeuestate-cq-phase aq2))))))))))
   ;; Mark all software workers on queue q stopped (step 1 of strict retirement order).
   (def nvme-q-mark-workers-stopped ((q NvmeQueueState)) -> NvmeQueueState
-    (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q)
-      (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
+    (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q)))
   ;; Mark Delete I/O SQ completed on queue q (requires workers-stopped first).
   (def nvme-q-mark-sq-deleted ((q NvmeQueueState)) -> NvmeQueueState
     (if (not (nvmequeuestate-workers-stopped q)) q
-      (q-with-flags q (nvmequeuestate-quarantined q) t t (nvmequeuestate-cq-deleted q)
-        (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))))
+      (q-with-flags q (nvmequeuestate-quarantined q) t t (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))))
   ;; Mark Delete I/O CQ completed on queue q (requires workers-stopped and sq-deleted first).
   (def nvme-q-mark-cq-deleted ((q NvmeQueueState)) -> NvmeQueueState
     (if (not (and (nvmequeuestate-workers-stopped q) (nvmequeuestate-sq-deleted q))) q
-      (q-with-flags q (nvmequeuestate-quarantined q) t t t (nvmequeuestate-reset-rdy0 q)
-        (nvmequeuestate-iommu-barrier-done q))))
+      (q-with-flags q (nvmequeuestate-quarantined q) t t t (nvmequeuestate-reset-rdy0 q) (nvmequeuestate-iommu-barrier-done q))))
   ;; Mark controller reset reached CSTS.RDY == 0 (requires workers-stopped first).
   (def nvme-q-mark-reset-rdy0 ((q NvmeQueueState)) -> NvmeQueueState
     (if (not (nvmequeuestate-workers-stopped q)) q
-      (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q)
-        (nvmequeuestate-cq-deleted q) t (nvmequeuestate-iommu-barrier-done q))))
+      (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q) t (nvmequeuestate-iommu-barrier-done q))))
   ;; Mark IOMMU reuse barrier completed for queue memory (requires workers-stopped AND ((SQ+CQ deleted) OR RDY=0)).
   (def nvme-q-mark-iommu-barrier ((q NvmeQueueState)) -> NvmeQueueState
     (if (not (and (nvmequeuestate-workers-stopped q)
                   (or (and (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q)) (nvmequeuestate-reset-rdy0 q)))) q
-      (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q)
-        (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) t)))
+      (q-with-flags q (nvmequeuestate-quarantined q) t (nvmequeuestate-sq-deleted q) (nvmequeuestate-cq-deleted q) (nvmequeuestate-reset-rdy0 q) t)))
   ;; True iff queue labels and memory may be safely reused: workers stopped AND ((SQ deleted then CQ deleted)
   ;; OR controller reset RDY=0) AND IOMMU reuse barrier completed.
   (def nvme-q-can-reuse-p ((q NvmeQueueState)) -> bool
@@ -1005,33 +998,26 @@
   ;; Rebuild st updating pending, erasing, completed-erases, ready-blks and flush fields.
   (def- fs-with-io ((st NvmeFsState) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))
                     (ce (list (vec i64))) (rb (map i64 bool)) (fseq i64) (af (res/Option NvmeActiveFlush))) -> NvmeFsState
-    (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st)
-      (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st)
-      (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st) ws er ce rb fseq af))
+    (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st) (nvmefsstate-held-mtok st)
+      (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st) (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st) ws er ce rb fseq af))
   ;; Rebuild st keeping flush fields unchanged while updating pending, erasing, completed-erases and ready-blks.
-  (def- fs-with-pe ((st NvmeFsState) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))
-                    (ce (list (vec i64))) (rb (map i64 bool))) -> NvmeFsState
+  (def- fs-with-pe ((st NvmeFsState) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx)) (ce (list (vec i64))) (rb (map i64 bool))) -> NvmeFsState
     (fs-with-io st ws er ce rb (nvmefsstate-flush-seq st) (nvmefsstate-active-flush st)))
   ;; Rebuild st updating mount flags, media-retains and gen-ended while keeping I/O state unchanged.
   (def- fs-with-mount ((st NvmeFsState) (ro bool) (rw bool) (mtok i64) (rwg i64) (ended bool) (ret bool)) -> NvmeFsState
-    (fs-upd st (nvmefsstate-erase-seq st) ro rw mtok rwg ended ret (nvmefsstate-write-seq st)
-      (nvmefsstate-pending st) (nvmefsstate-erasing st) (nvmefsstate-completed-erases st)
-      (nvmefsstate-ready-blks st) (nvmefsstate-flush-seq st) (nvmefsstate-active-flush st)))
+    (fs-upd st (nvmefsstate-erase-seq st) ro rw mtok rwg ended ret (nvmefsstate-write-seq st) (nvmefsstate-pending st)
+      (nvmefsstate-erasing st) (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st) (nvmefsstate-flush-seq st) (nvmefsstate-active-flush st)))
   ;; Rebuild st updating write-seq, pending and erasing maps while keeping mount/flush unchanged.
   (def- fs-with-wr ((st NvmeFsState) (wseq i64) (ws (list NvmePendingWrite)) (er (map i64 NvmeEraseTx))) -> NvmeFsState
-    (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st)
-      (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st)
-      (nvmefsstate-media-retains-erased st) wseq ws er (nvmefsstate-completed-erases st)
-      (nvmefsstate-ready-blks st) (nvmefsstate-flush-seq st) (nvmefsstate-active-flush st)))
+    (fs-upd st (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st) (nvmefsstate-held-mtok st)
+      (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st) (nvmefsstate-media-retains-erased st) wseq ws er
+      (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st) (nvmefsstate-flush-seq st) (nvmefsstate-active-flush st)))
   ;; Rebuild st updating next-q-inst, live-queues and unretired-qids while preserving all other fields.
   (def- fs-with-queues ((st NvmeFsState) (nqi i64) (lq (map i64 (pair i64 i64))) (uq (map i64 i64))) -> NvmeFsState
-    (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st)
-      (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st) (nvmefsstate-erase-seq st)
-      (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st) (nvmefsstate-held-mtok st)
-      (nvmefsstate-rw-gen st) (nvmefsstate-gen-ended st) (nvmefsstate-media-retains-erased st)
-      (nvmefsstate-write-seq st) (nvmefsstate-pending st) (nvmefsstate-erasing st)
-      (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st) (nvmefsstate-flush-seq st)
-      (nvmefsstate-active-flush st) nqi lq uq))
+    (make-nvmefsstate (nvmefsstate-qual st) (nvmefsstate-media-id st) (nvmefsstate-attach-gen st) (nvmefsstate-inc-lo st) (nvmefsstate-inc-hi st)
+      (nvmefsstate-erase-seq st) (nvmefsstate-mounted-ro st) (nvmefsstate-mounted-rw st) (nvmefsstate-held-mtok st) (nvmefsstate-rw-gen st)
+      (nvmefsstate-gen-ended st) (nvmefsstate-media-retains-erased st) (nvmefsstate-write-seq st) (nvmefsstate-pending st) (nvmefsstate-erasing st)
+      (nvmefsstate-completed-erases st) (nvmefsstate-ready-blks st) (nvmefsstate-flush-seq st) (nvmefsstate-active-flush st) nqi lq uq))
   ;; Verify optional NvmeCqeMatch against expected (q-inst, qid, cid, spos, seq, op): 0=None, 1=Ok, 2=Err, -1=mismatch.
   (def- cqe-proof-check ((proof (res/Option NvmeCqeMatch)) (qinst i64) (qid i64) (cid i64)
                          (spos i64) (sq i64) (op i64)) -> i64
@@ -1082,21 +1068,28 @@
                (st2 (fs-with-queues st ninst (put lq qid (cons inst 0)) (put uq qid inst)))
                ((v1 !vec) (put (put (put (put (put v 0 ninst) 1 st2) 2 q) 3 t) 4 "")))
           (make-nvmequeuealloc v1)))))
-  ;; Retire queue q (active or preserved across end-generation/reattach) after verifying nvme-q-can-reuse-p
-  ;; (workers stopped, SQ/CQ deleted or RDY=0, IOMMU barrier): retires writes and clears live/unretired qid.
+  ;; Clear in-flight verify-READ bindings on retired queue incarnation inst so verify can resume on another queue.
+  (def- clear-q-ver-loop ((ks (list i64)) (er (map i64 NvmeEraseTx)) (inst i64)) -> (map i64 NvmeEraseTx)
+    (if (null ks) er
+      (let* ((b (car ks)) (tx (get er b))
+             (er2 (if (fx= (nvmeerasetx-ver-qinst tx) inst)
+                    (put er b (make-nvmeerasetx (nvmeerasetx-seq tx) b (nvmeerasetx-phase tx) (nvmeerasetx-total-segs tx) (nvmeerasetx-sub-mask tx)
+                                (nvmeerasetx-done-mask tx) (nvmeerasetx-dur-mask tx) (nvmeerasetx-max-wid tx) (nvmeerasetx-any-started tx) 0 0 0 0 0 (nvmeerasetx-ver-off tx) 0)) er)))
+        (clear-q-ver-loop (cdr ks) er2 inst))))
+  ;; Retire queue q after verifying nvme-q-can-reuse-p: retires writes, clears dead-queue flush/verify-READ, drops qid.
   (def nvme-fs-retire-queue ((st NvmeFsState) (q NvmeQueueState)) -> NvmeFsRes
     (let* ((qid (nvmequeuestate-qid q)) (inst (nvmequeuestate-q-inst-id q))
            (lq (nvmefsstate-live-queues st)) (uq (nvmefsstate-unretired-qids st))
-           (tracked (and (fx> inst 0)
-                         (or (and (has uq qid) (fx= (get uq qid) inst))
-                             (and (has lq qid) (fx= (car (get lq qid)) inst))))))
+           (tracked (and (fx> inst 0) (or (and (has uq qid) (fx= (get uq qid) inst)) (and (has lq qid) (fx= (car (get lq qid)) inst))))))
       (cond
         ((not tracked) (fs-err st 1 "ERR_STALE" qid))
         ((not (nvme-q-can-reuse-p q)) (fs-err st 1 "ERR_STATE" qid))
         (t (let* ((st1 (nvme-fs-retire-queue-writes st qid))
-                  (st2 (fs-with-queues st1 (nvmefsstate-next-q-inst st1)
-                         (del (nvmefsstate-live-queues st1) qid) (del (nvmefsstate-unretired-qids st1) qid))))
-             (make-nvmefsres st2 (hc/hal-ok (ht/DvInt qid) 0) (vec qid inst) nil))))))
+                  (af (match (nvmefsstate-active-flush st1) ((res/Some f) (if (fx= (nvmeactiveflush-q-inst f) inst) (res/None) (nvmefsstate-active-flush st1))) (_ (res/None))))
+                  (er1 (clear-q-ver-loop (map-keys (nvmefsstate-erasing st1)) (nvmefsstate-erasing st1) inst))
+                  (st2 (fs-with-io st1 (nvmefsstate-pending st1) er1 (nvmefsstate-completed-erases st1) (nvmefsstate-ready-blks st1) (nvmefsstate-flush-seq st1) af))
+                  (st3 (fs-with-queues st2 (nvmefsstate-next-q-inst st2) (del (nvmefsstate-live-queues st2) qid) (del (nvmefsstate-unretired-qids st2) qid))))
+             (make-nvmefsres st3 (hc/hal-ok (ht/DvInt qid) 0) (vec qid inst) nil))))))
   ;; True iff q is the currently active queue incarnation for its qid on st's live generation.
   (def- fs-queue-live-p ((st NvmeFsState) (q NvmeQueueState)) -> bool
     (let ((qid (nvmequeuestate-qid q)) (inst (nvmequeuestate-q-inst-id q)) (lq (nvmefsstate-live-queues st)))
@@ -1111,12 +1104,18 @@
           ((and (fx= (nvmependingwrite-status (car ws)) (WR-INFLIGHT))
                 (fx= (nvmependingwrite-q-inst (car ws)) inst) (fx= (nvmependingwrite-cid (car ws)) cid)) t)
           (t (pw-cid-inflight-p (cdr ws) inst cid))))
-  ;; True iff any WR-INFLIGHT pending write or active flush on st already holds (q-inst, cid).
+  ;; True iff any active erase verify-READ holds (inst, cid).
+  (def- er-cid-inflight-p ((ks (list i64)) (er (map i64 NvmeEraseTx)) (inst i64) (cid i64)) -> bool
+    (cond ((null ks) nil)
+          ((let ((tx (get er (car ks)))) (and (fx> (nvmeerasetx-ver-seq tx) 0) (fx= (nvmeerasetx-ver-qinst tx) inst) (fx= (nvmeerasetx-ver-cid tx) cid))) t)
+          (t (er-cid-inflight-p (cdr ks) er inst cid))))
+  ;; True iff any WR-INFLIGHT pending write, active flush, or erase verify-READ on st already holds (q-inst, cid).
   (def- fs-cid-inflight-p ((st NvmeFsState) (inst i64) (cid i64)) -> bool
     (or (match (nvmefsstate-active-flush st)
           ((res/Some af) (and (fx= (nvmeactiveflush-q-inst af) inst) (fx= (nvmeactiveflush-cid af) cid)))
           (_ nil))
-        (pw-cid-inflight-p (nvmefsstate-pending st) inst cid)))
+        (pw-cid-inflight-p (nvmefsstate-pending st) inst cid)
+        (er-cid-inflight-p (map-keys (nvmefsstate-erasing st)) (nvmefsstate-erasing st) inst cid)))
   ;; Advance live-queues[qid] min-next-pos to spos + 1 so stale pre-submit queue copies are rejected.
   (def- fs-adv-qpos ((st NvmeFsState) (q NvmeQueueState) (spos i64)) -> NvmeFsState
     (fs-with-queues st (nvmefsstate-next-q-inst st)
