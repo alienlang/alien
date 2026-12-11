@@ -1738,8 +1738,10 @@
 
 ;; Set or clear bit `r` (0..30) in bitmask `m`.
 (def- xav-a64-gc-bset ((m i64) (r i64) (on bool)) -> i64
-  (if (or (fx< r 0) (fx>= r 31)) m
-    (if on (fxor m (xav-bit r)) (fxand m (fxxor (xav-bit r) -1)))))
+  (cond
+    ((or (fx< r 0) (fx>= r 31)) m)
+    (on (fxor m (xav-bit r)))
+    (t (fxand m (fxxor (xav-bit r) -1)))))
 
 ;; True when 64-bit constant `v` is GC-safe (fixnum `(v & 7) == 0`, `t` 3, or `nil` 7).
 (def- xav-a64-gc-const-tag-p ((v i64)) -> bool
@@ -1963,7 +1965,7 @@
          (sp-rel (fx- (at st 0) (at st 2)))
          (bad-sl (if (and is-gc (fx> hn 0)) (xav-a64-gc-bad-slot -16 gc-lo sl) 0))
          (bad-rr (if is-gc (xav-a64-gc-bad-rootreg 19 rr) -1))
-         (bad-cs (if (and is-gc need-hdr) (xav-a64-gc-bad-csroot 19 cd csl gc-lo) -1))
+         (bad-cs (if is-gc (xav-a64-gc-bad-csroot 19 cd csl gc-lo) -1))
          (tname (if (stringp tgt) tgt "<indirect>")))
     (cond
       ((and is-gc need-hdr (or (not fr) (fx< hn 0)))
@@ -2187,11 +2189,15 @@
          (if (not (and (fixnump rd) (fixnump rs))) st0
            (let* ((keep-ci (and (not (fx= rd (at st0 13))) (fx= (fxand (at st0 12) (xav-bit rd)) 0)))
                   (ncfxm (if keep-ci (at st0 12) 0))
-                  (ncinv (if keep-ci (at st0 13) -2)))
-             (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-reg-tag-p rs rr) (xav-a64-gc-reg-nfx-p rs nfx)
-               (xav-a64-gc-reg-pfix-p rs pfix)
-               (and (fx>= rs 0) (fx< rs 31) (not (fx= (fxand am (xav-bit rs)) 0)))
-               (cond ((fx= rs 31) 0) ((has cs rs) (get cs rs)) (t nil)) ncfxm ncinv)))))
+                  (ncinv (if keep-ci (at st0 13) -2))
+                  (s1 (xav-a64-gc-upd-gpr st0 rd (xav-a64-gc-reg-tag-p rs rr) (xav-a64-gc-reg-nfx-p rs nfx)
+                        (xav-a64-gc-reg-pfix-p rs pfix)
+                        (and (fx>= rs 0) (fx< rs 31) (not (fx= (fxand am (xav-bit rs)) 0)))
+                        (cond ((fx= rs 31) 0) ((has cs rs) (get cs rs)) (t nil)) ncfxm ncinv)))
+             (if (and (at st0 1) (fx>= rd 0) (fx< rd 31))
+               (bind (is-fp boff) (xav-a64-gc-fp-base rs st0)
+                 (if is-fp (put s1 15 (put (at s1 15) (fx+ rd 64) boff)) s1))
+               s1)))))
       ((eq op 'csel)
        (let ((rd (xav-i1 ins)) (r1 (xav-i2 ins)) (r2 (xav-i3 ins)))
          (if (not (and (fixnump rd) (fixnump r1) (fixnump r2))) st0
