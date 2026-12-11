@@ -54,7 +54,8 @@
 (def- aliennet-lean-modules () -> (list str)
   (list "OsNetAccessExtracted" "OsNetAccessSafety" "OsNetAccessObligations" "AlienOsNetCert" "OsNetAccessBridge"
         "OsNetTcpExtracted" "OsNetTcpSafety" "OsNetIpv6Extracted" "OsNetIpv6Safety"
-        "OsNetTcpSrvExtracted" "OsNetTcpSrvSafety" "OsNetFreestandingBridge"))
+        "OsNetTcpSrvExtracted" "OsNetTcpSrvSafety" "OsNetTlsNativeExtracted" "OsNetTlsNativeSafety"
+        "OsNetFreestandingBridge"))
 
 ;; The Whole-OS composed access Lean modules audited by `make verify-os-whole-access`
 ;; (tests/run_os_whole_access_test.aln, docs/ALIEN-OS-PROVEN-ACCESS-COMPOSED-DESIGN.md Section 2.3).
