@@ -83,7 +83,34 @@ static inline int am_memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 #else
+#if defined(AM_WASM_AOT_ONLY) && defined(__wasm32__) && defined(__wasm_bulk_memory__)
+static inline void *am_memcpy(void *dst, const void *src, size_t n) {
+    if (n != 0) __builtin_memcpy(dst, src, n);
+    return dst;
+}
+static inline void *am_memmove(void *dst, const void *src, size_t n) {
+    if (n != 0) __builtin_memmove(dst, src, n);
+    return dst;
+}
+static inline void *am_memset(void *dst, int v, size_t n) {
+    if (n != 0) __builtin_memset(dst, v, n);
+    return dst;
+}
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+int am_memcmp(const void *a, const void *b, size_t n);
+#else
+AM_OUT_LINK int am_memcmp(const void *a, const void *b, size_t n) {
+    const uint8_t *pa = (const uint8_t *)a;
+    const uint8_t *pb = (const uint8_t *)b;
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) {
+            return (pa[i] < pb[i]) ? -1 : 1;
+        }
+    }
+    return 0;
+}
+#endif
+#elif defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 void *am_memcpy(void *dst, const void *src, size_t n);
 void *am_memmove(void *dst, const void *src, size_t n);
 void *am_memset(void *dst, int v, size_t n);
