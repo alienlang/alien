@@ -1309,7 +1309,10 @@ export function xaAirIpaSpecHofLoop(fs: unknown, orig: unknown, st: unknown, acc
 
 /** Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total). */
 export function xaAirIpaSpecHof(funcs: unknown, dataKinds: unknown): unknown {
-  if ((!al_truthy(xaAirOptParAnyLoopOptP(funcs)))) {
+  if (((!al_truthy(xaAirOptParAnyLoopOptP(funcs))) ||
+    (pairp(funcs) &&
+      (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "opt-size")) ||
+        al_truthy(xaAirVHasAttrP(xaAirFnAttrs(head(funcs)), "wasm-compact")))))) {
     return funcs;
   } else {
     const fm = xaAirSroaFnMap(funcs, new Map());
@@ -4794,7 +4797,9 @@ function xaAirIpaFixCands(funcs: unknown, acc: unknown): unknown {
     const nb = al_len(blks);
     const blkidx = xaAirFnBlkidx(fn);
     const nacc = (
-      (al_equal(xaAirFnCaps(fn), 0n) &&
+      (al_truthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) &&
+        (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
+        (!(al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")))) &&
         (xaListLen(xaAirFnRets(fn)) === 1n) &&
         (nb >= 1n) &&
         (!(blkidx === null)) &&
@@ -4804,13 +4809,14 @@ function xaAirIpaFixCands(funcs: unknown, acc: unknown): unknown {
         ? (() => {
           const blk0 = al_vec_ref(blks, 0n);
           const pidxM = xaAirIpaFixPidxMap(xaAirBlkParams(blk0), 0n, new Map());
+          const minFix = ((al_len(pidxM) > 6n) ? 1n : 2n);
           const insts = xaAirBlkInsts(blk0);
           const fm = (
-            (al_len(pidxM) < 2n)
+            (al_len(pidxM) < minFix)
               ? new Map()
               : xaAirIpaFixScanEntry(insts, 0n, al_len(insts), pidxM, new Map())
           );
-          if ((al_len(fm) >= 2n)) {
+          if ((al_len(fm) >= minFix)) {
             return mapPut(acc, xaAirFnName(fn), cons(fn, fm));
           } else {
             return acc;
@@ -4899,8 +4905,7 @@ function xaAirIpaFixOpP(opnd: unknown, blks: unknown, vt: unknown, incM: unknown
 }
 
 /** True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`. */
-// local
-function xaAirIpaFixArgsOkP(cargs: unknown, idx: bigint, fixIdxM: unknown, blks: unknown, vt: unknown, incM: unknown): unknown {
+export function xaAirIpaFixArgsOkP(cargs: unknown, idx: bigint, fixIdxM: unknown, blks: unknown, vt: unknown, incM: unknown): unknown {
   if ((cargs === null)) {
     return true;
   } else if ((fixIdxM.has(idx) && (!(al_truthy(xaAirIpaFixOpP(head(cargs), blks, vt, incM, 2n)))))) {
@@ -4930,8 +4935,7 @@ function xaAirIpaFixAddPfacts(params: unknown, idx: bigint, fixIdxM: unknown, ac
 }
 
 /** Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`). */
-// local
-function xaAirIpaFixFreshName(base: unknown, id: bigint, fm: unknown): unknown {
+export function xaAirIpaFixFreshName(base: unknown, id: bigint, fm: unknown): unknown {
   const cand = ((id === 0n) ? (base + "__fx") : (base + ("__fx_" + al_str(id))));
   if (fm.has(cand)) {
     return xaAirIpaFixFreshName(base, al_wrap((id + 1n)), fm);
@@ -4941,8 +4945,7 @@ function xaAirIpaFixFreshName(base: unknown, id: bigint, fm: unknown): unknown {
 }
 
 /** Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters. */
-// local
-function xaAirIpaFixMakeClone(fn: unknown, fixIdxM: unknown, newName: unknown): unknown {
+export function xaAirIpaFixMakeClone(fn: unknown, fixIdxM: unknown, newName: unknown): unknown {
   const blks = xaAirFnBlocks(fn);
   const nb = al_len(blks);
   const blk0 = al_vec_ref(blks, 0n);
@@ -4988,8 +4991,6 @@ function xaAirIpaFixRwInsts(insts: unknown, i: bigint, n: bigint, callerNm: unkn
         al_eq(xaAirVOpTag(head(args)), sym("imm-sym")) &&
         (!(al_truthy(xaAirVHasAttrP(attrs, "noinline")))) &&
         (!(al_truthy(xaAirVHasAttrP(attrs, "ret-guard")))) &&
-        (!(al_truthy(xaAirVHasAttrP(attrs, "cap")))) &&
-        (!(al_truthy(xaAirVHasAttrP(attrs, "caps")))) &&
         (!(al_truthy(xaAirVHasAttrP(attrs, "unique")))))
         ? al_str(xaAirVOpArg1(head(args)))
         : null
@@ -5044,28 +5045,24 @@ function xaAirIpaFixRwBlks(blks: unknown, b: bigint, nb: bigint, callerNm: unkno
     const blk = al_vec_ref(blks, b);
     const insts = xaAirBlkInsts(blk);
     const r = xaAirIpaFixRwInsts(insts, 0n, al_len(insts), callerNm, blks, vt, incM, cands, st, null, null);
+    const rt = xaAirIpaFixRwTerm(xaAirBlkTerm(blk), callerNm, blks, vt, incM, cands, nth(1n, r));
+    const bchg = al_or(nth(2n, r), () => nth(2n, rt));
     const nblk = (
-      al_truthy(nth(2n, r))
-        ? xaAirMkBlk(
-          b,
-          xaAirBlkName(blk),
-          xaAirBlkParams(blk),
-          nth(0n, r),
-          xaAirBlkTerm(blk),
-          xaAirBlkAttrs(blk)
-        )
+      al_truthy(bchg)
+        ? xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), nth(0n, r), nth(0n, rt), xaAirBlkAttrs(blk))
         : blk
     );
-    return xaAirIpaFixRwBlks(blks, al_wrap((b + 1n)), nb, callerNm, vt, incM, cands, nth(1n, r), cons(nblk, acc), (al_truthy(chg) ? chg : nth(2n, r)));
+    return xaAirIpaFixRwBlks(blks, al_wrap((b + 1n)), nb, callerNm, vt, incM, cands, nth(1n, rt), cons(nblk, acc), (al_truthy(chg) ? chg : bchg));
   }
 }
 
-/** True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`. */
+/** True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`. */
 // local
 function xaAirIpaFixHasSiteP(blks: unknown, b: bigint, nb: bigint, callerNm: unknown, cands: unknown): unknown {
   if ((b >= nb)) {
     return null;
-  } else if (al_truthy(xaAirOptHInlineInstsSiteP(xaAirBlkInsts(al_vec_ref(blks, b)), 0n, al_len(xaAirBlkInsts(al_vec_ref(blks, b))), cands, callerNm))) {
+  } else if ((al_truthy(xaAirOptHInlineInstsSiteP(xaAirBlkInsts(al_vec_ref(blks, b)), 0n, al_len(xaAirBlkInsts(al_vec_ref(blks, b))), cands, callerNm)) ||
+    al_truthy(xaAirIpaFixTermSiteP(xaAirBlkTerm(al_vec_ref(blks, b)), cands, callerNm)))) {
     return true;
   } else {
     return xaAirIpaFixHasSiteP(blks, al_wrap((b + 1n)), nb, callerNm, cands);

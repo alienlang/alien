@@ -2787,11 +2787,85 @@ private fun xaAirRtW1nFltPart2(): Any? {
                     listOf("==", "tg", 6L),
                     listOf(
                         "let",
-                        listOf(listOf("f", "f64", listOf("call", "rt_f64_unbox", "x"))),
+                        listOf(listOf("f", "f64", listOf("call", "rt_w1d_big_to_f64", "x"))),
                         listOf("tailcall", "rt_f64_box", "f")
                     )
                 ),
                 listOf("if", listOf("==", "tg", 2L), listOf("tailcall", "rt_f64_parse_str", "x")),
+                listOf("call-void", "rt_err_not_num"),
+                listOf("ret", listOf(null))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_f64_from_i64_u",
+            listOf(listOf("x", "val")),
+            "->",
+            listOf("f64"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let*",
+                listOf(listOf("w", "i64", listOf("val->i64", "x")), listOf("tg", "i64", listOf("and", "w", 7L))),
+                listOf("if", listOf("==", "tg", 0L), listOf("ret", listOf("i64->f64", listOf("sar", "w", 3L)))),
+                listOf("if", listOf("==", "tg", 6L), listOf("tailcall", "rt_w1d_big_to_f64", "x")),
+                listOf(
+                    "if",
+                    listOf("==", "tg", 5L),
+                    listOf(
+                        "if",
+                        listOf(
+                            "==",
+                            listOf("and", listOf("load", "i64", listOf("i64->ptr", listOf("-", "w", 5L)), 0L), 248L),
+                            216L
+                        ),
+                        listOf("ret", listOf("load", "f64", listOf("i64->ptr", listOf("-", "w", 5L)), 8L))
+                    )
+                ),
+                listOf("call-void", "rt_err_not_num"),
+                listOf("ret", listOf("bits->f64", 0L))
+            )
+        ),
+        listOf(
+            "routine",
+            "rt_b_f64_i64",
+            listOf(listOf("x", "val")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "let*",
+                listOf(listOf("w", "i64", listOf("val->i64", "x")), listOf("tg", "i64", listOf("and", "w", 7L))),
+                listOf(
+                    "if",
+                    listOf("==", "tg", 0L),
+                    listOf("tailcall", "rt_f64_box", listOf("i64->f64", listOf("sar", "w", 3L)))
+                ),
+                listOf(
+                    "if",
+                    listOf("==", "tg", 6L),
+                    listOf(
+                        "let",
+                        listOf(listOf("f", "f64", listOf("call", "rt_w1d_big_to_f64", "x"))),
+                        listOf("tailcall", "rt_f64_box", "f")
+                    )
+                ),
+                listOf(
+                    "if",
+                    listOf("==", "tg", 5L),
+                    listOf(
+                        "progn",
+                        listOf(
+                            "if",
+                            listOf(
+                                "!=",
+                                listOf("and", listOf("load", "i64", listOf("i64->ptr", listOf("-", "w", 5L)), 0L), 248L),
+                                216L
+                            ),
+                            listOf("progn", listOf("call-void", "rt_err_not_num"), listOf("ret", listOf(null)))
+                        ),
+                        listOf("ret", "x")
+                    )
+                ),
                 listOf("call-void", "rt_err_not_num"),
                 listOf("ret", listOf(null))
             )

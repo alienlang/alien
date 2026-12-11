@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 114 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4069,6 +4069,7 @@ function xaBeA64PeepRtArityMask(lbl: unknown): unknown {
     al_equal(lbl, "rt_w1d_vec_writable") ||
     al_equal(lbl, "rt_w1d_in_nursery") ||
     al_equal(lbl, "rt_f64_unbox") ||
+    al_equal(lbl, "rt_f64_from_i64_u") ||
     al_equal(lbl, "rt_b_string_length") ||
     al_equal(lbl, "rt_b_vec_len") ||
     al_equal(lbl, "rt_b_i64_vec_len") ||
@@ -5944,5 +5945,74 @@ export function xaBeA64PeepPostLiveEx(ir: unknown, refM: unknown, flagM: unknown
 /** Backward-compatible wrapper around `xa-be-a64-peep-post-live-ex` with empty `flag-m`. */
 export function xaBeA64PeepPostLive(ir: unknown, refM: unknown): unknown {
   return xaBeA64PeepPostLiveEx(ir, refM, null);
+}
+
+/** Save the 15 reentrant TC slots into `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_save` helper. */
+// local
+function xaBeA64TrampSaveTcX9(specs: unknown, acc: unknown): unknown {
+  if ((specs === null)) {
+    return cons([sym("ret")], acc);
+  } else {
+    const sp = head(specs);
+    const tcOff = nth(0n, sp);
+    const rel = al_wrap((nth(1n, sp) - 288n));
+    const resetVal = nth(2n, sp);
+    const a1 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, tcOff, 17n, acc);
+    const a2 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 9n, rel, 17n, a1);
+    const a3 = (
+      (resetVal === null)
+        ? a2
+        : xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, tcOff, 17n, xaBeA64EmitImm64Onto(16n, resetVal, a2))
+    );
+    return xaBeA64TrampSaveTcX9(tail(specs), a3);
+  }
+}
+
+/** Restore the 15 reentrant TC slots from `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_rest` helper. */
+// local
+function xaBeA64TrampRestTcX9(specs: unknown, acc: unknown): unknown {
+  if ((specs === null)) {
+    return cons([sym("ret")], acc);
+  } else {
+    const sp = head(specs);
+    const tcOff = nth(0n, sp);
+    const rel = al_wrap((nth(1n, sp) - 288n));
+    const __th_1 = acc;
+    const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 9n, rel, 17n, __th_1);
+    const __th_3 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, tcOff, 17n, __th_2);
+    return xaBeA64TrampRestTcX9(tail(specs), __th_3);
+  }
+}
+
+/** Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`). */
+export function xaBeA64TrampSharedHelpers(): unknown {
+  const specs = xaBeA64TrampTcSpecs();
+  const a1 = xaBeA64TrampSaveTcX9(specs, [[sym("lbl"), "__xa_a64_tramp_tc_save"]]);
+  const a2 = xaBeA64TrampRestTcX9(specs, cons([sym("lbl"), "__xa_a64_tramp_tc_rest"], a1));
+  return reverse(a2);
+}
+
+/** Emit inline or outlined AArch64 15-slot TC save onto `acc`. */
+export function xaBeA64TrampSaveTcOpt(tcSpecs: unknown, base: unknown, outP: unknown, acc: unknown): unknown {
+  if (al_truthy(outP)) {
+    return cons(
+      [sym("bl"), "__xa_a64_tramp_tc_save"],
+      xaBeA64EmitAddOffOnto(9n, 31n, al_wrap((base + 288n)), 17n, acc)
+    );
+  } else {
+    return xaBeA64TrampSaveTcLoop(tcSpecs, base, acc);
+  }
+}
+
+/** Emit inline or outlined AArch64 15-slot TC restore onto `acc`. */
+export function xaBeA64TrampRestTcOpt(tcSpecs: unknown, base: unknown, outP: unknown, acc: unknown): unknown {
+  if (al_truthy(outP)) {
+    return cons(
+      [sym("bl"), "__xa_a64_tramp_tc_rest"],
+      xaBeA64EmitAddOffOnto(9n, 31n, al_wrap((base + 288n)), 17n, acc)
+    );
+  } else {
+    return xaBeA64TrampRestoreTcLoop(tcSpecs, base, acc);
+  }
 }
 

@@ -303,6 +303,47 @@ private fun xaAirRtPalFfiStringsAndCleanup(): Any? {
         ),
         listOf(
             "routine",
+            "rt_ffi_cbytes_to_val",
+            listOf(listOf("p", "i64"), listOf("n", "i64")),
+            "->",
+            listOf("val"),
+            listOf("attrs", "noguard"),
+            listOf(
+                "if",
+                listOf("==", listOf("tc-load", "sandbox"), 2L),
+                listOf("tailcall", "rt_ffi_sb_cap_val")
+            ),
+            listOf(
+                "if",
+                listOf("or", listOf("<", "n", 0L), listOf(">", "n", 1073741824L)),
+                listOf(
+                    "progn",
+                    listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_oob")),
+                    listOf("ret", listOf(null))
+                )
+            ),
+            listOf("if", listOf("==", "n", 0L), listOf("tailcall", "rt_str_alloc", 0L)),
+            listOf(
+                "if",
+                listOf("==", "p", 0L),
+                listOf(
+                    "progn",
+                    listOf("call-void", "rt_ffi_trap_msg", listOf("data", "rt_d_ffi_null_ptr")),
+                    listOf("ret", listOf(null))
+                )
+            ),
+            listOf(
+                "let*",
+                listOf(
+                    listOf("s", "val", listOf("call", "rt_str_alloc", "n")),
+                    listOf("dst", "i64", listOf("+", listOf("-", listOf("val->i64", "s"), 2L), 16L))
+                ),
+                listOf("memcpy", listOf("i64->ptr", "dst"), listOf("i64->ptr", "p"), "n"),
+                listOf("ret", "s")
+            )
+        ),
+        listOf(
+            "routine",
             "rt_ffi_val_to_cstr_buf",
             listOf(listOf("v", "val")),
             "->",

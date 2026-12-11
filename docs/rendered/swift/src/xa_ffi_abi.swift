@@ -207,7 +207,8 @@ func xaFfiAtomicParamTypeValidP(_ ty: Any?) -> Any? {
             ty == "f32" ||
             ty == "bool" ||
             ty == "c-ptr" ||
-            ty == "c-str"))
+            ty == "c-str" ||
+            ty == "c-bytes"))
 }
 
 /// Return true when `ty` is a valid FFI parameter type (atomic or structured `c-fn` callback).
@@ -261,7 +262,7 @@ func xaFfiTypeToAlienNorm(_ ty: Any?) -> Any? {
         return "f64"
     } else if ty == "bool" {
         return "bool"
-    } else if ty == "c-str" {
+    } else if (ty == "c-str" || ty == "c-bytes") {
         return "str"
     } else {
         return 0
@@ -302,7 +303,7 @@ func xaFfiAlienTypeCompatP(_ ffiTy: Any?, _ normTy: Any?, _ rawTy: Any?, _ isRet
         return normTy == "f64"
     } else if ffiTy == "bool" {
         return normTy == "bool"
-    } else if ffiTy == "c-str" {
+    } else if (ffiTy == "c-str" || ffiTy == "c-bytes") {
         return normTy == "str"
     } else {
         return nil
@@ -328,8 +329,8 @@ func xaFfiParseCFnType(_ raw: Any?, _ ctx: Any?) -> Any? {
         } else {
             let ps = xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx + " c-fn", nil, true)
             let rty = xaFfiTypeTok(rawRet)
-            if rty == "c-str" {
-                fatalError("FFI error in " + ctx + ": c-str is param-only and disallowed as c-fn return type")
+            if (rty == "c-str" || rty == "c-bytes") {
+                fatalError("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as c-fn return type")
             } else if xaFfiRetTypeValidP(rty) == nil {
                 fatalError("FFI error in " + ctx + ": invalid c-fn return type " + String(rawRet))
             } else {
@@ -365,6 +366,8 @@ func xaFfiParseParamsLoopOpts(_ ps: Any?, _ seen: Any?, _ acc: Any?, _ ctx: Any?
                 let ty = xaFfiTypeTok(rawTy)
                 if ty == "void" {
                     fatalError("FFI error in " + ctx + ": void is only allowed as a return type")
+                } else if (ty == "c-bytes" && (allowCfn != nil || inCfn != nil)) {
+                    fatalError("FFI error in " + ctx + ": c-bytes is only supported in export-c parameters in v1")
                 } else if xaFfiAtomicParamTypeValidP(ty) == nil {
                     fatalError("FFI error in " + ctx + ": invalid FFI parameter type " + String(rawTy))
                 } else {
@@ -469,8 +472,8 @@ func xaFfiParseExtern(_ form: Any?) -> Any? {
             let ctx = "extern-c " + String(anameSym)
             let params = xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, true, nil)
             let rty = xaFfiTypeTok(rawRet)
-            if rty == "c-str" {
-                fatalError("FFI error in " + ctx + ": c-str is param-only and disallowed as return type in v1")
+            if (rty == "c-str" || rty == "c-bytes") {
+                fatalError("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as return type in v1")
             } else if xaFfiRetTypeValidP(rty) == nil {
                 fatalError("FFI error in " + ctx + ": invalid FFI return type " + String(rawRet))
             } else {
@@ -546,8 +549,8 @@ func xaFfiParseExport(_ form: Any?) -> Any? {
             let ctx = "export-c " + cSym
             let params = xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, nil)
             let rty = xaFfiTypeTok(rawRet)
-            if rty == "c-str" {
-                fatalError("FFI error in " + ctx + ": c-str is param-only and disallowed as return type in v1")
+            if (rty == "c-str" || rty == "c-bytes") {
+                fatalError("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as return type in v1")
             } else if xaFfiRetTypeValidP(rty) == nil {
                 fatalError("FFI error in " + ctx + ": invalid FFI return type " + String(rawRet))
             } else {
@@ -583,8 +586,8 @@ func xaFfiParseCallback(_ form: Any?) -> Any? {
             let ctx = "ffi-callback " + String(afnSym)
             let params = xaFfiParseParamsLoopOpts(rawPs, nil, nil, ctx, nil, true)
             let rty = xaFfiTypeTok(rawRet)
-            if rty == "c-str" {
-                fatalError("FFI error in " + ctx + ": c-str is param-only and disallowed as return type in v1")
+            if (rty == "c-str" || rty == "c-bytes") {
+                fatalError("FFI error in " + ctx + ": " + rty + " is param-only and disallowed as return type in v1")
             } else if xaFfiRetTypeValidP(rty) == nil {
                 fatalError("FFI error in " + ctx + ": invalid FFI return type " + String(rawRet))
             } else {
@@ -2043,6 +2046,8 @@ func xaFfiTypeToC99(_ ty: Any?) -> Any? {
         return "void *"
     } else if ty == "c-str" {
         return "const char *"
+    } else if ty == "c-bytes" {
+        return "const uint8_t *"
     } else if ty == "void" {
         return "void"
     } else {
@@ -2287,9 +2292,12 @@ func xaFfiC99ParamsLoopCb(_ ps: Any?, _ idx: Any?, _ seen: Any?, _ cbMap: Any?, 
         let p = ps.0
         let pnm0 = xaFfiCParamName(p.0, idx)
         let pnm = xaFfiC99DedupParam(pnm0, idx, seen)
-        let nseen = seen.merging([pnm: true]) { _, new in new }
+        let nseen0 = seen.merging([pnm: true]) { _, new in new }
+        let isCb = p.1 == "c-bytes"
+        let lnm = (isCb != nil ? xaFfiC99DedupParam(pnm + "_len", idx, nseen0) : "")
+        let nseen = (isCb != nil ? nseen0.merging([lnm: true]) { _, new in new } : nseen0)
         let cty = xaFfiTypeToC99WithCb(p.1, cbMap)
-        let decl = xaFfiC99Decl(cty, pnm)
+        let decl = (isCb != nil ? xaFfiC99Decl("const uint8_t *", pnm) + ", " + xaFfiC99Decl("size_t", lnm) : xaFfiC99Decl(cty, pnm))
         let nacc = (idx == 0 ? decl : acc + ", " + decl)
         return xaFfiC99ParamsLoopCb(ps.1, idx + 1, nseen, cbMap, nacc)
     }
@@ -2681,7 +2689,25 @@ func xaFfiClassifyIndep8Loop(_ ps: Any?, _ idx: Any?, _ gpr: Any?, _ fpr: Any?, 
         let ty = xaFfiParamTyOf(ps.0)
         let sz = xaFfiTypeSize(ty)
         let isFpr = xaFfiTypeIsFprP(ty)
-        if (isFpr != nil && fpr < 8) {
+        if ty == "c-bytes" {
+            let pCls = (gpr < maxGpr ? "gpr" : "stack")
+            let pSlot = (gpr < maxGpr ? gpr : stkOff)
+            let g1 = (gpr < maxGpr ? gpr + 1 : gpr)
+            let s1 = (gpr < maxGpr ? stkOff : stkOff + 8)
+            let lCls = (g1 < maxGpr ? "gpr" : "stack")
+            let lSlot = (g1 < maxGpr ? g1 : s1)
+            let g2 = (g1 < maxGpr ? g1 + 1 : g1)
+            let s2 = (g1 < maxGpr ? s1 : s1 + 8)
+            return xaFfiClassifyIndep8Loop(
+                ps.1,
+                idx + 1,
+                g2,
+                fpr,
+                s2,
+                maxGpr,
+                ([idx, "cbytes", (pCls, pSlot), (lCls, lSlot)], acc)
+            )
+        } else if (isFpr != nil && fpr < 8) {
             return xaFfiClassifyIndep8Loop(
                 ps.1,
                 idx + 1,
@@ -2724,7 +2750,25 @@ func xaFfiClassifyAppleA64Loop(_ ps: Any?, _ idx: Any?, _ gpr: Any?, _ fpr: Any?
         let sz = xaFfiTypeSize(ty)
         let isFpr = xaFfiTypeIsFprP(ty)
         let isVar = (nfixed > 0 && idx >= nfixed)
-        if isVar != nil {
+        if ty == "c-bytes" {
+            let pCls = (gpr < 8 ? "gpr" : "stack")
+            let pOff = (gpr < 8 ? gpr : xaFfiAlignUp(stkOff, 8))
+            let g1 = (gpr < 8 ? gpr + 1 : gpr)
+            let s1 = (gpr < 8 ? stkOff : pOff + 8)
+            let lCls = (g1 < 8 ? "gpr" : "stack")
+            let lOff = (g1 < 8 ? g1 : xaFfiAlignUp(s1, 8))
+            let g2 = (g1 < 8 ? g1 + 1 : g1)
+            let s2 = (g1 < 8 ? s1 : lOff + 8)
+            return xaFfiClassifyAppleA64Loop(
+                ps.1,
+                idx + 1,
+                g2,
+                fpr,
+                s2,
+                nfixed,
+                ([idx, "cbytes", (pCls, pOff), (lCls, lOff)], acc)
+            )
+        } else if isVar != nil {
             let off = xaFfiAlignUp(stkOff, 8)
             return xaFfiClassifyAppleA64Loop(
                 ps.1,

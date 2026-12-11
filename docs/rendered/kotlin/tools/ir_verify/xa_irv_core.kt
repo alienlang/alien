@@ -1596,6 +1596,7 @@ fun xavRtI64UnboxP(tgt: Any?): Any? {
         tgt == "rt_equal_bool" ||
         tgt == "rt_f32_to_f16" ||
         tgt == "rt_f64_unbox" ||
+        tgt == "rt_f64_from_i64_u" ||
         tgt == "rt_f64_both" ||
         tgt == "rt_f16_to_f32" ||
         tgt == "rt_b_f64_vec_sum_u" ||
@@ -1757,6 +1758,7 @@ fun xavRtStrictNoallocSet(): XaiStrSet {
             "rt_b_f64_lt",
             "rt_b_f64_gt",
             "rt_f64_unbox",
+            "rt_f64_from_i64_u",
             "rt_f64_both",
             "rt_big_cmp_abs",
             "rt_crc32c_hw",
@@ -2123,12 +2125,13 @@ fun xavRtXmmPartialMap(): XaiStrIntMap {
     )
     val m2 = xavBuildMaskMapLoop(
         listOf(
-            "rt_b_f64", "rt_b_f64_add", "rt_b_f64_sub", "rt_b_f64_mul", "rt_b_f64_div",
-            "rt_b_f64_sqrt", "rt_b_f64_eq", "rt_b_f64_lt", "rt_b_f64_gt",
-            "rt_b_f64_to_int", "rt_b_f64_to_str", "rt_b_int", "rt_b_f64_vec_add",
-            "rt_b_f64_vec_mul", "rt_b_f64_vec_set", "rt_fbip_f64_vec_set",
-            "rt_b_f64_vec_scale", "rt_b_f64_vec_from_list", "rt_b_print",
-            "rt_b_print_err", "rt_b_at", "rt_b_put", "rt_b_str", "rt_b_format_sexp"
+            "rt_b_f64", "rt_b_f64_i64", "rt_b_f64_add", "rt_b_f64_sub", "rt_b_f64_mul",
+            "rt_b_f64_div", "rt_b_f64_sqrt", "rt_b_f64_eq", "rt_b_f64_lt",
+            "rt_b_f64_gt", "rt_b_f64_to_int", "rt_b_f64_to_str", "rt_b_int",
+            "rt_b_f64_vec_add", "rt_b_f64_vec_mul", "rt_b_f64_vec_set",
+            "rt_fbip_f64_vec_set", "rt_b_f64_vec_scale", "rt_b_f64_vec_from_list",
+            "rt_b_print", "rt_b_print_err", "rt_b_at", "rt_b_put", "rt_b_str",
+            "rt_b_format_sexp"
         ),
         15L,
         m1

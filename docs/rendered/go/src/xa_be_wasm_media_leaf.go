@@ -6058,6 +6058,16 @@ func xaBeWasmScfgEmitGuardedLoop(blks any, bi any, le any, lend any, nlbl any, s
 	}()
 	fxFast0 := alPut(alPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast)
 	fxFast := func() any { if (!(bm1 == nil)) { return alPut(fxFast0, "b32-map", bm1) }; return fxFast0 }()
+	simdM := func() any {
+		if (alTruthy(canB32) &&
+			(!(alTruthy(xaBeWasmO(mc, "no-simd")))) &&
+			(!(alTruthy(xaBeWasmO(mc, "compact"))))) {
+			return xaBeWasmF64x2MatchDist(blks, bi, le, ivSym, bm1, fxFast)
+		} else {
+			return nil
+		}
+	}()
+	preR := func() any { if (simdM == nil) { return alCons(nth(1, hb), nth(2, hb)) }; return xaBeWasmEmitF64x2DistPreloop(simdM, fxFast, nth(2, hb), nth(1, hb)) }()
 	rf := xaBeWasmScfgEmitInnerLoop(
 		blks,
 		bi,
@@ -6068,8 +6078,8 @@ func xaBeWasmScfgEmitGuardedLoop(blks any, bi any, le any, lend any, nlbl any, s
 		iskip,
 		lsIf,
 		fxFast,
-		nth(2, hb),
-		nth(1, hb),
+		alTail(preR),
+		alHead(preR),
 		ivSym,
 	)
 	rs := xaBeWasmScfgEmitInnerLoop(
@@ -7719,8 +7729,26 @@ func xaBeWasmVlhGuardSpecs(specs any, ivOp any, fx_2 any, mc any, acc any) any {
 }
 
 // Emit unchecked i32 address `wrap(base + off)` for a loop-hoisted proven-in-bounds SIMD access; returns `(list acc mc mo)`.
+// Compute an already-proven-safe unchecked i32 address `(base + off)` for `v.load`/`v.store`, reusing hoisted
+// `b32-map` locals and `mchk-span["aff"]` constant displacements when available so SIMD loops emit `i32.add` + `off=k`.
 func xaBeWasmVmemAddrUnck(base any, off any, maxMo any, fx_2 any, mc any, acc any) any {
-	if alEq(xaAirVOpTag(off), alSym("imm-i")) {
+	bm := alGet(fx_2, "b32-map")
+	bl := func() any { if ((!(bm == nil)) && alEq(xaAirVOpTag(base), alSym("var"))) { return alGet(bm, alStr(xaAirVOpArg1(base))) }; return nil }()
+	sp := alGet(fx_2, "mchk-span")
+	aff := func() any { if (sp == nil) { return nil }; return alGet(sp, "aff") }()
+	ap := func() any { if ((!(aff == nil)) && alEq(xaAirVOpTag(off), alSym("var"))) { return alGet(aff, alStr(xaAirVOpArg1(off))) }; return nil }()
+	il := func() any { if ((!(bm == nil)) && (!(ap == nil)) && (alTail(ap) >= 0) && (alTail(ap) <= maxMo)) { return alGet(bm, alHead(ap)) }; return nil }()
+	if (!(il == nil)) {
+		r0 := func() any {
+			if (!(bl == nil)) {
+				return alCons(xaObjWasmLocalGet(bl, acc), mc)
+			} else {
+				rb := xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
+				return alCons(xaObjWasmOp(167, alHead(rb)), alTail(rb))
+			}
+		}()
+		return []any{xaObjWasmOp(106, xaObjWasmLocalGet(il, alHead(r0))), alTail(r0), alTail(ap)}
+	} else if alEq(xaAirVOpTag(off), alSym("imm-i")) {
 		k := xaAirVOpArg1(off)
 		r0 := xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
 		if ((k >= 0) && (k <= maxMo)) {
@@ -7751,7 +7779,16 @@ func xaBeWasmEmitVmem(ins any, bi any, ii any, storeP any, fx_2 any, mc any, acc
 	_vi := xaBeWasmVinfo(func() any { if alTruthy(storeP) { return xaBeWasmVopTy(nth(3, args), fx_2) }; return xaAirVDstType(alHead(dsts)) }())
 	skip := alGet(fx_2, "mchk-skip")
 	unck := ((!(skip == nil)) && (!(alGet(skip, alWrap((alWrap((bi * 4294967296)) + ii))) == nil)))
-	r0 := func() any { if alTruthy(unck) { return xaBeWasmVmemAddrUnck(nth(1, args), nth(2, args), 4096, fx_2, mc, acc) }; return xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx_2, mc, acc) }()
+	r0 := func() any {
+		if alTruthy(unck) {
+			return xaBeWasmVmemAddrUnck(nth(1, args), nth(2, args), 4096, fx_2, mc, acc)
+		} else if alTruthy(xaBeWasmInlineMemP(bi, fx_2, mc)) {
+			ri := xaBeWasmAddrInline(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
+			return []any{alHead(ri), alTail(ri), xaBeWasmMoff(nth(2, args))}
+		} else {
+			return xaBeWasmVmemAddr(nth(1, args), nth(2, args), fx_2, mc, acc)
+		}
+	}()
 	if alTruthy(storeP) {
 		r1 := xaBeWasmOp(nth(3, args), 123, nil, fx_2, nth(1, r0), alHead(r0))
 		return alCons(xaBeWasmStoreTyO("vec", nth(2, r0), alHead(r1)), alTail(r1))

@@ -610,8 +610,12 @@ def xa_be_x64_rt_nogc_p(rt_name: str) -> bool:
                 if al_equal(rt_name, "rt_f64_unbox")
                 else (
                     True
-                    if al_equal(rt_name, "rt_f64_both")
-                    else (True if al_equal(rt_name, "rt_fatal_str") else xa_be_x64_ffi_nogc_p(rt_name))
+                    if al_equal(rt_name, "rt_f64_from_i64_u")
+                    else (
+                        True
+                        if al_equal(rt_name, "rt_f64_both")
+                        else (True if al_equal(rt_name, "rt_fatal_str") else xa_be_x64_ffi_nogc_p(rt_name))
+                    )
                 )
             )
         elif al_equal(__xar_case_k, 109):
@@ -728,6 +732,7 @@ def xa_be_x64_rt_fixed_arity_b_lo(rt_name, c5):
             al_equal(rt_name, "rt_b_f64_vecp") or
             al_equal(rt_name, "rt_b_f32_vecp") or
             al_equal(rt_name, "rt_b_f64") or
+            al_equal(rt_name, "rt_b_f64_i64") or
             al_equal(rt_name, "rt_b_f64_to_int") or
             al_equal(rt_name, "rt_b_f64_to_str") or
             al_equal(rt_name, "rt_b_f64_sqrt") or
@@ -1056,6 +1061,7 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
         if al_equal(rt_name, "rt_ffi_state_get"):
             return 0
         elif (al_equal(rt_name, "rt_f64_unbox") or
+            al_equal(rt_name, "rt_f64_from_i64_u") or
             al_equal(rt_name, "rt_f64_box") or
             al_equal(rt_name, "rt_f64_box_slow") or
             al_equal(rt_name, "rt_f64_to_str_raw") or
@@ -1073,6 +1079,7 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
             return 1
         elif (al_equal(rt_name, "rt_ffi_free_buf") or
             al_equal(rt_name, "rt_ffi_zeroize") or
+            al_equal(rt_name, "rt_ffi_cbytes_to_val") or
             al_equal(rt_name, "rt_ffi_handle_set") or
             al_equal(rt_name, "rt_ffi_handle_put")):
             return 2

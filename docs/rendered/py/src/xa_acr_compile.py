@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 0 structs | 14 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2411,10 +2411,41 @@ def xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs):
         if (not (xa_air_rt_in_list_p("rt_x64_detect_avx2_fma", refs) is None))
         else t2b
     )
-    if (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs) is None)):
+    if ((not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs) is None)) or
+        (not (xa_air_rt_in_list_p("rt_sha1_blocks_shani", refs) is None))):
         return xa_air_m4b_tramp_shani_only_ir(t2c)
     else:
         return t2c
+
+# Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+# local
+def xa_acr_x64_append_hw_leaves(base, rt_mod):
+    rt_names = xa_air_rt_fn_names_map(xa_air_mod_funcs(rt_mod), {})
+    b1 = (
+        xa_append_fast(base, xa_rt_aead_x64_ir())
+        if al_truthy(xa_rt_aead_needed_p(rt_names))
+        else base
+    )
+    b2 = (xa_append_fast(b1, xa_rt_ecc_x64_ir()) if al_truthy(xa_rt_ecc_needed_p(rt_names)) else b1)
+    b3 = (
+        xa_append_fast(b2, xa_rt_modexp_x64_ir())
+        if al_truthy(xa_rt_modexp_needed_p(rt_names))
+        else b2
+    )
+    if al_truthy(xa_rt_ffi_bmi2_needed_p(rt_names)):
+        return xa_append_fast(b3, xa_rt_ffi_bmi2_x64_ir())
+    else:
+        return b3
+
+# Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+# local
+def xa_acr_x64_obj_td(td0, lib_p):
+    base = (
+        xa_tgt_lookup("x86-64-linux-android")
+        if (al_truthy(xa_tgt_linux_p(td0)) and al_truthy(xa_tgt_x64_p(td0)))
+        else td0
+    )
+    return xa_acr_lib_td(base, lib_p)
 
 # Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 # TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
@@ -2430,11 +2461,11 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
 def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nursery_bytes, fp_contract):
     td0 = (xa_tgt_lookup(td) if stringp(td) else td)
     _tchk = (raise_err(("acr-compile-x64-obj: unknown target: " + str(td))) if (td0 is None) else True)
-    td1 = xa_acr_lib_td(td0, lib_p)
+    td1 = xa_acr_x64_obj_td(td0, lib_p)
     _achk = (
         True
         if (al_truthy(xa_tgt_x64_p(td1)) and al_truthy(xa_tgt_android_p(td1)))
-        else raise_err(("acr-compile-x64-obj: not an x86-64 Android target: " + str(td)))
+        else raise_err(("acr-compile-x64-obj: not an x86-64 Linux or Android target: " + str(td)))
     )
     pfx = (lib_pfx if stringp(lib_pfx) else "")
     s1 = xa_air_m4b_stage1_user_mt_fpc(
@@ -2544,10 +2575,7 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
             t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, True, (lib_p if al_truthy(lib_p) else has_ffi))
             t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, True, True)
             t3 = xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs)
-            tramp_ir = xa_rt_ffi_bmi2_maybe_append(
-                xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)),
-                rt_mod
-            )
+            tramp_ir = xa_acr_x64_append_hw_leaves(xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)), rt_mod)
             exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs)
             cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), td1, fn_lbl_map)
             sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
@@ -2646,7 +2674,7 @@ def xa_acr_compile_x64_obj_cli():
     file_path = opts.get("file")
     lib_p = al_bool((not (opts.get("lib") is None)))
     lib_pfx = opts.get("lib-prefix")
-    o2 = al_bool((not (opts.get("o2") is None)))
+    o2 = opts.get("o2")
     _chk1 = (
         True
         if (stringp(out_obj) and (al_len(out_obj) > 0))

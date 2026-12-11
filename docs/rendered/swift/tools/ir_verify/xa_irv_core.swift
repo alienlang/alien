@@ -1334,6 +1334,7 @@ func xavRtI64UnboxP(_ tgt: Any?) -> Any? {
         tgt == "rt_equal_bool" ||
         tgt == "rt_f32_to_f16" ||
         tgt == "rt_f64_unbox" ||
+        tgt == "rt_f64_from_i64_u" ||
         tgt == "rt_f64_both" ||
         tgt == "rt_f16_to_f32" ||
         tgt == "rt_b_f64_vec_sum_u" ||
@@ -1495,6 +1496,7 @@ func xavRtStrictNoallocSet() -> XaiStrSet {
             "rt_b_f64_lt",
             "rt_b_f64_gt",
             "rt_f64_unbox",
+            "rt_f64_from_i64_u",
             "rt_f64_both",
             "rt_big_cmp_abs",
             "rt_crc32c_hw",
@@ -1877,6 +1879,7 @@ func xavRtXmmPartialMap() -> XaiStrIntMap {
     let m2 = xavBuildMaskMapLoop(
         [
             "rt_b_f64",
+            "rt_b_f64_i64",
             "rt_b_f64_add",
             "rt_b_f64_sub",
             "rt_b_f64_mul",

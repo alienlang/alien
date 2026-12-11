@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2739,8 +2739,7 @@ fn xa_air_opt_ll_sb_selftest(acc: Val) -> Val {
 }
 
 /// True when block parameters `ps` carry no ownership/allocation-site or relational (`len-of`) fact.
-// local
-fn xa_air_opt_ll_params_ok_p(ps: Val) -> Val {
+pub fn xa_air_opt_ll_params_ok_p(ps: Val) -> Val {
     if ps.is_none() {
         true
     } else {
@@ -2757,28 +2756,142 @@ fn xa_air_opt_ll_params_ok_p(ps: Val) -> Val {
     }
 }
 
-/// True when instruction `ins` is pure read-only leaf AIR-H (no calls, allocs, stores, or region/special ops).
+/// True when runtime helper `rtn` is a pure read-only scalar/typed-vector op lowered unboxed in H2L (safe to inline
+/// inside a single-caller pure leaf loop without introducing stores, escapes, or non-leaf calls).
 // local
-fn xa_air_opt_ll_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val, cname: Val) -> Val {
+fn xa_air_opt_ll_pure_rt_p(rtn: Val) -> Val {
+    (
+        (rtn == "rt_b_f64_vec_ref") ||
+        (
+            (rtn == "rt_b_f32_vec_ref") ||
+            (
+                (rtn == "rt_b_i64_vec_ref") ||
+                (
+                    (rtn == "rt_b_i32_vec_ref") ||
+                    (
+                        (rtn == "rt_b_u8_vec_ref") ||
+                        (
+                            (rtn == "rt_b_f64_vec_len") ||
+                            (
+                                (rtn == "rt_b_f32_vec_len") ||
+                                (
+                                    (rtn == "rt_b_i64_vec_len") ||
+                                    (
+                                        (rtn == "rt_b_i32_vec_len") ||
+                                        (
+                                            (rtn == "rt_b_u8_vec_len") ||
+                                            (
+                                                (rtn == "rt_b_f64_add") ||
+                                                (
+                                                    (rtn == "rt_b_f64_sub") ||
+                                                    (
+                                                        (rtn == "rt_b_f64_mul") ||
+                                                        (
+                                                            (rtn == "rt_b_f64_div") ||
+                                                            (
+                                                                (rtn == "rt_b_f64_neg") ||
+                                                                (
+                                                                    (rtn == "rt_b_f64_abs") ||
+                                                                    (
+                                                                        (rtn == "rt_b_f64_sqrt") ||
+                                                                        (
+                                                                            (rtn == "rt_b_f64_min") ||
+                                                                            (
+                                                                                (rtn == "rt_b_f64_max") ||
+                                                                                (
+                                                                                    (rtn == "rt_b_f64_lt") ||
+                                                                                    (
+                                                                                        (rtn == "rt_b_f64_le") ||
+                                                                                        ((rtn == "rt_b_f64_gt") || ((rtn == "rt_b_f64_ge") || (rtn == "rt_b_f64_eq")))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// True when instruction `ins` is pure read-only leaf AIR-H (single-caller leaf loops also admit unboxed f64/typed-vec ops).
+// local
+fn xa_air_opt_ll_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val, cname: Val, single_p: Val) -> Val {
     let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
     let info = xa_air_op_info(op);
+    let as_ = xa_air_inst_args(ins);
+    let s_f64_ok = if al_truthy(&(single_p)) {
+        if (op == "h.f64.box") {
+            true
+        } else {
+            if (op == "h.f64.unbox") {
+                true
+            } else {
+                if (op == "call.rt") {
+                    if pairp(as_) {
+                        if al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) {
+                            xa_air_opt_ll_pure_rt_p(xa_air_v_op_arg1(head(as_)).to_string())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
     if (!info.is_none()) {
-        if (!al_truthy(&(xa_air_v_any_call_op_p(op)))) {
-            if (!(op == "h.cons")) {
-                if (!(op == "h.vec.new")) {
-                    if (!(op == "h.f64.box")) {
-                        if (!(op == "h.clo.new")) {
-                            if (!(op == "h.vec.make")) {
-                                if (!(op == "h.pvec.new")) {
-                                    if (!(op == "l.alloc")) {
-                                        if (!(op == "l.store")) {
-                                            if (!(op == "l.storex")) {
-                                                if (!(op == "l.store.wb")) {
-                                                    if (!(op == "l.tc.store")) {
-                                                        if (!(op == "l.alloca")) {
-                                                            if ((nth(4, info) & 158) == 0) {
-                                                                if ((nth(5, info) & 193) == 0) {
-                                                                    xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, true, cname)
+        if al_truthy(&(s_f64_ok)) {
+            if (!al_truthy(&(xa_air_v_is_consuming_p(ins)))) {
+                if (!(al_truthy(&(xa_air_v_has_fact_p(xa_air_inst_facts(ins), "unique"))))) {
+                    if (!(al_truthy(&(xa_air_opt_h_inline_dsts_unique_p(xa_air_inst_dsts(ins), valtbl))))) {
+                        xa_air_opt_h_inline_data_ok_p(as_, data_kinds)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            if (!al_truthy(&(xa_air_v_any_call_op_p(op)))) {
+                if (!(op == "h.cons")) {
+                    if (!(op == "h.vec.new")) {
+                        if (!(op == "h.f64.box")) {
+                            if (!(op == "h.clo.new")) {
+                                if (!(op == "h.vec.make")) {
+                                    if (!(op == "h.pvec.new")) {
+                                        if (!(op == "l.alloc")) {
+                                            if (!(op == "l.store")) {
+                                                if (!(op == "l.storex")) {
+                                                    if (!(op == "l.store.wb")) {
+                                                        if (!(op == "l.tc.store")) {
+                                                            if (!(op == "l.alloca")) {
+                                                                if ((nth(4, info) & 158) == 0) {
+                                                                    if ((nth(5, info) & 193) == 0) {
+                                                                        xa_air_opt_h_inline_inst_ok_p(ins, valtbl, data_kinds, true, cname)
+                                                                    } else {
+                                                                        None
+                                                                    }
                                                                 } else {
                                                                     None
                                                                 }
@@ -2821,8 +2934,6 @@ fn xa_air_opt_ll_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val, cname: Val) -
             } else {
                 None
             }
-        } else {
-            None
         }
     } else {
         None
@@ -2830,20 +2941,19 @@ fn xa_air_opt_ll_inst_ok_p(ins: Val, valtbl: Val, data_kinds: Val, cname: Val) -
 }
 
 /// Validates every instruction in `insts[i..n)` as pure read-only leaf AIR-H.
-// local
-fn xa_air_opt_ll_insts_ok_p(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, data_kinds: Val, cname: Val) -> Val {
+pub fn xa_air_opt_ll_insts_ok_p(insts: Vec<Val>, i: i64, n: i64, valtbl: Val, data_kinds: Val, cname: Val, single_p: Val) -> Val {
     if (i >= n) {
         true
-    } else if (!(al_truthy(&(xa_air_opt_ll_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, cname))))) {
+    } else if (!(al_truthy(&(xa_air_opt_ll_inst_ok_p(al_vec_ref(insts, i), valtbl, data_kinds, cname, single_p))))) {
         None
     } else {
-        xa_air_opt_ll_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, cname)
+        xa_air_opt_ll_insts_ok_p(insts, al_wrap((i + 1)), n, valtbl, data_kinds, cname, single_p)
     }
 }
 
 /// Validates every block `b..nb-1` of a candidate leaf-loop callee; returns total instruction count or -1 on reject.
 // local
-fn xa_air_opt_ll_blks_ok(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, blkidx: Val, data_kinds: Val, cname: Val, ni: i64, nret: i64, max_i: i64) -> Val {
+fn xa_air_opt_ll_blks_ok(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, blkidx: Val, data_kinds: Val, cname: Val, single_p: Val, ni: i64, nret: i64, max_i: i64) -> Val {
     if (b >= nb) {
         if (nret >= 1) {
             ni
@@ -2900,8 +3010,8 @@ fn xa_air_opt_ll_blks_ok(blocks: Vec<Val>, b: i64, nb: i64, valtbl: Val, blkidx:
             (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))))) &&
             al_truthy(&(xa_air_opt_h_inline_params_ok_p(xa_air_blk_params(blk), valtbl))) &&
             al_truthy(&(xa_air_opt_ll_params_ok_p(xa_air_blk_params(blk)))) &&
-            al_truthy(&(xa_air_opt_ll_insts_ok_p(insts, 0, k, valtbl, data_kinds, cname)))) {
-            xa_air_opt_ll_blks_ok(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, data_kinds, cname, ni1, (if (top == "ret") { al_wrap((nret + 1)) } else { nret }), max_i)
+            al_truthy(&(xa_air_opt_ll_insts_ok_p(insts, 0, k, valtbl, data_kinds, cname, single_p)))) {
+            xa_air_opt_ll_blks_ok(blocks, al_wrap((b + 1)), nb, valtbl, blkidx, data_kinds, cname, single_p, ni1, (if (top == "ret") { al_wrap((nret + 1)) } else { nret }), max_i)
         } else {
             -1
         }
@@ -2958,8 +3068,7 @@ fn xa_air_opt_ll_cnt_blks(blocks: Vec<Val>, b: i64, nb: i64, acc: Val) -> Val {
 }
 
 /// Counts direct calls across all functions in `fns`.
-// local
-fn xa_air_opt_ll_cnt_fns(fns: Val, acc: Val) -> Val {
+pub fn xa_air_opt_ll_cnt_fns(fns: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
@@ -2988,37 +3097,52 @@ fn xa_air_opt_ll_build_cands(fns: Val, data_kinds: Val, cnts: Val, acc: Val) -> 
                 c
             }
         };
+        let size_p = al_or(xa_air_v_has_attr_p(attrs, "opt-size"), || xa_air_v_has_attr_p(attrs, "wasm-compact"));
         let ok0 = if al_truthy(&(xa_air_opt_licm_tag_p(attrs, "loop-opt"))) {
-            (
-                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "wproof-body"))))) &&
-                (
-                    (!al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)))) &&
-                    (
-                        (xa_air_fn_caps(fn_) == 0) &&
-                        (
-                            (xa_list_len(xa_air_fn_rets(fn_)) == 1) &&
-                            (
-                                (nb >= 2) &&
-                                (
-                                    (nb <= 8) &&
-                                    (
-                                        (sites >= 1) &&
+            if (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "wproof-body"))))) {
+                if (!al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(fn_)))) {
+                    if (xa_air_fn_caps(fn_) == 0) {
+                        if (xa_list_len(xa_air_fn_rets(fn_)) == 1) {
+                            if (nb >= 2) {
+                                if (nb <= 8) {
+                                    if al_truthy(&((if al_truthy(&(size_p)) { (sites == 1) } else { (sites >= 1) }))) {
                                         (
                                             (xa_list_len(xa_air_blk_params(blocks[0])) == xa_list_len(xa_air_fn_params(fn_))) &&
                                             (!(al_truthy(&(xa_air_opt_h_inline_acyclic_p(blocks, xa_air_fn_blkidx(fn_))))))
                                         )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         };
+        let single_p = (
+            (sites == 1) &&
+            (
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "entry"))))) &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(attrs, "ffi-export")))))
+            )
+        );
         let ni = if al_truthy(&(ok0)) {
-            xa_air_opt_ll_blks_ok(blocks, 0, nb, xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_), map_put(data_kinds, sym("trap-ok"), true), nm, 0, 0, 16)
+            xa_air_opt_ll_blks_ok(blocks, 0, nb, xa_air_fn_valtbl(fn_), xa_air_fn_blkidx(fn_), map_put(data_kinds, sym("trap-ok"), true), nm, None, 0, 0, (if al_truthy(&(single_p)) { 24 } else { 16 }))
         } else {
             -1
         };
@@ -3048,19 +3172,27 @@ fn xa_air_opt_ll_arg_facts(opnd: Val, valtbl: Val, blocks: Val) -> Val {
             let ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(blocks, b)), idx);
             let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
             let as_ = xa_air_inst_args(ins);
-            let pf = (if ((op == "call.rt") &&
-                pairp(as_) &&
-                al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym")) &&
-                al_truthy(&({
-                    let rn = xa_air_v_op_arg1(head(as_)).to_string();
-                    (
-                        (rn == "rt_b_bytes_find_byte") ||
-                        (
-                            (rn == "rt_b_bytes_skip_ws") ||
-                            ((rn == "rt_b_bytes_scan_atom") || (rn == "rt_b_bytes_find_json_special"))
-                        )
-                    )
-                }))) { "fix" } else { xa_air_opt_h_def_proven_fact(op, as_) });
+            let pf = (if ((op == "call.rt") && pairp(as_) && al_eq(xa_air_v_op_tag(head(as_)), sym("imm-sym"))) { {
+                let rn = xa_air_v_op_arg1(head(as_)).to_string();
+                if ((rn == "rt_b_bytes_find_byte") ||
+                    (rn == "rt_b_bytes_skip_ws") ||
+                    (rn == "rt_b_bytes_scan_atom") ||
+                    (rn == "rt_b_bytes_find_json_special")) {
+                    "fix"
+                } else if ((rn == "rt_fbip_f64_vec_set") || (rn == "rt_b_f64_vec_set")) {
+                    vec!["kind", "f64-vec"]
+                } else if ((rn == "rt_fbip_f32_vec_set") || (rn == "rt_b_f32_vec_set")) {
+                    vec!["kind", "f32-vec"]
+                } else if ((rn == "rt_fbip_i64_vec_set") || (rn == "rt_b_i64_vec_set")) {
+                    vec!["kind", "i64-vec"]
+                } else if ((rn == "rt_fbip_i32_vec_set") || (rn == "rt_b_i32_vec_set")) {
+                    vec!["kind", "i32-vec"]
+                } else if ((rn == "rt_fbip_u8_vec_set") || (rn == "rt_b_u8_vec_set")) {
+                    vec!["kind", "u8-vec"]
+                } else {
+                    xa_air_opt_h_def_proven_fact(op, as_)
+                }
+            } } else { xa_air_opt_h_def_proven_fact(op, as_) });
             if pf.is_none() {
                 fs
             } else {
@@ -3075,8 +3207,7 @@ fn xa_air_opt_ll_arg_facts(opnd: Val, valtbl: Val, blocks: Val) -> Val {
 }
 
 /// Verifies every call argument in `cargs` covers the declared type and facts of the corresponding callee parameter.
-// local
-fn xa_air_opt_ll_args_ok_p(cargs: Val, cparams: Val, valtbl: Val, blocks: Val) -> Val {
+pub fn xa_air_opt_ll_args_ok_p(cargs: Val, cparams: Val, valtbl: Val, blocks: Val) -> Val {
     if (cargs.is_none() && cparams.is_none()) {
         true
     } else if (cargs.is_none() || cparams.is_none()) {
@@ -3122,8 +3253,7 @@ fn xa_air_opt_ll_rets_cover_p(cblocks: Vec<Val>, b: i64, nb: i64, cvaltbl: Val, 
 }
 
 /// Picks a fresh `ll<k>#` prefix unused by any block name in `blkidx` or SSA name in `valtbl`.
-// local
-fn xa_air_opt_ll_pick_pfx(k: i64, blkidx: Val, valtbl: Val) -> Val {
+pub fn xa_air_opt_ll_pick_pfx(k: i64, blkidx: Val, valtbl: Val) -> Val {
     let pfx = concat("ll", k.to_string(), "#");
     if (al_truthy(&(xa_air_opt_bw_pfx_free_p(map_keys(blkidx), pfx))) &&
         al_truthy(&(xa_air_opt_bw_pfx_free_p(map_keys(valtbl), pfx)))) {
@@ -3134,8 +3264,7 @@ fn xa_air_opt_ll_pick_pfx(k: i64, blkidx: Val, valtbl: Val) -> Val {
 }
 
 /// Builds `(vren . bren)` renaming maps for cloning every block, block param, and instruction dst of `cblocks`.
-// local
-fn xa_air_opt_ll_ren_maps(cblocks: Vec<Val>, b: i64, nb: i64, pfx: Val, vren: Val, bren: Val) -> Val {
+pub fn xa_air_opt_ll_ren_maps(cblocks: Vec<Val>, b: i64, nb: i64, pfx: Val, vren: Val, bren: Val) -> Val {
     if (b >= nb) {
         cons(vren, bren)
     } else {
@@ -3168,8 +3297,7 @@ fn xa_air_opt_ll_ren_is(insts: Vec<Val>, i: i64, n: i64, pfx: Val, vren: Val) ->
 }
 
 /// Materializes any non-var `val` argument in `cargs` as an `h.const` temp; returns `(arg-ops . const-insts)`.
-// local
-fn xa_air_opt_ll_prep_args(cargs: Val, cparams: Val, pfx: Val, j: i64, src: Val, ops_acc: Val, ins_acc: Val) -> Val {
+pub fn xa_air_opt_ll_prep_args(cargs: Val, cparams: Val, pfx: Val, j: i64, src: Val, ops_acc: Val, ins_acc: Val) -> Val {
     if cargs.is_none() {
         cons(reverse(ops_acc), reverse(ins_acc))
     } else {
@@ -3241,8 +3369,7 @@ fn xa_air_opt_ll_vec_slice(insts: Vec<Val>, i: i64, end: i64, acc: Val) -> Val {
 }
 
 /// Updates `fn`'s effect mask to cover inlined cyclic callee `cfn` (including cycle `div` bit 64 unless `fn` is `total`).
-// local
-fn xa_air_opt_ll_merge_eff(fn_: Val, cfn: Val) -> Val {
+pub fn xa_air_opt_ll_merge_eff(fn_: Val, cfn: Val) -> Val {
     let fe = {
         let e = xa_air_fn_effects(fn_);
         if numberp(e) {
@@ -3370,8 +3497,7 @@ fn xa_air_opt_ll_find_site(b: i64, nb: i64, caller_nm: Val, caller_rets: Val, bl
 }
 
 /// Inserts `extra` blocks right after block `b` (replacing `blocks[b]` with `new-b`), preserving hot block layout.
-// local
-fn xa_air_opt_ll_splice_blks(blocks: Vec<Val>, i: i64, nb: i64, b: i64, new_b: Val, extra: Val, acc: Val) -> Val {
+pub fn xa_air_opt_ll_splice_blks(blocks: Vec<Val>, i: i64, nb: i64, b: i64, new_b: Val, extra: Val, acc: Val) -> Val {
     if (i >= nb) {
         xa_air_list_to_vec(reverse(acc))
     } else if (i == b) {
@@ -3474,8 +3600,7 @@ fn xa_air_opt_ll_fn_loop(fn_: Val, cands: Val, rem: i64, budget: i64) -> Val {
 }
 
 /// Applies leaf-loop inlining across all `-O2` (`loop-opt`) functions in `fns`.
-// local
-fn xa_air_opt_ll_map_fns(fns: Val, cands: Val, acc: Val) -> Val {
+pub fn xa_air_opt_ll_map_fns(fns: Val, cands: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
@@ -3505,14 +3630,11 @@ fn xa_air_opt_ll_round(fns: Val, data_kinds: Val) -> Val {
     }
 }
 
-/// Public `-O2` pure leaf-loop inlining pass (2 rounds so 1-block wrappers like `list-len -> list-len-loop` also inline).
+/// Public `-O2` pure leaf-loop inlining + mutual-tailcall trampoline fusion pass.
 pub fn xa_air_opt_h_inline_leaf_loops_fns(fns: Val, data_kinds: Val) -> Val {
     let f1 = xa_air_opt_ll_round(fns, data_kinds);
-    if al_eq(f1, fns) {
-        fns
-    } else {
-        xa_air_opt_ll_round(f1, data_kinds)
-    }
+    let f2 = (if al_eq(f1, fns) { fns } else { xa_air_opt_ll_round(f1, data_kinds) });
+    xa_air_opt_h_fuse_mutual_tc_fns(f2, data_kinds)
 }
 
 /// Recognizes a plain scalar instruction whose only destination is the requested SSA name.

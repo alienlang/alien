@@ -217,17 +217,13 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_54)
 }
 
-/// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+/// True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
 pub fn xa_air_rt_target_x64_sysv_p(target: Val) -> Val {
-    if stringp(target) {
-        if al_truthy(&(string_eq_at(target, 0, "x86-64"))) {
-            (!al_truthy(&(xa_air_rt_target_windows_p(target))))
-        } else {
-            None
-        }
-    } else {
-        None
-    }
+    let ch = xa_air_rt_target_chain(target);
+    (
+        (!(xa_air_rt_in_list_p("x86-64", ch)).is_none()) &&
+        (xa_air_rt_in_list_p("windows", ch)).is_none()
+    )
 }
 
 /// True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
@@ -2234,6 +2230,8 @@ fn xa_air_rt_no_flt_elf_alts() -> Val {
         cons("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
         cons("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
         cons("rt_b_f64", "rt_lib_stop_threads_nopar"),
+        cons("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
+        cons("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
         cons("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
         cons("rt_f64_box", "rt_lib_stop_threads_nopar"),
         cons("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),

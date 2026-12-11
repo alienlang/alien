@@ -815,7 +815,12 @@ function xaNteStage(mod1c, mres0, o2, preDone, deferGtyp) {
   const st = ((tt === null) ? null : head(tail(tt)));
   if ((xaNteNeededP(st) === null)) {
     const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mod1c, mres0) : mod1c);
-    const mod1t = (al_truthy(o2) ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) : mod1pre);
+    const mod1t0 = (al_truthy(o2) ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) : mod1pre);
+    const mod1t = (
+      al_eq(o2, sym("size"))
+        ? xaCmodSetO2(mod1t0, cons(sym("size"), tail(xaCmodXcmo2(mod1t0))))
+        : mod1t0
+    );
     return xaInferTypesModCore(mod1t, al_bool((!al_truthy(preDone))), true, deferGtyp);
   } else {
     const notc = al_bool((!(xaNthSafe(6n, xaCmodCflags(mod1c)) === null)));
@@ -827,7 +832,12 @@ function xaNteStage(mod1c, mres0, o2, preDone, deferGtyp) {
     const _d = xaNteAssertDone(mode);
     const mres1 = (al_truthy(o2) ? xaO2MresBuild(xaCmodXcmfunord(mode), xaCmodXcmfuns(mode), null) : null);
     const mod1pre = (al_truthy(o2) ? xaO2PrecheckModWith(mode, mres1) : mode);
-    const mod1t = (al_truthy(o2) ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres1, true)) : mod1pre);
+    const mod1t0 = (al_truthy(o2) ? nth(0n, xaO2TransformModMresOpts(mod1pre, mres1, true)) : mod1pre);
+    const mod1t = (
+      al_eq(o2, sym("size"))
+        ? xaCmodSetO2(mod1t0, cons(sym("size"), tail(xaCmodXcmo2(mod1t0))))
+        : mod1t0
+    );
     const tr = xaInferTypesModCore(mod1t, null, true, null);
     return cons(xaNteAssertDone(head(tr)), tail(tr));
   }

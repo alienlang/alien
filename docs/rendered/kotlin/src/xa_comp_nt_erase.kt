@@ -901,7 +901,8 @@ fun xaNteStage(mod1c: Any?, mres0: Any?, o2: Any?, preDone: Any?, deferGtyp: Any
     val st = if (tt == null) null else tt.second.first
     if (xaNteNeededP(st) == null) {
         val mod1pre = if (o2 != null) xaO2PrecheckModWith(mod1c, mres0) else mod1c
-        val mod1t = if (o2 != null) nth(0L, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) else mod1pre
+        val mod1t0 = if (o2 != null) nth(0L, xaO2TransformModMresOpts(mod1pre, mres0, preDone)) else mod1pre
+        val mod1t = if (o2 == "size") xaCmodSetO2(mod1t0, Pair("size", xaCmodXcmo2(mod1t0).second)) else mod1t0
         return xaInferTypesModCore(mod1t, !(preDone != null), true, deferGtyp)
     } else {
         val notc = (xaNthSafe(6L, xaCmodCflags(mod1c))) != null
@@ -909,7 +910,8 @@ fun xaNteStage(mod1c: Any?, mres0: Any?, o2: Any?, preDone: Any?, deferGtyp: Any
         val _d = xaNteAssertDone(mode)
         val mres1 = if (o2 != null) xaO2MresBuild(xaCmodXcmfunord(mode), xaCmodXcmfuns(mode), null) else null
         val mod1pre = if (o2 != null) xaO2PrecheckModWith(mode, mres1) else mode
-        val mod1t = if (o2 != null) nth(0L, xaO2TransformModMresOpts(mod1pre, mres1, true)) else mod1pre
+        val mod1t0 = if (o2 != null) nth(0L, xaO2TransformModMresOpts(mod1pre, mres1, true)) else mod1pre
+        val mod1t = if (o2 == "size") xaCmodSetO2(mod1t0, Pair("size", xaCmodXcmo2(mod1t0).second)) else mod1t0
         val tr = xaInferTypesModCore(mod1t, null, true, null)
         return Pair(xaNteAssertDone(tr.first), tr.second)
     }

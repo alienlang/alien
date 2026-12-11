@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 114 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3625,6 +3625,7 @@ fn xa_be_a64_peep_rt_arity_mask(lbl: Val) -> Val {
         (lbl == "rt_w1d_vec_writable") ||
         (lbl == "rt_w1d_in_nursery") ||
         (lbl == "rt_f64_unbox") ||
+        (lbl == "rt_f64_from_i64_u") ||
         (lbl == "rt_b_string_length") ||
         (lbl == "rt_b_vec_len") ||
         (lbl == "rt_b_i64_vec_len") ||
@@ -4869,5 +4870,81 @@ pub fn xa_be_a64_peep_post_live_ex(ir: Val, ref_m: Val, flag_m: Val) -> Val {
 /// Backward-compatible wrapper around `xa-be-a64-peep-post-live-ex` with empty `flag-m`.
 pub fn xa_be_a64_peep_post_live(ir: Val, ref_m: Val) -> Val {
     xa_be_a64_peep_post_live_ex(ir, ref_m, None)
+}
+
+/// Save the 15 reentrant TC slots into `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_save` helper.
+// local
+fn xa_be_a64_tramp_save_tc_x9(specs: Val, acc: Val) -> Val {
+    if specs.is_none() {
+        cons(vec![sym("ret")], acc)
+    } else {
+        let sp = head(specs);
+        let tc_off = nth(0, sp);
+        let rel = al_wrap((nth(1, sp) - 288));
+        let reset_val = nth(2, sp);
+        let a1 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 28, tc_off, 17, acc);
+        let a2 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 9, rel, 17, a1);
+        let a3 = if reset_val.is_none() {
+            a2
+        } else {
+            xa_be_a64_emit_store_off_onto(
+                sym("x"),
+                16,
+                28,
+                tc_off,
+                17,
+                xa_be_a64_emit_imm64_onto(16, reset_val, a2)
+            )
+        };
+        xa_be_a64_tramp_save_tc_x9(tail(specs), a3)
+    }
+}
+
+/// Restore the 15 reentrant TC slots from `[x9 + (st-off - 288)]` for the shared `__xa_a64_tramp_tc_rest` helper.
+// local
+fn xa_be_a64_tramp_rest_tc_x9(specs: Val, acc: Val) -> Val {
+    if specs.is_none() {
+        cons(vec![sym("ret")], acc)
+    } else {
+        let sp = head(specs);
+        let tc_off = nth(0, sp);
+        let rel = al_wrap((nth(1, sp) - 288));
+        let __th_1 = acc;
+        let __th_2 = xa_be_a64_emit_load_off_onto(sym("x"), 16, 9, rel, 17, __th_1);
+        let __th_3 = xa_be_a64_emit_store_off_onto(sym("x"), 16, 28, tc_off, 17, __th_2);
+        xa_be_a64_tramp_rest_tc_x9(tail(specs), __th_3)
+    }
+}
+
+/// Emit once-per-object shared AArch64 export-c TC save/restore helpers (`x9 = sp + base + 288`).
+pub fn xa_be_a64_tramp_shared_helpers() -> Val {
+    let specs = xa_be_a64_tramp_tc_specs();
+    let a1 = xa_be_a64_tramp_save_tc_x9(specs, vec![vec![sym("lbl"), "__xa_a64_tramp_tc_save"]]);
+    let a2 = xa_be_a64_tramp_rest_tc_x9(specs, cons(vec![sym("lbl"), "__xa_a64_tramp_tc_rest"], a1));
+    reverse(a2)
+}
+
+/// Emit inline or outlined AArch64 15-slot TC save onto `acc`.
+pub fn xa_be_a64_tramp_save_tc_opt(tc_specs: Val, base: Val, out_p: Val, acc: Val) -> Val {
+    if al_truthy(&(out_p)) {
+        cons(
+            vec![sym("bl"), "__xa_a64_tramp_tc_save"],
+            xa_be_a64_emit_add_off_onto(9, 31, al_wrap((base + 288)), 17, acc)
+        )
+    } else {
+        xa_be_a64_tramp_save_tc_loop(tc_specs, base, acc)
+    }
+}
+
+/// Emit inline or outlined AArch64 15-slot TC restore onto `acc`.
+pub fn xa_be_a64_tramp_rest_tc_opt(tc_specs: Val, base: Val, out_p: Val, acc: Val) -> Val {
+    if al_truthy(&(out_p)) {
+        cons(
+            vec![sym("bl"), "__xa_a64_tramp_tc_rest"],
+            xa_be_a64_emit_add_off_onto(9, 31, al_wrap((base + 288)), 17, acc)
+        )
+    } else {
+        xa_be_a64_tramp_restore_tc_loop(tc_specs, base, acc)
+    }
 }
 

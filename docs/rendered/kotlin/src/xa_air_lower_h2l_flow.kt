@@ -572,7 +572,9 @@ fun xaAirH2lIsF64BoxCandP(op: Any?, args: Any?, origArgs: Any?, dsts: Any?, attr
                         return (xaAirH2lOpIsKindP(nth(1L, origArgs), kmap, "f64") != null ||
                             xaAirH2lOpIsKindP(nth(1L, args), kmap, "f64") != null)
                     }
-                    (cname == "rt_b_f64" && xaListLen(args) == 2L && xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
+                    ((cname == "rt_b_f64" || cname == "rt_b_f64_i64") &&
+                        xaListLen(args) == 2L &&
+                        xaAirVOpType(nth(1L, args), valtbl) == "val") -> {
                         return true
                     }
                     xaAirH2lTvecFloatP(xaAirH2lTvecRefKind(cname, args, origArgs, dsts, attrs, kmap, valtbl)) != null -> {
