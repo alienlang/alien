@@ -521,8 +521,16 @@
        (match b
          ((IntZone mn2 mx2 nn2 nc2 f2)
           (cond
-            ((fx= nn1 0) (IntZone mn2 mx2 nn2 (fx+ nc1 nc2) (fxand f2 (fxxor 255 (ZM-FLAG-ALL-NOT-NULL)))))
-            ((fx= nn2 0) (IntZone mn1 mx1 nn1 (fx+ nc1 nc2) (fxand f1 (fxxor 255 (ZM-FLAG-ALL-NOT-NULL)))))
+            ((fx= nn1 0)
+             (let* ((ntot (fx+ nc1 nc2))
+                    (mask (if (fx= ntot 0) 255
+                            (fxxor 255 (fxor (ZM-FLAG-ALL-NOT-NULL) (fxor (ZM-FLAG-SORTED-ASC) (ZM-FLAG-SORTED-DESC)))))))
+               (IntZone mn2 mx2 nn2 ntot (fxand f2 mask))))
+            ((fx= nn2 0)
+             (let* ((ntot (fx+ nc1 nc2))
+                    (mask (if (fx= ntot 0) 255
+                            (fxxor 255 (fxor (ZM-FLAG-ALL-NOT-NULL) (fxor (ZM-FLAG-SORTED-ASC) (ZM-FLAG-SORTED-DESC)))))))
+               (IntZone mn1 mx1 nn1 ntot (fxand f1 mask))))
             (t
              (let* ((all-nn (and (fx= nc1 0) (fx= nc2 0)))
                     (asc (and all-nn
