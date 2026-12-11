@@ -3153,7 +3153,7 @@ async function testWave3ModularAppsUxAndPages() {
     assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
     const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
     assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
-    assert.equal(Object.keys(pagesJson.files).length, 27);
+    assert.equal(Object.keys(pagesJson.files).length, 30);
 
     const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
       cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
