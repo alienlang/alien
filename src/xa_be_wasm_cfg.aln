@@ -687,7 +687,7 @@
             (args (xa-air-inst-args ins)))
         (cond
           ((or (equal op "l.val.bits") (equal op "l.val.from.i64") (equal op "l.mov")
-               (and (equal op "l.fix.word") (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "tag0")))))
+               (and (equal op "l.fix.word") (xa-be-a64-attr-flag-p (xa-air-inst-attrs ins) "tag0")))
            (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'var))
              (let* ((vn (str (xa-air-v-op-arg1 (car args))))
                     (p (get aff vn)))
