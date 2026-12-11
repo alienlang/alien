@@ -533,7 +533,9 @@
 
 ;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 (def- xac-do-compile-st ((opts xac-Opts) (self-dir str) (t0 i64) (cached-file-st any)) -> i64 (!io !fs !net !exec !try)
-  (let* ((file-p (get opts "file"))
+  (if (xac-freestanding-target-p opts)
+    (xac-dispatch-freestanding opts self-dir t0)
+    (let* ((file-p (get opts "file"))
          (man-p (get opts "manifest"))
          (file-st (if (null file-p) nil (or cached-file-st (xac-try-stat file-p)))))
     (cond
@@ -583,7 +585,7 @@
                           (xac-do-compile-file-ex (cdr wr) file-p compiler self-dir t0 t)
                           (cdr wr))))
                      (t
-                      (xac-do-compile-with opts compiler self-dir t0)))))))))))))
+                      (xac-do-compile-with opts compiler self-dir t0))))))))))))))
 
 ;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output aliasing before building.
 (def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
