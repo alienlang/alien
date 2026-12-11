@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 209 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 213 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -529,6 +529,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
   return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
+inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 
 [[nodiscard]] AlVal xa_air_l_r1w_eq2(auto s, auto a, auto b);
 [[nodiscard]] AlVal xa_air_h2l_open_blk(auto bname, auto bparams, auto battrs, auto st);
@@ -554,6 +555,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_wproof_tree_uses(auto stk, auto c, auto k, auto n);
 [[nodiscard]] AlVal xa_air_wproof_fold_p(auto fi, auto ps, auto efs, auto c_op);
 [[nodiscard]] AlVal xa_air_wproof_ends_p(auto s, auto sfx);
+[[nodiscard]] AlVal xa_air_wproof_lpt_wrap(auto bkts, int64_t i, int64_t nw, auto dk, auto acc);
 
 /// State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 /// Hot slots:
@@ -2741,7 +2743,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       al_equal(rtn, "rt_b_f64_fma") ||
       al_equal(rtn, "rt_b_f32_fma") ||
       al_equal(rtn, "rt_b_f64_sqrt") ||
-      al_equal(rtn, "rt_b_f64")) {
+      al_equal(rtn, "rt_b_f64") ||
+      al_equal(rtn, "rt_b_f64_i64")) {
       return "f64";
     } else if (al_equal(rtn, "rt_b_make_map") ||
       al_equal(rtn, "rt_b_map_put") ||
@@ -5915,58 +5918,85 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return mask;
   } else {
     const auto ins = al_vec_ref(insts, i);
-    const auto op0 = xa_air_inst_op(ins);
+    const auto isv = al_is_vec(ins);
+    const auto op0 = al_if(al_truthy(isv), [&]() { return al_at_c<2>(ins); }, [&]() { return xa_air_inst_op(ins); });
     const auto op = al_if(al_is_str(op0), [&]() { return op0; }, [&]() { return al_str(op0); });
-    const auto args = xa_air_inst_args(ins);
-    const auto is_dir = (al_equal(op, "call") || al_equal(op, "call.u"));
-    const auto cn = al_if(al_truthy(is_dir), [&]() { return xa_air_v_callee_name(args); }, [&]() { return nullptr; });
-    const auto is_clo = al_equal(op, "call.clo");
-    const auto m1 = [&]() -> AlVal {
-      if ((!((mask & int64_t{1}) == int64_t{0})) ||
-        al_truthy(is_clo) ||
-        (al_is_str(cn) && al_truthy(xa_sb_has_p(cn, names)))) {
-        return (mask | int64_t{1});
-      } else {
-        return mask;
-      }
-    }();
-    const auto m2 = [&]() -> AlVal {
-      if ((!((m1 & int64_t{2}) == int64_t{0})) ||
-        al_equal(op, "h.num.eq") ||
-        al_equal(op, "h.vec.new") ||
-        (al_equal(op, "call.rt") &&
+    const auto c0 = al_if((al_len(op) > int64_t{0}), [&]() { return al_at_c<0>(op); }, [&]() { return int64_t{0}; });
+    if (c0 == int64_t{99}) {
+      const auto args = al_if(al_truthy(isv), [&]() { return al_at_c<3>(ins); }, [&]() { return xa_air_inst_args(ins); });
+      const auto is_dir = (al_equal(op, "call") || al_equal(op, "call.u"));
+      const auto is_clo = ((!al_truthy(is_dir)) && al_equal(op, "call.clo"));
+      const auto cn = al_if(al_truthy(is_dir), [&]() { return xa_air_v_callee_name(args); }, [&]() { return nullptr; });
+      const auto m1 = [&]() -> AlVal {
+        if ((!((mask & int64_t{1}) == int64_t{0})) ||
+          al_truthy(is_clo) ||
+          (al_is_str(cn) && al_truthy(xa_sb_has_p(cn, names)))) {
+          return (mask | int64_t{1});
+        } else {
+          return mask;
+        }
+      }();
+      const auto m2 = [&]() -> AlVal {
+        if (((m1 & int64_t{2}) == int64_t{0}) &&
+          (!al_truthy(is_dir)) &&
+          (!al_truthy(is_clo)) &&
+          al_equal(op, "call.rt") &&
           al_is_pair(args) &&
           al_eq(xa_air_v_op_tag(al_head(args)), al_sym("imm-sym")) &&
-          al_truthy(xa_air_wproof_make_rt_p(al_str(xa_air_v_op_arg1(al_head(args))))))) {
-        return (m1 | int64_t{2});
-      } else {
-        return m1;
-      }
-    }();
-    const auto m3 = [&]() -> AlVal {
-      if (al_truthy(has_st) &&
-        ((m2 & int64_t{4}) == int64_t{0}) &&
-        (al_equal(op, "l.tag") ||
-          al_equal(op, "h.is") ||
-          al_equal(op, "l.eq") ||
-          al_equal(op, "h.fx.eq") ||
-          al_equal(op, "h.eq") ||
-          al_equal(op, "h.vec.new"))) {
-        return (m2 | int64_t{4});
-      } else {
-        return m2;
-      }
-    }();
-    const auto m4 = [&]() -> AlVal {
-      if (al_truthy(has_st) &&
-        ((m3 & int64_t{8}) == int64_t{0}) &&
-        (al_truthy(is_clo) || (al_is_str(cn) && al_has(sfs_m, cn)))) {
-        return (m3 | int64_t{8});
-      } else {
-        return m3;
-      }
-    }();
-    return xa_air_wproof_role_insts(insts, al_fx_add(i, int64_t{1}), n, names, sfs_m, has_st, m4);
+          al_truthy(xa_air_wproof_make_rt_p(al_str(xa_air_v_op_arg1(al_head(args)))))) {
+          return (m1 | int64_t{2});
+        } else {
+          return m1;
+        }
+      }();
+      const auto m4 = [&]() -> AlVal {
+        if (al_truthy(has_st) &&
+          ((m2 & int64_t{8}) == int64_t{0}) &&
+          (al_truthy(is_clo) || (al_is_str(cn) && al_has(sfs_m, cn)))) {
+          return (m2 | int64_t{8});
+        } else {
+          return m2;
+        }
+      }();
+      return xa_air_wproof_role_insts(insts, al_fx_add(i, int64_t{1}), n, names, sfs_m, has_st, m4);
+    } else if (c0 == int64_t{104}) {
+      const auto m2 = [&]() -> AlVal {
+        if (((mask & int64_t{2}) == int64_t{0}) &&
+          (al_equal(op, "h.num.eq") || al_equal(op, "h.vec.new"))) {
+          return (mask | int64_t{2});
+        } else {
+          return mask;
+        }
+      }();
+      const auto m3 = [&]() -> AlVal {
+        if (al_truthy(has_st) &&
+          ((m2 & int64_t{4}) == int64_t{0}) &&
+          (al_equal(op, "h.is") ||
+            al_equal(op, "h.fx.eq") ||
+            al_equal(op, "h.eq") ||
+            al_equal(op, "h.vec.new"))) {
+          return (m2 | int64_t{4});
+        } else {
+          return m2;
+        }
+      }();
+      return xa_air_wproof_role_insts(insts, al_fx_add(i, int64_t{1}), n, names, sfs_m, has_st, m3);
+    } else if (al_truthy(has_st) &&
+      (c0 == int64_t{108}) &&
+      ((mask & int64_t{4}) == int64_t{0}) &&
+      (al_equal(op, "l.tag") || al_equal(op, "l.eq"))) {
+      return xa_air_wproof_role_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        names,
+        sfs_m,
+        has_st,
+        (mask | int64_t{4})
+      );
+    } else {
+      return xa_air_wproof_role_insts(insts, al_fx_add(i, int64_t{1}), n, names, sfs_m, has_st, mask);
+    }
   }
 }
 
@@ -6218,6 +6248,129 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return m;
   } else {
     return xa_air_wproof_sl_keys(al_tail(sl), al_put(m, al_head(al_head(sl)), true));
+  }
+}
+
+/// Distribute `fns` across `nw` load-balanced buckets weighted by block count using uniquely owned `!i64-vec` / `!vec`;
+/// `i < nw` scans for the lightest bucket `bi` with weight `bv`, `i = nw` assigns `(car fns)` to `bi` and advances.
+// local
+// !unique: loads: !i64-vec, bkts: !vec
+[[nodiscard]] AlVal xa_air_wproof_lpt_pack(auto fns, int64_t nw, int64_t i, int64_t bi, int64_t bv, auto dk, std::vector<int64_t> loads, std::vector<AlVal> bkts) {
+  if (al_is_null(fns)) {
+    return xa_air_wproof_lpt_wrap(bkts, int64_t{0}, nw, dk, nullptr);
+  } else if (i < nw) {
+    const auto v = al_vec_ref(loads, i);
+    if (v < bv) {
+      return xa_air_wproof_lpt_pack(fns, nw, al_fx_add(i, int64_t{1}), i, v, dk, loads, bkts);
+    } else {
+      return xa_air_wproof_lpt_pack(fns, nw, al_fx_add(i, int64_t{1}), bi, bv, dk, loads, bkts);
+    }
+  } else {
+    const auto fn = al_head(fns);
+    const auto w = al_fx_add(al_len(xa_air_fn_blocks(fn)), int64_t{1});
+    const std::vector<int64_t> loads1 = al_vec_set(loads, bi, al_fx_add(al_vec_ref(loads, bi), w)); // !unique
+    const std::vector<AlVal> bkts1 = al_vec_set(bkts, bi, al_cons(fn, al_vec_ref(bkts, bi))); // !unique
+    const auto rest = al_tail(fns);
+    if (al_is_null(rest)) {
+      return xa_air_wproof_lpt_wrap(bkts1, int64_t{0}, nw, dk, nullptr);
+    } else {
+      return xa_air_wproof_lpt_pack(
+        rest,
+        nw,
+        int64_t{1},
+        int64_t{0},
+        al_at_c<0>(loads1),
+        dk,
+        loads1,
+        bkts1
+      );
+    }
+  }
+}
+
+/// Wrap non-empty LPT buckets `bkts[i..nw)` into a task vector of `(fns . dk)` pairs.
+// local
+[[nodiscard]] AlVal xa_air_wproof_lpt_wrap(auto bkts, int64_t i, int64_t nw, auto dk, auto acc) {
+  if (i >= nw) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    const auto b = al_vec_ref(bkts, i);
+    return xa_air_wproof_lpt_wrap(
+      bkts,
+      al_fx_add(i, int64_t{1}),
+      nw,
+      dk,
+      al_if(al_is_null(b), [&]() { return acc; }, [&]() { return al_cons(al_cons(b, dk), acc); })
+    );
+  }
+}
+
+/// Insert finalized function lists from worker result vector `res[i..n)` into map `acc`.
+// local
+[[nodiscard]] AlVal xa_air_wproof_merge_map_res(auto res, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return acc;
+  } else {
+    return xa_air_wproof_merge_map_res(
+      res,
+      al_fx_add(i, int64_t{1}),
+      n,
+      xa_air_wproof_fn_map_add(al_vec_ref(res, i), acc)
+    );
+  }
+}
+
+/// Finalize `fns` in parallel using up to 16 load-balanced buckets and merge results into `acc` (unordered map insert).
+[[nodiscard]] AlVal xa_air_wproof_final_h_map(auto fns, auto dk, auto acc) {
+  const auto n = xa_list_len(fns);
+  if (n < int64_t{24}) {
+    return xa_air_wproof_fn_map_add(xa_air_wproof_final_loop(fns, dk, nullptr), acc);
+  } else {
+    const auto nw = ((n >= int64_t{128}) ? int64_t{16} : int64_t{8});
+    const auto tasks = xa_air_wproof_lpt_pack(
+      fns,
+      nw,
+      int64_t{1},
+      int64_t{0},
+      int64_t{0},
+      dk,
+      al_i64_vec_make(nw, int64_t{0}),
+      [&]() -> AlVal {
+        if (nw == int64_t{16}) {
+          return std::vector<AlVal>{
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+          };
+        } else {
+          return std::vector<AlVal>{
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+            nullptr,
+          };
+        }
+      }()
+    );
+    const auto res = al_pmap(xa_air_wproof_final_chunk, tasks);
+    return xa_air_wproof_merge_map_res(res, int64_t{0}, al_len(res), acc);
   }
 }
 

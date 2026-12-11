@@ -6097,12 +6097,17 @@ template <typename C> inline auto al_reverse(const C& xs) {
   const auto f1a = al_if((al_nth(int64_t{2}, p1) > int64_t{0}), [&]() { return xa_air_opt_l_fn_core(al_nth(int64_t{0}, p1)); }, [&]() { return al_nth(int64_t{0}, p1); });
   const auto f1b = al_if((al_nth(int64_t{2}, p1) > int64_t{0}), [&]() { return xa_word_l_bce_sar_fn(f1a); }, [&]() { return f1a; });
   const auto f1 = al_if(al_eq(f1b, f1a), [&]() { return f1a; }, [&]() { return xa_air_opt_l_fn_core(f1b); });
-  const auto no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec");
+  const auto no_vec = al_or(
+    xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec"),
+    [&]() -> AlVal {
+      return xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "opt-size");
+    }
+  );
   const auto pv = [&]() -> AlVal {
     if (al_truthy(no_vec)) {
       return al_list(f1, al_nth(int64_t{1}, p1), al_nth(int64_t{2}, p1));
     } else {
-      return xa_air_opt_loop_vec_phase(
+      return xa_air_opt_loop_vec_phase_all(
         f1,
         al_nth(int64_t{1}, p1),
         al_nth(int64_t{2}, p1),

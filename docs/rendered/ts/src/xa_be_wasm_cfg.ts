@@ -1198,6 +1198,9 @@ export function xaBeWasmMayGrowP(ins: unknown, ng: unknown): unknown {
   const op = al_str(xaAirInstOp(ins));
   if (al_truthy(xaBeWasmSafepointP(ins, ng))) {
     return true;
+  } else if (((al_equal(op, "call") || al_equal(op, "call.u") || al_equal(op, "call.rt")) &&
+    (!((ng.get(xaAirVCalleeName(xaAirInstArgs(ins))) ?? null) === null)))) {
+    return null;
   } else if ((al_equal(op, "call.ext.raw") ||
     al_equal(op, "l.sys") ||
     al_equal(op, "l.store.wb") ||
@@ -2148,7 +2151,8 @@ export function xaBeWasmLhCollectInsts(insts: unknown, ii: unknown, n: unknown, 
       if ((!(vc === null))) {
         return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 2n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos, vc);
       } else {
-        return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 1n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos, cands);
+        const vc1 = xaBeWasmLhMatchV128(ins, ii, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, cands);
+        return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 1n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos, ((vc1 === null) ? cands : vc1));
       }
     } else if ((!(al_equal(op, "l.loadx") || al_equal(op, "l.storex")))) {
       return xaBeWasmLhCollectInsts(insts, al_wrap((ii + 1n)), n, bi, isBody, ivNm, defs, hpm, invMap, valtbl, aff, sar3, vpPos, cands);

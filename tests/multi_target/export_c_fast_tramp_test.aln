@@ -256,7 +256,7 @@
 (def ft-symtab-src () -> str
   (cat
     "(def leaf-id ((x i64)) -> i64 x)\n"
-    "(def helper-sq ((x i64)) -> i64 (fx* x x))\n"
+    "(def helper-sq ((x i64)) -> i64 (if (fx<= x 0) 0 (fx+ (fx* x x) (helper-sq (fx- x 1)))))\n"
     "(def entry-fn ((x i64)) -> i64 (helper-sq (leaf-id x)))\n"
     "(export-c \"leaf_id\" leaf-id ((x i64)) -> i64)\n"
     "(export-c \"entry_fn\" entry-fn ((x i64)) -> i64)\n"))

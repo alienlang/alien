@@ -219,9 +219,9 @@ Key rules for `f64` literals:
   - `(parse-lisp (format-sexp x))` returns a bit-identical `f64` for every finite `x`. There are no reader literals for `inf`, `-inf`, or `nan` (they print as those names and read back as symbols); construct them with `(f64 "inf")`, `(f64 "-inf")`, and `(f64 "nan")`.
 - **Printer implementation ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L334))**: Native, allocation-free implementation of Ulf Adams' Ryu using 64×64→128-bit multiplications against 125-bit `5^k` tables rebuilt per use from 26-spaced base entries plus 2-bit corrections. Bounded work, zero bignums (`(f64->str 1.5)` needs ~1 KB of sandbox memory), and identical across `-O1`, `-O2`, GC64K, JIT, sandbox, and `alien-eval`.
 - **Parser implementation (`(f64 "...")`)**: Correctly rounded (nearest, ties to even) across three tiers:
-  1. Native fast path ([`rt_f64_parse_fast_raw`](../src/xa_air_rt_w1_num.aln#L1659)) for plain spellings of at most 32 bytes with at most 19 significant digits and an exponent of at most 4 digits: one exact rounding when the mantissa is at most `2^53` and `|exponent| <= 22`, otherwise the Eisel-Lemire core ([`rt_el_core`](../src/xa_air_rt_w1_num.aln#L1252), sharing the `5^k` tables).
-  2. Full native scanner ([`rt_w1n_f64_parse_general`](../src/xa_air_rt_w1_num.aln#L1778)) for every other spelling (leading whitespace, ignored trailing text, `nan`/`inf`, longer inputs, more than 19 significant digits kept as a sticky tail): the same exact rounding for `<= 15` digits and `|exponent| <= 22`, else Eisel-Lemire.
-  3. Exact big-integer fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1501)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, subnormal results, or a sticky tail that changes the Eisel-Lemire result).
+  1. Native fast path ([`rt_f64_parse_fast_raw`](../src/xa_air_rt_w1_num.aln#L1689)) for plain spellings of at most 32 bytes with at most 19 significant digits and an exponent of at most 4 digits: one exact rounding when the mantissa is at most `2^53` and `|exponent| <= 22`, otherwise the Eisel-Lemire core ([`rt_el_core`](../src/xa_air_rt_w1_num.aln#L1282), sharing the `5^k` tables).
+  2. Full native scanner ([`rt_w1n_f64_parse_general`](../src/xa_air_rt_w1_num.aln#L1808)) for every other spelling (leading whitespace, ignored trailing text, `nan`/`inf`, longer inputs, more than 19 significant digits kept as a sticky tail): the same exact rounding for `<= 15` digits and `|exponent| <= 22`, else Eisel-Lemire.
+  3. Exact big-integer fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1531)) only for rare undecided cases (within 16 units of a 128-bit rounding boundary, exact halfway ties, subnormal results, or a sticky tail that changes the Eisel-Lemire result).
 
 - **Malformed signs & negative zero**: A sign with no digits (`"-"`, `"-x"`, `"-.e5"`) is malformed input and parses as `0.0`. `"-0"`, `"-0.0"`, and `"-1e-400"` parse as `-0.0`.
 
@@ -2619,7 +2619,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 ### Tail Calls
 
 Tail calls execute in constant stack space on both x86-64 and AArch64:
-- **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L664).
+- **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link_b.aln#L677).
 - **Direct & raw-`f64` tail calls:** Direct tail calls (including mutual recursion) to known callees with matching `struct`, `data`/ADT, or `pvec` return types jump in O(1) stack. A `def-` returning raw unboxed `f64` ([AIR §7.2](AIR.md#72-entries-and-representations)) executes an indirect closure/`funcall`/`apply`/`dyn` tail call as an ordinary call that checks and unboxes the result (no tail-call loop passes through one).
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:

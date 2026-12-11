@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 172 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -3797,23 +3797,70 @@ export function xavAmirCopyEq(n: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiI
 }
 
 /**
- * rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
- * (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
- * same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
- * Nil otherwise.
+ * Pure non-store GPR load/move opcodes whose destination `(nth 1 ins)` is their only write (safe to skip when
+ * scanning backward from `(13 tr 7)` to a matching frame-slot load/spill of `tr` in the same basic block).
  */
-export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown {
-  const i0 = al_wrap((e - 1n));
-  if ((al_wrap((i0 - 2n)) < s)) {
+// local
+function xavFxSlotSkipP(ins: readonly unknown[], tr: bigint): boolean {
+  switch (head(ins)) {
+    case 1n:
+    case 2n:
+    case 4n:
+    case 14n:
+    case 15n:
+    case 16n:
+    case 38n:
+    case 40n:
+    case 42n:
+    case 44n:
+    case 56n:
+    case 120n:
+    case 135n:
+    case 143n:
+    case 148n:
+    case 163n:
+    case 187n:
+    case 245n:
+    case 246n:
+    case 247n:
+    {
+      const d = nth(1n, ins);
+      return (numberp(d) && (al_bool((!(d === tr))) && al_bool((!(d === 5n)))));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Walk backward in `[s, j]` from `(13 tr 7)` for `(2 tr 5 off)` or `(3 5 off tr)`, skipping only pure non-store
+ * instructions that write neither `tr` nor `rbp`.
+ */
+// local
+function xavFxGuardSlotScan(imap: XaiInstVec, s: bigint, j: bigint, tr: bigint): unknown {
+  if ((j < s)) {
     return null;
   } else {
-    const ins1 = al_at(imap, al_wrap((i0 - 1n)));
-    const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-    const op2 = head(ins2);
-    const tr = (((head(ins1) === 13n) && (nth(2n, ins1) === 7n)) ? nth(1n, ins1) : -1n);
-    const off = (((tr < 0n) || (tr === 5n)) ? null : (((op2 === 2n) && (nth(1n, ins2) === tr) && (nth(2n, ins2) === 5n)) ? nth(3n, ins2) : (((op2 === 3n) && (nth(1n, ins2) === 5n) && (nth(3n, ins2) === tr)) ? nth(2n, ins2) : null)));
-    if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
-      return off;
+    const ins = al_at(imap, j);
+    const op = head(ins);
+    if (((op === 2n) && (nth(1n, ins) === tr) && (nth(2n, ins) === 5n))) {
+      const off = nth(3n, ins);
+      if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
+        return off;
+      } else {
+        return null;
+      }
+    } else if (((op === 3n) && (nth(1n, ins) === 5n) && (nth(3n, ins) === tr))) {
+      const off = nth(2n, ins);
+      if ((numberp(off) && ((off & 7n) === 0n) && (off <= -16n))) {
+        return off;
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xavFxSlotSkipP(ins, tr))) {
+      return xavFxGuardSlotScan(imap, s, al_wrap((j - 1n)), tr);
     } else {
       return null;
     }
@@ -3821,8 +3868,85 @@ export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown 
 }
 
 /**
+ * Step `i0 - 1` back past an optional flag-preserving `(140 cc f) (141 f)` pair right before the jcc at `i0`,
+ * returning `(values k kill-mask)` where `k` is the flag-setting instruction index and `kill-mask` masks out `f`.
+ */
+// local
+function xavFxGuardPreJcc(imap: XaiInstVec, s: bigint, i0: bigint): [bigint, bigint] {
+  const k1 = al_wrap((i0 - 1n));
+  if ((al_wrap((i0 - 3n)) >= s)) {
+    const a = al_at(imap, k1);
+    const b = al_at(imap, al_wrap((i0 - 2n)));
+    if (((head(a) === 141n) &&
+      numberp(nth(1n, a)) &&
+      (nth(1n, a) >= 0n) &&
+      (nth(1n, a) < 16n) &&
+      (head(b) === 140n) &&
+      al_equal(nth(2n, b), nth(1n, a)))) {
+      return [al_wrap((i0 - 3n)), xavBitm(nth(1n, a))];
+    } else {
+      return [k1, 0n];
+    }
+  } else {
+    return [k1, 0n];
+  }
+}
+
+/**
+ * rbp offset of the frame slot that a fixnum guard tests after reloading or spilling it, `(2 tr 5 off) ... (13 tr 7)
+ * [(140 cc f) (141 f)] (5|6 ..)` or `(3 5 off tr) ... (13 tr 7) [(140 cc f) (141 f)] (5|6 ..)` ending block `[s, e)`:
+ * on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a slot holding a tagged
+ * value, so raw or uninitialized words stay raw). Nil otherwise.
+ */
+export function xavFxGuardSlot(imap: XaiInstVec, s: bigint, e: bigint): unknown {
+  const i0 = al_wrap((e - 1n));
+  if ((al_wrap((i0 - 2n)) < s)) {
+    return null;
+  } else {
+    const [k, killM] = xavFxGuardPreJcc(imap, s, i0);
+    if ((k <= s)) {
+      return null;
+    } else {
+      const ins1 = al_at(imap, k);
+      const tr = (((head(ins1) === 13n) && (nth(2n, ins1) === 7n)) ? nth(1n, ins1) : -1n);
+      if (((tr < 0n) || (tr === 5n) || (!((killM & xavBitm(tr)) === 0n)))) {
+        return null;
+      } else {
+        return xavFxGuardSlotScan(imap, s, al_wrap((k - 1n)), tr);
+      }
+    }
+  }
+}
+
+/**
+ * Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
+ * `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).
+ */
+// local
+function xavFxGuardMask(imap: XaiInstVec, s: bigint, k: bigint, reg: bigint, killM: bigint, eq0: unknown): bigint {
+  const km = ((65535n ^ killM) & 65535n);
+  if (((al_wrap((k - 1n)) >= s) &&
+    al_truthy((() => {
+      const p = al_at(imap, al_wrap((k - 1n)));
+      return (al_bool((head(p) === 25n)) && al_bool((nth(1n, p) === reg)));
+    })()))) {
+    const p = al_at(imap, al_wrap((k - 1n)));
+    const r2 = nth(2n, p);
+    const vids = xavVidSimLoop(imap, s, al_wrap((k - 1n)), xavEqToVids(eq0, 0n, new Map()), 16n);
+    const v1 = al_map_get_or(vids, reg, reg);
+    const v2 = al_map_get_or(vids, r2, r2);
+    return (xavVidMatchMaskLoop(vids, v1, v2, 0n, 0n) & km);
+  } else {
+    const vids = xavVidSimLoop(imap, s, k, xavEqToVids(eq0, 0n, new Map()), 16n);
+    const v1 = al_map_get_or(vids, reg, reg);
+    return (xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n) & km);
+  }
+}
+
+/**
  * Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
- * Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
+ * Handles `(5|6 "ne"|"e" tgt)` preceded by optional flag-preserving `(140 cc f) (141 f)` and either
+ * `[or tr r2] (13 tr 7)`, `[or tmp r2] (31 tmp 7)`, or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
  * Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
  * simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
  */
@@ -3864,52 +3988,23 @@ export function xavFxGuardEdge(imap: XaiInstVec, s: bigint, e: bigint, l2b: XaiS
     if ((fxBlk < 0n)) {
       return [-1n, 0n];
     } else {
-      const ins1 = al_at(imap, al_wrap((i0 - 1n)));
+      const [k, killM] = xavFxGuardPreJcc(imap, s, i0);
+      const ins1 = al_at(imap, k);
       if (((head(ins1) === 13n) && (nth(2n, ins1) === 7n))) {
-        const tr = nth(1n, ins1);
-        if (((al_wrap((i0 - 2n)) >= s) &&
-          al_truthy((() => {
-            const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-            return (al_bool((head(ins2) === 25n)) && al_bool((nth(1n, ins2) === tr)));
-          })()))) {
-          const ins2 = al_at(imap, al_wrap((i0 - 2n)));
-          const r2 = nth(2n, ins2);
-          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 2n)), xavEqToVids(eq0, 0n, new Map()), 16n);
-          const v1 = al_map_get_or(vids, tr, tr);
-          const v2 = al_map_get_or(vids, r2, r2);
-          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0n, 0n)];
-        } else {
-          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 1n)), xavEqToVids(eq0, 0n, new Map()), 16n);
-          const v1 = al_map_get_or(vids, tr, tr);
-          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n)];
-        }
-      } else if (((i0 >= al_wrap((s + 2n))) &&
+        return [fxBlk, xavFxGuardMask(imap, s, k, nth(1n, ins1), killM, eq0)];
+      } else if (((head(ins1) === 31n) && (nth(2n, ins1) === 7n))) {
+        return [fxBlk, xavFxGuardMask(imap, s, k, nth(1n, ins1), killM, eq0)];
+      } else if (((k >= al_wrap((s + 1n))) &&
         (((head(ins1) === 28n) && (nth(1n, ins1) === nth(2n, ins1))) ||
           ((head(ins1) === 10n) && (nth(2n, ins1) === 0n))) &&
         al_truthy((() => {
-          const ins2 = al_at(imap, al_wrap((i0 - 2n)));
+          const ins2 = al_at(imap, al_wrap((k - 1n)));
           return (
             al_bool((head(ins2) === 31n)) &&
             (al_bool((nth(1n, ins2) === nth(1n, ins1))) && al_bool((nth(2n, ins2) === 7n)))
           );
         })()))) {
-        const tmp = nth(1n, al_at(imap, al_wrap((i0 - 2n))));
-        if (((al_wrap((i0 - 3n)) >= s) &&
-          al_truthy((() => {
-            const ins3 = al_at(imap, al_wrap((i0 - 3n)));
-            return (al_bool((head(ins3) === 25n)) && al_bool((nth(1n, ins3) === tmp)));
-          })()))) {
-          const ins3 = al_at(imap, al_wrap((i0 - 3n)));
-          const r2 = nth(2n, ins3);
-          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 3n)), xavEqToVids(eq0, 0n, new Map()), 16n);
-          const v1 = al_map_get_or(vids, tmp, tmp);
-          const v2 = al_map_get_or(vids, r2, r2);
-          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v2, 0n, 0n)];
-        } else {
-          const vids = xavVidSimLoop(imap, s, al_wrap((i0 - 2n)), xavEqToVids(eq0, 0n, new Map()), 16n);
-          const v1 = al_map_get_or(vids, tmp, tmp);
-          return [fxBlk, xavVidMatchMaskLoop(vids, v1, v1, 0n, 0n)];
-        }
+        return [fxBlk, xavFxGuardMask(imap, s, al_wrap((k - 1n)), nth(1n, al_at(imap, al_wrap((k - 1n)))), killM, eq0)];
       } else {
         return [-1n, 0n];
       }

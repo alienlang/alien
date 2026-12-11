@@ -445,7 +445,11 @@ def xa_acr_reactor_tcp_read_core_routines():
                         sym("let"),
                         [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, 50200576, 3, 16418, -1, 0]]],
                         [sym("if"), [sym("or"), [sym("<="), sym("m"), 0], [sym("u>"), sym("m"), -4096]], [sym("ret"), 0]],
-                        [sym("call"), "rt_acr_madvise", sym("m"), 50200576, 15],
+                        [
+                            sym("impl"),
+                            [sym("linux-kernel"), [sym("call"), "rt_acr_madvise", sym("m"), 50200576, 15]],
+                            [sym("portable"), [sym("progn")]]
+                        ],
                         [
                             sym("let-mv"),
                             [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],

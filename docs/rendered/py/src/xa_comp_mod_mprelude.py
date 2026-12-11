@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 211 fns, 0 structs | 37 effectful]
+# [Alien pure view (python) | 219 fns, 0 structs | 38 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2250,32 +2250,33 @@ def xa_air_shake_all_loop(work, funs, vis, remaining):
         return xa_air_shake_all_loop(tail(res), funs, head(res), remaining)
 
 # Use a saturated reachable set to retain the original function order without walking every public body.
+# Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
 def xa_air_shake_all_std(mod):
-    names = xa_cmod_xcmfunord(mod)
     funs = xa_cmod_xcmfuns(mod)
-    pubs = xa_append_fast(
-        xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod), None),
-        xa_trm_impl_roots(names, None)
-    )
-    stds = [
-        "xa-std-parse-lisp",
-        "xa-std-format-sexp",
-        "xa-std-format-program",
-        "xa-std-sort-keys",
-        "xa-std-f64-parse"
-    ]
-    tfn = xa_cmod_trace_fn(mod)
-    roots = (cons("xa-std-json-str", stds) if ((not (tfn is None)) and (al_len(tfn) > 0)) else stds)
-    seeds = xa_shake_seed_names(roots, funs, {}, None)
-    r1 = xa_shake_seed_names(pubs, funs, head(seeds), tail(seeds))
-    r2 = xa_ref_scan_loop(xa_cmod_xcmtops(mod), funs, head(r1), tail(r1))
-    vis = xa_air_shake_all_loop(tail(r2), funs, head(r2), al_len(funs))
-    if (vis is None):
+    if (funs is None):
         return mod
     else:
-        kept = xa_shake_filter_ord(names, vis, None)
-        v = tail(tail(tail(mod)))
-        return xa_cmod_with_v(mod, map_put(v, 1, kept))
+        names = xa_cmod_xcmfunord(mod)
+        pubs = xa_append_fast(
+            xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod), None),
+            xa_trm_impl_roots(names, None)
+        )
+        stds = [
+            "xa-std-parse-lisp",
+            "xa-std-format-sexp",
+            "xa-std-format-program",
+            "xa-std-sort-keys",
+            "xa-std-f64-parse"
+        ]
+        tfn = xa_cmod_trace_fn(mod)
+        roots = (cons("xa-std-json-str", stds) if ((not (tfn is None)) and (al_len(tfn) > 0)) else stds)
+        vis = xa_air_shake_seed2_u(roots, pubs, xa_cmod_xcmtops(mod), funs, {}, None, al_len(funs))
+        if (vis is None):
+            return mod
+        else:
+            kept = xa_shake_filter_ord(names, vis, None)
+            v = tail(tail(tail(mod)))
+            return xa_cmod_with_v(mod, map_put(v, 1, kept))
 
 # Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
 # their definitions are public. A user override of a public stdlib name remains a normal export.
@@ -2312,21 +2313,15 @@ def xa_air_shake_mod(mod, force_2, std_roots, keep_all_std_p):
             return xa_shake_mod_opts(mod1, force_2, True)
     else:
         exps = xa_cmod_xcmexports(mod1)
-        funs = xa_cmod_xcmfuns(mod1)
-        r0 = xa_shake_seed_names(std_roots, funs, None, None)
         if ((exps is None) and (force_2 is None)):
-            return xa_shake_mod_finish(
-                mod1,
-                xa_air_collect_user_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), None),
-                r0
-            )
+            return xa_air_shake_finish_u(mod1, xa_air_collect_user_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), None), std_roots)
         elif (exps is None):
             tt = xa_cmod_typtbl(mod1)
             st = (None if (tt is None) else head(tail(tt)))
             pubs = xa_air_shake_pub_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), st, None)
-            return xa_shake_mod_finish(mod1, pubs, r0)
+            return xa_air_shake_finish_u(mod1, pubs, std_roots)
         else:
-            return xa_shake_mod_finish(mod1, exps, r0)
+            return xa_air_shake_finish_u(mod1, exps, std_roots)
 
 # Collect, in source order, user functions missing from the retained subsequence. A user override of a
 # prelude name is still user code and must go through the same dead-definition checking.
@@ -2346,6 +2341,7 @@ def xa_air_dropped_user_fns(names, kept, locals, st, acc):
 # The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 # results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 # its error slot `any`, which no effect-annotated function type admits.
+# !caps: !try
 def xa_air_check_dropped_user_fns(mod1u, mod1s):
     names = xa_cmod_xcmfunord(mod1u)
     kept = xa_cmod_xcmfunord(mod1s)
@@ -2363,8 +2359,13 @@ def xa_air_check_dropped_user_fns(mod1u, mod1s):
             seed = xa_shake_seed_names(dead, funs, None, None)
             reach = xa_shake_filter_ord(names, xa_shake_bfs_loop(tail(seed), funs, head(seed)), None)
             v = tail(tail(tail(mod1u)))
-            _ty = xa_infer_types_mod_opts(xa_cmod_with_v(mod1u, map_put(map_put(v, 1, reach), 4, None)), True, None)
-            return True
+            rmod = xa_cmod_with_v(mod1u, map_put(map_put(v, 1, reach), 4, None))
+            r = xa_try((lambda : xa_infer_types_mod_chk_subset(rmod, dead)))
+            if (al_equal(al_at(r, 0), sym("ok")) and (not (al_at(r, 1) is None))):
+                return True
+            else:
+                _ty = xa_infer_types_mod_opts(rmod, True, None)
+                return True
 
 # Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both.
 # !caps: (!io !try)
@@ -3725,4 +3726,148 @@ def xa_w13_scaffold_selftest():
         return True
     else:
         raise RuntimeError(("W13-0 scaffold selftest failed: " + format_sexp(reverse(bad))))
+
+# Push every element of `xs` onto `stk` without reversing (order-independent reachability walk).
+# local
+def xa_air_shake_push_all(xs, stk):
+    if pairp(xs):
+        return xa_air_shake_push_all(tail(xs), cons(head(xs), stk))
+    else:
+        return stk
+
+# Push `case` clause bodies onto `stk`, skipping datum keys.
+# local
+def xa_air_shake_push_case(cls, stk):
+    if pairp(cls):
+        cl = head(cls)
+        return xa_air_shake_push_case(tail(cls), (xa_air_shake_push_all(tail(cl), stk) if pairp(cl) else stk))
+    else:
+        return stk
+
+# Push `cond` clause forms onto `stk`.
+# local
+def xa_air_shake_push_cond(cls, stk):
+    if pairp(cls):
+        cl = head(cls)
+        return xa_air_shake_push_cond(tail(cls), (xa_air_shake_push_all(cl, stk) if pairp(cl) else stk))
+    else:
+        return stk
+
+# Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`.
+# local
+def xa_air_shake_push_let_rhss(bnds, stk):
+    if pairp(bnds):
+        b = head(bnds)
+        return xa_air_shake_push_let_rhss(tail(bnds), (cons(nth(1, b), stk) if (pairp(b) and pairp(tail(b))) else stk))
+    else:
+        return stk
+
+# Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+# undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+# local
+# !unique: vis: !map, seen: !map
+def xa_air_shake_scan_u(stk, work, funs, vis: dict[Any, Any], seen: dict[Any, Any], stop_at: int):
+    if (stk is None):
+        return xa_air_shake_bfs_u(work, funs, vis, seen, stop_at)
+    else:
+        expr = head(stk)
+        rem = tail(stk)
+        if symbolp(expr):
+            if ((expr is None) or (expr in seen)):
+                return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+            else:
+                nm = symbol_to_string(expr)
+                ns: dict[Any, Any] = map_put(seen, expr, True)  # !unique
+                if (al_truthy(xa_sb_has_p(nm, funs)) and (not (nm in vis))):
+                    return xa_air_shake_scan_u(rem, cons(nm, work), funs, map_put(vis, nm, True), ns, stop_at)
+                else:
+                    return xa_air_shake_scan_u(rem, work, funs, vis, ns, stop_at)
+        elif (not pairp(expr)):
+            return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+        else:
+            hd = head(expr)
+            args = tail(expr)
+            if (not symbolp(hd)):
+                return xa_air_shake_scan_u(xa_air_shake_push_all(expr, rem), work, funs, vis, seen, stop_at)
+            elif (al_eq(hd, sym("quote")) or al_eq(hd, sym("__xa_vec_lit"))):
+                return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+            elif (al_eq(hd, sym("__xa_ffi_cb")) and pairp(args) and stringp(head(args))):
+                nm = head(args)
+                if (al_truthy(xa_sb_has_p(nm, funs)) and (not (nm in vis))):
+                    return xa_air_shake_scan_u(rem, cons(nm, work), funs, map_put(vis, nm, True), seen, stop_at)
+                else:
+                    return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at)
+            elif al_eq(hd, sym("__xa_uniq")):
+                return xa_air_shake_scan_u((cons(nth(1, args), rem) if pairp(tail(args)) else rem), work, funs, vis, seen, stop_at)
+            elif al_eq(hd, sym("case")):
+                return xa_air_shake_scan_u(cons(head(args), xa_air_shake_push_case(tail(args), rem)), work, funs, vis, seen, stop_at)
+            elif (al_eq(hd, sym("let")) or al_eq(hd, sym("let*"))):
+                return xa_air_shake_scan_u(xa_air_shake_push_all(tail(args), xa_air_shake_push_let_rhss(head(args), rem)), work, funs, vis, seen, stop_at)
+            elif al_eq(hd, sym("mv-let")):
+                return xa_air_shake_scan_u(xa_air_shake_push_all(tail(args), rem), work, funs, vis, seen, stop_at)
+            elif al_eq(hd, sym("lambda")):
+                return xa_air_shake_scan_u(xa_air_shake_push_all(nth(4, xa_parse_lambda_hdr(args)), rem), work, funs, vis, seen, stop_at)
+            elif al_eq(hd, sym("cond")):
+                return xa_air_shake_scan_u(xa_air_shake_push_cond(args, rem), work, funs, vis, seen, stop_at)
+            else:
+                s1 = xa_air_shake_push_all(args, rem)
+                if ((hd is None) or (hd in seen)):
+                    return xa_air_shake_scan_u(s1, work, funs, vis, seen, stop_at)
+                else:
+                    nm = symbol_to_string(hd)
+                    ns: dict[Any, Any] = map_put(seen, hd, True)  # !unique
+                    if (al_truthy(xa_sb_has_p(nm, funs)) and (not (nm in vis))):
+                        return xa_air_shake_scan_u(s1, cons(nm, work), funs, map_put(vis, nm, True), ns, stop_at)
+                    else:
+                        return xa_air_shake_scan_u(s1, work, funs, vis, ns, stop_at)
+
+# Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
+# local
+# !unique: vis: !map
+def xa_air_shake_seed2_u(names1, names2, tops, funs, vis: dict[Any, Any], work, stop_at: int):
+    if pairp(names1):
+        nm = head(names1)
+        if (al_truthy(xa_sb_has_p(nm, funs)) and (not (nm in vis))):
+            return xa_air_shake_seed2_u(tail(names1), names2, tops, funs, map_put(vis, nm, True), cons(nm, work), stop_at)
+        else:
+            return xa_air_shake_seed2_u(tail(names1), names2, tops, funs, vis, work, stop_at)
+    elif pairp(names2):
+        nm = head(names2)
+        if (al_truthy(xa_sb_has_p(nm, funs)) and (not (nm in vis))):
+            return xa_air_shake_seed2_u(None, tail(names2), tops, funs, map_put(vis, nm, True), cons(nm, work), stop_at)
+        else:
+            return xa_air_shake_seed2_u(None, tail(names2), tops, funs, vis, work, stop_at)
+    else:
+        return xa_air_shake_scan_u(tops, work, funs, vis, {}, stop_at)
+
+# BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`).
+# local
+# !unique: vis: !map, seen: !map
+def xa_air_shake_bfs_u(work, funs, vis: dict[Any, Any], seen: dict[Any, Any], stop_at: int):
+    if ((stop_at > 0) and al_num_eq(al_len(vis), stop_at)):
+        return None
+    elif (work is None):
+        return vis
+    else:
+        frec = xa_sb_get_val(head(work), funs)
+        if (frec is None):
+            return xa_air_shake_bfs_u(tail(work), funs, vis, seen, stop_at)
+        else:
+            return xa_air_shake_scan_u(nth(3, frec), tail(work), funs, vis, seen, stop_at)
+
+# Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner.
+# local
+def xa_air_shake_finish_u(mod, roots, std_roots):
+    funs = xa_cmod_xcmfuns(mod)
+    if (funs is None):
+        return mod
+    else:
+        names = xa_cmod_xcmfunord(mod)
+        vis = xa_air_shake_seed2_u(std_roots, roots, xa_cmod_xcmtops(mod), funs, {}, None, al_len(funs))
+        if (vis is None):
+            return mod
+        else:
+            kept = xa_shake_filter_ord(names, vis, None)
+            v = tail(tail(tail(mod)))
+            return xa_cmod_with_v(mod, map_put(v, 1, kept))
 

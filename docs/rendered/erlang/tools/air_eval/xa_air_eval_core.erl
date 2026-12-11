@@ -2952,35 +2952,38 @@ xaire_kind_info(Name) ->
                             true -> [48, 6];
                             false -> case (Name =:= "f64-vec") of
                                 true -> [56, 5];
-                                false -> case (Name =:= "pid") of
-                                    true -> [72, 5];
-                                    false -> case (Name =:= "f32-vec") of
-                                        true -> [88, 5];
-                                        false -> case (Name =:= "vec") of
-                                            true -> [104, 5];
-                                            false -> case (Name =:= "raw-f64-struct") of
-                                                true -> [120, 5];
-                                                false -> case (Name =:= "i64-vec") of
-                                                    true -> [136, 5];
-                                                    false -> case (Name =:= "raw-i64-struct") of
-                                                        true -> [152, 5];
-                                                        false -> case (Name =:= "map") of
-                                                            true -> [168, 5];
-                                                            false -> case (Name =:= "future") of
-                                                                true -> [176, 5];
-                                                                false -> case (Name =:= "i32-vec") of
-                                                                    true -> [184, 5];
-                                                                    false -> case (Name =:= "slice") of
-                                                                        true -> [200, 5];
-                                                                        false -> case (Name =:= "strbuf") of
-                                                                            true -> [208, 5];
-                                                                            false -> case (Name =:= "f64") of
-                                                                                true -> [216, 5];
-                                                                                false -> case (Name =:= "hnode") of
-                                                                                    true -> [232, 5];
-                                                                                    false -> case (Name =:= "u8-vec") of
-                                                                                        true -> [248, 5];
-                                                                                        false -> nil
+                                false -> case (Name =:= "ext-bytes") of
+                                    true -> [64, 5];
+                                    false -> case (Name =:= "pid") of
+                                        true -> [72, 5];
+                                        false -> case (Name =:= "f32-vec") of
+                                            true -> [88, 5];
+                                            false -> case (Name =:= "vec") of
+                                                true -> [104, 5];
+                                                false -> case (Name =:= "raw-f64-struct") of
+                                                    true -> [120, 5];
+                                                    false -> case (Name =:= "i64-vec") of
+                                                        true -> [136, 5];
+                                                        false -> case (Name =:= "raw-i64-struct") of
+                                                            true -> [152, 5];
+                                                            false -> case (Name =:= "map") of
+                                                                true -> [168, 5];
+                                                                false -> case (Name =:= "future") of
+                                                                    true -> [176, 5];
+                                                                    false -> case (Name =:= "i32-vec") of
+                                                                        true -> [184, 5];
+                                                                        false -> case (Name =:= "slice") of
+                                                                            true -> [200, 5];
+                                                                            false -> case (Name =:= "strbuf") of
+                                                                                true -> [208, 5];
+                                                                                false -> case (Name =:= "f64") of
+                                                                                    true -> [216, 5];
+                                                                                    false -> case (Name =:= "hnode") of
+                                                                                        true -> [232, 5];
+                                                                                        false -> case (Name =:= "u8-vec") of
+                                                                                            true -> [248, 5];
+                                                                                            false -> nil
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -3405,7 +3408,14 @@ end};
                                                                                                 (al_nth(1, Dv) =:= "hnode");
                                                                                             false -> nil
                                                                                         end;
-                                                                                        false -> nil
+                                                                                        false -> case (Kname =:= "ext-bytes") of
+                                                                                            true -> case al_truthy(xaire_tag_head_p(Dv, 'xaire-struct')) of
+                                                                                                true ->
+                                                                                                    (al_nth(1, Dv) =:= "ext-bytes");
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                            false -> nil
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -3614,11 +3624,25 @@ xaire_check_fact(V, Fact, Env, DeadGens, Mem, Ctx) ->
                                             end
                                         end
                                 end;
-                                false -> case (Hd =:= "len-lin") of
-                                    true -> xaire_check_len_lin(V, Fact, Env, DeadGens, Mem, Ctx);
-                                    false -> case (Hd =:= "shape") of
-                                        true -> xaire_check_shape(Dv, al_str(al_nth(1, Fact)), Ctx);
-                                        false -> {values, true, nil}
+                                false -> case (Hd =:= "len-is") of
+                                    true -> K_1 = al_nth(1, Fact),
+                                    {values, Ok_3, L} = xaire_val_len(V, DeadGens, Mem),
+                                    case (Ok_3 =:= nil orelse Ok_3 =:= []) of
+                                        true -> {values, nil, L};
+                                        false -> case (is_number(L) andalso (L == K_1)) of
+                                            true -> {values, true, nil};
+                                            false -> {values, nil, ['fact-fail', (Ctx ++ ": expected (len-is " ++ (al_str(K_1) ++ ("), got " ++ al_str(L))))]}
+                                        end
+                                    end;
+                                    false -> case (Hd =:= "len-class") of
+                                        true -> {values, true, nil};
+                                        false -> case (Hd =:= "len-lin") of
+                                            true -> xaire_check_len_lin(V, Fact, Env, DeadGens, Mem, Ctx);
+                                            false -> case (Hd =:= "shape") of
+                                                true -> xaire_check_shape(Dv, al_str(al_nth(1, Fact)), Ctx);
+                                                false -> {values, true, nil}
+                                            end
+                                        end
                                     end
                                 end
                             end

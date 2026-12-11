@@ -4031,11 +4031,14 @@ pub fn xa_air_opt_loop_phases(fn_: Val) -> Val {
     let f1a = (if (nth(2, p1) > 0) { xa_air_opt_l_fn_core(nth(0, p1)) } else { nth(0, p1) });
     let f1b = (if (nth(2, p1) > 0) { xa_word_l_bce_sar_fn(f1a) } else { f1a });
     let f1 = (if al_eq(f1b, f1a) { f1a } else { xa_air_opt_l_fn_core(f1b) });
-    let no_vec = xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec");
+    let no_vec = al_or(
+        xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "no-loop-vec"),
+        || xa_air_opt_licm_tag_p(xa_air_fn_attrs(f1), "opt-size")
+    );
     let pv = if al_truthy(&(no_vec)) {
         vec![f1, nth(1, p1), nth(2, p1)]
     } else {
-        xa_air_opt_loop_vec_phase(f1, nth(1, p1), nth(2, p1), 4)
+        xa_air_opt_loop_vec_phase_all(f1, nth(1, p1), nth(2, p1), 4)
     };
     let vd = (nth(2, pv) > nth(2, p1));
     let f2 = (if al_truthy(&(vd)) { xa_air_opt_l_fn_core(nth(0, pv)) } else { nth(0, pv) });

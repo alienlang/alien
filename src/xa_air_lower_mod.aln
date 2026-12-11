@@ -666,7 +666,7 @@
            (if (xa-air-err-p dr)
              dr
              (let* ((d (cdr dr))
-                    (nsigs (xa-sb-put fname (list (xa-list-len (nth 1 d)) (nth 2 d) (nth 3 d) (nth 7 d)) fn-sigs)))
+                    (nsigs (xa-sb-put fname (list (xa-list-len (nth 1 d)) (nth 2 d) (nth 3 d) (nth 7 d) nil) fn-sigs)))
                (xa-air-l-cmod-scan-defs-loop (cdr names) funs cmod ftypes fncaps tfn
                  nsigs (cons d defs-rev))))))))))
 
@@ -1067,10 +1067,15 @@
          (vec-ref ctx 10) (vec-ref ctx 11) (vec-ref ctx 12))))
 
 ;; Mark candidate (or hypothesis-eligible helper) `nm` as escaped (used as a value, shadowed, or called with a
-;; mismatched arity).
+;; mismatched arity). While logging inside `xa-air-l-cw-fix`, only records the event since `ctx[3]` is discarded.
 (def xa-air-l-cw-escape (nm ctx)
   (if (or (xa-sb-has-p nm (vec-ref ctx 0)) (xa-cwh-elig-p nm ctx))
-    (xa-air-l-cw-ctx-set-logged ctx 3 (xa-sb-put nm t (vec-ref ctx 3)) (cons 'esc nm))
+    (let ((lg (vec-ref ctx 7)))
+      (cond
+        ((not (null lg))
+         (xa-air-l-cw-ctx-set ctx 7 (cons 'log (cons (cons 'esc nm) (cdr lg)))))
+        ((xa-sb-has-p nm (vec-ref ctx 3)) ctx)
+        (t (xa-air-l-cw-ctx-set ctx 3 (xa-sb-put nm t (vec-ref ctx 3))))))
     ctx))
 
 ;; While inferring return kinds (`cur-fn` set), remember that the current function calls `nm` so a change of `nm`'s
@@ -1088,11 +1093,14 @@
           ctx
           (xa-air-l-cw-ctx-set ctx 5 (xa-sb-put nm (xa-sb-put cur t (if (null cs) (map) cs)) (vec-ref ctx 5))))))))
 
-;; Bind `nm` to kind `k` in a closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it); binding a
-;; candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
+;; Bind `nm` to kind `k` in a symbol-keyed closed-world scope `(vars . setq-set)` (unknown when the scope reassigns it);
+;; binding a candidate's name shadows the function, so the candidate is conservatively escaped. Returns `(env . ctx)`.
 (def xa-air-l-cw-bind (nm k env ctx)
-  (let ((sq (cdr env)))
-    (cons (cons (xa-sb-put nm (if (and (not (null sq)) (xa-sb-has-p nm sq)) 'none (xa-air-l-cw-k1 k)) (car env)) sq)
+  (let ((sq (cdr env))
+        (vm (car env)))
+    (cons (cons (if (xa-bi-alias-p nm) vm
+                  (put vm (string-to-symbol nm) (if (and (not (null sq)) (xa-sb-has-p nm sq)) 'none (xa-air-l-cw-k1 k))))
+                sq)
           (xa-air-l-cw-escape nm ctx))))
 
 ;; Bind a name list to a kind list in order (parallel `let`), returning `(env . ctx)`.
@@ -1137,26 +1145,27 @@
 ;; Make the bound names among `names` unknown (variables a `lambda` body reassigns; captures are by value, so every
 ;; other captured variable keeps its kind).
 (def xa-air-l-cw-forget (names vm)
-  (cond
-    ((null names) vm)
-    ((xa-sb-has-p (car names) vm) (xa-air-l-cw-forget (cdr names) (xa-sb-put (car names) 'none vm)))
-    (t (xa-air-l-cw-forget (cdr names) vm))))
+  (if (null names)
+    vm
+    (let ((sy (string-to-symbol (car names))))
+      (xa-air-l-cw-forget (cdr names) (if (has vm sy) (put vm sy 'none) vm)))))
 
 ;; Kind of a symbol reference resolved like `xa-air-l-eval`; a candidate used as a value escapes. Returns `(k . ctx)`.
 ;; Scope kinds are never nil, so one lookup both finds a bound name and reads its kind.
 (def xa-air-l-cw-sym-kind (e env ctx)
-  (let* ((nm (symbol-to-string e))
-         (alias (xa-bi-alias-p nm))
-         (vk (if alias nil (xa-sb-get-val nm (car env)))))
-    (cond
-      (alias (cons "closure" ctx))
-      ((not (null vk)) (cons vk ctx))
-      ((eq e t) (cons "symbol" ctx))
-      ((or (xa-sb-has-p nm (vec-ref ctx 0)) (xa-cwh-elig-p nm ctx)) (cons "closure" (xa-air-l-cw-escape nm ctx)))
-      ((xa-sb-has-p nm (vec-ref ctx 1)) (cons "closure" ctx))
-      ((equal nm "nil") (cons "nil" ctx))
-      ((equal nm "t") (cons "symbol" ctx))
-      (t (cons 'none ctx)))))
+  (let ((vk (get (car env) e)))
+    (if (not (null vk))
+      (cons vk ctx)
+      (let* ((nm (symbol-to-string e))
+             (alias (xa-bi-alias-p nm)))
+        (cond
+          (alias (cons "closure" ctx))
+          ((eq e t) (cons "symbol" ctx))
+          ((or (xa-sb-has-p nm (vec-ref ctx 0)) (xa-cwh-elig-p nm ctx)) (cons "closure" (xa-air-l-cw-escape nm ctx)))
+          ((xa-sb-has-p nm (vec-ref ctx 1)) (cons "closure" ctx))
+          ((equal nm "nil") (cons "nil" ctx))
+          ((equal nm "t") (cons "symbol" ctx))
+          (t (cons 'none ctx)))))))
 
 ;; Prepend a lazy `(evs exprs . env)` frame evaluating `exprs` left to right (xa-air-l-cw-run evaluates the first and
 ;; re-queues the rest), leaving one kind per expression on the kind stack.
@@ -1200,52 +1209,52 @@
 
 ;; Builtin a call head resolves to (an `__xa_b_` alias, else a name no local or user function shadows), or nil.
 (def xa-air-l-cw-bi-head (hd env ctx)
-  (if (or (null hd) (not (symbolp hd)))
-    nil
-    (let ((hn (symbol-to-string hd)))
-      (cond
-        ((xa-bi-alias-p hn) (xa-bi-name hn))
-        ((or (xa-sb-has-p hn (car env)) (xa-sb-has-p hn (vec-ref ctx 1))) nil)
-        (t hn)))))
+  (cond
+    ((or (null hd) (not (symbolp hd))) nil)
+    ((has (car env) hd) nil)
+    (t
+     (let ((hn (symbol-to-string hd)))
+       (cond
+         ((xa-bi-alias-p hn) (xa-bi-name hn))
+         ((xa-sb-has-p hn (vec-ref ctx 1)) nil)
+         (t hn))))))
 
-;; Narrow variable `x` to kind `k` in a branch scope, keeping an already more precise kind and leaving reassigned
-;; (`__xa_setq`) or unbound names alone.
+;; Narrow variable `x` to kind `k` in a symbol-keyed branch scope, keeping an already more precise kind and leaving
+;; reassigned (`__xa_setq`) or unbound names alone.
 (def xa-air-l-cw-narrow (x k env)
-  (let* ((nm (symbol-to-string x))
-         (vm (car env))
+  (let* ((vm (car env))
+         (cur (get vm x))
          (sq (cdr env)))
-    (if (or (not (xa-sb-has-p nm vm))
-            (and (not (null sq)) (xa-sb-has-p nm sq))
-            (xa-air-l-cw-sat-p (xa-sb-get-val nm vm) k))
+    (if (or (null cur)
+            (and (not (null sq)) (xa-sb-has-p (symbol-to-string x) sq))
+            (xa-air-l-cw-sat-p cur k))
       env
-      (cons (xa-sb-put nm k vm) sq))))
+      (cons (put vm x k) sq))))
 
 ;; Branch scopes `(then-env . else-env)` of an atomic test: a builtin type predicate applied to a variable, or a bare
 ;; `list`-kinded variable (non-nil means `pair`); any other test refines nothing.
 (def xa-air-l-cw-refine-atom (tst env ctx)
   (cond
-    ((and (pairp tst) (symbolp (car tst)) (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 4)
-          (or (equal (str (car tst)) "__xa_raw_f64_struct_p") (equal (str (car tst)) "__xa_raw_i64_struct_p"))
+    ((and (pairp tst) (or (eq (car tst) '__xa_raw_f64_struct_p) (eq (car tst) '__xa_raw_i64_struct_p))
+          (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 4)
           (symbolp (nth 1 tst)) (not (null (nth 1 tst))) (not (eq (nth 1 tst) t))
           (numberp (nth 2 tst)) (not (f64p (nth 2 tst))) (xa-air-l-fixnum-fits (nth 2 tst)) (>= (nth 2 tst) 1)
           (symbolp (xa-air-l-unwrap-tag-sym (nth 3 tst))) (not (null (xa-air-l-unwrap-tag-sym (nth 3 tst)))))
      (cons (xa-air-l-cw-narrow (nth 1 tst)
-             (list 'S (if (equal (str (car tst)) "__xa_raw_f64_struct_p") 'raw-f64-struct 'raw-i64-struct) (nth 2 tst)
+             (list 'S (if (eq (car tst) '__xa_raw_f64_struct_p) 'raw-f64-struct 'raw-i64-struct) (nth 2 tst)
                    (symbol-to-string (xa-air-l-unwrap-tag-sym (nth 3 tst))))
              env)
            env))
-    ((and (pairp tst) (symbolp (car tst)) (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 2)
-          (equal (str (car tst)) "__xa_plain_vec_p")
+    ((and (pairp tst) (eq (car tst) '__xa_plain_vec_p) (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 2)
           (symbolp (nth 1 tst)) (not (null (nth 1 tst))) (not (eq (nth 1 tst) t)))
      (cons (xa-air-l-cw-narrow (nth 1 tst) "vec" env) env))
-    ((and (symbolp tst) (not (null tst)) (not (eq tst t))
-          (let ((vk (xa-sb-get-val (symbol-to-string tst) (car env))))
-            (or (equal vk "list") (equal vk "plist") (xa-air-l-cw-opt-p vk))))
-     (let ((vk (xa-sb-get-val (symbol-to-string tst) (car env))))
+    ((and (symbolp tst) (not (null tst)) (not (eq tst t)))
+     (let ((vk (get (car env) tst)))
        (cond
          ((equal vk "plist") (cons (xa-air-l-cw-narrow tst "ppair" env) (xa-air-l-cw-narrow tst "nil" env)))
          ((equal vk "list") (cons (xa-air-l-cw-narrow tst "pair" env) (xa-air-l-cw-narrow tst "nil" env)))
-         (t (cons (xa-air-l-cw-narrow tst (cdr vk) env) (xa-air-l-cw-narrow tst "nil" env))))))
+         ((xa-air-l-cw-opt-p vk) (cons (xa-air-l-cw-narrow tst (cdr vk) env) (xa-air-l-cw-narrow tst "nil" env)))
+         (t (cons env env)))))
     ((and (pairp tst) (pairp (cdr tst)) (null (cdr (cdr tst))) (symbolp (nth 1 tst)) (not (null (nth 1 tst)))
           (not (eq (nth 1 tst) t)))
      (let* ((bn (xa-air-l-cw-bi-head (car tst) env ctx))
@@ -1300,7 +1309,7 @@
     ((null cls) nil)
     ((and (pairp (car cls))
           (let ((tst (car (car cls))))
-            (or (xa-air-l-is-cond-default-p tst (car env) fn-sigs)
+            (or (xa-air-l-cw-cond-default-p tst (car env) fn-sigs)
                 (and (pairp (cdr (car cls))) (or (numberp tst) (stringp tst))))))
      t)
     (t (xa-air-l-cw-cond-has-def (cdr cls) env fn-sigs))))
@@ -1317,7 +1326,7 @@
           (cons (list 'push 'none) ks)
           (let* ((tst (car cl))
                  (body (cdr cl))
-                 (dflt (or (xa-air-l-is-cond-default-p tst (car env) fn-sigs)
+                 (dflt (or (xa-air-l-cw-cond-default-p tst (car env) fn-sigs)
                            (and (not (null body)) (or (numberp tst) (stringp tst))))))
             (cond
               ((and dflt (null body)) (cons (list 'push "symbol") ks))
@@ -1383,10 +1392,10 @@
             (xa-air-l-cw-run (xa-air-l-cw-push-args (cons hd eargs) env (cons (list 'popn (fx+ argc 1) 'none) k1)) vs ctx)
             (let ((hn (symbol-to-string hd)))
               (cond
+                ((has (car env) hd)
+                 (xa-air-l-cw-run (xa-air-l-cw-push-args eargs env (cons (list 'popn argc 'none) k1)) vs ctx))
                 ((xa-bi-alias-p hn)
                  (xa-air-l-cw-run (xa-air-l-cw-push-args eargs env (cons (list 'bit (xa-bi-name hn) argc) k1)) vs ctx))
-                ((xa-sb-has-p hn (car env))
-                 (xa-air-l-cw-run (xa-air-l-cw-push-args eargs env (cons (list 'popn argc 'none) k1)) vs ctx))
                 ((xa-sb-has-p hn (vec-ref ctx 1))
                  (if (fx= argc (nth 0 (xa-sb-get-val hn (vec-ref ctx 1))))
                    (xa-air-l-cw-run (xa-air-l-cw-push-args eargs env (cons (list 'callt hn argc) k1)) vs ctx)
@@ -1397,31 +1406,31 @@
 
 ;; Queue a call whose head symbol resolves like `xa-air-l-plan-call-opts`: `__xa_b_` alias, lexical closure, user
 ;; function (a direct call site, or an escape on an arity mismatch), then builtin.
-(def xa-air-l-cw-ev-call (hn args argc env ks vs ctx)
-  (let* ((c0 (if (fx> (len hn) 0) (char-code-at hn 0) 0))
-         (is-al (and (fx= c0 95) (xa-bi-alias-p hn))))
-    (cond
-      ((and (or (and (fx= c0 118) (equal hn "vec")) (and is-al (equal hn "__xa_b_vec")))
-            (not (xa-sb-has-p hn (car env)))
-            (or is-al (not (xa-sb-has-p hn (vec-ref ctx 1))))
-            (not (null (xa-air-l-cw-vec-lit-kind args argc))))
-       (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc (xa-air-l-cw-vec-lit-kind args argc)) ks)) vs
-         ctx))
-      (is-al
-       (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (xa-rec-cw-bi-frame (xa-bi-name hn) args argc) ks)) vs ctx))
-      ((xa-sb-has-p hn (car env))
-       (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
-      (t
-       ;; Signatures are lists, so one lookup both finds a user function and reads its arity.
-       (let ((sig (xa-sb-get-val hn (vec-ref ctx 1))))
-         (cond
-           ((null sig)
-            (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (xa-rec-cw-bi-frame hn args argc) ks)) vs ctx))
-           ((fx= argc (nth 0 sig))
-            (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'call hn argc sig) ks)) vs ctx))
-           (t
-            (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs
-              (xa-air-l-cw-escape hn ctx)))))))))
+(def xa-air-l-cw-ev-call (hd args argc env ks vs ctx)
+  (if (has (car env) hd)
+    (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx)
+    (let* ((hn (symbol-to-string hd))
+           (c0 (if (fx> (len hn) 0) (char-code-at hn 0) 0))
+           (is-al (and (fx= c0 95) (xa-bi-alias-p hn))))
+      (cond
+        ((and (or (eq hd 'vec) (and is-al (eq hd '__xa_b_vec)))
+              (or is-al (not (xa-sb-has-p hn (vec-ref ctx 1))))
+              (not (null (xa-air-l-cw-vec-lit-kind args argc))))
+         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc (xa-air-l-cw-vec-lit-kind args argc)) ks)) vs
+           ctx))
+        (is-al
+         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (xa-rec-cw-bi-frame (xa-bi-name hn) args argc) ks)) vs ctx))
+        (t
+         ;; Signatures are lists, so one lookup both finds a user function and reads its arity.
+         (let ((sig (xa-sb-get-val hn (vec-ref ctx 1))))
+           (cond
+             ((null sig)
+              (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (xa-rec-cw-bi-frame hn args argc) ks)) vs ctx))
+             ((fx= argc (nth 0 sig))
+              (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'call hn argc sig) ks)) vs ctx))
+             (t
+              (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs
+                (xa-air-l-cw-escape hn ctx))))))))))
 
 ;; True when leading byte `c0` can begin a special form dispatched by `xa-air-l-cw-ev-list`.
 (def xa-air-l-cw-special-c0-p (c0)
@@ -1445,132 +1454,93 @@
 (def xa-air-l-cw-ev-form (e argc env ks vs ctx)
   (if (fx< argc 0)
     (xa-air-l-cw-run ks (cons 'none vs) ctx)
-    (let* ((hd (car e))
-           (args (cdr e))
-           (hn (if (symbolp hd) (symbol-to-string hd) ""))
-           (c0 (if (fx> (len hn) 0) (char-code-at hn 0) 0)))
+    (let ((hd (car e)) (args (cdr e)))
       (cond
         ((not (symbolp hd))
          (xa-air-l-cw-run (xa-air-l-cw-push-args e env (cons (list 'popn (fx+ argc 1) 'none) ks)) vs ctx))
-        ((not (xa-air-l-cw-special-c0-p c0))
-         (xa-air-l-cw-ev-call hn args argc env ks vs ctx))
-        ((equal hn "quote")
-         (xa-air-l-cw-run ks (cons (if (fx= argc 1) (xa-air-l-cw-datum-kind (car args)) 'none) vs) ctx))
-        ((and (fx= c0 95) (equal hn "__xa_vec_lit"))
-         (let ((k (if (and (fx>= argc 1) (numberp (car args)) (not (f64p (car args))) (xa-air-l-fixnum-fits (car args)))
-                    (list 'R (car args) (car args) argc)
-                    (list 'S 'tup argc))))
-           (xa-air-l-cw-run ks (cons k vs) ctx)))
-        ((and (fx= c0 95) (equal hn "__xa_uniq"))
-         (if (fx>= argc 2)
-           (xa-air-l-cw-ev (nth 1 args) env ks vs ctx)
+        ((eq hd 'if)
+         (if (or (fx< argc 2) (fx> argc 3))
+           (xa-air-l-cw-run ks (cons 'none vs) ctx)
+           (let ((rf (xa-air-l-cw-refine (nth 0 args) env ctx)))
+             (xa-air-l-cw-ev (nth 0 args) env
+               (cons '(pop) (cons (list 'ev (nth 1 args) (car rf))
+                 (cons (if (fx= argc 3) (list 'ev (nth 2 args) (cdr rf)) '(push "nil")) (cons '(join 2) ks))))
+               vs ctx))))
+        ((eq hd 'let)
+         (let ((sp (if (pairp args) (xa-air-l-cw-let-split (car args) nil nil) 'bad)))
+           (if (eq sp 'bad)
+             (xa-air-l-cw-run ks (cons 'none vs) ctx)
+             (xa-air-l-cw-run (xa-air-l-cw-push-args (cdr sp) env (cons (list 'letb (car sp) (cdr args) env) ks)) vs ctx))))
+        ((eq hd 'let*)
+         (if (and (pairp args) (xa-air-proper-list-p (car args)))
+           (xa-air-l-cw-lets-step (car args) (cdr args) env ks vs ctx)
            (xa-air-l-cw-run ks (cons 'none vs) ctx)))
-        ((equal hn "lambda")
+        ((eq hd 'cond)
+         (let* ((hasdef (xa-air-l-cw-cond-has-def args env (vec-ref ctx 1)))
+                (tail (if hasdef (cons (list 'join argc) ks) (cons '(push "nil") (cons (list 'join (fx+ argc 1)) ks)))))
+           (xa-air-l-cw-run (xa-air-l-cw-push-cond-rev (reverse args) env ctx tail) vs ctx)))
+        ((eq hd 'quote)
+         (xa-air-l-cw-run ks (cons (if (fx= argc 1) (xa-air-l-cw-datum-kind (car args)) 'none) vs) ctx))
+        ((eq hd 'and)
+         (cond
+           ((null args) (xa-air-l-cw-run ks (cons "symbol" vs) ctx))
+           ((null (cdr args)) (xa-air-l-cw-ev (car args) env ks vs ctx))
+           (t (xa-air-l-cw-run (xa-air-l-cw-push-scoped-rev (xa-air-l-cw-and-scopes args env ctx nil) (cons '(push "nil") (cons '(join 2) ks)) t) vs ctx))))
+        ((eq hd 'or)
+         (if (null args)
+           (xa-air-l-cw-run ks (cons "nil" vs) ctx)
+           (xa-air-l-cw-run (xa-air-l-cw-push-or-rev (reverse args) env (cons (list 'join argc) ks) t) vs ctx)))
+        ((or (eq hd 'progn) (eq hd 'with-arena))
+         (xa-air-l-cw-run (xa-air-l-cw-push-seq args env ks) vs ctx))
+        ((eq hd 'case)
+         (if (fx< argc 1)
+           (xa-air-l-cw-run ks (cons 'none vs) ctx)
+           (let* ((cls (cdr args)) (ncl (xa-list-len cls))
+                  (tail (if (xa-air-l-cw-case-has-def cls) (cons (list 'join ncl) ks) (cons '(push "nil") (cons (list 'join (fx+ ncl 1)) ks)))))
+             (xa-air-l-cw-ev (car args) env (cons '(pop) (xa-air-l-cw-push-case-rev (reverse cls) env tail)) vs ctx))))
+        ((eq hd '__xa_vec_lit)
+         (let ((k (if (and (fx>= argc 1) (numberp (car args)) (not (f64p (car args))) (xa-air-l-fixnum-fits (car args)))
+                    (list 'R (car args) (car args) argc) (list 'S 'tup argc))))
+           (xa-air-l-cw-run ks (cons k vs) ctx)))
+        ((eq hd '__xa_uniq)
+         (if (fx>= argc 2) (xa-air-l-cw-ev (nth 1 args) env ks vs ctx) (xa-air-l-cw-run ks (cons 'none vs) ctx)))
+        ((eq hd 'lambda)
          (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
            (xa-air-l-cw-run ks (cons 'none vs) ctx)
            (let* ((lsq (xa-air-l-scan-setq-names (cdr args)))
                   (lvm (if (null lsq) (car env) (xa-air-l-cw-forget (map-keys lsq) (car env))))
                   (br (xa-air-l-cw-bind-unknown (car args) (cons lvm lsq) ctx)))
              (xa-air-l-cw-run (xa-air-l-cw-push-seq (cdr args) (car br) (cons (list 'popn 1 "closure") ks)) vs (cdr br)))))
-        ((and (fx= c0 95) (equal hn "__xa_while"))
-         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
-        ((equal hn "values")
-         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'values argc) ks)) vs ctx))
-        ((and (fx= c0 95) (equal hn "__xa_setq"))
-         (if (fx= argc 2)
-           (xa-air-l-cw-ev (nth 1 args) env (cons (list 'popn 1 'none) ks) vs ctx)
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)))
-        ((and (fx= c0 95) (or (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_i64_struct")))
-         (if (fx< argc 1)
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)
-           (xa-air-l-cw-run
-             (xa-air-l-cw-push-args (cdr args) env
-               (cons (list 'popn (fx- argc 1) (xa-air-l-cw-raw-ctor-kind (equal hn "__xa_raw_f64_struct") args argc)) ks))
-             vs ctx)))
-        ((and (fx= c0 95) (equal hn "__xa_raw_f64_ref"))
-         (if (fx= argc 2)
-           (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'rawref (nth 1 args)) ks)) vs ctx)
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)))
-        ((and (fx= c0 95)
-              (or (equal hn "__xa_raw_i64_ref") (equal hn "__xa_plain_vec_p")
-                  (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p")
-                  (equal hn "__xa_lam_ret")))
-         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
-        ((equal hn "->>")
-         (if (fx< argc 1)
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)
-           (xa-air-l-cw-ev (car args) env (cons (list 'thread (cdr args) env) ks) vs ctx)))
-        ((or (equal hn "progn") (equal hn "with-arena"))
-         (xa-air-l-cw-run (xa-air-l-cw-push-seq args env ks) vs ctx))
-        ((equal hn "let")
-         (let ((ps (if (and (pairp args) (xa-air-proper-list-p (car args))) (xa-air-l-cw-let-pairs (car args) nil) 'bad)))
-           (if (eq ps 'bad)
-             (xa-air-l-cw-run ks (cons 'none vs) ctx)
-             (xa-air-l-cw-run
-               (xa-air-l-cw-push-args (xa-air-l-cw-pair-col ps 1 nil) env
-                 (cons (list 'letb (xa-air-l-cw-pair-col ps 0 nil) (cdr args) env) ks))
-               vs ctx))))
-        ((equal hn "let*")
-         (if (and (pairp args) (xa-air-proper-list-p (car args)))
-           (xa-air-l-cw-lets-step (car args) (cdr args) env ks vs ctx)
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)))
-        ((equal hn "if")
-         (if (or (fx< argc 2) (fx> argc 3))
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)
-           (let ((rf (xa-air-l-cw-refine (nth 0 args) env ctx)))
-             (xa-air-l-cw-ev (nth 0 args) env
-               (cons '(pop)
-                 (cons (list 'ev (nth 1 args) (car rf))
-                   (cons (if (fx= argc 3) (list 'ev (nth 2 args) (cdr rf)) '(push "nil"))
-                     (cons '(join 2) ks))))
-               vs ctx))))
-        ((equal hn "cond")
-         (let* ((hasdef (xa-air-l-cw-cond-has-def args env (vec-ref ctx 1)))
-                (tail (if hasdef
-                        (cons (list 'join argc) ks)
-                        (cons '(push "nil") (cons (list 'join (fx+ argc 1)) ks)))))
-           (xa-air-l-cw-run (xa-air-l-cw-push-cond-rev (reverse args) env ctx tail) vs ctx)))
-        ((equal hn "case")
-         (if (fx< argc 1)
-           (xa-air-l-cw-run ks (cons 'none vs) ctx)
-           (let* ((cls (cdr args))
-                  (ncl (xa-list-len cls))
-                  (tail (if (xa-air-l-cw-case-has-def cls)
-                          (cons (list 'join ncl) ks)
-                          (cons '(push "nil") (cons (list 'join (fx+ ncl 1)) ks)))))
-             (xa-air-l-cw-ev (car args) env (cons '(pop) (xa-air-l-cw-push-case-rev (reverse cls) env tail)) vs ctx))))
-        ((equal hn "and")
-         (cond
-           ((null args) (xa-air-l-cw-run ks (cons "symbol" vs) ctx))
-           ((null (cdr args)) (xa-air-l-cw-ev (car args) env ks vs ctx))
-           (t (xa-air-l-cw-run
-                (xa-air-l-cw-push-scoped-rev (xa-air-l-cw-and-scopes args env ctx nil)
-                  (cons '(push "nil") (cons '(join 2) ks)) t)
-                vs ctx))))
-        ((equal hn "or")
-         (if (null args)
-           (xa-air-l-cw-run ks (cons "nil" vs) ctx)
-           (xa-air-l-cw-run (xa-air-l-cw-push-or-rev (reverse args) env (cons (list 'join argc) ks) t) vs ctx)))
-        ((or (equal hn "mv-let") (equal hn "bind"))
+        ((eq hd 'values) (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'values argc) ks)) vs ctx))
+        ((or (eq hd 'mv-let) (eq hd 'bind))
          (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
            (xa-air-l-cw-run ks (cons 'none vs) ctx)
            (xa-air-l-cw-ev (nth 1 args) env (cons (list 'mvbind (car args) (cdr (cdr args)) env) ks) vs ctx)))
-        ((equal hn "catch-return")
-         (xa-air-l-cw-run (xa-air-l-cw-push-seq args env (cons (list 'popn 1 'none) ks)) vs ctx))
-        ((equal hn "return-val")
-         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'bot) ks)) vs ctx))
-        ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local") (equal hn "export"))
+        ((eq hd '->>)
+         (if (fx< argc 1) (xa-air-l-cw-run ks (cons 'none vs) ctx) (xa-air-l-cw-ev (car args) env (cons (list 'thread (cdr args) env) ks) vs ctx)))
+        ((eq hd '__xa_setq)
+         (if (fx= argc 2) (xa-air-l-cw-ev (nth 1 args) env (cons (list 'popn 1 'none) ks) vs ctx) (xa-air-l-cw-run ks (cons 'none vs) ctx)))
+        ((or (eq hd '__xa_raw_f64_struct) (eq hd '__xa_raw_i64_struct))
+         (if (fx< argc 1)
+           (xa-air-l-cw-run ks (cons 'none vs) ctx)
+           (xa-air-l-cw-run (xa-air-l-cw-push-args (cdr args) env (cons (list 'popn (fx- argc 1) (xa-air-l-cw-raw-ctor-kind (eq hd '__xa_raw_f64_struct) args argc)) ks)) vs ctx)))
+        ((eq hd '__xa_raw_f64_ref)
+         (if (fx= argc 2) (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'rawref (nth 1 args)) ks)) vs ctx) (xa-air-l-cw-run ks (cons 'none vs) ctx)))
+        ((or (eq hd '__xa_while) (eq hd '__xa_raw_i64_ref) (eq hd '__xa_plain_vec_p)
+             (eq hd '__xa_raw_f64_struct_p) (eq hd '__xa_raw_i64_struct_p) (eq hd '__xa_lam_ret))
+         (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'none) ks)) vs ctx))
+        ((eq hd 'catch-return) (xa-air-l-cw-run (xa-air-l-cw-push-seq args env (cons (list 'popn 1 'none) ks)) vs ctx))
+        ((eq hd 'return-val) (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'popn argc 'bot) ks)) vs ctx))
+        ((or (eq hd 'def) (eq hd 'def-) (eq hd 'defun) (eq hd 'defun-local) (eq hd 'export))
          (xa-air-l-cw-run ks (cons 'none vs) ctx))
-        (t (xa-air-l-cw-ev-call hn args argc env ks vs ctx))))))
+        (t (xa-air-l-cw-ev-call hd args argc env ks vs ctx))))))
 
 ;; Evaluate one AST expression of the closed-world walk: push its kind, or the frames computing it, and resume.
 (def xa-air-l-cw-ev (e env ks vs ctx)
   (cond
     ((null e) (xa-air-l-cw-run ks (cons "nil" vs) ctx))
     ((symbolp e)
-     ;; A bound local (the common case) is read directly, exactly as xa-air-l-cw-sym-kind would.
-     (let* ((nm (symbol-to-string e))
-            (vk (if (and (fx> (len nm) 0) (fx= (char-code-at nm 0) 95) (xa-bi-alias-p nm)) nil (xa-sb-get-val nm (car env)))))
+     (let ((vk (get (car env) e)))
        (if (not (null vk))
          (xa-air-l-cw-run ks (cons vk vs) ctx)
          (let ((r (xa-air-l-cw-sym-kind e env ctx)))
@@ -1588,20 +1558,23 @@
         (cons (if ok t nil) acc)))))
 
 ;; Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
-;; guard proofs, marking a candidate called (slot 12).
+;; guard proofs, marking a candidate called (slot 12). While logging in `xa-air-l-cw-fix`, only appends the log event.
 (def xa-air-l-cw-record (nm kinds ctx0)
-  (let* ((ctx1 (xa-cwh-note nm kinds ctx0))
-         (cs (vec-ref ctx1 12))
-         (cand-p (xa-sb-has-p nm (vec-ref ctx1 0)))
-         (ctx (if (or (not cand-p) (xa-sb-has-p nm cs)) ctx1 (xa-air-l-cw-ctx-set ctx1 12 (xa-sb-put nm t cs))))
-         (pg (xa-sb-get-val nm (vec-ref ctx 0)))
-         (ev (cons 'rec (cons nm kinds))))
-    (cond
-      ((not (null pg))
-       (xa-air-l-cw-ctx-set-logged ctx 2
-         (xa-sb-put nm (xa-air-l-cw-and-proofs pg kinds (xa-sb-get-val nm (vec-ref ctx 2)) nil) (vec-ref ctx 2)) ev))
-      ((or cand-p (xa-cwh-elig-p nm ctx)) (xa-air-l-cw-ctx-set-logged ctx 2 (vec-ref ctx 2) ev))
-      (t ctx))))
+  (let ((lg (vec-ref ctx0 7)))
+    (if (not (null lg))
+      (if (or (xa-sb-has-p nm (vec-ref ctx0 0)) (xa-cwh-elig-p nm ctx0))
+        (xa-air-l-cw-ctx-set ctx0 7 (cons 'log (cons (cons 'rec (cons nm kinds)) (cdr lg))))
+        ctx0)
+      (let* ((ctx1 (xa-cwh-note nm kinds ctx0))
+             (cs (vec-ref ctx1 12))
+             (cand-p (xa-sb-has-p nm (vec-ref ctx1 0)))
+             (ctx (if (or (not cand-p) (xa-sb-has-p nm cs)) ctx1 (xa-air-l-cw-ctx-set ctx1 12 (xa-sb-put nm t cs))))
+             (pg (xa-sb-get-val nm (vec-ref ctx 0))))
+        (if (not (null pg))
+          (let* ((old (xa-sb-get-val nm (vec-ref ctx 2)))
+                 (np (xa-air-l-cw-and-proofs pg kinds old nil)))
+            (if (equal np old) ctx (xa-air-l-cw-ctx-set ctx 2 (xa-sb-put nm np (vec-ref ctx 2)))))
+          ctx)))))
 
 ;; Single-value views of a kind list (builtin arguments).
 (def xa-air-l-cw-k1-all (ks acc)
@@ -1714,14 +1687,15 @@
          (let ((r (xa-rec-cw-step fr vs ctx))) (xa-air-l-cw-run rem (car r) (cdr r))))
         (t (xa-air-l-cw-run rem vs ctx))))))
 
-;; Map each parameter's source name to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
+;; Map each parameter's interned symbol to its runtime guard kind (unknown when unguarded or reassigned by `__xa_setq`).
 (def xa-air-l-cw-param-env (rnames pguards sq (vm !map)) -> !map
   (if (not (pairp rnames))
     vm
     (let* ((nm (car rnames))
            (g (if (pairp pguards) (car pguards) nil))
            (k (if (or (null g) (and (not (null sq)) (xa-sb-has-p nm sq))) 'none g)))
-      (xa-air-l-cw-param-env (cdr rnames) (if (pairp pguards) (cdr pguards) nil) sq (put vm nm k)))))
+      (xa-air-l-cw-param-env (cdr rnames) (if (pairp pguards) (cdr pguards) nil) sq
+        (if (xa-bi-alias-p nm) vm (put vm (string-to-symbol nm) k))))))
 
 ;; Mark candidates shadowed by a definition's parameter names as escaped.
 (def xa-air-l-cw-mark-names (rnames ctx)
@@ -1888,36 +1862,10 @@
     ((xa-sb-has-p (car names) qs) (xa-air-l-cw-enqueue (cdr names) q qs))
     (t (xa-air-l-cw-enqueue (cdr names) (cons (car names) q) (xa-sb-put (car names) t qs)))))
 
-;; Worklist least fixpoint of the inferred return kinds: re-walk a queued definition, join its body kind into its
-;; return kind, and re-queue its callers when that grows. `fuel` bounds the walks; on exhaustion every inferred kind
-;; becomes unknown (sound). Returns `(ctx . logs)`: `logs` maps each walked name to `(body-kind . events)` of its last
-;; walk (escape and call events in walk order), or is nil when the fuel ran out.
+;; Worklist least fixpoint of the inferred return kinds: reverses backward-BFS incremental queues (non-empty `logs`) so
+;; seeded callees converge before their callers, preserving the unique monotone least fixpoint.
 (def xa-air-l-cw-fix (q qs dm ctx fuel logs)
-  (cond
-    ((null q) (cons ctx logs))
-    ((fx<= fuel 0)
-     (cons (xa-air-l-cw-ctx-set ctx 4 (xa-air-l-cw-none-kinds (map-keys (vec-ref ctx 4)) (vec-ref ctx 4))) nil))
-    (t
-     (let* ((nm (car q))
-            (qs1 (del qs nm))
-            (de (xa-sb-get-val nm dm))
-            (r (xa-air-l-cw-walk-def-sq (car de) (cdr de) (xa-air-l-cw-ctx-set (xa-air-l-cw-ctx-set ctx 6 nm) 7 (list 'log))))
-            (ctx1 (xa-air-l-cw-ctx-set (cdr r) 7 nil))
-            (nlogs (xa-sb-put nm (cons (car r) (reverse (cdr (vec-ref (cdr r) 7)))) logs))
-            (old (xa-sb-get-val nm (vec-ref ctx1 4)))
-            (nk (xa-air-l-cw-join old (car r))))
-       (if (equal nk old)
-         (xa-air-l-cw-fix (cdr q) qs1 dm ctx1 (fx- fuel 1) nlogs)
-         (let* ((ctx2 (xa-air-l-cw-ctx-set ctx1 4 (xa-sb-put nm nk (vec-ref ctx1 4))))
-                (cs (xa-sb-get-val nm (vec-ref ctx2 5)))
-                (ks (if (null cs) nil (map-keys cs)))
-                ;; A tail-self-only definition with a single-value kind skips re-queuing itself (xa-air-l-cw-tail-self-p).
-                (eq1 (xa-air-l-cw-enqueue
-                       (if (and (xa-sb-has-p nm cs) (not (xa-air-l-cw-mv-p nk)) (xa-air-l-cw-tail-self-p nm (nth 4 (car de))))
-                         (xa-air-l-cw-drop-name ks nm nil)
-                         ks)
-                       (cdr q) qs1)))
-           (xa-air-l-cw-fix (car eq1) (cdr eq1) dm ctx2 (fx- fuel 1) nlogs)))))))
+  (xa-air-l-cw-fix-loop (if (fx> (map-len logs) 0) (reverse q) q) qs dm ctx fuel logs))
 
 ;; Replays one walk's escape and call events (xa-air-l-cw-escape / xa-air-l-cw-record, in walk order) into `ctx`.
 (def xa-air-l-cw-replay (evs ctx)
@@ -2185,28 +2133,29 @@
         ((not (pairp e)) (xa-air-l-rcc-tails rem fn-sigs acc))
         ((not (symbolp (car e))) (xa-air-l-rcc-tails rem fn-sigs acc))
         (t
-         (let ((hn (symbol-to-string (car e)))
+         (let ((hd (car e))
                (args (cdr e)))
            (cond
-             ((equal hn "if")
+             ((eq hd 'if)
               (xa-air-l-rcc-tails (if (pairp args) (xa-air-l-rcc-push-items (cdr args) rem) rem) fn-sigs acc))
-             ((or (equal hn "cond") (equal hn "case"))
-              (xa-air-l-rcc-tails (xa-air-l-rcc-push-clauses (if (equal hn "case") (if (pairp args) (cdr args) nil) args) rem)
+             ((or (eq hd 'cond) (eq hd 'case))
+              (xa-air-l-rcc-tails (xa-air-l-rcc-push-clauses (if (eq hd 'case) (if (pairp args) (cdr args) nil) args) rem)
                 fn-sigs acc))
-             ((or (equal hn "let") (equal hn "let*") (equal hn "bind") (equal hn "mv-let"))
+             ((or (eq hd 'let) (eq hd 'let*) (eq hd 'bind) (eq hd 'mv-let))
               (xa-air-l-rcc-tails (if (pairp args) (xa-air-l-rcc-push-last (cdr args) rem) rem) fn-sigs acc))
-             ((or (equal hn "progn") (equal hn "and") (equal hn "or") (equal hn "with-arena") (equal hn "catch-return")
-                  (equal hn "__xa_uniq"))
+             ((or (eq hd 'progn) (eq hd 'and) (eq hd 'or) (eq hd 'with-arena) (eq hd 'catch-return)
+                  (eq hd '__xa_uniq))
               (xa-air-l-rcc-tails (xa-air-l-rcc-push-last args rem) fn-sigs acc))
-             ((equal hn "->>")
+             ((eq hd '->>)
               (let* ((ls (if (and (pairp args) (pairp (cdr args))) (car (reverse args)) nil))
                      (lh (cond ((symbolp ls) ls) ((and (pairp ls) (symbolp (car ls))) (car ls)) (t nil))))
                 (xa-air-l-rcc-tails rem fn-sigs
                   (if (and (not (null lh)) (xa-sb-has-p (symbol-to-string lh) fn-sigs))
                     (xa-sb-put (symbol-to-string lh) t acc)
                     acc))))
-             ((xa-sb-has-p hn fn-sigs) (xa-air-l-rcc-tails rem fn-sigs (xa-sb-put hn t acc)))
-             (t (xa-air-l-rcc-tails rem fn-sigs acc)))))))))
+             (t
+              (let ((hn (symbol-to-string hd)))
+                (xa-air-l-rcc-tails rem fn-sigs (if (xa-sb-has-p hn fn-sigs) (xa-sb-put hn t acc) acc)))))))))))
 
 ;; Every `lambda` form inside an AST (worklist walk), as a list.
 (def xa-air-l-rcc-lambdas (stk acc)
@@ -2216,7 +2165,7 @@
     (t
      (let ((e (car stk)))
        (xa-air-l-rcc-lambdas (xa-air-l-rcc-push-items e (cdr stk))
-         (if (and (symbolp (car e)) (equal (symbol-to-string (car e)) "lambda")) (cons e acc) acc))))))
+         (if (eq (car e) 'lambda) (cons e acc) acc))))))
 
 ;; Tail-call map `callee -> (caller-set)` over all definitions; lambda bodies count as the caller "" (never raw).
 ;; A definition in set `skip` is only entered from outside (no tail-call cycle), so its own tail calls are left out.
@@ -2324,14 +2273,15 @@
     (let* ((d (car defs))
            (nm (nth 0 d))
            (live (and (stringp nm) (xa-sb-has-p nm (vec-ref ctx 0)) (not (xa-sb-has-p nm (vec-ref ctx 3)))))
-           (ptys (if live
-                   (xa-air-l-rcc-ptys (xa-air-l-cw-guards d) (xa-sb-get-val nm (vec-ref ctx 2)) (nth 9 d)
+           (gs (if live (xa-air-l-cw-guards d) nil))
+           (ptys (if (and live (xa-air-l-rcc-any-f64-p gs))
+                   (xa-air-l-rcc-ptys gs (xa-sb-get-val nm (vec-ref ctx 2)) (nth 9 d)
                      (xa-air-l-scan-setq-names (nth 4 d)) nil)
                    nil))
            (rg (nth 7 d))
            (rraw (and live (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64")
                       (not (xa-air-l-dual-noraw-p nm ctx)) (not (xa-air-l-rcc-body-bad-p (nth 4 d))))))
-      (xa-air-l-rcc-seed (cdr defs) ctx (if (and live (xa-air-l-rcc-any-f64-p ptys)) (xa-sb-put nm ptys pm) pm)
+      (xa-air-l-rcc-seed (cdr defs) ctx (if (and (not (null ptys)) (xa-air-l-rcc-any-f64-p ptys)) (xa-sb-put nm ptys pm) pm)
         (if rraw (xa-sb-put nm t rset) rset)))))
 
 ;; Canonical builtin name of a call head (`__xa_b_` alias prefix stripped), or nil when the head is not a symbol.
@@ -2640,11 +2590,12 @@
                  (xa-air-l-rcc-ret-fix (xa-air-l-rcc-tail-map defs rset0 (xa-air-l-dual-skip ctx) (map)) rset0 (fx+ (map-len rset0) 2))))
          (pm (if (fx= (map-len pm0) 0)
                pm0
-               (xa-air-l-rcc-param-fix defs pm0 rset (xa-air-l-rcc-fpars defs pmu fn-sigs (map)) fn-sigs (fx+ (map-len pm0) 8))))
+               (let ((pdefs (xa-air-l-rcc-filter-defs defs pmu nil)))
+                 (xa-air-l-rcc-param-fix pdefs pm0 rset (xa-air-l-rcc-fpars pdefs pmu fn-sigs (map)) fn-sigs (fx+ (map-len pm0) 8)))))
          (names (xa-air-l-rcc-union (map-keys pm) rset)))
     (if (null names)
       fn-sigs
-      (xa-air-l-rcc-attach names pm rset (xa-air-l-rcc-arities defs (map)) fn-sigs))))
+      (xa-air-l-rcc-attach-direct names pm rset fn-sigs))))
 
 ;; Names of `xs` plus the keys of `m` not already in `xs`.
 (def xa-air-l-rcc-union (xs m)
@@ -2690,7 +2641,7 @@
         (if (and (fx= (map-len cands) 0) (not (xa-air-l-cw-any-retguard-p defs tfn)))
           (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
           (let* ((sqs (xa-air-l-cw-setq-sets defs nil))
-                 (sr (xa-cwh-solve defs sqs cands fn-sigs (xa-cwh-elig defs locals exports tfn (map))))
+                 (sr (xa-air-l-cwh-solve-fast defs sqs cands fn-sigs (xa-cwh-elig defs locals exports tfn (map))))
                  (res (if (fx> (map-len dset) 0)
                         (xa-air-l-dual-finish defs sqs sr dset fn-sigs cmod tfn)
                         (list (xa-air-l-rcc-apply defs (car sr) (xa-air-l-rcc-fp-cap cmod) fn-sigs)
@@ -2905,8 +2856,9 @@
 ;; Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 ;; else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 (def xa-air-l-loop-opt-apply (sd cmod)
-  (let ((lo (and (xa-cmod-o2-p cmod) (if (xa-cmod-acr-preempt-p cmod) 'acr-preempt t)))
-        (fast (equal (xa-cmod-fp-contract-key cmod) "fp-contract=fast")))
+  (let* ((lo0 (and (xa-cmod-o2-p cmod) (if (xa-cmod-acr-preempt-p cmod) 'acr-preempt t)))
+         (lo (if (and lo0 (xa-cmod-opt-size-p cmod)) (cons 'size lo0) lo0))
+         (fast (equal (xa-cmod-fp-contract-key cmod) "fp-contract=fast")))
     (if (or lo fast)
       (cons (nth 0 sd) (cons (xa-air-l-loop-opt-defs (nth 1 sd) (if fast (cons 'fp-contract-fast lo) lo) nil) (cdr (cdr sd))))
       sd)))

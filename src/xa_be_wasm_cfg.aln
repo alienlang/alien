@@ -666,6 +666,9 @@
   (let ((op (str (xa-air-inst-op ins))))
     (cond
       ((xa-be-wasm-safepoint-p ins ng) t)
+      ((and (or (equal op "call") (equal op "call.u") (equal op "call.rt"))
+            (not (null (get ng (xa-air-v-callee-name (xa-air-inst-args ins))))))
+       nil)
       ((or (equal op "call.ext.raw") (equal op "l.sys") (equal op "l.store.wb")
            (equal op "call") (equal op "call.u") (equal op "call.clo")) t)
       ((equal op "call.rt")
@@ -1188,7 +1191,9 @@
          (let ((vc (xa-be-wasm-lh-match-vpair insts ii n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands)))
            (if (not (null vc))
              (xa-be-wasm-lh-collect-insts insts (fx+ ii 2) n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vp-pos vc)
-             (xa-be-wasm-lh-collect-insts insts (fx+ ii 1) n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands))))
+             (let ((vc1 (xa-be-wasm-lh-match-v128 ins ii bi is-body iv-nm defs hpm inv-map valtbl aff sar3 cands)))
+               (xa-be-wasm-lh-collect-insts insts (fx+ ii 1) n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vp-pos
+                 (if (null vc1) cands vc1))))))
         ((not (or (equal op "l.loadx") (equal op "l.storex")))
          (xa-be-wasm-lh-collect-insts insts (fx+ ii 1) n bi is-body iv-nm defs hpm inv-map valtbl aff sar3 vp-pos cands))
         (t

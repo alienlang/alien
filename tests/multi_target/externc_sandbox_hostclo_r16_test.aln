@@ -211,6 +211,7 @@
        "char* getenv(const char*name){i64 argc=*(i64*)g_sp0;char**envp=(char**)(g_sp0+8*(argc+2));\n"
        "  for(;*envp;envp++){const char*e=*envp;u64 i=0;while(name[i]&&e[i]==name[i])i++;"
        "if(!name[i]&&e[i]=='=')return (char*)e+i+1;}\n  return 0;}\n"
+       "u64 getauxval(u64 t){(void)t;return 0;}\n"
        "i64 c_apply_cb(i64(*cb)(i64),i64 x){return cb(x)+1;}\n"))
 
 ;; The two probe lines every lane must print.

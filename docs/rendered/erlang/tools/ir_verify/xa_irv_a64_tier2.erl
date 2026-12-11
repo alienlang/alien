@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 192 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 196 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_t2_find_ev_sec/2, xav_t2_find_section/1, xav_t2_find_air_fn_tag/1, xav_t2_conv_has_p/2, xav_t2_recompute_layout/3, xav_t2_bytes/1, xav_t2_lmod_funcs/1, xav_t2_find_air_fn/2, xav_t2_air_fn_parts/1, xav_t2_check_air_abi_mod/1, xav_t2_scan_air_calls/5, xav_a64_tier2_check/4, xav_t2_seed_raw_mv_mvmin/4, xav_tier2_verify_mod/4, xav_t2_raw_mv_set/2, xav_x64_tier2_verify_mod/3, xav_a64_tier2_verify_mod/3]).
 
@@ -1823,6 +1823,12 @@ xav_t2_step_call_tok(Arch, Tgt, LblToAir, Idx, Tmap) ->
                     end
             end;
             false -> IsAir = maps:is_key(Tgt, LblToAir),
+            T1a = case ((not al_truthy(IsAir)) andalso
+                (Tgt =:= "rt_w1d_vec_writable") andalso
+                maps:is_key("hclean", Tmap)) of
+                true -> al_put(T1, "hclean", "1");
+                false -> T1
+            end,
             Cname = case al_truthy(IsAir) of
                 true -> maps:get(Tgt, LblToAir, nil);
                 false -> Tgt
@@ -1835,17 +1841,17 @@ end ++ Cname),
                 true -> "call:";
                 false -> "rtcall:"
             end,
-            K_1 = case maps:is_key(Ck_1, T1) of
-                true -> maps:get(Ck_1, T1, nil);
+            K_1 = case maps:is_key(Ck_1, T1a) of
+                true -> maps:get(Ck_1, T1a, nil);
                 false -> 0
             end,
             case al_truthy(fixnump(K_1)) of
                 true ->
                     Ctok_1 = (Pfx ++ Cname ++ "#" ++ al_str(K_1)),
-                    al_put(al_put(al_put(T1, Ck_1, al_wrap((K_1 + 1))), "f:0", Ctok_1), "g:0", Ctok_1);
+                    al_put(al_put(al_put(T1a, Ck_1, al_wrap((K_1 + 1))), "f:0", Ctok_1), "g:0", Ctok_1);
                 false ->
                     Itok_1 = ("inst:" ++ al_str(Idx)),
-                    al_put(al_put(al_put(T1, Ck_1, "?"), "f:0", Itok_1), "g:0", Itok_1)
+                    al_put(al_put(al_put(T1a, Ck_1, "?"), "f:0", Itok_1), "g:0", Itok_1)
             end
         end
     end.
@@ -1940,7 +1946,75 @@ xav_t2_air_blk_pnames(Ps, Acc) ->
             )
     end.
 
-%% Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`.
+%% Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`.
+% local
+% -spec xav_t2_air_arm_tgt(any()) -> string().
+xav_t2_air_arm_tgt(Arm) ->
+    xav_air_id(
+        case (is_list(Arm) andalso Arm =/= []) of
+            true -> al_car(Arm);
+            false -> Arm
+        end
+    ).
+
+%% Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`.
+% local
+xav_t2_air_add_arm(Arm, Jmap) ->
+    Tgt = xav_t2_air_arm_tgt(Arm),
+    case (al_len(Tgt) > 0) of
+        true ->
+            al_put(Jmap, Tgt, al_cons(case (is_list(Arm) andalso Arm =/= []) of
+    true -> al_cdr(Arm);
+    false -> nil
+end, al_map_get_or(Jmap, Tgt, nil)));
+        false -> Jmap
+    end.
+
+%% Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`.
+% local
+xav_t2_air_add_sw_arms(Cases, Jmap) ->
+    case (not (is_list(Cases) andalso Cases =/= [])) of
+        true -> Jmap;
+        false ->
+            C = al_car(Cases),
+            xav_t2_air_add_sw_arms(
+                al_cdr(Cases),
+                case ((is_list(C) andalso C =/= []) andalso (xav_list_len(C) >= 2)) of
+                    true -> xav_t2_air_add_arm(al_nth(1, C), Jmap);
+                    false -> Jmap
+                end
+            )
+    end.
+
+%% Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`.
+% local
+xav_t2_air_add_term_jumps(Term, Jmap) ->
+    case (not (is_list(Term) andalso Term =/= [])) of
+        true -> Jmap;
+        false ->
+            Op = xav_air_id(al_car(Term)),
+            N = xav_list_len(Term),
+            case ((Op =:= "jump") andalso (N >= 2)) of
+                true -> case al_pairp(al_nth(1, Term)) of
+                    true -> xav_t2_air_add_arm(al_nth(1, Term), Jmap);
+                    false ->
+                        Tgt = xav_air_id(al_nth(1, Term)),
+                        case (al_len(Tgt) > 0) of
+                            true -> al_put(Jmap, Tgt, al_cons(al_cdr(al_cdr(Term)), al_map_get_or(Jmap, Tgt, nil)));
+                            false -> Jmap
+                        end
+                end;
+                false -> case ((Op =:= "br") andalso (N >= 4)) of
+                    true -> xav_t2_air_add_arm(al_nth(3, Term), xav_t2_air_add_arm(al_nth(2, Term), Jmap));
+                    false -> case ((Op =:= "switch") andalso (N >= 3)) of
+                        true -> xav_t2_air_add_sw_arms(al_cdr(al_cdr(al_cdr(Term))), xav_t2_air_add_arm(al_nth(2, Term), Jmap));
+                        false -> Jmap
+                    end
+                end
+            end
+    end.
+
+%% Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`.
 % local
 xav_t2_air_collect_jumps(Blks, Bparams, Jmap) ->
     case (not (is_list(Blks) andalso Blks =/= [])) of
@@ -1969,14 +2043,7 @@ xav_t2_air_collect_jumps(Blks, Bparams, Jmap) ->
                         true -> al_car(lists:reverse(Body));
                         false -> nil
                     end,
-                    Jm1 = case ((is_list(Term) andalso Term =/= []) andalso
-                        (xav_air_id(al_car(Term)) =:= "jump") andalso
-                        (xav_list_len(Term) >= 3)) of
-                        true ->
-                            Tgt = xav_air_id(al_nth(1, Term)),
-                            al_put(Jmap, Tgt, al_cons(al_cdr(al_cdr(Term)), al_map_get_or(Jmap, Tgt, nil)));
-                        false -> Jmap
-                    end,
+                    Jm1 = xav_t2_air_add_term_jumps(Term, Jmap),
                     xav_t2_air_collect_jumps(al_cdr(Blks), Bp1, Jm1)
             end
     end.
@@ -2056,11 +2123,11 @@ xav_t2_air_term_succs(Term) ->
             Op = xav_air_id(al_car(Term)),
             N = xav_list_len(Term),
             case ((Op =:= "jump") andalso (N >= 2)) of
-                true -> [xav_air_id(al_nth(1, Term))];
+                true -> [xav_t2_air_arm_tgt(al_nth(1, Term))];
                 false -> case ((Op =:= "br") andalso (N >= 4)) of
-                    true -> [xav_air_id(al_nth(2, Term)), xav_air_id(al_nth(3, Term))];
+                    true -> [xav_t2_air_arm_tgt(al_nth(2, Term)), xav_t2_air_arm_tgt(al_nth(3, Term))];
                     false -> case ((Op =:= "switch") andalso (N >= 3)) of
-                        true -> xav_t2_air_switch_succs(al_cdr(al_cdr(al_cdr(Term))), [xav_air_id(al_nth(2, Term))]);
+                        true -> xav_t2_air_switch_succs(al_cdr(al_cdr(al_cdr(Term))), [xav_t2_air_arm_tgt(al_nth(2, Term))]);
                         false -> nil
                     end
                 end
@@ -2077,7 +2144,7 @@ xav_t2_air_switch_succs(Cases, Acc) ->
             xav_t2_air_switch_succs(
                 al_cdr(Cases),
                 case ((is_list(C) andalso C =/= []) andalso (xav_list_len(C) >= 2)) of
-                    true -> al_cons(xav_air_id(al_nth(1, C)), Acc);
+                    true -> al_cons(xav_t2_air_arm_tgt(al_nth(1, C)), Acc);
                     false -> Acc
                 end
             )
@@ -2509,7 +2576,8 @@ xav_t2_air_heap_write_p(Op, Rhs) ->
         (Op =:= "call.ind")) of
         true -> true;
         false -> case ((Op =:= "call.rt") andalso (is_list(Rhs) andalso Rhs =/= []) andalso (xav_list_len(Rhs) >= 2)) of
-            true -> (not (xav_t2_air_call_name(al_nth(1, Rhs)) =:= "rt_f64_unbox"));
+            true -> Cn = xav_t2_air_call_name(al_nth(1, Rhs)),
+            (not ((Cn =:= "rt_f64_unbox") orelse (Cn =:= "rt_w1d_vec_writable")));
             false -> nil
         end
     end.

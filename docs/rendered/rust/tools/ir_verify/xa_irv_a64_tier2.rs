@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1533,16 +1533,21 @@ fn xav_t2_step_call_tok(arch: String, tgt: Val, lbl_to_air: Val, idx: i64, tmap:
         }
     } else {
         let is_air = lbl_to_air.contains_key(tgt);
+        let t1a = if ((!al_truthy(&(is_air))) && (tgt == "rt_w1d_vec_writable") && tmap.contains_key("hclean")) {
+            map_put(t1, "hclean", "1")
+        } else {
+            t1
+        };
         let cname = (if al_truthy(&(is_air)) { lbl_to_air.get(tgt) } else { tgt });
         let ck = concat((if al_truthy(&(is_air)) { "cc:" } else { "rcc:" }), cname);
         let pfx = (if al_truthy(&(is_air)) { "call:" } else { "rtcall:" });
-        let k = (if t1.contains_key(ck) { t1.get(ck) } else { 0 });
+        let k = (if t1a.contains_key(ck) { t1a.get(ck) } else { 0 });
         if al_truthy(&(fixnump(k))) {
             let ctok = concat(pfx, cname, "#", k.to_string());
-            map_put(map_put(map_put(t1, ck, al_wrap((k + 1))), "f:0", ctok), "g:0", ctok)
+            map_put(map_put(map_put(t1a, ck, al_wrap((k + 1))), "f:0", ctok), "g:0", ctok)
         } else {
             let itok = concat("inst:", idx.to_string());
-            map_put(map_put(map_put(t1, ck, "?"), "f:0", itok), "g:0", itok)
+            map_put(map_put(map_put(t1a, ck, "?"), "f:0", itok), "g:0", itok)
         }
     }
 }
@@ -1626,7 +1631,64 @@ fn xav_t2_air_blk_pnames(ps: Val, acc: Val) -> Val {
     }
 }
 
-/// Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`.
+/// Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`.
+// local
+fn xav_t2_air_arm_tgt(arm: Val) -> String {
+    xav_air_id((if pairp(arm) { head(arm) } else { arm }))
+}
+
+/// Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`.
+// local
+fn xav_t2_air_add_arm(arm: Val, jmap: Val) -> Val {
+    let tgt = xav_t2_air_arm_tgt(arm);
+    if (tgt.len() > 0) {
+        map_put(jmap, tgt, cons((if pairp(arm) { tail(arm) } else { None }), al_map_get_or(jmap, tgt, None)))
+    } else {
+        jmap
+    }
+}
+
+/// Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`.
+// local
+fn xav_t2_air_add_sw_arms(cases: Val, jmap: Val) -> Val {
+    if (!pairp(cases)) {
+        jmap
+    } else {
+        let c = head(cases);
+        xav_t2_air_add_sw_arms(tail(cases), (if (pairp(c) && (xav_list_len(c) >= 2)) { xav_t2_air_add_arm(nth(1, c), jmap) } else { jmap }))
+    }
+}
+
+/// Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`.
+// local
+fn xav_t2_air_add_term_jumps(term: Val, jmap: Val) -> Val {
+    if (!pairp(term)) {
+        jmap
+    } else {
+        let op = xav_air_id(head(term));
+        let n = xav_list_len(term);
+        if ((op == "jump") && (n >= 2)) {
+            if pairp(nth(1, term)) {
+                xav_t2_air_add_arm(nth(1, term), jmap)
+            } else {
+                let tgt = xav_air_id(nth(1, term));
+                if (tgt.len() > 0) {
+                    map_put(jmap, tgt, cons(tail(tail(term)), al_map_get_or(jmap, tgt, None)))
+                } else {
+                    jmap
+                }
+            }
+        } else if ((op == "br") && (n >= 4)) {
+            xav_t2_air_add_arm(nth(3, term), xav_t2_air_add_arm(nth(2, term), jmap))
+        } else if ((op == "switch") && (n >= 3)) {
+            xav_t2_air_add_sw_arms(tail(tail(tail(term))), xav_t2_air_add_arm(nth(2, term), jmap))
+        } else {
+            jmap
+        }
+    }
+}
+
+/// Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`.
 // local
 fn xav_t2_air_collect_jumps(blks: Val, bparams: Val, jmap: Val) -> Val {
     if (!pairp(blks)) {
@@ -1646,14 +1708,7 @@ fn xav_t2_air_collect_jumps(blks: Val, bparams: Val, jmap: Val) -> Val {
                 b0
             };
             let term = (if pairp(body) { head(reverse(body)) } else { None });
-            let jm1 = if (pairp(term) && (xav_air_id(head(term)) == "jump") && (xav_list_len(term) >= 3)) {
-                {
-                    let tgt = xav_air_id(nth(1, term));
-                    map_put(jmap, tgt, cons(tail(tail(term)), al_map_get_or(jmap, tgt, None)))
-                }
-            } else {
-                jmap
-            };
+            let jm1 = xav_t2_air_add_term_jumps(term, jmap);
             xav_t2_air_collect_jumps(tail(blks), bp1, jm1)
         }
     }
@@ -1720,11 +1775,11 @@ fn xav_t2_air_term_succs(term: Val) -> Val {
         let op = xav_air_id(head(term));
         let n = xav_list_len(term);
         if ((op == "jump") && (n >= 2)) {
-            vec![xav_air_id(nth(1, term))]
+            vec![xav_t2_air_arm_tgt(nth(1, term))]
         } else if ((op == "br") && (n >= 4)) {
-            vec![xav_air_id(nth(2, term)), xav_air_id(nth(3, term))]
+            vec![xav_t2_air_arm_tgt(nth(2, term)), xav_t2_air_arm_tgt(nth(3, term))]
         } else if ((op == "switch") && (n >= 3)) {
-            xav_t2_air_switch_succs(tail(tail(tail(term))), vec![xav_air_id(nth(2, term))])
+            xav_t2_air_switch_succs(tail(tail(tail(term))), vec![xav_t2_air_arm_tgt(nth(2, term))])
         } else {
             None
         }
@@ -1738,7 +1793,11 @@ fn xav_t2_air_switch_succs(cases: Val, acc: Val) -> Val {
         acc
     } else {
         let c = head(cases);
-        xav_t2_air_switch_succs(tail(cases), (if (pairp(c) && (xav_list_len(c) >= 2)) { cons(xav_air_id(nth(1, c)), acc) } else { acc }))
+        xav_t2_air_switch_succs(tail(cases), if (pairp(c) && (xav_list_len(c) >= 2)) {
+            cons(xav_t2_air_arm_tgt(nth(1, c)), acc)
+        } else {
+            acc
+        })
     }
 }
 
@@ -2067,7 +2126,8 @@ fn xav_t2_air_heap_write_p(op: String, rhs: Val) -> bool {
         (op == "call.ind")) {
         true
     } else if ((op == "call.rt") && pairp(rhs) && (xav_list_len(rhs) >= 2)) {
-        (!(xav_t2_air_call_name(nth(1, rhs)) == "rt_f64_unbox"))
+        let cn = xav_t2_air_call_name(nth(1, rhs));
+        (!((cn == "rt_f64_unbox") || (cn == "rt_w1d_vec_writable")))
     } else {
         None
     }

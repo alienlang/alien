@@ -1530,7 +1530,7 @@ func xaAcrCompileA64ObjCli() -> Any? {
     let filePath = opts["file"]
     let libP = opts["lib"] != nil
     let libPfx = opts["lib-prefix"]
-    let o2 = opts["o2"] != nil
+    let o2 = opts["o2"]
     let _chk1 = ((stringp(outObj) && Int64(outObj.count) > 0) ? true : fatalError("xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>"))
     let _chk2 = ((stringp(filePath) && Int64(filePath.count) > 0) ? true : fatalError("xa-acr-compile-a64-obj-cli: missing --file <path.aln>"))
     let _chk3 = xaAcrA64CheckObjTarget(tgt)

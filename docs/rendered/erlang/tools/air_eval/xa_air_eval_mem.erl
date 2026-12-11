@@ -522,7 +522,7 @@ xaire_parse_fact(Form) ->
                 N = xaire_list_len(Form),
                 case ((Hd =:= "kind") andalso (N == 2)) of
                     true -> K = xaire_ident_str(al_nth(1, Form)),
-                    case (is_list(K) andalso (not al_null(xaire_kind_info(K)))) of
+                    case (is_list(K) andalso ((K =:= "list") orelse (not al_null(xaire_kind_info(K))))) of
                         true -> xaire_ok(["kind", K]);
                         false -> xaire_err("invalid kind in fact")
                     end;
@@ -545,17 +545,31 @@ xaire_parse_fact(Form) ->
                                     true -> xaire_ok(["len-of", Vn]);
                                     false -> xaire_err("invalid len-of in fact")
                                 end;
-                                false -> case ((Hd =:= "len-lin") andalso (N >= 2)) of
-                                    true -> xaire_parse_len_lin(Form);
-                                    false -> case ((Hd =:= "shape") andalso (N == 2)) of
-                                        true -> Nm = xaire_ident_str(al_nth(1, Form)),
-                                        case (is_list(Nm) andalso (al_len(Nm) > 0)) of
-                                            true -> xaire_ok(["shape", Nm]);
-                                            false -> xaire_err("invalid shape in fact")
+                                false -> case ((Hd =:= "len-is") andalso (N == 2)) of
+                                    true -> K_1 = al_nth(1, Form),
+                                    case (is_number(K_1) andalso (not is_float(K_1)) andalso (K_1 >= 0) andalso (K_1 =< 1048576)) of
+                                        true -> xaire_ok(["len-is", K_1]);
+                                        false -> xaire_err("invalid len-is in fact")
+                                    end;
+                                    false -> case ((Hd =:= "len-class") andalso (N == 2)) of
+                                        true -> C = xaire_ident_str(al_nth(1, Form)),
+                                        case (is_list(C) andalso (al_len(C) > 0)) of
+                                            true -> xaire_ok(["len-class", C]);
+                                            false -> xaire_err("invalid len-class in fact")
                                         end;
-                                        false -> case (Hd =:= "cert") of
-                                            true -> xaire_err("air-parse: reserved (cert ...) fact");
-                                            false -> xaire_err("invalid fact form")
+                                        false -> case ((Hd =:= "len-lin") andalso (N >= 2)) of
+                                            true -> xaire_parse_len_lin(Form);
+                                            false -> case ((Hd =:= "shape") andalso (N == 2)) of
+                                                true -> Nm = xaire_ident_str(al_nth(1, Form)),
+                                                case (is_list(Nm) andalso (al_len(Nm) > 0)) of
+                                                    true -> xaire_ok(["shape", Nm]);
+                                                    false -> xaire_err("invalid shape in fact")
+                                                end;
+                                                false -> case (Hd =:= "cert") of
+                                                    true -> xaire_err("air-parse: reserved (cert ...) fact");
+                                                    false -> xaire_err("invalid fact form")
+                                                end
+                                            end
                                         end
                                     end
                                 end

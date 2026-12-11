@@ -1166,6 +1166,8 @@ func xacDaemonDroppedFlag(opts XacOpts, mode string) any {
 		} else {
 			return "--profile"
 		}
+	} else if alTruthy(alGet(opts, "opt-size")) {
+		return "-Os"
 	} else if alTruthy(alGet(opts, "o2")) {
 		return "-O2"
 	} else if alTruthy(xacNonX64TargetP(opts)) {

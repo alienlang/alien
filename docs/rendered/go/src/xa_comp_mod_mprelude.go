@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 211 fns, 0 structs | 37 effectful]
+// [Alien pure view (go) | 219 fns, 0 structs | 38 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -168,6 +168,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 func xaXaoAddModExps(mname any, syms any, acc any) any {
@@ -3044,29 +3045,31 @@ func xaAirShakeAllLoop(work any, funs any, vis any, remaining any) any {
 }
 
 // Use a saturated reachable set to retain the original function order without walking every public body.
+// Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
 func xaAirShakeAllStd(mod any) any {
-	names := xaCmodXcmfunord(mod)
 	funs := xaCmodXcmfuns(mod)
-	pubs := xaAppendFast(xaShakeCollectPub(names, xaCmodXcmlocals(mod), nil), xaTrmImplRoots(names, nil))
-	stds := []any{
-		"xa-std-parse-lisp",
-		"xa-std-format-sexp",
-		"xa-std-format-program",
-		"xa-std-sort-keys",
-		"xa-std-f64-parse",
-	}
-	tfn := xaCmodTraceFn(mod)
-	roots := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds) }; return stds }()
-	seeds := xaShakeSeedNames(roots, funs, map[any]any{}, nil)
-	r1 := xaShakeSeedNames(pubs, funs, alHead(seeds), alTail(seeds))
-	r2 := xaRefScanLoop(xaCmodXcmtops(mod), funs, alHead(r1), alTail(r1))
-	vis := xaAirShakeAllLoop(alTail(r2), funs, alHead(r2), alLen(funs))
-	if (vis == nil) {
+	if (funs == nil) {
 		return mod
 	} else {
-		kept := xaShakeFilterOrd(names, vis, nil)
-		v := alTail(alTail(alTail(mod)))
-		return xaCmodWithV(mod, alPut(v, 1, kept))
+		names := xaCmodXcmfunord(mod)
+		pubs := xaAppendFast(xaShakeCollectPub(names, xaCmodXcmlocals(mod), nil), xaTrmImplRoots(names, nil))
+		stds := []any{
+			"xa-std-parse-lisp",
+			"xa-std-format-sexp",
+			"xa-std-format-program",
+			"xa-std-sort-keys",
+			"xa-std-f64-parse",
+		}
+		tfn := xaCmodTraceFn(mod)
+		roots := func() any { if ((!(tfn == nil)) && (alLen(tfn) > 0)) { return alCons("xa-std-json-str", stds) }; return stds }()
+		vis := xaAirShakeSeed2U(roots, pubs, xaCmodXcmtops(mod), funs, map[any]any{}, nil, alLen(funs))
+		if (vis == nil) {
+			return mod
+		} else {
+			kept := xaShakeFilterOrd(names, vis, nil)
+			v := alTail(alTail(alTail(mod)))
+			return xaCmodWithV(mod, alPut(v, 1, kept))
+		}
 	}
 }
 
@@ -3115,21 +3118,19 @@ func xaAirShakeMod(mod any, force any, stdRoots any, keepAllStdP any) any {
 		}
 	} else {
 		exps := xaCmodXcmexports(mod1)
-		funs := xaCmodXcmfuns(mod1)
-		r0 := xaShakeSeedNames(stdRoots, funs, nil, nil)
 		if ((exps == nil) && (force == nil)) {
-			return xaShakeModFinish(
+			return xaAirShakeFinishU(
 				mod1,
 				xaAirCollectUserRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), nil),
-				r0,
+				stdRoots,
 			)
 		} else if (exps == nil) {
 			tt := xaCmodTyptbl(mod1)
 			st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
 			pubs := xaAirShakePubRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), st, nil)
-			return xaShakeModFinish(mod1, pubs, r0)
+			return xaAirShakeFinishU(mod1, pubs, stdRoots)
 		} else {
-			return xaShakeModFinish(mod1, exps, r0)
+			return xaAirShakeFinishU(mod1, exps, stdRoots)
 		}
 	}
 }
@@ -3154,6 +3155,7 @@ func xaAirDroppedUserFns(names any, kept any, locals any, st any, acc any) any {
 // The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 // results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 // its error slot `any`, which no effect-annotated function type admits.
+// !caps: !try
 func xaAirCheckDroppedUserFns(mod1u any, mod1s any) any {
 	names := xaCmodXcmfunord(mod1u)
 	kept := xaCmodXcmfunord(mod1s)
@@ -3171,8 +3173,18 @@ func xaAirCheckDroppedUserFns(mod1u any, mod1s any) any {
 			seed := xaShakeSeedNames(dead, funs, nil, nil)
 			reach := xaShakeFilterOrd(names, xaShakeBfsLoop(alTail(seed), funs, alHead(seed)), nil)
 			v := alTail(alTail(alTail(mod1u)))
-			_ty := xaInferTypesModOpts(xaCmodWithV(mod1u, alPut(alPut(v, 1, reach), 4, nil)), true, nil)
-			return true
+			rmod := xaCmodWithV(mod1u, alPut(alPut(v, 1, reach), 4, nil))
+			r := xaTry(
+				func() any {
+					return xaInferTypesModChkSubset(rmod, dead)
+				},
+			)
+			if (alEqual(alAt(r, 0), alSym("ok")) && (!(alAt(r, 1) == nil))) {
+				return true
+			} else {
+				_ty := xaInferTypesModOpts(rmod, true, nil)
+				return true
+			}
 		}
 	}
 }
@@ -4845,6 +4857,230 @@ func xaW13ScaffoldSelftest() any {
 		return true
 	} else {
 		panic(alCat("W13-0 scaffold selftest failed: ", formatSexp(reverse(bad))))
+	}
+}
+
+// Push every element of `xs` onto `stk` without reversing (order-independent reachability walk).
+// local
+func xaAirShakePushAll(xs any, stk any) any {
+	if pairp(xs) {
+		return xaAirShakePushAll(alTail(xs), alCons(alHead(xs), stk))
+	} else {
+		return stk
+	}
+}
+
+// Push `case` clause bodies onto `stk`, skipping datum keys.
+// local
+func xaAirShakePushCase(cls any, stk any) any {
+	if pairp(cls) {
+		cl := alHead(cls)
+		return xaAirShakePushCase(
+			alTail(cls),
+			func() any { if pairp(cl) { return xaAirShakePushAll(alTail(cl), stk) }; return stk }(),
+		)
+	} else {
+		return stk
+	}
+}
+
+// Push `cond` clause forms onto `stk`.
+// local
+func xaAirShakePushCond(cls any, stk any) any {
+	if pairp(cls) {
+		cl := alHead(cls)
+		return xaAirShakePushCond(
+			alTail(cls),
+			func() any { if pairp(cl) { return xaAirShakePushAll(cl, stk) }; return stk }(),
+		)
+	} else {
+		return stk
+	}
+}
+
+// Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`.
+// local
+func xaAirShakePushLetRhss(bnds any, stk any) any {
+	if pairp(bnds) {
+		b := alHead(bnds)
+		return xaAirShakePushLetRhss(
+			alTail(bnds),
+			func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(nth(1, b), stk) }; return stk }(),
+		)
+	} else {
+		return stk
+	}
+}
+
+// Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+// undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+// local
+// !unique: vis: !map, seen: !map
+func xaAirShakeScanU(stk any, work any, funs any, vis map[any]any, seen map[any]any, stopAt int64) any {
+	if (stk == nil) {
+		return xaAirShakeBfsU(work, funs, vis, seen, stopAt)
+	} else {
+		expr := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(expr) {
+			if ((expr == nil) || alHas(seen, expr)) {
+				return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
+			} else {
+				nm := alStr(expr)
+				var ns map[any]any = alPut(seen, expr, true) // !unique
+				if (alTruthy(xaSbHasP(nm, funs)) && (!(alHas(vis, nm)))) {
+					return xaAirShakeScanU(rem, alCons(nm, work), funs, alPut(vis, nm, true), ns, stopAt)
+				} else {
+					return xaAirShakeScanU(rem, work, funs, vis, ns, stopAt)
+				}
+			}
+		} else if (!pairp(expr)) {
+			return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
+		} else {
+			hd := alHead(expr)
+			args := alTail(expr)
+			if (!symbolp(hd)) {
+				return xaAirShakeScanU(xaAirShakePushAll(expr, rem), work, funs, vis, seen, stopAt)
+			} else if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit"))) {
+				return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
+			} else if (alEq(hd, alSym("__xa_ffi_cb")) && pairp(args) && stringp(alHead(args))) {
+				nm := alHead(args)
+				if (alTruthy(xaSbHasP(nm, funs)) && (!(alHas(vis, nm)))) {
+					return xaAirShakeScanU(rem, alCons(nm, work), funs, alPut(vis, nm, true), seen, stopAt)
+				} else {
+					return xaAirShakeScanU(rem, work, funs, vis, seen, stopAt)
+				}
+			} else if alEq(hd, alSym("__xa_uniq")) {
+				return xaAirShakeScanU(
+					func() any { if pairp(alTail(args)) { return alCons(nth(1, args), rem) }; return rem }(),
+					work,
+					funs,
+					vis,
+					seen,
+					stopAt,
+				)
+			} else if alEq(hd, alSym("case")) {
+				return xaAirShakeScanU(
+					alCons(alHead(args), xaAirShakePushCase(alTail(args), rem)),
+					work,
+					funs,
+					vis,
+					seen,
+					stopAt,
+				)
+			} else if (alEq(hd, alSym("let")) || alEq(hd, alSym("let*"))) {
+				return xaAirShakeScanU(
+					xaAirShakePushAll(alTail(args), xaAirShakePushLetRhss(alHead(args), rem)),
+					work,
+					funs,
+					vis,
+					seen,
+					stopAt,
+				)
+			} else if alEq(hd, alSym("mv-let")) {
+				return xaAirShakeScanU(xaAirShakePushAll(alTail(args), rem), work, funs, vis, seen, stopAt)
+			} else if alEq(hd, alSym("lambda")) {
+				return xaAirShakeScanU(
+					xaAirShakePushAll(nth(4, xaParseLambdaHdr(args)), rem),
+					work,
+					funs,
+					vis,
+					seen,
+					stopAt,
+				)
+			} else if alEq(hd, alSym("cond")) {
+				return xaAirShakeScanU(xaAirShakePushCond(args, rem), work, funs, vis, seen, stopAt)
+			} else {
+				s1 := xaAirShakePushAll(args, rem)
+				if ((hd == nil) || alHas(seen, hd)) {
+					return xaAirShakeScanU(s1, work, funs, vis, seen, stopAt)
+				} else {
+					nm := alStr(hd)
+					var ns map[any]any = alPut(seen, hd, true) // !unique
+					if (alTruthy(xaSbHasP(nm, funs)) && (!(alHas(vis, nm)))) {
+						return xaAirShakeScanU(s1, alCons(nm, work), funs, alPut(vis, nm, true), ns, stopAt)
+					} else {
+						return xaAirShakeScanU(s1, work, funs, vis, ns, stopAt)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
+// local
+// !unique: vis: !map
+func xaAirShakeSeed2U(names1 any, names2 any, tops any, funs any, vis map[any]any, work any, stopAt int64) any {
+	if pairp(names1) {
+		nm := alHead(names1)
+		if (alTruthy(xaSbHasP(nm, funs)) && (!(alHas(vis, nm)))) {
+			return xaAirShakeSeed2U(
+				alTail(names1),
+				names2,
+				tops,
+				funs,
+				alPut(vis, nm, true),
+				alCons(nm, work),
+				stopAt,
+			)
+		} else {
+			return xaAirShakeSeed2U(alTail(names1), names2, tops, funs, vis, work, stopAt)
+		}
+	} else if pairp(names2) {
+		nm := alHead(names2)
+		if (alTruthy(xaSbHasP(nm, funs)) && (!(alHas(vis, nm)))) {
+			return xaAirShakeSeed2U(
+				nil,
+				alTail(names2),
+				tops,
+				funs,
+				alPut(vis, nm, true),
+				alCons(nm, work),
+				stopAt,
+			)
+		} else {
+			return xaAirShakeSeed2U(nil, alTail(names2), tops, funs, vis, work, stopAt)
+		}
+	} else {
+		return xaAirShakeScanU(tops, work, funs, vis, map[any]any{}, stopAt)
+	}
+}
+
+// BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`).
+// local
+// !unique: vis: !map, seen: !map
+func xaAirShakeBfsU(work any, funs any, vis map[any]any, seen map[any]any, stopAt int64) any {
+	if ((stopAt > 0) && (alLen(vis) == stopAt)) {
+		return nil
+	} else if (work == nil) {
+		return vis
+	} else {
+		frec := xaSbGetVal(alHead(work), funs)
+		if (frec == nil) {
+			return xaAirShakeBfsU(alTail(work), funs, vis, seen, stopAt)
+		} else {
+			return xaAirShakeScanU(nth(3, frec), alTail(work), funs, vis, seen, stopAt)
+		}
+	}
+}
+
+// Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner.
+// local
+func xaAirShakeFinishU(mod any, roots any, stdRoots any) any {
+	funs := xaCmodXcmfuns(mod)
+	if (funs == nil) {
+		return mod
+	} else {
+		names := xaCmodXcmfunord(mod)
+		vis := xaAirShakeSeed2U(stdRoots, roots, xaCmodXcmtops(mod), funs, map[any]any{}, nil, alLen(funs))
+		if (vis == nil) {
+			return mod
+		} else {
+			kept := xaShakeFilterOrd(names, vis, nil)
+			v := alTail(alTail(alTail(mod)))
+			return xaCmodWithV(mod, alPut(v, 1, kept))
+		}
 	}
 }
 

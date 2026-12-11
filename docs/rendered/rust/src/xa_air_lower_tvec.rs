@@ -2613,15 +2613,16 @@ pub fn xa_air_wproof_final_loop(fns: Val, dk: Val, acc: Val) -> Val {
     }
 }
 
-/// Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+/// Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 pub fn xa_air_wproof_final_h(fns: Val, dk: Val) -> Val {
     let n = xa_list_len(fns);
     if (n < 24) {
         xa_air_wproof_final_loop(fns, dk, None)
     } else {
+        let nw = (if (n >= 128) { 16 } else { 8 });
         let res = pmap_vec(
             xa_air_wproof_final_chunk,
-            xa_air_opt_hl_split_loop(fns, 0, 8, al_wrap(al_div(n, 8)), al_mod(n, 8), dk, None)
+            xa_air_opt_hl_split_loop(fns, 0, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), dk, None)
         );
         xa_air_opt_hl_merge_loop(res, 0, res.len(), None)
     }
@@ -2660,8 +2661,7 @@ fn xa_air_wproof_certify_core(fns: Val, data_kinds: Val, keep_fin: Val) -> Val {
     if wcs.is_none() {
         cons(fns, data_kinds)
     } else {
-        let fin_a = xa_air_wproof_final_h(stg, data_kinds);
-        let fin_m0 = xa_air_wproof_fn_map_u(fin_a, HashMap::new());
+        let fin_m0 = xa_air_wproof_final_h_map(stg, data_kinds, HashMap::new());
         let nm = if sfs.is_none() {
             HashMap::new()
         } else {
@@ -2677,11 +2677,7 @@ fn xa_air_wproof_certify_core(fns: Val, data_kinds: Val, keep_fin: Val) -> Val {
         } else {
             let eks = xa_air_wproof_free_keys(map_keys(em), fm0, None);
             let pc = xa_air_wproof_pick_cands(eks, fm0, fin_m0, None);
-            let fin_m1 = if pc.is_none() {
-                fin_m0
-            } else {
-                xa_air_wproof_fn_map_add(xa_air_wproof_final_h(pc, data_kinds), fin_m0)
-            };
+            let fin_m1 = (if pc.is_none() { fin_m0 } else { xa_air_wproof_final_h_map(pc, data_kinds, fin_m0) });
             let tw0 = xa_air_wproof_pick_twins(eks, em, fin_m1, data_kinds, HashMap::new());
             if (tw0.len() == 0) {
                 cons(
@@ -2690,11 +2686,7 @@ fn xa_air_wproof_certify_core(fns: Val, data_kinds: Val, keep_fin: Val) -> Val {
                 )
             } else {
                 let rest = xa_air_wproof_unfinalized(fns, fin_m1, None);
-                let fin_m2 = if rest.is_none() {
-                    fin_m1
-                } else {
-                    xa_air_wproof_fn_map_add(xa_air_wproof_final_h(rest, data_kinds), fin_m1)
-                };
+                let fin_m2 = (if rest.is_none() { fin_m1 } else { xa_air_wproof_final_h_map(rest, data_kinds, fin_m1) });
                 let fns1 = xa_air_wproof_merge_final(fns, fin_m2, None);
                 let wr = xa_air_wproof_w3_rounds_inc(sl_w, xa_air_wproof_sl_keys(sl_w, HashMap::new()), fin_m2, data_kinds, tw0, 4, nm);
                 let tw = head(wr);

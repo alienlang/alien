@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 76 fns, 0 structs | 14 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 14 effectful]
 -module(alien_mod).
 -export([xa_acr_c_par_compile_user_chunk/1, xa_acr_cl_len_set_form/2, xa_acr_cl_owner_depth_form/2, xa_acr_cl_owner_empty_form/2, xa_acr_cl_push_ex_form/4, xa_acr_cl_push_form/3, xa_acr_cl_push_pub_form/3, xa_acr_cl_pop_bottom_form/2, xa_acr_cl_pop_top_form/2, xa_acr_cl_flush_load_locked_form/2, xa_acr_cl_drain_ovf_unlock_form/3, xa_acr_cl_steal_victim_form/6, xa_acr_cl_park_io_switch_form/0, xa_acr_cl_park_io_handoff_form/0, xa_acr_front_opts/7, xa_acr_lib_forms/0, xa_acr_lib_expected_sigs/0, xa_acr_lib_td/2, xa_acr_lib_user_refs/2, xa_acr_lib_rt_lbls/3, xa_acr_add_core_opt_roots/2, xa_acr_lib_lbls/2, xa_acr_all_bclo_fn_lbls/1, xa_acr_lib_shutdown_gate_x64/2, xa_acr_compile_x64_obj_td/7, xa_acr_compile_x64_obj_td_fpc/8, xa_acr_compile_x64_obj_cli/0, xa_acr_obj_write_outputs/3, xa_acr_compile_elf_packed/1, xa_acr_compile_elf_o2_packed/1, xa_acr_compile_elf_coop_packed/1, xa_acr_compile_elf_opts/7, xa_acr_c_quad_after_p/3, xa_acr_selftest_frame_guard/0, xa_acr_selftest_x64_android/0, xa_acr_selftest_all/0]).
 
@@ -2146,10 +2146,41 @@ xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs) ->
         true -> xa_rt_x64_detect_avx2_onto(T2b);
         false -> T2b
     end,
-    case (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) of
+    case ((not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", Refs))) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_sha1_blocks_shani", Refs)))) of
         true -> xa_air_m4b_tramp_shani_only_ir(T2c);
         false -> T2c
     end.
+
+%% Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+% local
+xa_acr_x64_append_hw_leaves(Base, RtMod) ->
+    RtNames = xa_air_rt_fn_names_map(xa_air_mod_funcs(RtMod), #{}),
+    B1 = case al_truthy(xa_rt_aead_needed_p(RtNames)) of
+        true -> xa_append_fast(Base, xa_rt_aead_x64_ir());
+        false -> Base
+    end,
+    B2 = case al_truthy(xa_rt_ecc_needed_p(RtNames)) of
+        true -> xa_append_fast(B1, xa_rt_ecc_x64_ir());
+        false -> B1
+    end,
+    B3 = case al_truthy(xa_rt_modexp_needed_p(RtNames)) of
+        true -> xa_append_fast(B2, xa_rt_modexp_x64_ir());
+        false -> B2
+    end,
+    case al_truthy(xa_rt_ffi_bmi2_needed_p(RtNames)) of
+        true -> xa_append_fast(B3, xa_rt_ffi_bmi2_x64_ir());
+        false -> B3
+    end.
+
+%% Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+% local
+xa_acr_x64_obj_td(Td0, LibP) ->
+    Base = case (al_truthy(xa_tgt_linux_p(Td0)) andalso al_truthy(xa_tgt_x64_p(Td0))) of
+        true -> xa_tgt_lookup("x86-64-linux-android");
+        false -> Td0
+    end,
+    xa_acr_lib_td(Base, LibP).
 
 %% Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 %% TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
@@ -2171,10 +2202,10 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
         true -> error(("acr-compile-x64-obj: unknown target: " ++ al_str(Td)));
         false -> true
     end,
-    Td1 = xa_acr_lib_td(Td0, LibP),
+    Td1 = xa_acr_x64_obj_td(Td0, LibP),
     _Achk = case (al_truthy(xa_tgt_x64_p(Td1)) andalso al_truthy(xa_tgt_android_p(Td1))) of
         true -> true;
-        false -> error(("acr-compile-x64-obj: not an x86-64 Android target: " ++ al_str(Td)))
+        false -> error(("acr-compile-x64-obj: not an x86-64 Linux or Android target: " ++ al_str(Td)))
     end,
     Pfx = case is_list(LibPfx) of
         true -> LibPfx;
@@ -2309,7 +2340,7 @@ xa_acr_compile_x64_obj_td_fpc(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryByt
                     ),
                     T2 = xa_air_m4b_tramp_par_sb_ir_td(T1, true, true),
                     T3 = xa_acr_x64_shani_tramp_ir(T2, RtMod, OptFns, UserLfuncs),
-                    TrampIr = xa_rt_ffi_bmi2_maybe_append(
+                    TrampIr = xa_acr_x64_append_hw_leaves(
                         xa_append_fast(xa_acr_c_gc_run_gate_x64(lists:reverse(T3), nil, nil), al_cdr(Pswap)),
                         RtMod
                     ),
@@ -2427,7 +2458,7 @@ xa_acr_compile_x64_obj_cli() ->
     FilePath = maps:get("file", Opts, nil),
     LibP = (not al_null(maps:get("lib", Opts, nil))),
     LibPfx = maps:get("lib-prefix", Opts, nil),
-    O2 = (not al_null(maps:get("o2", Opts, nil))),
+    O2 = maps:get("o2", Opts, nil),
     _Chk1 = case (is_list(OutObj) andalso (al_len(OutObj) > 0)) of
         true -> true;
         false -> error("xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")

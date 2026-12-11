@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 211 fns, 0 structs | 37 effectful]
+// [Alien pure view (cpp) | 219 fns, 0 structs | 38 effectful]
 
 #include <any>
 #include <cstddef>
@@ -424,6 +424,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -489,6 +498,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_w13_st_hook_checks(auto bad);
 [[nodiscard]] AlVal xa_w13_st_cflags_checks(auto bad);
 [[nodiscard]] AlVal xa_w13_st_nils(auto n, auto acc);
+[[nodiscard]] AlVal xa_air_shake_seed2_u(auto names1, auto names2, auto tops, auto funs, AlMap vis, auto work, int64_t stop_at);
+[[nodiscard]] AlVal xa_air_shake_bfs_u(auto work, auto funs, AlMap vis, AlMap seen, int64_t stop_at);
+[[nodiscard]] AlVal xa_air_shake_finish_u(auto mod, auto roots, auto std_roots);
 
 /// Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 [[nodiscard]] AlVal xa_xao_add_mod_exps(auto mname, auto syms, auto acc) {
@@ -3897,32 +3909,34 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Use a saturated reachable set to retain the original function order without walking every public body.
+/// Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
 [[nodiscard]] AlVal xa_air_shake_all_std(auto mod) {
-  const auto names = xa_cmod_xcmfunord(mod);
   const auto funs = xa_cmod_xcmfuns(mod);
-  const auto pubs = xa_append_fast(
-    xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod), nullptr),
-    xa_trm_impl_roots(names, nullptr)
-  );
-  const auto stds = al_list(
-    "xa-std-parse-lisp",
-    "xa-std-format-sexp",
-    "xa-std-format-program",
-    "xa-std-sort-keys",
-    "xa-std-f64-parse"
-  );
-  const auto tfn = xa_cmod_trace_fn(mod);
-  const auto roots = al_if(((!al_is_null(tfn)) && (al_len(tfn) > int64_t{0})), [&]() { return al_cons("xa-std-json-str", stds); }, [&]() { return stds; });
-  const auto seeds = xa_shake_seed_names(roots, funs, AlMap{}, nullptr);
-  const auto r1 = xa_shake_seed_names(pubs, funs, al_head(seeds), al_tail(seeds));
-  const auto r2 = xa_ref_scan_loop(xa_cmod_xcmtops(mod), funs, al_head(r1), al_tail(r1));
-  const auto vis = xa_air_shake_all_loop(al_tail(r2), funs, al_head(r2), al_len(funs));
-  if (al_is_null(vis)) {
+  if (al_is_null(funs)) {
     return mod;
   } else {
-    const auto kept = xa_shake_filter_ord(names, vis, nullptr);
-    const auto v = al_tail(al_tail(al_tail(mod)));
-    return xa_cmod_with_v(mod, al_put(v, int64_t{1}, kept));
+    const auto names = xa_cmod_xcmfunord(mod);
+    const auto pubs = xa_append_fast(
+      xa_shake_collect_pub(names, xa_cmod_xcmlocals(mod), nullptr),
+      xa_trm_impl_roots(names, nullptr)
+    );
+    const auto stds = al_list(
+      "xa-std-parse-lisp",
+      "xa-std-format-sexp",
+      "xa-std-format-program",
+      "xa-std-sort-keys",
+      "xa-std-f64-parse"
+    );
+    const auto tfn = xa_cmod_trace_fn(mod);
+    const auto roots = al_if(((!al_is_null(tfn)) && (al_len(tfn) > int64_t{0})), [&]() { return al_cons("xa-std-json-str", stds); }, [&]() { return stds; });
+    const auto vis = xa_air_shake_seed2_u(roots, pubs, xa_cmod_xcmtops(mod), funs, {}, nullptr, al_len(funs));
+    if (al_is_null(vis)) {
+      return mod;
+    } else {
+      const auto kept = xa_shake_filter_ord(names, vis, nullptr);
+      const auto v = al_tail(al_tail(al_tail(mod)));
+      return xa_cmod_with_v(mod, al_put(v, int64_t{1}, kept));
+    }
   }
 }
 
@@ -3978,21 +3992,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   } else {
     const auto exps = xa_cmod_xcmexports(mod1);
-    const auto funs = xa_cmod_xcmfuns(mod1);
-    const auto r0 = xa_shake_seed_names(std_roots, funs, nullptr, nullptr);
     if (al_is_null(exps) && al_is_null(force)) {
-      return xa_shake_mod_finish(
+      return xa_air_shake_finish_u(
         mod1,
         xa_air_collect_user_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), nullptr),
-        r0
+        std_roots
       );
     } else if (al_is_null(exps)) {
       const auto tt = xa_cmod_typtbl(mod1);
       const auto st = al_if(al_is_null(tt), [&]() { return nullptr; }, [&]() { return al_head(al_tail(tt)); });
       const auto pubs = xa_air_shake_pub_roots(xa_cmod_xcmfunord(mod1), xa_cmod_xcmlocals(mod1), st, nullptr);
-      return xa_shake_mod_finish(mod1, pubs, r0);
+      return xa_air_shake_finish_u(mod1, pubs, std_roots);
     } else {
-      return xa_shake_mod_finish(mod1, exps, r0);
+      return xa_air_shake_finish_u(mod1, exps, std_roots);
     }
   }
 }
@@ -4017,6 +4029,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 /// results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 /// its error slot `any`, which no effect-annotated function type admits.
+// effects: !try
 [[nodiscard]] AlVal xa_air_check_dropped_user_fns(auto mod1u, auto mod1s) {
   const auto names = xa_cmod_xcmfunord(mod1u);
   const auto kept = xa_cmod_xcmfunord(mod1s);
@@ -4038,12 +4051,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         nullptr
       );
       const auto v = al_tail(al_tail(al_tail(mod1u)));
-      [[maybe_unused]] const auto _ty = xa_infer_types_mod_opts(
-        xa_cmod_with_v(mod1u, al_put(al_put(v, int64_t{1}, reach), int64_t{4}, nullptr)),
-        true,
-        nullptr
-      );
-      return true;
+      const auto rmod = xa_cmod_with_v(mod1u, al_put(al_put(v, int64_t{1}, reach), int64_t{4}, nullptr));
+      const auto r = al_try([=]() -> AlVal {
+        return xa_infer_types_mod_chk_subset(rmod, dead);
+      });
+      if (al_equal(al_at_c<0>(r), al_sym("ok")) && (!al_is_null(al_at_c<1>(r)))) {
+        return true;
+      } else {
+        [[maybe_unused]] const auto _ty = xa_infer_types_mod_opts(rmod, true, nullptr);
+        return true;
+      }
     }
   }
 }
@@ -5913,6 +5930,245 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return true;
   } else {
     throw std::runtime_error(al_str(al_cat("W13-0 scaffold selftest failed: ", al_format_sexp(al_reverse(bad)))));
+  }
+}
+
+/// Push every element of `xs` onto `stk` without reversing (order-independent reachability walk).
+// local
+[[nodiscard]] AlVal xa_air_shake_push_all(auto xs, auto stk) {
+  if (al_is_pair(xs)) {
+    return xa_air_shake_push_all(al_tail(xs), al_cons(al_head(xs), stk));
+  } else {
+    return stk;
+  }
+}
+
+/// Push `case` clause bodies onto `stk`, skipping datum keys.
+// local
+[[nodiscard]] AlVal xa_air_shake_push_case(auto cls, auto stk) {
+  if (al_is_pair(cls)) {
+    const auto cl = al_head(cls);
+    return xa_air_shake_push_case(
+      al_tail(cls),
+      al_if(al_is_pair(cl), [&]() { return xa_air_shake_push_all(al_tail(cl), stk); }, [&]() { return stk; })
+    );
+  } else {
+    return stk;
+  }
+}
+
+/// Push `cond` clause forms onto `stk`.
+// local
+[[nodiscard]] AlVal xa_air_shake_push_cond(auto cls, auto stk) {
+  if (al_is_pair(cls)) {
+    const auto cl = al_head(cls);
+    return xa_air_shake_push_cond(
+      al_tail(cls),
+      al_if(al_is_pair(cl), [&]() { return xa_air_shake_push_all(cl, stk); }, [&]() { return stk; })
+    );
+  } else {
+    return stk;
+  }
+}
+
+/// Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`.
+// local
+[[nodiscard]] AlVal xa_air_shake_push_let_rhss(auto bnds, auto stk) {
+  if (al_is_pair(bnds)) {
+    const auto b = al_head(bnds);
+    return xa_air_shake_push_let_rhss(
+      al_tail(bnds),
+      al_if((al_is_pair(b) && al_is_pair(al_tail(b))), [&]() { return al_cons(al_nth(int64_t{1}, b), stk); }, [&]() { return stk; })
+    );
+  } else {
+    return stk;
+  }
+}
+
+/// Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+/// undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+// local
+// !unique: vis: !map, seen: !map
+[[nodiscard]] AlVal xa_air_shake_scan_u(auto stk, auto work, auto funs, AlMap vis, AlMap seen, int64_t stop_at) {
+  if (al_is_null(stk)) {
+    return xa_air_shake_bfs_u(work, funs, vis, seen, stop_at);
+  } else {
+    const auto expr = al_head(stk);
+    const auto rem = al_tail(stk);
+    if (al_is_sym(expr)) {
+      if (al_is_null(expr) || al_has(seen, expr)) {
+        return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at);
+      } else {
+        const auto nm = al_str(expr);
+        const AlMap ns = al_put(seen, expr, true); // !unique
+        if (al_truthy(xa_sb_has_p(nm, funs)) && (!(al_has(vis, nm)))) {
+          return xa_air_shake_scan_u(rem, al_cons(nm, work), funs, al_put(vis, nm, true), ns, stop_at);
+        } else {
+          return xa_air_shake_scan_u(rem, work, funs, vis, ns, stop_at);
+        }
+      }
+    } else if (!al_is_pair(expr)) {
+      return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at);
+    } else {
+      const auto hd = al_head(expr);
+      const auto args = al_tail(expr);
+      if (!al_is_sym(hd)) {
+        return xa_air_shake_scan_u(xa_air_shake_push_all(expr, rem), work, funs, vis, seen, stop_at);
+      } else if (al_eq(hd, al_sym("quote")) || al_eq(hd, al_sym("__xa_vec_lit"))) {
+        return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at);
+      } else if (al_eq(hd, al_sym("__xa_ffi_cb")) && al_is_pair(args) && al_is_str(al_head(args))) {
+        const auto nm = al_head(args);
+        if (al_truthy(xa_sb_has_p(nm, funs)) && (!(al_has(vis, nm)))) {
+          return xa_air_shake_scan_u(rem, al_cons(nm, work), funs, al_put(vis, nm, true), seen, stop_at);
+        } else {
+          return xa_air_shake_scan_u(rem, work, funs, vis, seen, stop_at);
+        }
+      } else if (al_eq(hd, al_sym("__xa_uniq"))) {
+        return xa_air_shake_scan_u(
+          al_if(al_is_pair(al_tail(args)), [&]() { return al_cons(al_nth(int64_t{1}, args), rem); }, [&]() { return rem; }),
+          work,
+          funs,
+          vis,
+          seen,
+          stop_at
+        );
+      } else if (al_eq(hd, al_sym("case"))) {
+        return xa_air_shake_scan_u(
+          al_cons(al_head(args), xa_air_shake_push_case(al_tail(args), rem)),
+          work,
+          funs,
+          vis,
+          seen,
+          stop_at
+        );
+      } else if (al_eq(hd, al_sym("let")) || al_eq(hd, al_sym("let*"))) {
+        return xa_air_shake_scan_u(
+          xa_air_shake_push_all(al_tail(args), xa_air_shake_push_let_rhss(al_head(args), rem)),
+          work,
+          funs,
+          vis,
+          seen,
+          stop_at
+        );
+      } else if (al_eq(hd, al_sym("mv-let"))) {
+        return xa_air_shake_scan_u(
+          xa_air_shake_push_all(al_tail(args), rem),
+          work,
+          funs,
+          vis,
+          seen,
+          stop_at
+        );
+      } else if (al_eq(hd, al_sym("lambda"))) {
+        return xa_air_shake_scan_u(
+          xa_air_shake_push_all(al_nth(int64_t{4}, xa_parse_lambda_hdr(args)), rem),
+          work,
+          funs,
+          vis,
+          seen,
+          stop_at
+        );
+      } else if (al_eq(hd, al_sym("cond"))) {
+        return xa_air_shake_scan_u(xa_air_shake_push_cond(args, rem), work, funs, vis, seen, stop_at);
+      } else {
+        const auto s1 = xa_air_shake_push_all(args, rem);
+        if (al_is_null(hd) || al_has(seen, hd)) {
+          return xa_air_shake_scan_u(s1, work, funs, vis, seen, stop_at);
+        } else {
+          const auto nm = al_str(hd);
+          const AlMap ns = al_put(seen, hd, true); // !unique
+          if (al_truthy(xa_sb_has_p(nm, funs)) && (!(al_has(vis, nm)))) {
+            return xa_air_shake_scan_u(s1, al_cons(nm, work), funs, al_put(vis, nm, true), ns, stop_at);
+          } else {
+            return xa_air_shake_scan_u(s1, work, funs, vis, ns, stop_at);
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
+// local
+// !unique: vis: !map
+[[nodiscard]] AlVal xa_air_shake_seed2_u(auto names1, auto names2, auto tops, auto funs, AlMap vis, auto work, int64_t stop_at) {
+  if (al_is_pair(names1)) {
+    const auto nm = al_head(names1);
+    if (al_truthy(xa_sb_has_p(nm, funs)) && (!(al_has(vis, nm)))) {
+      return xa_air_shake_seed2_u(
+        al_tail(names1),
+        names2,
+        tops,
+        funs,
+        al_put(vis, nm, true),
+        al_cons(nm, work),
+        stop_at
+      );
+    } else {
+      return xa_air_shake_seed2_u(al_tail(names1), names2, tops, funs, vis, work, stop_at);
+    }
+  } else if (al_is_pair(names2)) {
+    const auto nm = al_head(names2);
+    if (al_truthy(xa_sb_has_p(nm, funs)) && (!(al_has(vis, nm)))) {
+      return xa_air_shake_seed2_u(
+        nullptr,
+        al_tail(names2),
+        tops,
+        funs,
+        al_put(vis, nm, true),
+        al_cons(nm, work),
+        stop_at
+      );
+    } else {
+      return xa_air_shake_seed2_u(nullptr, al_tail(names2), tops, funs, vis, work, stop_at);
+    }
+  } else {
+    return xa_air_shake_scan_u(tops, work, funs, vis, {}, stop_at);
+  }
+}
+
+/// BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`).
+// local
+// !unique: vis: !map, seen: !map
+[[nodiscard]] AlVal xa_air_shake_bfs_u(auto work, auto funs, AlMap vis, AlMap seen, int64_t stop_at) {
+  if ((stop_at > int64_t{0}) && (al_len(vis) == stop_at)) {
+    return nullptr;
+  } else if (al_is_null(work)) {
+    return vis;
+  } else {
+    const auto frec = xa_sb_get_val(al_head(work), funs);
+    if (al_is_null(frec)) {
+      return xa_air_shake_bfs_u(al_tail(work), funs, vis, seen, stop_at);
+    } else {
+      return xa_air_shake_scan_u(al_nth(int64_t{3}, frec), al_tail(work), funs, vis, seen, stop_at);
+    }
+  }
+}
+
+/// Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner.
+// local
+[[nodiscard]] AlVal xa_air_shake_finish_u(auto mod, auto roots, auto std_roots) {
+  const auto funs = xa_cmod_xcmfuns(mod);
+  if (al_is_null(funs)) {
+    return mod;
+  } else {
+    const auto names = xa_cmod_xcmfunord(mod);
+    const auto vis = xa_air_shake_seed2_u(
+      std_roots,
+      roots,
+      xa_cmod_xcmtops(mod),
+      funs,
+      {},
+      nullptr,
+      al_len(funs)
+    );
+    if (al_is_null(vis)) {
+      return mod;
+    } else {
+      const auto kept = xa_shake_filter_ord(names, vis, nullptr);
+      const auto v = al_tail(al_tail(al_tail(mod)));
+      return xa_cmod_with_v(mod, al_put(v, int64_t{1}, kept));
+    }
   }
 }
 

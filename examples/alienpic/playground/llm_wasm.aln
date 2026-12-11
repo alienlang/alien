@@ -1,15 +1,14 @@
 ;;; examples/alienpic/playground/llm_wasm.aln -- Browser wasm32-web KV-Cached Mini-GPT Agentic LLM
 ;;; Pure-Alien (--caps none) Pre-Norm RMSNorm + NeoX Half-Split RoPE + SwiGLU Causal Transformer
-;;; running over dequantized f32-vec weights from ALNM1 kind=2 (q8_row) packs with dynamically sized
-;;; f32-vec KV caches, ml.bpe tokenization, and ml.sampling JSON-constrained decoding.
-;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_llm.wasm
+;;; running over dequantized f32-vec weights from ALNM1 kind=2 (q8_row) packs with flat layer tables,
+;;; precomputed per-position RoPE cos/sin tables, dynamically sized f32-vec KV caches, ml.bpe
+;;; tokenization, ml.sampling JSON-constrained decoding, and exact-byte-keyed ffi-state caching.
+;;; Zero dependency on ml.tensor / ml.ops / ml.nn (Gate A parity runs via native_oracle.aln --llm-parity).
 
 (import result :as res)
 (import crypto :as crypto)
 (import json :as json)
 (import ml.math_pure :as mp)
-(import ml.tensor :as ten)
-(import ml.nn :as nn)
 (import ml.bpe :as bpe)
 (import ml.sampling :as samp)
 (import alnm_codec :as alnm)
@@ -29,15 +28,111 @@
   (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}"))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Flat f32-vec Math Primitives (RMSNorm, MatVec, NeoX RoPE, SwiGLU, Attention)
+;; 1. Pre-Unpacked Layer Weights, RoPE Inverse Frequencies & Exact-Key Cache
 ;; ---------------------------------------------------------------------------
 
-;; Compute dot product of w[w-off..w-off+n) and x[x-off..x-off+n) accumulated in f64.
+;; Pre-unpacked f32-vec weights for one Transformer block (zero per-token string cat/HAMT lookups).
+(struct BlockWeights
+  (norm1 f32-vec)
+  (wq f32-vec)
+  (wk f32-vec)
+  (wv f32-vec)
+  (wo f32-vec)
+  (norm2 f32-vec)
+  (w-gate f32-vec)
+  (w-up f32-vec)
+  (w-down f32-vec))
+
+;; Pre-unpacked Mini-GPT configuration, flat block vector, and precomputed RoPE inverse frequencies.
+(struct ModelWeights
+  (vocab-size i64)
+  (d-model i64)
+  (n-layers i64)
+  (n-heads i64)
+  (d-ff i64)
+  (max-seq i64)
+  (eos-id i64)
+  (eps f64)
+  (inv-freqs f64-vec)
+  (tok-emb f32-vec)
+  (ln-f f32-vec)
+  (lm-head f32-vec)
+  (blocks (vec BlockWeights)))
+
+;; Immutable GC-rooted cache entry keyed by exact pack_b64 byte equality (zero mutable KV state).
+(struct LlmCache
+  (pack-b64 str)
+  (weights ModelWeights)
+  (tok bpe/BpeTokenizer)
+  (json-gs (? samp/GrammarState)))
+
+;; Precompute NeoX RoPE inverse frequencies inv_freq[i] = base^(-2*i / dh) for i in [0..half).
+(def- build-inv-freqs ((i i64) (half i64) (dh i64) (base f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i half)
+    out
+    (let ((f (mp/pow base (f64/ (f64 (fx* -2 i)) (f64 dh)))))
+      (build-inv-freqs (fx+ i 1) half dh base (f64-vec-set out i f)))))
+
+;; Unpack blocks [li..nl) from validated ALNM1 tensor map into a flat list of BlockWeights.
+(def- unpack-blocks ((ts (map str alnm/AlnmTensor)) (li i64) (nl i64) (acc (list BlockWeights)))
+  -> (vec BlockWeights)
+  (if (fx>= li nl)
+    (apply vec (reverse acc))
+    (let* ((p (cat "blocks." (str li)))
+           (bw (make-blockweights
+                 (alnm/alnmtensor-data (get ts (cat p ".norm1.w")))
+                 (alnm/alnmtensor-data (get ts (cat p ".attn.wq")))
+                 (alnm/alnmtensor-data (get ts (cat p ".attn.wk")))
+                 (alnm/alnmtensor-data (get ts (cat p ".attn.wv")))
+                 (alnm/alnmtensor-data (get ts (cat p ".attn.wo")))
+                 (alnm/alnmtensor-data (get ts (cat p ".norm2.w")))
+                 (alnm/alnmtensor-data (get ts (cat p ".mlp.w_gate")))
+                 (alnm/alnmtensor-data (get ts (cat p ".mlp.w_up")))
+                 (alnm/alnmtensor-data (get ts (cat p ".mlp.w_down"))))))
+      (unpack-blocks ts (fx+ li 1) nl (cons bw acc)))))
+
+;; Build flat ModelWeights from an already-validated ALNM1 kind=2 pack.
+(def- build-model-weights ((pk alnm/AlnmPack)) -> ModelWeights
+  (let* ((meta (alnm/alnmpack-meta pk))
+         (ts (alnm/alnmpack-tensors pk))
+         (v (json/json-get-int meta "vocab_size" 512))
+         (d (json/json-get-int meta "d_model" 128))
+         (nl (json/json-get-int meta "n_layers" 4))
+         (nh (json/json-get-int meta "n_heads" 4))
+         (dff (json/json-get-int meta "d_ff" 256))
+         (ms (json/json-get-int meta "max_seq" 160))
+         (eos-id (json/json-get-int meta "eos_id" 511))
+         (rb (let ((r0 (get-or meta "rope_base" 10000.0))) (if (f64p r0) r0 (f64 r0))))
+         (ep (let ((e0 (get-or meta "eps" 0.00001))) (if (f64p e0) e0 (f64 e0))))
+         (dh (fx/ d nh))
+         (half (fx/ dh 2))
+         (ifreqs (build-inv-freqs 0 half dh rb (f64-vec-make half 0.0)))
+         (blks (unpack-blocks ts 0 nl nil)))
+    (make-modelweights v d nl nh dff ms eos-id ep ifreqs
+      (alnm/alnmtensor-data (get ts "tok_emb"))
+      (alnm/alnmtensor-data (get ts "ln_f.w"))
+      (alnm/alnmtensor-data (get ts "lm_head.w"))
+      blks)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Flat f32-vec Math Primitives (RMSNorm, MatVec, NeoX RoPE, SwiGLU, Attention)
+;; ---------------------------------------------------------------------------
+
+;; Compute dot product of w[w-off..w-off+n) and x[x-off..x-off+n) accumulated in f64 (4x unrolled).
 (def- dot-f32 ((w f32-vec) (w-off i64) (x f32-vec) (x-off i64) (i i64) (n i64) (acc f64)) -> f64
-  (if (fx>= i n)
-    acc
-    (dot-f32 w w-off x x-off (fx+ i 1) n
-      (f64+ acc (f64* (f32-vec-ref w (fx+ w-off i)) (f32-vec-ref x (fx+ x-off i)))))))
+  (cond
+    ((fx<= (fx+ i 4) n)
+     (let* ((wi (fx+ w-off i))
+            (xi (fx+ x-off i))
+            (a1 (f64+ acc (f64* (f32-vec-ref w wi) (f32-vec-ref x xi))))
+            (a2 (f64+ a1 (f64* (f32-vec-ref w (fx+ wi 1)) (f32-vec-ref x (fx+ xi 1)))))
+            (a3 (f64+ a2 (f64* (f32-vec-ref w (fx+ wi 2)) (f32-vec-ref x (fx+ xi 2)))))
+            (a4 (f64+ a3 (f64* (f32-vec-ref w (fx+ wi 3)) (f32-vec-ref x (fx+ xi 3))))))
+       (dot-f32 w w-off x x-off (fx+ i 4) n a4)))
+    ((fx< i n)
+     (dot-f32 w w-off x x-off (fx+ i 1) n
+       (f64+ acc (f64* (f32-vec-ref w (fx+ w-off i)) (f32-vec-ref x (fx+ x-off i))))))
+    (t acc)))
 
 ;; Matrix-vector multiply y[r] = dot(W[r, 0..in-d), x[0..in-d)) for W stored as [out-d, in-d].
 (def- matvec-loop ((w f32-vec) (x f32-vec) (r i64) (out-d i64) (in-d i64) (out !f32-vec)) -> f32-vec
@@ -84,30 +179,38 @@
            (sv (mp/silu gv)))
       (swiglu-loop g u (fx+ i 1) n (f32-vec-set out i (f64* sv (f32-vec-ref u i)))))))
 
-;; Apply NeoX half-split RoPE in-place on one head slice x[h-off..h-off+dh) at token position pos.
-(def- rope-head-loop ((x f32-vec) (h-off i64) (i i64) (half i64) (dh i64) (pos f64) (base f64)
+;; Precompute per-position NeoX RoPE (cos-vec . sin-vec) once for all layers & heads at token pos.
+(def- precompute-rope-pos ((ifreqs f64-vec) (pos f64) (i i64) (half i64)
+                           (cv !f64-vec) (sv !f64-vec)) -> (pair f64-vec f64-vec)
+  (if (fx>= i half)
+    (cons cv sv)
+    (let* ((ang (f64* pos (f64-vec-ref ifreqs i)))
+           (cs (mp/cos ang))
+           (sn (mp/sin ang)))
+      (precompute-rope-pos ifreqs pos (fx+ i 1) half (f64-vec-set cv i cs) (f64-vec-set sv i sn)))))
+
+;; Apply precomputed NeoX half-split RoPE on one head slice x[h-off..h-off+dh).
+(def- rope-head-loop ((x f32-vec) (h-off i64) (i i64) (half i64) (cv f64-vec) (sv f64-vec)
                       (out !f32-vec)) -> !f32-vec
   (if (fx>= i half)
     out
-    (let* ((exp-p (f64/ (f64 (fx* -2 i)) (f64 dh)))
-           (freq (mp/pow base exp-p))
-           (ang (f64* pos freq))
-           (cs (mp/cos ang))
-           (sn (mp/sin ang))
+    (let* ((cs (f64-vec-ref cv i))
+           (sn (f64-vec-ref sv i))
            (x0 (f32-vec-ref x (fx+ h-off i)))
            (x1 (f32-vec-ref x (fx+ h-off (fx+ i half))))
            (y0 (f64- (f64* x0 cs) (f64* x1 sn)))
            (y1 (f64+ (f64* x0 sn) (f64* x1 cs)))
            ((o1 !f32-vec) (f32-vec-set out (fx+ h-off i) y0))
            ((o2 !f32-vec) (f32-vec-set o1 (fx+ h-off (fx+ i half)) y1)))
-      (rope-head-loop x h-off (fx+ i 1) half dh pos base o2))))
+      (rope-head-loop x h-off (fx+ i 1) half cv sv o2))))
 
-;; Apply NeoX half-split RoPE across all n-heads of vector x[0..d).
-(def- rope-all-heads ((x f32-vec) (h i64) (nh i64) (dh i64) (pos f64) (base f64) (out !f32-vec)) -> f32-vec
+;; Apply precomputed NeoX half-split RoPE across all n-heads of vector x[0..d).
+(def- rope-all-heads ((x f32-vec) (h i64) (nh i64) (dh i64) (half i64)
+                      (cv f64-vec) (sv f64-vec) (out !f32-vec)) -> f32-vec
   (if (fx>= h nh)
     out
-    (let (((o1 !f32-vec) (rope-head-loop x (fx* h dh) 0 (fx/ dh 2) dh pos base out)))
-      (rope-all-heads x (fx+ h 1) nh dh pos base o1))))
+    (let (((o1 !f32-vec) (rope-head-loop x (fx* h dh) 0 half cv sv out)))
+      (rope-all-heads x (fx+ h 1) nh dh half cv sv o1))))
 
 ;; Build a pvec of n empty f32-vecs for O(1) slot-indexed KV caching.
 (def- make-kv-pvec ((n i64) (z f32-vec) (acc (pvec f32-vec))) -> (pvec f32-vec)
@@ -166,7 +269,7 @@
       (attn-all-heads q kc vc layer-slot (fx+ h 1) nh dh pos scale o1))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Full KV-Cached Mini-GPT Single-Token Forward Step
+;; 3. Full KV-Cached Mini-GPT Single-Token Forward Step
 ;; ---------------------------------------------------------------------------
 
 ;; Bundle holding active KV cache slot vectors (n_layers * max_seq slots) and current hidden vector.
@@ -175,58 +278,61 @@
   (kc (pvec f32-vec))
   (vc (pvec f32-vec)))
 
-;; Run one KV-cached Transformer block li at token position pos.
-(def- run-block ((ts (map str alnm/AlnmTensor)) (li i64) (d i64) (nh i64) (dff i64) (max-seq i64)
-                 (rope-base f64) (eps f64) (pos i64) (st StepState)) -> StepState
-  (let* ((p (cat "blocks." (str li)))
+;; Run one KV-cached Transformer block li at token position pos using precomputed RoPE cos/sin.
+(def- run-block ((mw ModelWeights) (li i64) (cv f64-vec) (sv f64-vec) (scale f64) (pos i64)
+                 (st StepState)) -> StepState
+  (let* ((bw (at (modelweights-blocks mw) li))
+         (d (modelweights-d-model mw))
+         (nh (modelweights-n-heads mw))
+         (dff (modelweights-d-ff mw))
+         (ms (modelweights-max-seq mw))
+         (eps (modelweights-eps mw))
          (x0 (stepstate-x st))
          (dh (fx/ d nh))
-         (layer-slot (fx* li max-seq))
+         (half (fx/ dh 2))
+         (layer-slot (fx* li ms))
          (slot (fx+ layer-slot pos))
-         (h1 (rmsnorm-vec x0 (alnm/alnmtensor-data (get ts (cat p ".norm1.w"))) d eps))
-         (q0 (matvec (alnm/alnmtensor-data (get ts (cat p ".attn.wq"))) h1 d d))
-         (k0 (matvec (alnm/alnmtensor-data (get ts (cat p ".attn.wk"))) h1 d d))
-         (v0 (matvec (alnm/alnmtensor-data (get ts (cat p ".attn.wv"))) h1 d d))
-         (qr (rope-all-heads q0 0 nh dh (f64 pos) rope-base (f32-vec-make d 0.0)))
-         (kr (rope-all-heads k0 0 nh dh (f64 pos) rope-base (f32-vec-make d 0.0)))
+         (h1 (rmsnorm-vec x0 (blockweights-norm1 bw) d eps))
+         (q0 (matvec (blockweights-wq bw) h1 d d))
+         (k0 (matvec (blockweights-wk bw) h1 d d))
+         (v0 (matvec (blockweights-wv bw) h1 d d))
+         (qr (rope-all-heads q0 0 nh dh half cv sv (f32-vec-make d 0.0)))
+         (kr (rope-all-heads k0 0 nh dh half cv sv (f32-vec-make d 0.0)))
          (kc1 (pvec-set (stepstate-kc st) slot kr))
          (vc1 (pvec-set (stepstate-vc st) slot v0))
-         (scale (mp/rsqrt (f64 dh)))
          (att (attn-all-heads qr kc1 vc1 layer-slot 0 nh dh pos scale (f32-vec-make d 0.0)))
-         (ao (matvec (alnm/alnmtensor-data (get ts (cat p ".attn.wo"))) att d d))
+         (ao (matvec (blockweights-wo bw) att d d))
          (x1 (add-vec-loop x0 ao 0 d (f32-vec-make d 0.0)))
-         (h2 (rmsnorm-vec x1 (alnm/alnmtensor-data (get ts (cat p ".norm2.w"))) d eps))
-         (mg (matvec (alnm/alnmtensor-data (get ts (cat p ".mlp.w_gate"))) h2 dff d))
-         (mu (matvec (alnm/alnmtensor-data (get ts (cat p ".mlp.w_up"))) h2 dff d))
-         (ms (swiglu-loop mg mu 0 dff (f32-vec-make dff 0.0)))
-         (mo (matvec (alnm/alnmtensor-data (get ts (cat p ".mlp.w_down"))) ms d dff))
+         (h2 (rmsnorm-vec x1 (blockweights-norm2 bw) d eps))
+         (mg (matvec (blockweights-w-gate bw) h2 dff d))
+         (mu (matvec (blockweights-w-up bw) h2 dff d))
+         (msw (swiglu-loop mg mu 0 dff (f32-vec-make dff 0.0)))
+         (mo (matvec (blockweights-w-down bw) msw d dff))
          (x2 (add-vec-loop x1 mo 0 d (f32-vec-make d 0.0))))
     (make-stepstate x2 kc1 vc1)))
 
 ;; Run blocks [li..nl) sequentially.
-(def- run-blocks-loop ((ts (map str alnm/AlnmTensor)) (li i64) (nl i64) (d i64) (nh i64) (dff i64)
-                       (max-seq i64) (rb f64) (eps f64) (pos i64) (st StepState)) -> StepState
+(def- run-blocks-loop ((mw ModelWeights) (li i64) (nl i64) (cv f64-vec) (sv f64-vec)
+                       (scale f64) (pos i64) (st StepState)) -> StepState
   (if (fx>= li nl)
     st
-    (run-blocks-loop ts (fx+ li 1) nl d nh dff max-seq rb eps pos
-      (run-block ts li d nh dff max-seq rb eps pos st))))
+    (run-blocks-loop mw (fx+ li 1) nl cv sv scale pos (run-block mw li cv sv scale pos st))))
 
 ;; Run one KV-cached forward step for token tid at position pos, returning (logits-f32-vec . updated-StepState).
-(def- kv-step-token ((meta (map str any)) (ts (map str alnm/AlnmTensor)) (tid i64) (pos i64)
+(def- kv-step-token ((mw ModelWeights) (tid i64) (pos i64)
                      (kc (pvec f32-vec)) (vc (pvec f32-vec))) -> (pair f32-vec StepState)
-  (let* ((v (json/json-get-int meta "vocab_size" 512))
-         (d (json/json-get-int meta "d_model" 128))
-         (nl (json/json-get-int meta "n_layers" 4))
-         (nh (json/json-get-int meta "n_heads" 4))
-         (dff (json/json-get-int meta "d_ff" 256))
-         (ms (json/json-get-int meta "max_seq" 160))
-         (rb (let ((r0 (get-or meta "rope_base" 10000.0))) (if (f64p r0) r0 (f64 r0))))
-         (ep (let ((e0 (get-or meta "eps" 0.00001))) (if (f64p e0) e0 (f64 e0))))
-         (emb (alnm/alnmtensor-data (get ts "tok_emb")))
-         (x0 (embed-lookup-loop emb (fx* tid d) 0 d (f32-vec-make d 0.0)))
-         (st1 (run-blocks-loop ts 0 nl d nh dff ms rb ep pos (make-stepstate x0 kc vc)))
-         (xf (rmsnorm-vec (stepstate-x st1) (alnm/alnmtensor-data (get ts "ln_f.w")) d ep))
-         (logits (matvec (alnm/alnmtensor-data (get ts "lm_head.w")) xf v d)))
+  (let* ((v (modelweights-vocab-size mw))
+         (d (modelweights-d-model mw))
+         (nl (modelweights-n-layers mw))
+         (dh (fx/ d (modelweights-n-heads mw)))
+         (half (fx/ dh 2))
+         (scale (mp/rsqrt (f64 dh)))
+         (rc (precompute-rope-pos (modelweights-inv-freqs mw) (f64 pos) 0 half
+               (f64-vec-make half 0.0) (f64-vec-make half 0.0)))
+         (x0 (embed-lookup-loop (modelweights-tok-emb mw) (fx* tid d) 0 d (f32-vec-make d 0.0)))
+         (st1 (run-blocks-loop mw 0 nl (car rc) (cdr rc) scale pos (make-stepstate x0 kc vc)))
+         (xf (rmsnorm-vec (stepstate-x st1) (modelweights-ln-f mw) d (modelweights-eps mw)))
+         (logits (matvec (modelweights-lm-head mw) xf v d)))
     (cons logits st1)))
 
 ;; Convert f32-vec logits into a list of f64 clamped to [-80, 80] for stable sampling.
@@ -243,7 +349,7 @@
       (logits-to-list v (fx- i 1) (cons c acc)))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. BPE Tokenizer Construction & Autoregressive KV-Cached Decode Loop
+;; 4. BPE Tokenizer, Exact-Byte-Keyed Cache & Autoregressive KV-Cached Decode
 ;; ---------------------------------------------------------------------------
 
 ;; Convert JSON bpe_merges vec [[l, r], ...] into list of (pair i64 i64).
@@ -269,20 +375,52 @@
 (def- vocab-str-list ((inv (map i64 str)) (i i64) (v i64) (acc (list str))) -> (list str)
   (if (fx>= i v) (reverse acc) (vocab-str-list inv (fx+ i 1) v (cons (get-or inv i "") acc))))
 
+;; Resolve LlmCache for pb64: exact-byte hit returns cached immutable weights/tokenizer/grammar;
+;; any mismatch runs full fail-closed base64 + ALNM1 kind=2 validation without poisoning cache.
+(def- resolve-llm-cache ((pb64 str) (need-json bool) (wrong-kind-msg str)) -> (res/Result LlmCache str) !ffi
+  (let ((cur (ffi-state-get)))
+    (if (and (llmcache-p cur) (equal (llmcache-pack-b64 cur) pb64))
+      (if (and need-json (null (llmcache-json-gs cur)))
+        (let* ((mw (llmcache-weights cur))
+               (tok (llmcache-tok cur))
+               (vlist (vocab-str-list (bpe/bpetokenizer-inv-vocab tok) 0 (modelweights-vocab-size mw) nil))
+               (gr (samp/grammar-json-init vlist (modelweights-eos-id mw) 1 4 24 6))
+               (gs (if (eq (car gr) 'ok) (cdr gr) nil))
+               (next (make-llmcache pb64 mw tok gs)))
+          (ffi-state-set next)
+          (res/Ok next))
+        (res/Ok cur))
+      (match (crypto/base64-decode pb64)
+        ((res/Err e) (res/Err e))
+        ((res/Ok raw-pk)
+         (match (alnm/alnm-decode-minigpt raw-pk wrong-kind-msg)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok pk)
+            (let* ((mw (build-model-weights pk))
+                   (tok (build-tok-from-meta (alnm/alnmpack-meta pk)))
+                   (gs (if need-json
+                         (let* ((vlist (vocab-str-list (bpe/bpetokenizer-inv-vocab tok) 0 (modelweights-vocab-size mw) nil))
+                                (gr (samp/grammar-json-init vlist (modelweights-eos-id mw) 1 4 24 6)))
+                           (if (eq (car gr) 'ok) (cdr gr) nil))
+                         nil))
+                   (next (make-llmcache pb64 mw tok gs)))
+              (ffi-state-set next)
+              (res/Ok next)))))))))
+
 ;; Take at most k tokens from list.
 (def- take-toks ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
   (if (or (null xs) (fx<= k 0)) (reverse acc) (take-toks (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
 ;; Prefill KV cache over prompt tokens [0..len-1], returning (last-logits . StepState).
-(def- prefill-loop ((meta (map str any)) (ts (map str alnm/AlnmTensor)) (toks (list i64))
+(def- prefill-loop ((mw ModelWeights) (toks (list i64))
                     (pos i64) (kc (pvec f32-vec)) (vc (pvec f32-vec))) -> (pair f32-vec StepState)
-  (let ((r (kv-step-token meta ts (car toks) pos kc vc)))
+  (let ((r (kv-step-token mw (car toks) pos kc vc)))
     (if (null (cdr toks))
       r
-      (prefill-loop meta ts (cdr toks) (fx+ pos 1) (stepstate-kc (cdr r)) (stepstate-vc (cdr r))))))
+      (prefill-loop mw (cdr toks) (fx+ pos 1) (stepstate-kc (cdr r)) (stepstate-vc (cdr r))))))
 
 ;; Autoregressive KV-cached decode loop with JSON grammar constraint and strict gen_cap / max_seq truncation.
-(def- decode-loop ((meta (map str any)) (ts (map str alnm/AlnmTensor)) (scfg samp/SamplingConfig)
+(def- decode-loop ((mw ModelWeights) (scfg samp/SamplingConfig)
                    (eos-id i64) (max-seq i64) (use-json bool) (gs (? samp/GrammarState))
                    (logits f32-vec) (pos i64) (step i64) (gen-cap i64)
                    (st StepState) (seen (map i64 i64)) (out-toks (list i64)))
@@ -312,80 +450,83 @@
                           nil)))
               (if (or (fx>= next-step gen-cap) (fx>= next-pos max-seq))
                 (cons "truncated" (reverse next-out))
-                (let ((nr (kv-step-token meta ts tok next-pos (stepstate-kc st) (stepstate-vc st))))
-                  (decode-loop meta ts scfg eos-id max-seq use-json gs2 (car nr)
+                (let ((nr (kv-step-token mw tok next-pos (stepstate-kc st) (stepstate-vc st))))
+                  (decode-loop mw scfg eos-id max-seq use-json gs2 (car nr)
                     next-pos next-step gen-cap (cdr nr) seen2 next-out))))))))))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Gate A Parity Helper (KV-Cached Logits vs ml.nn/minigpt-forward)
+;; 5. Gate A Logit Evaluator (Cross-Target Parity vs Native ml.nn/minigpt-forward)
 ;; ---------------------------------------------------------------------------
 
-;; Convert raw f32-vec directly to f64 list with zero clamping for exact Gate A parity checks.
-(def- f32-vec-to-raw-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
-  (if (fx< i 0) acc (f32-vec-to-raw-list v (fx- i 1) (cons (f32-vec-ref v i) acc))))
-
-;; Convert ALNM1 AlnmTensor map into ml.tensor/Tensor map with identical unclamped weights.
-(def- alnm-to-ml-tensors ((ks (list str)) (ts (map str alnm/AlnmTensor)) (acc (map str ten/Tensor)))
-  -> (map str ten/Tensor)
-  (if (null ks)
-    acc
-    (let* ((k (car ks))
-           (t0 (get ts k))
-           (fv (alnm/alnmtensor-data t0))
-           (vs (f32-vec-to-raw-list fv (fx- (f32-vec-len fv) 1) nil))
-           (tn (ten/tensor-from-f32-list (alnm/alnmtensor-dims t0) vs)))
-      (alnm-to-ml-tensors (cdr ks) ts (put acc k tn)))))
-
-;; Run KV-cached step over token list collecting raw unclamped flat logits at every position 0..T-1.
-(def- kv-all-logits-loop ((meta (map str any)) (ts (map str alnm/AlnmTensor)) (toks (list i64))
-                          (pos i64) (kc (pvec f32-vec)) (vc (pvec f32-vec)) (acc (list f64))) -> (list f64)
-  (if (null toks)
-    acc
-    (let* ((r (kv-step-token meta ts (car toks) pos kc vc))
-           (ll (f32-vec-to-raw-list (car r) (fx- (f32-vec-len (car r)) 1) nil)))
-      (kv-all-logits-loop meta ts (cdr toks) (fx+ pos 1)
-        (stepstate-kc (cdr r)) (stepstate-vc (cdr r)) (append acc ll)))))
-
-;; Strict max absolute difference verifying equal lengths and finite values on every element.
-(def- max-abs-diff-strict ((a (list f64)) (b (list f64)) (hi f64)) -> (res/Result f64 str)
+;; Verify every float in f32-vec v[i..n) is finite (rejects NaN/Inf before JSON serialization).
+(def- f32-vec-all-finite-p ((v f32-vec) (i i64) (n i64)) -> bool
   (cond
-    ((and (null a) (null b)) (res/Ok hi))
-    ((or (null a) (null b)) (res/Err "llm_parity_check: output length mismatch"))
-    (t
-     (let ((x (car a)) (y (car b)))
-       (if (or (not (alnm/f32-finite-p x)) (not (alnm/f32-finite-p y)))
-         (res/Err "llm_parity_check: non-finite logit encountered")
-         (let* ((d0 (f64- x y))
-                (ad (if (f64< d0 0.0) (f64- 0.0 d0) d0)))
-           (max-abs-diff-strict (cdr a) (cdr b) (if (f64> ad hi) ad hi))))))))
+    ((fx>= i n) t)
+    ((not (alnm/f32-finite-p (f32-vec-ref v i))) nil)
+    (t (f32-vec-all-finite-p v (fx+ i 1) n))))
+
+;; Append raw unclamped finite f32-vec elements as JSON numbers into sb.
+(def- push-f32-json ((v f32-vec) (i i64) (n i64) (first bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (str (f32-vec-ref v i)))))
+      (push-f32-json v (fx+ i 1) n nil s2))))
+
+;; Run KV-cached step over token list emitting raw unclamped flat logits across pos = 0..T-1 (nil if non-finite).
+(def- kv-all-logits-json ((mw ModelWeights) (toks (list i64)) (pos i64)
+                          (kc (pvec f32-vec)) (vc (pvec f32-vec))
+                          (first bool) (sb !strbuf)) -> (? str)
+  (if (null toks)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (let* ((r (kv-step-token mw (car toks) pos kc vc))
+           (lv (car r))
+           (st (cdr r))
+           (n (f32-vec-len lv)))
+      (if (not (f32-vec-all-finite-p lv 0 n))
+        nil
+        (let (((sb1 !strbuf) (push-f32-json lv 0 n first sb)))
+          (kv-all-logits-json mw (cdr toks) (fx+ pos 1) (stepstate-kc st) (stepstate-vc st)
+            (and first (fx= n 0)) sb1))))))
+
+;; Validate JSON token_ids vec has 1..max_seq integer IDs in [0, vocab_size).
+(def- valid-token-ids-p ((v any) (i i64) (n i64) (vocab i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fixnump (at v i))) nil)
+    ((or (fx< (at v i) 0) (fx>= (at v i) vocab)) nil)
+    (t (valid-token-ids-p v (fx+ i 1) n vocab))))
+
+;; Extract integer list from JSON vec.
+(def- jvec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (jvec-ints v (fx+ i 1) n (cons (at v i) acc))))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Exported C-ABI Entrypoints for playground_llm_worker.mjs
+;; 6. Exported C-ABI Entrypoints for playground_llm_worker.mjs
 ;; ---------------------------------------------------------------------------
 
 ;; Validate an ALNM1 kind=2 (minigpt_q8) binary pack and return config summary JSON.
 (def llm-validate-pack ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
-    (match (alnm/alnm-decode (ffi-read-str in-ptr in-len))
+    (match (alnm/alnm-decode-minigpt (ffi-read-str in-ptr in-len)
+             "llm_validate_pack: expected ALNM1 kind=2 (minigpt_q8)")
       ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
       ((res/Ok pk)
-       (if (not (fx= (alnm/alnmpack-kind pk) (alnm/ALNM-KIND-MINIGPT)))
-         (write-out (err-json "llm_validate_pack: expected ALNM1 kind=2 (minigpt_q8)") out-buf out-cap)
-         (let* ((meta (alnm/alnmpack-meta pk))
-                (ms (json/json-get-int meta "max_seq" 160))
-                (pcap (fx/ (fx* ms 6) 10))
-                (gcap (fx- ms pcap)))
-           (write-out
-             (cat "{\"ok\":true,\"kind\":2,\"vocab_size\":" (str (json/json-get-int meta "vocab_size" 0))
-                  ",\"d_model\":" (str (json/json-get-int meta "d_model" 0))
-                  ",\"n_layers\":" (str (json/json-get-int meta "n_layers" 0))
-                  ",\"n_heads\":" (str (json/json-get-int meta "n_heads" 0))
-                  ",\"max_seq\":" (str ms)
-                  ",\"prompt_cap\":" (str pcap)
-                  ",\"gen_cap\":" (str gcap)
-                  ",\"eos_id\":" (str (json/json-get-int meta "eos_id" 0)) "}")
-             out-buf out-cap)))))))
+       (let* ((meta (alnm/alnmpack-meta pk))
+              (ms (json/json-get-int meta "max_seq" 160))
+              (pcap (fx/ (fx* ms 6) 10))
+              (gcap (fx- ms pcap)))
+         (write-out
+           (cat "{\"ok\":true,\"kind\":2,\"vocab_size\":" (str (json/json-get-int meta "vocab_size" 0))
+                ",\"d_model\":" (str (json/json-get-int meta "d_model" 0))
+                ",\"n_layers\":" (str (json/json-get-int meta "n_layers" 0))
+                ",\"n_heads\":" (str (json/json-get-int meta "n_heads" 0))
+                ",\"max_seq\":" (str ms)
+                ",\"prompt_cap\":" (str pcap)
+                ",\"gen_cap\":" (str gcap)
+                ",\"eos_id\":" (str (json/json-get-int meta "eos_id" 0)) "}")
+           out-buf out-cap))))))
 
 ;; Run KV-cached Mini-GPT generation on a user prompt with dynamic prompt_cap/gen_cap and optional JSON PDA.
 (def llm-generate ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -401,114 +542,76 @@
                (temp (let ((t0 (get-or obj "temperature" 0.0))) (if (f64p t0) t0 (f64 t0))))
                (seed (json/json-get-int obj "seed" 42))
                (req-max-gen (json/json-get-int obj "max_new_tokens" 0)))
-          (match (crypto/base64-decode pb64)
-            ((res/Err e) (write-out (err-json e) out-buf out-cap))
-            ((res/Ok raw-pk)
-             (match (alnm/alnm-decode raw-pk)
-               ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-               ((res/Ok pk)
-                (if (not (fx= (alnm/alnmpack-kind pk) (alnm/ALNM-KIND-MINIGPT)))
-                  (write-out (err-json "llm_generate: expected kind=2 pack") out-buf out-cap)
-                  (let* ((meta (alnm/alnmpack-meta pk))
-                         (ts (alnm/alnmpack-tensors pk))
-                         (v (json/json-get-int meta "vocab_size" 512))
-                         (d (json/json-get-int meta "d_model" 128))
-                         (nl (json/json-get-int meta "n_layers" 4))
-                         (ms (json/json-get-int meta "max_seq" 160))
-                         (eos-id (json/json-get-int meta "eos_id" 511))
-                         (pcap (fx/ (fx* ms 6) 10))
-                         (gcap0 (fx- ms pcap))
-                         (gcap (if (and (fx> req-max-gen 0) (fx< req-max-gen gcap0)) req-max-gen gcap0))
-                         (tok (build-tok-from-meta meta))
-                         (ptoks0 (bpe/bpe-encode tok prompt))
-                         (ptoks (if (null ptoks0) (list 32) (take-toks ptoks0 pcap nil)))
-                         (n-prompt (len ptoks))
-                         (kv-slots (fx* nl ms))
-                         (zvec (f32-vec-make d 0.0))
-                         (pf (prefill-loop meta ts ptoks 0
-                               (make-kv-pvec kv-slots zvec (pvec-empty))
-                               (make-kv-pvec kv-slots zvec (pvec-empty))))
-                         (scfg (samp/make-samplingconfig temp 20 0.9 0.0 1.0 0.0 0.0 seed (list eos-id) nil))
-                         (gs-opt
-                           (if use-json
-                             (let* ((vlist (vocab-str-list (bpe/bpetokenizer-inv-vocab tok) 0 v nil))
-                                    (gr (samp/grammar-json-init vlist eos-id 1 4 24 6)))
-                               (if (eq (car gr) 'ok) (cdr gr) nil))
-                             nil))
-                         (dres (decode-loop meta ts scfg eos-id ms use-json gs-opt (car pf)
-                                 (fx- n-prompt 1) 0 gcap (cdr pf) (map) nil))
-                         (out-text (bpe/bpe-decode tok (cdr dres))))
-                    (write-out
-                      (cat "{\"ok\":true,\"status\":" (json/quote-str (car dres))
-                           ",\"prompt_tokens\":" (str n-prompt)
-                           ",\"gen_tokens\":" (str (len (cdr dres)))
-                           ",\"prompt_cap\":" (str pcap)
-                           ",\"gen_cap\":" (str gcap)
-                           ",\"max_seq\":" (str ms)
-                           ",\"text\":" (json/quote-str out-text) "}")
-                      out-buf out-cap))))))))))))
+          (match (resolve-llm-cache pb64 use-json "llm_generate: expected kind=2 pack")
+            ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+            ((res/Ok ce)
+             (let* ((mw (llmcache-weights ce))
+                    (tok (llmcache-tok ce))
+                    (d (modelweights-d-model mw))
+                    (nl (modelweights-n-layers mw))
+                    (ms (modelweights-max-seq mw))
+                    (eos-id (modelweights-eos-id mw))
+                    (pcap (fx/ (fx* ms 6) 10))
+                    (gcap0 (fx- ms pcap))
+                    (gcap (if (and (fx> req-max-gen 0) (fx< req-max-gen gcap0)) req-max-gen gcap0))
+                    (ptoks0 (bpe/bpe-encode tok prompt))
+                    (ptoks (if (null ptoks0) (list 32) (take-toks ptoks0 pcap nil)))
+                    (n-prompt (len ptoks))
+                    (kv-slots (fx* nl ms))
+                    (zvec (f32-vec-make d 0.0))
+                    (pf (prefill-loop mw ptoks 0
+                          (make-kv-pvec kv-slots zvec (pvec-empty))
+                          (make-kv-pvec kv-slots zvec (pvec-empty))))
+                    (scfg (samp/make-samplingconfig temp 20 0.9 0.0 1.0 0.0 0.0 seed (list eos-id) nil))
+                    (gs-opt (if use-json (llmcache-json-gs ce) nil))
+                    (dres (decode-loop mw scfg eos-id ms use-json gs-opt (car pf)
+                            (fx- n-prompt 1) 0 gcap (cdr pf) (map) nil))
+                    (out-text (bpe/bpe-decode tok (cdr dres))))
+               (write-out
+                 (cat "{\"ok\":true,\"status\":" (json/quote-str (car dres))
+                      ",\"prompt_tokens\":" (str n-prompt)
+                      ",\"gen_tokens\":" (str (len (cdr dres)))
+                      ",\"prompt_cap\":" (str pcap)
+                      ",\"gen_cap\":" (str gcap)
+                      ",\"max_seq\":" (str ms)
+                      ",\"text\":" (json/quote-str out-text) "}")
+                 out-buf out-cap)))))))))
 
-;; Gate A parity check: compare KV-cached llm_wasm logits against ml.nn/minigpt-forward on identical weights.
-(def llm-parity-check ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+;; Emit raw unclamped KV-cached logits across token_ids for Gate A cross-target parity vs ml.nn/minigpt-forward.
+(def llm-eval-logits ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
     (let ((pr (json/parse-unique (ffi-read-str in-ptr in-len))))
       (if (or (not (car pr)) (not (mapp (cdr pr))))
-        (write-out (err-json "llm_parity_check: invalid JSON") out-buf out-cap)
+        (write-out (err-json "llm_eval_logits: invalid JSON") out-buf out-cap)
         (let* ((obj (cdr pr))
                (pb64 (json/json-get-str obj "pack_b64" ""))
                (tvec (get-or obj "token_ids" (vec 65 66 67 68))))
-          (match (crypto/base64-decode pb64)
-            ((res/Err e) (write-out (err-json e) out-buf out-cap))
-            ((res/Ok raw-pk)
-             (match (alnm/alnm-decode raw-pk)
-               ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
-               ((res/Ok pk)
-                (if (not (fx= (alnm/alnmpack-kind pk) (alnm/ALNM-KIND-MINIGPT)))
-                  (write-out (err-json "llm_parity_check: expected ALNM1 kind=2 (minigpt_q8)") out-buf out-cap)
-                  (let* ((meta (alnm/alnmpack-meta pk))
-                         (ts (alnm/alnmpack-tensors pk))
-                         (v (json/json-get-int meta "vocab_size" 512))
-                         (d (json/json-get-int meta "d_model" 128))
-                         (nl (json/json-get-int meta "n_layers" 4))
-                         (nh (json/json-get-int meta "n_heads" 4))
-                         (dff (json/json-get-int meta "d_ff" 256))
-                         (ms (json/json-get-int meta "max_seq" 160)))
-                    (if (or (not (vecp tvec)) (fx<= (len tvec) 0) (fx> (len tvec) ms)
-                            (not (valid-token-ids-p tvec 0 (len tvec) v)))
-                      (write-out (err-json "llm_parity_check: token_ids must be 1..max_seq integers in [0, vocab_size)") out-buf out-cap)
-                      (let* ((rb (let ((r0 (get-or meta "rope_base" 10000.0))) (if (f64p r0) r0 (f64 r0))))
-                             (ep (let ((e0 (get-or meta "eps" 0.00001))) (if (f64p e0) e0 (f64 e0))))
-                             (tids (jvec-ints tvec 0 (len tvec) nil))
-                             (kv-slots (fx* nl ms))
-                             (zvec (f32-vec-make d 0.0))
-                             (kv-ls (kv-all-logits-loop meta ts tids 0
-                                      (make-kv-pvec kv-slots zvec (pvec-empty))
-                                      (make-kv-pvec kv-slots zvec (pvec-empty)) nil))
-                             (cfg (nn/make-minigptcfg v d nh nl dff ms rb ep))
-                             (ml-ps (alnm-to-ml-tensors (map-keys ts) ts (map)))
-                             (ref-t (nn/minigpt-forward cfg ml-ps (ten/tensor-from-i32-list (list 1 (len tids)) tids)))
-                             (ref-ls (ten/tensor-to-list ref-t)))
-                        (match (max-abs-diff-strict kv-ls ref-ls 0.0)
-                          ((res/Err perr) (write-out (err-json perr) out-buf out-cap))
-                          ((res/Ok mdiff)
-                           (write-out
-                             (cat "{\"ok\":true,\"positions\":" (str (len tids))
-                                  ",\"max_abs_diff\":" (str mdiff) "}")
-                             out-buf out-cap))))))))))))))))
-
-;; Validate JSON token_ids vec has 1..max_seq integer IDs in [0, vocab_size).
-(def- valid-token-ids-p ((v any) (i i64) (n i64) (vsize i64)) -> bool
-  (if (fx>= i n)
-    t
-    (let ((x (at v i)))
-      (if (and (fixnump x) (fx>= x 0) (fx< x vsize))
-        (valid-token-ids-p v (fx+ i 1) n vsize)
-        nil))))
-
-;; Convert JSON integer vector into list of i64.
-(def- jvec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc) (jvec-ints v (fx+ i 1) n (cons (at v i) acc))))
+          (match (resolve-llm-cache pb64 nil "llm_eval_logits: expected ALNM1 kind=2 (minigpt_q8)")
+            ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
+            ((res/Ok ce)
+             (let* ((mw (llmcache-weights ce))
+                    (v (modelweights-vocab-size mw))
+                    (d (modelweights-d-model mw))
+                    (nl (modelweights-n-layers mw))
+                    (ms (modelweights-max-seq mw)))
+               (if (or (not (vecp tvec)) (fx<= (len tvec) 0) (fx> (len tvec) ms)
+                       (not (valid-token-ids-p tvec 0 (len tvec) v)))
+                 (write-out (err-json "llm_eval_logits: token_ids must be 1..max_seq integers in [0, vocab_size)") out-buf out-cap)
+                 (let* ((tids (jvec-ints tvec 0 (len tvec) nil))
+                        (kv-slots (fx* nl ms))
+                        (zvec (f32-vec-make d 0.0))
+                        (ljs (kv-all-logits-json mw tids 0
+                               (make-kv-pvec kv-slots zvec (pvec-empty))
+                               (make-kv-pvec kv-slots zvec (pvec-empty))
+                               t (strbuf-push-byte! (strbuf-new (fx* (fx* (len tids) v) 12)) 91))))
+                   (if (null ljs)
+                     (write-out (err-json "llm_eval_logits: non-finite logit encountered") out-buf out-cap)
+                     (write-out
+                       (cat "{\"ok\":true,\"positions\":" (str (len tids))
+                            ",\"vocab_size\":" (str v)
+                            ",\"logits\":" ljs "}")
+                       out-buf out-cap))))))))))))
 
 (export-c "llm_validate_pack" llm-validate-pack
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
@@ -516,5 +619,5 @@
 (export-c "llm_generate" llm-generate
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
-(export-c "llm_parity_check" llm-parity-check
+(export-c "llm_eval_logits" llm-eval-logits
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

@@ -2702,6 +2702,8 @@ func xaireKindInfo(_ name: String) -> XaaeIntList {
         return [48, 6]
     } else if name == "f64-vec" {
         return [56, 5]
+    } else if name == "ext-bytes" {
+        return [64, 5]
     } else if name == "pid" {
         return [72, 5]
     } else if name == "f32-vec" {
@@ -3029,6 +3031,8 @@ func xaireValIsKindP(_ v: Any, _ kname: String, _ deadGens: XaaeGenSet, _ mem: X
                 return (xaireTagHeadP(dv, "xaire-struct") && nth(1, dv) == "cell")
             } else if kname == "hnode" {
                 return (xaireTagHeadP(dv, "xaire-struct") && nth(1, dv) == "hnode")
+            } else if kname == "ext-bytes" {
+                return (xaireTagHeadP(dv, "xaire-struct") && nth(1, dv) == "ext-bytes")
             } else {
                 return nil
             }
@@ -3199,6 +3203,18 @@ func xaireCheckFact(_ v: Any, _ fact: Any, _ env: XaaeEnvMap, _ deadGens: XaaeGe
                     ])
                 }
             }
+        } else if hd == "len-is" {
+            let k = nth(1, fact)
+            let (ok, l) = xaireValLen(v, deadGens, mem)
+            if ok == nil {
+                return (nil, l)
+            } else if (numberp(l) && l == k) {
+                return (true, nil)
+            } else {
+                return (nil, ["fact-fail", ctx + ": expected (len-is " + String(k) + "), got " + String(l)])
+            }
+        } else if hd == "len-class" {
+            return (true, nil)
         } else if hd == "len-lin" {
             return xaireCheckLenLin(v, fact, env, deadGens, mem, ctx)
         } else if hd == "shape" {

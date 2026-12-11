@@ -1081,6 +1081,85 @@
     (print (cat "  PASS " lbl))
     t))
 
+;; Max absolute difference between two f32-vecs over [i, n).
+(def- max-abs-diff-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (max-abs-diff-f32 a b (fx+ i 1) n (if (f64> ad mx) ad mx)))))
+
+;; Creates a cross-bwd + colsum_s2 plan with explicit grid.x (1 = multi-row, 3 = col-stride).
+(def- mk-mr-plan! ((sess rt/RtSession) (dts str) (kb i64) (ks i64) (bb i64) (dd i64) (sp i64) (gx i64)) -> i64
+  (!io !fs !net !try)
+  (let* ((tot (fx* bb dd))
+         (ps (fx* sp dd))
+         (gx-s2 (let ((g (fx/ (fx+ dd 255) 256))) (if (fx< g 1) 1 g))))
+    (unwrap "mr-p"
+      (rt/rt-plan-create sess 4 (list 0 1 3)
+        (list
+          (cat "ALLOC " dts " " (str tot))
+          (cat "ALLOC " dts " " (str tot))
+          (cat "ALLOC f32 " (str ps))
+          (cat "ALLOC " dts " " (str dd))
+          (cat "KERNEL_LAUNCH " (str kb) " " (str gx) " " (str sp) " 1 256 1 1 0 11 "
+               "r:" dts ":p:0 r:" dts ":p:1 r:" dts ":p:2 r:" dts ":p:3 "
+               "w:" dts ":r:0 w:" dts ":r:1 w:f32:r:2 "
+               "s:u32:" (str bb) " s:u32:" (str dd) " s:u32:" (str sp) " s:u32:0")
+          (cat "KERNEL_LAUNCH " (str ks) " " (str gx-s2) " 1 1 256 1 1 0 4 "
+               "r:f32:r:2 w:" dts ":r:3 s:u32:" (str sp) " s:u32:" (str dd)))))))
+
+;; Differential test: cross-bwd multi-row path (grid.x=1) vs col-stride path (grid.x=3) + colsum_s2.
+(def- run-mr-diff-case! ((sess rt/RtSession) (dt sym) (bb i64) (dd i64) (sp i64) (db-tol f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((dts (str dt))
+         (tot (fx* bb dd))
+         (kb (unwrap "kb" (load-ptx! sess (rc/rc-cross-bwd-name dt 'none) (rc/rc-cross-bwd-ptx dt 'none) 256)))
+         (ks (unwrap "ks" (load-ptx! sess (rc/rc-colsum-s2-name dt) (rc/rc-colsum-s2-ptx dt) 256)))
+         (hdy (upload-as-dt! sess (mk-det-f64 tot 41 0.15) dt))
+         (hx0 (upload-as-dt! sess (mk-det-f64 tot 42 0.15) dt))
+         (hz  (upload-as-dt! sess (mk-det-f64 tot 43 0.15) dt))
+         (hb  (upload-as-dt! sess (mk-det-f64 dd  44 0.10) dt))
+         (p1 (mk-mr-plan! sess dts kb ks bb dd sp 1))
+         (p3 (mk-mr-plan! sess dts kb ks bb dd sp 3))
+         (ins (list hdy hx0 hz hb))
+         (o1 (unwrap "mr-r1" (rt/rt-plan-run sess p1 ins nil)))
+         (o3 (unwrap "mr-r3" (rt/rt-plan-run sess p3 ins nil)))
+         (dz1 (download-as-f32! sess (at o1 0) dt))
+         (dz3 (download-as-f32! sess (at o3 0) dt))
+         (dx1 (download-as-f32! sess (at o1 1) dt))
+         (dx3 (download-as-f32! sess (at o3 1) dt))
+         (db1 (download-as-f32! sess (at o1 2) dt))
+         (db3 (download-as-f32! sess (at o3 2) dt))
+         (md (max-abs-diff-f32 db1 db3 0 dd 0.0))
+         (lbl (cat "mr_diff_" dts "_B" (str bb) "_D" (str dd) "_S" (str sp))))
+    (assert-true (cat lbl " dz bitexact") (exact-equal-f32 dz1 dz3 0 tot))
+    (assert-true (cat lbl " dx0 bitexact") (exact-equal-f32 dx1 dx3 0 tot))
+    (assert-true (cat lbl " db max_diff=" (str md) " tol=" (str db-tol)) (not (f64> md db-tol)))
+    (unwrap "mr-f1" (rt/rt-plan-free sess p1))
+    (unwrap "mr-f3" (rt/rt-plan-free sess p3))
+    (free-hs! sess (append ins (append o1 o3)))
+    (print (cat "  PASS " lbl))
+    t))
+
+;; Direct unit test for rt-plan-run-async + donate-hs + rt-sync round-trip vs synchronous rt-plan-run.
+(def- run-async-plan-test! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((kid (unwrap "kload-as" (load-ptx! sess (rc/rc-sq-name 'f32) (rc/rc-sq-ptx 'f32) 256)))
+         (hx (upload-as-dt! sess (mk-det-f64 128 73 1.0) 'f32))
+         (pid (unwrap "p-as"
+                (rt/rt-plan-create sess 1 (list 0)
+                  (list "ALLOC f32 128"
+                        (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 256 1 1 0 3 r:f32:p:0 w:f32:r:0 s:u32:128")))))
+         (o-sync (unwrap "run-sync" (rt/rt-plan-run sess pid (list hx) nil)))
+         (o-a1 (unwrap "run-a1" (rt/rt-plan-run-async sess pid (list hx) nil)))
+         (o-a2 (unwrap "run-a2" (rt/rt-plan-run-async sess pid (list hx) o-a1)))
+         (_sy (unwrap "sync-as" (rt/rt-sync sess)))
+         (vs (download-as-f32! sess (at o-sync 0) 'f32))
+         (va (download-as-f32! sess (at o-a2 0) 'f32)))
+    (assert-true "rt-plan-run-async bitexact vs sync" (exact-equal-f32 vs va 0 128))
+    (unwrap "pf-as" (rt/rt-plan-free sess pid))
+    (free-hs! sess (list hx (at o-sync 0) (at o-a2 0)))
+    (print "  PASS rt_plan_run_async_donate_sync")
+    t))
+
 ;; Live fail-closed trap check in a dedicated session (CUDA error 719 poisons context).
 (def- run-trap-test! ((bin str)) -> bool (!io !fs !net !exec !try)
   (let* ((sess (unwrap "trap-start" (rt/rt-start bin "cuda")))
@@ -1119,6 +1198,12 @@
     (run-dcn-live-layers! sess 'f32  'none   2048 64 16 2 1.0e-4 1.0e-4)
     (run-dcn-live-layers! sess 'bf16 'none   2048 64 16 2 3.5e-2 0.35)
     (run-dcn-live-layers! sess 'bf16 'silu   2048 64 16 2 3.5e-2 0.35)
+    ;; Non-dividing d_vec multi-row vs grid.x=3 differential checks (D=48 f32, D=1016 f16, D=1024 bf16 B=4096 S=216)
+    (run-mr-diff-case! sess 'f32   503   48  16 1.0e-4)
+    (run-mr-diff-case! sess 'f16   257 1016  32 5.0e-3)
+    (run-mr-diff-case! sess 'bf16 4096 1024 216 2.0e-1)
+    ;; Direct rt-plan-run-async + donate-hs + rt-sync round-trip check
+    (run-async-plan-test! sess)
     ;; Dense Bilinear-FM across all 3 dtypes + odd-width scalar fallback
     (run-bfm-live-case! sess 'f32  128 64 32 5.0e-4)
     (run-bfm-live-case! sess 'bf16 128 64 32 3.5e-2)

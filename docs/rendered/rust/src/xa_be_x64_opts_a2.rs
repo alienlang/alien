@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -598,8 +598,9 @@ fn xa_be_x64_dss_nhr_mark(h: Val, used_m: Val) -> Val {
 }
 
 /// Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
-/// xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
-pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
+/// xa-be-x64-dss-nhr-mark); returns `'bail` if an unaligned negative-rbp access or an `lea` targeting the raw/tmp region
+/// `[safe-slot-min, gc-floor)` escapes.
+pub fn xa_be_x64_dss_scan_ex(xs: Val, gc_floor: Val, safe_slot_min: Val, used_m: Val) -> Val {
     if xs.is_none() {
         used_m
     } else {
@@ -607,7 +608,7 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
         let op = head(ins);
         match op {
             20 => {
-                xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_nhr_mark(nth(1, ins), used_m))
+                xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_nhr_mark(nth(1, ins), used_m))
             }
             2 | 38 | 135 | 143 | 245 => {
                 if (nth(2, ins) == 5) {
@@ -616,13 +617,13 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                         if (!((off & 7) == 0)) {
                             sym("bail")
                         } else {
-                            xa_be_x64_dss_scan(tail(xs), (if used_m.contains_key(off) { used_m } else { map_put(used_m, off, true) }))
+                            xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, (if used_m.contains_key(off) { used_m } else { map_put(used_m, off, true) }))
                         }
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), used_m)
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             95 | 114 => {
@@ -630,10 +631,10 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     if (!((nth(3, ins) & 7) == 0)) {
                         sym("bail")
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), map_put(used_m, nth(3, ins), true))
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, map_put(used_m, nth(3, ins), true))
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             81 | 97 | 111 | 126 | 134 | 171 => {
@@ -641,10 +642,10 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     if (!((nth(3, ins) & 7) == 0)) {
                         sym("bail")
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(3, ins), 16, used_m))
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(3, ins), 16, used_m))
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             106 | 121 | 127 => {
@@ -652,10 +653,10 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     if (!((nth(3, ins) & 7) == 0)) {
                         sym("bail")
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(3, ins), 32, used_m))
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(3, ins), 32, used_m))
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             98 | 151 => {
@@ -663,10 +664,10 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     if (!((nth(2, ins) & 7) == 0)) {
                         sym("bail")
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(2, ins), 16, used_m))
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(2, ins), 16, used_m))
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             107 | 122 | 128 => {
@@ -674,10 +675,10 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     if (!((nth(2, ins) & 7) == 0)) {
                         sym("bail")
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), xa_be_x64_dss_mark_span(nth(2, ins), 32, used_m))
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, xa_be_x64_dss_mark_span(nth(2, ins), 32, used_m))
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             39 | 136 | 144 | 96 | 115 => {
@@ -685,52 +686,64 @@ pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
                     if (!((nth(2, ins) & 7) == 0)) {
                         sym("bail")
                     } else {
-                        xa_be_x64_dss_scan(tail(xs), map_put(used_m, nth(2, ins), true))
+                        xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, map_put(used_m, nth(2, ins), true))
                     }
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
-            14 | 148 => {
-                if ((nth(2, ins) == 5) && ((if (op == 14) { nth(3, ins) } else { nth(5, ins) }) < 0)) {
+            14 => {
+                if ((nth(2, ins) == 5) && (nth(3, ins) < gc_floor) && (nth(3, ins) >= safe_slot_min)) {
                     sym("bail")
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
+                }
+            }
+            148 => {
+                if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
+                    sym("bail")
+                } else {
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             40 | 42 | 44 | 187 | 196 | 197 | 120 | 246 | 247 => {
                 if (nth(2, ins) == 5) {
                     sym("bail")
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             41 | 43 | 45 | 188 | 190 | 248 | 72 | 73 | 74 => {
                 if (nth(1, ins) == 5) {
                     sym("bail")
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             210 => {
                 if ((nth(2, ins) == 5) || (nth(3, ins) == 5)) {
                     sym("bail")
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             211 => {
                 if ((nth(1, ins) == 5) || (nth(2, ins) == 5)) {
                     sym("bail")
                 } else {
-                    xa_be_x64_dss_scan(tail(xs), used_m)
+                    xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
                 }
             }
             _ => {
-                xa_be_x64_dss_scan(tail(xs), used_m)
+                xa_be_x64_dss_scan_ex(tail(xs), gc_floor, safe_slot_min, used_m)
             }
         }
     }
+}
+
+/// Backwards-compatible 2-argument dead-slot-store scanner (bails on any negative `lea [rbp+off]`).
+pub fn xa_be_x64_dss_scan(xs: Val, used_m: Val) -> Val {
+    xa_be_x64_dss_scan_ex(xs, 0, -1000000000, used_m)
 }
 
 /// Drop stores `(3 5 off r)` / `(142 5 off imm)` to raw/tmp slots strictly below `gc-floor` that are never read.
@@ -766,7 +779,7 @@ pub fn xa_be_x64_dead_slot_stores(ir: Val, fr: Val, safe_slot_min: Val, has_fp_g
         (al_wrap((0 - xa_be_x64_fr_tot_bytes(fr))) >= gc_floor)) {
         ir
     } else {
-        let used_m = xa_be_x64_dss_scan(ir, HashMap::new());
+        let used_m = xa_be_x64_dss_scan_ex(ir, gc_floor, safe_slot_min, HashMap::new());
         if (al_eq(used_m, sym("bail")) ||
             (!(al_truthy(&(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m)))))) {
             ir
@@ -3070,8 +3083,30 @@ fn xa_be_x64_dcl_sib_load_p(ins: Val, r: Val) -> Val {
     }
 }
 
+/// True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+/// either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+// local
+fn xa_be_x64_dcl_err_tgt_ok_p(tgt: Val) -> Val {
+    al_or(
+        xa_be_x64_peep_local_lbl_p(tgt),
+        || if stringp(tgt) {
+            if (tgt.len() >= 4) {
+                if al_truthy(&(string_eq_at(tgt, 0, "rt_"))) {
+                    ((!(tgt == "rt_tail_guard")) && (!(tgt == "rt_tail_guard_chk")))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    )
+}
+
 /// Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 // local
 fn xa_be_x64_dcl_scan(xs: Val, cold_first: Val, seen_m: Val, bad_m: Val, cjmp_m: Val, cand_m: Val) -> Val {
     if xs.is_none() {
@@ -3097,7 +3132,8 @@ fn xa_be_x64_dcl_scan(xs: Val, cold_first: Val, seen_m: Val, bad_m: Val, cjmp_m:
                 seen_m.contains_key(tgt) &&
                 al_truthy(&(xa_be_x64_invertible_cc_p(nth(1, ins)))) &&
                 pairp(r1) &&
-                (head(head(r1)) == 7)) {
+                (head(head(r1)) == 7) &&
+                al_truthy(&(xa_be_x64_dcl_err_tgt_ok_p(head(tail(head(r1))))))) {
                 xa_be_x64_dcl_scan(tail(r1), cold_first, seen_m, map_put(bad_m, head(tail(head(r1))), true), map_put(cjmp_m, tgt, al_wrap(((if cjmp_m.contains_key(tgt) { cjmp_m.get(tgt) } else { 0 }) + 1))), cand_m)
             } else {
                 xa_be_x64_dcl_scan(r1, cold_first, seen_m, map_put(bad_m, tgt, true), cjmp_m, cand_m)
@@ -3117,6 +3153,7 @@ fn xa_be_x64_dcl_scan(xs: Val, cold_first: Val, seen_m: Val, bad_m: Val, cjmp_m:
                 (!(s == 4)) &&
                 (!(s == 5)) &&
                 al_truthy(&(xa_be_x64_peep_local_lbl_p(lbl))) &&
+                (!(head(r1) == cold_first)) &&
                 (!(lbl == cold_first)) &&
                 al_truthy(&(xa_be_x64_dcl_sib_load_p(ld, r)))) {
                 xa_be_x64_dcl_scan(r1, cold_first, seen_m, (if cand_m.contains_key(lbl) { map_put(bad_m, lbl, true) } else { bad_m }), cjmp_m, map_put(cand_m, lbl, ld))
@@ -3146,7 +3183,7 @@ fn xa_be_x64_dcl_keep(ks: Val, bad_m: Val, cjmp_m: Val, cand_m: Val, keep_m: Val
 }
 
 /// Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-/// `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+/// `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 // local
 fn xa_be_x64_dcl_rw(xs: Val, keep_m: Val, acc: Val) -> Val {
     if xs.is_none() {
@@ -3171,6 +3208,10 @@ fn xa_be_x64_dcl_rw(xs: Val, keep_m: Val, acc: Val) -> Val {
             let ent = keep_m.get(nth(2, ins));
             let inv = vec![5, xa_be_x64_invert_cc(nth(1, ins)), head(tail(head(r1)))];
             xa_be_x64_dcl_rw(tail(r1), keep_m, cons(vec![7, tail(ent)], cons(head(ent), cons(inv, acc))))
+        } else if (op == 6) {
+            xa_be_x64_dcl_rw(r1, keep_m, cons(vec![5, nth(1, ins), nth(2, ins)], acc))
+        } else if (op == 8) {
+            xa_be_x64_dcl_rw(r1, keep_m, cons(vec![7, head(tail(ins))], acc))
         } else {
             xa_be_x64_dcl_rw(r1, keep_m, cons(ins, acc))
         }
@@ -3252,7 +3293,9 @@ fn xa_be_x64_lv_mark_bad_loop(cur: Val, hi: Val, bad_m: Val) -> Val {
 }
 
 /// Prescan `xs` for strictly block-local 1-to-1 store->single-load raw stack slots (`off < gc-lo`, `off >= safe-min`).
-/// Fails closed (returns nil) if `rbp` escapes via `lea`, the frame header is written, or an unknown op writes `rbp`.
+/// Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
+/// unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
+/// without poisoning GPR emergency-scratch elimination on that slot.
 // local
 fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: Val, read_m: Val, bad_m: Val) -> Val {
     if xs.is_none() {
@@ -3276,7 +3319,7 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: Val, read_m:
             if ((off <= -1) && (off >= -15)) {
                 None
             } else if ((off < gc_lo) && (off >= safe_min) && ((off & 7) == 0) && (!bad_m.contains_key(off))) {
-                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_put(defd_m, off, true), read_m, bad_m)
+                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_put(defd_m, off, sym("gpr")), read_m, bad_m)
             } else {
                 xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
             }
@@ -3285,14 +3328,40 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: Val, read_m:
             if ((off < gc_lo) &&
                 (off >= safe_min) &&
                 ((off & 7) == 0) &&
-                defd_m.contains_key(off) &&
+                al_eq(defd_m.get(off), sym("gpr")) &&
                 (!bad_m.contains_key(off))) {
                 xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), map_put(read_m, off, true), bad_m)
             } else {
                 xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
             }
-        } else if (((op == 14) && (nth(2, ins) == 5)) ||
-            ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5)))) {
+        } else if ((op == 96) && (nth(1, ins) == 5)) {
+            let off = nth(2, ins);
+            if ((off <= -1) && (off >= -15)) {
+                None
+            } else if ((off < gc_lo) && (off >= safe_min) && ((off & 7) == 0) && (!bad_m.contains_key(off))) {
+                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_put(defd_m, off, sym("xmm")), read_m, bad_m)
+            } else {
+                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
+            }
+        } else if ((op == 95) && (nth(2, ins) == 5)) {
+            let off = nth(3, ins);
+            if ((off < gc_lo) &&
+                (off >= safe_min) &&
+                ((off & 7) == 0) &&
+                al_eq(defd_m.get(off), sym("xmm")) &&
+                (!bad_m.contains_key(off))) {
+                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), read_m, bad_m)
+            } else {
+                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, map_del(defd_m, off), read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
+            }
+        } else if ((op == 14) && (nth(2, ins) == 5)) {
+            let off = nth(3, ins);
+            if ((off >= gc_lo) || (off < safe_min)) {
+                xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m)
+            } else {
+                None
+            }
+        } else if ((op == 148) && ((nth(2, ins) == 5) || (nth(3, ins) == 5))) {
             None
         } else if ((ins == vec![18, 5]) ||
             (ins == vec![19, 5]) ||
@@ -3309,7 +3378,6 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: Val, read_m:
                 xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(off, 8, bad_m))
             }
         } else if (((op == 81) ||
-                (op == 95) ||
                 (op == 97) ||
                 (op == 106) ||
                 (op == 111) ||
@@ -3321,13 +3389,7 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: Val, read_m:
                 (op == 171)) &&
             (nth(2, ins) == 5)) {
             xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, xa_be_x64_lv_mark_bad_span(nth(3, ins), 32, bad_m))
-        } else if (((op == 96) ||
-                (op == 98) ||
-                (op == 107) ||
-                (op == 115) ||
-                (op == 122) ||
-                (op == 128) ||
-                (op == 151)) &&
+        } else if (((op == 98) || (op == 107) || (op == 115) || (op == 122) || (op == 128) || (op == 151)) &&
             (nth(1, ins) == 5)) {
             let off = nth(2, ins);
             if ((off <= -1) && (off >= -39)) {
@@ -3361,6 +3423,33 @@ fn xa_be_x64_lv_ls_scan(xs: Val, gc_lo: Val, safe_min: Val, defd_m: Val, read_m:
             None
         } else {
             xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m)
+        }
+    }
+}
+
+/// True when block-local raw slot `off` is never read in the remaining block suffix `xs` before overwrite or segment end.
+pub fn xa_be_x64_lv_local_slot_dead_p(xs: Val, off: Val) -> Val {
+    if xs.is_none() {
+        true
+    } else {
+        let x = head(xs);
+        let op = head(x);
+        if (((op == 2) || (op == 95)) && (nth(2, x) == 5) && (nth(3, x) == off)) {
+            None
+        } else if (((op == 3) || (op == 96)) && (nth(1, x) == 5) && (nth(2, x) == off)) {
+            true
+        } else if ((op == 0) ||
+            (op == 5) ||
+            (op == 6) ||
+            (op == 7) ||
+            (op == 8) ||
+            (op == 9) ||
+            (op == 21) ||
+            (op == 59) ||
+            (op == 60)) {
+            true
+        } else {
+            xa_be_x64_lv_local_slot_dead_p(tail(xs), off)
         }
     }
 }

@@ -2160,69 +2160,74 @@ template <typename K = AlVal, typename V = AlVal>
                                                     al_equal(tgt, "rt_f64_unbox"),
                                                     [&]() -> AlVal {
                                                       return al_or(
-                                                        al_equal(tgt, "rt_f64_both"),
+                                                        al_equal(tgt, "rt_f64_from_i64_u"),
                                                         [&]() -> AlVal {
                                                           return al_or(
-                                                            al_equal(tgt, "rt_f16_to_f32"),
+                                                            al_equal(tgt, "rt_f64_both"),
                                                             [&]() -> AlVal {
                                                               return al_or(
-                                                                al_equal(tgt, "rt_b_f64_vec_sum_u"),
+                                                                al_equal(tgt, "rt_f16_to_f32"),
                                                                 [&]() -> AlVal {
                                                                   return al_or(
-                                                                    al_equal(tgt, "rt_b_f64_vec_dot_u"),
+                                                                    al_equal(tgt, "rt_b_f64_vec_sum_u"),
                                                                     [&]() -> AlVal {
                                                                       return al_or(
-                                                                        al_equal(tgt, "rt_fma_soft_f64"),
+                                                                        al_equal(tgt, "rt_b_f64_vec_dot_u"),
                                                                         [&]() -> AlVal {
                                                                           return al_or(
-                                                                            al_equal(tgt, "rt_fma_soft_f32"),
+                                                                            al_equal(tgt, "rt_fma_soft_f64"),
                                                                             [&]() -> AlVal {
                                                                               return al_or(
-                                                                                al_equal(tgt, "rt_fmsub_soft_f64"),
+                                                                                al_equal(tgt, "rt_fma_soft_f32"),
                                                                                 [&]() -> AlVal {
                                                                                   return al_or(
-                                                                                    al_equal(tgt, "rt_fmsub_soft_f32"),
+                                                                                    al_equal(tgt, "rt_fmsub_soft_f64"),
                                                                                     [&]() -> AlVal {
                                                                                       return al_or(
-                                                                                        al_equal(tgt, "rt_rem_slot"),
+                                                                                        al_equal(tgt, "rt_fmsub_soft_f32"),
                                                                                         [&]() -> AlVal {
                                                                                           return al_or(
-                                                                                            al_equal(tgt, "rt_arena_enter"),
+                                                                                            al_equal(tgt, "rt_rem_slot"),
                                                                                             [&]() -> AlVal {
                                                                                               return al_or(
-                                                                                                al_equal(tgt, "rt_arena_unwind_to"),
+                                                                                                al_equal(tgt, "rt_arena_enter"),
                                                                                                 [&]() -> AlVal {
                                                                                                   return al_or(
-                                                                                                    al_equal(tgt, "rt_arena_unwind_to_depth"),
+                                                                                                    al_equal(tgt, "rt_arena_unwind_to"),
                                                                                                     [&]() -> AlVal {
                                                                                                       return al_or(
-                                                                                                        al_equal(tgt, "rt_arena_exit_mv"),
+                                                                                                        al_equal(tgt, "rt_arena_unwind_to_depth"),
                                                                                                         [&]() -> AlVal {
                                                                                                           return al_or(
-                                                                                                            al_equal(tgt, "rt_sandbox_tick"),
+                                                                                                            al_equal(tgt, "rt_arena_exit_mv"),
                                                                                                             [&]() -> AlVal {
                                                                                                               return al_or(
-                                                                                                                al_equal(tgt, "rt_ffi_f64_dot_ptr_u"),
+                                                                                                                al_equal(tgt, "rt_sandbox_tick"),
                                                                                                                 [&]() -> AlVal {
                                                                                                                   return al_or(
-                                                                                                                    al_equal(tgt, "rt_ffi_cleanup_pop_one"),
+                                                                                                                    al_equal(tgt, "rt_ffi_f64_dot_ptr_u"),
                                                                                                                     [&]() -> AlVal {
                                                                                                                       return al_or(
-                                                                                                                        al_equal(tgt, "rt_ffi_cleanup_unwind"),
+                                                                                                                        al_equal(tgt, "rt_ffi_cleanup_pop_one"),
                                                                                                                         [&]() -> AlVal {
                                                                                                                           return al_or(
-                                                                                                                            al_equal(tgt, "rt_ffi_set_last_err"),
+                                                                                                                            al_equal(tgt, "rt_ffi_cleanup_unwind"),
                                                                                                                             [&]() -> AlVal {
                                                                                                                               return al_or(
-                                                                                                                                al_equal(tgt, "rt_ffi_clear_last_err"),
+                                                                                                                                al_equal(tgt, "rt_ffi_set_last_err"),
                                                                                                                                 [&]() -> AlVal {
                                                                                                                                   return al_or(
-                                                                                                                                    al_equal(tgt, "rt_ffi_set_last_err_val"),
+                                                                                                                                    al_equal(tgt, "rt_ffi_clear_last_err"),
                                                                                                                                     [&]() -> AlVal {
                                                                                                                                       return al_or(
-                                                                                                                                        (al_is_str(tgt) && al_string_eq_at(tgt, int64_t{0}, "rt_ffi_val_to_")),
+                                                                                                                                        al_equal(tgt, "rt_ffi_set_last_err_val"),
                                                                                                                                         [&]() -> AlVal {
-                                                                                                                                          return (xav_amir_vec_scratch_size(tgt) > int64_t{0});
+                                                                                                                                          return al_or(
+                                                                                                                                            (al_is_str(tgt) && al_string_eq_at(tgt, int64_t{0}, "rt_ffi_val_to_")),
+                                                                                                                                            [&]() -> AlVal {
+                                                                                                                                              return (xav_amir_vec_scratch_size(tgt) > int64_t{0});
+                                                                                                                                            }
+                                                                                                                                          );
                                                                                                                                         }
                                                                                                                                       );
                                                                                                                                     }
@@ -2430,6 +2435,7 @@ template <typename K = AlVal, typename V = AlVal>
       "rt_b_f64_lt",
       "rt_b_f64_gt",
       "rt_f64_unbox",
+      "rt_f64_from_i64_u",
       "rt_f64_both",
       "rt_big_cmp_abs",
       "rt_crc32c_hw",
@@ -2818,6 +2824,7 @@ template <typename K = AlVal, typename V = AlVal>
   const auto m2 = xav_build_mask_map_loop(
     al_list(
       "rt_b_f64",
+      "rt_b_f64_i64",
       "rt_b_f64_add",
       "rt_b_f64_sub",
       "rt_b_f64_mul",

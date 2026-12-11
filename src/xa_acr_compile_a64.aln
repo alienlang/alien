@@ -1160,7 +1160,7 @@
          (file-path (get opts "file"))
          (lib-p (not (null (get opts "lib"))))
          (lib-pfx (get opts "lib-prefix"))
-         (o2 (not (null (get opts "o2"))))
+         (o2 (get opts "o2"))
          (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
                   (error "xa-acr-compile-a64-obj-cli: missing --out-obj <path.o>")))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t

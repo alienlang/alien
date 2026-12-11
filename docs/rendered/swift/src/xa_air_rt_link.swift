@@ -168,11 +168,10 @@ func xaAirRtAddTrampLbls(_ m: Any?) -> Any? {
     return xaSbPut("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", nil, 5], __th_54)
 }
 
-/// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
+/// True when `target` (string or target descriptor) uses x86-64 SysV ABI (where hand-assembled AEAD/ECC/ModExp HW leaves are linked).
 func xaAirRtTargetX64SysvP(_ target: Any?) -> Any? {
-    return (stringp(target) &&
-        stringEqAt(target, 0, "x86-64") != nil &&
-        !(xaAirRtTargetWindowsP(target) != nil))
+    let ch = xaAirRtTargetChain(target)
+    return ((xaAirRtInListP("x86-64", ch)) != nil && (xaAirRtInListP("windows", ch)) == nil)
 }
 
 /// True when `target` is a non-Apple, non-Windows AArch64 target whose backend substitutes the hand-written
@@ -2101,6 +2100,8 @@ private func xaAirRtNoFltElfAlts() -> Any? {
         ("rt_b_f64_div", "rt_lib_stop_threads_nopar"),
         ("rt_b_f64_to_int", "rt_lib_stop_threads_nopar"),
         ("rt_b_f64", "rt_lib_stop_threads_nopar"),
+        ("rt_b_f64_i64", "rt_lib_stop_threads_nopar"),
+        ("rt_f64_from_i64_u", "rt_lib_stop_threads_nopar"),
         ("rt_f64_parse_str", "rt_lib_stop_threads_nopar"),
         ("rt_f64_box", "rt_lib_stop_threads_nopar"),
         ("rt_w1d_cmp_f64", "rt_lib_stop_threads_nopar"),

@@ -903,7 +903,14 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               ),
               sexp(al_sym("ret"), int64_t{0})
             ),
-            sexp(al_sym("call"), "rt_acr_madvise", al_sym("m"), int64_t{50200576}, int64_t{15}),
+            sexp(
+              al_sym("impl"),
+              sexp(
+                al_sym("linux-kernel"),
+                sexp(al_sym("call"), "rt_acr_madvise", al_sym("m"), int64_t{50200576}, int64_t{15})
+              ),
+              sexp(al_sym("portable"), sexp(al_sym("progn")))
+            ),
             sexp(
               al_sym("let-mv"),
               sexp(sexp(al_sym("seen"), al_sym("i64")), sexp(al_sym("ok"), al_sym("b1"))),

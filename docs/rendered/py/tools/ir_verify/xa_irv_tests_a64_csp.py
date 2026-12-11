@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 47 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 49 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -245,6 +245,75 @@ def xav_a64_csp_pos_cases() -> list[Any]:
             "a64-csp-pos-air-rt-b-error",
             None,
             xav_a64_csp_t_dump("xfn_csp5", 5, xav_a64_csp_f_call("xfn_csp5", None))
+        ],
+        [
+            "a64-r14-pos-counted-nil-root",
+            None,
+            xav_a64_csp_t_dump("xfn_r14p1", 3, [
+                [sym("lbl"), "xfn_r14p1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -4],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("bcond"), "ne", ".Lskip"],
+                [sym("add-i"), 19, 0, 8],
+                [sym("stur-x"), 19, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("lbl"), ".Lskip"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-r14-pos-fixnum-guard-mul",
+            None,
+            xav_a64_csp_t_dump("xfn_r14p2", 2, [
+                [sym("lbl"), "xfn_r14p2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("tst-bm"), 0, 0, 2],
+                [sym("bcond"), "ne", ".Lskip"],
+                [sym("movz"), 11, 3, 0],
+                [sym("mul"), 19, 0, 11],
+                [sym("stur-x"), 19, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("lbl"), ".Lskip"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-r14-pos-neon-nil-fill",
+            None,
+            xav_a64_csp_t_dump("xfn_r14p3", 5, [
+                [sym("lbl"), "xfn_r14p3"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 64],
+                [sym("movz"), 16, 5, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("v-dup-gpr"), sym("d2"), 31, 16],
+                [sym("stp-q-off"), 31, 31, 29, -3],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
         ]
     ]
 
@@ -1204,14 +1273,364 @@ def xav_a64_neg_x27_pin_cases() -> list[Any]:
         ]
     ]
 
-# All machine-only csp-v1 and L2-Opus AIR-bound negative fixtures.
+# Helper building a `-v1` AArch64 MIR dump with explicit `ngc` so `xav-a64-gc-r14-verify-mod` is exercised directly.
+# local
+def xav_a64_r14_v1(fname: str, ngc: int, insts: list[Any]) -> list[Any]:
+    return [sym("xa-air-a64-mir-dump"), "a64-test", None, None, [[fname, ngc, 64, True, insts]]]
+
+# P9-2 AArch64 GC-root value-kind R1-R4 negative fault-injection fixtures (13 cases covering R1, R2, R3, R4).
+# local
+def xav_a64_neg_gc_r14_cases() -> list[Any]:
+    return [
+        [
+            "a64-r14-neg-r1-uninit-slot",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n1", 2, [
+                [sym("lbl"), "xfn_r14n1"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-raw-alu-slot",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n2", 2, [
+                [sym("lbl"), "xfn_r14n2"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("add-i"), 1, 0, 1],
+                [sym("stur-x"), 1, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-raw-x19",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n3", 2, [
+                [sym("lbl"), "xfn_r14n3"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("sbfm"), 19, 0, 3, 63],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x19"
+        ],
+        [
+            "a64-r14-neg-r1-fmov-x20",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n4", 2, [
+                [sym("lbl"), "xfn_r14n4"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 20, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("fmov-xd"), 20, 0],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 20, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw unboxed value in callee-saved GC root reg x20"
+        ],
+        [
+            "a64-r14-neg-r1-raw-stack-smuggle",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n5", 2, [
+                [sym("lbl"), "xfn_r14n5"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("add-i"), 1, 0, 1],
+                [sym("stur-x"), 1, 29, -32],
+                [sym("ldur-x"), 2, 29, -32],
+                [sym("stur-x"), 2, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r3-post-call-scratch",
+            None,
+            xav_a64_csp_t_dump("xfn_r14n6", 2, [
+                [sym("lbl"), "xfn_r14n6"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("stur-x"), 1, 29, -24],
+                [sym("movz"), 1, 7, 0],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r2-fp-in-gc-slot",
+            None,
+            xav_a64_r14_v1("xfn_r14n7", 2, [
+                [sym("lbl"), "xfn_r14n7"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("str-d"), 0, 31, 8],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R2 violation: unboxed float/narrow write"
+        ],
+        [
+            "a64-r14-neg-r2-simd-in-gc-slot",
+            None,
+            xav_a64_r14_v1("xfn_r14n8", 3, [
+                [sym("lbl"), "xfn_r14n8"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -4],
+                [sym("str-q"), 0, 31, 16],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R2 violation: unboxed SIMD write"
+        ],
+        [
+            "a64-r14-neg-r2-narrow-in-gc-slot",
+            None,
+            xav_a64_r14_v1("xfn_r14n9", 2, [
+                [sym("lbl"), "xfn_r14n9"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("str-w"), 0, 31, 8],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R2 violation: unboxed float/narrow write"
+        ],
+        [
+            "a64-r14-neg-r3-corrupt-hdr",
+            None,
+            xav_a64_r14_v1("xfn_r14n10", 2, [
+                [sym("lbl"), "xfn_r14n10"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("str-x"), 0, 31, 24],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R3/R4 violation: non-constant or invalid GC frame header"
+        ],
+        [
+            "a64-r14-neg-r4-missing-hdr",
+            None,
+            xav_a64_r14_v1("xfn_r14n11", 2, [
+                [sym("lbl"), "xfn_r14n11"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("bl"), "rt_b_cons"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R4 violation: GC-capable call rt_b_cons without counted frame header"
+        ],
+        [
+            "a64-r14-neg-r4-hdr-too-small",
+            None,
+            xav_a64_r14_v1("xfn_r14n12", 3, [
+                [sym("lbl"), "xfn_r14n12"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 1, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R4 violation: GC frame header count N=1 < required 3"
+        ],
+        [
+            "a64-r14-neg-r4-csroot-in-raw",
+            None,
+            xav_a64_r14_v1("xfn_r14n13", 2, [
+                [sym("lbl"), "xfn_r14n13"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 2, 0],
+                [sym("stur-x"), 16, 29, -8],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -3],
+                [sym("stur-x"), 19, 29, -32],
+                [sym("mov-rr"), 19, 0],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -32],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot"
+        ],
+        [
+            "a64-r14-neg-r1-unguarded-param-add",
+            None,
+            xav_a64_r14_v1("xfn_r14n14", 2, [
+                [sym("lbl"), "xfn_r14n14"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("add-r"), 1, 0, 0],
+                [sym("stur-x"), 1, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r1-unrelated-cbz-tst",
+            None,
+            xav_a64_r14_v1("xfn_r14n15", 2, [
+                [sym("lbl"), "xfn_r14n15"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 32],
+                [sym("movz"), 16, 2, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stur-x"), 16, 29, -24],
+                [sym("movz"), 8, 1, 0],
+                [sym("movz"), 1, 0, 0],
+                [sym("tst-bm"), 8, 0, 2],
+                [sym("cbz"), 1, ".Ltaken"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")],
+                [sym("lbl"), ".Ltaken"],
+                [sym("stur-x"), 8, 29, -24],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R1 violation: raw/uninit value live in GC-root slot"
+        ],
+        [
+            "a64-r14-neg-r2-unaligned-stur-gc",
+            None,
+            xav_a64_r14_v1("xfn_r14n16", 3, [
+                [sym("lbl"), "xfn_r14n16"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("sub-i"), 31, 31, 48],
+                [sym("movz"), 16, 3, 0],
+                [sym("stp-off"), 19, 16, 29, -2],
+                [sym("movz"), 16, 7, 0],
+                [sym("stp-off"), 16, 16, 29, -4],
+                [sym("movz"), 8, 1, 0],
+                [sym("stur-x"), 8, 29, -31],
+                [sym("bl"), "rt_b_cons"],
+                [sym("ldur-x"), 19, 29, -16],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            "R2/R3 violation: unaligned store (stur-x) overlaps GC-root or header slots"
+        ]
+    ]
+
+# All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 # local
 def xav_a64_neg_csp_cases() -> list[Any]:
     return append(
         xav_a64_neg_csp_cases_a(),
         append(
             xav_a64_neg_csp_cases_b(),
-            append(xav_a64_neg_csp_cases_c(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+            append(
+                xav_a64_neg_csp_cases_c(),
+                append(xav_a64_neg_gc_r14_cases(), append(xav_a64_neg_l2_cases(), xav_a64_neg_x27_pin_cases()))
+            )
         )
     )
 

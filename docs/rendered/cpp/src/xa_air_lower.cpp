@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 243 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -529,7 +529,6 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
 [[nodiscard]] AlVal xa_air_l_st_with_cold(auto st, auto ncold);
 [[nodiscard]] AlVal xa_air_l_dbg_ins(auto st, auto ins);
 [[nodiscard]] AlVal xa_air_l_infer_retcnt_loop(auto stk, auto fn_ret_map, auto has_mv, auto max_cnt);
-[[nodiscard]] AlVal xa_air_l_def_tail(auto d, auto k);
 [[nodiscard]] AlVal xa_air_l_std_getor_mark(auto defs, auto sigs0, auto acc);
 [[nodiscard]] AlVal xa_air_l_exact_cands(auto defs, auto fn_ret_map, auto acc);
 [[nodiscard]] AlVal xa_air_l_exact_fp_loop(auto defs, auto fn_ret_map, auto sigs, auto exact_m, auto iters);
@@ -545,6 +544,7 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
 [[nodiscard]] AlVal xa_air_l_emit_or_retguard(auto v, auto ms, auto st);
 [[nodiscard]] AlVal xa_air_l_emit_one_retguard(auto v, auto gk, auto st);
 [[nodiscard]] AlVal xa_air_l_emit_pvec_retguard(auto v, auto bok0, auto bfail, auto st);
+[[nodiscard]] AlVal xa_air_l_apply_retcnt_upd(auto d, auto fname, auto rc, auto ex, auto rest, auto fn_ret_map, auto exact_m, auto fn_sigs, auto acc);
 
 /// Check whether an integer fits in the signed 61-bit tagged fixnum range ([-2^60, 2^60-1]).
 [[nodiscard]] bool xa_air_l_fixnum_fits(auto n) {
@@ -3769,38 +3769,29 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   } else {
     const auto d = al_head(defs);
     const auto fname = al_nth(int64_t{0}, d);
-    const auto params = al_nth(int64_t{1}, d);
     const auto rc = xa_sb_get_val(fname, fn_ret_map);
-    const auto caps = al_nth(int64_t{3}, d);
-    const auto fbip = al_if((xa_list_len(d) > int64_t{10}), [&]() { return al_nth(int64_t{10}, d); }, [&]() { return nullptr; });
-    const auto nd = xa_append_fast(
-      al_list(
+    const auto ex = xa_sb_get_val(fname, exact_m);
+    const auto old_sig = xa_sb_get_val(fname, fn_sigs);
+    const auto same = ((rc == al_nth(int64_t{2}, d)) &&
+      al_is_null(ex) &&
+      al_is_pair(old_sig) &&
+      (xa_list_len(old_sig) >= int64_t{5}) &&
+      al_is_null(al_nth(int64_t{4}, old_sig)));
+    if (al_truthy(same)) {
+      return xa_air_l_apply_retcnt_defs(al_tail(defs), fn_ret_map, exact_m, fn_sigs, al_cons(d, acc));
+    } else {
+      return xa_air_l_apply_retcnt_upd(
+        d,
         fname,
-        params,
         rc,
-        caps,
-        al_nth(int64_t{4}, d),
-        al_nth(int64_t{5}, d),
-        al_nth(int64_t{6}, d),
-        al_nth(int64_t{7}, d),
-        al_nth(int64_t{8}, d),
-        al_nth(int64_t{9}, d),
-        fbip
-      ),
-      xa_air_l_def_tail(d, int64_t{11})
-    );
-    const auto nsigs = xa_sb_put(
-      fname,
-      al_list(
-        xa_list_len(params),
-        rc,
-        caps,
-        al_nth(int64_t{7}, d),
-        xa_sb_get_val(fname, exact_m)
-      ),
-      fn_sigs
-    );
-    return xa_air_l_apply_retcnt_defs(al_tail(defs), fn_ret_map, exact_m, nsigs, al_cons(nd, acc));
+        ex,
+        al_tail(defs),
+        fn_ret_map,
+        exact_m,
+        fn_sigs,
+        acc
+      );
+    }
   }
 }
 
@@ -6792,5 +6783,41 @@ using XaAirLEffMap = std::unordered_map<std::string, int64_t>;
   } else {
     return nullptr;
   }
+}
+
+/// Slow path of `xa-air-l-apply-retcnt-defs`: rebuilds `d` and updates `fn-sigs` when `rc` or `exact-m` changed.
+// local
+[[nodiscard]] AlVal xa_air_l_apply_retcnt_upd(auto d, auto fname, auto rc, auto ex, auto rest, auto fn_ret_map, auto exact_m, auto fn_sigs, auto acc) {
+  const auto params = al_nth(int64_t{1}, d);
+  const auto caps = al_nth(int64_t{3}, d);
+  const auto fbip = al_if((xa_list_len(d) > int64_t{10}), [&]() { return al_nth(int64_t{10}, d); }, [&]() { return nullptr; });
+  const auto nd = [&]() -> AlVal {
+    if (rc == al_nth(int64_t{2}, d)) {
+      return d;
+    } else {
+      return xa_append_fast(
+        al_list(
+          fname,
+          params,
+          rc,
+          caps,
+          al_nth(int64_t{4}, d),
+          al_nth(int64_t{5}, d),
+          al_nth(int64_t{6}, d),
+          al_nth(int64_t{7}, d),
+          al_nth(int64_t{8}, d),
+          al_nth(int64_t{9}, d),
+          fbip
+        ),
+        xa_air_l_def_tail(d, int64_t{11})
+      );
+    }
+  }();
+  const auto nsigs = xa_sb_put(
+    fname,
+    al_list(xa_list_len(params), rc, caps, al_nth(int64_t{7}, d), ex),
+    fn_sigs
+  );
+  return xa_air_l_apply_retcnt_defs(rest, fn_ret_map, exact_m, nsigs, al_cons(nd, acc));
 }
 

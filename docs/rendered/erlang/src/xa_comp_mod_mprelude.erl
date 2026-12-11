@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 211 fns, 0 structs | 37 effectful]
+% [Alien pure view (erlang) | 219 fns, 0 structs | 38 effectful]
 -module(alien_mod).
 -export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs_with/3, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mod_metas/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_collect_unit_priv_macs/5, xa_xao_filter_other_uid/3, xa_xao_strip_alias_defs/2, xa_xao_dedup_tagged_helpers/3, xa_xao_sib_forms_for_unit/5, xa_xao_pass1a_units/6, xa_xao_index_pass1a/5, xa_xao_mark_uids/3, xa_xao_pass1b_needed_uids/5, xa_xao_arw_mac_list/4, xa_xao_has_pending_sib_p/3, xa_xao_pass1b_pending_init/3, xa_xao_pass1b_wave/10, xa_xao_pass1b_finish/3, xa_xao_pass1b_fixpt/7, xa_xao_pass1_units/6, xa_xao_collect_priv_ext_helpers/7, xa_xao_priv_mac_ext_refs/2, xa_xao_unit_has_unqual_import_stk/1, xa_xao_imp_has_as_p/1, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all_ext/10, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_put_type_ext_syms/4, xa_xao_alias_hit_p/1, xa_xao_collect_mac_type_ext_refs/4, xa_xao_add_data_type_tags/2, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/4, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_ptw_forbid_attr_p/1, xa_air_ptw_mod_pass_safe/2, xa_air_opt_hl_fns_opts/5, xa_air_opt_hl_fns/3, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_fns_ev_loop/9, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_write/2, xa_dump_air_a64_append/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2, xa_w13_st_src/1, xa_w13_st_fn_attrs/1, xa_w13_st_ret_line/1, xa_w13_st_reject_checks/2, xa_w13_st_air_checks/1, xa_w13_st_ops_ok_p/1, xa_w13_st_all_p/2, xa_w13_st_has_p/2, xa_w13_st_raises_p/2, xa_w13_st_mir_forms_p/1, xa_w13_st_be_checks/1, xa_w13_st_layout_checks/1, xa_w13_st_hook_checks/1, xa_w13_st_cflags_checks/1, xa_w13_st_nils/2, xa_w13_scaffold_selftest/0]).
 
@@ -3032,35 +3032,37 @@ xa_air_shake_all_loop(Work, Funs, Vis, Remaining) ->
     end.
 
 %% Use a saturated reachable set to retain the original function order without walking every public body.
+%% Delegates reachability scanning to the symbol-cached `!map` BFS helper `xa-air-shake-seed2-u`.
 xa_air_shake_all_std(Mod) ->
-    Names = xa_cmod_xcmfunord(Mod),
     Funs = xa_cmod_xcmfuns(Mod),
-    Pubs = xa_append_fast(
-        xa_shake_collect_pub(Names, xa_cmod_xcmlocals(Mod), nil),
-        xa_trm_impl_roots(Names, nil)
-    ),
-    Stds = [
-        "xa-std-parse-lisp",
-        "xa-std-format-sexp",
-        "xa-std-format-program",
-        "xa-std-sort-keys",
-        "xa-std-f64-parse"
-    ],
-    Tfn = xa_cmod_trace_fn(Mod),
-    Roots = case ((not (Tfn =:= nil orelse Tfn =:= [])) andalso (al_len(Tfn) > 0)) of
-        true -> al_cons("xa-std-json-str", Stds);
-        false -> Stds
-    end,
-    Seeds = xa_shake_seed_names(Roots, Funs, #{}, nil),
-    R1 = xa_shake_seed_names(Pubs, Funs, al_car(Seeds), al_cdr(Seeds)),
-    R2 = xa_ref_scan_loop(xa_cmod_xcmtops(Mod), Funs, al_car(R1), al_cdr(R1)),
-    Vis = xa_air_shake_all_loop(al_cdr(R2), Funs, al_car(R2), al_len(Funs)),
-    case (Vis =:= nil orelse Vis =:= []) of
+    case (Funs =:= nil orelse Funs =:= []) of
         true -> Mod;
         false ->
-            Kept = xa_shake_filter_ord(Names, Vis, nil),
-            V = al_cdr(al_cdr(al_cdr(Mod))),
-            xa_cmod_with_v(Mod, al_put(V, 1, Kept))
+            Names = xa_cmod_xcmfunord(Mod),
+            Pubs = xa_append_fast(
+                xa_shake_collect_pub(Names, xa_cmod_xcmlocals(Mod), nil),
+                xa_trm_impl_roots(Names, nil)
+            ),
+            Stds = [
+                "xa-std-parse-lisp",
+                "xa-std-format-sexp",
+                "xa-std-format-program",
+                "xa-std-sort-keys",
+                "xa-std-f64-parse"
+            ],
+            Tfn = xa_cmod_trace_fn(Mod),
+            Roots = case ((not (Tfn =:= nil orelse Tfn =:= [])) andalso (al_len(Tfn) > 0)) of
+                true -> al_cons("xa-std-json-str", Stds);
+                false -> Stds
+            end,
+            Vis = xa_air_shake_seed2_u(Roots, Pubs, xa_cmod_xcmtops(Mod), Funs, #{}, nil, al_len(Funs)),
+            case (Vis =:= nil orelse Vis =:= []) of
+                true -> Mod;
+                false ->
+                    Kept = xa_shake_filter_ord(Names, Vis, nil),
+                    V = al_cdr(al_cdr(al_cdr(Mod))),
+                    xa_cmod_with_v(Mod, al_put(V, 1, Kept))
+            end
     end.
 
 %% Root user exports and implicit trait dispatch, but not compiler-injected stdlib helpers merely because
@@ -3113,13 +3115,11 @@ xa_air_shake_mod(Mod, Force, StdRoots, KeepAllStdP) ->
             end;
         false ->
             Exps = xa_cmod_xcmexports(Mod1),
-            Funs = xa_cmod_xcmfuns(Mod1),
-            R0 = xa_shake_seed_names(StdRoots, Funs, nil, nil),
             case ((Exps =:= nil orelse Exps =:= []) andalso (Force =:= nil orelse Force =:= [])) of
-                true -> xa_shake_mod_finish(
+                true -> xa_air_shake_finish_u(
                     Mod1,
                     xa_air_collect_user_roots(xa_cmod_xcmfunord(Mod1), xa_cmod_xcmlocals(Mod1), nil),
-                    R0
+                    StdRoots
                 );
                 false -> case (Exps =:= nil orelse Exps =:= []) of
                     true -> Tt = xa_cmod_typtbl(Mod1),
@@ -3128,8 +3128,8 @@ xa_air_shake_mod(Mod, Force, StdRoots, KeepAllStdP) ->
                         false -> al_car(al_cdr(Tt))
                     end,
                     Pubs = xa_air_shake_pub_roots(xa_cmod_xcmfunord(Mod1), xa_cmod_xcmlocals(Mod1), St, nil),
-                    xa_shake_mod_finish(Mod1, Pubs, R0);
-                    false -> xa_shake_mod_finish(Mod1, Exps, R0)
+                    xa_air_shake_finish_u(Mod1, Pubs, StdRoots);
+                    false -> xa_air_shake_finish_u(Mod1, Exps, StdRoots)
                 end
             end
     end.
@@ -3154,6 +3154,7 @@ xa_air_dropped_user_fns(Names, Kept, Locals, St, Acc) ->
 %% The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
 %% results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
 %% its error slot `any`, which no effect-annotated function type admits.
+% !caps: !try
 xa_air_check_dropped_user_fns(Mod1u, Mod1s) ->
     Names = xa_cmod_xcmfunord(Mod1u),
     Kept = xa_cmod_xcmfunord(Mod1s),
@@ -3174,8 +3175,14 @@ xa_air_check_dropped_user_fns(Mod1u, Mod1s) ->
                     Seed = xa_shake_seed_names(Dead, Funs, nil, nil),
                     Reach = xa_shake_filter_ord(Names, xa_shake_bfs_loop(al_cdr(Seed), Funs, al_car(Seed)), nil),
                     V = al_cdr(al_cdr(al_cdr(Mod1u))),
-                    _Ty = xa_infer_types_mod_opts(xa_cmod_with_v(Mod1u, al_put(al_put(V, 1, Reach), 4, nil)), true, nil),
-                    true
+                    Rmod = xa_cmod_with_v(Mod1u, al_put(al_put(V, 1, Reach), 4, nil)),
+                    R = al_try(fun() -> xa_infer_types_mod_chk_subset(Rmod, Dead) end),
+                    case ((al_at(R, 0) =:= ok) andalso (not al_null(al_at(R, 1)))) of
+                        true -> true;
+                        false ->
+                            _Ty = xa_infer_types_mod_opts(Rmod, true, nil),
+                            true
+                    end
             end
     end.
 
@@ -4841,6 +4848,241 @@ xa_w13_scaffold_selftest() ->
     case (Bad =:= nil orelse Bad =:= []) of
         true -> true;
         false -> error(("W13-0 scaffold selftest failed: " ++ format_sexp(lists:reverse(Bad))))
+    end.
+
+%% Push every element of `xs` onto `stk` without reversing (order-independent reachability walk).
+% local
+xa_air_shake_push_all(Xs, Stk) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xa_air_shake_push_all(al_cdr(Xs), al_cons(al_car(Xs), Stk));
+        false -> Stk
+    end.
+
+%% Push `case` clause bodies onto `stk`, skipping datum keys.
+% local
+xa_air_shake_push_case(Cls, Stk) ->
+    case (is_list(Cls) andalso Cls =/= []) of
+        true ->
+            Cl = al_car(Cls),
+            xa_air_shake_push_case(
+                al_cdr(Cls),
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xa_air_shake_push_all(al_cdr(Cl), Stk);
+                    false -> Stk
+                end
+            );
+        false -> Stk
+    end.
+
+%% Push `cond` clause forms onto `stk`.
+% local
+xa_air_shake_push_cond(Cls, Stk) ->
+    case (is_list(Cls) andalso Cls =/= []) of
+        true ->
+            Cl = al_car(Cls),
+            xa_air_shake_push_cond(
+                al_cdr(Cls),
+                case (is_list(Cl) andalso Cl =/= []) of
+                    true -> xa_air_shake_push_all(Cl, Stk);
+                    false -> Stk
+                end
+            );
+        false -> Stk
+    end.
+
+%% Push `let`/`let*` binding RHSs onto `stk` matching `xa-push-mc-rhss`.
+% local
+xa_air_shake_push_let_rhss(Bnds, Stk) ->
+    case (is_list(Bnds) andalso Bnds =/= []) of
+        true ->
+            B = al_car(Bnds),
+            xa_air_shake_push_let_rhss(
+                al_cdr(Bnds),
+                case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                    true -> al_cons(al_nth(1, B), Stk);
+                    false -> Stk
+                end
+            );
+        false -> Stk
+    end.
+
+%% Fast `!map`-backed reachability scanner caching every checked symbol pointer in `seen` so each distinct symbol
+%% undergoes `symbol-to-string` and `funs` lookup at most once across the entire module; tail-calls `xa-air-shake-bfs-u`.
+% local
+% !unique: Vis: !map, Seen: !map
+% -spec xa_air_shake_scan_u(any(), any(), any(), map(), map(), integer()) -> any().
+xa_air_shake_scan_u(Stk, Work, Funs, Vis, Seen, StopAt) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> xa_air_shake_bfs_u(Work, Funs, Vis, Seen, StopAt);
+        false ->
+            Expr = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case is_atom(Expr) of
+                true -> case ((Expr =:= nil orelse Expr =:= []) orelse maps:is_key(Expr, Seen)) of
+                    true -> xa_air_shake_scan_u(Rem, Work, Funs, Vis, Seen, StopAt);
+                    false ->
+                        Nm = al_str(Expr),
+                        Ns = al_put(Seen, Expr, true),
+                        case (al_truthy(xa_sb_has_p(Nm, Funs)) andalso (not maps:is_key(Nm, Vis))) of
+                            true -> xa_air_shake_scan_u(Rem, al_cons(Nm, Work), Funs, al_put(Vis, Nm, true), Ns, StopAt);
+                            false -> xa_air_shake_scan_u(Rem, Work, Funs, Vis, Ns, StopAt)
+                        end
+                end;
+                false -> case (not (is_list(Expr) andalso Expr =/= [])) of
+                    true -> xa_air_shake_scan_u(Rem, Work, Funs, Vis, Seen, StopAt);
+                    false -> Hd = al_car(Expr),
+                    Args = al_cdr(Expr),
+                    case (not is_atom(Hd)) of
+                        true -> xa_air_shake_scan_u(xa_air_shake_push_all(Expr, Rem), Work, Funs, Vis, Seen, StopAt);
+                        false -> case ((Hd =:= quote) orelse (Hd =:= '__xa_vec_lit')) of
+                            true -> xa_air_shake_scan_u(Rem, Work, Funs, Vis, Seen, StopAt);
+                            false -> case ((Hd =:= '__xa_ffi_cb') andalso
+                                (is_list(Args) andalso Args =/= []) andalso
+                                is_list(al_car(Args))) of
+                                true -> Nm_1 = al_car(Args),
+                                case (al_truthy(xa_sb_has_p(Nm_1, Funs)) andalso (not maps:is_key(Nm_1, Vis))) of
+                                    true -> xa_air_shake_scan_u(Rem, al_cons(Nm_1, Work), Funs, al_put(Vis, Nm_1, true), Seen, StopAt);
+                                    false -> xa_air_shake_scan_u(Rem, Work, Funs, Vis, Seen, StopAt)
+                                end;
+                                false -> case (Hd =:= '__xa_uniq') of
+                                    true -> xa_air_shake_scan_u(
+                                        case al_pairp(al_cdr(Args)) of
+                                            true -> al_cons(al_nth(1, Args), Rem);
+                                            false -> Rem
+                                        end,
+                                        Work,
+                                        Funs,
+                                        Vis,
+                                        Seen,
+                                        StopAt
+                                    );
+                                    false -> case (Hd =:= 'case') of
+                                        true -> xa_air_shake_scan_u(
+                                            al_cons(al_car(Args), xa_air_shake_push_case(al_cdr(Args), Rem)),
+                                            Work,
+                                            Funs,
+                                            Vis,
+                                            Seen,
+                                            StopAt
+                                        );
+                                        false -> case ((Hd =:= 'let') orelse (Hd =:= 'let*')) of
+                                            true -> xa_air_shake_scan_u(
+                                                xa_air_shake_push_all(al_cdr(Args), xa_air_shake_push_let_rhss(al_car(Args), Rem)),
+                                                Work,
+                                                Funs,
+                                                Vis,
+                                                Seen,
+                                                StopAt
+                                            );
+                                            false -> case (Hd =:= 'mv-let') of
+                                                true -> xa_air_shake_scan_u(xa_air_shake_push_all(al_cdr(Args), Rem), Work, Funs, Vis, Seen, StopAt);
+                                                false -> case (Hd =:= lambda) of
+                                                    true -> xa_air_shake_scan_u(
+                                                        xa_air_shake_push_all(al_nth(4, xa_parse_lambda_hdr(Args)), Rem),
+                                                        Work,
+                                                        Funs,
+                                                        Vis,
+                                                        Seen,
+                                                        StopAt
+                                                    );
+                                                    false -> case (Hd =:= 'cond') of
+                                                        true -> xa_air_shake_scan_u(xa_air_shake_push_cond(Args, Rem), Work, Funs, Vis, Seen, StopAt);
+                                                        false -> S1 = xa_air_shake_push_all(Args, Rem),
+                                                        case ((Hd =:= nil orelse Hd =:= []) orelse maps:is_key(Hd, Seen)) of
+                                                            true -> xa_air_shake_scan_u(S1, Work, Funs, Vis, Seen, StopAt);
+                                                            false ->
+                                                                Nm_2 = al_str(Hd),
+                                                                Ns_1 = al_put(Seen, Hd, true),
+                                                                case (al_truthy(xa_sb_has_p(Nm_2, Funs)) andalso (not maps:is_key(Nm_2, Vis))) of
+                                                                    true -> xa_air_shake_scan_u(S1, al_cons(Nm_2, Work), Funs, al_put(Vis, Nm_2, true), Ns_1, StopAt);
+                                                                    false -> xa_air_shake_scan_u(S1, Work, Funs, Vis, Ns_1, StopAt)
+                                                                end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Seed `names1` then `names2` present in `funs` into `(vis !map)` and `work`, then start scanning `tops`.
+% local
+% !unique: Vis: !map
+% -spec xa_air_shake_seed2_u(any(), any(), any(), any(), map(), any(), integer()) -> any().
+xa_air_shake_seed2_u(Names1, Names2, Tops, Funs, Vis, Work, StopAt) ->
+    case (is_list(Names1) andalso Names1 =/= []) of
+        true -> Nm = al_car(Names1),
+        case (al_truthy(xa_sb_has_p(Nm, Funs)) andalso (not maps:is_key(Nm, Vis))) of
+            true ->
+                xa_air_shake_seed2_u(
+                    al_cdr(Names1),
+                    Names2,
+                    Tops,
+                    Funs,
+                    al_put(Vis, Nm, true),
+                    al_cons(Nm, Work),
+                    StopAt
+                );
+            false -> xa_air_shake_seed2_u(al_cdr(Names1), Names2, Tops, Funs, Vis, Work, StopAt)
+        end;
+        false -> case (is_list(Names2) andalso Names2 =/= []) of
+            true -> Nm_1 = al_car(Names2),
+            case (al_truthy(xa_sb_has_p(Nm_1, Funs)) andalso (not maps:is_key(Nm_1, Vis))) of
+                true ->
+                    xa_air_shake_seed2_u(
+                        nil,
+                        al_cdr(Names2),
+                        Tops,
+                        Funs,
+                        al_put(Vis, Nm_1, true),
+                        al_cons(Nm_1, Work),
+                        StopAt
+                    );
+                false -> xa_air_shake_seed2_u(nil, al_cdr(Names2), Tops, Funs, Vis, Work, StopAt)
+            end;
+            false -> xa_air_shake_scan_u(Tops, Work, Funs, Vis, #{}, StopAt)
+        end
+    end.
+
+%% BFS reachability closure over `funs` with early stop when all `stop-at` functions are visited (`stop-at > 0`).
+% local
+% !unique: Vis: !map, Seen: !map
+% -spec xa_air_shake_bfs_u(any(), any(), map(), map(), integer()) -> any().
+xa_air_shake_bfs_u(Work, Funs, Vis, Seen, StopAt) ->
+    case ((StopAt > 0) andalso (al_len(Vis) =:= StopAt)) of
+        true -> nil;
+        false -> case (Work =:= nil orelse Work =:= []) of
+            true -> Vis;
+            false -> Frec = xa_sb_get_val(al_car(Work), Funs),
+            case (Frec =:= nil orelse Frec =:= []) of
+                true -> xa_air_shake_bfs_u(al_cdr(Work), Funs, Vis, Seen, StopAt);
+                false -> xa_air_shake_scan_u(al_nth(3, Frec), al_cdr(Work), Funs, Vis, Seen, StopAt)
+            end
+        end
+    end.
+
+%% Finish AIR tree-shaking from root lists `roots` and `std-roots` using the symbol-cached `!map` BFS scanner.
+% local
+xa_air_shake_finish_u(Mod, Roots, StdRoots) ->
+    Funs = xa_cmod_xcmfuns(Mod),
+    case (Funs =:= nil orelse Funs =:= []) of
+        true -> Mod;
+        false ->
+            Names = xa_cmod_xcmfunord(Mod),
+            Vis = xa_air_shake_seed2_u(StdRoots, Roots, xa_cmod_xcmtops(Mod), Funs, #{}, nil, al_len(Funs)),
+            case (Vis =:= nil orelse Vis =:= []) of
+                true -> Mod;
+                false ->
+                    Kept = xa_shake_filter_ord(Names, Vis, nil),
+                    V = al_cdr(al_cdr(al_cdr(Mod))),
+                    xa_cmod_with_v(Mod, al_put(V, 1, Kept))
+            end
     end.
 
 %% Alien semantics helpers

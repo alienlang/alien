@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 267 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 270 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3020,6 +3020,7 @@ func xaAirPtwMatchFboxCold(blk any) any {
 }
 
 // Scan instructions of one block for strict no-alloc/no-GC/no-sandbox eligibility; returns (ok . callees).
+// Direct calls are tagged `'call`; tailcalls are tagged `'tc` in `xa-air-ptw-scan-blks`.
 // local
 func xaAirPtwScanInsts(insts any, i any, n any, callees any) any {
 	if (i >= n) {
@@ -3047,7 +3048,7 @@ func xaAirPtwScanInsts(insts any, i any, n any, callees any) any {
 				insts,
 				alWrap((i + 1)),
 				n,
-				alCons(alCons(alStr(xaAirVOpArg1(alHead(args))), alTail(args)), callees),
+				alCons(alCons(alSym("call"), alCons(alStr(xaAirVOpArg1(alHead(args))), alTail(args))), callees),
 			)
 		} else {
 			return alCons(nil, nil)
@@ -3091,7 +3092,7 @@ func xaAirPtwScanBlks(blocks any, b any, nb any, deadf any, fboxm any, callees a
 					nb,
 					deadf,
 					fboxm,
-					alCons(alCons(alStr(xaAirVOpArg1(alHead(targs))), alTail(targs)), alTail(ir)),
+					alCons(alCons(alSym("tc"), alCons(alStr(xaAirVOpArg1(alHead(targs))), alTail(targs))), alTail(ir)),
 				)
 			} else {
 				return alCons(nil, nil)
@@ -3108,20 +3109,6 @@ func xaAirPtwHasLoopP(blocks any, b any, nb any) any {
 		return true
 	} else {
 		return xaAirPtwHasLoopP(blocks, alWrap((b + 1)), nb)
-	}
-}
-
-// local
-func xaAirPtwPickParam(params any, idx any) any {
-	if (params == nil) {
-		return nil
-	} else {
-		p := alHead(params)
-		if alEqual(alStr(xaAirVParamType(p)), "val") {
-			return alCons(idx, xaAirVParamName(p))
-		} else {
-			return xaAirPtwPickParam(alTail(params), alWrap((idx + 1)))
-		}
 	}
 }
 
@@ -3150,7 +3137,7 @@ func xaAirPtwAllNames(fns any, acc any) any {
 	}
 }
 
-// Analyze one function into `#(fn pidx pname kind sites callees blkidx rr preds deadf)` or nil.
+// Analyze one function into `#(fn plist avail-ps kind sites callees blkidx rr preds deadf)` or nil.
 // local
 func xaAirPtwAnalyzeFn(fn any, allNames any) any {
 	fname := xaAirFnName(fn)
@@ -3179,8 +3166,8 @@ func xaAirPtwAnalyzeFn(fn any, allNames any) any {
 	if (!alTruthy(elig)) {
 		return nil
 	} else {
-		pp := xaAirPtwPickParam(xaAirBlkParams(alVecRef(blocks, 0)), 0)
-		if (pp == nil) {
+		vps := xaAirPtwPickParams(xaAirBlkParams(alVecRef(blocks, 0)), 0, 2, nil)
+		if (vps == nil) {
 			return nil
 		} else {
 			blkidx := xaAirFnBlkidx(fn)
@@ -3203,7 +3190,17 @@ func xaAirPtwAnalyzeFn(fn any, allNames any) any {
 						return nil
 					} else {
 						rr := xaAirOptBlksRpo(blocks, blkidx)
-						return []any{fn, alHead(pp), alTail(pp), sk, sites, alTail(sr), blkidx, rr, preds, deadf}
+						p1 := []any{alHead(vps)}
+						plist := func() any {
+							if (pairp(sites) &&
+								pairp(alTail(vps)) &&
+								(!(alTruthy(xaAirPtwLocalSitesOkP(alHead(rr), blocks, preds, deadf, sites, p1, sk))))) {
+								return vps
+							} else {
+								return p1
+							}
+						}()
+						return []any{fn, plist, vps, sk, sites, alTail(sr), blkidx, rr, preds, deadf}
 					}
 				}
 			}
@@ -3226,21 +3223,23 @@ func xaAirPtwCollect(fns any, allNames any, acc any) any {
 }
 
 // local
-func xaAirPtwPropKindCallees(cs any, cands any, k any) any {
+func xaAirPtwPropKindCallees(cs any, cands any, k any, maxnp any) any {
 	if (cs == nil) {
-		return k
+		return alCons(k, maxnp)
 	} else {
-		cn := alHead(alHead(cs))
+		cn := alHead(alTail(alHead(cs)))
 		cr := alGet(cands, cn)
 		ck := func() any { if (cr == nil) { return nil }; return alVecRef(cr, 3) }()
+		cnp := func() any { if (cr == nil) { return 1 }; return xaListLen(alVecRef(cr, 1)) }()
+		nnp := func() any { if (cnp > maxnp) { return cnp }; return maxnp }()
 		if (ck == nil) {
-			return xaAirPtwPropKindCallees(alTail(cs), cands, k)
+			return xaAirPtwPropKindCallees(alTail(cs), cands, k, nnp)
 		} else if (k == nil) {
-			return xaAirPtwPropKindCallees(alTail(cs), cands, ck)
+			return xaAirPtwPropKindCallees(alTail(cs), cands, ck, nnp)
 		} else if alEq(k, ck) {
-			return xaAirPtwPropKindCallees(alTail(cs), cands, k)
+			return xaAirPtwPropKindCallees(alTail(cs), cands, k, nnp)
 		} else {
-			return alSym("mix")
+			return alCons(alSym("mix"), nnp)
 		}
 	}
 }
@@ -3253,30 +3252,32 @@ func xaAirPtwPropKindsStep(ks any, cands any, chg any) any {
 		nm := alHead(ks)
 		r := alGet(cands, nm)
 		k0 := alVecRef(r, 3)
-		if (!(k0 == nil)) {
-			return xaAirPtwPropKindsStep(alTail(ks), cands, chg)
+		pl0 := alVecRef(r, 1)
+		vps := alVecRef(r, 2)
+		pr := xaAirPtwPropKindCallees(alVecRef(r, 5), cands, k0, xaListLen(pl0))
+		nk := alHead(pr)
+		nnp := alTail(pr)
+		newK := func() any { if ((k0 == nil) && (!(nk == nil)) && (!(alEq(nk, alSym("mix"))))) { return nk }; return k0 }()
+		newPl := func() any { if ((nnp > xaListLen(pl0)) && (xaListLen(vps) >= nnp)) { return vps }; return pl0 }()
+		if ((!(alEq(newK, k0))) || (!(xaListLen(newPl) == xaListLen(pl0)))) {
+			return xaAirPtwPropKindsStep(
+				alTail(ks),
+				alPut(cands, nm, []any{
+					alVecRef(r, 0),
+					newPl,
+					vps,
+					newK,
+					alVecRef(r, 4),
+					alVecRef(r, 5),
+					alVecRef(r, 6),
+					alVecRef(r, 7),
+					alVecRef(r, 8),
+					alVecRef(r, 9),
+				}),
+				true,
+			)
 		} else {
-			nk := xaAirPtwPropKindCallees(alVecRef(r, 5), cands, nil)
-			if ((!(nk == nil)) && (!(alEq(nk, alSym("mix"))))) {
-				return xaAirPtwPropKindsStep(
-					alTail(ks),
-					alPut(cands, nm, []any{
-						alVecRef(r, 0),
-						alVecRef(r, 1),
-						alVecRef(r, 2),
-						nk,
-						alVecRef(r, 4),
-						alVecRef(r, 5),
-						alVecRef(r, 6),
-						alVecRef(r, 7),
-						alVecRef(r, 8),
-						alVecRef(r, 9),
-					}),
-					true,
-				)
-			} else {
-				return xaAirPtwPropKindsStep(alTail(ks), cands, chg)
-			}
+			return xaAirPtwPropKindsStep(alTail(ks), cands, chg)
 		}
 	}
 }
@@ -3295,34 +3296,58 @@ func xaAirPtwPropKinds(cands any, rounds any) any {
 	}
 }
 
+// Direct `call` callees must be in `cands` or `ro-fns`; `tailcall` callees may exit to any function.
 // local
-func xaAirPtwCalleesInP(cs any, cands any) any {
+func xaAirPtwCalleesInP(cs any, cands any, roFns any) any {
 	if (cs == nil) {
 		return true
-	} else if (!(alHas(cands, alHead(alHead(cs))))) {
-		return nil
 	} else {
-		return xaAirPtwCalleesInP(alTail(cs), cands)
-	}
-}
-
-// local
-func xaAirPtwPruneCallees(ks any, cands any, chg any) any {
-	if (ks == nil) {
-		return alCons(cands, chg)
-	} else {
-		nm := alHead(ks)
-		r := alGet(cands, nm)
-		if ((!(alVecRef(r, 3) == nil)) && alTruthy(xaAirPtwCalleesInP(alVecRef(r, 5), cands))) {
-			return xaAirPtwPruneCallees(alTail(ks), cands, chg)
+		c := alHead(cs)
+		tag := alHead(c)
+		cn := alHead(alTail(c))
+		if alEq(tag, alSym("tc")) {
+			return xaAirPtwCalleesInP(alTail(cs), cands, roFns)
+		} else if (alHas(cands, cn) || alHas(roFns, cn)) {
+			return xaAirPtwCalleesInP(alTail(cs), cands, roFns)
 		} else {
-			return xaAirPtwPruneCallees(alTail(ks), alDel(cands, nm), true)
+			return nil
 		}
 	}
 }
 
 // local
-func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, retp any) any {
+func xaAirPtwPruneCallees(ks any, cands any, roFns any, chg any) any {
+	if (ks == nil) {
+		return alCons(cands, chg)
+	} else {
+		nm := alHead(ks)
+		r := alGet(cands, nm)
+		if ((!(alVecRef(r, 3) == nil)) && alTruthy(xaAirPtwCalleesInP(alVecRef(r, 5), cands, roFns))) {
+			return xaAirPtwPruneCallees(alTail(ks), cands, roFns, chg)
+		} else {
+			return xaAirPtwPruneCallees(alTail(ks), alDel(cands, nm), roFns, true)
+		}
+	}
+}
+
+// True when every required writable param `(idx . _)` in `plist` has its call-site arg proven of kind `sk` in `st`.
+// local
+func xaAirPtwCallArgsOkP(plist any, cargs any, st any, sk any) any {
+	if (plist == nil) {
+		return true
+	} else {
+		ca := nth(alHead(alHead(plist)), cargs)
+		cv := func() any { if (ca == nil) { return nil }; return xaAirPwfVar(ca) }()
+		if ((!(cv == nil)) && alEq(alGet(st, cv), sk)) {
+			return xaAirPtwCallArgsOkP(alTail(plist), cargs, st, sk)
+		} else {
+			return nil
+		}
+	}
+}
+
+// local
+func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, roFns any, retp any) any {
 	if (i >= n) {
 		return alCons(true, st)
 	} else {
@@ -3342,27 +3367,31 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, retp any) any
 					return alPut(st, dst, vk)
 				}
 			}()
-			return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, retp)
+			return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
 		} else if alEqual(op, "call") {
 			cn := alStr(xaAirVOpArg1(alHead(args)))
 			cr := alGet(cands, cn)
-			ca := func() any { if (cr == nil) { return nil }; return nth(alVecRef(cr, 1), alTail(args)) }()
-			cv := func() any { if (ca == nil) { return nil }; return xaAirPwfVar(ca) }()
-			ok := ((!(cr == nil)) && (!(cv == nil)) && alEq(alGet(st, cv), alVecRef(cr, 3)))
-			if (!alTruthy(ok)) {
-				return alCons(nil, st)
+			if (!(cr == nil)) {
+				if (!(alTruthy(xaAirPtwCallArgsOkP(alVecRef(cr, 1), alTail(args), st, alVecRef(cr, 3))))) {
+					return alCons(nil, st)
+				} else {
+					rk := alGet(retp, cn)
+					st1 := func() any {
+						if (dst == nil) {
+							return st
+						} else if (rk == nil) {
+							return xaAirPwfKill(st, dst)
+						} else {
+							return alPut(st, dst, rk)
+						}
+					}()
+					return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
+				}
+			} else if alHas(roFns, cn) {
+				st1 := func() any { if (dst == nil) { return st }; return xaAirPwfKill(st, dst) }()
+				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
 			} else {
-				rk := alGet(retp, cn)
-				st1 := func() any {
-					if (dst == nil) {
-						return st
-					} else if (rk == nil) {
-						return xaAirPwfKill(st, dst)
-					} else {
-						return alPut(st, dst, rk)
-					}
-				}()
-				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, retp)
+				return alCons(nil, st)
 			}
 		} else if (alEqual(op, "call.rt") && alTruthy(xaAirPtwFbipRtP(xaAirVCalleeName(args)))) {
 			fk := xaAirPwfRtKind(xaAirVCalleeName(args))
@@ -3372,7 +3401,7 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, retp any) any
 				return alCons(nil, st)
 			} else {
 				st1 := func() any { if (dst == nil) { return st }; return alPut(st, dst, fk) }()
-				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, retp)
+				return xaAirPtwXferInsts(insts, alWrap((i + 1)), n, st1, cands, roFns, retp)
 			}
 		} else {
 			return xaAirPtwXferInsts(
@@ -3381,6 +3410,7 @@ func xaAirPtwXferInsts(insts any, i any, n any, st any, cands any, retp any) any
 				n,
 				xaAirPtwKillDsts(xaAirInstDsts(ins), st),
 				cands,
+				roFns,
 				retp,
 			)
 		}
@@ -3481,7 +3511,7 @@ func xaAirPtwMergeParams(ks any, pm any, st any) any {
 }
 
 // local
-func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp any, exits any, entrySt any, strictP any, okP any, retK any, retSeen any) any {
+func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, roFns any, retp any, exits any, entrySt any, strictP any, okP any, retK any, retSeen any) any {
 	if ((rpo == nil) || (!alTruthy(okP))) {
 		return []any{okP, exits, retK, retSeen}
 	} else {
@@ -3493,6 +3523,7 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp
 				preds,
 				deadf,
 				cands,
+				roFns,
 				retp,
 				exits,
 				entrySt,
@@ -3516,7 +3547,7 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp
 				}
 			}()
 			insts := xaAirBlkInsts(blk)
-			xr := xaAirPtwXferInsts(insts, 0, xaAirVNinsts(insts), st0, cands, retp)
+			xr := xaAirPtwXferInsts(insts, 0, xaAirVNinsts(insts), st0, cands, roFns, retp)
 			if (!alTruthy(alHead(xr))) {
 				return []any{nil, exits, nil, nil}
 			} else {
@@ -3527,10 +3558,8 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp
 				if alEqual(top, "tailcall") {
 					cn := alStr(xaAirVOpArg1(alHead(targs)))
 					cr := alGet(cands, cn)
-					ca := func() any { if (cr == nil) { return nil }; return nth(alVecRef(cr, 1), alTail(targs)) }()
-					cv := func() any { if (ca == nil) { return nil }; return xaAirPwfVar(ca) }()
-					tok := ((!(cr == nil)) && (!(cv == nil)) && alEq(alGet(st1, cv), alVecRef(cr, 3)))
-					rk := func() any { if alTruthy(tok) { return alGet(retp, cn) }; return nil }()
+					tok := func() any { if (cr == nil) { return true }; return xaAirPtwCallArgsOkP(alVecRef(cr, 1), alTail(targs), st1, alVecRef(cr, 3)) }()
+					rk := func() any { if ((!(cr == nil)) && alTruthy(tok)) { return alGet(retp, cn) }; return nil }()
 					nrk := func() any {
 						if (!alTruthy(retSeen)) {
 							return rk
@@ -3546,6 +3575,7 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp
 						preds,
 						deadf,
 						cands,
+						roFns,
 						retp,
 						alPut(exits, b, st1),
 						entrySt,
@@ -3572,6 +3602,7 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp
 						preds,
 						deadf,
 						cands,
+						roFns,
 						retp,
 						alPut(exits, b, st1),
 						entrySt,
@@ -3587,6 +3618,7 @@ func xaAirPtwWalkPass(rpo any, blocks any, preds any, deadf any, cands any, retp
 						preds,
 						deadf,
 						cands,
+						roFns,
 						retp,
 						alPut(exits, b, st1),
 						entrySt,
@@ -3617,7 +3649,7 @@ func xaAirPtwSitesOkP(sites any, exits any) any {
 }
 
 // local
-func xaAirPtwVerifyFp(rpo any, blocks any, preds any, deadf any, sites any, cands any, retp any, est any, exits any, prevExits any, rounds any) any {
+func xaAirPtwVerifyFp(rpo any, blocks any, preds any, deadf any, sites any, cands any, roFns any, retp any, est any, exits any, prevExits any, rounds any) any {
 	if (rounds <= 0) {
 		return alCons(nil, nil)
 	} else {
@@ -3627,6 +3659,7 @@ func xaAirPtwVerifyFp(rpo any, blocks any, preds any, deadf any, sites any, cand
 			preds,
 			deadf,
 			cands,
+			roFns,
 			retp,
 			exits,
 			est,
@@ -3653,6 +3686,7 @@ func xaAirPtwVerifyFp(rpo any, blocks any, preds any, deadf any, sites any, cand
 					deadf,
 					sites,
 					cands,
+					roFns,
 					retp,
 					est,
 					nex,
@@ -3665,33 +3699,62 @@ func xaAirPtwVerifyFp(rpo any, blocks any, preds any, deadf any, sites any, cand
 }
 
 // local
-func xaAirPtwVerifyRec(rec any, cands any, retp any) any {
+func xaAirPtwVerifyRec(rec any, cands any, roFns any, retp any) any {
 	fn := alVecRef(rec, 0)
 	blocks := xaAirFnBlocks(fn)
 	rpo := alHead(alVecRef(rec, 7))
 	preds := alVecRef(rec, 8)
 	deadf := alVecRef(rec, 9)
 	sites := alVecRef(rec, 4)
-	est := alPut(map[any]any{}, alVecRef(rec, 2), alVecRef(rec, 3))
-	return xaAirPtwVerifyFp(rpo, blocks, preds, deadf, sites, cands, retp, est, map[any]any{}, nil, 16)
+	est := xaAirPtwSeedEst(alVecRef(rec, 1), alVecRef(rec, 3), map[any]any{})
+	return xaAirPtwVerifyFp(
+		rpo,
+		blocks,
+		preds,
+		deadf,
+		sites,
+		cands,
+		roFns,
+		retp,
+		est,
+		map[any]any{},
+		nil,
+		16,
+	)
 }
 
 // local
-func xaAirPtwGfpStep(ks any, cands any, retp any, ncands any, nretp any, chg any) any {
+func xaAirPtwGfpStep(ks any, cands any, roFns any, retp any, ncands any, nretp any, chg any) any {
 	if (ks == nil) {
 		return []any{ncands, nretp, chg}
 	} else {
 		nm := alHead(ks)
 		r := alGet(cands, nm)
-		vr := xaAirPtwVerifyRec(r, cands, retp)
+		vr := xaAirPtwVerifyRec(r, cands, roFns, retp)
 		if (!alTruthy(alHead(vr))) {
-			return xaAirPtwGfpStep(alTail(ks), cands, retp, alDel(ncands, nm), xaAirPwfKill(nretp, nm), true)
+			return xaAirPtwGfpStep(
+				alTail(ks),
+				cands,
+				roFns,
+				retp,
+				alDel(ncands, nm),
+				xaAirPwfKill(nretp, nm),
+				true,
+			)
 		} else {
 			oldRk := alGet(retp, nm)
 			newRk := nth(1, vr)
 			rkChg := (!(alEq(oldRk, newRk)))
 			nr2 := func() any { if (newRk == nil) { return xaAirPwfKill(nretp, nm) }; return alPut(nretp, nm, newRk) }()
-			return xaAirPtwGfpStep(alTail(ks), cands, retp, ncands, nr2, alOr(chg, func() any { return rkChg }))
+			return xaAirPtwGfpStep(
+				alTail(ks),
+				cands,
+				roFns,
+				retp,
+				ncands,
+				nr2,
+				alOr(chg, func() any { return rkChg }),
+			)
 		}
 	}
 }
@@ -3713,17 +3776,17 @@ func xaAirPtwInitRetp(ks any, cands any, acc any) any {
 }
 
 // local
-func xaAirPtwGfpPair(cands any, retp any, rounds any) any {
+func xaAirPtwGfpPair(cands any, roFns any, retp any, rounds any) any {
 	if (alLen(cands) == 0) {
 		return alCons(cands, retp)
 	} else if (rounds <= 0) {
 		return alCons(map[any]any{}, map[any]any{})
 	} else {
-		p0 := xaAirPtwPruneCallees(mapKeys(cands), cands, nil)
+		p0 := xaAirPtwPruneCallees(mapKeys(cands), cands, roFns, nil)
 		c1 := alHead(p0)
-		st := xaAirPtwGfpStep(mapKeys(c1), c1, retp, c1, retp, alTail(p0))
+		st := xaAirPtwGfpStep(mapKeys(c1), c1, roFns, retp, c1, retp, alTail(p0))
 		if alTruthy(nth(2, st)) {
-			return xaAirPtwGfpPair(nth(0, st), nth(1, st), alWrap((rounds - 1)))
+			return xaAirPtwGfpPair(nth(0, st), roFns, nth(1, st), alWrap((rounds - 1)))
 		} else {
 			return alCons(nth(0, st), nth(1, st))
 		}
@@ -3744,7 +3807,7 @@ func xaAirPtwAddCs(cs any, acc any) any {
 	if (cs == nil) {
 		return acc
 	} else {
-		return xaAirPtwAddCs(alTail(cs), alPut(acc, alHead(alHead(cs)), true))
+		return xaAirPtwAddCs(alTail(cs), alPut(acc, alHead(alTail(alHead(cs))), true))
 	}
 }
 
@@ -5114,17 +5177,16 @@ func xaAirPtwTwinAttrs(attrs any, acc any) any {
 	}
 }
 
-// True when twin entry parameter `pidx` holds proven kind `sk` on entry and every non-dead back-edge into `b0`.
+// True when twin entry parameter `pname` holds proven kind `sk` on entry and every non-dead back-edge into `b0`.
 // local
-func xaAirPtwB0KindOkP(rec any, exits any) any {
+func xaAirPtwB0KindOkP(rec any, pname any, exits any) any {
 	es := alGet(alVecRef(rec, 8), 0)
-	pname := alVecRef(rec, 2)
 	sk := alVecRef(rec, 3)
 	if (es == nil) {
 		return true
 	} else {
 		b0 := alVecRef(xaAirFnBlocks(alVecRef(rec, 0)), 0)
-		est := alPut(map[any]any{}, pname, sk)
+		est := xaAirPtwSeedEst(alVecRef(rec, 1), sk, map[any]any{})
 		pm := alTail(xaAirPtwJoinEdges(
 			es,
 			exits,
@@ -5238,11 +5300,33 @@ func xaAirPtwElideLvWdisp(blocks any, i any, nb any, nst any, acc any) any {
 }
 
 // local
-func xaAirPtwBuildTwin(rec any, twins any, conv any, retp any) any {
+func xaAirPtwTagPlist(plist any, rec any, exits any, kstr any, bv any, nparams any) any {
+	if ((plist == nil) || (kstr == nil)) {
+		return alCons(bv, nparams)
+	} else {
+		p := alHead(plist)
+		pidx := alHead(p)
+		pnm := alTail(p)
+		if alTruthy(xaAirPtwB0KindOkP(rec, pnm, exits)) {
+			return xaAirPtwTagPlist(
+				alTail(plist),
+				rec,
+				exits,
+				kstr,
+				xaAirPtwTagB0(bv, pidx, kstr),
+				xaAirPtwTagParam(nparams, 0, pidx, kstr, nil),
+			)
+		} else {
+			return xaAirPtwTagPlist(alTail(plist), rec, exits, kstr, bv, nparams)
+		}
+	}
+}
+
+// local
+func xaAirPtwBuildTwin(rec any, twins any, conv any, roFns any, retp any) any {
 	fn := alVecRef(rec, 0)
-	pidx := alVecRef(rec, 1)
-	vr := xaAirPtwVerifyRec(rec, conv, retp)
-	kstr := func() any { if (alTruthy(alHead(vr)) && alTruthy(xaAirPtwB0KindOkP(rec, nth(2, vr)))) { return xaAirPtwKindStr(alVecRef(rec, 3)) }; return nil }()
+	vr := xaAirPtwVerifyRec(rec, conv, roFns, retp)
+	kstr := func() any { if alTruthy(alHead(vr)) { return xaAirPtwKindStr(alVecRef(rec, 3)) }; return nil }()
 	blocks0 := xaAirFnBlocks(fn)
 	nb := alLen(blocks0)
 	sites := alVecRef(rec, 4)
@@ -5265,8 +5349,9 @@ func xaAirPtwBuildTwin(rec any, twins any, conv any, retp any) any {
 		}
 	}()
 	bv2 := xaAirPtwRetargetBlks(bv1, 0, alLen(bv1), twins, nil)
-	bv3 := func() any { if (kstr == nil) { return bv2 }; return xaAirPtwTagB0(bv2, pidx, kstr) }()
-	nparams := func() any { if (kstr == nil) { return xaAirFnParams(fn) }; return xaAirPtwTagParam(xaAirFnParams(fn), 0, pidx, kstr, nil) }()
+	tr := func() any { if (kstr == nil) { return alCons(bv2, xaAirFnParams(fn)) }; return xaAirPtwTagPlist(alVecRef(rec, 1), rec, nth(2, vr), kstr, bv2, xaAirFnParams(fn)) }()
+	bv3 := alHead(tr)
+	nparams := alTail(tr)
 	tfn0 := xaAirMkFn(
 		alCat(xaAirFnName(fn), "__pwf"),
 		nparams,
@@ -5344,7 +5429,7 @@ func xaAirPtwWrapOrig(rec any) any {
 	b0n := xaAirBlkName(b0)
 	wps := xaAirPtwFreshParams(xaAirBlkParams(b0), 0, nil)
 	wvs := xaAirPtwParamVars(wps, nil)
-	vp := nth(alVecRef(rec, 1), wvs)
+	plist := alVecRef(rec, 1)
 	sub := xaAirPwfSubtag(alVecRef(rec, 3))
 	fbref := []any{alSym("blk-ref"), b0n, wvs}
 	bSb := xaAirMkBlk(
@@ -5379,121 +5464,10 @@ func xaAirPtwWrapOrig(rec any) any {
 		),
 		nil,
 	)
-	bTg := xaAirMkBlk(
-		1,
-		"ptw_tg",
-		nil,
-		xaAirListToVec(
-			[]any{
-				xaAirMkInst([]any{[]any{"ptw_vb", "i64"}}, "l.val.bits", []any{vp}, nil, nil, nil),
-				xaAirMkInst(
-					[]any{[]any{"ptw_t", "i64"}},
-					"l.and",
-					[]any{[]any{alSym("var"), "ptw_vb"}, []any{alSym("imm-i"), 7}},
-					nil,
-					nil,
-					nil,
-				),
-				xaAirMkInst(
-					[]any{[]any{"ptw_tc", "b1"}},
-					"l.eq",
-					[]any{[]any{alSym("var"), "ptw_t"}, []any{alSym("imm-i"), 5}},
-					nil,
-					nil,
-					nil,
-				),
-			},
-		),
-		xaAirMkTerm(
-			"br",
-			[]any{[]any{alSym("var"), "ptw_tc"}, []any{alSym("blk-ref"), "ptw_hd", nil}, fbref},
-			nil,
-			nil,
-		),
-		nil,
-	)
-	bHd := xaAirMkBlk(
-		2,
-		"ptw_hd",
-		nil,
-		xaAirListToVec(
-			[]any{
-				xaAirMkInst(
-					[]any{[]any{"ptw_h", "i64"}},
-					"l.load",
-					[]any{[]any{alSym("imm-type"), "i64"}, vp, []any{alSym("imm-i"), -5}},
-					nil,
-					nil,
-					nil,
-				),
-				xaAirMkInst(
-					[]any{[]any{"ptw_st", "i64"}},
-					"l.and",
-					[]any{[]any{alSym("var"), "ptw_h"}, []any{alSym("imm-i"), 248}},
-					nil,
-					nil,
-					nil,
-				),
-				xaAirMkInst(
-					[]any{[]any{"ptw_hc", "b1"}},
-					"l.eq",
-					[]any{[]any{alSym("var"), "ptw_st"}, []any{alSym("imm-i"), sub}},
-					nil,
-					nil,
-					nil,
-				),
-			},
-		),
-		xaAirMkTerm(
-			"br",
-			[]any{[]any{alSym("var"), "ptw_hc"}, []any{alSym("blk-ref"), "ptw_ow", nil}, fbref},
-			nil,
-			nil,
-		),
-		nil,
-	)
-	bOw := xaAirMkBlk(
-		3,
-		"ptw_ow",
-		nil,
-		xaAirListToVec(
-			[]any{
-				xaAirMkInst(
-					[]any{[]any{"ptw_ob", "i64"}},
-					"l.sub",
-					[]any{[]any{alSym("var"), "ptw_vb"}, []any{alSym("imm-i"), 5}},
-					nil,
-					nil,
-					nil,
-				),
-				xaAirMkInst(
-					[]any{[]any{"ptw_ow", "i64"}},
-					"call.rt",
-					[]any{[]any{alSym("imm-sym"), "rt_w1d_vec_writable"}, []any{alSym("var"), "ptw_ob"}},
-					nil,
-					nil,
-					nil,
-				),
-				xaAirMkInst(
-					[]any{[]any{"ptw_oc", "b1"}},
-					"l.ne",
-					[]any{[]any{alSym("var"), "ptw_ow"}, []any{alSym("imm-i"), 0}},
-					nil,
-					nil,
-					nil,
-				),
-			},
-		),
-		xaAirMkTerm(
-			"br",
-			[]any{[]any{alSym("var"), "ptw_oc"}, []any{alSym("blk-ref"), "ptw_go", nil}, fbref},
-			nil,
-			nil,
-		),
-		nil,
-	)
+	chks := xaAirPtwWrapChecks(plist, 0, 1, wvs, sub, fbref, nil)
+	goId := alWrap((1 + alWrap((3 * xaListLen(plist)))))
 	bGo := xaAirMkBlk(
-		4,
+		goId,
 		"ptw_go",
 		nil,
 		xaAirListToVec(nil),
@@ -5505,7 +5479,8 @@ func xaAirPtwWrapOrig(rec any) any {
 		),
 		nil,
 	)
-	nblks := xaAirListToVec(xaAppendFast([]any{bSb, bTg, bHd, bOw, bGo}, xaAirPtwShiftBlks(blocks, 0, nb, 5, nil)))
+	hdr := alCons(bSb, xaAppendFast(chks, []any{bGo}))
+	nblks := xaAirListToVec(xaAppendFast(hdr, xaAirPtwShiftBlks(blocks, 0, nb, alWrap((goId + 1)), nil)))
 	fn1 := xaAirMkFn(
 		xaAirFnName(fn),
 		wps,
@@ -5522,22 +5497,23 @@ func xaAirPtwWrapOrig(rec any) any {
 }
 
 // local
-func xaAirPtwApplyFns(fns any, twins any, conv any, retp any, acc any, extra any) any {
+func xaAirPtwApplyFns(fns any, twins any, conv any, roFns any, retp any, acc any, extra any) any {
 	if (fns == nil) {
 		return xaAppendFast(reverse(acc), reverse(extra))
 	} else {
 		fn := alHead(fns)
 		r := alGet(twins, xaAirFnName(fn))
 		if (r == nil) {
-			return xaAirPtwApplyFns(alTail(fns), twins, conv, retp, alCons(fn, acc), extra)
+			return xaAirPtwApplyFns(alTail(fns), twins, conv, roFns, retp, alCons(fn, acc), extra)
 		} else {
 			return xaAirPtwApplyFns(
 				alTail(fns),
 				twins,
 				conv,
+				roFns,
 				retp,
 				alCons(xaAirPtwWrapOrig(r), acc),
-				alCons(xaAirPtwBuildTwin(r, twins, conv, retp), extra),
+				alCons(xaAirPtwBuildTwin(r, twins, conv, roFns, retp), extra),
 			)
 		}
 	}
@@ -5832,8 +5808,12 @@ func xaAirOptBwUleDomP(vr any, k int64, b int64, cx any, n int64) any {
 	}
 }
 
+func xaAirOptLFnPostRo(fn any, roFns any) any {
+	return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
+}
+
 func xaAirOptLFnPost(fn any) any {
-	return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFn(fn)))))
+	return xaAirOptLFnPostRo(fn, nil)
 }
 
 func xaAirOptLFnsPreLoop(fns any, acc any) any {
@@ -5858,21 +5838,27 @@ func xaAirWproofLCheckPreIpa(fns any, acc any) any {
 	}
 }
 
-// Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
-// before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
+// Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, post-loop read-only leaf-loop
+// inlining, and x86-64 `"sv-nomv"` promotion before post-PTW passes.
 func xaAirPtwPostFnsData(fns any, modData any) any {
 	fns0 := xaAirWproofLCheckPreIpa(fns, nil)
 	fns1 := xaAirIpaLenRangeLMod(fns0, modData)
-	fns2 := xaAirIpaSvnmPromoteX64(fns1)
-	return xaAirPtwPostFns(fns2, nil)
+	fns1b := xaAirOptLInlineRoLoopFns(fns1)
+	fns2 := xaAirIpaSvnmPromoteX64(fns1b)
+	roFns := xaAirPwfRoFns(fns2, map[any]any{})
+	return xaAirPtwPostFnsRo(fns2, roFns, nil)
 }
 
-func xaAirPtwPostFns(fns any, acc any) any {
+func xaAirPtwPostFnsRo(fns any, roFns any, acc any) any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
-		return xaAirPtwPostFns(alTail(fns), alCons(xaAirOptLFnPost(alHead(fns)), acc))
+		return xaAirPtwPostFnsRo(alTail(fns), roFns, alCons(xaAirOptLFnPostRo(alHead(fns), roFns), acc))
 	}
+}
+
+func xaAirPtwPostFns(fns any, acc any) any {
+	return xaAirPtwPostFnsRo(fns, nil, acc)
 }
 
 // Exact floor arithmetic right shift of signed 64-bit `w` by `k` in `0..63` (safe for negative BigInts).
@@ -5928,13 +5914,14 @@ func xaAirOptLoopShortTripP(lim any, iv any, fx_2 any, c int64, mt int64) any {
 // Module-wide Proven-Writable Fast Twin pass on finalized AIR-L functions.
 func xaAirPtwModPass(fns any, modData any) any {
 	allNames := xaAirPtwAllNames(fns, map[any]any{})
+	roFns := xaAirPwfRoFns(fns, map[any]any{})
 	c0 := xaAirPtwCollect(fns, allNames, map[any]any{})
 	if (alLen(c0) == 0) {
 		return fns
 	} else {
 		c1 := xaAirPtwPropKinds(c0, 6)
 		retp0 := xaAirPtwInitRetp(mapKeys(c1), c1, map[any]any{})
-		gp := xaAirPtwGfpPair(c1, retp0, 12)
+		gp := xaAirPtwGfpPair(c1, roFns, retp0, 12)
 		conv := alHead(gp)
 		retp := alTail(gp)
 		called := xaAirPtwCalledSet(mapKeys(conv), conv, map[any]any{})
@@ -5942,7 +5929,7 @@ func xaAirPtwModPass(fns any, modData any) any {
 		if (alLen(twins) == 0) {
 			return fns
 		} else {
-			return xaAirPtwApplyFns(fns, twins, conv, retp, nil, nil)
+			return xaAirPtwApplyFns(fns, twins, conv, roFns, retp, nil, nil)
 		}
 	}
 }
