@@ -158,6 +158,7 @@ export function errorCodeFromStatus(status) {
   if (status === 207) return 'database-corrupt';
   // Recovery corruption errors (401..412)
   if (status >= 401 && status <= 412) return 'database-corrupt';
+  if (status === 1) return 'capacity-exceeded';
   if (status >= 1 && status <= 16) return 'protocol-error';
   return 'protocol-error';
 }
