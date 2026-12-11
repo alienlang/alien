@@ -871,7 +871,7 @@ static int64_t mock_serve_loop(void *ctx) {
                 memcpy(sbuf, "ADMS", 4u);
                 adm_put_le32(sbuf + 4u, 1u);
                 sbuf[8] = 1u; /* SEG-KIND-ROWS */
-                adm_put_le32(sbuf + 68u, 44u); /* payload_len */
+                adm_put_le64(sbuf + 64u, 44u); /* payload_len */
                 memcpy(sbuf + 80u, "ADRS", 4u);
                 adm_put_le32(sbuf + 84u, 2u); /* ADRS v2 */
                 adm_put_le32(sbuf + 88u, 0u); /* nt = 0 */
