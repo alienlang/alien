@@ -264,7 +264,7 @@
     "  }\n"
     "  fclose(fp); fclose(fr); opus_encoder_destroy(e); opus_decoder_destroy(d);\n"
     "}\n"
-    "static int dec_alien(const char *path, int ch, int voice, double min_snr){\n"
+    "static int dec_alien(const char *path, int ch, int voice, double min_snr, int dl_lo, int dl_hi){\n"
     "  int err=0; OpusDecoder *d=opus_decoder_create(48000,ch,&err);\n"
     "  FILE *fp=fopen(path,\"rb\"); if(!fp) return 1;\n"
     "  float all[10*1920]; unsigned char pkt[1276];\n"
@@ -275,16 +275,16 @@
     "    if(ns!=960){fclose(fp); opus_decoder_destroy(d); return 1;}\n"
     "  }\n"
     "  fclose(fp); opus_decoder_destroy(d);\n"
-    "  double best=-999;\n"
-    "  for(int dl=0;dl<=360;dl++){\n"
+    "  double best=-999; int best_dl=-1;\n"
+    "  for(int dl=dl_lo;dl<=dl_hi;dl++){\n"
     "    double sp=0,ep=0;\n"
     "    for(int f=2;f<9;f++) for(int i=0;i<960;i++) for(int c=0;c<ch;c++){\n"
     "      double r=sig_s(f*960+i-dl,c,voice), g=all[(f*960+i)*ch+c]; sp+=r*r; ep+=(r-g)*(r-g);\n"
     "    }\n"
-    "    double s=10*log10((sp+1e-18)/(ep+1e-18)); if(s>best) best=s;\n"
+    "    double s=10*log10((sp+1e-18)/(ep+1e-18)); if(s>best){ best=s; best_dl=dl; }\n"
     "  }\n"
-    "  printf(\"  Alien->libopus [%s] ch=%d: SNR=%.2f dB\\n\", path, ch, best);\n"
-    "  return best >= min_snr ? 0 : 1;\n"
+    "  printf(\"  Alien->libopus [%s] ch=%d: SNR=%.2f dB (dl=%d in [%d..%d])\\n\", path, ch, best, best_dl, dl_lo, dl_hi);\n"
+    "  return (best >= min_snr && best_dl >= dl_lo && best_dl <= dl_hi) ? 0 : 1;\n"
     "}\n"
     "int main(int argc, char **argv){\n"
     "  if(argc==3 && argv[1][0]=='g'){\n"
@@ -297,7 +297,7 @@
     "    gen(d,\"hyb48m\",1,OPUS_APPLICATION_VOIP,OPUS_SIGNAL_VOICE,48000,OPUS_BANDWIDTH_FULLBAND,0);\n"
     "    return 0;\n"
     "  }\n"
-    "  if(argc==6 && argv[1][0]=='d') return dec_alien(argv[2], atoi(argv[3]), atoi(argv[4]), atof(argv[5]));\n"
+    "  if(argc==8 && argv[1][0]=='d') return dec_alien(argv[2], atoi(argv[3]), atoi(argv[4]), atof(argv[5]), atoi(argv[6]), atoi(argv[7]));\n"
     "  return 2;\n"
     "}\n"))
 
@@ -364,16 +364,18 @@
     (let* ((av (f64-vec-ref a i)) (d (f64- av (f64-vec-ref b i))))
       (pow-acc a b (fx+ i 1) n (f64+ sp (f64* av av)) (f64+ ep (f64* d d))))))
 
-;; Encode 10 frames in Alien and verify `libopus 1.5.2` `opus_decode_float` cleanly decodes them with `SNR >= min-snr`.
+;; Encode 10 frames in Alien and verify `libopus 1.5.2` `opus_decode_float` cleanly decodes them with
+;; `SNR >= min-snr` and best delay `best_dl in [dl-lo, dl-hi]`.
 (def- check-alien-to-libopus ((bin str) (work str) (tag str) (ch i64) (mode toc/OpusMode)
-                              (bw toc/OpusBw) (br i64) (voice-p bool) (min-snr str)) -> i64 (!io !fs !exec)
+                              (bw toc/OpusBw) (br i64) (voice-p bool) (min-snr str)
+                              (dl-lo str) (dl-hi str)) -> i64 (!io !fs !exec)
   (match (opus/opus-encoder-new ch mode bw br)
     ((res/Err e) (progn (print-err e) 1))
     ((res/Ok e0)
      (let* ((out-p (sh/path-join work (cat "alien_" tag ".bin")))
             (raw (enc-10-loop 0 ch voice-p e0 (strbuf-new 4096))))
        (write-file out-p raw)
-       (let ((r (sh/exec-cmd (list bin "d" out-p (str ch) (if voice-p "1" "0") min-snr) "")))
+       (let ((r (sh/exec-cmd (list bin "d" out-p (str ch) (if voice-p "1" "0") min-snr dl-lo dl-hi) "")))
          (print (s/trim (at r 1)))
          (if (fx= (at r 0) 0) 0 1))))))
 
@@ -407,12 +409,12 @@
                                 (check-libopus-to-alien work "silk16m" 1 150.0))))
                   (f2 (fx+ (check-libopus-to-alien work "silk24s" 2 150.0)
                            (check-libopus-to-alien work "hyb48m" 1 120.0)))
-                  (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil "10.0")
-                                (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil "18.0"))
-                           (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil "18.0")
-                                (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t "25.0"))))
-                  (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t "18.0")
-                           (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil "14.0"))))
+                  (f3 (fx+ (fx+ (check-alien-to-libopus bin work "celt24m" 1 (toc/ModeCelt) (toc/BwFb) 24000 nil "10.0" "0" "140")
+                                (check-alien-to-libopus bin work "celt64m" 1 (toc/ModeCelt) (toc/BwFb) 64000 nil "18.0" "0" "140"))
+                           (fx+ (check-alien-to-libopus bin work "celt128s" 2 (toc/ModeCelt) (toc/BwFb) 128000 nil "18.0" "0" "140")
+                                (check-alien-to-libopus bin work "silk16m" 1 (toc/ModeSilk) (toc/BwWb) 16000 t "25.0" "304" "320"))))
+                  (f4 (fx+ (check-alien-to-libopus bin work "silk24s" 2 (toc/ModeSilk) (toc/BwWb) 24000 t "18.0" "304" "320")
+                           (check-alien-to-libopus bin work "hyb48m" 1 (toc/ModeHybrid) (toc/BwFb) 48000 nil "14.0" "0" "140"))))
               (fx+ (fx+ f1 f2) (fx+ f3 f4)))))))))
 
 ;; ===========================================================================
