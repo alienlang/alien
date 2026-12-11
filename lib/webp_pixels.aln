@@ -2,7 +2,7 @@
 
 (module webp_pixels
   (export Pixels pixels-data pixels-next decode-pixels decode-pixels-lim decode-pixels-owned
-          decode-pixels-owned-budget decode-pixels-owned-budget-capped
+          decode-pixels-owned-budget
           code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
@@ -1224,7 +1224,7 @@
 
   ;; Dual-budget pixel decoder with explicit max-groups cap (clamped <= 4096) for bounded-RAM region decode.
   ;; Final 5 slots hold [status, next-bit, rem-lut, rem-work-lo31, rem-work-hi].
-  (def decode-pixels-owned-budget-capped ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+  (def- decode-pixels-owned-budget-capped ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
                                           (limit i64) (max-groups i64) (max-pixels i64)
                                           (rem-lut i64) (rem-work i64)) -> !i32-vec
     (let ((end (h/bitinput-end in)))

@@ -583,44 +583,42 @@
     (let ((cn (cond ((fx< n 2) 2) ((fx> n 65) 65) (t n))))
       (build-axis3-go! cn (fx* cn cn) 0 (i32-vec-make 768 0))))
 
-  ;; Inline exact Q8 tetrahedral RGB evaluation from packed 48-bit i64-vec (v0 and v3 hoisted).
-  (defmacro tet-pk-eval (pk v0 v3 c1 c2 w0 w1 w2 w3)
-    `(let* ((pk# ,pk) (v0# ,v0) (v3# ,v3)
-            (v1# (i64-vec-ref pk# ,c1))
-            (v2# (i64-vec-ref pk# ,c2))
-            (w0# ,w0) (w1# ,w1) (w2# ,w2) (w3# ,w3)
-            (r# (fxshr (fx+ (fx+ (fx+ (fx* w0# (fxand v0# 65535)) (fx* w1# (fxand v1# 65535)))
-                                 (fx+ (fx* w2# (fxand v2# 65535)) (fx* w3# (fxand v3# 65535))))
-                            32768) 16))
-            (g# (fxshr (fx+ (fx+ (fx+ (fx* w0# (fxand (fxshr v0# 16) 65535)) (fx* w1# (fxand (fxshr v1# 16) 65535)))
-                                 (fx+ (fx* w2# (fxand (fxshr v2# 16) 65535)) (fx* w3# (fxand (fxshr v3# 16) 65535))))
-                            32768) 16))
-            (b# (fxshr (fx+ (fx+ (fx+ (fx* w0# (fxshr v0# 32)) (fx* w1# (fxshr v1# 32)))
-                                 (fx+ (fx* w2# (fxshr v2# 32)) (fx* w3# (fxshr v3# 32))))
-                            32768) 16)))
-       (fxor r# (fxor (fxshl g# 8) (fxshl b# 16)))))
+  ;; Exact Q8 tetrahedral RGB evaluation from packed 48-bit i64-vec (v0 and v3 hoisted).
+  (def- tet-pk-eval ((pk i64-vec) (v0 i64) (v3 i64) (c1 i64) (c2 i64)
+                     (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
+    (let* ((v1 (i64-vec-ref pk c1))
+           (v2 (i64-vec-ref pk c2))
+           (r (fxshr (fx+ (fx+ (fx+ (fx* w0 (fxand v0 65535)) (fx* w1 (fxand v1 65535)))
+                               (fx+ (fx* w2 (fxand v2 65535)) (fx* w3 (fxand v3 65535))))
+                          32768) 16))
+           (g (fxshr (fx+ (fx+ (fx+ (fx* w0 (fxand (fxshr v0 16) 65535)) (fx* w1 (fxand (fxshr v1 16) 65535)))
+                               (fx+ (fx* w2 (fxand (fxshr v2 16) 65535)) (fx* w3 (fxand (fxshr v3 16) 65535))))
+                          32768) 16))
+           (b (fxshr (fx+ (fx+ (fx+ (fx* w0 (fxshr v0 32)) (fx* w1 (fxshr v1 32)))
+                               (fx+ (fx* w2 (fxshr v2 32)) (fx* w3 (fxshr v3 32))))
+                          32768) 16)))
+      (fxor r (fxor (fxshl g 8) (fxshl b 16)))))
 
   ;; Evaluates packed 48-bit i64-vec 6-tetrahedra RGB with hoisted v0/v3 loads (100% bit-exact).
-  (defmacro tet-eval-packed (packed c0 c3 n n2 fr fg fb)
-    `(let* ((pk# ,packed) (c0# ,c0) (sg# ,n) (sb# ,n2)
-            (fr# ,fr) (fg# ,fg) (fb# ,fb)
-            (v0# (i64-vec-ref pk# c0#))
-            (v3# (i64-vec-ref pk# ,c3)))
-       (if (fx>= fr# fg#)
+  (def- tet-eval-packed ((pk i64-vec) (c0 i64) (c3 i64) (sg i64) (sb i64)
+                         (fr i64) (fg i64) (fb i64)) -> i64
+    (let* ((v0 (i64-vec-ref pk c0))
+           (v3 (i64-vec-ref pk c3)))
+      (cond
+        ((fx>= fr fg)
          (cond
-           ((fx>= fg# fb#)
-            (tet-pk-eval pk# v0# v3# (fx+ c0# 1) (fx+ c0# (fx+ 1 sg#)) (fx- 256 fr#) (fx- fr# fg#) (fx- fg# fb#) fb#))
-           ((fx>= fr# fb#)
-            (tet-pk-eval pk# v0# v3# (fx+ c0# 1) (fx+ c0# (fx+ 1 sb#)) (fx- 256 fr#) (fx- fr# fb#) (fx- fb# fg#) fg#))
+           ((fx>= fg fb)
+            (tet-pk-eval pk v0 v3 (fx+ c0 1) (fx+ c0 (fx+ 1 sg)) (fx- 256 fr) (fx- fr fg) (fx- fg fb) fb))
+           ((fx>= fr fb)
+            (tet-pk-eval pk v0 v3 (fx+ c0 1) (fx+ c0 (fx+ 1 sb)) (fx- 256 fr) (fx- fr fb) (fx- fb fg) fg))
            (t
-            (tet-pk-eval pk# v0# v3# (fx+ c0# sb#) (fx+ c0# (fx+ 1 sb#)) (fx- 256 fb#) (fx- fb# fr#) (fx- fr# fg#) fg#)))
-         (cond
-           ((fx>= fr# fb#)
-            (tet-pk-eval pk# v0# v3# (fx+ c0# sg#) (fx+ c0# (fx+ 1 sg#)) (fx- 256 fg#) (fx- fg# fr#) (fx- fr# fb#) fb#))
-           ((fx>= fg# fb#)
-            (tet-pk-eval pk# v0# v3# (fx+ c0# sg#) (fx+ c0# (fx+ sg# sb#)) (fx- 256 fg#) (fx- fg# fb#) (fx- fb# fr#) fr#))
-           (t
-            (tet-pk-eval pk# v0# v3# (fx+ c0# sb#) (fx+ c0# (fx+ sg# sb#)) (fx- 256 fb#) (fx- fb# fg#) (fx- fg# fr#) fr#))))))
+            (tet-pk-eval pk v0 v3 (fx+ c0 sb) (fx+ c0 (fx+ 1 sb)) (fx- 256 fb) (fx- fb fr) (fx- fr fg) fg))))
+        ((fx>= fr fb)
+         (tet-pk-eval pk v0 v3 (fx+ c0 sg) (fx+ c0 (fx+ 1 sg)) (fx- 256 fg) (fx- fg fr) (fx- fr fb) fb))
+        ((fx>= fg fb)
+         (tet-pk-eval pk v0 v3 (fx+ c0 sg) (fx+ c0 (fx+ sg sb)) (fx- 256 fg) (fx- fg fb) (fx- fb fr) fr))
+        (t
+         (tet-pk-eval pk v0 v3 (fx+ c0 sb) (fx+ c0 (fx+ sg sb)) (fx- 256 fb) (fx- fb fg) (fx- fg fr) fr)))))
 
   ;; Applies LUT across one rgb8 row (ch=3) using pre-scaled 768-entry axis table, packed i64-vec LUT, and 1-pixel cache.
   (def- lut-row! ((packed i64-vec) (atab3 i32-vec) (n i64) (n2 i64) (d3 i64)

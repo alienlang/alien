@@ -492,10 +492,11 @@
                 ((fx<= cnt 0) (res/Err "tile: PNG missing IDAT chunk"))
                 ((and (fx= (pngtilehdr-ct hdr) 3) (not (pngtilehdr-has-plte hdr)))
                  (res/Err "tile: indexed PNG missing PLTE chunk"))
-                (t (res/Ok (pngtilehdr-with-rem-work
-                             (pngtilehdr-with-idat-cnt
-                               (pngtilehdr-with-idats hdr (reverse rev-idats)) cnt)
-                             rw1)))))
+                (t (res/Ok (make-pngtilehdr (pngtilehdr-w hdr) (pngtilehdr-h hdr) (pngtilehdr-ct hdr)
+                                            (pngtilehdr-store-bpp hdr) (pngtilehdr-out-bpp hdr) (pngtilehdr-out-fmt hdr)
+                                            (pngtilehdr-has-plte hdr) (pngtilehdr-plte hdr) (pngtilehdr-plte-n hdr)
+                                            (pngtilehdr-has-trns hdr) (pngtilehdr-trns hdr)
+                                            (reverse rev-idats) cnt rw1)))))
              ((string-eq-at data (fx+ pos 4) "IDAT")
               (cond
                 ((fx= idat-st 2) (res/Err "tile: non-contiguous PNG IDAT chunks"))
@@ -517,8 +518,11 @@
                 ((fx< rw1 clen) (res/Err "tile: work budget exceeded"))
                 ((not (png-crc-ok? ctab data pos clen)) (res/Err "tile: invalid PNG PLTE CRC"))
                 (t (let* ((pv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
-                          (h1 (pngtilehdr-with-plte-n (pngtilehdr-with-plte (pngtilehdr-with-has-plte hdr t) pv)
-                                                      (fx/ clen 3))))
+                          (h1 (make-pngtilehdr (pngtilehdr-w hdr) (pngtilehdr-h hdr) (pngtilehdr-ct hdr)
+                                               (pngtilehdr-store-bpp hdr) (pngtilehdr-out-bpp hdr) (pngtilehdr-out-fmt hdr)
+                                               t pv (fx/ clen 3)
+                                               (pngtilehdr-has-trns hdr) (pngtilehdr-trns hdr)
+                                               (pngtilehdr-idats hdr) (pngtilehdr-idat-cnt hdr) (pngtilehdr-rem-work hdr))))
                      (png-scan-chunks ctab data n nxt h1 val-tail mwb idat-st rev-idats cnt (fx- rw1 clen))))))
              ((string-eq-at data (fx+ pos 4) "tRNS")
               (let ((ct (pngtilehdr-ct hdr)))
@@ -532,9 +536,11 @@
                   ((not (png-crc-ok? ctab data pos clen)) (res/Err "tile: invalid PNG tRNS CRC"))
                   ((fx= clen 0) (png-scan-chunks ctab data n nxt hdr val-tail mwb idat-st rev-idats cnt rw1))
                   (t (let* ((tv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
-                            (h1 (pngtilehdr-with-out-fmt
-                                  (pngtilehdr-with-out-bpp
-                                    (pngtilehdr-with-trns (pngtilehdr-with-has-trns hdr t) tv) 4) 'rgba8)))
+                            (h1 (make-pngtilehdr (pngtilehdr-w hdr) (pngtilehdr-h hdr) (pngtilehdr-ct hdr)
+                                                 (pngtilehdr-store-bpp hdr) 4 'rgba8
+                                                 (pngtilehdr-has-plte hdr) (pngtilehdr-plte hdr) (pngtilehdr-plte-n hdr)
+                                                 t tv
+                                                 (pngtilehdr-idats hdr) (pngtilehdr-idat-cnt hdr) (pngtilehdr-rem-work hdr))))
                        (png-scan-chunks ctab data n nxt h1 val-tail mwb idat-st rev-idats cnt (fx- rw1 clen)))))))
              (t (let ((nst (if (fx= idat-st 1) 2 idat-st)))
                   (png-scan-chunks ctab data n nxt hdr val-tail mwb nst rev-idats cnt rw1))))))))
@@ -1295,45 +1301,6 @@
   ;; Progressive JPEG (SOF2) region decode (132 B/block peak + single-MCU-row serial render)
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds 64-entry packed qzz table mapping zigzag k to (qt[k] << 8) | (16 + zz-to-nat(k)).
-  (def- prog-make-qzz ((qt i64-vec) (k i64) (v !i64-vec)) -> i64-vec
-    (if (fx>= k 64)
-      v
-      (prog-make-qzz qt (fx+ k 1)
-                     (i64-vec-set v k (fxor (fxshl (i64-vec-ref qt k) 8) (fx+ 16 (idct/zz-to-nat k)))))))
-
-  ;; Clears nw non-zero AC slots recorded in st[144..144+nw).
-  (def- prog-zero-written! ((st !i64-vec) (i i64) (nw i64)) -> !i64-vec
-    (if (fx>= i nw) st (prog-zero-written! (i64-vec-set st (i64-vec-ref st (fx+ 144 i)) 0) (fx+ i 1) nw)))
-
-  ;; Unpacks 2x16-bit packed progressive coefficients for one block into st[16..79], recording max-k and nw.
-  (def- prog-dequant-blk! ((coef i32-vec) (qzz i64-vec) (bidx32 i64) (wi i64)
-                           (max-k i64) (nw i64) (st !i64-vec)) -> !i64-vec
-    (if (fx>= wi 32)
-      (i64-vec-set (i64-vec-set st 12 max-k) 13 nw)
-      (let ((w (i32-vec-ref coef (fx+ bidx32 wi))))
-        (if (fx= w 0)
-          (prog-dequant-blk! coef qzz bidx32 (fx+ wi 1) max-k nw st)
-          (let* ((k0 (fxshl wi 1))
-                 (u0 (fxand w 65535))
-                 (v0 (if (fx>= u0 32768) (fx- u0 65536) u0))
-                 (v1 (fxshr w 16)))
-            (if (not (fx= v0 0))
-              (let* ((qz0 (i64-vec-ref qzz k0)) (sl0 (fxand qz0 255))
-                     ((s1 !i64-vec) (i64-vec-set st sl0 (fx* v0 (fxshr qz0 8))))
-                     ((s2 !i64-vec) (if (fx> k0 0) (i64-vec-set s1 (fx+ 144 nw) sl0) s1))
-                     (nw1 (if (fx> k0 0) (fx+ nw 1) nw)))
-                (if (not (fx= v1 0))
-                  (let* ((k1 (fx+ k0 1)) (qz1 (i64-vec-ref qzz k1)) (sl1 (fxand qz1 255))
-                         ((s3 !i64-vec) (i64-vec-set s2 sl1 (fx* v1 (fxshr qz1 8))))
-                         ((s4 !i64-vec) (i64-vec-set s3 (fx+ 144 nw1) sl1)))
-                    (prog-dequant-blk! coef qzz bidx32 (fx+ wi 1) k1 (fx+ nw1 1) s4))
-                  (prog-dequant-blk! coef qzz bidx32 (fx+ wi 1) k0 nw1 s2)))
-              (let* ((k1 (fx+ k0 1)) (qz1 (i64-vec-ref qzz k1)) (sl1 (fxand qz1 255))
-                     ((s1 !i64-vec) (i64-vec-set st sl1 (fx* v1 (fxshr qz1 8))))
-                     ((s2 !i64-vec) (i64-vec-set s1 (fx+ 144 nw) sl1)))
-                (prog-dequant-blk! coef qzz bidx32 (fx+ wi 1) k1 (fx+ nw 1) s2))))))))
-
   ;; Runs 8x8 IDCT for block rows [by0..by1) of one progressive component into a local packed strip plane.
   (def- prog-idct-rows! ((coef i32-vec) (qzz i64-vec) (bw i64) (by0 i64) (bx i64) (by i64) (by1 i64)
                          (st !i64-vec) (dst !i32-vec)) -> i32-vec
@@ -1344,9 +1311,9 @@
                 (s4 (fxshl bw 1))
                 (base4 (fx+ (fx* (fxshl (fx- by by0) 3) s4) (fxshl bx 1)))
                 (nw0 (i64-vec-ref st 13))
-                ((s0 !i64-vec) (if (fx> nw0 0) (prog-zero-written! st 0 nw0) st))
+                ((s0 !i64-vec) (if (fx> nw0 0) (jth/zero-written! st 0 nw0) st))
                 ((s0a !i64-vec) (i64-vec-set s0 16 0))
-                ((s1 !i64-vec) (prog-dequant-blk! coef qzz bidx32 0 0 0 s0a))
+                ((s1 !i64-vec) (jth/unpack-prog-blk! coef qzz bidx32 0 0 0 s0a))
                 (mk (i64-vec-ref s1 12)))
            (cond
              ((fx= mk 0)
@@ -1356,9 +1323,8 @@
               (let* (((s2 !i64-vec) (idct/idct-st-pass1-4 s1 0))
                      ((d1 !i32-vec) (idct/idct-pass2-st-4-i32 s2 dst base4 s4 0)))
                 (prog-idct-rows! coef qzz bw by0 (fx+ bx 1) by by1 s2 d1)))
-             (t (let* (((s2 !i64-vec) (idct/idct-st-pass1 s1 0))
-                       ((d1 !i32-vec) (idct/idct-pass2-st-i32 s2 dst base4 s4 0)))
-                  (prog-idct-rows! coef qzz bw by0 (fx+ bx 1) by by1 s2 d1))))))))
+             (t (let (((d1 !i32-vec) (idct/idct-full-8x8-i32! s1 dst base4 s4)))
+                  (prog-idct-rows! coef qzz bw by0 (fx+ bx 1) by by1 s1 d1))))))))
 
   ;; Computes full-width halo IDCT block work across components 0..nf-1 for progressive MCU row mr.
   (def- prog-row-idct-work ((nf i64) (mv i64) (bws i64-vec) (bhs i64-vec) (vs i64-vec)
@@ -1424,9 +1390,9 @@
            ((not (mtg/roi-admit? rw-px rh obpp (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
             (res/Err "tile: ROI exceeds pixel or byte limit"))
            (t (let* ((qts (jpg/jpegprogparsed-qts pp))
-                     (q0 (prog-make-qzz (vec-ref qts 0) 0 (i64-vec-make 64 0)))
-                     (q1 (if (fx> nf 1) (prog-make-qzz (vec-ref qts 1) 0 (i64-vec-make 64 0)) (i64-vec-make 0 0)))
-                     (q2 (if (fx> nf 2) (prog-make-qzz (vec-ref qts 2) 0 (i64-vec-make 64 0)) (i64-vec-make 0 0)))
+                     (q0 (jth/make-qzz-loop (vec-ref qts 0) 0 (i64-vec-make 64 0)))
+                     (q1 (if (fx> nf 1) (jth/make-qzz-loop (vec-ref qts 1) 0 (i64-vec-make 64 0)) (i64-vec-make 0 0)))
+                     (q2 (if (fx> nf 2) (jth/make-qzz-loop (vec-ref qts 2) 0 (i64-vec-make 64 0)) (i64-vec-make 0 0)))
                      (mode (jcol/pick-color-mode nf (jpg/jpegprogparsed-cs pp) (jpg/jpegprogparsed-geom pp)))
                      (mpxh (fxshl (jpg/jpegprogparsed-max-v pp) 3))
                      (first-mr (fx/ ry mpxh))
