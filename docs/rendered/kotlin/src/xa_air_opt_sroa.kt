@@ -4710,6 +4710,8 @@ fun xaAirOptSroaInlRtP(rtName: Any?, dataKinds: Any?): Any? {
                 rtName == "rt_i64_to_val" ||
                 rtName == "rt_b_vec_ref" ||
                 rtName == "rt_b_f64" ||
+                rtName == "rt_b_f64_i64" ||
+                rtName == "rt_f64_from_i64_u" ||
                 rtName == "rt_b_f64_add" ||
                 rtName == "rt_b_f64_sub" ||
                 rtName == "rt_b_f64_mul" ||

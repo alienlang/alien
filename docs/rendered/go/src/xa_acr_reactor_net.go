@@ -1752,7 +1752,11 @@ func xaAcrReactorTcpTableRoutines() any {
 									[]any{alSym("ret"), []any{nil}},
 								},
 							},
-							[]any{alSym("call"), "rt_acr_madvise", alSym("tbl"), 67108864, 15},
+							[]any{
+								alSym("impl"),
+								[]any{alSym("linux-kernel"), []any{alSym("call"), "rt_acr_madvise", alSym("tbl"), 67108864, 15}},
+								[]any{alSym("portable"), []any{alSym("progn")}},
+							},
 							[]any{
 								alSym("impl"),
 								[]any{alSym("apple"), []any{alSym("progn")}},

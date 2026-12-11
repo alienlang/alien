@@ -1,0 +1,205 @@
+;;; tests/dw/dw_hashstr2_having_test.aln -- Differential oracle & unit tests for:
+;;;   1. dw.aql_exec_agg Mode 5 (HashStr2) 2-string GROUP BY with all 4 NULL combinations,
+;;;      empty strings vs NULLs, embedded NUL bytes, rehash (>700 groups), and dw-vec-grp-merge.
+;;;   2. dw.aql_exec_vec PlanFilter over PlanHashAgg (:having) vectorized execution vs dw.ref_eval.
+;;;   3. dw.format_core NONE/DEFLATE roundtrip + fail-closed DwErrUnsupported on optional codecs.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.aql :as aql)
+(import dw.aql_exec_vec :as vec)
+(import dw.aql_exec_agg :as agg)
+(import dw.ref_eval :as re)
+(import dw.format_core :as fc)
+
+;; Fail loudly on any broken invariant.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "dw_hashstr2_having_test FAIL: " msg))))
+
+;; Push list of DwVals into a pvec row.
+(def- mk-row ((xs (list s/DwVal)) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+  (if (null xs) acc (mk-row (cdr xs) (pvec-push acc (car xs)))))
+
+;; Build a nullable 2-string + 1-int test schema.
+(def- test-schema () -> s/DwSchema
+  (let ((cols (pvec-push
+                (pvec-push
+                  (pvec-push (pvec-empty) (s/make-dwcoldef "k0" (s/DwStrDict) t))
+                  (s/make-dwcoldef "k1" (s/DwStrDict) t))
+                (s/make-dwcoldef "v" (s/DwI64) nil))))
+    (match (s/dw-make-schema "t_str2" cols (pvec-empty))
+      ((res/Ok sc) sc)
+      ((res/Err e) (error (s/dw-err-msg e))))))
+
+;; Build rows exercising all 4 NULLability states, empty strings, embedded NUL bytes, and >700 groups (rehash!).
+(def- build-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n)
+    acc
+    (let* ((k0 (cat "u_" (str (fxmod i 750))))
+           (k1 (cat "w_" (str (fxmod (fx* i 7) 3))))
+           (row (mk-row (list (s/DwValStr k0) (s/DwValStr k1) (s/DwValI64 (fx+ 1 (fxmod i 11)))) (pvec-empty))))
+      (build-rows (fx+ i 1) n (pvec-push acc row)))))
+
+;; Append adversarial NULL / empty / embedded-NUL edge rows (prepended to chunk 0 AND appended to chunk 1
+;; so parallel dw-vec-grp-merge genuinely merges colliding NULL flags 1, 2, 3, 4 across chunks!).
+(def- add-edge-rows ((base (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (let* ((nul (bytes-byte 0))
+         (r-nn   (mk-row (list (s/DwValStr "") (s/DwValStr "") (s/DwValI64 1000)) (pvec-empty)))
+         (r-0n   (mk-row (list (s/DwValNull) (s/DwValStr "") (s/DwValI64 2000)) (pvec-empty)))
+         (r-n0   (mk-row (list (s/DwValStr "") (s/DwValNull) (s/DwValI64 3000)) (pvec-empty)))
+         (r-00   (mk-row (list (s/DwValNull) (s/DwValNull) (s/DwValI64 4000)) (pvec-empty)))
+         (r-0a   (mk-row (list (s/DwValNull) (s/DwValStr "alpha") (s/DwValI64 5000)) (pvec-empty)))
+         (r-a0   (mk-row (list (s/DwValStr "alpha") (s/DwValNull) (s/DwValI64 6000)) (pvec-empty)))
+         (r-eb1  (mk-row (list (s/DwValStr (cat "a" nul "b")) (s/DwValStr "c") (s/DwValI64 7000)) (pvec-empty)))
+         (r-eb2  (mk-row (list (s/DwValStr "a") (s/DwValStr (cat "b" nul "c")) (s/DwValI64 8000)) (pvec-empty))))
+    (pvec-push (pvec-push (pvec-push (pvec-push
+      (pvec-push (pvec-push (pvec-push (pvec-push base
+        r-nn) r-0n) r-n0) r-00)
+        r-0a) r-a0) r-eb1) r-eb2)))
+
+;; Build wide fact + dim tables to verify try-pruned-join-agg (Inner & Left joins + unprojected-col predicates) vs dw.ref_eval.
+(def- build-join-tables () -> (pair c/DwTable c/DwTable)
+  (let* ((fcols (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                  (s/make-dwcoldef "fk" (s/DwI64) nil))
+                  (s/make-dwcoldef "f_filt" (s/DwI64) nil))
+                  (s/make-dwcoldef "pad1" (s/DwStrDict) nil))
+                  (s/make-dwcoldef "pad2" (s/DwI64) nil))
+                  (s/make-dwcoldef "pad3" (s/DwStrDict) nil))
+                  (s/make-dwcoldef "metric" (s/DwI64) nil)))
+         (dcols (pvec-push (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty)
+                  (s/make-dwcoldef "id" (s/DwI64) nil))
+                  (s/make-dwcoldef "tag" (s/DwStrDict) t))
+                  (s/make-dwcoldef "grp" (s/DwStrDict) t))
+                  (s/make-dwcoldef "extra1" (s/DwI64) nil))
+                  (s/make-dwcoldef "extra2" (s/DwStrDict) nil)))
+         (fsc (match (s/dw-make-schema "t_fact" fcols (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (dsc (match (s/dw-make-schema "t_dim" dcols (pvec-empty)) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (frows (build-fact-rows 0 120 (pvec-empty)))
+         (drows (build-dim-rows 0 10 (pvec-empty)))
+         (sb (s/dw-sbbf-make-table)))
+    (cons (c/dw-build-table-from-rows sb fsc frows 0)
+          (c/dw-build-table-from-rows sb dsc drows 0))))
+
+;; Build 120 fact rows where fk in [0..14] (fk 10..14 unmatched for JoinLeft!) and f_filt alternates.
+(def- build-fact-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n) acc
+    (let ((row (mk-row (list (s/DwValI64 (fxmod i 15))
+                             (s/DwValI64 (fxmod i 3))
+                             (s/DwValStr (cat "p_" (str (fxmod i 4))))
+                             (s/DwValI64 (fx* i 10))
+                             (s/DwValStr "unused")
+                             (s/DwValI64 (fx+ 1 (fxmod i 7))))
+                       (pvec-empty))))
+      (build-fact-rows (fx+ i 1) n (pvec-push acc row)))))
+
+;; Build 10 dim rows with nullable tag/grp including NULL entries to exercise JoinLeft + HashStr2 NULLs.
+(def- build-dim-rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n) acc
+    (let ((row (mk-row (list (s/DwValI64 i)
+                             (if (fx= (fxmod i 4) 0) (s/DwValNull) (s/DwValStr (cat "t_" (str (fxmod i 3)))))
+                             (if (fx= (fxmod i 5) 0) (s/DwValNull) (s/DwValStr (cat "g_" (str (fxmod i 2)))))
+                             (s/DwValI64 (fx* i 100))
+                             (s/DwValStr "drop_me"))
+                       (pvec-empty))))
+      (build-dim-rows (fx+ i 1) n (pvec-push acc row)))))
+
+;; Canonicalize row into sortable string for order-independent bag equality vs dw.ref_eval.
+(def- row-key ((r (pvec s/DwVal)) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let* ((v (pvec-ref r i))
+           (s0 (match v
+                 (s/DwValNull "<NULL>")
+                 ((s/DwValI64 x) (cat "I:" (str x)))
+                 ((s/DwValStr st) (cat "S(" (str (len st)) "):" st))
+                 (_ (s/dw-val-to-str v)))))
+      (row-key r (fx+ i 1) n (cat acc (if (fx= i 0) "" "|") s0)))))
+
+;; Count occurrences of each canonical row string in a result bag.
+(def- rows-bag ((rs (list (pvec s/DwVal))) (m (map str i64))) -> (map str i64)
+  (if (null rs) m
+    (let* ((r (car rs))
+           (k (row-key r 0 (pvec-len r) "")))
+      (rows-bag (cdr rs) (put m k (fx+ (get-or m k 0) 1))))))
+
+;; Assert vectorized execution matches dw.ref_eval bag-for-bag on an AlienQL query.
+(def- check-parity ((label str) (tables (map str c/DwTable)) (cfg s/DwExecConfig) (q str)) -> i64
+  (match (aql/dw-aql-parse-sexp q)
+    ((res/Err e) (error (cat label ": parse failed: " (s/dw-err-msg e))))
+    ((res/Ok sx)
+     (match (aql/dw-aql-bind-sexp tables sx)
+       ((res/Err e) (error (cat label ": bind failed: " (s/dw-err-msg e))))
+       ((res/Ok bd)
+        (let ((pl (aql/dwaqlbound-plan bd)))
+          (match (vec/dw-vec-eval-plan cfg tables pl)
+            ((res/Err e) (error (cat label ": vec failed: " (s/dw-err-msg e))))
+            ((res/Ok vrs)
+             (match (re/dw-ref-eval-plan cfg tables pl)
+               ((res/Err e) (error (cat label ": ref failed: " (s/dw-err-msg e))))
+               ((res/Ok rrs)
+                (need (fx= (len vrs) (len rrs)) (cat label ": row count mismatch"))
+                (need (equal (rows-bag vrs (map)) (rows-bag rrs (map))) (cat label ": bag mismatch"))
+                (len vrs)))))))))))
+
+(def main () -> i64 !io
+  (let* ((sc (test-schema))
+         ;; Edge rows in BOTH chunk 0 (indices 0..7) AND chunk 1 (indices 2608..2615) so parallel merge collides all 4 NULL flags!
+         (rows (add-edge-rows (build-rows 0 2600 (add-edge-rows (pvec-empty)))))
+         (tbl (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc rows 0))
+         (jpr (build-join-tables))
+         (tables (put (put (put (map) "t_str2" tbl) "t_fact" (car jpr)) "t_dim" (cdr jpr)))
+         (cfg (s/make-dwexecconfig 65536 67108864 2000000 100000 1337 nil nil 1))
+         ;; 1. Confirm dw-vec-plan-grp selects Mode 5 (HashStr2) and test parallel dw-vec-grp-merge across chunks!
+         (gcs (pvec-push (pvec-push (pvec-empty) 0) 1))
+         (aggs (pvec-push (pvec-push (pvec-empty)
+                 (p/make-dwaggspec (p/AggCountStar) -1 nil "cnt"))
+                 (p/make-dwaggspec (p/AggSum) 2 nil "tot")))
+         (gpl0 (agg/dw-vec-plan-grp tbl gcs aggs))
+         (gpl (if (null gpl0) (error "expected Mode 5 HashStr2") gpl0))
+         (_ (need (fx= (agg/dwgrpplan-mode gpl) 5) "expected Mode 5 HashStr2"))
+         (st0 (pvec-ref (c/dwtable-stripes tbl) 0))
+         (chs (c/dwstripe-chunks st0))
+         (_ (need (fx>= (pvec-len chs) 2) "expected >=2 chunks to exercise multi-chunk merge"))
+         (items (pvec-push (pvec-push (pvec-empty) (cons (pvec-ref chs 0) nil)) (cons (pvec-ref chs 1) nil)))
+         (r-full (agg/dw-vec-grp-slice gpl items 0 2))
+         (r-p0 (agg/dw-vec-grp-slice gpl items 0 1))
+         (r-p1 (agg/dw-vec-grp-slice gpl items 1 2))
+         (r-merged (agg/dw-vec-grp-merge gpl (list r-p0 r-p1)))
+         (full-rows (match (agg/dw-vec-grp-finalize r-full) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (mrg-rows (match (agg/dw-vec-grp-finalize r-merged) ((res/Ok x) x) ((res/Err e) (error (s/dw-err-msg e)))))
+         (_ (need (equal (rows-bag full-rows (map)) (rows-bag mrg-rows (map))) "HashStr2 parallel merge mismatch"))
+         ;; 2. Full differential oracle vs dw.ref_eval (all 4 NULL combos, empty, NUL bytes, rehash >700 groups, Top-N, :having!)
+         (n1 (check-parity "hashstr2_full" tables cfg
+               "(query :from t_str2 :group (k0 k1) :select ((as (count *) cnt) (as (sum v) tot)))"))
+         (_ (need (fx>= n1 758) "expected >= 758 distinct groups including all 8 edge groups"))
+         (n2 (check-parity "hashstr2_topn" tables cfg
+               "(query :from t_str2 :group (k0 k1) :select ((as (count *) cnt) (as (sum v) tot)) :order ((desc tot)) :limit 8)"))
+         (_ (need (fx= n2 8) "expected 8 topn rows"))
+         (n3 (check-parity "hashstr2_having" tables cfg
+               "(query :from t_str2 :group (k0 k1) :having (>= tot 2000) :select ((as (count *) cnt) (as (sum v) tot)) :order ((desc tot)) :limit 10)"))
+         (_ (need (fx= n3 8) "expected 8 :having rows"))
+         ;; 2b. try-pruned-join-agg differential oracle vs dw.ref_eval (Inner + unprojected predicate, Left + unmatched NULLs + count(right_col)!)
+         (nj1 (check-parity "pruned_join_inner_pred" tables cfg
+                "(query :from t_fact :where (= f_filt 1) :join ((inner t_dim :on (= t_fact.fk t_dim.id))) :group (tag grp) :select ((as (count *) cnt) (as (sum metric) tot)) :order ((desc tot)) :limit 16)"))
+         (_ (need (fx> nj1 0) "expected non-empty pruned Inner join+pred result"))
+         (nj2 (check-parity "pruned_join_left_unmatched" tables cfg
+                "(query :from t_fact :join ((left t_dim :on (= t_fact.fk t_dim.id))) :group (tag grp) :select ((as (count *) cnt) (as (count tag) nonnull_tags) (as (sum metric) tot)))"))
+         (_ (need (fx> nj2 0) "expected non-empty pruned Left join result"))
+         ;; 3. dw.format_core NONE/DEFLATE roundtrip + fail-closed optional-codec rejection
+         (enc-ok (match (fc/dw-stripe-encode-codec sc st0 (fc/CODEC-DEFLATE))
+                   ((res/Ok bs) bs)
+                   ((res/Err e) (error (s/dw-err-msg e)))))
+         (_ (match (fc/dw-stripe-decode sc enc-ok (fc/TrustUntrusted))
+              ((res/Ok d) (need (fx= (c/dwstripe-rows d) (c/dwstripe-rows st0)) "format_core row count mismatch"))
+              ((res/Err e) (error (s/dw-err-msg e)))))
+         (_ (match (fc/dw-stripe-encode-codec sc st0 (fc/CODEC-LZMA))
+              ((res/Err (s/DwErrUnsupported _)) t)
+              (_ (error "dw.format_core must reject optional CODEC-LZMA with DwErrUnsupported"))))
+         (_ (match (fc/dw-stripe-encode-codec sc st0 99)
+              ((res/Err (s/DwErrInvalidArg _)) t)
+              (_ (error "dw.format_core must reject unknown codec 99 with DwErrInvalidArg")))))
+    (print (cat "[PASS] dw_hashstr2_having_test: Mode 5 HashStr2 (groups=" (str n1)
+                ", NULL/empty/NUL-byte/rehash/merge) + PlanFilter :having + dw.format_core verified"))
+    (print "DW_HASHSTR2_HAVING_OK ALL_TESTS_PASSED")
+    0))

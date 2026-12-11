@@ -140,6 +140,30 @@
 (def- mk-dev! ((sess rt/RtSession) (dt sym) (n i64) (val f64)) -> i64 (!io !fs !net !try)
   (unwrap "fill" (rt/rt-fill sess dt n val)))
 
+(def- fill-det-x ((dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst
+    (fill-det-x (f32-vec-set dst i (f64/ (f64 (fxmod (fx+ (fx* i 37) 13) 101)) 100.0)) (fx+ i 1) n)))
+
+(def- fill-det-y ((dst !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) dst
+    (fill-det-y (f32-vec-set dst i (if (fx= (fxmod (fx+ (fx* i 13) 5) 2) 1) 1.0 0.0)) (fx+ i 1) n)))
+
+(def- upload-bf16! ((sess rt/RtSession) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let* ((hf (unwrap "up-f32" (rt/rt-upload-f32 sess v)))
+         (hc (unwrap "cast-bf16" (rt/rt-rpc-i64 sess (cat "CAST bf16 " (str hf)) "cast"))))
+    (unwrap "f-tmp" (rt/rt-free sess hf))
+    hc))
+
+(def- download-as-f32! ((sess rt/RtSession) (h i64) (is-f32 bool)) -> f32-vec (!io !fs !net !try)
+  (if is-f32 (unwrap "dl-f32" (rt/rt-download-f32 sess h))
+    (let* ((hf (unwrap "cast-f32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "cast")))
+           (fv (unwrap "dl-f32" (rt/rt-download-f32 sess hf))))
+      (unwrap "f-tmp" (rt/rt-free sess hf))
+      fv)))
+
+(def- sum-prefix-f32 ((v f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-prefix-f32 v (fx+ i 1) n (f64+ acc (f64 (f32-vec-ref v i))))))
+
 (def- fill-ple-idx ((dst !i32-vec) (i i64) (n i64) (d-raw i64)) -> i32-vec
   (if (fx>= i n) dst (fill-ple-idx (i32-vec-set dst i (fxmod i d-raw)) (fx+ i 1) n d-raw)))
 
@@ -157,7 +181,7 @@
 
 (def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
   (if (fx>= i n) prev
-    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
+    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run-async sess pid in-hs prev)) (fx+ i 1) n)))
 
 (def- sample-latencies! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64))
                          (i i64) (n i64) (acc !f64-vec)) -> (pair (list i64) f64-vec) (!io !net !try)
@@ -225,8 +249,8 @@
          (t-c0 (sys-time-ns))
          (pid (unwrap "pcreate" (rt/rt-plan-create sess 15 (list o-log) all-lines)))
          (t-c1 (sys-time-ns))
-         ;; Allocate device tensors
-         (hx (mk-dev! sess 'bf16 (fx* n d-raw) 0.5))
+         ;; Allocate device tensors (non-degenerate deterministic x_raw matching PyTorch baseline)
+         (hx (upload-bf16! sess (let (((d !f32-vec) (f32-vec-make (fx* n d-raw) 0.0))) (fill-det-x d 0 (fx* n d-raw)))))
          (hci (unwrap "ci" (rt/rt-upload-i32 sess (let (((d !i32-vec) (i32-vec-make d-ple 0))) (fill-ple-idx d 0 d-ple d-raw)))))
          (hlo (mk-dev! sess 'f32 d-ple 0.0))
          (hiw (mk-dev! sess 'f32 d-ple 1.0))
@@ -258,14 +282,18 @@
          (p50-us (list-nth-f64 sorted 50))
          (p99-us (list-nth-f64 sorted 99))
          (qps (f64/ (f64* (f64 b-req) 1000000.0) mean-us))
-         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0))
+         (log-f32 (download-as-f32! sess (at mo2 0) nil))
+         (samp0 (f64 (f32-vec-ref log-f32 0)))
+         (sampsum (sum-prefix-f32 log-f32 0 (if (fx< (len log-f32) 64) (len log-f32) 64) 0.0)))
     (free-hs! sess (append in-hs mo2))
     (unwrap "pf" (rt/rt-plan-free sess pid))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"serve\",\"dtype\":\"bf16\",\"b_req\":" (str b-req)
          ",\"seq_len\":" (str l-seq) ",\"cands\":" (str n) ",\"n_tasks\":" (str nt)
          ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str mean-us)
          ",\"alien_p50_us\":" (str p50-us) ",\"alien_p99_us\":" (str p99-us)
-         ",\"alien_req_qps\":" (str qps) "}")))
+         ",\"alien_req_qps\":" (str qps) ",\"alien_sample_0\":" (str samp0)
+         ",\"alien_sample_sum\":" (str sampsum) "}")))
 
 ;; Builds and benchmarks fused E2E Training Step (PLE -> 2L SiLU DCN-V2 -> Q/K/V -> Listwise Attn -> Head -> Multi-Task Masked BCE + full backward!).
 (def- bench-train! ((sess rt/RtSession) (cell str) (b-req i64) (l-seq i64) (iters i64)) -> str (!io !fs !net !try)
@@ -323,25 +351,15 @@
          (o-dk (fx+ off7 (at (la/listwiseattnplan-out-regs p-lab) 1)))
          (o-dv (fx+ off7 (at (la/listwiseattnplan-out-regs p-lab) 2)))
          (off8 (fx+ off7 (length l7)))
-         ;; Backward Q/K/V projections: d_wq, d_wk, d_wv, and d_dcn = dq@wq^T + dk@wk^T + dv@wv^T
+         ;; Backward Q/K/V projections: d_wq, d_wk, d_wv, and d_dcn = dq@wq^T + dk@wk^T + dv@wv^T (fused LT_GEMM_ACC)
          (l8 (list (cat "LT_GEMM none " (rref o-dcn) " " (rref o-dq) " none " (str d-ple) " " (str d-attn) " " (str n) " 1 0")
                    (cat "LT_GEMM none " (rref o-dcn) " " (rref o-dk) " none " (str d-ple) " " (str d-attn) " " (str n) " 1 0")
                    (cat "LT_GEMM none " (rref o-dcn) " " (rref o-dv) " none " (str d-ple) " " (str d-attn) " " (str n) " 1 0")
                    (cat "LT_GEMM none " (rref o-dq) " p:10 none " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
-                   (cat "LT_GEMM none " (rref o-dk) " p:11 none " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
-                   (cat "LT_GEMM none " (rref o-dv) " p:12 none " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
-                   (cat "ALLOC bf16 " (str (fx* n d-ple)) " UNINIT")
-                   (cat "KERNEL_LAUNCH " (str (get k-dcn (rc/rc-add2-name 'bf16))) " "
-                        (str (at (rc/rc-add2-grid 'bf16 (fx* n d-ple)) 0)) " 1 1 256 1 1 0 4 "
-                        "r:bf16:" (rref (fx+ off8 3)) " r:bf16:" (rref (fx+ off8 4))
-                        " w:bf16:" (rref (fx+ off8 6)) " s:u32:" (str (fx* n d-ple)))
-                   (cat "ALLOC bf16 " (str (fx* n d-ple)) " UNINIT")
-                   (cat "KERNEL_LAUNCH " (str (get k-dcn (rc/rc-add2-name 'bf16))) " "
-                        (str (at (rc/rc-add2-grid 'bf16 (fx* n d-ple)) 0)) " 1 1 256 1 1 0 4 "
-                        "r:bf16:" (rref (fx+ off8 6)) " r:bf16:" (rref (fx+ off8 5))
-                        " w:bf16:" (rref (fx+ off8 8)) " s:u32:" (str (fx* n d-ple)))))
-         (o-dwq off8) (o-dwk (fx+ off8 1)) (o-dwv (fx+ off8 2)) (o-ddcn (fx+ off8 8))
-         (off9 (fx+ off8 10))
+                   (cat "LT_GEMM_ACC none " (rref o-dk) " p:11 none " (rref (fx+ off8 3)) " " (str n) " " (str d-ple) " " (str d-attn) " 0 1")
+                   (cat "LT_GEMM_ACC none " (rref o-dv) " p:12 none " (rref (fx+ off8 4)) " " (str n) " " (str d-ple) " " (str d-attn) " 0 1")))
+         (o-dwq off8) (o-dwk (fx+ off8 1)) (o-dwv (fx+ off8 2)) (o-ddcn (fx+ off8 5))
+         (off9 (fx+ off8 6))
          ;; Backward 2-Layer Low-Rank DCN-V2 Cross (re-uses train plan starting from x0 + d_out)
          (p-dcn-b (rc/rc-dcn-lr-train-plan-build c-dcn
                     (put (put (put (put (put (put (put (put (map) "x0" (eref o-ple))
@@ -358,7 +376,7 @@
          (t-c0 (sys-time-ns))
          (pid (unwrap "pcreate-tr" (rt/rt-plan-create sess 18 outs all-lines)))
          (t-c1 (sys-time-ns))
-         (hx (mk-dev! sess 'bf16 (fx* n d-raw) 0.5))
+         (hx (upload-bf16! sess (let (((d !f32-vec) (f32-vec-make (fx* n d-raw) 0.0))) (fill-det-x d 0 (fx* n d-raw)))))
          (hci (unwrap "ci" (rt/rt-upload-i32 sess (let (((d !i32-vec) (i32-vec-make d-ple 0))) (fill-ple-idx d 0 d-ple d-raw)))))
          (hlo (mk-dev! sess 'f32 d-ple 0.0))
          (hiw (mk-dev! sess 'f32 d-ple 1.0))
@@ -373,7 +391,7 @@
          (hwv (mk-dev! sess 'bf16 (fx* d-ple d-attn) 0.02))
          (hm  (unwrap "hm" (rt/rt-upload-f32 sess (let (((d !f32-vec) (f32-vec-make n 0.0))) (fill-varlen-mask d b-req l-seq 0 0)))))
          (hwh (mk-dev! sess 'bf16 (fx* d-attn nt) 0.02))
-         (hy  (mk-dev! sess 'bf16 (fx* n nt) 0.0))
+         (hy  (upload-bf16! sess (let (((d !f32-vec) (f32-vec-make (fx* n nt) 0.0))) (fill-det-y d 0 (fx* n nt)))))
          (hrw (mk-dev! sess 'f32 n 1.0))
          (htw (mk-dev! sess 'f32 nt 1.0))
          (in-hs (list hx hci hlo hiw hu0 hv0 hb0 hu1 hv1 hb1 hwq hwk hwv hm hwh hy hrw htw))
@@ -385,13 +403,18 @@
          (t1 (sys-time-ns))
          (step-us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))
          (cands-s (f64/ (f64* (f64 n) 1000000.0) step-us))
-         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
+         (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0))
+         (loss-v (download-as-f32! sess (at mo 0) t))
+         (dwh-v (download-as-f32! sess (at mo 1) nil))
+         (aloss (f64 (f32-vec-ref loss-v 0)))
+         (adwh (sum-prefix-f32 dwh-v 0 (if (fx< (len dwh-v) 64) (len dwh-v) 64) 0.0)))
     (free-hs! sess (append in-hs mo))
     (unwrap "pf" (rt/rt-plan-free sess pid))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"train\",\"dtype\":\"bf16\",\"b_req\":" (str b-req)
          ",\"seq_len\":" (str l-seq) ",\"cands\":" (str n) ",\"n_tasks\":" (str nt)
          ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str step-us)
-         ",\"alien_cands_per_sec\":" (str cands-s) "}")))
+         ",\"alien_cands_per_sec\":" (str cands-s) ",\"alien_loss\":" (str aloss)
+         ",\"alien_dwh_sum\":" (str adwh) "}")))
 
 (def main () -> i64 (!io !fs !net !exec !try)
   (let* ((out-path (arg-get (cli-args) "--out" "/tmp/aln_recsys_e2e.json"))

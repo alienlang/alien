@@ -40,7 +40,7 @@
 
 (def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
   (if (fx>= i n) prev
-    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
+    (run-iters! sess pid in-hs (unwrap "run" (rt/rt-plan-run-async sess pid in-hs prev)) (fx+ i 1) n)))
 
 (def- bench-dcn! ((sess rt/RtSession) (cell str) (dt sym) (gate sym) (bb i64) (dd i64) (rr i64) (ll i64) (train bool)) -> str (!io !fs !net !try)
   (let* ((gated (not (eq gate 'none)))

@@ -1496,6 +1496,128 @@
                           (top (av/dw-vec-grp-finalize-topn gres keys lim off)))
                      (res/Ok top)))))))))))
 
+  ;; Find position of target column index c inside pvec xs, or -1 if absent.
+  (def- pvec-find-i64 ((xs (pvec i64)) (c i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (pvec-ref xs i) c) i)
+      (t (pvec-find-i64 xs c (fx+ i 1) n))))
+
+  ;; Append column index c to pvec xs if not already present.
+  (def- pvec-add-uniq ((xs (pvec i64)) (c i64)) -> (pvec i64)
+    (if (fx>= (pvec-find-i64 xs c 0 (pvec-len xs)) 0) xs (pvec-push xs c)))
+
+  ;; Add all indices from src[i..n) into dst uniquely.
+  (def- pvec-add-all-uniq ((src (pvec i64)) (i i64) (n i64) (dst (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) dst (pvec-add-all-uniq src (fx+ i 1) n (pvec-add-uniq dst (pvec-ref src i)))))
+
+  ;; True iff every DwAggSpec in aggs[i..n) has nil expr (references at most its single direct col).
+  (def- aggs-direct-only-p ((aggs (pvec p/DwAggSpec)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (null (p/dwaggspec-expr (pvec-ref aggs i)))) nil)
+      (t (aggs-direct-only-p aggs (fx+ i 1) n))))
+
+  ;; Partition group column indices gcs[i..n) into left (< ln) and right (>= ln -> c - ln) needed sets.
+  (def- collect-gcs-lr ((gcs (pvec i64)) (ln i64) (i i64) (n i64) (l (pvec i64)) (r (pvec i64)))
+                       -> (pair (pvec i64) (pvec i64))
+    (if (fx>= i n) (cons l r)
+      (let ((c (pvec-ref gcs i)))
+        (if (fx< c ln)
+          (collect-gcs-lr gcs ln (fx+ i 1) n (pvec-add-uniq l c) r)
+          (collect-gcs-lr gcs ln (fx+ i 1) n l (pvec-add-uniq r (fx- c ln)))))))
+
+  ;; Partition direct aggregate column indices aggs[i..n) into left and right needed sets.
+  (def- collect-aggs-lr ((aggs (pvec p/DwAggSpec)) (ln i64) (i i64) (n i64) (l (pvec i64)) (r (pvec i64)))
+                        -> (pair (pvec i64) (pvec i64))
+    (if (fx>= i n) (cons l r)
+      (let ((c (p/dwaggspec-col (pvec-ref aggs i))))
+        (cond
+          ((fx< c 0) (collect-aggs-lr aggs ln (fx+ i 1) n l r))
+          ((fx< c ln) (collect-aggs-lr aggs ln (fx+ i 1) n (pvec-add-uniq l c) r))
+          (t (collect-aggs-lr aggs ln (fx+ i 1) n l (pvec-add-uniq r (fx- c ln))))))))
+
+  ;; Remap one joined column index c from [0..ln+rn) into pruned [0..len(lneed)+len(rneed)).
+  (def- remap-join-col ((c i64) (ln i64) (lneed (pvec i64)) (rneed (pvec i64))) -> i64
+    (cond
+      ((fx< c 0) -1)
+      ((fx< c ln) (pvec-find-i64 lneed c 0 (pvec-len lneed)))
+      (t
+       (fx+ (pvec-len lneed) (pvec-find-i64 rneed (fx- c ln) 0 (pvec-len rneed))))))
+
+  ;; Remap a pvec of column indices via one side's needed list.
+  (def- remap-side-keys ((ks (pvec i64)) (need (pvec i64)) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc
+      (remap-side-keys ks need (fx+ i 1) n (pvec-push acc (pvec-find-i64 need (pvec-ref ks i) 0 (pvec-len need))))))
+
+  ;; Remap gcs into pruned join column positions.
+  (def- remap-join-gcs ((gcs (pvec i64)) (ln i64) (lneed (pvec i64)) (rneed (pvec i64))
+                        (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc
+      (remap-join-gcs gcs ln lneed rneed (fx+ i 1) n
+                      (pvec-push acc (remap-join-col (pvec-ref gcs i) ln lneed rneed)))))
+
+  ;; Remap direct DwAggSpec column indices into pruned join column positions.
+  (def- remap-join-aggs ((aggs (pvec p/DwAggSpec)) (ln i64) (lneed (pvec i64)) (rneed (pvec i64))
+                         (i i64) (n i64) (acc (pvec p/DwAggSpec))) -> (pvec p/DwAggSpec)
+    (if (fx>= i n) acc
+      (let ((a (pvec-ref aggs i)))
+        (remap-join-aggs aggs ln lneed rneed (fx+ i 1) n
+                         (pvec-push acc (p/make-dwaggspec (p/dwaggspec-op a)
+                                                          (remap-join-col (p/dwaggspec-col a) ln lneed rneed)
+                                                          nil (p/dwaggspec-alias a)))))))
+
+  ;; Prune unused columns from PlanHashJoin(PlanScan, PlanScan) directly beneath PlanHashAgg.
+  (def- try-pruned-join-agg ((cfg s/DwExecConfig) (tables (map str c/DwTable))
+                             (kind p/DwJoinKind) (ltn str) (lproj (pvec i64)) (lpred (? p/DwPred))
+                             (rtn str) (rproj (pvec i64)) (rpred (? p/DwPred))
+                             (lks (pvec i64)) (rks (pvec i64)) (resid (? p/DwPred)) (build-right bool)
+                             (gcs (pvec i64)) (aggs (pvec p/DwAggSpec)))
+                            -> (res/Result (pair bool (list (pvec s/DwVal))) s/DwErr)
+    (let ((kind-ok (match kind (p/JoinInner t) (p/JoinLeft t) (_ nil))))
+      (if (not (and kind-ok (null resid) (map-has tables ltn) (map-has tables rtn)
+                    (aggs-direct-only-p aggs 0 (pvec-len aggs))))
+        (res/Ok (cons nil nil))
+        (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
+               (ltbl (map-get-or tables ltn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+               (rtbl (map-get-or tables rtn (c/dw-table-from-stripes empty-sc (pvec-empty))))
+               (ln (s/dw-schema-col-count (c/dwtable-schema ltbl)))
+               (rn (s/dw-schema-col-count (c/dwtable-schema rtbl))))
+          (if (not (and (identity-proj-p lproj ln) (identity-proj-p rproj rn)))
+            (res/Ok (cons nil nil))
+            (let* ((l0 (pvec-add-all-uniq lks 0 (pvec-len lks) (pvec-empty)))
+                   (r0 (pvec-add-all-uniq rks 0 (pvec-len rks) (pvec-empty)))
+                   (lr1 (collect-gcs-lr gcs ln 0 (pvec-len gcs) l0 r0))
+                   (lr2 (collect-aggs-lr aggs ln 0 (pvec-len aggs) (car lr1) (cdr lr1)))
+                   (lneed (car lr2)) (rneed (cdr lr2)))
+              (if (or (fx= (pvec-len lneed) 0) (fx= (pvec-len rneed) 0)
+                      (and (fx>= (pvec-len lneed) ln) (fx>= (pvec-len rneed) rn)))
+                (res/Ok (cons nil nil))
+                (let* ((lks2 (remap-side-keys lks lneed 0 (pvec-len lks) (pvec-empty)))
+                       (rks2 (remap-side-keys rks rneed 0 (pvec-len rks) (pvec-empty)))
+                       (gcs2 (remap-join-gcs gcs ln lneed rneed 0 (pvec-len gcs) (pvec-empty)))
+                       (aggs2 (remap-join-aggs aggs ln lneed rneed 0 (pvec-len aggs) (pvec-empty)))
+                       (jplan (p/PlanHashJoin kind (p/PlanScan ltn lneed lpred) (p/PlanScan rtn rneed rpred)
+                                              lks2 rks2 nil build-right)))
+                  (match (dw-vec-eval-table cfg tables jplan)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok mtbl)
+                     (if (null mtbl)
+                       (res/Ok (cons nil nil))
+                       (match (exec-agg-on-table cfg tables jplan mtbl nil gcs2 aggs2)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok rs) (res/Ok (cons t rs)))))))))))))))
+
+  ;; Filter an already-evaluated row list in exact 3VL (for PlanFilter over HashAgg / Window / Distinct).
+  (def- vec-filter-rows-lp ((rows (list (pvec s/DwVal))) (pred p/DwPred) (acc (list (pvec s/DwVal))))
+                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+    (if (null rows)
+      (res/Ok (reverse acc))
+      (match (es/dw-eval-pred-row pred (car rows))
+        ((res/Err e) (res/Err e))
+        ((res/Ok t3)
+         (vec-filter-rows-lp (cdr rows) pred (if (es/dw-tri-true-p t3) (cons (car rows) acc) acc))))))
+
   ;; Top-level pure vectorized physical evaluator for ANY DwPlan (bit-exact with ref_eval!).
   (def dw-vec-eval-plan ((cfg s/DwExecConfig) (tables (map str c/DwTable)) (pl p/DwPlan))
                         -> (res/Result (list (pvec s/DwVal)) s/DwErr)
@@ -1539,25 +1661,33 @@
                    (if (null mtbl)
                      (re/dw-ref-eval-plan cfg tables pl)
                      (exec-agg-on-table cfg tables inp mtbl nil gcs aggs))))))))
-         ((p/PlanHashJoin p/JoinInner (p/PlanScan ltn lproj lpred) r lks rks resid _)
-          (if (and (null resid) (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1))
-            (match (try-vec-star-join-agg cfg tables ltn lproj lpred r (pvec-ref lks 0) (pvec-ref rks 0) gcs aggs)
+         ((p/PlanHashJoin kind (p/PlanScan ltn lproj lpred) r lks rks resid build-right)
+          (let ((try-star
+                  (if (and (match kind (p/JoinInner t) (_ nil)) (null resid)
+                           (fx= (pvec-len lks) 1) (fx= (pvec-len rks) 1))
+                    (try-vec-star-join-agg cfg tables ltn lproj lpred r (pvec-ref lks 0) (pvec-ref rks 0) gcs aggs)
+                    (res/Ok (cons nil nil)))))
+            (match try-star
               ((res/Err e) (res/Err e))
               ((res/Ok pr)
                (if (car pr)
                  (res/Ok (cdr pr))
-                 (match (dw-vec-eval-table cfg tables inp)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok mtbl)
-                    (if (null mtbl)
-                      (re/dw-ref-eval-plan cfg tables pl)
-                      (exec-agg-on-table cfg tables inp mtbl nil gcs aggs)))))))
-            (match (dw-vec-eval-table cfg tables inp)
-              ((res/Err e) (res/Err e))
-              ((res/Ok mtbl)
-               (if (null mtbl)
-                 (re/dw-ref-eval-plan cfg tables pl)
-                 (exec-agg-on-table cfg tables inp mtbl nil gcs aggs))))))
+                 (let ((try-pruned
+                         (match r
+                           ((p/PlanScan rtn rproj rpred)
+                            (try-pruned-join-agg cfg tables kind ltn lproj lpred rtn rproj rpred lks rks resid build-right gcs aggs))
+                           (_ (res/Ok (cons nil nil))))))
+                   (match try-pruned
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok ppr)
+                      (if (car ppr)
+                        (res/Ok (cdr ppr))
+                        (match (dw-vec-eval-table cfg tables inp)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok mtbl)
+                           (if (null mtbl)
+                             (re/dw-ref-eval-plan cfg tables pl)
+                             (exec-agg-on-table cfg tables inp mtbl nil gcs aggs)))))))))))))
          (_
           (match (dw-vec-eval-table cfg tables inp)
             ((res/Err e) (res/Err e))
@@ -1593,11 +1723,15 @@
          ((res/Err e) (res/Err e))
          ((res/Ok mtbl)
           (if (null mtbl) (re/dw-ref-eval-plan cfg tables pl) (res/Ok (re/dw-table->rows mtbl))))))
-      ((p/PlanFilter _ _)
+      ((p/PlanFilter inp pred)
        (match (dw-vec-eval-table cfg tables pl)
          ((res/Err e) (res/Err e))
          ((res/Ok mtbl)
-          (if (null mtbl) (re/dw-ref-eval-plan cfg tables pl) (res/Ok (re/dw-table->rows mtbl))))))
+          (if (not (null mtbl))
+            (res/Ok (re/dw-table->rows mtbl))
+            (match (dw-vec-eval-plan cfg tables inp)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rs) (vec-filter-rows-lp rs pred nil)))))))
       ((p/PlanHashJoin _ _ _ _ _ _ _)
        (match (dw-vec-eval-table cfg tables pl)
          ((res/Err e) (res/Err e))

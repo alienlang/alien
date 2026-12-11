@@ -45,6 +45,7 @@ os_net_dns
 os_net_dns_sec
 os_net_entropy_hal
 os_net_h2
+os_net_h2_huff
 os_net_hal_link
 os_net_http1_codec
 os_net_ipv6

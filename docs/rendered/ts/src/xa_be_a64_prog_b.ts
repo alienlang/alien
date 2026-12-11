@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 166 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2357,6 +2357,16 @@ export function xaBeA64TrampInitGcSlots(i: unknown, m: unknown, acc: unknown): u
   }
 }
 
+/** Compute stack-relative source offset for one AArch64 classified sub-slot `(cls . slot)`. */
+// local
+function xaBeA64TrampSubSrcOff(pair: unknown, base: unknown, frameSz: unknown): unknown {
+  if (al_equal(head(pair), "gpr")) {
+    return al_wrap((base + al_wrap((160n + al_wrap((tail(pair) * 8n))))));
+  } else {
+    return al_wrap((frameSz + tail(pair)));
+  }
+}
+
 /** Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots. */
 export function xaBeA64TrampMarshalArgsCls(params: unknown, clsList: unknown, base: unknown, frameSz: unknown, acc: unknown): unknown {
   if (((params === null) || (clsList === null))) {
@@ -2369,7 +2379,7 @@ export function xaBeA64TrampMarshalArgsCls(params: unknown, clsList: unknown, ba
     const cls = nth(1n, e);
     const slot = nth(2n, e);
     const slotOff = al_wrap((-16n - al_wrap((idx * 8n))));
-    const srcOff = (al_equal(cls, "gpr") ? al_wrap((base + al_wrap((160n + al_wrap((slot * 8n)))))) : (al_equal(cls, "fpr") ? al_wrap((base + al_wrap((224n + al_wrap((slot * 8n)))))) : al_wrap((frameSz + slot))));
+    const srcOff = (al_equal(cls, "cbytes") ? 0n : (al_equal(cls, "gpr") ? al_wrap((base + al_wrap((160n + al_wrap((slot * 8n)))))) : (al_equal(cls, "fpr") ? al_wrap((base + al_wrap((224n + al_wrap((slot * 8n)))))) : al_wrap((frameSz + slot)))));
     if (al_equal(fty, "i64")) {
       const __th_1 = acc;
       const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, srcOff, 17n, __th_1);
@@ -2422,6 +2432,15 @@ export function xaBeA64TrampMarshalArgsCls(params: unknown, clsList: unknown, ba
       const __th_3 = cons([sym("bl"), "rt_ffi_cstr_to_val"], __th_2);
       const __th_4 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_3);
       return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_4);
+    } else if (al_equal(fty, "c-bytes")) {
+      const pOff = xaBeA64TrampSubSrcOff(nth(2n, e), base, frameSz);
+      const lOff = xaBeA64TrampSubSrcOff(nth(3n, e), base, frameSz);
+      const __th_1 = acc;
+      const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, pOff, 17n, __th_1);
+      const __th_3 = xaBeA64EmitLoadOffOnto(sym("x"), 1n, 31n, lOff, 17n, __th_2);
+      const __th_4 = cons([sym("bl"), "rt_ffi_cbytes_to_val"], __th_3);
+      const __th_5 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 29n, slotOff, 17n, __th_4);
+      return xaBeA64TrampMarshalArgsCls(tail(params), tail(clsList), base, frameSz, __th_5);
     } else {
       throw new Error(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " + al_str(fty)));
     }
@@ -2555,9 +2574,9 @@ export function xaBeA64TrampClearErrOnto(libP: unknown, lseP: unknown, done: unk
 
 /**
  * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params,
- * with explicit `lse-p` and `:on-error` sentinel `on-err` (ARMv8.1-A LSE vs ARMv8.0 LL/SC in `rt_lib_err_active`).
+ * with explicit `lse-p`, `:on-error` sentinel `on-err`, and optional outlined TC helpers (`out-p`).
  */
-export function xaBeA64EmitCTrampCoreLseErr(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown, lseP: unknown, onErr: unknown): unknown {
+export function xaBeA64EmitCTrampCoreLseErrOpt(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown, lseP: unknown, onErr: unknown, outP: unknown): unknown {
   const m = xaListLen(params);
   const clsList = xaBeA64ClassifyArgs(params, tgtDesc, 0n);
   const gcBytes = xaBeA64AlignUp(al_wrap((al_wrap((m + 3n)) * 8n)), 16n);
@@ -2599,7 +2618,7 @@ export function xaBeA64EmitCTrampCoreLseErr(cSym: unknown, alienFn: unknown, par
   })();
   const a7 = (() => {
     const __th_1 = a6;
-    const __th_2 = xaBeA64TrampSaveTcLoop(tcSpecs, base, __th_1);
+    const __th_2 = xaBeA64TrampSaveTcOpt(tcSpecs, base, outP, __th_1);
     const __th_3 = xaBeA64TrampClearErrOnto(libP, lseP, (".Ltramp_clre_" + cSym), (".Ltramp_retre_" + cSym), __th_2);
     const __th_4 = xaBeA64EmitLoadOffOnto(sym("x"), 16n, 28n, 70040n, 17n, __th_3);
     const __th_5 = cons([sym("add-i"), 16n, 16n, 1n], __th_4);
@@ -2664,7 +2683,7 @@ export function xaBeA64EmitCTrampCoreLseErr(cSym: unknown, alienFn: unknown, par
     const __th_1 = a10;
     const __th_2 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, al_wrap((base + 400n)), 17n, __th_1);
     const __th_3 = cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_2);
-    const __th_4 = xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_3);
+    const __th_4 = xaBeA64TrampRestTcOpt(tcSpecs, base, outP, __th_3);
     const __th_5 = xaBeA64TrampClearErrOnto(libP, lseP, (".Ltramp_clrx_" + cSym), (".Ltramp_retrx_" + cSym), __th_4);
     const __th_6 = xaBeA64EmitStoreOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_5);
     const __th_7 = xaBeA64EmitStoreOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_6);
@@ -2690,7 +2709,7 @@ export function xaBeA64EmitCTrampCoreLseErr(cSym: unknown, alienFn: unknown, par
     const __th_13 = cons([sym("bl"), "rt_arena_unwind_to_depth"], __th_12);
     const __th_14 = xaBeA64EmitLoadOffOnto(sym("x"), 0n, 31n, al_wrap((base + 400n)), 17n, __th_13);
     const __th_15 = cons([sym("bl"), "rt_ffi_cleanup_unwind"], __th_14);
-    const __th_16 = xaBeA64TrampRestoreTcLoop(tcSpecs, base, __th_15);
+    const __th_16 = xaBeA64TrampRestTcOpt(tcSpecs, base, outP, __th_15);
     const __th_17 = cons([sym("movz"), 16n, 1n, 0n], __th_16);
     const __th_18 = xaBeA64EmitStoreOffOnto(sym("x"), 16n, 28n, 70048n, 17n, __th_17);
     const __th_19 = xaBeA64EmitStoreOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_18);
@@ -2712,6 +2731,11 @@ export function xaBeA64EmitCTrampCoreLseErr(cSym: unknown, alienFn: unknown, par
     return cons([sym("ret")], __th_7);
   })();
   return reverse(a15);
+}
+
+/** Emit a self-contained AArch64 C-ABI entry trampoline with explicit `lse-p` and `:on-error` sentinel `on-err`. */
+export function xaBeA64EmitCTrampCoreLseErr(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown, lseP: unknown, onErr: unknown): unknown {
+  return xaBeA64EmitCTrampCoreLseErrOpt(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr, null);
 }
 
 /** Emit an AArch64 C-ABI entry trampoline with explicit `lse-p` and default zero error sentinel. */
@@ -3847,14 +3871,19 @@ export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: u
   return xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, lseP);
 }
 
-/** Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle. */
-export function xaBeA64EmitExportCTrampLblOptsLse(exportDecl: unknown, libPfx: unknown, tgtDesc: unknown, alienFnLbl: unknown, libP: unknown, lseP: unknown): unknown {
+/** Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR label, LSE toggle, and outlining toggle. */
+export function xaBeA64EmitExportCTrampLblOptsLseOut(exportDecl: unknown, libPfx: unknown, tgtDesc: unknown, alienFnLbl: unknown, libP: unknown, lseP: unknown, outP: unknown): unknown {
   const cSym = xaFfiExpCSym(exportDecl);
   const alienFn = (stringp(alienFnLbl) ? alienFnLbl : al_str(xaFfiExpAlienFn(exportDecl)));
   const params = xaFfiExpParams(exportDecl);
   const retTy = xaFfiExpRet(exportDecl);
   const onErr = xaFfiExpOnError(exportDecl);
-  return xaBeA64EmitCTrampCoreLseErr(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr);
+  return xaBeA64EmitCTrampCoreLseErrOpt(cSym, alienFn, params, retTy, libP, tgtDesc, lseP, onErr, outP);
+}
+
+/** Emit an AArch64 C-ABI export trampoline with explicit lib-p, resolved AIR function label, and LSE toggle. */
+export function xaBeA64EmitExportCTrampLblOptsLse(exportDecl: unknown, libPfx: unknown, tgtDesc: unknown, alienFnLbl: unknown, libP: unknown, lseP: unknown): unknown {
+  return xaBeA64EmitExportCTrampLblOptsLseOut(exportDecl, libPfx, tgtDesc, alienFnLbl, libP, lseP, null);
 }
 
 /** Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label. */
@@ -3908,8 +3937,8 @@ export function xaBeA64EmitExportCTramp(exportDecl: unknown, libPfx: unknown, tg
   return xaBeA64EmitExportCTrampLbl(exportDecl, libPfx, tgtDesc, al_str(xaFfiExpAlienFn(exportDecl)));
 }
 
-/** Emit the 5 C-ABI library lifecycle wrapper symbols plus rt_lib_run_init_on_tc (x18 preserved, zero svc). */
-export function xaBeA64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
+/** Emit the 5 core C-ABI library lifecycle wrapper symbols (plus 13 R2 ext-bytes wrappers when `eb-p`) plus rt_lib_run_init_on_tc. */
+export function xaBeA64EmitLibLifecycleWrappersOpt(libPfx: unknown, ebP: unknown): unknown {
   const pfx = (stringp(libPfx) ? libPfx : "");
   const savedRegs = xaAppendFast([cons(29n, 32n), cons(30n, 40n)], xaBeA64TrampRegPairs(19n, 28n, 48n, null));
   const frameSz = 128n;
@@ -3971,36 +4000,49 @@ export function xaBeA64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
       [sym("lbl"), (pfx + "alien_lib_shutdown")],
       [sym("b"), "rt_lib_shutdown"],
       [sym("lbl"), (pfx + "alien_last_error")],
-      [sym("b"), "rt_lib_last_error"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_registry_init")],
-      [sym("b"), "rt_lib_ext_bytes_registry_init"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_bind_registry")],
-      [sym("b"), "rt_lib_ext_bytes_bind_registry"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_disable_host_reg")],
-      [sym("b"), "rt_lib_ext_bytes_disable_host_reg"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_set_va_cap")],
-      [sym("b"), "rt_lib_ext_bytes_set_va_cap"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_va_reserve")],
-      [sym("b"), "rt_lib_ext_bytes_va_reserve"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_va_release")],
-      [sym("b"), "rt_lib_ext_bytes_va_release"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_va_quarantine_raw")],
-      [sym("b"), "rt_lib_ext_bytes_va_quarantine_raw"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_register")],
-      [sym("b"), "rt_lib_ext_bytes_register"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_pin")],
-      [sym("b"), "rt_lib_ext_bytes_pin"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_unpin")],
-      [sym("b"), "rt_lib_ext_bytes_unpin"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_revoke")],
-      [sym("b"), "rt_lib_ext_bytes_revoke"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_tag")],
-      [sym("b"), "rt_lib_ext_bytes_force_revoke_tag"],
-      [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_thread")],
-      [sym("b"), "rt_lib_ext_bytes_force_revoke_thread"]
+      [sym("b"), "rt_lib_last_error"]
     ],
-    reverse(a1)
+    xaAppendFast(
+      (
+        al_truthy(ebP)
+          ? [
+            [sym("lbl"), (pfx + "alien_ext_bytes_registry_init")],
+            [sym("b"), "rt_lib_ext_bytes_registry_init"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_bind_registry")],
+            [sym("b"), "rt_lib_ext_bytes_bind_registry"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_disable_host_reg")],
+            [sym("b"), "rt_lib_ext_bytes_disable_host_reg"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_set_va_cap")],
+            [sym("b"), "rt_lib_ext_bytes_set_va_cap"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_va_reserve")],
+            [sym("b"), "rt_lib_ext_bytes_va_reserve"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_va_release")],
+            [sym("b"), "rt_lib_ext_bytes_va_release"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_va_quarantine_raw")],
+            [sym("b"), "rt_lib_ext_bytes_va_quarantine_raw"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_register")],
+            [sym("b"), "rt_lib_ext_bytes_register"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_pin")],
+            [sym("b"), "rt_lib_ext_bytes_pin"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_unpin")],
+            [sym("b"), "rt_lib_ext_bytes_unpin"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_revoke")],
+            [sym("b"), "rt_lib_ext_bytes_revoke"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_tag")],
+            [sym("b"), "rt_lib_ext_bytes_force_revoke_tag"],
+            [sym("lbl"), (pfx + "alien_ext_bytes_force_revoke_thread")],
+            [sym("b"), "rt_lib_ext_bytes_force_revoke_thread"]
+          ]
+          : null
+      ),
+      reverse(a1)
+    )
   );
+}
+
+/** Compatibility wrapper emitting all 18 AArch64 `--lib` lifecycle wrappers (5 core + 13 ext-bytes). */
+export function xaBeA64EmitLibLifecycleWrappers(libPfx: unknown): unknown {
+  return xaBeA64EmitLibLifecycleWrappersOpt(libPfx, true);
 }
 
 /**

@@ -476,7 +476,7 @@ func xaireParseFact(_ form: Any) -> XaaeParseRes {
         let n = xaireListLen(form)
         if (hd == "kind" && n == 2) {
             let k = xaireIdentStr(nth(1, form))
-            if (stringp(k) && xaireKindInfo(k) != nil) {
+            if (stringp(k) && (k == "list" || xaireKindInfo(k) != nil)) {
                 return xaireOk(["kind", k])
             } else {
                 return xaireErr("invalid kind in fact")
@@ -502,6 +502,20 @@ func xaireParseFact(_ form: Any) -> XaaeParseRes {
                 return xaireOk(["len-of", vn])
             } else {
                 return xaireErr("invalid len-of in fact")
+            }
+        } else if (hd == "len-is" && n == 2) {
+            let k = nth(1, form)
+            if (numberp(k) && !f64p(k) && k >= 0 && k <= 1048576) {
+                return xaireOk(["len-is", k])
+            } else {
+                return xaireErr("invalid len-is in fact")
+            }
+        } else if (hd == "len-class" && n == 2) {
+            let c = xaireIdentStr(nth(1, form))
+            if (stringp(c) && Int64(c.count) > 0) {
+                return xaireOk(["len-class", c])
+            } else {
+                return xaireErr("invalid len-class in fact")
             }
         } else if (hd == "len-lin" && n >= 2) {
             return xaireParseLenLin(form)

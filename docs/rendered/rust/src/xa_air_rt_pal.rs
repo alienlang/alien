@@ -229,7 +229,7 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                 sym("impl"),
                 vec![sym("static"), vec![sym("ret")]],
                 vec![
-                    sym("x86-64"),
+                    sym("x86-64-linux"),
                     vec![
                         sym("let*"),
                         vec![
@@ -364,6 +364,153 @@ fn xa_air_rt_pal_core_open_flags() -> Val {
                             vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_fsgsbase"]],
                             0,
                             vec![sym("if"), vec![sym("!="), vec![sym("and"), sym("hw2"), 2], 0], 1, 0]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("no_sse"), 0],
+                            vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sse42"]], 0, 2],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), sym("no_avx"), 0],
+                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_sse42"]], 0, 8]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("and"), vec![sym("=="), sym("no_avx"), 0], vec![sym("=="), sym("no_fma"), 0]],
+                            vec![sym("call-void"), "rt_x64_detect_avx2_fma"]
+                        ],
+                        vec![sym("ret")]
+                    ]
+                ],
+                vec![
+                    sym("x86-64-linux-android"),
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![
+                                sym("p_no_avx"),
+                                sym("i64"),
+                                vec![
+                                    sym("call-ext-raw"),
+                                    "getenv",
+                                    0,
+                                    vec![sym("+"), vec![sym("val->i64"), vec![sym("data"), "rt_d_pal_no_avx2"]], 14]
+                                ]
+                            ],
+                            vec![
+                                sym("p_no_fma"),
+                                sym("i64"),
+                                vec![
+                                    sym("call-ext-raw"),
+                                    "getenv",
+                                    0,
+                                    vec![sym("+"), vec![sym("val->i64"), vec![sym("data"), "rt_d_pal_no_fma3"]], 14]
+                                ]
+                            ],
+                            vec![
+                                sym("p_no_sse"),
+                                sym("i64"),
+                                vec![
+                                    sym("call-ext-raw"),
+                                    "getenv",
+                                    0,
+                                    vec![sym("+"), vec![sym("val->i64"), vec![sym("data"), "rt_d_pal_no_sse42"]], 14]
+                                ]
+                            ],
+                            vec![
+                                sym("no_avx"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("!="), sym("p_no_avx"), 0],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("p_no_avx")], 0]
+                                            ],
+                                            49
+                                        ],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("p_no_avx")], 1]
+                                            ],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            vec![
+                                sym("no_fma"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("!="), sym("p_no_fma"), 0],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("p_no_fma")], 0]
+                                            ],
+                                            49
+                                        ],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("p_no_fma")], 1]
+                                            ],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ],
+                            vec![
+                                sym("no_sse"),
+                                sym("i64"),
+                                vec![
+                                    sym("if"),
+                                    vec![
+                                        sym("and"),
+                                        vec![sym("!="), sym("p_no_sse"), 0],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("p_no_sse")], 0]
+                                            ],
+                                            49
+                                        ],
+                                        vec![
+                                            sym("=="),
+                                            vec![
+                                                sym("zext"),
+                                                sym("i64"),
+                                                vec![sym("load"), sym("i8"), vec![sym("i64->ptr"), sym("p_no_sse")], 1]
+                                            ],
+                                            0
+                                        ]
+                                    ],
+                                    1,
+                                    0
+                                ]
+                            ]
                         ],
                         vec![
                             sym("if"),

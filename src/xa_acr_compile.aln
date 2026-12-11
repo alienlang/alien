@@ -1567,7 +1567,24 @@
                    (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))))
          (t2b (if (not (null (xa-air-rt-in-list-p "rt_crc32c_hw" refs))) (xa-rt-crc32c-hw-onto t2) t2))
          (t2c (if (not (null (xa-air-rt-in-list-p "rt_x64_detect_avx2_fma" refs))) (xa-rt-x64-detect-avx2-onto t2b) t2b)))
-    (if (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs))) (xa-air-m4b-tramp-shani-only-ir t2c) t2c)))
+    (if (or (not (null (xa-air-rt-in-list-p "rt_sha256_blocks_shani" refs)))
+            (not (null (xa-air-rt-in-list-p "rt_sha1_blocks_shani" refs))))
+      (xa-air-m4b-tramp-shani-only-ir t2c) t2c)))
+
+;; Append needed x86-64 SysV crypto/BMI2 HW leaves onto ACR object trampoline IR based on `rt-mod` routine names.
+(def- xa-acr-x64-append-hw-leaves (base rt-mod)
+  (let* ((rt-names (xa-air-rt-fn-names-map (xa-air-mod-funcs rt-mod) (map)))
+         (b1 (if (xa-rt-aead-needed-p rt-names) (xa-append-fast base (xa-rt-aead-x64-ir)) base))
+         (b2 (if (xa-rt-ecc-needed-p rt-names) (xa-append-fast b1 (xa-rt-ecc-x64-ir)) b1))
+         (b3 (if (xa-rt-modexp-needed-p rt-names) (xa-append-fast b2 (xa-rt-modexp-x64-ir)) b2)))
+    (if (xa-rt-ffi-bmi2-needed-p rt-names) (xa-append-fast b3 (xa-rt-ffi-bmi2-x64-ir)) b3)))
+
+;; Resolve an x86-64 ACR .o target: Linux and Android x86-64 both use the tc-r15 pthread runtime (zero %gs conflicts).
+(def- xa-acr-x64-obj-td (td0 lib-p)
+  (let ((base (if (and (xa-tgt-linux-p td0) (xa-tgt-x64-p td0))
+                (xa-tgt-lookup "x86-64-linux-android")
+                td0)))
+    (xa-acr-lib-td base lib-p)))
 
 ;; Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 ;; TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
@@ -1581,9 +1598,9 @@
 (def xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (let* ((td0 (if (stringp td) (xa-tgt-lookup td) td))
          (_tchk (if (null td0) (error (cat "acr-compile-x64-obj: unknown target: " (str td))) t))
-         (td1 (xa-acr-lib-td td0 lib-p))
+         (td1 (xa-acr-x64-obj-td td0 lib-p))
          (_achk (if (and (xa-tgt-x64-p td1) (xa-tgt-android-p td1)) t
-                  (error (cat "acr-compile-x64-obj: not an x86-64 Android target: " (str td)))))
+                  (error (cat "acr-compile-x64-obj: not an x86-64 Linux or Android target: " (str td)))))
          (pfx (if (stringp lib-pfx) lib-pfx ""))
          (s1 (xa-air-m4b-stage1-user-mt-fpc forms "all" t t o2-p (xa-mt-opts-mk-cli td1 t lib-p pfx nil nil nil) preempt-p fp-contract))
          (top-fn (nth 0 s1))
@@ -1677,7 +1694,7 @@
                   (t1 (xa-air-m4b-tramp-try-unwind-ir-td t0 t (or lib-p has-ffi)))
                   (t2 (xa-air-m4b-tramp-par-sb-ir-td t1 t t))
                   (t3 (xa-acr-x64-shani-tramp-ir t2 rt-mod opt-fns user-lfuncs))
-                  (tramp-ir (xa-rt-ffi-bmi2-maybe-append (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
+                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil) (cdr pswap)) rt-mod))
                   (exp-ir (xa-be-x64-emit-export-c-tramps-td exps pfx td1 fn-lbl-map lib-p user-lfuncs u-irs))
                   (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
@@ -1740,7 +1757,7 @@
          (file-path (get opts "file"))
          (lib-p (not (null (get opts "lib"))))
          (lib-pfx (get opts "lib-prefix"))
-         (o2 (not (null (get opts "o2"))))
+         (o2 (get opts "o2"))
          (_chk1 (if (and (stringp out-obj) (fx> (len out-obj) 0)) t
                   (error "xa-acr-compile-x64-obj-cli: missing --out-obj <path.o>")))
          (_chk2 (if (and (stringp file-path) (fx> (len file-path) 0)) t

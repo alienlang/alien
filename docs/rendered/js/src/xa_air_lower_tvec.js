@@ -2452,15 +2452,16 @@ function xaAirWproofFinalLoop(fns, dk, acc) {
   }
 }
 
-/** Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on. */
+/** Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on. */
 function xaAirWproofFinalH(fns, dk) {
   const n = xaListLen(fns);
   if ((n < 24n)) {
     return xaAirWproofFinalLoop(fns, dk, null);
   } else {
+    const nw = ((n >= 128n) ? 16n : 8n);
     const res = pmapVec(
       xaAirWproofFinalChunk,
-      xaAirOptHlSplitLoop(fns, 0n, 8n, al_wrap(al_div(n, 8n)), al_mod(n, 8n), dk, null)
+      xaAirOptHlSplitLoop(fns, 0n, nw, al_wrap(al_div(n, nw)), al_mod(n, nw), dk, null)
     );
     return xaAirOptHlMergeLoop(res, 0n, al_len(res), null);
   }
@@ -2503,8 +2504,7 @@ function xaAirWproofCertifyCore(fns, dataKinds, keepFin) {
   if ((wcs === null)) {
     return cons(fns, dataKinds);
   } else {
-    const finA = xaAirWproofFinalH(stg, dataKinds);
-    const finM0 = xaAirWproofFnMapU(finA, new Map());
+    const finM0 = xaAirWproofFinalHMap(stg, dataKinds, new Map());
     const nm = (
       (sfs === null)
         ? new Map()
@@ -2517,13 +2517,13 @@ function xaAirWproofCertifyCore(fns, dataKinds, keepFin) {
     } else {
       const eks = xaAirWproofFreeKeys(mapKeys(em), fm0, null);
       const pc = xaAirWproofPickCands(eks, fm0, finM0, null);
-      const finM1 = ((pc === null) ? finM0 : xaAirWproofFnMapAdd(xaAirWproofFinalH(pc, dataKinds), finM0));
+      const finM1 = ((pc === null) ? finM0 : xaAirWproofFinalHMap(pc, dataKinds, finM0));
       const tw0 = xaAirWproofPickTwins(eks, em, finM1, dataKinds, new Map());
       if ((al_len(tw0) === 0n)) {
         return cons((al_truthy(keepFin) ? xaAirWproofMergeFinal(fns, finM1, null) : fns), dataKinds);
       } else {
         const rest = xaAirWproofUnfinalized(fns, finM1, null);
-        const finM2 = ((rest === null) ? finM1 : xaAirWproofFnMapAdd(xaAirWproofFinalH(rest, dataKinds), finM1));
+        const finM2 = ((rest === null) ? finM1 : xaAirWproofFinalHMap(rest, dataKinds, finM1));
         const fns1 = xaAirWproofMergeFinal(fns, finM2, null);
         const wr = xaAirWproofW3RoundsInc(slW, xaAirWproofSlKeys(slW, new Map()), finM2, dataKinds, tw0, 4n, nm);
         const tw = head(wr);

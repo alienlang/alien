@@ -4169,11 +4169,14 @@ function xaAirOptLoopPhases(fn) {
   const f1a = ((nth(2n, p1) > 0n) ? xaAirOptLFnCore(nth(0n, p1)) : nth(0n, p1));
   const f1b = ((nth(2n, p1) > 0n) ? xaWordLBceSarFn(f1a) : f1a);
   const f1 = (al_eq(f1b, f1a) ? f1a : xaAirOptLFnCore(f1b));
-  const noVec = xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec");
+  const noVec = al_or(
+    xaAirOptLicmTagP(xaAirFnAttrs(f1), "no-loop-vec"),
+    () => xaAirOptLicmTagP(xaAirFnAttrs(f1), "opt-size")
+  );
   const pv = (
     al_truthy(noVec)
       ? [f1, nth(1n, p1), nth(2n, p1)]
-      : xaAirOptLoopVecPhase(f1, nth(1n, p1), nth(2n, p1), 4n)
+      : xaAirOptLoopVecPhaseAll(f1, nth(1n, p1), nth(2n, p1), 4n)
   );
   const vd = al_bool((nth(2n, pv) > nth(2n, p1)));
   const f2 = (al_truthy(vd) ? xaAirOptLFnCore(nth(0n, pv)) : nth(0n, pv));

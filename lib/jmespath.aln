@@ -343,14 +343,18 @@
           ((jp/JArr xs) (flat-loop cx xs 0 s1 nil))
           (_ (values (cx-null cx) s1 nil))))))
 
-  ;; Splices xs[i..] into acc.
+  ;; Splices xs[i..] into acc, enforcing the step budget before copying a subarray.
   (def- flat-loop ((cx Cx) (xs (vec jp/JVal)) (i i64) (s i64) (acc (list jp/JVal))) -> ER
     (cond
       ((fx>= i (len xs)) (values (jp/JArr (rvec acc)) s nil))
       ((fx<= s 0) (out-of-steps cx))
       (t
        (match (at xs i)
-         ((jp/JArr ys) (flat-loop cx xs (fx+ i 1) (fx- s (fx+ 1 (len ys))) (push-vec ys 0 acc)))
+         ((jp/JArr ys)
+          (let ((cost (fx+ 1 (len ys))))
+            (if (fx> cost s)
+              (out-of-steps cx)
+              (flat-loop cx xs (fx+ i 1) (fx- s cost) (push-vec ys 0 acc)))))
          (_ (flat-loop cx xs (fx+ i 1) (fx- s 1) (cons (at xs i) acc)))))))
 
   ;; Fast JSON equality for common scalar JVal pairs: 1 equal, 0 not equal, -1 needs general json-equal? + vsize.

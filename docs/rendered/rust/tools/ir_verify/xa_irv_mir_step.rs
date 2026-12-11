@@ -3398,11 +3398,11 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
             let (fx_blk, fx_mask, z_blk, z_mask) = {
     let pre = (if (eq_m.len() == 0) { None } else { eq_m.get(b) });
     let (gb, gm) = xav_fx_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(0, pre) } else { None }));
+    let (zb, zm) = xav_zero_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(0, pre) } else { None }));
     if (gb >= 0) {
-        (gb, gm, -1, 0)
+        (gb, gm, zb, zm)
     } else {
         let (ib, im) = xav_impl_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(1, pre) } else { None }));
-        let (zb, zm) = xav_zero_guard_edge(imap, s, e, l2b, nb1, (if pairp(pre) { nth(0, pre) } else { None }));
         if (ib >= 0) {
             (ib, im, zb, zm)
         } else {

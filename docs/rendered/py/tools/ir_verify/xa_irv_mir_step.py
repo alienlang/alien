@@ -3117,16 +3117,16 @@ def xav_amir_blk_desc(b: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist:
         (
             lambda gb, gm:
                 (
-                    (gb, gm, -1, 0)
-                    if (gb >= 0)
-                    else (
-                        lambda ib, im:
-                            (
-                                lambda zb, zm:
+                    lambda zb, zm:
+                        (
+                            (gb, gm, zb, zm)
+                            if (gb >= 0)
+                            else (
+                                lambda ib, im:
                                     ((ib, im, zb, zm) if (ib >= 0) else (zb, zm, -1, 0))
-                            )(*(xav_zero_guard_edge(imap, s, e, l2b, nb1, (nth(0, pre) if pairp(pre) else None))))
-                    )(*(xav_impl_guard_edge(imap, s, e, l2b, nb1, (nth(1, pre) if pairp(pre) else None))))
-                )
+                            )(*(xav_impl_guard_edge(imap, s, e, l2b, nb1, (nth(1, pre) if pairp(pre) else None))))
+                        )
+                )(*(xav_zero_guard_edge(imap, s, e, l2b, nb1, (nth(0, pre) if pairp(pre) else None))))
         )(*(xav_fx_guard_edge(imap, s, e, l2b, nb1, (nth(0, pre) if pairp(pre) else None))))
 )((None if al_num_eq(al_len(eq_m), 0) else eq_m.get(b)))
             ub_blk, ub_reg, ub_lim, ub_copy = (xav_ubnd_branch_edge(imap, s, e, l2b, nb1) if al_truthy(need_ubnd) else (-1, -1, 0, -1))

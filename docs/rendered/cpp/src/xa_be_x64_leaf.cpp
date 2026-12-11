@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 220 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2037,14 +2037,22 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
-[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto acc) {
+/// Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop_opt(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto out_p, auto acc) {
   if (al_is_null(exps)) {
-    return xa_obj_flatten_irs_rev(al_reverse(acc), nullptr);
+    const auto base = xa_obj_flatten_irs_rev(al_reverse(acc), nullptr);
+    if (al_truthy(out_p)) {
+      return xa_append_fast(
+        base,
+        xa_be_x64_tramp_shared_helpers(al_and((!al_is_null(td)), [&]() -> AlVal { return xa_tgt_tc_r15_p(td); }))
+      );
+    } else {
+      return base;
+    }
   } else {
     const auto d = al_head(exps);
     const auto flbl = xa_obj_resolve_fn_lbl(xa_ffi_exp_alien_fn(d), fn_lbl_map);
-    const auto lir = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return xa_be_x64_leaf_tramp_try(d, flbl, idx, td); });
+    const auto lir = al_if(al_is_null(idx), [&]() { return nullptr; }, [&]() { return xa_ffi_cstr_leaf_or_scalar(d, flbl, fn_lbl_map, idx, td); });
     const auto r15_gen = al_and(
       al_is_null(lir),
       [&]() -> AlVal {
@@ -2058,7 +2066,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     );
     const auto tir = [&]() -> AlVal {
       if (al_is_null(lir)) {
-        const auto g = xa_be_x64_emit_export_c_tramp_lbl_td(d, lib_pfx, flbl, td);
+        const auto g = xa_be_x64_emit_export_c_tramp_lbl_td_opt(d, lib_pfx, flbl, td, out_p);
         if (al_truthy(r15_gen)) {
           return xa_be_x64_leaf_patch_r15_err(g, xa_ffi_exp_c_sym(d), int64_t{0}, nullptr);
         } else {
@@ -2068,27 +2076,43 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         return lir;
       }
     }();
-    return xa_be_x64_emit_export_c_tramps_loop(
+    return xa_be_x64_emit_export_c_tramps_loop_opt(
       al_tail(exps),
       lib_pfx,
       td,
       fn_lbl_map,
       idx,
+      out_p,
       al_cons(tir, acc)
     );
   }
 }
 
+/// Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.
+[[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_loop(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto idx, auto acc) {
+  return xa_be_x64_emit_export_c_tramps_loop_opt(
+    exps,
+    lib_pfx,
+    td,
+    fn_lbl_map,
+    idx,
+    nullptr,
+    acc
+  );
+}
+
 /// Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-/// qualifying export gets the TC-free leaf entry in front of its general trampoline. funcs and irs are the user
-/// AIR-L functions and their compiled IR lists, in the same order.
+/// qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
+/// outlined cold TC save/restore and `gs:` restore helpers across exports.
 [[nodiscard]] AlVal xa_be_x64_emit_export_c_tramps_td(auto exps, auto lib_pfx, auto td, auto fn_lbl_map, auto lib_p, auto funcs, auto irs) {
-  return xa_be_x64_emit_export_c_tramps_loop(
+  const auto out_p = (al_is_pair(exps) && (!((!al_is_null(td)) && al_truthy(xa_tgt_win64_abi_p(td)))));
+  return xa_be_x64_emit_export_c_tramps_loop_opt(
     exps,
     lib_pfx,
     td,
     fn_lbl_map,
     al_if((al_truthy(lib_p) && al_truthy(xa_be_x64_leaf_target_p(td))), [&]() { return xa_be_x64_leaf_index(funcs, irs, AlMap{}); }, [&]() { return nullptr; }),
+    out_p,
     nullptr
   );
 }
@@ -3257,8 +3281,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-[[nodiscard]] AlVal xa_be_x64_emit_lib_lifecycle_wrappers_td(auto lib_pfx, auto td) {
+/// Emit x86-64 library lifecycle wrappers for target descriptor td with optional R2 ext-bytes exports (`eb-p`).
+[[nodiscard]] AlVal xa_be_x64_emit_lib_lifecycle_wrappers_td_opt(auto lib_pfx, auto td, auto eb_p) {
   const auto pfx = al_if(al_is_str(lib_pfx), [&]() { return lib_pfx; }, [&]() { return ""; });
   const auto win64_p = al_and((!al_is_null(td)), [&]() -> AlVal { return xa_tgt_win64_abi_p(td); });
   const auto tc_r15_p = al_and((!al_is_null(td)), [&]() -> AlVal { return xa_tgt_tc_r15_p(td); });
@@ -3289,7 +3313,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   } else if (al_truthy(tc_r15_p)) {
     return xa_append_fast(
       xa_append_fast(
-        xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+        al_if(al_truthy(eb_p), [&]() { return xa_be_x64_emit_eb_lifecycle_wrappers(pfx); }, [&]() { return nullptr; }),
         al_list(
           al_list(int64_t{0}, al_cat(pfx, "alien_abi_version")),
           al_list(int64_t{4}, int64_t{0}, int64_t{1}),
@@ -3307,8 +3331,13 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       xa_be_x64_emit_tc_r15_lib_helpers()
     );
   } else {
-    return xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx);
+    return xa_be_x64_emit_lib_lifecycle_wrappers_opt(lib_pfx, eb_p);
   }
+}
+
+/// Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+[[nodiscard]] AlVal xa_be_x64_emit_lib_lifecycle_wrappers_td(auto lib_pfx, auto td) {
+  return xa_be_x64_emit_lib_lifecycle_wrappers_td_opt(lib_pfx, td, true);
 }
 
 /// Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).

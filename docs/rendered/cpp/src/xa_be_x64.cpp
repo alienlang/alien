@@ -1147,6 +1147,7 @@ template <typename Tk = AlVal, typename Tv = AlVal>
         case int64_t{102}:
         {
           return (al_equal(rt_name, "rt_f64_unbox") ||
+            al_equal(rt_name, "rt_f64_from_i64_u") ||
             al_equal(rt_name, "rt_f64_both") ||
             al_equal(rt_name, "rt_fatal_str") ||
             al_truthy(xa_be_x64_ffi_nogc_p(rt_name)));
@@ -1291,6 +1292,7 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           al_equal(rt_name, "rt_b_f64_vecp") ||
           al_equal(rt_name, "rt_b_f32_vecp") ||
           al_equal(rt_name, "rt_b_f64") ||
+          al_equal(rt_name, "rt_b_f64_i64") ||
           al_equal(rt_name, "rt_b_f64_to_int") ||
           al_equal(rt_name, "rt_b_f64_to_str") ||
           al_equal(rt_name, "rt_b_f64_sqrt") ||
@@ -1687,6 +1689,7 @@ template <typename Tk = AlVal, typename Tv = AlVal>
         if (al_equal(rt_name, "rt_ffi_state_get")) {
           return int64_t{0};
         } else if (al_equal(rt_name, "rt_f64_unbox") ||
+          al_equal(rt_name, "rt_f64_from_i64_u") ||
           al_equal(rt_name, "rt_f64_box") ||
           al_equal(rt_name, "rt_f64_box_slow") ||
           al_equal(rt_name, "rt_f64_to_str_raw") ||
@@ -1704,6 +1707,7 @@ template <typename Tk = AlVal, typename Tv = AlVal>
           return int64_t{1};
         } else if (al_equal(rt_name, "rt_ffi_free_buf") ||
           al_equal(rt_name, "rt_ffi_zeroize") ||
+          al_equal(rt_name, "rt_ffi_cbytes_to_val") ||
           al_equal(rt_name, "rt_ffi_handle_set") ||
           al_equal(rt_name, "rt_ffi_handle_put")) {
           return int64_t{2};

@@ -56,6 +56,7 @@ os_net_dns_sec
 os_net_entropy_host
 os_net_flow
 os_net_h2
+os_net_h2_huff
 os_net_h3
 os_net_h3_access
 os_net_host_duplex

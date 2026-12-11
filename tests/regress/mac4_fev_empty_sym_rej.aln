@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Direct host macro evaluator must fall back on the empty symbol `'||`, which the sandbox types as the singleton `sym:`.
+(defmacro m () (string-length (symbol-to-string '||)))
+
+;; Entry point.
+(def main () (m))

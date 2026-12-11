@@ -1062,8 +1062,10 @@
           ((fx<= ttl-ms 0) (str-ttl-del meta slab bigs bfree tn w key from ref))
           (t
            (let* ((nms (if (fx> now-ns 0) now-ms (fx/ (sys-time-ns) 1000000)))
-                  ((w1 !i64-vec) (wh/wheel-advance w nms)))
-             (str-ttl-put meta slab bigs bfree tn w1 key val t (ets-calc-exp nms ttl-ms) from ref)))))
+                  ((w1 !i64-vec) (wh/wheel-advance w nms))
+                  (wcur (wh/wheel-cur w1))
+                  (eff-ms (if (fx< nms wcur) wcur nms)))
+             (str-ttl-put meta slab bigs bfree tn w1 key val t (ets-calc-exp eff-ms ttl-ms) from ref)))))
       ((EtsCmdGet key from ref dl)
        (cond
          ((ets-expired-with-p dl now-ns) nil)

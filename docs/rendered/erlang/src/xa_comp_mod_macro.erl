@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 221 fns, 0 structs | 20 effectful]
+% [Alien pure view (erlang) | 224 fns, 0 structs | 21 effectful]
 % effects: xa-jit-call=2
 -module(alien_mod).
 -export([xa_umac_form_is_defmacro_p/1, xa_umac_has_defmacro_loop/1, xa_umac_has_defmacro_p/1, xa_umac_push_vec/4, xa_umac_xam_pfx_p/1, xa_umac_xam_pre_digits_p/3, xa_umac_xam_pre_p/1, xa_umac_xam_bad_p/2, xa_umac_chk_no_xam_in/2, xa_umac_chk_no_xam_pre_only/1, xa_umac_cap_atom_p/1, xa_umac_cap_spec_p/1, xa_umac_reserved_p/1, xa_umac_parse_params_loop/4, xa_umac_gs_prefix/1, xa_umac_rw_gs_vec/3, xa_umac_rw_gs_eval/4, xa_umac_rw_gs_cont/2, xa_umac_parse_mg_id_loop/4, xa_umac_max_mg_loop/2, xa_umac_mg_uniq_loop/3, xa_umac_list_to_avl/2, xa_umac_mg_ids_loop/2, xa_umac_add_struct_ops/4, xa_umac_add_data_ops/3, xa_umac_fev_add_tdecl/3, xa_umac_index_helpers_in/4, xa_umac_bind_one_avl/2, xa_umac_bind_ps_avl/2, xa_umac_pat_lex_avl/2, xa_umac_clause_pat_lex_avl/2, xa_umac_push_lex_list/3, xa_umac_push_qq_unq/3, xa_umac_scan_let_bnds/5, xa_umac_scan_case_cls/3, xa_umac_push_pat_ctors/3, xa_umac_scan_match_cls/4, xa_umac_scan_eval_syms/2, xa_umac_all_syms_loop/2, xa_umac_tag_type_syms/2, xa_umac_tag_val_syms/2, xa_umac_struct_field_type_syms/2, xa_umac_data_var_type_syms/2, xa_umac_param_type_syms/2, xa_umac_param_ref_evals/3, xa_umac_ret_ref_p/1, xa_umac_ret_type_syms/2, xa_umac_ret_ref_evals/3, xa_umac_filter_data_syms/3, xa_umac_helper_extra_syms/2, xa_umac_reach_loop/7, xa_umac_merge_helpers/3, xa_umac_collect_macros/3, xa_umac_filter_type_syms/3, xa_umac_split_ready/8, xa_umac_build_bnds/4, xa_umac_compile_one/2, xa_umac_priv_pairs/3, xa_umac_line_ok_p/1, xa_umac_pack_tab/3, xa_xao_before_sep_macs/2, xa_mod_update_privmeta/3, xa_umac_tbl_fns/3, xa_umac_compile_ready/12, xa_mres_split/1, xa_mres_member/1, xa_mres_field_names/3, xa_mres_vfield_names/3, xa_mres_variant_names/2, xa_mres_form_names/3, xa_mres_put_all/2, xa_mres_index/2, xa_mres_owners/3, xa_mres_pack_names/3, xa_mres_pack/3, xa_umac_mres_table/3, xa_umac_walker_src/0, xa_umac_digits_p/3, xa_umac_mac_fn_name_p/1, xa_umac_shd_head_p/2, xa_umac_shd_syms_p/1, xa_umac_shd_bind/2, xa_umac_shd_bind_bs/2, xa_umac_shd_bnds_ok_p/1, xa_umac_shd_cls_ok_p/1, xa_umac_shd_revon/2, xa_umac_shd_seq/3, xa_umac_shd_seq_rev/3, xa_umac_shd_bwk/5, xa_umac_shd_cls/4, xa_umac_shd_ex/4, xa_umac_shd_run/3, xa_umac_shd_exprs/3, xa_umac_shd_argbs_p/1, xa_umac_shd_argbs/4, xa_umac_shd_macfn/3, xa_umac_shd_top/2, xa_umac_shield_forms/2, xa_umac_shd_top_loop/3, xa_umac_ready_set/2, xa_umac_mentions_spine/3, xa_umac_mentions_any/2, xa_umac_partition/5, xa_umac_take_n/3, xa_umac_put_batch/2, xa_umac_splice_skel/3, xa_umac_is_oom_err_p/1, xa_umac_batch_fuel/0, xa_umac_total_fuel/0, xa_umac_site_fuel/0, xa_umac_fuel_cap/0, xa_umac_pair_fuel/0, xa_umac_fuel_err_p/1, xa_umac_unq_forms/2, xa_umac_count_sites/4, xa_umac_allow/2, xa_umac_stage0_host_p/0, xa_umac_scratch_caps/0, xa_umac_run_batch/5, xa_umac_res_used/1, xa_umac_depth_err_p/1, xa_umac_unflat_pop/3, xa_umac_unflat_loop/2, xa_umac_exec_batches/10, xa_umac_chk_no_xam_defs_loop/1, xa_umac_chk_no_xam_defs/1, xa_umac_tag_forms/3, xa_umac_chk_progn_defmacro_loop/1, xa_umac_prep_opts/3, xa_umac_prep/1, xa_umac_top_macro_names/2, xa_umac_chk_fn_macro_clash/2, xa_umac_priv_def_name/1, xa_umac_any_def_name/1, xa_umac_mh_orig_name/1, xa_umac_record_priv_helpers/2, xa_umac_params_have_ref_p/1, xa_umac_def_has_spec_p/1, xa_umac_index_prune_cands/4, xa_umac_is_prunable_cand_p/3, xa_umac_all_syms_in_loop/3, xa_umac_collect_noncand_syms/4, xa_umac_live_priv_loop/4, xa_umac_filter_live_privs/5, xa_umac_prune_dead_helpers/2, xa_umac_plan_pass_if/3, xa_umac_plan_pass_in/2, xa_umac_plan_pass/1, xa_umac_run_pass_core/9, xa_umac_run_pass_if/7, xa_umac_run_pass_h/6, xa_umac_run_pass_try_mpm/8, xa_umac_run_pass_try_core/7, xa_umac_run_pass_try_h/5, xa_mh_copy_form_p/1, xa_mh_strip_loop/2, xa_mh_strip/1, xa_umac_out_privmap/2, xa_mod_localize_gen_privs/2, xa_expand_user_macros_safe_opts/3, xa_expand_user_macros_try/1, xa_expand_user_macros_try_core/1, xa_expand_user_macros_opts/2, xa_expand_user_macros_pm/3, xa_expand_user_macros_if/3, xa_expand_user_macros/1, xa_expand_program/1, xa_fmt_f64_has_dot_exp_p/3, xa_fmt_src_f64/1, xa_fmt_src_is_veclit_p/1, xa_fmt_src_is_qq_form_p/1, xa_fmt_src_vec_mode/1, xa_fmt_src_push_rev_modes/6, xa_fmt_src_push_rev_elems/3, xa_fmt_src_push_vec_elems/4, xa_fmt_src_pair_tail/3, xa_fmt_src_collect_list/4, xa_fmt_src_list_modes/2, xa_fmt_src_pair/6, xa_fmt_src_loop/4, xa_fmt_src_prog_loop/4]).
@@ -2436,36 +2436,25 @@ xa_umac_mask_add_byte(C, M0, M1, M2, Hi) ->
         end
     end.
 
-%% Build `#(rset m0 m1 m2 hi-p)` pre-filter matching both lowercase and uppercase ASCII first bytes of `ready` macros.
+%% Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
 % local
 xa_umac_build_rmeta(Ready, Rset, M0, M1, M2, Hi) ->
-    case (Ready =:= nil orelse Ready =:= []) of
-        true -> al_vec([Rset, M0, M1, M2, Hi]);
-        false ->
-            Mn = string:lowercase(al_str(al_nth(1, al_car(Ready)))),
-            C = case (al_len(Mn) > 0) of
-                true -> al_at(Mn, 0);
-                false -> 0
-            end,
-            V1 = xa_umac_mask_add_byte(C, M0, M1, M2, Hi),
-            V2 = case ((C >= 97) andalso (C =< 122)) of
-                true -> xa_umac_mask_add_byte(al_wrap((C - 32)), al_at(V1, 0), al_at(V1, 1), al_at(V1, 2), al_at(V1, 3));
-                false -> V1
-            end,
-            xa_umac_build_rmeta(al_cdr(Ready), Rset, al_at(V2, 0), al_at(V2, 1), al_at(V2, 2), al_at(V2, 3))
-    end.
+    xa_umac_build_rmeta_ex(Ready, Rset, M0, M1, M2, Hi, 0, 0, 0, 0, nil).
 
-%% Test whether symbol `sym` could match `rmeta` (`#(rset m0 m1 m2 hi-p)`), rejecting non-matching first bytes
-%% without allocating `string-downcase` or hashing into `rset`.
+%% Test whether symbol `s` could match `rmeta`, rejecting non-matching length, first byte, or last byte without hashing `rset`.
 % local
 xa_umac_sym_in_rmeta_p(S, Rmeta) ->
     Raw = al_str(S),
     N = al_len(Raw),
     case (N =:= 0) of
         true -> xa_sb_has_p("", al_at(Rmeta, 0));
-        false ->
-            C = al_at(Raw, 0),
-            Cand = case (C < 60) of
+        false -> case ((al_at(Rmeta, 5) band al_wrap((1 bsl (case (N < 60) of
+            true -> N;
+            false -> 60
+        end band 63)))) =:= 0) of
+            true -> nil;
+            false -> C = al_at(Raw, 0),
+            Cand1 = case (C < 60) of
                 true -> (not ((al_at(Rmeta, 1) band al_wrap((1 bsl (C band 63)))) =:= 0));
                 false -> case (C < 120) of
                     true -> (not ((al_at(Rmeta, 2) band al_wrap((1 bsl (al_wrap((C - 60)) band 63)))) =:= 0));
@@ -2475,20 +2464,36 @@ xa_umac_sym_in_rmeta_p(S, Rmeta) ->
                     end
                 end
             end,
-            case al_truthy(Cand) of
-                true ->
-                    Rset = al_at(Rmeta, 0),
-                    case xa_sb_has_p(Raw, Rset) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            case al_truthy(xa_str_has_upper_p(Raw, 0, N)) of
-                                true ->
-                                    xa_sb_has_p(string:lowercase(Raw), Rset);
-                                false -> nil
+            case (not al_truthy(Cand1)) of
+                true -> nil;
+                false ->
+                    Lc = al_at(Raw, al_wrap((N - 1))),
+                    Cand2 = case (Lc < 60) of
+                        true -> (not ((al_at(Rmeta, 6) band al_wrap((1 bsl (Lc band 63)))) =:= 0));
+                        false -> case (Lc < 120) of
+                            true -> (not ((al_at(Rmeta, 7) band al_wrap((1 bsl (al_wrap((Lc - 60)) band 63)))) =:= 0));
+                            false -> case (Lc < 128) of
+                                true -> (not ((al_at(Rmeta, 8) band al_wrap((1 bsl (al_wrap((Lc - 120)) band 63)))) =:= 0));
+                                false -> al_at(Rmeta, 9)
                             end
-                    end;
-                false -> nil
+                        end
+                    end,
+                    case al_truthy(Cand2) of
+                        true ->
+                            Rset = al_at(Rmeta, 0),
+                            case xa_sb_has_p(Raw, Rset) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    case al_truthy(xa_str_has_upper_p(Raw, 0, N)) of
+                                        true ->
+                                            xa_sb_has_p(string:lowercase(Raw), Rset);
+                                        false -> nil
+                                    end
+                            end;
+                        false -> nil
+                    end
             end
+        end
     end.
 
 %% Fast first-byte-filtered cdr-spine scan checking whether `x` mentions any macro in `rmeta`.
@@ -2956,15 +2961,27 @@ xa_umac_chk_progn_defmacro_loop(Stk) ->
             end
     end.
 
-%% Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
-%% check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
-%% builds; returns `(hasm mforms start-id imp-unqual)`.
-xa_umac_prep_opts(Forms0, AllowStash, Ifm) ->
-    Forms = xa_norm_vec_lits(Forms0),
-    _Chk = xa_check_no_internal_syms_only_opts(Forms, AllowStash),
+%% Pre-validate user forms before macro expansion, reusing fused prescan flags `pf` (`>= 0`) to skip absent passes.
+% local
+% -spec xa_umac_prep_opts_pf(any(), any(), any(), integer()) -> any().
+xa_umac_prep_opts_pf(Forms0, AllowStash, Ifm, Pf) ->
+    Forms = case ((Pf >= 0) andalso ((Pf band 1) =:= 0)) of
+        true -> Forms0;
+        false -> xa_norm_vec_lits(Forms0)
+    end,
+    _Chk = case ((Pf >= 0) andalso ((Pf band 2) =:= 0)) of
+        true -> true;
+        false -> xa_check_no_internal_syms_only_opts(Forms, AllowStash)
+    end,
     _Chkx = xa_umac_chk_no_xam_defs(Forms),
-    _Nchk = xa_mod_chk_nested_modimp(Forms),
-    Hasm = xa_mod_has_forms_p(Forms),
+    _Nchk = case ((Pf >= 0) andalso ((Pf band 4) =:= 0)) of
+        true -> true;
+        false -> xa_mod_chk_nested_modimp(Forms)
+    end,
+    Hasm = case ((Pf >= 0) andalso ((Pf band 8) =:= 0)) of
+        true -> nil;
+        false -> xa_mod_has_forms_p(Forms)
+    end,
     Mres = case al_truthy(Hasm) of
         true -> xa_expand_modules_if_ext(Forms, Ifm);
         false -> [Forms]
@@ -2977,7 +2994,10 @@ xa_umac_prep_opts(Forms0, AllowStash, Ifm) ->
     end,
     _Clash = xa_umac_chk_fn_macro_clash(Mforms, xa_umac_top_macro_names(Mforms, nil)),
     _Tmc = xa_tr_chk_macro_collide(Mforms, Ifm),
-    MaxMg = xa_umac_max_mg_loop([Mforms], -1),
+    MaxMg = case ((not al_truthy(Hasm)) andalso (Pf >= 0) andalso ((Pf band 32) =:= 0)) of
+        true -> -1;
+        false -> xa_umac_max_mg_loop([Mforms], -1)
+    end,
     StartId = case (MaxMg < 0) of
         true -> 1;
         false -> (MaxMg + 1)
@@ -2987,6 +3007,12 @@ xa_umac_prep_opts(Forms0, AllowStash, Ifm) ->
         false -> nil
     end,
     [Hasm, Mforms, StartId, ImpUnqual, Scope, (MaxMg < 0)].
+
+%% Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
+%% check fn/macro clashes and trait-method/macro clashes), optionally allowing host stash ops in trusted evaluator
+%% builds; returns `(hasm mforms start-id imp-unqual)`.
+xa_umac_prep_opts(Forms0, AllowStash, Ifm) ->
+    xa_umac_prep_opts_pf(Forms0, AllowStash, Ifm, -1).
 
 %% Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 xa_umac_prep(Forms0) ->
@@ -3339,9 +3365,9 @@ xa_umac_fw_invoke(Hn, Args, Lex, Ctx, St) ->
         (not al_truthy(xa_umac_fw_arg_ok_p([al_cons(Args, 0)], 16384, 256)))) of
         true -> nil;
         false ->
-            Cmem = case (Wmem < 4194304) of
+            Cmem = case (Wmem < 16777216) of
                 true -> Wmem;
-                false -> 4194304
+                false -> 16777216
             end,
             Ev = xa_fev_call_macro(Hn, Args, Mid, al_at(Ctx, 0), Fuel, Cmem),
             case (Ev =:= nil orelse Ev =:= []) of
@@ -4294,7 +4320,7 @@ xa_umac_fast_exec_wave(Ready, Helpers, Work, Forms, StartId, Privmap, MmodAl, Ra
                         true -> PrevGm;
                         false -> xa_umac_fw_ids_put(xa_umac_mg_uniq_loop([Forms], nil, nil), xa_umac_fw_mgc(Work, nil, #{}))
                     end,
-                    St0 = al_vec([StartId, 0, Gm0, Wcap, 16777216]),
+                    St0 = al_vec([StartId, 0, Gm0, Wcap, 33554432]),
                     Res = xa_umac_fw_work_loop(Work, nil, Ctx, St0),
                     case (Res =:= nil orelse Res =:= []) of
                         true -> nil;
@@ -4740,11 +4766,12 @@ xa_umac_out_privmap(Hasm, Forms) ->
 xa_mod_localize_gen_privs(Forms, Pm) ->
     xa_mod_localize_priv_defs(Forms, Pm, nil).
 
-%% Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+%% Body of `xa-expand-user-macros-safe-opts` with fused prescan flags `pf` (`>= 0`) after `defmacro` detection.
 % local
 % !caps: !jit
-xa_expand_user_macros_safe_body(Forms0, AllowStash, Ifm) ->
-    Pr = xa_umac_prep_opts(Forms0, AllowStash, Ifm),
+% -spec xa_expand_user_macros_safe_body_pf(any(), any(), any(), integer()) -> any().
+xa_expand_user_macros_safe_body_pf(Forms0, AllowStash, Ifm, Pf) ->
+    Pr = xa_umac_prep_opts_pf(Forms0, AllowStash, Ifm, Pf),
     Hasm = al_nth(0, Pr),
     Mforms = al_nth(1, Pr),
     StartId = al_nth(2, Pr),
@@ -4780,6 +4807,12 @@ xa_expand_user_macros_safe_body(Forms0, AllowStash, Ifm) ->
             Out = xa_umac_prune_dead_helpers(Out1, Hset),
             [true | al_cons(Out, xa_umac_out_privmap(Hasm, Out0))]
     end.
+
+%% Body of `xa-expand-user-macros-safe-opts` after `xa-umac-scan-mf-top` already confirmed a `defmacro` is present.
+% local
+% !caps: !jit
+xa_expand_user_macros_safe_body(Forms0, AllowStash, Ifm) ->
+    xa_expand_user_macros_safe_body_pf(Forms0, AllowStash, Ifm, -1).
 
 %% Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 %% dead private helpers (optionally allowing host stash ops in trusted evaluator builds); returns
@@ -4887,15 +4920,24 @@ xa_expand_user_macros_opts(Forms0, AllowStash) ->
 %% returns `(forms . privmap)` for `xa-mod-localize-gen-privs`.
 % !caps: !jit
 xa_expand_user_macros_pm(Forms0, AllowStash, Ifm) ->
-    Forms1 = xa_nt_desugar_forms(Forms0),
+    Pf0 = xa_umac_prescan_top(Forms0, nil, 0),
+    NtClean = ((Pf0 band 20) =:= 0),
+    Forms1 = case al_truthy(NtClean) of
+        true -> Forms0;
+        false -> xa_nt_desugar_forms(Forms0)
+    end,
+    Pf = case (Forms1 =:= Forms0) of
+        true -> Pf0;
+        false -> -1
+    end,
     Spm = nil,
     case al_null(xa_umac_scan_mf_top(Forms1, nil, nil)) of
         true -> al_cons(Forms1, Spm);
         false ->
-            R = xa_expand_user_macros_safe_body(Forms1, AllowStash, Ifm),
+            R = xa_expand_user_macros_safe_body_pf(Forms1, AllowStash, Ifm, Pf),
             case al_truthy(al_car(R)) of
                 true ->
-                    al_cons(xa_nt_desugar_forms(al_car(al_cdr(R))), case al_null(al_cdr(al_cdr(R))) of
+                    al_cons(xa_umac_nt_desugar_fast(al_car(al_cdr(R))), case al_null(al_cdr(al_cdr(R))) of
     true -> Spm;
     false -> al_cdr(al_cdr(R))
 end);
@@ -5194,6 +5236,58 @@ xa_fmt_src_prog_loop(Forms, Acc, Lp, Rp) ->
                 true -> xa_fmt_src_prog_loop(Nxt, al_cons(Fstr, Acc), Lp, Rp);
                 false -> xa_fmt_src_prog_loop(Nxt, ["\n\n" | al_cons(Fstr, Acc)], Lp, Rp)
             end
+    end.
+
+%% Build `#(rset m0 m1 m2 hi lmask lm0 lm1 lm2 lhi)` pre-filter matching length, first byte, and last byte of `ready` macros.
+% local
+xa_umac_build_rmeta_ex(Ready, Rset, M0, M1, M2, Hi, Lmask, Lm0, Lm1, Lm2, Lhi) ->
+    case (Ready =:= nil orelse Ready =:= []) of
+        true -> al_vec([Rset, M0, M1, M2, Hi, Lmask, Lm0, Lm1, Lm2, Lhi]);
+        false ->
+            Mn = string:lowercase(al_str(al_nth(1, al_car(Ready)))),
+            N = al_len(Mn),
+            C = case (N > 0) of
+                true -> al_at(Mn, 0);
+                false -> 0
+            end,
+            Lc = case (N > 0) of
+                true -> al_at(Mn, al_wrap((N - 1)));
+                false -> 0
+            end,
+            Nlm = (Lmask bor al_wrap((1 bsl (case (N < 60) of
+    true -> N;
+    false -> 60
+end band 63)))),
+            V1 = xa_umac_mask_add_byte(C, M0, M1, M2, Hi),
+            V2 = case ((C >= 97) andalso (C =< 122)) of
+                true -> xa_umac_mask_add_byte(al_wrap((C - 32)), al_at(V1, 0), al_at(V1, 1), al_at(V1, 2), al_at(V1, 3));
+                false -> V1
+            end,
+            Lv1 = xa_umac_mask_add_byte(Lc, Lm0, Lm1, Lm2, Lhi),
+            Lv2 = case ((Lc >= 97) andalso (Lc =< 122)) of
+                true ->
+                    xa_umac_mask_add_byte(
+                        al_wrap((Lc - 32)),
+                        al_at(Lv1, 0),
+                        al_at(Lv1, 1),
+                        al_at(Lv1, 2),
+                        al_at(Lv1, 3)
+                    );
+                false -> Lv1
+            end,
+            xa_umac_build_rmeta_ex(
+                al_cdr(Ready),
+                Rset,
+                al_at(V2, 0),
+                al_at(V2, 1),
+                al_at(V2, 2),
+                al_at(V2, 3),
+                Nlm,
+                al_at(Lv2, 0),
+                al_at(Lv2, 1),
+                al_at(Lv2, 2),
+                al_at(Lv2, 3)
+            )
     end.
 
 %% Alien semantics helpers

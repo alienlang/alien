@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1452,14 +1452,22 @@ func xaBeX64LeafTrampTry(d any, flbl any, idx any, td any) any {
 	}
 }
 
-// Tail-recursively emit each export's trampoline (the leaf entry when idx proves it, else the general one), flattened.
-func xaBeX64EmitExportCTrampsLoop(exps any, libPfx any, td any, fnLblMap any, idx any, acc any) any {
+// Tail-recursively emit each export's trampoline (with shared cold TC/gs helper outlining when `out-p`).
+func xaBeX64EmitExportCTrampsLoopOpt(exps any, libPfx any, td any, fnLblMap any, idx any, outP any, acc any) any {
 	if (exps == nil) {
-		return xaObjFlattenIrsRev(reverse(acc), nil)
+		base := xaObjFlattenIrsRev(reverse(acc), nil)
+		if alTruthy(outP) {
+			return xaAppendFast(
+				base,
+				xaBeX64TrampSharedHelpers(alAnd((!(td == nil)), func() any { return xaTgtTcR15P(td) })),
+			)
+		} else {
+			return base
+		}
 	} else {
 		d := alHead(exps)
 		flbl := xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap)
-		lir := func() any { if (idx == nil) { return nil }; return xaBeX64LeafTrampTry(d, flbl, idx, td) }()
+		lir := func() any { if (idx == nil) { return nil }; return xaFfiCstrLeafOrScalar(d, flbl, fnLblMap, idx, td) }()
 		r15Gen := alAnd(
 			(lir == nil),
 			func() any {
@@ -1473,7 +1481,7 @@ func xaBeX64EmitExportCTrampsLoop(exps any, libPfx any, td any, fnLblMap any, id
 		)
 		tir := func() any {
 			if (lir == nil) {
-				g := xaBeX64EmitExportCTrampLblTd(d, libPfx, flbl, td)
+				g := xaBeX64EmitExportCTrampLblTdOpt(d, libPfx, flbl, td, outP)
 				if alTruthy(r15Gen) {
 					return xaBeX64LeafPatchR15Err(g, xaFfiExpCSym(d), 0, nil)
 				} else {
@@ -1483,20 +1491,27 @@ func xaBeX64EmitExportCTrampsLoop(exps any, libPfx any, td any, fnLblMap any, id
 				return lir
 			}
 		}()
-		return xaBeX64EmitExportCTrampsLoop(alTail(exps), libPfx, td, fnLblMap, idx, alCons(tir, acc))
+		return xaBeX64EmitExportCTrampsLoopOpt(alTail(exps), libPfx, td, fnLblMap, idx, outP, alCons(tir, acc))
 	}
 }
 
+// Legacy wrapper for `xa-be-x64-emit-export-c-tramps-loop-opt`.
+func xaBeX64EmitExportCTrampsLoop(exps any, libPfx any, td any, fnLblMap any, idx any, acc any) any {
+	return xaBeX64EmitExportCTrampsLoopOpt(exps, libPfx, td, fnLblMap, idx, nil, acc)
+}
+
 // Emit the export-c trampolines of an x86-64 relocatable object for target td: on x86-64 Linux --lib objects every
-// qualifying export gets the TC-free leaf entry in front of its general trampoline. funcs and irs are the user
-// AIR-L functions and their compiled IR lists, in the same order.
+// qualifying export gets the TC-free leaf entry in front of its general trampoline, and non-Win64 objects share
+// outlined cold TC save/restore and `gs:` restore helpers across exports.
 func xaBeX64EmitExportCTrampsTd(exps any, libPfx any, td any, fnLblMap any, libP any, funcs any, irs any) any {
-	return xaBeX64EmitExportCTrampsLoop(
+	outP := (pairp(exps) && (!((!(td == nil)) && alTruthy(xaTgtWin64AbiP(td)))))
+	return xaBeX64EmitExportCTrampsLoopOpt(
 		exps,
 		libPfx,
 		td,
 		fnLblMap,
 		func() any { if (alTruthy(libP) && alTruthy(xaBeX64LeafTargetP(td))) { return xaBeX64LeafIndex(funcs, irs, map[any]any{}) }; return nil }(),
+		outP,
 		nil,
 	)
 }
@@ -2394,8 +2409,8 @@ func xaBeX64EmitTcR15LibHelpers() any {
 	}
 }
 
-// Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
+// Emit x86-64 library lifecycle wrappers for target descriptor td with optional R2 ext-bytes exports (`eb-p`).
+func xaBeX64EmitLibLifecycleWrappersTdOpt(libPfx any, td any, ebP any) any {
 	pfx := func() any { if stringp(libPfx) { return libPfx }; return "" }()
 	win64P := alAnd((!(td == nil)), func() any { return xaTgtWin64AbiP(td) })
 	tcR15P := alAnd((!(td == nil)), func() any { return xaTgtTcR15P(td) })
@@ -2419,7 +2434,7 @@ func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
 	} else if alTruthy(tcR15P) {
 		return xaAppendFast(
 			xaAppendFast(
-				xaBeX64EmitEbLifecycleWrappers(pfx),
+				func() any { if alTruthy(ebP) { return xaBeX64EmitEbLifecycleWrappers(pfx) }; return nil }(),
 				[]any{
 					[]any{0, alCat(pfx, "alien_abi_version")},
 					[]any{4, 0, 1},
@@ -2437,8 +2452,13 @@ func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
 			xaBeX64EmitTcR15LibHelpers(),
 		)
 	} else {
-		return xaBeX64EmitLibLifecycleWrappers(libPfx)
+		return xaBeX64EmitLibLifecycleWrappersOpt(libPfx, ebP)
 	}
+}
+
+// Emit x86-64 library lifecycle wrappers for target descriptor td (SysV, Android-x64 tc-r15, Win64).
+func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
+	return xaBeX64EmitLibLifecycleWrappersTdOpt(libPfx, td, true)
 }
 
 // Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).

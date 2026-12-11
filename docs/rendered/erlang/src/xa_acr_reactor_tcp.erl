@@ -270,7 +270,7 @@ xa_acr_reactor_tcp_read_core_routines() ->
                         'let',
                         [[m, i64, [sys, mmap, 0, 50200576, 3, 16418, -1, 0]]],
                         ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0]],
-                        [call, "rt_acr_madvise", m, 50200576, 15],
+                        [impl, ['linux-kernel', [call, "rt_acr_madvise", m, 50200576, 15]], [portable, [progn]]],
                         [
                             'let-mv',
                             [[seen, i64], [ok, b1]],

@@ -4296,7 +4296,10 @@ xa_gtyp_quote_cont_elem(Fr, Rem, Val, Dyn) ->
     WasHet = (Acc =:= "__het__"),
     Sval = case ((Acc =:= init) orelse al_truthy(WasHet) orelse (Val =:= nil orelse Val =:= [])) of
         true -> nil;
-        false -> xa_gtyp_strip_vec_tp(Val)
+        false -> case is_list(Val) of
+            true -> Val;
+            false -> xa_gtyp_strip_vec_tp(Val)
+        end
     end,
     case ((not (Sval =:= nil orelse Sval =:= [])) andalso (Sval =:= Acc)) of
         true ->
@@ -4309,7 +4312,10 @@ xa_gtyp_quote_cont_elem(Fr, Rem, Val, Dyn) ->
             Subst = al_car(Dyn),
             D2 = case al_truthy(WasHet) of
                 true -> nil;
-                false -> xa_gtyp_quote_wd(Val, Subst)
+                false -> case is_list(Val) of
+                    true -> Val;
+                    false -> xa_gtyp_quote_wd(Val, Subst)
+                end
             end,
             case ((not al_truthy(WasHet)) andalso
                 (not (Acc =:= init)) andalso
@@ -4319,7 +4325,10 @@ xa_gtyp_quote_cont_elem(Fr, Rem, Val, Dyn) ->
                 (((is_list(Nrm) andalso Nrm =/= []) andalso (al_car(Nrm) =:= Subst)) orelse
                     (xa_gtyp_quote_wd(Acc, Subst) =:= Acc))) of
                 true ->
-                    Hr_1 = xa_gtyp_quote_add_hds_raw(Val, Subst, Hds, Hn),
+                    Hr_1 = case (Hds =:= bad) of
+                        true -> al_cons(bad, Hn);
+                        false -> xa_gtyp_quote_add_hds_raw(Val, Subst, Hds, Hn)
+                    end,
                     xa_gtyp_quote_elem_next(Acc, Hasany, al_car(Hr_1), al_cdr(Hr_1), Todo, Rem, Dyn, [Subst]);
                 false ->
                     xa_gtyp_quote_join_elem(
@@ -4347,15 +4356,17 @@ xa_gtyp_quote_join_elem(Acc, Hasany, Hds, Hn, Todo, Rem, Val, Dyn, Jr) ->
     Nhasany = al_nth(1, Jr),
     Dyn1 = al_nth(2, Jr),
     Hr = case (Nacc =:= "__het__") of
-        true ->
-            H0 = case (al_truthy(WasHet) orelse
-                (Hds =:= bad) orelse
-                al_truthy(xa_gtyp_quote_close_hds(Hds, al_car(Dyn1)))) of
-                true -> Hds;
-                false -> bad
-            end,
-            xa_gtyp_quote_add_hds(Val, al_car(Dyn1), H0, Hn);
-        false -> xa_gtyp_quote_add_hds_raw(Val, al_car(Dyn1), Hds, Hn)
+        true -> H0 = case (al_truthy(WasHet) orelse
+            (Hds =:= bad) orelse
+            al_truthy(xa_gtyp_quote_close_hds(Hds, al_car(Dyn1)))) of
+            true -> Hds;
+            false -> bad
+        end,
+        xa_gtyp_quote_add_hds(Val, al_car(Dyn1), H0, Hn);
+        false -> case (Hds =:= bad) of
+            true -> al_cons(bad, Hn);
+            false -> xa_gtyp_quote_add_hds_raw(Val, al_car(Dyn1), Hds, Hn)
+        end
     end,
     Nhds = al_car(Hr),
     Nhn = al_cdr(Hr),

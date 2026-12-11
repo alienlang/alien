@@ -3339,7 +3339,11 @@ private func xaAcrReactorCoreEnsureRoutines() -> Any? {
                                     ["ret"]
                                 ]
                             ],
-                            ["call", "rt_acr_madvise", "fst", 67108864, 15],
+                            [
+                                "impl",
+                                ["linux-kernel", ["call", "rt_acr_madvise", "fst", 67108864, 15]],
+                                ["portable", ["progn"]]
+                            ],
                             ["store-rel", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_fdst"]], 0, "fst"],
                             [
                                 "let",

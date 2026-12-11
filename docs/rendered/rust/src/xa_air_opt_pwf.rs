@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 261 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 266 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -910,13 +910,83 @@ pub fn xa_air_pwf_any_probe_p(blocks: Val, b: Val, nb: Val) -> Val {
     }
 }
 
+/// True when instruction `ins` keeps every proof: an allowlisted op, an inline TC-window probe, or a direct
+/// call to a strictly read-only zero-store zero-alloc leaf function in `ro-fns` (which cannot alter sandbox,
+/// arena depth, GC state, or any object header/address).
+pub fn xa_air_pwf_safe_inst_ro_p(ins: Val, ro_fns: Val) -> Val {
+    let op = xa_air_pwf_op(ins);
+    if ((op == "call") && (!ro_fns.is_none())) {
+        let args = xa_air_inst_args(ins);
+        (
+            pairp(args) &&
+            (
+                al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) &&
+                ro_fns.contains_key(xa_air_v_op_arg1(head(args)).to_string())
+            )
+        )
+    } else {
+        xa_air_pwf_safe_inst_p(ins)
+    }
+}
+
+/// Collect module functions that are strictly read-only leaves (no handlers, no calls, no stores, no allocs).
+pub fn xa_air_pwf_ro_insts_p(insts: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let op = xa_air_pwf_op(xa_air_v_inst_at(insts, i));
+        if (al_truthy(&(xa_air_pwf_safe_op_p(op))) && (!(op == "l.store")) && (!(op == "l.storex"))) {
+            xa_air_pwf_ro_insts_p(insts, al_wrap((i + 1)), n)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn xa_air_pwf_ro_blks_p(blocks: Val, b: Val, nb: Val) -> Val {
+    if (b >= nb) {
+        true
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let top = (if term.is_none() { "" } else { xa_air_term_op(term).to_string() });
+        if ((!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))))) &&
+            ((top == "jump") ||
+                (top == "br") ||
+                (top == "switch") ||
+                (top == "ret") ||
+                (top == "trap") ||
+                (top == "unreachable")) &&
+            al_truthy(&(xa_air_pwf_ro_insts_p(xa_air_blk_insts(blk), 0, xa_air_v_ninsts(xa_air_blk_insts(blk)))))) {
+            xa_air_pwf_ro_blks_p(blocks, al_wrap((b + 1)), nb)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn xa_air_pwf_ro_fns(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        acc
+    } else {
+        let fn_ = head(fns);
+        let blks = xa_air_fn_blocks(fn_);
+        let nb = (if vecp(blks) { blks.len() } else { 0 });
+        xa_air_pwf_ro_fns(tail(fns), if ((nb > 0) && al_truthy(&(xa_air_pwf_ro_blks_p(blks, 0, nb)))) {
+            map_put(acc, xa_air_fn_name(fn_), true)
+        } else {
+            acc
+        })
+    }
+}
+
 /// Exit proofs of a block from its entry proofs: any instruction outside the allowlist drops them all (proofs are only
 /// ever added on edges, so the walk can stop there), and an allowlisted one drops any proof of the name it defines.
-pub fn xa_air_pwf_xfer(insts: Val, i: Val, n: Val, st: Val) -> Val {
+pub fn xa_air_pwf_xfer(insts: Val, i: Val, n: Val, st: Val, ro_fns: Val) -> Val {
     if (i >= n) {
         st
-    } else if al_truthy(&(xa_air_pwf_safe_inst_p(xa_air_v_inst_at(insts, i)))) {
-        xa_air_pwf_xfer(insts, al_wrap((i + 1)), n, xa_air_pwf_kill(st, xa_air_pwf_dst(xa_air_v_inst_at(insts, i))))
+    } else if al_truthy(&(xa_air_pwf_safe_inst_ro_p(xa_air_v_inst_at(insts, i), ro_fns))) {
+        xa_air_pwf_xfer(insts, al_wrap((i + 1)), n, xa_air_pwf_kill(st, xa_air_pwf_dst(xa_air_v_inst_at(insts, i))), ro_fns)
     } else {
         HashMap::new()
     }
@@ -1443,7 +1513,7 @@ pub fn xa_air_pwf_every_hdrs(rpo: Val, blocks: Val, preds: Val, rn: Val, hs: Val
 /// xa-air-pwf-dom-info) joins those of `hdrs` (xa-air-pwf-carry-ok-p over the wide headers `ev`), with the first walk's
 /// exits seeded into `exits` (every block's own entry is rewritten before a later block reads it, so only back edges see
 /// a seeded state).
-pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsite: Val, exits: Val, fl: Val, pass2: Val, hdrs: Val, ev: Val) -> Val {
+pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsite: Val, exits: Val, fl: Val, pass2: Val, hdrs: Val, ev: Val, ro_fns: Val) -> Val {
     if rpo.is_none() {
         vec![exits, fl, hdrs]
     } else {
@@ -1463,8 +1533,8 @@ pub fn xa_air_pwf_walk(rpo: Val, blocks: Val, preds: Val, irr: Val, rn: Val, wsi
             xa_air_pwf_join(b, xa_air_blk_params(blk), es, exits, wsite, fl, (if al_truthy(&(cyc)) { pass2 } else { None }))
         };
         let insts = xa_air_blk_insts(blk);
-        let st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr));
-        xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (if al_truthy(&(carry)) { map_put(hdrs, b, true) } else { hdrs }), ev)
+        let st = xa_air_pwf_xfer(insts, 0, xa_air_v_ninsts(insts), head(jr), ro_fns);
+        xa_air_pwf_walk(tail(rpo), blocks, preds, irr, rn, wsite, map_put(exits, b, st), tail(jr), pass2, (if al_truthy(&(carry)) { map_put(hdrs, b, true) } else { hdrs }), ev, ro_fns)
     }
 }
 
@@ -1766,20 +1836,20 @@ pub fn xa_air_pwf_assemble(bv: Val, i: Val, nb: Val, hmap: Val, extra: Val, acc:
 /// walk 2 seeds walk 1's exits to create loop-carried header flags `pwf_H` and propagate them along safe non-writing
 /// paths; walk 3 seeds walk 2's exits with the same flag-name memo so safe non-writing back-edges preserve `pwf_H`
 /// instead of resetting it to 0 (any unsafe op still kills proofs to 0). Returns `(exits fl hdrs)`.
-pub fn xa_air_pwf_walks(rr: Val, blocks: Val, preds: Val, irr: Val, wsite: Val, fl0: Val, sites: Val) -> Val {
+pub fn xa_air_pwf_walks(rr: Val, blocks: Val, preds: Val, irr: Val, wsite: Val, fl0: Val, sites: Val, ro_fns: Val) -> Val {
     let ev = xa_air_pwf_every_hdrs(head(rr), blocks, preds, tail(rr), xa_air_pwf_site_hs(sites, HashMap::new()), xa_air_pwf_succ_map(map_keys(preds), preds, HashMap::new()), HashMap::new());
-    let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new(), ev);
+    let w1 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, HashMap::new(), fl0, None, HashMap::new(), ev, ro_fns);
     if ((nth(2, w1)).len() == 0) {
         w1
     } else {
         let dom = xa_air_pwf_dom_info(rr, blocks, blocks.len(), preds);
         let fl1 = nth(1, w1);
-        let w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, HashMap::new(), ev);
+        let w2 = xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w1), vec![nth(0, fl1), None, nth(2, fl1), nth(3, fl1), nth(4, fl1)], dom, HashMap::new(), ev, ro_fns);
         let fl2 = nth(1, w2);
         if (nth(1, fl2)).is_none() {
             w2
         } else {
-            xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), vec![nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, HashMap::new(), ev)
+            xa_air_pwf_walk(head(rr), blocks, preds, irr, tail(rr), wsite, nth(0, w2), vec![nth(0, fl2), None, nth(2, fl2), nth(3, fl2), nth(4, fl2)], dom, HashMap::new(), ev, ro_fns)
         }
     }
 }
@@ -1814,7 +1884,7 @@ pub fn xa_air_pwf_sanitize_args(args: Val, names: Val, acc: Val) -> Val {
 
 /// Run the pass on a function that has at least one ownership probe: sites, proof walks, decisions, needed flags and
 /// the rewrite (followed by the CFG cleanup when a proof made a site's checks unreachable).
-pub fn xa_air_pwf_run(fn_: Val, blocks: Val, nb: Val) -> Val {
+pub fn xa_air_pwf_run(fn_: Val, blocks: Val, nb: Val, ro_fns: Val) -> Val {
     let blkidx = xa_air_fn_blkidx(fn_);
     let cfg = xa_air_pwf_cfg(blocks, 0, nb, blkidx, HashMap::new(), HashMap::new());
     let preds = head(cfg);
@@ -1825,7 +1895,7 @@ pub fn xa_air_pwf_run(fn_: Val, blocks: Val, nb: Val) -> Val {
     let wr = if sites.is_none() {
         None
     } else {
-        xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, HashMap::new()), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()], sites)
+        xa_air_pwf_walks(rr, blocks, preds, tail(cfg), xa_air_pwf_wsite(sites, HashMap::new()), vec![0, None, xa_air_fn_valtbl(fn_), blkidx, HashMap::new()], sites, ro_fns)
     };
     let decs = (if wr.is_none() { None } else { xa_air_pwf_decide(sites, nth(0, wr), None) });
     if decs.is_none() {
@@ -1858,17 +1928,14 @@ pub fn xa_air_pwf_any_elim_p(decs: Val) -> Val {
 }
 
 /// Thread writable-container proofs between the chained inline FBIP updates of AIR-L function `fn` (see the module
-/// header). A function without an ownership probe is returned unchanged after one cheap scan. When the entry block
-/// heads a loop (a self tail call whose parameter guards all folded away), the walks run on a copy with a fresh
-/// parameter-passing entry block in front (xa-air-opt-licm-entry-pre), so the old entry can take flag parameters;
-/// the copy is kept only when the pass rewrote something.
-pub fn xa_air_opt_pwf_fn(fn_: Val) -> Val {
+/// header), preserving proofs across calls to strictly read-only leaves in `ro-fns`.
+pub fn xa_air_opt_pwf_fn_ro(fn_: Val, ro_fns: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = (if vecp(blocks) { blocks.len() } else { 0 });
     if ((nb < 4) || (!(al_truthy(&(xa_air_pwf_any_probe_p(blocks, 0, nb)))))) {
         fn_
     } else if (!(al_truthy(&(xa_air_pwf_entry_loop_p(blocks, 0, nb, xa_air_blk_name(blocks[0])))))) {
-        xa_air_pwf_run(fn_, blocks, nb)
+        xa_air_pwf_run(fn_, blocks, nb, ro_fns)
     } else {
         let fn1 = xa_air_opt_rebuild_fn(
             fn_,
@@ -1882,13 +1949,17 @@ pub fn xa_air_opt_pwf_fn(fn_: Val) -> Val {
             )
         );
         let b1 = xa_air_fn_blocks(fn1);
-        let fn2 = xa_air_pwf_run(fn1, b1, b1.len());
+        let fn2 = xa_air_pwf_run(fn1, b1, b1.len(), ro_fns);
         if al_eq(fn2, fn1) {
             fn_
         } else {
             fn2
         }
     }
+}
+
+pub fn xa_air_opt_pwf_fn(fn_: Val) -> Val {
+    xa_air_opt_pwf_fn_ro(fn_, None)
 }
 
 /// True when the terminator of some block of `b..nb-1` names the entry block `ename` (a loop through the entry).

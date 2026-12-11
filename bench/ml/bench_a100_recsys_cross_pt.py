@@ -135,7 +135,7 @@ def main():
         "provenance": {
             "date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "git_commit": args.git_commit,
-            "reproduce_alien": "build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_cross.aln --out-elf /tmp/bench_rc && /tmp/bench_rc --call main -- --out /tmp/aln_rc_cross.json",
+            "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_cross.aln --out-elf /tmp/bench_rc && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_rc --call main -- --out /tmp/aln_rc_cross.json",
             "reproduce_merge": "python3 bench/ml/bench_a100_recsys_cross_pt.py --alien /tmp/aln_rc_cross.json --out bench/ml/results_a100_recsys_cross.json",
         },
         "hardware": {
@@ -143,7 +143,7 @@ def main():
             "vram_gib": round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)),
         },
         "software": {
-            "pytorch_version": torch.__version__,
+            "pytorch_version": torch.__version__.split("+")[0],
             "cuda_version": torch.version.cuda,
         },
         "rows": rows,

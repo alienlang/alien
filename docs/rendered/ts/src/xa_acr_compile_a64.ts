@@ -1612,7 +1612,7 @@ export function xaAcrCompileA64ObjCli(): unknown {
   const filePath = (opts.get("file") ?? null);
   const libP = al_bool((!((opts.get("lib") ?? null) === null)));
   const libPfx = (opts.get("lib-prefix") ?? null);
-  const o2 = al_bool((!((opts.get("o2") ?? null) === null)));
+  const o2 = (opts.get("o2") ?? null);
   const _chk1 = (
     (stringp(outObj) && (al_len(outObj) > 0n))
       ? true

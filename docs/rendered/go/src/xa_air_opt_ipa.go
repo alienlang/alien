@@ -1608,7 +1608,10 @@ func xaAirIpaSpecHofLoop(fs any, orig any, st any, acc any, chg any) any {
 
 // Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
 func xaAirIpaSpecHof(funcs any, dataKinds any) any {
-	if (!alTruthy(xaAirOptParAnyLoopOptP(funcs))) {
+	if ((!alTruthy(xaAirOptParAnyLoopOptP(funcs))) ||
+		(pairp(funcs) &&
+			(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "opt-size")) ||
+				alTruthy(xaAirVHasAttrP(xaAirFnAttrs(alHead(funcs)), "wasm-compact"))))) {
 		return funcs
 	} else {
 		fm := xaAirSroaFnMap(funcs, map[any]any{})
@@ -5329,7 +5332,9 @@ func xaAirIpaFixCands(funcs any, acc any) any {
 		nb := alLen(blks)
 		blkidx := xaAirFnBlkidx(fn)
 		nacc := func() any {
-			if (alEqual(xaAirFnCaps(fn), 0) &&
+			if (alTruthy(xaAirOptLicmTagP(xaAirFnAttrs(fn), "loop-opt")) &&
+				(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "opt-size")))) &&
+				(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "wasm-compact")))) &&
 				(xaListLen(xaAirFnRets(fn)) == 1) &&
 				(nb >= 1) &&
 				(!(blkidx == nil)) &&
@@ -5338,9 +5343,10 @@ func xaAirIpaFixCands(funcs any, acc any) any {
 				(!(alTruthy(xaAirOptHInlineEntryHasPredP(blks, 0, nb, blkidx))))) {
 				blk0 := alVecRef(blks, 0)
 				pidxM := xaAirIpaFixPidxMap(xaAirBlkParams(blk0), 0, map[any]any{})
+				minFix := func() any { if (alLen(pidxM) > 6) { return 1 }; return 2 }()
 				insts := xaAirBlkInsts(blk0)
-				fm := func() any { if (alLen(pidxM) < 2) { return map[any]any{} }; return xaAirIpaFixScanEntry(insts, 0, alLen(insts), pidxM, map[any]any{}) }()
-				if (alLen(fm) >= 2) {
+				fm := func() any { if (alLen(pidxM) < minFix) { return map[any]any{} }; return xaAirIpaFixScanEntry(insts, 0, alLen(insts), pidxM, map[any]any{}) }()
+				if (alLen(fm) >= minFix) {
 					return alPut(acc, xaAirFnName(fn), alCons(fn, fm))
 				} else {
 					return acc
@@ -5442,7 +5448,6 @@ func xaAirIpaFixOpP(opnd any, blks any, vt any, incM any, fuel int64) any {
 }
 
 // True when every argument index in `fix-idx-m` of `cargs` is provably `"fix"` in `caller`.
-// local
 func xaAirIpaFixArgsOkP(cargs any, idx int64, fixIdxM any, blks any, vt any, incM any) any {
 	if (cargs == nil) {
 		return true
@@ -5469,7 +5474,6 @@ func xaAirIpaFixAddPfacts(params any, idx int64, fixIdxM any, acc any) any {
 }
 
 // Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
-// local
 func xaAirIpaFixFreshName(base any, id int64, fm any) any {
 	cand := func() any { if (id == 0) { return alCat(base, "__fx") }; return alCat(base, alCat("__fx_", alStr(id))) }()
 	if alHas(fm, cand) {
@@ -5480,7 +5484,6 @@ func xaAirIpaFixFreshName(base any, id int64, fm any) any {
 }
 
 // Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
-// local
 func xaAirIpaFixMakeClone(fn any, fixIdxM any, newName any) any {
 	blks := xaAirFnBlocks(fn)
 	nb := alLen(blks)
@@ -5531,8 +5534,6 @@ func xaAirIpaFixRwInsts(insts any, i int64, n int64, callerNm any, blks any, vt 
 				alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym")) &&
 				(!(alTruthy(xaAirVHasAttrP(attrs, "noinline")))) &&
 				(!(alTruthy(xaAirVHasAttrP(attrs, "ret-guard")))) &&
-				(!(alTruthy(xaAirVHasAttrP(attrs, "cap")))) &&
-				(!(alTruthy(xaAirVHasAttrP(attrs, "caps")))) &&
 				(!(alTruthy(xaAirVHasAttrP(attrs, "unique"))))) {
 				return alStr(xaAirVOpArg1(alHead(args)))
 			} else {
@@ -5641,20 +5642,9 @@ func xaAirIpaFixRwBlks(blks any, b int64, nb int64, callerNm any, vt any, incM a
 		blk := alVecRef(blks, b)
 		insts := xaAirBlkInsts(blk)
 		r := xaAirIpaFixRwInsts(insts, 0, alLen(insts), callerNm, blks, vt, incM, cands, st, nil, nil)
-		nblk := func() any {
-			if alTruthy(nth(2, r)) {
-				return xaAirMkBlk(
-					b,
-					xaAirBlkName(blk),
-					xaAirBlkParams(blk),
-					nth(0, r),
-					xaAirBlkTerm(blk),
-					xaAirBlkAttrs(blk),
-				)
-			} else {
-				return blk
-			}
-		}()
+		rt := xaAirIpaFixRwTerm(xaAirBlkTerm(blk), callerNm, blks, vt, incM, cands, nth(1, r))
+		bchg := alOr(nth(2, r), func() any { return nth(2, rt) })
+		nblk := func() any { if alTruthy(bchg) { return xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), nth(0, r), nth(0, rt), xaAirBlkAttrs(blk)) }; return blk }()
 		return xaAirIpaFixRwBlks(
 			blks,
 			alWrap((b + 1)),
@@ -5663,25 +5653,26 @@ func xaAirIpaFixRwBlks(blks any, b int64, nb int64, callerNm any, vt any, incM a
 			vt,
 			incM,
 			cands,
-			nth(1, r),
+			nth(1, rt),
 			alCons(nblk, acc),
-			alOr(chg, func() any { return nth(2, r) }),
+			alOr(chg, func() any { return bchg }),
 		)
 	}
 }
 
-// True when `blks[b..nb)` contains any direct `call` targeting a candidate in `cands`.
+// True when `blks[b..nb)` contains any direct `call` or `tailcall` targeting a candidate in `cands`.
 // local
 func xaAirIpaFixHasSiteP(blks any, b int64, nb int64, callerNm any, cands any) any {
 	if (b >= nb) {
 		return nil
-	} else if alTruthy(xaAirOptHInlineInstsSiteP(
-		xaAirBlkInsts(alVecRef(blks, b)),
-		0,
-		alLen(xaAirBlkInsts(alVecRef(blks, b))),
-		cands,
-		callerNm,
-	)) {
+	} else if (alTruthy(xaAirOptHInlineInstsSiteP(
+			xaAirBlkInsts(alVecRef(blks, b)),
+			0,
+			alLen(xaAirBlkInsts(alVecRef(blks, b))),
+			cands,
+			callerNm,
+		)) ||
+		alTruthy(xaAirIpaFixTermSiteP(xaAirBlkTerm(alVecRef(blks, b)), cands, callerNm))) {
 		return true
 	} else {
 		return xaAirIpaFixHasSiteP(blks, alWrap((b + 1)), nb, callerNm, cands)

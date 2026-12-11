@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 118 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2961,6 +2961,71 @@ func xaBeWasmPushAlu(ins any, op64 any, op32 any, fx any, mc any, acc any) any {
 	} else {
 		r := xaBeWasmOp2(args, 126, fx, mc, acc)
 		return []any{xaBeWasmWrap(dt, alCons(op64, alHead(r))), alTail(r), 126}
+	}
+}
+
+// Match a single 16-byte `v.load`/`v.store` whose offset is affine in `iv-nm` (`(l.add iv k)`), recording its
+// instruction key in `nth 5` (`skip`) so `xa-be-wasm-emit-vmem` emits an unchecked `v128.load`/`v128.store`.
+func xaBeWasmLhMatchV128(ins any, ii any, bi any, isBody any, ivNm any, defs any, hpm any, invMap any, valtbl any, aff any, sar3 any, cands any) any {
+	op := alStr(xaAirInstOp(ins))
+	args := xaAirInstArgs(ins)
+	v128Ok := func() any {
+		if alEqual(op, "v.load") {
+			return alAnd(
+				pairp(xaAirInstDsts(ins)),
+				func() any {
+					return xaBeWasmV128TyP(xaAirVDstType(alHead(xaAirInstDsts(ins))))
+				},
+			)
+		} else {
+			return alAnd(
+				(xaListLen(args) >= 4),
+				func() any {
+					return xaBeWasmV128TyP(xaAirVOpType(nth(3, args), valtbl))
+				},
+			)
+		}
+	}()
+	if ((!alTruthy(v128Ok)) || (xaListLen(args) < 3)) {
+		return nil
+	} else {
+		bop := nth(1, args)
+		oop := nth(2, args)
+		if (!(alEq(xaAirVOpTag(bop), alSym("var")) && alEq(xaAirVOpTag(oop), alSym("var")))) {
+			return nil
+		} else {
+			bsym := xaAirVOpArg1(bop)
+			bnm := alStr(bsym)
+			onm := alStr(xaAirVOpArg1(oop))
+			m0 := xaBeWasmLhMatchIdx(onm, 1, 0, ivNm, aff, sar3)
+			if ((!(m0 == nil)) && alTruthy(xaBeWasmLhInvP(bnm, defs, hpm, invMap))) {
+				sh := alHead(m0)
+				k := alTail(m0)
+				e := (k + 16)
+				key := alWrap((alWrap((bi * 4294967296)) + ii))
+				ck := alCat(bnm, alCat(bytesByte(0), alCat("1:", alStr(sh))))
+				prev := alGet(cands, ck)
+				ent := func() any {
+					if (prev == nil) {
+						return []any{bsym, 1, sh, k, e, []any{key}, isBody, nil}
+					} else {
+						return []any{
+							bsym,
+							1,
+							sh,
+							func() any { if (k < nth(3, prev)) { return k }; return nth(3, prev) }(),
+							func() any { if (e > nth(4, prev)) { return e }; return nth(4, prev) }(),
+							alCons(key, nth(5, prev)),
+							alOr(nth(6, prev), func() any { return isBody }),
+							nth(7, prev),
+						}
+					}
+				}()
+				return alPut(cands, ck, ent)
+			} else {
+				return nil
+			}
+		}
 	}
 }
 

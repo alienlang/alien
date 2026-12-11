@@ -3806,18 +3806,19 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Final AIR-H of every function, through the deterministic 8-way `pmap-vec` driver from 24 functions on.
+/// Final AIR-H of every function, through the deterministic 16-way `pmap-vec` driver from 24 functions on.
 [[nodiscard]] AlVal xa_air_wproof_final_h(auto fns, auto dk) {
   const auto n = xa_list_len(fns);
   if (n < int64_t{24}) {
     return xa_air_wproof_final_loop(fns, dk, nullptr);
   } else {
+    const auto nw = ((n >= int64_t{128}) ? int64_t{16} : int64_t{8});
     const auto res = al_pmap(xa_air_wproof_final_chunk, xa_air_opt_hl_split_loop(
       fns,
       int64_t{0},
-      int64_t{8},
-      al_fx_div(n, int64_t{8}),
-      al_mod(n, int64_t{8}),
+      nw,
+      al_fx_div(n, nw),
+      al_mod(n, nw),
       dk,
       nullptr
     ));
@@ -3858,8 +3859,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   if (al_is_null(wcs)) {
     return al_cons(fns, data_kinds);
   } else {
-    const auto fin_a = xa_air_wproof_final_h(stg, data_kinds);
-    const auto fin_m0 = xa_air_wproof_fn_map_u(fin_a, AlMap{});
+    const auto fin_m0 = xa_air_wproof_final_h_map(stg, data_kinds, AlMap{});
     const auto nm = al_if(al_is_null(sfs), [&]() { return AlMap{}; }, [&]() { return xa_air_wproof_needs_map(xa_air_wproof_lookup_fns(sfs, fin_m0, nullptr), AlMap{}); });
     const auto sl_w = xa_air_wproof_site_lists(
       xa_air_wproof_lookup_fns(wcs, fin_m0, nullptr),
@@ -3873,13 +3873,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     } else {
       const auto eks = xa_air_wproof_free_keys(al_map_keys(em), fm0, nullptr);
       const auto pc = xa_air_wproof_pick_cands(eks, fm0, fin_m0, nullptr);
-      const auto fin_m1 = al_if(al_is_null(pc), [&]() { return fin_m0; }, [&]() { return xa_air_wproof_fn_map_add(xa_air_wproof_final_h(pc, data_kinds), fin_m0); });
+      const auto fin_m1 = al_if(al_is_null(pc), [&]() { return fin_m0; }, [&]() { return xa_air_wproof_final_h_map(pc, data_kinds, fin_m0); });
       const auto tw0 = xa_air_wproof_pick_twins(eks, em, fin_m1, data_kinds, AlMap{});
       if (al_len(tw0) == int64_t{0}) {
         return al_cons(al_if(al_truthy(keep_fin), [&]() { return xa_air_wproof_merge_final(fns, fin_m1, nullptr); }, [&]() { return fns; }), data_kinds);
       } else {
         const auto rest = xa_air_wproof_unfinalized(fns, fin_m1, nullptr);
-        const auto fin_m2 = al_if(al_is_null(rest), [&]() { return fin_m1; }, [&]() { return xa_air_wproof_fn_map_add(xa_air_wproof_final_h(rest, data_kinds), fin_m1); });
+        const auto fin_m2 = al_if(al_is_null(rest), [&]() { return fin_m1; }, [&]() { return xa_air_wproof_final_h_map(rest, data_kinds, fin_m1); });
         const auto fns1 = xa_air_wproof_merge_final(fns, fin_m2, nullptr);
         const auto wr = xa_air_wproof_w3_rounds_inc(
           sl_w,

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 150 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1351,8 +1351,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Scan IR for all read/address-taken `[rbp + off]` slots (including the no-heap-regs header save slots, see
-/// xa-be-x64-dss-nhr-mark); returns `'bail` if any negative-rbp address escapes or is unaligned.
-[[nodiscard]] AlVal xa_be_x64_dss_scan(auto xs, auto used_m) {
+/// xa-be-x64-dss-nhr-mark); returns `'bail` if an unaligned negative-rbp access or an `lea` targeting the raw/tmp region
+/// `[safe-slot-min, gc-floor)` escapes.
+[[nodiscard]] AlVal xa_be_x64_dss_scan_ex(auto xs, auto gc_floor, auto safe_slot_min, auto used_m) {
   if (al_is_null(xs)) {
     return used_m;
   } else {
@@ -1363,7 +1364,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       switch (al_int(xar_case_k)) {
         case int64_t{20}:
         {
-          return xa_be_x64_dss_scan(al_tail(xs), xa_be_x64_dss_nhr_mark(al_nth(int64_t{1}, ins), used_m));
+          return xa_be_x64_dss_scan_ex(
+            al_tail(xs),
+            gc_floor,
+            safe_slot_min,
+            xa_be_x64_dss_nhr_mark(al_nth(int64_t{1}, ins), used_m)
+          );
         }
         case int64_t{2}:
         case int64_t{38}:
@@ -1377,16 +1383,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
               if (!((off & int64_t{7}) == int64_t{0})) {
                 return al_sym("bail");
               } else {
-                return xa_be_x64_dss_scan(
+                return xa_be_x64_dss_scan_ex(
                   al_tail(xs),
+                  gc_floor,
+                  safe_slot_min,
                   al_if(al_has(used_m, off), [&]() { return used_m; }, [&]() { return al_put(used_m, off, true); })
                 );
               }
             } else {
-              return xa_be_x64_dss_scan(al_tail(xs), used_m);
+              return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{95}:
@@ -1396,10 +1404,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!((al_nth(int64_t{3}, ins) & int64_t{7}) == int64_t{0})) {
               return al_sym("bail");
             } else {
-              return xa_be_x64_dss_scan(al_tail(xs), al_put(used_m, al_nth(int64_t{3}, ins), true));
+              return xa_be_x64_dss_scan_ex(
+                al_tail(xs),
+                gc_floor,
+                safe_slot_min,
+                al_put(used_m, al_nth(int64_t{3}, ins), true)
+              );
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{81}:
@@ -1413,13 +1426,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!((al_nth(int64_t{3}, ins) & int64_t{7}) == int64_t{0})) {
               return al_sym("bail");
             } else {
-              return xa_be_x64_dss_scan(
+              return xa_be_x64_dss_scan_ex(
                 al_tail(xs),
+                gc_floor,
+                safe_slot_min,
                 xa_be_x64_dss_mark_span(al_nth(int64_t{3}, ins), int64_t{16}, used_m)
               );
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{106}:
@@ -1430,13 +1445,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!((al_nth(int64_t{3}, ins) & int64_t{7}) == int64_t{0})) {
               return al_sym("bail");
             } else {
-              return xa_be_x64_dss_scan(
+              return xa_be_x64_dss_scan_ex(
                 al_tail(xs),
+                gc_floor,
+                safe_slot_min,
                 xa_be_x64_dss_mark_span(al_nth(int64_t{3}, ins), int64_t{32}, used_m)
               );
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{98}:
@@ -1446,13 +1463,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!((al_nth(int64_t{2}, ins) & int64_t{7}) == int64_t{0})) {
               return al_sym("bail");
             } else {
-              return xa_be_x64_dss_scan(
+              return xa_be_x64_dss_scan_ex(
                 al_tail(xs),
+                gc_floor,
+                safe_slot_min,
                 xa_be_x64_dss_mark_span(al_nth(int64_t{2}, ins), int64_t{16}, used_m)
               );
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{107}:
@@ -1463,13 +1482,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!((al_nth(int64_t{2}, ins) & int64_t{7}) == int64_t{0})) {
               return al_sym("bail");
             } else {
-              return xa_be_x64_dss_scan(
+              return xa_be_x64_dss_scan_ex(
                 al_tail(xs),
+                gc_floor,
+                safe_slot_min,
                 xa_be_x64_dss_mark_span(al_nth(int64_t{2}, ins), int64_t{32}, used_m)
               );
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{39}:
@@ -1482,20 +1503,33 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             if (!((al_nth(int64_t{2}, ins) & int64_t{7}) == int64_t{0})) {
               return al_sym("bail");
             } else {
-              return xa_be_x64_dss_scan(al_tail(xs), al_put(used_m, al_nth(int64_t{2}, ins), true));
+              return xa_be_x64_dss_scan_ex(
+                al_tail(xs),
+                gc_floor,
+                safe_slot_min,
+                al_put(used_m, al_nth(int64_t{2}, ins), true)
+              );
             }
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{14}:
-        case int64_t{148}:
         {
           if ((al_nth(int64_t{2}, ins) == int64_t{5}) &&
-            (al_if((op == int64_t{14}), [&]() { return al_nth(int64_t{3}, ins); }, [&]() { return al_nth(int64_t{5}, ins); }) < int64_t{0})) {
+            (al_nth(int64_t{3}, ins) < gc_floor) &&
+            (al_nth(int64_t{3}, ins) >= safe_slot_min)) {
             return al_sym("bail");
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
+          }
+        }
+        case int64_t{148}:
+        {
+          if ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5})) {
+            return al_sym("bail");
+          } else {
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{40}:
@@ -1511,7 +1545,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if (al_nth(int64_t{2}, ins) == int64_t{5}) {
             return al_sym("bail");
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{41}:
@@ -1527,7 +1561,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if (al_nth(int64_t{1}, ins) == int64_t{5}) {
             return al_sym("bail");
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{210}:
@@ -1535,7 +1569,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5})) {
             return al_sym("bail");
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         case int64_t{211}:
@@ -1543,14 +1577,19 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           if ((al_nth(int64_t{1}, ins) == int64_t{5}) || (al_nth(int64_t{2}, ins) == int64_t{5})) {
             return al_sym("bail");
           } else {
-            return xa_be_x64_dss_scan(al_tail(xs), used_m);
+            return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
           }
         }
         default: break;
       }
     }
-    return xa_be_x64_dss_scan(al_tail(xs), used_m);
+    return xa_be_x64_dss_scan_ex(al_tail(xs), gc_floor, safe_slot_min, used_m);
   }
+}
+
+/// Backwards-compatible 2-argument dead-slot-store scanner (bails on any negative `lea [rbp+off]`).
+[[nodiscard]] AlVal xa_be_x64_dss_scan(auto xs, auto used_m) {
+  return xa_be_x64_dss_scan_ex(xs, int64_t{0}, int64_t{-1000000000}, used_m);
 }
 
 /// Drop stores `(3 5 off r)` / `(142 5 off imm)` to raw/tmp slots strictly below `gc-floor` that are never read.
@@ -1582,7 +1621,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     (al_fx_sub(int64_t{0}, xa_be_x64_fr_tot_bytes(fr)) >= gc_floor)) {
     return ir;
   } else {
-    const auto used_m = xa_be_x64_dss_scan(ir, AlMap{});
+    const auto used_m = xa_be_x64_dss_scan_ex(ir, gc_floor, safe_slot_min, AlMap{});
     if (al_eq(used_m, al_sym("bail")) ||
       (!(al_truthy(xa_be_x64_dss_any_dead_p(ir, gc_floor, safe_slot_min, used_m))))) {
       return ir;
@@ -5211,8 +5250,24 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
+/// True when `tgt` is safe as the inverted `(5 !cc tgt)` target from a cold stub's `(5/6 cc L); (7 tgt)`:
+/// either a local label or a non-tail-guard `rt_*` runtime trap (never an external `xfn_*` function or `rt_tail_guard*`).
+// local
+[[nodiscard]] AlVal xa_be_x64_dcl_err_tgt_ok_p(auto tgt) {
+  return al_or(
+    xa_be_x64_peep_local_lbl_p(tgt),
+    [&]() -> AlVal {
+      return (al_is_str(tgt) &&
+        (al_len(tgt) >= int64_t{4}) &&
+        al_string_eq_at(tgt, int64_t{0}, "rt_") &&
+        (!(al_equal(tgt, "rt_tail_guard"))) &&
+        (!(al_equal(tgt, "rt_tail_guard_chk"))));
+    }
+  );
+}
+
 /// Scan IR to collect `(1 r s); (0 L); <sib-load(r)>` candidates where every jump to `L` is a backward `(7 L)` or
-/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, regardless of `cold-first`).
+/// invertible `(5/6 cc L); (7 L_err)` (from an out-of-line cold stub placed after `L`, preserving `cold-first`).
 // local
 [[nodiscard]] AlVal xa_be_x64_dcl_scan(auto xs, auto cold_first, auto seen_m, auto bad_m, auto cjmp_m, auto cand_m) {
   if (al_is_null(xs)) {
@@ -5252,7 +5307,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_has(seen_m, tgt) &&
         al_truthy(xa_be_x64_invertible_cc_p(al_nth(int64_t{1}, ins))) &&
         al_is_pair(r1) &&
-        (al_head(al_head(r1)) == int64_t{7})) {
+        (al_head(al_head(r1)) == int64_t{7}) &&
+        al_truthy(xa_be_x64_dcl_err_tgt_ok_p(al_head(al_tail(al_head(r1)))))) {
         return xa_be_x64_dcl_scan(
           al_tail(r1),
           cold_first,
@@ -5296,6 +5352,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (!(s == int64_t{4})) &&
         (!(s == int64_t{5})) &&
         al_truthy(xa_be_x64_peep_local_lbl_p(lbl)) &&
+        (!(al_equal(al_head(r1), cold_first))) &&
         (!(al_equal(lbl, cold_first))) &&
         al_truthy(xa_be_x64_dcl_sib_load_p(ld, r))) {
         return xa_be_x64_dcl_scan(
@@ -5338,7 +5395,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Rewrite `(0 L); ld` to `ld; (0 L_new)`, `(7 L)` to `ld; (7 L_new)`, and `(5/6 cc L); (7 L_err)` to
-/// `(5 !cc L_err); ld; (7 L_new)` (always near op 5 so far/external `L_err` stays encodable).
+/// `(5 !cc L_err); ld; (7 L_new)`, widening short branches (6 -> 5, 8 -> 7) so added bytes stay within rel32 range.
 // local
 [[nodiscard]] AlVal xa_be_x64_dcl_rw(auto xs, auto keep_m, auto acc) {
   if (al_is_null(xs)) {
@@ -5379,6 +5436,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         keep_m,
         al_cons(al_list(int64_t{7}, al_tail(ent)), al_cons(al_head(ent), al_cons(inv, acc)))
       );
+    } else if (op == int64_t{6}) {
+      return xa_be_x64_dcl_rw(
+        r1,
+        keep_m,
+        al_cons(al_list(int64_t{5}, al_nth(int64_t{1}, ins), al_nth(int64_t{2}, ins)), acc)
+      );
+    } else if (op == int64_t{8}) {
+      return xa_be_x64_dcl_rw(r1, keep_m, al_cons(al_list(int64_t{7}, al_head(al_tail(ins))), acc));
     } else {
       return xa_be_x64_dcl_rw(r1, keep_m, al_cons(ins, acc));
     }
@@ -5470,7 +5535,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Prescan `xs` for strictly block-local 1-to-1 store->single-load raw stack slots (`off < gc-lo`, `off >= safe-min`).
-/// Fails closed (returns nil) if `rbp` escapes via `lea`, the frame header is written, or an unknown op writes `rbp`.
+/// Fails closed (returns nil) if `rbp` escapes into `[safe-min, gc-lo)` via `lea`, the frame header is written, or an
+/// unknown op touches `rbp`. Same-block aligned 8-byte `movsd` (`96`/`95`) scratch uses on `tmp0..tmp3` stay block-local
+/// without poisoning GPR emergency-scratch elimination on that slot.
 // local
 [[nodiscard]] AlVal xa_be_x64_lv_ls_scan(auto xs, auto gc_lo, auto safe_min, auto defd_m, auto read_m, auto bad_m) {
   if (al_is_null(xs)) {
@@ -5497,7 +5564,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         (off >= safe_min) &&
         ((off & int64_t{7}) == int64_t{0}) &&
         (!(al_has(bad_m, off)))) {
-        return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, al_put(defd_m, off, true), read_m, bad_m);
+        return xa_be_x64_lv_ls_scan(
+          r1,
+          gc_lo,
+          safe_min,
+          al_put(defd_m, off, al_sym("gpr")),
+          read_m,
+          bad_m
+        );
       } else {
         return xa_be_x64_lv_ls_scan(
           r1,
@@ -5513,7 +5587,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       if ((off < gc_lo) &&
         (off >= safe_min) &&
         ((off & int64_t{7}) == int64_t{0}) &&
-        al_has(defd_m, off) &&
+        al_eq(al_get(defd_m, off), al_sym("gpr")) &&
         (!(al_has(bad_m, off)))) {
         return xa_be_x64_lv_ls_scan(
           r1,
@@ -5533,9 +5607,59 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
         );
       }
-    } else if (((op == int64_t{14}) && (al_nth(int64_t{2}, ins) == int64_t{5})) ||
-      ((op == int64_t{148}) &&
-        ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5})))) {
+    } else if ((op == int64_t{96}) && (al_nth(int64_t{1}, ins) == int64_t{5})) {
+      const auto off = al_nth(int64_t{2}, ins);
+      if ((off <= int64_t{-1}) && (off >= int64_t{-15})) {
+        return nullptr;
+      } else if ((off < gc_lo) &&
+        (off >= safe_min) &&
+        ((off & int64_t{7}) == int64_t{0}) &&
+        (!(al_has(bad_m, off)))) {
+        return xa_be_x64_lv_ls_scan(
+          r1,
+          gc_lo,
+          safe_min,
+          al_put(defd_m, off, al_sym("xmm")),
+          read_m,
+          bad_m
+        );
+      } else {
+        return xa_be_x64_lv_ls_scan(
+          r1,
+          gc_lo,
+          safe_min,
+          defd_m,
+          read_m,
+          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
+        );
+      }
+    } else if ((op == int64_t{95}) && (al_nth(int64_t{2}, ins) == int64_t{5})) {
+      const auto off = al_nth(int64_t{3}, ins);
+      if ((off < gc_lo) &&
+        (off >= safe_min) &&
+        ((off & int64_t{7}) == int64_t{0}) &&
+        al_eq(al_get(defd_m, off), al_sym("xmm")) &&
+        (!(al_has(bad_m, off)))) {
+        return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, al_del(defd_m, off), read_m, bad_m);
+      } else {
+        return xa_be_x64_lv_ls_scan(
+          r1,
+          gc_lo,
+          safe_min,
+          al_del(defd_m, off),
+          read_m,
+          xa_be_x64_lv_mark_bad_span(off, int64_t{8}, bad_m)
+        );
+      }
+    } else if ((op == int64_t{14}) && (al_nth(int64_t{2}, ins) == int64_t{5})) {
+      const auto off = al_nth(int64_t{3}, ins);
+      if ((off >= gc_lo) || (off < safe_min)) {
+        return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+      } else {
+        return nullptr;
+      }
+    } else if ((op == int64_t{148}) &&
+      ((al_nth(int64_t{2}, ins) == int64_t{5}) || (al_nth(int64_t{3}, ins) == int64_t{5}))) {
       return nullptr;
     } else if (al_equal(ins, sexp(int64_t{18}, int64_t{5})) ||
       al_equal(ins, sexp(int64_t{19}, int64_t{5})) ||
@@ -5574,7 +5698,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         );
       }
     } else if (((op == int64_t{81}) ||
-        (op == int64_t{95}) ||
         (op == int64_t{97}) ||
         (op == int64_t{106}) ||
         (op == int64_t{111}) ||
@@ -5593,8 +5716,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         read_m,
         xa_be_x64_lv_mark_bad_span(al_nth(int64_t{3}, ins), int64_t{32}, bad_m)
       );
-    } else if (((op == int64_t{96}) ||
-        (op == int64_t{98}) ||
+    } else if (((op == int64_t{98}) ||
         (op == int64_t{107}) ||
         (op == int64_t{115}) ||
         (op == int64_t{122}) ||
@@ -5640,6 +5762,37 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return nullptr;
     } else {
       return xa_be_x64_lv_ls_scan(r1, gc_lo, safe_min, defd_m, read_m, bad_m);
+    }
+  }
+}
+
+/// True when block-local raw slot `off` is never read in the remaining block suffix `xs` before overwrite or segment end.
+[[nodiscard]] AlVal xa_be_x64_lv_local_slot_dead_p(auto xs, auto off) {
+  if (al_is_null(xs)) {
+    return true;
+  } else {
+    const auto x = al_head(xs);
+    const auto op = al_head(x);
+    if (((op == int64_t{2}) || (op == int64_t{95})) &&
+      (al_nth(int64_t{2}, x) == int64_t{5}) &&
+      (al_nth(int64_t{3}, x) == off)) {
+      return nullptr;
+    } else if (((op == int64_t{3}) || (op == int64_t{96})) &&
+      (al_nth(int64_t{1}, x) == int64_t{5}) &&
+      (al_nth(int64_t{2}, x) == off)) {
+      return true;
+    } else if ((op == int64_t{0}) ||
+      (op == int64_t{5}) ||
+      (op == int64_t{6}) ||
+      (op == int64_t{7}) ||
+      (op == int64_t{8}) ||
+      (op == int64_t{9}) ||
+      (op == int64_t{21}) ||
+      (op == int64_t{59}) ||
+      (op == int64_t{60})) {
+      return true;
+    } else {
+      return xa_be_x64_lv_local_slot_dead_p(al_tail(xs), off);
     }
   }
 }

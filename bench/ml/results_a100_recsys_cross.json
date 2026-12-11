@@ -2,12 +2,12 @@
   "schema_version": 1,
   "suite": "a100_recsys_cross_vs_pytorch",
   "provenance": {
-    "date_utc": "2026-12-11T14:07:41Z",
-    "git_commit": "4464b9568",
+    "date_utc": "2026-12-11T18:48:29Z",
+    "git_commit": "adeb313df",
+    "reproduce_alien": "ALIEN_ML_PLAN_CG_PATCH=1 build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_cross.aln --out-elf /tmp/bench_rc && ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_rc --call main -- --out /tmp/aln_rc_cross.json",
+    "reproduce_merge": "python3 bench/ml/bench_a100_recsys_cross_pt.py --alien /tmp/aln_rc_cross.json --out bench/ml/results_a100_recsys_cross.json",
     "runs": 5,
-    "aggregation": "median_of_5",
-    "reproduce_alien": "build/alien -O2 --lib-dir lib --file bench/ml/bench_a100_recsys_cross.aln --out-elf /tmp/bench_rc && /tmp/bench_rc --call main -- --out /tmp/aln_rc_cross.json",
-    "reproduce_merge": "python3 bench/ml/bench_a100_recsys_cross_pt.py --alien /tmp/aln_rc_cross.json --out bench/ml/results_a100_recsys_cross.json"
+    "aggregation": "median_of_5"
   },
   "hardware": {
     "gpu": "NVIDIA A100-PG509-200",
@@ -28,12 +28,12 @@
       "d_dim": 1024,
       "rank": 128,
       "layers": 2,
-      "compile_ms": 1.085531,
-      "alien_us": 136.14179,
-      "pt_eager_us": 194.3092601140961,
-      "pt_cudagraph_us": 177.56287998054177,
-      "speedup_vs_pt_eager": 1.427,
-      "speedup_vs_pt_cudagraph": 1.304
+      "compile_ms": 1.110251,
+      "alien_us": 108.56213,
+      "pt_eager_us": 194.31054999586195,
+      "pt_cudagraph_us": 177.61979019269347,
+      "speedup_vs_pt_eager": 1.79,
+      "speedup_vs_pt_cudagraph": 1.636
     },
     {
       "cell": "dcn_lr2_bf16_b4096_d1024_r128_train",
@@ -45,12 +45,12 @@
       "d_dim": 1024,
       "rank": 128,
       "layers": 2,
-      "compile_ms": 1.442911,
-      "alien_us": 392.96413,
-      "pt_eager_us": 772.7809000061825,
-      "pt_cudagraph_us": 428.72185993473977,
-      "speedup_vs_pt_eager": 1.967,
-      "speedup_vs_pt_cudagraph": 1.091
+      "compile_ms": 1.518989,
+      "alien_us": 368.38287,
+      "pt_eager_us": 733.069219859317,
+      "pt_cudagraph_us": 430.5170301813632,
+      "speedup_vs_pt_eager": 1.99,
+      "speedup_vs_pt_cudagraph": 1.169
     },
     {
       "cell": "dcn_lr2_silu_bf16_b4096_d1024_r128_train",
@@ -62,12 +62,12 @@
       "d_dim": 1024,
       "rank": 128,
       "layers": 2,
-      "compile_ms": 1.400073,
-      "alien_us": 444.23576,
-      "pt_eager_us": 904.6640602173284,
-      "pt_cudagraph_us": 584.0161099331453,
-      "speedup_vs_pt_eager": 2.036,
-      "speedup_vs_pt_cudagraph": 1.315
+      "compile_ms": 1.599906,
+      "alien_us": 372.22718,
+      "pt_eager_us": 906.4935002243146,
+      "pt_cudagraph_us": 584.0809200890362,
+      "speedup_vs_pt_eager": 2.435,
+      "speedup_vs_pt_cudagraph": 1.569
     },
     {
       "cell": "dcn_lr2_bf16_b4096_d2048_r256_train",
@@ -79,12 +79,12 @@
       "d_dim": 2048,
       "rank": 256,
       "layers": 2,
-      "compile_ms": 0.540276,
-      "alien_us": 722.89622,
-      "pt_eager_us": 986.5265601547435,
-      "pt_cudagraph_us": 948.710780357942,
-      "speedup_vs_pt_eager": 1.365,
-      "speedup_vs_pt_cudagraph": 1.312
+      "compile_ms": 0.56634,
+      "alien_us": 657.30095,
+      "pt_eager_us": 986.4309895783663,
+      "pt_cudagraph_us": 949.2065297672525,
+      "speedup_vs_pt_eager": 1.501,
+      "speedup_vs_pt_cudagraph": 1.444
     },
     {
       "cell": "bfm_bf16_b4096_d1024_r128_fwd",
@@ -94,12 +94,12 @@
       "batch": 4096,
       "d_dim": 1024,
       "rank": 128,
-      "compile_ms": 1.535052,
-      "alien_us": 38.38851,
-      "pt_eager_us": 88.50582002196461,
-      "pt_cudagraph_us": 39.16613990440965,
-      "speedup_vs_pt_eager": 2.306,
-      "speedup_vs_pt_cudagraph": 1.02
+      "compile_ms": 1.762315,
+      "alien_us": 27.24718,
+      "pt_eager_us": 86.61700994707644,
+      "pt_cudagraph_us": 39.73854996729642,
+      "speedup_vs_pt_eager": 3.179,
+      "speedup_vs_pt_cudagraph": 1.458
     },
     {
       "cell": "bfm_bf16_b4096_d1024_r128_train",
@@ -109,12 +109,12 @@
       "batch": 4096,
       "d_dim": 1024,
       "rank": 128,
-      "compile_ms": 3.107059,
-      "alien_us": 137.40707,
-      "pt_eager_us": 509.1780499788001,
-      "pt_cudagraph_us": 170.68734974600375,
-      "speedup_vs_pt_eager": 3.706,
-      "speedup_vs_pt_cudagraph": 1.242
+      "compile_ms": 3.38235,
+      "alien_us": 95.00027,
+      "pt_eager_us": 510.519789531827,
+      "pt_cudagraph_us": 170.78762990422547,
+      "speedup_vs_pt_eager": 5.374,
+      "speedup_vs_pt_cudagraph": 1.798
     },
     {
       "cell": "bfm_f32_b4096_d1024_r128_train",
@@ -124,12 +124,12 @@
       "batch": 4096,
       "d_dim": 1024,
       "rank": 128,
-      "compile_ms": 1.676083,
-      "alien_us": 313.45623,
-      "pt_eager_us": 522.8567903395742,
-      "pt_cudagraph_us": 347.4264801479876,
-      "speedup_vs_pt_eager": 1.668,
-      "speedup_vs_pt_cudagraph": 1.108
+      "compile_ms": 1.672545,
+      "alien_us": 253.89954,
+      "pt_eager_us": 528.2061698380858,
+      "pt_cudagraph_us": 347.14006003923714,
+      "speedup_vs_pt_eager": 2.08,
+      "speedup_vs_pt_cudagraph": 1.367
     }
   ]
 }

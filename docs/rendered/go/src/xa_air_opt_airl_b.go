@@ -5585,7 +5585,11 @@ func xaAirOptLFnPre(fn0 any) any {
 			return f1
 		}
 	}()
-	return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+	if alTruthy(xaAirVHasAttrP(xaAirFnAttrs(f2), "opt-size")) {
+		return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptLO2Pre(f2))))
+	} else {
+		return xaAirOptLO2Post(xaAirOptLCseImm64Fn(xaAirOptLHoistImm64Fn(xaAirOptBwFn(xaAirOptLoopFn(xaAirOptLO2Pre(xaAirOptLUnrollScanFn(f2)))))))
+	}
 }
 
 func xaAirOptLFn(fn0 any) any {
@@ -5696,15 +5700,25 @@ func xaAirOptLFnCore(fn0 any) any {
 		scBlkidx,
 		func() any { if (alTruthy(alTail(tr1)) || alTruthy(alTail(fd))) { return nil }; return nth(3, gv) }(),
 	)
-	dr := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
+	dr0 := xaAirOptDceAfterPrune(pr, alOr(hasHnd, func() any { return hasHcase }))
+	tr2 := func() any {
+		if (alTruthy(alTail(dr0)) &&
+			(alTruthy(alTail(tr)) || alTruthy(alTail(tr0)) || alTruthy(alTail(tr1)))) {
+			return xaAirOptLJumpThreadCoreOpt(alHead(dr0), hasHcase)
+		} else {
+			return alCons(alHead(dr0), nil)
+		}
+	}()
+	pr2 := func() any { if alTruthy(alTail(tr2)) { return xaAirOptPruneUnreachableWithRpo(alHead(tr2), nth(1, pr), nil) }; return []any{alHead(dr0), nth(1, pr), nil} }()
+	dr := alCons(nth(0, pr2), alOr(alTail(dr0), func() any { return alOr(alTail(tr2), func() any { return nth(2, pr2) }) }))
 	pc := func() any {
 		if (alTruthy(o2P) &&
 			alTruthy(nth(2, gv)) &&
 			alTruthy(alTail(dr)) &&
 			alTruthy(xaAirOptLCanCascadeP(alHead(dr), 1, alLen(alHead(dr))))) {
-			return xaAirOptLPostDceCascade(alHead(dr), nth(1, pr), nil, hasHnd, hasHcase, 2)
+			return xaAirOptLPostDceCascade(alHead(dr), nth(1, pr2), nil, hasHnd, hasHcase, 2)
 		} else {
-			return []any{alHead(dr), nth(1, pr), nil}
+			return []any{alHead(dr), nth(1, pr2), nil}
 		}
 	}()
 	cr := xaAirOptLCoalesceBlks(nth(0, pc), 0, alLen(nth(0, pc)), nil, nil)

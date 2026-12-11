@@ -1,0 +1,104 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression coverage for compiler frontend, pure macro evaluator,
+;; closed-world analysis log caching, and quoted-list typecheck fast paths.
+
+;; Check equality and raise with a descriptive message on mismatch.
+(def- assert-eq (label got exp)
+  (if (equal got exp)
+    t
+    (error (cat "fe_macro_cw_parity FAIL [" label "]: got=" (str got) " exp=" (str exp)))))
+
+;; Sum a flat integer list using a passed mapper closure.
+(def- m-sum-mapped ((xs (list i64)) f (acc i64)) -> i64
+  (if (null xs) acc (m-sum-mapped (cdr xs) f (+ acc (f (car xs))))))
+
+;; Sum nested integer rows using a lexical closure and nested `(list (list i64))` annotation.
+(def- m-sum-rows ((rows (list (list i64))) (bias i64) (acc i64)) -> i64
+  (if (null rows)
+    acc
+    (let ((add-bias (lambda (x) (+ x bias))))
+      (m-sum-rows (cdr rows) bias (+ acc (m-sum-mapped (car rows) add-bias 0))))))
+
+;; Deep tail-recursive arithmetic helper (>100 iterations) exercising zero-mem tail calls.
+(def- m-tri-loop ((i i64) (acc i64)) -> i64
+  (if (<= i 0) acc (m-tri-loop (- i 1) (+ acc i))))
+
+;; Pack a symbol tag and triangular sum using bytes builtins and symbol-to-string.
+(def- m-pack-tag ((pfx sym) (n i64)) -> str
+  (let* ((tot (m-tri-loop n 0))
+         (b (bytes-concat (list (symbol-to-string pfx) (bytes-byte 58) (str tot)))))
+    (cat b ":" (str (len (bytes-u32 tot))))))
+
+;; Exercise shadowed `else` inside `cond` in the pure host macro evaluator.
+(def- m-shadow-else ((else bool)) -> i64
+  (cond
+    (else 11)
+    (t 22)))
+
+;; Expand pure macro evaluator test suite into a constant list expression.
+(defmacro m-eval-suite (tag n)
+  (let* ((s (m-sum-rows '((1 2 3) (4 5) (6)) 1 0))
+         (p (m-pack-tag tag n))
+         (e1 (m-shadow-else nil))
+         (e2 (m-shadow-else t))
+         (v (+ 1 2 3 4))
+         (w (* 2 3 4)))
+    `(list ,s ,p ,e1 ,e2 ,v ,w)))
+
+;; Single-character macro exercising short-name rmeta filtering.
+(defmacro z (x) `(+ ,x 1))
+
+;; Two-character macro sharing leading/trailing byte with `z`.
+(defmacro zz (x) `(+ ,x 2))
+
+;; Long macro name (>16 bytes) exercising rmeta hi-bit length bucket.
+(defmacro macro-name-exceeding-sixteen-bytes (x) `(+ ,x 3))
+
+;; Unguarded leaf helper for closed-world return-kind propagation.
+(def- cw-leaf (x)
+  (if (pairp x) (car x) 0))
+
+;; Return-guarded caller exercising `ext-dm` log caching and shadowed `else` in `cond`.
+(def- cw-mid ((x i64)) -> i64
+  (let ((else nil))
+    (cond
+      (else -1)
+      (t (fx+ x (cw-leaf (cons x nil)))))))
+
+;; Unboxed f64 dual-entry worker exercising `xa-air-l-rcc-apply`.
+(def- cw-f64-worker ((a f64) (b f64)) -> f64
+  (f64+ (f64* a b) 1.5))
+
+;; Quoted list with >10 heterogeneous nested lists followed by an integer,
+;; exercising `xa-gtyp-quote-skip-lists` stopping before a non-list tail element.
+(def- quoted-het-mix () -> list
+  '((a) (b 1) (c "x") (d t) (e 1.5) (f a b) (g 1 2) (h "a" "b")
+    (i (x)) (j (y)) (k (z)) (l (w)) 42))
+
+;; Duplicate one argument expression twice to verify vector-literal source-identity preservation (`eq`).
+(defmacro m-dup2 (e) `(list ,e ,e))
+
+;; Verify float literals arrive normalized as `(quote <f64>)` (not raw `f64p`) before macro expansion.
+(defmacro m-f64-is-quoted (x) (if (f64p x) 1 2))
+
+;; Run all frontend, macro-evaluator, closed-world, and quoted-list parity checks.
+(def main () -> i64
+  (let* ((res (m-eval-suite foo 120))
+         (_1 (assert-eq "sum-rows" (nth 0 res) 27))
+         (_2 (assert-eq "pack-tag" (nth 1 res) "foo:7260:4"))
+         (_3 (assert-eq "shadow-else-nil" (nth 2 res) 22))
+         (_4 (assert-eq "shadow-else-t" (nth 3 res) 11))
+         (_5 (assert-eq "variadic-plus" (nth 4 res) 10))
+         (_6 (assert-eq "variadic-mul" (nth 5 res) 24))
+         (_7 (assert-eq "rmeta-1" (z 10) 11))
+         (_8 (assert-eq "rmeta-2" (zz 10) 12))
+         (_9 (assert-eq "rmeta-long" (macro-name-exceeding-sixteen-bytes 10) 13))
+         (_10 (assert-eq "cw-mid" (cw-mid 20) 40))
+         (_11 (assert-eq "cw-f64" (f64= (cw-f64-worker 2.0 3.0) 7.5) t))
+         (q (quoted-het-mix))
+         (_12 (assert-eq "quoted-len" (len q) 13))
+         (_13 (assert-eq "quoted-tail" (nth 12 q) 42))
+         (dl (m-dup2 #(5 6)))
+         (_14 (assert-eq "dup2-vec-eq" (eq (car dl) (car (cdr dl))) t))
+         (_15 (assert-eq "f64-norm-before-macro" (m-f64-is-quoted 1.5) 2)))
+    0))

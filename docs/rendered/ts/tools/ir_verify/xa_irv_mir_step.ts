@@ -3374,11 +3374,11 @@ function xavAmirBlkDesc(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec
       const [fxBlk, fxMask, zBlk, zMask] = (() => {
   const pre = ((al_len(eqM) === 0n) ? null : (eqM.get(b) ?? null));
   const [gb, gm] = xavFxGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0n, pre) : null));
+  const [zb, zm] = xavZeroGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0n, pre) : null));
   if ((gb >= 0n)) {
-    return [gb, gm, -1n, 0n];
+    return [gb, gm, zb, zm];
   } else {
     const [ib, im] = xavImplGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(1n, pre) : null));
-    const [zb, zm] = xavZeroGuardEdge(imap, s, e, l2b, nb1, (pairp(pre) ? nth(0n, pre) : null));
     if ((ib >= 0n)) {
       return [ib, im, zb, zm];
     } else {

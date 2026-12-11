@@ -323,6 +323,47 @@ def xa_air_rt_pal_ffi_strings_and_cleanup():
         ],
         [
             sym("routine"),
+            "rt_ffi_cbytes_to_val",
+            [[sym("p"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("if"),
+                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                [sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            [
+                sym("if"),
+                [sym("or"), [sym("<"), sym("n"), 0], [sym(">"), sym("n"), 1073741824]],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_oob"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [sym("if"), [sym("=="), sym("n"), 0], [sym("tailcall"), "rt_str_alloc", 0]],
+            [
+                sym("if"),
+                [sym("=="), sym("p"), 0],
+                [
+                    sym("progn"),
+                    [sym("call-void"), "rt_ffi_trap_msg", [sym("data"), "rt_d_ffi_null_ptr"]],
+                    [sym("ret"), [None]]
+                ]
+            ],
+            [
+                sym("let*"),
+                [
+                    [sym("s"), sym("val"), [sym("call"), "rt_str_alloc", sym("n")]],
+                    [sym("dst"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("s")], 2], 16]]
+                ],
+                [sym("memcpy"), [sym("i64->ptr"), sym("dst")], [sym("i64->ptr"), sym("p")], sym("n")],
+                [sym("ret"), sym("s")]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_ffi_val_to_cstr_buf",
             [[sym("v"), sym("val")]],
             sym("->"),

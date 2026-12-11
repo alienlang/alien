@@ -1385,7 +1385,9 @@ enum AcrEts {
             } else {
                 let nms = (nowNs > 0 ? nowMs : sysTimeNs() / 1000000)
                 let w1: [Int64] = Wh.wheelAdvance(w, nms) // !unique
-                return strTtlPut(meta, slab, bigs, bfree, tn, w1, key, val, true, etsCalcExp(nms, ttlMs), from, ref)
+                let wcur = Wh.wheelCur(w1)
+                let effMs = (nms < wcur ? wcur : nms)
+                return strTtlPut(meta, slab, bigs, bfree, tn, w1, key, val, true, etsCalcExp(effMs, ttlMs), from, ref)
             }
         case .etscmdget(let key, let from, let ref, let dl):
             if etsExpiredWithP(dl, nowNs) {

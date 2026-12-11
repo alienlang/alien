@@ -255,6 +255,35 @@ private func xaAirRtPalFfiStringsAndCleanup() -> Any? {
         ],
         [
             "routine",
+            "rt_ffi_cbytes_to_val",
+            [["p", "i64"], ["n", "i64"]],
+            "->",
+            ["val"],
+            ["attrs", "noguard"],
+            ["if", ["==", ["tc-load", "sandbox"], 2], ["tailcall", "rt_ffi_sb_cap_val"]],
+            [
+                "if",
+                ["or", ["<", "n", 0], [">", "n", 1073741824]],
+                ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_oob"]], ["ret", [nil]]]
+            ],
+            ["if", ["==", "n", 0], ["tailcall", "rt_str_alloc", 0]],
+            [
+                "if",
+                ["==", "p", 0],
+                ["progn", ["call-void", "rt_ffi_trap_msg", ["data", "rt_d_ffi_null_ptr"]], ["ret", [nil]]]
+            ],
+            [
+                "let*",
+                [
+                    ["s", "val", ["call", "rt_str_alloc", "n"]],
+                    ["dst", "i64", ["+", ["-", ["val->i64", "s"], 2], 16]]
+                ],
+                ["memcpy", ["i64->ptr", "dst"], ["i64->ptr", "p"], "n"],
+                ["ret", "s"]
+            ]
+        ],
+        [
+            "routine",
             "rt_ffi_val_to_cstr_buf",
             [["v", "val"]],
             "->",

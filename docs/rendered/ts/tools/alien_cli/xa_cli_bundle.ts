@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 177 fns, 0 structs | 71 effectful]
+// [Alien pure view (ts) | 182 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3934,6 +3934,96 @@ function xacMacroModuleOutputP(out: string, name: string): boolean {
   );
 }
 
+/** Split leading `(import ...)`/`(export ...)` headers from body forms inside a module form. */
+// local
+function xacMpmSplitHdrs(xs: unknown, hdrs: readonly unknown[]): [readonly unknown[], unknown] {
+  if ((pairp(xs) &&
+    pairp(head(xs)) &&
+    symbolp(head(head(xs))) &&
+    al_truthy((() => {
+      const h = stringDowncase(al_str(head(head(xs))));
+      return (al_equal(h, "import") || al_equal(h, "export"));
+    })()))) {
+    return xacMpmSplitHdrs(tail(xs), cons(head(xs), hdrs));
+  } else {
+    return cons(reverse(hdrs), xs);
+  }
+}
+
+/** Collect lowercase names of top-level `(defmacro <name> ...)` forms in a module body. */
+// local
+function xacMpmCollectMacs(body: unknown, acc: XacStrset): XacStrset {
+  if ((!pairp(body))) {
+    return acc;
+  } else {
+    const f = head(body);
+    return xacMpmCollectMacs(tail(body), (
+      (pairp(f) &&
+        symbolp(head(f)) &&
+        al_equal(stringDowncase(al_str(head(f))), "defmacro") &&
+        pairp(tail(f)) &&
+        symbolp(head(tail(f))) &&
+        (!(head(tail(f)) === null)))
+        ? mapPut(acc, stringDowncase(al_str(head(tail(f)))), true)
+        : acc
+    ));
+  }
+}
+
+/** True when an `(export ...)` symbol list contains `*` or any macro name in `mset`. */
+// local
+function xacMpmExportsMacSymsP(syms: unknown, mset: XacStrset): boolean {
+  if ((!pairp(syms))) {
+    return null;
+  } else if ((symbolp(head(syms)) &&
+    (!(head(syms) === null)) &&
+    al_truthy((() => {
+      const s = stringDowncase(al_str(head(syms)));
+      return (al_equal(s, "*") || al_bool(mset.has(s)));
+    })()))) {
+    return true;
+  } else {
+    return xacMpmExportsMacSymsP(tail(syms), mset);
+  }
+}
+
+/** True when any `(export ...)` clause in `hdrs` exports `*` or a macro in `mset`. */
+// local
+function xacMpmHdrsExportMacP(hdrs: readonly unknown[], mset: XacStrset): boolean {
+  if ((hdrs === null)) {
+    return null;
+  } else if ((pairp(head(hdrs)) &&
+    symbolp(head(head(hdrs))) &&
+    al_equal(stringDowncase(al_str(head(head(hdrs)))), "export") &&
+    al_truthy(xacMpmExportsMacSymsP(tail(head(hdrs)), mset)))) {
+    return true;
+  } else {
+    return xacMpmHdrsExportMacP(tail(hdrs), mset);
+  }
+}
+
+/**
+ * Fast in-process check matching `xa-expand-module-private-macros-source`'s `NOT_PRIVATE_MODULE` rejection: true when
+ * `src` is a single `(module ...)` that either defines no top-level `defmacro` or exports one (avoiding a wasted fork).
+ */
+// local
+function xacMacroNotPrivateP(src: string): boolean {
+  const r = xacParseLisp(src);
+  const forms = tail(r);
+  const mf = ((al_truthy(head(r)) && pairp(forms) && (tail(forms) === null)) ? head(forms) : null);
+  if ((pairp(mf) &&
+    symbolp(head(mf)) &&
+    al_equal(stringDowncase(al_str(head(mf))), "module") &&
+    pairp(tail(mf)) &&
+    symbolp(head(tail(mf))))) {
+    const sp = xacMpmSplitHdrs(tail(tail(mf)), null);
+    const mset = xacMpmCollectMacs(sp[1], new Map());
+    return ((al_len(mset) === 0n) ? true : xacMpmHdrsExportMacP(sp[0], mset));
+  } else {
+    return null;
+  }
+}
+
 /** Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected. */
 // local
 /** @caps (!fs !exec !try) */
@@ -3946,7 +4036,7 @@ function xacMacroModule(runner: unknown, ctx: unknown, src: string, input: unkno
     const skip = xacMacroEntry(ctx, "skip", xacMacroKey(ctx, "skip", (al_truthy(input) ? input : src)));
     if (al_equal(xacMacroRead(skip), "skip")) {
       return src;
-    } else if ((input === null)) {
+    } else if (((input === null) || al_truthy(xacMacroNotPrivateP(src)))) {
       xacMacroPublish(ctx, skip, "skip");
       return src;
     } else {

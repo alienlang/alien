@@ -1083,17 +1083,20 @@ xac_daemon_dropped_flag(Opts, Mode) ->
                         true -> "--profile-json";
                         false -> "--profile"
                     end;
-                    false -> case al_truthy(maps:get("o2", Opts, nil)) of
-                        true -> "-O2";
-                        false -> case al_truthy(xac_non_x64_target_p(Opts)) of
-                            true -> ("--target " ++ maps:get("target", Opts, nil));
-                            false -> case al_truthy(maps:get("no-shake", Opts, nil)) of
-                                true -> "--no-shake";
-                                false -> case (al_truthy(maps:get("shake", Opts, nil)) andalso (not (Mode =:= "compile-daemon"))) of
-                                    true -> "--shake";
-                                    false -> case al_truthy(maps:get("debug-info", Opts, nil)) of
-                                        true -> "-g";
-                                        false -> nil
+                    false -> case al_truthy(maps:get("opt-size", Opts, nil)) of
+                        true -> "-Os";
+                        false -> case al_truthy(maps:get("o2", Opts, nil)) of
+                            true -> "-O2";
+                            false -> case al_truthy(xac_non_x64_target_p(Opts)) of
+                                true -> ("--target " ++ maps:get("target", Opts, nil));
+                                false -> case al_truthy(maps:get("no-shake", Opts, nil)) of
+                                    true -> "--no-shake";
+                                    false -> case (al_truthy(maps:get("shake", Opts, nil)) andalso (not (Mode =:= "compile-daemon"))) of
+                                        true -> "--shake";
+                                        false -> case al_truthy(maps:get("debug-info", Opts, nil)) of
+                                            true -> "-g";
+                                            false -> nil
+                                        end
                                     end
                                 end
                             end
