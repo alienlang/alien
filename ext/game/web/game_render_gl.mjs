@@ -883,7 +883,10 @@ export function renderGhostOverlay2D(ctx, frame) {
       ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.lineTo(x2, y2); ctx.closePath(); ctx.stroke();
       off += 32;
     } else if (op === 6) {
-      const tlen = (hdr >>> 16) & 65535; off += 24 + ((tlen + 3) & ~3);
+      const tlen = (hdr >>> 16) & 65535;
+      const rec = 24 + ((tlen + 3) & ~3);
+      if (off + rec > end) break;
+      off += rec;
     } else if (op === 7) off += 20;
     else if (op === 8) off += 28;
     else if (op === 9) {
@@ -900,16 +903,21 @@ export function renderGhostOverlay2D(ctx, frame) {
 }
 
 export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = true, lastSfxCommit = { seq: -1 }) {
+  if (!frame || !frame.dv) return;
   const { dv, bytes, cmdCount, vw, vh, commitSeq } = frame;
+  const end = Math.min(frame.totalBytes | 0, dv.byteLength);
+  if (end < 40) return;
   const emitEvents = commitSeq !== lastSfxCommit.seq;
   if (emitEvents) lastSfxCommit.seq = commitSeq;
   let themeBgBot = null, off = 40;
-  for (let i = 0; i < cmdCount; i++) {
+  for (let i = 0; i < cmdCount && off + 4 <= end; i++) {
     const hdr = dv.getUint32(off, true), op = hdr & 255, a = (hdr >>> 8) & 255, b = (hdr >>> 16) & 65535;
     if (op === 12) {
+      if (off + 20 > end) break;
       themeBgBot = { top: rgbaCss(dv.getUint32(off + 4, true)), bot: rgbaCss(dv.getUint32(off + 8, true)) };
       off += 20;
     } else if (op === 1) {
+      if (off + 8 > end) break;
       const col = dv.getUint32(off + 4, true);
       if (themeBgBot) {
         const g = ctx.createLinearGradient(0, 0, 0, vh);
@@ -917,10 +925,12 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       } else ctx.fillStyle = rgbaCss(col);
       ctx.fillRect(0, 0, vw, vh); off += 8;
     } else if (op === 7) {
+      if (off + 20 > end) break;
+      const stars = Math.min(256, b);
       let s = (dv.getUint32(off + 4, true) || 0x13579bdf) >>> 0;
       const sy0 = dv.getFloat32(off + 8, true), px = dv.getFloat32(off + 12, true), tint = dv.getUint32(off + 16, true);
       const tr = (tint >>> 24) & 255, tg = (tint >>> 16) & 255, tb = (tint >>> 8) & 255;
-      for (let k = 0; k < b; k++) {
+      for (let k = 0; k < stars; k++) {
         s ^= (s << 13) >>> 0; s ^= (s >>> 17); s ^= (s << 5) >>> 0;
         const sx = (s & 0xffff) / 65536 * vw;
         s ^= (s << 13) >>> 0; s ^= (s >>> 17); s ^= (s << 5) >>> 0;
@@ -930,6 +940,7 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       }
       off += 20;
     } else if (op === 2) {
+      if (off + 28 > end) break;
       const x = dv.getFloat32(off + 4, true), y = dv.getFloat32(off + 8, true), w = dv.getFloat32(off + 12, true), h = dv.getFloat32(off + 16, true);
       const fill = dv.getUint32(off + 20, true), stroke = dv.getUint32(off + 24, true), rad = b / 16;
       ctx.beginPath();
@@ -939,6 +950,7 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       if ((stroke & 255) > 0) { ctx.strokeStyle = rgbaCss(stroke); ctx.lineWidth = 1.25; ctx.stroke(); }
       off += 28;
     } else if (op === 3) {
+      if (off + 24 > end) break;
       const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), r = Math.max(0.5, dv.getFloat32(off + 12, true));
       const fill = dv.getUint32(off + 16, true), stroke = dv.getUint32(off + 20, true), prev = ctx.globalCompositeOperation;
       if (a & 1) ctx.globalCompositeOperation = 'lighter';
@@ -948,6 +960,7 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       if (a & 1) ctx.globalCompositeOperation = prev;
       off += 24;
     } else if (op === 4) {
+      if (off + 28 > end) break;
       const prev = ctx.globalCompositeOperation;
       if (a & 1) ctx.globalCompositeOperation = 'lighter';
       ctx.beginPath(); ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
@@ -956,6 +969,7 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       if (a & 1) ctx.globalCompositeOperation = prev;
       off += 28;
     } else if (op === 5) {
+      if (off + 32 > end) break;
       const prev = ctx.globalCompositeOperation;
       if (a & 1) ctx.globalCompositeOperation = 'lighter';
       ctx.beginPath(); ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
@@ -965,17 +979,21 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       if (a & 1) ctx.globalCompositeOperation = prev;
       off += 32;
     } else if (op === 6) {
+      const rec = 24 + ((b + 3) & ~3);
+      if (off + rec > end) break;
       const x = dv.getFloat32(off + 4, true), y = dv.getFloat32(off + 8, true), sz = dv.getFloat32(off + 12, true), rgba = dv.getUint32(off + 16, true);
       ctx.font = `700 ${Math.max(9, sz)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
       ctx.textAlign = a === 1 ? 'center' : a === 2 ? 'right' : 'left'; ctx.textBaseline = 'alphabetic';
       ctx.fillStyle = rgbaCss(rgba); ctx.fillText(TD.decode(bytes.subarray(off + 24, off + 24 + b)), x, y);
-      off += 24 + ((b + 3) & ~3);
+      off += rec;
     } else if (op === 8) {
+      if (off + 28 > end) break;
       const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), rIn = Math.max(0.5, dv.getFloat32(off + 12, true)), rOut = Math.max(rIn + 0.5, dv.getFloat32(off + 16, true));
       const g = ctx.createRadialGradient(cx, cy, rIn * 0.25, cx, cy, rOut);
       g.addColorStop(0, rgbaCss(dv.getUint32(off + 20, true))); g.addColorStop(1, rgbaCss(dv.getUint32(off + 24, true)));
       ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, rOut, 0, Math.PI * 2); ctx.fill(); off += 28;
     } else if (op === 9) {
+      if (off + 36 > end) break;
       const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), w = dv.getFloat32(off + 12, true), h = dv.getFloat32(off + 16, true);
       const rot = dv.getFloat32(off + 20, true), accent = dv.getUint32(off + 24, true), glow = dv.getUint32(off + 28, true);
       ctx.save(); ctx.translate(cx, cy); if (rot !== 0) ctx.rotate(rot);
@@ -989,13 +1007,15 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       for (const lx of [-0.34, -0.17, 0, 0.17, 0.34]) { ctx.beginPath(); ctx.arc(w * lx, 2, 2.1, 0, Math.PI * 2); ctx.fill(); }
       ctx.restore(); off += 36;
     } else if (op === 10) {
+      if (off + 20 > end) break;
       if (emitEvents && audio) audio.trigger(a, dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true), dv.getFloat32(off + 12, true));
       off += 20;
     } else if (op === 11) {
+      if (off + 12 > end) break;
       if (emitEvents && hapticsEnabled && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
         try { navigator.vibrate(Math.max(4, Math.min(60, b))); } catch (_) {}
       }
       off += 12;
-    }
+    } else break;
   }
 }
