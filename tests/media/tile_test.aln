@@ -12,7 +12,11 @@
 (import media_frame :as mf)
 (import media_image :as mimg)
 (import media_tile_geom :as mtg)
+(import jpeg_thumb_geom :as jtg)
 (import media_tile :as mt)
+(import webp :as webp)
+(import webp_lossless :as wll)
+(import webp_vp8_enc :as vp8e)
 
 ;; ---------------------------------------------------------------------------
 ;; Small test assertion and binary construction helpers
@@ -515,7 +519,7 @@
         1  0 1 0 1 0 1 1              ;; sym 18 (code 1) + 106 (117 zeros: lits 139..255)
         0                             ;; lit 256 len = 1 (sym 1 = code 0)
         0                             ;; dist 0 len = 1 (sym 1 = code 0)
-        1))                           ;; EOB (lit 256 = code 1)
+        1)) ;; EOB (lit 256 = code 1)
 
 ;; Packs LSB-first bit list into a zlib stream prefixed with k empty dynamic blocks + final 1-byte stored block.
 (def- pack-lsb-bits ((bs (list i64)) (cur i64) (cnt i64) (sb !strbuf)) -> str
@@ -830,8 +834,127 @@
     (check-err (mt/media-decode-region p-trail 0 0 1 1 lim-tail) "decode-region validate-tail rejects bytes after IEND"))
   0)
 
-;; Entrypoint executing all Wave 12 Part C tests and returning "MEDIA_TILE_OK".
-(def main () -> str (!io)
+;; Builds a minimal valid SOF2 progressive JPEG with DC scan (Ss=0, Se=0) of (w x h) 4:2:0.
+(def- make-sof2-420 ((w i64) (h i64)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (repeat-byte 16 64))))
+         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (repeat-byte 0 15) (bytes-byte 0))))
+         (sof2 (jpg-seg 194 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
+                                 (bytes-byte 1) (bytes-byte 34) (bytes-byte 0)
+                                 (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                 (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+         (sos (jpg-seg 218 (cat (bytes-byte 3) (bytes-byte 1) (bytes-byte 0)
+                                (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0)
+                                (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+         (mcols (fx/ (fx+ w 15) 16))
+         (mrows (fx/ (fx+ h 15) 16))
+         (nbytes (fx+ (fx/ (fx+ (fx* (fx* mcols mrows) 6) 7) 8) 2)))
+    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc sof2 sos
+         (repeat-byte 0 nbytes) (bytes-byte 255) (bytes-byte 217))))
+
+;; Appends val (nbits LSB-first) onto bit-list accumulator (reversed at end).
+(def- push-bits ((v i64) (nb i64) (acc (list i64))) -> (list i64)
+  (if (fx<= nb 0) acc (push-bits (fxshr v 1) (fx- nb 1) (cons (fxand v 1) acc))))
+
+;; Appends a 1-symbol simple VP8L prefix tree (is_simple=1, nsym-1=0, is8, sym).
+(def- push-vp8l-sym1 ((sym i64) (acc (list i64))) -> (list i64)
+  (if (fx<= sym 1)
+    (push-bits sym 1 (push-bits 0 1 (push-bits 0 1 (push-bits 1 1 acc))))
+    (push-bits sym 8 (push-bits 1 1 (push-bits 0 1 (push-bits 1 1 acc))))))
+
+;; Appends k trivial 5-tree singleton VP8L Huffman groups (20 bits each).
+(def- push-vp8l-groups ((k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0)
+    acc
+    (->> acc
+      (push-vp8l-sym1 0)
+      (push-vp8l-sym1 0)
+      (push-vp8l-sym1 0)
+      (push-vp8l-sym1 0)
+      (push-vp8l-sym1 0)
+      (push-vp8l-groups (fx- k 1)))))
+
+;; Builds a valid 4x4 VP8L WebP with exactly ngroups singleton Huffman groups via a 1x1 meta-prefix image.
+(def- make-vp8l-ngroups ((ngroups i64)) -> str
+  (let* ((max-id (fx- ngroups 1))
+         (g (fxand max-id 255))
+         (r (fxand (fxshr max-id 8) 255))
+         ;; has_transforms=0 (1b), color_cache=0 (1b), use_meta=1 (1b), meta_bits-2=0 (3b), sub_cc=0 (1b)
+         (b0 (push-bits 0 1 (push-bits 0 3 (push-bits 1 1 (push-bits 0 1 (push-bits 0 1 nil))))))
+         ;; 1x1 meta-prefix sub-image: 5 singleton trees emitting (G=g, R=r, B=0, A=255, D=0)
+         (b1 (push-vp8l-sym1 0 (push-vp8l-sym1 255 (push-vp8l-sym1 0 (push-vp8l-sym1 r (push-vp8l-sym1 g b0))))))
+         ;; ngroups singleton Huffman groups for main 4x4 image (0 pixel bits needed)
+         (b2 (push-vp8l-groups ngroups b1))
+         (bits-raw (pack-lsb-bits (reverse b2) 0 0 (strbuf-new 2048)))
+         ;; 4x4 VP8L header: (4-1) | ((4-1)<<14) = 3 | (3<<14) = 49155
+         (vp8l (cat (bytes-byte 47) (u32le 49155) bits-raw))
+         (pad (if (fx= (fxand (len vp8l) 1) 1) (bytes-byte 0) "")))
+    (cat "RIFF" (u32le (fx+ 12 (fx+ (len vp8l) (len pad)))) "WEBPVP8L" (u32le (len vp8l)) vp8l pad)))
+
+;; Wave 13 Part C: SOF2 progressive JPEG, VP8 lossy WebP, and VP8L lossless WebP region decode tests.
+(def- test-w13c-sof2-vp8-vp8l () -> i64 (!io !fs-ro)
+  (let ((lim (mt/tile-default-limits))
+        (lim-tail (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t)))
+    ;; 1. SOF2 progressive JPEG: real non-flat AC + successive-approx + DRI + odd 33x25 fixture (0-diff vs full decode)
+    (let* ((p-real (read-file "tests/data/media/sof2_prog_dri_33x25.jpg"))
+           (full-real (jpg/jpegdecoded-image (unwrap-ok (jpg/jpeg-decode p-real) "full sof2 real 33x25"))))
+      (verify-roi-vs-image p-real full-real 5 7 19 13 lim "sof2-real-dri-33x25-roi")
+      (verify-roi-vs-image p-real full-real 0 0 33 25 lim "sof2-real-dri-33x25-full"))
+    (let* ((p12m (make-sof2-420 4000 3000))
+           (lim40 (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 41943040 536870912 nil)))
+      (check-err (mt/media-decode-region p12m 100 100 64 64 lim) "12MP SOF2 rejected at 16 MiB")
+      (let ((fr (unwrap-ok (mt/media-decode-region p12m 100 100 64 64 lim40) "12MP SOF2 accepted at 40 MiB")))
+        (check (and (fx= (mf/frame-width fr) 64) (fx= (mf/frame-height fr) 64)) "12MP SOF2 64x64")))
+    ;; 2. VP8 lossy WebP: crops across MB boundary y1=9, 10, 14 with non-flat chroma (0-diff vs full decode)
+    (let* ((im (make-pattern-image 48 48 3))
+           (vp8-b (unwrap-ok (vp8e/webp-encode-vp8 im 75) "enc vp8 48x48"))
+           (full-vp8 (unwrap-ok (webp/webp-decode vp8-b) "dec vp8 48x48")))
+      (verify-roi-vs-image vp8-b full-vp8 3 0 21 9 lim "vp8-y1-9")
+      (verify-roi-vs-image vp8-b full-vp8 3 0 21 10 lim "vp8-y1-10")
+      (verify-roi-vs-image vp8-b full-vp8 3 0 21 14 lim "vp8-y1-14")
+      (verify-roi-vs-image vp8-b full-vp8 11 13 23 19 lim-tail "vp8-mid-tail")
+      ;; Below-crop token truncation: validate-tail=nil succeeds on top row, validate-tail=t rejects
+      (let* ((trunc-len (fx- (len vp8-b) 8))
+             (rlen (fx- trunc-len 8))
+             (clen (fx- trunc-len 20))
+             (vp8-bad (cat "RIFF" (u32le rlen) "WEBPVP8 " (u32le clen) (sub vp8-b 20 trunc-len))))
+        (unwrap-ok (mt/media-decode-region vp8-bad 0 0 8 4 lim) "vp8 validate-tail=nil succeeds on below-crop truncation")
+        (check-err (mt/media-decode-region vp8-bad 0 0 8 4 lim-tail) "vp8 validate-tail=t catches below-crop truncation"))
+      ;; Real mb_w=1024 (16383x16) shallow VP8 decode under 16 MiB
+      (let* ((im-wide (unwrap-ok (img/image-make 16383 16 3 8 (u8-vec-make (fx* 16383 (fx* 16 3)) 120)) "im 16383x16"))
+             (vp8-wide (unwrap-ok (vp8e/webp-encode-vp8 im-wide 75) "enc vp8 16383x16"))
+             (fr-wide (unwrap-ok (mt/media-decode-region vp8-wide 0 0 16 16 lim) "vp8 wide shallow 16383x16")))
+        (check (and (fx= (mf/frame-width fr-wide) 16) (fx= (mf/frame-height fr-wide) 16)) "vp8 mb_w=1024 shallow 16x16"))
+      (check (not (mtg/tile-vp8-work-ok? 1024 1024 16777216)) "vp8 1024x1024 rejected at 16 MiB"))
+    ;; 3. VP8L lossless WebP: crops across direct/palette/green variants (0-diff vs full decode),
+    ;;    real 512 vs 513 singleton-group boundary decode, and mismatched VP8X canvas reject
+    (let* ((im4 (make-pattern-image 40 36 4))
+           (vp8l-b (unwrap-ok (wll/webp-lossless-encode im4) "enc vp8l 40x36"))
+           (full-ll (unwrap-ok (wll/webp-lossless-decode vp8l-b) "dec vp8l 40x36")))
+      (verify-roi-vs-image vp8l-b full-ll 5 7 19 15 lim "vp8l-roi-mid")
+      (verify-roi-vs-image vp8l-b full-ll 0 0 40 36 lim "vp8l-roi-full")
+      ;; Mismatched VP8X canvas (48x48 canvas wrapping 40x36 VP8L payload) must be rejected!
+      (let* ((vp8l-chunk (sub vp8l-b 12 (len vp8l-b)))
+             (vp8x-body (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (u24le 47) (u24le 47)))
+             (bad-vp8x (cat "RIFF" (u32le (fx+ 22 (len vp8l-chunk))) "WEBPVP8X" (u32le 10) vp8x-body vp8l-chunk)))
+        (check-err (mt/media-decode-region bad-vp8x 0 0 8 8 lim) "VP8X canvas dimension mismatch rejected in region")
+        (check-err (mt/media-decode-thumbnail bad-vp8x 16 16 t lim) "VP8X canvas dimension mismatch rejected in thumb")))
+    (let* ((pal-fx (read-file "tests/data/media/vp8l_colors200.webp"))
+           (full-pal (unwrap-ok (wll/webp-lossless-decode pal-fx) "dec vp8l pal")))
+      (verify-roi-vs-image pal-fx full-pal 1 1 8 8 lim "vp8l-pal-roi"))
+    (let* ((cc-fx (read-file "tests/data/media/vp8l_cache11_len15.webp"))
+           (full-cc (unwrap-ok (wll/webp-lossless-decode cc-fx) "dec vp8l cache11")))
+      (verify-roi-vs-image cc-fx full-cc 0 0 (img/image-width full-cc) (img/image-height full-cc) lim "vp8l-cache11-roi"))
+    ;; Real 512 vs 513 singleton-group VP8L boundary decode
+    (let ((g512 (make-vp8l-ngroups 512))
+          (g513 (make-vp8l-ngroups 513)))
+      (unwrap-ok (mt/media-decode-region g512 0 0 4 4 lim) "vp8l 512 singleton groups accepted")
+      (check-err (mt/media-decode-region g513 0 0 4 4 lim) "vp8l 513 singleton groups rejected"))
+    (check (mtg/tile-vp8l-work-ok? 1 16384 t 16777216) "vp8l skinny 1x16384 fits 16 MiB")
+    (check (not (mtg/tile-vp8l-work-ok? 4096 4096 t 16777216)) "vp8l 4096x4096 rejected at 16 MiB"))
+  0)
+
+;; Entrypoint executing all Wave 12+13 Part C tests and returning "MEDIA_TILE_OK".
+(def main () -> str (!io !fs-ro)
   (test-geom)
   (test-png-roi-parity)
   (test-jpeg-roi-parity)
@@ -841,4 +964,5 @@
   (test-decode-strips)
   (test-probe-and-refusals)
   (test-adversarial-tile-hardening)
+  (test-w13c-sof2-vp8-vp8l)
   "MEDIA_TILE_OK")

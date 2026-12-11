@@ -315,6 +315,56 @@ public enum AlienMedia {
         return AlienMediaMeta(icc: icc, exif: exif, xmp: xmp)
     }
 
+    /// Decodes an aspect-preserving, no-upscale thumbnail fitting within (maxWidth, maxHeight) (AMM_PROFILE=1).
+    public static func decodeThumbnail(
+        _ data: Data,
+        maxWidth: Int,
+        maxHeight: Int,
+        limits: AmmLimits? = nil
+    ) throws -> AlienDecodedImage {
+        var img = AmmImage()
+        amm_image_init(&img)
+        defer { amm_image_free(&img) }
+
+        var lim = limits ?? amm_limits_default()
+        let mw = UInt32(exactly: maxWidth)
+        let mh = UInt32(exactly: maxHeight)
+        let rc: AmmError
+        if data.isEmpty || mw == nil || mw == 0 || mh == nil || mh == 0 {
+            var dummy: UInt8 = 0
+            rc = withUnsafePointer(to: &dummy) { ptr in
+                withUnsafePointer(to: &lim) { limPtr in
+                    amm_decode_thumbnail(ptr, 0, 0, 0, limPtr, &img)
+                }
+            }
+        } else {
+            rc = data.withUnsafeBytes { raw in
+                guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
+                    return AMM_ERR_INVALID_ARG
+                }
+                return withUnsafePointer(to: &lim) { limPtr in
+                    amm_decode_thumbnail(base, raw.count, mw!, mh!, limPtr, &img)
+                }
+            }
+        }
+        if rc != AMM_OK {
+            throw AlienMediaError.from(code: rc)
+        }
+        guard let ptr = img.data, let pfmt = AlienPixelFormat(rawValue: img.pixel_format) else {
+            throw AlienMediaError.corruptInput("invalid decoded thumbnail metadata")
+        }
+        let pixels = Data(bytes: ptr, count: img.len)
+        return AlienDecodedImage(
+            pixels: pixels,
+            width: Int(img.width),
+            height: Int(img.height),
+            channels: Int(img.channels),
+            pixelFormat: pfmt,
+            orientation: Int(img.orientation),
+            orientationApplied: img.orientation_applied != 0
+        )
+    }
+
     public static func shutdown() throws {
         let rc = amm_shutdown()
         if rc != AMM_OK {
