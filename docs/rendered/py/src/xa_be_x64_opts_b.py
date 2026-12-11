@@ -4195,7 +4195,7 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
                 )
         )(xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, {}), None, None, None, None, 0))
     )
-    return xa_be_x64_uarch_post(res, fr, has_fp_get_p)
+    return xa_be_x64_uarch_post(xa_be_x64_pp_add_jcc_pass(res), fr, has_fp_get_p)
 
 # Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM
 # op, 2 is a branch, call or return ending straight-line facts, 3 is a vector op that can observe or move bits 127:64

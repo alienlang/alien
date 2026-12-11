@@ -1134,12 +1134,12 @@ fn xa_air_m4b_any_full_rt_until_p(cur: Val, stop: Val) -> Val {
 /// Lower one fused worker chunk `hfuncs` through H-opt -> H2L -> L-opt -> optional `--profile` fid tag,
 /// collecting runtime-shaker refs, builtin-closure refs, and JIT usage while returning `(list lfuncs jit bseen bacc rt-acc)`.
 // local
-fn xa_air_m4b_par_fused_lower_loop(hfuncs: Val, data_kinds: Val, bclo_tbl: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, acc: Val) -> Val {
+fn xa_air_m4b_par_fused_lower_loop(hfuncs: Val, data_kinds: Val, bclo_tbl: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val, acc: Val) -> Val {
     if hfuncs.is_none() {
         vec![reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
         let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
-        let afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
+        let afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
         let afn3 = xa_air_opt_l_fn(afn2);
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
         let blks = xa_air_fn_blocks(afn3);
@@ -1168,7 +1168,7 @@ fn xa_air_m4b_par_fused_lower_loop(hfuncs: Val, data_kinds: Val, bclo_tbl: Val, 
         } else {
             xa_air_m4b_dedup_refs_loop(fn_refs, rt_seen, rt_acc)
         };
-        xa_air_m4b_par_fused_lower_loop(tail(hfuncs), data_kinds, bclo_tbl, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, cons(afn4, acc))
+        xa_air_m4b_par_fused_lower_loop(tail(hfuncs), data_kinds, bclo_tbl, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx, cons(afn4, acc))
     }
 }
 
@@ -1210,12 +1210,12 @@ fn xa_air_m4b_par_fused_be_loop(lfuncs: Val, fn_lbl_map: Val, data_map: Val, mod
 /// Streaming 1-pass fused M4b worker loop for large chunks (>32 fns): drops each AIR-L function immediately after
 /// codegen so nursery/GC pressure stays O(1), while still unlocking local no-heap-regs via a hoisted target descriptor.
 // local
-fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, nhr_ctx: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val) -> Val {
+fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, nhr_ctx: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
     if hfuncs.is_none() {
         vec![mod_, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
         let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
-        let afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
+        let afn2 = xa_air_opt_kd_apply_one(xa_air_h2l_fn_with_data(afn1, data_kinds), kd_ctx);
         let afn3 = xa_air_opt_l_fn(afn2);
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
         let blks = xa_air_fn_blocks(afn3);
@@ -1268,18 +1268,18 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
             let streamed = xa_par_stream_fn(opt, sst, sdefs);
             let nsst = head(streamed);
             let nsdefs = tail(streamed);
-            xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx)
+            xa_air_m4b_par_fused_stream_loop(tail(hfuncs), data_kinds, fn_lbl_map, data_map, bclo_tbl, xa_par_reset_code(new_mod), nsst, nsdefs, target, nhr_ctx, jit1, nb_seen, nb_acc, head(rr), tail(rr), pctx, kd_ctx)
         }
     }
 }
 
 /// Fused M4b worker inner loop: uses 2-pass chunk-wide nogc/no-heap-regs GFP for small chunks (<=32 fns) and
 /// 1-pass zero-retention streaming with hoisted local no-heap-regs for large chunks.
-pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val) -> Val {
+pub fn xa_air_m4b_par_fused_chunk_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Val, data_map: Val, bclo_tbl: Val, mod_: Val, sst: Val, sdefs: Val, target: Val, jit_p: Val, bclo_seen: Val, bclo_acc: Val, rt_seen: Val, rt_acc: Val, pctx: Val, kd_ctx: Val) -> Val {
     if (xa_list_len(hfuncs) > 32) {
-        xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, cons(sym("local"), xa_air_ra_target_x64_for_nhr(target)), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx)
+        xa_air_m4b_par_fused_stream_loop(hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, mod_, sst, sdefs, target, cons(sym("local"), xa_air_ra_target_x64_for_nhr(target)), jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx)
     } else {
-        let lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, None);
+        let lr = xa_air_m4b_par_fused_lower_loop(hfuncs, data_kinds, bclo_tbl, jit_p, bclo_seen, bclo_acc, rt_seen, rt_acc, pctx, kd_ctx, None);
         let lfuncs = nth(0, lr);
         let nogc_fns = xa_be_x64_compute_nogc_fns(lfuncs);
         let nhr_ctx = xa_be_x64_mk_nhr_ctx(lfuncs, target);
@@ -2598,7 +2598,7 @@ pub fn xa_air_m4b_par_fused_chunk(task: Val) -> Val {
         let bclo_tbl = (if al_truthy(&(init_jit_p)) { HashMap::new() } else { (if (!hoist_bclo.is_none()) { hoist_bclo } else { xa_air_rt_bclo_table() }) });
         let target = (if hoist_tgt.is_none() { xa_air_ra_target_x64() } else { hoist_tgt });
         let pctx = (if prof.is_none() { None } else { cons(xa_cmod_xcmfuns(m0), top_fn) });
-        let res = xa_air_m4b_par_fused_chunk_loop(hfuncs1, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, HashMap::new(), None, HashMap::new(), None, pctx);
+        let res = xa_air_m4b_par_fused_chunk_loop(hfuncs1, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, HashMap::new(), None, HashMap::new(), None, pctx, None);
         let mf = nth(0, res);
         let csst = nth(1, res);
         let sdefs = nth(2, res);
@@ -3542,6 +3542,11 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
     let wt2 = tail(tail(wopts));
     let hoist_bclo = (if pairp(wt2) { head(wt2) } else { None });
     let hoist_tgt = (if (pairp(wt2) && pairp(tail(wt2))) { head(tail(wt2)) } else { None });
+    let kd_ctx = if (pairp(wt2) && pairp(tail(wt2)) && pairp(tail(tail(wt2)))) {
+        head(tail(tail(wt2)))
+    } else {
+        None
+    };
     let m0 = xa_cmod_upd(
         cmodw,
         _code,
@@ -3568,7 +3573,7 @@ pub fn xa_air_m4b_par_fused_hfunc_chunk(task: Val) -> Val {
     let bclo_tbl = (if al_truthy(&(init_jit_p)) { HashMap::new() } else { (if (!hoist_bclo.is_none()) { hoist_bclo } else { xa_air_rt_bclo_table() }) });
     let target = (if hoist_tgt.is_none() { xa_air_ra_target_x64() } else { hoist_tgt });
     let pctx = (if prof.is_none() { None } else { cons(xa_cmod_xcmfuns(m0), top_fn) });
-    let res = xa_air_m4b_par_fused_chunk_loop(chunk_hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, HashMap::new(), None, HashMap::new(), None, pctx);
+    let res = xa_air_m4b_par_fused_chunk_loop(chunk_hfuncs, data_kinds, fn_lbl_map, data_map, bclo_tbl, m0, xa_stream_new(0, None), None, target, init_jit_p, HashMap::new(), None, HashMap::new(), None, pctx, kd_ctx);
     let mf = nth(0, res);
     let csst = nth(1, res);
     let sdefs = nth(2, res);
@@ -4017,6 +4022,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
     let wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
     let data_kinds = tail(wcr);
+    let kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data);
     let cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
     let f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None);
     let u_hfns = head(f_sp);
@@ -4037,7 +4043,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
     let k_user = xa_list_len(u_chunks);
     let target = xa_air_ra_target_x64();
-    let wopts = vec![pre_jit_p, prof, bclo_tbl, target];
+    let wopts = vec![pre_jit_p, prof, bclo_tbl, target, kd_ctx];
     if al_truthy(&(pre_jit_p)) {
         let u_tasks = xa_air_m4b_mk_hfn_tasks(u_chunks, 0, id0, cmodw, data_kinds, fn_lbl_map, data_map, top_fn, wopts, sym("hfn"), None);
         let top_task = if top_hfns.is_none() {
@@ -4336,7 +4342,7 @@ pub fn xa_air_m4b_o2_inline_pick(cmod: Val, plan0: Val, top_fn: Val) -> Val {
     let defs = nth(1, tail(sr));
     let pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
     let hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo);
-    let fns = head(hd);
+    let fns = xa_air_l_tag_mod_locals(head(hd), cmod, top_fn, None);
     let data = tail(hd);
     let kinds = xa_air_opt_h_inline_build_data_kinds(data, HashMap::new());
     let ct = xa_air_m4b_inline_final_cands(xa_air_m4b_inline_air_candidates(fns, plan, sigs, kinds, xa_air_l_build_fn_map(fns, HashMap::new()), HashMap::new()), plan);

@@ -8200,7 +8200,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       }
     }
   }();
-  return xa_be_x64_uarch_post(res, fr, has_fp_get_p);
+  return xa_be_x64_uarch_post(xa_be_x64_pp_add_jcc_pass(res), fr, has_fp_get_p);
 }
 
 /// Classify an IR opcode for the scalar XMM passes: 0 touches no XMM register, 1 is an allowed scalar (low-lane) XMM

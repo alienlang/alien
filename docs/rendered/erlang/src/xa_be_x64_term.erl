@@ -3508,7 +3508,7 @@ xa_be_x64_try_mul_mulh(Ins0, Ins1, Ctx, St) ->
                             LoXloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(LoD), LocMap, Vmap, Fr),
                             HiXloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(HiD), LocMap, Vmap, Fr),
                             case (LoXloc =:= HiXloc) of
-                                true -> nil;
+                                true -> error("xa-be-x64-try-mul-mulh: fused lo/hi share location");
                                 false ->
                                     MulOp = case (case al_truthy(FwdP) of
                                         true -> Op1;
@@ -3620,6 +3620,10 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St0) ->
                 true -> xa_be_x64_try_rotate(Insts, I, N, AirFn, Ctx, St);
                 false -> nil
             end,
+            Adc = case (al_truthy(HasNext) andalso (C0 =:= 108) andalso (C2 =:= 97) andalso (Opstr =:= "l.add.c")) of
+                true -> xa_be_x64_try_addc_adc(Insts, I, N, Ctx, St);
+                false -> nil
+            end,
             Lek = case (al_truthy(HasNext) andalso (C0 =:= 108) andalso (C2 =:= 108)) of
                 true -> xa_be_x64_fusible_load_ext_kind(Ins, Ins1, al_at(Ctx, 8));
                 false -> nil
@@ -3642,79 +3646,82 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St0) ->
                     );
                     false -> case (not (Rot =:= nil orelse Rot =:= [])) of
                         true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 3)), N, Bstart, AirFn, Ctx, Rot);
-                        false -> case (not (Vfused =:= nil orelse Vfused =:= [])) of
-                            true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, Vfused);
-                            false -> case (not (TsSt =:= nil orelse TsSt =:= [])) of
-                                true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, TsSt);
-                                false -> case (not (Lek =:= nil orelse Lek =:= [])) of
-                                    true -> Zd0 = al_car(xa_air_inst_dsts(Ins1)),
-                                    ZextP = (Lek =:= zext),
-                                    Zd0Xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(Zd0), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4)),
-                                    Dty0 = xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins))),
-                                    St1 = case (Opstr =:= "l.loadx") of
-                                        true ->
-                                            xa_be_x64_emit_loadx_ex(
-                                                Zd0Xloc,
-                                                xa_air_inst_args(Ins),
-                                                Dty0,
-                                                ZextP,
-                                                al_at(Ctx, 2),
-                                                al_at(Ctx, 3),
-                                                al_at(Ctx, 4),
-                                                al_at(Ctx, 1),
-                                                St
-                                            );
-                                        false ->
-                                            xa_be_x64_emit_load_ex(
-                                                Zd0Xloc,
-                                                xa_air_inst_args(Ins),
-                                                Dty0,
-                                                ((Opstr =:= "l.load.acq") orelse (Opstr =:= "l.load.sc")),
-                                                ZextP,
-                                                al_at(Ctx, 2),
-                                                al_at(Ctx, 3),
-                                                al_at(Ctx, 4),
-                                                al_at(Ctx, 1),
-                                                St
-                                            )
-                                    end,
-                                    xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, St1);
-                                    false -> MmSt = case (al_truthy(HasNext) andalso (C0 =:= 108) andalso ((C2 =:= 109) orelse (C2 =:= 117))) of
-                                        true -> xa_be_x64_try_mul_mulh(Ins, Ins1, Ctx, St);
-                                        false -> nil
-                                    end,
-                                    case (not (MmSt =:= nil orelse MmSt =:= [])) of
-                                        true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, MmSt);
-                                        false ->
-                                            CsSt = case (al_truthy(HasNext) andalso
-                                                (C0 =:= 108) andalso
-                                                ((C2 =:= 101) orelse (C2 =:= 110) orelse (C2 =:= 108) orelse (C2 =:= 103) orelse (C2 =:= 117))) of
-                                                true -> xa_be_x64_try_cmp_select(Ins, Ins1, Ctx, St);
-                                                false -> nil
-                                            end,
-                                            case (not (CsSt =:= nil orelse CsSt =:= [])) of
-                                                true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, CsSt);
-                                                false ->
-                                                    ShlP = ((C2 =:= 115) andalso (Opstr =:= "l.shl")),
-                                                    Sam = case (al_truthy(HasNext) andalso
-                                                        (C0 =:= 108) andalso
-                                                        (al_truthy(ShlP) orelse
-                                                            ((C2 =:= 97) andalso (Opstr =:= "l.add")) orelse
-                                                            ((C2 =:= 112) andalso (Opstr =:= "l.ptr.add")))) of
-                                                        true -> xa_be_x64_try_shl_add_mem(Insts, I, N, AirFn, Ctx, St, Ins, ShlP);
-                                                        false -> nil
-                                                    end,
-                                                    case (not (Sam =:= nil orelse Sam =:= [])) of
-                                                        true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + al_car(Sam))), N, Bstart, AirFn, Ctx, al_cdr(Sam));
-                                                        false ->
-                                                            Ipos = al_wrap((Bstart + al_wrap((2 * al_wrap((I + 1)))))),
-                                                            St1_1 = case ((C0 =:= 108) andalso (C2 =:= 102) andalso ((Opstr =:= "l.fma") orelse (Opstr =:= "l.fmsub"))) of
-                                                                true -> xa_be_x64_lower_fma_op(Ins, Opstr, Ctx, St);
-                                                                false -> xa_be_x64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2)
-                                                            end,
-                                                            xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 1)), N, Bstart, AirFn, Ctx, St1_1)
-                                                    end
-                                            end
+                        false -> case (not (Adc =:= nil orelse Adc =:= [])) of
+                            true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 4)), N, Bstart, AirFn, Ctx, Adc);
+                            false -> case (not (Vfused =:= nil orelse Vfused =:= [])) of
+                                true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, Vfused);
+                                false -> case (not (TsSt =:= nil orelse TsSt =:= [])) of
+                                    true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, TsSt);
+                                    false -> case (not (Lek =:= nil orelse Lek =:= [])) of
+                                        true -> Zd0 = al_car(xa_air_inst_dsts(Ins1)),
+                                        ZextP = (Lek =:= zext),
+                                        Zd0Xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(Zd0), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4)),
+                                        Dty0 = xa_air_v_dst_type(al_car(xa_air_inst_dsts(Ins))),
+                                        St1 = case (Opstr =:= "l.loadx") of
+                                            true ->
+                                                xa_be_x64_emit_loadx_ex(
+                                                    Zd0Xloc,
+                                                    xa_air_inst_args(Ins),
+                                                    Dty0,
+                                                    ZextP,
+                                                    al_at(Ctx, 2),
+                                                    al_at(Ctx, 3),
+                                                    al_at(Ctx, 4),
+                                                    al_at(Ctx, 1),
+                                                    St
+                                                );
+                                            false ->
+                                                xa_be_x64_emit_load_ex(
+                                                    Zd0Xloc,
+                                                    xa_air_inst_args(Ins),
+                                                    Dty0,
+                                                    ((Opstr =:= "l.load.acq") orelse (Opstr =:= "l.load.sc")),
+                                                    ZextP,
+                                                    al_at(Ctx, 2),
+                                                    al_at(Ctx, 3),
+                                                    al_at(Ctx, 4),
+                                                    al_at(Ctx, 1),
+                                                    St
+                                                )
+                                        end,
+                                        xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, St1);
+                                        false -> MmSt = case ((al_wrap((I + 1)) < N) andalso (C0 =:= 108) andalso ((C2 =:= 109) orelse (C2 =:= 117))) of
+                                            true -> xa_be_x64_try_mul_mulh(Ins, xa_air_v_inst_at(Insts, al_wrap((I + 1))), Ctx, St);
+                                            false -> nil
+                                        end,
+                                        case (not (MmSt =:= nil orelse MmSt =:= [])) of
+                                            true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, MmSt);
+                                            false ->
+                                                CsSt = case (al_truthy(HasNext) andalso
+                                                    (C0 =:= 108) andalso
+                                                    ((C2 =:= 101) orelse (C2 =:= 110) orelse (C2 =:= 108) orelse (C2 =:= 103) orelse (C2 =:= 117))) of
+                                                    true -> xa_be_x64_try_cmp_select(Ins, Ins1, Ctx, St);
+                                                    false -> nil
+                                                end,
+                                                case (not (CsSt =:= nil orelse CsSt =:= [])) of
+                                                    true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 2)), N, Bstart, AirFn, Ctx, CsSt);
+                                                    false ->
+                                                        ShlP = ((C2 =:= 115) andalso (Opstr =:= "l.shl")),
+                                                        Sam = case (al_truthy(HasNext) andalso
+                                                            (C0 =:= 108) andalso
+                                                            (al_truthy(ShlP) orelse
+                                                                ((C2 =:= 97) andalso (Opstr =:= "l.add")) orelse
+                                                                ((C2 =:= 112) andalso (Opstr =:= "l.ptr.add")))) of
+                                                            true -> xa_be_x64_try_shl_add_mem(Insts, I, N, AirFn, Ctx, St, Ins, ShlP);
+                                                            false -> nil
+                                                        end,
+                                                        case (not (Sam =:= nil orelse Sam =:= [])) of
+                                                            true -> xa_be_x64_lower_blk_insts(Insts, al_wrap((I + al_car(Sam))), N, Bstart, AirFn, Ctx, al_cdr(Sam));
+                                                            false ->
+                                                                Ipos = al_wrap((Bstart + al_wrap((2 * al_wrap((I + 1)))))),
+                                                                St1_1 = case ((C0 =:= 108) andalso (C2 =:= 102) andalso ((Opstr =:= "l.fma") orelse (Opstr =:= "l.fmsub"))) of
+                                                                    true -> xa_be_x64_lower_fma_op(Ins, Opstr, Ctx, St);
+                                                                    false -> xa_be_x64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2)
+                                                                end,
+                                                                xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 1)), N, Bstart, AirFn, Ctx, St1_1)
+                                                        end
+                                                end
+                                        end
                                     end
                                 end
                             end

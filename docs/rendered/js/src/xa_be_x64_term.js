@@ -2970,7 +2970,7 @@ function xaBeX64TryMulMulh(ins0, ins1, ctx, st) {
         const loXloc = xaBeX64VregLoc(xaAirVDstName(loD), locMap, vmap, fr);
         const hiXloc = xaBeX64VregLoc(xaAirVDstName(hiD), locMap, vmap, fr);
         if (al_equal(loXloc, hiXloc)) {
-          return null;
+          throw new Error("xa-be-x64-try-mul-mulh: fused lo/hi share location");
         } else {
           const mulOp = (al_equal((al_truthy(fwdP) ? op1 : op0), "l.umulh") ? 63n : 64n);
           return xaBeX64EmitMulWide(mulOp, x0, y0, loXloc, hiXloc, locMap, vmap, fr, dataMap, st);
@@ -3071,6 +3071,11 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
         ? xaBeX64TryRotate(insts, i, n, airFn, ctx, st)
         : null
     );
+    const adc = (
+      (al_truthy(hasNext) && (c0 === 108n) && (c2 === 97n) && al_equal(opstr, "l.add.c"))
+        ? xaBeX64TryAddcAdc(insts, i, n, ctx, st)
+        : null
+    );
     const lek = (
       (al_truthy(hasNext) && (c0 === 108n) && (c2 === 108n))
         ? xaBeX64FusibleLoadExtKind(ins, ins1, al_at(ctx, 8n))
@@ -3087,6 +3092,8 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, xaBeX64EmitRmw(rmw, ctx, st));
     } else if ((!(rot === null))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 3n)), n, bstart, airFn, ctx, rot);
+    } else if ((!(adc === null))) {
+      return xaBeX64LowerBlkInsts(insts, al_wrap((i + 4n)), n, bstart, airFn, ctx, adc);
     } else if ((!(vfused === null))) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, vfused);
     } else if ((!(tsSt === null))) {
@@ -3125,8 +3132,8 @@ function xaBeX64LowerBlkInsts(insts, i, n, bstart, airFn, ctx, st0) {
       return xaBeX64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, st1);
     } else {
       const mmSt = (
-        (al_truthy(hasNext) && (c0 === 108n) && ((c2 === 109n) || (c2 === 117n)))
-          ? xaBeX64TryMulMulh(ins, ins1, ctx, st)
+        ((al_wrap((i + 1n)) < n) && (c0 === 108n) && ((c2 === 109n) || (c2 === 117n)))
+          ? xaBeX64TryMulMulh(ins, xaAirVInstAt(insts, al_wrap((i + 1n))), ctx, st)
           : null
       );
       if ((!(mmSt === null))) {
