@@ -1325,7 +1325,7 @@ test-alienfs-hw-storage: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_alienfs_hw_storage_test.aln
 
-test-alienfs-hw-storage-release: build/alien-compiler build/alien build/alien-run
+test-alienfs-hw-storage-release: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	build/alien-run --lib-dir lib tests/run_alienfs_hw_storage_test.aln --require-flash --require-kvm --require-footprint
 
@@ -1375,6 +1375,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file bench/verify/os/OsFsFlashJournalSafety.lean; \
 	build/alien-run --lib-dir lib tests/run_alienfs_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienfs_extensions_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienfs_wasm_test.aln; \
