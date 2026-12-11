@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 90 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 92 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -627,21 +627,34 @@ function xaAirM4bElfFromPrep(mod1c, mres0, o2, prof) {
 }
 
 /**
- * Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+ * Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
  * sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
  */
 /** @caps (!jit !try) */
 function xaAirM4bVerifiedCmodElf(cmod, prof) {
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+  const o2 = xaCmodO2P(cmod);
   const noInl = xaAirM4bNoInlineP(cmod, prof);
-  const inlineP = (
-    al_truthy(xaCmodO2P(cmod))
-      ? (al_bool((!al_truthy(xaCmodSandboxP(cmod)))) && al_bool((noInl === null)))
+  const canOpt = (al_bool((!al_truthy(xaCmodSandboxP(cmod)))) && al_bool((noInl === null)));
+  const inlineP = (al_truthy(o2) ? canOpt : null);
+  const o1OptP = (
+    (!al_truthy(o2))
+      ? (
+        al_truthy(canOpt)
+          ? (
+            al_bool((al_wrap((xaListLen(xaCmodXcmfunord(cmod)) + xaListLen(xaCmodXcmtops(cmod)))) <= 4096n)) &&
+            al_bool((!al_truthy(xaAirM4bPreJitP(cmod))))
+          )
+          : null
+      )
       : null
   );
-  const plan = (al_truthy(inlineP) ? xaAirM4bInlinePlan(cmod) : new Map());
-  if ((al_len(plan) > 0n)) {
+  const plan = (al_truthy(inlineP) ? xaAirM4bInlinePlan(cmod) : (al_truthy(o1OptP) ? xaAirM4bO1InlinePlan(cmod) : new Map()));
+  if ((al_truthy(inlineP) && (al_len(plan) > 0n))) {
     const pk = xaAirM4bO2InlinePick(cmod, plan, topFn);
+    return xaAirM4bFinishHmodIr(nth(0n, pk), topFn, null, null, true, xaAirMkMod("module", nth(2n, pk), nth(1n, pk), ["target-independent"]), true);
+  } else if ((al_truthy(o1OptP) && ((al_len(plan) > 0n) || al_truthy(xaAirM4bO1HasRmvP(cmod))))) {
+    const pk = xaAirM4bO1OptPick(cmod, plan, topFn);
     return xaAirM4bFinishHmodIr(nth(0n, pk), topFn, null, null, true, xaAirMkMod("module", nth(2n, pk), nth(1n, pk), ["target-independent"]), true);
   } else {
     const lr = xaAirLLowerModCmodOpts(cmod, topFn, ["module", true, null]);
@@ -1385,7 +1398,13 @@ function xaAirM4bFinishUnifiedJit(cmodp, topFn, userTasks, topTask, kUser, idBas
  */
 function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
-  const wcr = xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
+  const dk0 = xaAirH2lBuildDataKinds(modData, new Map());
+  const hfuncs0 = (
+    (al_truthy(xaAirM4bRmvAnyP(hfuncs)) && (!al_truthy(xaAirM4bAnyRawMvP(hfuncs))))
+      ? xaAirW13bPromoteMod(hfuncs, dk0)
+      : hfuncs
+  );
+  const wcr = xaAirWproofCertifyFnsOpt(hfuncs0, dk0);
   const dataKinds = tail(wcr);
   const kdCtx = xaAirOptKdCollectSeeds(head(wcr), modData);
   const ptw = (
@@ -1393,7 +1412,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
       ? xaAirPwfPtwParPrep(head(wcr), dataKinds, modData, fnLblMap0)
       : [head(wcr), null, null]
   );
-  const regFns = ((nth(2n, ptw) === null) ? hfuncs : xaAppendFast(hfuncs, nth(2n, ptw)));
+  const regFns = ((nth(2n, ptw) === null) ? hfuncs0 : xaAppendFast(hfuncs0, nth(2n, ptw)));
   const fnLblMap1 = xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0n);
   const cmod0b = xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0);
   const fnLblMap = xaBeX64FpxLabelMap(fnLblMap1);
@@ -1407,7 +1426,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   );
   const uHfns = ((head(lSp) === null) ? head(fSp) : xaAppendFast(head(fSp), xaAirPwfPtwTag(head(lSp), null)));
   const topHfns = ((tail(lSp) === null) ? tail(fSp) : xaAppendFast(tail(fSp), xaAirPwfPtwTag(tail(lSp), null)));
-  const hjit = xaAirM4bHfuncsJitP(hfuncs);
+  const hjit = xaAirM4bHfuncsJitP(hfuncs0);
   const bcloTbl = (al_truthy(hjit) ? null : xaAirRtBcloTable());
   const cmodBclos0 = (al_truthy(hjit) ? null : xaAirM4bCmodBclosTbl(cmodp, bcloTbl));
   const preJitP = (al_truthy(hjit) ? hjit : xaAirM4bAnyFullRuntimeRefP(cmodBclos0));
@@ -1418,7 +1437,7 @@ function xaAirM4bFinishHmodPar(cmod0, topFn, prof, hfuncs, modData, chk) {
   const uWeighted = (
     al_truthy(xaSbHasP(xaAirWproofTblKey(), dataKinds))
       ? xaAirWeightHfnsLoop(uHfns, null)
-      : xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs, new Map()), null)
+      : xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs0, new Map()), null)
   );
   const uChunks = xaAirLptPartition(uWeighted, nchunks);
   const kUser = xaListLen(uChunks);
@@ -1724,6 +1743,78 @@ function xaCompileAirM4bCmodElf(cmod, prof) {
 }
 
 /**
+ * Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
+ * `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions).
+ */
+function xaAirM4bO1OptSinglePass(cmod, plan0, chk) {
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod), 0n);
+  const pk = xaAirM4bO1OptPick(cmod, plan0, topFn);
+  const finalCmod = nth(0n, pk);
+  const finalFns = nth(1n, pk);
+  const data = nth(2n, pk);
+  if ((xaListLen(finalFns) >= 64n)) {
+    return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
+  } else {
+    const _c = xaAirRunDeferredChk(chk);
+    return xaAirM4bFinishHmod(finalCmod, topFn, null, null, true, xaAirMkMod("module", data, finalFns, ["target-independent"]));
+  }
+}
+
+/**
+ * Lower once and apply `-O1` strictly trap-free tiny leaf inlining (without shaking helpers or cloning generic local
+ * wrappers) plus closed-world in-place `_rmv` `f64` slot unboxing and `raw-mv` promotion. Returns `(cmod fns data)`.
+ */
+function xaAirM4bO1OptPick(cmod, plan0, topFn) {
+  const sr = xaAirLScanCmod(cmod, topFn, null);
+  const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
+  const plan = ((al_len(plan0) === 0n) ? plan0 : xaAirM4bInlinePlanDuals(mapKeys(plan0), sigs, plan0));
+  const defs = nth(1n, tail(sr));
+  const pureClo = xaAirLCmodPureCloP(cmod, true);
+  const hd = xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo);
+  const fns0 = xaAirLTagModLocals(head(hd), cmod, topFn, null);
+  const data = tail(hd);
+  const kinds = xaAirOptHInlineBuildDataKinds(data, new Map());
+  const cands0 = (
+    (al_len(plan) === 0n)
+      ? new Map()
+      : xaAirM4bInlineAirCandidates(fns0, plan, sigs, kinds, xaAirLBuildFnMap(fns0, new Map()), new Map())
+  );
+  const cp = (
+    (al_len(cands0) === 0n)
+      ? cons(new Map(), new Map())
+      : xaAirM4bO1LeafCands(mapKeys(cands0), cands0, plan, new Map(), new Map())
+  );
+  const cands = head(cp);
+  const micro = tail(cp);
+  const fns1 = (
+    (al_len(cands) === 0n)
+      ? fns0
+      : (() => {
+        const thin = xaAirM4bNameSet(mapKeys(cands), new Map());
+        const room = al_wrap(al_div(al_wrap((15n * al_wrap((xaAirM4bFnsInsts(fns0, 0n) + 200n)))), 1000n));
+        const p1 = xaAirM4bThinPass(fns0, cands, thin, true, room, null, null);
+        const p2 = (
+          (al_len(micro) === 0n)
+            ? p1
+            : xaAirM4bThinPass(nth(0n, p1), micro, xaAirM4bNameSet(mapKeys(micro), new Map()), null, nth(1n, p1), nth(2n, p1), null)
+        );
+        if (al_truthy(nth(2n, p2))) {
+          return xaAirM4bF64CleanChanged(fns0, nth(0n, p2), kinds, null);
+        } else {
+          return fns0;
+        }
+      })()
+  );
+  const fns1b = (
+    (xaListLen(fns1) < 64n)
+      ? xaAirOptHInlineLocalFns(fns1, mapPut(kinds, sym("keep-frames"), true))
+      : fns1
+  );
+  const fns2 = xaAirIpaPlistMod(xaAirM4bO1UnboxRmvFns(fns1b, kinds), kinds);
+  return [cmod, fns2, data];
+}
+
+/**
  * `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
  * the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
  * frontend has already checked the whole program against its grant, and every inlinee is capability-free
@@ -1731,17 +1822,26 @@ function xaCompileAirM4bCmodElf(cmod, prof) {
  */
 /** @caps (!jit !try) */
 function xaCompileAirM4bCmodElfChk(cmod, prof, chk) {
-  const enabled = (
-    al_truthy(xaCmodO2P(cmod))
+  const o2 = xaCmodO2P(cmod);
+  const canOpt = (
+    al_bool((!al_truthy(xaCmodSandboxP(cmod)))) &&
+    al_bool((!(al_truthy(xaAirM4bNoInlineP(cmod, prof)))))
+  );
+  const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod)) + xaListLen(xaCmodXcmtops(cmod))));
+  const o1SmallP = (
+    (!al_truthy(o2))
       ? (
-        al_bool((!al_truthy(xaCmodSandboxP(cmod)))) &&
-        al_bool((!(al_truthy(xaAirM4bNoInlineP(cmod, prof)))))
+        al_truthy(canOpt)
+          ? (al_bool((nF0 < 64n)) && al_bool((!al_truthy(xaAirM4bPreJitP(cmod)))))
+          : null
       )
       : null
   );
-  const plan = (al_truthy(enabled) ? xaAirM4bInlinePlan(cmod) : new Map());
-  if ((al_len(plan) > 0n)) {
+  const plan = ((al_truthy(o2) && al_truthy(canOpt)) ? xaAirM4bInlinePlan(cmod) : (al_truthy(o1SmallP) ? xaAirM4bO1InlinePlan(cmod) : new Map()));
+  if ((al_truthy(o2) && (al_len(plan) > 0n))) {
     return xaAirM4bO2InlineSinglePass(cmod, plan, chk);
+  } else if ((al_truthy(o1SmallP) && ((al_len(plan) > 0n) || al_truthy(xaAirM4bO1HasRmvP(cmod))))) {
+    return xaAirM4bO1OptSinglePass(cmod, plan, chk);
   } else {
     return xaCompileAirM4bCmodElfPlan(cmod, prof, chk);
   }
@@ -1792,9 +1892,39 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
       const id0 = xaCmodXcmid(cmodp);
       const bcloTbl = (al_truthy(preJitP) ? null : xaAirRtBcloTable());
       const target = xaAirRaTargetX64();
-      const wopts = [preJitP, prof, inlineP, xaAirLCmodPureCloP(cmod0, true), bcloTbl, target];
+      const pureClo = xaAirLCmodPureCloP(cmod0, true);
       const nchunks = xaAirChooseNchunks(xaListLen(defs), preJitP);
-      const uChunks = xaAirLptPartition(xaAirWeightDefsLoop(defs, null), nchunks);
+      const o1ParP = (
+        al_bool((!al_truthy(xaCmodO2P(cmod0)))) &&
+        (al_bool((sb === null)) && (al_bool((noInl === null)) && al_bool((!al_truthy(preJitP)))))
+      );
+      const o1Prep = (
+        al_truthy(o1ParP)
+          ? xaAirM4bO1ParPrep(cmod0, fnSigs, defs, topDefs, topFn, pureClo, nchunks)
+          : null
+      );
+      const uChunks = (
+        (o1Prep === null)
+          ? xaAirLptPartition(xaAirWeightDefsLoop(defs, null), nchunks)
+          : nth(0n, o1Prep)
+      );
+      const hasRc = ((!(o1Prep === null)) ? nth(1n, o1Prep) : null);
+      const o1StdCtx = (
+        ((!(o1Prep === null)) && (al_len(nth(2n, o1Prep)) > 0n))
+          ? [nth(2n, o1Prep), nth(3n, o1Prep), nth(4n, o1Prep), null, null]
+          : null
+      );
+      const o1RmvCtx = (
+        al_truthy(hasRc)
+          ? [nth(2n, o1Prep), nth(3n, o1Prep), nth(4n, o1Prep), true, nth(5n, o1Prep)]
+          : null
+      );
+      const wopts = (
+        (o1StdCtx === null)
+          ? [preJitP, prof, inlineP, pureClo, bcloTbl, target]
+          : [preJitP, prof, inlineP, pureClo, bcloTbl, target, o1StdCtx]
+      );
+      const woptsRc = ((o1RmvCtx === null) ? wopts : [preJitP, prof, inlineP, pureClo, bcloTbl, target, o1RmvCtx]);
       const kUser = xaListLen(uChunks);
       if (al_truthy(preJitP)) {
         const uTasks = xaAirM4bMkDefTasks(uChunks, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, sym("def"), null);
@@ -1818,7 +1948,14 @@ function xaCompileAirM4bCmodElfPlan(cmod0, prof, chk) {
         );
         return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk);
       } else {
-        const uTasks = xaAirM4bMkDefTasks(uChunks, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null, null);
+        const uTasks = (
+          al_truthy(hasRc)
+            ? cons(
+              [0n, (id0 + 10000000n), 1000000n, head(uChunks), cmodw, fnSigs, fnLblMap0, topFn, woptsRc],
+              xaAirM4bMkDefTasks(tail(uChunks), 1n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null, null)
+            )
+            : xaAirM4bMkDefTasks(uChunks, 0n, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, null, null)
+        );
         const hasTop = al_bool((!(topDefs === null)));
         const allTasks = xaAirListToVec(
           (

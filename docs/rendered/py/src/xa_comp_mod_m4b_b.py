@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 92 fns, 0 structs | 21 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -621,20 +621,33 @@ def xa_air_m4b_elf_from_prep(mod1c, mres0, o2, prof):
         else:
             return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod, mres0, o2), prof)
 
-# Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+# Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 # sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
 # !caps: (!jit !try)
 def xa_air_m4b_verified_cmod_elf(cmod, prof):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
+    o2 = xa_cmod_o2_p(cmod)
     no_inl = xa_air_m4b_no_inline_p(cmod, prof)
-    inline_p = (
-        (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and al_bool((no_inl is None)))
-        if al_truthy(xa_cmod_o2_p(cmod))
+    can_opt = (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and al_bool((no_inl is None)))
+    inline_p = (can_opt if al_truthy(o2) else None)
+    o1_opt_p = (
+        (
+            (
+                al_bool((al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod)) + xa_list_len(xa_cmod_xcmtops(cmod)))) <= 4096)) and
+                al_bool((not al_truthy(xa_air_m4b_pre_jit_p(cmod))))
+            )
+            if al_truthy(can_opt)
+            else None
+        )
+        if (not al_truthy(o2))
         else None
     )
-    plan = (xa_air_m4b_inline_plan(cmod) if al_truthy(inline_p) else {})
-    if (al_len(plan) > 0):
+    plan = (xa_air_m4b_inline_plan(cmod) if al_truthy(inline_p) else (xa_air_m4b_o1_inline_plan(cmod) if al_truthy(o1_opt_p) else {}))
+    if (al_truthy(inline_p) and (al_len(plan) > 0)):
         pk = xa_air_m4b_o2_inline_pick(cmod, plan, top_fn)
+        return xa_air_m4b_finish_hmod_ir(nth(0, pk), top_fn, None, None, True, xa_air_mk_mod("module", nth(2, pk), nth(1, pk), ["target-independent"]), True)
+    elif (al_truthy(o1_opt_p) and ((al_len(plan) > 0) or al_truthy(xa_air_m4b_o1_has_rmv_p(cmod)))):
+        pk = xa_air_m4b_o1_opt_pick(cmod, plan, top_fn)
         return xa_air_m4b_finish_hmod_ir(nth(0, pk), top_fn, None, None, True, xa_air_mk_mod("module", nth(2, pk), nth(1, pk), ["target-independent"]), True)
     else:
         lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, ["module", True, None])
@@ -1331,7 +1344,13 @@ def xa_air_m4b_finish_unified_jit(cmodp, top_fn, user_tasks, top_task, k_user, i
 # running a pending deferred type check `chk` inside the codegen wave.
 def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
-    wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, {}))
+    dk0 = xa_air_h2l_build_data_kinds(mod_data, {})
+    hfuncs0 = (
+        xa_air_w13b_promote_mod(hfuncs, dk0)
+        if (al_truthy(xa_air_m4b_rmv_any_p(hfuncs)) and (not al_truthy(xa_air_m4b_any_raw_mv_p(hfuncs))))
+        else hfuncs
+    )
+    wcr = xa_air_wproof_certify_fns_opt(hfuncs0, dk0)
     data_kinds = tail(wcr)
     kd_ctx = xa_air_opt_kd_collect_seeds(head(wcr), mod_data)
     ptw = (
@@ -1339,7 +1358,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
         if (al_truthy(xa_cmod_o2_p(cmod0)) and (prof is None))
         else [head(wcr), None, None]
     )
-    reg_fns = (hfuncs if (nth(2, ptw) is None) else xa_append_fast(hfuncs, nth(2, ptw)))
+    reg_fns = (hfuncs0 if (nth(2, ptw) is None) else xa_append_fast(hfuncs0, nth(2, ptw)))
     fn_lbl_map1 = xa_air_reg_lifted_lams_loop(reg_fns, fn_lbl_map0, 0)
     cmod0b = xa_air_emit_lam_clos(reg_fns, fn_lbl_map1, top_fn, cmod0)
     fn_lbl_map = xa_be_x64_fpx_label_map(fn_lbl_map1)
@@ -1361,7 +1380,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
         if (tail(l_sp) is None)
         else xa_append_fast(tail(f_sp), xa_air_pwf_ptw_tag(tail(l_sp), None))
     )
-    hjit = xa_air_m4b_hfuncs_jit_p(hfuncs)
+    hjit = xa_air_m4b_hfuncs_jit_p(hfuncs0)
     bclo_tbl = (None if al_truthy(hjit) else xa_air_rt_bclo_table())
     cmod_bclos0 = (None if al_truthy(hjit) else xa_air_m4b_cmod_bclos_tbl(cmodp, bclo_tbl))
     pre_jit_p = (hjit if al_truthy(hjit) else xa_air_m4b_any_full_runtime_ref_p(cmod_bclos0))
@@ -1372,7 +1391,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     u_weighted = (
         xa_air_weight_hfns_loop(u_hfns, None)
         if al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds))
-        else xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, {}), None)
+        else xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs0, {}), None)
     )
     u_chunks = xa_air_lpt_partition(u_weighted, nchunks)
     k_user = xa_list_len(u_chunks)
@@ -1670,23 +1689,103 @@ def xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn):
 def xa_compile_air_m4b_cmod_elf(cmod, prof):
     return xa_compile_air_m4b_cmod_elf_chk(cmod, prof, None)
 
+# Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
+# `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions).
+def xa_air_m4b_o1_opt_single_pass(cmod, plan0, chk):
+    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
+    pk = xa_air_m4b_o1_opt_pick(cmod, plan0, top_fn)
+    final_cmod = nth(0, pk)
+    final_fns = nth(1, pk)
+    data = nth(2, pk)
+    if (xa_list_len(final_fns) >= 64):
+        return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
+    else:
+        _c = xa_air_run_deferred_chk(chk)
+        return xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, True, xa_air_mk_mod("module", data, final_fns, ["target-independent"]))
+
+# Lower once and apply `-O1` strictly trap-free tiny leaf inlining (without shaking helpers or cloning generic local
+# wrappers) plus closed-world in-place `_rmv` `f64` slot unboxing and `raw-mv` promotion. Returns `(cmod fns data)`.
+def xa_air_m4b_o1_opt_pick(cmod, plan0, top_fn):
+    sr = xa_air_l_scan_cmod(cmod, top_fn, None)
+    sigs = (raise_err(tail(sr)) if al_truthy(xa_air_err_p(sr)) else nth(0, tail(sr)))
+    plan = (
+        plan0
+        if al_num_eq(al_len(plan0), 0)
+        else xa_air_m4b_inline_plan_duals(map_keys(plan0), sigs, plan0)
+    )
+    defs = nth(1, tail(sr))
+    pure_clo = xa_air_l_cmod_pure_clo_p(cmod, True)
+    hd = xa_air_m4b_lower_defs_par(defs, sigs, top_fn, pure_clo)
+    fns0 = xa_air_l_tag_mod_locals(head(hd), cmod, top_fn, None)
+    data = tail(hd)
+    kinds = xa_air_opt_h_inline_build_data_kinds(data, {})
+    cands0 = (
+        {}
+        if al_num_eq(al_len(plan), 0)
+        else xa_air_m4b_inline_air_candidates(fns0, plan, sigs, kinds, xa_air_l_build_fn_map(fns0, {}), {})
+    )
+    cp = (
+        cons({}, {})
+        if al_num_eq(al_len(cands0), 0)
+        else xa_air_m4b_o1_leaf_cands(map_keys(cands0), cands0, plan, {}, {})
+    )
+    cands = head(cp)
+    micro = tail(cp)
+    fns1 = (
+        fns0
+        if al_num_eq(al_len(cands), 0)
+        else (
+            lambda thin:
+                (
+                    lambda room:
+                        (
+                            lambda p1:
+                                (
+                                    lambda p2:
+                                        (xa_air_m4b_f64_clean_changed(fns0, nth(0, p2), kinds, None) if al_truthy(nth(2, p2)) else fns0)
+                                )((
+                                        p1
+                                        if al_num_eq(al_len(micro), 0)
+                                        else xa_air_m4b_thin_pass(nth(0, p1), micro, xa_air_m4b_name_set(map_keys(micro), {}), None, nth(1, p1), nth(2, p1), None)
+                                    ))
+                        )(xa_air_m4b_thin_pass(fns0, cands, thin, True, room, None, None))
+                )(al_wrap((al_wrap((15 * al_wrap((xa_air_m4b_fns_insts(fns0, 0) + 200)))) // 1000)))
+        )(xa_air_m4b_name_set(map_keys(cands), {}))
+    )
+    fns1b = (
+        xa_air_opt_h_inline_local_fns(fns1, map_put(kinds, sym("keep-frames"), True))
+        if (xa_list_len(fns1) < 64)
+        else fns1
+    )
+    fns2 = xa_air_ipa_plist_mod(xa_air_m4b_o1_unbox_rmv_fns(fns1b, kinds), kinds)
+    return [cmod, fns2, data]
+
 # `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
 # the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 # frontend has already checked the whole program against its grant, and every inlinee is capability-free
 # (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 # !caps: (!jit !try)
 def xa_compile_air_m4b_cmod_elf_chk(cmod, prof, chk):
-    enabled = (
+    o2 = xa_cmod_o2_p(cmod)
+    can_opt = (
+        al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and
+        al_bool((not al_truthy(xa_air_m4b_no_inline_p(cmod, prof))))
+    )
+    n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod)) + xa_list_len(xa_cmod_xcmtops(cmod))))
+    o1_small_p = (
         (
-            al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and
-            al_bool((not al_truthy(xa_air_m4b_no_inline_p(cmod, prof))))
+            (al_bool((n_f0 < 64)) and al_bool((not al_truthy(xa_air_m4b_pre_jit_p(cmod)))))
+            if al_truthy(can_opt)
+            else None
         )
-        if al_truthy(xa_cmod_o2_p(cmod))
+        if (not al_truthy(o2))
         else None
     )
-    plan = (xa_air_m4b_inline_plan(cmod) if al_truthy(enabled) else {})
-    if (al_len(plan) > 0):
+    plan = (xa_air_m4b_inline_plan(cmod) if (al_truthy(o2) and al_truthy(can_opt)) else (xa_air_m4b_o1_inline_plan(cmod) if al_truthy(o1_small_p) else {}))
+    if (al_truthy(o2) and (al_len(plan) > 0)):
         return xa_air_m4b_o2_inline_single_pass(cmod, plan, chk)
+    elif (al_truthy(o1_small_p) and ((al_len(plan) > 0) or al_truthy(xa_air_m4b_o1_has_rmv_p(cmod)))):
+        return xa_air_m4b_o1_opt_single_pass(cmod, plan, chk)
     else:
         return xa_compile_air_m4b_cmod_elf_plan(cmod, prof, chk)
 
@@ -1744,9 +1843,43 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
             id0 = xa_cmod_xcmid(cmodp)
             bclo_tbl = (None if al_truthy(pre_jit_p) else xa_air_rt_bclo_table())
             target = xa_air_ra_target_x64()
-            wopts = [pre_jit_p, prof, inline_p, xa_air_l_cmod_pure_clo_p(cmod0, True), bclo_tbl, target]
+            pure_clo = xa_air_l_cmod_pure_clo_p(cmod0, True)
             nchunks = xa_air_choose_nchunks(xa_list_len(defs), pre_jit_p)
-            u_chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
+            o1_par_p = (
+                al_bool((not al_truthy(xa_cmod_o2_p(cmod0)))) and
+                (al_bool((sb is None)) and (al_bool((no_inl is None)) and al_bool((not al_truthy(pre_jit_p)))))
+            )
+            o1_prep = (
+                xa_air_m4b_o1_par_prep(cmod0, fn_sigs, defs, top_defs, top_fn, pure_clo, nchunks)
+                if al_truthy(o1_par_p)
+                else None
+            )
+            u_chunks = (
+                xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), nchunks)
+                if (o1_prep is None)
+                else nth(0, o1_prep)
+            )
+            has_rc = (nth(1, o1_prep) if (not (o1_prep is None)) else None)
+            o1_std_ctx = (
+                [nth(2, o1_prep), nth(3, o1_prep), nth(4, o1_prep), None, None]
+                if ((not (o1_prep is None)) and (al_len(nth(2, o1_prep)) > 0))
+                else None
+            )
+            o1_rmv_ctx = (
+                [nth(2, o1_prep), nth(3, o1_prep), nth(4, o1_prep), True, nth(5, o1_prep)]
+                if al_truthy(has_rc)
+                else None
+            )
+            wopts = (
+                [pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target]
+                if (o1_std_ctx is None)
+                else [pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target, o1_std_ctx]
+            )
+            wopts_rc = (
+                wopts
+                if (o1_rmv_ctx is None)
+                else [pre_jit_p, prof, inline_p, pure_clo, bclo_tbl, target, o1_rmv_ctx]
+            )
             k_user = xa_list_len(u_chunks)
             if al_truthy(pre_jit_p):
                 u_tasks = xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, sym("def"), None)
@@ -1770,7 +1903,14 @@ def xa_compile_air_m4b_cmod_elf_plan(cmod0, prof, chk):
                 )
                 return xa_air_m4b_finish_unified_jit(cmodp, top_fn, u_tasks, top_task, k_user, id0, chk)
             else:
-                u_tasks = xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None)
+                u_tasks = (
+                    cons(
+                        [0, (id0 + 10000000), 1000000, head(u_chunks), cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts_rc],
+                        xa_air_m4b_mk_def_tasks(tail(u_chunks), 1, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None)
+                    )
+                    if al_truthy(has_rc)
+                    else xa_air_m4b_mk_def_tasks(u_chunks, 0, id0, cmodw, fn_sigs, fn_lbl_map0, top_fn, wopts, None, None)
+                )
                 has_top = al_bool((not (top_defs is None)))
                 all_tasks = xa_air_list_to_vec(
                     (
