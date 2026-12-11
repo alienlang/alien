@@ -3118,6 +3118,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "lib-cold-attach-syscall",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 

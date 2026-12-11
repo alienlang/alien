@@ -3850,6 +3850,14 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
       env,
       wd,
       int64_t{180}
+    ),
+    xrt_cmd_job(
+      "lib-cold-attach-syscall",
+      "",
+      xrt_aln_script(repo, "tests/multi_target/lib_cold_attach_syscall_test.aln", nullptr),
+      env,
+      wd,
+      int64_t{180}
     )
   );
 }
