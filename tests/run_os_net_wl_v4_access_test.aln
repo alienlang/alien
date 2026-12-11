@@ -485,6 +485,24 @@
     acc
     (mk-init-ops (fx- n 1) (cons (wlp1/make-wlinitop n 1) acc))))
 
+;; Construct n ascending WlanProfRow records for WV1 count-cap regression testing.
+(def- mk-wlan-rows ((n i64) (acc (list wlp1/WlanProfRow))) -> (list wlp1/WlanProfRow)
+  (if (fx<= n 0)
+    acc
+    (mk-wlan-rows (fx- n 1) (cons (wlp1/make-wlanprofrow n 1 1 2 1 "a") acc))))
+
+;; Construct n dense WlanProfExt records for WV1 count-cap regression testing.
+(def- mk-wlan-exts ((n i64) (acc (list wlp2/WlanProfExt))) -> (list wlp2/WlanProfExt)
+  (if (fx<= n 0)
+    acc
+    (mk-wlan-exts (fx- n 1) (cons (wlp2/make-wlanprofext (fx- n 1) (if (fx= n 1) 3 0) 0 0) acc))))
+
+;; Construct n ascending WwanApnRow records for WV1 count-cap regression testing.
+(def- mk-wwan-rows ((n i64) (acc (list wlp1/WwanApnRow))) -> (list wlp1/WwanApnRow)
+  (if (fx<= n 0)
+    acc
+    (mk-wwan-rows (fx- n 1) (cons (wlp1/make-wwanapnrow n 1 1 1 0 310 260 3 "a" 100) acc))))
+
 ;; BugSwarm R390 regression tests: oversized firmware init-ops and multi-table (> 520 B) policies
 ;; must fail closed with out[510..512) == 0 without trapping or overwriting out[508..510).
 (def- test-aoswl1-v2-buf-r390-overflow () -> bool !io
@@ -550,6 +568,41 @@
                      (list (wlp2/make-wlradioext 0 65536) (wlp2/make-wlradioext 1 0))
                      nil (list (wlp2/make-wlanprofext 0 259 257 65537))))
          ((o-badext !u8-vec) (wlp2/os-wl-policy-v2-encode-buf! p-badext (u8-vec-make 520 0)))
+         ;; WV1 & WV15 wire validator regressions: reject n_wlan > 32, n_wwan > 8, n_fw > 16, n_init_ops == 0,
+         ;; failover primary_priority == 0, and failover_enabled == 0 with nonzero failover IDs/priorities/unauth flag.
+         (w-nw33 (res/ok-val (wlp2/os-wl-policy-v2-encode
+                   (wlp2/make-wlpolicyv2
+                     (wlp1/make-wlpolicy 1 0 (list r0) nil (mk-wlan-rows 33 nil) nil nil nil)
+                     1 1 0 0 0 0 (list (wlp2/make-wlradioext 0 0)) nil (mk-wlan-exts 33 nil)))))
+         (uv-nw33 (u8-vec-copy-str (u8-vec-make (len w-nw33) 0) 0 w-nw33))
+         (w-nww9 (res/ok-val (wlp2/os-wl-policy-v2-encode
+                   (wlp2/make-wlpolicyv2
+                     (wlp1/make-wlpolicy 1 0 (list r0) nil nil nil nil (mk-wwan-rows 9 nil))
+                     1 1 0 0 0 0 (list (wlp2/make-wlradioext 0 0)) nil nil))))
+         (uv-nww9 (u8-vec-copy-str (u8-vec-make (len w-nww9) 0) 0 w-nww9))
+         (w-ppr0 (res/ok-val (wlp2/os-wl-policy-v2-encode
+                   (wlp2/make-wlpolicyv2
+                     (wlp1/make-wlpolicy 1 0 (list r0) nil (list w0) nil nil nil)
+                     4 1 1 2 0 1 (list (wlp2/make-wlradioext 0 0)) nil (list (wlp2/make-wlanprofext 0 0 0 0))))))
+         (uv-ppr0 (u8-vec-copy-str (u8-vec-make (len w-ppr0) 0) 0 w-ppr0))
+         (w-fo0-nz (res/ok-val (wlp2/os-wl-policy-v2-encode
+                     (wlp2/make-wlpolicyv2
+                       (wlp1/make-wlpolicy 1 0 (list r0) nil (list w0) nil nil nil)
+                       0 1 1 2 10 20 (list (wlp2/make-wlradioext 0 0)) nil (list (wlp2/make-wlanprofext 0 0 0 0))))))
+         (uv-fo0-nz (u8-vec-copy-str (u8-vec-make (len w-fo0-nz) 0) 0 w-fo0-nz))
+         (w-fo0-unauth (res/ok-val (wlp2/os-wl-policy-v2-encode
+                         (wlp2/make-wlpolicyv2
+                           (wlp1/make-wlpolicy 1 0 (list r0) nil (list w0) nil nil nil)
+                           8 1 0 0 0 0 (list (wlp2/make-wlradioext 0 0)) nil (list (wlp2/make-wlanprofext 0 0 0 0))))))
+         (uv-fo0-unauth (u8-vec-copy-str (u8-vec-make (len w-fo0-unauth) 0) 0 w-fo0-unauth))
+         (fw-ops0 (wlp1/make-wlfwrow (wlp1/wlfwrow-radio-id fw0) (wlp1/wlfwrow-fw-id fw0)
+                                     (wlp1/wlfwrow-fw-mode fw0) (wlp1/wlfwrow-max-bytes fw0)
+                                     (wlp1/wlfwrow-sha256 fw0) nil))
+         (w-ops0 (res/ok-val (wlp2/os-wl-policy-v2-encode
+                   (wlp2/make-wlpolicyv2
+                     (wlp1/make-wlpolicy 1 0 (list r0) (list fw-ops0) nil nil nil nil)
+                     1 1 0 0 0 0 (list (wlp2/make-wlradioext 0 0)) nil nil))))
+         (uv-ops0 (u8-vec-copy-str (u8-vec-make (len w-ops0) 0) 0 w-ops0))
          (ok (chk (and (fx= (u8-vec-u16-at o-rfk 510) 0)
                        (fx= (u8-vec-u16-at o-cls 510) 0)
                        (fx= (u8-vec-u16-at o-v4f 510) 0)
@@ -558,8 +611,14 @@
                        (fx> owe4-len 0)
                        (fx= (wlp2/os-wl-policy-v2-validate-wire-buf o-owe4 owe4-len) owe4-len)
                        (fx= (u8-vec-u16-at o-badext 510) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf uv-nw33 (len w-nw33)) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf uv-nww9 (len w-nww9)) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf uv-ppr0 (len w-ppr0)) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf uv-fo0-nz (len w-fo0-nz)) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf uv-fo0-unauth (len w-fo0-unauth)) 0)
+                       (fx= (wlp2/os-wl-policy-v2-validate-wire-buf uv-ops0 (len w-ops0)) 0)
                        (fx> (len (wlp1/wlanprofrow-ssid w0)) 0) (fx> (len (wlp1/wwanapnrow-apn ww0)) 0))
-                  "R390+R416 hostile scalar widths, default v2, fw_id=0 & standalone IPv4 OWE v2 tail parity OK" ok)))
+                  "R390+R416 hostile scalar widths, default v2, fw_id=0, standalone IPv4 OWE & WV1/WV15 wire bounds OK" ok)))
     ok))
 
 ;; CLI entrypoint for Wave awl-v4-0 verification gate.
