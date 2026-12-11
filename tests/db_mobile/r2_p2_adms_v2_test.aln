@@ -874,7 +874,47 @@
                      (not (null (vv/vblkresult-corrupt-id gr)))))))))
     (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej interior-rej)))
 
-;; Main entrypoint: return 0 when all 6 groups pass, else 1-based failing group index.
+;; Group 7: Wave M5 single-session vv-lookup-row-span / vv-bsearch-exact-i61 / vv-bsearch-lower-i61 parity,
+;; forked-cache non-aliasing, partial-progress preservation on block CRC flip, and zero-alloc warm hit.
+(def- g7-m5-session-lookup-and-fork-safety () -> bool
+  (let* ((mt (mk-table 1 (val/SyncLocal)))
+         (pad (rep-str "x" 512 (strbuf-new 512)))
+         (rows (mk-rows 1 260 pad nil))
+         (pr0 (mk-adms-v2-seg (list mt) 1 rows 1 1))
+         (seg (car pr0)) (mcrc (cdr pr0))
+         (eb (ext-bytes-from-str seg))
+         (vc0 (vv/vv-cache-new 88))
+         (ro (rsv/row-seg-open-adms-ext-lazy eb "seg-1-0.adms" mcrc t vc0)))
+    (match (vv/vblkresult-val ro)
+      ((res/Err _) nil)
+      ((res/Ok hvw)
+       (let* ((vw (cdr hvw)) (vv0 (rsv/rowsegview-vv vw))
+              (td (rsv/row-seg-find-table vw 1))
+              (vc1 (vv/vblkresult-vcache ro)))
+         (if (null td)
+           nil
+           (bind (idx1 o0 o1 ok1 vc2 d1 cid1) (rsv/row-seg-prepare-get-vcache vw 1 250 vc1)
+             ;; Second lookup on same PK with vc2 MUST be warm (dirty == nil)!
+             (bind (idx2 o0b o1b ok2 _vc3 d2 cid2) (rsv/row-seg-prepare-get-vcache vw 1 250 vc2)
+               ;; Forked vc1 MUST NOT see blocks verified in vc2; wrong-owner vc MUST fail with cid == nil!
+               (bind (idx-bad _o0x _o1x ok-bad _vcx d-bad cid-bad)
+                     (rsv/row-seg-prepare-get-vcache vw 1 250 (vv/vv-cache-new 999))
+                 ;; Flip byte in block 2 (payload offset 140000 -> file offset 140080) -> fails with non-nil cid!
+                 (let* ((bad-eb (ext-bytes-from-str (flip-at seg 140080)))
+                        (r-bad (rsv/row-seg-open-adms-ext-lazy bad-eb "seg-1-0.adms" mcrc t (vv/vv-cache-new 89))))
+                   (match (vv/vblkresult-val r-bad)
+                     ((res/Err _) nil)
+                     ((res/Ok hbad)
+                      (let ((bvw (cdr hbad)) (bvc1 (vv/vblkresult-vcache r-bad)))
+                        (bind (_ic _o0c _o1c ok-c _vc-c _dc cid-c) (rsv/row-seg-prepare-get-vcache bvw 1 255 bvc1)
+                          (and ok1 (fx= idx1 249) d1 (null cid1) (fx> o1 o0)
+                               ok2 (fx= idx2 249) (fx= o0b o0) (fx= o1b o1) (not d2) (null cid2)
+                               (not ok-bad) (fx= idx-bad -1) (not d-bad) (null cid-bad)
+                               (not ok-c) (not (null cid-c))
+                               (not (vv/vv-cache-block-verified-p vv0 vc1 2))
+                               (vv/vv-cache-block-verified-p vv0 vc2 2))))))))))))))))
+
+;; Main entrypoint: return 0 when all 7 groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-envelope-and-caps)) 1)
@@ -883,4 +923,5 @@
     ((not (g4-lazy-p5-pivot-bisect)) 4)
     ((not (g5-lifecycle-quarantine-and-action30)) 5)
     ((not (g6-lean-adms-v2-fixture-parity)) 6)
+    ((not (g7-m5-session-lookup-and-fork-safety)) 7)
     (t 0)))

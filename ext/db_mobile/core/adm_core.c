@@ -3274,13 +3274,17 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
 
     AdmStoreHandle *h = &db->store_h;
     AdmBuf body;
-    abuf_init(&body, 140000u);
+    abuf_init(&body, 66000u);
     char (*req_files)[64] = NULL;
+    uint32_t req_files_cap = 0u;
     uint8_t *resp = NULL;
     size_t rlen = 0u;
     AdmMvCur cur;
 
-    /* 1. OP-OPEN-SELECT (op=2): [slot0, slot1] (reusing already-read manifest slots from open classification). */
+    /* 1. OP-OPEN-SELECT (op=2): [slot0, slot1] (reusing already-read manifest slots from open classification).
+     * When unsealed headers unambiguously pick a strictly higher-generation slot, send only the winner first
+     * (65.6 KiB stays below glibc's 128 KiB mmap threshold, eliminating 68 temp mmap minor faults & half the
+     * Alien GC decode copy); if the engine rejects it semantically, retry immediately with both [s0, s1]. */
     uint64_t seal_cut_lsn = 0u;
     uint64_t seal_durable_frontier = 0u;
     uint16_t slot0_r1 = 0u, slot1_r1 = 0u;
@@ -3331,9 +3335,35 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
             }
             if (n0 == ADM_ADMN_SLOT_BYTES) slot0_r1 = adm_get_le16(s0 + 18u);
             if (n1 == ADM_ADMN_SLOT_BYTES) slot1_r1 = adm_get_le16(s1 + 18u);
+            AdmSlotHeader sh0, sh1;
+            bool ok0 = (n0 == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(s0, n0, &sh0) == ADM_OK);
+            bool ok1 = (n1 == ADM_ADMN_SLOT_BYTES && adm_admn_slot_header(s1, n1, &sh1) == ADM_OK);
+            bool sent_single = false;
             mv_put_list(&body, 2u);
-            mv_put_bytes(&body, s0, n0);
-            mv_put_bytes(&body, s1, n1);
+            if ((ok0 && !ok1) || (ok0 && ok1 && sh0.generation > sh1.generation)) {
+                mv_put_bytes(&body, s0, n0);
+                mv_put_bytes(&body, (const uint8_t *)"", 0u);
+                sent_single = true;
+            } else if ((ok1 && !ok0) || (ok0 && ok1 && sh1.generation > sh0.generation)) {
+                mv_put_bytes(&body, (const uint8_t *)"", 0u);
+                mv_put_bytes(&body, s1, n1);
+                sent_single = true;
+            } else {
+                mv_put_bytes(&body, s0, n0);
+                mv_put_bytes(&body, s1, n1);
+            }
+            st = engine_send_op(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
+            if (st != ADM_OK && st != ADM_ERR_POISONED && sent_single) {
+                /* Higher-generation slot failed semantic admn-decode; retry with both slots for fallback parity. */
+                body.len = 0u;
+                body.oom = false;
+                mv_put_list(&body, 2u);
+                mv_put_bytes(&body, s0, n0);
+                mv_put_bytes(&body, s1, n1);
+                st = engine_send_op(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
+            }
+            free(s0);
+            free(s1);
         } else {
             int64_t kr = 0;
             st = seal_op_keyring_open(shell, seal_cfg, &kr);
@@ -3397,16 +3427,17 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
                 mv_put_bytes(&body, unsealed_slot, ADM_ADMN_SLOT_BYTES);
             }
             free(mout);
-        }
-        if (seal_cfg == NULL) {
-            free(s0);
-            free(s1);
+            st = engine_send_op(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
         }
     }
-    st = engine_send_op(shell, eh, ADM_OP_OPEN_SELECT, &body, &resp, &rlen, &cur);
-    /* Release the 140 KiB manifest-select request buffer immediately to trim open peak RSS. */
-    abuf_free(&body);
-    abuf_init(&body, 4096u);
+    /* Release oversized request buffer if fallback grew > 70 KiB; otherwise reuse in place. */
+    if (body.cap > 70000u) {
+        abuf_free(&body);
+        abuf_init(&body, 4096u);
+    } else {
+        body.len = 0u;
+        body.oom = false;
+    }
     if (st != ADM_OK) {
         goto fail_open;
     }
@@ -3520,21 +3551,37 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     resp = NULL;
 
     /* 3. OP-INSPECT (op=4): [dir_files, [], 64], plus suspect higher-log continuation if any. */
-    char fnames[256][64];
-    size_t fcnt = 0u;
-    st = (int32_t)adm_store_handle_list_engine_files(h, fnames, 256u, &fcnt);
-    if (st != ADM_OK) {
-        goto fail_open;
+    {
+        char fnames_small[32][64];
+        char (*fnames_heap)[64] = NULL;
+        char (*fnames_use)[64] = fnames_small;
+        size_t fcnt = 0u;
+        st = (int32_t)adm_store_handle_list_engine_files(h, fnames_small, 32u, &fcnt);
+        if (st == ADM_ERR_CAPACITY_EXCEEDED) {
+            fnames_heap = (char (*)[64])malloc(512u * 64u);
+            if (fnames_heap == NULL) {
+                st = ADM_ERR_CAPACITY_EXCEEDED;
+                goto fail_open;
+            }
+            fnames_use = fnames_heap;
+            fcnt = 0u;
+            st = (int32_t)adm_store_handle_list_engine_files(h, fnames_heap, 512u, &fcnt);
+        }
+        if (st != ADM_OK) {
+            free(fnames_heap);
+            goto fail_open;
+        }
+        body.len = 0u;
+        body.oom = false;
+        mv_put_list(&body, 3u);
+        mv_put_list(&body, (uint32_t)fcnt);
+        for (size_t i = 0; i < fcnt; i++) {
+            mv_put_str(&body, fnames_use[i]);
+        }
+        free(fnames_heap);
+        mv_put_list(&body, 0u);
+        mv_put_int(&body, 64);
     }
-    body.len = 0u;
-    body.oom = false;
-    mv_put_list(&body, 3u);
-    mv_put_list(&body, (uint32_t)fcnt);
-    for (size_t i = 0; i < fcnt; i++) {
-        mv_put_str(&body, fnames[i]);
-    }
-    mv_put_list(&body, 0u);
-    mv_put_int(&body, 64);
     st = engine_send_op(shell, eh, ADM_OP_INSPECT, &body, &resp, &rlen, &cur);
     if (st != ADM_OK) {
         goto fail_open;
@@ -3543,12 +3590,6 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     int64_t max_log_seq = active_log_seq;
     int64_t max_ckpt_id = 0;
     bool inspect_has_more = false;
-    req_files = (char (*)[64])calloc(512u, 64u);
-    if (req_files == NULL) {
-        free(resp);
-        st = ADM_ERR_CAPACITY_EXCEEDED;
-        goto fail_open;
-    }
     uint32_t req_cnt = 0u;
     for (int round = 0; round < 16; round++) {
         uint32_t cnt = 0u, susp_cnt = 0u;
@@ -3570,6 +3611,16 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
             free(resp);
             st = ADM_ERR_CAPACITY_EXCEEDED;
             goto fail_open;
+        }
+        if (req_cnt > req_files_cap) {
+            char (*nr)[64] = (char (*)[64])realloc(req_files, (size_t)req_cnt * 64u);
+            if (nr == NULL) {
+                free(resp);
+                st = ADM_ERR_CAPACITY_EXCEEDED;
+                goto fail_open;
+            }
+            req_files = nr;
+            req_files_cap = req_cnt;
         }
         for (uint32_t i = 0; i < req_cnt; i++) {
             const uint8_t *sp = NULL;
@@ -3990,13 +4041,15 @@ static int32_t adm_db_open_impl(AdmShell *shell, const char *db_name, int32_t re
     free(req_files);
     req_files = NULL;
 
-    /* 5. OP-OPEN-END (op=6): [new_log_seq, 8-byte salt] */
+    /* 5. OP-OPEN-END (op=6): [new_log_seq, 8-byte salt] (skip getrandom on non-mutating read-only opens). */
     {
         uint64_t next_seq = (max_log_seq > 0) ? ((uint64_t)max_log_seq + 1u) : 2u;
-        uint8_t nsalt[8];
-        st = adm_shell_random_bytes(nsalt, sizeof(nsalt));
-        if (st != ADM_OK) {
-            goto fail_open;
+        uint8_t nsalt[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        if (h->writable) {
+            st = adm_shell_random_bytes(nsalt, sizeof(nsalt));
+            if (st != ADM_OK) {
+                goto fail_open;
+            }
         }
         body.len = 0u;
         body.oom = false;
