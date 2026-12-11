@@ -808,4 +808,182 @@ def game_audio_guard_au_clamp_bpm (__xal_var_bpm : AVal) : AVal :=
 @[simp] def game_audio_guard_au_clamp_bpm_typed (__xal_var_bpm : Int) : Int :=
   (if _h : (aFxWrap __xal_var_bpm) < (aFxWrap 60) then 60 else (if _h : (aFxWrap __xal_var_bpm) > (aFxWrap 220) then 220 else __xal_var_bpm))
 
+/-- Alien type: Int -/
+def game_cam3d_guard_g9_max_bank_mrad : AVal :=
+  (aRet61 (AVal.int 620))
+
+def game_cam3d_guard_g9_max_bank_mrad_int : Int :=
+  620
+
+@[simp] def game_cam3d_guard_g9_max_bank_mrad_typed : Int :=
+  620
+
+/-- Alien type: Int -/
+def game_cam3d_guard_g9_ring_near_mm : AVal :=
+  (aRet61 (AVal.int 850))
+
+def game_cam3d_guard_g9_ring_near_mm_int : Int :=
+  850
+
+@[simp] def game_cam3d_guard_g9_ring_near_mm_typed : Int :=
+  850
+
+/-- Alien type: Int -/
+def game_cam3d_guard_g9_max_canyon_slices : AVal :=
+  (aRet61 (AVal.int 16))
+
+def game_cam3d_guard_g9_max_canyon_slices_int : Int :=
+  16
+
+@[simp] def game_cam3d_guard_g9_max_canyon_slices_typed : Int :=
+  16
+
+/-- Alien type: (b : Int) -> Int -/
+def game_cam3d_guard_g9_clamp_bank_mrad (__xal_var_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_b) (aRet61 (if aTruth (aFxLt __xal_var_b (AVal.int (-620))) then (AVal.int (-620)) else (if aTruth (aFxGt __xal_var_b (AVal.int 620)) then (AVal.int 620) else __xal_var_b))))
+
+def game_cam3d_guard_g9_clamp_bank_mrad_int (__xal_var_b : Int) : Int :=
+  (if (aFxWrap __xal_var_b) < (aFxWrap (-620)) then (-620) else (if (aFxWrap __xal_var_b) > (aFxWrap 620) then 620 else __xal_var_b))
+
+@[simp] def game_cam3d_guard_g9_clamp_bank_mrad_typed (__xal_var_b : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_b) < (aFxWrap (-620)) then (-620) else (if _h : (aFxWrap __xal_var_b) > (aFxWrap 620) then 620 else __xal_var_b))
+
+/-- Alien type: (b : Int) -> Int -/
+def game_cam3d_guard_g9_clamp_boost_permille (__xal_var_b : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_b) (aRet61 (if aTruth (aFxLt __xal_var_b (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_b (AVal.int 1000)) then (AVal.int 1000) else __xal_var_b))))
+
+def game_cam3d_guard_g9_clamp_boost_permille_int (__xal_var_b : Int) : Int :=
+  (if (aFxWrap __xal_var_b) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_b) > (aFxWrap 1000) then 1000 else __xal_var_b))
+
+@[simp] def game_cam3d_guard_g9_clamp_boost_permille_typed (__xal_var_b : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_b) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_b) > (aFxWrap 1000) then 1000 else __xal_var_b))
+
+/-- Alien type: (c : Int) -> Int -/
+def game_cam3d_guard_g9_clamp_combo (__xal_var_c : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_c) (aRet61 (if aTruth (aFxLt __xal_var_c (AVal.int 1)) then (AVal.int 1) else (if aTruth (aFxGt __xal_var_c (AVal.int 12)) then (AVal.int 12) else __xal_var_c))))
+
+def game_cam3d_guard_g9_clamp_combo_int (__xal_var_c : Int) : Int :=
+  (if (aFxWrap __xal_var_c) < (aFxWrap 1) then 1 else (if (aFxWrap __xal_var_c) > (aFxWrap 12) then 12 else __xal_var_c))
+
+@[simp] def game_cam3d_guard_g9_clamp_combo_typed (__xal_var_c : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_c) < (aFxWrap 1) then 1 else (if _h : (aFxWrap __xal_var_c) > (aFxWrap 12) then 12 else __xal_var_c))
+
+/-- Alien type: (z_mm : Int) -> Bool -/
+def game_cam3d_guard_g9_ring_visible_p (__xal_var_z_45_mm : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_z_45_mm) (if aTruth (aFxGe __xal_var_z_45_mm (AVal.int 850)) then (aFxLe __xal_var_z_45_mm (AVal.int 60000)) else AVal.nil))
+
+@[simp] def game_cam3d_guard_g9_ring_visible_p_typed (__xal_var_z_45_mm : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_z_45_mm) >= (aFxWrap 850))) && (decide ((aFxWrap __xal_var_z_45_mm) <= (aFxWrap 60000))))
+
+/-- Alien type: (r : Int) -> Int -/
+def game_cam3d_guard_g9_clamp_ring_rad_mm (__xal_var_r : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_r) (aRet61 (if aTruth (aFxLt __xal_var_r (AVal.int 750)) then (AVal.int 750) else (if aTruth (aFxGt __xal_var_r (AVal.int 1800)) then (AVal.int 1800) else __xal_var_r))))
+
+def game_cam3d_guard_g9_clamp_ring_rad_mm_int (__xal_var_r : Int) : Int :=
+  (if (aFxWrap __xal_var_r) < (aFxWrap 750) then 750 else (if (aFxWrap __xal_var_r) > (aFxWrap 1800) then 1800 else __xal_var_r))
+
+@[simp] def game_cam3d_guard_g9_clamp_ring_rad_mm_typed (__xal_var_r : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_r) < (aFxWrap 750) then 750 else (if _h : (aFxWrap __xal_var_r) > (aFxWrap 1800) then 1800 else __xal_var_r))
+
+/-- Alien type: (k : Int) -> Int -/
+def game_cam3d_guard_g9_clamp_canyon_slices (__xal_var_k : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_k) (aRet61 (if aTruth (aFxLt __xal_var_k (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_k (AVal.int 16)) then (AVal.int 16) else __xal_var_k))))
+
+def game_cam3d_guard_g9_clamp_canyon_slices_int (__xal_var_k : Int) : Int :=
+  (if (aFxWrap __xal_var_k) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_k) > (aFxWrap 16) then 16 else __xal_var_k))
+
+@[simp] def game_cam3d_guard_g9_clamp_canyon_slices_typed (__xal_var_k : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_k) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_k) > (aFxWrap 16) then 16 else __xal_var_k))
+
+/-- Alien type: (n : Int) -> Bool -/
+def game_cam3d_guard_g9_particle_budget_ok_p (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (if aTruth (aFxGe __xal_var_n (AVal.int 0)) then (aFxLe __xal_var_n (AVal.int 64)) else AVal.nil))
+
+@[simp] def game_cam3d_guard_g9_particle_budget_ok_p_typed (__xal_var_n : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_n) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_n) <= (aFxWrap 64))))
+
+/-- Alien type: Int -/
+def game_lockstep_guard_g10_ring_cap : AVal :=
+  (aRet61 (AVal.int 16))
+
+def game_lockstep_guard_g10_ring_cap_int : Int :=
+  16
+
+@[simp] def game_lockstep_guard_g10_ring_cap_typed : Int :=
+  16
+
+/-- Alien type: Int -/
+def game_lockstep_guard_g10_max_replay_ticks : AVal :=
+  (aRet61 (AVal.int 300))
+
+def game_lockstep_guard_g10_max_replay_ticks_int : Int :=
+  300
+
+@[simp] def game_lockstep_guard_g10_max_replay_ticks_typed : Int :=
+  300
+
+/-- Alien type: (tick : Int) -> Int -/
+def game_lockstep_guard_g10_ring_slot (__xal_var_tick : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tick) (aRet61 (aFxMod (if aTruth (aFxLt __xal_var_tick (AVal.int 0)) then (AVal.int 0) else __xal_var_tick) (AVal.int 16))))
+
+def game_lockstep_guard_g10_ring_slot_int (__xal_var_tick : Int) : Int :=
+  (aFxModInt (if (aFxWrap __xal_var_tick) < (aFxWrap 0) then 0 else __xal_var_tick) 16)
+
+@[simp] def game_lockstep_guard_g10_ring_slot_typed (__xal_var_tick : Int) : Int :=
+  (aFxModInt (if _h : (aFxWrap __xal_var_tick) < (aFxWrap 0) then 0 else __xal_var_tick) 16)
+
+/-- Alien type: (n : Int) -> Int -/
+def game_lockstep_guard_g10_replay_wire_bytes (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (aRet61 (aFxAdd (AVal.int 8) (aFxMul __xal_var_n (AVal.int 10)))))
+
+def game_lockstep_guard_g10_replay_wire_bytes_int (__xal_var_n : Int) : Int :=
+  (aFxAddInt 8 (aFxMulInt __xal_var_n 10))
+
+@[simp] def game_lockstep_guard_g10_replay_wire_bytes_typed (__xal_var_n : Int) : Int :=
+  (aFxAddInt 8 (aFxMulInt __xal_var_n 10))
+
+/-- Alien type: (n : Int) -> (bytes : Int) -> Bool -/
+def game_lockstep_guard_g10_replay_len_valid_p (__xal_var_n : AVal) (__xal_var_bytes : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (aGuard (aIn61 __xal_var_bytes) (if aTruth (aFxGe __xal_var_n (AVal.int 0)) then (if aTruth (aFxLe __xal_var_n (AVal.int 300)) then (aFxEq __xal_var_bytes (game_lockstep_guard_g10_replay_wire_bytes __xal_var_n)) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_lockstep_guard_g10_replay_len_valid_p_typed (__xal_var_n : Int) (__xal_var_bytes : Int) : Bool :=
+  (if _h : (aFxWrap __xal_var_n) >= (aFxWrap 0) then (if _h : (aFxWrap __xal_var_n) <= (aFxWrap 300) then (decide ((aFxWrap __xal_var_bytes) = (aFxWrap (game_lockstep_guard_g10_replay_wire_bytes_typed __xal_var_n)))) else false) else false)
+
+/-- Alien type: (dt : Int) -> Int -/
+def game_lockstep_guard_g10_clamp_dt_us (__xal_var_dt : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_dt) (aRet61 (if aTruth (aFxLt __xal_var_dt (AVal.int 1000)) then (AVal.int 1000) else (if aTruth (aFxGt __xal_var_dt (AVal.int 50000)) then (AVal.int 50000) else __xal_var_dt))))
+
+def game_lockstep_guard_g10_clamp_dt_us_int (__xal_var_dt : Int) : Int :=
+  (if (aFxWrap __xal_var_dt) < (aFxWrap 1000) then 1000 else (if (aFxWrap __xal_var_dt) > (aFxWrap 50000) then 50000 else __xal_var_dt))
+
+@[simp] def game_lockstep_guard_g10_clamp_dt_us_typed (__xal_var_dt : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_dt) < (aFxWrap 1000) then 1000 else (if _h : (aFxWrap __xal_var_dt) > (aFxWrap 50000) then 50000 else __xal_var_dt))
+
+/-- Alien type: (s : Int) -> Int -/
+def game_lockstep_guard_g10_norm_seed (__xal_var_s : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_s) (aRet61 (if aTruth (aFxEq __xal_var_s (AVal.int 0)) then (AVal.int 2049) else __xal_var_s)))
+
+def game_lockstep_guard_g10_norm_seed_int (__xal_var_s : Int) : Int :=
+  (if (aFxWrap __xal_var_s) = (aFxWrap 0) then 2049 else __xal_var_s)
+
+@[simp] def game_lockstep_guard_g10_norm_seed_typed (__xal_var_s : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_s) = (aFxWrap 0) then 2049 else __xal_var_s)
+
+/-- Alien type: (confirmed : Int) -> (current : Int) -> Bool -/
+def game_lockstep_guard_g10_rollback_window_valid_p (__xal_var_confirmed : AVal) (__xal_var_current : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_confirmed) (aGuard (aIn61 __xal_var_current) (if aTruth (aFxGe __xal_var_confirmed (AVal.int 0)) then (if aTruth (aFxGe __xal_var_current __xal_var_confirmed) then (aFxLe (aFxSub __xal_var_current __xal_var_confirmed) (AVal.int 16)) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_lockstep_guard_g10_rollback_window_valid_p_typed (__xal_var_confirmed : Int) (__xal_var_current : Int) : Bool :=
+  (((decide ((aFxWrap __xal_var_confirmed) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_current) >= (aFxWrap __xal_var_confirmed)))) && (decide ((aFxWrap (aFxSubInt __xal_var_current __xal_var_confirmed)) <= (aFxWrap 16))))
+
+/-- Alien type: (w : Int) -> Int -/
+def game_lockstep_guard_g10_pacer_window_clamp (__xal_var_w : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aRet61 (if aTruth (aFxLt __xal_var_w (AVal.int 16)) then (AVal.int 16) else (if aTruth (aFxGt __xal_var_w (AVal.int 240)) then (AVal.int 240) else __xal_var_w))))
+
+def game_lockstep_guard_g10_pacer_window_clamp_int (__xal_var_w : Int) : Int :=
+  (if (aFxWrap __xal_var_w) < (aFxWrap 16) then 16 else (if (aFxWrap __xal_var_w) > (aFxWrap 240) then 240 else __xal_var_w))
+
+@[simp] def game_lockstep_guard_g10_pacer_window_clamp_typed (__xal_var_w : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_w) < (aFxWrap 16) then 16 else (if _h : (aFxWrap __xal_var_w) > (aFxWrap 240) then 240 else __xal_var_w))
+
 end GameExtracted

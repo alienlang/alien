@@ -1,6 +1,15 @@
 // ext/game/web/alien_game_host.mjs -- Zero-dependency AlienGames Wasm32 Web Host Shell.
 import { AlienCompositeRenderer, renderAgdlToCanvas2D } from './game_render_gl.mjs';
-export { renderAgdlToCanvas2D };
+import {
+  AlienAudio, FramePacer,
+  encodeAgmpShareUrl, decodeAgmpFromLocation,
+  encodeReplayShareUrl, decodeReplayFromLocation,
+} from './game_share.mjs';
+export {
+  renderAgdlToCanvas2D, AlienAudio, FramePacer,
+  encodeAgmpShareUrl, decodeAgmpFromLocation,
+  encodeReplayShareUrl, decodeReplayFromLocation,
+};
 
 export const AG_ABI_VERSION = 1;
 export const AG_ERR_INTERNAL = -1;
@@ -214,55 +223,6 @@ export class SlabRegistry {
     let s = 0;
     for (const v of this.slabs.values()) s += v.cap;
     return s;
-  }
-}
-
-// ===========================================================================
-// Procedural WebAudio Alien Synth (zero audio files, browser-only)
-// ===========================================================================
-
-export class AlienAudio {
-  constructor() {
-    this.ctx = null;
-    this.muted = false;
-  }
-  unlock() {
-    if (this.muted || typeof globalThis.AudioContext === 'undefined' && typeof globalThis.webkitAudioContext === 'undefined') return;
-    if (!this.ctx) {
-      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
-      this.ctx = new AC();
-    }
-    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
-  }
-  trigger(sfxId, pitch = 1, gain = 0.5, pan = 0) {
-    if (this.muted || !this.ctx || this.ctx.state !== 'running') return;
-    if (!Number.isFinite(pitch) || !Number.isFinite(gain) || !Number.isFinite(pan)) return;
-    const now = this.ctx.currentTime;
-    const osc = this.ctx.createOscillator();
-    const amp = this.ctx.createGain();
-    const g = Math.min(0.35, Math.max(0.01, gain * 0.25));
-    const p = Math.min(3, Math.max(0.25, pitch));
-    let f0 = 330 * p, f1 = 220 * p, dur = 0.08, type = 'triangle';
-    if (sfxId === 1) { type = 'sine'; f0 = 520 * p; f1 = 880 * p; dur = 0.07; }
-    else if (sfxId === 2) { type = 'square'; f0 = 260 * p; f1 = 180 * p; dur = 0.05; }
-    else if (sfxId === 3) { type = 'sawtooth'; f0 = 240 * p; f1 = 640 * p; dur = 0.14; }
-    else if (sfxId === 4) { type = 'sine'; f0 = 440 * p; f1 = 1046 * p; dur = 0.16; }
-    else if (sfxId === 5) { type = 'triangle'; f0 = 392 * p; f1 = 1175 * p; dur = 0.28; }
-    else if (sfxId === 6) { type = 'sawtooth'; f0 = 220 * p; f1 = 72 * p; dur = 0.26; }
-    osc.type = type;
-    osc.frequency.setValueAtTime(f0, now);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(40, f1), now + dur);
-    amp.gain.setValueAtTime(g, now);
-    amp.gain.exponentialRampToValueAtTime(0.0008, now + dur);
-    if (typeof this.ctx.createStereoPanner === 'function') {
-      const panner = this.ctx.createStereoPanner();
-      panner.pan.setValueAtTime(Math.max(-1, Math.min(1, pan)), now);
-      osc.connect(amp).connect(panner).connect(this.ctx.destination);
-    } else {
-      osc.connect(amp).connect(this.ctx.destination);
-    }
-    osc.start(now);
-    osc.stop(now + dur + 0.01);
   }
 }
 
@@ -968,98 +928,5 @@ export class AlienGameHost {
     this.activeExecCid = null;
     this.checkpoint = null;
     this.lifecycleState = 'halted';
-  }
-}
-
-// Zero-server shareable Live-Mod (?agmp=...) and Deterministic Replay (?seed=...&replay=...) URL helpers.
-function toBase64Url(bytes) {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function fromBase64Url(str) {
-  if (typeof str !== 'string' || str.length === 0 || str.length > 8192) return null;
-  const pad = str.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = pad + '='.repeat((4 - (pad.length % 4)) % 4);
-  try {
-    const bin = atob(padded);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
-  } catch (_) {
-    return null;
-  }
-}
-
-export function encodeAgmpShareUrl(baseUrl, source) {
-  const full = new TextEncoder().encode(String(source || ''));
-  const bytes = full.byteLength > 4096 ? full.subarray(0, 4096) : full;
-  const u = new URL(baseUrl, 'https://alienlang.github.io/alien/games/');
-  u.searchParams.set('agmp', toBase64Url(bytes));
-  return u.toString();
-}
-
-export function decodeAgmpFromLocation(search) {
-  try {
-    const p = new URLSearchParams(search || '');
-    const raw = p.get('agmp');
-    if (!raw) return null;
-    const bytes = fromBase64Url(raw);
-    if (!bytes || bytes.byteLength === 0 || bytes.byteLength > 4096) return null;
-    return new TextDecoder().decode(bytes);
-  } catch (_) {
-    return null;
-  }
-}
-
-export function encodeReplayShareUrl(baseUrl, seed, compactInputs) {
-  // compactInputs: array of [keysDown, keysPressed, ptrX, ptrY, dtUs] tuples
-  const cap = Math.min(compactInputs.length, 300);
-  const buf = new Uint8Array(8 + cap * 10);
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(0, seed >>> 0, true);
-  dv.setUint32(4, cap >>> 0, true);
-  let o = 8;
-  for (let i = 0; i < cap; i++) {
-    const r = compactInputs[i];
-    dv.setUint16(o, (r[0] || 0) & 0xffff, true);
-    dv.setUint16(o + 2, (r[1] || 0) & 0xffff, true);
-    dv.setInt16(o + 4, Math.max(-32768, Math.min(32767, Math.round(r[2] || 0))), true);
-    dv.setInt16(o + 6, Math.max(-32768, Math.min(32767, Math.round(r[3] || 0))), true);
-    dv.setUint16(o + 8, Math.max(0, Math.min(65535, Math.round((r[4] ?? 16667) / 10))), true);
-    o += 10;
-  }
-  const u = new URL(baseUrl, 'https://alienlang.github.io/alien/games/');
-  u.searchParams.set('replay', toBase64Url(buf));
-  return u.toString();
-}
-
-export function decodeReplayFromLocation(search) {
-  try {
-    const p = new URLSearchParams(search || '');
-    const raw = p.get('replay');
-    if (!raw) return null;
-    const bytes = fromBase64Url(raw);
-    if (!bytes || bytes.byteLength < 8) return null;
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const seed = dv.getUint32(0, true);
-    const n = dv.getUint32(4, true);
-    if (n > 300 || bytes.byteLength !== 8 + n * 10) return null;
-    const inputs = [];
-    let o = 8;
-    for (let i = 0; i < n; i++) {
-      inputs.push({
-        keysDown: dv.getUint16(o, true),
-        keysPressed: dv.getUint16(o + 2, true),
-        ptrX: dv.getInt16(o + 4, true),
-        ptrY: dv.getInt16(o + 6, true),
-        dtUs: dv.getUint16(o + 8, true) * 10,
-      });
-      o += 10;
-    }
-    return { seed, inputs };
-  } catch (_) {
-    return null;
   }
 }
