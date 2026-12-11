@@ -330,6 +330,27 @@
                  (f64> (f64-vec-ref ds 0) 0.0)
                  (f64< (f64-vec-ref ds 0) (f64-vec-ref ds 1))))))))))
 
+;; L2 regression: Ring-AABB seed query clamps +/-1e100 boundary boxes instead of silently dropping winding.
+(def- test-l2 ((lim sp/SpatialLimits)) -> bool
+  (let* ((e 1.0e100) (d 1.0e98)
+         (a (mk-mp (list (mk-ring (list (f64- e 1.0e89) 0.0 (f64- e 1.0e85) 0.0 (f64- e 1.0e85) d (f64- e 1.0e89) d))
+                         (mk-ring (list 0.0 0.0 1.0 0.0 1.0 1.0 0.0 1.0))
+                         (mk-ring (list 2.0 0.0 3.0 0.0 3.0 1.0 2.0 1.0))
+                         (mk-ring (list 4.0 0.0 5.0 0.0 5.0 1.0 4.0 1.0))
+                         (mk-ring (list 6.0 0.0 7.0 0.0 7.0 1.0 6.0 1.0)))))
+         (b (mk-mp (list (mk-ring (list (f64- e (f64* 3.0 d)) (f64- 0.0 d) e (f64- 0.0 d) e (f64* 3.0 d)
+                                        (f64- e (f64* 3.0 d)) (f64* 3.0 d)))
+                         (mk-ring (list 10.0 0.0 11.0 0.0 11.0 1.0 10.0 1.0))
+                         (mk-ring (list 12.0 0.0 13.0 0.0 13.0 1.0 12.0 1.0))
+                         (mk-ring (list 14.0 0.0 15.0 0.0 15.0 1.0 14.0 1.0))
+                         (mk-ring (list 16.0 0.0 17.0 0.0 17.0 1.0 16.0 1.0))))))
+    (match (sp/poly-intersect a b lim)
+      ((r/Err _) nil)
+      ((r/Ok out)
+       (and (sp/poly-valid? out)
+            (fx= (len (sp/multipoly-rings out)) 1)
+            (f64> (safe-area out) 9.0e186))))))
+
 ;; Run all adversarial review regressions and emit a deterministic cross-target summary string.
 (def main () -> str
   (let* ((lim (sp/spatial-default-limits))
@@ -339,11 +360,13 @@
          (m1 (test-m1 lim))
          (m2 (test-m2 lim))
          (l1 (test-l1 lim))
-         (ok (and c1 h1 h2 m1 m2 l1)))
+         (l2 (test-l2 lim))
+         (ok (and c1 h1 h2 m1 m2 l1 l2)))
     (cat "C1=" (if c1 "t" "nil")
          " H1=" (if h1 "t" "nil")
          " H2=" (if h2 "t" "nil")
          " M1=" (if m1 "t" "nil")
          " M2=" (if m2 "t" "nil")
          " L1=" (if l1 "t" "nil")
+         " L2=" (if l2 "t" "nil")
          (if ok " ALL_TESTS_PASSED" " REVIEW_FAILED"))))
