@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 45 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2679,14 +2679,136 @@ func xaBeA64CspOwnPeepSelftest() any {
 	)
 	cm := []any{alCons(10, 3), alCons(12, 3)}
 	fpd8 := xaBeA64PeepGbit(8)
-	return (alEqual(nth(1, cselOout), o8) &&
-		alEqual(nth(1, csnegOout), o8) &&
-		alEqual(nth(1, brOout), o12c) &&
-		(nth(2, swOout) == nil) &&
-		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 17, 0}, cm, 0), []any{alSym("str-x"), 10, 17, 0}) &&
-		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 8, 0}, cm, fpd8), []any{alSym("str-x"), 10, 8, 0}) &&
-		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("stp-off"), 10, 12, 8, -2}, cm, fpd8), []any{alSym("stp-off"), 10, 12, 8, -2}) &&
-		alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 5, 0}, cm, fpd8), []any{alSym("str-x"), 3, 5, 0}))
+	return alAnd(
+		alEqual(nth(1, cselOout), o8),
+		func() any {
+			return alAnd(
+				alEqual(nth(1, csnegOout), o8),
+				func() any {
+					return alAnd(
+						alEqual(nth(1, brOout), o12c),
+						func() any {
+							return alAnd(
+								(nth(2, swOout) == nil),
+								func() any {
+									return alAnd(
+										alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 17, 0}, cm, 0), []any{alSym("str-x"), 10, 17, 0}),
+										func() any {
+											return alAnd(
+												alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 8, 0}, cm, fpd8), []any{alSym("str-x"), 10, 8, 0}),
+												func() any {
+													return alAnd(
+														alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("stp-off"), 10, 12, 8, -2}, cm, fpd8), []any{alSym("stp-off"), 10, 12, 8, -2}),
+														func() any {
+															return alAnd(
+																alEqual(xaBeA64PeepCopyPropFpd([]any{alSym("str-x"), 10, 5, 0}, cm, fpd8), []any{alSym("str-x"), 3, 5, 0}),
+																func() any {
+																	return xaBeA64TdX1617Selftest()
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Verify `xa-be-a64-peep-fold-tail-diamond` rejects upward-exposed `x16`/`x17`/`movk` reads in `seq-s` while allowing
+// internal `x16` definitions and non-scratch `seq-s`, plus `xa-be-a64-own-step` dst-retarget same-tail ownership.
+func xaBeA64TdX1617Selftest() any {
+	ref := alPut(map[any]any{}, 10, 1)
+	bm := map[any]any{}
+	br := []any{alSym("bcond"), "gt", 10}
+	tdX16 := []any{
+		[]any{alSym("mov-rr"), 0, 16},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("ldur-x"), 16, 29, -64},
+		[]any{alSym("mov-rr"), 0, 16},
+		[]any{alSym("lbl"), 11},
+	}
+	tdX17 := []any{
+		[]any{alSym("mov-rr"), 0, 17},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("ldur-x"), 17, 29, -64},
+		[]any{alSym("mov-rr"), 0, 17},
+		[]any{alSym("lbl"), 11},
+	}
+	tdMovk := []any{
+		[]any{alSym("movk"), 16, 1, 1},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("ldur-x"), 16, 29, -64},
+		[]any{alSym("movk"), 16, 1, 1},
+		[]any{alSym("lbl"), 11},
+	}
+	tdDef16 := []any{
+		[]any{alSym("movz"), 16, 42, 0},
+		[]any{alSym("mov-rr"), 0, 16},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("neg-r"), 2, 2},
+		[]any{alSym("movz"), 16, 42, 0},
+		[]any{alSym("mov-rr"), 0, 16},
+		[]any{alSym("lbl"), 11},
+	}
+	tdDef16k := []any{
+		[]any{alSym("movz"), 16, 42, 0},
+		[]any{alSym("movk"), 16, 1, 1},
+		[]any{alSym("mov-rr"), 0, 16},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("neg-r"), 2, 2},
+		[]any{alSym("movz"), 16, 42, 0},
+		[]any{alSym("movk"), 16, 1, 1},
+		[]any{alSym("mov-rr"), 0, 16},
+		[]any{alSym("lbl"), 11},
+	}
+	tdOk := []any{
+		[]any{alSym("mov-rr"), 0, 1},
+		[]any{alSym("b"), 11},
+		[]any{alSym("lbl"), 10},
+		[]any{alSym("neg-r"), 1, 1},
+		[]any{alSym("mov-rr"), 0, 1},
+		[]any{alSym("lbl"), 11},
+	}
+	iSt := []any{alSym("stur-x"), 1, 0, 24}
+	iB := []any{alSym("b"), 3}
+	o4 := []any{6, 4, nil}
+	o5 := []any{6, 5, nil}
+	o6 := []any{6, 6, nil}
+	o8 := []any{6, 8, nil}
+	o10 := []any{6, 10, nil}
+	ownIn := []any{
+		iSt,
+		[]any{alSym("add-i"), 1, 0, 5},
+		[]any{alSym("ldur-x"), 19, 1, 19},
+		[]any{alSym("mov-rr"), 2, 20},
+		[]any{alSym("add-i"), 2, 2, 8},
+		[]any{alSym("mov-rr"), 20, 2},
+		iB,
+	}
+	ownOin := []any{o4, o5, o6, []any{6, 7, nil}, o8, o10, o10}
+	ownOut := []any{iSt, []any{alSym("ldr-x"), 19, 0, 24}, []any{alSym("add-i"), 20, 20, 8}, iB}
+	ownRes := xaBeA64OwnStep(ownIn, ownOin, ownOut)
+	return ((xaBeA64PeepFoldTailDiamond(br, tdX16, 10, ref, bm) == nil) &&
+		(xaBeA64PeepFoldTailDiamond(br, tdX17, 10, ref, bm) == nil) &&
+		(xaBeA64PeepFoldTailDiamond(br, tdMovk, 10, ref, bm) == nil) &&
+		pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16, 10, ref, bm)) &&
+		pairp(xaBeA64PeepFoldTailDiamond(br, tdDef16k, 10, ref, bm)) &&
+		pairp(xaBeA64PeepFoldTailDiamond(br, tdOk, 10, ref, bm)) &&
+		alEqual(nth(1, ownRes), o6) &&
+		alEqual(nth(2, ownRes), o8))
 }
 
 // Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)

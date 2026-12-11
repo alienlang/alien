@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13]).
+-export([xa_be_x64_stub_body/3, xa_be_x64_stub_skip/1, xa_be_x64_stub_rewrite/5, xa_be_x64_ddb_unreferenced_bs_p/5, xa_be_x64_ddb_root_lbls_p/2, xa_be_x64_ddb_seed/7, xa_be_x64_ddb_bfs/5, xa_be_x64_ddb_emit/5, xa_be_x64_ddb_resolve/3, xa_be_x64_ddb_apply_tramps/4, xa_be_x64_drop_dead_blks/2, xa_be_x64_post_lv_br_clean/4, xa_be_x64_dss_mark_span/3, xa_be_x64_dss_scan/2, xa_be_x64_dss_filter/5, xa_be_x64_dead_slot_stores/4, xa_be_x64_dss_any_dead_p/4, xa_be_x64_drop_noop_tmpsave/4, xa_be_x64_lcse_kill/3, xa_be_x64_ll_prescan/4, xa_be_x64_lea_cse/4, xa_be_x64_invertible_cc_p/1, xa_be_x64_rot_plain_op_p/1, xa_be_x64_rot_hdr/3, xa_be_x64_rot_last_back/6, xa_be_x64_rot_split/3, xa_be_x64_rot_falls_p/1, xa_be_x64_rot_latches/7, xa_be_x64_rotate_loops/4, xa_be_x64_list_longer_p/2, xa_be_x64_dup_back_edges/7, xa_be_x64_ret_body/3, xa_be_x64_dup_ret_jumps/5, xa_be_x64_collect_ref_lbls/2, xa_be_x64_jmp_tgts/2, xa_be_x64_hdr_exits/3, xa_be_x64_loop_layout/5, xa_be_x64_fcs_split_pro/2, xa_be_x64_fcs_save_maps/3, xa_be_x64_fwd_const_slots/5, xa_be_x64_pp_tight_loop_p/3, xa_be_x64_pp_flags_dead_p/2, xa_be_x64_crf_demote_loop/4, xa_be_x64_trim_framed_cs/1, xa_be_x64_pp_dead_at_lbl_p/4, xa_be_x64_pp_const_ret_p/4, xa_be_x64_pp_lbl_overwrites_p/3, xa_be_x64_pp_overwrites_soon_p/4, xa_be_x64_pp_overwrites_soon_sr_p/5, xa_be_x64_pp_dead_at_tgt_p/4, xa_be_x64_emit_pool_v16_load/5, xa_be_x64_emit_f64_bits_xmm/3, xa_be_x64_load_op_xmm_pooled/8, xa_be_x64_lv_dup_cold_load/3, xa_be_x64_lv_local_slots/2, xa_be_x64_lv_elim_emg_sc/8, xa_be_x64_lv_fold_imm_alu/10, xa_be_x64_lv_fold_sext_store/10, xa_be_x64_lv_unscale_narrow/8, xa_be_x64_lv_fold_shl_dist/8, xa_be_x64_lv_fold_mov_rmw_st/10, xa_be_x64_lv_rw_setcc_extra/9, xa_be_x64_lv_sink_setcc_cold/4, xa_be_x64_lv_rw_extra/13]).
 
 %% Extract a 1..4-instruction straight-line stub body followed by `(7 tgt)`, returning `(cons body tgt)` or nil.
 xa_be_x64_stub_body(Xs, K, Acc) ->
@@ -900,6 +900,299 @@ xa_be_x64_dss_any_dead_p(Xs, GcFloor, SafeSlotMin, UsedM) ->
             true -> true;
             false -> xa_be_x64_dss_any_dead_p(al_cdr(Xs), GcFloor, SafeSlotMin, UsedM)
         end
+    end.
+
+%% Drop every key `off` of `sm` whose 8-byte slot `[off, off+8)` overlaps `[d, d+w)`.
+% local
+xa_be_x64_nts_kill_ov(Ks, D, W, Sm) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Sm;
+        false ->
+            Off = al_car(Ks),
+            xa_be_x64_nts_kill_ov(
+                al_cdr(Ks),
+                D,
+                W,
+                case ((D < al_wrap((Off + 8))) andalso (Off < al_wrap((D + W)))) of
+                    true -> maps:remove(Off, Sm);
+                    false -> Sm
+                end
+            )
+    end.
+
+%% Prove which dedicated scratch slots in `safe-m` are never upward-exposed in any block, never aliased by an `rbp`
+%% escape `< gc-floor`, and never touched by narrow/FP/vector `rbp` ops. Returns the surviving slot map.
+% local
+xa_be_x64_nts_scan(Xs, GcFloor, SafeM, WrM) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (al_len(SafeM) =:= 0)) of
+        true -> SafeM;
+        false ->
+            Ins = al_car(Xs),
+            Op = al_car(Ins),
+            R1 = al_cdr(Xs),
+            case Op of
+                AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 21; AlCase_1 =:= 60; AlCase_1 =:= 75 -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, #{});
+                1 -> case (((al_nth(2, Ins) =:= 5) andalso (not (al_nth(1, Ins) =:= 4))) orelse
+                    ((al_nth(2, Ins) =:= 4) andalso (not (al_nth(1, Ins) =:= 5)))) of
+                    true -> #{};
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_2 when AlCase_2 =:= 3; AlCase_2 =:= 142 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        D = al_nth(2, Ins),
+                        case (((D band 7) =:= 0) andalso maps:is_key(D, SafeM)) of
+                            true -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, al_put(WrM, D, true));
+                            false -> xa_be_x64_nts_scan(R1, GcFloor, xa_be_x64_nts_kill_ov(maps:keys(SafeM), D, 8, SafeM), WrM)
+                        end;
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                2 -> case (al_nth(2, Ins) =:= 5) of
+                    true ->
+                        D_1 = al_nth(3, Ins),
+                        case (not ((D_1 band 7) =:= 0)) of
+                            true -> xa_be_x64_nts_scan(R1, GcFloor, xa_be_x64_nts_kill_ov(maps:keys(SafeM), D_1, 8, SafeM), WrM);
+                            false -> case (maps:is_key(D_1, SafeM) andalso (not maps:is_key(D_1, WrM))) of
+                                true -> xa_be_x64_nts_scan(R1, GcFloor, maps:remove(D_1, SafeM), WrM);
+                                false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                            end
+                        end;
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_3 when AlCase_3 =:= 38; AlCase_3 =:= 95; AlCase_3 =:= 114; AlCase_3 =:= 135; AlCase_3 =:= 143; AlCase_3 =:= 245 -> case (al_nth(2, Ins) =:= 5) of
+                    true ->
+                        xa_be_x64_nts_scan(
+                            R1,
+                            GcFloor,
+                            xa_be_x64_nts_kill_ov(maps:keys(SafeM), al_nth(3, Ins), 8, SafeM),
+                            WrM
+                        );
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_4 when AlCase_4 =:= 39; AlCase_4 =:= 96; AlCase_4 =:= 115; AlCase_4 =:= 136; AlCase_4 =:= 144 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        xa_be_x64_nts_scan(
+                            R1,
+                            GcFloor,
+                            xa_be_x64_nts_kill_ov(maps:keys(SafeM), al_nth(2, Ins), 8, SafeM),
+                            WrM
+                        );
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_5 when AlCase_5 =:= 81; AlCase_5 =:= 97; AlCase_5 =:= 111; AlCase_5 =:= 126; AlCase_5 =:= 134; AlCase_5 =:= 171 -> case (al_nth(2, Ins) =:= 5) of
+                    true ->
+                        xa_be_x64_nts_scan(
+                            R1,
+                            GcFloor,
+                            xa_be_x64_nts_kill_ov(maps:keys(SafeM), al_nth(3, Ins), 16, SafeM),
+                            WrM
+                        );
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_6 when AlCase_6 =:= 98; AlCase_6 =:= 151 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        xa_be_x64_nts_scan(
+                            R1,
+                            GcFloor,
+                            xa_be_x64_nts_kill_ov(maps:keys(SafeM), al_nth(2, Ins), 16, SafeM),
+                            WrM
+                        );
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_7 when AlCase_7 =:= 106; AlCase_7 =:= 121; AlCase_7 =:= 127 -> case (al_nth(2, Ins) =:= 5) of
+                    true ->
+                        xa_be_x64_nts_scan(
+                            R1,
+                            GcFloor,
+                            xa_be_x64_nts_kill_ov(maps:keys(SafeM), al_nth(3, Ins), 32, SafeM),
+                            WrM
+                        );
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_8 when AlCase_8 =:= 107; AlCase_8 =:= 122; AlCase_8 =:= 128 -> case (al_nth(1, Ins) =:= 5) of
+                    true ->
+                        xa_be_x64_nts_scan(
+                            R1,
+                            GcFloor,
+                            xa_be_x64_nts_kill_ov(maps:keys(SafeM), al_nth(2, Ins), 32, SafeM),
+                            WrM
+                        );
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                14 -> case ((al_nth(2, Ins) =:= 4) orelse
+                    ((al_nth(2, Ins) =:= 5) andalso
+                        ((not is_number(al_nth(3, Ins))) orelse (al_nth(3, Ins) < GcFloor)))) of
+                    true -> #{};
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                148 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 4)) of
+                    true -> #{};
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_9 when AlCase_9 =:= 40; AlCase_9 =:= 42; AlCase_9 =:= 44; AlCase_9 =:= 120; AlCase_9 =:= 187; AlCase_9 =:= 196; AlCase_9 =:= 197; AlCase_9 =:= 210; AlCase_9 =:= 246; AlCase_9 =:= 247 -> case ((al_nth(2, Ins) =:= 5) orelse (al_nth(3, Ins) =:= 5)) of
+                    true -> #{};
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                AlCase_10 when AlCase_10 =:= 41; AlCase_10 =:= 43; AlCase_10 =:= 45; AlCase_10 =:= 72; AlCase_10 =:= 73; AlCase_10 =:= 74; AlCase_10 =:= 188; AlCase_10 =:= 190; AlCase_10 =:= 211; AlCase_10 =:= 248 -> case ((al_nth(1, Ins) =:= 5) orelse (al_nth(2, Ins) =:= 5)) of
+                    true -> #{};
+                    false -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+                end;
+                _ -> xa_be_x64_nts_scan(R1, GcFloor, SafeM, WrM)
+            end
+    end.
+
+%% True when `ins` is a straight-line op inside a no-op `(3 5 off r) ... (2 r 5 off)` bracket that neither writes `r`
+%% nor reads/writes `[rbp+off]` nor transfers control.
+% local
+xa_be_x64_nts_mid_ok_p(Ins, Off, R) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 10; AlCase_1 =:= 13; AlCase_1 =:= 22; AlCase_1 =:= 28; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 79; AlCase_1 =:= 94; AlCase_1 =:= 95; AlCase_1 =:= 114; AlCase_1 =:= 152; AlCase_1 =:= 168; AlCase_1 =:= 191 -> true;
+        AlCase_2 when AlCase_2 =:= 96; AlCase_2 =:= 115 -> (not (al_nth(1, Ins) =:= 5));
+        AlCase_3 when AlCase_3 =:= 1; AlCase_3 =:= 4; AlCase_3 =:= 11; AlCase_3 =:= 12; AlCase_3 =:= 14; AlCase_3 =:= 15; AlCase_3 =:= 16; AlCase_3 =:= 23; AlCase_3 =:= 24; AlCase_3 =:= 25; AlCase_3 =:= 26; AlCase_3 =:= 27; AlCase_3 =:= 31; AlCase_3 =:= 32; AlCase_3 =:= 33; AlCase_3 =:= 34; AlCase_3 =:= 35; AlCase_3 =:= 36; AlCase_3 =:= 37; AlCase_3 =:= 38; AlCase_3 =:= 40; AlCase_3 =:= 42; AlCase_3 =:= 44; AlCase_3 =:= 56; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 69; AlCase_3 =:= 70; AlCase_3 =:= 77; AlCase_3 =:= 78; AlCase_3 =:= 120; AlCase_3 =:= 135; AlCase_3 =:= 137; AlCase_3 =:= 138; AlCase_3 =:= 139; AlCase_3 =:= 141; AlCase_3 =:= 143; AlCase_3 =:= 148; AlCase_3 =:= 163; AlCase_3 =:= 183; AlCase_3 =:= 187; AlCase_3 =:= 189; AlCase_3 =:= 207; AlCase_3 =:= 245; AlCase_3 =:= 246; AlCase_3 =:= 247 -> D = al_nth(1, Ins),
+        ((not (D =:= R)) andalso (not (D =:= 5)));
+        2 -> D_1 = al_nth(1, Ins),
+        ((not (D_1 =:= R)) andalso
+            (not (D_1 =:= 5)) andalso
+            ((not (al_nth(2, Ins) =:= 5)) orelse (not (al_nth(3, Ins) =:= Off))));
+        AlCase_4 when AlCase_4 =:= 76; AlCase_4 =:= 140; AlCase_4 =:= 145 -> D_2 = al_nth(2, Ins),
+        ((not (D_2 =:= R)) andalso (not (D_2 =:= 5)));
+        _ -> nil
+    end.
+
+%% True when `[rbp+off]` (already proven non-live-in to every block) has no read before overwrite/block-end in `xs`.
+% local
+xa_be_x64_nts_after_dead_p(Off, Xs, Fuel) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case (Fuel =< 0) of
+            true -> nil;
+            false -> Ins = al_car(Xs),
+            Op = al_car(Ins),
+            case ((Op =:= 0) orelse
+                (Op =:= 7) orelse
+                (Op =:= 8) orelse
+                (Op =:= 21) orelse
+                (Op =:= 60) orelse
+                (Op =:= 75)) of
+                true -> true;
+                false -> case (((Op =:= 3) orelse (Op =:= 142)) andalso
+                    (al_nth(1, Ins) =:= 5) andalso
+                    (al_nth(2, Ins) =:= Off)) of
+                    true -> true;
+                    false -> case ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5) andalso (al_nth(3, Ins) =:= Off)) of
+                        true -> nil;
+                        false -> xa_be_x64_nts_after_dead_p(Off, al_cdr(Xs), al_wrap((Fuel - 1)))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Match `(3 5 off r); M[0..16]; (2 r 5 off)` where `M` never writes `r` and `off` is dead after the reload.
+% local
+xa_be_x64_nts_match(Xs, Off, R, Rem, RevMid) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_car(Xs),
+            ((al_car(Ins) =:= 2) andalso
+                (al_nth(1, Ins) =:= R) andalso
+                (al_nth(2, Ins) =:= 5) andalso
+                (al_nth(3, Ins) =:= Off))
+        end) of
+            true -> case al_truthy(xa_be_x64_nts_after_dead_p(Off, al_cdr(Xs), 64)) of
+                true -> al_cons(lists:reverse(RevMid), al_cdr(Xs));
+                false -> nil
+            end;
+            false -> case ((Rem =< 0) orelse (not al_truthy(xa_be_x64_nts_mid_ok_p(al_car(Xs), Off, R)))) of
+                true -> nil;
+                false -> xa_be_x64_nts_match(al_cdr(Xs), Off, R, al_wrap((Rem - 1)), al_cons(al_car(Xs), RevMid))
+            end
+        end
+    end.
+
+%% Bitmask of GPRs written by `ins` (used to detect whether `r` was already defined earlier in the function).
+% local
+xa_be_x64_nts_def_bit(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 1; AlCase_1 =:= 2; AlCase_1 =:= 4; AlCase_1 =:= 11; AlCase_1 =:= 12; AlCase_1 =:= 14; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 19; AlCase_1 =:= 23; AlCase_1 =:= 24; AlCase_1 =:= 25; AlCase_1 =:= 26; AlCase_1 =:= 27; AlCase_1 =:= 29; AlCase_1 =:= 30; AlCase_1 =:= 31; AlCase_1 =:= 32; AlCase_1 =:= 33; AlCase_1 =:= 34; AlCase_1 =:= 35; AlCase_1 =:= 36; AlCase_1 =:= 37; AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 44; AlCase_1 =:= 56; AlCase_1 =:= 57; AlCase_1 =:= 58; AlCase_1 =:= 61; AlCase_1 =:= 62; AlCase_1 =:= 67; AlCase_1 =:= 69; AlCase_1 =:= 70; AlCase_1 =:= 77; AlCase_1 =:= 78; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 139; AlCase_1 =:= 141; AlCase_1 =:= 143; AlCase_1 =:= 148; AlCase_1 =:= 163; AlCase_1 =:= 183; AlCase_1 =:= 187; AlCase_1 =:= 189; AlCase_1 =:= 207; AlCase_1 =:= 245; AlCase_1 =:= 246; AlCase_1 =:= 247 -> D = al_nth(1, Ins),
+        case (is_number(D) andalso (D >= 0) andalso (D =< 15)) of
+            true -> al_wrap((1 bsl (D band 63)));
+            false -> 0
+        end;
+        AlCase_2 when AlCase_2 =:= 76; AlCase_2 =:= 140; AlCase_2 =:= 145 -> D_1 = al_nth(2, Ins),
+        case (is_number(D_1) andalso (D_1 >= 0) andalso (D_1 =< 15)) of
+            true -> al_wrap((1 bsl (D_1 band 63)));
+            false -> 0
+        end;
+        AlCase_3 when AlCase_3 =:= 9; AlCase_3 =:= 59 -> 1;
+        _ -> 0
+    end.
+
+%% Rewrite `xs`, dropping every matched no-op temp-save/restore bracket over `safe-m` for a register `r` not yet
+%% defined earlier in the function (preventing fake live-on-entry reads of uninitialized caller-saved GPRs).
+% local
+xa_be_x64_nts_rw(Xs, SafeM, DefM, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Ins = al_car(Xs),
+            case ((al_car(Ins) =:= 3) andalso
+                (al_nth(1, Ins) =:= 5) andalso
+                maps:is_key(al_nth(2, Ins), SafeM) andalso
+                (not (al_nth(3, Ins) =:= 4)) andalso
+                (not (al_nth(3, Ins) =:= 5)) andalso
+                ((DefM band al_wrap((1 bsl (al_nth(3, Ins) band 63)))) =:= 0)) of
+                true ->
+                    Hit = xa_be_x64_nts_match(al_cdr(Xs), al_nth(2, Ins), al_nth(3, Ins), 16, nil),
+                    case (Hit =:= nil orelse Hit =:= []) of
+                        true -> xa_be_x64_nts_rw(al_cdr(Xs), SafeM, DefM, al_cons(Ins, Acc));
+                        false -> xa_be_x64_nts_rw(al_cdr(Hit), SafeM, DefM, xa_rev_prepend(al_car(Hit), Acc))
+                    end;
+                false -> xa_be_x64_nts_rw(al_cdr(Xs), SafeM, (DefM bor xa_be_x64_nts_def_bit(Ins)), al_cons(Ins, Acc))
+            end
+    end.
+
+%% Record aligned scratch slot `off` in `m` when it lies strictly below `gc-floor` and at or above `safe-slot-min`.
+% local
+xa_be_x64_nts_add_slot(M, Off, GcFloor, SafeSlotMin) ->
+    case (is_number(Off) andalso
+        (Off < GcFloor) andalso
+        (Off >= SafeSlotMin) andalso
+        ((Off band 7) =:= 0)) of
+        true -> al_put(M, Off, true);
+        false -> M
+    end.
+
+%% Eliminate post-liveness no-op scratch-slot save/restore brackets `(3 5 tmp r); M; (2 r 5 tmp)` whose body `M`
+%% never modifies `r` (e.g. after peephole forwarding + liveness DCE deleted all scratch writes to `r`), so dead
+%% uninitialized caller-saved GPRs are never falsely kept live-on-entry.
+xa_be_x64_drop_noop_tmpsave(Ir, Fr, SafeSlotMin, HasFpGetP) ->
+    GcFloor = case al_truthy(xa_be_x64_fr_counted_p(Fr)) of
+        true -> al_wrap((-8 - al_wrap((8 * xa_be_x64_fr_n_tot(Fr)))));
+        false -> -8
+    end,
+    case ((Ir =:= nil orelse Ir =:= []) orelse
+        al_truthy(HasFpGetP) orelse
+        al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
+        (SafeSlotMin >= GcFloor) orelse
+        (al_wrap((0 - xa_be_x64_fr_tot_bytes(Fr))) >= GcFloor)) of
+        true -> Ir;
+        false ->
+            M0 = xa_be_x64_nts_add_slot(#{}, xa_be_x64_fr_tmp0(Fr), GcFloor, SafeSlotMin),
+            M1 = xa_be_x64_nts_add_slot(M0, xa_be_x64_fr_tmp1(Fr), GcFloor, SafeSlotMin),
+            M2 = xa_be_x64_nts_add_slot(M1, xa_be_x64_fr_tmp2(Fr), GcFloor, SafeSlotMin),
+            M3 = xa_be_x64_nts_add_slot(M2, xa_be_x64_fr_tmp3(Fr), GcFloor, SafeSlotMin),
+            case (al_len(M3) =:= 0) of
+                true -> Ir;
+                false ->
+                    SafeM = xa_be_x64_nts_scan(Ir, GcFloor, M3, #{}),
+                    case (al_len(SafeM) =:= 0) of
+                        true -> Ir;
+                        false -> xa_be_x64_nts_rw(Ir, SafeM, 0, nil)
+                    end
+            end
     end.
 
 %% Drop every lea fact `(d . (s . disp))` of alist `lm` that defines or reads register `r`.

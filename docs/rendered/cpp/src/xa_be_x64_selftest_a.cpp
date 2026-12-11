@@ -2566,6 +2566,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   [[maybe_unused]] const auto _dss_nhr_check = xa_be_x64_dss_nhr_selftest();
   [[maybe_unused]] const auto _vsib_check = xa_be_x64_vsib_selftest();
   [[maybe_unused]] const auto _raw_mv_peep_check = xa_be_x64_raw_mv_peep_selftest();
+  [[maybe_unused]] const auto _noop_tmpsave_check = xa_be_x64_noop_tmpsave_selftest();
   [[maybe_unused]] const auto _word_abi_check = xa_word_abi_selftest();
   const auto abi_vec = xa_be_x64_rt_abi("rt_b_vec");
   const auto abi_cons = xa_be_x64_rt_abi("rt_b_cons");
