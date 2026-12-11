@@ -1858,7 +1858,7 @@ def xa_be_a64_compile_jit(forms, symalist, jitvbase):
     strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
     mod0 = (
-        xa_cmod_upd(mod0a, _o2, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        xa_cmod_set_o2(mod0a, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
@@ -1907,7 +1907,10 @@ def xa_be_a64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
         xa_cli_strict_types_direct_p()
     )
     mod0a = xa_cmod_new()
-    mod0 = xa_cmod_upd(mod0a, _pure, True, _o2, [None, None, None, cf])
+    mod0 = xa_cmod_with_v(
+        mod0a,
+        map_put(map_put(tail(tail(tail(mod0a))), 20, True), 21, [None, None, None, cf])
+    )
     mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0))
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), True))
     mod1s = (

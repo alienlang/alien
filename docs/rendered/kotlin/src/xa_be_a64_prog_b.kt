@@ -1946,7 +1946,7 @@ fun xaBeA64CompileJit(forms: Any?, symalist: Any?, jitvbase: Any?): Any? {
     val noTc = xaCliNoTypecheckP()
     val strictTc = xaCliStrictTypesP()
     val mod0a = xaCmodNew()
-    val mod0 = if (noTc != null || strictTc != null) xaCmodUpd(mod0a, _o2, listOf(null, null, null, xaCflagsWithTc(null, noTc, strictTc))) else mod0a
+    val mod0 = if (noTc != null || strictTc != null) xaCmodSetO2(mod0a, listOf(null, null, null, xaCflagsWithTc(null, noTc, strictTc))) else mod0a
     val mod1r = xaScanTopLoopPre(mforms, mod0)
     val _ffi = xaFfiValidateMod(mod1r)
     val mod1 = xaRstlLowerCmod(mod1r)
@@ -1981,7 +1981,10 @@ fun xaBeA64CompileJitSandbox(forms0: Any?, symalist: Any?, jitvbase: Any?, caps:
     val cspec = xaSandboxCapsSpec(caps)
     val cf = xaCflagsWithTc(listOf(null, cspec, true), xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
     val mod0a = xaCmodNew()
-    val mod0 = xaCmodUpd(mod0a, _pure, true, _o2, listOf(null, null, null, cf))
+    val mod0 = xaCmodWithV(
+        mod0a,
+        ((mod0a.second.second.second + (20L to true)) + (21L to listOf(null, null, null, cf)))
+    )
     val mod1 = xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
     val mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
     val mod1s = if (mscratch != null) xaUmacScratchShake(mod1u, uforms, stdforms) else xaShakeMod(mod1u, null)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 202 fns, 0 structs | 84 effectful]
+// [Alien pure view (go) | 204 fns, 0 structs | 85 effectful]
 // effects: sys-exec=15
 package alien
 
@@ -210,6 +210,8 @@ func xacEmitBuildOkSized(opts XacOpts, binPath string, backend string, err strin
 		sz := func() any { if (knownSz >= 0) { return knownSz }; return xacFileSize(binPath) }()
 		ms := xacFormatMs((t1 - t0))
 		tgtJson := func() any { if alTruthy(xacNonX64TargetP(opts)) { return alCat(",\"target\":", xacJsonStr(alGet(opts, "target"))) }; return "" }()
+		wjson := alGet(opts, "warn-json")
+		warnFld := func() any { if stringp(wjson) { return alCat(",\"warnings\":", wjson) }; return "" }()
 		return print(
 			bytesConcat(
 				[]any{
@@ -220,6 +222,7 @@ func xacEmitBuildOkSized(opts XacOpts, binPath string, backend string, err strin
 					",\"backend\":",
 					xacJsonStr(backend),
 					tgtJson,
+					warnFld,
 					",\"ms\":",
 					ms,
 					"}",
@@ -937,6 +940,16 @@ func xacEmitBuildFail(opts XacOpts, out string, err string, rc int64, fallback s
 	}
 }
 
+// Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list.
+// local
+func xacPushDebugPrefixMaps(maps XacStrlist, rev XacStrlist) XacStrlist {
+	if (maps == nil) {
+		return rev
+	} else {
+		return xacPushDebugPrefixMaps(alTail(maps), alCons(alHead(maps), alCons("--debug-prefix-map", rev)))
+	}
+}
+
 // Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
 // !caps: (!io !fs !exec !try)
 func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, t0 int64, emitOk bool) int64 {
@@ -1015,7 +1028,10 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							lseF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64LseFlag(opts) }; return nil }()
 							dpF := func() any { if alTruthy(xacA64TargetP(opts)) { return xacA64DotprodFlag(opts) }; return nil }()
 							r9 := func() any { if (lseF == nil) { return r8 }; return alCons(lseF, r8) }()
-							cmd := reverse(func() any { if (dpF == nil) { return r9 }; return alCons(dpF, r9) }())
+							r9b := func() any { if (dpF == nil) { return r9 }; return alCons(dpF, r9) }()
+							r10 := xacPushOptFlag(r9b, "-g", alGet(opts, "debug-info"))
+							r11 := xacPushDebugPrefixMaps(reverse(alGet(opts, "debug-prefix-map-rev")), r10)
+							cmd := reverse(r11)
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -1161,8 +1177,10 @@ func xacDebugInfoErr(opts XacOpts) any {
 	} else if (alTruthy(xacWindowsTargetP(opts)) &&
 		((!(alGet(opts, "link-exe") == nil)) || (!(alGet(opts, "link-shared") == nil)))) {
 		return alCat("-g is not supported with ", func() any { if (!(alGet(opts, "link-shared") == nil)) { return "--link-shared" }; return "--link-exe" }(), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)")
-	} else if (alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) {
-		return "-g is not supported with --xao-cache or --auto-xao yet"
+	} else if ((alTruthy(alGet(opts, "xao-cache")) || alTruthy(alGet(opts, "auto-xao"))) &&
+		alTruthy(xacNonX64TargetP(opts)) &&
+		(!alTruthy(xacA64TargetP(opts)))) {
+		return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)"
 	} else {
 		return nil
 	}
@@ -4335,6 +4353,42 @@ func xacValidateObjOutputs(opts XacOpts, compiler string) any {
 	}
 }
 
+// Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`.
+// local
+// !caps: (!io !fs !exec !try)
+func xacRunStaticWarnings(opts XacOpts, fileP string, t0 int64) XacResult[any] {
+	mask := alMapGetOr(opts, "warn-mask", 0)
+	if (mask == 0) {
+		return alCons(true, opts)
+	} else {
+		rd := xaTry(
+			func() any {
+				return readFile(fileP)
+			},
+		)
+		src := func() any { if (alEq(alAt(rd, 0), alSym("ok")) && stringp(alAt(rd, 1))) { return alAt(rd, 1) }; return "" }()
+		ws := xacWarnAnalyzeSrc(src, mask)
+		wjson := xacWarnJsonArray(fileP, ws, nil)
+		if (ws == nil) {
+			return alCons(true, func() any { if alTruthy(alGet(opts, "json")) { return alPut(opts, "warn-json", "[]") }; return opts }())
+		} else if alTruthy(alGet(opts, "warn-error")) {
+			if alTruthy(alGet(opts, "json")) {
+				ms := xacFormatMs((sysTimeNs() - t0))
+				print(alCat("{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":", wjson, ",\"ms\":", ms, "}"))
+			} else {
+				xacWriteStderr(xacWarnFormatText(fileP, src, ws, xacDiagPlainP(opts), nil))
+				xacWriteStderr("xa_cli: error: warnings treated as errors (-Werror)\n")
+			}
+			return alCons(nil, 1)
+		} else {
+			if (!(alTruthy(alGet(opts, "json")))) {
+				xacWriteStderr(xacWarnFormatText(fileP, src, ws, xacDiagPlainP(opts), nil))
+			}
+			return alCons(true, func() any { if alTruthy(alGet(opts, "json")) { return alPut(opts, "warn-json", wjson) }; return opts }())
+		}
+	}
+}
+
 // Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 // local
 // !caps: (!io !fs !net !exec !try)
@@ -4388,7 +4442,12 @@ func xacDoCompileSt(opts XacOpts, selfDir string, t0 int64, cachedFileSt any) in
 						} else if alTruthy(xacBuildOutputAliasWithStP(opts, binary, compiler, compSt, fileSt)) {
 							return xacErrOpts(opts, "compile", "output aliases a compiler input", 1, t0)
 						} else if alTruthy(fileP) {
-							return xacDoCompileFileEx(opts, fileP, compiler, selfDir, t0, true)
+							wr := xacRunStaticWarnings(opts, fileP, t0)
+							if alTruthy(alHead(wr)) {
+								return xacDoCompileFileEx(alTail(wr), fileP, compiler, selfDir, t0, true)
+							} else {
+								return alTail(wr)
+							}
 						} else {
 							return xacDoCompileWith(opts, compiler, selfDir, t0)
 						}

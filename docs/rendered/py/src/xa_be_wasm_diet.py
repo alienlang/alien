@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 126 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7150,15 +7150,32 @@ def xa_be_wasm_insts_has_f64_p(insts, i, n):
         else:
             return xa_be_wasm_insts_has_f64_p(insts, al_wrap((i + 1)), n)
 
+# True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+# local
+def xa_be_wasm_num_ty_str_p(s):
+    return (
+        al_equal(s, "i64") or
+        (
+            al_equal(s, "int") or
+            (
+                al_equal(s, "integer") or
+                (
+                    al_equal(s, "f64") or
+                    (al_equal(s, "float") or (al_equal(s, "num") or (al_equal(s, "fix") or al_equal(s, "fixnum"))))
+                )
+            )
+        )
+    )
+
 # True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 # local
 def xa_be_wasm_num_ty_p(t0):
     if al_equal(t0, 1):
         return True
     elif stringp(t0):
-        return xa_str_in(string_downcase(t0), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+        return xa_be_wasm_num_ty_str_p(string_downcase(t0))
     elif (symbolp(t0) and (not (t0 is None))):
-        return xa_str_in(string_downcase(str(t0)), "i64", "int", "integer", "f64", "float", "num", "fix", "fixnum")
+        return xa_be_wasm_num_ty_str_p(string_downcase(str(t0)))
     else:
         return None
 
@@ -7389,6 +7406,17 @@ def xa_be_wasm_blk_num_guard(insts, i, n, cond_nm, st0, lm, bm, am, em):
             )(bm1.get(xa_air_v_op_arg1(head(args)))))) else em))
         return xa_be_wasm_blk_num_guard(insts, al_wrap((i + 1)), n, cond_nm, st0, lm, bm1, am1, em1)
 
+# True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+# local
+def xa_be_wasm_fx_cmp_rt_p(cn):
+    return (
+        al_equal(cn, "rt_b_fx_eq") or
+        (
+            al_equal(cn, "rt_b_fx_lt") or
+            (al_equal(cn, "rt_b_fx_gt") or (al_equal(cn, "rt_b_fx_le") or al_equal(cn, "rt_b_fx_ge")))
+        )
+    )
+
 # Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 # local
 def xa_be_wasm_blk_fxcall_var(insts, i, n):
@@ -7400,7 +7428,7 @@ def xa_be_wasm_blk_fxcall_var(insts, i, n):
         args = xa_air_inst_args(ins)
         cn = (xa_air_v_callee_name(args) if al_equal(op, "call.rt") else None)
         if ((not (cn is None)) and
-            al_truthy(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) and
+            al_truthy(xa_be_wasm_fx_cmp_rt_p(cn)) and
             (xa_list_len(args) >= 2) and
             al_eq(xa_air_v_op_tag(nth(1, args)), sym("var"))):
             return xa_air_v_op_arg1(nth(1, args))
@@ -7719,7 +7747,7 @@ def xa_be_wasm_spec_f64_insts(insts, i, n, nm, fgm, acc):
         fgm1 = (
             map_put(({} if (fgm is None) else fgm), xa_air_v_op_arg1(head(cargs)), True)
             if ((not (cn is None)) and
-                al_truthy(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) and
+                al_truthy(xa_be_wasm_fx_cmp_rt_p(cn)) and
                 pairp(cargs) and
                 al_eq(xa_air_v_op_tag(head(cargs)), sym("var")))
             else fgm

@@ -2233,7 +2233,7 @@ func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 	noTc := xaCliNoTypecheckP()
 	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
-	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
+	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodSetO2(mod0a, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
 	mod1r := xaScanTopLoopPre(mforms, mod0)
 	_ffi := xaFfiValidateMod(mod1r)
 	mod1 := xaRstlLowerCmod(mod1r)
@@ -2268,7 +2268,10 @@ func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	cspec := xaSandboxCapsSpec(caps)
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
-	mod0 := xaCmodUpd(mod0a, _pure, true, _o2, []any{nil, nil, nil, cf})
+	mod0 := xaCmodWithV(
+		mod0a,
+		alPut(alPut(alTail(alTail(alTail(mod0a))), 20, true), 21, []any{nil, nil, nil, cf}),
+	)
 	mod1 := xaRstlLowerCmod(xaScanTopLoopPre(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
 	mod1s := func() any { if alTruthy(mscratch) { return xaUmacScratchShake(mod1u, uforms, stdforms) }; return xaShakeMod(mod1u, nil) }()

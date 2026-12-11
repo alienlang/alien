@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 187 fns, 0 structs | 64 effectful]
-# effects: sys-exec=11, spawn=2
+# [Alien pure view (python) | 204 fns, 0 structs | 67 effectful]
+# effects: sys-exec=14, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2579,12 +2579,17 @@ def xal_build_manifest_private(manifest_path: str, out_elf: str, compiler: list[
         return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     elif ((bss_size < 0) or (bss_size > 268435456)):
         return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
+    elif (al_truthy(xal_dbg_mode_p(tc_mode)) and
+        (not (al_equal(target, "x86_64-linux") or al_equal(target, "aarch64-linux")))):
+        return xal_fail_staged(stage_info, ("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + target))
     elif al_equal(target, "aarch64-apple-darwin"):
         return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     elif (al_equal(target, "aarch64-apple-ios") or
         al_equal(target, "aarch64-apple-ios-sim") or
         al_equal(target, "x86_64-pc-windows-msvc")):
         return xal_build_ext_target_manifest(target, manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
+    elif al_truthy(xal_dbg_mode_p(tc_mode)):
+        return xal_build_linux_dbg_manifest(target, manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     else:
         return xal_let_chain(
             xal_fail_staged(stage_info),
@@ -3672,4 +3677,396 @@ def xal_build_ext_target_manifest(target: str, manifest_path: str, out_path: str
                                 target,
                                 plan_p
                             ], None)
+
+# True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag.
+def xal_dbg_mode_p(tc_mode: str) -> bool:
+    return al_bool((string_find(tc_mode, "+dbg", 0) >= 0))
+
+# Convert one lowercase/uppercase hex ASCII byte to 0..15, or -1 if invalid.
+# local
+def xal_dbg_hex_val(c: int) -> int:
+    if ((c >= 48) and (c <= 57)):
+        return al_wrap((c - 48))
+    elif ((c >= 97) and (c <= 102)):
+        return al_wrap((c - 87))
+    elif ((c >= 65) and (c <= 70)):
+        return al_wrap((c - 55))
+    else:
+        return -1
+
+# Decode a hex-encoded byte string `s` from `i` to `n`.
+# local
+def xal_dbg_hex_decode(s: str, i: int, n: int, acc: XalStrlist) -> str:
+    if (al_wrap((i + 1)) >= n):
+        return bytes_concat(reverse(acc))
+    else:
+        hi = xal_dbg_hex_val(al_at(s, i))
+        lo = xal_dbg_hex_val(al_at(s, al_wrap((i + 1))))
+        if ((hi < 0) or (lo < 0)):
+            return bytes_concat(reverse(acc))
+        else:
+            return xal_dbg_hex_decode(s, al_wrap((i + 2)), n, cons(bytes_byte((al_wrap((hi << 4)) | lo)), acc))
+
+# Extract all `+dmap:<hex>` `--debug-prefix-map` `(old . new)` pairs from `tc-mode` in CLI order.
+# local
+def xal_dbg_extract_maps(tc_mode: str, pos: int, acc: list[XalStrpair]) -> list[XalStrpair]:
+    hit = string_find(tc_mode, "+dmap:", pos)
+    if (hit < 0):
+        return reverse(acc)
+    else:
+        hs = al_wrap((hit + 6))
+        nxt = string_find(tc_mode, "+", hs)
+        he = (al_len(tc_mode) if (nxt < 0) else nxt)
+        raw = xal_dbg_hex_decode(al_sub(tc_mode, hs, he), 0, al_wrap((he - hs)), None)
+        eqp = string_find(raw, "=", 0)
+        acc2 = (
+            cons(cons(al_sub(raw, 0, eqp), al_sub(raw, al_wrap((eqp + 1)), al_len(raw))), acc)
+            if (eqp > 0)
+            else acc
+        )
+        return xal_dbg_extract_maps(tc_mode, he, acc2)
+
+# Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+# local
+def xal_dbg_lisp_str_loop(s: str, i: int, n: int, acc: XalStrlist) -> str:
+    if (i >= n):
+        return ("\"" + bytes_concat(reverse(acc)) + "\"")
+    else:
+        c = al_at(s, i)
+        return xal_dbg_lisp_str_loop(s, al_wrap((i + 1)), n, (cons("\\\\", acc) if al_num_eq(c, 92) else (cons("\\\"", acc) if al_num_eq(c, 34) else (cons("\\n", acc) if al_num_eq(c, 10) else cons(bytes_byte(c), acc)))))
+
+# Format a list of strings as an Alien string list literal `("a" "b" ...)`.
+# local
+def xal_dbg_lisp_slist(xs: XalStrlist, acc: XalStrlist) -> str:
+    if (xs is None):
+        return ("(" + bytes_concat(reverse(acc)) + ")")
+    else:
+        return xal_dbg_lisp_slist(tail(xs), cons(
+            (("" if (acc is None) else " ") + xal_dbg_lisp_str_loop(head(xs), 0, al_len(head(xs)), None)),
+            acc
+        ))
+
+# Format a list of `(old . new)` pairs as an Alien alist literal `(("old" . "new") ...)`.
+# local
+def xal_dbg_lisp_plist(ps: list[XalStrpair], acc: XalStrlist) -> str:
+    if (ps is None):
+        return ("(" + bytes_concat(reverse(acc)) + ")")
+    else:
+        p = head(ps)
+        return xal_dbg_lisp_plist(tail(ps), cons(
+            (("" if (acc is None) else " ") + "(" + xal_dbg_lisp_str_loop(head(p), 0, al_len(head(p)), None) + " . " + xal_dbg_lisp_str_loop(tail(p), 0, al_len(tail(p)), None) + ")"),
+            acc
+        ))
+
+# Resolve the current working directory via `pwd`, falling back to `"/"`.
+# local
+# !caps: (!exec !try)
+def xal_dbg_cwd() -> str:
+    r = sys_exec(["pwd"], "")
+    o = head(tail(r))
+    if (al_num_eq(head(r), 0) and (al_len(o) > 1)):
+        return al_sub(o, 0, al_wrap((al_len(o) - 1)))
+    else:
+        return "/"
+
+# Make relative paths absolute against `cwd` while preserving manifest order.
+# local
+def xal_dbg_abs_paths(cwd: str, ps: XalStrlist, acc: XalStrlist) -> XalStrlist:
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        ap = (p if ((al_len(p) > 0) and al_num_eq(al_at(p, 0), 47)) else xal_path_join(cwd, p))
+        return xal_dbg_abs_paths(cwd, tail(ps), cons(ap, acc))
+
+# Collect source hashes from `fvec` in manifest order `0..n-1`.
+# local
+def xal_dbg_ordered_hashes(fvec: list[Any], i: int, n: int, acc: XalStrlist) -> XalStrlist:
+    if (i >= n):
+        return reverse(acc)
+    else:
+        return xal_dbg_ordered_hashes(fvec, al_wrap((i + 1)), n, cons(al_at(al_at(fvec, i), 4), acc))
+
+# True when `bs` begins with a valid 64-byte ELF header (`\x7fELF`).
+# local
+def xal_dbg_elf_valid_p(bs: Any) -> bool:
+    return (
+        stringp(bs) and
+        (
+            al_bool((al_len(bs) >= 64)) and
+            (
+                al_bool(al_num_eq(al_at(bs, 0), 127)) and
+                (
+                    al_bool(al_num_eq(al_at(bs, 1), 69)) and
+                    (al_bool(al_num_eq(al_at(bs, 2), 76)) and al_bool(al_num_eq(al_at(bs, 3), 70)))
+                )
+            )
+        )
+    )
+
+# Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+# local
+def xal_dbg_compile_argv(comp_bin: str, target: str, tc_mode: str, man_path: str, out_elf: str, dbg_spec: str) -> XalStrlist:
+    is_a64 = al_equal(target, "aarch64-linux")
+    o2 = xal_o2_mode_p(tc_mode)
+    acr = xal_acr_mode_of(tc_mode)
+    vir = xal_verify_ir_mode_p(tc_mode)
+    entry = (("xa-acr-compile-a64-elf-opts" if al_truthy(is_a64) else "xa-acr-compile-elf-opts") if (not al_equal(acr, "")) else ("xa-compile-air-elf-verified" if al_truthy(vir) else ("xa-compile-air-a64-elf-dbg" if al_truthy(is_a64) else "xa-compile-air-m4b-elf-dbg")))
+    args_s = (("(" + ("t " if al_truthy(o2) else "nil ") + ("nil " if al_equal(acr, "acr-coop") else "t ") + "nil \"all\" nil " + dbg_spec + ")") if (not al_equal(acr, "")) else (("(\"all\" t nil nil " + ("t " if al_truthy(o2) else "nil ") + "nil nil " + ("t " if al_truthy(is_a64) else "nil ") + dbg_spec + ")") if al_truthy(vir) else ("(\"all\" t nil nil " + ("t " if al_truthy(o2) else "nil ") + "nil nil " + dbg_spec + ")")))
+    b0 = [comp_bin, "--call", entry, "--aln-manifest", man_path, "--args", args_s, "--out-elf", out_elf]
+    b1 = (append(b0, ["--strict-types"]) if (string_find(tc_mode, "strict", 0) >= 0) else (append(b0, ["--no-typecheck"]) if (string_find(tc_mode, "notc", 0) >= 0) else b0))
+    b2 = (
+        append(b1, ["--fp-contract=fast"])
+        if (string_find(tc_mode, "+fp-contract=fast", 0) >= 0)
+        else b1
+    )
+    lse = (xal_a64_lse_dd_flag(tc_mode) if al_truthy(is_a64) else None)
+    if al_truthy(lse):
+        return append(b2, [lse])
+    else:
+        return b2
+
+# Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+# local
+def xal_dbg_rd_u64_le(bs: str, off: int) -> int:
+    return (al_at(bs, off) | (al_wrap((al_at(bs, al_wrap((off + 1))) << 8)) | (al_wrap((al_at(bs, al_wrap((off + 2))) << 16)) | (al_wrap((al_at(bs, al_wrap((off + 3))) << 24)) | (al_wrap((al_at(bs, al_wrap((off + 4))) << 32)) | (al_wrap((al_at(bs, al_wrap((off + 5))) << 40)) | (al_wrap((al_at(bs, al_wrap((off + 6))) << 48)) | al_wrap((al_at(bs, al_wrap((off + 7))) << 56)))))))))
+
+# Encode a 64-bit integer as 8 little-endian bytes.
+# local
+def xal_dbg_wr_u64_le(v: int) -> str:
+    return bytes_concat(
+        [
+            bytes_byte((v & 255)),
+            bytes_byte(((v >> 8) & 255)),
+            bytes_byte(((v >> 16) & 255)),
+            bytes_byte(((v >> 24) & 255)),
+            bytes_byte(((v >> 32) & 255)),
+            bytes_byte(((v >> 40) & 255)),
+            bytes_byte(((v >> 48) & 255)),
+            bytes_byte(((v >> 56) & 255))
+        ]
+    )
+
+# Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+# local
+def xal_dbg_patch_bss_size(bs: str, bss_size: int) -> str | None:
+    if al_num_eq(bss_size, 180224):
+        return bs
+    elif ((al_len(bs) < 176) or
+        (not al_num_eq(al_at(bs, 120), 1)) or
+        (not al_num_eq(al_at(bs, 121), 0)) or
+        (not al_num_eq(al_at(bs, 122), 0)) or
+        (not al_num_eq(al_at(bs, 123), 0)) or
+        (not al_num_eq(al_at(bs, 124), 6)) or
+        (not al_num_eq(al_at(bs, 125), 0)) or
+        (not al_num_eq(al_at(bs, 126), 0)) or
+        (not al_num_eq(al_at(bs, 127), 0))):
+        return None
+    else:
+        old_memsz = xal_dbg_rd_u64_le(bs, 160)
+        new_memsz = al_wrap((old_memsz + al_wrap((bss_size - 180224))))
+        return bytes_concat([al_sub(bs, 0, 160), xal_dbg_wr_u64_le(new_memsz), al_sub(bs, 168, al_len(bs))])
+
+# Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
+# local
+# !caps: (!io !fs !exec !try)
+def xal_dbg_ensure_elf(target: str, abs_paths: XalStrlist, ord_hashes: XalStrlist, compiler: list[Any], tc_mode: str, bss_size: int, cache_dir: str, cwd: str):
+    comp_key = al_at(compiler, 1)
+    dkey = xal_hash16_multi(
+        cons(
+            "elf-dbg-v1",
+            cons(
+                comp_key,
+                cons(target, cons(tc_mode, cons(str(bss_size), cons(cwd, append(abs_paths, ord_hashes)))))
+            )
+        )
+    )
+    elf_path = xal_path_join(cache_dir, ("elfdbg_" + dkey + ".elf"))
+    sha_path = xal_path_join(cache_dir, ("elfdbg_" + dkey + ".sha256"))
+    c_elf = xal_read_input(elf_path)
+    c_sha = xal_read_input(sha_path)
+    hit_p = (
+        (stringp(c_sha) and al_equal(xal_sha256_hex(("ELF-DBG-V1\n" + dkey + "\n" + c_elf)), c_sha))
+        if al_truthy(xal_dbg_elf_valid_p(c_elf))
+        else None
+    )
+    if al_truthy(hit_p):
+        return (c_elf, True, None)
+    else:
+        snap0 = al_at(compiler, 0)
+        comp_bytes = al_vec_get_or(compiler, 7, None)
+        comp_bin = (snap0 if (stringp(snap0) and (al_len(snap0) > 0)) else (xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes) if stringp(comp_bytes) else None))
+        if (comp_bin is None):
+            return (None, None, "Cannot materialize private compiler snapshot for -g ELF64 build")
+        else:
+            tag = str(sys_time_ns())
+            tmp_man = (elf_path + ".man." + tag)
+            tmp_elf = (elf_path + ".tmp." + tag)
+            tmp_sha = (sha_path + ".tmp." + tag)
+            pmaps = xal_dbg_extract_maps(tc_mode, 0, None)
+            dspec = ("(" + xal_dbg_lisp_str_loop(cwd, 0, al_len(cwd), None) + " " + xal_dbg_lisp_slist(reverse(abs_paths), None) + " () " + xal_dbg_lisp_plist(pmaps, None) + " nil)")
+            _wm = bytes_write_file(bytes_concat(xal_macho_man_lines(abs_paths, None)), tmp_man, 384)
+            ex = sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "")
+            xa_try((lambda : sys_unlink(tmp_man)))
+            if (not al_num_eq(head(ex), 0)):
+                xa_try((lambda : sys_unlink(tmp_elf)))
+                return (None, None, ("-g ELF64 compile failed: " + nth(2, ex) + head(tail(ex))))
+            else:
+                bs0 = xal_read_input(tmp_elf)
+                if (not al_truthy(xal_dbg_elf_valid_p(bs0))):
+                    xa_try((lambda : sys_unlink(tmp_elf)))
+                    return (None, None, "Invalid ELF64 binary emitted for -g build")
+                else:
+                    bs = xal_dbg_patch_bss_size(bs0, bss_size)
+                    if (bs is None):
+                        xa_try((lambda : sys_unlink(tmp_elf)))
+                        return (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                    else:
+                        wrote_p = (True if al_num_eq(bss_size, 180224) else bytes_write_file(bs, tmp_elf, 384))
+                        dig = xal_sha256_hex(("ELF-DBG-V1\n" + dkey + "\n" + bs))
+                        ch_ok = (
+                            al_bool(al_num_eq(head(sys_exec(["/bin/chmod", "0600", tmp_elf], "")), 0))
+                            if al_truthy(wrote_p)
+                            else None
+                        )
+                        pub_ok = (
+                            (
+                                (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_elf, elf_path)) else None)
+                                if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                                else None
+                            )
+                            if al_truthy(ch_ok)
+                            else None
+                        )
+                        if al_truthy(pub_ok):
+                            return (bs, None, None)
+                        else:
+                            xa_try((lambda : sys_unlink(tmp_elf)))
+                            xa_try((lambda : sys_unlink(tmp_sha)))
+                            return (None, None, ("Cannot publish cached -g ELF64 binary: " + elf_path))
+
+# Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
+# !caps: (!io !fs !exec !actors !try)
+def xal_build_linux_dbg_manifest(target: str, manifest_path: str, out_elf: str, compiler: list[Any], cache_dir: str, wb_pair: XalIntpair, t_tot0: int):
+    nw = (4 if (head(wb_pair) <= 0) else head(wb_pair))
+    bss_size = tail(wb_pair)
+    compiler_label = al_at(compiler, 2)
+    key_path = al_vec_get_or(compiler, 5, None)
+    staging_dir = al_vec_get_or(compiler, 6, None)
+    stage_info = al_vec_get_or(compiler, 8, None)
+    pre_upaths = al_vec_get_or(compiler, 9, None)
+    tc_mode = al_vec_get_or(compiler, 10, "")
+    t_scan0 = sys_time_ns()
+    plan_path = xal_path_join(cache_dir, xal_plan_file_name_for(target))
+    if (bss_size < 180224):
+        return xal_fail_staged(stage_info, "--bss-size < 180224 is not supported with -g (minimum runtime BSS is 180224)")
+    else:
+        return xal_let_chain(
+            xal_fail_staged(stage_info),
+            (bind_ok(calias(cerr), xal_output_cache_alias(out_elf, cache_dir, key_path, plan_path, staging_dir)))(
+                fail_if(calias),
+                (
+                    lambda user_paths, merr:
+                        None
+                )(*(((pre_upaths, None) if al_truthy(pre_upaths) else xal_read_manifest(manifest_path)))),
+                (
+                    lambda alias, alias_err:
+                        None
+                )(*((
+                        xal_output_input_alias(out_elf, cons(compiler_label, cons(manifest_path, user_paths)))
+                        if ((not al_truthy(merr)) and (pre_upaths is None))
+                        else (None, None)
+                    ))),
+                fail_if(merr),
+                fail_if(alias_err),
+                fail_when(alias, ("XAO output aliases a build input: " + alias)),
+                bind_ok(fstats(src_map, ferr), xal_hash_all_sources_with_srcs(user_paths, nw))
+            ),
+            (
+                lambda dup_err:
+                    (
+                        xal_fail_staged(stage_info, dup_err)
+                        if stringp(dup_err)
+                        else (
+                            lambda fvec:
+                                (
+                                    lambda n_user:
+                                        (
+                                            lambda cwd:
+                                                (
+                                                    lambda abs_paths:
+                                                        (
+                                                            lambda ord_hashes:
+                                                                (
+                                                                    lambda scan_ns:
+                                                                        (
+                                                                            lambda t_comp0:
+                                                                                (
+                                                                                    lambda elf_bytes, hit_p, cerr2:
+                                                                                        (
+                                                                                            xal_fail_staged(stage_info, cerr2)
+                                                                                            if al_truthy(cerr2)
+                                                                                            else (
+                                                                                                lambda comp_ns:
+                                                                                                    (
+                                                                                                        lambda t_lnk0:
+                                                                                                            (
+                                                                                                                xal_fail_staged(stage_info, ("Failed to publish -g ELF64 atomically to " + out_elf))
+                                                                                                                if (not al_truthy(xal_publish_elf_with_stage(elf_bytes, out_elf, stage_info)))
+                                                                                                                else (
+                                                                                                                    lambda lnk_ns:
+                                                                                                                        (
+                                                                                                                            lambda tot_ns:
+                                                                                                                                (
+                                                                                                                                    lambda hits:
+                                                                                                                                        (
+                                                                                                                                            lambda misses:
+                                                                                                                                                (xal_cleanup_stage_info(stage_info), ([
+                                                                                                                                                    out_elf,
+                                                                                                                                                    manifest_path,
+                                                                                                                                                    compiler_label,
+                                                                                                                                                    cache_dir,
+                                                                                                                                                    n_user,
+                                                                                                                                                    n_user,
+                                                                                                                                                    True,
+                                                                                                                                                    hits,
+                                                                                                                                                    misses,
+                                                                                                                                                    hits,
+                                                                                                                                                    misses,
+                                                                                                                                                    hit_p,
+                                                                                                                                                    True,
+                                                                                                                                                    al_wrap((al_wrap((scan_ns + 50000)) // 100000)),
+                                                                                                                                                    al_wrap((al_wrap((comp_ns + 50000)) // 100000)),
+                                                                                                                                                    0,
+                                                                                                                                                    al_wrap((al_wrap((lnk_ns + 50000)) // 100000)),
+                                                                                                                                                    al_wrap((al_wrap((tot_ns + 50000)) // 100000)),
+                                                                                                                                                    al_len(elf_bytes),
+                                                                                                                                                    0,
+                                                                                                                                                    0,
+                                                                                                                                                    0,
+                                                                                                                                                    0,
+                                                                                                                                                    0,
+                                                                                                                                                    0,
+                                                                                                                                                    "linux-dbg-elf",
+                                                                                                                                                    target
+                                                                                                                                                ], None))[-1]
+                                                                                                                                        )((0 if al_truthy(hit_p) else 1))
+                                                                                                                                )((1 if al_truthy(hit_p) else 0))
+                                                                                                                        )(al_wrap((sys_time_ns() - t_tot0)))
+                                                                                                                )(al_wrap((sys_time_ns() - t_lnk0)))
+                                                                                                            )
+                                                                                                    )(sys_time_ns())
+                                                                                            )(al_wrap((sys_time_ns() - t_comp0)))
+                                                                                        )
+                                                                                )(*(xal_dbg_ensure_elf(target, abs_paths, ord_hashes, compiler, tc_mode, bss_size, cache_dir, cwd)))
+                                                                        )(sys_time_ns())
+                                                                )(al_wrap((sys_time_ns() - t_scan0)))
+                                                        )(xal_dbg_ordered_hashes(fvec, 0, n_user, None))
+                                                )(xal_dbg_abs_paths(cwd, user_paths, None))
+                                        )(xal_dbg_cwd())
+                                )(al_len(fvec))
+                        )(vec(*fstats))
+                    )
+            )(xal_manifest_dup_err_with_srcs(user_paths, nw, src_map))
+        )
 

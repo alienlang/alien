@@ -2365,13 +2365,18 @@
            (cn (if (equal (str (xa-air-inst-op ins)) "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
       (if (equal cn "rt_b_f64") t (xa-be-wasm-insts-has-f64-p insts (fx+ i 1) n)))))
 
+;; True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+(def- xa-be-wasm-num-ty-str-p (s)
+  (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "f64")
+      (equal s "float") (equal s "num") (equal s "fix") (equal s "fixnum")))
+
 ;; True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 (def- xa-be-wasm-num-ty-p (t0)
   (cond
     ((equal t0 1) t)
-    ((stringp t0) (xa-str-in (string-downcase t0) "i64" "int" "integer" "f64" "float" "num" "fix" "fixnum"))
+    ((stringp t0) (xa-be-wasm-num-ty-str-p (string-downcase t0)))
     ((and (symbolp t0) (not (null t0)))
-     (xa-str-in (string-downcase (str t0)) "i64" "int" "integer" "f64" "float" "num" "fix" "fixnum"))
+     (xa-be-wasm-num-ty-str-p (string-downcase (str t0))))
     (t nil)))
 
 ;; Collect AIR parameter names declared as `(vec T)` with numeric `T` under `--strict-types`.
@@ -2513,6 +2518,11 @@
                   (t em))))
       (xa-be-wasm-blk-num-guard insts (fx+ i 1) n cond-nm st0 lm bm1 am1 em1))))
 
+;; True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+(def- xa-be-wasm-fx-cmp-rt-p (cn)
+  (or (equal cn "rt_b_fx_eq") (equal cn "rt_b_fx_lt") (equal cn "rt_b_fx_gt")
+      (equal cn "rt_b_fx_le") (equal cn "rt_b_fx_ge")))
+
 ;; Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 (def- xa-be-wasm-blk-fxcall-var (insts i n)
   (if (fx>= i n)
@@ -2521,7 +2531,7 @@
            (op (str (xa-air-inst-op ins)))
            (args (xa-air-inst-args ins))
            (cn (if (equal op "call.rt") (xa-air-v-callee-name args) nil)))
-      (if (and (not (null cn)) (xa-str-in cn "rt_b_fx_eq" "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge")
+      (if (and (not (null cn)) (xa-be-wasm-fx-cmp-rt-p cn)
                (fx>= (xa-list-len args) 2) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
         (xa-air-v-op-arg1 (nth 1 args))
         (xa-be-wasm-blk-fxcall-var insts (fx+ i 1) n)))))
@@ -2691,7 +2701,7 @@
            (cn (if (equal op "call.rt") (xa-air-v-callee-name args) nil))
            (cargs (if (null cn) nil (cdr args)))
            (fgm1 (if (and (not (null cn))
-                          (xa-str-in cn "rt_b_fx_eq" "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge")
+                          (xa-be-wasm-fx-cmp-rt-p cn)
                           (pairp cargs) (eq (xa-air-v-op-tag (car cargs)) 'var))
                    (put (if (null fgm) (map) fgm) (xa-air-v-op-arg1 (car cargs)) t)
                    fgm)))

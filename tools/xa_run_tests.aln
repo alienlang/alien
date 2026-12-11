@@ -1959,9 +1959,15 @@
     (xrt-mk-job 'temp-cmd "p3-par-o2-a64-xao" ""
       (vec repo need-cd "p3t4" (xrt-aln-script repo "tests/compiler/p3_par_o2_a64_xao_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p4-modcache-macho" ""
-      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s))
+      (vec repo need-cd "p4t3" (xrt-aln-script repo "tests/compiler/p4_modcache_macho_test.aln" nil) env-s))))
+
+;; Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order.
+(def- xrt-wave1-core-tail-jobs (repo need-cd env-s)
+  (list
     (xrt-mk-job 'temp-cmd "p5-diag-macro-link" ""
       (vec repo need-cd "p5t4" (xrt-aln-script repo "tests/compiler/p5_diag_macro_link_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p6-warn-zero-waiver-xao-dbg" ""
+      (vec repo need-cd "p6t4" (xrt-aln-script repo "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-licm-loopsroa-soundness" ""
       (vec repo need-cd "o2licmsroa" (xrt-aln-script repo "tests/multi_target/o2_licm_loopsroa_soundness_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "o2-gvn-shl3-gcd-opt" ""
@@ -2013,8 +2019,9 @@
          (env-m5b (list (cons "PATH" script-path) (cons "FULL_A64_COMPILER" (get cfg "full-a64"))))
          (fmt-files (xrt-fmt-check-files repo)))
     (append (xrt-wave1-core-jobs repo need-cd wd self-exe script-path env-s env-m5b)
-            (append (xrt-lib-cmd-jobs repo env-s wd (exp-manifest/xrt-wave1-lib-jobs) nil)
-                    (xrt-wave1-tool-jobs cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)))))
+            (append (xrt-wave1-core-tail-jobs repo need-cd env-s)
+                    (append (xrt-lib-cmd-jobs repo env-s wd (exp-manifest/xrt-wave1-lib-jobs) nil)
+                            (xrt-wave1-tool-jobs cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files))))))
 
 ;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 (def xrt-wave2-jobs (cfg test-config test-jobs lean-jobs fuzz-jobs lean-log) !fs-ro

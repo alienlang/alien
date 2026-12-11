@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 58 fns, 0 structs | 36 effectful]
+// [Alien pure view (rust) | 61 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -23,18 +23,59 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 /// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 /// 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+/// Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
+// local
+fn xal_hex_encode_loop(s: String, i: i64, n: i64, acc: XalStrlist) -> String {
+    if (i >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let b = al_at(s, i);
+        xal_hex_encode_loop(s, al_wrap((i + 1)), n, cons(xalj_hex_nibble((b & 15)), cons(xalj_hex_nibble(((b >> 4) & 15)), acc)))
+    }
+}
+
+/// Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+// local
+fn xal_tc_set_prefix(cur: String, pfx: String) -> String {
+    let p = string_find(cur, "+", 0);
+    if (p < 0) {
+        pfx
+    } else {
+        concat(pfx, (&cur[p..cur.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    }
+}
+
+/// Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+// local
+fn xal_tc_get_prefix(cur: String) -> String {
+    let p = string_find(cur, "+", 0);
+    if (p < 0) {
+        cur
+    } else {
+        (&cur[0..p] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    }
+}
+
 /// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 fn xal_default_cli_opts() -> Vec<Val> {
     vec!["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
 }
 
-/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
     if (opts.len() < 11) {
         (None, "Internal error: xal-parse-cli requires an 11-slot options vector")
     } else if args.is_none() {
-        (opts, None)
+        let tcm = al_at(opts, 9);
+        let tgt = al_at(opts, 8);
+        if ((string_find(tcm, "+dmap:", 0) >= 0) && (string_find(tcm, "+dbg", 0) < 0)) {
+            (None, "CLI error: --debug-prefix-map requires -g")
+        } else if ((string_find(tcm, "+dbg", 0) >= 0) && (!((tgt == "x86_64-linux") || (tgt == "aarch64-linux")))) {
+            (None, concat("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", tgt))
+        } else {
+            (opts, None)
+        }
     } else {
         let flag = head(args);
         let rem = tail(args);
@@ -87,16 +128,30 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
                 xal_parse_cli(rem, map_put(opts, 15, (if (flag == "--a64-dotprod") { "on" } else { "off" })))
             }
         } else if (flag == "--strict-types") {
-            if (al_at(opts, 9) == "notc") {
+            if (xal_tc_get_prefix(al_at(opts, 9)) == "notc") {
                 (None, "CLI error: --strict-types cannot be combined with --no-typecheck")
             } else {
-                xal_parse_cli(rem, map_put(opts, 9, "strict"))
+                xal_parse_cli(rem, map_put(opts, 9, xal_tc_set_prefix(al_at(opts, 9), "strict")))
             }
         } else if (flag == "--no-typecheck") {
-            if (al_at(opts, 9) == "strict") {
+            if (xal_tc_get_prefix(al_at(opts, 9)) == "strict") {
                 (None, "CLI error: --strict-types cannot be combined with --no-typecheck")
             } else {
-                xal_parse_cli(rem, map_put(opts, 9, "notc"))
+                xal_parse_cli(rem, map_put(opts, 9, xal_tc_set_prefix(al_at(opts, 9), "notc")))
+            }
+        } else if ((flag == "-g") || (flag == "--debug-info")) {
+            let cur = al_at(opts, 9);
+            xal_parse_cli(rem, map_put(opts, 9, (if (string_find(cur, "+dbg", 0) >= 0) { cur } else { concat(cur, "+dbg") })))
+        } else if (flag == "--debug-prefix-map") {
+            if rem.is_none() {
+                (None, "Missing value for --debug-prefix-map")
+            } else {
+                let v = head(rem);
+                if (string_find(v, "=", 0) <= 0) {
+                    (None, concat("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): ", v))
+                } else {
+                    xal_parse_cli(tail(rem), map_put(opts, 9, concat(al_at(opts, 9), "+dmap:", xal_hex_encode_loop(v, 0, v.len(), None))))
+                }
             }
         } else if (flag == "--manifest") {
             if rem.is_none() {
@@ -323,11 +378,63 @@ fn xal_ext_summary_target_p(tgt: String) -> bool {
     )
 }
 
-/// Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
+/// Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
 // !caps: !io
 pub fn xal_print_build_json(st: Vec<Val>) -> Val {
     let tgt = al_vec_get_or(st, 25, "");
-    if al_truthy(&(xal_ext_summary_target_p(tgt))) {
+    if (tgt == "linux-dbg-elf") {
+        print(
+            bytes_concat(
+                vec![
+                    "{\n",
+                    "  \"target\": ",
+                    xal_json_str(al_vec_get_or(st, 26, "")),
+                    ",\n",
+                    "  \"cache_mode\": \"whole_program_dbg_elf\",\n",
+                    "  \"out_elf\": ",
+                    xal_json_str(al_at(st, 0)),
+                    ",\n",
+                    "  \"manifest\": ",
+                    xal_json_str(al_at(st, 1)),
+                    ",\n",
+                    "  \"compiler\": ",
+                    xal_json_str(al_at(st, 2)),
+                    ",\n",
+                    "  \"cache_dir\": ",
+                    xal_json_str(al_at(st, 3)),
+                    ",\n",
+                    "  \"total_modules\": ",
+                    (al_at(st, 4)).to_string(),
+                    ",\n",
+                    "  \"elf_hit\": ",
+                    xal_json_bool(al_at(st, 11)),
+                    ",\n",
+                    "  \"hits\": ",
+                    (al_at(st, 7)).to_string(),
+                    ",\n",
+                    "  \"misses\": ",
+                    (al_at(st, 8)).to_string(),
+                    ",\n",
+                    "  \"scan_ms\": ",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ",\n",
+                    "  \"compile_ms\": ",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ",\n",
+                    "  \"link_ms\": ",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ",\n",
+                    "  \"total_ms\": ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    ",\n",
+                    "  \"elf_bytes\": ",
+                    (al_at(st, 18)).to_string(),
+                    "\n",
+                    "}"
+                ]
+            )
+        )
+    } else if al_truthy(&(xal_ext_summary_target_p(tgt))) {
         print(
             bytes_concat(
                 vec![
@@ -474,7 +581,32 @@ pub fn xal_print_build_json(st: Vec<Val>) -> Val {
 /// Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // !caps: !io
 pub fn xal_print_build_text(st: Vec<Val>) -> Val {
-    if al_truthy(&(xal_ext_summary_target_p(al_vec_get_or(st, 25, "")))) {
+    let tgt = al_vec_get_or(st, 25, "");
+    if (tgt == "linux-dbg-elf") {
+        print(
+            bytes_concat(
+                vec![
+                    "Built ",
+                    al_at(st, 0),
+                    " (",
+                    (al_at(st, 18)).to_string(),
+                    " B, ",
+                    (al_at(st, 4)).to_string(),
+                    " modules, whole-program -g ELF cache ",
+                    (if al_truthy(&(al_at(st, 11))) { "hit" } else { "miss" }),
+                    ") in ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    " ms (scan=",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ", compile=",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ", link=",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ")"
+                ]
+            )
+        )
+    } else if al_truthy(&(xal_ext_summary_target_p(tgt))) {
         print(
             bytes_concat(
                 vec![

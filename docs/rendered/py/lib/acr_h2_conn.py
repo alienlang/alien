@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 16 structs | 27 effectful]
+# [Alien pure view (python) | 89 fns, 16 structs | 27 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 # Alien semantics helpers used below
@@ -11,6 +11,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -367,17 +368,67 @@ class AcrH2Conn__ReadFrameRes:
 def acr_h2_conn__reader_refill() -> int:
     return 32
 
-# Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+# Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+# local
+def acr_h2_conn__lower_tchar_p(c: int) -> bool:
+    return (
+        (al_bool((c >= 97)) and al_bool((c <= 122))) or
+        (
+            (al_bool((c >= 48)) and al_bool((c <= 57))) or
+            (
+                al_bool(al_num_eq(c, 45)) or
+                (
+                    al_bool(al_num_eq(c, 95)) or
+                    (
+                        al_bool(al_num_eq(c, 46)) or
+                        (
+                            al_bool(al_num_eq(c, 33)) or
+                            (
+                                al_bool(al_num_eq(c, 35)) or
+                                (
+                                    al_bool(al_num_eq(c, 36)) or
+                                    (
+                                        al_bool(al_num_eq(c, 37)) or
+                                        (
+                                            al_bool(al_num_eq(c, 38)) or
+                                            (
+                                                al_bool(al_num_eq(c, 39)) or
+                                                (
+                                                    al_bool(al_num_eq(c, 42)) or
+                                                    (
+                                                        al_bool(al_num_eq(c, 43)) or
+                                                        (
+                                                            al_bool(al_num_eq(c, 94)) or
+                                                            (al_bool(al_num_eq(c, 96)) or (al_bool(al_num_eq(c, 124)) or al_bool(al_num_eq(c, 126))))
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
+# local
+def acr_h2_conn__token_byte_p(c: int) -> bool:
+    return (True if ((c >= 65) and (c <= 90)) else acr_h2_conn__lower_tchar_p(c))
+
+# Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
 # local
 def acr_h2_conn__hdr_name_ok_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
+    elif al_truthy(acr_h2_conn__lower_tchar_p(al_at(s, i))):
+        return acr_h2_conn__hdr_name_ok_loop(s, al_wrap((i + 1)), n)
     else:
-        c = al_at(s, i)
-        if ((c <= 32) or (c >= 127) or ((c >= 65) and (c <= 90)) or al_num_eq(c, 58)):
-            return None
-        else:
-            return acr_h2_conn__hdr_name_ok_loop(s, al_wrap((i + 1)), n)
+        return None
 
 # Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
 # local
@@ -390,24 +441,140 @@ def acr_h2_conn__hdr_name_ok(name: str) -> bool:
     else:
         return acr_h2_conn__hdr_name_ok_loop(name, 0, n)
 
-# Check field-value bytes from i for NUL, CR, or LF.
+# Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only.
 # local
 def acr_h2_conn__hdr_value_ok_loop(s: str, i: int, n: int) -> bool:
     if (i >= n):
         return True
     else:
         c = al_at(s, i)
-        if (al_num_eq(c, 0) or al_num_eq(c, 10) or al_num_eq(c, 13)):
+        if (al_num_eq(c, 9) or ((c >= 32) and (c <= 126)) or (c >= 128)):
+            return acr_h2_conn__hdr_value_ok_loop(s, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# Return t when s[i..n) consists solely of RFC 9110 token bytes.
+# local
+def acr_h2_conn__token_ok_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        return (
+            acr_h2_conn__token_ok_loop(s, al_wrap((i + 1)), n)
+            if al_truthy(acr_h2_conn__token_byte_p(al_at(s, i)))
+            else None
+        )
+
+# Return t when s is a non-empty RFC 9110 token (for :method).
+# local
+def acr_h2_conn__token_ok(s: str) -> bool:
+    return (acr_h2_conn__token_ok_loop(s, 0, al_len(s)) if (al_len(s) > 0) else None)
+
+# Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes.
+# local
+def acr_h2_conn__scheme_tail_ok(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        if (((c >= 65) and (c <= 90)) or
+            ((c >= 97) and (c <= 122)) or
+            ((c >= 48) and (c <= 57)) or
+            al_num_eq(c, 43) or
+            al_num_eq(c, 45) or
+            al_num_eq(c, 46)):
+            return acr_h2_conn__scheme_tail_ok(s, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+# local
+def acr_h2_conn__scheme_ok(s: str) -> bool:
+    n = al_len(s)
+    return (
+        (
+            acr_h2_conn__scheme_tail_ok(s, 1, n)
+            if al_truthy((
+                lambda c0:
+                    (
+                        (al_bool((c0 >= 65)) and al_bool((c0 <= 90))) or
+                        (al_bool((c0 >= 97)) and al_bool((c0 <= 122)))
+                    )
+            )(al_at(s, 0)))
+            else None
+        )
+        if (n > 0)
+        else None
+    )
+
+# Return t when s[i..n) contains no SP or HTAB bytes.
+# local
+def acr_h2_conn__no_ws_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        if (al_num_eq(c, 32) or al_num_eq(c, 9)):
             return None
         else:
-            return acr_h2_conn__hdr_value_ok_loop(s, al_wrap((i + 1)), n)
+            return acr_h2_conn__no_ws_loop(s, al_wrap((i + 1)), n)
+
+# Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+# local
+def acr_h2_conn__authority_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        c = al_at(s, i)
+        if (al_num_eq(c, 32) or
+            al_num_eq(c, 9) or
+            al_num_eq(c, 64) or
+            al_num_eq(c, 47) or
+            al_num_eq(c, 63) or
+            al_num_eq(c, 35)):
+            return None
+        else:
+            return acr_h2_conn__authority_loop(s, al_wrap((i + 1)), n)
+
+# Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+# local
+def acr_h2_conn__authority_ok(s: str) -> bool:
+    return (acr_h2_conn__authority_loop(s, 0, al_len(s)) if (al_len(s) > 0) else None)
+
+# Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
+# local
+def acr_h2_conn__ascii_ci_eq_loop(a: str, b: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        ca = al_at(a, i)
+        cb = al_at(b, i)
+        la = (al_wrap((ca + 32)) if ((ca >= 65) and (ca <= 90)) else ca)
+        lb = (al_wrap((cb + 32)) if ((cb >= 65) and (cb <= 90)) else cb)
+        if al_num_eq(la, lb):
+            return acr_h2_conn__ascii_ci_eq_loop(a, b, al_wrap((i + 1)), n)
+        else:
+            return None
+
+# Return t when a and b match under ASCII case-insensitive equality.
+# local
+def acr_h2_conn__ascii_ci_eq(a: str, b: str) -> bool:
+    return (acr_h2_conn__ascii_ci_eq_loop(a, b, 0, al_len(a)) if al_num_eq(al_len(a), al_len(b)) else None)
+
+# Return t when scheme is "http" or "https" (ASCII case-insensitive).
+# local
+def acr_h2_conn__http_scheme_p(scheme: str) -> bool:
+    return al_or(
+        acr_h2_conn__ascii_ci_eq(scheme, "http"),
+        lambda: acr_h2_conn__ascii_ci_eq(scheme, "https")
+    )
 
 # Return t for space or horizontal tab.
 # local
 def acr_h2_conn__hdr_ws_p(c: int) -> bool:
     return (al_bool(al_num_eq(c, 32)) or al_bool(al_num_eq(c, 9)))
 
-# Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+# Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace.
 # local
 def acr_h2_conn__hdr_value_ok(v: str) -> bool:
     n = al_len(v)
@@ -477,17 +644,29 @@ def acr_h2_conn__hdr_join_frags(frags: dict[str, list[str]], keys: list[str], hd
 def acr_h2_conn__ph_fail(ph: AcrH2Conn__H2ParsedHeaders, detail: str) -> AcrH2Conn__H2ParsedHeaders:
     return acr_h2_conn__h2parsedheaders_with_err(ph, detail)
 
-# Record one request pseudo-header, rejecting unknown names (mode 0 only).
+# Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
 # local
 def acr_h2_conn__ph_set_req_pseudo(ph: AcrH2Conn__H2ParsedHeaders, k: str, v: str) -> AcrH2Conn__H2ParsedHeaders:
     if al_equal(k, ":method"):
-        return acr_h2_conn__h2parsedheaders_with_method(ph, v)
+        if al_truthy(acr_h2_conn__token_ok(v)):
+            return acr_h2_conn__h2parsedheaders_with_method(ph, v)
+        else:
+            return acr_h2_conn__ph_fail(ph, "invalid :method")
     elif al_equal(k, ":path"):
-        return acr_h2_conn__h2parsedheaders_with_path(ph, v)
+        if ((al_len(v) > 0) and al_truthy(acr_h2_conn__no_ws_loop(v, 0, al_len(v)))):
+            return acr_h2_conn__h2parsedheaders_with_path(ph, v)
+        else:
+            return acr_h2_conn__ph_fail(ph, "invalid :path")
     elif al_equal(k, ":scheme"):
-        return acr_h2_conn__h2parsedheaders_with_scheme(ph, v)
+        if al_truthy(acr_h2_conn__scheme_ok(v)):
+            return acr_h2_conn__h2parsedheaders_with_scheme(ph, v)
+        else:
+            return acr_h2_conn__ph_fail(ph, "invalid :scheme")
     elif al_equal(k, ":authority"):
-        return acr_h2_conn__h2parsedheaders_with_authority(ph, v)
+        if al_truthy(acr_h2_conn__authority_ok(v)):
+            return acr_h2_conn__h2parsedheaders_with_authority(ph, v)
+        else:
+            return acr_h2_conn__ph_fail(ph, "invalid :authority")
     else:
         return acr_h2_conn__ph_fail(ph, ("unknown request pseudo-header " + k))
 
@@ -542,18 +721,30 @@ def acr_h2_conn__parse_hdr_loop(pairs: list[tuple[str, str]], mode: int, seen_re
                 return acr_h2_conn__parse_hdr_loop(rest, mode, None, map_put(seen, k, True), acr_h2_conn__ph_set_req_pseudo(ph, k, v), frags)
         elif al_truthy(acr_h2_conn__conn_specific_hdr_p(k)):
             return acr_h2_conn__ph_fail(ph, ("connection-specific header " + k))
-        elif (al_equal(k, "te") and (not al_equal(v, "trailers"))):
-            return acr_h2_conn__ph_fail(ph, "TE other than trailers")
+        elif al_equal(k, "te"):
+            if ((not al_equal(v, "trailers")) or ("te" in frags)):
+                return acr_h2_conn__ph_fail(ph, "TE other than single trailers")
+            else:
+                return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2_conn__hdr_frag_add(frags, k, v))
+        elif (al_num_eq(mode, 0) and al_equal(k, "host")):
+            if (("host" in frags) or (not al_truthy(acr_h2_conn__authority_ok(v)))):
+                return acr_h2_conn__ph_fail(ph, "duplicate or invalid host header")
+            else:
+                return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2_conn__hdr_frag_add(frags, k, v))
         elif al_equal(k, "content-length"):
             return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, acr_h2_conn__ph_add_clen(ph, v), frags)
         else:
             return acr_h2_conn__parse_hdr_loop(rest, mode, True, seen, ph, acr_h2_conn__hdr_frag_add(frags, k, v))
 
-# Apply the required pseudo-header rules once all fields of a block were validated, joining any
-# repeated field exactly once.
+# Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
 # local
 def acr_h2_conn__finish_parsed_headers(ph: AcrH2Conn__H2ParsedHeaders, mode: int, seen: dict[str, bool]) -> AcrH2Conn__H2ParsedHeaders:
     method = acr_h2_conn__h2parsedheaders_method(ph)
+    path = acr_h2_conn__h2parsedheaders_path(ph)
+    scheme = acr_h2_conn__h2parsedheaders_scheme(ph)
+    auth = acr_h2_conn__h2parsedheaders_authority(ph)
+    hdrs = acr_h2_conn__h2parsedheaders_headers(ph)
+    host_v = (hdrs.get("host") if ("host" in hdrs) else "")
     if al_num_eq(mode, 1):
         if (acr_h2_conn__h2parsedheaders_status(ph) < 100):
             return acr_h2_conn__ph_fail(ph, "missing or invalid :status")
@@ -563,18 +754,22 @@ def acr_h2_conn__finish_parsed_headers(ph: AcrH2Conn__H2ParsedHeaders, mode: int
         return ph
     elif ((not (":method" in seen)) or al_num_eq(al_len(method), 0)):
         return acr_h2_conn__ph_fail(ph, "missing :method")
+    elif ((":authority" in seen) and
+        ("host" in hdrs) and
+        (not al_truthy(acr_h2_conn__ascii_ci_eq(auth, host_v)))):
+        return acr_h2_conn__ph_fail(ph, "conflicting :authority and host")
     elif al_equal(method, "CONNECT"):
-        if ((":scheme" in seen) or
-            (":path" in seen) or
-            al_num_eq(al_len(acr_h2_conn__h2parsedheaders_authority(ph)), 0)):
+        if ((":scheme" in seen) or (":path" in seen) or al_num_eq(al_len(auth), 0)):
             return acr_h2_conn__ph_fail(ph, "malformed CONNECT request")
         else:
             return ph
     elif ((not (":scheme" in seen)) or (not (":path" in seen))):
         return acr_h2_conn__ph_fail(ph, "missing :scheme or :path")
-    elif (al_num_eq(al_len(acr_h2_conn__h2parsedheaders_path(ph)), 0) or
-        al_num_eq(al_len(acr_h2_conn__h2parsedheaders_scheme(ph)), 0)):
+    elif (al_num_eq(al_len(path), 0) or al_num_eq(al_len(scheme), 0)):
         return acr_h2_conn__ph_fail(ph, "empty :path or :scheme")
+    elif (al_truthy(acr_h2_conn__http_scheme_p(scheme)) and
+        (not (al_num_eq(al_at(path, 0), 47) or (al_equal(method, "OPTIONS") and al_equal(path, "*"))))):
+        return acr_h2_conn__ph_fail(ph, "invalid :path form for http/https")
     else:
         return ph
 
@@ -1274,11 +1469,11 @@ def acr_h2_conn__resp_strip_early_hints(headers: dict[str, str]) -> dict[str, st
 # (no END_STREAM), then the final HEADERS and DATA.
 # !caps: !actors
 def acr_h2_conn__srv_send_resp(writer: Pid[AcrH2Conn__H2WriterCmd], sid: int, status: int, headers: dict[str, str], body: str) -> bool:
-    __xar_t18_tmp454 = acr_h2_conn__resp_early_hints_info(status, headers)
-    if (__xar_t18_tmp454 is None):
+    __xar_t18_tmp475 = acr_h2_conn__resp_early_hints_info(status, headers)
+    if (__xar_t18_tmp475 is None):
         None
     else:
-        info = __xar_t18_tmp454
+        info = __xar_t18_tmp475
         send(writer, AcrH2Conn__H2WSendInfo(sid, info))
     send(
         writer,
