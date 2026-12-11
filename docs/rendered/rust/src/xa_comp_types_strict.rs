@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 62 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 64 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -275,6 +275,72 @@ pub fn xa_gtyp_type_has_fn_p(t0: Val, subst: Val) -> Val {
         None
     } else {
         xa_gtyp_type_has_fn_loop(vec![d], subst)
+    }
+}
+
+/// Explicit-stack walk testing whether any dereferenced node of a type term is an erased newtype (`nt:` code or
+/// generic newtype application).
+pub fn xa_gtyp_type_has_nt_loop(stk: Val, st0: Val, subst: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let d = xa_gtyp_deref(head(stk), subst);
+        let rem = tail(stk);
+        if d.is_none() {
+            xa_gtyp_type_has_nt_loop(rem, st0, subst)
+        } else if stringp(d) {
+            if al_truthy(&(xa_nt_code_p(d))) {
+                true
+            } else {
+                xa_gtyp_type_has_nt_loop(rem, st0, subst)
+            }
+        } else if (!pairp(d)) {
+            xa_gtyp_type_has_nt_loop(rem, st0, subst)
+        } else if ((head(d) == "g") || (head(d) == "m")) {
+            if (stringp(nth(1, d)) && (!(xa_nt_rep(nth(1, d), st0)).is_none())) {
+                true
+            } else {
+                let s1 = xa_rev_prepend(nth(2, d), rem);
+                let lits = xa_nth_safe(3, d);
+                let s2 = (if pairp(lits) { xa_rev_prepend(lits, s1) } else { s1 });
+                xa_gtyp_type_has_nt_loop(s2, st0, subst)
+            }
+        } else if (head(d) == "h") {
+            let lits = xa_nth_safe(2, d);
+            xa_gtyp_type_has_nt_loop((if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }), st0, subst)
+        } else if ((head(d) == "?") && pairp(tail(d))) {
+            xa_gtyp_type_has_nt_loop(cons(nth(1, d), rem), st0, subst)
+        } else if al_truthy(&(xa_gtyp_or_p(d))) {
+            xa_gtyp_type_has_nt_loop(xa_rev_prepend(nth(1, d), rem), st0, subst)
+        } else if al_truthy(&(xa_gtyp_vn_p(d))) {
+            xa_gtyp_type_has_nt_loop(cons(nth(2, d), rem), st0, subst)
+        } else if ((head(d) == "u") && pairp(tail(tail(d)))) {
+            xa_gtyp_type_has_nt_loop(cons(nth(1, d), cons(nth(2, d), rem)), st0, subst)
+        } else if ((head(d) == "fn") && pairp(tail(tail(d)))) {
+            xa_gtyp_type_has_nt_loop(cons(nth(2, d), xa_rev_prepend(nth(1, d), rem)), st0, subst)
+        } else if ((head(d) == "values") && pairp(tail(d))) {
+            xa_gtyp_type_has_nt_loop(xa_rev_prepend(nth(1, d), rem), st0, subst)
+        } else {
+            xa_gtyp_type_has_nt_loop(rem, st0, subst)
+        }
+    }
+}
+
+/// True iff type term `t0` contains a nominal newtype anywhere inside it (O(1) nil when the module declares none).
+pub fn xa_gtyp_type_has_nt_p(t0: Val, st0: Val, subst: Val) -> Val {
+    if xa_nte_needed_p(st0).is_none() {
+        None
+    } else {
+        let d = xa_gtyp_deref(t0, subst);
+        if d.is_none() {
+            None
+        } else if stringp(d) {
+            xa_nt_code_p(d)
+        } else if (!pairp(d)) {
+            None
+        } else {
+            xa_gtyp_type_has_nt_loop(vec![d], st0, subst)
+        }
     }
 }
 
