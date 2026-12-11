@@ -1,0 +1,107 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_parity_test.aln -- Multi-target parity gate for AlienOS Wireless suites.
+;;;
+;;; Compiles and executes run_crypto_wl_test, run_os_net_wl_e2e_test, and
+;;; run_os_net_wl_v4_composition_test across:
+;;;   1. x86-64 -O1
+;;;   2. x86-64 -O2
+;;;   3. x86-64 -O2 --gc-size 65536 (GC64K)
+;;;   4. AArch64 (--target aarch64-linux -O2) via qemu-aarch64 (preflighted, [SKIP] if absent)
+
+(import sh :as sh)
+(import str :as s)
+
+;; Build the compiler argv for one (suite, target) pair.
+(def- build-compile-argv ((alien-bin str) (src str) (out-bin str) (flags (list str))) -> (list (? str))
+  (append (list alien-bin "--lib-dir" "lib")
+          (append flags (list "--file" src "--bin" out-bin))))
+
+;; Compile one suite for a target and execute the resulting binary (optionally under qemu-aarch64).
+(def- run-one-target ((alien-bin str) (td str) (suite-tag str) (src str)
+                      (tgt-tag str) (flags (list str)) (runner (? str))) -> bool (!io !fs !exec !try)
+  (let* ((out-bin (sh/path-join td (cat suite-tag "_" tgt-tag)))
+         (c-argv (build-compile-argv alien-bin src out-bin flags))
+         (c-res (sh/exec-cmd c-argv ""))
+         (c-rc (at c-res 0)))
+    (if (not (fx= c-rc 0))
+      (progn
+        (print-err (cat "[FAIL] parity compile " suite-tag " [" tgt-tag "] rc=" (str c-rc)
+                        "\n" (at c-res 2)))
+        nil)
+      (let* ((r-argv (if (null runner) (list out-bin) (list runner out-bin)))
+             (r-res (sh/exec-cmd r-argv ""))
+             (r-rc (at r-res 0))
+             (r-out (at r-res 1))
+             (r-err (at r-res 2))
+             (ok (and (fx= r-rc 0) (s/contains r-out "[PASS]") (not (s/contains r-out "[FAIL]")))))
+        (if ok
+          t
+          (progn
+            (print-err (cat "[FAIL] parity run " suite-tag " [" tgt-tag "] rc=" (str r-rc)
+                            "\nstdout: " r-out "\nstderr: " r-err))
+            nil))))))
+
+;; Run all 4 targets (-O1, -O2, -O2 GC64K, and AArch64 -O2 when qemu-aarch64 is present) for one suite.
+(def- run-suite-matrix ((alien-bin str) (td str) (suite-tag str) (src str) (qemu (? str)))
+    -> (vec i64) (!io !fs !exec !try)
+  (let* ((ok-o1 (run-one-target alien-bin td suite-tag src "x64_o1" (list "-O1") nil))
+         (ok-o2 (run-one-target alien-bin td suite-tag src "x64_o2" (list "-O2") nil))
+         (ok-gc (run-one-target alien-bin td suite-tag src "x64_o2_gc64k"
+                                (list "-O2" "--gc-size" "65536") nil))
+         (a64-skip (if (null qemu)
+                     (progn
+                       (print (cat "[SKIP] " suite-tag " [aarch64_o2]: qemu-aarch64 not found"))
+                       1)
+                     0))
+         (ok-a64 (if (null qemu)
+                   t
+                   (run-one-target alien-bin td suite-tag src "aarch64_o2"
+                                   (list "--target" "aarch64-linux" "-O2") qemu)))
+         (passed (fx+ (if ok-o1 1 0)
+                      (fx+ (if ok-o2 1 0)
+                           (fx+ (if ok-gc 1 0) (if (and (fx= a64-skip 0) ok-a64) 1 0)))))
+         (failed (fx+ (if ok-o1 0 1)
+                      (fx+ (if ok-o2 0 1)
+                           (fx+ (if ok-gc 0 1) (if (and (fx= a64-skip 0) (not ok-a64)) 1 0))))))
+    (vec passed failed a64-skip)))
+
+;; Accumulate (passed, failed, skipped) counts across all wireless parity suites.
+(def- run-all-suites ((alien-bin str) (td str) (suites (list (pair str str))) (qemu (? str))
+                      (p-acc i64) (f-acc i64) (s-acc i64))
+    -> (vec i64) (!io !fs !exec !try)
+  (if (null suites)
+    (vec p-acc f-acc s-acc)
+    (let* ((item (car suites))
+           (r (run-suite-matrix alien-bin td (car item) (cdr item) qemu)))
+      (run-all-suites alien-bin td (cdr suites) qemu
+                      (fx+ p-acc (at r 0)) (fx+ f-acc (at r 1)) (fx+ s-acc (at r 2))))))
+
+;; CLI entry point for tests/run_os_net_wl_parity_test.aln.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien-bin (sh/abs-path "build/alien"))
+         (qemu (sh/find-qemu-aarch64))
+         (suites (list (cons "crypto_wl" "tests/run_crypto_wl_test.aln")
+                       (cons "os_net_wl_e2e" "tests/run_os_net_wl_e2e_test.aln")
+                       (cons "os_net_wl_v4_composition" "tests/run_os_net_wl_v4_composition_test.aln"))))
+    (if (not (sh/exec-p alien-bin))
+      (progn (print-err (cat "[FAIL] run_os_net_wl_parity_test: missing " alien-bin)) 1)
+      (let* ((res (sh/with-temp-dir "wl_parity_"
+                    (lambda ((td str)) -> (vec i64)
+                      (run-all-suites alien-bin td suites qemu 0 0 0))))
+             (passed (at res 0))
+             (failed (at res 1))
+             (skipped (at res 2)))
+        (cond
+          ((fx> failed 0)
+           (print-err (cat "[FAIL] run_os_net_wl_parity_test: "
+                           (str passed) " passed, " (str failed) " failed, " (str skipped) " skipped"))
+           1)
+          ((fx> skipped 0)
+           (print (cat "[PASS] run_os_net_wl_parity_test: PASSED-WITH-SKIPS ("
+                       (str passed) " passed, " (str skipped) " skipped)"))
+           0)
+          (t
+           (print (cat "[PASS] run_os_net_wl_parity_test: "
+                       (str passed) "/" (str passed)
+                       " runs passed (3 suites x x86-64 -O1, -O2, -O2 GC64K, AArch64 -O2)"))
+           0))))))
