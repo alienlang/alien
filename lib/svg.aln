@@ -463,14 +463,15 @@
   (def- scale-dashes ((xs (list f64)) (sc f64) (acc (list f64))) -> (list f64)
     (if (null xs) (reverse acc) (scale-dashes (cdr xs) sc (cons (f64* (car xs) sc) acc))))
 
-  ;; True iff affine matrix ctm is a uniform similarity transform (scale + rotate + translate, no skew/aspect distortion).
+  ;; True iff affine matrix ctm is a finite uniform similarity transform (no skew, aspect distortion, or overflow).
   (def- uniform-ctm? ((ctm m/Matrix)) -> bool
     (let* ((a (m/matrix-a ctm)) (b (m/matrix-b ctm))
            (c (m/matrix-c ctm)) (d (m/matrix-d ctm))
            (n1 (f64+ (f64* a a) (f64* b b)))
            (n2 (f64+ (f64* c c) (f64* d d)))
            (dot (f64+ (f64* a c) (f64* b d))))
-      (and (f64< (m/f64-abs (f64- n1 n2)) (f64* 1.0e-5 (m/f64-max 1.0 n1)))
+      (and (m/f64-finite? n1) (m/f64-finite? n2) (m/f64-finite? dot)
+           (f64< (m/f64-abs (f64- n1 n2)) (f64* 1.0e-5 (m/f64-max 1.0 n1)))
            (f64< (m/f64-abs dot) (f64* 1.0e-5 (m/f64-max 1.0 n1))))))
 
   ;; Renders fill and stroke of one local-space path directly into affine packed RGBA !i32-vec px.
@@ -534,18 +535,22 @@
            (ry1 (if (f64< ry 0.0) rx1 ry)))
       (rp/path-rounded-rect (rp/path-empty) x y w h rx1 ry1)))
 
-  ;; Concatenates direct and nested text content of a <text>/<tspan> node.
-  (def- collect-text ((nodes (list xml/XmlNode)) (sb !strbuf)) -> str
+  ;; Appends direct and nested text content of a <text>/<tspan> subtree directly into sb in O(n) single-pass memory.
+  (def- collect-text-into ((nodes (list xml/XmlNode)) (sb !strbuf)) -> !strbuf
     (if (null nodes)
-      (strbuf-to-str sb)
+      sb
       (let* ((nd (car nodes))
              (k (xml/xml-kind nd)))
         (cond
           ((or (eq k 'text) (eq k 'cdata))
-           (collect-text (cdr nodes) (strbuf-push-str! sb (node-body nd))))
+           (collect-text-into (cdr nodes) (strbuf-push-str! sb (node-body nd))))
           ((eq k 'element)
-           (collect-text (cdr nodes) (strbuf-push-str! sb (collect-text (xml/xml-children nd) (strbuf-new 32)))))
-          (t (collect-text (cdr nodes) sb))))))
+           (collect-text-into (cdr nodes) (collect-text-into (xml/xml-children nd) sb)))
+          (t (collect-text-into (cdr nodes) sb))))))
+
+  ;; Concatenates direct and nested text content of a <text>/<tspan> node.
+  (def- collect-text ((nodes (list xml/XmlNode)) (sb !strbuf)) -> str
+    (strbuf-to-str (collect-text-into nodes sb)))
 
   ;; Renders a <text> element using ctx's optional TrueType font (no-op when font is nil).
   (def- draw-text-elem! ((ctx SvgCtx) (px !i32-vec) (attrs (list xml/XmlAttr)) (kids (list xml/XmlNode))
@@ -700,7 +705,9 @@
                                            (attr-get attrs "preserveAspectRatio"))
                            (m/mat-scale (f64/ (f64 ow) (m/f64-max 1.0e-6 aw))
                                         (f64/ (f64 oh) (m/f64-max 1.0e-6 ah))))))
-               (res/Ok (make-svgviewport ow oh eff-vbw eff-vbh mat)))))))))
+               (if (not (m/mat-finite? mat))
+                 (res/Err "svg: non-finite viewport transform")
+                 (res/Ok (make-svgviewport ow oh eff-vbw eff-vbh mat))))))))))
 
   ;; Parses and renders an SVG document string with explicit output dimensions (0 = auto), SvgLimits, and optional TrueType font.
   (def svg-render-opts ((xml-str str) (width i64) (height i64) (lim SvgLimits)

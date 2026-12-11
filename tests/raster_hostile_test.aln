@@ -5,8 +5,13 @@
 
 (import result :as res)
 (import raster :as r)
+(import raster_math :as rm)
+(import raster_path :as rp)
+(import raster_scan :as rs)
+(import raster_stroke :as rst)
 (import ttf :as ttf)
 (import svg :as svg)
+(import svg_parse :as sp)
 
 ;; Asserts cond is true or raises with failure message.
 (def- assert! ((ok bool) (msg str)) -> bool
@@ -501,10 +506,69 @@
                (cat "(ok=" (cat (str ok-t) (cat ") total=" (cat (str (fx+ ns nt))
                (cat " raises=0 ms=" (str ms)))))))))))))))))
 
+;; Tests fixnum buffer-size overflows, non-finite matrix/length/transform/viewBox guards, dash overflow, and nested <tspan>.
+(def- test-overflow-and-finite-regressions () -> bool (!io !try)
+  (let* ((lim (rp/raster-default-limits))
+         (rect (rp/path-rect (rp/path-empty) 0.0 0.0 10.0 10.0))
+         (ed (match (rp/path-flatten-edges rect 0.25 lim)
+               ((res/Ok e) e)
+               ((res/Err _) (rp/make-edges (f64-vec-make 0 0.0) 0 0.0 0.0 0.0 0.0))))
+         (cl (rs/clip-full 16 16))
+         (red (r/paint-solid (r/rgba 255 0 0 255)))
+         (nest-svg (cat "<svg width=\"16\" height=\"16\"><text x=\"1\" y=\"12\">"
+                        (cat (repeat-str "<tspan>" 64)
+                             (cat "hi" (cat (repeat-str "</tspan>" 64) "</text></svg>"))))))
+    (and
+      (no-raise! "px32-make huge overflowing dims returns empty"
+        (lambda () -> bool (fx= (i32-vec-len (rs/px32-make 2147483648 1073741824 (r/rgba 255 0 0 255))) 0)))
+      (no-raise! "px32-fill-edges huge overflowing dims safe no-op"
+        (lambda () -> bool
+          (let ((out (rs/px32-fill-edges (i32-vec-make 16 0) 2147483648 1073741824 cl ed 'nonzero red)))
+            (fx= (i32-vec-len out) 16))))
+      (no-raise! "raster-fill-edges-buf huge overflowing dims safe no-op"
+        (lambda () -> bool
+          (let ((out (rs/raster-fill-edges-buf (u8-vec-make 16 0) 1073741824 1073741824 cl ed 'nonzero red)))
+            (fx= (u8-vec-len out) 16))))
+      (no-raise! "ttf-draw-text-buf huge overflowing dims safe no-op"
+        (lambda () -> bool
+          (match (ttf/ttf-parse (seed-ttf))
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (let ((out (ttf/ttf-draw-text-buf (u8-vec-make 16 0) 1073741824 1073741824 cl lim f "A" 0.0 8.0 8.0 red)))
+               (fx= (u8-vec-len out) 16))))))
+      (no-raise! "mat-invert rejects non-finite translation inverse"
+        (lambda () -> bool (null (rm/mat-invert (rm/make-matrix 1.0e-7 0.0 0.0 1.0e-7 1.0e305 1.0e305)))))
+      (no-raise! "stroke-path-edges odd dash cycle overflow renders solid"
+        (lambda () -> bool
+          (match (rst/stroke-path-edges rect (rst/make-strokestyle 2.0 'butt 'miter 4.0 (list 1.0e308) 0.0) lim)
+            ((res/Ok e) (fx> (rp/edges-count e) 0))
+            ((res/Err _) nil))))
+      (no-raise! "stroke-path-edges extreme dash offset stays finite"
+        (lambda () -> bool
+          (match (rst/stroke-path-edges rect (rst/make-strokestyle 2.0 'butt 'miter 4.0 (list 2.0 2.0) 1.0e308) lim)
+            ((res/Ok e) (fx> (rp/edges-count e) 0))
+            ((res/Err _) nil))))
+      (no-raise! "svg-parse-length unit overflow falls back to finite default"
+        (lambda () -> bool (rm/f64-finite? (sp/svg-parse-length "1e308in" 100.0 0.0))))
+      (no-raise! "svg-parse-transform chained scale overflow stays finite"
+        (lambda () -> bool (rm/mat-finite? (sp/svg-parse-transform "scale(1e200) scale(1e200)"))))
+      (no-raise! "svg-render tiny viewBox non-finite viewport returns Err"
+        (lambda () -> bool
+          (is-err? (svg/svg-render "<svg width=\"16\" height=\"16\" viewBox=\"0 0 1e-308 1e-308\"><rect width=\"1\" height=\"1\" fill=\"red\"/></svg>"))))
+      (no-raise! "svg-render nested tspan single-pass collect-text"
+        (lambda () -> bool
+          (match (ttf/ttf-parse (seed-ttf))
+            ((res/Err _) nil)
+            ((res/Ok f)
+             (match (svg/svg-render-opts nest-svg 16 16 (svg/svg-default-limits) f)
+               ((res/Ok _) t)
+               ((res/Err _) nil)))))))))
+
 ;; Default test entry point: crafted hostile cases + adversarial review regressions + 4,000 mutants.
 (def main () -> str (!io !try)
   (let* ((_ (assert! (test-crafted-hostile) "crafted hostile cases"))
          (_r (assert! (test-review-regressions) "adversarial review regressions"))
+         (_o (assert! (test-overflow-and-finite-regressions) "overflow and finite regressions"))
          (msg (run-fuzz-count 2000)))
     (cat msg " ALL_TESTS_PASSED")))
 
@@ -512,5 +576,6 @@
 (def fuzz50k () -> str (!io !try)
   (let* ((_ (assert! (test-crafted-hostile) "crafted hostile cases"))
          (_r (assert! (test-review-regressions) "adversarial review regressions"))
+         (_o (assert! (test-overflow-and-finite-regressions) "overflow and finite regressions"))
          (msg (run-fuzz-count 25000)))
     (cat msg " FUZZ50K_PASSED")))

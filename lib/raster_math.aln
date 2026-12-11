@@ -379,14 +379,15 @@
            (det (f64- (f64* a d) (f64* b c))))
       (if (or (not (f64-finite? det)) (f64< (f64-abs det) 1.0e-18))
         nil
-        (let ((inv (f64/ 1.0 det)))
-          (make-matrix
-            (f64* d inv)
-            (f64* (f64- 0.0 b) inv)
-            (f64* (f64- 0.0 c) inv)
-            (f64* a inv)
-            (f64* (f64- (f64* c f) (f64* d e)) inv)
-            (f64* (f64- (f64* b e) (f64* a f)) inv))))))
+        (let* ((inv (f64/ 1.0 det))
+               (res (make-matrix
+                      (f64* d inv)
+                      (f64* (f64- 0.0 b) inv)
+                      (f64* (f64- 0.0 c) inv)
+                      (f64* a inv)
+                      (f64* (f64- (f64* c f) (f64* d e)) inv)
+                      (f64* (f64- (f64* b e) (f64* a f)) inv))))
+          (if (mat-finite? res) res nil)))))
 
   ;; True iff every entry of m is finite.
   (def mat-finite? ((m Matrix)) -> bool

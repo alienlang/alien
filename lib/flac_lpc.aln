@@ -25,24 +25,30 @@
     (if (fx= k 0) acc
       (cos-series x2 (fx- k 1) (f64- 1.0 (f64/ (f64* x2 acc) (f64 (fx* (fx* 2 k) (fx- (fx* 2 k) 1))))))))
 
-  ;; floor(x) as an integer for |x| below 2^52.
+  ;; floor(x) as an integer for |x| below 2^52 (0 for NaN/Inf, clamped at +-2^52 so f64->int never traps).
   (def f64-floor-int ((x f64)) -> i64
-    (let* ((t0 (f64->int x)) (t1 (if (fixnump t0) t0 0)))
-      (if (and (f64< x 0.0) (not (f64= (f64 t1) x))) (fx- t1 1) t1)))
+    (cond
+      ((not (f64= (f64- x x) 0.0)) 0)
+      ((not (f64< x 4503599627370496.0)) 4503599627370496)
+      ((not (f64> x -4503599627370496.0)) -4503599627370496)
+      (t (let* ((t0 (f64->int x)) (t1 (if (fixnump t0) t0 0)))
+           (if (and (f64< x 0.0) (not (f64= (f64 t1) x))) (fx- t1 1) t1)))))
 
   ;; Round half away from zero, as an integer, for |x| below 2^52.
   (def f64-round-int ((x f64)) -> i64
     (if (f64< x 0.0) (fx- (f64-floor-int (f64+ (f64* x -1.0) 0.5))) (f64-floor-int (f64+ x 0.5))))
 
-  ;; cos(x) by reduction to [0, pi] and the identity cos(x) = -cos(pi - x) above pi / 2.
+  ;; cos(x) by reduction to [0, pi] and the identity cos(x) = -cos(pi - x) above pi / 2 (NaN on non-finite input).
   (def f64-cos ((x f64)) -> f64
-    (let* ((pi 3.141592653589793) (tp 6.283185307179586)
-           (a (if (f64< x 0.0) (f64* x -1.0) x))
-           (r (f64- a (f64* tp (f64 (f64-floor-int (f64/ a tp))))))
-           (m (if (f64> r pi) (f64- tp r) r)))
-      (if (f64> m 1.5707963267948966)
-        (f64* -1.0 (cos-series (let ((y (f64- pi m))) (f64* y y)) 12 1.0))
-        (cos-series (f64* m m) 12 1.0))))
+    (if (not (f64= (f64- x x) 0.0))
+      (f64/ 0.0 0.0)
+      (let* ((pi 3.141592653589793) (tp 6.283185307179586)
+             (a (if (f64< x 0.0) (f64* x -1.0) x))
+             (r (f64- a (f64* tp (f64 (f64-floor-int (f64/ a tp))))))
+             (m (if (f64> r pi) (f64- tp r) r)))
+        (if (f64> m 1.5707963267948966)
+          (f64* -1.0 (cos-series (let ((y (f64- pi m))) (f64* y y)) 12 1.0))
+          (cos-series (f64* m m) 12 1.0)))))
 
   ;; sin(x) as cos(x - pi / 2).
   (def f64-sin ((x f64)) -> f64
@@ -98,12 +104,19 @@
   (def- ones ((w !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) w (ones (f64-vec-set w i 1.0) (fx+ i 1) n)))
 
-  ;; The n-point Tukey window with taper fraction p (libFLAC's tukey(p) shape).
+  ;; The n-point Tukey window with taper fraction p clamped to [0, 1] (libFLAC's tukey(p) shape; empty when n <= 0).
   (def tukey ((n i64) (p f64)) -> f64-vec
-    (let ((np (fx- (f64-floor-int (f64* (f64/ p 2.0) (f64 n))) 1)))
-      (if (fx> np 0)
-        (tukey-fill (ones (f64-vec-make n 0.0) 0 n) 0 np n)
-        (ones (f64-vec-make n 0.0) 0 n))))
+    (if (fx<= n 0)
+      (f64-vec-make 0 0.0)
+      (let* ((pc (cond ((or (not (f64= (f64- p p) 0.0)) (not (f64> p 0.0))) 0.0)
+                       ((f64> p 1.0) 1.0)
+                       (t p)))
+             (np0 (fx- (f64-floor-int (f64* (f64/ pc 2.0) (f64 n))) 1))
+             (np-max (fxshr (fx- n 1) 1))
+             (np (if (fx> np0 np-max) np-max np0)))
+        (if (fx> np 0)
+          (tukey-fill (ones (f64-vec-make n 0.0) 0 n) 0 np n)
+          (ones (f64-vec-make n 0.0) 0 n)))))
 
   ;; Windowed samples x[off + i] * w[i] for i in [0, n).
   (def- windowed ((x i64-vec) (off i64) (w f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -251,11 +264,14 @@
   ;; Quantization
   ;; ---------------------------------------------------------------------------
 
-  ;; Largest |c[j]| for j < order.
+  ;; Largest |c[j]| for j < order (propagates NaN immediately so quantize rejects non-finite predictors).
   (def- cmax ((c f64-vec) (j i64) (order i64) (acc f64)) -> f64
     (if (fx>= j order) acc
-      (let* ((v (f64-vec-ref c j)) (a (if (f64< v 0.0) (f64* v -1.0) v)))
-        (cmax c (fx+ j 1) order (if (f64> a acc) a acc)))))
+      (let ((v (f64-vec-ref c j)))
+        (if (not (f64= v v))
+          v
+          (let ((a (if (f64< v 0.0) (f64* v -1.0) v)))
+            (cmax c (fx+ j 1) order (if (f64> a acc) a acc)))))))
 
   ;; Quantizes with error feedback: q[j] = round(c[j] * 2^shift + carried error), clamped to [lo, hi].
   (def- quant-loop ((c f64-vec) (j i64) (order i64) (scale f64) (lo i64) (hi i64) (e f64) (acc (list i64))) -> (list i64)
@@ -265,11 +281,13 @@
         (quant-loop c (fx+ j 1) order scale lo hi (f64- v (f64 q)) (cons q acc)))))
 
   ;; Quantizes the order-order predictor c to precision bits (2..15): returns (shift . coefficients), or a shift
-  ;; of -1 when the coefficients are all zero, not finite, or would need a negative shift.
+  ;; of -1 when the coefficients are all zero, not finite, out of bounds, or would need a negative shift.
   (def quantize ((c f64-vec) (order i64) (precision i64)) -> (pair i64 i64-vec)
-    (let ((m (cmax c 0 order 0.0)))
-      (if (or (not (f64> m 0.0)) (not (f64< m 1.0e15))) (cons -1 (i64-vec-make 0 0))
-        (let* ((lg (exp2-of m 0)) (sh0 (fx- (fx- precision 2) lg)) (sh (if (fx> sh0 15) 15 sh0)))
-          (if (fx< sh 0) (cons -1 (i64-vec-make 0 0))
-            (let ((hi (fx- (fxshl 1 (fx- precision 1)) 1)))
-              (cons sh (i64-vec-from-list (quant-loop c 0 order (f64 (fxshl 1 sh)) (fx- (fx- hi) 1) hi 0.0 nil))))))))))
+    (if (or (fx<= order 0) (fx> order (f64-vec-len c)) (fx< precision 2) (fx> precision 15))
+      (cons -1 (i64-vec-make 0 0))
+      (let ((m (cmax c 0 order 0.0)))
+        (if (or (not (f64> m 0.0)) (not (f64< m 1.0e15))) (cons -1 (i64-vec-make 0 0))
+          (let* ((lg (exp2-of m 0)) (sh0 (fx- (fx- precision 2) lg)) (sh (if (fx> sh0 15) 15 sh0)))
+            (if (fx< sh 0) (cons -1 (i64-vec-make 0 0))
+              (let ((hi (fx- (fxshl 1 (fx- precision 1)) 1)))
+                (cons sh (i64-vec-from-list (quant-loop c 0 order (f64 (fxshl 1 sh)) (fx- (fx- hi) 1) hi 0.0 nil)))))))))))
