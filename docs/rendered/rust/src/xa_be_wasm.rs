@@ -4186,7 +4186,7 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     };
     let all_air_fns = xa_append_fast(ufns, xa_append_fast(rfns, own_fns));
     let nogc0 = xa_be_wasm_nogc_set(all_air_fns);
-    let mc0c = map_put(map_put(map_put(map_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_air_fns, nogc0)), "noframe-nat", xa_be_wasm_noframe_nat_set(all_air_fns, nogc0, xa_be_wasm_o(mc0b, "no-tail-call"))), "mvn-obs", xa_be_wasm_mvn_obs_set(all_air_fns, bclo_flbls, cmod1, fn_lbl_map, rt_lbl_map));
+    let mc0c = map_put(map_put(map_put(mc0b, "nogc", nogc0), "nat-leaf", xa_be_wasm_nat_leaf_set(all_air_fns, nogc0)), "mvn-obs", xa_be_wasm_mvn_obs_set(all_air_fns, bclo_flbls, cmod1, fn_lbl_map, rt_lbl_map));
     let stub_specs = xa_be_wasm_stub_specs();
     let r0 = xa_be_wasm_reg_named(stub_specs, nimp, mc0c);
     let r1 = xa_be_wasm_reg_air(ufns, tail(r0), head(r0), true);
@@ -4209,8 +4209,9 @@ pub fn xa_be_wasm_compile_mod_opts_v(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_m
     };
     let mc1 = {
         let __th_1 = head(r5);
-        let __th_2 = xa_be_wasm_mput("lbl2name", lbl2, __th_1);
-        xa_be_wasm_mput("data-lbls", dlbls2, __th_2)
+        let __th_2 = xa_be_wasm_mput("noframe-nat", xa_be_wasm_noframe_nat_set(all_air_fns, nogc0, head(r5)), __th_1);
+        let __th_3 = xa_be_wasm_mput("lbl2name", lbl2, __th_2);
+        xa_be_wasm_mput("data-lbls", dlbls2, __th_3)
     };
     let cu = xa_be_wasm_compile_fns_par(ufns, data_map, fn_lbl_map, None, mc1);
     let cr = xa_be_wasm_compile_fns_par(rfns, rt_dm, rt_lbl_map, true, tail(cu));

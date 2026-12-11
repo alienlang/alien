@@ -4820,7 +4820,15 @@ private func xaBeWasmVShadowOne(_ f: Any?, _ maxSlots: Any?, _ availBytes: Any?,
             }
         }
     }())
-    let scan = (availBytes <= 0 ? nil : xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, [:], nil, nil))
+    let fnRes = ({
+        let info = ((mc == nil || mc["fns"] == nil) ? nil : xaBeWasmFnInfo(xaAirFnName(f), mc))
+        if info == nil {
+            return xaBeWasmResVts(xaAirFnRets(f))
+        } else {
+            return xaBeWasmInfoRvts(info)
+        }
+    }())
+    let scan = (availBytes <= 0 ? nil : xaBeWasmScanFn(blks, 0, nb, fnRes, mc, 0, 0, [:], nil, nil))
     let s = (scan == nil ? 0 : nth(0, scan))
     let r = (scan == nil ? 0 : nth(1, scan))
     let hasCall = (scan == nil ? nil : nth(4, scan))

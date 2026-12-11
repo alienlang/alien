@@ -106667,8 +106667,8 @@
                   (if (== gcm_hw 0) (memcpy (ptr+ ce 64) kbuf kl))))))
           ;; Build 12-byte RFC 8446 §5.3 nonce = iv XOR (0^4 || u64_be(seq)) with 4-byte aligned accesses.
           (store i32 nonce 0 (load i32 ivbuf 0))
-          (store i32 nonce 4 (trunc i32 (xor (load i32 ivbuf 4) (bswap32 (trunc i32 (shr seq 32))))))
-          (store i32 nonce 8 (trunc i32 (xor (load i32 ivbuf 8) (bswap32 (trunc i32 seq)))))
+          (store i32 nonce 4 (trunc i32 (xor (zext i64 (load i32 ivbuf 4)) (zext i64 (bswap32 (trunc i32 (shr seq 32)))))))
+          (store i32 nonce 8 (trunc i32 (xor (zext i64 (load i32 ivbuf 8)) (zext i64 (bswap32 (trunc i32 seq))))))
           (let ((e_ip i64 ip) (e_plen i64 plen) (e_tail i64 0))
             (if (!= tail_ict 0)
               (if (== gcm_hw 1)
@@ -136384,7 +136384,7 @@ UE U2 ^NE !UE0 #PB JlI0Ilo+JlYyIlY8x8vvBAAAAkO @NE
 VE U2 ^NE !VE0 #PB JlI0Ilo+JlYyIlY8/GAAAAgvBAAAAkO @NE
 WE U7 ^hDiB !WE0 VhUilrGAIFI7YDAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIzUjdCy///PTJ2FwM1Ynw8///zUidhbMAz0idBcQIOASLWE2Bh4QBgbCAAAABh4QCgLdAAAABh4QDgLbAAAABh4QEg7cAAAABh4QFgbMAAAABh4QGg7MAAAABh4QHgLIAAAABh4QIg7aAAAABh4QJgbZAAAABh4QKgbeAAAABh4QLEDwBh4QMgbAAAAABh4QNg0i1hOTJmNTL2EuItYfwj0iVBeQ46AAAAA6 @hD ItYfQj0i1hLSLWF2IVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPp4yAAAAATL2FwBh4QBgLCAAAABh4QCgbaAAAABh4QJgrdAAAABh4QKEDwBh4QLgbAAAAABh4QMg0i1hOTJmNTL2EuItYfwj0iVBeQ42AAAAA6 @hD ItYfIj0i1hLTL6BSL6EBMl4HIl4TEg0i9BsvQAAAAgO @iB #QB @iB #PA
 XE U86 ^eD1D3D5D2DiBgD4D8DUD6D !XE0 VhUilrGAIFI7YGAAAgUi9BPSJ2E6MlYRgzUiNhdZMtIHlAgAAAATJ2F0lx0icUCCCAAAMlYXIXGSHTQJIDAAAAAAAAQSHPA #OA AAAAAg0g+LAdKg0xFBMIAAAArjASHXEwwAAAAw0idBcSRPOTJ2FuINo/BQnCIdcRwCCAAAw6Ig0xFBLEAAAAIVo00dAuUAAAAseB4qAAAAATNyBMMlYXoiUhSTnCMtYXAzUidB66Ig0xFBKAAAAAINo/BQnBINo/CUHFoD @6D IVIw0pATL2F6BZ/wCUnCIdcRYCAAAAw6Ig0xFhZAAAAAItYfwjO @eD MtYX4yUOY/QhWXAAAw0idBfSBO+/PAAAMlYXQy0idBfSBvODMlYXIiO @UD ItIQIgUhA/AhQWAAAg0iNBJSBH+BIFAyIlYRQiO @8D IlYRAiUhA/AhaSAAAgO @4D IlYh49///jUwg/ATL2FgJFwwMlYXAi0xFC3///PAAAAAFFz2JN4+E8QjuVAAAg0iFBPTBgNSDC+DIFM4Lw0idBYSBMMTJ2Ja////MlYng9///n0iDw0idBPT5g9DFacAAAATL2JY////Jt4QIw0idhKT5g9DF6aAAAATL2JY////Jt4QYw0idhOT5g9DFaZAAAATL2JY////Jt4QQg0g4LwDFGYAAAATJ+N6 @1D MtYng9///n0iDw0idBPT5g9DFaVAAAATL2JY////Jt4QIw0idhKT5g9DF6TAAAATL2JY////Jt4QYw0idhOT5g9DFaSAAAATL2JY////Jt4QQg0g4LwDFGRAAAATL2FkJt4AMtYXIyUOYTXJItYvg9///jO @3D #AB MtYng9///n0iDBCSDCcAJl4QgkUjzhCSL2H2MtoHItoTEwUifgUiPRATL2FmNV42PUoaAAAAItYtg9///j0gGDESL2H0ItYVwiUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9C2///P6 @3D ItYRIz0idi2///PTJiBTL2FyJd8QIIAAAAASLWEwlh0xEUC4AAAAAAAAAgUis31wItYvg9///jO @3D ItYhw9///j0gAHASJWIc////Jl4wJN4+E8Ajn3///nOUDAAAItYv49///jO @5D M1Yng5///zUidBNSHXE2AAAAAUUMbn0g7LwDN2hAAAASHXEsAAAAAUUMbn0g7TwDN+eAAAASLWE8MFA2INI4PgUwgvATL2FgJFwwMlYXYyUidi3///fSLOQSLuEIIVYyPUYpBAAAMtYXY3UhbXnEIVIw01ATL2F8MlD2PQoiBAAAItYv49///jO @1D MtYn49///n0iDBCSFCMdNwUifjO @3D pHWAAAASL2H8ItYdQjO @gD MtYX4yUOYXHEMtYXQm0iDw0idhIT5gNdzg0i9BtvgBAAAgO @iB ItYv49///jO @3D #AB MtYn49///n0iDBBSFCMdIwUifjO @2D ItYh49///z0idhKTJiFCItYh49///z0idhOTJiFGMtYn49///n0xDBSAAAAAJd8QQEAAAAATJiNTL2F8MlIGItYdQz0idBKTB4NSL2H4ItYVAjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9BtvgBAAAgO @iB ItYv49///jO @3D ItYRIz0idhJTJiBTL2FyJd8QIEAAAAASLWEwlh0xEUC4AAAAAAAAAgUis31wItYRwi0gAHASJWEsJl4wJN4+E8AjR4///j0iNhNSDGcAIlYTYnUiLn0g7LwDMOe///PTN2Jw+///MlYXoj0i9BPTJ6N6 @gD MtYX4yUOYT3JItYfo7LYAAAAoD @iB #AB ItYdoz0idBKTB4NSL2H4ItYVAjUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98ki0i9huvgBAAAgO @iB ItYRAXGSHTQJgDAAAAAAAAASJyeXDD #AB #AB MlYXYn+p8///
-YE U85 ^WEiBZEDEEEFEGEHEKD9DxB6DXE !YE0 VhUilrGAIFI7YKAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZMtIHlggAAAATJ2Fulx0icUCECAAAMlYXwWGTLyRJYIAAAwUidhaZMtIHlAiAAAATJ2Folx0icUCKCAAAMlYXYWGSHTQJIDAAAAAAAAASD+vA0pASHXEkgAAAAsOCIdcRQCDAAAASD+vA0pASHXEiBAAAAsOCIdcRIKAAAAASD+fA0pASHXEggAAAAsOCIdcRACBAAAA6 @xB IlYh49///z0idBfSDufA0ZQSDuvA1dB6 @6D IVIw01ATL2Je////BZ/wCUXDIdchw9///DAAAAw6Lg0xFC3///fAAAAAM1Yng1///zUidi2///PTN2Jk9///MlYng9///zUjdCa///PTJ2JW////M1YnA3///zUidC1///PSNWI09///IlYhI9///z0idi1///fZMlIHlAgAAAQSJOcZMlIHlggAAAQZIdMBlgMAAAgAAAAAItYfoj0i1BPSLWF4ItYj49///z0iFi2///PTL2IY////oD @XE IVIwPgYAFAAAItYhI9///z0iYwUidhOTLiFCMlYXgn0g7LwDEiNAAAASL2HiItYto9///j0iVBJSL2EgMtYhY9///z0iNC2///P6 @WE ItYvo9///7LMAAAAoD @iB MtYXgn0g7HwDFOJAAAASLWE6I1Ieog0i1C2///PTL6BSL6EBMl4HIl4TEw0idC3///fTFu9DFaGAAAASNiHQItYtY9///j0iVBISFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKTL2JY////Bt4AMtYnQ9///HUiDw0idC2///fQLOEBINGwItYTYjUwpDyDJj0YJjUMIz0idC1///fQJOEBMtYng9///H0iDhASjBMSL2E2PkMSjlMSxgMTL2JU////Bl4QIw0idhZTFuddPw0idhLTJ2F2xAc63CAAAw0idC3///fSDufAPQokAAAAMtYX42Uhb/gjiBAAAg0i9BLSLWHwMlo2IVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpItYRwi0iNhJSBG+/AAAAMtYX4KEiMgRSNuUAItYVwGDwrzASLWEmItYT4i0iVBMSJ2E2IlYVAz0idBfSDufAPQYoBAAAJN4+C8AhXGAAAw0idi1///PTJ2FuMtYnQ9///zUidhJTN2JU+///MlYXQi0i9hLSLWHmMlY2xIN6 @DE MtYn49///Hk9DTUdMEDwIdcRICAAAAw6JxUjdCp///PTJ2FiMl43ItYd4i0iVhJSL2E0MtYRIjO @EE ItYfIi0i1BMSLWF2ItYTwy0iFBKTL2EkoD @FE IlYRIibAAAAAIVIw01ATL2FiMlYX4me1AAAAMtYXg2Uhb/Ah8BAAAwUjdCv///PTJ2FgNlY2ItYfQi0i1BNSLWFyItYTAz0iFhN6 @HE ItYfAi0i1hK6 @KD INI+BUnLMtYXY3Uhb7XHItYf4i0i1hJSL2EwNlI2MtYTwqbAAAAAoD @GE #LB @iB ItYRIuOSMtYXY3Uhb7XHItYf4i0i1hJSL2EwNlI2MtYTwqbAAAAAoD @GE ItYfQi0i1BNSLWFyItYTwy0iFhNTL2EqoD @HE 4GAAAAASJWEuItYfQ6LQAAAAoD @iB MtYX4yUidBf61CAAAgUj9Ce///PSL2IW////Il4DItYjQ9///jUiPhATL2F0Ml4XQw0idhMTJ+FGMtYXAzUifBCTL2F2Ml4Xow0idBLTJ+FMMtYXoyUifhDTL2FoMl4XAx0idi3///PTJ+FSId8RQxAAAAATL2Jc////JN4+BQHBxk86Eg0iNhOSJ+EWJN4+BQHBxk86Eg0iNBOSJ+EYIl4Rox0idBfSDufA0dgvOAAAAseB+qAAAAA6 @ZE IlYRwz0idheTFuNdMwUifj0i1BO6 @9D MtYXgn0g7LQdMw0idC3///fTFuddRg0i9i1///vvgAAAAgO @iB ItYvg9///7LEAAAAoD @iB ItYvQ9///7LEAAAAoD @iB #4A #AB
+YE U85 ^WEiBZEDEEEFEGEHEKD9DxB6DXE !YE0 VhUilrGAIFI7YKAAAgUi9BPSJWH6IlYVgjUiNhNTJWE0MlYTIXGTLyRJAIAAAwUidBcZMtIHlggAAAATJ2Fulx0icUCECAAAMlYXwWGTLyRJYIAAAwUidhaZMtIHlAiAAAATJ2Folx0icUCKCAAAMlYXYWGSHTQJIDAAAAAAAAASD+vA0pASHXEkgAAAAsOCIdcRQCDAAAASD+vA0pASHXEiBAAAAsOCIdcRIKAAAAASD+fA0pASHXEggAAAAsOCIdcRACBAAAA6 @xB IlYh49///z0idBfSDufA0ZQSDuvA1dB6 @6D IVIw01ATL2Je////BZ/wCUXDIdchw9///DAAAAw6Lg0xFC3///fAAAAAM1Yng1///zUidi2///PTN2Jk9///MlYng9///zUjdCa///PTJ2JW////M1YnA3///zUidC1///PSNWI09///IlYhI9///z0idi1///fZMlIHlAgAAAQSJOcZMlIHlggAAAQZIdMBlgMAAAgAAAAAItYfoj0i1BPSLWF4ItYj49///z0iFi2///PTL2IY////oD @XE IVIwPgY9EAAAItYhI9///z0iYwUidhOTLiFCMlYXgn0g7LwDEiNAAAASL2HiItYto9///j0iVBJSL2EgMtYhY9///z0iNC2///P6 @WE ItYvo9///7LMAAAAoD @iB MtYXgn0g7HwDFOJAAAASLWE6I1Ieog0i1C2///PTL6BSL6EBMl4HIl4TEw0idC3///fTFu9DFaGAAAASNiHQItYtY9///j0iVBISFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKTL2JY////Bt4AMtYnQ9///HUiDw0idC2///fQLOEBItYTYjUwpDyDJjUMIz0idC1///fQJOEBMtYng9///H0iDhASL2E2PkMSxgMTL2JU////Bl4QIw0idhZTFuddPw0idhLTJ2F2xAc63CAAAw0idC3///fSDufAPQokAAAAMtYX42Uhb/gjiBAAAg0i9BLSLWHwMlo2IVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpItYRwi0iNhJSBG+/AAAAMtYX4KEiMgRSNuUAItYVwGDwrzASLWEmItYT4i0iVBMSJ2E2IlYVAz0idBfSDufAPQYoBAAAJN4+C8AhXGAAAw0idi1///PTJ2FuMtYnQ9///zUidhJTN2JU+///MlYXQi0i9hLSLWHmMlY2xIN6 @DE MtYn49///Hk9DTUdMEDwIdcRICAAAAw6JxUjdCp///PTJ2FiMl43ItYd4i0iVhJSL2E0MtYRIjO @EE ItYfIi0i1BMSLWF2ItYTwy0iFBKTL2EkoD @FE IlYRIibAAAAAIVIw01ATL2FiMlYX4me1AAAAMtYXg2Uhb/Ah8BAAAwUjdCv///PTJ2FgNlY2ItYfQi0i1BNSLWFyItYTAz0iFhN6 @HE ItYfAi0i1hK6 @KD INI+BUnLMtYXY3Uhb7XHItYf4i0i1hJSL2EwNlI2MtYTwqbAAAAAoD @GE #LB @iB ItYRIuOSMtYXY3Uhb7XHItYf4i0i1hJSL2EwNlI2MtYTwqbAAAAAoD @GE ItYfQi0i1BNSLWFyItYTwy0iFhNTL2EqoD @HE 4GAAAAASJWEuItYfQ6LQAAAAoD @iB MtYX4yUidBf61CAAAgUj9Ce///PSL2IW////Il4DItYjQ9///jUiPhATL2F0Ml4XQw0idhMTJ+FGMtYXAzUifBCTL2F2Ml4Xow0idBLTJ+FMMtYXoyUifhDTL2FoMl4XAx0idi3///PTJ+FSId8RQxAAAAATL2Jc////JN4+BQHBxk86Eg0iNhOSJ+EWJN4+BQHBxk86Eg0iNBOSJ+EYIl4Rox0idBfSDufA0dgvOAAAAseB+qAAAAA6 @ZE IlYRwz0idheTFuNdMwUifj0i1BO6 @9D MtYXgn0g7LQdMw0idC3///fTFuddRg0i9i1///vvgAAAAgO @iB ItYvg9///7LEAAAAoD @iB ItYvQ9///7LEAAAAoD @iB #4A #AB
 aE U19 ^pDkBmDmBnB7DYEoB $18:zV2YyVGdtMHbvRnOgkmb2FGbpRGIoFmbkxWZsACbl52Z0hGLgEGbn9mcpRHatxCIvJHI0FmYsVGImVHbspA !aE0 #NA @cB #eA INI74wUiDzUiAnUi4nUCwnUiRnUCJ3UCIHk9AfwDFKjAAAATNCk/BZPwH8QhAIAAAgUw/PASJ2H4IFs/DgUi1hNSBr/AIlYVQjUw5PASJ2EyMtIWGwUidBcSJufSDufAPwInBAAAJN4+D8wjSGAAAkUiT3Uhb/AiGGAAAkUiL3Uhb/Ai6FAAAkUg7/PAAAwDP2WAAAATL2FwJF4+AAEAA8wjcFAAAUGSLSQJAFAAAg0g4LQdUwUiYj0gAbASBjOBI1IeBgO @nB ItYfAj0gHbB6 @oB JloxI14Q+zUjABRSNak/M1IWQwUidhLSLWEwINIwRo7FAAAABh4E6OAAAAQQIOVABh4UCgUiCjUwqjQQIO1AIVy/AAAABh4QEkUjDVASL2EwK1ITZYASLWFyIFowAEAAAUGTJSQJAIAAAw0idBcZMlIHlggAAAQZIlIBlAhAAAQZIlIDlghAAAQZIdMBlAiAAAAAAAAAlhUiUUCKCAAAlh0xEUCyAAAAGAAAAg0i9BOSLWH2ItYTQz0iFhbMSHUuFAAAAgO @YE INI+BUXHMlI8lh0xEUC4AAAAAAAAAg0idBPTLWH6IlI7dNMSL2HuItYTAjUjxZB6 @7D I1YP @AD #SA @mB #lA I1YP @AD #SA @mB #lA oD @kB #lA oD @pD #lA
 bE A36 ^pDkBmDmBnB7DZAcEoBYE $35:zV2YyVGdtMHbvRnOgkmb2FGbpRGIoFmbkxWZsACbl52Z0hGLgEGbn9mcpRHatxCIvJHI0FmYsVGImVHbspA !bE0 #NA @cB #eA INI74gUiLjUiIjUi5jUCxjUCRbfwH8QhvMAAAgUjI5v9BfwDF6vAAAASB//AIlYfgjUw+PASJWH2IFs+DgUiVBNTLilBMlYXInUi7n0g7HwDMKqAAAQSDu/AP8ImCAAAJl40NV42PgIjCAAAMtYXIn0g7bxDMCjAAAQSBufBBBAAP84ICAAAJN46VwUidBcZItIBlAUAAAASDivA1RBTJiNSDCcBIFM6EgUj4FA6 @nB ItYfAjO @oB JloxI14Q+jUjIBRSNak/M1IWQwUidhLSPYbAI9gtRFASPYbcCg0D2m3AIF85Iw0D2GEBMlwxINI8Xg0gyPASJANSDa/AItYVIj0gqXASxcNSJ4PSJAPSJWEyM1YQFg0iFBMSDCcBI1IBBUGTJSQJAIAAAw0idBcZMlIHlggAAAATL2FulxUicUCECAAAlhUiEUCGCAAAlh0xEUCICAAABAAAAUGSHTQJoIAAAAAAAAQZIdMBlgMAAAgBAAAAItYfgj0i1hdSJiMSL2E06GAAAAQQ5WAAAAA6 @YE IVIwPgYKBAAAINI+BUXCMtYXI3UhbTHNMtYXA3Uhb7HDItYf4yUiejO @7D #lA ItYRAj0goHw6a8wHECAAAAAAItYT4i0D2yQAIVYy1lASDieAIVIw5lOSFC8DIqGAAAASL2EuI9gtMEASJK86QYGkItYd4Gz/AhIPWg0gCHATL2FwMlj28lOSFCMdfkUiGZASBH+AIl4zMlo9ItYXwz0i1hOSJyeXpD @cE IFc4DgUiPj0i1A @eA #RB @cE ItYf4i0i1BM6 @7D x8PSDeO+ItYN @eA #RB @cE #lA I1YP @dE #SA @mB #lA I1YP @dE #SA @mB #lA oD @kB #lA oD @pD #lA
 eE U21 ^pDkBmDmBnBiBhDdDgD $20:zV2YyVGdtMHbvRnOgkmb2FGbpRGIoFmbkxWZsACbl52Z0hGLgEGbn9mcpRHatxCIvJHI0FmYsVGImVHbspA !eE0 #NA @cB VhUilrWAThUgsDRAAAASJONSJWH6AZ/xH8Qh7GAAAAk9GfwDFGbAAAASNqk/2H8BPUIhBAAAIF8/DgUi9BOTLqlBMlYXYnUi7n0g7HwDMyTAAAQSDu/AP8oMBAAAlh0iEUCQBAAAINI+CUXEItYRYjUwobASNiXAoD @nB M1Yng7///zUidBNTN2JQ////MlYXIj0i9hOSB//AItYdQjO @gD INI+B8Aj9BAAAg0i1BNSNukDMtYTIj0i9BOSJKMTLWE2oD @hD IVIw/pASHXE6AAAAAsOEItYfIjUiGjO @dD IlYRoj0i9BtvgBAAAgO @iB ItYfI7LQAAAAoD @iB #SB ItYfQ7LYAAAAoD @iB I1YP @9A #SA @mB #FB I1YP @9A #SA @mB #FB I1YP @9A #SA @mB #FB oD @kB #FB oD @pD #FB
@@ -229964,6 +229964,14 @@ RH U2 ^ !RH0 xA8w
                     (xa-be-x64-ir-has-exact-op-p mp (list 141 8))
                     (xa-be-x64-ir-has-exact-op-p mp (list 6 "ge" 10))
                     (not (xa-be-x64-ir-has-op-p mp 10))))
+             (let ((p2-setcc-mp
+                     (xa-be-x64-liveness-opt
+                       (list (list 0 "xfn_setcc_mp2") (list 10 9 0) (list 5 "e" 10) (list 22 7 6)
+                             (list 140 "l" 8) (list 141 8) (list 10 8 0) (list 6 "e" 10) (list 1 0 8)
+                             (list 21) (list 0 10) (list 14 0 8 5) (list 21)))))
+               (and (xa-be-x64-ir-has-exact-op-p p2-setcc-mp (list 140 "l" 8))
+                    (xa-be-x64-ir-has-exact-op-p p2-setcc-mp (list 141 8))
+                    (xa-be-x64-ir-has-exact-op-p p2-setcc-mp (list 6 "ge" 10))))
              (xa-be-x64-ir-has-exact-op-p p2-sib-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-ovl-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-sib-esc (list 2 0 5 -16))
@@ -230126,6 +230134,8 @@ RH U2 ^ !RH0 xA8w
                                     (xa-be-x64-ir-has-op-p r3-bsw-ir 18)))))
           'r4e (if (xa-air-err-p r4e-res) (cdr r4e-res) r4e-ok)
           'r5 (if (xa-air-err-p r5-res) (cdr r5-res) r5-ok)
+          'adv adv-ok
+          'self-counted self-counted-ok
           'peep2 (if (xa-air-err-p p2-res) (cdr p2-res) peep2-ok)
           'r2 r2-st
           'cg3 cg3-st
@@ -282129,8 +282139,7 @@ RH U2 ^ !RH0 xA8w
                  mc0))
          (all-air-fns (xa-append-fast ufns (xa-append-fast rfns own-fns)))
          (nogc0 (xa-be-wasm-nogc-set all-air-fns))
-         (mc0c (put (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0))
-                      "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (xa-be-wasm-o mc0b "no-tail-call")))
+         (mc0c (put (put (put mc0b "nogc" nogc0) "nat-leaf" (xa-be-wasm-nat-leaf-set all-air-fns nogc0))
                     "mvn-obs" (xa-be-wasm-mvn-obs-set all-air-fns bclo-flbls cmod1 fn-lbl-map rt-lbl-map)))
          ;; Register stubs first at low function indices (< 128) so hot outlined calls encode as 2 bytes.
          (stub-specs (xa-be-wasm-stub-specs))
@@ -282152,7 +282161,9 @@ RH U2 ^ !RH0 xA8w
          (dlbls2 (->> dlbls
                    (xa-be-wasm-mput "rt_wasm_scratch_cells" t) (xa-be-wasm-mput "rt_wasm_mmap_base" t)
                    (xa-be-wasm-mput "rt_wasm_ffi_base" t) (xa-be-wasm-mput "rt_wasm_ffi_limit" t)))
-         (mc1 (->> (car r5) (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))
+         (mc1 (->> (car r5)
+                (xa-be-wasm-mput "noframe-nat" (xa-be-wasm-noframe-nat-set all-air-fns nogc0 (car r5)))
+                (xa-be-wasm-mput "lbl2name" lbl2) (xa-be-wasm-mput "data-lbls" dlbls2)))
          ;; compile AIR functions
          (cu (xa-be-wasm-compile-fns-par ufns data-map fn-lbl-map nil mc1))
          (cr (xa-be-wasm-compile-fns-par rfns rt-dm rt-lbl-map t (cdr cu)))
@@ -284275,9 +284286,9 @@ RH U2 ^ !RH0 xA8w
           (xa-be-wasm-nf-scan-insts insts (fx+ i 1) n cold-p known nogc ab1 ac1 hb1 hc1))))))
 
 ;; Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
-;; Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
-;; calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
-(def xa-be-wasm-nf-scan-term (tm cold-p no-tc-p known ab ac hb hc tc)
+;; Any tailcall lowered to `call` + `return` (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, or
+;; variadic callee) grows the native stack and goes into `all-cs`/`hot-cs`; true `return_call` edges go into `tail-cs`.
+(def xa-be-wasm-nf-scan-term (tm fn-res no-tc-p mc known ab ac hb hc tc)
   (if (null tm)
     (list ab ac hb hc tc)
     (let ((op (str (xa-air-term-op tm))))
@@ -284286,8 +284297,13 @@ RH U2 ^ !RH0 xA8w
          (let* ((nm (xa-air-v-callee-name (xa-air-term-args tm)))
                 (rt-leaf (and (equal op "tailcall.rt") (stringp nm) (xa-be-wasm-rt-nogc-p nm)))
                 (known-p (and (stringp nm) (not (null (get known nm)))))
-                (bad (and (not rt-leaf) (not known-p))))
-           (if no-tc-p
+                (bad (and (not rt-leaf) (not known-p)))
+                (info (if (stringp nm) (xa-be-wasm-fn-info nm mc) nil))
+                (tg (xa-be-wasm-retguard (xa-air-term-attrs tm)))
+                (real-tc (and (not no-tc-p) (not (null info)) (null tg)
+                              (equal fn-res (xa-be-wasm-info-rvts info))
+                              (not (xa-be-wasm-variadic-p nm mc)))))
+           (if (not real-tc)
              (let ((ac1 (if (and known-p (not rt-leaf)) (cons nm ac) ac))
                    (hc1 (if (and known-p (not rt-leaf)) (cons nm hc) hc)))
                (list (or ab bad) ac1 (or hb bad) hc1 tc))
@@ -284297,26 +284313,29 @@ RH U2 ^ !RH0 xA8w
         (t (list ab ac hb hc tc))))))
 
 ;; Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
-(def xa-be-wasm-nf-scan-blks (blks i n no-tc-p known nogc ab ac hb hc tc)
+(def xa-be-wasm-nf-scan-blks (blks i n fn-res no-tc-p mc known nogc ab ac hb hc tc)
   (if (fx>= i n)
     (list ab ac hb hc tc)
     (let* ((b (xa-air-v-blk-at blks i))
            (cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold"))
            (insts (xa-air-blk-insts b))
            (r1 (xa-be-wasm-nf-scan-insts insts 0 (xa-air-v-ninsts insts) cold-p known nogc ab ac hb hc))
-           (r2 (xa-be-wasm-nf-scan-term (xa-air-blk-term b) cold-p no-tc-p known
+           (r2 (xa-be-wasm-nf-scan-term (xa-air-blk-term b) fn-res no-tc-p mc known
                  (nth 0 r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) tc)))
-      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n no-tc-p known nogc
+      (xa-be-wasm-nf-scan-blks blks (fx+ i 1) n fn-res no-tc-p mc known nogc
         (nth 0 r2) (nth 1 r2) (nth 2 r2) (nth 3 r2) (nth 4 r2)))))
 
 ;; Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
-(def xa-be-wasm-nf-summaries (fns known nogc no-tc-p acc)
+(def xa-be-wasm-nf-summaries (fns known nogc no-tc-p mc acc)
   (if (null fns)
     acc
     (let* ((f (car fns))
+           (fnm (xa-air-fn-name f))
+           (info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info fnm mc)))
+           (fn-res (if (null info) (xa-be-wasm-res-vts (xa-air-fn-rets f)) (xa-be-wasm-info-rvts info)))
            (blks (xa-air-fn-blocks f))
-           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) no-tc-p known nogc nil nil nil nil nil)))
-      (xa-be-wasm-nf-summaries (cdr fns) known nogc no-tc-p (cons (cons (xa-air-fn-name f) r) acc)))))
+           (r (xa-be-wasm-nf-scan-blks blks 0 (xa-air-v-nblks blks) fn-res no-tc-p mc known nogc nil nil nil nil nil)))
+      (xa-be-wasm-nf-summaries (cdr fns) known nogc no-tc-p mc (cons (cons fnm r) acc)))))
 
 ;; True when every callee name in `cs` is present in set `prev`.
 (def xa-be-wasm-nf-all-in-p (cs prev)
@@ -284371,9 +284390,10 @@ RH U2 ^ !RH0 xA8w
 ;; Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
 ;; elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
 ;; `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
-(def xa-be-wasm-noframe-nat-set (fns nogc no-tc-p)
+(def xa-be-wasm-noframe-nat-set (fns nogc mc)
   (let* ((known (xa-be-wasm-fn-name-set fns (map)))
-         (sums (xa-be-wasm-nf-summaries fns known nogc no-tc-p nil))
+         (no-tc-p (xa-be-wasm-o mc "no-tail-call"))
+         (sums (xa-be-wasm-nf-summaries fns known nogc no-tc-p mc nil))
          (trev (xa-be-wasm-nf-tail-rev sums (map)))
          (d0 (xa-be-wasm-nf-step sums (map) nil trev))
          (d1 (xa-be-wasm-nf-step sums d0 nil trev))
@@ -284997,16 +285017,42 @@ RH U2 ^ !RH0 xA8w
         ((and (equal op "trap") (equal (str (xa-air-v-op-arg1 (car args))) "user")) (fx- (xa-list-len args) 1))
         (t 0)))))
 
+;; True when terminator `tm` lowers to a Wasm `call`/`call_indirect` (not `return_call*`) that keeps the caller's
+;; engine frame live on the native stack (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, variadic
+;; callee, or `tailcall.clo` with >1024 args / non-i64 return).
+(def xa-be-wasm-term-calls-p (tm fn-res mc)
+  (if (null tm)
+    nil
+    (let ((op (str (xa-air-term-op tm))))
+      (cond
+        ((or (equal op "tailcall") (equal op "tailcall.u") (equal op "tailcall.rt"))
+         (let* ((nm (xa-air-v-callee-name (xa-air-term-args tm)))
+                (info (if (stringp nm) (xa-be-wasm-fn-info nm mc) nil))
+                (tg (xa-be-wasm-retguard (xa-air-term-attrs tm))))
+           (not (and (not (xa-be-wasm-o mc "no-tail-call"))
+                     (not (null info)) (null tg)
+                     (equal fn-res (xa-be-wasm-info-rvts info))
+                     (not (xa-be-wasm-variadic-p nm mc))))))
+        ((equal op "tailcall.clo")
+         (let* ((args (xa-air-term-args tm))
+                (tg (xa-be-wasm-retguard (xa-air-term-attrs tm)))
+                (argc (fx- (xa-list-len args) 1)))
+           (or (xa-be-wasm-o mc "no-tail-call") (not (null tg)) (fx> argc 1024)
+               (not (equal fn-res (list 126))))))
+        (t nil)))))
+
 ;; Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
 ;; (S R alloca-map fp-p calls-p).
-(def xa-be-wasm-scan-fn (blks i n mc s r am fpp cp)
+(def xa-be-wasm-scan-fn (blks i n fn-res mc s r am fpp cp)
   (if (fx>= i n)
     (list s r am fpp cp)
     (let* ((b (xa-air-v-blk-at blks i))
            (insts (xa-air-blk-insts b))
+           (tm (xa-air-blk-term b))
            (res (xa-be-wasm-scan-insts insts 0 (xa-air-v-ninsts insts) mc s r am fpp cp))
-           (s2 (let ((ts (xa-be-wasm-term-stage (xa-air-blk-term b) mc))) (if (fx> ts (nth 0 res)) ts (nth 0 res)))))
-      (xa-be-wasm-scan-fn blks (fx+ i 1) n mc s2 (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res)))))
+           (s2 (let ((ts (xa-be-wasm-term-stage tm mc))) (if (fx> ts (nth 0 res)) ts (nth 0 res))))
+           (cp2 (or (nth 4 res) (xa-be-wasm-term-calls-p tm fn-res mc))))
+      (xa-be-wasm-scan-fn blks (fx+ i 1) n fn-res mc s2 (nth 1 res) (nth 2 res) (nth 3 res) cp2))))
 
 ;; True for the AIR ops lowered to a wasm call that keeps the caller's engine frame live while the callee runs
 ;; (direct, runtime, closure and host import calls; tail calls are terminators and reuse the frame).
@@ -285233,7 +285279,11 @@ RH U2 ^ !RH0 xA8w
          (mchk (xa-be-wasm-mchk-plan blks infos nb scfg (get mc "nogc") valtbl (car vpair)))
          (use-tlim8 (and (not (xa-be-wasm-o mc "compact")) (not rt-p) (not (null ilb)) (fx> (map-len ilb) 0)))
          (k (cdr sl))
-         (scan (xa-be-wasm-scan-fn blks 0 nb mc 0 0 (map) nil nil))
+         (fn-nm (xa-air-fn-name fn))
+         (rets (xa-air-fn-rets fn))
+         (fn-res (let ((info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info fn-nm mc))))
+                   (if (null info) (xa-be-wasm-res-vts rets) (xa-be-wasm-info-rvts info))))
+         (scan (xa-be-wasm-scan-fn blks 0 nb fn-res mc 0 0 (map) nil nil))
          (s (nth 0 scan))
          (r (nth 1 scan))
          (has-v128 (or (xa-be-wasm-has-v128-local-p (nth 3 al))
@@ -285247,7 +285297,6 @@ RH U2 ^ !RH0 xA8w
          (np-pad (if (fx> np 4) (fx* 2 (fx- np 4)) 0))
          (nat0 (if (nth 4 scan) (xa-be-wasm-native-reserve (fx+ np (fx+ np-pad (fx+ (xa-list-len temps) est-loc)))) 0))
          (nf-sets (get mc "noframe-nat"))
-         (fn-nm (xa-air-fn-name fn))
          (no-nat-pure (and (fx= (fx+ k s) 0) (fx= r 0) (not (nth 3 scan))
                            (fx<= nat0 2048) (pairp nf-sets) (not (null (get (nth 2 nf-sets) fn-nm)))))
          (cw-nf-ok (and (pairp nf-sets)
@@ -285271,8 +285320,7 @@ RH U2 ^ !RH0 xA8w
                       (not (null (xa-be-wasm-fn-info (if ng "__wasm_pro_ssp384_ng" "__wasm_pro_ssp384") mc)))
                       (not (null (xa-be-wasm-fn-info "__wasm_epi_ssp384" mc)))))
          (mo-set (get mc "mvn-obs"))
-         (mvn-obs (if (null mo-set) t (not (null (get mo-set fn-nm)))))
-         (rets (xa-air-fn-rets fn)))
+         (mvn-obs (if (null mo-set) t (not (null (get mo-set fn-nm))))))
     (->> (map)
       (xa-be-wasm-mput "name" fn-nm)
       (xa-be-wasm-mput "valtbl" valtbl)
@@ -285302,8 +285350,7 @@ RH U2 ^ !RH0 xA8w
       (xa-be-wasm-mput "back" (fx> (map-len back) 0)) (xa-be-wasm-mput "dispatch" (car dispatch))
       (xa-be-wasm-mput "dispatch-depths" (cdr dispatch)) (xa-be-wasm-mput "label-levels" levels)
       (xa-be-wasm-mput "nlabels" (map-len (car layout)))
-      (xa-be-wasm-mput "res" (let ((info (if (null (get mc "fns")) nil (xa-be-wasm-fn-info (xa-air-fn-name fn) mc))))
-                             (if (null info) (xa-be-wasm-res-vts rets) (xa-be-wasm-info-rvts info))))
+      (xa-be-wasm-mput "res" fn-res)
       (xa-be-wasm-mput "rets" rets) (xa-be-wasm-mput "dm" dm) (xa-be-wasm-mput "flm" flm) (xa-be-wasm-mput "rt-p" rt-p)
       (xa-be-wasm-mput "rslot-m" (let ((ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard")))
                                    (if (and framed (not has-hnd) (xa-be-wasm-o mc "compact")
@@ -291230,7 +291277,9 @@ RH U2 ^ !RH0 xA8w
          (blks (xa-air-fn-blocks f))
          (nb (xa-air-v-nblks blks))
          (nogc (if (null mc) (map) (let ((g (get mc "nogc"))) (if (null g) (map) g))))
-         (scan (if (fx<= avail-bytes 0) nil (xa-be-wasm-scan-fn blks 0 nb mc 0 0 (map) nil nil)))
+         (fn-res (let ((info (if (or (null mc) (null (get mc "fns"))) nil (xa-be-wasm-fn-info (xa-air-fn-name f) mc))))
+                   (if (null info) (xa-be-wasm-res-vts (xa-air-fn-rets f)) (xa-be-wasm-info-rvts info))))
+         (scan (if (fx<= avail-bytes 0) nil (xa-be-wasm-scan-fn blks 0 nb fn-res mc 0 0 (map) nil nil)))
          (s (if (null scan) 0 (nth 0 scan)))
          (r (if (null scan) 0 (nth 1 scan)))
          (has-call (if (null scan) nil (nth 4 scan)))

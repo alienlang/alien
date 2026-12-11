@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 222 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -129,9 +129,9 @@ pub fn xa_be_wasm_nf_scan_insts(insts: Val, i: Val, n: Val, cold_p: Val, known: 
 }
 
 /// Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
-/// Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
-/// calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
-pub fn xa_be_wasm_nf_scan_term(tm: Val, cold_p: Val, no_tc_p: Val, known: Val, ab: Val, ac: Val, hb: Val, hc: Val, tc: Val) -> Val {
+/// Any tailcall lowered to `call` + `return` (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, or
+/// variadic callee) grows the native stack and goes into `all-cs`/`hot-cs`; true `return_call` edges go into `tail-cs`.
+pub fn xa_be_wasm_nf_scan_term(tm: Val, fn_res: Val, no_tc_p: Val, mc: Val, known: Val, ab: Val, ac: Val, hb: Val, hc: Val, tc: Val) -> Val {
     if tm.is_none() {
         vec![ab, ac, hb, hc, tc]
     } else {
@@ -145,7 +145,19 @@ pub fn xa_be_wasm_nf_scan_term(tm: Val, cold_p: Val, no_tc_p: Val, known: Val, a
             };
             let known_p = (stringp(nm) && (!known.get(nm).is_none()));
             let bad = ((!al_truthy(&(rt_leaf))) && (!al_truthy(&(known_p))));
-            if al_truthy(&(no_tc_p)) {
+            let info = (if stringp(nm) { xa_be_wasm_fn_info(nm, mc) } else { None });
+            let tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
+            let real_tc = (
+                (!al_truthy(&(no_tc_p))) &&
+                (
+                    (!info.is_none()) &&
+                    (
+                        tg.is_none() &&
+                        ((fn_res == xa_be_wasm_info_rvts(info)) && (!(al_truthy(&(xa_be_wasm_variadic_p(nm, mc))))))
+                    )
+                )
+            );
+            if (!al_truthy(&(real_tc))) {
                 let ac1 = (if (al_truthy(&(known_p)) && (!al_truthy(&(rt_leaf)))) { cons(nm, ac) } else { ac });
                 let hc1 = (if (al_truthy(&(known_p)) && (!al_truthy(&(rt_leaf)))) { cons(nm, hc) } else { hc });
                 vec![
@@ -174,7 +186,7 @@ pub fn xa_be_wasm_nf_scan_term(tm: Val, cold_p: Val, no_tc_p: Val, known: Val, a
 }
 
 /// Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
-pub fn xa_be_wasm_nf_scan_blks(blks: Val, i: Val, n: Val, no_tc_p: Val, known: Val, nogc: Val, ab: Val, ac: Val, hb: Val, hc: Val, tc: Val) -> Val {
+pub fn xa_be_wasm_nf_scan_blks(blks: Val, i: Val, n: Val, fn_res: Val, no_tc_p: Val, mc: Val, known: Val, nogc: Val, ab: Val, ac: Val, hb: Val, hc: Val, tc: Val) -> Val {
     if (i >= n) {
         vec![ab, ac, hb, hc, tc]
     } else {
@@ -182,20 +194,27 @@ pub fn xa_be_wasm_nf_scan_blks(blks: Val, i: Val, n: Val, no_tc_p: Val, known: V
         let cold_p = xa_air_v_has_attr_p(xa_air_blk_attrs(b), "cold");
         let insts = xa_air_blk_insts(b);
         let r1 = xa_be_wasm_nf_scan_insts(insts, 0, xa_air_v_ninsts(insts), cold_p, known, nogc, ab, ac, hb, hc);
-        let r2 = xa_be_wasm_nf_scan_term(xa_air_blk_term(b), cold_p, no_tc_p, known, nth(0, r1), nth(1, r1), nth(2, r1), nth(3, r1), tc);
-        xa_be_wasm_nf_scan_blks(blks, al_wrap((i + 1)), n, no_tc_p, known, nogc, nth(0, r2), nth(1, r2), nth(2, r2), nth(3, r2), nth(4, r2))
+        let r2 = xa_be_wasm_nf_scan_term(xa_air_blk_term(b), fn_res, no_tc_p, mc, known, nth(0, r1), nth(1, r1), nth(2, r1), nth(3, r1), tc);
+        xa_be_wasm_nf_scan_blks(blks, al_wrap((i + 1)), n, fn_res, no_tc_p, mc, known, nogc, nth(0, r2), nth(1, r2), nth(2, r2), nth(3, r2), nth(4, r2))
     }
 }
 
 /// Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
-pub fn xa_be_wasm_nf_summaries(fns: Val, known: Val, nogc: Val, no_tc_p: Val, acc: Val) -> Val {
+pub fn xa_be_wasm_nf_summaries(fns: Val, known: Val, nogc: Val, no_tc_p: Val, mc: Val, acc: Val) -> Val {
     if fns.is_none() {
         acc
     } else {
         let f = head(fns);
+        let fnm = xa_air_fn_name(f);
+        let info = (if mc.get("fns").is_none() { None } else { xa_be_wasm_fn_info(fnm, mc) });
+        let fn_res = if info.is_none() {
+            xa_be_wasm_res_vts(xa_air_fn_rets(f))
+        } else {
+            xa_be_wasm_info_rvts(info)
+        };
         let blks = xa_air_fn_blocks(f);
-        let r = xa_be_wasm_nf_scan_blks(blks, 0, xa_air_v_nblks(blks), no_tc_p, known, nogc, None, None, None, None, None);
-        xa_be_wasm_nf_summaries(tail(fns), known, nogc, no_tc_p, cons(cons(xa_air_fn_name(f), r), acc))
+        let r = xa_be_wasm_nf_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_res, no_tc_p, mc, known, nogc, None, None, None, None, None);
+        xa_be_wasm_nf_summaries(tail(fns), known, nogc, no_tc_p, mc, cons(cons(fnm, r), acc))
     }
 }
 
@@ -273,9 +292,10 @@ pub fn xa_be_wasm_nf_step_raw(sums: Val, prev: Val, use_hot: Val, acc: Val) -> V
 /// Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
 /// elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
 /// `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
-pub fn xa_be_wasm_noframe_nat_set(fns: Val, nogc: Val, no_tc_p: Val) -> Val {
+pub fn xa_be_wasm_noframe_nat_set(fns: Val, nogc: Val, mc: Val) -> Val {
     let known = xa_be_wasm_fn_name_set(fns, HashMap::new());
-    let sums = xa_be_wasm_nf_summaries(fns, known, nogc, no_tc_p, None);
+    let no_tc_p = xa_be_wasm_o(mc, "no-tail-call");
+    let sums = xa_be_wasm_nf_summaries(fns, known, nogc, no_tc_p, mc, None);
     let trev = xa_be_wasm_nf_tail_rev(sums, HashMap::new());
     let d0 = xa_be_wasm_nf_step(sums, HashMap::new(), None, trev);
     let d1 = xa_be_wasm_nf_step(sums, d0, None, trev);
@@ -1285,24 +1305,57 @@ pub fn xa_be_wasm_term_stage(tm: Val, mc: Val) -> Val {
     }
 }
 
+/// True when terminator `tm` lowers to a Wasm `call`/`call_indirect` (not `return_call*`) that keeps the caller's
+/// engine frame live on the native stack (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, variadic
+/// callee, or `tailcall.clo` with >1024 args / non-i64 return).
+pub fn xa_be_wasm_term_calls_p(tm: Val, fn_res: Val, mc: Val) -> Val {
+    if tm.is_none() {
+        None
+    } else {
+        let op = xa_air_term_op(tm).to_string();
+        if ((op == "tailcall") || (op == "tailcall.u") || (op == "tailcall.rt")) {
+            let nm = xa_air_v_callee_name(xa_air_term_args(tm));
+            let info = (if stringp(nm) { xa_be_wasm_fn_info(nm, mc) } else { None });
+            let tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
+            (!((!(al_truthy(&(xa_be_wasm_o(mc, "no-tail-call"))))) &&
+                (!info.is_none()) &&
+                tg.is_none() &&
+                (fn_res == xa_be_wasm_info_rvts(info)) &&
+                (!(al_truthy(&(xa_be_wasm_variadic_p(nm, mc)))))))
+        } else if (op == "tailcall.clo") {
+            let args = xa_air_term_args(tm);
+            let tg = xa_be_wasm_retguard(xa_air_term_attrs(tm));
+            let argc = al_wrap((xa_list_len(args) - 1));
+            al_or(
+                xa_be_wasm_o(mc, "no-tail-call"),
+                || ((!tg.is_none()) || ((argc > 1024) || (!(fn_res == vec![126]))))
+            )
+        } else {
+            None
+        }
+    }
+}
+
 /// Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
 /// (S R alloca-map fp-p calls-p).
-pub fn xa_be_wasm_scan_fn(blks: Val, i: Val, n: Val, mc: Val, s: Val, r: Val, am: Val, fpp: Val, cp: Val) -> Val {
+pub fn xa_be_wasm_scan_fn(blks: Val, i: Val, n: Val, fn_res: Val, mc: Val, s: Val, r: Val, am: Val, fpp: Val, cp: Val) -> Val {
     if (i >= n) {
         vec![s, r, am, fpp, cp]
     } else {
         let b = xa_air_v_blk_at(blks, i);
         let insts = xa_air_blk_insts(b);
+        let tm = xa_air_blk_term(b);
         let res = xa_be_wasm_scan_insts(insts, 0, xa_air_v_ninsts(insts), mc, s, r, am, fpp, cp);
         let s2 = {
-            let ts = xa_be_wasm_term_stage(xa_air_blk_term(b), mc);
+            let ts = xa_be_wasm_term_stage(tm, mc);
             if (ts > nth(0, res)) {
                 ts
             } else {
                 nth(0, res)
             }
         };
-        xa_be_wasm_scan_fn(blks, al_wrap((i + 1)), n, mc, s2, nth(1, res), nth(2, res), nth(3, res), nth(4, res))
+        let cp2 = al_or(nth(4, res), || xa_be_wasm_term_calls_p(tm, fn_res, mc));
+        xa_be_wasm_scan_fn(blks, al_wrap((i + 1)), n, fn_res, mc, s2, nth(1, res), nth(2, res), nth(3, res), cp2)
     }
 }
 
@@ -1657,7 +1710,17 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
         ((!al_truthy(&(rt_p))) && ((!ilb.is_none()) && (ilb.len() > 0)))
     );
     let k = tail(sl);
-    let scan = xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, HashMap::new(), None, None);
+    let fn_nm = xa_air_fn_name(fn_);
+    let rets = xa_air_fn_rets(fn_);
+    let fn_res = {
+        let info = (if mc.get("fns").is_none() { None } else { xa_be_wasm_fn_info(fn_nm, mc) });
+        if info.is_none() {
+            xa_be_wasm_res_vts(rets)
+        } else {
+            xa_be_wasm_info_rvts(info)
+        }
+    };
+    let scan = xa_be_wasm_scan_fn(blks, 0, nb, fn_res, mc, 0, 0, HashMap::new(), None, None);
     let s = nth(0, scan);
     let r = nth(1, scan);
     let has_v128 = al_or(
@@ -1711,7 +1774,6 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
         0
     };
     let nf_sets = mc.get("noframe-nat");
-    let fn_nm = xa_air_fn_name(fn_);
     let no_nat_pure = (
         (al_wrap((k + s)) == 0) &&
         (
@@ -1830,7 +1892,6 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     };
     let mo_set = mc.get("mvn-obs");
     let mvn_obs = (if mo_set.is_none() { true } else { (!mo_set.get(fn_nm).is_none()) });
-    let rets = xa_air_fn_rets(fn_);
     let __th_1 = HashMap::new();
     let __th_2 = xa_be_wasm_mput("name", fn_nm, __th_1);
     let __th_3 = xa_be_wasm_mput("valtbl", valtbl, __th_2);
@@ -1898,18 +1959,7 @@ pub fn xa_be_wasm_mk_fx(fn_: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val 
     let __th_65 = xa_be_wasm_mput("dispatch-depths", tail(dispatch), __th_64);
     let __th_66 = xa_be_wasm_mput("label-levels", levels, __th_65);
     let __th_67 = xa_be_wasm_mput("nlabels", head(layout).len(), __th_66);
-    let __th_68 = xa_be_wasm_mput(
-        "res",
-        {
-            let info = (if mc.get("fns").is_none() { None } else { xa_be_wasm_fn_info(xa_air_fn_name(fn_), mc) });
-            if info.is_none() {
-                xa_be_wasm_res_vts(rets)
-            } else {
-                xa_be_wasm_info_rvts(info)
-            }
-        },
-        __th_67
-    );
+    let __th_68 = xa_be_wasm_mput("res", fn_res, __th_67);
     let __th_69 = xa_be_wasm_mput("rets", rets, __th_68);
     let __th_70 = xa_be_wasm_mput("dm", dm, __th_69);
     let __th_71 = xa_be_wasm_mput("flm", flm, __th_70);

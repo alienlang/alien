@@ -5183,10 +5183,22 @@ fn xa_be_wasm_v_shadow_one(f: Val, max_slots: Val, avail_bytes: Val, mc: Val) ->
             }
         }
     };
+    let fn_res = {
+        let info = if (mc.is_none() || mc.get("fns").is_none()) {
+            None
+        } else {
+            xa_be_wasm_fn_info(xa_air_fn_name(f), mc)
+        };
+        if info.is_none() {
+            xa_be_wasm_res_vts(xa_air_fn_rets(f))
+        } else {
+            xa_be_wasm_info_rvts(info)
+        }
+    };
     let scan = if (avail_bytes <= 0) {
         None
     } else {
-        xa_be_wasm_scan_fn(blks, 0, nb, mc, 0, 0, HashMap::new(), None, None)
+        xa_be_wasm_scan_fn(blks, 0, nb, fn_res, mc, 0, 0, HashMap::new(), None, None)
     };
     let s = (if scan.is_none() { 0 } else { nth(0, scan) });
     let r = (if scan.is_none() { 0 } else { nth(1, scan) });

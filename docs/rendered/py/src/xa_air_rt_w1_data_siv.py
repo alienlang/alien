@@ -3815,8 +3815,12 @@ def xa_air_rt_w1d_sslot_tls13_ops():
                             sym("i32"),
                             [
                                 sym("xor"),
-                                [sym("load"), sym("i32"), sym("ivbuf"), 4],
-                                [sym("bswap32"), [sym("trunc"), sym("i32"), [sym("shr"), sym("seq"), 32]]]
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ivbuf"), 4]],
+                                [
+                                    sym("zext"),
+                                    sym("i64"),
+                                    [sym("bswap32"), [sym("trunc"), sym("i32"), [sym("shr"), sym("seq"), 32]]]
+                                ]
                             ]
                         ]
                     ],
@@ -3830,8 +3834,8 @@ def xa_air_rt_w1d_sslot_tls13_ops():
                             sym("i32"),
                             [
                                 sym("xor"),
-                                [sym("load"), sym("i32"), sym("ivbuf"), 8],
-                                [sym("bswap32"), [sym("trunc"), sym("i32"), sym("seq")]]
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ivbuf"), 8]],
+                                [sym("zext"), sym("i64"), [sym("bswap32"), [sym("trunc"), sym("i32"), sym("seq")]]]
                             ]
                         ]
                     ],

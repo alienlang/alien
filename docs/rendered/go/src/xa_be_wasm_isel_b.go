@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -263,9 +263,9 @@ func xaBeWasmNfScanInsts(insts any, i any, n any, coldP any, known any, nogc any
 }
 
 // Scan one terminator for `xa-be-wasm-noframe-nat-set`: tracks `(all-bad all-cs hot-bad hot-cs tail-cs)`.
-// Under `--wasm-no-tail-call`, tail calls grow the native stack and go into `all-cs`/`hot-cs`; otherwise direct tail
-// calls are recorded in `tail-cs` (zero-weight edges so mixed `call` + `return_call` cycles never appear acyclic).
-func xaBeWasmNfScanTerm(tm any, coldP any, noTcP any, known any, ab any, ac any, hb any, hc any, tc any) any {
+// Any tailcall lowered to `call` + `return` (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, or
+// variadic callee) grows the native stack and goes into `all-cs`/`hot-cs`; true `return_call` edges go into `tail-cs`.
+func xaBeWasmNfScanTerm(tm any, fnRes any, noTcP any, mc any, known any, ab any, ac any, hb any, hc any, tc any) any {
 	if (tm == nil) {
 		return []any{ab, ac, hb, hc, tc}
 	} else {
@@ -280,7 +280,14 @@ func xaBeWasmNfScanTerm(tm any, coldP any, noTcP any, known any, ab any, ac any,
 			)
 			knownP := (stringp(nm) && (!(alGet(known, nm) == nil)))
 			bad := ((!alTruthy(rtLeaf)) && (!alTruthy(knownP)))
-			if alTruthy(noTcP) {
+			info := func() any { if stringp(nm) { return xaBeWasmFnInfo(nm, mc) }; return nil }()
+			tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
+			realTc := ((!alTruthy(noTcP)) &&
+				(!(info == nil)) &&
+				(tg == nil) &&
+				alEqual(fnRes, xaBeWasmInfoRvts(info)) &&
+				(!(alTruthy(xaBeWasmVariadicP(nm, mc)))))
+			if (!alTruthy(realTc)) {
 				ac1 := func() any { if (alTruthy(knownP) && (!alTruthy(rtLeaf))) { return alCons(nm, ac) }; return ac }()
 				hc1 := func() any { if (alTruthy(knownP) && (!alTruthy(rtLeaf))) { return alCons(nm, hc) }; return hc }()
 				return []any{alOr(ab, func() any { return bad }), ac1, alOr(hb, func() any { return bad }), hc1, tc}
@@ -297,7 +304,7 @@ func xaBeWasmNfScanTerm(tm any, coldP any, noTcP any, known any, ab any, ac any,
 }
 
 // Scan all blocks of one function for `xa-be-wasm-noframe-nat-set`.
-func xaBeWasmNfScanBlks(blks any, i any, n any, noTcP any, known any, nogc any, ab any, ac any, hb any, hc any, tc any) any {
+func xaBeWasmNfScanBlks(blks any, i any, n any, fnRes any, noTcP any, mc any, known any, nogc any, ab any, ac any, hb any, hc any, tc any) any {
 	if (i >= n) {
 		return []any{ab, ac, hb, hc, tc}
 	} else {
@@ -307,8 +314,9 @@ func xaBeWasmNfScanBlks(blks any, i any, n any, noTcP any, known any, nogc any, 
 		r1 := xaBeWasmNfScanInsts(insts, 0, xaAirVNinsts(insts), coldP, known, nogc, ab, ac, hb, hc)
 		r2 := xaBeWasmNfScanTerm(
 			xaAirBlkTerm(b),
-			coldP,
+			fnRes,
 			noTcP,
+			mc,
 			known,
 			nth(0, r1),
 			nth(1, r1),
@@ -320,7 +328,9 @@ func xaBeWasmNfScanBlks(blks any, i any, n any, noTcP any, known any, nogc any, 
 			blks,
 			alWrap((i + 1)),
 			n,
+			fnRes,
 			noTcP,
+			mc,
 			known,
 			nogc,
 			nth(0, r2),
@@ -333,14 +343,31 @@ func xaBeWasmNfScanBlks(blks any, i any, n any, noTcP any, known any, nogc any, 
 }
 
 // Build per-function call-depth summaries `(name all-bad all-cs hot-bad hot-cs tail-cs)` across `fns`.
-func xaBeWasmNfSummaries(fns any, known any, nogc any, noTcP any, acc any) any {
+func xaBeWasmNfSummaries(fns any, known any, nogc any, noTcP any, mc any, acc any) any {
 	if (fns == nil) {
 		return acc
 	} else {
 		f := alHead(fns)
+		fnm := xaAirFnName(f)
+		info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(fnm, mc) }()
+		fnRes := func() any { if (info == nil) { return xaBeWasmResVts(xaAirFnRets(f)) }; return xaBeWasmInfoRvts(info) }()
 		blks := xaAirFnBlocks(f)
-		r := xaBeWasmNfScanBlks(blks, 0, xaAirVNblks(blks), noTcP, known, nogc, nil, nil, nil, nil, nil)
-		return xaBeWasmNfSummaries(alTail(fns), known, nogc, noTcP, alCons(alCons(xaAirFnName(f), r), acc))
+		r := xaBeWasmNfScanBlks(
+			blks,
+			0,
+			xaAirVNblks(blks),
+			fnRes,
+			noTcP,
+			mc,
+			known,
+			nogc,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+		)
+		return xaBeWasmNfSummaries(alTail(fns), known, nogc, noTcP, mc, alCons(alCons(fnm, r), acc))
 	}
 }
 
@@ -427,9 +454,10 @@ func xaBeWasmNfStepRaw(sums any, prev any, useHot any, acc any) any {
 // Inter-procedural acyclic bounded-depth non-tail call sets `(hot-d0 hot-d2 all-d2)` for Wasm32 shadow-frame
 // elision (with zero-weight tail-edge closure so mixed call/tailcall cycles keep frames): `all-d2` needs zero
 // `nat` reserve when `K=S=R=0`; `hot-d0` (zero hot calls) and `hot-d2` (depth `<= 2`) enable cold-only shrink-wrap.
-func xaBeWasmNoframeNatSet(fns any, nogc any, noTcP any) any {
+func xaBeWasmNoframeNatSet(fns any, nogc any, mc any) any {
 	known := xaBeWasmFnNameSet(fns, map[any]any{})
-	sums := xaBeWasmNfSummaries(fns, known, nogc, noTcP, nil)
+	noTcP := xaBeWasmO(mc, "no-tail-call")
+	sums := xaBeWasmNfSummaries(fns, known, nogc, noTcP, mc, nil)
 	trev := xaBeWasmNfTailRev(sums, map[any]any{})
 	d0 := xaBeWasmNfStep(sums, map[any]any{}, nil, trev)
 	d1 := xaBeWasmNfStep(sums, d0, nil, trev)
@@ -1540,33 +1568,69 @@ func xaBeWasmTermStage(tm any, mc any) any {
 	}
 }
 
+// True when terminator `tm` lowers to a Wasm `call`/`call_indirect` (not `return_call*`) that keeps the caller's
+// engine frame live on the native stack (under `--wasm-no-tail-call`, retguard, return-valtype mismatch, variadic
+// callee, or `tailcall.clo` with >1024 args / non-i64 return).
+func xaBeWasmTermCallsP(tm any, fnRes any, mc any) any {
+	if (tm == nil) {
+		return nil
+	} else {
+		op := alStr(xaAirTermOp(tm))
+		if (alEqual(op, "tailcall") || alEqual(op, "tailcall.u") || alEqual(op, "tailcall.rt")) {
+			nm := xaAirVCalleeName(xaAirTermArgs(tm))
+			info := func() any { if stringp(nm) { return xaBeWasmFnInfo(nm, mc) }; return nil }()
+			tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
+			return (!((!(alTruthy(xaBeWasmO(mc, "no-tail-call")))) &&
+				(!(info == nil)) &&
+				(tg == nil) &&
+				alEqual(fnRes, xaBeWasmInfoRvts(info)) &&
+				(!(alTruthy(xaBeWasmVariadicP(nm, mc))))))
+		} else if alEqual(op, "tailcall.clo") {
+			args := xaAirTermArgs(tm)
+			tg := xaBeWasmRetguard(xaAirTermAttrs(tm))
+			argc := alWrap((xaListLen(args) - 1))
+			return alOr(
+				xaBeWasmO(mc, "no-tail-call"),
+				func() any {
+					return ((!(tg == nil)) || (argc > 1024) || (!(alEqual(fnRes, []any{126}))))
+				},
+			)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
 // (S R alloca-map fp-p calls-p).
-func xaBeWasmScanFn(blks any, i any, n any, mc any, s any, r any, am any, fpp any, cp any) any {
+func xaBeWasmScanFn(blks any, i any, n any, fnRes any, mc any, s any, r any, am any, fpp any, cp any) any {
 	if (i >= n) {
 		return []any{s, r, am, fpp, cp}
 	} else {
 		b := xaAirVBlkAt(blks, i)
 		insts := xaAirBlkInsts(b)
+		tm := xaAirBlkTerm(b)
 		res := xaBeWasmScanInsts(insts, 0, xaAirVNinsts(insts), mc, s, r, am, fpp, cp)
 		s2 := func() any {
-			ts := xaBeWasmTermStage(xaAirBlkTerm(b), mc)
+			ts := xaBeWasmTermStage(tm, mc)
 			if (ts > nth(0, res)) {
 				return ts
 			} else {
 				return nth(0, res)
 			}
 		}()
+		cp2 := alOr(nth(4, res), func() any { return xaBeWasmTermCallsP(tm, fnRes, mc) })
 		return xaBeWasmScanFn(
 			blks,
 			alWrap((i + 1)),
 			n,
+			fnRes,
 			mc,
 			s2,
 			nth(1, res),
 			nth(2, res),
 			nth(3, res),
-			nth(4, res),
+			cp2,
 		)
 	}
 }
@@ -1916,7 +1980,17 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 		(!(ilb == nil)) &&
 		(alLen(ilb) > 0))
 	k := alTail(sl)
-	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil)
+	fnNm := xaAirFnName(fn)
+	rets := xaAirFnRets(fn)
+	fnRes := func() any {
+		info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(fnNm, mc) }()
+		if (info == nil) {
+			return xaBeWasmResVts(rets)
+		} else {
+			return xaBeWasmInfoRvts(info)
+		}
+	}()
+	scan := xaBeWasmScanFn(blks, 0, nb, fnRes, mc, 0, 0, map[any]any{}, nil, nil)
 	s := nth(0, scan)
 	r := nth(1, scan)
 	hasV128 := alOr(
@@ -1974,7 +2048,6 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	npPad := func() any { if (np > 4) { return alWrap((2 * alWrap((np - 4)))) }; return 0 }()
 	nat0 := func() any { if alTruthy(nth(4, scan)) { return xaBeWasmNativeReserve(alWrap((np + alWrap((npPad + alWrap((xaListLen(temps) + estLoc))))))) }; return 0 }()
 	nfSets := alGet(mc, "noframe-nat")
-	fnNm := xaAirFnName(fn)
 	noNatPure := ((alWrap((k + s)) == 0) &&
 		(r == 0) &&
 		(!(alTruthy(nth(3, scan)))) &&
@@ -2074,7 +2147,6 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	)
 	moSet := alGet(mc, "mvn-obs")
 	mvnObs := func() any { if (moSet == nil) { return true }; return (!(alGet(moSet, fnNm) == nil)) }()
-	rets := xaAirFnRets(fn)
 	__th_1 := map[any]any{}
 	__th_2 := xaBeWasmMput("name", fnNm, __th_1)
 	__th_3 := xaBeWasmMput("valtbl", valtbl, __th_2)
@@ -2166,18 +2238,7 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_65 := xaBeWasmMput("dispatch-depths", alTail(dispatch), __th_64)
 	__th_66 := xaBeWasmMput("label-levels", levels, __th_65)
 	__th_67 := xaBeWasmMput("nlabels", alLen(alHead(layout)), __th_66)
-	__th_68 := xaBeWasmMput(
-		"res",
-		func() any {
-			info := func() any { if (alGet(mc, "fns") == nil) { return nil }; return xaBeWasmFnInfo(xaAirFnName(fn), mc) }()
-			if (info == nil) {
-				return xaBeWasmResVts(rets)
-			} else {
-				return xaBeWasmInfoRvts(info)
-			}
-		}(),
-		__th_67,
-	)
+	__th_68 := xaBeWasmMput("res", fnRes, __th_67)
 	__th_69 := xaBeWasmMput("rets", rets, __th_68)
 	__th_70 := xaBeWasmMput("dm", dm, __th_69)
 	__th_71 := xaBeWasmMput("flm", flm, __th_70)

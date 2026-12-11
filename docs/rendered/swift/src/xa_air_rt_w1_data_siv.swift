@@ -2911,7 +2911,11 @@ private func xaAirRtW1dSslotTls13Ops() -> Any? {
                         [
                             "trunc",
                             "i32",
-                            ["xor", ["load", "i32", "ivbuf", 4], ["bswap32", ["trunc", "i32", ["shr", "seq", 32]]]]
+                            [
+                                "xor",
+                                ["zext", "i64", ["load", "i32", "ivbuf", 4]],
+                                ["zext", "i64", ["bswap32", ["trunc", "i32", ["shr", "seq", 32]]]]
+                            ]
                         ]
                     ],
                     [
@@ -2919,7 +2923,15 @@ private func xaAirRtW1dSslotTls13Ops() -> Any? {
                         "i32",
                         "nonce",
                         8,
-                        ["trunc", "i32", ["xor", ["load", "i32", "ivbuf", 8], ["bswap32", ["trunc", "i32", "seq"]]]]
+                        [
+                            "trunc",
+                            "i32",
+                            [
+                                "xor",
+                                ["zext", "i64", ["load", "i32", "ivbuf", 8]],
+                                ["zext", "i64", ["bswap32", ["trunc", "i32", "seq"]]]
+                            ]
+                        ]
                     ],
                     [
                         "let",

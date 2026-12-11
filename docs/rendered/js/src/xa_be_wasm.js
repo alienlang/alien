@@ -4138,7 +4138,7 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
   );
   const allAirFns = xaAppendFast(ufns, xaAppendFast(rfns, ownFns));
   const nogc0 = xaBeWasmNogcSet(allAirFns);
-  const mc0c = mapPut(mapPut(mapPut(mapPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allAirFns, nogc0)), "noframe-nat", xaBeWasmNoframeNatSet(allAirFns, nogc0, xaBeWasmO(mc0b, "no-tail-call"))), "mvn-obs", xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap));
+  const mc0c = mapPut(mapPut(mapPut(mc0b, "nogc", nogc0), "nat-leaf", xaBeWasmNatLeafSet(allAirFns, nogc0)), "mvn-obs", xaBeWasmMvnObsSet(allAirFns, bcloFlbls, cmod1, fnLblMap, rtLblMap));
   const stubSpecs = xaBeWasmStubSpecs();
   const r0 = xaBeWasmRegNamed(stubSpecs, nimp, mc0c);
   const r1 = xaBeWasmRegAir(ufns, tail(r0), head(r0), true);
@@ -4161,8 +4161,9 @@ function xaBeWasmCompileModOptsV(cmod, lmod, topFn, fnLblMap, dataMap, libP, lib
   })();
   const mc1 = (() => {
     const __th_1 = head(r5);
-    const __th_2 = xaBeWasmMput("lbl2name", lbl2, __th_1);
-    return xaBeWasmMput("data-lbls", dlbls2, __th_2);
+    const __th_2 = xaBeWasmMput("noframe-nat", xaBeWasmNoframeNatSet(allAirFns, nogc0, head(r5)), __th_1);
+    const __th_3 = xaBeWasmMput("lbl2name", lbl2, __th_2);
+    return xaBeWasmMput("data-lbls", dlbls2, __th_3);
   })();
   const cu = xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, null, mc1);
   const cr = xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, tail(cu));

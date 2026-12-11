@@ -3898,8 +3898,12 @@ function xaAirRtW1dSslotTls13Ops(): unknown {
               sym("i32"),
               [
                 sym("xor"),
-                [sym("load"), sym("i32"), sym("ivbuf"), 4n],
-                [sym("bswap32"), [sym("trunc"), sym("i32"), [sym("shr"), sym("seq"), 32n]]]
+                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ivbuf"), 4n]],
+                [
+                  sym("zext"),
+                  sym("i64"),
+                  [sym("bswap32"), [sym("trunc"), sym("i32"), [sym("shr"), sym("seq"), 32n]]]
+                ]
               ]
             ]
           ],
@@ -3913,8 +3917,8 @@ function xaAirRtW1dSslotTls13Ops(): unknown {
               sym("i32"),
               [
                 sym("xor"),
-                [sym("load"), sym("i32"), sym("ivbuf"), 8n],
-                [sym("bswap32"), [sym("trunc"), sym("i32"), sym("seq")]]
+                [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("ivbuf"), 8n]],
+                [sym("zext"), sym("i64"), [sym("bswap32"), [sym("trunc"), sym("i32"), sym("seq")]]]
               ]
             ]
           ],

@@ -6146,10 +6146,18 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               al_sym("i32"),
               sexp(
                 al_sym("xor"),
-                sexp(al_sym("load"), al_sym("i32"), al_sym("ivbuf"), int64_t{4}),
                 sexp(
-                  al_sym("bswap32"),
-                  sexp(al_sym("trunc"), al_sym("i32"), sexp(al_sym("shr"), al_sym("seq"), int64_t{32}))
+                  al_sym("zext"),
+                  al_sym("i64"),
+                  sexp(al_sym("load"), al_sym("i32"), al_sym("ivbuf"), int64_t{4})
+                ),
+                sexp(
+                  al_sym("zext"),
+                  al_sym("i64"),
+                  sexp(
+                    al_sym("bswap32"),
+                    sexp(al_sym("trunc"), al_sym("i32"), sexp(al_sym("shr"), al_sym("seq"), int64_t{32}))
+                  )
                 )
               )
             )
@@ -6164,8 +6172,16 @@ template <typename... Args> inline auto al_list(Args&&... xs) {  // same-typed e
               al_sym("i32"),
               sexp(
                 al_sym("xor"),
-                sexp(al_sym("load"), al_sym("i32"), al_sym("ivbuf"), int64_t{8}),
-                sexp(al_sym("bswap32"), sexp(al_sym("trunc"), al_sym("i32"), al_sym("seq")))
+                sexp(
+                  al_sym("zext"),
+                  al_sym("i64"),
+                  sexp(al_sym("load"), al_sym("i32"), al_sym("ivbuf"), int64_t{8})
+                ),
+                sexp(
+                  al_sym("zext"),
+                  al_sym("i64"),
+                  sexp(al_sym("bswap32"), sexp(al_sym("trunc"), al_sym("i32"), al_sym("seq")))
+                )
               )
             )
           ),

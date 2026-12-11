@@ -9355,18 +9355,52 @@ func xaBeX64SelftestC17(s any) any {
 																																																																																																																																												}(),
 																																																																																																																																												func() any {
 																																																																																																																																													return alAnd(
-																																																																																																																																														xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
 																																																																																																																																														func() any {
+																																																																																																																																															p2SetccMp := xaBeX64LivenessOpt(
+																																																																																																																																																[]any{
+																																																																																																																																																	[]any{0, "xfn_setcc_mp2"},
+																																																																																																																																																	[]any{10, 9, 0},
+																																																																																																																																																	[]any{5, "e", 10},
+																																																																																																																																																	[]any{22, 7, 6},
+																																																																																																																																																	[]any{140, "l", 8},
+																																																																																																																																																	[]any{141, 8},
+																																																																																																																																																	[]any{10, 8, 0},
+																																																																																																																																																	[]any{6, "e", 10},
+																																																																																																																																																	[]any{1, 0, 8},
+																																																																																																																																																	[]any{21},
+																																																																																																																																																	[]any{0, 10},
+																																																																																																																																																	[]any{14, 0, 8, 5},
+																																																																																																																																																	[]any{21},
+																																																																																																																																																},
+																																																																																																																																															)
 																																																																																																																																															return alAnd(
-																																																																																																																																																xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
+																																																																																																																																																xaBeX64IrHasExactOpP(p2SetccMp, []any{140, "l", 8}),
 																																																																																																																																																func() any {
 																																																																																																																																																	return alAnd(
-																																																																																																																																																		xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
+																																																																																																																																																		xaBeX64IrHasExactOpP(p2SetccMp, []any{141, 8}),
+																																																																																																																																																		func() any {
+																																																																																																																																																			return xaBeX64IrHasExactOpP(p2SetccMp, []any{6, "ge", 10})
+																																																																																																																																																		},
+																																																																																																																																																	)
+																																																																																																																																																},
+																																																																																																																																															)
+																																																																																																																																														}(),
+																																																																																																																																														func() any {
+																																																																																																																																															return alAnd(
+																																																																																																																																																xaBeX64IrHasExactOpP(p2SibSt, []any{2, 0, 5, -16}),
+																																																																																																																																																func() any {
+																																																																																																																																																	return alAnd(
+																																																																																																																																																		xaBeX64IrHasExactOpP(p2OvlSt, []any{2, 0, 5, -16}),
 																																																																																																																																																		func() any {
 																																																																																																																																																			return alAnd(
-																																																																																																																																																				(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
+																																																																																																																																																				xaBeX64IrHasExactOpP(p2SibEsc, []any{2, 0, 5, -16}),
 																																																																																																																																																				func() any {
-																																																																																																																																																					return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
+																																																																																																																																																					return alAnd(
+																																																																																																																																																						(xaBeX64PeepFoldLeaLoad([]any{14, 8, 5, -16}, []any{148, 8, 7, 8, 0, 0}) == nil),
+																																																																																																																																																						func() any {
+																																																																																																																																																							return xaBeX64InsRbpBelowP([]any{148, 8, 7, 5, 0, -16}, -8)
+																																																																																																																																																						},
+																																																																																																																																																					)
 																																																																																																																																																				},
 																																																																																																																																																			)
 																																																																																																																																																		},
@@ -10849,6 +10883,10 @@ func xaBeX64SelftestC19(s any) any {
 				func() any { if alTruthy(xaAirErrP(r4eRes)) { return alTail(r4eRes) }; return r4eOk }(),
 				alSym("r5"),
 				func() any { if alTruthy(xaAirErrP(r5Res)) { return alTail(r5Res) }; return r5Ok }(),
+				alSym("adv"),
+				advOk,
+				alSym("self-counted"),
+				selfCountedOk,
 				alSym("peep2"),
 				func() any { if alTruthy(xaAirErrP(p2Res)) { return alTail(p2Res) }; return peep2Ok }(),
 				alSym("r2"),
