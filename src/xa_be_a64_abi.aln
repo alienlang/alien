@@ -57,9 +57,10 @@
     (13 (or (equal rt-name "rt_b_fx_sub_v") (equal rt-name "rt_b_f64_vecp") (equal rt-name "rt_b_i64_vecp")
             (equal rt-name "rt_b_f32_vecp") (equal rt-name "rt_b_i32_vecp") (equal rt-name "rt_equal_bool")
             (equal rt-name "rt_b_slice_eq") (equal rt-name "rt_val_to_i64") (equal rt-name "rt_ryu_ent_mv")
-            (equal rt-name "rt_ryu_format")))
+            (equal rt-name "rt_ryu_format") (equal rt-name "rt_err_u8_rng")))
     (14 (or (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_slice_len") (equal rt-name "rt_b_char_code")
-            (equal rt-name "rt_b_slice_ref") (equal rt-name "rt_arena_enter") (equal rt-name "rt_big_cmp_abs")))
+            (equal rt-name "rt_b_slice_ref") (equal rt-name "rt_arena_enter") (equal rt-name "rt_big_cmp_abs")
+            (equal rt-name "rt_err_i32_rng")))
     (15 (or (equal rt-name "rt_b_u8_vec_len") (equal rt-name "rt_b_u8_vec_ref") (equal rt-name "rt_b_u8_vec_sum")
             (equal rt-name "rt_str_range_eq") (equal rt-name "rt_b_bytes_byte") (equal rt-name "rt_b_unix_close")))
     (16 (or (equal rt-name "rt_b_f64_vec_len") (equal rt-name "rt_b_i64_vec_len") (equal rt-name "rt_b_f32_vec_len")
@@ -166,7 +167,8 @@
        (t -1)))
     (13
      (cond
-       ((or (equal rt-name "rt_b_cli_args") (equal rt-name "rt_b_make_map") (equal rt-name "rt_b_sys_argv")) 0)
+       ((or (equal rt-name "rt_b_cli_args") (equal rt-name "rt_b_make_map") (equal rt-name "rt_b_sys_argv")
+            (equal rt-name "rt_err_u8_rng")) 0)
        ((or (equal rt-name "rt_arena_exit") (equal rt-name "rt_b_f32_vecp") (equal rt-name "rt_b_f64_sqrt")
             (equal rt-name "rt_b_f64_vecp") (equal rt-name "rt_b_i32_vecp") (equal rt-name "rt_b_i64_vecp")
             (equal rt-name "rt_b_map_keys") (equal rt-name "rt_b_sys_stat") (equal rt-name "rt_i64_to_val")
@@ -179,7 +181,7 @@
        (t -1)))
     (14
      (cond
-       ((or (equal rt-name "rt_arena_enter") (equal rt-name "rt_b_read_line")) 0)
+       ((or (equal rt-name "rt_arena_enter") (equal rt-name "rt_b_read_line") (equal rt-name "rt_err_i32_rng")) 0)
        ((or (equal rt-name "rt_b_bytes_u32") (equal rt-name "rt_b_bytes_u64") (equal rt-name "rt_b_char_code")
             (equal rt-name "rt_b_functionp") (equal rt-name "rt_b_mmap_file") (equal rt-name "rt_b_print_str")
             (equal rt-name "rt_b_proc_wait") (equal rt-name "rt_b_read_file") (equal rt-name "rt_b_slice_len")
