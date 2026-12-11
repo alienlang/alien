@@ -417,17 +417,18 @@
            (if (fx<= (at c 0) 0) (vec nil 0 nil) (wasm-name-list-loop b (at c 1) 0 (at c 0) nx nil))))
         (t (wasm-name-list b nx end))))))
 
-;; Sum crypto body bytes & verify two positive anchors a1-str, a2-str over parsed (idx . name) pairs against Code spans.
+;; Sum crypto body bytes & verify two positive boot anchors a1-str, a2-str plus at least one non-empty defined crypto-owned Code span.
 (def- sum-wasm-crypto ((pairs (list (pair i64 str))) (spans (map i64 (pair i64 i64)))
-                       (a1-str str) (a2-str str) (acc i64) (a1 bool) (a2 bool)) -> (vec any)
-  (if (null pairs) (vec (and a1 a2) acc)
+                       (a1-str str) (a2-str str) (acc i64) (a1 bool) (a2 bool) (c-hit bool)) -> (vec any)
+  (if (null pairs) (vec (and a1 a2 c-hit (fx> acc 0)) acc)
     (let* ((idx (car (car pairs))) (nm (strip-air-pfx (cdr (car pairs))))
            (sl (s/last-index-of nm "/"))
            (mod (if (fx> sl 0) (sub nm 0 sl) ""))
            (add (if (and (crypto-mod-p mod) (has spans idx)) (cdr (get spans idx)) 0))
            (f1 (or a1 (s/contains nm a1-str)))
-           (f2 (or a2 (s/contains nm a2-str))))
-      (sum-wasm-crypto (cdr pairs) spans a1-str a2-str (fx+ acc add) f1 f2))))
+           (f2 (or a2 (s/contains nm a2-str)))
+           (fc (or c-hit (and (crypto-mod-p mod) (fx> add 0)))))
+      (sum-wasm-crypto (cdr pairs) spans a1-str a2-str (fx+ acc add) f1 f2 fc))))
 
 ;; Scan all Wasm sections (order-independent Code/name), enforcing 0 imports, fn-cnt==code-cnt, Table bounds, positive anchors,
 ;; slot-1 Element-section bijection & byte-exact closure-trampoline grammar: (vec ok total-code crypto-code unnamed-cnt unnamed-bytes).
@@ -436,7 +437,7 @@
                         (nl (vec any))) -> (vec any)
   (if (fx>= off (len b))
     (let* ((nc (at nl 1)) (ne (length elems))
-           (sm (if (at nl 0) (sum-wasm-crypto (at nl 2) spans a1-str a2-str 0 nil nil) (vec nil -1)))
+           (sm (if (at nl 0) (sum-wasm-crypto (at nl 2) spans a1-str a2-str 0 nil nil nil) (vec nil -1)))
            (tl
              (if (and imp-ok (fx> tot 0) (fx> fn-cnt 0) (fx= fn-cnt code-cnt) (at nl 0) (at sm 0) (fx<= nc fn-cnt))
                (cond
@@ -914,7 +915,7 @@
                         (strip-eq (and (car nc-a) (car nc-s) (equal (cdr nc-a) (cdr nc-s))
                                        (wasm-has-name-p wasm-a-raw) (not (wasm-has-name-p wasm-s-raw))))
                         (wc (if (and (fx= rc-wa 0) (sh/file-p wasm-a))
-                                (wasm-crypto-bytes wasm-a-raw "os_boot_sig/bpk-sig-count-doc" "os_boot_blob/bpk-blob-check")
+                                (wasm-crypto-bytes wasm-a-raw "os_boot_sig/bpk-sig-count-doc" "os_boot_blob/bpk-blob-cid")
                               (vec nil -1 -1 -1 -1)))
                         (nd-p (sh/which "node")) (w-skip (null nd-p))
                         (run-w (cond
@@ -960,7 +961,9 @@
                                          (vec "stage1_ram_2m_e2e_ms" "p50" "p99" 1000000.0)
                                          (vec "os_init_launch_us" "p50" "p99" 1000.0)
                                          (vec "os_init_64svc_plan_us" "p50" "p99" 1000.0)
-                                         (vec "boot_commit_c2_c6_us" "p50" "p99" 1000.0)))
+                                         (vec "boot_commit_c2_c6_us" "p50" "p99" 1000.0)
+                                         (vec "m5_sm_16roots_ns" "p50" "p99" 1.0)
+                                         (vec "m5_aospr1_verify_us" "p50" "p99" 1000.0)))
                         (nat-ok (and (mapp nat-map) (all-scaled-ok-p nat-map nat-specs)))
                         (roots-each-ok (if nat-ok (roots-each-le80-p nat-map) nil))
                         (aosa-ns (nat-f64 nat-map "aosa1_decode_us" "p50_ns"))
