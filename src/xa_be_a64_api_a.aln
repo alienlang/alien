@@ -378,7 +378,7 @@
       cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
       v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
       v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
-      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4
+      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-sdot-s4
       v-ushr v-usra v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
       v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
      t)
@@ -679,7 +679,7 @@
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
         v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-        v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4
+        v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-sdot-s4
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        ins)
       (mov-rr
@@ -774,7 +774,7 @@
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
         cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 fmov-di
         v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-        v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4
+        v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-sdot-s4
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        nil)
       ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12 add-ext sub-ext)

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 241 fns, 0 structs | 16 effectful]
+// [Alien pure view (js) | 243 fns, 0 structs | 16 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -451,10 +451,13 @@ function xaMtOptsWithStrictCAbi(mo, strictP) {
   }
 }
 
-/** Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached. */
+/** Construct `mt-opts` with optional AArch64 LSE/dotprod overrides and CLI `--strict-c-abi` flag attached. */
 /** @caps (!io !try) */
 function xaMtOptsMkCli(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer, lseMode) {
-  return xaMtOptsWithStrictCAbi(xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode), xaFfiCliStrictCAbiP());
+  return xaBeA64MtOptsWithDotprod(
+    xaMtOptsWithStrictCAbi(xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode), xaFfiCliStrictCAbiP()),
+    xaBeA64CliDotprodP()
+  );
 }
 
 /** Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7). */
@@ -856,8 +859,7 @@ function xaInitPreinternQval(qv, slot, maxs, w, mod) {
     const low = stringDowncase(al_str(qv));
     return [maxs, al_wrap((w + 1n)), (al_equal(low, "t") ? mod : tail(xaCmodInternSym(low, mod)))];
   } else if (f64p(qv)) {
-    const fs = f64ToStr(qv);
-    return [maxs, al_wrap((w + 2n)), ((al_len(fs) === 0n) ? mod : tail(xaCmodInternStr(fs, mod)))];
+    return [maxs, al_wrap((w + 2n)), mod];
   } else if ((pairp(qv) === null)) {
     throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
   } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
@@ -1040,7 +1042,7 @@ function xaInitEmitQvalDst(qv, dst, slot, qenv, acc) {
       return cons([16n, dst, lbl], acc);
     }
   } else if (f64p(qv)) {
-    const a1 = cons([9n, "rt_b_f64"], xaInitEmitStrBuf(f64ToStr(qv), 7n, qenv, acc));
+    const a1 = cons([9n, "rt_f64_box"], cons([79n, 0n, 0n], cons([4n, 0n, xaBeA64F64ToBits(qv)], acc)));
     if ((dst === 0n)) {
       return a1;
     } else {
@@ -1188,7 +1190,7 @@ function xaInitStreamParQuotes(wquos, rquos, totw, slot, o2p, mod, vbase, sst) {
 
 /**
  * Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
- * An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+ * An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
  */
 function xaInitBuildQval(qv, ctx, mod) {
   if ((qv === null)) {
@@ -1200,7 +1202,7 @@ function xaInitBuildQval(qv, ctx, mod) {
   } else if (symbolp(qv)) {
     return cons(ctx, xaCgSymLit(al_str(qv), mod));
   } else if (f64p(qv)) {
-    return cons(ctx, xaEmit(xaCgStrInto(f64ToStr(qv), 7n, mod), call("rt_b_f64")));
+    return cons(ctx, xaEmit(mod, movRi(0n, xaBeA64F64ToBits(qv)), movqXr(0n, 0n), call("rt_f64_box")));
   } else if ((pairp(qv) === null)) {
     throw new Error(("Unsupported quoted literal value: " + formatSexp(qv)));
   } else if ((symbolp(head(qv)) && al_equal(al_str(head(qv)), "__xa_vec_lit"))) {
@@ -1912,9 +1914,55 @@ function xaBuildUserData(mod) {
   return xaBuildUserDataOpts(mod, null, true);
 }
 
+/** Emit static function name C-strings (`xen_*`) and closures (`xclo_*`) only for labels present in `live-m`. */
+// local
+function xaEmitDataFnclosLive(names, mod, liveM, acc) {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const fname = head(names);
+    const frec = tail(xaSbGet(fname, xaCmodXcmfuns(mod)));
+    const fid = head(frec);
+    const arity = nth(1n, frec);
+    const flbl = xaFnLblOf(fid, fname, mod);
+    const clbl = xaCloLblOf(fid, fname, mod);
+    const elbl = xaObjSym("xen_", fid, mod);
+    const a1 = (al_truthy(xaSbHasP(elbl, liveM)) ? xaRtDataCstr(elbl, fname, acc) : acc);
+    const a2 = (al_truthy(xaSbHasP(clbl, liveM)) ? xaRtDataBclo(clbl, flbl, arity, a1) : a1);
+    return xaEmitDataFnclosLive(tail(names), mod, liveM, a2);
+  }
+}
+
 /** Select pooling only for native AOT finalization; code and labels have all been collected at this point. */
 function xaBuildUserDataPooled(mod) {
   return xaBuildUserDataOpts(mod, true, true);
+}
+
+/** Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced. */
+function xaBuildUserDataShaken(mod, liveM) {
+  if (((liveM === null) || al_truthy(xaSbHasP("xa_exports_table", liveM)))) {
+    return xaBuildUserDataOpts(mod, true, true);
+  } else {
+    const rbigs = reverse(xaCmodXcmbigord(mod));
+    const rsyms = reverse(xaCmodXcmsymord(mod));
+    const d0 = xaAsm(null, label("xa_user_globals_start"));
+    const d1 = xaAsm(d0, label("xa_const_globals_start"));
+    const d2 = xaEmitDataBigslots(rbigs, mod, d1);
+    const d3 = xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, d2);
+    const d4 = xaEmitDataSymslots(rsyms, mod, d3);
+    const d4b = xaAsm(d4, label("xa_const_globals_end"));
+    const d4c = xaAsm(d4b, label("xa_mut_globals_start"));
+    const d4d = xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, d4c);
+    const d4e = xaAsm(d4d, label("xa_mut_globals_end"));
+    const d5 = xaAsm(d4e, label("xa_user_globals_end"));
+    const d6 = xaEmitDataSymstrs(rsyms, mod, d5);
+    const d7 = xaEmitDataBigstrs(rbigs, mod, d6);
+    const d8 = xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7);
+    const d8b = xaRevPrepend(xaAirPoolRawData(xaCmodXcmdata(mod)), d8);
+    const d9 = xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b);
+    const d10 = (al_truthy(xaSbHasP("xa_prof_table", liveM)) ? xaEmitDataProfTable(mod, d9) : d9);
+    return reverse(d10);
+  }
 }
 
 /** Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list. */

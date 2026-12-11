@@ -2863,30 +2863,61 @@
 (def xa-be-x64-sdot-temp (avoid)
   (xa-be-x64-pick-temp-loop '(15 14 0 1 2 3 4 5 6 7 8 9 10 11 12 13) avoid))
 
+;; Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+(def- xa-be-x64-sdot-used-xmms (xm (i i64) (n i64) (mask i64))
+  (cond ((not (vecp xm)) 65535)
+        ((fx>= i n) mask)
+        (t (let ((xl (vec-ref xm i)))
+             (xa-be-x64-sdot-used-xmms xm (fx+ i 1) n
+               (if (and (pairp xl) (eq (car xl) 'xmm)) (fxor mask (fxshl 1 (cdr xl))) mask))))))
+
+;; Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
+(def- xa-be-x64-sdot-pick (pool avoid (used i64))
+  (cond ((null pool) (xa-be-x64-sdot-temp avoid))
+        ((and (not (xa-be-x64-in-list-p (car pool) avoid))
+              (or (fx= (car pool) 15) (fx= (fxand used (fxshl 1 (car pool))) 0)))
+         (car pool))
+        (t (xa-be-x64-sdot-pick (cdr pool) avoid used))))
+
+;; Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`.
+(def- xa-be-x64-sdot-saves (temps free15 (used i64) acc)
+  (if (null temps) (reverse acc)
+    (let ((r (car temps)))
+      (xa-be-x64-sdot-saves (cdr temps) free15 used
+        (if (and free15 (or (fx= r 15) (fx= (fxand used (fxshl 1 r)) 0))) acc (cons r acc))))))
+
 ;; Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+;; On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 (def xa-be-x64-emit-vsdot (dst args valtbl lm vm fr dm st)
   (let* ((acc (car args)) (a (nth 1 args)) (b (nth 2 args))
          (i8-p (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-op-type a valtbl))) "i8"))
          (avoid (list (xa-be-x64-op-xmm-id dst) (xa-be-x64-v-op-xid acc lm vm fr)
                   (xa-be-x64-v-op-xid a lm vm fr) (xa-be-x64-v-op-xid b lm vm fr)))
-         (ra (xa-be-x64-sdot-temp avoid))
-         (rb (xa-be-x64-sdot-temp (cons ra avoid)))
-         (ha (if i8-p (xa-be-x64-sdot-temp (cons rb (cons ra avoid))) nil))
-         (hb (if i8-p (xa-be-x64-sdot-temp (cons ha (cons rb (cons ra avoid)))) nil))
+         (free15 (xa-be-x64-xmm-free-p fr 15))
+         (xm (at fr 25))
+         (used (if free15 (xa-be-x64-sdot-used-xmms xm 0 (if (vecp xm) (vec-len xm) 0) 0) 65535))
+         (pool '(15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0))
+         (ra (xa-be-x64-sdot-pick pool avoid used))
+         (rb (xa-be-x64-sdot-pick pool (cons ra avoid) used))
+         (ha (if i8-p (xa-be-x64-sdot-pick pool (cons rb (cons ra avoid)) used) nil))
+         (hb (if i8-p (xa-be-x64-sdot-pick pool (cons ha (cons rb (cons ra avoid))) used) nil))
          (temps (if i8-p (list ra rb ha hb) (list ra rb)))
-         (nb (if i8-p 64 32))
-         (s0 (->> st
-               (xa-be-x64-emit (list 12 4 nb))
-               (xa-be-x64-sdot-save temps 0 t)
+         (saves (xa-be-x64-sdot-saves temps free15 used nil))
+         (nb (fx* (xa-list-len saves) 16))
+         (s00 (if (fx> nb 0)
+                (->> st (xa-be-x64-emit (list 12 4 nb)) (xa-be-x64-sdot-save saves 0 t))
+                st))
+         (s0 (->> s00
                (xa-be-x64-load-op-xmm a ra lm vm fr dm)
                (xa-be-x64-load-op-xmm b rb lm vm fr dm)))
-         (s1 (if i8-p (xa-be-x64-sdot-i8 ra rb ha hb s0) (xa-be-x64-emit (list 217 ra rb) s0))))
-    (->> s1
-      (xa-be-x64-load-op-xmm acc rb lm vm fr dm)
-      (xa-be-x64-emit (list 154 ra rb))
-      (xa-be-x64-store-xmm dst ra fr)
-      (xa-be-x64-sdot-save temps 0 nil)
-      (xa-be-x64-emit (list 11 4 nb)))))
+         (s1 (if i8-p (xa-be-x64-sdot-i8 ra rb ha hb s0) (xa-be-x64-emit (list 217 ra rb) s0)))
+         (s2 (->> s1
+               (xa-be-x64-load-op-xmm acc rb lm vm fr dm)
+               (xa-be-x64-emit (list 154 ra rb))
+               (xa-be-x64-store-xmm dst ra fr))))
+    (if (fx> nb 0)
+      (->> s2 (xa-be-x64-sdot-save saves 0 nil) (xa-be-x64-emit (list 11 4 nb)))
+      s2)))
 
 ;; Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
 (def xa-be-x64-mir-dump-rt-air (lmod)

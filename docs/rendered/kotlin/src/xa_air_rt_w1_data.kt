@@ -793,38 +793,24 @@ private fun xaAirRtW1dHelperPart01(): Any? {
             listOf(listOf("mx", "i64")),
             "->",
             null,
-            listOf("attrs", "noreturn"),
+            listOf("attrs", "noguard", "noreturn"),
             listOf("call-void", "rt_restore_heap_regs"),
             listOf(
                 "if",
-                listOf(
-                    "not",
-                    listOf(
-                        "or",
-                        listOf("==", "mx", 33554432L),
-                        listOf("==", "mx", 134217724L),
-                        listOf("==", "mx", 268435456L)
-                    )
-                ),
-                listOf("tailcall", "rt_prim_oob")
+                listOf("==", "mx", 33554432L),
+                listOf("tailcall", "rt_fatal_str", listOf("data", "rt_d_ef_vsz_33m"))
             ),
             listOf(
-                "let*",
-                listOf(
-                    listOf(
-                        "m1",
-                        "val",
-                        listOf(
-                            "call",
-                            "rt_str_append2",
-                            listOf("data", "rt_d_ef_vsz1"),
-                            listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "mx", 3L)))
-                        )
-                    ),
-                    listOf("m2", "val", listOf("call", "rt_str_append2", "m1", listOf("data", "rt_d_ef_vsz2")))
-                ),
-                listOf("tailcall", "rt_fatal_str", "m2")
-            )
+                "if",
+                listOf("==", "mx", 134217724L),
+                listOf("tailcall", "rt_fatal_str", listOf("data", "rt_d_ef_vsz_134m"))
+            ),
+            listOf(
+                "if",
+                listOf("==", "mx", 268435456L),
+                listOf("tailcall", "rt_fatal_str", listOf("data", "rt_d_ef_vsz_268m"))
+            ),
+            listOf("tailcall", "rt_prim_oob")
         ),
         listOf(
             "routine",

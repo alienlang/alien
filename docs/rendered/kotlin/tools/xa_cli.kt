@@ -79,6 +79,7 @@ fun xacCompilerModules(): XacStrlist {
         "xa_air_opt_licm.aln",
         "xa_air_opt_loop.aln",
         "xa_air_opt_loop_vec.aln",
+        "xa_air_opt_loop_vec_u8.aln",
         "xa_air_opt_loop_slp.aln",
         "xa_air_opt_loop_bw.aln",
         "xa_air_opt_kb.aln",
@@ -245,6 +246,13 @@ fun xacFlagForKey(opts: XacOpts, k: String): String {
                 return "--a64-lse"
             }
         }
+        k == "a64-dotprod" -> {
+            if (opts["a64-dotprod"] == "off") {
+                return "--no-a64-dotprod"
+            } else {
+                return "--a64-dotprod"
+            }
+        }
         else -> {
             return "--" + k
         }
@@ -382,6 +390,9 @@ private fun xacCheckOnlyConflictErr(opts: XacOpts): Any? {
         }
         opts["a64-lse"] != null -> {
             return "--check-only cannot be combined with " + (if (opts["a64-lse"] == "off") "--no-a64-lse" else "--a64-lse")
+        }
+        opts["a64-dotprod"] != null -> {
+            return "--check-only cannot be combined with " + (if (opts["a64-dotprod"] == "off") "--no-a64-dotprod" else "--a64-dotprod")
         }
         opts["assemble"] != null -> {
             return "--check-only cannot be combined with --assemble"
@@ -1133,6 +1144,13 @@ fun xacFirstMtFlag(opts: XacOpts): Any? {
                 return "--a64-lse"
             }
         }
+        opts["a64-dotprod"] != null -> {
+            if (opts["a64-dotprod"] == "off") {
+                return "--no-a64-dotprod"
+            } else {
+                return "--a64-dotprod"
+            }
+        }
         else -> {
             return null
         }
@@ -1263,6 +1281,9 @@ fun xacMtConflictErr(opts: XacOpts): Any? {
         }
         (opts["a64-lse"] != null && !(xacAnyA64TargetP(opts) != null)) -> {
             return Pair("cli", (if (opts["a64-lse"] == "off") "--no-a64-lse" else "--a64-lse") + " is only supported on AArch64 targets; got " + tgt)
+        }
+        (opts["a64-dotprod"] != null && !(xacAnyA64TargetP(opts) != null)) -> {
+            return Pair("cli", (if (opts["a64-dotprod"] == "off") "--no-a64-dotprod" else "--a64-dotprod") + " is only supported on AArch64 targets; got " + tgt)
         }
         (opts["emit-modulemap"] != null && opts["emit-header"] == null) -> {
             return Pair("cli", "--emit-modulemap requires --emit-header <path>")

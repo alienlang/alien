@@ -111,18 +111,99 @@
            "(46 4629700418010611712) (46 1092616192)") t)
     (progn (print "[SKIP] x86-64 FMSUB: AVX2/FMA unavailable or no grep for feature preflight") 0)))
 
-;; Run the signed dot computation on baseline NEON without relying on the dot-product extension.
-(def- aarch64 ((comp str) (chmod str) (wd str) (src str) (label str)) -> i64 (!io !exec !fs)
-  (let ((q (sh/find-qemu-aarch64)) (p (cat wd "/dot-a64.air")) (elf (cat wd "/dot-a64.elf")))
+;; Count 4-byte aligned little-endian AArch64 signed `sdot vD.4s, vN.16b, vM.16b` words (`(w & 0xFFE0FC00) == 0x4E809400`).
+(def- count-a64-sdot-words ((bs str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx> (fx+ i 4) n)
+    acc
+    (let* ((b1 (byte bs (fx+ i 1))) (b2 (byte bs (fx+ i 2))) (b3 (byte bs (fx+ i 3)))
+           (hit (and (fx= (fxand b1 252) 148) (fx= (fxand b2 224) 128) (fx= b3 78))))
+      (count-a64-sdot-words bs (fx+ i 4) n (if hit (fx+ acc 1) acc)))))
+
+;; Run the signed dot computation on baseline NEON (cortex-a53) or opt-in --a64-dotprod (max), auditing `sdot` words.
+(def- aarch64-opts ((comp str) (chmod str) (wd str) (src str) (label str) (dp bool)) -> i64 (!io !exec !fs)
+  (let ((q (sh/find-qemu-aarch64))
+        (p (cat wd (if dp "/dot-a64-dp.air" "/dot-a64.air")))
+        (elf (cat wd (if dp "/dot-a64-dp.elf" "/dot-a64.elf"))))
     (if (null q)
       (progn (print (cat "[SKIP] " label ": qemu-aarch64 not found")) 0)
       (progn
         (write-file p (s/replace-all src "dot_check" "main"))
-        (let ((b (report (cat label " build") (sh/exec-cmd (list comp "--call" "xa-be-a64-air-elf-cli" "--" p elf) "") 0)))
+        (let* ((cmd (if dp
+                      (list comp "--call" "xa-be-a64-air-elf-cli" "--" p elf "--a64-dotprod")
+                      (list comp "--call" "xa-be-a64-air-elf-cli" "--" p elf)))
+               (b (report (cat label " build") (sh/exec-cmd cmd "") 0)))
           (if (not (fx= b 0)) b
-            (let ((x (report "AArch64 fixture executable" (sh/exec-cmd (list chmod "+x" elf) "") 0)))
-              (if (not (fx= x 0)) x
-                (report (cat label " on Cortex-A53") (sh/exec-cmd (list q "-cpu" "cortex-a53" elf) "") 42)))))))))
+            (let* ((bs (read-file elf))
+                   (ns (count-a64-sdot-words bs 0 (len bs) 0))
+                   (enc-ok (if dp (fx>= ns 1) (fx= ns 0)))
+                   (fe (report (cat label " sdot count (" (if dp "expect>=1" "expect=0") ", got=" (str ns) ")")
+                         (vec (if enc-ok 0 1) "" "") 0))
+                   (x (report "AArch64 fixture executable" (sh/exec-cmd (list chmod "+x" elf) "") 0)))
+              (if (not (fx= x 0)) (fx+ fe x)
+                (fx+ fe
+                  (report (cat label (if dp " on max (+dotprod)" " on Cortex-A53"))
+                    (sh/exec-cmd (list q "-cpu" (if dp "max" "cortex-a53") elf) "") 42))))))))))
+
+;; Run the signed dot computation on baseline NEON without relying on the dot-product extension.
+(def- aarch64 ((comp str) (chmod str) (wd str) (src str) (label str)) -> i64 (!io !exec !fs)
+  (aarch64-opts comp chmod wd src label nil))
+
+;; Emit `n` live v128 loads (`x0..x{n-1}`) at `p + 80 + i*16` to pressure AArch64 dotprod regalloc.
+(def- dp-pressure-loads ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((off (fx+ 80 (fx* i 16))))
+      (dp-pressure-loads (fx+ i 1) n
+        (cat acc " (l.store (type i64) p (i " (str off) ") (i " (str (fx+ i 1)) "))\n"
+             " (l.store (type i64) p (i " (str (fx+ off 8)) ") (i " (str (fx+ i 101)) "))\n"
+             " (= (x" (str i) " (vec i32 4)) (v.load (type (vec i32 4)) p (i " (str off) ")))\n")))))
+
+;; Compute expected XOR of `i + bias` for `i = 0..n-1` combined with `init`.
+(def- dp-pressure-xor-expect ((i i64) (n i64) (bias i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (dp-pressure-xor-expect (fx+ i 1) n bias (fxxor acc (fx+ i bias)))))
+
+;; Emit xor reduction over live vectors `x0..x{n-1}` plus live `vc` so no live vector can be clobbered.
+(def- dp-pressure-xors ((i i64) (n i64) (prev str) (acc str)) -> str
+  (if (fx>= i n)
+    (cat acc " (= (yc (vec i32 4)) (v.xor " prev " vc))\n")
+    (dp-pressure-xors (fx+ i 1) n (cat "y" (str i))
+      (cat acc " (= (y" (str i) " (vec i32 4)) (v.xor " prev " x" (str i) "))\n"))))
+
+;; Build an AIR fixture with `n + 3` live v128 values across `v.sdot` (`n=4` free-scratch, `n=30` borrow/spill).
+(def- dp-pressure-fixture ((n i64)) -> str
+  (let* ((bytes (fx+ 80 (fx* n 16)))
+         (c0 (fx+ (fx* 20 4294967296) 4294967286))
+         (c1 (fx+ (fx* 40 4294967296) 4294967266))
+         (a0 (pack-word '(1 2 3 4 5 6 7 8) 256 8 1 0))
+         (a1 (pack-word '(9 10 11 12 13 14 15 16) 256 8 1 0))
+         (b0 (pack-word '(1 1 1 1 1 1 1 1) 256 8 1 0))
+         (y0 (dp-pressure-xor-expect 0 n 1 c0))
+         (y1 (dp-pressure-xor-expect 0 n 101 c1)))
+    (cat "(air-module dpp (attrs privileged) (func main () -> (i64)\n"
+         " (attrs (effects read write) noguard) (block entry () (= (p ptr) (l.alloca (i " (str bytes) ")))\n"
+         (store-vec 0 '(-10 20 -30 40) 32)
+         (store-vec 16 '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) 8)
+         (store-vec 32 '(1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1) 8)
+         " (= (vc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n"
+         (dp-pressure-loads 0 n "")
+         " (= (va (vec i8 16)) (v.load (type (vec i8 16)) p (i 16)))\n"
+         " (= (vb (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n"
+         " (= (vd (vec i32 4)) (v.sdot vc va vb))\n"
+         (dp-pressure-xors 1 n "x0" "")
+         " (v.store (type (vec i32 4)) p (i 0) vd)\n"
+         " (v.store (type (vec i32 4)) p (i 16) vc)\n"
+         " (v.store (type (vec i32 4)) p (i 32) yc)\n"
+         " (v.store (type (vec i8 16)) p (i 48) va)\n"
+         " (v.store (type (vec i8 16)) p (i 64) vb)\n"
+         (compare-word 0 (pack-word '(0 46) 4294967296 2 1 0) "d0")
+         (compare-word 8 (pack-word '(12 98) 4294967296 2 1 0) "d1")
+         (compare-word 16 c0 "c0") (compare-word 24 c1 "c1")
+         (compare-word 32 y0 "y0") (compare-word 40 y1 "y1")
+         (compare-word 48 a0 "a0") (compare-word 56 a1 "a1")
+         (compare-word 64 b0 "b0") (compare-word 72 b0 "b1")
+         " (= (s0 i64) (l.add zd0 zd1)) (= (s1 i64) (l.add zc0 zc1)) (= (s2 i64) (l.add zy0 zy1))\n"
+         " (= (s3 i64) (l.add za0 za1)) (= (s4 i64) (l.add zb0 zb1))\n"
+         " (= (t0 i64) (l.add s0 s1)) (= (t1 i64) (l.add s2 s3)) (= (t2 i64) (l.add t0 t1))\n"
+         " (= (fail i64) (l.add t2 s4)) (= (code i64) (l.add fail (i 42))) (ret code))))\n")))
 
 ;; Run Wasm SIMD128 with both host engines, explicitly reporting missing engines.
 (def- wasm-engine ((engine str) (label str) (js str) (wasm str)) -> i64 (!io !exec !fs-ro)
@@ -287,8 +368,174 @@
         (if (and hot (cpu-feature "avx2") (cpu-feature "fma")) "1" "0") ")") t)
     (progn (print "[SKIP] x86-64 FP16: AVX/F16C unavailable or no grep for feature preflight") 0)))
 
+;; Return an Alien source exercising Family-4b u8-vec v.sdot boundaries, masks, offsets, OOB, and generic scalar ops.
+(def- u8-autovec-src () -> str
+  (cat
+    "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+    "(def- s8-ref ((b i64)) -> i64 (if (fx>= b 128) (fx- b 256) b))\n"
+    "(def dot-off ((a u8-vec) (ao i64) (b u8-vec) (bo i64) (j i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j n) acc\n"
+    "    (dot-off a ao b bo (fx+ j 1) n (fx+ acc (fx* (s8 (u8-vec-ref a (fx+ ao j))) (s8 (u8-vec-ref b (fx+ bo j))))))))\n"
+    "(def dot-masked ((a u8-vec) (b u8-vec) (j i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j n) acc\n"
+    "    (dot-masked a b (fx+ j 1) n (fx+ acc (fx* (s8 (u8-vec-ref a j)) (fxand (u8-vec-ref b j) 127))))))\n"
+    "(def dot-uns ((a u8-vec) (b u8-vec) (j i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j n) acc (dot-uns a b (fx+ j 1) n (fx+ acc (fx* (u8-vec-ref a j) (u8-vec-ref b j))))))\n"
+    "(def dot-gen ((a u8-vec) (b u8-vec) (j i64) (n i64) (acc int)) -> int\n"
+    "  (if (fx>= j n) acc (dot-gen a b (fx+ j 1) n (+ acc (* (s8 (u8-vec-ref a j)) (s8 (u8-vec-ref b j)))))))\n"
+    "(def- ref-off ((a u8-vec) (ao i64) (b u8-vec) (bo i64) (j i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j n) acc\n"
+    "    (ref-off a ao b bo (fx+ j 1) n (fx+ acc (fx* (s8-ref (u8-vec-ref a (fx+ ao j))) (s8-ref (u8-vec-ref b (fx+ bo j))))))))\n"
+    "(def- ref-masked ((a u8-vec) (b u8-vec) (j i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= j n) acc\n"
+    "    (ref-masked a b (fx+ j 1) n (fx+ acc (fx* (s8-ref (u8-vec-ref a j)) (fxand (u8-vec-ref b j) 127))))))\n"
+    "(def- fill ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+    "  (if (fx>= i n) v (fill (u8-vec-set v i (fxand (fx* (fx+ i 3) 151) 255)) (fx+ i 1) n)))\n"
+    "(def- expect ((x i64) (y i64) (j0 i64) (n i64) (acc0 i64)) -> i64\n"
+    "  (fx+ acc0 (fx* (fx- n j0) (fx* (s8-ref x) (s8-ref y)))))\n"
+    "(def xa-cli-main () -> i64 (!io !try)\n"
+    "  (let* ((m 524272) (sz 524300)\n"
+    "         (a80 (u8-vec-make sz 128)) (a7f (u8-vec-make sz 127)) (aff (u8-vec-make sz 255))\n"
+    "         (p (fill (u8-vec-make 128 0) 0 128)) (big 1152921504606846965)\n"
+    "         (c1 (fx= (dot-off a80 0 a80 0 0 m 0) (expect 128 128 0 m 0)))\n"
+    "         (c2 (fx= (dot-off a80 5 a80 9 3 (fx+ m 3) 1152921504606846975) (expect 128 128 3 (fx+ m 3) 1152921504606846975)))\n"
+    "         (c3 (fx= (dot-off a80 0 a80 0 3 (fx+ m 4) -7) (expect 128 128 3 (fx+ m 4) -7)))\n"
+    "         (c4 (fx= (dot-off a7f 0 a80 0 0 m -1152921504606846976) (expect 127 128 0 m -1152921504606846976)))\n"
+    "         (c5 (fx= (dot-off p 3 p 7 0 65 13) (ref-off p 3 p 7 0 65 13)))\n"
+    "         (c6 (fx= (dot-masked p p 0 97 5) (ref-masked p p 0 97 5)))\n"
+    "         (c7 (fx= (dot-uns aff aff 0 64 0) (fx* 64 (fx* 255 255))))\n"
+    "         (c8 (= (dot-gen a80 a80 0 100 1152921504606846900) (+ 1152921504606846900 1638400)))\n"
+    "         (c9 (fx= (dot-off p -1 p 0 0 32 0) (ref-off p -1 p 0 0 32 0)))\n"
+    "         (e1 (eq (at (xa-try (lambda () (dot-off p 0 p 0 0 130 0))) 0) 'err))\n"
+    "         (e2 (eq (at (xa-try (lambda () (dot-off p big p 0 0 32 0))) 0) 'err))\n"
+    "         (e3 (eq (at (xa-try (lambda () (dot-off p -200 p 0 0 32 0))) 0) 'err)))\n"
+    "    (if (and c1 c2 c3 c4 c5 c6 c7 c8 c9 e1 e2 e3)\n"
+    "      (progn (print \"U8_AUTOVEC_OK\") 0)\n"
+    "      (progn (print (list 'FAIL c1 c2 c3 c4 c5 c6 c7 c8 c9 e1 e2 e3)) 1))))\n"))
+
+;; Check that AIR-L dump contains `v.sdot` inside function `fname` (between `(func <fname>` and next `(func `).
+(def- air-fn-has-vsdot ((air str) (fname str)) -> bool
+  (let* ((key (cat "(func " fname " "))
+         (i (string-find air key 0)))
+    (if (fx< i 0) nil
+      (let* ((j (string-find air "(func " (fx+ i (len key))))
+             (blk (if (fx< j 0) (sub air i (len air)) (sub air i j))))
+        (s/contains blk "v.sdot")))))
+
+;; Verify Family-4b AIR emission, -O1 == -O2 parity, OOB/overflow traps, and AArch64 baseline + dotprod runs.
+(def- check-u8-autovec ((alien str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/u8_av.aln"))
+         (o1 (cat wd "/u8_av_o1"))
+         (o2 (cat wd "/u8_av_o2"))
+         (_ (write-file src (u8-autovec-src)))
+         (air (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src) ""))
+         (air-ok (and (fx= (at air 0) 0)
+                      (air-fn-has-vsdot (at air 1) "dot-off")
+                      (air-fn-has-vsdot (at air 1) "dot-masked")
+                      (not (air-fn-has-vsdot (at air 1) "dot-gen"))))
+         (b1 (sh/exec-cmd (list alien "-O1" "--file" src "--out-elf" o1) ""))
+         (b2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" src "--out-elf" o2) ""))
+         (r1 (if (fx= (at b1 0) 0) (sh/exec-cmd (list o1) "") b1))
+         (r2 (if (fx= (at b2 0) 0) (sh/exec-cmd (list o2) "") b2))
+         (par-ok (and air-ok (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                      (equal (s/trim (at r1 1)) "U8_AUTOVEC_OK")
+                      (equal (at r1 1) (at r2 1))))
+         (f0 (report "Family-4b u8-vec v.sdot AIR + -O1/-O2 edge/OOB/generic parity"
+               (vec (if par-ok 0 1) (at r2 1) (cat (at air 2) (at b2 2) (at r2 2))) 0))
+         (q (sh/find-qemu-aarch64)))
+    (if (null q)
+      (progn (print "[SKIP] Family-4b AArch64 baseline/dotprod run: qemu-aarch64 not found") f0)
+      (let* ((ea (cat wd "/u8_av_a64"))
+             (ed (cat wd "/u8_av_a64_dp"))
+             (ba (sh/exec-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-elf" ea) ""))
+             (bd (sh/exec-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--a64-dotprod" "--file" src "--out-elf" ed) ""))
+             (ra (if (fx= (at ba 0) 0) (sh/exec-cmd (list q "-cpu" "cortex-a53" ea) "") ba))
+             (rd (if (fx= (at bd 0) 0) (sh/exec-cmd (list q "-cpu" "max" ed) "") bd))
+             (sa (if (fx= (at ba 0) 0) (let ((bs (read-file ea))) (count-a64-sdot-words bs 0 (len bs) 0)) -1))
+             (sd (if (fx= (at bd 0) 0) (let ((bs (read-file ed))) (count-a64-sdot-words bs 0 (len bs) 0)) -1))
+             (ok-a (and (fx= (at ra 0) 0) (fx= sa 0) (equal (s/trim (at ra 1)) "U8_AUTOVEC_OK")))
+             (ok-d (and (fx= (at rd 0) 0) (fx>= sd 2) (equal (s/trim (at rd 1)) "U8_AUTOVEC_OK"))))
+        (+ f0
+           (report (cat "Family-4b AArch64 baseline (Cortex-A53, sdot=" (str sa) ") parity") (vec (if ok-a 0 1) (at ra 1) (at ra 2)) 0)
+           (report (cat "Family-4b AArch64 --a64-dotprod (max, sdot=" (str sd) ") parity") (vec (if ok-d 0 1) (at rd 1) (at rd 2)) 0))))))
+
+;; Compile `src` for `tgt` with extra flags `extra` to `out` and check `sdot` instruction count against `want-dp`.
+(def- check-target-sdot ((alien str) (src str) (out str) (tgt str) (extra list) (want-dp bool)) -> i64 (!io !exec !fs)
+  (let* ((cmd (append (list alien "-O2" "--target" tgt "--lib" "--out-obj" out "--file" src) extra))
+         (b (sh/exec-cmd cmd ""))
+         (bs (if (fx= (at b 0) 0) (read-file out) ""))
+         (n (if (fx= (at b 0) 0) (count-a64-sdot-words bs 0 (len bs) 0) -1))
+         (ok (and (fx= (at b 0) 0) (if want-dp (fx>= n 1) (fx= n 0)))))
+    (report (cat "sdot policy " tgt " (" (if want-dp "expect>=1" "expect=0") ", got=" (str n) ")")
+      (vec (if ok 0 1) (at b 1) (at b 2)) 0)))
+
+;; Verify --a64-dotprod is OFF by default on every AArch64 target (incl. iOS/macOS), ON when passed, rejected elsewhere.
+(def- check-a64-dp-policy ((alien str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/dp_pol.aln"))
+         (_ (write-file src
+              (cat "(def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))\n"
+                   "(def kdot ((a u8-vec) (b u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+                   "  (if (fx>= i n) acc (kdot a b (fx+ i 1) n (fx+ acc (fx* (s8 (u8-vec-ref a i)) (s8 (u8-vec-ref b i)))))))\n"
+                   "(def entry ((n i64)) -> i64 (kdot (u8-vec-make n 128) (u8-vec-make n 127) 0 n 0))\n"
+                   "(export-c \"entry\" entry ((n i64)) -> i64)\n")))
+         (r-x64 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--a64-dotprod" "--file" src "--out-obj" (cat wd "/x.o")) ""))
+         (r-chk (sh/exec-cmd (list alien "--target" "aarch64-linux" "--a64-dotprod" "--check-only" "--file" src) ""))
+         (r-asm (sh/exec-cmd (list alien "--assemble" wd "--a64-dotprod") ""))
+         (f-cli (+ (report "--a64-dotprod rejected on x86-64" (vec (if (not (fx= (at r-x64 0) 0)) 0 1) (at r-x64 1) (at r-x64 2)) 0)
+                   (report "--a64-dotprod rejected with --check-only" (vec (if (not (fx= (at r-chk 0) 0)) 0 1) (at r-chk 1) (at r-chk 2)) 0)
+                   (report "--a64-dotprod rejected with --assemble" (vec (if (not (fx= (at r-asm 0) 0)) 0 1) (at r-asm 1) (at r-asm 2)) 0))))
+    (+ f-cli
+       (check-target-sdot alien src (cat wd "/p_lin.o") "aarch64-linux" nil nil)
+       (check-target-sdot alien src (cat wd "/p_lin_dp.o") "aarch64-linux" (list "--a64-dotprod") t)
+       (check-target-sdot alien src (cat wd "/p_lin_no.o") "aarch64-linux" (list "--no-a64-dotprod") nil)
+       (check-target-sdot alien src (cat wd "/p_ios.o") "aarch64-apple-ios" nil nil)
+       (check-target-sdot alien src (cat wd "/p_ios17.o") "aarch64-apple-ios" (list "--minos" "17.0") nil)
+       (check-target-sdot alien src (cat wd "/p_ios_dp.o") "aarch64-apple-ios" (list "--a64-dotprod") t)
+       (check-target-sdot alien src (cat wd "/p_iossim.o") "aarch64-apple-ios-sim" nil nil)
+       (check-target-sdot alien src (cat wd "/p_darw.o") "aarch64-apple-darwin" nil nil))))
+
+;; Verify quoted-f64 direct boxing (rt_b_f64 pruned on --lib and ELF), shaken dead user-data, and backtrace symbolization.
+(def- check-lib-diet ((alien str) (wd str)) -> i64 (!io !exec !fs)
+  (let* ((src-l (cat wd "/diet_lib.aln"))
+         (src-e (cat wd "/diet_exe.aln"))
+         (src-bt (cat wd "/diet_bt.aln"))
+         (obj (cat wd "/diet_lib.o"))
+         (exe (cat wd "/diet_exe"))
+         (bt (cat wd "/diet_bt"))
+         (_ (write-file src-l
+              (cat "(def- helper-only ((x i64)) -> i64 (fx+ x 1))\n"
+                   "(def qf ((i i64)) -> f64 (nth i '(-0.0 0.1 5e-324 1.7976931348623157e308)))\n"
+                   "(export-c \"qf\" qf ((i i64)) -> f64)\n")))
+         (_ (write-file src-e
+              (cat "(def xa-cli-main () -> i64 !io\n"
+                   "  (let ((xs '(-0.0 0.1 5e-324 1.7976931348623157e308)))\n"
+                   "    (print (list (f64->bits (nth 0 xs)) (f64->bits (nth 2 xs)) (nth 1 xs))) 0))\n")))
+         (_ (write-file src-bt
+              (cat "(def- boom ((x i64)) -> i64 (if (fx<= x 0) (error \"err-xyz\") (fx+ 1 (boom (fx- x 1)))))\n"
+                   "(def xa-cli-main () -> i64 !io (fx+ 1 (boom 2)))\n")))
+         (bl (sh/exec-cmd (list alien "-O2" "--target" "x86-64-linux" "--lib" "--out-obj" obj "--file" src-l) ""))
+         (be (sh/exec-cmd (list alien "-O2" "--out-elf" exe "--file" src-e) ""))
+         (re (if (fx= (at be 0) 0) (sh/exec-cmd (list exe) "") be))
+         (bbt (sh/exec-cmd (list alien "-O2" "--link-exe" bt "--file" src-bt) ""))
+         (rbt (if (fx= (at bbt 0) 0) (sh/exec-cmd (list bt) "") bbt))
+         (bt-out (cat (at rbt 1) (at rbt 2)))
+         (nm (sh/which "nm"))
+         (sn (if (and nm (fx= (at bl 0) 0)) (sh/exec-cmd (list nm obj) "") nil))
+         (shk-ok (if (null sn) t (not (s/contains (at sn 1) "rt_b_f64"))))
+         (exe-ok (and (fx= (at re 0) 0) (s/contains (at re 1) "(9223372036854775808 1 0.1)")))
+         (bt-ok (and (fx= (at bbt 0) 0) (not (fx= (at rbt 0) 0))
+                     (s/contains bt-out "err-xyz")
+                     (s/contains bt-out "at boom")
+                     (s/contains bt-out "at xa-cli-main"))))
+    (+ (report "x86-64 --lib shakes rt_b_f64 on quoted f64 literals"
+         (vec (if (and (fx= (at bl 0) 0) shk-ok) 0 1) (if sn (at sn 1) "") (at bl 2)) 0)
+       (report "x86-64 quoted -0.0/subnormal/0.1 f64 direct bit boxing exact"
+         (vec (if exe-ok 0 1) (at re 1) (cat (at be 2) (at re 2))) 0)
+       (report "x86-64 --link-exe backtrace preserves symbolized frames after user-data shaking"
+         (vec (if bt-ok 0 1) bt-out (at bbt 2)) 0))))
+
 ;; Build and verify in an isolated temporary directory.
-(def- run ((wd str) (comp str) (irv str) (eval str) (ch str)) -> i64 (!io !exec !fs)
+(def- run ((wd str) (comp str) (irv str) (eval str) (ch str) (alien str)) -> i64 (!io !exec !fs)
   (let* ((src (fixture)) (air (cat wd "/dot.air")) (half (cat wd "/half-eval.air")) (hs (half-fixture)))
     (write-file air src)
     (write-file half hs)
@@ -299,13 +546,20 @@
        (native-fmsub comp ch wd nil) (native-fmsub comp ch wd t)
        (native-half comp ch wd hs nil) (native-half comp ch wd hs t)
        (aarch64 comp ch wd src "AArch64 signed dot")
+       (aarch64-opts comp ch wd src "AArch64 +dotprod signed dot" t)
+       (aarch64-opts comp ch wd (dp-pressure-fixture 4) "AArch64 +dotprod free-scratch regalloc" t)
+       (aarch64-opts comp ch wd (dp-pressure-fixture 30) "AArch64 +dotprod borrow-spill regalloc" t)
        (aarch64 comp ch wd (s/replace-all hs "half_check" "dot_check") "AArch64 FP16 and vector FMA")
-       (wasm comp wd air) (wasm-half comp wd hs))))
+       (wasm comp wd air) (wasm-half comp wd hs)
+       (check-u8-autovec alien wd)
+       (check-a64-dp-policy alien wd)
+       (check-lib-diet alien wd))))
 
 ;; Fail when a required tool is unavailable; optional runtime-engine skips are reported by the individual checks.
 (def xa-cli-main () -> i64 (!io !exec !fs !try)
   (let ((comp (sh/which "alien-compiler")) (irv (sh/which "alien-ir-verify"))
-        (eval (sh/which "alien-air-eval")) (ch (sh/which "chmod")))
-    (if (and comp irv eval ch)
-      (sh/with-temp-dir "w13d-sdot" (lambda ((wd str)) (run wd comp irv eval ch)))
-      (progn (print "[FAIL] signed dot fixtures require alien-compiler, alien-ir-verify, alien-air-eval and chmod") 1))))
+        (eval (sh/which "alien-air-eval")) (ch (sh/which "chmod"))
+        (alien (sh/which "alien")))
+    (if (and comp irv eval ch alien)
+      (sh/with-temp-dir "w13d-sdot" (lambda ((wd str)) (run wd comp irv eval ch alien)))
+      (progn (print "[FAIL] signed dot fixtures require alien, alien-compiler, alien-ir-verify, alien-air-eval and chmod") 1))))

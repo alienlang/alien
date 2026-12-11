@@ -2336,9 +2336,12 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
         if (al_truthy(o2) or al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod0 = xa_be_a64_cmod_with_lse(
-        xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid)),
-        xa_be_a64_cli_lse_p()
+    mod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid)),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
     )
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
@@ -2468,7 +2471,10 @@ def xa_compile_rt_xao_a64_fmt(xao7_p):
     rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64")
     rt_mod = head(rt_pr)
     rt_fn_lbl_map = tail(rt_pr)
-    cmod0 = xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_"), xa_be_a64_cli_lse_p())
+    cmod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_"), xa_be_a64_cli_lse_p()),
+        xa_be_a64_cli_dotprod_p()
+    )
     rt_res = xa_be_a64_compile_mod_par_opts(rt_mod, rt_fn_lbl_map, cmod0, None, True, None, None)
     rt_pl = (raise_err(tail(rt_res)) if al_truthy(xa_air_err_p(rt_res)) else tail(rt_res))
     rt_irs = nth(0, rt_pl)

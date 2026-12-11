@@ -1481,9 +1481,12 @@ function xaBeA64ElfRtPlan(usesJitP, refs, roots, bcloRefs, daemonP) {
  */
 /** @caps (!jit !io !try) */
 function xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn) {
-  return xaBeA64BuildElfFromCmod(xaBeA64CmodWithLse(
-    xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
-    xaBeA64CliLseP()
+  return xaBeA64BuildElfFromCmod(xaBeA64CmodWithDotprod(
+    xaBeA64CmodWithLse(
+      xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, true),
+      xaBeA64CliLseP()
+    ),
+    xaBeA64CliDotprodP()
   ), prof);
 }
 

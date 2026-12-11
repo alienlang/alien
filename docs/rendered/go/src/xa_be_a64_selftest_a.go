@@ -328,6 +328,7 @@ func xaBeA64NeonEncTable() any {
 		[]any{[]any{alSym("v-smull2-h8"), 0, 1, 2}, 1310900256},
 		[]any{[]any{alSym("v-saddlp-s4"), 0, 1}, 1314924576},
 		[]any{[]any{alSym("v-addp-s4"), 0, 1, 2}, 1319287840},
+		[]any{[]any{alSym("v-sdot-s4"), 0, 1, 2}, 1317180448},
 		[]any{[]any{alSym("v-ushr"), alSym("b8"), 0, 1, 1}, 789513248},
 		[]any{[]any{alSym("v-ushr"), alSym("b16"), 31, 30, 7}, 1862862815},
 		[]any{[]any{alSym("v-ushr"), alSym("h4"), 2, 3, 15}, 789644386},
@@ -2718,7 +2719,8 @@ func xaBeA64AirElfCli() any {
 	outPath := nth(1, args)
 	pr := xaAirParseStr(readFile(inPath))
 	m := func() any { if alTruthy(alHead(pr)) { return alTail(pr) }; return func() any { panic(alCat("A64 AIR-L parse failed: ", alStr(alTail(pr)))) }() }()
-	res := xaBeA64CompileModOpts(m, map[any]any{}, xaCmodNew(), nil, true)
+	cmod := func() any { if ((xaListLen(args) >= 3) && alEqual(nth(2, args), "--a64-dotprod")) { return xaBeA64CmodWithDotprod(xaCmodNew(), alSym("on")) }; return xaCmodNew() }()
+	res := xaBeA64CompileModOpts(m, map[any]any{}, cmod, nil, true)
 	irs := func() any { if alTruthy(xaAirErrP(res)) { return func() any { panic(alStr(alTail(res))) }() }; return nth(1, res) }()
 	fnIr := xaObjFlattenIrsRev(irs, nil)
 	startIr := []any{

@@ -979,8 +979,10 @@
 ;; honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 (def xa-be-a64-build-elf-from-air-opts (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (xa-be-a64-build-elf-from-cmod
-    (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
-      (xa-be-a64-cli-lse-p))
+    (xa-be-a64-cmod-with-dotprod
+      (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
+        (xa-be-a64-cli-lse-p))
+      (xa-be-a64-cli-dotprod-p))
     prof))
 
 ;; Compile the prepared module `cmod` (profiling with `prof`) into a Linux AArch64 static ELF64 image, through the

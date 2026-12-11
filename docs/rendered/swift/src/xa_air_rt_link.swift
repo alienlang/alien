@@ -1446,8 +1446,8 @@ private func xaAirRtScanQvalLoop(_ stk: Any?, _ flags: Any?) -> Any? {
 }
 
 /// Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-/// Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-/// IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+/// Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+/// explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 func xaAirRtQflagsToRoots(_ flags: Any?, _ f64P: Any?, _ acc: Any?) -> Any? {
     let a00 = (!((flags & 32) == 0) ? ("rt_f64_box", acc) : acc)
     let a0 = (!((flags & 1) == 0) ? ((f64P != nil ? "rt_b_f64" : "rt_f64_box"), a00) : a00)
@@ -1731,7 +1731,7 @@ func xaAirRtRawScanBody(_ stk: Any?, _ target: Any?, _ bcloTbl: Any?, _ acc: Any
                 return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
             }
         } else if f64p(form) {
-            return xaAirRtRawScanBody(rem, target, bcloTbl, (target == "x86-64" ? ("rt_b_f64", acc) : acc))
+            return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
         } else if !pairp(form) {
             return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
         } else if !(xaAirProperListP(form) != nil) {
@@ -1811,7 +1811,7 @@ func xaAirRtRawScanBody(_ stk: Any?, _ target: Any?, _ bcloTbl: Any?, _ acc: Any
                     (stringp(nm) ? (nm, acc_2) : acc_2)
                 )
             } else if hd == "f" {
-                return xaAirRtRawScanBody(rem, target, bcloTbl, (target == "x86-64" ? ("rt_b_f64", acc_2) : acc_2))
+                return xaAirRtRawScanBody(rem, target, bcloTbl, acc_2)
             } else if hd == "trap" {
                 let kind = xaAirRtKwStr(nth(1, form))
                 return xaAirRtRawScanBody(

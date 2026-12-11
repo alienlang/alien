@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 179 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_diet_guards_mod/3]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_has_v128_local_p/1, xa_be_wasm_fn_has_sdot_p/3, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/4, xa_be_wasm_init_heap_pages/1, xa_be_wasm_env_import_p/2, xa_be_wasm_scan_rec_body/5, xa_be_wasm_scan_recs/6, xa_be_wasm_split_data_blocks/6, xa_be_wasm_flatten_live_blks/3, xa_be_wasm_dedup_loop/5, xa_be_wasm_layout_data_shaken/5, xa_be_wasm_shake_user_lmod/6, xa_be_wasm_analyze_caps/5, xa_be_wasm_gen_init_program_diet/3, xa_be_wasm_prune_fn/1, xa_be_wasm_build_trees/5, xa_be_wasm_tree_of/2, xa_be_wasm_push_alu/6, xa_be_wasm_push_cmp/6, xa_be_wasm_push_br_cond/5, xa_be_wasm_emit_tree/5, xa_be_wasm_diet_stub_specs/0, xa_be_wasm_diet_stub_body/2, xa_be_wasm_divrem_norm/4, xa_be_wasm_divrem_diet/5, xa_be_wasm_emit_loadx_diet/4, xa_be_wasm_fcmp_diet/4, xa_be_wasm_emit_storex_diet/4, xa_be_wasm_w256_fn/2, xa_be_wasm_vpair_plan/7, xa_be_wasm_emit_vpair/5, xa_be_wasm_nloops/4, xa_be_wasm_emit_nloop_br/5, xa_be_wasm_emit_nloop_back/5, xa_be_wasm_w256_selftest/0, xa_be_wasm_w256_selftest_cli/0, xa_be_wasm_gd_scan_blks/5, xa_be_wasm_gd_dst/1, xa_be_wasm_gd_tag_tail/2, xa_be_wasm_gd_err_str/1, xa_be_wasm_gd_prefix_rev/4, xa_be_wasm_gd_keep_tail/7, xa_be_wasm_diet_guards_mod/3]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -168,6 +168,16 @@ xa_be_wasm_emit_vf16(Ins, WidenP, Fx, Mc, Acc) ->
     end,
     al_cons(xa_be_wasm_set(D, 123, Fx, al_car(R)), al_cdr(R)).
 
+%% True when reversed local-type list `lts` contains at least one `v128` (123) local.
+xa_be_wasm_has_v128_local_p(Lts) ->
+    case (Lts =:= nil orelse Lts =:= []) of
+        true -> nil;
+        false -> case (al_car(Lts) =:= 123) of
+            true -> true;
+            false -> xa_be_wasm_has_v128_local_p(al_cdr(Lts))
+        end
+    end.
+
 %% Push a signed byte dot's four pair sums from the selected half of both inputs.
 % local
 xa_be_wasm_sdot_byte_half(A, B, Extend, Fx, Mc, Acc) ->
@@ -175,43 +185,66 @@ xa_be_wasm_sdot_byte_half(A, B, Extend, Fx, Mc, Acc) ->
     Rb = xa_be_wasm_op(B, 123, nil, Fx, al_cdr(Ra), xa_obj_wasm_simd(Extend, al_car(Ra))),
     al_cons(xa_obj_wasm_simd(186, xa_obj_wasm_simd(Extend, al_car(Rb))), al_cdr(Rb)).
 
-%% Combine the selected pair sums across both halves; recompute the dots to avoid scratch locals.
+%% True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
 % local
-xa_be_wasm_sdot_byte_shuffle(A, B, Mask, Fx, Mc, Acc) ->
-    Lo = xa_be_wasm_sdot_byte_half(A, B, 135, Fx, Mc, Acc),
-    Hi = xa_be_wasm_sdot_byte_half(A, B, 136, Fx, al_cdr(Lo), al_car(Lo)),
-    al_cons(xa_obj_wasm_simd_bytes(13, Mask, al_car(Hi)), al_cdr(Hi)).
+xa_be_wasm_insts_has_sdot_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case (al_str(xa_air_inst_op(xa_air_v_inst_at(Insts, I))) =:= "v.sdot") of
+            true -> true;
+            false -> xa_be_wasm_insts_has_sdot_p(Insts, al_wrap((I + 1)), N)
+        end
+    end.
 
-%% Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition.
+%% True when any block in `blks` contains a `v.sdot` instruction.
+xa_be_wasm_fn_has_sdot_p(Blks, Bi, Nb) ->
+    case (Bi >= Nb) of
+        true -> nil;
+        false ->
+            Insts = xa_air_blk_insts(xa_air_v_blk_at(Blks, Bi)),
+            case al_truthy(xa_be_wasm_insts_has_sdot_p(Insts, 0, xa_air_v_ninsts(Insts))) of
+                true -> true;
+                false -> xa_be_wasm_fn_has_sdot_p(Blks, al_wrap((Bi + 1)), Nb)
+            end
+    end.
+
+%% Combine cached low/high pair-sum locals (`tv0`, `tv1`) via an `i8x16.shuffle` mask.
+% local
+xa_be_wasm_sdot_shuf_locals(Tv0, Tv1, Mask, Acc) ->
+    xa_obj_wasm_simd_bytes(13, Mask, xa_obj_wasm_local_get(Tv1, xa_obj_wasm_local_get(Tv0, Acc))).
+
+%% Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition; caches each i8 half once in tv0/tv1.
 xa_be_wasm_emit_vsdot(Ins, Fx, Mc, Acc) ->
     Args = xa_air_inst_args(Ins),
     A = al_nth(1, Args),
     B = al_nth(2, Args),
     D0 = xa_air_v_dst_name(al_car(xa_air_inst_dsts(Ins))),
     Ety = al_car(xa_be_wasm_vinfo(xa_be_wasm_vop_ty(A, Fx))),
-    R0 = xa_be_wasm_op(al_car(Args), 123, nil, Fx, Mc, Acc),
-    R = case (Ety =:= "i16") of
-        true -> xa_be_wasm_vpush2(A, B, 186, Fx, al_cdr(R0), al_car(R0));
+    case (Ety =:= "i16") of
+        true ->
+            R0 = xa_be_wasm_op(al_car(Args), 123, nil, Fx, Mc, Acc),
+            R = xa_be_wasm_vpush2(A, B, 186, Fx, al_cdr(R0), al_car(R0)),
+            al_cons(xa_be_wasm_set(D0, 123, Fx, xa_obj_wasm_simd(174, al_car(R))), al_cdr(R));
         false ->
-            Ev = xa_be_wasm_sdot_byte_shuffle(
-                A,
-                B,
+            Tv0 = maps:get("tv0", Fx, nil),
+            Tv1 = maps:get("tv1", Fx, nil),
+            Lo = xa_be_wasm_sdot_byte_half(A, B, 135, Fx, Mc, Acc),
+            Hi = xa_be_wasm_sdot_byte_half(A, B, 136, Fx, al_cdr(Lo), xa_obj_wasm_local_set(Tv0, al_car(Lo))),
+            R0_1 = xa_be_wasm_op(al_car(Args), 123, nil, Fx, al_cdr(Hi), xa_obj_wasm_local_set(Tv1, al_car(Hi))),
+            Ev = xa_be_wasm_sdot_shuf_locals(
+                Tv0,
+                Tv1,
                 [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27],
-                Fx,
-                al_cdr(R0),
-                al_car(R0)
+                al_car(R0_1)
             ),
-            Od = xa_be_wasm_sdot_byte_shuffle(
-                A,
-                B,
+            Od = xa_be_wasm_sdot_shuf_locals(
+                Tv0,
+                Tv1,
                 [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31],
-                Fx,
-                al_cdr(Ev),
-                al_car(Ev)
+                Ev
             ),
-            al_cons(xa_obj_wasm_simd(174, al_car(Od)), al_cdr(Od))
-    end,
-    al_cons(xa_be_wasm_set(D0, 123, Fx, xa_obj_wasm_simd(174, al_car(R))), al_cdr(R)).
+            al_cons(xa_be_wasm_set(D0, 123, Fx, xa_obj_wasm_simd(174, xa_obj_wasm_simd(174, Od))), al_cdr(R0_1))
+    end.
 
 %% Lower one zero-argument AIR-L SIMD test body with the ordinary function encoder and memory-check stub.
 xa_be_wasm_sdot_fixture_bytes(Src) ->

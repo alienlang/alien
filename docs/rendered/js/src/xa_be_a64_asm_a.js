@@ -1723,6 +1723,7 @@ function xaBeA64PeepNotReadsGprP(ins, d) {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     {
       return true;
     }
@@ -5156,6 +5157,7 @@ function xaBeA64PeepFpdStep(ins, fpd, env, ssm) {
     case sym("v-smull2-s4"):
     case sym("v-addp-s4"):
     case sym("v-saddlp-s4"):
+    case sym("v-sdot-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -5695,6 +5697,7 @@ function xaBeA64PeepFpdMayDeriveP(xs, ssm) {
       case sym("v-smull2-s4"):
       case sym("v-addp-s4"):
       case sym("v-saddlp-s4"):
+      case sym("v-sdot-s4"):
       case sym("v-ushr"):
       case sym("v-usra"):
       case sym("v-addv"):

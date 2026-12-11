@@ -870,30 +870,12 @@ private func xaAirRtW1dHelperPart01() -> Any? {
             [["mx", "i64"]],
             "->",
             nil,
-            ["attrs", "noreturn"],
+            ["attrs", "noguard", "noreturn"],
             ["call-void", "rt_restore_heap_regs"],
-            [
-                "if",
-                ["not", ["or", ["==", "mx", 33554432], ["==", "mx", 134217724], ["==", "mx", 268435456]]],
-                ["tailcall", "rt_prim_oob"]
-            ],
-            [
-                "let*",
-                [
-                    [
-                        "m1",
-                        "val",
-                        [
-                            "call",
-                            "rt_str_append2",
-                            ["data", "rt_d_ef_vsz1"],
-                            ["call", "rt_b_number_to_string", ["fix-word", ["shl", "mx", 3]]]
-                        ]
-                    ],
-                    ["m2", "val", ["call", "rt_str_append2", "m1", ["data", "rt_d_ef_vsz2"]]]
-                ],
-                ["tailcall", "rt_fatal_str", "m2"]
-            ]
+            ["if", ["==", "mx", 33554432], ["tailcall", "rt_fatal_str", ["data", "rt_d_ef_vsz_33m"]]],
+            ["if", ["==", "mx", 134217724], ["tailcall", "rt_fatal_str", ["data", "rt_d_ef_vsz_134m"]]],
+            ["if", ["==", "mx", 268435456], ["tailcall", "rt_fatal_str", ["data", "rt_d_ef_vsz_268m"]]],
+            ["tailcall", "rt_prim_oob"]
         ],
         [
             "routine",

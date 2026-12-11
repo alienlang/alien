@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 241 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 243 fns, 0 structs | 16 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -577,12 +577,15 @@ func xaMtOptsWithStrictCAbi(mo any, strictP any) any {
 	}
 }
 
-// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+// Construct `mt-opts` with optional AArch64 LSE/dotprod overrides and CLI `--strict-c-abi` flag attached.
 // !caps: (!io !try)
 func xaMtOptsMkCli(tgtDesc any, outObjP any, libModeP any, libPrefix any, minos any, sdkVer any, lseMode any) any {
-	return xaMtOptsWithStrictCAbi(
-		xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode),
-		xaFfiCliStrictCAbiP(),
+	return xaBeA64MtOptsWithDotprod(
+		xaMtOptsWithStrictCAbi(
+			xaBeA64MtOptsWithLse(xaMtOptsMk(tgtDesc, outObjP, libModeP, libPrefix, minos, sdkVer), lseMode),
+			xaFfiCliStrictCAbiP(),
+		),
+		xaBeA64CliDotprodP(),
 	)
 }
 
@@ -1025,12 +1028,7 @@ func xaInitPreinternQval(qv any, slot any, maxs any, w any, mod any) any {
 			func() any { if alEqual(low, "t") { return mod }; return alTail(xaCmodInternSym(low, mod)) }(),
 		}
 	} else if f64p(qv) {
-		fs := alStr(qv)
-		return []any{
-			maxs,
-			alWrap((w + 2)),
-			func() any { if (alLen(fs) == 0) { return mod }; return alTail(xaCmodInternStr(fs, mod)) }(),
-		}
+		return []any{maxs, alWrap((w + 2)), mod}
 	} else if (pairp(qv) == nil) {
 		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
 	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
@@ -1209,7 +1207,7 @@ func xaInitEmitQvalDst(qv any, dst any, slot any, qenv any, acc any) any {
 			return alCons([]any{16, dst, lbl}, acc)
 		}
 	} else if f64p(qv) {
-		a1 := alCons([]any{9, "rt_b_f64"}, xaInitEmitStrBuf(alStr(qv), 7, qenv, acc))
+		a1 := alCons([]any{9, "rt_f64_box"}, alCons([]any{79, 0, 0}, alCons([]any{4, 0, xaBeA64F64ToBits(qv)}, acc)))
 		if (dst == 0) {
 			return a1
 		} else {
@@ -1369,7 +1367,7 @@ func xaInitStreamParQuotes(wquos any, rquos any, totw any, slot any, o2p any, mo
 }
 
 // Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
-// An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+// An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
 func xaInitBuildQval(qv any, ctx any, mod any) any {
 	if (qv == nil) {
 		return alCons(ctx, xaEmit(mod, movRi(0, 7)))
@@ -1380,7 +1378,7 @@ func xaInitBuildQval(qv any, ctx any, mod any) any {
 	} else if symbolp(qv) {
 		return alCons(ctx, xaCgSymLit(alStr(qv), mod))
 	} else if f64p(qv) {
-		return alCons(ctx, xaEmit(xaCgStrInto(alStr(qv), 7, mod), call("rt_b_f64")))
+		return alCons(ctx, xaEmit(mod, movRi(0, xaBeA64F64ToBits(qv)), movqXr(0, 0), call("rt_f64_box")))
 	} else if (pairp(qv) == nil) {
 		panic(alCat("Unsupported quoted literal value: ", formatSexp(qv)))
 	} else if (symbolp(alHead(qv)) && alEqual(alStr(alHead(qv)), "__xa_vec_lit")) {
@@ -2090,9 +2088,55 @@ func xaBuildUserData(mod any) any {
 	return xaBuildUserDataOpts(mod, nil, true)
 }
 
+// Emit static function name C-strings (`xen_*`) and closures (`xclo_*`) only for labels present in `live-m`.
+// local
+func xaEmitDataFnclosLive(names any, mod any, liveM any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fname := alHead(names)
+		frec := alTail(xaSbGet(fname, xaCmodXcmfuns(mod)))
+		fid := alHead(frec)
+		arity := nth(1, frec)
+		flbl := xaFnLblOf(fid, fname, mod)
+		clbl := xaCloLblOf(fid, fname, mod)
+		elbl := xaObjSym("xen_", fid, mod)
+		a1 := func() any { if alTruthy(xaSbHasP(elbl, liveM)) { return xaRtDataCstr(elbl, fname, acc) }; return acc }()
+		a2 := func() any { if alTruthy(xaSbHasP(clbl, liveM)) { return xaRtDataBclo(clbl, flbl, arity, a1) }; return a1 }()
+		return xaEmitDataFnclosLive(alTail(names), mod, liveM, a2)
+	}
+}
+
 // Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 func xaBuildUserDataPooled(mod any) any {
 	return xaBuildUserDataOpts(mod, true, true)
+}
+
+// Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
+func xaBuildUserDataShaken(mod any, liveM any) any {
+	if ((liveM == nil) || alTruthy(xaSbHasP("xa_exports_table", liveM))) {
+		return xaBuildUserDataOpts(mod, true, true)
+	} else {
+		rbigs := reverse(xaCmodXcmbigord(mod))
+		rsyms := reverse(xaCmodXcmsymord(mod))
+		d0 := xaAsm(nil, label("xa_user_globals_start"))
+		d1 := xaAsm(d0, label("xa_const_globals_start"))
+		d2 := xaEmitDataBigslots(rbigs, mod, d1)
+		d3 := xaEmitDataQuoslots(reverse(xaCmodXcmquos(mod)), mod, d2)
+		d4 := xaEmitDataSymslots(rsyms, mod, d3)
+		d4b := xaAsm(d4, label("xa_const_globals_end"))
+		d4c := xaAsm(d4b, label("xa_mut_globals_start"))
+		d4d := xaEmitDataGlobs(reverse(xaCmodXcmglobord(mod)), mod, d4c)
+		d4e := xaAsm(d4d, label("xa_mut_globals_end"))
+		d5 := xaAsm(d4e, label("xa_user_globals_end"))
+		d6 := xaEmitDataSymstrs(rsyms, mod, d5)
+		d7 := xaEmitDataBigstrs(rbigs, mod, d6)
+		d8 := xaEmitDataStrs(reverse(xaCmodXcmstrord(mod)), mod, d7)
+		d8b := xaRevPrepend(xaAirPoolRawData(xaCmodXcmdata(mod)), d8)
+		d9 := xaEmitDataFnclosLive(xaCmodXcmfunord(mod), mod, liveM, d8b)
+		d10 := func() any { if alTruthy(xaSbHasP("xa_prof_table", liveM)) { return xaEmitDataProfTable(mod, d9) }; return d9 }()
+		return reverse(d10)
+	}
 }
 
 // Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.

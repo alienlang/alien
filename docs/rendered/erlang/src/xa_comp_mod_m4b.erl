@@ -935,7 +935,7 @@ xa_air_m4b_extra_roots_opts(Cmod, BcloRefs, BcloTbl, UsesJitP) ->
         true -> R0;
         false -> al_cons("rt_cstr_to_num", R0)
     end,
-    _Th2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(Cmod), true, _Th1),
+    _Th2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(Cmod), nil, _Th1),
     xa_air_m4b_bclo_target_fns(BcloRefs, BcloTbl, _Th2).
 
 %% True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
@@ -3026,7 +3026,7 @@ xa_air_m4b_unpack_fused_loop(RawVec, Idx, N, ChunksRev, JitP, Bseen, Bacc, Rseen
             end,
             Qrefs = case al_truthy(Njit) of
                 true -> nil;
-                false -> xa_air_rt_scan_quos_roots(Cquos, true, Qrefs0)
+                false -> xa_air_rt_scan_quos_roots(Cquos, nil, Qrefs0)
             end,
             Crefs1 = case (Qrefs =:= nil orelse Qrefs =:= []) of
                 true -> Crefs;
@@ -3093,7 +3093,7 @@ xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, Bclo
             BcloFns = xa_air_m4b_bclo_target_fns(BcloRefs0, BcloTbl, nil),
             InitQ = xa_air_rt_scan_quos_roots(
                 xa_cmod_xcmquos(Cmod0b),
-                true,
+                nil,
                 case al_null(xa_cmod_xcmbigord(Cmod0b)) of
                     true -> nil;
                     false -> ["rt_cstr_to_num"]
@@ -3109,7 +3109,7 @@ xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, Bclo
                         "rt_w2p_alloc_vec_nil",
                         "rt_b_cons",
                         "rt_b_map_from_pairs",
-                        "rt_b_f64",
+                        "rt_f64_box",
                         "rt_cstr_to_num"
                     ]
                 end
@@ -3126,7 +3126,7 @@ xa_air_m4b_select_rt_raw_prep(URefs, Cmod0b, UsesJitP, BcloRefs0, HasQuosP, Bclo
                 false ->
                     xa_rev_prepend(
                         QExtra,
-                        ["rt_cstr_to_num" | ["rt_b_f64" | al_cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(Cmod0b, BcloRefs0, BcloTbl, nil))]]
+                        ["rt_cstr_to_num" | ["rt_f64_box" | al_cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(Cmod0b, BcloRefs0, BcloTbl, nil))]]
                     )
             end,
             Roots = case al_truthy(CliMainP) of

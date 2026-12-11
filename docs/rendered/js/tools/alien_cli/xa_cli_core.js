@@ -1880,6 +1880,8 @@ function xacPrintHelp() {
   print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)");
   print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)");
   print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)");
+  print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)");
+  print("  --no-a64-dotprod          Force ARMv8.0 baseline NEON for v.sdot on AArch64 (default on every AArch64 target)");
   print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;");
   print("                            default: temp file cleaned up after run)");
   print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),");
@@ -2980,6 +2982,10 @@ function xacParseArgsLoop(args, opts) {
       return xacParseArgsLoop(rest, mapPut(opts, "a64-lse", "on"));
     } else if (al_equal(a, "--no-a64-lse")) {
       return xacParseArgsLoop(rest, mapPut(opts, "a64-lse", "off"));
+    } else if (al_equal(a, "--a64-dotprod")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "a64-dotprod", "on"));
+    } else if (al_equal(a, "--no-a64-dotprod")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "a64-dotprod", "off"));
     } else if (al_equal(a, "--lib-prefix")) {
       return xacTakeLibPrefix(rest, opts);
     } else if (al_equal(a, "--android-api")) {

@@ -5,7 +5,7 @@
 %% Return the single-line CLI usage string for alien-link.
 % -spec xal_usage_line() -> string().
 xal_usage_line() ->
-    "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help".
+    "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help".
 
 %% Check whether the leading CLI argument requests help (--help or -h).
 % -spec xal_help_arg_p(xal_strlist()) -> boolean().
@@ -73,13 +73,17 @@ xa_cli_main() ->
                             BssSz = al_at(Opts, 5),
                             AsJson = al_at(Opts, 6),
                             A64Lse = al_vec_get_or(Opts, 14, ""),
-                            Mode = xal_compiler_build_mode_ex(
-                                al_at(Opts, 9),
-                                al_at(Opts, 10),
-                                al_vec_get_or(Opts, 11, ""),
-                                al_vec_get_or(Opts, 12, nil),
-                                al_vec_get_or(Opts, 13, ""),
-                                A64Lse
+                            A64Dp = al_vec_get_or(Opts, 15, ""),
+                            Mode = xal_compiler_build_mode_dp(
+                                xal_compiler_build_mode_ex(
+                                    al_at(Opts, 9),
+                                    al_at(Opts, 10),
+                                    al_vec_get_or(Opts, 11, ""),
+                                    al_vec_get_or(Opts, 12, nil),
+                                    al_vec_get_or(Opts, 13, ""),
+                                    A64Lse
+                                ),
+                                A64Dp
                             ),
                             Target = al_at(Opts, 8),
                             case ((not (A64Lse =:= "")) andalso
@@ -94,27 +98,40 @@ xa_cli_main() ->
                                     end ++ " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
                                 ),
                                 1;
-                                false -> case ((Target =:= "aarch64-apple-darwin") andalso (not (al_vec_get_or(Opts, 13, "") =:= ""))) of
-                                    true -> print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link"),
+                                false -> case ((not (A64Dp =:= "")) andalso
+                                    (not ((Target =:= "aarch64-linux") orelse
+                                        (Target =:= "aarch64-apple-darwin") orelse
+                                        (Target =:= "aarch64-apple-ios") orelse
+                                        (Target =:= "aarch64-apple-ios-sim")))) of
+                                    true -> print(
+                                        ("ERROR: " ++ case (A64Dp =:= "off") of
+                                            true -> "--no-a64-dotprod";
+                                            false -> "--a64-dotprod"
+                                        end ++ " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")
+                                    ),
                                     1;
-                                    false -> case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
-                                        true -> print("ERROR: --manifest, --out-elf/--out, and --compiler are required unless --self-test is set"),
+                                    false -> case ((Target =:= "aarch64-apple-darwin") andalso (not (al_vec_get_or(Opts, 13, "") =:= ""))) of
+                                        true -> print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link"),
                                         1;
-                                        false -> Cdir = case (Cdir0 =:= "") of
-                                            true -> xal_path_join(xal_path_dirname(OutElf), ".xao_cache");
-                                            false -> Cdir0
-                                        end,
-                                        {values, St, Berr} = xal_build_manifest_target_tc(Man, OutElf, Comp, Cdir, al_cons(Workers, BssSz), Target, Mode),
-                                        case al_truthy(Berr) of
-                                            true ->
-                                                print(("ERROR: " ++ Berr)),
-                                                1;
-                                            false ->
-                                                case al_truthy(AsJson) of
-                                                    true -> xal_print_build_json(St);
-                                                    false -> xal_print_build_text(St)
-                                                end,
-                                                0
+                                        false -> case ((Man =:= "") orelse (OutElf =:= "") orelse (Comp =:= "")) of
+                                            true -> print("ERROR: --manifest, --out-elf/--out, and --compiler are required unless --self-test is set"),
+                                            1;
+                                            false -> Cdir = case (Cdir0 =:= "") of
+                                                true -> xal_path_join(xal_path_dirname(OutElf), ".xao_cache");
+                                                false -> Cdir0
+                                            end,
+                                            {values, St, Berr} = xal_build_manifest_target_tc(Man, OutElf, Comp, Cdir, al_cons(Workers, BssSz), Target, Mode),
+                                            case al_truthy(Berr) of
+                                                true ->
+                                                    print(("ERROR: " ++ Berr)),
+                                                    1;
+                                                false ->
+                                                    case al_truthy(AsJson) of
+                                                        true -> xal_print_build_json(St);
+                                                        false -> xal_print_build_text(St)
+                                                    end,
+                                                    0
+                                            end
                                         end
                                     end
                                 end

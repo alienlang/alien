@@ -41,7 +41,7 @@ def al_list_head_or(xs, d):  # head of list or default when empty
 
 # Return the single-line CLI usage string for alien-link.
 def xal_usage_line() -> str:
-    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help"
 
 # Check whether the leading CLI argument requests help (--help or -h).
 def xal_help_arg_p(cli_args: XalStrlist) -> bool:
@@ -102,13 +102,17 @@ def xa_cli_main() -> int:
             bss_sz = al_at(opts, 5)
             as_json = al_at(opts, 6)
             a64_lse = al_vec_get_or(opts, 14, "")
-            mode = xal_compiler_build_mode_ex(
-                al_at(opts, 9),
-                al_at(opts, 10),
-                al_vec_get_or(opts, 11, ""),
-                al_vec_get_or(opts, 12, None),
-                al_vec_get_or(opts, 13, ""),
-                a64_lse
+            a64_dp = al_vec_get_or(opts, 15, "")
+            mode = xal_compiler_build_mode_dp(
+                xal_compiler_build_mode_ex(
+                    al_at(opts, 9),
+                    al_at(opts, 10),
+                    al_vec_get_or(opts, 11, ""),
+                    al_vec_get_or(opts, 12, None),
+                    al_vec_get_or(opts, 13, ""),
+                    a64_lse
+                ),
+                a64_dp
             )
             target = al_at(opts, 8)
             if ((not al_equal(a64_lse, "")) and
@@ -117,6 +121,13 @@ def xa_cli_main() -> int:
                     al_equal(target, "aarch64-apple-ios") or
                     al_equal(target, "aarch64-apple-ios-sim")))):
                 print(("ERROR: " + ("--no-a64-lse" if al_equal(a64_lse, "off") else "--a64-lse") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
+                return 1
+            elif ((not al_equal(a64_dp, "")) and
+                (not (al_equal(target, "aarch64-linux") or
+                    al_equal(target, "aarch64-apple-darwin") or
+                    al_equal(target, "aarch64-apple-ios") or
+                    al_equal(target, "aarch64-apple-ios-sim")))):
+                print(("ERROR: " + ("--no-a64-dotprod" if al_equal(a64_dp, "off") else "--a64-dotprod") + " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)"))
                 return 1
             elif (al_equal(target, "aarch64-apple-darwin") and (not al_equal(al_vec_get_or(opts, 13, ""), ""))):
                 print("ERROR: --acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link")

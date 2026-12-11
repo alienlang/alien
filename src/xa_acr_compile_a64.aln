@@ -792,8 +792,10 @@
          (if (null (nth 0 ver))
            (error (cat "acr-compile-a64: optional AIR verification failed: "
                     (xa-be-a64-join-errs (nth 1 ver))))
-           (let* ((cmod0p (xa-be-a64-cmod-with-lse (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b)
-                            (xa-be-a64-cli-lse-p)))
+           (let* ((cmod0p (xa-be-a64-cmod-with-dotprod
+                            (xa-be-a64-cmod-with-lse (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b)
+                              (xa-be-a64-cli-lse-p))
+                            (xa-be-a64-cli-dotprod-p)))
                   (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
                   (ra-tgt (xa-air-ra-target-a64))
                   (sv-m (xa-be-a64-compute-sv-lbls user-lfuncs fn-lbl-map))

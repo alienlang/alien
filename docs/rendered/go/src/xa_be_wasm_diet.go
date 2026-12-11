@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6816,6 +6816,250 @@ func xaBeWasmDietCompactFbipBeamRoutines() any {
 	}
 }
 
+// Compact Wasm32 Cheney GC scanners under `--wasm-compact`: delegates to `rt_w1s_gc_scan_obj_{minor,2gen}`,
+// replacing ~5.5 KiB of unrolled SIMD copy trees with two compact 10-line loops (exact 2-gen GC semantics).
+// local
+func xaBeWasmDietCompactGcLoops() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_w1s_gc_scan_minor_loop",
+			[]any{
+				[]any{alSym("scan_s"), alSym("i64")},
+				[]any{alSym("to_p_in"), alSym("i64")},
+				[]any{alSym("ns"), alSym("i64")},
+				[]any{alSym("nsz"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("scan"), alSym("i64"), alSym("scan_s")},
+					[]any{alSym("to_p"), alSym("i64"), alSym("to_p_in")},
+					[]any{alSym("tmp"), alSym("ptr"), []any{alSym("alloca"), 8}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("u<"), alSym("scan"), alSym("to_p")},
+					[]any{alSym("store"), alSym("i64"), alSym("tmp"), 0, alSym("to_p")},
+					[]any{
+						alSym("set!"),
+						alSym("scan"),
+						[]any{
+							alSym("call"),
+							"rt_w1s_gc_scan_obj_minor",
+							alSym("scan"),
+							alSym("ns"),
+							alSym("nsz"),
+							[]any{alSym("ptr->i64"), alSym("tmp")},
+						},
+					},
+					[]any{alSym("set!"), alSym("to_p"), []any{alSym("load"), alSym("i64"), alSym("tmp"), 0}},
+				},
+				[]any{alSym("ret"), alSym("to_p")},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w1s_gc_scan_major_loop",
+			[]any{
+				[]any{alSym("scan_s"), alSym("i64")},
+				[]any{alSym("to_p_in"), alSym("i64")},
+				[]any{alSym("ns"), alSym("i64")},
+				[]any{alSym("nsz"), alSym("i64")},
+				[]any{alSym("os"), alSym("i64")},
+				[]any{alSym("osz"), alSym("i64")},
+			},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let"),
+				[]any{
+					[]any{alSym("scan"), alSym("i64"), alSym("scan_s")},
+					[]any{alSym("to_p"), alSym("i64"), alSym("to_p_in")},
+					[]any{alSym("tmp"), alSym("ptr"), []any{alSym("alloca"), 8}},
+				},
+				[]any{
+					alSym("while"),
+					[]any{alSym("u<"), alSym("scan"), alSym("to_p")},
+					[]any{alSym("store"), alSym("i64"), alSym("tmp"), 0, alSym("to_p")},
+					[]any{
+						alSym("set!"),
+						alSym("scan"),
+						[]any{
+							alSym("call"),
+							"rt_w1s_gc_scan_obj_2gen",
+							alSym("scan"),
+							alSym("ns"),
+							[]any{alSym("+"), alSym("ns"), alSym("nsz")},
+							alSym("os"),
+							[]any{alSym("+"), alSym("os"), alSym("osz")},
+							[]any{alSym("ptr->i64"), alSym("tmp")},
+							1,
+						},
+					},
+					[]any{alSym("set!"), alSym("to_p"), []any{alSym("load"), alSym("i64"), alSym("tmp"), 0}},
+				},
+				[]any{alSym("ret"), alSym("to_p")},
+			},
+		},
+	}
+}
+
+// Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
+// local
+func xaBeWasmDietNobigFltRoutines() any {
+	return []any{
+		[]any{
+			alSym("routine"),
+			"rt_w1n_f64_unbox_slow",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("f64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{alSym("call-void"), "rt_err_not_num"},
+			[]any{alSym("ret"), []any{alSym("bits->f64"), 0}},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_w1d_val_to_f32_bits",
+			[]any{[]any{alSym("x"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("i32")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("w"), alSym("i64"), []any{alSym("val->i64"), alSym("x")}},
+					[]any{alSym("tg"), alSym("i64"), []any{alSym("and"), alSym("w"), 7}},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("tg"), 0},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("v"), alSym("i64"), []any{alSym("sar"), alSym("w"), 3}}},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("v"), 0},
+							[]any{alSym("ret"), []any{alSym("trunc"), alSym("i32"), 0}},
+						},
+						[]any{
+							alSym("let*"),
+							[]any{
+								[]any{alSym("neg"), alSym("i64"), []any{alSym("if"), []any{alSym("<"), alSym("v"), 0}, 1, 0}},
+								[]any{
+									alSym("mag"),
+									alSym("i64"),
+									[]any{
+										alSym("if"),
+										[]any{alSym("!="), alSym("neg"), 0},
+										[]any{alSym("-"), 0, alSym("v")},
+										alSym("v"),
+									},
+								},
+								[]any{alSym("lz"), alSym("i64"), []any{alSym("clz"), alSym("mag")}},
+								[]any{alSym("norm64"), alSym("i64"), []any{alSym("shl"), alSym("mag"), alSym("lz")}},
+								[]any{alSym("exp"), alSym("i64"), []any{alSym("-"), 63, alSym("lz")}},
+								[]any{alSym("mant"), alSym("i64"), []any{alSym("shr"), alSym("norm64"), 40}},
+								[]any{alSym("rem40"), alSym("i64"), []any{alSym("and"), alSym("norm64"), 1099511627775}},
+								[]any{alSym("rnd"), alSym("i64"), []any{alSym("shr"), alSym("rem40"), 39}},
+								[]any{alSym("stk"), alSym("i64"), []any{alSym("and"), alSym("rem40"), 549755813887}},
+							},
+							[]any{
+								alSym("if"),
+								[]any{alSym("!="), alSym("rnd"), 0},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("or"),
+										[]any{alSym("!="), alSym("stk"), 0},
+										[]any{alSym("!="), []any{alSym("and"), alSym("mant"), 1}, 0},
+									},
+									[]any{
+										alSym("progn"),
+										[]any{alSym("set!"), alSym("mant"), []any{alSym("+"), alSym("mant"), 1}},
+										[]any{
+											alSym("if"),
+											[]any{alSym("!="), []any{alSym("shr"), alSym("mant"), 24}, 0},
+											[]any{
+												alSym("progn"),
+												[]any{alSym("set!"), alSym("mant"), []any{alSym("shr"), alSym("mant"), 1}},
+												[]any{alSym("set!"), alSym("exp"), []any{alSym("+"), alSym("exp"), 1}},
+											},
+										},
+									},
+								},
+							},
+							[]any{
+								alSym("let"),
+								[]any{
+									[]any{
+										alSym("fbits"),
+										alSym("i64"),
+										[]any{
+											alSym("or"),
+											[]any{alSym("shl"), []any{alSym("+"), alSym("exp"), 127}, 23},
+											[]any{alSym("and"), alSym("mant"), 8388607},
+										},
+									},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("!="), alSym("neg"), 0},
+									[]any{alSym("set!"), alSym("fbits"), []any{alSym("or"), alSym("fbits"), 2147483648}},
+								},
+								[]any{alSym("ret"), []any{alSym("trunc"), alSym("i32"), alSym("fbits")}},
+							},
+						},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("=="), alSym("tg"), 5},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("and"),
+								[]any{
+									alSym("load"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}},
+									0,
+								},
+								248,
+							},
+							216,
+						},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("f32->bits"),
+								[]any{
+									alSym("f64->f32"),
+									[]any{
+										alSym("load"),
+										alSym("f64"),
+										[]any{alSym("i64->ptr"), []any{alSym("-"), alSym("w"), 5}},
+										8,
+									},
+								},
+							},
+						},
+					},
+				},
+				[]any{alSym("call-void"), "rt_err_not_num"},
+				[]any{alSym("ret"), []any{alSym("trunc"), alSym("i32"), 0}},
+			},
+		},
+	}
+}
+
 // Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 // local
 func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any) any {
@@ -6844,12 +7088,15 @@ func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any) any {
 	r0b := func() any {
 		if alTruthy(compactP) {
 			return xaAppendFast(
-				xaBeWasmDietCompactSha256Routine(),
+				xaBeWasmDietCompactGcLoops(),
 				xaAppendFast(
-					xaBeWasmDietCompactHeapRoutines(),
+					xaBeWasmDietCompactSha256Routine(),
 					xaAppendFast(
-						xaBeWasmDietCompactVecRoutines(),
-						xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0),
+						xaBeWasmDietCompactHeapRoutines(),
+						xaAppendFast(
+							xaBeWasmDietCompactVecRoutines(),
+							xaAppendFast(xaBeWasmDietCompactFbipBeamRoutines(), r0),
+						),
 					),
 				),
 			)
@@ -6857,7 +7104,8 @@ func xaBeWasmRtDietOverridesFor(caps any, rtSet any, compactP any) any {
 			return r0
 		}
 	}()
-	r1 := func() any { if alTruthy(hasFlt) { return r0b }; return xaAppendFast(xaBeWasmDietNoF64Arith(rtSet), r0b) }()
+	r1a := func() any { if alTruthy(hasBig) { return r0b }; return xaAppendFast(xaBeWasmDietNobigFltRoutines(), r0b) }()
+	r1 := func() any { if alTruthy(hasFlt) { return r1a }; return xaAppendFast(xaBeWasmDietNoF64Arith(rtSet), r1a) }()
 	r2 := alCons([]any{
 		alSym("routine"),
 		"rt_f64_parse_fast_raw",

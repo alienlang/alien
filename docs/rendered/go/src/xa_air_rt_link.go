@@ -1679,8 +1679,8 @@ func xaAirRtScanQvalLoop(stk any, flags any) any {
 }
 
 // Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-// Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-// IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+// Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+// explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 func xaAirRtQflagsToRoots(flags any, f64P any, acc any) any {
 	a00 := func() any { if (!((flags & 32) == 0)) { return alCons("rt_f64_box", acc) }; return acc }()
 	a0 := func() any { if (!((flags & 1) == 0)) { return alCons(func() any { if alTruthy(f64P) { return "rt_b_f64" }; return "rt_f64_box" }(), a00) }; return a00 }()
@@ -1997,12 +1997,7 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 				return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
 			}
 		} else if f64p(form) {
-			return xaAirRtRawScanBody(
-				rem,
-				target,
-				bcloTbl,
-				func() any { if alEqual(target, "x86-64") { return alCons("rt_b_f64", acc) }; return acc }(),
-			)
+			return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
 		} else if (!pairp(form)) {
 			return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
 		} else if (!alTruthy(xaAirProperListP(form))) {
@@ -2123,12 +2118,7 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					func() any { if stringp(nm) { return alCons(nm, acc_2) }; return acc_2 }(),
 				)
 			} else if alEqual(hd, "f") {
-				return xaAirRtRawScanBody(
-					rem,
-					target,
-					bcloTbl,
-					func() any { if alEqual(target, "x86-64") { return alCons("rt_b_f64", acc_2) }; return acc_2 }(),
-				)
+				return xaAirRtRawScanBody(rem, target, bcloTbl, acc_2)
 			} else if alEqual(hd, "trap") {
 				kind := xaAirRtKwStr(nth(1, form))
 				return xaAirRtRawScanBody(

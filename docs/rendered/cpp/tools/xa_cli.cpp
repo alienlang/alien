@@ -525,6 +525,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     "xa_air_opt_licm.aln",
     "xa_air_opt_loop.aln",
     "xa_air_opt_loop_vec.aln",
+    "xa_air_opt_loop_vec_u8.aln",
     "xa_air_opt_loop_slp.aln",
     "xa_air_opt_loop_bw.aln",
     "xa_air_opt_kb.aln",
@@ -685,6 +686,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     } else {
       return "--a64-lse";
     }
+  } else if (al_equal(k, "a64-dotprod")) {
+    if (al_equal(al_get(opts, "a64-dotprod"), "off")) {
+      return "--no-a64-dotprod";
+    } else {
+      return "--a64-dotprod";
+    }
   } else {
     return al_cat("--", k);
   }
@@ -797,6 +804,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return "--check-only cannot be combined with --strict-c-abi";
   } else if (!(al_is_null(al_get(opts, "a64-lse")))) {
     return al_cat("--check-only cannot be combined with ", (al_equal(al_get(opts, "a64-lse"), "off") ? "--no-a64-lse" : "--a64-lse"));
+  } else if (!(al_is_null(al_get(opts, "a64-dotprod")))) {
+    return al_cat("--check-only cannot be combined with ", (al_equal(al_get(opts, "a64-dotprod"), "off") ? "--no-a64-dotprod" : "--a64-dotprod"));
   } else if (!(al_is_null(al_get(opts, "assemble")))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -1485,6 +1494,12 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     } else {
       return "--a64-lse";
     }
+  } else if (!(al_is_null(al_get(opts, "a64-dotprod")))) {
+    if (al_equal(al_get(opts, "a64-dotprod"), "off")) {
+      return "--no-a64-dotprod";
+    } else {
+      return "--a64-dotprod";
+    }
   } else {
     return nullptr;
   }
@@ -1607,6 +1622,8 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     return al_cons("cli", al_cat("--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got ", tgt));
   } else if ((!(al_is_null(al_get(opts, "a64-lse")))) && (!al_truthy(xac_any_a64_target_p(opts)))) {
     return al_cons("cli", al_cat((al_equal(al_get(opts, "a64-lse"), "off") ? "--no-a64-lse" : "--a64-lse"), " is only supported on AArch64 targets; got ", tgt));
+  } else if ((!(al_is_null(al_get(opts, "a64-dotprod")))) && (!al_truthy(xac_any_a64_target_p(opts)))) {
+    return al_cons("cli", al_cat((al_equal(al_get(opts, "a64-dotprod"), "off") ? "--no-a64-dotprod" : "--a64-dotprod"), " is only supported on AArch64 targets; got ", tgt));
   } else if ((!(al_is_null(al_get(opts, "emit-modulemap")))) && al_is_null(al_get(opts, "emit-header"))) {
     return al_cons("cli", "--emit-modulemap requires --emit-header <path>");
   } else if (al_truthy(ios) && (!(al_is_null(al_get(opts, "link-exe"))))) {

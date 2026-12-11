@@ -3900,9 +3900,12 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   const auto mod0a = xa_cmod_new();
   const auto cflags = al_if((al_truthy(no_tc) || al_truthy(strict_tc)), [&]() { return xa_cflags_with_tc(nullptr, no_tc, strict_tc); }, [&]() { return nullptr; });
   const auto mod0b = al_if((al_truthy(o2) || al_truthy(no_tc) || al_truthy(strict_tc)), [&]() { return xa_cmod_upd(mod0a, al_sym(":o2"), al_list(o2, nullptr, nullptr, cflags)); }, [&]() { return mod0a; });
-  const auto mod0 = xa_be_a64_cmod_with_lse(
-    xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, al_sym(":objpfx"), objid)),
-    xa_be_a64_cli_lse_p()
+  const auto mod0 = xa_be_a64_cmod_with_dotprod(
+    xa_be_a64_cmod_with_lse(
+      xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, al_sym(":objpfx"), objid)),
+      xa_be_a64_cli_lse_p()
+    ),
+    xa_be_a64_cli_dotprod_p()
   );
   const auto mod0e = xa_xao_seed_externs(extalist, mod0);
   const auto mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e);
@@ -4091,9 +4094,12 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   const auto rt_pr = xa_air_rt_full_mod_and_lbl_map("aarch64");
   const auto rt_mod = al_head(rt_pr);
   const auto rt_fn_lbl_map = al_tail(rt_pr);
-  const auto cmod0 = xa_be_a64_cmod_with_lse(
-    xa_cmod_upd(xa_cmod_new(), al_sym(":objpfx"), "_rt_"),
-    xa_be_a64_cli_lse_p()
+  const auto cmod0 = xa_be_a64_cmod_with_dotprod(
+    xa_be_a64_cmod_with_lse(
+      xa_cmod_upd(xa_cmod_new(), al_sym(":objpfx"), "_rt_"),
+      xa_be_a64_cli_lse_p()
+    ),
+    xa_be_a64_cli_dotprod_p()
   );
   const auto rt_res = xa_be_a64_compile_mod_par_opts(
     rt_mod,

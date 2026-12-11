@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 241 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 243 fns, 0 structs | 16 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -412,13 +412,16 @@ pub fn xa_mt_opts_with_strict_c_abi(mo: Val, strict_p: Val) -> Val {
     }
 }
 
-/// Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+/// Construct `mt-opts` with optional AArch64 LSE/dotprod overrides and CLI `--strict-c-abi` flag attached.
 // !caps: (!io !try)
 pub fn xa_mt_opts_mk_cli(tgt_desc: Val, out_obj_p: Val, lib_mode_p: Val, lib_prefix: Val, minos: Val, sdk_ver: Val, lse_mode: Val) -> Val {
-    xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
-        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
-        lse_mode
-    ), xa_ffi_cli_strict_c_abi_p())
+    xa_be_a64_mt_opts_with_dotprod(
+        xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
+            xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+            lse_mode
+        ), xa_ffi_cli_strict_c_abi_p()),
+        xa_be_a64_cli_dotprod_p()
+    )
 }
 
 /// Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
@@ -839,12 +842,7 @@ pub fn xa_init_preintern_qval(qv: Val, slot: Val, maxs: Val, w: Val, mod_: Val) 
             (if (low == "t") { mod_ } else { tail(xa_cmod_intern_sym(low, mod_)) })
         ]
     } else if f64p(qv) {
-        let fs = f64_to_str(qv);
-        vec![
-            maxs,
-            al_wrap((w + 2)),
-            (if (fs.len() == 0) { mod_ } else { tail(xa_cmod_intern_str(fs, mod_)) })
-        ]
+        vec![maxs, al_wrap((w + 2)), mod_]
     } else if pairp(qv).is_none() {
         panic!("{}", concat("Unsupported quoted literal value: ", format_sexp(qv)));
     } else if (symbolp(head(qv)) && (head(qv).to_string() == "__xa_vec_lit")) {
@@ -1016,7 +1014,7 @@ pub fn xa_init_emit_qval_dst(qv: Val, dst: Val, slot: Val, qenv: Val, acc: Val) 
             cons(vec![16, dst, lbl], acc)
         }
     } else if f64p(qv) {
-        let a1 = cons(vec![9, "rt_b_f64"], xa_init_emit_str_buf(f64_to_str(qv), 7, qenv, acc));
+        let a1 = cons(vec![9, "rt_f64_box"], cons(vec![79, 0, 0], cons(vec![4, 0, xa_be_a64_f64_to_bits(qv)], acc)));
         if (dst == 0) {
             a1
         } else {
@@ -1163,7 +1161,7 @@ pub fn xa_init_stream_par_quotes(wquos: Val, rquos: Val, totw: Val, slot: Val, o
 }
 
 /// Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
-/// An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+/// An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
 pub fn xa_init_build_qval(qv: Val, ctx: Val, mod_: Val) -> Val {
     if qv.is_none() {
         cons(ctx, xa_emit(mod_, mov_ri(0, 7)))
@@ -1174,7 +1172,7 @@ pub fn xa_init_build_qval(qv: Val, ctx: Val, mod_: Val) -> Val {
     } else if symbolp(qv) {
         cons(ctx, xa_cg_sym_lit(qv.to_string(), mod_))
     } else if f64p(qv) {
-        cons(ctx, xa_emit(xa_cg_str_into(f64_to_str(qv), 7, mod_), call("rt_b_f64")))
+        cons(ctx, xa_emit(mod_, mov_ri(0, xa_be_a64_f64_to_bits(qv)), movq_xr(0, 0), call("rt_f64_box")))
     } else if pairp(qv).is_none() {
         panic!("{}", concat("Unsupported quoted literal value: ", format_sexp(qv)));
     } else if (symbolp(head(qv)) && (head(qv).to_string() == "__xa_vec_lit")) {
@@ -1878,9 +1876,63 @@ pub fn xa_build_user_data(mod_: Val) -> Val {
     xa_build_user_data_opts(mod_, None, true)
 }
 
+/// Emit static function name C-strings (`xen_*`) and closures (`xclo_*`) only for labels present in `live-m`.
+// local
+fn xa_emit_data_fnclos_live(names: Val, mod_: Val, live_m: Val, acc: Val) -> Val {
+    if names.is_none() {
+        acc
+    } else {
+        let fname = head(names);
+        let frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod_)));
+        let fid = head(frec);
+        let arity = nth(1, frec);
+        let flbl = xa_fn_lbl_of(fid, fname, mod_);
+        let clbl = xa_clo_lbl_of(fid, fname, mod_);
+        let elbl = xa_obj_sym("xen_", fid, mod_);
+        let a1 = (if al_truthy(&(xa_sb_has_p(elbl, live_m))) { xa_rt_data_cstr(elbl, fname, acc) } else { acc });
+        let a2 = if al_truthy(&(xa_sb_has_p(clbl, live_m))) {
+            xa_rt_data_bclo(clbl, flbl, arity, a1)
+        } else {
+            a1
+        };
+        xa_emit_data_fnclos_live(tail(names), mod_, live_m, a2)
+    }
+}
+
 /// Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 pub fn xa_build_user_data_pooled(mod_: Val) -> Val {
     xa_build_user_data_opts(mod_, true, true)
+}
+
+/// Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
+pub fn xa_build_user_data_shaken(mod_: Val, live_m: Val) -> Val {
+    if (live_m.is_none() || al_truthy(&(xa_sb_has_p("xa_exports_table", live_m)))) {
+        xa_build_user_data_opts(mod_, true, true)
+    } else {
+        let rbigs = reverse(xa_cmod_xcmbigord(mod_));
+        let rsyms = reverse(xa_cmod_xcmsymord(mod_));
+        let d0 = xa_asm(None, label("xa_user_globals_start"));
+        let d1 = xa_asm(d0, label("xa_const_globals_start"));
+        let d2 = xa_emit_data_bigslots(rbigs, mod_, d1);
+        let d3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod_)), mod_, d2);
+        let d4 = xa_emit_data_symslots(rsyms, mod_, d3);
+        let d4b = xa_asm(d4, label("xa_const_globals_end"));
+        let d4c = xa_asm(d4b, label("xa_mut_globals_start"));
+        let d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod_)), mod_, d4c);
+        let d4e = xa_asm(d4d, label("xa_mut_globals_end"));
+        let d5 = xa_asm(d4e, label("xa_user_globals_end"));
+        let d6 = xa_emit_data_symstrs(rsyms, mod_, d5);
+        let d7 = xa_emit_data_bigstrs(rbigs, mod_, d6);
+        let d8 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod_)), mod_, d7);
+        let d8b = xa_rev_prepend(xa_air_pool_raw_data(xa_cmod_xcmdata(mod_)), d8);
+        let d9 = xa_emit_data_fnclos_live(xa_cmod_xcmfunord(mod_), mod_, live_m, d8b);
+        let d10 = if al_truthy(&(xa_sb_has_p("xa_prof_table", live_m))) {
+            xa_emit_data_prof_table(mod_, d9)
+        } else {
+            d9
+        };
+        reverse(d10)
+    }
 }
 
 /// Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.

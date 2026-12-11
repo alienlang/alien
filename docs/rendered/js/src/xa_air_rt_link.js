@@ -1611,8 +1611,8 @@ function xaAirRtScanQvalLoop(stk, flags) {
 
 /**
  * Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
- * Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
- * IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+ * Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+ * explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
  */
 function xaAirRtQflagsToRoots(flags, f64P, acc) {
   const a00 = ((!((flags & 32n) === 0n)) ? cons("rt_f64_box", acc) : acc);
@@ -1890,7 +1890,7 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
       }
     } else if (f64p(form)) {
-      return xaAirRtRawScanBody(rem, target, bcloTbl, (al_equal(target, "x86-64") ? cons("rt_b_f64", acc) : acc));
+      return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
     } else if ((!pairp(form))) {
       return xaAirRtRawScanBody(rem, target, bcloTbl, acc);
     } else if ((!al_truthy(xaAirProperListP(form)))) {
@@ -1960,7 +1960,7 @@ function xaAirRtRawScanBody(stk, target, bcloTbl, acc) {
         const nm = xaAirRtLblStr(nth(1n, form));
         return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc_2) : acc_2));
       } else if (al_equal(hd, "f")) {
-        return xaAirRtRawScanBody(rem, target, bcloTbl, (al_equal(target, "x86-64") ? cons("rt_b_f64", acc_2) : acc_2));
+        return xaAirRtRawScanBody(rem, target, bcloTbl, acc_2);
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
         return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc_2));

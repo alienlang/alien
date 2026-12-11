@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4404,7 +4404,47 @@ def xa_be_x64_sdot_save(xs, off, store_p, st):
 def xa_be_x64_sdot_temp(avoid):
     return xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
 
+# Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+# local
+def xa_be_x64_sdot_used_xmms(xm, i: int, n: int, mask: int):
+    if (not vecp(xm)):
+        return 65535
+    elif (i >= n):
+        return mask
+    else:
+        xl = al_vec_ref(xm, i)
+        return xa_be_x64_sdot_used_xmms(xm, al_wrap((i + 1)), n, (
+            (mask | al_wrap((1 << (tail(xl) & 63))))
+            if (pairp(xl) and al_eq(head(xl), sym("xmm")))
+            else mask
+        ))
+
+# Pick an unused XMM temp outside `avoid` when `free15` holds, falling back to `xa-be-x64-sdot-temp`.
+# local
+def xa_be_x64_sdot_pick(pool, avoid, used: int):
+    if (pool is None):
+        return xa_be_x64_sdot_temp(avoid)
+    elif ((not al_truthy(xa_be_x64_in_list_p(head(pool), avoid))) and
+        (al_num_eq(head(pool), 15) or al_num_eq((used & al_wrap((1 << (head(pool) & 63)))), 0))):
+        return head(pool)
+    else:
+        return xa_be_x64_sdot_pick(tail(pool), avoid, used)
+
+# Subset of `temps` that may hold a live or callee-saved XMM value and must be preserved across `v.sdot`.
+# local
+def xa_be_x64_sdot_saves(temps, free15, used: int, acc):
+    if (temps is None):
+        return reverse(acc)
+    else:
+        r = head(temps)
+        return xa_be_x64_sdot_saves(tail(temps), free15, used, (
+            acc
+            if (al_truthy(free15) and (al_num_eq(r, 15) or al_num_eq((used & al_wrap((1 << (r & 63)))), 0)))
+            else cons(r, acc)
+        ))
+
 # Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator.
+# On SysV/Android (`xmm15` free, all XMMs caller-saved), picks unallocated XMM temps first to avoid stack spills.
 def xa_be_x64_emit_vsdot(dst, args, valtbl, lm, vm, fr, dm, st):
     acc = head(args)
     a = nth(1, args)
@@ -4416,36 +4456,61 @@ def xa_be_x64_emit_vsdot(dst, args, valtbl, lm, vm, fr, dm, st):
         xa_be_x64_v_op_xid(a, lm, vm, fr),
         xa_be_x64_v_op_xid(b, lm, vm, fr)
     ]
-    ra = xa_be_x64_sdot_temp(avoid)
-    rb = xa_be_x64_sdot_temp(cons(ra, avoid))
-    ha = (xa_be_x64_sdot_temp(cons(rb, cons(ra, avoid))) if al_truthy(i8_p) else None)
-    hb = (xa_be_x64_sdot_temp(cons(ha, cons(rb, cons(ra, avoid)))) if al_truthy(i8_p) else None)
+    free15 = xa_be_x64_xmm_free_p(fr, 15)
+    xm = al_at(fr, 25)
+    used = (
+        xa_be_x64_sdot_used_xmms(xm, 0, (al_len(xm) if vecp(xm) else 0), 0)
+        if al_truthy(free15)
+        else 65535
+    )
+    pool = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    ra = xa_be_x64_sdot_pick(pool, avoid, used)
+    rb = xa_be_x64_sdot_pick(pool, cons(ra, avoid), used)
+    ha = (xa_be_x64_sdot_pick(pool, cons(rb, cons(ra, avoid)), used) if al_truthy(i8_p) else None)
+    hb = (
+        xa_be_x64_sdot_pick(pool, cons(ha, cons(rb, cons(ra, avoid))), used)
+        if al_truthy(i8_p)
+        else None
+    )
     temps = ([ra, rb, ha, hb] if al_truthy(i8_p) else [ra, rb])
-    nb = (64 if al_truthy(i8_p) else 32)
+    saves = xa_be_x64_sdot_saves(temps, free15, used, None)
+    nb = al_wrap((xa_list_len(saves) * 16))
+    s00 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_x64_sdot_save(saves, 0, True, __th_2)
+                )(xa_be_x64_emit([12, 4, nb], __th_1))
+        )(st)
+        if (nb > 0)
+        else st
+    )
     s0 = (
         lambda __th_1:
             (
                 lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_4)
-                            )(xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_3))
-                    )(xa_be_x64_sdot_save(temps, 0, True, __th_2))
-            )(xa_be_x64_emit([12, 4, nb], __th_1))
-    )(st)
+                    xa_be_x64_load_op_xmm(b, rb, lm, vm, fr, dm, __th_2)
+            )(xa_be_x64_load_op_xmm(a, ra, lm, vm, fr, dm, __th_1))
+    )(s00)
     s1 = (
         xa_be_x64_sdot_i8(ra, rb, ha, hb, s0)
         if al_truthy(i8_p)
         else xa_be_x64_emit([217, ra, rb], s0)
     )
-    __th_1 = s1
-    __th_2 = xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, __th_1)
-    __th_3 = xa_be_x64_emit([154, ra, rb], __th_2)
-    __th_4 = xa_be_x64_store_xmm(dst, ra, fr, __th_3)
-    __th_5 = xa_be_x64_sdot_save(temps, 0, None, __th_4)
-    return xa_be_x64_emit([11, 4, nb], __th_5)
+    s2 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (lambda __th_3: xa_be_x64_store_xmm(dst, ra, fr, __th_3))(xa_be_x64_emit([154, ra, rb], __th_2))
+            )(xa_be_x64_load_op_xmm(acc, rb, lm, vm, fr, dm, __th_1))
+    )(s1)
+    if (nb > 0):
+        __th_1 = s2
+        __th_2 = xa_be_x64_sdot_save(saves, 0, None, __th_1)
+        return xa_be_x64_emit([11, 4, nb], __th_2)
+    else:
+        return s2
 
 # Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image.
 def xa_be_x64_mir_dump_rt_air(lmod):

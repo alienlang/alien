@@ -2478,6 +2478,10 @@ function xaBeA64InstWordPq(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word(1319156736n, a1, a2, a3);
     }
+    case sym("v-sdot-s4"):
+    {
+      return xaBeA64Dproc2Word(1317049344n, a1, a2, a3);
+    }
     case sym("v-umull-s2"):
     {
       return xaBeA64Dproc2Word(782286848n, a1, a2, a3);

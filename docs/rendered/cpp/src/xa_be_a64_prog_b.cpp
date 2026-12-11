@@ -2439,9 +2439,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_be_a64_build_elf_from_air_opts(auto forms, auto caps_str, auto shk, auto prof, auto pure, auto o2, auto contracts, auto trace_fn) {
   return xa_be_a64_build_elf_from_cmod(
-    xa_be_a64_cmod_with_lse(
-      xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
-      xa_be_a64_cli_lse_p()
+    xa_be_a64_cmod_with_dotprod(
+      xa_be_a64_cmod_with_lse(
+        xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
+        xa_be_a64_cli_lse_p()
+      ),
+      xa_be_a64_cli_dotprod_p()
     ),
     prof
   );
