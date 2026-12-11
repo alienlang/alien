@@ -130,6 +130,35 @@
      (err? (l/bem-laplace-dirichlet star one 'exterior 1.0
              (f64* 0.45 (m/cos 0.6283185307179586)) (f64* 0.45 (m/sin 0.6283185307179586)) lim)))))
 
+;; Subnormal RHS must normalize via elementwise division instead of overflowing 1/beta to +Inf and NaN.
+(def- gmres-subnorm ((lim p/BemLimits)) -> bool
+  (let* ((pts (f64-vec-from-list (list 0.0 0.0 1.0 0.0 2.0 0.0 3.0 0.0)))
+         (id-k (lambda ((i i64) (j i64)) -> f64 (if (fx= i j) 1.0 0.0)))
+         (spd-k
+           (lambda ((i i64) (j i64)) -> f64
+             (cond
+               ((fx= i j) 2.0)
+               ((fx= (fx- i j) 1) 0.5)
+               ((fx= (fx- j i) 1) 0.5)
+               (t 0.0))))
+         (rhs1 (f64-vec-from-list (list 1e-315 0.0 0.0 0.0)))
+         (rhs2 (f64-vec-from-list (list 2.5e-315 2.5e-315 0.5e-315 0.0)))
+         (ok1 (match (h/bem-hmatrix-build pts 2 id-k 2 2 1.0 1e-12 lim)
+                ((r/Err _m) nil)
+                ((r/Ok m)
+                 (match (h/bem-hmatrix-gmres m rhs1 4 20 1e-6)
+                   ((r/Err _e) nil)
+                   ((r/Ok x) (and (f64= (f64-vec-ref x 0) 1e-315) (f64= (f64-vec-ref x 1) 0.0)))))))
+         (ok2 (match (h/bem-hmatrix-build pts 2 spd-k 4 4 1.0 1e-12 lim)
+                ((r/Err _m) nil)
+                ((r/Ok m)
+                 (match (h/bem-hmatrix-gmres m rhs2 4 20 1e-6)
+                   ((r/Err _e) nil)
+                   ((r/Ok x)
+                    (and (f64< (let ((d (f64- (f64-vec-ref x 0) 1e-315))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-320)
+                         (f64< (let ((d (f64- (f64-vec-ref x 1) 1e-315))) (if (f64< d 0.0) (f64- 0.0 d) d)) 1e-320))))))))
+    (and ok1 ok2)))
+
 ;; Encodes all outcomes so the parent revision can demonstrate each original failure in one run.
 (def- status ((which str) (pass bool)) -> str (cat which (if pass "=ok" "=FAIL")))
 
@@ -137,7 +166,7 @@
 (def main () -> (list str)
   (let* ((lim (p/bem-limits))
          (z (match (p/bem-limits-with 256 4608) ((r/Err _msg) nil) ((r/Ok small) (zero-check 256 small))))
-         (a (row-search)) (b (midpoint-check)) (c (polygon-domain lim)) (d (curve-domain lim)) (e (wave-domain lim)) (f (circle-pole lim)) (g (star-pole lim)))
+         (a (row-search)) (b (midpoint-check)) (c (polygon-domain lim)) (d (curve-domain lim)) (e (wave-domain lim)) (f (circle-pole lim)) (g (star-pole lim)) (s (gmres-subnorm lim)))
     (list (status "rank-zero" z) (status "unused-row" a) (status "panel-gradient" b)
-          (status "polygon-domain" c) (status "smooth-domain" d) (status "wave-domain" e) (status "circle-pole" f) (status "star-pole" g)
-          (if (and z a b c d e f g) "ALL_TESTS_PASSED" "BEM_REVIEW_FAILED"))))
+          (status "polygon-domain" c) (status "smooth-domain" d) (status "wave-domain" e) (status "circle-pole" f) (status "star-pole" g) (status "gmres-subnorm" s)
+          (if (and z a b c d e f g s) "ALL_TESTS_PASSED" "BEM_REVIEW_FAILED"))))
