@@ -965,34 +965,59 @@
             (and (fx= si fsi) (fx= pt c) (ro-direct-outs-p (cdr ows) fsi (fx+ c 1) co)))
            (_ nil)))))
 
-  ;; Match one `SOut` expression for bulk readout (`RCRing` or `RCConst`), verifying slab region bounds.
-  (def- ro-match-out-expr ((k ir/Kernel) (ri-v str) (blk-sz i64) (mask-p bool) (e ir/Expr) (ch i64)) -> (? ReadoutChan)
+  ;; True when any statement in `ss` stores into region `rn`.
+  (def- ro-stmts-store-rn-p ((ss (list ir/Stmt)) (rn str)) -> bool
+    (if (null ss) nil
+      (let ((hit (match (car ss)
+                   ((ir/SStore _ srn _ _) (equal srn rn))
+                   ((ir/SIf _ th el) (or (ro-stmts-store-rn-p th rn) (ro-stmts-store-rn-p el rn)))
+                   ((ir/SFor _ _ body) (ro-stmts-store-rn-p body rn))
+                   ((ir/SLoopExit _ _ _ body) (ro-stmts-store-rn-p body rn))
+                   (_ nil))))
+        (or hit (ro-stmts-store-rn-p (cdr ss) rn)))))
+
+  ;; True when any step other than `fsi` writes region `rn`.
+  (def- ro-other-step-writes-p ((sts (list ir/Step)) (fsi i64) (si i64) (rn str)) -> bool
+    (cond
+      ((null sts) nil)
+      ((fx= si fsi) (ro-other-step-writes-p (cdr sts) fsi (fx+ si 1) rn))
+      ((ro-stmts-store-rn-p (ir/step-body (car sts)) rn) t)
+      (t (ro-other-step-writes-p (cdr sts) fsi (fx+ si 1) rn))))
+
+  ;; True when any `ResetInit` targets region `rn` (clamp mode requires default zero-init in `[0, bsz)`).
+  (def- ro-has-reset-p ((rs (list sc/ResetInit)) (rn str)) -> bool
+    (cond
+      ((null rs) nil)
+      ((equal (sc/resetinit-region (car rs)) rn) t)
+      (t (ro-has-reset-p (cdr rs) rn))))
+
+  ;; Match one `SOut` expression for bulk readout (`RCRing` or `RCConst`), verifying slab region bounds and no `io_out` alias.
+  (def- ro-match-out-expr ((k ir/Kernel) (io-out str) (ri-v str) (blk-sz i64) (mask-p bool) (e ir/Expr) (ch i64)) -> (? ReadoutChan)
     (match e
       ((ir/XLoad (ir/TF32) rn (ir/IConst off))
-       (if-some (r (ir/kernel-find-region k rn))
-         (if (and (equal (ir/region-elem r) (ir/EF32))
-                  (not (equal (ir/region-kind r) (ir/KConst)))
-                  (fx>= off 0) (fx< off (ir/region-count r)))
-           (RCConst ch rn off) nil)
-         nil))
+       (if (equal rn io-out) nil
+         (if-some (r (ir/kernel-find-region k rn))
+           (if (and (equal (ir/region-elem r) (ir/EF32))
+                    (not (equal (ir/region-kind r) (ir/KConst)))
+                    (fx>= off 0) (fx< off (ir/region-count r)))
+             (RCConst ch rn off) nil)
+           nil)))
       ((ir/XLoad (ir/TF32) rn (ir/IClamp lo hi (ir/IVar v)))
-       (if (and (not mask-p) (fx= lo 0) (fx= hi (fx- blk-sz 1)) (equal v ri-v))
+       (if (or (equal rn io-out) mask-p (not (fx= lo 0)) (not (fx= hi (fx- blk-sz 1))) (not (equal v ri-v))) nil
          (if-some (r (ir/kernel-find-region k rn))
            (if (and (equal (ir/region-elem r) (ir/EF32))
                     (not (equal (ir/region-kind r) (ir/KConst)))
                     (fx>= (ir/region-count r) blk-sz))
              (RCRing ch rn) nil)
-           nil)
-         nil))
+           nil)))
       ((ir/XLoad (ir/TF32) rn (ir/IMask bits (ir/IVar v)))
-       (if (and mask-p (equal v ri-v) (fx= (fxshl 1 bits) blk-sz))
+       (if (or (equal rn io-out) (not mask-p) (not (equal v ri-v)) (not (fx= (fxshl 1 bits) blk-sz))) nil
          (if-some (r (ir/kernel-find-region k rn))
            (if (and (equal (ir/region-elem r) (ir/EF32))
                     (not (equal (ir/region-kind r) (ir/KConst)))
                     (fx>= (ir/region-count r) blk-sz))
              (RCRing ch rn) nil)
-           nil)
-         nil))
+           nil)))
       (_ nil)))
 
   ;; Split leading `SOut` statements from trailing cursor-update statements.
@@ -1003,7 +1028,7 @@
         (_ (cons (reverse acc) ss)))))
 
   ;; Match list of `SOut` statements against `ro-match-out-expr`, verifying ports `0..co-1` in order.
-  (def- ro-match-souts ((k ir/Kernel) (ri-v str) (blk-sz i64) (mask-p bool)
+  (def- ro-match-souts ((k ir/Kernel) (io-out str) (ri-v str) (blk-sz i64) (mask-p bool)
                         (ss (list ir/Stmt)) (c i64) (co i64) (acc (list ReadoutChan))) -> (? (list ReadoutChan))
     (cond
       ((fx>= c co) (if (null ss) (reverse acc) nil))
@@ -1011,8 +1036,8 @@
       (t (match (car ss)
            ((ir/SOut pt e)
             (if (not (fx= pt c)) nil
-              (if-some (rc (ro-match-out-expr k ri-v blk-sz mask-p e c))
-                (ro-match-souts k ri-v blk-sz mask-p (cdr ss) (fx+ c 1) co (cons rc acc))
+              (if-some (rc (ro-match-out-expr k io-out ri-v blk-sz mask-p e c))
+                (ro-match-souts k io-out ri-v blk-sz mask-p (cdr ss) (fx+ c 1) co (cons rc acc))
                 nil)))
            (_ nil)))))
 
@@ -1052,6 +1077,7 @@
     (let* ((k (sc/program-kernel p))
            (sts (ir/kernel-steps k))
            (co (ir/kernel-chans-out k))
+           (io-out (sc/program-io-out p))
            (fsi (ro-find-sole-frame sts 0 -1)))
       (if (or (fx< fsi 0) (fx<= co 0)
               (not (null (sc/program-delays p)))
@@ -1063,7 +1089,7 @@
           (if (null body) nil
             (match (car body)
               ((ir/SOut _ _)
-               (if-some (cs (ro-match-souts k "" 0 nil body 0 co nil))
+               (if-some (cs (ro-match-souts k io-out "" 0 nil body 0 co nil))
                  (make-BulkReadoutPlan "" 0 0 nil cs) nil))
               ((ir/SLet ri-v (ir/TI32) (ir/XLoad (ir/TI32) idx-rn (ir/IConst idx-off)))
                (if-some (irg (ir/kernel-find-region k idx-rn))
@@ -1073,8 +1099,13 @@
                    nil
                    (let ((sp (ro-split-souts (cdr body) nil)))
                      (if-some (tm (ro-match-tail ri-v idx-rn idx-off (cdr sp)))
-                       (if-some (cs (ro-match-souts k ri-v (car tm) (cdr tm) (car sp) 0 co nil))
-                         (make-BulkReadoutPlan idx-rn idx-off (car tm) (cdr tm) cs) nil)
+                       ;; Clamp mode requires cursor provably in `[0, bsz)` (zero-initialized, never written by other steps).
+                       (if (and (not (cdr tm))
+                                (or (ro-other-step-writes-p sts fsi 0 idx-rn)
+                                    (ro-has-reset-p (sc/program-resets p) idx-rn)))
+                         nil
+                         (if-some (cs (ro-match-souts k io-out ri-v (car tm) (cdr tm) (car sp) 0 co nil))
+                           (make-BulkReadoutPlan idx-rn idx-off (car tm) (cdr tm) cs) nil))
                        nil)))
                  nil))
               (_ nil)))))))
@@ -1172,7 +1203,10 @@
       (if (equal irn "") b1
         (let* ((ioff (fx+ (slab-off p irn) (fx* (BulkReadoutPlan-idx-off pl) 4)))
                (bsz (BulkReadoutPlan-blk-sz pl))
-               (b2 (enc/x-mov-rm b1 0 (enc/R8) (enc/RBX) ioff))
+               (ls-p (enc/buf-new-lbl b1)) (l-skip (car ls-p)) (b1a (cdr ls-p))
+               (b1b (enc/x-mov-rm b1a 0 (enc/R9) (enc/RSP) (fx+ tmp-off 48)))
+               (b1c (enc/x-jcc (enc/x-test-rr b1b 0 (enc/R9) (enc/R9)) (enc/CC-LE) l-skip))
+               (b2 (enc/x-mov-rm b1c 0 (enc/R8) (enc/RBX) ioff))
                (b3 (if (BulkReadoutPlan-mask-p pl)
                      (enc/x-alu-ri b2 4 0 (enc/R8) (fx- bsz 1))
                      (let* ((ba (enc/x-cmovcc (enc/x-test-rr (enc/x-alu-rr b2 6 0 (enc/RDX) (enc/RDX)) 0 (enc/R8) (enc/R8))
@@ -1180,8 +1214,7 @@
                             (bb (enc/x-mov-ri32 ba 0 (enc/RDX) (fx- bsz 1))))
                        (enc/x-cmovcc (enc/x-alu-rr bb 7 0 (enc/R8) (enc/RDX)) (enc/CC-G) 0 (enc/R8) (enc/RDX)))))
                (b4 (enc/x-mov-rm b3 0 (enc/R10) (enc/RSP) (fx+ tmp-off 44)))
-               (b5 (enc/x-mov-rm b4 0 (enc/R9) (enc/RSP) (fx+ tmp-off 48)))
-               (lc-p (enc/buf-new-lbl b5)) (l-c (car lc-p)) (b6 (cdr lc-p))
+               (lc-p (enc/buf-new-lbl b4)) (l-c (car lc-p)) (b6 (cdr lc-p))
                (ld-p (enc/buf-new-lbl b6)) (l-d (car ld-p)) (b7 (cdr ld-p))
                (b8 (enc/x-jcc (enc/x-test-rr (enc/buf-def-lbl b7 l-c) 0 (enc/R9) (enc/R9)) (enc/CC-LE) l-d))
                ;; r11d = min(rem, bsz - ri)
@@ -1194,4 +1227,4 @@
                (b14 (enc/x-cmovcc (enc/x-alu-ri (enc/x-alu-rr b13 6 0 (enc/RAX) (enc/RAX)) 7 0 (enc/R8) bsz)
                                   (enc/CC-GE) 0 (enc/R8) (enc/RAX)))
                (b15 (enc/buf-def-lbl (enc/x-jmp b14 l-c) l-d)))
-          (enc/x-mov-mr b15 0 (enc/RBX) ioff (enc/R8)))))))
+          (enc/buf-def-lbl (enc/x-mov-mr b15 0 (enc/RBX) ioff (enc/R8)) l-skip))))))
