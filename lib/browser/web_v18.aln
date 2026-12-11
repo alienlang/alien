@@ -19,14 +19,15 @@
           AnimSpecV18 make-animspecv18 animspecv18-p animspecv18-prop animspecv18-dur-ms
           animspecv18-delay-ms animspecv18-iter-cap animspecv18-layout-affecting animspecv18-frames
           v18-cos-q12 v18-sin-q12
-          v18-parse-gradient v18-grad-sample-rgba v18-paint-gradient-box!
+          v18-parse-gradient v18-grad-sample-rgba v18-paint-gradient-box! v18-paint-gradient-box-clip!
           v18-parse-box-shadows v18-parse-text-shadow
           v18-norm-radii v18-point-in-rrect-q16?
           v18-clip-stack-empty v18-clip-stack-push v18-clip-stack-hit?
           v18-offscreen-ledger-new v18-offscreen-reserve
-          v18-anim-prop-layout? v18-anim-eval-q16)
+          v18-anim-prop-layout? v18-anim-eval-q16 v18-present-commit-admit?)
 
   (import browser.web_v18_paint :as p18)
+  (import browser.verify_sec_v18 :as vs18)
 
   (def V18-MAX-GRAD-STOPS () -> i64 16)
   (def V18-MAX-SHADOWS () -> i64 4)
@@ -234,32 +235,117 @@
         (let ((t0 (clampi t-q16 0 65536)) (h (car sts)))
           (if (fx<= t0 (gradstopv18-pos-q16 h)) (gradstopv18-rgba h) (sample-stops-go (cdr sts) h t0))))))
 
-  (def- paint-grad-row! ((buf !u8-vec) (bw i64) (bh i64) (g GradV18) (x0 i64) (y0 i64)
-                          (rw i64) (rh i64) (y i64) (x i64) (x1 i64) (dx-q12 i64) (dy-q12 i64) (span-q12 i64)) -> !u8-vec
-    (if (fx>= x x1)
-      buf
-      (let* ((lx (clampi (fx- x x0) 0 rw))
-             (ly (clampi (fx- y y0) 0 rh))
-             (tq (if (fx= (gradv18-kind g) 1)
-                   (let* ((proj (fx+ (fx* (fx- lx (fxshr rw 1)) dx-q12) (fx* (fx- ly (fxshr rh 1)) dy-q12)))
-                          (num (fx+ proj (fxshr span-q12 1))))
-                     (if (fx<= span-q12 0) 0 (clampi (fx/ (fxshl num 16) span-q12) 0 65536)))
-                   (let* ((cx (fx- lx (fxshr rw 1))) (cy (fx- ly (fxshr rh 1)))
-                          (rad (imax 1 (fxshr (imax rw rh) 1)))
-                          (d (isqrt-u (fx+ (fx* cx cx) (fx* cy cy)))))
-                     (clampi (fx/ (fxshl d 16) rad) 0 65536))))
-             (col (v18-grad-sample-rgba g tq))
-             ((b1 !u8-vec) (p18/v18-blend-span-rgba! buf bw bh y x (fx+ x 1)
-                             (rgba-r col) (rgba-g col) (rgba-b col) (rgba-a col))))
-        (paint-grad-row! b1 bw bh g x0 y0 rw rh y (fx+ x 1) x1 dx-q12 dy-q12 span-q12))))
+  (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64
+    (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
 
-  (def- paint-grad-rows! ((buf !u8-vec) (bw i64) (bh i64) (g GradV18) (x0 i64) (y0 i64)
-                           (rw i64) (rh i64) (cx0 i64) (cx1 i64) (y i64) (y1 i64)
-                           (dx-q12 i64) (dy-q12 i64) (span-q12 i64)) -> !u8-vec
-    (if (fx>= y y1)
+  (def- div255-fast ((x i64)) -> i64
+    (let ((t0 (fx+ (clampi x 0 65025) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))
+
+  ;; Precompute 257-entry LUT (`sa << 32 | pack-le-opaque(r,g,b)`) for arbitrary-angle V18 gradients.
+  (def- build-v18-grad-lut ((g GradV18) (eff-op i64) (i i64) (v !i64-vec) (all-op bool)) -> (pair i64-vec bool)
+    (if (fx> i 256)
+      (cons v all-op)
+      (let* ((col (v18-grad-sample-rgba g (fxshl i 8)))
+             (sa (div255-fast (fx* (rgba-a col) eff-op)))
+             (ent (fxor (fxshl sa 32) (pack-le-opaque (rgba-r col) (rgba-g col) (rgba-b col)))))
+        (build-v18-grad-lut g eff-op (fx+ i 1) (i64-vec-set v i ent) (and all-op (fx>= sa 255))))))
+
+  (def- paint-v18-dda-op! ((buf !u8-vec) (off i64) (end i64) (tq i64) (dt i64) (lut i64-vec)) -> !u8-vec
+    (if (fx>= off end) buf
+      (let ((px (fxand (at lut (clampi (fxshr tq 16) 0 256)) 4294967295)))
+        (paint-v18-dda-op! (u8-vec-set-u32 buf off px) (fx+ off 4) end (fx+ tq dt) dt lut))))
+
+  (def- paint-v18-dda-alpha! ((buf !u8-vec) (off i64) (end i64) (tq i64) (dt i64) (lut i64-vec)) -> !u8-vec
+    (if (fx>= off end) buf
+      (let* ((ent (at lut (clampi (fxshr tq 16) 0 256)))
+             (sa (fxand (fxshr ent 32) 255)))
+        (cond
+          ((fx= sa 0) (paint-v18-dda-alpha! buf (fx+ off 4) end (fx+ tq dt) dt lut))
+          ((fx>= sa 255)
+           (paint-v18-dda-alpha! (u8-vec-set-u32 buf off (fxand ent 4294967295)) (fx+ off 4) end (fx+ tq dt) dt lut))
+          (t
+           (let* ((sr (fxand ent 255)) (sg (fxand (fxshr ent 8) 255)) (sb (fxand (fxshr ent 16) 255))
+                  (inv (fx- 255 sa))
+                  (nr (div255-fast (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv))))
+                  (ng (div255-fast (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv))))
+                  (nb (div255-fast (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)))))
+             (paint-v18-dda-alpha! (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))
+               (fx+ off 4) end (fx+ tq dt) dt lut)))))))
+
+  (def- paint-v18-lin-rows! ((buf !u8-vec) (bw i64) (bh i64) (cx0 i64) (cx1 i64) (y i64) (y1 i64)
+                             (t-row i64) (dt-dx i64) (dt-dy i64) (lut i64-vec) (all-op bool)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let* ((off (fxshl (fx+ (fx* y bw) cx0) 2))
+             (end (fx+ off (fxshl (fx- cx1 cx0) 2)))
+             ((b1 !u8-vec)
+              (cond
+                ((fx= dt-dx 0)
+                 (let* ((ent (at lut (clampi (fxshr t-row 16) 0 256)))
+                        (sa (fxand (fxshr ent 32) 255)))
+                   (p18/v18-blend-span-rgba! buf bw bh y cx0 cx1
+                     (fxand ent 255) (fxand (fxshr ent 8) 255) (fxand (fxshr ent 16) 255) sa)))
+                (all-op (paint-v18-dda-op! buf off end t-row dt-dx lut))
+                (t (paint-v18-dda-alpha! buf off end t-row dt-dx lut)))))
+        (paint-v18-lin-rows! b1 bw bh cx0 cx1 (fx+ y 1) y1 (fx+ t-row dt-dy) dt-dx dt-dy lut all-op))))
+
+  (def- paint-v18-rad-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (cx i64) (cy2 i64) (rad i64)
+                            (lut i64-vec) (all-op bool)) -> !u8-vec
+    (if (fx>= x x1) buf
+      (let* ((dx (fx- x cx))
+             (d (isqrt-u (fx+ (fx* dx dx) cy2)))
+             (idx (clampi (fx/ (fxshl d 8) rad) 0 256))
+             (ent (at lut idx)))
+        (if all-op
+          (paint-v18-rad-row! (u8-vec-set-u32 buf off (fxand ent 4294967295)) (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op)
+          (let ((sa (fxand (fxshr ent 32) 255)))
+            (cond
+              ((fx= sa 0) (paint-v18-rad-row! buf (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op))
+              ((fx>= sa 255)
+               (paint-v18-rad-row! (u8-vec-set-u32 buf off (fxand ent 4294967295)) (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op))
+              (t
+               (let* ((sr (fxand ent 255)) (sg (fxand (fxshr ent 8) 255)) (sb (fxand (fxshr ent 16) 255))
+                      (inv (fx- 255 sa))
+                      (nr (div255-fast (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv))))
+                      (ng (div255-fast (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv))))
+                      (nb (div255-fast (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)))))
+                 (paint-v18-rad-row! (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))
+                   (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op)))))))))
+
+  (def- paint-v18-rad-rows! ((buf !u8-vec) (bw i64) (cx0 i64) (cx1 i64) (y i64) (y1 i64)
+                             (cx i64) (cy i64) (rad i64) (lut i64-vec) (all-op bool)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let* ((dy (fx- y cy))
+             ((b1 !u8-vec) (paint-v18-rad-row! buf (fxshl (fx+ (fx* y bw) cx0) 2) cx0 cx1 cx (fx* dy dy) rad lut all-op)))
+        (paint-v18-rad-rows! b1 bw cx0 cx1 (fx+ y 1) y1 cx cy rad lut all-op))))
+
+  ;; Paint a linear or radial gradient clipped to `[rx0,rx1) x [ry0,ry1)` with effective opacity `eff-op` (LUT + Q16 DDA).
+  (def v18-paint-gradient-box-clip! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                                     (g GradV18) (eff-op i64) (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
+    (if (or (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx<= bh 0))
       buf
-      (let (((b1 !u8-vec) (paint-grad-row! buf bw bh g x0 y0 rw rh y cx0 cx1 dx-q12 dy-q12 span-q12)))
-        (paint-grad-rows! b1 bw bh g x0 y0 rw rh cx0 cx1 (fx+ y 1) y1 dx-q12 dy-q12 span-q12))))
+      (let* ((ax0 (clampi rx0 0 bw)) (ay0 (clampi ry0 0 bh))
+             (ax1 (clampi rx1 ax0 bw)) (ay1 (clampi ry1 ay0 bh))
+             (cx0 (clampi x0 ax0 ax1)) (cy0 (clampi y0 ay0 ay1))
+             (cx1 (clampi (fx+ x0 rw) ax0 ax1)) (cy1 (clampi (fx+ y0 rh) ay0 ay1)))
+        (if (or (fx>= cx0 cx1) (fx>= cy0 cy1) (fx< (u8-vec-len buf) (fxshl (fx* bw bh) 2)))
+          buf
+          (let* ((lp (build-v18-grad-lut g (clampi eff-op 0 255) 0 (i64-vec-make 257 0) t))
+                 (lut (car lp)) (all-op (cdr lp)))
+            (if (fx= (gradv18-kind g) 1)
+              (let* ((ang (gradv18-angle-deg g))
+                     (dx (v18-sin-q12 ang)) (dy (fx- 0 (v18-cos-q12 ang)))
+                     (adx (if (fx< dx 0) (fx- 0 dx) dx)) (ady (if (fx< dy 0) (fx- 0 dy) dy))
+                     (span (fx+ (fx* rw adx) (fx* rh ady))))
+                (if (fx<= span 0)
+                  (let ((c0 (v18-grad-sample-rgba g 0)))
+                    (paint-v18-lin-rows! buf bw bh cx0 cx1 cy0 cy1 0 0 0 lut all-op))
+                  (let* ((dt-dx (fx/ (fxshl dx 24) span))
+                         (dt-dy (fx/ (fxshl dy 24) span))
+                         (mx (fx+ x0 (fxshr rw 1))) (my (fx+ y0 (fxshr rh 1)))
+                         (t0 (fx+ 8388608 (fx+ (fx* (fx- cx0 mx) dt-dx) (fx* (fx- cy0 my) dt-dy)))))
+                    (paint-v18-lin-rows! buf bw bh cx0 cx1 cy0 cy1 t0 dt-dx dt-dy lut all-op))))
+              (let ((rad (imax 1 (fxshr (imax rw rh) 1))))
+                (paint-v18-rad-rows! buf bw cx0 cx1 cy0 cy1 (fx+ x0 (fxshr rw 1)) (fx+ y0 (fxshr rh 1)) rad lut all-op))))))))
 
   ;; Paint a linear or radial gradient clipped to `[0,bw) x [0,bh)` with box-local coordinates (61-bit safe)
   ;; and degenerate-direction fallback to the first stop color.
@@ -268,19 +354,7 @@
     (if (or (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600)
             (fx< x0 -1048576) (fx> x0 1048576) (fx< y0 -1048576) (fx> y0 1048576))
       buf
-      (let* ((srw (imin rw 1048576))
-             (srh (imin rh 1048576))
-             (cx0 (clampi x0 0 bw)) (cy0 (clampi y0 0 bh))
-             (cx1 (clampi (fx+ x0 srw) 0 bw)) (cy1 (clampi (fx+ y0 srh) 0 bh)))
-        (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
-          buf
-          (let* ((ang (gradv18-angle-deg g))
-                 (dx (v18-sin-q12 ang))
-                 (dy (fx- 0 (v18-cos-q12 ang)))
-                 (adx (if (fx< dx 0) (fx- 0 dx) dx))
-                 (ady (if (fx< dy 0) (fx- 0 dy) dy))
-                 (span (fx+ (fx* srw adx) (fx* srh ady))))
-            (paint-grad-rows! buf bw bh g x0 y0 srw srh cx0 cx1 cy0 cy1 dx dy span))))))
+      (v18-paint-gradient-box-clip! buf bw bh x0 y0 (imin rw 1048576) (imin rh 1048576) g 255 0 0 bw bh)))
 
   ;; --- `box-shadow` (up to 4 + `inset`) & `text-shadow` ---
 
@@ -345,61 +419,16 @@
 
   ;; --- Circular Per-Corner `border-radius` Normalizer, Exact Q16 SDF & <= 8 Ancestor Clip Stack ---
 
-  (def- scale-floor-q16 ((r i64) (f-q16 i64)) -> i64
-    (if (fx>= f-q16 65536) r (fxshr (fx* r f-q16) 16)))
-
-  (def- pair-factor-q16 ((dim i64) (a i64) (b i64)) -> i64
-    (let ((sum (fx+ a b)))
-      (cond
-        ((fx<= dim 0) 0)
-        ((fx<= sum dim) 65536)
-        (t (fx/ (fxshl dim 16) sum)))))
-
-  ;; CSS Backgrounds 3 §5.5 circular floor normalization (overflow-safe, zero-sum safe, ntl+ntr<=bw, nbl+nbr<=bw, etc.).
   (def v18-norm-radii ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> RRectV18
-    (let* ((w (clampi bw 0 1000000000)) (h (clampi bh 0 1000000000))
-           (rtl (clampi tl 0 1000000000)) (rtr (clampi tr 0 1000000000))
-           (rbr (clampi br 0 1000000000)) (rbl (clampi bl 0 1000000000))
-           (ft (pair-factor-q16 w rtl rtr))
-           (fb (pair-factor-q16 w rbl rbr))
-           (fl (pair-factor-q16 h rtl rbl))
-           (fr (pair-factor-q16 h rtr rbr))
-           (f (imin (imin ft fb) (imin fl fr))))
-      (make-rrectv18 (clampi x -1000000000 1000000000) (clampi y -1000000000 1000000000) w h
-                     (scale-floor-q16 rtl f) (scale-floor-q16 rtr f)
-                     (scale-floor-q16 rbr f) (scale-floor-q16 rbl f))))
+    (let ((r (p18/v18-norm-radii-p x y bw bh tl tr br bl)))
+      (make-rrectv18 (p18/paintrrectv18-x r) (p18/paintrrectv18-y r) (p18/paintrrectv18-w r) (p18/paintrrectv18-h r)
+                     (p18/paintrrectv18-tl r) (p18/paintrrectv18-tr r) (p18/paintrrectv18-br r) (p18/paintrrectv18-bl r))))
 
-  ;; Exact zero-shift Q16 circle test `dx^2 + dy^2 <= r^2` up to full backing width 2560 px
-  ;; (`2 * (2560 << 16)^2 = 5.63e16 < 2^60` fixnum ceiling, zero precision loss!).
-  (def- in-corner-q16? ((dx i64) (dy i64) (r i64)) -> bool
-    (let ((lim (fxshl 2560 16)))
-      (if (or (fx< dx 0) (fx< dy 0) (fx<= r 0) (fx> r lim) (fx> dx r) (fx> dy r))
-        nil
-        (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)))))
-
-  ;; Exact circular rounded-rect hit test at Q16 coordinates `(px-q16, py-q16)` (shared by paint & hit-test).
   (def v18-point-in-rrect-q16? ((rr RRectV18) (px-q16 i64) (py-q16 i64)) -> bool
-    (let ((rx (rrectv18-x rr)) (ry (rrectv18-y rr)) (rw0 (rrectv18-w rr)) (rh0 (rrectv18-h rr)))
-      (if (or (fx<= rw0 0) (fx<= rh0 0) (fx< rx -1000000000) (fx> rx 1000000000)
-              (fx< ry -1000000000) (fx> ry 1000000000) (fx> rw0 1000000000) (fx> rh0 1000000000))
-        nil
-        (let* ((x0 (fxshl rx 16)) (y0 (fxshl ry 16))
-               (x1 (fxshl (fx+ rx rw0) 16))
-               (y1 (fxshl (fx+ ry rh0) 16)))
-          (if (or (fx< px-q16 x0) (fx>= px-q16 x1) (fx< py-q16 y0) (fx>= py-q16 y1))
-            nil
-            (let* ((lx (fx- px-q16 x0)) (ly (fx- py-q16 y0))
-                   (rw (fxshl rw0 16)) (rh (fxshl rh0 16))
-                   (tl (fxshl (clampi (rrectv18-tl rr) 0 1000000000) 16))
-                   (tr (fxshl (clampi (rrectv18-tr rr) 0 1000000000) 16))
-                   (br (fxshl (clampi (rrectv18-br rr) 0 1000000000) 16))
-                   (bl (fxshl (clampi (rrectv18-bl rr) 0 1000000000) 16)))
-              (cond
-                ((and (fx> tl 0) (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
-                ((and (fx> tr 0) (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
-                ((and (fx> br 0) (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
-                ((and (fx> bl 0) (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
-                (t t))))))))
+    (p18/v18-point-in-rrect-p-q16?
+      (p18/make-paintrrectv18 (rrectv18-x rr) (rrectv18-y rr) (rrectv18-w rr) (rrectv18-h rr)
+                              (rrectv18-tl rr) (rrectv18-tr rr) (rrectv18-br rr) (rrectv18-bl rr))
+      px-q16 py-q16))
 
   (def v18-clip-stack-empty () -> ClipStackV18 (make-clipstackv18 nil 0 nil))
 
@@ -427,11 +456,25 @@
   (def v18-offscreen-reserve ((lg OffscreenLedgerV18) (w i64) (h i64)) -> (pair bool OffscreenLedgerV18)
     (if (or (fx<= w 0) (fx<= h 0) (fx> w 2560) (fx> h 1600))
       (cons nil lg)
-      (let ((ns (fx+ (offscreenledgerv18-surfaces lg) 1))
-            (np (fx+ (offscreenledgerv18-pixels lg) (fx* w h))))
-        (if (or (fx> ns (V18-MAX-SURFACES)) (fx> np (V18-MAX-SURFACE-PX)))
+      (let* ((ps (offscreenledgerv18-surfaces lg))
+             (pp (offscreenledgerv18-pixels lg))
+             (ap (fx* w h))
+             (ok (and (fx<= ps 31) (fx<= pp (V18-MAX-SURFACE-PX)) (fx<= ap (V18-MAX-SURFACE-PX))
+                      (fx= (vs18/sec-css-v18-fx-ok 0 1 0 0 0 1 0 1 0 0 0 0 0 w h 0 0 0 0 0 0 0 255 ps 1 pp ap 0 100) 1))))
+        (if (not ok)
           (cons nil lg)
-          (cons t (make-offscreenledgerv18 ns np))))))
+          (cons t (make-offscreenledgerv18 (fx+ ps 1) (fx+ pp ap)))))))
+
+  ;; Contract #90 atomic host+renderer PresentedFrame + monotonic animation-tick publication gate.
+  (def v18-present-commit-admit? ((prev-fid i64) (fid i64) (prev-tick i64) (tick-ms i64)
+                                  (ctx-ok bool) (blit-ok bool) (fin-ok bool)) -> bool
+    (if (or (fx< prev-fid 0) (fx> prev-fid 2147483646) (fx< fid 0) (fx> fid 2147483647)
+            (fx< prev-tick 0) (fx> prev-tick 86400000) (fx< tick-ms 0) (fx> tick-ms 86400000))
+      nil
+      (let ((c (if ctx-ok 1 0)) (b (if blit-ok 1 0)) (f (if fin-ok 1 0)))
+        (fx= (vs18/sec-anim-present-v18-ok prev-fid fid prev-tick tick-ms
+               1 1 c c 1 0 1 1 1 1 1 b 1 1 f 0 0 0
+               1 0 0 0 0 1) 1))))
 
   ;; --- Deterministic Fixed-Timestep `@keyframes` & `transition` Evaluator ---
 

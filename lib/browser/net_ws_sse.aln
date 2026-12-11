@@ -36,6 +36,7 @@
           v18-ws-send-text!
           v18-ws-recv!
           v18-ws-close-scrub!
+          v18-ws-exchange-once!
           v18-sse-fetch-once!)
 
   (import result :as res)
@@ -683,6 +684,27 @@
       (res/Err (cons c "ERR_CLOSED: WebSocket already closed"))
       (ws-recv-loop! (wsconnv18-tls c) (wsconnv18-origin c) (wsconnv18-host c)
         (wsconnv18-rx-bytes c) (wsconnv18-rx-buf c) 0 (if (fx< timeout-ms 50) 2000 timeout-ms))))
+
+  ;; Complete single-message dual-scrubbed `wss://` exchange (connect -> send -> recv -> close-scrub).
+  (def v18-ws-exchange-once! ((raw-url str) (page-origin str) (ws-key-b64 str) (ca-pem-or-path str)
+                              (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)
+                              (active-conns i64) (timeout-ms i64))
+      -> (res/Result WsFrameV18 str) (!io !fs-ro !try)
+    (match (v18-ws-connect! raw-url page-origin ws-key-b64 ca-pem-or-path active-conns timeout-ms)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c0)
+       (match (v18-ws-send-text! c0 payload m0 m1 m2 m3)
+         ((res/Err ep)
+          (let ((_ (if (wsconnv18-closed (car ep)) (car ep) (v18-ws-close-scrub! (car ep)))))
+            (res/Err (cdr ep))))
+         ((res/Ok c1)
+          (match (v18-ws-recv! c1 timeout-ms)
+            ((res/Err ep)
+             (let ((_ (if (wsconnv18-closed (car ep)) (car ep) (v18-ws-close-scrub! (car ep)))))
+               (res/Err (cdr ep))))
+            ((res/Ok pr)
+             (let ((_ (v18-ws-close-scrub! (cdr pr))))
+               (res/Ok (car pr))))))))))
 
   ;; Bounded multi-record IP-pinned HTTPS SSE fetch (HTTP 200 + CORS + chunked decoding + dual scrub).
   (def v18-sse-fetch-once! ((raw-url str) (page-origin str) (ca-pem-or-path str)

@@ -37,6 +37,8 @@
   (import browser.web_v12 :as w12)
   (import browser.web_v13 :as w13)
   (import browser.web_v15 :as w15)
+  (import browser.web_v18_paint :as p18)
+  (import browser.web_v18_bidi :as bd18)
 
   ;; The three optional TrueType faces, their glyph atlases, and precomputed 128-entry ASCII advance tables (at 1000px).
   (struct PaintFonts
@@ -302,16 +304,6 @@
     (let ((dy (cond ((fx< ry rad) (fx- rad ry)) ((fx>= ry (fx- hh rad)) (fx+ (fx- ry (fx- hh rad)) 1)) (t 0))))
       (if (fx= dy 0) 0 (fx- rad (ws/isqrt (fx- (fx* rad rad) (fx* dy dy)))))))
 
-  ;; Corner rows of a rounded rect (top row k and its mirrored bottom row).
-  (def- rrect-caps! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (hh i64) (rad i64) (rgba i64) (k i64)) -> !u8-vec
-    (if (fx>= k rad)
-      buf
-      (let* ((ins (corner-inset k hh rad))
-             ((b1 !u8-vec) (fill-rect! buf w h (fx+ x0 ins) (fx+ y0 k) (fx- x1 ins) (fx+ (fx+ y0 k) 1) rgba))
-             (kb (fx- (fx- hh 1) k)))
-        (rrect-caps! (fill-rect! b1 w h (fx+ x0 (corner-inset kb hh rad)) (fx+ y0 kb) (fx- x1 (corner-inset kb hh rad)) (fx+ (fx+ y0 kb) 1) rgba)
-                     w h x0 y0 x1 hh rad rgba (fx+ k 1)))))
-
   ;; Corner rows of a rounded rect strictly clipped to `clip`.
   (def- rrect-caps-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (hh i64) (rad i64) (rgba i64)
                           (k i64) (clip r/ClipRect)) -> !u8-vec
@@ -324,10 +316,12 @@
                                            (fx- x1 (corner-inset kb hh rad)) (fx+ (fx+ y0 kb) 1) rgba clip)
                           w h x0 y0 x1 hh rad rgba (fx+ k 1) clip))))
 
-  ;; Fill a rounded rectangle strictly clipped to `clip` (preserves true corners & never draws fake strip-edge seams).
+  ;; Fill a rounded rectangle strictly clipped to `clip` using CSS Backgrounds 3 §5.5 circular radius normalization.
   (def- fill-rrect-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad0 i64) (rgba i64)
                            (clip r/ClipRect)) -> !u8-vec
-    (let* ((hh (fx- y1 y0)) (rad (ws/imin rad0 (fx/ (ws/imin (fx- x1 x0) hh) 2))))
+    (let* ((hh (fx- y1 y0))
+           (rr (p18/v18-norm-radii-p x0 y0 (fx- x1 x0) hh rad0 rad0 rad0 rad0))
+           (rad (p18/paintrrectv18-tl rr)))
       (if (fx<= rad 1)
         (fill-rect-clip! buf w h x0 y0 x1 y1 rgba clip)
         (rrect-caps-clip! (fill-rect-clip! buf w h x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba clip)
@@ -347,12 +341,9 @@
                 ((b4 !u8-vec) (fill-rect-clip! b3 w h x0 (fx+ y0 (ws/imin rad bpx)) (fx+ x0 bpx) (fx- y1 (ws/imin rad bpx)) bdr clip)))
            (fill-rect-clip! b4 w h (fx- x1 bpx) (fx+ y0 (ws/imin rad bpx)) x1 (fx- y1 (ws/imin rad bpx)) bdr clip)))))
 
-  ;; Fill a rounded rectangle: straight middle band in one fill, corner rows with per-row insets.
+  ;; Fill a rounded rectangle across full framebuffer (delegates to clipped implementation).
   (def fill-rrect! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad0 i64) (rgba i64)) -> !u8-vec
-    (let* ((hh (fx- y1 y0)) (rad (ws/imin rad0 (fx/ (ws/imin (fx- x1 x0) hh) 2))))
-      (if (fx<= rad 1)
-        (fill-rect! buf w h x0 y0 x1 y1 rgba)
-        (rrect-caps! (fill-rect! buf w h x0 (fx+ y0 rad) x1 (fx- y1 rad) rgba) w h x0 y0 x1 hh rad rgba 0))))
+    (fill-rrect-clip! buf w h x0 y0 x1 y1 rad0 rgba (r/make-cliprect 0 0 w h)))
 
   ;; Color with alpha scaled by opacity op (0..255).
   (def with-op ((c i64) (op i64)) -> i64
@@ -389,10 +380,11 @@
                            (paintfonts-mono f) (if (fx= eslot 2) a2 (paintfonts-amono f))
                            (paintfonts-adv-sans f) (paintfonts-adv-bold f) (paintfonts-adv-mono f))))))
 
-  ;; Draw text at physical (x, top) inside a line box of physical height lh.
-  (def draw-text! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px0 i64) (txt str) (x i64) (top i64) (lh i64)
+  ;; Draw text at physical (x, top) inside a line box of physical height lh (with live bounded UAX #9 BiDi reordering).
+  (def draw-text! ((buf !u8-vec) (w i64) (h i64) (f PaintFonts) (slot i64) (px0 i64) (txt0 str) (x i64) (top i64) (lh i64)
                    (rgba i64) (clip r/ClipRect)) -> !u8-vec
-    (let ((fp (font-of f slot)) (ap (atlas-of f slot)))
+    (let ((txt (bd18/v18-bidi-visual-text txt0 nil))
+          (fp (font-of f slot)) (ap (atlas-of f slot)))
       (if (or (null fp) (null ap))
         (let ((sc (ws/imax 1 (fx/ px0 7))))
           (ga/draw-text-fast-buf! buf w h clip (ga/make-glyph3x5-lut) txt x (fx+ top (fx/ (fx- lh (fx* 5 sc)) 2)) sc rgba))
@@ -428,17 +420,9 @@
   (def shadow! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (s i64) (op i64)) -> !u8-vec
     (shadow-clip! buf w h x0 y0 x1 y1 rad s op (r/make-cliprect 0 0 w h)))
 
-  ;; Rounded surface with optional hairline border.
+  ;; Rounded surface with optional hairline border across full framebuffer (delegates to clipped implementation).
   (def surface! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (bg i64) (bdr i64) (bpx i64)) -> !u8-vec
-    (cond
-      ((or (fx<= bpx 0) (fx= (fxand bdr 255) 0)) (fill-rrect! buf w h x0 y0 x1 y1 rad bg))
-      ((fx= (fxand bg 255) 255)
-       (fill-rrect! (fill-rrect! buf w h x0 y0 x1 y1 rad bdr) w h (fx+ x0 bpx) (fx+ y0 bpx) (fx- x1 bpx) (fx- y1 bpx) (ws/imax 0 (fx- rad bpx)) bg))
-      (t (let* (((b1 !u8-vec) (fill-rrect! buf w h x0 y0 x1 y1 rad bg))
-                ((b2 !u8-vec) (fill-rect! b1 w h (fx+ x0 (ws/imin rad bpx)) y0 (fx- x1 (ws/imin rad bpx)) (fx+ y0 bpx) bdr))
-                ((b3 !u8-vec) (fill-rect! b2 w h (fx+ x0 (ws/imin rad bpx)) (fx- y1 bpx) (fx- x1 (ws/imin rad bpx)) y1 bdr))
-                ((b4 !u8-vec) (fill-rect! b3 w h x0 (fx+ y0 (ws/imin rad bpx)) (fx+ x0 bpx) (fx- y1 (ws/imin rad bpx)) bdr)))
-           (fill-rect! b4 w h (fx- x1 bpx) (fx+ y0 (ws/imin rad bpx)) x1 (fx- y1 (ws/imin rad bpx)) bdr)))))
+    (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx (r/make-cliprect 0 0 w h)))
 
   ;; Draw a clipped 1px (or DPR-scaled) text decoration line: deco 1 = underline, 2 = line-through.
   (def paint-text-decoration-clip! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (tw i64) (lh i64) (px i64)
@@ -595,8 +579,18 @@
                                                                   g op (not sh) cx0 cy0 cx1 cy1))))
                (if (fx> bpx 0) (surface-clip! b1 w h x0 y0 x1 y1 rad 0 bdr bpx clip) b1)))
             ((fx= k 10)
-             (let ((sv (if sh nil (w15/v15-parse-box-shadow txt))))
-               (if (null sv) buf (w15/v15-paint-shadow-clip! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) sv op cx0 cy0 cx1 cy1))))
+             (let ((svs (if sh nil (w15/v15-parse-box-shadows txt))))
+               (if (null svs) buf
+                 (if ul
+                   ;; Inset shadows sit strictly inside the padding box (inset by border width `bpx`) and clip to rounded corners!
+                   (let* ((px0 (fx+ x0 bpx)) (py0 (fx+ y0 bpx)) (px1 (fx- x1 bpx)) (py1 (fx- y1 bpx))
+                          (prad (ws/imax 0 (fx- rad bpx))))
+                     (if (or (fx<= px1 px0) (fx<= py1 py0)) buf
+                       (w15/v15-paint-inset-rrect! buf w h px0 py0 (fx- px1 px0) (fx- py1 py0) prad svs op cx0 cy0 cx1 cy1)))
+                   (let* ((op-card? (and (fx= op 255) (fx= (fxand bg0 255) 255)))
+                          (hx0 (if op-card? (fx+ x0 rad) 0)) (hy0 (if op-card? (fx+ y0 rad) 0))
+                          (hx1 (if op-card? (fx- x1 rad) 0)) (hy1 (if op-card? (fx- y1 rad) 0)))
+                     (w15/v15-paint-shadows-mode! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) svs nil op cx0 cy0 cx1 cy1 hx0 hy0 hx1 hy1))))))
             (t
              (let* ((r1 (if (fx= k 3) (ws/imin rad (fx/ (fx- y1 y0) 2)) rad))
                     ((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 r1 bg bdr bpx clip))

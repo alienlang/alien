@@ -23,7 +23,8 @@
           net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
           net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
           net-live-fetch-verified
-          net-live-fetch-sse net-live-fetch-sse-pinned net-live-ws-exchange)
+          net-live-fetch-sse net-live-fetch-sse-pinned net-live-ws-exchange
+          net-live-ws-exchange-v18 net-live-fetch-sse-v18)
 
   (import result :as res)
   (import acr_net :as anet)
@@ -33,6 +34,7 @@
   (import acr_http_client :as hc)
   (import acr_http_pool :as hpool)
   (import acr_h2 :as h2)
+  (import browser.net_ws_sse :as ws18)
   (import acr_h3 :as h3)
   (import acr_quic :as quic)
   (import acr_ws :as ws)
@@ -1200,4 +1202,19 @@
                                                    cache))
                                          (pout1 (make-pooledfetchoutcome eff-resp sp1
                                                   (pooledfetchoutcome-reused pout) (pooledfetchoutcome-protocol pout))))
-                                    (res/Ok (cons pout1 cache1)))))))))))))))))))))))
+                                    (res/Ok (cons pout1 cache1))))))))))))))))))))))
+
+  ;; Live V18 dual-scrubbed `wss://` text exchange routed over `browser.net_ws_sse` (IP-pinned `acr_tls`,
+  ;; exact RFC 6455 `Sec-WebSocket-Accept` verification, guaranteed `acr-tls-close-scrub` on every exit path).
+  (def net-live-ws-exchange-v18 ((raw-url str) (page-origin str) (ws-key-b64 str) (ca-pem-or-path str)
+                                 (payload str) (m0 i64) (m1 i64) (m2 i64) (m3 i64)
+                                 (active-conns i64) (timeout-ms i64))
+      -> (res/Result ws18/WsFrameV18 str) (!io !fs-ro !try)
+    (ws18/v18-ws-exchange-once! raw-url page-origin ws-key-b64 ca-pem-or-path payload m0 m1 m2 m3 active-conns timeout-ms))
+
+  ;; Live V18 HTTPS Server-Sent Events (`text/event-stream`) fetch routed over `browser.net_ws_sse`
+  ;; (IP-pinned `acr_tls`, RFC 9112 chunked decoding, duplicate-ACAO CORS check, 128 KiB cap, TLS scrub).
+  (def net-live-fetch-sse-v18 ((raw-url str) (page-origin str) (ca-pem-or-path str)
+                               (active-conns i64) (timeout-ms i64))
+      -> (res/Result (list ws18/SseEventV18) str) (!io !fs-ro !try)
+    (ws18/v18-sse-fetch-once! raw-url page-origin ca-pem-or-path active-conns timeout-ms)))

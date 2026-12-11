@@ -54,6 +54,8 @@
        (progn (say "[FAIL] missing expected V18 theorem symbol(s) in verify_sec_theorems.lean") 1))
       ((fx= (car (sh-cap "./build/alien --verify-native --lib-dir lib --file lib/browser/__nonexistent_v18_neg.aln >/dev/null 2>&1")) 0)
        (progn (say "[FAIL] negative missing-file check unexpectedly passed") 1))
+      ((not (fx= (car (sh-cap "./build/alien-run --lib-dir lib tests/browser/check_browser_extraction.aln")) 0))
+       (progn (say "[FAIL] check_browser_extraction zero-drift & caller-pinning gate failed") 1))
       (t
        (let ((n1 (sh-cap "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test \"$n\" = \"81\"")))
          (print (cdr n1))
