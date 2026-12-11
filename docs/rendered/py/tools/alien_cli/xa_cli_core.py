@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 175 fns, 0 structs | 52 effectful]
+# [Alien pure view (python) | 177 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1552,6 +1552,7 @@ def xac_print_help() -> int:
     print("  -O2, --O2                 Release optimization tier (leaf loops, peel inline, escape, FBIP, O2 peephole)")
     print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
     print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
+    print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
     print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
     print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
     print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
@@ -1663,6 +1664,20 @@ def xac_set_fp_contract(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[
         return xac_parse_args_loop(rest, map_put(opts, "fp-contract", val))
     else:
         return cons(None, ("invalid --fp-contract value: " + val + " (expected fast or off)"))
+
+# Validate and store `--diag-format=rich|plain` into opts.
+def xac_set_diag_format(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (al_equal(val, "rich") or al_equal(val, "plain")):
+        return xac_parse_args_loop(rest, map_put(opts, "diag-format", val))
+    else:
+        return cons(None, ("invalid --diag-format value: " + val + " (expected rich or plain)"))
+
+# Consume and validate `--diag-format <rich|plain>`.
+def xac_take_diag_format(rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (rest is None):
+        return cons(None, "missing value for --diag-format")
+    else:
+        return xac_set_diag_format(head(rest), tail(rest), opts)
 
 # Validate and store a --runtime value ("stock" or "acr") into opts.
 def xac_set_runtime(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
@@ -2395,6 +2410,10 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_set_runtime(al_sub(a, 10, al_len(a)), rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--fp-contract=")):
             return xac_set_fp_contract(al_sub(a, 14, al_len(a)), rest, opts)
+        elif al_equal(a, "--diag-format"):
+            return xac_take_diag_format(rest, opts)
+        elif al_truthy(xac_starts_with_p(a, "--diag-format=")):
+            return xac_set_diag_format(al_sub(a, 14, al_len(a)), rest, opts)
         elif al_equal(a, "--acr-workers"):
             return xac_take_acr_workers(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--acr-workers=")):

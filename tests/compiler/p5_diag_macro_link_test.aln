@@ -1,0 +1,390 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p5_diag_macro_link_test.aln -- Compiler hardening & DX verification:
+;;; 1. Phase 0 static forward-macro ordering guard (and built-in unit self-tests).
+;;; 2. Actionable diagnostics: bounded edit-distance "did you mean", source-line caret snippets,
+;;;    and `--diag-format=plain` / `ALIEN_DIAG_PLAIN=1` opt-out with original error substrings intact.
+;;; 3. Apple `--link-exe -g` & `--link-shared -g` `.dSYM` generation before temp `.o` removal
+;;;    (plus cross-host Linux error & fail-closed `dsymutil` failure check).
+;;; 4. `alien-link` expanded target parity: `aarch64-apple-ios`, `aarch64-apple-ios-sim`,
+;;;    and `x86_64-pc-windows-msvc` (cold/warm SHA-256 parity, `llvm-nm --print-armap`, `llvm-readobj`).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 1 on failure, 0 on pass.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
+(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at bs i)))
+      (bytes-to-hex-loop bs (fx+ i 1) n
+        (cons (bytes-byte (hex-nib (fxand b 15)))
+          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
+
+;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
+(def- file-sha ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (vec-ref r 0) 'ok)
+      (bytes-to-hex-loop (sha256 (vec-ref r 1)) 0 32 nil)
+      "")))
+
+;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+(def- find-llvm-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((opt-p (cat "/opt/llvm/bin/" name)))
+    (if (sys-stat opt-p)
+      opt-p
+      (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+        (s/trim-right (cadr r))))))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Write a small executable shell script at `path` with mode 0700.
+(def- write-exec-sh ((path str) (body str)) -> bool (!fs !exec)
+  (and (bytes-write-file body path 448)
+       (fx= (car (sys-exec (list "/bin/chmod" "0700" path) "")) 0)))
+
+;; Verify Deliverable 1: Phase 0 forward-macro ordering guard + built-in unit self-tests pass.
+(def- test-phase0-forward-macro () -> i64 (!io !exec)
+  (let* ((r (sys-exec (list "build/alien-test" "--only" "0") ""))
+         (rc (car r))
+         (out (cat (cadr r) (nth 2 r))))
+    (report (and (fx= rc 0) (has-sub out "[PASS] Phase 0"))
+      "Phase 0 forward-macro ordering guard + self-tests"
+      (cat "rc=" (str rc) " out=" (sub out 0 (if (fx> (len out) 200) 200 (len out)))))))
+
+;; Run one diagnostic case against `build/alien` and return `(vec rc stderr)`.
+(def- run-diag ((src-path str) (out-path str) (extra (list str)) (env-prefix str)) -> vec (!exec)
+  (if (equal env-prefix "")
+    (let ((r (sys-exec (append (list "build/alien" "--file" src-path "--out-elf" out-path) extra) "")))
+      (vec (car r) (nth 2 r)))
+    (let* ((cmd (cat env-prefix " build/alien --file '" src-path "' --out-elf '" out-path "'"))
+           (r (sys-exec (list "/bin/sh" "-c" cmd) "")))
+      (vec (car r) (nth 2 r)))))
+
+;; Verify Deliverable 2: edit-distance "did you mean", source-line caret snippets, and plain opt-out.
+(def- test-diagnostics ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-fn (cat tmp "/d_fn.aln"))
+         (f-var (cat tmp "/d_var.aln"))
+         (f-fld (cat tmp "/d_fld.aln"))
+         (f-ar (cat tmp "/d_ar.aln"))
+         (f-ty (cat tmp "/d_ty.aln"))
+         (o (cat tmp "/d_out")))
+    (bytes-write-file "(def my-func (x) (+ x 1))\n(def main () (my-fucn 1))\n" f-fn 384)
+    (bytes-write-file "(def main () (let ((count 10)) (+ coumt 1)))\n" f-var 384)
+    (bytes-write-file "(struct point (x i64) (y i64))\n(def main () (let ((p (make-point 1 2))) (point-xx p)))\n" f-fld 384)
+    (bytes-write-file "(def add2 (a b) (+ a b))\n(def main () (add2 1))\n" f-ar 384)
+    (bytes-write-file "(def foo ((x i64)) -> i64 \"hello\")\n(def main () (foo 1))\n" f-ty 384)
+    (let* ((r-fn (run-diag f-fn o nil ""))
+           (r-var (run-diag f-var o nil ""))
+           (r-fld (run-diag f-fld o nil ""))
+           (r-ar (run-diag f-ar o nil ""))
+           (r-ty (run-diag f-ty o nil ""))
+           (r-pl1 (run-diag f-fn o (list "--diag-format=plain") ""))
+           (r-pl2 (run-diag f-var o nil "ALIEN_DIAG_PLAIN=1"))
+           (f0 0)
+           (f1 (fx+ f0 (report
+                         (and (not (fx= (at r-fn 0) 0))
+                              (has-sub (at r-fn 1) "Unbound variable: my-fucn")
+                              (has-sub (at r-fn 1) "did you mean 'my-func'")
+                              (has-sub (at r-fn 1) "--> ")
+                              (has-sub (at r-fn 1) "2 | (def main () (my-fucn 1))")
+                              (has-sub (at r-fn 1) "^^^^^^^"))
+                         "diag: undefined function typo + caret snippet" (at r-fn 1))))
+           (f2 (fx+ f1 (report
+                         (and (not (fx= (at r-var 0) 0))
+                              (has-sub (at r-var 1) "Unbound variable: coumt")
+                              (has-sub (at r-var 1) "did you mean 'count'")
+                              (has-sub (at r-var 1) "1 | ")
+                              (has-sub (at r-var 1) "^^^^^"))
+                         "diag: undefined local var typo + caret snippet" (at r-var 1))))
+           (f3 (fx+ f2 (report
+                         (and (not (fx= (at r-fld 0) 0))
+                              (has-sub (at r-fld 1) "Unbound variable: point-xx")
+                              (has-sub (at r-fld 1) "did you mean 'point-x'")
+                              (has-sub (at r-fld 1) "^^^^^^^^"))
+                         "diag: unknown struct field typo + caret snippet" (at r-fld 1))))
+           (f4 (fx+ f3 (report
+                         (and (not (fx= (at r-ar 0) 0))
+                              (has-sub (at r-ar 1) "Arity mismatch: add2 expects 2 arguments, got 1")
+                              (has-sub (at r-ar 1) "2 | (def main () (add2 1))")
+                              (has-sub (at r-ar 1) "^^^^"))
+                         "diag: arity mismatch + caret snippet" (at r-ar 1))))
+           (f5 (fx+ f4 (report
+                         (and (not (fx= (at r-ty 0) 0))
+                              (has-sub (at r-ty 1) "Type error in foo:")
+                              (has-sub (at r-ty 1) "1 | (def foo ((x i64))")
+                              (has-sub (at r-ty 1) "^^^"))
+                         "diag: type mismatch + caret snippet" (at r-ty 1))))
+           (f6 (fx+ f5 (report
+                         (and (not (fx= (at r-pl1 0) 0))
+                              (has-sub (at r-pl1 1) "Unbound variable: my-fucn")
+                              (not (has-sub (at r-pl1 1) "--> ")))
+                         "diag: --diag-format=plain suppresses snippet" (at r-pl1 1))))
+           (f7 (fx+ f6 (report
+                         (and (not (fx= (at r-pl2 0) 0))
+                              (has-sub (at r-pl2 1) "Unbound variable: coumt")
+                              (not (has-sub (at r-pl2 1) "--> ")))
+                         "diag: ALIEN_DIAG_PLAIN=1 suppresses snippet" (at r-pl2 1)))))
+      f7)))
+
+;; Extract the first line (before '\n') of `s` for comparing error headlines across `-O1` / `-O2`.
+(def- first-line ((s str)) -> str
+  (let ((nl (string-find s "\n" 0)))
+    (if (fx< nl 0) s (sub s 0 nl))))
+
+;; Verify M1 & M2 regression cases: imports/macros keep original user path/line, -O1==-O2 parity under
+;; plain/--json (LSP compatibility), and short-name false-positive suppression (`pt` must not suggest `at`).
+(def- test-diagnostics-extra ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-imp (cat tmp "/d_imp.aln"))
+         (f-mac (cat tmp "/d_mac.aln"))
+         (f-pt (cat tmp "/d_pt.aln"))
+         (f-o (cat tmp "/d_parity.aln"))
+         (o (cat tmp "/d_out2")))
+    (bytes-write-file
+      "(import str :as s)\n;; line 2\n(def greet ((name str)) -> str (s/trim name))\n;; line 4\n(def main () (grete \"hi\"))\n"
+      f-imp 384)
+    (bytes-write-file
+      "(defmacro inc1 (x) `(+ ,x 1))\n;; original comment\n(def helper (x) (inc1 x))\n(def main ()\n  ;; user line 5\n  (helpre 41))\n"
+      f-mac 384)
+    (bytes-write-file "(def main () pt)\n" f-pt 384)
+    (bytes-write-file "(def my-func (x) (+ x 1))\n(def main () (my-fucn 1))\n" f-o 384)
+    (let* ((r-imp (run-diag f-imp o (list "--lib-dir" "lib") ""))
+           (r-mac (run-diag f-mac o nil ""))
+           (r-pt (run-diag f-pt o nil ""))
+           (r-o1-pl (run-diag f-o o (list "-O1" "--diag-format=plain") ""))
+           (r-o2-pl (run-diag f-o o (list "-O2" "--diag-format=plain") ""))
+           (r-o1-js (sys-exec (list "build/alien" "-O1" "--json" "--file" f-o "--out-elf" o) ""))
+           (r-o2-js (sys-exec (list "build/alien" "-O2" "--json" "--file" f-o "--out-elf" o) ""))
+           (f0 0)
+           (f1 (fx+ f0 (report
+                         (and (not (fx= (at r-imp 0) 0))
+                              (has-sub (at r-imp 1) (cat "--> " f-imp ":5:"))
+                              (has-sub (at r-imp 1) "5 | (def main () (grete \"hi\"))")
+                              (has-sub (at r-imp 1) "did you mean 'greet'")
+                              (not (has-sub (at r-imp 1) "/.alien-build.")))
+                         "diag(M1): import program points to user file:line, never /.alien-build" (at r-imp 1))))
+           (f2 (fx+ f1 (report
+                         (and (not (fx= (at r-mac 0) 0))
+                              (has-sub (at r-mac 1) (cat "--> " f-mac ":6:"))
+                              (has-sub (at r-mac 1) "6 |   (helpre 41))")
+                              (has-sub (at r-mac 1) "did you mean 'helper'")
+                              (not (has-sub (at r-mac 1) "/.alien-build.")))
+                         "diag(M1): defmacro program points to user file:line, never expanded temp" (at r-mac 1))))
+           (f3 (fx+ f2 (report
+                         (and (not (fx= (at r-pt 0) 0))
+                              (has-sub (at r-pt 1) "Unbound variable: pt")
+                              (not (has-sub (at r-pt 1) "did you mean 'at'")))
+                         "diag(M2): short unbound 'pt' does not suggest unrelated builtin 'at'" (at r-pt 1))))
+           (f4 (fx+ f3 (report
+                         (and (not (fx= (at r-o1-pl 0) 0))
+                              (not (fx= (at r-o2-pl 0) 0))
+                              (equal (first-line (at r-o1-pl 1)) (first-line (at r-o2-pl 1)))
+                              (equal (first-line (at r-o1-pl 1)) "LispError: Unbound variable: my-fucn")
+                              (not (has-sub (at r-o1-pl 1) "did you mean")))
+                         "diag(M2): -O1 == -O2 byte-identical plain error without hint mutation"
+                         (cat "O1=" (first-line (at r-o1-pl 1)) " O2=" (first-line (at r-o2-pl 1))))))
+           (f5 (fx+ f4 (report
+                         (and (not (fx= (car r-o1-js) 0))
+                              (not (fx= (car r-o2-js) 0))
+                              (has-sub (cadr r-o1-js) "Unbound variable: my-fucn")
+                              (has-sub (cadr r-o2-js) "Unbound variable: my-fucn")
+                              (not (has-sub (cadr r-o1-js) "did you mean"))
+                              (not (has-sub (cadr r-o2-js) "did you mean")))
+                         "diag(M2): --json preserves exact Unbound variable for LSP across -O1/-O2"
+                         (cat "O1=" (cadr r-o1-js) " O2=" (cadr r-o2-js))))))
+      f5)))
+
+;; Verify Deliverable 3: Apple `-g` `--link-exe` / `--link-shared` `.dSYM` ordering & cross-host behavior.
+(def- test-apple-dsym ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat tmp "/apple_app.aln"))
+         (obj-out (cat tmp "/apple_app.o"))
+         (exe-out (cat tmp "/apple_exe"))
+         (sh-out (cat tmp "/libapple.dylib"))
+         (fail-out (cat tmp "/apple_fail"))
+         (sym-out (cat tmp "/apple_sym"))
+         (sym-vic (cat tmp "/dsym_victim"))
+         (log-file (cat tmp "/dsym_check.log"))
+         (mock-cc (cat tmp "/mock_clang.sh"))
+         (mock-ds (cat tmp "/mock_dsymutil.sh"))
+         (mock-ds-fail (cat tmp "/mock_dsymutil_fail.sh")))
+    (bytes-write-file "(def add1 ((x i64)) -> i64 (+ x 1))\n(def main () (add1 41))\n" src 384)
+    (bytes-write-file "SAFE" sym-vic 384)
+    (sys-exec (list "/bin/ln" "-s" sym-vic (cat sym-out ".dSYM")) "")
+    (write-exec-sh mock-cc
+      (cat "#!/bin/sh\nset -eu\nobj=\"\"\nout=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n"
+           "  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; prev=\"\"; continue; fi\n"
+           "  case \"$a\" in -o) prev=\"-o\" ;; *.o) obj=\"$a\" ;; esac\n"
+           "done\n"
+           "[ -n \"$obj\" ] && [ -f \"$obj\" ]\n"
+           "printf '%s' \"$obj\" > '" log-file "'\n"
+           "printf 'MOCK_MACHO_BIN' > \"$out\"\n"))
+    (write-exec-sh mock-ds
+      (cat "#!/bin/sh\nset -eu\nbin=\"$1\"\nout=\"$3\"\n"
+           "obj=$(cat '" log-file "')\n"
+           "[ -f \"$bin\" ]\n"
+           "[ -f \"$obj\" ] || { echo 'TEMP_OBJ_DELETED_TOO_EARLY' >&2; exit 42; }\n"
+           "mkdir -p \"$out/Contents\"\n"
+           "printf 'DSYM_OK:%s' \"$obj\" > \"$out/Contents/Info.plist\"\n"))
+    (write-exec-sh mock-ds-fail
+      "#!/bin/sh\necho 'mock dsymutil failure' >&2\nexit 1\n")
+    (let* ((r-xh (sys-exec (list "/bin/sh" "-c"
+                             (cat "env -u CC -u DSYMUTIL -u ALIEN_APPLE_DSYM_TEST build/alien -g --target aarch64-apple-darwin --file '" src "' --link-exe '" exe-out "'")) ""))
+           (r-gcc (sys-exec (list "/bin/sh" "-c"
+                              (cat "CC=gcc env -u DSYMUTIL -u ALIEN_APPLE_DSYM_TEST build/alien -g --target aarch64-apple-darwin --file '" src "' --link-exe '" exe-out "'")) ""))
+           (r-obj (sys-exec (list "build/alien" "-g" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" obj-out) ""))
+           (r-exe (sys-exec (list "/bin/sh" "-c"
+                              (cat "ALIEN_APPLE_DSYM_TEST=1 CC='" mock-cc "' DSYMUTIL='" mock-ds "' build/alien -g --target aarch64-apple-darwin --file '" src "' --link-exe '" exe-out "'")) ""))
+           (obj-p1 (if (sys-stat log-file) (read-file log-file) ""))
+           (exe-dsym-ok (and (fx= (car r-exe) 0)
+                             (sys-stat (cat exe-out ".dSYM/Contents/Info.plist"))
+                             (fx> (len obj-p1) 0)
+                             (null (sys-stat obj-p1))))
+           (r-sh (sys-exec (list "/bin/sh" "-c"
+                             (cat "ALIEN_APPLE_DSYM_TEST=1 CC='" mock-cc "' DSYMUTIL='" mock-ds "' build/alien -g --lib --target aarch64-apple-darwin --file '" src "' --link-shared '" sh-out "'")) ""))
+           (obj-p2 (if (sys-stat log-file) (read-file log-file) ""))
+           (sh-dsym-ok (and (fx= (car r-sh) 0)
+                            (sys-stat (cat sh-out ".dSYM/Contents/Info.plist"))
+                            (fx> (len obj-p2) 0)
+                            (null (sys-stat obj-p2))))
+           (r-fail (sys-exec (list "/bin/sh" "-c"
+                               (cat "ALIEN_APPLE_DSYM_TEST=1 CC='" mock-cc "' DSYMUTIL='" mock-ds-fail "' build/alien -g --target aarch64-apple-darwin --file '" src "' --link-exe '" fail-out "'")) ""))
+           (obj-p3 (if (sys-stat log-file) (read-file log-file) ""))
+           (r-sym (sys-exec (list "/bin/sh" "-c"
+                              (cat "ALIEN_APPLE_DSYM_TEST=1 CC='" mock-cc "' DSYMUTIL='" mock-ds "' build/alien -g --target aarch64-apple-darwin --file '" src "' --link-exe '" sym-out "'")) ""))
+           (f0 0)
+           (f1 (fx+ f0 (report (and (not (fx= (car r-xh) 0))
+                                    (has-sub (nth 2 r-xh) "macOS host")
+                                    (has-sub (nth 2 r-xh) "--out-obj"))
+                         "Apple -g --link-exe cross-host Linux error is actionable" (nth 2 r-xh))))
+           (f1b (fx+ f1 (report (and (not (fx= (car r-gcc) 0))
+                                     (has-sub (nth 2 r-gcc) "macOS host"))
+                          "Apple -g --link-exe with CC=gcc on Linux still rejects cross-host" (nth 2 r-gcc))))
+           (f2 (fx+ f1b (report (and (fx= (car r-obj) 0) (not (null (sys-stat obj-out))))
+                          "Apple -g --out-obj still succeeds on Linux cross-compile" (nth 2 r-obj))))
+           (f3 (fx+ f2 (report exe-dsym-ok
+                         "Apple -g --link-exe generates .dSYM BEFORE temp .o deletion, then cleans temp .o"
+                         (cat "rc=" (str (car r-exe)) " err=" (nth 2 r-exe)))))
+           (f4 (fx+ f3 (report sh-dsym-ok
+                         "Apple -g --link-shared generates .dSYM BEFORE temp .o deletion, then cleans temp .o"
+                         (cat "rc=" (str (car r-sh)) " err=" (nth 2 r-sh)))))
+           (f5 (fx+ f4 (report (and (not (fx= (car r-fail) 0))
+                                    (has-sub (nth 2 r-fail) "mock dsymutil failure")
+                                    (null (sys-stat obj-p3))
+                                    (null (sys-stat fail-out)))
+                         "Apple -g --link-exe fails closed on dsymutil error and cleans temp .o + binary"
+                         (cat "rc=" (str (car r-fail)) " err=" (nth 2 r-fail)))))
+           (f6 (fx+ f5 (report (and (not (fx= (car r-sym) 0))
+                                    (has-sub (nth 2 r-sym) "symlink")
+                                    (null (sys-stat sym-out))
+                                    (equal (read-file sym-vic) "SAFE"))
+                         "Apple -g --link-exe refuses pre-existing .dSYM symlink and leaves target untouched"
+                         (cat "rc=" (str (car r-sym)) " err=" (nth 2 r-sym))))))
+      f6)))
+
+;; Check 8-byte alignment of the Mach-O 64-bit magic (`0xFEEDFACF`) inside an Apple BSD `.a` archive.
+(def- macho-ar-aligned-p ((path str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (not (eq (vec-ref r 0) 'ok))
+      nil
+      (let* ((bs (vec-ref r 1))
+             (magic (bytes-concat (list (bytes-byte 207) (bytes-byte 250) (bytes-byte 237) (bytes-byte 254))))
+             (pos (string-find bs magic 0)))
+        (and (fx> pos 0) (fx= (fxand pos 7) 0))))))
+
+;; Verify Deliverable 4: `alien-link` for `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-pc-windows-msvc`.
+(def- test-alien-link-targets ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((m1 (cat tmp "/u1.aln"))
+         (m2 (cat tmp "/u2.aln"))
+         (man (cat tmp "/app.manifest"))
+         (cdir (cat tmp "/link_cache"))
+         (ios-a1 (cat tmp "/libios1.a"))
+         (ios-a2 (cat tmp "/libios2.a"))
+         (sim-a1 (cat tmp "/libsim1.a"))
+         (sim-a2 (cat tmp "/libsim2.a"))
+         (win-l1 (cat tmp "/app1.lib"))
+         (win-l2 (cat tmp "/app2.lib"))
+         (llvm-nm (find-llvm-tool "llvm-nm"))
+         (llvm-ro (find-llvm-tool "llvm-readobj")))
+    (bytes-write-file "(def helper ((x i64)) -> i64 (+ x 10))\n" m1 384)
+    (bytes-write-file "(def main () (helper 32))\n" m2 384)
+    (bytes-write-file (cat m1 "\n" m2 "\n") man 384)
+    (let* ((r-i1 (sys-exec (list "build/alien-link" "--target" "aarch64-apple-ios" "--manifest" man "--out" ios-a1 "--compiler" "build/alien-compiler" "--cache-dir" cdir) ""))
+           (r-i2 (sys-exec (list "build/alien-link" "--target" "arm64-ios" "--manifest" man "--out" ios-a2 "--compiler" "build/alien-compiler" "--cache-dir" cdir) ""))
+           (r-s1 (sys-exec (list "build/alien-link" "--target" "aarch64-apple-ios-sim" "--manifest" man "--out" sim-a1 "--compiler" "build/alien-compiler" "--cache-dir" cdir) ""))
+           (r-s2 (sys-exec (list "build/alien-link" "--target" "arm64-ios-sim" "--manifest" man "--out" sim-a2 "--compiler" "build/alien-compiler" "--cache-dir" cdir) ""))
+           (r-w1 (sys-exec (list "build/alien-link" "--target" "x86_64-pc-windows-msvc" "--manifest" man "--out" win-l1 "--compiler" "build/alien-compiler" "--cache-dir" cdir) ""))
+           (r-w2 (sys-exec (list "build/alien-link" "--target" "win64" "--manifest" man "--out" win-l2 "--compiler" "build/alien-compiler" "--cache-dir" cdir) ""))
+           (sha-i1 (file-sha ios-a1))
+           (sha-i2 (file-sha ios-a2))
+           (sha-s1 (file-sha sim-a1))
+           (sha-s2 (file-sha sim-a2))
+           (sha-w1 (file-sha win-l1))
+           (sha-w2 (file-sha win-l2))
+           (iplan (if (sys-stat (cat ios-a1 ".ios-link.json")) (read-file (cat ios-a1 ".ios-link.json")) ""))
+           (splan (if (sys-stat (cat sim-a1 ".ios-link.json")) (read-file (cat sim-a1 ".ios-link.json")) ""))
+           (wplan (if (sys-stat (cat win-l1 ".win64-link.json")) (read-file (cat win-l1 ".win64-link.json")) ""))
+           (nm-i (if (fx> (len llvm-nm) 0) (sys-exec (list llvm-nm "--print-armap" ios-a1) "") (list 0 "" "")))
+           (nm-s (if (fx> (len llvm-nm) 0) (sys-exec (list llvm-nm "--print-armap" sim-a1) "") (list 0 "" "")))
+           (nm-w (if (fx> (len llvm-nm) 0) (sys-exec (list llvm-nm "--print-armap" win-l1) "") (list 0 "" "")))
+           (ro-w (if (fx> (len llvm-ro) 0) (sys-exec (list llvm-ro "--file-header" win-l1) "") (list 0 "" "")))
+           (f0 0)
+           (f1 (fx+ f0 (report (and (fx= (car r-i1) 0) (fx= (car r-i2) 0)
+                                    (fx> (len sha-i1) 0) (equal sha-i1 sha-i2)
+                                    (macho-ar-aligned-p ios-a1)
+                                    (has-sub iplan "-mios-version-min=17.0"))
+                         "alien-link aarch64-apple-ios cold+warm SHA-256 parity + 8B-aligned Mach-O .a"
+                         (cat "rc1=" (str (car r-i1)) " rc2=" (str (car r-i2)) " err=" (nth 2 r-i1) (nth 2 r-i2)))))
+           (f2 (fx+ f1 (report (and (fx= (car r-s1) 0) (fx= (car r-s2) 0)
+                                    (fx> (len sha-s1) 0) (equal sha-s1 sha-s2)
+                                    (macho-ar-aligned-p sim-a1)
+                                    (has-sub splan "-mios-simulator-version-min=17.0"))
+                         "alien-link aarch64-apple-ios-sim cold+warm SHA-256 parity + 8B-aligned Mach-O .a"
+                         (cat "rc1=" (str (car r-s1)) " rc2=" (str (car r-s2)) " err=" (nth 2 r-s1) (nth 2 r-s2)))))
+           (f3 (fx+ f2 (report (and (fx= (car r-w1) 0) (fx= (car r-w2) 0)
+                                    (fx> (len sha-w1) 0) (equal sha-w1 sha-w2)
+                                    (has-sub wplan "lld-link"))
+                         "alien-link x86_64-pc-windows-msvc (win64) cold+warm SHA-256 parity + .lib"
+                         (cat "rc1=" (str (car r-w1)) " rc2=" (str (car r-w2)) " err=" (nth 2 r-w1) (nth 2 r-w2)))))
+           (f4 (fx+ f3 (if (fx= (len llvm-nm) 0)
+                         (progn (print "[SKIP] llvm-nm --print-armap checks: llvm-nm not found") 0)
+                         (report (and (fx= (car nm-i) 0) (has-sub (cadr nm-i) "Archive map")
+                                      (fx= (car nm-s) 0) (has-sub (cadr nm-s) "Archive map")
+                                      (fx= (car nm-w) 0) (has-sub (cadr nm-w) "Archive map")
+                                      (has-sub (cadr nm-w) "main in app.obj"))
+                           "llvm-nm --print-armap validates iOS, iOS-Sim, and Win64 COFF .lib TOCs"
+                           (cat "i=" (nth 2 nm-i) " s=" (nth 2 nm-s) " w=" (cadr nm-w) (nth 2 nm-w))))))
+           (f5 (fx+ f4 (if (fx= (len llvm-ro) 0)
+                         (progn (print "[SKIP] llvm-readobj COFF .lib check: llvm-readobj not found") 0)
+                         (report (and (fx= (car ro-w) 0)
+                                      (has-sub (cadr ro-w) "COFF-x86-64")
+                                      (has-sub (cadr ro-w) "IMAGE_FILE_MACHINE_AMD64"))
+                           "llvm-readobj --file-header validates Win64 COFF .lib member"
+                           (cat "rc=" (str (car ro-w)) " out=" (cadr ro-w) (nth 2 ro-w)))))))
+      f5)))
+
+;; Script entrypoint running all 4 compiler hardening & DX suites inside an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((tmp (sh/mktemp-dir "p5_diag_macro_link")))
+    (if (equal tmp "")
+      (progn (print "[FAIL] could not create temp dir") 1)
+      (let* ((f1 (test-phase0-forward-macro))
+             (f2 (test-diagnostics tmp))
+             (f2b (test-diagnostics-extra tmp))
+             (f3 (test-apple-dsym tmp))
+             (f4 (test-alien-link-targets tmp))
+             (tot (fx+ f1 (fx+ f2 (fx+ f2b (fx+ f3 f4))))))
+        (sys-exec (list "/bin/rm" "-rf" tmp) "")
+        (if (fx= tot 0)
+          (progn (print "[PASS] p5_diag_macro_link_test: all checks passed") 0)
+          (progn (print (cat "[FAIL] p5_diag_macro_link_test: " (str tot) " failure(s)")) 1))))))

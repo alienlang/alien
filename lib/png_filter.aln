@@ -520,86 +520,99 @@
                     (pu/unfilter-str-to-u8-unchecked! raw pos dst row-off prev-off has-prev rb bpp))))
             (decode-direct-str-rows raw (fx+ (fx+ pos 1) rb) d1 (fx+ y 1) h rb bpp))))))
 
-  ;; Returns t iff every byte in raw[x..end) is strictly below plte-n (skipped when plte-n == 256).
-  (def- plte8-row-ok? ((raw str) (x i64) (end i64) (pn i64)) -> bool
-    (cond
-      ((fx<= (fx+ x 4) end)
-       (let ((rw (bytes-u32-at raw x)))
-         (if (or (fx>= (fxand rw 255) pn) (fx>= (fxand (fxshr rw 8) 255) pn)
-                 (fx>= (fxand (fxshr rw 16) 255) pn) (fx>= (fxshr rw 24) pn))
-           nil
-           (plte8-row-ok? raw (fx+ x 4) end pn))))
-      ((fx< x end)
-       (if (fx>= (byte raw x) pn) nil (plte8-row-ok? raw (fx+ x 1) end pn)))
-      (t t)))
+  ;; Fills 256-byte channel LUT from palette RGB bytes (ch in 0..2) for SIMD u8-vec-lut256 expansion.
+  (def- fill-plte-ch-lut ((plte u8-vec) (pn i64) (ch i64) (i i64) (lut !u8-vec)) -> u8-vec
+    (if (fx>= i pn)
+      (ops/freeze-u8-local lut)
+      (fill-plte-ch-lut plte pn ch (fx+ i 1) (u8-vec-set lut i (u8-vec-ref plte (fx+ (fx* i 3) ch))))))
 
-  ;; Direct-to-u8-vec 8-bit palette RGB expander (4 px = 12B via 3x non-overlapping u8-vec-set-u32, zero per-row alloc/copy).
-  (def- expand-plte8-rgb-u8! ((row str) (ptab i64-vec) (x i64) (end i64) (dst !u8-vec) (di i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ x 4) end)
-       (let* ((rw (bytes-u32-at row x))
-              (v0 (i64-vec-ref ptab (fxand rw 255)))
-              (v1 (i64-vec-ref ptab (fxand (fxshr rw 8) 255)))
-              (v2 (i64-vec-ref ptab (fxand (fxshr rw 16) 255)))
-              (v3 (i64-vec-ref ptab (fxshr rw 24)))
-              (o0 (fxor v0 (fxshl (fxand v1 255) 24)))
-              (o1 (fxor (fxshr v1 8) (fxshl (fxand v2 65535) 16)))
-              (o2 (fxor (fxshr v2 16) (fxshl v3 8)))
-              ((d1 !u8-vec) (u8-vec-set-u32 dst di o0))
-              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ di 4) o1)))
-         (expand-plte8-rgb-u8! row ptab (fx+ x 4) end (u8-vec-set-u32 d2 (fx+ di 8) o2) (fx+ di 12))))
-      ((fx< x end)
-       (let* ((v (i64-vec-ref ptab (byte row x)))
-              ((d1 !u8-vec) (u8-vec-set-u16 dst di (fxand v 65535))))
-         (expand-plte8-rgb-u8! row ptab (fx+ x 1) end (u8-vec-set d1 (fx+ di 2) (fxshr v 16)) (fx+ di 3))))
-      (t dst)))
+  ;; Fills 256-byte alpha LUT from tRNS alpha bytes for SIMD u8-vec-lut256 expansion.
+  (def- fill-plte-a-lut ((trns u8-vec) (pn i64) (i i64) (lut !u8-vec)) -> u8-vec
+    (if (fx>= i pn)
+      (ops/freeze-u8-local lut)
+      (fill-plte-a-lut trns pn (fx+ i 1) (u8-vec-set lut i (u8-vec-ref trns i)))))
 
-  ;; Direct-to-u8-vec 8-bit palette+tRNS RGBA expander (4 px = 16B via 4x u8-vec-set-u32, zero per-row alloc/copy).
-  (def- expand-plte8-rgba-u8! ((row str) (ptab i64-vec) (x i64) (end i64) (dst !u8-vec) (di i64)) -> !u8-vec
-    (cond
-      ((fx<= (fx+ x 4) end)
-       (let* ((rw (bytes-u32-at row x))
-              (v0 (i64-vec-ref ptab (fxand rw 255)))
-              (v1 (i64-vec-ref ptab (fxand (fxshr rw 8) 255)))
-              (v2 (i64-vec-ref ptab (fxand (fxshr rw 16) 255)))
-              (v3 (i64-vec-ref ptab (fxshr rw 24)))
-              ((d1 !u8-vec) (u8-vec-set-u32 dst di v0))
-              ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ di 4) v1))
-              ((d3 !u8-vec) (u8-vec-set-u32 d2 (fx+ di 8) v2)))
-         (expand-plte8-rgba-u8! row ptab (fx+ x 4) end (u8-vec-set-u32 d3 (fx+ di 12) v3) (fx+ di 16))))
-      ((fx< x end)
-       (let ((v (i64-vec-ref ptab (byte row x))))
-         (expand-plte8-rgba-u8! row ptab (fx+ x 1) end (u8-vec-set-u32 dst di v) (fx+ di 4))))
-      (t dst)))
+  ;; Fills 256-byte bounds-check LUT (0 for valid indices < pn, 1 for out-of-range indices >= pn).
+  (def- fill-plte-ok-lut ((pn i64) (i i64) (lut !u8-vec)) -> u8-vec
+    (if (fx>= i 256)
+      (ops/freeze-u8-local lut)
+      (fill-plte-ok-lut pn (fx+ i 1) (u8-vec-set lut i 1))))
 
-  ;; Fast path for non-interlaced 8-bit palette rows when all rows use filter 0 (direct write into dst !u8-vec).
-  (def- decode-plte8-str-rows ((sp PngSpec) (ec ExpandCtx) (raw str) (pos i64) (prev str) (prev-pos i64)
-                               (dst !u8-vec) (y i64) (w i64) (h i64) (obpp i64) (out-rb i64)) -> (res/Result u8-vec str)
+  ;; Precomputed 256-byte planar LUTs for SIMD 8-bit palette expansion.
+  (struct PlteLuts
+    (r u8-vec)
+    (g u8-vec)
+    (b u8-vec)
+    (a u8-vec)
+    (ok u8-vec)
+    (has-a bool)
+    (pn i64))
+
+  ;; Builds channel and bounds-check LUTs once per 8-bit indexed image.
+  (def- build-plte-luts ((sp PngSpec)) -> PlteLuts
+    (let ((plte (pngspec-plte sp))
+          (pn (pngspec-plte-n sp))
+          (ha (pngspec-has-trns sp)))
+      (make-plteluts
+        (fill-plte-ch-lut plte pn 0 0 (u8-vec-make 256 0))
+        (fill-plte-ch-lut plte pn 1 0 (u8-vec-make 256 0))
+        (fill-plte-ch-lut plte pn 2 0 (u8-vec-make 256 0))
+        (if ha (fill-plte-a-lut (pngspec-trns-alpha sp) pn 0 (u8-vec-make 256 255)) (u8-vec-make 0 0))
+        (if (fx< pn 256) (fill-plte-ok-lut pn pn (u8-vec-make 256 0)) (u8-vec-make 0 0))
+        ha pn)))
+
+  ;; Zero-alloc SIMD row loop for non-interlaced 8-bit palette images (alternates two row slots in rowpair).
+  (def- decode-plte8-simd-rows ((luts PlteLuts) (raw str) (pos i64) (zero u8-vec) (rowpair !u8-vec)
+                                (planar !u8-vec) (okbuf !u8-vec) (dst !u8-vec) (y i64) (w i64)
+                                (h i64) (out-rb i64)) -> (res/Result u8-vec str)
     (if (fx>= y h)
       (res/Ok (ops/freeze-u8-local dst))
       (let ((ft (byte raw pos))
             (si (fx+ pos 1)))
-        (if (or (fx= ft 0) (and (fx= ft 2) (fx= y 0)))
-          (let ((pn (pngspec-plte-n sp)))
-            (if (and (fx< pn 256) (not (plte8-row-ok? raw si (fx+ si w) pn)))
-              (res/Err "png: palette index out of range")
-              (let (((d1 !u8-vec)
-                     (if (pngspec-has-trns sp)
-                       (expand-plte8-rgba-u8! raw (expandctx-ptab ec) si (fx+ si w) dst (fx* y out-rb))
-                       (expand-plte8-rgb-u8! raw (expandctx-ptab ec) si (fx+ si w) dst (fx* y out-rb)))))
-                (decode-plte8-str-rows sp ec raw (fx+ si w) raw si d1 (fx+ y 1) w h obpp out-rb))))
-          (let ((pstr (if (fx< prev-pos 0) prev (sub prev prev-pos (fx+ prev-pos w)))))
-            (match (pu/unfilter-str-row raw pos pstr (fx> y 0) w 1)
-              ((res/Err e) (res/Err e))
-              ((res/Ok row)
-               (let ((pn (pngspec-plte-n sp)))
-                 (if (and (fx< pn 256) (not (plte8-row-ok? row 0 w pn)))
-                   (res/Err "png: palette index out of range")
-                   (let (((d1 !u8-vec)
-                          (if (pngspec-has-trns sp)
-                            (expand-plte8-rgba-u8! row (expandctx-ptab ec) 0 w dst (fx* y out-rb))
-                            (expand-plte8-rgb-u8! row (expandctx-ptab ec) 0 w dst (fx* y out-rb)))))
-                     (decode-plte8-str-rows sp ec raw (fx+ si w) row -1 d1 (fx+ y 1) w h obpp out-rb)))))))))))
+        (if (fx> ft 4)
+          (res/Err "png: invalid scanline filter type")
+          (let* ((cur-off (if (fx= (fxand y 1) 0) 0 w))
+                 (prev-off (fx- w cur-off))
+                 (has-prev (fx> y 0))
+                 ((rp1 !u8-vec)
+                  (cond
+                    ((or (fx= ft 0) (and (fx= ft 2) (not has-prev)))
+                     (u8-vec-byte-op 0 rowpair cur-off raw si zero 0 w))
+                    ((fx= ft 2)
+                     (u8-vec-byte-op 0 rowpair cur-off raw si rowpair prev-off w))
+                    (t (pu/unfilter-str-to-u8-unchecked! raw pos rowpair cur-off prev-off has-prev w 1))))
+                 (pn (plteluts-pn luts))
+                 (doff (fx* y out-rb)))
+            (if (fx< pn 256)
+              (let (((ob1 !u8-vec) (u8-vec-lut256 okbuf 0 rp1 cur-off (plteluts-ok luts) w)))
+                (if (fx>= (u8-vec-find ob1 1 0) 0)
+                  (res/Err "png: palette index out of range")
+                  (let* (((p1 !u8-vec) (u8-vec-lut256 planar 0 rp1 cur-off (plteluts-r luts) w))
+                         ((p2 !u8-vec) (u8-vec-lut256 p1 w rp1 cur-off (plteluts-g luts) w))
+                         ((p3 !u8-vec) (u8-vec-lut256 p2 (fxshl w 1) rp1 cur-off (plteluts-b luts) w)))
+                    (if (plteluts-has-a luts)
+                      (let* (((p4 !u8-vec) (u8-vec-lut256 p3 (fx* w 3) rp1 cur-off (plteluts-a luts) w))
+                             ((d1 !u8-vec) (u8-vec-interleave dst doff p4 0 w 4 w)))
+                        (decode-plte8-simd-rows luts raw (fx+ si w) zero rp1 p4 ob1 d1 (fx+ y 1) w h out-rb))
+                      (let (((d1 !u8-vec) (u8-vec-interleave dst doff p3 0 w 3 w)))
+                        (decode-plte8-simd-rows luts raw (fx+ si w) zero rp1 p3 ob1 d1 (fx+ y 1) w h out-rb))))))
+              (let* (((p1 !u8-vec) (u8-vec-lut256 planar 0 rp1 cur-off (plteluts-r luts) w))
+                     ((p2 !u8-vec) (u8-vec-lut256 p1 w rp1 cur-off (plteluts-g luts) w))
+                     ((p3 !u8-vec) (u8-vec-lut256 p2 (fxshl w 1) rp1 cur-off (plteluts-b luts) w)))
+                (if (plteluts-has-a luts)
+                  (let* (((p4 !u8-vec) (u8-vec-lut256 p3 (fx* w 3) rp1 cur-off (plteluts-a luts) w))
+                         ((d1 !u8-vec) (u8-vec-interleave dst doff p4 0 w 4 w)))
+                    (decode-plte8-simd-rows luts raw (fx+ si w) zero rp1 p4 okbuf d1 (fx+ y 1) w h out-rb))
+                  (let (((d1 !u8-vec) (u8-vec-interleave dst doff p3 0 w 3 w)))
+                    (decode-plte8-simd-rows luts raw (fx+ si w) zero rp1 p3 okbuf d1 (fx+ y 1) w h out-rb))))))))))
+
+  ;; Entry for non-interlaced 8-bit palette rows: prebuilds 256-byte LUTs and reusable row scratch once.
+  (def- decode-plte8-str-rows ((sp PngSpec) (raw str) (pos i64) (dst !u8-vec)
+                               (w i64) (h i64) (obpp i64) (out-rb i64)) -> (res/Result u8-vec str)
+    (let ((luts (build-plte-luts sp))
+          (zero (u8-vec-make w 0)))
+      (decode-plte8-simd-rows luts raw pos zero (u8-vec-make (fxshl w 1) 0) (u8-vec-make (fx* obpp w) 0)
+                              (u8-vec-make (if (fx< (pngspec-plte-n sp) 256) w 0) 0) dst 0 w h out-rb)))
 
   ;; Flat-string non-interlaced row decode for palette, sub-byte, and tRNS images (zero str-to-chunks copy).
   (def- decode-nonint-str-rows ((sp PngSpec) (ec ExpandCtx) (raw str) (pos i64) (prev str) (dst !u8-vec)
@@ -607,7 +620,7 @@
                                 (out-rb i64)) -> (res/Result u8-vec str)
     (cond
       ((and (fx= (pngspec-color-type sp) 3) (fx= (pngspec-bit-depth sp) 8) (fx= y 0))
-       (decode-plte8-str-rows sp ec raw pos "" -1 dst 0 w h obpp out-rb))
+       (decode-plte8-str-rows sp raw pos dst w h obpp out-rb))
       ((fx>= y h) (res/Ok (ops/freeze-u8-local dst)))
       (t
        (match (pu/unfilter-str-row raw pos prev (fx> y 0) rb bpp)

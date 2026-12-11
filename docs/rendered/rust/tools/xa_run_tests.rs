@@ -2823,6 +2823,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             xrt_aln_script(repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", None),
             env_s
         ]),
+        xrt_mk_job(sym("temp-cmd"), "p5-high-arity-leaf-inline", "", vec![
+            repo,
+            need_cd,
+            "p5arity",
+            xrt_aln_script(repo, "tests/compiler/p5_high_arity_leaf_inline_test.aln", None),
+            env_s
+        ]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-selftest", "", vec![repo, need_cd, "alien-s", xrt_aln_script(repo, "tests/run_alien_s_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "alien-s-s2-mmio-test", "", vec![
             repo,
@@ -3153,6 +3160,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             need_cd,
             "p4t3",
             xrt_aln_script(repo, "tests/compiler/p4_modcache_macho_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p5-diag-macro-link", "", vec![
+            repo,
+            need_cd,
+            "p5t4",
+            xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", None),
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", vec![
