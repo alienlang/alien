@@ -24,6 +24,9 @@
 (import os_net_h3 :as h3)
 (import os_net_tls_native :as tls)
 (import acr_tls_sansio :as atls)
+(import crypto :as c)
+(import x509 :as x509)
+(import x509_ext :as xext)
 
 ;; Build a deterministic raw byte payload of length n.
 (def- mk-payload-loop ((i i64) (n i64) (sb !strbuf)) -> str
@@ -544,7 +547,144 @@
     (tls/tlssansioportv2-self-test-hs-rec base)
     (tls/tlssansioportv2-self-test-pin base)))
 
-;; Benchmark Suite 3 live native TLS 1.3 client handshake, 16 KiB seal & wrapper overhead.
+;; Build a deterministic 32-byte seed string incorporating an iteration counter.
+(def- mk-iter-seed32 ((prefix24 str) (iter i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 32))
+         ((s1 !strbuf) (strbuf-push-str! sb prefix24))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand iter 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr iter 8) 255)))
+         ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr iter 16) 255)))
+         ((s5 !strbuf) (strbuf-push-byte! s4 (fxand (fxshr iter 24) 255)))
+         ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fx+ iter 17) 255)))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fx+ iter 33) 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fx+ iter 65) 255))))
+    (strbuf-to-str (strbuf-push-byte! s8 (fxand (fx+ iter 129) 255)))))
+
+;; Execute one full client+server PQ X25519MLKEM768 handshake pair + scrub with fresh seeds.
+(def- tls-pair-hs-step ((port tls/TlsSansIoPortV2) (cfg tls/TlsSansIoConfig)
+                        (cert-ders (list str)) (ed-seed32 str) (iv abi/NetTimeInterval)
+                        (iter i64)) -> bool
+  (let ((cli-seed (mk-iter-seed32 "AlienCliPqSeed0123456789" iter))
+        (srv-seed (mk-iter-seed32 "AlienSrvPqSeed9876543210" iter)))
+    (match ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 10 4096) 4096)
+      ((res/Err _) nil)
+      ((res/Ok ir)
+       (let* ((ctx0 (tls/tlsinitres-ctx ir))
+              (ch-rec (sub (tls/tlsbytespan-data (tls/tlsinitres-out-span ir)) 0 (tls/tlsinitres-written ir))))
+         (match (atls/acr-tls-sansio-build-server-flight ch-rec 4865 "http/1.1" cert-ders ed-seed32 srv-seed)
+           ((res/Err _) (progn ((tls/tlssansioportv2-scrub-keys port) ctx0) nil))
+           ((res/Ok tup)
+            (match ((tls/tlssansioportv2-on-hs-record port)
+                    ctx0 cfg (car tup) iv (tls/tls-span-new 11 4096) 4096)
+              ((tls/TlsProgress pr)
+               (progn ((tls/tlssansioportv2-scrub-keys port) (tls/tlsprogressres-ctx pr)) t))
+              (_ (progn ((tls/tlssansioportv2-scrub-keys port) ctx0) nil))))))))))
+
+;; Run full client+server PQ handshake pair warmup + measured loop, aborting non-zero on failure.
+(def- bench-tls-pair-hs-loop ((port tls/TlsSansIoPortV2) (cfg tls/TlsSansIoConfig)
+                              (cert-ders (list str)) (ed-seed32 str) (iv abi/NetTimeInterval)
+                              (iter i64) (rem i64) (record bool) (acc (list i64)))
+  -> (list i64) !io
+  (if (fx<= rem 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (ok (tls-pair-hs-step port cfg cert-ders ed-seed32 iv iter))
+           (dt (fx- (sys-time-ns) t0)))
+      (if (not ok)
+        (error "tls-pair-hs-step failed")
+        (bench-tls-pair-hs-loop port cfg cert-ders ed-seed32 iv (fx+ iter 1) (fx- rem 1) record
+                                (if record (cons dt acc) acc))))))
+
+;; Run matched bidirectional 16 KiB TLS 1.3 seal-app + open-app loop, verifying plaintext bit-for-bit.
+(def- bench-tls-seal-open-loop ((port tls/TlsSansIoPortV2) (cli-ctx tls/TlsCryptoCtx)
+                                (srv-ctx tls/TlsCryptoCtx) (pt16k str)
+                                (sp-tx tls/TlsByteSpan) (sp-rx tls/TlsByteSpan)
+                                (rem i64) (record bool) (acc (list i64)))
+  -> (vec any) !io
+  (if (fx<= rem 0)
+    (vec cli-ctx srv-ctx acc)
+    (let* ((t0 (sys-time-ns))
+           (s-out (tls/tls-v2-seal-tx-checked port cli-ctx pt16k nil 0 nil sp-tx 18432)))
+      (match s-out
+        ((tls/TlsProgress spr)
+         (let* ((wlen (tls/tlsprogressres-written spr))
+                (raw-w (tls/tlsbytespan-data (tls/tlsprogressres-out-span spr)))
+                (wire (if (fx= (len raw-w) wlen) raw-w (sub raw-w 0 wlen)))
+                (o-out ((tls/tlssansioportv2-open-app port) srv-ctx wire sp-rx 18432)))
+           (match o-out
+             ((tls/TlsProgress opr)
+              (let* ((dt (fx- (sys-time-ns) t0))
+                     (olen (tls/tlsprogressres-written opr))
+                     (raw-p (tls/tlsbytespan-data (tls/tlsprogressres-out-span opr)))
+                     (got (if (fx= (len raw-p) olen) raw-p (sub raw-p 0 olen))))
+                (if (not (equal got pt16k))
+                  (error "tls seal+open plaintext mismatch")
+                  (bench-tls-seal-open-loop port (tls/tlsprogressres-ctx spr)
+                                            (tls/tlsprogressres-ctx opr) pt16k sp-tx sp-rx
+                                            (fx- rem 1) record (if record (cons dt acc) acc)))))
+             (_ (error "tls open-app failed")))))
+        (_ (error "tls seal-app failed"))))))
+
+;; Build self-signed Ed25519 leaf cert DER and AOSN1-PK-V1 pin for live PQ pair handshake & seal+open.
+(def- build-bench-tls-cert () -> (vec any)
+  (let* ((ed-seed (cat "BenchEd25519KeyS" "eed0123456789abc"))
+         (ed-pub (res/ok-val (c/ed25519-public-key ed-seed)))
+         (spec (x509/make-certbuildspec
+                 1 (list (cons "CN" "selftest.lan")) (list (cons "CN" "selftest.lan"))
+                 1700000000 1700000500 nil nil 0 (xext/ku-digital-signature)
+                 (list (xext/oid-eku-server-auth)) (list "selftest.lan")
+                 nil nil nil nil nil nil nil))
+         (cert-der (res/ok-val (x509/x509-build-self-signed spec (x509/PrivEd25519 ed-seed ed-pub))))
+         (pin32 (res/ok-val (atls/acr-tls-sansio-pubkey-pin (xext/PkEd25519 ed-pub)))))
+    (vec ed-seed (list cert-der) pin32)))
+
+;; Sum a list of nanosecond samples (tail-recursive).
+(def- sum-ns-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-ns-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Benchmark matched 16 KiB bidirectional TLS 1.3 seal+open and client+server-flight PQ handshake.
+(def- bench-suite-3-pair-and-rw ((port tls/TlsSansIoPortV2) (iv abi/NetTimeInterval)
+                                 (pt16k str)) -> (pair (map str any) (map str any)) !io
+  (let* ((cert-v (build-bench-tls-cert))
+         (ed-seed (at cert-v 0))
+         (cert-ders (at cert-v 1))
+         (pin32 (at cert-v 2))
+         (cfg (tls/make-tlssansioconfig 3 1 "selftest.lan" "http/1.1" nil (list pin32) nil nil 1000000))
+         ;; A. Client-full + one-shot server-flight PQ X25519MLKEM768 handshake (50 warmup + 200 measured)
+         (_pw (bench-tls-pair-hs-loop port cfg cert-ders ed-seed iv 1 50 nil nil))
+         (tp0 (sys-time-ns))
+         (p-samples (bench-tls-pair-hs-loop port cfg cert-ders ed-seed iv 100 200 t nil))
+         (tp-tot (fx- (sys-time-ns) tp0))
+         (pair-hs-st (with-ms-fields (stats-map p-samples tp-tot 200 0)))
+         ;; B. Matched 16 KiB bidirectional seal+open (200 warmup + 2000 measured)
+         (cli-seed (mk-iter-seed32 "AlienRwCliSeed0123456789" 7))
+         (srv-seed (mk-iter-seed32 "AlienRwSrvSeed9876543210" 7))
+         (ir (res/ok-val ((tls/tlssansioportv2-init-ctx port) cfg cli-seed (tls/tls-span-new 12 4096) 4096)))
+         (ctx0 (tls/tlsinitres-ctx ir))
+         (ch-rec (sub (tls/tlsbytespan-data (tls/tlsinitres-out-span ir)) 0 (tls/tlsinitres-written ir)))
+         (sf (res/ok-val (atls/acr-tls-sansio-build-server-flight ch-rec 4865 "http/1.1" cert-ders ed-seed srv-seed)))
+         (cli-rdy (match ((tls/tlssansioportv2-on-hs-record port)
+                          ctx0 cfg (car sf) iv (tls/tls-span-new 13 4096) 4096)
+                    ((tls/TlsProgress pr) (tls/tlsprogressres-ctx pr))
+                    (_ (error "tls seal+open setup handshake failed"))))
+         (ap-secs (cdr sf))
+         (srv-sl (secret-slot-from-bytes (cat (car ap-secs) (cdr ap-secs))))
+         (_ck-sl (if (fx<= srv-sl 0) (error "tls seal+open server SecretSlot alloc failed") nil))
+         (srv-rdy (tls/make-tlscryptoctx
+                    2 1 0 0 (tls/tlscryptoctx-aead-limit cli-rdy)
+                    (tls/tlscryptoctx-cipher-suite-id cli-rdy) nil srv-sl ""))
+         (sp-tx (tls/tls-span-new 14 18432))
+         (sp-rx (tls/tls-span-new 15 18432))
+         (rw-w (bench-tls-seal-open-loop port cli-rdy srv-rdy pt16k sp-tx sp-rx 200 nil nil))
+         (rw-m (bench-tls-seal-open-loop port (at rw-w 0) (at rw-w 1) pt16k sp-tx sp-rx 2000 t nil))
+         ;; Sum per-iteration dt (excluding plaintext assertion, matching OpenSSL's rec_tot_ns)
+         (trw-tot (sum-ns-list (at rw-m 2) 0))
+         (rw-st (stats-map (at rw-m 2) trw-tot 2000 16384))
+         (_sc1 ((tls/tlssansioportv2-scrub-keys port) (at rw-m 0)))
+         (_sc2 ((tls/tlssansioportv2-scrub-keys port) (at rw-m 1))))
+    (cons pair-hs-st rw-st)))
+
+;; Benchmark Suite 3 live native TLS 1.3 client handshake, pair handshake, 16 KiB seal & seal+open.
 (def- bench-suite-3-tls () -> (map str any) !io
   (let* ((port (atls/acr-tls-sansio-port-v2))
          (_qual (if (not (tls/tls-sans-io-port-v2-live-p (res/Some port)))
@@ -582,14 +722,18 @@
          (wm (bench-tls-rec-loop noop-port (car ww) pt16k sp 16384 2000 t nil))
          (tw-tot (fx- (sys-time-ns) tw0))
          (wrap-st (stats-map (cdr wm) tw-tot 2000 16384))
-         (_scrub ((tls/tlssansioportv2-scrub-keys port) (car rm))))
-    (put (put (put (put (put (put (put (map) "provider" "acr_tls_sansio_v1")
-                                      "qualification_gate" "tls-sans-io-port-v2-live-p")
-                                 "cipher" "TLS_AES_128_GCM_SHA256")
-                            "kex" "X25519MLKEM768")
-                       "handshake_scope" "client_only_pin_verified")
-                  "handshake" hs-st)
-         "record_16k_seal" (put rec-st "wrapper_only_noop_aead" wrap-st))))
+         (_scrub ((tls/tlssansioportv2-scrub-keys port) (car rm)))
+         ;; 4 & 5. Full client+server PQ pair handshake + matched bidirectional 16 KiB seal+open
+         (pr-rw (bench-suite-3-pair-and-rw port iv pt16k)))
+    (put (put (put (put (put (put (put (put (put (map) "provider" "acr_tls_sansio_v1")
+                                                 "qualification_gate" "tls-sans-io-port-v2-live-p")
+                                            "cipher" "TLS_AES_128_GCM_SHA256")
+                                       "kex" "X25519MLKEM768")
+                                  "handshake_scope" "client_only_pin_verified")
+                             "handshake" hs-st)
+                        "pair_handshake" (car pr-rw))
+                   "record_16k_seal" (put rec-st "wrapper_only_noop_aead" wrap-st))
+              "record_16k_seal_open" (cdr pr-rw))))
 
 ;; Entry point: run Suites 1a, 1b, 2, 3 and emit JSON with /proc/self/smaps Rss/Pss.
 (def xa-cli-main () -> i64 (!io !fs-ro)

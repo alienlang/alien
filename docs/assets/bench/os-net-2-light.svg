@@ -7,37 +7,37 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Uniform smaps_probe Pss | Lower is better</text>
   <text x="16.0" y="72.0" font-size="13.0" font-weight="700" fill="#57606a">A. Userspace-Ring Profiles (full TCP/TLS)</text>
   <text x="16.0" y="92.0" font-size="14.5" font-weight="700" fill="#1f2328">T1-TLS-Live (v2-live-p + acr_tls_sansio)</text>
-  <text x="16.0" y="110.0" font-size="14.0" font-weight="600" fill="#0f766e">9.1 MiB Pss</text>
+  <text x="16.0" y="110.0" font-size="14.0" font-weight="600" fill="#0f766e">9.5 MiB Pss</text>
   <rect x="16.0" y="117.0" width="354.0" height="8.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="117.0" width="336.5" height="8.0" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="117.0" width="354.0" height="8.0" rx="3" fill="#0f766e"/>
   <text x="16.0" y="140.0" font-size="14.5" font-weight="700" fill="#1f2328">T1-TLS-CA (CA + Roughtime interval)</text>
-  <text x="16.0" y="158.0" font-size="14.0" font-weight="600" fill="#0f766e">9.6 MiB Pss</text>
+  <text x="16.0" y="158.0" font-size="14.0" font-weight="600" fill="#0f766e">9.3 MiB Pss</text>
   <rect x="16.0" y="165.0" width="354.0" height="8.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="165.0" width="354.0" height="8.0" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="165.0" width="347.7" height="8.0" rx="3" fill="#0f766e"/>
   <text x="16.0" y="188.0" font-size="14.5" font-weight="700" fill="#1f2328">T2-Native-DualStack (IPv4/v6 + TCP srv)</text>
-  <text x="16.0" y="206.0" font-size="14.0" font-weight="600" fill="#0f766e">5.5 MiB Pss</text>
+  <text x="16.0" y="206.0" font-size="14.0" font-weight="600" fill="#0f766e">5.2 MiB Pss</text>
   <rect x="16.0" y="213.0" width="354.0" height="8.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="213.0" width="202.4" height="8.0" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="213.0" width="194.9" height="8.0" rx="3" fill="#0f766e"/>
   <text x="16.0" y="240.0" font-size="13.0" font-weight="700" fill="#57606a">B. OS-Kernel-Socket (standalone, unranked)</text>
   <text x="16.0" y="260.0" font-size="14.5" font-weight="700" fill="#1f2328">T2-Host-v2 (boot self-test, standalone)</text>
-  <text x="16.0" y="278.0" font-size="14.0" font-weight="600" fill="#0f766e">8.9 MiB Pss</text>
+  <text x="16.0" y="278.0" font-size="14.0" font-weight="600" fill="#0f766e">8.8 MiB Pss</text>
   <rect x="16.0" y="285.0" width="354.0" height="8.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="285.0" width="335.8" height="8.0" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="285.0" width="329.7" height="8.0" rx="3" fill="#0f766e"/>
   <text x="16.0" y="308.0" font-size="14.5" font-weight="700" fill="#1f2328">Go net/http codec (post-bench, standalone)</text>
-  <text x="16.0" y="326.0" font-size="14.0" font-weight="600" fill="#0284c7">9.4 MiB Pss</text>
+  <text x="16.0" y="326.0" font-size="14.0" font-weight="600" fill="#0284c7">9.5 MiB Pss</text>
   <rect x="16.0" y="333.0" width="354.0" height="8.0" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="333.0" width="354.0" height="8.0" rx="3" fill="#0284c7"/>
   <text x="16.0" y="356.0" font-size="14.5" font-weight="700" fill="#1f2328">OpenSSL 3 BIO (post-bench, standalone)</text>
   <text x="16.0" y="374.0" font-size="14.0" font-weight="600" fill="#475569">4.3 MiB Pss</text>
   <rect x="16.0" y="381.0" width="354.0" height="8.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="381.0" width="161.4" height="8.0" rx="3" fill="#475569"/>
+  <rect x="16.0" y="381.0" width="158.4" height="8.0" rx="3" fill="#475569"/>
   <text x="16.0" y="408.0" font-size="13.0" font-weight="700" fill="#57606a">C. Wasm32 + web_net_bridge.mjs (gzip)</text>
   <text x="16.0" y="428.0" font-size="14.5" font-weight="700" fill="#1f2328">T3-Wasm-prod vs T3-Wasm-browser-v2</text>
-  <text x="16.0" y="446.0" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">206.2 KiB</tspan> vs <tspan font-weight="600" fill="#0284c7">194.1 KiB</tspan></text>
+  <text x="16.0" y="446.0" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">203.6 KiB</tspan> vs <tspan font-weight="600" fill="#0284c7">191.5 KiB</tspan></text>
   <rect x="16.0" y="453.0" width="354.0" height="7.5" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="453.0" width="354.0" height="7.5" rx="3" fill="#0f766e"/>
   <rect x="16.0" y="463.0" width="354.0" height="7.5" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="463.0" width="333.3" height="7.5" rx="3" fill="#0284c7"/>
+  <rect x="16.0" y="463.0" width="333.0" height="7.5" rx="3" fill="#0284c7"/>
   <rect x="16.0" y="498.0" width="354.0" height="32.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="519.0" text-anchor="middle" font-size="13.0" font-weight="700" fill="#0f766e">All binaries probed via smaps_probe (Sec 8.1)</text>
 </svg>
