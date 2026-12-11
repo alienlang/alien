@@ -105448,9 +105448,10 @@ static int rt_cuda_flash_try_dispatch(RtState *st, const char *verb, char **toks
     if (!rt_cuda_flash_validate(s, shape, bwd, va, errcode, errbuf, errsz) ||
         !rt_cuda_flash_prepare(st, errcode, errbuf, errsz) ||
         !rt_cuda_flash_capture_slots(st, handles, nslots, errcode, errbuf, errsz)) return -1;
-    /* A forward overwrites O / LSE / norm: a delta recorded in any of those slots is stale. */
-    for (int i = 0; !bwd && i < RT_FLASH_NSLOTS; ++i)
-        if (s[i] && rt_cuda_flash_writes(false, i)) s[i]->flash_delta_ready = 0;
+    /* Every slot this launch writes (forward: O / LSE / norm; backward: dQ / dK / dV) loses a delta recorded in it.
+     * The backward's own delta slot is cleared (non-accum) or checked (accum) by the backward itself. */
+    for (int i = 0; i < RT_FLASH_NSLOTS; ++i)
+        if (s[i] && i != RT_FLASH_DELTA && rt_cuda_flash_writes(bwd, i)) s[i]->flash_delta_ready = 0;
     bool ok = training ? (ieee_fwd    ? rt_cuda_flash_ieee_fwd(st, s, shape, errcode, errbuf, errsz)
                           : train_fwd ? rt_cuda_flash_train_fwd(st, s, shape, errcode, errbuf, errsz)
                                       : rt_cuda_flash_train_bwd(st, s, shape, ieee_bwd, errcode, errbuf, errsz))

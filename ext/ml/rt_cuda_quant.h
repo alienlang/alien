@@ -1013,6 +1013,17 @@ static bool rt_quant_extent(const RtSlot *slot, uint64_t items) {
     return slot && slot->is_cuda && slot->dev_ptr && (uint64_t)slot->numel == items;
 }
 
+static bool rt_quant_ptr_overlap(CUdeviceptr a0, uint64_t ab, CUdeviceptr b0, uint64_t bb) {
+    if (!a0 || !b0 || ab == 0 || bb == 0) return false;
+    return (a0 <= b0) ? ((uint64_t)(b0 - a0) < ab) : ((uint64_t)(a0 - b0) < bb);
+}
+
+static bool rt_quant_overlap(const RtSlot *a, uint64_t na, const RtSlot *b, uint64_t nb) {
+    if (!a || !b || na == 0 || nb == 0) return false;
+    return rt_quant_ptr_overlap(a->dev_ptr, na * (uint64_t)rt_dtype_size(a->dtype),
+                                b->dev_ptr, nb * (uint64_t)rt_dtype_size(b->dtype));
+}
+
 static bool rt_quant_f32_slot(const RtSlot *slot, uint64_t items) {
     return rt_quant_extent(slot, items) && slot->dtype == DT_F32;
 }
@@ -1064,10 +1075,17 @@ static int rt_quant_pack(RtState *st, RtQuantOp op, char **arg, int count,
     RtSlot *packed = rt_ext_slot(st, arg[1]);
     RtSlot *scale = rt_ext_slot(st, arg[2]);
     RtSlot *zero = w4 ? rt_ext_slot(st, arg[3]) : NULL;
+    uint64_t pitems = w4 ? weights / 8 : weights;
     if (!rt_quant_float_slot(input, weights) ||
-        !rt_quant_packed_slot(packed, w4 ? weights / 8 : weights, w4) ||
-        !rt_quant_f32_slot(scale, metadata) || input == scale ||
-        (w4 && (!rt_quant_f32_slot(zero, metadata) || zero == scale || zero == input))) {
+        !rt_quant_packed_slot(packed, pitems, w4) ||
+        !rt_quant_f32_slot(scale, metadata) ||
+        rt_quant_overlap(packed, pitems, input, weights) ||
+        rt_quant_overlap(scale, metadata, input, weights) ||
+        rt_quant_overlap(packed, pitems, scale, metadata) ||
+        (w4 && (!rt_quant_f32_slot(zero, metadata) ||
+                rt_quant_overlap(zero, metadata, input, weights) ||
+                rt_quant_overlap(zero, metadata, packed, pitems) ||
+                rt_quant_overlap(zero, metadata, scale, metadata)))) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "%s needs distinct CUDA slots with matching dtype and element counts",
                  rt_quant_ops[op].verb);
@@ -1170,13 +1188,21 @@ static int rt_quant_linear(RtState *st, RtQuantOp op, char **arg, int count,
     RtSlot *zero = w4 ? rt_ext_slot(st, arg[3]) : NULL;
     RtSlot *out = rt_ext_slot(st, arg[out_arg]);
     CUdeviceptr bias, residual;
+    uint64_t pitems = w4 ? weights / 8 : weights;
+    uint64_t out_bytes = outputs * 4u;
     if (!rt_quant_float_slot(x, (uint64_t)m * k) ||
-        !rt_quant_packed_slot(packed, w4 ? weights / 8 : weights, w4) ||
+        !rt_quant_packed_slot(packed, pitems, w4) ||
         !rt_quant_f32_slot(scale, metadata) ||
         (w4 && !rt_quant_f32_slot(zero, metadata)) ||
-        !rt_quant_f32_slot(out, outputs) || out == x || out == scale || out == zero ||
-        !rt_quant_optional(st, arg[epilogue], n, &bias) || out->dev_ptr == bias ||
-        !rt_quant_optional(st, arg[epilogue + 1], outputs, &residual)) {
+        !rt_quant_f32_slot(out, outputs) ||
+        rt_quant_overlap(out, outputs, x, (uint64_t)m * k) ||
+        rt_quant_overlap(out, outputs, packed, pitems) ||
+        rt_quant_overlap(out, outputs, scale, metadata) ||
+        (w4 && rt_quant_overlap(out, outputs, zero, metadata)) ||
+        !rt_quant_optional(st, arg[epilogue], n, &bias) ||
+        rt_quant_ptr_overlap(out->dev_ptr, out_bytes, bias, (uint64_t)n * 4u) ||
+        !rt_quant_optional(st, arg[epilogue + 1], outputs, &residual) ||
+        (residual && residual != out->dev_ptr && rt_quant_ptr_overlap(out->dev_ptr, out_bytes, residual, out_bytes))) {
         strcpy(errcode, "ERR_INVALID_ARG");
         snprintf(errbuf, errsz, "%s needs CUDA slots with matching dtype, element counts, and no output alias except residual",
                  rt_quant_ops[op].verb);
