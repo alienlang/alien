@@ -3647,6 +3647,12 @@
     (vec "OsNetTlsNativeExtracted" 'extracted "bench/verify/os/OsNetTlsNativeExtracted.lean" "lib/os_net_tls_access.aln"
          (rv-os-net-tls-access-roots))
     (vec "OsNetTlsNativeSafety" 'proof "bench/verify/os/OsNetTlsNativeSafety.lean" nil nil)
+    (vec "OsNetQuicExtracted" 'extracted "bench/verify/os/OsNetQuicExtracted.lean" "lib/os_net_quic_access.aln"
+         (rv-os-net-quic-access-roots))
+    (vec "OsNetQuicSafety" 'proof "bench/verify/os/OsNetQuicSafety.lean" nil nil)
+    (vec "OsNetH3Extracted" 'extracted "bench/verify/os/OsNetH3Extracted.lean" "lib/os_net_h3_access.aln"
+         (rv-os-net-h3-access-roots))
+    (vec "OsNetH3Safety" 'proof "bench/verify/os/OsNetH3Safety.lean" nil nil)
     (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
@@ -3926,6 +3932,34 @@
        "os-net-tls-chain-time-ok,os-net-tls-cert-interval-ok,os-net-tls-ku-order-ok,"
        "os-net-tls-tx-drain-ok,os-net-tls-tx-homogeneous-ok,os-net-tls-scrub-ok,"
        "os-net-tls-abort-scrub-ok,os-net-tls-alert-post-ok"))
+
+;; alien-lean roots of OsNetQuicExtracted: all 36 pure functions of the zero-import AlienNet v3 QUIC v1 client kernel
+;; lib/os_net_quic_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+(def rv-os-net-quic-access-roots ()
+  (cat "os-net-quic-flag-p,os-net-quic-space-ok,os-net-quic-state-ok,os-net-quic-pn-valid-p,"
+       "os-net-quic-pn-reconstruct,os-net-quic-replay-ok,os-net-quic-pn-replay-ok,"
+       "os-net-quic-spin-zero-ok,os-net-quic-initial-tx-ok,os-net-quic-pre-verified-ok,"
+       "os-net-quic-client-tx-budget-ok,os-net-quic-flow-ok,os-net-quic-flow-mono-ok,"
+       "os-net-quic-max-streams-ok,os-net-quic-final-size-ok,os-net-quic-pto-ok,"
+       "os-net-quic-path-ok,os-net-quic-aead-limit-ok,os-net-quic-aead-fail-ok,"
+       "os-net-quic-aead-fail-inc,os-net-quic-tx-auth-ok,os-net-quic-close-emit-ok,"
+       "os-net-quic-post-ok,os-net-quic-stream-admit-ok,os-net-quic-uni-admit-ok,"
+       "os-net-quic-retry-ok,os-net-quic-retry-tp-ok,os-net-quic-vn-ok,"
+       "os-net-quic-stateless-reset-ok,os-net-quic-cur-commit-ok,os-net-quic-prev-commit-ok,"
+       "os-net-quic-ku-commit-ok,os-net-quic-rx-ku-dispatch,os-net-quic-peer-tx-ku-required-p,"
+       "os-net-quic-local-tx-ku-ok,os-net-quic-prev-key-retain-ok"))
+
+;; alien-lean roots of OsNetH3Extracted: all 23 pure functions of the zero-import AlienNet v3 HTTP/3 & QPACK kernel
+;; lib/os_net_h3_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+(def rv-os-net-h3-access-roots ()
+  (cat "os-net-h3-flag-p,os-net-h3-vlq-limbs-ok,os-net-h3-vlq-proj-len,os-net-h3-vlq-len-ok,"
+       "os-net-h3-vlq-proj-stream-id,os-net-h3-vlq-id-ok,os-net-h3-vlq-proj-goaway,"
+       "os-net-h3-vlq-proj-type,os-net-h3-vlq-frame-type-proj,os-net-h3-settings-key-eq,"
+       "os-net-h3-uni-stream-ok,os-net-h3-uni-close-ok,os-net-h3-crit-uni-ok,"
+       "os-net-h3-goaway-ok,os-net-h3-goaway-step-ok,os-net-h3-goaway-admit-ok,"
+       "os-net-h3-qpack-prefix-ok,os-net-h3-qpack-static-ok,os-net-h3-settings-key-forbidden-p,"
+       "os-net-h3-settings-ok,os-net-h3-frame-reserved-acc-p,os-net-h3-frame-allowed-ok,"
+       "os-net-h3-k7-credit-ok"))
 
 ;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
 ;; decision kernel lib/os_net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
@@ -9563,6 +9597,10 @@
     ((equal label "OsNetTcpSrvSafety.lean") (list "Init" "AlienPrelude" "OsNetTcpSrvExtracted"))
     ((equal label "OsNetTlsNativeExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetTlsNativeSafety.lean") (list "Init" "AlienPrelude" "OsNetTlsNativeExtracted"))
+    ((equal label "OsNetQuicExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetQuicSafety.lean") (list "Init" "AlienPrelude" "OsNetQuicExtracted"))
+    ((equal label "OsNetH3Extracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetH3Safety.lean") (list "Init" "AlienPrelude" "OsNetH3Extracted"))
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
@@ -10742,6 +10780,31 @@
              "TL6_state_step_monotonic_and_no_terminal_resurrection"
              "TL7_mandatory_key_scrub_and_zero_wire_alert_on_abort"
              "TL8_alert_post_requires_orderly_close_auth_cut")))
+    ((equal label "OsNetQuicSafety.lean")
+     (rv-prefix-names "OsNetQuicSafety."
+       (list "Q1a_pn_reconstruct_bounds_and_exhaustion"
+             "Q1b_replay_window_rejects_exhausted_duplicate_and_stale"
+             "Q2_client_initial_padding_pre_verified_budget_and_spin_zero"
+             "Q3_flow_control_max_streams_and_final_size"
+             "Q4_rfc9002_pto_ceiling_and_probe_cap"
+             "Q5_k4_exact_peer_path_lock"
+             "Q6_zero_post_revocation_emission_and_orderly_close_auth"
+             "Q7a_bounded_stream_concurrency_and_uni_caps"
+             "Q7b_retry_vn_and_stateless_reset_guards"
+             "Q8a_three_ordering_guards_and_prev_cur_separation"
+             "Q8b_moving_window_rx_ku_dispatch_and_opposite_phase_interior_reject"
+             "Q8c_peer_tx_ku_local_tx_ku_prev_retain_and_aead_lifetime_ledger")))
+    ((equal label "OsNetH3Safety.lean")
+     (rv-prefix-names "OsNetH3Safety."
+       (list "H3_1a_vlq_len_and_stream_id_bounds"
+             "H3_1b_settings_key_split_limb_identity_no_collapse"
+             "H3_1c_frame_type_proj_known_vs_unknown_sentinel"
+             "H3_2_qpack_static_only_non_huffman"
+             "H3_3_singleton_critical_uni_stream_and_unknown_cap"
+             "H3_4_reserved_h2_and_push_promise_refusal_and_stream_frame_admission"
+             "H3_5a_settings_first_frame_no_dup_no_h2_forbidden"
+             "H3_5b_goaway_monotonic_and_admit_bound"
+             "H3_6_k7_dual_retirement_credit_hold")))
     ((equal label "OsNetWlSafety.lean")
      (rv-prefix-names "OsNetWlSafety." (rv-os-wl-safety-stems)))
     ((equal label "OsNetWlObligations.lean")
