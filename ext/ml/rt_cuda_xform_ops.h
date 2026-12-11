@@ -50,7 +50,8 @@
  *       and 4 BMM + softmax_bwd + permute (bwd)
  *   XFORM_EMBED_FWD table ids pos_table out N D S ids_ld pos_ptr [V P]
  *   XFORM_EMBED_BWD dout ids dtable N D S ids_ld accum [V]
- *       V / P = table rows (omitted or 0: rows left in the slot after the offset)
+ *       V / P = table rows (omitted or 0: rows left in the slot after the offset); under SET_DETERMINISTIC 1
+ *       EMBED_BWD sums every dtable element in ascending token order (no atomics: bit-identical run to run)
  *   XFORM_POS_ADVANCE pos inc | XFORM_POS_SET pos value     GPU-resident decode position
  *   XFORM_OPT_BEGIN state lr b1 b2 | XFORM_GRAD_SUMSQ grad n state
  *   XFORM_ADAMW param grad m v shadow n state lr b1 b2 eps wd max_norm
@@ -22617,6 +22618,783 @@ static const char RT_CUDA_XFORM_PTX[] =
 #undef XF_FAST_WARP_SUM
 #undef XF_FAST_SHFL_ADD
 
+/* SET_DETERMINISTIC embedding backward (RT_CUDA_XFORM_DET_PTX): a separate module, so the atomic kernel table
+ * and the pinned RT_CUDA_XFORM_PTX image stay untouched. Generated with nvcc 12.8 -arch=sm_80 -ptx -O3 -I<shim dir>
+ * (the shim cuda_runtime.h above) from the source below, ".version" pinned to 7.0 with the module header comments
+ * dropped; ptxas 12.8 and 13.0 report 0 bytes stack and spill on sm_80 and sm_90.
+
+// Alien-ML deterministic embedding backward (CUDA C reference source for RT_CUDA_XFORM_DET_PTX).
+// Regenerate: nvcc -arch=sm_80 -ptx -O3 -I<shim dir> xform_det.cu (shim: the cuda_runtime.h of RT_CUDA_XFORM_PTX),
+// pin ".version 7.0", drop the module header comments.
+
+typedef long long i64;
+
+__device__ __forceinline__ float bf2f(unsigned short u) { return __uint_as_float(((unsigned)u) << 16); }
+__device__ __forceinline__ float ldf(const void *p, i64 i, int bf) {
+    return bf ? bf2f(((const unsigned short *)p)[i]) : ((const float *)p)[i];
+}
+__device__ __forceinline__ i64 ldi(const void *p, i64 i, int is64) {
+    return is64 ? ((const i64 *)p)[i] : (i64)((const int *)p)[i];
+}
+__device__ __forceinline__ int dtb(int dt, int bit) { return (dt >> bit) & 1; }
+__device__ __forceinline__ unsigned xd_ballot(int pred) {
+    unsigned m;
+    asm volatile("{ .reg .pred p; setp.ne.s32 p, %1, 0; vote.sync.ballot.b32 %0, p, 0xffffffff; }"
+                 : "=r"(m) : "r"(pred));
+    return m;
+}
+__device__ __forceinline__ int xd_popc(unsigned x) {
+    int r;
+    asm("popc.b32 %0, %1;" : "=r"(r) : "r"(x));
+    return r;
+}
+
+// XFORM_EMBED_BWD under SET_DETERMINISTIC: dtable[ids[n]] += dout[n] with every element summed in ascending n
+// (no atomics), so the gradient is bit-identical run to run. Grid (ceil(D / 128), min(ceil(V / 32), 65535)),
+// 128 threads. A CTA owns dtable rows [v0, v0 + 32) (grid-stride over V) x columns [c0, c0 + 128): it scans the
+// N ids in 128-id chunks, compacts the matching (n, row) pairs in index order through warp ballots, and each
+// thread adds dout[n, c] of its own column into a shared accumulator row (one owner per element, fixed order).
+// Rows that matched are then added to dtable once; rows without a match stay untouched, as with the atomic
+// kernel. dt bits: 0 dout (bf16), 1 ids (i64).
+extern "C" __global__ void __launch_bounds__(128)
+alien_xf_embed_bwd_det(const void *dout, const void *ids, float *dtable, int N, int D, int S, int ids_ld, int V,
+                       int dt) {
+    __shared__ float acc[32][128];
+    __shared__ int lst_n[128];
+    __shared__ int lst_r[128];
+    __shared__ int wcnt[4];
+    __shared__ int hit[32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int c = blockIdx.x * 128 + tid;
+    for (int v0 = blockIdx.y * 32; v0 < V; v0 += gridDim.y * 32) {
+        for (int r = 0; r < 32; ++r) acc[r][tid] = 0.f;
+        if (tid < 32) hit[tid] = 0;
+        for (int n0 = 0; n0 < N; n0 += 128) {
+            const int n = n0 + tid;
+            int r = -1;
+            if (n < N) {
+                const int b = n / S, s = n - b * S;
+                const i64 tok = ldi(ids, (i64)b * ids_ld + s, dtb(dt, 1));
+                if (tok >= v0 && tok < v0 + 32 && tok < V) r = (int)(tok - v0);
+            }
+            const unsigned m = xd_ballot(r >= 0);
+            __syncthreads();  // the previous chunk's list and counts are no longer read
+            if (lane == 0) wcnt[warp] = xd_popc(m);
+            __syncthreads();
+            int base = 0;
+            for (int w = 0; w < warp; ++w) base += wcnt[w];
+            const int tot = wcnt[0] + wcnt[1] + wcnt[2] + wcnt[3];
+            if (r >= 0) {
+                const int pos = base + xd_popc(m & ((1u << lane) - 1u));
+                lst_n[pos] = n;
+                lst_r[pos] = r;
+            }
+            __syncthreads();
+            if (c < D) {
+                for (int i = 0; i < tot; ++i) acc[lst_r[i]][tid] += ldf(dout, (i64)lst_n[i] * D + c, dtb(dt, 0));
+            }
+            if (tid == 0) {
+                for (int i = 0; i < tot; ++i) hit[lst_r[i]] = 1;
+            }
+        }
+        __syncthreads();
+        if (c < D) {
+            for (int r = 0; r < 32; ++r)
+                if (hit[r]) dtable[(i64)(v0 + r) * D + c] += acc[r][tid];
+        }
+        __syncthreads();  // acc / hit are reset for the next row block
+    }
+}
+*/
+static const char RT_CUDA_XFORM_DET_PTX[] =
+    ".version 7.0\n"
+    ".target sm_80\n"
+    ".address_size 64\n"
+    ".visible .entry alien_xf_embed_bwd_det(\n"
+    "  .param .u64 alien_xf_embed_bwd_det_param_0,\n"
+    "  .param .u64 alien_xf_embed_bwd_det_param_1,\n"
+    "  .param .u64 alien_xf_embed_bwd_det_param_2,\n"
+    "  .param .u32 alien_xf_embed_bwd_det_param_3,\n"
+    "  .param .u32 alien_xf_embed_bwd_det_param_4,\n"
+    "  .param .u32 alien_xf_embed_bwd_det_param_5,\n"
+    "  .param .u32 alien_xf_embed_bwd_det_param_6,\n"
+    "  .param .u32 alien_xf_embed_bwd_det_param_7,\n"
+    "  .param .u32 alien_xf_embed_bwd_det_param_8\n"
+    ")\n"
+    ".maxntid 128, 1, 1\n"
+    "{\n"
+    "  .reg .pred   %p<53>;\n"
+    "  .reg .f32   %f<67>;\n"
+    "  .reg .b32   %r<347>;\n"
+    "  .reg .b64   %rd<133>;\n"
+    "  .shared .align 4 .b8 _ZZ22alien_xf_embed_bwd_detE3acc[16384];\n"
+    "  .shared .align 4 .b8 _ZZ22alien_xf_embed_bwd_detE5lst_n[512];\n"
+    "  .shared .align 4 .b8 _ZZ22alien_xf_embed_bwd_detE5lst_r[512];\n"
+    "  .shared .align 4 .b8 _ZZ22alien_xf_embed_bwd_detE4wcnt[16];\n"
+    "  .shared .align 4 .b8 _ZZ22alien_xf_embed_bwd_detE3hit[128];\n"
+    "  ld.param.u64   %rd13, [alien_xf_embed_bwd_det_param_0];\n"
+    "  ld.param.u64   %rd14, [alien_xf_embed_bwd_det_param_1];\n"
+    "  ld.param.u64   %rd15, [alien_xf_embed_bwd_det_param_2];\n"
+    "  ld.param.u32   %r70, [alien_xf_embed_bwd_det_param_3];\n"
+    "  ld.param.u32   %r71, [alien_xf_embed_bwd_det_param_4];\n"
+    "  ld.param.u32   %r72, [alien_xf_embed_bwd_det_param_5];\n"
+    "  ld.param.u32   %r73, [alien_xf_embed_bwd_det_param_6];\n"
+    "  ld.param.u32   %r74, [alien_xf_embed_bwd_det_param_7];\n"
+    "  ld.param.u32   %r75, [alien_xf_embed_bwd_det_param_8];\n"
+    "  cvta.to.global.u64   %rd1, %rd13;\n"
+    "  cvta.to.global.u64   %rd2, %rd14;\n"
+    "  cvta.to.global.u64   %rd3, %rd15;\n"
+    "  mov.u32 %r76, %tid.x;\n"
+    "  and.b32    %r2, %r76, 31;\n"
+    "  mov.u32 %r79, %ctaid.x;\n"
+    "  shl.b32   %r85, %r79, 7;\n"
+    "  add.s32   %r3, %r85, %r76;\n"
+    "  mov.u32 %r83, %ctaid.y;\n"
+    "  shl.b32   %r326, %r83, 5;\n"
+    "  setp.ge.s32   %p1, %r326, %r74;\n"
+    "  @%p1 bra   $L__BB0_68;\n"
+    "  shr.s32   %r86, %r76, 5;\n"
+    "  cvt.s64.s32   %rd4, %r74;\n"
+    "  shl.b32   %r87, %r86, 2;\n"
+    "  mov.u32   %r88, _ZZ22alien_xf_embed_bwd_detE4wcnt;\n"
+    "  add.s32   %r5, %r88, %r87;\n"
+    "  mov.u32   %r89, -1;\n"
+    "  shl.b32   %r90, %r89, %r2;\n"
+    "  not.b32   %r6, %r90;\n"
+    "  cvt.s64.s32   %rd5, %r71;\n"
+    "  cvt.s64.s32   %rd6, %r3;\n"
+    "  and.b32    %r7, %r75, 1;\n"
+    "  max.s32   %r91, %r86, 1;\n"
+    "  add.s32   %r8, %r91, -1;\n"
+    "  and.b32    %r9, %r91, 3;\n"
+    "  sub.s32   %r10, %r91, %r9;\n"
+    "  mov.u32 %r323, %nctaid.y;\n"
+    "  shl.b32   %r325, %r323, 5;\n"
+    "$L__BB0_2:\n"
+    "  shl.b32   %r92, %r76, 2;\n"
+    "  mov.u32   %r93, _ZZ22alien_xf_embed_bwd_detE3acc;\n"
+    "  add.s32   %r94, %r93, %r92;\n"
+    "  mov.u32   %r95, 0;\n"
+    "  st.shared.u32   [%r94], %r95;\n"
+    "  st.shared.u32   [%r94+512], %r95;\n"
+    "  st.shared.u32   [%r94+1024], %r95;\n"
+    "  st.shared.u32   [%r94+1536], %r95;\n"
+    "  st.shared.u32   [%r94+2048], %r95;\n"
+    "  st.shared.u32   [%r94+2560], %r95;\n"
+    "  st.shared.u32   [%r94+3072], %r95;\n"
+    "  st.shared.u32   [%r94+3584], %r95;\n"
+    "  st.shared.u32   [%r94+4096], %r95;\n"
+    "  st.shared.u32   [%r94+4608], %r95;\n"
+    "  st.shared.u32   [%r94+5120], %r95;\n"
+    "  st.shared.u32   [%r94+5632], %r95;\n"
+    "  st.shared.u32   [%r94+6144], %r95;\n"
+    "  st.shared.u32   [%r94+6656], %r95;\n"
+    "  st.shared.u32   [%r94+7168], %r95;\n"
+    "  st.shared.u32   [%r94+7680], %r95;\n"
+    "  st.shared.u32   [%r94+8192], %r95;\n"
+    "  st.shared.u32   [%r94+8704], %r95;\n"
+    "  st.shared.u32   [%r94+9216], %r95;\n"
+    "  st.shared.u32   [%r94+9728], %r95;\n"
+    "  st.shared.u32   [%r94+10240], %r95;\n"
+    "  st.shared.u32   [%r94+10752], %r95;\n"
+    "  st.shared.u32   [%r94+11264], %r95;\n"
+    "  st.shared.u32   [%r94+11776], %r95;\n"
+    "  st.shared.u32   [%r94+12288], %r95;\n"
+    "  st.shared.u32   [%r94+12800], %r95;\n"
+    "  st.shared.u32   [%r94+13312], %r95;\n"
+    "  st.shared.u32   [%r94+13824], %r95;\n"
+    "  st.shared.u32   [%r94+14336], %r95;\n"
+    "  st.shared.u32   [%r94+14848], %r95;\n"
+    "  st.shared.u32   [%r94+15360], %r95;\n"
+    "  st.shared.u32   [%r94+15872], %r95;\n"
+    "  setp.gt.s32   %p2, %r76, 31;\n"
+    "  @%p2 bra   $L__BB0_4;\n"
+    "  mov.u32   %r97, _ZZ22alien_xf_embed_bwd_detE3hit;\n"
+    "  add.s32   %r98, %r97, %r92;\n"
+    "  st.shared.u32   [%r98], %r95;\n"
+    "$L__BB0_4:\n"
+    "  setp.lt.s32   %p3, %r70, 1;\n"
+    "  @%p3 bra   $L__BB0_48;\n"
+    "  cvt.s64.s32   %rd7, %r326;\n"
+    "  add.s32   %r101, %r326, 32;\n"
+    "  cvt.s64.s32   %rd8, %r101;\n"
+    "  mov.u32   %r327, 0;\n"
+    "$L__BB0_6:\n"
+    "  add.s32   %r13, %r327, %r76;\n"
+    "  setp.ge.s32   %p4, %r13, %r70;\n"
+    "  mov.u32   %r328, -1;\n"
+    "  @%p4 bra   $L__BB0_11;\n"
+    "  and.b32    %r103, %r75, 2;\n"
+    "  setp.eq.s32   %p5, %r103, 0;\n"
+    "  div.s32   %r104, %r13, %r72;\n"
+    "  mul.lo.s32   %r105, %r104, %r72;\n"
+    "  sub.s32   %r106, %r13, %r105;\n"
+    "  mul.wide.s32   %rd16, %r104, %r73;\n"
+    "  cvt.s64.s32   %rd17, %r106;\n"
+    "  add.s64   %rd9, %rd16, %rd17;\n"
+    "  @%p5 bra   $L__BB0_9;\n"
+    "  bra.uni   $L__BB0_8;\n"
+    "$L__BB0_9:\n"
+    "  shl.b64   %rd20, %rd9, 2;\n"
+    "  add.s64   %rd21, %rd2, %rd20;\n"
+    "  ld.global.s32   %rd132, [%rd21];\n"
+    "  bra.uni   $L__BB0_10;\n"
+    "$L__BB0_8:\n"
+    "  shl.b64   %rd18, %rd9, 3;\n"
+    "  add.s64   %rd19, %rd2, %rd18;\n"
+    "  ld.global.u64   %rd132, [%rd19];\n"
+    "$L__BB0_10:\n"
+    "  setp.lt.s64   %p6, %rd132, %rd8;\n"
+    "  setp.ge.s64   %p7, %rd132, %rd7;\n"
+    "  and.pred    %p8, %p6, %p7;\n"
+    "  setp.lt.s64   %p9, %rd132, %rd4;\n"
+    "  and.pred    %p10, %p9, %p8;\n"
+    "  cvt.u32.u64   %r107, %rd132;\n"
+    "  sub.s32   %r108, %r107, %r326;\n"
+    "  selp.b32   %r328, %r108, -1, %p10;\n"
+    "$L__BB0_11:\n"
+    "  shr.u32   %r111, %r328, 31;\n"
+    "  xor.b32    %r110, %r111, 1;\n"
+    "  { .reg .pred p; setp.ne.s32 p, %r110, 0; vote.sync.ballot.b32 %r109, p, 0xffffffff; }\n"
+    "  bar.sync 0;\n"
+    "  setp.ne.s32   %p11, %r2, 0;\n"
+    "  @%p11 bra   $L__BB0_13;\n"
+    "  popc.b32 %r112, %r109;\n"
+    "  st.shared.u32   [%r5], %r112;\n"
+    "$L__BB0_13:\n"
+    "  setp.lt.s32   %p12, %r76, 32;\n"
+    "  bar.sync 0;\n"
+    "  mov.u32   %r336, 0;\n"
+    "  @%p12 bra   $L__BB0_21;\n"
+    "  setp.lt.u32   %p13, %r8, 3;\n"
+    "  mov.u32   %r334, 0;\n"
+    "  mov.u32   %r336, %r334;\n"
+    "  @%p13 bra   $L__BB0_17;\n"
+    "  mov.u32   %r334, 0;\n"
+    "  mov.u32   %r329, %r88;\n"
+    "  mov.u32   %r332, %r10;\n"
+    "$L__BB0_16:\n"
+    "  ld.shared.u32   %r121, [%r329];\n"
+    "  add.s32   %r122, %r121, %r336;\n"
+    "  ld.shared.u32   %r123, [%r329+4];\n"
+    "  add.s32   %r124, %r123, %r122;\n"
+    "  ld.shared.u32   %r125, [%r329+8];\n"
+    "  add.s32   %r126, %r125, %r124;\n"
+    "  ld.shared.u32   %r127, [%r329+12];\n"
+    "  add.s32   %r336, %r127, %r126;\n"
+    "  add.s32   %r334, %r334, 4;\n"
+    "  add.s32   %r329, %r329, 16;\n"
+    "  add.s32   %r332, %r332, -4;\n"
+    "  setp.ne.s32   %p14, %r332, 0;\n"
+    "  @%p14 bra   $L__BB0_16;\n"
+    "$L__BB0_17:\n"
+    "  setp.eq.s32   %p15, %r9, 0;\n"
+    "  @%p15 bra   $L__BB0_21;\n"
+    "  setp.eq.s32   %p16, %r9, 1;\n"
+    "  shl.b32   %r128, %r334, 2;\n"
+    "  add.s32   %r28, %r88, %r128;\n"
+    "  ld.shared.u32   %r130, [%r28];\n"
+    "  add.s32   %r336, %r130, %r336;\n"
+    "  @%p16 bra   $L__BB0_21;\n"
+    "  setp.eq.s32   %p17, %r9, 2;\n"
+    "  ld.shared.u32   %r131, [%r28+4];\n"
+    "  add.s32   %r336, %r131, %r336;\n"
+    "  @%p17 bra   $L__BB0_21;\n"
+    "  ld.shared.u32   %r132, [%r28+8];\n"
+    "  add.s32   %r336, %r132, %r336;\n"
+    "$L__BB0_21:\n"
+    "  ld.shared.u32   %r33, [_ZZ22alien_xf_embed_bwd_detE4wcnt+4];\n"
+    "  ld.shared.u32   %r34, [_ZZ22alien_xf_embed_bwd_detE4wcnt];\n"
+    "  add.s32   %r133, %r33, %r34;\n"
+    "  ld.shared.u32   %r35, [_ZZ22alien_xf_embed_bwd_detE4wcnt+8];\n"
+    "  add.s32   %r134, %r133, %r35;\n"
+    "  ld.shared.u32   %r36, [_ZZ22alien_xf_embed_bwd_detE4wcnt+12];\n"
+    "  add.s32   %r37, %r134, %r36;\n"
+    "  setp.lt.s32   %p18, %r328, 0;\n"
+    "  @%p18 bra   $L__BB0_23;\n"
+    "  and.b32    %r136, %r109, %r6;\n"
+    "  popc.b32 %r135, %r136;\n"
+    "  add.s32   %r137, %r135, %r336;\n"
+    "  shl.b32   %r138, %r137, 2;\n"
+    "  mov.u32   %r139, _ZZ22alien_xf_embed_bwd_detE5lst_n;\n"
+    "  add.s32   %r140, %r139, %r138;\n"
+    "  st.shared.u32   [%r140], %r13;\n"
+    "  mov.u32   %r141, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r142, %r141, %r138;\n"
+    "  st.shared.u32   [%r142], %r328;\n"
+    "$L__BB0_23:\n"
+    "  setp.ge.s32   %p19, %r3, %r71;\n"
+    "  bar.sync 0;\n"
+    "  setp.lt.s32   %p20, %r37, 1;\n"
+    "  or.pred    %p21, %p19, %p20;\n"
+    "  @%p21 bra   $L__BB0_39;\n"
+    "  setp.eq.s32   %p22, %r7, 0;\n"
+    "  add.s32   %r38, %r37, -1;\n"
+    "  and.b32    %r39, %r37, 3;\n"
+    "  @%p22 bra   $L__BB0_32;\n"
+    "  bra.uni   $L__BB0_25;\n"
+    "$L__BB0_32:\n"
+    "  setp.lt.u32   %p28, %r38, 3;\n"
+    "  mov.u32   %r342, 0;\n"
+    "  @%p28 bra   $L__BB0_35;\n"
+    "  sub.s32   %r341, %r37, %r39;\n"
+    "  mov.u32   %r342, 0;\n"
+    "$L__BB0_34:\n"
+    "  shl.b32   %r208, %r342, 2;\n"
+    "  mov.u32   %r209, _ZZ22alien_xf_embed_bwd_detE5lst_n;\n"
+    "  add.s32   %r210, %r209, %r208;\n"
+    "  ld.shared.s32   %rd57, [%r210];\n"
+    "  mul.lo.s64   %rd58, %rd57, %rd5;\n"
+    "  add.s64   %rd59, %rd58, %rd6;\n"
+    "  shl.b64   %rd60, %rd59, 2;\n"
+    "  add.s64   %rd61, %rd1, %rd60;\n"
+    "  mov.u32   %r211, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r212, %r211, %r208;\n"
+    "  ld.shared.u32   %r213, [%r212];\n"
+    "  shl.b32   %r214, %r213, 9;\n"
+    "  add.s32   %r216, %r93, %r214;\n"
+    "  add.s32   %r218, %r216, %r92;\n"
+    "  ld.shared.f32   %f22, [%r218];\n"
+    "  ld.global.f32   %f23, [%rd61];\n"
+    "  add.f32   %f24, %f23, %f22;\n"
+    "  st.shared.f32   [%r218], %f24;\n"
+    "  ld.shared.s32   %rd62, [%r210+4];\n"
+    "  mul.lo.s64   %rd63, %rd62, %rd5;\n"
+    "  add.s64   %rd64, %rd63, %rd6;\n"
+    "  shl.b64   %rd65, %rd64, 2;\n"
+    "  add.s64   %rd66, %rd1, %rd65;\n"
+    "  ld.shared.u32   %r219, [%r212+4];\n"
+    "  shl.b32   %r220, %r219, 9;\n"
+    "  add.s32   %r221, %r93, %r220;\n"
+    "  add.s32   %r222, %r221, %r92;\n"
+    "  ld.shared.f32   %f25, [%r222];\n"
+    "  ld.global.f32   %f26, [%rd66];\n"
+    "  add.f32   %f27, %f26, %f25;\n"
+    "  st.shared.f32   [%r222], %f27;\n"
+    "  ld.shared.s32   %rd67, [%r210+8];\n"
+    "  mul.lo.s64   %rd68, %rd67, %rd5;\n"
+    "  add.s64   %rd69, %rd68, %rd6;\n"
+    "  shl.b64   %rd70, %rd69, 2;\n"
+    "  add.s64   %rd71, %rd1, %rd70;\n"
+    "  ld.shared.u32   %r223, [%r212+8];\n"
+    "  shl.b32   %r224, %r223, 9;\n"
+    "  add.s32   %r225, %r93, %r224;\n"
+    "  add.s32   %r226, %r225, %r92;\n"
+    "  ld.shared.f32   %f28, [%r226];\n"
+    "  ld.global.f32   %f29, [%rd71];\n"
+    "  add.f32   %f30, %f29, %f28;\n"
+    "  st.shared.f32   [%r226], %f30;\n"
+    "  ld.shared.s32   %rd72, [%r210+12];\n"
+    "  mul.lo.s64   %rd73, %rd72, %rd5;\n"
+    "  add.s64   %rd74, %rd73, %rd6;\n"
+    "  shl.b64   %rd75, %rd74, 2;\n"
+    "  add.s64   %rd76, %rd1, %rd75;\n"
+    "  ld.shared.u32   %r227, [%r212+12];\n"
+    "  shl.b32   %r228, %r227, 9;\n"
+    "  add.s32   %r229, %r93, %r228;\n"
+    "  add.s32   %r230, %r229, %r92;\n"
+    "  ld.shared.f32   %f31, [%r230];\n"
+    "  ld.global.f32   %f32, [%rd76];\n"
+    "  add.f32   %f33, %f32, %f31;\n"
+    "  st.shared.f32   [%r230], %f33;\n"
+    "  add.s32   %r342, %r342, 4;\n"
+    "  add.s32   %r341, %r341, -4;\n"
+    "  setp.ne.s32   %p29, %r341, 0;\n"
+    "  @%p29 bra   $L__BB0_34;\n"
+    "$L__BB0_35:\n"
+    "  setp.eq.s32   %p30, %r39, 0;\n"
+    "  @%p30 bra   $L__BB0_39;\n"
+    "  shl.b32   %r231, %r342, 2;\n"
+    "  mov.u32   %r232, _ZZ22alien_xf_embed_bwd_detE5lst_n;\n"
+    "  add.s32   %r54, %r232, %r231;\n"
+    "  ld.shared.s32   %rd77, [%r54];\n"
+    "  mul.lo.s64   %rd78, %rd77, %rd5;\n"
+    "  add.s64   %rd79, %rd78, %rd6;\n"
+    "  shl.b64   %rd80, %rd79, 2;\n"
+    "  add.s64   %rd81, %rd1, %rd80;\n"
+    "  mov.u32   %r233, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r55, %r233, %r231;\n"
+    "  ld.shared.u32   %r234, [%r55];\n"
+    "  shl.b32   %r235, %r234, 9;\n"
+    "  add.s32   %r237, %r93, %r235;\n"
+    "  add.s32   %r239, %r237, %r92;\n"
+    "  ld.shared.f32   %f34, [%r239];\n"
+    "  ld.global.f32   %f35, [%rd81];\n"
+    "  add.f32   %f36, %f35, %f34;\n"
+    "  st.shared.f32   [%r239], %f36;\n"
+    "  setp.eq.s32   %p31, %r39, 1;\n"
+    "  @%p31 bra   $L__BB0_39;\n"
+    "  ld.shared.s32   %rd82, [%r54+4];\n"
+    "  mul.lo.s64   %rd83, %rd82, %rd5;\n"
+    "  add.s64   %rd84, %rd83, %rd6;\n"
+    "  shl.b64   %rd85, %rd84, 2;\n"
+    "  add.s64   %rd86, %rd1, %rd85;\n"
+    "  ld.shared.u32   %r240, [%r55+4];\n"
+    "  shl.b32   %r241, %r240, 9;\n"
+    "  add.s32   %r243, %r93, %r241;\n"
+    "  add.s32   %r245, %r243, %r92;\n"
+    "  ld.shared.f32   %f37, [%r245];\n"
+    "  ld.global.f32   %f38, [%rd86];\n"
+    "  add.f32   %f39, %f38, %f37;\n"
+    "  st.shared.f32   [%r245], %f39;\n"
+    "  setp.eq.s32   %p32, %r39, 2;\n"
+    "  @%p32 bra   $L__BB0_39;\n"
+    "  ld.shared.s32   %rd87, [%r54+8];\n"
+    "  mul.lo.s64   %rd88, %rd87, %rd5;\n"
+    "  add.s64   %rd89, %rd88, %rd6;\n"
+    "  shl.b64   %rd90, %rd89, 2;\n"
+    "  add.s64   %rd91, %rd1, %rd90;\n"
+    "  ld.shared.u32   %r246, [%r55+8];\n"
+    "  shl.b32   %r247, %r246, 9;\n"
+    "  add.s32   %r249, %r93, %r247;\n"
+    "  add.s32   %r251, %r249, %r92;\n"
+    "  ld.shared.f32   %f40, [%r251];\n"
+    "  ld.global.f32   %f41, [%rd91];\n"
+    "  add.f32   %f42, %f41, %f40;\n"
+    "  st.shared.f32   [%r251], %f42;\n"
+    "  bra.uni   $L__BB0_39;\n"
+    "$L__BB0_25:\n"
+    "  setp.lt.u32   %p23, %r38, 3;\n"
+    "  mov.u32   %r339, 0;\n"
+    "  @%p23 bra   $L__BB0_28;\n"
+    "  sub.s32   %r338, %r37, %r39;\n"
+    "  mov.u32   %r339, 0;\n"
+    "$L__BB0_27:\n"
+    "  shl.b32   %r152, %r339, 2;\n"
+    "  mov.u32   %r153, _ZZ22alien_xf_embed_bwd_detE5lst_n;\n"
+    "  add.s32   %r154, %r153, %r152;\n"
+    "  ld.shared.s32   %rd22, [%r154];\n"
+    "  mul.lo.s64   %rd23, %rd22, %rd5;\n"
+    "  add.s64   %rd24, %rd23, %rd6;\n"
+    "  shl.b64   %rd25, %rd24, 1;\n"
+    "  add.s64   %rd26, %rd1, %rd25;\n"
+    "  ld.global.u16   %r155, [%rd26];\n"
+    "  shl.b32   %r148, %r155, 16;\n"
+    "  mov.b32 %f1, %r148;\n"
+    "  mov.u32   %r156, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r157, %r156, %r152;\n"
+    "  ld.shared.u32   %r158, [%r157];\n"
+    "  shl.b32   %r159, %r158, 9;\n"
+    "  add.s32   %r161, %r93, %r159;\n"
+    "  add.s32   %r163, %r161, %r92;\n"
+    "  ld.shared.f32   %f5, [%r163];\n"
+    "  add.f32   %f6, %f1, %f5;\n"
+    "  st.shared.f32   [%r163], %f6;\n"
+    "  ld.shared.s32   %rd27, [%r154+4];\n"
+    "  mul.lo.s64   %rd28, %rd27, %rd5;\n"
+    "  add.s64   %rd29, %rd28, %rd6;\n"
+    "  shl.b64   %rd30, %rd29, 1;\n"
+    "  add.s64   %rd31, %rd1, %rd30;\n"
+    "  ld.global.u16   %r164, [%rd31];\n"
+    "  shl.b32   %r149, %r164, 16;\n"
+    "  mov.b32 %f2, %r149;\n"
+    "  ld.shared.u32   %r165, [%r157+4];\n"
+    "  shl.b32   %r166, %r165, 9;\n"
+    "  add.s32   %r167, %r93, %r166;\n"
+    "  add.s32   %r168, %r167, %r92;\n"
+    "  ld.shared.f32   %f7, [%r168];\n"
+    "  add.f32   %f8, %f2, %f7;\n"
+    "  st.shared.f32   [%r168], %f8;\n"
+    "  ld.shared.s32   %rd32, [%r154+8];\n"
+    "  mul.lo.s64   %rd33, %rd32, %rd5;\n"
+    "  add.s64   %rd34, %rd33, %rd6;\n"
+    "  shl.b64   %rd35, %rd34, 1;\n"
+    "  add.s64   %rd36, %rd1, %rd35;\n"
+    "  ld.global.u16   %r169, [%rd36];\n"
+    "  shl.b32   %r150, %r169, 16;\n"
+    "  mov.b32 %f3, %r150;\n"
+    "  ld.shared.u32   %r170, [%r157+8];\n"
+    "  shl.b32   %r171, %r170, 9;\n"
+    "  add.s32   %r172, %r93, %r171;\n"
+    "  add.s32   %r173, %r172, %r92;\n"
+    "  ld.shared.f32   %f9, [%r173];\n"
+    "  add.f32   %f10, %f3, %f9;\n"
+    "  st.shared.f32   [%r173], %f10;\n"
+    "  ld.shared.s32   %rd37, [%r154+12];\n"
+    "  mul.lo.s64   %rd38, %rd37, %rd5;\n"
+    "  add.s64   %rd39, %rd38, %rd6;\n"
+    "  shl.b64   %rd40, %rd39, 1;\n"
+    "  add.s64   %rd41, %rd1, %rd40;\n"
+    "  ld.global.u16   %r174, [%rd41];\n"
+    "  shl.b32   %r151, %r174, 16;\n"
+    "  mov.b32 %f4, %r151;\n"
+    "  ld.shared.u32   %r175, [%r157+12];\n"
+    "  shl.b32   %r176, %r175, 9;\n"
+    "  add.s32   %r177, %r93, %r176;\n"
+    "  add.s32   %r178, %r177, %r92;\n"
+    "  ld.shared.f32   %f11, [%r178];\n"
+    "  add.f32   %f12, %f4, %f11;\n"
+    "  st.shared.f32   [%r178], %f12;\n"
+    "  add.s32   %r339, %r339, 4;\n"
+    "  add.s32   %r338, %r338, -4;\n"
+    "  setp.ne.s32   %p24, %r338, 0;\n"
+    "  @%p24 bra   $L__BB0_27;\n"
+    "$L__BB0_28:\n"
+    "  setp.eq.s32   %p25, %r39, 0;\n"
+    "  @%p25 bra   $L__BB0_39;\n"
+    "  shl.b32   %r180, %r339, 2;\n"
+    "  mov.u32   %r181, _ZZ22alien_xf_embed_bwd_detE5lst_n;\n"
+    "  add.s32   %r46, %r181, %r180;\n"
+    "  ld.shared.s32   %rd42, [%r46];\n"
+    "  mul.lo.s64   %rd43, %rd42, %rd5;\n"
+    "  add.s64   %rd44, %rd43, %rd6;\n"
+    "  shl.b64   %rd45, %rd44, 1;\n"
+    "  add.s64   %rd46, %rd1, %rd45;\n"
+    "  ld.global.u16   %r182, [%rd46];\n"
+    "  shl.b32   %r179, %r182, 16;\n"
+    "  mov.b32 %f13, %r179;\n"
+    "  mov.u32   %r183, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r47, %r183, %r180;\n"
+    "  ld.shared.u32   %r184, [%r47];\n"
+    "  shl.b32   %r185, %r184, 9;\n"
+    "  add.s32   %r187, %r93, %r185;\n"
+    "  add.s32   %r189, %r187, %r92;\n"
+    "  ld.shared.f32   %f14, [%r189];\n"
+    "  add.f32   %f15, %f13, %f14;\n"
+    "  st.shared.f32   [%r189], %f15;\n"
+    "  setp.eq.s32   %p26, %r39, 1;\n"
+    "  @%p26 bra   $L__BB0_39;\n"
+    "  ld.shared.s32   %rd47, [%r46+4];\n"
+    "  mul.lo.s64   %rd48, %rd47, %rd5;\n"
+    "  add.s64   %rd49, %rd48, %rd6;\n"
+    "  shl.b64   %rd50, %rd49, 1;\n"
+    "  add.s64   %rd51, %rd1, %rd50;\n"
+    "  ld.global.u16   %r191, [%rd51];\n"
+    "  shl.b32   %r190, %r191, 16;\n"
+    "  mov.b32 %f16, %r190;\n"
+    "  ld.shared.u32   %r192, [%r47+4];\n"
+    "  shl.b32   %r193, %r192, 9;\n"
+    "  add.s32   %r195, %r93, %r193;\n"
+    "  add.s32   %r197, %r195, %r92;\n"
+    "  ld.shared.f32   %f17, [%r197];\n"
+    "  add.f32   %f18, %f16, %f17;\n"
+    "  st.shared.f32   [%r197], %f18;\n"
+    "  setp.eq.s32   %p27, %r39, 2;\n"
+    "  @%p27 bra   $L__BB0_39;\n"
+    "  ld.shared.s32   %rd52, [%r46+8];\n"
+    "  mul.lo.s64   %rd53, %rd52, %rd5;\n"
+    "  add.s64   %rd54, %rd53, %rd6;\n"
+    "  shl.b64   %rd55, %rd54, 1;\n"
+    "  add.s64   %rd56, %rd1, %rd55;\n"
+    "  ld.global.u16   %r199, [%rd56];\n"
+    "  shl.b32   %r198, %r199, 16;\n"
+    "  mov.b32 %f19, %r198;\n"
+    "  ld.shared.u32   %r200, [%r47+8];\n"
+    "  shl.b32   %r201, %r200, 9;\n"
+    "  add.s32   %r203, %r93, %r201;\n"
+    "  add.s32   %r205, %r203, %r92;\n"
+    "  ld.shared.f32   %f20, [%r205];\n"
+    "  add.f32   %f21, %f19, %f20;\n"
+    "  st.shared.f32   [%r205], %f21;\n"
+    "$L__BB0_39:\n"
+    "  setp.ne.s32   %p34, %r76, 0;\n"
+    "  or.pred    %p35, %p34, %p20;\n"
+    "  @%p35 bra   $L__BB0_47;\n"
+    "  add.s32   %r256, %r37, -1;\n"
+    "  and.b32    %r56, %r37, 3;\n"
+    "  setp.lt.u32   %p36, %r256, 3;\n"
+    "  mov.u32   %r345, 0;\n"
+    "  @%p36 bra   $L__BB0_43;\n"
+    "  sub.s32   %r344, %r37, %r56;\n"
+    "  mov.u32   %r345, 0;\n"
+    "$L__BB0_42:\n"
+    "  shl.b32   %r258, %r345, 2;\n"
+    "  mov.u32   %r259, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r260, %r259, %r258;\n"
+    "  ld.shared.u32   %r261, [%r260];\n"
+    "  shl.b32   %r262, %r261, 2;\n"
+    "  mov.u32   %r263, _ZZ22alien_xf_embed_bwd_detE3hit;\n"
+    "  add.s32   %r264, %r263, %r262;\n"
+    "  mov.u32   %r265, 1;\n"
+    "  st.shared.u32   [%r264], %r265;\n"
+    "  ld.shared.u32   %r266, [%r260+4];\n"
+    "  shl.b32   %r267, %r266, 2;\n"
+    "  add.s32   %r268, %r263, %r267;\n"
+    "  st.shared.u32   [%r268], %r265;\n"
+    "  ld.shared.u32   %r269, [%r260+8];\n"
+    "  shl.b32   %r270, %r269, 2;\n"
+    "  add.s32   %r271, %r263, %r270;\n"
+    "  st.shared.u32   [%r271], %r265;\n"
+    "  ld.shared.u32   %r272, [%r260+12];\n"
+    "  shl.b32   %r273, %r272, 2;\n"
+    "  add.s32   %r274, %r263, %r273;\n"
+    "  st.shared.u32   [%r274], %r265;\n"
+    "  add.s32   %r345, %r345, 4;\n"
+    "  add.s32   %r344, %r344, -4;\n"
+    "  setp.ne.s32   %p37, %r344, 0;\n"
+    "  @%p37 bra   $L__BB0_42;\n"
+    "$L__BB0_43:\n"
+    "  setp.eq.s32   %p38, %r56, 0;\n"
+    "  @%p38 bra   $L__BB0_47;\n"
+    "  shl.b32   %r275, %r345, 2;\n"
+    "  mov.u32   %r276, _ZZ22alien_xf_embed_bwd_detE5lst_r;\n"
+    "  add.s32   %r63, %r276, %r275;\n"
+    "  ld.shared.u32   %r277, [%r63];\n"
+    "  shl.b32   %r278, %r277, 2;\n"
+    "  mov.u32   %r279, _ZZ22alien_xf_embed_bwd_detE3hit;\n"
+    "  add.s32   %r280, %r279, %r278;\n"
+    "  mov.u32   %r281, 1;\n"
+    "  st.shared.u32   [%r280], %r281;\n"
+    "  setp.eq.s32   %p39, %r56, 1;\n"
+    "  @%p39 bra   $L__BB0_47;\n"
+    "  ld.shared.u32   %r282, [%r63+4];\n"
+    "  shl.b32   %r283, %r282, 2;\n"
+    "  add.s32   %r285, %r279, %r283;\n"
+    "  st.shared.u32   [%r285], %r281;\n"
+    "  setp.eq.s32   %p40, %r56, 2;\n"
+    "  @%p40 bra   $L__BB0_47;\n"
+    "  ld.shared.u32   %r287, [%r63+8];\n"
+    "  shl.b32   %r288, %r287, 2;\n"
+    "  add.s32   %r290, %r279, %r288;\n"
+    "  mov.u32   %r291, 1;\n"
+    "  st.shared.u32   [%r290], %r291;\n"
+    "$L__BB0_47:\n"
+    "  add.s32   %r327, %r327, 128;\n"
+    "  setp.lt.s32   %p41, %r327, %r70;\n"
+    "  @%p41 bra   $L__BB0_6;\n"
+    "$L__BB0_48:\n"
+    "  setp.ge.s32   %p42, %r3, %r71;\n"
+    "  bar.sync 0;\n"
+    "  @%p42 bra   $L__BB0_67;\n"
+    "  mov.u32   %r346, 0;\n"
+    "$L__BB0_50:\n"
+    "  shl.b32   %r293, %r346, 2;\n"
+    "  mov.u32   %r294, _ZZ22alien_xf_embed_bwd_detE3hit;\n"
+    "  add.s32   %r66, %r294, %r293;\n"
+    "  ld.shared.u32   %r295, [%r66];\n"
+    "  setp.eq.s32   %p43, %r295, 0;\n"
+    "  shl.b32   %r296, %r346, 9;\n"
+    "  add.s32   %r298, %r93, %r296;\n"
+    "  add.s32   %r67, %r298, %r92;\n"
+    "  @%p43 bra   $L__BB0_52;\n"
+    "  ld.shared.f32   %f43, [%r67];\n"
+    "  add.s32   %r300, %r346, %r326;\n"
+    "  cvt.s64.s32   %rd92, %r300;\n"
+    "  mul.lo.s64   %rd93, %rd92, %rd5;\n"
+    "  add.s64   %rd94, %rd93, %rd6;\n"
+    "  shl.b64   %rd95, %rd94, 2;\n"
+    "  add.s64   %rd96, %rd3, %rd95;\n"
+    "  ld.global.f32   %f44, [%rd96];\n"
+    "  add.f32   %f45, %f43, %f44;\n"
+    "  st.global.f32   [%rd96], %f45;\n"
+    "$L__BB0_52:\n"
+    "  ld.shared.u32   %r301, [%r66+4];\n"
+    "  setp.eq.s32   %p44, %r301, 0;\n"
+    "  @%p44 bra   $L__BB0_54;\n"
+    "  add.s32   %r302, %r346, %r326;\n"
+    "  add.s32   %r303, %r302, 1;\n"
+    "  cvt.s64.s32   %rd97, %r303;\n"
+    "  mul.lo.s64   %rd98, %rd97, %rd5;\n"
+    "  add.s64   %rd99, %rd98, %rd6;\n"
+    "  shl.b64   %rd100, %rd99, 2;\n"
+    "  add.s64   %rd101, %rd3, %rd100;\n"
+    "  ld.global.f32   %f46, [%rd101];\n"
+    "  ld.shared.f32   %f47, [%r67+512];\n"
+    "  add.f32   %f48, %f47, %f46;\n"
+    "  st.global.f32   [%rd101], %f48;\n"
+    "$L__BB0_54:\n"
+    "  ld.shared.u32   %r304, [%r66+8];\n"
+    "  setp.eq.s32   %p45, %r304, 0;\n"
+    "  @%p45 bra   $L__BB0_56;\n"
+    "  add.s32   %r305, %r346, %r326;\n"
+    "  add.s32   %r306, %r305, 2;\n"
+    "  cvt.s64.s32   %rd102, %r306;\n"
+    "  mul.lo.s64   %rd103, %rd102, %rd5;\n"
+    "  add.s64   %rd104, %rd103, %rd6;\n"
+    "  shl.b64   %rd105, %rd104, 2;\n"
+    "  add.s64   %rd106, %rd3, %rd105;\n"
+    "  ld.global.f32   %f49, [%rd106];\n"
+    "  ld.shared.f32   %f50, [%r67+1024];\n"
+    "  add.f32   %f51, %f50, %f49;\n"
+    "  st.global.f32   [%rd106], %f51;\n"
+    "$L__BB0_56:\n"
+    "  ld.shared.u32   %r307, [%r66+12];\n"
+    "  setp.eq.s32   %p46, %r307, 0;\n"
+    "  @%p46 bra   $L__BB0_58;\n"
+    "  add.s32   %r308, %r346, %r326;\n"
+    "  add.s32   %r309, %r308, 3;\n"
+    "  cvt.s64.s32   %rd107, %r309;\n"
+    "  mul.lo.s64   %rd108, %rd107, %rd5;\n"
+    "  add.s64   %rd109, %rd108, %rd6;\n"
+    "  shl.b64   %rd110, %rd109, 2;\n"
+    "  add.s64   %rd111, %rd3, %rd110;\n"
+    "  ld.global.f32   %f52, [%rd111];\n"
+    "  ld.shared.f32   %f53, [%r67+1536];\n"
+    "  add.f32   %f54, %f53, %f52;\n"
+    "  st.global.f32   [%rd111], %f54;\n"
+    "$L__BB0_58:\n"
+    "  ld.shared.u32   %r310, [%r66+16];\n"
+    "  setp.eq.s32   %p47, %r310, 0;\n"
+    "  @%p47 bra   $L__BB0_60;\n"
+    "  add.s32   %r311, %r346, %r326;\n"
+    "  add.s32   %r312, %r311, 4;\n"
+    "  cvt.s64.s32   %rd112, %r312;\n"
+    "  mul.lo.s64   %rd113, %rd112, %rd5;\n"
+    "  add.s64   %rd114, %rd113, %rd6;\n"
+    "  shl.b64   %rd115, %rd114, 2;\n"
+    "  add.s64   %rd116, %rd3, %rd115;\n"
+    "  ld.global.f32   %f55, [%rd116];\n"
+    "  ld.shared.f32   %f56, [%r67+2048];\n"
+    "  add.f32   %f57, %f56, %f55;\n"
+    "  st.global.f32   [%rd116], %f57;\n"
+    "$L__BB0_60:\n"
+    "  ld.shared.u32   %r313, [%r66+20];\n"
+    "  setp.eq.s32   %p48, %r313, 0;\n"
+    "  @%p48 bra   $L__BB0_62;\n"
+    "  add.s32   %r314, %r346, %r326;\n"
+    "  add.s32   %r315, %r314, 5;\n"
+    "  cvt.s64.s32   %rd117, %r315;\n"
+    "  mul.lo.s64   %rd118, %rd117, %rd5;\n"
+    "  add.s64   %rd119, %rd118, %rd6;\n"
+    "  shl.b64   %rd120, %rd119, 2;\n"
+    "  add.s64   %rd121, %rd3, %rd120;\n"
+    "  ld.global.f32   %f58, [%rd121];\n"
+    "  ld.shared.f32   %f59, [%r67+2560];\n"
+    "  add.f32   %f60, %f59, %f58;\n"
+    "  st.global.f32   [%rd121], %f60;\n"
+    "$L__BB0_62:\n"
+    "  ld.shared.u32   %r316, [%r66+24];\n"
+    "  setp.eq.s32   %p49, %r316, 0;\n"
+    "  @%p49 bra   $L__BB0_64;\n"
+    "  add.s32   %r317, %r346, %r326;\n"
+    "  add.s32   %r318, %r317, 6;\n"
+    "  cvt.s64.s32   %rd122, %r318;\n"
+    "  mul.lo.s64   %rd123, %rd122, %rd5;\n"
+    "  add.s64   %rd124, %rd123, %rd6;\n"
+    "  shl.b64   %rd125, %rd124, 2;\n"
+    "  add.s64   %rd126, %rd3, %rd125;\n"
+    "  ld.global.f32   %f61, [%rd126];\n"
+    "  ld.shared.f32   %f62, [%r67+3072];\n"
+    "  add.f32   %f63, %f62, %f61;\n"
+    "  st.global.f32   [%rd126], %f63;\n"
+    "$L__BB0_64:\n"
+    "  ld.shared.u32   %r319, [%r66+28];\n"
+    "  setp.eq.s32   %p50, %r319, 0;\n"
+    "  @%p50 bra   $L__BB0_66;\n"
+    "  add.s32   %r320, %r346, %r326;\n"
+    "  add.s32   %r321, %r320, 7;\n"
+    "  cvt.s64.s32   %rd127, %r321;\n"
+    "  mul.lo.s64   %rd128, %rd127, %rd5;\n"
+    "  add.s64   %rd129, %rd128, %rd6;\n"
+    "  shl.b64   %rd130, %rd129, 2;\n"
+    "  add.s64   %rd131, %rd3, %rd130;\n"
+    "  ld.global.f32   %f64, [%rd131];\n"
+    "  ld.shared.f32   %f65, [%r67+3584];\n"
+    "  add.f32   %f66, %f65, %f64;\n"
+    "  st.global.f32   [%rd131], %f66;\n"
+    "$L__BB0_66:\n"
+    "  add.s32   %r346, %r346, 8;\n"
+    "  setp.ne.s32   %p51, %r346, 32;\n"
+    "  @%p51 bra   $L__BB0_50;\n"
+    "$L__BB0_67:\n"
+    "  bar.sync 0;\n"
+    "  add.s32   %r326, %r325, %r326;\n"
+    "  setp.lt.s32   %p52, %r326, %r74;\n"
+    "  @%p52 bra   $L__BB0_2;\n"
+    "$L__BB0_68:\n"
+    "  ret;\n"
+    "}\n";
+
 /* -------------------------------------------------------------------------
  * Module loading
  * ------------------------------------------------------------------------- */
@@ -23854,8 +24632,37 @@ static bool rt_xf_embed_fwd(RtState *st, char **toks, int ntoks, char *errcode, 
                         errcode, errbuf, errsz);
 }
 
+/* Deterministic embedding backward module (RT_CUDA_XFORM_DET_PTX): loaded on the first XFORM_EMBED_BWD under
+ * SET_DETERMINISTIC 1 (outside capture) into this session's st->cu.xform_det_mod, unloaded at CUDA teardown. */
+static bool rt_xf_det_embed_fn(RtState *st, CUfunction *out, char *errcode, char *errbuf, size_t errsz) {
+    if (st->cu.xform_det_mod && st->cu.xform_det_fn) {
+        *out = st->cu.xform_det_fn;
+        return true;
+    }
+    if (st->cu.is_capturing) {
+        XF_ERR("ERR_INVALID_ARG", "deterministic XFORM_EMBED_BWD kernel not loaded yet: run it once under "
+               "SET_DETERMINISTIC 1 before CGRAPH_BEGIN");
+        return false;
+    }
+    CUmodule mod = NULL;
+    CUfunction fn = NULL;
+    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_CUDA_XFORM_DET_PTX, 0, NULL, NULL);
+    if (r == CUDA_SUCCESS && mod) r = st->cu.cuModuleGetFunction(&fn, mod, "alien_xf_embed_bwd_det");
+    if (r != CUDA_SUCCESS || !mod || !fn) {
+        if (mod) st->cu.cuModuleUnload(mod);
+        XF_ERR("ERR_CUDA", "deterministic XFORM_EMBED_BWD module load failed: %d", (int)r);
+        return false;
+    }
+    st->cu.xform_det_mod = mod;
+    st->cu.xform_det_fn = fn;
+    *out = fn;
+    return true;
+}
+
 /* XFORM_EMBED_BWD dout ids dtable N D S ids_ld accum [V]
- * V = dtable rows (0 or omitted: rows remaining in the slot; accum 0 zeroes exactly V*D elements). */
+ * V = dtable rows (0 or omitted: rows remaining in the slot; accum 0 zeroes exactly V*D elements).
+ * SET_DETERMINISTIC 1 replaces the atomic scatter with alien_xf_embed_bwd_det (each element summed in ascending
+ * token order); the default path is unchanged. */
 static bool rt_xf_embed_bwd(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz) {
     if (ntoks != 3 + 8 && ntoks != 3 + 9) {
         XF_ERR("ERR_PARSE", "XFORM_EMBED_BWD expects 8 or 9 args");
@@ -23893,11 +24700,30 @@ static bool rt_xf_embed_bwd(RtState *st, char **toks, int ntoks, char *errcode, 
         if (!rt_xf_check_disjoint("XFORM_EMBED_BWD", outs, no, 1, ins, ni, 2, errcode, errbuf, errsz)) return false;
     }
     if (!rt_cuda_ensure_xform_mod(st, errcode, errbuf, errsz)) return false;
+    CUfunction det_fn = NULL;
+    if (st->deterministic && !rt_xf_det_embed_fn(st, &det_fn, errcode, errbuf, errsz)) return false;
     if (!accum && !rt_xf_memset0(st, &A[2], (int64_t)V * D, errcode, errbuf, errsz)) return false;
     int dt = rt_xf_bit(&A[0], 0) | rt_xf_bit(&A[1], 1);
     CUdeviceptr p0 = A[0].ptr, p1 = A[1].ptr, p2 = A[2].ptr;
     void *params[9] = {&p0, &p1, &p2, &N, &D, &S, &ids_ld, &V, &dt};
     unsigned gx = (unsigned)(((int64_t)D + 127) / 128);
+    if (det_fn) {
+        /* One CTA per 32 dtable rows x 128 columns (grid-stride over V beyond 65535 row blocks). */
+        unsigned dy = (unsigned)(((int64_t)V + 31) / 32 < 65535 ? ((int64_t)V + 31) / 32 : 65535);
+        bool ok = true;
+        if (dy > 0u) {
+            CUresult r = st->cu.cuLaunchKernel(det_fn, gx, dy, 1u, 128u, 1u, 1u, 0u, st->cu.stream, params, NULL);
+            if (r != CUDA_SUCCESS) {
+                rt_cgraph_mark_failed(st);
+                XF_ERR("ERR_CUDA", "XFORM_EMBED_BWD (deterministic) launch failed: %d", (int)r);
+                ok = false;
+            } else {
+                st->cuda_launches++;
+                st->cu.xform_det_launches++;
+            }
+        }
+        return rt_xf_launch_after_write(st, ok, !accum);
+    }
     unsigned gy = (unsigned)(N < 65535 ? N : 65535);
     bool ok = rt_xf_launch(st, XF_FN_EMBED_BWD, gx, gy, 128u, 1u, 0u, params, "XFORM_EMBED_BWD",
                            errcode, errbuf, errsz);
