@@ -2317,7 +2317,8 @@
     (let* ((b (car rpo)) (blk (vec-ref blks b)))
       (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
         (list nil bmap nil)
-        (let* ((dom-st (if (fx= b 0) (put (map) p0nm t)
+        (let* ((dom-st (if (fx= b 0)
+                         (if (eq (get bmap "0:0") 'bad) (map) (put (map) p0nm t))
                          (let ((d (get idom b))) (if (null d) (map) (let ((s (get ex-m d))) (if (null s) (map) s))))))
                (st0 (if (fx= b 0) dom-st
                       (xa-air-ipa-lr-lpres-load-bps b (xa-air-blk-params blk) 0 bmap dom-st)))
