@@ -59,7 +59,8 @@ static void unpack_rgba(uint32_t u, float out[4]) {
 static void push_tri(AgGlesRenderer *ren, int additive,
                      float x0, float y0, float x1, float y1, float x2, float y2,
                      const float c[4], float fw, float fh, uint32_t z16) {
-    if (c[3] <= 0.004f || fw < 1.0f || fh < 1.0f) return;
+    if (c[3] <= 0.004f || !isfinite(fw) || !isfinite(fh) || fw < 1.0f || fh < 1.0f) return;
+    if (!isfinite(x0) || !isfinite(y0) || !isfinite(x1) || !isfinite(y1) || !isfinite(x2) || !isfinite(y2)) return;
     int is_depth = (!additive && z16 > 0u && c[3] >= 0.985f);
     AgGlesVert *dst = additive ? ren->add_verts : (is_depth ? ren->depth_verts : ren->alpha_verts);
     uint32_t *cnt = additive ? &ren->add_count : (is_depth ? &ren->depth_count : &ren->alpha_count);
@@ -67,6 +68,9 @@ static void push_tri(AgGlesRenderer *ren, int additive,
     float z = is_depth ? (((float)(z16 > 65535u ? 65535u : z16) / 65535.0f) * 1.92f - 0.96f) : 0.0f;
     float xs[3] = { (x0 / fw) * 2.0f - 1.0f, (x1 / fw) * 2.0f - 1.0f, (x2 / fw) * 2.0f - 1.0f };
     float ys[3] = { 1.0f - (y0 / fh) * 2.0f, 1.0f - (y1 / fh) * 2.0f, 1.0f - (y2 / fh) * 2.0f };
+    for (int k = 0; k < 3; k++) {
+        if (!isfinite(xs[k]) || !isfinite(ys[k])) return;
+    }
     for (int k = 0; k < 3; k++) {
         AgGlesVert *v = &dst[(*cnt)++];
         v->x = xs[k]; v->y = ys[k]; v->z = z;
@@ -84,6 +88,7 @@ static void push_quad(AgGlesRenderer *ren, int additive,
 
 static void push_disc(AgGlesRenderer *ren, int additive, float cx, float cy, float r,
                       int segs, const float c[4], float fw, float fh) {
+    if (segs <= 0 || !isfinite(cx) || !isfinite(cy) || !isfinite(r) || r <= 0.0f) return;
     float step = 6.28318530718f / (float)segs;
     for (int k = 0; k < segs; k++) {
         float a0 = (float)k * step, a1 = (float)(k + 1) * step;
@@ -118,15 +123,21 @@ void ag_gles3_destroy_cpu(AgGlesRenderer *ren) {
 int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
     if (!ren || !dl || len < 40u || len > 524288u) return -1;
     if (rd_u32_le(dl) != 0x4C444741u) return -2; /* "AGDL" */
+    uint32_t ver_flags = rd_u32_le(dl + 4);
+    if ((ver_flags & 65535u) != 1u || ((ver_flags >> 16) & 65535u) != 0u) return -2;
     uint32_t total = rd_u32_le(dl + 12);
-    if (total < 40u || total > len) return -3;
+    if (total < 40u || total > len || (total & 3u) != 0u) return -3;
     uint32_t cmd_count = rd_u32_le(dl + 8);
     if (cmd_count > 4096u) cmd_count = 4096u;
-    float fw = (float)(rd_u32_le(dl + 16) > 0u ? rd_u32_le(dl + 16) : 1u);
-    float fh = (float)(rd_u32_le(dl + 20) > 0u ? rd_u32_le(dl + 20) : 1u);
+    uint32_t raw_w = rd_u32_le(dl + 16), raw_h = rd_u32_le(dl + 20);
+    if (raw_w == 0u || raw_w > 8192u) raw_w = 1u;
+    if (raw_h == 0u || raw_h > 8192u) raw_h = 1u;
+    float fw = (float)raw_w;
+    float fh = (float)raw_h;
 
     ren->depth_count = 0u; ren->alpha_count = 0u; ren->add_count = 0u;
     ren->last_sfx_id = 0u; ren->enabled = 0.0f;
+    ren->lx = 0.0f; ren->ly = 0.0f; ren->lr = 0.0f; ren->lg = 0.0f; ren->lb = 0.0f;
     ren->clear_r = 0.03f; ren->clear_g = 0.05f; ren->clear_b = 0.12f;
 
     float best_r = 0.0f;
@@ -149,26 +160,35 @@ int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
             float x = rd_f32_le(dl + off + 4), y = rd_f32_le(dl + off + 8);
             float w = rd_f32_le(dl + off + 12), h = rd_f32_le(dl + off + 16);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 20), c);
-            push_quad(ren, additive, x, y, x + w, y, x + w, y + h, x, y + h, c, fw, fh);
+            if (isfinite(x) && isfinite(y) && isfinite(w) && isfinite(h) && w >= 0.0f && h >= 0.0f) {
+                push_quad(ren, additive, x, y, x + w, y, x + w, y + h, x, y + h, c, fw, fh);
+            }
             off += 28u;
         } else if (op == 3u) {
             if (off + 24u > total) break;
             float cx = rd_f32_le(dl + off + 4), cy = rd_f32_le(dl + off + 8);
-            float r = rd_f32_le(dl + off + 12); if (r < 1.0f) r = 1.0f;
+            float r = rd_f32_le(dl + off + 12);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 16), c);
-            push_disc(ren, additive, cx, cy, r, 12, c, fw, fh);
+            if (isfinite(cx) && isfinite(cy) && isfinite(r)) {
+                if (r < 1.0f) r = 1.0f;
+                push_disc(ren, additive, cx, cy, r, 12, c, fw, fh);
+            }
             off += 24u;
         } else if (op == 4u) {
             if (off + 28u > total) break;
             float x0 = rd_f32_le(dl + off + 4), y0 = rd_f32_le(dl + off + 8);
             float x1 = rd_f32_le(dl + off + 12), y1 = rd_f32_le(dl + off + 16);
-            float lw = rd_f32_le(dl + off + 20); if (lw < 1.0f) lw = 1.0f;
+            float lw = rd_f32_le(dl + off + 20);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 24), c);
-            float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy);
-            if (l < 0.001f) l = 0.001f;
-            float nx = -dy / l * (lw * 0.5f), ny = dx / l * (lw * 0.5f);
-            push_quad(ren, additive, x0 - nx, y0 - ny, x1 - nx, y1 - ny,
-                      x1 + nx, y1 + ny, x0 + nx, y0 + ny, c, fw, fh);
+            if (isfinite(x0) && isfinite(y0) && isfinite(x1) && isfinite(y1) && isfinite(lw)) {
+                if (lw < 1.0f) lw = 1.0f;
+                float dx = x1 - x0, dy = y1 - y0, l = hypotf(dx, dy);
+                if (isfinite(l) && l >= 0.001f) {
+                    float nx = (-dy / l) * (lw * 0.5f), ny = (dx / l) * (lw * 0.5f);
+                    push_quad(ren, additive, x0 - nx, y0 - ny, x1 - nx, y1 - ny,
+                              x1 + nx, y1 + ny, x0 + nx, y0 + ny, c, fw, fh);
+                }
+            }
             off += 28u;
         } else if (op == 5u) {
             if (off + 32u > total) break;
@@ -189,15 +209,20 @@ int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len) {
         } else if (op == 8u) {
             if (off + 28u > total) break;
             float cx = rd_f32_le(dl + off + 4), cy = rd_f32_le(dl + off + 8);
-            float ro = rd_f32_le(dl + off + 16); if (ro < 2.0f) ro = 2.0f;
+            float ro = rd_f32_le(dl + off + 16);
             float c[4]; unpack_rgba(rd_u32_le(dl + off + 20), c);
-            if (ro > best_r) {
-                best_r = ro;
-                ren->lx = (cx / fw) * 2.0f - 1.0f; ren->ly = 1.0f - (cy / fh) * 2.0f;
-                ren->lr = c[0]; ren->lg = c[1]; ren->lb = c[2]; ren->enabled = 1.0f;
+            if (isfinite(cx) && isfinite(cy) && isfinite(ro)) {
+                if (ro < 2.0f) ro = 2.0f;
+                float lx = (cx / fw) * 2.0f - 1.0f;
+                float ly = 1.0f - (cy / fh) * 2.0f;
+                if (ro > best_r && isfinite(lx) && isfinite(ly)) {
+                    best_r = ro;
+                    ren->lx = lx; ren->ly = ly;
+                    ren->lr = c[0]; ren->lg = c[1]; ren->lb = c[2]; ren->enabled = 1.0f;
+                }
+                float halo[4] = { c[0], c[1], c[2], c[3] * 0.30f };
+                push_disc(ren, 1, cx, cy, ro, 14, halo, fw, fh);
             }
-            float halo[4] = { c[0], c[1], c[2], c[3] * 0.30f };
-            push_disc(ren, 1, cx, cy, ro, 14, halo, fw, fh);
             off += 28u;
         } else if (op == 9u) { if (off + 36u > total) break; off += 36u; }
         else if (op == 10u) {
@@ -252,6 +277,7 @@ int ag_gles3_init_gl(AgGlesRenderer *ren) {
         return -1;
     }
     GLuint prog = glCreateProgram();
+    if (!prog) { glDeleteShader(vs); glDeleteShader(fs); return -1; }
     glAttachShader(prog, vs); glAttachShader(prog, fs);
     glLinkProgram(prog);
     glDeleteShader(vs); glDeleteShader(fs);
@@ -283,7 +309,7 @@ void ag_gles3_destroy_gl(AgGlesRenderer *ren) {
 }
 
 void ag_gles3_draw_gl(AgGlesRenderer *ren, int vw, int vh) {
-    if (!ren || !ren->prog) return;
+    if (!ren || !ren->prog || vw <= 0 || vh <= 0) return;
     glViewport(0, 0, vw, vh);
     glClearColor(ren->clear_r, ren->clear_g, ren->clear_b, 1.0f);
     glClearDepthf(1.0f);

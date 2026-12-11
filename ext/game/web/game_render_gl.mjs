@@ -268,9 +268,13 @@ export class AlienWebGL2Renderer {
     this.fboReady = false;
     this.ready = false;
     this.contextLost = false;
-    this.reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? !!window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      : false;
+    this.reducedMotion = false;
+    try {
+      this.reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        && !!window.matchMedia('(prefers-reduced-motion: reduce)')?.matches;
+    } catch (_) {
+      this.reducedMotion = false;
+    }
     this._listenersBound = false;
     this._onLost = (e) => {
       e.preventDefault?.();
@@ -510,6 +514,8 @@ export class AlienWebGL2Renderer {
   }
 
   _push(additive, cx, cy, hw, hh, rgba, shape, cosR = 1, sinR = 0, innerRatio = 0.0) {
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(hw) || !Number.isFinite(hh) ||
+        !Number.isFinite(cosR) || !Number.isFinite(sinR) || !Number.isFinite(innerRatio)) return;
     const arr = additive ? this.addData : this.data;
     const idx = additive ? this.addCount : this.count;
     if (idx >= MAX_INSTANCES) return;
@@ -524,6 +530,8 @@ export class AlienWebGL2Renderer {
   }
 
   _pushTri(additive, x0, y0, x1, y1, x2, y2, rgba, z16 = 0) {
+    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) ||
+        !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) return;
     const aByte = rgba & 255;
     const isDepthOpaque = !additive && z16 > 0 && aByte >= 252;
     const arr = additive ? this.addTriData : (isDepthOpaque ? this.depthTriData : this.triData);
@@ -932,16 +940,19 @@ export function renderAgdlHudAndEvents(ctx, frame, audio = null, hapticsEnabled 
       const rec = 24 + ((tlen + 3) & ~3);
       if (off + rec > end) break;
       const x = dv.getFloat32(off + 4, true), y = dv.getFloat32(off + 8, true);
-      const sz = Math.max(8, dv.getFloat32(off + 12, true));
+      const rawSz = dv.getFloat32(off + 12, true);
+      const sz = Number.isFinite(rawSz) ? Math.max(8, Math.min(256, rawSz)) : 12;
       const rgba = dv.getUint32(off + 16, true);
-      const txt = TD.decode(bytes.subarray(off + 24, off + 24 + tlen));
-      ctx.font = `700 ${sz.toFixed(1)}px "SF Pro Display", -apple-system, system-ui, sans-serif`;
-      ctx.textAlign = align === 1 ? 'center' : align === 2 ? 'right' : 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillStyle = 'rgba(4,8,18,0.65)';
-      ctx.fillText(txt, x + 1, y + 1.5);
-      ctx.fillStyle = rgbaCss(rgba);
-      ctx.fillText(txt, x, y);
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        const txt = TD.decode(bytes.subarray(off + 24, off + 24 + tlen));
+        ctx.font = `700 ${sz.toFixed(1)}px "SF Pro Display", -apple-system, system-ui, sans-serif`;
+        ctx.textAlign = align === 1 ? 'center' : align === 2 ? 'right' : 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = 'rgba(4,8,18,0.65)';
+        ctx.fillText(txt, x + 1, y + 1.5);
+        ctx.fillStyle = rgbaCss(rgba);
+        ctx.fillText(txt, x, y);
+      }
       off += rec;
     } else if (op === 7) off += 20;
     else if (op === 8) off += 28;
@@ -1073,22 +1084,29 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       off += 28;
     } else if (op === 3) {
       if (off + 24 > end) break;
-      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), r = Math.max(0.5, dv.getFloat32(off + 12, true));
-      const fill = dv.getUint32(off + 16, true), stroke = dv.getUint32(off + 20, true), prev = ctx.globalCompositeOperation;
-      if (a & 1) ctx.globalCompositeOperation = 'lighter';
-      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      if ((fill & 255) > 0) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
-      if ((stroke & 255) > 0) { ctx.strokeStyle = rgbaCss(stroke); ctx.lineWidth = 1.25; ctx.stroke(); }
-      if (a & 1) ctx.globalCompositeOperation = prev;
+      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), rawR = dv.getFloat32(off + 12, true);
+      if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(rawR)) {
+        const r = Math.max(0.5, rawR);
+        const fill = dv.getUint32(off + 16, true), stroke = dv.getUint32(off + 20, true), prev = ctx.globalCompositeOperation;
+        if (a & 1) ctx.globalCompositeOperation = 'lighter';
+        ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        if ((fill & 255) > 0) { ctx.fillStyle = rgbaCss(fill); ctx.fill(); }
+        if ((stroke & 255) > 0) { ctx.strokeStyle = rgbaCss(stroke); ctx.lineWidth = 1.25; ctx.stroke(); }
+        if (a & 1) ctx.globalCompositeOperation = prev;
+      }
       off += 24;
     } else if (op === 4) {
       if (off + 28 > end) break;
-      const prev = ctx.globalCompositeOperation;
-      if (a & 1) ctx.globalCompositeOperation = 'lighter';
-      ctx.beginPath(); ctx.moveTo(dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true));
-      ctx.lineTo(dv.getFloat32(off + 12, true), dv.getFloat32(off + 16, true));
-      ctx.lineWidth = Math.max(0.5, dv.getFloat32(off + 20, true)); ctx.strokeStyle = rgbaCss(dv.getUint32(off + 24, true)); ctx.stroke();
-      if (a & 1) ctx.globalCompositeOperation = prev;
+      const x0 = dv.getFloat32(off + 4, true), y0 = dv.getFloat32(off + 8, true);
+      const x1 = dv.getFloat32(off + 12, true), y1 = dv.getFloat32(off + 16, true);
+      const rawLw = dv.getFloat32(off + 20, true);
+      if (Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(rawLw)) {
+        const prev = ctx.globalCompositeOperation;
+        if (a & 1) ctx.globalCompositeOperation = 'lighter';
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1);
+        ctx.lineWidth = Math.max(0.5, rawLw); ctx.strokeStyle = rgbaCss(dv.getUint32(off + 24, true)); ctx.stroke();
+        if (a & 1) ctx.globalCompositeOperation = prev;
+      }
       off += 28;
     } else if (op === 5) {
       if (off + 32 > end) break;
@@ -1096,46 +1114,58 @@ export function renderAgdlToCanvas2D(ctx, frame, audio = null, hapticsEnabled = 
       const x1 = dv.getFloat32(off + 12, true), y1 = dv.getFloat32(off + 16, true);
       const x2 = dv.getFloat32(off + 20, true), y2 = dv.getFloat32(off + 24, true);
       const col = dv.getUint32(off + 28, true);
-      if (b > 0 && (a & 1) === 0 && (col & 255) >= 252) {
-        if (!depthTris) depthTris = [];
-        depthTris.push({ z: b, x0, y0, x1, y1, x2, y2, col });
-      } else {
-        flushDepthTris();
-        const prev = ctx.globalCompositeOperation;
-        if (a & 1) ctx.globalCompositeOperation = 'lighter';
-        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.lineTo(x2, y2); ctx.closePath();
-        ctx.fillStyle = rgbaCss(col); ctx.fill();
-        if (a & 1) ctx.globalCompositeOperation = prev;
+      if (Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+        if (b > 0 && (a & 1) === 0 && (col & 255) >= 252) {
+          if (!depthTris) depthTris = [];
+          depthTris.push({ z: b, x0, y0, x1, y1, x2, y2, col });
+        } else {
+          flushDepthTris();
+          const prev = ctx.globalCompositeOperation;
+          if (a & 1) ctx.globalCompositeOperation = 'lighter';
+          ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.lineTo(x2, y2); ctx.closePath();
+          ctx.fillStyle = rgbaCss(col); ctx.fill();
+          if (a & 1) ctx.globalCompositeOperation = prev;
+        }
       }
       off += 32;
     } else if (op === 6) {
       const rec = 24 + ((b + 3) & ~3);
       if (off + rec > end) break;
       const x = dv.getFloat32(off + 4, true), y = dv.getFloat32(off + 8, true), sz = dv.getFloat32(off + 12, true), rgba = dv.getUint32(off + 16, true);
-      ctx.font = `700 ${Math.max(9, sz)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-      ctx.textAlign = a === 1 ? 'center' : a === 2 ? 'right' : 'left'; ctx.textBaseline = 'alphabetic';
-      ctx.fillStyle = rgbaCss(rgba); ctx.fillText(TD.decode(bytes.subarray(off + 24, off + 24 + b)), x, y);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(sz)) {
+        ctx.font = `700 ${Math.max(9, Math.min(256, sz))}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+        ctx.textAlign = a === 1 ? 'center' : a === 2 ? 'right' : 'left'; ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = rgbaCss(rgba); ctx.fillText(TD.decode(bytes.subarray(off + 24, off + 24 + b)), x, y);
+      }
       off += rec;
     } else if (op === 8) {
       if (off + 28 > end) break;
-      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), rIn = Math.max(0.5, dv.getFloat32(off + 12, true)), rOut = Math.max(rIn + 0.5, dv.getFloat32(off + 16, true));
-      const g = ctx.createRadialGradient(cx, cy, rIn * 0.25, cx, cy, rOut);
-      g.addColorStop(0, rgbaCss(dv.getUint32(off + 20, true))); g.addColorStop(1, rgbaCss(dv.getUint32(off + 24, true)));
-      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, rOut, 0, Math.PI * 2); ctx.fill(); off += 28;
+      const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true);
+      const rawIn = dv.getFloat32(off + 12, true), rawOut = dv.getFloat32(off + 16, true);
+      if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(rawIn) && Number.isFinite(rawOut)) {
+        const rIn = Math.max(0.5, rawIn), rOut = Math.max(rIn + 0.5, rawOut);
+        const g = ctx.createRadialGradient(cx, cy, rIn * 0.25, cx, cy, rOut);
+        g.addColorStop(0, rgbaCss(dv.getUint32(off + 20, true))); g.addColorStop(1, rgbaCss(dv.getUint32(off + 24, true)));
+        ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, rOut, 0, Math.PI * 2); ctx.fill();
+      }
+      off += 28;
     } else if (op === 9) {
       if (off + 36 > end) break;
       const cx = dv.getFloat32(off + 4, true), cy = dv.getFloat32(off + 8, true), w = dv.getFloat32(off + 12, true), h = dv.getFloat32(off + 16, true);
       const rot = dv.getFloat32(off + 20, true), accent = dv.getUint32(off + 24, true), glow = dv.getUint32(off + 28, true);
-      ctx.save(); ctx.translate(cx, cy); if (rot !== 0) ctx.rotate(rot);
-      const gThr = ctx.createRadialGradient(0, h * 0.3, 2, 0, h * 0.45, w * 0.42);
-      gThr.addColorStop(0, rgbaCss((glow & 0xffffff00) | 180)); gThr.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = gThr; ctx.beginPath(); ctx.ellipse(0, h * 0.32, w * 0.44, h * 0.45, 0, 0, Math.PI * 2); ctx.fill();
-      ctx.beginPath(); ctx.ellipse(0, 2, w * 0.5, h * 0.42, 0, 0, Math.PI * 2); ctx.fillStyle = '#11222c'; ctx.fill();
-      ctx.lineWidth = 2; ctx.strokeStyle = rgbaCss(accent); ctx.stroke();
-      ctx.beginPath(); ctx.ellipse(0, -3, w * 0.23, h * 0.36, 0, Math.PI, Math.PI * 2); ctx.fillStyle = rgbaCss((glow & 0xffffff00) | 200); ctx.fill();
-      ctx.fillStyle = '#ffffff';
-      for (const lx of [-0.34, -0.17, 0, 0.17, 0.34]) { ctx.beginPath(); ctx.arc(w * lx, 2, 2.1, 0, Math.PI * 2); ctx.fill(); }
-      ctx.restore(); off += 36;
+      if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(w) && Number.isFinite(h) && Number.isFinite(rot) && w > 0 && h > 0) {
+        ctx.save(); ctx.translate(cx, cy); if (rot !== 0) ctx.rotate(rot);
+        const gThr = ctx.createRadialGradient(0, h * 0.3, Math.min(2, w * 0.2), 0, h * 0.45, Math.max(0.5, w * 0.42));
+        gThr.addColorStop(0, rgbaCss((glow & 0xffffff00) | 180)); gThr.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.fillStyle = gThr; ctx.beginPath(); ctx.ellipse(0, h * 0.32, w * 0.44, h * 0.45, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.ellipse(0, 2, w * 0.5, h * 0.42, 0, 0, Math.PI * 2); ctx.fillStyle = '#11222c'; ctx.fill();
+        ctx.lineWidth = 2; ctx.strokeStyle = rgbaCss(accent); ctx.stroke();
+        ctx.beginPath(); ctx.ellipse(0, -3, w * 0.23, h * 0.36, 0, Math.PI, Math.PI * 2); ctx.fillStyle = rgbaCss((glow & 0xffffff00) | 200); ctx.fill();
+        ctx.fillStyle = '#ffffff';
+        for (const lx of [-0.34, -0.17, 0, 0.17, 0.34]) { ctx.beginPath(); ctx.arc(w * lx, 2, 2.1, 0, Math.PI * 2); ctx.fill(); }
+        ctx.restore();
+      }
+      off += 36;
     } else if (op === 10) {
       if (off + 20 > end) break;
       if (emitEvents && audio) audio.trigger(a, dv.getFloat32(off + 4, true), dv.getFloat32(off + 8, true), dv.getFloat32(off + 12, true));
