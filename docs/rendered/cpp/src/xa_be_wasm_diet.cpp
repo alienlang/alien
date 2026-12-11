@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 126 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -10947,35 +10947,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_num_ty_str_p(auto s) {
+  return (al_equal(s, "i64") ||
+    al_equal(s, "int") ||
+    al_equal(s, "integer") ||
+    al_equal(s, "f64") ||
+    al_equal(s, "float") ||
+    al_equal(s, "num") ||
+    al_equal(s, "fix") ||
+    al_equal(s, "fixnum"));
+}
+
 /// True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 // local
 [[nodiscard]] AlVal xa_be_wasm_num_ty_p(auto t0) {
   if (al_equal(t0, int64_t{1})) {
     return true;
   } else if (al_is_str(t0)) {
-    return xa_str_in(
-      al_string_downcase(t0),
-      "i64",
-      "int",
-      "integer",
-      "f64",
-      "float",
-      "num",
-      "fix",
-      "fixnum"
-    );
+    return xa_be_wasm_num_ty_str_p(al_string_downcase(t0));
   } else if (al_is_sym(t0) && (!al_is_null(t0))) {
-    return xa_str_in(
-      al_string_downcase(al_str(t0)),
-      "i64",
-      "int",
-      "integer",
-      "f64",
-      "float",
-      "num",
-      "fix",
-      "fixnum"
-    );
+    return xa_be_wasm_num_ty_str_p(al_string_downcase(al_str(t0)));
   } else {
     return nullptr;
   }
@@ -11292,6 +11285,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_fx_cmp_rt_p(auto cn) {
+  return (al_equal(cn, "rt_b_fx_eq") ||
+    al_equal(cn, "rt_b_fx_lt") ||
+    al_equal(cn, "rt_b_fx_gt") ||
+    al_equal(cn, "rt_b_fx_le") ||
+    al_equal(cn, "rt_b_fx_ge"));
+}
+
 /// Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 // local
 [[nodiscard]] AlVal xa_be_wasm_blk_fxcall_var(auto insts, auto i, auto n) {
@@ -11303,7 +11306,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto args = xa_air_inst_args(ins);
     const auto cn = al_if(al_equal(op, "call.rt"), [&]() { return xa_air_v_callee_name(args); }, [&]() { return nullptr; });
     if ((!al_is_null(cn)) &&
-      al_truthy(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) &&
+      al_truthy(xa_be_wasm_fx_cmp_rt_p(cn)) &&
       (xa_list_len(args) >= int64_t{2}) &&
       al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var"))) {
       return xa_air_v_op_arg1(al_nth(int64_t{1}, args));
@@ -11815,7 +11818,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto cargs = al_if(al_is_null(cn), [&]() { return nullptr; }, [&]() { return al_tail(args); });
     const auto fgm1 = [&]() -> AlVal {
       if ((!al_is_null(cn)) &&
-        al_truthy(xa_str_in(cn, "rt_b_fx_eq", "rt_b_fx_lt", "rt_b_fx_gt", "rt_b_fx_le", "rt_b_fx_ge")) &&
+        al_truthy(xa_be_wasm_fx_cmp_rt_p(cn)) &&
         al_is_pair(cargs) &&
         al_eq(xa_air_v_op_tag(al_head(cargs)), al_sym("var"))) {
         return al_put(al_if(al_is_null(fgm), [&]() { return AlMap{}; }, [&]() { return fgm; }), xa_air_v_op_arg1(al_head(cargs)), true);

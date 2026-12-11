@@ -1,0 +1,376 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln -- Compiler hardening & UX verification:
+;;; 1. Zero-waiver Phase 0 forward-macro ordering guard (empty nil allowlist in xa_st_phase0.aln).
+;;; 2. Opt-in static warnings (--warn=unused, --warn=shadow, --warn=all, -Werror, plain, JSON, default-off).
+;;; 3. Whole-program cached -g ELF64 support for --xao-cache, --auto-xao, and alien-link (cold/warm cache,
+;;;    truthful cache stats, isolation, --bss-size, non-Linux rejection, prefix-map, 0-byte PT_LOAD drift,
+;;;    llvm-dwarfdump --verify, live gdb multi-module breakpoints & locals).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
+(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at bs i)))
+      (bytes-to-hex-loop bs (fx+ i 1) n
+        (cons (bytes-byte (hex-nib (fxand b 15)))
+          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
+
+;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
+(def- file-sha ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (vec-ref r 0) 'ok)
+      (bytes-to-hex-loop (sha256 (vec-ref r 1)) 0 32 nil)
+      "")))
+
+;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((opt-p (cat "/opt/llvm/bin/" name)))
+    (if (sys-stat opt-p)
+      opt-p
+      (let ((r (sys-exec (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null || true")) "")))
+        (s/trim-right (cadr r))))))
+
+;; True when `hay` contains `needle`.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Verify Deliverable 1: Phase 0 forward-macro allowlist is strictly empty (`nil`) and Phase 0 passes.
+(def- test-zero-waiver-phase0 () -> i64 (!io !fs-ro !exec)
+  (let* ((src (read-file "tools/self_test/xa_st_phase0.aln"))
+         (zero-ok (and (has-sub src "(def xat-phase0-forward-macro-guard-compiler (raw-forms)\n  (xat-fm-run-guard raw-forms nil))")
+                       (not (has-sub src "xa-obj-coff-init-program-ir-qs:xa-cmod-upd"))
+                       (not (has-sub src "xa-be-wasm-num-ty-p:xa-str-in"))))
+         (f0 (report zero-ok "Phase 0 forward-macro allowlist is empty (0 waivers)" "allowlist entries still present"))
+         (r (sys-exec (list "build/alien-test" "--only" "0") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (f1 (report (and (fx= (car r) 0) (has-sub out "[PASS] Phase 0"))
+               "Phase 0 passes with 0 forward-macro waivers"
+               (cat "rc=" (str (car r)) " out=" (sub out 0 (if (fx> (len out) 200) 200 (len out)))))))
+    (fx+ f0 f1)))
+
+;; Run `build/alien` on `src-path` with `extra` flags and return `(vec rc stdout stderr)`.
+(def- run-alien ((src-path str) (out-path str) (extra (list str))) -> vec (!exec)
+  (let ((r (sys-exec (append (list "build/alien" "--file" src-path "--lib-dir" "lib" "--bin" out-path) extra) "")))
+    (vec (car r) (cadr r) (nth 2 r))))
+
+;; Verify Deliverable 2a: default-off, --warn=unused, --warn=shadow, --warn=all, and clean-code 0-warning checks.
+(def- test-warnings-core ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-warn (cat tmp "/w_all.aln"))
+         (f-clean (cat tmp "/w_clean.aln"))
+         (out (cat tmp "/w_out")))
+    (bytes-write-file
+      (cat "(import str :as unused_s)\n"
+           "(def- dead-fn (x) (+ x 1))\n"
+           "(def- live-fn (x) (* x 2))\n"
+           "(def main ()\n"
+           "  (let ((x 10)\n"
+           "        (y 20)\n"
+           "        (_ign 30))\n"
+           "    (let* ((z 1)\n"
+           "           (x (+ x 5)))\n"
+           "      (live-fn x))))\n")
+      f-warn 384)
+    (bytes-write-file
+      (cat "(def- helper ((n i64)) -> i64 (+ n 1))\n"
+           "(def main () -> i64\n"
+           "  (let ((a 41)\n"
+           "        (_unused_ok 99))\n"
+           "    (helper a)))\n")
+      f-clean 384)
+    (let* ((r-def (run-alien f-warn out nil))
+           (r-defj (run-alien f-warn out (list "--json")))
+           (r-un (run-alien f-warn out (list "--warn=unused")))
+           (r-sh (run-alien f-warn out (list "--warn" "shadow")))
+           (r-all (run-alien f-warn out (list "--warn=all")))
+           (r-cl (run-alien f-clean out (list "--warn=all" "-Werror")))
+           (f0 (report (and (fx= (at r-def 0) 0)
+                            (not (has-sub (at r-def 2) "warning["))
+                            (fx= (at r-defj 0) 0)
+                            (not (has-sub (at r-defj 1) "\"warnings\"")))
+                 "warn: default-off emits 0 warnings and unchanged --json" (cat (at r-def 2) (at r-defj 1))))
+           (f1 (report (and (fx= (at r-un 0) 0)
+                            (has-sub (at r-un 2) "warning[unused]: unused import 'str' (alias 'unused_s')")
+                            (has-sub (at r-un 2) "warning[unused]: unused private function 'dead-fn'")
+                            (has-sub (at r-un 2) "warning[unused]: unused variable 'y' in let")
+                            (has-sub (at r-un 2) "warning[unused]: unused variable 'z' in let*")
+                            (not (has-sub (at r-un 2) "_ign"))
+                            (not (has-sub (at r-un 2) "warning[shadow]")))
+                 "warn: --warn=unused catches import/def-/let/let* and ignores _-prefix" (at r-un 2)))
+           (f2 (report (and (fx= (at r-sh 0) 0)
+                            (has-sub (at r-sh 2) "warning[shadow]: variable 'x' shadows outer binding")
+                            (has-sub (at r-sh 2) ":9:")
+                            (not (has-sub (at r-sh 2) "warning[unused]")))
+                 "warn: --warn shadow catches inner shadowing at inner line" (at r-sh 2)))
+           (f3 (report (and (fx= (at r-all 0) 0)
+                            (has-sub (at r-all 2) "warning[unused]:")
+                            (has-sub (at r-all 2) "warning[shadow]:")
+                            (has-sub (at r-all 2) "--> ")
+                            (has-sub (at r-all 2) "^"))
+                 "warn: --warn=all emits rich caret spans for both categories" (at r-all 2)))
+           (f4 (report (and (fx= (at r-cl 0) 0) (not (has-sub (at r-cl 2) "warning[")))
+                 "warn: clean code produces 0 warnings even with --warn=all -Werror" (at r-cl 2))))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+
+;; Verify Deliverable 2b: --diag-format=plain, ALIEN_DIAG_PLAIN=1, --json warnings, and -Werror exit status.
+(def- test-warnings-formats ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-warn (cat tmp "/w_all.aln"))
+         (f-clean (cat tmp "/w_clean.aln"))
+         (out (cat tmp "/w_out2"))
+         (r-pl (run-alien f-warn out (list "--warn=all" "--diag-format=plain")))
+         (r-env (sys-exec (list "/bin/sh" "-c"
+                  (cat "ALIEN_DIAG_PLAIN=1 build/alien --file '" f-warn "' --lib-dir lib --warn=all --bin '" out "'")) ""))
+         (r-json (run-alien f-warn out (list "--warn=all" "--json")))
+         (r-cl-j (run-alien f-clean out (list "--warn=all" "--json")))
+         (r-werr (run-alien f-warn out (list "--warn=all" "-Werror")))
+         (r-werr-j (run-alien f-warn out (list "--warn=all" "--warn-error" "--json")))
+         (f0 (report (and (fx= (at r-pl 0) 0)
+                          (has-sub (at r-pl 2) ": warning[unused]:")
+                          (not (has-sub (at r-pl 2) "--> ")))
+               "warn: --diag-format=plain suppresses carets" (at r-pl 2)))
+         (f1 (report (and (fx= (car r-env) 0)
+                          (has-sub (nth 2 r-env) ": warning[shadow]:")
+                          (not (has-sub (nth 2 r-env) "--> ")))
+               "warn: ALIEN_DIAG_PLAIN=1 suppresses carets" (nth 2 r-env)))
+         (f2 (report (and (fx= (at r-json 0) 0)
+                          (has-sub (at r-json 1) "\"ok\":true")
+                          (has-sub (at r-json 1) "\"warnings\":[")
+                          (has-sub (at r-json 1) "\"kind\":\"unused\"")
+                          (has-sub (at r-json 1) "\"kind\":\"shadow\"")
+                          (fx= (at r-cl-j 0) 0)
+                          (has-sub (at r-cl-j 1) "\"warnings\":[]"))
+               "warn: --json emits structured warnings array" (cat (at r-json 1) (at r-cl-j 1))))
+         (f3 (report (and (not (fx= (at r-werr 0) 0))
+                          (has-sub (at r-werr 2) "warnings treated as errors (-Werror)")
+                          (not (fx= (at r-werr-j 0) 0))
+                          (has-sub (at r-werr-j 1) "\"ok\":false")
+                          (has-sub (at r-werr-j 1) "\"warnings\":["))
+               "warn: -Werror / --warn-error fails compilation in text and JSON modes" (cat (at r-werr 2) (at r-werr-j 1)))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; True when two static ELF images have 0-byte loaded drift (identical bytes except e_shoff/shnum/shstrndx in 40..64).
+(def- elf-loaded-eq-p ((plain-path str) (dbg-path str)) -> bool (!fs-ro !try)
+  (let* ((pb (read-file plain-path))
+         (db (read-file dbg-path))
+         (pn (len pb)))
+    (and (fx>= pn 64)
+         (fx>= (len db) pn)
+         (equal (sub pb 0 40) (sub db 0 40))
+         (equal (sub pb 64 pn) (sub db 64 pn)))))
+
+;; Verify Deliverable 3a: --xao-cache -g and --auto-xao -g builds, warm hits, cache isolation, and 0-byte drift.
+(def- test-xao-dbg-cache ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((f-mod (cat tmp "/mod_math.aln"))
+         (f-main (cat tmp "/main.aln"))
+         (cdir (cat tmp "/xao_cache"))
+         (b-dbg1 (cat tmp "/app_xao_dbg1"))
+         (b-dbg2 (cat tmp "/app_xao_dbg2"))
+         (b-nodbg (cat tmp "/app_nodbg"))
+         (b-xao-nodbg (cat tmp "/app_xao_nodbg"))
+         (b-pmap (cat tmp "/app_xao_pmap"))
+         (b-auto (cat tmp "/app_auto_dbg")))
+    (bytes-write-file
+      (cat "(module mod_math\n"
+           "  (export add-scaled)\n"
+           "  (def add-scaled ((a i64) (b i64)) -> i64 !io\n"
+           "    (let* ((scaled (fx* a 10))\n"
+           "           (total (fx+ scaled b)))\n"
+           "      (print scaled)\n"
+           "      (fx+ total (fx- scaled scaled)))))\n")
+      f-mod 384)
+    (bytes-write-file
+      (cat "(import mod_math :as m)\n"
+           "(def compute ((n i64)) -> i64 !io\n"
+           "  (let* ((base (fx+ n 1))\n"
+           "         (delta (fx+ n 2))\n"
+           "         (ans (m/add-scaled base delta)))\n"
+           "    (print base)\n"
+           "    (fx+ ans (fx+ base delta))))\n"
+           "(def main () -> i64 !io\n"
+           "  (compute 3))\n")
+      f-main 384)
+    (let* ((r-cold (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--xao-cache" cdir "-g" "--bin" b-dbg1) ""))
+           (r-run (sys-exec (list b-dbg1 "--call" "main") ""))
+           (r-warm (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--xao-cache" cdir "-g" "--bin" b-dbg2) ""))
+           (r-xn (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--xao-cache" cdir "--bin" b-xao-nodbg) ""))
+           (r-xn-run (sys-exec (list b-xao-nodbg "--call" "main") ""))
+           (r-nd (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--bin" b-nodbg) ""))
+           (r-pm (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--xao-cache" cdir "-g"
+                                 "--debug-prefix-map" (cat tmp "=/p6xao") "--bin" b-pmap) ""))
+           (r-auto (sys-exec (list "build/alien" "--file" f-main "--lib-dir" tmp "--auto-xao" "-g" "--bin" b-auto) ""))
+           (sha1 (file-sha b-dbg1))
+           (sha2 (file-sha b-dbg2))
+           (sha-pm (file-sha b-pmap))
+           (dd (find-tool "llvm-dwarfdump"))
+           (f0 (report (and (fx= (car r-cold) 0) (fx= (car r-run) 0) (has-sub (cadr r-run) "54"))
+                 "xao -g: cold multi-module build runs cleanly (54)" (cat (cadr r-cold) (nth 2 r-cold) (cadr r-run))))
+           (f1 (report (and (fx= (car r-warm) 0) (fx> (len sha1) 0) (equal sha1 sha2))
+                 "xao -g: warm cache hit produces byte-identical binary" (cat sha1 " vs " sha2)))
+           (f2 (report (and (fx= (car r-xn) 0) (fx= (car r-xn-run) 0) (has-sub (cadr r-xn-run) "54")
+                            (fx= (car r-pm) 0) (not (equal sha1 sha-pm)))
+                 "xao -g: cache isolation between non--g, -g, and --debug-prefix-map" (cat (nth 2 r-xn) (nth 2 r-pm))))
+           (f3 (report (and (fx= (car r-auto) 0) (not (null (sys-stat (cat tmp "/.alien_xao_cache")))))
+                 "xao -g: --auto-xao -g builds and populates .alien_xao_cache" (nth 2 r-auto)))
+           (f4 (report (and (fx= (car r-nd) 0) (elf-loaded-eq-p b-nodbg b-dbg1))
+                 "xao -g: 0-byte loaded .text/.data byte-for-byte drift vs non--g ELF64"
+                 "loaded ELF bytes differed"))
+           (f5 (if (equal dd "")
+                 (progn (print "[SKIP] xao -g: llvm-dwarfdump --verify: llvm-dwarfdump not found") 0)
+                 (let* ((vr (sys-exec (list dd "--verify" b-dbg1) ""))
+                        (dr (sys-exec (list dd "--debug-info" b-pmap) "")))
+                   (report (and (fx= (car vr) 0) (has-sub (cadr vr) "No errors.")
+                                (fx= (car dr) 0) (has-sub (cadr dr) "/p6xao/main.aln"))
+                     "xao -g: llvm-dwarfdump --verify No errors. + --debug-prefix-map CU remap"
+                     (cat (cadr vr) (nth 2 vr)))))))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+
+;; Verify Deliverable 3b: live gdb breaks in both main.aln and imported mod_math.aln and inspects local variables.
+(def- test-xao-dbg-gdb ((tmp str)) -> i64 (!io !fs-ro !exec)
+  (let ((gdb (find-tool "gdb"))
+        (bin (cat tmp "/app_xao_dbg1"))
+        (f-main (cat tmp "/main.aln"))
+        (f-mod (cat tmp "/mod_math.aln")))
+    (if (equal gdb "")
+      (progn (print "[SKIP] xao -g: live gdb multi-module breakpoints: gdb not found") 0)
+      (let* ((r (sys-exec
+                  (list gdb "-n" "-batch"
+                        "-ex" (cat "break " f-mod ":6")
+                        "-ex" (cat "break " f-main ":6")
+                        "-ex" "run --call main"
+                        "-ex" "info locals"
+                        "-ex" "continue"
+                        "-ex" "info locals"
+                        "-ex" "continue"
+                        bin)
+                  ""))
+             (out (cat (cadr r) (nth 2 r))))
+        (report (and (fx= (car r) 0)
+                     (has-sub out "mod_math.aln:6")
+                     (has-sub out "main.aln:6")
+                     (has-sub out "b=5")
+                     (has-sub out "scaled = 40")
+                     (has-sub out "base = 4")
+                     (has-sub out "ans = 45"))
+          "xao -g: live gdb breaks & inspects locals in both main.aln and imported mod_math.aln"
+          out)))))
+
+;; Verify Deliverable 2c: local defmacro suppression under -Werror and |...| multiline symbol line:col reporting.
+(def- test-warnings-edge-cases ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((f-mac (cat tmp "/w_mac.aln"))
+         (f-pipe (cat tmp "/w_pipe.aln"))
+         (out (cat tmp "/w_edge_out")))
+    (bytes-write-file
+      (cat "(defmacro use-it () 'it)\n"
+           "(def main () -> i64\n"
+           "  (let ((it 42))\n"
+           "    (use-it)))\n")
+      f-mac 384)
+    (bytes-write-file
+      (cat "(def main () -> i64\n"
+           "  (let ((|multi\nline| 99))\n"
+           "    42))\n")
+      f-pipe 384)
+    (let* ((r-mac (run-alien f-mac out (list "--warn=unused" "-Werror")))
+           (r-pipe (run-alien f-pipe out (list "--warn=unused" "--diag-format=plain")))
+           (f0 (report (and (fx= (at r-mac 0) 0)
+                            (not (has-sub (at r-mac 2) "warning[unused]")))
+                 "warn: local defmacro call suppresses false-positive unused-var under -Werror"
+                 (at r-mac 2)))
+           (f1 (report (and (fx= (at r-pipe 0) 0)
+                            (has-sub (at r-pipe 2) ":2:10: warning[unused]:")
+                            (not (has-sub (at r-pipe 2) ":1:1: warning[unused]:")))
+                 "warn: |...| symbol with newline reports real line:col (2:10, not 1:1)"
+                 (at r-pipe 2))))
+      (fx+ f0 f1))))
+
+;; Verify Deliverable 3c: alien-link --help, non-Linux -g rejection, truthful whole-program -g stats, and --bss-size.
+(def- test-alien-link-dbg-cli ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((f-mod (cat tmp "/mod_math.aln"))
+         (f-main (cat tmp "/main.aln"))
+         (man (cat tmp "/dbg.manifest"))
+         (cdir (cat tmp "/al_dbg_cache"))
+         (o1 (cat tmp "/al_dbg1.elf"))
+         (o2 (cat tmp "/al_dbg2.elf"))
+         (o-bss (cat tmp "/al_dbg_bss.elf"))
+         (o-bad (cat tmp "/al_dbg_bad.obj")))
+    (bytes-write-file (cat f-mod "\n" f-main "\n") man 384)
+    (let* ((r-help (sys-exec (list "build/alien-link" "--help") ""))
+           (r-win (sys-exec (list "build/alien-link" "--manifest" man "--out" o-bad
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                  "--target" "x86_64-pc-windows-msvc" "-g") ""))
+           (r-mac (sys-exec (list "build/alien-link" "--manifest" man "--out" o-bad
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                  "--target" "aarch64-apple-darwin" "-g") ""))
+           (r-cold (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o1
+                                   "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                   "-g" "--json") ""))
+           (r-warm (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o2
+                                   "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                   "-g" "--json") ""))
+           (r-bss (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-bss
+                                  "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                  "-g" "--bss-size" "262144") ""))
+           (r-bss-lo (sys-exec (list "build/alien-link" "--manifest" man "--out-elf" o-bad
+                                     "--compiler" "build/alien-compiler" "--cache-dir" cdir
+                                     "-g" "--bss-size" "65536") ""))
+           (s-win (cat (cadr r-win) (nth 2 r-win)))
+           (s-mac (cat (cadr r-mac) (nth 2 r-mac)))
+           (sha1 (file-sha o1))
+           (sha-bss (file-sha o-bss))
+           (f0 (report (and (fx= (car r-help) 0)
+                            (has-sub (cadr r-help) "-g")
+                            (has-sub (cadr r-help) "--debug-prefix-map"))
+                 "alien-link -g: --help documents -g and --debug-prefix-map" (cadr r-help)))
+           (f1 (report (and (not (fx= (car r-win) 0))
+                            (has-sub s-win "only supported on Linux ELF64")
+                            (not (fx= (car r-mac) 0))
+                            (has-sub s-mac "only supported on Linux ELF64"))
+                 "alien-link -g: rejects Win64 and Darwin targets with clear error"
+                 (cat s-win " | " s-mac)))
+           (f2 (report (and (fx= (car r-cold) 0)
+                            (has-sub (cadr r-cold) "\"cache_mode\": \"whole_program_dbg_elf\"")
+                            (has-sub (cadr r-cold) "\"elf_hit\": false")
+                            (has-sub (cadr r-cold) "\"hits\": 0")
+                            (has-sub (cadr r-cold) "\"misses\": 1")
+                            (fx= (car r-warm) 0)
+                            (has-sub (cadr r-warm) "\"elf_hit\": true")
+                            (has-sub (cadr r-warm) "\"hits\": 1")
+                            (has-sub (cadr r-warm) "\"misses\": 0"))
+                 "alien-link -g: --json reports truthful whole-program cache hit/miss stats"
+                 (cat (cadr r-cold) (cadr r-warm))))
+           (f3 (report (and (fx= (car r-bss) 0)
+                            (fx> (len sha-bss) 0)
+                            (not (equal sha1 sha-bss))
+                            (not (fx= (car r-bss-lo) 0))
+                            (has-sub (cat (cadr r-bss-lo) (nth 2 r-bss-lo)) "minimum runtime BSS"))
+                 "alien-link -g: honors --bss-size > 180224 in key/ELF and rejects < 180224"
+                 (cat (nth 2 r-bss) (cadr r-bss-lo) (nth 2 r-bss-lo)))))
+      (fx+ f0 (fx+ f1 (fx+ f2 f3))))))
+
+;; Run all Phase 6 Track 4 verification suites and return total failure count.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "p6t4_test"
+    (lambda ((tmp str)) -> i64
+      (let* ((f0 (test-zero-waiver-phase0))
+             (f1 (test-warnings-core tmp))
+             (f2 (test-warnings-formats tmp))
+             (f2c (test-warnings-edge-cases tmp))
+             (f3 (test-xao-dbg-cache tmp))
+             (f3c (test-alien-link-dbg-cli tmp))
+             (f4 (test-xao-dbg-gdb tmp))
+             (fails (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f2c (fx+ f3 (fx+ f3c f4))))))))
+        (if (fx= fails 0)
+          (progn (print "ALL P6 TRACK 4 CHECKS PASSED!") 0)
+          (progn (print (cat "P6 TRACK 4 FAILED: " (str fails) " check(s)")) 1))))))

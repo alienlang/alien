@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 58 fns, 0 structs | 36 effectful]
+# [Alien pure view (python) | 61 fns, 0 structs | 36 effectful]
 # effects: sys-exec=21
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -49,17 +49,52 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 # 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 # 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 # 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+# Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
+# local
+def xal_hex_encode_loop(s: str, i: int, n: int, acc: XalStrlist) -> str:
+    if (i >= n):
+        return bytes_concat(reverse(acc))
+    else:
+        b = al_at(s, i)
+        return xal_hex_encode_loop(s, al_wrap((i + 1)), n, cons(xalj_hex_nibble((b & 15)), cons(xalj_hex_nibble(((b >> 4) & 15)), acc)))
+
+# Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+# local
+def xal_tc_set_prefix(cur: str, pfx: str) -> str:
+    p = string_find(cur, "+", 0)
+    if (p < 0):
+        return pfx
+    else:
+        return (pfx + al_sub(cur, p, al_len(cur)))
+
+# Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+# local
+def xal_tc_get_prefix(cur: str) -> str:
+    p = string_find(cur, "+", 0)
+    if (p < 0):
+        return cur
+    else:
+        return al_sub(cur, 0, p)
+
 # Construct the default CLI options vector expected by xal-parse-cli.
 # local
 def xal_default_cli_opts() -> list[Any]:
     return ["", "", "", "", 4, 180224, None, None, "x86_64-linux", "", None, "", None, "", "", ""]
 
-# Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+# Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 def xal_parse_cli(args: XalStrlist, opts: list[Any]):
     if (al_len(opts) < 11):
         return (None, "Internal error: xal-parse-cli requires an 11-slot options vector")
     elif (args is None):
-        return (opts, None)
+        tcm = al_at(opts, 9)
+        tgt = al_at(opts, 8)
+        if ((string_find(tcm, "+dmap:", 0) >= 0) and (string_find(tcm, "+dbg", 0) < 0)):
+            return (None, "CLI error: --debug-prefix-map requires -g")
+        elif ((string_find(tcm, "+dbg", 0) >= 0) and
+            (not (al_equal(tgt, "x86_64-linux") or al_equal(tgt, "aarch64-linux")))):
+            return (None, ("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + tgt))
+        else:
+            return (opts, None)
     else:
         flag = head(args)
         rem = tail(args)
@@ -106,15 +141,27 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
             else:
                 return xal_parse_cli(rem, map_put(opts, 15, ("on" if al_equal(flag, "--a64-dotprod") else "off")))
         elif al_equal(flag, "--strict-types"):
-            if al_equal(al_at(opts, 9), "notc"):
+            if al_equal(xal_tc_get_prefix(al_at(opts, 9)), "notc"):
                 return (None, "CLI error: --strict-types cannot be combined with --no-typecheck")
             else:
-                return xal_parse_cli(rem, map_put(opts, 9, "strict"))
+                return xal_parse_cli(rem, map_put(opts, 9, xal_tc_set_prefix(al_at(opts, 9), "strict")))
         elif al_equal(flag, "--no-typecheck"):
-            if al_equal(al_at(opts, 9), "strict"):
+            if al_equal(xal_tc_get_prefix(al_at(opts, 9)), "strict"):
                 return (None, "CLI error: --strict-types cannot be combined with --no-typecheck")
             else:
-                return xal_parse_cli(rem, map_put(opts, 9, "notc"))
+                return xal_parse_cli(rem, map_put(opts, 9, xal_tc_set_prefix(al_at(opts, 9), "notc")))
+        elif (al_equal(flag, "-g") or al_equal(flag, "--debug-info")):
+            cur = al_at(opts, 9)
+            return xal_parse_cli(rem, map_put(opts, 9, (cur if (string_find(cur, "+dbg", 0) >= 0) else (cur + "+dbg"))))
+        elif al_equal(flag, "--debug-prefix-map"):
+            if (rem is None):
+                return (None, "Missing value for --debug-prefix-map")
+            else:
+                v = head(rem)
+                if (string_find(v, "=", 0) <= 0):
+                    return (None, ("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " + v))
+                else:
+                    return xal_parse_cli(tail(rem), map_put(opts, 9, (al_at(opts, 9) + "+dmap:" + xal_hex_encode_loop(v, 0, al_len(v), None))))
         elif al_equal(flag, "--manifest"):
             if (rem is None):
                 return (None, "Missing value for --manifest")
@@ -291,11 +338,63 @@ def xal_ext_summary_target_p(tgt: str) -> bool:
         )
     )
 
-# Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
+# Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
 # !caps: !io
 def xal_print_build_json(st: list[Any]):
     tgt = al_vec_get_or(st, 25, "")
-    if al_truthy(xal_ext_summary_target_p(tgt)):
+    if al_equal(tgt, "linux-dbg-elf"):
+        return print(
+            bytes_concat(
+                [
+                    "{\n",
+                    "  \"target\": ",
+                    xal_json_str(al_vec_get_or(st, 26, "")),
+                    ",\n",
+                    "  \"cache_mode\": \"whole_program_dbg_elf\",\n",
+                    "  \"out_elf\": ",
+                    xal_json_str(al_at(st, 0)),
+                    ",\n",
+                    "  \"manifest\": ",
+                    xal_json_str(al_at(st, 1)),
+                    ",\n",
+                    "  \"compiler\": ",
+                    xal_json_str(al_at(st, 2)),
+                    ",\n",
+                    "  \"cache_dir\": ",
+                    xal_json_str(al_at(st, 3)),
+                    ",\n",
+                    "  \"total_modules\": ",
+                    str(al_at(st, 4)),
+                    ",\n",
+                    "  \"elf_hit\": ",
+                    xal_json_bool(al_at(st, 11)),
+                    ",\n",
+                    "  \"hits\": ",
+                    str(al_at(st, 7)),
+                    ",\n",
+                    "  \"misses\": ",
+                    str(al_at(st, 8)),
+                    ",\n",
+                    "  \"scan_ms\": ",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ",\n",
+                    "  \"compile_ms\": ",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ",\n",
+                    "  \"link_ms\": ",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ",\n",
+                    "  \"total_ms\": ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    ",\n",
+                    "  \"elf_bytes\": ",
+                    str(al_at(st, 18)),
+                    "\n",
+                    "}"
+                ]
+            )
+        )
+    elif al_truthy(xal_ext_summary_target_p(tgt)):
         return print(
             bytes_concat(
                 [
@@ -440,7 +539,32 @@ def xal_print_build_json(st: list[Any]):
 # Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 # !caps: !io
 def xal_print_build_text(st: list[Any]):
-    if al_truthy(xal_ext_summary_target_p(al_vec_get_or(st, 25, ""))):
+    tgt = al_vec_get_or(st, 25, "")
+    if al_equal(tgt, "linux-dbg-elf"):
+        return print(
+            bytes_concat(
+                [
+                    "Built ",
+                    al_at(st, 0),
+                    " (",
+                    str(al_at(st, 18)),
+                    " B, ",
+                    str(al_at(st, 4)),
+                    " modules, whole-program -g ELF cache ",
+                    ("hit" if al_truthy(al_at(st, 11)) else "miss"),
+                    ") in ",
+                    xal_fmt_ms10(al_at(st, 17)),
+                    " ms (scan=",
+                    xal_fmt_ms10(al_at(st, 13)),
+                    ", compile=",
+                    xal_fmt_ms10(al_at(st, 14)),
+                    ", link=",
+                    xal_fmt_ms10(al_at(st, 16)),
+                    ")"
+                ]
+            )
+        )
+    elif al_truthy(xal_ext_summary_target_p(tgt)):
         return print(
             bytes_concat(
                 [

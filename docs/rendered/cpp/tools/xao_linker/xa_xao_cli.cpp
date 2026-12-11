@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 58 fns, 0 structs | 36 effectful]
+// [Alien pure view (cpp) | 61 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 
 #include <any>
@@ -458,10 +458,50 @@ inline AlVal al_sys_stat(const std::string&) { return nullptr; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
 inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 
+[[nodiscard]] std::string xalj_hex_nibble(int64_t v);
+
 /// Options vec (16 slots):
 /// 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
 /// 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
 /// 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
+/// Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
+// local
+[[nodiscard]] std::string xal_hex_encode_loop(std::string s, int64_t i, int64_t n, XalStrlist acc) {
+  if (i >= n) {
+    return al_bytes_concat(al_reverse(acc));
+  } else {
+    const auto b = al_at(s, i);
+    return xal_hex_encode_loop(
+      s,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_cons(xalj_hex_nibble((b & int64_t{15})), al_cons(xalj_hex_nibble((al_shr(b, int64_t{4}) & int64_t{15})), acc))
+    );
+  }
+}
+
+/// Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+// local
+[[nodiscard]] std::string xal_tc_set_prefix(std::string cur, std::string pfx) {
+  const auto p = al_string_find(cur, "+", int64_t{0});
+  if (p < int64_t{0}) {
+    return pfx;
+  } else {
+    return al_cat(pfx, al_sub(cur, p, al_len(cur)));
+  }
+}
+
+/// Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`.
+// local
+[[nodiscard]] std::string xal_tc_get_prefix(std::string cur) {
+  const auto p = al_string_find(cur, "+", int64_t{0});
+  if (p < int64_t{0}) {
+    return cur;
+  } else {
+    return al_sub(cur, int64_t{0}, p);
+  }
+}
+
 /// Construct the default CLI options vector expected by xal-parse-cli.
 // local
 [[nodiscard]] std::vector<AlVal> xal_default_cli_opts() {
@@ -485,12 +525,22 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
   };
 }
 
-/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode.
+/// Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode.
 [[nodiscard]] std::tuple<AlVal, AlVal> xal_parse_cli(XalStrlist args, std::vector<AlVal> opts) {
   if (al_len(opts) < int64_t{11}) {
     return std::make_tuple(nullptr, "Internal error: xal-parse-cli requires an 11-slot options vector");
   } else if (al_is_null(args)) {
-    return std::make_tuple(opts, nullptr);
+    const auto tcm = al_at_c<9>(opts);
+    const auto tgt = al_at_c<8>(opts);
+    if ((al_string_find(tcm, "+dmap:", int64_t{0}) >= int64_t{0}) &&
+      (al_string_find(tcm, "+dbg", int64_t{0}) < int64_t{0})) {
+      return std::make_tuple(nullptr, "CLI error: --debug-prefix-map requires -g");
+    } else if ((al_string_find(tcm, "+dbg", int64_t{0}) >= int64_t{0}) &&
+      (!(al_equal(tgt, "x86_64-linux") || al_equal(tgt, "aarch64-linux")))) {
+      return std::make_tuple(nullptr, al_cat("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", tgt));
+    } else {
+      return std::make_tuple(opts, nullptr);
+    }
   } else {
     const auto flag = al_head(args);
     const auto rem = al_tail(args);
@@ -552,16 +602,42 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
         );
       }
     } else if (al_equal(flag, "--strict-types")) {
-      if (al_equal(al_at_c<9>(opts), "notc")) {
+      if (al_equal(xal_tc_get_prefix(al_at_c<9>(opts)), "notc")) {
         return std::make_tuple(nullptr, "CLI error: --strict-types cannot be combined with --no-typecheck");
       } else {
-        return xal_parse_cli(rem, al_put(opts, int64_t{9}, "strict"));
+        return xal_parse_cli(
+          rem,
+          al_put(opts, int64_t{9}, xal_tc_set_prefix(al_at_c<9>(opts), "strict"))
+        );
       }
     } else if (al_equal(flag, "--no-typecheck")) {
-      if (al_equal(al_at_c<9>(opts), "strict")) {
+      if (al_equal(xal_tc_get_prefix(al_at_c<9>(opts)), "strict")) {
         return std::make_tuple(nullptr, "CLI error: --strict-types cannot be combined with --no-typecheck");
       } else {
-        return xal_parse_cli(rem, al_put(opts, int64_t{9}, "notc"));
+        return xal_parse_cli(
+          rem,
+          al_put(opts, int64_t{9}, xal_tc_set_prefix(al_at_c<9>(opts), "notc"))
+        );
+      }
+    } else if (al_equal(flag, "-g") || al_equal(flag, "--debug-info")) {
+      const auto cur = al_at_c<9>(opts);
+      return xal_parse_cli(
+        rem,
+        al_put(opts, int64_t{9}, al_if((al_string_find(cur, "+dbg", int64_t{0}) >= int64_t{0}), [&]() { return cur; }, [&]() { return al_cat(cur, "+dbg"); }))
+      );
+    } else if (al_equal(flag, "--debug-prefix-map")) {
+      if (al_is_null(rem)) {
+        return std::make_tuple(nullptr, "Missing value for --debug-prefix-map");
+      } else {
+        const auto v = al_head(rem);
+        if (al_string_find(v, "=", int64_t{0}) <= int64_t{0}) {
+          return std::make_tuple(nullptr, al_cat("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): ", v));
+        } else {
+          return xal_parse_cli(
+            al_tail(rem),
+            al_put(opts, int64_t{9}, al_cat(al_at_c<9>(opts), "+dmap:", xal_hex_encode_loop(v, int64_t{0}, al_len(v), nullptr)))
+          );
+        }
       }
     } else if (al_equal(flag, "--manifest")) {
       if (al_is_null(rem)) {
@@ -785,11 +861,59 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
     al_equal(tgt, "x86_64-pc-windows-msvc"));
 }
 
-/// Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux).
+/// Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux).
 // effects: !io
 [[nodiscard]] AlVal xal_print_build_json(std::vector<AlVal> st) {
   const auto tgt = al_vec_get_or(st, int64_t{25}, "");
-  if (xal_ext_summary_target_p(tgt)) {
+  if (al_equal(tgt, "linux-dbg-elf")) {
+    return al_print(al_bytes_concat(al_list(
+      "{\n",
+      "  \"target\": ",
+      xal_json_str(al_vec_get_or(st, int64_t{26}, "")),
+      ",\n",
+      "  \"cache_mode\": \"whole_program_dbg_elf\",\n",
+      "  \"out_elf\": ",
+      xal_json_str(al_at_c<0>(st)),
+      ",\n",
+      "  \"manifest\": ",
+      xal_json_str(al_at_c<1>(st)),
+      ",\n",
+      "  \"compiler\": ",
+      xal_json_str(al_at_c<2>(st)),
+      ",\n",
+      "  \"cache_dir\": ",
+      xal_json_str(al_at_c<3>(st)),
+      ",\n",
+      "  \"total_modules\": ",
+      al_str(al_at_c<4>(st)),
+      ",\n",
+      "  \"elf_hit\": ",
+      xal_json_bool(al_truthy(al_at_c<11>(st))),
+      ",\n",
+      "  \"hits\": ",
+      al_str(al_at_c<7>(st)),
+      ",\n",
+      "  \"misses\": ",
+      al_str(al_at_c<8>(st)),
+      ",\n",
+      "  \"scan_ms\": ",
+      xal_fmt_ms10(al_at_c<13>(st)),
+      ",\n",
+      "  \"compile_ms\": ",
+      xal_fmt_ms10(al_at_c<14>(st)),
+      ",\n",
+      "  \"link_ms\": ",
+      xal_fmt_ms10(al_at_c<16>(st)),
+      ",\n",
+      "  \"total_ms\": ",
+      xal_fmt_ms10(al_at_c<17>(st)),
+      ",\n",
+      "  \"elf_bytes\": ",
+      al_str(al_at_c<18>(st)),
+      "\n",
+      "}"
+    )));
+  } else if (xal_ext_summary_target_p(tgt)) {
     return al_print(al_bytes_concat(al_list(
       "{\n",
       "  \"target\": ",
@@ -928,7 +1052,28 @@ inline int64_t al_sys_mkdir(const std::string&) { return 0; }
 /// Print a concise single-line human-readable build summary with size, cache hits, and stage timings.
 // effects: !io
 [[nodiscard]] AlVal xal_print_build_text(std::vector<AlVal> st) {
-  if (xal_ext_summary_target_p(al_vec_get_or(st, int64_t{25}, ""))) {
+  const auto tgt = al_vec_get_or(st, int64_t{25}, "");
+  if (al_equal(tgt, "linux-dbg-elf")) {
+    return al_print(al_bytes_concat(al_list(
+      "Built ",
+      al_at_c<0>(st),
+      " (",
+      al_str(al_at_c<18>(st)),
+      " B, ",
+      al_str(al_at_c<4>(st)),
+      " modules, whole-program -g ELF cache ",
+      (al_truthy(al_at_c<11>(st)) ? "hit" : "miss"),
+      ") in ",
+      xal_fmt_ms10(al_at_c<17>(st)),
+      " ms (scan=",
+      xal_fmt_ms10(al_at_c<13>(st)),
+      ", compile=",
+      xal_fmt_ms10(al_at_c<14>(st)),
+      ", link=",
+      xal_fmt_ms10(al_at_c<16>(st)),
+      ")"
+    )));
+  } else if (xal_ext_summary_target_p(tgt)) {
     return al_print(al_bytes_concat(al_list(
       "Built ",
       al_at_c<0>(st),

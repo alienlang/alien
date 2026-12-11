@@ -4330,20 +4330,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   return xat_fm_run_guard(raw_forms, nullptr);
 }
 
-/// Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
-/// (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+/// Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: strictly zero waivers (`nil` allowlist).
 [[nodiscard]] AlVal xat_phase0_forward_macro_guard_compiler(auto raw_forms) {
-  return xat_fm_run_guard(
-    raw_forms,
-    AlMap{
-      {"xa-obj-coff-init-program-ir-qs:xa-cmod-upd", true},
-      {"xa-be-a64-compile-jit:xa-cmod-upd", true},
-      {"xa-be-a64-compile-jit-sandbox:xa-cmod-upd", true},
-      {"xa-be-wasm-num-ty-p:xa-str-in", true},
-      {"xa-be-wasm-blk-fxcall-var:xa-str-in", true},
-      {"xa-be-wasm-spec-f64-insts:xa-str-in", true},
-    }
-  );
+  return xat_fm_run_guard(raw_forms, nullptr);
 }
 
 /// Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,

@@ -41,7 +41,9 @@
            (ms (xac-format-ms (- t1 t0)))
            (tgt-json (if (xac-non-x64-target-p opts)
                        (cat ",\"target\":" (xac-json-str (get opts "target")))
-                       "")))
+                       ""))
+           (wjson (get opts "warn-json"))
+           (warn-fld (if (stringp wjson) (cat ",\"warnings\":" wjson) "")))
       (print
         (bytes-concat
           (list
@@ -50,6 +52,7 @@
             ",\"bytes\":" (str sz)
             ",\"backend\":" (xac-json-str backend)
             tgt-json
+            warn-fld
             ",\"ms\":" ms
             "}"))))
     (progn
@@ -453,6 +456,12 @@
         (xac-forward-io out (xac-enrich-diag opts err))
         nrc))))
 
+;; Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list.
+(def- xac-push-debug-prefix-maps ((maps xac-StrList) (rev xac-StrList)) -> xac-StrList
+  (if (null maps)
+    rev
+    (xac-push-debug-prefix-maps (cdr maps) (cons (car maps) (cons "--debug-prefix-map" rev)))))
+
 ;; Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
 (def xac-build-xao ((opts xac-Opts) (compiler str) (self-dir str) (bin-path str) (t0 i64) (emit-ok bool)) -> i64 (!io !fs !exec !try)
   (let* ((sec-err (xac-unsupported-xao-flags-err opts "--xao-cache"))
@@ -509,7 +518,10 @@
                           (lse-f (if (xac-a64-target-p opts) (xac-a64-lse-flag opts) nil))
                           (dp-f (if (xac-a64-target-p opts) (xac-a64-dotprod-flag opts) nil))
                           (r9 (if (null lse-f) r8 (cons lse-f r8)))
-                          (cmd (reverse (if (null dp-f) r9 (cons dp-f r9))))
+                          (r9b (if (null dp-f) r9 (cons dp-f r9)))
+                          (r10 (xac-push-opt-flag r9b "-g" (get opts "debug-info")))
+                          (r11 (xac-push-debug-prefix-maps (reverse (get opts "debug-prefix-map-rev")) r10))
+                          (cmd (reverse r11))
                           (ex (sys-exec cmd ""))
                           (rc (nth 0 ex))
                           (out (nth 1 ex))
@@ -623,7 +635,9 @@
        (cat "-g is not supported with "
             (if (not (null (get opts "link-shared"))) "--link-shared" "--link-exe")
             " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)"))
-      ((or (get opts "xao-cache") (get opts "auto-xao")) "-g is not supported with --xao-cache or --auto-xao yet")
+      ((and (or (get opts "xao-cache") (get opts "auto-xao"))
+            (xac-non-x64-target-p opts) (not (xac-a64-target-p opts)))
+       "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)")
       (t nil))))
 
 ;; The first `--debug-prefix-map` value without an `=` after a non-empty OLD, or nil.
@@ -2525,6 +2539,31 @@
        "--emit-modulemap path aliases the --emit-header path")
       (t nil))))
 
+;; Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`.
+(def- xac-run-static-warnings ((opts xac-Opts) (file-p str) (t0 i64)) -> (xac-Result any) (!io !fs !exec !try)
+  (let ((mask (map-get-or opts "warn-mask" 0)))
+    (if (fx= mask 0)
+      (cons t opts)
+      (let* ((rd (xa-try (lambda () (read-file file-p))))
+             (src (if (and (eq (at rd 0) 'ok) (stringp (at rd 1))) (at rd 1) ""))
+             (ws (xac-warn-analyze-src src mask))
+             (wjson (xac-warn-json-array file-p ws nil)))
+        (cond
+          ((null ws) (cons t (if (get opts "json") (put opts "warn-json" "[]") opts)))
+          ((get opts "warn-error")
+           (if (get opts "json")
+             (let ((ms (xac-format-ms (- (sys-time-ns) t0))))
+               (print (cat "{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":" wjson ",\"ms\":" ms "}")))
+             (progn
+               (xac-write-stderr (xac-warn-format-text file-p src ws (xac-diag-plain-p opts) nil))
+               (xac-write-stderr "xa_cli: error: warnings treated as errors (-Werror)\n")))
+           (cons nil 1))
+          (t
+           (if (not (get opts "json"))
+             (xac-write-stderr (xac-warn-format-text file-p src ws (xac-diag-plain-p opts) nil))
+             nil)
+           (cons t (if (get opts "json") (put opts "warn-json" wjson) opts))))))))
+
 ;; Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 (def- xac-do-compile-st ((opts xac-Opts) (self-dir str) (t0 i64) (cached-file-st any)) -> i64 (!io !fs !net !exec !try)
   (let* ((file-p (get opts "file"))
@@ -2568,7 +2607,10 @@
                      ((xac-build-output-alias-with-st-p opts binary compiler comp-st file-st)
                       (xac-err-opts opts "compile" "output aliases a compiler input" 1 t0))
                      (file-p
-                      (xac-do-compile-file-ex opts file-p compiler self-dir t0 t))
+                      (let ((wr (xac-run-static-warnings opts file-p t0)))
+                        (if (car wr)
+                          (xac-do-compile-file-ex (cdr wr) file-p compiler self-dir t0 t)
+                          (cdr wr))))
                      (t
                       (xac-do-compile-with opts compiler self-dir t0)))))))))))))
 
