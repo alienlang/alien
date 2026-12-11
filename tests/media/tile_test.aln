@@ -18,6 +18,7 @@
 (import webp :as webp)
 (import webp_lossless :as wll)
 (import webp_vp8_enc :as vp8e)
+(import webp_vp8_tile :as vp8t)
 
 ;; ---------------------------------------------------------------------------
 ;; Small test assertion and binary construction helpers
@@ -1016,7 +1017,14 @@
     (check-err (jpg/jpeg-parse-prog-for-region prog-dht 4096 4096 16777216 4000) "prog DHT storm rejected under max-work=4000")
     (check (fx= (mt/mediaprobe-orientation prb) 1) "media-probe ignores second EXIF APP1 after malformed first EXIF")
     (check (fx= (mt/mediaprobe-orientation prb-png) 1) "media-probe ignores second PNG eXIf after malformed first eXIf")
-    (check (fx= (mt/mediaprobe-orientation prb-wb) 1) "media-probe ignores second WebP EXIF after malformed first EXIF"))
+    (check (fx= (mt/mediaprobe-orientation prb-wb) 1) "media-probe ignores second WebP EXIF after malformed first EXIF")
+    ;; VP8 prefix tail validation with unlimited work budget (rem-work = -1) must succeed on valid tail and reject truncated tail.
+    (let* ((im32 (unwrap-ok (img/image-make 32 32 3 8 (u8-vec-make 3072 90)) "vp8t 32x32"))
+           (raw32 (unwrap-ok (vp8e/webp-encode-vp8 im32 75) "vp8t encode"))
+           (n32 (len raw32))
+           (ok-unlim (unwrap-ok (vp8t/vp8-decode-yuv-prefix raw32 20 n32 1 t -1) "vp8t val-tail=t rem-work=-1")))
+      (check (fx= (cdr ok-unlim) -1) "vp8t unlimited rem-work preserved across validate-tail-mbs!")
+      (check-err (vp8t/vp8-decode-yuv-prefix raw32 20 (fx- n32 2) 1 t -1) "vp8t truncated tail rejected even with rem-work=-1")))
   0)
 
 ;; Entrypoint executing all Wave 12+13 Part C tests and returning "MEDIA_TILE_OK".
