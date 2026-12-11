@@ -2699,7 +2699,7 @@
       (t (xa-air-opt-bw-ule-dom-p vr k p cx (fx- n 1))))))
 
 (def xa-air-opt-l-fn-post-ro (fn ro-fns)
-  (xa-air-wproof-l-check (xa-air-opt-br-select-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns))))))
+  (xa-air-wproof-l-check (xa-air-opt-br-select-fn (xa-air-opt-sb-batch-fn (xa-air-opt-lv-id-tramp-fn (xa-air-opt-l-pwf-reopt (xa-air-opt-pwf-fn-ro fn ro-fns)))))))
 
 (def xa-air-opt-l-fn-post (fn)
   (xa-air-opt-l-fn-post-ro fn nil))

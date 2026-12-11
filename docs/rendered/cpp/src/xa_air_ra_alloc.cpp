@@ -1636,14 +1636,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_is_null(al_at_c<4>(iv)),
         [&]() -> AlVal {
           return al_and(
-            al_is_null(al_at_c<5>(iv)),
+            (!(al_eq(xa_air_ra_iv_xp(iv), al_sym("csp")))),
             [&]() -> AlVal {
-              return al_and(
-                (!(al_eq(xa_air_ra_iv_xp(iv), al_sym("csp")))),
-                [&]() -> AlVal {
-                  return xa_air_ra_lx_fits_class_p(occ, rs, s, r);
-                }
-              );
+              return xa_air_ra_lx_fits_class_p(occ, rs, s, r);
             }
           );
         }
@@ -1779,15 +1774,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
-/// (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+/// (crossing no GC safepoint or cold safepoint — calls never clobber stack spill slots; traced and raw banks kept separate), or nil.
 // local
 [[nodiscard]] AlVal xa_air_ra_spill_cc_key(auto iv, auto allow_gc_p) {
   const auto rk = xa_air_ra_rep_kind(al_at_c<1>(iv));
   if (al_eq(rk, al_sym("simd")) || (al_len(iv) < int64_t{6})) {
     return nullptr;
-  } else if (al_truthy(al_at_c<4>(iv)) ||
-    al_truthy(al_at_c<5>(iv)) ||
-    al_eq(xa_air_ra_iv_xp(iv), al_sym("csp"))) {
+  } else if (al_truthy(al_at_c<4>(iv)) || al_eq(xa_air_ra_iv_xp(iv), al_sym("csp"))) {
     return nullptr;
   } else {
     return al_cons(xa_air_ra_iv_class(iv), ((al_truthy(allow_gc_p) && al_eq(rk, al_sym("val"))) ? al_sym("gc") : al_sym("raw")));
@@ -3171,7 +3164,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             return al_and(
               ((cm & al_shl(int64_t{1}, t2i)) == int64_t{0}),
               [&]() -> AlVal {
-                return xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s);
+                return [&]() -> AlVal {
+                  const auto t2occ = al_vec_ref(active, t2i);
+                  return al_or(
+                    xa_air_ra_lx_fits_p(t2occ, rs, s),
+                    [&]() -> AlVal {
+                      return xa_air_ra_lx_copy_fits_p(t2occ, iv, rs, s);
+                    }
+                  );
+                }();
               }
             );
           }

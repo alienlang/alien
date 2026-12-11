@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2682,7 +2682,7 @@ pub fn xa_air_opt_l_dp_rpo(rpo: Val, cfg: Val, in_m: Val, exit_m: Val, gsubst: V
 }
 
 /// AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
-pub fn xa_air_opt_l_dom_prop_fn(fn_: Val) -> Val {
+pub fn xa_air_opt_l_dom_prop_core(fn_: Val) -> Val {
     let attrs = xa_air_fn_attrs(fn_);
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
@@ -2722,6 +2722,11 @@ pub fn xa_air_opt_l_dom_prop_fn(fn_: Val) -> Val {
             }
         }
     }
+}
+
+/// (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.)
+pub fn xa_air_opt_l_dom_prop_fn(fn_: Val) -> Val {
+    xa_air_opt_l_norm_idx_fn(xa_air_opt_l_dom_prop_core(fn_))
 }
 
 /// True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
@@ -4519,7 +4524,7 @@ pub fn xa_air_opt_licm_want_p(c: Val, skip_p: Val, cx: Val) -> Val {
                     if ((!al_truthy(&(cx[5]))) && (!al_truthy(&(cx[10])))) {
                         true
                     } else {
-                        (if (!al_truthy(&(cx[11]))) { xa_air_opt_licm_lut_str_p(c) } else { None })
+                        xa_air_opt_licm_lut_str_p(c)
                     }
                 } else {
                     None
@@ -4538,10 +4543,10 @@ pub fn xa_air_opt_licm_small_hot_p(bids: Val, bm: Val, blocks: Val, nb: i64, ni:
     xa_air_opt_licm_small_hot_loop(bids, bm, blocks, nb, ni, 0)
 }
 
-/// Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops).
+/// Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64).
 // local
 fn xa_air_opt_licm_small_hot_loop(bids: Val, bm: Val, blocks: Val, nb: i64, ni: i64, tot: i64) -> Val {
-    if ((nb > 32) || (ni > 200) || (tot > 100)) {
+    if ((nb > 64) || (ni > 700) || (tot > 220)) {
         None
     } else if bids.is_none() {
         true

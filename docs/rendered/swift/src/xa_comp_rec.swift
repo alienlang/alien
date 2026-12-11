@@ -2384,6 +2384,9 @@ private func xaAirPtwRoRtP(_ rtn: Any?) -> Any? {
     return (stringp(rtn) &&
         (rtn == "rt_b_u8_vec_ref" ||
             rtn == "rt_b_i32_vec_ref" ||
+            rtn == "rt_b_u8_vec_u16_at" ||
+            rtn == "rt_b_u8_vec_u32_at" ||
+            rtn == "rt_b_u8_vec_u56_at" ||
             rtn == "rt_b_char_code_at" ||
             rtn == "rt_b_u8_vec_eq_range" ||
             rtn == "rt_b_car" ||
@@ -2694,13 +2697,16 @@ private func xaAirPtwAnalyzeFn(_ fn: Any?, _ allNames: Any?) -> Any? {
                     } else {
                         let rr = xaAirOptBlksRpo(blocks, blkidx)
                         let p1 = [vps.0]
+                        let p2 = (pairp(vps.1) ? [vps.1.0] : nil)
                         let plist = ({
-                            if (pairp(sites) &&
-                                pairp(vps.1) &&
-                                !(xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p1, sk) != nil)) {
-                                return vps
-                            } else {
+                            if (sites == nil || p2 == nil) {
                                 return p1
+                            } else if xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p1, sk) != nil {
+                                return p1
+                            } else if xaAirPtwLocalSitesOkP(rr.0, blocks, preds, deadf, sites, p2, sk) != nil {
+                                return p2
+                            } else {
+                                return vps
                             }
                         }())
                         return [fn, plist, vps, sk, sites, sr.1, blkidx, rr, preds, deadf]
@@ -2758,8 +2764,8 @@ private func xaAirPtwPropKindsStep(_ ks: Any?, _ cands: Any?, _ chg: Any?) -> An
         let nk = pr.0
         let nnp = pr.1
         let newK = ((k0 == nil && nk != nil && !(nk == "mix")) ? nk : k0)
-        let newPl = ((nnp > xaListLen(pl0) && xaListLen(vps) >= nnp) ? vps : pl0)
-        if (!(newK == k0) || !(xaListLen(newPl) == xaListLen(pl0))) {
+        let newPl = xaAirPtwInferCallerPl(r[5], cands, vps, pl0, r[4], nnp)
+        if (!(newK == k0) || !(newPl == pl0)) {
             return xaAirPtwPropKindsStep(
                 ks.1,
                 cands.merging([nm: [r[0], newPl, vps, newK, r[4], r[5], r[6], r[7], r[8], r[9]]]) { _, new in new },
@@ -4594,7 +4600,7 @@ func xaAirOptBwUleDomP(_ vr: Any?, _ k: Int64, _ b: Int64, _ cx: Any?, _ n: Int6
 }
 
 func xaAirOptLFnPostRo(_ fn: Any?, _ roFns: Any?) -> Any? {
-    return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
+    return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))
 }
 
 func xaAirOptLFnPost(_ fn: Any?) -> Any? {

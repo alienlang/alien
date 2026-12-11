@@ -2787,6 +2787,9 @@ private fun xaAirPtwRoRtP(rtn: Any?): Any? {
     return (stringp(rtn) &&
         (rtn == "rt_b_u8_vec_ref" ||
             rtn == "rt_b_i32_vec_ref" ||
+            rtn == "rt_b_u8_vec_u16_at" ||
+            rtn == "rt_b_u8_vec_u32_at" ||
+            rtn == "rt_b_u8_vec_u56_at" ||
             rtn == "rt_b_char_code_at" ||
             rtn == "rt_b_u8_vec_eq_range" ||
             rtn == "rt_b_car" ||
@@ -3144,13 +3147,21 @@ private fun xaAirPtwAnalyzeFn(fn: Any?, allNames: Any?): Any? {
                     } else {
                         val rr = xaAirOptBlksRpo(blocks, blkidx)
                         val p1 = listOf(vps.first)
+                        val p2 = if (pairp(vps.second)) listOf(vps.second.first) else null
                         val plist = run {
-                            if (pairp(sites) &&
-                                pairp(vps.second) &&
-                                !(xaAirPtwLocalSitesOkP(rr.first, blocks, preds, deadf, sites, p1, sk) != null)) {
-                                vps
-                            } else {
-                                p1
+                            when {
+                                (sites == null || p2 == null) -> {
+                                    p1
+                                }
+                                xaAirPtwLocalSitesOkP(rr.first, blocks, preds, deadf, sites, p1, sk) != null -> {
+                                    p1
+                                }
+                                xaAirPtwLocalSitesOkP(rr.first, blocks, preds, deadf, sites, p2, sk) != null -> {
+                                    p2
+                                }
+                                else -> {
+                                    vps
+                                }
                             }
                         }
                         return listOf(fn, plist, vps, sk, sites, sr.second, blkidx, rr, preds, deadf)
@@ -3213,8 +3224,8 @@ private fun xaAirPtwPropKindsStep(ks: Any?, cands: Any?, chg: Any?): Any? {
         val nk = pr.first
         val nnp = pr.second
         val newK = if (k0 == null && nk != null && !(nk == "mix")) nk else k0
-        val newPl = if (nnp > xaListLen(pl0) && xaListLen(vps) >= nnp) vps else pl0
-        if (!(newK == k0) || !(xaListLen(newPl) == xaListLen(pl0))) {
+        val newPl = xaAirPtwInferCallerPl(r[5], cands, vps, pl0, r[4], nnp)
+        if (!(newK == k0) || !(newPl == pl0)) {
             return xaAirPtwPropKindsStep(
                 ks.second,
                 (cands + (nm to listOf(r[0], newPl, vps, newK, r[4], r[5], r[6], r[7], r[8], r[9]))),
@@ -5599,7 +5610,7 @@ fun xaAirOptBwUleDomP(vr: Any?, k: Long, b: Long, cx: Any?, n: Long): Any? {
 }
 
 fun xaAirOptLFnPostRo(fn: Any?, roFns: Any?): Any? {
-    return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns)))))
+    return xaAirWproofLCheck(xaAirOptBrSelectFn(xaAirOptSbBatchFn(xaAirOptLvIdTrampFn(xaAirOptLPwfReopt(xaAirOptPwfFnRo(fn, roFns))))))
 }
 
 fun xaAirOptLFnPost(fn: Any?): Any? {

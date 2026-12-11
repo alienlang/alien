@@ -1441,11 +1441,7 @@ pub fn xa_air_ra_chk_precise_insts(minsts: Val, i: Val, blk_start: Val, live: Va
         let coloc_p = if al_truthy(&(sp_p)) {
             sp_p
         } else {
-            if al_truthy(&(call_p)) {
-                call_p
-            } else {
-                (if al_truthy(&(csp_p)) { csp_p } else { (!((fl & 32) == 0)) })
-            }
+            (if al_truthy(&(csp_p)) { csp_p } else { (!((fl & 32) == 0)) })
         };
         let errs1a = if (!al_truthy(&(special_p))) {
             errs

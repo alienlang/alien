@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 167 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2436,7 +2436,7 @@ def xa_air_opt_l_o2_post(fn):
     if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
         return fn
     else:
-        return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(fn)))
+        return xa_air_opt_l_idx_disp_fn(xa_air_opt_l_ovf_cse_fn(xa_air_opt_l_shl_factor_fn(xa_air_opt_l_norm_idx_fn(fn))))
 
 # Extracts a single verified scalar/container fact ("fix" or (kind K)) from a `ret` operand, else nil.
 # local
@@ -4432,4 +4432,361 @@ def xa_air_opt_h_mv_stamp_fns_dk(funcs, data_kinds):
             return f1
         else:
             return xa_air_opt_h_stamp_f0_fns(f1, f1, f0m, None, None)
+
+# Compute proven unsigned bit-width (1..64) for `ins` given already-computed intra-block `uw-m`.
+# local
+def xa_air_s3_inst_uw(op, as_, uw_m, valtbl) -> int:
+    if (al_equal(op, "l.zext") and
+        pairp(as_) and
+        pairp(tail(as_)) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))):
+        st = xa_air_v_val_type(xa_air_v_op_arg1(nth(1, as_)), valtbl)
+        if al_truthy(xa_air_v_type_is_p(st, "i8")):
+            return 8
+        elif al_truthy(xa_air_v_type_is_p(st, "i16")):
+            return 16
+        elif al_truthy(xa_air_v_type_is_p(st, "i32")):
+            return 32
+        else:
+            return 64
+    elif (al_equal(op, "l.shr") and
+        pairp(as_) and
+        pairp(tail(as_)) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))):
+        k = xa_air_v_op_arg1(nth(1, as_))
+        if (numberp(k) and (not f64p(k)) and (k >= 1) and (k <= 63)):
+            return al_wrap((64 - k))
+        else:
+            return 64
+    elif (al_equal(op, "l.and") and
+        pairp(as_) and
+        pairp(tail(as_)) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))):
+        m = xa_air_v_op_arg1(nth(1, as_))
+        if ((not numberp(m)) or f64p(m) or (m < 0)):
+            return 64
+        elif (m <= 255):
+            return 8
+        elif (m <= 65535):
+            return 16
+        elif (m <= 4294967295):
+            return 32
+        elif (m <= 1152921504606846975):
+            return 60
+        else:
+            return 64
+    elif ((al_equal(op, "l.or") or al_equal(op, "l.xor")) and
+        pairp(as_) and
+        pairp(tail(as_)) and
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))):
+        u0 = uw_m.get(xa_air_v_op_arg1(nth(0, as_)))
+        u1 = uw_m.get(xa_air_v_op_arg1(nth(1, as_)))
+        w0 = (64 if (u0 is None) else u0)
+        w1 = (64 if (u1 is None) else u1)
+        if (w0 > w1):
+            return w0
+        else:
+            return w1
+    elif (al_equal(op, "l.shl") and
+        pairp(as_) and
+        pairp(tail(as_)) and
+        al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+        al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))):
+        k = xa_air_v_op_arg1(nth(1, as_))
+        u0 = uw_m.get(xa_air_v_op_arg1(nth(0, as_)))
+        w0 = (64 if (u0 is None) else u0)
+        if (numberp(k) and (not f64p(k)) and (k >= 0) and (al_wrap((w0 + k)) < 64)):
+            return al_wrap((w0 + k))
+        else:
+            return 64
+    else:
+        return 64
+
+# True when `(l.sar (l.shl v (i 3)) (i 3)) === v` for all values of `v` (signed or unsigned <= 60 bits).
+# local
+def xa_air_s3_fits60_p(v, def_m, uw_m, valtbl):
+    u = uw_m.get(v)
+    return (
+        True
+        if ((not (u is None)) and (u <= 60))
+        else (
+            lambda ins:
+                (
+                    None
+                    if (ins is None)
+                    else (
+                        lambda op, as_:
+                            al_or(
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    lambda st:
+                                                        al_or(
+                                                            xa_air_v_type_is_p(st, "i32"),
+                                                            lambda: al_or(xa_air_v_type_is_p(st, "i16"), lambda: xa_air_v_type_is_p(st, "i8"))
+                                                        )
+                                                )(xa_air_v_val_type(xa_air_v_op_arg1(nth(1, as_)), valtbl))
+                                                if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("var"))
+                                                else None
+                                            )
+                                            if pairp(tail(as_))
+                                            else None
+                                        )
+                                        if pairp(as_)
+                                        else None
+                                    )
+                                    if al_equal(op, "l.sext")
+                                    else None
+                                ),
+                                lambda: (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    lambda k:
+                                                        (numberp(k) and (al_bool((not f64p(k))) and (al_bool((k >= 3)) and al_bool((k <= 63)))))
+                                                )(xa_air_v_op_arg1(nth(1, as_)))
+                                                if al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))
+                                                else None
+                                            )
+                                            if pairp(tail(as_))
+                                            else None
+                                        )
+                                        if pairp(as_)
+                                        else None
+                                    )
+                                    if al_equal(op, "l.sar")
+                                    else None
+                                )
+                            )
+                    )(str(xa_air_inst_op(ins)), xa_air_inst_args(ins))
+                )
+        )(def_m.get(v))
+    )
+
+# Rewrite `(l.sar v (i 3))` in one block using intra-block `def-m`/`uw-m`: cancels `(l.shl x 3)` when `fits60(x)`,
+# reduces `(l.shl x K)` to `(l.shl x (K-3))` when `K > 3` and `uwidth(x) + K <= 63`.
+# local
+def xa_air_s3_try_rw(v, def_m, uw_m, valtbl):
+    ins = def_m.get(v)
+    if (ins is None):
+        return None
+    else:
+        op = str(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        if (al_equal(op, "l.shl") and
+            pairp(as_) and
+            pairp(tail(as_)) and
+            al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+            al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i"))):
+            x = xa_air_v_op_arg1(nth(0, as_))
+            k = xa_air_v_op_arg1(nth(1, as_))
+            ux = uw_m.get(x)
+            wx = (64 if (ux is None) else ux)
+            if (al_equal(k, 3) and al_truthy(xa_air_s3_fits60_p(x, def_m, uw_m, valtbl))):
+                return [sym("copy"), x]
+            elif (numberp(k) and (not f64p(k)) and (k > 3) and (k <= 60) and (al_wrap((wx + k)) <= 63)):
+                return [sym("shl"), x, al_wrap((k - 3))]
+            else:
+                return None
+        else:
+            return None
+
+# local
+def xa_air_s3_rw_insts(insts: list[Any], i: int, n: int, def_m, uw_m, valtbl, pfx, sub_m, taken, acc, chg):
+    if (i >= n):
+        return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), chg, taken]
+    else:
+        orig = al_vec_ref(insts, i)
+        ins = (
+            orig
+            if al_num_eq(al_len(sub_m), 0)
+            else xa_air_mk_inst(
+                xa_air_inst_dsts(orig),
+                xa_air_inst_op(orig),
+                xa_air_opt_subst_ops(xa_air_inst_args(orig), sub_m, None),
+                xa_air_inst_facts(orig),
+                xa_air_inst_src(orig),
+                xa_air_inst_attrs(orig)
+            )
+        )
+        sub_c = (chg if al_truthy(chg) else al_bool((not al_eq(orig, ins))))
+        op = str(xa_air_inst_op(ins))
+        ds = xa_air_inst_dsts(ins)
+        as_ = xa_air_inst_args(ins)
+        one = (
+            pairp(ds) and
+            (al_bool((tail(ds) is None)) and al_equal(str(xa_air_v_dst_type(head(ds))), "i64"))
+        )
+        d0 = (xa_air_v_dst_name(head(ds)) if al_truthy(one) else None)
+        is_sar3 = (
+            (
+                al_equal(op, "l.sar") and
+                (
+                    pairp(as_) and
+                    (
+                        pairp(tail(as_)) and
+                        (
+                            al_bool((tail(tail(as_)) is None)) and
+                            (
+                                al_eq(xa_air_v_op_tag(nth(0, as_)), sym("var")) and
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(1, as_)), sym("imm-i")) and
+                                    al_equal(xa_air_v_op_arg1(nth(1, as_)), 3)
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            if al_truthy(one)
+            else None
+        )
+        s0 = (xa_air_v_op_arg1(nth(0, as_)) if al_truthy(is_sar3) else None)
+        r0 = (xa_air_s3_try_rw(s0, def_m, uw_m, valtbl) if al_truthy(is_sar3) else None)
+        sins = (def_m.get(s0) if (al_truthy(is_sar3) and (r0 is None)) else None)
+        sop = ("" if (sins is None) else str(xa_air_inst_op(sins)))
+        sas = (None if (sins is None) else xa_air_inst_args(sins))
+        bw_ok = (
+            (al_equal(sop, "l.or") or (al_equal(sop, "l.and") or al_equal(sop, "l.xor"))) and
+            (
+                pairp(sas) and
+                (
+                    pairp(tail(sas)) and
+                    (
+                        al_bool((tail(tail(sas)) is None)) and
+                        (
+                            al_eq(xa_air_v_op_tag(nth(0, sas)), sym("var")) and
+                            al_eq(xa_air_v_op_tag(nth(1, sas)), sym("var"))
+                        )
+                    )
+                )
+            )
+        )
+        ra = (
+            xa_air_s3_try_rw(xa_air_v_op_arg1(nth(0, sas)), def_m, uw_m, valtbl)
+            if al_truthy(bw_ok)
+            else None
+        )
+        rb = (
+            xa_air_s3_try_rw(xa_air_v_op_arg1(nth(1, sas)), def_m, uw_m, valtbl)
+            if (al_truthy(bw_ok) and (not (ra is None)))
+            else None
+        )
+        base_acc = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
+        if ((not (r0 is None)) and al_eq(head(r0), sym("copy"))):
+            xn = nth(1, r0)
+            nins = xa_air_mk_inst(
+                ds,
+                "l.copy",
+                [[sym("var"), xn]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+            ux = uw_m.get(xn)
+            return xa_air_s3_rw_insts(insts, al_wrap((i + 1)), n, map_put(def_m, d0, nins), (uw_m if (ux is None) else map_put(uw_m, d0, ux)), valtbl, pfx, map_put(sub_m, d0, [sym("var"), xn]), taken, cons(nins, base_acc), True)
+        elif ((not (r0 is None)) and al_eq(head(r0), sym("shl"))):
+            nins = xa_air_mk_inst(
+                ds,
+                "l.shl",
+                [[sym("var"), nth(1, r0)], [sym("imm-i"), nth(2, r0)]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+            nw = xa_air_s3_inst_uw("l.shl", xa_air_inst_args(nins), uw_m, valtbl)
+            return xa_air_s3_rw_insts(insts, al_wrap((i + 1)), n, map_put(def_m, d0, nins), (map_put(uw_m, d0, nw) if (nw < 64) else uw_m), valtbl, pfx, sub_m, taken, cons(nins, base_acc), True)
+        elif ((not (ra is None)) and (not (rb is None))):
+            ta = (
+                nth(1, ra)
+                if al_eq(head(ra), sym("copy"))
+                else xa_air_opt_loop_fresh_blk((pfx + number_to_string(i)), "_a", 0, valtbl, taken)
+            )
+            tk1 = (taken if al_eq(head(ra), sym("copy")) else map_put(taken, ta, True))
+            tb = (
+                nth(1, rb)
+                if al_eq(head(rb), sym("copy"))
+                else xa_air_opt_loop_fresh_blk((pfx + number_to_string(i)), "_b", 0, valtbl, tk1)
+            )
+            tk2 = (tk1 if al_eq(head(rb), sym("copy")) else map_put(tk1, tb, True))
+            a1 = (
+                base_acc
+                if al_eq(head(ra), sym("copy"))
+                else cons(
+                    xa_air_mk_inst(
+                        [[ta, "i64"]],
+                        "l.shl",
+                        [[sym("var"), nth(1, ra)], [sym("imm-i"), nth(2, ra)]],
+                        None,
+                        None,
+                        None
+                    ),
+                    base_acc
+                )
+            )
+            a2 = (
+                a1
+                if al_eq(head(rb), sym("copy"))
+                else cons(
+                    xa_air_mk_inst(
+                        [[tb, "i64"]],
+                        "l.shl",
+                        [[sym("var"), nth(1, rb)], [sym("imm-i"), nth(2, rb)]],
+                        None,
+                        None,
+                        None
+                    ),
+                    a1
+                )
+            )
+            nins = xa_air_mk_inst(
+                ds,
+                sop,
+                [[sym("var"), ta], [sym("var"), tb]],
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            )
+            return xa_air_s3_rw_insts(insts, al_wrap((i + 1)), n, map_put(def_m, d0, nins), uw_m, valtbl, pfx, sub_m, tk2, cons(nins, a2), True)
+        else:
+            nw = (xa_air_s3_inst_uw(op, as_, uw_m, valtbl) if al_truthy(one) else 64)
+            return xa_air_s3_rw_insts(insts, al_wrap((i + 1)), n, (map_put(def_m, d0, ins) if al_truthy(one) else def_m), (map_put(uw_m, d0, nw) if (al_truthy(one) and (nw < 64)) else uw_m), valtbl, pfx, sub_m, taken, (cons(ins, acc) if al_truthy(chg) else (cons(ins, base_acc) if al_truthy(sub_c) else None)), sub_c)
+
+# local
+def xa_air_s3_rw_blks(blocks: list[Any], b: int, nb: int, valtbl, taken, acc, chg):
+    if (b >= nb):
+        return cons((xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else blocks), chg)
+    else:
+        blk = al_vec_ref(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        r = xa_air_s3_rw_insts(insts, 0, al_len(insts), {}, {}, valtbl, ("_s3_" + number_to_string(b) + "_"), {}, taken, None, None)
+        nblk = (
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                nth(0, r),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+            if al_truthy(nth(1, r))
+            else blk
+        )
+        return xa_air_s3_rw_blks(blocks, al_wrap((b + 1)), nb, valtbl, nth(2, r), cons(nblk, acc), (chg if al_truthy(chg) else nth(1, r)))
+
+# Public entry: Bit-exact `(l.sar x 3)` cancellation over `-O2` functions.
+def xa_air_opt_sar3_cancel_fn(fn):
+    if (not al_truthy(xa_air_opt_loop_enabled_p(fn))):
+        return fn
+    else:
+        blocks = xa_air_fn_blocks(fn)
+        r = xa_air_s3_rw_blks(blocks, 0, al_len(blocks), xa_air_fn_valtbl(fn), {}, None, None)
+        if (not al_truthy(tail(r))):
+            return fn
+        else:
+            return xa_air_opt_dce_fn(xa_air_opt_rebuild_fn_bi(fn, head(r), xa_air_fn_blkidx(fn)))
 
