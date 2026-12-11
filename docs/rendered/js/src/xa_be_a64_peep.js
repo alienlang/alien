@@ -1002,6 +1002,7 @@ function xaBeA64PeepPostLoopEx(xs, refM, flagM, backM, x16OkP, copyM, acc, chg) 
       (nth(1n, ins) < 31n) &&
       (nth(2n, ins) < 31n) &&
       (!(nth(1n, ins) === 29n)) &&
+      (!(nth(1n, ins) === 9n)) &&
       (!(nth(1n, ins) === nth(2n, ins))) &&
       al_truthy((() => {
         const fmo = al_or(
@@ -5381,7 +5382,10 @@ function xaBeA64EvDefsLoop(hr, hs, v, afn, bound, acc, bind, claimed, pass) {
     const j = (al_truthy(aliasP) ? -1n : ((!al_truthy(c0)) ? j0 : ((jr === null) ? -1n : xaBeA64EvLastFree(v, nth(1n, jr), nth(2n, jr), claimed))));
     const src = (al_truthy(aliasP) ? xaBeA64EvCopySrc(ins) : null);
     const dsa = (
-      ((d0 === null) || al_truthy(xaBeA64EvCallOpP(op)) || (!(src === null)) || (pass === 1n))
+      ((d0 === null) ||
+        al_truthy(xaBeA64EvCallOpP(op)) ||
+        (!(xaBeA64EvCopySrc(ins) === null)) ||
+        (pass === 1n))
         ? null
         : (() => {
           const x = ((al_at(bind, 11n)).get(cons(al_at(o, 0n), al_at(o, 1n))) ?? null);
@@ -5436,7 +5440,9 @@ function xaBeA64EvDupAnchors(v, own, afn, j, n, m) {
       const e = xaBeA64EvSameRun(own, j, n, o);
       const ins = xaBeA64EvAirIns(afn, al_at(o, 0n), al_at(o, 1n));
       const ds = (
-        ((ins === null) || al_truthy(xaBeA64EvTermP(afn, al_at(o, 0n), al_at(o, 1n))))
+        ((ins === null) ||
+          al_truthy(xaBeA64EvTermP(afn, al_at(o, 0n), al_at(o, 1n))) ||
+          (!(xaBeA64EvCopySrc(ins) === null)))
           ? null
           : xaAirInstDsts(ins)
       );

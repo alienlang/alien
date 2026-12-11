@@ -721,6 +721,7 @@ private func xaBeA64PeepPostLoopEx(_ xs: Any?, _ refM: Any?, _ flagM: Any?, _ ba
             nth(1, ins) < 31 &&
             nth(2, ins) < 31 &&
             !(nth(1, ins) == 29) &&
+            !(nth(1, ins) == 9) &&
             !(nth(1, ins) == nth(2, ins)) &&
             ({
                 let fmo = (xaBeA64PeepFoldMovOp(nth(1, ins), nth(2, ins), ins1) != nil ||
@@ -4548,7 +4549,7 @@ func xaBeA64EvDefsLoop(_ hr: Any?, _ hs: Any?, _ v: Any?, _ afn: Any?, _ bound: 
         }())
         let src = (aliasP != nil ? xaBeA64EvCopySrc(ins) : nil)
         let dsa = ({
-            if (d0 == nil || xaBeA64EvCallOpP(op) != nil || src != nil || pass == 1) {
+            if (d0 == nil || xaBeA64EvCallOpP(op) != nil || xaBeA64EvCopySrc(ins) != nil || pass == 1) {
                 return nil
             } else {
                 let x = bind[11][(o[0], o[1])]
@@ -4637,7 +4638,7 @@ func xaBeA64EvDupAnchors(_ v: Any?, _ own: Any?, _ afn: Any?, _ j: Any?, _ n: An
         if (xaBeA64EvDupP(o) != nil && o[3] > 0) {
             let e = xaBeA64EvSameRun(own, j, n, o)
             let ins = xaBeA64EvAirIns(afn, o[0], o[1])
-            let ds = ((ins == nil || xaBeA64EvTermP(afn, o[0], o[1]) != nil) ? nil : xaAirInstDsts(ins))
+            let ds = ((ins == nil || xaBeA64EvTermP(afn, o[0], o[1]) != nil || xaBeA64EvCopySrc(ins) != nil) ? nil : xaAirInstDsts(ins))
             let ja = (pairp(ds) ? xaBeA64EvLastNonaddr(v, j, e) : -1)
             let r = (ja >= 0 ? xaBeA64EvAnchorReg(v[ja], "") : "")
             let k = (o[0], o[1])

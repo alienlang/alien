@@ -3312,6 +3312,8 @@ func xavFxGuardSlotScan(imap XaiInstVec, s int64, j int64, tr int64) any {
 			} else {
 				return nil
 			}
+		} else if ((op == 1) && (nth(1, ins) == tr) && numberp(nth(2, ins)) && (!(nth(2, ins) == 5))) {
+			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), nth(2, ins))
 		} else if alTruthy(xavFxSlotSkipP(ins, tr)) {
 			return xavFxGuardSlotScan(imap, s, alWrap((j - 1)), tr)
 		} else {
@@ -3361,7 +3363,20 @@ func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
 			if ((tr < 0) || (tr == 5) || (!((killM & xavBitm(tr)) == 0))) {
 				return nil
 			} else {
-				return xavFxGuardSlotScan(imap, s, alWrap((k - 1)), tr)
+				prev := alAt(imap, alWrap((k - 1)))
+				if ((alHead(prev) == 25) && (nth(1, prev) == tr) && (alWrap((k - 2)) >= s)) {
+					r2 := nth(2, prev)
+					s1 := xavFxGuardSlotScan(imap, s, alWrap((k - 2)), tr)
+					if (!(s1 == nil)) {
+						return s1
+					} else if (numberp(r2) && (!(r2 == 5))) {
+						return xavFxGuardSlotScan(imap, s, alWrap((k - 2)), r2)
+					} else {
+						return nil
+					}
+				} else {
+					return xavFxGuardSlotScan(imap, s, alWrap((k - 1)), tr)
+				}
 			}
 		}
 	}

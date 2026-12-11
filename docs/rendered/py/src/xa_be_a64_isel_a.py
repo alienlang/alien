@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 132 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3190,6 +3190,15 @@ def xa_be_a64_args_all_gpr_p(args, valtbl):
         else:
             return xa_be_a64_args_all_gpr_p(tail(args), valtbl)
 
+# Stage already-materialized AAPCS64 argument registers `x0..x(argc-1)` into GC staging slots for the `call.clo` slow path.
+# local
+def xa_be_a64_stage_argv_regs_loop(j, argc, fr, st):
+    if (j >= argc):
+        return st
+    else:
+        off = xa_be_a64_gc_slot_off(al_wrap((xa_be_a64_fr_stage_start(fr) + al_wrap((al_wrap((argc - 1)) - j)))))
+        return xa_be_a64_stage_argv_regs_loop(al_wrap((j + 1)), argc, fr, xa_be_a64_emit_store_off(sym("x"), j, 29, off, 17, st))
+
 # Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
 # falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
 def xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, use_cnt_m, st):
@@ -3204,7 +3213,18 @@ def xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
         ldone_r = xa_be_a64_new_lbl(".Lccdn_", tail(lslow_r))
         ldone = head(ldone_r)
         st0 = tail(ldone_r)
-        st1a = (
+        clo_pair = (
+            [cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
+            if al_eq(xa_air_v_op_tag(op_clo), sym("var"))
+            else None
+        )
+        st1 = xa_be_a64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st0)
+        st2 = (
+            st1
+            if al_eq(xa_air_v_op_tag(op_clo), sym("var"))
+            else xa_be_a64_load_op_gpr(op_clo, 9, loc_map, vmap, fr, None, data_map, st1)
+        )
+        st3a = (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -3212,16 +3232,13 @@ def xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
                             lambda __th_3:
                                 (
                                     lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                xa_be_a64_emit([sym("ldur-x"), 17, 16, 12], __th_5)
-                                        )(xa_be_a64_emit([sym("bcond"), "ne", lslow], __th_4))
-                                )(xa_be_a64_emit([sym("cmp-i"), 17, 4], __th_3))
-                        )(xa_be_a64_emit([sym("and-bm"), 17, 16, 0, 2], __th_2))
-                )(xa_be_a64_load_op_gpr(op_clo, 16, loc_map, vmap, fr, None, data_map, __th_1))
-        )(st0)
-        st1 = (
-            xa_be_a64_emit([sym("cbnz"), 17, lslow], st1a)
+                                        xa_be_a64_emit([sym("ldur-x"), 17, 9, 12], __th_4)
+                                )(xa_be_a64_emit([sym("bcond"), "ne", lslow], __th_3))
+                        )(xa_be_a64_emit([sym("cmp-i"), 17, 4], __th_2))
+                )(xa_be_a64_emit([sym("and-bm"), 17, 9, 0, 2], __th_1))
+        )(st2)
+        st3 = (
+            xa_be_a64_emit([sym("cbnz"), 17, lslow], st3a)
             if al_num_eq(argc, 0)
             else (
                 lambda __th_1:
@@ -3229,18 +3246,7 @@ def xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
                         lambda __th_2:
                             xa_be_a64_emit([sym("bcond"), "ne", lslow], __th_2)
                     )(xa_be_a64_emit([sym("cmp-i"), 17, argc], __th_1))
-            )(st1a)
-        )
-        clo_pair = (
-            [cons("x9", xa_be_a64_ra_loc(loc_map, xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op_clo))))]
-            if al_eq(xa_air_v_op_tag(op_clo), sym("var"))
-            else None
-        )
-        st2 = xa_be_a64_emit_fixed_args_setup(cargs, clo_pair, valtbl, loc_map, vmap, fr, data_map, st1)
-        st3 = (
-            st2
-            if al_eq(xa_air_v_op_tag(op_clo), sym("var"))
-            else xa_be_a64_load_op_gpr(op_clo, 9, loc_map, vmap, fr, None, data_map, st2)
+            )(st3a)
         )
         st4 = (
             lambda __th_1:
@@ -3252,7 +3258,7 @@ def xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
                         )(xa_be_a64_emit([sym("blr"), 16], __th_2))
                 )(xa_be_a64_emit([sym("ldur-x"), 16, 9, 4], __th_1))
         )(st3)
-        st5a = xa_be_a64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, [cons([sym("lbl"), lslow], nth(1, st4)), nth(0, st4), nth(2, st4)])
+        st5a = xa_be_a64_stage_argv_regs_loop(0, argc, fr, [cons([sym("lbl"), lslow], nth(1, st4)), nth(0, st4), nth(2, st4)])
         st5b = (
             lambda __th_1:
                 (
@@ -3270,7 +3276,7 @@ def xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, 
                                         )(xa_be_a64_emit([sym("bl"), "rt_call_clo"], __th_4))
                                 )(xa_be_a64_emit_argv_ptr(2, argc, fr, __th_3))
                         )(xa_be_a64_emit_imm64(1, argc, __th_2))
-                )(xa_be_a64_load_op_gpr(op_clo, 0, loc_map, vmap, fr, None, data_map, __th_1))
+                )(xa_be_a64_emit([sym("mov-rr"), 0, 9], __th_1))
         )(st5a)
         st5 = [nth(1, st5b), nth(0, st5b), nth(2, st5b)]
         return xa_be_a64_emit_recv_results_ex(dsts, loc_map, vmap, fr, use_cnt_m, st5)

@@ -2064,9 +2064,9 @@ def xav_a64_csp_rename(st: list[Any], pairs: list[Any], gcs: dict[Any, Any]) -> 
             (lambda m, pr: (
                 lambda x, fr:
                     (m if (not al_truthy(fixnump(head(pr)))) else (map_put(m, head(pr), tn(pr)) if (pairp(xav_a64_csp_tnames(fr)) and
-                        al_truthy(xav_a64_csp_tok_has_p(x, head(xav_a64_csp_tnames(fr))))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and al_eq(head(fr), sym("c")) and al_truthy(xav_a64_csp_gc_safe_p(x, tail(fr)))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and
+                        al_truthy(xav_a64_csp_tok_has_p(x, head(xav_a64_csp_tnames(fr))))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and al_eq(head(fr), sym("k")) and al_equal(x, fr)) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and al_eq(head(fr), sym("c")) and al_truthy(xav_a64_csp_gc_safe_p(x, tail(fr)))) else (map_put(m, head(pr), tn(pr)) if (pairp(fr) and
                         al_eq(head(fr), sym("sel")) and
-                        al_truthy(xav_a64_csp_sel_match_p(x, tail(fr), gcs))) else m))))
+                        al_truthy(xav_a64_csp_sel_match_p(x, tail(fr), gcs))) else m)))))
             )((None if (not al_truthy(fixnump(head(pr)))) else (al_at(st, head(pr)) if (head(pr) >= 0) else al_map_get_or(al_at(st, 64), head(pr), al_at(st, 65)))), (head(tail(pr)) if al_truthy(fixnump(head(pr))) else None))),
             {},
             pairs

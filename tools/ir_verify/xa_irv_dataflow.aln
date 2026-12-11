@@ -1871,6 +1871,8 @@
         ((and (fx= op 3) (fx= (nth 1 ins) 5) (fx= (nth 3 ins) tr))
          (let ((off (nth 2 ins)))
            (if (and (numberp off) (fx= (fxand off 7) 0) (fx<= off -16)) off nil)))
+        ((and (fx= op 1) (fx= (nth 1 ins) tr) (numberp (nth 2 ins)) (not (fx= (nth 2 ins) 5)))
+         (xav-fx-guard-slot-scan imap s (fx- j 1) (nth 2 ins)))
         ((xav-fx-slot-skip-p ins tr)
          (xav-fx-guard-slot-scan imap s (fx- j 1) tr))
         (t nil)))))
@@ -1903,7 +1905,14 @@
                  (tr (if (and (fx= (car ins1) 13) (fx= (nth 2 ins1) 7)) (nth 1 ins1) -1)))
             (if (or (fx< tr 0) (fx= tr 5) (not (fx= (fxand kill-m (xav-bitm tr)) 0)))
               nil
-              (xav-fx-guard-slot-scan imap s (fx- k 1) tr))))))))
+              (let ((prev (at imap (fx- k 1))))
+                (if (and (fx= (car prev) 25) (fx= (nth 1 prev) tr) (fx>= (fx- k 2) s))
+                  (let ((r2 (nth 2 prev))
+                        (s1 (xav-fx-guard-slot-scan imap s (fx- k 2) tr)))
+                    (if (not (null s1))
+                      s1
+                      (if (and (numberp r2) (not (fx= r2 5))) (xav-fx-guard-slot-scan imap s (fx- k 2) r2) nil)))
+                  (xav-fx-guard-slot-scan imap s (fx- k 1) tr))))))))))
 
 ;; Compute the proven fixnum register bitmask for an `and`/`test` guard at index `k` (with optional preceding
 ;; `(25 reg r2)`), excluding any register overwritten by a trailing flag-preserving `setcc`+`movzx` (`kill-m`).

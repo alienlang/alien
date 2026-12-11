@@ -3009,6 +3009,8 @@ fn xav_fx_guard_slot_scan(imap: XaiInstVec, s: i64, j: i64, tr: i64) -> Val {
             } else {
                 None
             }
+        } else if ((op == 1) && (nth(1, ins) == tr) && numberp(nth(2, ins)) && (!(nth(2, ins) == 5))) {
+            xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), nth(2, ins))
         } else if al_truthy(&(xav_fx_slot_skip_p(ins, tr))) {
             xav_fx_guard_slot_scan(imap, s, al_wrap((j - 1)), tr)
         } else {
@@ -3058,7 +3060,20 @@ pub fn xav_fx_guard_slot(imap: XaiInstVec, s: i64, e: i64) -> Val {
             if ((tr < 0) || (tr == 5) || (!((kill_m & xav_bitm(tr)) == 0))) {
                 None
             } else {
-                xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
+                let prev = al_at(imap, al_wrap((k - 1)));
+                if ((head(prev) == 25) && (nth(1, prev) == tr) && (al_wrap((k - 2)) >= s)) {
+                    let r2 = nth(2, prev);
+                    let s1 = xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), tr);
+                    if (!s1.is_none()) {
+                        s1
+                    } else if (numberp(r2) && (!(r2 == 5))) {
+                        xav_fx_guard_slot_scan(imap, s, al_wrap((k - 2)), r2)
+                    } else {
+                        None
+                    }
+                } else {
+                    xav_fx_guard_slot_scan(imap, s, al_wrap((k - 1)), tr)
+                }
             }
         }
     }

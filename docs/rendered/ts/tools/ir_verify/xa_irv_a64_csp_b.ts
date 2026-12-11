@@ -493,7 +493,23 @@ function xavA64CspArgRen(as: unknown, ps: readonly unknown[], acc: readonly unkn
             );
           }
         })()
-        : acc
+        : (
+          (pairp(head(as)) &&
+            al_eq(head(head(as)), sym("i")) &&
+            pairp(tail(head(as))) &&
+            al_truthy(fixnump(head(tail(head(as))))))
+            ? (() => {
+              const al = al_at(ax, 3n);
+              const tp = xavA64CspRoot(al, head(head(ps)), 16n);
+              const sl = al_map_get_or(al_at(ax, 6n), head(head(ps)), -1n);
+              if ((!(sl === -1n))) {
+                return cons(cons(sl, cons(cons(sym("k"), head(tail(head(as)))), cons(sym("v"), tp))), acc);
+              } else {
+                return acc;
+              }
+            })()
+            : acc
+        )
     ), ax, uniq);
   }
 }
