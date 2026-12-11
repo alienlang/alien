@@ -37,12 +37,8 @@
 ;; Per-arm configuration recorded with every result.
 (def- arm-settings () -> (map str any) (w10o/arm-settings))
 
-;; Build-time libwebp scratch cap (Section 9.1): at or above the largest single allocation any image within the
-;; effective raster limits needs, and below the sanitizer max_allocation_size_mb. The largest is the block of Huffman
-;; tables, groups * kTableSize[cache_bits] entries of 4 bytes, and the group index has 16 bits: 65,536 groups with an
-;; 11-bit cache (a 1024x1024 image with one group per 4x4 tile) need 65,536 * 5,004 * 4 = 1,311,768,576 bytes; the ARGB
-;; cache needs at most 34,668,544. So no image within the raster limits is refused, and the scratch-limit class has no
-;; fixture under this cap by construction (the fault build's lower cap exercises it).
+;; Build-time libwebp scratch cap (Section 9.1): >= largest valid Huffman/ARGB allocation (~1.31 GiB) and < ASan cap;
+;; no valid image is refused under this cap (the fault build's lower cap exercises scratch-limit refusals).
 (def- webp-cap () -> str "1320000000")
 
 ;; Sanitizer settings of every sanitized arm.
@@ -58,12 +54,8 @@
 ;; reserves shadow memory, so a virtual-memory cap cannot apply). It covers the bound of san-bound-mib.
 (def- san-rss-mb () -> str "4096")
 
-;; The aggregate bound of a sanitized oracle process, in MiB, from the pinned settings: (component MiB) pairs. Inputs
-;; are at most 64 MiB, with one more copy for the masked variant or a cut WebP probe; tracks run one at a time, and
-;; each track's raster is hashed and freed before the next; the largest track is Wuffs (a 1 GiB raster and a work
-;; buffer of at most 1 GiB + 16 KiB) unless a libpng track's raster (1 GiB) and its retained metadata (64 cached
-;; chunks of at most 8 MiB: 512 MiB) together are larger; zlib's facts copy the IDAT data (at most the input) and keep
-;; a 64 KiB buffer; ASan adds one eighth of the application memory as shadow, redzones, and its 256 MiB quarantine.
+;; Aggregate sanitized oracle RSS bound in MiB: inputs (128), largest sequential track (Wuffs 2049 / libpng 1536),
+;; zlib facts (65), decoder state (64), ASan shadow (288), and quarantine (256).
 (def- san-bound-mib () -> (list (list str))
   (list (list "inputs" "128") (list "largest_track" "2049") (list "zlib_facts" "65") (list "decoder_state" "64")
         (list "asan_shadow" "288") (list "asan_quarantine" "256") (list "total" "2850")))
@@ -209,15 +201,13 @@
     (step "." (controlled (list (tools-cmake t0) "--build" bdir "-j" "4")))
     (step "." (controlled (list (tools-cmake t0) "--install" bdir)))))
 
-;; Returns the directory containing rootless nasm/yasm (e.g. ~/.local/bin) when not in standard system dirs, or "".
+;; Returns the non-system directory containing rootless nasm/yasm (e.g. ~/.local/bin), or "".
 (def- local-nasm-dir () -> str (!fs-ro !exec)
-  (let* ((p (let ((n (sh/which "nasm"))) (if (not (null n)) n (let ((y (sh/which "yasm"))) (if (not (null y)) y "")))))
+  (let* ((p (or (sh/which "nasm") (sh/which "yasm") ""))
          (d (if (fx> (len p) 0) (sh/dirname p) "")))
     (if (or (fx= (len d) 0) (equal d "/usr/bin") (equal d "/bin") (equal d "/usr/local/bin")) "" d)))
 
-;; argv under a controlled environment: env -i keeps only a fixed PATH of the standard tool directories (plus a
-;; rootless nasm/yasm bin dir if present) and LC_ALL=C, so no inherited variable (CFLAGS, CMAKE_TOOLCHAIN_FILE,
-;; CMAKE_GENERATOR, ...) can change a dependency build without changing its stamp; the stamp records env=controlled.
+;; argv under env -i with a fixed PATH (plus rootless nasm/yasm dir if present) and LC_ALL=C (stamp records env=controlled).
 (def- controlled ((argv (list str))) -> (list str) (!fs-ro !exec !try)
   (let* ((nd (local-nasm-dir))
          (cpath (if (fx> (len nd) 0) (cat "PATH=" nd ":/usr/local/bin:/usr/bin:/bin") "PATH=/usr/local/bin:/usr/bin:/bin")))
