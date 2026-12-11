@@ -4749,7 +4749,7 @@ func xaAirRtW1dSimdExtraA() -> Any? {
                 ],
                 [
                     "portable",
-                    ["tailcall", "rt_w1d_eq_bytes_val", ["ptr->i64", "pa"], "n", ["ptr->i64", "pb"], "n"]
+                    ["tailcall", "rt_w1d_eq_bytes_val", ["ptr->i64", "a"], "n", ["ptr->i64", "b"], "n"]
                 ]
             ]
         ],

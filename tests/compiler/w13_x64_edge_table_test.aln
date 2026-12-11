@@ -83,9 +83,9 @@
              (rows (cdr (nth 1 tbl)))
              (names (cdr (nth 2 tbl)))
              (img (nth 1 forms))
-             (lits (rt-literals (read-all (list "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln" "src/xa_be_x64_term.aln"
+             (lits (rt-literals (read-all (list "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln" "src/xa_be_x64_term.aln"
                                                 "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln") "") 0 nil))
-             (x64-src (read-all (list "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln"
+             (x64-src (read-all (list "src/xa_be_x64.aln" "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln" "src/xa_be_x64_isel_b.aln" "src/xa_be_x64_isel_c.aln"
                                       "src/xa_be_x64_term.aln" "src/xa_be_x64_api.aln" "src/xa_be_x64_api_b.aln" "src/xa_be_x64_leaf.aln") ""))
              (unk (missing lits names nil))
              (stale (missing (row-callees rows nil) (rt-literals x64-src 0 nil) nil))

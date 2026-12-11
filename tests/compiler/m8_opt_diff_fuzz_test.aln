@@ -1,0 +1,329 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/m8_opt_diff_fuzz_test.aln -- Compiler headroom splits & deterministic -O1/-O2/GC64K + --verify-ir
+;;; differential fuzz suite across x86-64, AArch64 (MIR verify + qemu-aarch64), and Wasm32 (default + compact).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 0 on pass, 1 on failure.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Count newline bytes (`wc -l` semantics) in string `txt`.
+(def- count-lines-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((nl (string-find txt "\n" i)))
+      (if (fx< nl 0) acc (count-lines-loop txt (fx+ nl 1) n (fx+ acc 1))))))
+
+;; Return physical line count (`wc -l`) of file at `path`.
+(def- file-loc ((path str)) -> i64 !fs-ro
+  (let ((txt (read-file path)))
+    (count-lines-loop txt 0 (len txt) 0)))
+
+;; Check every file in `paths` exists and is `<= cap` LOC; returns error details or "".
+(def- check-caps ((paths (list str)) (cap i64) (errs (list str))) -> str !fs-ro
+  (if (null paths)
+    (string-join (reverse errs) "; ")
+    (let* ((p (car paths))
+           (e2 (if (not (sh/file-p p))
+                 (cons (cat "missing:" p) errs)
+                 (let ((n (file-loc p)))
+                   (if (fx> n cap) (cons (cat p "=" (str n) ">" (str cap)) errs) errs)))))
+      (check-caps (cdr paths) cap e2))))
+
+;; Advance a deterministic 20-bit LCG state without fixnum overflow.
+(def- prng-next ((st i64)) -> i64
+  (fxand (fx+ (fx* (fxand st 1048575) 1664525) 1013904223) 1048575))
+
+;; Build one deterministic randomized arithmetic/branch/vector fuzz function for seed `k`.
+(def- gen-fuzz-fn ((k i64)) -> str
+  (let* ((s1 (prng-next (fx+ (fx* k 7919) 17)))
+         (s2 (prng-next s1))
+         (s3 (prng-next s2))
+         (s4 (prng-next s3))
+         (c1 (fx- (fxmod s1 31) 15))
+         (c2 (fx+ (fxmod s2 7) 1))
+         (shb (fxmod s3 5))
+         (msk (fx+ (fxmod s4 127) 1))
+         (fnm (cat "fuzz-k-" (str k))))
+    (cat "(def- " fnm " ((x i64) (v i64-vec) (u u8-vec)) -> i64\n"
+         "  (let* ((n (i64-vec-len v))\n"
+         "         (un (u8-vec-len u))\n"
+         "         (a (fx+ (fx* x " (str c2) ") " (str c1) "))\n"
+         "         (b (fxand (fxshl (fx+ a 3) " (str shb) ") " (str msk) "))\n"
+         "         (ix (fxmod (if (fx< b 0) (fx- 0 b) b) n))\n"
+         "         (ui (fxmod (fx+ ix " (str c2) ") un))\n"
+         "         (e0 (i64-vec-ref v ix))\n"
+         "         (b0 (u8-vec-ref u ui))\n"
+         "         (q (if (fx= (fxmod (fx+ e0 b0) 3) 0) (fx+ e0 a) (fx- e0 b))))\n"
+         "    (fx+ (fxxor q (fxshr (fx+ x 19) 1)) (fx* b0 " (str c2) "))))\n")))
+
+;; Generate `count` deterministic randomized fuzz functions.
+(def- gen-fuzz-decls ((i i64) (count i64) (acc (list str))) -> str
+  (if (fx>= i count)
+    (string-join (reverse acc) "\n")
+    (gen-fuzz-decls (fx+ i 1) count (cons (gen-fuzz-fn i) acc))))
+
+;; Generate a pure `let*` binding chain summing `fuzz-k-0 .. fuzz-k-(count-1)`.
+(def- gen-fuzz-calls ((i i64) (count i64) (acc (list str))) -> str
+  (if (fx>= i count)
+    (string-join (reverse acc) "\n")
+    (let ((line (cat "         (acc (fx+ (fxand acc 1048575) (fuzz-k-" (str i) " (fx+ acc " (str i) ") v u)))")))
+      (gen-fuzz-calls (fx+ i 1) count (cons line acc)))))
+
+;; Build Suite 1: BigInt/fixnum overflow boundaries, ovf-CSE, div/mod, and shift stress source.
+(def- suite-arith-src () -> str
+  (string-join
+    (list
+      "(def- sum-big-loop ((i i64) (n i64) (acc any)) -> any"
+      "  (if (fx>= i n) acc"
+      "    (let* ((base (if (fx= (fxmod i 2) 0) 1152921504606846975 -1152921504606846976))"
+      "           (v1 (+ base i))"
+      "           (v2 (+ base i))"
+      "           (v3 (- v1 (* i 3)))"
+      "           (v4 (+ v2 v3)))"
+      "      (sum-big-loop (fx+ i 1) n (+ acc (mod v4 1000003) (/ v1 7))))))"
+      "(def- shift-edge ((x i64) (k i64)) -> i64"
+      "  (let* ((a (fxshl (fxand x 65535) (fxand k 7)))"
+      "         (b (fxshr (fx+ a 91) (fxand (fx+ k 1) 3)))"
+      "         (c (if (fx< x 0) (fx- 0 b) (fx+ b 5))))"
+      "    (fxxor a (fx+ b c))))"
+      "(def- run-shifts ((i i64) (acc i64)) -> i64"
+      "  (if (fx>= i 40) acc"
+      "    (run-shifts (fx+ i 1) (fx+ acc (shift-edge (fx- (fx* i 137) 2500) i)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let ((r1 (sum-big-loop 0 24 0))"
+      "        (r2 (run-shifts 0 0)))"
+      "    (print (cat \"ARITH:\" (str r1) \":\" (str r2))) 0))")
+    "\n"))
+
+;; Build Suite 2: IEEE-754 f64 -0.0 signbit, NaN, abs branch-join, and f64-vec reduction stress source.
+(def- suite-f64-src () -> str
+  (string-join
+    (list
+      "(def- f64-abs-v ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))"
+      "(def- f64-join-box ((x f64) (flag bool)) -> any"
+      "  (let ((a (if flag (f64-abs-v x) (f64- 0.0 x))))"
+      "    (if (f64< a 0.5) a (f64+ a 1.25))))"
+      "(def- f64-loop ((i i64) (n i64) (v f64-vec) (acc f64)) -> f64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((e (f64-vec-ref v i))"
+      "           (ae (f64-abs-v e))"
+      "           (nacc (f64+ (f64* acc 0.5) (f64+ ae (f64* e 0.25)))))"
+      "      (f64-loop (fx+ i 1) n v nacc))))"
+      "(def- fill-fv ((i i64) (n i64) (v !f64-vec)) -> !f64-vec"
+      "  (if (fx>= i n) v"
+      "    (let ((val (if (fx= (fxmod i 3) 0) (f64- 0.0 (f64* (f64 i) 0.5)) (f64* (f64 (fx+ i 1)) 0.25))))"
+      "      (fill-fv (fx+ i 1) n (f64-vec-set v i val)))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((v (fill-fv 0 32 (f64-vec-make 32 0.0)))"
+      "         (s (f64-loop 0 32 v 0.0))"
+      "         (nz (f64* -1.0 0.0))"
+      "         (pz (f64- 0.0 0.0))"
+      "         (nan (f64/ 0.0 0.0))"
+      "         (j1 (f64-join-box -3.5 t))"
+      "         (j2 (f64-join-box 0.25 nil))"
+      "         (fm (f64-fma 1.5 2.5 0.25))"
+      "         (sb-neg (if (f64< (f64/ 1.0 nz) 0.0) 1 0))"
+      "         (sb-pos (if (f64> (f64/ 1.0 pz) 0.0) 1 0))"
+      "         (nc (if (f64< nan 1.0) 1 0)))"
+      "    (print (cat \"F64:\" (str (f64->int (f64* s 1000.0))) \":\" (str j1) \":\" (str j2)"
+      "                \":\" (str fm) \":\" (str sb-neg) \":\" (str sb-pos) \":\" (str nc))) 0))")
+    "\n"))
+
+;; Build Suite 3: Portable typed vectors, shift-offset indexing, indirect LUT, and overlapping u8-vec-copy.
+(def- suite-tvec-src () -> str
+  (string-join
+    (list
+      "(def- init-u8 ((i i64) (n i64) (u !u8-vec)) -> !u8-vec"
+      "  (if (fx>= i n) u"
+      "    (init-u8 (fx+ i 1) n (u8-vec-set u i (fxand (fx+ (fx* i 17) 3) 255)))))"
+      "(def- init-i32 ((i i64) (n i64) (v !i32-vec)) -> !i32-vec"
+      "  (if (fx>= i n) v"
+      "    (init-i32 (fx+ i 1) n (i32-vec-set v i (fxmod (fx+ (fx* i 7) 5) 64)))))"
+      "(def- sum-shift-lut ((i i64) (n i64) (u u8-vec) (idx i32-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((off (fx+ (fxshl i 2) 1))"
+      "           (b0 (u8-vec-ref u off))"
+      "           (b1 (u8-vec-ref u (fx+ off 2)))"
+      "           (k (i32-vec-ref idx i))"
+      "           (b2 (u8-vec-ref u k)))"
+      "      (sum-shift-lut (fx+ i 1) n u idx (fx+ acc (fx+ (fx+ b0 (fx* b1 3)) b2))))))"
+      "(def- hash-u8 ((i i64) (n i64) (u u8-vec) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (hash-u8 (fx+ i 1) n u (fxand (fx+ (fx* acc 33) (u8-vec-ref u i)) 1073741823))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (let* ((u0 (init-u8 0 128 (u8-vec-make 128 0)))"
+      "         (idx (init-i32 0 28 (i32-vec-make 28 0)))"
+      "         (s1 (sum-shift-lut 0 28 u0 idx 0))"
+      "         (u1 (u8-vec-copy u0 8 u0 4 40))"
+      "         (u2 (u8-vec-copy u1 2 u1 10 36))"
+      "         (h (hash-u8 0 128 u2 7)))"
+      "    (print (cat \"TVEC:\" (str s1) \":\" (str h))) 0))")
+    "\n"))
+
+;; Build Suite 4: Portable closures, multi-value bind, and high register pressure across GC safepoints.
+(def- suite-clo-mv-src () -> str
+  (string-join
+    (list
+      "(def- mv-step ((a i64) (b i64) (c i64)) -> (values i64 i64 i64)"
+      "  (values (fx+ a b) (fx- b c) (fxxor a c)))"
+      "(def- mk-adder ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64))"
+      "  (lambda ((x i64)) -> i64 (fx+ (fx+ (fx+ (fx+ x a) (fx+ b c)) (fx+ (fx+ d e) (fx+ f g))) h)))"
+      "(def- pressure-fn ((x i64)) -> i64"
+      "  (let* ((v0 (fx+ x 1)) (v1 (fx+ x 2)) (v2 (fx+ x 3)) (v3 (fx+ x 5))"
+      "         (v4 (fx+ x 7)) (v5 (fx+ x 11)) (v6 (fx+ x 13)) (v7 (fx+ x 17))"
+      "         (xs (list v0 v1 v2 v3 v4 v5 v6 v7))"
+      "         (rev (reverse xs))"
+      "         (adder (mk-adder v0 v1 v2 v3 v4 v5 v6 v7)))"
+      "    (bind (m0 m1 m2) (mv-step (car rev) (cadr rev) (funcall adder x))"
+      "      (fx+ (fx+ (fx+ m0 m1) (fx+ m2 v0)) (fx+ (fx+ (fx+ v1 v2) (fx+ v3 v4)) (fx+ (fx+ v5 v6) v7))))))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (print (cat \"CLOMV:\" (str (pressure-fn 41)) \":\" (str (pressure-fn 99)))) 0)")
+    "\n"))
+
+;; Build Suite 5: Recursive ADTs and 24 generated PRNG fuzz functions.
+(def- suite-gen-fuzz-src () -> str
+  (cat
+    "(data Tree (Leaf (v i64)) (Node (l Tree) (r Tree)))\n"
+    "(def- build-tree ((d i64) (s i64)) -> Tree\n"
+    "  (if (fx<= d 0) (Leaf s)\n"
+    "    (Node (build-tree (fx- d 1) (fx+ s 1)) (build-tree (fx- d 1) (fx+ s d)))))\n"
+    "(def- sum-tree ((tr Tree)) -> i64\n"
+    "  (match tr ((Leaf v) v) ((Node l r) (fx+ (sum-tree l) (sum-tree r)))))\n"
+    "(def- init-iv ((i i64) (n i64) (v !i64-vec)) -> !i64-vec\n"
+    "  (if (fx>= i n) v (init-iv (fx+ i 1) n (i64-vec-set v i (fx- (fx* i 29) 100)))))\n"
+    "(def- init-uv ((i i64) (n i64) (u !u8-vec)) -> !u8-vec\n"
+    "  (if (fx>= i n) u (init-uv (fx+ i 1) n (u8-vec-set u i (fxand (fx* i 13) 255)))))\n"
+    (gen-fuzz-decls 0 24 nil) "\n"
+    "(def- run-gen ((v i64-vec) (u u8-vec)) -> i64\n"
+    "  (let* ((acc 17)\n"
+    (gen-fuzz-calls 0 24 nil) ")\n"
+    "    acc))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((v (init-iv 0 32 (i64-vec-make 32 0)))\n"
+    "         (u (init-uv 0 32 (u8-vec-make 32 0)))\n"
+    "         (ts (sum-tree (build-tree 5 3)))\n"
+    "         (fg (run-gen v u)))\n"
+    "    (print (cat \"GEN:\" (str ts) \":\" (str fg))) 0))\n"))
+
+;; Build Suite 6 (native x86-64/AArch64): xa-try OOB trapping + catch-return/return-val unwinding.
+(def- suite-native-try-src () -> str
+  (string-join
+    (list
+      "(def- catch-loop ((j i64) (lim i64) (s i64)) -> i64"
+      "  (cond ((fx>= j lim) s)"
+      "        ((fx= (fxmod (fx+ j s) 19) 0) (return-val (fx+ s (fx* j 100))))"
+      "        (t (catch-loop (fx+ j 1) lim (fx+ s j)))))"
+      "(def- run-catch ((i i64) (lim i64) (acc i64)) -> i64"
+      "  (catch-return (catch-loop i lim acc)))"
+      "(def xa-cli-main () -> i64 (!io !try)"
+      "  (let* ((u (u8-vec-make 16 7))"
+      "         (oob (xa-try (lambda () (u8-vec-ref u 16))))"
+      "         (oob-ok (if (and (vecp oob) (eq (at oob 0) 'err)) 1 0))"
+      "         (c1 (run-catch 1 50 3))"
+      "         (c2 (run-catch 2 10 5)))"
+      "    (print (cat \"NTRY:\" (str oob-ok) \":\" (str c1) \":\" (str c2))) 0))")
+    "\n"))
+
+;; Compile and run one fixture on x86-64 (-O1/-O2/GC64K + --verify-ir), AArch64 (--verify-ir + qemu), and optional Wasm32.
+(def- run-diff-suite ((alien str) (tdir str) (name str) (src str) (want str) (run-wasm bool)
+                      (qemu (? str)) (node (? str))) -> i64 (!io !fs !exec !try)
+  (let* ((fp (sh/path-join tdir (cat name ".aln")))
+         (_w (write-file fp src))
+         (b1 (sh/path-join tdir (cat name "_o1")))
+         (b2 (sh/path-join tdir (cat name "_o2")))
+         (c1 (sh/exec-cmd (list alien "-O1" "--file" fp "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--verify-ir" "--file" fp "--bin" b2) ""))
+         (f1 (report (fx= (vec-ref c1 0) 0) (cat name ": x86-64 -O1 compile") (cat (vec-ref c1 1) (vec-ref c1 2))))
+         (f2 (report (fx= (vec-ref c2 0) 0) (cat name ": x86-64 -O2 --verify-ir compile") (cat (vec-ref c2 1) (vec-ref c2 2)))))
+    (if (fx> (fx+ f1 f2) 0)
+      (fx+ f1 f2)
+      (let* ((r1 (sh/exec-cmd (list b1) ""))
+             (r2 (sh/exec-cmd (list b2) ""))
+             (r3 (sh/exec-cmd (list b2 "--gc-size" "65536") ""))
+             (o1 (s/trim (vec-ref r1 1)))
+             (o2 (s/trim (vec-ref r2 1)))
+             (o3 (s/trim (vec-ref r3 1)))
+             (gold-ok (or (equal want "") (equal o1 want)))
+             (f3 (report (and (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0) (fx= (vec-ref r3 0) 0)
+                              (equal o1 o2) (equal o1 o3) (fx> (len o1) 0) gold-ok)
+                         (cat name ": x86-64 -O1 == -O2 == GC64K == golden (" o1 ")")
+                         (cat "want=" want " o1=" o1 " o2=" o2 " o3=" o3)))
+             (ba (sh/path-join tdir (cat name "_a64")))
+             (ca (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" fp "--bin" ba) ""))
+             (f4 (report (fx= (vec-ref ca 0) 0) (cat name ": aarch64 -O2 --verify-ir compile") (cat (vec-ref ca 1) (vec-ref ca 2))))
+             (f5 (cond
+                   ((fx> f4 0) 0)
+                   ((null qemu) (progn (print (cat "[SKIP] " name " qemu-aarch64 parity: qemu-aarch64 not found")) 0))
+                   (t (let* ((ra (sh/exec-cmd (list qemu ba) ""))
+                             (oa (s/trim (vec-ref ra 1))))
+                        (report (and (fx= (vec-ref ra 0) 0) (equal oa o1))
+                                (cat name ": qemu-aarch64 -O2 == x86-64 -O1 parity")
+                                (cat "a64=" oa " x64=" o1))))))
+             (f67 (if (not run-wasm)
+                    0
+                    (let* ((bw (sh/path-join tdir (cat name ".wasm")))
+                           (bwc (sh/path-join tdir (cat name "_cmp.wasm")))
+                           (cw (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--file" fp "--out-obj" bw) ""))
+                           (cwc (sh/exec-cmd (list alien "--target" "wasm32-wasi" "-O2" "--wasm-compact" "--file" fp "--out-obj" bwc) ""))
+                           (f6 (report (and (fx= (vec-ref cw 0) 0) (fx= (vec-ref cwc 0) 0))
+                                       (cat name ": wasm32-wasi default + --wasm-compact compile")
+                                       (cat (vec-ref cw 2) " " (vec-ref cwc 2))))
+                           (f7 (cond
+                                 ((fx> f6 0) 0)
+                                 ((null node) (progn (print (cat "[SKIP] " name " wasm32 node parity: node not found")) 0))
+                                 (t (let* ((js "const fs=require('fs'),{WASI}=require('wasi');(async()=>{const w=new WASI({version:'preview1',args:['m']});const m=await WebAssembly.compile(fs.readFileSync(process.argv[1]));const inst=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});w.start(inst);})();")
+                                           (rw1 (sh/exec-cmd (list node "-e" js bw) ""))
+                                           (rw2 (sh/exec-cmd (list node "-e" js bwc) ""))
+                                           (ow1 (s/trim (vec-ref rw1 1)))
+                                           (ow2 (s/trim (vec-ref rw2 1))))
+                                      (report (and (fx= (vec-ref rw1 0) 0) (fx= (vec-ref rw2 0) 0)
+                                                   (equal ow1 o1) (equal ow2 o1))
+                                              (cat name ": wasm32 default & compact == native -O1 parity")
+                                              (cat "w=" ow1 " wc=" ow2 " x64=" o1)))))))
+                      (fx+ f6 f7)))))
+        (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f67)))))))))
+
+;; Return the 30 headroom-split shards verified to stay within the 3,000-LOC Wave R0 source cap.
+(def- m8-split-shards () -> (list str)
+  (list "src/xa_be_x64_peep.aln" "src/xa_be_x64_peep_b.aln"
+        "src/xa_air_rt_link.aln" "src/xa_air_rt_link_b.aln"
+        "src/xa_be_x64_isel_a.aln" "src/xa_be_x64_isel_a2.aln"
+        "src/xa_air_opt.aln" "src/xa_air_opt_b.aln"
+        "src/xa_comp_mod.aln" "src/xa_comp_mod_b.aln"
+        "src/xa_be_x64_opts_a.aln" "src/xa_be_x64_opts_a2.aln"
+        "src/xa_comp_mod_m4b.aln" "src/xa_comp_mod_m4b_b.aln"
+        "src/xa_be_wasm_vec.aln" "src/xa_be_wasm_vec_b.aln"
+        "tools/ir_verify/xa_irv_a64_csp.aln" "tools/ir_verify/xa_irv_a64_csp_b.aln"
+        "tools/ir_verify/xa_irv_a64_frame.aln" "tools/ir_verify/xa_irv_a64_frame_b.aln"
+        "tools/ir_verify/xa_irv_tests_a64.aln" "tools/ir_verify/xa_irv_tests_a64_b.aln"
+        "tools/ir_verify/xa_irv_tests_neg_b.aln" "tools/ir_verify/xa_irv_tests_neg_c.aln"
+        "tools/xao_linker/xa_xao_interfaces.aln" "tools/xao_linker/xa_xao_interfaces_b.aln"
+        "tools/xao_linker/xa_xao_build.aln" "tools/xao_linker/xa_xao_build_b.aln"
+        "tools/alien_cli/xa_cli_compile.aln" "tools/alien_cli/xa_cli_compile_b.aln"))
+
+;; Entry point: verify headroom splits and run all 6 differential -O1/-O2/GC64K + --verify-ir fuzz suites.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((alien "./build/alien"))
+    (if (not (sh/exec-p alien))
+      (progn (print "[FAIL] m8_opt_diff_fuzz_test requires ./build/alien (run make)") 1)
+      (let* ((tdir (sh/mktemp-dir "m8_opt_diff_fuzz"))
+             (e1 (check-caps (m8-split-shards) 3000 nil))
+             (f0 (report (equal e1 "") "30 split compiler/verifier/linker shards exist and stay <= 3,000 LOC" e1))
+             (qemu (sh/which "qemu-aarch64"))
+             (node (sh/which "node"))
+             (fa (run-diff-suite alien tdir "arith_ovf" (suite-arith-src) "ARITH:11999764:35493015" t qemu node))
+             (fb (run-diff-suite alien tdir "f64_ieee" (suite-f64-src) "F64:20252:4.75:-0.25:4.0:1:1:0" t qemu node))
+             (fc (run-diff-suite alien tdir "tvec_bce" (suite-tvec-src) "TVEC:16734:769194159" t qemu node))
+             (fd (run-diff-suite alien tdir "clo_mv" (suite-clo-mv-src) "CLOMV:531:1203" t qemu node))
+             (fe (run-diff-suite alien tdir "gen_fuzz" (suite-gen-fuzz-src) "GEN:416:8632841" t qemu node))
+             (ff (run-diff-suite alien tdir "native_try" (suite-native-try-src) "NTRY:1:1228:514" nil qemu node))
+             (fails (fx+ f0 (fx+ fa (fx+ fb (fx+ fc (fx+ fd (fx+ fe ff))))))))
+        (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
+        (print (cat "=== m8_opt_diff_fuzz_test: " (if (fx= fails 0) "PASS" "FAIL")
+                    " (" (str fails) " failures) ==="))
+        (if (fx= fails 0) 0 1)))))

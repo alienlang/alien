@@ -60493,7 +60493,7 @@
                   (progn (vzeroupper) (ret (nil))))))
             (vzeroupper)
             (ret (true))))
-        (portable (tailcall "rt_w1d_eq_bytes_val" (ptr->i64 pa) n (ptr->i64 pb) n))))
+        (portable (tailcall "rt_w1d_eq_bytes_val" (ptr->i64 a) n (ptr->i64 b) n))))
 
     ;; Tail-callable i64 (1/0) wrapper around `rt_w1x_eq_bytes_avx_val` so `rt_w1x_eq_bytes` stays a 0-prologue leaf.
     (routine "rt_w1x_eq_bytes_avx" ((pa i64) (pb i64) (n i64)) -> (i64)
@@ -63684,6 +63684,8 @@
                      (equal nm "rt_ffi_read_bytes"))
                (fxor b5 64) b5)))
     (if (xa-air-rt-diet-has-sub-p nm "slice") (fxor b6 128) b6)))
+
+;;; src/xa_air_rt_link_b.aln -- Contiguous companion shard split from src/xa_air_rt_link.aln.
 
 ;; Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`.
 (def- xa-air-rt-diet-ref-bits-hi (nm bits)
@@ -135957,6 +135959,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (t nil))))
       (t nil))))
 
+;;; src/xa_air_opt_b.aln -- Contiguous companion shard split from src/xa_air_opt.aln.
+
 ;; Checks if any fact on a value is provably disjoint from a queried kind to fold h.is to false.
 (def xa-air-opt-h-facts-disjoint-p (flist kind)
   (cond
@@ -198142,6 +198146,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                      (t (xa-be-x64-load-from-mem dst-xloc mty areg 0 fr st1)))))
          (if use-t0 (xa-be-x64-emit (list 2 areg 5 tmp0) st2) st2))))))
 
+;;; src/xa_be_x64_isel_a2.aln -- Contiguous companion shard split from src/xa_be_x64_isel_a.aln.
+
 ;; Lower indexed `l.loadx` without forced zero-extension via `xa-be-x64-emit-loadx-ex`.
 (def xa-be-x64-emit-loadx (dst-xloc args dty loc-map vmap fr data-map st)
   (xa-be-x64-emit-loadx-ex dst-xloc args dty nil loc-map vmap fr data-map st))
@@ -207136,6 +207142,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
               (lf1 (xa-be-x64-peep-flags-on-def last-flags d)))
          (xa-be-x64-peep-run-ex r1 ref-m safe-slot-min has-jtbl-p cm1 am1 sm1 km1 lf1 back-m edge-cm (cons ins acc)))))))
 
+;;; src/xa_be_x64_peep_b.aln -- Contiguous companion shard split from src/xa_be_x64_peep.aln.
+
 ;; `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 (def xa-be-x64-peep-arm-11-12 (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m edge-cm acc)
   (let* ((d (cadr ins))
@@ -210104,6 +210112,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         ((17 47)
          (xa-be-x64-stub-scan r1 nil ref-cnt fall-m (put bad-m (nth 1 ins) t)))
         (else (xa-be-x64-stub-scan r1 nil ref-cnt fall-m bad-m))))))
+
+;;; src/xa_be_x64_opts_a2.aln -- Contiguous companion shard split from src/xa_be_x64_opts_a.aln.
 
 ;; Extract a 1..4-instruction straight-line stub body followed by `(7 tgt)`, returning `(cons body tgt)` or nil.
 (def xa-be-x64-stub-body (xs k acc)
@@ -275687,6 +275697,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
       (t
        (let ((r (xa-be-wasm-op2 args 126 fx mc acc)))
          (list (xa-be-wasm-wrap dt (cons op64 (car r))) (cdr r) 126))))))
+
+;;; src/xa_be_wasm_vec_b.aln -- Contiguous companion shard split from src/xa_be_wasm_vec.aln.
 
 ;; Push a pure unary op expression onto the Wasm stack; returns `(list acc mc valtype)`.
 (def- xa-be-wasm-push-unary (ins op fx mc acc)
@@ -365259,6 +365271,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
         (t
          (xa-par-fill-cacc (cdr cacc) (fx+ rev-idx 1) (fx- dst 1) (i64-vec-set out dst el) rels-fwd))))))
 
+;;; src/xa_comp_mod_b.aln -- Contiguous companion shard split from src/xa_comp_mod.aln.
+
 ;; Split a raw byte-string chunk in reverse code accumulator `cacc` into 1..6 byte packed fixnum chunks for `i64-vec`.
 (def- xa-par-pack-str (s pos cacc rev-idx pk-fwd rels-fwd)
   (if (fx<= pos 0)
@@ -384438,6 +384452,8 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
     (let* ((qv (cdr (car quos)))
            (n (if (pairp qv) (xa-qs-cells-loop (list qv) 0) -1)))
       (xa-air-m4b-qs-cells-sum (cdr quos) (if (fx>= n (xa-qs-min-cells)) (fx+ acc n) acc)))))
+
+;;; src/xa_comp_mod_m4b_b.aln -- Contiguous companion shard split from src/xa_comp_mod_m4b.aln.
 
 ;; Convert total static quote image cell count `qs-cells` into exact `xa_qs_*` prefault helper roots.
 (def- xa-air-m4b-qs-roots (qs-cells)

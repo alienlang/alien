@@ -1,0 +1,1499 @@
+;;; src/xa_air_rt_link_b.aln -- Contiguous companion shard split from src/xa_air_rt_link.aln.
+
+;; Accumulate upper capability bits (raws, pvec, map, pfold, pmapv, pmap, jit-sb, cli-gen) for symbol `nm`.
+(def- xa-air-rt-diet-ref-bits-hi (nm bits)
+  (let* ((b8 (if (or (xa-air-rt-diet-has-sub-p nm "raws") (xa-air-rt-diet-has-sub-p nm "f64_struct")
+                     (xa-air-rt-diet-has-sub-p nm "i64_struct"))
+               (fxor bits 256) bits))
+         (b9 (if (xa-air-rt-diet-has-sub-p nm "pvec") (fxor b8 512) b8))
+         (b10 (if (or (xa-air-rt-diet-has-sub-p nm "map") (xa-air-rt-diet-has-sub-p nm "hnode")
+                      (xa-air-rt-diet-has-sub-p nm "parse_lisp")
+                      (xa-air-rt-diet-has-sub-p nm "json"))
+                (fxor b9 1024) b9))
+         (b11 (if (or (string-eq-at nm 0 "rt_b_pfold") (string-eq-at nm 0 "rt_clo_pfold")
+                      (equal nm "rt_acr_pfold"))
+                (fxor b10 2048) b10))
+         (b12 (if (or (string-eq-at nm 0 "rt_b_pmap_vec") (string-eq-at nm 0 "rt_clo_pmap_vec")
+                      (equal nm "rt_acr_pmap_vec"))
+                (fxor b11 4096) b11))
+         (b14 (if (or (xa-air-rt-diet-has-sub-p nm "xa_jit_sandbox") (xa-air-rt-diet-has-sub-p nm "xa_jit_compile")
+                      (xa-air-rt-diet-has-sub-p nm "w2s_sb_common") (equal nm "rt_sandbox_worker_main")
+                      (string-eq-at nm 0 "rt_b_node_") (string-eq-at nm 0 "rt_clo_node_")
+                      (string-eq-at nm 0 "rt_acr_node_")
+                      (string-eq-at nm 0 "rt_b_recv") (string-eq-at nm 0 "rt_clo_recv")
+                      (string-eq-at nm 0 "rt_acr_recv")
+                      (equal nm "rt_w2p_dec_val") (equal nm "rt_wire_decode"))
+                (fxor b12 16384) b12)))
+    (if (equal nm "rt_cli_validate_flags") (fxor b14 32768) b14)))
+
+;; Scan runtime symbol list `refs` into the closed-world diet capability bitmask `bits`.
+(def- xa-air-rt-diet-scan-bits (refs bits)
+  (if (null refs)
+    bits
+    (let ((nm (car refs)))
+      (xa-air-rt-diet-scan-bits (cdr refs)
+        (if (stringp nm)
+          (xa-air-rt-diet-ref-bits-hi nm (xa-air-rt-diet-ref-bits-lo nm bits))
+          bits)))))
+
+;; Allowlist of user runtime calls proven not to allocate compound values or need generic formatting/symbol interning.
+(def- xa-air-rt-cli-min-u-ref-ok-p (nm)
+  (or (not (stringp nm))
+      (equal nm "rt_b_print_str") (equal nm "rt_b_print_err_str") (equal nm "rt_b_write_stdout")
+      (equal nm "rt_b_null") (equal nm "rt_b_not") (equal nm "rt_b_eq")
+      (equal nm "rt_div_zero") (equal nm "rt_prim_oob") (equal nm "rt_sb_stack_err")
+      (equal nm "rt_err_type") (equal nm "rt_err_i64_val") (equal nm "rt_err_not_num")
+      (equal nm "rt_err_pair") (equal nm "rt_err_arity") (equal nm "rt_err_notfn")
+      (equal nm "rt_b_fx_add") (equal nm "rt_b_fx_sub") (equal nm "rt_b_fx_mul")
+      (equal nm "rt_b_fx_div") (equal nm "rt_b_fx_mod")
+      (equal nm "rt_b_fx_lt") (equal nm "rt_b_fx_gt") (equal nm "rt_b_fx_le")
+      (equal nm "rt_b_fx_ge") (equal nm "rt_b_fx_eq")
+      (equal nm "rt_b_fxand") (equal nm "rt_b_fxor") (equal nm "rt_b_fxxor")
+      (equal nm "rt_b_fxshl") (equal nm "rt_b_fxshr")
+      (equal nm "rt_b_string_length") (equal nm "rt_b_char_code_at")
+      (equal nm "rt_b_string_eq_at") (equal nm "rt_b_string_find")
+      (equal nm "rt_write_all") (equal nm "rt_write_cstr")))
+
+;; True when every symbol in `u-refs` belongs to the minimal custom-CLI allowlist.
+(def- xa-air-rt-cli-min-u-refs-ok-p (refs)
+  (cond
+    ((null refs) t)
+    ((xa-air-rt-cli-min-u-ref-ok-p (car refs)) (xa-air-rt-cli-min-u-refs-ok-p (cdr refs)))
+    (t nil)))
+
+;; Append closed-world subtype and pool-kind aliases whose capability bit is clear in `bits` onto `acc`.
+(def- xa-air-rt-append-sub-elf-alts (bits acc)
+  (let* ((a0 (if (fx= (fxand bits 4) 0)
+               (cons '("rt_b_f64_vec_set" . "rt_lib_free_perm_slabs")
+                 (cons '("rt_b_f64_vec_ref" . "rt_lib_free_perm_slabs")
+                   (cons '("rt_b_f64_vec_len" . "rt_lib_free_perm_slabs") acc)))
+               acc))
+         (a1 (if (fx= (fxand bits 8) 0)
+               (cons '("rt_b_f32_vec_set" . "rt_lib_release_msgs")
+                 (cons '("rt_b_f32_vec_ref" . "rt_lib_release_msgs")
+                   (cons '("rt_b_f32_vec_len" . "rt_lib_release_msgs") a0)))
+               a0))
+         (a2 (if (fx= (fxand bits 16) 0)
+               (cons '("rt_b_i64_vec_set" . "rt_lib_free_orphans_raw")
+                 (cons '("rt_b_i64_vec_ref" . "rt_lib_free_orphans_raw")
+                   (cons '("rt_b_i64_vec_len" . "rt_lib_free_orphans_raw") a1)))
+               a1))
+         (a3 (if (fx= (fxand bits 32) 0)
+               (cons '("rt_b_i32_vec_set" . "rt_lib_wake_actors")
+                 (cons '("rt_b_i32_vec_ref" . "rt_lib_wake_actors")
+                   (cons '("rt_b_i32_vec_len" . "rt_lib_wake_actors") a2)))
+               a2))
+         (a4 (if (fx= (fxand bits 64) 0)
+               (cons '("rt_b_u8_vec_set" . "rt_lib_evict_handshakes")
+                 (cons '("rt_b_u8_vec_ref" . "rt_lib_evict_handshakes")
+                   (cons '("rt_b_u8_vec_len" . "rt_lib_evict_handshakes") a3)))
+               a3))
+         (a5 (if (fx= (fxand bits 128) 0)
+               (cons '("rt_b_slice_ref" . "rt_lib_reap_all")
+                 (cons '("rt_b_slice_to_string" . "rt_lib_reap_all")
+                   (cons '("rt_b_slice_to_symbol" . "rt_lib_reap_all") a4)))
+               a4))
+         (a6 (if (fx= (fxand bits 256) 0)
+               (cons '("rt_w1d_raws_at" . "rt_lib_stop_pool")
+                 (cons '("rt_w1d_eq_cross_struct" . "rt_lib_stop_pool") a5))
+               a5))
+         (a7 (if (fx= (fxand bits 512) 0)
+               (cons '("rt_b_pvec_get" . "rt_lib_thr_key_set")
+                 (cons '("rt_b_pvec_set" . "rt_lib_thr_key_set")
+                   (cons '("rt_b_pvec_len" . "rt_lib_thr_key_set") a6)))
+               a6))
+         (a8 (if (fx= (fxand bits 1024) 0)
+               (cons '("rt_w1d_map_put_unchecked" . "rt_lib_thr_key_clear")
+                 (cons '("rt_w1d_hnode_eq" . "rt_lib_thr_key_clear")
+                   (cons '("rt_w1d_hash_hnode" . "rt_lib_thr_key_clear") a7)))
+               a7))
+         (a9 (if (fx= (fxand bits 2048) 0) (cons '("rt_w2p_pfold_chunk_entry" . "rt_lib_attach_tc") a8) a8)))
+    (if (fx= (fxand bits 4096) 0) (cons '("rt_w2p_pmap_chunk_entry" . "rt_lib_thread_detach") a9) a9)))
+
+;; True when any symbol in `refs` invokes `xa-try` (`rt_b_xa_try` / `rt_clo_xa_try`).
+(def xa-air-rt-refs-use-try-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm) (or (equal nm "rt_b_xa_try") (equal nm "rt_clo_xa_try"))))
+     t)
+    (t (xa-air-rt-refs-use-try-p (cdr refs)))))
+
+;; True when any symbol in `refs` interns or decodes symbols beyond static `t`.
+(def xa-air-rt-refs-use-sym-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm)
+            (or (equal nm "rt_intern_buf") (equal nm "rt_intern_buf_ptr")
+                (equal nm "rt_b_string_to_symbol") (equal nm "rt_clo_string_to_symbol")
+                (equal nm "rt_b_sym") (equal nm "rt_clo_sym")
+                (equal nm "rt_b_slice_to_symbol") (equal nm "rt_clo_slice_to_symbol")
+                (equal nm "rt_str_range_to_sym") (equal nm "rt_b_parse_lisp")
+                (equal nm "rt_clo_parse_lisp") (equal nm "rt_cli_aln_file_arg")
+                (equal nm "rt_cli_aln_manifest"))))
+     t)
+    (t (xa-air-rt-refs-use-sym-p (cdr refs)))))
+
+;; Append closed-world generic-CLI zero-arity and scalar-result aliases onto `acc`.
+(def- xa-air-rt-append-cli-zero-alts (u-all cmod cli-main-p all-zero-p has-repl-p scalar-p cli-args-p ubits acc)
+  (let* ((a0 (if (or cli-main-p has-repl-p) acc (cons '("rt_cli_run_repl" . "rt_err_arity") acc)))
+         (a1 (if (or cli-main-p (not all-zero-p))
+               a0
+               (let* ((b0 (cons '("rt_cli_file_arg" . "rt_err_arity")
+                            (cons '("rt_cli_aln_file_arg" . "rt_err_arity")
+                              (cons '("rt_cli_aln_manifest" . "rt_err_arity") a0))))
+                      (parse-off (not (xa-air-rt-in-list-p "rt_b_parse_lisp" u-all)))
+                      (cons-off (and scalar-p (not cli-args-p) (not (xa-air-rt-in-list-p "rt_b_cons" u-all))))
+                      (cstr-noop (and cons-off (not (xa-air-rt-in-list-p "rt_b_sys_argv" u-all))
+                                      (not (xa-air-rt-in-list-p "rt_w1s_str_from_cstr" u-all))))
+                      (b1 (if parse-off
+                            (cons (cons "rt_b_parse_lisp" (if cstr-noop "rt_cli_parse_zero_args_cstr" "rt_cli_parse_zero_args"))
+                              (cons '("rt_cli_args_list" . "rt_cli_noop_id") b0))
+                            b0))
+                      (cstr-off (and (not (xa-air-rt-in-list-p "rt_cstr_to_num" u-all))
+                                     (or (null cmod) (null (xa-cmod-xcmbigord cmod)))))
+                      (b2 (if cstr-off (cons '("rt_cstr_to_num" . "rt_err_arity") b1) b1))
+                      (s2n-off (and cstr-off parse-off (fx= (fxand ubits 1) 0)
+                                    (not (xa-air-rt-in-list-p "rt_b_string_to_number" u-all))
+                                    (not (xa-air-rt-in-list-p "rt_b_int" u-all))))
+                      (b2b (if s2n-off (cons '("rt_b_string_to_number" . "rt_err_arity") b2) b2))
+                      (b3 (if cons-off (cons '("rt_b_cons" . "rt_err_arity") b2b) b2b))
+                      (b4 (if cstr-noop (cons '("rt_w1s_str_from_cstr" . "rt_cli_noop_id") b3) b3))
+                      (b5 (if (and scalar-p (not (xa-air-rt-in-list-p "rt_b_reverse" u-all)))
+                            (cons '("rt_b_reverse" . "rt_cli_noop_id") b4)
+                            b4))
+                      (b6 (if (and scalar-p (not (xa-air-rt-in-list-p "rt_b_car" u-all)))
+                            (cons '("rt_b_car" . "rt_err_arity") b5) b5)))
+                 (if (and scalar-p (not (xa-air-rt-in-list-p "rt_b_cdr" u-all)))
+                   (cons '("rt_b_cdr" . "rt_err_arity") b6) b6)))))
+    (if (and (not cli-main-p) all-zero-p scalar-p)
+      (cons '("rt_cli_emit_result" . "rt_cli_emit_result_scalar") a1)
+      a1)))
+
+;; Build the compact standalone ELF alias list with full module/export/profile context (`u-all` = user+bclo+init refs).
+(def xa-air-rt-compact-elf-alts-ext (u-refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p)
+  (let* ((u-both (xa-append-fast u-refs u-all))
+         (par-p (or (xa-air-rt-refs-use-par-p u-both) (xa-air-rt-refs-use-par-p extra-roots)))
+         (try-p (or par-p (xa-air-rt-refs-use-try-p u-both)))
+         (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-both)))
+         (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-both)))
+         (cli-args-p (or (xa-air-rt-in-list-p "rt_b_cli_args" u-both) (xa-air-rt-in-list-p "rt_clo_cli_args" u-both)))
+         (all-zero-eff (and all-zero-p (not (xa-air-rt-in-list-p "rt_w2s_jit_cli_exec" extra-roots))))
+         (a0 (xa-air-rt-standalone-jit-alts))
+         (a1 (if par-p a0 (cons '("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar") a0)))
+         (a2 (cond
+               ((or par-p (xa-air-rt-refs-use-apply-p u-both) (xa-air-rt-refs-use-apply-p extra-roots)) a1)
+               ((and (not cli-main-p) all-zero-p) (cons '("rt_apply_list" . "rt_apply_list_zero") a1))
+               (t (cons '("rt_apply_list" . "rt_apply_list_plain") a1))))
+         (a3 (if daemon-p a2 (cons '("rt_cli_run_comp_daemon" . "rt_cli_no_comp_daemon") a2)))
+         (a3b (if (and (not (null cmod)) (null (xa-cmod-xcmprof cmod)))
+                (cons '("rt_print_profile" . "rt_print_profile_empty") a3) a3))
+         (a3c (if clo-p a3b (cons '("rt_err_arity_clo" . "rt_err_arity") a3b)))
+         (a3d (if try-p a3c (cons '("rt_fatal_str" . "rt_fatal_str_plain") a3c)))
+         (ubits (xa-air-rt-diet-scan-bits u-both 0))
+         (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
+                         (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))))
+         (scalar-p (and (not par-p) (not try-p) (not clo-p) (not arena-p) no-consts
+                        (fx= (fxand ubits 16383) 0) (fx= (fxand ubits 16384) 0)
+                        (xa-air-rt-cli-min-u-refs-ok-p u-both)))
+         (a3e (xa-air-rt-append-cli-zero-alts u-both cmod cli-main-p all-zero-eff has-repl-p scalar-p cli-args-p ubits a3d))
+         (no-sym-p (and (not par-p) (not try-p) (or cli-main-p all-zero-eff)
+                        (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
+                        (not (xa-air-rt-refs-use-sym-p u-both))))
+         (a3f (if no-sym-p
+                (cons '("rt_intern_buf" . "rt_intern_t_only")
+                  (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop") a3e))
+                a3e))
+         (a3g (cond
+                ((or par-p (not no-consts)) a3f)
+                (scalar-p (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a3f))
+                (t (cons '("rt_freeze_const_globals" . "rt_freeze_soft_init") a3f))))
+         (bits (if (and (not cli-main-p) (not all-zero-p))
+                 (xa-air-rt-diet-scan-bits extra-roots ubits)
+                 ubits)))
+    (if (not (fx= (fxand bits 16384) 0))
+      a3g
+      (let* ((a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3g) a3g))
+             (a5 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a4) a4))
+             (a6 (xa-air-rt-append-sub-elf-alts bits a5)))
+        (if (and (not arena-p) (not par-p) (not try-p) scalar-p (or cli-main-p all-zero-eff))
+          (xa-append-fast (xa-air-rt-cli-min-elf-alts) a6)
+          a6)))))
+
+;; Build the compact standalone ELF alias list (legacy 3-arg wrapper).
+(def xa-air-rt-compact-elf-alts (u-refs extra-roots daemon-p)
+  (xa-air-rt-compact-elf-alts-ext u-refs nil extra-roots daemon-p nil nil nil t))
+
+;; Append closed-world subtype and pool-kind aliases onto `acc` for relocatable `.o`/`.obj` builds (routes dead
+;; branches directly to `rt_err_type` rather than static-only `rt_lib_*` stubs).
+(def- xa-air-rt-append-sub-obj-alts (bits acc)
+  (let* ((a0 (if (fx= (fxand bits 4) 0)
+               (cons '("rt_b_f64_vec_set" . "rt_err_type")
+                 (cons '("rt_b_f64_vec_ref" . "rt_err_type") (cons '("rt_b_f64_vec_len" . "rt_err_type") acc)))
+               acc))
+         (a1 (if (fx= (fxand bits 8) 0)
+               (cons '("rt_b_f32_vec_set" . "rt_err_type")
+                 (cons '("rt_b_f32_vec_ref" . "rt_err_type") (cons '("rt_b_f32_vec_len" . "rt_err_type") a0)))
+               a0))
+         (a2 (if (fx= (fxand bits 16) 0)
+               (cons '("rt_b_i64_vec_set" . "rt_err_type")
+                 (cons '("rt_b_i64_vec_ref" . "rt_err_type") (cons '("rt_b_i64_vec_len" . "rt_err_type") a1)))
+               a1))
+         (a3 (if (fx= (fxand bits 32) 0)
+               (cons '("rt_b_i32_vec_set" . "rt_err_type")
+                 (cons '("rt_b_i32_vec_ref" . "rt_err_type") (cons '("rt_b_i32_vec_len" . "rt_err_type") a2)))
+               a2))
+         (a4 (if (fx= (fxand bits 64) 0)
+               (cons '("rt_b_u8_vec_set" . "rt_err_type")
+                 (cons '("rt_b_u8_vec_ref" . "rt_err_type") (cons '("rt_b_u8_vec_len" . "rt_err_type") a3)))
+               a3))
+         (a5 (if (fx= (fxand bits 128) 0)
+               (cons '("rt_b_slice_ref" . "rt_err_type")
+                 (cons '("rt_b_slice_to_string" . "rt_err_type") (cons '("rt_b_slice_to_symbol" . "rt_err_type") a4)))
+               a4))
+         (a6 (if (fx= (fxand bits 256) 0)
+               (cons '("rt_w1d_raws_at" . "rt_err_type") (cons '("rt_w1d_eq_cross_struct" . "rt_err_type") a5))
+               a5))
+         (a7 (if (fx= (fxand bits 512) 0)
+               (cons '("rt_b_pvec_get" . "rt_err_type")
+                 (cons '("rt_b_pvec_set" . "rt_err_type") (cons '("rt_b_pvec_len" . "rt_err_type") a6)))
+               a6))
+         (a8 (if (fx= (fxand bits 1024) 0)
+               (cons '("rt_w1d_map_put_unchecked" . "rt_err_type")
+                 (cons '("rt_w1d_hnode_eq" . "rt_err_type") (cons '("rt_w1d_hash_hnode" . "rt_err_type") a7)))
+               a7))
+         (a9 (if (fx= (fxand bits 2048) 0) (cons '("rt_w2p_pfold_chunk_entry" . "rt_err_type") a8) a8)))
+    (if (fx= (fxand bits 4096) 0) (cons '("rt_w2p_pmap_chunk_entry" . "rt_err_type") a9) a9)))
+
+;; True when any symbol in `refs` enters an arena (`rt_arena_enter`).
+(def- xa-air-rt-refs-use-arena-p (refs)
+  (cond
+    ((null refs) nil)
+    ((equal (car refs) "rt_arena_enter") t)
+    (t (xa-air-rt-refs-use-arena-p (cdr refs)))))
+
+;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module context.
+(def xa-air-rt-compact-obj-alts-ext (u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod)
+  (let* ((par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots)))
+         (try-p (or par-p (xa-air-rt-refs-use-try-p u-refs) (xa-air-rt-refs-use-try-p extra-roots)))
+         (clo-p (or par-p try-p (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots)))
+         (arena-p (or par-p (xa-air-rt-refs-use-arena-p u-refs) (xa-air-rt-refs-use-arena-p extra-roots)))
+         (a0 (xa-append-fast (xa-air-rt-standalone-jit-alts)
+               (xa-append-fast (xa-air-rt-nonjit-sb-alts)
+                 '(("rt_ffi_sb_cap_val" . "rt_err_type")
+                   ("rt_ffi_sb_cap_i64" . "rt_err_type")))))
+         (a1 (if par-p a0 (xa-append-fast (xa-air-rt-compact-nopar-alts) a0)))
+         (i64-err-p (or (xa-air-rt-in-list-p "rt_err_i64_val" u-refs) (xa-air-rt-in-list-p "rt_err_i64_val" extra-roots)))
+         (a2 (if clo-p a1 (cons '("rt_err_arity_clo" . "rt_err_arity") a1)))
+         (a2a (if i64-err-p a2 (cons '("rt_err_i64_msg" . "rt_err_type") a2)))
+         (a2b (if arena-p
+                a2a
+                (xa-append-fast
+                  '(("rt_arena_unwind_to" . "rt_aot_jit_unwind")
+                    ("rt_arena_unwind_to_depth" . "rt_aot_jit_unwind")
+                    ("rt_w1s_sync_arenas" . "rt_aot_jit_unwind")
+                    ("rt_w1s_arena_grow" . "rt_lib_stop_threads_nopar"))
+                  a2a)))
+         (a2c (if (or lib-p has-ffi par-p try-p) a2b (cons '("rt_fatal_str" . "rt_fatal_str_plain") a2b)))
+         (no-consts (and (not (null cmod)) (null (xa-cmod-xcmsymord cmod))
+                         (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))))
+         (no-sym-p (and (not par-p) (not try-p) (not all-val-p) (not (null cmod))
+                        (null (xa-cmod-xcmsymord cmod))
+                        (not (xa-air-rt-refs-use-sym-p u-refs)) (not (xa-air-rt-refs-use-sym-p extra-roots))))
+         (a2d (if no-sym-p
+                (cons '("rt_intern_buf" . "rt_intern_t_only")
+                  (cons '("rt_w1s_gc_sweep_syms_2gen" . "rt_freeze_noop") a2c))
+                a2c))
+         (bits0 (xa-air-rt-diet-scan-bits extra-roots (xa-air-rt-diet-scan-bits u-refs 0)))
+         (bits (if ffi-flt-p (fxor bits0 1) bits0))
+         (no-alloc-p (and no-consts (not par-p) (not try-p) (not clo-p) (not arena-p)
+                          (not all-val-p) (not ffi-flt-p) (fx= (fxand bits0 16383) 0)
+                          (xa-air-rt-cli-min-u-refs-ok-p u-refs)))
+         (no-frz-p (and (not par-p) no-consts (or (not lib-p) (and no-sym-p (null (xa-cmod-xcmtops cmod))))))
+         (a2e (cond
+                ((not no-frz-p) a2d)
+                (no-alloc-p (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a2d))
+                (t (cons '("rt_freeze_const_globals" . "rt_freeze_soft_init") a2d)))))
+    (if (not (fx= (fxand bits 16384) 0))
+      a2e
+      (let* ((a3 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a2e) a2e)))
+        (if all-val-p
+          a3
+          (let ((a4 (if (fx= (fxand bits 1) 0) (xa-append-fast (xa-air-rt-no-flt-elf-alts) a3) a3)))
+            (xa-air-rt-append-sub-obj-alts bits a4)))))))
+
+;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects (legacy 5-arg wrapper).
+(def xa-air-rt-compact-obj-alts (u-refs extra-roots lib-p all-val-p ffi-flt-p)
+  (xa-air-rt-compact-obj-alts-ext u-refs extra-roots lib-p lib-p all-val-p ffi-flt-p nil))
+
+;; Combined compact alternative list (JIT + no-par + non-JIT sandbox + no-closure-call arity stub) for object backends.
+(def xa-air-rt-compact-all-alts ()
+  (cons (cons "rt_err_arity_clo" "rt_err_arity")
+    (xa-append-fast (xa-air-rt-standalone-jit-alts)
+      (xa-append-fast (xa-air-rt-compact-nopar-alts)
+        (xa-append-fast (xa-air-rt-nonjit-sb-alts) (xa-air-rt-no-fut-elf-alts))))))
+
+;; True when a runtime symbol name can invoke a closure indirectly through `rt_call_clo` / `rt_call_clo_vec`.
+(def- xa-air-rt-ref-uses-clo-p (nm)
+  (and (stringp nm)
+       (or (equal nm "rt_call_clo") (equal nm "rt_call_clo_vec")
+           (equal nm "rt_b_apply") (equal nm "rt_b_funcall") (equal nm "rt_b_xa_try")
+           (equal nm "rt_b_map_fold") (equal nm "rt_b_pvec_fold")
+           (xa-air-rt-ref-uses-par-p nm))))
+
+;; True when any symbol in `refs` can invoke a closure indirectly.
+(def- xa-air-rt-refs-use-clo-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-rt-ref-uses-clo-p (car refs)) t)
+    (t (xa-air-rt-refs-use-clo-p (cdr refs)))))
+
+;; True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
+(def- xa-air-rt-ref-uses-par-p (nm)
+  (and (stringp nm)
+       (or (string-eq-at nm 0 "rt_b_spawn") (string-eq-at nm 0 "rt_b_send") (string-eq-at nm 0 "rt_b_recv")
+           (string-eq-at nm 0 "rt_b_self") (string-eq-at nm 0 "rt_b_monitor") (string-eq-at nm 0 "rt_b_node_")
+           (string-eq-at nm 0 "rt_b_par_") (string-eq-at nm 0 "rt_b_pmap") (string-eq-at nm 0 "rt_b_pfold")
+           (string-eq-at nm 0 "rt_b_future") (string-eq-at nm 0 "rt_b_force") (string-eq-at nm 0 "rt_b_make_pid")
+           (string-eq-at nm 0 "rt_acr_") (string-eq-at nm 0 "rt_pal_thread_")
+           (equal nm "rt_w2p_enter_multicore") (equal nm "rt_w2p_pool_init"))))
+
+;; True when any symbol in `refs` can spawn runtime concurrency threads (actors, nodes, futures, or pool).
+(def xa-air-rt-refs-use-par-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-rt-ref-uses-par-p (car refs)) t)
+    (t (xa-air-rt-refs-use-par-p (cdr refs)))))
+
+;; True when any `(orig . alt)` edge in `alts` targets routine `tgt`.
+(def- xa-air-rt-alts-has-target-p (alts tgt)
+  (cond
+    ((null alts) nil)
+    ((equal (cdr (car alts)) tgt) t)
+    (t (xa-air-rt-alts-has-target-p (cdr alts) tgt))))
+
+;; Apply raw alias edges onto `(recs . aliases)` without adding implicit non-JIT defaults.
+(def- xa-air-rt-apply-alias-edges (alts recs aliases)
+  (if (null alts)
+    (cons recs aliases)
+    (let ((edge (car alts)))
+      (xa-air-rt-apply-alias-edges (cdr alts) (if (null recs) nil (del recs (car edge)))
+        (xa-sb-put (car edge) (cdr edge) aliases)))))
+
+;; Override old entry names for the runtime dependency walk. When `alts` is non-nil (any non-JIT standalone or
+;; compact object build), also installs the unconditional non-JIT sandbox-mode-2 aliases and (when no-par is active)
+;; `rt_w1s_fut_weak_sweep -> rt_lib_actor_detach_nopar` so wave preparation and selection stay identical.
+(def xa-air-rt-standalone-jit-aliases (alts recs aliases)
+  (if (null alts)
+    (cons recs aliases)
+    (let* ((base (xa-air-rt-nonjit-sb-alts))
+           (base1 (if (xa-air-rt-alts-has-target-p alts "rt_sb_unlock_locks_nopar")
+                    (cons '("rt_w1s_fut_weak_sweep" . "rt_lib_actor_detach_nopar") base)
+                    base))
+           (p0 (xa-air-rt-apply-alias-edges base1 recs aliases)))
+      (xa-air-rt-apply-alias-edges alts (car p0) (cdr p0)))))
+
+;; Select reachable raw routines. A non-nil link mode also trims portable data; `compact` selects no-JIT
+;; alternatives, and `compact-lib` (or `(compact-lib . alts)`) additionally drops unused error/arena/concurrency roots
+;; for `--lib` objects. Always preserve complete signatures and the original ABI labels.
+(def xa-air-rt-shaken-raw-from-refs-opts (target u-refs extra-roots link-mode index)
+  (let* ((forms (xa-air-rt-full-merged-forms-for target))
+         (maps (xa-air-rt-raw-build-maps-and-lbls forms (map) (map) (xa-air-rt-default-sigs) nil (map)))
+         (body-m (nth 0 maps))
+         (alias-m0 (nth 1 maps))
+         (sigs (nth 2 maps))
+         (err-roots (nth 3 maps))
+         (lbl-map (xa-air-rt-add-tramp-lbls (nth 4 maps)))
+         (cl-p (or (eq link-mode 'compact-lib) (and (pairp link-mode) (eq (car link-mode) 'compact-lib))))
+         (cmp-p (or cl-p (eq link-mode 'compact) (and (pairp link-mode) (eq (car link-mode) 'compact))))
+         (cl-clo-p (and cl-p (or (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots))))
+         (core-roots (cond
+                       (cl-p (if cl-clo-p (cons "rt_err_arity_clo" (xa-air-rt-compact-lib-core-roots)) (xa-air-rt-compact-lib-core-roots)))
+                       (cmp-p (xa-air-rt-compact-core-roots))
+                       (t (xa-air-rt-shake-core-roots))))
+         (wl0 (if cmp-p
+                (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))
+                (xa-rev-prepend err-roots (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs)))))
+         (alts (cond
+                 ((and (pairp link-mode) (or (eq (car link-mode) 'compact) (eq (car link-mode) 'compact-lib)))
+                  (cdr link-mode))
+                 (cl-p
+                  (let* ((a0 (if (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots))
+                               (xa-air-rt-standalone-jit-alts)
+                               (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts)))))
+                    (if cl-clo-p a0 (cons (cons "rt_err_arity_clo" "rt_err_arity") a0))))
+                 ((eq link-mode 'compact)
+                  (if (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots))
+                    (xa-air-rt-standalone-jit-alts)
+                    (xa-append-fast (xa-air-rt-standalone-jit-alts) (xa-air-rt-compact-nopar-alts))))
+                 (t nil)))
+         (alias-m (if (null alts) alias-m0 (cdr (xa-air-rt-standalone-jit-aliases alts nil alias-m0))))
+         (bclo-tbl (xa-air-rt-bclo-table))
+         (visited (if link-mode
+                    (xa-air-rt-raw-worklist-indexed wl0 (map) alias-m body-m target bclo-tbl index)
+                    (xa-air-rt-raw-worklist wl0 (map) alias-m body-m target bclo-tbl)))
+         (kept-forms0 (xa-air-rt-raw-filter-forms forms visited nil))
+         (kept-forms (if (xa-air-rt-static-target-p target)
+                       (xa-air-rt-drop-pal-data kept-forms0 (xa-air-rt-pal-data-label-set (xa-air-rt-pal-data) (map))
+                         (not (null (xa-sb-get "rt_ffi_trap_msg" visited))) nil)
+                       kept-forms0))
+         (dr (xa-air-rt-split-mod-items kept-forms nil nil)))
+    (list (if link-mode (xa-air-rt-raw-live-data (car dr) visited nil) (car dr)) (cdr dr) sigs lbl-map visited)))
+
+;; Pre-shakes raw merged runtime routines before lowering with an explicit `link-mode`, returning (rt-mod . full-lbl-map).
+(def xa-air-rt-shaken-mod-from-refs-mode (target u-refs extra-roots fix-eff-p link-mode)
+  (let* ((raw (xa-air-rt-shaken-raw-from-refs-opts target u-refs extra-roots link-mode nil))
+         (fns0 (xa-air-rt-lower-routines (nth 1 raw) target (nth 2 raw)))
+         (fns (if fix-eff-p (xa-air-l-fix-effects-opts fns0 t) fns0)))
+    (cons (xa-air-mk-mod "xa_rt_full" (nth 0 raw) fns (list "privileged")) (nth 3 raw))))
+
+;; Pre-shakes raw merged runtime routines before lowering to skip dead routines, returning (rt-mod . full-lbl-map).
+(def xa-air-rt-shaken-mod-from-refs-opts (target u-refs extra-roots fix-eff-p)
+  (xa-air-rt-shaken-mod-from-refs-mode target u-refs extra-roots fix-eff-p nil))
+
+;; Split the target's complete runtime without lowering it, including its platform-specific stubs.
+(def xa-air-rt-full-raw-and-lbl-map-for (target)
+  (let* ((forms (xa-air-rt-full-merged-forms-for target))
+         (sigs (xa-air-rt-scan-mod-sigs forms (xa-air-rt-default-sigs)))
+         (dr (xa-air-rt-split-mod-items forms nil nil)))
+    (list (car dr) (cdr dr) sigs (xa-air-rt-add-tramp-lbls (xa-air-rt-hdr-lbl-loop forms (map))))))
+
+;; Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
+(def xa-air-rt-full-raw-and-lbl-map ()
+  (xa-air-rt-full-raw-and-lbl-map-for "x86-64"))
+
+;; Analyze feature preconditions over the entire x86-64 runtime, never an individually compiled routine.
+(def xa-air-rt-fpre-table ()
+  (xa-be-x64-fpx-preconds (car (xa-air-rt-full-mod-and-lbl-map "x86-64"))))
+
+;; Give raw backend regression fixtures the same exact numeric leaves as the production runtime.
+(def xa-air-rt-link-fixture (user)
+  (let* ((rt (xa-air-rt-full-mod-and-lbl-map "x86-64")) (fns (xa-air-mod-funcs (car rt)))
+         (maps (xa-air-rt-shake-build-rt-maps fns (map) (map) nil))
+         (roots (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs user) nil))
+         (live (xa-air-rt-shake-worklist roots (map) (nth 1 maps) (car maps)))
+         (kept (xa-air-l-fix-effects-opts (xa-air-rt-shake-filter-fns fns live nil) t)))
+    (cons (xa-air-mk-mod (xa-air-mod-name user) (xa-air-mod-data user)
+            (xa-append-fast (xa-air-mod-funcs user) kept)
+            (xa-air-mod-attrs user)) (cdr rt))))
+
+;; Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
+(def xa-air-rt-rform-names-map (rforms m)
+  (if (null rforms)
+    m
+    (let ((nm (xa-air-rt-routine-name (car rforms))))
+      (xa-air-rt-rform-names-map (cdr rforms) (if (stringp nm) (xa-sb-put nm t m) m)))))
+
+;; Returns one lowered function's distinct builtin-closure labels in first-occurrence order (per-function slice
+;; of `xa-air-rt-collect-fns-bclos`, so parallel workers can scan their own functions).
+(def xa-air-rt-fn-bclo-list (fn tbl)
+  (let ((blks (xa-air-fn-blocks fn)))
+    (reverse (cdr (xa-air-rt-collect-blks-bclos blks 0 (xa-air-v-nblks blks) tbl (map) nil)))))
+
+;; Per-function builtin-closure label lists for a lowered function list (module order).
+(def xa-air-rt-fns-bclo-lists (fns tbl acc)
+  (if (null fns)
+    (reverse acc)
+    (xa-air-rt-fns-bclo-lists (cdr fns) tbl (cons (xa-air-rt-fn-bclo-list (car fns) tbl) acc))))
+
+;; Appends the not-yet-seen labels of one ordered label list onto a (seen . acc-rev) accumulator pair.
+(def xa-air-rt-merge-bclo-list (xs seen acc)
+  (cond
+    ((null xs) (cons seen acc))
+    ((xa-sb-has-p (car xs) seen) (xa-air-rt-merge-bclo-list (cdr xs) seen acc))
+    (t (xa-air-rt-merge-bclo-list (cdr xs) (xa-sb-put (car xs) t seen) (cons (car xs) acc)))))
+
+;; Folds per-function builtin-closure lists (in module function order) into a global (seen . acc-rev) pair,
+;; matching a sequential `xa-air-rt-collect-fns-bclos` scan of the same functions.
+(def xa-air-rt-merge-fn-bclo-lists (lists seen acc)
+  (if (null lists)
+    (cons seen acc)
+    (let ((m (xa-air-rt-merge-bclo-list (car lists) seen acc)))
+      (xa-air-rt-merge-fn-bclo-lists (cdr lists) (car m) (cdr m)))))
+
+;; Same result as `xa-air-rt-collect-bclo-refs` for a runtime module whose functions were scanned per function
+;; (`fn-lists`, module order) instead of materialized: then data, `cmod` data and `cmod` quotes are scanned.
+(def xa-air-rt-bclo-refs-from-fn-lists (fn-lists data cmod tbl)
+  (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
+         (r1 (xa-air-rt-scan-sexp-bclos data tbl (car r0) (cdr r0)))
+         (r2 (if (null cmod) r1 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod) tbl (car r1) (cdr r1))))
+         (r3 (if (null cmod) r2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod) tbl (car r2) (cdr r2)))))
+    (reverse (cdr r3))))
+
+;; Pre-shakes and lowers the portable runtime from a user AIR module's references with explicit link mode.
+(def xa-air-rt-shaken-mod-and-lbl-map-mode (target user-lmod extra-roots fix-eff-p link-mode)
+  (let ((u-refs (if (null user-lmod)
+                  nil
+                  (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs user-lmod) nil))))
+    (xa-air-rt-shaken-mod-from-refs-mode target u-refs extra-roots fix-eff-p link-mode)))
+
+;; Pre-shakes and lowers the portable runtime from a user AIR module's references with optional effect fixup.
+(def xa-air-rt-shaken-mod-and-lbl-map-opts (target user-lmod extra-roots fix-eff-p)
+  (xa-air-rt-shaken-mod-and-lbl-map-mode target user-lmod extra-roots fix-eff-p nil))
+
+;; Pre-shakes and lowers the portable runtime (without effect fixup) together with its full label map.
+(def xa-air-rt-shaken-mod-and-lbl-map (target user-lmod extra-roots)
+  (xa-air-rt-shaken-mod-and-lbl-map-opts target user-lmod extra-roots nil))
+
+;; Returns only the pre-shaken lowered AIR runtime module for a user program and extra roots.
+(def xa-air-rt-shaken-mod (target user-lmod extra-roots)
+  (car (xa-air-rt-shaken-mod-and-lbl-map-opts target user-lmod extra-roots nil)))
+
+;; Deduplicates runtime symbol names while preserving stable export order for the JIT symbol table.
+(def xa-air-rt-jit-syms-dedup (xs seen acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((s (car xs)))
+      (if (and (stringp s) (null (xa-sb-get s seen)))
+        (xa-air-rt-jit-syms-dedup (cdr xs) (xa-sb-put s t seen) (cons s acc))
+        (xa-air-rt-jit-syms-dedup (cdr xs) seen acc)))))
+
+;; Emits rt_tail_guard_chk, the standalone return-value check of the x86-64 tail guard: rax = return value
+;; (preserved), r11 = guard code (0..21); clears gs:224 (MV marker) and clobbers only r10/r11.
+(def- xa-air-rt-emit-tail-guard-chk-x64-onto (acc)
+  (xa-asm acc
+    (label "rt_tail_guard_chk")
+    (mov-gsi64 224 0)
+    (cmp-ri 11 0)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 11 1)
+    (jcc "ne" ".Lrt_tg_c6")
+    (test-ri 0 7)
+    (jcc "e" ".Lrt_tg_ok")
+    (mov-rr 7 0)
+    (mov-rr 6 0)
+    (jmp "rt_err_i64_val")
+    (label ".Lrt_tg_c6")
+    (cmp-ri 11 6)
+    (jcc "ne" ".Lrt_tg_c17")
+    (cmp-ri 0 7)
+    (jcc "e" ".Lrt_tg_ok")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 10 1)
+    (jcc "e" ".Lrt_tg_ok")
+    (jmp "rt_err_type")
+    (label ".Lrt_tg_c17")
+    (cmp-ri 11 17)
+    (jcc "ne" ".Lrt_tg_c7")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 10 0)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 6)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 5)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 10 0 -5)
+    (and-ri 10 248)
+    (cmp-ri 10 216)
+    (jcc "e" ".Lrt_tg_ok")
+    (jmp "rt_err_type")
+    (label ".Lrt_tg_c7")
+    (cmp-ri 11 7)
+    (jcc "ne" ".Lrt_tg_tags")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 10 5)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 10 0 -5)
+    (and-ri 10 248)
+    (cmp-ri 10 104)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 120)
+    (jcc "e" ".Lrt_tg_ok")
+    (cmp-ri 10 152)
+    (jcc "e" ".Lrt_tg_ok")
+    (jmp "rt_err_type")
+    (label ".Lrt_tg_tags")
+    (mov-rr 10 0)
+    (and-ri 10 7)
+    (cmp-ri 11 3) (jcc "ne" ".Lrt_tg_t4") (cmp-ri 10 2) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t4")
+    (cmp-ri 11 4) (jcc "ne" ".Lrt_tg_t5") (cmp-ri 10 3) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t5")
+    (cmp-ri 11 5) (jcc "ne" ".Lrt_tg_t9") (cmp-ri 10 1) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t9")
+    (cmp-ri 11 9) (jcc "ne" ".Lrt_tg_t18") (cmp-ri 10 4) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_t18")
+    (cmp-ri 11 18) (jcc "ne" ".Lrt_tg_sub") (cmp-ri 10 6) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_sub")
+    (cmp-ri 10 5)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 10 0 -5)
+    (and-ri 10 248)
+    (cmp-ri 11 2)  (jcc "ne" ".Lrt_tg_s8")  (cmp-ri 10 216) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s8")
+    (cmp-ri 11 8)  (jcc "ne" ".Lrt_tg_s10") (cmp-ri 10 168) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s10")
+    (cmp-ri 11 10) (jcc "ne" ".Lrt_tg_s11") (cmp-ri 10 200) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s11")
+    (cmp-ri 11 11) (jcc "ne" ".Lrt_tg_s12") (cmp-ri 10 72)  (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s12")
+    (cmp-ri 11 12) (jcc "ne" ".Lrt_tg_s13") (cmp-ri 10 136) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s13")
+    (cmp-ri 11 13) (jcc "ne" ".Lrt_tg_s14") (cmp-ri 10 56)  (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s14")
+    (cmp-ri 11 14) (jcc "ne" ".Lrt_tg_s15") (cmp-ri 10 88)  (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s15")
+    (cmp-ri 11 15) (jcc "ne" ".Lrt_tg_s16") (cmp-ri 10 184) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s16")
+    (cmp-ri 11 16) (jcc "ne" ".Lrt_tg_s19") (cmp-ri 10 248) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s19")
+    (cmp-ri 11 19) (jcc "ne" ".Lrt_tg_s20") (cmp-ri 10 176) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s20")
+    (cmp-ri 11 20) (jcc "ne" ".Lrt_tg_s21") (cmp-ri 10 120) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s21")
+    (cmp-ri 11 21) (jcc "ne" ".Lrt_tg_s22") (cmp-ri 10 152) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_s22")
+    (cmp-ri 11 22) (jcc "ne" "rt_err_type") (cmp-ri 10 64) (jcc "e" ".Lrt_tg_ok") (jmp "rt_err_type")
+    (label ".Lrt_tg_ok")
+    (ret)))
+
+;; Emits the x86-64 O(1)-stack return-guard and MV-truncation trampoline (`rt_tail_guard`, `rt_tail_guard_ret`,
+;; `rt_tail_guard_chk`) onto an xa-asm accumulator.
+;; Entry (via jmp after caller epilogue): rdi..r9 = args 0..5, r10 = clo, r11 = target code addr,
+;; rax = guard code (0 = MV truncation only, 1..22 = primitive type guard + MV truncation).
+;; Pushes at most one 0-GC-slot frame ([rbp-8] = 0, [rbp-16] = 47-bit exact-order guard state):
+;;   bits  2..22: mask_B  (non-fix guards inner to the most recent fix guard)
+;;   bit   23   : has_fix (whether code 1 / i64 guard is active)
+;;   bits 24..46: mask_A  (non-fix guards outer to the most recent fix guard, shifted by 24)
+(def xa-air-rt-emit-tail-guard-x64-onto (acc)
+  (xa-asm acc
+    (label "rt_tail_guard")
+    (push 0)
+    (push 1)
+    (push 7)
+    (lea-rip 7 "rt_tail_guard_ret")
+    (mov-rm 1 4 24)
+    (cmp-rr 1 7)
+    (jcc "ne" ".Lrt_tg_push_new")
+    (cmp-ri 0 0)
+    (jcc "e" ".Lrt_tg_go")
+    (cmp-ri 0 1)
+    (jcc "ne" ".Lrt_tg_upd_b")
+    (mov-rm 1 4 32)
+    (mov-rr 7 1)
+    (and-ri 7 8388604)
+    (shl-ri 7 24)
+    (and-ri 1 -8388608)
+    (or-rr 1 7)
+    (or-ri 1 8388608)
+    (mov-mr 4 32 1)
+    (jmp ".Lrt_tg_go")
+    (label ".Lrt_tg_upd_b")
+    (mov-rr 1 0)
+    (mov-ri 7 1)
+    (shl-rcl 7)
+    (mov-rm 1 4 32)
+    (or-rr 1 7)
+    (mov-mr 4 32 1)
+    (label ".Lrt_tg_go")
+    (pop 7)
+    (pop 1)
+    (pop 0)
+    (jmp-r 11)
+    (label ".Lrt_tg_push_new")
+    (cmp-ri 0 0)
+    (jcc "e" ".Lrt_tg_push")
+    (cmp-ri 0 1)
+    (jcc "ne" ".Lrt_tg_init_b")
+    (mov-ri 0 8388608)
+    (jmp ".Lrt_tg_push")
+    (label ".Lrt_tg_init_b")
+    (mov-rr 1 0)
+    (mov-ri 0 1)
+    (shl-rcl 0)
+    (label ".Lrt_tg_push")
+    (pop 7)
+    (pop 1)
+    (add-ri 4 8)
+    (push 5)
+    (mov-rr 5 4)
+    (push-i 0)
+    (push 0)
+    (call-r 11)
+    (label "rt_tail_guard_ret")
+    (mov-rm 11 5 -16)
+    (and-ri 11 8388604)
+    (call ".Lrt_tg_chk_mask")
+    (mov-rm 11 5 -16)
+    (test-ri 11 8388608)
+    (jcc "e" ".Lrt_tg_p3")
+    (mov-ri 11 1)
+    (call "rt_tail_guard_chk")
+    (label ".Lrt_tg_p3")
+    (mov-rm 11 5 -16)
+    (shr-ri 11 24)
+    (call ".Lrt_tg_chk_mask")
+    (mov-gsi64 224 0)
+    (mov-rr 4 5)
+    (pop 5)
+    (ret)
+    (label ".Lrt_tg_chk_mask")
+    (cmp-ri 11 0)
+    (jcc "e" ".Lrt_tg_cm_done")
+    (push 11)
+    (bsf-rr 11 11)
+    (call "rt_tail_guard_chk")
+    (pop 11)
+    (lea-rm 10 11 -1)
+    (and-rr 11 10)
+    (jmp ".Lrt_tg_chk_mask")
+    (label ".Lrt_tg_cm_done")
+    (ret)
+    xa-air-rt-emit-tail-guard-chk-x64-onto))
+
+;; Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
+;; their entry routines and builtin closures.
+(def xa-air-rt-raw-fd-ptr-sym-p (s)
+  (or (equal s "rt_b_sys_fd_read_ptr") (equal s "rt_b_sys_fd_read_exact_ptr") (equal s "rt_b_sys_fd_write_ptr")
+      (equal s "rt_clo_sys_fd_read_ptr") (equal s "rt_clo_sys_fd_read_exact_ptr") (equal s "rt_clo_sys_fd_write_ptr")))
+
+;; Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. JIT units, Tier-1
+;; sandboxes included, are never granted `ffi`, so nothing that touches raw memory is linkable from one: `rt_ffi_*`,
+;; the in-place `rt_fbip_ffi_*`, the `rt_clo_ffi_*` builtin closures and the raw-pointer `sys-fd-*-ptr` symbols.
+(def xa-air-rt-jit-skip-key-p (s)
+  (and (stringp s)
+       (or (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_lib_"))
+           (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_pal_"))
+           (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_ffi_"))
+           (and (fx>= (len s) 12) (equal (sub s 0 12) "rt_fbip_ffi_"))
+           (and (fx>= (len s) 11) (equal (sub s 0 11) "rt_clo_ffi_"))
+           (xa-air-rt-raw-fd-ptr-sym-p s)
+           (equal s "rt_init_main_tc"))))
+
+;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
+(def xa-air-rt-jit-filter-keys (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (xa-air-rt-jit-filter-keys (cdr xs)
+        (if (xa-air-rt-jit-skip-key-p x) acc (cons x acc))))))
+
+;; Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+;; every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
+(def xa-air-rt-jit-syms-from (lmap)
+  (let* ((bclo (xa-air-rt-bclo-table))
+         (tramps (list "_start" "rt_gc_entry" "rt_call_clo" "rt_call_clo_vec"
+                       "rt_tail_guard" "rt_tail_guard_chk"
+                       "rt_b_xa_try" "rt_unwind_return" "rt_bad_ret" "rt_try_catch"
+                       "rt_clone_thread" "rt_jit_invoke_tramp" "rt_sb_longjmp"
+                       "rt_sha256_blocks_shani" "rt_crc32c_hw" "rt_x64_detect_avx2_fma"
+                       "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
+                       "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
+                       "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+                       "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
+                       "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
+                       "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw"
+                       "rt_keccak1x_avx512" "rt_keccak1x_absorb_avx512" "rt_ntt_avx2"
+                       "rt_pqmul_avx2" "rt_ecc_hw_probe" "rt_fe25519_mul_hw" "rt_fe25519_sq_hw"
+                       "rt_p256_mont_mul_hw" "rt_p256_mont_sq_hw" "rt_fe25519_add_hw" "rt_fe25519_sub_hw"
+                       "rt_p256_add_hw" "rt_p256_sub_hw" "rt_p256_dbl_hw" "rt_p256_madd_hw"
+                       "rt_fe25519_ed_dbl_hw" "rt_fe25519_ed_add_hw" "rt_ecc_lookup_hw"
+                       "rt_modexp_hw_probe" "rt_mont_mul_hw" "rt_mont_sqr_hw" "rt_mont_gather_hw" "rt_mont_rmodn_hw"
+                       "rt_cons_slow" "rt_f64_xmm0_to_int" "rt_bytes_notstr"
+                       "rt_err_i64_r0" "rt_err_i64_r1" "rt_err_i64_r2" "rt_err_i64_r3"
+                       "rt_err_i64_r4" "rt_err_i64_r5" "rt_err_i64_r6" "rt_err_i64_r7"
+                       "rt_err_i64_r8" "rt_err_i64_r9" "rt_err_i64_r10" "rt_err_i64_r11"
+                       "rt_err_i64_r12" "rt_err_i64_r13" "rt_err_i64_r14" "rt_err_i64_r15"))
+         (globals (list "xa_bss_base" "rt_static_roots_start" "rt_val_t" "rt_val_empty_str"
+                        "rt_user_cli_list" "rt_cli_call_args" "rt_static_roots_end"
+                        "rt_str_empty" "rt_jit_symtab" "rt_opt_sbworker"
+                        "rt_dyn_roots_head" "rt_mut_roots_head" "rt_const_roots_head"
+                        "rt_arena_stack" "rt_rem_head" "rt_arena_epoch_gen"
+                        "rt_cli_argc" "rt_cli_argv" "rt_cli_envp" "rt_main_stk_limit"
+                        "rt_const_frozen" "rt_perm_lock" "rt_perm_ptr" "rt_perm_end"
+                        "rt_sym_lock" "rt_sym_buckets" "rt_hash_seed" "rt_semi_size" "rt_multicore_active" "rt_weak_swept"
+                        "rt_node_id" "rt_next_local_id" "rt_ffi_handle_next_gen" "rt_actor_lock" "rt_actor_buckets"
+                        "rt_mon_fl_lock" "rt_mon_freelist" "rt_msg_slab_lock"
+                        "rt_msg_slab_head" "rt_msg_slab_cnt" "rt_xf_blk_lock" "rt_xf_blk_head"
+                        "rt_xf_blk_cnt" "rt_dead_thr_lock"
+                        "rt_dead_thr_head" "rt_pool_lock" "rt_pool_inited"
+                        "rt_pool_nworkers" "rt_pool_wake_seq" "rt_pool_l0_lock"
+                        "rt_pool_l0_job" "rt_pool_l0_gen" "rt_pool_l0_done"
+                        "rt_pool_l0_scratch" "rt_pool_l0_inline_job" "rt_pool_l1_lock"
+                        "rt_pool_l1_job" "rt_pool_l1_done" "rt_pool_l1_helpers"
+                        "rt_pool_l1_inline_job" "rt_pool_fut_lock" "rt_pool_fut_ring"
+                        "rt_pool_fut_head" "rt_pool_fut_tail" "rt_peer_lock"
+                        "rt_peer_buckets" "rt_listen_fd" "rt_listen_port"
+                        "rt_tcp_conn_cnt" "rt_remote_pend" "rt_cpend_next"
+                        "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
+                        "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
+                        "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_media_hw_flags" "rt_proc_tab"
+                        "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab"))
+         (all (xa-append-fast (map-keys lmap)
+                (xa-append-fast tramps
+                  (xa-append-fast globals (map-keys bclo))))))
+    (xa-air-rt-jit-syms-dedup (xa-air-rt-jit-filter-keys all nil) (map) nil)))
+
+;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
+(def xa-air-rt-jit-syms ()
+  (xa-air-rt-jit-syms-from (xa-air-rt-full-fn-lbl-map)))
+
+;; Exclude closed-entry x64 routines from the JIT address table; only guarded runtime callers may reach them.
+(def xa-air-rt-jit-syms-x64 (lmap p)
+  (xa-air-rt-jit-drop-fpre (xa-air-rt-jit-syms-from lmap) p nil))
+
+;; Preserve export ordering while omitting entries that depend on an incoming feature proof.
+(def- xa-air-rt-jit-drop-fpre (names p rev)
+  (if (null names) (reverse rev)
+    (let ((nm (car names)))
+      (xa-air-rt-jit-drop-fpre (cdr names) p (if (xa-sb-get-val nm p) rev (cons nm rev))))))
+
+;; Tests whether a symbol references any JIT or sandbox runtime entry point or closure.
+(def xa-air-rt-jit-ref-p (sym)
+  (or (equal sym "rt_b_xa_jit_call")
+      (equal sym "rt_b_xa_jit_sandbox")
+      (equal sym "rt_b_xa_jit_sandbox_stats")
+      (equal sym "rt_b_xa_jit_sandbox_isolated")
+      (equal sym "rt_build_jit_symalist")
+      (equal sym "rt_clo_xa_jit_call")
+      (equal sym "rt_clo_xa_jit_sandbox")
+      (equal sym "rt_clo_xa_jit_sandbox_stats")
+      (equal sym "rt_clo_xa_jit_sandbox_isolated")))
+
+;; Reports whether any symbol in a reference list invokes JIT or sandbox runtime support.
+(def xa-air-rt-any-jit-ref-p (refs)
+  (cond
+    ((null refs) nil)
+    ((xa-air-rt-jit-ref-p (car refs)) t)
+    (t (xa-air-rt-any-jit-ref-p (cdr refs)))))
+
+;; Tests whether a compiled module defines a JIT compiler entry function (xa-jit-compile*).
+(def xa-air-rt-jit-fn-name-p (nm)
+  (or (equal nm "xa-jit-compile")
+      (equal nm "xa-jit-compile-sandbox")
+      (equal nm "xa_jit_compile")
+      (equal nm "xa_jit_compile_sandbox")))
+
+;; Reports whether any function in a module is a JIT compiler entry point.
+(def xa-air-rt-any-jit-fn-p (fns)
+  (cond
+    ((null fns) nil)
+    ((xa-air-rt-jit-fn-name-p (xa-air-fn-name (car fns))) t)
+    (t (xa-air-rt-any-jit-fn-p (cdr fns)))))
+
+;; Determines whether a lowered module requires the full JIT symbol table and unshaken runtime exports.
+(def xa-air-rt-mod-uses-jit-p (lmod)
+  (if (null lmod)
+    nil
+    (or (xa-air-rt-any-jit-fn-p (xa-air-mod-funcs lmod))
+        (xa-air-rt-any-jit-ref-p (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs lmod) nil))
+        (xa-air-rt-any-jit-ref-p (xa-air-rt-collect-bclo-refs lmod nil)))))
+
+;; Filters candidate JIT symbol names to those actually defined in the linked symbol map.
+(def xa-air-rt-filter-defined-syms (syms def-map acc)
+  (if (null syms)
+    (reverse acc)
+    (let ((s (car syms)))
+      (xa-air-rt-filter-defined-syms (cdr syms) def-map
+        (if (null (xa-sb-get s def-map)) acc (cons s acc))))))
+
+;; Builds a name-presence map from a list of AIR functions for subset parity assertions.
+(def xa-air-rt-fn-names-map (fns m)
+  (if (null fns)
+    m
+    (xa-air-rt-fn-names-map (cdr fns) (xa-sb-put (xa-air-fn-name (car fns)) t m))))
+
+;; Checks that every function in a list is present in a target name map.
+(def xa-air-rt-fn-subset-p (fns target-m)
+  (cond
+    ((null fns) t)
+    ((null (xa-sb-get (xa-air-fn-name (car fns)) target-m)) nil)
+    (t (xa-air-rt-fn-subset-p (cdr fns) target-m))))
+
+;; True when IR instructions a, b are `(15 r lbl)` (lea-rip) then `(71 360 r)`: lbl becomes the gs:[360] landing pad
+;; that rt_sb_longjmp jumps to.
+(def xa-air-rt-m4b-pad-pair-p (a b)
+  (and (pairp a) (pairp b) (equal (car a) 15) (equal (car b) 71) (equal (nth 1 b) 360) (equal (nth 2 b) (nth 1 a))))
+
+;; Collects, in order, every rt_sb_longjmp landing-pad label the M4b x86-64 trampoline IR xs publishes in gs:[360].
+(def xa-air-rt-m4b-unwind-pads (xs acc)
+  (cond
+    ((or (null xs) (null (cdr xs))) (reverse acc))
+    ((xa-air-rt-m4b-pad-pair-p (car xs) (car (cdr xs)))
+     (xa-air-rt-m4b-unwind-pads (cdr (cdr xs)) (cons (nth 2 (car xs)) acc)))
+    (t (xa-air-rt-m4b-unwind-pads (cdr xs) acc))))
+
+;; Returns the IR instructions after the label `(0 lbl)` in xs, or nil when xs never defines lbl.
+(def xa-air-rt-m4b-after-label (xs lbl)
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (equal (car (car xs)) 0) (equal (nth 1 (car xs)) lbl)) (cdr xs))
+    (t (xa-air-rt-m4b-after-label (cdr xs) lbl))))
+
+;; True when the straight-line prefix xs of a landing pad (up to its first label, branch, call, ret or jmp-r) reloads
+;; each GC-root callee-saved register rbx/r14/r15 from an rbp frame slot (`(2 reg 5 off)`) and keeps it; flags r3/r14/r15
+;; record the reloads seen so far, and a later mov-rr / mov-ri / gs load into that register clears its flag.
+(def xa-air-rt-m4b-pad-reloads-p (xs r3 r14 r15)
+  (if (null xs)
+    nil
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) -1))
+           (stop (or (equal op 0) (equal op 5) (equal op 7) (equal op 9) (equal op 21) (equal op 60)))
+           (ld (and (equal op 2) (equal (nth 2 ins) 5)))
+           (wr (or (equal op 1) (equal op 4) (equal op 70)))
+           (dst (if (or ld wr) (nth 1 ins) -1)))
+      (if stop
+        (and r3 r14 r15)
+        (xa-air-rt-m4b-pad-reloads-p (cdr xs)
+          (if (equal dst 3) ld r3)
+          (if (equal dst 14) ld r14)
+          (if (equal dst 15) ld r15))))))
+
+;; Returns the landing pads in lbls whose straight-line prefix in the trampoline IR ir reaches a call (or any branch)
+;; before reloading rbx/r14/r15 from the counted frame. rt_sb_longjmp restores the entry-time TC+376..392 copies,
+;; which no GC updates, and rt_gc_entry pushes those registers as roots.
+(def xa-air-rt-m4b-stale-pads (ir lbls acc)
+  (if (null lbls)
+    (reverse acc)
+    (xa-air-rt-m4b-stale-pads ir (cdr lbls)
+      (if (xa-air-rt-m4b-pad-reloads-p (xa-air-rt-m4b-after-label ir (car lbls)) nil nil nil)
+        acc
+        (cons (car lbls) acc)))))
+
+;; True when the string s is an element of the list xs.
+(def xa-air-rt-m4b-str-in-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) s) t)
+    (t (xa-air-rt-m4b-str-in-p s (cdr xs)))))
+
+;; Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
+;; that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+;; symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
+(def xa-air-rt-m4b-selftest ()
+  (let* ((m-x64 (xa-air-rt-full-mod "x86-64"))
+         (m-a64 (xa-air-rt-full-mod "aarch64"))
+         (vx64 (xa-air-verify-mod-opts m-x64 t))
+         (va64 (xa-air-verify-mod-opts m-a64 t))
+         (e0 (if (car vx64) nil (cons (cat "x64 full verify failed: " (str (nth 1 vx64))) nil)))
+         (e1 (if (car va64) e0 (cons (cat "a64 full verify failed: " (str (nth 1 va64))) e0)))
+         (lmap (xa-air-rt-full-fn-lbl-map))
+         (lowered-lmap (xa-air-rt-add-tramp-lbls
+                         (xa-air-rt-build-fn-lbl-loop (xa-air-mod-funcs m-x64) (map))))
+         (e2 (if (and (equal lmap lowered-lmap)
+                      (equal (cdr (xa-sb-get "rt_b_sha256" lmap)) (list "rt_b_sha256" nil 1))
+                      (equal (cdr (xa-sb-get "rt_b_hmac_sha256" lmap)) (list "rt_b_hmac_sha256" nil 2))
+                      (equal (cdr (xa-sb-get "rt_b_funcall" lmap)) (list "rt_b_funcall" nil -1))
+                      (equal (cdr (xa-sb-get "rt_b_apply" lmap)) (list "rt_b_apply" nil -1))
+                      (equal (cdr (xa-sb-get "rt_b_xa_jit_sandbox" lmap)) (list "rt_b_xa_jit_sandbox" nil -1))
+                      (equal (cdr (xa-sb-get "rt_clone_thread" lmap)) (list "rt_clone_thread" nil 4))
+                      (equal (cdr (xa-sb-get "rt_jit_invoke_tramp" lmap)) (list "rt_jit_invoke_tramp" nil 7))
+                      (equal (cdr (xa-sb-get "rt_call_clo_vec" lmap)) (list "rt_call_clo_vec" nil 2))
+                      (equal (cdr (xa-sb-get "rt_lib_run_init_on_tc" lmap)) (list "rt_lib_run_init_on_tc" nil 1))
+                      (equal (cdr (xa-sb-get "xa_init_program" lmap)) (list "xa_init_program" nil 0))
+                      (equal (cdr (xa-sb-get "rt_aead_hw_probe" lmap)) (list "rt_aead_hw_probe" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_aes128_ecb_hw" lmap)) (list "rt_aead_aes128_ecb_hw" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_aes128_gcm_hw" lmap)) (list "rt_aead_aes128_gcm_hw" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_aes256_gcm_hw" lmap)) (list "rt_aead_aes256_gcm_hw" nil 1))
+                      (equal (cdr (xa-sb-get "rt_aead_chacha20_avx2" lmap)) (list "rt_aead_chacha20_avx2" nil 1)))
+               e1
+               (cons "full fn-lbl-map check failed" e1)))
+         (shk-x64 (xa-air-rt-shake-mod nil m-x64 nil))
+         (shk-pr-x64 (xa-air-rt-shaken-mod-and-lbl-map-opts "x86-64" nil nil t))
+         (shkn-x64 (car shk-pr-x64))
+         (shk-a64 (xa-air-rt-shake-mod nil m-a64 nil))
+         (shkn-a64 (car (xa-air-rt-shaken-mod-and-lbl-map-opts "aarch64" nil nil t)))
+         (vshk-x64 (xa-air-verify-mod-opts shkn-x64 t))
+         (vshk-a64 (xa-air-verify-mod-opts shkn-a64 t))
+         (e3 (if (and (car vshk-x64)
+                      (car vshk-a64)
+                      (equal (cdr shk-pr-x64) lmap)
+                      (xa-air-rt-fn-subset-p (xa-air-mod-funcs shk-x64)
+                        (xa-air-rt-fn-names-map (xa-air-mod-funcs shkn-x64) (map)))
+                      (xa-air-rt-fn-subset-p (xa-air-mod-funcs shk-a64)
+                        (xa-air-rt-fn-names-map (xa-air-mod-funcs shkn-a64) (map))))
+               e2
+               (cons "shaken-mod parity/verify failed" e2)))
+         ;; Opus-1 R4 regression: both x86-64 unwind landing pads (rt_sb_catch, rt_try_catch) must reload rbx/r14/r15
+         ;; from their counted frame before the GC-capable rt_intern_buf / rt_b_vec calls.
+         (tramp-ir (xa-air-m4b-trampoline-ir))
+         (pads (xa-air-rt-m4b-unwind-pads tramp-ir nil))
+         (stale (xa-air-rt-m4b-stale-pads tramp-ir pads nil))
+         (e4 (cond
+               ((not (and (xa-air-rt-m4b-str-in-p "rt_sb_catch" pads) (xa-air-rt-m4b-str-in-p "rt_try_catch" pads)))
+                (cons (cat "m4b unwind landing pads not found: " (str pads)) e3))
+               ((null stale) e3)
+               (t (cons (cat "m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " (str stale)) e3))))
+         ;; R91 regression: no exported JIT symbol (hand-assembled leaves and RW globals included) may be skip-listed
+         ;; or name an `_ffi_` routine, so rt_jit_symtab never lets a JIT or Tier-1 sandbox unit link raw-memory code.
+         (leaks (xa-air-rt-jit-raw-leaks (xa-air-rt-jit-syms-from lmap) nil))
+         (e5a (if (null leaks) e4 (cons (cat "rt_jit_symtab exports raw-memory/--lib/PAL symbols: " (str leaks)) e4)))
+         ;; R93 regression: the scan flags every shape Phase 23's opus_r16 jit_symtab scan rejects (the
+         ;; `rt_{b,clo}_sys_fd_*_ptr` wildcard and `_ffi_`/`_pal_`/`_lib_` anywhere), not only skip-listed prefixes.
+         (probe (list "rt_b_sys_fd_pread_ptr" "rt_clo_sys_fd_writev_ptr" "rt_clo_pal_mmap" "rt_fbip_lib_init"
+                      "rt_w1x_ffi_peek" "rt_b_sys_fd_read" "rt_w1s_mmap_anon" "rt_calibrate_ptr"))
+         (plk (xa-air-rt-jit-raw-leaks probe nil))
+         (e5 (if (equal plk (list "rt_b_sys_fd_pread_ptr" "rt_clo_sys_fd_writev_ptr" "rt_clo_pal_mmap" "rt_fbip_lib_init"
+                                  "rt_w1x_ffi_peek"))
+               e5a
+               (cons (cat "xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: " (str plk)) e5a)))
+         ;; R91 regression: the BMI2 probe's stack copy of its env key must spell ALIEN_NO_BMI2= exactly.
+         (bkey (xa-rt-bmi2-probe-key (xa-rt-ffi-bmi2-x64-ir) 0 nil 0))
+         (e6 (if (equal bkey "ALIEN_NO_BMI2=")
+               e5
+               (cons (cat "rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: " (str bkey)) e5))))
+    (if (null e6)
+      (list t "xa-air-rt-m4b-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
+      (list nil "xa-air-rt-m4b-selftest" (reverse e6)))))
+
+;; JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean.
+(def xa-air-rt-jit-raw-leaks (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((s (car xs)))
+      (xa-air-rt-jit-raw-leaks (cdr xs) (if (xa-air-rt-jit-raw-leak-p s) (cons s acc) acc)))))
+
+;; Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+;; `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+;; any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+(def xa-air-rt-jit-raw-leak-p (s)
+  (or (xa-air-rt-jit-skip-key-p s)
+      (and (stringp s)
+           (or (fx>= (string-find s "_ffi_" 0) 0)
+               (fx>= (string-find s "_pal_" 0) 0)
+               (fx>= (string-find s "_lib_" 0) 0)
+               (and (or (fx= (string-find s "rt_b_sys_fd_" 0) 0) (fx= (string-find s "rt_clo_sys_fd_" 0) 0))
+                    (fx>= (len s) 4)
+                    (equal (sub s (fx- (len s) 4) (len s)) "_ptr"))))))
+
+;;; ============================================================================
+;;; 7. Self-Test (xa-air-rt-selftest)
+;;; ============================================================================
+
+;; Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.
+(def xa-air-rt-check-gc-nogc-slots (fns names errs)
+  (if (null names)
+    errs
+    (let* ((nm (car names))
+           (fn (xa-air-rt-find-fn fns nm)))
+      (if (null fn)
+        (xa-air-rt-check-gc-nogc-slots fns (cdr names) (cons (cat "missing GC fn: " nm) errs))
+        (let* ((has-val (xa-air-rt-valtbl-has-val-p (xa-air-fn-valord fn) (xa-air-fn-valtbl fn)))
+               (has-ng (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "noguard"))
+               (e1 (if has-val (cons (cat "GC fn uses val type (N>0): " nm) errs) errs))
+               (e2 (if has-ng e1 (cons (cat "GC fn missing noguard: " nm) e1))))
+          (xa-air-rt-check-gc-nogc-slots fns (cdr names) e2))))))
+
+;; Finds a lowered AIR function by exact string name in a module's function list.
+(def xa-air-rt-find-fn (fns nm)
+  (cond
+    ((null fns) nil)
+    ((equal (xa-air-fn-name (car fns)) nm) (car fns))
+    (t (xa-air-rt-find-fn (cdr fns) nm))))
+
+;; Checks whether a lowered function's SSA value table contains any GC-traced "val"-typed slot.
+(def xa-air-rt-valtbl-has-val-p (vord valtbl)
+  (if (null vord)
+    nil
+    (let* ((e (xa-sb-get (car vord) valtbl))
+           (ty (if (null e) nil (nth 1 (cdr e)))))
+      (if (and (stringp ty) (equal ty "val"))
+        t
+        (xa-air-rt-valtbl-has-val-p (cdr vord) valtbl)))))
+
+;; Checks whether any instruction in a block issues a direct call to a named target routine.
+(def xa-air-rt-insts-call-p (insts i n target)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (xa-air-inst-op ins))
+           (args (xa-air-inst-args ins)))
+      (if (and (equal op "call") (pairp args) (equal (car args) (list 'imm-sym target)))
+        t
+        (xa-air-rt-insts-call-p insts (fx+ i 1) n target)))))
+
+;; Checks whether any block in a function calls or tailcalls a named target routine.
+(def xa-air-rt-blks-call-p (blocks b nb target)
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (insts (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk))
+           (targs (if (null tm) nil (xa-air-term-args tm))))
+      (if (or (xa-air-rt-insts-call-p insts 0 (xa-air-v-ninsts insts) target)
+              (and (not (null tm))
+                   (equal (xa-air-term-op tm) "tailcall")
+                   (pairp targs)
+                   (equal (car targs) (list 'imm-sym target))))
+        t
+        (xa-air-rt-blks-call-p blocks (fx+ b 1) nb target)))))
+
+;; Reports whether a lowered AIR function directly calls or tailcalls a given target symbol.
+(def xa-air-rt-fn-calls-p (fn target)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (xa-air-rt-blks-call-p blocks 0 (xa-air-v-nblks blocks) target)))
+
+;; Returns the first non-void return operand found across a function's basic blocks.
+(def xa-air-rt-blks-ret-op (blocks b nb)
+  (if (fx>= b nb)
+    nil
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (tm (xa-air-blk-term blk))
+           (targs (if (null tm) nil (xa-air-term-args tm))))
+      (if (and (not (null tm)) (equal (xa-air-term-op tm) "ret") (pairp targs))
+        (car targs)
+        (xa-air-rt-blks-ret-op blocks (fx+ b 1) nb)))))
+
+;; Extracts the return operand of a single-return test function for selftest assertions.
+(def xa-air-rt-fn-ret-op (fn)
+  (let ((blocks (xa-air-fn-blocks fn)))
+    (xa-air-rt-blks-ret-op blocks 0 (xa-air-v-nblks blocks))))
+
+;; Selftest probe: lowers a one-routine module returning (arch-id) for the named target descriptor and reports
+;; whether it folded to the constant want (1 for AArch64 targets, 0 for x86-64).
+(def xa-air-rt-selftest-arch-td-p (tname want)
+  (let* ((m (xa-air-rt-lower-mod-groups "m4b_arch_td" (xa-tgt-lookup tname) nil
+              (list '((routine "f_arch_td" () -> (i64) (ret (arch-id)))))))
+         (f (xa-air-rt-find-fn (xa-air-mod-funcs m) "f_arch_td")))
+    (and (not (null f)) (equal (xa-air-rt-fn-ret-op f) (list 'imm-i want)))))
+
+;; Selftest group: verifies both core modules, their x86-64 print/parse roundtrip, the noguard GC slot
+;; invariant and the function-label map entries; returns the reversed error list.
+(def- xa-air-rt-selftest-core-checks (m-x64 m-a64)
+  (let* ((vx64 (xa-air-verify-mod-opts m-x64 t))
+         (va64 (xa-air-verify-mod-opts m-a64 t))
+         (e0 (if (car vx64) nil (cons (cat "x64 verify failed: " (str (nth 1 vx64))) nil)))
+         (e1 (if (car va64) e0 (cons (cat "a64 verify failed: " (str (nth 1 va64))) e0)))
+         (px64 (xa-air-parse-str (xa-air-print-mod m-x64)))
+         (e2 (if (car px64) e1 (cons (cat "x64 print/parse failed: " (str (cdr px64))) e1)))
+         (e3 (xa-air-rt-check-gc-nogc-slots (xa-air-mod-funcs m-x64)
+               (list "rt_alloc" "rt_alloc_slow" "rt_gc_copy" "rt_gc_scan_range"
+                     "rt_gc_scan_obj" "rt_gc_sweep_syms" "rt_gc_run" "rt_gc_grow_for")
+               e2))
+         (lmap (xa-air-rt-core-fn-lbl-map))
+         (e4 (if (and (equal (cdr (xa-sb-get "rt_b_cons" lmap)) (list "rt_b_cons" nil 2))
+                      (equal (cdr (xa-sb-get "rt_b_vec" lmap)) (list "rt_b_vec" nil -1))
+                      (equal (cdr (xa-sb-get "rt_b_not" lmap)) (list "rt_b_not" nil 1))
+                      (equal (cdr (xa-sb-get "rt_intern_buf" lmap)) (list "rt_intern_buf" nil 2))
+                      (equal (cdr (xa-sb-get "rt_err_type" lmap)) (list "rt_err_type" nil 0)))
+               e3
+               (cons "fn-lbl-map check failed" e3))))
+    e4))
+
+;; Selftest group: lowers target-specific impl with break, continue and shadowing for AArch64 and verifies it.
+(def- xa-air-rt-selftest-impl-check (e4)
+  ;; Target-specific impl & break/continue/shadowing test
+  (let* ((tmod
+           (xa-air-rt-lower-mod "t_impl"
+             '((routine "f_impl" ((n i64)) -> (i64)
+                 (attrs noguard)
+                 (let ((sum i64 0) (i i64 0))
+                   (while (< i n)
+                     (set! i (+ i 1))
+                     (let ((i i64 99))
+                       (set! i (+ i 1)))
+                     (if (== i 2) (continue))
+                     (if (> i 5) (break))
+                     (impl
+                       (x86-64 (set! sum (+ sum i)))
+                       (aarch64 (set! sum (+ sum (* i 2))))
+                       (portable (set! sum (+ sum i)))))
+                   (ret sum))))
+             "aarch64"))
+         (vt (xa-air-verify-mod-opts tmod t))
+         (e5 (if (car vt) e4 (cons (cat "t_impl verify failed: " (str (nth 1 vt))) e4))))
+    e5))
+
+;; Selftest group: the rt_gc_grow_for gc_entry and equal-branch set! regressions.
+(def- xa-air-rt-selftest-grow-eqset (m-x64 m-a64 e5)
+  ;; CRITICAL-1 regression: rt_gc_grow_for must call rt_gc_entry, never rt_gc_run directly
+  (let* ((grow-x64 (xa-air-rt-find-fn (xa-air-mod-funcs m-x64) "rt_gc_grow_for"))
+         (grow-a64 (xa-air-rt-find-fn (xa-air-mod-funcs m-a64) "rt_gc_grow_for"))
+         (e6 (if (and (not (null grow-x64))
+                      (not (null grow-a64))
+                      (xa-air-rt-fn-calls-p grow-x64 "rt_gc_entry")
+                      (not (xa-air-rt-fn-calls-p grow-x64 "rt_gc_run"))
+                      (xa-air-rt-fn-calls-p grow-a64 "rt_gc_entry")
+                      (not (xa-air-rt-fn-calls-p grow-a64 "rt_gc_run")))
+               e5
+               (cons "rt_gc_grow_for gc_entry check failed" e5)))
+         ;; HIGH-1 regression: equal-branch set! in k-if-else must preserve assigned value
+         (eqset-mod
+           (xa-air-rt-lower-mod "t_eq_set"
+             '((routine "f_eq_set" ((c i64) (y i64)) -> (i64)
+                 (let ((x i64 10))
+                   (if (!= c 0) (set! x y) (set! x y))
+                   (ret x))))
+             "x86-64"))
+         (veq (xa-air-verify-mod-opts eqset-mod t))
+         (eqset-fn (xa-air-rt-find-fn (xa-air-mod-funcs eqset-mod) "f_eq_set"))
+         (e7 (if (and (car veq)
+                      (not (null eqset-fn))
+                      (equal (xa-air-rt-fn-ret-op eqset-fn) (list 'var "y")))
+               e6
+               (cons "t_eq_set check failed" e6))))
+    e7))
+
+;; Selftest fixture: the M4b Alien-S v2 frontend data form and routines (memory, float, bit, atomic and
+;; closure ops) lowered for both targets by xa-air-rt-selftest-m4b-checks.
+(def- xa-air-rt-selftest-m4b-forms ()
+  '((data "d_m4b" "string" "m4b")
+    (routine "f_arch" () -> (i64)
+      (ret 999))
+    (routine "f_mem_jit" () -> (i64)
+      (let ((p ptr (alloca 64)))
+        (icache-flush (ptr->i64 p) 64)
+        (ret (ptr->i64 p))))
+    (routine "f_float" ((x i64) (a f64) (b f64)) -> (i64)
+      (let* ((c f64 (fadd (fsub (fmul a b) (fdiv a (f 2.0))) (fsqrt (f 9.0))))
+             (cf f64 (fma a b c))
+             (d f64 (fadd cf (i64->f64 x)))
+             (f32a f32 (f64->f32 a))
+             (f32b f32 (f64->f32 b))
+             (f32c f32 (f32-fma f32a f32b (f32-add (f32-sub f32a f32b) (f32-mul f32a (f32-div f32b (f64->f32 (f 2.0)))))))
+             (d2 f64 (fadd d (f32->f64 f32c)))
+             (ok b1 (and (f== d2 d2) (f!= d2 (f 0.0)) (f< (f 1.0) (f 2.0))
+                         (f<= (f 1.0) (f 1.0)) (f> (f 2.0) (f 1.0))
+                         (f>= (f 2.0) (f 2.0)) (f-ord d2 d2)))
+             (b64 i64 (f64->bits (bits->f64 (f64->bits d2))))
+             (b32 i32 (f32->bits (bits->f32 (f32->bits f32c)))))
+        (ret (+ (f64->i64 d2) b64 (zext i64 b32) (if ok 1 0)))))
+    (routine "f_bits" ((x i64) (y i64)) -> (i64)
+      (let* ((p i64 (popcnt x))
+             (l i64 (clz x))
+             (tz i64 (ctz x))
+             (sw i32 (bswap32 (trunc i32 x)))
+             (r1 i64 (rotr32 x 7))
+             (r2 i32 (rotr32 sw 5))
+             (mh i64 (mulh x y))
+             (umh i64 (umulh x y))
+             (cy i64 (cycles)))
+        (ret (+ p l tz (zext i64 sw) r1 (zext i64 r2) mh umh cy))))
+    (routine "f_atomics" ((x i64) (y i64)) -> (i64)
+      (let ((p ptr (alloca 64))
+            (acc i64 0)
+            (i i64 0))
+        (store-rel i64 p 0 10)
+        (let ((la i64 (load-acq i64 p 0))
+              (lv i64 (load-vol i64 p 0))
+              (xa i64 (xadd i64 p 0 5))
+              (xx i64 (xchg i64 p 0 20)))
+          (fence)
+          (spin-hint)
+          (while (< i 2)
+            (set! i (+ i 1))
+            (let-mv ((s i64) (ov1 b1)) (add-ovf x y)
+              (let-mv ((d i64) (ov2 b1)) (sub-ovf s y)
+                (let-mv ((m i64) (ov3 b1)) (mul-ovf d y)
+                  (let-mv ((old i64) (ok b1)) (cas i64 p 0 20 30)
+                    (set! acc (+ acc m old (if (and ov1 ov2 ov3 ok) 1 0))))))))
+          (ret (+ acc la lv xa xx)))))
+    (routine "f_clo" ((c val) (a val)) -> (val)
+      (let* ((self val (clo-self))
+             (r val (call-clo c self a)))
+        (tailcall-clo c r)))))
+
+;; Selftest group: lowers the M4b fixture merged with an override group on both targets and checks
+;; verification, routine merging and (arch-id) folding.
+(def- xa-air-rt-selftest-m4b-checks (e7)
+  (let* ((m4b-forms-a (xa-air-rt-selftest-m4b-forms))
+         (m4b-data (list (car m4b-forms-a)))
+         (m4b-r1 (cdr m4b-forms-a))
+         (m4b-r2
+           '((routine "f_arch" () -> (i64)
+               (ret (arch-id)))
+             (routine "f_merged_new" () -> (i64)
+               (ret 77))))
+         (m4b-x64 (xa-air-rt-lower-mod-groups "m4b_test" "x86-64" m4b-data (list m4b-r1 m4b-r2)))
+         (m4b-a64 (xa-air-rt-lower-mod-groups "m4b_test" "aarch64" m4b-data (list m4b-r1 m4b-r2)))
+         (vm4b-x64 (xa-air-verify-mod-opts m4b-x64 t))
+         (vm4b-a64 (xa-air-verify-mod-opts m4b-a64 t))
+         (e8 (if (car vm4b-x64) e7 (cons (cat "m4b x64 verify failed: " (str (nth 1 vm4b-x64))) e7)))
+         (e9 (if (car vm4b-a64) e8 (cons (cat "m4b a64 verify failed: " (str (nth 1 vm4b-a64))) e8)))
+         (arch-x64 (xa-air-rt-find-fn (xa-air-mod-funcs m4b-x64) "f_arch"))
+         (arch-a64 (xa-air-rt-find-fn (xa-air-mod-funcs m4b-a64) "f_arch"))
+         (new-x64 (xa-air-rt-find-fn (xa-air-mod-funcs m4b-x64) "f_merged_new"))
+         (e10 (if (and (equal (xa-list-len (xa-air-mod-funcs m4b-x64)) 7)
+                       (not (null arch-x64))
+                       (not (null arch-a64))
+                       (not (null new-x64))
+                       (equal (xa-air-rt-fn-ret-op arch-x64) (list 'imm-i 0))
+                       (equal (xa-air-rt-fn-ret-op arch-a64) (list 'imm-i 1))
+                       (equal (xa-air-rt-fn-ret-op new-x64) (list 'imm-i 77)))
+                e9
+                (cons "m4b merge/arch-id check failed" e9))))
+    e10))
+
+;; Selftest group: the non-b1 select regression, indexed routine-merge order and target-descriptor (arch-id).
+(def- xa-air-rt-selftest-misc-checks (e10)
+  ;; Regression: (select x 1 0) with non-b1 i64 condition must still fail AIR verification
+  (let* ((bad-sel-mod
+           (xa-air-rt-lower-mod "t_bad_sel"
+             '((routine "f_bad_sel" ((x i64)) -> (i64)
+                 (ret (select x 1 0))))
+             "x86-64"))
+         (vbad-sel (xa-air-verify-mod-opts bad-sel-mod t))
+         (e11 (if (null (car vbad-sel))
+                e10
+                (cons "non-b1 (select x 1 0) unexpectedly passed verification" e10)))
+         (merged (xa-air-rt-merge-routine-groups
+                   '(nil ((routine "b" 1) (routine a 2) "b" nil (routine "b" 3))
+                     ((routine "c" 4) (routine b 5) (extra form) (routine "c" 6))) nil))
+         (e12 (if (equal merged '((routine b 5) (routine a 2) "b" nil (routine "c" 6) (extra form)))
+                e11
+                (cons "indexed runtime merge changed declaration order or override semantics" e11)))
+         ;; (arch-id) follows the ISA of a target descriptor too: AArch64 objects (Apple, Android, aarch64-linux
+         ;; --lib) take the arm64 uapi encodings, x86-64 descriptors keep 0.
+         (e13 (if (and (xa-air-rt-selftest-arch-td-p "aarch64-apple-darwin" 1)
+                       (xa-air-rt-selftest-arch-td-p "aarch64-apple-ios" 1)
+                       (xa-air-rt-selftest-arch-td-p "aarch64-linux-android" 1)
+                       (xa-air-rt-selftest-arch-td-p "aarch64-linux" 1)
+                       (xa-air-rt-selftest-arch-td-p "x86-64-linux-android" 0)
+                       (xa-air-rt-selftest-arch-td-p "x86-64-linux" 0))
+                e12
+                (cons "(arch-id) ignored the ISA of a target descriptor" e12))))
+    e13))
+
+;; Self-test suite verifying M4a core and M4b Alien-S v2 lowering, print/parse roundtrip, noguard GC invariants, and regressions.
+(def xa-air-rt-selftest ()
+  (let* ((m-x64 (xa-air-rt-core-mod "x86-64"))
+         (m-a64 (xa-air-rt-core-mod "aarch64"))
+         (e13 (->> (xa-air-rt-selftest-core-checks m-x64 m-a64)
+                (xa-air-rt-selftest-impl-check)
+                (xa-air-rt-selftest-grow-eqset m-x64 m-a64)
+                (xa-air-rt-selftest-m4b-checks)
+                (xa-air-rt-selftest-misc-checks))))
+    (if (null e13)
+      (list t "xa-air-rt-selftest" (xa-list-len (xa-air-mod-funcs m-x64)))
+      (list nil "xa-air-rt-selftest" (reverse e13)))))
+
+;; Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
+(def xa-air-rt-index-routine-groups (groups forms by-name order)
+  (cond
+    ((not (null forms))
+     (let* ((f (car forms))
+            (nm (xa-air-rt-routine-name f)))
+       (if (stringp nm)
+         (let ((order1 (if (has by-name nm) order (cons nm order))))
+           (xa-air-rt-index-routine-groups groups (cdr forms) (put by-name nm f) order1))
+         (xa-air-rt-index-routine-groups groups (cdr forms) by-name (cons (cons nil f) order)))))
+    ((null groups) (cons by-name order))
+    (t (xa-air-rt-index-routine-groups (cdr groups) (car groups) by-name order))))
+
+;; Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup.
+(def xa-air-rt-emit-routine-groups (order by-name acc)
+  (if (null order)
+    acc
+    (let* ((item (car order))
+           (form (if (stringp item) (get by-name item) (cdr item))))
+      (xa-air-rt-emit-routine-groups (cdr order) by-name (cons form acc)))))
+
+;; Merge raw runtime waves from an empty base in one index pass and one emission pass.
+(def xa-air-rt-merge-routine-groups-indexed (groups)
+  (let ((indexed (xa-air-rt-index-routine-groups groups nil (map) nil)))
+    (xa-air-rt-emit-routine-groups (cdr indexed) (car indexed) nil)))
+
+;; Pre-shake raw merged runtime routines for backends that need all portable data records.
+(def xa-air-rt-shaken-raw-from-refs (target u-refs extra-roots)
+  (xa-air-rt-shaken-raw-from-refs-opts target u-refs extra-roots nil nil))
+
+;; Compute raw runtime reachability, also recording references to non-routine labels for static-data liveness.
+(def xa-air-rt-raw-worklist-indexed (wl visited alias-m body-m target bclo-tbl index)
+  (if (null wl)
+    visited
+    (let* ((sym (car wl))
+           (rest (cdr wl))
+           (canon (if (stringp sym) (xa-sb-get-val sym alias-m) nil))
+           (key (if (null canon) sym canon)))
+      (if (or (not (stringp key)) (xa-sb-has-p key visited))
+        (xa-air-rt-raw-worklist-indexed rest visited alias-m body-m target bclo-tbl index)
+        (let* ((visited1 (xa-sb-put key t visited))
+               (deps (if (null canon) nil (xa-air-m4b-tmpl-deps index canon rest)))
+               (next (cond
+                       ((null canon)
+                        (let ((clo (if (and (fx>= (len key) 7) (equal (sub key 0 7) "rt_clo_"))
+                                     (xa-sb-get-val key bclo-tbl) nil)))
+                          (if (null clo) (xa-air-rt-tramp-deps key rest) (cons (car clo) rest))))
+                       (deps (cdr deps))
+                       (t (xa-air-rt-raw-scan-body (xa-sb-get-val canon body-m) target bclo-tbl rest)))))
+          (xa-air-rt-raw-worklist-indexed next visited1 alias-m body-m target bclo-tbl index))))))
+
+;; Filter portable data by label; only data referenced by a kept routine needs eager interning in a static ELF.
+(def xa-air-rt-raw-live-data (data visited acc)
+  (if (null data)
+    (reverse acc)
+    (let ((item (car data)))
+      (xa-air-rt-raw-live-data (cdr data) visited (if (xa-sb-has-p (car item) visited) (cons item acc) acc)))))
+
+;; Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
+;; (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+;; Keep live data forms in `visited` while skipping unconditionally dropped PAL labels (`pal-m`) and
+;; gating `rt_d_ffi_*` diagnostic strings on `rt_ffi_trap_msg` reachability (matching `xa-air-rt-drop-pal-data`).
+(def xa-air-rt-live-data-forms (forms pal-m visited acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl)
+               (or (xa-sb-has-p lbl pal-m)
+                   (not (xa-sb-has-p lbl visited))
+                   (and (xa-air-rt-pal-ffi-str-p lbl) (not (xa-sb-has-p "rt_ffi_trap_msg" visited)))))
+        (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc)
+        (let ((dr (xa-air-parse-data f)))
+          (cond
+            ((xa-air-err-p dr) (error (cdr dr)))
+            ((and (xa-sb-has-p (car (cdr dr)) visited)
+                  (or (not (xa-air-rt-pal-ffi-str-p (car (cdr dr)))) (xa-sb-has-p "rt_ffi_trap_msg" visited)))
+             (xa-air-rt-live-data-forms (cdr forms) pal-m visited (cons (cdr dr) acc)))
+            (t (xa-air-rt-live-data-forms (cdr forms) pal-m visited acc))))))))
+
+;; The program-independent half of `xa-air-rt-live-data-forms` (a fused wave computes it on a worker): every portable
+;; data form but the PAL-only ones (pal-m), parsed, each paired with the builtin-closure labels a scan of the record
+;; finds, in scan order. Returns ((label kind payload) . closures) pairs in merged order.
+(def xa-air-rt-static-data-items (forms pal-m tbl acc)
+  (if (null forms)
+    (reverse acc)
+    (let* ((f (car forms))
+           (lbl (if (and (pairp f) (pairp (cdr f))) (car (cdr f)) nil)))
+      (if (and (stringp lbl) (xa-sb-has-p lbl pal-m))
+        (xa-air-rt-static-data-items (cdr forms) pal-m tbl acc)
+        (let ((dr (xa-air-parse-data f)))
+          (if (xa-air-err-p dr)
+            (error (cdr dr))
+            (xa-air-rt-static-data-items (cdr forms) pal-m tbl
+              (cons (cons (cdr dr) (reverse (cdr (xa-air-rt-scan-sexp-bclos (list (cdr dr)) tbl (map) nil)))) acc))))))))
+
+;; Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded (gating `rt_d_ffi_*`
+;; strings on `rt_ffi_trap_msg` reachability), in order. Returns (records . per-record-closure-lists).
+(def xa-air-rt-live-data-items (items visited acc bacc)
+  (if (null items)
+    (cons (reverse acc) (reverse bacc))
+    (let* ((it (car items))
+           (lbl (car (car it))))
+      (if (and (xa-sb-has-p lbl visited)
+               (or (not (xa-air-rt-pal-ffi-str-p lbl)) (xa-sb-has-p "rt_ffi_trap_msg" visited)))
+        (xa-air-rt-live-data-items (cdr items) visited (cons (car it) acc) (cons (cdr it) bacc))
+        (xa-air-rt-live-data-items (cdr items) visited acc bacc)))))
+
+;; `xa-air-rt-bclo-refs-from-fn-lists` without a module, for data records whose closures were scanned per record
+;; (`data-lists`, in record order): the same first-occurrence merge without walking the payloads again.
+(def xa-air-rt-bclo-refs-from-lists (fn-lists data-lists)
+  (let* ((r0 (xa-air-rt-merge-fn-bclo-lists fn-lists (map) nil))
+         (r1 (xa-air-rt-merge-fn-bclo-lists data-lists (car r0) (cdr r0))))
+    (reverse (cdr r1))))
+
+;; Map routine names (a template-selected runtime carries names) back to their merged raw forms; forms pass through.
+(def xa-air-rt-named-forms (rforms)
+  (if (or (null rforms) (not (stringp (car rforms))))
+    rforms
+    (xa-air-rt-names-to-forms rforms (xa-air-rt-index-forms-by-name (xa-air-rt-full-merged-forms) (map)) nil)))
+
+;; Index the merged raw routine forms by routine name.
+(def xa-air-rt-index-forms-by-name (forms m)
+  (if (null forms)
+    m
+    (let ((nm (xa-air-rt-routine-name (car forms))))
+      (xa-air-rt-index-forms-by-name (cdr forms) (if (stringp nm) (xa-sb-put nm (car forms) m) m)))))
+
+;; Look every name up in the form index, raising on a name that is not a runtime routine.
+(def xa-air-rt-names-to-forms (names m acc)
+  (if (null names)
+    (reverse acc)
+    (let ((f (xa-sb-get-val (car names) m)))
+      (if (null f)
+        (error (cat "xa-air-rt: unknown runtime routine " (car names)))
+        (xa-air-rt-names-to-forms (cdr names) m (cons f acc))))))
