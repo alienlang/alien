@@ -206,8 +206,11 @@
                        (m1 (put m0 "mincore_res" (if (equal evict "1") 0 -1)))
                        (msegs (j/jget-int m1 "mapped_segs" 0)))
                   (cond
-                    ((and (equal arm "alien_mmap_on") (fx< msegs min-mapped))
-                     (progn (print-err (cat "[FAIL] alien_mmap_on reported mapped_segs=" (str msegs)
+                    ((and (or (equal arm "alien_mmap_on") (equal arm "alien_v1_mmap_random")
+                              (equal arm "alien_v1_mmap_normal") (equal arm "alien_v2_full_mmap_on")
+                              (equal arm "alien_v2_lazy_mmap_on"))
+                          (fx< msegs min-mapped))
+                     (progn (print-err (cat "[FAIL] " arm " reported mapped_segs=" (str msegs)
                                             " < " (str min-mapped))) nil))
                     ((and (equal arm "alien_mmap_off") (not (fx= msegs 0)))
                      (progn (print-err "[FAIL] alien_mmap_off reported mapped_segs != 0") nil))
@@ -233,6 +236,9 @@
          (o (put o "q1_ms" (median-f64 (col-f64 ms "q1_ms" nil))))
          (o (put o "open_plus_q1_ms" (median-f64 (col-f64 ms "open_plus_q1_ms" nil))))
          (o (put o "q100_ms" (median-f64 (col-f64 ms "q100_ms" nil))))
+         (o (if (has m0 "open_plus_q1_plus_q100_ms")
+              (put o "open_plus_q1_plus_q100_ms" (median-f64 (col-f64 ms "open_plus_q1_plus_q100_ms" nil)))
+              o))
          (o (put o "open_hwm_kib" (int (median-f64 (col-f64 ms "open_hwm_kib" nil)))))
          (o (put o "open_anon_kib" (int (median-f64 (col-f64 ms "open_anon_kib" nil)))))
          (o (put o "open_file_kib" (int (median-f64 (col-f64 ms "open_file_kib" nil)))))
@@ -295,6 +301,37 @@
                   (o (put o sq-arm1 (summarize-trials a4))))
              o)))))))
 
+;; Run all 6 matched R2 Phase 2 ADMS v2 arms (v1_random, v1_normal, v2_full, v2_lazy, sqlite3_0, sqlite3_512m)
+;; and verify exact FNV-1a parity hash across all 6 arms.
+(def- run-rows-v2-scenario ((exe str) (dir str) (rows str) (evict str) (trials i64)) -> any (!io !exec)
+  (let* ((a1 (run-arm-trials exe "run" dir rows "alien_v1_mmap_random" evict 1 0 trials nil))
+         (a2 (if (null a1) nil (run-arm-trials exe "run" dir rows "alien_v1_mmap_normal" evict 1 0 trials nil)))
+         (a3 (if (null a2) nil (run-arm-trials exe "run" dir rows "alien_v2_full_mmap_on" evict 1 0 trials nil)))
+         (a4 (if (null a3) nil (run-arm-trials exe "run" dir rows "alien_v2_lazy_mmap_on" evict 1 0 trials nil)))
+         (a5 (if (null a4) nil (run-arm-trials exe "run" dir rows "sqlite3_mmap_0" evict 0 0 trials nil)))
+         (a6 (if (null a5) nil (run-arm-trials exe "run" dir rows "sqlite3_mmap_512m" evict 0 0 trials nil))))
+    (if (null a6)
+      nil
+      (let ((h1 (j/jget-str (car a1) "parity_hash" ""))
+            (q1h (j/jget-str (car a1) "q1_parity_hash" "")))
+        (if (not (and (not (equal q1h "")) (not (equal h1 ""))
+                      (all-field-match-p a1 "parity_hash" h1) (all-field-match-p a2 "parity_hash" h1)
+                      (all-field-match-p a3 "parity_hash" h1) (all-field-match-p a4 "parity_hash" h1)
+                      (all-field-match-p a5 "parity_hash" h1) (all-field-match-p a6 "parity_hash" h1)
+                      (all-field-match-p a1 "q1_parity_hash" q1h) (all-field-match-p a2 "q1_parity_hash" q1h)
+                      (all-field-match-p a3 "q1_parity_hash" q1h) (all-field-match-p a4 "q1_parity_hash" q1h)
+                      (all-field-match-p a5 "q1_parity_hash" q1h) (all-field-match-p a6 "q1_parity_hash" q1h)))
+          (progn (print-err (cat "[FAIL] 6-arm v2 parity mismatch! h1=" h1)) nil)
+          (let* ((o (put (map) "q1_parity_hash" q1h))
+                 (o (put o "parity_hash" h1))
+                 (o (put o "alien_v1_mmap_random" (summarize-trials a1)))
+                 (o (put o "alien_v1_mmap_normal" (summarize-trials a2)))
+                 (o (put o "alien_v2_full_mmap_on" (summarize-trials a3)))
+                 (o (put o "alien_v2_lazy_mmap_on" (summarize-trials a4)))
+                 (o (put o "sqlite3_mmap_0" (summarize-trials a5)))
+                 (o (put o "sqlite3_mmap_512m" (summarize-trials a6))))
+            o))))))
+
 ;; Compile native object + C benchmark binary for one profile (core or search).
 (def- build-r2-binary ((root str) (cc str) (prof-aln str) (obj str) (exe str)) -> bool (!io !exec)
   (let ((r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux"
@@ -347,7 +384,9 @@
                          (run-scenario exe-core "run" d100k "100000" "0" 5 "sqlite3_mmap_0" "sqlite3_mmap_512m" 1 "")))
                  (c100 (if (null w100) nil
                          (run-scenario exe-core "run" d100k "100000" "1" 5 "sqlite3_mmap_0" "sqlite3_mmap_512m" 1 "")))
-                 (ws100 (if (null c100) nil
+                 (w100v2 (if (null c100) nil (run-rows-v2-scenario exe-core d100k "100000" "0" 5)))
+                 (c100v2 (if (null w100v2) nil (run-rows-v2-scenario exe-core d100k "100000" "1" 5)))
+                 (ws100 (if (null c100v2) nil
                           (run-scenario exe-srch "run-search" dsrch "100000" "0" 5
                                         "sqlite3_fts5_mmap_0" "sqlite3_fts5_mmap_512m" 2 snote)))
                  (cs100 (if (null ws100) nil
@@ -355,13 +394,15 @@
                                         "sqlite3_fts5_mmap_0" "sqlite3_fts5_mmap_512m" 2 snote))))
             (if (null cs100)
               1
-              (let* ((o (put (map) "schema" "r2_mmap_reopen_v2"))
-                     (o (put o "workload" "row_and_search_readonly_reopen"))
+              (let* ((o (put (map) "schema" "r2_mmap_reopen_v3"))
+                     (o (put o "workload" "row_v1_v2_and_search_readonly_reopen"))
                      (o (put o "trials_per_arm" 5))
                      (o (put o "rows_10k_warm" w10))
                      (o (put o "rows_10k_evicted" c10))
                      (o (put o "rows_100k_warm" w100))
                      (o (put o "rows_100k_evicted" c100))
+                     (o (put o "rows_100k_warm_v2" w100v2))
+                     (o (put o "rows_100k_evicted_v2" c100v2))
                      (o (put o "search_100k_warm" ws100))
                      (o (put o "search_100k_evicted" cs100))
                      (out-path (sh/path-join root "bench/db_mobile/results_r2_mmap.json")))
