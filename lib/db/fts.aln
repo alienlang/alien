@@ -298,15 +298,11 @@
       (make-ftsindex cfg n n tot avgdl dl dnorm (u8-vec-make n 0) nil docs
         nt tblob toff ht-h ht-t ht-mask poff posts (make-map))))
 
-  ;; Rehash one entry into fresh 2x hash table and continue build-rehash-loop.
-  (def- rehash-ins-raw ((oh i64-vec) (ok i32-vec) (i i64) (ocap i64)
-                        (nh !i64-vec) (nk !i32-vec) (nmask i64) (h i64) (tid i64) (slot i64))
-      -> (pair i64-vec i32-vec)
-    (if (fx= (i64-vec-ref nh slot) 0)
-      (rehash-loop-raw oh ok (fx+ i 1) ocap (i64-vec-set nh slot h) (i32-vec-set nk slot tid) nmask)
-      (rehash-ins-raw oh ok i ocap nh nk nmask h tid (fxand (fx+ slot 1) nmask))))
+  ;; Finds the first empty slot in open-addressed hash table nh starting at slot (self-tail-recursive).
+  (def- rehash-find-slot ((nh &i64-vec) (nmask i64) (slot i64)) -> i64
+    (if (fx= (i64-vec-ref nh slot) 0) slot (rehash-find-slot nh nmask (fxand (fx+ slot 1) nmask))))
 
-  ;; Rehash all entries from old table into a fresh 2x larger table.
+  ;; Rehash all entries from old table into a fresh 2x larger table (pure self-tail-recursion, O(1) Wasm32 stack).
   (def- rehash-loop-raw ((oh i64-vec) (ok i32-vec) (i i64) (ocap i64)
                          (nh !i64-vec) (nk !i32-vec) (nmask i64)) -> (pair i64-vec i32-vec)
     (if (fx>= i ocap)
@@ -314,265 +310,158 @@
       (let ((h (i64-vec-ref oh i)))
         (if (fx= h 0)
           (rehash-loop-raw oh ok (fx+ i 1) ocap nh nk nmask)
-          (rehash-ins-raw oh ok i ocap nh nk nmask h (i32-vec-ref ok i) (fxand h nmask))))))
+          (let ((s (rehash-find-slot nh nmask (fxand h nmask))))
+            (rehash-loop-raw oh ok (fx+ i 1) ocap
+              (i64-vec-set nh s h) (i32-vec-set nk s (i32-vec-ref ok i)) nmask))))))
 
-  ;; Flush unique (tid, tf) pairs of doc d into rtid/rpost, then tail-call build-doc-next.
-  (def- flush-doc-tail ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
-                        (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                        (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                        (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                        (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)
-                        (j i64) (uniq i64)) -> FtsIndex
-    (if (fx>= j uniq)
-      (build-doc-next cfg fast? docs (fx+ d 1) n tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-        ht-h ht-t ht-mask dt rtid rpost rl rcap)
-      (let* ((tid (i32-vec-ref dt j))
-             (tf (i32-vec-ref stf tid))
-             (df-idx (fx+ (fxshl tid 2) 2))
-             ((tm1 !i32-vec) (i32-vec-set tmeta df-idx (fx+ (i32-vec-ref tmeta df-idx) 1)))
-             ((rt1 !i32-vec) (i32-vec-set rtid rl tid))
-             ((rp1 !i64-vec) (i64-vec-set rpost rl (pack-post d tf))))
-        (flush-doc-tail cfg fast? docs d n tot dl nt tcap tb-len tb-cap tbytes tm1 stf
-          ht-h ht-t ht-mask dt rt1 rp1 (fx+ rl 1) rcap (fx+ j 1) uniq))))
+  ;; Lowercase ASCII byte equality between tok-s[ci..ci+rem) and borrowed tbytes[ti..ti+rem) (zero mutation).
+  (def- tok-eq-u8? ((tok-s str) (ci i64) (tb &u8-vec) (ti i64) (rem i64)) -> bool
+    (cond
+      ((fx<= rem 0) t)
+      (t (let* ((c (byte tok-s ci))
+                (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+           (if (fx= lc (u8-vec-ref tb ti))
+             (tok-eq-u8? tok-s (fx+ ci 1) tb (fx+ ti 1) (fx- rem 1))
+             nil)))))
 
-  ;; Record one hit of existing/new term tid for doc d, then tail-call scan-doc-loop.
-  (def- record-tid-tail ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
-                         (s str) (pos i64) (slen i64) (uniq i64) (toks i64)
-                         (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                         (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                         (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                         (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)
-                         (tid i64)) -> FtsIndex
-    (let ((gen-idx (fx+ (fxshl tid 2) 3))
-          (use-fast? (and fast? (fx< slen 65536))))
-      (if (fx= (i32-vec-ref tmeta gen-idx) d)
-        (if use-fast?
-          (scan-doc-fast cfg docs d n s pos slen uniq (fx+ toks 1)
-            tot dl nt tcap tb-len tb-cap tbytes tmeta
-            (i32-vec-set stf tid (fx+ (i32-vec-ref stf tid) 1))
-            ht-h ht-t ht-mask dt rtid rpost rl rcap)
-          (scan-doc-loop cfg fast? docs d n s pos slen uniq (fx+ toks 1)
-            tot dl nt tcap tb-len tb-cap tbytes tmeta
-            (i32-vec-set stf tid (fx+ (i32-vec-ref stf tid) 1))
-            ht-h ht-t ht-mask dt rtid rpost rl rcap))
-        (let* ((dtlen (i32-vec-len dt))
-               ((dt1 !i32-vec) (if (fx< uniq dtlen) dt (i32-grow dt uniq (fx* dtlen 2) 0)))
-               ((dt2 !i32-vec) (i32-vec-set dt1 uniq tid))
-               ((tm1 !i32-vec) (i32-vec-set tmeta gen-idx d))
-               ((stf1 !i32-vec) (i32-vec-set stf tid 1)))
-          (if use-fast?
-            (scan-doc-fast cfg docs d n s pos slen (fx+ uniq 1) (fx+ toks 1)
-              tot dl nt tcap tb-len tb-cap tbytes tm1 stf1
-              ht-h ht-t ht-mask dt2 rtid rpost rl rcap)
-            (scan-doc-loop cfg fast? docs d n s pos slen (fx+ uniq 1) (fx+ toks 1)
-              tot dl nt tcap tb-len tb-cap tbytes tm1 stf1
-              ht-h ht-t ht-mask dt2 rtid rpost rl rcap))))))
-
-  ;; Probe hash table for lowercased token tok-s[ts..te); inserts new term on miss, then records tid.
-  (def- probe-and-record ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
-                          (s str) (pos i64) (slen i64) (uniq i64) (toks i64)
-                          (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                          (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                          (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                          (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)
-                          (tok-s str) (ts i64) (wlen i64) (h i64) (slot i64)) -> FtsIndex
+  ;; Probes borrowed hash table for tok-s[ts..ts+wlen); returns tid >= 0 on hit or (-1 - empty_slot) on miss.
+  (def- probe-term-slot ((ht-h &i64-vec) (ht-t &i32-vec) (ht-mask i64) (tmeta &i32-vec) (tbytes &u8-vec)
+                         (tok-s str) (ts i64) (wlen i64) (h i64) (slot i64)) -> i64
     (let ((sh (i64-vec-ref ht-h slot)))
       (cond
-        ((fx= sh 0)
-         (insert-new-term cfg fast? docs d n s pos slen uniq toks
-           tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-           ht-h ht-t ht-mask dt rtid rpost rl rcap tok-s ts wlen h slot))
+        ((fx= sh 0) (fx- -1 slot))
         ((fx= sh h)
          (let* ((tid (i32-vec-ref ht-t slot))
                 (base (fxshl tid 2))
                 (t0 (i32-vec-ref tmeta base))
                 (tl (i32-vec-ref tmeta (fx+ base 1))))
-           (if (fx= tl wlen)
-             (let* (((tb1 !u8-vec) (codec/cmp-tok-u8 tok-s ts tbytes t0 wlen)))
-               (if (fx= (u8-vec-ref tb1 0) 1)
-                 (record-tid-tail cfg fast? docs d n s pos slen uniq toks
-                   tot dl nt tcap tb-len tb-cap tb1 tmeta stf
-                   ht-h ht-t ht-mask dt rtid rpost rl rcap tid)
-                 (probe-and-record cfg fast? docs d n s pos slen uniq toks
-                   tot dl nt tcap tb-len tb-cap tb1 tmeta stf
-                   ht-h ht-t ht-mask dt rtid rpost rl rcap tok-s ts wlen h (fxand (fx+ slot 1) ht-mask))))
-             (probe-and-record cfg fast? docs d n s pos slen uniq toks
-               tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-               ht-h ht-t ht-mask dt rtid rpost rl rcap tok-s ts wlen h (fxand (fx+ slot 1) ht-mask)))))
-        (t
-         (probe-and-record cfg fast? docs d n s pos slen uniq toks
-           tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-           ht-h ht-t ht-mask dt rtid rpost rl rcap tok-s ts wlen h (fxand (fx+ slot 1) ht-mask))))))
+           (if (and (fx= tl wlen) (tok-eq-u8? tok-s ts tbytes t0 wlen))
+             tid
+             (probe-term-slot ht-h ht-t ht-mask tmeta tbytes tok-s ts wlen h (fxand (fx+ slot 1) ht-mask)))))
+        (t (probe-term-slot ht-h ht-t ht-mask tmeta tbytes tok-s ts wlen h (fxand (fx+ slot 1) ht-mask))))))
 
-  ;; Insert a newly seen term into tbytes/tmeta/ht, growing buffers if needed, then record tid.
-  (def- insert-new-term ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
-                         (s str) (pos i64) (slen i64) (uniq i64) (toks i64)
-                         (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                         (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                         (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                         (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)
-                         (tok-s str) (ts i64) (wlen i64) (h i64) (slot i64)) -> FtsIndex
+  ;; Increments document frequency tmeta[4*tid + 2] for each unique term dt[0..uniq) of the finished doc.
+  (def- flush-doc-df! ((dt &i32-vec) (j i64) (uniq i64) (tmeta !i32-vec)) -> !i32-vec
+    (if (fx>= j uniq)
+      tmeta
+      (let ((df-idx (fx+ (fxshl (i32-vec-ref dt j) 2) 2)))
+        (flush-doc-df! dt (fx+ j 1) uniq (i32-vec-set tmeta df-idx (fx+ (i32-vec-ref tmeta df-idx) 1))))))
+
+  ;; Appends unique term ids dt[0..uniq) into rtid[rl..rl+uniq).
+  (def- flush-doc-rtid! ((dt &i32-vec) (j i64) (uniq i64) (rl i64) (rtid !i32-vec)) -> !i32-vec
+    (if (fx>= j uniq)
+      rtid
+      (flush-doc-rtid! dt (fx+ j 1) uniq rl (i32-vec-set rtid (fx+ rl j) (i32-vec-ref dt j)))))
+
+  ;; Appends packed (doc_id, tf) postings for dt[0..uniq) into rpost[rl..rl+uniq).
+  (def- flush-doc-rpost! ((dt &i32-vec) (stf &i32-vec) (d i64) (j i64) (uniq i64) (rl i64) (rpost !i64-vec)) -> !i64-vec
+    (if (fx>= j uniq)
+      rpost
+      (let ((tid (i32-vec-ref dt j)))
+        (flush-doc-rpost! dt stf d (fx+ j 1) uniq rl
+          (i64-vec-set rpost (fx+ rl j) (pack-post d (i32-vec-ref stf tid)))))))
+
+  ;; Fast delimiter skip matching scan-doc-fast ASCII space + lowercase fast path.
+  (def- fast-skip-delims ((s str) (pos i64) (slen i64) (fast? bool)) -> i64
     (cond
-      ((fx>= (fx+ nt 1) tcap)
-       (let ((nc (fx* tcap 2)))
-         (insert-new-term cfg fast? docs d n s pos slen uniq toks
-           tot dl nt nc tb-len tb-cap tbytes
-           (i32-grow tmeta (fxshl nt 2) (fxshl nc 2) -1)
-           (i32-grow stf nt nc 0)
-           ht-h ht-t ht-mask dt rtid rpost rl rcap tok-s ts wlen h slot)))
-      ((fx> (fx+ tb-len wlen) tb-cap)
-       (let ((nc (imax (fx+ tb-len wlen) (fx* tb-cap 2))))
-         (insert-new-term cfg fast? docs d n s pos slen uniq toks
-           tot dl nt tcap tb-len nc (u8-copy tbytes 0 tb-len (u8-vec-make nc 0))
-           tmeta stf ht-h ht-t ht-mask dt rtid rpost rl rcap tok-s ts wlen h slot)))
-      ((fx>= (fx* (fx+ nt 1) 2) (fx+ ht-mask 1))
-       (let* ((ocap (fx+ ht-mask 1))
-              (nc (fx* ocap 2))
-              (nmask (fx- nc 1))
-              (pr (rehash-loop-raw ht-h ht-t 0 ocap (i64-vec-make nc 0) (i32-vec-make nc 0) nmask))
-              ((nh !i64-vec) (i64-copy (car pr) 0 nc (i64-vec-make nc 0)))
-              ((nk !i32-vec) (i32-copy (cdr pr) 0 nc (i32-vec-make nc 0))))
-         (probe-and-record cfg fast? docs d n s pos slen uniq toks
-           tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-           nh nk nmask dt rtid rpost rl rcap tok-s ts wlen h (fxand h nmask))))
+      ((not fast?) (codec/skip-delims s pos slen))
+      ((and (fx< pos slen) (fx= (byte s pos) 32))
+       (let ((p1 (fx+ pos 1)))
+         (if (and (fx< p1 slen) (fx>= (byte s p1) 97) (fx<= (byte s p1) 122))
+           p1
+           (codec/skip-delims s p1 slen))))
+      ((and (fx< pos slen) (fx>= (byte s pos) 97) (fx<= (byte s pos) 122)) pos)
+      (t (codec/skip-delims s pos slen))))
+
+  ;; Extracts next token slice and FNV hash starting at non-delimiter offset st: (values en tok-s ts wlen h).
+  (def- next-tok-info ((cfg FtsConfig) (fast? bool) (s str) (st i64) (slen i64)) -> (values i64 str i64 i64 i64)
+    (cond
+      ((and fast? (fx< slen 65536))
+       (let* ((packed (codec/scan-and-hash s st slen 2166136261))
+              (en (fxshr packed 40))
+              (h (fxand packed 1099511627775)))
+         (values en s st (fx- en st) h)))
+      (fast?
+       (let ((en (codec/scan-word s st slen)))
+         (values en s st (fx- en st) (codec/hash-lower-slice s st en 2166136261))))
       (t
-       (let* ((base (fxshl nt 2))
-              ((tb1 !u8-vec) (codec/copy-lower-to-u8 tok-s ts wlen tbytes tb-len))
-              ((tm1 !i32-vec) (i32-vec-set tmeta base tb-len))
-              ((tm2 !i32-vec) (i32-vec-set tm1 (fx+ base 1) wlen))
-              ((tm3 !i32-vec) (i32-vec-set tm2 (fx+ base 2) 0))
-              ((tm4 !i32-vec) (i32-vec-set tm3 (fx+ base 3) -1))
-              ((hh1 !i64-vec) (i64-vec-set ht-h slot h))
-              ((ht1 !i32-vec) (i32-vec-set ht-t slot nt)))
-         (record-tid-tail cfg fast? docs d n s pos slen uniq toks
-           tot dl (fx+ nt 1) tcap (fx+ tb-len wlen) tb-cap tb1 tm4 stf
-           hh1 ht1 ht-mask dt rtid rpost rl rcap nt)))))
+       (let* ((en (codec/scan-word s st slen))
+              (tok (normalize-tok cfg (sub s st en)))
+              (tl (len tok)))
+         (values en tok 0 tl (if (fx= tl 0) 0 (codec/hash-str tok)))))))
 
-  ;; Scan tokens of document d starting at byte pos, calling probe-and-record or flushing on doc end.
-  (def- scan-doc-loop ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
-                       (s str) (pos i64) (slen i64) (uniq i64) (toks i64)
-                       (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                       (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                       (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                       (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)) -> FtsIndex
-    (let ((st (codec/skip-delims s pos slen)))
-      (cond
-        ((fx>= st slen)
-         (let ((need (fx+ rl uniq)))
-           (if (fx<= need rcap)
-             (flush-doc-tail cfg fast? docs d n (fx+ tot toks) (i32-vec-set dl d toks)
-               nt tcap tb-len tb-cap tbytes tmeta stf ht-h ht-t ht-mask dt rtid rpost rl rcap 0 uniq)
-             (let ((nc (imax need (fx* rcap 2))))
-               (flush-doc-tail cfg fast? docs d n (fx+ tot toks) (i32-vec-set dl d toks)
-                 nt tcap tb-len tb-cap tbytes tmeta stf ht-h ht-t ht-mask dt
-                 (i32-grow rtid rl nc 0) (i64-grow rpost rl nc 0) rl nc 0 uniq)))))
-        ((and fast? (fx< slen 65536))
-         (let* ((packed (codec/scan-and-hash s st slen 2166136261))
-                (en (fxshr packed 40))
-                (h (fxand packed 1099511627775))
-                (wlen (fx- en st)))
-           (probe-and-record cfg fast? docs d n s en slen uniq toks
-             tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-             ht-h ht-t ht-mask dt rtid rpost rl rcap s st wlen h (fxand h ht-mask))))
-        (t
-         (let ((en (codec/scan-word s st slen)))
-           (if fast?
-             (let* ((wlen (fx- en st))
-                    (h (codec/hash-lower-slice s st en 2166136261)))
-               (probe-and-record cfg fast? docs d n s en slen uniq toks
-                 tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-                 ht-h ht-t ht-mask dt rtid rpost rl rcap s st wlen h (fxand h ht-mask)))
-             (let ((tok (normalize-tok cfg (sub s st en))))
-               (if (fx= (len tok) 0)
-                 (scan-doc-loop cfg fast? docs d n s en slen uniq toks
-                   tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-                   ht-h ht-t ht-mask dt rtid rpost rl rcap)
-                 (let ((h (codec/hash-str tok)))
-                   (probe-and-record cfg fast? docs d n s en slen uniq toks
-                     tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-                     ht-h ht-t ht-mask dt rtid rpost rl rcap tok 0 (len tok) h (fxand h ht-mask)))))))))))
-
-  ;; Fast-path single-doc scanner: inlines 1st-slot hash hit + tf bump to avoid 27-arg tail hops.
-  (def- scan-doc-fast ((cfg FtsConfig) (docs (vec str)) (d i64) (n i64)
-                       (s str) (pos i64) (slen i64) (uniq i64) (toks i64)
-                       (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                       (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                       (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                       (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)) -> FtsIndex
-    (let ((st
-            (cond
-              ((and (fx< pos slen) (fx= (byte s pos) 32))
-               (let ((p1 (fx+ pos 1)))
-                 (if (and (fx< p1 slen) (fx>= (byte s p1) 97) (fx<= (byte s p1) 122))
-                   p1
-                   (codec/skip-delims s p1 slen))))
-              ((and (fx< pos slen) (fx>= (byte s pos) 97) (fx<= (byte s pos) 122))
-               pos)
-              (t (codec/skip-delims s pos slen)))))
+  ;; Single pure self-tail-recursive document+token builder (zero mutual recursion, O(1) stack on Wasm32).
+  (def- build-scan-docs! ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
+                          (s str) (pos i64) (slen i64) (uniq i64) (toks i64)
+                          (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
+                          (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
+                          (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
+                          (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)) -> FtsIndex
+    (let ((st (fast-skip-delims s pos slen fast?)))
       (if (fx>= st slen)
-        (let ((need (fx+ rl uniq)))
-          (if (fx<= need rcap)
-            (flush-doc-tail cfg t docs d n (fx+ tot toks) (i32-vec-set dl d toks)
-              nt tcap tb-len tb-cap tbytes tmeta stf ht-h ht-t ht-mask dt rtid rpost rl rcap 0 uniq)
-            (let ((nc (imax need (fx* rcap 2))))
-              (flush-doc-tail cfg t docs d n (fx+ tot toks) (i32-vec-set dl d toks)
-                nt tcap tb-len tb-cap tbytes tmeta stf ht-h ht-t ht-mask dt
-                (i32-grow rtid rl nc 0) (i64-grow rpost rl nc 0) rl nc 0 uniq))))
-        (let* ((packed (codec/scan-and-hash s st slen 2166136261))
-               (en (fxshr packed 40))
-               (h (fxand packed 1099511627775))
-               (wlen (fx- en st))
-               (slot (fxand h ht-mask))
-               (sh (i64-vec-ref ht-h slot)))
-          (if (fx= sh h)
-            (let* ((tid (i32-vec-ref ht-t slot))
-                   (base (fxshl tid 2))
-                   (t0 (i32-vec-ref tmeta base))
-                   (tl (i32-vec-ref tmeta (fx+ base 1))))
-              (if (fx= tl wlen)
-                (let* (((tb1 !u8-vec) (codec/cmp-tok-u8 s st tbytes t0 wlen)))
-                  (if (fx= (u8-vec-ref tb1 0) 1)
-                    (let ((gen-idx (fx+ base 3)))
-                      (if (fx= (i32-vec-ref tmeta gen-idx) d)
-                        (scan-doc-fast cfg docs d n s en slen uniq (fx+ toks 1)
-                          tot dl nt tcap tb-len tb-cap tb1 tmeta
-                          (i32-vec-set stf tid (fx+ (i32-vec-ref stf tid) 1))
-                          ht-h ht-t ht-mask dt rtid rpost rl rcap)
-                        (let* ((dtlen (i32-vec-len dt))
-                               ((dt1 !i32-vec) (if (fx< uniq dtlen) dt (i32-grow dt uniq (fx* dtlen 2) 0)))
-                               ((dt2 !i32-vec) (i32-vec-set dt1 uniq tid))
-                               ((tm1 !i32-vec) (i32-vec-set tmeta gen-idx d))
-                               ((stf1 !i32-vec) (i32-vec-set stf tid 1)))
-                          (scan-doc-fast cfg docs d n s en slen (fx+ uniq 1) (fx+ toks 1)
-                            tot dl nt tcap tb-len tb-cap tb1 tm1 stf1
-                            ht-h ht-t ht-mask dt2 rtid rpost rl rcap))))
-                    (probe-and-record cfg t docs d n s en slen uniq toks
-                      tot dl nt tcap tb-len tb-cap tb1 tmeta stf
-                      ht-h ht-t ht-mask dt rtid rpost rl rcap s st wlen h (fxand (fx+ slot 1) ht-mask))))
-                (probe-and-record cfg t docs d n s en slen uniq toks
-                  tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-                  ht-h ht-t ht-mask dt rtid rpost rl rcap s st wlen h (fxand (fx+ slot 1) ht-mask))))
-            (probe-and-record cfg t docs d n s en slen uniq toks
-              tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-              ht-h ht-t ht-mask dt rtid rpost rl rcap s st wlen h slot))))))
-
-  ;; Driver advancing across documents d..n-1 and finalizing the FtsIndex at d == n.
-  (def- build-doc-next ((cfg FtsConfig) (fast? bool) (docs (vec str)) (d i64) (n i64)
-                        (tot i64) (dl !i32-vec) (nt i64) (tcap i64)
-                        (tb-len i64) (tb-cap i64) (tbytes !u8-vec) (tmeta !i32-vec) (stf !i32-vec)
-                        (ht-h !i64-vec) (ht-t !i32-vec) (ht-mask i64)
-                        (dt !i32-vec) (rtid !i32-vec) (rpost !i64-vec) (rl i64) (rcap i64)) -> FtsIndex
-    (if (fx>= d n)
-      (finalize-build cfg docs n tot dl nt tb-len tbytes tmeta ht-h ht-t ht-mask rtid rpost rl)
-      (let* ((s (vec-ref docs d))
-             (slen (len s)))
-        (if (and fast? (fx< slen 65536))
-          (scan-doc-fast cfg docs d n s 0 slen 0 0
-            tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-            ht-h ht-t ht-mask dt rtid rpost rl rcap)
-          (scan-doc-loop cfg fast? docs d n s 0 slen 0 0
-            tot dl nt tcap tb-len tb-cap tbytes tmeta stf
-            ht-h ht-t ht-mask dt rtid rpost rl rcap)))))
+        (let* ((need (fx+ rl uniq))
+               (nc (if (fx<= need rcap) rcap (imax need (fx* rcap 2))))
+               ((rt0 !i32-vec) (if (fx<= need rcap) rtid (i32-grow rtid rl nc 0)))
+               ((rp0 !i64-vec) (if (fx<= need rcap) rpost (i64-grow rpost rl nc 0)))
+               ((tm1 !i32-vec) (flush-doc-df! dt 0 uniq tmeta))
+               ((rt1 !i32-vec) (flush-doc-rtid! dt 0 uniq rl rt0))
+               ((rp1 !i64-vec) (flush-doc-rpost! dt stf d 0 uniq rl rp0))
+               ((dl1 !i32-vec) (i32-vec-set dl d toks))
+               (tot1 (fx+ tot toks))
+               (rl1 need)
+               (nd (fx+ d 1)))
+          (if (fx>= nd n)
+            (finalize-build cfg docs n tot1 dl1 nt tb-len tbytes tm1 ht-h ht-t ht-mask rt1 rp1 rl1)
+            (let ((ns (vec-ref docs nd)))
+              (build-scan-docs! cfg fast? docs nd n ns 0 (len ns) 0 0 tot1 dl1 nt tcap tb-len tb-cap
+                tbytes tm1 stf ht-h ht-t ht-mask dt rt1 rp1 rl1 nc))))
+        (bind ((en i64) (tok-s str) (ts i64) (wlen i64) (h i64)) (next-tok-info cfg fast? s st slen)
+          (if (fx= wlen 0)
+            (build-scan-docs! cfg fast? docs d n s en slen uniq toks tot dl nt tcap tb-len tb-cap
+              tbytes tmeta stf ht-h ht-t ht-mask dt rtid rpost rl rcap)
+            (let ((pres (probe-term-slot ht-h ht-t ht-mask tmeta tbytes tok-s ts wlen h (fxand h ht-mask))))
+              (cond
+                ((fx>= pres 0)
+                 (let ((gen-idx (fx+ (fxshl pres 2) 3)))
+                   (if (fx= (i32-vec-ref tmeta gen-idx) d)
+                     (build-scan-docs! cfg fast? docs d n s en slen uniq (fx+ toks 1) tot dl nt tcap tb-len tb-cap
+                       tbytes tmeta (i32-vec-set stf pres (fx+ (i32-vec-ref stf pres) 1))
+                       ht-h ht-t ht-mask dt rtid rpost rl rcap)
+                     (let* ((dtlen (i32-vec-len dt))
+                            ((dt1 !i32-vec) (if (fx< uniq dtlen) dt (i32-grow dt uniq (fx* dtlen 2) 0))))
+                       (build-scan-docs! cfg fast? docs d n s en slen (fx+ uniq 1) (fx+ toks 1) tot dl nt tcap tb-len tb-cap
+                         tbytes (i32-vec-set tmeta gen-idx d) (i32-vec-set stf pres 1)
+                         ht-h ht-t ht-mask (i32-vec-set dt1 uniq pres) rtid rpost rl rcap)))))
+                ((fx>= (fx+ nt 1) tcap)
+                 (let ((nc (fx* tcap 2)))
+                   (build-scan-docs! cfg fast? docs d n s st slen uniq toks tot dl nt nc tb-len tb-cap
+                     tbytes (i32-grow tmeta (fxshl nt 2) (fxshl nc 2) -1) (i32-grow stf nt nc 0)
+                     ht-h ht-t ht-mask dt rtid rpost rl rcap)))
+                ((fx> (fx+ tb-len wlen) tb-cap)
+                 (let ((nc (imax (fx+ tb-len wlen) (fx* tb-cap 2))))
+                   (build-scan-docs! cfg fast? docs d n s st slen uniq toks tot dl nt tcap tb-len nc
+                     (u8-copy tbytes 0 tb-len (u8-vec-make nc 0)) tmeta stf ht-h ht-t ht-mask dt rtid rpost rl rcap)))
+                ((fx>= (fx* (fx+ nt 1) 2) (fx+ ht-mask 1))
+                 (let* ((ocap (fx+ ht-mask 1))
+                        (nc (fx* ocap 2))
+                        (nmask (fx- nc 1))
+                        (pr (rehash-loop-raw ht-h ht-t 0 ocap (i64-vec-make nc 0) (i32-vec-make nc 0) nmask)))
+                   (build-scan-docs! cfg fast? docs d n s st slen uniq toks tot dl nt tcap tb-len tb-cap
+                     tbytes tmeta stf (i64-copy (car pr) 0 nc (i64-vec-make nc 0))
+                     (i32-copy (cdr pr) 0 nc (i32-vec-make nc 0)) nmask dt rtid rpost rl rcap)))
+                (t
+                 (let* ((slot (fx- -1 pres))
+                        (base (fxshl nt 2))
+                        ((tb1 !u8-vec) (codec/copy-lower-to-u8 tok-s ts wlen tbytes tb-len))
+                        ((tm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tmeta base tb-len)
+                                                                              (fx+ base 1) wlen) (fx+ base 2) 0)
+                                                     (fx+ base 3) d))
+                        (dtlen (i32-vec-len dt))
+                        ((dt1 !i32-vec) (if (fx< uniq dtlen) dt (i32-grow dt uniq (fx* dtlen 2) 0))))
+                   (build-scan-docs! cfg fast? docs d n s en slen (fx+ uniq 1) (fx+ toks 1) tot dl
+                     (fx+ nt 1) tcap (fx+ tb-len wlen) tb-cap tb1 tm1 (i32-vec-set stf nt 1)
+                     (i64-vec-set ht-h slot h) (i32-vec-set ht-t slot nt) ht-mask
+                     (i32-vec-set dt1 uniq nt) rtid rpost rl rcap))))))))))
 
   ;; Build a compact FtsIndex from a vector of document strings (doc_id = 0..n-1).
   (def fts-build ((cfg FtsConfig) (docs (vec str))) -> FtsIndex
@@ -583,8 +472,9 @@
                (init-tb 65536)
                (init-ht 16384)
                (init-raw (imax 1024 (fx* n 48)))
-               (fast? (and (not (ftsconfig-stem? cfg)) (not (ftsconfig-stopwords? cfg)))))
-          (build-doc-next cfg fast? docs 0 n 0 (i32-vec-make n 0)
+               (fast? (and (not (ftsconfig-stem? cfg)) (not (ftsconfig-stopwords? cfg))))
+               (s0 (vec-ref docs 0)))
+          (build-scan-docs! cfg fast? docs 0 n s0 0 (len s0) 0 0 0 (i32-vec-make n 0)
             0 init-tcap 1 init-tb (u8-vec-make init-tb 0)
             (i32-vec-make (fxshl init-tcap 2) -1) (i32-vec-make init-tcap 0)
             (i64-vec-make init-ht 0) (i32-vec-make init-ht 0) (fx- init-ht 1)

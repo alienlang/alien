@@ -174,7 +174,7 @@ struct ampk_pool {
     uint32_t total_items;
     uint32_t static_n;
     uint32_t dyn_chunk;
-    _Alignas(64) _Atomic uint32_t next_item;
+    _Alignas(64) _Atomic uint64_t next_item;
     _Atomic uint32_t err_flag;
     _Alignas(64) _Atomic uint32_t work_waiters;
     _Alignas(64) _Atomic uint32_t done_seq;
@@ -191,7 +191,7 @@ struct ampk_pool {
     uint32_t total_items;
     uint32_t static_n;
     uint32_t dyn_chunk;
-    _Alignas(64) _Atomic uint32_t next_item;
+    _Alignas(64) _Atomic uint64_t next_item;
     _Atomic uint32_t err_flag;
     _Alignas(64) _Atomic uint32_t work_waiters;
     _Alignas(64) _Atomic uint32_t done_waiter;
@@ -375,9 +375,10 @@ static int pool_exec_chunks(ampk_pool *p, uint32_t tid) {
     }
     uint32_t chunk = p->dyn_chunk;
     while (atomic_load_explicit(&p->err_flag, memory_order_relaxed) == 0u) {
-        if (atomic_load_explicit(&p->next_item, memory_order_relaxed) >= total) break;
-        uint32_t beg = atomic_fetch_add_explicit(&p->next_item, chunk, memory_order_relaxed);
-        if (beg >= total) break;
+        if (atomic_load_explicit(&p->next_item, memory_order_relaxed) >= (uint64_t)total) break;
+        uint64_t beg64 = atomic_fetch_add_explicit(&p->next_item, (uint64_t)chunk, memory_order_relaxed);
+        if (beg64 >= (uint64_t)total) break;
+        uint32_t beg = (uint32_t)beg64;
         uint32_t end = (total - beg < chunk) ? total : (beg + chunk);
         int rc = p->fn(p->ctx, tid, beg, end);
         if (rc != AMPK_OK) {
@@ -523,7 +524,11 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
         if (out_stack_used) *out_stack_used = 0u;
         return AMPK_OK;
     }
-    if (!mem || eff_threads > AMPK_POOL_MAX_WORKERS) return AMPK_ERR_ARG;
+    if (!mem || eff_threads > AMPK_POOL_MAX_WORKERS ||
+        ((uintptr_t)mem & (_Alignof(ampk_pool) - 1u)) != 0u ||
+        stack_bytes < (size_t)AMPK_MIN_WORKER_STACK) {
+        return AMPK_ERR_ARG;
+    }
     ampk_pool *p = (ampk_pool *)mem;
     AMPK_MEMSET(p, 0, sizeof(*p));
     p->n_threads = eff_threads;
@@ -597,6 +602,7 @@ static inline uint32_t advance_done_tid(const ampk_pool *p, uint32_t tid, uint64
 }
 
 int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
+    if (!fn) return AMPK_ERR_ARG;
     ampk_pool *p = (ampk_pool *)pool_mem;
     if (!p || p->n_threads <= 1u || total_items <= 1u) return fn(ctx, 0u, 0u, total_items);
     p->fn = fn;
@@ -606,14 +612,16 @@ int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, voi
     uint32_t sn = (total_items > nt) ? ((total_items / 2u) / nt) : 0u;
     uint32_t static_end = sn * nt;
     uint32_t dyn = total_items - static_end;
-    uint32_t dc = (dyn + 3u * nt - 1u) / (3u * nt);
+    uint64_t denom = 3ull * (uint64_t)nt;
+    uint32_t dc = (uint32_t)(((uint64_t)dyn + denom - 1ull) / denom);
     if (dc < 1u) dc = 1u;
     p->static_n = sn;
     p->dyn_chunk = dc;
-    atomic_store_explicit(&p->next_item, static_end, memory_order_relaxed);
+    atomic_store_explicit(&p->next_item, (uint64_t)static_end, memory_order_relaxed);
     atomic_store_explicit(&p->err_flag, 0u, memory_order_relaxed);
 #if defined(AMPK_USE_FUTEX)
     uint32_t next_g = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1u;
+    if (next_g == 0u) next_g = 1u;
     atomic_store_explicit(&p->gen, next_g, memory_order_seq_cst);
     if (atomic_load_explicit(&p->work_waiters, memory_order_seq_cst) > 0u) {
         futex_wake(&p->gen, INT_MAX);
@@ -621,6 +629,7 @@ int ampk_pool_run(void *pool_mem, uint32_t total_items, ampk_par_task_fn fn, voi
     uint64_t target = (uint64_t)next_g;
 #else
     uint64_t target = atomic_load_explicit(&p->gen, memory_order_relaxed) + 1u;
+    if (target == 0u) target = 1u;
     atomic_store_explicit(&p->gen, target, memory_order_seq_cst);
     if (atomic_load_explicit(&p->work_waiters, memory_order_seq_cst) > 0u) {
         pthread_mutex_lock(&p->mu);
@@ -684,6 +693,8 @@ void ampk_pool_destroy(void *pool_mem) {
     pthread_cond_destroy(&p->cv_work);
     pthread_mutex_destroy(&p->mu);
 #endif
+    p->created = 0u;
+    p->n_threads = 0u;
 }
 
 uint32_t ampk_pool_max_stack_used(const void *pool_mem) {
@@ -700,6 +711,7 @@ int ampk_pool_init(void *mem, uint32_t eff_threads, size_t stack_bytes, int disa
 }
 int ampk_pool_run(void *pool, uint32_t total_items, ampk_par_task_fn fn, void *ctx) {
     (void)pool;
+    if (!fn) return AMPK_ERR_ARG;
     return fn(ctx, 0u, 0u, total_items);
 }
 void ampk_pool_destroy(void *pool) { (void)pool; }
