@@ -1073,20 +1073,23 @@
            (need-sw (and (fx> hi-s 0) (eq (car prev-r) 'ok) (not (fx= hi-s prev-s))))
            (_ep (rt/rt-epoch-push sess))
            (set-r (if need-sw
-                    (progn
-                      (cs/stream-sync! sess prev-s)
-                      (cs/stream-set! sess hi-s))
+                    (let ((sr (cs/stream-sync! sess prev-s)))
+                      (if (eq (car sr) 'err) sr (cs/stream-set! sess hi-s)))
                     (cons 'ok "")))
            (switched (and need-sw (eq (car set-r) 'ok)))
            (r (if (and need-sw (not switched))
                 (vec 'err (str (cdr set-r)))
-                (xa-try (lambda () (prefill-body! sess e prompts))))))
-      (nvfp4-deq-sync! sess)
-      (if switched
-        (progn (cs/stream-sync! sess hi-s) (cs/stream-set! sess prev-s))
-        nil)
+                (xa-try (lambda () (prefill-body! sess e prompts)))))
+           (ds-r (nvfp4-deq-sync! sess))
+           (hs-r (if switched (cs/stream-sync! sess hi-s) (cons 'ok "")))
+           (rs-r (if switched (cs/stream-set! sess prev-s) (cons 'ok ""))))
       (rt/rt-epoch-pop sess nil)
-      (try-pair r)))
+      (cond
+        ((not (eq (at r 0) 'ok)) (try-pair r))
+        ((eq (car ds-r) 'err) ds-r)
+        ((eq (car hs-r) 'err) hs-r)
+        ((eq (car rs-r) 'err) rs-r)
+        (t (try-pair r)))))
 
   ;; Runs one decode step via captured CUDA Graph (or eager fallback) and returns the B next token ids.
   (def g4-decode-step! ((sess rt/RtSession) (e G4Engine)) -> (pair sym any) (!io !fs-ro !net !try)

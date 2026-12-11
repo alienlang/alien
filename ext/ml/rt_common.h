@@ -1044,8 +1044,16 @@ typedef struct {
     struct RtDlPin *dl_pin;
     /* Compute epoch at which this CUDA slot was last referenced by a GPU op or recycled from cu_pool. */
     uint64_t last_use_epoch;
-    /* True once a non-accum FlashAttention backward wrote delta into this slot (guards accum reuse). */
-    bool flash_delta_ready;
+    /* Non-zero once a non-accum FlashAttention backward wrote delta into this slot (1=BHSD, 2=BSHD).
+     * Records dtype, shape (B, Hq, Sq) and (O, dO) pointers so accum/bshd_accum rejects cross-layout/shape reuse. */
+    uint8_t flash_delta_ready;
+    RtDtype flash_delta_dtype;
+    int flash_delta_b;
+    int flash_delta_hq;
+    int flash_delta_sq;
+    uint64_t flash_delta_o_ptr;
+    uint64_t flash_delta_do_ptr;
+    uint64_t flash_delta_self_ptr; /* this slot's own dev_ptr when delta was written (a rebind invalidates it) */
 } RtSlot;
 
 typedef struct {
