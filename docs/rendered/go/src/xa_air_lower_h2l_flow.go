@@ -2798,6 +2798,8 @@ func xaAirH2lVsLenKt(cn any) any {
 		return "i32v"
 	} else if alEqual(cn, "rt_b_u8_vec_len") {
 		return "u8v"
+	} else if alEqual(cn, "rt_b_string_length") {
+		return "str"
 	} else {
 		return nil
 	}
@@ -2822,15 +2824,17 @@ func xaAirH2lVsTagKt(tag any) any {
 		return "i32v"
 	} else if alEqual(tag, "Nu8v") {
 		return "u8v"
+	} else if alEqual(tag, "Nstr") {
+		return "str"
 	} else {
 		return nil
 	}
 }
 
 // Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-// each one was established by a routine that proved its vector kind before returning the element count.
+// each one was established by a routine that proved its container kind before returning the element/byte count.
 func xaAirH2lVsKindTags() any {
-	return []any{"vec", "f64v", "i64v", "f32v", "i32v", "u8v"}
+	return []any{"vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str"}
 }
 
 // True for the runtime element-read routines of a typed vector: a completed read proves the stored count
@@ -2874,7 +2878,7 @@ func xaAirH2lVsNegIdx(io any, valtbl any, blocks any) any {
 // typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 // (root = its result, k = its length).
 func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
-	if (!(alEqual(op, "call.rt") || alTruthy(stringEqAt(op, 0, "h.vec.")))) {
+	if (!(alEqual(op, "call.rt") || alEqual(op, "h.str.len") || alTruthy(stringEqAt(op, 0, "h.vec.")))) {
 		return nil
 	} else {
 		args := xaAirInstArgs(ins)
@@ -2887,6 +2891,13 @@ func xaAirH2lVsDesc(op any, ins any, subst any, valtbl any, blocks any) any {
 				return nil
 			} else {
 				return []any{"L", r, nil}
+			}
+		} else if alEqual(op, "h.str.len") {
+			r := func() any { if pairp(args) { return xaAirH2lVsRoot(alHead(args), subst) }; return nil }()
+			if (r == nil) {
+				return nil
+			} else {
+				return []any{"Nstr", r, nil}
 			}
 		} else if alEqual(op, "h.vec.ref") {
 			if (pairp(args) && pairp(alTail(args))) {
@@ -3981,7 +3992,7 @@ func xaAirH2lBceVarRead(op any, ins any, subst any, valtbl any, blocks any) any 
 	dsts := xaAirInstDsts(ins)
 	if (!(pairp(dsts) && (alTail(dsts) == nil))) {
 		return nil
-	} else if (alEqual(op, "h.vec.ref") && (xaListLen(args) == 2)) {
+	} else if ((alEqual(op, "h.vec.ref") || alEqual(op, "h.str.byte")) && (xaListLen(args) == 2)) {
 		return xaAirH2lBceVarReadOps(nth(0, args), nth(1, args), subst, valtbl, blocks)
 	} else if (alEqual(op, "call.rt") &&
 		(xaListLen(args) == 3) &&

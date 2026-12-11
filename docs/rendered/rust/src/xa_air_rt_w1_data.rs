@@ -6346,6 +6346,19 @@ fn xa_air_rt_w1d_simd_part_07() -> Val {
                     vec![sym("if"), vec![sym("=="), sym("pa"), sym("pb")], vec![sym("ret"), 1]],
                     vec![
                         sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym(">="), sym("n"), 64],
+                            vec![
+                                sym("!="),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                0
+                            ]
+                        ],
+                        vec![sym("tailcall"), "rt_w1x_eq_bytes_avx", sym("pa"), sym("pb"), sym("n")]
+                    ],
+                    vec![
+                        sym("if"),
                         vec![sym(">="), sym("n"), 16],
                         vec![
                             sym("let"),

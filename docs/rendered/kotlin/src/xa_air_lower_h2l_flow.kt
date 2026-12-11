@@ -2644,6 +2644,9 @@ fun xaAirH2lVsLenKt(cn: Any?): Any? {
         cn == "rt_b_u8_vec_len" -> {
             return "u8v"
         }
+        cn == "rt_b_string_length" -> {
+            return "str"
+        }
         else -> {
             return null
         }
@@ -2678,6 +2681,9 @@ fun xaAirH2lVsTagKt(tag: Any?): Any? {
         tag == "Nu8v" -> {
             return "u8v"
         }
+        tag == "Nstr" -> {
+            return "str"
+        }
         else -> {
             return null
         }
@@ -2685,9 +2691,9 @@ fun xaAirH2lVsTagKt(tag: Any?): Any? {
 }
 
 // Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-// each one was established by a routine that proved its vector kind before returning the element count.
+// each one was established by a routine that proved its container kind before returning the element/byte count.
 fun xaAirH2lVsKindTags(): Any? {
-    return listOf("vec", "f64v", "i64v", "f32v", "i32v", "u8v")
+    return listOf("vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str")
 }
 
 // True for the runtime element-read routines of a typed vector: a completed read proves the stored count
@@ -2735,7 +2741,7 @@ fun xaAirH2lVsNegIdx(io: Any?, valtbl: Any?, blocks: Any?): Any? {
 // typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 // (root = its result, k = its length).
 fun xaAirH2lVsDesc(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: Any?): Any? {
-    if (!(op == "call.rt" || stringEqAt(op, 0L, "h.vec.") != null)) {
+    if (!(op == "call.rt" || op == "h.str.len" || stringEqAt(op, 0L, "h.vec.") != null)) {
         return null
     } else {
         val args = xaAirInstArgs(ins)
@@ -2750,6 +2756,14 @@ fun xaAirH2lVsDesc(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: Any?)
                     return null
                 } else {
                     return listOf("L", r, null)
+                }
+            }
+            op == "h.str.len" -> {
+                val r = if (pairp(args)) xaAirH2lVsRoot(args.first, subst) else null
+                if (r == null) {
+                    return null
+                } else {
+                    return listOf("Nstr", r, null)
                 }
             }
             op == "h.vec.ref" -> {
@@ -3946,7 +3960,7 @@ fun xaAirH2lBceVarRead(op: Any?, ins: Any?, subst: Any?, valtbl: Any?, blocks: A
         !(pairp(dsts) && dsts.second == null) -> {
             return null
         }
-        (op == "h.vec.ref" && xaListLen(args) == 2L) -> {
+        ((op == "h.vec.ref" || op == "h.str.byte") && xaListLen(args) == 2L) -> {
             return xaAirH2lBceVarReadOps(nth(0L, args), nth(1L, args), subst, valtbl, blocks)
         }
         (op == "call.rt" &&

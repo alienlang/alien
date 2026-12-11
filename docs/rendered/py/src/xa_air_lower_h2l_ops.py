@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 137 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1197,24 +1197,121 @@ def xa_air_h2l_box_i64_idx(idx_op, st):
         )
         return cons([sym("var"), head(fwr)], tail(fwr))
 
-# Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`
-# with zero extra blocks when known plain subtag-104 vec + proven in-bounds constant index, skipping tag-5
-# checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
-# `rt_b_vec_ref` when unreachable).
-def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, known_vec_new, known_vec, const_k, dst, st):
-    inb = (
-        xa_air_h2l_vs_inb_p(dst, st)
-        if ((not (const_k is None)) or (not al_truthy(is_i64_idx)))
+# True when `idx-op` is a proven non-negative fixnum (constant `>= 0` or `(range lo hi)` fact with `lo >= 0`),
+# so any OOB `vec-ref` on plain subtag-104 `vec` is always a fatal `bounds` trap with zero `rt_b_vec_ref` call.
+# local
+def xa_air_h2l_facts_nonneg_p(fs):
+    if (fs is None):
+        return None
+    elif (pairp(head(fs)) and
+        al_equal(str(head(head(fs))), "range") and
+        pairp(tail(head(fs))) and
+        numberp(nth(1, head(fs))) and
+        (not f64p(nth(1, head(fs)))) and
+        (nth(1, head(fs)) >= 0)):
+        return True
+    else:
+        return xa_air_h2l_facts_nonneg_p(tail(fs))
+
+# If `v-op` is defined by `(h.const (data NAME))` referencing a static subtag-104 `vec` literal in `data-map`,
+# returns `(cons vlen all-fix-p)`, else nil.
+# local
+def xa_air_h2l_const_vec_info(v_op, valtbl, blocks, st):
+    if (not al_eq(xa_air_v_op_tag(v_op), sym("var"))):
+        return None
+    else:
+        ve = xa_air_v_val_entry(xa_air_v_op_arg1(v_op), valtbl)
+        if ((ve is None) or (not al_equal(str(nth(5, ve)), "h.const"))):
+            return None
+        else:
+            ins = xa_air_v_inst_at(xa_air_blk_insts(al_vec_ref(blocks, nth(3, ve))), nth(4, ve))
+            args = xa_air_inst_args(ins)
+            if (not (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-data")))):
+                return None
+            else:
+                dn = str(xa_air_v_op_arg1(head(args)))
+                dm = xa_air_h2l_st_dkmap(st)
+                vl = xa_sb_get_val(("$vl:" + dn), dm)
+                if (vl is None):
+                    return None
+                else:
+                    return cons(vl, al_bool((not (xa_sb_get_val(("$vf:" + dn), dm) is None))))
+
+# True when `idx-op` is produced by `h.str.byte` (always a fixnum byte in `0..255`).
+# local
+def xa_air_h2l_str_byte_idx_p(idx_op, valtbl):
+    return (
+        (
+            lambda ve:
+                (al_bool((not (ve is None))) and al_equal(str(nth(5, ve)), "h.str.byte"))
+        )(xa_air_v_val_entry(xa_air_v_op_arg1(idx_op), valtbl))
+        if al_eq(xa_air_v_op_tag(idx_op), sym("var"))
         else None
     )
+
+# True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const.
+# local
+def xa_air_h2l_idx_nonneg_p(idx_op, const_k, valtbl):
+    return (
+        True
+        if (not (const_k is None))
+        else al_or(
+            xa_air_h2l_str_byte_idx_p(idx_op, valtbl),
+            lambda: (
+                xa_air_h2l_facts_nonneg_p(xa_air_v_val_facts(xa_air_v_op_arg1(idx_op), valtbl))
+                if al_eq(xa_air_v_op_tag(idx_op), sym("var"))
+                else None
+            )
+        )
+    )
+
+# Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
+# with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
+# `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
+def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, nonneg_idx, known_vec_new, known_vec, const_k, cvi_inb, cvi_fix, dst, st):
+    inb = (
+        cvi_inb
+        if al_truthy(cvi_inb)
+        else (
+            xa_air_h2l_vs_inb_p(dst, st)
+            if ((not (const_k is None)) or (not al_truthy(is_i64_idx)))
+            else None
+        )
+    )
+    efacts = (["fix"] if al_truthy(cvi_fix) else None)
     if (al_truthy(known_vec_new) and al_truthy(inb) and (not (const_k is None))):
-        return xa_air_h2l_emit_dst(
-            dst,
-            "val",
+        return xa_air_h2l_emit_facts(
+            [[dst, "val"]],
             "l.load",
             [[sym("imm-type"), "val"], v_op, [sym("imm-i"), (11 + (8 * const_k))]],
+            efacts,
             None,
             st
+        )
+    elif (al_truthy(known_vec_new) and
+        al_truthy(inb) and
+        (al_truthy(is_i64_idx) or al_truthy(known_fix_idx))):
+        uir = (
+            cons(idx_op, st)
+            if al_truthy(is_i64_idx)
+            else (
+                lambda wir:
+                    cons([sym("var"), head(wir)], tail(wir))
+            )(xa_air_h2l_emit_fresh("i64", "l.val.bits", [idx_op], st))
+        )
+        return xa_air_h2l_emit_facts(
+            [[dst, "val"]],
+            "l.loadx",
+            [
+                [sym("imm-type"), "val"],
+                v_op,
+                head(uir),
+                [sym("imm-i"), (8 if al_truthy(is_i64_idx) else 1)],
+                [sym("imm-i"), 11]
+            ],
+            efacts,
+            None,
+            tail(uir)
         )
     else:
         src = xa_air_h2l_st_src(st)
@@ -1224,8 +1321,9 @@ def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, known_vec_n
             if al_truthy(is_i64_idx)
             else (known_fix_idx if al_truthy(known_fix_idx) else has_const_k)
         )
+        nn_trap = (idx_known if al_truthy(nonneg_idx) else None)
         no_sblk = al_or(
-            (has_const_k if al_truthy(known_vec_new) else None),
+            (nn_trap if al_truthy(known_vec_new) else None),
             lambda: (
                 (al_bool(al_num_eq(const_k, 0)) if al_truthy(has_const_k) else None)
                 if al_truthy(known_vec)
@@ -1450,7 +1548,7 @@ def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, known_vec_n
                                                             )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), fblk, None, tblk, None, src), tail(brt)))
                                                     )(head(brt))
                                             )(xa_air_h2l_ensure_type_trap_blk("bounds", src, tail(bndr)))
-                                            if al_truthy(has_const_k)
+                                            if al_truthy(nn_trap)
                                             else xa_air_h2l_close_blk(xa_air_h2l_br_term(head(bndr), fblk, None, sblk, None, src), tail(bndr))
                                         ))
                             )(xa_air_h2l_emit_fresh("b1", "l.ult", [ui_op, [sym("var"), head(lr)]], tail(lr)))
@@ -1507,7 +1605,7 @@ def xa_air_h2l_emit_vec_ref(v_op, idx_op, is_i64_idx, known_fix_idx, known_vec_n
                     )((xa_air_h2l_box_i64_idx(idx_op, st8) if al_truthy(is_i64_idx) else cons(idx_op, st8)))
             )(xa_air_h2l_open_blk(sblk, None, ["cold"], st7))
         )
-        return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, st9)
+        return xa_air_h2l_open_blk(jblk, [[dst, "val", efacts]], None, st9)
 
 # Lower `h.str.len` into a direct offset-6 length load shifted to fixnum when known-string, or tag-2
 # check with cold `rt_b_string_length` fallback.
@@ -3716,7 +3814,12 @@ def xa_air_h2l_lower_vec_ref_op(orig_args, args, valtbl, blocks, st0, kmap, dst,
         if (not (b_const is None))
         else xa_air_h2l_arg_fix_p(1, ak1, orig_args, args, kmap, valtbl, blocks)
     )
-    kvn = al_or(xa_air_h2l_known_vec_new_p(nth(0, args), valtbl), lambda: xa_air_h2l_vs_plain_p(dst, st0))
+    cvi = xa_air_h2l_const_vec_info(nth(0, args), valtbl, blocks, st0)
+    kvn = (
+        True
+        if (not (cvi is None))
+        else al_or(xa_air_h2l_known_vec_new_p(nth(0, args), valtbl), lambda: xa_air_h2l_vs_plain_p(dst, st0))
+    )
     kv = (
         kvn
         if al_truthy(kvn)
@@ -3738,7 +3841,22 @@ def xa_air_h2l_lower_vec_ref_op(orig_args, args, valtbl, blocks, st0, kmap, dst,
     )
     ck0 = xa_air_h2l_const_nonneg_idx(nth(1, args), is_i64, b_const, 268435454)
     ck = (xa_air_h2l_vs_negk(dst, st0) if (ck0 is None) else ck0)
-    return xa_air_h2l_emit_vec_ref(nth(0, args), nth(1, args), is_i64, kfix1, kvn, kv, ck, dst, st0)
+    nn = xa_air_h2l_idx_nonneg_p(nth(1, args), ck, valtbl)
+    cvi_inb = (
+        (
+            True
+            if ((not (ck is None)) and (ck < head(cvi)))
+            else (
+                al_bool((head(cvi) >= 256))
+                if al_truthy(xa_air_h2l_str_byte_idx_p(nth(1, args), valtbl))
+                else None
+            )
+        )
+        if (not (cvi is None))
+        else None
+    )
+    cvi_fix = (tail(cvi) if (not (cvi is None)) else None)
+    return xa_air_h2l_emit_vec_ref(nth(0, args), nth(1, args), is_i64, kfix1, nn, kvn, kv, ck, cvi_inb, cvi_fix, dst, st0)
 
 # Use a known string kind to omit the redundant length guard.
 # local
@@ -4082,7 +4200,19 @@ def xa_air_h2l_lower_rt_at(ins, dsts, orig_args, args, facts, src, attrs, valtbl
     if al_truthy(ks):
         return xa_air_h2l_emit_str_byte(a0, a1, None, True, kf2, ck, dst, st0)
     elif al_truthy(kv):
-        return xa_air_h2l_emit_vec_ref(a0, a1, None, kf2, kvn, True, ck, dst, st0)
+        cvi = xa_air_h2l_const_vec_info(a0, valtbl, blocks, st0)
+        kvn1 = (kvn if al_truthy(kvn) else al_bool((not (cvi is None))))
+        cvi_inb = (
+            (
+                True
+                if ((not (ck is None)) and (ck < head(cvi)))
+                else (al_bool((head(cvi) >= 256)) if al_truthy(xa_air_h2l_str_byte_idx_p(a1, valtbl)) else None)
+            )
+            if (not (cvi is None))
+            else None
+        )
+        cvi_fix = (tail(cvi) if (not (cvi is None)) else None)
+        return xa_air_h2l_emit_vec_ref(a0, a1, None, kf2, xa_air_h2l_idx_nonneg_p(a1, ck, valtbl), kvn1, True, ck, cvi_inb, cvi_fix, dst, st0)
     elif (al_eq(xa_air_v_op_tag(a0), sym("var")) and
         al_eq(xa_air_v_op_tag(a1), sym("var")) and
         (not (dst is None)) and

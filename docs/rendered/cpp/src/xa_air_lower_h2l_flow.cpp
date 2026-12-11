@@ -3651,6 +3651,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "i32v";
   } else if (al_equal(cn, "rt_b_u8_vec_len")) {
     return "u8v";
+  } else if (al_equal(cn, "rt_b_string_length")) {
+    return "str";
   } else {
     return nullptr;
   }
@@ -3675,15 +3677,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return "i32v";
   } else if (al_equal(tag, "Nu8v")) {
     return "u8v";
+  } else if (al_equal(tag, "Nstr")) {
+    return "str";
   } else {
     return nullptr;
   }
 }
 
 /// Kind tags of the typed length families, in key order: the facts a polymorphic `len` may soundly reuse, since
-/// each one was established by a routine that proved its vector kind before returning the element count.
+/// each one was established by a routine that proved its container kind before returning the element/byte count.
 [[nodiscard]] AlVal xa_air_h2l_vs_kind_tags() {
-  return al_list("vec", "f64v", "i64v", "f32v", "i32v", "u8v");
+  return al_list("vec", "f64v", "i64v", "f32v", "i32v", "u8v", "str");
 }
 
 /// True for the runtime element-read routines of a typed vector: a completed read proves the stored count
@@ -3727,7 +3731,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// typed `rt_b_*_vec_ref`, "G" negative constant-index `vec-ref` / typed `*-vec-ref`, "V" `h.vec.new`
 /// (root = its result, k = its length).
 [[nodiscard]] AlVal xa_air_h2l_vs_desc(auto op, auto ins, auto subst, auto valtbl, auto blocks) {
-  if (!(al_equal(op, "call.rt") || al_string_eq_at(op, int64_t{0}, "h.vec."))) {
+  if (!(al_equal(op, "call.rt") ||
+    al_equal(op, "h.str.len") ||
+    al_string_eq_at(op, int64_t{0}, "h.vec."))) {
     return nullptr;
   } else {
     const auto args = xa_air_inst_args(ins);
@@ -3742,6 +3748,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         return nullptr;
       } else {
         return al_list("L", r, nullptr);
+      }
+    } else if (al_equal(op, "h.str.len")) {
+      const auto r = al_if(al_is_pair(args), [&]() { return xa_air_h2l_vs_root(al_head(args), subst); }, [&]() { return nullptr; });
+      if (al_is_null(r)) {
+        return nullptr;
+      } else {
+        return al_list("Nstr", r, nullptr);
       }
     } else if (al_equal(op, "h.vec.ref")) {
       if (al_is_pair(args) && al_is_pair(al_tail(args))) {
@@ -4900,7 +4913,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto dsts = xa_air_inst_dsts(ins);
   if (!(al_is_pair(dsts) && al_is_null(al_tail(dsts)))) {
     return nullptr;
-  } else if (al_equal(op, "h.vec.ref") && (xa_list_len(args) == int64_t{2})) {
+  } else if ((al_equal(op, "h.vec.ref") || al_equal(op, "h.str.byte")) &&
+    (xa_list_len(args) == int64_t{2})) {
     return xa_air_h2l_bce_var_read_ops(
       al_nth(int64_t{0}, args),
       al_nth(int64_t{1}, args),

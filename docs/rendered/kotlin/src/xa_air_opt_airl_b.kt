@@ -3935,8 +3935,8 @@ fun xaAirOptLScCheckParam(edges: Any?, j: Any?, pname: Any?, rep: Any?): Any? {
 }
 
 // Inspects one block's parameters for trivial single-pred or loop-invariant SSA definitions; returns (kept mask subst any-drop).
-// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and rejects immutable/const/unique/young reps.
-fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo: Any?, rpoNum: Any?, valtbl: Any?, origBlocks: Any?, keptAcc: Any?, maskAcc: Any?, subst: Any?, anyDrop: Any?): Any? {
+// Path-compresses rep through subst so long trivial chains always resolve in 1 hop, and guards immutable/unique/young reps.
+fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo: Any?, rpoNum: Any?, valtbl: Any?, origBlocks: Any?, mutM: Any?, keptAcc: Any?, maskAcc: Any?, subst: Any?, anyDrop: Any?): Any? {
     if (bparams == null) {
         return listOf(reverse(keptAcc), reverse(maskAcc), subst, anyDrop)
     } else {
@@ -3947,7 +3947,7 @@ fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo
         val vfacts = xaAirVValFacts(pname, valtbl)
         val rootOp = xaWordLScResolveParam(
             pname, pty, pfacts, vfacts, edges, j, bpSet, bRpo, rpoNum, valtbl,
-            origBlocks, subst
+            origBlocks, mutM, subst
         )
         if (rootOp != null) {
             return xaAirOptLScParamsLoop(
@@ -3959,6 +3959,7 @@ fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo
                 rpoNum,
                 valtbl,
                 origBlocks,
+                mutM,
                 keptAcc,
                 Pair(null, maskAcc),
                 (subst + (pname to rootOp)),
@@ -3974,6 +3975,7 @@ fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo
                 rpoNum,
                 valtbl,
                 origBlocks,
+                mutM,
                 Pair(p, keptAcc),
                 Pair(true, maskAcc),
                 subst,
@@ -3984,7 +3986,7 @@ fun xaAirOptLScParamsLoop(bparams: Any?, j: Any?, edges: Any?, bpSet: Any?, bRpo
 }
 
 // Collects all trivial and loop-invariant block parameters across reachable non-entry, non-handler blocks.
-fun xaAirOptLScFindElim(rpo: Any?, blocks: Any?, origBlocks: Any?, inEdgesM: Any?, abnormalM: Any?, rpoNum: Any?, valtbl: Any?, dropM: Any?, newBpM: Any?, subst: Any?): Any? {
+fun xaAirOptLScFindElim(rpo: Any?, blocks: Any?, origBlocks: Any?, inEdgesM: Any?, abnormalM: Any?, rpoNum: Any?, valtbl: Any?, mutM: Any?, dropM: Any?, newBpM: Any?, subst: Any?): Any? {
     if (rpo == null) {
         return listOf(dropM, newBpM, subst)
     } else {
@@ -3996,15 +3998,15 @@ fun xaAirOptLScFindElim(rpo: Any?, blocks: Any?, origBlocks: Any?, inEdgesM: Any
             abnormalM.containsKey(b) ||
             xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler") != null) {
             return xaAirOptLScFindElim(
-                rpo.second, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM,
-                newBpM, subst
+                rpo.second, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM,
+                dropM, newBpM, subst
             )
         } else {
             val edges = inEdgesM[b]
             if (edges == null) {
                 return xaAirOptLScFindElim(
-                    rpo.second, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM,
-                    newBpM, subst
+                    rpo.second, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM,
+                    dropM, newBpM, subst
                 )
             } else {
                 val bpSet = xaAirOptLScBparamSet(bparams, emptyMap())
@@ -4017,6 +4019,7 @@ fun xaAirOptLScFindElim(rpo: Any?, blocks: Any?, origBlocks: Any?, inEdgesM: Any
                     rpoNum,
                     valtbl,
                     origBlocks,
+                    mutM,
                     null,
                     null,
                     subst,
@@ -4024,8 +4027,8 @@ fun xaAirOptLScFindElim(rpo: Any?, blocks: Any?, origBlocks: Any?, inEdgesM: Any
                 )
                 if ((nth(3L, pr)) == null) {
                     return xaAirOptLScFindElim(
-                        rpo.second, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, dropM,
-                        newBpM, subst
+                        rpo.second, blocks, origBlocks, inEdgesM, abnormalM, rpoNum, valtbl, mutM,
+                        dropM, newBpM, subst
                     )
                 } else {
                     return xaAirOptLScFindElim(
@@ -4036,6 +4039,7 @@ fun xaAirOptLScFindElim(rpo: Any?, blocks: Any?, origBlocks: Any?, inEdgesM: Any
                         abnormalM,
                         rpoNum,
                         valtbl,
+                        mutM,
                         (dropM + (xaAirBlkName(blk) to nth(1L, pr))),
                         (newBpM + (b to nth(0L, pr))),
                         nth(2L, pr)
@@ -4396,6 +4400,7 @@ fun xaAirOptLSimpCfgCore(blocks: Any?, origBlocks: Any?, blkidx: Any?, valtbl: A
         val rr1 = if (rw == null) rr else xaAirOptBlksRpoOpt(bs, blkidx, null)
         val rpo1 = rr1.first
         val rn1 = rr1.second
+        val mutM = xaAirOptLScBuildMutSet(origBlocks, inEdgesM, valtbl)
         val el = xaAirOptLScFindElim(
             rpo1,
             bs,
@@ -4404,6 +4409,7 @@ fun xaAirOptLSimpCfgCore(blocks: Any?, origBlocks: Any?, blkidx: Any?, valtbl: A
             abnormalM,
             rn1,
             valtbl,
+            mutM,
             emptyMap(),
             emptyMap(),
             emptyMap()

@@ -2157,18 +2157,14 @@ pub mod acr_quic {
                 if (st == 0) {
                     open_failed(c_ex, ku2)
                 } else if al_truthy(&(reserved_set(None, qtx::kuopenres_b0(res)))) {
-                    if (st == 2) {
-                        fail(c_ex, 10, "reserved header bits set")
-                    } else {
-                        c_ex
-                    }
+                    fail(c_ex, 10, "reserved header bits set")
                 } else if al_truthy(&(quic_pn_window_dup(qspace_rx_ranges(sp2), qspace_rx_floor(sp2), qtx::kuopenres_pn(res)))) {
                     c_ex
                 } else {
                     let up = make_qpacket(qtx::kuopenres_pn(res), qtx::kuopenres_payload(res), qtx::kuopenres_b0(res));
                     let fs = quic_decode_frames(qpacket_payload(up));
                     if fs.is_none() {
-                        c_ex
+                        fail(c_ex, 7, "frame encoding error")
                     } else {
                         let c0 = commit_1rtt_ku(c_ex, sp2, rx, res, st, ku2, now);
                         let sp2b = qconn_sp2(c0);

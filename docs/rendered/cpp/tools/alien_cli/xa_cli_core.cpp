@@ -2965,16 +2965,20 @@ template <typename A = AlVal>
   }
 }
 
-/// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or leading-dash values.
+/// Consume and validate repeatable --link-lib / --link-dir arguments, rejecting empty, control-char, or flag-injecting prefixes.
 [[nodiscard]] XacResult<AlVal> xac_take_link_arg(std::string flag, XacStrList rest, XacOpts opts, std::string key) {
   if (al_list_empty(rest)) {
     return al_cons(nullptr, al_cat("missing value for ", flag));
   } else {
     const auto val = al_head(rest);
+    const auto c0 = al_if((al_len(val) > int64_t{0}), [&]() { return al_at_c<0>(val); }, [&]() { return int64_t{-1}; });
     if ((al_len(val) == int64_t{0}) || xac_has_bad_path_ctrl_p(val)) {
       return al_cons(nullptr, al_cat("invalid ", flag, " value (empty or contains control characters)"));
-    } else if (al_at_c<0>(val) == int64_t{45}) {
+    } else if (c0 == int64_t{45}) {
       return al_cons(nullptr, al_cat("invalid ", flag, " value: ", val, " (leading '-' is forbidden)"));
+    } else if (al_equal(flag, "--link-lib") &&
+      ((c0 == int64_t{47}) || (c0 == int64_t{92}) || (c0 == int64_t{64}))) {
+      return al_cons(nullptr, al_cat("invalid --link-lib value: ", val, " (leading '/', '\\', or '@' is forbidden)"));
     } else {
       const auto prev = al_map_get_or(opts, key, nullptr);
       return xac_parse_args_loop(al_tail(rest), al_put(opts, key, al_cons(val, prev)));

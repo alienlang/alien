@@ -2259,42 +2259,42 @@ def xac_apple_symlink_p(path: str) -> bool:
     lst = xac_try_lstat(path)
     return (al_bool((not (lst is None))) and al_bool(al_num_eq((nth(2, lst) & 61440), 40960)))
 
-# Run `dsymutil <dest> -o <dest>.dSYM.tmp.<ns>` while `staged-obj` still exists, refuse pre-existing
-# `<dest>.dSYM` symlinks, atomically publish only on success, and clean up `dest` + partial bundle on failure.
+# Run `dsymutil` into private `tmp-dir` while `staged-obj` exists, guard leading-`-` paths and symlinks, and publish atomically.
 # local
 # !caps: (!io !fs !exec !try)
 def xac_finish_apple_dsym(opts: XacOpts, dsymutil: str, dest: str, staged_obj: str, tmp_dir: str, emit_ok: bool, will_run: bool, tmp_link: bool, bname: str, lerr: str, t0: int) -> int:
     dsym_out = (dest + ".dSYM")
-    staged_dsym = (dsym_out + ".tmp." + str(sys_time_ns()))
+    staged_dsym = xac_path_join(tmp_dir, "out.dSYM")
+    dest_arg = (("./" + dest) if ((al_len(dest) > 0) and al_num_eq(al_at(dest, 0), 45)) else dest)
     if al_truthy(xac_apple_symlink_p(dsym_out)):
         xac_safe_unlink(staged_obj)
         xac_rm_temp_dir(tmp_dir)
         xac_safe_unlink(dest)
         return xac_err_opts(opts, "compile", ("refusing symlinked dSYM output: " + dsym_out), 1, t0)
     else:
-        dex = sys_exec([dsymutil, dest, "-o", staged_dsym], "")
+        dex = sys_exec([dsymutil, dest_arg, "-o", staged_dsym], "")
         drc = nth(0, dex)
         dout = nth(1, dex)
         derr = nth(2, dex)
         xac_safe_unlink(staged_obj)
-        xac_rm_temp_dir(tmp_dir)
         if (not al_num_eq(drc, 0)):
-            xac_rm_temp_dir(staged_dsym)
+            xac_rm_temp_dir(tmp_dir)
             xac_safe_unlink(dest)
             return xac_emit_build_fail(opts, dout, derr, drc, "dsymutil failed", t0)
         elif (xac_try_stat(staged_dsym) is None):
-            xac_rm_temp_dir(staged_dsym)
+            xac_rm_temp_dir(tmp_dir)
             xac_safe_unlink(dest)
             return xac_err_opts(opts, "compile", ("dsymutil did not produce expected bundle: " + dsym_out), 1, t0)
         elif al_truthy(xac_apple_symlink_p(dsym_out)):
-            xac_rm_temp_dir(staged_dsym)
+            xac_rm_temp_dir(tmp_dir)
             xac_safe_unlink(dest)
             return xac_err_opts(opts, "compile", ("refusing symlinked dSYM output: " + dsym_out), 1, t0)
         else:
             if (not (xac_try_lstat(dsym_out) is None)):
                 xac_rm_temp_dir(dsym_out)
-            if (not al_truthy(sys_rename(staged_dsym, dsym_out))):
-                xac_rm_temp_dir(staged_dsym)
+            pub_ok = sys_rename(staged_dsym, dsym_out)
+            xac_rm_temp_dir(tmp_dir)
+            if (not al_truthy(pub_ok)):
                 xac_safe_unlink(dest)
                 return xac_err_opts(opts, "compile", ("could not publish dSYM bundle: " + dsym_out), 1, t0)
             else:

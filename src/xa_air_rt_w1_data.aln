@@ -1911,14 +1911,16 @@
             (ret s)))
         (portable (ret 0))))
 
-    ;; SSE2 byte-range equality returning 1/0: checks pointer equality, 32-byte unrolled loop for n >= 32 (tail first),
-    ;; two 16-byte blocks for 16..31B, and branchless overlapping 8/4/2/1-byte compares below 16B. Reads stay in [0, n).
+    ;; SIMD byte-range equality returning 1/0: dispatches n >= 64 to AVX2 256B/iter (`rt_w1x_eq_bytes_avx`) when
+    ;; available, else 32-byte unrolled SSE2 for n >= 32 (tail first), two 16B blocks for 16..31B, and word loads < 16B.
     (routine "rt_w1x_eq_bytes" ((pa i64) (n i64) (pb i64) (lb i64)) -> (i64)
       (attrs noguard)
       (impl
         (x86-64
           (if (!= n lb) (ret 0))
           (if (== pa pb) (ret 1))
+          (if (and (>= n 64) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+            (tailcall "rt_w1x_eq_bytes_avx" pa pb n))
           (if (>= n 16)
             (let ((a ptr (i64->ptr pa))
                   (b ptr (i64->ptr pb)))

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 137 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1178,28 +1178,137 @@ function xaAirH2lBoxI64Idx(idxOp, st) {
 }
 
 /**
- * Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`
- * with zero extra blocks when known plain subtag-104 vec + proven in-bounds constant index, skipping tag-5
- * checks when `known-vec`, trapping `bounds` directly for known-nonneg constant OOB, and omitting cold
- * `rt_b_vec_ref` when unreachable).
+ * True when `idx-op` is a proven non-negative fixnum (constant `>= 0` or `(range lo hi)` fact with `lo >= 0`),
+ * so any OOB `vec-ref` on plain subtag-104 `vec` is always a fatal `bounds` trap with zero `rt_b_vec_ref` call.
  */
-function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, knownVecNew, knownVec, constK, dst, st) {
-  const inb = (((!(constK === null)) || (!al_truthy(isI64Idx))) ? xaAirH2lVsInbP(dst, st) : null);
+// local
+function xaAirH2lFactsNonnegP(fs) {
+  if ((fs === null)) {
+    return null;
+  } else if ((pairp(head(fs)) &&
+    al_equal(al_str(head(head(fs))), "range") &&
+    pairp(tail(head(fs))) &&
+    numberp(nth(1n, head(fs))) &&
+    (!(f64p(nth(1n, head(fs))))) &&
+    (nth(1n, head(fs)) >= 0n))) {
+    return true;
+  } else {
+    return xaAirH2lFactsNonnegP(tail(fs));
+  }
+}
+
+/**
+ * If `v-op` is defined by `(h.const (data NAME))` referencing a static subtag-104 `vec` literal in `data-map`,
+ * returns `(cons vlen all-fix-p)`, else nil.
+ */
+// local
+function xaAirH2lConstVecInfo(vOp, valtbl, blocks, st) {
+  if ((!(al_eq(xaAirVOpTag(vOp), sym("var"))))) {
+    return null;
+  } else {
+    const ve = xaAirVValEntry(xaAirVOpArg1(vOp), valtbl);
+    if (((ve === null) || (!(al_equal(al_str(nth(5n, ve)), "h.const"))))) {
+      return null;
+    } else {
+      const ins = xaAirVInstAt(xaAirBlkInsts(al_vec_ref(blocks, nth(3n, ve))), nth(4n, ve));
+      const args = xaAirInstArgs(ins);
+      if ((!(pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-data"))))) {
+        return null;
+      } else {
+        const dn = al_str(xaAirVOpArg1(head(args)));
+        const dm = xaAirH2lStDkmap(st);
+        const vl = xaSbGetVal(("$vl:" + dn), dm);
+        if ((vl === null)) {
+          return null;
+        } else {
+          return cons(vl, al_bool((!(xaSbGetVal(("$vf:" + dn), dm) === null))));
+        }
+      }
+    }
+  }
+}
+
+/** True when `idx-op` is produced by `h.str.byte` (always a fixnum byte in `0..255`). */
+// local
+function xaAirH2lStrByteIdxP(idxOp, valtbl) {
+  return (
+    al_eq(xaAirVOpTag(idxOp), sym("var"))
+      ? (() => {
+        const ve = xaAirVValEntry(xaAirVOpArg1(idxOp), valtbl);
+        return (al_bool((!(ve === null))) && al_equal(al_str(nth(5n, ve)), "h.str.byte"));
+      })()
+      : null
+  );
+}
+
+/** True when `idx-op` carries a proven non-negative range fact, is produced by `h.str.byte`, or is a non-negative const. */
+// local
+function xaAirH2lIdxNonnegP(idxOp, constK, valtbl) {
+  return (
+    (!(constK === null))
+      ? true
+      : al_or(
+        xaAirH2lStrByteIdxP(idxOp, valtbl),
+        () => (
+          al_eq(xaAirVOpTag(idxOp), sym("var"))
+            ? xaAirH2lFactsNonnegP(xaAirVValFacts(xaAirVOpArg1(idxOp), valtbl))
+            : null
+        )
+      )
+  );
+}
+
+/**
+ * Lower `h.vec.ref` into inline tag/subtag/bounds checks and `l.load`/`l.loadx` (emitting a single `l.load`/`l.loadx`
+ * with zero extra blocks when known plain subtag-104 vec + proven in-bounds index, skipping tag-5 checks when
+ * `known-vec`, trapping `bounds` directly for proven non-negative OOB, and omitting cold `rt_b_vec_ref` when unreachable).
+ */
+function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, nonnegIdx, knownVecNew, knownVec, constK, cviInb, cviFix, dst, st) {
+  const inb = (
+    al_truthy(cviInb)
+      ? cviInb
+      : (((!(constK === null)) || (!al_truthy(isI64Idx))) ? xaAirH2lVsInbP(dst, st) : null)
+  );
+  const efacts = (al_truthy(cviFix) ? ["fix"] : null);
   if ((al_truthy(knownVecNew) && al_truthy(inb) && (!(constK === null)))) {
-    return xaAirH2lEmitDst(
-      dst,
-      "val",
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
       "l.load",
       [[sym("imm-type"), "val"], vOp, [sym("imm-i"), (11n + (8n * constK))]],
+      efacts,
       null,
       st
+    );
+  } else if ((al_truthy(knownVecNew) && al_truthy(inb) && (al_truthy(isI64Idx) || al_truthy(knownFixIdx)))) {
+    const uir = (
+      al_truthy(isI64Idx)
+        ? cons(idxOp, st)
+        : (() => {
+          const wir = xaAirH2lEmitFresh("i64", "l.val.bits", [idxOp], st);
+          return cons([sym("var"), head(wir)], tail(wir));
+        })()
+    );
+    return xaAirH2lEmitFacts(
+      [[dst, "val"]],
+      "l.loadx",
+      [
+        [sym("imm-type"), "val"],
+        vOp,
+        head(uir),
+        [sym("imm-i"), (al_truthy(isI64Idx) ? 8n : 1n)],
+        [sym("imm-i"), 11n]
+      ],
+      efacts,
+      null,
+      tail(uir)
     );
   } else {
     const src = xaAirH2lStSrc(st);
     const hasConstK = al_bool((!(constK === null)));
     const idxKnown = (al_truthy(isI64Idx) ? isI64Idx : (al_truthy(knownFixIdx) ? knownFixIdx : hasConstK));
+    const nnTrap = (al_truthy(nonnegIdx) ? idxKnown : null);
     const noSblk = al_or(
-      (al_truthy(knownVecNew) ? hasConstK : null),
+      (al_truthy(knownVecNew) ? nnTrap : null),
       () => (al_truthy(knownVec) ? (al_truthy(hasConstK) ? al_bool((constK === 0n)) : null) : null)
     );
     const brf = xaAirH2lFreshBlk(st);
@@ -1304,7 +1413,7 @@ function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, knownVecNew, know
           );
           const bndr = xaAirH2lEmitFresh("b1", "l.ult", [uiOp, [sym("var"), head(lr)]], tail(lr));
           const st5 = (
-            al_truthy(hasConstK)
+            al_truthy(nnTrap)
               ? (() => {
                 const brt = xaAirH2lEnsureTypeTrapBlk("bounds", src, tail(bndr));
                 const tblk = head(brt);
@@ -1348,7 +1457,7 @@ function xaAirH2lEmitVecRef(vOp, idxOp, isI64Idx, knownFixIdx, knownVecNew, know
           return xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(svr)], src), tail(svr));
         })()
     );
-    return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st9);
+    return xaAirH2lOpenBlk(jblk, [[dst, "val", efacts]], null, st9);
   }
 }
 
@@ -3393,7 +3502,12 @@ function xaAirH2lLowerVecRefOp(origArgs, args, valtbl, blocks, st0, kmap, dst, h
   const isI64 = al_equal(xaAirVOpType(nth(1n, args), valtbl), "i64");
   const bConst = (al_truthy(isI64) ? null : xaAirH2lConstFixnum(nth(1n, args), valtbl, blocks));
   const kfix1 = ((!(bConst === null)) ? true : xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks));
-  const kvn = al_or(xaAirH2lKnownVecNewP(nth(0n, args), valtbl), () => xaAirH2lVsPlainP(dst, st0));
+  const cvi = xaAirH2lConstVecInfo(nth(0n, args), valtbl, blocks, st0);
+  const kvn = (
+    (!(cvi === null))
+      ? true
+      : al_or(xaAirH2lKnownVecNewP(nth(0n, args), valtbl), () => xaAirH2lVsPlainP(dst, st0))
+  );
   const kv = (
     al_truthy(kvn)
       ? kvn
@@ -3411,7 +3525,18 @@ function xaAirH2lLowerVecRefOp(origArgs, args, valtbl, blocks, st0, kmap, dst, h
   );
   const ck0 = xaAirH2lConstNonnegIdx(nth(1n, args), isI64, bConst, 268435454n);
   const ck = ((ck0 === null) ? xaAirH2lVsNegk(dst, st0) : ck0);
-  return xaAirH2lEmitVecRef(nth(0n, args), nth(1n, args), isI64, kfix1, kvn, kv, ck, dst, st0);
+  const nn = xaAirH2lIdxNonnegP(nth(1n, args), ck, valtbl);
+  const cviInb = (
+    (!(cvi === null))
+      ? (
+        ((!(ck === null)) && (ck < head(cvi)))
+          ? true
+          : (al_truthy(xaAirH2lStrByteIdxP(nth(1n, args), valtbl)) ? al_bool((head(cvi) >= 256n)) : null)
+      )
+      : null
+  );
+  const cviFix = ((!(cvi === null)) ? tail(cvi) : null);
+  return xaAirH2lEmitVecRef(nth(0n, args), nth(1n, args), isI64, kfix1, nn, kvn, kv, ck, cviInb, cviFix, dst, st0);
 }
 
 /** Use a known string kind to omit the redundant length guard. */
@@ -3735,7 +3860,19 @@ function xaAirH2lLowerRtAt(ins, dsts, origArgs, args, facts, src, attrs, valtbl,
   if (al_truthy(ks)) {
     return xaAirH2lEmitStrByte(a0, a1, null, true, kf2, ck, dst, st0);
   } else if (al_truthy(kv)) {
-    return xaAirH2lEmitVecRef(a0, a1, null, kf2, kvn, true, ck, dst, st0);
+    const cvi = xaAirH2lConstVecInfo(a0, valtbl, blocks, st0);
+    const kvn1 = (al_truthy(kvn) ? kvn : al_bool((!(cvi === null))));
+    const cviInb = (
+      (!(cvi === null))
+        ? (
+          ((!(ck === null)) && (ck < head(cvi)))
+            ? true
+            : (al_truthy(xaAirH2lStrByteIdxP(a1, valtbl)) ? al_bool((head(cvi) >= 256n)) : null)
+        )
+        : null
+    );
+    const cviFix = ((!(cvi === null)) ? tail(cvi) : null);
+    return xaAirH2lEmitVecRef(a0, a1, null, kf2, xaAirH2lIdxNonnegP(a1, ck, valtbl), kvn1, true, ck, cviInb, cviFix, dst, st0);
   } else if ((al_eq(xaAirVOpTag(a0), sym("var")) &&
     al_eq(xaAirVOpTag(a1), sym("var")) &&
     (!(dst === null)) &&

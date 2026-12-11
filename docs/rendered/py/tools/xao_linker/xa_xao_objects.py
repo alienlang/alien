@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 255 fns, 0 structs | 41 effectful]
-# effects: sys-exec=9, spawn=1
+# [Alien pure view (python) | 256 fns, 0 structs | 42 effectful]
+# effects: sys-exec=10, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1650,7 +1650,7 @@ def xal_encode_xao2(obj: list[Any]) -> str:
         )
     )
 
-# Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
+# Return the next packed BTBL/EXPORT field offset, or -1 for truncated or out-of-bounds data.
 def xal_btbl_field_end(bin: str, pos: int, n: int, clen: int, need: int) -> int:
     p1 = al_wrap((pos + 4))
     if (p1 > n):
@@ -1662,11 +1662,11 @@ def xal_btbl_field_end(bin: str, pos: int, n: int, clen: int, need: int) -> int:
             if (p2 > n):
                 return -1
             else:
-                end = al_wrap((p2 + bytes_u32_at(bin, p1)))
-                if (end <= n):
-                    return end
-                else:
+                slen = bytes_u32_at(bin, p1)
+                if ((slen > 268435456) or (slen > al_wrap((n - p2)))):
                     return -1
+                else:
+                    return al_wrap((p2 + slen))
         elif (al_wrap((off + need)) <= clen):
             return p1
         else:
@@ -1771,19 +1771,91 @@ def xal_validate_defs_bin(bin: str, pos: int, end: int, max_off: int) -> bool:
         else:
             return xal_validate_defs_bin(bin, al_wrap((al_wrap((pos + 8)) + slen)), end, max_off)
 
-# Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+# Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`), returning entry count or -1 if malformed.
 # local
-def xal_validate_syms_bin(bin: str, pos: int, end: int) -> bool:
+def xal_count_syms_bin(bin: str, pos: int, end: int, cnt: int) -> int:
+    if (pos >= end):
+        if al_num_eq(pos, end):
+            return cnt
+        else:
+            return -1
+    elif (al_wrap((pos + 4)) > end):
+        return -1
+    else:
+        slen = bytes_u32_at(bin, pos)
+        if ((slen > 268435456) or (slen > al_wrap((end - al_wrap((pos + 4)))))):
+            return -1
+        else:
+            return xal_count_syms_bin(bin, al_wrap((al_wrap((pos + 4)) + slen)), end, al_wrap((cnt + 1)))
+
+# Validate packed EXPORT records (`[u32 fnlen, fn, clo-field, cstr-field, u32 arity]*`) and local .cdata bounds.
+# local
+def xal_validate_exports_bin(bin: str, pos: int, end: int, clen: int) -> bool:
     if (pos >= end):
         return al_bool(al_num_eq(pos, end))
     elif (al_wrap((pos + 4)) > end):
         return None
     else:
-        slen = bytes_u32_at(bin, pos)
-        if ((slen > 268435456) or (slen > al_wrap((end - al_wrap((pos + 4)))))):
+        fnlen = bytes_u32_at(bin, pos)
+        if ((fnlen > 268435456) or (fnlen > al_wrap((end - al_wrap((pos + 4)))))):
             return None
         else:
-            return xal_validate_syms_bin(bin, al_wrap((al_wrap((pos + 4)) + slen)), end)
+            p1 = al_wrap((al_wrap((pos + 4)) + fnlen))
+            p2 = xal_btbl_field_end(bin, p1, end, clen, 16)
+            if (p2 < 0):
+                return None
+            else:
+                p3 = xal_btbl_field_end(bin, p2, end, clen, 8)
+                return (
+                    (
+                        xal_validate_exports_bin(bin, al_wrap((p3 + 4)), end, clen)
+                        if (al_wrap((p3 + 4)) <= end)
+                        else None
+                    )
+                    if (p3 >= 0)
+                    else None
+                )
+
+# Validate packed relocation records (`[u32 off, u32 tc]*`): patch site bounds, local section bounds, and ext sym index.
+# local
+def xal_validate_rels_bin(bin: str, pos: int, end: int, sec_lens: list[int], nsyms: int, is_text: bool, is_a64: bool) -> bool:
+    if (pos >= end):
+        return al_bool(al_num_eq(pos, end))
+    elif (al_wrap((pos + 8)) > end):
+        return None
+    else:
+        raw_off = bytes_u32_at(bin, pos)
+        tc = bytes_u32_at(bin, al_wrap((pos + 4)))
+        site_ok = ((
+            lambda kind:
+                (
+                    lambda off:
+                        (
+                            lambda sz:
+                                (
+                                    al_bool((kind <= 3)) and
+                                    (
+                                        (al_bool(al_num_eq(kind, 3)) or al_bool(al_num_eq((off & 3), 0))) and
+                                        al_bool((al_wrap((off + sz)) <= al_at(sec_lens, 0)))
+                                    )
+                                )
+                        )((8 if (kind >= 2) else 4))
+                )((raw_off & 536870911))
+        )((raw_off >> 29)) if (al_truthy(is_text) and al_truthy(is_a64)) else (al_bool((al_wrap((raw_off + 4)) <= al_at(sec_lens, 0))) if al_truthy(is_text) else al_bool((al_wrap((raw_off + 8)) <= al_at(sec_lens, 3)))))
+        tgt_ok = (
+            al_bool(((tc & 536870911) <= al_at(sec_lens, ((tc >> 29) & 3))))
+            if (tc >= 2147483648)
+            else al_bool((tc < nsyms))
+        )
+        return (
+            (
+                xal_validate_rels_bin(bin, al_wrap((pos + 8)), end, sec_lens, nsyms, is_text, is_a64)
+                if al_truthy(tgt_ok)
+                else None
+            )
+            if al_truthy(site_ok)
+            else None
+        )
 
 # Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
 # local
@@ -1822,6 +1894,8 @@ def xal_decode_xao2(raw: str):
         l_cr = al_wrap((al_at(pv, 12) - al_at(pv, 11)))
         ute_raw = bytes_u32_at(raw, al_wrap((hdr - 4)))
         ute = (None if al_num_eq(ute_raw, 4294967295) else ute_raw)
+        nsyms = xal_count_syms_bin(raw, al_at(pv, 12), al_at(pv, 13), 0)
+        sec_lens = [l_tb, l_gb, l_mb, l_cb]
         if (not al_num_eq((flags & -32), 0)):
             raise RuntimeError("Malformed XAO7 flags")
         elif al_num_eq(l_id, 0):
@@ -1835,11 +1909,14 @@ def xal_decode_xao2(raw: str):
         elif ((not (ute is None)) and
             ((ute < 0) or (ute > l_tb) or (al_truthy(is_a64) and (not al_num_eq((ute & 3), 0))))):
             raise RuntimeError("Malformed XAO7 user_text_end")
-        elif (not (al_truthy(xal_validate_defs_bin(raw, al_at(pv, 6), al_at(pv, 7), l_tb)) and
+        elif (not ((nsyms >= 0) and
+            al_truthy(xal_validate_defs_bin(raw, al_at(pv, 6), al_at(pv, 7), l_tb)) and
             al_truthy(xal_validate_defs_bin(raw, al_at(pv, 7), al_at(pv, 8), l_gb)) and
             al_truthy(xal_validate_defs_bin(raw, al_at(pv, 8), al_at(pv, 9), l_mb)) and
             al_truthy(xal_validate_defs_bin(raw, al_at(pv, 9), al_at(pv, 10), l_cb)) and
-            al_truthy(xal_validate_syms_bin(raw, al_at(pv, 12), al_at(pv, 13))) and
+            al_truthy(xal_validate_rels_bin(raw, al_at(pv, 10), al_at(pv, 11), sec_lens, nsyms, True, is_a64)) and
+            al_truthy(xal_validate_rels_bin(raw, al_at(pv, 11), al_at(pv, 12), sec_lens, nsyms, None, is_a64)) and
+            al_truthy(xal_validate_exports_bin(raw, al_at(pv, 13), al_at(pv, 14), l_cb)) and
             al_truthy(xal_validate_defs_bin(raw, al_at(pv, 14), al_at(pv, 15), -1)) and
             al_truthy(xal_validate_u64_tbl_bin(raw, al_at(pv, 15), al_at(pv, 16))) and
             al_truthy(xal_validate_u64_tbl_bin(raw, al_at(pv, 16), al_at(pv, 17))) and
@@ -2745,7 +2822,7 @@ def xal_macho_find_symtab(bs: str, off: int, rem: int, n: int) -> Any:
 
 # Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
 # local
-def xal_macho_collect_ext_syms(bs: str, symoff: int, i: int, nsyms: int, stroff: int, strsize: int, n: int, acc: XalStrList) -> XalStrList:
+def xal_macho_collect_ext_syms(bs: str, symoff: int, i: int, nsyms: int, stroff: int, strlim: int, n: int, acc: XalStrList) -> XalStrList:
     if (i >= nsyms):
         return acc
     else:
@@ -2755,53 +2832,28 @@ def xal_macho_collect_ext_syms(bs: str, symoff: int, i: int, nsyms: int, stroff:
         else:
             strx = xal_u32_le(bs, eoff)
             ntype = al_at(bs, al_wrap((eoff + 4)))
-            if (al_num_eq(ntype, 15) and (strx > 0) and (strx < strsize) and (al_wrap((stroff + strx)) < n)):
+            if (al_num_eq(ntype, 15) and (strx > 0) and (al_wrap((stroff + strx)) < strlim)):
                 s0 = al_wrap((stroff + strx))
-                lim = (al_wrap((stroff + strsize)) if (al_wrap((stroff + strsize)) < n) else n)
-                nul = bytes_find_byte(bs, s0, 0)
-                s1 = (nul if ((nul >= s0) and (nul <= lim)) else lim)
+                nul = bytes_find_byte_in(bs, s0, strlim, 0)
+                s1 = (nul if (nul >= s0) else strlim)
                 nm = al_sub(bs, s0, s1)
-                return xal_macho_collect_ext_syms(bs, symoff, al_wrap((i + 1)), nsyms, stroff, strsize, n, (cons(nm, acc) if (al_len(nm) > 0) else acc))
+                return xal_macho_collect_ext_syms(bs, symoff, al_wrap((i + 1)), nsyms, stroff, strlim, n, (cons(nm, acc) if (al_len(nm) > 0) else acc))
             else:
-                return xal_macho_collect_ext_syms(bs, symoff, al_wrap((i + 1)), nsyms, stroff, strsize, n, acc)
+                return xal_macho_collect_ext_syms(bs, symoff, al_wrap((i + 1)), nsyms, stroff, strlim, n, acc)
 
-# Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+# Tail-recursively deduplicate adjacent repeats from an already-sorted string list.
 # local
-def xal_str_lt_loop(a: str, b: str, i: int, na: int, nb: int) -> bool:
-    if ((i >= na) and (i >= nb)):
-        return None
-    elif (i >= na):
-        return True
-    elif (i >= nb):
-        return None
-    elif (al_at(a, i) < al_at(b, i)):
-        return True
-    elif (al_at(a, i) > al_at(b, i)):
-        return None
-    else:
-        return xal_str_lt_loop(a, b, al_wrap((i + 1)), na, nb)
-
-# Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
-# local
-def xal_str_insert_sorted(x: str, xs: XalStrList) -> XalStrList:
+def xal_dedup_sorted_strs(xs: XalStrList, prev: Any, acc: XalStrList) -> XalStrList:
     if (xs is None):
-        return [x]
-    elif al_equal(x, head(xs)):
-        return xs
-    elif al_truthy(xal_str_lt_loop(x, head(xs), 0, al_len(x), al_len(head(xs)))):
-        return cons(x, xs)
+        return reverse(acc)
     else:
-        return cons(head(xs), xal_str_insert_sorted(x, tail(xs)))
+        x = head(xs)
+        if (stringp(prev) and al_equal(x, prev)):
+            return xal_dedup_sorted_strs(tail(xs), prev, acc)
+        else:
+            return xal_dedup_sorted_strs(tail(xs), x, cons(x, acc))
 
-# Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
-# local
-def xal_str_sort_loop(xs: XalStrList, acc: XalStrList) -> XalStrList:
-    if (xs is None):
-        return acc
-    else:
-        return xal_str_sort_loop(tail(xs), xal_str_insert_sorted(head(xs), acc))
-
-# Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+# Extract sorted, deduplicated external defined symbol names from a Mach-O 64-bit object file in O(N log N).
 # local
 def xal_macho_ext_syms(bs: str) -> XalStrList:
     n = al_len(bs)
@@ -2810,7 +2862,14 @@ def xal_macho_ext_syms(bs: str) -> XalStrList:
     if (st is None):
         return None
     else:
-        return xal_str_sort_loop(xal_macho_collect_ext_syms(bs, al_at(st, 0), 0, al_at(st, 1), al_at(st, 2), al_at(st, 3), n, None), None)
+        stroff = al_at(st, 2)
+        strsize = al_at(st, 3)
+        strlim = (
+            n
+            if ((stroff < 0) or (stroff > n))
+            else (lambda e: (e if (e < n) else n))(al_wrap((stroff + strsize)))
+        )
+        return xal_dedup_sorted_strs(xal_sort_str_list(xal_macho_collect_ext_syms(bs, al_at(st, 0), 0, al_at(st, 1), stroff, strlim, n, None)), None, None)
 
 # Right-pad ASCII string `s` with spaces to exact width `w` for deterministic BSD `ar` headers.
 # local
@@ -3326,9 +3385,14 @@ def xal_macho_ensure_obj(topo_idxs: list[int], fvec: list[Any], ordered_hashes: 
                         else:
                             dig = xal_sha256_hex(("MACHO-OBJ-V2\n" + okey + "\n" + bs))
                             tmp_sha = (sha_path + ".tmp." + tmp_tag)
+                            ch_ok = al_bool(al_num_eq(head(sys_exec(["/bin/chmod", "0600", tmp_obj], "")), 0))
                             pub_ok = (
-                                (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_obj, obj_path)) else None)
-                                if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                                (
+                                    (sys_rename(tmp_sha, sha_path) if al_truthy(sys_rename(tmp_obj, obj_path)) else None)
+                                    if al_truthy(bytes_write_file(dig, tmp_sha, 384))
+                                    else None
+                                )
+                                if al_truthy(ch_ok)
                                 else None
                             )
                             if al_truthy(pub_ok):
@@ -3550,6 +3614,40 @@ def xal_darwin_link_dbg(out_path: str, obj_bytes: str, stage_info: Any) -> Any:
                 xal_rm_empty_stage(staging)
             return err
 
+# Link a cached non-debug Mach-O arm64 `.o` on macOS into a private staging dir and atomically rename to `out-path`.
+# local
+# !caps: (!io !fs !exec !try)
+def xal_darwin_link_plain(out_path: str, obj_path: str, stage_info: Any) -> Any:
+    base = xal_path_basename(out_path)
+    if (al_equal(base, "") or al_equal(base, ".") or al_equal(base, "..")):
+        return ("Invalid Darwin output path: " + out_path)
+    elif al_truthy(xal_lstat_symlink_p(out_path)):
+        return ("Refusing symlinked Darwin output: " + out_path)
+    else:
+        have_stage = (al_eq(al_at(stage_info, 0), sym("stage")) if al_truthy(stage_info) else None)
+        st_res = (
+            cons(al_at(stage_info, 1), None)
+            if al_truthy(have_stage)
+            else (lambda d, e: cons(d, e))(*(xal_output_staging(out_path)))
+        )
+        staging = head(st_res)
+        serr = tail(st_res)
+        if al_truthy(serr):
+            return serr
+        else:
+            odir = xal_path_dirname(staging)
+            staged_exe = xal_path_join(staging, base)
+            out_dst = xal_path_join(odir, base)
+            lx = sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", staged_exe], "")
+            err = (("clang arm64 link failed: " + nth(2, lx)) if (not al_num_eq(head(lx), 0)) else (("Refusing symlinked Darwin output: " + out_dst) if al_truthy(xal_lstat_symlink_p(out_dst)) else (("Cannot publish Darwin executable: " + out_dst) if (not al_truthy(sys_rename(staged_exe, out_dst))) else None)))
+            if al_truthy(err):
+                xal_rm_temp_dir(staging)
+            elif al_truthy(have_stage):
+                None
+            else:
+                xal_rm_empty_stage(staging)
+            return err
+
 # Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
 # Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
 # Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
@@ -3607,10 +3705,7 @@ def xal_build_macho_manifest(manifest_path: str, out_path: str, compiler: list[A
                     else:
                         comp_ns = al_wrap((sys_time_ns() - t_comp0))
                         t_lnk0 = sys_time_ns()
-                        link_err = (xal_darwin_link_dbg(out_path, obj_bytes, stage_info) if (al_truthy(use_darwin_ld) and al_truthy(dbg_p)) else ((
-                            lambda lx:
-                                (None if al_num_eq(head(lx), 0) else ("clang arm64 link failed: " + nth(2, lx)))
-                        )(sys_exec(["clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path], "")) if al_truthy(use_darwin_ld) else (
+                        link_err = (xal_darwin_link_dbg(out_path, obj_bytes, stage_info) if (al_truthy(use_darwin_ld) and al_truthy(dbg_p)) else (xal_darwin_link_plain(out_path, obj_path, stage_info) if al_truthy(use_darwin_ld) else (
                             lambda ar_bytes:
                                 (
                                     lambda plan_json:

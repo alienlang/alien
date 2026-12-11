@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 97 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_sub_p/2, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5]).
+-export([xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_pt_cbr_scan/7, xa_air_opt_l_cbr_want_names/3, xa_air_opt_l_cbr_single_slots_p/3, xa_air_opt_l_cbr_collect/4, xa_air_opt_l_pt_cbr_maps/2, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_l_sbpos_rt_gated_p/1, xa_air_opt_l_sbpos_rt_pure_p/1, xa_air_opt_l_sbpos_safe_op_p/1, xa_air_opt_l_sbpos_tc_sb_p/3, xa_air_opt_l_sbpos_var_imm/2, xa_air_opt_l_sbpos_gt0_var/2, xa_air_opt_l_sbpos_nth_var_name/2, xa_air_opt_l_sbpos_maybe_put/2, xa_air_opt_l_sbpos_rt_nz_args/4, xa_air_opt_l_sbpos_rt_fix_ret_p/1, xa_air_opt_l_sbpos_op_is_fix_p/3, xa_air_opt_l_sbpos_def_adds_fix_p/3, xa_air_opt_l_sbpos_init_fix_v_params/2, xa_air_opt_l_sbpos_prescan_rpo/9, xa_air_opt_l_sbpos_map_inter_loop/3, xa_air_opt_l_sbpos_sub_p/2, xa_air_opt_l_sbpos_map_inter/2, xa_air_opt_l_sbpos_map_eq_p/2, xa_air_opt_l_sbpos_bot/0, xa_air_opt_l_sbpos_meet/2, xa_air_opt_l_sbpos_state_eq_p/2, xa_air_opt_l_sbpos_xfer_insts/11, xa_air_opt_l_sbpos_del_params/2, xa_air_opt_l_sbpos_bind_params_loop/4, xa_air_opt_l_sbpos_with_edge_params/3, xa_air_opt_l_sbpos_clear_edge_params/2, xa_air_opt_l_sbpos_br_arm_state/6, xa_air_opt_l_sbpos_meet_sw_edges/7, xa_air_opt_l_sbpos_meet_pred_edges/7, xa_air_opt_l_sbpos_meet_preds/8, xa_air_opt_l_sbpos_bot_init/1, xa_air_opt_l_sbpos_fixpoint/10, xa_air_opt_l_sbpos_pos_proven_p/6, xa_air_opt_l_sbpos_rw_insts/13, xa_air_opt_l_sbpos_rw_rpo/6, xa_air_opt_l_build_blkidx/4, xa_air_opt_l_append_blks/5, xa_air_opt_l_sbpos_ops_use2_p/3, xa_air_opt_l_sbpos_ssa_clash_p/7, xa_air_opt_l_sbpos_used_other_p/6, xa_air_opt_l_sbpos_is_sbtrap_blk_p/2, xa_air_opt_l_sbpos_pred_sb_mix/8, xa_air_opt_l_sbpos_mk_pre_params/5, xa_air_opt_l_sbpos_redir_preds/8, xa_air_opt_l_sb_pos_core/5, xa_air_opt_l_sc_build_mut_set/3, xa_air_opt_l_sc_imm_ok_p/6]).
 
 %% Allocation Coalescing (straight-line barrier-free runs, total <= YOUNG_MAX=32768)
 %% Extracts the constant 8-byte-aligned size (8..YOUNG_MAX) of an l.alloc eligible for coalescing, or -1.
@@ -3126,6 +3126,136 @@ xa_air_opt_l_sb_pos_core(Blocks, Blkidx, RrOpt, HasHnd, HasHcase) ->
                                     end
                             end
                     end
+            end
+    end.
+
+%% Find 0-based parameter slot index of `pname` in `bparams`, or -1 if absent.
+% local
+xa_air_opt_l_sc_param_pos(Bparams, Pname, J) ->
+    case (Bparams =:= nil orelse Bparams =:= []) of
+        true -> -1;
+        false -> case (xa_air_v_param_name(al_car(Bparams)) =:= Pname) of
+            true -> J;
+            false -> xa_air_opt_l_sc_param_pos(al_cdr(Bparams), Pname, al_wrap((J + 1)))
+        end
+    end.
+
+%% Push every incoming `'var` argument at slot `j` across `edges` onto `(wl . m)` when not yet visited.
+% local
+xa_air_opt_l_sc_push_edges(Edges, J, Wl, M) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> al_cons(Wl, M);
+        false ->
+            Ea = al_car(Edges),
+            Arg = case (J < xa_list_len(Ea)) of
+                true -> al_nth(J, Ea);
+                false -> nil
+            end,
+            case ((not (Arg =:= nil orelse Arg =:= [])) andalso (xa_air_v_op_tag(Arg) =:= var)) of
+                true ->
+                    An = xa_air_v_op_arg1(Arg),
+                    case maps:is_key(An, M) of
+                        true -> xa_air_opt_l_sc_push_edges(al_cdr(Edges), J, Wl, M);
+                        false -> xa_air_opt_l_sc_push_edges(al_cdr(Edges), J, al_cons(An, Wl), al_put(M, An, true))
+                    end;
+                false -> xa_air_opt_l_sc_push_edges(al_cdr(Edges), J, Wl, M)
+            end
+    end.
+
+%% Full O(V+E) backward worklist closure from mutating base vars across both `h.refine` origins and CFG block-param
+%% edges (`in-edges-m`), guaranteeing no single or composed substitution can feed an immutable value to `l.store.wb`,
+%% `l.memcpy`, or `l.memset`.
+% local
+xa_air_opt_l_sc_mut_wl(Wl, M, Valtbl, OrigBlocks, InEdgesM) ->
+    case (Wl =:= nil orelse Wl =:= []) of
+        true -> M;
+        false ->
+            Vn = al_car(Wl),
+            Rest = al_cdr(Wl),
+            Ri = xa_air_v_refine_info(Vn, Valtbl, OrigBlocks),
+            P1 = case ((not (Ri =:= nil orelse Ri =:= [])) andalso
+                (not al_null(al_car(Ri))) andalso
+                (not maps:is_key(al_car(Ri), M))) of
+                true -> al_cons(al_cons(al_car(Ri), Rest), al_put(M, al_car(Ri), true));
+                false -> al_cons(Rest, M)
+            end,
+            Ve = maps:get(Vn, Valtbl, nil),
+            case ((not (Ve =:= nil orelse Ve =:= [])) andalso (al_str(al_nth(5, Ve)) =:= "param")) of
+                true ->
+                    B = al_nth(3, Ve),
+                    Edges = maps:get(B, InEdgesM, nil),
+                    J = case (Edges =:= nil orelse Edges =:= []) of
+                        true -> -1;
+                        false -> xa_air_opt_l_sc_param_pos(xa_air_blk_params(al_at(OrigBlocks, B)), Vn, 0)
+                    end,
+                    P2 = case (J >= 0) of
+                        true -> xa_air_opt_l_sc_push_edges(Edges, J, al_car(P1), al_cdr(P1));
+                        false -> P1
+                    end,
+                    xa_air_opt_l_sc_mut_wl(al_car(P2), al_cdr(P2), Valtbl, OrigBlocks, InEdgesM);
+                false -> xa_air_opt_l_sc_mut_wl(al_car(P1), al_cdr(P1), Valtbl, OrigBlocks, InEdgesM)
+            end
+    end.
+
+%% Collect direct `'var` base operands of `l.store.wb`/`l.memcpy`/`l.memset` in instructions `[i, ni)` onto `(wl . m)`.
+% local
+xa_air_opt_l_sc_seed_insts(Insts, I, Ni, Wl, M) ->
+    case (I >= Ni) of
+        true -> al_cons(Wl, M);
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            Base = case (Op =:= "l.store.wb") of
+                true -> al_nth(1, xa_air_v_mem_operands(Args));
+                false -> case ((Op =:= "l.memcpy") orelse (Op =:= "l.memset")) of
+                    true -> case (is_list(Args) andalso Args =/= []) of
+                        true -> al_car(Args);
+                        false -> nil
+                    end;
+                    false -> nil
+                end
+            end,
+            case ((not (Base =:= nil orelse Base =:= [])) andalso (xa_air_v_op_tag(Base) =:= var)) of
+                true ->
+                    Bn = xa_air_v_op_arg1(Base),
+                    case maps:is_key(Bn, M) of
+                        true -> xa_air_opt_l_sc_seed_insts(Insts, al_wrap((I + 1)), Ni, Wl, M);
+                        false -> xa_air_opt_l_sc_seed_insts(Insts, al_wrap((I + 1)), Ni, al_cons(Bn, Wl), al_put(M, Bn, true))
+                    end;
+                false -> xa_air_opt_l_sc_seed_insts(Insts, al_wrap((I + 1)), Ni, Wl, M)
+            end
+    end.
+
+%% Scan all blocks `[b, nb)` once to collect initial mutating base seeds.
+% local
+xa_air_opt_l_sc_seed_blks(Blocks, B, Nb, Wl, M) ->
+    case (B >= Nb) of
+        true -> al_cons(Wl, M);
+        false ->
+            Is = xa_air_blk_insts(al_at(Blocks, B)),
+            P = xa_air_opt_l_sc_seed_insts(Is, 0, al_len(Is), Wl, M),
+            xa_air_opt_l_sc_seed_blks(Blocks, al_wrap((B + 1)), Nb, al_car(P), al_cdr(P))
+    end.
+
+%% Compute once per function the backward closure of all SSA vars that can reach `l.store.wb`/`l.memcpy`/`l.memset`.
+xa_air_opt_l_sc_build_mut_set(OrigBlocks, InEdgesM, Valtbl) ->
+    Seeds = xa_air_opt_l_sc_seed_blks(OrigBlocks, 0, al_len(OrigBlocks), nil, #{}),
+    case al_null(al_car(Seeds)) of
+        true -> al_cdr(Seeds);
+        false -> xa_air_opt_l_sc_mut_wl(al_car(Seeds), al_cdr(Seeds), Valtbl, OrigBlocks, InEdgesM)
+    end.
+
+%% True when substituting `pname` with `root-nm` preserves AIR verifier immutability rules: always true for non-immutable
+%% values, and also true for immediate fixnum constants (`(facts fix)`) provided `pname` is not in `mut-m`.
+xa_air_opt_l_sc_imm_ok_p(Pname, RootNm, Ve, Valtbl, OrigBlocks, MutM) ->
+    case (not al_truthy(xa_air_v_val_immutable_p(RootNm, Valtbl, OrigBlocks))) of
+        true -> true;
+        false ->
+            case al_truthy(xa_air_opt_tags_has_p(al_nth(2, Ve), "fix")) of
+                true ->
+                    (not maps:is_key(Pname, MutM));
+                false -> nil
             end
     end.
 
