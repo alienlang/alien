@@ -49,7 +49,7 @@
   <text x="16" y="568" font-size="14.5" font-weight="600" fill="#8b949e">Wired closure wireless mods</text>
   <text x="370" y="568" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">0 modules (0 B)</text>
   <text x="16" y="592" font-size="14.5" font-weight="600" fill="#8b949e">Lean 4.36.0 proofs</text>
-  <text x="370" y="592" text-anchor="end" font-size="14.5" font-weight="700" fill="#e6edf3">82 pub / 119 total</text>
+  <text x="370" y="592" text-anchor="end" font-size="14.5" font-weight="700" fill="#e6edf3">102 pub / 139 total</text>
   <rect x="16" y="608" width="354" height="48" rx="6" fill="#0f2e2b" stroke="#115e59" stroke-width="1"/>
   <text x="193" y="628" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Refs: aliennet_wireless_{c,rs}_ref (-O3)</text>
   <text x="193" y="646" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">JSON: aliennet_wireless_results.json</text>

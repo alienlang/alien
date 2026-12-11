@@ -1,0 +1,720 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_fuzz_test.aln -- Deterministic seeded property-based fuzz harness
+;;; for all 4 AlienOS Wireless v3 pure protocol stacks (WPA3, BLE HCI/GATT, 802.15.4/6LoWPAN, WWAN NTB).
+
+(import result :as res)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wpa3 :as wpa3)
+(import os_net_ble_hci :as hci)
+(import os_net_ble_gatt :as gatt)
+(import os_net_wpan :as wpan)
+(import os_net_wwan :as wwan)
+
+;; ---------------------------------------------------------------------------
+;; 1. Deterministic LCG PRNG & Wire Helpers
+;; ---------------------------------------------------------------------------
+
+;; Advance the deterministic 29-bit safe-fixnum LCG state without overflowing 61-bit fixnums.
+(def- lcg-next ((seed i64)) -> i64
+  (fxand (fx+ (fx* (fxand seed 536870911) 1103515245) 12345) 536870911))
+
+;; Draw a deterministic integer in [lo, hi] inclusive using the full 29-bit LCG state.
+(def- lcg-range ((seed i64) (lo i64) (hi i64)) -> (pair i64 i64)
+  (let* ((s1 (lcg-next seed))
+         (span (fx+ (fx- hi lo) 1))
+         (val (fx+ lo (fxmod s1 span))))
+    (cons val s1)))
+
+;; Fill sb with n deterministic pseudo-random bytes, returning (str . next-seed).
+(def- rand-bytes-loop ((seed i64) (n i64) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= n 0)
+    (cons (strbuf-to-str sb) seed)
+    (let ((s1 (lcg-next seed)))
+      (rand-bytes-loop s1 (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr s1 13) 255))))))
+
+;; Generate n deterministic pseudo-random bytes, returning (str . next-seed).
+(def- rand-bytes ((seed i64) (n i64)) -> (pair str i64)
+  (rand-bytes-loop seed n (strbuf-new (if (fx> n 0) n 1))))
+
+;; Replace a single byte at offset off in byte string w.
+(def- patch-byte ((w str) (off i64) (b i64)) -> str
+  (cat (sub w 0 off) (bytes-byte (fxand b 255)) (sub w (fx+ off 1) (len w))))
+
+;; Replace a 16-bit little-endian unsigned integer at offset off in byte string w.
+(def- patch-u16-le ((w str) (off i64) (v i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 2))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+    (cat (sub w 0 off) (strbuf-to-str sb) (sub w (fx+ off 2) (len w)))))
+
+;; Replace a 32-bit little-endian unsigned integer at offset off in byte string w.
+(def- patch-u32-le ((w str) (off i64) (v i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 4))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
+    (cat (sub w 0 off) (strbuf-to-str sb) (sub w (fx+ off 4) (len w)))))
+
+;; Read a 16-bit little-endian unsigned integer from byte string w at offset off.
+(def- read-u16-le ((w str) (off i64)) -> i64
+  (fx+ (byte w off) (fxshl (byte w (fx+ off 1)) 8)))
+
+;; Read a 32-bit little-endian unsigned integer from byte string w at offset off.
+(def- read-u32-le ((w str) (off i64)) -> i64
+  (fx+ (byte w off)
+       (fx+ (fxshl (byte w (fx+ off 1)) 8)
+            (fx+ (fxshl (byte w (fx+ off 2)) 16)
+                 (fxshl (byte w (fx+ off 3)) 24)))))
+
+;; Append a 16-bit big-endian unsigned integer to string builder sb.
+(def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
+  (let (((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! sb (fxand v 255))))
+
+;; Append a 16-bit little-endian unsigned integer to string builder sb.
+(def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
+  (let (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255))))
+    (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+
+;; Assert cond-ok is true; print failure diagnostic to stderr and return nil on mismatch.
+(def- chk ((cond-ok bool) (msg str) (acc bool)) -> bool !io
+  (if cond-ok acc (progn (print-err (cat "[FAIL] os_net_wl_fuzz: " msg)) nil)))
+
+;; Compare two lists of byte strings for exact length and element-wise equality.
+(def- str-list-eq-p ((a (list str)) (b (list str))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((not (equal (car a) (car b))) nil)
+    (t (str-list-eq-p (cdr a) (cdr b)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Suite 1: WPA3 EAPOL-Key Fuzzing (250 trials)
+;; ---------------------------------------------------------------------------
+
+;; Build a random valid M1, M3, or GTK-M1 EapolKeyPdu and return ((pdu . exp-kind) . next-seed).
+(def- wpa3-gen-valid-pdu ((seed i64)) -> (pair (pair wpa3/EapolKeyPdu i64) i64)
+  (let* ((rk (lcg-range seed 0 2))
+         (kind-idx (car rk))
+         (rv (lcg-range (cdr rk) 1 3))
+         (ver (car rv))
+         (rh (lcg-range (cdr rv) 0 1000000))
+         (rc-hi (car rh))
+         (rl (lcg-range (cdr rh) 0 1000000))
+         (rc-lo (car rl))
+         (ran (rand-bytes (cdr rl) 32))
+         (anonce (car ran))
+         (rrsc (rand-bytes (cdr ran) 8))
+         (rsc (car rrsc))
+         (rmic (rand-bytes (cdr rrsc) 16))
+         (mic (car rmic))
+         (rkd-len (if (fx= kind-idx 0)
+                    (lcg-range (cdr rmic) 0 48)
+                    (let ((r8 (lcg-range (cdr rmic) 3 8)))
+                      (cons (fx* (car r8) 8) (cdr r8)))))
+         (rkd (rand-bytes (cdr rkd-len) (car rkd-len)))
+         (kd (car rkd))
+         (pw (if (fx= kind-idx 2) 0 1))
+         (inst (if (fx= kind-idx 1) 1 0))
+         (kmic (if (fx= kind-idx 0) 0 1))
+         (sec (if (fx= kind-idx 0) 0 1))
+         (ekd (if (fx= kind-idx 0) 0 1))
+         (klen (if (fx= pw 1) 16 0))
+         (exp-kind (cond
+                     ((fx= kind-idx 0) (wpa3/EAPOL-MSG-PTK-M1))
+                     ((fx= kind-idx 1) (wpa3/EAPOL-MSG-PTK-M3))
+                     (t (wpa3/EAPOL-MSG-GTK-M1))))
+         (pdu (wpa3/make-eapolkeypdu
+                ver 3 (fx+ 95 (len kd)) (wpa3/EAPOL-DESC-RSN) 0
+                pw 0 inst 1 kmic sec 0 0 ekd 0 0
+                klen rc-hi rc-lo anonce rsc mic kd t t)))
+    (cons (cons pdu exp-kind) (cdr rkd))))
+
+;; Verify exact field-for-field round-trip equality between original and parsed EapolKeyPdu.
+(def- wpa3-pdu-rt-ok-p ((orig wpa3/EapolKeyPdu) (got wpa3/EapolKeyPdu) (exp-kind i64)) -> bool
+  (and (fx= (wpa3/eapolkeypdu-ver orig) (wpa3/eapolkeypdu-ver got))
+       (fx= (wpa3/eapolkeypdu-body-len orig) (wpa3/eapolkeypdu-body-len got))
+       (fx= (wpa3/eapolkeypdu-desc-type orig) (wpa3/eapolkeypdu-desc-type got))
+       (fx= (wpa3/eapolkeypdu-pairwise orig) (wpa3/eapolkeypdu-pairwise got))
+       (fx= (wpa3/eapolkeypdu-install orig) (wpa3/eapolkeypdu-install got))
+       (fx= (wpa3/eapolkeypdu-key-ack orig) (wpa3/eapolkeypdu-key-ack got))
+       (fx= (wpa3/eapolkeypdu-key-mic orig) (wpa3/eapolkeypdu-key-mic got))
+       (fx= (wpa3/eapolkeypdu-secure orig) (wpa3/eapolkeypdu-secure got))
+       (fx= (wpa3/eapolkeypdu-enc-kd orig) (wpa3/eapolkeypdu-enc-kd got))
+       (fx= (wpa3/eapolkeypdu-key-len orig) (wpa3/eapolkeypdu-key-len got))
+       (fx= (wpa3/eapolkeypdu-rc-hi orig) (wpa3/eapolkeypdu-rc-hi got))
+       (fx= (wpa3/eapolkeypdu-rc-lo orig) (wpa3/eapolkeypdu-rc-lo got))
+       (equal (wpa3/eapolkeypdu-anonce orig) (wpa3/eapolkeypdu-anonce got))
+       (equal (wpa3/eapolkeypdu-key-rsc orig) (wpa3/eapolkeypdu-key-rsc got))
+       (equal (wpa3/eapolkeypdu-mic orig) (wpa3/eapolkeypdu-mic got))
+       (equal (wpa3/eapolkeypdu-key-data orig) (wpa3/eapolkeypdu-key-data got))
+       (wpa3/eapolkeypdu-hdr-len-ok got)
+       (wpa3/eapolkeypdu-key-info-extra-zero got)
+       (fx= (wpa3/wpa3-eapol-classify-msg got) exp-kind)))
+
+;; Mutate a valid EAPOL-Key wire frame across 10 deterministic mutation classes and verify invariants.
+(def- wpa3-check-mutation ((wire str) (trial i64) (seed i64)) -> (pair bool i64)
+  (let* ((mut-cls (fxmod trial 10))
+         (rb (lcg-range seed 1 255))
+         (nz (car rb))
+         (s1 (cdr rb)))
+    (cond
+      ((fx= mut-cls 0)
+       (let ((bad (if (fx= (fxand s1 1) 0) (patch-byte wire 0 4) (patch-byte wire 1 2))))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) s1)))
+      ((fx= mut-cls 1)
+       (let ((bad (patch-byte wire 3 (fxxor (byte wire 3) nz))))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) s1)))
+      ((fx= mut-cls 2)
+       (let ((r (wpa3/wpa3-parse-eapol-key (patch-byte wire 4 99))))
+         (cons
+           (if (res/ok-p r)
+             (let ((p (res/ok-val r)))
+               (not (wla/os-wl-eapol-rx-ok 2 2 (wpa3/eapolkeypdu-desc-type p) 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 2 0 1 0 0 0)))
+             t)
+           s1)))
+      ((fx= mut-cls 3)
+       (let* ((bad (patch-byte wire 5 (fxor (byte wire 5) 192)))
+              (r (wpa3/wpa3-parse-eapol-key bad)))
+         (cons
+           (if (res/ok-p r)
+             (let* ((p (res/ok-val r))
+                    (ez (if (wpa3/eapolkeypdu-key-info-extra-zero p) 1 0)))
+               (not (wla/os-wl-eapol-rx-ok 2 2 2 0 0 0 ez 1 1 1 1 1 1 1 1 1 1 1 1 1 0 2 0 1 0 0 0)))
+             t)
+           s1)))
+      ((fx= mut-cls 4)
+       (let* ((ro (lcg-range s1 49 64))
+              (bad (patch-byte wire (car ro) nz)))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) (cdr ro))))
+      ((fx= mut-cls 5)
+       (let* ((ro (lcg-range s1 73 80))
+              (bad (patch-byte wire (car ro) nz)))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) (cdr ro))))
+      ((fx= mut-cls 6)
+       (let ((bad (patch-byte wire 98 (fxxor (byte wire 98) nz))))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) s1)))
+      ((fx= mut-cls 7)
+       (let* ((rt (lcg-range s1 0 (fx- (len wire) 1)))
+              (bad (sub wire 0 (car rt))))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) (cdr rt))))
+      ((fx= mut-cls 8)
+       (let* ((rt (lcg-range s1 1 16))
+              (rg (rand-bytes (cdr rt) (car rt)))
+              (bad (cat wire (car rg))))
+         (cons (res/err-p (wpa3/wpa3-parse-eapol-key bad)) (cdr rg))))
+      (t
+       (let* ((ro (lcg-range s1 0 3))
+              (off (cond ((fx= (car ro) 0) 2) ((fx= (car ro) 1) 50) ((fx= (car ro) 2) 74) (t 97)))
+              (bad (patch-byte wire off (fxxor (byte wire off) nz)))
+              (r (wpa3/wpa3-parse-eapol-key bad)))
+         (cons (res/err-p r) (cdr ro)))))))
+
+;; Run 250 deterministic WPA3 EAPOL-Key round-trip and mutation fuzz trials.
+(def- run-suite-wpa3-loop ((i i64) (n i64) (seed i64) (acc bool)) -> (pair bool i64) !io
+  (if (fx>= i n)
+    (cons acc seed)
+    (let* ((gen (wpa3-gen-valid-pdu seed))
+           (pdu (car (car gen)))
+           (exp-kind (cdr (car gen)))
+           (s1 (cdr gen))
+           (enc (wpa3/wpa3-encode-eapol-key pdu)))
+      (if (res/err-p enc)
+        (run-suite-wpa3-loop (fx+ i 1) n s1 (chk nil "wpa3-encode-eapol-key failed on valid PDU" acc))
+        (let* ((wire (res/ok-val enc))
+               (parsed (wpa3/wpa3-parse-eapol-key wire))
+               (rt-ok (and (res/ok-p parsed) (wpa3-pdu-rt-ok-p pdu (res/ok-val parsed) exp-kind)))
+               (acc1 (chk rt-ok "wpa3 round-trip or classification mismatch" acc))
+               (mut (wpa3-check-mutation wire i s1))
+               (acc2 (chk (car mut) "wpa3 mutated frame violated parser invariant" acc1)))
+          (run-suite-wpa3-loop (fx+ i 1) n (cdr mut) acc2))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Suite 2: BLE 5.x HCI/L2CAP/ATT Fuzzing (250 trials)
+;; ---------------------------------------------------------------------------
+
+;; Construct an armed, encrypted BleHciState ready for ATT L2CAP intake fuzzing.
+(def- ble-make-encrypted-state () -> (res/Result hci/BleHciState str)
+  (let* ((st0 (hci/ble-hci-state-new 8 t nil))
+         (r1 (hci/ble-hci-rearm-handle st0 64)))
+    (if (res/err-p (cdr r1))
+      (res/Err "ble-hci-rearm-handle failed")
+      (match (hci/ble-hci-arm-enable-encryption (car r1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st2)
+         (let* ((evt (hci/make-bleencchangev2evt 0 64 1 16 5))
+                (proof (hci/make-blepairproof 1 1 0 16 1 1 1 1 1 0 0 1))
+                (r3 (hci/ble-hci-promote-enc-v2 st2 evt t proof)))
+           (if (and (res/ok-p (cdr r3))
+                    (fx> (wlabi/wl-ble-live-sec-gen (hci/blehcistate-hw (car r3))) 0))
+             (res/Ok (car r3))
+             (res/Err "ble-hci-promote-enc-v2 failed"))))))))
+
+;; Feed ordered GattAclFrag fragments into ble-hci-intake-acl-frag and return final payload.
+(def- ble-reasm-loop ((st hci/BleHciState) (frags (list gatt/GattAclFrag))) -> (res/Result str str)
+  (if (null frags)
+    (res/Err "no SDU completed")
+    (let* ((f (car frags))
+           (rest (cdr frags))
+           (out (hci/ble-hci-intake-acl-frag st (gatt/gattaclfrag-pb f) (gatt/gattaclfrag-payload f)))
+           (st2 (car out))
+           (r (cdr out)))
+      (match r
+        ((res/Err e) (res/Err e))
+        ((res/Ok maybe-sdu)
+          (cond
+            ((null rest)
+             (cond
+               ((null maybe-sdu)
+                (res/Err "final fragment did not complete SDU"))
+               ((fx= (hci/blesduout-cid maybe-sdu) (hci/BLE-CID-ATT))
+                (res/Ok (hci/blesduout-payload maybe-sdu)))
+               (t (res/Err "completed SDU CID mismatch"))))
+            ((not (null maybe-sdu))
+             (res/Err "non-final fragment completed SDU early"))
+            (t (ble-reasm-loop st2 rest))))))))
+
+;; Build a 4-byte L2CAP header followed by payload bytes.
+(def- ble-make-l2cap-frag ((l2cap-len i64) (cid i64) (pay str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 4 (len pay))))
+         ((sb !strbuf) (push-u16-le sb l2cap-len))
+         ((sb !strbuf) (push-u16-le sb cid))
+         ((sb !strbuf) (strbuf-push-str! sb pay)))
+    (strbuf-to-str sb)))
+
+;; Verify that an intake result failed with Err and immediately fenced the handle (sec_gen == 0).
+(def- ble-fenced-err-p ((out (pair hci/BleHciState (res/Result (? hci/BleSduOut) str)))) -> bool
+  (let* ((st (car out))
+         (hw (hci/blehcistate-hw st)))
+    (and (res/err-p (cdr out))
+         (wlabi/blehandleword-fencing hw)
+         (fx= (wlabi/wl-ble-live-sec-gen hw) 0))))
+
+;; Inject 1 of 8 malformed BLE ACL frame classes and verify Err + immediate fencing.
+(def- ble-check-malformed ((enc-st hci/BleHciState) (trial i64) (seed i64)) -> (pair bool i64)
+  (let ((cls (fxmod trial 8)))
+    (cond
+      ((fx= cls 0)
+       (let* ((rpb (lcg-range seed 3 15))
+              (frag (ble-make-l2cap-frag 3 4 (cat (bytes-byte 27) "ab")))
+              (out (hci/ble-hci-intake-acl-frag enc-st (car rpb) frag)))
+         (cons (ble-fenced-err-p out) (cdr rpb))))
+      ((fx= cls 1)
+       (let* ((rcid (lcg-range seed 7 255))
+              (frag (ble-make-l2cap-frag 4 (car rcid) "abcd"))
+              (out (hci/ble-hci-intake-acl-frag enc-st 0 frag)))
+         (cons (ble-fenced-err-p out) (cdr rcid))))
+      ((fx= cls 2)
+       (let* ((frag (ble-make-l2cap-frag 10 4 ""))
+              (out (hci/ble-hci-intake-acl-frag enc-st 0 frag)))
+         (cons (ble-fenced-err-p out) seed)))
+      ((fx= cls 3)
+       (let* ((f1 (ble-make-l2cap-frag 20 4 (cat (bytes-byte 27) "123456789")))
+              (mid (hci/ble-hci-intake-acl-frag enc-st 0 f1))
+              (f2 (ble-make-l2cap-frag 5 4 (cat (bytes-byte 27) "1234")))
+              (out (hci/ble-hci-intake-acl-frag (car mid) 0 f2)))
+         (cons (and (res/ok-p (cdr mid)) (ble-fenced-err-p out)) seed)))
+      ((fx= cls 4)
+       (let* ((rb (rand-bytes seed 6))
+              (out (hci/ble-hci-intake-acl-frag enc-st 1 (car rb))))
+         (cons (ble-fenced-err-p out) (cdr rb))))
+      ((fx= cls 5)
+       (let* ((f1 (ble-make-l2cap-frag 10 4 (cat (bytes-byte 27) "1234")))
+              (mid (hci/ble-hci-intake-acl-frag enc-st 0 f1))
+              (rb (rand-bytes seed 8))
+              (out (hci/ble-hci-intake-acl-frag (car mid) 1 (car rb))))
+         (cons (and (res/ok-p (cdr mid)) (ble-fenced-err-p out)) (cdr rb))))
+      ((fx= cls 6)
+       (match (hci/ble-hci-arm-att-request enc-st (hci/ATT-OP-READ-REQ))
+         ((res/Err _) (cons nil seed))
+         ((res/Ok armed)
+          (let* (((sb !strbuf) (strbuf-new 5))
+                 ((sb !strbuf) (strbuf-push-byte! sb (hci/ATT-OP-ERROR-RSP)))
+                 ((sb !strbuf) (strbuf-push-byte! sb (hci/ATT-OP-READ-REQ)))
+                 ((sb !strbuf) (push-u16-le sb 16))
+                 ((sb !strbuf) (strbuf-push-byte! sb 18))
+                 (frag (ble-make-l2cap-frag 5 4 (strbuf-to-str sb)))
+                 (out (hci/ble-hci-intake-acl-frag armed 0 frag)))
+            (cons (ble-fenced-err-p out) seed)))))
+      (t
+       (let* ((op (if (fx= (fxand seed 1) 0) (hci/ATT-OP-READ-RSP) (hci/ATT-OP-WRITE-RSP)))
+              (frag (ble-make-l2cap-frag 3 4 (cat (bytes-byte op) "xy")))
+              (out (hci/ble-hci-intake-acl-frag enc-st 0 frag)))
+         (cons (ble-fenced-err-p out) seed))))))
+
+;; Run 250 deterministic BLE L2CAP/ATT fragmentation round-trip and malformed-frame fuzz trials.
+(def- run-suite-ble-loop ((enc-st hci/BleHciState) (i i64) (n i64) (seed i64) (acc bool))
+    -> (pair bool i64) !io
+  (if (fx>= i n)
+    (cons acc seed)
+    (let* ((rlen (lcg-range seed 1 517))
+           (plen (car rlen))
+           (rmps (lcg-range (cdr rlen) 5 64))
+           (mps (car rmps))
+           (use-rsp (fx= (fxand i 1) 0))
+           (op (if use-rsp (hci/ATT-OP-READ-RSP) (hci/ATT-OP-HANDLE-VALUE-NTF)))
+           (rbody (rand-bytes (cdr rmps) (fx- plen 1)))
+           (pdu (cat (bytes-byte op) (car rbody)))
+           (s1 (cdr rbody))
+           (st-in (if use-rsp
+                    (match (hci/ble-hci-arm-att-request enc-st (hci/ATT-OP-READ-REQ))
+                      ((res/Ok st-a) st-a)
+                      ((res/Err _) enc-st))
+                    enc-st))
+           (rt-ok (match (gatt/gatt-fragment-l2cap (hci/BLE-CID-ATT) pdu mps)
+                    ((res/Err _) nil)
+                    ((res/Ok frags)
+                     (match (ble-reasm-loop st-in frags)
+                       ((res/Err _) nil)
+                       ((res/Ok got) (equal got pdu))))))
+           (acc1 (chk rt-ok "ble fragment/reassemble payload mismatch" acc))
+           (mal (ble-check-malformed enc-st i s1))
+           (acc2 (chk (car mal) "ble malformed frame did not return Err + fence" acc1)))
+      (run-suite-ble-loop enc-st (fx+ i 1) n (cdr mal) acc2))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Suite 3: 802.15.4 + 6LoWPAN Fuzzing (250 trials)
+;; ---------------------------------------------------------------------------
+
+;; Derive the 16-byte link-local IPv6 address fe80::IID from an 8-byte EUI-64 address.
+(def- wpan-ll-ipv6 ((ext8 str)) -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! sb 254))
+         ((sb !strbuf) (strbuf-push-byte! sb 128))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb 0))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte ext8 0) 2)))
+         ((sb !strbuf) (strbuf-push-str! sb (sub ext8 1 8))))
+    (strbuf-to-str sb)))
+
+;; Build a valid stateless RFC 4944 FRAG1 wire frame with elided IPHC + UDP NHC header.
+(def- wpan-make-frag1 ((dgram-size i64) (tag i64) (udp-chunk str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 10 (len udp-chunk))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxor (wpan/LOWPAN-DISPATCH-FRAG1) (fxand (fxshr dgram-size 8) 7))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand dgram-size 255)))
+         ((sb !strbuf) (push-u16-be sb tag))
+         ((sb !strbuf) (strbuf-push-byte! sb 126))
+         ((sb !strbuf) (strbuf-push-byte! sb 51))
+         ((sb !strbuf) (strbuf-push-byte! sb 243))
+         ((sb !strbuf) (strbuf-push-byte! sb 18))
+         ((sb !strbuf) (push-u16-be sb 43981))
+         ((sb !strbuf) (strbuf-push-str! sb udp-chunk)))
+    (strbuf-to-str sb)))
+
+;; Build a valid RFC 4944 FRAGN wire frame at 8-byte-aligned offset frag-off.
+(def- wpan-make-fragn ((dgram-size i64) (tag i64) (frag-off i64) (chunk str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 5 (len chunk))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxor (wpan/LOWPAN-DISPATCH-FRAGN) (fxand (fxshr dgram-size 8) 7))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxand dgram-size 255)))
+         ((sb !strbuf) (push-u16-be sb tag))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxshr frag-off 3)))
+         ((sb !strbuf) (strbuf-push-str! sb chunk)))
+    (strbuf-to-str sb)))
+
+;; Split UDP payload[pos..plen) into random 8-byte-aligned FRAGN wire frames.
+(def- wpan-split-fragns ((dgram-size i64) (tag i64) (udp-pay str) (pos i64)
+                         (seed i64) (acc (list str))) -> (pair (list str) i64)
+  (let ((rem (fx- (len udp-pay) pos)))
+    (if (fx<= rem 0)
+      (cons (reverse acc) seed)
+      (let* ((rc (lcg-range seed 1 10))
+             (want (fx* (car rc) 8))
+             (take (if (fx< want rem) want rem))
+             (frag-off (fx+ 48 pos))
+             (wire (wpan-make-fragn dgram-size tag frag-off (sub udp-pay pos (fx+ pos take)))))
+        (wpan-split-fragns dgram-size tag udp-pay (fx+ pos take) (cdr rc) (cons wire acc))))))
+
+;; Copy list xs into vector v starting at index idx.
+(def- fill-vec-from-list ((xs (list str)) (v (vec str)) (idx i64)) -> (vec str)
+  (if (null xs)
+    v
+    (fill-vec-from-list (cdr xs) (put v idx (car xs)) (fx+ idx 1))))
+
+;; Collect vector v elements [0..k) into a list.
+(def- vec-to-list-loop ((v (vec str)) (k i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0)
+    acc
+    (vec-to-list-loop v (fx- k 1) (cons (at v (fx- k 1)) acc))))
+
+;; Perform deterministic Fisher-Yates shuffle on vector v from index k down to 1.
+(def- shuffle-vec-loop ((v (vec str)) (k i64) (seed i64)) -> (pair (vec str) i64)
+  (if (fx<= k 1)
+    (cons v seed)
+    (let* ((rj (lcg-range seed 0 (fx- k 1)))
+           (j (car rj))
+           (tmp (at v (fx- k 1)))
+           (v1 (put v (fx- k 1) (at v j)))
+           (v2 (put v1 j tmp)))
+      (shuffle-vec-loop v2 (fx- k 1) (cdr rj)))))
+
+;; Fisher-Yates shuffle a list of FRAGN wire frames deterministically using the LCG PRNG.
+(def- shuffle-str-list ((xs (list str)) (seed i64)) -> (pair (list str) i64)
+  (let* ((n (len xs))
+         (v (fill-vec-from-list xs (vec-make n "") 0))
+         (sh (shuffle-vec-loop v n seed)))
+    (cons (vec-to-list-loop (car sh) n nil) (cdr sh))))
+
+;; Feed shuffled FRAGN wire frames into wpan-6lo-ingest-frag and return the completed IPv6 packet.
+(def- wpan-feed-fragns ((tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig) (dst-ext str)
+                        (fragns (list str)) (now-ms i64)) -> (res/Result str str)
+  (if (null fragns)
+    (res/Err "no IPv6 datagram completed")
+    (match (wpan/wpan-6lo-ingest-frag tbl peer 1 10 20 dst-ext (car fragns) now-ms 0 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pair-res)
+        (let ((tbl2 (car pair-res))
+              (pkt (cdr pair-res))
+              (rest (cdr fragns)))
+          (cond
+            ((null rest)
+             (if (null pkt) (res/Err "final FRAGN did not complete datagram") (res/Ok pkt)))
+            ((not (null pkt))
+             (res/Err "non-final FRAGN completed datagram early"))
+            (t (wpan-feed-fragns tbl2 peer dst-ext rest now-ms))))))))
+
+;; Fill 4 distinct active 6LoWPAN reassembly slots to test the 4-slot cap.
+(def- wpan-fill4-loop ((tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig) (dst-ext str)
+                       (k i64)) -> (res/Result wpan/SixLoReasmTable str)
+  (if (fx>= k 4)
+    (res/Ok tbl)
+    (match (wpan/wpan-6lo-ingest-frag tbl peer 1 10 20 dst-ext
+             (wpan-make-frag1 256 (fx+ 90 k) "12345678") 1000 0 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (wpan-fill4-loop (car r) peer dst-ext (fx+ k 1))))))
+
+;; Inject 1 of 8 invalid 6LoWPAN mutation classes and verify wpan-6lo-ingest-frag returns Err.
+(def- wpan-check-mutation ((peer wpan/WpanPeerConfig) (dst-ext str) (trial i64) (seed i64))
+    -> (pair bool i64)
+  (let ((cls (fxmod trial 8))
+        (tbl0 (wpan/wpan-6lo-reasm-new 10 20)))
+    (cond
+      ((fx= cls 0)
+       (let ((fn (wpan-make-fragn 256 77 56 "12345678")))
+         (cons (res/err-p (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext fn 1000 0 0)) seed)))
+      ((fx= cls 1)
+       (let ((f1 (wpan-make-frag1 256 78 "12345678")))
+         (match (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext f1 1000 0 0)
+           ((res/Err _) (cons nil seed))
+           ((res/Ok r1)
+            (let ((ov (wpan-make-fragn 256 78 48 "12345678")))
+              (cons (res/err-p (wpan/wpan-6lo-ingest-frag (car r1) peer 1 10 20 dst-ext ov 1000 0 0)) seed))))))
+      ((fx= cls 2)
+       (let* ((rb (lcg-range seed 128 191))
+              (mesh (cat (bytes-byte (car rb)) "abcdef")))
+         (cons (res/err-p (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext mesh 1000 0 0)) (cdr rb))))
+      ((fx= cls 3)
+       (let* ((bit (cond ((fx= (fxmod trial 3) 0) 128) ((fx= (fxmod trial 3) 1) 64) (t 4)))
+              (f1 (wpan-make-frag1 256 79 "12345678"))
+              (bad (patch-byte f1 5 (fxor (byte f1 5) bit))))
+         (cons (res/err-p (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext bad 1000 0 0)) seed)))
+      ((fx= cls 4)
+       (let* ((rt (lcg-range seed 0 3))
+              (bad (sub (wpan-make-frag1 256 80 "12345678") 0 (car rt))))
+         (cons (res/err-p (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext bad 1000 0 0)) (cdr rt))))
+      ((fx= cls 5)
+       (let ((f1 (wpan-make-frag1 256 81 "12345678")))
+         (cons (res/err-p (wpan/wpan-6lo-ingest-frag tbl0 peer 1 9 20 dst-ext f1 1000 0 0)) seed)))
+      ((fx= cls 6)
+       (let ((f1 (wpan-make-frag1 256 82 "12345678")))
+         (match (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext f1 1000 0 0)
+           ((res/Err _) (cons nil seed))
+           ((res/Ok r1)
+            (let* ((rt (lcg-range seed 11001 20000))
+                   (fn (wpan-make-fragn 256 82 56 "12345678")))
+              (cons (res/err-p (wpan/wpan-6lo-ingest-frag (car r1) peer 1 10 20 dst-ext fn (car rt) 0 0))
+                    (cdr rt)))))))
+      (t
+       (match (wpan-fill4-loop tbl0 peer dst-ext 0)
+         ((res/Err _) (cons nil seed))
+         ((res/Ok tbl4)
+          (let ((f5 (wpan-make-frag1 256 99 "12345678")))
+            (cons (res/err-p (wpan/wpan-6lo-ingest-frag tbl4 peer 1 10 20 dst-ext f5 1000 0 0)) seed))))))))
+
+;; Run 250 deterministic 6LoWPAN out-of-order reassembly and mutation fuzz trials.
+(def- run-suite-wpan-loop ((peer wpan/WpanPeerConfig) (dst-ext str) (i i64) (n i64)
+                           (seed i64) (acc bool)) -> (pair bool i64) !io
+  (if (fx>= i n)
+    (cons acc seed)
+    (let* ((rsz (lcg-range seed 0 2))
+           (dgram-size (cond ((fx= (car rsz) 0) 256) ((fx= (car rsz) 1) 512) (t 1280)))
+           (udp-len (fx- dgram-size 48))
+           (rpay (rand-bytes (cdr rsz) udp-len))
+           (udp-pay (car rpay))
+           (rf1 (lcg-range (cdr rpay) 1 6))
+           (f1-len (fx* (car rf1) 8))
+           (tag (fx+ 100 (fxmod i 60000)))
+           (frag1 (wpan-make-frag1 dgram-size tag (sub udp-pay 0 f1-len)))
+           (sp (wpan-split-fragns dgram-size tag udp-pay f1-len (cdr rf1) nil))
+           (shuf (shuffle-str-list (car sp) (cdr sp)))
+           (s1 (cdr shuf))
+           (tbl0 (wpan/wpan-6lo-reasm-new 10 20))
+           (rt-err (match (wpan/wpan-6lo-ingest-frag tbl0 peer 1 10 20 dst-ext frag1 1000 0 0)
+                     ((res/Err e) (cat "frag1: " e))
+                     ((res/Ok r1)
+                      (match (wpan-feed-fragns (car r1) peer dst-ext (car shuf) 1005)
+                        ((res/Err e) (cat "fragn: " e))
+                        ((res/Ok pkt)
+                         (if (and (fx= (len pkt) dgram-size)
+                                  (equal (sub pkt 8 24) (wpan/wpanpeerconfig-peer-ipv6 peer))
+                                  (equal (sub pkt 48 dgram-size) udp-pay))
+                           ""
+                           "payload-mismatch"))))))
+           (acc1 (chk (fx= (len rt-err) 0) (cat "wpan 6LoWPAN shuffled reassembly: " rt-err) acc))
+           (mut (wpan-check-mutation peer dst-ext i s1))
+           (acc2 (chk (car mut) "wpan 6LoWPAN invalid mutation was not rejected" acc1)))
+      (run-suite-wpan-loop peer dst-ext (fx+ i 1) n (cdr mut) acc2))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Suite 4: WWAN MBIM NTB16/NTB32 Fuzzing (250 trials)
+;; ---------------------------------------------------------------------------
+
+;; Generate a list of cnt random IPv4/IPv6 datagrams (40..1500 B) matching allowed-fam.
+(def- wwan-gen-dgrams ((cnt i64) (allowed-fam i64) (seed i64) (acc (list str)))
+    -> (pair (list str) i64)
+  (if (fx<= cnt 0)
+    (cons (reverse acc) seed)
+    (let* ((rl (lcg-range seed 40 1500))
+           (dlen (car rl))
+           (rb (rand-bytes (cdr rl) (fx- dlen 1)))
+           (vbyte (cond
+                    ((fx= allowed-fam 4) 69)
+                    ((fx= allowed-fam 6) 96)
+                    ((fx= (fxand cnt 1) 0) 96)
+                    (t 69)))
+           (dg (cat (bytes-byte vbyte) (car rb))))
+      (wwan-gen-dgrams (fx- cnt 1) allowed-fam (cdr rb) (cons dg acc)))))
+
+;; Deframe every NTB blob in blobs and concatenate all recovered datagrams in order.
+(def- wwan-deframe-all ((p wwan/NtbParams) (sid i64) (blobs (list str)) (allowed-fam i64)
+                        (acc (list str))) -> (res/Result (list str) str)
+  (if (null blobs)
+    (res/Ok acc)
+    (match (wwan/wwan-ntb-deframe p sid (car blobs) allowed-fam)
+      ((res/Err e) (res/Err e))
+      ((res/Ok dgs)
+       (wwan-deframe-all p sid (cdr blobs) allowed-fam (append acc dgs))))))
+
+;; Pick valid directional NtbParams (NTB16 or NTB32) with power-of-two alignment/divisor >= 4.
+(def- wwan-gen-params ((trial i64) (seed i64)) -> (pair wwan/NtbParams i64)
+  (let* ((mode (if (fx= (fxand (fxshr trial 3) 1) 0) (wwan/NTB-MODE-16) (wwan/NTB-MODE-32)))
+         (ra (lcg-range seed 0 2))
+         (al (cond ((fx= (car ra) 0) 4) ((fx= (car ra) 1) 8) (t 16)))
+         (rd (lcg-range (cdr ra) 0 2))
+         (dv (cond ((fx= (car rd) 0) 4) ((fx= (car rd) 1) 8) (t 16)))
+         (rr (lcg-range (cdr rd) 0 (fx- dv 1)))
+         (rm (car rr))
+         (rmax (lcg-range (cdr rr) 0 2))
+         (max-ntb (cond ((fx= (car rmax) 0) 4096) ((fx= (car rmax) 1) 8192) (t 16384)))
+         (p (wwan/make-ntbparams mode max-ntb max-ntb al dv rm al dv rm 8 1500)))
+    (cons p (cdr rmax))))
+
+;; Inject 1 of 8 malformed NTB mutations and assert wwan-ntb-deframe fails closed with Err.
+(def- wwan-check-mutation ((p wwan/NtbParams) (sid i64) (blob str) (allowed-fam i64)
+                           (trial i64) (seed i64)) -> (pair bool i64)
+  (let* ((cls (fxmod trial 8))
+         (is16 (fx= (wwan/ntbparams-ntb-mode p) (wwan/NTB-MODE-16)))
+         (ndp-idx (if is16 (read-u16-le blob 10) (read-u32-le blob 12)))
+         (ndp-len (read-u16-le blob (fx+ ndp-idx 4)))
+         (entry0 (fx+ ndp-idx (if is16 8 16)))
+         (d0-off (if is16 (read-u16-le blob entry0) (read-u32-le blob entry0))))
+    (cond
+      ((fx= cls 0)
+       (let ((bad (patch-byte blob 0 (fxxor (byte blob 0) 1))))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      ((fx= cls 1)
+       (let ((bad (patch-byte blob ndp-idx (fxxor (byte blob ndp-idx) 1))))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      ((fx= cls 2)
+       (let ((bad
+               (cond
+                 ((fx= (fxand seed 1) 0) (sub blob 0 (fx- (len blob) 1)))
+                 (is16 (patch-u16-le blob 8 (fx+ ndp-idx 4)))
+                 (t (patch-u32-le blob 8 (fx+ ndp-idx 4))))))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      ((fx= cls 3)
+       (let* ((ov-off (fx+ ndp-idx (wwan/ntbparams-ndp-in-rem p)))
+              (bad (if is16 (patch-u16-le blob entry0 ov-off) (patch-u32-le blob entry0 ov-off))))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      ((fx= cls 4)
+       (let ((bad (if is16
+                    (patch-u16-le blob entry0 (fx+ d0-off 1))
+                    (patch-u32-le blob entry0 (fx+ d0-off 1)))))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      ((fx= cls 5)
+       (let* ((term-off (fx- (fx+ ndp-idx ndp-len) (if is16 4 8)))
+              (bad (if is16
+                     (patch-u16-le (patch-u16-le blob term-off d0-off) (fx+ term-off 2) 40)
+                     (patch-u32-le (patch-u32-le blob term-off d0-off) (fx+ term-off 4) 40))))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      ((fx= cls 6)
+       (let* ((bad-nib (cond ((fx= allowed-fam 4) 96) ((fx= allowed-fam 6) 69) (t 80)))
+              (bad (patch-byte blob d0-off bad-nib)))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p sid bad allowed-fam)) seed)))
+      (t
+       (let ((wrong-sid (fxand (fx+ sid 1) 255)))
+         (cons (res/err-p (wwan/wwan-ntb-deframe p wrong-sid blob allowed-fam)) seed))))))
+
+;; Run 250 deterministic WWAN NTB16/NTB32 batch round-trip and mutation fuzz trials.
+(def- run-suite-wwan-loop ((i i64) (n i64) (seed i64) (acc bool)) -> (pair bool i64) !io
+  (if (fx>= i n)
+    (cons acc seed)
+    (let* ((gp (wwan-gen-params i seed))
+           (p (car gp))
+           (rsid (lcg-range (cdr gp) 0 255))
+           (sid (car rsid))
+           (rfam (lcg-range (cdr rsid) 0 2))
+           (allowed-fam (cond ((fx= (car rfam) 0) 4) ((fx= (car rfam) 1) 6) (t 10)))
+           (rcnt (lcg-range (cdr rfam) 1 8))
+           (gd (wwan-gen-dgrams (car rcnt) allowed-fam (cdr rcnt) nil))
+           (dgrams (car gd))
+           (s1 (cdr gd))
+           (framed (wwan/wwan-ntb-frame-batch p sid dgrams allowed-fam)))
+      (if (or (res/err-p framed) (null (res/ok-val framed)))
+        (run-suite-wwan-loop (fx+ i 1) n s1 (chk nil "wwan-ntb-frame-batch failed on valid batch" acc))
+        (let* ((blobs (res/ok-val framed))
+               (deframed (wwan-deframe-all p sid blobs allowed-fam nil))
+               (rt-ok (and (res/ok-p deframed) (str-list-eq-p (res/ok-val deframed) dgrams)))
+               (acc1 (chk rt-ok "wwan NTB round-trip datagram mismatch" acc))
+               (mut (wwan-check-mutation p sid (car blobs) allowed-fam i s1))
+               (acc2 (chk (car mut) "wwan NTB invalid mutation was not rejected" acc1)))
+          (run-suite-wwan-loop (fx+ i 1) n (cdr mut) acc2))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Execute all 4 seeded wireless fuzz suites (250 trials each = 1,000 total fuzz trials).
+(def xa-cli-main () -> i64 !io
+  (let* ((trials 250)
+         (r1 (run-suite-wpa3-loop 0 trials 1337001 t))
+         (ok1 (car r1))
+         (s1 (cdr r1))
+         (ble-st-r (ble-make-encrypted-state))
+         (r2 (match ble-st-r
+               ((res/Err e) (cons (chk nil e ok1) s1))
+               ((res/Ok enc-st) (run-suite-ble-loop enc-st 0 trials s1 ok1))))
+         (ok2 (car r2))
+         (s2 (cdr r2))
+         (peer-ext "PEER0001")
+         (dst-ext "HOST0001")
+         (peer-cfg (wpan/make-wpanpeerconfig
+                     1 4660 1 1 (wlabi/make-keyslotid 1 1)
+                     peer-ext (wpan-ll-ipv6 peer-ext) 7))
+         (r3 (run-suite-wpan-loop peer-cfg dst-ext 0 trials s2 ok2))
+         (ok3 (car r3))
+         (s3 (cdr r3))
+         (r4 (run-suite-wwan-loop 0 trials s3 ok3))
+         (ok4 (car r4)))
+    (if ok4
+      (progn
+        (print "[PASS] run_os_net_wl_fuzz_test: 4 suites, 1000 fuzz trials passed")
+        0)
+      (progn
+        (print-err "[FAIL] run_os_net_wl_fuzz_test: one or more fuzz assertions failed")
+        1))))
