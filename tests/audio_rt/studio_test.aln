@@ -1,0 +1,384 @@
+;;; tests/audio_rt/studio_test.aln -- End-to-end tests for AlienAudio DSP Studio (build_studio.aln,
+;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 12
+;;; audited wasm32 modules) and emit_kernel.aln (c11, wasm, a64, x64, named & positional CLI, Phase 2).
+;;; Runs under alien-run (`./build/alien-run --lib-dir lib tests/audio_rt/studio_test.aln`).
+
+(import sh :as sh)
+(import str :as s)
+(import audio_rt.manifest :as mf)
+
+;; Fail loudly when `ok` is false.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "[FAIL] studio_test: " msg))))
+
+;; Resolve Alien repository root.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+
+;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
+(def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-in-dir root nil
+                  (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                (sh/path-join root script-rel))
+                          args)
+                  ""))
+
+;; Replace first occurrence of `old` in `hay` with `rep` (failing if `old` is absent).
+(def- replace-once ((hay str) (old str) (rep str)) -> str
+  (let ((idx (string-find hay old 0)))
+    (if (fx< idx 0)
+      (error (cat "studio_test: replace-once target not found: " old))
+      (cat (sub hay 0 idx) rep (sub hay (fx+ idx (len old)) (len hay))))))
+
+;; Re-pin an asset's `bytes` and `sha256` inside `studio_manifest.json` so negative controls test policy, not just hash.
+(def- repin-asset-manifest ((sdir str) (fname str) (old-raw str) (new-raw str)) -> i64 (!fs !fs-ro)
+  (let* ((mp (sh/path-join sdir "studio_manifest.json"))
+         (m0 (read-file mp))
+         (old-ent (cat "\"" fname "\":{\"bytes\":" (str (len old-raw)) ",\"sha256\":\"" (mf/sha256-hex old-raw) "\"}"))
+         (new-ent (cat "\"" fname "\":{\"bytes\":" (str (len new-raw)) ",\"sha256\":\"" (mf/sha256-hex new-raw) "\"}")))
+    (write-file mp (replace-once m0 old-ent new-ent))
+    0))
+
+;; Copy a built Studio directory into a fresh temp copy `dst` for mutating negative tests.
+(def- clone-dir ((src str) (dst str)) -> i64 (!fs !fs-ro !exec)
+  (assert-true (sh/copy-tree src dst) (cat "copy-tree failed: " src " -> " dst)))
+
+;; Assert that `publish_pages.aln --check-only --out-dir dir` fails (rc != 0) with stderr containing `needle`.
+(def- expect-publish-fail ((root str) (dir str) (needle str) (label str)) -> i64 (!fs-ro !exec)
+  (let* ((r (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" dir)))
+         (rc (at r 0))
+         (comb (cat (at r 1) "\n" (at r 2))))
+    (assert-true (not (fx= rc 0)) (cat label ": expected publish_pages failure, got rc=0"))
+    (assert-true (s/contains comb needle) (cat label ": expected diagnostic '" needle "', got:\n" comb))
+    0))
+
+;; Test build_studio.aln, publish_pages.aln positive gate, and 8 security/CLI negative controls.
+(def- test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rb (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sdir)))
+         (_1 (assert-true (fx= (at rb 0) 0) (cat "build_studio failed:\n" (at rb 1) (at rb 2))))
+         (rp (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" sdir)))
+         (_2 (assert-true (fx= (at rp 0) 0) (cat "publish_pages --check-only failed:\n" (at rp 1) (at rp 2))))
+         (man-sha (mf/sha256-hex (read-file (sh/path-join sdir "studio_manifest.json"))))
+         (rp2 (run-script root "examples/audio_rt/studio/publish_pages.aln"
+                          (list "--check-only" "--out-dir" sdir "--expected-manifest-sha" man-sha)))
+         (_3 (assert-true (fx= (at rp2 0) 0) (cat "publish_pages --expected-manifest-sha failed:\n" (at rp2 2))))
+         ;; CLI negative controls: unknown flags & dangling --out-dir MUST exit 2
+         (b-unk (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--bogus")))
+         (_4 (assert-true (fx= (at b-unk 0) 2) (cat "build_studio --bogus must exit 2, got " (str (at b-unk 0)))))
+         (b-dng (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir")))
+         (_5 (assert-true (fx= (at b-dng 0) 2) (cat "build_studio dangling --out-dir must exit 2, got " (str (at b-dng 0)))))
+         (p-unk (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--bogus")))
+         (_6 (assert-true (fx= (at p-unk 0) 2) (cat "publish_pages --bogus must exit 2, got " (str (at p-unk 0)))))
+         (p-dng (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--out-dir")))
+         (_7 (assert-true (fx= (at p-dng 0) 2) (cat "publish_pages dangling --out-dir must exit 2, got " (str (at p-dng 0)))))
+         ;; Symlinked --out-dir must be refused by build_studio.aln
+         (sym-out (sh/path-join tdir "sym_studio_out"))
+         (_ln0 (sh/exec-cmd (list "ln" "-s" sdir sym-out) ""))
+         (b-sym (run-script root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sym-out)))
+         (_8 (assert-true (fx= (at b-sym 0) 1) "build_studio must refuse symlinked --out-dir")))
+    ;; Negative 1: commented-out strong CSP + weak active CSP with 'unsafe-inline'
+    (let* ((d1 (sh/path-join tdir "neg_csp"))
+           (_c (clone-dir sdir d1))
+           (hp (sh/path-join d1 "index.html"))
+           (h0 (read-file hp))
+           (strong "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'\">")
+           (weak (cat "<!-- " strong " -->\n  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' 'unsafe-inline'\">"))
+           (h1 (replace-once h0 strong weak)))
+      (write-file hp h1)
+      (repin-asset-manifest d1 "index.html" h0 h1)
+      (expect-publish-fail root d1 "unsafe-inline" "commented-out CSP bypass"))
+    ;; Negative 2: stray extra file in output dir
+    (let* ((d2 (sh/path-join tdir "neg_stray"))
+           (_c (clone-dir sdir d2)))
+      (write-file (sh/path-join d2 "stray.txt") "unexpected")
+      (expect-publish-fail root d2 "inventory mismatch" "stray file in output dir"))
+    ;; Negative 3: symlinked asset in output dir
+    (let* ((d3 (sh/path-join tdir "neg_sym"))
+           (_c (clone-dir sdir d3))
+           (css-p (sh/path-join d3 "studio.css"))
+           (ext-p (sh/path-join tdir "ext_studio.css")))
+      (write-file ext-p (read-file css-p))
+      (sys-unlink css-p)
+      (sh/exec-cmd (list "ln" "-s" ext-p css-p) "")
+      (expect-publish-fail root d3 "symlink" "symlinked asset"))
+    ;; Negative 4: tampered .wasm binary byte
+    (let* ((d4 (sh/path-join tdir "neg_wasm"))
+           (_c (clone-dir sdir d4))
+           (wp (sh/path-join d4 "chorus.unshared.wasm"))
+           (w0 (read-file wp)))
+      (write-file wp (cat w0 "X"))
+      (expect-publish-fail root d4 "byte mismatch" "tampered wasm binary"))
+    ;; Negative 5: forbidden frame-ancestors directive in <meta> CSP
+    (let* ((d5 (sh/path-join tdir "neg_fa"))
+           (_c (clone-dir sdir d5))
+           (hp (sh/path-join d5 "index.html"))
+           (h0 (read-file hp))
+           (h1 (replace-once h0 "form-action 'none'" "form-action 'none'; frame-ancestors 'none'")))
+      (write-file hp h1)
+      (repin-asset-manifest d5 "index.html" h0 h1)
+      (expect-publish-fail root d5 "frame-ancestors" "forbidden frame-ancestors in meta CSP"))
+    ;; Negative 6: forbidden inline onclick= handler & style= attribute
+    (let* ((d6 (sh/path-join tdir "neg_on"))
+           (_c (clone-dir sdir d6))
+           (hp (sh/path-join d6 "index.html"))
+           (h0 (read-file hp))
+           (h1 (replace-once h0 "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\"")))
+      (write-file hp h1)
+      (repin-asset-manifest d6 "index.html" h0 h1)
+      (expect-publish-fail root d6 "event handler" "forbidden onclick= handler"))
+    ;; Negative 7: forbidden inline <script> body
+    (let* ((d7 (sh/path-join tdir "neg_sc"))
+           (_c (clone-dir sdir d7))
+           (hp (sh/path-join d7 "index.html"))
+           (h0 (read-file hp))
+           (h1 (replace-once h0 "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>")))
+      (write-file hp h1)
+      (repin-asset-manifest d7 "index.html" h0 h1)
+      (expect-publish-fail root d7 "inline <script>" "forbidden inline script body"))
+    (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
+    0))
+
+;; Verify `emit_kernel.aln` output files and ELF magic for x64 target.
+(def- check-emit-target ((root str) (tdir str) (kname str) (tgt str) (named-p bool)) -> i64 (!fs-ro !exec)
+  (let* ((od (sh/path-join tdir (cat "ek_" kname "_" tgt (if named-p "_n" "_p"))))
+         (args (if named-p
+                 (list "--kernel" kname "--target" tgt "--out" od)
+                 (list kname od tgt)))
+         (r (run-script root "examples/audio_rt/emit_kernel.aln" args))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2)))
+    (assert-true (fx= rc 0) (cat "emit_kernel " kname " (" tgt ") failed:\n" out "\n" err))
+    (assert-true (s/contains out "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]"))
+    (if (equal tgt "x64")
+      (let* ((ents (sys-readdir od))
+             (has-obj (any-ends-with-p ents ".x86_64.o"))
+             (has-man (any-ends-with-p ents ".x64.manifest.json")))
+        (assert-true (and has-obj has-man) (cat "emit_kernel x64 missing .x86_64.o or manifest for " kname))
+        (let ((obj-raw (read-file (sh/path-join od (find-ends-with ents ".x86_64.o")))))
+          (assert-true (and (fx>= (len obj-raw) 4) (fx= (byte obj-raw 0) 127) (fx= (byte obj-raw 1) 69)
+                            (fx= (byte obj-raw 2) 76) (fx= (byte obj-raw 3) 70))
+                       (cat "emit_kernel x64 invalid ELF magic for " kname))))
+      0)
+    0))
+
+;; True when any string in `xs` ends with `sfx`.
+(def- any-ends-with-p ((xs (list str)) (sfx str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (fx>= (len (car xs)) (len sfx))
+          (equal (sub (car xs) (fx- (len (car xs)) (len sfx)) (len (car xs))) sfx))
+     t)
+    (t (any-ends-with-p (cdr xs) sfx))))
+
+;; Return the first string in `xs` ending with `sfx`.
+(def- find-ends-with ((xs (list str)) (sfx str)) -> str
+  (cond
+    ((null xs) "")
+    ((and (fx>= (len (car xs)) (len sfx))
+          (equal (sub (car xs) (fx- (len (car xs)) (len sfx)) (len (car xs))) sfx))
+     (car xs))
+    (t (find-ends-with (cdr xs) sfx))))
+
+;; Test emit_kernel.aln across --list, documented named flags, positional flags, and Phase 2 kernels on all 4 targets.
+(def- test-emit-kernel ((root str) (tdir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((rl (run-script root "examples/audio_rt/emit_kernel.aln" (list "--list")))
+         (lo (at rl 1)))
+    (assert-true (fx= (at rl 0) 0) "emit_kernel --list failed")
+    (assert-true (and (s/contains lo "w7_rnn_vad") (s/contains lo "w10b_full")
+                      (s/contains lo "binaural_hrtf") (s/contains lo "pitch_shift")
+                      (s/contains lo "multiband_comp3") (s/contains lo "chorus")
+                      (s/contains lo "flanger"))
+                 "emit_kernel --list missing Phase 2 kernels")
+    ;; Negative CLI checks
+    (let ((r-unk (run-script root "examples/audio_rt/emit_kernel.aln" (list "--bogus")))
+          (r-dng (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel"))))
+      (assert-true (fx= (at r-unk 0) 2) "emit_kernel --bogus must exit 2")
+      (assert-true (fx= (at r-dng 0) 2) "emit_kernel dangling --kernel must exit 2"))
+    ;; Documented docs/AUDIO-DSP.md named commands
+    (check-emit-target root tdir "w1_biquad8" "a64" t)
+    (check-emit-target root tdir "w3_synth64" "wasm" t)
+    (check-emit-target root tdir "w6_comp_lim" "c11" t)
+    ;; Phase 2 kernels across all 4 targets (c11, wasm, a64, x64) using both named and positional forms
+    (check-emit-target root tdir "chorus" "c11" nil)
+    (check-emit-target root tdir "chorus_unfused" "wasm" nil)
+    (check-emit-target root tdir "chorus" "a64" nil)
+    (check-emit-target root tdir "chorus" "x64" nil)
+    (check-emit-target root tdir "binaural_hrtf" "c11" t)
+    (check-emit-target root tdir "binaural_hrtf" "wasm" t)
+    (check-emit-target root tdir "binaural_hrtf" "a64" t)
+    (check-emit-target root tdir "binaural_hrtf" "x64" t)
+    (check-emit-target root tdir "w7_rnn_vad" "c11" t)
+    (check-emit-target root tdir "w7_rnn_vad" "wasm" t)
+    (check-emit-target root tdir "w7_rnn_vad" "a64" t)
+    (check-emit-target root tdir "w7_rnn_vad" "x64" t)
+    (check-emit-target root tdir "pitch_shift" "c11" t)
+    (check-emit-target root tdir "pitch_shift" "wasm" t)
+    (check-emit-target root tdir "pitch_shift" "a64" t)
+    (check-emit-target root tdir "pitch_shift" "x64" t)
+    (check-emit-target root tdir "multiband_comp3" "c11" t)
+    (check-emit-target root tdir "multiband_comp3" "wasm" t)
+    (check-emit-target root tdir "multiband_comp3" "a64" t)
+    (check-emit-target root tdir "multiband_comp3" "x64" t)
+    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, 5 Phase 2 kernels x 4 targets)")
+    0))
+
+;; Build the Node.js verification script that loads ALL 12 built Studio modules through real adsp_main/adsp_processor/studio_app.
+(def- studio-node-harness-src ((sdir str)) -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "import path from 'node:path';\n"
+    "import { webcrypto } from 'node:crypto';\n"
+    "import { pathToFileURL } from 'node:url';\n"
+    "if (!globalThis.crypto || !globalThis.crypto.subtle) globalThis.crypto = webcrypto;\n"
+    "const sdir = \"" (mf/json-escape sdir) "\";\n"
+    "const adspMain = await import(pathToFileURL(path.join(sdir, 'adsp_main.mjs')).href);\n"
+    "const adspRing = await import(pathToFileURL(path.join(sdir, 'adsp_ring.mjs')).href);\n"
+    "const adspProc = await import(pathToFileURL(path.join(sdir, 'adsp_processor.mjs')).href);\n"
+    "const studioApp = await import(pathToFileURL(path.join(sdir, 'studio_app.mjs')).href);\n"
+    "function assert(c, m) { if (!c) throw new Error('ASSERT: ' + m); }\n"
+    "function makePortPair() {\n"
+    "  let closed = false;\n"
+    "  const mk = (other) => {\n"
+    "    const q = []; let h = null; let sched = false;\n"
+    "    const drain = () => { sched = false; while (!closed && h && q.length) h({ data: q.shift() }); };\n"
+    "    return {\n"
+    "      get onmessage() { return h; },\n"
+    "      set onmessage(fn) { h = fn; if (fn && q.length && !sched) { sched = true; queueMicrotask(drain); } },\n"
+    "      postMessage(d) { if (!closed) other()._enq(d); },\n"
+    "      _enq(d) { if (!closed) { q.push(d); if (h && !sched) { sched = true; queueMicrotask(drain); } } },\n"
+    "      close() { closed = true; },\n"
+    "    };\n"
+    "  };\n"
+    "  let b; const a = mk(() => b); b = mk(() => a); return [a, b];\n"
+    "}\n"
+    "class FakeGain { connect() {} disconnect() {} }\n"
+    "class FakeBase { constructor(o) { this.port = o._port; } }\n"
+    "let frame = 0;\n"
+    "const ProcCls = adspProc.createAdspProcessorClass(FakeBase, () => 48000, () => frame);\n"
+    "const fakeCtx = { sampleRate: 48000, renderQuantumSize: 128, createGain: () => new FakeGain() };\n"
+    "const sm = JSON.parse(fs.readFileSync(path.join(sdir, 'studio_manifest.json'), 'utf8'));\n"
+    "const keys = studioApp.STUDIO_MODULE_KEYS;\n"
+    "assert(keys.length === 12, 'expected 12 STUDIO_MODULE_KEYS');\n"
+    "for (const k of keys) {\n"
+    "  const ent = sm.modules[k];\n"
+    "  assert(ent, 'missing manifest entry ' + k);\n"
+    "  const man = JSON.parse(fs.readFileSync(path.join(sdir, ent.manifest), 'utf8'));\n"
+    "  const wS = new Uint8Array(fs.readFileSync(path.join(sdir, ent.shared)));\n"
+    "  const wU = new Uint8Array(fs.readFileSync(path.join(sdir, ent.unshared)));\n"
+    "  const pU = adspMain.detectVariant(wS, wU, { crossOriginIsolated: false });\n"
+    "  const pS = adspMain.detectVariant(wS, wU, { crossOriginIsolated: true });\n"
+    "  assert(pU && pU.variant === 'unshared', k + ' detectVariant unshared');\n"
+    "  assert(pS && pS.variant === 'shared', k + ' detectVariant shared');\n"
+    "  for (const mode of ['unshared', 'shared']) {\n"
+    "    let proc = null;\n"
+    "    const setup = studioApp.buildModuleSetupOptions(k, man, 48000, { activeIr: 'hall', elevDeg: 15 });\n"
+    "    const h = await adspMain.createAdspWorklet(fakeCtx, man, { wasmShared: wS, wasmUnshared: wU }, {\n"
+    "      crossOriginIsolated: mode === 'shared',\n"
+    "      processorName: 'adsp-audio-worklet',\n"
+    "      ...setup,\n"
+    "      createWorkletNode: (_ctx, _nm, opts) => {\n"
+    "        const [mp, pp] = makePortPair();\n"
+    "        proc = new ProcCls({ ...opts, _port: pp });\n"
+    "        return { port: mp, connect() {}, disconnect() {}, addEventListener() {} };\n"
+    "      },\n"
+    "    });\n"
+    "    assert(h.variant === mode, k + ' variant==' + mode);\n"
+    "    if (k === 'synth64') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 440 / 48000 }, { id: 64, value: 0.8 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'synth64 sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'biquad8') {\n"
+    "      const freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 14000];\n"
+    "      for (let b = 0; b < 8; b++) {\n"
+    "        const c = studioApp.peakingCoeffs(freqs[b], 48000, b % 2 === 0 ? 12.0 : -12.0);\n"
+    "        const rc = studioApp.sendBankBandUpdate(h, 0, b, c);\n"
+    "        assert(rc === adspRing.ADSP_OK, 'biquad8 band ' + b + ' rc=' + rc);\n"
+    "      }\n"
+    "    } else if (k === 'chorus') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 1.2 }, { id: 1, value: 4.0 }, { id: 4, value: 0.5 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'chorus sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'pitch_shift') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 1.25 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'pitch_shift sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'binaural_hrtf') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 6 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'binaural_hrtf sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'multiband_comp3') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 0.4 }, { id: 1, value: 3.0 }, { id: 4, value: 1.2 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'multiband_comp3 sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'freeverb') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 0.8 }, { id: 1, value: 0.3 }, { id: 2, value: 0.4 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, 'freeverb sendParamUpdates rc=' + rc);\n"
+    "    } else if (k === 'ns_48k' || k === 'vad_48k') {\n"
+    "      const rc = studioApp.sendParamUpdates(h, [{ id: 0, value: 2 }]);\n"
+    "      assert(rc === adspRing.ADSP_OK, k + ' sendParamUpdates rc=' + rc);\n"
+    "    }\n"
+    "    await new Promise((r) => setTimeout(r, 0));\n"
+    "    const inBuses = man.buses.inputs.map((b) => Array.from({ length: b.width }, () => {\n"
+    "      const a = new Float32Array(128); for (let i = 0; i < 128; i++) a[i] = 0.25 * Math.sin(i * 0.1);\n"
+    "      return a;\n"
+    "    }));\n"
+    "    const outBuses = man.buses.outputs.map((b) => Array.from({ length: b.width }, () => new Float32Array(128)));\n"
+    "    for (let q = 0; q < 6; q++) {\n"
+    "      const keep = proc.process(inBuses, outBuses, {});\n"
+    "      assert(keep === true, k + ' process returned true');\n"
+    "      frame += 128;\n"
+    "      for (const ob of outBuses) for (const ch of ob) for (let i = 0; i < 128; i++) {\n"
+    "        assert(Number.isFinite(ch[i]), k + ' finite sample');\n"
+    "      }\n"
+    "    }\n"
+    "    assert(proc.kernelErrors === 0 && proc.shapeErrors === 0 && proc.rejectedAnswers === 0,\n"
+    "      k + ' (' + mode + ') zero proc errors');\n"
+    "    const ret = await h.retire();\n"
+    "    assert(ret.ok && ret.acked, k + ' (' + mode + ') retire ok');\n"
+    "  }\n"
+    "}\n"
+    "// Verify Hall, Plate, Chamber KTable IR generation lengths match convolver_1s manifest\n"
+    "for (const kind of ['hall', 'plate', 'chamber']) {\n"
+    "  const ts = studioApp.buildConvolverTables(kind, 48000, 375);\n"
+    "  assert(ts.length === 4 && ts.every((t) => t.values.length === 49500), 'IR tables ' + kind);\n"
+    "}\n"
+    "console.log('[OK] studio_node_harness: all 12 built Studio wasm32 modules verified in shared & unshared modes');\n"))
+
+;; Run the real Node.js Studio harness and web_worklet_browser_test.mjs --studio-dir self-check.
+(def- test-studio-node-and-browser ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node-bin (sh/which "node"))
+    (if (equal node-bin "")
+      (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)
+      (let* ((hp (sh/path-join tdir "studio_verify.mjs"))
+             (_w (write-file hp (studio-node-harness-src sdir)))
+             (r1 (sh/exec-cmd (list node-bin hp) ""))
+             (o1 (s/trim (at r1 1)))
+             (e1 (s/trim (at r1 2))))
+        (if (not (equal o1 "")) (print o1) nil)
+        (assert-true (fx= (at r1 0) 0) (cat "studio_node_harness failed:\n" o1 "\n" e1))
+        (assert-true (s/contains o1 "all 12 built Studio wasm32 modules verified")
+                     "studio_node_harness missing pass marker")
+        (let* ((br (sh/path-join root "tests/audio_rt/web_worklet_browser_test.mjs"))
+               (r2 (sh/exec-cmd (list node-bin br "--studio-dir" sdir "--self-check") ""))
+               (o2 (s/trim (at r2 1)))
+               (e2 (s/trim (at r2 2))))
+          (if (not (equal o2 "")) (print o2) nil)
+          (assert-true (fx= (at r2 0) 0) (cat "web_worklet_browser_test --studio-dir --self-check failed:\n" o2 "\n" e2))
+          0)))
+    (progn (print "[SKIP] studio_test: node not found on PATH for Studio JS/Wasm harness") 0)))
+
+;; Run all Studio and CLI test suites inside an isolated temporary directory.
+(def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((sdir (sh/path-join tdir "studio_pages")))
+    (test-studio-build-and-publish root tdir sdir)
+    (test-studio-node-and-browser root tdir sdir)
+    (test-emit-kernel root tdir)
+    (print "[PASS] studio_test: ALL Studio build/publish/Wasm12/CSP/CLI/x64 gates PASSED")
+    0))
+
+;; Suite entry point (for `alien --run main`).
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (repo-root)))
+    (sh/with-temp-dir "audio_rt_studio"
+      (lambda ((tdir str)) -> i64 (run-all root tdir)))))
+
+;; CLI entry point (for `alien-run`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (main))
