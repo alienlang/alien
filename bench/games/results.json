@@ -1,6 +1,6 @@
 {
   "schema": "alien_games_benchmarks_v1",
-  "timestamp_utc": "2026-12-11T01:37:58.290Z",
+  "timestamp_utc": "2026-12-11T04:22:33.159Z",
   "comparators_skipped": {
     "c11_wasm32": "[SKIP] wasm-ld not installed on host",
     "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
@@ -17,49 +17,49 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.031,
-        "us_per_tick": 36.77,
-        "min_ms": 10.458,
-        "max_ms": 16.283,
+        "median_ms": 9.207,
+        "us_per_tick": 30.69,
+        "min_ms": 8.743,
+        "max_ms": 10.957,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 14.178,
-        "us_per_tick": 47.26,
-        "min_ms": 13.583,
-        "max_ms": 19.173,
+        "median_ms": 11.813,
+        "us_per_tick": 39.38,
+        "min_ms": 11.071,
+        "max_ms": 14.628,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.29
+      "speedup_alien_vs_js": 1.28
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.965,
-        "us_per_tick": 36.55,
-        "min_ms": 10.298,
-        "max_ms": 26.344,
+        "median_ms": 9.389,
+        "us_per_tick": 31.3,
+        "min_ms": 9.175,
+        "max_ms": 18.644,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 13.041,
-        "us_per_tick": 43.47,
-        "min_ms": 12.326,
-        "max_ms": 15.452,
+        "median_ms": 11.433,
+        "us_per_tick": 38.11,
+        "min_ms": 11.319,
+        "max_ms": 13.141,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.19
+      "speedup_alien_vs_js": 1.22
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 29.548,
-      "us_per_tick": 98.49,
+      "median_ms": 14.842,
+      "us_per_tick": 49.47,
       "checksum": 6801931.0691
     }
   },
@@ -69,97 +69,101 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 18.202,
-        "us_per_tick": 60.67,
-        "min_ms": 17.145,
-        "max_ms": 20.768,
+        "median_ms": 14.765,
+        "us_per_tick": 49.22,
+        "min_ms": 14.688,
+        "max_ms": 15.65,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 24.168,
-        "us_per_tick": 80.56,
-        "min_ms": 16.508,
-        "max_ms": 36.045,
+        "median_ms": 13.987,
+        "us_per_tick": 46.62,
+        "min_ms": 13.863,
+        "max_ms": 30.007,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 1.33
+      "speedup_alien_vs_js": 0.95
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 21.756,
-        "us_per_tick": 72.52,
-        "min_ms": 19.166,
-        "max_ms": 25.391,
+        "median_ms": 17.74,
+        "us_per_tick": 59.13,
+        "min_ms": 17.175,
+        "max_ms": 19.185,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 13.938,
-        "us_per_tick": 46.46,
-        "min_ms": 12.631,
-        "max_ms": 19.276,
+        "median_ms": 10.855,
+        "us_per_tick": 36.18,
+        "min_ms": 10.721,
+        "max_ms": 15.538,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.64
+      "speedup_alien_vs_js": 0.61
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 33.35,
-      "us_per_tick": 111.17,
+      "median_ms": 17.987,
+      "us_per_tick": 59.96,
       "checksum": 335502.0419
     },
-    "compiler_ceiling_note": "In O(n^2) pairwise scan with conditional f64-vec-set writes, current Wasm32 backend emits 11 rt_w1d_vec_writable + 28 __wasm_chk8 checks per inner loop (~104 us/tick, 159x under 16.67 ms 60 Hz budget)."
+    "compiler_ceiling_note": "Single-latch g2-find-hit (&f64-vec) beats Go Wasm on both Node V8 (14.77 ms, 1.22x vs Go, 0.95x vs JS) and Bun JSC (17.74 ms); BCE removes f64-vec length checks in lc0 while src/xa_be_wasm_cfg.aln:1011 still emits inline memlim checks on l.loadx (~49-59 us/tick, >280x under 16.67 ms 60 Hz budget)."
   },
   "g3_payload_footprint": {
     "plasma_rift_wasm": {
-      "raw_bytes": 157022,
-      "gzip9_bytes": 66899
+      "raw_bytes": 121890,
+      "gzip9_bytes": 47992
     },
     "hyperion_3d_wasm": {
-      "raw_bytes": 178704,
-      "gzip9_bytes": 79766
+      "raw_bytes": 152104,
+      "gzip9_bytes": 62114
+    },
+    "aether_drift_3d_wasm": {
+      "raw_bytes": 148755,
+      "gzip9_bytes": 59925
     },
     "saucer_breaker_wasm": {
-      "raw_bytes": 179544,
-      "gzip9_bytes": 77142
+      "raw_bytes": 141303,
+      "gzip9_bytes": 55290
     },
     "nebula_drop_wasm": {
-      "raw_bytes": 166633,
-      "gzip9_bytes": 72128
+      "raw_bytes": 131871,
+      "gzip9_bytes": 52083
     },
     "swarm_gliese_wasm": {
-      "raw_bytes": 165690,
-      "gzip9_bytes": 71085
+      "raw_bytes": 135230,
+      "gzip9_bytes": 54015
     },
     "kepler_dash_wasm": {
-      "raw_bytes": 207855,
-      "gzip9_bytes": 91500
+      "raw_bytes": 177844,
+      "gzip9_bytes": 71429
     },
     "titan_defense_wasm": {
-      "raw_bytes": 219214,
-      "gzip9_bytes": 96399
+      "raw_bytes": 185120,
+      "gzip9_bytes": 74058
     },
     "web_host_mjs": {
-      "raw_bytes": 53032,
-      "gzip9_bytes": 12144
+      "raw_bytes": 39243,
+      "gzip9_bytes": 8671
     },
     "webgl2_renderer_mjs": {
-      "raw_bytes": 35232,
-      "gzip9_bytes": 8982
+      "raw_bytes": 42895,
+      "gzip9_bytes": 10184
     },
     "lazy_audio_rt_synth64_wasm": {
       "raw_bytes": 12820,
-      "gzip9_bytes": 4338
+      "gzip9_bytes": 4314
     },
     "lazy_agmp_livec_wasm": {
-      "raw_bytes": 105699,
-      "gzip9_bytes": 43961
+      "raw_bytes": 93769,
+      "gzip9_bytes": 36394
     },
     "alien_bench_kernels_wasm": {
       "raw_bytes": 61074,
@@ -175,20 +179,20 @@
     "g4a_saucer_breaker_o1": {
       "opt": "-O1",
       "runs": 5,
-      "median_ms": 853.13,
-      "min_ms": 641.88,
-      "max_ms": 1027.64,
-      "raw_bytes": 159217,
-      "gzip9_bytes": 60510
+      "median_ms": 383.4,
+      "min_ms": 370.34,
+      "max_ms": 524.08,
+      "raw_bytes": 138715,
+      "gzip9_bytes": 54505
     },
     "g4a_saucer_breaker_o2": {
       "opt": "-O2",
       "runs": 5,
-      "median_ms": 842.3,
-      "min_ms": 701.93,
-      "max_ms": 1015.54,
-      "raw_bytes": 180691,
-      "gzip9_bytes": 69398
+      "median_ms": 497.1,
+      "min_ms": 462.35,
+      "max_ms": 573.63,
+      "raw_bytes": 164674,
+      "gzip9_bytes": 64373
     },
     "g4b_agmp_live_mutation": {
       "obs_window_ms": 250,
@@ -199,13 +203,13 @@
       "applied_fraction_16_67ms_cutoff_cohort": 1,
       "applied_fraction_25ms_all_submitted": 1,
       "applied_fraction_250ms_all_submitted": 1,
-      "p50_ms": 2.343,
-      "p95_ms": 4.785,
-      "p99_ms": 6.02,
-      "max_applied_ms": 8.485,
-      "livec_compile_p50_ms": 0.32,
-      "livec_wasm_bytes": 105699,
-      "livec_wasm_gzip9_bytes": 43961
+      "p50_ms": 1.804,
+      "p95_ms": 2.594,
+      "p99_ms": 3.23,
+      "max_applied_ms": 5.682,
+      "livec_compile_p50_ms": 0.26,
+      "livec_wasm_bytes": 93769,
+      "livec_wasm_gzip9_bytes": 36394
     }
   }
 }

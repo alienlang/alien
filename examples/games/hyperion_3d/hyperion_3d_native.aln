@@ -27,8 +27,11 @@
              (a1 (bytes-u32-at raw-hdr 8))
              (a2 (bytes-u32-at raw-hdr 12))
              (in-len (host-in-len ctx))
-             (in-b (if (fx> in-len 0) (ffi-read-str (host-in-ptr ctx) in-len) ""))
-             (cmd (gnat/make-agnativecmd op a0 a1 a2 in-b ""))
+             (raw-in (if (fx> in-len 0) (ffi-read-str (host-in-ptr ctx) in-len) ""))
+             (ovr-len (if (and (fx= op 2) (fx> a1 0) (fx>= in-len (fx+ 64 a1))) a1 0))
+             (in-b (if (fx> ovr-len 0) (sub raw-in 0 (fx- in-len ovr-len)) raw-in))
+             (ovr-b (if (fx> ovr-len 0) (sub raw-in (fx- in-len ovr-len) in-len) ""))
+             (cmd (gnat/make-agnativecmd op a0 a1 a2 in-b ovr-b))
              (res (gnat/native-ag-dispatch-one st-opt cmd
                     h3/h3-init h3/h3-step h3/h3-render
                     h3/h3-snapshot h3/h3-restore h3/h3-telemetry))

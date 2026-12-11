@@ -91,6 +91,7 @@ async function runLiveRemoteScenario(html, fn, opts = {}) {
       };
     },
     Worker: FakeWorker, AlienGameHost: FakeHost,
+    FramePacer: class { tick() { return 16.67; } record() {} formatBadge() { return '60 FPS'; } },
     AlienAudio: class { constructor() { this.muted = true; } unlock() {} setMusicEnabled() {} },
     AlienAudioRtEngine: class { constructor() { this.muted = true; } unlock() {} setMusicEnabled() {} async initWasm() {} async loadWasm() {} dispatchFrame() {} dispatchAgdl() {} },
     AlienGameStore: class { async init() { return 'memory'; } async open() { return 'memory'; } async getJson(_k, d) { return d; } recordHighScore() {} },

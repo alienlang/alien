@@ -900,6 +900,193 @@ theorem gp8_au_clamp_bpm_bounds (bpm : Int) (hb0 : -100000 ≤ bpm) (hb1 : bpm �
     · simp only [h2, ↓reduceDIte]; omega
     · simp only [h2, ↓reduceDIte]; omega
 
+-- ===========================================================================
+-- G-P9: 6-DOF Camera, Boost Ring Frustum & 3D Particle Budget Guards
+-- ===========================================================================
+
+theorem gp9_cam3d_constants_positive :
+    game_cam3d_guard_g9_max_bank_mrad_typed = 620 ∧
+    game_cam3d_guard_g9_ring_near_mm_typed = 850 ∧
+    game_cam3d_guard_g9_max_canyon_slices_typed = 16 := by
+  decide
+
+theorem gp9_clamp_bank_mrad_bounds (b : Int) (h0 : -100000 ≤ b) (h1 : b ≤ 100000) :
+    -620 ≤ game_cam3d_guard_g9_clamp_bank_mrad_typed b ∧
+    game_cam3d_guard_g9_clamp_bank_mrad_typed b ≤ 620 := by
+  unfold game_cam3d_guard_g9_clamp_bank_mrad_typed
+  rw [wrap_id b (by omega) (by omega), wrap_id (-620) (by decide) (by decide), wrap_id 620 (by decide) (by decide)]
+  by_cases c1 : b < -620
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : b > 620
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp9_clamp_boost_permille_bounds (b : Int) (h0 : -100000 ≤ b) (h1 : b ≤ 100000) :
+    0 ≤ game_cam3d_guard_g9_clamp_boost_permille_typed b ∧
+    game_cam3d_guard_g9_clamp_boost_permille_typed b ≤ 1000 := by
+  unfold game_cam3d_guard_g9_clamp_boost_permille_typed
+  rw [wrap_id b (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 1000 (by decide) (by decide)]
+  by_cases c1 : b < 0
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : b > 1000
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp9_clamp_combo_bounds (c : Int) (h0 : -100000 ≤ c) (h1 : c ≤ 100000) :
+    1 ≤ game_cam3d_guard_g9_clamp_combo_typed c ∧
+    game_cam3d_guard_g9_clamp_combo_typed c ≤ 12 := by
+  unfold game_cam3d_guard_g9_clamp_combo_typed
+  rw [wrap_id c (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 12 (by decide) (by decide)]
+  by_cases c1 : c < 1
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : c > 12
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp9_ring_visible_positive_depth (z : Int) (h0 : -100000 ≤ z) (h1 : z ≤ 100000)
+    (hv : game_cam3d_guard_g9_ring_visible_p_typed z = true) :
+    850 ≤ z ∧ z ≤ 60000 := by
+  unfold game_cam3d_guard_g9_ring_visible_p_typed at hv
+  rw [wrap_id z (by omega) (by omega), wrap_id 850 (by decide) (by decide), wrap_id 60000 (by decide) (by decide)] at hv
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+  omega
+
+theorem gp9_clamp_ring_rad_mm_bounds (r : Int) (h0 : -100000 ≤ r) (h1 : r ≤ 100000) :
+    750 ≤ game_cam3d_guard_g9_clamp_ring_rad_mm_typed r ∧
+    game_cam3d_guard_g9_clamp_ring_rad_mm_typed r ≤ 1800 := by
+  unfold game_cam3d_guard_g9_clamp_ring_rad_mm_typed
+  rw [wrap_id r (by omega) (by omega), wrap_id 750 (by decide) (by decide), wrap_id 1800 (by decide) (by decide)]
+  by_cases c1 : r < 750
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : r > 1800
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp9_clamp_canyon_slices_bounds (k : Int) (h0 : -100000 ≤ k) (h1 : k ≤ 100000) :
+    0 ≤ game_cam3d_guard_g9_clamp_canyon_slices_typed k ∧
+    game_cam3d_guard_g9_clamp_canyon_slices_typed k ≤ 16 := by
+  unfold game_cam3d_guard_g9_clamp_canyon_slices_typed
+  rw [wrap_id k (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 16 (by decide) (by decide)]
+  by_cases c1 : k < 0
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : k > 16
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp9_particle_budget_bounded (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000)
+    (hok : game_cam3d_guard_g9_particle_budget_ok_p_typed n = true) :
+    0 ≤ n ∧ n ≤ 64 := by
+  unfold game_cam3d_guard_g9_particle_budget_ok_p_typed at hok
+  rw [wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 64 (by decide) (by decide)] at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  omega
+
+-- ===========================================================================
+-- G-P10: Cross-ISA Deterministic Replay & Rollback Ring Invariants
+-- ===========================================================================
+
+theorem gp10_lockstep_constants_exact :
+    game_lockstep_guard_g10_ring_cap_typed = 16 ∧
+    game_lockstep_guard_g10_max_replay_ticks_typed = 300 ∧
+    game_lockstep_guard_g10_replay_wire_bytes_typed 300 = 3008 := by
+  decide
+
+theorem gp10_ring_slot_bounded (tk : Int) (h0 : -1000000 ≤ tk) (h1 : tk ≤ 1000000) :
+    0 ≤ game_lockstep_guard_g10_ring_slot_typed tk ∧
+    game_lockstep_guard_g10_ring_slot_typed tk < 16 := by
+  unfold game_lockstep_guard_g10_ring_slot_typed
+  rw [wrap_id tk (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  by_cases c1 : tk < 0
+  · simp only [c1, ↓reduceDIte]; decide
+  · simp only [c1, ↓reduceDIte]
+    have hmod : aFxModInt tk 16 = tk % 16 := by
+      unfold aFxModInt
+      rw [wrap_id tk (by omega) (by omega), wrap_id 16 (by decide) (by decide)]
+      dsimp only
+      have hne : ((16 : Int) == 0) = false := by decide
+      rw [hne]
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      have hf : tk.fmod 16 = tk % 16 := by
+        cases tk with
+        | ofNat m =>
+          cases m with
+          | zero => decide
+          | succ k =>
+            change Int.fmod (Int.ofNat (k + 1)) (Int.ofNat 16) = Int.ofNat (k + 1) % Int.ofNat 16
+            simp [Int.fmod]
+        | negSucc m => omega
+      rw [hf]
+      exact wrap_id (tk % 16) (by omega) (by omega)
+    rw [hmod]
+    omega
+
+theorem gp10_replay_len_valid_caps_wire_bytes (n bytes : Int)
+    (hn0 : -10000 ≤ n) (hn1 : n ≤ 10000) (hb0 : -100000 ≤ bytes) (hb1 : bytes ≤ 100000)
+    (hv : game_lockstep_guard_g10_replay_len_valid_p_typed n bytes = true) :
+    0 ≤ n ∧ n ≤ 300 ∧ bytes ≤ 3008 := by
+  unfold game_lockstep_guard_g10_replay_len_valid_p_typed game_lockstep_guard_g10_replay_wire_bytes_typed at hv
+  rw [wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 300 (by decide) (by decide),
+      wrap_id bytes (by omega) (by omega),
+      mul_id n 10 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id 8 (n * 10) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (8 + n * 10) (by omega) (by omega)] at hv
+  by_cases c1 : n ≥ 0
+  · simp only [c1, ↓reduceDIte] at hv
+    by_cases c2 : n ≤ 300
+    · simp only [c2, ↓reduceDIte, decide_eq_true_eq] at hv
+      omega
+    · simp only [c2, ↓reduceDIte, Bool.false_eq_true] at hv
+  · simp only [c1, ↓reduceDIte, Bool.false_eq_true] at hv
+
+theorem gp10_clamp_dt_us_bounds (dt : Int) (h0 : -1000000 ≤ dt) (h1 : dt ≤ 1000000) :
+    1000 ≤ game_lockstep_guard_g10_clamp_dt_us_typed dt ∧
+    game_lockstep_guard_g10_clamp_dt_us_typed dt ≤ 50000 := by
+  unfold game_lockstep_guard_g10_clamp_dt_us_typed
+  rw [wrap_id dt (by omega) (by omega), wrap_id 1000 (by decide) (by decide), wrap_id 50000 (by decide) (by decide)]
+  by_cases c1 : dt < 1000
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : dt > 50000
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp10_norm_seed_nonzero (s : Int) (h0 : -1000000 ≤ s) (h1 : s ≤ 1000000) :
+    game_lockstep_guard_g10_norm_seed_typed s ≠ 0 := by
+  unfold game_lockstep_guard_g10_norm_seed_typed
+  rw [wrap_id s (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  by_cases c1 : s = 0
+  · simp only [c1, ↓reduceDIte]; decide
+  · simp only [c1, ↓reduceDIte]; exact c1
+
+theorem gp10_rollback_window_valid_bounds (conf cur : Int)
+    (hc0 : -1000000 ≤ conf) (hc1 : conf ≤ 1000000) (hu0 : -1000000 ≤ cur) (hu1 : cur ≤ 1000000)
+    (hv : game_lockstep_guard_g10_rollback_window_valid_p_typed conf cur = true) :
+    0 ≤ conf ∧ conf ≤ cur ∧ cur - conf ≤ 16 := by
+  unfold game_lockstep_guard_g10_rollback_window_valid_p_typed at hv
+  rw [wrap_id conf (by omega) (by omega), wrap_id cur (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 16 (by decide) (by decide),
+      sub_id cur conf (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (cur - conf) (by omega) (by omega)] at hv
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+  omega
+
+theorem gp10_pacer_window_clamp_bounds (w : Int) (h0 : -100000 ≤ w) (h1 : w ≤ 100000) :
+    16 ≤ game_lockstep_guard_g10_pacer_window_clamp_typed w ∧
+    game_lockstep_guard_g10_pacer_window_clamp_typed w ≤ 240 := by
+  unfold game_lockstep_guard_g10_pacer_window_clamp_typed
+  rw [wrap_id w (by omega) (by omega), wrap_id 16 (by decide) (by decide), wrap_id 240 (by decide) (by decide)]
+  by_cases c1 : w < 16
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : w > 240
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -965,3 +1152,18 @@ end GameProofs
 #print axioms GameProofs.gp8_au_clamp_gain_bounds
 #print axioms GameProofs.gp8_au_wasm_out_rejects_overflow
 #print axioms GameProofs.gp8_au_clamp_bpm_bounds
+#print axioms GameProofs.gp9_cam3d_constants_positive
+#print axioms GameProofs.gp9_clamp_bank_mrad_bounds
+#print axioms GameProofs.gp9_clamp_boost_permille_bounds
+#print axioms GameProofs.gp9_clamp_combo_bounds
+#print axioms GameProofs.gp9_ring_visible_positive_depth
+#print axioms GameProofs.gp9_clamp_ring_rad_mm_bounds
+#print axioms GameProofs.gp9_clamp_canyon_slices_bounds
+#print axioms GameProofs.gp9_particle_budget_bounded
+#print axioms GameProofs.gp10_lockstep_constants_exact
+#print axioms GameProofs.gp10_ring_slot_bounded
+#print axioms GameProofs.gp10_replay_len_valid_caps_wire_bytes
+#print axioms GameProofs.gp10_clamp_dt_us_bounds
+#print axioms GameProofs.gp10_norm_seed_nonzero
+#print axioms GameProofs.gp10_rollback_window_valid_bounds
+#print axioms GameProofs.gp10_pacer_window_clamp_bounds

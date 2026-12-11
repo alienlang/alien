@@ -24,7 +24,7 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `game_render_gl.mjs` (`~8.7 KiB` gzip-9): Unified WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF `AGDL v1` renderer supporting world-theme aurora backdrops (`op=12`), barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian HDR bloom, and automatic Canvas2D fallback.
   - `game_audio.mjs` + `game_audio_worklet.mjs` + `adsp_game_sfx.unshared.wasm` (`4.2 KiB` gzip-9, 0 imports): Off-thread `AudioWorklet` 64-voice polyphonic SVF+ADSR synthesizer emitted directly from `lib/audio_rt/kernels_w2.aln` (`audio_rt.emit_wasm` + `audio_rt.wasm_audit`), with reactive synthwave arpeggiation synced to `active_mutator_gen`, `commit_seq`-keyed deduplication, and headless fallback.
   - `game_rollback_net.mjs` + `rollback_lab.html` (`/games/rollback-lab/`): Playable dual-peer 16-tick rollback netcode lab (supporting both 2D *Plasma Rift* and 3D *Hyperion 3D v2* via `?game=hyperion_3d`) with simulated latency/packet-loss sliders, bit-exact `AGST v1` convergence hashing, and zero-server WebRTC DataChannel P2P pairing.
-  - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 7 games with compile/probation sparklines, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
+  - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 8 games (including *Aether Drift 3D*) with auto-parsed numeric sliders, live `AudioWorklet` synth patching, `FramePacer` telemetry, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
   - `game_store.mjs`: Lazy `db_mobile`-aligned high-score store probing OPFS + WebLocks + Wasm tail calls, falling back cleanly to `localStorage` and in-memory storage on missing APIs or quota errors.
   - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`44.4 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
 
@@ -105,7 +105,7 @@ Run the full AlienGames pure unit test suite, site builder, and headless Wasm32 
 make test-game
 ```
 
-Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 9 pure leaf modules in `lib/game/` and verifies all 60 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
+Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 11 pure leaf modules in `lib/game/` and verifies all 75 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
 
 ```bash
 make verify-game
@@ -126,7 +126,7 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Nine pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
+Eleven pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.
@@ -136,6 +136,8 @@ Nine pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/
 - **3D Projection, Near-Plane & Triangle Budget Safety (`G-P6`):** Proves strictly positive perspective depth denominators (`z_mm >= 500`), focal-length & screen-coordinate clamping bounds, painter's-algorithm depth ordering, bounded AGDL triangle budgets (`<= 1024`), and fog/Lambert shading channel clamping.
 - **Rollback P2P Packet Framing & Horizon Safety (`G-P7`):** Proves positive bounded WebRTC payloads (`<= 16 KiB`), redundant bundle caps (`<= 32`), future-tick horizon rejection (`pkt_tick <= cur_tick + 16`), and simulated latency/loss clamp ranges.
 - **AudioWorklet `audio_rt` Synth64 Safety (`G-P8`):** Proves exact 128-frame / 512-byte stereo quantum constants, 64-voice slot range, gain & BPM clamps, and 4-byte aligned in-bounds Wasm linear-memory output slicing.
+- **6-DOF Camera, Boost Ring & Particle Guards (`G-P9`):** Proves bounded bank angle (`[-620, 620]` mrad), boost permille (`[0, 1000]`), combo range (`[1, 12]`), positive ring near-plane depth (`>= 850` mm), ring radius (`[750, 1800]` mm), canyon slice cap (`<= 16`), and particle budget (`<= 64`).
+- **Cross-ISA Replay & Rollback Ring Invariants (`G-P10`):** Proves modular 16-slot ring bounds, bounded replay wire length (`<= 3008` bytes), clamped step `dt_us` (`[1000, 50000]`), nonzero seed normalization, rollback horizon monotonicity (`<= 16`), and `FramePacer` ring bounds (`[16, 240]`).
 
 ## Writing a New Game
 

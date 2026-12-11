@@ -19,6 +19,11 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
     this.arpStep = 0;
     this.arpSamplesLeft = 0;
     this.masterGain = 0.42;
+    this.patchBpm = 0;
+    this.patchCutoff = 0;
+    this.patchRes = 0.55;
+    this.patchTranspose = 0;
+    this.patchSubGain = 0.26;
 
     this.port.onmessage = async (ev) => {
       const m = ev.data;
@@ -86,6 +91,17 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
       } else if (m.type === 'gain') {
         const gv = Number(m.value);
         this.masterGain = Number.isFinite(gv) ? Math.max(0, Math.min(0.9, gv)) : 0.42;
+      } else if (m.type === 'synth_patch' && m.patch && typeof m.patch === 'object') {
+        const p = m.patch;
+        if (typeof p.bpm === 'number' && Number.isFinite(p.bpm)) this.patchBpm = Math.max(60, Math.min(220, p.bpm));
+        if (typeof p.cutoff === 'number' && Number.isFinite(p.cutoff)) this.patchCutoff = Math.max(0.15, Math.min(0.92, p.cutoff));
+        if (typeof p.resonance === 'number' && Number.isFinite(p.resonance)) this.patchRes = Math.max(0.15, Math.min(0.92, p.resonance));
+        if (typeof p.transpose === 'number' && Number.isFinite(p.transpose)) this.patchTranspose = Math.max(-12, Math.min(12, Math.round(p.transpose)));
+        if (typeof p.subGain === 'number' && Number.isFinite(p.subGain)) this.patchSubGain = Math.max(0.0, Math.min(0.45, p.subGain));
+        if (this.ex && this.patchCutoff > 0) {
+          this.ex.param_set(128, this.patchCutoff);
+          this.ex.param_set(129, this.patchRes);
+        }
       }
     };
   }
@@ -121,21 +137,23 @@ class AlienAudioRtWorkletProcessor extends AudioWorkletProcessor {
       }
     }
 
-    // Reactive Alien synthwave arpeggiator (accelerates & brightens on live AGMP reload)
+    // Reactive Alien synthwave arpeggiator (accelerates & brightens on live AGMP reload or live synth_patch)
     if (this.musicEnabled) {
       this.arpSamplesLeft -= frames;
       if (this.arpSamplesLeft <= 0) {
         const notes = this.mutGen > 0 ? ARP_OVERDRIVE : ARP_BASE;
-        const bpm = this.mutGen > 0 ? 148 : 118;
+        const bpm = this.patchBpm > 0 ? this.patchBpm : (this.mutGen > 0 ? 148 : 118);
         const stepSamples = Math.round((this.sr * 60) / (bpm * 2));
         this.arpSamplesLeft = stepSamples;
-        const f = notes[this.arpStep % notes.length];
+        const semi = Math.pow(2, this.patchTranspose / 12);
+        const f = notes[this.arpStep % notes.length] * semi;
         this.arpStep = (this.arpStep + 1) & 1023;
-        this.ex.param_set(128, this.mutGen > 0 ? 0.68 : 0.44);
+        this.ex.param_set(128, this.patchCutoff > 0 ? this.patchCutoff : (this.mutGen > 0 ? 0.68 : 0.44));
+        this.ex.param_set(129, this.patchRes);
         this.ex.param_set(16, Math.min(0.45, f / this.sr));
         this.ex.param_set(64 + 16, 0.22);
         this.ex.param_set(17, Math.min(0.45, (f * 0.5) / this.sr));
-        this.ex.param_set(64 + 17, 0.26);
+        this.ex.param_set(64 + 17, this.patchSubGain);
       }
     }
 
