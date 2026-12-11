@@ -104,34 +104,37 @@
   (def- count-spaces ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc (count-spaces s (fx+ i 1) (if (fx= (byte s i) 32) (fx+ acc 1) acc))))
 
-  ;; Emits one encoded line at the cursor's baseline with alignment; justified lines spread the remaining width over
-  ;; their spaces with Tw.
-  (def- emit-line ((ln str) (st ParaStyle) (font i64) (x0 f64) (width f64) (last bool) (w pw/Writer)) -> pw/Writer
-    (let* ((size (parastyle-size st)) (lw (f64/ (f64* (f64 (span-w (pw/font-width-table font w) ln 0 (len ln) 0)) size) 1000.0))
-           (al (parastyle-align st)) (y (pw/writer-y w))
-           (x (cond ((eq al 'center) (f64+ x0 (f64/ (f64- width lw) 2.0))) ((eq al 'right) (f64+ x0 (f64- width lw))) (t x0)))
-           (k (count-spaces ln 0 0)))
-      (if (and (eq al 'justify) (not last) (fx> k 0) (f64> width lw))
-        (pw/text-spaced x y ln (f64/ (f64- width lw) (f64 k)) w)
-        (pw/text-raw x y ln w))))
+  ;; Emits one encoded line at the cursor's baseline with alignment; left-aligned lines skip span-w and space counts.
+  (def- emit-line ((ln str) (st ParaStyle) (tb i64-vec) (x0 f64) (width f64) (last bool) (w pw/Writer)) -> pw/Writer
+    (let ((al (parastyle-align st)) (y (pw/writer-y w)))
+      (if (eq al 'left)
+        (pw/text-raw x0 y ln w)
+        (let* ((size (parastyle-size st)) (lw (f64/ (f64* (f64 (span-w tb ln 0 (len ln) 0)) size) 1000.0)))
+          (cond
+            ((eq al 'center) (pw/text-raw (f64+ x0 (f64/ (f64- width lw) 2.0)) y ln w))
+            ((eq al 'right) (pw/text-raw (f64+ x0 (f64- width lw)) y ln w))
+            ((and (eq al 'justify) (not last) (f64> width lw))
+             (let ((k (count-spaces ln 0 0)))
+               (if (fx> k 0) (pw/text-spaced x0 y ln (f64/ (f64- width lw) (f64 k)) w) (pw/text-raw x0 y ln w))))
+            (t (pw/text-raw x0 y ln w)))))))
 
-  ;; Flows lines, opening pages as needed.
-  (def- flow-lines ((lines (list str)) (st ParaStyle) (font i64) (w pw/Writer)) -> pw/Writer
+  ;; Flows lines, opening pages as needed, reusing pre-fetched font width table tb.
+  (def- flow-lines ((lines (list str)) (st ParaStyle) (tb i64-vec) (w pw/Writer)) -> pw/Writer
     (if (null lines) w
       (let* ((w1 (ensure-space (parastyle-leading st) w))
              (w2 (pw/writer-with-y w1 (f64- (pw/writer-y w1) (parastyle-size st))))
              (x0 (pw/writer-margin-left w2)) (width (f64- (f64- (pw/writer-page-width w2) x0) (pw/writer-margin-right w2)))
-             (w3 (emit-line (car lines) st font x0 width (null (cdr lines)) w2)))
-        (flow-lines (cdr lines) st font (pw/writer-with-y w3 (f64- (pw/writer-y w3) (f64- (parastyle-leading st) (parastyle-size st))))))))
+             (w3 (emit-line (car lines) st tb x0 width (null (cdr lines)) w2)))
+        (flow-lines (cdr lines) st tb (pw/writer-with-y w3 (f64- (pw/writer-y w3) (f64- (parastyle-leading st) (parastyle-size st))))))))
 
   ;; A word-wrapped paragraph at the cursor in the style's font, color and alignment.
   (def paragraph ((s str) (st ParaStyle) (w0 pw/Writer)) -> pw/Writer
     (let* ((w (pw/set-font (parastyle-font st) (parastyle-size st) (if (pw/writer-open w0) w0 (new-page w0))))
-           (font (pw/writer-font w))
+           (font (pw/writer-font w)) (tb (pw/font-width-table font w))
            (width (f64- (f64- (pw/writer-page-width w) (pw/writer-margin-left w)) (pw/writer-margin-right w)))
-           (lines (wrap-text font (parastyle-size st) width s w))
+           (lines (wrap-lines tb (parastyle-size st) width (pw/winansi font s)))
            (w2 (pw/set-fill-rgb (parastyle-r st) (parastyle-g st) (parastyle-b st) w))
-           (w3 (flow-lines lines st font w2)))
+           (w3 (flow-lines lines st tb w2)))
       (spacer (parastyle-after st) (pw/set-fill-gray 0.0 w3))))
 
   ;; A bold heading (level 1: 18 pt, 2: 14 pt, else 12 pt) with an outline entry at its position.
@@ -157,12 +160,12 @@
   ;; header.
   (def default-table () -> TableStyle (make-tablestyle "Helvetica" "Helvetica-Bold" 9.0 4.0 0.55 0.5 0.85 0.95 t))
 
-  ;; Wraps every cell of a row into its column (lines are encoded bytes).
-  (def- row-lines ((cells (list str)) (cols (list Column)) (font i64) (st TableStyle) (w pw/Writer) (acc (list (list str)))) -> (list (list str))
+  ;; Wraps every cell of a row into its column using pre-fetched width table tb.
+  (def- row-lines ((cells (list str)) (cols (list Column)) (font i64) (tb i64-vec) (st TableStyle) (acc (list (list str)))) -> (list (list str))
     (if (null cols) (reverse acc)
-      (row-lines (if (null cells) nil (cdr cells)) (cdr cols) font st w
-                 (cons (wrap-text font (tablestyle-size st) (f64- (column-width (car cols)) (f64* 2.0 (tablestyle-pad st)))
-                                  (if (null cells) "" (car cells)) w)
+      (row-lines (if (null cells) nil (cdr cells)) (cdr cols) font tb st
+                 (cons (wrap-lines tb (tablestyle-size st) (f64- (column-width (car cols)) (f64* 2.0 (tablestyle-pad st)))
+                                   (pw/winansi font (if (null cells) "" (car cells))))
                        acc))))
 
   ;; Height of a wrapped row.
@@ -182,47 +185,54 @@
         (row-boxes (cdr cols) (f64+ x cw) y h fillg st w2))))
 
   ;; Writes the cell lines of a row.
-  (def- row-texts ((cols (list Column)) (ls (list (list str))) (x f64) (y f64) (font i64) (st TableStyle) (w pw/Writer)) -> pw/Writer
+  (def- row-texts ((cols (list Column)) (ls (list (list str))) (x f64) (y f64) (tb i64-vec) (st TableStyle) (w pw/Writer)) -> pw/Writer
     (if (or (null cols) (null ls)) w
-      (row-texts (cdr cols) (cdr ls) (f64+ x (column-width (car cols))) y font st
-                 (cell-lines (car ls) (car cols) x (f64- (f64- y (tablestyle-pad st)) (tablestyle-size st)) font st w))))
+      (row-texts (cdr cols) (cdr ls) (f64+ x (column-width (car cols))) y tb st
+                 (cell-lines (car ls) (car cols) x (f64- (f64- y (tablestyle-pad st)) (tablestyle-size st)) tb st w))))
 
-  ;; Writes one cell's lines with its alignment.
-  (def- cell-lines ((ls (list str)) (col Column) (x f64) (y f64) (font i64) (st TableStyle) (w pw/Writer)) -> pw/Writer
+  ;; Writes one cell's lines with its alignment (left alignment skips span-w).
+  (def- cell-lines ((ls (list str)) (col Column) (x f64) (y f64) (tb i64-vec) (st TableStyle) (w pw/Writer)) -> pw/Writer
     (if (null ls) w
-      (let* ((size (tablestyle-size st)) (pad (tablestyle-pad st))
-             (lw (f64/ (f64* (f64 (span-w (pw/font-width-table font w) (car ls) 0 (len (car ls)) 0)) size) 1000.0))
-             (inner (f64- (column-width col) (f64* 2.0 pad)))
-             (tx (cond ((eq (column-align col) 'right) (f64+ (f64+ x pad) (f64- inner lw)))
-                       ((eq (column-align col) 'center) (f64+ (f64+ x pad) (f64/ (f64- inner lw) 2.0)))
-                       (t (f64+ x pad)))))
-        (cell-lines (cdr ls) col x (f64- y (f64* size 1.25)) font st (pw/text-raw tx y (car ls) w)))))
+      (let* ((size (tablestyle-size st)) (pad (tablestyle-pad st)) (al (column-align col))
+             (tx (if (eq al 'left)
+                   (f64+ x pad)
+                   (let* ((lw (f64/ (f64* (f64 (span-w tb (car ls) 0 (len (car ls)) 0)) size) 1000.0))
+                          (inner (f64- (column-width col) (f64* 2.0 pad))))
+                     (cond ((eq al 'right) (f64+ (f64+ x pad) (f64- inner lw)))
+                           ((eq al 'center) (f64+ (f64+ x pad) (f64/ (f64- inner lw) 2.0)))
+                           (t (f64+ x pad)))))))
+        (cell-lines (cdr ls) col x (f64- y (f64* size 1.25)) tb st (pw/text-raw tx y (car ls) w)))))
+
+  ;; Draws one already-wrapped row (fills, borders, text) at the cursor and moves the cursor below it.
+  (def- draw-row-lines ((ls (list (list str))) (h f64) (cols (list Column)) (tb i64-vec) (fillg f64) (st TableStyle)
+                        (w pw/Writer)) -> pw/Writer
+    (let* ((y (pw/writer-y w)) (x (pw/writer-margin-left w))
+           (w1 (pw/set-fill-gray 0.0 (row-boxes cols x y h fillg st w))))
+      (pw/writer-with-y (row-texts cols ls x y tb st w1) (f64- y h))))
 
   ;; Draws one row (fills, borders, text) at the cursor and moves the cursor below it.
   (def- draw-row ((cells (list str)) (cols (list Column)) (font-name str) (fillg f64) (st TableStyle) (w0 pw/Writer)) -> pw/Writer
-    (let* ((w (pw/set-font font-name (tablestyle-size st) w0)) (font (pw/writer-font w))
-           (ls (row-lines cells cols font st w nil)) (h (row-height ls st)) (y (pw/writer-y w)) (x (pw/writer-margin-left w))
-           (w1 (pw/set-fill-gray 0.0 (row-boxes cols x y h fillg st w))))
-      (pw/writer-with-y (row-texts cols ls x y font st w1) (f64- y h))))
-
-  ;; Height a row will take (for page-break decisions).
-  (def- measure-row ((cells (list str)) (cols (list Column)) (font-name str) (st TableStyle) (w0 pw/Writer)) -> f64
-    (let ((w (pw/set-font font-name (tablestyle-size st) w0))) (row-height (row-lines cells cols (pw/writer-font w) st w nil) st)))
+    (let* ((w (pw/set-font font-name (tablestyle-size st) w0)) (font (pw/writer-font w)) (tb (pw/font-width-table font w))
+           (ls (row-lines cells cols font tb st nil)))
+      (draw-row-lines ls (row-height ls st) cols tb fillg st w)))
 
   ;; Column titles.
   (def- titles ((cols (list Column)) (acc (list str))) -> (list str)
     (if (null cols) (reverse acc) (titles (cdr cols) (cons (column-title (car cols)) acc))))
 
-  ;; Body rows: a row that does not fit opens a new page (repeating the header when enabled); odd rows get the
-  ;; zebra fill.
+  ;; Body rows: wraps each row once for both page-break check and drawing; odd rows get the zebra fill.
   (def- body-rows ((rows (list (list str))) (cols (list Column)) (st TableStyle) (k i64) (w pw/Writer)) -> pw/Writer
     (if (null rows) w
-      (let* ((h (measure-row (car rows) cols (tablestyle-font st) st w))
-             (w1 (if (f64< (f64- (pw/writer-y w) h) (pw/writer-margin-bottom w))
-                   (let ((wn (new-page w))) (if (tablestyle-repeat st) (header-row cols st wn) wn))
-                   w)))
+      (let* ((wf (pw/set-font (tablestyle-font st) (tablestyle-size st) w))
+             (font (pw/writer-font wf)) (tb (pw/font-width-table font wf))
+             (ls (row-lines (car rows) cols font tb st nil)) (h (row-height ls st))
+             (w1 (if (f64< (f64- (pw/writer-y wf) h) (pw/writer-margin-bottom wf))
+                   (let ((wn (new-page wf)))
+                     (pw/set-font (tablestyle-font st) (tablestyle-size st)
+                       (if (tablestyle-repeat st) (header-row cols st wn) wn)))
+                   wf)))
         (body-rows (cdr rows) cols st (fx+ k 1)
-                   (draw-row (car rows) cols (tablestyle-font st) (if (fx= (fxand k 1) 1) (tablestyle-zebra st) -1.0) st w1)))))
+                   (draw-row-lines ls h cols tb (if (fx= (fxand k 1) 1) (tablestyle-zebra st) -1.0) st w1)))))
 
   ;; The header row.
   (def- header-row ((cols (list Column)) (st TableStyle) (w pw/Writer)) -> pw/Writer
@@ -230,10 +240,11 @@
 
   ;; A table at the cursor: header row, then body rows with borders, zebra striping and header repeat across pages.
   (def table ((cols (list Column)) (rows (list (list str))) (st TableStyle) (w0 pw/Writer)) -> pw/Writer
-    (let* ((w (if (pw/writer-open w0) w0 (new-page w0)))
-           (hh (measure-row (titles cols nil) cols (tablestyle-bold st) st w))
+    (let* ((w (pw/set-font (tablestyle-bold st) (tablestyle-size st) (if (pw/writer-open w0) w0 (new-page w0))))
+           (font (pw/writer-font w)) (tb (pw/font-width-table font w))
+           (hls (row-lines (titles cols nil) cols font tb st nil)) (hh (row-height hls st))
            (w1 (ensure-space (f64* hh 2.0) w)))
-      (spacer 6.0 (body-rows rows cols st 0 (header-row cols st w1)))))
+      (spacer 6.0 (body-rows rows cols st 0 (draw-row-lines hls hh cols tb (tablestyle-head-fill st) st w1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Charts
