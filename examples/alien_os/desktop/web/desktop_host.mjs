@@ -645,14 +645,14 @@ export class DesktopHostShim {
       if (foundEp && foundInfo?.surfaceHandle > 0 && foundEp !== 'sec-inspector') {
         const rd = this._appExec(foundEp, 'ui_surface_destroy', [foundInfo.surfaceHandle]);
         if (rd.status === 'OK') {
-          this.appWindows.delete(foundEp);
+          this.appWindows.delete(foundEp); if (foundEp === 'alien-term') this.v2Shell?.onTermWindowClosed?.();
           const rec = this.recomposeViewport(this.curW, this.curH);
           this._notifyStatus(`Closed ${APP_META[foundEp].label}`);
           return { ...rec, closed_sid: sid, via: 'ui_surface_destroy' };
         }
       }
       const r = this.kernel.execHostCtrl({ op: 'host_wm_close', sid });
-      if (r && r.ok && foundEp) this.appWindows.delete(foundEp);
+      if (r && r.ok && foundEp) { this.appWindows.delete(foundEp); if (foundEp === 'alien-term') this.v2Shell?.onTermWindowClosed?.(); }
       this._presentKernelFrame(r);
       if (r && r.ok) this._notifyStatus(`Closed window #${sid}`);
       return r;
@@ -687,7 +687,8 @@ export class DesktopHostShim {
       if (!r || !r.ok) return r;
       this._overlayOpenSubId = 0; this.overlayPress = null; this._presentKernelFrame(r);
       if (r.decision === 'launch' && r.launch_app) this.launchApp(r.launch_app);
-      else if (r.decision === 'allowed' && r.cam_live) { this.camFrames++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera LIVE (TCB CAM pill ON)'); }
+      else if (r.decision === 'allowed' && r.cam_live) { this.camFrames++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); void this.v2Shell?.startSensorSlot?.(3); this._notifyStatus('Camera LIVE (TCB CAM pill ON)'); }
+      else if (r.decision === 'allowed' && r.mic_live) { this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); void this.v2Shell?.startSensorSlot?.(4); this._notifyStatus('Mic LIVE (TCB MIC pill ON)'); }
       else if (r.decision === 'allowed' && r.photo_granted) {
         this.photoGranted = r.photo_granted;
         const match = this.opfs.getItem(r.photo_granted);
@@ -695,7 +696,7 @@ export class DesktopHostShim {
         this._refreshAppFrame('alien-pic'); this._notifyStatus(`Photo granted: ${r.photo_granted}`);
       } else if (r.decision === 'revoked') { this.authEpoch++; this._refreshAppFrame('sec-inspector'); this._refreshAppFrame('alien-pic'); this._notifyStatus(`Revoked grant #${r.revoked_ref}`); }
       else if (r.decision === 'sak_lock') return this.triggerSak(this.input.viewEpoch);
-      else if (r.decision === 'stop_cam') { this.authEpoch++; this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped'); }
+      else if (r.decision === 'stop_cam') { this.authEpoch++; void this.v2Shell?.stopSensorSlot?.(3, 'user_stop'); this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped'); }
       else if (r.decision === 'open_inspector') this.launchApp('sec-inspector');
       return r;
     });
@@ -705,7 +706,7 @@ export class DesktopHostShim {
     return this._guardKernel(() => {
       this.authEpoch++;
       for (const t of this.activeTracks) { try { t.stop(); } catch (_) {} }
-      this.activeTracks = [];
+      this.activeTracks = []; void this.v2Shell?.stopSensorSlot?.(3, 'user_stop');
       const r = this.kernel.execHostCtrl({ op: 'host_stop_camera' });
       this._presentKernelFrame(r);
       if (r && r.ok) { this._refreshAppFrame('alien-pic'); this._refreshAppFrame('sec-inspector'); this._notifyStatus('Camera stopped (CAM pill OFF)'); }

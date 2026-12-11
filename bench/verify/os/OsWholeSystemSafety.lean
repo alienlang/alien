@@ -851,6 +851,73 @@ theorem render_elim
   exact And.intro a1.1 (And.intro a2.1 (And.intro a3.1 (And.intro a4.1 (And.intro a5.1 (And.intro a6.1
     (And.intro a7.1 (And.intro a8.1 (And.intro a9.1 a9.2))))))))
 
+private theorem fxMod_toNat_lt_w (a : Int) : (Int.emod a 2305843009213693952).toNat < 2305843009213693952 := by
+  have h0 : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide)
+  have h1 : Int.emod a 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos a (by decide)
+  omega
+
+private theorem fxWrap_idem_w (x : Int) : aFxWrap (aFxWrap x) = aFxWrap x := by
+  apply wrap
+  unfold inFix61 aFxWrap aFxModVal aFxHalf
+  have h0 : 0 ≤ Int.emod x 2305843009213693952 := Int.emod_nonneg x (by decide)
+  have h1 : Int.emod x 2305843009213693952 < 2305843009213693952 := Int.emod_lt_of_pos x (by decide)
+  dsimp only
+  split <;> omega
+
+private theorem fxWrap_ofNat_eq_val_w {n v : Nat} (hn : n < 2305843009213693952)
+    (hv : v < 1152921504606846976) (h : aFxWrap (Int.ofNat n) = (v : Int)) : n = v := by
+  unfold aFxWrap aFxModVal aFxHalf at h
+  have hof : Int.ofNat n = (n : Int) := rfl
+  rw [hof] at h
+  have hmod : Int.emod (n : Int) 2305843009213693952 = (n : Int) := Int.emod_eq_of_lt (by omega) (by omega)
+  rw [hmod] at h
+  dsimp only at h
+  split at h <;> omega
+
+private theorem fxOr_eq_zero_l {a b : Int} (h : aFxWrap (aFxOrInt a b) = 0) :
+    aFxWrap a = 0 := by
+  unfold aFxOrInt aFxModVal at h
+  have hor_lt : ((Int.emod a 2305843009213693952).toNat ||| (Int.emod b 2305843009213693952).toNat) < 2305843009213693952 :=
+    Nat.or_lt_two_pow (n := 61) (fxMod_toNat_lt_w a) (fxMod_toNat_lt_w b)
+  have hw := fxWrap_ofNat_eq_val_w (v := 0) hor_lt (by decide) (by rw [fxWrap_idem_w] at h; exact h)
+  have hza : (Int.emod a 2305843009213693952).toNat = 0 := (Nat.or_eq_zero_iff.mp hw).1
+  unfold aFxWrap aFxModVal aFxHalf
+  have hm : Int.emod a 2305843009213693952 = 0 := by
+    have hnn : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide); omega
+  rw [hm]; decide
+
+private theorem fxXor_two_eq_zero {a : Int} (h : aFxWrap (aFxXorInt a 2) = 0) :
+    aFxWrap a = 2 := by
+  unfold aFxXorInt aFxModVal at h
+  have h2m : (Int.emod 2 2305843009213693952).toNat = 2 := by decide
+  rw [h2m] at h
+  have hx_lt : ((Int.emod a 2305843009213693952).toNat ^^^ 2) < 2305843009213693952 :=
+    Nat.xor_lt_two_pow (n := 61) (fxMod_toNat_lt_w a) (by decide)
+  have hw := fxWrap_ofNat_eq_val_w (v := 0) hx_lt (by decide) (by rw [fxWrap_idem_w] at h; exact h)
+  have heq : (Int.emod a 2305843009213693952).toNat = 2 := by
+    apply Nat.eq_of_testBit_eq; intro i
+    have hb := congrArg (fun n => Nat.testBit n i) hw
+    simp [Nat.testBit_xor] at hb; exact hb
+  unfold aFxWrap aFxModVal aFxHalf
+  have hm : Int.emod a 2305843009213693952 = 2 := by
+    have hnn : 0 ≤ Int.emod a 2305843009213693952 := Int.emod_nonneg a (by decide); omega
+  rw [hm]; decide
+
+private theorem fxAnd_bit2_of_sinks {x : Int}
+    (h : aFxWrap (aFxAndInt x (-62)) = 2) : aFxAndInt x 2 = 2 := by
+  unfold aFxAndInt aFxModVal at h ⊢
+  have hmask : (Int.emod (-62) 2305843009213693952).toNat = 2305843009213693890 := by decide
+  have hm2 : (Int.emod 2 2305843009213693952).toNat = 2 := by decide
+  rw [hmask] at h; rw [hm2]
+  have hlt : ((Int.emod x 2305843009213693952).toNat &&& 2305843009213693890) < 2305843009213693952 :=
+    Nat.lt_of_le_of_lt Nat.and_le_right (by decide)
+  have hv := fxWrap_ofNat_eq_val_w (v := 2) hlt (by decide) (by rw [fxWrap_idem_w] at h; exact h)
+  have hb2 : (Int.emod x 2305843009213693952).toNat &&& 2 = 2 := by
+    have hm : (2 : Nat) = 2305843009213693890 &&& 2 := by decide
+    conv => lhs; rw [hm]
+    rw [← Nat.and_assoc, hv]; decide
+  rw [hb2]; decide
+
 -- The Desktop frame commit (Desktop Root 6) needs SINK-UI-RENDER on the cap and the provenance ceiling.
 theorem commit_sinks
     {cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep
@@ -860,8 +927,17 @@ theorem commit_sinks
       cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq
       last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp = true) :
     aFxAndInt cap_sinks 2 = 2 /\ aFxAndInt dom_sinks_ceil 2 = 2 := by
-  simp only [os_ui_access_os_ui_commit_allowed_core_typed, dite_eq_ite, ite_else_false_eq_true, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, decide_eq_false_iff_not, Bool.not_eq_false', wrap_and, w2] at h
-  exact And.intro (by omega) (by omega)
+  unfold os_ui_access_os_ui_commit_allowed_core_typed at h
+  rw [Bool.and_eq_true] at h; obtain ⟨h, _⟩ := h
+  rw [Bool.and_eq_true] at h; obtain ⟨h, _⟩ := h
+  rw [Bool.and_eq_true] at h; obtain ⟨h, _⟩ := h
+  rw [Bool.and_eq_true] at h; obtain ⟨h, hzero⟩ := h
+  rw [Bool.and_eq_true] at h; obtain ⟨_, hcs_raw⟩ := h
+  rw [decide_eq_true_eq, w2] at hcs_raw
+  rw [decide_eq_true_eq, w0] at hzero
+  have hdsc_x := fxOr_eq_zero_l (fxOr_eq_zero_l (fxOr_eq_zero_l hzero))
+  have hdsc_raw := fxXor_two_eq_zero hdsc_x
+  exact And.intro (fxAnd_bit2_of_sinks hcs_raw) (fxAnd_bit2_of_sinks hdsc_raw)
 
 theorem W1d_render_respects_sinks
     (r_active obj_erased r_anc_alive r_boot live_boot r_owner caller_dom r_gen caller_gen r_obj_ep
