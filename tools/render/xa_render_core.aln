@@ -567,15 +567,19 @@
          (let ((acc2 (xar-core-m-flush s seg i acc)))
            (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (if last-ws acc2 (cons " " acc2)) t)))
         ((fx>= cc 128)
-         (let ((k (xar-utf8-seq-len s i n)))
-           (if (fx> k 0)
-             (xar-compact-str-loop s (fx+ i k) n seg acc nil)
+         (let ((bk (xar-cpp-bidi-len s i n)))
+           (if (fx> bk 0)
              (let ((acc2 (xar-core-m-flush s seg i acc)))
-               (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons "?" acc2) nil)))))
+               (xar-compact-str-loop s (fx+ i bk) n (fx+ i bk) (cons "?" acc2) nil))
+             (let ((k (xar-utf8-seq-len s i n)))
+               (if (fx> k 0)
+                 (xar-compact-str-loop s (fx+ i k) n seg acc nil)
+                 (let ((acc2 (xar-core-m-flush s seg i acc)))
+                   (xar-compact-str-loop s (fx+ i 1) n (fx+ i 1) (cons "?" acc2) nil)))))))
         (t
          (xar-compact-str-loop s (fx+ i 1) n seg acc nil))))))
 
-;; Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+;; Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 ;; and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 (def xar-sanitize-comment-loop (s i n seg is-block acc)
   (if (fx>= i n)
@@ -598,11 +602,15 @@
          (let ((acc2 (xar-core-m-flush s seg (fx+ i 1) acc)))
            (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons " " acc2))))
         ((fx>= cc 128)
-         (let ((k (xar-utf8-seq-len s i n)))
-           (if (fx> k 0)
-             (xar-sanitize-comment-loop s (fx+ i k) n seg is-block acc)
+         (let ((bk (xar-cpp-bidi-len s i n)))
+           (if (fx> bk 0)
              (let ((acc2 (xar-core-m-flush s seg i acc)))
-               (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons "?" acc2))))))
+               (xar-sanitize-comment-loop s (fx+ i bk) n (fx+ i bk) is-block (cons "?" acc2)))
+             (let ((k (xar-utf8-seq-len s i n)))
+               (if (fx> k 0)
+                 (xar-sanitize-comment-loop s (fx+ i k) n seg is-block acc)
+                 (let ((acc2 (xar-core-m-flush s seg i acc)))
+                   (xar-sanitize-comment-loop s (fx+ i 1) n (fx+ i 1) is-block (cons "?" acc2))))))))
         (t
          (xar-sanitize-comment-loop s (fx+ i 1) n seg is-block acc))))))
 

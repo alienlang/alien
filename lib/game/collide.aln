@@ -12,48 +12,72 @@
 
   ;; Tests circle (cx, cy, r) against axis-aligned box [rx, rx+rw] x [ry, ry+rh].
   ;; Returns unit contact normal (nx, ny) pointing out of the box toward the circle center.
+  ;; Fails closed to no-hit on non-finite inputs or negative radius/extents.
   (def circle-aabb-test ((cx f64) (cy f64) (r f64) (rx f64) (ry f64) (rw f64) (rh f64)) -> CircleAabbHit
-    (let* ((qx (gcore/ag-f64-clamp cx rx (f64+ rx rw)))
-           (qy (gcore/ag-f64-clamp cy ry (f64+ ry rh)))
-           (dx (f64- cx qx))
-           (dy (f64- cy qy))
-           (d2 (f64+ (f64* dx dx) (f64* dy dy)))
-           (r2 (f64* r r)))
-      (if (f64> d2 r2)
-        (make-circleaabbhit nil 0.0 0.0 0.0)
-        (let ((d (gcore/ag-safe-sqrt d2)))
-          (if (f64> d 1.0e-6)
-            (make-circleaabbhit t
-              (gcore/ag-clean-f64 (gcore/ag-safe-div dx d))
-              (gcore/ag-clean-f64 (gcore/ag-safe-div dy d))
-              (gcore/ag-clean-f64 (f64- r d)))
-            ;; Center inside box: resolve along shallowest penetration axis.
-            (let* ((dl (f64- cx rx))
-                   (dr (f64- (f64+ rx rw) cx))
-                   (dt (f64- cy ry))
-                   (db (f64- (f64+ ry rh) cy))
-                   (mx (if (f64< dl dr) dl dr))
-                   (my (if (f64< dt db) dt db)))
-              (if (f64< mx my)
-                (if (f64< dl dr)
-                  (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
-                  (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr))))
-                (if (f64< dt db)
-                  (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt)))
-                  (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db)))))))))))
+    (if (or (not (f64= (f64- cx cx) 0.0)) (not (f64= (f64- cy cy) 0.0))
+            (not (f64= (f64- r r) 0.0)) (not (f64= (f64- rx rx) 0.0))
+            (not (f64= (f64- ry ry) 0.0)) (not (f64= (f64- rw rw) 0.0))
+            (not (f64= (f64- rh rh) 0.0))
+            (f64< r 0.0) (f64< rw 0.0) (f64< rh 0.0))
+      (make-circleaabbhit nil 0.0 0.0 0.0)
+      (let* ((qx (gcore/ag-f64-clamp cx rx (f64+ rx rw)))
+             (qy (gcore/ag-f64-clamp cy ry (f64+ ry rh)))
+             (dx (f64- cx qx))
+             (dy (f64- cy qy))
+             (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (r2 (f64* r r)))
+        (if (or (not (f64= (f64- d2 d2) 0.0)) (not (f64= (f64- r2 r2) 0.0)) (f64> d2 r2))
+          (make-circleaabbhit nil 0.0 0.0 0.0)
+          (let ((d (gcore/ag-safe-sqrt d2)))
+            (if (f64> d 1.0e-6)
+              (make-circleaabbhit t
+                (gcore/ag-clean-f64 (gcore/ag-safe-div dx d))
+                (gcore/ag-clean-f64 (gcore/ag-safe-div dy d))
+                (gcore/ag-clean-f64 (f64- r d)))
+              ;; Center inside box: resolve along shallowest penetration axis.
+              (let* ((dl (f64- cx rx))
+                     (dr (f64- (f64+ rx rw) cx))
+                     (dt (f64- cy ry))
+                     (db (f64- (f64+ ry rh) cy))
+                     (mx (if (f64< dl dr) dl dr))
+                     (my (if (f64< dt db) dt db)))
+                (cond
+                  ((f64< mx my)
+                   (if (f64< dl dr)
+                     (make-circleaabbhit t -1.0 0.0 (gcore/ag-clean-f64 (f64+ r dl)))
+                     (make-circleaabbhit t 1.0 0.0 (gcore/ag-clean-f64 (f64+ r dr)))))
+                  ((f64< dt db)
+                   (make-circleaabbhit t 0.0 -1.0 (gcore/ag-clean-f64 (f64+ r dt))))
+                  (t
+                   (make-circleaabbhit t 0.0 1.0 (gcore/ag-clean-f64 (f64+ r db))))))))))))
 
+  ;; Circle-circle overlap predicate; fails closed on non-finite coordinates or negative radii.
   (def circle-circle-hit? ((x0 f64) (y0 f64) (r0 f64) (x1 f64) (y1 f64) (r1 f64)) -> bool
-    (let* ((dx (f64- x1 x0))
-           (dy (f64- y1 y0))
-           (rs (f64+ r0 r1)))
-      (not (f64> (f64+ (f64* dx dx) (f64* dy dy)) (f64* rs rs)))))
+    (if (or (not (f64= (f64- x0 x0) 0.0)) (not (f64= (f64- y0 y0) 0.0))
+            (not (f64= (f64- r0 r0) 0.0)) (not (f64= (f64- x1 x1) 0.0))
+            (not (f64= (f64- y1 y1) 0.0)) (not (f64= (f64- r1 r1) 0.0))
+            (f64< r0 0.0) (f64< r1 0.0))
+      nil
+      (let* ((dx (f64- x1 x0))
+             (dy (f64- y1 y0))
+             (rs (f64+ r0 r1))
+             (d2 (f64+ (f64* dx dx) (f64* dy dy)))
+             (rs2 (f64* rs rs)))
+        (and (f64= (f64- d2 d2) 0.0) (f64= (f64- rs2 rs2) 0.0) (not (f64> d2 rs2))))))
 
+  ;; Axis-aligned box overlap predicate; fails closed on non-finite coordinates or negative extents.
   (def aabb-aabb-hit? ((x0 f64) (y0 f64) (w0 f64) (h0 f64)
                        (x1 f64) (y1 f64) (w1 f64) (h1 f64)) -> bool
-    (and (not (f64> x0 (f64+ x1 w1)))
-         (not (f64> x1 (f64+ x0 w0)))
-         (not (f64> y0 (f64+ y1 h1)))
-         (not (f64> y1 (f64+ y0 h0)))))
+    (if (or (not (f64= (f64- x0 x0) 0.0)) (not (f64= (f64- y0 y0) 0.0))
+            (not (f64= (f64- w0 w0) 0.0)) (not (f64= (f64- h0 h0) 0.0))
+            (not (f64= (f64- x1 x1) 0.0)) (not (f64= (f64- y1 y1) 0.0))
+            (not (f64= (f64- w1 w1) 0.0)) (not (f64= (f64- h1 h1) 0.0))
+            (f64< w0 0.0) (f64< h0 0.0) (f64< w1 0.0) (f64< h1 0.0))
+      nil
+      (and (not (f64> x0 (f64+ x1 w1)))
+           (not (f64> x1 (f64+ x0 w0)))
+           (not (f64> y0 (f64+ y1 h1)))
+           (not (f64> y1 (f64+ y0 h0))))))
 
   (def reflect-axis-vx ((vx f64) (vy f64) (nx f64) (ny f64)) -> f64
     (let ((dot (f64+ (f64* vx nx) (f64* vy ny))))

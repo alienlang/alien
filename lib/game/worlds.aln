@@ -90,7 +90,7 @@
   ;; Row-indexed alien rune brick color (row 0..5) tuned to each world.
   (def world-brick-color ((wid i64) (row i64)) -> i64
     (let ((w (world-clamp-id wid))
-          (r (fxmod (fx+ row 6) 6)))
+          (r (fxmod (fx+ (fxmod row 6) 6) 6)))
       (cond
         ((fx= w 0)
          (cond ((fx= r 0) 1592448255) ((fx= r 1) 769049599) ((fx= r 2) 347645695)
