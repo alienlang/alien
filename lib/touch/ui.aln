@@ -175,26 +175,39 @@
          (res/Ok (fx/ u59 p2))))))
 
   ;; Exact overflow-free Russian-peasant floor((a * cur + rem) / d) + q for all 0 <= cur, rem < d <= 2^60-1.
+  ;; Returns -1 if the exact quotient exceeds the 61-bit signed fixnum ceiling (2^60 - 1).
   (def- mob-muldiv-loop ((a i64) (cur i64) (d i64) (rem i64) (q i64)) -> i64
     (if (= a 0)
       q
       (let* ((a2 (fxshr a 1))
              (odd (not (= (fxand a 1) 0)))
              (d-cur (fx- d cur))
+             (bump1 (and odd (>= rem d-cur)))
              (rem1 (if odd (if (>= rem d-cur) (fx- rem d-cur) (fx+ rem cur)) rem))
-             (q1 (if (and odd (>= rem d-cur)) (fx+ q 1) q))
              (cur1 (if (>= cur d-cur) (fx- cur d-cur) (fx+ cur cur)))
-             (q2 (if (>= cur d-cur) (fx+ q1 a2) q1)))
-        (mob-muldiv-loop a2 cur1 d rem1 q2))))
+             (bump2 (>= cur d-cur)))
+        (if (and bump1 (>= q 1152921504606846975))
+          -1
+          (let ((q1 (if bump1 (fx+ q 1) q)))
+            (if (and bump2 (> a2 (fx- 1152921504606846975 q1)))
+              -1
+              (mob-muldiv-loop a2 cur1 d rem1 (if bump2 (fx+ q1 a2) q1))))))))
 
-  ;; Exact floor((a * b) / d) for non-negative a, b and positive d with zero overflow and zero BigInt.
+  ;; Exact floor((a * b) / d) for non-negative a, b and positive d with zero BigInt and checked fixnum overflow.
   (def mob-muldiv-floor ((a i64) (b i64) (d i64)) -> (res/Result i64 i64)
     (cond
       ((<= d 0) (res/Err (p/AM-ERR-DIV-ZERO)))
       ((or (< a 0) (< b 0)) (res/Err (p/AM-ERR-INVALID)))
       ((or (= a 0) (= b 0)) (res/Ok 0))
       ((<= a (fx/ 1152921504606846975 b)) (res/Ok (fx/ (fx* a b) d)))
-      (t (res/Ok (mob-muldiv-loop a (fxmod b d) d 0 (fx* a (fx/ b d)))))))
+      (t
+       (let ((qb (fx/ b d)))
+         (if (and (> qb 0) (> a (fx/ 1152921504606846975 qb)))
+           (res/Err (p/AM-ERR-OVERFLOW))
+           (let ((q (mob-muldiv-loop a (fxmod b d) d 0 (fx* a qb))))
+             (if (< q 0)
+               (res/Err (p/AM-ERR-OVERFLOW))
+               (res/Ok q))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure immutable UI tree structs
