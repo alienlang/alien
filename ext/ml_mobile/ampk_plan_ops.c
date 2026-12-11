@@ -568,7 +568,7 @@ static int decode_speech_op(const uint8_t *o, const uint8_t *v0, const uint8_t *
         int bias = (fl & AMPK_OPF_BIAS) != 0u;
         uint32_t pad = (fl & AMPK_OPF_CONV_PAD1) != 0u ? 2u : 0u; /* total zero frames, one per side */
         if ((fl & ~(AMPK_OPF_BIAS | AMPK_OPF_CONV_PAD1)) != 0u || n != (bias ? 4u : 3u) || f0 != 0u || f1 != 0u) return 0;
-        if (i0 < 1u || i1 < 1u || i2 < 1u || i3 < 1u || i4 < 1u || i4 + pad < i2 || i5 < 1u || i0 > 1024u || i1 > 1024u || i2 > 1024u || i4 > 4096u) return 0;
+        if (i0 < 1u || i1 < 1u || i2 < 1u || i3 < 1u || i4 < 1u || i4 + pad < i2 || i5 < 1u || i0 > 2048u || i1 > 2048u || i2 > 1024u || i4 > 4096u) return 0;
         if (i5 != (i4 + pad - i2) / i3 + 1u || !check_f32_mat_ten(v0 + 32u * v[1], ts, i0 * i2, i1, 1)) return 0;
         if (bias && !check_f32_vec_ten(v0 + 32u * v[3], ts, i1)) return 0;
         out->scratch = 4u * (uint64_t)i0 * i2;
