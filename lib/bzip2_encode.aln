@@ -1,4 +1,4 @@
-;;; Bzip2 block encoding and a bounded MSB-first stream writer.
+;;; Bzip2 block encoding with SIMD-accelerated MTF and a direct division-free 56-bit MSB-first stream writer.
 (module bzip2_encode
   (export encode)
   (import bzip2_bits :as bits)
@@ -9,153 +9,232 @@
   (import codec_limits :as lim)
   (import result :as res)
 
-  ;; The writer uses 24-bit words after the cursor and exact bit-limit lanes.
-  (def- writer ((cap i64)) -> !i32-vec
-    (i32-vec-set (i32-vec-make (fx+ 2 (fx/ (fx+ cap 23) 24)) 0) 1 cap))
+  ;; Byte-swaps a 32-bit unsigned word for big-endian strbuf-push-u32! emission.
+  (defmacro bswap32 (x)
+    `(fxor (fxor (fxshr ,x 24) (fxshl (fxand (fxshr ,x 16) 255) 8))
+           (fxor (fxshl (fxand (fxshr ,x 8) 255) 16) (fxshl (fxand ,x 255) 24))))
 
-  ;; Appends up to 24 bits across at most two words, or leaves a sticky overflow sentinel.
-  (def- put-bits ((v !i32-vec) (code i64) (n i64)) -> !i32-vec
-    (let* ((p (at v 0)) (q (fx+ p n)))
-      (cond ((or (fx< p 0) (fx= n 0)) v)
-            ((fx> q (at v 1)) (i32-vec-set v 0 -1))
-            (t (let* ((j (fx+ 2 (fx/ p 24))) (left (fx- 24 (fxmod p 24))) (rest (fx- n left))
-                      (a (if (fx<= rest 0) (fxshl code (fx- 0 rest)) (fxshr code rest)))
-                      ((v !i32-vec) (i32-vec-set v j (fxor (at v j) a)))
-                      ((v !i32-vec) (if (fx<= rest 0) v
-                                      (i32-vec-set v (fx+ j 1) (fxshl (fxand code (fx- (fxshl 1 rest) 1)) (fx- 24 rest))))))
-                 (i32-vec-set v 0 q))))))
+  ;; Cold per-block state carried across header/table/data writer stages so hot loops stay register-lean.
+  (struct BlockPlan (src str) (next-p i64) (span i64) (crc i64) (tab i32-vec)
+                    (used i32-vec) (syms i32-vec) (nsyms i64) (sel str)
+                    (lens i32-vec) (codes i32-vec) (groups i64) (alpha i64))
 
-  ;; Splits a 48-bit stream marker and 32-bit CRC into legal writer fields.
-  (def- marker ((v !i32-vec) (magic i64) (crc i64)) -> !i32-vec
-    (let* (((v !i32-vec) (put-bits v (fxshr magic 24) 24))
-           ((v !i32-vec) (put-bits v (fxand magic 16777215) 24))
-           ((v !i32-vec) (put-bits v (fxshr crc 16) 16)))
-      (put-bits v (fxand crc 65535) 16)))
+  ;; Cold helper emitting a big-endian 32-bit word into dst so with-bits macro sites stay tiny in Wasm32.
+  (def- push-be32 ((dst !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-u32! dst (bswap32 w)))
+
+  ;; Appends n (0..24) MSB-first bits into (bb, bc, olen, dst), flushing 32 bits big-endian when bc >= 32 (single-copy body).
+  (defmacro with-bits (bb bc olen cap dst code n k-bb k-bc k-ol k-dst body)
+    `(let* ((wb-bb (fxor (fxshl ,bb ,n) ,code))
+            (wb-bc (fx+ ,bc ,n))
+            (wb-fl (fx>= wb-bc 32)))
+       (if (and wb-fl (fx> (fx+ ,olen 4) ,cap))
+         (res/Err "bzip2: output exceeds limit")
+         (let* ((wb-sh (if wb-fl (fx- wb-bc 32) wb-bc))
+                (,k-bb (if wb-fl (if (fx= wb-sh 0) 0 (fxand wb-bb (fx- (fxshl 1 wb-sh) 1))) wb-bb))
+                (,k-bc wb-sh)
+                (,k-ol (if wb-fl (fx+ ,olen 4) ,olen))
+                ((,k-dst !strbuf)
+                 (if wb-fl (push-be32 ,dst (fxand (fxshr wb-bb wb-sh) 4294967295)) ,dst)))
+           ,body))))
 
   ;; Counts used byte symbols by their two-level Bzip2 bitmap group.
-  (def- map-used ((s str) (p i64) (v !i32-vec)) -> i32-vec
-    (if (fx= p (len s)) v
-      (let* ((b (byte s p)) (g (fxshr b 4)) (i (fx+ g 1)) (word (at v i))
-             ((v !i32-vec) (i32-vec-set v i (fxor word (fxshr 32768 (fxand b 15))))))
-        (map-used s (fx+ p 1) (i32-vec-set v 0 (fxor (at v 0) (fxshr 32768 g)))))))
+  (def- map-used ((s str) (p i64) (n i64) (v !i32-vec)) -> i32-vec
+    (if (fx= p n) v
+      (let* ((b (byte s p)) (g (fxshr b 4)) (i (fx+ g 1)) (word (i32-vec-ref v i))
+             ((v1 !i32-vec) (i32-vec-set v i (fxor word (fxshr 32768 (fxand b 15))))))
+        (map-used s (fx+ p 1) n (i32-vec-set v1 0 (fxor (i32-vec-ref v1 0) (fxshr 32768 g)))))))
 
-  ;; Writes the top-level mask once and then the nonempty groups in ascending order.
-  (def- write-map ((used i32-vec) (i i64) (v !i32-vec)) -> !i32-vec
-    (if (fx= i 17) v
-      (let ((mask (at used i)))
-        (write-map used (fx+ i 1) (if (fx= mask 0) v (put-bits v mask 16))))))
+  ;; Counts total distinct byte symbols set across used[1..16] using hardware popcnt.
+  (def- count-used ((used i32-vec) (i i64) (acc i64)) -> i64
+    (if (fx= i 17) acc (count-used used (fx+ i 1) (fx+ acc (i64-popcnt (i32-vec-ref used i))))))
 
-  ;; Seeds the MTF queue in ascending byte order; lane 256 stores the alphabet size.
-  (def- init-mtf ((used i32-vec) (b i64) (i i64) (v !i32-vec)) -> !i32-vec
-    (cond ((fx= b 256) (i32-vec-set v 256 i))
-          ((fx= (fxand (at used (fx+ 1 (fxshr b 4))) (fxshr 32768 (fxand b 15))) 0)
+  ;; Seeds the compact u8-vec MTF queue in ascending byte order.
+  (def- init-mtf ((used i32-vec) (b i64) (i i64) (v !u8-vec)) -> !u8-vec
+    (cond ((fx= b 256) v)
+          ((fx= (fxand (i32-vec-ref used (fx+ 1 (fxshr b 4))) (fxshr 32768 (fxand b 15))) 0)
            (init-mtf used (fx+ b 1) i v))
-          (t (init-mtf used (fx+ b 1) (fx+ i 1) (i32-vec-set v i b)))))
+          (t (init-mtf used (fx+ b 1) (fx+ i 1) (u8-vec-set v i b)))))
 
-  ;; Carries the previous byte down through the queue while moving the target to the front.
-  (def- move ((v !i32-vec) (i i64) (prev i64) (target i64) (rank-slot i64)) -> !i32-vec
-    (let* ((cur (at v i)) ((v !i32-vec) (i32-vec-set v i prev)))
-      (if (fx= cur target) (i32-vec-set v rank-slot i)
-        (move v (fx+ i 1) cur target rank-slot))))
+  ;; Fast move-to-front update for encode: inline word shifts for ranks 1..3 and overlap-safe u8-vec-copy for >= 4.
+  (def- move-u8 ((mtf !u8-vec) (rank i64) (v i64)) -> !u8-vec
+    (cond ((fx= rank 1) (u8-vec-set-u16 mtf 0 (fxor v (fxshl (u8-vec-ref mtf 0) 8))))
+          ((fx= rank 2)
+           (let ((w16 (u8-vec-u16-at mtf 0)))
+             (u8-vec-set (u8-vec-set-u16 mtf 1 w16) 0 v)))
+          ((fx= rank 3)
+           (let ((w32 (u8-vec-u32-at mtf 0)))
+             (u8-vec-set-u32 mtf 0 (fxor v (fxshl (fxand w32 16777215) 8)))))
+          (t (u8-vec-set (u8-vec-copy mtf 1 mtf 0 rank) 0 v))))
 
   ;; Emits RUNA/RUNB least-significant digits; a trailing one is implicit.
   (def- run-symbols ((syms !i32-vec) (i i64) (run i64)) -> !i32-vec
     (if (fx= run 0) (i32-vec-set syms 0 i)
       (run-symbols (i32-vec-set syms i (fxand (fx- run 1) 1)) (fx+ i 1) (fxshr (fx- run 1) 1))))
 
-  ;; Transforms the BWT output to wire symbols and writes EOB. Lane zero stores the final symbol count.
-  (def- mtf-symbols ((s str) (p i64) (q i64) (run i64) (eob i64) (mtf !i32-vec) (syms !i32-vec)) -> i32-vec
+  ;; Transforms BWT bytes to MTF/RUNA/RUNB wire symbols using SIMD u8-vec-find and register-cached front byte.
+  (def- mtf-symbols ((s str) (p i64) (slen i64) (q i64) (run i64) (front i64) (eob i64)
+                     (mtf !u8-vec) (syms !i32-vec)) -> i32-vec
+    (if (fx= p slen)
+      (let* (((s1 !i32-vec) (if (fx= run 0) (i32-vec-set syms 0 q) (run-symbols syms q run)))
+             (j (i32-vec-ref s1 0)))
+        (i32-vec-set (i32-vec-set s1 j eob) 0 j))
+      (let ((b (byte s p)))
+        (if (fx= b front)
+          (mtf-symbols s (fx+ p 1) slen q (fx+ run 1) front eob mtf syms)
+          (let* (((s1 !i32-vec) (if (fx= run 0) (i32-vec-set syms 0 q) (run-symbols syms q run)))
+                 (j (i32-vec-ref s1 0))
+                 (rank (u8-vec-find mtf b 1))
+                 ((m1 !u8-vec) (move-u8 mtf rank b)))
+            (mtf-symbols s (fx+ p 1) slen (fx+ j 1) 0 b eob m1 (i32-vec-set s1 j (fx+ rank 1))))))))
+
+  ;; Register-carried hot Huffman code writer for one <= 50-symbol window (zero division, 32-bit big-endian flushes).
+  (def- write-group ((bp BlockPlan) (syms i32-vec) (i i64) (wend i64) (end i64) (base i64)
+                     (lens i32-vec) (codes i32-vec) (sel str) (alpha i64) (sp i64)
+                     (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= i wend)
+      (write-data bp syms wend end sel lens codes alpha sp bb bc olen cap dst)
+      (let* ((j (fx+ base (i32-vec-ref syms i)))
+             (w (i32-vec-ref lens j))
+             (bb1 (fxor (fxshl bb w) (i32-vec-ref codes j)))
+             (bc1 (fx+ bc w)))
+        (cond
+          ((fx< bc1 32)
+           (write-group bp syms (fx+ i 1) wend end base lens codes sel alpha sp bb1 bc1 olen cap dst))
+          ((fx> (fx+ olen 4) cap) (res/Err "bzip2: output exceeds limit"))
+          (t
+           (let* ((sh (fx- bc1 32)) (word (fxand (fxshr bb1 sh) 4294967295))
+                  (nb (if (fx= sh 0) 0 (fxand bb1 (fx- (fxshl 1 sh) 1)))))
+             (write-group bp syms (fx+ i 1) wend end base lens codes sel alpha sp nb sh (fx+ olen 4) cap
+                          (strbuf-push-u32! dst (bswap32 word)))))))))
+
+  ;; Dispatches successive 50-symbol windows to their selected Huffman tables, then advances to the next block.
+  (def- write-data ((bp BlockPlan) (syms i32-vec) (i i64) (end i64) (sel str) (lens i32-vec) (codes i32-vec)
+                    (alpha i64) (sp i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= i end)
+      (encode-blocks (blockplan-src bp) (blockplan-next-p bp) (blockplan-span bp) (blockplan-crc bp)
+                     (blockplan-tab bp) bb bc olen cap dst)
+      (let ((q (b/min-size (fx+ i 50) end)) (base (fx* alpha (byte sel sp))))
+        (write-group bp syms i q end base lens codes sel alpha (fx+ sp 1) bb bc olen cap dst))))
+
+  ;; Encodes one code-length delta step, then continues along the current table's lengths.
+  (def- write-delta ((bp BlockPlan) (lens i32-vec) (i i64) (tend i64) (total i64) (alpha i64)
+                     (now i64) (next i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx= now next)
+       (with-bits bb bc olen cap dst 0 1 b1 c1 o1 d1
+         (write-lens bp lens (fx+ i 1) tend total alpha next b1 c1 o1 cap d1)))
+      ((fx< now next)
+       (with-bits bb bc olen cap dst 2 2 b1 c1 o1 d1
+         (write-delta bp lens i tend total alpha (fx+ now 1) next b1 c1 o1 cap d1)))
+      (t
+       (with-bits bb bc olen cap dst 3 2 b1 c1 o1 d1
+         (write-delta bp lens i tend total alpha (fx- now 1) next b1 c1 o1 cap d1)))))
+
+  ;; Writes a group's alpha code lengths relative to its starting length, then moves to the next table.
+  (def- write-lens ((bp BlockPlan) (lens i32-vec) (i i64) (tend i64) (total i64) (alpha i64)
+                    (now i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= i tend)
+      (write-tables bp lens tend total alpha bb bc olen cap dst)
+      (write-delta bp lens i tend total alpha now (i32-vec-ref lens i) bb bc olen cap dst)))
+
+  ;; Writes all Huffman length tables in selector order, then enters the hot data-symbol loop.
+  (def- write-tables ((bp BlockPlan) (lens i32-vec) (i i64) (total i64) (alpha i64)
+                      (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= i total)
+      (write-data bp (blockplan-syms bp) 1 (fx+ (blockplan-nsyms bp) 1) (blockplan-sel bp)
+                  lens (blockplan-codes bp) alpha 0 bb bc olen cap dst)
+      (let ((now (i32-vec-ref lens i)))
+        (with-bits bb bc olen cap dst now 5 b1 c1 o1 d1
+          (write-lens bp lens i (fx+ i alpha) total alpha now b1 c1 o1 cap d1)))))
+
+  ;; Serializes unary selector MTF ranks, then writes the Huffman length tables.
+  (def- write-selectors ((bp BlockPlan) (sel str) (p i64) (mtf !u8-vec)
+                         (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= p (len sel))
+      (let ((alpha (blockplan-alpha bp)))
+        (write-tables bp (blockplan-lens bp) 0 (fx* (blockplan-groups bp) alpha) alpha bb bc olen cap dst))
+      (let* ((s (byte sel p)) (rank (u8-vec-find mtf s 0))
+             ((m1 !u8-vec) (if (fx= rank 0) mtf (move-u8 mtf rank s))))
+        (with-bits bb bc olen cap dst (fx- (fxshl 1 (fx+ rank 1)) 2) (fx+ rank 1) b1 c1 o1 d1
+          (write-selectors bp sel (fx+ p 1) m1 b1 c1 o1 cap d1)))))
+
+  ;; Writes the nonempty 16-bit alphabet bitmap groups, then emits group/selector counts and selectors.
+  (def- write-map ((bp BlockPlan) (used i32-vec) (i i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf))
+    -> (res/Result str str)
+    (if (fx= i 17)
+      (let ((sel (blockplan-sel bp)))
+        (with-bits bb bc olen cap dst (blockplan-groups bp) 3 b1 c1 o1 d1
+          (with-bits b1 c1 o1 cap d1 (len sel) 15 b2 c2 o2 d2
+            (write-selectors bp sel 0 (u8-vec-from-list (list 0 1 2 3 4 5)) b2 c2 o2 cap d2))))
+      (let ((mask (i32-vec-ref used i)))
+        (if (fx= mask 0)
+          (write-map bp used (fx+ i 1) bb bc olen cap dst)
+          (with-bits bb bc olen cap dst mask 16 b1 c1 o1 d1
+            (write-map bp used (fx+ i 1) b1 c1 o1 cap d1))))))
+
+  ;; Emits a short fixed sequence of packed (code << 6 | width) header fields using one shared with-bits loop.
+  (def- write-hdr-seq ((bp BlockPlan) (hdr i64-vec) (i i64) (n i64) (eos bool)
+                       (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx= i n)
+      (if eos (finish-stream bb bc olen cap dst) (write-map bp (blockplan-used bp) 1 bb bc olen cap dst))
+      (let* ((item (i64-vec-ref hdr i)) (code (fxshr item 6)) (w (fxand item 63)))
+        (with-bits bb bc olen cap dst code w b1 c1 o1 d1
+          (write-hdr-seq bp hdr (fx+ i 1) n eos b1 c1 o1 cap d1)))))
+
+  ;; Prepares one Bzip2 block (RLE1 -> cyclic BWT -> SIMD MTF -> SWAR Huffman) and streams its header and payload.
+  (def- encode-block ((s str) (p i64) (end i64) (span i64) (crc i64) (check i64) (tab i32-vec)
+                      (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (let* ((bw-data (bwt/forward (rle/encode s p end))) (data (bwt/bwt-data bw-data)) (dlen (len data))
+           (used (map-used data 0 dlen (i32-vec-make 17 0)))
+           (letters (count-used used 1 0))
+           ((mtf !u8-vec) (init-mtf used 0 0 (u8-vec-make letters 0)))
+           (alpha (fx+ letters 2))
+           (syms (mtf-symbols data 0 dlen 1 0 (u8-vec-ref mtf 0) (fx+ letters 1) mtf (i32-vec-make (fx+ dlen 2) 0)))
+           (n (i32-vec-ref syms 0)) (model (h/fit syms n alpha))
+           (bp (make-blockplan s end span (bits/combine crc check) tab used syms n
+                               (h/model-selectors model) (h/model-lengths model) (h/model-codes model)
+                               (h/model-groups model) alpha))
+           (magic (bits/block-magic))
+           ((hdr !i64-vec) (i64-vec-make 7 0))
+           ((hdr !i64-vec) (i64-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
+           ((hdr !i64-vec) (i64-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
+           ((hdr !i64-vec) (i64-vec-set hdr 2 (fxor (fxshl (fxshr check 16) 6) 16)))
+           ((hdr !i64-vec) (i64-vec-set hdr 3 (fxor (fxshl (fxand check 65535) 6) 16)))
+           ((hdr !i64-vec) (i64-vec-set hdr 4 1))
+           ((hdr !i64-vec) (i64-vec-set hdr 5 (fxor (fxshl (bwt/bwt-orig bw-data) 6) 24)))
+           ((hdr !i64-vec) (i64-vec-set hdr 6 (fxor (fxshl (i32-vec-ref used 0) 6) 16))))
+      (write-hdr-seq bp hdr 0 7 nil bb bc olen cap dst)))
+
+  ;; Flushes final whole bytes and zero-padded tail byte directly to a zero-copy frozen result string.
+  (def- finish-stream ((bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx>= bc 8)
+       (if (fx> (fx+ olen 1) cap)
+         (res/Err "bzip2: output exceeds limit")
+         (let* ((sh (fx- bc 8)) (byte-val (fxand (fxshr bb sh) 255))
+                (nb (if (fx= sh 0) 0 (fxand bb (fx- (fxshl 1 sh) 1)))))
+           (finish-stream nb sh (fx+ olen 1) cap (strbuf-push-byte! dst byte-val)))))
+      ((fx= bc 0) (res/Ok (strbuf-to-str dst)))
+      ((fx> (fx+ olen 1) cap) (res/Err "bzip2: output exceeds limit"))
+      (t (res/Ok (strbuf-to-str (strbuf-push-byte! dst (fxshl bb (fx- 8 bc))))))))
+
+  ;; Streams all blocks and the EOS marker+CRC directly into dst, enforcing cap throughout.
+  (def- encode-blocks ((s str) (p i64) (span i64) (crc i64) (tab i32-vec)
+                       (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
     (if (fx= p (len s))
-      (let* (((syms !i32-vec) (run-symbols syms q run)) (j (at syms 0)))
-        (i32-vec-set (i32-vec-set syms j eob) 0 j))
-      (let ((b (byte s p)) (front (at mtf 0)))
-        (if (fx= b front) (mtf-symbols s (fx+ p 1) q (fx+ run 1) eob mtf syms)
-          (let* (((syms !i32-vec) (run-symbols syms q run)) (j (at syms 0))
-                 ((mtf !i32-vec) (move mtf 0 b b 256)) (code (fx+ 1 (at mtf 256))))
-            (mtf-symbols s (fx+ p 1) (fx+ j 1) 0 eob mtf (i32-vec-set syms j code)))))))
-
-  ;; Serializes unary selector MTF ranks. The table order is reset at every block.
-  (def- selectors ((sel str) (p i64) (mtf !i32-vec) (v !i32-vec)) -> !i32-vec
-    (if (fx= p (len sel)) v
-      (let* ((s (byte sel p)) ((mtf !i32-vec) (move mtf 0 s s 6)) (rank (at mtf 6)))
-        (selectors sel (fx+ p 1) mtf (put-bits v (fx- (fxshl 1 (fx+ rank 1)) 2) (fx+ rank 1))))))
-
-  ;; Encodes one code-length change as increments/decrements, terminated by a zero.
-  (def- change ((v !i32-vec) (now i64) (next i64)) -> !i32-vec
-    (cond ((fx= now next) (put-bits v 0 1))
-          ((fx< now next) (change (put-bits v 2 2) (fx+ now 1) next))
-          (t (change (put-bits v 3 2) (fx- now 1) next))))
-
-  ;; Writes a group's alpha lengths relative to the signaled starting length.
-  (def- write-lens ((v !i32-vec) (lens i32-vec) (i i64) (end i64) (now i64)) -> !i32-vec
-    (if (fx= i end) v
-      (let ((next (at lens i))) (write-lens (change v now next) lens (fx+ i 1) end next))))
-
-  ;; Writes the tables in selector order.
-  (def- write-tables ((v !i32-vec) (lens i32-vec) (i i64) (end i64) (alpha i64)) -> !i32-vec
-    (if (fx= i end) v
-      (let ((now (at lens i)) (next (fx+ i alpha)))
-        (write-tables (write-lens (put-bits v now 5) lens i next now) lens next end alpha))))
-
-  ;; Writes Huffman codes for a single window.
-  (def- write-group ((syms i32-vec) (i i64) (end i64) (base i64) (lens i32-vec) (codes i32-vec) (v !i32-vec)) -> !i32-vec
-    (if (fx= i end) v
-      (let ((j (fx+ base (at syms i))))
-        (write-group syms (fx+ i 1) end base lens codes (put-bits v (at codes j) (at lens j))))))
-
-  ;; Dispatches successive windows to their selected Huffman tables.
-  (def- write-data ((syms i32-vec) (i i64) (end i64) (model h/Model) (alpha i64) (p i64) (v !i32-vec)) -> i32-vec
-    (if (or (fx= i end) (fx< (at v 0) 0)) v
-      (let* ((q (b/min-size (fx+ i 50) end)) (base (fx* alpha (byte (h/model-selectors model) p))))
-        (write-data syms q end model alpha (fx+ p 1)
-                    (write-group syms i q base (h/model-lengths model) (h/model-codes model) v)))))
-
-  ;; Builds one bounded bit block; mandatory framing and every growable allocation are capped.
-  (def- encode-block ((s str) (p i64) (end i64) (crc i64) (cap i64)) -> i32-vec
-    (let* ((bw (bwt/forward (rle/encode s p end))) (data (bwt/bwt-data bw))
-           (used (map-used data 0 (i32-vec-make 17 0)))
-           ((mtf !i32-vec) (init-mtf used 0 0 (i32-vec-make 257 0)))
-           (letters (at mtf 256)) (alpha (fx+ letters 2))
-           (syms (mtf-symbols data 0 1 0 (fx+ letters 1) mtf (i32-vec-make (fx+ (len data) 2) 0)))
-           (n (at syms 0)) (model (h/fit syms n alpha)) (sel (h/model-selectors model)) (g (h/model-groups model))
-           (upper (fx+ 379 (fx+ (fx* (len sel) 6) (fx+ (fx* g (fx+ 5 (fx* alpha 39))) (fx* n 20)))))
-           ((v !i32-vec) (marker (writer (b/min-size cap upper)) (bits/block-magic) crc))
-           ((v !i32-vec) (put-bits v 0 1)) ((v !i32-vec) (put-bits v (bwt/bwt-orig bw) 24))
-           ((v !i32-vec) (write-map used 1 (put-bits v (at used 0) 16)))
-           ((v !i32-vec) (put-bits v g 3)) ((v !i32-vec) (put-bits v (len sel) 15))
-           ((v !i32-vec) (selectors sel 0 (i32-vec-from-list (list 0 1 2 3 4 5 0)) v))
-           ((v !i32-vec) (write-tables v (h/model-lengths model) 0 (fx* g alpha) alpha)))
-      (write-data syms 1 (fx+ n 1) model alpha 0 v)))
-
-  ;; Emits zero to three whole bytes, in most-significant-first order.
-  (def- emit ((dst !strbuf) (bits i64) (n i64)) -> !strbuf
-    (if (fx< n 8) dst
-      (let ((q (fx- n 8)))
-        (emit (strbuf-push-byte! dst (fxand (fxshr bits q) 255)) bits q))))
-
-  ;; Carries unaligned block boundaries without materializing an intermediate stream string.
-  (def- flush-block ((s str) (p i64) (span i64) (cap i64) (crc i64) (tab i32-vec) (final bool)
-                     (v i32-vec) (j i64) (left i64) (carry i64) (held i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx= left 0)
-      (if final (res/Ok (strbuf-to-str (if (fx= held 0) dst (strbuf-push-byte! dst (fxshl carry (fx- 8 held))))))
-        (encode-blocks s p span cap crc tab carry held dst))
-      (let* ((take (b/min-size left 24)) (word (fxshr (at v j) (fx- 24 take)))
-             (raw (fxor (fxshl carry take) word)) (n (fx+ take held)) (rem (fxand n 7)))
-        (flush-block s p span cap crc tab final v (fx+ j 1) (fx- left take)
-                     (fxand raw (fx- (fxshl 1 rem) 1)) rem (emit dst raw n)))))
-
-  ;; The slice is at most 80% of a BWT block: sequences of four equal bytes can expand 5/4 in RLE1.
-  (def- encode-blocks ((s str) (p i64) (span i64) (cap i64) (crc i64) (tab i32-vec)
-                       (carry i64) (held i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx= p (len s))
-      (let ((v (marker (writer 80) (bits/eos-magic) crc)))
-        (flush-block s p span cap crc tab t v 2 80 carry held dst))
-      (let* ((room (fx- (fxshl (fx- cap (strbuf-len dst)) 3) (fx+ held 80)))
-             (end (b/min-size (len s) (fx+ p span))))
-        (if (fx< room 100) (res/Err "bzip2: output exceeds limit")
-          (let* ((check (bits/crc32 s p end tab)) (v (encode-block s p end check room)) (n (at v 0)))
-            (if (fx< n 0) (res/Err "bzip2: output exceeds limit")
-              (flush-block s end span cap (bits/combine crc check) tab nil v 2 n carry held dst)))))))
+      (let* ((magic (bits/eos-magic)) (empty (i32-vec-make 0 0))
+             (bp (make-blockplan s p span crc tab empty empty 0 "" empty empty 0 0))
+             ((hdr !i64-vec) (i64-vec-make 4 0))
+             ((hdr !i64-vec) (i64-vec-set hdr 0 (fxor (fxshl (fxshr magic 24) 6) 24)))
+             ((hdr !i64-vec) (i64-vec-set hdr 1 (fxor (fxshl (fxand magic 16777215) 6) 24)))
+             ((hdr !i64-vec) (i64-vec-set hdr 2 (fxor (fxshl (fxshr crc 16) 6) 16)))
+             ((hdr !i64-vec) (i64-vec-set hdr 3 (fxor (fxshl (fxand crc 65535) 6) 16))))
+        (write-hdr-seq bp hdr 0 4 t bb bc olen cap dst))
+      (let ((end (b/min-size (len s) (fx+ p span))))
+        (if (fx> (fx+ olen 10) cap)
+          (res/Err "bzip2: output exceeds limit")
+          (encode-block s p end span crc (bits/crc32 s p end tab) tab bb bc olen cap dst)))))
 
   ;; Emits one Bzip2 stream; level controls the format-advertised BWT block size.
   (def encode ((s str) (level i64) (options lim/CodecLimits)) -> (res/Result str str)
@@ -166,5 +245,7 @@
             ((fx< cap 14) (res/Err "bzip2: output exceeds limit"))
             ((and (fx< max 5) (fx> (len s) 0)) (res/Err "bzip2: block limit too small"))
             (t (let* ((span (fx/ (fx* (b/min-size (fx* level 100000) max) 4) 5))
-                      ((dst !strbuf) (strbuf-push-str! (strbuf-new 4) "BZh")))
-                 (encode-blocks s 0 span cap 0 (bits/crc-table) 0 0 (strbuf-push-byte! dst (fx+ 48 level)))))))))
+                      (init (b/min-size cap (fx+ 64 (fxshr (len s) 1))))
+                      ((dst !strbuf) (strbuf-push-str! (strbuf-new init) "BZh")))
+                 (encode-blocks s 0 span 0 (bits/crc-table (len s)) 0 0 4 cap
+                                (strbuf-push-byte! dst (fx+ 48 level)))))))))
