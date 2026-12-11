@@ -8845,14 +8845,46 @@ function xaAirRtW1dStrbufFreezeRoutines() {
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 11n, sym("n")],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], -5n, 2064n],
             [
-              sym("store"),
-              sym("i64"),
-              [sym("i64->ptr"), sym("send")],
-              -8n,
+              sym("let"),
               [
-                sym("and"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("send")], -8n],
-                [sym("-"), [sym("shl"), 1n, [sym("shl"), [sym("and"), sym("n"), 7n], 3n]], 1n]
+                [sym("rem"), sym("i64"), [sym("and"), sym("n"), 7n]],
+                [sym("sp"), sym("ptr"), [sym("i64->ptr"), sym("send")]]
+              ],
+              [
+                sym("if"),
+                [sym("=="), sym("rem"), 0n],
+                [sym("store"), sym("i64"), sym("sp"), -8n, 0n],
+                [
+                  sym("if"),
+                  [sym("<="), sym("rem"), 4n],
+                  [
+                    sym("progn"),
+                    [
+                      sym("store"),
+                      sym("i32"),
+                      [sym("ptr+"), sym("sp"), [sym("-"), sym("rem"), 8n]],
+                      0n,
+                      [sym("trunc"), sym("i32"), 0n]
+                    ],
+                    [sym("store"), sym("i32"), sym("sp"), -4n, [sym("trunc"), sym("i32"), 0n]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("<="), sym("rem"), 6n],
+                    [
+                      sym("progn"),
+                      [
+                        sym("store"),
+                        sym("i16"),
+                        [sym("ptr+"), sym("sp"), [sym("-"), sym("rem"), 8n]],
+                        0n,
+                        [sym("trunc"), sym("i16"), 0n]
+                      ],
+                      [sym("store"), sym("i16"), sym("sp"), -2n, [sym("trunc"), sym("i16"), 0n]]
+                    ],
+                    [sym("store"), sym("i8"), sym("sp"), -1n, [sym("trunc"), sym("i8"), 0n]]
+                  ]
+                ]
               ]
             ],
             [sym("ret"), [sym("i64->val"), [sym("+"), sym("w"), 5n]]]
