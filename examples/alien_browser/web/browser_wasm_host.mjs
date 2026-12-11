@@ -23,6 +23,8 @@ export class AlienWasm {
     this.frame = { ptr: 0, cap: 0 };
     this.json = { ptr: 0, cap: 0 };
     this.pcm = { ptr: 0, cap: 0 };
+    this.imgScratch = { ptr: 0, cap: 0 };
+    this.resetGen = 0;
     this.onFatal = null;
     this.img = null;
   }
@@ -138,7 +140,7 @@ export class AlienWasm {
     try {
       if (this.e.alien_wasm_reset) this.e.alien_wasm_reset();
     } catch {}
-    for (const s of [this.frame, this.json, this.pcm]) {
+    for (const s of [this.frame, this.json, this.pcm, this.imgScratch]) {
       try {
         if (s && s.ptr) this.e.alien_wasm_free(s.ptr, s.cap);
       } catch {}
@@ -146,6 +148,7 @@ export class AlienWasm {
     this.frame = { ptr: 0, cap: 0 };
     this.json = { ptr: 0, cap: 0 };
     this.pcm = { ptr: 0, cap: 0 };
+    this.imgScratch = { ptr: 0, cap: 0 };
     if (this.onFatal && /out of memory/i.test(String(msg))) this.onFatal(msg);
   }
 
@@ -226,6 +229,13 @@ export const REQUIRED_WEB_EXPORTS = [
   "browser_web_put_image_rgba",
 ];
 
+export const REQUIRED_WEB_V18_EXPORTS = [
+  ...REQUIRED_WEB_EXPORTS,
+  "browser_web_prepare_commit_frame",
+  "browser_web_finalize_commit_frame",
+  "browser_web_abort_frame",
+];
+
 export const REQUIRED_MEDIA_EXPORTS = [
   "alien_wasm_alloc",
   "alien_wasm_free",
@@ -283,7 +293,7 @@ export function isInlineMediaDataUri(item) {
 export function decodeImageViaImgdecWasm(iw, bytes, isDataUri) {
   if (!iw) return null;
   const fnName = isDataUri ? "browser_imgdec_decode_data_uri_rgba" : "browser_imgdec_decode_image_rgba";
-  if (!iw.e[fnName]) return decodeImageViaMediaWasm(iw, bytes, isDataUri);
+  if (!iw.e[fnName]) return null;
   const maxCap = 16 * 1024 * 1024 + 64;
   if (!iw.imgScratch) iw.imgScratch = { ptr: 0, cap: 0 };
   const raw = iw.withStrings([bytes], (b) =>

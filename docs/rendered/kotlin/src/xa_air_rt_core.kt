@@ -1396,12 +1396,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                                 listOf(
                                     "m3",
                                     "val",
-                                    listOf(
-                                        "call",
-                                        "rt_str_append2",
-                                        "m2",
-                                        listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "ar", 3L)))
-                                    )
+                                    listOf("call", "rt_str_append2", "m2", listOf("call", "rt_w1n_fmt_u64", "ar", 0L))
                                 ),
                                 listOf("m4", "val", listOf("call", "rt_str_append2", "m3", listOf("data", "rt_d_ar_arg"))),
                                 listOf(
@@ -1418,12 +1413,7 @@ private fun xaAirRtCoreIoErrPart4(): Any? {
                                 listOf(
                                     "m7",
                                     "val",
-                                    listOf(
-                                        "call",
-                                        "rt_str_append2",
-                                        "m6",
-                                        listOf("call", "rt_b_number_to_string", listOf("fix-word", listOf("shl", "got", 3L)))
-                                    )
+                                    listOf("call", "rt_str_append2", "m6", listOf("call", "rt_w1n_fmt_u64", "got", 0L))
                                 ),
                                 listOf("m8", "val", listOf("call", "rt_str_append2", "m7", listOf("data", "rt_d_nl")))
                             ),

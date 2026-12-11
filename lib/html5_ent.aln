@@ -2,7 +2,8 @@
 ;;; the legacy names that may omit `;`) and numeric reference decoding, expanded at compile time into 40-byte sorted
 ;;; records searched without allocation.
 (module html5_ent
-  (export html-entity-match html-numeric-ref html-push-utf8 html-decode-refs html-ref-needs-decode?)
+  (export html-entity-match html-numeric-ref html-push-utf8 html-decode-refs html-ref-needs-decode?
+          html-decode-refs-i64 html-ref-needs-decode-i64?)
 
   ;; First half of the packed named-reference table (names AElig through the midpoint, sorted by bytes).
   (def- ent-src-1 () -> str
@@ -445,6 +446,13 @@ zscr:1D4CF zwj:200D zwnj:200C")
                         (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7))))
         (if (fx= hit 0) (special-swar s (fx+ i 7) b) (special-tail s i b)))))
 
+  ;; True when s[a..b) contains `&` or NUL for i64 bounds clamped to s (avoids polymorphic BigInt compare).
+  (def html-ref-needs-decode-i64? ((s str) (a i64) (b i64)) -> bool
+    (let* ((n (len s))
+           (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a)))
+           (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
+      (fx< (special-end s a1 b1) b1)))
+
   ;; True when s[a..b) contains `&` or NUL, the only bytes the reference decoder rewrites (the range is clamped to s).
   (def html-ref-needs-decode? ((s str) (a int) (b int)) -> bool
     (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
@@ -497,6 +505,13 @@ zscr:1D4CF zwj:200D zwnj:200C")
                (if (fx< c1 0)
                  (decode-loop s nx b attr (strbuf-push-byte! sb1 38))
                  (decode-loop s nx b attr (push-pair sb1 c1 c2)))))))))
+
+  ;; Decodes character references in s[a..b) for i64 bounds clamped to s (avoids polymorphic BigInt compare).
+  (def html-decode-refs-i64 ((s str) (a i64) (b i64) (attr bool)) -> str
+    (let* ((n (len s))
+           (a1 (cond ((fx< a 0) 0) ((fx> a n) n) (t a)))
+           (b1 (cond ((fx< b a1) a1) ((fx> b n) n) (t b))))
+      (strbuf-to-str (decode-loop s a1 b1 attr (strbuf-new (fx+ (fx- b1 a1) 8))))))
 
   ;; Decodes character references in s[a..b) (attribute rules when attr is true) and replaces NUL with U+FFFD; the
   ;; range is clamped to s.

@@ -330,13 +330,13 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienBrowser ([`ALIEN-BROWSER-GUIDE.md`](ALIEN-BROWSER-GUIDE.md))
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
-  - Cold boot fetches only `alien_browser_web.wasm` (**395.8-405.3 KiB** gz9, 0 imports, 0 JS/media/PDF bloat; dedicated 64 MiB zero-HTML5 `imgdec` sandbox **311.3-315.9 KiB**).
+  - Cold boot fetches only `alien_browser_web.wasm` (**308.7 KiB** gz9 / `851.9 KiB` raw, `0` imports, `0` polymorphic runtime fns, `0` JS/media/PDF bloat; dedicated 64 MiB zero-HTML5 `imgdec` sandbox **268.9 KiB** gz9).
   - Fused `.amlb` decode+audit (**35 us**) with macro-generated slicing-by-16 CRC-32; deterministic Q4 (`1/16 px`) layout with **1 us** incremental `AMLP1` patches.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift); flat-register `JBC` JS loop fusion (**70 ns**).
 - **Verified results ([`bench/browser/results.json`](../bench/browser/results.json)):**
   - Full-fidelity 720p paint: **98 us** (**2.27x** C11 `-O3`, **2.85x** Rust `-O3`, **16.6x** Node V8).
   - Dirty-tile repaint: **9 us** (**3.33x** C11).
-  - Apple M4 Pro 72-pair ABBA shootout vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**19.1x-22.2x** faster) and **71/72** warm wins (**1.51x-1.97x** faster); `page5_v18_css_fx` paint **0.88 ms** (**19.4x** faster), backed by **850 public / 871 total** Lean 4.36.0 proofs and `25.0M` fuzz trials.
+  - Apple M4 Pro 72-pair ABBA shootout vs `WKWebView` (all 6/6 pages): **72/72** cold wins (**21.1x-23.2x** faster) and **72/72** warm wins (**1.80x-2.24x** faster, `4.55-5.14 ms` vs `8.60-10.53 ms`); physical Samsung Galaxy S23 (Snapdragon 8 Gen 2, Android 17 `arm64-v8a` 16 KiB-aligned Bionic PIE) renders all 6/6 720p pages in **0.369-0.930 ms** median, backed by **850 public / 871 total** Lean 4.36.0 proofs, **1,669** security assertions, and `25.0M` fuzz trials.
 
 ### AlienTouch and AlienGames ([`TOUCH.md`](TOUCH.md), [`ALIEN-GAMES-GUIDE.md`](ALIEN-GAMES-GUIDE.md))
 
