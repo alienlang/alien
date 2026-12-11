@@ -171,11 +171,7 @@
 
   ;; Unary handler result: response message bytes (sent only when status is GRPC-OK), status code,
   ;; status message, and custom trailing metadata.
-  (struct GrpcReply
-    (payload str)
-    (status i64)
-    (message str)
-    (trailers (map str str)))
+  (struct GrpcReply (payload str) (status i64) (message str) (trailers (map str str)))
 
   ;; Final status of a server-streaming handler (its messages were already sent by emit).
   (struct GrpcStatus (status i64) (message str) (trailers (map str str)))
@@ -297,13 +293,8 @@
   ;; lifetime (0 = only grpc-timeout), acceptors (compatibility only), handshake timeout, and the idle
   ;; budget after which a connection with no progress is closed with GOAWAY. 256 connections per server.
   (struct GrpcServerOpts
-    (max-recv i64)
-    (max-send i64)
-    (max-streams i64)
-    (max-handler-ms i64)
-    (acceptors i64)
-    (handshake-ms i64)
-    (idle-ms i64))
+    (max-recv i64) (max-send i64) (max-streams i64) (max-handler-ms i64)
+    (acceptors i64) (handshake-ms i64) (idle-ms i64))
 
   ;; Connected gRPC client handle (defined in lib/acr_grpc_stream.aln).
   (type GrpcClient gs/GrpcClient)
@@ -364,28 +355,12 @@
     (err (? (pair i64 str)))
     (waiter (? (pair (pid GsAck) i64))))
 
-  ;; Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-  ;; response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
+  ;; Per-stream server state: path, headers, chunks, windows, response queue, trailers, deadline, clen, and input.
   (struct GsStream
-    (path str)
-    (headers (map str str))
-    (chunks (list str))
-    (recv-bytes i64)
-    (recv-win i64)
-    (unacked i64)
-    (remote-closed bool)
-    (watcher (? (pid GsWatchMsg)))
-    (send-win i64)
-    (resp-started bool)
-    (out (list str))
-    (out-off i64)
-    (out-bytes i64)
-    (trailers (? (list (pair str str))))
-    (finished bool)
-    (waiter (? (pair (pid GsAck) i64)))
-    (deadline i64)
-    (rx-at i64)
-    (in GsInState))
+    (path str) (headers (map str str)) (chunks (list str)) (recv-bytes i64) (recv-win i64) (unacked i64)
+    (remote-closed bool) (watcher (? (pid GsWatchMsg))) (send-win i64) (resp-started bool) (out (list str))
+    (out-off i64) (out-bytes i64) (trailers (? (list (pair str str)))) (finished bool)
+    (waiter (? (pair (pid GsAck) i64))) (deadline i64) (rx-at i64) (clen i64) (data-bytes i64) (in GsInState))
 
   ;; Dispatch thunk of a running server: starts the method registered at path for one stream, as the entry of that
   ;; stream's fresh handler actor. Its !e publishes the handler capabilities, so no dispatch here is dynamic. It should
@@ -679,6 +654,11 @@
   ;; Reset stream sid with err-code and forget it.
   (def- (gs-reset !e) ((st (GsConn !e)) (sid i64) (err-code i64)) -> (GsConn !e) (!actors !e)
     (gs-drop (gs-push st (h2/acr-h2-frame-rst-stream sid err-code)) sid))
+
+  ;; Reset stream sid while counting against the rapid-reset / MadeYouReset flood budget (GOAWAY ENHANCE_YOUR_CALM).
+  (def- (gs-reset-checked !e) ((st (GsConn !e)) (sid i64) (err-code i64)) -> (? (GsConn !e)) (!io !actors !try !e)
+    (let ((fl (gc/gs-flood-reset (gsconn-flood st))))
+      (if (null fl) (gs-fatal st 11 "rapid reset flood") (gs-reset (gsconn-with-flood st fl) sid err-code))))
 
   ;; Send an HTTP-level error response (no gRPC status) and end the stream.
   (def- (gs-http-error !e) ((st (GsConn !e)) (sid i64) (status i64)) -> (GsConn !e) !e
@@ -1236,15 +1216,17 @@
   ;; Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
   ;; (dispatching immediately when the HEADERS already ended the stream).
   (def- (gs-open-stream !e) ((st (GsConn !e)) (sid i64) (pairs (list (pair str str))) (es bool) (at-ns i64))
-      -> (GsConn !e) (!io !actors !e !try)
+      -> (? (GsConn !e)) (!io !actors !e !try)
     (let* ((r (gc/gs-req-hdrs pairs))
            (ps (gc/gsreqhdrs-pseudo r))
            (hs (gc/gsreqhdrs-headers r))
            (path (get-or ps ":path" ""))
            (tmo-s (get-or hs "grpc-timeout" ""))
-           (enc (get-or hs "grpc-encoding" "identity")))
+           (enc (get-or hs "grpc-encoding" "identity"))
+           (clen (gc/gs-hdr-clen hs)))
       (cond
-        ((not (equal (gc/gsreqhdrs-err r) "")) (gs-push st (h2/acr-h2-frame-rst-stream sid 1)))
+        ((not (equal (gc/gsreqhdrs-err r) "")) (gs-reset-checked st sid 1))
+        ((and es (fx> clen 0)) (gs-reset-checked st sid 1))
         ((not (equal (get ps ":method") "POST")) (gs-reject-http st sid es 405))
         ((not (gc/grpc-content-type-p (get-or hs "content-type" ""))) (gs-reject-http st sid es 415))
         ((not (equal (get-or hs "te" "") "trailers")) (gs-reject st sid es 13 "te: trailers required"))
@@ -1257,10 +1239,12 @@
         (t
          (let* ((stream-in (fx= (get (gsconn-routes-paths st) path) 2))
                 (s (make-gsstream path hs nil 0 (gs-stream-window) 0 es nil (gsconn-peer-init-win st) nil
-                     nil 0 0 nil nil nil (gs-deadline st hs at-ns) at-ns
+                     nil 0 0 nil nil nil (gs-deadline st hs at-ns) at-ns clen 0
                      (make-gsinstate stream-in (gs/grpc-input-empty) (gs/mq-empty) nil nil)))
                 (st1 (gs-put st sid s)))
            (cond
+             ((and (not stream-in) (fx> clen (fx+ (grpcserveropts-max-recv (gsconn-opts st)) 5)))
+              (gs-reject st1 sid es 8 "request exceeds max receive message size"))
              ((gs-expired-p s (net/acr-monotonic-ns)) (gs-expire st1 sid s))
              (stream-in
               (if (fx>= (gs-busy-handlers st1) (grpcserveropts-max-streams (gsconn-opts st1)))
@@ -1281,10 +1265,12 @@
            ((has ss sid)
             (let ((s (get ss sid)))
               (cond
-                ((gsstream-remote-closed s) (gs-reset st1 sid 5))
-                ((not es) (gs-reset st1 sid 1))
+                ((gsstream-remote-closed s) (gs-reset-checked st1 sid 5))
+                ((not es) (gs-reset-checked st1 sid 1))
                 ((not (equal (gc/gsreqhdrs-err (gc/gs-parse-hdrs pairs t nil (gc/make-gsreqhdrs "" (map) (map)) (map))) ""))
-                 (gs-reset st1 sid 1))
+                 (gs-reset-checked st1 sid 1))
+                ((and (fx>= (gsstream-clen s) 0) (not (fx= (gsstream-data-bytes s) (gsstream-clen s))))
+                 (gs-reset-checked st1 sid 1))
                 ((gsstream-finished s) (gs-put st1 sid (gsstream-with-remote-closed s t)))
                 ((gsinstate-active (gsstream-in s))
                  (gs-on-data-stream st1 sid s "" 0 t at-ns))
@@ -1292,14 +1278,14 @@
                  (let ((s1 (gsstream-with-remote-closed s t)))
                    (gs-dispatch (gs-put st1 sid s1) sid s1))))))
            ((fx= (fxand sid 1) 0) (gs-fatal st1 1 "even stream id from client"))
-           ((fx<= sid (gsconn-last-sid st1)) (gs-push st1 (h2/acr-h2-frame-rst-stream sid 5)))
+           ((fx<= sid (gsconn-last-sid st1)) (gs-fatal st1 1 "HEADERS on closed or non-increasing stream ID"))
            (t
             (let ((st2 (gsconn-with-flood (gsconn-with-last-sid st1 sid) (gc/gs-flood-open (gsconn-flood st1)))))
               (cond
-                ((gsconn-goaway-in st2) (gs-push st2 (h2/acr-h2-frame-rst-stream sid 7)))
+                ((gsconn-goaway-in st2) (gs-reset-checked st2 sid 7))
                 ((or (fx>= (len (gsconn-streams st2)) (grpcserveropts-max-streams (gsconn-opts st2)))
                      (fx>= (gs-busy-handlers st2) (grpcserveropts-max-streams (gsconn-opts st2))))
-                 (gs-push st2 (h2/acr-h2-frame-rst-stream sid 7)))
+                 (gs-reset-checked st2 sid 7))
                 (t (gs-open-stream st2 sid pairs es at-ns))))))))))
 
   ;; Handle HEADERS: start a CONTINUATION sequence or finish the block now.
@@ -1357,12 +1343,12 @@
   ;; Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
   ;; enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
   (def- (gs-on-data-stream !e) ((st (GsConn !e)) (sid i64) (s GsStream) (data str) (n i64) (es bool)
-                                (at-ns i64)) -> (GsConn !e) (!actors !e)
+                                (at-ns i64)) -> (? (GsConn !e)) (!io !actors !try !e)
     (let* ((in (gsstream-in s))
            (pw (gsinstate-waiter in))
            (base-buf (gs/grpc-buf-sub (gsconn-buf-bytes st) (gsstream-recv-bytes s))))
       (if (and (null pw) (fx> (fx+ (gsconn-buf-bytes st) (len data)) (gs/grpc-max-conn-buf)))
-        (gs-reset st sid 11)
+        (gs-reset-checked st sid 11)
         (let* ((fr (gs/grpc-feed-frames (gsinstate-buf in) data (grpcserveropts-max-recv (gsconn-opts st)) es))
                (ferr (gs/grpcfeedres-err fr))
                (mq1 (gs/mq-push-list (gsinstate-msgs in) (gs/grpcfeedres-msgs fr)))
@@ -1374,7 +1360,7 @@
                (new-held (gs/grpc-in-buffered (gs/grpcfeedres-buf fr) (cdr pop-res)))
                (nbuf (fx+ base-buf new-held)))
           (if (fx> nbuf (gs/grpc-max-conn-buf))
-            (gs-reset st sid 11)
+            (gs-reset-checked st sid 11)
             (let* ((in1 (make-gsinstate t (gs/grpcfeedres-buf fr) (cdr pop-res)
                           (if (null (gsinstate-err in)) ferr (gsinstate-err in))
                           (if (or deliver-msg deliver-err deliver-eof) nil pw)))
@@ -1404,7 +1390,7 @@
                 st1)))))))
 
   ;; Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
-  ;; buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
+  ;; buffer caps, content-length, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
   (def- (gs-on-data !e) ((st (GsConn !e)) (frame h2/H2Frame) (at-ns i64)) -> (? (GsConn !e)) (!io !actors !e !try)
     (let* ((sid (h2/h2frame-stream-id frame))
            (flags (h2/h2frame-flags frame))
@@ -1420,45 +1406,51 @@
           (cond
             ((and (null s0) (gs-idle-sid-p st0 sid)) (gs-fatal st0 1 "DATA on idle stream"))
             ((null s0) st0)
-            ((gsstream-remote-closed s0) (gs-reset st0 sid 5))
-            ((fx< (fx- (gsstream-recv-win s0) n) 0) (gs-reset st0 sid 3))
+            ((gsstream-remote-closed s0) (gs-reset-checked st0 sid 5))
+            ((fx< (fx- (gsstream-recv-win s0) n) 0) (gs-reset-checked st0 sid 3))
             ((gsstream-finished s0)
              (gs-put st0 sid (gsstream-with-remote-closed (gsstream-with-recv-win s0 (fx- (gsstream-recv-win s0) n)) es)))
-            ((gsinstate-active (gsstream-in s0))
-             (gs-on-data-stream st0 sid s0 (gc/strip-data flags payload) n es at-ns))
             (t
-             (let* ((s s0)
-                    (data (gc/strip-data flags payload))
+             (let* ((data (gc/strip-data flags payload))
                     (dlen (len data))
-                    (total (fx+ (gsstream-recv-bytes s) dlen))
-                    (nbuf (fx+ (gsconn-buf-bytes st0) dlen)))
+                    (dtot (fx+ (gsstream-data-bytes s0) dlen))
+                    (clen (gsstream-clen s0))
+                    (s (gsstream-with-data-bytes s0 dtot)))
                (cond
-                 ((fx> total (fx+ (grpcserveropts-max-recv (gsconn-opts st0)) 5))
-                  (gs-reject st0 sid es 8 "request exceeds max receive message size"))
-                 ((fx> nbuf (gs/grpc-max-conn-buf))
-                  (gs-reset st0 sid 11))
+                 ((and (fx>= clen 0) (or (fx> dtot clen) (and es (not (fx= dtot clen)))))
+                  (gs-reset-checked st0 sid 1))
+                 ((gsinstate-active (gsstream-in s))
+                  (gs-on-data-stream st0 sid s data n es at-ns))
                  (t
-                  (let* ((un (fx+ (gsstream-unacked s) n))
-                         (credit (and (not es) (fx>= un (fx/ (gs-stream-window) 4))))
-                         (s1 (gsstream-with-rx-at
-                               (gsstream-with-remote-closed
-                                 (gsstream-with-unacked
-                                   (gsstream-with-recv-win
-                                     (gsstream-with-recv-bytes
-                                       (gsstream-with-chunks s
-                                         (if (fx> dlen 0) (cons data (gsstream-chunks s)) (gsstream-chunks s)))
-                                       total)
-                                     (fx+ (fx- (gsstream-recv-win s) n) (if credit un 0)))
-                                   (if credit 0 un))
-                                 es)
-                               (if (fx> dlen 0) at-ns (gsstream-rx-at s))))
-                         (st1 (gs-put (gs-rx-credit
-                                        (gsconn-with-buf-bytes
-                                          (if credit (gs-push st0 (h2/acr-h2-frame-window-update sid un)) st0)
-                                          nbuf)
-                                        dlen)
-                                sid s1)))
-                    (if es (gs-dispatch st1 sid s1) st1)))))))))))
+                  (let ((total (fx+ (gsstream-recv-bytes s) dlen))
+                        (nbuf (fx+ (gsconn-buf-bytes st0) dlen)))
+                    (cond
+                      ((fx> total (fx+ (grpcserveropts-max-recv (gsconn-opts st0)) 5))
+                       (gs-reject st0 sid es 8 "request exceeds max receive message size"))
+                      ((fx> nbuf (gs/grpc-max-conn-buf))
+                       (gs-reset-checked st0 sid 11))
+                      (t
+                       (let* ((un (fx+ (gsstream-unacked s) n))
+                              (credit (and (not es) (fx>= un (fx/ (gs-stream-window) 4))))
+                              (s1 (gsstream-with-rx-at
+                                    (gsstream-with-remote-closed
+                                      (gsstream-with-unacked
+                                        (gsstream-with-recv-win
+                                          (gsstream-with-recv-bytes
+                                            (gsstream-with-chunks s
+                                              (if (fx> dlen 0) (cons data (gsstream-chunks s)) (gsstream-chunks s)))
+                                            total)
+                                          (fx+ (fx- (gsstream-recv-win s) n) (if credit un 0)))
+                                        (if credit 0 un))
+                                      es)
+                                    (if (fx> dlen 0) at-ns (gsstream-rx-at s))))
+                              (st1 (gs-put (gs-rx-credit
+                                             (gsconn-with-buf-bytes
+                                               (if credit (gs-push st0 (h2/acr-h2-frame-window-update sid un)) st0)
+                                               nbuf)
+                                             dlen)
+                                     sid s1)))
+                         (if es (gs-dispatch st1 sid s1) st1))))))))))))))
 
   ;; Add delta to every stream send window, reporting whether any exceeds 2^31 - 1.
   (def- gs-adjust-wins ((ss (map i64 GsStream)) (ks (list i64)) (delta i64) (over bool)) -> (pair (map i64 GsStream) bool)
@@ -1505,7 +1497,7 @@
         ((and (fx= inc 0) (fx= sid 0)) (gs-fatal st 1 "zero connection WINDOW_UPDATE"))
         ((and (fx= inc 0) (not (has ss sid)) (gs-idle-sid-p st sid))
          (gs-fatal st 1 "WINDOW_UPDATE on idle stream"))
-        ((fx= inc 0) (gs-reset st sid 1))
+        ((fx= inc 0) (gs-reset-checked st sid 1))
         ((fx= sid 0)
          (let ((nw (fx+ (gsconn-conn-send-win st) inc)))
            (if (fx> nw 2147483647)
@@ -1514,7 +1506,7 @@
         ((has ss sid)
          (let ((nw (fx+ (gsstream-send-win (get ss sid)) inc)))
            (if (fx> nw 2147483647)
-             (gs-reset st sid 3)
+             (gs-reset-checked st sid 3)
              (gs-drain (gs-put st sid (gsstream-with-send-win (get ss sid) nw))))))
         ((gs-idle-sid-p st sid) (gs-fatal st 1 "WINDOW_UPDATE on idle stream"))
         (t st))))
