@@ -730,7 +730,7 @@
     (let* ((m (car ifm))
            (hd (if (and (pairp m) (symbolp (car m)) (pairp (cdr m)) (stringp (nth 1 m))) (xa-ref-low (car m)) ""))
            (ar (cond
-                 ((equal hd "__xa_type_meta") (xa-nth-safe 2 m))
+                 ((xa-str-in hd "__xa_type_meta" "__xa_newtype_meta") (xa-nth-safe 2 m))
                  ((xa-str-in hd "__xa_struct_meta" "__xa_data_meta") (if (numberp (xa-nth-safe 4 m)) (nth 4 m) 0))
                  (t nil))))
       (xa-ref-foreign-tnames (cdr ifm) (if (numberp ar) (xa-avl-put (string-downcase (nth 1 m)) ar acc) acc)))))
