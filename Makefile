@@ -1491,7 +1491,10 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_boot_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_boot_m5_sm_test.aln --require-lean; \
+	build/alien-run --lib-dir lib bench/verify/os/run_boot_protocol_model_check.aln --check; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_fuzz_test.aln; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_tcb_mir_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_stage1_commit_test.aln; \

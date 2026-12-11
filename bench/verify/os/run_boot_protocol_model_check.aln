@@ -1,0 +1,534 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/os/run_boot_protocol_model_check.aln -- Exhaustive BFS crash-and-power-cut model checker (Wave M12)
+;;;
+;;; Deterministically explores every reachable state to frontier_exhausted fixpoint across all 5 coupled multi-step
+;;; Boot, Packages & Keystore crash-recovery protocols directly invoking the Lean-verified production roots in
+;;; lib/os_boot_access.aln, lib/os_boot_sm.aln, and lib/os_boot_m5_sm.aln, asserts positive reachability of every
+;;; terminal/recovery/fallback goal bit (zero vacuity), and kills 6 real transition mutants (M1..M6):
+;;;   P1: AOSC dual-mirror A/B update (wseq 1..7, act=0 & act=1 cycles, torn Mirror A keeping B's prior payload,
+;;;       torn Mirror B, equal-seq conflict -> RECOVERY, C2 on tries==0, BAD(3) fallback, C5 retire to EMPTY).
+;;;   P2: AOSHF-AGG1 2-owner mutual exclusion (asserting competing-owner & wrong-finisher refusal in every state),
+;;;       m5-agg-persist-next-rec, BE-ST-INDET both outcomes, forged-commitment Root 23 refusal, & fallible reboot roll-forward.
+;;;   P3: UnlockMeta fail-before-verify Step-3 -> Step-4 brownout (monotone durable fails floor across power-cut) +
+;;;       separate UNLOCKING-DISPLAY(4) -> ack -> UNLOCKED(1) (ack-gated invariant) + Display Lock Fence (1 -> 3 -> 2) + Root 22.
+;;;   P4: 2-phase uninstall (2 -> 4 -> 5 with has-live-caps = 1 - rev) + post-retire reinstall + T-RESERVE durable
+;;;       edge-monotonic dom_hwm & strict fresh domain (ad > pd) + Root 14 launch gate.
+;;;   P5: AOSPV2 multi-index crash-safe rollover (separate NV change vs persisted bitmap crash split, cleared bitmap
+;;;       on completion, full-bitmap unauthorized AOSPV1/runtime refusal, pending resume & index-18 boundary check).
+;;;
+;;; Usage:
+;;;   run_boot_protocol_model_check.aln          (write bench/verify/os/boot_protocol_model_evidence.json)
+;;;   run_boot_protocol_model_check.aln --check  (recompute BFS + 6 mutants and verify byte-exact match against evidence JSON)
+
+(import str :as s)
+(import sh :as sh)
+(import os_boot_access :as ba)
+(import os_boot_sm :as sm)
+(import os_boot_m5_sm :as m5)
+
+;; Check whether CLI args contain flag.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag-p (cdr args) flag))))
+
+;; Enqueue unseen successor states into vis/q and accumulate total explored transition edges; returns (vec vis q edges).
+(def- bfs-push-next ((nexts (list i64)) (vis (map i64 bool)) (q (list i64)) (edges i64)) -> (vec any)
+  (if (null nexts)
+      (vec vis q edges)
+    (let ((ns (car nexts)))
+      (if (has vis ns)
+          (bfs-push-next (cdr nexts) vis q (fx+ edges 1))
+        (bfs-push-next (cdr nexts) (put vis ns t) (cons ns q) (fx+ edges 1))))))
+
+;; Explore reachable graph to frontier_exhausted fixpoint, checking inv-fn on every state and accumulating goal bitmask.
+;; Returns (vec ok states-visited edges-explored violations goal-mask).
+(def- bfs-loop ((cur (list i64)) (nxt (list i64)) (vis (map i64 bool)) (edges i64) (gmask i64)
+                (step-fn (fn (i64) (list i64))) (inv-fn (fn (i64) bool)) (goal-fn (fn (i64) i64))) -> (vec any)
+  (cond
+    ((and (null cur) (null nxt)) (vec t (len (map-keys vis)) edges 0 gmask))
+    ((null cur) (bfs-loop (reverse nxt) nil vis edges gmask step-fn inv-fn goal-fn))
+    (t (let* ((st (car cur))
+              (inv-ok (funcall inv-fn st))
+              (gm2 (fxor gmask (funcall goal-fn st))))
+         (if (not inv-ok)
+             (vec nil (len (map-keys vis)) edges 1 gm2)
+           (let* ((nx (funcall step-fn st))
+                  (pr (bfs-push-next nx vis nxt edges)))
+             (bfs-loop (cdr cur) (at pr 1) (at pr 0) (at pr 2) gm2 step-fn inv-fn goal-fn)))))))
+
+;; Run deterministic exhaustive BFS from init-st; returns (vec ok states edges violations goal-mask).
+(def- run-bfs ((init-st i64) (step-fn (fn (i64) (list i64))) (inv-fn (fn (i64) bool))
+               (goal-fn (fn (i64) i64))) -> (vec any)
+  (bfs-loop (list init-st) nil (put (map) init-st t) 0 0 step-fn inv-fn goal-fn))
+
+;; ---------------------------------------------------------------------------
+;; P1: AOSC Dual-Mirror A/B Update, Torn Mirrors A/B, Conflict -> RECOVERY, W1/W3/C2/C5 (21 bits)
+;; Layout: seqA[0..2](1..7), seqB[3..5](1..7), act[6](0..1), stA[7..8](0..3), trA[9..10](0..3),
+;;         stB[11..12](0..3), trB[13..14](0..3), va[15](0..1), vb[16](0..1), conf[17](0..1), maxSeq[18..20](1..7)
+;; ---------------------------------------------------------------------------
+
+;; Pack P1 AOSC dual-mirror state into a 21-bit non-negative fixnum.
+(def- p1-pack ((sa i64) (sb i64) (act i64) (sta i64) (tra i64) (stb i64) (trb i64)
+               (va i64) (vb i64) (conf i64) (mx i64)) -> i64
+  (fxor sa (fxor (fxshl sb 3) (fxor (fxshl act 6) (fxor (fxshl sta 7) (fxor (fxshl tra 9)
+    (fxor (fxshl stb 11) (fxor (fxshl trb 13) (fxor (fxshl va 15) (fxor (fxshl vb 16)
+      (fxor (fxshl conf 17) (fxshl mx 18))))))))))))
+
+;; P1 invariant: valid mirror winner never regresses below maxSeq; tries in 0..3; equal-seq conflict yields win=-1 &
+;; Root 6 RECOVERY (2); non-conflict always has a bootable system slot (0 or 1).
+(def- p1-inv ((st i64)) -> bool
+  (let* ((sa (fxand st 7))
+         (sb (fxand (fxshr st 3) 7))
+         (act (fxand (fxshr st 6) 1))
+         (sta (fxand (fxshr st 7) 3))
+         (tra (fxand (fxshr st 9) 3))
+         (stb (fxand (fxshr st 11) 3))
+         (trb (fxand (fxshr st 13) 3))
+         (va (fxand (fxshr st 15) 1))
+         (vb (fxand (fxshr st 16) 1))
+         (conf (fxand (fxshr st 17) 1))
+         (mx (fxand (fxshr st 18) 7))
+         (eq (if (and (fx= sa sb) (fx= conf 0)) 1 0))
+         (win (sm/sm-ctl-mirror-winner va sa vb sb eq))
+         (wseq
+           (cond
+             ((fx= win 1) sa)
+             ((fx= win 2) sb)
+             (t mx)))
+         (ch (ba/os-ba-slot-choice (if (fx= win -1) 1 0) act sta tra (if (or (fx= sta 1) (fx= sta 2)) 1 0)
+                                   stb trb (if (or (fx= stb 1) (fx= stb 2)) 1 0) 0 1 1)))
+    (and (fx>= tra 0) (fx<= tra 3) (fx>= trb 0) (fx<= trb 3)
+         (or (not (and (fx= conf 0) (fx= act 0) (fx= stb 3))) (fx= ch 0))
+         (if (fx= conf 1)
+             (and (fx= win -1) (fx= ch 2))
+           (and (or (fx= win 1) (fx= win 2)) (fx>= wseq mx) (or (fx= ch 0) (fx= ch 1)))))))
+
+;; P1 goal bits (all 7 bits = 127 MUST be reached):
+;;   bit 0: Slot B confirmed GOOD | bit 1: final trial tries==0 | bit 2: BAD fallback selects Slot A (ch==0)
+;;   bit 3: reverse act=0 confirm | bit 4: torn Mirror A (win==2) | bit 5: torn Mirror B (win==1) | bit 6: conflict -> RECOVERY
+(def- p1-goals ((st i64)) -> i64
+  (let* ((sa (fxand st 7)) (sb (fxand (fxshr st 3) 7)) (act (fxand (fxshr st 6) 1))
+         (sta (fxand (fxshr st 7) 3)) (tra (fxand (fxshr st 9) 3))
+         (stb (fxand (fxshr st 11) 3)) (trb (fxand (fxshr st 13) 3))
+         (va (fxand (fxshr st 15) 1)) (vb (fxand (fxshr st 16) 1))
+         (conf (fxand (fxshr st 17) 1)) (mx (fxand (fxshr st 18) 7))
+         (win (sm/sm-ctl-mirror-winner va sa vb sb (if (and (fx= sa sb) (fx= conf 0)) 1 0)))
+         (ch (ba/os-ba-slot-choice (if (fx= win -1) 1 0) act sta tra (if (or (fx= sta 1) (fx= sta 2)) 1 0)
+                                   stb trb (if (or (fx= stb 1) (fx= stb 2)) 1 0) 0 1 1)))
+    (fxor (if (and (fx= act 1) (fx= stb 2)) 1 0)
+          (fxor (if (and (fx= act 1) (fx= stb 1) (fx= trb 0)) 2 0)
+                (fxor (if (and (fx= act 0) (fx= stb 3) (fx= ch 0) (fx>= mx 6)) 4 0)
+                      (fxor (if (and (fx= act 0) (fx= sta 2) (fx= stb 2) (fx>= mx 6)) 8 0)
+                            (fxor (if (and (fx= va 0) (fx= vb 1) (fx= win 2)) 16 0)
+                                  (fxor (if (and (fx= va 1) (fx= vb 0) (fx= win 1)) 32 0)
+                                        (if (and (fx= conf 1) (fx= win -1) (fx= ch 2)) 64 0)))))))))
+
+;; P1 transitions (seq 1..7) covering full act=0/1 A/B cycles, torn Mirror A (preserving B's untouched prior payload),
+;; torn Mirror B, equal-seq conflict -> RECOVERY, C2 at tries==0, BAD fallback, and C5 peer retire to EMPTY(0).
+;; Mutant M1 clears the ACTIVE slot in W1!
+(def- p1-steps ((st i64) (mut i64)) -> (list i64)
+  (let* ((sa (fxand st 7))
+         (sb (fxand (fxshr st 3) 7))
+         (act (fxand (fxshr st 6) 1))
+         (sta (fxand (fxshr st 7) 3))
+         (tra (fxand (fxshr st 9) 3))
+         (stb (fxand (fxshr st 11) 3))
+         (trb (fxand (fxshr st 13) 3))
+         (va (fxand (fxshr st 15) 1))
+         (vb (fxand (fxshr st 16) 1))
+         (conf (fxand (fxshr st 17) 1))
+         (mx (fxand (fxshr st 18) 7))
+         (win (sm/sm-ctl-mirror-winner va sa vb sb (if (and (fx= sa sb) (fx= conf 0)) 1 0)))
+         (wseq
+           (cond
+             ((fx= win 1) sa)
+             ((fx= win 2) sb)
+             (t mx)))
+         (nseq (if (fx< wseq 7) (fx+ wseq 1) 7))
+         (synced (and (fx= va 1) (fx= vb 1) (fx= sa sb) (fx= conf 0)))
+         (acc nil)
+         ;; Repair torn or lagging mirror to synced winning record
+         (acc (if (and (not synced) (fx= conf 0))
+                  (cons (p1-pack wseq wseq act sta tra stb trb 1 1 0 wseq) acc)
+                acc))
+         ;; Equal-seq divergent-bytes conflict injection -> safe RECOVERY choice (2)
+         (acc (if (and synced (fx= wseq 1) (fx= act 0) (fx= sta 2))
+                  (cons (p1-pack wseq wseq act sta tra stb trb 1 1 1 wseq) acc)
+                acc))
+         ;; W1 clear inactive slot B (act=0): torn Mirror A keeps B's PRIOR content (sta/tra/stb/trb unchanged!),
+         ;; torn Mirror B commits Mirror A's new content (stb=0) while Mirror B is torn (vb=0)! Mutant M1 clears active A!
+         (acc (if (and synced (fx< wseq 7) (fx= act 0) (fx= sta 2) (not (fx= stb 0)))
+                  (if (fx= mut 1)
+                      (cons (p1-pack nseq nseq 0 0 0 stb trb 1 1 0 nseq) acc)
+                    (cons (p1-pack nseq wseq 0 sta tra stb trb 0 1 0 wseq)
+                          (cons (p1-pack nseq wseq 0 sta tra 0 0 1 0 0 nseq)
+                                (cons (p1-pack nseq nseq 0 sta tra 0 0 1 1 0 nseq) acc))))
+                acc))
+         ;; W1 / C5 retire inactive slot A to EMPTY(0) when act=1 & stb=2 (matching bpk-pub-c5-retire)
+         (acc (if (and synced (fx< wseq 7) (fx= act 1) (fx= stb 2) (not (fx= sta 0)))
+                  (cons (p1-pack nseq nseq 1 0 0 stb trb 1 1 0 nseq) acc)
+                acc))
+         ;; W3 arm inactive EMPTY slot (B when act=0; A when act=1) as PENDING(tries=3)
+         (acc (if (and synced (fx< wseq 7) (fx= act 0) (fx= sta 2) (fx= stb 0))
+                  (cons (p1-pack nseq wseq 1 sta tra 1 3 1 0 0 nseq)
+                        (cons (p1-pack nseq nseq 1 sta tra 1 3 1 1 0 nseq) acc))
+                acc))
+         (acc (if (and synced (fx< wseq 7) (fx= act 1) (fx= stb 2) (fx= sta 0))
+                  (cons (p1-pack nseq nseq 0 1 3 stb trb 1 1 0 nseq) acc)
+                acc))
+         ;; Stage-1 reboot decrement on PENDING active slot B via sm-ctl-trial-next-* (incl. tries==0 -> BAD(3) fallback!)
+         (acc (if (and synced (fx< wseq 7) (fx= act 1) (fx= stb 1))
+                  (let ((nst (sm/sm-ctl-trial-next-state stb trb 0))
+                        (ntr (sm/sm-ctl-trial-next-tries stb trb 0)))
+                    (cons (p1-pack nseq nseq (if (fx= nst 3) 0 1) sta tra nst ntr 1 1 0 nseq) acc))
+                acc))
+         ;; C2 confirm PENDING active slot (including final trial tries==0 & mid-write cut on Mirror B!)
+         (acc (if (and synced (fx< wseq 7) (fx= act 1) (fx= stb 1))
+                  (cons (p1-pack nseq wseq 1 sta tra 2 3 1 0 0 nseq)
+                        (cons (p1-pack nseq nseq 1 sta tra 2 3 1 1 0 nseq) acc))
+                acc))
+         (acc (if (and synced (fx< wseq 7) (fx= act 0) (fx= sta 1))
+                  (cons (p1-pack nseq nseq 0 2 3 stb trb 1 1 0 nseq) acc)
+                acc)))
+    acc))
+
+;; ---------------------------------------------------------------------------
+;; P2: AOSHF-AGG1 2-Owner Mutual Exclusion, BE-ST-INDET Both Outcomes & Fallible Root 23 Recovery (20 bits)
+;; Layout: frz[0], rec[1], own[2..3](0..2), hwGen[4..6](1..4), prevHw[7..9](1..4), hwPend[10],
+;;         sAGen[11..13](0..4), sBGen[14..16](0..4), sACom[17](0..1), sBCom[18](0..1), mw[19]
+;; ---------------------------------------------------------------------------
+
+;; Pack P2 AOSHF-AGG1 coordinator + dual-slot media state into a 20-bit non-negative fixnum.
+(def- p2-pack ((frz i64) (rec i64) (own i64) (hg i64) (phg i64) (hp i64) (ag i64) (bg i64)
+               (ac i64) (bc i64) (mw i64)) -> i64
+  (fxor frz (fxor (fxshl rec 1) (fxor (fxshl own 2) (fxor (fxshl hg 4) (fxor (fxshl phg 7)
+    (fxor (fxshl hp 10) (fxor (fxshl ag 11) (fxor (fxshl bg 14)
+      (fxor (fxshl ac 17) (fxor (fxshl bc 18) (fxshl mw 19))))))))))))
+
+;; P2 invariant: hwGen never decreases; >= 1 slot authentic under Root 23; forged commitment (cur_eq=0, pend_eq=0)
+;; always rejected (-1); competing owner & wrong finisher & mismatched-commit finish are ALWAYS refused by m5-agg-*.
+(def- p2-inv ((st i64)) -> bool
+  (let* ((frz (fxand st 1)) (rec (fxand (fxshr st 1) 1)) (own (fxand (fxshr st 2) 3))
+         (hg (fxand (fxshr st 4) 7)) (phg (fxand (fxshr st 7) 7)) (hp (fxand (fxshr st 10) 1))
+         (ag (fxand (fxshr st 11) 7)) (bg (fxand (fxshr st 14) 7))
+         (ac (fxand (fxshr st 17) 1)) (bc (fxand (fxshr st 18) 1))
+         (fa (if (fx= ac 1)
+                 (ba/os-ba-fresh-accept ag (if (fx= ag hg) 1 0) (if (and (fx= hp 1) (fx= ag (fx+ hg 1))) 1 0) hg)
+               -1))
+         (fb (if (fx= bc 1)
+                 (ba/os-ba-fresh-accept bg (if (fx= bg hg) 1 0) (if (and (fx= hp 1) (fx= bg (fx+ hg 1))) 1 0) hg)
+               -1))
+         (forged-rej (fx= (ba/os-ba-fresh-accept hg 0 0 hg) -1))
+         (other-own (if (fx= own 1) 2 1))
+         (excl-ok (if (or (fx= frz 1) (fx= rec 0) (fx> own 0))
+                      (and (fx= (m5/m5-agg-begin-ok frz rec own 1 hg) 0)
+                           (fx= (m5/m5-agg-begin-ok frz rec own 2 hg) 0))
+                    t))
+         (fin-ok (if (fx> own 0)
+                     (and (fx= (m5/m5-agg-finish-ok frz own other-own 1) 0)
+                          (fx= (m5/m5-agg-finish-ok frz own own 0) 0))
+                   t)))
+    (and (fx>= hg 1) (fx>= hg phg) (or (fx>= fa 0) (fx>= fb 0)) forged-rej excl-ok fin-ok)))
+
+;; P2 goal bits (all 3 bits = 7): bit 0 = owner 1 reached, bit 1 = owner 2 reached, bit 2 = hwGen==4 reached.
+(def- p2-goals ((st i64)) -> i64
+  (let ((own (fxand (fxshr st 2) 3)) (hg (fxand (fxshr st 4) 7)))
+    (fxor (if (fx= own 1) 1 0) (fxor (if (fx= own 2) 2 0) (if (fx= hg 4) 4 0)))))
+
+;; P2 transitions: competing owners 1 & 2, m5-agg-persist-next-rec, BOTH outcomes of BE-ST-INDET on prepare/commit,
+;; dual-slot A/B media write/crash, and fallible reboot reconciliation (roll-forward succeeds OR fails -> stays rec=0).
+;; Mutant M2 overwrites the LIVE media slot instead of the older/corrupt backup slot!
+(def- p2-steps ((st i64) (mut i64)) -> (list i64)
+  (let* ((frz (fxand st 1)) (rec (fxand (fxshr st 1) 1)) (own (fxand (fxshr st 2) 3))
+         (hg (fxand (fxshr st 4) 7)) (hp (fxand (fxshr st 10) 1))
+         (ag (fxand (fxshr st 11) 7)) (bg (fxand (fxshr st 14) 7))
+         (ac (fxand (fxshr st 17) 1)) (bc (fxand (fxshr st 18) 1)) (mw (fxand (fxshr st 19) 1))
+         (acc nil)
+         ;; Step 1: owner 1 or owner 2 attempts begin (both checked via m5-agg-begin-ok with their own owner id!)
+         (acc (if (and (fx< hg 4) (fx= hp 0) (fx= (m5/m5-agg-begin-ok frz rec own 1 hg) 1)
+                       (fx= (m5/m5-agg-begin-ok frz rec own 2 hg) 1))
+                  (let ((f-ind (m5/m5-agg-persist-next-frozen frz 2))
+                        (r-ind (m5/m5-agg-persist-next-rec rec 2)))
+                    (cons (p2-pack frz rec 1 hg hg 1 ag bg ac bc 0)
+                          (cons (p2-pack frz rec 2 hg hg 1 ag bg ac bc 0)
+                                (cons (p2-pack f-ind r-ind 1 hg hg 1 ag bg ac bc 0)
+                                      (cons (p2-pack f-ind r-ind 1 hg hg 0 ag bg ac bc 0) acc)))))
+                acc))
+         ;; Step 2: dual-slot media write (strictly target older/corrupt slot; never live hw.cur slot!)
+         (acc
+           (if (and (fx= frz 0) (fx> own 0) (fx= hp 1) (fx= mw 0) (fx< hg 4))
+             (let ((ng (fx+ hg 1))
+                   (target-b (or (fx= bc 0) (and (fx= ac 1) (fx= ag hg)))))
+               (cond
+                 ((fx= mut 1) (cons (p2-pack 0 rec own hg hg 1 ng bg 0 bc 0) acc))
+                 (target-b
+                  (cons (p2-pack 0 rec own hg hg 1 ag ng ac 1 1)
+                        (cons (p2-pack 0 rec own hg hg 1 ag ng ac 0 0) acc)))
+                 (t
+                  (cons (p2-pack 0 rec own hg hg 1 ng bg 1 bc 1)
+                        (cons (p2-pack 0 rec own hg hg 1 ng bg 0 bc 0) acc)))))
+             acc))
+         ;; Step 3: TPM commit (clean -> advance hg; BE-ST-INDET -> BOTH landed ng & unlanded hg branches!)
+         (acc (if (and (fx= frz 0) (fx> own 0) (fx= hp 1) (fx= mw 1) (fx< hg 4)
+                       (or (and (fx= ac 1) (fx= ag (fx+ hg 1))) (and (fx= bc 1) (fx= bg (fx+ hg 1)))))
+                  (let ((ng (fx+ hg 1))
+                        (f-ind (m5/m5-agg-persist-next-frozen 0 2))
+                        (r-ind (m5/m5-agg-persist-next-rec rec 2)))
+                    (cons (p2-pack 0 rec (if (fx= (m5/m5-agg-finish-ok 0 own own 1) 1) 0 own) ng hg 0 ag bg ac bc 0)
+                          (cons (p2-pack f-ind r-ind own ng hg 0 ag bg ac bc 0)
+                                (cons (p2-pack f-ind r-ind own hg hg 1 ag bg ac bc 0) acc))))
+                acc))
+         ;; Reboot reconciliation via Root 23: fallible roll-forward (succeeds -> nhg, rec=1; OR hw fails -> stays hg, rec=0, frz=1!)
+         (acc (let* ((fa (if (fx= ac 1) (ba/os-ba-fresh-accept ag (if (fx= ag hg) 1 0) (if (and (fx= hp 1) (fx= ag (fx+ hg 1))) 1 0) hg) -1))
+                     (fb (if (fx= bc 1) (ba/os-ba-fresh-accept bg (if (fx= bg hg) 1 0) (if (and (fx= hp 1) (fx= bg (fx+ hg 1))) 1 0) hg) -1))
+                     (roll (or (fx= fa 1) (fx= fb 1)))
+                     (nhg (if roll (fx+ hg 1) hg)))
+                (if roll
+                    (cons (p2-pack 0 1 0 nhg hg 0 ag bg ac bc 0)
+                          (cons (p2-pack 1 0 0 hg hg 1 ag bg ac bc 0) acc))
+                  (cons (p2-pack 0 1 0 hg hg 0 ag bg ac bc 0) acc)))))
+    acc))
+
+;; ---------------------------------------------------------------------------
+;; P3: UnlockMeta Fail-Before-Verify Step-3 -> Step-4 Brownout & Display Lock Fence (12 bits)
+;; Layout: ls[0..2](0..4), afu[3], fails[4..5](0..3), ust[6..7](0..2), s3[8], pf[9..10](0..3), ack[11](display_acked)
+;; ---------------------------------------------------------------------------
+
+;; Pack P3 UnlockMeta + Display Lock Fence state into a 12-bit non-negative fixnum.
+(def- p3-pack ((ls i64) (afu i64) (fails i64) (ust i64) (s3 i64) (pf i64) (ack i64)) -> i64
+  (fxor ls (fxor (fxshl afu 3) (fxor (fxshl fails 4) (fxor (fxshl ust 6)
+    (fxor (fxshl s3 8) (fxor (fxshl pf 9) (fxshl ack 11))))))))
+
+;; P3 invariant: fails >= pf unconditionally (power-cut never grants free guesses); KC-UNLOCKED strictly forbidden
+;; unless ls==1; ls==1 strictly requires display_acked==1 (Display Lock Fence cannot be bypassed!); exhaustion refuses unlock.
+(def- p3-inv ((st i64)) -> bool
+  (let* ((ls (fxand st 7)) (fails (fxand (fxshr st 4) 3))
+         (ust (fxand (fxshr st 6) 3)) (pf (fxand (fxshr st 9) 3)) (ack (fxand (fxshr st 11) 1))
+         (kc-unl (m5/m5-uf-aead-class-ok 4 ls 1 1))
+         (ug (ba/os-ba-unlock-gate fails 3 100000 (if (fx= fails 0) 0 1) 100 1000 1)))
+    (and (fx>= fails pf)
+         (or (not (fx= ls 1)) (fx= ack 1))
+         (or (fx= ls 1) (fx= kc-unl 0))
+         (or (fx< fails 3) (fx= ug 3))
+         (or (fx= ust 0) (fx= ls 0) (fx= ls 2)))))
+
+;; P3 goal bits (all 3 bits = 7): bit 0 = UNLOCKED(1) with ack=1, bit 1 = LOCKED(2), bit 2 = WIPE_REQUIRED(ust=2).
+(def- p3-goals ((st i64)) -> i64
+  (let ((ls (fxand st 7)) (ust (fxand (fxshr st 6) 3)) (ack (fxand (fxshr st 11) 1)))
+    (fxor (if (and (fx= ls 1) (fx= ack 1)) 1 0) (fxor (if (fx= ls 2) 2 0) (if (fx= ust 2) 4 0)))))
+
+;; P3 transitions: mut=1 (M3a) refunds fails on power-cut; mut=2 (M3b) skips Display Lock Fence ack straight to ls=1!
+(def- p3-steps ((st i64) (mut i64)) -> (list i64)
+  (let* ((ls (fxand st 7)) (afu (fxand (fxshr st 3) 1)) (fails (fxand (fxshr st 4) 3))
+         (ust (fxand (fxshr st 6) 3)) (s3 (fxand (fxshr st 8) 1))
+         (pf (fxand (fxshr st 9) 3)) (ack (fxand (fxshr st 11) 1))
+         (acc nil)
+         ;; Step 3: fail-before-verify charge (also checks Root 22 backoff wait returns 1 when elapsed < backoff!)
+         (acc (if (and (fx= s3 0) (fx= ust 0) (or (fx= ls 0) (fx= ls 2))
+                       (fx= (ba/os-ba-unlock-gate fails 3 100000 (if (fx= fails 0) 0 1) 100 1000 1) 0))
+                  (let ((nf (m5/m5-uf-fails-next fails 3 0)))
+                    (if (fx>= nf 0) (cons (p3-pack ls afu nf (if (fx>= nf 3) 2 0) 1 nf 0) acc) acc))
+                acc))
+         ;; Power-cut between Step 3 and Step 4: keeps fails & pf (Mutant M3a refunds fails -> fails - 1!)
+         (acc (if (fx= s3 1)
+                  (if (fx= mut 1)
+                      (cons (p3-pack 0 0 (fx- fails 1) 0 0 pf 0) acc)
+                    (cons (p3-pack 0 0 fails ust 0 pf 0) acc))
+                acc))
+         ;; Step 4 mismatch: keeps fails & pf, clears s3
+         (acc (if (fx= s3 1) (cons (p3-pack ls afu fails ust 0 pf 0) acc) acc))
+         ;; Step 4 match: calls m5-uf-fails-next(fails - 1, 3, 1) -> 0 (fails was pre-charged in Step 3), enters UNLOCKING-DISPLAY(4)
+         (acc (if (and (fx= s3 1) (fx>= fails 1))
+                  (let ((rf (m5/m5-uf-fails-next (fx- fails 1) 3 1)))
+                    (if (fx= mut 2)
+                        (cons (p3-pack 1 1 rf 0 0 0 0) acc)
+                      (cons (p3-pack 4 1 rf 0 0 0 0) acc)))
+                acc))
+         ;; Separate Display-Shell neutral-frame ack transition: 4 -> 1 (UNLOCKED) with ack=1
+         (acc (if (fx= ls 4) (cons (p3-pack (m5/m5-uf-display-ack-next 4 1 1 1) 1 0 0 0 0 1) acc) acc))
+         ;; Display Lock Fence: UNLOCKED(1) -> LOCKING(3, ack=0) -> LOCKED(2, ack=0)
+         (acc (if (fx= ls 1) (cons (p3-pack (m5/m5-uf-begin-lock-next ls) afu fails ust 0 pf 0) acc) acc))
+         (acc (if (fx= ls 3) (cons (p3-pack (m5/m5-uf-finish-lock-next ls 1 1 1) afu fails ust 0 pf 0) acc) acc)))
+    acc))
+
+;; ---------------------------------------------------------------------------
+;; P4: 2-Phase Uninstall (2 -> 4 -> 5), Post-Retire Reinstall & T-RESERVE dom_hwm Monotonicity (17 bits)
+;; Layout: rstate[0..2]({0,2,4,5}), hwm[3..5](0..3 -> 63..66), prevHwm[6..8](0..3),
+;;         actDom[9..11](0..3), prevDom[12..14](0..3), rev[15](caps_revoked), prg[16](spaces_purged)
+;; ---------------------------------------------------------------------------
+
+;; Pack P4 dynamic app registry + dom_hwm state into a 17-bit non-negative fixnum.
+(def- p4-pack ((rs i64) (hwm i64) (phwm i64) (ad i64) (pd i64) (rev i64) (prg i64)) -> i64
+  (fxor rs (fxor (fxshl hwm 3) (fxor (fxshl phwm 6) (fxor (fxshl ad 9)
+    (fxor (fxshl pd 12) (fxor (fxshl rev 15) (fxshl prg 16))))))))
+
+;; P4 invariant: dom_hwm edge-monotonic; every INSTALLED(2) row has strict fresh domain (ad > pd); Root 14 forbids
+;; launch unless rs==2; RETIRED(5) requires rev==1 && prg==1; premature finish with live caps (rev==0) refused (-1).
+(def- p4-inv ((st i64)) -> bool
+  (let* ((rs (fxand st 7)) (hwm (fxand (fxshr st 3) 7)) (phwm (fxand (fxshr st 6) 7))
+         (ad (fxand (fxshr st 9) 7)) (pd (fxand (fxshr st 12) 7))
+         (rev (fxand (fxshr st 15) 1)) (prg (fxand (fxshr st 16) 1))
+         (l-ok (ba/os-ba-launch-ok 1 1 1 rs 1 0 1 1 4 4 0 0 0 0 0 5 32 2 2))
+         (live-cap-ref (if (and (fx= rs 4) (fx= rev 0)) (fx= (m5/m5-pkg-uninstall-next 4 2 1 prg) -1) t)))
+    (and (fx>= hwm phwm) (fx>= hwm ad) live-cap-ref
+         (or (not (fx= rs 2)) (fx> ad pd))
+         (or (fx= rs 2) (not l-ok))
+         (or (not (fx= rs 5)) (and (fx= rev 1) (fx= prg 1))))))
+
+;; P4 goal bits (all 2 bits = 3): bit 0 = RETIRED(5) reached, bit 1 = post-RETIRED reinstall (rs==2 && pd>=1).
+(def- p4-goals ((st i64)) -> i64
+  (let ((rs (fxand st 7)) (pd (fxand (fxshr st 12) 7)))
+    (fxor (if (fx= rs 5) 1 0) (if (and (fx= rs 2) (fx>= pd 1)) 2 0))))
+
+;; P4 transitions: T-RESERVE (from 0 or 5) -> cancel or commit 2 -> 2-phase uninstall 2 -> 4 -> 5 via m5-pkg-uninstall-next.
+;; Mutant M4 retires 4 -> 5 before spaces_purged==1!
+(def- p4-steps ((st i64) (mut i64)) -> (list i64)
+  (let* ((rs (fxand st 7)) (hwm (fxand (fxshr st 3) 7))
+         (ad (fxand (fxshr st 9) 7)) (pd (fxand (fxshr st 12) 7))
+         (rev (fxand (fxshr st 15) 1)) (prg (fxand (fxshr st 16) 1))
+         (acc nil)
+         (acc (if (and (or (fx= rs 0) (fx= rs 5)) (fx< hwm 3))
+                  (let ((nh (fx- (m5/m5-pkg-reserve-next-hwm (fx+ 63 hwm) 0) 63)))
+                    (cons (p4-pack rs nh hwm ad pd rev prg)
+                          (cons (p4-pack 2 nh hwm nh ad 0 0) acc)))
+                acc))
+         (acc (if (fx= rs 2) (cons (p4-pack (m5/m5-pkg-uninstall-next 2 1 1 0) hwm hwm ad pd 0 0) acc) acc))
+         (acc (if (and (fx= rs 4) (fx= rev 0)) (cons (p4-pack 4 hwm hwm ad pd 1 prg) acc) acc))
+         (acc (if (and (fx= rs 4) (fx= rev 1) (fx= prg 0)) (cons (p4-pack 4 hwm hwm ad pd 1 1) acc) acc))
+         (acc (if (and (fx= rs 4) (fx= rev 1) (or (fx= prg 1) (fx= mut 1)))
+                  (let ((ns (if (fx= mut 1) 5 (m5/m5-pkg-uninstall-next 4 2 (fx- 1 rev) prg))))
+                    (if (fx= ns 5) (cons (p4-pack 5 hwm hwm ad ad rev prg) acc) acc))
+                acc)))
+    acc))
+
+;; ---------------------------------------------------------------------------
+;; P5: AOSPV2 Multi-Index Crash-Safe Rollover with NV-Change vs Bitmap-Persist Crash Split (16 bits)
+;; Layout: pol[0..1](1..2), s1[2], cg[3..4](1..2), pg[5..6](0..2), nvMask[7..9](0..7),
+;;         bmMask[10..12](0..7), prevBm[13..15](0..7)
+;; ---------------------------------------------------------------------------
+
+;; Pack P5 AOSPV2 rollover state (with separate NV credential change mask & persisted bitmap mask) into 16 bits.
+(def- p5-pack ((pol i64) (s1 i64) (cg i64) (pg i64) (nvm i64) (bmm i64) (pbm i64)) -> i64
+  (fxor pol (fxor (fxshl s1 2) (fxor (fxshl cg 3) (fxor (fxshl pg 5)
+    (fxor (fxshl nvm 7) (fxor (fxshl bmm 10) (fxshl pbm 13))))))))
+
+;; P5 invariant: AOSPV1/runtime never mutate state; bmm subset of nvm; bmm monotone while pg==2; cg==2 requires nvm==7 & bmm==0.
+(def- p5-inv ((st i64)) -> bool
+  (let* ((pol (fxand st 3)) (s1 (fxand (fxshr st 2) 1)) (cg (fxand (fxshr st 3) 3))
+         (pg (fxand (fxshr st 5) 3)) (nvm (fxand (fxshr st 7) 7))
+         (bmm (fxand (fxshr st 10) 7)) (pbm (fxand (fxshr st 13) 7)))
+    (and (or (and (fx= pol 2) (fx= s1 1)) (fx= cg 1))
+         (fx= (fxand bmm nvm) bmm)
+         (or (not (fx= pg 2)) (fx= (fxand bmm pbm) pbm))
+         (or (fx< cg 2) (and (fx= nvm 7) (fx= bmm 0) (fx= pg 0))))))
+
+;; P5 goal bits (all 2 bits = 3): bit 0 = crash-between-NV-and-bitmap reached (nvm != bmm), bit 1 = converged cg==2.
+(def- p5-goals ((st i64)) -> i64
+  (let ((cg (fxand (fxshr st 3) 3)) (nvm (fxand (fxshr st 7) 7)) (bmm (fxand (fxshr st 10) 7)))
+    (fxor (if (and (fx= cg 1) (not (fx= nvm bmm))) 1 0) (if (fx= cg 2) 2 0))))
+
+;; P5 transitions: begin/resume (m5-roll-begin-ok), per-index NV change + bitmap persist (checking each index individually),
+;; and completion (m5-roll-complete-next-gen -> resets bmm=0). Mutant M5 completes rollover with incomplete bmm < 7!
+(def- p5-steps ((st i64) (mut i64)) -> (list i64)
+  (let* ((pol (fxand st 3)) (s1 (fxand (fxshr st 2) 1)) (cg (fxand (fxshr st 3) 3))
+         (pg (fxand (fxshr st 5) 3)) (nvm (fxand (fxshr st 7) 7)) (bmm (fxand (fxshr st 10) 7))
+         (acc nil)
+         ;; Begin (pg=0) OR resume pending (pg=2) via m5-roll-begin-ok
+         (acc (if (and (fx= cg 1) (or (fx= pg 0) (fx= pg 2)) (fx= (m5/m5-roll-begin-ok pol s1 cg pg bmm) 1))
+                  (cons (p5-pack pol s1 cg 2 nvm bmm bmm) acc)
+                acc))
+         ;; Per-index NV change + bitmap persist checked independently (never masking one index behind another!)
+         (acc (if (and (fx= cg 1) (fx= pg 2))
+                  (let* ((m0 (m5/m5-roll-step-mask pol s1 cg pg bmm 0))
+                         (m1 (m5/m5-roll-step-mask pol s1 cg pg bmm 1))
+                         (m2 (m5/m5-roll-step-mask pol s1 cg pg bmm 2))
+                         (a0 (if (fx>= m0 0) (cons (p5-pack pol s1 cg pg (fxor nvm 1) bmm bmm)
+                                                   (cons (p5-pack pol s1 cg pg (fxor nvm 1) m0 bmm) acc)) acc))
+                         (a1 (if (fx>= m1 0) (cons (p5-pack pol s1 cg pg (fxor nvm 2) bmm bmm)
+                                                   (cons (p5-pack pol s1 cg pg (fxor nvm 2) m1 bmm) a0)) a0)))
+                    (if (fx>= m2 0) (cons (p5-pack pol s1 cg pg (fxor nvm 4) bmm bmm)
+                                          (cons (p5-pack pol s1 cg pg (fxor nvm 4) m2 bmm) a1)) a1))
+                acc))
+         ;; Complete rollover: maps 3-bit full mask 7 -> 19-bit 524287 for m5-roll-complete-next-gen, resets bmMask=0!
+         (acc (if (and (fx= cg 1) (fx= pg 2))
+                  (let* ((full19 (if (fx= bmm 7) 524287 bmm))
+                         (ng (if (and (fx= mut 1) (fx> bmm 0) (fx< bmm 7))
+                                 2
+                               (m5/m5-roll-complete-next-gen pol s1 cg pg full19))))
+                    (if (fx= ng 2) (cons (p5-pack pol s1 2 0 nvm 0 0) acc) acc))
+                acc)))
+    acc))
+
+;; Render deterministic JSON evidence artifact covering all 5 exhaustive BFS protocols, goal masks & 6 killed mutants.
+(def- render-evidence ((r1 (vec any)) (r2 (vec any)) (r3 (vec any)) (r4 (vec any)) (r5 (vec any)) (mk i64)) -> str
+  (cat "{\n"
+       "  \"schema\": \"alien-os-boot-protocol-model-v3\",\n"
+       "  \"frontier_exhausted\": true,\n"
+       "  \"mutants_killed\": " (str mk) ",\n"
+       "  \"mutants_total\": 6,\n"
+       "  \"protocols\": {\n"
+       "    \"P1_aosc_ab_powercut\": {\"ok\": true, \"goals\": " (str (at r1 4)) ", \"states\": " (str (at r1 1)) ", \"edges\": " (str (at r1 2)) "},\n"
+       "    \"P2_aoshf_agg1_indet_recovery\": {\"ok\": true, \"goals\": " (str (at r2 4)) ", \"states\": " (str (at r2 1)) ", \"edges\": " (str (at r2 2)) "},\n"
+       "    \"P3_unlock_fail_before_verify\": {\"ok\": true, \"goals\": " (str (at r3 4)) ", \"states\": " (str (at r3 1)) ", \"edges\": " (str (at r3 2)) "},\n"
+       "    \"P4_pkg_uninstall_dom_hwm\": {\"ok\": true, \"goals\": " (str (at r4 4)) ", \"states\": " (str (at r4 1)) ", \"edges\": " (str (at r4 2)) "},\n"
+       "    \"P5_aospv2_rollover_resume\": {\"ok\": true, \"goals\": " (str (at r5 4)) ", \"states\": " (str (at r5 1)) ", \"edges\": " (str (at r5 2)) "}\n"
+       "  }\n"
+       "}\n"))
+
+;; Main entrypoint: run exhaustive BFS across P1..P5 asserting every goal bit + kill all 6 transition mutants.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((check-mode (has-flag-p (cdr (sys-argv)) "--check"))
+         (ev-path "bench/verify/os/boot_protocol_model_evidence.json")
+         (zgoal (lambda ((x i64)) -> i64 0))
+         (s1 (p1-pack 1 1 0 2 3 3 0 1 1 0 1))
+         (r1 (run-bfs s1 (lambda ((x i64)) -> (list i64) (p1-steps x 0)) p1-inv p1-goals))
+         (m1 (run-bfs s1 (lambda ((x i64)) -> (list i64) (p1-steps x 1)) p1-inv zgoal))
+         (s2 (p2-pack 0 1 0 1 1 0 1 0 1 0 0))
+         (r2 (run-bfs s2 (lambda ((x i64)) -> (list i64) (p2-steps x 0)) p2-inv p2-goals))
+         (m2 (run-bfs s2 (lambda ((x i64)) -> (list i64) (p2-steps x 1)) p2-inv zgoal))
+         (s3 (p3-pack 0 0 0 0 0 0 0))
+         (r3 (run-bfs s3 (lambda ((x i64)) -> (list i64) (p3-steps x 0)) p3-inv p3-goals))
+         (m3a (run-bfs s3 (lambda ((x i64)) -> (list i64) (p3-steps x 1)) p3-inv zgoal))
+         (m3b (run-bfs s3 (lambda ((x i64)) -> (list i64) (p3-steps x 2)) p3-inv zgoal))
+         (s4 (p4-pack 0 0 0 0 0 0 0))
+         (r4 (run-bfs s4 (lambda ((x i64)) -> (list i64) (p4-steps x 0)) p4-inv p4-goals))
+         (m4 (run-bfs s4 (lambda ((x i64)) -> (list i64) (p4-steps x 1)) p4-inv zgoal))
+         (s5 (p5-pack 2 1 1 0 0 0 0))
+         (r5 (run-bfs s5 (lambda ((x i64)) -> (list i64) (p5-steps x 0)) p5-inv p5-goals))
+         ;; Full-bitmap pending unauthorized seeds (AOSPV1 & runtime) + index-18 boundary + Root 22 backoff wait check
+         (r5-v1 (run-bfs (p5-pack 1 1 1 2 7 7 7) (lambda ((x i64)) -> (list i64) (p5-steps x 0)) p5-inv zgoal))
+         (r5-rt (run-bfs (p5-pack 2 0 1 2 7 7 7) (lambda ((x i64)) -> (list i64) (p5-steps x 0)) p5-inv zgoal))
+         (extra-ok (and (fx= (m5/m5-roll-begin-ok 2 1 1 2 7) 1)
+                        (fx= (m5/m5-roll-begin-ok 1 1 1 2 7) 0)
+                        (fx= (m5/m5-roll-begin-ok 2 0 1 2 7) 0)
+                        (fx= (m5/m5-roll-step-mask 2 1 1 2 0 18) 262144)
+                        (fx= (m5/m5-roll-step-mask 1 1 1 2 0 18) -1)
+                        (fx= (m5/m5-roll-step-mask 2 0 1 2 0 18) -1)
+                        (fx= (m5/m5-roll-complete-next-gen 1 1 1 2 524287) -1)
+                        (fx= (m5/m5-roll-complete-next-gen 2 0 1 2 524287) -1)
+                        (fx= (m5/m5-pkg-uninstall-next 4 2 1 1) -1)
+                        (fx= (m5/m5-pkg-uninstall-next 4 2 0 1) 5)
+                        (fx= (ba/os-ba-unlock-gate 1 3 50 1 100 1000 1) 1)))
+         (m5 (run-bfs s5 (lambda ((x i64)) -> (list i64) (p5-steps x 1)) p5-inv zgoal))
+         (mk (fx+ (if (at m1 0) 0 1) (fx+ (if (at m2 0) 0 1)
+               (fx+ (if (at m3a 0) 0 1) (fx+ (if (at m3b 0) 0 1)
+                 (fx+ (if (at m4 0) 0 1) (if (at m5 0) 0 1)))))))
+         (goals-ok (and (fx= (at r1 4) 127) (fx= (at r2 4) 7) (fx= (at r3 4) 7) (fx= (at r4 4) 3) (fx= (at r5 4) 3)))
+         (all-ok (and (at r1 0) (at r2 0) (at r3 0) (at r4 0) (at r5 0) (at r5-v1 0) (at r5-rt 0)
+                      goals-ok extra-ok (fx= mk 6)))
+         (tot-st (fx+ (at r1 1) (fx+ (at r2 1) (fx+ (at r3 1) (fx+ (at r4 1) (at r5 1))))))
+         (tot-ed (fx+ (at r1 2) (fx+ (at r2 2) (fx+ (at r3 2) (fx+ (at r4 2) (at r5 2))))))
+         (js (render-evidence r1 r2 r3 r4 r5 mk)))
+    (cond
+      ((not all-ok)
+       (progn (print-err (cat "[FAIL] boot_protocol_model_check: ok=(" (str (at r1 0)) "," (str (at r2 0)) ","
+                              (str (at r3 0)) "," (str (at r4 0)) "," (str (at r5 0)) ") goals=(" (str (at r1 4)) ","
+                              (str (at r2 4)) "," (str (at r3 4)) "," (str (at r4 4)) "," (str (at r5 4))
+                              ") extra=" (str extra-ok) " mutants=" (str mk) "/6")) 1))
+      (check-mode
+       (let ((cur (read-file ev-path)))
+         (if (equal cur js)
+             (progn (print (cat "[PASS] run_boot_protocol_model_check --check: 5/5 protocols frontier_exhausted + all goal bits hit ("
+                                (str tot-st) " states, " (str tot-ed) " edges), 6/6 transition mutants killed, evidence JSON byte-exact")) 0)
+           (progn (print-err (cat "[FAIL] run_boot_protocol_model_check --check: drift vs " ev-path)) 1))))
+      (t (progn (write-file ev-path js)
+                (print (cat "[OK] wrote " ev-path " (" (str tot-st) " states, " (str tot-ed) " edges, all goal bits & 6/6 mutants killed)")) 0)))))
