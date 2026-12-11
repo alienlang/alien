@@ -1946,7 +1946,16 @@ pub fn xa_air_ra_bridge_inst(ins: Val, vmap: Val, vrep_m: Val, target: Val) -> V
         None
     };
     let defs = xa_air_ra_bridge_build_defs(def_vids, 0, vrep_m, opstr, target, call_p, None, tied0_ok, x64_p, 0, 0, None);
-    xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
+    let mop = if ((opstr == "l.fix.word") &&
+            al_truthy(&({
+                let ta = xa_air_v_get_attr(xa_air_inst_attrs(ins), "tag0");
+                ((!ta.is_none()) && (!tail(ta).is_none()))
+            }))) {
+        "l.fix.word.t0"
+    } else {
+        opstr
+    };
+    xa_air_ra_mk_minst(mop, uses, defs, clobbers, flags)
 }
 
 /// Lowers all body instructions of an AIR block into an ordered list of MIR instructions.
@@ -2155,7 +2164,7 @@ pub fn xa_air_ra_bridge_blocks_loop(blocks: Val, i: Val, n: Val, bmap: Val, bpvi
         let blk = xa_air_v_blk_at(blocks, i);
         let bname = xa_air_blk_name(blk);
         let battrs = xa_air_blk_attrs(blk);
-        let cold_p = xa_air_v_has_attr_p(battrs, "cold");
+        let cold_p = al_or(xa_air_v_has_attr_p(battrs, "cold"), || xa_air_v_has_attr_p(battrs, "pwf-cold"));
         let handler_p = xa_air_v_has_attr_p(battrs, "handler");
         let params = al_vec_ref(bpvids, i);
         let insts = xa_air_blk_insts(blk);

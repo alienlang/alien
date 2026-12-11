@@ -671,12 +671,14 @@
      nil)
     (t (xa-air-ra-lx-fits-class-p (cdr occ) rs s cls))))
 
-;; True when pure copy `iv` may take its source's register (occupancy `occ`): it is live across no call, safepoint or
-;; clobber (so no save plan or scrub ever sees two co-located copies) and conflicts only with members of its copy class.
+;; True when pure copy `iv` may take its source's register (occupancy `occ`): it crosses no call, safepoint, or cold
+;; safepoint (explicit arithmetic clobbers are excluded by `cm` at the caller) and conflicts only with its copy class.
 (def xa-air-ra-lx-copy-fits-p (occ iv rs s)
   (let ((r (xa-air-ra-iv-croot iv)))
     (and (not (null r))
-         (not (xa-air-ra-iv-crosses-any-p iv))
+         (null (vec-ref iv 4))
+         (null (vec-ref iv 5))
+         (not (eq (xa-air-ra-iv-xp iv) 'csp))
          (xa-air-ra-lx-fits-class-p occ rs s r))))
 
 ;; Unexpired occupants (span end at or after `s`) of an occupancy list (reversed).
@@ -764,31 +766,61 @@
 ;; `pmax[i]` is the latest end of the occupants dropped from register i's list (xa-air-ra-lx-relocate).
 ;; (Linear-scan state `st` is now unboxed inside `xa-air-ra-ls-loop-u` using in-place `!map`/`!vec`/`!i64-vec`.)
 
-;; Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
-;; Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
-(def xa-air-ra-pack-spill-slots (ivs allow-gc-p locs ga gf gn ra rf rn sizes)
+;; Copy-class spill-bank key `(cls . bank)` for non-SIMD spilled intervals that may safely share one stack slot
+;; (crossing no call, safepoint, or cold safepoint; traced and raw banks kept separate), or nil.
+(def- xa-air-ra-spill-cc-key (iv allow-gc-p)
+  (let ((rk (xa-air-ra-rep-kind (vec-ref iv 1))))
+    (cond
+      ((eq rk 'simd) nil)
+      ((or (vec-ref iv 4) (vec-ref iv 5) (eq (xa-air-ra-iv-xp iv) 'csp)) nil)
+      (t (cons (xa-air-ra-iv-class iv) (if (and allow-gc-p (eq rk 'val)) 'gc 'raw))))))
+
+;; Precompute latest spill end per `(cls . bank)` so the first spilled member reserves the slot for the whole class.
+(def- xa-air-ra-spill-cc-ends (ivs allow-gc-p acc)
+  (if (null ivs)
+    acc
+    (let* ((iv (car ivs))
+           (k (xa-air-ra-spill-cc-key iv allow-gc-p))
+           (e (vec-ref iv 3))
+           (cur (if (null k) nil (get acc k))))
+      (xa-air-ra-spill-cc-ends (cdr ivs) allow-gc-p
+        (if (and (not (null k)) (or (null cur) (fx> e cur))) (put acc k e) acc)))))
+
+;; Pack spill homes by closed intervals, never reusing a slot at a touching boundary, while sharing one stack slot
+;; across co-spilled pure-copy class members in the same bank (`cends` / `cslots`).
+(def xa-air-ra-pack-spill-slots (ivs allow-gc-p locs ga gf gn ra rf rn sizes cends cslots)
   (if (null ivs)
     (vec locs gn rn sizes)
     (let* ((iv (car ivs))
            (vid (vec-ref iv 0))
            (rk (xa-air-ra-rep-kind (vec-ref iv 1)))
            (s (vec-ref iv 2))
-           (e (vec-ref iv 3)))
-      (if (and allow-gc-p (eq rk 'val))
-        (let ((a (xa-air-ra-alloc-slot ga gf gn s e)))
-          (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid (list 'gc-slot (car a)))
-            (nth 1 a) (nth 2 a) (nth 3 a) ra rf rn sizes))
-        (let* ((a (xa-air-ra-alloc-slot ra rf rn s e))
-               (slot (car a)))
-          (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid (list 'raw-slot slot))
-            ga gf gn (nth 1 a) (nth 2 a) (nth 3 a) (if (eq rk 'simd) (put sizes slot 16) sizes)))))))
+           (ck (xa-air-ra-spill-cc-key iv allow-gc-p))
+           (hit (if (null ck) nil (get cslots ck))))
+      (if (not (null hit))
+        (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid hit) ga gf gn ra rf rn sizes cends cslots)
+        (let* ((e0 (vec-ref iv 3))
+               (e (if (and (not (null ck)) (has cends ck)) (get cends ck) e0)))
+          (if (and allow-gc-p (eq rk 'val))
+            (let* ((a (xa-air-ra-alloc-slot ga gf gn s e))
+                   (loc (list 'gc-slot (car a))))
+              (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid loc)
+                (nth 1 a) (nth 2 a) (nth 3 a) ra rf rn sizes cends (if (null ck) cslots (put cslots ck loc))))
+            (let* ((a (xa-air-ra-alloc-slot ra rf rn s e))
+                   (slot (car a))
+                   (loc (list 'raw-slot slot)))
+              (xa-air-ra-pack-spill-slots (cdr ivs) allow-gc-p (put locs vid loc)
+                ga gf gn (nth 1 a) (nth 2 a) (nth 3 a) (if (eq rk 'simd) (put sizes slot 16) sizes)
+                cends (if (null ck) cslots (put cslots ck loc))))))))))
 
 ;; Build the final spill map only after register choices are fixed; keep the no-spill path allocation-free.
 (def xa-air-ra-lx-spill-homes (st allow-gc-p)
   (let ((spills (vec-ref st 2)) (locs (vec-ref st 0)))
     (if (null spills)
       (vec locs 0 0 (map))
-      (xa-air-ra-pack-spill-slots (xa-air-ra-sort spills 'iv-start) allow-gc-p locs nil nil 0 nil nil 0 (map)))))
+      (let* ((sorted (xa-air-ra-sort spills 'iv-start))
+             (cends (xa-air-ra-spill-cc-ends sorted allow-gc-p (map))))
+        (xa-air-ra-pack-spill-slots sorted allow-gc-p locs nil nil 0 nil nil 0 (map) cends (map))))))
 
 ;; Adds `delta` to `vid`'s accumulated spill weight in `wm`.
 (def xa-air-ra-w-add (vid delta wm)
@@ -1108,7 +1140,7 @@
            nil
            (xa-air-ra-lx-soft-vec 0 (vec-len names) names soft-m nil))
          rp
-         (xa-air-ra-lx-raw-copied ivs (map)))))
+         (if allow-raw-root-p (map) (xa-air-ra-lx-raw-copied ivs (map))))))
 
 ;; Copy classes of the intervals `ivs` with a raw-integer member (`l.val.bits` of a `val`), as a set of class roots: such
 ;; a member shares its class's register only while the class stays out of the root registers, which raws never use.
