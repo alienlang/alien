@@ -405,7 +405,7 @@
             (cons seed alien-env))
           (let* ((alien-w (sh/path-join work-dir "alien"))
                  (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
-                 (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
+                 (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
                  (cr (tk/compile-aln seed "x86-64" nil cli-all alien-w)))
             (if (not (fx= (at cr 0) 0))
               (progn
@@ -442,7 +442,7 @@
                           (_p2 (print (cat "[PASS] Stage-2 == Stage-3 fixed point (" (str sz) " B)")))
                           (alien-w (sh/path-join work-dir "alien"))
                           (cli-all (sh/path-join work-dir "xa_cli_all.aln"))
-                          (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
+                          (_ac (write-file cli-all (cat (read-file "tools/alien_cli/xa_cli_core.aln") "\n" (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n" (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile.aln") "\n" (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n" (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n" (read-file "tools/alien_cli/xa_cli_verify.aln") "\n" (read-file "tools/xa_cli.aln"))))
                           (ra (tk/compile-aln s2 "x86-64" nil cli-all alien-w)))
                      (if (not (fx= (at ra 0) 0))
                        (progn
