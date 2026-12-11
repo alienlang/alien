@@ -538,7 +538,7 @@
                   (bm (cdr (car bctx)))
                   (is-mem (mem-metric? metric))
                   (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
-                                (and is-mem (not (bj/obj-null? ra "whisper")))))
+                                (and is-mem (res/some-p (bj/obj-obj ra "whisper")))))
                   (is-vis (and (not is-whisp)
                                (or (equal metric "vision_embed")
                                    (and is-mem (equal (bj/obj-str ra "metric_family" "") "vision")))))
@@ -981,7 +981,7 @@
   ;; True iff whisper static fields (fallback, decoder_settings_id) match when registered row is Whisper.
   (def- whisper-static-match? ((row bj/JObjMap) (reg bj/JObjMap)) -> bool
     (match (bj/obj-obj reg "whisper")
-      ((res/None) (bj/obj-null? row "whisper"))
+      ((res/None) (and (bj/obj-null? reg "whisper") (bj/obj-null? row "whisper")))
       ((res/Some gw)
        (match (bj/obj-obj row "whisper")
          ((res/None) nil)
@@ -1473,18 +1473,26 @@
           t
           (has-nonvoid-for-base-sched? cohorts (cdr ids) ckb sched)))))
 
-  ;; True iff any row in results.rows[] has schedule == sched and matches arm_C for the same base claim.
-  (def- results-has-pipelined-row? ((rows bj/JArrVec) (i i64) (n i64) (c-arm str) (metric str)) -> bool
+  ;; True iff any measured paired row in results.rows[] has schedule == "pipelined", arm == c-arm, and exact base key ckb.
+  (def- results-has-pipelined-row? ((rows bj/JArrVec) (i i64) (n i64) (rows-by-id (map str bj/JObjMap))
+                                    (ckb str) (c-arm str) (metric str)) -> bool
     (if (fx>= i n)
       nil
       (match (at rows i)
         ((bj/JObj rm)
-         (if (and (equal (bj/obj-str rm "arm" "") c-arm)
-                  (equal (bj/obj-str rm "schedule" "") "pipelined")
-                  (equal (bj/obj-str rm "metric_family" "") metric))
-           t
-           (results-has-pipelined-row? rows (fx+ i 1) n c-arm metric)))
-        (_ (results-has-pipelined-row? rows (fx+ i 1) n c-arm metric)))))
+         (let* ((st (bj/obj-str rm "status" ""))
+                (aid (let ((m1 (bj/obj-str rm "matched_to_row_id" "")))
+                       (if (fx> (len m1) 0) m1 (bj/obj-str rm "paired_ampk_row_id" ""))))
+                (hit (and (equal st "measured")
+                          (equal (bj/obj-str rm "arm" "") c-arm)
+                          (equal (bj/obj-str rm "schedule" "") "pipelined")
+                          (fx> (len aid) 0) (has rows-by-id aid)
+                          (equal (bj/obj-str (get rows-by-id aid) "status" "") "measured")
+                          (equal (derive-claim-key-base (get rows-by-id aid) rm metric) ckb))))
+           (if hit
+             t
+             (results-has-pipelined-row? rows (fx+ i 1) n rows-by-id ckb c-arm metric))))
+        (_ (results-has-pipelined-row? rows (fx+ i 1) n rows-by-id ckb c-arm metric)))))
 
   ;; Check whether latest non-void cohort on (ckb, sched) passes Conditions (1)-(3).
   (def- base-sched-cond123? ((cohorts (map str CohortState)) (order (list str)) (ckb str) (sched str)
@@ -1522,7 +1530,7 @@
               (carm (cohortstate-c-arm c))
               (need-pipe (or (equal carm "mlx-lm") (equal carm "mlx-swift")
                              (has-nonvoid-for-base-sched? cohorts order ckb "pipelined")
-                             (results-has-pipelined-row? rows 0 (len rows) carm "decode")))
+                             (results-has-pipelined-row? rows 0 (len rows) rows-by-id ckb carm "decode")))
               (nl-ok (base-sched-cond123? cohorts order ckb "no-lookahead" rows rows-by-id files corpus models))
               (pl-ok (if need-pipe
                        (base-sched-cond123? cohorts order ckb "pipelined" rows rows-by-id files corpus models)
