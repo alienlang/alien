@@ -48,6 +48,13 @@ MODEL_CFG = {
     "theta": 500000.0,
     "eps": 1e-5,
 }
+WSCALE = 0.034641016151377546  # sqrt(3) * 0.02 matching lib/ml/cp_train_8gpu.aln
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+_SM_C0 = 0x9E3779B97F4A7C15
+_SM_C1 = 0xBF58476D1CE4E5B9
+_SM_C2 = 0x94D049BB133111EB
+_SM_ADD = 0x632BE59BD9B4E019
+
 CELL_SPECS = [
     ("cp8_s16k", 8, 1, 1, 16384),
     ("cp8_s32k", 8, 1, 1, 32768),
@@ -55,6 +62,76 @@ CELL_SPECS = [
     ("cp8_s128k", 8, 1, 1, 131072),
     ("cp4_dp2_s32k", 4, 2, 2, 32768),
 ]
+
+
+def _u64_to_i64(v):
+    """Reinterprets unsigned 64-bit int as signed int64 for torch.int64 ops."""
+    v &= _U64_MASK
+    return v - (1 << 64) if v >= (1 << 63) else v
+
+
+def _tseed(seed, tid):
+    """Per-tensor deterministic seed matching lib/ml/cp_train_8gpu.aln::tseed."""
+    return ((seed & 1048575) * 1000003) + tid
+
+
+def _lsr64(z, shift):
+    """Exact unsigned logical right shift on signed torch.int64 tensors."""
+    return (z >> shift) & ((1 << (64 - shift)) - 1)
+
+
+def pt_init_into_(dst, seed, scale, bias, chunk_elems=8388608):
+    """Fills dst (f32) bit-identically to ext/ml/rt_cuda_pretrain.h::alien_pt_init."""
+    with torch.no_grad():
+        flat = dst.reshape(-1)
+        n = flat.numel()
+        dev = dst.device
+        base_seed = _u64_to_i64(((int(seed) & _U64_MASK) * _SM_C0 + _SM_ADD) & _U64_MASK)
+        c1 = _u64_to_i64(_SM_C1)
+        c2 = _u64_to_i64(_SM_C2)
+        inv_2p23 = 1.0 / 8388608.0
+        scale_f = float(scale)
+        bias_f = float(bias)
+        for start in range(0, n, chunk_elems):
+            end = min(start + chunk_elems, n)
+            idx = torch.arange(start, end, device=dev, dtype=torch.int64)
+            z = idx + base_seed
+            z = (z ^ _lsr64(z, 30)) * c1
+            z = (z ^ _lsr64(z, 27)) * c2
+            z = z ^ _lsr64(z, 31)
+            u = _lsr64(z, 40).to(torch.float32)
+            u.mul_(inv_2p23).sub_(1.0)
+            if bias_f != 0.0:
+                v = torch.addcmul(
+                    torch.tensor(bias_f, device=dev, dtype=torch.float32),
+                    u,
+                    torch.tensor(scale_f, device=dev, dtype=torch.float32),
+                )
+            else:
+                v = u.mul_(scale_f)
+            flat[start:end].copy_(v)
+    return dst
+
+
+def init_model_pt_init_(model, seed=4242):
+    """Initializes every parameter bit-identically to lib/ml/cp_train_8gpu.aln::make-bufs!."""
+    pt_init_into_(model.embed, _tseed(seed, 1), WSCALE, 0.0)
+    for l_idx, blk in enumerate(model.layers):
+        base = 100 + l_idx * 16
+        pt_init_into_(blk.attn_norm, _tseed(seed, base + 0), 0.1, 1.0)
+        pt_init_into_(blk.ffn_norm, _tseed(seed, base + 1), 0.1, 1.0)
+        q_dim = blk.q_dim
+        kv_dim = blk.kv_dim
+        pt_init_into_(blk.w_qkv[:q_dim], _tseed(seed, base + 2), WSCALE, 0.0)
+        pt_init_into_(blk.w_qkv[q_dim : q_dim + kv_dim], _tseed(seed, base + 3), WSCALE, 0.0)
+        pt_init_into_(blk.w_qkv[q_dim + kv_dim :], _tseed(seed, base + 4), WSCALE, 0.0)
+        pt_init_into_(blk.w_o, _tseed(seed, base + 5), WSCALE, 0.0)
+        ff = blk.ff
+        pt_init_into_(blk.w_gu[:ff], _tseed(seed, base + 6), WSCALE, 0.0)
+        pt_init_into_(blk.w_gu[ff:], _tseed(seed, base + 7), WSCALE, 0.0)
+        pt_init_into_(blk.w_down, _tseed(seed, base + 8), WSCALE, 0.0)
+    pt_init_into_(model.final_norm, _tseed(seed, 9000), 0.1, 1.0)
+    pt_init_into_(model.lm_head, _tseed(seed, 9001), WSCALE, 0.0)
 
 
 def _mix30(h):
@@ -322,23 +399,16 @@ class LlamaCPBlock(nn.Module if nn is not None else object):
         d, h, kv, ff = cfg["dim"], cfg["heads"], cfg["kv_heads"], cfg["ffn"]
         dh = d // h
         self.d, self.h, self.kv, self.dh, self.eps = d, h, kv, dh, cfg["eps"]
+        self.ff = ff
         self.q_dim = h * dh
         self.kv_dim = kv * dh
         self.scale = 1.0 / math.sqrt(dh)
-        self.attn_norm = nn.Parameter(torch.ones(d, device=device, dtype=torch.float32))
-        self.ffn_norm = nn.Parameter(torch.ones(d, device=device, dtype=torch.float32))
-        self.w_qkv = nn.Parameter(
-            torch.empty(self.q_dim + 2 * self.kv_dim, d, device=device, dtype=torch.float32).uniform_(-0.03464, 0.03464)
-        )
-        self.w_o = nn.Parameter(
-            torch.empty(d, self.q_dim, device=device, dtype=torch.float32).uniform_(-0.03464, 0.03464)
-        )
-        self.w_gu = nn.Parameter(
-            torch.empty(2 * ff, d, device=device, dtype=torch.float32).uniform_(-0.03464, 0.03464)
-        )
-        self.w_down = nn.Parameter(
-            torch.empty(d, ff, device=device, dtype=torch.float32).uniform_(-0.03464, 0.03464)
-        )
+        self.attn_norm = nn.Parameter(torch.empty(d, device=device, dtype=torch.float32))
+        self.ffn_norm = nn.Parameter(torch.empty(d, device=device, dtype=torch.float32))
+        self.w_qkv = nn.Parameter(torch.empty(self.q_dim + 2 * self.kv_dim, d, device=device, dtype=torch.float32))
+        self.w_o = nn.Parameter(torch.empty(d, self.q_dim, device=device, dtype=torch.float32))
+        self.w_gu = nn.Parameter(torch.empty(2 * ff, d, device=device, dtype=torch.float32))
+        self.w_down = nn.Parameter(torch.empty(d, ff, device=device, dtype=torch.float32))
 
     def forward(self, x, cos0, sin0, cos1, sin1, bm, c, cp_group, cp_ranks, cpr):
         """Forward pass in [2*bm*c, D] chunk-major Zig-Zag layout."""
@@ -381,14 +451,11 @@ class LlamaCPModel(nn.Module if nn is not None else object):
         self.cfg = cfg
         d, v = cfg["dim"], cfg["vocab"]
         dh = d // cfg["heads"]
-        self.embed = nn.Parameter(
-            torch.empty(v, d, device=device, dtype=torch.float32).uniform_(-0.03464, 0.03464)
-        )
+        self.embed = nn.Parameter(torch.empty(v, d, device=device, dtype=torch.float32))
         self.layers = nn.ModuleList([LlamaCPBlock(cfg, device) for _ in range(cfg["layers"])])
-        self.final_norm = nn.Parameter(torch.ones(d, device=device, dtype=torch.float32))
-        self.lm_head = nn.Parameter(
-            torch.empty(v, d, device=device, dtype=torch.float32).uniform_(-0.03464, 0.03464)
-        )
+        self.final_norm = nn.Parameter(torch.empty(d, device=device, dtype=torch.float32))
+        self.lm_head = nn.Parameter(torch.empty(v, d, device=device, dtype=torch.float32))
+        init_model_pt_init_(self, seed=4242)
         inv_freq = cfg["theta"] ** (
             -torch.arange(0, dh, 2, device=device, dtype=torch.float32) / dh
         )
