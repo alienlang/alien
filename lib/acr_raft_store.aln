@@ -95,12 +95,15 @@
       ((fx= (car vs) id) (cdr vs))
       (t (cons (car vs) (voters-rem (cdr vs) id)))))
 
-  ;; Parse a non-negative decimal node ID string, or -1 if malformed.
+  ;; Parse a non-negative decimal node ID string (rejecting 61-bit fixnum overflow), or -1 if malformed.
   (def- parse-node-id-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((c (byte s i)))
         (if (and (fx>= c 48) (fx<= c 57))
-          (parse-node-id-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          (let ((d (fx- c 48)))
+            (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+              -1
+              (parse-node-id-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))
           -1))))
 
   ;; Parse node ID from config entry key string, returning -1 if invalid.
@@ -452,7 +455,15 @@
             ((fx= typ 1)
              (let ((mr (dec-meta-body body 1 n)))
                (if (or (null mr) (not (fx= (at mr 3) n))) nil
-                 (make-replayacc (at mr 0) (at mr 1) (at mr 2) (replayacc-log acc) (replayacc-last-idx acc)))))
+                 (let ((nt (at mr 0))
+                       (nv (at mr 1))
+                       (nvs (at mr 2))
+                       (ct (replayacc-term acc))
+                       (cv (replayacc-voted-for acc)))
+                   (cond
+                     ((fx< nt ct) acc)
+                     ((fx> nt ct) (make-replayacc nt nv nvs (replayacc-log acc) (replayacc-last-idx acc)))
+                     (t (make-replayacc ct (if (null cv) nv cv) nvs (replayacc-log acc) (replayacc-last-idx acc))))))))
             ((fx= typ 2)
              (if (fx< n 5) nil
                (let* ((cnt (dec-u32 body 1))
