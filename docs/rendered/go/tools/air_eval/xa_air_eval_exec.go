@@ -49,6 +49,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -2990,7 +3004,9 @@ func xaireEvalSimd(inst XaaeAnyList, st XaaeState) any {
 								(!(alTruthy(xaireTagHeadP(v1, alSym("xaire-vec"))))) ||
 								(!(alTruthy(xaireTagHeadP(v2, alSym("xaire-vec"))))) ||
 								(!(alEqual(nth(1, v0), nth(1, v1)))) ||
-								(!(alEqual(nth(1, v0), nth(1, v2))))) {
+								(!(alEqual(nth(1, v0), nth(1, v2)))) ||
+								(!(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v1)))) ||
+								(!(xaireListLen(nth(2, v0)) == xaireListLen(nth(2, v2))))) {
 								return xaireTrap("type", "v.fma expects matching xaire-vec operands")
 							} else {
 								ety := nth(1, v0)

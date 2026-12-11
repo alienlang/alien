@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 28 fns, 0 structs | 24 effectful]
+// [Alien pure view (rust) | 29 fns, 0 structs | 25 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -437,6 +437,22 @@ fn xaire_tests_21_html(acc: XaaeStList) -> XaaeStList {
     xaire_st_check("66b.html_special_error_order", m66, "hs_err", None, 10000, None, sym("done"), "(values #(err \"Expected string\") #(err \"Index out of bounds\"))", __th_2)
 }
 
+/// Runs self-test cases `67a`..`67d`: map-fold tailcall ret-guard frame preservation and failure trapping,
+/// v.fma lane-count mismatch trap, and arena evacuation preserving builtin-closure dispatch tags.
+// local
+// !caps: (!io !try)
+fn xaire_tests_22_audit(acc: XaaeStList) -> XaaeStList {
+    let m67a = "(air-module m67a\n                 (func id_fn ((x val)) -> (val)\n                   (block entry ((x val)) (ret x)))\n                 (func cb_ok ((acc val) (k val) (v val)) -> (val)\n                   (block entry ((acc val) (k val) (v val))\n                     (= s (h.add acc v))\n                     (tailcall (sym id_fn) s (attr ret-guard \"fix\"))))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= m0 (call.rt (sym rt_b_make_map)))\n                     (= k1 (h.const (str \"a\"))) (= v1 (h.const 1))\n                     (= k2 (h.const (str \"b\"))) (= v2 (h.const 2))\n                     (= k3 (h.const (str \"c\"))) (= v3 (h.const 3))\n                     (= m1 (call.rt (sym rt_b_map_put) m0 k1 v1))\n                     (= m2 (call.rt (sym rt_b_map_put) m1 k2 v2))\n                     (= m3 (call.rt (sym rt_b_map_put) m2 k3 v3))\n                     (= clo (h.clo.new cb_ok))\n                     (= z (h.const 0))\n                     (= r (call.rt (sym rt_b_map_fold) clo z m3))\n                     (ret r))))";
+    let m67b = "(air-module m67b\n                 (func bad_fn ((x val)) -> (val)\n                   (block entry ((x val)) (= s (h.const (str \"oops\"))) (ret s)))\n                 (func cb_bad ((acc val) (k val) (v val)) -> (val)\n                   (block entry ((acc val) (k val) (v val))\n                     (= s (h.add acc v))\n                     (tailcall (sym bad_fn) s (attr ret-guard \"fix\"))))\n                 (func thunk () -> (val)\n                   (block entry ()\n                     (= m0 (call.rt (sym rt_b_make_map)))\n                     (= k1 (h.const (str \"a\"))) (= v1 (h.const 1))\n                     (= m1 (call.rt (sym rt_b_map_put) m0 k1 v1))\n                     (= clo (h.clo.new cb_bad))\n                     (= z (h.const 0))\n                     (= r (call.rt (sym rt_b_map_fold) clo z m1))\n                     (ret r)))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= th (h.clo.new thunk))\n                     (= r (call.rt (sym rt_b_xa_try) th))\n                     (ret r))))";
+    let m67c = "(air-module m67c\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (= f1 (h.const (f 1.0)))\n                     (= v4 (v.broadcast (vec f64 4) f1))\n                     (= v2 (v.broadcast (vec f64 2) f1))\n                     (= r (v.fma v4 v2 v2))\n                     (ret r))))";
+    let m67d = "(air-module m67d\n                 (func + ((a val) (b val)) -> (val)\n                   (block entry ((a val) (b val)) (= c (h.const 999)) (ret c)))\n                 (func xa_main () -> (val)\n                   (block entry ()\n                     (h.arena.enter)\n                     (= b (call.rt (sym rt_b_string_to_number) (str \"9223372036854775807\")))\n                     (= c (h.clo.new __xa_b_+ b))\n                     (= ev (h.arena.exit c))\n                     (= one (h.const 1))\n                     (= r (call.clo ev one))\n                     (ret r))))";
+    let __th_1 = acc;
+    let __th_2 = xaire_st_check("67a.map_fold_tail_retguard_ok", m67a, "xa_main", None, 20000, None, sym("done"), "6", __th_1);
+    let __th_3 = xaire_st_check("67b.map_fold_tail_retguard_trap", m67b, "xa_main", None, 20000, None, sym("done"), "#(err \"ret-guard failed: expected fix\")", __th_2);
+    let __th_4 = xaire_st_check("67c.simd_vfma_lane_mismatch", m67c, "xa_main", None, 10000, None, sym("trap"), "type", __th_3);
+    xaire_st_check("67d.arena_evac_builtin_clo_caps", m67d, "xa_main", None, 10000, None, sym("done"), "9223372036854775808", __th_4)
+}
+
 /// Runs the built-in AIR-H, AIR-L, TCO, arena, catch-ret, IEEE-754/FMA, SIMD, atomic,
 /// fact-check, and privileged-op regression suite.
 // !caps: (!io !try)
@@ -463,7 +479,8 @@ pub fn xaire_run_all_self_tests() -> XaaeStList {
     let __th_20 = xaire_tests_19(__th_19);
     let __th_21 = xaire_tests_20_t21(__th_20);
     let __th_22 = xaire_tests_21_html(__th_21);
-    reverse(__th_22)
+    let __th_23 = xaire_tests_22_audit(__th_22);
+    reverse(__th_23)
 }
 
 /// Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

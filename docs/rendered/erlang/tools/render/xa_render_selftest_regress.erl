@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 62 fns, 0 structs | 24 effectful]
+% [Alien pure view (erlang) | 63 fns, 0 structs | 25 effectful]
 % effects: sys-exec=8
 -module(alien_mod).
--export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_t9b_src/0]).
+-export([xar_st_wave2_typing/1, xar_st_sol_1_shebang_eof/1, xar_st_neon_n23_n24_n25/1, xar_st_t7_types_all_langs/1, xar_st_max_line_len_loop/4, xar_st_readable_multiline/1, xar_st_r17_improper_case_ok/2, xar_st_check_erl_str/2, xar_st_neon_r1_r9/1, xar_st_run_erl/5, xar_st_repeat_a/2, xar_st_neon_r10_r17/1, xar_st_neon_r1_r17/1, xar_st_repeat_byte/3, xar_st_neon_adv_h1_h6/1, xar_st_neon_adv_m1_l2/1, xar_st_neon_adv_extra/1, xar_st_neon_adv_12/1, xar_st_render_all7/2, xar_st_validate_all7/4, xar_st_w8_slash_adt_ok/1, xar_st_w8_slash_mod_ok/2, xar_st_w8_ctor_mangle/1, xar_st_w8_bug_render/1, xar_st_t9a_src/0, xar_st_t9a_rs_src/0, xar_st_t9a_rs_shim/0, xar_st_t9a_py_tail/0, xar_st_t9a_js_tail/0, xar_st_t9a_py_ok/1, xar_st_t9a_js_ok/1, xar_st_t9a_ts_ok/1, xar_st_t9a_rs_ok/1, xar_st_t9a_go_ok/1, xar_st_t9a_erl_ok/1, xar_st_t9a_cpp_extra_src/0, xar_st_t9a_cpp_ok/2, xar_st_t9a_cmp_ok/2, xar_st_t9a_types_all_langs/1, xar_st_cpp_check_one/3, xar_st_cpp/1, xar_st_t9a_fix_src/0, xar_st_t9a_fix_rs_src/0, xar_st_t9a_fix_or_src/0, xar_st_t9a_fix_py_tail/0, xar_st_t9a_fix_js_tail/0, xar_st_t9a_fix_py_ok/1, xar_st_t9a_fix_js_ok/1, xar_st_t9a_fix_ts_ok/1, xar_st_t9a_fix_rs_ok/2, xar_st_t9a_fix_go_ok/1, xar_st_t9a_fix_erl_ok/1, xar_st_t9a_fix_cpp_ok/1, xar_st_t9a_fixes/1, xar_st_cpp_nest_acc/2, xar_st_cpp_regress/1, xar_st_audit_len_nan/1, xar_st_t9b_src/0]).
 
 %% Wave 2 typing parity: explicit fn type params, type aliases (concrete/generic/module-scoped/phantom),
 %% and checked `(fn () R)` / `(fn (A B) R)` across all 7 targets with live python3, node, gofmt, and erlc.
@@ -3107,13 +3107,13 @@ xar_st_cpp_regress_values(NulStr, BidiRlo) ->
 % local
 % -spec xar_st_cpp_regress_interop() -> string().
 xar_st_cpp_regress_interop() ->
-    (";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n" ++ ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n" ++ "(def nil-eq-check ((s str)) -> i64\n" ++ "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n" ++ "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n" ++ "    1 0))\n" ++ ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n" ++ "(def dyn-id (x) x)\n" ++ "(def tern-alval ((n i64)) -> i64\n" ++ "  (let* ((y (dyn-id n))\n" ++ "         (z (if (= y 0) 7 y)))\n" ++ "    z))\n" ++ ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n" ++ "(module mod-top-fwd\n" ++ "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n" ++ "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n" ++ "(module mod-mid-ty\n" ++ "  (struct MidInner (v i64))\n" ++ "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n" ++ "(struct UsesMid (in mod-mid-ty/MidInner))\n" ++ "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n" ++ "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n" ++ ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n" ++ "(def two-vals () (values 1 2))\n" ++ "(def bind-one-mv () -> i64\n" ++ "  (bind (a) (two-vals)\n" ++ "    (bind (b) (values 10 20)\n" ++ "      (+ a b))))\n" ++ ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n" ++ "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n" ++ "(def build2 ((n i64)) -> T2\n" ++ "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n" ++ "(def sum2 ((t T2)) -> i64\n" ++ "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n" ++ "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n" ++ "(def build-tree ((n i64)) -> (Tree i64)\n" ++ "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n" ++ "(def (sum-tree a) ((t (Tree a))) -> i64\n" ++ "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n" ++ "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n" ++ "(def eval-expr ((e Expr)) -> i64\n" ++ "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n" ++ "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n" ++ ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n" ++ "(def mv-mixed-if ((c bool)) -> i64\n" ++ "  (bind (a) (if c (values 10 20) 30) a))\n" ++ "(def mv-mixed-if-str ((c bool)) -> i64\n" ++ "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n" ++ "(def mv-mixed-if-het ((c bool)) -> i64\n" ++ "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n" ++ "(def len-alval-str ((s str)) -> i64\n" ++ "  (let ((z (dyn-id s))) (len z)))\n" ++ "(def ret-mv-single () -> i64 (values 77 88))\n" ++ "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n" ++ "(def hide-val (x) x)\n" ++ "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n").
+    (";; Opus audit HIGH-1..2 & MEDIUM-1..4 regressions.\n" ++ ";; HIGH-1: equal/eq with nil and strings must not trigger -Wnonnull or SEGV in string_view(nullptr).\n" ++ "(def nil-eq-check ((s str)) -> i64\n" ++ "  (if (and (equal nil nil) (not (equal s nil)) (not (equal nil s))\n" ++ "           (eq nil nil) (not (eq s nil)) (not (eq nil s)))\n" ++ "    1 0))\n" ++ ";; HIGH-2: ternary with dynamic AlVal vs int64_t must not be ambiguous.\n" ++ "(def dyn-id (x) x)\n" ++ "(def tern-alval ((n i64)) -> i64\n" ++ "  (let* ((y (dyn-id n))\n" ++ "         (z (if (= y 0) 7 y)))\n" ++ "    z))\n" ++ ";; MEDIUM-1: module calling later top-level helper + top-level struct referencing later module type.\n" ++ "(module mod-top-fwd\n" ++ "  (def call-late ((x i64)) -> i64 (late-top-helper x)))\n" ++ "(def pre-mod-fn ((x i64)) -> i64 (+ x 1))\n" ++ "(module mod-mid-ty\n" ++ "  (struct MidInner (v i64))\n" ++ "  (def mk-mid ((x i64)) -> MidInner (make-midinner x)))\n" ++ "(struct UsesMid (in mod-mid-ty/MidInner))\n" ++ "(def late-top-helper ((x i64)) -> i64 (+ x 100))\n" ++ "(def read-uses-mid ((u UsesMid)) -> i64 (mod-mid-ty/midinner-v (usesmid-in u)))\n" ++ ";; MEDIUM-2: 1-var bind from tuple/multi-value extracts std::get<0>.\n" ++ "(def two-vals () (values 1 2))\n" ++ "(def bind-one-mv () -> i64\n" ++ "  (bind (a) (two-vals)\n" ++ "    (bind (b) (values 10 20)\n" ++ "      (+ a b))))\n" ++ ";; MEDIUM-4: concrete & generic recursive binary trees with recursive first field + 1-field nested variant.\n" ++ "(data T2 (L2) (N2 (l T2) (v i64) (r T2)))\n" ++ "(def build2 ((n i64)) -> T2\n" ++ "  (if (<= n 0) (L2) (N2 (build2 (- n 1)) n (L2))))\n" ++ "(def sum2 ((t T2)) -> i64\n" ++ "  (match t ((L2) 0) ((N2 l v r) (+ (sum2 l) v (sum2 r)))))\n" ++ "(data (Tree a) (TLeaf) (TBranch (l (Tree a)) (v a) (r (Tree a))))\n" ++ "(def build-tree ((n i64)) -> (Tree i64)\n" ++ "  (if (<= n 0) (TLeaf) (TBranch (build-tree (- n 1)) n (TLeaf))))\n" ++ "(def (sum-tree a) ((t (Tree a))) -> i64\n" ++ "  (match t ((TLeaf) 0) ((TBranch l v r) (+ (sum-tree l) (int v) (sum-tree r)))))\n" ++ "(data Expr (Lit (n i64)) (Neg (inner Expr)))\n" ++ "(def eval-expr ((e Expr)) -> i64\n" ++ "  (match e ((Lit n) n) ((Neg inner) (- (eval-expr inner)))))\n" ++ "(def double-neg () -> i64 (eval-expr (Neg (Neg (Lit 42)))))\n" ++ ";; R12 AlVal multi-value mixed if + len on AlVal holding std::string.\n" ++ "(def mv-mixed-if ((c bool)) -> i64\n" ++ "  (bind (a) (if c (values 10 20) 30) a))\n" ++ "(def mv-mixed-if-str ((c bool)) -> i64\n" ++ "  (bind (a) (if c (values \"hello\" 20) \"yo\") (len a)))\n" ++ "(def mv-mixed-if-het ((c bool)) -> i64\n" ++ "  (bind (a) (if c (values (dyn-id \"hello\") 20) \"yo\") (len a)))\n" ++ "(def len-alval-str ((s str)) -> i64\n" ++ "  (let ((z (dyn-id s))) (len z)))\n" ++ "(def len-alval-vec () -> i64\n" ++ "  (let ((z (dyn-id (vec 1 2 3)))) (len z)))\n" ++ "(def len-alval-map () -> i64\n" ++ "  (let ((z (dyn-id (map \"a\" 1 \"b\" 2)))) (len z)))\n" ++ "(def equal-nan-f () -> bool\n" ++ "  (let ((n (f64/ 0.0 0.0))) (equal n n)))\n" ++ "(def ret-mv-single () -> i64 (values 77 88))\n" ++ "(def packed-tup () -> (tuple i64 i64) (vec 7 8))\n" ++ "(def hide-val (x) x)\n" ++ "(def check-tup-not-int () -> bool (eq (hide-val (packed-tup)) 7))\n").
 
 %% Build the C++20 driver that executes the fixture and checks each expected result.
 % local
 % -spec xar_st_cpp_regress_driver() -> string().
 xar_st_cpp_regress_driver() ->
-    ("\n#include <cstdio>\n" ++ "int main() {\n" ++ "  int ok = 1;\n" ++ "  ok &= (after_bs_doc(41) == 42);\n" ++ "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n" ++ "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n" ++ "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n" ++ "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n" ++ "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n" ++ "  ok &= (al_int(top_val) == 42);\n" ++ "  auto add30 = make_adder(30);\n" ++ "  ok &= (add30(12) == 42);\n" ++ "  ok &= (al_int(use_future(37)) == 42);\n" ++ "  ok &= (arith_check() == 1);\n" ++ "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n" ++ "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n" ++ "  ok &= (truthy_check() == 1);\n" ++ "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n" ++ "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n" ++ "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n" ++ "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n" ++ "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n" ++ "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n" ++ "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n" ++ "  ok &= (dup_fn() == 2);\n" ++ "  Empty e_val{}; (void)e_val;\n" ++ "  ok &= (!nil_ens().has_value());\n" ++ "  ok &= (mut_checks() == 1);\n" ++ "  ok &= (nil_eq_check(\"hi\") == 1);\n" ++ "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n" ++ "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n" ++ "  ok &= (bind_one_mv() == 11);\n" ++ "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n" ++ "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n" ++ "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n" ++ "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n" ++ "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n" ++ "  ok &= (ret_mv_single() == 77);\n" ++ "  ok &= (!check_tup_not_int());\n" ++ "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n" ++ "  return ok ? 0 : 1;\n" ++ "}\n").
+    ("\n#include <cstdio>\n" ++ "int main() {\n" ++ "  int ok = 1;\n" ++ "  ok &= (after_bs_doc(41) == 42);\n" ++ "  ok &= (call_fwd(make_latepair(5, 0)) == 24);\n" ++ "  ok &= (result_unwrap_or(Result<int64_t, std::string>(Ok<int64_t, std::string>{42}), int64_t{0}) == 42);\n" ++ "  ok &= (nested_gen_match(Option<Result<int64_t, std::string>>(Some<Result<int64_t, std::string>>{Ok<int64_t, std::string>{77}})) == 77);\n" ++ "  ok &= (guarded_or_long(make_quad(1, 2, 3, 5)) == 11);\n" ++ "  ok &= (guarded_or_long(make_quad(1, 1, 1, 1)) == 0);\n" ++ "  ok &= (al_int(top_val) == 42);\n" ++ "  auto add30 = make_adder(30);\n" ++ "  ok &= (add30(12) == 42);\n" ++ "  ok &= (al_int(use_future(37)) == 42);\n" ++ "  ok &= (arith_check() == 1);\n" ++ "  ok &= (case_i64(0) == 100 && case_i64(2) == 200 && case_i64(9) == 300);\n" ++ "  ok &= (case_dyn(int64_t{2}) == 200 && case_dyn(AlVal(int64_t{2})) == 200 && case_dyn(AlVal(\"hi\")) == 300 && case_dyn(AlVal(nullptr)) == 300);\n" ++ "  ok &= (truthy_check() == 1);\n" ++ "  ok &= (chain_second(make_chain(10, make_chain(20, nullptr))) == 20);\n" ++ "  ok &= (sum_ilist(ICons{10, ICons{32, INil{}}}) == 42);\n" ++ "  ok &= (outer_val(make_outer(make_inner(88))) == 88);\n" ++ "  ok &= (kw_check(kw_val()) == 10 && kw_check(al_sym(\":ok\")) == 20);\n" ++ "  ok &= (submod_div_extra() == 9 && submod::val() == 5);\n" ++ "  ok &= (macro_names(1, 2, 3, 4, 5) == 15);\n" ++ "  ok &= (check_sub_pred(submod::MkLeaf{3}) && !check_sub_pred(int64_t{3}));\n" ++ "  ok &= (dup_fn() == 2);\n" ++ "  Empty e_val{}; (void)e_val;\n" ++ "  ok &= (!nil_ens().has_value());\n" ++ "  ok &= (mut_checks() == 1);\n" ++ "  ok &= (nil_eq_check(\"hi\") == 1);\n" ++ "  ok &= (tern_alval(0) == 7 && tern_alval(5) == 5);\n" ++ "  ok &= (mod_top_fwd::call_late(5) == 105 && pre_mod_fn(41) == 42 && read_uses_mid(make_usesmid(mod_mid_ty::mk_mid(33))) == 33);\n" ++ "  ok &= (bind_one_mv() == 11);\n" ++ "  ok &= (sum2(build2(4)) == 10 && sum_tree(build_tree(4)) == 10 && double_neg() == 42);\n" ++ "  ok &= (mv_mixed_if(true) == 10 && mv_mixed_if(false) == 30);\n" ++ "  ok &= (mv_mixed_if_str(true) == 5 && mv_mixed_if_str(false) == 2);\n" ++ "  ok &= (mv_mixed_if_het(true) == 5 && mv_mixed_if_het(false) == 2);\n" ++ "  ok &= (len_alval_str(\"hello!\") == 6 && len_alval_str(std::string(\"a\\0b\", 3)) == 3 && len_alval_str(\"\") == 0);\n" ++ "  ok &= (len_alval_vec() == 3 && len_alval_map() == 2 && !equal_nan_f());\n" ++ "  ok &= (ret_mv_single() == 77);\n" ++ "  ok &= (!check_tup_not_int());\n" ++ "  std::printf(ok ? \"CPP20_REGRESS_OK\\n\" : \"CPP20_REGRESS_FAIL\\n\");\n" ++ "  return ok ? 0 : 1;\n" ++ "}\n").
 
 %% Check C++20 regression text, execution under both host compilers, and deep-render time.
 % !caps: (!io !fs !exec)
@@ -3180,6 +3180,82 @@ xar_st_cpp_regress(Td) ->
             )
     end.
 
+%% Verify live py/js/go parity for nil-length, IEEE NaN self-equality in scalars and shared containers,
+%% and Go AlPair length and structural equality over slice-bearing pairs.
+% !caps: (!io !fs !exec !try)
+xar_st_audit_len_nan(Td) ->
+    Src = ("(def sem-len-nan ()\n" ++ "  (let* ((n (f64/ 0.0 0.0))\n" ++ "         (xs (list n)))\n" ++ "    (list (len nil) (len (list 1 2)) (equal n n) (equal xs xs))))\n"),
+    GoSrc = ("(def go-pair-chk () -> i64\n" ++ "  (let ((p (cons 1 (cons 2 nil)))\n" ++ "        (q1 (cons (list 1 2) nil))\n" ++ "        (q2 (cons (list 1 2) nil)))\n" ++ "    (if (equal q1 q2) (+ (len p) 10) (len p))))\n"),
+    P1 = xar_parse_lisp(Src),
+    P2 = xar_parse_lisp(GoSrc),
+    case (al_null(al_car(P1)) orelse al_null(al_car(P2))) of
+        true -> xar_st_report("audit-len-nan", nil, "parse error");
+        false ->
+            xar_st_m_render(
+                al_cdr(P1),
+                (py("py"))(js("js")),
+                begin
+                    GoOut = xar_st_m_rgo(GoSrc, al_cdr(P2), nil),
+                    Pyb = xar_which_cached("python3", Td),
+                    Nodeb = xar_which_cached("node", Td),
+                    Gob = xar_which_cached("go", Td),
+                    {values, PyOk, PyDet} = xar_exec_expect(
+                        "python3",
+                        Pyb,
+                        [Pyb, "-"],
+                        (py ++ "\nprint(sem_len_nan())\n"),
+                        "[0, 2, None, None]",
+                        "audit-len-nan py",
+                        (Td ++ "/aln_py")
+                    ),
+                    {values, JsOk, JsDet} = xar_exec_expect(
+                        "node",
+                        Nodeb,
+                        [Nodeb, "-"],
+                        (js ++ "\nconsole.log(semLenNan().map(String).join(\",\"));\n"),
+                        "0,2,null,null",
+                        "audit-len-nan js",
+                        (Td ++ "/aln_js")
+                    ),
+                    GoTxt = xar_has_all(GoOut, "case AlPair:", "alEqual(x.Head, y.Head)"),
+                    {values, GoOk, GoDet} = case ((Gob =:= nil orelse Gob =:= []) orelse (al_len(Gob) =:= 0)) of
+                        true -> {values, true, "SKIP go"};
+                        false ->
+                            Gp = xar_path_join(Td, "aln_go.go"),
+                            Dp = xar_path_join(Td, "aln_go_main.go"),
+                            Pos = string_find(GoOut, "package alien\n", 0),
+                            View = case (Pos >= 0) of
+                                true -> (al_sub(GoOut, 0, Pos) ++ "package main\n" ++ al_sub(GoOut, al_wrap((Pos + 14)), al_len(GoOut)));
+                                false -> GoOut
+                            end,
+                            write_file(Gp, View),
+                            write_file(Dp, "package main\nimport \"fmt\"\nfunc main() { fmt.Println(goPairChk()) }\n"),
+                            {values, Gok, Gdet} = xar_exec_expect("go", Gob, [Gob, "run", Gp, Dp], "", "12", "audit-len-nan go", (Td ++ "/aln_g")),
+                            xar_safe_unlink(Gp),
+                            xar_safe_unlink(Dp),
+                            {values, Gok, Gdet}
+                    end,
+                    Ok = case al_truthy(PyOk) of
+                        true ->
+                            case al_truthy(JsOk) of
+                                true ->
+                                    case al_truthy(GoTxt) of true -> GoOk; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    xar_st_report(
+                        "audit-len-nan",
+                        Ok,
+                        case al_truthy(Ok) of
+                            true -> ("py/js al_len(nil) + NaN al_equal + go AlPair len/equal ok" ++ xar_live_skip_note(PyDet, JsDet));
+                            false -> ("py=" ++ PyDet ++ " js=" ++ JsDet ++ " go_txt=" ++ xar_st_m_tf(GoTxt) ++ " go=" ++ GoDet)
+                        end
+                    )
+                end
+            )
+    end.
+
 %% Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 %% declarations and their `!io` applications, plus all six length-indexed vector annotations.
 xar_st_t9b_src() ->
@@ -3229,6 +3305,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

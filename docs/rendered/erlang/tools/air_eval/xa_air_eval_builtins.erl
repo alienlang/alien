@@ -152,9 +152,10 @@ xaire_push_tail_rg(Rg, St) ->
     al_nth(10, Fr_1),
     al_nth(11, Fr_1)
 ], al_cdr(Cstk));
-                        false -> Fr_2 = al_car(Cstk),
-                        al_cons([
-    al_nth(0, Fr_2),
+                        false -> case (al_car(al_car(Cstk)) =:= 'fold-frame') of
+                            true -> Fr_2 = al_car(Cstk),
+                            al_cons([
+    'fold-frame',
     al_nth(1, Fr_2),
     al_nth(2, Fr_2),
     al_nth(3, Fr_2),
@@ -162,8 +163,26 @@ xaire_push_tail_rg(Rg, St) ->
     al_nth(5, Fr_2),
     al_nth(6, Fr_2),
     al_nth(7, Fr_2),
-    xaire_rg_add(Rg, al_nth(8, Fr_2))
+    xaire_rg_add(Rg, al_nth(8, Fr_2)),
+    al_nth(9, Fr_2),
+    al_nth(10, Fr_2),
+    al_nth(11, Fr_2),
+    al_nth(12, Fr_2),
+    al_nth(13, Fr_2)
+], al_cdr(Cstk));
+                            false -> Fr_3 = al_car(Cstk),
+                            al_cons([
+    al_nth(0, Fr_3),
+    al_nth(1, Fr_3),
+    al_nth(2, Fr_3),
+    al_nth(3, Fr_3),
+    al_nth(4, Fr_3),
+    al_nth(5, Fr_3),
+    al_nth(6, Fr_3),
+    al_nth(7, Fr_3),
+    xaire_rg_add(Rg, al_nth(8, Fr_3))
 ], al_cdr(Cstk))
+                        end
                     end
                 end
             end,
@@ -818,15 +837,20 @@ xaire_return_rvals(Rvals, Dsts, IsTail, St) ->
                                 xaire_return_rvals([OkVec], al_nth(7, Fr), al_nth(9, Fr), StOut)
                         end;
                         false -> case (al_car(Fr) =:= 'fold-frame') of
-                            true -> StOut_1 = xaire_restore_try_st(Fr, al_cdr(Cstk), xaire_st_astk(St), Dgen, St),
-                            AccV = case (is_list(Rvals1) andalso Rvals1 =/= []) of
-                                true -> al_car(Rvals1);
-                                false -> nil
-                            end,
-                            RemEs = al_nth(13, Fr),
-                            case (RemEs =:= nil orelse RemEs =:= []) of
-                                true -> xaire_return_rvals([AccV], al_nth(7, Fr), al_nth(9, Fr), StOut_1);
-                                false -> xaire_step_map_fold(al_nth(12, Fr), AccV, RemEs, al_nth(7, Fr), al_nth(9, Fr), StOut_1)
+                            true -> case (Okrg =:= nil orelse Okrg =:= []) of
+                                true -> xaire_unwind_trap(Rvals1, St);
+                                false ->
+                                    Ua_1 = xaire_unwind_arenas_to(xaire_st_astk(St), al_nth(11, Fr), Dgen),
+                                    StOut_1 = xaire_restore_try_st(Fr, al_cdr(Cstk), al_car(Ua_1), al_cdr(Ua_1), St),
+                                    AccV = case (is_list(Rvals1) andalso Rvals1 =/= []) of
+                                        true -> al_car(Rvals1);
+                                        false -> nil
+                                    end,
+                                    RemEs = al_nth(13, Fr),
+                                    case (RemEs =:= nil orelse RemEs =:= []) of
+                                        true -> xaire_return_rvals([AccV], al_nth(7, Fr), al_nth(9, Fr), StOut_1);
+                                        false -> xaire_step_map_fold(al_nth(12, Fr), AccV, RemEs, al_nth(7, Fr), al_nth(9, Fr), StOut_1)
+                                    end
                             end;
                             false -> case (Okrg =:= nil orelse Okrg =:= []) of
                                 true -> xaire_unwind_trap(Rvals1, St);

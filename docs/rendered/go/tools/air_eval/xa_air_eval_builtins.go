@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -105,6 +108,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -344,6 +358,24 @@ func xairePushTailRg(rg any, st any) any {
 					nth(9, fr),
 					nth(10, fr),
 					nth(11, fr),
+				}, alTail(cstk))
+			} else if alEq(alHead(alHead(cstk)), alSym("fold-frame")) {
+				fr := alHead(cstk)
+				return alCons([]any{
+					alSym("fold-frame"),
+					nth(1, fr),
+					nth(2, fr),
+					nth(3, fr),
+					nth(4, fr),
+					nth(5, fr),
+					nth(6, fr),
+					nth(7, fr),
+					xaireRgAdd(rg, nth(8, fr)),
+					nth(9, fr),
+					nth(10, fr),
+					nth(11, fr),
+					nth(12, fr),
+					nth(13, fr),
 				}, alTail(cstk))
 			} else {
 				fr := alHead(cstk)
@@ -1128,13 +1160,18 @@ func xaireReturnRvals(rvals XaaeAnyList, dsts XaaeAnyList, isTail bool, st XaaeS
 					return xaireReturnRvals([]any{okVec}, nth(7, fr), nth(9, fr), stOut)
 				}
 			} else if alEq(alHead(fr), alSym("fold-frame")) {
-				stOut := xaireRestoreTrySt(fr, alTail(cstk), xaireStAstk(st), dgen, st)
-				accV := func() any { if pairp(rvals1) { return alHead(rvals1) }; return nil }()
-				remEs := nth(13, fr)
-				if (remEs == nil) {
-					return xaireReturnRvals([]any{accV}, nth(7, fr), nth(9, fr), stOut)
+				if (okrg == nil) {
+					return xaireUnwindTrap(rvals1, st)
 				} else {
-					return xaireStepMapFold(nth(12, fr), accV, remEs, nth(7, fr), nth(9, fr), stOut)
+					ua := xaireUnwindArenasTo(xaireStAstk(st), nth(11, fr), dgen)
+					stOut := xaireRestoreTrySt(fr, alTail(cstk), alHead(ua), alTail(ua), st)
+					accV := func() any { if pairp(rvals1) { return alHead(rvals1) }; return nil }()
+					remEs := nth(13, fr)
+					if (remEs == nil) {
+						return xaireReturnRvals([]any{accV}, nth(7, fr), nth(9, fr), stOut)
+					} else {
+						return xaireStepMapFold(nth(12, fr), accV, remEs, nth(7, fr), nth(9, fr), stOut)
+					}
 				}
 			} else if (okrg == nil) {
 				return xaireUnwindTrap(rvals1, st)

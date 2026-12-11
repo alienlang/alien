@@ -2341,7 +2341,12 @@ pub fn xaire_evac_finish(val: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, oute
             let done = cons(val, nth(3, fr));
             let todo = nth(4, fr);
             if todo.is_none() {
-                xaire_evac_finish(xaire_mk_clo(nth(2, fr), reverse(done)), rem, dead_gens, outer_gen, evst)
+                let nclo = if al_truthy(&(nth(1, fr))) {
+                    vec![sym("xaire-clo"), nth(2, fr), reverse(done), sym("builtin")]
+                } else {
+                    xaire_mk_clo(nth(2, fr), reverse(done))
+                };
+                xaire_evac_finish(nclo, rem, dead_gens, outer_gen, evst)
             } else {
                 xaire_evac_push(head(todo), cons(vec![sym("ev-clo"), nth(1, fr), nth(2, fr), done, tail(todo)], rem), dead_gens, outer_gen, evst)
             }
@@ -2414,10 +2419,11 @@ pub fn xaire_evac_push(v: Val, stk: XaaeAnyList, dead_gens: XaaeGenSet, outer_ge
         }
     } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-clo")))) {
         let caps = nth(2, v);
+        let is_bclo = (pairp(tail(tail(tail(v)))) && al_eq(nth(3, v), sym("builtin")));
         if caps.is_none() {
             xaire_evac_finish(v, stk, dead_gens, outer_gen, evst)
         } else {
-            xaire_evac_push(head(caps), cons(vec![sym("ev-clo"), 0, nth(1, v), None, tail(caps)], stk), dead_gens, outer_gen, evst)
+            xaire_evac_push(head(caps), cons(vec![sym("ev-clo"), is_bclo, nth(1, v), None, tail(caps)], stk), dead_gens, outer_gen, evst)
         }
     } else if al_truthy(&(xaire_tag_head_p(v, sym("xaire-fut")))) {
         xaire_evac_push(nth(1, v), cons(vec![sym("ev-fut")], stk), dead_gens, outer_gen, evst)

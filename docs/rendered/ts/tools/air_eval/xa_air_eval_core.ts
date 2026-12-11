@@ -10,16 +10,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -41,7 +39,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
@@ -2424,7 +2423,12 @@ export function xaireEvacFinish(val: unknown, stk: XaaeAnyList, deadGens: XaaeGe
       const done = cons(val, nth(3n, fr));
       const todo = nth(4n, fr);
       if ((todo === null)) {
-        return xaireEvacFinish(xaireMkClo(nth(2n, fr), reverse(done)), rem, deadGens, outerGen, evst);
+        const nclo = (
+          al_truthy(nth(1n, fr))
+            ? [sym("xaire-clo"), nth(2n, fr), reverse(done), sym("builtin")]
+            : xaireMkClo(nth(2n, fr), reverse(done))
+        );
+        return xaireEvacFinish(nclo, rem, deadGens, outerGen, evst);
       } else {
         return xaireEvacPush(head(todo), cons([sym("ev-clo"), nth(1n, fr), nth(2n, fr), done, tail(todo)], rem), deadGens, outerGen, evst);
       }
@@ -2493,10 +2497,11 @@ export function xaireEvacPush(v: unknown, stk: XaaeAnyList, deadGens: XaaeGenSet
     }
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-clo")))) {
     const caps = nth(2n, v);
+    const isBclo = (pairp(tail(tail(tail(v)))) && al_eq(nth(3n, v), sym("builtin")));
     if ((caps === null)) {
       return xaireEvacFinish(v, stk, deadGens, outerGen, evst);
     } else {
-      return xaireEvacPush(head(caps), cons([sym("ev-clo"), 0n, nth(1n, v), null, tail(caps)], stk), deadGens, outerGen, evst);
+      return xaireEvacPush(head(caps), cons([sym("ev-clo"), isBclo, nth(1n, v), null, tail(caps)], stk), deadGens, outerGen, evst);
     }
   } else if (al_truthy(xaireTagHeadP(v, sym("xaire-fut")))) {
     return xaireEvacPush(nth(1n, v), cons([sym("ev-fut")], stk), deadGens, outerGen, evst);

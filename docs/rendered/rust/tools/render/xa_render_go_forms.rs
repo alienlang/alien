@@ -1594,6 +1594,9 @@ fn xar_go_prelude_values(used: HashMap<Val, Val>) -> String {
             "\t\t\t}\n",
             "\t\t}\n",
             "\t\treturn true\n",
+            "\tcase AlPair:\n",
+            "\t\ty, ok := b.(AlPair)\n",
+            "\t\treturn ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)\n",
             "\tdefault:\n",
             "\t\treturn alEq(a, b)\n",
             "\t}\n",
@@ -1776,6 +1779,17 @@ fn xar_go_prelude_vector_ops(used: HashMap<Val, Val>) -> String {
             "\t\treturn int64(len(x))\n",
             "\tcase map[any]any:\n",
             "\t\treturn int64(len(x))\n",
+            "\tcase AlPair:\n",
+            "\t\tvar n int64\n",
+            "\t\tcur := v\n",
+            "\t\tfor p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {\n",
+            "\t\t\tn++\n",
+            "\t\t\tcur = p.Tail\n",
+            "\t\t}\n",
+            "\t\tif s, ok := cur.([]any); ok {\n",
+            "\t\t\tn += int64(len(s))\n",
+            "\t\t}\n",
+            "\t\treturn n\n",
             "\tdefault:\n",
             "\t\treturn 0\n",
             "\t}\n",
@@ -2018,7 +2032,9 @@ pub fn xar_go_render_prelude(body: Val) -> Val {
     let u4 = (if al_truthy(&(xar_str_contains_p(body, "AlPid"))) { map_put(u3, "AlPid", true) } else { u3 });
     let u5 = if (al_truthy(&(xar_str_contains_p(body, "AlPair"))) ||
             u4.contains_key("alListHeadOr") ||
-            u4.contains_key("alVecFromList")) {
+            u4.contains_key("alVecFromList") ||
+            u4.contains_key("alLen") ||
+            u4.contains_key("alEqual")) {
         map_put(u4, "AlPair", true)
     } else {
         u4

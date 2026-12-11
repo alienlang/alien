@@ -3123,7 +3123,9 @@ pub fn xar_st_run_one(idx: Val, td: Val) -> Val {
             xar_st_r4_11_sem(td)
         }
         26 => {
-            xar_st_rev_parity(td)
+            let a = xar_st_rev_parity(td);
+            let b = xar_st_audit_len_nan(td);
+            (if al_truthy(&(a)) { b } else { None })
         }
         27 => {
             xar_st_sol_5_compact()

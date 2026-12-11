@@ -2745,7 +2745,9 @@ func xarStRunOne(_ idx: Any?, _ td: Any?) -> Any? {
     case 25:
         return xarStR411Sem(td)
     case 26:
-        return xarStRevParity(td)
+        let a = xarStRevParity(td)
+        let b = xarStAuditLenNan(td)
+        return (a != nil && b != nil)
     case 27:
         return xarStSol5Compact()
     case 28:

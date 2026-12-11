@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -40,8 +40,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -194,7 +194,28 @@ def xaire_push_tail_rg(rg, st):
                     ],
                     tail(cstk)
                 )
-        )(head(cstk)) if al_eq(head(head(cstk)), sym("try-frame")) else (
+        )(head(cstk)) if al_eq(head(head(cstk)), sym("try-frame")) else ((
+            lambda fr:
+                cons(
+                    [
+                        sym("fold-frame"),
+                        nth(1, fr),
+                        nth(2, fr),
+                        nth(3, fr),
+                        nth(4, fr),
+                        nth(5, fr),
+                        nth(6, fr),
+                        nth(7, fr),
+                        xaire_rg_add(rg, nth(8, fr)),
+                        nth(9, fr),
+                        nth(10, fr),
+                        nth(11, fr),
+                        nth(12, fr),
+                        nth(13, fr)
+                    ],
+                    tail(cstk)
+                )
+        )(head(cstk)) if al_eq(head(head(cstk)), sym("fold-frame")) else (
             lambda fr:
                 cons(
                     [
@@ -210,7 +231,7 @@ def xaire_push_tail_rg(rg, st):
                     ],
                     tail(cstk)
                 )
-        )(head(cstk)))))
+        )(head(cstk))))))
         return [
             st[0],
             st[1],
@@ -888,13 +909,17 @@ def xaire_return_rvals(rvals: XaaeAnyList, dsts: XaaeAnyList, is_tail: bool, st:
                     ok_vec = xaire_wrap_arena([sym("ok"), v0], nastk)
                     return xaire_return_rvals([ok_vec], nth(7, fr), nth(9, fr), st_out)
             elif al_eq(head(fr), sym("fold-frame")):
-                st_out = xaire_restore_try_st(fr, tail(cstk), xaire_st_astk(st), dgen, st)
-                acc_v = (head(rvals1) if pairp(rvals1) else None)
-                rem_es = nth(13, fr)
-                if (rem_es is None):
-                    return xaire_return_rvals([acc_v], nth(7, fr), nth(9, fr), st_out)
+                if (okrg is None):
+                    return xaire_unwind_trap(rvals1, st)
                 else:
-                    return xaire_step_map_fold(nth(12, fr), acc_v, rem_es, nth(7, fr), nth(9, fr), st_out)
+                    ua = xaire_unwind_arenas_to(xaire_st_astk(st), nth(11, fr), dgen)
+                    st_out = xaire_restore_try_st(fr, tail(cstk), head(ua), tail(ua), st)
+                    acc_v = (head(rvals1) if pairp(rvals1) else None)
+                    rem_es = nth(13, fr)
+                    if (rem_es is None):
+                        return xaire_return_rvals([acc_v], nth(7, fr), nth(9, fr), st_out)
+                    else:
+                        return xaire_step_map_fold(nth(12, fr), acc_v, rem_es, nth(7, fr), nth(9, fr), st_out)
             elif (okrg is None):
                 return xaire_unwind_trap(rvals1, st)
             elif al_eq(head(fr), sym("root-rg")):

@@ -164,6 +164,25 @@ fun xairePushTailRg(rg: Any?, st: Any?): Any? {
                         nth(11L, fr)
                     ), cstk.second)
                 }
+                cstk.first.first == "fold-frame" -> {
+                    val fr = cstk.first
+                    Pair(listOf(
+                        "fold-frame",
+                        nth(1L, fr),
+                        nth(2L, fr),
+                        nth(3L, fr),
+                        nth(4L, fr),
+                        nth(5L, fr),
+                        nth(6L, fr),
+                        nth(7L, fr),
+                        xaireRgAdd(rg, nth(8L, fr)),
+                        nth(9L, fr),
+                        nth(10L, fr),
+                        nth(11L, fr),
+                        nth(12L, fr),
+                        nth(13L, fr)
+                    ), cstk.second)
+                }
                 else -> {
                     val fr = cstk.first
                     Pair(listOf(
@@ -1084,13 +1103,18 @@ fun xaireReturnRvals(rvals: XaaeAnyList, dsts: XaaeAnyList, isTail: Boolean, st:
                     }
                 }
                 fr.first == "fold-frame" -> {
-                    val stOut = xaireRestoreTrySt(fr, cstk.second, xaireStAstk(st), dgen, st)
-                    val accV = if (pairp(rvals1)) rvals1.first else null
-                    val remEs = nth(13L, fr)
-                    if (remEs == null) {
-                        return xaireReturnRvals(listOf(accV), nth(7L, fr), nth(9L, fr), stOut)
+                    if (okrg == null) {
+                        return xaireUnwindTrap(rvals1, st)
                     } else {
-                        return xaireStepMapFold(nth(12L, fr), accV, remEs, nth(7L, fr), nth(9L, fr), stOut)
+                        val ua = xaireUnwindArenasTo(xaireStAstk(st), nth(11L, fr), dgen)
+                        val stOut = xaireRestoreTrySt(fr, cstk.second, ua.first, ua.second, st)
+                        val accV = if (pairp(rvals1)) rvals1.first else null
+                        val remEs = nth(13L, fr)
+                        if (remEs == null) {
+                            return xaireReturnRvals(listOf(accV), nth(7L, fr), nth(9L, fr), stOut)
+                        } else {
+                            return xaireStepMapFold(nth(12L, fr), accV, remEs, nth(7L, fr), nth(9L, fr), stOut)
+                        }
                     }
                 }
                 okrg == null -> {

@@ -3157,7 +3157,9 @@ fun xaireEvalSimd(inst: XaaeAnyList, st: XaaeState): Any? {
                                     !(xaireTagHeadP(v1, "xaire-vec") != null) ||
                                     !(xaireTagHeadP(v2, "xaire-vec") != null) ||
                                     !(nth(1L, v0) == nth(1L, v1)) ||
-                                    !(nth(1L, v0) == nth(1L, v2))) {
+                                    !(nth(1L, v0) == nth(1L, v2)) ||
+                                    !(xaireListLen(nth(2L, v0)) == xaireListLen(nth(2L, v1))) ||
+                                    !(xaireListLen(nth(2L, v0)) == xaireListLen(nth(2L, v2)))) {
                                     xaireTrap("type", "v.fma expects matching xaire-vec operands")
                                 } else {
                                     val ety = nth(1L, v0)

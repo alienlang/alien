@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -101,6 +104,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -597,8 +611,7 @@ func xarCppPreludeArithmetic(used map[any]any) string {
 			"    else { (void)a; (void)b; return false; }\n",
 			"  } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;\n",
 			"  else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {\n",
-			"    const double x = static_cast<double>(a), y = static_cast<double>(b);\n",
-			"    return ((x != x) && (y != y)) || x == y;\n",
+			"    return static_cast<double>(a) == static_cast<double>(b);\n",
 			"  } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {\n",
 			"    return std::string_view(a) == std::string_view(b);\n",
 			"  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);\n",
@@ -882,7 +895,12 @@ func xarCppPreludeSequences(used map[any]any) string {
 			"template <typename C> inline int64_t al_len(const C& c) {\n",
 			"  using D = std::decay_t<C>;\n",
 			"  if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());\n",
-			"  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;\n",
+			"  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {\n",
+			"    if (c.is_str()) return static_cast<int64_t>(c.sv.size());\n",
+			"    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());\n",
+			"    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());\n",
+			"    return 0;\n",
+			"  }\n",
 			"  else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};\n",
 			"  else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }\n",
 			"  else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());\n",

@@ -2904,7 +2904,9 @@ xaire_eval_simd(Inst, St) ->
                                 (not al_truthy(xaire_tag_head_p(V1_1, 'xaire-vec'))) orelse
                                 (not al_truthy(xaire_tag_head_p(V2, 'xaire-vec'))) orelse
                                 (not (al_nth(1, V0_1) =:= al_nth(1, V1_1))) orelse
-                                (not (al_nth(1, V0_1) =:= al_nth(1, V2)))) of
+                                (not (al_nth(1, V0_1) =:= al_nth(1, V2))) orelse
+                                (not (xaire_list_len(al_nth(2, V0_1)) == xaire_list_len(al_nth(2, V1_1)))) orelse
+                                (not (xaire_list_len(al_nth(2, V0_1)) == xaire_list_len(al_nth(2, V2))))) of
                                 true -> xaire_trap("type", "v.fma expects matching xaire-vec operands");
                                 false ->
                                     Ety_4 = al_nth(1, V0_1),
