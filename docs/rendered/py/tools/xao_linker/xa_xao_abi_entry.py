@@ -341,7 +341,9 @@ def xa_xao_ae_evex(tx: str, s: int, p: int, n: int) -> Any:
     if (al_wrap((p + 4)) >= n):
         return None
     else:
-        mp = (al_at(tx, al_wrap((p + 1))) & 7)
+        p0 = al_at(tx, al_wrap((p + 1)))
+        p1 = al_at(tx, al_wrap((p + 2)))
+        mp = (p0 & 7)
         b = al_at(tx, al_wrap((p + 4)))
         imm = (
             al_bool(al_num_eq(mp, 3)) or
@@ -356,7 +358,9 @@ def xa_xao_ae_evex(tx: str, s: int, p: int, n: int) -> Any:
                 )
             )
         )
-        if (not (al_num_eq(mp, 1) or al_num_eq(mp, 2) or al_num_eq(mp, 3))):
+        if ((not al_num_eq((p0 & 12), 0)) or
+            al_num_eq((p1 & 4), 0) or
+            (not (al_num_eq(mp, 1) or al_num_eq(mp, 2) or al_num_eq(mp, 3)))):
             return None
         else:
             return xa_xao_ae_finish(tx, s, al_wrap((p + 5)), n, [True, (1 if al_truthy(imm) else 0)], al_wrap((1280 + b)))
@@ -516,13 +520,20 @@ def xa_xao_ae_local_text_tgts(rbin: str, pos: int, acc: list[Any]) -> list[Any]:
             else acc
         ))
 
-# Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+# Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+# and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
 def xa_xao_ae_def_offs(bin: str, pos: int, acc: list[Any]) -> list[Any]:
-    if (al_wrap((pos + 8)) > al_len(bin)):
-        return acc
+    n = al_len(bin)
+    if al_num_eq(pos, n):
+        return [True, acc]
+    elif (al_wrap((pos + 8)) > n):
+        return [None, None]
     else:
         slen = bytes_u32_at(bin, al_wrap((pos + 4)))
-        return xa_xao_ae_def_offs(bin, al_wrap((al_wrap((pos + 8)) + slen)), cons(bytes_u32_at(bin, pos), acc))
+        if ((slen < 0) or (slen > al_wrap((n - al_wrap((pos + 8)))))):
+            return [None, None]
+        else:
+            return xa_xao_ae_def_offs(bin, al_wrap((al_wrap((pos + 8)) + slen)), cons(bytes_u32_at(bin, pos), acc))
 
 # First offset of `offs` that is not a decoded instruction boundary of `iv`, else -1.
 def xa_xao_ae_off_not_boundary(iv: list[Any], offs: list[Any]) -> int:
@@ -556,10 +567,17 @@ def xa_xao_ae_x64_layout(obj: list[Any]) -> list[Any]:
         ]
     else:
         iv = al_at(d, 0)
-        defs = xa_xao_ae_def_offs(al_at(obj, 7), 0, xa_xao_ae_local_text_tgts(al_at(obj, 11), 0, xa_xao_ae_local_text_tgts(al_at(obj, 12), 0, None)))
-        nb = xa_xao_ae_off_not_boundary(iv, defs)
-        fb = (-1 if (nb >= 0) else xa_xao_ae_field_bad(iv, xa_xao_ae_all_offs(al_at(obj, 11), 0, None)))
-        if (nb >= 0):
+        dr = xa_xao_ae_def_offs(al_at(obj, 7), 0, xa_xao_ae_local_text_tgts(al_at(obj, 11), 0, xa_xao_ae_local_text_tgts(al_at(obj, 12), 0, None)))
+        defs_ok = al_at(dr, 0)
+        nb = (xa_xao_ae_off_not_boundary(iv, al_at(dr, 1)) if al_truthy(defs_ok) else -1)
+        fb = (
+            xa_xao_ae_field_bad(iv, xa_xao_ae_all_offs(al_at(obj, 11), 0, None))
+            if (al_truthy(defs_ok) and (nb < 0))
+            else -1
+        )
+        if (not al_truthy(defs_ok)):
+            return [("Link error: " + (oid + ": malformed or truncated text_defs table")), iv]
+        elif (nb >= 0):
             return [
                 ("Link error: " + (oid + (": text definition at " + (str(nb) + " is not on a decoded instruction boundary")))),
                 iv
@@ -959,7 +977,7 @@ def xa_xao_abi_entry_rel_ok_p(sym_2: str, oi: int, obj: list[Any], iobjs: list[X
     return al_bool((xa_xao_ae_rel_diag(sym_2, oi, obj, [iobjs, is_a64, owners]) is None))
 
 # `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-# `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+# `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 def xa_xao_abi_entry_owners_bin(bin: str, pos: int, n: int, oi: int, owners: XalIntmap) -> list[Any]:
     if (pos >= n):
         return [owners, None]
@@ -971,7 +989,7 @@ def xa_xao_abi_entry_owners_bin(bin: str, pos: int, n: int, oi: int, owners: Xal
         prev = (owners.get(sym_2) if al_truthy(w_p) else None)
         if (not al_truthy(w_p)):
             return xa_xao_abi_entry_owners_bin(bin, al_wrap((s0 + slen)), n, oi, owners)
-        elif ((not (prev is None)) and (not al_num_eq(prev, oi))):
+        elif (not (prev is None)):
             return [
                 owners,
                 ("Link error: guard-eliding worker alias " + sym_2 + " is defined twice or by a foreign object")
@@ -979,15 +997,15 @@ def xa_xao_abi_entry_owners_bin(bin: str, pos: int, n: int, oi: int, owners: Xal
         else:
             return xa_xao_abi_entry_owners_bin(bin, al_wrap((s0 + slen)), n, oi, map_put(owners, sym_2, oi))
 
-# `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-# (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+# `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+# `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 def xa_xao_abi_entry_owners(iobjs: list[XalIdxobjpair], owners: XalIntmap) -> list[Any]:
     if (iobjs is None):
         return [owners, None]
     else:
         oi = head(head(iobjs))
         obj = tail(head(iobjs))
-        if (al_truthy(al_at(obj, 2)) or (not al_truthy(xal_obj_has_local_pfx(al_at(obj, 0))))):
+        if al_truthy(al_at(obj, 2)):
             return xa_xao_abi_entry_owners(tail(iobjs), owners)
         else:
             r1 = xa_xao_abi_entry_owners_bin(al_at(obj, 7), 0, al_len(al_at(obj, 7)), oi, owners)

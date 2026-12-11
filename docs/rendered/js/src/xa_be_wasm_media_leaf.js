@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 147 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 148 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1253,10 +1253,54 @@ function xaR4wResampleV16Rec() {
   ];
 }
 
-/** Dispatch Wasm32 SIMD128 R4 media leaf routines and `rt_media_hw_probe`; returns nil when not overridden. */
+/** Returns true when nm is a registered Wasm32 R4 or R5 media leaf routine name. */
+// local
+function xaBeWasmMediaLeafKnownP(nm) {
+  return (
+    al_equal(nm, "rt_r4_byte_op_hw") ||
+    (
+      al_equal(nm, "rt_r4_swizzle4_hw") ||
+      (
+        al_equal(nm, "rt_r4_deinterleave_hw") ||
+        (
+          al_equal(nm, "rt_r4_interleave_hw") ||
+          (
+            al_equal(nm, "rt_r4_macc_u8_hw") ||
+            (
+              al_equal(nm, "rt_r4_resample_h_hw") ||
+              (
+                al_equal(nm, "rt_r4_resample_v16_hw") ||
+                (
+                  al_equal(nm, "rt_r5_png_unfilter_hw") ||
+                  (
+                    al_equal(nm, "rt_r5_vp8l_xform_hw") ||
+                    (
+                      al_equal(nm, "rt_r5_idct8x8_hw") ||
+                      (al_equal(nm, "rt_r5_fdct8x8_hw") || al_equal(nm, "rt_r5_vp8_lpf_hw"))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Dispatch Wasm32 SIMD128 R4/R5 media leaf routines and `rt_media_hw_probe`; fails closed on any unregistered
+ * rt_r4_* / rt_r5_* leaf name even under --wasm-no-simd, and returns nil for known leaves when --wasm-no-simd is set.
+ */
 function xaBeWasmMediaLeafRec(nm, ns) {
   if (al_equal(nm, "rt_media_hw_probe")) {
     return [nm, [126n], [126n], null, xaObjWasmI64Const((al_truthy(ns) ? 0n : 1n), null)];
+  } else if ((stringp(nm) &&
+    (al_len(nm) >= 6n) &&
+    (al_truthy(stringEqAt(nm, 0n, "rt_r4_")) || al_truthy(stringEqAt(nm, 0n, "rt_r5_"))) &&
+    (!al_truthy(xaBeWasmMediaLeafKnownP(nm))))) {
+    throw new Error(("xa-be-wasm-media-leaf-rec: unknown wasm media leaf " + nm));
   } else if (al_truthy(ns)) {
     return null;
   } else if (al_equal(nm, "rt_r4_byte_op_hw")) {
@@ -1274,7 +1318,7 @@ function xaBeWasmMediaLeafRec(nm, ns) {
   } else if (al_equal(nm, "rt_r4_resample_v16_hw")) {
     return xaR4wResampleV16Rec();
   } else {
-    return null;
+    return xaBeWasmR5MediaLeafRec(nm);
   }
 }
 

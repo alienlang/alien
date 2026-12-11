@@ -571,7 +571,8 @@ xav_air_parse_blocks_loop(Forms, Bid, Blks, B2i, B2a, B2h, FnName) ->
             false -> F = al_car(Forms),
             case (not ((is_list(F) andalso F =/= []) andalso
                 (xav_air_id(al_car(F)) =:= "block") andalso
-                (xav_list_len(F) >= 3))) of
+                al_pairp(al_cdr(F)) andalso
+                al_pairp(al_cdr(al_cdr(F))))) of
                 true -> {values, nil, nil, nil, nil, nil, (FnName ++ ": expected (block <name> (<params>...) ...)")};
                 false ->
                     Bname = xav_air_id(al_nth(1, F)),
@@ -2162,6 +2163,31 @@ xav_air_builtin_clo_names() ->
         "u8-vec-set-u56",
         "secret-slot-aead-seal-into",
         "secret-slot-aead-open-into",
+        "u64",
+        "u64->i64",
+        "u64-not",
+        "u64-bswap",
+        "u64+",
+        "u64-",
+        "u64*",
+        "u64-mulhi",
+        "u64-div",
+        "u64-rem",
+        "u64-add-carry",
+        "u64-sub-borrow",
+        "u64-and",
+        "u64-or",
+        "u64-xor",
+        "u64-shl",
+        "u64-shr",
+        "u64-sar",
+        "u64-rotl",
+        "u64-rotr",
+        "u64=",
+        "u64<",
+        "u64<=",
+        "u64>",
+        "u64>=",
         "u8-vec-u16-at",
         "u8-vec-u32-at",
         "u8-vec-u56-at",
@@ -4448,7 +4474,11 @@ xav_air_items_privileged_p(Items) ->
 xav_air_verify_fn_form(Fform, FnEffMap, Menv) ->
     case (not ((is_list(Fform) andalso Fform =/= []) andalso
         (xav_air_id(al_car(Fform)) =:= "func") andalso
-        (xav_list_len(Fform) >= 6))) of
+        al_pairp(al_cdr(Fform)) andalso
+        al_pairp(al_cdr(al_cdr(Fform))) andalso
+        al_pairp(al_cdr(al_cdr(al_cdr(Fform)))) andalso
+        al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(Fform))))) andalso
+        al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(Fform)))))))) of
         true -> {values, nil, "malformed (func ...) form"};
         false ->
             FnName = xav_air_id(al_nth(1, Fform)),
@@ -4533,14 +4563,19 @@ xav_air_verify_fn_form(Fform, FnEffMap, Menv) ->
                                                                 true -> {values, nil, DomErr};
                                                                 false -> case (not (TyErr =:= nil orelse TyErr =:= [])) of
                                                                     true -> {values, nil, TyErr};
-                                                                    false -> BlkM = xav_air_index_blks_m(Blks, #{}),
-                                                                    EDefd = xav_air_p1_add_param_ptrs(Fparams, #{}),
-                                                                    In0 = al_put(#{}, 0, [EDefd, #{}, #{}]),
-                                                                    P1Steps = xav_air_p1_step_bound(xav_list_len(Blks), xav_air_count_ptr_vals(ValTy)),
-                                                                    P1Err = xav_air_p1_wl_loop([0], BlkM, B2i, FnEffMap, In0, FnName, P1Steps),
-                                                                    case (not (P1Err =:= nil orelse P1Err =:= [])) of
-                                                                        true -> {values, nil, P1Err};
-                                                                        false -> {values, true, "OK"}
+                                                                    false -> Nptrs = xav_air_count_ptr_vals(ValTy),
+                                                                    case (Nptrs =:= 0) of
+                                                                        true -> {values, true, "OK"};
+                                                                        false ->
+                                                                            BlkM = xav_air_index_blks_m(Blks, #{}),
+                                                                            EDefd = xav_air_p1_add_param_ptrs(Fparams, #{}),
+                                                                            In0 = al_put(#{}, 0, [EDefd, #{}, #{}]),
+                                                                            P1Steps = xav_air_p1_step_bound(xav_list_len(Blks), Nptrs),
+                                                                            P1Err = xav_air_p1_wl_loop([0], BlkM, B2i, FnEffMap, In0, FnName, P1Steps),
+                                                                            case (not (P1Err =:= nil orelse P1Err =:= [])) of
+                                                                                true -> {values, nil, P1Err};
+                                                                                false -> {values, true, "OK"}
+                                                                            end
                                                                     end
                                                                 end
                                                             end

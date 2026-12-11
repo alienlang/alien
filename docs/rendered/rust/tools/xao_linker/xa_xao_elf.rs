@@ -3940,10 +3940,16 @@ fn xal_elf_u16le(bs: String, off: i64) -> i64 {
     (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
 }
 
-/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`, returning -1 when >= 2^60
+/// so hostile high-bit ELF64 offsets/sizes fail closed instead of wrapping in 61-bit fixnum arithmetic.
 // local
 fn xal_elf_u64le(bs: String, off: i64) -> i64 {
-    (xal_u32_le(bs, off) | al_wrap((xal_u32_le(bs, al_wrap((off + 4))) << 32)))
+    let hi = xal_u32_le(bs, al_wrap((off + 4)));
+    if (hi >= 268435456) {
+        -1
+    } else {
+        (xal_u32_le(bs, off) | al_wrap((hi << 32)))
+    }
 }
 
 /// True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
@@ -4061,7 +4067,9 @@ pub fn xal_dbg_patch_elf_bss_size(bs: String, bss_size: i64) -> Option<String> {
             let sh_addr = xal_elf_u64le(bs, al_wrap((bss_hdr + 16)));
             let sh_sz_off = al_wrap((bss_hdr + 32));
             let sh_sz = xal_elf_u64le(bs, sh_sz_off);
-            if (!((sh_addr >= p_vaddr) &&
+            if (!((p_vaddr >= 0) &&
+                (p_memsz >= 0) &&
+                (sh_addr >= p_vaddr) &&
                 (sh_sz >= 0) &&
                 (al_wrap((sh_addr + sh_sz)) == al_wrap((p_vaddr + p_memsz))))) {
                 None

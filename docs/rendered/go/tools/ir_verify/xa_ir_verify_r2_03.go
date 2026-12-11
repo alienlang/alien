@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -335,7 +338,7 @@ func xavAmirAdrCdLoad(ins []any, op int64, st XaiAmirSt, cd int64, wmask int64) 
 			switch __xar_case_k {
 			case 38:
 				return 1
-			case 143:
+			case 143, 245:
 				return 2
 			case 135:
 				return 4
@@ -676,7 +679,7 @@ func xavAmirAdrCdStep(ins []any, prevIns any, st XaiAmirSt, cd int64, rw int64, 
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 0, 5, 6, 7, 8, 9, 10, 13, 18, 20, 21, 22, 28, 41, 43, 45, 46, 47, 48, 49, 50, 51, 59, 60, 75, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 142, 150, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 188, 190, 191, 239, 240, 241, 242:
+	case 0, 5, 6, 7, 8, 9, 10, 13, 18, 20, 21, 22, 28, 41, 43, 45, 46, 47, 48, 49, 50, 51, 59, 60, 75, 82, 83, 85, 86, 87, 88, 89, 90, 91, 94, 99, 100, 101, 102, 105, 108, 109, 110, 112, 113, 116, 117, 118, 119, 123, 124, 125, 129, 130, 131, 133, 142, 150, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 172, 173, 174, 175, 176, 178, 179, 180, 181, 184, 185, 186, 188, 190, 191, 239, 240, 241, 242, 248:
 		return cd
 	case 3, 39, 136, 144:
 		fpm := alAt(st, 10)
@@ -735,7 +738,7 @@ func xavAmirAdrCdStep(ins []any, prevIns any, st XaiAmirSt, cd int64, rw int64, 
 			setP := func() any { if ((xavCdPtr60(cd) & sb) == 0) { return 0 }; return alWrap(alShl(db, 37)) }()
 			return (func() any { if ((cd & clr) == 0) { return cd }; return (cd & (clr ^ -1)) }() | (setA | setP))
 		}
-	case 2, 38, 135, 143:
+	case 2, 38, 135, 143, 245:
 		return xavAmirAdrCdLoad(ins, op, st, cd, alShr(rw, 16))
 	case 72, 73, 74:
 		return xavAmirAdrCdRmw(ins, op, st, cd, alShr(rw, 16))
@@ -821,7 +824,7 @@ func xavAmirAdrCdStep(ins []any, prevIns any, st XaiAmirSt, cd int64, rw int64, 
 		}()
 		setP := func() any { if ((xavCdPtr60(cd) & (db | sb)) == 0) { return 0 }; return alWrap(alShl(db, 37)) }()
 		return (func() any { if ((cd & clr) == 0) { return cd }; return (cd & (clr ^ -1)) }() | (setA | setP))
-	case 40, 42, 44, 120, 187:
+	case 40, 42, 44, 120, 187, 246, 247:
 		rsp := alAt(st, 0)
 		framed := xavFlagPm(alAt(st, 2), 1)
 		fpm := alAt(st, 10)

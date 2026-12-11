@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 19 fns, 0 structs | 7 effectful]
+% [Alien pure view (erlang) | 21 fns, 0 structs | 7 effectful]
 % effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 -module(alien_mod).
 -export([xae_dispatch_pure_2/3, xae_dispatch_pure_1/3, xae_unwrap_guard_mv/1, xae_dispatch_leaf/3, xae_dispatch_builtin/3, xae_reg_builtins/2, xae_make_env_ex/1, xae_del_syms/2, xae_make_pure_env/0, xae_make_env/0, xae_make_env_ct/0, xae_strip_trailing_nl/1, xae_try_run_ex/2, xae_try_run/2, xae_try_call/3, xae_try_parse_args/1]).
@@ -360,7 +360,10 @@ xae_dispatch_builtin_go(Bname, ArgVals, Genv) ->
         'sys-argv' -> {values, xae_b_sys_argv(ArgVals, Genv), Genv};
         'sys-time-ns' -> {values, xae_b_sys_time_ns(ArgVals, Genv), Genv};
         'sys-wall-seconds' -> {values, xae_b_sys_wall_seconds(ArgVals, Genv), Genv};
-        'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), Genv};
+        'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), case (al_at(Genv, 17) =:= 'plain-maps') of
+    true -> al_put(Genv, 17, nil);
+    false -> Genv
+end};
         pmap -> xae_b_pmap(ArgVals, Genv);
         'xa-try' -> {values, V, Ng} = xae_b_xa_try(ArgVals, Genv),
         {values, V, xae_genv_with_caps(Ng, xae_genv_caps(Genv))};
@@ -395,6 +398,63 @@ xae_reg_builtins(M, Specs) ->
     end.
 
 %% Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
+%% Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+% local
+% -spec xae_put_sym_codes(list(), integer(), integer(), #{atom() => integer()}) -> #{atom() => integer()}.
+xae_put_sym_codes(V, I, N, M) ->
+    case (I >= N) of
+        true -> M;
+        false -> xae_put_sym_codes(V, al_wrap((I + 2)), N, al_put(M, al_at(V, I), al_at(V, al_wrap((I + 1)))))
+    end.
+
+%% Builds the O(1) symbol-to-opcode map stored in `genv` slot 19 for `xae-eval-special-d`.
+% local
+% -spec xae_make_special_map() -> #{atom() => integer()}.
+xae_make_special_map() ->
+    V = {al_vec, [byte, 1, mod, 2, '*', 3, '<', 4, '>', 5, '<=', 6, '>=', 7, cadr, 8, cddr, 9, nth, 10, numberp, 11, symbolp, 12, pairp, 13, stringp, 14, equal, 15, 'map-get', 16, get, 16, 'map-put', 17, 'fx*', 18, list, 19, null, 20, 'not', 20, eq, 21, funcall, 22, apply, 23, 'f64+', 24, 'f64-', 25, 'fx>', 26, 'fx<=', 27, 'fx>=', 28, quote, 29, 'ffi-callback', 30, 'par-let', 31, values, 32, 'mv-let', 33, bind, 33, progn, 34, 'with-arena', 35, 'and', 36, 'or', 37, 'cond', 38, 'case', 39, lambda, 40, 'let*', 41, future, 42, quasiquote, 43, unquote, 44, 'unquote-splicing', 45, '->>', 46, defvar, 47, setq, 47, while, 47, 'catch-return', 48, 'return-val', 49, export, 50, defun, 51, 'defun-local', 51, def, 51, 'def-', 51, 'extern-c', 51, 'export-c', 51, defstruct, 51, struct, 51, data, 51, trait, 51, impl, 51, 'pack-dyn', 52, '__xae_b_tcon_chk', 53, '__xae_b_ref_all', 54, '__xae_b_nt_ok_p', 55, newtype, 56, match, 57, 'recv-match', 58, 'if-some', 59, 'when-some', 59, 'if-match', 60, 'when-match', 60, module, 61, import, 62 | {al_vec, [
+        63,
+        '__xae_b_vec',
+        64,
+        '__xae_b_vecp',
+        64,
+        '__xae_b_vec-len',
+        64,
+        '__xae_b_vec-ref',
+        64,
+        '__xae_b_vec-set',
+        64,
+        '__xae_b_plain-vec-p',
+        64,
+        '__xae_b_raw-f64-struct-p',
+        64,
+        '__xae_b_raw-i64-struct-p',
+        64,
+        '__xae_b_eq',
+        64,
+        '__xae_b_fx=',
+        64,
+        '__xae_b_fx>=',
+        64,
+        '__xae_b_fx<',
+        64,
+        '__xae_b_fx-',
+        64,
+        '__xae_b_fx+',
+        64,
+        '__xae_b_>=',
+        64,
+        '__xae_b_<',
+        64,
+        '__xae_b_numberp',
+        64,
+        fxshl,
+        65,
+        fxshr,
+        65
+    ]}]},
+    xae_put_sym_codes(V, 0, al_len(V), #{}).
+
+%% Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 % -spec xae_make_env_ex(boolean()) -> list().
 xae_make_env_ex(IsChild) ->
     M0 = #{},
@@ -745,7 +805,8 @@ xae_make_env_ex(IsChild) ->
         0,
         0,
         nil,
-        xae_caps_all()
+        xae_caps_all(),
+        xae_make_special_map()
     ]).
 
 %% Removes a list of keys from a map (used to strip impure builtins from macro environments).

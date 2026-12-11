@@ -14,10 +14,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -27,9 +27,9 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+    return True if (a is b or a == b) else None
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -951,7 +951,10 @@ def xa_vlin_sv_make_subtag(rtn):
 def xa_vlin_sv_set_subtag(rtn):
     if (al_equal(rtn, "rt_b_f64_vec_set") or al_equal(rtn, "rt_fbip_f64_vec_set")):
         return 56
-    elif (al_equal(rtn, "rt_b_i64_vec_set") or al_equal(rtn, "rt_fbip_i64_vec_set")):
+    elif (al_equal(rtn, "rt_b_i64_vec_set") or
+        al_equal(rtn, "rt_fbip_i64_vec_set") or
+        al_equal(rtn, "rt_b_i64_vec_jpeg_fdct8x8") or
+        al_equal(rtn, "rt_fbip_i64_vec_jpeg_fdct8x8")):
         return 136
     elif (al_equal(rtn, "rt_b_f32_vec_set") or al_equal(rtn, "rt_fbip_f32_vec_set")):
         return 88
@@ -960,7 +963,11 @@ def xa_vlin_sv_set_subtag(rtn):
         al_equal(rtn, "rt_b_u8_vec_resample_h") or
         al_equal(rtn, "rt_fbip_u8_vec_resample_h") or
         al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") or
-        al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block")):
+        al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block") or
+        al_equal(rtn, "rt_b_i32_vec_vp8l_xform") or
+        al_equal(rtn, "rt_fbip_i32_vec_vp8l_xform") or
+        al_equal(rtn, "rt_b_i32_vec_jpeg_idct8x8") or
+        al_equal(rtn, "rt_fbip_i32_vec_jpeg_idct8x8")):
         return 184
     elif (al_equal(rtn, "rt_b_u8_vec_set") or
         al_equal(rtn, "rt_fbip_u8_vec_set") or
@@ -987,7 +994,11 @@ def xa_vlin_sv_set_subtag(rtn):
         al_equal(rtn, "rt_b_u8_vec_macc_u8") or
         al_equal(rtn, "rt_fbip_u8_vec_macc_u8") or
         al_equal(rtn, "rt_b_u8_vec_resample_v16") or
-        al_equal(rtn, "rt_fbip_u8_vec_resample_v16")):
+        al_equal(rtn, "rt_fbip_u8_vec_resample_v16") or
+        al_equal(rtn, "rt_b_u8_vec_png_unfilter_row") or
+        al_equal(rtn, "rt_fbip_u8_vec_png_unfilter_row") or
+        al_equal(rtn, "rt_b_u8_vec_vp8_lpf") or
+        al_equal(rtn, "rt_fbip_u8_vec_vp8_lpf")):
         return 248
     elif (al_equal(rtn, "rt_b_vec_set") or al_equal(rtn, "rt_fbip_vec_set")):
         return 104

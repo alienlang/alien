@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 10 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 11 effectful]
 // effects: sys-exec=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2025,6 +2025,7 @@ fn xal_st_synth_dbg_elf(with_bss: bool, ei_class: i64, ei_data: i64, bss_addr: i
 }
 
 /// Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+// !caps: !try
 pub fn xal_st_dbg_parity() -> Option<String> {
     let ok_mac = xal_err_of(
         xal_parse_cli(
@@ -2146,6 +2147,43 @@ pub fn xal_st_dbg_parity() -> Option<String> {
         (!elf_be.is_none()) ||
         (!elf_drift.is_none())) {
         "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
+    } else if (!(xal_elf_u64le(concat(bytes_u32(0), bytes_u32(268435456)), 0) == -1)) {
+        "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value"
+    } else if (!(xa_xao_ae_evex(xal_bytes_of(vec![98, 13, 125, 72, 111, 192]), 0, 0, 6)).is_none()) {
+        "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits"
+    } else if (!(xa_xao_ae_evex(xal_bytes_of(vec![98, 1, 121, 72, 111, 192]), 0, 0, 6)).is_none()) {
+        "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit"
+    } else if al_truthy(&(al_at(xa_xao_ae_def_offs(concat(bytes_u32(0), bytes_u32(99), "abc"), 0, None), 0))) {
+        "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen"
+    } else if al_truthy(&({
+        let wdef = concat(bytes_u32(0), bytes_u32(10), "__air_w_f1");
+        let rdup = xa_xao_abi_entry_owners_bin(concat(wdef, wdef), 0, al_wrap((2 * wdef.len())), 0, HashMap::new());
+        (al_at(rdup, 1)).is_none()
+    })) {
+        "dbg-parity self-test: duplicate __air_w_* within one object was not rejected"
+    } else if al_truthy(&({
+        let obj = xal_build_obj(
+            "o_trunc_",
+            None,
+            None,
+            xal_bytes_of(vec![195]),
+            None,
+            None,
+            "",
+            None,
+            "",
+            None,
+            "",
+            None,
+            None,
+            None
+        );
+        let bad_obj = map_put(obj, 7, concat(bytes_u32(0), bytes_u32(99), "ab"));
+        let bad_raw = xal_encode_xao2(bad_obj);
+        let (dec, _err) = xal_decode_xao2_safe(bad_raw);
+        (!dec.is_none())
+    })) {
+        "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
     } else {
         None
     }

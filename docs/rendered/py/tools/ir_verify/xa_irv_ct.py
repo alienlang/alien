@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -973,9 +973,13 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 4, None)
     elif al_num_eq(op, 143):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 2, True)
+    elif al_num_eq(op, 245):
+        return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), -1, nth(3, ins), 2, None)
     elif al_num_eq(op, 40):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 1, None)
-    elif al_num_eq(op, 42):
+    elif al_num_eq(op, 246):
+        return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 2, None)
+    elif (al_num_eq(op, 42) or al_num_eq(op, 247)):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 4, None)
     elif (al_num_eq(op, 44) or al_num_eq(op, 187)):
         return xcb_ld(c, st, idx, nth(1, ins), nth(2, ins), nth(3, ins), xcb_idx_disp(ins), 8, None)
@@ -1001,7 +1005,7 @@ def xcb_step_mem(c: XaiCfgMap, st, ins, idx: int):
         return xcb_st(c, st, idx, nth(1, ins), -1, nth(2, ins), 8, xct_const(nth(3, ins)))
     elif al_num_eq(op, 41):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 1, xcb_reg(st, nth(3, ins)))
-    elif al_num_eq(op, 43):
+    elif (al_num_eq(op, 43) or al_num_eq(op, 248)):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 4, xcb_reg(st, nth(3, ins)))
     elif (al_num_eq(op, 45) or al_num_eq(op, 188)):
         return xcb_st(c, st, idx, nth(1, ins), nth(2, ins), xcb_idx_disp(ins), 8, xcb_reg(st, nth(3, ins)))
@@ -1978,6 +1982,10 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
             197,
             210,
             211,
+            245,
+            246,
+            247,
+            248,
             81,
             95,
             96,

@@ -298,8 +298,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -425,7 +424,12 @@ template <typename C, typename I> inline auto al_nth(const C& c, const I& i) { r
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -524,6 +528,10 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
   if (start < 0 || static_cast<std::size_t>(start) > s.size()) return -1;
   const auto pos = s.find(pat, static_cast<std::size_t>(start));
   return pos == std::string::npos ? -1 : static_cast<int64_t>(pos);
+}
+inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string& pat) {
+  if (pos < 0 || static_cast<std::size_t>(pos) + pat.size() > s.size()) return false;
+  return s.compare(static_cast<std::size_t>(pos), pat.size(), pat) == 0;
 }
 
 [[nodiscard]] XaeStrList xae_alias_refs_loop(auto texpr, XaeStrSet tpset, XaeSymMap smap, XaeStrList acc);
@@ -641,9 +649,13 @@ template <typename K = AlVal>
   return al_get(smap, al_sym(al_cat("__typ_params:", nm)));
 }
 
-/// Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+/// Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 [[nodiscard]] AlVal xae_lookup_alias(std::string nm, XaeSymMap smap) {
-  return al_get(smap, al_sym(al_cat("__typ_alias:", nm)));
+  if (al_is_null(al_get(smap, al_sym("__xae_has_alias")))) {
+    return nullptr;
+  } else {
+    return al_get(smap, al_sym(al_cat("__typ_alias:", nm)));
+  }
 }
 
 /// Collects all alias names referenced across a list of type expressions for cycle detection.
@@ -2664,11 +2676,9 @@ template <typename A>
   }
 }
 
-/// Checks whether a runtime descriptor value is a string starting with the given prefix.
+/// Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 [[nodiscard]] bool xae_str_pfx_p(auto s, std::string pfx) {
-  return (al_is_str(s) &&
-    (al_len(s) >= al_len(pfx)) &&
-    al_equal(al_sub(s, int64_t{0}, al_len(pfx)), pfx));
+  return (al_is_str(s) && al_string_eq_at(s, int64_t{0}, pfx));
 }
 
 /// Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
@@ -3275,31 +3285,34 @@ template <typename A>
     al_equal(pt, "opt:num"));
 }
 
-/// Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-/// plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+/// Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 [[nodiscard]] AlVal xae_check_ptypes(auto pts, auto vals, auto smap, auto cname) {
   if (al_is_null(pts) || al_is_null(vals)) {
     return true;
-  } else if (al_truthy(xae_type_ok_p(al_head(pts), al_head(vals), smap))) {
-    return xae_check_ptypes(al_tail(pts), al_tail(vals), smap, cname);
-  } else if (al_equal(al_head(pts), int64_t{1})) {
-    if (al_is_int(al_head(vals)) && (!al_is_f64(al_head(vals)))) {
-      return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
-    } else {
-      return xae_raise(al_cat("Type error: expected i64, got ", xae_type_name(al_head(vals))));
-    }
-  } else if (al_equal(al_head(pts), "i64raw")) {
-    if (al_is_int(al_head(vals)) && (!al_is_f64(al_head(vals)))) {
-      return xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
-    } else {
-      return xae_raise(al_cat("Type error: expected i64, got ", xae_type_name(al_head(vals))));
-    }
-  } else if (xae_union_pt_p(al_head(pts)) ||
-    xae_exact_num_pt_p(al_head(pts)) ||
-    xae_t12_named_pt_p(al_head(pts))) {
-    return xae_raise(al_cat("Type error: expected ", xae_type_expected_name(al_head(pts)), ", got ", xae_type_name(al_head(vals))));
   } else {
-    return xae_raise("Runtime type error");
+    const auto pt = al_head(pts);
+    const auto v = al_head(vals);
+    if (al_eq(pt, int64_t{0}) ||
+      (al_eq(pt, int64_t{1}) && al_truthy(fixnump(v))) ||
+      al_truthy(xae_type_ok_p(pt, v, smap))) {
+      return xae_check_ptypes(al_tail(pts), al_tail(vals), smap, cname);
+    } else if (al_equal(pt, int64_t{1})) {
+      if (al_is_int(v) && (!al_is_f64(v))) {
+        return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
+      } else {
+        return xae_raise(al_cat("Type error: expected i64, got ", xae_type_name(v)));
+      }
+    } else if (al_equal(pt, "i64raw")) {
+      if (al_is_int(v) && (!al_is_f64(v))) {
+        return xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
+      } else {
+        return xae_raise(al_cat("Type error: expected i64, got ", xae_type_name(v)));
+      }
+    } else if (xae_union_pt_p(pt) || xae_exact_num_pt_p(pt) || xae_t12_named_pt_p(pt)) {
+      return xae_raise(al_cat("Type error: expected ", xae_type_expected_name(pt), ", got ", xae_type_name(v)));
+    } else {
+      return xae_raise("Runtime type error");
+    }
   }
 }
 
@@ -3421,21 +3434,40 @@ template <typename A>
 /// moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 // effects: (!io !fs !net !exec !actors !jit !try)
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_eval_seq_rt_d(auto body, auto lenv, auto cgenv, auto rt, auto cname, int64_t d) {
-  const auto cur = xae_genv_chk(cgenv);
+  const auto cur = al_at_c<10>(cgenv);
   if ((!al_is_null(cur)) && (al_head(cur) == d)) {
     const auto ps = al_tail(cur);
-    const auto g1 = al_if((al_is_pair(ps) && al_equal(rt, al_head(ps))), [&]() { return cgenv; }, [&]() { return xae_genv_with_chk(cgenv, al_cons(d, al_cons(rt, xae_pt_remove(rt, ps, {})))); });
-    return xae_eval_seq_d(body, lenv, g1, d);
-  } else if (al_truthy(xae_depth_limit_p(d, cgenv))) {
+    const auto g1 = al_if((al_is_pair(ps) && (al_eq(rt, al_head(ps)) || al_equal(rt, al_head(ps)))), [&]() { return cgenv; }, [&]() { return xae_genv_with_chk(cgenv, al_cons(d, al_cons(rt, xae_pt_remove(rt, ps, {})))); });
+    if (al_is_pair(body) && al_is_null(al_tail(body))) {
+      return xae_eval_raw_d(al_head(body), lenv, g1, d);
+    } else {
+      return xae_eval_seq_d(body, lenv, g1, d);
+    }
+  } else if (al_truthy(xae_depth_limit_m(d, cgenv))) {
     return xae_raise("Maximum recursion depth exceeded");
   } else {
     const auto nd = al_fx_add(d, int64_t{1});
     const auto g1 = xae_genv_with_chk(cgenv, al_cons(nd, al_list(rt)));
-    const auto [res, ng] = xae_eval_seq_d(body, lenv, g1, nd);
-    const auto pend_pair = xae_genv_chk(ng);
+    const auto [res, ng] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (al_is_pair(body) && al_is_null(al_tail(body))) {
+        return xae_eval_raw_d(al_head(body), lenv, g1, nd);
+      } else {
+        return xae_eval_seq_d(body, lenv, g1, nd);
+      }
+    }();
+    const auto pend_pair = al_at_c<10>(ng);
     const auto pend = al_if((al_is_pair(pend_pair) && (al_head(pend_pair) == nd)), [&]() { return al_tail(pend_pair); }, [&]() { return al_list(rt); });
     const auto ng1 = al_if(al_eq(ng, g1), [&]() { return cgenv; }, [&]() { return xae_genv_with_chk(ng, cur); });
-    const auto res1 = xae_check_rets(pend, res, xae_genv_structs(ng1), cname);
+    const auto res1 = [&]() -> AlVal {
+      if (al_is_pair(pend) &&
+        al_is_null(al_tail(pend)) &&
+        al_eq(al_head(pend), int64_t{1}) &&
+        al_truthy(fixnump(res))) {
+        return res;
+      } else {
+        return xae_check_rets(pend, res, al_at_c<5>(ng1), cname);
+      }
+    }();
     return std::make_tuple(res1, ng1);
   }
 }
@@ -3833,7 +3865,14 @@ template <typename K>
         );
       }
     }();
-    const auto g1 = xae_genv_with_structs(genv, smap1);
+    const auto g1 = [&]() -> AlVal {
+      const auto g0 = xae_genv_with_structs(genv, smap1);
+      if (al_is_null(raw_kind)) {
+        return g0;
+      } else {
+        return al_put(g0, int64_t{17}, nullptr);
+      }
+    }();
     const auto g2 = xae_env_define_global(
       mksym,
       [&]() -> AlVal {
@@ -4424,7 +4463,7 @@ template <typename K>
     } else if (!al_is_null(decl)) {
       return xae_raise(al_cat("Type error: duplicate type definition ", aname));
     } else {
-      const auto smap1 = al_put(al_put(al_put(smap, al_sym(al_cat("__typ_decl:", aname)), ntparams), al_sym(al_cat("__typ_params:", aname)), tparams), al_sym(al_cat("__typ_alias:", aname)), std::vector<AlVal>{tparams, rhs});
+      const auto smap1 = al_put(al_put(al_put(al_put(smap, al_sym("__xae_has_alias"), true), al_sym(al_cat("__typ_decl:", aname)), ntparams), al_sym(al_cat("__typ_params:", aname)), tparams), al_sym(al_cat("__typ_alias:", aname)), std::vector<AlVal>{tparams, rhs});
       [[maybe_unused]] const auto _cyc = xae_alias_check_dfs(aname, AlMap{}, AlMap{}, smap1);
       [[maybe_unused]] const auto _val = xae_validate_and_expand_ret_type(
         rhs,

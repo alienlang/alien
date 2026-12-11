@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 38 fns, 3 structs | 24 effectful]
+// [Alien pure view (rust) | 40 fns, 3 structs | 26 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -20,6 +20,32 @@ fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_ets {
     // export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
+
+    use acr_ref as ref_;
+
+    /// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+    // local
+    // !caps: !actors
+    fn __acr_rt_pid_alive<M>(p: Pid<M>) -> bool {
+        let _s = self_();
+        if al_eq(p, _s) {
+            true
+        } else {
+            pidp(p)
+        }
+    }
+
+    /// Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+    // local
+    // !caps: (!io !actors)
+    fn ets_fresh_ref() -> i64 {
+        let r = ref_::acr_make_ref();
+        if r.is_none() {
+            sys_time_ns()
+        } else {
+            r
+        }
+    }
 
     /// Reply messages sent from a shard actor back to the calling actor.
     #[derive(Debug, Clone, PartialEq)]
@@ -182,84 +208,84 @@ pub mod acr_ets {
     fn ets_shard_loop(data: HashMap<String, String>) -> Symbol {
         let __xar_msg = recv(); // recv-match
         match __xar_msg {
-            acr_ets::EtsShardCmd::EtsCmdPut(key, val, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdPut(key, val, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
-                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref_));
+                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref__3));
                     ets_shard_loop(map_put(data, key, val))
                 }
             }
-            acr_ets::EtsShardCmd::EtsCmdGet(key, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdGet(key, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
-                    send(from, acr_ets::EtsShardReply::EtsReplyVal(ref_, al_map_get_or(data, key, None)));
+                    send(from, acr_ets::EtsShardReply::EtsReplyVal(ref__3, al_map_get_or(data, key, None)));
                 }
                 ets_shard_loop(data)
             }
-            acr_ets::EtsShardCmd::EtsCmdHas(key, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdHas(key, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
-                    send(from, acr_ets::EtsShardReply::EtsReplyBool(ref_, data.contains_key(key)));
+                    send(from, acr_ets::EtsShardReply::EtsReplyBool(ref__3, data.contains_key(key)));
                 }
                 ets_shard_loop(data)
             }
-            acr_ets::EtsShardCmd::EtsCmdDel(key, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdDel(key, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     let data1 = (if data.contains_key(key) { map_del(data, key) } else { data });
-                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref_));
+                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref__3));
                     ets_shard_loop(data1)
                 }
             }
-            acr_ets::EtsShardCmd::EtsCmdUpdateCounter(key, delta, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdUpdateCounter(key, delta, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     let res = ets_counter_add(al_map_get_or(data, key, None), delta);
                     if symbolp(res) {
-                        send(from, acr_ets::EtsShardReply::EtsReplyErr(ref_, res));
+                        send(from, acr_ets::EtsShardReply::EtsReplyErr(ref__3, res));
                         ets_shard_loop(data)
                     } else {
                         let new_val: i64 = res;
-                        send(from, acr_ets::EtsShardReply::EtsReplyInt(ref_, new_val));
+                        send(from, acr_ets::EtsShardReply::EtsReplyInt(ref__3, new_val));
                         ets_shard_loop(map_put(data, key, new_val.to_string()))
                     }
                 }
             }
-            acr_ets::EtsShardCmd::EtsCmdSize(from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdSize(from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
-                    send(from, acr_ets::EtsShardReply::EtsReplyInt(ref_, data.len()));
+                    send(from, acr_ets::EtsShardReply::EtsReplyInt(ref__3, data.len()));
                 }
                 ets_shard_loop(data)
             }
-            acr_ets::EtsShardCmd::EtsCmdKeys(from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdKeys(from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
-                    send(from, acr_ets::EtsShardReply::EtsReplyKeys(ref_, map_keys(data)));
+                    send(from, acr_ets::EtsShardReply::EtsReplyKeys(ref__3, map_keys(data)));
                 }
                 ets_shard_loop(data)
             }
-            acr_ets::EtsShardCmd::EtsCmdGetMany(keys, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdGetMany(keys, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     None;
                 } else {
-                    send(from, acr_ets::EtsShardReply::EtsReplyMany(ref_, ets_read_entries(data, keys, None)));
+                    send(from, acr_ets::EtsShardReply::EtsReplyMany(ref__3, ets_read_entries(data, keys, None)));
                 }
                 ets_shard_loop(data)
             }
-            acr_ets::EtsShardCmd::EtsCmdPutMany(entries, from, ref_, dl) => {
+            acr_ets::EtsShardCmd::EtsCmdPutMany(entries, from, ref__3, dl) => {
                 if al_truthy(&(ets_expired_p(dl))) {
                     ets_shard_loop(data)
                 } else {
                     let data1 = ets_write_entries(data, entries);
-                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref_));
+                    send(from, acr_ets::EtsShardReply::EtsReplyOk(ref__3));
                     ets_shard_loop(data1)
                 }
             }
@@ -359,7 +385,7 @@ pub mod acr_ets {
         }
     }
 
-    /// Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+    /// Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
     // macro
     pub fn ets_key_rpc(tbl: Val, key: Val, command: Val, args: Val, reply: Val, field: Val, error_reply: Val) -> Val {
         let guard = vec![sym("fx="), sym("r2#"), sym("ref#")];
@@ -372,20 +398,29 @@ pub mod acr_ets {
             vec![ok, timeout]
         };
         vec![
-            sym("progn"),
-            vec![sym("ets-flush-stale")],
+            sym("let"),
+            vec![vec![sym("sh#"), vec![sym("ets-shard-for"), tbl, key]]],
             vec![
-                sym("let*"),
+                sym("if"),
+                vec![sym("not"), vec![sym("__acr_rt_pid_alive"), sym("sh#")]],
+                None,
                 vec![
-                    vec![vec![sym("me#"), vec![sym("pid"), sym("etsshardreply")]], vec![sym("self")]],
-                    vec![sym("ref#"), vec![sym("sys-time-ns")]]
-                ],
-                vec![
-                    sym("send"),
-                    vec![sym("ets-shard-for"), tbl, key],
-                    cons(command, cons(key, append(args, vec![sym("me#"), sym("ref#"), vec![sym("ets-deadline")]])))
-                ],
-                cons(sym("recv-match"), clauses)
+                    sym("progn"),
+                    vec![sym("ets-flush-stale")],
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![vec![sym("me#"), vec![sym("pid"), sym("etsshardreply")]], vec![sym("self")]],
+                            vec![sym("ref#"), vec![sym("ets-fresh-ref")]]
+                        ],
+                        vec![
+                            sym("send"),
+                            sym("sh#"),
+                            cons(command, cons(key, append(args, vec![sym("me#"), sym("ref#"), vec![sym("ets-deadline")]])))
+                        ],
+                        cons(sym("recv-match"), clauses)
+                    ]
+                ]
             ]
         ]
     }
@@ -456,7 +491,7 @@ pub mod acr_ets {
         }
     }
 
-    /// Send one read batch per populated shard before awaiting any responses.
+    /// Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
     // local
     // !caps: !actors
     fn ets_send_reads(shards: Vec<Pid<EtsShardCmd>>, idx: i64, groups: HashMap<i64, Vec<String>>, me: Pid<EtsShardReply>, ref_: i64, deadline: i64) -> bool {
@@ -465,15 +500,17 @@ pub mod acr_ets {
         } else {
             let keys = al_map_get_or(groups, idx, None);
             if keys.is_none() {
-                None;
+                ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
+            } else if (!al_truthy(&(__acr_rt_pid_alive(head(shards))))) {
+                None
             } else {
                 send(head(shards), acr_ets::EtsShardCmd::EtsCmdGetMany(keys, me, ref_, deadline));
+                ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
             }
-            ets_send_reads(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
         }
     }
 
-    /// Send each populated shard one ordered write batch.
+    /// Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
     // local
     // !caps: !actors
     fn ets_send_writes(shards: Vec<Pid<EtsShardCmd>>, idx: i64, groups: HashMap<i64, Vec<(String, String)>>, me: Pid<EtsShardReply>, ref_: i64, deadline: i64) -> bool {
@@ -482,11 +519,13 @@ pub mod acr_ets {
         } else {
             let entries = al_map_get_or(groups, idx, None);
             if entries.is_none() {
-                None;
+                ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
+            } else if (!al_truthy(&(__acr_rt_pid_alive(head(shards))))) {
+                None
             } else {
                 send(head(shards), acr_ets::EtsShardCmd::EtsCmdPutMany(reverse(entries), me, ref_, deadline));
+                ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
             }
-            ets_send_writes(tail(shards), al_wrap((idx + 1)), groups, me, ref_, deadline)
         }
     }
 
@@ -538,7 +577,7 @@ pub mod acr_ets {
         }
     }
 
-    /// Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+    /// Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
     // !caps: (!io !actors)
     pub fn ets_get_many(tbl: EtsTable, keys: Vec<String>) -> Option<HashMap<String, String>> {
         if keys.is_none() {
@@ -546,10 +585,13 @@ pub mod acr_ets {
         } else {
             let groups = ets_group_keys(keys, etstable_n_shards(tbl), HashMap::new());
             let _flushed = ets_flush_stale();
-            let ref_ = sys_time_ns();
-            let deadline = al_wrap((ref_ + al_wrap((ets_timeout_ms() * 1000000))));
-            ets_send_reads(etstable_shards(tbl), 0, groups, self_(), ref_, deadline);
-            ets_await_reads(groups.len(), ref_, deadline, HashMap::new())
+            let ref__3 = ets_fresh_ref();
+            let deadline = ets_deadline();
+            if al_truthy(&(ets_send_reads(etstable_shards(tbl), 0, groups, self_(), ref__3, deadline))) {
+                ets_await_reads(groups.len(), ref__3, deadline, HashMap::new())
+            } else {
+                None
+            }
         }
     }
 
@@ -561,14 +603,17 @@ pub mod acr_ets {
         } else {
             let groups = ets_group_entries(entries, etstable_n_shards(tbl), HashMap::new());
             let _flushed = ets_flush_stale();
-            let ref_ = sys_time_ns();
-            let deadline = al_wrap((ref_ + al_wrap((ets_timeout_ms() * 1000000))));
-            ets_send_writes(etstable_shards(tbl), 0, groups, self_(), ref_, deadline);
-            ets_await_writes(groups.len(), ref_, deadline)
+            let ref__3 = ets_fresh_ref();
+            let deadline = ets_deadline();
+            if al_truthy(&(ets_send_writes(etstable_shards(tbl), 0, groups, self_(), ref__3, deadline))) {
+                ets_await_writes(groups.len(), ref__3, deadline)
+            } else {
+                None
+            }
         }
     }
 
-    /// Accumulate shard sizes by querying each shard sequentially.
+    /// Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
     // local
     // !caps: (!io !actors)
     fn ets_size_loop(tbl: EtsTable, i: i64, n: i64, acc: i64) -> i64 {
@@ -576,26 +621,30 @@ pub mod acr_ets {
             acc
         } else {
             let shard = nth(i, etstable_shards(tbl));
-            let me: Pid<EtsShardReply> = self_();
-            let ref_ = sys_time_ns();
-            let _s = send(shard, acr_ets::EtsShardCmd::EtsCmdSize(me, ref_, ets_deadline()));
-            let sz = {
-                let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-                match __xar_msg {
-                    None => {
-                        0
-                    }
-                    Some(__xar_m) => {
-                        match __xar_m {
-                            acr_ets::EtsShardReply::EtsReplyInt(r2, val) if (r2 == ref_) => {
-                                val
+            if (!al_truthy(&(__acr_rt_pid_alive(shard)))) {
+                ets_size_loop(tbl, al_wrap((i + 1)), n, acc)
+            } else {
+                let me: Pid<EtsShardReply> = self_();
+                let ref__3 = ets_fresh_ref();
+                let _s = send(shard, acr_ets::EtsShardCmd::EtsCmdSize(me, ref__3, ets_deadline()));
+                let sz = {
+                    let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
+                    match __xar_msg {
+                        None => {
+                            0
+                        }
+                        Some(__xar_m) => {
+                            match __xar_m {
+                                acr_ets::EtsShardReply::EtsReplyInt(r2, val) if (r2 == ref__3) => {
+                                    val
+                                }
+                                _ => None
                             }
-                            _ => None
                         }
                     }
-                }
-            };
-            ets_size_loop(tbl, al_wrap((i + 1)), n, al_wrap((acc + sz)))
+                };
+                ets_size_loop(tbl, al_wrap((i + 1)), n, al_wrap((acc + sz)))
+            }
         }
     }
 
@@ -606,7 +655,7 @@ pub mod acr_ets {
         ets_size_loop(tbl, 0, etstable_n_shards(tbl), 0)
     }
 
-    /// Accumulate keys from each shard sequentially.
+    /// Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
     // local
     // !caps: (!io !actors)
     fn ets_keys_loop(tbl: EtsTable, i: i64, n: i64, acc: Vec<String>) -> Vec<String> {
@@ -614,26 +663,30 @@ pub mod acr_ets {
             acc
         } else {
             let shard = nth(i, etstable_shards(tbl));
-            let me: Pid<EtsShardReply> = self_();
-            let ref_ = sys_time_ns();
-            let _s = send(shard, acr_ets::EtsShardCmd::EtsCmdKeys(me, ref_, ets_deadline()));
-            let ks = {
-                let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
-                match __xar_msg {
-                    None => {
-                        None
-                    }
-                    Some(__xar_m) => {
-                        match __xar_m {
-                            acr_ets::EtsShardReply::EtsReplyKeys(r2, val) if (r2 == ref_) => {
-                                val
+            if (!al_truthy(&(__acr_rt_pid_alive(shard)))) {
+                ets_keys_loop(tbl, al_wrap((i + 1)), n, acc)
+            } else {
+                let me: Pid<EtsShardReply> = self_();
+                let ref__3 = ets_fresh_ref();
+                let _s = send(shard, acr_ets::EtsShardCmd::EtsCmdKeys(me, ref__3, ets_deadline()));
+                let ks = {
+                    let __xar_msg = recv_timeout(ets_wait_ms()); // recv-match
+                    match __xar_msg {
+                        None => {
+                            None
+                        }
+                        Some(__xar_m) => {
+                            match __xar_m {
+                                acr_ets::EtsShardReply::EtsReplyKeys(r2, val) if (r2 == ref__3) => {
+                                    val
+                                }
+                                _ => None
                             }
-                            _ => None
                         }
                     }
-                }
-            };
-            ets_keys_loop(tbl, al_wrap((i + 1)), n, append(acc, ks))
+                };
+                ets_keys_loop(tbl, al_wrap((i + 1)), n, append(acc, ks))
+            }
         }
     }
 

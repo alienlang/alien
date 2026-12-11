@@ -2912,7 +2912,7 @@
     (let ((rf (xa-try (lambda () -> str (read-file air-path)))))
       (if (not (and (vecp rf) (eq (at rf 0) 'ok)))
         (values nil (cat "AIR read error in " air-path ": " (str (at rf 1))) 0 0 0)
-        (let ((pr (xa-try (lambda () (parse-lisp (at rf 1))))))
+        (let ((pr (try-parse-lisp (at rf 1))))
           (if (not (and (vecp pr) (eq (at pr 0) 'ok)))
             (values nil (cat "AIR parse error in " air-path ": " (str (at pr 1))) 0 0 0)
             (let ((forms (at pr 1)))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 89 fns, 16 structs | 27 effectful]
+% [Alien pure view (erlang) | 91 fns, 16 structs | 28 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_note_open/1, srv_on_rst/2, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
 
 %% Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
 -record(h2resphpcache, {st, hdrs, hp, blk}).
@@ -23,7 +23,7 @@
 %% workers maps each live monitored handler worker to its state (0 idle, sid > 0 running stream sid,
 %% -sid still running stream sid after the client reset it, srv-retired-tag stopping), idle lists
 %% the pooled idle workers, and wsid maps a running stream to its worker.
--record(h2srvstate, {writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed, workers, idle, wsid}).
+-record(h2srvstate, {writer, reader, hpack, streams, active, cont_sid, cont_chunks, cont_es, conn_win, conn_consumed, last_sid, peer_init_win, peer_max_frame, peer_hdr_tbl, got_settings, max_body, max_streams, buffered, buf_max, ctl_pending, ctl_recv, rd_consumed, workers, idle, wsid, streams_opened, rst_recv}).
 
 %% Validated RFC 9113 header block: err is "" when well-formed, status is -1 when absent,
 %% and clen is the declared content-length or -1.
@@ -121,7 +121,7 @@ h2srvstream_with_recv_win(Rec, Val) -> Rec#h2srvstream{recv_win = Val}.
 h2srvstream_recv_consumed(#h2srvstream{recv_consumed = Val}) -> Val.
 h2srvstream_with_recv_consumed(Rec, Val) -> Rec#h2srvstream{recv_consumed = Val}.
 
-make_h2srvstate(Writer, Reader, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams, Buffered, BufMax, CtlPending, CtlRecv, RdConsumed, Workers, Idle, Wsid) -> #h2srvstate{writer = Writer, reader = Reader, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams, buffered = Buffered, buf_max = BufMax, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed, workers = Workers, idle = Idle, wsid = Wsid}.
+make_h2srvstate(Writer, Reader, Hpack, Streams, Active, ContSid, ContChunks, ContEs, ConnWin, ConnConsumed, LastSid, PeerInitWin, PeerMaxFrame, PeerHdrTbl, GotSettings, MaxBody, MaxStreams, Buffered, BufMax, CtlPending, CtlRecv, RdConsumed, Workers, Idle, Wsid, StreamsOpened, RstRecv) -> #h2srvstate{writer = Writer, reader = Reader, hpack = Hpack, streams = Streams, active = Active, cont_sid = ContSid, cont_chunks = ContChunks, cont_es = ContEs, conn_win = ConnWin, conn_consumed = ConnConsumed, last_sid = LastSid, peer_init_win = PeerInitWin, peer_max_frame = PeerMaxFrame, peer_hdr_tbl = PeerHdrTbl, got_settings = GotSettings, max_body = MaxBody, max_streams = MaxStreams, buffered = Buffered, buf_max = BufMax, ctl_pending = CtlPending, ctl_recv = CtlRecv, rd_consumed = RdConsumed, workers = Workers, idle = Idle, wsid = Wsid, streams_opened = StreamsOpened, rst_recv = RstRecv}.
 h2srvstate_p(X) -> is_record(X, h2srvstate).
 h2srvstate_writer(#h2srvstate{writer = Val}) -> Val.
 h2srvstate_with_writer(Rec, Val) -> Rec#h2srvstate{writer = Val}.
@@ -173,6 +173,10 @@ h2srvstate_idle(#h2srvstate{idle = Val}) -> Val.
 h2srvstate_with_idle(Rec, Val) -> Rec#h2srvstate{idle = Val}.
 h2srvstate_wsid(#h2srvstate{wsid = Val}) -> Val.
 h2srvstate_with_wsid(Rec, Val) -> Rec#h2srvstate{wsid = Val}.
+h2srvstate_streams_opened(#h2srvstate{streams_opened = Val}) -> Val.
+h2srvstate_with_streams_opened(Rec, Val) -> Rec#h2srvstate{streams_opened = Val}.
+h2srvstate_rst_recv(#h2srvstate{rst_recv = Val}) -> Val.
+h2srvstate_with_rst_recv(Rec, Val) -> Rec#h2srvstate{rst_recv = Val}.
 
 make_h2parsedheaders(Err, Method, Path, Scheme, Authority, Status, Headers, Clen) -> #h2parsedheaders{err = Err, method = Method, path = Path, scheme = Scheme, authority = Authority, status = Status, headers = Headers, clen = Clen}.
 h2parsedheaders_p(X) -> is_record(X, h2parsedheaders).
@@ -1090,6 +1094,31 @@ srv_await_slot(Ss, Ms) ->
 srv_clear_cont(Ss) ->
     h2srvstate_with_cont_es(h2srvstate_with_cont_chunks(h2srvstate_with_cont_sid(Ss, 0), nil), nil).
 
+%% Record a newly opened client stream for CVE-2023-44487 rapid-reset rate accounting.
+% -spec srv_note_open(h2srvstate()) -> h2srvstate().
+srv_note_open(Ss) ->
+    h2srvstate_with_streams_opened(Ss, al_wrap((h2srvstate_streams_opened(Ss) + 1))).
+
+%% Handle a client RST_STREAM on non-idle sid; terminate with GOAWAY(ENHANCE_YOUR_CALM) on rapid-reset floods
+%% (allows up to streams-opened/2 + 1000 resets per connection, matching H7 burst headroom while stopping CVE-2023-44487).
+% !caps: (!io !actors)
+% -spec srv_on_rst(h2srvstate(), integer()) -> h2srvstate() | nil.
+srv_on_rst(Ss, Sid) ->
+    Rst1 = al_wrap((h2srvstate_rst_recv(Ss) + 1)),
+    Lim = al_wrap(((h2srvstate_streams_opened(Ss) bsr 1) + 1000)),
+    case (Rst1 > Lim) of
+        true -> srv_goaway_calm(Ss, "rapid reset flood");
+        false ->
+            (h2srvstate_writer(Ss) ! {h2wcancelstream, Sid}),
+            srv_worker_cancel(
+                h2srvstate_with_rst_recv(
+                    h2srvstate_with_active(srv_drop_stream(Ss, Sid), active_clear(h2srvstate_active(Ss), Sid, 1)),
+                    Rst1
+                ),
+                Sid
+            )
+    end.
+
 %% Handle a non-ACK SETTINGS frame from the client.
 % !caps: (!io !actors)
 % -spec srv_on_settings(h2srvstate(), string()) -> h2srvstate() | nil.
@@ -1423,11 +1452,11 @@ resp_strip_early_hints(Headers) ->
 % -spec srv_send_resp(pid(), integer(), integer(), #{string() => string()}, string()) -> boolean().
 srv_send_resp(Writer, Sid, Status, Headers, Body) ->
     begin
-        _XarT18Tmp475 = resp_early_hints_info(Status, Headers),
-        case (_XarT18Tmp475 =:= nil orelse _XarT18Tmp475 =:= false) of
+        _XarT18Tmp486 = resp_early_hints_info(Status, Headers),
+        case (_XarT18Tmp486 =:= nil orelse _XarT18Tmp486 =:= false) of
             true -> nil;
             false ->
-                Info = _XarT18Tmp475,
+                Info = _XarT18Tmp486,
                 (Writer ! {h2wsendinfo, Sid, Info})
         end
     end,

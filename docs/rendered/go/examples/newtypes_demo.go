@@ -2,6 +2,11 @@
 package alien
 
 // Alien semantics helpers used below
+type AlPair struct {
+	Head any
+	Tail any
+}
+
 func alVecGetOr(v any, i any, d any) any {
 	xs, ok := v.([]any)
 	if !ok {
@@ -42,6 +47,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}

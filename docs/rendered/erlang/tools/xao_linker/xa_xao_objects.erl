@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 252 fns, 0 structs | 41 effectful]
+% [Alien pure view (erlang) | 255 fns, 0 structs | 41 effectful]
 % effects: sys-exec=9, spawn=1
 -module(alien_mod).
 -export([xal_min2/2, xal_list_len_acc/2, xal_list_len/1, xal_rev_append/2, xal_align_pad/2, xal_page_align_4096/1, xal_slice_opt/3, xal_repeat_chunk/3, xal_zeros/1, xal_nops/1, xal_a64_nops/1, xal_bytes_of_loop/2, xal_bytes_of/1, xal_u32_to_i32/1, xal_check_range/4, xal_check_sec_len/2, xal_read_u32_at/2, xal_read_u64_at/2, xal_read_slice_at/4, xal_split_prefix/3, xal_v256_chunks/2, xal_list_to_v256/1, xal_v256_ref/2, xal_str_cmp_byte_loop/4, xal_str_cmp_loop/4, xal_str_lt_/2, xal_merge_str_car/3, xal_merge_str_pass/2, xal_runs_str_car/3, xal_msort_str_runs/1, xal_sort_by_car_str/1, xal_merge_str_list/3, xal_merge_str_list_pass/2, xal_runs_str_list/3, xal_msort_str_list_runs/1, xal_sort_str_list/1, xal_merge_fx_car/3, xal_merge_fx_pass/2, xal_runs_fx_car/3, xal_msort_fx_runs/1, xal_sort_by_car_fx/1, xal_merge_vdesc/4, xal_merge_vdesc_pass/3, xal_runs_vdesc/4, xal_msort_vdesc_runs/2, xal_sort_vdesc/2, xal_rfind_byte/3, xal_path_dirname/1, xal_path_basename/1, xal_path_join/2, xal_strip_ext/1, xal_is_stem_ok/1, xal_safe_stem_loop/5, xal_safe_stem/2, xal_mkdir_p_loop/3, xal_mkdir_p/1, xal_atomic_write_ts/5, xal_atomic_write/4, xal_mac_msg/2, xal_mac_path/1, xal_lstat_or_err/1, xal_stat_quiet/1, xal_lstat_quiet/1, xal_readlink_quiet/1, xal_read_regular/1, xal_read_authentic/2, xal_read_authentic_notry/2, xal_authentic_p/2, xal_read_plan_objects/3, xal_plan_obj_worker/2, xal_spawn_plan_workers/4, xal_plan_pool_loop/3, xal_mk_idx_path_jobs/3, xal_collect_plan_raws/4, xal_atomic_write_auth_ts/6, xal_atomic_write_auth/5, xal_sh_me_script/0, xal_chk_pfx_script/0, xal_pgsafe_defs_script/0, xal_check_ancestors_script/0, xal_cache_secret_script/0, xal_resolve_cache_secret_with_path/0, xal_output_staging/1, xal_rm_empty_stage/1, xal_publish_elf/2, xal_publish_elf_with_stage/3, xal_hex_ch/1, xal_hash16/1, xal_hash8/1, xal_hash16_multi_loop/2, xal_hash16_multi/1, xal_sha256_hex/1, xal_frame_parts_loop/2, xal_sha256_multi_hex/1, xal_hex_nib/1, xal_hex_dec_tail/4, xal_hex_dec_u32/5, xal_hex_decode/3, xal_hex_enc_loop/4, xal_hex_encode/1, xal_parse_int_digits/4, xal_parse_int_slice/3, xal_all_digits_slice/3, xal_is_int_slice/3, xal_parse_u60_digits/4, xal_parse_u60_slice/3, xal_obj_has_local_pfx/1, xal_body_suffix_p/1, xal_body_name_closures/2, xal_is_private_sym/3, xal_is_private_text_sym/2, xal_split_defs_loop/8, xal_split_defs/7, xal_split_cdata_defs_loop/8, xal_split_cdata_defs/3, xal_intern_rels_loop/6, xal_intern_rels/5, xal_pack_rel_pairs_loop/2, xal_pack_rel_pairs/1, xal_tag_off29/2, xal_untag_rel_pairs/2, xal_pack_rel_pairs_a64/1, xal_pack_syms_loop/2, xal_parse_cdata_ref/3, xal_pack_exports_loop/5, xal_has_start_def/1, xal_pack_u64_map_loop/3, xal_pack_u64_map/1, xal_unpack_u64_map_loop/4, xal_unpack_u64_map/1, xal_build_cdata_off_map/2, xal_pack_btbl_field/5, xal_pack_btbl_loop/4, xal_build_obj_full/17, xal_build_obj_arch/15, xal_build_obj/14, xal_encode_xao2/1, xal_btbl_field_end/5, xal_validate_btbl_bin/4, xal_cchk_mask_valid_p/1, xal_validate_cchk_bin/3, xal_decode_xao2/1, xal_decode_xao2_safe/1, xal_load_xao2_file/2, xal_unpack_syms_v256_loop/4, xal_unpack_syms_v256/1, xal_esc_rep/1, xal_esc_loop/5, xal_esc/1, xal_unesc_loop/5, xal_unesc_slice/3, xal_ser_defs_loop/5, xal_ser_rels_loop/6, xal_read_exp_field_str/2, xal_ser_exports_loop/4, xal_ser_btbl_loop/4, xal_ser_uniq_lines_loop/5, xal_a64_rel_tag/1, xal_ser_a64_rels_loop/5, xal_serialize_xao1/1, xal_is_line_ws/1, xal_skip_ws_l/3, xal_trim_ws_r/3, xal_scan_nonws/3, xal_next_tok/3, xal_parse_def_args/3, xal_parse_rel_args/3, xal_parse_exp_args/3, xal_parse_btbl_args/3, xal_check_btbl_field_bounds/6, xal_check_exports_bounds/4, xal_check_btbl_bounds/4, xal_parse_uniq_args/3, xal_parse_flag_arg/3, xal_check_defs_bounds/5, xal_check_rels_bounds/5, xal_xao1_finish/2, xal_xao1_sec_len_ok/2, xal_parse_a64_rel_line/7, xal_xao1_line/5, xal_parse_xao1_loop/5, xal_parse_xao1/1, xal_macho_arm64_valid_p/1, xal_dbg_obj_cli_flags/3, xal_build_macho_manifest/6]).
@@ -2209,6 +2209,57 @@ xal_xao7_slices(Raw, Pv, I, End, Tail) ->
             )
     end.
 
+%% Validate packed `[u32 off, u32 slen, sym]*` definition table framing and optional max-offset bound (`max-off < 0` skips).
+% local
+% -spec xal_validate_defs_bin(string(), integer(), integer(), integer()) -> boolean().
+xal_validate_defs_bin(Bin, Pos, End, MaxOff) ->
+    case (Pos >= End) of
+        true -> (Pos =:= End);
+        false -> case (al_wrap((Pos + 8)) > End) of
+            true -> nil;
+            false -> Off = bytes_u32_at(Bin, Pos),
+            Slen = bytes_u32_at(Bin, al_wrap((Pos + 4))),
+            case (((MaxOff >= 0) andalso (Off > MaxOff)) orelse
+                (Slen > 268435456) orelse
+                (Slen > al_wrap((End - al_wrap((Pos + 8)))))) of
+                true -> nil;
+                false -> xal_validate_defs_bin(Bin, al_wrap((al_wrap((Pos + 8)) + Slen)), End, MaxOff)
+            end
+        end
+    end.
+
+%% Validate packed `[u32 slen, sym]*` string table framing (`rel_syms`).
+% local
+% -spec xal_validate_syms_bin(string(), integer(), integer()) -> boolean().
+xal_validate_syms_bin(Bin, Pos, End) ->
+    case (Pos >= End) of
+        true -> (Pos =:= End);
+        false -> case (al_wrap((Pos + 4)) > End) of
+            true -> nil;
+            false -> Slen = bytes_u32_at(Bin, Pos),
+            case ((Slen > 268435456) orelse (Slen > al_wrap((End - al_wrap((Pos + 4)))))) of
+                true -> nil;
+                false -> xal_validate_syms_bin(Bin, al_wrap((al_wrap((Pos + 4)) + Slen)), End)
+            end
+        end
+    end.
+
+%% Validate packed `[u32 slen, name, u64 val]*` metadata table framing (`uexp`, `uchk`, `cexp`).
+% local
+% -spec xal_validate_u64_tbl_bin(string(), integer(), integer()) -> boolean().
+xal_validate_u64_tbl_bin(Bin, Pos, End) ->
+    case (Pos >= End) of
+        true -> (Pos =:= End);
+        false -> case (al_wrap((Pos + 4)) > End) of
+            true -> nil;
+            false -> Slen = bytes_u32_at(Bin, Pos),
+            case ((Slen > 268435456) orelse (al_wrap((Slen + 8)) > al_wrap((End - al_wrap((Pos + 4)))))) of
+                true -> nil;
+                false -> xal_validate_u64_tbl_bin(Bin, al_wrap((al_wrap((Pos + 12)) + Slen)), End)
+            end
+        end
+    end.
+
 %% Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
 %% XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
 %% 26); an `XAO7` object decodes with both empty.
@@ -2241,6 +2292,8 @@ xal_decode_xao2(Raw) ->
             ),
             LId = al_wrap((al_at(Pv, 1) - al_at(Pv, 0))),
             LTb = al_wrap((al_at(Pv, 3) - al_at(Pv, 2))),
+            LGb = al_wrap((al_at(Pv, 4) - al_at(Pv, 3))),
+            LMb = al_wrap((al_at(Pv, 5) - al_at(Pv, 4))),
             LCb = al_wrap((al_at(Pv, 6) - al_at(Pv, 5))),
             LTr = al_wrap((al_at(Pv, 11) - al_at(Pv, 10))),
             LCr = al_wrap((al_at(Pv, 12) - al_at(Pv, 11))),
@@ -2262,13 +2315,23 @@ xal_decode_xao2(Raw) ->
                                 false -> case ((not (Ute =:= nil orelse Ute =:= [])) andalso
                                     ((Ute < 0) orelse (Ute > LTb) orelse (al_truthy(IsA64) andalso (not ((Ute band 3) =:= 0))))) of
                                     true -> error("Malformed XAO7 user_text_end");
-                                    false -> case (not al_truthy(xal_validate_cchk_bin(Raw, al_at(Pv, 18), al_at(Pv, 19)))) of
-                                        true -> error("Malformed XAO7 cchk section");
-                                        false -> case (not al_truthy(xal_validate_btbl_bin(Raw, al_at(Pv, 19), al_at(Pv, 20), LCb))) of
-                                            true -> error("Malformed XAO7 btbl section");
-                                            false -> case (al_truthy(Is8) andalso (not al_truthy(xal_t18c_bor_secs_ok(Raw, Pv)))) of
-                                                true -> error("Malformed XAO8 borrow-mask section");
-                                                false -> {values, al_apply(vec, [xal_slice_opt(Raw, al_at(Pv, 0), al_at(Pv, 1)) | [case ((Flags band 2) =:= 0) of
+                                    false -> case (not (al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 6), al_at(Pv, 7), LTb)) andalso
+                                        al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 7), al_at(Pv, 8), LGb)) andalso
+                                        al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 8), al_at(Pv, 9), LMb)) andalso
+                                        al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 9), al_at(Pv, 10), LCb)) andalso
+                                        al_truthy(xal_validate_syms_bin(Raw, al_at(Pv, 12), al_at(Pv, 13))) andalso
+                                        al_truthy(xal_validate_defs_bin(Raw, al_at(Pv, 14), al_at(Pv, 15), -1)) andalso
+                                        al_truthy(xal_validate_u64_tbl_bin(Raw, al_at(Pv, 15), al_at(Pv, 16))) andalso
+                                        al_truthy(xal_validate_u64_tbl_bin(Raw, al_at(Pv, 16), al_at(Pv, 17))) andalso
+                                        al_truthy(xal_validate_u64_tbl_bin(Raw, al_at(Pv, 17), al_at(Pv, 18))))) of
+                                        true -> error("Malformed XAO7 packed symbol or metadata table");
+                                        false -> case (not al_truthy(xal_validate_cchk_bin(Raw, al_at(Pv, 18), al_at(Pv, 19)))) of
+                                            true -> error("Malformed XAO7 cchk section");
+                                            false -> case (not al_truthy(xal_validate_btbl_bin(Raw, al_at(Pv, 19), al_at(Pv, 20), LCb))) of
+                                                true -> error("Malformed XAO7 btbl section");
+                                                false -> case (al_truthy(Is8) andalso (not al_truthy(xal_t18c_bor_secs_ok(Raw, Pv)))) of
+                                                    true -> error("Malformed XAO8 borrow-mask section");
+                                                    false -> {values, al_apply(vec, [xal_slice_opt(Raw, al_at(Pv, 0), al_at(Pv, 1)) | [case ((Flags band 2) =:= 0) of
     true -> nil;
     false -> xal_slice_opt(Raw, al_at(Pv, 1), al_at(Pv, 2))
 end | al_cons((not ((Flags band 1) =:= 0)), xal_xao7_slices(
@@ -2292,6 +2355,7 @@ end | al_cons((not ((Flags band 1) =:= 0)), xal_xao7_slices(
         end
     ]
 ))]]), nil}
+                                                end
                                             end
                                         end
                                     end

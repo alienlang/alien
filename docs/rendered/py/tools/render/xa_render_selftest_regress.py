@@ -3481,23 +3481,38 @@ def xar_st_cpp_regress(td):
                 )(xar_ms_since(t0))
         )(xar_st_m_r(tail(pres_dos), "cpp", None))
         reg_res = (lambda cpp_code: cpp_code)(xar_st_m_rs(reg_src, tail(pres_reg), "cpp", True))
-        txt_ok = xar_st_m_chk(
-            reg_res,
-            _has(
-                "OkT",
-                "ErrT",
-                "AlBox<Chain>",
-                "AlBox<IList>",
-                "std::monostate",
-                "[[noreturn]]",
-                "std::string(\"a\\000b\", 3)",
-                "?\\?=",
-                "\\342\\200\\256",
-                "xar_init_",
-                "[]() -> int",
-                "// effects: !io"
-            ),
-            _no("... return", "__xar_", "__v")
+        dunder_kw = xar_cpp_kw_map()
+        dunder_ok = (
+            al_equal(xar_cpp_sanitize_ident("a__b", dunder_kw), "a_x_b") and
+            (
+                al_equal(xar_cpp_sanitize_ident("a___b", dunder_kw), "a_x_x_b") and
+                (
+                    al_equal(xar_cpp_sanitize_ident("a____b", dunder_kw), "a_x_x_x_b") and
+                    al_bool((string_find(xar_cpp_sanitize_ident("a_____b", dunder_kw), "__", 0) < 0))
+                )
+            )
+        )
+        txt_ok = (
+            xar_st_m_chk(
+                reg_res,
+                _has(
+                    "OkT",
+                    "ErrT",
+                    "AlBox<Chain>",
+                    "AlBox<IList>",
+                    "std::monostate",
+                    "[[noreturn]]",
+                    "std::string(\"a\\000b\", 3)",
+                    "?\\?=",
+                    "\\342\\200\\256",
+                    "xar_init_",
+                    "[]() -> int",
+                    "// effects: !io"
+                ),
+                _no("... return", "__xar_", "__v")
+            )
+            if al_truthy(dunder_ok)
+            else None
         )
         cp = xar_path_join(td, "cpp_regress.cpp")
         write_file(cp, (reg_res + driver_cpp))

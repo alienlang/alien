@@ -1491,6 +1491,18 @@ def xa_typ_builtin_vec3_arg(hn, argc, idx):
             return 1
         else:
             return "i64-vec"
+    elif (al_equal(argc, 9) and al_equal(hn, "u8-vec-png-unfilter-row")):
+        if (al_equal(idx, 2) or al_equal(idx, 6)):
+            return "u8-vec"
+        elif al_equal(idx, 4):
+            return 0
+        else:
+            return 1
+    elif (al_equal(argc, 6) and al_equal(hn, "u8-vec-vp8-lpf")):
+        if al_equal(idx, 1):
+            return "u8-vec"
+        else:
+            return 1
     else:
         return None
 

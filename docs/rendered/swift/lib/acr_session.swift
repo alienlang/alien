@@ -194,7 +194,8 @@ enum AcrSession {
         }
     }
 
-    /// Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+    /// Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
+    /// immediately if the peer is already dead with its DOWN previously consumed.
     // !caps: !actors
     private static func sessionSpend<A, B>(_ endpoint: SessionPeer<A, B>) -> Bool {
         let owner = endpoint.local
@@ -227,28 +228,65 @@ enum AcrSession {
             if dead != nil {
                 return nil
             } else {
-                let __msg = alRecv() // recv-match
-                let __match = __msg
-                if ({ if case SessionWire.sessionack(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                    let from = ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }())
-                    let count = ({ if case SessionWire.sessionack(_, let _e) = __match { return _e }; fatalError("match") }())
-                    if count > 1 {
-                        send(owner, SessionWire.sessionack(from, count - 1))
+                let fast = ({
+                    let __msg = alRecvTimeout(0) // recv-match
+                    if __msg == nil {
+                        return "none"
+                    } else {
+                        let __match = __msg
+                        if ({ if case SessionWire.sessionack(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                            let from = ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }())
+                            let count = ({ if case SessionWire.sessionack(_, let _e) = __match { return _e }; fatalError("match") }())
+                            if count > 1 {
+                                send(owner, SessionWire.sessionack(from, count - 1))
+                            }
+                            return "ok"
+                        } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                            let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                            let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                            send(owner, SessionWire.sessionpeerdown(from, reason))
+                            return "dead"
+                        } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                            let from = __match[1]
+                            let reason = __match[2]
+                            sessionDrainAcks(peer)
+                            send(owner, SessionWire.sessionpeerdown(from, reason))
+                            return "dead"
+                        } else {
+                            return nil
+                        }
                     }
+                }())
+                if fast == "ok" {
                     return true
-                } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                    let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
-                    let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
-                    send(owner, SessionWire.sessionpeerdown(from, reason))
+                } else if fast == "dead" {
                     return nil
-                } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
-                    let from = __match[1]
-                    let reason = __match[2]
-                    sessionDrainAcks(peer)
-                    send(owner, SessionWire.sessionpeerdown(from, reason))
+                } else if !__acr_rt_pid_alive(peer) {
                     return nil
                 } else {
-                    fatalError("non-exhaustive")
+                    let __msg = alRecv() // recv-match
+                    let __match = __msg
+                    if ({ if case SessionWire.sessionack(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }())
+                        let count = ({ if case SessionWire.sessionack(_, let _e) = __match { return _e }; fatalError("match") }())
+                        if count > 1 {
+                            send(owner, SessionWire.sessionack(from, count - 1))
+                        }
+                        return true
+                    } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                        let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                        send(owner, SessionWire.sessionpeerdown(from, reason))
+                        return nil
+                    } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                        let from = __match[1]
+                        let reason = __match[2]
+                        sessionDrainAcks(peer)
+                        send(owner, SessionWire.sessionpeerdown(from, reason))
+                        return nil
+                    } else {
+                        fatalError("non-exhaustive")
+                    }
                 }
             }
         }
@@ -276,29 +314,66 @@ enum AcrSession {
         if !(`self`() == owner) {
             return SessionClosed(reason: "not-owner")
         } else {
-            let __msg = alRecv() // recv-match
-            let __match = __msg
-            if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
-                let value = ({ if case SessionWire.sessiondata(_, let _e) = __match { return _e }; fatalError("match") }())
-                sessionReturnCredit(owner, peer, peerId, cap)
-                return SessionReply(value: value)
-            } else if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
-                sessionReturnCredit(owner, peer, peerId, cap)
-                return SessionClosed(reason: "protocol")
-            } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
-                let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+            let queued = ({
+                let __msg = alRecvTimeout(0) // recv-match
+                if __msg == nil {
+                    return nil
+                } else {
+                    let __match = __msg
+                    if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
+                        let value = ({ if case SessionWire.sessiondata(_, let _e) = __match { return _e }; fatalError("match") }())
+                        sessionReturnCredit(owner, peer, peerId, cap)
+                        return SessionReply(value: value)
+                    } else if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
+                        sessionReturnCredit(owner, peer, peerId, cap)
+                        return SessionClosed(reason: "protocol")
+                    } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                        let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                        sessionDrainAcks(peer)
+                        return SessionClosed(reason: reason)
+                    } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                        let from = __match[1]
+                        let reason = __match[2]
+                        sessionDrainAcks(peer)
+                        return SessionClosed(reason: reason)
+                    } else {
+                        return nil
+                    }
+                }
+            }())
+            if queued != nil {
+                return queued
+            } else if !__acr_rt_pid_alive(peer) {
                 sessionDrainAcks(peer)
-                return SessionClosed(reason: reason)
-            } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
-                let from = __match[1]
-                let reason = __match[2]
-                sessionDrainAcks(peer)
-                return SessionClosed(reason: reason)
+                return SessionClosed(reason: "closed")
             } else {
-                fatalError("non-exhaustive")
+                let __msg = alRecv() // recv-match
+                let __match = __msg
+                if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
+                    let value = ({ if case SessionWire.sessiondata(_, let _e) = __match { return _e }; fatalError("match") }())
+                    sessionReturnCredit(owner, peer, peerId, cap)
+                    return SessionReply(value: value)
+                } else if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
+                    sessionReturnCredit(owner, peer, peerId, cap)
+                    return SessionClosed(reason: "protocol")
+                } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                    let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                    sessionDrainAcks(peer)
+                    return SessionClosed(reason: reason)
+                } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                    let from = __match[1]
+                    let reason = __match[2]
+                    sessionDrainAcks(peer)
+                    return SessionClosed(reason: reason)
+                } else {
+                    fatalError("non-exhaustive")
+                }
             }
         }
     }
@@ -324,70 +399,158 @@ enum AcrSession {
         if !(`self`() == owner) {
             return SessionClosed(reason: "not-owner")
         } else {
-            let __msg = alRecv() // recv-match
-            let __match = __msg
-            if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
-                let right = ({ if case SessionWire.select(_, let _e) = __match { return _e }; fatalError("match") }())
-                sessionReturnCredit(owner, peer, peerId, cap)
-                return Offer(right: right)
-            } else if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
-                sessionReturnCredit(owner, peer, peerId, cap)
-                return SessionClosed(reason: "protocol")
-            } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-                let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
-                let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+            let queued = ({
+                let __msg = alRecvTimeout(0) // recv-match
+                if __msg == nil {
+                    return nil
+                } else {
+                    let __match = __msg
+                    if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
+                        let right = ({ if case SessionWire.select(_, let _e) = __match { return _e }; fatalError("match") }())
+                        sessionReturnCredit(owner, peer, peerId, cap)
+                        return Offer(right: right)
+                    } else if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
+                        sessionReturnCredit(owner, peer, peerId, cap)
+                        return SessionClosed(reason: "protocol")
+                    } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                        let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                        let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                        sessionDrainAcks(peer)
+                        return SessionClosed(reason: reason)
+                    } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                        let from = __match[1]
+                        let reason = __match[2]
+                        sessionDrainAcks(peer)
+                        return SessionClosed(reason: reason)
+                    } else {
+                        return nil
+                    }
+                }
+            }())
+            if queued != nil {
+                return queued
+            } else if !__acr_rt_pid_alive(peer) {
                 sessionDrainAcks(peer)
-                return SessionClosed(reason: reason)
-            } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
-                let from = __match[1]
-                let reason = __match[2]
-                sessionDrainAcks(peer)
-                return SessionClosed(reason: reason)
+                return SessionClosed(reason: "closed")
             } else {
-                fatalError("non-exhaustive")
+                let __msg = alRecv() // recv-match
+                let __match = __msg
+                if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
+                    let right = ({ if case SessionWire.select(_, let _e) = __match { return _e }; fatalError("match") }())
+                    sessionReturnCredit(owner, peer, peerId, cap)
+                    return Offer(right: right)
+                } else if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
+                    sessionReturnCredit(owner, peer, peerId, cap)
+                    return SessionClosed(reason: "protocol")
+                } else if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                    let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                    sessionDrainAcks(peer)
+                    return SessionClosed(reason: reason)
+                } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                    let from = __match[1]
+                    let reason = __match[2]
+                    sessionDrainAcks(peer)
+                    return SessionClosed(reason: reason)
+                } else {
+                    fatalError("non-exhaustive")
+                }
             }
         }
     }
 
-    /// Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
+    /// Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+    /// SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
     // !caps: !actors
     private static func sessionJoinPeer<M>(_ peer: Any /* pid<M> */) -> Any /* Bool | SessionClosed */ {
-        let __msg = alRecv() // recv-match
-        let __match = __msg
-        if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-            let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
-            let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
-            sessionDrainAcks(peer)
-            if reason == "normal" {
-                return true
+        let step = ({
+            let __msg = alRecvTimeout(0) // recv-match
+            if __msg == nil {
+                return "empty"
             } else {
-                return SessionClosed(reason: reason)
+                let __match = __msg
+                if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                    let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                    sessionDrainAcks(peer)
+                    if reason == "normal" {
+                        return true
+                    } else {
+                        return SessionClosed(reason: reason)
+                    }
+                } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                    let from = __match[1]
+                    let reason = __match[2]
+                    sessionDrainAcks(peer)
+                    if reason == "normal" {
+                        return true
+                    } else {
+                        return SessionClosed(reason: reason)
+                    }
+                } else if ({ if case SessionWire.sessionack(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }())
+                    return "more"
+                } else if ({ if case SessionWire.sessionpending(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpending(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessionpending(let _e, _) = __match { return _e }; fatalError("match") }())
+                    return "more"
+                } else if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
+                    return "more"
+                } else if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                    let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
+                    return "more"
+                } else {
+                    return nil
+                }
             }
-        } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
-            let from = __match[1]
-            let reason = __match[2]
+        }())
+        if step == "more" {
+            return sessionJoinPeer(peer)
+        } else if !(step == "empty") {
+            return step
+        } else if !__acr_rt_pid_alive(peer) {
             sessionDrainAcks(peer)
-            if reason == "normal" {
-                return true
-            } else {
-                return SessionClosed(reason: reason)
-            }
-        } else if ({ if case SessionWire.sessionack(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-            let from = ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }())
-            return sessionJoinPeer(peer)
-        } else if ({ if case SessionWire.sessionpending(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpending(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-            let from = ({ if case SessionWire.sessionpending(let _e, _) = __match { return _e }; fatalError("match") }())
-            return sessionJoinPeer(peer)
-        } else if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-            let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
-            return sessionJoinPeer(peer)
-        } else if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
-            let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
-            return sessionJoinPeer(peer)
+            return SessionClosed(reason: "closed")
         } else {
-            fatalError("non-exhaustive")
+            let __msg = alRecv() // recv-match
+            let __match = __msg
+            if ({ if case SessionWire.sessionpeerdown(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                let from = ({ if case SessionWire.sessionpeerdown(let _e, _) = __match { return _e }; fatalError("match") }())
+                let reason = ({ if case SessionWire.sessionpeerdown(_, let _e) = __match { return _e }; fatalError("match") }())
+                sessionDrainAcks(peer)
+                if reason == "normal" {
+                    return true
+                } else {
+                    return SessionClosed(reason: reason)
+                }
+            } else if __match.count == 3 && __match[0] == "down" && __match[1] == peer {
+                let from = __match[1]
+                let reason = __match[2]
+                sessionDrainAcks(peer)
+                if reason == "normal" {
+                    return true
+                } else {
+                    return SessionClosed(reason: reason)
+                }
+            } else if ({ if case SessionWire.sessionack(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                let from = ({ if case SessionWire.sessionack(let _e, _) = __match { return _e }; fatalError("match") }())
+                return sessionJoinPeer(peer)
+            } else if ({ if case SessionWire.sessionpending(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessionpending(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                let from = ({ if case SessionWire.sessionpending(let _e, _) = __match { return _e }; fatalError("match") }())
+                return sessionJoinPeer(peer)
+            } else if ({ if case SessionWire.sessiondata(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                let from = ({ if case SessionWire.sessiondata(let _e, _) = __match { return _e }; fatalError("match") }())
+                return sessionJoinPeer(peer)
+            } else if ({ if case SessionWire.select(let _p0, let _p1) = __match { return true }; return false }()) && ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }()) == peer {
+                let from = ({ if case SessionWire.select(let _e, _) = __match { return _e }; fatalError("match") }())
+                return sessionJoinPeer(peer)
+            } else {
+                fatalError("non-exhaustive")
+            }
         }
     }
 

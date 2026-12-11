@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 56 fns, 14 structs | 46 effectful]
-% effects: spawn=7
+% [Alien pure view (erlang) | 65 fns, 14 structs | 52 effectful]
+% effects: spawn=8
 -module(acr_otp).
 -export([gen_start/3, gen_call/3, gen_cast/2, gen_stop/2, dyn_sup_start/3, dyn_sup_start_child/2, dyn_sup_terminate_child/2, dyn_sup_which_children/1, dyn_sup_stop/1, task_pool_start_opts/3, task_pool_start/2, task_pool_submit/3, task_pool_stop/1, acr_otp_self_check/0, pubsub_start/0, pubsub_subscribe/3, pubsub_unsubscribe/3, pubsub_publish/3, pubsub_stop/1]).
 
@@ -59,12 +59,46 @@ a___acr_rt_demonitor(Ref) ->
         false -> nil
     end.
 
+%% Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+% local
+% !caps: !actors
+% -spec a___acr_rt_pid_alive(pid()) -> boolean().
+a___acr_rt_pid_alive(P) ->
+    _S = self(),
+    case (P =:= _S) of
+        true -> true;
+        false -> is_pid(P)
+    end.
+
 %% Cancel an active remote monitor by reference to avoid stale down messages.
 % local
 % !caps: !actors
 % -spec otp_demonitor(integer()) -> boolean().
 otp_demonitor(Ref) ->
     a___acr_rt_demonitor(Ref).
+
+%% Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+% local
+% !caps: (!io !actors)
+% -spec otp_fresh_ref() -> integer().
+otp_fresh_ref() ->
+    R = acr_ref:acr_make_ref(),
+    case (R =:= nil orelse R =:= []) of
+        true -> sys_time_ns();
+        false -> R
+    end.
+
+%% Clamp a non-negative millisecond duration to 1_000_000_000 ms so ns scaling and grace additions never wrap i64.
+% local
+% -spec otp_clamp_ms(integer()) -> integer().
+otp_clamp_ms(Ms) ->
+    case (Ms =< 0) of
+        true -> 0;
+        false -> case (Ms > 1000000000) of
+            true -> 1000000000;
+            false -> Ms
+        end
+    end.
 
 %% Emit a recv-match blocking forever when neg-expr < 0 or timing out after after-expr with default-expr.
 % @macro
@@ -168,11 +202,15 @@ gen_call_proxy(Srv, Req, Ref, Caller, TimeoutMs) ->
 gen_call(Srv, Req, TimeoutMs) ->
     gen_flush_stale(),
     Me = self(),
-    Ref = sys_time_ns(),
-    _P = spawn(fun() -> al_apply(fun() -> gen_call_proxy(Srv, Req, Ref, Me, TimeoutMs) end, nil) end),
+    Ref = otp_fresh_ref(),
+    Tms = case (TimeoutMs < 0) of
+        true -> -1;
+        false -> otp_clamp_ms(TimeoutMs)
+    end,
+    _P = spawn(fun() -> al_apply(fun() -> gen_call_proxy(Srv, Req, Ref, Me, Tms) end, nil) end),
     recv_match_opt(
-        TimeoutMs,
-        al_wrap((TimeoutMs + 2000)),
+        Tms,
+        al_wrap((Tms + 2000)),
         nil,
         [({gencallreply, r2, reply})(':when', (r2 =:= Ref), reply), ({gencallfailed, r2})(':when', (r2 =:= Ref), nil)]
     ).
@@ -190,14 +228,15 @@ gen_cast(Srv, Msg) ->
 gen_stop(Srv, TimeoutMs) ->
     gen_flush_stale(),
     Me = self(),
-    Ref = sys_time_ns(),
+    Ref = otp_fresh_ref(),
+    Tms = otp_clamp_ms(TimeoutMs),
     Mref = erlang:monitor(process, Srv),
     (Srv ! {genstop, Ref, Me}),
     How = receive
         {genstopped, R2} when (R2 =:= Ref) -> stopped;
         [down, P, _] when (is_pid(P) andalso (P =:= Srv)) -> down;
         [':down', Mr, _, _] when (is_number(Mref) andalso (Mr =:= Mref)) -> down
-    after TimeoutMs ->
+    after Tms ->
         nil
     end,
     case is_number(Mref) of
@@ -229,15 +268,15 @@ dsupstate_with_max_restarts(Rec, Val) -> Rec#dsupstate{max_restarts = Val}.
 dsupstate_max_seconds(#dsupstate{max_seconds = Val}) -> Val.
 dsupstate_with_max_seconds(Rec, Val) -> Rec#dsupstate{max_seconds = Val}.
 
-%% Prune restart timestamps older than the sliding window cutoff.
+%% Prune restart timestamps strictly older than window-ns relative to now (overflow-proof age check).
 % local
-% -spec dsup_prune_ts(list(integer()), integer(), list(integer())) -> list(integer()).
-dsup_prune_ts(Ts, Cutoff, Acc) ->
+% -spec dsup_prune_ts(list(integer()), integer(), integer(), list(integer())) -> list(integer()).
+dsup_prune_ts(Ts, Now, WindowNs, Acc) ->
     case (Ts =:= nil orelse Ts =:= []) of
         true -> lists:reverse(Acc);
-        false -> case (al_car(Ts) >= Cutoff) of
-            true -> dsup_prune_ts(al_cdr(Ts), Cutoff, al_cons(al_car(Ts), Acc));
-            false -> dsup_prune_ts(al_cdr(Ts), Cutoff, Acc)
+        false -> case (al_wrap((Now - al_car(Ts))) =< WindowNs) of
+            true -> dsup_prune_ts(al_cdr(Ts), Now, WindowNs, al_cons(al_car(Ts), Acc));
+            false -> dsup_prune_ts(al_cdr(Ts), Now, WindowNs, Acc)
         end
     end.
 
@@ -259,10 +298,11 @@ dsup_await_downs(Waiting, DeadlineNs) ->
     case (al_len(Waiting) =:= 0) of
         true -> Waiting;
         false ->
-            RemMs = al_div((DeadlineNs - sys_time_ns()), 1000000),
-            case (RemMs =< 0) of
+            Rem = al_wrap((DeadlineNs - sys_time_ns())),
+            case (Rem =< 0) of
                 true -> Waiting;
                 false ->
+                    RemMs = al_wrap((1 + al_wrap(al_div(al_wrap((Rem - 1)), 1000000)))),
                     receive
                         [down, P, _] ->
                             case (is_pid(P) andalso maps:is_key(P, Waiting)) of
@@ -303,8 +343,20 @@ dsup_pids_of(Ks, Ch, Acc) ->
 % !caps: (!io !actors)
 % -spec dsup_kill_all(#{atom() => pid()}, integer()) -> boolean().
 dsup_kill_all(Ch, TimeoutMs) ->
+    Tms = otp_clamp_ms(TimeoutMs),
     Waiting = dsup_kill_pids(dsup_pids_of(maps:keys(Ch), Ch, nil), #{}),
-    Left = dsup_await_downs(Waiting, (sys_time_ns() + (TimeoutMs * 1000000))),
+    Left = dsup_await_downs(Waiting, al_wrap((sys_time_ns() + al_wrap((Tms * 1000000))))),
+    (al_len(Left) =:= 0).
+
+%% Kill both live children and unreaped zombies concurrently under one shared deadline.
+% local
+% !caps: (!io !actors)
+% -spec dsup_kill_both(#{atom() => pid()}, #{atom() => pid()}, integer()) -> boolean().
+dsup_kill_both(Ch, Zs, TimeoutMs) ->
+    Tms = otp_clamp_ms(TimeoutMs),
+    AllPids = dsup_pids_of(maps:keys(Zs), Zs, dsup_pids_of(maps:keys(Ch), Ch, nil)),
+    Waiting = dsup_kill_pids(AllPids, #{}),
+    Left = dsup_await_downs(Waiting, al_wrap((sys_time_ns() + al_wrap((Tms * 1000000))))),
     (al_len(Left) =:= 0).
 
 %% Collect (pair id pid) entries from the children map tail-recursively.
@@ -393,7 +445,7 @@ dsup_loop(Body, St) ->
         end;
         {dynsupwhichchildren, Ref_2, From_2} -> (From_2 ! {dynsupchildren, Ref_2, dsup_children_list(maps:keys(Children), Children, nil)}),
         dsup_loop(Body, St);
-        {dynsupstop, Ref_3, From_3} -> dsup_kill_all(Children, 5000),
+        {dynsupstop, Ref_3, From_3} -> dsup_kill_both(Children, Zombies, 5000),
         (From_3 ! {dynsupstopped, Ref_3}),
         stopped;
         [down, DeadPid, _] -> dsup_loop(
@@ -418,12 +470,21 @@ dsup_loop(Body, St) ->
             false -> case (Reason =:= normal) of
                 true -> dsup_loop(Body, dsup_with(St, maps:remove(Cid_2, Children), Zombies));
                 false -> Now = sys_time_ns(),
-                WindowNs = (dsupstate_max_seconds(St) * 1000000000),
-                Cutoff = (Now - WindowNs),
-                Recent = al_cons(Now, dsup_prune_ts(dsupstate_restart_ts(St), Cutoff, nil)),
+                WinSec = begin
+                    S0 = dsupstate_max_seconds(St),
+                    case (S0 < 1) of
+                        true -> 1;
+                        false -> case (S0 > 1000000000) of
+                            true -> 1000000000;
+                            false -> S0
+                        end
+                    end
+                end,
+                WindowNs = al_wrap((WinSec * 1000000000)),
+                Recent = al_cons(Now, dsup_prune_ts(dsupstate_restart_ts(St), Now, WindowNs, nil)),
                 case (al_len(Recent) > dsupstate_max_restarts(St)) of
                     true ->
-                        dsup_kill_all(maps:remove(Cid_2, Children), 5000),
+                        dsup_kill_both(maps:remove(Cid_2, Children), Zombies, 5000),
                         'max-restarts';
                     false ->
                         NewPid = dsup_spawn_child(Me, Body, Cid_2),
@@ -448,8 +509,18 @@ dsup_loop(Body, St) ->
 % !caps: (!io !actors !ef)
 % -spec dyn_sup_start(integer(), integer(), fun((atom()) -> R)) -> pid().
 dyn_sup_start(MaxRestarts, MaxSeconds, ChildBody) ->
-    spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
-    dsup_loop(ChildBody, make_dsupstate(#{}, #{}, nil, MaxRestarts, MaxSeconds)) end, nil) end).
+    case (MaxRestarts < 0) of
+        true -> error(("dyn-sup: max-restarts must be >= 0, got: " ++ al_str(MaxRestarts)));
+        false -> case (MaxSeconds < 1) of
+            true -> error(("dyn-sup: max-seconds must be >= 1, got: " ++ al_str(MaxSeconds)));
+            false -> Wsec = case (MaxSeconds > 1000000000) of
+                true -> 1000000000;
+                false -> MaxSeconds
+            end,
+            spawn(fun() -> al_apply(fun() -> acr_supervisor:trap_exit(true),
+    dsup_loop(ChildBody, make_dsupstate(#{}, #{}, nil, MaxRestarts, Wsec)) end, nil) end)
+        end
+    end.
 
 %% Discard dynamic-supervisor replies left over from earlier timed-out calls.
 % local
@@ -465,7 +536,7 @@ dsup_flush_stale() ->
         true
     end.
 
-%% Emit a synchronous dynamic-supervisor RPC: flush stale replies, send msg-ctor, match reply-ctor on ref.
+%% Emit a synchronous dynamic-supervisor RPC: fast-fail if dead, flush stale replies, match on fresh ref.
 % @macro
 dsup_rpc(SupPid, MsgCtor, MsgArgs, ReplyCtor, HasVal) ->
     ReplyPat = case al_truthy(HasVal) of
@@ -477,13 +548,18 @@ dsup_rpc(SupPid, MsgCtor, MsgArgs, ReplyCtor, HasVal) ->
         false -> true
     end,
     [
-        progn,
-        ['dsup-flush-stale'],
+        'if',
+        ['not', ['__acr_rt_pid_alive', SupPid]],
+        nil,
         [
-            'let*',
-            [[[me, [pid, [dynsupreply, m]]], [self]], [ref, ['sys-time-ns']]],
-            [send, SupPid, [MsgCtor | [ref | al_cons(me, MsgArgs)]]],
-            ['recv-match', [ReplyPat, ':when', ['fx=', r2, ref], ReplyRes], [[':after', 10000], nil]]
+            progn,
+            ['dsup-flush-stale'],
+            [
+                'let*',
+                [[[me, [pid, [dynsupreply, m]]], [self]], [ref, ['otp-fresh-ref']]],
+                [send, SupPid, [MsgCtor | [ref | al_cons(me, MsgArgs)]]],
+                ['recv-match', [ReplyPat, ':when', ['fx=', r2, ref], ReplyRes], [[':after', 10000], nil]]
+            ]
         ]
     ].
 
@@ -651,6 +727,29 @@ tp_spawn_workers(Pool, WorkerFn, N, Acc) ->
         false -> tp_spawn_workers(Pool, WorkerFn, al_wrap((N - 1)), al_cons(tp_spawn_worker(Pool, WorkerFn), Acc))
     end.
 
+%% Keep only non-expired pending tasks in FIFO order, counting how many survive.
+% local
+% -spec tp_filter_live(list(tppending(A, R)), integer(), list(tppending(A, R)), integer()) -> {list(tppending(A, R)), integer()}.
+tp_filter_live(Xs, Now, Acc, N) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> al_cons(lists:reverse(Acc), N);
+        false ->
+            Task = al_car(Xs),
+            Dl = tppending_deadline(Task),
+            case ((Dl > 0) andalso (Now > Dl)) of
+                true -> tp_filter_live(al_cdr(Xs), Now, Acc, N);
+                false -> tp_filter_live(al_cdr(Xs), Now, al_cons(Task, Acc), al_wrap((N + 1)))
+            end
+    end.
+
+%% Purge expired entries from both pending lists before enforcing max-pend so dead tasks cannot cause TpFull.
+% local
+% -spec tp_purge_expired(tpstate(A, R), integer()) -> tpstate(A, R).
+tp_purge_expired(St, Now) ->
+    All = (tpstate_front(St) ++ lists:reverse(tpstate_back(St))),
+    Kept = tp_filter_live(All, Now, nil, 0),
+    upd_tpstate(St, [a__front(al_car(Kept)), a__back(nil), a__npend(al_cdr(Kept))]).
+
 %% Pop the next pending task whose caller has not given up, dropping expired ones; returns
 %% (pair task-or-nil state).
 % local
@@ -725,25 +824,35 @@ tp_pool_loop(PoolSelf, WorkerFn, St) ->
     Idle = tpstate_idle(St),
     Busy = tpstate_busy(St),
     receive
-        {tpsubmit, Ref, Caller, Arg, Dl} -> case (not (Idle =:= nil orelse Idle =:= [])) of
-            true -> W = al_car(Idle),
-            (W ! {tpruntask, Ref, Caller, Arg}),
-            tp_pool_loop(
-                PoolSelf,
-                WorkerFn,
-                upd_tpstate(St, [a__idle(al_cdr(Idle)), a__busy(al_put(Busy, W, make_tpinflight(Ref, Caller)))])
-            );
-            false -> case (tpstate_npend(St) >= tpstate_max_pend(St)) of
-                true -> (Caller ! {tpfull, Ref}),
-                tp_pool_loop(PoolSelf, WorkerFn, St);
-                false -> tp_pool_loop(
+        {tpsubmit, Ref, Caller, Arg, Dl} -> Now = sys_time_ns(),
+        case ((Dl > 0) andalso (Now > Dl)) of
+            true -> tp_pool_loop(PoolSelf, WorkerFn, St);
+            false -> case (not (Idle =:= nil orelse Idle =:= [])) of
+                true -> W = al_car(Idle),
+                (W ! {tpruntask, Ref, Caller, Arg}),
+                tp_pool_loop(
                     PoolSelf,
                     WorkerFn,
-                    upd_tpstate(
-                        St,
-                        [a__back(al_cons(make_tppending(Ref, Caller, Arg, Dl), tpstate_back(St))), a__npend(al_wrap((tpstate_npend(St) + 1)))]
-                    )
-                )
+                    upd_tpstate(St, [a__idle(al_cdr(Idle)), a__busy(al_put(Busy, W, make_tpinflight(Ref, Caller)))])
+                );
+                false -> St1 = case (tpstate_npend(St) >= tpstate_max_pend(St)) of
+                    true -> tp_purge_expired(St, Now);
+                    false -> St
+                end,
+                case (tpstate_npend(St1) >= tpstate_max_pend(St1)) of
+                    true ->
+                        (Caller ! {tpfull, Ref}),
+                        tp_pool_loop(PoolSelf, WorkerFn, St1);
+                    false ->
+                        tp_pool_loop(
+                            PoolSelf,
+                            WorkerFn,
+                            upd_tpstate(
+                                St1,
+                                [a__back(al_cons(make_tppending(Ref, Caller, Arg, Dl), tpstate_back(St1))), a__npend(al_wrap((tpstate_npend(St1) + 1)))]
+                            )
+                        )
+                end
             end
         end;
         {tpdone, Ref_1, Caller_1, Result, WorkerPid} -> case (maps:is_key(WorkerPid, Busy) andalso
@@ -822,25 +931,78 @@ tp_flush_stale() ->
         true
     end.
 
-%% Submit a serializable argument and block until result, worker crash, full queue, or timeout
+%% Wait in a task-pool submit proxy for the pool reply, pool exit (link/monitor), or timeout.
+% local
+% !caps: (!io !actors)
+% -spec tp_proxy_wait(pid(), integer(), integer(), integer()) -> taskpoolreply(R).
+tp_proxy_wait(Pool, Ref, Mref, TimeoutMs) ->
+    recv_match_opt(
+        TimeoutMs,
+        TimeoutMs,
+        {tperror, Ref},
+        [({tpresult, r2, result})(':when', (r2 =:= Ref), {tpresult, Ref, result}), ({tperror, r2})(':when', (r2 =:= Ref), {tperror, Ref}), ({tpfull, r2})(':when', (r2 =:= Ref), {tpfull, Ref}), ([exit, p, '_'])(':when', (p =:= Pool), {tperror, Ref}), ([':down', mr, '_', '_'])(':when', ((Mref > 0) andalso (mr =:= Mref)), {tperror, Ref})]
+    ).
+
+%% One-shot submit proxy: watches pool via a removable link (or remote monitor) so a dead or
+%% crashing pool fast-fails even with timeout-ms < 0 without leaking monitors on the pool.
+% local
+% !caps: (!io !actors)
+% -spec tp_submit_proxy(pid(), A, integer(), integer(), pid(), integer()) -> atom().
+tp_submit_proxy(Pool, Arg, Ref, Dl, Caller, TimeoutMs) ->
+    acr_supervisor:trap_exit(true),
+    acr_supervisor:link(Pool),
+    Me = self(),
+    Mref = receive
+        [exit, P, Why] when ((P =:= Pool) andalso (Why =:= noproc)) -> M = erlang:monitor(process, Pool),
+        case is_number(M) of
+            true -> al_wrap((M + 0));
+            false -> -1
+        end
+    after 0 ->
+        0
+    end,
+    case (Mref < 0) of
+        true ->
+            (Caller ! {tperror, Ref}),
+            noproc;
+        false ->
+            (Pool ! {tpsubmit, Ref, Me, Arg, Dl}),
+            Rep = tp_proxy_wait(Pool, Ref, Mref, TimeoutMs),
+            case (Mref > 0) of
+                true -> otp_demonitor(Mref);
+                false -> acr_supervisor:unlink(Pool)
+            end,
+            (Caller ! Rep),
+            done
+    end.
+
+%% Submit a serializable argument and block until result, worker/pool crash, full queue, or timeout
 %% (nil for all failures); a task still queued at its deadline is dropped unexecuted.
 % !caps: (!io !actors)
 % -spec task_pool_submit(pid(), A, integer()) -> R | nil.
 task_pool_submit(Pool, Arg, TimeoutMs) ->
-    tp_flush_stale(),
-    Me = self(),
-    Ref = sys_time_ns(),
-    Dl = case (TimeoutMs < 0) of
-        true -> 0;
-        false -> al_wrap((Ref + al_wrap((TimeoutMs * 1000000))))
-    end,
-    (Pool ! {tpsubmit, Ref, Me, Arg, Dl}),
-    recv_match_opt(
-        TimeoutMs,
-        TimeoutMs,
-        nil,
-        [({tpresult, r2, result})(':when', (r2 =:= Ref), result), ({tperror, r2})(':when', (r2 =:= Ref), nil), ({tpfull, r2})(':when', (r2 =:= Ref), nil)]
-    ).
+    case (not al_truthy(a___acr_rt_pid_alive(Pool))) of
+        true -> nil;
+        false ->
+            tp_flush_stale(),
+            Me = self(),
+            Ref = otp_fresh_ref(),
+            Tms = case (TimeoutMs < 0) of
+                true -> -1;
+                false -> otp_clamp_ms(TimeoutMs)
+            end,
+            Dl = case (Tms < 0) of
+                true -> 0;
+                false -> al_wrap((sys_time_ns() + al_wrap((Tms * 1000000))))
+            end,
+            _P = spawn(fun() -> al_apply(fun() -> tp_submit_proxy(Pool, Arg, Ref, Dl, Me, Tms) end, nil) end),
+            recv_match_opt(
+                Tms,
+                al_wrap((Tms + 2000)),
+                nil,
+                [({tpresult, r2, result})(':when', (r2 =:= Ref), result), ({tperror, r2})(':when', (r2 =:= Ref), nil), ({tpfull, r2})(':when', (r2 =:= Ref), nil)]
+            )
+    end.
 
 %% Stop the task pool: queued and in-flight callers get TpError, then all workers stop.
 % !caps: !actors
@@ -1036,17 +1198,33 @@ pubsub_unsubscribe(Ps, Topic, Subscriber) ->
 pubsub_publish(Ps, Topic, Msg) ->
     (Ps ! {pspublish, Topic, Msg}).
 
+%% Discard pub-sub stop replies left over from earlier timed-out calls.
+% local
+% !caps: !actors
+% -spec ps_flush_stale() -> boolean().
+ps_flush_stale() ->
+    receive
+        {pubsubstopped, _} -> ps_flush_stale()
+    after 0 ->
+        true
+    end.
+
 %% Request broker shutdown and wait for its acknowledgment, preserving unrelated caller messages.
 % !caps: (!io !actors)
 % -spec pubsub_stop(pid()) -> boolean().
 pubsub_stop(Ps) ->
-    Me = self(),
-    Ref = sys_time_ns(),
-    (Ps ! {psstop, Ref, Me}),
-    receive
-        {pubsubstopped, R2} when (R2 =:= Ref) -> true
-    after 5000 ->
-        nil
+    case (not al_truthy(a___acr_rt_pid_alive(Ps))) of
+        true -> nil;
+        false ->
+            ps_flush_stale(),
+            Me = self(),
+            Ref = otp_fresh_ref(),
+            (Ps ! {psstop, Ref, Me}),
+            receive
+                {pubsubstopped, R2} when (R2 =:= Ref) -> true
+            after 5000 ->
+                nil
+            end
     end.
 
 %% Alien semantics helpers
@@ -1098,6 +1276,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 

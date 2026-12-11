@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 19 fns, 0 structs | 7 effectful]
+// [Alien pure view (rust) | 21 fns, 0 structs | 7 effectful]
 // effects: sys-exec=1, xa-jit-call=1, spawn=1, pmap=1, io=5
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -649,7 +649,7 @@ fn xae_dispatch_builtin_go(bname: Val, arg_vals: Val, genv: Val) -> Val {
     } else if __xar_case_k == sym("sys-wall-seconds") {
         (xae_b_sys_wall_seconds(arg_vals, genv), genv)
     } else if __xar_case_k == sym("xa-jit-call") {
-        (xae_b_xa_jit_call(arg_vals, genv), genv)
+        (xae_b_xa_jit_call(arg_vals, genv), (if al_eq(al_at(genv, 17), sym("plain-maps")) { map_put(genv, 17, None) } else { genv }))
     } else if __xar_case_k == sym("pmap") {
         xae_b_pmap(arg_vals, genv)
     } else if __xar_case_k == sym("xa-try") {
@@ -694,6 +694,64 @@ pub fn xae_reg_builtins(m: XaeSymMap, specs: XaeSymList) -> XaeSymMap {
 }
 
 /// Constructs a fresh full evaluator genv populated with all 115+ builtins and child-actor flag.
+/// Populates a symbol-to-integer dispatch table from a static alternating `#(sym code ...)` vector.
+// local
+fn xae_put_sym_codes(v: Vec<Val>, i: i64, n: i64, m: HashMap<Symbol, i64>) -> HashMap<Symbol, i64> {
+    if (i >= n) {
+        m
+    } else {
+        xae_put_sym_codes(v, al_wrap((i + 2)), n, map_put(m, al_at(v, i), al_at(v, al_wrap((i + 1)))))
+    }
+}
+
+/// Builds the O(1) symbol-to-opcode map stored in `genv` slot 19 for `xae-eval-special-d`.
+// local
+fn xae_make_special_map() -> HashMap<Symbol, i64> {
+    let v = cons(sym("byte"), cons(1, cons(sym("mod"), cons(2, cons(sym("*"), cons(3, cons(sym("<"), cons(4, cons(sym(">"), cons(5, cons(sym("<="), cons(6, cons(sym(">="), cons(7, cons(sym("cadr"), cons(8, cons(sym("cddr"), cons(9, cons(sym("nth"), cons(10, cons(sym("numberp"), cons(11, cons(sym("symbolp"), cons(12, cons(sym("pairp"), cons(13, cons(sym("stringp"), cons(14, cons(sym("equal"), cons(15, cons(sym("map-get"), cons(16, cons(sym("get"), cons(16, cons(sym("map-put"), cons(17, cons(sym("fx*"), cons(18, cons(sym("list"), cons(19, cons(sym("null"), cons(20, cons(sym("not"), cons(20, cons(sym("eq"), cons(21, cons(sym("funcall"), cons(22, cons(sym("apply"), cons(23, cons(sym("f64+"), cons(24, cons(sym("f64-"), cons(25, cons(sym("fx>"), cons(26, cons(sym("fx<="), cons(27, cons(sym("fx>="), cons(28, cons(sym("quote"), cons(29, cons(sym("ffi-callback"), cons(30, cons(sym("par-let"), cons(31, cons(sym("values"), cons(32, cons(sym("mv-let"), cons(33, cons(sym("bind"), cons(33, cons(sym("progn"), cons(34, cons(sym("with-arena"), cons(35, cons(sym("and"), cons(36, cons(sym("or"), cons(37, cons(sym("cond"), cons(38, cons(sym("case"), cons(39, cons(sym("lambda"), cons(40, cons(sym("let*"), cons(41, cons(sym("future"), cons(42, cons(sym("quasiquote"), cons(43, cons(sym("unquote"), cons(44, cons(sym("unquote-splicing"), cons(45, cons(sym("->>"), cons(46, cons(sym("defvar"), cons(47, cons(sym("setq"), cons(47, cons(sym("while"), cons(47, cons(sym("catch-return"), cons(48, cons(sym("return-val"), cons(49, cons(sym("export"), cons(50, cons(sym("defun"), cons(51, cons(sym("defun-local"), cons(51, cons(sym("def"), cons(51, cons(sym("def-"), cons(51, cons(sym("extern-c"), cons(51, cons(sym("export-c"), cons(51, cons(sym("defstruct"), cons(51, cons(sym("struct"), cons(51, cons(sym("data"), cons(51, cons(sym("trait"), cons(51, cons(sym("impl"), cons(51, cons(sym("pack-dyn"), cons(52, cons(sym("__xae_b_tcon_chk"), cons(53, cons(sym("__xae_b_ref_all"), cons(54, cons(sym("__xae_b_nt_ok_p"), cons(55, cons(sym("newtype"), cons(56, cons(sym("match"), cons(57, cons(sym("recv-match"), cons(58, cons(sym("if-some"), cons(59, cons(sym("when-some"), cons(59, cons(sym("if-match"), cons(60, cons(sym("when-match"), cons(60, cons(sym("module"), cons(61, cons(sym("import"), cons(62, vec![
+        63,
+        sym("__xae_b_vec"),
+        64,
+        sym("__xae_b_vecp"),
+        64,
+        sym("__xae_b_vec-len"),
+        64,
+        sym("__xae_b_vec-ref"),
+        64,
+        sym("__xae_b_vec-set"),
+        64,
+        sym("__xae_b_plain-vec-p"),
+        64,
+        sym("__xae_b_raw-f64-struct-p"),
+        64,
+        sym("__xae_b_raw-i64-struct-p"),
+        64,
+        sym("__xae_b_eq"),
+        64,
+        sym("__xae_b_fx="),
+        64,
+        sym("__xae_b_fx>="),
+        64,
+        sym("__xae_b_fx<"),
+        64,
+        sym("__xae_b_fx-"),
+        64,
+        sym("__xae_b_fx+"),
+        64,
+        sym("__xae_b_>="),
+        64,
+        sym("__xae_b_<"),
+        64,
+        sym("__xae_b_numberp"),
+        64,
+        sym("fxshl"),
+        65,
+        sym("fxshr"),
+        65
+    ]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+    xae_put_sym_codes(v, 0, v.len(), HashMap::new())
+}
+
+/// Constructs a fresh evaluator environment with all builtins, capability mask, and slot-19 special-form opcode map.
 pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
     let m0 = HashMap::new();
     let m1 = xae_reg_builtins(m0, vec![
@@ -1037,7 +1095,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         0,
         0,
         None,
-        xae_caps_all()
+        xae_caps_all(),
+        xae_make_special_map()
     ]
 }
 

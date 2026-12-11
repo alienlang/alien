@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 111 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 113 fns, 0 structs | 30 effectful]
 -module(alien_mod).
 -export([xae_depth_limit_p/2, xae_sync_depth/2, xae_unsync_depth/3, xae_eval_nt_raw_d/4, xae_eval_nt_raw/3, xae_eval_nt/3, xae_apply_nt/3, xae_apply_task/3, xae_apply_task_nt/3, xae_eval_seq_d/4, xae_eval_args_loop_d/5, xae_extract_bind_lhs/1, xae_eval_let_bnds_d/7, xae_eval_letstar_bnds_d/4, xae_bind_mv_vars/3, xae_case_match_list/2, xae_case_check_datums/1, xae_case_proper_p/1, xae_case_float_key_p/1, xae_cond_default_p/3, xae_eval_par_let_bnds_d/4, xae_eval_catch/3, xae_eval_with_arena_d/4, xae_bind_params_loop/5, xae_pack_rest_args_loop/5, xae_pack_rest_args/3, xae_large_apply_builtin_p/1, xae_callee_apply_name/1, xae_raise_apply_limit/1, xae_walk_apply_tail/3, xae_walk_apply_tail_unbounded/2, xae_flatten_apply_args/4, xae_check_contract_list/5, xae_check_decreases_list/4, xae_bind_params_fast/4, xae_apply_tail/3, xae_match_list_elems/4, xae_match_vec_elems/6, xae_match_or_pats/4, xae_struct_lookup/2, xae_dvar_lookup/2, xae_is_adt_variant_sym_p/2, xae_is_adt_match_p/2, xae_norm_top_pat/2, xae_match_pat/4, xae_pat_check_dups_list/3, xae_pat_check_dups_or/4, xae_pat_check_dups/3, xae_pat_or_vars/3, xae_pat_or_vars_list/3, xae_var_keys_in_p/2, xae_pat_check_or_alts/3, xae_pat_check_ors/2, xae_pat_check_ors_list/2, xae_split_match_clause/1, xae_validate_match_clauses/4, xae_eval_match_clauses_d/6, xae_known_type_sym_p/1, xae_atomic_type_sym_p/1, xae_user_type_name_clash_p/1, xae_type_fbip_base_p/1, xae_sym_bang_p/1, xae_type_has_top_bang_p/1, xae_fn_eff_sym_shape_p/1, xae_fn_eff_list_shape_p/1, xae_fn_eff_shape_p/1, xae_validate_fn_eff_shape/1, xae_validate_fn_eff_list/2, xae_validate_fn_eff/2, xae_check_bang_type/1, xae_validate_type_expr_list/2, xae_validate_type_expr_bangs_in/3, xae_validate_type_expr_bangs/1, xae_builtin_type_ctor_p/1, xae_vec_len_max/0, xae_vec_len_index_p/2, xae_vec_len_ok_p/1, xae_typed_vec_head_p/1, xae_typed_vec_pfx/1, xae_vec_len_form_p/3, xae_typed_vec_len_form_p/3, xae_eff_sym_shape_p/1, xae_eff_list_elems_shape_p/1, xae_eff_arg_shape_p/1, xae_eff_list_type_arg_p/2, xae_eff_list_shape_p/1, xae_tparam_is_eff_p/1, xae_eff_type_arg_p/2, xae_validate_targ_pos/7, xae_validate_targ_list_pos/7, xae_validate_targ_list_shape/1, xae_parse_tparams_loop/4, xae_parse_tcon_traits/5, xae_parse_tcon_entry/3, xae_parse_fn_tparams_loop/6, xae_parse_type_hdr/2, xae_def_hdr_name/1, xae_parse_fn_hdr/1]).
 
@@ -42,7 +42,7 @@ xae_unsync_depth(Genv, GSync, Ng) ->
 xae_eval_nt_raw_d(Expr, Lenv, Genv, D) ->
     case (is_list(Expr) andalso Expr =/= []) of
         true ->
-            case al_truthy(xae_depth_limit_p(D, Genv)) of
+            case al_truthy(xae_depth_limit_m(D, Genv)) of
                 true -> xae_raise("Maximum recursion depth exceeded");
                 false -> xae_eval_raw_d(Expr, Lenv, Genv, al_wrap((D + 1)))
             end;
@@ -55,23 +55,31 @@ xae_eval_nt_raw_d(Expr, Lenv, Genv, D) ->
 xae_eval_nt_raw(Expr, Lenv, Genv) ->
     xae_eval_nt_raw_d(Expr, Lenv, Genv, xae_genv_depth(Genv)).
 
-%% Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+%% Fast single-value non-tail evaluation threading unboxed depth `d`, with inline 2-frame lexical hit fast path.
 % local
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_nt_d(any(), any(), any(), integer()) -> any().
 xae_eval_nt_d(Expr, Lenv, Genv, D) ->
     case is_atom(Expr) of
-        true -> V = xae_env_lookup(Expr, Lenv, Genv),
-        {values, case al_truthy(functionp(V)) of
+        true -> case ((is_list(Lenv) andalso Lenv =/= []) andalso (al_car(al_car(Lenv)) =:= Expr)) of
+            true -> {values, al_cdr(al_car(Lenv)), Genv};
+            false -> case ((is_list(Lenv) andalso Lenv =/= []) andalso
+                al_pairp(al_cdr(Lenv)) andalso
+                (al_car(al_car(al_cdr(Lenv))) =:= Expr)) of
+                true -> {values, al_cdr(al_car(al_cdr(Lenv))), Genv};
+                false -> V = xae_env_lookup(Expr, Lenv, Genv),
+                {values, case al_truthy(functionp(V)) of
     true -> xae_chk_not_trait_value(Expr, V);
     false -> V
-end, Genv};
+end, Genv}
+            end
+        end;
         false -> case (is_list(Expr) andalso Expr =/= []) of
-            true -> case al_truthy(xae_depth_limit_p(D, Genv)) of
+            true -> case al_truthy(xae_depth_limit_m(D, Genv)) of
                 true -> xae_raise("Maximum recursion depth exceeded");
                 false ->
                     {values, V_1, Ng} = xae_eval_raw_d(Expr, Lenv, Genv, al_wrap((D + 1))),
-                    {values, xae_single(V_1), Ng}
+                    {values, xae_single_m(V_1), Ng}
             end;
             false -> {values, Expr, Genv}
         end
@@ -204,46 +212,80 @@ xae_eval_let_bnds_d(Bnds, Lenv, Genv, D, BodyEnv, Seen, Who) ->
         true -> {values, BodyEnv, Genv};
         false -> case (is_list(Bnds) andalso Bnds =/= []) of
             true -> B = al_car(Bnds),
-            Vsym = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+            Rest = al_cdr(Bnds),
+            case ((Seen =:= nil orelse Seen =:= []) andalso
+                (Rest =:= nil orelse Rest =:= []) andalso
+                (is_list(B) andalso B =/= []) andalso
+                is_atom(al_car(B)) andalso
+                (not al_null(al_car(B))) andalso
+                al_pairp(al_cdr(B)) andalso
+                al_null(al_cdr(al_cdr(B)))) of
                 true ->
-                    case is_atom(al_car(B)) of
+                    Vsym = al_car(B),
+                    {values, V, Ng0} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
+                    {values, al_cons(al_cons(Vsym, V), BodyEnv), xae_genv_mark_hot_if(Vsym, Ng0)};
+                false ->
+                    Lhs = case (is_list(B) andalso B =/= []) of
                         true -> al_car(B);
-                        false -> xae_t21a_extract_bind_lhs(al_car(B), xae_genv_structs(Genv))
-                    end;
-                false -> nil
-            end,
-            case (not (Vsym =:= nil orelse Vsym =:= [])) of
-                true ->
-                    Key = string:lowercase(al_str(Vsym)),
-                    case (al_truthy(Seen) andalso maps:is_key(Key, Seen)) of
-                        true -> xae_raise(("Duplicate binding " ++ al_str(Vsym) ++ " in " ++ Who));
-                        false ->
-                            {values, V, Ng0} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
-                            Rest = al_cdr(Bnds),
-                            Ng1 = xae_genv_mark_hot_if(Vsym, Ng0),
-                            NextEnv = al_cons(al_cons(Vsym, V), BodyEnv),
-                            {values, _Ok, Ng} = xae_t12_check_typed_binder(al_car(B), al_cons(al_cons(Vsym, V), Lenv), Ng1, Who),
-                            case (Rest =:= nil orelse Rest =:= []) of
-                                true -> {values, NextEnv, Ng};
+                        false -> nil
+                    end,
+                    Vsym_1 = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)) andalso al_null(al_cdr(al_cdr(B)))) of
+                        true ->
+                            case is_atom(Lhs) of
+                                true -> Lhs;
+                                false -> xae_t21a_extract_bind_lhs(Lhs, xae_genv_structs(Genv))
+                            end;
+                        false -> nil
+                    end,
+                    case (not (Vsym_1 =:= nil orelse Vsym_1 =:= [])) of
+                        true ->
+                            Key = string:lowercase(al_str(Vsym_1)),
+                            case (al_truthy(Seen) andalso maps:is_key(Key, Seen)) of
+                                true -> xae_raise(("Duplicate binding " ++ al_str(Vsym_1) ++ " in " ++ Who));
                                 false ->
-                                    xae_eval_let_bnds_d(
-                                        Rest,
-                                        Lenv,
-                                        Ng,
-                                        D,
-                                        NextEnv,
-                                        al_put(case Seen of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> #{} end, Key, true),
-                                        Who
-                                    )
-                            end
-                    end;
-                false -> xae_raise(("Invalid " ++ Who ++ " binding: " ++ xae_format_sexp(B)))
+                                    {values, V_1, Ng0_1} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
+                                    Ng1 = xae_genv_mark_hot_if(Vsym_1, Ng0_1),
+                                    NextEnv = al_cons(al_cons(Vsym_1, V_1), BodyEnv),
+                                    case is_atom(Lhs) of
+                                        true ->
+                                            case (Rest =:= nil orelse Rest =:= []) of
+                                                true -> {values, NextEnv, Ng1};
+                                                false ->
+                                                    xae_eval_let_bnds_d(
+                                                        Rest,
+                                                        Lenv,
+                                                        Ng1,
+                                                        D,
+                                                        NextEnv,
+                                                        al_put(case Seen of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> #{} end, Key, true),
+                                                        Who
+                                                    )
+                                            end;
+                                        false ->
+                                            {values, _Ok, Ng} = xae_t12_check_typed_binder(Lhs, al_cons(al_cons(Vsym_1, V_1), Lenv), Ng1, Who),
+                                            case (Rest =:= nil orelse Rest =:= []) of
+                                                true -> {values, NextEnv, Ng};
+                                                false ->
+                                                    xae_eval_let_bnds_d(
+                                                        Rest,
+                                                        Lenv,
+                                                        Ng,
+                                                        D,
+                                                        NextEnv,
+                                                        al_put(case Seen of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> #{} end, Key, true),
+                                                        Who
+                                                    )
+                                            end
+                                    end
+                            end;
+                        false -> xae_raise(("Invalid " ++ Who ++ " binding: " ++ xae_format_sexp(B)))
+                    end
             end;
             false -> xae_raise(("Malformed " ++ Who ++ " bindings list"))
         end
     end.
 
-%% Evaluates sequential let* bindings left-to-right, extending the lexical environment after each initializer.
+%% Evaluates sequential let* bindings left-to-right, fast-pathing plain untyped symbol binders.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_eval_letstar_bnds_d(any(), any(), any(), integer()) -> any().
 xae_eval_letstar_bnds_d(Bnds, Lenv, Genv, D) ->
@@ -263,8 +305,12 @@ xae_eval_letstar_bnds_d(Bnds, Lenv, Genv, D) ->
                             {values, V, Ng0} = xae_eval_nt_d(al_car(al_cdr(B)), Lenv, Genv, D),
                             Nlenv = al_cons(al_cons(Vsym, V), Lenv),
                             Ng1 = xae_genv_mark_hot_if(Vsym, Ng0),
-                            {values, _Ok, Ng2} = xae_t12_check_typed_binder(Lhs, Nlenv, Ng1, "let*"),
-                            xae_eval_letstar_bnds_d(al_cdr(Bnds), Nlenv, Ng2, D);
+                            case is_atom(Lhs) of
+                                true -> xae_eval_letstar_bnds_d(al_cdr(Bnds), Nlenv, Ng1, D);
+                                false ->
+                                    {values, _Ok, Ng2} = xae_t12_check_typed_binder(Lhs, Nlenv, Ng1, "let*"),
+                                    xae_eval_letstar_bnds_d(al_cdr(Bnds), Nlenv, Ng2, D)
+                            end;
                         false -> xae_raise(("Invalid let* binding: " ++ xae_format_sexp(B)))
                     end;
                 false -> xae_raise(("Invalid let* binding: " ++ xae_format_sexp(B)))
@@ -655,13 +701,30 @@ xae_dispatch_builtin_d(Bname, ArgVals, Genv, D) ->
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_apply_clo_caps_d(any(), any(), any(), integer()) -> any().
 xae_apply_clo_caps_d(Desc, ArgVals, Genv, D) ->
-    Ctx = xae_genv_caps(Genv),
-    Nctx = xae_caps_narrow(Ctx, xae_caps_resolve(al_vec_get_or(Desc, 13, -1), ArgVals, Genv)),
-    case (Nctx =:= Ctx) of
+    Dc = case (al_len(Desc) > 13) of
+        true -> al_at(Desc, 13);
+        false -> -1
+    end,
+    case (al_truthy(fixnump(Dc)) andalso (Dc < 0)) of
         true -> xae_apply_clo_d(Desc, ArgVals, Genv, D);
         false ->
-            {values, Res, Ng} = xae_apply_clo_d(Desc, ArgVals, xae_genv_with_caps(Genv, Nctx), D),
-            {values, Res, xae_genv_with_caps(Ng, Ctx)}
+            Ctx = case (al_len(Genv) > 18) of
+                true -> al_at(Genv, 18);
+                false -> 767
+            end,
+            Nctx = xae_caps_narrow(
+                Ctx,
+                case al_truthy(fixnump(Dc)) of
+                    true -> Dc;
+                    false -> xae_caps_resolve(Dc, ArgVals, Genv)
+                end
+            ),
+            case (Nctx =:= Ctx) of
+                true -> xae_apply_clo_d(Desc, ArgVals, Genv, D);
+                false ->
+                    {values, Res, Ng} = xae_apply_clo_d(Desc, ArgVals, al_put(Genv, 18, Nctx), D),
+                    {values, Res, al_put(Ng, 18, Ctx)}
+            end
     end.
 
 %% Tail-applies a decoded callable descriptor `desc` with explicit unboxed depth `d`.
@@ -675,7 +738,7 @@ xae_apply_desc_d(Desc, ArgVals, Genv, D) ->
         false -> xae_apply_desc_other_d(Kind, Desc, ArgVals, Genv, D)
     end.
 
-%% Applies an interpreted closure: binds parameters, runs guards and contracts, then evaluates the body.
+%% Applies an interpreted closure: fast-paths untyped and plain-typed same-env defs before general guards/contracts.
 % local
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_apply_clo_d(any(), any(), any(), integer()) -> any().
@@ -686,16 +749,21 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
     Cgenv = al_at(Desc, 4),
     Cname = al_at(Desc, 5),
     Flags = al_at(Desc, 11),
-    SameEnv = (xae_genv_id(Cgenv) =:= xae_genv_id(Genv)),
+    SameEnv = (al_at(Cgenv, 7) =:= al_at(Genv, 7)),
     case ((Flags =:= 0) andalso al_truthy(SameEnv)) of
-        true ->
-            CallLenv = xae_bind_params_fast(Params, ArgVals, Clenv, Cname),
-            case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
-                true -> xae_eval_raw_d(al_car(Body), CallLenv, Genv, D);
-                false -> xae_eval_seq_d(Body, CallLenv, Genv, D)
-            end;
-        false ->
-            Reqs = al_at(Desc, 6),
+        true -> CallLenv = xae_bind_params_fast(Params, ArgVals, Clenv, Cname),
+        case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
+            true -> xae_eval_raw_d(al_car(Body), CallLenv, Genv, D);
+            false -> xae_eval_seq_d(Body, CallLenv, Genv, D)
+        end;
+        false -> case (al_truthy(SameEnv) andalso ((Flags band -135) =:= 0)) of
+            true -> CallLenv_1 = xae_bind_params_fast(Params, ArgVals, Clenv, Cname),
+            case (not ((Flags band 2) =:= 0)) of
+                true -> xae_check_ptypes(al_at(Desc, 9), ArgVals, al_at(Genv, 5), Cname);
+                false -> nil
+            end,
+            xae_call_typed_body_d(Body, CallLenv_1, Genv, Flags, al_at(Desc, 10), Cname, D);
+            false -> Reqs = al_at(Desc, 6),
             Ens = al_at(Desc, 7),
             Decs = al_at(Desc, 8),
             Ptypes = al_at(Desc, 9),
@@ -717,28 +785,32 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
                         xae_genv_caps(Genv)
                     )
             end,
-            UseGenv = case ((not ((Flags band 32) =:= 0)) andalso (xae_genv_hot_redef(UseGenv0) =:= 0)) of
+            UseGenv = case ((not ((Flags band 32) =:= 0)) andalso (al_at(UseGenv0, 16) =:= 0)) of
                 true -> al_put(UseGenv0, 16, 1);
                 false -> UseGenv0
             end,
             ChkCtr = xae_genv_ctr(UseGenv),
             HasRt = (not ((Flags band 4) =:= 0)),
+            HasLg = (not ((Flags band 64) =:= 0)),
             EffArgs = case ((Flags band 16) =:= 0) of
                 true -> ArgVals;
                 false -> xae_pack_rest_args(ArgVals, al_at(Desc, 12), Cname)
             end,
-            CallLenv_1 = xae_bind_params_fast(Params, EffArgs, Clenv, Cname),
+            CallLenv_2 = xae_bind_params_fast(Params, EffArgs, Clenv, Cname),
             _Ptchk = case (not ((Flags band 2) =:= 0)) of
                 true ->
                     case ((Flags band 8) =:= 0) of
                         true ->
-                            xae_check_ptypes(Ptypes, EffArgs, xae_genv_structs(UseGenv), Cname),
-                            xae_t21_check_entry_guards(Ptypes, RawRt, EffArgs, Cname);
-                        false -> xae_check_lam_ptypes(Params, Ptypes, EffArgs, xae_genv_structs(UseGenv))
+                            xae_check_ptypes(Ptypes, EffArgs, al_at(UseGenv, 5), Cname),
+                            case al_truthy(HasLg) of
+                                true -> xae_t21_check_entry_guards(Ptypes, RawRt, EffArgs, Cname);
+                                false -> true
+                            end;
+                        false -> xae_check_lam_ptypes(Params, Ptypes, EffArgs, al_at(UseGenv, 5))
                     end;
                 false -> nil
             end,
-            Rt = case (al_truthy(HasRt) andalso ((Flags band 8) =:= 0)) of
+            Rt = case (al_truthy(HasRt) andalso al_truthy(HasLg) andalso ((Flags band 8) =:= 0)) of
                 true -> xae_t21_rt_lenvar(RawRt, Ptypes, EffArgs);
                 false -> RawRt
             end,
@@ -746,18 +818,18 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
                 al_truthy(SameEnv)) of
                 true ->
                     case al_truthy(HasRt) of
-                        true -> xae_eval_seq_rt_d(Body, CallLenv_1, UseGenv, Rt, Cname, D);
-                        false -> xae_eval_seq_d(Body, CallLenv_1, UseGenv, D)
+                        true -> xae_eval_seq_rt_d(Body, CallLenv_2, UseGenv, Rt, Cname, D);
+                        false -> xae_eval_seq_d(Body, CallLenv_2, UseGenv, D)
                     end;
                 false ->
                     GSync = xae_sync_depth(UseGenv, D),
                     {values, _Rq, Ng1} = case ((Reqs =:= nil orelse Reqs =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
                         true -> {values, true, GSync};
-                        false -> xae_check_contract_list(Reqs, CallLenv_1, GSync, "requires", Cname)
+                        false -> xae_check_contract_list(Reqs, CallLenv_2, GSync, "requires", Cname)
                     end,
                     {values, _Dc, Ng2} = case ((Decs =:= nil orelse Decs =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
                         true -> {values, true, Ng1};
-                        false -> xae_check_decreases_list(Decs, CallLenv_1, Ng1, Cname)
+                        false -> xae_check_decreases_list(Decs, CallLenv_2, Ng1, Cname)
                     end,
                     case ((Ens =:= nil orelse Ens =:= []) orelse (ChkCtr =:= nil orelse ChkCtr =:= [])) of
                         true ->
@@ -765,22 +837,22 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
                                 true ->
                                     Ng2u = xae_unsync_depth(UseGenv, GSync, Ng2),
                                     case al_truthy(HasRt) of
-                                        true -> xae_eval_seq_rt_d(Body, CallLenv_1, Ng2u, Rt, Cname, D);
-                                        false -> xae_eval_seq_d(Body, CallLenv_1, Ng2u, D)
+                                        true -> xae_eval_seq_rt_d(Body, CallLenv_2, Ng2u, Rt, Cname, D);
+                                        false -> xae_eval_seq_d(Body, CallLenv_2, Ng2u, D)
                                     end;
                                 false ->
                                     {values, Res, _Ng3} = case al_truthy(HasRt) of
-                                        true -> xae_eval_seq_rt_d(Body, CallLenv_1, Ng2, Rt, Cname, D);
-                                        false -> xae_eval_seq_d(Body, CallLenv_1, Ng2, D)
+                                        true -> xae_eval_seq_rt_d(Body, CallLenv_2, Ng2, Rt, Cname, D);
+                                        false -> xae_eval_seq_d(Body, CallLenv_2, Ng2, D)
                                     end,
                                     {values, Res, Genv}
                             end;
                         false ->
                             {values, Res_1, Ng3} = case al_truthy(HasRt) of
-                                true -> xae_eval_seq_rt_d(Body, CallLenv_1, Ng2, Rt, Cname, D);
-                                false -> xae_eval_seq_d(Body, CallLenv_1, Ng2, D)
+                                true -> xae_eval_seq_rt_d(Body, CallLenv_2, Ng2, Rt, Cname, D);
+                                false -> xae_eval_seq_d(Body, CallLenv_2, Ng2, D)
                             end,
-                            EnsLenv = xae_t12_bind_ens_results(Res_1, CallLenv_1),
+                            EnsLenv = xae_t12_bind_ens_results(Res_1, CallLenv_2),
                             {values, _En, Ng4} = xae_check_contract_list(Ens, EnsLenv, Ng3, "ensures", Cname),
                             {values, Res_1, case al_truthy(SameEnv) of
     true -> xae_unsync_depth(UseGenv, GSync, Ng4);
@@ -788,6 +860,7 @@ xae_apply_clo_d(Desc, ArgVals, Genv, D) ->
 end}
                     end
             end
+        end
     end.
 
 %% Tail-applies a builtin, raw constructor or trait dispatcher descriptor.
@@ -850,8 +923,11 @@ xae_apply_desc_other_d(Kind, Desc, ArgVals, Genv, D) ->
                 case (not (N =:= Ar)) of
                     true -> xae_raise(("Type error: trait method " ++ M ++ " expects " ++ al_str(Ar) ++ " arguments"));
                     false ->
-                        Smap_1 = xae_genv_structs(Genv),
-                        Trec = xae_lookup_trait(Tr, Smap_1),
+                        Smap_1 = al_at(Genv, 5),
+                        Trec = maps:get(case (al_len(Desc) > 5) of
+    true -> al_at(Desc, 5);
+    false -> xae_trait_key(Tr)
+end, Smap_1, nil),
                         case ((Self =:= 0) andalso
                             (is_list(ArgVals) andalso ArgVals =/= []) andalso
                             al_truthy(xae_t18b_dyn_val_p(al_car(ArgVals)))) of
@@ -859,7 +935,7 @@ xae_apply_desc_other_d(Kind, Desc, ArgVals, Genv, D) ->
                             false -> case ((not (Trec =:= nil orelse Trec =:= [])) andalso al_truthy(xae_t15_mp_trait_p(Trec))) of
                                 true -> xae_t15_disp_mp(Trec, Tr, M, ArgVals, Smap_1, Genv, D);
                                 false -> Sv = al_nth(Self, ArgVals),
-                                Rty = xae_trait_disp_key(Tr, M, Self, ArgVals, Smap_1),
+                                Rty = xae_trait_disp_key_trec(Trec, Tr, M, Self, ArgVals, Smap_1),
                                 Ty = case (Rty =:= nil orelse Rty =:= []) of
                                     true -> xae_trait_val_tyname(Sv, Smap_1);
                                     false -> Rty
@@ -871,14 +947,18 @@ xae_apply_desc_other_d(Kind, Desc, ArgVals, Genv, D) ->
                                 case (Impl =:= nil orelse Impl =:= []) of
                                     true -> xae_raise(("Type error: type " ++ Ty ++ " does not implement trait " ++ Tr ++ " (calling trait method " ++ M ++ ")"));
                                     false ->
-                                        Fn = case al_null(maps:get(al_sym(M), Impl, nil)) of
+                                        Msym = case (al_len(Desc) > 6) of
+                                            true -> al_at(Desc, 6);
+                                            false -> al_sym(M)
+                                        end,
+                                        Fn = case al_null(maps:get(Msym, Impl, nil)) of
                                             true -> nil;
-                                            false -> maps:get(xae_impl_fn_sym(Tr, Ty, M), xae_genv_bindings(Genv), nil)
+                                            false -> maps:get(xae_impl_fn_sym(Tr, Ty, M), al_at(Genv, 0), nil)
                                         end,
                                         case (not al_truthy(functionp(Fn))) of
                                             true -> xae_raise(("Type error: impl of trait " ++ Tr ++ " for type " ++ Ty ++ " defines no method " ++ M));
                                             false ->
-                                                _At = xae_trait_chk_arg_tys(Tr, M, Ty, ArgVals, Smap_1),
+                                                _At = xae_trait_chk_arg_tys_trec(Trec, Tr, M, Ty, ArgVals, Smap_1),
                                                 xae_apply_tail_d(Fn, ArgVals, Genv, D)
                                         end
                                 end
@@ -981,7 +1061,121 @@ xae_call_plain_d(Desc, Args, Lenv, Genv, D) ->
         end
     end.
 
-%% Directly evaluates up to four arguments for a plain same-environment closure.
+%% Fast typed body entry for `xae-call-typed-d` avoiding genv slot-10 copies when bit 7 (`no-tc`) is set,
+%% hot builtins are unshadowed, and no enclosing tail-return check frame matches the current depth.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_call_typed_body_d(any(), any(), any(), integer(), any(), any(), integer()) -> any().
+xae_call_typed_body_d(Body, Frame, Genv, Flags, Rt, Cname, D) ->
+    case ((Flags band 4) =:= 0) of
+        true -> xae_call_plain_body(Body, Frame, Genv, D);
+        false -> case ((not ((Flags band 128) =:= 0)) andalso
+            (al_at(Genv, 16) =:= 0) andalso
+            al_truthy(begin
+                Cur = al_at(Genv, 10),
+                ((Cur =:= nil orelse Cur =:= []) orelse (not (al_car(Cur) =:= D)))
+            end)) of
+            true -> case al_truthy(xae_depth_limit_m(D, Genv)) of
+                true -> xae_raise("Maximum recursion depth exceeded");
+                false ->
+                    {values, Res, Ng} = case ((is_list(Body) andalso Body =/= []) andalso al_null(al_cdr(Body))) of
+                        true -> xae_eval_raw_d(al_car(Body), Frame, Genv, al_wrap((D + 1)));
+                        false -> xae_eval_seq_d(Body, Frame, Genv, al_wrap((D + 1)))
+                    end,
+                    {values, case ((Rt =:= 1) andalso al_truthy(fixnump(Res))) of
+    true -> Res;
+    false -> xae_check_rets([Rt], Res, al_at(Ng, 5), Cname)
+end, Ng}
+            end;
+            false -> xae_eval_seq_rt_d(Body, Frame, Genv, Rt, Cname, D)
+        end
+    end.
+
+%% Inline scalar parameter type check (0=any, 1=i64 fixnum) falling back to `xae-check-ptypes` for compound types or errors.
+% @macro
+xae_pt_ok_fast(Pt, V) ->
+    ['or', [eq, Pt, 0], ['and', [eq, Pt, 1], [fixnump, V]]].
+
+%% Directly evaluates 1..3 arguments for a plain-typed same-environment closure (flags in {2,4,6,130,132,134})
+%% without allocating an argument list or calling `xae-apply-clo-d`.
+% local
+% !caps: (!io !fs !net !exec !actors !jit !try)
+% -spec xae_call_typed_d(any(), any(), any(), any(), integer()) -> any().
+xae_call_typed_d(Desc, Args, Lenv, Genv, D) ->
+    Params = al_at(Desc, 1),
+    Body = al_at(Desc, 2),
+    Clenv = al_at(Desc, 3),
+    Cname = al_at(Desc, 5),
+    Pts = al_at(Desc, 9),
+    Rt = al_at(Desc, 10),
+    Flags = al_at(Desc, 11),
+    case ((Params =:= nil orelse Params =:= []) andalso (Args =:= nil orelse Args =:= [])) of
+        true -> xae_call_typed_body_d(Body, Clenv, Genv, Flags, Rt, Cname, D);
+        false -> case (not ((is_list(Params) andalso Params =/= []) andalso (is_list(Args) andalso Args =/= []))) of
+            true -> xae_eval_call_args_d(Desc, Args, Lenv, Genv, D);
+            false -> P1 = al_cdr(Params),
+            A1 = al_cdr(Args),
+            case ((P1 =:= nil orelse P1 =:= []) andalso (A1 =:= nil orelse A1 =:= [])) of
+                true -> {values, V0, Ng1} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                case ((not ((Flags band 2) =:= 0)) andalso
+                    (is_list(Pts) andalso Pts =/= []) andalso
+                    (not al_truthy(xae_pt_ok_fast(al_car(Pts), V0)))) of
+                    true -> xae_check_ptypes(Pts, [V0], al_at(Ng1, 5), Cname);
+                    false -> nil
+                end,
+                xae_call_typed_body_d(Body, al_cons(al_cons(al_car(Params), V0), Clenv), Ng1, Flags, Rt, Cname, D);
+                false -> case (not ((is_list(P1) andalso P1 =/= []) andalso (is_list(A1) andalso A1 =/= []))) of
+                    true -> xae_eval_call_args_d(Desc, Args, Lenv, Genv, D);
+                    false -> P2 = al_cdr(P1),
+                    A2 = al_cdr(A1),
+                    case ((P2 =:= nil orelse P2 =:= []) andalso (A2 =:= nil orelse A2 =:= [])) of
+                        true -> {values, V0_1, Ng1_1} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                        {values, V1, Ng2} = xae_eval_nt_d(al_car(A1), Lenv, Ng1_1, D),
+                        case ((not ((Flags band 2) =:= 0)) andalso
+                            (is_list(Pts) andalso Pts =/= []) andalso
+                            ((not al_truthy(xae_pt_ok_fast(al_car(Pts), V0_1))) orelse
+                                (al_pairp(al_cdr(Pts)) andalso (not al_truthy(xae_pt_ok_fast(al_car(al_cdr(Pts)), V1)))))) of
+                            true -> xae_check_ptypes(Pts, [V0_1, V1], al_at(Ng2, 5), Cname);
+                            false -> nil
+                        end,
+                        xae_call_typed_body_d(
+                            Body,
+                            [al_cons(al_car(P1), V1) | al_cons(al_cons(al_car(Params), V0_1), Clenv)],
+                            Ng2,
+                            Flags,
+                            Rt,
+                            Cname,
+                            D
+                        );
+                        false -> case ((is_list(P2) andalso P2 =/= []) andalso
+                            al_null(al_cdr(P2)) andalso
+                            (is_list(A2) andalso A2 =/= []) andalso
+                            al_null(al_cdr(A2))) of
+                            true -> {values, V0_2, Ng1_2} = xae_eval_nt_d(al_car(Args), Lenv, Genv, D),
+                            {values, V1_1, Ng2_1} = xae_eval_nt_d(al_car(A1), Lenv, Ng1_2, D),
+                            {values, V2, Ng3} = xae_eval_nt_d(al_car(A2), Lenv, Ng2_1, D),
+                            case (not ((Flags band 2) =:= 0)) of
+                                true -> xae_check_ptypes(Pts, [V0_2, V1_1, V2], al_at(Ng3, 5), Cname);
+                                false -> nil
+                            end,
+                            xae_call_typed_body_d(
+                                Body,
+                                [al_cons(al_car(P2), V2) | [al_cons(al_car(P1), V1_1) | al_cons(al_cons(al_car(Params), V0_2), Clenv)]],
+                                Ng3,
+                                Flags,
+                                Rt,
+                                Cname,
+                                D
+                            );
+                            false -> xae_eval_call_args_d(Desc, Args, Lenv, Genv, D)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Directly evaluates up to four arguments for a plain or simple-typed same-environment closure.
 % local
 % !caps: (!io !fs !net !exec !actors !jit !try)
 % -spec xae_call_fn_direct_d(any(), any(), any(), any(), integer()) -> any().
@@ -993,10 +1187,33 @@ xae_call_fn_direct_d(Fn, Args, Lenv, Genv, D) ->
         false ->
             Desc = Fn(),
             case ((al_at(Desc, 0) =:= 'xae-clo') andalso
-                (al_at(Desc, 11) =:= 0) andalso
-                (xae_genv_id(al_at(Desc, 4)) =:= xae_genv_id(Genv)) andalso
-                al_truthy(xae_caps_keeps_p(xae_genv_caps(Genv), al_vec_get_or(Desc, 13, -1)))) of
-                true -> xae_call_plain_d(Desc, Args, Lenv, Genv, D);
+                (al_at(al_at(Desc, 4), 7) =:= al_at(Genv, 7)) andalso
+                al_truthy(begin
+                    Dc = case (al_len(Desc) > 13) of
+                        true -> al_at(Desc, 13);
+                        false -> -1
+                    end,
+                    case case al_truthy(fixnump(Dc)) of true -> (Dc < 0); false -> nil end of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            xae_caps_keeps_p(
+                                case (al_len(Genv) > 18) of
+                                    true -> al_at(Genv, 18);
+                                    false -> 767
+                                end,
+                                Dc
+                            )
+                    end
+                end)) of
+                true ->
+                    Fl = al_at(Desc, 11),
+                    case (Fl =:= 0) of
+                        true -> xae_call_plain_d(Desc, Args, Lenv, Genv, D);
+                        false -> case ((Fl band -135) =:= 0) of
+                            true -> xae_call_typed_d(Desc, Args, Lenv, Genv, D);
+                            false -> xae_eval_call_args_d(Desc, Args, Lenv, Genv, D)
+                        end
+                    end;
                 false -> xae_eval_call_args_d(Desc, Args, Lenv, Genv, D)
             end
     end.

@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -1272,26 +1272,27 @@ def xa_be_x64_load_from_mem(dst_xloc, ty, base_reg, disp, fr, st):
             __th_2 = xa_be_x64_emit([2, 11, base_reg, disp], __th_1)
             return xa_be_x64_store_gpr(dst_xloc, 11, __th_2)
 
-# Clean 16-bit load via movsx r64, word ptr [base+disp] (Op 143)
-def xa_be_x64_load_i16_safe(dst_xloc, base_reg, disp, fr, st):
+# Clean 16-bit load via movsx (Op 143) or movzx (Op 245, when `zext-p`) r64, word ptr [base+disp].
+def xa_be_x64_load_i16_safe(dst_xloc, base_reg, disp, zext_p, fr, st):
     dg = xa_be_x64_op_gpr_id(dst_xloc)
+    opc = (245 if al_truthy(zext_p) else 143)
     if (dg >= 0):
-        return xa_be_x64_emit([143, dg, base_reg, disp], st)
+        return xa_be_x64_emit([opc, dg, base_reg, disp], st)
     elif (not al_num_eq(base_reg, 11)):
         __th_1 = st
-        __th_2 = xa_be_x64_emit([143, 11, base_reg, disp], __th_1)
+        __th_2 = xa_be_x64_emit([opc, 11, base_reg, disp], __th_1)
         return xa_be_x64_store_gpr(dst_xloc, 11, __th_2)
     else:
         t0 = xa_be_x64_pick_gpr_temp([base_reg])
         tmp1 = xa_be_x64_fr_tmp1(fr)
         __th_1 = st
         __th_2 = xa_be_x64_emit([3, 5, tmp1, t0], __th_1)
-        __th_3 = xa_be_x64_emit([143, t0, base_reg, disp], __th_2)
+        __th_3 = xa_be_x64_emit([opc, t0, base_reg, disp], __th_2)
         __th_4 = xa_be_x64_store_gpr(dst_xloc, t0, __th_3)
         return xa_be_x64_emit([2, t0, 5, tmp1], __th_4)
 
 # Single-copy atomic 16-bit load via 8B-aligned qword read (for l.load.acq / l.load.sc)
-def xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data_map, st):
+def xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, zext_p, loc_map, vmap, fr, data_map, st):
     dg = xa_be_x64_op_gpr_id(dst_xloc)
     need_save_rcx = al_bool((not al_num_eq(dg, 1)))
     t0 = (dg if ((dg >= 0) and (not al_num_eq(dg, 1))) else xa_be_x64_pick_gpr_temp([1]))
@@ -1300,7 +1301,7 @@ def xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data
     tmp3 = xa_be_x64_fr_tmp3(fr)
     s0 = (xa_be_x64_emit([3, 5, tmp1, 1], st) if al_truthy(need_save_rcx) else st)
     s1 = (xa_be_x64_emit([3, 5, tmp3, t0], s0) if al_truthy(need_save_t0) else s0)
-    s2 = (
+    s2a = (
         lambda __th_1:
             (
                 lambda __th_2:
@@ -1314,13 +1315,7 @@ def xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data
                                                 lambda __th_6:
                                                     (
                                                         lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (
-                                                                        lambda __th_9:
-                                                                            xa_be_x64_wrap_reg_width(t0, "i16", True, __th_9)
-                                                                    )(xa_be_x64_emit([31, t0, 65535], __th_8))
-                                                            )(xa_be_x64_emit([58, t0], __th_7))
+                                                            (lambda __th_8: xa_be_x64_emit([31, t0, 65535], __th_8))(xa_be_x64_emit([58, t0], __th_7))
                                                     )(xa_be_x64_emit([2, t0, 11, 0], __th_6))
                                             )(xa_be_x64_emit([31, 11, -8], __th_5))
                                     )(xa_be_x64_emit([34, 1, 3], __th_4))
@@ -1328,6 +1323,7 @@ def xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data
                     )(xa_be_x64_emit([1, 1, 11], __th_2))
             )(xa_be_x64_emit_addr_add(11, op_base, op_off, loc_map, vmap, fr, data_map, __th_1))
     )(s1)
+    s2 = (s2a if al_truthy(zext_p) else xa_be_x64_wrap_reg_width(t0, "i16", True, s2a))
     s3 = (xa_be_x64_emit([2, 1, 5, tmp1], s2) if al_truthy(need_save_rcx) else s2)
     s4 = xa_be_x64_store_gpr(dst_xloc, t0, s3)
     if al_truthy(need_save_t0):
@@ -1363,7 +1359,7 @@ def xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, zext_p, loc_map, vmap, f
     )
     dg = xa_be_x64_op_gpr_id(dst_xloc)
     if (al_truthy(atom_p) and al_equal(mty, "i16")):
-        return xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, loc_map, vmap, fr, data_map, st)
+        return xa_be_x64_load_i16_atomic(dst_xloc, op_base, op_off, zext_p, loc_map, vmap, fr, data_map, st)
     elif ((bg >= 0) and al_truthy(off_imm_p)):
         disp = xa_air_v_op_arg1(op_off)
         if (al_truthy(zext_p) and al_equal(mty, "i8")):
@@ -1377,7 +1373,7 @@ def xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, zext_p, loc_map, vmap, f
             __th_2 = xa_be_x64_emit([135, rd, bg, disp], __th_1)
             return xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
         elif al_equal(mty, "i16"):
-            return xa_be_x64_load_i16_safe(dst_xloc, bg, disp, fr, st)
+            return xa_be_x64_load_i16_safe(dst_xloc, bg, disp, zext_p, fr, st)
         else:
             return xa_be_x64_load_from_mem(dst_xloc, mty, bg, disp, fr, st)
     elif ((al_equal(mty, "i8") or al_equal(mty, "b1")) and
@@ -1402,13 +1398,15 @@ def xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, zext_p, loc_map, vmap, f
             __th_2 = xa_be_x64_emit([40, rd, sb, si], __th_1)
             __th_3 = xa_be_x64_wrap_reg_width(rd, "i8", True, __th_2)
             return xa_be_x64_store_gpr(dst_xloc, rd, __th_3)
-    elif (al_truthy(xa_be_x64_w64_p(mty)) and
+    elif ((al_truthy(xa_be_x64_w64_p(mty)) or
+            (al_truthy(zext_p) and (al_equal(mty, "i16") or al_equal(mty, "i32")))) and
         (al_truthy(xa_be_x64_sib_regs_ok_p(bg, og)) or al_truthy(xa_be_x64_sib_regs_ok_p(og, bg)))):
         swap_bo = al_bool((not al_truthy(xa_be_x64_sib_regs_ok_p(bg, og))))
         rd = (dg if (dg >= 0) else 11)
+        opc = (246 if al_equal(mty, "i16") else (247 if al_equal(mty, "i32") else 187))
         __th_1 = st
         __th_2 = xa_be_x64_emit(
-            [187, rd, (og if al_truthy(swap_bo) else bg), (bg if al_truthy(swap_bo) else og)],
+            [opc, rd, (og if al_truthy(swap_bo) else bg), (bg if al_truthy(swap_bo) else og)],
             __th_1
         )
         return xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
@@ -1444,7 +1442,7 @@ def xa_be_x64_emit_load_ex(dst_xloc, args, dty, atom_p, zext_p, loc_map, vmap, f
                                 xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
                         )(xa_be_x64_emit([135, rd, areg, disp], __th_1))
                 )(st1)
-        )((dg if (dg >= 0) else 11)) if (al_truthy(zext_p) and al_equal(mty, "i32")) else (xa_be_x64_load_i16_safe(dst_xloc, areg, disp, fr, st1) if al_equal(mty, "i16") else xa_be_x64_load_from_mem(dst_xloc, mty, areg, disp, fr, st1))))
+        )((dg if (dg >= 0) else 11)) if (al_truthy(zext_p) and al_equal(mty, "i32")) else (xa_be_x64_load_i16_safe(dst_xloc, areg, disp, zext_p, fr, st1) if al_equal(mty, "i16") else xa_be_x64_load_from_mem(dst_xloc, mty, areg, disp, fr, st1))))
         if al_truthy(use_t0):
             return xa_be_x64_emit([2, areg, 5, tmp0], st2)
         else:
@@ -2008,6 +2006,18 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
             __th_1
         )
         return xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
+    elif (al_truthy(sib_ok) and
+        al_num_eq(sc_val, 1) and
+        (al_equal(mty, "i32") or (al_truthy(zext_p) and al_equal(mty, "i16")))):
+        rd = (dg if (dg >= 0) else 11)
+        opc = (246 if al_equal(mty, "i16") else 247)
+        st0 = (xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, st) if al_truthy(sib_load_idx) else (xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st) if al_truthy(sib_load_base) else st))
+        st1 = xa_be_x64_emit(
+            ([opc, rd, sib_b, sib_i] if al_num_eq(disp_val, 0) else [opc, rd, sib_b, sib_i, disp_val]),
+            st0
+        )
+        st2 = (st1 if al_truthy(zext_p) else xa_be_x64_wrap_reg_width(rd, "i32", True, st1))
+        return xa_be_x64_store_gpr(dst_xloc, rd, st2)
     elif (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_equal(mty, "i8")):
         rd = (dg if (dg >= 0) else 11)
         st0 = (xa_be_x64_load_op_gpr(op_idx, 11, loc_map, vmap, fr, None, data_map, st) if al_truthy(sib_load_idx) else (xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, data_map, st) if al_truthy(sib_load_base) else st))
@@ -2089,7 +2099,7 @@ def xa_be_x64_emit_loadx_ex(dst_xloc, args, dty, zext_p, loc_map, vmap, fr, data
                                 xa_be_x64_store_gpr(dst_xloc, rd, __th_2)
                         )(xa_be_x64_emit([135, rd, areg, 0], __th_1))
                 )(st1)
-        )((dg if (dg >= 0) else 11)) if (al_truthy(zext_p) and al_equal(mty, "i32")) else (xa_be_x64_load_i16_safe(dst_xloc, areg, 0, fr, st1) if al_equal(mty, "i16") else xa_be_x64_load_from_mem(dst_xloc, mty, areg, 0, fr, st1))))
+        )((dg if (dg >= 0) else 11)) if (al_truthy(zext_p) and al_equal(mty, "i32")) else (xa_be_x64_load_i16_safe(dst_xloc, areg, 0, zext_p, fr, st1) if al_equal(mty, "i16") else xa_be_x64_load_from_mem(dst_xloc, mty, areg, 0, fr, st1))))
         if al_truthy(use_t0):
             return xa_be_x64_emit([2, areg, 5, tmp0], st2)
         else:
@@ -2168,7 +2178,7 @@ def xa_be_x64_emit_storex(args, valtbl, loc_map, vmap, fr, data_map, st):
     )
     sib_op = (45 if (al_truthy(sib_ok) and
         al_num_eq(sc_val, 8) and
-        (al_equal(mty, "i64") or al_equal(mty, "val") or al_equal(mty, "ptr"))) else (188 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_truthy(xa_be_x64_w64_p(mty))) else (43 if (al_truthy(sib_ok) and al_num_eq(sc_val, 4) and al_equal(mty, "i32")) else (41 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_equal(mty, "i8")) else 0))))
+        (al_equal(mty, "i64") or al_equal(mty, "val") or al_equal(mty, "ptr"))) else (188 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_truthy(xa_be_x64_w64_p(mty))) else (43 if (al_truthy(sib_ok) and al_num_eq(sc_val, 4) and al_equal(mty, "i32")) else (248 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_equal(mty, "i32")) else (41 if (al_truthy(sib_ok) and al_num_eq(sc_val, 1) and al_equal(mty, "i8")) else 0)))))
     if (sib_op > 0):
         if al_truthy(sib_load_idx):
             __th_1 = st
@@ -3690,6 +3700,15 @@ def xa_be_x64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
         al_num_eq(xa_list_len(cargs), 1) and
         al_num_eq(xa_list_len(dsts), 1)):
         return xa_be_x64_emit_vec_writable(head(dsts), head(cargs), loc_map, vmap, fr, data_map, st0)
+    elif (al_equal(rt_name, "rt_w1d_hash_seed") and (cargs is None) and al_num_eq(xa_list_len(dsts), 1)):
+        dloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(head(dsts)), loc_map, vmap, fr)
+        dg = xa_be_x64_op_gpr_id(dloc)
+        if (dg >= 0):
+            return xa_be_x64_emit([16, dg, "rt_hash_seed"], st0)
+        else:
+            __th_1 = st0
+            __th_2 = xa_be_x64_emit([16, 11, "rt_hash_seed"], __th_1)
+            return xa_be_x64_store_gpr(dloc, 11, __th_2)
     elif al_truthy(var_p):
         argc = xa_list_len(cargs)
         st1 = xa_be_x64_stage_argv_loop(cargs, 0, argc, fr, loc_map, vmap, data_map, st0)

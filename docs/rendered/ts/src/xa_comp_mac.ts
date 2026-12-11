@@ -1812,6 +1812,10 @@ export function xaBuiltinInfoI32(name: unknown): unknown {
     return [5n, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"];
   } else if (al_equal(name, "i32-vec-argon2-fill-block")) {
     return [7n, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"];
+  } else if (al_equal(name, "i32-vec-vp8l-xform")) {
+    return [6n, "rt_b_i32_vec_vp8l_xform", "rt_clo_i32_vec_vp8l_xform"];
+  } else if (al_equal(name, "i32-vec-jpeg-idct8x8")) {
+    return [5n, "rt_b_i32_vec_jpeg_idct8x8", "rt_clo_i32_vec_jpeg_idct8x8"];
   } else {
     return null;
   }
@@ -1849,6 +1853,8 @@ export function xaBuiltinInfoI(name: unknown): unknown {
     return [4n, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
   } else if (al_equal(name, "i64-vec-ecc")) {
     return [4n, "rt_b_i64_vec_ecc", "rt_clo_i64_vec_ecc"];
+  } else if (al_equal(name, "i64-vec-jpeg-fdct8x8")) {
+    return [7n, "rt_b_i64_vec_jpeg_fdct8x8", "rt_clo_i64_vec_jpeg_fdct8x8"];
   } else if (al_equal(name, "i64-popcnt")) {
     return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
   } else if (al_equal(name, "i64-ctz")) {
@@ -1917,6 +1923,10 @@ export function xaBuiltinInfoU8(name: unknown): unknown {
     return [8n, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"];
   } else if (al_equal(name, "u8-vec-resample-v16")) {
     return [8n, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"];
+  } else if (al_equal(name, "u8-vec-png-unfilter-row")) {
+    return [9n, "rt_b_u8_vec_png_unfilter_row", "rt_clo_u8_vec_png_unfilter_row"];
+  } else if (al_equal(name, "u8-vec-vp8-lpf")) {
+    return [6n, "rt_b_u8_vec_vp8_lpf", "rt_clo_u8_vec_vp8_lpf"];
   } else if (al_equal(name, "u8-vec-find")) {
     return [3n, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -4176,14 +4186,17 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 3n) &&
           al_truthy(xaStrIn(hname, "i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"))) ||
         (al_equal(argc, 4n) &&
-          al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))))) {
+          al_truthy(xaStrIn(hname, "i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) ||
+        (al_equal(argc, 7n) && al_equal(hname, "i64-vec-jpeg-fdct8x8")))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "i32-vec-make", "i32-vec-add"))) ||
         (al_equal(argc, 3n) &&
           al_truthy(xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"))) ||
         (al_equal(argc, 4n) && al_equal(hname, "i32-vec-filter-sel")) ||
-        (al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
+        (al_equal(argc, 5n) &&
+          al_truthy(xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel", "i32-vec-jpeg-idct8x8"))) ||
+        (al_equal(argc, 6n) && al_equal(hname, "i32-vec-vp8l-xform")) ||
         (al_equal(argc, 7n) &&
           al_truthy(xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block"))) ||
         (al_equal(argc, 8n) && al_equal(hname, "u8-vec-resample-h")) ||
@@ -4198,10 +4211,11 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 5n) &&
           al_truthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
         (al_equal(argc, 6n) &&
-          al_truthy(xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+          al_truthy(xaStrIn(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4", "u8-vec-vp8-lpf"))) ||
         (al_equal(argc, 7n) && al_truthy(xaStrIn(hname, "u8-vec-deinterleave", "u8-vec-interleave"))) ||
         (al_equal(argc, 8n) &&
-          al_truthy(xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"))))) {
+          al_truthy(xaStrIn(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16"))) ||
+        (al_equal(argc, 9n) && al_equal(hname, "u8-vec-png-unfilter-row")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
         return "opt:str";

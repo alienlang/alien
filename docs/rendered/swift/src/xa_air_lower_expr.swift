@@ -767,7 +767,10 @@ func xaAirLUniqFreshBase(_ bn: Any?, _ argc: Any?) -> Any? {
 func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
     if (argc == 8 && bn == "f32-vec-dot-batch") {
         return 7
-    } else if (argc == 8 && bn == "u8-vec-byte-op") {
+    } else if (argc == 9 && bn == "u8-vec-png-unfilter-row") {
+        return 2
+    } else if ((argc == 8 && bn == "u8-vec-byte-op") ||
+        (argc == 6 && (bn == "i32-vec-vp8l-xform" || bn == "u8-vec-vp8-lpf"))) {
         return 1
     } else if ((argc == 8 &&
             (bn == "u8-vec-blit-2d" ||
@@ -779,9 +782,10 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
                 bn == "u8-vec-interleave" ||
                 bn == "secret-slot-aead-seal-into" ||
                 bn == "secret-slot-aead-open-into" ||
-                bn == "i32-vec-argon2-fill-block")) ||
+                bn == "i32-vec-argon2-fill-block" ||
+                bn == "i64-vec-jpeg-fdct8x8")) ||
         (argc == 6 && (bn == "u8-vec-lut256" || bn == "u8-vec-swizzle4")) ||
-        (argc == 5 && bn == "u8-vec-copy")) {
+        (argc == 5 && (bn == "u8-vec-copy" || bn == "i32-vec-jpeg-idct8x8"))) {
         return 0
     } else if (argc == 7 && bn == "f32-vec-dot-rows") {
         return 6
@@ -804,7 +808,11 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 /// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
-    if (bn == "f32-vec-rng-select" || bn == "u8-vec-resample-h" || bn == "i32-vec-argon2-fill-block") {
+    if (bn == "f32-vec-rng-select" ||
+        bn == "u8-vec-resample-h" ||
+        bn == "i32-vec-argon2-fill-block" ||
+        bn == "i32-vec-vp8l-xform" ||
+        bn == "i32-vec-jpeg-idct8x8") {
         return "i32-vec"
     } else if (bn == "u8-vec-blit-2d" ||
         bn == "u8-vec-copy" ||
@@ -815,10 +823,15 @@ func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
         bn == "u8-vec-interleave" ||
         bn == "u8-vec-macc-u8" ||
         bn == "u8-vec-resample-v16" ||
+        bn == "u8-vec-png-unfilter-row" ||
+        bn == "u8-vec-vp8-lpf" ||
         bn == "secret-slot-aead-seal-into" ||
         bn == "secret-slot-aead-open-into") {
         return "u8-vec"
-    } else if (bn == "i64-vec-ntt" || bn == "i64-vec-pqmul" || bn == "i64-vec-ecc") {
+    } else if (bn == "i64-vec-ntt" ||
+        bn == "i64-vec-pqmul" ||
+        bn == "i64-vec-ecc" ||
+        bn == "i64-vec-jpeg-fdct8x8") {
         return "i64-vec"
     } else {
         return "f64-vec"

@@ -300,7 +300,9 @@ pub fn xa_xao_ae_evex(tx: String, s: i64, p: i64, n: i64) -> Val {
     if (al_wrap((p + 4)) >= n) {
         None
     } else {
-        let mp = (al_at(tx, al_wrap((p + 1))) & 7);
+        let p0 = al_at(tx, al_wrap((p + 1)));
+        let p1 = al_at(tx, al_wrap((p + 2)));
+        let mp = (p0 & 7);
         let b = al_at(tx, al_wrap((p + 4)));
         let imm = (
             (mp == 3) ||
@@ -309,7 +311,7 @@ pub fn xa_xao_ae_evex(tx: String, s: i64, p: i64, n: i64) -> Val {
                 (((b >= 112) && (b <= 115)) || ((b == 194) || ((b == 196) || ((b == 197) || (b == 198)))))
             )
         );
-        if (!((mp == 1) || (mp == 2) || (mp == 3))) {
+        if ((!((p0 & 12) == 0)) || ((p1 & 4) == 0) || (!((mp == 1) || (mp == 2) || (mp == 3)))) {
             None
         } else {
             xa_xao_ae_finish(tx, s, al_wrap((p + 5)), n, vec![true, (if al_truthy(&(imm)) { 1 } else { 0 })], al_wrap((1280 + b)))
@@ -498,13 +500,21 @@ pub fn xa_xao_ae_local_text_tgts(rbin: String, pos: i64, acc: Vec<Val>) -> Vec<V
     }
 }
 
-/// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+/// Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`), returning `(vec ok offs)`
+/// and failing closed (`ok = nil`) on truncated headers or overflowing `slen` instead of silently dropping entries.
 pub fn xa_xao_ae_def_offs(bin: String, pos: i64, acc: Vec<Val>) -> Vec<Val> {
-    if (al_wrap((pos + 8)) > bin.len()) {
-        acc
+    let n = bin.len();
+    if (pos == n) {
+        vec![true, acc]
+    } else if (al_wrap((pos + 8)) > n) {
+        vec![None, None]
     } else {
         let slen = bytes_u32_at(bin, al_wrap((pos + 4)));
-        xa_xao_ae_def_offs(bin, al_wrap((al_wrap((pos + 8)) + slen)), cons(bytes_u32_at(bin, pos), acc))
+        if ((slen < 0) || (slen > al_wrap((n - al_wrap((pos + 8)))))) {
+            vec![None, None]
+        } else {
+            xa_xao_ae_def_offs(bin, al_wrap((al_wrap((pos + 8)) + slen)), cons(bytes_u32_at(bin, pos), acc))
+        }
     }
 }
 
@@ -544,14 +554,17 @@ pub fn xa_xao_ae_x64_layout(obj: Vec<Val>) -> Vec<Val> {
         ]
     } else {
         let iv = al_at(d, 0);
-        let defs = xa_xao_ae_def_offs(al_at(obj, 7), 0, xa_xao_ae_local_text_tgts(al_at(obj, 11), 0, xa_xao_ae_local_text_tgts(al_at(obj, 12), 0, None)));
-        let nb = xa_xao_ae_off_not_boundary(iv, defs);
-        let fb = if (nb >= 0) {
-            -1
-        } else {
+        let dr = xa_xao_ae_def_offs(al_at(obj, 7), 0, xa_xao_ae_local_text_tgts(al_at(obj, 11), 0, xa_xao_ae_local_text_tgts(al_at(obj, 12), 0, None)));
+        let defs_ok = al_at(dr, 0);
+        let nb = (if al_truthy(&(defs_ok)) { xa_xao_ae_off_not_boundary(iv, al_at(dr, 1)) } else { -1 });
+        let fb = if (al_truthy(&(defs_ok)) && (nb < 0)) {
             xa_xao_ae_field_bad(iv, xa_xao_ae_all_offs(al_at(obj, 11), 0, None))
+        } else {
+            -1
         };
-        if (nb >= 0) {
+        if (!al_truthy(&(defs_ok))) {
+            vec![concat("Link error: ", concat(oid, ": malformed or truncated text_defs table")), iv]
+        } else if (nb >= 0) {
             vec![
                 concat("Link error: ", concat(oid, concat(": text definition at ", concat(nb.to_string(), " is not on a decoded instruction boundary")))),
                 iv
@@ -999,7 +1012,7 @@ pub fn xa_xao_abi_entry_rel_ok_p(sym_2: String, oi: i64, obj: Vec<Val>, iobjs: V
 }
 
 /// `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
-/// `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+/// `bin` of object `oi` in `owners`; `err` names any duplicate definition (same or foreign object), else nil.
 pub fn xa_xao_abi_entry_owners_bin(bin: String, pos: i64, n: i64, oi: i64, owners: XalIntmap) -> Vec<Val> {
     if (pos >= n) {
         vec![owners, None]
@@ -1011,7 +1024,7 @@ pub fn xa_xao_abi_entry_owners_bin(bin: String, pos: i64, n: i64, oi: i64, owner
         let prev = (if al_truthy(&(w_p)) { owners.get(sym_2) } else { None });
         if (!al_truthy(&(w_p))) {
             xa_xao_abi_entry_owners_bin(bin, al_wrap((s0 + slen)), n, oi, owners)
-        } else if ((!prev.is_none()) && (!(prev == oi))) {
+        } else if (!prev.is_none()) {
             vec![
                 owners,
                 concat("Link error: guard-eliding worker alias ", sym_2, " is defined twice or by a foreign object")
@@ -1022,15 +1035,15 @@ pub fn xa_xao_abi_entry_owners_bin(bin: String, pos: i64, n: i64, oi: i64, owner
     }
 }
 
-/// `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
-/// (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+/// `(vec owners err)` over the global text and deferred closure definition tables of every non-runtime object of
+/// `iobjs`, pinning each worker alias to its one defining object (including objects lacking a local prefix).
 pub fn xa_xao_abi_entry_owners(iobjs: Vec<XalIdxobjpair>, owners: XalIntmap) -> Vec<Val> {
     if iobjs.is_none() {
         vec![owners, None]
     } else {
         let oi = head(head(iobjs));
         let obj = tail(head(iobjs));
-        if (al_truthy(&(al_at(obj, 2))) || (!(al_truthy(&(xal_obj_has_local_pfx(al_at(obj, 0))))))) {
+        if al_truthy(&(al_at(obj, 2))) {
             xa_xao_abi_entry_owners(tail(iobjs), owners)
         } else {
             let r1 = xa_xao_abi_entry_owners_bin(al_at(obj, 7), 0, (al_at(obj, 7)).len(), oi, owners);

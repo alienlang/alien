@@ -3592,23 +3592,33 @@ func xarStCppRegress(td any) any {
 			cppCode := xarStMRs(regSrc, alTail(presReg), "cpp", true)
 			return cppCode
 		}()
-		txtOk := xarStMChk(
-			regRes,
-			_has(
-				"OkT",
-				"ErrT",
-				"AlBox<Chain>",
-				"AlBox<IList>",
-				"std::monostate",
-				"[[noreturn]]",
-				"std::string(\"a\\000b\", 3)",
-				"?\\?=",
-				"\\342\\200\\256",
-				"xar_init_",
-				"[]() -> int",
-				"// effects: !io",
-			),
-			_no("... return", "__xar_", "__v"),
+		dunderKw := xarCppKwMap()
+		dunderOk := (alEqual(xarCppSanitizeIdent("a__b", dunderKw), "a_x_b") &&
+			alEqual(xarCppSanitizeIdent("a___b", dunderKw), "a_x_x_b") &&
+			alEqual(xarCppSanitizeIdent("a____b", dunderKw), "a_x_x_x_b") &&
+			(stringFind(xarCppSanitizeIdent("a_____b", dunderKw), "__", 0) < 0))
+		txtOk := alAnd(
+			dunderOk,
+			func() any {
+				return xarStMChk(
+					regRes,
+					_has(
+						"OkT",
+						"ErrT",
+						"AlBox<Chain>",
+						"AlBox<IList>",
+						"std::monostate",
+						"[[noreturn]]",
+						"std::string(\"a\\000b\", 3)",
+						"?\\?=",
+						"\\342\\200\\256",
+						"xar_init_",
+						"[]() -> int",
+						"// effects: !io",
+					),
+					_no("... return", "__xar_", "__v"),
+				)
+			},
 		)
 		cp := xarPathJoin(td, "cpp_regress.cpp")
 		writeFile(cp, alCat(regRes, driverCpp))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -79,8 +79,12 @@ type XaaeMemMap = dict[int, Any]
 # String-keyed metadata table (blocks, functions, data labels, SSA valtypes, CLI config).
 type XaaeStrMap = dict[str, Any]
 
-# Runtime SSA environment mapping string var names and symbol MV-count tags to values.
-type XaaeEnvMap = dict[Any, Any]
+# Heterogeneous host map used for user-level AIR map values.
+type XaaeAnyMap = dict[Any, Any]
+
+# Runtime SSA environment: dense `vec` when `nregs <= 48` (slot 0 = MV map, slot 1 = slot-map, slots `2..n-1` = values),
+# or string-keyed `(map any any)` when `nregs > 48` (O(1) init and updates with zero dead-block precompilation).
+type XaaeEnvMap = Any
 
 # Stack of active arena frames pairing `(gen-id . owner-frame-id)`.
 type XaaeArenaStack = list[tuple[int, int]]
@@ -1490,7 +1494,7 @@ def xaire_reify_mem_loop(mode: str, v: Any, stk: XaaeAnyList, mem: XaaeMemMap):
 
 # Host map of reified (key . value) entries; a key containing NaN gets its own entry with its value kept in the map's
 # registry (as xaire-map-put-key does), so displaying the reified map still shows it.
-def xaire_map_from_reified(ps: XaaePairList[Any, Any], m: XaaeEnvMap) -> XaaeEnvMap:
+def xaire_map_from_reified(ps: XaaePairList[Any, Any], m: XaaeAnyMap) -> XaaeAnyMap:
     if (ps is None):
         return m
     else:
@@ -1582,14 +1586,14 @@ def xaire_nanreg_key_p(k) -> bool:
     return (vecp(k) and (al_bool(al_num_eq(al_len(k), 2)) and al_eq(al_at(k, 0), xaire_mkv_tag)))
 
 # The NaN-key entry boxes #(tag original-key value canonical-key) of a host map (nil when it has none).
-def xaire_map_nanreg(m: XaaeEnvMap) -> XaaeAnyList:
+def xaire_map_nanreg(m: XaaeAnyMap) -> XaaeAnyList:
     return al_map_get_or(m, xaire_nanreg_key(), None)
 
 # Insert KEY -> VAL with structural key semantics. A key needing canonicalization is stored under its reified form with
 # the value boxed together with the original key object, so map-keys returns what the program put. A key containing
 # NaN never equals itself, so (exactly as natively) each such put adds an entry that no get/has/del can find; its host
 # entry only orders it among the keys, and its data lives in the map's registry, matched back by xaire-map-entries.
-def xaire_map_put_key(m: XaaeEnvMap, k, v, mem: XaaeMemMap) -> XaaeEnvMap:
+def xaire_map_put_key(m: XaaeAnyMap, k, v, mem: XaaeMemMap) -> XaaeAnyMap:
     ck = xaire_map_key(k, mem)
     if (not al_equal(ck, ck)):
         return map_put(map_put(m, ck, xaire_mkv_tag), xaire_nanreg_key(), cons([xaire_mkv_tag, k, v, ck], xaire_map_nanreg(m)))
@@ -1599,18 +1603,18 @@ def xaire_map_put_key(m: XaaeEnvMap, k, v, mem: XaaeMemMap) -> XaaeEnvMap:
         return map_put(m, ck, [xaire_mkv_tag, k, v])
 
 # Look up KEY with structural key semantics, unboxing canonical-key entries (nil when absent).
-def xaire_map_get_key(m: XaaeEnvMap, k, mem: XaaeMemMap):
+def xaire_map_get_key(m: XaaeAnyMap, k, mem: XaaeMemMap):
     return xaire_mkv_val(m.get(xaire_map_key(k, mem)))
 
 # Number of program entries of a host map (the NaN-key registry is not one).
-def xaire_map_count(m: XaaeEnvMap) -> int:
+def xaire_map_count(m: XaaeAnyMap) -> int:
     if (xaire_nanreg_key() in m):
         return (al_len(m) - 1)
     else:
         return al_len(m)
 
 # Merge two host maps like map-merge: NaN-key entries never collide, so both registries survive.
-def xaire_map_merge(a: XaaeEnvMap, b: XaaeEnvMap) -> XaaeEnvMap:
+def xaire_map_merge(a: XaaeAnyMap, b: XaaeAnyMap) -> XaaeAnyMap:
     ra = xaire_map_nanreg(a)
     rb = xaire_map_nanreg(b)
     m = map_merge(a, b)
@@ -1682,7 +1686,7 @@ def xaire_nanreg_take(reg: XaaeAnyList, ck, acc: XaaeAnyList):
 
 # (host-key . stored-value) entries of a host map in its (canonical, native-matching) key order, without the registry;
 # each NaN key takes one matching registry box (entries with equal-up-to-NaN keys are indistinguishable natively).
-def xaire_map_entries_loop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAnyList, acc: XaaePairList[Any, Any]) -> XaaePairList[Any, Any]:
+def xaire_map_entries_loop(ks: XaaeAnyList, m: XaaeAnyMap, reg: XaaeAnyList, acc: XaaePairList[Any, Any]) -> XaaePairList[Any, Any]:
     if (ks is None):
         return reverse(acc)
     elif al_truthy(xaire_nanreg_key_p(head(ks))):
@@ -1694,11 +1698,11 @@ def xaire_map_entries_loop(ks: XaaeAnyList, m: XaaeEnvMap, reg: XaaeAnyList, acc
         return xaire_map_entries_loop(tail(ks), m, reg1, cons(cons(head(ks), box), acc))
 
 # All program entries of a host map as (host-key . stored-value), in key order.
-def xaire_map_entries(m: XaaeEnvMap) -> XaaePairList[Any, Any]:
+def xaire_map_entries(m: XaaeAnyMap) -> XaaePairList[Any, Any]:
     return xaire_map_entries_loop(map_keys(m), m, xaire_map_nanreg(m), None)
 
 # Original key objects of a host map in its (canonical, native-matching) key order.
-def xaire_map_orig_keys(m: XaaeEnvMap) -> XaaeAnyList:
+def xaire_map_orig_keys(m: XaaeAnyMap) -> XaaeAnyList:
     return xaire_entries_orig_keys(xaire_map_entries(m), None)
 
 # Original key objects of host-map entries.
@@ -1709,7 +1713,7 @@ def xaire_entries_orig_keys(es: XaaePairList[Any, Any], acc: XaaeAnyList) -> Xaa
         return xaire_entries_orig_keys(tail(es), cons(xaire_mkv_key(head(head(es)), tail(head(es))), acc))
 
 # True when any stored value of the map is a canonical-key entry box.
-def xaire_map_has_mkv_p(ks: XaaeAnyList, m: XaaeEnvMap) -> bool:
+def xaire_map_has_mkv_p(ks: XaaeAnyList, m: XaaeAnyMap) -> bool:
     if (ks is None):
         return None
     elif al_truthy(xaire_mkv_p(m.get(head(ks)))):
@@ -1719,21 +1723,21 @@ def xaire_map_has_mkv_p(ks: XaaeAnyList, m: XaaeEnvMap) -> bool:
 
 # Rebuild a host map with canonical-key entry boxes replaced by their values and no registry (for printing, equality
 # and reification, where the canonical key prints and compares exactly like the original object).
-def xaire_map_plain(m: XaaeEnvMap) -> XaaeEnvMap:
+def xaire_map_plain(m: XaaeAnyMap) -> XaaeAnyMap:
     if ((not (xaire_nanreg_key() in m)) and (not al_truthy(xaire_map_has_mkv_p(map_keys(m), m)))):
         return m
     else:
         return xaire_plain_from_entries(xaire_map_entries(m), {})
 
 # Host map of (host-key -> program-value) from entries (a NaN key is re-added as its own entry, as natively).
-def xaire_plain_from_entries(es: XaaePairList[Any, Any], acc: XaaeEnvMap) -> XaaeEnvMap:
+def xaire_plain_from_entries(es: XaaePairList[Any, Any], acc: XaaeAnyMap) -> XaaeAnyMap:
     if (es is None):
         return acc
     else:
         return xaire_plain_from_entries(tail(es), map_put(acc, head(head(es)), xaire_mkv_val(tail(head(es)))))
 
 # (canonical-key . program-value) pairs of a host map in key order, unboxing canonical-key entries.
-def xaire_map_plain_pairs(m: XaaeEnvMap) -> XaaePairList[Any, Any]:
+def xaire_map_plain_pairs(m: XaaeAnyMap) -> XaaePairList[Any, Any]:
     return xaire_entries_plain_pairs(xaire_map_entries(m), None)
 
 # (host-key . program-value) pairs of host-map entries.
@@ -2642,6 +2646,21 @@ def xaire_val_len(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
     else:
         return (True, None)
 
+# Marks an unbound SSA slot without confusing it with a bound AIR nil value.
+def xaire_missing_operand():
+    return None
+
+# Looks up an SSA variable by name in the register-file vector via its slot-map at index 1.
+def xaire_env_get_by_name(env: XaaeEnvMap, nm: str) -> Any:
+    if vecp(env):
+        sl = al_map_get_or(al_at(env, 1), nm, -1)
+        if (sl >= 2):
+            return al_at(env, sl)
+        else:
+            return xaire_missing_operand
+    else:
+        return al_map_get_or(env, nm, xaire_missing_operand)
+
 # Dynamically verifies a single AIR §4.2 fact (fix, nonzero, kind, tag, range, len-of, len-lin, shape) under --check-facts.
 def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, mem: XaaeMemMap, ctx: str):
     ok0, dv = xaire_deref(v, dead_gens)
@@ -2704,11 +2723,11 @@ def xaire_check_fact(v: Any, fact: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet, 
         elif al_equal(hd, "len-of"):
             tname = nth(1, fact)
             nv = xaire_unwrap_strict_int(dv)
-            th = al_bool((tname in env))
-            if (not al_truthy(th)):
+            tv = xaire_env_get_by_name(env, tname)
+            if al_eq(tv, xaire_missing_operand):
                 return (None, [sym("fact-fail"), (ctx + ": len-of target not in scope: " + tname)])
             else:
-                ok, tlen = xaire_val_len(env.get(tname), dead_gens, mem)
+                ok, tlen = xaire_val_len(tv, dead_gens, mem)
                 if (ok is None):
                     return (None, tlen)
                 elif (numberp(nv) and numberp(tlen) and al_num_eq(nv, tlen)):
@@ -2733,10 +2752,11 @@ def xaire_len_lin_rhs(ts: Any, acc: Any, env: XaaeEnvMap, dead_gens: XaaeGenSet,
         return (True, acc)
     else:
         pn = str(nth(1, head(ts)))
-        if (not (pn in env)):
+        pv = xaire_env_get_by_name(env, pn)
+        if al_eq(pv, xaire_missing_operand):
             return (None, [sym("fact-fail"), (ctx + ": len-lin peer not in scope: " + pn)])
         else:
-            ok, l = xaire_val_len(env.get(pn), dead_gens, mem)
+            ok, l = xaire_val_len(pv, dead_gens, mem)
             if (ok is None):
                 return (None, l)
             elif (not numberp(l)):

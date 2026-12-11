@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 38 fns, 3 structs | 24 effectful]
+// [Alien pure view (go) | 40 fns, 3 structs | 26 effectful]
 // effects: spawn=1
 package acr_ets
 
@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -169,6 +183,32 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 // module acr_ets
 
 // export: etstable, etsshardcmd, etsshardreply, ets-new, ets-put, ets-get, ets-has, ets-del, ets-get-many, ets-put-many, ets-update-counter, ets-size, ets-keys, ets-delete-table
+
+// import acr_ref as ref
+
+// Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+// local
+// !caps: !actors
+func __acr_rt_pid_alive[M any](p AlPid[M]) bool {
+	_s := self()
+	if alEq(p, _s) {
+		return true
+	} else {
+		return pidp(p)
+	}
+}
+
+// Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+// local
+// !caps: (!io !actors)
+func etsFreshRef() int64 {
+	r := ref.acrMakeRef()
+	if (r == nil) {
+		return sysTimeNs()
+	} else {
+		return r
+	}
+}
 
 // Reply messages sent from a shard actor back to the calling actor.
 type EtsShardReply interface {
@@ -462,14 +502,14 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = val
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			return etsShardLoop(data)
 		} else {
-			send(from, EtsReplyOk{Ref: ref})
+			send(from, EtsReplyOk{Ref: ref_2})
 			return etsShardLoop(alPut(data, key, val))
 		}
 	}
@@ -478,14 +518,14 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = key
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			_ = nil
 		} else {
-			send(from, EtsReplyVal{Ref: ref, Val: alMapGetOr(data, key, nil)})
+			send(from, EtsReplyVal{Ref: ref_2, Val: alMapGetOr(data, key, nil)})
 		}
 		return etsShardLoop(data)
 	}
@@ -494,14 +534,14 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = key
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			_ = nil
 		} else {
-			send(from, EtsReplyBool{Ref: ref, Flag: alHas(data, key)})
+			send(from, EtsReplyBool{Ref: ref_2, Flag: alHas(data, key)})
 		}
 		return etsShardLoop(data)
 	}
@@ -510,15 +550,15 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = key
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			return etsShardLoop(data)
 		} else {
 			data1 := func() any { if alHas(data, key) { return alDel(data, key) }; return data }()
-			send(from, EtsReplyOk{Ref: ref})
+			send(from, EtsReplyOk{Ref: ref_2})
 			return etsShardLoop(data1)
 		}
 	}
@@ -529,8 +569,8 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = delta
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
@@ -538,11 +578,11 @@ func etsShardLoop(data map[string]string) AlSym {
 		} else {
 			res := etsCounterAdd(alMapGetOr(data, key, nil), delta)
 			if symbolp(res) {
-				send(from, EtsReplyErr{Ref: ref, Reason: res})
+				send(from, EtsReplyErr{Ref: ref_2, Reason: res})
 				return etsShardLoop(data)
 			} else {
 				var newVal int64 = res
-				send(from, EtsReplyInt{Ref: ref, Num: newVal})
+				send(from, EtsReplyInt{Ref: ref_2, Num: newVal})
 				return etsShardLoop(alPut(data, key, alStr(newVal)))
 			}
 		}
@@ -550,28 +590,28 @@ func etsShardLoop(data map[string]string) AlSym {
 	if __xar_v, ok := __xar_msg.(EtsCmdSize); ok {
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			_ = nil
 		} else {
-			send(from, EtsReplyInt{Ref: ref, Num: alLen(data)})
+			send(from, EtsReplyInt{Ref: ref_2, Num: alLen(data)})
 		}
 		return etsShardLoop(data)
 	}
 	if __xar_v, ok := __xar_msg.(EtsCmdKeys); ok {
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			_ = nil
 		} else {
-			send(from, EtsReplyKeys{Ref: ref, Ks: mapKeys(data)})
+			send(from, EtsReplyKeys{Ref: ref_2, Ks: mapKeys(data)})
 		}
 		return etsShardLoop(data)
 	}
@@ -580,14 +620,14 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = keys
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			_ = nil
 		} else {
-			send(from, EtsReplyMany{Ref: ref, Entries: etsReadEntries(data, keys, nil)})
+			send(from, EtsReplyMany{Ref: ref_2, Entries: etsReadEntries(data, keys, nil)})
 		}
 		return etsShardLoop(data)
 	}
@@ -596,15 +636,15 @@ func etsShardLoop(data map[string]string) AlSym {
 		_ = entries
 		from := __xar_v.ReplyTo
 		_ = from
-		ref := __xar_v.Ref
-		_ = ref
+		ref_2 := __xar_v.Ref
+		_ = ref_2
 		dl := __xar_v.Deadline
 		_ = dl
 		if alTruthy(etsExpiredP(dl)) {
 			return etsShardLoop(data)
 		} else {
 			data1 := etsWriteEntries(data, entries)
-			send(from, EtsReplyOk{Ref: ref})
+			send(from, EtsReplyOk{Ref: ref_2})
 			return etsShardLoop(data1)
 		}
 	}
@@ -698,7 +738,7 @@ func etsFlushStale() bool {
 	}
 }
 
-// Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+// Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
 // macro
 func etsKeyRpc(tbl any, key any, command any, args any, reply any, field any, errorReply any) any {
 	guard := []any{alSym("fx="), alSym("r2#"), alSym("ref#")}
@@ -722,20 +762,29 @@ func etsKeyRpc(tbl any, key any, command any, args any, reply any, field any, er
 		}
 	}()
 	return []any{
-		alSym("progn"),
-		[]any{alSym("ets-flush-stale")},
+		alSym("let"),
+		[]any{[]any{alSym("sh#"), []any{alSym("ets-shard-for"), tbl, key}}},
 		[]any{
-			alSym("let*"),
+			alSym("if"),
+			[]any{alSym("not"), []any{alSym("__acr_rt_pid_alive"), alSym("sh#")}},
+			nil,
 			[]any{
-				[]any{[]any{alSym("me#"), []any{alSym("pid"), alSym("etsshardreply")}}, []any{alSym("self")}},
-				[]any{alSym("ref#"), []any{alSym("sys-time-ns")}},
+				alSym("progn"),
+				[]any{alSym("ets-flush-stale")},
+				[]any{
+					alSym("let*"),
+					[]any{
+						[]any{[]any{alSym("me#"), []any{alSym("pid"), alSym("etsshardreply")}}, []any{alSym("self")}},
+						[]any{alSym("ref#"), []any{alSym("ets-fresh-ref")}},
+					},
+					[]any{
+						alSym("send"),
+						alSym("sh#"),
+						alCons(command, alCons(key, append(args, []any{alSym("me#"), alSym("ref#"), []any{alSym("ets-deadline")}}))),
+					},
+					alCons(alSym("recv-match"), clauses),
+				},
 			},
-			[]any{
-				alSym("send"),
-				[]any{alSym("ets-shard-for"), tbl, key},
-				alCons(command, alCons(key, append(args, []any{alSym("me#"), alSym("ref#"), []any{alSym("ets-deadline")}}))),
-			},
-			alCons(alSym("recv-match"), clauses),
 		},
 	}
 }
@@ -810,7 +859,7 @@ func etsBatchWait(deadline int64) int64 {
 	}
 }
 
-// Send one read batch per populated shard before awaiting any responses.
+// Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
 // local
 // !caps: !actors
 func etsSendReads(shards []AlPid[EtsShardCmd], idx int64, groups map[int64][]string, me AlPid[EtsShardReply], ref int64, deadline int64) bool {
@@ -819,15 +868,17 @@ func etsSendReads(shards []AlPid[EtsShardCmd], idx int64, groups map[int64][]str
 	} else {
 		keys := alMapGetOr(groups, idx, nil)
 		if (keys == nil) {
-			_ = nil
+			return etsSendReads(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
+		} else if (!alTruthy(__acr_rt_pid_alive(alHead(shards)))) {
+			return nil
 		} else {
 			send(alHead(shards), EtsCmdGetMany{Keys: keys, ReplyTo: me, Ref: ref, Deadline: deadline})
+			return etsSendReads(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
 		}
-		return etsSendReads(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
 	}
 }
 
-// Send each populated shard one ordered write batch.
+// Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
 // local
 // !caps: !actors
 func etsSendWrites(shards []AlPid[EtsShardCmd], idx int64, groups map[int64][]struct{ Head string; Tail string }, me AlPid[EtsShardReply], ref int64, deadline int64) bool {
@@ -836,14 +887,16 @@ func etsSendWrites(shards []AlPid[EtsShardCmd], idx int64, groups map[int64][]st
 	} else {
 		entries := alMapGetOr(groups, idx, nil)
 		if (entries == nil) {
-			_ = nil
+			return etsSendWrites(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
+		} else if (!alTruthy(__acr_rt_pid_alive(alHead(shards)))) {
+			return nil
 		} else {
 			send(
 				alHead(shards),
 				EtsCmdPutMany{Entries: reverse(entries), ReplyTo: me, Ref: ref, Deadline: deadline},
 			)
+			return etsSendWrites(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
 		}
-		return etsSendWrites(alTail(shards), alWrap((idx + 1)), groups, me, ref, deadline)
 	}
 }
 
@@ -897,7 +950,7 @@ func etsAwaitWrites(n int64, ref int64, deadline int64) bool {
 	}
 }
 
-// Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+// Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
 // !caps: (!io !actors)
 func etsGetMany(tbl EtsTable, keys []string) *map[string]string {
 	if (keys == nil) {
@@ -905,10 +958,13 @@ func etsGetMany(tbl EtsTable, keys []string) *map[string]string {
 	} else {
 		groups := etsGroupKeys(keys, etstableNShards(tbl), map[any]any{})
 		_flushed := etsFlushStale()
-		ref := sysTimeNs()
-		deadline := alWrap((ref + alWrap((etsTimeoutMs() * 1000000))))
-		etsSendReads(etstableShards(tbl), 0, groups, self(), ref, deadline)
-		return etsAwaitReads(alLen(groups), ref, deadline, map[any]any{})
+		ref_2 := etsFreshRef()
+		deadline := etsDeadline()
+		if alTruthy(etsSendReads(etstableShards(tbl), 0, groups, self(), ref_2, deadline)) {
+			return etsAwaitReads(alLen(groups), ref_2, deadline, map[any]any{})
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
@@ -920,14 +976,17 @@ func etsPutMany(tbl EtsTable, entries []struct{ Head string; Tail string }) bool
 	} else {
 		groups := etsGroupEntries(entries, etstableNShards(tbl), map[any]any{})
 		_flushed := etsFlushStale()
-		ref := sysTimeNs()
-		deadline := alWrap((ref + alWrap((etsTimeoutMs() * 1000000))))
-		etsSendWrites(etstableShards(tbl), 0, groups, self(), ref, deadline)
-		return etsAwaitWrites(alLen(groups), ref, deadline)
+		ref_2 := etsFreshRef()
+		deadline := etsDeadline()
+		if alTruthy(etsSendWrites(etstableShards(tbl), 0, groups, self(), ref_2, deadline)) {
+			return etsAwaitWrites(alLen(groups), ref_2, deadline)
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
-// Accumulate shard sizes by querying each shard sequentially.
+// Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
 // local
 // !caps: (!io !actors)
 func etsSizeLoop(tbl EtsTable, i int64, n int64, acc int64) int64 {
@@ -935,28 +994,32 @@ func etsSizeLoop(tbl EtsTable, i int64, n int64, acc int64) int64 {
 		return acc
 	} else {
 		shard := nth(i, etstableShards(tbl))
-		var me AlPid[EtsShardReply] = self()
-		ref := sysTimeNs()
-		_s := send(shard, EtsCmdSize{ReplyTo: me, Ref: ref, Deadline: etsDeadline()})
-		sz := func() any {
-			__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-			if __xar_msg == nil {
-				return 0
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(EtsReplyInt); ok {
-					r2 := __xar_v.Ref
-					_ = r2
-					val := __xar_v.Num
-					_ = val
-					if (r2 == ref) {
-						return val
+		if (!alTruthy(__acr_rt_pid_alive(shard))) {
+			return etsSizeLoop(tbl, alWrap((i + 1)), n, acc)
+		} else {
+			var me AlPid[EtsShardReply] = self()
+			ref_2 := etsFreshRef()
+			_s := send(shard, EtsCmdSize{ReplyTo: me, Ref: ref_2, Deadline: etsDeadline()})
+			sz := func() any {
+				__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
+				if __xar_msg == nil {
+					return 0
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if __xar_v, ok := __xar_m.(EtsReplyInt); ok {
+						r2 := __xar_v.Ref
+						_ = r2
+						val := __xar_v.Num
+						_ = val
+						if (r2 == ref_2) {
+							return val
+						}
 					}
+					return nil
 				}
-				return nil
-			}
-		}()
-		return etsSizeLoop(tbl, alWrap((i + 1)), n, alWrap((acc + sz)))
+			}()
+			return etsSizeLoop(tbl, alWrap((i + 1)), n, alWrap((acc + sz)))
+		}
 	}
 }
 
@@ -967,7 +1030,7 @@ func etsSize(tbl EtsTable) int64 {
 	return etsSizeLoop(tbl, 0, etstableNShards(tbl), 0)
 }
 
-// Accumulate keys from each shard sequentially.
+// Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
 // local
 // !caps: (!io !actors)
 func etsKeysLoop(tbl EtsTable, i int64, n int64, acc []string) []string {
@@ -975,28 +1038,32 @@ func etsKeysLoop(tbl EtsTable, i int64, n int64, acc []string) []string {
 		return acc
 	} else {
 		shard := nth(i, etstableShards(tbl))
-		var me AlPid[EtsShardReply] = self()
-		ref := sysTimeNs()
-		_s := send(shard, EtsCmdKeys{ReplyTo: me, Ref: ref, Deadline: etsDeadline()})
-		ks := func() any {
-			__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
-			if __xar_msg == nil {
-				return nil
-			} else {
-				__xar_m := alAt(__xar_msg, 1)
-				if __xar_v, ok := __xar_m.(EtsReplyKeys); ok {
-					r2 := __xar_v.Ref
-					_ = r2
-					val := __xar_v.Ks
-					_ = val
-					if (r2 == ref) {
-						return val
+		if (!alTruthy(__acr_rt_pid_alive(shard))) {
+			return etsKeysLoop(tbl, alWrap((i + 1)), n, acc)
+		} else {
+			var me AlPid[EtsShardReply] = self()
+			ref_2 := etsFreshRef()
+			_s := send(shard, EtsCmdKeys{ReplyTo: me, Ref: ref_2, Deadline: etsDeadline()})
+			ks := func() any {
+				__xar_msg := alRecvTimeout(etsWaitMs()) // recv-match
+				if __xar_msg == nil {
+					return nil
+				} else {
+					__xar_m := alAt(__xar_msg, 1)
+					if __xar_v, ok := __xar_m.(EtsReplyKeys); ok {
+						r2 := __xar_v.Ref
+						_ = r2
+						val := __xar_v.Ks
+						_ = val
+						if (r2 == ref_2) {
+							return val
+						}
 					}
+					return nil
 				}
-				return nil
-			}
-		}()
-		return etsKeysLoop(tbl, alWrap((i + 1)), n, append(acc, ks))
+			}()
+			return etsKeysLoop(tbl, alWrap((i + 1)), n, append(acc, ks))
+		}
 	}
 }
 

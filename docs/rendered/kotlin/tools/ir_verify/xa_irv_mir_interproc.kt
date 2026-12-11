@@ -1467,12 +1467,9 @@ private fun xavAmirBlkArgPlain(imap: XaiInstVec, ins: List<Any?>, op: Long, idx:
     )
 }
 
-// Summarize every block `b` in `[b, nb)` of one MIR function into `(vec use-mask def-mask succs callees)`; a block
-// whose successors cannot be resolved reads every GPR (53199): unreachable it adds nothing, reachable the verifier
-// rejects its function anyway. Returns (values t acc acyclic cl), `acyclic` when every successor follows its block
-// (one backward pass then reaches the liveness fixed point) and `cl` every user callee target, `fn-name` included,
-// which also stands for a jump back to the function's own entry block 0 (re-entering its entry environment).
-private fun xavAmirFnArgBlks(b: Long, nb: Long, bmap: XaiBlkVec, imap: XaiInstVec, llist: List<Any?>, l2b: XaiStrIntMap, fnName: String, ngc: Long, hasJtbl: Boolean, jtblMap: XaiJtblMap, acc: Map<Long, Any?>, acyc: Boolean, cl: List<Any?>): Any? {
+// Summarize every block `b` in `[b, nb)` of one MIR function into `!vec` slot `b` = `(vec use-mask def-mask succs callees)`.
+// !unique: acc: (!vec any)
+private fun xavAmirFnArgBlks(b: Long, nb: Long, bmap: XaiBlkVec, imap: XaiInstVec, llist: List<Any?>, l2b: XaiStrIntMap, fnName: String, ngc: Long, hasJtbl: Boolean, jtblMap: XaiJtblMap, acc: List<Any?>, acyc: Boolean, cl: List<Any?>): Any? {
     if (b >= nb) {
         return listOf(true, acc, acyc, cl)
     } else {
@@ -1558,23 +1555,27 @@ private fun xavAmirSuccsAfterP(succs: XaiIntList, b: Long): Boolean {
     }
 }
 
-// Live-on-entry mask of block 0 under the current callee masks: one backward pass for an acyclic CFG, else the
-// iterated fixed point (xav-amir-fn-liveness-fix).
-private fun xavAmirFnLiveIn(nb: Long, bsum: Map<Long, Any?>, masks: XaiStrIntMap, acyc: Boolean): Long {
-    if (acyc) {
-        val (lin2, _chg) = xavAmirFnLivenessPass(nb - 1L, bsum, masks, emptyMap(), null)
-        return lin2.getOrDefault(0L, 0L)
-    } else {
-        return xavAmirFnLivenessFix(nb, bsum, masks, emptyMap(), 24L + nb)
+// Live-on-entry mask of block 0 under the current callee masks using a flat `!i64-vec` (slot `nb` = changed flag).
+private fun xavAmirFnLiveIn(nb: Long, bsum: List<Any?>, masks: XaiStrIntMap, acyc: Boolean): Long {
+    when {
+        nb <= 0L -> {
+            return 0L
+        }
+        acyc -> {
+            return (xavAmirFnLivenessPass(nb - 1L, nb, bsum, masks, i64VecMake(nb + 1L, 0L)))[0]
+        }
+        else -> {
+            return xavAmirFnLivenessFix(nb, bsum, masks, i64VecMake(nb + 1L, 0L), 24L + nb)
+        }
     }
 }
 
-// Union the live-in masks `lin` of successor blocks `succs`.
-private fun xavAmirSuccLiveOr(succs: XaiIntList, lin: XaiIntIntMap, acc: Long): Long {
+// Union the live-in masks `lin` (borrowed `&i64-vec`) of successor blocks `succs`.
+private fun xavAmirSuccLiveOr(succs: XaiIntList, lin: LongArray, acc: Long): Long {
     if (succs == null) {
         return acc
     } else {
-        return xavAmirSuccLiveOr(succs.second, lin, acc or lin.getOrDefault(succs.first, 0L))
+        return xavAmirSuccLiveOr(succs.second, lin, acc or lin[succs.first.toInt()])
     }
 }
 
@@ -1588,45 +1589,47 @@ private fun xavAmirArgEdgesOr(cs: List<Any?>, masks: XaiStrIntMap, acc: Long): L
     }
 }
 
-// One backward liveness pass over blocks `b` down to 0: (values lin changed).
-private fun xavAmirFnLivenessPass(b: Long, bsum: Map<Long, Any?>, masks: XaiStrIntMap, lin: XaiIntIntMap, chg: Boolean): Any? {
+// One in-place backward liveness pass over blocks `b` down to 0 on `!i64-vec` `lin` (sets `lin[nb] = 1` on change).
+// !unique: lin: !i64-vec, -> !i64-vec
+private fun xavAmirFnLivenessPass(b: Long, nb: Long, bsum: List<Any?>, masks: XaiStrIntMap, lin: LongArray): LongArray {
     if (b < 0L) {
-        return Pair(lin, chg)
+        return lin
     } else {
-        val v = bsum[b]
+        val v = bsum[b.toInt()]
         val cs = v[3]
         val u = if (cs == null) v[0] else xavAmirArgEdgesOr(cs, masks, v[0])
         val nv = u or (xavAmirSuccLiveOr(v[2], lin, 0L) and (53199L and (v[1] xor 65535L)))
-        val ov = lin.getOrDefault(b, 0L)
+        val ov = lin[b.toInt()]
         if (nv == ov) {
-            return xavAmirFnLivenessPass(b - 1L, bsum, masks, lin, chg)
+            return xavAmirFnLivenessPass(b - 1L, nb, bsum, masks, lin)
         } else {
-            return xavAmirFnLivenessPass(b - 1L, bsum, masks, (lin + (b to nv)), true)
+            return xavAmirFnLivenessPass(b - 1L, nb, bsum, masks, i64VecSet(i64VecSet(lin, b, nv), nb, 1L))
         }
     }
 }
 
-// Iterate intra-procedural liveness to its fixed point and return block 0's live-in mask (53199 if not converged).
-private fun xavAmirFnLivenessFix(nb: Long, bsum: Map<Long, Any?>, masks: XaiStrIntMap, lin: XaiIntIntMap, steps: Long): Long {
+// Iterate intra-procedural liveness to its fixed point in place on `!i64-vec` and return block 0's live-in mask.
+// !unique: lin: !i64-vec
+private fun xavAmirFnLivenessFix(nb: Long, bsum: List<Any?>, masks: XaiStrIntMap, lin: LongArray, steps: Long): Long {
     if (steps <= 0L) {
         return 53199L
     } else {
-        val (lin2, chg) = xavAmirFnLivenessPass(nb - 1L, bsum, masks, lin, null)
-        if (chg != null) {
+        val lin2: LongArray = xavAmirFnLivenessPass(nb - 1L, nb, bsum, masks, i64VecSet(lin, nb, 0L)) // !unique
+        if (lin2[nb.toInt()] == 1L) {
             return xavAmirFnLivenessFix(nb, bsum, masks, lin2, steps - 1L)
         } else {
-            return lin2.getOrDefault(0L, 0L)
+            return lin2[0]
         }
     }
 }
 
 // True when some block in `[b, nb)` has a user callee.
-private fun xavAmirFnHasCalleesP(b: Long, nb: Long, bsum: Map<Long, Any?>): Boolean {
+private fun xavAmirFnHasCalleesP(b: Long, nb: Long, bsum: List<Any?>): Boolean {
     when {
         b >= nb -> {
             return null
         }
-        bsum[b][3] != null -> {
+        bsum[b.toInt()][3] != null -> {
             return true
         }
         else -> {
@@ -1724,7 +1727,7 @@ private fun xavAmirInterprocFn(fe: Any?, masks: XaiStrIntMap, cfgs: List<Any?>, 
         nth(1L, fe),
         hasJtbl,
         jmap,
-        emptyMap(),
+        vecMake(nb, null),
         true,
         null
     )

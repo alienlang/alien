@@ -95,9 +95,13 @@ pub fn xae_lookup_tdecl_params(nm: String, smap: XaeSymMap) -> Val {
     smap.get(string_to_symbol(concat("__typ_params:", nm)))
 }
 
-/// Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent.
+/// Looks up a registered type alias record #(tparams rhs) by lowercase name, skipping symbol interning when no aliases exist.
 pub fn xae_lookup_alias(nm: String, smap: XaeSymMap) -> Val {
-    smap.get(string_to_symbol(concat("__typ_alias:", nm)))
+    if smap.get(sym("__xae_has_alias")).is_none() {
+        None
+    } else {
+        smap.get(string_to_symbol(concat("__typ_alias:", nm)))
+    }
 }
 
 /// Collects all alias names referenced across a list of type expressions for cycle detection.
@@ -1928,15 +1932,9 @@ pub fn xae_norm_sym_type_in(s: String, smap: Val) -> Val {
     }
 }
 
-/// Checks whether a runtime descriptor value is a string starting with the given prefix.
+/// Checks whether a runtime descriptor value is a string starting with the given prefix (zero substring allocation).
 pub fn xae_str_pfx_p(s: Val, pfx: String) -> bool {
-    (
-        stringp(s) &&
-        (
-            (s.len() >= pfx.len()) &&
-            ((&s[0..pfx.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == pfx)
-        )
-    )
+    (if stringp(s) { string_eq_at(s, 0, pfx) } else { None })
 }
 
 /// Recovers the inner runtime descriptor of an "opt:<inner>" nullable descriptor, mirroring xae-type-ok-p's decoding.
@@ -2535,31 +2533,36 @@ pub fn xae_exact_num_pt_p(pt: Val) -> bool {
     ((pt == "int") || ((pt == "num") || ((pt == "opt:int") || (pt == "opt:num"))))
 }
 
-/// Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
-/// plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
+/// Checks all typed call arguments against parameter descriptors, fast-pathing `any` (0) and `i64` (1) inline.
 pub fn xae_check_ptypes(pts: Val, vals: Val, smap: Val, cname: Val) -> Val {
     if (pts.is_none() || vals.is_none()) {
         true
-    } else if al_truthy(&(xae_type_ok_p(head(pts), head(vals), smap))) {
-        xae_check_ptypes(tail(pts), tail(vals), smap, cname)
-    } else if (head(pts) == 1) {
-        if (numberp(head(vals)) && (!f64p(head(vals)))) {
-            xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
-        } else {
-            xae_raise(concat("Type error: expected i64, got ", xae_type_name(head(vals))))
-        }
-    } else if (head(pts) == "i64raw") {
-        if (numberp(head(vals)) && (!f64p(head(vals)))) {
-            xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
-        } else {
-            xae_raise(concat("Type error: expected i64, got ", xae_type_name(head(vals))))
-        }
-    } else if (al_truthy(&(xae_union_pt_p(head(pts)))) ||
-        al_truthy(&(xae_exact_num_pt_p(head(pts)))) ||
-        al_truthy(&(xae_t12_named_pt_p(head(pts))))) {
-        xae_raise(concat("Type error: expected ", xae_type_expected_name(head(pts)), ", got ", xae_type_name(head(vals))))
     } else {
-        xae_raise("Runtime type error")
+        let pt = head(pts);
+        let v = head(vals);
+        if (al_eq(pt, 0) ||
+            (al_eq(pt, 1) && al_truthy(&(fixnump(v)))) ||
+            al_truthy(&(xae_type_ok_p(pt, v, smap)))) {
+            xae_check_ptypes(tail(pts), tail(vals), smap, cname)
+        } else if (pt == 1) {
+            if (numberp(v) && (!f64p(v))) {
+                xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+            } else {
+                xae_raise(concat("Type error: expected i64, got ", xae_type_name(v)))
+            }
+        } else if (pt == "i64raw") {
+            if (numberp(v) && (!f64p(v))) {
+                xae_raise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+            } else {
+                xae_raise(concat("Type error: expected i64, got ", xae_type_name(v)))
+            }
+        } else if (al_truthy(&(xae_union_pt_p(pt))) ||
+            al_truthy(&(xae_exact_num_pt_p(pt))) ||
+            al_truthy(&(xae_t12_named_pt_p(pt)))) {
+            xae_raise(concat("Type error: expected ", xae_type_expected_name(pt), ", got ", xae_type_name(v)))
+        } else {
+            xae_raise("Runtime type error")
+        }
     }
 }
 
@@ -2676,25 +2679,37 @@ pub fn xae_pt_remove(pt: Val, xs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
 /// moving each tail return type to the front (deduplicated) to preserve exact inner-to-outer error ordering.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_eval_seq_rt_d(body: Val, lenv: Val, cgenv: Val, rt: Val, cname: Val, d: i64) -> Val {
-    let cur = xae_genv_chk(cgenv);
+    let cur = al_at(cgenv, 10);
     if ((!cur.is_none()) && (head(cur) == d)) {
         let ps = tail(cur);
-        let g1 = if (pairp(ps) && (rt == head(ps))) {
+        let g1 = if (pairp(ps) && (al_eq(rt, head(ps)) || (rt == head(ps)))) {
             cgenv
         } else {
             xae_genv_with_chk(cgenv, cons(d, cons(rt, xae_pt_remove(rt, ps, None))))
         };
-        xae_eval_seq_d(body, lenv, g1, d)
-    } else if al_truthy(&(xae_depth_limit_p(d, cgenv))) {
+        if (pairp(body) && tail(body).is_none()) {
+            xae_eval_raw_d(head(body), lenv, g1, d)
+        } else {
+            xae_eval_seq_d(body, lenv, g1, d)
+        }
+    } else if al_truthy(&(xae_depth_limit_m(d, cgenv))) {
         xae_raise("Maximum recursion depth exceeded")
     } else {
         let nd = al_wrap((d + 1));
         let g1 = xae_genv_with_chk(cgenv, cons(nd, vec![rt]));
-        let (res, ng) = xae_eval_seq_d(body, lenv, g1, nd);
-        let pend_pair = xae_genv_chk(ng);
+        let (res, ng) = if (pairp(body) && tail(body).is_none()) {
+    xae_eval_raw_d(head(body), lenv, g1, nd)
+} else {
+    xae_eval_seq_d(body, lenv, g1, nd)
+};
+        let pend_pair = al_at(ng, 10);
         let pend = (if (pairp(pend_pair) && (head(pend_pair) == nd)) { tail(pend_pair) } else { vec![rt] });
         let ng1 = (if al_eq(ng, g1) { cgenv } else { xae_genv_with_chk(ng, cur) });
-        let res1 = xae_check_rets(pend, res, xae_genv_structs(ng1), cname);
+        let res1 = if (pairp(pend) && tail(pend).is_none() && al_eq(head(pend), 1) && al_truthy(&(fixnump(res)))) {
+            res
+        } else {
+            xae_check_rets(pend, res, al_at(ng1, 5), cname)
+        };
         (res1, ng1)
     }
 }
@@ -3083,7 +3098,14 @@ pub fn xae_eval_defstruct(args: Val, genv: Val) -> Val {
                 xae_field_types(raw_fields, None)
             )
         };
-        let g1 = xae_genv_with_structs(genv, smap1);
+        let g1 = {
+            let g0 = xae_genv_with_structs(genv, smap1);
+            if raw_kind.is_none() {
+                g0
+            } else {
+                map_put(g0, 17, None)
+            }
+        };
         let g2 = xae_env_define_global(
             mksym,
             if raw_kind.is_none() {
@@ -3537,7 +3559,7 @@ pub fn xae_eval_type(args: Val, genv: Val) -> Val {
         } else if (!decl.is_none()) {
             xae_raise(concat("Type error: duplicate type definition ", aname))
         } else {
-            let smap1 = map_put(map_put(map_put(smap, string_to_symbol(concat("__typ_decl:", aname)), ntparams), string_to_symbol(concat("__typ_params:", aname)), tparams), string_to_symbol(concat("__typ_alias:", aname)), vec![tparams, rhs]);
+            let smap1 = map_put(map_put(map_put(map_put(smap, sym("__xae_has_alias"), true), string_to_symbol(concat("__typ_decl:", aname)), ntparams), string_to_symbol(concat("__typ_params:", aname)), tparams), string_to_symbol(concat("__typ_alias:", aname)), vec![tparams, rhs]);
             let _cyc = xae_alias_check_dfs(aname, HashMap::new(), HashMap::new(), smap1);
             let _val = xae_validate_and_expand_ret_type(rhs, smap1, xae_tparam_set(tparams, HashMap::new()), xae_tparam_set(tparams, HashMap::new()));
             (None, xae_genv_with_structs(genv, smap1))

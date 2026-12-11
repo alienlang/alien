@@ -3138,24 +3138,33 @@ xar_st_cpp_regress(Td) ->
                 CppCode = xar_st_m_rs(RegSrc, al_cdr(PresReg), "cpp", true),
                 CppCode
             end,
-            TxtOk = xar_st_m_chk(
-                RegRes,
-                a__has(
-                    "OkT",
-                    "ErrT",
-                    "AlBox<Chain>",
-                    "AlBox<IList>",
-                    "std::monostate",
-                    "[[noreturn]]",
-                    "std::string(\"a\\000b\", 3)",
-                    "?\\?=",
-                    "\\342\\200\\256",
-                    "xar_init_",
-                    "[]() -> int",
-                    "// effects: !io"
-                ),
-                a__no("... return", "__xar_", "__v")
-            ),
+            DunderKw = xar_cpp_kw_map(),
+            DunderOk = ((xar_cpp_sanitize_ident("a__b", DunderKw) =:= "a_x_b") andalso
+                (xar_cpp_sanitize_ident("a___b", DunderKw) =:= "a_x_x_b") andalso
+                (xar_cpp_sanitize_ident("a____b", DunderKw) =:= "a_x_x_x_b") andalso
+                (string_find(xar_cpp_sanitize_ident("a_____b", DunderKw), "__", 0) < 0)),
+            TxtOk = case al_truthy(DunderOk) of
+                true ->
+                    xar_st_m_chk(
+                        RegRes,
+                        a__has(
+                            "OkT",
+                            "ErrT",
+                            "AlBox<Chain>",
+                            "AlBox<IList>",
+                            "std::monostate",
+                            "[[noreturn]]",
+                            "std::string(\"a\\000b\", 3)",
+                            "?\\?=",
+                            "\\342\\200\\256",
+                            "xar_init_",
+                            "[]() -> int",
+                            "// effects: !io"
+                        ),
+                        a__no("... return", "__xar_", "__v")
+                    );
+                false -> nil
+            end,
             Cp = xar_path_join(Td, "cpp_regress.cpp"),
             write_file(Cp, (RegRes ++ DriverCpp)),
             {values, GOk, GErr} = xar_compile_run_cpp("g++", Cp, Td, "CPP20_REGRESS_OK\n"),

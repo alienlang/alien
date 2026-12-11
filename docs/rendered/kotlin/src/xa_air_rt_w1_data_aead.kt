@@ -1813,7 +1813,7 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                             listOf(
                                 listOf("out", "val", listOf("call", "rt_str_alloc", listOf("+", "plen", 16L))),
                                 listOf("op", "i64", listOf("+", listOf("-", listOf("val->i64", "out"), 2L), 16L)),
-                                listOf("ctx", "ptr", listOf("alloca", 104L))
+                                listOf("ctx", "ptr", listOf("alloca", 112L))
                             ),
                             listOf("store", "i64", "ctx", 0L, listOf("+", listOf("-", listOf("val->i64", "key"), 2L), 16L)),
                             listOf(
@@ -1833,6 +1833,7 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                             listOf("store", "i64", "ctx", 80L, "nlen"),
                             listOf("store", "i64", "ctx", 88L, 0L),
                             listOf("store", "i64", "ctx", 96L, 0L),
+                            listOf("store", "i64", "ctx", 104L, 0L),
                             listOf(
                                 "if",
                                 listOf(
@@ -1950,7 +1951,7 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                                 listOf(
                                     listOf("out", "val", listOf("call", "rt_str_alloc", "clen")),
                                     listOf("cp", "i64", listOf("+", listOf("-", listOf("val->i64", "ct"), 2L), 16L)),
-                                    listOf("ctx", "ptr", listOf("alloca", 104L))
+                                    listOf("ctx", "ptr", listOf("alloca", 112L))
                                 ),
                                 listOf("store", "i64", "ctx", 0L, listOf("+", listOf("-", listOf("val->i64", "key"), 2L), 16L)),
                                 listOf(
@@ -1970,6 +1971,7 @@ private fun xaAirRtW1dAeadAesBuiltins(): Any? {
                                 listOf("store", "i64", "ctx", 80L, "nlen"),
                                 listOf("store", "i64", "ctx", 88L, 0L),
                                 listOf("store", "i64", "ctx", 96L, 0L),
+                                listOf("store", "i64", "ctx", 104L, 0L),
                                 listOf(
                                     "if",
                                     listOf(

@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -100,6 +103,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -246,6 +260,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_air_rt_w1_sys_gc_b.aln",
 		"xa_air_rt_w1_sys_io.aln",
 		"xa_air_rt_w1_fd.aln",
+		"xa_air_rt_w1_r5.aln",
 		"xa_air_rt_w1_uring.aln",
 		"xa_air_rt_w2_sb.aln",
 		"xa_air_rt_w2_sb_iso.aln",
@@ -267,6 +282,7 @@ func xacCompilerModules() XacStrlist {
 		"xa_air_opt_ipa.aln",
 		"xa_air_opt_ipa_ret.aln",
 		"xa_air_opt_airl_a.aln",
+		"xa_air_opt_airl_a2.aln",
 		"xa_air_opt_licm.aln",
 		"xa_air_opt_loop.aln",
 		"xa_air_opt_loop_vec.aln",
@@ -284,15 +300,18 @@ func xacCompilerModules() XacStrlist {
 		"xa_be_x64.aln",
 		"xa_be_x64_isel_a.aln",
 		"xa_be_x64_isel_b.aln",
+		"xa_be_x64_isel_c.aln",
 		"xa_be_x64_term.aln",
 		"xa_be_x64_peep.aln",
 		"xa_be_x64_opts_a.aln",
 		"xa_be_x64_opts_b.aln",
 		"xa_be_x64_api.aln",
+		"xa_be_x64_api_b.aln",
 		"xa_be_x64_selftest_a.aln",
 		"xa_be_x64_selftest_b.aln",
 		"xa_be_x64_leaf.aln",
 		"xa_be_x64_media_leaf.aln",
+		"xa_be_x64_r5_leaf.aln",
 		"xa_be_a64.aln",
 		"xa_be_a64_asm_a.aln",
 		"xa_be_a64_asm_b.aln",
@@ -307,20 +326,24 @@ func xacCompilerModules() XacStrlist {
 		"xa_be_a64_prog_a.aln",
 		"xa_be_a64_prog_b.aln",
 		"xa_be_a64_media_leaf.aln",
+		"xa_be_a64_r5_leaf.aln",
 		"xa_be_a64_selftest_a.aln",
 		"xa_be_a64_selftest_b.aln",
 		"xa_be_wasm.aln",
 		"xa_be_wasm_isel.aln",
+		"xa_be_wasm_isel_b.aln",
 		"xa_be_wasm_vec.aln",
 		"xa_be_wasm_diet.aln",
 		"xa_be_wasm_cfg.aln",
 		"xa_be_wasm_media_leaf.aln",
+		"xa_be_wasm_r5_leaf.aln",
 		"xa_comp_mac.aln",
 		"xa_comp_mac_struct.aln",
 		"xa_comp_newtype.aln",
 		"xa_comp_mac_match.aln",
 		"xa_comp_mpat.aln",
 		"xa_comp_mac_expand.aln",
+		"xa_comp_mac_expand_b.aln",
 		"xa_comp_mac_hygiene.aln",
 		"xa_comp_mac_module.aln",
 		"xa_comp_traits.aln",

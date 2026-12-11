@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -51,6 +51,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -464,14 +478,35 @@ func xavListFold[A any, B any](f func(B, A) B, acc B, xs []A) B {
 	}
 }
 
-// Tail-recursive proper-list length counter returning -1 on improper/dotted lists.
+// Tail-recursive proper-list length counter returning -1 on improper/dotted lists (4x unrolled).
 func xavListLenLoop(xs any, acc int64) int64 {
 	if (xs == nil) {
 		return acc
-	} else if pairp(xs) {
-		return xavListLenLoop(alTail(xs), alWrap((acc + 1)))
-	} else {
+	} else if (!pairp(xs)) {
 		return -1
+	} else {
+		t1 := alTail(xs)
+		if (t1 == nil) {
+			return alWrap((acc + 1))
+		} else if (!pairp(t1)) {
+			return -1
+		} else {
+			t2 := alTail(t1)
+			if (t2 == nil) {
+				return alWrap((acc + 2))
+			} else if (!pairp(t2)) {
+				return -1
+			} else {
+				t3 := alTail(t2)
+				if (t3 == nil) {
+					return alWrap((acc + 3))
+				} else if (!pairp(t3)) {
+					return -1
+				} else {
+					return xavListLenLoop(alTail(t3), alWrap((acc + 4)))
+				}
+			}
+		}
 	}
 }
 
@@ -1495,16 +1530,181 @@ func xavBuildMaskMapLoop[K any, V any](xs []K, mask V, m map[K]V) map[K]V {
 	)
 }
 
-// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
-// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
+// Identifies runtime calls whose result in `rax` is raw/unboxed or undefined/clobbered (never a valid GC-traced
+// Alien `val`): integer/u64/bool unboxers and probes, float/vector-scratch helpers returning in `xmm0` or frame
+// scratch, void helpers, and raw/void-returning `rt_ffi_*` helpers.
 func xavRtI64UnboxP(tgt any) any {
-	return (alEqual(tgt, "rt_val_to_i64") ||
-		alEqual(tgt, "rt_val_to_raw_i64") ||
-		alEqual(tgt, "rt_w1d_in_nursery") ||
-		alEqual(tgt, "rt_w1d_strbuf_writable") ||
-		alEqual(tgt, "rt_w1d_vec_writable") ||
-		(xavAmirVecScratchSize(tgt) > 0))
+	return alOr(
+		alEqual(tgt, "rt_val_to_i64"),
+		func() any {
+			return alOr(
+				alEqual(tgt, "rt_val_to_raw_i64"),
+				func() any {
+					return alOr(
+						alEqual(tgt, "rt_w1d_val_to_low_u64"),
+						func() any {
+							return alOr(
+								alEqual(tgt, "rt_w1d_in_nursery"),
+								func() any {
+									return alOr(
+										alEqual(tgt, "rt_w1d_strbuf_writable"),
+										func() any {
+											return alOr(
+												alEqual(tgt, "rt_w1d_vec_writable"),
+												func() any {
+													return alOr(
+														alEqual(tgt, "rt_w1d_hash_seed"),
+														func() any {
+															return alOr(
+																alEqual(tgt, "rt_b_i64_bit_raw"),
+																func() any {
+																	return alOr(
+																		alEqual(tgt, "rt_cmp"),
+																		func() any {
+																			return alOr(
+																				alEqual(tgt, "rt_cmp_i"),
+																				func() any {
+																					return alOr(
+																						alEqual(tgt, "rt_equal_bool"),
+																						func() any {
+																							return alOr(
+																								alEqual(tgt, "rt_f32_to_f16"),
+																								func() any {
+																									return alOr(
+																										alEqual(tgt, "rt_f64_unbox"),
+																										func() any {
+																											return alOr(
+																												alEqual(tgt, "rt_f64_both"),
+																												func() any {
+																													return alOr(
+																														alEqual(tgt, "rt_f16_to_f32"),
+																														func() any {
+																															return alOr(
+																																alEqual(tgt, "rt_b_f64_vec_sum_u"),
+																																func() any {
+																																	return alOr(
+																																		alEqual(tgt, "rt_b_f64_vec_dot_u"),
+																																		func() any {
+																																			return alOr(
+																																				alEqual(tgt, "rt_fma_soft_f64"),
+																																				func() any {
+																																					return alOr(
+																																						alEqual(tgt, "rt_fma_soft_f32"),
+																																						func() any {
+																																							return alOr(
+																																								alEqual(tgt, "rt_fmsub_soft_f64"),
+																																								func() any {
+																																									return alOr(
+																																										alEqual(tgt, "rt_fmsub_soft_f32"),
+																																										func() any {
+																																											return alOr(
+																																												alEqual(tgt, "rt_rem_slot"),
+																																												func() any {
+																																													return alOr(
+																																														alEqual(tgt, "rt_arena_enter"),
+																																														func() any {
+																																															return alOr(
+																																																alEqual(tgt, "rt_arena_unwind_to"),
+																																																func() any {
+																																																	return alOr(
+																																																		alEqual(tgt, "rt_arena_unwind_to_depth"),
+																																																		func() any {
+																																																			return alOr(
+																																																				alEqual(tgt, "rt_arena_exit_mv"),
+																																																				func() any {
+																																																					return alOr(
+																																																						alEqual(tgt, "rt_sandbox_tick"),
+																																																						func() any {
+																																																							return alOr(
+																																																								alEqual(tgt, "rt_ffi_f64_dot_ptr_u"),
+																																																								func() any {
+																																																									return alOr(
+																																																										alEqual(tgt, "rt_ffi_cleanup_pop_one"),
+																																																										func() any {
+																																																											return alOr(
+																																																												alEqual(tgt, "rt_ffi_cleanup_unwind"),
+																																																												func() any {
+																																																													return alOr(
+																																																														alEqual(tgt, "rt_ffi_set_last_err"),
+																																																														func() any {
+																																																															return alOr(
+																																																																alEqual(tgt, "rt_ffi_clear_last_err"),
+																																																																func() any {
+																																																																	return alOr(
+																																																																		alEqual(tgt, "rt_ffi_set_last_err_val"),
+																																																																		func() any {
+																																																																			return alOr(
+																																																																				alAnd(stringp(tgt), func() any { return stringEqAt(tgt, 0, "rt_ffi_val_to_") }),
+																																																																				func() any {
+																																																																					return (xavAmirVecScratchSize(tgt) > 0)
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
@@ -1584,6 +1784,14 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_b_bytes_u16be_at",
 			"rt_b_bytes_u32be_at",
 			"rt_b_fxmulhi",
+			"rt_w1d_val_to_low_u64",
+			"rt_b_u64_add_carry",
+			"rt_b_u64_sub_borrow",
+			"rt_b_u64_eq",
+			"rt_b_u64_lt",
+			"rt_b_u64_le",
+			"rt_b_u64_gt",
+			"rt_b_u64_ge",
 			"rt_b_i64_bit_raw",
 			"rt_b_i64_popcnt",
 			"rt_b_i64_ctz",
@@ -1601,6 +1809,7 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_w1d_strbuf_writable",
 			"rt_w1d_in_nursery",
 			"rt_w1d_vec_writable",
+			"rt_w1d_hash_seed",
 			"rt_b_i32_vec_ref",
 			"rt_b_u8_vec_ref",
 			"rt_b_u8_vec_u16_at",
@@ -1619,6 +1828,8 @@ func xavRtStrictNoallocSet() XaiStrSet {
 			"rt_b_map_has_raw",
 			"rt_b_map_get_sym_raw",
 			"rt_b_map_has_sym_raw",
+			"rt_b_map_get_id_sub",
+			"rt_b_map_get_str_sub",
 			"rt_map_get_str_range",
 			"rt_b_string_eq_at",
 			"rt_b_string_find",
@@ -1892,6 +2103,34 @@ func xavRtXmmPreserveSet() XaiStrSet {
 			"rt_b_bytes_u16be_at",
 			"rt_b_bytes_u32be_at",
 			"rt_b_fxmulhi",
+			"rt_w1d_val_to_low_u64",
+			"rt_w1d_u64_to_val",
+			"rt_w1d_i64_to_val",
+			"rt_b_u64",
+			"rt_b_u64_to_i64",
+			"rt_b_u64_not",
+			"rt_b_u64_bswap",
+			"rt_b_u64_add",
+			"rt_b_u64_sub",
+			"rt_b_u64_mul",
+			"rt_b_u64_mulhi",
+			"rt_b_u64_div",
+			"rt_b_u64_rem",
+			"rt_b_u64_add_carry",
+			"rt_b_u64_sub_borrow",
+			"rt_b_u64_and",
+			"rt_b_u64_or",
+			"rt_b_u64_xor",
+			"rt_b_u64_shl",
+			"rt_b_u64_shr",
+			"rt_b_u64_sar",
+			"rt_b_u64_rotl",
+			"rt_b_u64_rotr",
+			"rt_b_u64_eq",
+			"rt_b_u64_lt",
+			"rt_b_u64_le",
+			"rt_b_u64_gt",
+			"rt_b_u64_ge",
 			"rt_b_i64_bit_raw",
 			"rt_b_i64_popcnt",
 			"rt_b_i64_ctz",
@@ -1902,6 +2141,7 @@ func xavRtXmmPreserveSet() XaiStrSet {
 			"rt_b_bytes_write_file",
 			"rt_b_make_map",
 			"rt_b_map_get_sym_raw",
+			"rt_b_map_get_id_sub",
 			"rt_b_map_has_sym_raw",
 			"rt_map_get_str_range",
 			"rt_b_read_file",
@@ -1961,6 +2201,7 @@ func xavRtXmmPartialMap() XaiStrIntMap {
 			"rt_b_u8_vec_find",
 			"rt_b_map_get",
 			"rt_b_map_get_raw",
+			"rt_b_map_get_str_sub",
 			"rt_b_map_has",
 			"rt_b_map_has_raw",
 			"rt_b_map_put",
@@ -2023,16 +2264,58 @@ func xavMakeRtTables() []any {
 	}
 }
 
-// Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-// MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
-// list on every call or jump the step verifies.
-func xavRtTbl(rtTbls []any, k int64, dflt any) any {
+// Fallback k-step walk for legacy list-shaped runtime tables.
+// local
+func xavRtTblList(rtTbls any, k int64, dflt any) any {
 	if (!pairp(rtTbls)) {
 		return dflt
 	} else if (k <= 0) {
 		return alHead(rtTbls)
 	} else {
-		return xavRtTbl(alTail(rtTbls), alWrap((k - 1)), dflt)
+		return xavRtTblList(alTail(rtTbls), alWrap((k - 1)), dflt)
+	}
+}
+
+// Slot `k` of the runtime tables record (O(1) on vec `tbls`, k-step walk on legacy list `rt-tbls`), or `dflt`.
+func xavRtTbl(rtTbls any, k int64, dflt any) any {
+	if vecp(rtTbls) {
+		if ((k >= 0) && (k < alLen(rtTbls))) {
+			return alAt(rtTbls, k)
+		} else {
+			return dflt
+		}
+	} else {
+		return xavRtTblList(rtTbls, k, dflt)
+	}
+}
+
+// Return true if `fn-name` is in `mir-nhr` (O(1) cached slot 18 on per-fn vec `rt-tbls`, else map lookup).
+func xavRtInNhrP(rtTbls any, fnName string) bool {
+	if (vecp(rtTbls) && (alLen(rtTbls) >= 22)) {
+		return alAt(rtTbls, 18)
+	} else {
+		mnhr := xavRtTbl(rtTbls, 5, nil)
+		return ((!(mnhr == nil)) && alHas(mnhr, fnName))
+	}
+}
+
+// Return true if `fn-name` is a bound AIR-L `raw-mv` function (O(1) cached slot 19 on per-fn vec `rt-tbls`).
+func xavRtInRawMvP(rtTbls any, fnName string) bool {
+	if (vecp(rtTbls) && (alLen(rtTbls) >= 22)) {
+		return alAt(rtTbls, 19)
+	} else {
+		rm := xavRtTbl(rtTbls, 16, nil)
+		return ((!(rm == nil)) && alHas(rm, fnName))
+	}
+}
+
+// Return true if `fn-name` is in `mir-ipra` (O(1) cached slot 21 on per-fn vec `rt-tbls`).
+func xavRtInIpraP(rtTbls any, fnName string) bool {
+	if (vecp(rtTbls) && (alLen(rtTbls) >= 22)) {
+		return alAt(rtTbls, 21)
+	} else {
+		mp := xavRtTbl(rtTbls, 13, nil)
+		return ((!(mp == nil)) && alHas(mp, fnName))
 	}
 }
 
@@ -2061,11 +2344,11 @@ func xavMvUserCallP(lbl any) bool {
 }
 
 // Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) (int64, int64, int64, int64) {
-	raxOnly := nth(1, rtTbls)
-	ccaSet := nth(2, rtTbls)
-	xmmPres := nth(3, rtTbls)
-	xmmPart := nth(4, rtTbls)
+func xavCallClobberMasks(lbl any, rtTbls any, fnMvMin XaiStrIntMap) (int64, int64, int64, int64) {
+	raxOnly := func() any { if vecp(rtTbls) { return alAt(rtTbls, 1) }; return nth(1, rtTbls) }()
+	ccaSet := func() any { if vecp(rtTbls) { return alAt(rtTbls, 2) }; return nth(2, rtTbls) }()
+	xmmPres := func() any { if vecp(rtTbls) { return alAt(rtTbls, 3) }; return nth(3, rtTbls) }()
+	xmmPart := func() any { if vecp(rtTbls) { return alAt(rtTbls, 4) }; return nth(4, rtTbls) }()
 	if alTruthy(xavMvUserCallP(lbl)) {
 		isF64abi := alAnd(stringp(lbl), func() any { return xavStrEndsWithP(lbl, "$f64") })
 		mvn := func() any { if ((!(lbl == nil)) && (!(alTruthy(xavStrStartsWithP(lbl, "rt_"))))) { return alMapGetOr(fnMvMin, xavNormCalleeFn(lbl), 1) }; return 1 }()
@@ -2863,6 +3146,12 @@ func xavX64LowerEdges() []any {
 			[]any{alSym("remove"), []any{alSym("call"), "rt_w1d_vec_writable"}},
 		},
 		[]any{
+			"call.rt",
+			alSym("rt-hash-seed-0x1"),
+			[]any{alSym("add")},
+			[]any{alSym("remove"), []any{alSym("call"), "rt_w1d_hash_seed"}},
+		},
+		[]any{
 			"br",
 			alSym("fused-writable-probe"),
 			[]any{alSym("add")},
@@ -3076,6 +3365,8 @@ func xavX64LowerEdgeNonEdges() []any {
 		"rt_b_map_has",
 		"rt_b_map_get_sym_raw",
 		"rt_b_map_get_raw",
+		"rt_b_map_get_id_sub",
+		"rt_b_map_get_str_sub",
 		"rt_b_map_get",
 		"rt_b_fx_sub",
 		"rt_b_fx_mul",
@@ -3091,7 +3382,7 @@ func xavX64LowerEdgeNonEdges() []any {
 
 // RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 func xavX64LowerEdgeDataSyms() []any {
-	return []any{"rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"}
+	return []any{"rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c", "rt_hash_seed"}
 }
 
 // True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.

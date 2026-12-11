@@ -16,7 +16,8 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
   }
   return Uint8Array.from(out);
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
@@ -1461,8 +1462,15 @@ function xaAeadGcmTailOnto(acc, nr, p) {
     subRi(1n, 16n),
     jmp((p + "_bulk1")),
     label((p + "_rem")),
+    movRm(8n, 4n, 272n),
+    movRm(0n, 8n, 104n),
     cmpRi(1n, 0n),
+    jcc("ne", (p + "_rem_go")),
+    cmpRi(9n, 0n),
+    jcc("ne", (p + "_payload_done")),
+    cmpRi(0n, 0n),
     jcc("e", (p + "_payload_done")),
+    label((p + "_rem_go")),
     movdquXm(12n, 4n, 304n),
     padddXx(11n, 12n),
     movdqaXx(0n, 11n),
@@ -1475,6 +1483,8 @@ function xaAeadGcmTailOnto(acc, nr, p) {
     pxorXx(1n, 1n),
     movdquMx(4n, 288n, 1n),
     xorRr(10n, 10n),
+    cmpRi(1n, 0n),
+    jcc("e", (p + "_rem_tail")),
     label((p + "_rem_lp")),
     movzxRm8(0n, 6n, 0n),
     movRr(11n, 4n),
@@ -1494,6 +1504,25 @@ function xaAeadGcmTailOnto(acc, nr, p) {
     addRi(10n, 1n),
     cmpRr(10n, 1n),
     jcc("b", (p + "_rem_lp")),
+    label((p + "_rem_tail")),
+    cmpRi(9n, 0n),
+    jcc("ne", (p + "_rem_gh")),
+    movRm(8n, 4n, 272n),
+    movRm(0n, 8n, 104n),
+    cmpRi(0n, 0n),
+    jcc("e", (p + "_rem_gh")),
+    andRi(0n, 255n),
+    movRr(11n, 4n),
+    addRi(11n, 256n),
+    addRr(11n, 10n),
+    movzxRm8(8n, 11n, 0n),
+    xorRr(8n, 0n),
+    movMr8(2n, 0n, 8n),
+    movRr(11n, 4n),
+    addRi(11n, 288n),
+    addRr(11n, 10n),
+    movMr8(11n, 0n, 8n),
+    label((p + "_rem_gh")),
     movdquXm(0n, 4n, 288n)
   );
   return xaAeadGhashBlock(a6, 0n);
@@ -1703,6 +1732,13 @@ function xaRtAeadGcmOnto(acc, nr, name, p) {
     label((p + "_payload_done")),
     movRm(8n, 4n, 272n),
     movRm(0n, 8n, 40n),
+    cmpRi(9n, 0n),
+    jcc("ne", (p + "_len_nt")),
+    movRm(10n, 8n, 104n),
+    cmpRi(10n, 0n),
+    jcc("e", (p + "_len_nt")),
+    addRi(0n, 1n),
+    label((p + "_len_nt")),
     shlRi(0n, 3n),
     movMr(4n, 256n, 0n),
     movRm(0n, 8n, 24n),
@@ -3360,20 +3396,26 @@ function xaRtAeadNeededP(rtNames) {
                                       (
                                         al_bool((!(xaSbHasP("rt_fbip_secret_slot_aead_open_into", rtNames) === null))) ||
                                         (
-                                          al_bool((!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) === null))) ||
+                                          al_bool((!(xaSbHasP("rt_b_secret_slot_tls13_seal", rtNames) === null))) ||
                                           (
-                                            al_bool((!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) === null))) ||
+                                            al_bool((!(xaSbHasP("rt_b_secret_slot_tls13_open", rtNames) === null))) ||
                                             (
-                                              al_bool((!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) === null))) ||
+                                              al_bool((!(xaSbHasP("rt_b_secret_slot_aes128_ecb", rtNames) === null))) ||
                                               (
-                                                al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                                                al_bool((!(xaSbHasP("rt_b_secret_slot_hmac_into", rtNames) === null))) ||
                                                 (
-                                                  al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
+                                                  al_bool((!(xaSbHasP("rt_b_secret_slot_hkdf_expand", rtNames) === null))) ||
                                                   (
-                                                    al_bool((!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) === null))) ||
+                                                    al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
                                                     (
-                                                      al_bool((!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) === null))) ||
-                                                      al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                                      al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
+                                                      (
+                                                        al_bool((!(xaSbHasP("rt_b_i32_vec_argon2_fill_block", rtNames) === null))) ||
+                                                        (
+                                                          al_bool((!(xaSbHasP("rt_fbip_i32_vec_argon2_fill_block", rtNames) === null))) ||
+                                                          al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                                                        )
+                                                      )
                                                     )
                                                   )
                                                 )

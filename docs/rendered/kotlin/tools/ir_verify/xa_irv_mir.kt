@@ -167,6 +167,7 @@ private fun xavAmirRripRawLblP(lbl: Any?, codeLbls: XaiStrSet): Boolean {
         (lbl == "rt_has_avx2_fma" ||
             lbl == "rt_has_f16c" ||
             lbl == "rt_has_fsgsbase" ||
+            lbl == "rt_hash_seed" ||
             xavStrStartsWithP(lbl, "xpc_") != null))
 }
 
@@ -624,13 +625,17 @@ private fun xavAmirD4aPrivOpP(op: Long): Boolean {
     return ((op >= 227L && op <= 234L) || op == 237L)
 }
 
-// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes in an unprivileged AIR-bound dump.
+// Scan one MIR instruction list `insts` for D4a privileged ISA opcodes (`227..234`, `237`) with zero helper calls.
 private fun xavAmirUnprivD4aInsts(insts: Any?, fnName: String, idx: Long): String? {
     if (insts == null) {
         return null
     } else {
         val ins = insts.first
-        if (pairp(ins) && fixnump(ins.first) != null && xavAmirD4aPrivOpP(ins.first)) {
+        if (pairp(ins) &&
+            run {
+                val op = ins.first
+                (fixnump(op) != null && op >= 227L && (op <= 234L || op == 237L))
+            } != null) {
             return fnName + "@" + idx.toString() + ": forbidden privileged ISA op in unprivileged AIR-bound MIR: " + ins.first.toString()
         } else {
             return xavAmirUnprivD4aInsts(insts.second, fnName, idx + 1L)
@@ -644,7 +649,8 @@ fun xavAmirCheckUnprivD4aFns(mirFns: Any?): String? {
         return null
     } else {
         val fe = mirFns.first
-        val e = if (pairp(fe) && xavListLen(fe) >= 5L && pairp(nth(4L, fe))) xavAmirUnprivD4aInsts(nth(4L, fe), (nth(0L, fe)).toString(), 0L) else null
+        val t4 = if (pairp(fe) && pairp(fe.second) && pairp(cddr(fe)) && pairp(cddr(fe).second)) cddr(cddr(fe)) else null
+        val e = if (pairp(t4) && pairp(t4.first)) xavAmirUnprivD4aInsts(t4.first, fe.first.toString(), 0L) else null
         if (e != null) {
             return e
         } else {
@@ -686,8 +692,8 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
     } else {
         val op = ins.first
         val alen = xavListLen(ins)
-        if (!numberp(op) || op < 0L || op > 244L || op == 146L || op == 147L || op == 149L || op == 182L) {
-            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..244: " + op.toString()
+        if (!numberp(op) || op < 0L || op > 248L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..248: " + op.toString()
         } else {
             when (op) {
                 0L, 5L, 6L, 7L, 8L, 9L, 15L, 16L, 17L, 47L, 180L -> {
@@ -740,7 +746,7 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
                         return fnName + "@" + idx.toString() + ": invalid VEX yyy operand in op " + op.toString()
                     }
                 }
-                40L, 42L, 44L, 187L, 120L -> {
+                40L, 42L, 44L, 187L, 120L, 246L, 247L -> {
                     when {
                         !((alen == 4L || alen == 5L) &&
                             xavRegOkP(xavI1(ins)) != null &&
@@ -800,7 +806,7 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
                         }
                     }
                 }
-                41L, 43L, 45L, 188L -> {
+                41L, 43L, 45L, 188L, 248L -> {
                     when {
                         !((alen == 4L || alen == 5L) &&
                             xavRegOkP(xavI1(ins)) != null &&
@@ -841,14 +847,14 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
                         return fnName + "@" + idx.toString() + ": invalid mov-mi64 operand in op 142"
                     }
                 }
-                143L -> {
+                143L, 245L -> {
                     if (alen == 4L &&
                         xavRegOkP(xavI1(ins)) != null &&
                         xavRegOkP(xavI2(ins)) != null &&
                         xavI32OkP(xavI3(ins)) != null) {
                         return null
                     } else {
-                        return fnName + "@" + idx.toString() + ": invalid movzx-rm16 operand in op 143"
+                        return fnName + "@" + idx.toString() + ": invalid movzx-rm16 operand in op " + op.toString()
                     }
                 }
                 144L -> {
@@ -1263,7 +1269,7 @@ fun xavAmirRwMasks(ins: Any?): Any? {
             val b = xavBitm(xavI1(ins))
             return listOf(b, b, 0L, 0L)
         }
-        143L -> {
+        143L, 245L -> {
             return listOf(xavBitm(xavI2(ins)), xavBitm(xavI1(ins)), 0L, 0L)
         }
         144L -> {
@@ -1294,7 +1300,7 @@ fun xavAmirMemInfo(ins: Any?): Any? {
         3L, 142L -> {
             return listOf(3L, xavI1(ins), xavI2(ins), 8L)
         }
-        143L -> {
+        143L, 245L -> {
             return listOf(1L, xavI2(ins), xavI3(ins), 2L)
         }
         144L -> {
@@ -1754,6 +1760,7 @@ fun xavAmirRtNhrSafeP(tgt: String, strictNoalloc: XaiStrSet): Boolean {
         !(tgt == "rt_rem_slot") &&
         !(tgt == "rt_w1d_in_nursery") &&
         !(tgt == "rt_w1d_vec_writable") &&
+        !(tgt == "rt_w1d_hash_seed") &&
         !(stringEqAt(tgt, 0L, "rt_arena_") != null))
 }
 
@@ -2010,7 +2017,7 @@ private fun xavAmirNhrScanInsts(insts: List<Any?>, idx: Long, blkStart: Long, im
                     blkStart
                 }
             }
-            if (!numberp(op) || op < 0L || op > 244L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            if (!numberp(op) || op < 0L || op > 248L || op == 146L || op == 147L || op == 149L || op == 182L) {
                 return Pair(null, 0L)
             } else {
                 val (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)
@@ -3019,7 +3026,7 @@ fun xavAmirUpdateVkind(ins: List<Any?>, prevIns: Any?, prevVk: Long, prevAux: Lo
             val d = xavI2(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
-        141L, 143L -> {
+        141L, 143L, 245L -> {
             val d = xavI1(ins)
             return Triple(xavVkSet(vk, d, 2L), rslots, xavNfxClr(nfx, d))
         }
@@ -3404,7 +3411,7 @@ private fun xavAmirUpdateVkindB(ins: List<Any?>, prevIns: Any?, prevVk: Long, pr
 // GPR-to-XMM movq/cvtsi2sd (79/92). A frame address copied there would reload with no frame provenance.
 fun xavAmirEscapeSrc(ins: List<Any?>): Long {
     when (ins.first) {
-        3L, 39L, 41L, 43L, 45L, 188L, 190L, 72L, 73L, 74L, 136L, 144L -> {
+        3L, 39L, 41L, 43L, 45L, 188L, 190L, 248L, 72L, 73L, 74L, 136L, 144L -> {
             return xavI3(ins)
         }
         17L, 71L, 79L, 92L -> {
@@ -4327,14 +4334,14 @@ private fun xavAmirLlblStep(ins: List<Any?>, prevIns: Any?, fpm: XaiFpMap, fpm1:
                     m0 and ((b xor 65535L) and 65535L)
                 }
             }
-            (op == 2L || op == 38L || op == 135L || op == 143L) -> {
+            (op == 2L || op == 38L || op == 135L || op == 143L || op == 245L) -> {
                 val b = xavBit(nth(1L, ins))
                 val w = run {
                     when (op) {
                         38L -> {
                             1L
                         }
-                        143L -> {
+                        143L, 245L -> {
                             2L
                         }
                         135L -> {
@@ -4352,7 +4359,7 @@ private fun xavAmirLlblStep(ins: List<Any?>, prevIns: Any?, fpm: XaiFpMap, fpm1:
                     m0 and ((b xor 65535L) and 65535L)
                 }
             }
-            (op == 40L || op == 42L || op == 44L || op == 187L || op == 120L) -> {
+            (op == 40L || op == 42L || op == 44L || op == 187L || op == 120L || op == 246L || op == 247L) -> {
                 val b = xavBit(nth(1L, ins))
                 if (xavAmirLlblRegP(fpm, nth(2L, ins)) ||
                     xavAmirLlblRegP(fpm, nth(3L, ins)) ||
@@ -4469,7 +4476,10 @@ private fun xavAmirAddrReadOpP(op: Long): Boolean {
         op == 73L ||
         op == 120L ||
         op == 135L ||
-        op == 143L)
+        op == 143L ||
+        op == 245L ||
+        op == 246L ||
+        op == 247L)
 }
 
 // True when `prev-ins` (the synthetic same-block lea-rip of xav-amir-lrip-prev) shows register `r` still holding the

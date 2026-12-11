@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 191 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 192 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,7 +28,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -53,8 +53,8 @@ def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings pa
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -442,26 +442,84 @@ def xav_t2_check_air_abi_blks(fnm: str, blks, fmap) -> tuple[bool, str]:
             else:
                 return xav_t2_check_air_abi_blks(fnm, tail(blks), fmap)
 
-# Check every call/tailcall form in one AIR-L block body against `fmap`.
+# Check every call/tailcall form in one AIR-L block body against `fmap` (fast symbol identity check before string alloc).
 # local
 def xav_t2_check_air_abi_body(fnm: str, forms, fmap) -> tuple[bool, str]:
     if (not pairp(forms)):
         return (True, "OK")
     else:
         f = head(forms)
-        is_eq = (pairp(f) and (al_equal(xav_air_id(head(f)), "=") and al_bool((xav_list_len(f) >= 3))))
-        lhs = (nth(1, f) if al_truthy(is_eq) else None)
+        fh = (head(f) if pairp(f) else None)
+        is_eq = (
+            pairp(f) and
+            (
+                (al_eq(fh, sym("=")) or (stringp(fh) and al_equal(fh, "="))) and
+                (pairp(tail(f)) and pairp(tail(tail(f))))
+            )
+        )
         rhs = (nth(2, f) if al_truthy(is_eq) else f)
-        cls = (tail(tail(tail(f))) if al_truthy(is_eq) else (tail(f) if pairp(f) else None))
-        op = (xav_air_id(head(rhs)) if pairp(rhs) else "")
+        rh = (head(rhs) if pairp(rhs) else None)
         is_dir = (
-            al_equal(op, "call") or
-            (al_equal(op, "call.u") or (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")))
+            True
+            if al_eq(rh, sym("call"))
+            else (
+                True
+                if al_eq(rh, sym("call.u"))
+                else (
+                    True
+                    if al_eq(rh, sym("tailcall"))
+                    else (
+                        True
+                        if al_eq(rh, sym("tailcall.u"))
+                        else al_or(
+                            (
+                                (
+                                    lambda op:
+                                        (
+                                            al_equal(op, "call") or
+                                            (al_equal(op, "call.u") or (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")))
+                                        )
+                                )(string_downcase(rh))
+                                if stringp(rh)
+                                else None
+                            ),
+                            lambda: (
+                                (
+                                    (
+                                        lambda s:
+                                            (
+                                                (
+                                                    (
+                                                        lambda op:
+                                                            (
+                                                                al_equal(op, "call") or
+                                                                (al_equal(op, "call.u") or (al_equal(op, "tailcall") or al_equal(op, "tailcall.u")))
+                                                            )
+                                                    )(string_downcase(s))
+                                                    if (al_at(s, 0) <= 90)
+                                                    else None
+                                                )
+                                                if (al_len(s) > 0)
+                                                else None
+                                            )
+                                    )(str(rh))
+                                    if (not (rh is None))
+                                    else None
+                                )
+                                if symbolp(rh)
+                                else None
+                            )
+                        )
+                    )
+                )
+            )
         )
         cname = (xav_t2_call_callee(rhs) if al_truthy(is_dir) else None)
         if ((cname is None) or (not (cname in fmap))):
             return xav_t2_check_air_abi_body(fnm, tail(forms), fmap)
         else:
+            lhs = (nth(1, f) if al_truthy(is_eq) else None)
+            cls = (tail(tail(tail(f))) if al_truthy(is_eq) else (tail(f) if pairp(f) else None))
             callee = fmap.get(cname)
             cp = xav_t2_air_fn_parts(callee)
             fconv = xav_t2_air_conv(nth(2, cp))
@@ -659,6 +717,16 @@ def xav_t2_in_load_dst(arch: str, ins, j: int) -> int:
     else:
         return -1
 
+# Return true when `xs` has at least `n` cons cells (O(n) without walking the entire tail).
+# local
+def xav_t2_at_least_p(xs, n: int) -> bool:
+    if (n <= 0):
+        return True
+    elif (not pairp(xs)):
+        return None
+    else:
+        return xav_t2_at_least_p(tail(xs), al_wrap((n - 1)))
+
 # Validate `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` against `imap` and bound `slot-m`.
 # Returns `(values ok msg cdef-map)` where `cdef-map` maps `MACH-IDX -> (list (cons dst-reg air-vid) ...)`.
 # local
@@ -673,21 +741,24 @@ def xav_t2_check_entry(arch: str, fn_name: str, ec, m_in: int, live_in: int, slo
         s0 = nth(1, ec)
         e0 = nth(2, ec)
         rows = tail(tail(tail(ec)))
-        n = al_len(imap)
-        first_call = xav_t2_first_call_idx(arch, imap, 0, n)
         if (al_num_eq(m_in, 0) and (not (rows is None))):
             return (None, (fn_name + ": non-empty entry-copy for M-IN=0"), {})
         elif ((live_in > 0) and (xav_list_len(rows) < live_in)):
             return (None, (fn_name + ": missing Tier-2 entry-copy row for live incoming parameter"), {})
-        elif ((not (rows is None)) and ((s0 < 0) or (e0 > n) or (s0 > e0) or (e0 > first_call))):
-            return (None, (fn_name + ": Tier-2 entry-copy range lies after first call or out of bounds"), {})
+        elif (al_num_eq(m_in, 0) and (rows is None)):
+            return (True, "OK", {})
         else:
-            ok, msg, seen, cdefs = xav_t2_check_entry_rows(arch, fn_name, rows, s0, e0, m_in, slot_m, imap, {}, {})
-            if (not al_truthy(ok)):
-                return (None, msg, cdefs)
+            n = al_len(imap)
+            first_call = (n if (rows is None) else xav_t2_first_call_idx(arch, imap, 0, n))
+            if ((not (rows is None)) and ((s0 < 0) or (e0 > n) or (s0 > e0) or (e0 > first_call))):
+                return (None, (fn_name + ": Tier-2 entry-copy range lies after first call or out of bounds"), {})
             else:
-                ok2, msg2 = xav_t2_check_no_stray_in_loads(arch, fn_name, imap, 0, n, s0, e0, m_in)
-                return (ok2, msg2, cdefs)
+                ok, msg, seen, cdefs = xav_t2_check_entry_rows(arch, fn_name, rows, s0, e0, m_in, slot_m, imap, {}, {})
+                if (not al_truthy(ok)):
+                    return (None, msg, cdefs)
+                else:
+                    ok2, msg2 = xav_t2_check_no_stray_in_loads(arch, fn_name, imap, 0, n, s0, e0, m_in)
+                    return (ok2, msg2, cdefs)
 
 # Check every `(J AIR-VID MACH-IDX LOC)` row in `entry-copy`: in-range `J`, unique `J`, `AIR-VID` & `LOC` match.
 # local
@@ -2036,7 +2107,7 @@ def xav_t2_inval_mask(mask: int, r: int, nreg: int, pfx: str, tok: str, tmap):
 # local
 def xav_t2_x64_nowrite_op_p(op) -> bool:
     return (
-        (lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 3) or al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 9) or al_equal(__xar_k, 10) or al_equal(__xar_k, 13) or al_equal(__xar_k, 17) or al_equal(__xar_k, 18) or al_equal(__xar_k, 20) or al_equal(__xar_k, 21) or al_equal(__xar_k, 22) or al_equal(__xar_k, 28) or al_equal(__xar_k, 39) or al_equal(__xar_k, 41) or al_equal(__xar_k, 43) or al_equal(__xar_k, 45) or al_equal(__xar_k, 46) or al_equal(__xar_k, 47) or al_equal(__xar_k, 48) or al_equal(__xar_k, 49) or al_equal(__xar_k, 50) or al_equal(__xar_k, 51) or al_equal(__xar_k, 59) or al_equal(__xar_k, 60) or al_equal(__xar_k, 71) or al_equal(__xar_k, 75) or al_equal(__xar_k, 91) or al_equal(__xar_k, 96) or al_equal(__xar_k, 98) or al_equal(__xar_k, 105) or al_equal(__xar_k, 107) or al_equal(__xar_k, 115) or al_equal(__xar_k, 122) or al_equal(__xar_k, 128) or al_equal(__xar_k, 136) or al_equal(__xar_k, 142) or al_equal(__xar_k, 144) or al_equal(__xar_k, 150) or al_equal(__xar_k, 151) or al_equal(__xar_k, 178) or al_equal(__xar_k, 186) or al_equal(__xar_k, 188) or al_equal(__xar_k, 190) or al_equal(__xar_k, 191) or al_equal(__xar_k, 211) else None))(op)
+        (lambda __xar_k: (True if al_equal(__xar_k, 0) or al_equal(__xar_k, 3) or al_equal(__xar_k, 5) or al_equal(__xar_k, 6) or al_equal(__xar_k, 7) or al_equal(__xar_k, 8) or al_equal(__xar_k, 9) or al_equal(__xar_k, 10) or al_equal(__xar_k, 13) or al_equal(__xar_k, 17) or al_equal(__xar_k, 18) or al_equal(__xar_k, 20) or al_equal(__xar_k, 21) or al_equal(__xar_k, 22) or al_equal(__xar_k, 28) or al_equal(__xar_k, 39) or al_equal(__xar_k, 41) or al_equal(__xar_k, 43) or al_equal(__xar_k, 45) or al_equal(__xar_k, 46) or al_equal(__xar_k, 47) or al_equal(__xar_k, 48) or al_equal(__xar_k, 49) or al_equal(__xar_k, 50) or al_equal(__xar_k, 51) or al_equal(__xar_k, 59) or al_equal(__xar_k, 60) or al_equal(__xar_k, 71) or al_equal(__xar_k, 75) or al_equal(__xar_k, 91) or al_equal(__xar_k, 96) or al_equal(__xar_k, 98) or al_equal(__xar_k, 105) or al_equal(__xar_k, 107) or al_equal(__xar_k, 115) or al_equal(__xar_k, 122) or al_equal(__xar_k, 128) or al_equal(__xar_k, 136) or al_equal(__xar_k, 142) or al_equal(__xar_k, 144) or al_equal(__xar_k, 150) or al_equal(__xar_k, 151) or al_equal(__xar_k, 178) or al_equal(__xar_k, 186) or al_equal(__xar_k, 188) or al_equal(__xar_k, 190) or al_equal(__xar_k, 191) or al_equal(__xar_k, 211) or al_equal(__xar_k, 248) else None))(op)
         if al_truthy(fixnump(op))
         else None
     )
@@ -3473,10 +3544,13 @@ def xav_tier2_verify_bound(arch: str, fent: list[Any], imap, afn, v2_p: bool, ha
                 acalls = xav_t2_scan_air_calls(arch, air_blks, None, 0, None)
                 air_call_list = nth(0, acalls)
                 exp_ob = xav_t2_bytes(nth(1, acalls))
-                pinfo = xav_t2_in_param_info(nth(2, afn), exp_rows, air_blks, {}, {}, 0)
-                slot_m = nth(0, pinfo)
-                live_in = nth(2, pinfo)
-                air_toks = xav_t2_build_air_tokens(nth(2, afn), air_blks)
+                pinfo = (
+                    None
+                    if al_num_eq(exp_min, 0)
+                    else xav_t2_in_param_info(nth(2, afn), exp_rows, air_blks, {}, {}, 0)
+                )
+                slot_m = ({} if (pinfo is None) else nth(0, pinfo))
+                live_in = (0 if (pinfo is None) else nth(2, pinfo))
                 if (not (al_truthy(xav_t2_reps_eq_p(sig_preps, air_preps)) and
                     al_truthy(xav_t2_reps_eq_p(sig_rreps, air_rreps)) and
                     al_truthy(xav_t2_conv_eq_p(sig_conv, air_conv)))):
@@ -3490,35 +3564,63 @@ def xav_tier2_verify_bound(arch: str, fent: list[Any], imap, afn, v2_p: bool, ha
                 elif (not al_num_eq(out_b, exp_ob)):
                     return (None, (fn_name + ": tier2-v1 OUT-BYTES disagrees with derived AIR-L Tier-2 calls"))
                 else:
-                    ok1, msg1, cdefs = xav_t2_check_entry(arch, fn_name, ec, m_in, live_in, slot_m, imap)
+                    raw_mv_p = xav_t2_conv_has_p(air_conv, "raw-mv")
+                    need_imap = (
+                        True
+                        if (m_in > 0)
+                        else (
+                            True
+                            if (out_b > 0)
+                            else (
+                                True
+                                if pairp(air_call_list)
+                                else (
+                                    raw_mv_p
+                                    if al_truthy(raw_mv_p)
+                                    else (True if (pairp(cs) and pairp(tail(cs))) else (xav_t2_at_least_p(ec, 4) if pairp(ec) else None))
+                                )
+                            )
+                        )
+                    )
+                    imap1 = ([] if (not al_truthy(need_imap)) else (imap if vecp(imap) else (
+                        lambda ins:
+                            (xav_t2_list_to_vec(ins) if pairp(ins) else [])
+                    )((nth(4, fent) if (pairp(fent) and (flen >= 5)) else None))))
+                    ok1, msg1, cdefs = xav_t2_check_entry(arch, fn_name, ec, m_in, live_in, slot_m, imap1)
                     if (not al_truthy(ok1)):
                         return (None, msg1)
                     else:
                         want_s = (
                             xav_t2_collect_store_idxs(tail(cs), {})
-                            if (pairp(cs) and al_equal(xav_air_id(head(cs)), "calls"))
+                            if (pairp(cs) and pairp(tail(cs)) and al_equal(xav_air_id(head(cs)), "calls"))
                             else {}
                         )
-                        rmap = xav_t2_rodata_map(nth(6, fent))
+                        has_ws = al_bool((al_len(want_s) > 0))
+                        rmap = (xav_t2_rodata_map(nth(6, fent)) if al_truthy(has_ws) else {})
                         pro_sp = (
                             None
-                            if al_num_eq(al_len(want_s), 0)
-                            else xav_t2_prove_frame_sp(arch, imap, 0, al_len(imap), None, None, True, None)
+                            if (not al_truthy(has_ws))
+                            else xav_t2_prove_frame_sp(arch, imap1, 0, al_len(imap1), None, None, True, None)
                         )
-                        tmap0 = xav_t2_seed_entry_tokens(arch, nth(2, afn), exp_rows, map_put(map_put({}, "hclean", "1"), "f64clean", "1"))
+                        tmap0 = (
+                            {}
+                            if (not al_truthy(has_ws))
+                            else xav_t2_seed_entry_tokens(arch, nth(2, afn), exp_rows, map_put(map_put({}, "hclean", "1"), "f64clean", "1"))
+                        )
                         ok_s, msg_s, snaps = (
     (True, "OK", {})
-    if al_num_eq(al_len(want_s), 0)
-    else xav_t2_run_tokens_cfg(arch, fn_name, fent, imap, cdefs, rmap, pro_sp, lbl_to_air, want_s, tmap0)
+    if (not al_truthy(has_ws))
+    else xav_t2_run_tokens_cfg(arch, fn_name, fent, imap1, cdefs, rmap, pro_sp, lbl_to_air, want_s, tmap0)
 )
                         if (not al_truthy(ok_s)):
                             return (None, msg_s)
                         else:
-                            ok2, msg2 = xav_t2_check_calls(arch, fn_name, cs, air_call_list, out_b, tot_bytes, imap, air_toks, snaps)
+                            air_toks = (xav_t2_build_air_tokens(nth(2, afn), air_blks) if pairp(air_call_list) else {})
+                            ok2, msg2 = xav_t2_check_calls(arch, fn_name, cs, air_call_list, out_b, tot_bytes, imap1, air_toks, snaps)
                             if (not al_truthy(ok2)):
                                 return (None, msg2)
-                            elif al_truthy(xav_t2_conv_has_p(air_conv, "raw-mv")):
-                                return xav_t2_check_raw_mv_no_tc(arch, fn_name, imap, 0, al_len(imap))
+                            elif al_truthy(raw_mv_p):
+                                return xav_t2_check_raw_mv_no_tc(arch, fn_name, imap1, 0, al_len(imap1))
                             else:
                                 return (True, "OK")
 
@@ -3542,17 +3644,18 @@ def xav_a64_tier2_check(fent: list[Any], imap, cfg, lmod) -> tuple[bool, str]:
             else:
                 return xav_tier2_verify_bound("a64", fent, imap, afn, None, True, {})
 
-# Fill vector `v` from index `i` with elements of list `xs`.
+# Fill mutable `!vec` `v` from index `i` with elements of list `xs` in O(N) in place.
 # local
-def xav_t2_fill_vec(xs, v, i: int):
+# !unique: v: (!vec any)
+def xav_t2_fill_vec(xs, v: list[Any], i: int) -> list[Any]:
     if (not pairp(xs)):
         return v
     else:
-        return xav_t2_fill_vec(tail(xs), vec_set(v, i, head(xs)), al_wrap((i + 1)))
+        return xav_t2_fill_vec(tail(xs), map_put(v, i, head(xs)), al_wrap((i + 1)))
 
-# Convert proper list `xs` into a vector of the same elements.
+# Convert proper list `xs` into a vector of the same elements in O(N).
 # local
-def xav_t2_list_to_vec(xs):
+def xav_t2_list_to_vec(xs) -> list[Any]:
     n = xav_list_len(xs)
     if (n <= 0):
         return []
@@ -3978,8 +4081,6 @@ def xav_tier2_verify_loop(arch: str, fents, pos_afns, fmap, seen_afns, v2_p: boo
         fe = head(fents)
         pos_afn = (head(pos_afns) if pairp(pos_afns) else None)
         fn_name = (nth(0, fe) if (pairp(fe) and stringp(nth(0, fe))) else "?")
-        insts = (nth(4, fe) if (pairp(fe) and (xav_list_len(fe) >= 5)) else None)
-        imap = (xav_t2_list_to_vec(insts) if pairp(insts) else [])
         ok_b, msg_b, afn = xav_t2_bind_one_air_fn(fe, fn_name, fmap, pos_afn, has_lmod)
         if (not al_truthy(ok_b)):
             return (None, msg_b)
@@ -3988,7 +4089,7 @@ def xav_tier2_verify_loop(arch: str, fents, pos_afns, fmap, seen_afns, v2_p: boo
             if (stringp(anm) and (anm in seen_afns)):
                 return (None, (fn_name + ": AIR-L function '" + anm + "' already bound to MIR entry '" + seen_afns.get(anm) + "'"))
             else:
-                ok, msg = xav_tier2_verify_bound(arch, fe, imap, afn, v2_p, has_lmod, lbl_to_air)
+                ok, msg = xav_tier2_verify_bound(arch, fe, None, afn, v2_p, has_lmod, lbl_to_air)
                 if (not al_truthy(ok)):
                     return (None, msg)
                 else:

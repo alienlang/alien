@@ -235,6 +235,24 @@ private fun xavA64PosCases(): List<Any?> {
                     listOf("ret")
                 )
             )
+        ),
+        listOf(
+            "a64-pos-strict-u64-helpers",
+            true,
+            xavA64Dump(
+                "xfn_a64p9",
+                listOf(
+                    listOf("lbl", "xfn_a64p9"),
+                    listOf("stp-pre", 29L, 30L, 31L, -2L),
+                    listOf("mov-rr", 29L, 31L),
+                    listOf("bl", "rt_w1d_val_to_low_u64"),
+                    listOf("bl", "rt_w1d_u64_to_val"),
+                    listOf("adr-lbl-add", 0L, "rt_clo_u64_add", 4L),
+                    listOf("mov-rr", 31L, 29L),
+                    listOf("ldp-post", 29L, 30L, 31L, 2L),
+                    listOf("ret")
+                )
+            )
         )
     )
 }

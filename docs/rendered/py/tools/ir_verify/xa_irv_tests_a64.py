@@ -9,10 +9,10 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -22,7 +22,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Build a 5-element AArch64 MIR dump fixture (no jump-table metadata).
@@ -201,6 +201,21 @@ def xav_a64_pos_cases() -> list[Any]:
                 [sym("stp-pre"), 29, 30, 31, -2],
                 [sym("mov-rr"), 29, 31],
                 [sym("bl"), "rt_ffi_read_u8"],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ])
+        ],
+        [
+            "a64-pos-strict-u64-helpers",
+            True,
+            xav_a64_dump("xfn_a64p9", [
+                [sym("lbl"), "xfn_a64p9"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("bl"), "rt_w1d_val_to_low_u64"],
+                [sym("bl"), "rt_w1d_u64_to_val"],
+                [sym("adr-lbl-add"), 0, "rt_clo_u64_add", 4],
                 [sym("mov-rr"), 31, 29],
                 [sym("ldp-post"), 29, 30, 31, 2],
                 [sym("ret")]

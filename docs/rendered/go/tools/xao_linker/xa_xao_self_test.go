@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 11 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -2465,6 +2465,7 @@ func xalStSynthDbgElf(withBss bool, eiClass int64, eiData int64, bssAddr int64) 
 }
 
 // Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+// !caps: !try
 func xalStDbgParity() *string {
 	okMac := xalErrOf(
 		xalParseCli(
@@ -2578,6 +2579,43 @@ func xalStDbgParity() *string {
 		return "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch"
 	} else if ((!(elfNobss == nil)) || (!(elfCls32 == nil)) || (!(elfBe == nil)) || (!(elfDrift == nil))) {
 		return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
+	} else if (!(xalElfU64le(alCat(bytesU32(0), bytesU32(268435456)), 0) == -1)) {
+		return "dbg-parity self-test: xal-elf-u64le did not reject >= 2^60 value"
+	} else if (!(xaXaoAeEvex(xalBytesOf([]any{98, 13, 125, 72, 111, 192}), 0, 0, 6) == nil)) {
+		return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P0[3:2] bits"
+	} else if (!(xaXaoAeEvex(xalBytesOf([]any{98, 1, 121, 72, 111, 192}), 0, 0, 6) == nil)) {
+		return "dbg-parity self-test: xa-xao-ae-evex accepted reserved P1[2]==0 bit"
+	} else if alTruthy(alAt(xaXaoAeDefOffs(alCat(bytesU32(0), bytesU32(99), "abc"), 0, nil), 0)) {
+		return "dbg-parity self-test: xa-xao-ae-def-offs did not fail closed on truncated slen"
+	} else if alTruthy(func() any {
+		wdef := alCat(bytesU32(0), bytesU32(10), "__air_w_f1")
+		rdup := xaXaoAbiEntryOwnersBin(alCat(wdef, wdef), 0, alWrap((2 * alLen(wdef))), 0, map[any]any{})
+		return (alAt(rdup, 1) == nil)
+	}()) {
+		return "dbg-parity self-test: duplicate __air_w_* within one object was not rejected"
+	} else if alTruthy(func() any {
+		obj := xalBuildObj(
+			"o_trunc_",
+			nil,
+			nil,
+			xalBytesOf([]any{195}),
+			nil,
+			nil,
+			"",
+			nil,
+			"",
+			nil,
+			"",
+			nil,
+			nil,
+			nil,
+		)
+		badObj := alPut(obj, 7, alCat(bytesU32(0), bytesU32(99), "ab"))
+		badRaw := xalEncodeXao2(badObj)
+		dec, _ := xalDecodeXao2Safe(badRaw)
+		return (!(dec == nil))
+	}()) {
+		return "dbg-parity self-test: truncated XAO2 text_defs was not rejected at decode"
 	} else {
 		return nil
 	}

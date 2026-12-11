@@ -1566,16 +1566,17 @@ func xavFpDecodeOne(_ s: String, _ p: Int64, _ end: Int64, _ pc: Int64) -> [Any]
     return xavFpDecPfx(s, p, p, end, pc, nil, nil, nil, nil, nil)
 }
 
-/// Convert a list to a vector in O(N).
+/// Convert a list to a vector in O(N) via in-place `!vec` updates.
+// !unique: v: (!vec any)
 private func xavFpL2vLoop(_ xs: [Any], _ v: [Any], _ i: Int64) -> [Any] {
     if xs == nil {
         return v
     } else {
-        return xavFpL2vLoop(xs.1, vecSet(v, i, xs.0), i + 1)
+        return xavFpL2vLoop(xs.1, v.merging([i: xs.0]) { _, new in new }, i + 1)
     }
 }
 
-/// Allocate and fill a vector from list `xs`.
+/// Allocate and fill a vector from list `xs` in O(N).
 private func xavFpListToVec(_ xs: [Any]) -> [Any] {
     return xavFpL2vLoop(xs, vecMake(xavListLen(xs), nil), 0)
 }
@@ -2500,7 +2501,7 @@ private func xavFpAirExplicitTargets(_ x: Any?, _ selfLbl: String, _ ulbl: [AnyH
             let ref = cadr(x)
             let raw = ((pairp(ref) && pairp(ref.1)) ? String(cadr(ref)) : "")
             let lbl = ulbl[raw, default: raw]
-            let inlP = (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable")
+            let inlP = (lbl == "rt_w1d_in_nursery" || lbl == "rt_w1d_vec_writable" || lbl == "rt_w1d_hash_seed")
             let selfTailP = ((hd == "tailcall" || hd == "tailcall.rt") && lbl == selfLbl)
             return xavFpAirExplicitTargets(
                 x.1,

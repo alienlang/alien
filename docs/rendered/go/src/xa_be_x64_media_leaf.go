@@ -45,6 +45,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -1280,7 +1283,7 @@ func xaX64R4MediaLeafIr(fname any) any {
 	} else if alEqual(fname, "rt_r4_resample_v16_hw") {
 		return xaR4xResampleV16Ir()
 	} else {
-		return nil
+		return xaX64R5MediaLeafIr(fname)
 	}
 }
 

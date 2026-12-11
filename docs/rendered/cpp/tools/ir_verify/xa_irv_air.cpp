@@ -278,8 +278,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -411,7 +410,12 @@ template <typename X, typename C> inline bool al_member(const X& x, const C& xs)
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -1110,7 +1114,8 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     const auto f = al_head(forms);
     if (!(al_is_pair(f) &&
       al_equal(xav_air_id(al_head(f)), "block") &&
-      (xav_list_len(f) >= int64_t{3}))) {
+      al_is_pair(al_tail(f)) &&
+      al_is_pair(al_tail(al_tail(f))))) {
       return std::make_tuple(nullptr, nullptr, nullptr, nullptr, nullptr, al_cat(fn_name, ": expected (block <name> (<params>...) ...)"));
     } else {
       const auto bname = xav_air_id(al_nth(int64_t{1}, f));
@@ -2790,6 +2795,31 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
     "u8-vec-set-u56",
     "secret-slot-aead-seal-into",
     "secret-slot-aead-open-into",
+    "u64",
+    "u64->i64",
+    "u64-not",
+    "u64-bswap",
+    "u64+",
+    "u64-",
+    "u64*",
+    "u64-mulhi",
+    "u64-div",
+    "u64-rem",
+    "u64-add-carry",
+    "u64-sub-borrow",
+    "u64-and",
+    "u64-or",
+    "u64-xor",
+    "u64-shl",
+    "u64-shr",
+    "u64-sar",
+    "u64-rotl",
+    "u64-rotr",
+    "u64=",
+    "u64<",
+    "u64<=",
+    "u64>",
+    "u64>=",
     "u8-vec-u16-at",
     "u8-vec-u32-at",
     "u8-vec-u56-at",
@@ -5054,7 +5084,11 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
 [[nodiscard]] std::tuple<AlVal, AlVal> xav_air_verify_fn_form(auto fform, XaiStrSet fn_eff_map, std::vector<AlVal> menv) {
   if (!(al_is_pair(fform) &&
     al_equal(xav_air_id(al_head(fform)), "func") &&
-    (xav_list_len(fform) >= int64_t{6}))) {
+    al_is_pair(al_tail(fform)) &&
+    al_is_pair(al_tail(al_tail(fform))) &&
+    al_is_pair(al_tail(al_tail(al_tail(fform)))) &&
+    al_is_pair(al_tail(al_tail(al_tail(al_tail(fform))))) &&
+    al_is_pair(al_tail(al_tail(al_tail(al_tail(al_tail(fform)))))))) {
     return std::make_tuple(nullptr, "malformed (func ...) form");
   } else {
     const auto fn_name = xav_air_id(al_nth(int64_t{1}, fform));
@@ -5161,15 +5195,20 @@ template <typename K = AlVal, typename A = AlVal, typename V = AlVal>
                 } else if (!al_is_null(ty_err)) {
                   return std::make_tuple(nullptr, ty_err);
                 } else {
-                  const auto blk_m = xav_air_index_blks_m(blks, AlMap{});
-                  const auto e_defd = xav_air_p1_add_param_ptrs(fparams, AlMap{});
-                  const auto in0 = al_put(AlMap{}, int64_t{0}, al_list(e_defd, AlMap{}, AlMap{}));
-                  const auto p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(val_ty));
-                  const auto p1_err = xav_air_p1_wl_loop(al_list(int64_t{0}), blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps);
-                  if (!al_is_null(p1_err)) {
-                    return std::make_tuple(nullptr, p1_err);
-                  } else {
+                  const auto nptrs = xav_air_count_ptr_vals(val_ty);
+                  if (nptrs == int64_t{0}) {
                     return std::make_tuple(true, "OK");
+                  } else {
+                    const auto blk_m = xav_air_index_blks_m(blks, AlMap{});
+                    const auto e_defd = xav_air_p1_add_param_ptrs(fparams, AlMap{});
+                    const auto in0 = al_put(AlMap{}, int64_t{0}, al_list(e_defd, AlMap{}, AlMap{}));
+                    const auto p1_steps = xav_air_p1_step_bound(xav_list_len(blks), nptrs);
+                    const auto p1_err = xav_air_p1_wl_loop(al_list(int64_t{0}), blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps);
+                    if (!al_is_null(p1_err)) {
+                      return std::make_tuple(nullptr, p1_err);
+                    } else {
+                      return std::make_tuple(true, "OK");
+                    }
                   }
                 }
               }

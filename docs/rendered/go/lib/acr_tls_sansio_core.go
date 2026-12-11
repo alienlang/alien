@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 8 structs | 0 effectful]
+// [Alien pure view (go) | 118 fns, 8 structs | 0 effectful]
 package acr_tls_sansio_core
 
 // Alien semantics helpers used below
@@ -49,6 +49,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -665,15 +679,24 @@ func readySlotCipher(suiteId int64, pairLen int64) int64 {
 	}
 }
 
+// Resolve cipher tag (1=AES-128-GCM, 2=AES-256-GCM, 3=ChaCha20) for a live post-Ready ctx, else 0.
+// local
+func readySlotStag(ctx SansIoCoreCtx) int64 {
+	sh := sansiocorectxSlotHandle(ctx)
+	if (alTruthy(sansiocorectxWiped(ctx)) ||
+		(sansiocorectxEpoch(ctx) < 1) ||
+		(!(alEqual(sansiocorectxHsState(ctx), ""))) ||
+		(sh <= 0) ||
+		(!alTruthy(secretSlotLiveP(sh)))) {
+		return 0
+	} else {
+		return cipherToCtag(readySlotCipher(sansiocorectxSuiteId(ctx), secretSlotLen(sh)))
+	}
+}
+
 // True iff ctx is live, post-Ready (epoch >= 1), hs-state == "", and its paired SecretSlot is live.
 func sansioCtxSlotsLiveP(ctx SansIoCoreCtx) bool {
-	sh := sansiocorectxSlotHandle(ctx)
-	return ((!alTruthy(sansiocorectxWiped(ctx))) &&
-		(sansiocorectxEpoch(ctx) >= 1) &&
-		alEqual(sansiocorectxHsState(ctx), "") &&
-		(sh > 0) &&
-		alTruthy(secretSlotLiveP(sh)) &&
-		(readySlotCipher(sansiocorectxSuiteId(ctx), secretSlotLen(sh)) > 0))
+	return (readySlotStag(ctx) > 0)
 }
 
 // Build a 5-byte RFC 8446 record header + payload (legacy_record_version = 0x0303 or 0x0301 for CH).
@@ -2434,15 +2457,16 @@ func validNstP(body string) bool {
 }
 
 // Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-// Advances rx-seq (or rotates RX half of pair-slot on authenticated KeyUpdate); wipes slot on fatal error/alert.
+// Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
 func sansioOpenApp(ctx SansIoCoreCtx, recBytes string, outCap int64) SansIoStep {
 	cid := sansiocorectxCtxId(ctx)
 	pairSl := sansiocorectxSlotHandle(ctx)
+	stag := readySlotStag(ctx)
 	failBang := func(code string) SansIoStep {
 		sansioWipeCtxSlotsBang(ctx)
 		return SansStepFatal{CtxId: cid, Code: code}
 	}
-	if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
+	if (stag <= 0) {
 		return failBang("ERR_STATE")
 	} else if ((sansiocorectxRxSeq(ctx) < 0) || (sansiocorectxRxSeq(ctx) >= sansiocorectxAeadLimit(ctx))) {
 		return failBang("ERR_LIMIT")
@@ -2454,115 +2478,97 @@ func sansioOpenApp(ctx SansIoCoreCtx, recBytes string, outCap int64) SansIoStep 
 		(tc.u16BeAt(recBytes, 3) > maxCiphertext())) {
 		return failBang("ERR_NET_PROTO")
 	} else {
-		plen := secretSlotLen(pairSl)
-		cipher := readySlotCipher(sansiocorectxSuiteId(ctx), plen)
-		hl := tc.tlsCipherHashLen(cipher)
-		halg := cipherToHalg(cipher)
-		kl := func() any { if (cipher == sansioCsAes128Gcm()) { return 16 }; return 32 }()
-		rxSec := secretSlotSlice(pairSl, hl, hl)
-		rxKey := func() any { if (rxSec > 0) { return secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(kl, "key", ""), kl) }; return 0 }()
-		iv := func() any { if (rxSec > 0) { return secretSlotHkdfIv12(halg, rxSec, sansioHkdfLabel(12, "iv", "")) }; return "" }()
-		hdr := alSub(recBytes, 0, 5)
-		ct := alSub(recBytes, 5, alLen(recBytes))
-		if ((rxSec <= 0) || (rxKey <= 0) || (!(alLen(iv) == 12))) {
-			pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
-			return failBang("ERR_STATE")
+		inner := secretSlotTls13Open(stag, pairSl, sansiocorectxRxSeq(ctx), recBytes)
+		if (inner == nil) {
+			return failBang("ERR_TLS_BAD_RECORD_MAC")
 		} else {
-			inner := pqc.tlsSlotOpen(cipher, rxKey, sansioTlsNonce(iv, sansiocorectxRxSeq(ctx)), hdr, ct)
-			if (inner == nil) {
-				pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
-				return failBang("ERR_TLS_BAD_RECORD_MAC")
+			sp := stripInner(inner)
+			if (sp == nil) {
+				return failBang("ERR_NET_PROTO")
 			} else {
-				sp := stripInner(inner)
-				if (sp == nil) {
-					pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
-					return failBang("ERR_NET_PROTO")
-				} else {
-					ict := alHead(sp)
-					body := alTail(sp)
-					ctxNext := makeSansiocorectx(
-						cid,
-						sansiocorectxEpoch(ctx),
-						sansiocorectxTxSeq(ctx),
-						alWrap((sansiocorectxRxSeq(ctx) + 1)),
-						sansiocorectxAeadLimit(ctx),
-						sansiocorectxSuiteId(ctx),
-						nil,
-						pairSl,
-						"",
-					)
-					if (ict == 23) {
-						pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
-						if (alLen(body) > maxPlaintext()) {
+				ict := alHead(sp)
+				body := alTail(sp)
+				ctxNext := makeSansiocorectx(
+					cid,
+					sansiocorectxEpoch(ctx),
+					sansiocorectxTxSeq(ctx),
+					alWrap((sansiocorectxRxSeq(ctx) + 1)),
+					sansiocorectxAeadLimit(ctx),
+					sansiocorectxSuiteId(ctx),
+					nil,
+					pairSl,
+					"",
+				)
+				if (ict == 23) {
+					if (alLen(body) > maxPlaintext()) {
+						return failBang("ERR_NET_PROTO")
+					} else if (alLen(body) > outCap) {
+						return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
+					} else {
+						return SansStepOk{Ctx: ctxNext, OutBytes: body, Ev: SansEvPlaintext{Data: body}}
+					}
+				} else if (ict == 21) {
+					if (!(alLen(body) == 2)) {
+						return failBang("ERR_NET_PROTO")
+					} else {
+						lvl := alAt(body, 0)
+						desc := alAt(body, 1)
+						if (!((lvl == 1) || (lvl == 2))) {
 							return failBang("ERR_NET_PROTO")
-						} else if (alLen(body) > outCap) {
-							return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
-						} else {
-							return SansStepOk{Ctx: ctxNext, OutBytes: body, Ev: SansEvPlaintext{Data: body}}
-						}
-					} else if (ict == 21) {
-						pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
-						if (!(alLen(body) == 2)) {
-							return failBang("ERR_NET_PROTO")
-						} else {
-							lvl := alAt(body, 0)
-							desc := alAt(body, 1)
-							if (!((lvl == 1) || (lvl == 2))) {
-								return failBang("ERR_NET_PROTO")
-							} else if (desc == 0) {
-								return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvCloseNotify{}}
-							} else if ((lvl == 1) && (desc == 90)) {
-								return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvNone{}}
-							} else {
-								ctxW := sansioScrubCtxBang(ctxNext)
-								return SansStepOk{Ctx: ctxW, OutBytes: "", Ev: SansEvFatalAlert{Desc: desc}}
-							}
-						}
-					} else if (ict == 22) {
-						if ((alLen(body) == 5) &&
-							(alAt(body, 0) == 24) &&
-							(tc.u24BeAt(body, 1) == 1) &&
-							(alAt(body, 4) <= 1)) {
-							req := (alAt(body, 4) == 1)
-							txSec := secretSlotSlice(pairSl, 0, hl)
-							nrxSec := secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(hl, "traffic upd", ""), hl)
-							newPair := func() any { if ((txSec > 0) && (nrxSec > 0)) { return secretSlotConcat(txSec, nrxSec) }; return 0 }()
-							_w := pqc.tlsSlotWipeAllBang(rxSec, rxKey, txSec, nrxSec)
-							if (newPair <= 0) {
-								return failBang("ERR_STATE")
-							} else {
-								secretSlotWipeBang(pairSl)
-								ctxKu := makeSansiocorectx(
-									cid,
-									alWrap((sansiocorectxEpoch(ctx) + 1)),
-									sansiocorectxTxSeq(ctx),
-									0,
-									sansiocorectxAeadLimit(ctx),
-									sansiocorectxSuiteId(ctx),
-									nil,
-									newPair,
-									"",
-								)
-								return SansStepOk{Ctx: ctxKu, OutBytes: "", Ev: SansEvKeyUpdate{UpdateReq: req}}
-							}
-						} else if alTruthy(validNstP(body)) {
-							pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
+						} else if (desc == 0) {
+							return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvCloseNotify{}}
+						} else if ((lvl == 1) && (desc == 90)) {
 							return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvNone{}}
 						} else {
-							pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
-							return failBang("ERR_NET_PROTO")
+							ctxW := sansioScrubCtxBang(ctxNext)
+							return SansStepOk{Ctx: ctxW, OutBytes: "", Ev: SansEvFatalAlert{Desc: desc}}
 						}
+					}
+				} else if (ict == 22) {
+					if ((alLen(body) == 5) &&
+						(alAt(body, 0) == 24) &&
+						(tc.u24BeAt(body, 1) == 1) &&
+						(alAt(body, 4) <= 1)) {
+						req := (alAt(body, 4) == 1)
+						cipher := ctagToCipher(stag)
+						hl := tc.tlsCipherHashLen(cipher)
+						halg := cipherToHalg(cipher)
+						txSec := secretSlotSlice(pairSl, 0, hl)
+						rxSec := secretSlotSlice(pairSl, hl, hl)
+						nrxSec := func() any { if (rxSec > 0) { return secretSlotHkdfExpand(halg, rxSec, sansioHkdfLabel(hl, "traffic upd", ""), hl) }; return 0 }()
+						newPair := func() any { if ((txSec > 0) && (nrxSec > 0)) { return secretSlotConcat(txSec, nrxSec) }; return 0 }()
+						_w := pqc.tlsSlotWipeAllBang(txSec, rxSec, nrxSec, 0)
+						if (newPair <= 0) {
+							return failBang("ERR_STATE")
+						} else {
+							secretSlotWipeBang(pairSl)
+							ctxKu := makeSansiocorectx(
+								cid,
+								alWrap((sansiocorectxEpoch(ctx) + 1)),
+								sansiocorectxTxSeq(ctx),
+								0,
+								sansiocorectxAeadLimit(ctx),
+								sansiocorectxSuiteId(ctx),
+								nil,
+								newPair,
+								"",
+							)
+							return SansStepOk{Ctx: ctxKu, OutBytes: "", Ev: SansEvKeyUpdate{UpdateReq: req}}
+						}
+					} else if alTruthy(validNstP(body)) {
+						return SansStepOk{Ctx: ctxNext, OutBytes: "", Ev: SansEvNone{}}
 					} else {
-						pqc.tlsSlotWipeAllBang(rxSec, rxKey, 0, 0)
 						return failBang("ERR_NET_PROTO")
 					}
+				} else {
+					return failBang("ERR_NET_PROTO")
 				}
 			}
 		}
 	}
 }
 
-// Seal an inner plaintext with content type ict using TX half of pair-slot at tx-seq.
+// Seal an inner plaintext with content type ict using cached TX key/IV/AES-GCM schedule for pair-slot at tx-seq.
 // local
 func sealInnerRecord(ctx SansIoCoreCtx, ict int64, body string, outCap int64) SansIoStep {
 	cid := sansiocorectxCtxId(ctx)
@@ -2573,40 +2579,25 @@ func sealInnerRecord(ctx SansIoCoreCtx, ict int64, body string, outCap int64) Sa
 		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
 	} else if (sansiocorectxEpoch(ctx) < 1) {
 		return SansStepRetry{Ctx: ctx, Code: "ERR_STATE"}
-	} else if (!alTruthy(sansioCtxSlotsLiveP(ctx))) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
-	} else if ((sansiocorectxTxSeq(ctx) < 0) || (sansiocorectxTxSeq(ctx) >= sansiocorectxAeadLimit(ctx))) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_LIMIT"}
-	} else if (alLen(body) > maxPlaintext()) {
-		sansioWipeCtxSlotsBang(ctx)
-		return SansStepFatal{CtxId: cid, Code: "ERR_SIZE"}
-	} else if (outCap < need) {
-		return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
 	} else {
-		plen := secretSlotLen(pairSl)
-		cipher := readySlotCipher(sansiocorectxSuiteId(ctx), plen)
-		hl := tc.tlsCipherHashLen(cipher)
-		halg := cipherToHalg(cipher)
-		kl := func() any { if (cipher == sansioCsAes128Gcm()) { return 16 }; return 32 }()
-		txSec := secretSlotSlice(pairSl, 0, hl)
-		txKey := func() any { if (txSec > 0) { return secretSlotHkdfExpand(halg, txSec, sansioHkdfLabel(kl, "key", ""), kl) }; return 0 }()
-		iv := func() any { if (txSec > 0) { return secretSlotHkdfIv12(halg, txSec, sansioHkdfLabel(12, "iv", "")) }; return "" }()
-		if ((txSec <= 0) || (txKey <= 0) || (!(alLen(iv) == 12))) {
-			pqc.tlsSlotWipeAllBang(txSec, txKey, 0, 0)
+		stag := readySlotStag(ctx)
+		if (stag <= 0) {
 			sansioWipeCtxSlotsBang(ctx)
 			return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
+		} else if ((sansiocorectxTxSeq(ctx) < 0) || (sansiocorectxTxSeq(ctx) >= sansiocorectxAeadLimit(ctx))) {
+			sansioWipeCtxSlotsBang(ctx)
+			return SansStepFatal{CtxId: cid, Code: "ERR_LIMIT"}
+		} else if (alLen(body) > maxPlaintext()) {
+			sansioWipeCtxSlotsBang(ctx)
+			return SansStepFatal{CtxId: cid, Code: "ERR_SIZE"}
+		} else if (outCap < need) {
+			return SansStepRetry{Ctx: ctx, Code: "ERR_SIZE"}
 		} else {
-			inner := alCat(body, bytesByte(ict))
-			aad := alCat(bytesByte(23), alCat(bytesByte(3), alCat(bytesByte(3), tc.bytesU16Be(alWrap((alLen(inner) + 16))))))
-			ct := pqc.tlsSlotSeal(cipher, txKey, sansioTlsNonce(iv, sansiocorectxTxSeq(ctx)), aad, inner)
-			_w := pqc.tlsSlotWipeAllBang(txSec, txKey, 0, 0)
-			if (!(alLen(ct) == alWrap((alLen(inner) + 16)))) {
+			wire := secretSlotTls13Seal(stag, pairSl, sansiocorectxTxSeq(ctx), ict, body)
+			if (!(alLen(wire) == need)) {
 				sansioWipeCtxSlotsBang(ctx)
 				return SansStepFatal{CtxId: cid, Code: "ERR_STATE"}
 			} else {
-				wire := alCat(aad, ct)
 				ctx1 := makeSansiocorectx(
 					cid,
 					sansiocorectxEpoch(ctx),

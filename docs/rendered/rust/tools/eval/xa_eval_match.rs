@@ -2425,13 +2425,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
         al_at(ntr, 0)
     };
     let g2 = if al_eq(al_at(genv, 17), sym("check-maps")) {
-        map_put(g1, 17, if ((!al_truthy(&(hasmac))) &&
-                (!al_truthy(&(hasm))) &&
-                al_truthy(&(xae_plain_map_program_p(expanded_t15)))) {
-            sym("plain-maps")
-        } else {
-            None
-        })
+        map_put(g1, 17, sym("plain-maps"))
     } else {
         g1
     };

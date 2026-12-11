@@ -52,6 +52,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -4067,6 +4081,7 @@ func xavAirNegExpectedGroup02() XaiStrPairList {
 		alCons("air-neg-r26-l1-call-rt-ptr-dst", "f/entry: call.rt cannot define a ptr destination (its result types are unchecked)"),
 		alCons("air-neg-r26-l1-call-clo-ptr-dst", "f/entry: call.clo destination 'p' must be val (got ptr)"),
 		alCons("air-neg-r26-l1-handler-omit-unit", "hnd/entry: handler edge to 'hnd' omits its arguments but the target has non-val parameters"),
+		alCons("air-neg-t2-str-call-missing-abi", "caller: call to callee missing required (abi ...) clause"),
 		alCons("air-neg-r26-nogc-call-rt", "f/entry: Rule P1 violation: derived ptr 'p' used after safepoint"),
 		alCons("air-neg-r26-nogc-tailcall-rt", "f/entry: Rule P1 violation: live heap ptr 'p' passed to safepointing tailcall.rt"),
 		alCons("air-neg-r26-privileged-module", "air-module declares the privileged attr: alien-ir-verify checks unprivileged modules only"),
@@ -4582,8 +4597,10 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-o2r37-l2-quad-undefined-numeric", "xfn_o2r37_672@6: quad-label data word names a non-entry code label or forbidden runtime label: 99999"),
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-u64-unbox-raw-root", "xfn_u64w_674b@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
+		alCons("air-mir-neg-u64-raw-to-val-arg", "xfn_u64w_674c@6: raw/unboxed value passed in rdi to rt_w1d_val_to_low_u64"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..244: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..248: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -5115,9 +5132,8 @@ func xavRunAirNegRtLoop(tests XaiNegCaseList, rtTbls []any, cnt int64, verbose a
 	}
 }
 
-// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a file holding a trailing second
-// dump form, and a handler edge omitting its arguments into a non-val parameter (the CFG arity check on h.catch.enter
-// targets rejects that first in any whole module, so the type rule behind it is exercised directly).
+// Negative checks that are not a single dump form, each `(name accepted-p msg)`: a trailing second dump form, a
+// handler edge omitting its arguments into a non-val parameter, and a string-headed `("call" ...)` missing `(abi ...)`.
 func xavAirExtraNegResults(rtTbls []any) []any {
 	tok, tmsg, _, _, _ := xavVerifyAirFormsRt(xavAirTrailingFormCase(), rtTbls, "self-test")
 	hmsg := xavAirEdgesTypesErr(
@@ -5127,6 +5143,43 @@ func xavAirExtraNegResults(rtTbls []any) []any {
 		map[any]any{},
 		"hnd/entry: ",
 	)
+	strCallMod := []any{
+		alSym("air-module"),
+		alSym("m"),
+		[]any{
+			alSym("func"),
+			alSym("callee"),
+			[]any{[]any{alSym("a"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("attrs"), alSym("raw-mv")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("a"), alSym("val")}},
+				[]any{alSym("ret"), alSym("a")},
+			},
+		},
+		[]any{
+			alSym("func"),
+			alSym("caller"),
+			[]any{[]any{alSym("a"), alSym("val")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("a"), alSym("val")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("r"), alSym("val")},
+					[]any{"call", []any{alSym("sym"), alSym("callee")}, alSym("a")},
+				},
+				[]any{alSym("ret"), alSym("r")},
+			},
+		},
+	}
+	scok, scmsg := xavT2CheckAirAbiMod(strCallMod)
 	return []any{
 		[]any{"air-neg-r16-trailing-form", tok, tmsg},
 		[]any{
@@ -5134,6 +5187,7 @@ func xavAirExtraNegResults(rtTbls []any) []any {
 			(hmsg == nil),
 			func() any { if (hmsg == nil) { return "" }; return hmsg }(),
 		},
+		[]any{"air-neg-t2-str-call-missing-abi", scok, scmsg},
 	}
 }
 
@@ -5574,6 +5628,12 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 				}
 			}
 		}
+	} else if alEq(kind, alSym("ct-leaf")) {
+		cl := xclSelftest()
+		return []any{alHead(cl), alTail(cl)}
+	} else if alEq(kind, alSym("fpre-dec")) {
+		fe := xavFpreDecoderUnitTests()
+		return []any{alEqual(fe, ""), fe}
 	} else {
 		return []any{nil, alCat("unknown self-test job kind: ", alStr(kind))}
 	}
@@ -6458,13 +6518,16 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 	tfLp := xavWriteTailfallReg(td)
 	gqlLp := xavWriteGqlReg(comp, td)
 	allJobs := []any{
+		[]any{alSym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"},
 		[]any{alSym("neg-air"), "neg:air"},
 		[]any{alSym("a64"), "a64"},
 		[]any{alSym("sip"), "sip"},
-		[]any{alSym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"},
-		[]any{alSym("native-typing"), "native-typing"},
 		[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil},
 		[]any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true},
+		[]any{alSym("m4b-o2"), "m4b-o2", "bench/verify/verif_targets.aln", "verif_targets_m4b_o2"},
+		[]any{alSym("native-typing"), "native-typing"},
+		[]any{alSym("ct-leaf"), "ct-leaf"},
+		[]any{alSym("fpre-dec"), "fpre-dec"},
 		[]any{alSym("air"), "air:reg_gql:air", gqlLp, "reg_gql_air", nil},
 		[]any{alSym("air"), "air:reg_gql:m4b", gqlLp, "reg_gql_m4b", true},
 		[]any{alSym("enc"), "enc"},
@@ -6511,7 +6574,6 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 			"bench/verify/verif_targets.aln",
 			"verif_targets_air_o2",
 		},
-		[]any{alSym("air-o2"), "air:mini_alien:o2", "bench/mini_alien.aln", "mini_alien_air_o2"},
 		[]any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil},
 		[]any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"},
@@ -6601,11 +6663,12 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 								if pairp(alAt(ra64, 3)) {
 									xavPrintLines(alAt(ra64, 3))
 								}
-								cl := xclSelftest()
+								cl := alMapGetOr(rmap, "ct-leaf", []any{nil, "missing worker result"})
+								fp := alMapGetOr(rmap, "fpre-dec", []any{nil, "missing worker result"})
 								if (alAt(ra64, 0) == nil) {
 									return nil, alCat("AArch64 MIR verification failed: ", alStr(alAt(ra64, 4)))
-								} else if (alHead(cl) == nil) {
-									return nil, alCat("CT leaf auditor unit failed: ", alTail(cl))
+								} else if (alAt(cl, 0) == nil) {
+									return nil, alCat("CT leaf auditor unit failed: ", alStr(alAt(cl, 1)))
 								} else if (!(alTruthy(alAt(alMapGetOr(rmap, "m4b-o2", []any{nil, "missing worker result"}), 0)))) {
 									return nil, alCat("Shaken -O2 self-test: ", alAt(alMapGetOr(rmap, "m4b-o2", []any{nil, "missing worker result"}), 1))
 								} else if (!(alTruthy(alAt(alMapGetOr(rmap, "native-typing", []any{nil, "missing worker result"}), 0)))) {
@@ -6614,13 +6677,13 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 									return nil, "ELF/MIR binding self-test: missing worker result"
 								} else if (!(alTruthy(alAt(alGet(rmap, "sip"), 0)))) {
 									return nil, alCat("ELF/MIR binding self-test: ", alAt(alGet(rmap, "sip"), 1))
-								} else if (!(alEqual(xavFpreDecoderUnitTests(), ""))) {
-									return nil, alCat("fpre decoder hardening unit failed: ", xavFpreDecoderUnitTests())
+								} else if (alAt(fp, 0) == nil) {
+									return nil, alCat("fpre decoder hardening unit failed: ", alStr(alAt(fp, 1)))
 								} else {
 									return xavStGcdSummary(
 										alGet(rmap, "gcd"),
 										alGet(rmap, "sh"),
-										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4)), " ct_leaf_units=", alTail(cl)),
+										alCat("targets=5x2+6xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2)), " a64_neg=", alStr(alAt(ra64, 1)), " ", alStr(alAt(ra64, 4)), " ct_leaf_units=", alAt(cl, 1)),
 										alCat(alAt(renc, 1), " elf_mir_binding=OK"),
 									)
 								}

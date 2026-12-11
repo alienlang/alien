@@ -1135,7 +1135,7 @@
 (def- xaire-finish-vals ((st xaae-state) (dsts xaae-any-list) (rvals xaae-any-list) (facts xaae-any-list))
   (let ((fn (xaire-st-fn st)))
     (xaire-ok* ((nenv (xaire-bind-dsts-loop dsts rvals (xaire-st-env st) facts
-                        (xaire-st-chkf st) (xaire-st-dgen st) (xaire-st-mem st) (nth 1 fn))))
+                        (xaire-st-chkf st) (xaire-st-dgen st) (xaire-st-mem st) (at fn 1))))
       (values t (xaire-st-with-pc st fn (xaire-st-blk st) (fx+ (xaire-st-pc st) 1) nenv)))))
 
 ;; Binds a single instruction result value `res` to `dsts`, checks facts, and advances the interpreter PC by 1.
@@ -1147,7 +1147,7 @@
                         (agen xaae-int-map) (nm xaae-mem-map) (hp i64) (tc xaae-mem-map) (fcost i64) (asize xaae-int-map))
   (let ((fn (xaire-st-fn st)))
     (xaire-ok* ((nenv (xaire-bind-dsts-loop dsts rvals (xaire-st-env st) facts
-                        (xaire-st-chkf st) (xaire-st-dgen st) nm (nth 1 fn))))
+                        (xaire-st-chkf st) (xaire-st-dgen st) nm (at fn 1))))
       (values t (xaire-st-with-mem st (fx+ (xaire-st-pc st) 1) nenv agen nm hp tc fcost asize)))))
 
 ;; Resolves a base pointer and byte offset into a live effective address, optionally enforcing atomic alignment `align-w`.
@@ -1170,7 +1170,7 @@
           (fn (xaire-st-fn st))
           (pc (xaire-st-pc st))
           (env (xaire-st-env st))
-          (vt (nth 6 fn))
+          (vt (at fn 6))
           (dgen (xaire-st-dgen st))
           (agen (xaire-st-agen st))
           (asize (xaire-st-asize st))
@@ -1420,7 +1420,7 @@
           (blk (xaire-st-blk st))
           (pc (xaire-st-pc st))
           (env (xaire-st-env st))
-          (vt (nth 6 fn))
+          (vt (at fn 6))
           (dgen (xaire-st-dgen st))
           (agen (xaire-st-agen st))
           (mem (xaire-st-mem st))
@@ -1669,3 +1669,324 @@
       ("v.zeroupper" (values t (xaire-st-with-pc st fn blk (fx+ pc 1) env)))
 
       (else (xaire-trap "user" (cat "unknown simd op " op))))))
+
+;;; ============================================================================
+;;; Section 6b: Dense Register-File Pre-Compiler & In-Place !vec Helpers
+;;; ============================================================================
+
+;; Allocates a fresh mutable register-file `!vec` (for `nregs <= 48`) with slot 0 = nil, slot 1 = slot-map, slots 2..n-1 = unbound.
+(def xaire-new-regs-mut ((nregs i64) (smap xaae-str-map)) -> (!vec any)
+  (let (((v (!vec any)) (vec-make nregs xaire-missing-operand)))
+    (put (put v 0 nil) 1 smap)))
+
+;; Allocates an initial SSA environment: dense `vec` when `nregs` is in `2..48`, or empty `(map)` for large functions (`nregs == 0`).
+(def xaire-new-regs ((nregs i64) (smap any)) -> xaae-env-map
+  (if (and (fx>= nregs 2) (fx<= nregs 48))
+    (let (((v (!vec any)) (vec-make nregs xaire-missing-operand)))
+      (put (put v 0 nil) 1 smap))
+    (map)))
+
+;; Resets SSA slots `i..n-1` of a reused register-file `!vec` back to unbound in place (zero allocation).
+(def- xaire-clear-regs-loop ((v (!vec any)) (i i64) (n i64)) -> (!vec any)
+  (if (fx>= i n)
+    v
+    (xaire-clear-regs-loop (put v i xaire-missing-operand) (fx+ i 1) n)))
+
+;; Clears MV-count slot 0 and SSA slots `2..n-1` in place for zero-allocation self-tailcall reuse.
+(def xaire-clear-regs ((v (!vec any)) (n i64)) -> (!vec any)
+  (xaire-clear-regs-loop (put v 0 nil) 2 n))
+
+;; Copies elements `i..n-1` from an immutable register-file `vec` into a fresh mutable `!vec`.
+(def- xaire-thaw-regs-loop ((src vec) (dst (!vec any)) (i i64) (n i64)) -> (!vec any)
+  (if (fx>= i n)
+    dst
+    (xaire-thaw-regs-loop src (put dst i (at src i)) (fx+ i 1) n)))
+
+;; Thaws a snapshot register-file `vec` into a fresh `!vec` for in-place execution in `xaire-step-loop-fast`.
+(def xaire-thaw-regs ((env xaae-env-map)) -> (!vec any)
+  (let ((n (vec-len env)))
+    (xaire-thaw-regs-loop env (vec-make n xaire-missing-operand) 0 n)))
+
+;; Interns an SSA name into `smap` at dense slot `nxt` (`>= 2`) if absent.
+(def- xaire-slot-add ((nm str) (smap xaae-str-map) (nxt i64))
+  (if (has smap nm)
+    (values smap nxt)
+    (values (put smap nm nxt) (fx+ nxt 1))))
+
+;; Assigns dense register slots to every parameter in `params`.
+(def- xaire-collect-params-slots ((params xaae-any-list) (smap xaae-str-map) (nxt i64))
+  (if (null params)
+    (values smap nxt)
+    (bind (m1 n1) (xaire-slot-add (car (car params)) smap nxt)
+      (xaire-collect-params-slots (cdr params) m1 n1))))
+
+;; Assigns dense register slots to every instruction destination in `dsts`.
+(def- xaire-collect-dsts-slots ((dsts xaae-any-list) (smap xaae-str-map) (nxt i64))
+  (if (null dsts)
+    (values smap nxt)
+    (bind (m1 n1) (xaire-slot-add (car (car dsts)) smap nxt)
+      (xaire-collect-dsts-slots (cdr dsts) m1 n1))))
+
+;; Assigns dense register slots to all instruction destinations in a block, bailing out early once `nxt > 48`.
+(def- xaire-collect-insts-slots ((insts xaae-any-vec) (i i64) (n i64) (smap xaae-str-map) (nxt i64))
+  (if (or (fx>= i n) (fx> nxt 48))
+    (values smap nxt)
+    (bind (m1 n1) (xaire-collect-dsts-slots (nth 1 (at insts i)) smap nxt)
+      (xaire-collect-insts-slots insts (fx+ i 1) n m1 n1))))
+
+;; Walks blocks of a function assigning dense slots, bailing out immediately once `nxt > 48` (large function fallback).
+(def- xaire-collect-blks-slots ((blks xaae-any-list) (smap xaae-str-map) (nxt i64))
+  (if (or (null blks) (fx> nxt 48))
+    (values smap nxt)
+    (let* ((blk (car blks))
+           (insts (nth 3 blk)))
+      (bind (m1 n1) (xaire-collect-params-slots (nth 2 blk) smap nxt)
+        (if (fx> n1 48)
+          (values m1 n1)
+          (bind (m2 n2) (xaire-collect-insts-slots insts 0 (vec-len insts) m1 n1)
+            (xaire-collect-blks-slots (cdr blks) m2 n2)))))))
+
+;; Attaches pre-resolved dense slots onto every `'var` operand (recursing into `blk-ref` and `sw-arm` args).
+(def- xaire-resolve-op ((op any) (smap xaae-str-map)) -> any
+  (if (not (pairp op))
+    op
+    (let ((tag (car op)))
+      (cond
+        ((eq tag 'var)
+         (let ((nm (cadr op)))
+           (list 'var nm (get-or smap nm -1))))
+        ((eq tag 'blk-ref)
+         (list 'blk-ref (cadr op) (xaire-resolve-ops (nth 2 op) smap nil)))
+        ((eq tag 'sw-arm)
+         (list 'sw-arm (cadr op) (xaire-resolve-op (nth 2 op) smap)))
+        (t op)))))
+
+;; Maps `xaire-resolve-op` over an operand list, preserving order.
+(def- xaire-resolve-ops ((ops xaae-any-list) (smap xaae-str-map) (acc xaae-any-list)) -> xaae-any-list
+  (if (null ops)
+    (reverse acc)
+    (xaire-resolve-ops (cdr ops) smap (cons (xaire-resolve-op (car ops) smap) acc))))
+
+;; Attaches dense slots onto every parameter entry `(nm ty facts)` -> `(nm ty facts slot)`.
+(def- xaire-resolve-params ((params xaae-any-list) (smap xaae-str-map) (acc xaae-any-list)) -> xaae-any-list
+  (if (null params)
+    (reverse acc)
+    (let ((p (car params)))
+      (xaire-resolve-params (cdr params) smap
+        (cons (list (nth 0 p) (nth 1 p) (nth 2 p) (get-or smap (nth 0 p) -1)) acc)))))
+
+;; Attaches dense slots onto every destination entry `(nm ty)` -> `(nm ty slot)`.
+(def- xaire-resolve-dsts ((dsts xaae-any-list) (smap xaae-str-map) (acc xaae-any-list)) -> xaae-any-list
+  (if (null dsts)
+    (reverse acc)
+    (let ((d (car dsts)))
+      (xaire-resolve-dsts (cdr dsts) smap
+        (cons (list (nth 0 d) (nth 1 d) (get-or smap (nth 0 d) -1)) acc)))))
+
+;; Collects the integer slot vector for a resolved parameter list.
+(def- xaire-param-slots-vec ((params xaae-any-list) (acc xaae-any-list)) -> vec
+  (if (null params)
+    (xaire-list-to-vec (reverse acc))
+    (xaire-param-slots-vec (cdr params) (cons (nth 3 (car params)) acc))))
+
+;; Maps fast-path AIR-H and 64-bit AIR-L opcodes to dense integer jump-table tags (`0` = slow path).
+(def- xaire-fop-code ((tag any) (dty any)) -> i64
+  (case tag
+    (h.const 1)
+    (h.add 2) (h.sub 3) (h.mul 4) (h.div 5) (h.mod 6)
+    (h.lt 7) (h.le 8) (h.gt 9) (h.ge 10) (h.num.eq 11)
+    (h.fx.add 12) (h.fx.sub 13) (h.fx.mul 14) (h.fx.and 15) (h.fx.or 16) (h.fx.xor 17) (h.fx.shl 18) (h.fx.shr 19)
+    (h.fx.eq 20) (h.fx.lt 21) (h.fx.le 22) (h.fx.gt 23) (h.fx.ge 24)
+    (h.eq 25) (h.ne 26) (h.null? 27)
+    (l.add (if (equal dty "i64") 28 0))
+    (l.sub (if (equal dty "i64") 29 0))
+    (l.mul (if (equal dty "i64") 30 0))
+    (l.eq 31) (l.ne 32) (l.lt 33) (l.le 34) (l.gt 35) (l.ge 36)
+    (else 0)))
+
+;; Extracts a resolved `'var` slot (`>= 2`), or `-1` for non-var/unresolved operands.
+(def- xaire-op-var-slot ((op any)) -> i64
+  (if (and (pairp op) (eq (car op) 'var) (pairp (cddr op))) (nth 2 op) -1))
+
+;; Extracts either a resolved `'var` slot (`>= 2`) or a pre-wrapped `imm-i` `(xaire-i64 val)` for AIR-L fast ops.
+(def- xaire-l-fast-opnd ((op any)) -> any
+  (if (pairp op)
+    (let ((t0 (car op)))
+      (cond
+        ((and (eq t0 'var) (pairp (cddr op)) (fx>= (nth 2 op) 2)) (nth 2 op))
+        ((eq t0 'imm-i) (xaire-mk-i64 (cadr op)))
+        (t nil)))
+    nil))
+
+;; Pre-compiles one resolved instruction into `#(fop dslot a0 a1)` for `xaire-step-fast-inst`, or `nil` for slow fallback.
+(def- xaire-compile-finst ((inst xaae-any-list)) -> any
+  (let ((dsts (cadr inst))
+        (args (nth 3 inst))
+        (facts (nth 4 inst)))
+    (if (not (and (pairp dsts) (null (cdr dsts)) (null facts)))
+      nil
+      (let* ((d0 (car dsts))
+             (dty (nth 1 d0))
+             (dsl (nth 2 d0))
+             (fop (xaire-fop-code (car inst) dty)))
+        (cond
+          ((or (fx<= fop 0) (fx< dsl 2)) nil)
+          ((fx= fop 1)
+           (if (and (pairp args) (null (cdr args)))
+             (let* ((op0 (car args)) (t0 (car op0)))
+               (cond
+                 ((or (eq t0 'imm-i) (eq t0 'imm-f) (eq t0 'imm-str) (eq t0 'imm-quote)) (vec 1 dsl (cadr op0) 0))
+                 ((eq t0 'imm-nil) (vec 1 dsl nil 0))
+                 ((eq t0 'imm-t) (vec 1 dsl t 0))
+                 (t nil)))
+             nil))
+          ((fx= fop 27)
+           (if (and (pairp args) (null (cdr args)))
+             (let ((s0 (xaire-op-var-slot (car args))))
+               (if (fx>= s0 2) (vec 27 dsl s0 0) nil))
+             nil))
+          ((fx>= fop 28)
+           (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
+             (let ((o0 (xaire-l-fast-opnd (car args)))
+                   (o1 (xaire-l-fast-opnd (cadr args))))
+               (if (and (not (null o0)) (not (null o1))) (vec fop dsl o0 o1) nil))
+             nil))
+          ((and (pairp args) (pairp (cdr args)) (null (cddr args)))
+           (let ((s0 (xaire-op-var-slot (car args)))
+                 (s1 (xaire-op-var-slot (cadr args))))
+             (if (and (fx>= s0 2) (fx>= s1 2)) (vec fop dsl s0 s1) nil)))
+          (t nil))))))
+
+;; Resolves all instructions of a block into `(values resolved-insts-vec finsts-vec)` using in-place `!vec` fills.
+(def- xaire-compile-insts-loop ((src vec) (i i64) (n i64) (smap xaae-str-map) (rvec (!vec any)) (fvec (!vec any)))
+  (if (fx>= i n)
+    (values rvec fvec)
+    (let* ((ins (at src i))
+           (rins (list (nth 0 ins) (xaire-resolve-dsts (nth 1 ins) smap nil) (nth 2 ins)
+                       (xaire-resolve-ops (nth 3 ins) smap nil) (nth 4 ins) (nth 5 ins) (nth 6 ins)))
+           (fi (xaire-compile-finst rins)))
+      (xaire-compile-insts-loop src (fx+ i 1) n smap (put rvec i rins) (put fvec i fi)))))
+
+;; Extracts a 0..3-element vector of resolved `'var` slot indices for fast edge/call binding, or `nil` on mismatch.
+(def- xaire-edge-arg-slots ((aops xaae-any-list) (want i64)) -> any
+  (cond
+    ((fx= want 0) (if (null aops) (vec) nil))
+    ((fx= want 1)
+     (if (and (pairp aops) (null (cdr aops)))
+       (let ((s0 (xaire-op-var-slot (car aops)))) (if (fx>= s0 2) (vec s0) nil))
+       nil))
+    ((fx= want 2)
+     (if (and (pairp aops) (pairp (cdr aops)) (null (cddr aops)))
+       (let ((s0 (xaire-op-var-slot (car aops))) (s1 (xaire-op-var-slot (cadr aops))))
+         (if (and (fx>= s0 2) (fx>= s1 2)) (vec s0 s1) nil))
+       nil))
+    ((fx= want 3)
+     (if (and (pairp aops) (pairp (cdr aops)) (pairp (cddr aops)) (null (cdr (cddr aops))))
+       (let ((s0 (xaire-op-var-slot (car aops))) (s1 (xaire-op-var-slot (cadr aops))) (s2 (xaire-op-var-slot (nth 2 aops))))
+         (if (and (fx>= s0 2) (fx>= s1 2) (fx>= s2 2)) (vec s0 s1 s2) nil))
+       nil))
+    (t nil)))
+
+;; Pre-compiles a block terminator (`br`, `jump`, `tailcall*`) with direct target block IDs and slot vectors, or `nil`.
+(def- xaire-compile-fterm ((fname str) (term xaae-any-list) (bid-map xaae-str-map) (bps-map xaae-str-map)) -> any
+  (let ((ttag (car term))
+        (targs (nth 2 term)))
+    (case ttag
+      (br
+       (if (and (pairp targs) (pairp (cdr targs)) (pairp (cddr targs)))
+         (let* ((csl (xaire-op-var-slot (car targs)))
+                (bt (cadr targs)) (bf (nth 2 targs))
+                (idt (get-or bid-map (cadr bt) -1))
+                (idf (get-or bid-map (cadr bf) -1)))
+           (if (and (fx>= csl 2) (fx>= idt 0) (fx>= idf 0))
+             (let* ((pst (get bps-map (cadr bt))) (psf (get bps-map (cadr bf)))
+                    (ast (xaire-edge-arg-slots (nth 2 bt) (vec-len pst)))
+                    (asf (xaire-edge-arg-slots (nth 2 bf) (vec-len psf))))
+               (if (and (not (null ast)) (not (null asf)))
+                 (vec 1 csl idt pst ast idf psf asf)
+                 nil))
+             nil))
+         nil))
+      (jump
+       (if (and (null (if (pairp (cdr (cddr term))) (nth 3 term) nil)) (pairp targs) (eq (car (car targs)) 'blk-ref))
+         (let* ((br (car targs))
+                (id (get-or bid-map (cadr br) -1)))
+           (if (fx>= id 0)
+             (let* ((ps (get bps-map (cadr br)))
+                    (as (xaire-edge-arg-slots (nth 2 br) (vec-len ps))))
+               (if (not (null as)) (vec 2 id ps as) nil))
+             nil))
+         nil))
+      ((tailcall tailcall.u)
+       (if (and (null (if (pairp (cdr (cddr term))) (nth 3 term) nil)) (pairp targs) (stringp (cadr (car targs))))
+         (let* ((cname (cadr (car targs)))
+                (ca (cdr targs))
+                (na (xaire-list-len ca))
+                (as (if (fx<= na 3) (xaire-edge-arg-slots ca na) nil)))
+           (if (not (null as))
+             (if (equal cname fname) (vec 4 cname as) (vec 3 cname as))
+             nil))
+         nil))
+      (else nil))))
+
+;; Indexes parsed blocks by integer ID `0..nb-1` and pre-resolves each block's parameter slot vector.
+(def- xaire-index-blks-loop ((blks xaae-any-list) (bid i64) (smap xaae-str-map) (bid-map xaae-str-map) (bps-map xaae-str-map))
+  (if (null blks)
+    (values bid-map bps-map bid)
+    (let* ((blk (car blks))
+           (bn (nth 1 blk))
+           (rps (xaire-resolve-params (nth 2 blk) smap nil)))
+      (xaire-index-blks-loop (cdr blks) (fx+ bid 1) smap (put bid-map bn bid)
+        (put bps-map bn (xaire-param-slots-vec rps nil))))))
+
+;; Finalizes all blocks of a function into 8-slot `blk` vectors stored in both `blk-map` and `blks-vec`.
+(def- xaire-build-blks-loop ((fname str) (blks xaae-any-list) (bid i64) (smap xaae-str-map) (bid-map xaae-str-map) (bps-map xaae-str-map)
+                             (bmap xaae-str-map) (bvec (!vec any)))
+  (if (null blks)
+    (values bmap bvec)
+    (let* ((blk (car blks))
+           (bn (nth 1 blk))
+           (rps (xaire-resolve-params (nth 2 blk) smap nil))
+           (insts (nth 3 blk))
+           (ni (vec-len insts))
+           (term0 (nth 4 blk))
+           (tattrs (if (pairp (cdr (cddr term0))) (nth 3 term0) nil))
+           (rterm (list (nth 0 term0) (nth 1 term0) (xaire-resolve-ops (nth 2 term0) smap nil) tattrs))
+           (fterm (xaire-compile-fterm fname rterm bid-map bps-map)))
+      (bind (rinsts finsts) (xaire-compile-insts-loop insts 0 ni smap (vec-make ni nil) (vec-make ni nil))
+        (let ((bobj (vec 'blk bn rps rinsts rterm finsts fterm (get bps-map bn))))
+          (xaire-build-blks-loop fname (cdr blks) (fx+ bid 1) smap bid-map bps-map (put bmap bn bobj) (put bvec bid bobj)))))))
+
+;; Builds lightweight 8-slot `blk` vectors in `blk-map` for large functions (`> 48` SSA slots) with zero per-instruction pre-pass.
+(def- xaire-build-raw-blks-loop ((blks xaae-any-list) (bmap xaae-str-map)) -> xaae-str-map
+  (if (null blks)
+    bmap
+    (let* ((blk (car blks))
+           (bn (nth 1 blk))
+           (bobj (vec 'blk bn (nth 2 blk) (nth 3 blk) (nth 4 blk) nil nil nil)))
+      (xaire-build-raw-blks-loop (cdr blks) (put bmap bn bobj)))))
+
+;; Compiles parsed function metadata and block list into a 13-slot `fn` vector: dense `!vec` slots + fast opcodes when
+;; `nregs <= 48`, or lightweight raw `blk` vectors (`nregs = 0`, string-map env) when `nregs > 48` with O(nb) cost.
+(def xaire-compile-fn ((fname str) (fparams xaae-any-list) (rets xaae-any-list) (blks xaae-any-list)
+                       (entry-bname str) (valtypes xaae-str-map) (attrs xaae-any-list)) -> vec
+  (bind (sm0 n0) (xaire-collect-params-slots fparams (map) 2)
+    (bind (smap nregs) (xaire-collect-blks-slots blks sm0 n0)
+      (if (fx> nregs 48)
+        (let ((bmap (xaire-build-raw-blks-loop blks (map))))
+          (vec 'fn fname fparams rets bmap entry-bname valtypes attrs
+               (get bmap entry-bname) 0 nil nil nil))
+        (let* ((rfparams (xaire-resolve-params fparams smap nil))
+               (fpslots (xaire-param-slots-vec rfparams nil)))
+          (bind (bid-map bps-map nb) (xaire-index-blks-loop blks 0 smap (map) (map))
+            (bind (bmap bvec) (xaire-build-blks-loop fname blks 0 smap bid-map bps-map (map) (vec-make nb nil))
+              (vec 'fn fname rfparams rets bmap entry-bname valtypes attrs
+                   (get bmap entry-bname) nregs smap fpslots bvec))))))))
+
+;; Lazily compiles a parsed `fn` descriptor on first invocation (`slot 9 == -1`) and caches it in `fmap`.
+(def xaire-ensure-fn ((fn vec) (fmap xaae-str-map))
+  (if (fx>= (at fn 9) 0)
+    (values fn fmap)
+    (let ((cfn (xaire-compile-fn (at fn 1) (at fn 2) (at fn 3) (at fn 10)
+                 (at fn 5) (at fn 6) (at fn 7))))
+      (values cfn (put fmap (at fn 1) cfn)))))

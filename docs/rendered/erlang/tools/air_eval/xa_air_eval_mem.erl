@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 185 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 188 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xaire_hp_init/0, xaire_tc_init/0, xaire_val_to_word64/1, xaire_word64_to_val/1, xaire_fix_word_to_val/1, xaire_word_as_u64/1, xaire_word_as_val/1, xaire_read_byte/2, xaire_write_byte/3, xaire_read_bytes_le_loop/5, xaire_write_bytes_le_loop/5, xaire_mem_load/3, xaire_mem_store/4, xaire_mem_store_safe/5, xaire_check_addr_live/3, xaire_base_addr/3, xaire_memcpy_words_loop/5, xaire_zero_mem_loop/4, xaire_memcpy_words_rev_loop/4, xaire_memcpy_loop/5, xaire_memcpy_rev_loop/4, xaire_memcpy/4, xaire_memset_loop/5, xaire_ok/1, xaire_err/1, xaire_err_p/1, xaire_parse_map_loop/3, xaire_safe_parse_lisp/1, xaire_scalar_type_p/1, xaire_vec_elem_p/1, xaire_parse_type/1, xaire_fact_valid_str_p/1, xaire_parse_fact/1, xaire_parse_len_lin/1, xaire_parse_len_lin_terms/2, xaire_parse_facts_loop/2, xaire_parse_param/1, xaire_parse_params_loop/2, xaire_parse_rets_loop/2, xaire_hex_imm_p/1, xaire_scan_digits/3, xaire_fl_lit_valid_p/1, xaire_parse_f64_str/1, xaire_parse_f_operand/1, xaire_parse_simple_op/1, xaire_parse_blk_ref_args/2, xaire_parse_blk_ref/1, xaire_parse_operand/1, xaire_parse_op_list/2, xaire_op_takes_type0_p/1, xaire_op_takes_sym0_p/1, xaire_type_form_p/1, xaire_parse_type_arg0/1, xaire_parse_sym_arg0/1, xaire_parse_kind_arg0/1, xaire_parse_fact_arg/1, xaire_parse_sw_key/1, xaire_sw_key_tag_list_p/1, xaire_parse_sw_key_group/3, xaire_parse_sw_arm/1, xaire_parse_sw_arms/2, xaire_all_sw_arms_p/1, xaire_grouped_sw_arms_p/1, xaire_default_clause_p/1, xaire_op_tag_hd_p/1, xaire_parse_hcase_flat/2, xaire_parse_hcase_tail/1, xaire_parse_typed0_rest/2, xaire_parse_sym0_rest/2, xaire_parse_op_args/2, xaire_clause_head_p/1, xaire_split_tail_clauses/2, xaire_parse_clauses/4, xaire_parse_dst_spec/1, xaire_parse_dsts_loop/2, xaire_single_typed_dst_p/1, xaire_parse_dsts/1, xaire_parse_inst/1, xaire_split_switch_flat/2, xaire_parse_term/1, xaire_parse_blk_body/2, xaire_parse_block/1, xaire_reg_params_types/2, xaire_reg_dsts_types/4, xaire_reg_insts_types/4, xaire_parse_blocks_loop/4, xaire_parse_func/1, xaire_byte_int_p/1, xaire_byte_list_ok_p/1, xaire_byte_vec_to_list/4, xaire_extract_byte_list/1, xaire_byte_list_to_str_loop/2, xaire_str_to_cbytes_loop/4, xaire_resolve_data_val/2, xaire_parse_mod_items/4, xaire_parse_module/1, xaire_req_int/2, xaire_req_f64/2, xaire_op_val_type/2, xaire_check_params_facts/5, xaire_bind_params_loop/7, xaire_jump_to_blk/4, xaire_drop_catches_for_frame/2, xaire_unwind_arenas_to/3, xaire_str_hash56_loop/4, xaire_str_hash56/1, xaire_boxed_f64_binop/4, xaire_boxed_f64_cmp/3, xaire_rt_fold_base/1, xaire_rt_num_binop/5, xaire_rt_num_cmp/4, xaire_check_str_range/5, xaire_href_totb/2, xaire_href_vec_to_list/5, xaire_rt_unbox_f64/3, xaire_req_fixnum/3, xaire_rt_string_find/2, xaire_clamp_str_idx/2, xaire_rt_nth_loop/4, xaire_rt_reverse_loop/4, xaire_rt_f64_to_int/2, xaire_packed_rt_spec/1, xaire_packed_deref/4, xaire_packed_list/5, xaire_packed_args/5, xaire_packed_apply/5, xaire_call_packed_rt/4, xaire_byte_op/1, xaire_byte_xxh/5, xaire_byte_concat/4, xaire_byte_indexed/7, xaire_call_byte_op/3, xaire_deref_live_href/3, xaire_rt_pair_p/1, xaire_rt_string_eq_at/3, xaire_rt_join_loop/7, xaire_rt_string_join/4, xaire_rt_sequence/5, xaire_rt_type_name/2, xaire_rt_pair_field/4, xaire_rt_accessor/4, xaire_rt_list_search/5, xaire_rt_append_prefix/2, xaire_rt_append_loop/6, xaire_rt_map_op/6, xaire_rt_map_pairs/6, xaire_fmt_fn_sentinel/1, xaire_fmt_raw_tag/1, xaire_href_opaque_sexp/3, xaire_reify_collect_spine/5, xaire_reify_sexp_loop/7, xaire_reify_sexp_val/4, xaire_collect_reified_pair/2, xaire_reify_proper_list_p/1, xaire_format_sexp_loop/2, xaire_format_sexp_reified/1, xaire_fresh_raw_prefix/2, xaire_str_replace_loop/5, xaire_apply_raw_subs/2, xaire_subst_raw_loop/6, xaire_format_program_reified/2, xaire_rt_text_op/6, xaire_rt_fx/3, xaire_rt_fx_name/1]).
 -export_type([xaae_state/0]).
@@ -1921,11 +1921,11 @@ xaire_reg_insts_types(Insts, I, N, Valtypes) ->
             )
     end.
 
-%% Parses all basic blocks of a function into a block map, tracking the entry block name and accumulated `valtypes`.
-% -spec xaire_parse_blocks_loop(xaae_any_list(), xaae_str_map(), any(), xaae_str_map()) -> xaae_parse_res().
-xaire_parse_blocks_loop(Bforms, BlkMap, FirstBlk, Valtypes) ->
+%% Parses all basic blocks of a function into a block list, tracking the entry block name and accumulated `valtypes`.
+% -spec xaire_parse_blocks_loop(xaae_any_list(), xaae_any_list(), any(), xaae_str_map()) -> xaae_parse_res().
+xaire_parse_blocks_loop(Bforms, BlksRev, FirstBlk, Valtypes) ->
     case (Bforms =:= nil orelse Bforms =:= []) of
-        true -> xaire_ok([BlkMap, FirstBlk, Valtypes]);
+        true -> xaire_ok([lists:reverse(BlksRev), FirstBlk, Valtypes]);
         false ->
             Br1 = xaire_parse_block(al_car(Bforms)),
             case al_truthy(xaire_err_p(Br1)) of
@@ -1940,11 +1940,11 @@ xaire_parse_blocks_loop(Bforms, BlkMap, FirstBlk, Valtypes) ->
                     Vt1 = xaire_reg_params_types(al_nth(2, Blk), Valtypes),
                     Insts = al_nth(3, Blk),
                     Vt2 = xaire_reg_insts_types(Insts, 0, al_len(Insts), Vt1),
-                    xaire_parse_blocks_loop(al_cdr(Bforms), al_put(BlkMap, Bn, Blk), Fb, Vt2)
+                    xaire_parse_blocks_loop(al_cdr(Bforms), al_cons(Blk, BlksRev), Fb, Vt2)
             end
     end.
 
-%% Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into an executable `fn` record.
+%% Parses `(func name (params...) [-> (rets...)] [(attrs ...)] blocks...)` into a compiled `fn` vector.
 % -spec xaire_parse_func(any()) -> xaae_parse_res().
 xaire_parse_func(Form) ->
     case (not ((is_list(Form) andalso Form =/= []) andalso
@@ -2002,25 +2002,30 @@ xaire_parse_func(Form) ->
                                         case (Bforms =:= nil orelse Bforms =:= []) of
                                             true -> xaire_err("func requires at least one block");
                                             false ->
-                                                Br1 = xaire_parse_blocks_loop(Bforms, #{}, nil, xaire_reg_params_types(al_cdr(Pr), #{})),
+                                                Br1 = xaire_parse_blocks_loop(Bforms, nil, nil, xaire_reg_params_types(al_cdr(Pr), #{})),
                                                 case al_truthy(xaire_err_p(Br1)) of
                                                     true -> Br1;
                                                     false ->
                                                         Bi = al_cdr(Br1),
                                                         xaire_ok(
-                                                            [
+                                                            al_vec([
                                                                 fn,
                                                                 Fname,
                                                                 al_cdr(Pr),
                                                                 al_cdr(Rr),
-                                                                al_nth(0, Bi),
+                                                                nil,
                                                                 al_nth(1, Bi),
                                                                 al_nth(2, Bi),
                                                                 case al_truthy(HasAttrs) of
                                                                     true -> al_cdr(al_car(Body0));
                                                                     false -> nil
-                                                                end
-                                                            ]
+                                                                end,
+                                                                nil,
+                                                                -1,
+                                                                al_nth(0, Bi),
+                                                                nil,
+                                                                nil
+                                                            ])
                                                         )
                                                 end
                                         end
@@ -2210,8 +2215,8 @@ xaire_parse_mod_items(Items, DataMap, FnMap, FnOrder) ->
                                         xaire_parse_mod_items(
                                             al_cdr(Items),
                                             DataMap,
-                                            al_put(FnMap, al_nth(1, Fn), Fn),
-                                            al_cons(al_nth(1, Fn), FnOrder)
+                                            al_put(FnMap, al_at(Fn, 1), Fn),
+                                            al_cons(al_at(Fn, 1), FnOrder)
                                         )
                                 end;
                                 false -> xaire_err(
@@ -2382,7 +2387,7 @@ xaire_st_cur_clo(St) ->
 
 %% Advances engine state to the next block/PC/environment while decrementing fuel and incrementing cycles by 1.
 % local
-% -spec xaire_st_with_pc(xaae_state(), xaae_any_list(), xaae_any_list(), integer(), xaae_env_map()) -> xaae_state().
+% -spec xaire_st_with_pc(xaae_state(), list(), list(), integer(), xaae_env_map()) -> xaae_state().
 xaire_st_with_pc(St, Fn, Blk, Pc, Env) ->
     al_vec([
         Fn,
@@ -2456,19 +2461,27 @@ xaire_req_f64(V, Op) ->
         false -> {values, nil, [trap, "type", (Op ++ ": expected f64, got " ++ xaire_format_val(V))]}
     end.
 
-%% Marks a failed environment lookup without confusing it with a bound AIR nil value.
-% local
-xaire_missing_operand() ->
-    nil.
-
-%% Evaluates a parsed AIR operand using one environment lookup, preserving bound nil and operand traps.
+%% Evaluates a parsed AIR operand via dense O(1) register-file indexing, preserving bound nil and operand traps.
 % local
 % -spec xaire_eval_op(xaae_any_list(), xaae_env_map(), xaae_str_map(), xaae_str_map()) -> any().
 xaire_eval_op(Op, Env, ModData, Valtypes) ->
     case al_car(Op) of
-        var -> Nm = al_car(al_cdr(Op)),
-        V = al_map_get_or(Env, Nm, fun xaire_missing_operand/0),
-        case (V =:= fun xaire_missing_operand/0) of
+        var -> R1 = al_cdr(Op),
+        Nm = al_car(R1),
+        V = case (is_tuple(Env) andalso element(1, Env) =:= al_vec) of
+            true ->
+                R2 = al_cdr(R1),
+                Sl = case (is_list(R2) andalso R2 =/= []) of
+                    true -> al_car(R2);
+                    false -> al_map_get_or(al_at(Env, 1), Nm, -1)
+                end,
+                case (Sl >= 2) of
+                    true -> al_at(Env, Sl);
+                    false -> 'xaire-missing-operand'
+                end;
+            false -> al_map_get_or(Env, Nm, 'xaire-missing-operand')
+        end,
+        case (V =:= 'xaire-missing-operand') of
             true -> {values, nil, [trap, "user", ("undefined SSA variable: " ++ Nm)]};
             false -> {values, true, V}
         end;
@@ -2479,8 +2492,8 @@ xaire_eval_op(Op, Env, ModData, Valtypes) ->
         'imm-sym' -> {values, true, al_sym(al_car(al_cdr(Op)))};
         AlCase_1 when AlCase_1 =:= 'imm-str'; AlCase_1 =:= 'imm-quote' -> {values, true, al_car(al_cdr(Op))};
         'imm-data' -> Lbl = al_car(al_cdr(Op)),
-        V_1 = al_map_get_or(ModData, Lbl, fun xaire_missing_operand/0),
-        case (V_1 =:= fun xaire_missing_operand/0) of
+        V_1 = al_map_get_or(ModData, Lbl, 'xaire-missing-operand'),
+        case (V_1 =:= 'xaire-missing-operand') of
             true -> {values, nil, [trap, "user", ("unknown data label: " ++ Lbl)]};
             false -> {values, true, V_1}
         end;
@@ -2545,6 +2558,46 @@ xaire_op_val_type(Op, Valtypes) ->
         end
     end.
 
+%% Writes parameter bindings in place into a thawed register-file `!vec` with arity checking.
+% local
+% !unique: Regs: (!vec any)
+% -spec xaire_bind_params_mut(xaae_any_list(), xaae_any_list(), list(any()), string()) -> any().
+xaire_bind_params_mut(Params, Vals, Regs, Ctx) ->
+    case ((Params =:= nil orelse Params =:= []) andalso (Vals =:= nil orelse Vals =:= [])) of
+        true -> {values, true, Regs};
+        false -> case ((Params =:= nil orelse Params =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
+            true -> {values, nil, [trap, "arity", (Ctx ++ ": parameter arity mismatch")]};
+            false -> P = al_car(Params),
+            Sl = al_nth(3, P),
+            xaire_bind_params_mut(
+                al_cdr(Params),
+                al_cdr(Vals),
+                case (Sl >= 2) of
+                    true -> al_put(Regs, Sl, al_car(Vals));
+                    false -> Regs
+                end,
+                Ctx
+            )
+        end
+    end.
+
+%% Writes parameter bindings into a string-keyed environment map in O(arity) with zero vector copies.
+% local
+% -spec xaire_bind_params_map(xaae_any_list(), xaae_any_list(), map(), string()) -> any().
+xaire_bind_params_map(Params, Vals, Env, Ctx) ->
+    case ((Params =:= nil orelse Params =:= []) andalso (Vals =:= nil orelse Vals =:= [])) of
+        true -> {values, true, Env};
+        false -> case ((Params =:= nil orelse Params =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
+            true -> {values, nil, [trap, "arity", (Ctx ++ ": parameter arity mismatch")]};
+            false -> xaire_bind_params_map(
+                al_cdr(Params),
+                al_cdr(Vals),
+                al_put(Env, al_car(al_car(Params)), al_car(Vals)),
+                Ctx
+            )
+        end
+    end.
+
 %% Binds all parameter names to argument values in parallel before fact checks so cross-param `(len-of ...)` sees new bindings.
 % local
 % -spec xaire_bind_params_env(xaae_any_list(), xaae_any_list(), xaae_env_map(), string()) -> any().
@@ -2553,12 +2606,10 @@ xaire_bind_params_env(Params, Vals, Env, Ctx) ->
         true -> {values, true, Env};
         false -> case ((Params =:= nil orelse Params =:= []) orelse (Vals =:= nil orelse Vals =:= [])) of
             true -> {values, nil, [trap, "arity", (Ctx ++ ": parameter arity mismatch")]};
-            false -> xaire_bind_params_env(
-                al_cdr(Params),
-                al_cdr(Vals),
-                al_put(Env, al_nth(0, al_car(Params)), al_car(Vals)),
-                Ctx
-            )
+            false -> case (is_tuple(Env) andalso element(1, Env) =:= al_vec) of
+                true -> xaire_bind_params_mut(Params, Vals, xaire_thaw_regs(Env), Ctx);
+                false -> xaire_bind_params_map(Params, Vals, Env, Ctx)
+            end
         end
     end.
 
@@ -2574,7 +2625,11 @@ xaire_check_params_facts(Params, Env, DeadGens, Mem, Ctx) ->
             case (Facts =:= nil orelse Facts =:= []) of
                 true -> xaire_check_params_facts(al_cdr(Params), Env, DeadGens, Mem, Ctx);
                 false ->
-                    {values, Ok, Err} = xaire_check_facts_list(maps:get(Nm, Env, nil), Facts, Env, DeadGens, Mem, (Ctx ++ " param " ++ Nm)),
+                    Pv = case (is_tuple(Env) andalso element(1, Env) =:= al_vec) of
+                        true -> al_at(Env, al_nth(3, P));
+                        false -> al_map_get_or(Env, Nm, 'xaire-missing-operand')
+                    end,
+                    {values, Ok, Err} = xaire_check_facts_list(Pv, Facts, Env, DeadGens, Mem, (Ctx ++ " param " ++ Nm)),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> {values, nil, Err};
                         false -> xaire_check_params_facts(al_cdr(Params), Env, DeadGens, Mem, Ctx)
@@ -2598,6 +2653,45 @@ xaire_bind_params_loop(Params, Vals, Env, ChkFacts, DeadGens, Mem, Ctx) ->
         end
     end.
 
+%% Writes multi-destination bindings into a thawed register-file `!vec` in place.
+% local
+% !unique: Regs: (!vec any)
+% -spec xaire_bind_dsts_mut(xaae_any_list(), xaae_any_list(), list(any()), string()) -> any().
+xaire_bind_dsts_mut(Dsts, Vals, Regs, Ctx) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> {values, true, Regs};
+        false -> case (Vals =:= nil orelse Vals =:= []) of
+            true -> {values, nil, [trap, "arity", (Ctx ++ ": missing return value")]};
+            false -> Sl = al_nth(2, al_car(Dsts)),
+            xaire_bind_dsts_mut(
+                al_cdr(Dsts),
+                al_cdr(Vals),
+                case (Sl >= 2) of
+                    true -> al_put(Regs, Sl, al_car(Vals));
+                    false -> Regs
+                end,
+                Ctx
+            )
+        end
+    end.
+
+%% Writes multi-destination bindings into a string-keyed environment map in O(k).
+% local
+% -spec xaire_bind_dsts_map(xaae_any_list(), xaae_any_list(), map(), string()) -> any().
+xaire_bind_dsts_map(Dsts, Vals, Env, Ctx) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> {values, true, Env};
+        false -> case (Vals =:= nil orelse Vals =:= []) of
+            true -> {values, nil, [trap, "arity", (Ctx ++ ": missing return value")]};
+            false -> xaire_bind_dsts_map(
+                al_cdr(Dsts),
+                al_cdr(Vals),
+                al_put(Env, al_car(al_car(Dsts)), al_car(Vals)),
+                Ctx
+            )
+        end
+    end.
+
 %% Binds instruction SSA destinations to result values and checks trailing `(facts ...)` on dst0 only.
 % local
 % -spec xaire_bind_dsts_loop(xaae_any_list(), xaae_any_list(), xaae_env_map(), xaae_any_list(), boolean(), xaae_gen_set(), xaae_mem_map(), string()) -> any().
@@ -2606,51 +2700,73 @@ xaire_bind_dsts_loop(Dsts, Vals, Env, Facts, ChkFacts, DeadGens, Mem, Ctx) ->
         true -> {values, true, Env};
         false -> case (Vals =:= nil orelse Vals =:= []) of
             true -> {values, nil, [trap, "arity", (Ctx ++ ": missing return value")]};
-            false -> D = al_car(Dsts),
-            Nm = al_car(D),
-            V = al_car(Vals),
-            Env1 = al_put(Env, Nm, V),
-            Rest = al_cdr(Dsts),
-            case (al_truthy(ChkFacts) andalso (not (Facts =:= nil orelse Facts =:= []))) of
-                true -> {values, Ok, Err} = xaire_check_facts_list(V, Facts, Env1, DeadGens, Mem, (Ctx ++ " dst " ++ Nm)),
-                case (Ok =:= nil orelse Ok =:= []) of
-                    true -> {values, nil, Err};
-                    false -> case (Rest =:= nil orelse Rest =:= []) of
-                        true -> {values, true, Env1};
-                        false -> xaire_bind_dsts_loop(Rest, al_cdr(Vals), Env1, nil, ChkFacts, DeadGens, Mem, Ctx)
-                    end
+            false -> case al_null(al_cdr(Dsts)) of
+                true -> D = al_car(Dsts),
+                Nm = al_car(D),
+                V = al_car(Vals),
+                Env1 = case (is_tuple(Env) andalso element(1, Env) =:= al_vec) of
+                    true ->
+                        Sl = al_nth(2, D),
+                        case (Sl >= 2) of
+                            true -> vec_set(Env, Sl, V);
+                            false -> Env
+                        end;
+                    false -> al_put(Env, Nm, V)
+                end,
+                case (al_truthy(ChkFacts) andalso (not (Facts =:= nil orelse Facts =:= []))) of
+                    true ->
+                        {values, Ok, Err} = xaire_check_facts_list(V, Facts, Env1, DeadGens, Mem, (Ctx ++ " dst " ++ Nm)),
+                        case (Ok =:= nil orelse Ok =:= []) of
+                            true -> {values, nil, Err};
+                            false -> {values, true, Env1}
+                        end;
+                    false -> {values, true, Env1}
                 end;
-                false -> case (Rest =:= nil orelse Rest =:= []) of
-                    true -> {values, true, Env1};
-                    false -> xaire_bind_dsts_loop(Rest, al_cdr(Vals), Env1, nil, ChkFacts, DeadGens, Mem, Ctx)
+                false -> D0 = al_car(Dsts),
+                Nm0 = al_car(D0),
+                V0 = al_car(Vals),
+                {values, Ok1, Env1_1} = case (is_tuple(Env) andalso element(1, Env) =:= al_vec) of
+                    true -> xaire_bind_dsts_mut(Dsts, Vals, xaire_thaw_regs(Env), Ctx);
+                    false -> xaire_bind_dsts_map(Dsts, Vals, Env, Ctx)
+                end,
+                case (Ok1 =:= nil orelse Ok1 =:= []) of
+                    true -> {values, nil, Env1_1};
+                    false -> case (al_truthy(ChkFacts) andalso (not (Facts =:= nil orelse Facts =:= []))) of
+                        true -> {values, Ok2, Err_1} = xaire_check_facts_list(V0, Facts, Env1_1, DeadGens, Mem, (Ctx ++ " dst " ++ Nm0)),
+                        case (Ok2 =:= nil orelse Ok2 =:= []) of
+                            true -> {values, nil, Err_1};
+                            false -> {values, true, Env1_1}
+                        end;
+                        false -> {values, true, Env1_1}
+                    end
                 end
             end
         end
     end.
 
 %% Evaluates edge arguments, binds target block parameters (with parallel swap semantics), and transfers control.
-% -spec xaire_jump_to_blk(xaae_state(), xaae_any_list(), string(), xaae_any_list()) -> any().
+% -spec xaire_jump_to_blk(xaae_state(), list(), string(), xaae_any_list()) -> any().
 xaire_jump_to_blk(St, Fn, Bname, EdgeArgOps) ->
-    BlkMap = al_nth(4, Fn),
+    BlkMap = al_at(Fn, 4),
     Tblk = maps:get(Bname, BlkMap, nil),
     case (Tblk =:= nil orelse Tblk =:= []) of
         true -> {values, nil, [trap, "user", ("unknown block: " ++ Bname)]};
         false ->
             Env = xaire_st_env(St),
-            Vt = al_nth(6, Fn),
+            Vt = al_at(Fn, 6),
             Mdata = xaire_st_data(St),
             {values, Ok, Eargs} = xaire_eval_ops(EdgeArgOps, Env, Mdata, Vt),
             case (Ok =:= nil orelse Ok =:= []) of
                 true -> {values, nil, Eargs};
                 false ->
                     {values, Ok2, Nenv} = xaire_bind_params_loop(
-                        al_nth(2, Tblk),
+                        al_at(Tblk, 2),
                         Eargs,
                         Env,
                         xaire_st_chkf(St),
                         xaire_st_dgen(St),
                         xaire_st_mem(St),
-                        (al_nth(1, Fn) ++ ":" ++ Bname)
+                        (al_at(Fn, 1) ++ ":" ++ Bname)
                     ),
                     case (Ok2 =:= nil orelse Ok2 =:= []) of
                         true -> {values, nil, Nenv};
@@ -4036,7 +4152,7 @@ xaire_rt_map_op(Rname, Vals, Dgen, Agen, Mem, Astk) ->
     end.
 
 %% Builds the map in source order so the last occurrence of each key wins.
-% -spec xaire_rt_map_pairs(any(), xaae_env_map(), xaae_gen_set(), xaae_int_map(), xaae_mem_map(), xaae_arena_stack()) -> any().
+% -spec xaire_rt_map_pairs(any(), xaae_any_map(), xaae_gen_set(), xaae_int_map(), xaae_mem_map(), xaae_arena_stack()) -> any().
 xaire_rt_map_pairs(Xs, M, Dgen, Agen, Mem, Astk) ->
     {values, Ok, V} = xaire_deref_mem(Xs, Dgen, Mem),
     case (Ok =:= nil orelse Ok =:= []) of
