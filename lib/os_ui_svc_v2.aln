@@ -316,7 +316,10 @@
     (let* ((w0 (s/uikernelstate-wm st)) (d0 (s/uikernelstate-display st)) (pq (get-ptrq st)))
       (cond
         ((equal op "ui_ptr_ingress")
-         (if (or (fx< (vec-len args) 7) (not (all-fx args 0 7)) (fx< (vec-ref args 6) 0)) (s/comm-err st "ERR_ARG")
+         (if (or (fx< (vec-len args) 7) (not (all-fx args 0 7)) (fx< (vec-ref args 6) 0)
+                 (fx< (vec-ref args 1) 1) (fx> (vec-ref args 1) (v2sm/V2-MAX-ID))
+                 (fx< (vec-ref args 2) 0) (fx> (vec-ref args 2) 2))
+           (s/comm-err st "ERR_ARG")
            (let* ((io (wm/os-wm-ingress-stamp w0 (vec-ref args 0) (vec-ref args 1) (vec-ref args 2) (vec-ref args 3)
                         (vec-ref args 4) (vec-ref args 5) (vec-ref args 6)))
                   (evs (wm/uiwmingressout-events io)) (q0 (get pq "q")))
@@ -348,10 +351,20 @@
                            (wm/os-wm-dispatch-event w0 d0 (car scex) (cdr scex) ev sid mode dep sec lk qr))))
                  (if (res/err-p r) (s/comm-err (put-fs st "v2_ptr_q" pq1) (res/err-err r))
                    (let* ((stp (res/ok-val r)) (w1a (wm/uiwmstep-wm stp))
-                          (keep-dr (and (not (null dr0)) (null (wm/uiwm-drag w1a)) (not mg) (not (or sec lk qr))
-                                        (or (fx= k (wm/WM-EV-UP)) is-can)
-                                        (fx= (wm/uiwmdrag-ptr-fence-gen dr0) (wm/uiwm-ptr-fence-gen w0))
-                                        (fx= (wm/uiwmdrag-display-epoch dr0) dep)))
+                          (keep-dr (if (null dr0) nil
+                                     (let* ((dsid (wm/uiwmdrag-surface-id dr0))
+                                            (tgt-live (and (has (disp/uidisplay-surfaces d0) dsid)
+                                                           (fx= (disp/surface-geom-ep (get (disp/uidisplay-surfaces d0) dsid))
+                                                                (wm/uiwmdrag-target-gen dr0))))
+                                            (ends-dr (and (fx= (wm/uiwmstampedev-pointer-id ev) (wm/uiwmdrag-pointer-id dr0))
+                                                          (or is-can
+                                                              (and (fx= k (wm/WM-EV-UP))
+                                                                   (fx= (wm/uiwmstampedev-contact-btn ev) (wm/uiwmdrag-button-id dr0))
+                                                                   (fx= (wm/uiwmstampedev-press-seq ev) (wm/uiwmdrag-press-seq dr0)))))))
+                                       (and tgt-live (not ends-dr) (null (wm/uiwm-drag w1a)) (not mg) (not (or sec lk qr))
+                                            (or (fx= k (wm/WM-EV-UP)) is-can)
+                                            (fx= (wm/uiwmdrag-ptr-fence-gen dr0) (wm/uiwm-ptr-fence-gen w0))
+                                            (fx= (wm/uiwmdrag-display-epoch dr0) dep)))))
                           (w1 (if keep-dr
                                 (wm/make-uiwm (wm/uiwm-cascade-n w1a) (wm/uiwm-saved-geom w1a) dr0
                                   (wm/uiwm-pending-closes w1a) (wm/uiwm-focused-sid w1a) (wm/uiwm-dock-h w1a)
@@ -979,7 +992,10 @@
                    (cap-sep (if (null crec) 0 (caps/uicaprecord-slot-epoch crec)))
                    (lexp (if (null crec) -1 (caps/uicaprecord-lease-exp crec)))
                    (cap-ok (and (not (null crec)) (caps/uicaprecord-active crec)
-                                (fx= (caps/uicaprecord-boot-id crec) bid) (fx= (caps/uicaprecord-owner-dom crec) dom)
+                                (caps/os-ui-caps-anc-alive-p ct crec)
+                                (fx= (caps/uicaprecord-boot-id crec) bid)
+                                (fx= (caps/uicaprecord-display-epoch crec) dep)
+                                (fx= (caps/uicaprecord-owner-dom crec) dom)
                                 (fx= (caps/uicaprecord-owner-gen crec) live-gen) (fx= cap-sep live-sep)
                                 (or (fx= lexp 0) (fx<= now-ms lexp))))
                    (p-seq (med/capturepermit-seqlock p))
@@ -989,17 +1005,20 @@
                    (p-fseq (let ((f0 (s/uipresfacts-fseq pf))) (if (fx>= f0 lr) f0 lr)))
                    (p-ms (let ((t0 (s/uipresfacts-ms pf))) (if (fx> t0 0) t0 now-ms)))
                    (ind-seq (let ((i0 (med/mediasession-ind-seq ms))) (if (fx> i0 0) i0 p-fseq)))
+                   (live-fgen (let ((fg (con/scanoutauthority-fence-gen sa))) (if (fx> fg 0) fg 1)))
                    (r15-ok (and cap-ok (not locked) (not quar) (not framed) view-qual
                                 (not (med/sensorhwstate-quarantined hw)) (not (med/sensorhwstate-lane-gap hw))
                                 (fx= (med/mediasession-state ms) (med/MEDIA-ACTIVE))
                                 (ui/os-ui-sensor-power-ok-core
                                   1 0 1 (med/mediasession-owner-boot ms) bid dom dom gen live-gen
-                                  (med/mediasession-sess-epoch ms) (med/mediasession-sess-epoch ms)
+                                  (med/capturepermit-sess-epoch p) (med/mediasession-sess-epoch ms)
                                   cap-sep live-sep sensor (med/MEDIA-ACTIVE) 1 ind-seq p-fseq
-                                  (med/mediasession-sess-epoch ms) (med/mediasession-sess-epoch ms)
+                                  (med/capturepermit-sess-epoch p) (med/mediasession-sess-epoch ms)
                                   p-ms now-ms 1000 1 1 1 0 (med/mediasession-lease-exp ms))))
-                   (perm-ok (and r15-ok seqlock-ok (med/capturepermit-renewal-enable p)
-                                 (fx> (med/capturepermit-expires-ms p) now-ms))))
+                   (p-read-ok (med/os-media-permit-read-valid-p p p-seq p-seq 0 bid sensor psid
+                                (med/mediasession-sess-epoch ms) (med/sensorhwstate-power-epoch hw) dep now-ms))
+                   (perm-ok (and r15-ok seqlock-ok p-read-ok (med/capturepermit-renewal-enable p)
+                                 (fx= (med/capturepermit-fence-gen p) live-fgen))))
               (map "ok" t "cap_granted" (if cap-ok t (json/json-false))
                    "root15_ok" (if r15-ok t (json/json-false))
                    "permit_seqlock_ok" (if seqlock-ok t (json/json-false))

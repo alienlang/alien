@@ -2126,6 +2126,291 @@ static void r327_paged_and_xform_cases(RtState *st) {
     st->cu.is_mock = saved_mock;
 }
 
+static int pt_opt_disp(RtState *st, const char *command, char *payload, size_t psz) {
+    char line[640], *toks[32] = {NULL}, *save = NULL;
+    int n = 0;
+    if (payload && psz) payload[0] = '\0';
+    snprintf(line, sizeof(line), "REQ 1 %s", command);
+    for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save)) toks[n++] = p;
+    code[0] = message[0] = '\0';
+    int rc = rt_cuda_pretrain_try_dispatch(st, toks[2], toks, n, payload, psz, code, message, sizeof(message));
+    if (rc == 0) rc = rt_cuda_optim_try_dispatch(st, toks[2], toks, n, payload, psz, code, message, sizeof(message));
+    return rc;
+}
+
+static bool pt_opt_rej(RtState *st, const char *want_code, const char *cmd) {
+    char pay[128] = {0};
+    unsigned prev = launches;
+    return pt_opt_disp(st, cmd, pay, sizeof(pay)) == -1 && strcmp(code, want_code) == 0 &&
+           launches == prev && !st->poisoned;
+}
+
+static bool pt_opt_acc(RtState *st, const char *cmd, unsigned expect_nl) {
+    char pay[128] = {0};
+    unsigned prev = launches;
+    return pt_opt_disp(st, cmd, pay, sizeof(pay)) == 1 && launches == prev + expect_nl && !st->poisoned;
+}
+
+/* Pin BF16 pretraining PTX numerics (xent_smem finite overflow, NaN-propagating clip), host guards,
+ * OPTIM_TRAIN_* DLPack overlap/f32-hyperparam checks, and safetensors W4 byte-range overlap checks. */
+static void pretrain_optim_safetensors_cases(RtState *st) {
+    char cmd[640], pay[128];
+
+    /* 1. PTX whitelist oracles: alien_pt_xent_smem overflow-free (v - M) * l2e & min.NaN.f32 clip */
+    {
+        const char *xs = strstr(RT_CUDA_PRETRAIN_PTX, ".visible .entry alien_pt_xent_smem(");
+        const char *xe = xs ? strstr(xs + 1, ".visible .entry ") : NULL;
+        CHECK(xs && xe);
+        if (xs && xe) {
+            size_t len = (size_t)(xe - xs);
+            char *fn = malloc(len + 1);
+            CHECK(fn != NULL);
+            if (fn) {
+                memcpy(fn, xs, len);
+                fn[len] = '\0';
+                CHECK(strstr(fn, "%f15, %f12, 0f3FB8AA3B;") == NULL);
+                CHECK(strstr(fn, ", %f15;") == NULL);
+                unsigned pairs = 0;
+                for (const char *p = fn; (p = strstr(p, ", %f12;\n\tmul.f32 \t")) != NULL; p += 16) pairs++;
+                CHECK(pairs == 48u);
+                free(fn);
+            }
+        }
+        const char *ls = strstr(RT_CUDA_PRETRAIN_PTX, ".visible .entry alien_pt_emb_lazy_step(");
+        const char *le = ls ? strstr(ls + 1, ".visible .entry ") : NULL;
+        CHECK(ls && le);
+        if (ls && le) {
+            size_t len = (size_t)(le - ls);
+            char *fn = malloc(len + 1);
+            CHECK(fn != NULL);
+            if (fn) {
+                memcpy(fn, ls, len);
+                fn[len] = '\0';
+                CHECK(strstr(fn, "min.NaN.f32 \t%f51, %f15, 0f3F800000;") != NULL);
+                CHECK(strstr(fn, "min.f32 \t%f51, %f15, 0f3F800000;") == NULL);
+                free(fn);
+            }
+        }
+        CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.NaN.f32  %f132, %f47, 0f3F800000;") != NULL);
+        CHECK(strstr(RT_TRAIN_OPT_MODULE, "min.f32  %f132, %f47, 0f3F800000;") == NULL);
+        CHECK(strstr(RT_CUDA_XFORM_PTX, "min.NaN.f32   %f206, %f19, 0f3F800000;") != NULL);
+        CHECK(strstr(RT_CUDA_XFORM_PTX, "min.f32   %f206, %f19, 0f3F800000;") == NULL);
+    }
+
+    /* 2. rt_st_slots_overlap direct unit checks (same slot, distinct overlapping DLPack views, adjacent) */
+    {
+        RtSlot a = {0}, b = {0};
+        a.dev_ptr = 0x10000u; a.nbytes = 64u;
+        b.dev_ptr = 0x10020u; b.nbytes = 64u;
+        CHECK(rt_st_slots_overlap(&a, &a));
+        CHECK(rt_st_slots_overlap(&a, &b));
+        CHECK(rt_st_slots_overlap(&b, &a));
+        b.dev_ptr = 0x10040u;
+        CHECK(!rt_st_slots_overlap(&a, &b));
+        CHECK(!rt_st_slots_overlap(&b, &a));
+    }
+
+    /* 3. PT_EMB_*, PT_SUMSQ, PT_NORM_*, PT_ROPE_TABLE guards & capture-failure marking (mock mode) */
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream,
+                             void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    uint64_t p = allocate(st, DT_F32, 32), g = allocate(st, DT_F32, 32), m = allocate(st, DT_F32, 32);
+    uint64_t v = allocate(st, DT_F32, 32), sh = allocate(st, DT_BF16, 32), ids = allocate(st, DT_I64, 4);
+    uint64_t fmask = allocate(st, DT_I32, 4), uniq = allocate(st, DT_I32, 8), lstep = allocate(st, DT_I32, 8);
+    uint64_t tstate = allocate(st, DT_F32, 8), hist = allocate(st, DT_F32, 64);
+    {
+        float st_init[8] = {1.0f, 0.0f, 0.001f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float hi_init[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        CHECK(st->cu.cuMemcpyHtoD_v2(rt_lookup_handle(st, tstate)->dev_ptr, st_init, sizeof(st_init)) == CUDA_SUCCESS);
+        CHECK(st->cu.cuMemcpyHtoD_v2(rt_lookup_handle(st, hist)->dev_ptr, hi_init, sizeof(hi_init)) == CUDA_SUCCESS);
+    }
+    uint64_t d2 = allocate(st, DT_F64, 2), d2b = allocate(st, DT_F64, 2), z1 = allocate(st, DT_F32, 1);
+    uint64_t cos_s = allocate(st, DT_F32, 16), sin_s = allocate(st, DT_F32, 16);
+    uint64_t opt_st = allocate(st, DT_F32, 64);
+
+    /* PT_EMB_HIST_PUSH: 16B hist align + hyperparams */
+    snprintf(cmd, sizeof(cmd), "PT_EMB_HIST_PUSH %llu %llu+1 0.001 0.01 8",
+             (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_HIST_PUSH %llu %llu -0.001 0.01 8",
+             (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_HIST_PUSH %llu %llu nan 0.01 8",
+             (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_HIST_PUSH %llu %llu 1e200 1e200 8",
+             (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_HIST_PUSH %llu %llu 0.001 0.01 8",
+             (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    /* PT_EMB_LAZY_CATCHUP: 16B hist align, hyperparams, byte-range overlap */
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_CATCHUP %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu+1 4 4 8 0.9 0.99 1e-8 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)ids, (unsigned long long)fmask, (unsigned long long)uniq,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_CATCHUP %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 4 4 8 0.9 -0.5 1e-8 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)ids, (unsigned long long)fmask, (unsigned long long)uniq,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_CATCHUP %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 4 4 8 0.9 0.99 1e-8 8",
+             (unsigned long long)p, (unsigned long long)p, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)ids, (unsigned long long)fmask, (unsigned long long)uniq,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_CATCHUP %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu 4 4 8 0.9 0.99 1e-8 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)ids, (unsigned long long)fmask, (unsigned long long)uniq,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_acc(st, cmd, 3));
+
+    /* PT_EMB_LAZY_STEP: hyperparams + byte-range overlap */
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_STEP %llu %llu %llu %llu %llu %llu %llu %llu 4 4 8 0.001 0.01 0.9 0.99 1e-8 1e100",
+             (unsigned long long)p, (unsigned long long)g, (unsigned long long)m, (unsigned long long)v,
+             (unsigned long long)sh, (unsigned long long)uniq, (unsigned long long)lstep, (unsigned long long)tstate);
+    CHECK(pt_opt_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_STEP %llu %llu %llu %llu %llu %llu %llu %llu 4 4 8 0.001 0.01 0.9 0.99 1e-8 1.0",
+             (unsigned long long)p, (unsigned long long)p, (unsigned long long)m, (unsigned long long)v,
+             (unsigned long long)sh, (unsigned long long)uniq, (unsigned long long)lstep, (unsigned long long)tstate);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_STEP %llu %llu %llu %llu %llu %llu %llu %llu 4 4 8 0.001 0.01 0.9 0.99 1e-8 1.0",
+             (unsigned long long)p, (unsigned long long)g, (unsigned long long)m, (unsigned long long)v,
+             (unsigned long long)sh, (unsigned long long)uniq, (unsigned long long)lstep, (unsigned long long)tstate);
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    /* PT_EMB_LAZY_FLUSH: 16B hist align, hyperparams, byte-range overlap */
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_FLUSH %llu %llu %llu %llu %llu %llu %llu+1 4 8 0.9 0.99 1e-8 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_FLUSH %llu %llu %llu %llu %llu %llu %llu 4 8 0.9 0.99 inf 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_PARSE", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_FLUSH %llu %llu %llu %llu %llu %llu %llu 4 8 0.9 0.99 1e-8 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)lstep, (unsigned long long)hist, (unsigned long long)hist);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    snprintf(cmd, sizeof(cmd), "PT_EMB_LAZY_FLUSH %llu %llu %llu %llu %llu %llu %llu 4 8 0.9 0.99 1e-8 8",
+             (unsigned long long)p, (unsigned long long)m, (unsigned long long)v, (unsigned long long)sh,
+             (unsigned long long)lstep, (unsigned long long)tstate, (unsigned long long)hist);
+    CHECK(pt_opt_acc(st, cmd, 2));
+
+    /* PT_SUMSQ, PT_NORM_DUMMY, PT_NORM_EXPORT, PT_ROPE_TABLE distinct-slot overlap & alignment */
+    CUdeviceptr orig = rt_lookup_handle(st, d2)->dev_ptr;
+    rt_lookup_handle(st, d2)->dev_ptr = rt_lookup_handle(st, p)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "PT_SUMSQ %llu 8 %llu", (unsigned long long)p, (unsigned long long)d2);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, d2)->dev_ptr = orig;
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    orig = rt_lookup_handle(st, z1)->dev_ptr;
+    rt_lookup_handle(st, z1)->dev_ptr = rt_lookup_handle(st, d2)->dev_ptr + 8u;
+    snprintf(cmd, sizeof(cmd), "PT_NORM_DUMMY %llu %llu %llu",
+             (unsigned long long)d2, (unsigned long long)d2b, (unsigned long long)z1);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, z1)->dev_ptr = orig;
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    orig = rt_lookup_handle(st, opt_st)->dev_ptr;
+    rt_lookup_handle(st, opt_st)->dev_ptr = orig + 4u;
+    snprintf(cmd, sizeof(cmd), "PT_NORM_EXPORT %llu %llu", (unsigned long long)opt_st, (unsigned long long)d2);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* 8B alignment check before reg lookup */
+    rt_lookup_handle(st, opt_st)->dev_ptr = rt_lookup_handle(st, d2)->dev_ptr;
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* distinct overlapping out rejected */
+    rt_lookup_handle(st, opt_st)->dev_ptr = orig;
+
+    orig = rt_lookup_handle(st, sin_s)->dev_ptr;
+    rt_lookup_handle(st, sin_s)->dev_ptr = rt_lookup_handle(st, cos_s)->dev_ptr + 16u;
+    snprintf(cmd, sizeof(cmd), "PT_ROPE_TABLE %llu %llu 4 4 10000.0",
+             (unsigned long long)cos_s, (unsigned long long)sin_s);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));
+    rt_lookup_handle(st, sin_s)->dev_ptr = orig;
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    /* rt_pt_launch marks capture failed on kernel launch error */
+    st->cu.cuLaunchKernel = launch_probe;
+    fail_on = launches + 1;
+    st->cu.is_capturing = true;
+    st->cu.capturing_gid = 1;
+    st->cgraphs[1].failed_capture = false;
+    snprintf(cmd, sizeof(cmd), "PT_INIT %llu 4 4 4 0 0 4 123 0.02 0.0", (unsigned long long)p);
+    CHECK(pt_opt_disp(st, cmd, pay, sizeof(pay)) == -1 && st->cgraphs[1].failed_capture);
+    st->cu.is_capturing = false;
+    st->cu.capturing_gid = 0;
+    st->cgraphs[1].failed_capture = false;
+    fail_on = 0;
+
+    /* 4. OPTIM_TRAIN_SPLITK_REDUCE, OPTIM_TRAIN_EMBED_*, OPTIM_TRAIN_SPAN_ADAMW guards */
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_80");
+    st->cu.cuLaunchKernel = guard_launch_count;
+
+    uint64_t parts = allocate(st, DT_F32, 32), rout = allocate(st, DT_F32, 16);
+    orig = rt_lookup_handle(st, rout)->dev_ptr;
+    rt_lookup_handle(st, rout)->dev_ptr = rt_lookup_handle(st, parts)->dev_ptr + 16u;
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPLITK_REDUCE %llu 2 16 %llu",
+             (unsigned long long)parts, (unsigned long long)rout);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* distinct overlapping slots rejected */
+    rt_lookup_handle(st, rout)->dev_ptr = orig;
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    uint64_t prev_ids = allocate(st, DT_I64, 4);
+    orig = rt_lookup_handle(st, g)->dev_ptr;
+    rt_lookup_handle(st, g)->dev_ptr = rt_lookup_handle(st, p)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_EMBED_BWD %llu %llu %llu %llu %llu 4 4 8",
+             (unsigned long long)p, (unsigned long long)ids, (unsigned long long)prev_ids,
+             (unsigned long long)g, (unsigned long long)fmask);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* grad overlaps dout via distinct slot */
+    rt_lookup_handle(st, g)->dev_ptr = orig;
+    CHECK(pt_opt_acc(st, cmd, 2));
+
+    orig = rt_lookup_handle(st, tstate)->dev_ptr;
+    rt_lookup_handle(st, tstate)->dev_ptr = rt_lookup_handle(st, g)->dev_ptr;
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_EMBED_SUMSQ %llu %llu 4 4 8 %llu",
+             (unsigned long long)g, (unsigned long long)ids, (unsigned long long)tstate);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* state overlaps grad via distinct slot */
+    rt_lookup_handle(st, tstate)->dev_ptr = orig;
+    CHECK(pt_opt_acc(st, cmd, 1));
+
+    CHECK(pt_opt_disp(st, "OPTIM_TRAIN_SPANS_NEW 1", pay, sizeof(pay)) == 1);
+    int sp_id = atoi(pay);
+    CHECK(sp_id >= 1);
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPANS %d 0 1 %llu %llu %llu %llu 0 16 0 0 0",
+             sp_id, (unsigned long long)p, (unsigned long long)g, (unsigned long long)m, (unsigned long long)v);
+    CHECK(pt_opt_disp(st, cmd, pay, sizeof(pay)) == 1);
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPANS_PACK %d", sp_id);
+    CHECK(pt_opt_disp(st, cmd, pay, sizeof(pay)) == 1);
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPAN_ADAMW %d %llu 0.001 0.9 0.99 1e100 0.01 1.0",
+             sp_id, (unsigned long long)tstate);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* eps overflows f32 */
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPAN_ADAMW %d %llu 0.001 0.9 0.99 1e-8 0.01 1e100",
+             sp_id, (unsigned long long)tstate);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* max_norm overflows f32 */
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPAN_ADAMW %d %llu 1e200 0.9 0.99 1e-8 1e200 1.0",
+             sp_id, (unsigned long long)tstate);
+    CHECK(pt_opt_rej(st, "ERR_INVALID_ARG", cmd));       /* 1 - lr*wd overflows f32 */
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPAN_ADAMW %d %llu 0.001 0.9 0.99 1e-8 0.01 1.0",
+             sp_id, (unsigned long long)tstate);
+    CHECK(pt_opt_acc(st, cmd, 1));
+    snprintf(cmd, sizeof(cmd), "OPTIM_TRAIN_SPANS_FREE %d", sp_id);
+    CHECK(pt_opt_disp(st, cmd, pay, sizeof(pay)) == 1);
+
+    uint64_t all[] = {p, g, m, v, sh, ids, fmask, uniq, lstep, tstate, hist, d2, d2b, z1, cos_s, sin_s, opt_st,
+                      parts, rout, prev_ids};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(all[i]));
+    st->cu.cuLaunchKernel = saved_launch;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+
 static void mock_cases(RtState *st) {
     ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
@@ -2148,6 +2433,7 @@ static void mock_cases(RtState *st) {
     r589_fix_pin_cases(st);
     r327_sampling_and_quant_cases(st);
     r327_paged_and_xform_cases(st);
+    pretrain_optim_safetensors_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));
 }
 

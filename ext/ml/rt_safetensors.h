@@ -2596,6 +2596,16 @@ static bool rt_st_quant_upload(RtState *st, RtStState *s, const RtStFile *f, con
                                      errcode, errbuf, errsz);
 }
 
+/* True iff two live CUDA slots refer to the same slot or overlapping byte ranges (incl. distinct DLPack views). */
+static bool rt_st_slots_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    uint64_t a0 = (uint64_t)a->dev_ptr, b0 = (uint64_t)b->dev_ptr;
+    uint64_t ab = (uint64_t)a->nbytes, bb = (uint64_t)b->nbytes;
+    if (!a0 || !b0 || ab == 0 || bb == 0) return false;
+    return (a0 <= b0) ? ((b0 - a0) < ab) : ((a0 - b0) < bb);
+}
+
 static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names, int nnames, RtSlot *packed,
                            RtSlot *scales, RtSlot *codes, int group, char *errcode, char *errbuf, size_t errsz) {
     if (!rt_st_cuda_ok(st) || !rt_w4t_supported(st)) {
@@ -2653,7 +2663,8 @@ static bool rt_st_quant_w4(RtState *st, RtStState *s, RtStFile *f, char **names,
     if (words > UINT32_MAX || !packed->is_cuda || packed->dtype != DT_U32 || (uint64_t)packed->numel != words ||
         !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales ||
         (codes && (!codes->is_cuda || codes->dtype != DT_U32 || (uint64_t)codes->numel != code_words)) ||
-        packed == scales || (codes && (codes == packed || codes == scales))) {
+        rt_st_slots_overlap(packed, scales) ||
+        (codes && (rt_st_slots_overlap(codes, packed) || rt_st_slots_overlap(codes, scales)))) {
         RT_ST_ERR("ERR_INVALID_ARG", "packed must be u32[%" PRIu64 "], scales f32[%" PRIu64 "], codes 0 or u32[%" PRIu64 "]",
                   words, nscales, code_words);
         return false;
@@ -2748,7 +2759,8 @@ static bool rt_st_quant_w4_slice(RtState *st, RtStState *s, RtStFile *f, const c
     uint64_t code_words = nrows * ((ncols + 7u) / 8u);
     uint64_t nscales = nrows * (ncols / (uint64_t)group);
     if (!codes->is_cuda || (codes->dtype != DT_U32 && codes->dtype != DT_I32) || (uint64_t)codes->numel != code_words ||
-        !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales || codes == scales) {
+        !scales->is_cuda || scales->dtype != DT_F32 || (uint64_t)scales->numel != nscales ||
+        rt_st_slots_overlap(codes, scales)) {
         RT_ST_ERR("ERR_INVALID_ARG", "codes must be u32/i32[%" PRIu64 "], scales f32[%" PRIu64 "]",
                   code_words, nscales);
         return false;

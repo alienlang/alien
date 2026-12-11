@@ -150,14 +150,16 @@
           ((or (fx< (car dims) 1) (> (* acc (car dims)) 1099511627776)) (error "gguf: bad tensor dims"))
           (t (dims-numel (cdr dims) (* acc (car dims))))))
 
-  ;; Byte size of a tensor of type ty with dims, requiring rows to be whole blocks.
+  ;; Byte size of a tensor of type ty with dims, requiring non-empty dims and whole-block rows.
   (def gguf-tensor-bytes ((ty i64) (dims (list i64))) -> i64
-    (let ((tb (gguf-type-bytes ty))
-          (n (dims-numel dims 1)))
-      (cond
-        ((null tb) (error (cat "gguf: unsupported tensor type " (str ty))))
-        ((not (fx= (fxmod (car dims) (car tb)) 0)) (error "gguf: tensor row is not a whole number of blocks"))
-        (t (fx* (fx/ n (car tb)) (cdr tb))))))
+    (if (null dims)
+      (error "gguf: bad tensor dims")
+      (let ((tb (gguf-type-bytes ty))
+            (n (dims-numel dims 1)))
+        (cond
+          ((null tb) (error (cat "gguf: unsupported tensor type " (str ty))))
+          ((not (fx= (fxmod (car dims) (car tb)) 0)) (error "gguf: tensor row is not a whole number of blocks"))
+          (t (fx* (fx/ n (car tb)) (cdr tb)))))))
 
   ;; Reads n_dims u64 extents at p, returning (dims . next offset).
   (def- rd-dims ((buf str) (p i64) (n i64) (acc (list i64))) -> (pair (list i64) i64)
@@ -245,13 +247,23 @@
              (cons 'err (cat "gguf-open-rt " path ": header exceeds the " (str cap) "-byte prefix cap")))
             (t (cons 'err (cat "gguf-open-rt " path ": " (str (at r 1))))))))))
 
+  ;; True when every byte of path[i..n) is printable non-whitespace ASCII or UTF-8 (safe for daemon FILE_READ tokens).
+  (def- path-bytes-safe-p ((path str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte path i)))
+        (and (fx> b 32) (not (fx= b 127)) (path-bytes-safe-p path (fx+ i 1) n)))))
+
+  ;; True when path is non-empty and contains no whitespace or ASCII control characters (prevents RPC token injection).
+  (def- path-protocol-safe-p ((path str)) -> bool
+    (and (fx> (len path) 0) (path-bytes-safe-p path 0 (len path))))
+
   ;; Opens a GGUF of any size: the daemon reads the header prefix, so tensor data never enters the client.
   (def gguf-open-rt ((sess rt/RtSession) (path str)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let ((st (sys-stat path)))
       (cond
         ((or (null st) (nth 3 st)) (cons 'err (cat "gguf-open-rt: not a file: " path)))
-        ((or (s/contains path " ") (s/contains path "\n") (s/contains path "\t"))
-         (cons 'err "gguf-open-rt: the daemon protocol cannot carry whitespace in paths"))
+        ((not (path-protocol-safe-p path))
+         (cons 'err "gguf-open-rt: the daemon protocol cannot carry whitespace or control bytes in paths"))
         (t (open-rt-loop sess path (car st) (if (fx< (car st) 16777216) (car st) 16777216))))))
 
   ;; Integer metadata value of key, or dflt when absent or not an integer.
@@ -334,6 +346,10 @@
       (append (if (fx>= eos 0) (list eos) nil)
               (if (and (fx>= eot 0) (not (fx= eot eos))) (list eot) nil))))
 
+  ;; True when x is a finite positive f64 (rejects NaN, +/-Inf, 0.0, and negative values).
+  (def- f64-pos-finite-p ((x f64)) -> bool
+    (and (f64> x 0.0) (f64= (f64- x x) 0.0)))
+
   ;; Derives the InferModelConfig of a Llama-architecture GGUF, returning (ok . cfg) or (err . msg).
   (def gguf-llama-config ((g GgufFile)) -> (pair sym any)
     (let* ((arch (gguf-kv-str g "general.architecture" ""))
@@ -348,7 +364,10 @@
            (vocab (if (and (fx= (length edims) 2) (fx= (car edims) d)) (nth 1 edims) 0))
            (hd (if (fx> nh 0) (fx/ d nh) 0))
            (rdim (gguf-kv-int g (cat p "rope.dimension_count") hd))
-           (scaling (gguf-kv-str g (cat p "rope.scaling.type") "none")))
+           (scaling (gguf-kv-str g (cat p "rope.scaling.type") "none"))
+           (ctx (gguf-kv-int g (cat p "context_length") 2048))
+           (eps (gguf-kv-f64 g (cat p "attention.layer_norm_rms_epsilon") 1e-5))
+           (theta (gguf-kv-f64 g (cat p "rope.freq_base") 10000.0)))
       (cond
         ((not (equal arch "llama")) (cons 'err (cat "gguf: unsupported architecture '" arch "' (llama only)")))
         ((or (fx< nl 1) (fx< d 1) (fx< ff 1) (fx< nh 1) (fx< nkv 1) (null emb) (fx< vocab 1))
@@ -356,10 +375,10 @@
         ((or (not (fx= (fxmod d nh) 0)) (not (fx= (fxmod nh nkv) 0)) (not (fx= (fxmod hd 2) 0)) (not (fx= rdim hd)))
          (cons 'err "gguf: unsupported head geometry or partial RoPE"))
         ((not (or (equal scaling "none") (equal scaling ""))) (cons 'err (cat "gguf: unsupported RoPE scaling " scaling)))
+        ((or (fx< ctx 1) (not (f64-pos-finite-p eps)) (not (f64-pos-finite-p theta)))
+         (cons 'err "gguf: invalid context_length, rms_epsilon, or rope.freq_base"))
         (t (cons 'ok (mdl/make-infermodelconfig
-                       'llama nl nh nkv d hd ff vocab (gguf-kv-int g (cat p "context_length") 2048)
-                       (gguf-kv-f64 g (cat p "attention.layer_norm_rms_epsilon") 1e-5)
-                       (gguf-kv-f64 g (cat p "rope.freq_base") 10000.0)
+                       'llama nl nh nkv d hd ff vocab ctx eps theta
                        (gguf-kv-int g "tokenizer.ggml.bos_token_id" 1) (eos-ids g)
                        (not (has (gguffile-tensors g) "output.weight"))))))))
 
@@ -508,11 +527,13 @@
   ;; (ok . ModelWeights) or (err . msg). The quant mode is the GGUF block scheme of the projections
   ;; ('ggml_q8_0 / 'ggml_q4_0), or 'none for an all-float file.
   (def gguf-load-llama! ((sess rt/RtSession) (g GgufFile)) -> (pair sym any) (!io !fs !net !try)
-    (let ((rc (gguf-llama-config g)))
-      (if (eq (car rc) 'err) rc
-        (let* ((cfg (cdr rc))
-               (rl (load-all! sess g cfg (gguffile-order g) (make-loadacc (map) (map) nil 'none))))
-          (if (eq (car rl) 'err) rl
-            (let ((acc (cdr rl)))
-              (cons 'ok (mdl/make-modelweights 'llama cfg (loadacc-qmode acc) (loadacc-fp acc) (loadacc-q acc) t
-                                               (uploaded-set (map-keys (loadacc-fp acc)) (loadacc-fp acc) (map)))))))))))
+    (if (not (path-protocol-safe-p (gguffile-path g)))
+      (cons 'err "gguf-load-llama!: the daemon protocol cannot carry whitespace or control bytes in paths")
+      (let ((rc (gguf-llama-config g)))
+        (if (eq (car rc) 'err) rc
+          (let* ((cfg (cdr rc))
+                 (rl (load-all! sess g cfg (gguffile-order g) (make-loadacc (map) (map) nil 'none))))
+            (if (eq (car rl) 'err) rl
+              (let ((acc (cdr rl)))
+                (cons 'ok (mdl/make-modelweights 'llama cfg (loadacc-qmode acc) (loadacc-fp acc) (loadacc-q acc) t
+                                                 (uploaded-set (map-keys (loadacc-fp acc)) (loadacc-fp acc) (map))))))))))))
