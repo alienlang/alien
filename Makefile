@@ -1537,7 +1537,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
-	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs && ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_vault_e2e_test.mjs && node tests/web/desktop_media_v2_e2e.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
+	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs && ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_vault_e2e_test.mjs && node tests/web/desktop_media_v2_e2e.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; echo "[SKIP] tests/web/desktop_media_v2_e2e.mjs: node not found"; fi
 	build/alien-run --lib-dir lib tests/run_os_pkg_verify_wasm_test.aln
 	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln
 
