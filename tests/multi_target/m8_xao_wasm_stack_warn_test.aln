@@ -43,6 +43,74 @@
       "  (print (cat \"WSTK:\" (str (seq-allocs 10)) \":\" (str (rec-depth 120)) \":\" (str (slot-share-edge 7)))) 0)")
     "\n"))
 
+;; Verify R430 regressions: Apple Silicon LSE/dotprod forwarding, --minos/--sdk-version/--lib-prefix XAO reject,
+;; non-Linux xao-nan-fallback containment, XIF1 target-ABI checks, and refutable/case-insensitive --warn checks.
+(def- check-r430-regressions ((alien str) (comp str) (tdir str) (xapp str)) -> i64 (!io !fs !exec !try)
+  (let* ((xc-a64 (sh/path-join tdir "xc_a64_lse"))
+         (a1 (sh/path-join tdir "mac_lse_on.a"))
+         (a2 (sh/path-join tdir "mac_lse_off.a"))
+         (r-on (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--xao-cache" xc-a64 "--a64-lse" "--a64-dotprod" "--file" xapp "--bin" a1) ""))
+         (r-off (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--xao-cache" xc-a64 "--no-a64-lse" "--no-a64-dotprod" "--file" xapp "--bin" a2) ""))
+         (p1 (if (sh/file-p (cat a1 ".darwin-link.json")) (read-file (cat a1 ".darwin-link.json")) ""))
+         (p2 (if (sh/file-p (cat a2 ".darwin-link.json")) (read-file (cat a2 ".darwin-link.json")) ""))
+         (f8 (report (and (fx= (vec-ref r-on 0) 0) (fx= (vec-ref r-off 0) 0)
+                          (s/contains p1 "\"obj_hit\": false") (s/contains p2 "\"obj_hit\": false"))
+                     "Apple Silicon --xao-cache forwards --a64-lse/--a64-dotprod into distinct cache keys"
+                     (cat "on=" (str (vec-ref r-on 0)) " off=" (str (vec-ref r-off 0)) " p2=" p2)))
+         (r-min (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--xao-cache" xc-a64 "--minos" "15.0" "--file" xapp "--bin" (sh/path-join tdir "bad_min.a")) ""))
+         (r-sdk (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--xao-cache" xc-a64 "--sdk-version" "17.5" "--file" xapp "--bin" (sh/path-join tdir "bad_sdk.a")) ""))
+         (r-pfx (sh/exec-cmd (list alien "--target" "aarch64-apple-ios" "--xao-cache" xc-a64 "--lib-prefix" "mypfx" "--file" xapp "--bin" (sh/path-join tdir "bad_pfx.a")) ""))
+         (nan-f (sh/path-join tdir "mac_fb_err.aln"))
+         (_wn (write-file nan-f "(defmacro m-err () (error \"defined in a separately compiled unit\"))\n(def xa-cli-main () -> i64 !io (m-err) 0)\n"))
+         (r-fb (sh/exec-cmd (list alien "--target" "aarch64-apple-darwin" "--xao-cache" xc-a64 "--file" nan-f "--bin" (sh/path-join tdir "bad_fb.a")) ""))
+         (fb-err (cat (vec-ref r-fb 1) (vec-ref r-fb 2)))
+         (f9 (report (and (not (fx= (vec-ref r-min 0) 0)) (not (fx= (vec-ref r-sdk 0) 0))
+                          (not (fx= (vec-ref r-pfx 0) 0)) (not (fx= (vec-ref r-fb 0) 0))
+                          (not (s/contains fb-err "xa-compile-air-m4b-elf")))
+                     "Apple Silicon --xao-cache rejects --minos/--sdk-version/--lib-prefix and never falls back to Linux ELF"
+                     (cat "min=" (str (vec-ref r-min 0)) " sdk=" (str (vec-ref r-sdk 0)) " pfx=" (str (vec-ref r-pfx 0)) " fb=" fb-err)))
+         (rxif (sh/exec-cmd (list comp "--call" "xa-xif-abi-entry-selftest") ""))
+         (f10 (report (and (fx= (vec-ref rxif 0) 0) (equal (s/trim (vec-ref rxif 1)) "nil"))
+                      "XIF1 abi-entry selftest passes (incl. Win64 raw-f64-v2, x64 raw-mv>4g, Win64 raw-mv>6f, wk shape)"
+                      (cat (vec-ref rxif 1) (vec-ref rxif 2))))
+         (wref (sh/path-join tdir "wref.aln"))
+         (_wr (write-file wref
+                (string-join
+                  (list
+                    "(data Opt (None) (Some v))"
+                    "(data Col (Red) (Green))"
+                    "(data Box (Wrap c))"
+                    "(def- f1 ((o Opt)) -> i64 (match o ((None) 0) ((Some 1) 1)))"
+                    "(def- f2 ((b Box)) -> i64 (match b ((Wrap (Red)) 1)))"
+                    "(def- f3 ((c Col)) -> i64 (match c ((Red) :WHEN t 1) ((Green) 2)))"
+                    "(def- f4 ((x ANY)) -> ANY x)"
+                    "(def xa-cli-main () -> i64 !io (print (str (f4 0))) 0)")
+                  "\n")))
+         (rwref (sh/exec-cmd (list alien "--warn=non-exhaustive,implicit-any" "-Werror" "--json" "--file" wref "--bin" (sh/path-join tdir "wref_bin")) ""))
+         (ref-out (vec-ref rwref 1))
+         (wmix (sh/path-join tdir "wmix.aln"))
+         (_wm (write-file wmix
+                (string-join
+                  (list
+                    "(data Col (Red) (Green) (Blue))"
+                    "(data Box (Wrap (c Col)))"
+                    "(def- ok1 ((c Col)) -> i64 (match c ((Red) 1) ((OR (green) (BLUE)) 2)))"
+                    "(def- ok2 ((b Box)) -> i64 (match b ((Wrap (Red)) 1) ((Wrap (green)) 2) ((Wrap (BLUE)) 3)))"
+                    "(def- ok3 ((c Col)) -> i64 (match c ((Red) 1) (ELSE 2)))"
+                    "(def xa-cli-main () -> i64 !io (print (str (fx+ (ok1 (Red)) (fx+ (ok2 (Wrap (Green))) (ok3 (Blue)))))) 0)")
+                  "\n")))
+         (rwmix (sh/exec-cmd (list alien "--warn=non-exhaustive,implicit-any" "-Werror" "--file" wmix "--bin" (sh/path-join tdir "wmix_bin")) ""))
+         (f11 (report (and (not (fx= (vec-ref rwref 0) 0))
+                           (s/contains ref-out "non-exhaustive match on Opt: missing Some")
+                           (s/contains ref-out "non-exhaustive match on Box: missing Wrap")
+                           (s/contains ref-out "non-exhaustive match on Col: missing Red")
+                           (s/contains ref-out "explicit any type")
+                           (s/contains ref-out "returns explicit any")
+                           (fx= (vec-ref rwmix 0) 0))
+                      "--warn=non-exhaustive/implicit-any catches refutable/nested/:WHEN/ANY and accepts mixed-case exhaustive/OR/ELSE"
+                      (cat "rwref=" (str (vec-ref rwref 0)) " rwmix=" (str (vec-ref rwmix 0)) " out=" ref-out " err=" (vec-ref rwmix 2)))))
+    (fx+ f8 (fx+ f9 (fx+ f10 f11)))))
+
 ;; Entry point: run all Track M3 checks (non-Linux XAO -g, Wasm slot compaction & stack-size, XIF1 ABI, --warn=*).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien "./build/alien")
@@ -163,7 +231,8 @@
                               (not (fx= (vec-ref rwi 0) 0)))
                          "--warn=non-exhaustive (incl. or-pat) & --warn=implicit-any (explicit opt-in outside all), -Werror"
                          (cat "rwn=" (str (vec-ref rwn 0)) " rwc=" (str (vec-ref rwc 0)) " rwi=" (str (vec-ref rwi 0)) " err=" (vec-ref rwc 2))))
-             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 f7))))))))
+             (f-r430 (check-r430-regressions alien comp tdir xapp))
+             (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 f-r430)))))))))
         (if (fx= fails 0) (sh/rm-rf tdir) (print (cat "[INFO] kept failing artifacts in " tdir)))
         (print (cat "=== m8_xao_wasm_stack_warn_test: " (if (fx= fails 0) "PASS" "FAIL")
                     " (" (str fails) " failures) ==="))
