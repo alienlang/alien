@@ -545,7 +545,16 @@
           (match (bf/binfmt-inspect elf-h5)
             ((r/Ok doc) (fx< (len (bf/binfmt-format-summary doc)) 4096))
             (_ nil))) cap-ms)
-      (must-ok-fast "M3 PE 4096 sections x 4096 thunks" (lambda () -> bool (r/ok-p (pe/pe-parse pe-m3))) cap-ms))))
+      (must-ok-fast "M3 PE 4096 sections x 4096 thunks" (lambda () -> bool (r/ok-p (pe/pe-parse pe-m3))) cap-ms)
+      (must-ok-fast "cstr max-len=MAXFX no wrap"
+        (lambda () -> bool
+          (let ((cs (cat "abc" (bytes-byte 0) "def"))
+                (sp0 (w/strpool-new 1024)))
+            (and (match (w/read-cstr cs 0 (len cs) 0 1152921504606846975) ((r/Ok v) (equal v "abc")) (_ nil))
+                 (match (w/read-cstr-at cs 0 (len cs) 1152921504606846975) ((r/Ok pr) (and (equal (car pr) "abc") (fx= (cdr pr) 4))) (_ nil))
+                 (match (w/strpool-read-cstr sp0 cs 0 (len cs) 0 1152921504606846975) ((r/Ok pr) (equal (car pr) "abc")) (_ nil))
+                 (r/err-p (w/read-cstr cs 0 (len cs) 0 -1)))))
+        cap-ms))))
 
 ;; Entry point: runs all crafted hostile checks, H1-H5/M3 bomb regressions, and default-limit mutation fuzzing.
 (def main () -> str (!io !try)

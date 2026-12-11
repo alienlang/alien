@@ -615,7 +615,10 @@ int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env
     uint32_t emb = ampk_meta32(&m->pi, AMPK_M_EMBED);
     uint32_t hd = ampk_meta32(&m->pi, AMPK_M_HEAD_DIM);
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
-    if (emb > AMPK_MTL_MAX_REDUCTION || hd == 0u || hd > AMPK_MTL_MAX_HEAD_DIM || (hd & 15u) != 0u || m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
+    uint32_t kv_fmt = ampk_meta32(&m->pi, AMPK_M_KV_FORMAT);
+    if (emb > AMPK_MTL_MAX_REDUCTION || hd == 0u || hd > AMPK_MTL_MAX_HEAD_DIM ||
+        (hd & 15u) != 0u || (kv_fmt == AMPK_DT_Q8_0 && (hd & 31u) != 0u) ||
+        m->eff_ctx > AMPK_MTL_MAX_REDUCTION) {
         if (out_reason) *out_reason = AMPK_MTL_REJ_REDUCTION_LEN;
         return 0;
     }

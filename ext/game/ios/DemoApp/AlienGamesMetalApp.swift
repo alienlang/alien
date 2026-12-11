@@ -367,12 +367,13 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   func draw(in view: MTKView) {
     stepSim()
     let nBytes = dlBuf.withUnsafeMutableBufferPointer { p in ag_bridge_render(p.baseAddress!, Int32(p.count)) }
-    if nBytes < 40 {
+    if nBytes < 40 || Int(nBytes) > dlBuf.count {
       hudLabel.text = "  NATIVE ARM64 · METAL · renderRc=\(nBytes)  "
       return
     }
 
-    let cmdCount = Int(rdU32(8))
+    let limit = Int(nBytes)
+    let cmdCount = min(Int(rdU32(8)), 4096)
     let fw = Float(max(1, rdU32(16)))
     let fh = Float(max(1, rdU32(20)))
 
@@ -386,7 +387,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     var triCount = 0
 
     for _ in 0..<cmdCount {
-      if off + 4 > Int(nBytes) { break }
+      if off + 4 > limit { break }
       let hdr = rdU32(off)
       let op = hdr & 255
       let a = (hdr >> 8) & 255
@@ -394,10 +395,12 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
       let additive = (a & 1) != 0
 
       if op == 12 {
+        if off + 20 > limit { break }
         bgTop = unpack(rdU32(off + 4))
         bgBot = unpack(rdU32(off + 8))
         off += 20
       } else if op == 1 {
+        if off + 8 > limit { break }
         let c = unpack(rdU32(off + 4))
         clearCol = MTLClearColor(red: Double(c.0), green: Double(c.1), blue: Double(c.2), alpha: 1.0)
         if let t = bgTop, let bt = bgBot {
@@ -410,10 +413,12 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         }
         off += 8
       } else if op == 2 {
+        if off + 28 > limit { break }
         let x = rdF32(off + 4), y = rdF32(off + 8), w = rdF32(off + 12), h = rdF32(off + 16)
         pushQuad(additive, x, y, x + w, y, x + w, y + h, x, y + h, unpack(rdU32(off + 20)), fw, fh)
         off += 28
       } else if op == 3 {
+        if off + 24 > limit { break }
         let cx = rdF32(off + 4), cy = rdF32(off + 8), r = max(1.0, rdF32(off + 12))
         let col = unpack(rdU32(off + 16))
         if additive {
@@ -422,6 +427,7 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         pushDisc(additive, cx, cy, r, 14, col, fw, fh)
         off += 24
       } else if op == 4 {
+        if off + 28 > limit { break }
         let x0 = rdF32(off + 4), y0 = rdF32(off + 8), x1 = rdF32(off + 12), y1 = rdF32(off + 16)
         let lw = max(1.0, rdF32(off + 20)), col = unpack(rdU32(off + 24))
         if additive {
@@ -430,12 +436,17 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         pushLine(additive, x0, y0, x1, y1, lw, col, fw, fh)
         off += 28
       } else if op == 5 {
+        if off + 32 > limit { break }
         pushTri(additive, rdF32(off + 4), rdF32(off + 8), rdF32(off + 12), rdF32(off + 16), rdF32(off + 20), rdF32(off + 24), unpack(rdU32(off + 28)), fw, fh)
         triCount += 1
         off += 32
       } else if op == 6 {
-        off += 24 + Int((b + 3) & ~3)
+        if b > 128 { break }
+        let rec = 24 + Int((b + 3) & ~3)
+        if off + rec > limit { break }
+        off += rec
       } else if op == 7 {
+        if off + 20 > limit { break }
         var s = rdU32(off + 4)
         if s == 0 { s = 0x13579bdf }
         let sy0 = rdF32(off + 8), px = rdF32(off + 12)
@@ -450,18 +461,20 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
         }
         off += 20
       } else if op == 8 {
+        if off + 28 > limit { break }
         let cx = rdF32(off + 4), cy = rdF32(off + 8), rOut = max(2.0, rdF32(off + 16))
         let cIn = unpack(rdU32(off + 20))
         pushDisc(true, cx, cy, rOut, 18, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.28), fw, fh)
         pushDisc(true, cx, cy, rOut * 0.52, 16, (cIn.0, cIn.1, cIn.2, cIn.3 * 0.45), fw, fh)
         off += 28
-      } else if op == 9 { off += 36 }
+      } else if op == 9 { if off + 36 > limit { break }; off += 36 }
       else if op == 10 {
+        if off + 20 > limit { break }
         let sfxId = (hdr >> 8) & 255
         if sfxId > 0 { synthState.trigger(freqHz: 220.0 + Float(sfxId) * 95.0) }
         off += 20
       }
-      else if op == 11 { off += 12 }
+      else if op == 11 { if off + 12 > limit { break }; off += 12 }
       else { break }
     }
 
