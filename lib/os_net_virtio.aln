@@ -719,9 +719,10 @@
   ;; 5. Aperture & Platform Qualification Checks (Sections 7.1, 7.3, 7.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff half-open intervals [a0, a0 + sa) and [b0, b0 + sb) overlap.
+  ;; True iff half-open intervals [a0, a0 + sa) and [b0, b0 + sb) overlap (overflow-safe for non-negative bases).
   (def- ranges-overlap-p ((a0 i64) (sa i64) (b0 i64) (sb i64)) -> bool
-    (and (fx> sa 0) (fx> sb 0) (fx< a0 (fx+ b0 sb)) (fx< b0 (fx+ a0 sa))))
+    (and (fx> sa 0) (fx> sb 0)
+         (if (fx>= a0 b0) (fx< (fx- a0 b0) sb) (fx< (fx- b0 a0) sa))))
 
   ;; True iff a region of size <= 4096 B crosses a 4 KiB page boundary (Section 7.1 placement).
   (def- crosses-page-p ((base i64) (sz i64)) -> bool
@@ -768,15 +769,15 @@
       (res/Ok t)
       (let* ((r (car rs))
              (rb (apertureregion-base r))
-             (rsz (apertureregion-size r))
-             (re (fx+ rb rsz)))
+             (rsz (apertureregion-size r)))
         (cond
-          ((or (fx< rb 0) (fx<= rsz 0)) (res/Err "aperture_bad_region"))
+          ((or (fx< rb 0) (fx<= rsz 0) (fx> rb (cs/NET-MAX-ID)) (fx> rsz (fx- (cs/NET-MAX-ID) rb)))
+           (res/Err "aperture_bad_region"))
           ((apertureregion-broker-other r)
            (if (ranges-overlap-p rb rsz ap-base (fx- ap-end ap-base))
              (res/Err (cat "aperture_broker_overlap:" (apertureregion-name r)))
              (check-aperture-regions-loop (cdr rs) ap-base ap-end)))
-          ((or (fx< rb ap-base) (fx> re ap-end))
+          ((or (fx< rb ap-base) (fx> (fx+ rb rsz) ap-end))
            (res/Err (cat "aperture_oob:" (apertureregion-name r))))
           ((crosses-page-p rb rsz)
            (res/Err (cat "aperture_page_cross:" (apertureregion-name r))))
@@ -790,7 +791,9 @@
   (def virtio-check-vmm-aperture ((ap-base i64) (ap-size i64) (regions (list ApertureRegion)))
     -> (res/Result bool str)
     (cond
-      ((or (fx< ap-base (NATIVE-VMM-APERTURE-BASE)) (not (fx= (fxand ap-base 4095) 0)))
+      ((or (fx< ap-base (NATIVE-VMM-APERTURE-BASE))
+           (fx> ap-base (fx- (cs/NET-MAX-ID) (NATIVE-VMM-APERTURE-SIZE)))
+           (not (fx= (fxand ap-base 4095) 0)))
        (res/Err "aperture_base_unaligned"))
       ((not (fx= ap-size (NATIVE-VMM-APERTURE-SIZE)))
        (res/Err "aperture_size_mismatch"))
@@ -979,29 +982,31 @@
   ;; its backing bytes to zeros and incrementing gen (refuses dead drivers, lost or unconfirmed buffers, Section 7.2).
   (def virtio-reclaim-fenced-buf ((drv VirtioDriverState) (qkind i64) (buf-id i64))
     -> (res/Result VirtioDriverState str)
-    (if (equal (virtiodriverstate-fault-reason drv) "device_dead")
-      (res/Err "ERR_STATE")
-      (let ((m (if (fx= qkind (QUEUE-KIND-RX))
-                 (virtiodriverstate-rx-bufs drv)
-                 (virtiodriverstate-tx-bufs drv))))
-        (if (not (has m buf-id))
-          (res/Err "ERR_ARG")
-          (let ((ent (get m buf-id)))
-            (if (not (virtio-buf-reusable-p ent))
-              (res/Err "ERR_STATE")
-              (let* ((next-gen (fx+ (dmabufentry-gen ent) 1))
-                     (ent2 (make-dmabufentry
-                             buf-id qkind next-gen (l2/BUF-STATE-FREE)
-                             (dmabufentry-iova ent) 0 t t nil t (zero-bytes (DMA-BUF-CAP)) -1 nil))
-                     (rxm2 (if (fx= qkind (QUEUE-KIND-RX)) (put m buf-id ent2) (virtiodriverstate-rx-bufs drv)))
-                     (txm2 (if (fx= qkind (QUEUE-KIND-TX)) (put m buf-id ent2) (virtiodriverstate-tx-bufs drv))))
-                (res/Ok (drv-with-queues
-                          drv rxm2 txm2
-                          (virtiodriverstate-dma-sync-cpu-calls drv)
-                          (virtiodriverstate-dma-sync-dev-calls drv)
-                          (virtiodriverstate-tx-free-credits drv)
-                          (virtiodriverstate-private-rx-copy drv)
-                          (virtiodriverstate-posted-descs drv))))))))))
+    (cond
+      ((equal (virtiodriverstate-fault-reason drv) "device_dead") (res/Err "ERR_STATE"))
+      ((and (not (fx= qkind (QUEUE-KIND-RX))) (not (fx= qkind (QUEUE-KIND-TX)))) (res/Err "ERR_ARG"))
+      (t
+       (let ((m (if (fx= qkind (QUEUE-KIND-RX))
+                  (virtiodriverstate-rx-bufs drv)
+                  (virtiodriverstate-tx-bufs drv))))
+         (if (not (has m buf-id))
+           (res/Err "ERR_ARG")
+           (let ((ent (get m buf-id)))
+             (if (not (virtio-buf-reusable-p ent))
+               (res/Err "ERR_STATE")
+               (let* ((next-gen (fx+ (dmabufentry-gen ent) 1))
+                      (ent2 (make-dmabufentry
+                              buf-id qkind next-gen (l2/BUF-STATE-FREE)
+                              (dmabufentry-iova ent) 0 t t nil t (zero-bytes (DMA-BUF-CAP)) -1 nil))
+                      (rxm2 (if (fx= qkind (QUEUE-KIND-RX)) (put m buf-id ent2) (virtiodriverstate-rx-bufs drv)))
+                      (txm2 (if (fx= qkind (QUEUE-KIND-TX)) (put m buf-id ent2) (virtiodriverstate-tx-bufs drv))))
+                 (res/Ok (drv-with-queues
+                           drv rxm2 txm2
+                           (virtiodriverstate-dma-sync-cpu-calls drv)
+                           (virtiodriverstate-dma-sync-dev-calls drv)
+                           (virtiodriverstate-tx-free-credits drv)
+                           (virtiodriverstate-private-rx-copy drv)
+                           (virtiodriverstate-posted-descs drv)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. T1 Synchronous Native UDP Service Loop (Sections 6.6, 7.1, 7.5, A.6)
