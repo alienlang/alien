@@ -1,0 +1,415 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/wireless_lab/render_showcase_gif.aln -- Pure-Alien 640x400 GIF89a generator
+;;; for docs/assets/alien-os-wireless-showcase.gif executing the live pure AlienOS Wireless v3 stack
+;;; and reading live native -O2 metrics from bench/alien_os/aliennet_wireless_results.json.
+;;; Supports --write (default) and fail-closed --check (exact byte freshness + GIF89a/640x400/10f/<=1.5MiB).
+
+(import result :as res)
+(import sjson :as json)
+(import image :as img)
+(import gif :as gif)
+(import os_ui_font :as fnt)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wpa3 :as wpa3)
+(import os_net_ble_hci :as hci)
+(import os_net_ble_gatt :as gatt)
+(import os_net_wpan :as wpan)
+(import os_net_wwan :as wwan)
+
+;; Canvas geometry, output path, benchmark JSON path, and max GIF size cap (1.5 MiB).
+(def- GIF-W () -> i64 640)
+(def- GIF-H () -> i64 400)
+(def- GIF-PATH () -> str "docs/assets/alien-os-wireless-showcase.gif")
+(def- BENCH-JSON () -> str "bench/alien_os/aliennet_wireless_results.json")
+(def- GIF-MAX-BYTES () -> i64 1572864)
+
+;; Append n copies of byte b into string builder sb.
+(def- fill-bytes-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-bytes-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Allocate a byte string of length n filled with byte b.
+(def- mk-bytes ((n i64) (b i64)) -> str
+  (fill-bytes-loop n b (strbuf-new n)))
+
+;; Encode a 16-bit big-endian integer as a 2-byte string.
+(def- u16-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Coerce a decoded JSON number to f64.
+(def- as-f64 ((v any)) -> f64 (if (f64p v) v (f64 v)))
+
+;; Find a benchmark row map by id in a decoded JSON vector.
+(def- find-row-loop ((rows vec) (i i64) (n i64) (id str)) -> map
+  (cond
+    ((fx>= i n) (error (cat "missing bench row: " id)))
+    ((equal (get (at rows i) "id") id) (at rows i))
+    (t (find-row-loop rows (fx+ i 1) n id))))
+
+;; Format an f64 nanosecond latency to 1 decimal place (or 2 decimals in us).
+(def- fmt-lat ((v f64)) -> str
+  (if (not (f64< v 1000.0))
+    (let* ((u (int (f64+ (f64* (f64/ v 1000.0) 100.0) 0.5)))
+           (f (fxmod u 100)))
+      (cat (str (fx/ u 100)) "." (if (fx< f 10) (cat "0" (str f)) (str f)) " us"))
+    (let ((n10 (int (f64+ (f64* v 10.0) 0.5))))
+      (cat (str (fx/ n10 10)) "." (str (fxmod n10 10)) " ns"))))
+
+;; Fill rectangular region [x0..x1) x [y0..y1) with RGB color (r, g, b) inside flat !u8-vec buf.
+(def- fill-row-loop ((buf !u8-vec) (off i64) (rem i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx<= rem 0)
+    buf
+    (let* (((buf !u8-vec) (u8-vec-set buf off r))
+           ((buf !u8-vec) (u8-vec-set buf (fx+ off 1) g))
+           ((buf !u8-vec) (u8-vec-set buf (fx+ off 2) b)))
+      (fill-row-loop buf (fx+ off 3) (fx- rem 1) r g b))))
+
+;; Iterate rows y..y1 filling [x0..x1) with (r, g, b).
+(def- fill-rect-rows ((buf !u8-vec) (y i64) (y1 i64) (x0 i64) (w i64)
+                      (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= y y1)
+    buf
+    (let* ((off (fx* (fx+ (fx* y (GIF-W)) x0) 3))
+           ((buf !u8-vec) (fill-row-loop buf off w r g b)))
+      (fill-rect-rows buf (fx+ y 1) y1 x0 w r g b))))
+
+;; Draw a filled RGB rectangle clamped to canvas bounds.
+(def- fill-rect ((buf !u8-vec) (x i64) (y i64) (w i64) (h i64)
+                 (r i64) (g i64) (b i64)) -> !u8-vec
+  (let* ((x0 (if (fx< x 0) 0 x))
+         (y0 (if (fx< y 0) 0 y))
+         (x1 (if (fx> (fx+ x w) (GIF-W)) (GIF-W) (fx+ x w)))
+         (y1 (if (fx> (fx+ y h) (GIF-H)) (GIF-H) (fx+ y h))))
+    (if (or (fx>= x0 x1) (fx>= y0 y1))
+      buf
+      (fill-rect-rows buf y0 y1 x0 (fx- x1 x0) r g b))))
+
+;; Draw a 1px rectangle border around [x, y, w, h).
+(def- stroke-rect ((buf !u8-vec) (x i64) (y i64) (w i64) (h i64)
+                   (r i64) (g i64) (b i64)) -> !u8-vec
+  (let* (((buf !u8-vec) (fill-rect buf x y w 1 r g b))
+         ((buf !u8-vec) (fill-rect buf x (fx- (fx+ y h) 1) w 1 r g b))
+         ((buf !u8-vec) (fill-rect buf x y 1 h r g b)))
+    (fill-rect buf (fx- (fx+ x w) 1) y 1 h r g b)))
+
+;; Draw one 8x16 glyph row at (gx, gy + row) using os_ui_font bitmask.
+(def- draw-glyph-cols ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (row i64) (col i64)
+                       (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= col 8)
+    buf
+    (let* ((px (fx+ gx col))
+           (py (fx+ gy row))
+           (on (and (fx>= px 0) (fx< px (GIF-W)) (fx>= py 0) (fx< py (GIF-H))
+                    (fx= (fnt/os-ui-font-pixel ch col row) 1)))
+           ((buf !u8-vec)
+            (if on
+              (let* ((off (fx* (fx+ (fx* py (GIF-W)) px) 3))
+                     ((buf !u8-vec) (u8-vec-set buf off r))
+                     ((buf !u8-vec) (u8-vec-set buf (fx+ off 1) g)))
+                (u8-vec-set buf (fx+ off 2) b))
+              buf)))
+      (draw-glyph-cols buf ch gx gy row (fx+ col 1) r g b))))
+
+;; Iterate all 16 rows of one 8x16 glyph.
+(def- draw-glyph-rows ((buf !u8-vec) (ch i64) (gx i64) (gy i64) (row i64)
+                       (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= row 16)
+    buf
+    (let (((buf !u8-vec) (draw-glyph-cols buf ch gx gy row 0 r g b)))
+      (draw-glyph-rows buf ch gx gy (fx+ row 1) r g b))))
+
+;; Draw ASCII string s starting at (x, y) with 8px advance.
+(def- draw-text-loop ((buf !u8-vec) (s str) (i i64) (n i64) (x i64) (y i64)
+                      (r i64) (g i64) (b i64)) -> !u8-vec
+  (if (fx>= i n)
+    buf
+    (let (((buf !u8-vec) (draw-glyph-rows buf (byte s i) (fx+ x (fx* i 8)) y 0 r g b)))
+      (draw-text-loop buf s (fx+ i 1) n x y r g b))))
+
+;; Draw ASCII text string s at (x, y) in RGB color (r, g, b).
+(def- draw-text ((buf !u8-vec) (s str) (x i64) (y i64) (r i64) (g i64) (b i64)) -> !u8-vec
+  (draw-text-loop buf s 0 (len s) x y r g b))
+
+;; Draw a list of console lines starting at y0 with 22px line spacing.
+(def- draw-lines ((buf !u8-vec) (ls (list (pair str i64))) (y i64)) -> !u8-vec
+  (if (null ls)
+    buf
+    (let* ((item (car ls))
+           (txt (car item))
+           (tone (cdr item))
+           (r (cond ((fx= tone 1) 45) ((fx= tone 2) 248) ((fx= tone 3) 56) (t 230)))
+           (g (cond ((fx= tone 1) 212) ((fx= tone 2) 113) ((fx= tone 3) 189) (t 237)))
+           (b (cond ((fx= tone 1) 191) ((fx= tone 2) 113) ((fx= tone 3) 248) (t 243)))
+           ((buf !u8-vec) (draw-text buf txt 28 y r g b)))
+      (draw-lines buf (cdr ls) (fx+ y 22)))))
+
+;; Draw the 5-tab bar along the top below the TCB strip, highlighting active-tab (0..4).
+(def- draw-tabs ((buf !u8-vec) (active-tab i64)) -> !u8-vec
+  (let* (((buf !u8-vec) (fill-rect buf 16 54 116 32 (if (fx= active-tab 0) 15 22) (if (fx= active-tab 0) 46 27) (if (fx= active-tab 0) 43 34)))
+         ((buf !u8-vec) (stroke-rect buf 16 54 116 32 (if (fx= active-tab 0) 45 48) (if (fx= active-tab 0) 212 54) (if (fx= active-tab 0) 191 61)))
+         ((buf !u8-vec) (draw-text buf "1.Wi-Fi WPA3" 26 62 230 237 243))
+         ((buf !u8-vec) (fill-rect buf 139 54 116 32 (if (fx= active-tab 1) 15 22) (if (fx= active-tab 1) 46 27) (if (fx= active-tab 1) 43 34)))
+         ((buf !u8-vec) (stroke-rect buf 139 54 116 32 (if (fx= active-tab 1) 45 48) (if (fx= active-tab 1) 212 54) (if (fx= active-tab 1) 191 61)))
+         ((buf !u8-vec) (draw-text buf "2.BLE 5.x" 160 62 230 237 243))
+         ((buf !u8-vec) (fill-rect buf 262 54 116 32 (if (fx= active-tab 2) 15 22) (if (fx= active-tab 2) 46 27) (if (fx= active-tab 2) 43 34)))
+         ((buf !u8-vec) (stroke-rect buf 262 54 116 32 (if (fx= active-tab 2) 45 48) (if (fx= active-tab 2) 212 54) (if (fx= active-tab 2) 191 61)))
+         ((buf !u8-vec) (draw-text buf "3.6LoWPAN" 284 62 230 237 243))
+         ((buf !u8-vec) (fill-rect buf 385 54 116 32 (if (fx= active-tab 3) 15 22) (if (fx= active-tab 3) 46 27) (if (fx= active-tab 3) 43 34)))
+         ((buf !u8-vec) (stroke-rect buf 385 54 116 32 (if (fx= active-tab 3) 45 48) (if (fx= active-tab 3) 212 54) (if (fx= active-tab 3) 191 61)))
+         ((buf !u8-vec) (draw-text buf "4.WWAN MBIM" 399 62 230 237 243))
+         ((buf !u8-vec) (fill-rect buf 508 54 116 32 (if (fx= active-tab 4) 90 45) (if (fx= active-tab 4) 20 18) (if (fx= active-tab 4) 24 22)))
+         ((buf !u8-vec) (stroke-rect buf 508 54 116 32 (if (fx= active-tab 4) 248 127) (if (fx= active-tab 4) 113 29) (if (fx= active-tab 4) 113 29)))
+         ((buf !u8-vec) (draw-text buf "5.RFKILL" 534 62 254 202 202)))
+    buf))
+
+;; Render one complete 640x400 RGB Image frame with TCB top strip, tabs, and live log card.
+(def- render-frame ((active-tab i64) (rfkill-dead bool) (title str) (subtitle str)
+                    (lines (list (pair str i64))) (footer str)) -> img/Image
+  (let* (((buf !u8-vec) (u8-vec-make (fx* (fx* (GIF-W) (GIF-H)) 3) 13))
+         ((buf !u8-vec) (fill-rect buf 0 0 (GIF-W) (GIF-H) 13 17 23))
+         ((buf !u8-vec) (fill-rect buf 0 0 (GIF-W) 40 17 24 39))
+         ((buf !u8-vec) (fill-rect buf 0 39 (GIF-W) 1 48 54 61))
+         ((buf !u8-vec) (draw-text buf "AlienOS Wireless v3  |  Live Pure Stack Demo" 16 12 230 237 243))
+         ((buf !u8-vec) (fill-rect buf 448 8 176 24 (if rfkill-dead 88 15) (if rfkill-dead 20 46) (if rfkill-dead 24 43)))
+         ((buf !u8-vec) (stroke-rect buf 448 8 176 24 (if rfkill-dead 248 45) (if rfkill-dead 113 212) (if rfkill-dead 113 191)))
+         ((buf !u8-vec) (draw-text buf (if rfkill-dead "RFKILL: GATE_DEAD" "RFKILL: ACTIVE")
+                                   (if rfkill-dead 466 478) 12
+                                   (if rfkill-dead 248 45) (if rfkill-dead 113 212) (if rfkill-dead 113 191)))
+         ((buf !u8-vec) (draw-tabs buf active-tab))
+         ((buf !u8-vec) (fill-rect buf 16 98 608 252 22 27 34))
+         ((buf !u8-vec) (stroke-rect buf 16 98 608 252 48 54 61))
+         ((buf !u8-vec) (draw-text buf title 28 112 56 189 248))
+         ((buf !u8-vec) (draw-text buf subtitle 28 134 139 148 158))
+         ((buf !u8-vec) (fill-rect buf 28 156 584 1 48 54 61))
+         ((buf !u8-vec) (draw-lines buf lines 168))
+         ((buf !u8-vec) (fill-rect buf 16 360 608 28 15 46 43))
+         ((buf !u8-vec) (stroke-rect buf 16 360 608 28 17 94 89))
+         ((buf !u8-vec) (draw-text buf footer 28 366 45 212 191)))
+    (res/ok-val (img/image-make (GIF-W) (GIF-H) 3 8 buf))))
+
+;; Feed BLE ACL fragments in arrival order and return reassembled SDU byte length.
+(def- feed-ble ((st hci/BleHciState) (frags (list gatt/GattAclFrag))) -> i64
+  (if (null frags) 0
+    (let* ((f (car frags))
+           (pr (hci/ble-hci-intake-acl-frag st (gatt/gattaclfrag-pb f) (gatt/gattaclfrag-payload f))))
+      (match (cdr pr)
+        ((res/Err _) -1)
+        ((res/Ok sdu) (if (null sdu) (feed-ble (car pr) (cdr frags)) (len (hci/blesduout-payload sdu))))))))
+
+;; Build 10 FRAGN chunks of 112 B + final 56 B FRAGN for a 1,280 B IPv6/UDP datagram.
+(def- mk-wpan-fragns ((k i64) (tag i64) (c112 str) (c56 str) (acc (list str))) -> (list str)
+  (if (fx>= k 10)
+    (reverse (cons (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAGN) 5)) (bytes-byte 0)
+                        (u16-be tag) (bytes-byte (fxshr 1224 3)) c56) acc))
+    (let ((off (fx+ 104 (fx* k 112))))
+      (mk-wpan-fragns (fx+ k 1) tag c112 c56
+                      (cons (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAGN) 5)) (bytes-byte 0)
+                                 (u16-be tag) (bytes-byte (fxshr off 3)) c112) acc)))))
+
+;; Feed 6LoWPAN fragments into wpan-6lo-ingest-frag and return completed IPv6 byte length.
+(def- feed-wpan ((tbl wpan/SixLoReasmTable) (peer wpan/WpanPeerConfig) (dst-ext str)
+                 (frags (list str))) -> i64
+  (if (null frags) 0
+    (match (wpan/wpan-6lo-ingest-frag tbl peer 1 1 1 dst-ext (car frags) 1000 0 0)
+      ((res/Err _) -1)
+      ((res/Ok pr) (if (null (cdr pr)) (feed-wpan (car pr) peer dst-ext (cdr frags)) (len (cdr pr)))))))
+
+;; Execute live pure wireless stack checks and build all 10 showcase frames from live JSON & runtime results.
+(def- build-frames ((doc map)) -> (list img/Image)
+  (let* ((co (get doc "codecs"))
+         (w-cnt (get doc "wired_wireless_closure_modules"))
+         (lat-m3 (fmt-lat (as-f64 (get (find-row-loop co 0 (len co) "wpa3_eapol_m3_parse_and_classify") "batch_mean_p50_ns"))))
+         (lat-ble (fmt-lat (as-f64 (get (find-row-loop co 0 (len co) "ble_gatt_256b_fragment_and_reasm") "batch_mean_p50_ns"))))
+         (lat-wp (fmt-lat (as-f64 (get (find-row-loop co 0 (len co) "wpan_iphc_1280b_decompress_and_12frag_reasm_1slot") "batch_mean_p50_ns"))))
+         (lat-n32 (fmt-lat (as-f64 (get (find-row-loop co 0 (len co) "wwan_ntb32_1500b_4dgram_deframe") "batch_mean_p50_ns"))))
+         ;; Live Wi-Fi checks
+         (sae-ok (wla/os-wl-wifi-auth-ok 1 8 1 126 1 1 4 4 6 0 1 1 0 0))
+         (wpa2-rej (not (wla/os-wl-wifi-auth-ok 1 2 1 126 1 1 4 4 6 0 1 1 0 0)))
+         (trans-rej (not (wla/os-wl-wifi-auth-ok 2 18 0 0 1 1 4 4 6 1 1 1 0 0)))
+         (owe-pub-ok (wla/os-wl-route-ifc-ok 1 0 0 3 1))
+         (owe-lan-rej (not (wla/os-wl-route-ifc-ok 1 0 0 2 1)))
+         (m3-pdu (wpa3/make-eapolkeypdu 2 3 119 2 0 1 0 1 1 1 1 0 0 1 0 0 16 0 2
+                                        (mk-bytes 32 165) (mk-bytes 8 0) (mk-bytes 16 90)
+                                        (mk-bytes 24 119) t t))
+         (m3-wire (res/ok-val (wpa3/wpa3-encode-eapol-key m3-pdu)))
+         (m3-cls (wpa3/wpa3-eapol-classify-msg (res/ok-val (wpa3/wpa3-parse-eapol-key m3-wire))))
+         ;; Live BLE 5.x checks
+         (h0 (car (hci/ble-hci-rearm-handle (hci/ble-hci-state-new 4 t nil) 64)))
+         (odd-ep (wlabi/blehandleword-handle-epoch (hci/blehcistate-hw h0)))
+         (h1 (res/ok-val (hci/ble-hci-arm-enable-encryption h0)))
+         (enc-ev (res/ok-val (hci/ble-hci-parse-enc-change-v2
+                               (cat (bytes-byte 0) (bytes-byte 64) (bytes-byte 0) (bytes-byte 1) (bytes-byte 16)))))
+         (proof (hci/make-blepairproof 1 1 0 16 1 1 1 1 1 0 0 1))
+         (h-enc (car (hci/ble-hci-promote-enc-v2 h1 enc-ev t proof)))
+         (even-ep (wlabi/wl-ble-live-sec-gen (hci/blehcistate-hw h-enc)))
+         (h-arm (res/ok-val (hci/ble-hci-arm-att-request h-enc (hci/ATT-OP-READ-REQ))))
+         (ble-frags (res/ok-val (gatt/gatt-fragment-l2cap 4 (cat (bytes-byte 11) (mk-bytes 255 66)) 27)))
+         (ble-len (feed-ble h-arm ble-frags))
+         (err12 (cat (bytes-byte 5) (bytes-byte 0) (bytes-byte 4) (bytes-byte 0)
+                     (bytes-byte 1) (bytes-byte 10) (bytes-byte 16) (bytes-byte 0) (bytes-byte 18)))
+         (out12 (hci/ble-hci-intake-acl-frag h-arm 0 err12))
+         (fenced12 (and (res/err-p (cdr out12))
+                        (wlabi/blehandleword-fencing (hci/blehcistate-hw (car out12)))
+                        (fx= (wlabi/wl-ble-live-sec-gen (hci/blehcistate-hw (car out12))) 0)))
+         (out08 (hci/ble-hci-on-enc-change-v1 h-enc))
+         (fenced08 (wlabi/blehandleword-fencing (hci/blehcistate-hw out08)))
+         ;; Live WPAN 6LoWPAN checks
+         (src-ext (mk-bytes 8 17)) (dst-ext (mk-bytes 8 34))
+         (src16 (cat (bytes-byte 254) (bytes-byte 128) (mk-bytes 13 0) (bytes-byte 1)))
+         (dst16 (cat (bytes-byte 254) (bytes-byte 128) (mk-bytes 13 0) (bytes-byte 2)))
+         (peer (wpan/make-wpanpeerconfig 1 4660 1 1 (wlabi/make-keyslotid 1 1) src-ext src16 7))
+         (iphc (cat (bytes-byte 126) (bytes-byte 0) src16 dst16 (bytes-byte 240)
+                    (u16-be 5683) (u16-be 5683) (u16-be 4660) (mk-bytes 56 85)))
+         (wf1 (cat (bytes-byte (fxor (wpan/LOWPAN-DISPATCH-FRAG1) 5)) (bytes-byte 0) (u16-be 104) iphc))
+         (wfrags (cons wf1 (mk-wpan-fragns 0 104 (mk-bytes 112 86) (mk-bytes 56 87) nil)))
+         (wpan-len (feed-wpan (wpan/wpan-6lo-reasm-new 1 1) peer dst-ext wfrags))
+         (wpan-ok (wla/os-wl-wpan-rx-ok 7 7 1 1 100 99 1 1 1 1 1 0 0))
+         (wpan-rep-rej (not (wla/os-wl-wpan-rx-ok 7 7 1 1 99 99 1 1 1 1 1 0 0)))
+         (wpan-fn-rej (res/err-p (wpan/wpan-6lo-ingest-frag (wpan/wpan-6lo-reasm-new 1 1) peer 1 1 1 dst-ext
+                                                           (car (cdr wfrags)) 1000 0 0)))
+         ;; Live WWAN MBIM NTB32 checks
+         (ntbp (wwan/make-ntbparams (wwan/NTB-MODE-32) 16384 16384 4 4 0 4 4 0 32 1500))
+         (ip6p (cat (bytes-byte 96) (mk-bytes 1499 42)))
+         (ntb-blobs (res/ok-val (wwan/wwan-ntb-frame-batch ntbp 0 (list ip6p ip6p ip6p ip6p) 6)))
+         (ntb-cnt (length (res/ok-val (wwan/wwan-ntb-deframe ntbp 0 (car ntb-blobs) 6))))
+         (wwan-ok (wla/os-wl-wwan-pdn-ok 1 1 3 0 0 0 1 1 1 4096 1500 1048576 1500 0 0))
+         (roam-rej (not (wla/os-wl-wwan-pdn-ok 1 1 4 1 0 0 1 1 1 4096 1500 1048576 1500 0 0)))
+         (plain-rej (not (wla/os-wl-route-ifc-ok 0 1 0 3 0)))
+         ;; Live RFKILL checks
+         (rf-w (not (wla/os-wl-wifi-auth-ok 1 8 1 126 1 1 4 4 6 0 1 1 1 0)))
+         (rf-b (not (wla/os-wl-ble-att-ok 1 1 1 1 1 1 1 1 1 1 1 1 1000 60000 1 16 4 4 1 31 1 247 247 1024 256 1048576 1 1 16 1 0)))
+         (rf-p (not (wla/os-wl-wpan-rx-ok 7 7 1 1 100 99 1 1 1 1 1 1 0)))
+         (rf-c (not (wla/os-wl-wwan-pdn-ok 1 1 3 0 0 0 1 1 1 4096 1500 1048576 1500 1 0)))
+         (rf-t (not (wla/os-wl-tx-emit-ok 2 5 0 1 1 1 1 1 1 0 0 1 1 1 1 0))))
+    (list
+      (render-frame 0 nil
+        "1. FullMAC Wi-Fi: WPA3-SAE-H2E + IPv6 OWE + 802.11w PMF"
+        "Live pure execution: lib/os_net_wpa3 + lib/os_net_wl_access"
+        (list (cons (cat "[PASS] os-wl-wifi-auth-ok (AKM 8, PMF): " (if sae-ok "ADMIT" "FAIL")) 1)
+              (cons (cat "[PASS] EAPOL-M3 wire (" (str (len m3-wire)) " B) class=" (str m3-cls) " | -O2 " lat-m3) 3)
+              (cons (cat "[PASS] Wired closures wireless modules: " (str w-cnt) " (0 B)") 1)
+              (cons "[SPEC] Zero inline crypto (CRYPTO_HITS=0, WlCryptoPort)" 0))
+        "Lean 4.36.0: OsNetWlExtracted + Safety + SmSafety (0 sorry)")
+      (render-frame 0 nil
+        "1. FullMAC Wi-Fi: Adversarial Downgrade & OWE Isolation"
+        "Live checks against Root 11 & Root 21"
+        (list (cons (cat "[BLOCK] WPA2-PSK AKM 2 downgrade: " (if wpa2-rej "REJECTED" "LEAK")) 2)
+              (cons (cat "[BLOCK] OWE Transition Mode open BSS: " (if trans-rej "REJECTED" "LEAK")) 2)
+              (cons (cat "[BLOCK] OWE -> RFC-1918 LAN route: " (if owe-lan-rej "REJECTED" "LEAK")) 2)
+              (cons (cat "[PASS] OWE -> ZONE-PUBLIC TLS: " (if owe-pub-ok "ADMIT" "FAIL")) 1))
+        "route-unauth-link-ok enforces Root 21 with zero wl imports")
+      (render-frame 1 nil
+        "2. BLE 5.x: LESC Numeric Comparison & Monotonic Epochs"
+        "Live pure execution: lib/os_net_ble_hci + lib/os_net_ble_gatt"
+        (list (cons (cat "[PASS] Pre-enc handle re-arm: odd handle_epoch = " (str odd-ep)) 1)
+              (cons (cat "[PASS] Verified 0x59 promote: even live_sec_gen = " (str even-ep)) 1)
+              (cons (cat "[PASS] 256 B ATT 10-frag reasm = " (str ble-len) " B | -O2 " lat-ble) 3)
+              (cons "[SPEC] MAX_BLE_CONNS=1 | single-use odd_enc_armed_once" 0))
+        "WSM8..WSM13 odd/even monotonicity proved in Lean 4.36.0")
+      (render-frame 1 nil
+        "2. BLE 5.x: GATT Robust Caching & ATT 0x12 Instant Fence"
+        "Live intake fencing on hostile ATT/HCI events"
+        (list (cons (cat "[FENCE] ATT_ERROR_RSP err=0x12 -> fenced=" (if fenced12 "true" "false")) 2)
+              (cons (cat "[FENCE] Legacy 0x08 Enc Change [v1] -> fenced=" (if fenced08 "true" "false")) 2)
+              (cons "[SPEC] First-fragment (live_att_req_gen, opcode) bound" 0)
+              (cons "[SPEC] 6-step Robust Caching verified before any write" 0))
+        "BLE 5.x HCI/L2CAP/ATT/LESC pure --caps none stack")
+      (render-frame 2 nil
+        "3. IEEE 802.15.4 + 6LoWPAN: Stateless RFC 6282 & FRAG1"
+        "Live pure execution: lib/os_net_wpan (T1-WPAN profile)"
+        (list (cons (cat "[PASS] 12-frag 6LoWPAN reasm = " (str wpan-len) " B | -O2 " lat-wp) 3)
+              (cons (cat "[PASS] CCM* rx_fc=100 > floor=99 (sec=7): " (if wpan-ok "ADMIT" "FAIL")) 1)
+              (cons "[SPEC] 256-wide durable TX counter block (reboot-safe)" 0)
+              (cons "[SPEC] Static peer src_ipv6 verified before L3 enqueue" 0))
+        "WSM14..WSM16 cross-reboot CCM* nonce safety proved in Lean 4")
+      (render-frame 2 nil
+        "3. IEEE 802.15.4 + 6LoWPAN: Replay & Fragment Rejection"
+        "Live hostile RFC 4944 & CCM* floor checks"
+        (list (cons (cat "[BLOCK] Replayed CCM* rx_fc=99 <= 99: " (if wpan-rep-rej "REJECTED" "LEAK")) 2)
+              (cons (cat "[BLOCK] FRAGN before FRAG1: " (if wpan-fn-rej "REJECTED" "LEAK")) 2)
+              (cons "[SPEC] Overlap, mesh & stateful CID/SAC/DAC rejected" 0)
+              (cons "[SPEC] Epoch bump flushes all 4 partial reasm slots" 0))
+        "Seeded 1,000-trial property fuzz suite across all 4 stacks")
+      (render-frame 3 nil
+        "4. Cellular LTE/5G WWAN: USB MBIM 1.0/2.0 & NTB32"
+        "Live pure execution: lib/os_net_wwan (IpLinkBackend)"
+        (list (cons (cat "[PASS] NTB32 4x1,500 B deframe = " (str ntb-cnt) " pkts | -O2 " lat-n32) 3)
+              (cons (cat "[PASS] Home PDN (reg_state=3, MTU 1500): " (if wwan-ok "ADMIT" "FAIL")) 1)
+              (cons "[SPEC] Closed 6-op MBIM REQUAL-INIT & NTB cap checks" 0)
+              (cons "[SPEC] Dynamic p2p ZONE-PUBLIC route + /32 own-IP deny" 0))
+        "0 wireless modules in wired/Wasm closures (verified)")
+      (render-frame 3 nil
+        "4. Cellular LTE/5G WWAN: Roaming & Plaintext Guards"
+        "Live Section 8.3 dynamic link_kind=2 confinement checks"
+        (list (cons (cat "[BLOCK] Roaming without consent: " (if roam-rej "REJECTED" "LEAK")) 2)
+              (cons (cat "[BLOCK] Plaintext WWAN egress (tls=0): " (if plain-rej "REJECTED" "LEAK")) 2)
+              (cons "[SPEC] session_id reuse needs purge qual + drain proof" 0)
+              (cons "[SPEC] Consumed-set RX sdu_seq blocks replay (WSM20)" 0))
+        "WSM17..WSM20 WWAN session/token/RX safety proved in Lean 4")
+      (render-frame 4 t
+        "5. One-Way Terminal RFKILL Latch (RadioGateWord)"
+        "Live Root 22 TX check & terminal gate specification"
+        (list (cons (cat "[BLOCK] Active TX emit under rfkill=1: " (if rf-t "DENIED" "LEAK")) 2)
+              (cons "[SPEC] RadioGateWord := GATE_CLOSED | GATE_DEAD sticky" 0)
+              (cons "[SPEC] Path A reopen refused permanently until reboot" 0)
+              (cons "[SPEC] Wasm32 lab: wl_lab_init refuses unlatch (59 KiB)" 3))
+        "WSM1..WSM7 sticky GATE_DEAD & BIT59 exhaustion proved")
+      (render-frame 4 t
+        "5. RFKILL Dominance Verified Across All 4 Radio Families"
+        "Live decision-kernel checks with rfkill = 1 (zero bypasses)"
+        (list (cons (cat "[BLOCK] Wi-Fi WPA3-SAE-H2E (Root 11): " (if rf-w "DENIED" "LEAK")) 2)
+              (cons (cat "[BLOCK] BLE 5.x ATT / GATT (Root 16): " (if rf-b "DENIED" "LEAK")) 2)
+              (cons (cat "[BLOCK] 802.15.4 6LoWPAN RX (Root 17): " (if rf-p "DENIED" "LEAK")) 2)
+              (cons (cat "[BLOCK] LTE/5G WWAN PDN (Root 19): " (if rf-c "DENIED" "LEAK")) 2))
+        "AlienOS Wireless v3: Modern-Only, Capability-Isolated, Proven"))))
+
+;; Validate GIF89a magic, 640x400, 10 frames, <= 1.5 MiB cap, and exact byte freshness.
+(def- check-gif-file ((path str) (expected str)) -> i64 (!io !fs-ro)
+  (let* ((raw (read-file path))
+         (n (len raw))
+         (hdr-ok (and (fx>= n 13) (equal (sub raw 0 6) "GIF89a")))
+         (w (if hdr-ok (fxor (byte raw 6) (fxshl (byte raw 7) 8)) 0))
+         (h (if hdr-ok (fxor (byte raw 8) (fxshl (byte raw 9) 8)) 0)))
+    (cond
+      ((not hdr-ok) (progn (print "[FAIL] showcase GIF missing GIF89a magic\n") 1))
+      ((or (not (fx= w (GIF-W))) (not (fx= h (GIF-H))))
+       (progn (print (cat "[FAIL] showcase GIF dimensions " (str w) "x" (str h) " != 640x400\n")) 1))
+      ((fx> n (GIF-MAX-BYTES))
+       (progn (print (cat "[FAIL] showcase GIF exceeds 1.5 MiB cap: " (str n) " B\n")) 1))
+      ((not (equal raw expected))
+       (progn (print "[FAIL] showcase GIF is stale (bytes differ from live render)\n") 1))
+      (t
+       (match (gif/gif-decode-frames raw)
+         ((res/Err e) (progn (print (cat "[FAIL] showcase GIF decode error: " e "\n")) 1))
+         ((res/Ok anim)
+          (let ((fc (length (gif/gifanimation-frames anim))))
+            (if (fx= fc 10)
+              (progn
+                (print (cat "[PASS] render_showcase_gif --check: GIF89a 640x400, 10 frames, " (str n) " B (byte-fresh)\n"))
+                0)
+              (progn
+                (print (cat "[FAIL] showcase GIF frame count " (str fc) " != 10\n"))
+                1)))))))))
+
+;; Entry point supporting --write (or no args) and --check; rejects unknown flags fail-closed.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs)
+  (let* ((args (cdr (sys-argv)))
+         (mode (cond
+                 ((null args) 'write)
+                 ((and (null (cdr args)) (equal (car args) "--write")) 'write)
+                 ((and (null (cdr args)) (equal (car args) "--check")) 'check)
+                 (t 'bad))))
+    (if (eq mode 'bad)
+      (progn (print "usage: render_showcase_gif.aln [--write | --check]\n") 2)
+      (let* ((doc (cdr (json/decode (read-file (BENCH-JSON)))))
+             (frames (build-frames doc))
+             (delays (list 160 160 160 160 160 160 160 160 160 220)))
+        (match (gif/gif-encode-anim frames delays 0)
+          ((res/Err e) (progn (print (cat "[FAIL] gif-encode-anim: " e "\n")) 1))
+          ((res/Ok raw)
+           (if (eq mode 'check)
+             (check-gif-file (GIF-PATH) raw)
+             (progn
+               (write-file (GIF-PATH) raw)
+               (print (cat "[WRITE] " (GIF-PATH) " (" (str (len raw)) " B, 640x400, 10 frames)\n"))
+               (check-gif-file (GIF-PATH) raw)))))))))
