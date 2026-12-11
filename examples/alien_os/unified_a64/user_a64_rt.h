@@ -1,6 +1,26 @@
 /* examples/alien_os/unified_a64/user_a64_rt.h -- Freestanding EM_AARCH64 EL0 syscall ABI & helpers.
  * Matches entry_a64.S (.Lel0_sync: x8 = nr, x0..x5 = args, x0/x1 = ret/aux, x2..x4 restored, x5..x18 zeroed on return)
  * and unified_a64.h (CAPSTONE-A64-V1, syscalls 0..26, zero libc, zero FP/SIMD). */
+#ifndef A64_IPC_SRC_PACK
+#include <stdint.h>
+/* Canonical SYS_IPC_WAIT / SYS_IPC_RECV x1 source-identity word and message reply bit shared by
+ * EL1 kernel_a64.c and EL0 services: bits[11:0] = src_dom (12-bit domain ID),
+ * bits[63:12] = src_gen (52-bit gen). */
+#define A64_IPC_SRC_DOM_MASK       0xfffULL
+#define A64_IPC_SRC_GEN_SHIFT      12U
+#define A64_IPC_SRC_PACK(dom, gen) \
+  ((((uint64_t)(dom)) & A64_IPC_SRC_DOM_MASK) | (((uint64_t)(gen)) << A64_IPC_SRC_GEN_SHIFT))
+#define A64_IPC_SRC_DOM(w)         ((uint32_t)(((uint64_t)(w)) & A64_IPC_SRC_DOM_MASK))
+#define A64_IPC_SRC_GEN(w)         (((uint64_t)(w)) >> A64_IPC_SRC_GEN_SHIFT)
+#define A64_IPC_MSG_IS_REPLY       (1ULL << 62)
+#endif
+
+#ifndef A64_U_HEAP_LO
+#define A64_U_HEAP_LO              0x0000000000500000ULL
+#define A64_U_HEAP_HI              0x00000000005ff000ULL
+#endif
+
+#ifndef A64_IPC_ABI_ONLY
 #ifndef ALIEN_OS_USER_A64_RT_H
 #define ALIEN_OS_USER_A64_RT_H
 
@@ -128,7 +148,6 @@
 #define A64_REGION3_MAX_LBA        2048U
 
 /* ---- IPC message word packing ---- */
-#define A64_IPC_MSG_IS_REPLY       (1ULL << 62)
 
 static inline uint64_t a64_ipc_pack_req(uint16_t op, uint16_t aux16, uint32_t arg30) {
   return (uint64_t)op | ((uint64_t)aux16 << 16) | ((uint64_t)(arg30 & 0x3fffffffU) << 32);
@@ -248,15 +267,18 @@ static inline void u_wr32_be(uint8_t *p, size_t off, uint32_t v) {
 /* ---- Raw EL0 AArch64 SVC #0 syscall primitive ---- */
 #ifdef A64_USER_UNIT_TEST
 extern int64_t a64_unit_svc_hook(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
-                                 uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1);
+                                 uint64_t a3, uint64_t a4, uint64_t a5,
+                                 uint64_t *out_x1, uint64_t *out_x2);
 
-static inline int64_t a64_svc6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
-                               uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
-  return a64_unit_svc_hook(nr, a0, a1, a2, a3, a4, a5, out_x1);
+static inline int64_t a64_svc6_x2(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                                  uint64_t a3, uint64_t a4, uint64_t a5,
+                                  uint64_t *out_x1, uint64_t *out_x2) {
+  return a64_unit_svc_hook(nr, a0, a1, a2, a3, a4, a5, out_x1, out_x2);
 }
 #else
-static inline int64_t a64_svc6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
-                               uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
+static inline int64_t a64_svc6_x2(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                                  uint64_t a3, uint64_t a4, uint64_t a5,
+                                  uint64_t *out_x1, uint64_t *out_x2) {
   register uint64_t x0 __asm__("x0") = a0;
   register uint64_t x1 __asm__("x1") = a1;
   register uint64_t x2 __asm__("x2") = a2;
@@ -273,9 +295,17 @@ static inline int64_t a64_svc6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a
   if (out_x1 != NULL) {
     *out_x1 = x1;
   }
+  if (out_x2 != NULL) {
+    *out_x2 = x2;
+  }
   return (int64_t)x0;
 }
 #endif
+
+static inline int64_t a64_svc6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,
+                               uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *out_x1) {
+  return a64_svc6_x2(nr, a0, a1, a2, a3, a4, a5, out_x1, NULL);
+}
 
 /* ---- Typed EL0 syscall wrappers (0..26) ---- */
 static inline void u_sys_exit(uint64_t code) {
@@ -286,12 +316,22 @@ static inline int64_t u_sys_ipc_send_move(uint64_t dst_dom, uint64_t msg, uint64
   return a64_svc6(A64_SYS_IPC_SEND_MOVE, dst_dom, msg, page_va, flags, 0ULL, 0ULL, NULL);
 }
 
-static inline int64_t u_sys_ipc_recv(uint64_t *out_src_dom) {
-  return a64_svc6(A64_SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_dom);
+static inline int64_t u_sys_ipc_recv(uint64_t *out_src_word) {
+  return a64_svc6_x2(A64_SYS_IPC_RECV, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_word, NULL);
 }
 
-static inline int64_t u_sys_ipc_wait(uint64_t *out_src_dom) {
-  return a64_svc6(A64_SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_dom);
+static inline int64_t u_sys_ipc_wait(uint64_t *out_src_word) {
+  return a64_svc6_x2(A64_SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_word, NULL);
+}
+
+static inline int64_t u_sys_ipc_wait_ex(uint64_t *out_src_word, uint64_t *out_page_va) {
+  return a64_svc6_x2(A64_SYS_IPC_WAIT, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, out_src_word, out_page_va);
+}
+
+static inline int64_t u_sys_ipc_wait_reply(uint32_t peer_dom, uint64_t rx_va_hint,
+                                           uint64_t *out_src_word, uint64_t *out_page_va) {
+  return a64_svc6_x2(A64_SYS_IPC_WAIT, (uint64_t)peer_dom, rx_va_hint, 0ULL, 0ULL, 0ULL, 0ULL,
+                     out_src_word, out_page_va);
 }
 
 static inline int64_t u_sys_blk_io(uint64_t cap, uint64_t op, uint64_t a1, uint64_t a2) {
@@ -318,4 +358,11 @@ static inline int64_t u_sys_svc_ready(void) {
   return a64_svc6(A64_SYS_SVC_READY, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, NULL);
 }
 
+static inline void u_cpu_yield(void) {
+#if !defined(A64_USER_UNIT_TEST) && defined(__aarch64__)
+  __asm__ volatile("yield" ::: "memory");
 #endif
+}
+
+#endif
+#endif /* !A64_IPC_ABI_ONLY */

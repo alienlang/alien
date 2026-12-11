@@ -101,19 +101,24 @@ int main(void) {
 
   /* 2. Authenticated VirtIO-Net MMIO / AOSN1-A64 connected-UDP export IPC loop. */
   for (;;) {
-    uint64_t src_dom = 0ULL;
-    int64_t raw = u_sys_ipc_wait(&src_dom);
+    uint64_t src_word = 0ULL;
+    int64_t raw = u_sys_ipc_wait(&src_word);
     if (raw < 0LL) {
       continue;
     }
     uint64_t msg = (uint64_t)raw;
+    uint32_t src_dom = A64_IPC_SRC_DOM(src_word);
+    uint64_t src_gen = A64_IPC_SRC_GEN(src_word);
+    if ((msg & A64_IPC_MSG_IS_REPLY) != 0ULL || src_dom == 0U || src_gen == 0ULL) {
+      continue;
+    }
     uint16_t op = a64_ipc_msg_op(msg);
     uint16_t aux = a64_ipc_msg_aux16(msg);
     uint32_t arg = a64_ipc_msg_arg30(msg);
-    uint32_t err = a64_nic_admit_ipc((uint32_t)src_dom, op);
+    uint32_t err = a64_nic_admit_ipc(src_dom, op);
     if (err != CAP_ERR_OK) {
       g_nic_refused++;
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U),
+      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, (uint16_t)err, A64_OUTCOME_CLEAN_NONE, 0U),
                                 0ULL, A64_IPC_F_REPLY);
       continue;
     }
@@ -140,7 +145,7 @@ int main(void) {
                                               tag, plen);
       if (flen == 0U) {
         g_nic_refused++;
-        (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, CAP_ERR_NET_PROTO, A64_OUTCOME_CLEAN_NONE, 0U),
+        (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, CAP_ERR_NET_PROTO, A64_OUTCOME_CLEAN_NONE, 0U),
                                   0ULL, A64_IPC_F_REPLY);
         continue;
       }
@@ -153,9 +158,9 @@ int main(void) {
       } else {
         g_nic_refused++;
       }
-      (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, rep_err,
-                                                          (rep_err == CAP_ERR_OK) ? A64_OUTCOME_COMMITTED : A64_OUTCOME_CLEAN_NONE,
-                                                          flen),
+      (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, rep_err,
+                                                                    (rep_err == CAP_ERR_OK) ? A64_OUTCOME_COMMITTED : A64_OUTCOME_CLEAN_NONE,
+                                                                    flen),
                                 0ULL, A64_IPC_F_REPLY);
       continue;
     }
@@ -163,7 +168,7 @@ int main(void) {
     /* OP_NET_RECV */
     int64_t rx_rc = u_sys_blk_io(0ULL, A64_NET_OP_RX_IDX, (uint64_t)(arg & 63U), 0ULL);
     uint16_t rx_err = (rx_rc == A64_OK) ? CAP_ERR_OK : CAP_ERR_DEV_FAULT;
-    (void)u_sys_ipc_send_move(src_dom, a64_ipc_pack_rep(op, rx_err, A64_OUTCOME_CLEAN_NONE, 0U),
+    (void)u_sys_ipc_send_move((uint64_t)src_dom, a64_ipc_pack_rep(op, rx_err, A64_OUTCOME_CLEAN_NONE, 0U),
                               0ULL, A64_IPC_F_REPLY);
   }
 }
