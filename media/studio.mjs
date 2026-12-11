@@ -430,7 +430,7 @@ export const STUDIO_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 
 export const STUDIO_WASM_OPTS = {
   expectedProfile: 1,
-  inCap: 32 * 1024 * 1024,
+  inCap: 64 * 1024 * 1024,
   outCap: 64 * 1024 * 1024,
 };
 
