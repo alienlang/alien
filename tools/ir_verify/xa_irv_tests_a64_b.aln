@@ -842,8 +842,8 @@
                                    (sub-ext 31 31 1) (movz 2 7 0) (stur-x 2 31 0) (add-ext 31 31 1) (mov-rr 31 29)
                                    (ldp-post 29 30 31 2) (ret))))))
 
-;; Positive AArch64 ISR x9 save/reload regression: entry-block save of x9 restored only in epilogue tail is not an
-;; x9 closure-environment read.
+;; Positive AArch64 ISR x9 save/reload regressions: single-exit, multi-exit, and tail-merged epilogues restoring
+;; an entry-block x9 save only at epilogue tails are not x9 closure-environment reads.
 (def- xav-a64-isr-x9-pos-cases () -> list
   (list
     (list "a64-pos-isr-x9-save-reload" t
@@ -854,10 +854,25 @@
               (list "xfn_isr_a64p1b" 0 32 t
                 '((lbl "xfn_isr_a64p1b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
                   (stur-x 9 29 -16) (movz 9 0 0) (movz 0 7 0)
-                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))))
+                  (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+    (list "a64-pos-isr-x9-multi-exit" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64p2" 0 32 t
+                '((lbl "xfn_isr_a64p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stp-off 9 10 29 -2) (cmp-i 1 8) (bcond "lt" 29)
+                  (movz 0 29 0) (ldp-off 9 10 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl 29) (movn 0 0 0) (ldp-off 9 10 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+    (list "a64-pos-isr-x9-tail-merged-epi" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64p3" 0 32 t
+                '((lbl "xfn_isr_a64p3") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stp-off 9 10 29 -2) (cmp-i 1 8) (bcond "ge" ".Lge")
+                  (movn 0 0 0) (ldp-off 9 10 29 -2) (b ".Ltm_0")
+                  (lbl ".Lge") (movz 0 0 0) (ldp-off 9 10 29 -2)
+                  (lbl ".Ltm_0") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))))
 
 ;; Negative AArch64 ISR x9 save/reload regressions: mid-body reload, sp-based ldp-off/ldr-w/ldp-post laundering,
-;; and add-ext sp aliasing must still mark the callee as an x9 closure-environment reader.
+;; add-ext sp aliasing, and multi-exit closure-env reads must still mark the callee as an x9 closure-environment reader.
 (def- xav-a64-isr-x9-neg-cases () -> list
   (list
     (list "a64-neg-isr-x9-mid-reload" t
@@ -909,6 +924,23 @@
                 '((lbl "xfn_isr_a64n5b") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
                   (stur-x 9 29 -16) (ldp-post 0 1 31 2)
                   (ldur-x 9 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-multi-exit-env-read" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n6" 0 32 t
+                '((lbl "xfn_isr_a64n6") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stp-off 9 10 29 -2) (cmp-i 1 8) (bcond "ge" ".Lge")
+                  (ldr-x 0 9 8) (ldp-off 9 10 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".Lge") (movz 0 0 0) (ldp-off 9 10 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
+      "reads x9 as its closure environment")
+    (list "a64-neg-isr-x9-tail-merge-bad-jump" t
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_isr_a64n7" 0 32 t
+                '((lbl "xfn_isr_a64n7") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 16)
+                  (stp-off 9 10 29 -2) (cmp-i 1 8) (bcond "ge" ".Lge")
+                  (ldp-off 9 10 29 -2) (b ".Lbad")
+                  (lbl ".Lbad") (mov-rr 0 9) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                  (lbl ".Lge") (movz 0 0 0) (ldp-off 9 10 29 -2) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))
       "reads x9 as its closure environment")))
 
 ;; Frame-link negatives (R141): a load that may read a saved frame link (the own saved x29 through x29, its sp alias, a
@@ -1712,13 +1744,17 @@
            (tr (nth 0 c))
            (wa (nth 1 c))
            (wfs (nth 2 c))
-           (pr (xav-parse-args-loop (list "--target" tr "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg))))
+           (argv (if wfs
+                   (list "--target" tr "--strict-unpriv" "--allow-priv-isa")
+                   (list "--target" tr "--strict-unpriv")))
+           (pr (xav-parse-args-loop argv (xav-default-cfg))))
       (cond
         ((null (car pr)) (cat "fs-irv target parse failed for " tr ": " (str (cdr pr))))
         ((not (equal (get (cdr pr) "arch") wa)) (cat "fs-irv wrong arch for " tr))
         ((not (get (cdr pr) "arch-explicit")) (cat "fs-irv missing arch-explicit for " tr))
         ((not (eq (not (null (get (cdr pr) "fs-target"))) wfs)) (cat "fs-irv wrong fs-target for " tr))
-        ((not (and (get (cdr pr) "strict-unpriv") (get (cdr pr) "allow-priv-isa"))) (cat "fs-irv missing priv flags for " tr))
+        ((not (get (cdr pr) "strict-unpriv")) (cat "fs-irv missing strict-unpriv for " tr))
+        ((not (eq (not (null (get (cdr pr) "allow-priv-isa"))) wfs)) (cat "fs-irv wrong allow-priv-isa for " tr))
         (t (xav-fs-check-target-aliases (cdr cases)))))))
 
 ;; Test CLI `--target` aliases and format-preserving `(isa, kind)` dump-root ISA binding (matching, cross-ISA, standalone AIR, auto-detect).
@@ -1786,7 +1822,10 @@
         (c10 (xav-parse-args-loop '("--target" "x86-64-none") (xav-default-cfg)))
         (c11 (xav-parse-args-loop '("--target" "aarch64-none") (xav-default-cfg)))
         (c12 (xav-parse-args-loop '("--target" "x86-64-none" "--target" "aarch64-none" "--strict-unpriv") (xav-default-cfg)))
-        (c13 (xav-parse-args-loop '("--arch" "x86-64" "--arch" "aarch64") (xav-default-cfg))))
+        (c13 (xav-parse-args-loop '("--arch" "x86-64" "--arch" "aarch64") (xav-default-cfg)))
+        (c14 (xav-parse-args-loop '("--target" "x86-64-linux" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg)))
+        (c15 (xav-parse-args-loop '("--target" "aarch64-linux" "--strict-unpriv" "--allow-priv-isa") (xav-default-cfg)))
+        (c16 (xav-parse-args-loop '("--strict-unpriv" "--allow-priv-isa") (xav-default-cfg))))
     (cond
       ((car c1) "fs-irv L1 failed: --target x86-64-none --arch aarch64 unexpectedly parsed")
       ((car c2) "fs-irv L1 failed: --arch aarch64 --target x86-64-none unexpectedly parsed")
@@ -1802,6 +1841,9 @@
       ((car c11) "fs-irv L-b failed: --target aarch64-none without --strict-unpriv unexpectedly parsed")
       ((car c12) "fs-irv L-c failed: duplicate --target unexpectedly parsed")
       ((car c13) "fs-irv L-c failed: duplicate --arch unexpectedly parsed")
+      ((car c14) "fs-irv L4 failed: hosted --target x86-64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed")
+      ((car c15) "fs-irv L4 failed: hosted --target aarch64-linux --strict-unpriv --allow-priv-isa unexpectedly parsed")
+      ((car c16) "fs-irv L4 failed: --strict-unpriv --allow-priv-isa without *-none --target unexpectedly parsed")
       (t nil))))
 
 ;; Run all Wave-2a freestanding target, dump-root ISA binding, and `--strict-unpriv --allow-priv-isa` regression tests.
