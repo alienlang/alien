@@ -462,7 +462,8 @@
                     (mu-un2 (if all-nz (f64-vec-dot mu-u mu-u) 0.0)))
                (if (and all-nz (f64> mu-un2 0.81))
                  (let* ((max-un2 (all-max-shifted-n2 data raw-norms mu-u 0 n dim t 0.0))
-                        (sc (ann-pow2-scale max-un2))
+                        (sc-raw (ann-pow2-scale max-un2))
+                        (sc (if (f64> sc-raw 1125899906842624.0) 1125899906842624.0 sc-raw))
                         (pr (build-centered-slab! data raw-norms mu-u sc t 0 n dim stride
                               (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0))))
                    (res/Ok (make-slabprep (car pr) (cdr pr) mu-u sc 0)))
@@ -1200,8 +1201,11 @@
            (res/Ok (cons row tn2)))))
       (t
        (let* ((sc (if (fx= mc 1) (if (f64> sq 0.0) (f64/ 1.0 (f64sqrt sq)) 0.0) scale))
-              (tsq (if (fx= mc 0) (f64* sq (f64* scale scale)) sq)))
-         (if (and (not (fx= mc 1)) (or (not (ann-finite? tsq)) (f64> tsq 1.0e34)))
+              (s2 (f64* scale scale))
+              (ssq (f64* sq s2))
+              (tsq (if (fx= mc 0) ssq sq)))
+         (if (and (not (fx= mc 1))
+                  (or (not (ann-finite? s2)) (not (f64> s2 0.0)) (not (ann-finite? ssq)) (f64> ssq 1.0e34)))
            (res/Err "hnsw: vector magnitude exceeds f32 norm range")
            (let ((row (copy-row-scaled! v 0 (f32-vec-make stride 0.0) 0 0 dim sc (if (fx= mc 0) tsq 0.0))))
              (res/Ok (cons row tsq))))))))
@@ -1399,6 +1403,14 @@
                 (tsq (if (fx> (f64-vec-len ctr) 0)
                        (f64* (shifted-norm2-f64 q qoff 1.0 ctr 0 d 0.0) s2)
                        (f64* sq s2))))
+           (if (or (not (ann-finite? tsq)) (f64> tsq 1.0e34))
+             (res/Err "hnsw: query magnitude exceeds f32 norm range")
+             (res/Ok sq))))
+        ((and (fx= mc 1) (fx= (ann-fix (hnswindex-slab-mc idx)) 0) (f64> sq 0.0))
+         (let* ((ctr (hnswindex-center idx))
+                (sc (hnswindex-scale idx))
+                (s2 (f64* sc sc))
+                (tsq (f64* (shifted-norm2-f64 q qoff (f64/ 1.0 (f64sqrt sq)) ctr 0 d 0.0) s2)))
            (if (or (not (ann-finite? tsq)) (f64> tsq 1.0e34))
              (res/Err "hnsw: query magnitude exceeds f32 norm range")
              (res/Ok sq))))
@@ -1760,6 +1772,23 @@
            (res/Err "hnsw: CRC32C checksum mismatch"))
           (t (hnsw-decode-body blob blen limits))))))
 
+  ;; True iff every lane of f64-vec v[i..n) lies within the finite f32 range.
+  (def- f64-vec-f32-range? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((x (f64-vec-ref v i)))
+          (and (not (f64> x 3.4028234663852886e38)) (not (f64< x -3.4028234663852886e38))
+               (f64-vec-f32-range? v (fx+ i 1) n)))))
+
+  ;; True iff decoded scale is finite, positive, and within safe metric-specific f32/f64 bounds.
+  (def- valid-scale? ((mc i64) (smc i64) (scale f64)) -> bool
+    (let ((s2 (f64* scale scale)))
+      (and (ann-finite? scale) (f64> scale 0.0) (ann-finite? s2) (f64> s2 0.0)
+           (cond
+             ((and (fx= mc 1) (fx= smc 0)) (and (not (f64< scale 1.0)) (not (f64> scale 1125899906842624.0))))
+             ((fx= mc 1) (f64= scale 1.0))
+             ((fx= mc 2) (and (not (f64< scale 7.174648137343064e-43)) (not (f64> scale 1.4272476927059598e45))))
+             (t (not (f64< scale 7.174648137343064e-43)))))))
+
   ;; True iff (mc, smc, clen) is a valid metric / slab-metric / center combination.
   (def- valid-slab-mode? ((mc i64) (smc i64) (clen i64) (d i64)) -> bool
     (cond
@@ -1800,9 +1829,9 @@
            ((or (fx< m 2) (fx> m max-m)) (res/Err "hnsw: decoded M out of limits"))
            ((or (fx< efc 1) (fx> efc max-ef)) (res/Err "hnsw: decoded ef-construction out of limits"))
            ((or (fx< efs 1) (fx> efs max-ef)) (res/Err "hnsw: decoded ef-search out of limits"))
-           ((not (valid-slab-mode? mc smc clen d)) (res/Err "hnsw: invalid slab mode or center length"))
-           ((or (not (ann-finite? scale)) (not (f64> scale 0.0))
-                (not (ann-finite? (f64* scale scale))) (not (f64> (f64* scale scale) 0.0)))
+           ((or (not (valid-slab-mode? mc smc clen d)) (and (fx= n 0) (fx> clen 0)))
+            (res/Err "hnsw: invalid slab mode or center length"))
+           ((not (valid-scale? mc smc scale))
             (res/Err "hnsw: invalid scale factor"))
            ((if (fx= n 0) (or (not (fx= ep -1)) (not (fx= maxl -1)) (not (fx= us 0)))
               (or (fx< ep 0) (fx>= ep n) (fx< maxl 0) (fx> maxl 64)))
@@ -1851,6 +1880,10 @@
                    (live (check-deleted del 0 n 0)))
               (cond
                 ((not (f64-vec-finite? center 0 clen)) (res/Err "hnsw: non-finite center entry"))
+                ((and (fx= mc 1) (fx= smc 0) (f64> (f64-vec-dot center center) 1.01))
+                 (res/Err "hnsw: centered cosine center norm exceeds unit ball"))
+                ((and (fx= mc 0) (fx> clen 0) (not (f64-vec-f32-range? center 0 clen)))
+                 (res/Err "hnsw: center entry outside f32 range"))
                 ((fx< live 0) (res/Err "hnsw: invalid tombstone byte"))
                 ((not (check-levels-uoff lvls uoff 0 n maxl 0 us))
                  (res/Err "hnsw: inconsistent levels or upper-layer offsets"))

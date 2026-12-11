@@ -37,7 +37,8 @@
   ;; Reads the frame at p of s[.. end): a continuation marker and length, or a pre-0.15 bare length, then the
   ;; metadata block and the body extent. A zero length, or the end of the input, ends the stream.
   (def read-frame ((s str) (p i64) (end i64) (lim m/Limits)) -> (r/Result Frame str)
-    (cond ((fx>= p end) (r/Ok (EndOfStream end)))
+    (cond ((or (fx< p 0) (fx< end 0) (fx> end (len s))) (r/Err "arrow: invalid message extent"))
+          ((fx>= p end) (r/Ok (EndOfStream end)))
           ((fx> 4 (fx- end p)) (r/Err "arrow: truncated message prefix"))
           (t (let* ((w (bytes-u32-at s p)) (cont (fx= w 4294967295)))
                (if (and cont (fx> 8 (fx- end p))) (r/Err "arrow: truncated message prefix")
@@ -52,7 +53,8 @@
   (def block-frame ((s str) (b m/Block) (limit i64) (lim m/Limits)) -> (r/Result Frame str)
     (let ((o (m/block-offset b)) (ml (m/block-meta b)) (bl (m/block-body b)))
       (cond ((not (fx= (fxand (fxor o (fxor ml bl)) 7) 0)) (r/Err "arrow: unaligned file block"))
-            ((or (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> o limit) (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)))
+            ((or (fx< o 0) (fx< bl 0) (fx< limit 0) (fx> limit (len s))
+                 (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> o limit) (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)))
              (r/Err "arrow: file block out of bounds"))
             (t (let* ((w (bytes-u32-at s o)) (cont (fx= w 4294967295)) (pre (if cont 8 4))
                       (n (if cont (bytes-u32-at s (fx+ o 4)) w)))
@@ -278,10 +280,12 @@
   (def- check-indices ((a m/Array) (d m/Dict)) -> (r/Result bool str)
     (match (m/dict-index d)
       ((m/TInt bits signed)
-       (let ((w (fxshr bits 3)) (n (m/array-length a)))
-         (cond ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
-               ((not (indices-ok? a w signed (dict-total d) 0 n)) (r/Err "arrow: dictionary index out of range"))
-               (t (r/Ok t)))))
+       (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
+         (r/Err "arrow: invalid dictionary index type")
+         (let ((w (fxshr bits 3)) (n (m/array-length a)))
+           (cond ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
+                 ((not (indices-ok? a w signed (dict-total d) 0 n)) (r/Err "arrow: dictionary index out of range"))
+                 (t (r/Ok t))))))
       (_ (r/Err "arrow: invalid dictionary index type"))))
 
   ;; True when every child is at least min entries long.
