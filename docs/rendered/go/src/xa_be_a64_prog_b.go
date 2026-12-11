@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 165 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 166 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1978,6 +1978,31 @@ func xaBeA64BuildElfFromAir(forms any, capsStr any, shk any, pure any, o2 any) a
 // !caps: (!jit !io !try)
 func xaBeA64CompileElfPacked(forms any) any {
 	return xaBeA64BuildElfFromAir(forms, "all", true, true, nil)
+}
+
+// Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed Linux AArch64 ELF64 binary with the host actor
+// stash ops (`__xa_recv_stash_take` / `__xa_recv_stash_put`) admitted; every other source keeps rejecting them.
+// !caps: (!jit !io !try)
+func xaBeA64CompileElfEval(forms any) any {
+	tcMode := func() any {
+		if alTruthy(xaCliNoTypecheckP()) {
+			return true
+		} else if alTruthy(xaCliStrictTypesP()) {
+			return alSym("strict")
+		} else {
+			return nil
+		}
+	}()
+	return xaBeA64BuildElfFromCmod(
+		xaBeA64CmodWithDotprod(
+			xaBeA64CmodWithLse(
+				xaAirPrepCmodCore(forms, "all", true, nil, true, nil, nil, nil, true, tcMode, nil, true, nil),
+				xaBeA64CliLseP(),
+			),
+			xaBeA64CliDotprodP(),
+		),
+		nil,
+	)
 }
 
 // Read an `.aln` source file, compile it to a standalone Linux AArch64 ELF64 binary, and write it to disk.
