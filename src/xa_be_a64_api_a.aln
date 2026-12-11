@@ -866,24 +866,460 @@
            (cons ins (cons '(mov-rr 29 31) (cons '(stp-pre 29 30 31 -2) acc)))))
         (t (xa-be-a64-rcs-strip-frame (cdr xs) seen-pro (cons ins acc)))))))
 
+;; True when `lbl` is a known noreturn runtime error/trap target that never returns to clobber `[x28 + 512..]`.
+(def- xa-be-a64-tc-ovf-noreturn-p (lbl)
+  (and (stringp lbl)
+       (or (and (fx> (len lbl) 7) (equal (sub lbl 0 7) "rt_err_"))
+           (equal lbl "rt_prim_oob") (equal lbl "rt_prim_oob_val") (equal lbl "rt_div_zero")
+           (equal lbl "rt_fx_ovf") (equal lbl "rt_sb_cap_err") (equal lbl "rt_sb_stack_err")
+           (equal lbl "rt_sandbox_fuel_err") (equal lbl "rt_gc_oom") (equal lbl "rt_fatal_str")
+           (equal lbl "rt_b_error"))))
+
+;; True when `ins` touches `x28` (reg 28) outside safe `[x28 + off]` loads, `[x28 + off<512]` stores, or noreturn `bl`.
+(def- xa-be-a64-tc-ovf-bad-x28-p (op ins)
+  (cond
+    ((eq op 'bl) nil)
+    ((eq op 'ldr-x) (equal (nth 1 ins) 28))
+    ((eq op 'str-x)
+     (or (equal (nth 1 ins) 28) (and (equal (nth 2 ins) 28) (fx>= (nth 3 ins) 512))))
+    (t
+     (let* ((ud (xa-be-a64-peep-live-ud ins 469766143 469762049 nil))
+            (u (fxand ud 536870911))
+            (d (fxshr ud 29)))
+       (or (not (fx= (fxand u 268435456) 0)) (not (fx= (fxand d 268435456) 0)))))))
+
+;; Build local CFG adjacency map `lbl -> succ-lbls` for AArch64 IR acyclicity checking.
+(def- xa-be-a64-tc-ovf-cfg-build (xs cur-lbl defs succs-m)
+  (if (null xs)
+    succs-m
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (case op
+        (lbl
+         (let* ((nlbl (nth 1 ins))
+                (sm1 (if (null cur-lbl) succs-m (put succs-m cur-lbl (cons nlbl (get succs-m cur-lbl))))))
+           (xa-be-a64-tc-ovf-cfg-build r1 nlbl defs sm1)))
+        ((b b-far)
+         (let* ((tgt (nth 1 ins))
+                (sm1 (if (and (not (null cur-lbl)) (has defs tgt))
+                       (put succs-m cur-lbl (cons tgt (get succs-m cur-lbl))) succs-m)))
+           (xa-be-a64-tc-ovf-cfg-build r1 nil defs sm1)))
+        ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far)
+         (let* ((tgt (if (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
+                       (nth 3 ins) (nth 2 ins)))
+                (sm1 (if (and (not (null cur-lbl)) (has defs tgt))
+                       (put succs-m cur-lbl (cons tgt (get succs-m cur-lbl))) succs-m)))
+           (xa-be-a64-tc-ovf-cfg-build r1 cur-lbl defs sm1)))
+        ((ret brk bl) (xa-be-a64-tc-ovf-cfg-build r1 nil defs succs-m))
+        (else (xa-be-a64-tc-ovf-cfg-build r1 cur-lbl defs succs-m))))))
+
+;; Whole-function fail-closed safety scan for AArch64 acyclic call-free direct-TC overflow-arg reads.
+(def- xa-be-a64-tc-ovf-scan (xs defs ref-lbls wr-cnt bad-slot has-ovf)
+  (if (null xs)
+    (if has-ovf (list defs ref-lbls wr-cnt bad-slot) nil)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((or (eq op 'blr) (eq op 'br) (eq op 'svc)) nil)
+        ((and (eq op 'bl) (not (xa-be-a64-tc-ovf-noreturn-p (nth 1 ins)))) nil)
+        ((xa-be-a64-tc-ovf-bad-x28-p op ins) nil)
+        ((eq op 'lbl)
+         (xa-be-a64-tc-ovf-scan r1 (put defs (nth 1 ins) t) ref-lbls wr-cnt bad-slot has-ovf))
+        ((or (eq op 'b) (eq op 'b-far))
+         (let ((tgt (nth 1 ins)))
+           (if (or (not (stringp tgt)) (xa-be-a64-tc-ovf-noreturn-p tgt)
+                   (and (fx> (len tgt) 0) (equal (sub tgt 0 1) ".")))
+             (xa-be-a64-tc-ovf-scan r1 defs (put ref-lbls tgt t) wr-cnt bad-slot has-ovf)
+             nil)))
+        ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far)
+             (eq op 'cbnz) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
+         (let ((tgt (if (or (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far))
+                      (nth 3 ins) (nth 2 ins))))
+           (xa-be-a64-tc-ovf-scan r1 defs (put ref-lbls tgt t) wr-cnt bad-slot has-ovf)))
+        ((and (eq op 'ldr-x) (equal (nth 2 ins) 28) (fx>= (nth 3 ins) 512))
+         (xa-be-a64-tc-ovf-scan r1 defs ref-lbls wr-cnt bad-slot t))
+        ((or (equal ins '(stp-pre 29 30 31 -2)) (equal ins '(mov-rr 29 31))
+             (equal ins '(mov-rr 31 29)) (equal ins '(ldp-post 29 30 31 2))
+             (equal ins '(cmp-sp 31 16))
+             (and (or (eq op 'sub-i) (eq op 'sub-i12)) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31)))
+         (xa-be-a64-tc-ovf-scan r1 defs ref-lbls wr-cnt bad-slot has-ovf))
+        ((and (or (eq op 'stp-off) (eq op 'ldp-off)) (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0))
+         (let* ((d0 (fx* (nth 4 ins) 8))
+                (bs1 (put (put bad-slot d0 t) (fx+ d0 8) t)))
+           (xa-be-a64-tc-ovf-scan r1 defs ref-lbls wr-cnt bs1 has-ovf)))
+        ((and (eq op 'stur-x) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+         (let ((disp (nth 3 ins)))
+           (if (or (equal (nth 1 ins) 29) (not (fx= (fxand disp 7) 0)))
+             nil
+             (let ((prev (get wr-cnt disp)))
+               (xa-be-a64-tc-ovf-scan r1 defs ref-lbls
+                 (put wr-cnt disp (if (null prev) 1 (fx+ prev 1))) bad-slot has-ovf)))))
+        ((and (eq op 'ldur-x) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+         (if (or (equal (nth 1 ins) 29) (not (fx= (fxand (nth 3 ins) 7) 0)))
+           nil
+           (xa-be-a64-tc-ovf-scan r1 defs ref-lbls wr-cnt bad-slot has-ovf)))
+        ((and (eq op 'sub-i) (equal (nth 2 ins) 29) (fx> (nth 3 ins) 256) (fx<= (nth 3 ins) 4095)
+              (fx= (fxand (nth 3 ins) 7) 0) (not (equal (nth 1 ins) 29)) (pairp r1))
+         (let* ((areg (nth 1 ins)) (disp (fx- 0 (nth 3 ins))) (nx (car r1)) (nop (car nx)))
+           (cond
+             ((and (eq nop 'str-x) (equal areg 17) (equal (nth 2 nx) 17) (equal (nth 3 nx) 0)
+                   (not (equal (nth 1 nx) 17)) (not (equal (nth 1 nx) 29)) (not (equal (nth 1 nx) 28)))
+              (let ((prev (get wr-cnt disp)))
+                (xa-be-a64-tc-ovf-scan (cdr r1) defs ref-lbls
+                  (put wr-cnt disp (if (null prev) 1 (fx+ prev 1))) bad-slot has-ovf)))
+             ((and (eq nop 'ldr-x) (equal (nth 2 nx) areg) (equal (nth 3 nx) 0)
+                   (or (equal areg 17) (equal areg (nth 1 nx)))
+                   (not (equal (nth 1 nx) 29)) (not (equal (nth 1 nx) 28)))
+              (xa-be-a64-tc-ovf-scan (cdr r1) defs ref-lbls wr-cnt bad-slot has-ovf))
+             (t nil))))
+        ((xa-be-a64-rcs-uses-fp-sp-lr-p ins) nil)
+        (t (xa-be-a64-tc-ovf-scan r1 defs ref-lbls wr-cnt bad-slot has-ovf))))))
+
+;; Walk the straight-line entry dominator prefix to map single-write `[x29+disp]` overflow spill slots to `[x28+off]`.
+(def- xa-be-a64-tc-ovf-find-slots (xs ref-lbls wr-cnt bad-slot reg-m slot-m)
+  (if (null xs)
+    slot-m
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((or (eq op 'b) (eq op 'b-far) (eq op 'bl) (eq op 'ret) (eq op 'brk)) slot-m)
+        ((and (eq op 'lbl) (has ref-lbls (nth 1 ins))) slot-m)
+        ((and (eq op 'ldr-x) (equal (nth 2 ins) 28) (fx>= (nth 3 ins) 512))
+         (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot (put reg-m (nth 1 ins) (nth 3 ins)) slot-m))
+        ((and (eq op 'ldur-x) (equal (nth 2 ins) 29) (has slot-m (nth 3 ins)))
+         (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot
+           (put reg-m (nth 1 ins) (get slot-m (nth 3 ins))) slot-m))
+        ((eq op 'mov-rr)
+         (let* ((dst (nth 1 ins)) (src (nth 2 ins))
+                (rm1 (if (has reg-m src) (put reg-m dst (get reg-m src)) (del reg-m dst))))
+           (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot rm1 slot-m)))
+        ((and (eq op 'stur-x) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+         (let* ((disp (nth 3 ins)) (src (nth 1 ins))
+                (sm1 (if (and (not (has bad-slot disp)) (equal (get wr-cnt disp) 1) (has reg-m src))
+                       (put slot-m disp (get reg-m src)) slot-m)))
+           (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot reg-m sm1)))
+        ((and (eq op 'sub-i) (equal (nth 1 ins) 17) (equal (nth 2 ins) 29) (fx> (nth 3 ins) 256) (pairp r1)
+              (eq (car (car r1)) 'str-x) (equal (nth 2 (car r1)) 17) (equal (nth 3 (car r1)) 0))
+         (let* ((disp (fx- 0 (nth 3 ins))) (src (nth 1 (car r1)))
+                (sm1 (if (and (not (has bad-slot disp)) (equal (get wr-cnt disp) 1) (has reg-m src))
+                       (put slot-m disp (get reg-m src)) slot-m)))
+           (xa-be-a64-tc-ovf-find-slots (cdr r1) ref-lbls wr-cnt bad-slot (del reg-m 17) sm1)))
+        (t
+         (let* ((ud (xa-be-a64-peep-live-ud ins 469766143 469762049 nil))
+                (d (fxshr ud 29)))
+           (if (fx= d 0)
+             (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot reg-m slot-m)
+             (let ((rm1 (if (and (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 30) (fx= d (fxshl 1 (nth 1 ins))))
+                          (del reg-m (nth 1 ins)) (map))))
+               (xa-be-a64-tc-ovf-find-slots r1 ref-lbls wr-cnt bad-slot rm1 slot-m)))))))))
+
+;; True when scratch `x16` is overwritten or dead before any read in `xs` (straight-line check).
+(def- xa-be-a64-x16-dead-at-p (xs)
+  (if (null xs)
+    t
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (eq op 'ret) (eq op 'brk) (eq op 'b) (eq op 'b-far)) t)
+        ((and (eq op 'ldr-x) (equal (nth 1 ins) 16) (not (equal (nth 2 ins) 16))) t)
+        ((and (eq op 'str-x) (equal (nth 1 ins) 31) (equal (nth 2 ins) 28)) (xa-be-a64-x16-dead-at-p (cdr xs)))
+        ((or (eq op 'lbl) (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far)
+             (eq op 'cbnz) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbz-far) (eq op 'tbnz) (eq op 'tbnz-far) (eq op 'bl)) nil)
+        (t
+         (let* ((ud (xa-be-a64-peep-live-ud ins 469766143 469762049 nil))
+                (u (fxand ud 536870911))
+                (d (fxshr ud 29)))
+           (cond
+             ((not (fx= (fxand u 65536) 0)) nil)
+             ((not (fx= (fxand d 65536) 0)) t)
+             (t (xa-be-a64-x16-dead-at-p (cdr xs))))))))))
+
+;; Drop single-write `[x28+512..] -> [x29+disp]` entry copies and rewrite every `[x29+disp]` read directly to `ldr-x rd, [x28, #off]`.
+(def- xa-be-a64-tc-ovf-rewrite (xs slot-m acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
+      (cond
+        ((and (eq op 'ldr-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 28) (fx>= (nth 3 ins) 512)
+              (pairp r1)
+              (let ((n1 (car r1)))
+                (and (eq (car n1) 'stur-x) (equal (nth 1 n1) 16) (equal (nth 2 n1) 29) (has slot-m (nth 3 n1))))
+              (xa-be-a64-x16-dead-at-p (cdr r1)))
+         (xa-be-a64-tc-ovf-rewrite (cdr r1) slot-m acc))
+        ((and (eq op 'ldr-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 28) (fx>= (nth 3 ins) 512)
+              (pairp r1) (pairp (cdr r1))
+              (let ((n1 (car r1)) (n2 (car (cdr r1))))
+                (and (eq (car n1) 'sub-i) (equal (nth 1 n1) 17) (equal (nth 2 n1) 29) (has slot-m (fx- 0 (nth 3 n1)))
+                     (eq (car n2) 'str-x) (equal (nth 1 n2) 16) (equal (nth 2 n2) 17) (equal (nth 3 n2) 0)))
+              (xa-be-a64-x16-dead-at-p (cdr (cdr r1))))
+         (xa-be-a64-tc-ovf-rewrite (cdr (cdr r1)) slot-m acc))
+        ((and (eq op 'stur-x) (equal (nth 2 ins) 29) (has slot-m (nth 3 ins)))
+         (xa-be-a64-tc-ovf-rewrite r1 slot-m acc))
+        ((and (eq op 'sub-i) (equal (nth 1 ins) 17) (equal (nth 2 ins) 29) (has slot-m (fx- 0 (nth 3 ins)))
+              (pairp r1) (eq (car (car r1)) 'str-x) (equal (nth 2 (car r1)) 17) (equal (nth 3 (car r1)) 0))
+         (xa-be-a64-tc-ovf-rewrite (cdr r1) slot-m acc))
+        ((and (eq op 'ldur-x) (equal (nth 2 ins) 29) (has slot-m (nth 3 ins)))
+         (xa-be-a64-tc-ovf-rewrite r1 slot-m (cons (list 'ldr-x (nth 1 ins) 28 (get slot-m (nth 3 ins))) acc)))
+        ((and (eq op 'sub-i) (equal (nth 2 ins) 29) (has slot-m (fx- 0 (nth 3 ins)))
+              (pairp r1) (eq (car (car r1)) 'ldr-x) (equal (nth 2 (car r1)) (nth 1 ins)) (equal (nth 3 (car r1)) 0))
+         (xa-be-a64-tc-ovf-rewrite (cdr r1) slot-m
+           (cons (list 'ldr-x (nth 1 (car r1)) 28 (get slot-m (fx- 0 (nth 3 ins)))) acc)))
+        (t (xa-be-a64-tc-ovf-rewrite r1 slot-m (cons ins acc)))))))
+
+;; Eliminate eager `[x28+512..] -> [x29-k]` prologue copies in acyclic call-free uncounted AArch64 leaves.
+(def xa-be-a64-tc-ovf-leaf-fwd (ir)
+  (if (null ir)
+    ir
+    (let ((sc (xa-be-a64-tc-ovf-scan ir (map) (map) (map) (map) nil)))
+      (if (null sc)
+        ir
+        (let* ((defs (nth 0 sc))
+               (succs-m (xa-be-a64-tc-ovf-cfg-build ir nil defs (map))))
+          (if (not (xa-be-x64-tc-ovf-acyclic-p (map-keys defs) (map) succs-m))
+            ir
+            (let ((slot-m (xa-be-a64-tc-ovf-find-slots ir (nth 1 sc) (nth 2 sc) (nth 3 sc) (map) (map))))
+              (if (fx= (map-len slot-m) 0)
+                ir
+                (xa-be-a64-tc-ovf-rewrite ir slot-m nil)))))))))
+
+;; True when AArch64 IR `xs` has no `[x28+224]` loads or non-xzr stores, so `sv-nomv` stripping is 100% safe.
+(def- xa-be-a64-sv-nomv-safe-p (xs)
+  (if (null xs)
+    t
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (or (eq op 'ldr-x) (eq op 'ldur-x)) (equal (nth 2 ins) 28) (equal (nth 3 ins) 224)) nil)
+        ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 2 ins) 28) (equal (nth 3 ins) 224)
+              (not (equal (nth 1 ins) 31))) nil)
+        (t (xa-be-a64-sv-nomv-safe-p (cdr xs)))))))
+
+;; Drop `(str-x 31 28 224)` clears from a verified `"sv-nomv"` AArch64 function.
+(def- xa-be-a64-sv-nomv-drop (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) '(str-x 31 28 224)) (xa-be-a64-sv-nomv-drop (cdr xs) acc))
+    (t (xa-be-a64-sv-nomv-drop (cdr xs) (cons (car xs) acc)))))
+
+;; Fail-closed elision of `(str-x 31 28 224)` on AArch64 functions tagged `"sv-nomv"` or `"sv-nomv-a64"`.
+(def xa-be-a64-strip-sv-nomv (ir air-fn)
+  (let ((attrs (xa-air-fn-attrs air-fn)))
+    (if (and (pairp ir)
+             (or (xa-air-v-has-attr-p attrs "sv-nomv") (xa-air-v-has-attr-p attrs "sv-nomv-a64"))
+             (xa-be-a64-sv-nomv-safe-p ir))
+      (xa-be-a64-sv-nomv-drop ir nil)
+      ir)))
+
+;; True when `fn` omits return `mv_count = 0` clears (`raw-mv`, `sv-nomv`, or `sv-nomv-a64`), so it must not enter `sv-m`.
+(def xa-air-fn-no-sv-clear-p (fn)
+  (let ((attrs (xa-air-fn-attrs fn)))
+    (or (xa-air-int-fn-raw-mv-p fn)
+        (xa-air-v-has-attr-p attrs "sv-nomv")
+        (xa-air-v-has-attr-p attrs "sv-nomv-a64"))))
+
+;; True when x86-64 IR `xs` has no `gs:[224]` reads/writes, `h.catch.enter`, or raw TC-base loads.
+(def- xa-be-x64-sv-nomv-safe-p (xs)
+  (if (null xs)
+    t
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (fx= op 70) (or (fx= (nth 2 ins) 224) (fx= (nth 2 ins) 0))) nil)
+        ((and (fx= op 71) (or (fx= (nth 1 ins) 224) (fx= (nth 1 ins) 208))) nil)
+        (t (xa-be-x64-sv-nomv-safe-p (cdr xs)))))))
+
+;; Drop `(150 224 0)` clears from a verified `"sv-nomv"` x86-64 function.
+(def- xa-be-x64-sv-nomv-drop (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) '(150 224 0)) (xa-be-x64-sv-nomv-drop (cdr xs) acc))
+    (t (xa-be-x64-sv-nomv-drop (cdr xs) (cons (car xs) acc)))))
+
+;; Fail-closed elision of `(150 224 0)` on x86-64 functions tagged `"sv-nomv"`.
+(def xa-be-x64-strip-sv-nomv (ir air-fn)
+  (if (and (pairp ir) (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "sv-nomv")
+           (xa-be-x64-sv-nomv-safe-p ir))
+    (xa-be-x64-sv-nomv-drop ir nil)
+    ir))
+
+;; Mark every `'imm-sym` operand inside `ops` (recursing into `blk-ref`/`sw-arm`) as escaped in `bad-m`.
+(def- xa-air-ipa-svnm-esc-ops (ops bad-m)
+  (if (null ops)
+    bad-m
+    (let* ((op (car ops)) (tag (if (pairp op) (car op) nil)))
+      (cond
+        ((eq tag 'imm-sym) (xa-air-ipa-svnm-esc-ops (cdr ops) (put bad-m (str (nth 1 op)) t)))
+        ((eq tag 'blk-ref) (xa-air-ipa-svnm-esc-ops (xa-append-fast (nth 2 op) (cdr ops)) bad-m))
+        ((eq tag 'sw-arm) (xa-air-ipa-svnm-esc-ops (cons (nth 2 op) (cdr ops)) bad-m))
+        (t (xa-air-ipa-svnm-esc-ops (cdr ops) bad-m))))))
+
+;; True when `blks[i..n)` contains zero `h.catch.enter` ops and only single-value `ret` / direct `tailcall` exits.
+(def- xa-air-ipa-svnm-body-ok-p (blks (i i64) (n i64))
+  (if (fx>= i n)
+    t
+    (let* ((blk (vec-ref blks i))
+           (insts (xa-air-blk-insts blk))
+           (tm (xa-air-blk-term blk)))
+      (if (not (xa-air-ipa-svnm-insts-ok-p insts 0 (vec-len insts)))
+        nil
+        (let ((top (if (null tm) "" (str (xa-air-term-op tm)))))
+          (cond
+            ((or (equal top "tailcall.clo") (equal top "tailcall.rt") (equal top "h.catch-ret")) nil)
+            ((and (equal top "ret") (fx> (xa-list-len (xa-air-term-args tm)) 1)) nil)
+            (t (xa-air-ipa-svnm-body-ok-p blks (fx+ i 1) n))))))))
+
+;; True when `insts[i..n)` contains no `h.catch.enter` instruction.
+(def- xa-air-ipa-svnm-insts-ok-p (insts (i i64) (n i64))
+  (cond
+    ((fx>= i n) t)
+    ((equal (str (xa-air-inst-op (vec-ref insts i))) "h.catch.enter") nil)
+    (t (xa-air-ipa-svnm-insts-ok-p insts (fx+ i 1) n))))
+
+;; True when `fn` is a strictly module-private single-value candidate for `"sv-nomv"` elision.
+(def- xa-air-ipa-svnm-cand-p (fn)
+  (let ((attrs (xa-air-fn-attrs fn))
+        (blks (xa-air-fn-blocks fn)))
+    (and (or (xa-air-v-has-attr-p attrs "mod-local") (not (null (xa-air-v-get-attr attrs "ipa-owner"))))
+         (not (xa-air-v-has-attr-p attrs "entry"))
+         (not (xa-air-v-has-attr-p attrs "ffi-export"))
+         (not (xa-air-v-has-attr-p attrs "no-tc"))
+         (not (xa-air-v-has-attr-p attrs "raw-mv"))
+         (not (xa-air-v-has-attr-p attrs "var-results"))
+         (not (xa-air-v-has-attr-p attrs "isr"))
+         (not (xa-air-v-has-attr-p attrs "noguard"))
+         (not (xa-air-v-has-attr-p attrs "sv-nomv"))
+         (not (xa-air-v-has-attr-p attrs "sv-nomv-a64"))
+         (fx<= (xa-list-len (xa-air-fn-rets fn)) 1)
+         (xa-air-ipa-svnm-body-ok-p blks 0 (vec-len blks)))))
+
+;; Scan instructions of one block for direct calls, MV call sites, and non-callee symbol escapes.
+(def- xa-air-ipa-svnm-scan-insts (insts (i i64) (n i64) cnm bad-m all-c)
+  (if (fx>= i n)
+    (cons bad-m all-c)
+    (let* ((ins (vec-ref insts i))
+           (op (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins))
+           (attrs (xa-air-inst-attrs ins)))
+      (if (and (or (equal op "call") (equal op "call.u"))
+               (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+        (let* ((tgt (str (xa-air-v-op-arg1 (car args))))
+               (mv-p (or (fx> (xa-list-len (xa-air-inst-dsts ins)) 1)
+                         (xa-air-v-has-attr-p attrs "ret-guard")
+                         (xa-air-v-has-attr-p attrs "abi")))
+               (bm1 (xa-air-ipa-svnm-esc-ops (cdr args) (if mv-p (put bad-m tgt t) bad-m)))
+               (ac1 (put all-c tgt (cons cnm (get all-c tgt)))))
+          (xa-air-ipa-svnm-scan-insts insts (fx+ i 1) n cnm bm1 ac1))
+        (xa-air-ipa-svnm-scan-insts insts (fx+ i 1) n cnm (xa-air-ipa-svnm-esc-ops args bad-m) all-c)))))
+
+;; Scan all blocks of `caller` recording escapes/MV sites in `bad-m`, all callers in `all-c`, and tail-callers in `tc-c`.
+(def- xa-air-ipa-svnm-scan-blks (blks (i i64) (n i64) cnm bad-m all-c tc-c)
+  (if (fx>= i n)
+    (list bad-m all-c tc-c)
+    (let* ((blk (vec-ref blks i))
+           (insts (xa-air-blk-insts blk))
+           (ir (xa-air-ipa-svnm-scan-insts insts 0 (vec-len insts) cnm bad-m all-c))
+           (bm1 (car ir))
+           (ac1 (cdr ir))
+           (tm (xa-air-blk-term blk)))
+      (if (null tm)
+        (xa-air-ipa-svnm-scan-blks blks (fx+ i 1) n cnm bm1 ac1 tc-c)
+        (let* ((top (str (xa-air-term-op tm)))
+               (targs (xa-air-term-args tm))
+               (tattrs (xa-air-term-attrs tm)))
+          (if (and (or (equal top "tailcall") (equal top "tailcall.u"))
+                   (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym))
+            (let* ((tgt (str (xa-air-v-op-arg1 (car targs))))
+                   (bad-tc (or (xa-air-v-has-attr-p tattrs "ret-guard") (xa-air-v-has-attr-p tattrs "abi")))
+                   (bm2 (xa-air-ipa-svnm-esc-ops (cdr targs) (if bad-tc (put bm1 tgt t) bm1)))
+                   (ac2 (put ac1 tgt (cons cnm (get ac1 tgt))))
+                   (tc2 (put tc-c tgt (cons cnm (get tc-c tgt)))))
+              (xa-air-ipa-svnm-scan-blks blks (fx+ i 1) n cnm bm2 ac2 tc2))
+            (xa-air-ipa-svnm-scan-blks blks (fx+ i 1) n cnm (xa-air-ipa-svnm-esc-ops targs bm1) ac1 tc-c)))))))
+
+;; Scan all module functions to collect `(bad-m all-c tc-c)` for `"sv-nomv"` analysis.
+(def- xa-air-ipa-svnm-scan-fns (fns bad-m all-c tc-c)
+  (if (null fns)
+    (list bad-m all-c tc-c)
+    (let* ((fn (car fns))
+           (blks (xa-air-fn-blocks fn))
+           (r (xa-air-ipa-svnm-scan-blks blks 0 (vec-len blks) (xa-air-fn-name fn) bad-m all-c tc-c)))
+      (xa-air-ipa-svnm-scan-fns (cdr fns) (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; True when every caller name in `cs` is present in `ok-m`.
+(def- xa-air-ipa-svnm-all-in-p (cs ok-m)
+  (cond
+    ((null cs) t)
+    ((not (has ok-m (car cs))) nil)
+    (t (xa-air-ipa-svnm-all-in-p (cdr cs) ok-m))))
+
+;; One greatest-fixpoint pruning sweep over candidate names `ks` (`x64-p` enforces caller closure for non-IPA fns).
+(def- xa-air-ipa-svnm-prune-pass (ks ok-m ipa-m all-c tc-c x64-p keep chg)
+  (if (null ks)
+    (list ok-m keep chg)
+    (let ((nm (car ks)))
+      (if (and (xa-air-ipa-svnm-all-in-p (get tc-c nm) ok-m)
+               (or (not x64-p) (has ipa-m nm) (xa-air-ipa-svnm-all-in-p (get all-c nm) ok-m)))
+        (xa-air-ipa-svnm-prune-pass (cdr ks) ok-m ipa-m all-c tc-c x64-p (cons nm keep) chg)
+        (xa-air-ipa-svnm-prune-pass (cdr ks) (del ok-m nm) ipa-m all-c tc-c x64-p keep t)))))
+
+;; Iterate greatest-fixpoint pruning until `ok-m` stabilizes.
+(def- xa-air-ipa-svnm-fixpoint (ks ok-m ipa-m all-c tc-c x64-p)
+  (let ((r (xa-air-ipa-svnm-prune-pass ks ok-m ipa-m all-c tc-c x64-p nil nil)))
+    (if (nth 2 r) (xa-air-ipa-svnm-fixpoint (nth 1 r) (nth 0 r) ipa-m all-c tc-c x64-p) (nth 0 r))))
+
+;; Seed initial `(ok-m ipa-m ks)` from candidate functions not in `bad-m`.
+(def- xa-air-ipa-svnm-seed (fns bad-m ok-m ipa-m ks)
+  (if (null fns)
+    (list ok-m ipa-m ks)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)))
+      (if (and (not (has bad-m nm)) (xa-air-ipa-svnm-cand-p fn))
+        (let ((is-ipa (not (null (xa-air-v-get-attr (xa-air-fn-attrs fn) "ipa-owner")))))
+          (xa-air-ipa-svnm-seed (cdr fns) bad-m (put ok-m nm t) (if is-ipa (put ipa-m nm t) ipa-m) (cons nm ks)))
+        (xa-air-ipa-svnm-seed (cdr fns) bad-m ok-m ipa-m ks)))))
+
+;; Attach `"sv-nomv"` (both backends) or `"sv-nomv-a64"` (AArch64 only) to functions surviving in `ok-m` / `a64-m`.
+(def- xa-air-ipa-svnm-apply (fns ok-m a64-m acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
+           (tag (cond ((has ok-m nm) "sv-nomv") ((has a64-m nm) "sv-nomv-a64") (t nil))))
+      (if (not (null tag))
+        (xa-air-ipa-svnm-apply (cdr fns) ok-m a64-m
+          (cons (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn)
+                  (xa-air-fn-caps fn) (xa-air-fn-blocks fn) (xa-air-fn-valtbl fn) (xa-air-fn-valord fn)
+                  (xa-air-fn-blkidx fn) (cons tag (xa-air-fn-attrs fn)))
+                acc))
+        (xa-air-ipa-svnm-apply (cdr fns) ok-m a64-m (cons fn acc))))))
+
+;; Whole-program conservative `"sv-nomv"` tagging: marks module-private non-escaping single-value functions
+;; provably never observed by any multi-value call site so backends may elide return `mv_count = 0` clears.
+(def xa-air-ipa-mark-sv-nomv (funcs)
+  (let* ((sc (xa-air-ipa-svnm-scan-fns funcs (map) (map) (map)))
+         (sd (xa-air-ipa-svnm-seed funcs (nth 0 sc) (map) (map) nil)))
+    (if (null (nth 2 sd))
+      funcs
+      (let ((ok-m (xa-air-ipa-svnm-fixpoint (nth 2 sd) (nth 0 sd) (nth 1 sd) (nth 1 sc) (nth 2 sc) t))
+            (a64-m (xa-air-ipa-svnm-fixpoint (nth 2 sd) (nth 0 sd) (nth 1 sd) (nth 1 sc) (nth 2 sc) nil)))
+        (if (and (fx= (map-len ok-m) 0) (fx= (map-len a64-m) 0))
+          funcs
+          (xa-air-ipa-svnm-apply funcs ok-m a64-m nil))))))
+
 ;; Post-liveness AArch64 callee-saved GPR remapper (`x19..x25` in uncounted frames, `x23..x25` raw saves in counted frames):
 ;; remaps non-interfering callee-saved GPRs into free caller-saved `x9..x15`/`x8..x0`, drops their saves/restores,
 ;; and recovers a 100% frameless leaf when all callee saves, calls, and frame accesses are eliminated.
 ;; When `raw-mv-p` is true, keeps `x1..x7` interfering with `(ret)` even after `(str-x 31 28 224)`.
-(def xa-be-a64-remap-callee-saved-ex (ir fr clo-self-vids has-fp-get-p call-use-m raw-mv-p)
-  (if (or (null ir)
+(def xa-be-a64-remap-callee-saved-ex (ir0 fr clo-self-vids has-fp-get-p call-use-m raw-mv-p)
+  (if (or (null ir0)
           (xa-be-a64-fr-frameless-p fr)
           (not (null (xa-be-a64-fr-prof-fid fr)))
           (xa-be-a64-fr-has-simd fr)
           (fx< (xa-be-a64-fr-alloca-base fr) 0)
           has-fp-get-p)
-    ir
+    ir0
     (let* ((counted-p (xa-be-a64-fr-counted-p fr))
+           (ir (if counted-p ir0 (xa-be-a64-tc-ovf-leaf-fwd ir0)))
            (cands (if counted-p
                     (xa-be-a64-fr-saved-rawsave fr)
                     (xa-append-fast (xa-be-a64-fr-saved-raw-offs fr) (xa-be-a64-fr-saved-rawsave fr)))))
       (if (null cands)
-        ir
+        (if (and (not counted-p) (null (xa-be-a64-fr-saved-fpsave fr))
+                 (xa-be-a64-rcs-can-strip-frame-p ir nil))
+          (xa-be-a64-rcs-strip-frame ir nil nil)
+          ir)
         (let* ((sb (xa-be-a64-rcs-build-saved cands nil (map) 0))
                (cs-list (nth 0 sb))
                (cs-off-m (nth 1 sb))

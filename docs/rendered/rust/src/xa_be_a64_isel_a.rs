@@ -2725,8 +2725,8 @@ pub fn xa_be_a64_split_call_args(args: Val, gidx: Val, fidx: Val, eidx: Val, vma
     }
 }
 
-/// Store each overflow call argument (>8 GPR / >8 FPR) into `[x28 + 512 + 8*eidx]`, preserving saved `t0`.
-pub fn xa_be_a64_store_extra_call_args_loop(extras: Val, t0: Val, tmp0: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+/// Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+pub fn xa_be_a64_store_extra_call_args_loop(extras: Val, last_c: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     if extras.is_none() {
         st
     } else {
@@ -2740,27 +2740,57 @@ pub fn xa_be_a64_store_extra_call_args_loop(extras: Val, t0: Val, tmp0: Val, loc
         };
         let op = nth(2, it);
         let off = al_wrap((512 + al_wrap((8 * eidx))));
-        let st1 = (if al_eq(rk, sym("simd")) { {
-            let __th_1 = st;
-            let __th_2 = xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1);
-            xa_be_a64_emit_store_off(sym("q"), 30, 28, off, 17, __th_2)
-        } } else { (if al_eq(rk, sym("fp")) { {
-            let __th_1 = st;
-            let __th_2 = xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1);
-            xa_be_a64_emit_store_off(sym("d"), 30, 28, off, 17, __th_2)
-        } } else { {
-            let in_t0_p = (
-                al_eq(xa_air_v_op_tag(op), sym("var")) &&
-                (xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr) == cons(sym("gpr"), t0))
-            );
-            let st0 = if al_truthy(&(in_t0_p)) {
-                xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp0, 17, st)
+        let tag = xa_air_v_op_tag(op);
+        if (al_eq(rk, sym("simd")) || al_eq(rk, sym("fp"))) {
+            let wk = (if al_eq(rk, sym("simd")) { sym("q") } else { sym("d") });
+            let xl = if al_eq(tag, sym("var")) {
+                xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr)
             } else {
-                xa_be_a64_load_op_gpr(op, t0, loc_map, vmap, fr, None, data_map, st)
+                None
             };
-            xa_be_a64_emit_store_off(sym("x"), t0, 28, off, 17, st0)
-        } }) });
-        xa_be_a64_store_extra_call_args_loop(tail(extras), t0, tmp0, loc_map, vmap, fr, data_map, st1)
+            let fid = (if (pairp(xl) && al_eq(head(xl), sym("fpr"))) { tail(xl) } else { -1 });
+            let st1 = if (fid >= 0) {
+                xa_be_a64_emit_store_off(wk, fid, 28, off, 17, st)
+            } else {
+                {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1);
+                    xa_be_a64_emit_store_off(wk, 30, 28, off, 17, __th_2)
+                }
+            };
+            xa_be_a64_store_extra_call_args_loop(tail(extras), (if (fid >= 0) { last_c } else { None }), loc_map, vmap, fr, data_map, st1)
+        } else if (al_eq(tag, sym("imm-i")) && (xa_air_v_op_arg1(op) == 0)) {
+            xa_be_a64_store_extra_call_args_loop(tail(extras), last_c, loc_map, vmap, fr, data_map, xa_be_a64_emit_store_off(sym("x"), 31, 28, off, 17, st))
+        } else if al_eq(tag, sym("imm-i")) {
+            let iv = xa_air_v_op_arg1(op);
+            let __th_1 = (if (last_c == iv) { st } else { xa_be_a64_load_const_reg(op, 16, None, data_map, st) });
+            let __th_2 = xa_be_a64_emit_store_off(sym("x"), 16, 28, off, 17, __th_1);
+            xa_be_a64_store_extra_call_args_loop(tail(extras), iv, loc_map, vmap, fr, data_map, __th_2)
+        } else if al_eq(tag, sym("var")) {
+            let xl = xa_be_a64_vreg_loc(xa_air_v_op_arg1(op), loc_map, vmap, fr);
+            let gid = if (pairp(xl) && al_eq(head(xl), sym("gpr")) && (!(tail(xl) == 16)) && (!(tail(xl) == 17))) {
+                tail(xl)
+            } else {
+                -1
+            };
+            let st1 = if (gid >= 0) {
+                xa_be_a64_emit_store_off(sym("x"), gid, 28, off, 17, st)
+            } else {
+                {
+                    let __th_1 = st;
+                    let __th_2 = xa_be_a64_load_gpr(xl, 16, __th_1);
+                    xa_be_a64_emit_store_off(sym("x"), 16, 28, off, 17, __th_2)
+                }
+            };
+            xa_be_a64_store_extra_call_args_loop(tail(extras), (if (gid >= 0) { last_c } else { None }), loc_map, vmap, fr, data_map, st1)
+        } else {
+            let st1 = {
+                let __th_1 = st;
+                let __th_2 = xa_be_a64_load_op_gpr(op, 16, loc_map, vmap, fr, None, data_map, __th_1);
+                xa_be_a64_emit_store_off(sym("x"), 16, 28, off, 17, __th_2)
+            };
+            xa_be_a64_store_extra_call_args_loop(tail(extras), None, loc_map, vmap, fr, data_map, st1)
+        }
     }
 }
 
@@ -2769,14 +2799,10 @@ pub fn xa_be_a64_store_extra_call_args(extras: Val, n_qwords: Val, loc_map: Val,
     if extras.is_none() {
         st
     } else {
-        let t0 = xa_be_a64_pick_gpr_temp(None);
-        let tmp0 = xa_be_a64_fr_tmp0(fr);
         let __th_1 = st;
-        let __th_2 = xa_be_a64_emit_store_off(sym("x"), t0, 29, tmp0, 17, __th_1);
-        let __th_3 = xa_be_a64_store_extra_call_args_loop(extras, t0, tmp0, loc_map, vmap, fr, data_map, __th_2);
-        let __th_4 = xa_be_a64_emit_load_off(sym("x"), t0, 29, tmp0, 17, __th_3);
-        let __th_5 = xa_be_a64_emit_imm64(16, n_qwords, __th_4);
-        xa_be_a64_emit(vec![sym("str-x"), 16, 28, 200], __th_5)
+        let __th_2 = xa_be_a64_store_extra_call_args_loop(extras, None, loc_map, vmap, fr, data_map, __th_1);
+        let __th_3 = xa_be_a64_emit_imm64(16, n_qwords, __th_2);
+        xa_be_a64_emit(vec![sym("str-x"), 16, 28, 200], __th_3)
     }
 }
 

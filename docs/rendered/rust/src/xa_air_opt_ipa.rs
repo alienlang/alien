@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 224 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -92,7 +92,7 @@ pub fn xa_air_ipa_origin_name(fn_: Val) -> Val {
     }
 }
 
-/// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+/// Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, `closed-world`, and `sv-nomv` attributes from `attrs`
 /// for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
     if attrs.is_none() {
@@ -105,39 +105,56 @@ pub fn xa_air_ipa_strip_clone_attrs(attrs: Val, acc: Val) -> Val {
             if (a == "ffi-export") {
                 true
             } else {
-                if (a == "raw-mv") {
+                if (a == "sv-nomv") {
                     true
                 } else {
-                    if (a == "raw-f64-v2") {
+                    if (a == "sv-nomv-a64") {
                         true
                     } else {
-                        if (a == "closed-world") {
+                        if (a == "raw-mv") {
                             true
                         } else {
-                            al_or(
-                                if symbolp(a) {
-                                    {
-                                        let s = symbol_to_string(a);
-                                        ((s == "raw-mv") || ((s == "raw-f64-v2") || (s == "closed-world")))
-                                    }
+                            if (a == "raw-f64-v2") {
+                                true
+                            } else {
+                                if (a == "closed-world") {
+                                    true
                                 } else {
-                                    None
-                                },
-                                || if pairp(a) {
-                                    {
-                                        let k = head(a).to_string();
-                                        (
-                                            (k == "entry") ||
-                                            (
-                                                (k == "ffi-export") ||
-                                                ((k == "ipa-owner") || ((k == "raw-mv") || ((k == "raw-f64-v2") || (k == "closed-world"))))
-                                            )
-                                        )
-                                    }
-                                } else {
-                                    None
+                                    al_or(
+                                        if symbolp(a) {
+                                            {
+                                                let s = symbol_to_string(a);
+                                                (
+                                                    (s == "raw-mv") ||
+                                                    ((s == "raw-f64-v2") || ((s == "closed-world") || ((s == "sv-nomv") || (s == "sv-nomv-a64"))))
+                                                )
+                                            }
+                                        } else {
+                                            None
+                                        },
+                                        || if pairp(a) {
+                                            {
+                                                let k = head(a).to_string();
+                                                (
+                                                    (k == "entry") ||
+                                                    (
+                                                        (k == "ffi-export") ||
+                                                        (
+                                                            (k == "ipa-owner") ||
+                                                            (
+                                                                (k == "sv-nomv") ||
+                                                                ((k == "sv-nomv-a64") || ((k == "raw-mv") || ((k == "raw-f64-v2") || (k == "closed-world"))))
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    )
                                 }
-                            )
+                            }
                         }
                     }
                 }
@@ -1266,13 +1283,16 @@ pub fn xa_air_ipa_spec_hof(funcs: Val, data_kinds: Val) -> Val {
         let p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None);
         let r1 = head(p1);
         let st1 = tail(p1);
-        if al_eq(r1, funcs) {
+        let out = if al_eq(r1, funcs) {
             funcs
         } else {
-            let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
-            let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
-            head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
-        }
+            {
+                let fm2 = xa_air_sroa_fn_map(r1, HashMap::new());
+                let st2 = vec![fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None];
+                head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+            }
+        };
+        xa_air_ipa_mark_sv_nomv(out)
     }
 }
 
@@ -4764,6 +4784,17 @@ fn xa_air_ipa_fix_add_pfacts(params: Val, idx: i64, fix_idx_m: Val, acc: Val) ->
     }
 }
 
+/// Allocate a readable fixnum-specialized worker name `<base>__fx` (or `<base>__fx_<id>` on collision in `fm`).
+// local
+fn xa_air_ipa_fix_fresh_name(base: Val, id: i64, fm: Val) -> Val {
+    let cand = (if (id == 0) { concat(base, "__fx") } else { concat(base, concat("__fx_", id.to_string())) });
+    if fm.contains_key(cand) {
+        xa_air_ipa_fix_fresh_name(base, al_wrap((id + 1)), fm)
+    } else {
+        cand
+    }
+}
+
 /// Clone `fn` into a private specialized worker `new-name` with `"fix"` facts on all checked entry parameters.
 // local
 fn xa_air_ipa_fix_make_clone(fn_: Val, fix_idx_m: Val, new_name: Val) -> Val {
@@ -4780,7 +4811,10 @@ fn xa_air_ipa_fix_make_clone(fn_: Val, fix_idx_m: Val, new_name: Val) -> Val {
         xa_air_blk_attrs(blk0)
     );
     let nblks = xa_air_opt_h_merge_blks(blks, 0, nb, map_put(HashMap::new(), 0, nblk0), None);
-    let nattrs = xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn_), None);
+    let nattrs = cons(
+        vec![sym("ipa-owner"), xa_air_ipa_origin_name(fn_)],
+        xa_air_ipa_strip_clone_attrs(xa_air_fn_attrs(fn_), None)
+    );
     let cfn = xa_air_mk_fn(
         new_name,
         nparams,
@@ -4840,7 +4874,7 @@ fn xa_air_ipa_fix_rw_insts(insts: Val, i: i64, n: i64, caller_nm: Val, blks: Val
             } else if (cnt >= 64) {
                 xa_air_ipa_fix_rw_insts(insts, al_wrap((i + 1)), n, caller_nm, blks, vt, inc_m, cands, st, cons(ins, acc), chg)
             } else {
-                let new_nm = head(xa_air_ipa_fresh_name(concat(cn, "__fx"), 0, fm));
+                let new_nm = xa_air_ipa_fix_fresh_name(cn, 0, fm);
                 let cfn = xa_air_ipa_fix_make_clone(head(ent), tail(ent), new_nm);
                 let nst = vec![map_put(cl_m, cn, new_nm), map_put(fm, new_nm, cfn), cons(cfn, clones), al_wrap((cnt + 1))];
                 let nins = xa_air_mk_inst(
@@ -4933,19 +4967,20 @@ pub fn xa_air_opt_h_inline_const_args(cargs: Val, vt: Val, acc: i64) -> Val {
 }
 
 /// Whole-program `-O2` IPA specialization: clones pure functions with `>= 2` entry `h.check fix` param guards into
-/// private `*_fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
+/// private `<orig>__fx` workers with `"fix"` param facts for direct call sites passing provably-`"fix"` arguments.
 pub fn xa_air_ipa_spec_fixnum(funcs: Val) -> Val {
     let cands = xa_air_ipa_fix_cands(funcs, HashMap::new());
     if (cands.len() == 0) {
-        funcs
+        xa_air_ipa_mark_sv_nomv(funcs)
     } else {
         let fm = xa_air_sroa_fn_map(funcs, HashMap::new());
         let r = xa_air_ipa_fix_fns_loop(funcs, cands, vec![HashMap::new(), fm, None, 0], None, None);
-        if (!(al_truthy(&(nth(2, r))))) {
+        let out = if (!(al_truthy(&(nth(2, r))))) {
             funcs
         } else {
             xa_append_fast(nth(0, r), reverse(nth(2, nth(1, r))))
-        }
+        };
+        xa_air_ipa_mark_sv_nomv(out)
     }
 }
 

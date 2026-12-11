@@ -3435,7 +3435,7 @@ fn xa_be_x64_crf_match_epi(xs: Val, saves: Val) -> Val {
             (nth(3, head(xs)) == head(sv))) {
             xa_be_x64_crf_match_epi(tail(xs), tail(saves))
         } else {
-            None
+            xa_be_x64_crf_match_epi(xs, tail(saves))
         }
     }
 }
@@ -3456,6 +3456,7 @@ fn xa_be_x64_crf_bad_ins_p(ins: Val) -> Val {
         (op == 51) ||
         (op == 52) ||
         (op == 75) ||
+        (op == 150) ||
         (op == 186) ||
         (op == 191)) {
         None
@@ -3496,7 +3497,7 @@ fn xa_be_x64_crf_any_spbp_p(args: Val, op: Val, p: Val) -> Val {
                     3 | 39 | 136 | 144 | 72 | 73 | 74 => {
                         ((p == 1) || (p == 3))
                     }
-                    4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 137 | 138 | 207 | 141 | 142 | 183 => {
+                    4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 137 | 138 | 207 | 141 | 142 | 183 => {
                         (p == 1)
                     }
                     15 | 16 | 17 => {
@@ -3518,7 +3519,7 @@ fn xa_be_x64_crf_any_spbp_p(args: Val, op: Val, p: Val) -> Val {
                     77 => {
                         ((p == 1) || (p == 2))
                     }
-                    140 => {
+                    71 | 140 => {
                         (p == 2)
                     }
                     _ => {
@@ -3564,6 +3565,7 @@ pub fn xa_be_x64_crf_ins_cs_mask(ins: Val) -> Val {
         (op == 51) ||
         (op == 52) ||
         (op == 75) ||
+        (op == 150) ||
         (op == 186) ||
         (op == 191)) {
         0
@@ -3604,7 +3606,7 @@ fn xa_be_x64_crf_args_cs_mask(args: Val, op: Val, p: Val, mask: Val) -> Val {
                         0
                     }
                 }
-                4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 137 | 138 | 207 | 141 | 142 | 183 => {
+                4 | 10 | 11 | 12 | 13 | 31 | 32 | 33 | 34 | 35 | 36 | 57 | 58 | 61 | 62 | 63 | 64 | 65 | 66 | 238 | 67 | 70 | 137 | 138 | 207 | 141 | 142 | 183 => {
                     if (p == 1) {
                         1
                     } else {
@@ -3646,7 +3648,7 @@ fn xa_be_x64_crf_args_cs_mask(args: Val, op: Val, p: Val, mask: Val) -> Val {
                         0
                     }
                 }
-                140 => {
+                71 | 140 => {
                     if (p == 2) {
                         1
                     } else {
@@ -3692,7 +3694,14 @@ fn xa_be_x64_crf_scan(xs: Val, lbls: Val, pro_saves: Val, has_ret_call: Val, has
     } else {
         let ins = head(xs);
         let op = head(ins);
-        if (pro_saves.is_none() && (ins == vec![18, 5])) {
+        if (pro_saves.is_none() &&
+            (ins == vec![70, 11, 504]) &&
+            pairp(tail(xs)) &&
+            (head(tail(xs)) == vec![22, 4, 11]) &&
+            pairp(tail(tail(xs))) &&
+            (head(tail(tail(xs))) == vec![5, "be", "rt_sb_stack_err"])) {
+            xa_be_x64_crf_scan(tail(tail(tail(xs))), lbls, pro_saves, has_ret_call, has_trap_call, has_trap_jmp, used_cs)
+        } else if (pro_saves.is_none() && (ins == vec![18, 5])) {
             let pm = xa_be_x64_crf_match_pro(xs);
             if pm.is_none() {
                 None
@@ -4517,11 +4526,12 @@ fn xa_be_x64_single_ret_fn_p(air_fn: Val) -> Val {
     }
 }
 
-/// Replace rbp-framed prologue/epilogue in `no-tc` + `noguard` spill-free functions with compact push/pop
-/// (plus `sub rsp, 8` / `add rsp, 8` whenever any call requires 16-byte stack alignment).
-/// Post-liveness raw micro-peepholes run only on `noguard` single-return functions (never multi-value returns).
+/// Replace rbp-framed prologue/epilogue in spill-free uncounted functions (`no-tc`+`noguard`, or call/trap-free leaves)
+/// with compact push/pop, and strip redundant `gs:[224]` clears on verified `"sv-nomv"` functions.
 pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val, has_fp_get_p: Val) -> Val {
+    let ir0 = xa_be_x64_strip_sv_nomv(ir, air_fn);
     let no_tc_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "no-tc");
+    let raw_ok = (if al_truthy(&(noguard_p)) { no_tc_p } else { None });
     let fname = xa_air_fn_name(air_fn);
     let is_rt_fn = if stringp(fname) {
         (if (fname.len() >= 3) { string_eq_at(fname, 0, "rt_") } else { None })
@@ -4530,24 +4540,29 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
     };
     let single_ret_p = (if al_truthy(&(noguard_p)) { xa_be_x64_single_ret_fn_p(air_fn) } else { None });
     let ir1 = if al_truthy(&(single_ret_p)) {
-        xa_be_x64_post_peep_raw_opts(ir, (if al_truthy(&(no_tc_p)) { (!al_truthy(&(is_rt_fn))) } else { None }), true)
+        xa_be_x64_post_peep_raw_opts(ir0, (if al_truthy(&(no_tc_p)) { (!al_truthy(&(is_rt_fn))) } else { None }), true)
     } else {
-        ir
+        ir0
     };
     let res = if (ir1.is_none() ||
-            (!al_truthy(&(noguard_p))) ||
             al_truthy(&(has_fp_get_p)) ||
             (xa_be_x64_fr_tier2_out_bytes(fr) > 0) ||
             al_truthy(&(xa_be_x64_tier2_in_p(air_fn))) ||
             al_truthy(&(xa_be_x64_fr_counted_p(fr))) ||
             al_truthy(&(xa_be_x64_fr_frameless_p(fr))) ||
-            (!al_truthy(&(no_tc_p)))) {
+            (al_truthy(&(is_rt_fn)) && (!al_truthy(&(raw_ok))))) {
         ir1
     } else {
         {
             let sc = xa_be_x64_crf_scan(ir1, xa_be_x64_crf_lbls(ir1, HashMap::new()), None, None, None, None, 0);
-            if sc.is_none() {
-                xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
+            if (sc.is_none() ||
+                ((!al_truthy(&(raw_ok))) &&
+                    (al_truthy(&(nth(1, sc))) || al_truthy(&(nth(2, sc))) || al_truthy(&(nth(3, sc)))))) {
+                if al_truthy(&(raw_ok)) {
+                    xa_be_x64_framed_raw_opt(xa_be_x64_trim_framed_cs(ir1), (!al_truthy(&(is_rt_fn))))
+                } else {
+                    ir1
+                }
             } else {
                 let saves = nth(0, sc);
                 let has_ret_call = nth(1, sc);
@@ -4573,11 +4588,13 @@ pub fn xa_be_x64_compact_raw_frame(ir: Val, air_fn: Val, fr: Val, noguard_p: Val
                     None
                 };
                 if (al_truthy(&(has_trap_jmp)) && ((!al_truthy(&(even_k))) || al_truthy(&(pad8)))) {
-                    xa_be_x64_trim_framed_cs(ir1)
+                    if al_truthy(&(raw_ok)) {
+                        xa_be_x64_trim_framed_cs(ir1)
+                    } else {
+                        ir1
+                    }
                 } else {
-                    let pro_rev = xa_be_x64_crf_push_rev(kept, pad8, None);
-                    let epi_rev = xa_be_x64_crf_pop_rev(kept, pad8);
-                    xa_be_x64_crf_rewrite(ir2, saves, pro_rev, epi_rev, pad_traps, tail_opt, None, None)
+                    xa_be_x64_crf_rewrite(ir2, saves, xa_be_x64_crf_push_rev(kept, pad8, None), xa_be_x64_crf_pop_rev(kept, pad8), pad_traps, tail_opt, None, None)
                 }
             }
         }

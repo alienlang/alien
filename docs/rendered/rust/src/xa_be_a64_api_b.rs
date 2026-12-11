@@ -1857,7 +1857,7 @@ pub fn xa_be_a64_sv_init_loop(funcs: Val, fn_lbl_map: Val, sv_m: Val, deps: Val)
         let fn_ = head(funcs);
         let blks = xa_air_fn_blocks(fn_);
         let flbl = xa_be_a64_fn_lbl(xa_air_fn_name(fn_), fn_lbl_map);
-        let sr = if al_truthy(&(xa_air_int_fn_raw_mv_p(fn_))) {
+        let sr = if al_truthy(&(xa_air_fn_no_sv_clear_p(fn_))) {
             cons(None, None)
         } else {
             xa_be_a64_sv_scan_blks(blks, 0, xa_air_v_nblks(blks), fn_lbl_map, None)
@@ -3919,7 +3919,7 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         let ir_pp = if al_truthy(&(isr_p)) {
             ir_relo
         } else {
-            xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p)
+            xa_be_a64_strip_sv_nomv(xa_be_a64_post_peep(ir_relo, call_use_m, single_ret_p, raw_mv_p), air_l_fn)
         };
         let new_cmod = tail(sw_res);
         let n_gc_slots = xa_be_a64_fr_n_tot(fr);
