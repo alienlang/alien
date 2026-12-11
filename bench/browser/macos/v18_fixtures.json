@@ -1,0 +1,50 @@
+{
+  "version": "18.0",
+  "protocol": {
+    "rounds": 12,
+    "order": "ABBA",
+    "tie_band_ms": 0.25,
+    "viewport_css": [1280, 720],
+    "dpr_q4": 32,
+    "timing_clock": "mach_absolute_time",
+    "cache_control": "no-store"
+  },
+  "fixtures": [
+    {
+      "id": "page1_cards",
+      "suite": "v17_nonregression",
+      "title": "V18 Card Grid",
+      "html": "<!doctype html><html><head><meta charset='utf-8'><title>V18 Card Grid</title><style>body{margin:0;padding:24px;background:#0a0e17;color:#e2e8f0;font-family:sans-serif}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.card{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px}h2{margin:0 0 8px;color:#38bdf8;font-size:18px}p{margin:0;line-height:1.5;font-size:14px}</style></head><body><h1>AlienBrowser V18</h1><div class='grid'><div class='card'><h2>850 Proofs</h2><p>Lean 4.36.0 zero-sorry verification.</p></div><div class='card'><h2>419 KiB</h2><p>Cold zero-import Wasm32.</p></div><div class='card'><h2>64 MiB</h2><p>Isolated image decode sandbox.</p></div><div class='card'><h2>BiDi RTL</h2><p>Bounded UAX 9 + chrome strip.</p></div><div class='card'><h2>WebAuthn</h2><p>Truthful COSE hardware UV=1.</p></div><div class='card'><h2>Zero WebView</h2><p>Pure Alien rendering stack.</p></div></div></body></html>"
+    },
+    {
+      "id": "page2_article",
+      "suite": "v17_nonregression",
+      "title": "V18 Long Article",
+      "html": "<!doctype html><html><head><meta charset='utf-8'><title>V18 Long Article</title><style>body{margin:0;padding:32px;background:#f8fafc;color:#0f172a;font-family:sans-serif}main{max-width:760px;margin:0 auto}h1{font-size:28px;margin-bottom:12px}p{font-size:16px;line-height:1.65;margin:12px 0}</style></head><body><main><h1>Deterministic Browser Verification</h1><p>AlienBrowser renders HTML5 and CSS directly into RGBA backing buffers with zero external engine dependencies.</p><p>Every security invariant is proved in Lean 4 with zero sorry and checked under both O2 and check-contracts.</p><p>Perf Wave 12 combines pooled backing frames, exact 256x256 tile reuse, and 4-pixel unrolled u32 span fills.</p><p>Diet Wave 8 cuts cold Wasm32 below 420 KiB gzip while isolating untrusted image decoding into a 64 MiB sandbox.</p></main></body></html>"
+    },
+    {
+      "id": "page3_dashboard",
+      "suite": "v17_nonregression",
+      "title": "V18 Telemetry Dashboard",
+      "html": "<!doctype html><html><head><meta charset='utf-8'><title>V18 Dashboard</title><style>body{margin:0;padding:20px;background:#050c11;color:#e2f1ef;font-family:sans-serif}.row{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}.kpi{background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px}.val{font-size:24px;color:#00e5ff;font-weight:bold}table{width:100%;border-collapse:collapse}th,td{border:1px solid #1e293b;padding:8px 12px;text-align:left}</style></head><body><div class='row'><div class='kpi'><div>Proofs</div><div class='val'>850</div></div><div class='kpi'><div>Assertions</div><div class='val'>1,550</div></div><div class='kpi'><div>Fuzz</div><div class='val'>20.0M</div></div><div class='kpi'><div>Cold GZ9</div><div class='val'>419 KiB</div></div></div><table><tr><th>Gate</th><th>Target</th><th>Status</th></tr><tr><td>Lean 4</td><td>850/871</td><td>PASS</td></tr><tr><td>Diet Wave 8</td><td>419.2 KiB</td><td>PASS</td></tr><tr><td>ImgDec Sandbox</td><td>64 MiB</td><td>PASS</td></tr></table></body></html>"
+    },
+    {
+      "id": "page4_v17_grid_calc",
+      "suite": "v17_nonregression",
+      "title": "V17 Grid Calc Clamp",
+      "html": "<!doctype html><html><head><meta charset='utf-8'><title>V17 Grid Calc</title><style>:root{--g:12px}body{margin:0;padding:20px;background:#0a0e17;color:#e2e8f0;font-family:sans-serif}.wrap{width:calc(100% - 24px);display:grid;grid-template-columns:1.5fr 0.5fr 1fr;gap:var(--g)}.cell{background:#111827;padding:clamp(10px,2vw,20px);border-radius:10px}</style></head><body><div class='wrap'><div class='cell'><h2>Fluid Calc</h2><p>calc(100% - 24px)</p></div><div class='cell'><h2>Track</h2><p>0.5fr</p></div><div class='cell'><h2>Clamp</h2><p>clamp(10px, 2vw, 20px)</p></div></div></body></html>"
+    },
+    {
+      "id": "page5_v18_css_fx",
+      "suite": "v18_new",
+      "title": "V18 Gradients Shadows Radius",
+      "html": "<!doctype html><html><head><meta charset='utf-8'><title>V18 CSS FX</title><style>body{margin:0;padding:24px;background:#0f172a;color:#f8fafc;font-family:sans-serif}.hero{background:linear-gradient(135deg,#0ea5e9,#6366f1);border-radius:16px;box-shadow:0 8px 24px #00000066,inset 0 1px 0 #ffffff33;padding:24px;margin-bottom:16px}h1{margin:0 0 8px;text-shadow:1px 2px 4px #00000080}.pill{display:inline-block;padding:8px 18px;border-radius:999px;background:radial-gradient(#38bdf8,#0284c7);color:#fff}</style></head><body><div class='hero'><h1>V18 CSS FX</h1><p>Linear &amp; radial gradients, multi-shadow, circular AA border-radius.</p><span class='pill'>Verified SDF</span></div></body></html>"
+    },
+    {
+      "id": "page6_v18_bidi_rtl",
+      "suite": "v18_new",
+      "title": "V18 BiDi RTL Mixed",
+      "html": "<!doctype html><html dir='rtl' lang='he'><head><meta charset='utf-8'><title>V18 BiDi RTL</title><style>body{margin:0;padding:24px;background:#ffffff;color:#0f172a;font-family:sans-serif}.box{border:1px solid #cbd5e1;border-radius:12px;padding:18px;background:#f8fafc}</style></head><body><div class='box'><h1>\u05e9\u05dc\u05d5\u05dd AlienBrowser V18</h1><p>\u05d1\u05d3\u05d9\u05e7\u05ea \u05db\u05d9\u05d5\u05d5\u05df RTL 2026 \u0633\u0644\u0627\u0645.</p></div></body></html>"
+    }
+  ]
+}

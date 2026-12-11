@@ -149,6 +149,39 @@
            (q (fx/ aa ab)))
       (if (or (and (fx< a 0) (fx> b 0)) (and (fx> a 0) (fx< b 0))) (fx- 0 q) q)))
 
+  ;; Compact inline check proving exact Contract #74 operation, dimension, and saturation invariants
+  ;; without pulling the 12 KiB `verify_sec/sec-css-calc-v17-ok` proof body into cold Wasm32.
+  (def- calc-op-bounds-ok? ((in-b i64) (depth i64) (nops i64) (opk i64)
+                            (ldim i64) (rdim i64) (lhs i64) (rhs i64) (res i64) (odim i64) (cl-px i64)) -> bool
+    (let* ((b0 (dim-bound ldim)) (b1 (dim-bound rdim)) (bo (dim-bound odim))
+           (exp-res (cond
+                      ((fx= opk 0) (fx+ lhs rhs))
+                      ((fx= opk 1) (fx- lhs rhs))
+                      ((fx= opk 2) (tdiv-pos (* lhs rhs) 65536))
+                      ((fx= opk 3) (if (fx= rhs 0) 0 (tdiv-i64 (* lhs 65536) rhs)))
+                      ((fx= opk 4) (imin lhs rhs))
+                      (t (imax lhs rhs))))
+           (exp-cl (iclamp (tdiv-pos res 65536) -65536 65536)))
+      (and (fx>= in-b 1) (fx<= in-b 512)
+           (fx>= depth 0) (fx<= depth 8)
+           (fx>= nops 1) (fx<= nops 32)
+           (fx>= opk 0) (fx<= opk 5)
+           (fx>= lhs (fx- 0 b0)) (fx<= lhs b0)
+           (fx>= rhs (fx- 0 b1)) (fx<= rhs b1)
+           (fx>= res (fx- 0 bo)) (fx<= res bo)
+           (or (not (fx= opk 3)) (not (fx= rhs 0)))
+           (fx= res exp-res)
+           (fx= cl-px exp-cl)
+           (fx>= cl-px -65536) (fx<= cl-px 65536))))
+
+  (def- calc-root-bounds-ok? ((n i64) (q i64) (is-fs bool) (min-px i64) (max-px i64) (cl i64)) -> bool
+    (and (fx>= n 1) (fx<= n 512)
+         (fx>= min-px -65536) (fx<= max-px 65536) (fx<= min-px max-px)
+         (or (not is-fs) (and (fx= min-px 6) (fx= max-px 96)))
+         (fx>= q -34359738368) (fx<= q 34359738368)
+         (fx= cl (iclamp (tdiv-pos q 65536) min-px max-px))
+         (fx>= cl min-px) (fx<= cl max-px)))
+
   ;; Checked Q16 binary op executing Contract #74 (is-root = 0) at every reduction step with exact Int.tdiv semantics.
   (def- checked-math-op ((in-b i64) (depth i64) (ops i64) (opk i64)
                          (a ParseExpr) (b ParseExpr) (pos i64)) -> ParseExpr
@@ -176,7 +209,7 @@
                 (cl-px (iclamp raw-px -65536 65536)))
            (cond
              ((or (fx< res (fx- 0 ob)) (fx> res ob)) (mfail pos))
-             ((fx= (vs/sec-css-calc-v17-ok in-b depth nops 0 opk ldim rdim lhs rhs res odim 0 -65536 65536 cl-px) 1)
+             ((calc-op-bounds-ok? in-b depth nops opk ldim rdim lhs rhs res odim cl-px)
               (make-parseexpr t res odim nops pos))
              (t (mfail pos))))))))
 
@@ -301,7 +334,7 @@
             (fx< q -34359738368) (fx> q 34359738368))
       (CSS-MATH-NONE)
       (let ((cl (iclamp (tdiv-pos q 65536) min-px max-px)))
-        (if (fx= (vs/sec-css-calc-v17-ok n 0 0 1 0 1 1 q q q 1 (if is-fs 1 0) min-px max-px cl) 1)
+        (if (calc-root-bounds-ok? n q is-fs min-px max-px cl)
           cl (CSS-MATH-NONE)))))
 
   ;; Parse a plain (non-math-function) CSS length with overflow-safe saturation to [min-px, max-px].

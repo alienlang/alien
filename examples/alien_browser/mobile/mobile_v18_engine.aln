@@ -1,0 +1,68 @@
+;;; examples/alien_browser/mobile/mobile_v18_engine.aln -- Shared native AOT bridge over
+;;; AlienBrowser V18 pure modules (`web_v18`, `web_v18_paint`, `web_v18_bidi`, `web_v17`, `webauthn_v18`)
+;;; for Native Mobile V18 (`smoke_v18.c`). Compiled via `--lib --out-obj --caps none --strict-types`.
+
+(import browser.web_v17 :as w17)
+(import browser.web_v18 :as w18)
+(import browser.web_v18_paint :as p18)
+(import browser.web_v18_bidi :as bd18)
+(import browser.webauthn_v18 :as wa18)
+
+;; Evaluate circular per-corner border-radius normalization & Q16 SDF hit test (`#85`).
+(def ab-mobile-v18-rrect-hit ((bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)
+                              (px i64) (py i64)) -> i64
+  (let ((rr (w18/v18-norm-radii 0 0 bw bh tl tr br bl)))
+    (if (w18/v18-point-in-rrect-q16? rr (fxshl px 16) (fxshl py 16)) 1 0)))
+
+;; Verify fail-closed <= 8 ancestor rounded-clip stack (`#85`: depth 9 clips out everything).
+(def- push-n-clips ((st w18/ClipStackV18) (rr w18/RRectV18) (n i64)) -> w18/ClipStackV18
+  (if (fx<= n 0) st (push-n-clips (w18/v18-clip-stack-push st rr) rr (fx- n 1))))
+
+(def ab-mobile-v18-clip-depth-hit ((depth i64)) -> i64
+  (let* ((rr (w18/v18-norm-radii 0 0 100 100 10 10 10 10))
+         (st (push-n-clips (w18/v18-clip-stack-empty) rr depth)))
+    (if (w18/v18-clip-stack-hit? st (fxshl 50 16) (fxshl 50 16)) 1 0)))
+
+;; Compute DPR-scaled blur/shadow reach (`#89`, fail-closed -1 when > 96 px).
+(def ab-mobile-v18-composed-reach ((blur i64) (spread i64) (ox i64) (oy i64) (dpr-q4 i64)) -> i64
+  (p18/v18-composed-reach blur spread ox oy dpr-q4))
+
+;; Verify integral-row scroll shift reuse eligibility (`#89`).
+(def ab-mobile-v18-scroll-reuse ((old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64) (has-ov i64)) -> i64
+  (let ((sp (p18/v18-scroll-shift-plan t (not (fx= has-ov 0)) nil 0 old-sy new-sy dpr-q4 bh)))
+    (if (p18/scrollplanv18-reuse sp) (p18/scrollplanv18-copy-h sp) 0)))
+
+(def- utf8-3 ((b0 i64) (b1 i64) (b2 i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 3) b0) b1) b2)))
+
+;; Verify chrome Bidi_Control stripping removes Trojan Source RLO/PDF controls (`#86`).
+(def ab-mobile-v18-bidi-strip-len () -> i64
+  (let* ((rlo (utf8-3 226 128 174))
+         (pdf (utf8-3 226 128 172))
+         (spoof (cat "pay" rlo "moc.live" pdf ".com"))
+         (clean (bd18/v18-strip-chrome-bidi spoof)))
+    (len clean)))
+
+;; Verify WebAuthn V18 exact-host non-IP RP-ID + PSL + HTTPS + top-level enforcement (`#82`).
+(def ab-mobile-v18-rp-ok ((mode i64)) -> i64
+  (cond
+    ((fx= mode 0) (if (wa18/v18-webauthn-rp-id-ok? "app.example.com" "https://app.example.com" t) 1 0))
+    ((fx= mode 1) (if (wa18/v18-webauthn-rp-id-ok? "github.io" "https://alice.github.io" t) 1 0))
+    ((fx= mode 2) (if (wa18/v18-webauthn-rp-id-ok? "app.example.com" "http://app.example.com" t) 1 0))
+    ((fx= mode 3) (if (wa18/v18-webauthn-rp-id-ok? "1.2.3.4" "https://1.2.3.4" t) 1 0))
+    (t (if (wa18/v18-webauthn-rp-id-ok? "app.example.com" "https://app.example.com" nil) 1 0))))
+
+;; Preserve V17 CSS math parity in the same native AOT engine.
+(def ab-mobile-v18-eval-calc ((vw i64) (vh i64) (ref-px i64)) -> i64
+  (w17/v17-eval-css-len-px "calc(100% - 32px)" vw vh ref-px 16 16 nil -65536 65536))
+
+(export-c "ab_mobile_v18_rrect_hit" ab-mobile-v18-rrect-hit
+  ((bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64) (px i64) (py i64)) -> i64)
+(export-c "ab_mobile_v18_clip_depth_hit" ab-mobile-v18-clip-depth-hit ((depth i64)) -> i64)
+(export-c "ab_mobile_v18_composed_reach" ab-mobile-v18-composed-reach
+  ((blur i64) (spread i64) (ox i64) (oy i64) (dpr-q4 i64)) -> i64)
+(export-c "ab_mobile_v18_scroll_reuse" ab-mobile-v18-scroll-reuse
+  ((old-sy i64) (new-sy i64) (dpr-q4 i64) (bh i64) (has-ov i64)) -> i64)
+(export-c "ab_mobile_v18_bidi_strip_len" ab-mobile-v18-bidi-strip-len () -> i64)
+(export-c "ab_mobile_v18_rp_ok" ab-mobile-v18-rp-ok ((mode i64)) -> i64)
+(export-c "ab_mobile_v18_eval_calc" ab-mobile-v18-eval-calc ((vw i64) (vh i64) (ref-px i64)) -> i64)

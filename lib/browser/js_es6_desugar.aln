@@ -1,0 +1,265 @@
+;;; lib/browser/js_es6_desugar.aln -- Bounded Pure ES6 Source Preprocessor for AlienBrowser V18 JS-DOM
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero `js_vm` import (leaf of acyclic JS-DOM DAG).
+;;; Desugars template literals (preserving JS backslash escapes and skipping `//` + `/* */` comments),
+;;; simple arrow functions (`x => expr`, `(a,b) => expr`), and `for (const x of arr)` loops (recursively
+;;; desugaring iterable expressions) under strict byte (131,072 B) and nesting depth (32) bounds.
+
+(module browser.js_es6_desugar
+  (export V18-ES6-MAX-IN V18-ES6-MAX-OUT V18-ES6-MAX-DEPTH
+          v18-es6-desugar)
+
+  (import result :as res)
+
+  (def V18-ES6-MAX-IN () -> i64 65536)
+  (def V18-ES6-MAX-OUT () -> i64 131072)
+  (def V18-ES6-MAX-DEPTH () -> i64 32)
+
+  (def- ident-ch? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+
+  (def- ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws? (byte s i))) (skip-ws s (fx+ i 1) n) i))
+
+  (def- skip-line-comment ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 10)) i (skip-line-comment s (fx+ i 1) n)))
+
+  (def- skip-block-comment ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((and (fx= (byte s i) 42) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47)) (fx+ i 2))
+      (t (skip-block-comment s (fx+ i 1) n))))
+
+  ;; Emit template text chunk inside JS double quotes while honoring JS backslash escapes (`\n`, `\t`, `\` -> `` ` ``, `\$` -> `$`).
+  (def- push-tpl-text! ((sb !strbuf) (s str) (i i64) (end i64) (cap i64)) -> !strbuf
+    (if (or (fx>= i end) (fx>= (strbuf-len sb) cap))
+      sb
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 92) (fx< (fx+ i 1) end))
+           (let ((nx (byte s (fx+ i 1))))
+             (cond
+               ((or (fx= nx 96) (fx= nx 36))
+                (push-tpl-text! (strbuf-push-byte! sb nx) s (fx+ i 2) end cap))
+               (t
+                (push-tpl-text! (strbuf-push-byte! (strbuf-push-byte! sb 92) nx) s (fx+ i 2) end cap)))))
+          ((fx= b 34) (push-tpl-text! (strbuf-push-str! sb "\\\"") s (fx+ i 1) end cap))
+          ((fx= b 92) (push-tpl-text! (strbuf-push-str! sb "\\\\") s (fx+ i 1) end cap))
+          ((fx= b 10) (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i 1) end cap))
+          ((fx= b 13) (push-tpl-text! (strbuf-push-str! sb "\\r") s (fx+ i 1) end cap))
+          (t (push-tpl-text! (strbuf-push-byte! sb b) s (fx+ i 1) end cap))))))
+
+  (def- skip-quoted ((s str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (skip-quoted s (fx+ i 2) n q))
+          ((fx= b q) (fx+ i 1))
+          (t (skip-quoted s (fx+ i 1) n q))))))
+
+  ;; Find matching `}` for a `${ ... }` template expression, honoring nested `{}` and quotes.
+  (def- find-tpl-expr-end ((s str) (i i64) (n i64) (br i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx= b 125) (fx= br 0)) i)
+          ((fx= b 123) (find-tpl-expr-end s (fx+ i 1) n (fx+ br 1)))
+          ((fx= b 125) (find-tpl-expr-end s (fx+ i 1) n (fx- br 1)))
+          ((or (fx= b 34) (fx= b 39))
+           (find-tpl-expr-end s (skip-quoted s (fx+ i 1) n b) n br))
+          (t (find-tpl-expr-end s (fx+ i 1) n br))))))
+
+  ;; True if expression contains any operator with lower precedence than `+` or binary ops needing grouping.
+  (def- expr-needs-parens? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte s i)))
+        (if (or (fx= b 43) (fx= b 45) (fx= b 63) (fx= b 58) (fx= b 60) (fx= b 62)
+                (fx= b 61) (fx= b 38) (fx= b 124) (fx= b 94) (fx= b 44))
+          t
+          (expr-needs-parens? s (fx+ i 1) n)))))
+
+  ;; Desugar template literal starting at byte `i` (one past opening backtick) until closing backtick.
+  (def- desugar-tpl-go ((s str) (i i64) (n i64) (seg-st i64) (first bool) (dep i64) (cap i64) (sb !strbuf))
+      -> (pair i64 str)
+    (cond
+      ((or (fx>= i n) (fx>= (strbuf-len sb) cap)) (cons -1 ""))
+      ((fx= (byte s i) 92)
+       (if (fx< (fx+ i 1) n)
+         (desugar-tpl-go s (fx+ i 2) n seg-st first dep cap sb)
+         (cons -1 "")))
+      ((fx= (byte s i) 96)
+       (if (and (not first) (fx= seg-st i))
+         (cons (fx+ i 1) (strbuf-to-str sb))
+         (let* (((b1 !strbuf) (if first sb (strbuf-push-str! sb "+")))
+                ((b2 !strbuf) (strbuf-push-byte! b1 34))
+                ((b3 !strbuf) (push-tpl-text! b2 s seg-st i cap))
+                ((b4 !strbuf) (strbuf-push-byte! b3 34)))
+           (cons (fx+ i 1) (strbuf-to-str b4)))))
+      ((and (fx= (byte s i) 36) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 123))
+       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0)))
+         (if (or (fx< ex-end 0) (fx>= dep (V18-ES6-MAX-DEPTH)))
+           (cons -1 "")
+           (let* ((has-lit (or first (fx> i seg-st)))
+                  ((b1 !strbuf) (if (and (not first) has-lit) (strbuf-push-str! sb "+") sb))
+                  ((b2 !strbuf) (if has-lit (strbuf-push-byte! b1 34) b1))
+                  ((b3 !strbuf) (if has-lit (push-tpl-text! b2 s seg-st i cap) b2))
+                  ((b4 !strbuf) (if has-lit (strbuf-push-str! b3 "\"+") (strbuf-push-str! b3 "+")))
+                  (inner (desugar-pass (sub s (fx+ i 2) ex-end) (fx+ dep 1) cap)))
+             (match inner
+               ((res/Err _) (cons -1 ""))
+               ((res/Ok sub-js)
+                (let* ((needs-p (expr-needs-parens? sub-js 0 (len sub-js)))
+                       ((b5 !strbuf) (if needs-p
+                                       (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! b4 40) sub-js) ")")
+                                       (strbuf-push-str! b4 sub-js))))
+                  (desugar-tpl-go s (fx+ ex-end 1) n (fx+ ex-end 1) nil dep cap b5))))))))
+      (t (desugar-tpl-go s (fx+ i 1) n seg-st first dep cap sb))))
+
+  ;; Find end of expression body for an expression arrow `=> expr` (stops at `,`, `;`, `)`, `]`, `}`, newline at depth 0).
+  (def- find-arrow-expr-end ((s str) (i i64) (n i64) (p i64) (b i64) (k i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 34) (fx= c 39))
+           (find-arrow-expr-end s (skip-quoted s (fx+ i 1) n c) n p b k))
+          ((fx= c 40) (find-arrow-expr-end s (fx+ i 1) n (fx+ p 1) b k))
+          ((fx= c 41) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n (if (fx> p 0) (fx- p 1) 0) b k)))
+          ((fx= c 91) (find-arrow-expr-end s (fx+ i 1) n p (fx+ b 1) k))
+          ((fx= c 93) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p (if (fx> b 0) (fx- b 1) 0) k)))
+          ((fx= c 123) (find-arrow-expr-end s (fx+ i 1) n p b (fx+ k 1)))
+          ((fx= c 125) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p b (if (fx> k 0) (fx- k 1) 0))))
+          ((and (fx= p 0) (fx= b 0) (fx= k 0) (or (fx= c 44) (fx= c 59) (fx= c 10))) i)
+          (t (find-arrow-expr-end s (fx+ i 1) n p b k))))))
+
+  ;; Find closing `)` for a parenthesized parameter list `(a, b)`, returning -1 if non-param tokens appear.
+  (def- match-arrow-params ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 41) i)
+          ((or (ident-ch? c) (ws? c) (fx= c 44)) (match-arrow-params s (fx+ i 1) n))
+          (t -1)))))
+
+  (def- ident-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ident-ch? (byte s i))) (ident-end s (fx+ i 1) n) i))
+
+  (def- at-arrow? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< (fx+ i 1) n) (fx= (byte s i) 61) (fx= (byte s (fx+ i 1)) 62)))
+
+  (def- emit-arrow ((s str) (params str) (after-arr i64) (n i64) (dep i64) (cap i64))
+      -> (pair i64 str)
+    (let ((b0 (skip-ws s after-arr n)))
+      (if (fx>= b0 n)
+        (cons -1 "")
+        (if (fx= (byte s b0) 123)
+          (cons b0 (cat "function(" params ") "))
+          (let ((eend (find-arrow-expr-end s b0 n 0 0 0)))
+            (match (desugar-pass (sub s b0 eend) (fx+ dep 1) cap)
+              ((res/Err _) (cons -1 ""))
+              ((res/Ok body-js)
+               (cons eend (cat "function(" params "){return " body-js ";}")))))))))
+
+  ;; Check `for (const|let|var <id> of <expr>) {` at index `i`, recursively desugaring `<expr>`.
+  (def- try-for-of ((s str) (i i64) (n i64) (idx i64) (dep i64) (cap i64)) -> (pair i64 str)
+    (if (not (and (fx< (fx+ i 4) n) (string-eq-at s i "for") (not (ident-ch? (byte s (fx+ i 3))))))
+      (cons -1 "")
+      (let ((p0 (skip-ws s (fx+ i 3) n)))
+        (if (or (fx>= p0 n) (not (fx= (byte s p0) 40)))
+          (cons -1 "")
+          (let* ((k0 (skip-ws s (fx+ p0 1) n))
+                 (k1 (ident-end s k0 n))
+                 (kw (sub s k0 k1)))
+            (if (not (or (equal kw "const") (equal kw "let") (equal kw "var")))
+              (cons -1 "")
+              (let* ((v0 (skip-ws s k1 n))
+                     (v1 (ident-end s v0 n))
+                     (vn (sub s v0 v1))
+                     (o0 (skip-ws s v1 n)))
+                (if (not (and (fx> (len vn) 0) (fx< (fx+ o0 2) n) (string-eq-at s o0 "of")
+                              (not (ident-ch? (byte s (fx+ o0 2))))))
+                  (cons -1 "")
+                  (let* ((e0 (skip-ws s (fx+ o0 2) n))
+                         (cp (find-arrow-expr-end s e0 n 0 0 0))
+                         (lb (if (and (fx< cp n) (fx= (byte s cp) 41)) (skip-ws s (fx+ cp 1) n) -1)))
+                    (if (or (fx< lb 0) (fx>= lb n) (not (fx= (byte s lb) 123)))
+                      (cons -1 "")
+                      (match (desugar-pass (sub s e0 cp) (fx+ dep 1) cap)
+                        ((res/Err _) (cons -1 ""))
+                        ((res/Ok arr-expr)
+                         (let ((iv (cat "__v18i" (str idx)))
+                               (av (cat "__v18a" (str idx))))
+                           (cons (fx+ lb 1)
+                                 (cat "for(var " iv "=0," av "=(" arr-expr ");" iv "<" av ".length;" iv "++){var " vn "=" av "[" iv "];")))))))))))))))
+
+  (def- scan-go ((s str) (i i64) (n i64) (dep i64) (cap i64) (for-id i64) (sb !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx> (strbuf-len sb) cap) (res/Err "ES6 desugar output exceeds 128 KiB cap"))
+      ((fx>= i n) (res/Ok (strbuf-to-str sb)))
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ;; Skip single-line `//...` comments so apostrophes/backticks never corrupt lexing.
+           ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+            (let ((ni (skip-line-comment s (fx+ i 2) n)))
+              (scan-go s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni)))))
+           ;; Skip block `/*...*/` comments cleanly (unterminated fails closed).
+           ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+            (let ((ni (skip-block-comment s (fx+ i 2) n)))
+              (if (fx< ni 0)
+                (res/Err "unterminated block comment")
+                (scan-go s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni))))))
+           ;; Preserve single- and double-quoted strings verbatim.
+           ((or (fx= b 34) (fx= b 39))
+            (let ((ni (skip-quoted s (fx+ i 1) n b)))
+              (scan-go s ni n dep cap for-id (strbuf-push-str! sb (sub s i ni)))))
+           ;; Template literal: `` `...` ``
+           ((fx= b 96)
+            (let ((r (desugar-tpl-go s (fx+ i 1) n (fx+ i 1) t dep cap (strbuf-new 64))))
+              (if (fx< (car r) 0)
+                (res/Err "unterminated or over-nested template literal")
+                (let* ((out (cdr r))
+                       (nxt-i (car r))
+                       (follow-dot (and (fx< nxt-i n) (or (fx= (byte s nxt-i) 46) (fx= (byte s nxt-i) 91))))
+                       (wrap? (and follow-dot (fx>= (bytes-find-byte out 0 43) 0))))
+                  (scan-go s nxt-i n dep cap for-id
+                    (strbuf-push-str! sb (if wrap? (cat "(" out ")") out)))))))
+           ;; Parenthesized arrow `(a, b) => ...`
+           ((fx= b 40)
+            (let* ((rp (match-arrow-params s (fx+ i 1) n))
+                   (ar (if (fx>= rp 0) (skip-ws s (fx+ rp 1) n) -1)))
+              (if (and (fx>= ar 0) (at-arrow? s ar n))
+                (let ((r (emit-arrow s (sub s (fx+ i 1) rp) (fx+ ar 2) n dep cap)))
+                  (if (fx< (car r) 0) (res/Err "invalid arrow function body")
+                    (scan-go s (car r) n dep cap for-id (strbuf-push-str! sb (cdr r)))))
+                (scan-go s (fx+ i 1) n dep cap for-id (strbuf-push-byte! sb b)))))
+           ;; Identifier: check `for (... of ...)` or single-param arrow `x => ...`
+           ((ident-ch? b)
+            (let ((fo (if (fx= b 102) (try-for-of s i n for-id dep cap) (cons -1 ""))))
+              (if (fx>= (car fo) 0)
+                (scan-go s (car fo) n dep cap (fx+ for-id 1) (strbuf-push-str! sb (cdr fo)))
+                (let* ((ie (ident-end s i n))
+                       (ar (skip-ws s ie n))
+                       (id (sub s i ie)))
+                  (if (and (at-arrow? s ar n) (not (equal id "return")) (not (equal id "case")))
+                    (let ((r (emit-arrow s id (fx+ ar 2) n dep cap)))
+                      (if (fx< (car r) 0) (res/Err "invalid single-arg arrow body")
+                        (scan-go s (car r) n dep cap for-id (strbuf-push-str! sb (cdr r)))))
+                    (scan-go s ie n dep cap for-id (strbuf-push-str! sb id)))))))
+           (t (scan-go s (fx+ i 1) n dep cap for-id (strbuf-push-byte! sb b))))))))
+
+  (def- desugar-pass ((s str) (dep i64) (cap i64)) -> (res/Result str str)
+    (cond
+      ((fx> dep (V18-ES6-MAX-DEPTH)) (res/Err "ES6 desugar depth exceeded"))
+      ((fx> (len s) (V18-ES6-MAX-IN)) (res/Err "ES6 input exceeds 64 KiB cap"))
+      (t (scan-go s 0 (len s) dep cap 0 (strbuf-new (fx+ (len s) 32))))))
+
+  ;; Desugar bounded ES6 source into ES5-compatible Alien JS-VM source (fail-closed on cap/depth overflow).
+  (def v18-es6-desugar ((src str)) -> (res/Result str str)
+    (desugar-pass src 0 (V18-ES6-MAX-OUT))))

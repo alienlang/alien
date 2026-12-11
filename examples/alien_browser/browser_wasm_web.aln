@@ -15,7 +15,7 @@
 (import browser.glyph_atlas :as ga)
 (import ttf :as ttf)
 (import browser.web_engine_core :as we)
-(import browser.web_media_core :as wm)
+(import browser.web_media_cold :as wm)
 (import browser.web_style :as ws)
 (import browser.web_paint_v11 :as wp)
 (import browser.web_v12 :as w12)
@@ -23,6 +23,7 @@
 (import browser.web_v16_sel :as w16)
 (import browser.web_v17 :as w17)
 (import browser.web_live_v17 :as wl17)
+(import browser.web_v18_bidi :as bd18)
 
 ;; Quote string as JSON using zero-dep wm/web-json-escape (removes 22 KB lib/json from cold Wasm).
 (def- qstr ((s str)) -> str
@@ -34,13 +35,6 @@
     (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
       (fx- -1 n)
       (progn (ffi-write-bytes out-buf out-cap s) n))))
-
-;; Copy RGBA pixel bytes straight into the caller buffer (no intermediate string); same `-1 - len` protocol.
-(def- write-out-px ((v u8-vec) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (let ((n (u8-vec-len v)))
-    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
-      (fx- -1 n)
-      (progn (ffi-write-bytes out-buf out-cap v) n))))
 
 ;; Audit a raw URL string against sec_url (SSRF, RFC 4291 IPv6, RFC 3492 Punycode homographs, scheme allowlist).
 (def browser-audit-url-json ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -63,7 +57,7 @@
 (def browser-web-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
     -1
-    (write-out "{\"ok\":true,\"version\":\"17.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":751,\"security_assertions\":1335,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"css_v17\":true,\"presented_frame\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
+    (write-out "{\"ok\":true,\"version\":\"18.0\",\"domains\":20,\"objects\":47,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"lean4_theorems\":850,\"lean4_theorems_total\":871,\"security_assertions\":1585,\"wasm_tier\":\"4-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"css_v16\":true,\"css_v17\":true,\"css_v18\":true,\"bidi_v18\":true,\"js_sched_v18\":true,\"webauthn_v18\":true,\"imgdec_sandbox_64m\":true,\"atomic_present_v18\":true,\"presented_frame\":true,\"canvas2d_cap\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true}"
                out-buf out-cap)))
 
 (export-c "browser_audit_url_json" browser-audit-url-json
@@ -122,7 +116,9 @@
   (font-gen i64)
   (content-rev i64)
   (next-fid i64)
-  (pframe wl17/PresentedFrame))
+  (pframe wl17/PresentedFrame)
+  (prep-fid i64)
+  (staged-pf wl17/PresentedFrame))
 
 (def- bwstate-f0 ((st BwState)) -> (? ttf/TtfFont) (bwfonts-f0 (bwstate-fonts st)))
 (def- bwstate-a0 ((st BwState)) -> (? ga/GlyphAtlas) (bwfonts-a0 (bwstate-fonts st)))
@@ -178,7 +174,7 @@
 
 (def- bw-empty () -> BwState
   (make-bwstate (make-bwfonts nil nil nil nil nil nil nil nil nil) nil t 0 0 (make-bwframe 0 0 0 0 0 0 -1) (sub-empty "") 0
-    (make-bwrealmfence 0 0 0 nil) (map) (map) 0 0 0 (wl17/empty-presented-frame)))
+    (make-bwrealmfence 0 0 0 nil) (map) (map) 0 0 0 (wl17/empty-presented-frame) 0 (wl17/empty-presented-frame)))
 
 (def- bw-state () -> BwState !ffi
   (let ((st (ffi-state-get))) (if (null st) (bw-empty) st)))
@@ -186,7 +182,12 @@
 (def- bw-upd ((st BwState) (ft BwFonts) (pg (? we/WebPage)) (dk bool) (ld i64) (gn i64) (fb BwFrame)
               (sb BwSub) (pgn i64) (fc BwRealmFence) (cvs (map i64 pt/BitmapAsset))
               (pw (map str BwPwdEntry)) (fgn i64) (crev i64) (nfid i64) (pf wl17/PresentedFrame)) -> BwState
-  (make-bwstate ft pg dk ld gn fb sb pgn fc cvs pw fgn crev nfid pf))
+  (make-bwstate ft pg dk ld gn fb sb pgn fc cvs pw fgn crev nfid pf 0 (wl17/empty-presented-frame)))
+
+(def- bw-with-stage ((st BwState) (pf wl17/PresentedFrame) (pfid i64) (spf wl17/PresentedFrame)) -> BwState
+  (make-bwstate (bwstate-fonts st) (bwstate-page st) (bwstate-dark st) (bwstate-loads st) (bwstate-gen st)
+    (bwstate-fb st) (bwstate-sub st) (bwstate-parse-gen st) (bwstate-fence st) (bwstate-canvases st)
+    (bwstate-pwd-ephem st) (bwstate-font-gen st) (bwstate-content-rev st) (bwstate-next-fid st) pf pfid spf))
 
 ;; Update cached page: ALWAYS invalidates stale PresentedFrame (`complete = nil`) and increments content-rev when page changes.
 ;; For same-document updates (`bump = 0`), retains saved inner scroll-offsets on the invalidated frame so keystrokes don't reset scroll.
@@ -750,10 +751,30 @@
           (make-bwsub (bwsub-url sb) (bwsub-raw-html sb) (bwsub-ext-css sb) (bwsub-css-count sb) (bwsub-css-bytes sb)
             (bwsub-css-urls sb) (bwsub-imgs sb) (bwsub-img-count sb) (bwsub-img-px sb) fvs1 (bwsub-focus-ctl sb) nil))))))
 
+;; Shared click execution + JSON formatting used by both legacy CSS-px and V17/V18 frame-bound device-pixel click.
+(def- exec-click-out ((st BwState) (pg we/WebPage) (x i64) (y i64) (sy i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let* ((fvs-click (click-fvs-prepare pg x y sy (bwsub-form-vals (bwstate-sub st))))
+         (r (click-page st pg x y sy fvs-click))
+         (pg1 (at r 0))
+         (changed (at r 3))
+         (kind (click-kind pg x (fx+ y sy) (at r 1) changed))
+         (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
+         (js (cat "{\"ok\":true,\"nav_url\":" (qstr (at r 1))
+                  ",\"hit_id\":" (qstr (at r 2))
+                  ",\"changed\":" (if changed "true" "false")
+                  ",\"needs_js\":" (if (at r 4) "true" "false")
+                  ",\"title\":" (qstr (we/webpage-title pg1))
+                  ",\"content_h\":" (str (we/webpage-content-h pg1))
+                  ",\"kind\":" (qstr kind)
+                  ",\"info\":" (we/web-click-info-json-vp info-pg x y sy) "}")))
+    (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
+      (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
+                                  (reconcile-click-sub (bwstate-sub st) pg1 kind (at r 2))))
+      nil)
+    (write-out js out-buf out-cap)))
+
 ;; Dispatch a click (CSS px) on the cached page: follows links, runs sandboxed JS handlers, and commits the
-;; updated WebPage when the DOM changed. Returns JSON `{ok, nav_url, hit_id, changed, title, content_h, kind, info}`
-;; where `info` is the engine's control/link hit-test (`we/web-click-info-json`, page coordinates). When the JSON
-;; does not fit the host buffer nothing is committed, so the host retrying with a larger buffer clicks once.
+;; updated WebPage when the DOM changed.
 (def browser-web-click-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((st0 (bw-state))
          (pg (if (fx< out-cap 0) nil (cur-page st0)))
@@ -761,29 +782,7 @@
     (cond
       ((fx< out-cap 0) -1)
       ((null pg) (write-out "{\"ok\":false,\"error\":\"no page loaded\"}" out-buf out-cap))
-      (t
-       (let* ((x (clampi x-px -65536 65536))
-              (y (clampi y-px -65536 65536))
-              (sy (clampi scroll-y 0 1073741824))
-              (fvs-click (click-fvs-prepare pg x y sy (bwsub-form-vals (bwstate-sub st))))
-              (r (click-page st pg x y sy fvs-click))
-              (pg1 (at r 0))
-              (changed (at r 3))
-              (kind (click-kind pg x (fx+ y sy) (at r 1) changed))
-              (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
-              (js (cat "{\"ok\":true,\"nav_url\":" (qstr (at r 1))
-                       ",\"hit_id\":" (qstr (at r 2))
-                       ",\"changed\":" (if changed "true" "false")
-                       ",\"needs_js\":" (if (at r 4) "true" "false")
-                       ",\"title\":" (qstr (we/webpage-title pg1))
-                       ",\"content_h\":" (str (we/webpage-content-h pg1))
-                       ",\"kind\":" (qstr kind)
-                       ",\"info\":" (we/web-click-info-json-vp info-pg x y sy) "}")))
-         (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
-           (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
-                                       (reconcile-click-sub (bwstate-sub st) pg1 kind (at r 2))))
-           nil)
-         (write-out js out-buf out-cap))))))
+      (t (exec-click-out st pg (clampi x-px -65536 65536) (clampi y-px -65536 65536) (clampi scroll-y 0 1073741824) out-buf out-cap)))))
 
 ;; Hit-test a hover position (CSS px) on the cached page -> JSON `{href, interactive}` (read-only).
 (def browser-web-hover-json ((x-px i64) (y-px i64) (scroll-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -952,15 +951,79 @@
                                             (fx+ base-px new-px))))
            0))))))
 
-;; Return inline `data:image/*` img srcs and `<svg>...</svg>` payloads from the current raw HTML as JSON
-;; so the shell can lazily decode them in `alien_browser_media.wasm` and inject pixels via `browser_web_put_image_rgba`.
-(def browser-web-inline-media-json ((out-ptr any) (out-cap i64)) -> i64 !ffi
-  (if (fx< out-cap 0)
+;; Diet Wave 8 cold inline-media detector: returns 1 if current raw HTML contains >= 1 admitted
+;; `data:image/*` (<= 256 KiB) or `<svg>`, else 0. Full SVG XML serialization lives strictly in lazy
+;; `alien_browser_imgdec.wasm` / `alien_browser_media.wasm` so cold `alien_browser_web.wasm` drops `web_media_core`.
+(def browser-web-has-inline-media () -> i64 !ffi
+  (let ((raw (bwsub-raw-html (bwstate-sub (bw-state)))))
+    (if (and (fx> (len raw) 0) (wm/web-h5-has-inline-media? raw)) 1 0)))
+
+;; V18 stable parsed-document revision (`parse_gen`) used by lazy inline-media commits (does not churn on subresource relayouts).
+(def browser-web-dom-tree-rev () -> i64 !ffi
+  (bwstate-parse-gen (bw-state)))
+
+;; V18 TRUE two-phase atomic host+renderer PresentedFrame commit gates (`#90`):
+;; 1. `browser_web_prepare_commit_frame(fid)` moves live `pframe` -> `staged-pf` and sets live `pframe` NON-INTERACTIVE
+;;    (`empty-presented-frame`) while host `putImageData` is in flight (blocks all dev-px clicks/hovers mid-blit!).
+;; 2. `browser_web_finalize_commit_frame(fid)` requires `fid == prep-fid` (cannot succeed without prior prepare!) and
+;;    promotes `staged-pf` -> live interactive `pframe`.
+;; 3. `browser_web_abort_frame(fid)` requires exact positive `fid` matching `prep-fid` or live `pframe` (no `fid<=0` wildcard),
+;;    discards `staged-pf` and clears live `pframe` to non-interactive fail-closed state.
+(def browser-web-prepare-commit-frame ((fid i64)) -> i64 !ffi
+  (let* ((st (bw-state)) (pf (bwstate-pframe st)))
+    (if (and (fx> fid 0) (wl17/pf-interactive? pf) (fx= fid (wl17/presentedframe-frame-id pf)))
+      (progn (ffi-state-set (bw-with-stage st (wl17/empty-presented-frame) fid pf)) 1)
+      0)))
+
+(def browser-web-finalize-commit-frame ((fid i64)) -> i64 !ffi
+  (let* ((st (bw-state)) (spf (bwstate-staged-pf st)))
+    (if (and (fx> fid 0) (fx= fid (bwstate-prep-fid st)) (wl17/pf-interactive? spf)
+             (fx= fid (wl17/presentedframe-frame-id spf)))
+      (progn (ffi-state-set (bw-with-stage st spf 0 (wl17/empty-presented-frame))) 1)
+      0)))
+
+(def browser-web-abort-frame ((fid i64)) -> i64 !ffi
+  (let* ((st (bw-state)) (pf (bwstate-pframe st)) (pfid (bwstate-prep-fid st)))
+    (if (and (fx> fid 0) (or (fx= fid pfid) (fx= fid (wl17/presentedframe-frame-id pf))))
+      (progn (ffi-state-set (bw-with-stage st (wl17/empty-presented-frame) 0 (wl17/empty-presented-frame))) 1)
+      0)))
+
+;; Strip Unicode Bidi_Control characters from untrusted chrome display text (URL/title/prompt).
+(def browser-web-bidi-strip ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 0) (fx> in-len 8192) (fx< out-cap 0) (and (fx> in-len 0) (ffi-ptr-null? in-ptr)))
     -1
-    (let ((raw (bwsub-raw-html (bwstate-sub (bw-state)))))
-      (if (fx= (len raw) 0)
-        (write-out "[]" out-ptr out-cap)
-        (write-out (wm/web-h5-inline-media-json raw 32) out-ptr out-cap)))))
+    (with-arena
+      (let ((raw (if (fx= in-len 0) "" (ffi-read-str in-ptr in-len))))
+        (write-out (bd18/v18-strip-chrome-bidi raw) out-buf out-cap)))))
+
+;; Stage non-password saved form control values bound strictly to `exp-parse-gen` (blocks navigation race injection,
+;; caps values at 8192 B, and rejects `p:` password keys).
+(def browser-web-stage-form-restore-json ((exp-parse-gen i64) (in-ptr any) (in-len i64)) -> i64 !ffi
+  (let ((st (bw-state)))
+    (if (or (fx<= exp-parse-gen 0) (not (fx= exp-parse-gen (bwstate-parse-gen st)))
+            (fx<= in-len 0) (fx> in-len 65536) (ffi-ptr-null? in-ptr))
+      -1
+      (let* ((sb (bwstate-sub st))
+             (raw (ffi-read-str in-ptr in-len))
+             (env (if (json-depth-ok-v13? raw 0 (len raw) 0 8 nil nil) (parse-js-state-env raw) (env-err))))
+        (if (not (jsstateenv-ok env))
+          -1
+          (let* ((fvs0 (bwsub-form-vals sb))
+                 (add (jsstateenv-st env))
+                 (ks (map-keys add))
+                 (fvs1 (merge-safe-form-vals ks add fvs0 0)))
+            (ffi-state-set (bw-with-sub st (sub-with-form sb fvs1 (bwsub-focus-ctl sb))))
+            (len ks)))))))
+
+(def- merge-safe-form-vals ((ks (list str)) (src (map str str)) (dst (map str str)) (cnt i64)) -> (map str str)
+  (if (or (null ks) (fx>= cnt 128))
+    dst
+    (let* ((k (car ks)) (v (get src k)))
+      (if (or (fx= (len k) 0) (fx> (len k) 256) (fx> (len v) 8192)
+              (and (fx>= (len k) 2) (equal (sub k 0 2) "p:"))
+              (fx= (byte k 0) 0))
+        (merge-safe-form-vals (cdr ks) src dst cnt)
+        (merge-safe-form-vals (cdr ks) src (put dst k v) (fx+ cnt 1))))))
 
 ;; V12/V17 bounded live Find-in-Page (`#79`: query <= 128 B, password-excluded, tagged with content_rev & frame_id).
 (def browser-web-find-v12-json ((q-ptr any) (q-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -1320,8 +1383,21 @@
 (export-c "browser_web_put_image_rgba" browser-web-put-image-rgba
   ((url-ptr c-ptr) (url-len i64) (w i64) (h i64) (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
 
-(export-c "browser_web_inline_media_json" browser-web-inline-media-json
-  ((out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "browser_web_has_inline_media" browser-web-has-inline-media () -> i64)
+
+(export-c "browser_web_dom_tree_rev" browser-web-dom-tree-rev () -> i64)
+
+(export-c "browser_web_prepare_commit_frame" browser-web-prepare-commit-frame ((fid i64)) -> i64)
+
+(export-c "browser_web_finalize_commit_frame" browser-web-finalize-commit-frame ((fid i64)) -> i64)
+
+(export-c "browser_web_abort_frame" browser-web-abort-frame ((fid i64)) -> i64)
+
+(export-c "browser_web_bidi_strip" browser-web-bidi-strip
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_web_stage_form_restore_json" browser-web-stage-form-restore-json
+  ((exp-parse-gen i64) (in-ptr c-ptr) (in-len i64)) -> i64)
 
 (export-c "browser_web_find_v12_json" browser-web-find-v12-json
   ((q-ptr c-ptr) (q-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
@@ -1973,26 +2049,8 @@
                              (qstr (we/webpage-title pg)) ",\"content_h\":" (str (we/webpage-content-h pg))
                              ",\"kind\":\"none\",\"info\":{}}") out-buf out-cap)
              (let* ((vp (wl17/presentedframe-vp pf)) (dq (w17/viewportdesc-eff-dpr-q4 vp))
-                    (cx (fx/ (fx* (fx+ (fx* ix 2) 1) 8) dq)) (cy (fx/ (fx* (fx+ (fx* iy 2) 1) 8) dq))
-                    (sy (wl17/presentedframe-root-sy pf))
-                    (fvs-click (click-fvs-prepare pg cx cy sy (bwsub-form-vals (bwstate-sub st))))
-                    (r (click-page st pg cx cy sy fvs-click))
-                    (pg1 (at r 0)) (changed (at r 3))
-                    (kind (click-kind pg cx (fx+ cy sy) (at r 1) changed))
-                    (info-pg (if (and changed (or (equal kind "summary") (equal kind "select"))) pg1 pg))
-                    (js (cat "{\"ok\":true,\"nav_url\":" (qstr (at r 1))
-                             ",\"hit_id\":" (qstr (at r 2))
-                             ",\"changed\":" (if changed "true" "false")
-                             ",\"needs_js\":" (if (at r 4) "true" "false")
-                             ",\"title\":" (qstr (we/webpage-title pg1))
-                             ",\"content_h\":" (str (we/webpage-content-h pg1))
-                             ",\"kind\":" (qstr kind)
-                             ",\"info\":" (we/web-click-info-json-vp info-pg cx cy sy) "}")))
-               (if (and changed (not (ffi-ptr-null? out-buf)) (fx>= out-cap (len js)))
-                 (ffi-state-set (bw-with-sub (bw-with-page st pg1 (bwstate-dark st) 0)
-                                             (reconcile-click-sub (bwstate-sub st) pg1 kind (at r 2))))
-                 nil)
-               (write-out js out-buf out-cap)))))))))
+                    (cx (fx/ (fx* (fx+ (fx* ix 2) 1) 8) dq)) (cy (fx/ (fx* (fx+ (fx* iy 2) 1) 8) dq)))
+               (exec-click-out st pg cx cy (wl17/presentedframe-root-sy pf) out-buf out-cap)))))))))
 
 ;; Frame-bound device-pixel hover routed strictly through authoritative `PresentedFrame` (`wl17/pf-hit-dev-box` at Q16 precision).
 (def browser-web-hover-dev-json ((exp-fid i64) (ix i64) (iy i64) (out-buf any) (out-cap i64)) -> i64 !ffi

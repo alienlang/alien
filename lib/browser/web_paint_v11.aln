@@ -33,7 +33,7 @@
   (import browser.legacy_parse :as lh)
   (import browser.web_style :as ws)
   (import browser.css_core :as css)
-  (import browser.web_media_core :as wm)
+  (import browser.web_media_cold :as wm)
   (import browser.web_v12 :as w12)
   (import browser.web_v13 :as w13)
   (import browser.web_v15 :as w15)
@@ -681,7 +681,7 @@
              (acc1 (cond
                      ((equal tg "img")
                       (let* ((src (ws/trim (get-or attrs "src" ""))) (sl (len src)))
-                        (if (and (fx>= sl 11) (fx<= sl 524288) (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/"))
+                        (if (and (fx>= sl 11) (fx<= sl (wm/WEB-INLINE-DATA-URI-CAP)) (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/"))
                           (let ((dk (cat "idata:" (str di0))))
                             (cond
                               ((has m dk) (make-preimgacc (if (has m src) m (put m src (get m dk))) c0 p0 at1 si0 (fx+ di0 1)))

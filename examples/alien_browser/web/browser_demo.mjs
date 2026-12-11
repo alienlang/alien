@@ -14,7 +14,82 @@ const MAX_WAV_BYTES = 8 * 1024 * 1024;
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "17.0";
+const ASSET_VER = "18.0";
+
+// Pure V18 complete Unicode Bidi_Control stripper for trusted chrome text (Contract #86 / Trojan Source defense).
+const V18_BIDI_CTL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+export function stripChromeBidi(s) {
+  return typeof s === "string" ? s.replace(V18_BIDI_CTL_RE, "") : "";
+}
+
+// Pure V18 page-input dispatch barrier (Contract #90): blocks input while host blit, resize, nav, or modal is active.
+export function canDispatchPageInput(state) {
+  if (!state) return false;
+  return Boolean(
+    state.hasFrame &&
+    state.frameInteractive !== false &&
+    (state.presentedFrameId | 0) > 0 &&
+    !state.blitInFlight &&
+    !state.resizeInFlight &&
+    !state.nav &&
+    !state.navPending &&
+    !state.modalOpen
+  );
+}
+
+// Validate Wasm binary memory ceiling: requires EXACTLY 1 declared memory with max <= maxPages and optional no-EH.
+export function validateWasmMemoryCeiling(buf, maxPages = 1024, requireNoEh = true) {
+  if (!buf || buf.byteLength < 8) return false;
+  const b = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  let p = 8, memCount = 0, memMax = -1, hasTag = false;
+  const u = () => { let r = 0, s = 0; while (p < b.length) { const c = b[p++]; r |= (c & 127) << s; if (!(c & 128)) return r; s += 7; } return -1; };
+  while (p < b.length) {
+    const id = b[p++], sz = u();
+    if (sz < 0 || p + sz > b.length) return false;
+    const end = p + sz;
+    if (id === 13) hasTag = true;
+    if (id === 5) {
+      const cnt = u();
+      memCount += cnt;
+      if (cnt === 1) { const fl = u(); u(); if (fl & 1) memMax = u(); }
+    }
+    p = end;
+  }
+  return memCount === 1 && memMax > 0 && memMax <= maxPages && (!requireNoEh || !hasTag);
+}
+
+// Pure V18 two-phase atomic host+renderer PresentedFrame commit helper (Contract #90):
+// prepare_commit_frame(fid) -> host blitFn() -> finalize_commit_frame(fid); aborts & fails closed on any error.
+export function atomicHostCommitFrame(wasmInst, fid, blitFn) {
+  const id = fid | 0;
+  const e = wasmInst && wasmInst.e;
+  const hasPrep = Boolean(e && typeof e.browser_web_prepare_commit_frame === "function");
+  const hasFin = Boolean(e && typeof e.browser_web_finalize_commit_frame === "function");
+  const hasAbort = Boolean(e && typeof e.browser_web_abort_frame === "function");
+  if (hasPrep && id > 0) {
+    let ok = 0;
+    try { ok = Number(e.browser_web_prepare_commit_frame(BigInt(id))); } catch { ok = 0; }
+    if (ok !== 1) {
+      if (hasAbort) { try { e.browser_web_abort_frame(BigInt(id)); } catch {} }
+      return false;
+    }
+  }
+  try {
+    blitFn();
+  } catch {
+    if (hasAbort && id > 0) { try { e.browser_web_abort_frame(BigInt(id)); } catch {} }
+    return false;
+  }
+  if (hasFin && id > 0) {
+    let ok = 0;
+    try { ok = Number(e.browser_web_finalize_commit_frame(BigInt(id))); } catch { ok = 0; }
+    if (ok !== 1) {
+      if (hasAbort) { try { e.browser_web_abort_frame(BigInt(id)); } catch {} }
+      return false;
+    }
+  }
+  return true;
+}
 
 // Pure V17 device-pixel inverse mapping with ancestor-clipped viewport bounds (§12.2.1).
 export function localDevPointFromRect(clientX, clientY, rect, backingW, backingH, zoom = 1) {
@@ -314,7 +389,7 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 <div class="hero">
 <div class="kicker">(( )) ALIEN BROWSER</div>
 <h1>Native speed, verified by math.</h1>
-<p class="lead">Memory-safe HTML5, CSS4, and JS engine compiled to sub-475 KiB zero-import WebAssembly.</p>
+<p class="lead">Memory-safe HTML5, CSS5, BiDi &amp; ES6 engine compiled to sub-425 KiB zero-import WebAssembly.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
 <input name="q" id="home-q" placeholder="Search the web or enter any URL">
 <select name="kl" id="home-preset">
@@ -326,10 +401,10 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: cente
 </form>
 </div>
 <div class="stats">
-<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>472 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>419 KiB</b><span>Cold Wasm32</span></div>
 <div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
-<div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>751 Proofs</b><span>Lean 4 Verified</span></div>
-<div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>3.3x Faster</b><span>Cold TTFR</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>850 Proofs</b><span>Lean 4 Verified</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>19x Faster</b><span>Cold Launch</span></div>
 </div>
 <h2>Interactive Demos</h2>
 <div class="grid2">
@@ -356,12 +431,12 @@ ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")
 </div>
 <details>
 <summary>Engine Architecture &amp; Live Controls</summary>
-<p>Capability-isolated microkernel tabs with <code>751</code> public Lean 4.36.0 proofs, <code>1,335</code> security checks, <code>15.0M</code> fuzz trials, <code>120</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 3-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with zero JS or media codecs).</p>
+<p>Capability-isolated microkernel tabs with <code>850</code> public (<code>871</code> total) Lean 4.36.0 proofs, <code>1,585</code> security checks, <code>20.0M</code> fuzz trials, <code>150</code> corpus pages, crash-atomic AlienFS OPFS A/B persistence, and 4-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with a dedicated 64 MiB <code>alien_browser_imgdec.wasm</code> decode sandbox).</p>
 <div class="lab-stage">
 <div class="lab-badge">Verified</div>
 <p><b>Pure CSS Controls</b> (no scripts loaded)</p>
 <p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<textarea id="v13-notes" name="notes">AlienBrowser V17 script-free start page (472 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
+<textarea id="v13-notes" name="notes">AlienBrowser V18 script-free start page (419 KiB cold Wasm32, 0 KB ImgDec/JS/Media Wasm loaded).</textarea>
 </div>
 </details>
 <footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
@@ -1503,6 +1578,31 @@ export function isInlineMediaDataUri(item) {
     || (typeof item.key === "string" && /^idata:/i.test(item.key));
 }
 
+// Decode raw image/SVG bytes or a data: URI via the dedicated 64 MiB alien_browser_imgdec.wasm sandbox
+// (or legacy alien_browser_media.wasm fallback).
+export function decodeImageViaImgdecWasm(iw, bytes, isDataUri) {
+  if (!iw) return null;
+  const fnName = isDataUri ? "browser_imgdec_decode_data_uri_rgba" : "browser_imgdec_decode_image_rgba";
+  if (!iw.e[fnName]) return decodeImageViaMediaWasm(iw, bytes, isDataUri);
+  const maxCap = 16 * 1024 * 1024 + 64;
+  if (!iw.imgScratch) iw.imgScratch = { ptr: 0, cap: 0 };
+  const raw = iw.withStrings([bytes], (b) =>
+    iw.callRawBytes(fnName, isDataUri ? [...b] : [...b, 2048n], iw.imgScratch, 262144, maxCap));
+  if (!raw || raw.length < 12) return null;
+  const dv = new DataView(raw.buffer, raw.byteOffset, 8);
+  const w = dv.getUint32(0, true);
+  const h = dv.getUint32(4, true);
+  if (w < 1 || h < 1 || w > 2048 || h > 2048 || raw.length < 8 + w * h * 4) return null;
+  return { w, h, rgba: raw.subarray(8, 8 + w * h * 4) };
+}
+
+// Extract inline data:image/* & serialized <svg> items inside the lazy 64 MiB imgdec sandbox (zero cold SVG serializer).
+export function extractInlineMediaViaImgdecWasm(iw, htmlStr, maxItems = 24) {
+  if (!iw || !iw.e.browser_imgdec_inline_media_json || typeof htmlStr !== "string" || !htmlStr) return [];
+  const res = iw.withStrings([htmlStr], (h) => iw.callJson("browser_imgdec_inline_media_json", [...h, BigInt(maxItems)]));
+  return Array.isArray(res) ? res.slice(0, maxItems) : [];
+}
+
 // Decode raw image/SVG bytes or a data: URI via an instantiated alien_browser_media.wasm AlienWasm adapter.
 export function decodeImageViaMediaWasm(mw, bytes, isDataUri) {
   if (!mw) return null;
@@ -1588,7 +1688,7 @@ async function boot() {
     `./fonts/mono.ttf?v=${ASSET_VER}`,
   ];
   const getBuf = (u) => fetch(u).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null);
-  const earlyBoot = (typeof window !== "undefined" && (window.__alienV17Boot || window.__alienV16Boot)) || null;
+  const earlyBoot = (typeof window !== "undefined" && (window.__alienV18Boot || window.__alienV17Boot || window.__alienV16Boot)) || null;
   let wasmProfile = "lean-web";
   let wasmModule = null;
   let initialInst = null;
@@ -1671,6 +1771,45 @@ async function boot() {
     }
     return mediaPromise;
   }
+  let imgdecWasm = null;
+  let imgdecPromise = null;
+  const REQUIRED_IMGDEC_EXPORTS = [
+    "alien_wasm_alloc",
+    "alien_wasm_free",
+    "browser_imgdec_decode_image_rgba",
+    "browser_imgdec_decode_data_uri_rgba",
+    "browser_imgdec_inline_media_json",
+  ];
+  async function loadImgdecWasm() {
+    if (imgdecWasm && imgdecWasm.memoryBytes() < 48 * 1024 * 1024) return imgdecWasm;
+    if (imgdecWasm) {
+      imgdecWasm = null;
+      imgdecPromise = null;
+    }
+    if (!imgdecPromise) {
+      imgdecPromise = (async () => {
+        showSubPill("Loading 64 MiB alien_browser_imgdec.wasm...", 1800);
+        const buf = await getBuf(`./alien_browser_imgdec.wasm?v=${ASSET_VER}`);
+        if (!validateWasmMemoryCeiling(buf, 1024, true)) return null;
+        const cand = await tryCompileAndValidateWebWasm(buf, REQUIRED_IMGDEC_EXPORTS);
+        if (!cand) return null;
+        const iw = new AlienWasm(cand.inst.exports);
+        iw.onFatal = () => {
+          if (imgdecWasm === iw) {
+            imgdecWasm = null;
+            imgdecPromise = null;
+          }
+        };
+        imgdecWasm = iw;
+        return imgdecWasm;
+      })().catch(() => {
+        imgdecPromise = null;
+        return null;
+      });
+    }
+    return imgdecPromise;
+  }
+
   const ensureMediaWasm = loadMediaWasm;
 
   // Lazily fetch, ABI-validate (0 imports + required exports), and instantiate alien_browser_js.wasm
@@ -1814,7 +1953,7 @@ async function boot() {
       }
       if (upgraded && S.doc) repaint();
       if (upgraded && typeof window !== "undefined") {
-        window.__alienV17FidelityTs = window.__alienV16FidelityTs = performance.now();
+        window.__alienV18FidelityTs = window.__alienV17FidelityTs = window.__alienV16FidelityTs = performance.now();
       }
     }).catch(() => {});
   }, 0);
@@ -1910,7 +2049,7 @@ async function boot() {
   // Update the address bar and lock state. Pages relayed through a public CORS proxy never get the green
   // padlock: the bytes passed through a third party, so HTTPS to the origin is not end-to-end verified.
   function setUrlBar(url, via = "") {
-    if (document.activeElement !== urlInput) urlInput.value = url;
+    if (document.activeElement !== urlInput) urlInput.value = stripChromeBidi(url);
     const proxied = typeof via === "string" && via.startsWith("proxy:");
     const verifiedHttps = url.startsWith("https:") && (via === "direct" || via === "wikipedia-rest");
     const pendingOrErr = via === "" || via === "loading" || via === "error" || via === "blocked";
@@ -2158,7 +2297,10 @@ async function boot() {
     if (!S.doc || (S.doc.kind !== "html" && S.doc.kind !== "pdf") || !W || !W.e.browser_web_meta_json) return;
     const m = W.callJson("browser_web_meta_json", []);
     if (m && m.ok) {
-      S.presentedFrameId = m.frame_id | 0;
+      // Support both V17/V18 Lean Wasm (`frame_id`) and Full Wasm (which omits `frame_id`, so synthesize monotonic positive ID).
+      S.presentedFrameId = typeof m.frame_id === "number" && (m.frame_id | 0) > 0
+        ? (m.frame_id | 0)
+        : ((S.presentedFrameId | 0) + 1);
       S.presentedContentRev = m.content_rev | 0;
       S.frameInteractive = m.frame_complete !== false;
     } else {
@@ -2168,9 +2310,35 @@ async function boot() {
 
   function finishFrame(r, need, t0) {
     const ms = performance.now() - t0;
+    const isHtmlOrPdf = Boolean(S.doc && (S.doc.kind === "html" || S.doc.kind === "pdf"));
     if (r && r.n === need) {
-      syncPresentedMeta();
-      blit(r.srcWasm || W);
+      let committed = true;
+      S.blitInFlight = true;
+      try {
+        if (isHtmlOrPdf) {
+          syncPresentedMeta();
+          if (S.frameInteractive) {
+            // Two-phase atomic commit for interactive frames (`prepare -> blit -> finalize`).
+            committed = atomicHostCommitFrame(W, S.presentedFrameId, () => blit(r.srcWasm || W));
+          } else {
+            // Large/truncated pages (`frame_complete === false`) remain visible but strictly non-interactive.
+            S.presentedFrameId = 0;
+            blit(r.srcWasm || W);
+            committed = true;
+          }
+        } else {
+          blit(r.srcWasm || W);
+        }
+      } finally {
+        S.blitInFlight = false;
+      }
+      if (!committed) {
+        S.presentedFrameId = 0;
+        S.frameInteractive = false;
+        canvas.style.visibility = "hidden";
+      } else {
+        canvas.style.visibility = "visible";
+      }
       noteFrame(ms);
     } else {
       S.frameInteractive = false;
@@ -2179,7 +2347,8 @@ async function boot() {
         bootMsg.textContent = `Render error: ${r.error}`;
       }
     }
-    document.title = S.doc && S.doc.title ? `${S.doc.title} - AlienBrowser` : "AlienBrowser";
+    const safeTitle = stripChromeBidi(S.doc && S.doc.title ? S.doc.title : "");
+    document.title = safeTitle ? `${safeTitle} - AlienBrowser` : "AlienBrowser";
     updateTabLabel();
     updateStarButton();
     if (!drawerDev.hidden) updateDevtools();
@@ -2608,7 +2777,7 @@ async function boot() {
     viewport.classList.toggle("pointer", cursor === "pointer");
     viewport.classList.toggle("text", cursor === "text");
     if (href) {
-      pill.textContent = href;
+      pill.textContent = stripChromeBidi(href);
       pill.classList.add("show");
     } else pill.classList.remove("show");
   }
@@ -2638,6 +2807,7 @@ async function boot() {
   canvas.addEventListener("pointerdown", (ev) => {
     if (ev.pointerType !== "mouse" || ev.button !== 0) return;
     if (!S.doc || (S.doc.kind !== "html" && S.doc.kind !== "pdf")) return;
+    if (!canDispatchPageInput(S)) return;
     const p = localPoint(ev);
     S.sel.dragging = true;
     S.sel.suppressClick = false;
@@ -2659,12 +2829,14 @@ async function boot() {
       S.sel.suppressClick = false;
       return;
     }
+    if (S.doc && (S.doc.kind === "html" || S.doc.kind === "pdf") && !canDispatchPageInput(S)) return;
     clearSelection(true);
     const p = localPoint(ev);
     if (p.inside) click(p.x, p.y, ev.ctrlKey || ev.metaKey, p);
   });
   canvas.addEventListener("auxclick", (ev) => {
     if (ev.button !== 1) return;
+    if (S.doc && (S.doc.kind === "html" || S.doc.kind === "pdf") && !canDispatchPageInput(S)) return;
     ev.preventDefault();
     const p = localPoint(ev);
     if (p.inside) click(p.x, p.y, true, p);
@@ -2672,6 +2844,7 @@ async function boot() {
 
   canvas.addEventListener("pointermove", (ev) => {
     if (ev.pointerType !== "mouse") return;
+    if (S.doc && (S.doc.kind === "html" || S.doc.kind === "pdf") && !canDispatchPageInput(S)) return;
     const p = localPoint(ev);
     if (S.sel.dragging) {
       const py = p.y + S.scrollY;
@@ -2788,6 +2961,7 @@ async function boot() {
   viewport.addEventListener("keydown", (ev) => {
     // Keys typed into the floating form field must reach it, not scroll the page.
     if (ev.target === fieldInput || ev.target === fieldArea) return;
+    if (S.doc && (S.doc.kind === "html" || S.doc.kind === "pdf") && !canDispatchPageInput(S)) return;
     if ((ev.key === "Enter" || ev.key === " ") && focusedNonTextCtl && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
       ev.preventDefault();
       // Preserve KEYBOARD gesture kind: route strictly through Wasm browser_web_key_json (never synthetic pointer click!).
@@ -2951,10 +3125,10 @@ async function boot() {
       txt.className = "omni-text";
       const ttl = document.createElement("span");
       ttl.className = "omni-title";
-      ttl.textContent = h.title || h.url || "";
+      ttl.textContent = stripChromeBidi(h.title || h.url || "");
       const urlEl = document.createElement("span");
       urlEl.className = "omni-url";
-      urlEl.textContent = h.url || "";
+      urlEl.textContent = stripChromeBidi(h.url || "");
       txt.appendChild(ttl);
       txt.appendChild(urlEl);
 
@@ -3950,10 +4124,10 @@ async function boot() {
       el.setAttribute("aria-selected", String(on));
       el.dataset.id = String(t.id);
       const d = on ? S.doc : t.doc;
-      el.title = d ? d.url : "New Tab";
+      el.title = stripChromeBidi(d ? d.url : "New Tab");
       const label = document.createElement("span");
       label.className = "tab-title";
-      label.textContent = on ? tabTitle(S.doc) : t.title;
+      label.textContent = stripChromeBidi(on ? tabTitle(S.doc) : t.title);
       const x = document.createElement("button");
       x.type = "button";
       x.className = "tab-close";
@@ -3972,9 +4146,12 @@ async function boot() {
   function updateTabLabel() {
     if (!active) return;
     const el = tabsEl.querySelector(".tab.active .tab-title");
-    const t = tabTitle(S.doc);
+    const t = stripChromeBidi(tabTitle(S.doc));
     if (el && el.textContent !== t) el.textContent = t;
-    if (el && S.doc && el.parentElement.title !== S.doc.url) el.parentElement.title = S.doc.url;
+    if (el && S.doc) {
+      const safeUrl = stripChromeBidi(S.doc.url);
+      if (el.parentElement.title !== safeUrl) el.parentElement.title = safeUrl;
+    }
   }
 
   // Leave the active tab: stop its fetches, commit an open form field and snapshot it.
@@ -4137,9 +4314,11 @@ async function boot() {
     return putImageRgbaOnWasm(W, url, w, h, rgbaBytes);
   }
 
+  // Strictly decode untrusted image/SVG bytes inside the 64 MiB alien_browser_imgdec.wasm sandbox (fail closed).
   async function decodeImageViaMedia(bytes, isDataUri) {
-    const mw = await ensureMediaWasm();
-    return decodeImageViaMediaWasm(mw, bytes, isDataUri);
+    const iw = await loadImgdecWasm();
+    if (!iw) return null;
+    return decodeImageViaImgdecWasm(iw, bytes, isDataUri);
   }
 
   // Hand finished stylesheets to Wasm strictly in document order, so the cascade matches the page.
@@ -4185,13 +4364,9 @@ async function boot() {
           if (png) rc = addImage(url, png);
         }
       } else {
-        let dec = await decodeImageViaMedia(bytes, false).catch(() => null);
+        // Strictly confine lean-mode image decoding to the 64 MiB alien_browser_imgdec.wasm sandbox (zero host fallback).
+        const dec = await decodeImageViaMedia(bytes, false).catch(() => null);
         if (!st.live()) return;
-        if (!dec && !isSvg) {
-          const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
-          if (!st.live()) return;
-          if (png) dec = await decodeImageViaMedia(png, false).catch(() => null);
-        }
         if (dec && st.live()) rc = putImageRgba(url, dec.w, dec.h, dec.rgba);
       }
       if (rc === 0) {
@@ -4202,12 +4377,13 @@ async function boot() {
     if (st.live()) showSubPill(subProgress(st));
   }
 
-  async function loadInlineMediaItem(st, item) {
+  async function loadInlineMediaItem(st, item, expectedDomRev = 0) {
     try {
       if (!item || typeof item.key !== "string" || !item.key || typeof item.payload !== "string" || !item.payload) return;
       const isData = isInlineMediaDataUri(item);
       const dec = await decodeImageViaMedia(TE.encode(item.payload), isData).catch(() => null);
       if (!dec || !st.live()) return;
+      if (expectedDomRev > 0 && W.e.browser_web_dom_tree_rev && Number(W.e.browser_web_dom_tree_rev()) !== expectedDomRev) return;
       if (putImageRgba(item.key, dec.w, dec.h, dec.rgba) === 0) {
         st.imgOk++;
         scheduleSubPaint(st);
@@ -4226,15 +4402,20 @@ async function boot() {
     const css = ((list && list.stylesheets) || []).slice(0, SUB_MAX_CSS);
     const imgs = ((list && list.images) || []).slice(0, SUB_MAX_IMGS);
     const audios = ((list && list.audios) || []).slice(0, 1);
-    const inlineItems =
-      wasmProfile !== "full" && W.e.browser_web_inline_media_json
+    const hasInline =
+      wasmProfile !== "full" && W.e.browser_web_has_inline_media
+        ? Number(W.e.browser_web_has_inline_media()) === 1
+        : Boolean(list && list.has_inline_media);
+    const legacyInlineItems =
+      !hasInline && wasmProfile !== "full" && W.e.browser_web_inline_media_json
         ? (W.callJson("browser_web_inline_media_json", []) || []).slice(0, 24)
         : [];
-    if (!css.length && !imgs.length && !audios.length && !inlineItems.length) return;
+    if (!css.length && !imgs.length && !audios.length && !hasInline && !legacyInlineItems.length) return;
     const ctl = new AbortController();
     const inst = W;
+    const domRev = W.e.browser_web_dom_tree_rev ? Number(W.e.browser_web_dom_tree_rev()) : 0;
     const st = {
-      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length + inlineItems.length, imgOk: 0,
+      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length + legacyInlineItems.length + (hasInline ? 1 : 0), imgOk: 0,
       cssNext: 0, cssRes: new Array(css.length),
       live: () => S.sub === st && !ctl.signal.aborted && S.doc === d && W === inst,
     };
@@ -4246,7 +4427,20 @@ async function boot() {
         if (st.live()) decodeAndLoadWav(bytes, u.split("/").pop() || "WAV Audio").catch(() => {});
       } catch {}
     });
-    const inlineJobs = inlineItems.map((it) => () => loadInlineMediaItem(st, it));
+    const inlineJobs = hasInline
+      ? [async () => {
+          const iw = await loadImgdecWasm();
+          if (!iw || !st.live()) return;
+          if (W.e.browser_web_dom_tree_rev && Number(W.e.browser_web_dom_tree_rev()) !== domRev) return;
+          const items = extractInlineMediaViaImgdecWasm(iw, d.src || "", 24);
+          st.imgTotal = imgs.length + items.length;
+          for (const it of items) {
+            if (!st.live()) break;
+            if (W.e.browser_web_dom_tree_rev && Number(W.e.browser_web_dom_tree_rev()) !== domRev) break;
+            await loadInlineMediaItem(st, it, domRev);
+          }
+        }]
+      : legacyInlineItems.map((it) => () => loadInlineMediaItem(st, it));
     const jobs = [
       ...css.map((u, i) => () => loadCss(st, u, i)),
       ...imgs.map((u) => () => loadImg(st, u)),
@@ -4688,7 +4882,7 @@ async function boot() {
       S.webStatus = W.callJson("browser_web_status_json", []);
     }
     return S.webStatus || {
-      ok: true, version: "17.0", lean4_theorems: 751, security_assertions: 1335, anet5: true, anet_v2_manifest: true,
+      ok: true, version: "18.0", lean4_theorems: 850, lean4_theorems_total: 871, security_assertions: 1585, anet5: true, anet_v2_manifest: true,
       bm25_omnibox: true, alienfs_opfs: true, reader_ai_lazy: true,
       wal_format: "ADML-v1", wasm_profile: wasmProfile,
       aosn1_backend: 3, aosd1_confined: true,
@@ -4702,11 +4896,13 @@ async function boot() {
       `AlienBrowser v${os.version ?? "14.0"}`,
       os.anet_v2_manifest !== false ? "ANET-v2 (60 obj) + AOSN1 #3" : "ANET-5 + AOSN1 #3",
       os.aosd1_confined !== false ? "AOSD1 Tab SUB Confined" : "AOSD1 Unconfined",
-      `${os.lean4_theorems ?? 751} Lean 4 Proofs`,
-      `${os.security_assertions ?? 1335} Security Assertions`,
+      `${os.lean4_theorems ?? 850} Lean 4 Proofs`,
+      `${os.security_assertions ?? 1585} Security Assertions`,
       os.alienfs_opfs !== false ? "AlienFS OPFS A/B CRC32C" : "ADML-v1 WAL",
       os.reader_ai_lazy !== false ? "Reader AI (Opt-In Lazy)" : "Reader Mode",
-      os.wasm_tier === "3-tier-lazy" ? `Sub-900 KiB Wasm32 (JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})` : "Full Wasm32",
+      (os.wasm_tier === "4-tier-lazy" || os.wasm_tier === "3-tier-lazy")
+        ? `419 KiB Wasm32 (ImgDec:${imgdecWasm ? "64M" : "idle"} JS:${jsWasm ? "on" : "idle"} Media:${mediaWasm ? "on" : "idle"})`
+        : "Full Wasm32",
     ];
     dtShield.textContent = "";
     for (const c of chips) {
