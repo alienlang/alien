@@ -5,10 +5,10 @@
 ;;; 8. Target-Neutral AIR-H -> AIR-L Legalization Pass (xa-air-h2l-*)
 ;;; ============================================================================
 
-;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 14-slot cold
+;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 15-slot cold
 ;; Hot slots:
 ;;  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (14 slots)
+;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (15 slots)
 ;; Cold slots:
 ;;  0: used-vals      1: used-blks       2: subst           3: cur-src
 ;;  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -18,9 +18,10 @@
 ;; 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
 ;; 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
 ;; 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
+;; 14: o2-p (non-nil for `-O2` non-compact functions enabling heavy inline HAMT lowerings)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
-    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map))))
+    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map) nil)))
 
 ;; Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 (def xa-air-h2l-st-vid (st) (vec-ref st 0))
@@ -93,7 +94,7 @@
     (xa-air-h2l-st-with-cold st
       (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) kind-map
         data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13)))))
+        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14)))))
 
 ;; Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
 (def xa-air-h2l-st-u64map (st) (vec-ref (vec-ref st 5) 12))
@@ -112,6 +113,14 @@
 (def xa-air-h2l-st-set-elideu64 (st m)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st (vec-set c 13 m))))
+
+;; Read whether heavy `-O2` inline H->L lowerings (e.g. fixnum/short-string HAMT map-get) are enabled.
+(def xa-air-h2l-st-o2-p (st) (vec-ref (vec-ref st 5) 14))
+
+;; Enable or disable heavy `-O2` inline H->L lowerings for the current function.
+(def xa-air-h2l-st-set-o2 (st o2-p)
+  (let ((c (vec-ref st 5)))
+    (xa-air-h2l-st-with-cold st (vec-set c 14 o2-p))))
 
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 (def xa-air-h2l-st-set-f64map (st f64map)
