@@ -137,8 +137,31 @@
 ;; Exercises both directions of a rapidly changing level on positive observations.
 (def m2 () -> (list bool) (list (forecastable? 10.0 1.15) (forecastable? 1000.0 0.85)))
 
+;; Fills a step-change series for PELT stack-safety testing.
+(def- fill-step-ts ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-step-ts (f64-vec-set v i (if (fx< i 2500) 1.0 10.0)) (fx+ i 1) n)))
+
+;; Fills an alternating large-magnitude series triggering scaled rolling std.
+(def- fill-big-ts ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-big-ts (f64-vec-set v i (if (fx= (fxand i 1) 0) 1e200 2e200)) (fx+ i 1) n)))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on 5,000-sample PELT, 40,000-sample rolling mean (w=2), and 12,000-sample scaled std.
+(def wasm-stack-ts () -> bool
+  (let ((lim (ts/ts-default-limits)))
+    (and (match (ts/ts-pelt-changepoints (fill-step-ts (f64-vec-make 5000 0.0) 0 5000)
+                  (ts/make-peltconfig 'mean 'bic 0.0 1e-6) lim)
+           ((res/Ok r) (fx= (i64-vec-len (ts/peltresult-changepoints r)) 1))
+           ((res/Err _) nil))
+         (match (ts/ts-rolling-mean (fill-step-ts (f64-vec-make 40000 0.0) 0 40000) 2 lim)
+           ((res/Ok v) (fx= (f64-vec-len v) 39999))
+           ((res/Err _) nil))
+         (match (ts/ts-rolling-std (fill-big-ts (f64-vec-make 12000 0.0) 0 12000) 2 1 lim)
+           ((res/Ok v) (fx= (f64-vec-len v) 11999))
+           ((res/Err _) nil)))))
+
 ;; Only emits the suite marker when every documented failure is fixed.
 (def main () -> str
   (if (and (equal (h1) (list t t t)) (equal (h2) (list t t t t)) (equal (h3) (list t t t))
-           (equal (h4) (list t t)) (equal (h5) (list t t)) (equal (m1) (list t t t t)) (equal (m2) (list t t)))
+           (equal (h4) (list t t)) (equal (h5) (list t t)) (equal (m1) (list t t t t)) (equal (m2) (list t t))
+           (wasm-stack-ts))
     "TIMESERIES_REGRESS_OK H1-H5 M1-M2 ALL_TESTS_PASSED" (error "time-series numerical regression")))
