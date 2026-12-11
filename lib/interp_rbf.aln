@@ -113,6 +113,15 @@
       (let ((v (f64/ (delta (f64-vec-ref x (fx+ a i)) (f64-vec-ref y (fx+ b i)) eps) scale)))
         (hypot-squares x a y b eps (fx+ i 1) d scale (f64+ ss (f64* v v))))))
 
+  ;; Evaluates a kernel when squared distance underflowed to 0.0: rejects true duplicates or uses scaled radius.
+  (def- kernel-tiny ((code i64) (x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (d i64) (reject-dup bool)) -> f64
+    (let ((scale (hypot-max x a y b eps 0 d 0.0)))
+      (cond
+        ((not (finite? scale)) (f64/ 0.0 0.0))
+        ((f64= scale 0.0) (if reject-dup (f64/ 0.0 0.0) (kernel code 0.0)))
+        ((fx= code 1) (f64- 0.0 (f64* scale (f64sqrt (hypot-squares x a y b eps 0 d scale 0.0)))))
+        (t (kernel code 0.0)))))
+
   ;; On square overflow, evaluate kernels that can still be represented from the unsquared norm.
   (def- kernel-far ((code i64) (x f64-vec) (a i64) (y f64-vec) (b i64) (eps f64) (d i64)) -> f64
     (let* ((scale (hypot-max x a y b eps 0 d 0.0))
@@ -169,7 +178,7 @@
       (t (let* ((v (if (fx< j n)
                      (if (fx= i j) (f64+ ridge (kernel code 0.0))
                        (let* ((a (fx* i d)) (b (fx* j d)) (dd (distance2 x a x b eps d)))
-                         (cond ((and (f64= ridge 0.0) (f64= dd 0.0)) (f64/ 0.0 0.0))
+                         (cond ((f64= dd 0.0) (kernel-tiny code x a x b eps d (f64= ridge 0.0)))
                                ((finite? dd) (kernel code dd))
                                (t (kernel-far code x a x b eps d)))))
                      (monomial x (fx* i d) frame powers (fx* (fx- j n) d) d 0 1.0))))
@@ -350,7 +359,9 @@
                     (i i64) (n i64) (sum f64)) -> f64
     (if (fx= i n) sum
       (let* ((base (fx* i d)) (dd (distance2 x base q off eps d))
-             (v (if (finite? dd) (kernel k dd) (kernel-far k x base q off eps d))))
+             (v (cond ((f64= dd 0.0) (kernel-tiny k x base q off eps d nil))
+                      ((finite? dd) (kernel k dd))
+                      (t (kernel-far k x base q off eps d)))))
         (radial-dot x q off c d k eps (fx+ i 1) n (f64+ sum (f64* v (f64-vec-ref c i)))))))
 
   ;; Adds the polynomial tail in the same order as its fitted constraints.
