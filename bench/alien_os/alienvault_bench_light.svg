@@ -34,6 +34,6 @@
   <text x="20" y="370" fill="#1f2328" font-size="13" font-weight="600">Passkey Ed25519: 51.49 us vs OSSL 52.99 us</text>
   <text x="20" y="392" fill="#1f2328" font-size="13" font-weight="600">v2 Sync Frame: 117.98 us vs OSSL 196.30 us</text>
   <text x="20" y="414" fill="#1f2328" font-size="13" font-weight="600">Wasm32: Argon2 74.71 ms | SIV 382.60 us (0 imp)</text>
-  <text x="20" y="438" fill="#57606a" font-size="13">0 B delta: Stage1/T0/T1/Browser-Cold | 147 Lean thms</text>
+  <text x="20" y="438" fill="#57606a" font-size="13">0 B delta: Stage1/T0/T1/Browser-Cold | 169 Lean thms</text>
   <text x="20" y="460" fill="#57606a" font-size="13">Lower is better | bench/alien_os/alienvault_bench.aln</text>
 </svg>
