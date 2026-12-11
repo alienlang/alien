@@ -157,13 +157,15 @@
        (ok-tris? (mesh/stl-parse (cat "solid a\n" (facet) "endsolid a\nsolid b\n" (facet) "endsolid b\n")) 2)
        (err-is? (mesh/stl-parse (cat "solid a\nsolid b\n" (facet) "endsolid b\nendsolid a\n")) "stl: solid inside a solid")))
 
-;; True iff write succeeds with an output limit of exactly its output size and fails one byte below it.
+;; True iff write succeeds with an output limit of exactly its output size and fails below it (including mid-body caps).
 (def- exact-limit? ((write (fn (mc/MeshLimits) (res/Result str str)))) -> bool
   (match (write (mc/mesh-default-limits))
     ((res/Ok s)
      (let ((n (len s)))
        (and (match (write (mc/mesh-limits 100 100 100 100 64 n)) ((res/Ok s2) (equal s2 s)) (_ nil))
-            (match (write (mc/mesh-limits 100 100 100 100 64 (fx- n 1))) ((res/Err _) t) (_ nil)))))
+            (match (write (mc/mesh-limits 100 100 100 100 64 (fx- n 1))) ((res/Err _) t) (_ nil))
+            (match (write (mc/mesh-limits 100 100 100 100 64 (fx/ n 2))) ((res/Err _) t) (_ nil))
+            (match (write (mc/mesh-limits 100 100 100 100 64 100)) ((res/Err _) t) (_ nil)))))
     (_ nil)))
 
 ;; M6: the ASCII writers honor max-output-bytes exactly (the old writers failed below output + 4096 bytes, so every

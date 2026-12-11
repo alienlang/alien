@@ -97,7 +97,8 @@
       ((not (f64-finite? x)) (if (f64> x 0.0) hi lo))
       ((f64-le x (f64 lo)) lo)
       ((f64-ge x (f64 hi)) hi)
-      (t (let* ((ti (f64->int x))
+      (t (let* ((ti0 (f64->int x))
+                (ti (if (fixnump ti0) (fx+ ti0 0) 0))
                 (fi (if (f64< x (f64 ti)) (fx- ti 1) ti)))
            (cond ((fx< fi lo) lo) ((fx> fi hi) hi) (t fi))))))
 
@@ -107,7 +108,8 @@
       ((not (f64-finite? x)) (if (f64> x 0.0) hi lo))
       ((f64-le x (f64 lo)) lo)
       ((f64-ge x (f64 hi)) hi)
-      (t (let* ((ti (f64->int x))
+      (t (let* ((ti0 (f64->int x))
+                (ti (if (fixnump ti0) (fx+ ti0 0) 0))
                 (ci (if (f64> x (f64 ti)) (fx+ ti 1) ti)))
            (cond ((fx< ci lo) lo) ((fx> ci hi) hi) (t ci))))))
 
@@ -122,8 +124,8 @@
     (cond
       ((not (f64-finite? x)) 0.0)
       ((or (f64-ge x 4503599627370496.0) (f64-le x -4503599627370496.0)) x)
-      (t (let* ((ti (f64->int x))
-                (ft (f64 ti)))
+      (t (let* ((ti0 (f64->int x))
+                (ft (f64 (if (fixnump ti0) (fx+ ti0 0) 0))))
            (if (f64< x ft) (f64- ft 1.0) ft)))))
 
   ;; Ceiling of x as an f64 (returns 0.0 for non-finite inputs).
@@ -131,16 +133,16 @@
     (cond
       ((not (f64-finite? x)) 0.0)
       ((or (f64-ge x 4503599627370496.0) (f64-le x -4503599627370496.0)) x)
-      (t (let* ((ti (f64->int x))
-                (ft (f64 ti)))
+      (t (let* ((ti0 (f64->int x))
+                (ft (f64 (if (fixnump ti0) (fx+ ti0 0) 0))))
            (if (f64> x ft) (f64+ ft 1.0) ft)))))
 
-  ;; Clamps any exact integer (BigInt included) into [0, hi] safely without raising; non-integers map to 0.
+  ;; Clamps any exact integer (BigInt included) into [0, hi] safely without raising or f64 conversion.
   (def (clamp-cap a) ((x a) (hi i64)) -> i64
-    (if (and (numberp x) (not (f64p x)))
-      (let ((v (f64 x)))
-        (cond ((f64> v (f64 hi)) hi) ((f64> v 0.0) (f64->int v)) (t 0)))
-      0))
+    (cond
+      ((fixnump x) (let ((k (fx+ x 0))) (cond ((fx< k 0) 0) ((fx> k hi) hi) (t k))))
+      ((and (numberp x) (not (f64p x))) (if (> x 0) hi 0))
+      (t 0)))
 
   ;; Evaluates sin(r) on |r| <= pi/4 via degree-15 Horner polynomial.
   (def- sin-poly ((r f64)) -> f64
