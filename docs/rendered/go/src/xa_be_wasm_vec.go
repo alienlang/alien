@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 179 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 182 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -302,6 +302,17 @@ func xaBeWasmEmitVf16(ins any, widenP any, fx any, mc any, acc any) any {
 	return alCons(xaBeWasmSet(d, 123, fx, alHead(r)), alTail(r))
 }
 
+// True when reversed local-type list `lts` contains at least one `v128` (123) local.
+func xaBeWasmHasV128LocalP(lts any) any {
+	if (lts == nil) {
+		return nil
+	} else if (alHead(lts) == 123) {
+		return true
+	} else {
+		return xaBeWasmHasV128LocalP(alTail(lts))
+	}
+}
+
 // Push a signed byte dot's four pair sums from the selected half of both inputs.
 // local
 func xaBeWasmSdotByteHalf(a any, b any, extend any, fx any, mc any, acc any) any {
@@ -310,46 +321,69 @@ func xaBeWasmSdotByteHalf(a any, b any, extend any, fx any, mc any, acc any) any
 	return alCons(xaObjWasmSimd(186, xaObjWasmSimd(extend, alHead(rb))), alTail(rb))
 }
 
-// Combine the selected pair sums across both halves; recompute the dots to avoid scratch locals.
+// True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
 // local
-func xaBeWasmSdotByteShuffle(a any, b any, mask any, fx any, mc any, acc any) any {
-	lo := xaBeWasmSdotByteHalf(a, b, 135, fx, mc, acc)
-	hi := xaBeWasmSdotByteHalf(a, b, 136, fx, alTail(lo), alHead(lo))
-	return alCons(xaObjWasmSimdBytes(13, mask, alHead(hi)), alTail(hi))
+func xaBeWasmInstsHasSdotP(insts any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alEqual(alStr(xaAirInstOp(xaAirVInstAt(insts, i))), "v.sdot") {
+		return true
+	} else {
+		return xaBeWasmInstsHasSdotP(insts, alWrap((i + 1)), n)
+	}
 }
 
-// Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition.
+// True when any block in `blks` contains a `v.sdot` instruction.
+func xaBeWasmFnHasSdotP(blks any, bi any, nb any) any {
+	if (bi >= nb) {
+		return nil
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blks, bi))
+		if alTruthy(xaBeWasmInstsHasSdotP(insts, 0, xaAirVNinsts(insts))) {
+			return true
+		} else {
+			return xaBeWasmFnHasSdotP(blks, alWrap((bi + 1)), nb)
+		}
+	}
+}
+
+// Combine cached low/high pair-sum locals (`tv0`, `tv1`) via an `i8x16.shuffle` mask.
+// local
+func xaBeWasmSdotShufLocals(tv0 any, tv1 any, mask any, acc any) any {
+	return xaObjWasmSimdBytes(13, mask, xaObjWasmLocalGet(tv1, xaObjWasmLocalGet(tv0, acc)))
+}
+
+// Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition; caches each i8 half once in tv0/tv1.
 func xaBeWasmEmitVsdot(ins any, fx any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	a := nth(1, args)
 	b := nth(2, args)
 	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
 	ety := alHead(xaBeWasmVinfo(xaBeWasmVopTy(a, fx)))
-	r0 := xaBeWasmOp(alHead(args), 123, nil, fx, mc, acc)
-	r := func() any {
-		if alEqual(ety, "i16") {
-			return xaBeWasmVpush2(a, b, 186, fx, alTail(r0), alHead(r0))
-		} else {
-			ev := xaBeWasmSdotByteShuffle(
-				a,
-				b,
-				[]any{0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27},
-				fx,
-				alTail(r0),
-				alHead(r0),
-			)
-			od := xaBeWasmSdotByteShuffle(
-				a,
-				b,
-				[]any{4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31},
-				fx,
-				alTail(ev),
-				alHead(ev),
-			)
-			return alCons(xaObjWasmSimd(174, alHead(od)), alTail(od))
-		}
-	}()
-	return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(174, alHead(r))), alTail(r))
+	if alEqual(ety, "i16") {
+		r0 := xaBeWasmOp(alHead(args), 123, nil, fx, mc, acc)
+		r := xaBeWasmVpush2(a, b, 186, fx, alTail(r0), alHead(r0))
+		return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(174, alHead(r))), alTail(r))
+	} else {
+		tv0 := alGet(fx, "tv0")
+		tv1 := alGet(fx, "tv1")
+		lo := xaBeWasmSdotByteHalf(a, b, 135, fx, mc, acc)
+		hi := xaBeWasmSdotByteHalf(a, b, 136, fx, alTail(lo), xaObjWasmLocalSet(tv0, alHead(lo)))
+		r0 := xaBeWasmOp(alHead(args), 123, nil, fx, alTail(hi), xaObjWasmLocalSet(tv1, alHead(hi)))
+		ev := xaBeWasmSdotShufLocals(
+			tv0,
+			tv1,
+			[]any{0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27},
+			alHead(r0),
+		)
+		od := xaBeWasmSdotShufLocals(
+			tv0,
+			tv1,
+			[]any{4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31},
+			ev,
+		)
+		return alCons(xaBeWasmSet(d0, 123, fx, xaObjWasmSimd(174, xaObjWasmSimd(174, od))), alTail(r0))
+	}
 }
 
 // Lower one zero-argument AIR-L SIMD test body with the ordinary function encoder and memory-check stub.

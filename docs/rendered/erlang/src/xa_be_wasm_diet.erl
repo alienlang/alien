@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 122 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -3459,6 +3459,152 @@ xa_be_wasm_diet_compact_fbip_beam_routines() ->
         ]
     ].
 
+%% Compact Wasm32 Cheney GC scanners under `--wasm-compact`: delegates to `rt_w1s_gc_scan_obj_{minor,2gen}`,
+%% replacing ~5.5 KiB of unrolled SIMD copy trees with two compact 10-line loops (exact 2-gen GC semantics).
+% local
+xa_be_wasm_diet_compact_gc_loops() ->
+    [
+        [
+            routine,
+            "rt_w1s_gc_scan_minor_loop",
+            [[scan_s, i64], [to_p_in, i64], [ns, i64], [nsz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[scan, i64, scan_s], [to_p, i64, to_p_in], [tmp, ptr, [alloca, 8]]],
+                [
+                    while,
+                    ['u<', scan, to_p],
+                    [store, i64, tmp, 0, to_p],
+                    ['set!', scan, [call, "rt_w1s_gc_scan_obj_minor", scan, ns, nsz, ['ptr->i64', tmp]]],
+                    ['set!', to_p, [load, i64, tmp, 0]]
+                ],
+                [ret, to_p]
+            ]
+        ],
+        [
+            routine,
+            "rt_w1s_gc_scan_major_loop",
+            [[scan_s, i64], [to_p_in, i64], [ns, i64], [nsz, i64], [os, i64], [osz, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[scan, i64, scan_s], [to_p, i64, to_p_in], [tmp, ptr, [alloca, 8]]],
+                [
+                    while,
+                    ['u<', scan, to_p],
+                    [store, i64, tmp, 0, to_p],
+                    [
+                        'set!',
+                        scan,
+                        [
+                            call,
+                            "rt_w1s_gc_scan_obj_2gen",
+                            scan,
+                            ns,
+                            ['+', ns, nsz],
+                            os,
+                            ['+', os, osz],
+                            ['ptr->i64', tmp],
+                            1
+                        ]
+                    ],
+                    ['set!', to_p, [load, i64, tmp, 0]]
+                ],
+                [ret, to_p]
+            ]
+        ]
+    ].
+
+%% Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
+% local
+xa_be_wasm_diet_nobig_flt_routines() ->
+    [
+        [
+            routine,
+            "rt_w1n_f64_unbox_slow",
+            [[x, val]],
+            '->',
+            [f64],
+            [attrs, noguard],
+            ['call-void', "rt_err_not_num"],
+            [ret, ['bits->f64', 0]]
+        ],
+        [
+            routine,
+            "rt_w1d_val_to_f32_bits",
+            [[x, val]],
+            '->',
+            [i32],
+            [attrs, noguard],
+            [
+                'let*',
+                [[w, i64, ['val->i64', x]], [tg, i64, ['and', w, 7]]],
+                [
+                    'if',
+                    ['==', tg, 0],
+                    [
+                        'let',
+                        [[v, i64, [sar, w, 3]]],
+                        ['if', ['==', v, 0], [ret, [trunc, i32, 0]]],
+                        [
+                            'let*',
+                            [
+                                [neg, i64, ['if', ['<', v, 0], 1, 0]],
+                                [mag, i64, ['if', ['!=', neg, 0], ['-', 0, v], v]],
+                                [lz, i64, [clz, mag]],
+                                [norm64, i64, [shl, mag, lz]],
+                                [exp, i64, ['-', 63, lz]],
+                                [mant, i64, [shr, norm64, 40]],
+                                [rem40, i64, ['and', norm64, 1099511627775]],
+                                [rnd, i64, [shr, rem40, 39]],
+                                [stk, i64, ['and', rem40, 549755813887]]
+                            ],
+                            [
+                                'if',
+                                ['!=', rnd, 0],
+                                [
+                                    'if',
+                                    ['or', ['!=', stk, 0], ['!=', ['and', mant, 1], 0]],
+                                    [
+                                        progn,
+                                        ['set!', mant, ['+', mant, 1]],
+                                        [
+                                            'if',
+                                            ['!=', [shr, mant, 24], 0],
+                                            [progn, ['set!', mant, [shr, mant, 1]], ['set!', exp, ['+', exp, 1]]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [
+                                'let',
+                                [[fbits, i64, ['or', [shl, ['+', exp, 127], 23], ['and', mant, 8388607]]]],
+                                ['if', ['!=', neg, 0], ['set!', fbits, ['or', fbits, 2147483648]]],
+                                [ret, [trunc, i32, fbits]]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    'if',
+                    ['==', tg, 5],
+                    [
+                        'if',
+                        ['==', ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248], 216],
+                        [ret, ['f32->bits', ['f64->f32', [load, f64, ['i64->ptr', ['-', w, 5]], 8]]]]
+                    ]
+                ],
+                ['call-void', "rt_err_not_num"],
+                [ret, [trunc, i32, 0]]
+            ]
+        ]
+    ].
+
 %% Assemble all compact Wasm32 runtime overrides for raw-level overlay (pruned by closed-world `caps`).
 % local
 xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP) ->
@@ -3479,20 +3625,27 @@ xa_be_wasm_rt_diet_overrides_for(Caps, RtSet, CompactP) ->
     R0b = case al_truthy(CompactP) of
         true ->
             xa_append_fast(
-                xa_be_wasm_diet_compact_sha256_routine(),
+                xa_be_wasm_diet_compact_gc_loops(),
                 xa_append_fast(
-                    xa_be_wasm_diet_compact_heap_routines(),
+                    xa_be_wasm_diet_compact_sha256_routine(),
                     xa_append_fast(
-                        xa_be_wasm_diet_compact_vec_routines(),
-                        xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), R0)
+                        xa_be_wasm_diet_compact_heap_routines(),
+                        xa_append_fast(
+                            xa_be_wasm_diet_compact_vec_routines(),
+                            xa_append_fast(xa_be_wasm_diet_compact_fbip_beam_routines(), R0)
+                        )
                     )
                 )
             );
         false -> R0
     end,
-    R1 = case al_truthy(HasFlt) of
+    R1a = case al_truthy(HasBig) of
         true -> R0b;
-        false -> xa_append_fast(xa_be_wasm_diet_no_f64_arith(RtSet), R0b)
+        false -> xa_append_fast(xa_be_wasm_diet_nobig_flt_routines(), R0b)
+    end,
+    R1 = case al_truthy(HasFlt) of
+        true -> R1a;
+        false -> xa_append_fast(xa_be_wasm_diet_no_f64_arith(RtSet), R1a)
     end,
     R2 = al_cons([
     routine,

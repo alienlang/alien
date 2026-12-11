@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 186 fns, 0 structs | 64 effectful]
+// [Alien pure view (cpp) | 187 fns, 0 structs | 64 effectful]
 // effects: sys-exec=11, spawn=2
 
 #include <any>
@@ -3505,10 +3505,23 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
+/// Recover the AArch64 dotprod override flag (`"--no-a64-dotprod"`, `"--a64-dotprod"`, or `nil`) from a build mode.
+// local
+[[nodiscard]] AlVal xal_a64_dp_dd_flag(std::string mode) {
+  if (al_string_find(mode, "+no-a64-dotprod", int64_t{0}) >= int64_t{0}) {
+    return "--no-a64-dotprod";
+  } else if (al_string_find(mode, "+a64-dotprod", int64_t{0}) >= int64_t{0}) {
+    return "--a64-dotprod";
+  } else {
+    return nullptr;
+  }
+}
+
 /// Compiler flags after `--` forwarded to user and stdlib compilation jobs (`--verify-ir` first for `xa-cli-verify-ir-p`).
 [[nodiscard]] XalStrlist xal_build_dd_flags_ext(std::string mode) {
   const auto acr = xal_acr_mode_of(mode);
   const auto lse = xal_a64_lse_dd_flag(mode);
+  const auto dp = xal_a64_dp_dd_flag(mode);
   return al_append(al_if(al_truthy(xal_verify_ir_mode_p(mode)), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_append(al_if((al_string_find(mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_list("--fp-contract=fast"); }, [&]() { return nullptr; }), al_append(al_if(xal_o2_mode_p(mode), [&]() { return al_list("-O2"); }, [&]() { return nullptr; }), al_append([&]() -> AlVal {
     if (al_equal(acr, "acr")) {
       return al_list("--acr");
@@ -3517,7 +3530,7 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
     } else {
       return nullptr;
     }
-  }(), al_if(al_truthy(lse), [&]() { return al_list(lse); }, [&]() { return nullptr; })))));
+  }(), al_append(al_if(al_truthy(lse), [&]() { return al_list(lse); }, [&]() { return nullptr; }), al_if(al_truthy(dp), [&]() { return al_list(dp); }, [&]() { return nullptr; }))))));
 }
 
 /// Cache key for `_runtime_acr_<sha>.xao2`: keyed per compiler binary and target so one ACR runtime serves all modes.
@@ -3982,12 +3995,28 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }();
   const auto rt_bmode = [&]() -> AlVal {
     if (al_truthy(is_a64)) {
-      if (al_string_find(tc_mode, "+no-a64-lse", int64_t{0}) >= int64_t{0}) {
-        return "+no-a64-lse";
-      } else if (al_string_find(tc_mode, "+a64-lse", int64_t{0}) >= int64_t{0}) {
-        return "+a64-lse";
-      } else {
+      const auto m0 = [&]() -> AlVal {
+        if (al_string_find(tc_mode, "+no-a64-lse", int64_t{0}) >= int64_t{0}) {
+          return "+no-a64-lse";
+        } else if (al_string_find(tc_mode, "+a64-lse", int64_t{0}) >= int64_t{0}) {
+          return "+a64-lse";
+        } else {
+          return "";
+        }
+      }();
+      const auto m1 = [&]() -> AlVal {
+        if (al_string_find(tc_mode, "+no-a64-dotprod", int64_t{0}) >= int64_t{0}) {
+          return al_cat(m0, "+no-a64-dotprod");
+        } else if (al_string_find(tc_mode, "+a64-dotprod", int64_t{0}) >= int64_t{0}) {
+          return al_cat(m0, "+a64-dotprod");
+        } else {
+          return m0;
+        }
+      }();
+      if (al_equal(m1, "")) {
         return nullptr;
+      } else {
+        return m1;
       }
     } else {
       return nullptr;
@@ -5176,8 +5205,10 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   const auto b3 = al_if((al_string_find(tc_mode, "verify-ir", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b2, al_list("--verify-ir")); }, [&]() { return b2; });
   const auto b4 = al_if((al_string_find(tc_mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b3, al_list("--fp-contract=fast")); }, [&]() { return b3; });
   const auto lse = al_if(al_truthy(is_ios), [&]() { return xal_a64_lse_dd_flag(tc_mode); }, [&]() { return nullptr; });
+  const auto dp = al_if(al_truthy(is_ios), [&]() { return xal_a64_dp_dd_flag(tc_mode); }, [&]() { return nullptr; });
   const auto b5 = al_if(al_truthy(lse), [&]() { return al_append(b4, al_list(lse)); }, [&]() { return b4; });
-  return al_append(b5, al_list(in_flag, in_val));
+  const auto b6 = al_if(al_truthy(dp), [&]() { return al_append(b5, al_list(dp)); }, [&]() { return b5; });
+  return al_append(b6, al_list(in_flag, in_val));
 }
 
 /// Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and

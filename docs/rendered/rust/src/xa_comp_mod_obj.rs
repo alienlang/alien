@@ -1734,10 +1734,8 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
     let init_ir = tail(ipr);
     let bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf));
     let tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, HashMap::new());
-    let udata0 = xa_build_user_data_pooled(modf);
-    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
-    let pre_refs = {
-        let __th_1 = xa_obj_x64_collect_ref_lbls(udata, tmpl_refs);
+    let code_refs = {
+        let __th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), tmpl_refs);
         let __th_2 = xa_obj_x64_collect_ref_lbls(entry_ir, __th_1);
         let __th_3 = xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2);
         let __th_4 = xa_obj_x64_collect_ref_lbls(exp_ir, __th_3);
@@ -1747,6 +1745,9 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
         let __th_8 = xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_7);
         xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_8)
     };
+    let udata0 = xa_build_user_data_shaken(modf, code_refs);
+    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) } else { udata0 });
+    let pre_refs = xa_obj_x64_collect_ref_lbls(udata, code_refs);
     let tramp_base = xa_obj_x64_tramps_shaken(None, None, None, (if al_truthy(&(lib_p)) { lib_p } else { has_ffi }), None, xa_sb_has_p("rt_gc_run", kept_m), xa_rt_ffi_bmi2_needed_p(kept_m), pre_refs, None);
     let pthr_ir = if (!(al_truthy(&(xa_sb_has_p("rt_thr_pthread_start", pre_refs))))) {
         None
@@ -1869,7 +1870,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     };
     let extra_roots = xa_append_fast(
         eb_roots,
-        xa_obj_rt_roots_for_opts_qs(cmod2, lib_p, has_ffi, exact_p, true, qs_p, ir_refs, bclo_flbls)
+        xa_obj_rt_roots_for_opts_qs(cmod2, lib_p, has_ffi, exact_p, None, qs_p, ir_refs, bclo_flbls)
     );
     let u_refs0 = if al_truthy(&(uses_jit_p)) {
         None
@@ -2315,13 +2316,11 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             )
         )
     };
-    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_pooled(modf), None);
-    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
-    let pre_refs = if al_truthy(&(uses_jit_p)) {
+    let code_refs = if al_truthy(&(uses_jit_p)) {
         None
     } else {
         {
-            let __th_1 = xa_obj_a64_collect_ref_lbls(udata, t_refs);
+            let __th_1 = xa_obj_x64_collect_ref_lbls(xa_cmod_xcmdata(modf), t_refs);
             let __th_2 = xa_obj_a64_collect_ref_lbls(entry_ir, __th_1);
             let __th_3 = xa_obj_a64_collect_ref_lbls(exp_ir, __th_2);
             let __th_4 = xa_obj_a64_collect_ref_lbls(cb_ir, __th_3);
@@ -2329,6 +2328,9 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
             xa_obj_add_bclo_flbls(bclo_refs, bclo_tbl, __th_5)
         }
     };
+    let udata0 = xa_be_a64_x86data_to_a64_loop(xa_build_user_data_shaken(modf, code_refs), None);
+    let udata = (if al_truthy(&(sa_p)) { xa_append_fast(udata0, xa_obj_a64_sa_anchor_data()) } else { udata0 });
+    let pre_refs = (if al_truthy(&(uses_jit_p)) { None } else { xa_obj_a64_collect_ref_lbls(udata, code_refs) });
     let shani_p = if al_truthy(&(uses_jit_p)) {
         uses_jit_p
     } else {
@@ -3141,6 +3143,8 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(rest, map_put(opts_2, "eval-host", true))
         } else if ((a == "--a64-lse") || (a == "--no-a64-lse")) {
             xa_obj_cli_parse(rest, map_put(opts_2, "a64-lse", (a == "--a64-lse")))
+        } else if ((a == "--a64-dotprod") || (a == "--no-a64-dotprod")) {
+            xa_obj_cli_parse(rest, opts_2)
         } else if (a == "--file") {
             xa_obj_cli_parse(tail(rest), map_put(opts_2, "file", head(rest)))
         } else if (a == "--aln-manifest") {

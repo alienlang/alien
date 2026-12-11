@@ -1585,8 +1585,8 @@ private fun xaAirRtScanQvalLoop(stk: Any?, flags: Any?): Any? {
 }
 
 // Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-// Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-// IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+// Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+// explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 fun xaAirRtQflagsToRoots(flags: Any?, f64P: Any?, acc: Any?): Any? {
     val a00 = if (!((flags and 32L) == 0L)) Pair("rt_f64_box", acc) else acc
     val a0 = if (!((flags and 1L) == 0L)) Pair(if (f64P != null) "rt_b_f64" else "rt_f64_box", a00) else a00
@@ -1927,7 +1927,7 @@ fun xaAirRtRawScanBody(stk: Any?, target: Any?, bcloTbl: Any?, acc: Any?): Any? 
                 }
             }
             f64p(form) -> {
-                return xaAirRtRawScanBody(rem, target, bcloTbl, if (target == "x86-64") Pair("rt_b_f64", acc) else acc)
+                return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
             }
             !pairp(form) -> {
                 return xaAirRtRawScanBody(rem, target, bcloTbl, acc)
@@ -2044,12 +2044,7 @@ fun xaAirRtRawScanBody(stk: Any?, target: Any?, bcloTbl: Any?, acc: Any?): Any? 
                         )
                     }
                     hd == "f" -> {
-                        return xaAirRtRawScanBody(
-                            rem,
-                            target,
-                            bcloTbl,
-                            if (target == "x86-64") Pair("rt_b_f64", acc_2) else acc_2
-                        )
+                        return xaAirRtRawScanBody(rem, target, bcloTbl, acc_2)
                     }
                     hd == "trap" -> {
                         val kind = xaAirRtKwStr(nth(1L, form))

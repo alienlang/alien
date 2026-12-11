@@ -972,7 +972,7 @@ pub fn xa_air_m4b_extra_roots_opts(cmod: Val, bclo_refs: Val, bclo_tbl: Val, use
         r0a
     };
     let __th_1 = (if xa_cmod_xcmbigord(cmod).is_none() { r0 } else { cons("rt_cstr_to_num", r0) });
-    let __th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), true, __th_1);
+    let __th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), None, __th_1);
     xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, __th_2)
 }
 
@@ -2638,7 +2638,7 @@ pub fn xa_air_m4b_unpack_fused_loop(raw_vec: Val, idx: Val, n: Val, chunks_rev: 
         let cquos = nth(9, pch);
         let nqs = (if al_truthy(&(njit)) { qs_cells } else { xa_air_m4b_qs_cells_sum(cquos, qs_cells) });
         let qrefs0 = (if (al_truthy(&(njit)) || (nth(8, pch)).is_none()) { None } else { vec!["rt_cstr_to_num"] });
-        let qrefs = (if al_truthy(&(njit)) { None } else { xa_air_rt_scan_quos_roots(cquos, true, qrefs0) });
+        let qrefs = (if al_truthy(&(njit)) { None } else { xa_air_rt_scan_quos_roots(cquos, None, qrefs0) });
         let crefs1 = (if qrefs.is_none() { crefs } else { xa_rev_prepend(qrefs, crefs) });
         let br = if al_truthy(&(njit)) {
             cons(bseen, bacc)
@@ -2684,7 +2684,7 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
         let bclo_fns = xa_air_m4b_bclo_target_fns(bclo_refs0, bclo_tbl, None);
         let init_q = xa_air_rt_scan_quos_roots(
             xa_cmod_xcmquos(cmod0b),
-            true,
+            None,
             (if xa_cmod_xcmbigord(cmod0b).is_none() { None } else { vec!["rt_cstr_to_num"] })
         );
         let q_extra = (if pairp(has_quos_p) { has_quos_p } else { (if has_quos_p.is_none() { None } else { vec![
@@ -2693,7 +2693,7 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
             "rt_w2p_alloc_vec_nil",
             "rt_b_cons",
             "rt_b_map_from_pairs",
-            "rt_b_f64",
+            "rt_f64_box",
             "rt_cstr_to_num"
         ] }) });
         let u_all = xa_append_fast(bclo_fns, xa_append_fast(init_q, q_extra));
@@ -2709,7 +2709,7 @@ pub fn xa_air_m4b_select_rt_raw_prep(u_refs: Val, cmod0b: Val, uses_jit_p: Val, 
                 cons(
                     "rt_cstr_to_num",
                     cons(
-                        "rt_b_f64",
+                        "rt_f64_box",
                         cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
                     )
                 )

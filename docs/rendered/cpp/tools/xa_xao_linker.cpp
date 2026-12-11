@@ -338,7 +338,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
 
 /// Return the single-line CLI usage string for alien-link.
 [[nodiscard]] std::string xal_usage_line() {
-  return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--json] | --self-test | --help";
+  return "Usage: alien-link --manifest <file> --out-elf|--out <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux|aarch64-apple-darwin|aarch64-apple-ios|aarch64-apple-ios-sim|x86_64-pc-windows-msvc] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--a64-lse|--no-a64-lse] [--a64-dotprod|--no-a64-dotprod] [--json] | --self-test | --help";
 }
 
 /// Check whether the leading CLI argument requests help (--help or -h).
@@ -398,13 +398,17 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
       const auto bss_sz = al_at_c<5>(opts);
       const auto as_json = al_at_c<6>(opts);
       const auto a64_lse = al_vec_get_or(opts, int64_t{14}, "");
-      const auto mode = xal_compiler_build_mode_ex(
-        al_at_c<9>(opts),
-        al_at_c<10>(opts),
-        al_vec_get_or(opts, int64_t{11}, ""),
-        al_vec_get_or(opts, int64_t{12}, nullptr),
-        al_vec_get_or(opts, int64_t{13}, ""),
-        a64_lse
+      const auto a64_dp = al_vec_get_or(opts, int64_t{15}, "");
+      const auto mode = xal_compiler_build_mode_dp(
+        xal_compiler_build_mode_ex(
+          al_at_c<9>(opts),
+          al_at_c<10>(opts),
+          al_vec_get_or(opts, int64_t{11}, ""),
+          al_vec_get_or(opts, int64_t{12}, nullptr),
+          al_vec_get_or(opts, int64_t{13}, ""),
+          a64_lse
+        ),
+        a64_dp
       );
       const auto target = al_at_c<8>(opts);
       if ((!(al_equal(a64_lse, ""))) &&
@@ -413,6 +417,13 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
           al_equal(target, "aarch64-apple-ios") ||
           al_equal(target, "aarch64-apple-ios-sim")))) {
         (void)(al_print(al_cat("ERROR: ", (al_equal(a64_lse, "off") ? "--no-a64-lse" : "--a64-lse"), " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")));
+        return int64_t{1};
+      } else if ((!(al_equal(a64_dp, ""))) &&
+        (!(al_equal(target, "aarch64-linux") ||
+          al_equal(target, "aarch64-apple-darwin") ||
+          al_equal(target, "aarch64-apple-ios") ||
+          al_equal(target, "aarch64-apple-ios-sim")))) {
+        (void)(al_print(al_cat("ERROR: ", (al_equal(a64_dp, "off") ? "--no-a64-dotprod" : "--a64-dotprod"), " is only supported on AArch64 targets (aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim)")));
         return int64_t{1};
       } else if (al_equal(target, "aarch64-apple-darwin") &&
         (!(al_equal(al_vec_get_or(opts, int64_t{13}, ""), "")))) {

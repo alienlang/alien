@@ -1436,7 +1436,10 @@ func xaAcrCompileUserFormsA64(forms any, o2P any, preemptP any, capsStr any, con
 		if (nth(0, ver) == nil) {
 			panic(alCat("acr-compile-a64: optional AIR verification failed: ", xaBeA64JoinErrs(nth(1, ver))))
 		} else {
-			cmod0p := xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP())
+			cmod0p := xaBeA64CmodWithDotprod(
+				xaBeA64CmodWithLse(xaAirPreinternDataLoop(xaAirModData(lmod1), cmod0b), xaBeA64CliLseP()),
+				xaBeA64CliDotprodP(),
+			)
 			fSp := xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmod0p), nil, nil)
 			raTgt := xaAirRaTargetA64()
 			svM := xaBeA64ComputeSvLbls(userLfuncs, fnLblMap)

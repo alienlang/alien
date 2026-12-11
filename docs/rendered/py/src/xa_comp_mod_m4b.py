@@ -887,7 +887,7 @@ def xa_air_m4b_extra_roots_opts(cmod, bclo_refs, bclo_tbl, uses_jit_p):
         else r0a
     )
     __th_1 = (r0 if (xa_cmod_xcmbigord(cmod) is None) else cons("rt_cstr_to_num", r0))
-    __th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), True, __th_1)
+    __th_2 = xa_air_rt_scan_quos_roots(xa_cmod_xcmquos(cmod), None, __th_1)
     return xa_air_m4b_bclo_target_fns(bclo_refs, bclo_tbl, __th_2)
 
 # True when the shaken runtime retains any SHA-256 routine that calls `rt_sha256_blocks_shani`.
@@ -2369,7 +2369,7 @@ def xa_air_m4b_unpack_fused_loop(raw_vec, idx, n, chunks_rev, jit_p, bseen, bacc
         cquos = nth(9, pch)
         nqs = (qs_cells if al_truthy(njit) else xa_air_m4b_qs_cells_sum(cquos, qs_cells))
         qrefs0 = (None if (al_truthy(njit) or (nth(8, pch) is None)) else ["rt_cstr_to_num"])
-        qrefs = (None if al_truthy(njit) else xa_air_rt_scan_quos_roots(cquos, True, qrefs0))
+        qrefs = (None if al_truthy(njit) else xa_air_rt_scan_quos_roots(cquos, None, qrefs0))
         crefs1 = (crefs if (qrefs is None) else xa_rev_prepend(qrefs, crefs))
         br = (cons(bseen, bacc) if al_truthy(njit) else xa_air_m4b_dedup_refs_loop(cbclos, bseen, bacc))
         rr = (cons(rseen, racc) if al_truthy(njit) else xa_air_m4b_dedup_refs_loop(crefs1, rseen, racc))
@@ -2402,7 +2402,7 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
         bclo_fns = xa_air_m4b_bclo_target_fns(bclo_refs0, bclo_tbl, None)
         init_q = xa_air_rt_scan_quos_roots(
             xa_cmod_xcmquos(cmod0b),
-            True,
+            None,
             (None if (xa_cmod_xcmbigord(cmod0b) is None) else ["rt_cstr_to_num"])
         )
         q_extra = (has_quos_p if pairp(has_quos_p) else (None if (has_quos_p is None) else [
@@ -2411,7 +2411,7 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
             "rt_w2p_alloc_vec_nil",
             "rt_b_cons",
             "rt_b_map_from_pairs",
-            "rt_b_f64",
+            "rt_f64_box",
             "rt_cstr_to_num"
         ]))
         u_all = xa_append_fast(bclo_fns, xa_append_fast(init_q, q_extra))
@@ -2429,7 +2429,7 @@ def xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_qu
                 cons(
                     "rt_cstr_to_num",
                     cons(
-                        "rt_b_f64",
+                        "rt_f64_box",
                         cons("rt_w2p_alloc_vec_nil", xa_air_m4b_extra_roots_opts(cmod0b, bclo_refs0, bclo_tbl, None))
                     )
                 )

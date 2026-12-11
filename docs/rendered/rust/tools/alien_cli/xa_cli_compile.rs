@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 84 effectful]
+// [Alien pure view (rust) | 202 fns, 0 structs | 84 effectful]
 // effects: sys-exec=15
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -863,7 +863,9 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let fpc = opts.get("fp-contract");
                             let r8 = (if fpc.is_none() { r7 } else { cons(concat("--fp-contract=", fpc), r7) });
                             let lse_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
-                            let cmd = reverse((if lse_f.is_none() { r8 } else { cons(lse_f, r8) }));
+                            let dp_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_dotprod_flag(opts) } else { None });
+                            let r9 = (if lse_f.is_none() { r8 } else { cons(lse_f, r8) });
+                            let cmd = reverse((if dp_f.is_none() { r9 } else { cons(dp_f, r9) }));
                             let ex = sys_exec(cmd, "");
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
@@ -934,6 +936,19 @@ fn xac_a64_lse_flag(opts: XacOpts) -> Val {
         "--a64-lse"
     } else if (v == "off") {
         "--no-a64-lse"
+    } else {
+        None
+    }
+}
+
+/// Return `"--a64-dotprod"`, `"--no-a64-dotprod"`, or `nil` for the effective AArch64 dotprod override in `opts`.
+// local
+fn xac_a64_dotprod_flag(opts: XacOpts) -> Val {
+    let v = opts.get("a64-dotprod");
+    if (v == "on") {
+        "--a64-dotprod"
+    } else if (v == "off") {
+        "--no-a64-dotprod"
     } else {
         None
     }
@@ -1287,11 +1302,13 @@ pub fn xac_run_elf_compile(opts: XacOpts, compiler: String, bin_path: String) ->
         let tail0 = vec!["--out-elf", bin_path];
         let tail1 = (if al_truthy(&(opts.get("no-typecheck"))) { append(tail0, vec!["--no-typecheck"]) } else { (if al_truthy(&(opts.get("strict-types"))) { append(tail0, vec!["--strict-types"]) } else { tail0 }) });
         let lse_f = (if al_truthy(&(is_a64)) { xac_a64_lse_flag(opts) } else { None });
+        let dp_f = (if al_truthy(&(is_a64)) { xac_a64_dotprod_flag(opts) } else { None });
         let verify_ir = opts.get("verify-ir");
         let fpc = opts.get("fp-contract");
         let extra = append(
             (if al_truthy(&(verify_ir)) { vec!["--verify-ir"] } else { None }),
             (if al_truthy(&(lse_f)) { vec![lse_f] } else { None }),
+            (if al_truthy(&(dp_f)) { vec![dp_f] } else { None }),
             (if fpc.is_none() { None } else { vec![concat("--fp-contract=", fpc)] })
         );
         let tail_2 = (if al_truthy(&(extra)) { append(tail1, cons("--", extra)) } else { tail1 });
@@ -1948,7 +1965,9 @@ pub fn xac_apple_acr_obj_argv(opts: XacOpts, compiler: String, obj_path: String)
     let r2c = xac_push_opt_kv(r2b, "--emit-modulemap", opts.get("emit-modulemap"));
     let r2s = xac_push_opt_flag(r2c, "--strict-c-abi", opts.get("strict-c-abi"));
     let lse_f = (if al_truthy(&(xac_any_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
-    let r2d = (if (!lse_f.is_none()) { cons(lse_f, r2s) } else { r2s });
+    let dp_f = (if al_truthy(&(xac_any_a64_target_p(opts))) { xac_a64_dotprod_flag(opts) } else { None });
+    let r2d0 = (if (!lse_f.is_none()) { cons(lse_f, r2s) } else { r2s });
+    let r2d = (if (!dp_f.is_none()) { cons(dp_f, r2d0) } else { r2d0 });
     let fpc = opts.get("fp-contract");
     let r2e = (if fpc.is_none() { r2d } else { cons(concat("--fp-contract=", fpc), r2d) });
     let r3 = cons((if al_truthy(&(opts.get("o2"))) { "-O2" } else { "-O1" }), r2e);
@@ -2000,7 +2019,9 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
         opts.get("verify-ir")
     );
     let lse_f = xac_a64_lse_flag(opts);
-    let r10a = xac_push_wasm_flags(opts, (if (!lse_f.is_none()) { cons(lse_f, r10) } else { r10 }));
+    let dp_f = xac_a64_dotprod_flag(opts);
+    let r10l = (if (!lse_f.is_none()) { cons(lse_f, r10) } else { r10 });
+    let r10a = xac_push_wasm_flags(opts, (if (!dp_f.is_none()) { cons(dp_f, r10l) } else { r10l }));
     let fpc = opts.get("fp-contract");
     let r10b = (if fpc.is_none() { r10a } else { cons(concat("--fp-contract=", fpc), r10a) });
     let man = opts.get("manifest");
@@ -3304,6 +3325,7 @@ fn xac_mc_hashed_opt_keys() -> XacStrlist {
         "sdk-version",
         "android-api",
         "a64-lse",
+        "a64-dotprod",
         "gc-size",
         "fp-contract",
         "acr",

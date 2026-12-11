@@ -1744,51 +1744,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
       sexp(sexp(al_sym("mx"), al_sym("i64"))),
       al_sym("->"),
       nullptr,
-      sexp(al_sym("attrs"), al_sym("noreturn")),
+      sexp(al_sym("attrs"), al_sym("noguard"), al_sym("noreturn")),
       sexp(al_sym("call-void"), "rt_restore_heap_regs"),
       sexp(
         al_sym("if"),
-        sexp(
-          al_sym("not"),
-          sexp(
-            al_sym("or"),
-            sexp(al_sym("=="), al_sym("mx"), int64_t{33554432}),
-            sexp(al_sym("=="), al_sym("mx"), int64_t{134217724}),
-            sexp(al_sym("=="), al_sym("mx"), int64_t{268435456})
-          )
-        ),
-        sexp(al_sym("tailcall"), "rt_prim_oob")
+        sexp(al_sym("=="), al_sym("mx"), int64_t{33554432}),
+        sexp(al_sym("tailcall"), "rt_fatal_str", sexp(al_sym("data"), "rt_d_ef_vsz_33m"))
       ),
       sexp(
-        al_sym("let*"),
-        sexp(
-          sexp(
-            al_sym("m1"),
-            al_sym("val"),
-            sexp(
-              al_sym("call"),
-              "rt_str_append2",
-              sexp(al_sym("data"), "rt_d_ef_vsz1"),
-              sexp(
-                al_sym("call"),
-                "rt_b_number_to_string",
-                sexp(al_sym("fix-word"), sexp(al_sym("shl"), al_sym("mx"), int64_t{3}))
-              )
-            )
-          ),
-          sexp(
-            al_sym("m2"),
-            al_sym("val"),
-            sexp(
-              al_sym("call"),
-              "rt_str_append2",
-              al_sym("m1"),
-              sexp(al_sym("data"), "rt_d_ef_vsz2")
-            )
-          )
-        ),
-        sexp(al_sym("tailcall"), "rt_fatal_str", al_sym("m2"))
-      )
+        al_sym("if"),
+        sexp(al_sym("=="), al_sym("mx"), int64_t{134217724}),
+        sexp(al_sym("tailcall"), "rt_fatal_str", sexp(al_sym("data"), "rt_d_ef_vsz_134m"))
+      ),
+      sexp(
+        al_sym("if"),
+        sexp(al_sym("=="), al_sym("mx"), int64_t{268435456}),
+        sexp(al_sym("tailcall"), "rt_fatal_str", sexp(al_sym("data"), "rt_d_ef_vsz_268m"))
+      ),
+      sexp(al_sym("tailcall"), "rt_prim_oob")
     ),
     sexp(
       al_sym("routine"),

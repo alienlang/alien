@@ -817,9 +817,12 @@ xa_dwarf_a64_link(Cmod, CodeChunks, RtData, Udata, JitNoteP) ->
 %% symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 % !caps: (!jit !io !fs-ro !try)
 xa_compile_air_a64_elf_dbg(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, Dbg) ->
-    Cmod0 = xa_be_a64_cmod_with_lse(
-        xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
-        xa_be_a64_cli_lse_p()
+    Cmod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
     ),
     Cap = xa_be_a64_build_elf_from_cmod(xa_cmod_upd(Cmod0, ':dbg', xa_dws_ctx(al_nth(1, Dbg))), Prof),
     case ((is_tuple(Cap) andalso element(1, Cap) =:= al_vec) andalso

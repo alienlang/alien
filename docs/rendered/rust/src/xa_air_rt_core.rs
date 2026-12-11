@@ -133,6 +133,24 @@ pub fn xa_air_rt_core_data() -> Val {
         ],
         vec![sym("data"), "rt_d_ef_vsz1", "string", "Vector size out of range (valid sizes are 0 to "],
         vec![sym("data"), "rt_d_ef_vsz2", "string", " elements)\n"],
+        vec![
+            sym("data"),
+            "rt_d_ef_vsz_33m",
+            "string",
+            "Vector size out of range (valid sizes are 0 to 33554432 elements)\n"
+        ],
+        vec![
+            sym("data"),
+            "rt_d_ef_vsz_134m",
+            "string",
+            "Vector size out of range (valid sizes are 0 to 134217724 elements)\n"
+        ],
+        vec![
+            sym("data"),
+            "rt_d_ef_vsz_268m",
+            "string",
+            "Vector size out of range (valid sizes are 0 to 268435456 elements)\n"
+        ],
         vec![sym("data"), "rt_d_prof_hdr", "string", "PROFILE_TOP:\n"],
         vec![sym("data"), "rt_d_prof_at", "string", "  at "],
         vec![sym("data"), "rt_d_prof_calls", "string", " calls="],

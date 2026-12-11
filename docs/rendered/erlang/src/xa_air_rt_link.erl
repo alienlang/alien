@@ -1587,8 +1587,8 @@ end),
     end.
 
 %% Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-%% Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-%% IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+%% Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+%% explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 xa_air_rt_qflags_to_roots(Flags, F64P, Acc) ->
     A00 = case (not ((Flags band 32) =:= 0)) of
         true -> al_cons("rt_f64_box", Acc);
@@ -1956,15 +1956,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                     false -> xa_air_rt_raw_scan_body(Rem, Target, BcloTbl, Acc)
                 end;
                 false -> case is_float(Form) of
-                    true -> xa_air_rt_raw_scan_body(
-                        Rem,
-                        Target,
-                        BcloTbl,
-                        case (Target =:= "x86-64") of
-                            true -> al_cons("rt_b_f64", Acc);
-                            false -> Acc
-                        end
-                    );
+                    true -> xa_air_rt_raw_scan_body(Rem, Target, BcloTbl, Acc);
                     false -> case (not (is_list(Form) andalso Form =/= [])) of
                         true -> xa_air_rt_raw_scan_body(Rem, Target, BcloTbl, Acc);
                         false -> case (not al_truthy(xa_air_proper_list_p(Form))) of
@@ -2099,15 +2091,7 @@ xa_air_rt_raw_scan_body(Stk, Target, BcloTbl, Acc) ->
                                                                                     end
                                                                                 );
                                                                                 false -> case (Hd =:= "f") of
-                                                                                    true -> xa_air_rt_raw_scan_body(
-                                                                                        Rem,
-                                                                                        Target,
-                                                                                        BcloTbl,
-                                                                                        case (Target =:= "x86-64") of
-                                                                                            true -> al_cons("rt_b_f64", Acc_1);
-                                                                                            false -> Acc_1
-                                                                                        end
-                                                                                    );
+                                                                                    true -> xa_air_rt_raw_scan_body(Rem, Target, BcloTbl, Acc_1);
                                                                                     false -> case (Hd =:= "trap") of
                                                                                         true -> Kind = xa_air_rt_kw_str(al_nth(1, Form)),
                                                                                         xa_air_rt_raw_scan_body(

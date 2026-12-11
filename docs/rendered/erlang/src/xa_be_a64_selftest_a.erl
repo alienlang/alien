@@ -197,6 +197,7 @@ xa_be_a64_neon_enc_table() ->
         [['v-smull2-h8', 0, 1, 2], 1310900256],
         [['v-saddlp-s4', 0, 1], 1314924576],
         [['v-addp-s4', 0, 1, 2], 1319287840],
+        [['v-sdot-s4', 0, 1, 2], 1317180448],
         [['v-ushr', b8, 0, 1, 1], 789513248],
         [['v-ushr', b16, 31, 30, 7], 1862862815],
         [['v-ushr', h4, 2, 3, 15], 789644386],
@@ -2349,7 +2350,11 @@ xa_be_a64_air_elf_cli() ->
         true -> al_cdr(Pr);
         false -> error(("A64 AIR-L parse failed: " ++ al_str(al_cdr(Pr))))
     end,
-    Res = xa_be_a64_compile_mod_opts(M, #{}, xa_cmod_new(), nil, true),
+    Cmod = case ((xa_list_len(Args) >= 3) andalso (al_nth(2, Args) =:= "--a64-dotprod")) of
+        true -> xa_be_a64_cmod_with_dotprod(xa_cmod_new(), on);
+        false -> xa_cmod_new()
+    end,
+    Res = xa_be_a64_compile_mod_opts(M, #{}, Cmod, nil, true),
     Irs = case al_truthy(xa_air_err_p(Res)) of
         true -> error(al_str(al_cdr(Res)));
         false -> al_nth(1, Res)

@@ -255,11 +255,13 @@
           (if (pairp mo) (xa-nth-safe 6 mo) nil)
           t)))
 
-;; Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+;; Construct `mt-opts` with optional AArch64 LSE/dotprod overrides and CLI `--strict-c-abi` flag attached.
 (def xa-mt-opts-mk-cli (tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver lse-mode) (!io !try)
-  (xa-mt-opts-with-strict-c-abi
-    (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver) lse-mode)
-    (xa-ffi-cli-strict-c-abi-p)))
+  (xa-be-a64-mt-opts-with-dotprod
+    (xa-mt-opts-with-strict-c-abi
+      (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk tgt-desc out-obj-p lib-mode-p lib-prefix minos sdk-ver) lse-mode)
+      (xa-ffi-cli-strict-c-abi-p))
+    (xa-be-a64-cli-dotprod-p)))
 
 ;; Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
 (def xa-cmod-strict-c-abi-p (mod)
@@ -569,9 +571,7 @@
     ((symbolp qv)
      (let ((low (string-downcase (str qv))))
        (list maxs (fx+ w 1) (if (equal low "t") mod (cdr (xa-cmod-intern-sym low mod))))))
-    ((f64p qv)
-     (let ((fs (f64->str qv)))
-       (list maxs (fx+ w 2) (if (fx= (len fs) 0) mod (cdr (xa-cmod-intern-str fs mod))))))
+    ((f64p qv) (list maxs (fx+ w 2) mod))
     ((null (pairp qv)) (error (cat "Unsupported quoted literal value: " (format-sexp qv))))
     ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit"))
      (xa-init-preintern-qvec (cdr qv) slot maxs w mod))
@@ -713,7 +713,8 @@
          (let ((lbl (xa-init-qenv-lbl "xsym_" (get (at qenv 0) low) (at qenv 3))))
            (cons (list 16 dst lbl) acc)))))
     ((f64p qv)
-     (let ((a1 (cons (list 9 "rt_b_f64") (xa-init-emit-str-buf (f64->str qv) 7 qenv acc))))
+     (let ((a1 (cons (list 9 "rt_f64_box")
+                 (cons (list 79 0 0) (cons (list 4 0 (xa-be-a64-f64-to-bits qv)) acc)))))
        (if (fx= dst 0) a1 (cons (list 1 dst 0) a1))))
     ((null (pairp qv)) (error (cat "Unsupported quoted literal value: " (format-sexp qv))))
     ((and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit"))
@@ -814,14 +815,14 @@
         (xa-init-merge-qchunks res-vec 0 (vec-len res-vec) vbase (car sst) (nth 1 sst) (nth 2 sst))))))
 
 ;; Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
-;; An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+;; An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
 (def xa-init-build-qval (qv ctx mod)
   (cond
     ((null qv) (cons ctx (xa-emit mod (mov-ri 0 7))))
     ((numberp qv) (cons ctx (xa-cg-int qv mod)))
     ((stringp qv) (cons ctx (xa-cg-str qv mod)))
     ((symbolp qv) (cons ctx (xa-cg-sym-lit (str qv) mod)))
-    ((f64p qv) (cons ctx (xa-emit (xa-cg-str-into (f64->str qv) 7 mod) (call "rt_b_f64"))))
+    ((f64p qv) (cons ctx (xa-emit mod (mov-ri 0 (xa-be-a64-f64-to-bits qv)) (movq-xr 0 0) (call "rt_f64_box"))))
     ((null (pairp qv)) (error (cat "Unsupported quoted literal value: " (format-sexp qv))))
     ((and
        (symbolp (car qv))
@@ -1358,9 +1359,47 @@
 (def xa-build-user-data (mod)
   (xa-build-user-data-opts mod nil t))
 
+;; Emit static function name C-strings (`xen_*`) and closures (`xclo_*`) only for labels present in `live-m`.
+(def- xa-emit-data-fnclos-live (names mod live-m acc)
+  (if (null names)
+    acc
+    (let* ((fname (car names))
+           (frec (cdr (xa-sb-get fname (xa-cmod-xcmfuns mod))))
+           (fid (car frec)) (arity (nth 1 frec))
+           (flbl (xa-fn-lbl-of fid fname mod))
+           (clbl (xa-clo-lbl-of fid fname mod))
+           (elbl (xa-obj-sym "xen_" fid mod))
+           (a1 (if (xa-sb-has-p elbl live-m) (xa-rt-data-cstr elbl fname acc) acc))
+           (a2 (if (xa-sb-has-p clbl live-m) (xa-rt-data-bclo clbl flbl arity a1) a1)))
+      (xa-emit-data-fnclos-live (cdr names) mod live-m a2))))
+
 ;; Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 (def xa-build-user-data-pooled (mod)
   (xa-build-user-data-opts mod t t))
+
+;; Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
+(def xa-build-user-data-shaken (mod live-m)
+  (if (or (null live-m) (xa-sb-has-p "xa_exports_table" live-m))
+    (xa-build-user-data-opts mod t t)
+    (let* ((rbigs (reverse (xa-cmod-xcmbigord mod)))
+           (rsyms (reverse (xa-cmod-xcmsymord mod)))
+           (d0 (xa-asm nil (label "xa_user_globals_start")))
+           (d1 (xa-asm d0 (label "xa_const_globals_start")))
+           (d2 (xa-emit-data-bigslots rbigs mod d1))
+           (d3 (xa-emit-data-quoslots (reverse (xa-cmod-xcmquos mod)) mod d2))
+           (d4 (xa-emit-data-symslots rsyms mod d3))
+           (d4b (xa-asm d4 (label "xa_const_globals_end")))
+           (d4c (xa-asm d4b (label "xa_mut_globals_start")))
+           (d4d (xa-emit-data-globs (reverse (xa-cmod-xcmglobord mod)) mod d4c))
+           (d4e (xa-asm d4d (label "xa_mut_globals_end")))
+           (d5 (xa-asm d4e (label "xa_user_globals_end")))
+           (d6 (xa-emit-data-symstrs rsyms mod d5))
+           (d7 (xa-emit-data-bigstrs rbigs mod d6))
+           (d8 (xa-emit-data-strs (reverse (xa-cmod-xcmstrord mod)) mod d7))
+           (d8b (xa-rev-prepend (xa-air-pool-raw-data (xa-cmod-xcmdata mod)) d8))
+           (d9 (xa-emit-data-fnclos-live (xa-cmod-xcmfunord mod) mod live-m d8b))
+           (d10 (if (xa-sb-has-p "xa_prof_table" live-m) (xa-emit-data-prof-table mod d9) d9)))
+      (reverse d10))))
 
 ;; Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 (def xa-peephole-for-mod (insts mod)

@@ -1121,7 +1121,7 @@ func xaAirM4bExtraRootsOpts(cmod any, bcloRefs any, bcloTbl any, usesJitP any) a
 	r0a := func() any { if alTruthy(xaAirM4bMainExportP(cmod)) { return base }; return xaRevPrepend(xaAirM4bGenericCliRoots(), base) }()
 	r0 := func() any { if alTruthy(usesJitP) { return alCons("rt_sandbox_worker_main", alCons("rt_w2s_jit_cli_exec", alCons("rt_w2s_jit_cli_cleanup", r0a))) }; return r0a }()
 	__th_1 := func() any { if (xaCmodXcmbigord(cmod) == nil) { return r0 }; return alCons("rt_cstr_to_num", r0) }()
-	__th_2 := xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), true, __th_1)
+	__th_2 := xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), nil, __th_1)
 	return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, __th_2)
 }
 
@@ -3040,7 +3040,7 @@ func xaAirM4bUnpackFusedLoop(rawVec any, idx any, n any, chunksRev any, jitP any
 		cquos := nth(9, pch)
 		nqs := func() any { if alTruthy(njit) { return qsCells }; return xaAirM4bQsCellsSum(cquos, qsCells) }()
 		qrefs0 := func() any { if (alTruthy(njit) || (nth(8, pch) == nil)) { return nil }; return []any{"rt_cstr_to_num"} }()
-		qrefs := func() any { if alTruthy(njit) { return nil }; return xaAirRtScanQuosRoots(cquos, true, qrefs0) }()
+		qrefs := func() any { if alTruthy(njit) { return nil }; return xaAirRtScanQuosRoots(cquos, nil, qrefs0) }()
 		crefs1 := func() any { if (qrefs == nil) { return crefs }; return xaRevPrepend(qrefs, crefs) }()
 		br := func() any { if alTruthy(njit) { return alCons(bseen, bacc) }; return xaAirM4bDedupRefsLoop(cbclos, bseen, bacc) }()
 		rr := func() any { if alTruthy(njit) { return alCons(rseen, racc) }; return xaAirM4bDedupRefsLoop(crefs1, rseen, racc) }()
@@ -3091,7 +3091,7 @@ func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 		bcloFns := xaAirM4bBcloTargetFns(bcloRefs0, bcloTbl, nil)
 		initQ := xaAirRtScanQuosRoots(
 			xaCmodXcmquos(cmod0b),
-			true,
+			nil,
 			func() any { if (xaCmodXcmbigord(cmod0b) == nil) { return nil }; return []any{"rt_cstr_to_num"} }(),
 		)
 		qExtra := func() any {
@@ -3106,7 +3106,7 @@ func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 					"rt_w2p_alloc_vec_nil",
 					"rt_b_cons",
 					"rt_b_map_from_pairs",
-					"rt_b_f64",
+					"rt_f64_box",
 					"rt_cstr_to_num",
 				}
 			}
@@ -3120,7 +3120,7 @@ func xaAirM4bSelectRtRawPrep(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any,
 			} else {
 				return xaRevPrepend(
 					qExtra,
-					alCons("rt_cstr_to_num", alCons("rt_b_f64", alCons("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil)))),
+					alCons("rt_cstr_to_num", alCons("rt_f64_box", alCons("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, nil)))),
 				)
 			}
 		}()

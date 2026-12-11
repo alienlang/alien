@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 179 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 182 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -201,6 +201,17 @@ function xaBeWasmEmitVf16(ins, widenP, fx, mc, acc) {
   return cons(xaBeWasmSet(d, 123n, fx, head(r)), tail(r));
 }
 
+/** True when reversed local-type list `lts` contains at least one `v128` (123) local. */
+function xaBeWasmHasV128LocalP(lts) {
+  if ((lts === null)) {
+    return null;
+  } else if ((head(lts) === 123n)) {
+    return true;
+  } else {
+    return xaBeWasmHasV128LocalP(tail(lts));
+  }
+}
+
 /** Push a signed byte dot's four pair sums from the selected half of both inputs. */
 // local
 function xaBeWasmSdotByteHalf(a, b, extend, fx, mc, acc) {
@@ -209,32 +220,59 @@ function xaBeWasmSdotByteHalf(a, b, extend, fx, mc, acc) {
   return cons(xaObjWasmSimd(186n, xaObjWasmSimd(extend, head(rb))), tail(rb));
 }
 
-/** Combine the selected pair sums across both halves; recompute the dots to avoid scratch locals. */
+/** True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals). */
 // local
-function xaBeWasmSdotByteShuffle(a, b, mask, fx, mc, acc) {
-  const lo = xaBeWasmSdotByteHalf(a, b, 135n, fx, mc, acc);
-  const hi = xaBeWasmSdotByteHalf(a, b, 136n, fx, tail(lo), head(lo));
-  return cons(xaObjWasmSimdBytes(13n, mask, head(hi)), tail(hi));
+function xaBeWasmInstsHasSdotP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else if (al_equal(al_str(xaAirInstOp(xaAirVInstAt(insts, i))), "v.sdot")) {
+    return true;
+  } else {
+    return xaBeWasmInstsHasSdotP(insts, al_wrap((i + 1n)), n);
+  }
 }
 
-/** Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition. */
+/** True when any block in `blks` contains a `v.sdot` instruction. */
+function xaBeWasmFnHasSdotP(blks, bi, nb) {
+  if ((bi >= nb)) {
+    return null;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi));
+    if (al_truthy(xaBeWasmInstsHasSdotP(insts, 0n, xaAirVNinsts(insts)))) {
+      return true;
+    } else {
+      return xaBeWasmFnHasSdotP(blks, al_wrap((bi + 1n)), nb);
+    }
+  }
+}
+
+/** Combine cached low/high pair-sum locals (`tv0`, `tv1`) via an `i8x16.shuffle` mask. */
+// local
+function xaBeWasmSdotShufLocals(tv0, tv1, mask, acc) {
+  return xaObjWasmSimdBytes(13n, mask, xaObjWasmLocalGet(tv1, xaObjWasmLocalGet(tv0, acc)));
+}
+
+/** Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition; caches each i8 half once in tv0/tv1. */
 function xaBeWasmEmitVsdot(ins, fx, mc, acc) {
   const args = xaAirInstArgs(ins);
   const a = nth(1n, args);
   const b = nth(2n, args);
   const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
   const ety = head(xaBeWasmVinfo(xaBeWasmVopTy(a, fx)));
-  const r0 = xaBeWasmOp(head(args), 123n, null, fx, mc, acc);
-  const r = (
-    al_equal(ety, "i16")
-      ? xaBeWasmVpush2(a, b, 186n, fx, tail(r0), head(r0))
-      : (() => {
-        const ev = xaBeWasmSdotByteShuffle(a, b, [0n, 1n, 2n, 3n, 8n, 9n, 10n, 11n, 16n, 17n, 18n, 19n, 24n, 25n, 26n, 27n], fx, tail(r0), head(r0));
-        const od = xaBeWasmSdotByteShuffle(a, b, [4n, 5n, 6n, 7n, 12n, 13n, 14n, 15n, 20n, 21n, 22n, 23n, 28n, 29n, 30n, 31n], fx, tail(ev), head(ev));
-        return cons(xaObjWasmSimd(174n, head(od)), tail(od));
-      })()
-  );
-  return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(174n, head(r))), tail(r));
+  if (al_equal(ety, "i16")) {
+    const r0 = xaBeWasmOp(head(args), 123n, null, fx, mc, acc);
+    const r = xaBeWasmVpush2(a, b, 186n, fx, tail(r0), head(r0));
+    return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(174n, head(r))), tail(r));
+  } else {
+    const tv0 = (fx.get("tv0") ?? null);
+    const tv1 = (fx.get("tv1") ?? null);
+    const lo = xaBeWasmSdotByteHalf(a, b, 135n, fx, mc, acc);
+    const hi = xaBeWasmSdotByteHalf(a, b, 136n, fx, tail(lo), xaObjWasmLocalSet(tv0, head(lo)));
+    const r0 = xaBeWasmOp(head(args), 123n, null, fx, tail(hi), xaObjWasmLocalSet(tv1, head(hi)));
+    const ev = xaBeWasmSdotShufLocals(tv0, tv1, [0n, 1n, 2n, 3n, 8n, 9n, 10n, 11n, 16n, 17n, 18n, 19n, 24n, 25n, 26n, 27n], head(r0));
+    const od = xaBeWasmSdotShufLocals(tv0, tv1, [4n, 5n, 6n, 7n, 12n, 13n, 14n, 15n, 20n, 21n, 22n, 23n, 28n, 29n, 30n, 31n], ev);
+    return cons(xaBeWasmSet(d0, 123n, fx, xaObjWasmSimd(174n, xaObjWasmSimd(174n, od))), tail(r0));
+  }
 }
 
 /** Lower one zero-argument AIR-L SIMD test body with the ordinary function encoder and memory-check stub. */

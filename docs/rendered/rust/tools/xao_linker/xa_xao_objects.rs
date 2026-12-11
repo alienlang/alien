@@ -3580,8 +3580,10 @@ fn xal_macho_obj_argv(comp_bin: String, tc_mode: String, in_flag: String, in_val
         b3
     };
     let lse = xal_a64_lse_dd_flag(tc_mode);
+    let dp = xal_a64_dp_dd_flag(tc_mode);
     let b5 = (if al_truthy(&(lse)) { append(b4, vec![lse]) } else { b4 });
-    append(b5, vec![in_flag, in_val])
+    let b6 = (if al_truthy(&(dp)) { append(b5, vec![dp]) } else { b5 });
+    append(b6, vec![in_flag, in_val])
 }
 
 /// Join manifest file paths with trailing newlines for temporary ordered compilation manifests.

@@ -237,6 +237,7 @@ function xaBeA64NeonEncTable() {
     [[sym("v-smull2-h8"), 0n, 1n, 2n], 1310900256n],
     [[sym("v-saddlp-s4"), 0n, 1n], 1314924576n],
     [[sym("v-addp-s4"), 0n, 1n, 2n], 1319287840n],
+    [[sym("v-sdot-s4"), 0n, 1n, 2n], 1317180448n],
     [[sym("v-ushr"), sym("b8"), 0n, 1n, 1n], 789513248n],
     [[sym("v-ushr"), sym("b16"), 31n, 30n, 7n], 1862862815n],
     [[sym("v-ushr"), sym("h4"), 2n, 3n, 15n], 789644386n],
@@ -2628,7 +2629,12 @@ function xaBeA64AirElfCli() {
       ? tail(pr)
       : (() => { throw new Error(("A64 AIR-L parse failed: " + al_str(tail(pr)))); })()
   );
-  const res = xaBeA64CompileModOpts(m, new Map(), xaCmodNew(), null, true);
+  const cmod = (
+    ((xaListLen(args) >= 3n) && al_equal(nth(2n, args), "--a64-dotprod"))
+      ? xaBeA64CmodWithDotprod(xaCmodNew(), sym("on"))
+      : xaCmodNew()
+  );
+  const res = xaBeA64CompileModOpts(m, new Map(), cmod, null, true);
   const irs = (al_truthy(xaAirErrP(res)) ? (() => { throw new Error(al_str(tail(res))); })() : nth(1n, res));
   const fnIr = xaObjFlattenIrsRev(irs, null);
   const startIr = [
