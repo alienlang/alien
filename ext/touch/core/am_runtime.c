@@ -1017,8 +1017,11 @@ int am_app_register_aot(AmApp *app, const AmAotVTable *vt) {
         rc = AM_ERR_VERIFY;
     }
     if (rc == AM_OK && (vt->cap_mask & ~app->host_policy_mask) != 0U) rc = AM_ERR_CAP_DENIED;
-    if (rc == AM_OK && (am_schema_check(vt->schema_desc, vt->schema_desc_len) != AM_OK ||
-                        am_schema_hash(vt->schema_desc, vt->schema_desc_len) != vt->schema_hash)) {
+    if (rc == AM_OK && (am_schema_check(vt->schema_desc, vt->schema_desc_len) != AM_OK
+#if !defined(AM_WASM_AOT_ONLY)
+                        || am_schema_hash(vt->schema_desc, vt->schema_desc_len) != vt->schema_hash
+#endif
+                        )) {
         rc = AM_ERR_VERIFY;
     }
     if (rc == AM_OK) {
@@ -1028,7 +1031,13 @@ int am_app_register_aot(AmApp *app, const AmAotVTable *vt) {
         slot->is_aot = true;
         slot->aot = vt;
         slot->cap_mask = vt->cap_mask;
+#if defined(AM_WASM_AOT_ONLY)
+        /* AOT-only Wasm core omits AMBC/AMDP/AMST hot-reload and never consumes
+         * schema_hash; zero it rather than storing an unverified caller value. */
+        slot->schema_hash = 0U;
+#else
         slot->schema_hash = vt->schema_hash;
+#endif
         slot->desc = vt->schema_desc;
         slot->desc_len = vt->schema_desc_len;
         slot->bc_len = 0;

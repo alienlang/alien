@@ -117,9 +117,9 @@
     (read-file (cat web-core "/am_web_reconciler.mjs"))
     (read-file (cat web-core "/am_web_host.mjs"))))
 
-;; Rewrite alienpic_web.mjs source imports to the consolidated alien_touch_web.mjs bundle.
+;; Rewrite alienpic_web.mjs / db.mjs source imports to the consolidated alien_touch_web.mjs bundle and minify.
 (def- rewrite-app-glue ((src str)) -> str
-  (wb/rewrite-core-imports src))
+  (wb/minify-glue-js (wb/rewrite-core-imports src)))
 
 ;; Build all static assets, enforce §1.4 budgets, and write dist/alienpic atomically.
 (def- build-static ((root str) (out-dir str) (tmp str)) -> i64 (!fs-ro !fs !io !exec !try)
@@ -198,6 +198,7 @@
       (need (sh/write-atomic (cat stage "/manifest.webmanifest") man-json 420) "stage manifest")
       (let* ((core-gz (gz-bytes (cat stage "/alien_touch_core.wasm")))
              (app-gz (gz-bytes (cat stage "/alienpic.aot.wasm")))
+             (db-gz (gz-bytes (cat stage "/alienpic_db.wasm")))
              (wasm-gz (+ core-gz app-gz))
              (js-gz (gz-bytes (cat stage "/alien_touch_web.mjs")))
              (glue-gz (+ (gz-bytes (cat stage "/index.html"))
@@ -206,11 +207,13 @@
                                (gz-bytes (cat stage "/alienpic_web.mjs"))))))
              (total-gz (+ wasm-gz (+ js-gz glue-gz))))
         (need (not (sh/file-p (cat stage "/am_web_dev_client.mjs"))) "dev client leaked")
-        (need (<= wasm-gz 44032) (cat "core+app AOT wasm gzip > 43.0 KiB: " (str wasm-gz)))
+        (need (<= core-gz 30976) (cat "core AOT wasm gzip > 30.25 KiB: " (str core-gz)))
+        (need (<= wasm-gz 43008) (cat "core+app AOT wasm gzip > 42.0 KiB: " (str wasm-gz)))
         (need (<= app-gz 12032) (cat "app AOT wasm gzip > 11.75 KiB: " (str app-gz)))
         (need (<= js-gz 17664) (cat "core JS gzip > 17.25 KiB: " (str js-gz)))
         (need (<= glue-gz 6000) (cat "shell glue gzip > 6000 B: " (str glue-gz)))
-        (need (<= total-gz 66560) (cat "cold shell gzip > 65.0 KiB: " (str total-gz)))
+        (need (<= total-gz 65536) (cat "cold shell gzip > 64.0 KiB: " (str total-gz)))
+        (need (<= db-gz 77824) (cat "lazy alienpic_db.wasm gzip > 76.0 KiB: " (str db-gz)))
         ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
         (need
           (and (sh/mkdir-p v-dir) (sh/mkdir-p v-assets) (sh/mkdir-p out-media))
@@ -228,8 +231,8 @@
         (print (cat "AlienPic Direct-Wasm32-AOT Web bundle built: gen=" gen " out=" out-dir))
         (print (cat "  core-wasm=" (str core-gz) "B  app-wasm=" (str app-gz)
                     "B  core-js=" (str js-gz) "B (<= 17664 B)  glue=" (str glue-gz)
-                    "B  total-cold-shell=" (str total-gz) "B (<= 66560 B / 65.0 KiB PASS)  lazy-db-wasm="
-                    (str (gz-bytes (cat stage "/alienpic_db.wasm"))) "B"))
+                    "B  total-cold-shell=" (str total-gz) "B (<= 65536 B / 64.0 KiB PASS)  lazy-db-wasm="
+                    (str db-gz) "B (<= 77824 B / 76.0 KiB PASS)"))
         0))))
 
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
