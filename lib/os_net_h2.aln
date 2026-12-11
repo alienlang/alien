@@ -750,6 +750,7 @@
                                        (headers (list (pair str str)))) -> (res/Result str str)
     (cond
       ((or (fx= (len method) 0) (fx= (len authority) 0) (fx= (len path) 0)
+           (not (url/os-net-http-token-p method))
            (has-ctl-smuggle-loop method 0 (len method))
            (has-ctl-smuggle-loop authority 0 (len authority))
            (has-ctl-smuggle-loop path 0 (len path)))
@@ -960,8 +961,10 @@
                        (chunk (sub pend 0 n2))
                        (rest (sub pend n2 plen))
                        (done (fx= (len rest) 0))
+                       (was-act (not (fx= (h2stream-state s) 4)))
+                       (next-st (if done (if (h2stream-end-stream-recv s) 4 2) (h2stream-state s)))
                        (fr (os-net-h2-encode-data sid chunk done))
-                       (s2 (make-h2stream sid (if done 2 (h2stream-state s))
+                       (s2 (make-h2stream sid next-st
                                           (fx- sw n2) (h2stream-recv-win s)
                                           rest (h2stream-status s) (h2stream-resp-headers s)
                                           (h2stream-resp-body s) (h2stream-headers-done s)
@@ -969,9 +972,13 @@
                                           (h2stream-max-resp-bytes s) (h2stream-buffered-bytes s)
                                           (h2stream-total-recvd s) (h2stream-locally-reset s)))
                        (c1 (conn-queue-tx
-                             (h2conn-with-streams
-                               (h2conn-with-send-conn-win c (fx- cw n2))
-                               (put sm sid s2))
+                             (h2conn-with-active-streams
+                               (h2conn-with-streams
+                                 (h2conn-with-send-conn-win c (fx- cw n2))
+                                 (put sm sid s2))
+                               (if (and was-act (fx= next-st 4) (fx> (h2conn-active-streams c) 0))
+                                 (fx- (h2conn-active-streams c) 1)
+                                 (h2conn-active-streams c)))
                              fr)))
                   (if (and (not done) (fx> (fx- avail n2) 0))
                     (flush-stream-data c1 sid)
@@ -1178,11 +1185,11 @@
                (if (fx< st 100)
                  (res/Err (H2-ERR-PROTOCOL-ERROR))
                  (validate-resp-headers (cdr hdrs) st nil acc)))))
-          ((h2-forbidden-resp-hdr-p nm)
+          ((or (h2-forbidden-resp-hdr-p nm) (not (url/os-net-http-token-p nm)))
            (res/Err (H2-ERR-PROTOCOL-ERROR)))
           (t (validate-resp-headers (cdr hdrs) status t (cons h acc)))))))
 
-  ;; Validate decoded response trailers: forbid pseudo-headers, uppercase, CRLF/NUL, and connection headers.
+  ;; Validate decoded response trailers: forbid pseudo-headers, uppercase, non-token, CRLF/NUL, and connection headers.
   (def- validate-trailer-headers ((hdrs (list (pair str str)))) -> (res/Result bool i64)
     (if (null hdrs)
       (res/Ok t)
@@ -1190,6 +1197,7 @@
         (if (or (fx= (len nm) 0)
                 (fx= (byte nm 0) 58)
                 (has-upper-loop nm 0 (len nm))
+                (not (url/os-net-http-token-p nm))
                 (has-ctl-smuggle-loop nm 0 (len nm))
                 (has-ctl-smuggle-loop val 0 (len val))
                 (h2-forbidden-resp-hdr-p nm))

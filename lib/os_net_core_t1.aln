@@ -89,7 +89,7 @@
                          (drain-bound-ms i64)) -> T1State
     (make-t1state ifc-id link (l2/l2l3-t1-clock-new now-ms)
                   (l2/l2l3-arp-cache-new t (l2/linkfacts-ifc-epoch link) now-ms)
-                  (l2/l2l3-rate-window-new (l2/ICMP-MAX-ECHO-PER-SEC) now-ms)
+                  (l2/l2l3-rate-window-new now-ms (l2/ICMP-MAX-ECHO-PER-SEC))
                   (T1-TX-CREDITS-MAX) (t1-init-slots-loop 0 drain-bound-ms (map))
                   (make-t1rxhold nil -1 0 "" 0) 1))
 
