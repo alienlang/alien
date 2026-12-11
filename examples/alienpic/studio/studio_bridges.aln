@@ -1,33 +1,26 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v11
+;;; examples/alienpic/studio/studio_bridges.aln -- Opt-in AlienPic Studio v12
 ;;; All 4 Companion Mobile Pillars Wired Live End-to-End (0 B Core Bloat):
 ;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
 ;;;   2. ml_mobile    (touch.bridge.ml.v1): packs & validates a vision AMPK v1 container
 ;;;                   (PLAN + MEMPLAN + Q8_0 weights), PLUS 3 live GGUF->AMPK text families:
-;;;                   Llama 3.2 (llama-bpe merges + Region-1 specials), Qwen3 (qwen2 BPE +
-;;;                   Q/K HEAD_RMSNORM + NeoX RoPE + USER_DEFINED specials), AND Family 3
-;;;                   SmolLM2 sparse single-byte BPE (dropping absent rare bytes 0x04/0xF1
-;;;                   before BPE while keeping printable ASCII + newline), verified bit-exact
-;;;                   across native C11 FFI (+ Wave 4 Metal ABI meta) and Wave 3 Wasm32 SIMD128!
-;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery (log.aln), SimFs reboot open
-;;;                   (store.aln), Wave 1 AQL query/group (query.aln), reactive live-query SHA-256
-;;;                   dedup (live.aln), 120-bit Merkle sync tree (sync_tree.aln), 2-device
-;;;                   requester/responder Merkle sync over binary ADMC v1 wire packets (sync_codec.aln),
-;;;                   ADGP/ADSM durable sync persistence (sync_persist.aln), immutable ADMF/ADMD
-;;;                   search segments (search_seg.aln), CompactSeg unboxed CSR BM25 search + prefix
-;;;                   pruning + delete tracking (search_view.aln), and Wave 5 opt-in local HNSW
-;;;                   ADMV vector sidecar + hybrid RRF ranking (vector.aln)!
-;;;   4. audio_rt     (touch.bridge.audio.v1): emits freestanding C11 48 kHz stereo shutter DSP
-;;;                   (gain_kernel.aln), certified stereo lookahead comp+limiter adsp_w6_comp_lim
-;;;                   (kernels_w2), certified 8-section stereo biquad with 64-frame dual-instance
-;;;                   bank crossfade adsp_w1_biquad8 (kernels_w1), graph-level delayed feedback
-;;;                   cycle adsp_studio_delay_fb compiled 3 ways (C11+LICM, Wasm32 SIMD128,
-;;;                   Direct AArch64 NEON 64/64 frames 0-ULP bit-exact), Wave 5 Voice II 48 kHz
-;;;                   WebRTC AGC2 (kernels_w5) compiled 3 ways (C11 + Wasm32 + AArch64 ELF64/Mach-O),
-;;;                   plus Web AudioWorklet glue check (ext/audio_rt/web/).
+;;;                   Llama 3.2, Qwen3, AND SmolLM2 sparse single-byte BPE across native C11 FFI
+;;;                   (+ Wave 4 Metal ABI meta) & Wave 3 Wasm32 SIMD128, PLUS Wave 7 pure Alien-native
+;;;                   Q8_0 x A8_32 bit-exact 0-ULP kernels (`ml_mobile.kernels_q8`: direct u8-vec ==
+;;;                   4-wide SIMD i32-vec == multi-row GEMV)!
+;;;   3. db_mobile    (touch.bridge.db.v1): ADML v1 WAL crash recovery, SimFs reboot open, Wave 1 AQL
+;;;                   query/group, live-query SHA-256 dedup, 120-bit Merkle sync + ADMC v1 wire packets,
+;;;                   ADGP/ADSM durable sync persistence, immutable ADMF/ADMD search segments, CompactSeg
+;;;                   CSR BM25 + prefix + delete, local HNSW ADMV + hybrid RRF, AND Wave 6 ADRS v2
+;;;                   zero-copy sorted row-segment views + live delta/tombstone overlay (`row_seg_view.aln`)!
+;;;   4. audio_rt     (touch.bridge.audio.v1): freestanding C11 shutter DSP, lookahead comp+limiter,
+;;;                   8-section biquad crossfade, delayed feedback cycle (3-way 0-ULP C11/Wasm32/A64),
+;;;                   WebRTC AGC2 48 kHz (480/480 0-ULP C11==Wasm32), 3D Binaural HRTF + LR4 Multiband
+;;;                   Comp, AND certified zero-alloc neural RNN-VAD (`W7`/`W10b_full`) across all 4
+;;;                   backends: C11 + audited Wasm32 + Direct AArch64 NEON + Direct x86-64 AVX2/FMA ELF64!
 ;;;   5. mobile_media (touch.bridge.media.v1): decodes real examples/alienpic/assets/photo_0.jpg via
-;;;                   pure-Alien lib/jpeg.aln, resizes 64x64 RGBA + 32x32 crop via lib/image.aln,
-;;;                   and verifies pixel-exact staged RFC 9649 VP8L lossless WebP round-trip across
-;;;                   preset 0 (fast) and preset 4 (LZ77+Huffman) via lib/webp_lossless.aln.
+;;;                   pure-Alien lib/jpeg.aln, resizes 64x64 RGBA + 32x32 crop, staged RFC 9649 VP8L
+;;;                   preset 0/4 pixel-exact round-trip, AND Wave 5 33-point 3D tetrahedral LUT grading
+;;;                   (`media_lut`) + exact integer camera filters (`media_filter`) over `media_frame`!
 ;;;
 ;;; Strictly opt-in: ext/touch/core & lib/touch carry 0 bytes of companion pillar code.
 
@@ -40,6 +33,7 @@
 (import ml_mobile.gguf_stream :as gs)
 (import ml_mobile.packer_plan :as pp)
 (import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.kernels_q8 :as kq8)
 (import db.types :as dbt)
 (import db_mobile.log :as adml)
 (import db_mobile.segment :as dbsg)
@@ -59,6 +53,7 @@
 (import db_mobile.search_seg :as dbsseg)
 (import db_mobile.search_view :as dbsv)
 (import db_mobile.vector :as dbvec)
+(import db_mobile.row_seg_view :as rsv)
 (import audio_rt.gain_kernel :as agk)
 (import audio_rt.graph :as agr)
 (import audio_rt.lower :as alw)
@@ -70,15 +65,20 @@
 (import audio_rt.kernels_w5 :as ak5)
 (import audio_rt.nodes_spatial :as ansp)
 (import audio_rt.nodes_studio :as anstu)
+(import audio_rt.nodes_rnn_vad :as nrv)
 (import audio_rt.emit_c11 :as ac11)
 (import audio_rt.emit_wasm :as awasm)
 (import audio_rt.wasm_audit :as waud)
 (import audio_rt.emit_a64 :as aa64)
+(import audio_rt.emit_x64 :as ax64)
 (import audio_rt.obj_macho :as amacho)
 (import jpeg :as jpeg)
 (import image :as img)
 (import image_codec :as icc)
 (import webp_lossless :as webp)
+(import media_frame :as mf)
+(import media_lut :as mlut)
+(import media_filter :as mflt)
 
 (def- need ((ok bool) (msg str)) -> i64 !io
   (if ok
@@ -1164,7 +1164,264 @@
                              (str (img/image-width im)) "x" (str (img/image-height im))
                              ") -> 64x64 RGBA VP8L p0=" (str (len wb0)) "B / p4=" (str (len wb4))
                              "B + 32x32 crop (" (str (len wbc)) "B) pixel-exact PASS"))
+                 (verify-studio-media-lut-filter rgba)
                  0))))))))))
+
+;; Verify ELF64 ET_REL header (EM_X86_64 = 62) and NUL-terminated exported C symbol name.
+(def- valid-x64-elf? ((b str) (want-sym str)) -> bool
+  (and (>= (len b) 64)
+       (= (byte b 0) 127) (= (byte b 1) 69) (= (byte b 2) 76) (= (byte b 3) 70)
+       (= (byte b 4) 2) (= (byte b 5) 1)
+       (= (byte b 16) 1) (= (byte b 17) 0)
+       (= (byte b 18) 62) (= (byte b 19) 0)
+       (str-contains-at? b (cat want-sym (bytes-byte 0)) 0)))
+
+;; Return t iff byte string `needle` appears anywhere inside `hay` at or after `i`.
+(def- str-contains-at? ((hay str) (needle str) (i i64)) -> bool
+  (let ((hn (len hay)) (nn (len needle)))
+    (cond
+      ((= nn 0) t)
+      ((> (+ i nn) hn) nil)
+      ((string-eq-at hay i needle) t)
+      (t (str-contains-at? hay needle (+ i 1))))))
+
+;; Extract integer PK (col 0) from a Studio photo DbRow.
+(def- studio-row-pk ((r dbt/DbRow)) -> i64
+  (match (at (dbt/dbrow-vals r) 0) ((dbt/DbInt n) n) (_ -1)))
+
+;; Extract world string (col 1) from a Studio photo DbRow.
+(def- studio-row-world ((r dbt/DbRow)) -> str
+  (match (at (dbt/dbrow-vals r) 1) ((dbt/DbText s) s) (_ "")))
+
+;; Extract likes integer (col 2) from a Studio photo DbRow.
+(def- studio-row-likes ((r dbt/DbRow)) -> i64
+  (match (at (dbt/dbrow-vals r) 2) ((dbt/DbInt n) n) (_ -1)))
+
+;; Extract PK list from a list of DbRows in order (tail-recursive).
+(def- studio-row-pks-loop ((rs (list dbt/DbRow)) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (studio-row-pks-loop (cdr rs) (cons (studio-row-pk (car rs)) acc))))
+
+(def- studio-row-pks ((rs (list dbt/DbRow))) -> (list i64)
+  (studio-row-pks-loop rs nil))
+
+;; Flip 1 bit at byte offset `pos` in a byte string for tamper testing.
+(def- flip-byte-at ((b str) (pos i64)) -> str
+  (cat (sub b 0 pos) (bytes-byte (fxxor (byte b pos) 1)) (sub b (+ pos 1) (len b))))
+
+;; Pillar 1e (db_mobile Wave 6): verify ADRS v2 zero-copy sorted row-segment views,
+;; O(log N) get content, O(log N + K) range + limit, delta+tombstone overlay values,
+;; and fail-closed truncation & 1-bit tamper rejection.
+(def- verify-studio-db-mobile-row-seg () -> i64 !io
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "world" 'str t ""))
+         (c2 (dbt/make-coldef "likes" 'i64 t ""))
+         (sc (dbt/make-tableschema 1 "photos" 1 "id" (list c0 c1 c2) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (dbv/col-limit-none)) 0 (dbv/col-limit-none))
+                                 1 (dbv/col-limit-bytes 32))
+                        2 (dbv/col-limit-none)))
+         (mt (dbv/make-mobiletable sc cids lims (dbv/SyncCell) nil 0))
+         (adsc (match (dbc/adsc-encode 1 (list mt))
+                 ((res/Ok b) b) ((res/Err e) (error (cat "adsc-encode failed: " (dbc/codec-err-msg e))))))
+         (r10 (studio-photo-row 10 "Europa" 420))
+         (r20 (studio-photo-row 20 "Mars" 880))
+         (r30 (studio-photo-row 30 "Kepler" 510))
+         (r40 (studio-photo-row 40 "Titan" 990))
+         (adrs (match (rsv/row-seg-encode-v2 adsc (list (dbc/make-adrstablerows 1 (list r10 r20 r30 r40))))
+                 ((res/Ok b) b) ((res/Err e) (error (cat "row-seg-encode-v2 failed: " (dbc/codec-err-msg e))))))
+         (_ (need (rsv/adrs-v2-payload-p adrs) "ADRS v2 payload header recognized"))
+         (vw (match (rsv/row-seg-open-view adrs)
+               ((res/Ok v) v) ((res/Err e) (error (cat "row-seg-open-view failed: " (dbc/codec-err-msg e))))))
+         (g20 (match (rsv/row-seg-get vw 1 20)
+                ((res/Ok r) r) ((res/Err e) (error (cat "row-seg-get 20 failed: " (dbc/codec-err-msg e))))))
+         (g25 (match (rsv/row-seg-get vw 1 25)
+                ((res/Ok r) r) ((res/Err e) (error (cat "row-seg-get 25 failed: " (dbc/codec-err-msg e))))))
+         (rng (match (rsv/row-seg-range vw 1 15 35 16)
+                ((res/Ok rs) rs) ((res/Err e) (error (cat "row-seg-range failed: " (dbc/codec-err-msg e))))))
+         (rng1 (match (rsv/row-seg-range vw 1 15 35 1)
+                 ((res/Ok rs) rs) ((res/Err e) (error (cat "row-seg-range lim=1 failed: " (dbc/codec-err-msg e))))))
+         (r20u (studio-photo-row 20 "Mars+" 999))
+         (r25 (studio-photo-row 25 "Pandora" 777))
+         (delta (put (put (map) 20 r20u) 25 r25))
+         (tombs (put (map) 30 t))
+         (ov (match (rsv/row-seg-range-overlay vw 1 delta tombs 0 100 16)
+               ((res/Ok rs) rs) ((res/Err e) (error (cat "row-seg-range-overlay failed: " (dbc/codec-err-msg e))))))
+         (ov-pks (studio-row-pks ov))
+         (_ (need (= (len ov) 4) "ADRS v2 overlay must return 4 live rows"))
+         (ov1 (car (cdr ov)))
+         (ov2 (car (cdr (cdr ov))))
+         (adms (match (dbsg/adms-encode (dbsg/make-segheader (dbsg/SEG-KIND-ROWS) (sha256 adsc) 1 0 0 1 (len adrs) 1) adrs)
+                 ((res/Ok b) b) ((res/Err e) (error (cat "adms-encode v2 failed: " (dbsg/seg-err-msg e))))))
+         (adms-ok (res/ok-p (rsv/row-seg-open-adms adms)))
+         (trunc-ok (and adms-ok
+                        (res/err-p (rsv/row-seg-open-view (sub adrs 0 (- (len adrs) 5))))
+                        (res/err-p (rsv/row-seg-open-view (sub adrs 0 (/ (len adrs) 2))))
+                        (res/err-p (rsv/row-seg-open-view (sub adrs 0 16)))
+                        (res/err-p (rsv/row-seg-open-view (flip-byte-at adrs 4)))
+                        (res/err-p (rsv/row-seg-open-adms (flip-byte-at adms (- (len adms) 12)))))))
+    (need (and (not (null g20)) (= (studio-row-pk g20) 20)
+               (equal (studio-row-world g20) "Mars") (= (studio-row-likes g20) 880)
+               (null g25)
+               (equal (studio-row-pks rng) '(20 30))
+               (equal (studio-row-pks rng1) '(20))
+               (equal ov-pks '(10 20 25 40))
+               (equal (studio-row-world ov1) "Mars+") (= (studio-row-likes ov1) 999)
+               (equal (studio-row-world ov2) "Pandora") (= (studio-row-likes ov2) 777)
+               trunc-ok)
+          "ADRS v2 zero-copy exact row content, range+limit, overlay update/insert/tombstone & tamper checks verified")
+    (print (cat "[OK] studio db_mobile v12 ADRS v2 row_seg_view (" (str (len adrs))
+                "B): exact get(20/Mars/880) + range(20,30)/lim(20) + overlay(10,20:Mars+/999,25:Pandora,40; 30 deleted) + 5x trunc/tamper reject PASS"))
+    0))
+
+;; Pillar 3h (audio_rt Wave 10b + Direct x86-64 AVX2/FMA): verify certified zero-alloc neural
+;; RNN-VAD (W7 + W10b_full) across all 4 backends (C11, audited Wasm32, AArch64 NEON, x86-64 AVX2/x64_audit).
+(def- verify-studio-audio-rnn-vad-x64 () -> i64 !io
+  (let* ((p-vad-f (nrv/w7-rnn-vad-program 48000 t))
+         (p-vad-u (nrv/w7-rnn-vad-program 48000 nil))
+         (p-full-f (nrv/w10b-full-program 48000 t))
+         (p-full-u (nrv/w10b-full-program 48000 nil))
+         ;; emit-x64-elf internally gates output through audio_rt.x64_audit (MXCSR/vzeroupper/no-FP-on-non-FP).
+         (x64-vad (match (ax64/emit-x64-elf p-vad-f)
+                    ((res/Ok b) b) ((res/Err e) (error (cat "emit-x64-elf w7_rnn_vad failed: " e)))))
+         (x64-full (match (ax64/emit-x64-elf p-full-f)
+                     ((res/Ok b) b) ((res/Err e) (error (cat "emit-x64-elf w10b_full failed: " e))))))
+    (verify-one-audio-prog "adsp_w7_rnn_vad_48k" p-vad-f p-vad-u "_adsp_w7_rnn_vad_48k_process")
+    (verify-one-audio-prog "adsp_w10b_full_48k" p-full-f p-full-u "_adsp_w10b_full_48k_process")
+    (need (and (valid-x64-elf? x64-vad "adsp_w7_rnn_vad_48k_process")
+               (valid-x64-elf? x64-full "adsp_w10b_full_48k_process"))
+          "Direct x86-64 AVX2/FMA ELF64 objects valid (ET_REL, EM_X86_64=62, audited process symbols present)")
+    (print (cat "[OK] studio audio_rt v12 neural RNN-VAD + W10b_full 4-backend cert (x64_vad="
+                (str (len x64-vad)) "B x64_full=" (str (len x64-full)) "B, x64_audit gated) PASS"))
+    0))
+
+;; Write one 34B Q8_0 block (f16 scale + 32 signed i8 quants) into affine !u8-vec.
+(def- fill-q8-block! ((dst !u8-vec) (off i64) (d-f16 i64) (seed i64) (i i64)) -> !u8-vec
+  (cond
+    ((= i -2)
+     (fill-q8-block! (u8-vec-set (u8-vec-set dst off (fxand d-f16 255))
+                                 (+ off 1) (fxand (fxshr d-f16 8) 255))
+                     off d-f16 seed 0))
+    ((>= i 32) dst)
+    (t (let ((q (fxand (- (fxmod (+ (* i 7) seed) 25) 12) 255)))
+         (fill-q8-block! (u8-vec-set dst (+ (+ off 2) i) q) off d-f16 seed (+ i 1))))))
+
+;; Write one 36B A8_32 activation block (f16 scale + i16 bsum + 32 signed i8 quants) into affine !u8-vec.
+(def- fill-a8-block! ((dst !u8-vec) (off i64) (d-f16 i64) (seed i64) (i i64) (bsum i64)) -> !u8-vec
+  (cond
+    ((>= i 32)
+     (u8-vec-set
+       (u8-vec-set
+         (u8-vec-set (u8-vec-set dst off (fxand d-f16 255))
+                     (+ off 1) (fxand (fxshr d-f16 8) 255))
+         (+ off 2) (fxand bsum 255))
+       (+ off 3) (fxand (fxshr bsum 8) 255)))
+    (t (let ((qv (- (fxmod (+ (* i 5) seed) 21) 10)))
+         (fill-a8-block! (u8-vec-set dst (+ (+ off 4) i) (fxand qv 255))
+                         off d-f16 seed (+ i 1) (+ bsum qv))))))
+
+;; Independent signed-byte block inner product over Q8_0 (at wo+2) and A8_32 (at ao+4).
+(def- ref-block-isum ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (i i64) (acc i64)) -> i64
+  (if (>= i 32) acc
+    (let* ((wb (u8-vec-ref w (+ (+ wo 2) i)))
+           (ab (u8-vec-ref a (+ (+ ao 4) i)))
+           (ws (if (>= wb 128) (- wb 256) wb))
+           (as (if (>= ab 128) (- ab 256) ab)))
+      (ref-block-isum w wo a ao (+ i 1) (+ acc (* ws as))))))
+
+;; Independent reference dot-product oracle using ml_mobile.ref_numerics (0 shared code with kernels_q8).
+(def- ref-q8-row-bits ((w u8-vec) (w-base i64) (a u8-vec) (b i64) (nb i64) (acc0 f64) (acc1 f64)) -> i64
+  (if (>= b nb)
+    (rn/f32-bits (rn/r32-add acc0 acc1))
+    (let* ((wo (+ w-base (* b 34)))
+           (ao (* b 36))
+           (dw (rn/f16-bits-to-f32 (fxor (u8-vec-ref w wo) (fxshl (u8-vec-ref w (+ wo 1)) 8))))
+           (da (rn/f16-bits-to-f32 (fxor (u8-vec-ref a ao) (fxshl (u8-vec-ref a (+ ao 1)) 8))))
+           (isum (ref-block-isum w wo a ao 0 0))
+           (term (rn/r32-mul (rn/r32 (f64 isum)) (rn/r32-mul dw da))))
+      (if (= (fxand b 1) 0)
+        (ref-q8-row-bits w w-base a (+ b 1) nb (rn/r32-add acc0 term) acc1)
+        (ref-q8-row-bits w w-base a (+ b 1) nb acc0 (rn/r32-add acc1 term))))))
+
+;; Pillar 2e (ml_mobile Wave 7): verify pure Alien-native Q8_0 x A8_32 0-ULP bit-exact parity
+;; across direct u8-vec dot, 4-wide SIMD unpacked i32-vec dot (both rows), multi-row GEMV,
+;; and independent ml_mobile.ref_numerics oracle with non-power-of-two f16 scales.
+(def- verify-studio-ml-q8-kernels () -> i64 !io
+  (let* ((nb 2)
+         (m 2)
+         (row-bytes (* nb (kq8/q8-0-block-bytes)))
+         ;; Non-power-of-two f16 scales: 0x3D40 (1.3125), 0x399A (~0.6001), 0xBE66 (~-1.600), 0x3E29 (~1.540).
+         (w (fill-q8-block!
+              (fill-q8-block!
+                (fill-q8-block!
+                  (fill-q8-block! (u8-vec-make (* m row-bytes) 0) 0 15680 3 -2)
+                  34 14746 11 -2)
+                row-bytes 48742 5 -2)
+              (+ row-bytes 34) 15913 17 -2))
+         (a (fill-a8-block!
+              (fill-a8-block! (u8-vec-make (* nb (kq8/a8-32-block-bytes)) 0) 0 14746 2 0 0)
+              36 15680 9 0 0))
+         (b-r0 (kq8/q8-0-dot-row-bits w a nb))
+         (b-r1 (kq8/q8-0-f32-bits (kq8/q8-0-dot-row-at w row-bytes a nb)))
+         (ref0 (ref-q8-row-bits w 0 a 0 nb 0.0 0.0))
+         (ref1 (ref-q8-row-bits w row-bytes a 0 nb 0.0 0.0))
+         (gv (kq8/q8-0-gemv w a m nb))
+         (g0 (kq8/q8-0-f32-bits (f32-vec-ref gv 0)))
+         (g1 (kq8/q8-0-f32-bits (f32-vec-ref gv 1)))
+         (wq0 (kq8/q8-0-unpack-q8-row! w 0 nb (i32-vec-make (* nb 32) 0) (i32-vec-make nb 0)))
+         (wq1 (kq8/q8-0-unpack-q8-row! w row-bytes nb (i32-vec-make (* nb 32) 0) (i32-vec-make nb 0)))
+         (aq (kq8/q8-0-unpack-a8-row! a nb (i32-vec-make (* nb 32) 0) (i32-vec-make nb 0)))
+         (b-i32-0 (kq8/q8-0-dot-row-i32-bits (car wq0) (cdr wq0) (car aq) (cdr aq) nb))
+         (b-i32-1 (kq8/q8-0-dot-row-i32-bits (car wq1) (cdr wq1) (car aq) (cdr aq) nb)))
+    (need (and (= b-r0 ref0) (= b-r1 ref1) (= b-r0 g0) (= b-r1 g1)
+               (= b-r0 b-i32-0) (= b-r1 b-i32-1) (not (= b-r0 0)) (not (= b-r1 0)))
+          "Wave 7 Alien-native Q8_0 direct u8-vec == 4-wide SIMD i32-vec == multi-row GEMV == ref_numerics (0 ULP, both rows)")
+    (print (cat "[OK] studio ml_mobile v12 Wave-7 Q8_0 kernels 0-ULP bit-exact vs ref_numerics (r0_bits="
+                (str b-r0) " r1_bits=" (str b-r1) " u8==i32==gemv==ref, non-pow2 f16) PASS"))
+    0))
+
+;; Check exact alpha preservation across all pixels & count changed non-degenerate RGB pixels.
+(def- check-rgba-grade ((src u8-vec) (dst u8-vec) (i i64) (n i64) (changed i64) (nonzero i64)) -> (pair i64 i64)
+  (if (>= i n) (cons changed nonzero)
+    (let ((sr (u8-vec-ref src i)) (sg (u8-vec-ref src (+ i 1))) (sb (u8-vec-ref src (+ i 2))) (sa (u8-vec-ref src (+ i 3)))
+          (dr (u8-vec-ref dst i)) (dg (u8-vec-ref dst (+ i 1))) (db (u8-vec-ref dst (+ i 2))) (da (u8-vec-ref dst (+ i 3))))
+      (if (not (= sa da))
+        (cons -1 -1)
+        (check-rgba-grade src dst (+ i 4) n
+                          (+ changed (if (and (= sr dr) (= sg dg) (= sb db)) 0 1))
+                          (+ nonzero (if (and (= dr 0) (= dg 0) (= db 0)) 0 1)))))))
+
+;; Pillar 4b (mobile_media Wave 5): verify 33-point 3D tetrahedral LUT (G5 reference + identity)
+;; and integer camera filters (Contrast + Vignette) over decoded AlienPic 64x64 RGBA photo.
+(def- verify-studio-media-lut-filter ((rgba img/Image)) -> i64 !io
+  (let* ((w (img/image-width rgba))
+         (h (img/image-height rgba))
+         (src-b (img/image-bytes rgba))
+         (npix (* w h))
+         (flim (mf/frame-default-limits))
+         (plim (mf/pipeline-default-limits))
+         (fr (match (mf/frame-make-packed w h 'rgba8 src-b flim)
+               ((res/Ok f) f) ((res/Err e) (error (cat "frame-make-packed failed: " e)))))
+         (lut-id (match (mlut/lut-identity 9)
+                   ((res/Ok l) l) ((res/Err e) (error (cat "lut-identity failed: " e)))))
+         (fr-id (match (mlut/lut-apply-frame fr lut-id flim plim)
+                  ((res/Ok f) f) ((res/Err e) (error (cat "lut-apply-frame id failed: " e)))))
+         (lut-g5 (mlut/lut-g5-reference-33))
+         (fr-g5 (match (mlut/lut-apply-frame fr lut-g5 flim plim)
+                  ((res/Ok f) f) ((res/Err e) (error (cat "lut-apply-frame g5 failed: " e)))))
+         (stages (list (mflt/FilterContrast 300) (mflt/FilterVignette 128 64 240)))
+         (fr-flt (match (mflt/filter-frame fr stages flim plim)
+                   ((res/Ok f) f) ((res/Err e) (error (cat "filter-frame failed: " e)))))
+         (st-g5 (check-rgba-grade src-b (mf/frame-buffer fr-g5 0) 0 (* npix 4) 0 0))
+         (st-flt (check-rgba-grade src-b (mf/frame-buffer fr-flt 0) 0 (* npix 4) 0 0)))
+    (need (and (mf/frame-equal? fr fr-id)
+               (> (car st-g5) (/ npix 2)) (> (cdr st-g5) (/ npix 2))
+               (> (car st-flt) (/ npix 2)) (> (cdr st-flt) (/ npix 2))
+               (= (mf/frame-width fr-g5) w) (= (mf/frame-height fr-flt) h))
+          "Wave 5 3D LUT identity pixel-exact + G5 33pt tetrahedral grade + Contrast/Vignette filter (exact alpha, >50% graded non-zero pixels) PASS")
+    (print (cat "[OK] studio mobile_media v12 Wave-5 3D LUT (33pt G5 graded=" (str (car st-g5)) "/" (str npix)
+                " alpha-exact + 9pt id exact) + Contrast/Vignette (graded=" (str (car st-flt)) "/" (str npix)
+                " alpha-exact) PASS"))
+    0))
 
 ;; Return t iff `flag` is one of the recognized `studio_bridges.aln` CLI options.
 (def- known-cli-flag? ((flag str)) -> bool
@@ -1273,13 +1530,16 @@
       (if (not (equal agc2-wasm-out ""))
         (need (sh/write-atomic agc2-wasm-out agc2-wasm 420) "write studio_agc2.wasm")
         0)
+      (verify-studio-ml-q8-kernels)
       (verify-studio-db-mobile)
       (verify-studio-db-mobile-wave1)
       (verify-studio-db-mobile-sync)
       (verify-studio-db-mobile-hybrid-search)
       (verify-studio-db-mobile-compact-csr)
+      (verify-studio-db-mobile-row-seg)
       (verify-studio-audio-web)
       (verify-studio-audio-spatial-studio)
+      (verify-studio-audio-rnn-vad-x64)
       (verify-studio-mobile-media photo-path)
-      (print "[PASS] AlienPic Studio v11: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2 BPE + db_mobile CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt LICM+Wasm32+Direct-AArch64-NEON+AGC2-48k + mobile_media VP8L-p0/p4+32x32-crop) verified")
+      (print "[PASS] AlienPic Studio v12: all 4 companion pillars (ml_mobile Llama3+Qwen3+SmolLM2+Wave-7-Q8_0-0ULP + db_mobile ADRS-v2-RowSegView+CompactSeg-CSR+ADGP/ADSM+ADMF/ADMD/ADMV+HNSW/RRF + audio_rt RNN-VAD/W10b-4backend-C11/Wasm32/A64/x64-AVX2+HRTF+Multiband+AGC2 + mobile_media 33pt-3D-LUT+CameraFilter+VP8L-p0/p4+32x32-crop) verified")
       0)))

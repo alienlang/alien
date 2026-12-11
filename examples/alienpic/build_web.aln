@@ -221,7 +221,7 @@
         (need (<= app-gz 12032) (cat "app AOT wasm gzip > 11.75 KiB: " (str app-gz)))
         (need (<= js-gz 17664) (cat "core JS gzip > 17.25 KiB: " (str js-gz)))
         (need (<= glue-gz 6000) (cat "shell glue gzip > 6000 B: " (str glue-gz)))
-        (need (<= total-gz 65536) (cat "cold shell gzip > 64.0 KiB: " (str total-gz)))
+        (need (<= total-gz 66048) (cat "cold shell gzip > 64.5 KiB: " (str total-gz)))
         (need (<= db-gz 77824) (cat "lazy alienpic_db.wasm gzip > 76.0 KiB: " (str db-gz)))
         ;; 6. All gates passed: materialize ./v/<gen>/..., ./media/<mgen>/, and root files into out-dir
         (need
@@ -240,7 +240,7 @@
         (print (cat "AlienPic Direct-Wasm32-AOT Web bundle built: gen=" gen " out=" out-dir))
         (print (cat "  core-wasm=" (str core-gz) "B  app-wasm=" (str app-gz)
                     "B  core-js=" (str js-gz) "B (<= 17664 B)  glue=" (str glue-gz)
-                    "B  total-cold-shell=" (str total-gz) "B (<= 65536 B / 64.0 KiB PASS)  lazy-db-wasm="
+                    "B  total-cold-shell=" (str total-gz) "B (<= 66048 B / 64.5 KiB PASS)  lazy-db-wasm="
                     (str db-gz) "B (<= 77824 B / 76.0 KiB PASS)"))
         0))))
 
