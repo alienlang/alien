@@ -544,11 +544,29 @@
     (assert-ok "single: stop" (raft/raft-cluster-stop c))
     t))
 
+;; Regression: AppendEntries must reject prev-index > last-index (even when prev-term == -1),
+;; negative prev-term, and entries carrying negative or > rpc-term terms.
+(def- test-append-entries-bounds () -> bool
+  (let* ((f0 (raft/raft-make-node 1 1 'follower nil nil 0 0 0))
+         (r1 (raft/raft-append-entries f0 1 500 -1 nil 500))
+         (r2 (raft/raft-append-entries f0 1 0 -1 nil 0))
+         (r3 (raft/raft-append-entries f0 1 0 0 (list (put-entry 2 1 "k" "v")) 1))
+         (r4 (raft/raft-append-entries f0 1 0 0 (list (put-entry -1 1 "k" "v")) 1)))
+    (assert-ok "ae-bounds: prev-index>last-index with prev-term=-1 rejected"
+      (and (not (cdr r1)) (fx= (raft/raftnodestate-commit-index (car r1)) 0)))
+    (assert-ok "ae-bounds: negative prev-term rejected" (not (cdr r2)))
+    (assert-ok "ae-bounds: entry term > rpc term rejected"
+      (and (not (cdr r3)) (fx= (raft/raftnodestate-last-index (car r3)) 0)))
+    (assert-ok "ae-bounds: negative entry term rejected"
+      (and (not (cdr r4)) (fx= (raft/raftnodestate-last-index (car r4)) 0)))
+    t))
+
 ;; Run pure Raft unit tests, then every cluster scenario on autonomous replica actors.
 (def xa-cli-main () -> i64 (!io !actors)
   (test-figure8-commit)
   (test-term-and-vote-rules)
   (test-log-truncation-rules)
+  (test-append-entries-bounds)
   (test-snapshot-rules)
   (test-noop-and-read-index)
   (test-log-scaling)

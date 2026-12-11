@@ -12,6 +12,7 @@
 (import acr_tls :as tls)
 (import acr_h2 :as h2)
 (import acr_grpc :as grpc)
+(import acr_grpc_codec :as gc)
 (import acr_grpc_stream :as gs)
 (import acr_grpc_health :as health)
 (import result)
@@ -835,6 +836,55 @@
               (check "fin-buf server stop" (grpc/grpc-server-stop srv))
               t)))))))
 
+;; Return validation error string of gRPC request header pairs ps.
+(def- grpc-req-hdr-err ((ps (list (pair str str)))) -> str
+  (gc/gsreqhdrs-err (gc/gs-req-hdrs ps)))
+
+;; Return validation error string of gRPC trailer pairs ps.
+(def- grpc-trl-hdr-err ((ps (list (pair str str)))) -> str
+  (gc/gsreqhdrs-err (gc/gs-parse-hdrs ps t nil (gc/make-gsreqhdrs "" (map) (map)) (map))))
+
+;; Verify gRPC server header/trailer validation, parse-digits overflow guard, and streaming client
+;; RFC 9113 response-header/idle-stream enforcement.
+(def- test-grpc-header-and-stream-hardening () -> bool (!io !actors !try)
+  (let* ((base (list (cons ":method" "POST") (cons ":scheme" "http") (cons ":path" "/s/m")))
+         (hp (h2/acr-h2-hpack-new 4096))
+         (hb-bad-hdr (car (h2/acr-h2-hpack-encode hp
+                            (list (cons ":status" "200") (cons "connection" "keep-alive") (cons "grpc-status" "0")) nil)))
+         (hb-idle (car (h2/acr-h2-hpack-encode hp
+                         (list (cons ":status" "200") (cons "content-type" "application/grpc") (cons "grpc-status" "0")) nil))))
+    (check "grpc rejects conflicting host vs :authority"
+      (not (equal (grpc-req-hdr-err (append base (list (cons ":authority" "a.example") (cons "host" "evil.example")))) "")))
+    (check "grpc rejects duplicate host header"
+      (not (equal (grpc-req-hdr-err (append base (list (cons "host" "a.example") (cons "host" "a.example")))) "")))
+    (check "grpc rejects invalid :authority port"
+      (not (equal (grpc-req-hdr-err (append base (list (cons ":authority" "a.example:99999")))) "")))
+    (check "grpc rejects duplicate te: trailers"
+      (not (equal (grpc-req-hdr-err (append base (list (cons "te" "trailers") (cons "te" "trailers")))) "")))
+    (check "grpc rejects malformed content-length"
+      (not (equal (grpc-req-hdr-err (append base (list (cons "content-length" "abc")))) "")))
+    (check "grpc rejects conflicting content-length"
+      (not (equal (grpc-req-hdr-err (append base (list (cons "content-length" "5") (cons "content-length" "6")))) "")))
+    (check "grpc rejects forbidden content-length/host/te trailers"
+      (and (not (equal (grpc-trl-hdr-err (list (cons "content-length" "5"))) ""))
+           (not (equal (grpc-trl-hdr-err (list (cons "host" "a.example"))) ""))
+           (not (equal (grpc-trl-hdr-err (list (cons "te" "trailers"))) ""))))
+    (check "grpc parse-digits rejects 61-bit overflow"
+      (fx= (gc/parse-digits "99999999999999999999" 0 20 0) -1))
+    ;; Streaming client rejects connection-specific response header with RST_STREAM(PROTOCOL_ERROR=1).
+    (let ((r-bad (run-mock-h2-attack
+                   (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 5 1 hb-bad-hdr)) t 3 1)))
+      (check "grpc client rejects connection-specific resp hdr with RST_STREAM(1)" (car r-bad)))
+    ;; Streaming client rejects HEADERS on idle stream 9 with GOAWAY(PROTOCOL_ERROR=1).
+    (let ((r-idle (run-mock-h2-attack
+                    (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-encode-frame 1 5 9 hb-idle)) t 7 1)))
+      (check "grpc client rejects HEADERS on idle stream with GOAWAY(1)" (car r-idle)))
+    ;; Streaming client rejects WINDOW_UPDATE(inc>0) on idle stream 9 with GOAWAY(PROTOCOL_ERROR=1).
+    (let ((r-wu (run-mock-h2-attack
+                  (cat (h2/acr-h2-frame-settings nil) (h2/acr-h2-frame-window-update 9 64)) t 7 1)))
+      (check "grpc client rejects WINDOW_UPDATE on idle stream with GOAWAY(1)" (car r-wu)))
+    t))
+
 ;; Entry point: test h2c and TLS 1.3 ALPN h2 end-to-end.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
   (let* ((h (health/grpc-health-new))
@@ -883,5 +933,6 @@
     (test-fragment-decoder)
     (test-client-h2-protocol-hardening)
     (test-client-h2-c3m1-hardening)
+    (test-grpc-header-and-stream-hardening)
     (print "PASS t_w11e_grpc_bidi_health: h2c+tls13 bidi+client-stream+interceptors+deadline+rst+max-recv+health+crash-isolation+h6-2mib+h7-o1-queue")
     0))

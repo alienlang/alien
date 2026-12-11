@@ -156,8 +156,44 @@
     (q/quic-close c 256 "done")
     (check "default server stop" (h3/acr-h3-stop srv))))
 
+;; Verify RFC 9114/9110 authority, CONNECT host:port, duplicate te: trailers, forbidden trailer, and 204 CL checks.
+(def- test-h3-header-hardening () -> bool
+  (let* ((mk-hdr (lambda ((fs (list (pair str str)))) -> str
+                   (h3/h3-encode-frame (h3/H3Headers (h3/qpack-encode-field-section fs)))))
+         (req-ok (lambda ((fs (list (pair str str)))) -> bool (not (null (h3/h3-parse-request (funcall mk-hdr fs))))))
+         (resp-ok (lambda ((fs (list (pair str str)))) -> bool (not (null (h3/h3-parse-response (funcall mk-hdr fs) nil))))))
+    (check "h3 rejects backslash in :authority"
+      (not (funcall req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "evil.com\\x")))))
+    (check "h3 rejects invalid port in :authority"
+      (not (funcall req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "evil.com:99999")))))
+    (check "h3 rejects CONNECT without :port"
+      (not (funcall req-ok (list (cons ":method" "CONNECT") (cons ":authority" "example.com")))))
+    (check "h3 accepts CONNECT with host:port"
+      (funcall req-ok (list (cons ":method" "CONNECT") (cons ":authority" "example.com:443"))))
+    (check "h3 rejects duplicate te: trailers"
+      (not (funcall req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/")
+                                 (cons "te" "trailers") (cons "te" "trailers")))))
+    (check "h3 rejects content-length on 103 interim response"
+      (null (h3/h3-parse-response
+              (cat (funcall mk-hdr (list (cons ":status" "103") (cons "content-length" "0")))
+                   (funcall mk-hdr (list (cons ":status" "200")))) nil)))
+    (check "h3 rejects content-length in trailers"
+      (null (h3/h3-parse-request
+              (cat (funcall mk-hdr (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "a.example")))
+                   (funcall mk-hdr (list (cons "content-length" "0")))))))
+    (check "h3 rejects host in trailers"
+      (null (h3/h3-parse-request
+              (cat (funcall mk-hdr (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "a.example")))
+                   (funcall mk-hdr (list (cons "host" "a.example")))))))
+    (check "h3 rejects te in trailers"
+      (null (h3/h3-parse-request
+              (cat (funcall mk-hdr (list (cons ":method" "POST") (cons ":scheme" "https") (cons ":path" "/") (cons ":authority" "a.example")))
+                   (funcall mk-hdr (list (cons "te" "trailers")))))))
+    t))
+
 ;; Start a 256 KiB-budget HTTP/3 server on an ephemeral loopback port, run the phases and stop it.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro !dyn)
+  (test-h3-header-hardening)
   (let* ((id (q/quic-new-identity))
          (srv (need "server bind" (h3/acr-h3-start-opts "127.0.0.1" 0 (q/quic-server-config id "h3") handle 262144)))
          (summary (run-small-cap (h3/acr-h3-port srv) (q/quicidentity-pub id))))
