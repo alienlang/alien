@@ -169,35 +169,21 @@
     (let ((k (count-cuts prev n 0)))
       (res/Ok (make-peltresult (cuts prev n k (i64-vec-make k 0)) cost used))))
 
-  ;; Prunes a contiguous run [lo, end) against the step's best. When the largest raw cost (parked by score-range) has
-  ;; raw + k <= best, so does every start's (rounding is monotone; NaN raws are never pruned), and the run stays whole.
-  (def- prune-range ((p Problem) (n i64) (end i64) (act !i64-vec) (size i64) (dp !f64-vec) (prev !i64-vec)
-                     (sc !f64-vec) (used i64) (budget i64) (tw f64-vec) (lo i64) (best f64) (at i64))
-      -> (res/Result PeltResult str)
-    (let* ((k (problem-k p)) (sb (f64* 1e-12 (absf best)))
-           (first (if (f64> (f64+ (f64-vec-ref sc (fx+ (fx* n 3) 2)) k) best) (keep-from sc lo end best k sb) -1)))
-      (if (or (fx< first 0) (keeps-all sc first end best k sb))
-        (let ((from (if (fx< first 0) lo first)))
-          (solve p n (fx+ end 1) act (fx+ (fx- end from) 1) (f64-vec-set dp end best) (i64-vec-set prev end at) sc
-            (fx+ used size) budget tw from))
-        (let ((kept (count-kept sc first end best k sb 0)))
-          (solve p n (fx+ end 1) (compact act sc first end 0 best k sb) (fx+ kept 1) (f64-vec-set dp end best)
-            (i64-vec-set prev end at) sc (fx+ used size) budget tw -1)))))
-
-  ;; Prunes the listed starts act[j..size) in order, keeping survivors in place, then appends end.
-  (def- prune-list ((p Problem) (n i64) (end i64) (act !i64-vec) (size i64) (dp !f64-vec) (prev !i64-vec)
-                    (sc !f64-vec) (used i64) (budget i64) (tw f64-vec) (j i64) (keep i64) (at i64) (best f64))
-      -> (res/Result PeltResult str)
-    (if (fx= j size)
-      (solve p n (fx+ end 1) (i64-vec-set act keep end) (fx+ keep 1) (f64-vec-set dp end best) (i64-vec-set prev end at) sc
-        (fx+ used size) budget tw -1)
+  ;; Counts how many listed starts in act[j..size) survive pruning against best.
+  (def- count-kept-list ((act &i64-vec) (sc &f64-vec) (j i64) (size i64) (best f64) (k f64) (keep i64)) -> i64
+    (if (fx= j size) keep
       (let* ((a (i64-vec-ref act j)) (raw (f64-vec-ref sc (fx* a 3))))
-        (if (prunable? raw best (problem-k p))
-          (prune-list p n end act size dp prev sc used budget tw (fx+ j 1) keep at best)
-          (prune-list p n end (i64-vec-set act keep a) size dp prev sc used budget tw (fx+ j 1) (fx+ keep 1) at best)))))
+        (count-kept-list act sc (fx+ j 1) size best k (if (prunable? raw best k) keep (fx+ keep 1))))))
 
-  ;; Scores every active start once, then prunes against the step's final best cost. lo >= 0 means the active starts
-  ;; are the contiguous run [lo, end) (act is then stale); otherwise they are act[0..size), ascending, ending at end - 1.
+  ;; Prunes listed starts act[j..size) in place, keeping survivors and appending end at keep; returns updated act.
+  (def- prune-list-vec ((act !i64-vec) (sc &f64-vec) (end i64) (j i64) (size i64) (keep i64) (best f64) (k f64)) -> !i64-vec
+    (if (fx= j size) (i64-vec-set act keep end)
+      (let* ((a (i64-vec-ref act j)) (raw (f64-vec-ref sc (fx* a 3))))
+        (if (prunable? raw best k)
+          (prune-list-vec act sc end (fx+ j 1) size keep best k)
+          (prune-list-vec (i64-vec-set act keep a) sc end (fx+ j 1) size (fx+ keep 1) best k)))))
+
+  ;; Self-tail-recursive PELT DP solver: scores active starts then prunes against the step's final best (O(1) Wasm32 stack).
   (def- solve ((p Problem) (n i64) (end i64) (act !i64-vec) (size i64) (dp !f64-vec) (prev !i64-vec) (scores !f64-vec)
                (used i64) (budget i64) (tw f64-vec) (lo i64)) -> (res/Result PeltResult str)
     (cond
@@ -215,9 +201,23 @@
               ((sc !f64-vec) (if (fx>= lo2 0) (score-range scores st dp lo2 slot)
                                (score-list (park-max scores slot 0.0 -1 0.0) st dp act 0 size slot)))
               (best (f64-vec-ref sc slot)) (at (start-of (f64-vec-ref sc (fx+ slot 1)))))
-         (cond ((not (num/finite? best)) (res/Err "pelt: numerical overflow"))
-           ((fx>= lo2 0) (prune-range p n end act size dp prev sc used budget tw lo2 best at))
-           (t (prune-list p n end act size dp prev sc used budget tw 0 0 at best)))))))
+         (cond
+           ((not (num/finite? best)) (res/Err "pelt: numerical overflow"))
+           ((fx>= lo2 0)
+            (let* ((pk (problem-k p)) (sb (f64* 1e-12 (absf best)))
+                   (first (if (f64> (f64+ (f64-vec-ref sc (fx+ slot 2)) pk) best) (keep-from sc lo2 end best pk sb) -1)))
+              (if (or (fx< first 0) (keeps-all sc first end best pk sb))
+                (let ((from (if (fx< first 0) lo2 first)))
+                  (solve p n (fx+ end 1) act (fx+ (fx- end from) 1) (f64-vec-set dp end best) (i64-vec-set prev end at) sc
+                    (fx+ used size) budget tw from))
+                (let ((kept (count-kept sc first end best pk sb 0)))
+                  (solve p n (fx+ end 1) (compact act sc first end 0 best pk sb) (fx+ kept 1) (f64-vec-set dp end best)
+                    (i64-vec-set prev end at) sc (fx+ used size) budget tw -1)))))
+           (t
+            (let* ((pk (problem-k p))
+                   (kept (count-kept-list act sc 0 size best pk 0)))
+              (solve p n (fx+ end 1) (prune-list-vec act sc end 0 size 0 best pk) (fx+ kept 1)
+                (f64-vec-set dp end best) (i64-vec-set prev end at) sc (fx+ used size) budget tw -1))))))))
 
   ;; Whether every |xs[i] - x0| from i on is below 2^100 (false on NaN).
   (def- tame? ((xs f64-vec) (x0 f64) (i i64)) -> bool
