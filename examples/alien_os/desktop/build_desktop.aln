@@ -82,35 +82,52 @@
         (need (fx= (at r 0) 0) (cat "peak memory probe failed: " (at r 2)))
         (int (s/trim (at r 1)))))))
 
-;; Generate a TC1 worker entry module importing app_ui (or os_ui_decode) with exact 3 port imports.
+;; Generate a TC1 worker entry module importing app_ui (or os_ui_decode / alien_term_app) with exact 3 port imports.
 (def- worker-entry-src ((app-mod str) (mode-id i64)) -> str
-  (if (fx= mode-id 17)
-    (cat "(import " app-mod " :as app)\n"
-         "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
-         "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
-         "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
-         "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
-         "  (let* ((r1 (port-exec 17 (fx+ w h)))\n"
-         "         (r2 (port-read r1)))\n"
-         "    (port-wait r2)))\n"
-         "(def worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64\n"
-         "  (if (and (fx= hi 2303741511) (fx= lo 218765834) (fx>= w 1) (fx<= w 2048) (fx>= h 1) (fx<= h 2048))\n"
-         "    (fx* w h) 0))\n"
-         "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
-         "(export-c \"worker_check_png\" worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64)\n")
-    (cat "(import " app-mod " :as app)\n"
-         "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
-         "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
-         "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
-         "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
-         "  (let* ((cols (app/ui-grid-cols w 8 140))\n"
-         "         (r1 (port-exec " (str mode-id) " (fx+ (fx+ w h) cols)))\n"
-         "         (r2 (port-read r1)))\n"
-         "    (port-wait r2)))\n"
-         "(def worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64\n"
-         "  (app/ui-grid-cols w gap min-w))\n"
-         "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
-         "(export-c \"worker_layout_cols\" worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64)\n")))
+  (cond
+    ((fx= mode-id 17)
+     (cat "(import " app-mod " :as app)\n"
+          "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+          "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+          "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+          "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+          "  (let* ((r1 (port-exec 17 (fx+ w h)))\n"
+          "         (r2 (port-read r1)))\n"
+          "    (port-wait r2)))\n"
+          "(def worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64\n"
+          "  (if (and (fx= hi 2303741511) (fx= lo 218765834) (fx>= w 1) (fx<= w 2048) (fx>= h 1) (fx<= h 2048))\n"
+          "    (fx* w h) 0))\n"
+          "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+          "(export-c \"worker_check_png\" worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64)\n"))
+    ((fx= mode-id 4)
+     (cat "(import " app-mod " :as app)\n"
+          "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+          "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+          "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+          "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+          "  (let* ((a0 (app/term-app-new w h))\n"
+          "         (a1 (app/term-app-exec a0 \"eval (+ 20 22)\"))\n"
+          "         (r1 (port-exec 4 (fx+ (app/termapp-w a1) (len (app/termapp-status a1)))))\n"
+          "         (r2 (port-read r1)))\n"
+          "    (port-wait r2)))\n"
+          "(def worker-eval-check ((x i64) (y i64)) -> i64\n"
+          "  (len (app/term-eval-sexp (cat \"(+ \" (str x) \" \" (str y) \")\"))))\n"
+          "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+          "(export-c \"worker_eval_check\" worker-eval-check ((x i64) (y i64)) -> i64)\n"))
+    (t
+     (cat "(import " app-mod " :as app)\n"
+          "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+          "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+          "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+          "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+          "  (let* ((cols (app/ui-grid-cols w 8 140))\n"
+          "         (r1 (port-exec " (str mode-id) " (fx+ (fx+ w h) cols)))\n"
+          "         (r2 (port-read r1)))\n"
+          "    (port-wait r2)))\n"
+          "(def worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64\n"
+          "  (app/ui-grid-cols w gap min-w))\n"
+          "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+          "(export-c \"worker_layout_cols\" worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64)\n"))))
 
 ;; Compile one TC1 --wasm-import-memory worker module, verify zero Section 5 memory, and return (map cid bytes gzip).
 (def- build-worker ((tdir str) (out-dir str) (name str) (lib-dir str) (app-mod str) (mode-id i64) (max-pages i64))
@@ -260,6 +277,28 @@
          "wasm_file" "alien_calc.wasm" "wasm_sha256" (prof/os-ui-prof-bytes-to-hex (sha256 wsm))
          "lazy" t)))
 
+;; Build the opt-in lazy-loaded Audio Monitor DSP Wasm32 kernel (0 imports, 1 defined memory, <= 40 KiB gz).
+(def- build-audio-dsp ((out-dir str)) -> (map str any) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "osh5_adsp_"
+    (lambda ((tdir str)) -> (map str any)
+      (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+                                   "examples/alien_os/desktop/desktop_audio_dsp.aln"
+                                   "--out-dir" tdir) ""))
+             (_ok (need (fx= (at r 0) 0) (cat "desktop_audio_dsp failed: " (at r 2))))
+             (wb (read-file (sh/path-join tdir "alien_audio_dsp.unshared.wasm")))
+             (sc (check-wasm-magic wb))
+             (_sc (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
+                        "alien_audio_dsp.unshared.wasm must have 0 imports and 1 defined memory"))
+             (out (sh/path-join out-dir "alien_audio_dsp.unshared.wasm"))
+             (_w (write-file out wb))
+             (cid (prof/os-ui-prof-bytes-to-hex (sha256 wb)))
+             (gz (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" out) ""))
+             (_gzok (need (fx= (at gz 0) 0) "gzip failed for alien_audio_dsp.unshared.wasm"))
+             (gzb (int (s/trim (at gz 1))))
+             (_gcap (need (and (fx> gzb 0) (fx<= gzb 40960))
+                          (cat "alien_audio_dsp.unshared.wasm gzip exceeds 40 KiB budget: " (str gzb)))))
+        (map "file" "alien_audio_dsp.unshared.wasm" "cid" cid "bytes" (len wb) "gzip_bytes" gzb "lazy" t)))))
+
 ;; Copy one static web asset into dist/ and return its SHA-256 hex digest.
 (def- copy-web-asset ((src-dir str) (dst-dir str) (name str)) -> str (!fs !fs-ro)
   (let* ((raw (read-file (sh/path-join src-dir name)))
@@ -295,12 +334,17 @@
          (w-map
            (sh/with-temp-dir "osh5_build_"
              (lambda ((tdir str)) -> (map str any)
-               (map
-                 "alien_files" (build-worker tdir out-dir "alien_files" "examples/alien_os/desktop/apps" "app_ui" 3 512)
-                 "alien_browser" (build-worker tdir out-dir "alien_browser" "examples/alien_os/desktop/apps" "app_ui" 5 512)
-                 "alien_pic" (build-worker tdir out-dir "alien_pic" "examples/alien_os/desktop/apps" "app_ui" 6 512)
-                 "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
-                 "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512)))))
+               (let* ((tm (build-worker tdir out-dir "alien_term" "examples/alien_os/desktop/apps" "alien_term_app" 4 64))
+                      (_tcap (need (fx<= (get tm "gzip_bytes") 46080)
+                                   (cat "alien_term.wasm gzip exceeds 45 KiB budget: " (str (get tm "gzip_bytes"))))))
+                 (map
+                   "alien_files" (build-worker tdir out-dir "alien_files" "examples/alien_os/desktop/apps" "app_ui" 3 512)
+                   "alien_term" tm
+                   "alien_browser" (build-worker tdir out-dir "alien_browser" "examples/alien_os/desktop/apps" "app_ui" 5 512)
+                   "alien_pic" (build-worker tdir out-dir "alien_pic" "examples/alien_os/desktop/apps" "app_ui" 6 512)
+                   "sec_inspector" (build-worker tdir out-dir "sec_inspector" "examples/alien_os/desktop/apps" "app_ui" 11 512)
+                   "ui_decode" (build-worker tdir out-dir "ui_decode" "lib" "os_ui_decode" 17 512))))))
+         (adsp-map (build-audio-dsp out-dir))
          (v16-map (build-browser-v16 out-dir))
          (vlt-map (build-vaultd out-dir))
          (vlt2-map (build-vaultd-v2 out-dir))
@@ -327,6 +371,8 @@
          (h-v16 (copy-web-asset web-dir out-dir "desktop_browser_v16_bridge.mjs"))
          (h-stbr (copy-web-asset web-dir out-dir "desktop_store_bridge.mjs"))
          (h-v2sh (copy-web-asset web-dir out-dir "desktop_v2_shell.mjs"))
+         (h-adsp (copy-web-asset web-dir out-dir "desktop_adsp_processor.mjs"))
+         (h-amui (copy-web-asset web-dir out-dir "desktop_audio_monitor_ui.mjs"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
          (h-pers (copy-web-asset "examples/alien_os" out-dir "web_fs_persist.mjs"))
@@ -341,6 +387,7 @@
                       "web_fs_persist.mjs" h-pers
                       "desktop_attack_lab.mjs" h-lab "desktop_browser_v16_bridge.mjs" h-v16
                       "desktop_store_bridge.mjs" h-stbr "desktop_v2_shell.mjs" h-v2sh
+                      "desktop_adsp_processor.mjs" h-adsp "desktop_audio_monitor_ui.mjs" h-amui
                       "alien-key-icon-dark.svg" h-ak-icon "desktop_vault_bridge.mjs" h-vbr
                       "desktop_vault_runtime.mjs" h-vrt "desktop_vault_ui.mjs" h-vui "desktop_vault_worker.mjs" h-vwrk
                       "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
@@ -350,11 +397,13 @@
                                            (prof/os-ui-prof-demo-ceils) (prof/os-ui-prof-demo-platform))))))
          (man (map "version" 1 "aosd1_digest" aosd1-dg "aosd1_sha256" aosd1-dg
                    "worker_sha256" h-wrk "worklet_sha256" h-wkl
+                   "adsp_processor_sha256" h-adsp
                    "kernel" (map "file" "alien_os_desktop.wasm" "cid" k-cid "bytes" (len kb) "gzip_bytes" kgz
                                  "min_pages" 128 "max_pages" 4096 "exports" k-exports
                                  "peak_linear_memory_bytes" (if (fx< k-peak 0) (json/json-null) k-peak)
                                  "peak_probe" "1 MiB seed + persist, unlock, 40 KiB durable put (null when node is unavailable)")
                    "browser_v16" v16-map
+                   "audio_dsp" adsp-map
                    "vaultd" vlt-map
                    "vaultd_v2" vlt2-map
                    "fs_sync" fsync-map

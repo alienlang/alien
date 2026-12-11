@@ -63,7 +63,7 @@ const REPO_ROOT = path.resolve(HERE, '../..');
 const DIST_DIR = process.env.ALIEN_DESKTOP_DIST || path.join(REPO_ROOT, 'dist', 'alien-os-desktop');
 const REQUIRE_BROWSER = process.argv.includes('--require-browser') || process.env.ALIEN_REQUIRE_BROWSER === '1';
 
-const EXPECTED_AOSD1 = 'a7a2cdab9c62b4309ab039a16e5541c587d29e4e13209cf27117991d26b4deb4';
+const EXPECTED_AOSD1 = '6b929548896448ed7813e72fb87a847b696e8ab0f4173b92d51122515e042977';
 const EXPECTED_LOCK_512X300_SHA = '0653c866ce3caeebd4b4ece4c28b25c28472f333e30b3eb190bae37d0c4ec34b';
 const EXPECTED_UNLOCK_512X300_SHA = '0b2fc857109964cdc72d63fd8d81a18c9905bc4cdb68e196b99c145b121f1e55';
 
@@ -703,8 +703,8 @@ async function testWorkerSchemaCertificates() {
   assert.equal(validateWorkerWasmSchema(validUiDecode, { maxPages: 0 }).ok, false);
   assert.equal(validateWorkerWasmSchema([...validUiDecode]).ok, false);
   assert.equal(validateWorkerWasmSchema(validUiDecode).ok, true);
-  assert.equal(Object.keys(manifest.workers).length, 5, 'expected 5 production TC1 workers');
-  console.log('[PASS] Group 3: All 5 TC1 Worker modules certified, fail-closed CID, bounded MoveReplayWindow & hostile schemas rejected');
+  assert.equal(Object.keys(manifest.workers).length, 6, 'expected 6 production TC1 workers');
+  console.log('[PASS] Group 3: All 6 TC1 Worker modules certified, fail-closed CID, bounded MoveReplayWindow & hostile schemas rejected');
 }
 
 // Group 4 (W1 + Sol M1): Single-settlement across concurrent rejected draws, synchronous retirement on takeover,
@@ -3160,7 +3160,7 @@ async function testWave3ModularAppsUxAndPages() {
     assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
     const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
     assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
-    assert.equal(Object.keys(pagesJson.files).length, 40);
+    assert.equal(Object.keys(pagesJson.files).length, 44);
 
     const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
       cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
@@ -4081,6 +4081,178 @@ async function testWaveV21BShellWmClipStore() {
   console.log('[PASS] Group 13: Wave V2-1B-Shell WM 2.0 (x=4 snap, mouse chord, touch drag, sub-min), CLIP-CAP (attenuation + replay + SAK), host_tick watchdog & Lazy AlienStore (hybrid AOSPKG2 + TC1 Worker + tamper + uninstall) OK');
 }
 
+// Group 14: Wave V2-3B-Final (Canonical 8-row AOSD1 v2, AlienTerm dom=4 + ui_self_info WO11
+// noninterference, MediaSlotController + lazy DesktopAdspObserver tamper fallback, Audio Monitor
+// UI, dom=6 AlienPic MIC consent, and desktop_host.mjs < 1,050 LOC / worklet SHA-256 pin).
+async function testWaveV23BFinal() {
+  const { mountAudioMonitorPanel } = await import('../../examples/alien_os/desktop/web/desktop_audio_monitor_ui.mjs');
+  const { SENSOR_CAMERA, SENSOR_MIC, SLOT_IDLE, SLOT_ACTIVE } = await import('../../examples/alien_os/desktop/web/desktop_media_bridge.mjs');
+
+  // 1. Budgets & immutability pins
+  const hostLoc = fs.readFileSync(path.join(REPO_ROOT, 'examples/alien_os/desktop/web/desktop_host.mjs'), 'utf8').split('\n').length - 1;
+  assert.ok(hostLoc < 1050, `desktop_host.mjs must be < 1,050 LOC, got ${hostLoc}`);
+  const workletSha = crypto.createHash('sha256').update(fs.readFileSync(path.join(REPO_ROOT, 'examples/alien_os/desktop/web/desktop_worklet.mjs'))).digest('hex');
+  assert.equal(workletSha, '42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9');
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
+  assert.equal(manifest.aosd1_digest, EXPECTED_AOSD1);
+  assert.equal(manifest.kernel.exports.length, 18);
+  assert.ok(manifest.kernel.gzip_bytes <= 521420, `kernel gz ${manifest.kernel.gzip_bytes} > 521420`);
+  assert.ok(manifest.workers.alien_term.gzip_bytes <= 46080, `alien_term.wasm gz ${manifest.workers.alien_term.gzip_bytes} > 46080`);
+  assert.equal(manifest.workers.alien_term.max_pages, 64);
+  assert.ok(manifest.audio_dsp.gzip_bytes <= 40960, `alien_audio_dsp.unshared.wasm gz ${manifest.audio_dsp.gzip_bytes} > 40960`);
+  const adspBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_audio_dsp.unshared.wasm'));
+  const adspMod = new WebAssembly.Module(adspBytes);
+  assert.equal(WebAssembly.Module.imports(adspMod).length, 0, 'alien_audio_dsp.unshared.wasm must have 0 imports');
+
+  // 2. Live Wasm32 AlienTerm (dom=4) + ui_self_info paired WO11 noninterference + 0 cold ADSP fetches
+  let coldFetches = 0;
+  const countingFetch = async (url) => {
+    coldFetches++;
+    return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
+  };
+  const kA = await loadKernel();
+  const shimA = new DesktopHostShim(kA, { manifest, fetchImpl: countingFetch, measureViewFn: () => ({ qualified: true, w: 640, h: 400 }) });
+  shimA.bootDesktop(640, 400, 1000);
+  shimA.unlockWithFixture('alien-demo-unlock', 1100);
+  assert.equal(coldFetches, 0, 'cold boot must perform 0 fetches of ADSP/processor assets');
+
+  // AlienTerm MUST refuse commands when no dom=4 window is open!
+  const preTerm = shimA.v2Shell.runTermCommand('eval (+ 1 1)');
+  assert.equal(preTerm.ok, false);
+  assert.equal(preTerm.code, 'ERR_STATE');
+
+  const ltA = shimA.launchApp('alien-term');
+  assert.equal(ltA.ok, true, 'AlienTerm (dom=4) must launch cleanly');
+  const siA = shimA.v2Shell.selfInfo('alien-term');
+  assert.equal(siA.ok, true);
+  assert.equal(siA.self_label, 'alien-term (dom=4)');
+  assert.equal('boot_id' in siA, false);
+  assert.equal('fence_gen' in siA, false);
+  assert.equal('display_epoch' in siA, false);
+
+  // Paired Kernel B: different time, foreign windows (alien-files + alien-pic) launched first!
+  const kB = await loadKernel();
+  const shimB = new DesktopHostShim(kB, { manifest, fetchImpl: countingFetch, measureViewFn: () => ({ qualified: true, w: 640, h: 400 }) });
+  shimB.bootDesktop(640, 400, 9000);
+  shimB.unlockWithFixture('alien-demo-unlock', 9100);
+  shimB.launchApp('alien-files');
+  shimB.launchApp('alien-pic');
+  const ltB = shimB.launchApp('alien-term');
+  assert.equal(ltB.ok, true);
+  const siB = shimB.v2Shell.selfInfo('alien-term');
+  assert.deepEqual(siA, siB, 'ui_self_info must be byte-identical across foreign-domain/boot/clock variations (WO11)');
+
+  // 3. AlienTerm command runner: fs ls -> ERR_PERM, eval -> 42, div0 -> ERR_DIV0, lock -> hint only, 3-in-60s ERR_BUDGET pre-eval lock-out
+  const rFs = shimA.v2Shell.runTermCommand('fs ls');
+  assert.ok(rFs.output.some((l) => l.includes('ERR_PERM')), 'fs ls must fail closed ERR_PERM');
+  const rEv = shimA.v2Shell.runTermCommand('eval (+ 20 22)');
+  assert.deepEqual(rEv.output, ['42']);
+  const rDiv = shimA.v2Shell.runTermCommand('eval (/ 1 0)');
+  assert.deepEqual(rDiv.output, ['ERR_DIV0']);
+  const rLk = shimA.v2Shell.runTermCommand('lock');
+  assert.ok(rLk.output[0].includes('Ctrl+Alt+L'));
+  assert.equal(shimA.locked, false, 'AlienTerm lock command must only print hint, never trigger SAK');
+  // 3 watchdog timeouts in 60s -> 4th eval MUST fail closed BEFORE evaluating with ERR_BUDGET!
+  const tBase = 50000;
+  shimA.v2Shell.runTermCommand('eval (+ 1 1)', { nowMs: tBase, simulateTimeout: true });
+  shimA.v2Shell.runTermCommand('eval (+ 1 1)', { nowMs: tBase + 1000, simulateTimeout: true });
+  shimA.v2Shell.runTermCommand('eval (+ 1 1)', { nowMs: tBase + 2000, simulateTimeout: true });
+  const rBud = shimA.v2Shell.runTermCommand('eval (+ 20 22)', { nowMs: tBase + 3000 });
+  assert.equal(rBud.ok, false, '4th eval within 60s after 3 restarts must fail closed');
+  assert.equal(rBud.code, 'ERR_BUDGET');
+  assert.equal(rBud.out, 'ERR_BUDGET: 3 restarts in 60s exceeded');
+  // Closing AlienTerm window clears transcript & refuses further commands:
+  const termSid = shimA.appWindows.get('alien-term').sid;
+  shimA.closeWindow(termSid);
+  assert.equal(shimA.v2Shell._termLines.length, 0, 'closing alien-term must clear transcript');
+  assert.equal(shimA.v2Shell.runTermCommand('help').code, 'ERR_STATE');
+
+  // 4. Unconsented MediaSlotController MUST FAIL CLOSED (ERR_CAP_REVOKED) before real consent_mic!
+  assert.equal(shimA.v2Shell.cameraSlot.sensorId, SENSOR_CAMERA);
+  assert.equal(shimA.v2Shell.micSlot.sensorId, SENSOR_MIC);
+  assert.equal(shimA.v2Shell.micSlot.slotState, SLOT_IDLE);
+  const preAttach = await shimA.v2Shell.attachLazyAdsp();
+  assert.equal(preAttach.ok, false, 'ADSP observer must refuse attachment before SLOT_ACTIVE');
+  const unconsentedDirect = await shimA.v2Shell.micSlot.start({ mode: 'fixture' });
+  assert.equal(unconsentedDirect.ok, false, 'unconsented micSlot.start() MUST fail closed');
+  assert.equal(unconsentedDirect.code, 'ERR_CAP_REVOKED');
+  const unconsentedStart = await shimA.v2Shell.startSensorSlot(SENSOR_MIC, { mode: 'fixture' });
+  assert.equal(unconsentedStart.ok, false, 'unconsented startSensorSlot(4) MUST fail closed');
+  assert.equal(unconsentedStart.code, 'ERR_CAP_REVOKED');
+  const snapPre = shimA.v2Shell.queryKernelPermitSnapshot(SENSOR_MIC);
+  assert.equal(snapPre.capGranted, false);
+  assert.equal(snapPre.permitValid, 0);
+
+  // 5. Real dom=6 AlienPic consent_mic -> real kernel CapturePermit + Root 15 -> startSensorSlot(4) -> SLOT_ACTIVE -> automatic lazy attachLazyAdsp()!
+  const procBytes = fs.readFileSync(path.join(DIST_DIR, 'desktop_adsp_processor.mjs'));
+  const badWasm = new Uint8Array(adspBytes);
+  badWasm[badWasm.length - 1] ^= 0xff;
+  const fakeDoc = {
+    createElement(tag) {
+      const node = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        attrs: {},
+        children: [],
+        textContent: '',
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k]; },
+        appendChild(ch) { this.children.push(ch); return ch; },
+        removeChild(ch) { const i = this.children.indexOf(ch); if (i >= 0) this.children.splice(i, 1); },
+        addEventListener() {},
+        removeEventListener() {},
+      };
+      return node;
+    },
+  };
+  const monHost = fakeDoc.createElement('div');
+  shimA.v2Shell.audioMonitorUi = mountAudioMonitorPanel(monHost, { document: fakeDoc });
+
+  shimA.launchApp('alien-pic');
+  const om = shimA.openOverlay('consent_mic', 0);
+  assert.equal(om.ok, true);
+  // Stop auto-triggered slot cleanly first so we can assert the explicit startSensorSlot + auto lazy ADSP flow deterministically:
+  const am = shimA.actOnOverlay('allow', '', om.overlay_shown_ms + 450);
+  assert.equal(am.ok, true);
+  assert.equal(am.mic_live, true);
+  assert.deepEqual(am.indicators, ['mic']);
+  // Allow microtask from actOnOverlay's startSensorSlot(4) to settle:
+  await new Promise((r) => setTimeout(r, 10));
+  const snapLive = shimA.v2Shell.queryKernelPermitSnapshot(SENSOR_MIC);
+  assert.equal(snapLive.capGranted, true, 'real consent_mic must mint real MicCap');
+  assert.equal(snapLive.root15Ok, true, 'real consent_mic must satisfy kernel Root 15');
+  assert.equal(snapLive.permitValid, 1, 'real consent_mic must issue valid kernel CapturePermit');
+  assert.equal(shimA.v2Shell.micSlot.slotState, SLOT_ACTIVE, 'consent_mic allow must drive micSlot to SLOT_ACTIVE');
+  assert.ok(shimA.v2Shell.adspObserver !== null, 'reaching SLOT_ACTIVE must automatically invoke attachLazyAdsp()');
+
+  // Tamper fallback on lazy ADSP -> "DSP meter unavailable" while micSlot stays SLOT_ACTIVE:
+  shimA.v2Shell.micSlot._cycle.audioCtx = { audioWorklet: { addModule: async () => {} } };
+  const tamperRes = await shimA.v2Shell.attachLazyAdsp({
+    fetchFn: async (u) => {
+      const buf = u.includes('processor') ? procBytes : badWasm;
+      return { ok: true, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+    },
+    AudioWorkletNodeCtor: class DummyNode {},
+  });
+  assert.equal(tamperRes.ok, false, 'tampered ADSP wasm must be rejected');
+  assert.equal(tamperRes.reason, 'wasm_digest_mismatch', 'tampered ADSP wasm must fail specifically on SHA-256 pin');
+  assert.equal(tamperRes.banner, 'DSP meter unavailable');
+  assert.equal(shimA.v2Shell.audioMonitorUi.getModel().dspBanner, 'DSP meter unavailable');
+  assert.equal(shimA.v2Shell.micSlot.slotState, SLOT_ACTIVE, 'ADSP failure must NOT interrupt MicCap');
+
+  // Lock fence teardown -> SLOT_IDLE + OFF + kernel permit revoked + Audio Monitor cleared:
+  await shimA.v2Shell.stopSensorSlot(SENSOR_MIC, 'lock_fence');
+  shimA.v2Shell.onLockFence();
+  assert.equal(shimA.v2Shell.micSlot.slotState, SLOT_IDLE, 'lock fence must retire micSlot to SLOT_IDLE');
+  assert.equal(shimA.v2Shell._lastAdspMeter, null);
+  const snapPost = shimA.v2Shell.queryKernelPermitSnapshot(SENSOR_MIC);
+  assert.equal(snapPost.permitValid, 0, 'lock fence off report must revoke kernel CapturePermit');
+
+  shimA.destroy();
+  shimB.destroy();
+  console.log('[PASS] Group 14: Wave V2-3B-Final (8-row AOSD1, AlienTerm dom=4 + ui_self_info WO11 + 3/60s budget, real kernel CapturePermit + Root 15 + lazy ADSP tamper fallback, Audio Monitor, dom=6 MIC consent & host <1050 LOC) OK');
+}
+
 async function main() {
   await testBootUnlockAndSecurityGates();
   await testServiceCallsAndNegatives();
@@ -4095,10 +4267,11 @@ async function main() {
   await testWave3ModularAppsUxAndPages();
   await testWave4AttackLabAndLazyBrowserV16();
   await testWaveV21BShellWmClipStore();
+  await testWaveV23BFinal();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 13 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3, Wave 4 & Wave V2-1B-Shell) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 13 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 14 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3, Wave 4, Wave V2-1B-Shell & Wave V2-3B-Final) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 14 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {

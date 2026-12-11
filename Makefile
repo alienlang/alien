@@ -1521,7 +1521,10 @@ verify-os-ui: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_ui_proto_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_ui_media_comp_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_ui_v2_sm_test.aln --require-lean; \
-	build/alien-run --lib-dir lib tests/run_os_ui_end2end_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/run_os_ui_end2end_test.aln --require-lean; \
+	TD=$$(mktemp -d); trap 'rm -rf "$$TD"' EXIT; trap 'exit 1' HUP INT TERM; \
+	build/alien-run --lib-dir lib examples/alien_os/desktop/desktop_audio_dsp.aln --out-dir "$$TD"; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file "$$TD/alien_audio_dsp.cert.lean"
 
 # Run the AlienOS desktop suite (runtime checks; Lean and KVM gates run when lean / /dev/kvm are available).
 test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-run build/alien-ir-verify

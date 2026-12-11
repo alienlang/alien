@@ -381,7 +381,7 @@ export class MediaSlotController {
     if (sensorId !== SENSOR_CAMERA && sensorId !== SENSOR_MIC) throw new Error(`invalid V1 sensorId: ${sensorId}`);
     Object.assign(this, {
       sensorId, mode: opts.mode === 'live' ? 'live' : 'fixture', slotState: SLOT_IDLE, liveEpoch: 0, acqSettled: 1, hasTracks: 0, tracksEnded: 0, hasWorklet: 0, workletDrained: 0, hasAudioCtx: 0, ctxClosed: 0, retireFailed: 0,
-      tRetireEntry: 0, tAcqSettled: 0, tDrainStart: 0, drainDeadlineMs: 0, indicatorHeld: false, quarantined: false, capGranted: opts.capGranted !== false, capRevoked: false, pausedResumable: false, offAckCount: 0, onCount: 0,
+      tRetireEntry: 0, tAcqSettled: 0, tDrainStart: 0, drainDeadlineMs: 0, indicatorHeld: false, quarantined: false, capGranted: opts.capGranted === true, capRevoked: false, pausedResumable: false, offAckCount: 0, onCount: 0,
       nowMs: opts.nowMs || (() => Date.now()), getRoot15Ok: opts.getRoot15Ok || (() => true), getPermitState: opts.getPermitState || (() => ({})),
       getUserMedia: opts.getUserMedia || ((c) => globalThis.navigator.mediaDevices.getUserMedia(c)), createAudioContext: opts.createAudioContext || ((o) => new (globalThis.AudioContext || globalThis.webkitAudioContext)(o)),
       addWorkletModule: opts.addWorkletModule || ((ctx, u) => ctx.audioWorklet.addModule(u)), createWorkletNode: opts.createWorkletNode || ((ctx, nm, o) => new globalThis.AudioWorkletNode(ctx, nm, o)),
