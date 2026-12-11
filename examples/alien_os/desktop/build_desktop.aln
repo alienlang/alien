@@ -286,8 +286,8 @@
          (kgzr (sh/exec-cmd (list "sh" "-c" "set -o pipefail 2>/dev/null || true; command -v gzip >/dev/null 2>&1 && gzip -c \"$1\" | wc -c" "--" k-out) ""))
          (_kgzo (need (fx= (at kgzr 0) 0) "gzip failed for kernel wasm"))
          (kgz (int (s/trim (at kgzr 1))))
-         ;; V2-1B post-hardening cold kernel gzip cap (measured ~571.7 KiB gz with real Root 18 confirm/present, checked snap, pointer queue & chunked staging).
-         (_k3 (need (fx<= kgz 574500) (cat "kernel gzip bytes exceed V2-1B cap 574500: " (str kgz))))
+         ;; Approved v15.1 cold kernel gzip ratchet (483,880 B baseline + 6 KiB V2 cap = 490,024 B; measured ~468 KiB gz).
+         (_k3 (need (fx<= kgz 490024) (cat "kernel gzip bytes exceed V2 cap 490024: " (str kgz))))
          (k-exports (wasm-exports kb))
          (_k4 (need (fx= (vec-len k-exports) 18) (cat "kernel must export exactly 18 symbols, got " (str (vec-len k-exports)))))
          (k-peak (measure-peak k-out))
