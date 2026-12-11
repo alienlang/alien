@@ -37,6 +37,7 @@ static int check_tables(void) {
            s->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_scalar ||
            s->dot_q6_k != ampk_dot_q6_k_a8_256_scalar || s->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_scalar ||
            s->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_scalar ||
+           s->dot_q4_k_4r != NULL || s->dot_q6_k_4r != NULL ||
            s->dot_f32 != ampk_dot_f32_scalar;
 #if defined(__aarch64__)
     const ampk_tier *n = &ampk_tier_neon, *d = &ampk_tier_dotprod, *i = &ampk_tier_i8mm;
@@ -49,6 +50,7 @@ static int check_tables(void) {
            n->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_neon ||
            n->dot_q6_k != ampk_dot_q6_k_a8_256_neon || n->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_neon ||
            n->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_neon ||
+           n->dot_q4_k_4r != NULL || n->dot_q6_k_4r != NULL ||
            n->dot_f32 != ampk_dot_f32_neon;
     bad += d->quant_a8_32 != ampk_quant_a8_32_neon || d->quant_a8_256 != ampk_quant_a8_256_neon ||
            d->dot_q8_0 != ampk_dot_q8_0_a8_32_dotprod || d->dot_q4_0 != ampk_dot_q4_0_a8_32_dotprod ||
@@ -59,6 +61,7 @@ static int check_tables(void) {
            d->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_dotprod ||
            d->dot_q6_k != ampk_dot_q6_k_a8_256_dotprod || d->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_dotprod ||
            d->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_dotprod ||
+           d->dot_q4_k_4r != ampk_dot_q4_k_4r_a8_256_dotprod || d->dot_q6_k_4r != ampk_dot_q6_k_4r_a8_256_dotprod ||
            d->dot_f32 != ampk_dot_f32_neon;
     bad += i->quant_a8_32 != ampk_quant_a8_32_neon || i->quant_a8_256 != ampk_quant_a8_256_neon ||
            i->dot_q8_0 != ampk_dot_q8_0_a8_32_dotprod || i->dot_q4_0 != ampk_dot_q4_0_a8_32_dotprod ||
@@ -69,6 +72,7 @@ static int check_tables(void) {
            i->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_dotprod ||
            i->dot_q6_k != ampk_dot_q6_k_a8_256_dotprod || i->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_dotprod ||
            i->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_dotprod ||
+           i->dot_q4_k_4r != ampk_dot_q4_k_4r_a8_256_i8mm || i->dot_q6_k_4r != ampk_dot_q6_k_4r_a8_256_i8mm ||
            i->dot_f32 != ampk_dot_f32_neon;
 #elif defined(__wasm_simd128__)
     const ampk_tier *w = &ampk_tier_wasm;
@@ -81,6 +85,7 @@ static int check_tables(void) {
            w->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_wasm ||
            w->dot_q6_k != ampk_dot_q6_k_a8_256_wasm || w->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_wasm ||
            w->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_wasm ||
+           w->dot_q4_k_4r != NULL || w->dot_q6_k_4r != NULL ||
            w->dot_f32 != ampk_dot_f32_wasm;
 #if defined(__wasm_relaxed_simd__) || defined(AMPK_WASM_RELAXED_BUILD)
     const ampk_tier *r = &ampk_tier_wasm_relaxed;
@@ -93,6 +98,7 @@ static int check_tables(void) {
            r->dot_q4_k_mt != ampk_dot_q4_k_mt_a8_256_wasm_relaxed ||
            r->dot_q6_k != ampk_dot_q6_k_a8_256_wasm || r->dot_q6_k_l3 != ampk_dot_q6_k_l3_a8_256_wasm ||
            r->dot_q6_k_mt != ampk_dot_q6_k_mt_a8_256_wasm ||
+           r->dot_q4_k_4r != NULL || r->dot_q6_k_4r != NULL ||
            r->dot_f32 != ampk_dot_f32_wasm;
 #endif
 #endif

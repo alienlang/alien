@@ -1759,14 +1759,16 @@
                     "ampk_dot_q4_0_l1_a8_32_dotprod" "ampk_dot_q4_0_l1_mt_a8_32_dotprod"
                     "ampk_dot_q8_0_l2_a8_32_dotprod" "ampk_dot_q4_0_l2_a8_32_dotprod"
                     "ampk_dot_q4_k_a8_256_dotprod" "ampk_dot_q4_k_l3_a8_256_dotprod"
-                    "ampk_dot_q6_k_a8_256_dotprod" "ampk_dot_q6_k_l3_a8_256_dotprod")))
+                    "ampk_dot_q6_k_a8_256_dotprod" "ampk_dot_q6_k_l3_a8_256_dotprod"
+                    "ampk_dot_q4_k_4r_a8_256_dotprod" "ampk_dot_q6_k_4r_a8_256_dotprod")))
     (check-fn-mnem ls fns "sdot" "DotProd")))
 
-;; Each I8MM Layout-2 prefill entry point reaches smmla; returns the failure count.
+;; Each I8MM Layout-2 and 4-row Q4_K/Q6_K prefill entry point reaches smmla; returns the failure count.
 (def- i8mm-uses-smmla ((od str) (obj str)) -> i64 (!io !exec)
   (let* ((d (sh/exec-cmd (list od "-d" obj) ""))
          (ls (s/split-lines (at d 1)))
-         (fns (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q4_0_l2_a8_32_i8mm")))
+         (fns (list "ampk_dot_q8_0_l2_a8_32_i8mm" "ampk_dot_q4_0_l2_a8_32_i8mm"
+                    "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")))
     (check-fn-mnem ls fns "smmla" "I8MM")))
 
 ;; Verify every function in fns reaches at least one instruction of mnemonic mnem.
