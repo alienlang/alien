@@ -7,7 +7,7 @@
   (export AgmpExpr AgmpNum AgmpVar AgmpLet AgmpIf AgmpSeq AgmpUnOp AgmpBinOp AgmpClamp
           AgmpTel AgmpParam AgmpSetParam AgmpSpawn AgmpFx AgmpRepeat
           AgmpParseRes make-agmpparseres agmpparseres-expr agmpparseres-pos
-          agmp-parse-source agmp-expr-nodes agmp-ast-bounds-ok?)
+          agmp-parse-source agmp-expr-nodes agmp-expr-depth agmp-ast-bounds-ok?)
 
   (data AgmpExpr
     (AgmpNum (val f64))
@@ -337,7 +337,7 @@
                           (AgmpIf (agmpparseres-expr rc) (wrap-seq (car rb)) (agmpparseres-expr rest))
                           (agmpparseres-pos rest))))))))))))))))
 
-  ;; Desugars (lerp a b t) with single evaluation of a and t into pure AGMP AST.
+  ;; Desugars (lerp a b t) left-to-right with hygienic unforgeable binders (11 wrapper nodes).
   (def- parse-lerp-form ((src str) (p1 i64) (n i64) (d1 i64)) -> (r/Option AgmpParseRes)
     (match (parse-expr src p1 n d1)
       ((r/None) (r/None))
@@ -354,13 +354,14 @@
                 (let* ((a-e (agmpparseres-expr ra))
                        (b-e (agmpparseres-expr rb))
                        (t-e (agmpparseres-expr rt))
-                       (expr (AgmpLet "__ag_la" a-e
-                               (AgmpLet "__ag_lt" (AgmpClamp t-e (AgmpNum 0.0) (AgmpNum 1.0))
-                                 (AgmpBinOp 1 (AgmpVar "__ag_la")
-                                   (AgmpBinOp 3 (AgmpBinOp 2 b-e (AgmpVar "__ag_la")) (AgmpVar "__ag_lt")))))))
+                       (expr (AgmpLet ";la" a-e
+                               (AgmpLet ";lb" b-e
+                                 (AgmpBinOp 1 (AgmpVar ";la")
+                                   (AgmpBinOp 3 (AgmpBinOp 2 (AgmpVar ";lb") (AgmpVar ";la"))
+                                     (AgmpClamp t-e (AgmpNum 0.0) (AgmpNum 1.0))))))))
                   (r/Some (make-agmpparseres expr pend))))))))))))
 
-  ;; Desugars (pulse freq lo hi) into a smooth tick-driven sine wave oscillating over [lo, hi].
+  ;; Desugars (pulse freq lo hi) into a smooth tick-driven sine wave with hygienic binder (13 wrapper nodes).
   (def- parse-pulse-form ((src str) (p1 i64) (n i64) (d1 i64)) -> (r/Option AgmpParseRes)
     (match (parse-expr src p1 n d1)
       ((r/None) (r/None))
@@ -377,9 +378,9 @@
                 (let* ((u-e (AgmpBinOp 3 (AgmpNum 0.5)
                               (AgmpBinOp 1 (AgmpNum 1.0)
                                 (AgmpUnOp 3 (AgmpBinOp 3 (AgmpTel 0) (agmpparseres-expr rf))))))
-                       (expr (AgmpLet "__ag_pl" (agmpparseres-expr rlo)
-                               (AgmpBinOp 1 (AgmpVar "__ag_pl")
-                                 (AgmpBinOp 3 (AgmpBinOp 2 (agmpparseres-expr rhi) (AgmpVar "__ag_pl")) u-e)))))
+                       (expr (AgmpLet ";pl" (agmpparseres-expr rlo)
+                               (AgmpBinOp 1 (AgmpVar ";pl")
+                                 (AgmpBinOp 3 (AgmpBinOp 2 (agmpparseres-expr rhi) (AgmpVar ";pl")) u-e)))))
                   (r/Some (make-agmpparseres expr pend))))))))))))
 
   (def- parse-list-form ((src str) (pos i64) (n i64) (depth i64)) -> (r/Option AgmpParseRes)
@@ -561,6 +562,34 @@
       ((AgmpFx _ _ x y sz) (fx+ 1 (fx+ (agmp-expr-nodes x) (fx+ (agmp-expr-nodes y) (agmp-expr-nodes sz)))))
       ((AgmpRepeat _ b) (fx+ 1 (agmp-expr-nodes b)))))
 
+  ;; Returns the larger of two fixnums for AST height computation.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Computes the maximum AST height across a list of expressions.
+  (def- expr-list-depth ((es (list AgmpExpr)) (acc i64)) -> i64
+    (if (null es) acc (expr-list-depth (cdr es) (max2 acc (agmp-expr-depth (car es))))))
+
+  ;; Computes the post-desugaring AST height (leaf = 1), matching agmp-eval recursion depth.
+  (def agmp-expr-depth ((e AgmpExpr)) -> i64
+    (match e
+      ((AgmpNum _) 1)
+      ((AgmpVar _) 1)
+      ((AgmpLet _ v b) (fx+ 1 (max2 (agmp-expr-depth v) (agmp-expr-depth b))))
+      ((AgmpIf c t0 f0) (fx+ 1 (max2 (agmp-expr-depth c) (max2 (agmp-expr-depth t0) (agmp-expr-depth f0)))))
+      ((AgmpSeq es) (fx+ 1 (expr-list-depth es 0)))
+      ((AgmpUnOp _ a) (fx+ 1 (agmp-expr-depth a)))
+      ((AgmpBinOp _ a b) (fx+ 1 (max2 (agmp-expr-depth a) (agmp-expr-depth b))))
+      ((AgmpClamp x lo hi) (fx+ 1 (max2 (agmp-expr-depth x) (max2 (agmp-expr-depth lo) (agmp-expr-depth hi)))))
+      ((AgmpTel _) 1)
+      ((AgmpParam _) 1)
+      ((AgmpSetParam _ v) (fx+ 1 (agmp-expr-depth v)))
+      ((AgmpSpawn _ _ x y vx vy aux)
+       (fx+ 1 (max2 (agmp-expr-depth x) (max2 (agmp-expr-depth y)
+               (max2 (agmp-expr-depth vx) (max2 (agmp-expr-depth vy) (agmp-expr-depth aux)))))))
+      ((AgmpFx _ _ x y sz) (fx+ 1 (max2 (agmp-expr-depth x) (max2 (agmp-expr-depth y) (agmp-expr-depth sz)))))
+      ((AgmpRepeat _ b) (fx+ 1 (agmp-expr-depth b)))))
+
   ;; Checks that every list element AST node satisfies index and repeat bounds.
   (def- expr-list-bounds-ok? ((es (list AgmpExpr))) -> bool
     (if (null es) t (and (agmp-ast-bounds-ok? (car es)) (expr-list-bounds-ok? (cdr es)))))
@@ -585,6 +614,7 @@
       ((AgmpFx _ _ x y sz) (and (agmp-ast-bounds-ok? x) (agmp-ast-bounds-ok? y) (agmp-ast-bounds-ok? sz)))
       ((AgmpRepeat cnt b) (and (fx>= cnt 0) (fx<= cnt 1024) (agmp-ast-bounds-ok? b)))))
 
+  ;; Parses AGMP source enforcing the 16 KiB length cap, 512 AST node cap, and 32 post-desugar depth cap.
   (def agmp-parse-source ((src str)) -> (r/Option AgmpExpr)
     (let ((n (len src)))
       (if (or (fx= n 0) (fx> n 16384))
@@ -592,7 +622,9 @@
         (match (parse-expr src 0 n 0)
           ((r/None) (r/None))
           ((r/Some res)
-           (if (and (fx= (skip-ws src (agmpparseres-pos res) n) n)
-                    (fx<= (agmp-expr-nodes (agmpparseres-expr res)) 512))
-             (r/Some (agmpparseres-expr res))
-             (r/None))))))))
+           (let ((ast (agmpparseres-expr res)))
+             (if (and (fx= (skip-ws src (agmpparseres-pos res) n) n)
+                      (fx<= (agmp-expr-nodes ast) 512)
+                      (fx<= (agmp-expr-depth ast) 32))
+               (r/Some ast)
+               (r/None)))))))))

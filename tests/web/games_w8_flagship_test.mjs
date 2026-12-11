@@ -7,7 +7,7 @@ import {
   AlienGameHost, encodeReplayShareUrl, decodeReplayFromLocation,
   encodeAgmpShareUrl, decodeAgmpFromLocation
 } from '../../ext/game/web/alien_game_host.mjs';
-import { AlienWebGL2Renderer, AlienCompositeRenderer } from '../../ext/game/web/game_render_gl.mjs';
+import { AlienWebGL2Renderer, AlienCompositeRenderer, renderAgdlToCanvas2D } from '../../ext/game/web/game_render_gl.mjs';
 
 function countAgdlOps(frame) {
   const counts = {};
@@ -93,17 +93,66 @@ async function verifyFlagshipWasm(wasmPath, expectedId, seed, minTris) {
   return { raw: bytes.byteLength, gz, tris: ops[5] || 0 };
 }
 
+async function verifyVoidSentinelHotReloadAndCanvas2DZ() {
+  const bytes = new Uint8Array(fs.readFileSync('build/games-site/void_sentinel_3d/void_sentinel_3d.wasm'));
+  const host = new AlienGameHost({ seed: 90210, vw: 360, vh: 640 });
+  await host.boot(bytes, 'vs-v1');
+  for (let i = 0; i < 15; i++) {
+    await host.stepAndRender({ keysDown: 8, keysPressed: 0, ptrX: 180, ptrY: 460, ptrFlags: 0, vw: 360, vh: 640, touches: [] }, 16667);
+  }
+  const telRight = host.readTelemetry();
+  assert.ok(telRight && telRight[4] > 0.1, `Void Sentinel Right steer (keysDown=8) must move +X, got px=${telRight?.[4]}`);
+
+  // Fresh-instance hotReload (calls ag_restore on uninitialized Wasm instance!) MUST succeed
+  const hr = await host.hotReload(bytes, 'vs-v2');
+  assert.equal(hr.ok, true, `Void Sentinel hotReload failed: ${hr.reason || hr.code}`);
+  const fAfter = await host.stepAndRender({ keysDown: 0, keysPressed: 0, ptrX: 180, ptrY: 460, ptrFlags: 0, vw: 360, vh: 640, touches: [] }, 16667);
+  assert.ok(fAfter && fAfter.tick === 16, `expected tick 16 after hotReload, got ${fAfter?.tick}`);
+
+  // Fresh-instance fault recovery MUST succeed
+  const recFrame = await host.recoverFromFault('synthetic-fault-test');
+  assert.ok(recFrame, 'Void Sentinel fresh-instance recoverFromFault failed');
+  host.destroy();
+
+  // Verify Canvas2D fallback sorts depth-tagged opaque triangles (z16 > 0) far-to-near
+  const drawnColors = [];
+  const mockCtx = {
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: '', textBaseline: '',
+    globalCompositeOperation: 'source-over',
+    beginPath() {}, moveTo() {}, lineTo() {}, closePath() {},
+    fill() { drawnColors.push(this.fillStyle); },
+    stroke() {}, save() {}, restore() {},
+  };
+  const buf = new Uint8Array(40 + 64);
+  const dv = new DataView(buf.buffer);
+  // Tri 0: NEAR (z16 = 10000), red 0xFF0000FF submitted FIRST
+  dv.setUint32(40, 5 | (10000 << 16), true);
+  dv.setFloat32(44, 10, true); dv.setFloat32(48, 10, true);
+  dv.setFloat32(52, 50, true); dv.setFloat32(56, 10, true);
+  dv.setFloat32(60, 30, true); dv.setFloat32(64, 50, true);
+  dv.setUint32(68, 0xFF0000FF, true);
+  // Tri 1: FAR (z16 = 50000), blue 0x0000FFFF submitted SECOND
+  dv.setUint32(72, 5 | (50000 << 16), true);
+  dv.setFloat32(76, 10, true); dv.setFloat32(80, 10, true);
+  dv.setFloat32(84, 50, true); dv.setFloat32(88, 10, true);
+  dv.setFloat32(92, 30, true); dv.setFloat32(96, 50, true);
+  dv.setUint32(100, 0x0000FFFF, true);
+  renderAgdlToCanvas2D(mockCtx, { dv, bytes: buf, cmdCount: 2, totalBytes: 104, vw: 360, vh: 640, commitSeq: 99 });
+  assert.deepEqual(drawnColors, ['rgba(0,0,255,1.000)', 'rgba(255,0,0,1.000)'], 'Canvas2D must painter-sort z16 triangles far-to-near');
+}
+
 async function main() {
   assert.equal(typeof AlienWebGL2Renderer, 'function');
   assert.equal(typeof AlienCompositeRenderer, 'function');
   const pr = await verifyFlagshipWasm('build/games-site/plasma_rift/plasma_rift.wasm', 'plasma_rift', 20261210, 12);
   const h3 = await verifyFlagshipWasm('build/games-site/hyperion_3d/hyperion_3d.wasm', 'hyperion_3d', 20263000, 40);
+  await verifyVoidSentinelHotReloadAndCanvas2DZ();
 
   // Check ?agmp= share link on both pages
   const mUrl = encodeAgmpShareUrl('https://alienlang.github.io/alien/games/hyperion_3d/', '(set-param 0 38.0)');
   assert.equal(decodeAgmpFromLocation(new URL(mUrl).search), '(set-param 0 38.0)');
 
-  console.log(`[PASS] games_w8_flagship: Plasma Rift 2D (${pr.raw}B / ${pr.gz}B gz9, ${pr.tris} tris) + Hyperion 3D (${h3.raw}B / ${h3.gz}B gz9, ${h3.tris} 3D tris), 0 imports, 120-tick Ghost Racing & restore parity verified`);
+  console.log(`[PASS] games_w8_flagship: Plasma Rift 2D (${pr.raw}B / ${pr.gz}B gz9, ${pr.tris} tris) + Hyperion 3D (${h3.raw}B / ${h3.gz}B gz9, ${h3.tris} 3D tris) + Void Sentinel 3D hotReload/recovery/Z-order, 0 imports, 120-tick Ghost Racing & restore parity verified`);
 }
 
 main().catch((e) => {
