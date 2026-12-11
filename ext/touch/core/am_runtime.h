@@ -445,6 +445,7 @@ typedef struct {
 typedef struct {
     bool               loaded;
     bool               is_aot;
+    bool               aot_has_render_row; /* used under AM_WASM_AOT_ONLY; fits in existing padding */
     const AmAotVTable *aot;
     uint32_t           cap_mask;
     uint64_t           schema_hash;

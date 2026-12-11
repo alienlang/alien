@@ -897,6 +897,16 @@
              (reconcile-matched-loop parent-id (cdr new-cs) (cdr matched-opts) (fx+ idx 1)
                                      edits acc2 (cons mchild acc-kids))))))))
 
+  ;; Fill a mutable vector with MountedNodes from cs in O(m) without variadic apply.
+  (def- fill-mounted-vec ((cs (list MountedNode)) (i i64) (v (!vec MountedNode))) -> (vec MountedNode)
+    (if (null cs)
+      v
+      (fill-mounted-vec (cdr cs) (fx+ i 1) (put v i (car cs)))))
+
+  ;; Materialize non-empty MountedNode list into a flat random-access vector.
+  (def- list-to-mounted-vec ((cs (list MountedNode)) (m i64)) -> (vec MountedNode)
+    (fill-mounted-vec (cdr cs) 1 (vec-make m (car cs))))
+
   ;; Reconcile children of a matched parent using leaf, same-order, or O(N log N) single-map paths.
   (def- reconcile-parent-children ((nid i64) (old-cs (list MountedNode))
                                    (new-cs (list lay/LayoutNode))
@@ -919,7 +929,7 @@
               (old-ht (build-old-child-ht-i64 old-cs 0 (i64-vec-make (fx+ sslot 1) 0) mask sslot))
               (use-i64 (= (i64-vec-ref old-ht sslot) 0))
               (mres (if use-i64
-                      (match-new-against-old-ht new-cs (apply vec old-cs) old-ht mask
+                      (match-new-against-old-ht new-cs (list-to-mounted-vec old-cs m) old-ht mask
                                                 (i64-vec-make (fx+ m 1) 0) m nil nil nil -1 t)
                       (match-new-against-old new-cs (build-old-child-map old-cs 0 (map))
                                              (i64-vec-make (fx+ m 1) 0) m nil nil nil -1 t)))
@@ -1031,16 +1041,24 @@
                                    (diffacc-node-patches acc))
                                  need-rst1)
                    acc))
-           (cres (reconcile-parent-children nid (mountednode-children old)
-                                            (lay/layoutnode-children ln) edits acc1))
-           (mchildren (car cres))
-           (acc4 (cdr cres))
-           (mnode (make-mountednode nid kind (ui/vnode-key vn)
-                                    (mountednode-field-id old) (mountednode-list-id old)
-                                    pi0 ps0 bs0 nfr mchildren
-                                    (lay/layoutnode-list-window ln) (lay/layoutnode-scroll-info ln)
-                                    next-core-rev host-rev)))
-      (cons mnode acc4)))
+           (old-kids (mountednode-children old))
+           (new-kids (lay/layoutnode-children ln)))
+      (if (and (null old-kids) (null new-kids))
+        (cons (make-mountednode nid kind (ui/vnode-key vn)
+                                (mountednode-field-id old) (mountednode-list-id old)
+                                pi0 ps0 bs0 nfr nil
+                                (lay/layoutnode-list-window ln) (lay/layoutnode-scroll-info ln)
+                                next-core-rev host-rev)
+              acc1)
+        (let* ((cres (reconcile-parent-children nid old-kids new-kids edits acc1))
+               (mchildren (car cres))
+               (acc4 (cdr cres))
+               (mnode (make-mountednode nid kind (ui/vnode-key vn)
+                                        (mountednode-field-id old) (mountednode-list-id old)
+                                        pi0 ps0 bs0 nfr mchildren
+                                        (lay/layoutnode-list-window ln) (lay/layoutnode-scroll-info ln)
+                                        next-core-rev host-rev)))
+          (cons mnode acc4)))))
 
   ;; Look up string prop value by prop-id in a PropStr list.
   (def- find-str-in-list ((ps (list ui/PropStr)) (pid i64)) -> str
@@ -1128,28 +1146,28 @@
       xs
       (merge-np-all (extract-np-runs xs nil))))
 
-  ;; Flatten Step 5 ops (5a props then 5b binds per ascending node-id) in O(total ops).
-  (def- collect-step5-ops ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
+  ;; Prepend Step 5 ops (5a props then 5b binds per ascending node-id) directly onto reverse acc.
+  (def- push-step5-rev ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
     (if (null nps)
-      (reverse acc)
+      acc
       (let* ((np (car nps))
              (acc1 (rev-append-ops (nodepatch-prop-ops np) acc))
              (acc2 (rev-append-ops (nodepatch-bind-ops np) acc1)))
-        (collect-step5-ops (cdr nps) acc2))))
+        (push-step5-rev (cdr nps) acc2))))
 
-  ;; Flatten Step 6 OP_SET_FRAME ops in ascending node-id order.
-  (def- collect-step6-ops ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
+  ;; Prepend Step 6 OP_SET_FRAME ops in ascending node-id order directly onto reverse acc.
+  (def- push-step6-rev ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
     (if (null nps)
-      (reverse acc)
+      acc
       (match (nodepatch-frame-op (car nps))
-        ((res/None) (collect-step6-ops (cdr nps) acc))
-        ((res/Some op) (collect-step6-ops (cdr nps) (cons op acc))))))
+        ((res/None) (push-step6-rev (cdr nps) acc))
+        ((res/Some op) (push-step6-rev (cdr nps) (cons op acc))))))
 
-  ;; Flatten Step 7 scroll ops in ascending node-id order in O(total ops).
-  (def- collect-step7-ops ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
+  ;; Prepend Step 7 scroll ops in ascending node-id order directly onto reverse acc.
+  (def- push-step7-rev ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
     (if (null nps)
-      (reverse acc)
-      (collect-step7-ops (cdr nps) (rev-append-ops (nodepatch-scroll-ops (car nps)) acc))))
+      acc
+      (push-step7-rev (cdr nps) (rev-append-ops (nodepatch-scroll-ops (car nps)) acc))))
 
   ;; Convert mounted presentation entries into BpPresentEntry wire records.
   (def- mounted-pres-to-bp ((es (list MountedPresentEntry)) (acc (list cod/BpPresentEntry))) -> (list cod/BpPresentEntry)
@@ -1317,25 +1335,32 @@
            (acc-f (cdr pres-res))
            (old-rid (match old-root ((res/None) 0) ((res/Some r) (mountednode-node-id r))))
            (new-rid (match mroot ((res/None) 0) ((res/Some r) (mountednode-node-id r))))
-           (step1 (reverse (diffacc-creates acc-f)))
+           (creates-rev (diffacc-creates acc-f))
            ;; FULL_RESET starts from an empty host, so an empty main root needs
            ;; no OP_SET_ROOT(0); incremental frames emit it only on a change
            ;; (am_reconcile.c rec_emit, R15 M-3).
-           (root-op (if (if is-reset (= new-rid 0) (= old-rid new-rid))
-                      nil
-                      (list (cod/BpSetRoot new-rid))))
-           (pres-op (if (or is-reset (not (pres-stack-eq? old-pres mpres)))
-                      (list (cod/BpPresentStack (mounted-pres-to-bp mpres nil)))
-                      nil))
-           (step2 (append root-op pres-op))
-           (step3 (append (tree-ordered-ops old-root old-pres (diffacc-removes acc-f) nil)
-                          (tree-ordered-ops old-root old-pres (diffacc-destroys acc-f) nil)))
-           (step4 (tree-ordered-ops mroot mpres (diffacc-child-ops acc-f) t))
+           (r1 (if (if is-reset (= new-rid 0) (= old-rid new-rid))
+                 creates-rev
+                 (cons (cod/BpSetRoot new-rid) creates-rev)))
+           (r2 (if (or is-reset (not (pres-stack-eq? old-pres mpres)))
+                 (cons (cod/BpPresentStack (mounted-pres-to-bp mpres nil)) r1)
+                 r1))
+           (r3a (if (null (diffacc-removes acc-f)) r2
+                  (rev-append-ops (tree-ordered-ops old-root old-pres (diffacc-removes acc-f) nil) r2)))
+           (r3b (if (null (diffacc-destroys acc-f)) r3a
+                  (rev-append-ops (tree-ordered-ops old-root old-pres (diffacc-destroys acc-f) nil) r3a)))
+           ;; When no nodes were created, diffacc-child-ops holds only BpMoveChild ops already
+           ;; recorded in exact reverse pre-order; skip HAMT indexing + full-tree walk.
+           (cops (diffacc-child-ops acc-f))
+           (r4 (cond
+                 ((null cops) r3b)
+                 ((null creates-rev) (rev-append-ops (reverse cops) r3b))
+                 (t (rev-append-ops (tree-ordered-ops mroot mpres cops t) r3b))))
            (sorted-nps (sort-nodepatches (diffacc-node-patches acc-f)))
-           (step5 (collect-step5-ops sorted-nps nil))
-           (step6 (collect-step6-ops sorted-nps nil))
-           (step7 (collect-step7-ops sorted-nps nil))
-           (all-ops (append step1 (append step2 (append step3 (append step4 (append step5 (append step6 step7)))))))
+           (r5 (push-step5-rev sorted-nps r4))
+           (r6 (push-step6-rev sorted-nps r5))
+           (r7 (push-step7-rev sorted-nps r6))
+           (all-ops (reverse r7))
            (flags (if is-reset (p/AMBP-FLAG-FULL-RESET) 0))
            (pkt (cod/make-ambppacket flags view-epoch frame-seq all-ops))
            (snap (make-treesnapshot mroot mpres (diffacc-next-id acc-f)

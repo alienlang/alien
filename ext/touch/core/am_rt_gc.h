@@ -63,12 +63,13 @@ static void gc_setup(Gc *g, AmApp *app, bool major) {
     gc_add_src(g, &app->frame, app->fwd_frame, 2U, false, false, true);
     gc_add_src(g, &app->nursery[app->state_active], app->fwd_nursery, 2U, false, false, true);
     gc_add_src(g, &app->code[0].str_arena, app->fwd_code[0], 2U, true, false, true);
+#ifndef AM_RT_AOT_ONLY
     /* Under ALIEN_TOUCH_AOT_ONLY / AM_WASM_AOT_ONLY slot 1 is never loaded and
-     * its str_arena is zero-sized with NULL fwd_code[1]; skip the empty source
-     * to avoid am_memset(NULL, ...) via gc_add_src's clear path. */
+     * its str_arena is zero-sized with NULL fwd_code[1]; skip the empty source. */
     if (app->fwd_code[1] != NULL) {
         gc_add_src(g, &app->code[1].str_arena, app->fwd_code[1], 2U, true, false, true);
     }
+#endif
     gc_add_src(g, old_src, app->fwd_old, 1U, false, true, major);
 }
 

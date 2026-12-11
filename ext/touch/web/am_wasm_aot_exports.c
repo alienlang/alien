@@ -208,16 +208,8 @@ int32_t am_wasm_init(uint32_t profile, uint32_t policy_mask, uint32_t tier) {
     return AM_OK;
 }
 
-static int vt_init(AmExecCtx *ctx, AmVal *out_val) { return am_aot_app_init(ctx, out_val); }
-static int vt_update(AmExecCtx *ctx, AmVal st, AmVal ev, AmVal *out_val) {
-    return am_aot_app_update(ctx, st, ev, out_val);
-}
-static int vt_view(AmExecCtx *ctx, AmVal st, AmVal *out_val) {
-    return am_aot_app_view(ctx, st, out_val);
-}
-static int vt_render_row(AmExecCtx *ctx, AmVal st, int64_t lid, int64_t idx, AmVal *out_val) {
-    return am_aot_app_render_row(ctx, st, lid, idx, out_val);
-}
+/* Under AM_WASM_AOT_ONLY, am_engine_* invokes the imported am_aot_app_*
+ * functions directly so Wasm emits zero indirect function table or trampolines. */
 
 AM_WASM_EXPORT(am_wasm_register_aot)
 int32_t am_wasm_register_aot(void) {
@@ -227,7 +219,6 @@ int32_t am_wasm_register_aot(void) {
     out = (AmWasmOut){0};
     uint64_t schema_off_u64 = am_aot_app_meta(0U);
     uint64_t schema_len_u64 = am_aot_app_meta(1U);
-    uint64_t schema_hash = am_aot_app_meta(2U);
     uint64_t cap_mask_u64 = am_aot_app_meta(3U);
     uint64_t has_rrow_u64 = am_aot_app_meta(4U);
     if (schema_off_u64 > AM_AOT_RODATA_BYTES ||
@@ -235,21 +226,12 @@ int32_t am_wasm_register_aot(void) {
         cap_mask_u64 > UINT32_MAX || has_rrow_u64 > 1U) {
         return finish(AM_ERR_INVALID);
     }
-    uint32_t schema_off = (uint32_t)schema_off_u64;
-    uint32_t schema_len = (uint32_t)schema_len_u64;
-    uint32_t cap_mask = (uint32_t)cap_mask_u64;
-    uint32_t has_rrow = (uint32_t)has_rrow_u64;
     am_memset(&g_aot_vt, 0, sizeof(g_aot_vt));
     g_aot_vt.abi_version = 1U;
-    g_aot_vt.cap_mask = cap_mask;
-    g_aot_vt.schema_hash = schema_hash;
-    g_aot_vt.schema_desc = g_aot_rodata + schema_off;
-    g_aot_vt.schema_desc_len = schema_len;
-    g_aot_vt.fn_init = vt_init;
-    g_aot_vt.fn_update = vt_update;
-    g_aot_vt.fn_view = vt_view;
-    g_aot_vt.fn_render_row = has_rrow ? vt_render_row : NULL;
-    g_aot_vt.fn_migrate = NULL;
+    g_aot_vt.cap_mask = (uint32_t)cap_mask_u64;
+    g_aot_vt.schema_desc = g_aot_rodata + (uint32_t)schema_off_u64;
+    g_aot_vt.schema_desc_len = (uint32_t)schema_len_u64;
+    g_aot_vt.fn_render_row = has_rrow_u64 ? (int (*)(AmExecCtx *, AmVal, int64_t, int64_t, AmVal *))(uintptr_t)1U : NULL;
     return finish(am_app_register_aot(app, &g_aot_vt));
 }
 
