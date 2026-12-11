@@ -231,7 +231,7 @@
        (t -1)))
     (else (xa-be-a64-rt-fixed-arity-1-g2 rt-name))))))
 
-;; Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `27` arms, split out to
+;; Dispatch group 2 of `xa-be-a64-rt-fixed-arity-1` covering the `17` through `28` arms, split out to
 ;; respect the function size cap; it also holds the original fallback.
 (def- xa-be-a64-rt-fixed-arity-1-g2 (rt-name)
   (case (len rt-name)
@@ -244,7 +244,6 @@
             (equal rt-name "rt_val_to_raw_i64"))
         1)
        ((or (equal rt-name "rt_b_bytes_i64_at") (equal rt-name "rt_b_bytes_u32_at") (equal rt-name "rt_b_bytes_u64_at")
-            (equal rt-name "rt_b_bytes_find_non_ascii")
             (equal rt-name "rt_b_char_code_at") (equal rt-name "rt_b_f32_vec_make") (equal rt-name "rt_b_i32_vec_make")
             (equal rt-name "rt_b_i64_vec_make") (equal rt-name "rt_ffi_handle_set")
             (equal rt-name "rt_ffi_handle_put"))
@@ -308,6 +307,7 @@
        (t -1)))
     (23 (if (equal rt-name "rt_b_unix_write_bounded") 3 -1))
     (24 (if (equal rt-name "rt_arena_unwind_to_depth") 2 -1))
+    (25 (if (equal rt-name "rt_b_bytes_find_non_ascii") 2 -1))
     (27 (if (equal rt-name "rt_b_unix_read_line_bounded") 3 -1))
     (28 (if (equal rt-name "rt_b_bytes_find_html_special") 2 -1))
     (else -1)))
