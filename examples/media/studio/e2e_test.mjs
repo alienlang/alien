@@ -21,6 +21,9 @@ import {
   generateBuiltinSamples,
   applyCameraPreset,
   encodeRgbaFrame,
+  injectJpegExif,
+  rgbaToNv21,
+  rgbaToRgb8,
   toRgba8,
   PRESETS,
   STUDIO_WASM_OPTS,
@@ -104,9 +107,10 @@ try {
     report.push(`${fmt.name}=${out.byteLength}B`);
   }
 
-  // 7. Verify large phone-scale photo (>2048px wide, e.g. 2200x1100) decodes with studio limits
-  const lw = 2200;
-  const lh = 1100;
+  // 7. Verify large 5 MP phone-scale photo (2560x1920, 19.66 MiB RGBA8) across JPEG, PNG, and cameraGrade
+  //    on the same Wasm32 instance without trapping or exceeding exchange buffers.
+  const lw = 2560;
+  const lh = 1920;
   const bigRgba = new Uint8Array(lw * lh * 4);
   for (let i = 0; i < bigRgba.length; i += 4) {
     bigRgba[i] = 64;
@@ -119,10 +123,33 @@ try {
   assert.equal(bigDec.width, lw, 'large phone-scale JPEG width mismatch');
   assert.equal(bigDec.height, lh, 'large phone-scale JPEG height mismatch');
 
+  const bigPng = encodeRgbaFrame(media, bigRgba, lw, lh, AMM_FMT_PNG, 80);
+  const bigPngDec = media.decode(bigPng, studioDecodeLimits(true));
+  assert.equal(bigPngDec.width, lw, '5 MP phone-scale PNG width mismatch');
+  assert.equal(bigPngDec.height, lh, '5 MP phone-scale PNG height mismatch');
+
+  const gradedBig = applyCameraPreset(media, bigRgba, lw, lh, 1);
+  assert.equal(gradedBig.byteLength, lw * lh * 4, '5 MP phone-scale cameraGrade byte length mismatch');
+
+  // 8. Negative validation guards on pure Studio helpers (malformed SOI, orientation, pixelFormat, truncated buffers)
+  assert.throws(() => injectJpegExif(new Uint8Array([0x00, 0x01]), 6), RangeError);
+  assert.throws(() => injectJpegExif(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), 9), RangeError);
+  assert.throws(
+    () => toRgba8({ pixels: new Uint8Array(16), width: 2, height: 2, pixelFormat: 99 }),
+    RangeError,
+  );
+  assert.throws(
+    () => toRgba8({ pixels: new Uint8Array(4), width: 2, height: 2, pixelFormat: AMM_PIX_RGBA8 }),
+    RangeError,
+  );
+  assert.throws(() => rgbaToRgb8(new Uint8Array(4), 2, 2), RangeError);
+  assert.throws(() => rgbaToNv21(new Uint8Array(4), 2, 2), RangeError);
+  assert.throws(() => applyCameraPreset(media, new Uint8Array(16), 2, 2, 6), RangeError);
+
   const rtName = typeof Bun !== 'undefined' ? `Bun ${Bun.version}` : `Node ${process.version}`;
   console.log(
     `[PASS] Mobile Media Studio E2E (${rtName}): 0-import Wasm32, EXIF-6 swap 192x128->128x192, ` +
-      `2200x1100 phone-scale photo, 6 presets, 4 encoders (${report.join(', ')})`,
+      `2560x1920 5MP JPEG+PNG+Grade, helper guards, 6 presets, 4 encoders (${report.join(', ')})`,
   );
 } finally {
   media.dispose();
