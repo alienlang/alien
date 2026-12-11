@@ -305,7 +305,7 @@
          "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey Ed25519: " (fmt2 pk-a) " us vs OSSL " (fmt2 pk-c) " us</text>\n"
          "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (fmt2 sy-a) " us vs OSSL " (fmt2 sy-c) " us</text>\n"
          "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
-         "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 147 Lean thms</text>\n"
+         "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 169 Lean thms</text>\n"
          "  <text x=\"20\" y=\"460\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
