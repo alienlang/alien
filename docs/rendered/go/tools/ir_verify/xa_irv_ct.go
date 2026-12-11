@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 158 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 164 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1048,7 +1048,8 @@ func xcbStepShiftCl(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any
 	a := xcbReg(st, d)
 	cnt := xcbReg(st, 1)
 	c1 := func() any { if alTruthy(xctS(cnt)) { return xctViol(c, alCat(xcbWhere(c, idx), ": secret variable shift count in cl")) }; return c }()
-	r := xctData([]any{a, cnt})
+	r0 := xctData([]any{a, cnt})
+	r := func() any { if ((nth(0, ins) == 67) && alTruthy(xctFx(a))) { return alPut(r0, 4, true) }; return r0 }()
 	return c1, xcbSetFlags(xcbSet(st, d, r), alOr(alAt(xcbFlags(st), 0), func() any { return xctS(r) }), nil), 0, nil
 }
 
@@ -1228,8 +1229,10 @@ func xcbHpFreshNorm(c XaiCfgMap, st0 any, st any, ins any, idx int64) any {
 	v := func() any { if (st == nil) { return nil }; return alGet(alAt(st, 0), hp) }()
 	if ((v == nil) || (!alTruthy(xctHpRegP(v)))) {
 		return st
-	} else if (alEq(v, v0) ||
-		alTruthy(func() any { if alTruthy(a64P) { return alEq(alHead(ins), alSym("bl")) }; return alEqual(alHead(ins), 9) }())) {
+	} else if alTruthy(func() any { if alTruthy(a64P) { return alEq(alHead(ins), alSym("bl")) }; return alEqual(alHead(ins), 9) }()) {
+		st2 := xcbSetVn(st, hp, v, alCat("c", alStr(idx)))
+		return []any{alAt(st2, 0), alAt(st2, 1), alAt(st2, 2), alDel(alAt(st2, 3), "hpc")}
+	} else if alEq(v, v0) {
 		if (xcbVn(st, hp) == nil) {
 			return xcbSetVn(st, hp, v, alCat("c", alStr(idx)))
 		} else {
@@ -2773,14 +2776,84 @@ func xcbStep(c XaiCfgMap, st any, ins any, idx int64) any {
 	}
 }
 
+// Extract canonical cross-label GPR equality map from loc (mapping r -> smallest equal GPR rep < r), skipping sp and hp.
+func xcbLocEq(loc XctAmap, n int64, sp int64, hp int64) XctAmap {
+	return xcbLocEqLoop(loc, 0, n, sp, hp, map[any]any{}, map[any]any{})
+}
+
+// Tail loop for xcb-loc-eq: seen maps vn -> smallest GPR holding vn; out maps r -> rep for rep < r.
+func xcbLocEqLoop(loc XctAmap, r int64, n int64, sp int64, hp int64, seen XctAmap, out XctAmap) XctAmap {
+	if (r >= n) {
+		return out
+	} else if ((r == sp) || (r == hp)) {
+		return xcbLocEqLoop(loc, alWrap((r + 1)), n, sp, hp, seen, out)
+	} else {
+		vn := alGet(loc, r)
+		if (vn == nil) {
+			return xcbLocEqLoop(loc, alWrap((r + 1)), n, sp, hp, seen, out)
+		} else if alHas(seen, vn) {
+			return xcbLocEqLoop(loc, alWrap((r + 1)), n, sp, hp, seen, alPut(out, r, alGet(seen, vn)))
+		} else {
+			return xcbLocEqLoop(loc, alWrap((r + 1)), n, sp, hp, alPut(seen, vn, r), out)
+		}
+	}
+}
+
+// Canonical representative of GPR r in equality map eq (r itself when absent).
+func xcbEqRep(eq XctAmap, r int64) int64 {
+	return alNarrow[int64](alMapGetOr(eq, r, r))
+}
+
+// Intersection of two canonical GPR equality maps: r1 == r2 holds iff it holds in both a and b.
+func xcbEqInter(a XctAmap, b XctAmap, n int64) XctAmap {
+	return xcbEqInterLoop(a, b, 0, n, map[any]any{}, map[any]any{})
+}
+
+// Tail loop for xcb-eq-inter: groups registers by (rep-in-a, rep-in-b) pair.
+func xcbEqInterLoop(a XctAmap, b XctAmap, r int64, n int64, seen XctAmap, out XctAmap) XctAmap {
+	if (r >= n) {
+		return out
+	} else {
+		k := alCat(alStr(xcbEqRep(a, r)), ":", alStr(xcbEqRep(b, r)))
+		if alHas(seen, k) {
+			return xcbEqInterLoop(a, b, alWrap((r + 1)), n, seen, alPut(out, r, alGet(seen, k)))
+		} else {
+			return xcbEqInterLoop(a, b, alWrap((r + 1)), n, alPut(seen, k, r), out)
+		}
+	}
+}
+
+// Canonical string of a GPR equality map (for fixpoint change detection).
+func xcbSerEq(eq XctAmap) string {
+	return xavListFold(
+		func(acc string, k any) string {
+			return alCat(acc, " ", alStr(k), "=", alStr(alGet(eq, k)))
+		},
+		"",
+		mapKeys(eq),
+	)
+}
+
 // Join state st into the entry state of the label at instruction index j, queueing it when it changed.
 func xcbPropagate(c XaiCfgMap, j int64, st any) XaiCfgMap {
 	old := alGet(alGet(c, "states"), j)
+	a64P := alEqual(alGet(c, "arch"), "a64")
+	ngpr := func() any { if alTruthy(a64P) { return 31 }; return 16 }()
+	eqIn := xcbLocEq(
+		alAt(st, 3),
+		ngpr,
+		func() any { if alTruthy(a64P) { return 31 }; return 4 }(),
+		func() any { if alTruthy(a64P) { return 27 }; return 12 }(),
+	)
+	oldEq := alMapGetOr(alGet(c, "leq"), j, map[any]any{})
+	neq := func() any { if (old == nil) { return eqIn }; return xcbEqInter(oldEq, eqIn, ngpr) }()
 	nst := xcbJoin(old, []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), map[any]any{}})
-	if ((!(old == nil)) && alEqual(xcbSer(old), xcbSer(nst))) {
+	if ((!(old == nil)) &&
+		alEqual(xcbSer(old), xcbSer(nst)) &&
+		alEqual(xcbSerEq(oldEq), xcbSerEq(neq))) {
 		return c
 	} else {
-		return alNarrow[XaiCfgMap](alPut(alPut(alPut(c, "states", alPut(alGet(c, "states"), j, nst)), "work", alCons(j, alGet(c, "work"))), "chg", true))
+		return alNarrow[XaiCfgMap](alPut(alPut(alPut(alPut(c, "states", alPut(alGet(c, "states"), j, nst)), "leq", alPut(alGet(c, "leq"), j, neq)), "work", alCons(j, alGet(c, "work"))), "chg", true))
 	}
 }
 
@@ -2798,7 +2871,13 @@ func xcbWalk(c XaiCfgMap, st any, i int64, start int64) XaiCfgMap {
 				alAt(st, 0),
 				alAt(st, 1),
 				alAt(st, 2),
-				xcbEntryVns(start, 0, alMapGetOr(c, "nregs", 32), map[any]any{}),
+				xcbEntryVns(
+					start,
+					0,
+					alMapGetOr(c, "nregs", 32),
+					alMapGetOr(alGet(c, "leq"), start, map[any]any{}),
+					map[any]any{},
+				),
 			},
 			i,
 			start,
@@ -2818,12 +2897,19 @@ func xcbWalk(c XaiCfgMap, st any, i int64, start int64) XaiCfgMap {
 	}
 }
 
-// Block-entry value numbers: every register key below n gets a value number unique to this block execution.
-func xcbEntryVns(start int64, r int64, n int64, m XctAmap) XctAmap {
+// Block-entry value numbers: every register key below n gets a value number unique to this block execution,
+// sharing the canonical representative's number for registers proven equal on all paths into start.
+func xcbEntryVns(start int64, r int64, n int64, eq XctAmap, m XctAmap) XctAmap {
 	if (r >= n) {
 		return m
 	} else {
-		return xcbEntryVns(start, alWrap((r + 1)), n, alPut(m, r, alCat("e", alStr(start), "r", alStr(r))))
+		return xcbEntryVns(
+			start,
+			alWrap((r + 1)),
+			n,
+			eq,
+			alPut(m, r, alCat("e", alStr(start), "r", alStr(xcbEqRep(eq, r)))),
+		)
 	}
 }
 
@@ -2875,7 +2961,7 @@ func xcbIndexLabels(iv any, i int64, m XctAmap) XctAmap {
 
 // Keys of the per-function Level B frame saved around nested calls.
 func xcbFrameKeys() XaiStrList {
-	return []any{"fn", "fnname", "iv", "lmap", "jtbls", "states", "work", "exit", "chg", "check"}
+	return []any{"fn", "fnname", "iv", "lmap", "jtbls", "states", "leq", "work", "exit", "chg", "check"}
 }
 
 // Analyze MIR function lbl from entry state st to its fixpoint plus a checking pass: (values c exit-state).
@@ -2884,7 +2970,7 @@ func xcbRunFn(c XaiCfgMap, lbl string, st any) (any, any) {
 	iv := alApply(vec, nth(4, ent))
 	c0 := xctCopyKeys(map[any]any{}, c, xcbFrameKeys())
 	c1 := alPut(alPut(alPut(alPut(c, "fn", lbl), "fnname", alMapGetOr(alGet(c, "mnames"), lbl, lbl)), "iv", iv), "lmap", xcbIndexLabels(iv, 0, map[any]any{}))
-	c2 := alPut(alPut(alPut(alPut(alPut(c1, "jtbls", func() any { if (xavListLen(ent) > 5) { return nth(5, ent) }; return nil }()), "states", alPut(map[any]any{}, 0, st)), "work", []any{0}), "exit", nil), "check", nil)
+	c2 := alPut(alPut(alPut(alPut(alPut(alPut(c1, "jtbls", func() any { if (xavListLen(ent) > 5) { return nth(5, ent) }; return nil }()), "states", alPut(map[any]any{}, 0, st)), "leq", map[any]any{}), "work", []any{0}), "exit", nil), "check", nil)
 	c3 := xcbWorkLoop(c2, 0)
 	c4 := xcbCheckPass(c3)
 	ex := alGet(c4, "exit")

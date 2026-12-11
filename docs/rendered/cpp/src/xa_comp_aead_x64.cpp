@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 278 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 279 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1335,28 +1335,66 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
 }
 
-/// Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr}.
+/// Encrypt 1 block in `xmm_blk` with AES-128 round keys at `[base + off..last]` (clobbers xmm15).
+// local
+[[nodiscard]] AlVal xa_aead_enc1_base_loop(auto acc, auto base, auto blk, auto off, auto last) {
+  const auto a0 = xa_asm(acc, movdqu_xm(int64_t{15}, base, off));
+  const auto a1 = al_if((off == last), [&]() { return xa_aead_aesenclast(a0, blk, int64_t{15}); }, [&]() { return xa_aead_aesenc(a0, blk, int64_t{15}); });
+  if (off == last) {
+    return a1;
+  } else {
+    return xa_aead_enc1_base_loop(a1, base, blk, (off + int64_t{16}), last);
+  }
+}
+
+/// Emit `rt_aead_aes128_ecb_hw(rdi=ctx) -> 0`: ctx = {key_ptr, in_ptr, out_ptr, cache_ptr, cache_mode}.
+/// On cache HIT (cache_mode == 2), encrypts directly from `[cache_ptr + 64..224]` with zero stack frame or key expansion.
 // local
 [[nodiscard]] AlVal xa_rt_aead_ecb_onto(auto acc) {
   const auto a0 = xa_asm(
     acc,
     label("rt_aead_aes128_ecb_hw"),
-    sub_ri(int64_t{4}, int64_t{184}),
     mov_rr(int64_t{8}, int64_t{7}),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{32}),
+    cmp_ri(int64_t{0}, int64_t{2}),
+    jcc("ne", ".Lecb_slow"),
+    mov_rm(int64_t{10}, int64_t{8}, int64_t{24}),
+    mov_rm(int64_t{6}, int64_t{8}, int64_t{8}),
+    mov_rm(int64_t{2}, int64_t{8}, int64_t{16}),
+    movdqu_xm(int64_t{3}, int64_t{6}, int64_t{0}),
+    movdqu_xm(int64_t{15}, int64_t{10}, int64_t{64}),
+    pxor_xx(int64_t{3}, int64_t{15})
+  );
+  const auto a1 = xa_asm(
+    xa_aead_enc1_base_loop(a0, int64_t{10}, int64_t{3}, int64_t{80}, int64_t{224}),
+    movdqu_mx(int64_t{2}, int64_t{0}, int64_t{3}),
+    pxor_xx(int64_t{3}, int64_t{3}),
+    pxor_xx(int64_t{15}, int64_t{15}),
+    xor_rr(int64_t{0}, int64_t{0}),
+    ret(),
+    label(".Lecb_slow"),
+    sub_ri(int64_t{4}, int64_t{184}),
     mov_rm(int64_t{7}, int64_t{8}, int64_t{0})
   );
-  const auto a1 = xa_aead_aes128_expand_onto(a0);
   const auto a2 = xa_asm(
-    a1,
+    xa_aead_aes128_expand_onto(a1),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{32}),
+    cmp_ri(int64_t{0}, int64_t{1}),
+    jcc("ne", ".Lecb_enc"),
+    mov_rm(int64_t{10}, int64_t{8}, int64_t{24})
+  );
+  const auto a3 = xa_asm(
+    xa_aead_gcm_copy16(a2, int64_t{10}, int64_t{64}, int64_t{4}, int64_t{0}, int64_t{11}),
+    label(".Lecb_enc"),
     mov_rm(int64_t{6}, int64_t{8}, int64_t{8}),
     movdqu_xm(int64_t{3}, int64_t{6}, int64_t{0})
   );
-  const auto a3 = xa_aead_enc1(a2, int64_t{3}, int64_t{10});
+  const auto a4 = xa_aead_enc1(a3, int64_t{3}, int64_t{10});
   return xa_asm(
     xa_aead_zero_xmms(
       xa_aead_wipe16(
         xa_asm(
-          a3,
+          a4,
           mov_rm(int64_t{2}, int64_t{8}, int64_t{16}),
           movdqu_mx(int64_t{2}, int64_t{0}, int64_t{3}),
           pxor_xx(int64_t{1}, int64_t{1})
@@ -2978,9 +3016,9 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
-/// fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
-/// blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
-/// after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
+/// fewer than 64 bytes (draining 64..255 B remainders via `xa-aead-gcm-ztail`). Seal hashes each iteration's ciphertext
+/// (zmm4..zmm7) during the next one: the first 16 blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with
+/// the reduction; a pending group half is flushed after the loop. Open hashes 32 blocks per two iterations, last 16 by Q0..Q3.
 // local
 [[nodiscard]] AlVal xa_aead_zaes_ctr(auto acc, auto nr, auto p) {
   const auto a0 = xa_asm(
@@ -3030,10 +3068,21 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto a4 = xa_asm(
     xa_aead_zghash_part(a3, nr, int64_t{960}, int64_t{448}, true, true, true),
     jmp(al_cat(p, "_zx")),
-    label(al_cat(p, "_zf2"))
+    label(al_cat(p, "_zf2")),
+    cmp_ri(int64_t{1}, int64_t{176}),
+    jcc("b", al_cat(p, "_zf2p"))
+  );
+  const auto a4b = xa_asm(
+    xa_aead_gcm_ztail11_stitched(
+      a4,
+      nr,
+      p,
+      xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true)
+    ),
+    label(al_cat(p, "_zf2p"))
   );
   const auto a5 = xa_asm(
-    xa_aead_zghash_part(a4, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true),
+    xa_aead_zghash_part(a4b, nr, int64_t{960}, int64_t{448}, nullptr, nullptr, true),
     jmp(al_cat(p, "_zx")),
     label(al_cat(p, "_zo")),
     cmp_ri(int64_t{1}, int64_t{512}),
@@ -3063,7 +3112,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     xa_aead_zghash_part(nullptr, nr, int64_t{960}, int64_t{448}, true, true, true),
     sexp(int64_t{0}, int64_t{1}, int64_t{2}, int64_t{3})
   );
-  return xa_asm(xa_aead_zexit(xa_asm(a8, label(al_cat(p, "_zx")))), label(al_cat(p, "_z_skip")));
+  return xa_asm(
+    xa_aead_zexit(xa_aead_gcm_ztail(xa_asm(a8, label(al_cat(p, "_zx"))), nr, p)),
+    label(al_cat(p, "_z_skip"))
+  );
 }
 
 /// Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
@@ -3380,22 +3432,28 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   );
   const auto a10 = xa_asm(
     xa_aead_gcm_copy16(
-      xa_aead_gcm_copy16(
-        a9,
-        int64_t{4},
-        int64_t{0},
-        int64_t{10},
-        int64_t{64},
-        (nr + int64_t{1})
-      ),
+      a9,
       int64_t{4},
-      int64_t{320},
+      int64_t{0},
       int64_t{10},
-      int64_t{320},
-      int64_t{8}
+      int64_t{64},
+      (nr + int64_t{1})
     ),
     movdqu_xm(int64_t{8}, int64_t{10}, int64_t{320}),
     movdqu_xm(int64_t{9}, int64_t{10}, int64_t{384}),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
+    test_ri(int64_t{0}, int64_t{64}),
+    jcc("e", al_cat(p, "_ch4")),
+    mov_rm(int64_t{0}, int64_t{8}, int64_t{40}),
+    cmp_ri(int64_t{0}, int64_t{256}),
+    jcc("b", al_cat(p, "_ch4")),
+    movdqu_mx(int64_t{4}, int64_t{320}, int64_t{8}),
+    movdqu_mx(int64_t{4}, int64_t{384}, int64_t{9}),
+    jmp(al_cat(p, "_sj0")),
+    label(al_cat(p, "_ch4"))
+  );
+  const auto a11 = xa_asm(
+    xa_aead_gcm_copy16(a10, int64_t{4}, int64_t{320}, int64_t{10}, int64_t{320}, int64_t{8}),
     mov_rm(int64_t{0}, int64_t{8}, int64_t{72}),
     and_ri(int64_t{0}, int64_t{72}),
     cmp_ri(int64_t{0}, int64_t{8}),
@@ -3404,7 +3462,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   return xa_asm(
     xa_aead_vaes_frame_tail(
       xa_aead_gcm_copy16(
-        a10,
+        a11,
         int64_t{4},
         int64_t{928},
         int64_t{10},

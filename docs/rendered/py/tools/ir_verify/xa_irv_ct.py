@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 158 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 164 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -719,7 +719,8 @@ def xcb_step_shift_cl(c: XaiCfgMap, st, ins, idx: int):
         if al_truthy(xct_s(cnt))
         else c
     )
-    r = xct_data([a, cnt])
+    r0 = xct_data([a, cnt])
+    r = (map_put(r0, 4, True) if (al_num_eq(nth(0, ins), 67) and al_truthy(xct_fx(a))) else r0)
     return (c1, xcb_set_flags(xcb_set(st, d, r), al_or(al_at(xcb_flags(st), 0), lambda: xct_s(r)), None), 0, None)
 
 # cmp/test (rr and ri): flags only.
@@ -863,8 +864,10 @@ def xcb_hp_fresh_norm(c: XaiCfgMap, st0, st, ins, idx: int):
     v = (None if (st is None) else (al_at(st, 0)).get(hp))
     if ((v is None) or (not al_truthy(xct_hp_reg_p(v)))):
         return st
-    elif (al_eq(v, v0) or
-        al_truthy((al_eq(head(ins), sym("bl")) if al_truthy(a64_p) else al_equal(head(ins), 9)))):
+    elif al_truthy((al_eq(head(ins), sym("bl")) if al_truthy(a64_p) else al_equal(head(ins), 9))):
+        st2 = xcb_set_vn(st, hp, v, ("c" + str(idx)))
+        return [al_at(st2, 0), al_at(st2, 1), al_at(st2, 2), map_del(al_at(st2, 3), "hpc")]
+    elif al_eq(v, v0):
         if (xcb_vn(st, hp) is None):
             return xcb_set_vn(st, hp, v, ("c" + str(idx)))
         else:
@@ -2034,14 +2037,63 @@ def xcb_step(c: XaiCfgMap, st, ins, idx: int):
     else:
         return (xct_viol(c, (xcb_where(c, idx) + ": unmodeled MIR opcode " + str(op) + " (fail closed)")), st, 3, None)
 
+# Extract canonical cross-label GPR equality map from loc (mapping r -> smallest equal GPR rep < r), skipping sp and hp.
+def xcb_loc_eq(loc: XctAmap, n: int, sp: int, hp: int) -> XctAmap:
+    return xcb_loc_eq_loop(loc, 0, n, sp, hp, {}, {})
+
+# Tail loop for xcb-loc-eq: seen maps vn -> smallest GPR holding vn; out maps r -> rep for rep < r.
+def xcb_loc_eq_loop(loc: XctAmap, r: int, n: int, sp: int, hp: int, seen: XctAmap, out: XctAmap) -> XctAmap:
+    if (r >= n):
+        return out
+    elif (al_num_eq(r, sp) or al_num_eq(r, hp)):
+        return xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, seen, out)
+    else:
+        vn = loc.get(r)
+        if (vn is None):
+            return xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, seen, out)
+        elif (vn in seen):
+            return xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, seen, map_put(out, r, seen.get(vn)))
+        else:
+            return xcb_loc_eq_loop(loc, al_wrap((r + 1)), n, sp, hp, map_put(seen, vn, r), out)
+
+# Canonical representative of GPR r in equality map eq (r itself when absent).
+def xcb_eq_rep(eq: XctAmap, r: int) -> int:
+    return al_map_get_or(eq, r, r)
+
+# Intersection of two canonical GPR equality maps: r1 == r2 holds iff it holds in both a and b.
+def xcb_eq_inter(a: XctAmap, b: XctAmap, n: int) -> XctAmap:
+    return xcb_eq_inter_loop(a, b, 0, n, {}, {})
+
+# Tail loop for xcb-eq-inter: groups registers by (rep-in-a, rep-in-b) pair.
+def xcb_eq_inter_loop(a: XctAmap, b: XctAmap, r: int, n: int, seen: XctAmap, out: XctAmap) -> XctAmap:
+    if (r >= n):
+        return out
+    else:
+        k = (str(xcb_eq_rep(a, r)) + ":" + str(xcb_eq_rep(b, r)))
+        if (k in seen):
+            return xcb_eq_inter_loop(a, b, al_wrap((r + 1)), n, seen, map_put(out, r, seen.get(k)))
+        else:
+            return xcb_eq_inter_loop(a, b, al_wrap((r + 1)), n, map_put(seen, k, r), out)
+
+# Canonical string of a GPR equality map (for fixpoint change detection).
+def xcb_ser_eq(eq: XctAmap) -> str:
+    return xav_list_fold((lambda acc, k: (acc + " " + str(k) + "=" + str(eq.get(k)))), "", map_keys(eq))
+
 # Join state st into the entry state of the label at instruction index j, queueing it when it changed.
 def xcb_propagate(c: XaiCfgMap, j: int, st) -> XaiCfgMap:
     old = c.get("states").get(j)
+    a64_p = al_equal(c.get("arch"), "a64")
+    ngpr = (31 if al_truthy(a64_p) else 16)
+    eq_in = xcb_loc_eq(al_at(st, 3), ngpr, (31 if al_truthy(a64_p) else 4), (27 if al_truthy(a64_p) else 12))
+    old_eq = al_map_get_or(c.get("leq"), j, {})
+    neq = (eq_in if (old is None) else xcb_eq_inter(old_eq, eq_in, ngpr))
     nst = xcb_join(old, [al_at(st, 0), al_at(st, 1), al_at(st, 2), {}])
-    if ((not (old is None)) and al_equal(xcb_ser(old), xcb_ser(nst))):
+    if ((not (old is None)) and
+        al_equal(xcb_ser(old), xcb_ser(nst)) and
+        al_equal(xcb_ser_eq(old_eq), xcb_ser_eq(neq))):
         return c
     else:
-        return map_put(map_put(map_put(c, "states", map_put(c.get("states"), j, nst)), "work", cons(j, c.get("work"))), "chg", True)
+        return map_put(map_put(map_put(map_put(c, "states", map_put(c.get("states"), j, nst)), "leq", map_put(c.get("leq"), j, neq)), "work", cons(j, c.get("work"))), "chg", True)
 
 # Walk straight-line code from index i with state st until a stop, a jump, or fallthrough into a label.
 def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
@@ -2055,7 +2107,7 @@ def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
             al_at(st, 0),
             al_at(st, 1),
             al_at(st, 2),
-            xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), {})
+            xcb_entry_vns(start, 0, al_map_get_or(c, "nregs", 32), al_map_get_or(c.get("leq"), start, {}), {})
         ], i, start)
     else:
         c2, st1, ctl, tgt = (
@@ -2073,12 +2125,13 @@ def xcb_walk(c: XaiCfgMap, st, i: int, start: int) -> XaiCfgMap:
         else:
             return c2
 
-# Block-entry value numbers: every register key below n gets a value number unique to this block execution.
-def xcb_entry_vns(start: int, r: int, n: int, m: XctAmap) -> XctAmap:
+# Block-entry value numbers: every register key below n gets a value number unique to this block execution,
+# sharing the canonical representative's number for registers proven equal on all paths into start.
+def xcb_entry_vns(start: int, r: int, n: int, eq: XctAmap, m: XctAmap) -> XctAmap:
     if (r >= n):
         return m
     else:
-        return xcb_entry_vns(start, al_wrap((r + 1)), n, map_put(m, r, ("e" + str(start) + "r" + str(r))))
+        return xcb_entry_vns(start, al_wrap((r + 1)), n, eq, map_put(m, r, ("e" + str(start) + "r" + str(xcb_eq_rep(eq, r)))))
 
 # True for a local label instruction: (0 lbl) in x86-64 MIR, (lbl x) in AArch64 MIR.
 def xcb_lbl_p(ins) -> bool:
@@ -2122,7 +2175,7 @@ def xcb_index_labels(iv: Any, i: int, m: XctAmap) -> XctAmap:
 
 # Keys of the per-function Level B frame saved around nested calls.
 def xcb_frame_keys() -> XaiStrList:
-    return ["fn", "fnname", "iv", "lmap", "jtbls", "states", "work", "exit", "chg", "check"]
+    return ["fn", "fnname", "iv", "lmap", "jtbls", "states", "leq", "work", "exit", "chg", "check"]
 
 # Analyze MIR function lbl from entry state st to its fixpoint plus a checking pass: (values c exit-state).
 def xcb_run_fn(c: XaiCfgMap, lbl: str, st):
@@ -2130,7 +2183,7 @@ def xcb_run_fn(c: XaiCfgMap, lbl: str, st):
     iv = vec(*(nth(4, ent)))
     c0 = xct_copy_keys({}, c, xcb_frame_keys())
     c1 = map_put(map_put(map_put(map_put(c, "fn", lbl), "fnname", al_map_get_or(c.get("mnames"), lbl, lbl)), "iv", iv), "lmap", xcb_index_labels(iv, 0, {}))
-    c2 = map_put(map_put(map_put(map_put(map_put(c1, "jtbls", (nth(5, ent) if (xav_list_len(ent) > 5) else None)), "states", map_put({}, 0, st)), "work", [0]), "exit", None), "check", None)
+    c2 = map_put(map_put(map_put(map_put(map_put(map_put(c1, "jtbls", (nth(5, ent) if (xav_list_len(ent) > 5) else None)), "states", map_put({}, 0, st)), "leq", {}), "work", [0]), "exit", None), "check", None)
     c3 = xcb_work_loop(c2, 0)
     c4 = xcb_check_pass(c3)
     ex = c4.get("exit")
