@@ -183,7 +183,7 @@ Request R5 ([Design Section 6.2](ALIEN-MOBILE-MEDIA-DESIGN.md#62-requests-r1-to-
 
 ## 3. W6-C: Fast Exact 3D LUT (`lib/media_lut.aln`)
 
-Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](../lib/media_lut.aln#L647) makes 16 cross-module calls to `mg/lut-*` (including `mg/lut-pos`, `mg/lut-idx`, `mg/lut-frac`, `mg/lut-tet-w0..w3`, and `mg/lut-tet-interp`) and 12 `i32-vec-ref` loads per pixel.
+Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](../lib/media_lut.aln#L645) makes 16 cross-module calls to `mg/lut-*` (including `mg/lut-pos`, `mg/lut-idx`, `mg/lut-frac`, `mg/lut-tet-w0..w3`, and `mg/lut-tet-interp`) and 12 `i32-vec-ref` loads per pixel.
 
 - **Precomputed 256-entry axis table (`lut-build-axis-tab`):**
   - Built once per `lut-apply-buf!` (or once per `PipePlan` in `media_pipeline` and shared read-only across all parallel bands in `media_par`): an `i32-vec` of length 256 where each entry `v in 0..255` calls the Lean-proved P8 roots [`lut-pos`](../lib/media_geom.aln#L220), `lut-idx`, and `lut-frac` once (256 entries / work units, 768 root invocations total per frame; `< 2 us` setup latency target) and packs `(idx << 9) | frac` (`idx in 0..63`, `frac in 0..256`).
@@ -194,7 +194,7 @@ Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](
 - **Storage layout and exact admission reconciliation:**
   - Keep [`Lut3D`](../lib/media_lut.aln#L17)'s existing `3 * N^3` `i32-vec` layout (zero API change, zero `B_cube` increase; `3 * 33^3 * 4 = 431,244` bytes fits cleanly in L2 cache).
   - Add `B_lut_axis = cap_align(1024) = 1,088` bytes and `W_lut_axis = 256` work units to:
-    - [`lut-apply-frame`](../lib/media_lut.aln#L834) (`wb` and `wk`), and
+    - [`lut-apply-frame`](../lib/media_lut.aln#L832) (`wb` and `wk`), and
     - [`admit-finalize`](../lib/media_pipeline.aln#L213) (`B_shared` and `W_pipe`, whenever `has_lut?` is true).
 - **Correctness invariant:** an exhaustive differential test (`lut_fast_parity` in `tests/media/media_lut_test.aln`) verifies 100% bit-identity between the fast `lut-apply-buf!` loop and the Lean-proved P8 `mg/lut-*` specification across all `N in {2, 3, 17, 33, 65}`, all 8 cell corners, all 6 tetrahedra, tied fractions, identity/constant tables, and random non-affine tables.
 
@@ -235,10 +235,10 @@ Live profiling shows `lut33` alone takes 56.0 ms on 1080p because [`lut-row4!`](
   - [`h-pass-rows!`](../lib/media_resize.aln#L423): allocate the length-5 `i64-vec` horizontal parameter descriptor (`cap_align(40) = 128 B`) **once per band** outside the row loop and borrow it read-only across every source row. Dispatch each source row to `u8-vec-resample-h` (`mode = 0` for `ResizeBilinear`, `mode = 1` for `ResizeArea`) when every output pixel has `<= 65,536` taps; automatically fall back to the existing pure-Alien scalar `h-pass-row!` path whenever any output pixel exceeds `65,536` taps (for example `100000x1 -> 1x1`, `ch = 1`), so zero previously admitted resize plans are ever rejected.
   - [`v-pass-rows!`](../lib/media_resize.aln#L539): allocate the length-9 `i64-vec` vertical parameter descriptor (`cap_align(72) = 192 B`) **once per band** (`params = [dst-w dst-h ch sy0 y0 dst-stride mode round-bias shift-or-div]`; `mode = 0, round-bias = 2097152, shift-or-div = 22` for `ResizeBilinear`; `mode = 1, round-bias = 128 * src_h, shift-or-div = 256 * src_h` for `ResizeArea`, proven bit-identical to [`area-v-u8`](../lib/media_geom.aln#L145) in Section 1.3 `#8`). Dispatch the band's vertical pass to `u8-vec-resample-v16` when every output row has `<= 65,536` taps; automatically fall back to the existing pure-Alien scalar `v-pass-rows!` path whenever any output row exceeds `65,536` taps.
 - **`lib/png_filter.aln` and `lib/png_unfilter.aln`:**
-  - Filter 2 (`Up`) on the direct 8-bit `u8-vec` path ([`decode-direct-str-rows`](../lib/png_filter.aln#L507)):
+  - Filter 2 (`Up`) on the direct 8-bit `u8-vec` path ([`decode-direct-str-rows`](../lib/png_filter.aln#L267)):
     - **Guard `y > 0`:** when `ft == 2 && y > 0`, call `(u8-vec-byte-op 0 dst (* y rb) raw (+ pos 1) dst (* (- y 1) rb) rb)` directly in place (eliminating the per-row `strbuf` allocation and `u8-vec-copy-str` copy). When `ft == 2 && y == 0`, row 0 has no previous row, so copy raw bytes directly via `u8-vec-copy-str` (or delegate to `pu/unfilter-str-row` with `has-prev = nil`).
     - **`prev`-row resynchronization invariant:** thread a `prev-in-dst? : bool` flag through `decode-direct-str-rows`. After a direct-`u8-vec` row (`ft == 2` or `ft == 0`) writes directly to `dst[y*rb .. (y+1)*rb)`, recurse with `prev-in-dst? = t` (zero `str` allocation while consecutive rows stay on Filter 0/2). Only when a subsequent row uses Filter 1 (`Sub`), 3 (`Avg`), or 4 (`Paeth`) AND `prev-in-dst?` is `t`, materialize `prev : str` from `dst[(y-1)*rb .. y*rb)` before calling `pu/unfilter-str-row`, then continue with `prev-in-dst? = nil`.
-  - Filters 1 (`Sub`), 3 (`Avg`), and 4 (`Paeth`) retain their verified SWAR kernels in [`lib/png_unfilter.aln`](../lib/png_unfilter.aln#L480).
+  - Filters 1 (`Sub`), 3 (`Avg`), and 4 (`Paeth`) dispatch through [`lib/png_unfilter.aln`](../lib/png_unfilter.aln).
 
 ### 4.2 Complete Working-Memory and Work Admission Reconciliation
 
@@ -252,7 +252,7 @@ Every new scratch buffer, lookup table, descriptor vector, and setup loop is acc
   - `B_filt_luts(n_lut) = n_lut * cap_align(256) = 320 * n_lut` bytes (`n_lut` = number of `FilterBrightness` + `FilterContrast` stages).
   - `W_filt_luts(n_lut) = 256 * n_lut` work units (debited during `filter-preflight` and included in `W_filter` / `W_pipe`; e.g., 100 brightness stages on a `1x1` frame charge `32,000` bytes and `25,600` work units).
   - `B_filt_row(w, ch) = 2 * cap_align(ch * w) + cap_align(w) + 320` when any stage uses planar scratch (exact byte-for-byte sum of `in_planes`, `out_planes`, `y_row`, immutable `offs` `cap_align(32) = 128 B`, and `!spec` `cap_align(96) = 192 B`), else `0`. At 1080p `ch = 4`: `2 * 7,744 + 1,984 + 320 = 17,792` bytes.
-  - Charged in [`filter-frame`](../lib/media_filter.aln#L544) (`B_filter_serial` and `W_filter`) and `media_pipeline` (`B_shared += B_filt_luts`, `B_band_work += B_filt_row(grade_w, pipe_ch)`, `W_pipe += W_filt_luts`).
+  - Charged in [`filter-frame`](../lib/media_filter.aln#L542) (`B_filter_serial` and `W_filter`) and `media_pipeline` (`B_shared += B_filt_luts`, `B_band_work += B_filt_row(grade_w, pipe_ch)`, `W_pipe += W_filt_luts`).
 - **3D LUT axis table (`lib/media_lut.aln`, `lib/media_pipeline.aln`):**
   - `B_lut_axis = cap_align(1024) = 1,088` bytes, `W_lut_axis = 256` work units.
   - Charged in `lut-apply-frame` (`wb += B_lut_axis`, `wk += W_lut_axis`) and `media_pipeline` (`B_shared += B_lut_axis`, `W_pipe += W_lut_axis` when `has_lut?`).
