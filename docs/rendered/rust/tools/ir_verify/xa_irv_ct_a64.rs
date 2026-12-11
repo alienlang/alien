@@ -362,7 +362,7 @@ pub fn xca_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     if al_eq(op, sym("subs-r")) {
         let va0 = (if ((n == 31) || (d == n)) { None } else { xcb_vn(st, n) });
         let need_vn = ((!(n == 31)) && ((!(d == n)) && va0.is_none()));
-        let va = (if al_truthy(&(need_vn)) { xcb_fresh(idx) } else { va0 });
+        let va = (if al_truthy(&(need_vn)) { concat("n", idx.to_string()) } else { va0 });
         let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, n, a, va) } else { st1 });
         (c, xcb_set_flags_xk(
             st2,
@@ -407,7 +407,7 @@ pub fn xca_step_addi(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         let rn = nth(2, ins);
         let va0 = (if ((rn == 31) || (d == rn)) { None } else { xcb_vn(st, rn) });
         let need_vn = (if al_truthy(&(sub_p)) { ((!(rn == 31)) && ((!(d == rn)) && va0.is_none())) } else { None });
-        let va = (if al_truthy(&(need_vn)) { xcb_fresh(idx) } else { va0 });
+        let va = (if al_truthy(&(need_vn)) { concat("n", idx.to_string()) } else { va0 });
         let st2 = (if al_truthy(&(need_vn)) { xcb_set_vn(st1, rn, a, va) } else { st1 });
         (c, xcb_set_flags_xk(
             st2,
@@ -445,7 +445,7 @@ pub fn xca_step_bfm(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let immr = nth(3, ins);
     let imms = nth(4, ins);
     let a = xca_rz(st, nth(2, ins));
-    let vn = xcb_vn(st, nth(2, ins));
+    let vn = (if (nth(2, ins) == 31) { None } else { xcb_vn(st, nth(2, ins)) });
     let lsl_k = if ((!al_truthy(&(sg))) && (imms < 63) && (al_wrap((imms + 1)) == immr)) {
         al_wrap((64 - immr))
     } else {
@@ -535,9 +535,9 @@ pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         None
     };
-    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("udiv32")) ||
+    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("asrv")) && al_truthy(&(xct_fx(a)))) { map_put(xct_data(vec![a, b]), 4, true) } else { (if (al_eq(op, sym("udiv32")) ||
         al_eq(op, sym("rorv32")) ||
-        al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
+        al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) }) });
     let nvn = xcb_fresh(idx);
     let st1 = xca_wz(st, d, r, nvn);
     let st2 = if ((!ftag.is_none()) && (!(d == 31))) {
