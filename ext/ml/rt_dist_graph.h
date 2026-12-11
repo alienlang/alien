@@ -136,6 +136,8 @@ static inline bool rt_dg_drain_active(void);
 #define RT_DGRAPH_MAX_COLLS (1u << 20)
 #define RT_DGRAPH_MAX_REPEAT 4096
 #define RT_CU_EVENT_RECORD_EXTERNAL 1u
+#define RT_DG_COLL_PG_MASK 0x7fu
+#define RT_DG_COLL_SPARSE  0x80u /* coll_pg[i] flag: collective i is an unmarked sparse NCCL collective */
 
 #include "rt_dist_oneshot.h" /* persist-dist C4: one-shot small-message all-reduce inside graphs */
 
@@ -146,7 +148,7 @@ typedef struct {
     uint32_t n;       /* captured collectives */
     uint64_t hash;    /* FNV-1a over their schedule records */
     CUevent *marks;   /* 2 per collective: [2i] before, [2i + 1] after collective i (event-record nodes) */
-    uint8_t *coll_pg; /* C4: process group of collective i (cap_marks / 2 entries) */
+    uint8_t *coll_pg; /* C4: process group of collective i in low 7 bits, RT_DG_COLL_SPARSE in bit 7 */
     uint32_t n_marks, cap_marks;
     uint32_t used;    /* C4: bit g = collectives of group g were captured */
     uint64_t used_gen[RT_MAX_DIST_GROUPS]; /* g_dist_close_gen[g] when g's first collective was captured */
@@ -163,16 +165,21 @@ typedef struct {
     bool fin_barrier; /* ends with a one-shot barrier on V's channel */
     bool fin_commit;  /* ends with the post-replay commit exchange on V (single group, no channel) */
     /* Sparse marks (DIST_GRAPH_MARKS): an unmarked NCCL all-reduce was captured after the last marked collective,
-     * so the replay wait bounds the graph tail by the launch-wait rule + the timeout of sparse_tail_pg until tail_mark
-     * (one event recorded right after the last captured collective at CGRAPH_END, rt_dg_close_sparse_tail) completes.
-     * sparse_lw: the launch-wait bound in force when the first unmarked collective was captured (a later in-process
-     * change of ALIEN_ML_NCCL_LAUNCH_WAIT_MS cannot disarm the bound of an existing graph). */
+     * so the replay wait bounds the graph tail by the launch-wait rule + the tightest group timeout across
+     * sparse_tail_mask until tail_mark (one event recorded right after the last captured collective at CGRAPH_END,
+     * rt_dg_close_sparse_tail) completes. sparse_lw: the launch-wait bound in force when the first unmarked collective
+     * was captured (a later in-process change of ALIEN_ML_NCCL_LAUNCH_WAIT_MS cannot disarm an existing graph). */
     bool sparse_tail;
     bool sparse_any;
     int sparse_tail_pg;
+    uint32_t sparse_tail_mask;
     int64_t sparse_lw;
     CUevent tail_mark;
 } RtDistGraph;
+
+static inline int rt_dg_coll_pg(const RtDistGraph *dg, uint32_t i) {
+    return (int)(dg->coll_pg[i] & RT_DG_COLL_PG_MASK);
+}
 
 static RtDistGraph g_dgraph[RT_MAX_CGRAPHS];
 
@@ -378,6 +385,7 @@ static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent 
     *pre = a;
     *post = b;
     dg->sparse_tail = false; /* every marked collective (all-reduce, gather / scatter / broadcast, multi) ends a sparse tail */
+    dg->sparse_tail_mask = 0u;
     return true;
 }
 
@@ -387,18 +395,19 @@ static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent 
  * two all-reduces per layer. With stride N > 1, only every N-th captured collective of the graph (indices N-1, 2N-1,
  * ...) keeps its marks; the others are captured unmarked. Hang detection stays bounded: a collective stuck in an
  * unmarked all-reduce stops the stream in front of the next marked collective, whose clock then starts by the
- * M5 launch-wait rule (ALIEN_ML_NCCL_LAUNCH_WAIT_MS) and expires after its group timeout; an unmarked tail after the
- * last marked collective is clocked the same way from the moment that collective completed (sparse_tail). The cost is
- * coarser attribution and a detection bound of launch-wait + timeout instead of timeout; it also requires every
- * stretch of N collectives plus the compute between them to finish within the launch-wait bound, so the policy is
- * refused (stride 1 kept) when ALIEN_ML_NCCL_LAUNCH_WAIT_MS is 0. Default stride 1 = the C3/C4 marks unchanged. */
+ * M5 launch-wait rule (ALIEN_ML_NCCL_LAUNCH_WAIT_MS) and expires after the tightest group timeout in the active
+ * unmarked span; an unmarked tail after the last marked collective is clocked the same way from the moment that
+ * collective completed (sparse_tail). The cost is coarser attribution and a detection bound of launch-wait + timeout
+ * instead of timeout; it also requires every stretch of N collectives plus the compute between them to finish within
+ * the launch-wait bound, so the policy is refused (stride 1 kept) when ALIEN_ML_NCCL_LAUNCH_WAIT_MS is 0 or when
+ * ALIEN_ML_DIST_ONESHOT_MARKS=1 forces full marks. Default stride 1 = the C3/C4 marks unchanged. */
 #define RT_DG_MAX_MARK_STRIDE 65536u
 static uint32_t g_dg_mark_stride[RT_MAX_DIST_GROUPS]; /* 0 = follow the env (default 1) */
 static uint64_t g_dg_mark_gen[RT_MAX_DIST_GROUPS];    /* g_dist_close_gen[pg] when the verb set it */
 
 /* Effective mark stride of pg: the DIST_GRAPH_MARKS value set on the live instance of pg, else the env, else 1. */
 static uint32_t rt_dg_mark_stride(int pg_id) {
-    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || rt_nccl_launch_wait_ms() <= 0) return 1u;
+    if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || rt_nccl_launch_wait_ms() <= 0 || rt_os_marks_env()) return 1u;
     if (g_dg_mark_stride[pg_id] > 0 && g_dg_mark_gen[pg_id] == g_dist_close_gen[pg_id]) return g_dg_mark_stride[pg_id];
     const char *e = getenv("ALIEN_ML_DIST_GRAPH_MARK_STRIDE");
     if (e && e[0] != '\0') {
@@ -654,6 +663,8 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
      * without replay marks (rt_dg_null_marks); everything else keeps the two marks. */
     const bool os_nomark = numel > 0 && !rt_os_marks_env() &&
                            rt_os_eligible(pg, (size_t)numel * rt_dtype_size(dtype), (int)dtype, red_op, in_p, out_p) != NULL;
+    const uint32_t mstride = os_nomark ? 1u : rt_dg_mark_stride(pg_id);
+    bool sparse_unmarked = false;
     if (os_nomark) {
         if (!rt_dg_null_marks(dg)) {
             RT_DG_FAIL("ERR_OOM", "could not grow the replay mark table of a graph-captured collective");
@@ -661,7 +672,7 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
         kind = rt_dg_enqueue_allreduce(st, pg, (const void *)(uintptr_t)in_p, (void *)(uintptr_t)out_p,
                                        (size_t)numel, ndt, (int)dtype, red_op, s);
         if (kind != 1 && kind != 2) kind = -1; /* unmarked must be one-/two-shot (self-bounded), never unclocked NCCL */
-    } else if (numel > 0 && !rt_os_marks_env() && (dg->n % rt_dg_mark_stride(pg_id)) != rt_dg_mark_stride(pg_id) - 1u) {
+    } else if (numel > 0 && mstride > 1u && (dg->n % mstride) != mstride - 1u) {
         /* Sparse marks: bounded by the next marked collective or by the sparse tail rule (see above). */
         if (!rt_dg_null_marks(dg)) {
             RT_DG_FAIL("ERR_OOM", "could not grow the replay mark table of a graph-captured collective");
@@ -673,6 +684,8 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
             dg->sparse_any = true;
             dg->sparse_tail = true;
             dg->sparse_tail_pg = pg_id;
+            dg->sparse_tail_mask |= (1u << pg_id);
+            sparse_unmarked = true;
         }
     } else {
         if (!rt_dg_new_marks(st, dg, &pre, &post)) {
@@ -695,6 +708,7 @@ static bool rt_dg_capture_allreduce_core(RtState *st, RtDistGraph *dg, RtDistGro
     rec.meta = red_op; rec.kind = rt_dg_rec_kind(dg, pg_id, kind);
     if (kind == 2 && st->cu.ts_cap) rec.aux = st->cu.ts_cap; /* W7 R2: a narrowed two-shot grid is part of the schedule */
     rt_dg_capture_commit(dg, pg_id, &rec);
+    if (sparse_unmarked) dg->coll_pg[dg->n - 1u] |= RT_DG_COLL_SPARSE;
     return true;
 }
 
@@ -1087,16 +1101,18 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
     uint32_t oe = 0;             /* one-shot error word seen (0 = none) */
     int oe_pg = -1;              /* its group */
     uint32_t cur = 0;            /* first collective whose trailing mark has not completed */
+    uint32_t span_start = 0;     /* first collective after the last completed marked collective */
+    bool pre_done = false;       /* true once marks[2 * cur] (pre-mark of cur) has completed */
     int64_t now = dist_now_ms();
     int64_t clk = -1;            /* when the stream was seen to reach collective cur (-1: not yet) */
     int64_t phase0 = now;        /* start of the compute phase in front of collective cur */
-    int64_t err_since = -1;
-    int err_pg = -1;             /* group err_since refers to */
+    int64_t err_since[RT_MAX_DIST_GROUPS];
     /* C4: unmarked one-shot collectives are clocked per channel from the host progress words: os_since[g] = when a
      * running launch with entered value os_ent[g] was first seen (-1: no launch running). */
     int64_t os_since[RT_MAX_DIST_GROUPS];
     uint64_t os_ent[RT_MAX_DIST_GROUPS], os_dn[RT_MAX_DIST_GROUPS];
     for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
+        err_since[g] = -1;
         os_since[g] = -1;
         os_ent[g] = 0;
         os_dn[g] = 0;
@@ -1126,8 +1142,10 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
         now = dist_now_ms();
         while (cur < n && (dg->marks[2u * cur + 1u] == NULL ||
                            g_nccl_p2p.cuEventQuery(dg->marks[2u * cur + 1u]) == CUDA_SUCCESS)) {
-            cur++; /* unmarked (one-shot) collectives are skipped here: clocked by their progress words below */
+            if (dg->marks[2u * cur + 1u] != NULL) span_start = cur + 1u;
+            cur++; /* unmarked (one-shot / sparse) collectives are skipped here */
             clk = -1;
+            pre_done = false;
             phase0 = now;
         }
         int os_exp = -1; /* a channel whose running one-shot launch outlived its group timeout */
@@ -1153,42 +1171,81 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
          * their deadline / the poison word and the graph then drains): check it before the trailing-compute skip. */
         if (os && oe == 0) oe = rt_dg_os_error(osm, &oe_pg);
         bool tail_live = false; /* Sparse marks: the replay is inside an unmarked NCCL tail */
-        bool tail_exp = false;  /* ... which outlived launch-wait + its group timeout */
+        bool tail_exp = false;  /* ... which outlived launch-wait + the tightest tail group timeout */
+        uint32_t watch_mask = 0u;
+        int64_t watch_tmo = 0;
+        int watch_pg = -1;
         if (cur >= n && oe == 0 && os_exp < 0) {
             /* No marked collective left (one-shot ones: clocked above). A sparse unmarked NCCL tail is clocked from the
-             * completion of the last marked collective (phase0) by the launch-wait rule, then its group timeout, until
-             * tail_mark (recorded right after the last collective) completes: trailing compute is never clocked. */
+             * completion of the last marked collective (phase0) by the launch-wait rule, then the tightest positive
+             * timeout across sparse_tail_mask, until tail_mark (recorded right after the last collective) completes. */
             if (!dg->sparse_tail || lw <= 0) continue;
             if (dg->tail_mark && g_nccl_p2p.cuEventQuery(dg->tail_mark) == CUDA_SUCCESS) continue;
             tail_live = true;
+            watch_mask = dg->sparse_tail_mask ? dg->sparse_tail_mask : (1u << dg->sparse_tail_pg);
             if (clk < 0 && now - phase0 >= lw) clk = now;
-            const int64_t tt = tmo_of[dg->sparse_tail_pg];
-            tail_exp = clk >= 0 && tt > 0 && now - clk >= tt;
         }
         /* Clamped copy: the walk index itself must stay at n, or the next walk re-skips the unmarked tail and restarts
          * phase0 / clk on every poll (the sparse tail would never expire). */
         const uint32_t ci = cur >= n ? n - 1u : cur;
-        int cpg = (oe != 0 && oe_pg >= 0) ? oe_pg
-                  : (os_exp >= 0 ? os_exp : (tail_live ? dg->sparse_tail_pg : (int)dg->coll_pg[ci]));
-        RtDistGroup *pg = &g_dist_groups[cpg];
-        const int64_t timeout = tmo_of[cpg];
-        if (clk < 0 && !tail_live) {
-            if (dg->marks[2u * ci] == NULL || g_nccl_p2p.cuEventQuery(dg->marks[2u * ci]) == CUDA_SUCCESS) clk = now;
-            else if (lw > 0 && now - phase0 >= lw) clk = now; /* M5 fallback: queue over the launch-wait bound */
+        if (!tail_live && oe == 0 && os_exp < 0) {
+            if (!pre_done && (dg->marks[2u * ci] == NULL || g_nccl_p2p.cuEventQuery(dg->marks[2u * ci]) == CUDA_SUCCESS)) {
+                pre_done = true;
+                clk = now; /* cur has actually started; reset any launch-wait clock from a preceding unmarked stretch */
+            } else if (clk < 0 && lw > 0 && now - phase0 >= lw) {
+                clk = now; /* M5 fallback: queue over the launch-wait bound */
+            }
+            watch_mask = 1u << rt_dg_coll_pg(dg, ci);
+            /* Before cur's pre-mark completes, any unmarked sparse NCCL collective in [span_start, cur) may be stalled:
+             * include its group in watch_mask so a longer-timeout or timeout=0 cur never hides its timeout or async error. */
+            if (!pre_done && dg->sparse_any && span_start < cur) {
+                for (uint32_t k = span_start; k < cur; ++k) {
+                    if (dg->coll_pg[k] & RT_DG_COLL_SPARSE) watch_mask |= (1u << rt_dg_coll_pg(dg, k));
+                }
+            }
         }
+        if (watch_mask != 0u) {
+            watch_pg = tail_live ? dg->sparse_tail_pg : rt_dg_coll_pg(dg, ci);
+            for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
+                if (!(watch_mask & (1u << g))) continue;
+                if (tmo_of[g] > 0 && (watch_tmo <= 0 || tmo_of[g] < watch_tmo)) {
+                    watch_tmo = tmo_of[g];
+                    watch_pg = g;
+                }
+            }
+            if (tail_live) tail_exp = clk >= 0 && watch_tmo > 0 && now - clk >= watch_tmo;
+        }
+        int cpg = (oe != 0 && oe_pg >= 0) ? oe_pg
+                  : (os_exp >= 0 ? os_exp : (watch_pg >= 0 ? watch_pg : rt_dg_coll_pg(dg, ci)));
+        RtDistGroup *pg = &g_dist_groups[cpg];
+        const int64_t timeout = (watch_mask != 0u && oe == 0 && os_exp < 0) ? watch_tmo : tmo_of[cpg];
         bool expired = clk >= 0 && timeout > 0 && now - clk >= timeout && dg->marks[2u * ci] != NULL;
         if (nowatch) expired = clk >= 0 && now - clk >= nowatch_ms && dg->marks[2u * ci] != NULL;
-        if (tail_live) expired = tail_exp; /* the NCCL async-error check below still runs on the tail's group */
+        if (tail_live) expired = tail_exp;
         if (os_exp >= 0) expired = true;
-        ncclResult_t ae = ncclSuccess;
-        bool async_err = pg->nccl_comm && g_nccl_p2p.ncclCommGetAsyncError &&
-                         g_nccl_p2p.ncclCommGetAsyncError(pg->nccl_comm, &ae) == ncclSuccess && ae != ncclSuccess;
-        if (err_pg != cpg) {
-            err_pg = cpg;
-            err_since = -1;
+        bool async_err = false;
+        const uint32_t err_mask = (watch_mask != 0u && oe == 0 && os_exp < 0) ? watch_mask : (1u << cpg);
+        for (int g = 0; g < RT_MAX_DIST_GROUPS; ++g) {
+            if (!(err_mask & (1u << g))) {
+                err_since[g] = -1;
+                continue;
+            }
+            RtDistGroup *eg = &g_dist_groups[g];
+            ncclResult_t ae = ncclSuccess;
+            bool g_err = eg->nccl_comm && g_nccl_p2p.ncclCommGetAsyncError &&
+                         g_nccl_p2p.ncclCommGetAsyncError(eg->nccl_comm, &ae) == ncclSuccess && ae != ncclSuccess;
+            if (!g_err) {
+                err_since[g] = -1;
+                continue;
+            }
+            if (err_since[g] < 0) err_since[g] = now;
+            if (now - err_since[g] >= 1000 || expired) {
+                async_err = true;
+                cpg = g;
+                pg = eg;
+                break;
+            }
         }
-        if (async_err && err_since < 0) err_since = now;
-        if (async_err && now - err_since < 1000 && !expired) async_err = false;
         if (!expired && !async_err && oe == 0) continue;
         /* C4 one-shot: abort words first (microsecond drain of the one-shot kernels), then the communicators. */
         double drain_us = rt_dg_os_abort(st, osm, g_os_gcolls[gid] > 0);
@@ -1196,7 +1253,7 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
         const char *ecode = (async_err && oe == 0) ? "ERR_DIST_NCCL" : "ERR_DIST_TIMEOUT";
         const char *why = oe == 2u ? "hit the one-shot device deadline"
                                    : (async_err ? "hit an NCCL async error" : "timed out (peer never matched)");
-        const int64_t after = oe == 2u ? (int64_t)(rt_os_tmo_ns(pg) / 1000000ull) : timeout;
+        const int64_t after = oe == 2u ? (int64_t)(rt_os_tmo_ns(pg) / 1000000ull) : (async_err ? tmo_of[cpg] : timeout);
         char osb[128] = "";
         if (os) {
             char dr_s[24];
@@ -1208,8 +1265,12 @@ static bool rt_dist_graph_wait(RtState *st, int gid, int rep, char *errcode, cha
         /* review A LOW-1: unmarked one-shot collectives are not in the mark walk, so `cur` does not name them. */
         char where[48];
         if (oe != 0 || os_exp >= 0) snprintf(where, sizeof(where), "a one-shot collective or the final barrier");
-        else if (tail_exp) snprintf(where, sizeof(where), "an unmarked collective after %u/%u", ci, n);
-        else snprintf(where, sizeof(where), "collective %u/%u", ci, n);
+        else if (tail_live) {
+            if (span_start == 0) snprintf(where, sizeof(where), "an unmarked tail collective (of %u)", n);
+            else snprintf(where, sizeof(where), "an unmarked collective after %u/%u", span_start - 1u, n);
+        } else if (!pre_done && cpg != rt_dg_coll_pg(dg, ci)) {
+            snprintf(where, sizeof(where), "an unmarked collective before %u/%u", ci, n);
+        } else snprintf(where, sizeof(where), "collective %u/%u", ci, n);
         const bool multi = (rt_dg_abort_set(dg) & ~(1u << cpg)) != 0;
         const char *ae_env = getenv("ALIEN_ML_DIST_GRAPH_DRAIN_ASYNC");
         if (!(ae_env && strcmp(ae_env, "0") == 0) && rt_dg_abort_async(st, multi ? rt_dg_abort_set(dg) : (1u << cpg), gid)) {
@@ -1291,7 +1352,7 @@ static bool rt_dist_graph_run(RtState *st, int gid, int repeat, bool profile, co
     }
     pg->graph_seq++;
     rt_dg_streams_ensure(st); /* any abort below must be the bounded helper-thread one (review H1) */
-    RtDistGroup *first = &g_dist_groups[dg->coll_pg[0]];
+    RtDistGroup *first = &g_dist_groups[rt_dg_coll_pg(dg, 0)];
     if (rt_dist_fault_take(RT_DIST_FAULT_GRAPH_SKIP, pg->rank)) {
         /* Test only: models a rank that dies right after the verified header (its peers launch): its own
          * communicators go away too (the stream is idle, so this abort is quick). */
@@ -1418,18 +1479,22 @@ static int rt_dist_graph_try_dispatch(RtState *st, const char *verb, char **toks
 #undef RT_DG_FAIL
 
 /* Branch anchoring at the capture point saved after the last collective (rt_dg_save_tail): rt_dg_anchor_begin saves
- * the current capture tip into tip / *ntip and moves the capture onto the saved dependencies (false: not anchored,
- * the next node simply goes at the end); rt_dg_anchor_end re-joins the tip with the single node captured since. */
-static bool rt_dg_anchor_begin(RtDistGraph *dg, CUstream s, void **tip, size_t *ntip, bool *ok) {
+ * the current capture tip into tip[0..tip_cap-1] (leaving 1 slot for the anchored node) and moves the capture onto
+ * the saved dependencies (false: not anchored, the next node simply goes at the end); rt_dg_anchor_end re-joins the
+ * tip with the single node captured since. */
+static bool rt_dg_anchor_begin(RtDistGraph *dg, CUstream s, void **tip, size_t tip_cap, size_t *ntip, bool *ok) {
     *ntip = 0;
     *ok = true;
-    if (!(dg->tail_ok && dg->tail_n > 0 && g_dg.cuStreamGetCaptureInfo_v2 && g_dg.cuStreamUpdateCaptureDependencies)) return false;
+    if (!(dg->tail_ok && dg->tail_n > 0 && tip_cap >= 2 && g_dg.cuStreamGetCaptureInfo_v2 &&
+          g_dg.cuStreamUpdateCaptureDependencies)) {
+        return false;
+    }
     int status = 0;
     uint64_t id = 0;
     void *graph = NULL;
     void *const *deps = NULL;
-    if (g_dg.cuStreamGetCaptureInfo_v2(s, &status, &id, &graph, &deps, ntip) != CUDA_SUCCESS || *ntip == 0 || *ntip > 64 ||
-        !deps) {
+    if (g_dg.cuStreamGetCaptureInfo_v2(s, &status, &id, &graph, &deps, ntip) != CUDA_SUCCESS || *ntip == 0 ||
+        *ntip >= tip_cap || !deps) {
         *ntip = 0;
         return false;
     }
@@ -1456,6 +1521,7 @@ static bool rt_dg_anchor_end(CUstream s, void **tip, size_t ntip) {
  * trailing compute then counts against the launch-wait bound. No event when the last collective was marked. */
 static bool rt_dg_close_sparse_tail(RtState *st, RtDistGraph *dg) {
     if (!dg->sparse_tail || dg->tail_mark) return true;
+    if (!st->cu.cuEventCreate) return false;
     CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
     bool relaxed = st->cu.cuThreadExchangeStreamCaptureMode && st->cu.cuThreadExchangeStreamCaptureMode(&mode) == CUDA_SUCCESS;
     CUevent ev = NULL;
@@ -1464,10 +1530,10 @@ static bool rt_dg_close_sparse_tail(RtState *st, RtDistGraph *dg) {
     if (!made) return false;
     dg->tail_mark = ev; /* owned by the graph from here on (rt_dist_graph_release) */
     CUstream s = st->cu.stream;
-    void *tip[65];
+    void *tip[66];
     size_t ntip = 0;
     bool ok = true;
-    const bool anchored = rt_dg_anchor_begin(dg, s, tip, &ntip, &ok);
+    const bool anchored = rt_dg_anchor_begin(dg, s, tip, 66, &ntip, &ok);
     ok = ok && rt_dg_mark(ev, s);
     if (ok && anchored) ok = rt_dg_anchor_end(s, tip, ntip);
     return ok;
@@ -1508,10 +1574,10 @@ static bool rt_dist_graph_pre_end(RtState *st, int gid, char *errcode, char *err
      * dependencies saved there, re-joined with the current tip), so compute after the last collective never sits in
      * front of it and is never blamed on a peer. Without the driver entry points it goes at the end. */
     CUstream s = st->cu.stream;
-    void *tip[65];
+    void *tip[66];
     size_t ntip = 0;
     bool ok = true;
-    const bool anchored = rt_dg_anchor_begin(dg, s, tip, &ntip, &ok);
+    const bool anchored = rt_dg_anchor_begin(dg, s, tip, 66, &ntip, &ok);
     ok = ok && rt_os_launch(st, pg, c, 0, 0, 0, (int)DT_F32, 0, s);
     if (ok && anchored) ok = rt_dg_anchor_end(s, tip, ntip);
     if (!ok) {
