@@ -228,13 +228,14 @@ static void au_apply_event(struct adsp_auv3_adapter *ad, struct adsp_auv3_active
   }
 }
 
-int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad,
-                                  struct adsp_auv3_active_ctx *ctx,
-                                  int64_t base_sample_time,
-                                  uint32_t frame_count,
-                                  const struct adsp_au_render_event *event_head,
-                                  const struct adsp_au_buffer_list *in_opt,
-                                  struct adsp_au_buffer_list *output_data) {
+int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad,
+                               struct adsp_auv3_active_ctx *ctx,
+                               int64_t base_sample_time,
+                               uint32_t frame_count,
+                               const struct adsp_au_render_event *event_head,
+                               int suffix_overflow,
+                               const struct adsp_au_buffer_list *in_opt,
+                               struct adsp_au_buffer_list *output_data) {
   ADSP_RT_SCOPE_ENTER();
   if (!ad || !ctx || !output_data) {
     ADSP_RT_SCOPE_LEAVE();
@@ -370,23 +371,28 @@ int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad,
   }
 
   /* 5. Bounded type-only suffix scan up to node 2048 for Note Offs; overflow beyond 2048 arms active voices. */
-  if (cur && desc->note_map && desc->note_map->voice_count > 0u) {
-    uint32_t visited = ADSP_AU_MAX_EVENTS_PER_CALL;
-    while (cur && visited < ADSP_AU_MAX_SUFFIX_SCAN) {
-      if (cur->event_type == ADSP_AU_EV_MIDI && cur->length >= 3u) {
-        uint8_t st = (uint8_t)(cur->midi_data[0] & 0xF0u);
-        uint8_t vel = (uint8_t)(cur->midi_data[2] & 0x7Fu);
-        if (st == 0x80u || (st == 0x90u && vel == 0u)) {
-          int16_t ch = (int16_t)(cur->midi_data[0] & 0x0Fu);
-          int16_t key = (int16_t)(cur->midi_data[1] & 0x7Fu);
-          uint64_t matched = au_match_midi_note_off(ctx, desc->note_map, ch, key);
-          ctx->pending_note_off_mask |= (matched != 0ull) ? matched : ctx->active_voice_mask;
+  if (desc->note_map && desc->note_map->voice_count > 0u) {
+    if (cur) {
+      uint32_t visited = ADSP_AU_MAX_EVENTS_PER_CALL;
+      while (cur && visited < ADSP_AU_MAX_SUFFIX_SCAN) {
+        if (cur->event_type == ADSP_AU_EV_MIDI && cur->length >= 3u) {
+          uint8_t st = (uint8_t)(cur->midi_data[0] & 0xF0u);
+          uint8_t vel = (uint8_t)(cur->midi_data[2] & 0x7Fu);
+          if (st == 0x80u || (st == 0x90u && vel == 0u)) {
+            int16_t ch = (int16_t)(cur->midi_data[0] & 0x0Fu);
+            int16_t key = (int16_t)(cur->midi_data[1] & 0x7Fu);
+            uint64_t matched = au_match_midi_note_off(ctx, desc->note_map, ch, key);
+            ctx->pending_note_off_mask |= (matched != 0ull) ? matched : ctx->active_voice_mask;
+          }
         }
+        cur = cur->next;
+        visited++;
       }
-      cur = cur->next;
-      visited++;
+      if (cur != NULL) {
+        ctx->pending_note_off_mask |= ctx->active_voice_mask;
+      }
     }
-    if (cur != NULL) {
+    if (suffix_overflow != 0) {
       ctx->pending_note_off_mask |= ctx->active_voice_mask;
     }
   }
@@ -403,19 +409,40 @@ fail_err:
   return ADSP_AU_ERR_CANNOT_DO;
 }
 
+int32_t adsp_auv3_render_c_locked(struct adsp_auv3_adapter *ad,
+                                  struct adsp_auv3_active_ctx *ctx,
+                                  int64_t base_sample_time,
+                                  uint32_t frame_count,
+                                  const struct adsp_au_render_event *event_head,
+                                  const struct adsp_au_buffer_list *in_opt,
+                                  struct adsp_au_buffer_list *output_data) {
+  return adsp_auv3_render_ctx_c(ad, ctx, base_sample_time, frame_count, event_head, 0, in_opt, output_data);
+}
+
 int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
                            int64_t base_sample_time,
                            uint32_t frame_count,
                            const struct adsp_au_render_event *event_head,
                            const struct adsp_au_buffer_list *in_opt,
                            struct adsp_au_buffer_list *output_data) {
-  if (!ad || !output_data) return ADSP_AU_ERR_PARAM;
+  ADSP_RT_SCOPE_ENTER();
+  if (!ad || !output_data) {
+    ADSP_RT_SCOPE_LEAVE();
+    return ADSP_AU_ERR_PARAM;
+  }
   struct adsp_auv3_active_ctx *ctx = __atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE);
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) return ADSP_AU_ERR_CANNOT_DO;
+  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
+    ADSP_RT_SCOPE_LEAVE();
+    return ADSP_AU_ERR_CANNOT_DO;
+  }
   int gap = 0;
-  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) return ADSP_AU_ERR_CANNOT_DO;
-  int32_t rc = adsp_auv3_render_c_locked(ad, ctx, base_sample_time, frame_count, event_head, in_opt, output_data);
+  if (adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED) {
+    ADSP_RT_SCOPE_LEAVE();
+    return ADSP_AU_ERR_CANNOT_DO;
+  }
+  int32_t rc = adsp_auv3_render_ctx_c(ad, ctx, base_sample_time, frame_count, event_head, 0, in_opt, output_data);
   adsp_gate_exit(&ctx->gate);
+  ADSP_RT_SCOPE_LEAVE();
   return rc;
 }
 
