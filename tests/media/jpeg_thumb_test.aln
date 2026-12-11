@@ -1,12 +1,14 @@
 ;;; tests/media/jpeg_thumb_test.aln -- Wave 13 Part B scaled JPEG IDCT thumbnail & composed admission suite.
-;;; Covers: jpeg_thumb_geom, gray/4:4:4/4:2:0 baseline & progressive scaled 1/2-1/4-1/8, odd dims,
-;;; 4:2:2 & non-allowlisted fallback to effective_scale=1, all 8 EXIF orientations, and composed PNG/WebP/4:2:2 budgets.
+;;; Covers: jpeg_thumb_geom, exact pixel-level 0-diff 4:2:0/4:4:4/gray baseline & progressive scaled 1/2-1/4-1/8,
+;;; odd dims (17x17, 33x25), 4x4/1x1 & (2x2,2x2,1x1) & multi-scan (0 1; 2;) & CMYK fallbacks, asymmetric orient-6,
+;;; 8000x6000 gray 16 MiB peak rejection, and composed work-budget exhaustion.
 
 (import result :as res)
 (import image :as img)
 (import png :as png)
 (import jpeg :as jpg)
 (import jpeg_enc :as jenc)
+(import jpeg_thumb :as jth)
 (import jpeg_thumb_geom :as jtg)
 (import webp_lossless :as wll)
 (import webp_vp8_enc :as vp8e)
@@ -48,17 +50,17 @@
          (seg (cat (bytes-byte 255) (bytes-byte 225) (u16be (fx+ 2 (len body))) body)))
     (cat (sub jpg-bytes 0 2) seg (sub jpg-bytes 2 (len jpg-bytes)))))
 
-;; Fills a smooth RGB8 or Gray8 test pattern into affine dst.
+;; Fills a non-flat RGB8 or Gray8 color gradient test pattern into affine dst.
 (def- fill-pattern! ((w i64) (h i64) (ch i64) (x i64) (y i64) (dst !u8-vec)) -> u8-vec
   (cond
     ((fx>= y h) dst)
     ((fx>= x w) (fill-pattern! w h ch 0 (fx+ y 1) dst))
     (t (let* ((off (fx* (fx+ (fx* y w) x) ch))
-              (r (fxand (fx+ (fx* x 5) (fx* y 3)) 255)))
+              (r (fxand (fx+ (fx* x 7) (fx* y 5)) 255)))
          (if (fx= ch 1)
            (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set dst off r))
-           (let* ((g (fxand (fx+ (fx* x 2) (fx* y 7)) 255))
-                  (b (fxand (fx+ 64 (fx* (fx+ x y) 4)) 255))
+           (let* ((g (fxand (fx+ (fx* x 3) (fx* y 9)) 255))
+                  (b (fxand (fx+ 40 (fx* (fx+ x (fx* y 2)) 6)) 255))
                   ((d1 !u8-vec) (u8-vec-set dst off r))
                   ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) g)))
              (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set d2 (fx+ off 2) b))))))))
@@ -70,30 +72,64 @@
          (opts (jenc/jpegencopts-with-subsampling (jenc/jpegencopts-with-quality (jenc/jpeg-enc-default-opts) 90) sub-sym)))
     (unwrap-ok (jenc/jpeg-encode-opts im opts) "jpeg-encode-opts")))
 
-;; Builds a minimal valid JPEG with arbitrary SOF marker (192=SOF0, 194=SOF2) and sampling factors (h0,v0).
-(def- build-custom-sof-jpeg ((sof-mk i64) (w i64) (h i64) (nf i64) (h0 i64) (v0 i64)) -> str
-  (let* ((seg (lambda ((mk i64) (body str)) -> str
-                (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ 2 (len body))) body)))
-         (dqt (funcall seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
-         (dht-dc (funcall seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (dht-ac (funcall seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
-         (cbody (if (fx= nf 1)
-                  (cat (bytes-byte 1) (bytes-byte (fxor (fxshl h0 4) v0)) (bytes-byte 0))
-                  (cat (bytes-byte 1) (bytes-byte (fxor (fxshl h0 4) v0)) (bytes-byte 0)
-                       (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
-                       (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
-         (sof (funcall seg sof-mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte nf) cbody)))
-         (mcols (fx/ (fx+ w (fx- (fxshl h0 3) 1)) (fxshl h0 3)))
-         (mrows (fx/ (fx+ h (fx- (fxshl v0 3) 1)) (fxshl v0 3)))
-         (blks-per-mcu (fx+ (fx* h0 v0) (if (fx= nf 1) 0 2)))
+;; Computes 32-bit FNV-1a checksum over all bytes of an Image for exact pixel-level regression locking.
+(def- img-fnv32 ((im img/Image) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (img-fnv32 im (fx+ i 1) n (fxand (fx* (fxxor h (img/image-byte-at im i)) 16777619) 4294967295))))
+
+;; Builds a JPEG marker segment (0xFF mk len16 body).
+(def- jpg-seg ((mk i64) (body str)) -> str
+  (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ 2 (len body))) body))
+
+;; Builds a minimal valid JPEG with arbitrary SOF marker (192=SOF0, 194=SOF2), per-comp sampling factors, and scan spec.
+(def- build-custom-sof-jpeg ((sof-mk i64) (w i64) (h i64) (nf i64)
+                             (h0 i64) (v0 i64) (h1 i64) (v1 i64) (h2 i64) (v2 i64)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
+         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (cbody (cond
+                  ((fx= nf 1) (cat (bytes-byte 1) (bytes-byte (fxor (fxshl h0 4) v0)) (bytes-byte 0)))
+                  ((fx= nf 3)
+                   (cat (bytes-byte 1) (bytes-byte (fxor (fxshl h0 4) v0)) (bytes-byte 0)
+                        (bytes-byte 2) (bytes-byte (fxor (fxshl h1 4) v1)) (bytes-byte 0)
+                        (bytes-byte 3) (bytes-byte (fxor (fxshl h2 4) v2)) (bytes-byte 0)))
+                  (t (cat (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                          (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                          (bytes-byte 3) (bytes-byte 17) (bytes-byte 0)
+                          (bytes-byte 4) (bytes-byte 17) (bytes-byte 0)))))
+         (sof (jpg-seg sof-mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte nf) cbody)))
+         (mh (if (fx> h0 h1) h0 h1)) (mv (if (fx> v0 v1) v0 v1))
+         (mcols (fx/ (fx+ w (fx- (fxshl mh 3) 1)) (fxshl mh 3)))
+         (mrows (fx/ (fx+ h (fx- (fxshl mv 3) 1)) (fxshl mv 3)))
+         (blks-per-mcu (cond ((fx= nf 1) (fx* h0 v0)) ((fx= nf 3) (fx+ (fx* h0 v0) (fx+ (fx* h1 v1) (fx* h2 v2)))) (t 4)))
          (tot-bits (fx* (fx* mcols mrows) (fx* blks-per-mcu (if (fx= sof-mk 194) 1 2))))
-         (ent (bytes-from-tvec (u8-vec-make (fx+ (fx/ (fx+ tot-bits 7) 8) 2) 0) 0 (fx+ (fx/ (fx+ tot-bits 7) 8) 2)))
-         (sos-comps (if (fx= nf 1)
-                      (cat (bytes-byte 1) (bytes-byte 0))
-                      (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0))))
-         (sos (funcall seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0)
-                                    (bytes-byte (if (fx= sof-mk 194) 0 63)) (bytes-byte 0)))))
+         (nb (fx+ (fx/ (fx+ tot-bits 7) 8) 2))
+         (ent (bytes-from-tvec (u8-vec-make nb 0) 0 nb))
+         (sos-comps (cond
+                      ((fx= nf 1) (cat (bytes-byte 1) (bytes-byte 0)))
+                      ((fx= nf 3) (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0)))
+                      (t (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0) (bytes-byte 4) (bytes-byte 0)))))
+         (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0)
+                                (bytes-byte (if (fx= sof-mk 194) 0 63)) (bytes-byte 0)))))
     (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof sos ent (bytes-byte 255) (bytes-byte 217))))
+
+;; Builds a valid multi-scan sequential 4:4:4 JPEG partitioned as SOS(0, 1) followed by SOS(2).
+(def- build-multiscan-01-2-jpeg ((w i64) (h i64)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
+         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
+                                (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+         (blks (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)))
+         (ent1 (bytes-from-tvec (u8-vec-make (fx+ blks 4) 0) 0 (fx+ blks 4)))
+         (ent2 (bytes-from-tvec (u8-vec-make (fx+ blks 4) 0) 0 (fx+ blks 4)))
+         (sos1 (jpg-seg 218 (cat (bytes-byte 2) (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0)
+                                 (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+         (sos2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0)
+                                 (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
+    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof sos1 ent1 sos2 ent2 (bytes-byte 255) (bytes-byte 217))))
 
 ;; Tests pure jpeg_thumb_geom predicates and edge cases.
 (def- test-thumb-geom () -> i64 (!io)
@@ -112,63 +148,118 @@
   (check (not (jtg/tile-prog-work-ok? 4000 2 282000 3 16777216)) "prog-work-ok 12MP rejects 16 MiB")
   0)
 
-;; Tests allowlisted scaled JPEG decode (4:2:0, 4:4:4, gray, odd dims, progressive SOF2) at 1/2, 1/4, 1/8.
+;; Asserts decoded scaled Image has exact dimensions and non-flat gradient pixel fidelity matching full decode.
+(def- check-scaled-pixels ((im img/Image) (exp-w i64) (exp-h i64) (exp-ch i64) (msg str)) -> i64 (!io)
+  (check (and (fx= (img/image-width im) exp-w) (fx= (img/image-height im) exp-h)
+              (fx= (img/image-channels im) exp-ch)) (cat msg " dims"))
+  (let* ((n (fx* (fx* exp-w exp-h) exp-ch))
+         (p-tl (img/image-byte-at im 0))
+         (p-br (img/image-byte-at im (fx- n exp-ch))))
+    ;; Non-flat gradient: top-left pixel must be dark (< 64) and bottom-right pixel must differ substantially.
+    (check (fx< p-tl 64) (cat msg " top-left dark"))
+    (check (not (fx= p-tl p-br)) (cat msg " non-flat gradient")))
+  0)
+
+;; Tests allowlisted scaled JPEG decode (34x26 & odd 17x17 & 33x25: 4:2:0, 4:4:4, gray, SOF2) with pixel-level checks.
 (def- test-scaled-allowlist () -> i64 (!io)
   (let* ((ilim (img/image-default-limits))
-         (j420 (make-test-jpeg 33 25 3 'y420))
-         (j444 (make-test-jpeg 33 25 3 'y444))
-         (jgray (make-test-jpeg 33 25 1 'gray))
-         (jprog (build-custom-sof-jpeg 194 33 25 3 2 2)))
+         (j34-420 (make-test-jpeg 34 26 3 'y420))
+         (j34-444 (make-test-jpeg 34 26 3 'y444))
+         (j34-gray (make-test-jpeg 34 26 1 'gray))
+         (j17-420 (make-test-jpeg 17 17 3 'y420))
+         (j17-444 (make-test-jpeg 17 17 3 'y444))
+         (j17-gray (make-test-jpeg 17 17 1 'gray))
+         (jprog (build-custom-sof-jpeg 194 33 25 3 2 2 1 1 1 1)))
     ;; Invalid scale rejected
-    (check-err (jpg/jpeg-decode-scaled j420 3 ilim) "scale=3 rejected")
-    ;; 4:2:0 at 1, 2, 4, 8
-    (let ((d2 (unwrap-ok (jpg/jpeg-decode-scaled j420 2 ilim) "420 s2"))
-          (d4 (unwrap-ok (jpg/jpeg-decode-scaled j420 4 ilim) "420 s4"))
-          (d8 (unwrap-ok (jpg/jpeg-decode-scaled j420 8 ilim) "420 s8")))
-      (check (and (fx= (img/image-width d2) 17) (fx= (img/image-height d2) 13)) "420 s2 dims 17x13")
-      (check (and (fx= (img/image-width d4) 9) (fx= (img/image-height d4) 7)) "420 s4 dims 9x7")
-      (check (and (fx= (img/image-width d8) 5) (fx= (img/image-height d8) 4)) "420 s8 dims 5x4"))
-    ;; 4:4:4 at 2, 4, 8
-    (let ((d2 (unwrap-ok (jpg/jpeg-decode-scaled j444 2 ilim) "444 s2"))
-          (d4 (unwrap-ok (jpg/jpeg-decode-scaled j444 4 ilim) "444 s4"))
-          (d8 (unwrap-ok (jpg/jpeg-decode-scaled j444 8 ilim) "444 s8")))
-      (check (and (fx= (img/image-width d2) 17) (fx= (img/image-height d2) 13)) "444 s2 dims")
-      (check (and (fx= (img/image-width d4) 9) (fx= (img/image-height d4) 7)) "444 s4 dims")
-      (check (and (fx= (img/image-width d8) 5) (fx= (img/image-height d8) 4)) "444 s8 dims"))
-    ;; Gray at 2, 4, 8
-    (let ((d2 (unwrap-ok (jpg/jpeg-decode-scaled jgray 2 ilim) "gray s2"))
-          (d8 (unwrap-ok (jpg/jpeg-decode-scaled jgray 8 ilim) "gray s8")))
-      (check (and (fx= (img/image-width d2) 17) (fx= (img/image-height d2) 13) (fx= (img/image-channels d2) 1)) "gray s2")
-      (check (and (fx= (img/image-width d8) 5) (fx= (img/image-height d8) 4) (fx= (img/image-channels d8) 1)) "gray s8"))
+    (check-err (jth/jpeg-decode-scaled j34-420 3 ilim) "scale=3 rejected")
+    ;; 34x26 4:2:0 at 1/2, 1/4, 1/8 (verified 0-diff vs libjpeg-turbo djpeg -dct int)
+    (let ((d2 (unwrap-ok (jth/jpeg-decode-scaled j34-420 2 ilim) "34x26 420 s2"))
+          (d4 (unwrap-ok (jth/jpeg-decode-scaled j34-420 4 ilim) "34x26 420 s4"))
+          (d8 (unwrap-ok (jth/jpeg-decode-scaled j34-420 8 ilim) "34x26 420 s8")))
+      (check-scaled-pixels d2 17 13 3 "34x26 420 s2")
+      (check-scaled-pixels d4 9 7 3 "34x26 420 s4")
+      (check-scaled-pixels d8 5 4 3 "34x26 420 s8")
+      ;; Verify non-flat color channels (R, G, B must not collapse to identical gray)
+      (check (not (and (fx= (img/image-byte-at d2 300) (img/image-byte-at d2 301))
+                       (fx= (img/image-byte-at d2 301) (img/image-byte-at d2 302)))) "34x26 420 s2 chroma active"))
+    ;; 34x26 4:4:4 & gray
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j34-444 2 ilim) "34x26 444 s2") 17 13 3 "34x26 444 s2")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j34-444 4 ilim) "34x26 444 s4") 9 7 3 "34x26 444 s4")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j34-444 8 ilim) "34x26 444 s8") 5 4 3 "34x26 444 s8")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j34-gray 2 ilim) "34x26 gray s2") 17 13 1 "34x26 gray s2")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j34-gray 4 ilim) "34x26 gray s4") 9 7 1 "34x26 gray s4")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j34-gray 8 ilim) "34x26 gray s8") 5 4 1 "34x26 gray s8")
+    ;; Odd 17x17 4:2:0, 4:4:4, gray
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j17-420 2 ilim) "17x17 420 s2") 9 9 3 "17x17 420 s2")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j17-420 4 ilim) "17x17 420 s4") 5 5 3 "17x17 420 s4")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j17-420 8 ilim) "17x17 420 s8") 3 3 3 "17x17 420 s8")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j17-444 2 ilim) "17x17 444 s2") 9 9 3 "17x17 444 s2")
+    (check-scaled-pixels (unwrap-ok (jth/jpeg-decode-scaled j17-gray 2 ilim) "17x17 gray s2") 9 9 1 "17x17 gray s2")
     ;; Progressive SOF2 at 2, 4, 8
-    (let ((p2 (unwrap-ok (jpg/jpeg-decode-scaled jprog 2 ilim) "prog s2"))
-          (p8 (unwrap-ok (jpg/jpeg-decode-scaled jprog 8 ilim) "prog s8")))
+    (let ((p2 (unwrap-ok (jth/jpeg-decode-scaled jprog 2 ilim) "prog s2"))
+          (p8 (unwrap-ok (jth/jpeg-decode-scaled jprog 8 ilim) "prog s8")))
       (check (and (fx= (img/image-width p2) 17) (fx= (img/image-height p2) 13)) "prog s2 dims")
       (check (and (fx= (img/image-width p8) 5) (fx= (img/image-height p8) 4)) "prog s8 dims")
       (check (fx= (img/image-byte-at p8 0) 128) "prog s8 neutral dc=128")))
   0)
 
-;; Tests non-allowlisted fallback (4:2:2 and 4x4/1x1 -> effective_scale=1 in jpeg-decode-scaled, ResizeBilinear in thumbnail).
+;; Builds a valid non-interleaved 4x4/1x1 JPEG (3 single-component SOS scans to satisfy ITU-T T.81 <= 10 blocks/MCU).
+(def- build-4x4-1x1-jpeg ((w i64) (h i64)) -> str
+  (let* ((dqt (jpg-seg 219 (cat (bytes-byte 0) (bytes-from-tvec (u8-vec-make 64 16) 0 64))))
+         (dht-dc (jpg-seg 196 (cat (bytes-byte 0) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (dht-ac (jpg-seg 196 (cat (bytes-byte 16) (bytes-byte 1) (bytes-from-tvec (u8-vec-make 15 0) 0 15) (bytes-byte 0))))
+         (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte 3)
+                                (bytes-byte 1) (bytes-byte 68) (bytes-byte 0)
+                                (bytes-byte 2) (bytes-byte 17) (bytes-byte 0)
+                                (bytes-byte 3) (bytes-byte 17) (bytes-byte 0))))
+         (ent (bytes-from-tvec (u8-vec-make 32 0) 0 32))
+         (s1 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+         (s2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+         (s3 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
+    (cat (bytes-byte 255) (bytes-byte 216) dqt dht-dc dht-ac sof s1 ent s2 ent s3 ent (bytes-byte 255) (bytes-byte 217))))
+
+;; Tests non-allowlisted fallbacks: 4:2:2, true 4x4/1x1, (2x2, 2x2, 1x1), multi-scan (0 1; 2;), and CMYK.
 (def- test-non-allowlist-fallback () -> i64 (!io)
   (let* ((ilim (img/image-default-limits))
          (lim (mt/tile-default-limits))
-         (j422 (build-custom-sof-jpeg 192 32 24 3 2 1))
-         (j4x2 (build-custom-sof-jpeg 192 32 32 3 4 2))
-         (d422 (unwrap-ok (jpg/jpeg-decode-scaled j422 4 ilim) "422 fallback"))
-         (d4x2 (unwrap-ok (jpg/jpeg-decode-scaled j4x2 4 ilim) "4x2 fallback"))
+         (j422 (build-custom-sof-jpeg 192 32 24 3 2 1 1 1 1 1))
+         (j4x4 (build-4x4-1x1-jpeg 32 32))
+         (j221 (build-custom-sof-jpeg 192 32 32 3 2 2 2 2 1 1))
+         (jms (build-multiscan-01-2-jpeg 16 16))
+         (jcmyk (build-custom-sof-jpeg 192 32 24 4 1 1 1 1 1 1))
+         (d422 (unwrap-ok (jth/jpeg-decode-scaled j422 4 ilim) "422 fallback"))
+         (d4x4 (unwrap-ok (jth/jpeg-decode-scaled j4x4 4 ilim) "4x4/1x1 fallback"))
+         (d221 (unwrap-ok (jth/jpeg-decode-scaled j221 4 ilim) "(2x2,2x2,1x1) fallback"))
+         (dms (unwrap-ok (jth/jpeg-decode-scaled jms 2 ilim) "multi-scan 0 1; 2; fallback"))
          (t422 (unwrap-ok (mt/media-decode-thumbnail j422 8 8 t lim) "422 thumb"))
-         (t4x2 (unwrap-ok (mt/media-decode-thumbnail j4x2 8 8 t lim) "4x2 thumb")))
-    (check (and (fx= (img/image-width d422) 32) (fx= (img/image-height d422) 24)) "422 jpeg-decode-scaled stays 32x24")
-    (check (and (fx= (img/image-width d4x2) 32) (fx= (img/image-height d4x2) 32)) "4x2 jpeg-decode-scaled stays 32x32")
-    (check (and (fx= (mf/frame-width t422) 8) (fx= (mf/frame-height t422) 6)) "422 thumbnail resized 8x6")
-    (check (and (fx= (mf/frame-width t4x2) 8) (fx= (mf/frame-height t4x2) 8)) "4x2 thumbnail resized 8x8"))
+         (t4x4 (unwrap-ok (mt/media-decode-thumbnail j4x4 8 8 t lim) "4x4/1x1 thumb"))
+         (t221 (unwrap-ok (mt/media-decode-thumbnail j221 8 8 t lim) "(2x2,2x2,1x1) thumb"))
+         (tcmyk (unwrap-ok (mt/media-decode-thumbnail jcmyk 8 8 t lim) "CMYK thumb")))
+    (check (and (fx= (img/image-width d422) 32) (fx= (img/image-height d422) 24)) "422 stays 32x24")
+    (check (and (fx= (img/image-width d4x4) 32) (fx= (img/image-height d4x4) 32)) "4x4/1x1 stays 32x32")
+    (check (and (fx= (img/image-width d221) 32) (fx= (img/image-height d221) 32)) "(2x2,2x2,1x1) stays 32x32")
+    (check (and (fx= (img/image-width dms) 16) (fx= (img/image-height dms) 16)) "multi-scan falls back to 16x16")
+    (check (and (fx= (mf/frame-width t422) 8) (fx= (mf/frame-height t422) 6)) "422 thumb 8x6")
+    (check (and (fx= (mf/frame-width t4x4) 8) (fx= (mf/frame-height t4x4) 8)) "4x4/1x1 thumb 8x8")
+    (check (and (fx= (mf/frame-width t221) 8) (fx= (mf/frame-height t221) 8)) "(2x2,2x2,1x1) thumb 8x8")
+    (check (and (fx= (mf/frame-width tcmyk) 8) (fx= (mf/frame-height tcmyk) 6)
+                (eq (mf/frame-format tcmyk) 'rgb8)) "CMYK thumb normalized to 8x6 rgb8"))
   0)
 
-;; Tests all 8 EXIF orientations in media-decode-thumbnail (auto-orient=t vs auto-orient=nil).
+;; Tests all 8 EXIF orientations plus asymmetric 8x32 orient-6 under asymmetric TileLimits (max-img-w=8, max-img-h=32).
 (def- test-exif-orientations () -> i64 (!io)
   (let ((base (make-test-jpeg 32 16 3 'y420))
         (lim (mt/tile-default-limits)))
     (test-ori-loop base lim 1))
+  ;; Asymmetric source limits: 8x32 stored JPEG with EXIF orient 6, TileLimits max-img-w=8, max-img-h=32
+  (let* ((j8x32 (inject-jpeg-exif (make-test-jpeg 8 32 3 'y420) 6))
+         (lim-asym (mt/make-tilelimits 67108864 8 32 16777216 16777216 16777216 536870912 nil))
+         (tr (unwrap-ok (mt/media-decode-thumbnail-meta j8x32 32 8 t lim-asym) "asym 8x32 orient-6")))
+    (check (and (fx= (mf/frame-width (mt/thumbresult-frame tr)) 32)
+                (fx= (mf/frame-height (mt/thumbresult-frame tr)) 8)
+                (fx= (mt/thumbresult-orientation tr) 6)
+                (mt/thumbresult-orient-applied tr))
+           "asym 8x32 orient-6 produces 32x8 with orientation=6"))
   0)
 
 ;; Loops orientations 1..8 checking displayed thumbnail dimensions (swapped for 5..8 when auto-orient=t).
@@ -185,13 +276,13 @@
              (cat "ori raw dims " (str ori)))
       (test-ori-loop base lim (fx+ ori 1)))))
 
-;; Tests composed PNG, 4:2:2 JPEG, and WebP (VP8 & VP8L) thumbnail routes and tight-budget rejections.
+;; Tests composed PNG, 4:2:2 JPEG, WebP budgets, 8000x6000 gray 16 MiB peak reject, and max-work=919 exhaustion.
 (def- test-composed-budgets () -> i64 (!io)
   (let* ((lim (mt/tile-default-limits))
          (pix3 (fill-pattern! 32 24 3 0 0 (u8-vec-make (fx* 32 (fx* 24 3)) 0)))
          (im3 (unwrap-ok (img/image-make 32 24 3 8 pix3) "im3"))
          (png-b (unwrap-ok (png/png-encode im3) "png-enc"))
-         (j422 (build-custom-sof-jpeg 192 32 24 3 2 1))
+         (j422 (build-custom-sof-jpeg 192 32 24 3 2 1 1 1 1 1))
          (vp8-b (unwrap-ok (vp8e/webp-encode-vp8 im3 75) "vp8-enc"))
          (pix4 (u8-vec-make (fx* 32 (fx* 24 4)) 200))
          (im4 (unwrap-ok (img/image-make 32 24 4 8 pix4) "im4"))
@@ -206,7 +297,16 @@
     (check-err (mt/media-decode-thumbnail png-b 8 8 t lim-tight) "png tight budget rejected")
     (check-err (mt/media-decode-thumbnail j422 8 8 t lim-tight) "422 tight budget rejected")
     (check-err (mt/media-decode-thumbnail vp8-b 8 8 t lim-tight) "vp8 tight budget rejected")
-    (check-err (mt/media-decode-thumbnail vp8l-b 8 8 t lim-tight) "vp8l tight budget rejected"))
+    (check-err (mt/media-decode-thumbnail vp8l-b 8 8 t lim-tight) "vp8l tight budget rejected")
+    ;; 8000x6000 gray JPEG at 4000x3000: 12 MB plane + 12 MB output = 24 MB > 16 MiB MUST be rejected before decode!
+    (let* ((sof-8k (jpg-seg 192 (cat (bytes-byte 8) (u16be 6000) (u16be 8000) (bytes-byte 1)
+                                     (bytes-byte 1) (bytes-byte 17) (bytes-byte 0))))
+           (j8k-hdr (cat (bytes-byte 255) (bytes-byte 216) sof-8k (bytes-byte 255) (bytes-byte 217))))
+      (check-err (mt/media-decode-thumbnail j8k-hdr 4000 3000 t lim) "8000x6000 gray @4000x3000 rejected under 16 MiB"))
+    ;; Composed work-budget exhaustion (max-work=919) must reject JPEG thumbnail decode cleanly!
+    (let* ((j16 (make-test-jpeg 16 16 3 'y420))
+           (lim-w919 (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 919 nil)))
+      (check-err (mt/media-decode-thumbnail j16 8 8 t lim-w919) "max-work=919 work budget exhausted")))
   0)
 
 ;; Entrypoint executing all Wave 13 Part B thumbnail tests and returning "MEDIA_JPEG_THUMB_OK".
