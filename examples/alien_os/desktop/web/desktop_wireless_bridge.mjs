@@ -99,8 +99,10 @@ export class AlienWirelessBridge {
 }
 
 // CSP-clean DOM panel (zero innerHTML) for mounting inside AlienOS Desktop Inspector window.
-export function mountWirelessLabPanel(container, bridge) {
+export function mountWirelessLabPanel(container, bridge, opts = {}) {
   const doc = container.ownerDocument;
+  const fenced = () => (typeof opts.isFenced === 'function' ? Boolean(opts.isFenced()) : false);
+  const notify = () => { if (typeof opts.onUpdate === 'function') opts.onUpdate(); };
   const wrap = doc.createElement('div');
   const status = doc.createElement('div');
   status.textContent = 'Wireless Lab idle (lazy-loads 0-import wireless_lab.wasm on click)';
@@ -113,13 +115,19 @@ export function mountWirelessLabPanel(container, bridge) {
     b.type = 'button';
     b.textContent = s.label;
     b.addEventListener('click', async () => {
+      if (fenced()) return;
       try {
         const res = await bridge.runScenario(s.id, 0);
+        if (fenced()) return;
         status.textContent = `${s.label}: ${res.ok ? 'PASS' : 'REJECT'} | RFKILL=${res.rfkillLatched ? 'DEAD' : 'CLEAR'}`;
         out.textContent = JSON.stringify(res.report, null, 2);
       } catch (err) {
-        status.textContent = `Load error (click to retry): ${err.message}`;
-        out.textContent = JSON.stringify({ error: String(err) }, null, 2);
+        if (!fenced()) {
+          status.textContent = `Load error (click to retry): ${err.message}`;
+          out.textContent = JSON.stringify({ error: String(err) }, null, 2);
+        }
+      } finally {
+        notify();
       }
     });
     btnRow.appendChild(b);
@@ -129,13 +137,19 @@ export function mountWirelessLabPanel(container, bridge) {
   rfb.type = 'button';
   rfb.textContent = 'Latch One-Way RFKILL';
   rfb.addEventListener('click', async () => {
+    if (fenced()) return;
     try {
       const res = await bridge.latchRfkill();
+      if (fenced()) return;
       status.textContent = `RFKILL: ${res.rfkillLatched ? 'GATE_DEAD (sticky until reboot)' : 'CLEAR'}`;
       out.textContent = JSON.stringify(res.report, null, 2);
     } catch (err) {
-      status.textContent = `Load error (click to retry): ${err.message}`;
-      out.textContent = JSON.stringify({ error: String(err) }, null, 2);
+      if (!fenced()) {
+        status.textContent = `Load error (click to retry): ${err.message}`;
+        out.textContent = JSON.stringify({ error: String(err) }, null, 2);
+      }
+    } finally {
+      notify();
     }
   });
   btnRow.appendChild(rfb);
