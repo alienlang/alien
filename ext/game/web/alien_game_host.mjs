@@ -4,11 +4,13 @@ import {
   AlienAudio, FramePacer,
   encodeAgmpShareUrl, decodeAgmpFromLocation,
   encodeReplayShareUrl, decodeReplayFromLocation,
+  pollGamepadMask, prefersReducedMotion,
 } from './game_share.mjs';
 export {
   renderAgdlToCanvas2D, AlienAudio, FramePacer,
   encodeAgmpShareUrl, decodeAgmpFromLocation,
   encodeReplayShareUrl, decodeReplayFromLocation,
+  pollGamepadMask, prefersReducedMotion,
 };
 
 export const AG_ABI_VERSION = 1;
