@@ -1753,8 +1753,11 @@
                (arg (xa-dwc-pk-arg pk))
                (cfa1 (xa-dwc-step-ev (car in) pk kind (cdr evs) all fnlen nil))
                (bit (xa-dw-x64-ffi-bit arg))
+               (exp-sp (cond ((fx= arg 3) 16) ((fx= arg 12) 32) ((fx= arg 13) 40) ((fx= arg 14) 48) ((fx= arg 15) 56) (t -1)))
                (cm1 (cond
-                      ((and (fx= kind 1) (fx>= p pro) (fx< p (fx+ pro 10)) (not (fx= bit 0))) (fxor (cdr in) bit))
+                      ((and (fx= kind 1) (fx>= p pro) (fx< p (fx+ pro 10)) (not (fx= bit 0))
+                            (fx= (xa-dwc-st-sp cfa1) exp-sp))
+                       (fxor (cdr in) bit))
                       ((and (fx= kind 2) (not (fx= bit 0))) (fxand (cdr in) (fxxor bit 31)))
                       (t (cdr in))))
                (out (cons cfa1 cm1))
