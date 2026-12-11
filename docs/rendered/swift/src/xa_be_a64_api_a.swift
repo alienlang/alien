@@ -1348,8 +1348,10 @@ func xaBeA64RcsUsesFpSpLrP(_ ins: Any?) -> Any? {
             nth(3, ins) >= 29)
     case "stp-d-off", "ldp-d-off", "stp-q-off", "ldp-q-off":
         return nth(3, ins) >= 29
-    case "movz", "movk", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "ccmp-i", "tst-bm", "tst-bm0", "br", "blr", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s":
+    case "movz", "movk", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "ccmp-i", "tst-bm", "tst-bm0", "br", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s":
         return (nth(1, ins) == 29 || nth(1, ins) == 30)
+    case "blr":
+        return true
     case "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "cmp-r", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "adr-str-x":
         return (nth(1, ins) == 29 || nth(1, ins) == 30 || nth(2, ins) == 29 || nth(2, ins) == 30)
     case "fmov-dx", "fmov-sx", "scvtf-dx":
@@ -1418,6 +1420,12 @@ func xaBeA64RcsCanStripFrameP(_ xs: Any?, _ seenPro: Any?) -> Any? {
             pairp(xs.1) &&
             nth(1, xs) == ["ldp-post", 29, 30, 31, 2]) {
             return xaBeA64RcsCanStripFrameP(xs.1.1, true)
+        } else if ins.0 == "bl" {
+            if (xaBeA64PeepNoreturnTrapP(nth(1, ins)) != nil && pairp(xs.1) && xs.1.0.0 == "brk") {
+                return xaBeA64RcsCanStripFrameP(xs.1, seenPro)
+            } else {
+                return nil
+            }
         } else if xaBeA64RcsUsesFpSpLrP(ins) != nil {
             return nil
         } else {

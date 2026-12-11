@@ -1543,8 +1543,11 @@ fun xaBeA64RcsUsesFpSpLrP(ins: Any?): Any? {
         "stp-d-off", "ldp-d-off", "stp-q-off", "ldp-q-off" -> {
             return nth(3L, ins) >= 29L
         }
-        "movz", "movk", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "ccmp-i", "tst-bm", "tst-bm0", "br", "blr", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s" -> {
+        "movz", "movk", "movn", "adr-lbl", "adr-lbl-add", "adr-ldr-x", "cset", "cbz", "cbnz", "cbz-far", "cbnz-far", "tbz", "tbnz", "tbz-far", "tbnz-far", "cmp-i", "cmn-i", "cmp-i12", "cmn-i12", "ccmp-i", "tst-bm", "tst-bm0", "br", "fmov-xd", "fmov-xs", "fcvtzs-xd", "v-umov-b", "v-umov-h", "v-umov-s", "v-umov-d", "v-smov-b", "v-smov-h", "v-smov-s" -> {
             return (nth(1L, ins) == 29L || nth(1L, ins) == 30L)
+        }
+        "blr" -> {
+            return true
         }
         "mvn-r", "neg-r", "clz", "rbit", "rev", "rev32", "ror-i32", "ror-i64", "and-bm", "and-bm0", "orr-bm", "orr-bm0", "eor-bm", "eor-bm0", "ubfm", "sbfm", "cmp-r", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "adr-str-x" -> {
             return (nth(1L, ins) == 29L || nth(1L, ins) == 30L || nth(2L, ins) == 29L || nth(2L, ins) == 30L)
@@ -1631,6 +1634,15 @@ fun xaBeA64RcsCanStripFrameP(xs: Any?, seenPro: Any?): Any? {
                 pairp(xs.second) &&
                 nth(1L, xs) == listOf("ldp-post", 29L, 30L, 31L, 2L)) -> {
                 return xaBeA64RcsCanStripFrameP(xs.second.second, true)
+            }
+            ins.first == "bl" -> {
+                if (xaBeA64PeepNoreturnTrapP(nth(1L, ins)) != null &&
+                    pairp(xs.second) &&
+                    xs.second.first.first == "brk") {
+                    return xaBeA64RcsCanStripFrameP(xs.second, seenPro)
+                } else {
+                    return null
+                }
             }
             xaBeA64RcsUsesFpSpLrP(ins) != null -> {
                 return null
