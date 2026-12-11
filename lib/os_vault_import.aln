@@ -12,7 +12,6 @@
   (import crypto :as cr)
   (import crypto_safe :as cs)
   (import argon2 :as a2)
-  (import webauth :as wa)
   (import os_vault_ui_abi :as ui)
   (import os_vault_abi :as abi)
 
@@ -51,13 +50,8 @@
       ((res/Err e) (res/Err (cat "ERR_RNG: " e)))
       ((res/Ok b) (if (fx= (len b) n) (res/Ok b) (res/Err (cat "ERR_RNG: short read for " lbl))))))
 
-  (def- u32-le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))))
-
-  (def- u32-at ((b str) (pos i64)) -> i64
-    (fxor (byte b pos) (fxor (fxshl (byte b (fx+ pos 1)) 8)
-                             (fxor (fxshl (byte b (fx+ pos 2)) 16) (fxshl (byte b (fx+ pos 3)) 24)))))
+  (def- u32-le ((v i64)) -> str (bytes-u32 v))
+  (def- u32-at ((b str) (pos i64)) -> i64 (bytes-u32-at b pos))
 
   (def- ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
   (def- trim-l ((s str) (i i64) (n i64)) -> i64
@@ -90,6 +84,27 @@
           ((and (fx>= c 97) (fx<= c 122)) (fx- c 97))
           ((and (fx>= c 50) (fx<= c 55)) (fx+ 26 (fx- c 50)))
           (t -1)))
+
+  ;; Strict RFC 4648 Base32 decoder for arbitrary-length normalized Base32 (no '=' padding, zero trailing pad bits).
+  (def- b32-dec-any-loop ((s str) (i i64) (n i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx>= bits 8)
+       (let* ((nb (fx- bits 8))
+              (nbuf (if (fx= nb 0) 0 (fxand buf (fx- (fxshl 1 nb) 1)))))
+         (b32-dec-any-loop s i n nbuf nb (strbuf-push-byte! sb (fxand (fxshr buf nb) 255)))))
+      ((fx< i n)
+       (let ((v (b32-val (byte s i))))
+         (if (fx< v 0) (res/Err "invalid Base32 character")
+           (b32-dec-any-loop s (fx+ i 1) n (fxor (fxshl buf 5) v) (fx+ bits 5) sb))))
+      ((and (fx> bits 0) (not (fx= (fxand buf (fx- (fxshl 1 bits) 1)) 0)))
+       (res/Err "non-zero Base32 trailing pad bits"))
+      (t (res/Ok (strbuf-to-str sb)))))
+
+  (def- b32-dec-any ((s str)) -> (res/Result str str)
+    (let ((n (len s)) (rem (fxmod (len s) 8)))
+      (if (or (fx= n 0) (fx= rem 1) (fx= rem 3) (fx= rem 6))
+        (res/Err "invalid Base32 length")
+        (b32-dec-any-loop s 0 n 0 0 (strbuf-new (fx/ (fx* n 5) 8))))))
 
   ;; Base32 decoder for 52 chars -> 32 bytes with explicit masking (V2O-06) + zero trailing pad enforcement!
   (def- b32-dec-52-loop ((s str) (i i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
@@ -239,7 +254,7 @@
                       (match (abi/vlt-base32-normalize sec-raw)
                         ((res/Err e) (res/Err e))
                         ((res/Ok norm-b32)
-                         (match (wa/base32-decode norm-b32)
+                         (match (b32-dec-any norm-b32)
                            ((res/Err e) (res/Err (cat "ERR_ARG: " e)))
                            ((res/Ok seed-bytes)
                             (if (or (fx< (len seed-bytes) 16) (fx> (len seed-bytes) 64))
