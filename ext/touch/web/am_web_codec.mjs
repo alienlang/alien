@@ -10,8 +10,8 @@ export const effAdmitted = AM.amProfileEffectAdmitted;
 export const capMask = AM.amProfileCapMask;
 export const evBindable = (p, k) => AM.amProfileEventBindable(p, p > 1 ? 12 : 0, k);
 const R = { 3: [16, 4096], 4: [100, 900], 5: [0, Q4MAX], 6: [0, Q4MAX], 8: [0, 255], 10: [0, 1], 11: [0, 1], 12: [0, 1],
-14: [0, 65535], 15: [0, 2], 17: [0, Q4MAX], 23: [16, 4096], 24: [Q4MIN, Q4MAX], 25: [Q4MIN, Q4MAX], 26: [-5760, 5760],
-27: [0, 10000], 28: [0, 3], 29: [0, 2], 30: [0, 4], 31: [0, 4], 32: [0, 1] };
+14: [0, 65535], 15: [0, 2], 17: [0, Q4MAX], 19: [0, 256], 20: [0, 1], 21: [0, 2], 22: [0, 7], 23: [16, 4096],
+24: [Q4MIN, Q4MAX], 25: [Q4MIN, Q4MAX], 26: [-5760, 5760], 27: [0, 10000], 28: [0, 3], 29: [0, 2], 30: [0, 4], 31: [0, 4], 32: [0, 1] };
 export const propValid = (p, id, v) => propIsI32(p, id) && isI32(v) && (!R[id] || (v >= R[id][0] && v <= R[id][1]));
 export const isKindId = (s) => typeof s === "string" && /^[a-z0-9._-]{1,64}$/.test(s);
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
