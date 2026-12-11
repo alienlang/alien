@@ -60,6 +60,8 @@
     ((equal name "secret-slot-aead-open") (list 5 "rt_b_secret_slot_aead_open" "rt_clo_secret_slot_aead_open"))
     ((equal name "secret-slot-aead-seal-into") (list 7 "rt_b_secret_slot_aead_seal_into" "rt_clo_secret_slot_aead_seal_into"))
     ((equal name "secret-slot-aead-open-into") (list 7 "rt_b_secret_slot_aead_open_into" "rt_clo_secret_slot_aead_open_into"))
+    ((equal name "secret-slot-tls13-seal") (list 5 "rt_b_secret_slot_tls13_seal" "rt_clo_secret_slot_tls13_seal"))
+    ((equal name "secret-slot-tls13-open") (list 4 "rt_b_secret_slot_tls13_open" "rt_clo_secret_slot_tls13_open"))
     ((equal name "secret-slot-hmac-into") (list 3 "rt_b_secret_slot_hmac_into" "rt_clo_secret_slot_hmac_into"))
     ((equal name "secret-slot-hkdf-expand") (list 4 "rt_b_secret_slot_hkdf_expand" "rt_clo_secret_slot_hkdf_expand"))
     ((equal name "secret-slot-hkdf-iv12") (list 3 "rt_b_secret_slot_hkdf_iv12" "rt_clo_secret_slot_hkdf_iv12"))
@@ -216,7 +218,7 @@
     ((and (equal argc 1) (xa-str-in hn "secret-slot-from-bytes" "secret-slot-random" "secret-slot-len")) 1)
     ((and (equal argc 2) (equal hn "secret-slot-concat")) 1)
     ((and (equal argc 3) (equal hn "secret-slot-slice")) 1)
-    ((and (equal argc 5) (equal hn "secret-slot-aead-seal")) "str")
+    ((and (equal argc 5) (xa-str-in hn "secret-slot-aead-seal" "secret-slot-tls13-seal")) "str")
     ((and (equal argc 7) (equal hn "secret-slot-aead-seal-into")) "u8-vec")
     ((and (equal argc 7) (equal hn "secret-slot-aead-open-into")) "opt:u8-vec")
     ((and (equal argc 7) (equal hn "i32-vec-argon2-fill-block")) "i32-vec")
@@ -262,6 +264,8 @@
     ((and (equal argc 2) (equal hn "secret-slot-concat")) 1)
     ((and (equal argc 3) (equal hn "secret-slot-slice")) 1)
     ((and (equal argc 5) (xa-str-in hn "secret-slot-aead-seal" "secret-slot-aead-open")) (if (fx< idx 2) 1 "str"))
+    ((and (equal argc 5) (equal hn "secret-slot-tls13-seal")) (if (fx< idx 4) 1 "str"))
+    ((and (equal argc 4) (equal hn "secret-slot-tls13-open")) (if (fx< idx 3) 1 "str"))
     ((and (equal argc 7) (xa-str-in hn "secret-slot-aead-seal-into" "secret-slot-aead-open-into"))
      (cond ((or (equal idx 0) (equal idx 5)) "u8-vec") ((or (equal idx 3) (equal idx 4)) "str") (t 1)))
     ((and (equal argc 7) (equal hn "i32-vec-argon2-fill-block"))
@@ -323,7 +327,7 @@
                     "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes256_gcm_seal"
                     "rt_b_bytes_aes128_gcm_seal_iv" "rt_b_bytes_aes256_gcm_seal_iv"
                     "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_aes256_gcm_siv_seal"
-                    "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_aes128_ecb" "rt_b_secret_slot_hkdf_iv12"
+                    "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_tls13_seal" "rt_b_secret_slot_aes128_ecb" "rt_b_secret_slot_hkdf_iv12"
                     "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str"
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
                     "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_sha1" "rt_b_bytes_hmac_sha1"
@@ -447,6 +451,7 @@
 ;; u8-vec-copy, and R4 5-arg hardware leaves.
 (def xa-word-rt-arity5-p (rtn)
   (xa-str-in rtn "rt_b_bytes_blake2b_param" "rt_b_bytes_sha256_from_midstate" "rt_b_secret_slot_aead_seal" "rt_b_secret_slot_aead_open"
+             "rt_b_secret_slot_tls13_seal"
              "rt_b_u8_vec_copy" "rt_fbip_u8_vec_copy" "rt_b_u8_vec_eq_range"
              "rt_keccak1x_absorb_avx512" "rt_r4_swizzle4_hw" "rt_r4_macc_u8_hw"))
 
@@ -481,7 +486,7 @@
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open"
              "rt_b_bytes_aes256_gcm_siv_seal" "rt_b_bytes_aes256_gcm_siv_open"
              "rt_ext_bytes_crc32c" "rt_ext_bytes_cmp_str_range"
-             "rt_b_secret_slot_hkdf_expand" "rt_b_bytes_keccak_sponge"
+             "rt_b_secret_slot_hkdf_expand" "rt_b_secret_slot_tls13_open" "rt_b_bytes_keccak_sponge"
              "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
              "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
              "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
