@@ -1,0 +1,101 @@
+;;; examples/alien_os/bpk_opfs_wasm.aln -- Standalone T3-Wasm OPFS + WebCrypto AOSKW1 Envelope Module (M5c)
+;;;
+;;; Strictly separate from examples/alien_os/bpk_wasm.aln (0 B added to v1 Stage 1, T0, T1, T2-noTPM, or bpk_wasm).
+;;; Compiles to wasm32-web (--target wasm32-web --lib -O2 --wasm-compact --wasm-strip) linking ONLY result and
+;;; os_wasm_opfs_env (transitively os_sys + crypto_safe). Host wraps the 32-byte per-origin seed with a
+;;; non-extractable WebCrypto AES-GCM CryptoKey persisted in IndexedDB, performs atomic temp-swap persistence in
+;;; OPFS under navigator.locks, and calls into this Wasm module for AOSKW1 sealing/opening.
+
+(import result :as res)
+(import os_wasm_opfs_env :as opfs)
+
+;; Read non-null host byte span [ptr, ptr+n) capped to [min-n, max-n], returning nil on bounds/null violation.
+(def- read-host-span ((ptr any) (n i64) (min-n i64) (max-n i64)) -> (? str) !ffi
+  (cond
+    ((or (fx< n min-n) (fx> n max-n)) nil)
+    ((fx= n 0) "")
+    ((ffi-ptr-null? ptr) nil)
+    (t (ffi-read-str ptr n))))
+
+;; Initialize OPFS envelope session from unwrapped 32-byte WebCrypto seed, origin, and store_id.
+;; Always clears any stale session state before validating inputs; returns 1 on success, 0 on failure.
+(def opfs-wasm-init ((seed-ptr any) (seed-len i64) (orig-ptr any) (orig-len i64) (store-ptr any) (store-len i64))
+    -> i64 !ffi
+  (progn
+    (ffi-state-set nil)
+    (let ((seed (read-host-span seed-ptr seed-len 32 32))
+          (orig (read-host-span orig-ptr orig-len 1 1024))
+          (sid (read-host-span store-ptr store-len 1 256)))
+      (if (or (null seed) (null orig) (null sid))
+          0
+        (let ((kr (opfs/opfs-derive-key seed orig sid)))
+          (if (res/err-p kr)
+              0
+            (progn
+              (ffi-state-set (vec (res/ok-val kr) orig sid -1))
+              1)))))))
+
+;; Seal plaintext into a canonical AOSKW1 envelope with compare-and-commit generation advance (new_gen == prev_gen + 1).
+;; Returns written wire byte length (>= 44), or -1 on uninitialized state, invalid bounds, stale gen, or small out_cap.
+(def opfs-wasm-seal ((prev-gen i64) (new-gen i64) (nonce-ptr any) (nonce-len i64) (pt-ptr any) (pt-len i64)
+                     (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (vecp st)) (fx< (len st) 4) (fx< out-cap 44) (fx> out-cap 131072) (ffi-ptr-null? out-ptr))
+        -1
+      (let ((nonce (read-host-span nonce-ptr nonce-len 12 12))
+            (pt (read-host-span pt-ptr pt-len 0 65536)))
+        (if (or (null nonce) (null pt))
+            -1
+          (let ((sr (opfs/opfs-seal-envelope (at st 0) (at st 1) (at st 2) prev-gen new-gen nonce pt)))
+            (if (res/err-p sr)
+                -1
+              (let* ((wire (res/ok-val sr))
+                     (wn (len wire)))
+                (if (fx> wn out-cap)
+                    -1
+                  (progn (ffi-write-bytes out-ptr out-cap wire) wn))))))))))
+
+;; Open and authenticate an AOSKW1 envelope verifying exact 52-bit wire gen >= max(1, min_gen) and trust_model AAD.
+;; Invalidates last_gen to -1 BEFORE any fallible check or memory read; publishes authenticated gen only on full success.
+(def opfs-wasm-open ((min-gen i64) (wire-ptr any) (wire-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (vecp st)) (fx< (len st) 4))
+        -1
+      (progn
+        (ffi-state-set (vec (at st 0) (at st 1) (at st 2) -1))
+        (if (or (fx< out-cap 0) (fx> out-cap 131072) (and (fx> out-cap 0) (ffi-ptr-null? out-ptr)))
+            -1
+          (let ((wire (read-host-span wire-ptr wire-len 44 65580)))
+            (if (null wire)
+                -1
+              (let ((or1 (opfs/opfs-open-envelope (at st 0) (at st 1) (at st 2) min-gen wire)))
+                (if (res/err-p or1)
+                    -1
+                  (let* ((env (res/ok-val or1))
+                         (pt (opfs/opfsenvelope-plaintext env))
+                         (pn (len pt)))
+                    (if (fx> pn out-cap)
+                        -1
+                      (progn
+                        (if (fx> pn 0) (ffi-write-bytes out-ptr out-cap pt) nil)
+                        (ffi-state-set (vec (at st 0) (at st 1) (at st 2) (opfs/opfsenvelope-gen env)))
+                        pn))))))))))))
+
+;; Return the authenticated generation from the most recent successful opfs_wasm_open, or -1 if none.
+(def opfs-wasm-last-gen () -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (vecp st)) (fx< (len st) 4)) -1 (at st 3))))
+
+;; Wipe session state from Wasm FFI state slot.
+(def opfs-wasm-reset () -> i64 !ffi
+  (progn (ffi-state-set nil) 1))
+
+(export-c "opfs_wasm_init" opfs-wasm-init
+          ((seed-ptr c-ptr) (seed-len i64) (orig-ptr c-ptr) (orig-len i64) (store-ptr c-ptr) (store-len i64)) -> i64)
+(export-c "opfs_wasm_seal" opfs-wasm-seal
+          ((prev-gen i64) (new-gen i64) (nonce-ptr c-ptr) (nonce-len i64) (pt-ptr c-ptr) (pt-len i64)
+           (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "opfs_wasm_open" opfs-wasm-open
+          ((min-gen i64) (wire-ptr c-ptr) (wire-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+(export-c "opfs_wasm_last_gen" opfs-wasm-last-gen () -> i64)
+(export-c "opfs_wasm_reset" opfs-wasm-reset () -> i64)

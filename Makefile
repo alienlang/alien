@@ -1498,6 +1498,9 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	"$$td/tpm_sim_test"; \
 	build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_m5_tpm_sim_test.aln --out-elf "$$td/m5_tpm_sim_test"; \
 	"$$td/m5_tpm_sim_test"; \
+	build/alien --acr -O2 --lib-dir lib --file tests/run_os_bpk_ota_tls_test.aln --out-elf "$$td/ota_tls_test"; \
+	"$$td/ota_tls_test"; \
+	build/alien-run --lib-dir lib tests/run_os_bpk_real_validation_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_kvm_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_spine_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_m5_test.aln; \
