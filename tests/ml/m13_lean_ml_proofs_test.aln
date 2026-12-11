@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m13_lean_ml_proofs_test.aln -- Verification driver for the Alien-ML Lean 4 proof modules
-;;; Audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs}.lean with the canonical Lean 4.36.0
+;;; Audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs,ServingSafetyProofs}.lean with the canonical Lean 4.36.0
 ;;; proof gate bench/verify/run_verify.aln, the one `make verify-acr` uses: its static scan (`--scan-lean-file`:
 ;;; escape hatches, guillemet names, `{` in strings, exact comment/char/raw-string lexing, the import, attribute and
 ;;; set_option allowlists, no macro) always, and with `lean` its `--verify-acr-file` mode exactly once per module (that
@@ -22,9 +22,10 @@
 (def- proof-files () -> (list str)
   (list "bench/verify/ml/ArenaPlanProofs.lean"
         "bench/verify/ml/SpecDecodeProofs.lean"
-        "bench/verify/ml/QuantBoundProofs.lean"))
+        "bench/verify/ml/QuantBoundProofs.lean"
+        "bench/verify/ml/ServingSafetyProofs.lean"))
 
-;; Minimum number of theorems across the three modules.
+;; Minimum number of theorems across the proof modules.
 (def- min-total-theorems () -> i64 60)
 
 ;; Minimum number of theorems per module, so no module is a stub.
