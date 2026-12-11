@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -102,6 +105,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1219,9 +1233,12 @@ func xavA64CspRtNogcNames() []any {
 		"rt_b_recv_stash_put",
 		"rt_b_shm_ring_close",
 		"rt_w1d_vec_writable",
+		"rt_w1d_hash_seed",
 		"rt_map_get_str_range",
 		"rt_b_map_get_sym_raw",
 		"rt_b_map_has_sym_raw",
+		"rt_b_map_get_id_sub",
+		"rt_b_map_get_str_sub",
 		"rt_b_bytes_find_byte",
 		"rt_b_recv_stash_take",
 		"rt_b_shm_ring_attach",
@@ -1239,6 +1256,14 @@ func xavA64CspRtNogcNames() []any {
 		"rt_b_i64_bit_raw",
 		"rt_w1d_strbuf_writable",
 		"rt_aead_hw_probe",
+		"rt_w1d_val_to_low_u64",
+		"rt_b_u64_add_carry",
+		"rt_b_u64_sub_borrow",
+		"rt_b_u64_eq",
+		"rt_b_u64_lt",
+		"rt_b_u64_le",
+		"rt_b_u64_gt",
+		"rt_b_u64_ge",
 		"rt_aead_aes128_ecb_hw",
 		"rt_aead_aes128_gcm_hw",
 		"rt_aead_aes256_gcm_hw",
@@ -1309,6 +1334,7 @@ func xavA64CspRtNhrExclP(c string) bool {
 				"rt_fatal_str",
 				"rt_w1d_in_nursery",
 				"rt_w1d_vec_writable",
+				"rt_w1d_hash_seed",
 				"rt_w1d_strbuf_writable",
 				"rt_b_fx_add",
 				"rt_b_fx_sub",
@@ -3143,16 +3169,33 @@ func xavA64CspStepRaw(st []any, ins []any, j int64, cx []any) []any {
 	case alSym("orr-r-lsl"), alSym("add-r-lsl"), alSym("sub-r-lsl"), alSym("eor-r-lsl"), alSym("and-r-lsl"):
 		a := xavA64CspGtok(st, xavI2(ins), nil)
 		b := xavA64CspGtok(st, xavI3(ins), nil)
+		sh := xavI4(ins)
 		if ((!alTruthy(xavA64CspFrameTokP(a))) &&
 			(!alTruthy(xavA64CspFrameTokP(b))) &&
 			(!alTruthy(xavA64CspTcTokP(a))) &&
 			(!alTruthy(xavA64CspTcTokP(b))) &&
 			(!(alTruthy(xavA64CspPtrSrcP(a, alAt(cx, 2), alAt(cx, 6))))) &&
 			(!(alTruthy(xavA64CspPtrSrcP(b, alAt(cx, 2), alAt(cx, 6))))) &&
-			(alEq(op, alSym("and-r-lsl")) || alTruthy(xavA64CspTag0P(a, alAt(cx, 6)))) &&
-			alTruthy(fixnump(xavI4(ins))) &&
-			(xavI4(ins) >= 3)) {
-			return xavA64CspGset(st, d, alSym("tag0"))
+			alTruthy(fixnump(sh)) &&
+			(sh >= 0) &&
+			(sh < 64)) {
+			if ((alEq(op, alSym("add-r-lsl")) || alEq(op, alSym("sub-r-lsl"))) &&
+				pairp(a) &&
+				alEq(alHead(a), alSym("k")) &&
+				pairp(b) &&
+				alEq(alHead(b), alSym("k")) &&
+				(sh < 60)) {
+				return xavA64CspGset(
+					st,
+					d,
+					alCons(alSym("k"), func() any { if alEq(op, alSym("add-r-lsl")) { return alWrap((alTail(a) + alWrap(alShl(alTail(b), sh)))) }; return alWrap((alTail(a) - alWrap(alShl(alTail(b), sh)))) }()),
+				)
+			} else if (((sh >= 3) || alTruthy(xavA64CspTag0P(b, alAt(cx, 6)))) &&
+				(alEq(op, alSym("and-r-lsl")) || alTruthy(xavA64CspTag0P(a, alAt(cx, 6))))) {
+				return xavA64CspGset(st, d, alSym("tag0"))
+			} else {
+				return xavA64CspStepMem(st, ins, j, cx)
+			}
 		} else {
 			return xavA64CspStepMem(st, ins, j, cx)
 		}

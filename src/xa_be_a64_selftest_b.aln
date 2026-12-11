@@ -67,7 +67,7 @@
                 ((xa-be-a64-ir-has-op-p r-csel 'tst-bm) 'csel-hi)
                 ((xa-be-a64-ir-has-op-p r-tgt 'tst-bm) 'target-hi)
                 ((not (xa-be-a64-ir-has-exact-op-p r-gt (list 'tst-bm 10 0 0))) 'gt-fold)
-                ((not (xa-be-a64-ir-has-exact-op-p r-cs-ne (list 'tst-bm 10 0 0))) 'cset-ne-fold)
+                ((not (equal r-cs-ne (list (list 'lbl "cmp0_fn") (list 'and-bm 0 10 0 0) (list 'ret)))) 'cset-ne-fold)
                 (t nil))))
     (if (null bad)
       t
@@ -796,7 +796,7 @@
          (_adversarial-audit-regressions-bjoin-vals (xa-be-a64-selftest-adversarial-audit-regressions-bjoin cmod0 sb-tr-ir))
          (r15-ok (car _adversarial-audit-regressions-bjoin-vals))
          (adv-ok (nth 1 _adversarial-audit-regressions-bjoin-vals)))
-    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
+    (if (and (xa-be-a64-far-unconditional-selftest) (xa-be-a64-neon-selftest) (xa-be-a64-w256-selftest) (xa-be-a64-scalar-dens-selftest) (xa-be-a64-p4-codegen-selftest) (xa-be-a64-r2-codegen-selftest) (xa-be-a64-r3-codegen-selftest) (xa-be-a64-cmp0-tst-selftest) (xa-be-a64-shcmp-reuse-selftest) (xa-be-a64-r12-selftest) (stringp (xa-be-a64-leaf-selftest)) (null (car bad-chk)) (null (car bad-big)) (null (car bad-stl)) (null (car bad-ord)) m4b-ok lim-ok gate-ok rx-ok shift-ok r3-ok r4-ok r5-ok adv-ok)
       t
       (error (cat "a64 selftest failed: "
                (format-sexp (list 'm4b m4b-ok 'lim lim-ok 'gate gate-ok 'rx rx-ok 'shift shift-ok 'r3 r3-ok 'r4 r4-ok 'r5 r5-ok 'r15 r15-ok
@@ -2050,3 +2050,88 @@
                                   'ldp (if ir (xa-be-a64-ir-has-op-p ir 'ldp-q-off) nil)
                                   'stp (if ir (xa-be-a64-ir-has-op-p ir 'stp-q-off) nil)
                                   'fadd (if ir (xa-be-a64-ir-has-op-p ir 'v-fadd) nil))))))))
+
+;; Self-test for branchless boolean/select compaction, tail-diamond hoisting, suffix-aware epilogue merging,
+;; dual-imm/x17 store pairing, 1-bit compare merging, narrow-load mask unscaling, and multi-array idx11 sharing.
+(def xa-be-a64-scalar-dens-selftest ()
+  (let* ((cset-orr (xa-be-a64-peep-post
+                     '((lbl "f1") (cmp-i 0 1) (cset 23 "eq") (adds-r 2 0 1) (cset 9 "vs") (orr-r 23 23 9) (mov-rr 0 23) (ret))))
+         (cset-and-neg (xa-be-a64-peep-post
+                         '((lbl "f2") (cmp-i 0 1) (cset 9 "eq") (and-r 1 1 9) (mov-rr 0 1) (ret))))
+         (cset-tst (xa-be-a64-peep-post
+                     '((lbl "f3") (cmp-i 0 1) (cset 4 "eq") (cmp-i 2 3) (cset 9 "lt") (tst-r 4 9) (bcond "eq" 10)
+                       (movz 0 1 0) (ret) (lbl 10) (movz 0 2 0) (ret))))
+         (cset-sink (xa-be-a64-peep-post
+                      '((lbl "f4") (cmp-r 2 3) (cset 9 "cc") (ubfm 2 2 61 60) (cbnz 9 10) (bl "rt_prim_oob") (brk 0)
+                        (lbl 10) (mov-rr 0 2) (ret))))
+         (cmp1b (xa-be-a64-peep-post
+                  '((lbl "f5") (cmp-i 0 65) (bcond "eq" 10) (cmp-i 0 97) (bcond "eq" 10)
+                    (movz 0 0 0) (ret) (lbl 10) (movz 0 1 0) (ret))))
+         (cmp1b-neg (xa-be-a64-peep-post
+                      '((lbl "f6") (cmp-i 0 65) (bcond "eq" 10) (cmp-i 0 68) (bcond "eq" 10)
+                        (movz 0 0 0) (ret) (lbl 10) (movz 0 1 0) (ret))))
+         (td (xa-be-a64-peep-post
+               '((lbl "f7") (cbz 0 10) (mov-rr 1 2) (b 11) (lbl 10) (neg-r 2 2) (mov-rr 1 2) (lbl 11) (mov-rr 0 1) (ret))))
+         (epi-mix (xa-be-a64-peep-pair-ldst
+                    '((lbl "xfn_em") (cbz 0 10) (str-x 31 28 224) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)
+                      (lbl 10) (movz 0 7 0) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))
+                    nil))
+         (st2-ok (xa-be-a64-peep-pair-ldst
+                   '((lbl "f8") (movz 16 1 0) (stur-x 16 0 0) (movz 16 2 0) (stur-x 16 0 8) (movz 17 0 0) (ret))
+                   nil))
+         (st2-tc-neg (xa-be-a64-peep-pair-ldst
+                       '((lbl "f9") (movz 16 1 0) (str-x 16 28 216) (movz 16 2 0) (str-x 16 28 224) (movz 17 0 0) (ret))
+                       nil))
+         (idx11 (xa-be-a64-peep-post
+                  '((lbl "f10") (add-i 16 20 11) (ldr-rd 0 16 0 0) (add-i 16 21 11) (ldr-rd 1 16 0 0)
+                    (fadd-d 0 0 1) (add-i 16 22 11) (str-rd 0 16 0 0) (movz 16 0 0) (ret))))
+         (unsc-bm (xa-be-a64-peep-post
+                    '((lbl "f11") (ldr-rb 9 2 3 0) (ubfm 9 9 61 60) (and-bm 9 9 55 1) (cmp-i 9 1024)
+                      (bcond "ne" 10) (movz 0 1 0) (ret) (lbl 10) (movz 0 0 0) (ret))))
+         (unsc-b63-neg (xa-be-a64-peep-post
+                         '((lbl "f11b") (ldrsw-x 9 2 0) (ubfm 9 9 61 60) (tst-bm 9 1 0)
+                           (bcond "mi" 10) (movz 0 1 0) (ret) (lbl 10) (movz 0 0 0) (ret))))
+         (mul3 (xa-be-a64-peep-post '((lbl "f12") (ubfm 9 0 62 61) (sub-r 9 9 0) (mov-rr 0 9) (movz 9 0 0) (ret))))
+         (cs-id (xa-be-a64-peep-post '((lbl "f13") (csel 0 2 2 "eq") (orr-r 0 0 0) (ret))))
+         (movk-neg (xa-be-a64-peep-post
+                     '((lbl "f14") (movz 13 1 0) (movk 13 1 1) (cmp-i 1 2) (cset 14 "lt") (and-r 9 13 14) (mov-rr 0 9) (ret))))
+         (unk-neg (xa-be-a64-peep-post
+                    '((lbl "f15") (movz 13 1 0) (crc32cx 13 13 1) (cmp-i 1 2) (cset 14 "lt") (and-r 9 13 14) (mov-rr 0 9) (ret))))
+         (msr-neg (xa-be-a64-peep-post
+                    '((lbl "f16") (cmp-r 2 3) (cset 9 "cc") (msr-sysreg 2 0) (cbnz 9 10) (bl "rt_prim_oob") (brk 0)
+                      (lbl 10) (mov-rr 0 2) (ret))))
+         (ok
+           (and
+             (xa-be-a64-ir-has-exact-op-p cset-orr '(csinc 23 23 31 "vc"))
+             (not (xa-be-a64-ir-has-op-p cset-and-neg 'csel))
+             (xa-be-a64-ir-has-exact-op-p cset-tst '(ccmp-i 4 0 4 "lt"))
+             (not (xa-be-a64-ir-has-op-p cset-sink 'cset))
+             (xa-be-a64-ir-has-exact-op-p cset-sink '(bcond "cc" 10))
+             (xa-be-a64-ir-has-exact-op-p cmp1b '(orr-bm 16 0 59 0))
+             (xa-be-a64-ir-has-exact-op-p cmp1b '(cmp-i 16 97))
+             (not (xa-be-a64-ir-has-op-p cmp1b-neg 'orr-bm))
+             (xa-be-a64-ir-has-exact-op-p td '(cbnz 0 10))
+             (not (xa-be-a64-ir-has-op-p td 'b))
+             (xa-be-a64-ir-has-exact-op-p epi-mix '(lbl ".Ltm_xfn_em_0"))
+             (xa-be-a64-ir-has-exact-op-p epi-mix '(b ".Ltm_xfn_em_0"))
+             (xa-be-a64-ir-has-exact-op-p st2-ok '(stp-off 17 16 0 0))
+             (not (xa-be-a64-ir-has-op-p st2-tc-neg 'stp-off))
+             (xa-be-a64-ir-has-exact-op-p idx11 '(add-i 16 0 11))
+             (xa-be-a64-ir-has-exact-op-p idx11 '(ldr-rd 1 21 16 0))
+             (xa-be-a64-ir-has-exact-op-p idx11 '(str-rd 0 22 16 0))
+             (not (xa-be-a64-ir-has-op-p unsc-bm 'ubfm))
+             (xa-be-a64-ir-has-exact-op-p unsc-bm '(and-bm 9 9 58 1))
+             (xa-be-a64-ir-has-exact-op-p unsc-bm '(cmp-i 9 128))
+             (xa-be-a64-ir-has-exact-op-p unsc-b63-neg '(tst-bm 9 1 0))
+             (xa-be-a64-ir-has-exact-op-p mul3 '(add-r-lsl 0 0 0 1))
+             (equal cs-id '((lbl "f13") (mov-rr 0 2) (ret)))
+             (not (xa-be-a64-ir-has-op-p movk-neg 'csel))
+             (not (xa-be-a64-ir-has-op-p unk-neg 'csel))
+             (xa-be-a64-ir-has-op-p msr-neg 'cset))))
+    (if ok
+      t
+      (error (cat "a64 scalar-dens selftest failed: "
+               (format-sexp (list 'orr cset-orr 'and-neg cset-and-neg 'tst cset-tst 'sink cset-sink
+                                  'c1b cmp1b 'c1b-neg cmp1b-neg 'td td 'epi epi-mix
+                                  'st2 st2-ok 'st2-neg st2-tc-neg 'idx11 idx11
+                                  'unsc unsc-bm 'mul3 mul3 'cs-id cs-id)))))))
