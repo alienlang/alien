@@ -1,0 +1,65 @@
+;; regress: modes=o1,o2,gc64k,a64,eval
+;; Proven-Writable Fast Twins (`xa-air-ptw-mod-pass-safe`) must preserve calling conventions on `raw-f64-v2`,
+;; `raw-mv`, and W13-C `wproof-body` twins (regression for silent GPR/FP extra-args corruption and verifier failures).
+(struct Pt (x i64) (y i64))
+
+;; `raw-f64-v2` loop with >8 f64 params and a 7th GPR param placed after f8/f9 (triggers x86-64 extra-args mismatch if
+;; `ptw_go` tailcall omits `(abi ...)`).
+(def- ptw-v2-x64 ((v !i64-vec) (i i64) (n i64) (g3 i64) (g4 i64) (g5 i64)
+                  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64)
+                  (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (g6 i64)) -> f64
+  (if (fx>= i n)
+    (f64+ (f64 (fx+ g3 (fx+ g4 (fx+ g5 g6)))) (f64+ f8 f9))
+    (ptw-v2-x64 (i64-vec-set v i g6) (fx+ i 1) n g3 g4 g5
+                f0 f1 f2 f3 f4 f5 f6 f7 (f64+ f8 1.0) (f64+ f9 2.0) g6)))
+
+;; `raw-f64-v2` loop with 9th GPR param placed after f8/f9 (triggers AArch64 extra-args mismatch if `(abi ...)` is lost).
+(def- ptw-v2-a64 ((v !i64-vec) (i i64) (n i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64) (g7 i64)
+                  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64)
+                  (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (g8 i64)) -> f64
+  (if (fx>= i n)
+    (f64+ (f64 (fx+ g3 (fx+ g4 (fx+ g5 (fx+ g6 (fx+ g7 g8)))))) (f64+ f8 f9))
+    (ptw-v2-a64 (i64-vec-set v i g8) (fx+ i 1) n g3 g4 g5 g6 g7
+                f0 f1 f2 f3 f4 f5 f6 f7 (f64+ f8 1.0) (f64+ f9 2.0) g8)))
+
+;; `raw-f64-v2` loop whose overflow GPR param is a heap `string` (SIGSEGV if raw float bits are passed as `s`).
+(def- ptw-v2-str ((v !i64-vec) (i i64) (n i64) (g3 i64) (g4 i64) (g5 i64)
+                  (f0 f64) (f1 f64) (f2 f64) (f3 f64) (f4 f64)
+                  (f5 f64) (f6 f64) (f7 f64) (f8 f64) (f9 f64) (s string)) -> i64
+  (if (fx>= i n)
+    (fx+ (len s) (fx+ g3 (fx+ g4 g5)))
+    (ptw-v2-str (i64-vec-set v i (len s)) (fx+ i 1) n g3 g4 g5
+                f0 f1 f2 f3 f4 f5 f6 f7 (f64+ f8 1.0) (f64+ f9 2.0) s)))
+
+;; `raw-mv` multi-value returning packed-vector loop.
+(def- ptw-mv ((v !i64-vec) (i i64) (n i64) (acc i64))
+  (if (fx>= i n)
+    (values v acc)
+    (ptw-mv (i64-vec-set v i i) (fx+ i 1) n (fx+ acc i))))
+
+;; W13-C `wproof-body` twin (`__air_u_fill-pt`) carrying a shape witness on `p` alongside packed-vector mutation.
+(def fill-pt ((v !i64-vec) (p Pt) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n)
+    v
+    (fill-pt (i64-vec-set v i i) p (fx+ i 1) n)))
+
+;; Proper-list walker must still trap at runtime on a dotted pair.
+(def- walk-dotted ((xs list) (acc i64)) -> i64
+  (if (null xs) acc (walk-dotted (cdr xs) (fx+ acc (car xs)))))
+
+;; Helper wrapping `xa-try` so error tags can be asserted cleanly.
+(def- try-tag (th) !try
+  (at (xa-try th) 0))
+
+;; Run all PTW ABI, W13-C wproof, and proper-list dotted-pair regression checks.
+(def main () !try
+  (let* ((r1 (f64+ 0.0 (ptw-v2-x64 (i64-vec-make 16 0) 0 16 10 20 30
+                         1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 4000)))
+         (r2 (f64+ 0.0 (ptw-v2-a64 (i64-vec-make 16 0) 0 16 10 20 30 40 50
+                         1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 4000)))
+         (r3 (ptw-v2-str (i64-vec-make 16 0) 0 16 1 2 3
+               1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 "hello"))
+         (r4 (i64-vec-ref (fill-pt (i64-vec-make 16 0) (make-Pt 10 20) 0 16) 15))
+         (r5 (try-tag (lambda () (walk-dotted (cons 1 2) 0)))))
+    (mv-let (vm acc) (ptw-mv (i64-vec-make 16 0) 0 16 0)
+      (list r1 r2 r3 r4 r5 (i64-vec-ref vm 15) acc))))
