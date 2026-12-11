@@ -986,6 +986,23 @@ theorem eq_bytes_raw_symm (a b : Slice) (ha : 0 ≤ a.len.toInt) (hb : 0 ≤ b.l
   · rw [ite_pos h, ite_pos ⟨h.1.symm, fun j hj => (h.2 j (by rw [h.1]; exact hj)).symm⟩]
   · rw [ite_neg h, ite_neg (fun ⟨h1, h2⟩ => h ⟨h1.symm, fun j hj => (h2 j (by rw [h1]; exact hj)).symm⟩)]
 
+theorem eq_bytes_raw_equal_negative_len_returns_one (a b : Slice)
+    (hlen : a.len = b.len) (hneg : a.len.toInt < 0) :
+    rt_w1d_eq_bytes_raw a b = SRes.ok 1#64 () := by
+  unfold rt_w1d_eq_bytes_raw; dsimp only []
+  rw [ite_neg (by rw [hlen]; simp)]
+  have h8i : (sWord 8).toInt = 8 := sWord_toInt_small 8 (by omega) (by omega)
+  have h4i : (sWord 4).toInt = 4 := sWord_toInt_small 4 (by omega) (by omega)
+  have h2i : (sWord 2).toInt = 2 := sWord_toInt_small 2 (by omega) (by omega)
+  have h1i : (sWord 1).toInt = 1 := sWord_toInt_small 1 (by omega) (by omega)
+  have hne1 : (a.len == sWord 1) = false := by
+    cases h : (a.len == sWord 1); rfl; exfalso; have := beq_iff_eq.mp h; rw [this] at hneg; omega
+  rw [ite_neg (by rw [(sle_false_iff _ _).mpr (by omega)]; decide)]
+  rw [ite_neg (by rw [(sle_false_iff _ _).mpr (by omega)]; decide)]
+  rw [ite_neg (by rw [(sle_false_iff _ _).mpr (by omega)]; decide)]
+  rw [ite_neg (by rw [hne1]; decide)]
+  rfl
+
 -- =============================================================================
 -- Section 3: rt_w1d_cmp_bytes (8-Byte SWAR + 4-Byte/Scalar Tail)
 -- =============================================================================
@@ -1486,6 +1503,18 @@ theorem cmp_bytes_unsigned_high_bytes (a b : Slice) (ha : 0 ≤ a.len.toInt) (hb
   unfold lexCmpSpec; dsimp only []
   have hdiff : a.data k ≠ b.data k := by rw [h7f, h80]; decide
   have hlt : (a.data k).toNat < (b.data k).toNat := by rw [h7f, h80]; decide
+  rw [lexCmpFrom_first_diff a.data b.data 0 k _ hk (by simpa using hdiff) (fun j hj => by simpa using hprev j hj)]
+  simp [hlt, sWord]
+
+theorem cmp_bytes_unsigned_high_bytes_80_lt_ff (a b : Slice) (ha : 0 ≤ a.len.toInt) (hb : 0 ≤ b.len.toInt)
+    (k : Nat) (hk : k < min a.len.toNat b.len.toNat)
+    (hprev : ∀ j < k, a.data j = b.data j)
+    (h80 : a.data k = UInt8.ofNat 0x80) (hff : b.data k = UInt8.ofNat 0xff) :
+    rt_w1d_cmp_bytes a b = SRes.ok (sWord (-1)) () := by
+  rw [cmp_bytes_eq_spec a b ha hb]
+  unfold lexCmpSpec; dsimp only []
+  have hdiff : a.data k ≠ b.data k := by rw [h80, hff]; decide
+  have hlt : (a.data k).toNat < (b.data k).toNat := by rw [h80, hff]; decide
   rw [lexCmpFrom_first_diff a.data b.data 0 k _ hk (by simpa using hdiff) (fun j hj => by simpa using hprev j hj)]
   simp [hlt, sWord]
 
@@ -2303,12 +2332,14 @@ theorem scan_dec_exp_kernel_witnesses :
 #print axioms AlienRuntime.RuntimeLeavesProofs.eq_bytes_raw_never_traps
 #print axioms AlienRuntime.RuntimeLeavesProofs.eq_bytes_raw_refl
 #print axioms AlienRuntime.RuntimeLeavesProofs.eq_bytes_raw_symm
+#print axioms AlienRuntime.RuntimeLeavesProofs.eq_bytes_raw_equal_negative_len_returns_one
 #print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_eq_spec
 #print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_never_traps
 #print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_refl
 #print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_antisym
 #print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_prefix_tiebreak
 #print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_unsigned_high_bytes
+#print axioms AlienRuntime.RuntimeLeavesProofs.cmp_bytes_unsigned_high_bytes_80_lt_ff
 #print axioms AlienRuntime.RuntimeLeavesProofs.find_byte_raw_rejects_invalid_target
 #print axioms AlienRuntime.RuntimeLeavesProofs.find_byte_raw_clamps_negative_start
 #print axioms AlienRuntime.RuntimeLeavesProofs.find_byte_raw_eq_spec

@@ -3529,7 +3529,38 @@
 ;; when heads is given, only the source declaration blocks starting with those lines are extracted (a module whose
 ;; other code the extractor cannot parse). A 'proof module is a hand-written proof file that passes the same gate
 ;; and axiom audit as the importing file.
+;; Single source of truth for the Typed Alien-S extracted Lean 4 suite (bench/verify/alien_s/), in exact
+;; dependency order: rv-crypto-modules, rv-alien-s-mod-p, freshness --check targets, compilation order, and
+;; regeneration hints all derive directly from this table.
+(def rv-alien-s-suite ()
+  (list
+    (vec "AlienSModel" 'alien-s-prelude "bench/verify/alien_s/AlienSModel.lean" nil (list "--emit-prelude"))
+    (vec "ExtractedA64Hal" 'alien-s-extracted "bench/verify/alien_s/ExtractedA64Hal.lean"
+         "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+         (list "--file" "examples/alien_os/unified_a64/a64_hal_leaves.aln"
+               "--quoted-def" "xa-a64-hal-unpriv-gic-src,xa-a64-hal-unpriv-virtio-src,xa-a64-hal-priv-src"
+               "--mmio-model" "trace" "--isa-oracle" "aarch64" "--import-prelude"
+               "--module" "AlienOS.ExtractedA64Hal"))
+    (vec "A64HalRefinementProofs" 'proof "bench/verify/alien_s/A64HalRefinementProofs.lean" nil nil)
+    (vec "ExtractedRuntimeLeaves" 'alien-s-extracted "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
+         "src/xa_air_rt_w1_data_hamt_a.aln,src/xa_air_rt_w1_data_pvec.aln,src/xa_air_rt_w1_num.aln"
+         (list "--standalone-leaves"
+               "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable"
+               "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
+               "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
+               "--import-prelude" "--module" "AlienRuntime.ExtractedLeaves"))
+    (vec "RuntimeLeavesProofs" 'proof "bench/verify/alien_s/RuntimeLeavesProofs.lean" nil nil)
+    (vec "ExtractedIsrAtomics" 'alien-s-extracted "bench/verify/alien_s/ExtractedIsrAtomics.lean"
+         "bench/verify/alien_s/isr_atomics_fixture.aln"
+         (list "--file" "bench/verify/alien_s/isr_atomics_fixture.aln"
+               "--import-prelude" "--module" "AlienOS.ExtractedIsrAtomics"))
+    (vec "IsrAtomicsProofs" 'proof "bench/verify/alien_s/IsrAtomicsProofs.lean" nil nil)))
+
+;; Appends the Alien-S suite to the crypto/OS bridge registry.
 (def rv-crypto-modules ()
+  (append (rv-crypto-modules-core) (rv-alien-s-suite)))
+
+(def rv-crypto-modules-core ()
   (list
     (vec "AlienPrelude" 'prelude "bench/verify/AlienPrelude.lean" nil nil)
     (vec "Field25519Extracted" 'extracted "bench/verify/crypto/Field25519Extracted.lean" "lib/crypto_field25519.aln"
@@ -3701,23 +3732,7 @@
          "examples/wasm_embedded/crc8_frame.aln" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept")
     (vec "PowerBudgetExtracted" 'extracted "bench/verify/interlock/PowerBudgetExtracted.lean"
          "examples/wasm_embedded/power_budget.aln" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit")
-    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)
-    (vec "AlienSModel" 'alien-s-prelude "bench/verify/alien_s/AlienSModel.lean" nil (list "--emit-prelude"))
-    (vec "ExtractedA64Hal" 'alien-s-extracted "bench/verify/alien_s/ExtractedA64Hal.lean"
-         "examples/alien_os/unified_a64/a64_hal_leaves.aln"
-         (list "--file" "examples/alien_os/unified_a64/a64_hal_leaves.aln"
-               "--quoted-def" "xa-a64-hal-unpriv-gic-src,xa-a64-hal-unpriv-virtio-src,xa-a64-hal-priv-src"
-               "--mmio-model" "trace" "--isa-oracle" "aarch64" "--import-prelude"
-               "--module" "AlienOS.ExtractedA64Hal"))
-    (vec "A64HalRefinementProofs" 'proof "bench/verify/alien_s/A64HalRefinementProofs.lean" nil nil)
-    (vec "ExtractedRuntimeLeaves" 'alien-s-extracted "bench/verify/alien_s/ExtractedRuntimeLeaves.lean"
-         "src/xa_air_rt_w1_data_hamt_a.aln,src/xa_air_rt_w1_data_pvec.aln,src/xa_air_rt_w1_num.aln"
-         (list "--standalone-leaves"
-               "--source" "src/xa_air_rt_w1_data_hamt_a.aln:xa-air-rt-w1d-cmp-bytes-routine,xa-air-rt-w1d-eq-bytes-raw-portable"
-               "--source" "src/xa_air_rt_w1_data_pvec.aln:xa-air-rt-w1d-find-byte-raw-routine"
-               "--source" "src/xa_air_rt_w1_num.aln:xa-air-rt-w1n-scan-dec-exp-routine"
-               "--import-prelude" "--module" "AlienRuntime.ExtractedLeaves"))
-    (vec "RuntimeLeavesProofs" 'proof "bench/verify/alien_s/RuntimeLeavesProofs.lean" nil nil)))
+    (vec "EmbeddedKitProofs" 'proof "bench/verify/interlock/EmbeddedKitProofs.lean" nil nil)))
 
 (def- rv-os-whole-v4-access-roots () -> str ()
   (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
@@ -9709,14 +9724,251 @@
              (j (s/index-of rest ":=")))
         (if (fx< j 0) nil (s/trim (sub rest 0 j)))))))
 
-;; Verifies pinned proposition statements for proof files whose theorem statement is frozen (N17).
-(def rv-check-pinned-statements (raw label)
-  (if (not (equal label "OsNetAccessBridge.lean"))
+;; Finds the earliest occurrence in s of any delimiter string in seps, or (len s) if none appear.
+(def rv-first-sep-index (s seps best)
+  (if (null seps)
+    best
+    (let ((k (s/index-of s (car seps))))
+      (rv-first-sep-index s (cdr seps) (if (and (fx>= k 0) (fx< k best)) k best)))))
+
+;; Extracts the full whitespace-normalized statement of `theorem <name> <stmt> :=` (handling `let ... :=` inside
+;; tactic-proof statements by stopping at `:= by` within the current declaration before falling back to `:=`).
+(def rv-extract-thm-full-stmt (norm name)
+  (let* ((key (cat "theorem " name " "))
+         (i (s/index-of norm key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub norm (fx+ i (len key)) (len norm)))
+             (seps (list " theorem " " private " " def " " structure " " #print " " end "))
+             (bound (rv-first-sep-index rest seps (len rest)))
+             (decl (sub rest 0 bound))
+             (j-by (s/index-of decl ":= by"))
+             (j (if (fx>= j-by 0) j-by (s/index-of decl ":="))))
+        (if (fx< j 0) nil (s/trim (sub decl 0 j)))))))
+
+;; Statement SHA-256 pins for bench/verify/alien_s/AlienSModel.lean (18 public theorems).
+(def rv-alien-s-model-pins ()
+  (list
+    (cons "checkBytes_sound" "91dd335ccd07d4e27fba9a9b8570d06f5ae0348bfea251e3f4aa50a0b4d2948c")
+    (cons "forall_byte_of_checkBytes" "df5efe784f85886b75159138e860bea9cbff2d7b1a7e93ddad686952f21e97e2")
+    (cons "byte_swar3_eq_popcnt8" "8e53a2e01f426e4905a891115f0e8a96306c4bc8194b55e6d5be3e812af65bb5")
+    (cons "popcnt8Nat_le_8" "e287482b8216ae2877a0349ec63bdf03f6925f1fdde8876e24f6715d585780d8")
+    (cons "byteAt_toNat" "f51a573012fb7095eaf19cef576b599e00578bc1634d490e77afdf305f593ece")
+    (cons "byteAt_getLsbD" "793c63c3d3a508c3f6680a1a6193ec29ba579279b0ac9bc7e309ad3e3893f8d7")
+    (cons "word_eq_of_byteAt_eq" "97e618249384d65b837309c0ffdac69de9289fe62523c56a52dcb811311a92c9")
+    (cons "word_sub_bytes" "54bfa5c72becd5337ffd0a92fdf207be15a9518d16ac4ef81dd7ad953683854f")
+    (cons "word_add_bytes" "8a7842e494be7002ec02aa2f38178b4f2a4f1d918561090e361772e3c64ac7f7")
+    (cons "byteAt_and" "7d4f009a41985f447aad69d259f60c8e5521bd4d9833bd7937f366ecdf48a754")
+    (cons "byteAt_or" "20c594a2b3fb9a74c2dc16099b69789ba37a597c1d8bb8bc04de5a43887bc66f")
+    (cons "byteAt_xor" "161b70d640aa279254ff08d43bb87dac07115d1b27e4f2ccae3c46f978de5353")
+    (cons "byteAt_not" "e78e7ef2cf85467b7875f6b7c2784fc8ca53bc1ffc754aa3d141dc1f74572266")
+    (cons "byteAt_shl_bytes" "4b2a41c0527109c3ad9978ca01cd9246bd19c7c7d21ea9f45ac4af748e40fd20")
+    (cons "byteAt_ones" "7102876a9e665fe80be2389ae65eaf624b75ad1dc31023038c60b855aaf89c30")
+    (cons "byteAt_highs" "3f7f9c92b03ee4031fd6af675b7d05c4025e54ae3fa4ce9bece09babdf5981aa")
+    (cons "byteAt_low7" "4b270cf0df7ac09a9d40c4b6c19b61963de02a914fa03bf7b19fefb478369d0d")
+    (cons "sPopcntSwar_eq_sPopcnt" "80a81b4c13672ea3a6299d351ebde658a1b77ab2035f65df718eb47a1d1afdbb")))
+
+;; Statement SHA-256 pins for bench/verify/alien_s/A64HalRefinementProofs.lean (50 public theorems).
+(def rv-alien-s-a64-pins ()
+  (list
+    (cons "mmioLoad_traps_on_oob" "1b8acd0cf3c82e2b3252692248373b910940f73b1d5c511b57e406d430e31f0e")
+    (cons "mmioLoad_traps_on_misaligned" "1b8394893415fe82f9ab657ea2a4f9aed8dc997fa4a3f62b8509633be6cf599f")
+    (cons "mmioStore_traps_on_invalid" "e1d091fa2154316487d09d61c020ffc2938f940e90e33d808099a0870e27ded6")
+    (cons "mmioLoad4_aligned_step" "7ee5206859e5c2b42a02b548d4a2df0dd2159918c6f3839b9b11fd1e8075b7ff")
+    (cons "mmioStore4_aligned_step" "0fd5be039c0fc2db73ac540859597faa8e7581716ed7ecbf391a55ed1696bf82")
+    (cons "atomic_traps_on_base1_off7" "a52eeb07936e0c7d0cce7f2ae2ff04cd8b2721a9685689cef216e149e25c3dc3")
+    (cons "atomic_cas_spinlock_spec" "81b67466eb650302cafe45f5d31375450dcd956706a8eb9ba290ddb5a48f4df3")
+    (cons "atomic_xadd_wraps_and_isolates" "0e5cb067c3c5e80985f42c74e359ebb484bf0b4d778d025e4b31a980f8b5d7a4")
+    (cons "gic_intid_allowed_rejects_invalid_args" "b0f7891420c86975d77d2fee348403950950eb88610b6a47119b9eaf61b9e83a")
+    (cons "gic_intid_allowed_total" "52ff71b6e5e8f46e441d5f06d9f9748099c0e4269d2c7c49e5600db5a855c754")
+    (cons "gic_intid_allowed_rejects_negative_owner" "60ba44de87466bde19db203c39847f0f96c3e4b662014c32694e0f8d0ae4e142")
+    (cons "gic_intid_allowed_iff" "7fdd5f634c294d1d4b1f874d00d4e66b26a01975cc5aef4891f19760117156ce")
+    (cons "gic_spi_enable_rejects_invalid_intid" "d9daa977c607ff6d8a305000236b47b2c16a7b5dabb9f34035713e45ae9f4ffe")
+    (cons "gic_spi_enable_rejects_short_slice" "6067b771e2d7404d7640778ead32bc69a2c4b8f14c760bfca430a51195e430a8")
+    (cons "gic_spi_enable_traps_misaligned" "ca6cf01845a799013c9b08e2f0ba1af510c62826699fede2adad3a9b2f7f612f")
+    (cons "gic_spi_enable_exact_trace" "d314df2fffb3306d10c54678d7ed62383fb188730519a7564bda40de26ed8e71")
+    (cons "gic_dist_enable_rejects_short_slice" "ea4a1441770e4aad1e585b914ee622e0b15967898331df13bdcc6726d9dc158e")
+    (cons "gic_dist_enable_traps_misaligned" "6a99d3646808934d82af148a35859591840e401f78c7abcca092e2661f447d23")
+    (cons "gic_dist_enable_loop0_clear_immediate" "4897738a9b7fd6faac44e1e3c8ae69b6424e63d42c60db40a593229d48a83772")
+    (cons "gic_dist_enable_timeout_returns_neg2" "e7aa1d560687fb8d8a62adc367f5ac33984e6b9984d7a823206b72342e27aba5")
+    (cons "gic_dist_enable_latch_exact_trace" "4b85a710140b050429d12796aab74b4dee3d3c3e6bb23acd69ce9216bfed2d83")
+    (cons "gic_dist_enable_readback1_mismatch" "26e604efdd43a3f5d363db13adc10e3a8a28a1bc4cdb3cd9235cc5f0f84bf047")
+    (cons "gic_dist_enable_readback2_mismatch" "82fd5df67e793a341278eeef7a4073e994069c86578c6a66bcaa1f999286f8b7")
+    (cons "gic_dist_enable_readback3_mismatch" "d074b9a6f2f07e87e849206ff790004ff590d6e5895447eef952a368a3280faf")
+    (cons "gic_dist_enable_any_oracle_exact_trace" "d278de69d48e8543b0cc4c407d5c2db6552286f69b74ce62045513952173fff5")
+    (cons "gic_redist_wake_rejects_short_slice" "1119d610e0fdec86e342e482ae0bc202d114a105e21bf6834fec0e4fa1065ce8")
+    (cons "gic_redist_wake_traps_misaligned" "19938194ab6a824310dbe898ad70551f88cde4a0aac682237f34f6592f3f027a")
+    (cons "gic_redist_wake_last_frame_not_found" "34bb1bc3a674aa665e3bd1231e721e5c26b242dd097d0818afce6642a3e778aa")
+    (cons "gic_redist_wake_asleep_timeout" "9b094c5d20c17df49a50b998104aa94c1eb918c51a24d714e42947c5afb816a8")
+    (cons "gic_redist_wake_matching_frame_succeeds" "a5daec8322864e04affc41beaa1dc757cfb2f121cb5daa95fbf70ceaa976350b")
+    (cons "gic_redist_wake_matching_frame_exact_trace" "2c04e69332d19ec060b4c5ade1bd2532f24555bf583d528034480ad9e0b7fa7d")
+    (cons "gic_redist_wake_stride_walk_not_found" "0cbfdca7be7e47094ba59fbe5ea7d5f15e22b338abdf3f9c441e151c2a881a76")
+    (cons "virtio_io_admit_exact_spec" "13b2e4c468226d43a20a89d87345f4894b7fee72a0914a4d31de5b2bc069e4d2")
+    (cons "virtio_role_classify_exact_spec" "824555a689e5d8d65927756eefdf09c2761da7306f2f0dbe61b89f2375c7d83b")
+    (cons "virtio_probe_slot_rejects_short_slice" "b4fa60d05eb981c13a778b889da0760af8bbfaed395c943d0780e9ded0d41e06")
+    (cons "virtio_probe_slot_traps_misaligned" "cdbcb7872ae5f188fa174209d2d5fb1afb059e66822ffaf552139f983c408d39")
+    (cons "virtio_probe_slot_bad_magic" "51dfedaf74aa18b6b2db9e0691d7825f8feefe371f55dfeb860d9604bf48f1da")
+    (cons "virtio_probe_slot_v1_rejected" "0a168d118e561c9b874080eff02ec2e1392c5fa1aa434c9d0f7bac055905b586")
+    (cons "virtio_probe_slot_v2_match" "f3257f707db9c09c9835a05bcb6b61da207a8d71ff4fe6c9f0ed15fd116459ca")
+    (cons "virtio_reset_slot_rejects_short_slice" "b07950bc01e76298e5cca4dfc36352982edc970500b0df7e3a4c17344957b125")
+    (cons "virtio_reset_slot_traps_misaligned" "836c07d035f4415ab7b0ebd78e496d5d7e39b3b0ec8cb0b3feb797a678c93b5a")
+    (cons "virtio_reset_slot_succeeds_within_bound" "66b3f70341929e7e584c28b8958c42a4b88182adbc3fe7353cab9cd9c62e1a8b")
+    (cons "virtio_reset_slot_timeout" "1bc3d06b50a355a99af9977a4d9cd0c6a840b3508e03f5964da1a2f63d752705")
+    (cons "gic_mpidr_aff_exact_trace_and_pack" "1b46ed48a409c74048c2016f082f339b8f0a85ed4c4d86fa4cb29e6a52966c21")
+    (cons "gic_ack_exact_trace_and_mask" "7588fa3ec82145acccfd587f78793128f7d6324283197ae5e56d697c141e9e85")
+    (cons "gic_eoi_spurious_noop" "a157712ed14ddcb5c651ac058477a7fa54660f82052a39cf8823a51ff82f2bca")
+    (cons "gic_eoi_valid_exact_trace" "fdc6b4b82435481de07a347ce3a475cf17b6d7e3a685cd6d20f584ad4d071dbb")
+    (cons "gic_send_sgi0_exact_trace" "85d78d1c9ceca2487f06be0c4d2cfec6a74832449736b51985aa46c7cf286ca1")
+    (cons "gic_cpu_init_sre_readback_abort" "a8afdd51e09d6aea916442a03e8beba7559aaf0d3c82613604b23634b9597a69")
+    (cons "gic_cpu_init_success_exact_trace" "01ac378a96db5d01d075b230b401f526ffc8de25aea053fcabf5457f11a3dd57")))
+
+;; Statement SHA-256 pins for bench/verify/alien_s/RuntimeLeavesProofs.lean (32 public theorems).
+(def rv-alien-s-rt-pins ()
+  (list
+    (cons "slice_load_oob_traps" "0f5a21e5a790a22cf8984a7cd14d098ee92a688bcdeecc1b9261d6ff76466fa3")
+    (cons "find_byte_lane_iff" "039ba58d23da5f1b2f7b14f5afb5afd8049279aa4986fab670648de70a39ce8b")
+    (cons "find_byte_swar_no_zero" "933477f2f4d72527af681e089483d34622f9c57a53e107bbfd69ca9281404b38")
+    (cons "find_byte_swar_first_zero" "2b92025af8f0ef604fa9c8f10d43695eac65eb3e059240c3c2715b45b707d26e")
+    (cons "cmp_byte_flag" "76fc8b8fcbe49ccef98b131b7a2bceff83025274e0d8404deb4c9aee7994c33c")
+    (cons "cmp_bytes_swar_sound" "6f74e57295fb347076c0392248a631f428eea278c7bd2ecc410f5f771b144f29")
+    (cons "eq_bytes_raw_len_mismatch" "e3e064e9908af1b556ca4f57491fbb58e7e03a7e2bc45db220d907b9b05be1c3")
+    (cons "eq_bytes_raw_spec" "402a5ed87300f142263fcfedef463062e9e7d0fcba4f151d3ecb0311daea97a9")
+    (cons "eq_bytes_raw_never_traps" "4625fe91bc7e5b46d1eea0675866ba476bb60f5aa5d1233a1f369c729fa48005")
+    (cons "eq_bytes_raw_refl" "f32ee6212a8d63750f02c7b074ab27e8a76400fa98b49176c3a9e99df7dcc336")
+    (cons "eq_bytes_raw_symm" "582cb75912135cf2a3d23141cecc835fbc81b60a2e889841bee1127ce91d81a3")
+    (cons "eq_bytes_raw_equal_negative_len_returns_one" "f4caacd6132e94ac661c9bae899f6276891cd6ef8bf727adabb9b0ccdd3a23d6")
+    (cons "cmp_bytes_eq_spec" "752c5a3bf7372f0c312f7d9e186ac64145fa89de0752017a7f73cb20eadc0b06")
+    (cons "cmp_bytes_never_traps" "8a64bd92f2620f2ac97d6e6bffe40ee7764126477b92c8839d95e0aec108e717")
+    (cons "cmp_bytes_refl" "d32a653204ab49078a73f9fd515ee0764d39e0a3cf64f5d3d70a2b2a49050125")
+    (cons "cmp_bytes_antisym" "a99b890cc8616215500430da537f48987fb72626871086dd3ca258774c5c0832")
+    (cons "cmp_bytes_prefix_tiebreak" "392d2752f2e1fcc141e7417d2067e3d29ce65e546857a6a4dd252c5c7c8edc64")
+    (cons "cmp_bytes_unsigned_high_bytes" "ae38443f090622c2259fcc97aac155192745c015202f00af88c61b707dcf3a94")
+    (cons "cmp_bytes_unsigned_high_bytes_80_lt_ff" "a18eda8513867516144e22b36ba07f0d62eb0a222ea9786b7e1dfb745427edd7")
+    (cons "find_byte_raw_rejects_invalid_target" "200a9f480543ad7eecbf48b9a58d54d855fbbcdd3b522244a1a8897028bd64f9")
+    (cons "find_byte_raw_clamps_negative_start" "ee626c3bcb14625d1ca695349054fbbb323205e7ac07900608ffafeb51151860")
+    (cons "find_byte_raw_eq_spec" "de65d28e177ada6795d3e89b88901c944b6cf55ace0d1bb177e8e4bf4a84c5ff")
+    (cons "find_byte_raw_never_traps" "4b1de4fb4699ac736c35e487d87e6dc138d5adc3e301b5d952a6857e974c44f8")
+    (cons "find_byte_raw_found_iff" "27b3f902cb93444e00a82a2894733a597261608877a1d8e3073b0ccc4875a81a")
+    (cons "find_byte_raw_not_found_iff" "52d3291c5a32343efc7cfbe5b44eda875f667080ef933038c2ee9d7f6ebf1125")
+    (cons "scan_dec_digits_freeze" "9d093af0327cacc5909b58c9624c1bb617efd6a267f59d103f18541b21ed6fc3")
+    (cons "scan_dec_exp_oob_returns_zero" "4e7b0ab61c7dfe71f7325696bad5b4704955fabcf7a1cf45ab2e3819420d3006")
+    (cons "scan_dec_exp_non_e_returns_zero" "92081257dac193cb2f58a067885f4f032fce1bc30c87ade5a03cbc0903b7f7c7")
+    (cons "scan_dec_exp_eq_spec" "55862106f3e67ddbf2587fed2b94acb07973e2ca96fdecec134beda40690739c")
+    (cons "scan_dec_exp_never_traps" "28c4d7a6384004bd9289e27fe39cfe241d95e0bd0c931e98fbc9bbfe95ab5046")
+    (cons "scan_dec_exp_non_overflowing_bound" "90a263660525b6e49af3fec70f5c2fe37a01f51f5c2c32043959115fa010b991")
+    (cons "scan_dec_exp_kernel_witnesses" "be99d767b3840d3145fd294efdaf331f2ee0da638456d62c6377a9cf6d7c236e")))
+
+;; Statement SHA-256 pins for bench/verify/alien_s/IsrAtomicsProofs.lean (16 public theorems).
+(def rv-alien-s-isr-pins ()
+  (list
+    (cons "isr_spin_trylock_rejects_short" "70e13008290e90aecf1522ddd15d928a8769a1f7c7de814c157212a7d9660851")
+    (cons "isr_spin_unlock_rejects_short" "106dd0c84aa87c7292b01b2b3554551d4dd4e83a35bedbe5839f676d4eaa29ec")
+    (cons "isr_spin_lock_wait_rejects_short" "a79d503b98cf77cfdb78db723de994e02788622215f14b0e3f9b6c8eb541d82e")
+    (cons "isr_counter_inc_rejects_short" "45b402f73ef11845a8f268f81a16f24f2ea8f4d619e022b61db225d4ae91125c")
+    (cons "isr_counter_read_rejects_short" "c6f7b7ad9a3d6e26718f1bf0be8c56162c0ccb632d71f8deccd66ea32ca5799f")
+    (cons "isr_spin_trylock_traps_misaligned" "78cddde15db560ed2d8e64f7aa140141082bc4448b8b713ab01c0775de5965f5")
+    (cons "isr_spin_unlock_traps_misaligned" "c415b2f0966c11f3797e9b32dfcf8ac5970f3514217ae9c1a179cc5c60b23027")
+    (cons "isr_counter_inc_traps_misaligned" "64168704632fc29bbb8381b924c5ccc9798ac7b2a435e6a72d7e5c5e29454647")
+    (cons "isr_counter_read_traps_misaligned" "6470f31fd0588b3b4b8569c3403dcf1c6bde2da18acc4f80f16e1f99f9f4705d")
+    (cons "isr_spin_trylock_acquires_when_free" "34049a1a109bfc5fcf1c8025ab78798407913d95c321b93cffbf1cd3ce6c0acc")
+    (cons "isr_spin_trylock_mutual_exclusion" "171fec884e2803f295ea3550b8717d1a1743d67ae02d45e3daacb54157b9b881")
+    (cons "isr_spin_trylock_second_acquire_denied" "b68db883c794e3ed59012c7daa5e5ba562651c252304d3f33130af421cec4213")
+    (cons "isr_spin_unlock_releases_and_reacquires" "4fe11b2345f71fff69842c7b0525e7b144aa768976fc7b939dc2ac0074446822")
+    (cons "isr_spin_lock_wait_acquires_free" "583ef17af175029dfdc78cb3978deecb9e262f3cd59774481d513c1c1ed07e26")
+    (cons "isr_spin_lock_wait_timeout_when_held" "629230fbf239e5eab590d02ed1bc7630abd45c9a661e5c383835a344b9897070")
+    (cons "isr_counter_inc_and_read_roundtrip" "b1a27b4e04bbb4cfcd4a518d72bdc4d79a7024b31753e95e37eb115722cd7c28")))
+
+;; Returns (namespace-prefix . pin-list) for an Alien-S Lean file with pinned public theorems, or nil.
+(def rv-alien-s-pins-for (label)
+  (cond
+    ((equal label "AlienSModel.lean") (cons "AlienSModel." (rv-alien-s-model-pins)))
+    ((equal label "A64HalRefinementProofs.lean") (cons "AlienOS.A64HalRefinementProofs." (rv-alien-s-a64-pins)))
+    ((equal label "RuntimeLeavesProofs.lean") (cons "AlienRuntime.RuntimeLeavesProofs." (rv-alien-s-rt-pins)))
+    ((equal label "IsrAtomicsProofs.lean") (cons "AlienOS.IsrAtomicsProofs." (rv-alien-s-isr-pins)))
+    (t nil)))
+
+;; Converts raw 32-byte digest to 64 lowercase hex characters.
+(def rv-bytes-hex-loop (raw i n sb)
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte raw i))
+           (hi (fx/ b 16))
+           (lo (fx- b (fx* hi 16)))
+           (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+           (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+      (rv-bytes-hex-loop raw (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb hc) lc)))))
+
+;; Computes the 64-char lowercase SHA-256 hex digest of a UTF-8 string.
+(def rv-sha256-hex (s)
+  (let ((dg (sha256 s)))
+    (if (fx= (len dg) 64) dg (rv-bytes-hex-loop dg 0 (len dg) (strbuf-new 64)))))
+
+;; Verifies every (name . expected-sha256) pair against norm; returns ('ok) or ('err . msg).
+(def rv-check-alien-s-pins-loop (norm pins label)
+  (if (null pins)
     (cons 'ok nil)
-    (let ((act (rv-extract-thm-stmt raw "N17_prov_rule_matches_os_access")))
-      (if (and (stringp act) (equal act (rv-n17-expected-stmt)))
-        (cons 'ok nil)
-        (cons 'err (cat label ": N17_prov_rule_matches_os_access statement does not match frozen Section 3.4 proposition"))))))
+    (let* ((p (car pins))
+           (name (car p))
+           (want (cdr p))
+           (stmt (rv-extract-thm-full-stmt norm name)))
+      (cond
+        ((not (stringp stmt))
+         (cons 'err (cat label ": missing pinned theorem statement for '" name "'")))
+        ((not (equal (rv-sha256-hex stmt) want))
+         (cons 'err (cat label ": pinned statement SHA-256 mismatch on theorem '" name
+                         "' (expected " want ", got " (rv-sha256-hex stmt) ")")))
+        (t (rv-check-alien-s-pins-loop norm (cdr pins) label))))))
+
+;; Skips to end of a Lean `--` line comment, returning the index of the newline (or n).
+(def rv-skip-line-cmt (txt i n)
+  (if (or (fx>= i n) (fx= (byte txt i) 10)) i (rv-skip-line-cmt txt (fx+ i 1) n)))
+
+;; Skips a nested Lean `/- ... -/` block comment starting after the opening `/-`.
+(def rv-skip-block-cmt (txt i n depth)
+  (cond
+    ((or (fx>= i n) (fx<= depth 0)) i)
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45))
+     (rv-skip-block-cmt txt (fx+ i 2) n (fx+ depth 1)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 47))
+     (rv-skip-block-cmt txt (fx+ i 2) n (fx- depth 1)))
+    (t (rv-skip-block-cmt txt (fx+ i 1) n depth))))
+
+;; Copies a Lean string literal verbatim into sb starting after the opening `"`.
+(def rv-copy-lean-str (txt i n sb)
+  (cond
+    ((fx>= i n) (cons i sb))
+    ((and (fx= (byte txt i) 92) (fx< (fx+ i 1) n))
+     (rv-copy-lean-str txt (fx+ i 2) n (strbuf-push-byte! (strbuf-push-byte! sb 92) (byte txt (fx+ i 1)))))
+    ((fx= (byte txt i) 34) (cons (fx+ i 1) (strbuf-push-byte! sb 34)))
+    (t (rv-copy-lean-str txt (fx+ i 1) n (strbuf-push-byte! sb (byte txt i))))))
+
+;; Strips Lean `--` and `/- ... -/` comments while preserving string literals verbatim (so pinned sysreg names stay hashed).
+(def rv-strip-comments-keep-strings-loop (txt i n sb)
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 45) (fx= (byte txt (fx+ i 1)) 45))
+     (rv-strip-comments-keep-strings-loop txt (rv-skip-line-cmt txt (fx+ i 2) n) n (strbuf-push-byte! sb 32)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte txt i) 47) (fx= (byte txt (fx+ i 1)) 45))
+     (rv-strip-comments-keep-strings-loop txt (rv-skip-block-cmt txt (fx+ i 2) n 1) n (strbuf-push-byte! sb 32)))
+    ((fx= (byte txt i) 34)
+     (let ((r (rv-copy-lean-str txt (fx+ i 1) n (strbuf-push-byte! sb 34))))
+       (rv-strip-comments-keep-strings-loop txt (car r) n (cdr r))))
+    (t (rv-strip-comments-keep-strings-loop txt (fx+ i 1) n (strbuf-push-byte! sb (byte txt i))))))
+
+;; Verifies pinned proposition statements for proof files whose theorem statements are frozen (N17 + Alien-S).
+(def rv-check-pinned-statements (raw label)
+  (cond
+    ((equal label "OsNetAccessBridge.lean")
+     (let ((act (rv-extract-thm-stmt raw "N17_prov_rule_matches_os_access")))
+       (if (and (stringp act) (equal act (rv-n17-expected-stmt)))
+         (cons 'ok nil)
+         (cons 'err (cat label ": N17_prov_rule_matches_os_access statement does not match frozen Section 3.4 proposition")))))
+    ((not (null (rv-alien-s-pins-for label)))
+     (let* ((spec (rv-alien-s-pins-for label))
+            (code (rv-strip-comments-keep-strings-loop raw 0 (len raw) (strbuf-new (len raw))))
+            (norm (string-join (s/split-ws code) " ")))
+       (rv-check-alien-s-pins-loop norm (cdr spec) label)))
+    (t (cons 'ok nil))))
 
 ;; Stable N19 clause ids (first column of bench/verify/os/n19_clauses.txt, Appendix A.7 right column).
 (def rv-aliennet-n19-clause-ids ()
@@ -9930,7 +10182,9 @@
        (if (null bad)
          (cons 'ok nil)
          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))))
-    ((or (equal label "ExtractedA64Hal.lean") (equal label "ExtractedRuntimeLeaves.lean"))
+    ((or (equal label "ExtractedA64Hal.lean")
+         (equal label "ExtractedRuntimeLeaves.lean")
+         (equal label "ExtractedIsrAtomics.lean"))
      (let* ((imps (rv-lean-file-imports raw))
             (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel"))))
        (cond
@@ -9960,6 +10214,17 @@
           (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
          ((null (member "ExtractedRuntimeLeaves" imps))
           (cons 'err (cat label ": missing mandatory 'import ExtractedRuntimeLeaves'")))
+         (t (cons 'ok nil)))))
+    ((equal label "IsrAtomicsProofs.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienSModel" "ExtractedIsrAtomics"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict Alien-S Init-only allowlist")))
+         ((null (member "AlienSModel" imps))
+          (cons 'err (cat label ": missing mandatory 'import AlienSModel'")))
+         ((null (member "ExtractedIsrAtomics" imps))
+          (cons 'err (cat label ": missing mandatory 'import ExtractedIsrAtomics'")))
          (t (cons 'ok nil)))))
     ((or (s/starts-with label "OsWhole") (s/starts-with label "AlienOsWholeSystem"))
      (let* ((imps (rv-lean-file-imports raw)) (allowed (rv-alienfs-allowed-imports label))
@@ -11372,14 +11637,30 @@
              "EJ8_constructive_non_vacuity_and_refutation_witnesses")))
     ((equal label "OsWholeSystemObligations.lean") (rv-os-whole-obligations-required))
     ((equal label "AlienOsWholeSystemCert.lean") (rv-os-whole-cert-required))
+    ((not (null (rv-alien-s-pins-for label)))
+     (let ((spec (rv-alien-s-pins-for label)))
+       (rv-prefix-names (car spec) (rv-pin-names (cdr spec) nil))))
     (t nil)))
 
-;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
+;; Collects the theorem names (first element of each pair) from a pin list.
+(def rv-pin-names (pins acc)
+  (if (null pins)
+    (reverse acc)
+    (rv-pin-names (cdr pins) (cons (car (car pins)) acc))))
+
+;; Check that every required headline theorem of label is among the public theorems pub (and exact count for
+;; pinned Alien-S suites): ('ok) or ('err . msg).
 (def rv-check-required-theorems (pub label)
-  (let ((missing (rv-find-missing-theorems (rv-required-theorems label) (rv-name-set pub (map)) nil)))
-    (if (null missing)
-      (cons 'ok nil)
-      (cons 'err (cat label ": missing required headline theorem(s): " (string-join missing ", "))))))
+  (let* ((req (rv-required-theorems label))
+         (as-pin (rv-alien-s-pins-for label))
+         (missing (rv-find-missing-theorems req (rv-name-set pub (map)) nil)))
+    (cond
+      ((not (null missing))
+       (cons 'err (cat label ": missing required headline theorem(s): " (string-join missing ", "))))
+      ((and (not (null as-pin)) (not (fx= (length pub) (length req))))
+       (cons 'err (cat label ": public theorem count mismatch: expected exactly " (str (length req))
+                       " pinned public theorem(s), found " (str (length pub)))))
+      (t (cons 'ok nil)))))
 
 ;; Detect positive timeout in seconds for `--verify-acr-file` from VERIFY_STEP_TIMEOUT (default 300).
 (def rv-detect-acr-timeout () !exec
@@ -11427,13 +11708,20 @@
 (def rv-crypto-generated-p (kind)
   (or (eq kind 'extracted) (eq kind 'prelude) (eq kind 'alien-s-extracted) (eq kind 'alien-s-prelude)))
 
-;; True when a module name belongs to the Typed Alien-S extracted suite under bench/verify/alien_s/.
+;; Looks up an Alien-S suite entry by module name from the single rv-alien-s-suite table.
+(def rv-alien-s-suite-find (entries nm)
+  (cond
+    ((null entries) nil)
+    ((equal (at (car entries) 0) nm) (car entries))
+    (t (rv-alien-s-suite-find (cdr entries) nm))))
+
+;; True when a module name belongs to the Typed Alien-S extracted suite (derived from rv-alien-s-suite).
 (def rv-alien-s-mod-p (nm)
-  (or (equal nm "AlienSModel")
-      (equal nm "ExtractedA64Hal")
-      (equal nm "A64HalRefinementProofs")
-      (equal nm "ExtractedRuntimeLeaves")
-      (equal nm "RuntimeLeavesProofs")))
+  (not (null (rv-alien-s-suite-find (rv-alien-s-suite) nm))))
+
+;; Builds the exact shell regeneration command for a generated Alien-S entry (for stale-file hints).
+(def rv-alien-s-regen-cmd (entry)
+  (cat "./build/alien-lean --alien-s " (string-join (at entry 4) " ") " --out " (at entry 2)))
 
 ;; Resolve repo-relative --file and --source path arguments against root for alien-lean --alien-s.
 (def rv-alien-s-resolve-args (root args acc)
@@ -11526,7 +11814,7 @@
                     ((s/starts-with (at entry 2) "bench/verify/touch/") "./bench/verify/run_verify.aln --touch-extract")
                     ((s/starts-with (at entry 2) "bench/verify/game/") "./bench/verify/run_verify.aln --game-extract")
                     ((s/starts-with (at entry 2) "bench/verify/db/") "./bench/verify/run_verify.aln --db-extract")
-                    ((s/starts-with (at entry 2) "bench/verify/alien_s/") "./bench/verify/run_verify.aln --alien-s-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/alien_s/") (rv-alien-s-regen-cmd entry))
                     (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
                          (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
@@ -11853,119 +12141,120 @@
                                           (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
                               0)))))))))))))))))
 
-;; Run live `build/alien-lean --alien-s ... --check` byte-exact freshness gate on one generated Alien-S Lean module.
-(def rv-alien-s-check-fresh-one (root alien-lean mod) (!io !fs-ro !exec !try)
-  (let ((entry (rv-crypto-module-entry mod)))
-    (if (null entry)
-      (cons 'err (cat mod ": missing registry entry"))
-      (let* ((rel (at entry 2))
-             (abs (sh/path-join root rel))
-             (argv (append (list alien-lean "--alien-s")
-                           (append (rv-alien-s-resolve-args root (at entry 4) nil)
-                                   (list "--check" "--out" abs))))
-             (r (sh/exec-timeout (rv-detect-acr-timeout) nil argv "")))
-        (if (fx= (at r 0) 0)
-          (progn
-            (print (cat "[OK] freshness --check passed: " rel))
-            (cons 'ok nil))
-          (cons 'err (cat rel ": freshness --check failed (drift detected): " (at r 1) (at r 2))))))))
+;; Run live `build/alien-lean --alien-s ... --check` byte-exact freshness gate on one generated Alien-S Lean entry.
+(def rv-alien-s-check-fresh-one (root alien-lean entry) (!io !fs-ro !exec !try)
+  (let* ((rel (at entry 2))
+         (abs (sh/path-join root rel))
+         (argv (append (list alien-lean "--alien-s")
+                       (append (rv-alien-s-resolve-args root (at entry 4) nil)
+                               (list "--check" "--out" abs))))
+         (r (sh/exec-timeout (rv-detect-acr-timeout) nil argv "")))
+    (if (fx= (at r 0) 0)
+      (progn
+        (print (cat "[OK] freshness --check passed: " rel))
+        (cons 'ok nil))
+      (cons 'err (cat rel ": freshness --check failed (drift detected; regenerate with `"
+                      (rv-alien-s-regen-cmd entry) "`): " (at r 1) (at r 2))))))
 
-;; Check byte-exact freshness across all generated Alien-S modules in order; fails closed on any 1-byte drift.
-(def rv-alien-s-check-fresh-all (root alien-lean mods) (!io !fs-ro !exec !try)
-  (if (null mods)
-    (cons 'ok nil)
-    (let ((r (rv-alien-s-check-fresh-one root alien-lean (car mods))))
-      (if (eq (car r) 'ok) (rv-alien-s-check-fresh-all root alien-lean (cdr mods)) r))))
+;; Check byte-exact freshness across all generated Alien-S entries in rv-alien-s-suite order; fails closed on any drift.
+(def rv-alien-s-check-fresh-all (root alien-lean entries acc) (!io !fs-ro !exec !try)
+  (cond
+    ((null entries) (cons 'ok acc))
+    ((not (rv-crypto-generated-p (at (car entries) 1)))
+     (rv-alien-s-check-fresh-all root alien-lean (cdr entries) acc))
+    (t
+     (let ((r (rv-alien-s-check-fresh-one root alien-lean (car entries))))
+       (if (eq (car r) 'ok) (rv-alien-s-check-fresh-all root alien-lean (cdr entries) (fx+ acc 1)) r)))))
 
-;; Audit and compile one Alien-S module inside snap-dir under isolated LEAN_PATH with 1-to-1 #print axioms verification.
+;; Audit and compile one Alien-S module inside snap-dir under isolated LEAN_PATH with required-theorem,
+;; statement-SHA256-pin, import-allowlist, shadowing, and 1-to-1 #print axioms verification.
 ;; Returns ('ok . (pub-count . aud-count)) or ('err . msg).
-(def rv-alien-s-verify-one (root mod emit-olean snap-dir lean-bin) (!io !fs !exec !try)
-  (let ((entry (rv-crypto-module-entry mod)))
-    (if (null entry)
-      (cons 'err (cat mod ": missing registry entry"))
-      (let* ((rel (at entry 2))
-             (abs (sh/path-join root rel))
-             (rd (rv-read-nonlink-file abs)))
-        (if (not (car rd))
-          (cons 'err (cat rel ": cannot read: " (cdr rd)))
-          (let* ((raw (cdr rd))
-                 (label (sh/basename abs))
-                 (proof-p (eq (at entry 1) 'proof))
-                 (g (rv-static-gate raw label t))
-                 (cov (cond
-                        ((not (eq (car g) 'ok)) g)
-                        (proof-p (rv-check-audit-coverage (cdr g) label t))
-                        (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
-                 (mi (if (eq (car cov) 'ok) (rv-check-module-imports raw label) cov))
-                 (sh (if (and (eq (car mi) 'ok) proof-p)
-                       (rv-check-extracted-shadowing raw (at (cdr g) 3) label root)
-                       mi)))
-            (if (not (eq (car sh) 'ok))
-              sh
-              (let* ((pub (at (cdr g) 0))
-                     (file-aud (cdr cov))
-                     (synth-p (and (not proof-p) (null file-aud) (not (null pub))))
-                     (snap-bytes (if synth-p (cat raw "\n" (rv-build-synth-axiom-audits pub nil)) raw))
-                     (expected-aud (if synth-p pub file-aud))
-                     (src (sh/path-join snap-dir (cat mod ".lean")))
-                     (olean (sh/path-join snap-dir (cat mod ".olean")))
-                     (wr (rv-try-write-file src snap-bytes)))
-                (if (not (car wr))
-                  (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
-                  (let* ((lcmd (if emit-olean
-                                 (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
-                                 (list lean-bin "--tstack=8192" "-DwarningAsError=true" src)))
-                         (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
-                         (out (cat (at res 1) (at res 2)))
-                         (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
-                    (if (not (eq (car chk) 'ok))
-                      (cons 'err (cat (cdr chk) (if (fx> (len out) 0) (cat "\n" out) "")))
-                      (progn
-                        (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
-                                    (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
-                        (cons 'ok (cons (length pub) (cdr chk)))))))))))))))
+(def rv-alien-s-verify-one (root entry snap-dir lean-bin) (!io !fs !exec !try)
+  (let* ((mod (at entry 0))
+         (kind (at entry 1))
+         (emit-olean (rv-crypto-generated-p kind))
+         (rel (at entry 2))
+         (abs (sh/path-join root rel))
+         (rd (rv-read-nonlink-file abs)))
+    (if (not (car rd))
+      (cons 'err (cat rel ": cannot read: " (cdr rd)))
+      (let* ((raw (cdr rd))
+             (label (sh/basename abs))
+             (proof-p (eq kind 'proof))
+             (g (rv-static-gate raw label t))
+             (cov (cond
+                    ((not (eq (car g) 'ok)) g)
+                    (proof-p (rv-check-audit-coverage (cdr g) label t))
+                    (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
+             (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
+             (ps (if (eq (car rq) 'ok) (rv-check-pinned-statements raw label) rq))
+             (mi (if (eq (car ps) 'ok) (rv-check-module-imports raw label) ps))
+             (sh (if (and (eq (car mi) 'ok) proof-p)
+                   (rv-check-extracted-shadowing raw (at (cdr g) 3) label root)
+                   mi)))
+        (if (not (eq (car sh) 'ok))
+          sh
+          (let* ((pub (at (cdr g) 0))
+                 (file-aud (cdr cov))
+                 (synth-p (and (not proof-p) (null file-aud) (not (null pub))))
+                 (snap-bytes (if synth-p (cat raw "\n" (rv-build-synth-axiom-audits pub nil)) raw))
+                 (expected-aud (if synth-p pub file-aud))
+                 (src (sh/path-join snap-dir (cat mod ".lean")))
+                 (olean (sh/path-join snap-dir (cat mod ".olean")))
+                 (wr (rv-try-write-file src snap-bytes)))
+            (if (not (car wr))
+              (cons 'err (cat label ": failed to write snapshot: " (cdr wr)))
+              (let* ((lcmd (if emit-olean
+                             (list lean-bin "--tstack=8192" "-DwarningAsError=true" "-R" snap-dir "-o" olean src)
+                             (list lean-bin "--tstack=8192" "-DwarningAsError=true" src)))
+                     (res (sh/exec-timeout (rv-detect-acr-timeout) (list (cons "LEAN_PATH" snap-dir)) lcmd ""))
+                     (out (cat (at res 1) (at res 2)))
+                     (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
+                (if (not (eq (car chk) 'ok))
+                  (cons 'err (cat (cdr chk) (if (fx> (len out) 0) (cat "\n" out) "")))
+                  (progn
+                    (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
+                                (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
+                    (cons 'ok (cons (length pub) (cdr chk)))))))))))))
 
-;; Run the ordered list of (mod . emit-olean) specs inside snap-dir, accumulating (pub-total . aud-total).
-(def rv-alien-s-verify-all (root items snap-dir lean-bin pub-acc aud-acc) (!io !fs !exec !try)
-  (if (null items)
+;; Run all rv-alien-s-suite entries in exact dependency order inside snap-dir, accumulating (pub-total . aud-total).
+(def rv-alien-s-verify-all (root entries snap-dir lean-bin pub-acc aud-acc) (!io !fs !exec !try)
+  (if (null entries)
     (cons 'ok (cons pub-acc aud-acc))
-    (let* ((it (car items))
-           (r (rv-alien-s-verify-one root (car it) (cdr it) snap-dir lean-bin)))
+    (let ((r (rv-alien-s-verify-one root (car entries) snap-dir lean-bin)))
       (if (eq (car r) 'ok)
-        (rv-alien-s-verify-all root (cdr items) snap-dir lean-bin
+        (rv-alien-s-verify-all root (cdr entries) snap-dir lean-bin
           (fx+ pub-acc (car (cdr r))) (fx+ aud-acc (cdr (cdr r))))
         r))))
 
 ;; `--alien-s-extract`: verify byte-exact freshness (--check) of all generated Alien-S Lean files against live
-;; `build/alien-lean --alien-s`, then compile and axiom-audit all 5 modules in dependency order under isolated LEAN_PATH.
+;; `build/alien-lean --alien-s`, then compile and axiom-audit every suite module in order under isolated LEAN_PATH.
 (def rv-run-alien-s-extract (root lean-opt) (!io !fs !exec !try)
   (let* ((alien-lean (sh/path-join root "build/alien-lean"))
-         (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt)))
+         (lean-bin (if (null lean-opt) (sh/find-lean) lean-opt))
+         (suite (rv-alien-s-suite)))
     (cond
       ((not (sh/file-p alien-lean))
        (progn (print-err (cat "[FAIL] alien-s-extract: missing " alien-lean " (run make all)")) 1))
       ((null lean-bin)
        (progn (print-err "[FAIL] alien-s-extract: lean not found in PATH") 1))
       (t
-       (let ((fr (rv-alien-s-check-fresh-all root alien-lean
-                   (list "AlienSModel" "ExtractedA64Hal" "ExtractedRuntimeLeaves"))))
+       (let ((fr (rv-alien-s-check-fresh-all root alien-lean suite 0)))
          (if (not (eq (car fr) 'ok))
            (progn (print-err (cat "[FAIL] alien-s-extract: " (cdr fr))) 1)
            (let ((snap-dir (sh/mktemp-dir "alien_s_extract_snap")))
              (if (null snap-dir)
                (progn (print-err "[FAIL] alien-s-extract: failed to create private snapshot directory") 1)
-               (let* ((order (list (cons "AlienSModel" t)
-                                   (cons "ExtractedA64Hal" t)
-                                   (cons "A64HalRefinementProofs" nil)
-                                   (cons "ExtractedRuntimeLeaves" t)
-                                   (cons "RuntimeLeavesProofs" nil)))
-                      (vr (rv-alien-s-verify-all root order snap-dir lean-bin 0 0))
-                      (_rm (sh/rm-rf snap-dir)))
+               (let* ((vr (rv-alien-s-verify-all root suite snap-dir lean-bin 0 0))
+                      (_rm (sh/rm-rf snap-dir))
+                      (n-fresh (cdr fr))
+                      (n-mods (length suite)))
                  (if (eq (car vr) 'ok)
                    (progn
-                     (print (cat "[PASS] alien-s-extract: 3/3 freshness --check, 5/5 Init-only modules, "
+                     (print (cat "[PASS] alien-s-extract: " (str n-fresh) "/" (str n-fresh) " freshness --check, "
+                                 (str n-mods) "/" (str n-mods) " Init-only modules, "
                                  (str (car (cdr vr))) " public theorem(s), "
-                                 (str (cdr (cdr vr))) " axiom report(s) verified (0 sorry, 0 warnings)"))
+                                 (str (cdr (cdr vr))) " axiom report(s) & statement pins verified (0 sorry, 0 warnings)"))
                      0)
                    (progn
                      (print-err (cat "[FAIL] alien-s-extract: " (cdr vr)))
