@@ -1,8 +1,74 @@
-# Typed Alien-S: a no-GC subset for native code
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-lang-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-lang-banner-light.svg">
+    <img src="assets/alien-lang-banner-light.svg" alt="Typed Alien-S: No-GC Native Systems & Runtime Leaf Subset" width="440">
+  </picture>
+</p>
 
-Alien-S is intended to feel like Alien at the source level and like C at the memory boundary: typed, unboxed values; no garbage collector or implicit allocations; no need to know registers or instruction encodings. This prototype is a **trusted runtime authoring interface**, not a new CLI or a sandbox for untrusted code.
+# Typed Alien-S: No-GC Systems & Runtime Leaf Subset
+
+[Docs Index](README.md) · [AIR Reference](AIR.md) · [Compiler Internals](internals.md) · [Why Alien Is Fast](WHY-ALIEN-IS-FAST.md) · [AlienOS Design](ALIEN-OS-DESIGN.md) · [All Benchmarks](benchmarks.md)
+
+**Typed Alien-S** is Alien's no-GC, unboxed, bounds-checked native leaf dialect for writing runtime hot paths, freestanding Ring-0 microkernels, hardware abstraction layers (HALs), storage leaves, and interrupt handlers. It is designed to feel like Alien at the source level and like C at the memory boundary: unboxed 64-bit scalars, borrowed byte slices, automatic bounds-check elimination, zero implicit heap allocation, and zero register or instruction-encoding boilerplate.
+
+> **Trust Boundary:** Typed Alien-S is a **trusted runtime and kernel authoring interface**, not a standalone CLI language or a sandbox for untrusted code. Bounds and alignment checks defend against logic bugs and malformed buffer data, while callers remain responsible for passing valid live memory spans and appropriate hardware mappings.
+
+## Table of Contents
+
+1. [Where Typed Alien-S Fits in the Alien Stack](#where-typed-alien-s-fits-in-the-alien-stack)
+2. [Types, Borrowed Slices, and Calling ABI](#types-borrowed-slices-and-calling-abi)
+3. [Surface Language Reference](#surface-language-reference)
+4. [Multi-Leaf Modules: `struct-layout` and `call-leaf`](#multi-leaf-modules-struct-layout-and-call-leaf)
+5. [Bounds-Check Elimination and Leaf Codegen](#bounds-check-elimination-and-leaf-codegen)
+6. [Checked MMIO and hardware fences](#checked-mmio-and-hardware-fences)
+7. [Checked 64-Bit Atomic Slice Operations and ISR Leaves](#checked-64-bit-atomic-slice-operations-and-isr-leaves)
+8. [Privileged and ISA Intrinsics](#privileged-and-isa-intrinsics)
+9. [Real-World Leaf Patterns and Verified Performance](#real-world-leaf-patterns-and-verified-performance)
+10. [Compilation Pipeline, Runtime Integration, and Verification](#compilation-pipeline-runtime-integration-and-verification)
+
+---
+
+## Where Typed Alien-S Fits in the Alien Stack
+
+Alien separates high-level application code from low-level runtime, bare-metal, and GPU code through four cleanly layered dialects that share the same S-expression tooling and verification discipline:
+
+- **Ordinary Alien ([`language-guide.md`](language-guide.md)):**
+  - Pure, immutable, GC-managed language with tagged values, gradual-to-strict types, affine `!T` in-place reuse, scoped `(with-arena ...)`, capabilities, green actors, and 10 native/Wasm32 targets.
+  - Best for applications, standard libraries, compilers, databases, web services, UI, and pure decision kernels.
+- **Typed Alien-S (this page; [`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)):**
+  - No-GC, allocation-free, safepoint-free leaf subset over unboxed `i64` scalars and borrowed `(slice u8)` / `(slice u8 mut)` views, lowered directly through `AIR-L` to x86-64 and AArch64 machine code.
+  - Enforces checked memory, alignment, MMIO, and atomic access with automatic difference-constraint bounds-check elimination, verifiable under `alien-ir-verify --strict-unpriv`.
+  - Best for runtime byte/string/numeric leaves, freestanding Ring-0 KVM microkernels, NVMe/ACPI/FDT/GICv3 HAL drivers, AlienFS data-plane leaves, and bare-metal verified-boot Stage-1 kernels.
+- **Alien-S v2 ([`xa_air_rt.aln`](../src/xa_air_rt.aln), [`AIR.md`](AIR.md#9-the-runtime-in-alien-s-v2)):**
+  - Lower-level, unsafe privileged runtime `routine` DSL supporting `ptr`, `val`, `f64`, explicit tag/header manipulation, GC safepoints, Thread Context (`TC`) slots, and raw `(sys ...)` syscalls.
+  - Typed Alien-S expands into a safe, restricted subset of Alien-S v2 `routine` forms; Alien-S v2 itself is reserved for the allocator, GC, runtime syscalls, and tagged-value intrinsics.
+- **Alien-S-GPU ([`lib/ml/gpu_ir.aln`](../lib/ml/gpu_ir.aln), [`lib/ml/defkernel.aln`](../lib/ml/defkernel.aln)):**
+  - Pure (`--caps none`) GPU kernel IR compiling to PTX, Metal, Vulkan, and C11 with static 32-bank shared-memory verification and 0-spill `ptxas` gating.
+
+---
+
+## Types, Borrowed Slices, and Calling ABI
+
+Typed Alien-S intentionally keeps its type universe minimal so every value maps directly to general-purpose CPU registers with zero boxing or GC metadata:
+
+- **Scalar type (`i64`):**
+  - Unboxed 64-bit two's-complement integer (wrapping arithmetic, no BigInt promotion).
+  - All local variables, intermediate expressions, and the single return value have type `i64`.
+  - Integer literals must fit within signed 64-bit range (`-2^63 .. 2^63 - 1`).
+- **Borrowed byte slices (`(slice u8)` and `(slice u8 mut)`):**
+  - Valid in parameter positions only (never stored in locals or returned).
+  - `(slice u8)` is read-only: any `put*!`, `field-put!`, `mmio-put-*!`, or mutating `atomic-*!` form on it is rejected at expansion time.
+  - `(slice u8 mut)` opts into checked in-place writes and narrows automatically to `(slice u8)` when passed to a read-only `call-leaf` parameter.
+  - Slices are borrowed views, not heap-allocated Alien `slice` objects: passing one copies zero bytes and performs zero allocation.
+- **Two-word flattened ABI:**
+  - Every `(slice u8)` or `(slice u8 mut)` parameter flattens into two consecutive 64-bit ABI arguments: a raw base address word (`base`) followed by a signed byte length (`len`).
+  - Under `xa-air-rt-s-expand-mod`, module leaves use a raw single-result ABI (`no-tc`, compatible with C SysV x86-64 and AAPCS64 register conventions) and never touch Alien's Thread Context or multiple-value slots.
+  - Every module leaf signature is capped at **6 flattened ABI words** so all arguments pass strictly in registers (`rdi..r9` on x86-64, `x0..x5` on AArch64) with zero stack argument traffic (standalone runtime leaves have no 6-word cap).
+  - Standalone runtime leaves expanded via `xa-air-rt-s-expand` retain Alien's internal runtime ABI.
 
 ```lisp
+;; Counts zero bytes in a borrowed buffer with zero GC, zero allocation, and elided bounds checks.
 (def count-zero ((bytes (slice u8))) -> i64
   (let* ((i i64 0)
          (count i64 0))
@@ -13,141 +79,306 @@ Alien-S is intended to feel like Alien at the source level and like C at the mem
     (return count)))
 ```
 
-- Parameters are `i64`, read-only `(slice u8)`, or opt-in writable `(slice u8 mut)`; locals and the single return are `i64`. Both slice forms are borrowed views with the same two-word internal ABI: an address word followed by a signed byte count. Passing a slice does not copy bytes or allocate, and it is not an Alien `slice` object.
-- `let` binds scalar locals in parallel (evaluating all initializers in the enclosing scope and rejecting duplicate names in one binding list); `let*` binds sequentially; `set!` updates a scalar binding local to the routine. `if`, `while`, `break` (inside `while`), `progn`, and `return` control execution. An expression `if` has two `i64` branches.
-- `+`, `-`, `*` use 64-bit wrapping arithmetic, with no BigInt promotion; `umulh` and `mulh` return the high 64 bits of unsigned and signed 64x64->128 products; `bit-and`, `bit-or`, `bit-xor`, and unary `bit-not` / `neg` are 64-bit bitwise and two's-complement operations; `shl`, `shr` (logical), and `sar` (arithmetic) are 64-bit shifts with the count masked modulo 64 (`0..63`); `(ctz x)` and `(clz x)` count trailing/leading zero bits (`64` for `0`, using baseline x86-64 `bsf`/`bsr` with no `TZCNT`/`LZCNT` required); `(bswap64 x)` reverses byte order; `(popcnt x)` counts set bits (`0..64`, requiring CPUID `POPCNT` on x86-64 and enabled FP/SIMD on AArch64, so it is normal-context only and not ISR-safe); `(popcnt-swar x)` computes the same 64-bit Hamming weight branchlessly using pure integer ALU operations with zero CPUID `POPCNT` and zero FP/SIMD usage (100% ISR-safe on both x86-64 and AArch64); signed comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`), unsigned comparisons (`u<`, `u<=`, `u>`, `u>=`), and short-circuit boolean connectives (`and`, `or`, `not`) produce `bool`. An `i64` literal must fit in 64 signed bits. Conditions are boolean expressions, not integer truthiness. Identifiers are nonempty symbols other than `nil` and `t`; the `xa-s-` prefix is reserved for generated names.
-- `(len bytes)` reads the supplied length. `(at bytes i)` checks `0 <= i < len` and zero-extends the byte to `i64`. `(load-u16 bytes i)`, `(load-u32 bytes i)`, and `(load-u64 bytes i)` read unaligned little-endian 2-, 4-, and 8-byte words (`load-u16`/`load-u32` zero-extend to `i64`; `load-u64` returns a raw `i64` bit pattern), each checking `len >= w` and `0 <= i <= len - w` without wraparound. `(at-unchecked bytes i)` omits the check and is only for code that already establishes the bound. `(put! dst i val)`, `(put-u16! dst i val)`, `(put-u32! dst i val)`, and `(put-u64! dst i val)` require a `(slice u8 mut)` parameter, check the `w`-byte index range, and for sub-64-bit widths check `0 <= val < 2^(8*w)` before storing; read-only `(slice u8)` parameters reject all `put*!` forms at expansion time.
-- Failed access checks trap with `bounds`, including attempts to access a slice with a negative length. For `at`, `load-u16`/`u32`/`u64`, `put*!`, and struct `field-get`/`field-put!`, the expander tracks difference-constraint bounds facts across `if`, `and`/`or`, `let`/`let*`, `set!`, and `while` invariants (including `(sizeof S)`, `(offsetof S f)`, and `sar`-scaled entry-count bounds such as `(< slot 0) (>= slot (sar (len table) 5))` for overflow-free struct/PTE indexing) and automatically elides proven lower and/or upper index checks while retaining sub-64-bit `put*!` value checks. Successful checked accesses can establish bounds for later accesses, and common non-wrapping index arithmetic can establish nonnegativity. The caller must provide a valid buffer of at least the claimed length and keep it alive for the entire call. Bounds checks cannot validate an arbitrary address or prevent a dangling borrow.
-- Multi-leaf modules expanded via [`xa-air-rt-s-expand-mod`](../src/xa_air_rt_expand.aln) add fixed-layout plain-data structs over normal-memory slices (`(struct-layout [:packed] Name (field u8|u16|u32|u64|i64) ...)`, `sizeof <= 65536`, `(sizeof Name)`, `(offsetof Name field)`, `(field-get Name field slice base-off)`, `(field-put! Name field mut-slice base-off val)` checking `base-off` against `offset + width` before adding `offset`) and acyclic non-GC leaf calls (`(call-leaf callee args...)` capped at 6 flattened ABI words, permitting `(slice u8 mut) -> (slice u8)` narrowing, rejecting direct/mutual recursion cycles, reserved prefixes, and same-variable double-`mut` passes, and lowering to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64; see [`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln); [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln) differentially fuzzes every S1 form, trap boundary and bounds-check elision on both targets against a C reference, and [`tests/run_alien_s_s2_p1c_fuzz.aln`](../tests/run_alien_s_s2_p1c_fuzz.aln) does the same for 2,048 generated leaves aimed at checked MMIO, I/O fences across call-leaf chains, loop versioning and hoisting, read-modify-write, proven-nonzero `tzcnt` and eager conditions). No allocation, tagged values, raw pointer casts, or inline assembly are permitted in this typed subset; every routine remains a `noguard` leaf with no GC safepoint on the normal path. Module leaves use a raw, single-result ABI (`no-tc`) and do not update Alien's multiple-value thread state. Standalone runtime leaves retain the runtime ABI. The runtime's lower-level Alien-S v2 `routine` forms handle allocation, tag operations, and target-specific intrinsics.
-- Leaf code generation: a checked field access with a variable base forms `ptr + base` once and folds the field offset into the memory operand (the address is reused along the guard chain that dominates it); an in-range literal stored to a narrow field needs no value guard; and an index proven nonnegative with a small upper bound needs only the single guard `len < idx + width`. On x86-64, [`xa-be-x64-leaf-call-p`](../src/xa_be_x64_api_b.aln) treats a `call-leaf` site as a call-graph edge, so callers of no-heap-regs leaves also unlock `r12`/`r13`. A leaf compiled earlier in the same module records the caller-saved registers its final code can write ([`xa-be-x64-ipra-ir-mask`](../src/xa_be_x64_api_b.aln)). Later calls to it then clobber only those registers, its argument registers, `rax`, and the flags. Any unaudited instruction, FP/SIMD write, or unknown call target falls back to the full caller-saved set. Leaves called from inside the module start on a 32-byte boundary (`align32`): a small hot leaf starting at 48 mod 64 starves the front end.
-- Loops and conditions: an outermost `while` whose remaining guards would disappear if a slice length were known to be nonnegative is versioned as `(if (< len 0) slow fast)`. The slow copy keeps every guard (a negative length still traps on access), and the fast copy runs with the extra fact, so no check is weakened. Loop-invariant `+ - * shl shr sar xor` terms of a loop test are computed once before the loop, and `and` conjuncts the bounds facts already prove (such as `(>= off 0)` for an index that only grows from 0) are dropped from `if` and `while` tests. `(if c (return a)) (return b)` with literal results, and `(if c a b)` with one literal 0 and the other 1 or a power of two, evaluate c eagerly as 0/1 bits (`zext` of each comparison combined with bitwise `and`/`or`, De Morgan for negation) when c has at most four comparisons of literals, locals or one total ALU operation on them (no slice access or call), so the result has no branch.
+---
+
+## Surface Language Reference
+
+The expander ([`xa_air_rt_expand.aln`](../src/xa_air_rt_expand.aln)) is a strict **whitelist**, not a general macro system: any unrecognized form, allocation, tagged value, closure, raw pointer cast, or inline assembly is rejected at expansion time. Identifiers must be nonempty symbols other than `nil` and `t`, and the `xa-s-` prefix is reserved for compiler-generated temporaries.
+
+### Bindings and Control Flow
+
+- **`(let ((x i64 init) ...) body...)`:** Binds scalar `i64` locals in parallel (all initializers evaluate in the enclosing scope; duplicate names in one binding list are rejected).
+- **`(let* ((x i64 init) ...) body...)`:** Binds scalar `i64` locals sequentially.
+- **`(let-mv ((r0 i64) (r1 i64) ...) <mv-isa-intrinsic> body...)`:** Binds all `i64` outputs of a multi-result ISA intrinsic in parallel.
+- **`(set! x expr)`:** Mutates a scalar `i64` local in place.
+- **`(if cond then [else])`:** Statement conditional; as an `i64` expression, requires both `then` and `else` `i64` branches. Conditions must be boolean expressions (`bool`), never integer truthiness.
+- **`(while cond body...)` and `(break)`:** Structured loop (`break` exits the innermost enclosing `while`).
+- **`(progn stmt...)` and `(return expr)`:** Sequential grouping and `i64` routine return.
+
+### Arithmetic, Bit Manipulation, and Comparisons
+
+- **64-bit wrapping arithmetic:** `+`, `-`, `*`, unary `(neg x)`, plus 64x64->128 high-word multiplies `(umulh a b)` (unsigned) and `(mulh a b)` (signed).
+- **64-bit bitwise operations:** `bit-and`, `bit-or`, `bit-xor`, and unary `(bit-not x)`.
+- **64-bit shifts (count masked modulo 64, `0..63`):** `shl`, `shr` (logical unsigned), and `sar` (arithmetic signed).
+- **Bit counting and byte swapping:**
+  - `(ctz x)` and `(clz x)`: trailing/leading zero counts returning `64` when `x = 0` (baseline x86-64 `bsf`/`bsr` with zero-check, requiring no `TZCNT`/`LZCNT`; `rbit`+`clz` / `clz` on AArch64).
+  - `(bswap64 x)`: 64-bit byte-order reversal.
+  - `(popcnt x)`: population count (`0..64`; uses hardware `POPCNT` on x86-64 and FP/SIMD `cnt` on AArch64, so it is normal-context only and rejected in `(attrs isr)` leaves).
+  - `(popcnt-swar x)`: branchless 64-bit SWAR Hamming weight using pure integer ALU instructions only (zero CPUID `POPCNT`, zero FP/SIMD, 100% ISR-safe on both x86-64 and AArch64).
+- **Comparisons and boolean logic (producing `bool`):**
+  - Signed comparisons: `=`, `!=`, `<`, `<=`, `>`, `>=`.
+  - Unsigned comparisons: `u<`, `u<=`, `u>`, `u>=`.
+  - Short-circuit connectives: `and`, `or`, `not`.
+
+### Checked Slice Loads and Stores
+
+All multi-byte slice accesses are unaligned little-endian and fail closed with a `bounds` trap (`rt_prim_oob`) on out-of-range indices or negative slice lengths:
+
+- **`(len s)`:** Returns the supplied signed byte length of `s`.
+- **`(at s i)`:** Checks `0 <= i < len` and returns the zero-extended byte (`0..255`).
+- **`(load-u16 s i)`, `(load-u32 s i)`, `(load-u64 s i)`:** Check `len >= w` and `0 <= i <= len - w` without wraparound; `load-u16` and `load-u32` zero-extend to `i64`, while `load-u64` returns the raw 64-bit word.
+- **`(put! dst i val)`, `(put-u16! dst i val)`, `(put-u32! dst i val)`, `(put-u64! dst i val)`:** Require a `(slice u8 mut)` parameter, verify the `w`-byte index range, and for sub-64-bit widths (`1`, `2`, `4` bytes) also verify `0 <= val < 2^(8*w)` before storing.
+- **`(at-unchecked s i)`:** Unchecked byte load reserved strictly for trusted runtime code that has already proven the bound externally (avoid in OS/HAL leaves; checked `at` with BCE eliminates the guard automatically when provable).
+
+---
+
+## Multi-Leaf Modules: `struct-layout` and `call-leaf`
+
+Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/xa_air_rt_expand.aln) add fixed-layout plain-data records and acyclic cross-leaf calls while keeping every routine allocation-free and safepoint-free:
+
+### Fixed-Layout Plain-Data Structs (`struct-layout`)
+
+- **Declaration:** `(struct-layout [:packed] Name (field u8|u16|u32|u64|i64) ...)` with `sizeof <= 65536` bytes. Without `:packed`, fields use natural alignment and tail padding; `:packed` lays out fields at byte granularity.
+- **Compile-time layout queries:** `(sizeof Name)` and `(offsetof Name field)` fold to exact integer constants and feed directly into difference-constraint bounds proofs.
+- **Checked field accessors:**
+  - `(field-get Name field slice base-off)` loads the field at `base-off + offsetof(Name, field)`.
+  - `(field-put! Name field mut-slice base-off val)` stores `val` into the field after verifying both bounds and sub-64-bit value range.
+  - Both validate `base-off` against `offset + width` **before** adding `offset` so integer wraparound cannot forge an in-bounds address.
+
+### Acyclic Leaf Calls (`call-leaf`)
+
+- **Call form:** `(call-leaf callee arg ...)` invokes another Typed Alien-S leaf defined in the same module.
+- **Compile-time safety checks:**
+  - Inherits the module leaf `<= 6` flattened ABI word cap (all arguments in registers).
+  - Allows narrowing `(slice u8 mut) -> (slice u8)` automatically, while rejecting `(slice u8) -> (slice u8 mut)`.
+  - Rejects direct or mutual recursion cycles statically (guaranteeing bounded stack depth).
+  - Rejects passing the same mutable slice variable twice as `(slice u8 mut)` in one call (preventing same-parameter mutable aliasing).
+- **Lowering:** Compiles to `call.rt` with `(nogc t)` and zero MIR safepoints on both x86-64 and AArch64.
+
+```lisp
+;; Fixed 32-byte capability slot and bounds-check-elided lookup using sar-scaled entry count.
+(struct-layout CapSlot
+  (obj_id u64)
+  (epoch  u64)
+  (rights u64)
+  (flags  u64))
+
+(def cap-slot-rights ((caps (slice u8)) (slot i64) (expect-epoch i64)) -> i64
+  ;; sizeof(CapSlot) == 32 == (1 << 5); sar proves 0 <= slot*32 <= len(caps)-32 without overflow.
+  (if (or (< slot 0) (>= slot (sar (len caps) 5)))
+    (return -1))
+  (let ((off i64 (shl slot 5)))
+    (if (!= (field-get CapSlot epoch caps off) expect-epoch)
+      (return -2))
+    (return (field-get CapSlot rights caps off))))
+
+(def cap-has-right ((caps (slice u8)) (slot i64) (expect-epoch i64) (need i64)) -> i64
+  (let ((r i64 (call-leaf cap-slot-rights caps slot expect-epoch)))
+    (if (< r 0) (return 0))
+    (return (if (= (bit-and r need) need) 1 0))))
+```
+
+---
+
+## Bounds-Check Elimination and Leaf Codegen
+
+Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by combining a sound difference-constraint solver during expansion with specialized AIR-L and x86-64/AArch64 leaf codegen:
+
+### Difference-Constraint Bounds Proofs (`a - b <= c`)
+
+- The expander tracks exact mathematical-integer constraints `a - b <= c` over scalar locals, slice lengths (`xa-s-len-NAME`), and `0` (`xa-s-zero`) across `if`, `and`/`or`/`not`, `let`/`let*`, `set!`, and validated inductive `while` steps.
+- Recognized idioms include `(sizeof S)`, `(offsetof S f)`, non-wrapping index arithmetic, and `sar`-scaled table entry counts such as `(>= slot (sar (len table) 5))` for 32-byte struct or page-table indexing.
+- A successful checked access establishes bounds facts for subsequent accesses on the same slice; any unproven lower or upper check stays emitted, and sub-64-bit `put*!` value checks are retained unless storing an in-range literal.
+
+### Loop Versioning, Inversion, Hoisting, and Branchless Conditions
+
+- **Nonnegative-length loop versioning:** An outermost `while` whose remaining guards vanish when slice lengths are nonnegative splits into `(if (< len 0) slow fast)`. The slow arm retains every check (so negative lengths still trap faithfully), while the fast arm runs guard-free.
+- **Bottom-tested single-guard inversion (`xa-air-rt-s-try-invert-versioned`):** Eligible loops starting at `0` with `<= len - K` (`1 <= K <= 4096`) invert into a single pre-entry `(< len K)` check plus a bottom-tested loop with one back-edge branch.
+- **Loop-invariant hoisting & redundant-conjunct pruning:** Invariant `+`, `-`, `*`, `shl`, `shr`, `sar`, `xor` subexpressions in loop tests hoist before the loop, and `and` conjuncts already implied by bounds facts (such as `(>= i 0)` on a monotonically increasing index) are removed.
+- **Eager branchless condition evaluation:** `(if c (return a)) (return b)` with literal returns and `(if c a b)` with literal `0` and a power-of-two result compile `c` eagerly into `zext` comparison bits combined with bitwise `and`/`or` (and De Morgan negation) when `c` has at most four total comparisons with no slice access or calls.
+
+### Backend Leaf Optimizations
+
+- **Address-base reuse:** Checked struct accesses with a variable `base-off` compute `ptr + base` once and fold each constant field offset directly into the ModRM/SIB or `ldur`/`stur` memory operand along dominating guard chains.
+- **No-heap-regs (`r12`/`r13`) propagation:** On x86-64, [`xa-be-x64-leaf-call-p`](../src/xa_be_x64_api_b.aln) treats `call-leaf` edges as call-graph leaves so callers of NHR leaves also unlock pinned GC heap registers `r12` and `r13` (and AArch64 unlocks `x26`/`x27`).
+- **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved registers their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or FP/SIMD write falls back conservatively to the full caller-saved set).
+- **32-byte hot-leaf alignment (`align32`):** Module-internal leaves align on 32-byte boundaries (and Ring-0 KVM handlers align on 64-byte cache lines) to avoid front-end decode starvation.
+
+---
 
 ## Checked MMIO and hardware fences
 
-On x86-64 and AArch64, typed leaves can access a caller-supplied device mapping through a byte slice. Use these explicit MMIO operations, not the normal-memory `at`, `load-u*`, `put*!`, or struct field operations:
+On x86-64 and AArch64, typed leaves access caller-supplied device register mappings through byte slices using explicit volatile MMIO operations (never ordinary `at`, `load-u*`, `put*!`, or `field-get`/`field-put!`):
 
-- **`(mmio-load-u8 regs off)`:** Zero-extended `i64` (`0..255`, 1-byte access)
-- **`(mmio-load-u16 regs off)`:** Zero-extended `i64` (`0..65535`, 2-byte aligned)
-- **`(mmio-load-u32 regs off)`:** Zero-extended `i64` (`0..4294967295`, 4-byte aligned)
-- **`(mmio-load-u64 regs off)`:** Raw `i64` bit pattern (8-byte aligned)
-- **`(mmio-put-u8! regs off val)`:** Store unsigned `0..255` (1-byte volatile store)
-- **`(mmio-put-u16! regs off val)`:** Store unsigned `0..65535` (2-byte aligned volatile store)
-- **`(mmio-put-u32! regs off val)`:** Store unsigned `0..4294967295` (4-byte aligned volatile store)
-- **`(mmio-put-u64! regs off val)`:** Store any `i64` bit pattern (8-byte aligned volatile store)
+- **`(mmio-load-u8 regs off)`:** Zero-extended `i64` (`0..255`, 1-byte volatile load).
+- **`(mmio-load-u16 regs off)`:** Zero-extended `i64` (`0..65535`, 2-byte aligned volatile load).
+- **`(mmio-load-u32 regs off)`:** Zero-extended `i64` (`0..4294967295`, 4-byte aligned volatile load).
+- **`(mmio-load-u64 regs off)`:** Raw 64-bit `i64` word (8-byte aligned volatile load).
+- **`(mmio-put-u8! regs off val)`:** 1-byte volatile store (`0 <= val <= 255`).
+- **`(mmio-put-u16! regs off val)`:** 2-byte aligned volatile store (`0 <= val <= 65535`).
+- **`(mmio-put-u32! regs off val)`:** 4-byte aligned volatile store (`0 <= val <= 4294967295`).
+- **`(mmio-put-u64! regs off val)`:** 8-byte aligned volatile store (any `i64` bit pattern).
 
-Loads accept `(slice u8)` or `(slice u8 mut)`; writes require `(slice u8 mut)`. Offsets and lengths are **bytes**. Both the mapping base and `off` must be multiples of the register width, and `len >= width` and `0 <= off <= len - width` must hold. Misalignment, an out-of-range offset, or an out-of-range `u32` value traps with `bounds` before that register is touched. For example, offset 4 is aligned for a 32-bit register but not a 64-bit register. A valid access emits one little-endian, exact-width volatile operation (`l.load.vol` or `l.store.vol`), even if its result is ignored or the same register was just accessed. The compiler cannot merge, eliminate, or hoist the access. Volatility does not itself provide hardware ordering or make an access an atomic read-modify-write.
+Loads accept `(slice u8)` or `(slice u8 mut)`; writes require `(slice u8 mut)`. Both the slice base address and byte offset `off` must be multiples of the register width, and `len >= width` and `0 <= off <= len - width` must hold. Misalignment, out-of-range offsets, or out-of-range narrow store values trap fail-closed with `bounds` **before** touching the device register. Every valid access emits exactly one little-endian, exact-width volatile AIR-L op (`l.load.vol` / `l.store.vol`) that the compiler can never merge, eliminate, or hoist.
 
-- **`(fence-acq)`:**
-  - **x86-64:** `lfence`
-  - **AArch64:** `dmb oshld`
-- **`(fence-rel)`:**
-  - **x86-64:** `sfence`
-  - **AArch64:** `dmb osh`
-- **`(fence-seq)`:**
-  - **x86-64:** `mfence`
-  - **AArch64:** `dsb sy`
+### Hardware Memory Fences
 
-These are hardware and compiler barriers. Use acquire after a device read before consuming data and release to order publication stores before a notification store. On x86-64, `fence-rel` (`sfence`) orders stores only, including write-combining stores. Regular write-back loads already stay ordered before later stores under x86-64 TSO; `sfence` itself does not order loads. Use `fence-seq` (`mfence`) when the protocol needs a full load/store barrier, for example with earlier loads from write-combining memory. On AArch64, `dmb oshld` orders prior loads and `dmb osh` orders prior loads and stores at Outer Shareable scope. Use `dsb sy` for Full System scope or when the core must wait for prior memory accesses to complete.
+- **`(fence-acq)`:** `lfence` on x86-64; `dmb oshld` on AArch64.
+- **`(fence-rel)`:** `sfence` on x86-64; `dmb osh` on AArch64.
+- **`(fence-seq)`:** `mfence` on x86-64; `dsb sy` on AArch64.
 
-No fence configures memory attributes, performs cache maintenance, or substitutes for a device-specific readback. The caller must supply a live device mapping with suitable memory attributes and use only widths and directions the device supports. The checked path is `noguard`, allocation-free and has no GC safepoints. `call-leaf` carries synchronization effects only for callees that perform MMIO or fences directly or through another leaf.
+Use `(fence-acq)` after reading device status before consuming DMA data, and `(fence-rel)` before writing a device doorbell. On x86-64, `sfence` orders stores (including write-combining stores); regular write-back loads stay ordered before later stores under TSO, while `(fence-seq)` (`mfence`) provides a full load/store barrier. On AArch64, `dmb oshld` orders prior loads and `dmb osh` orders loads and stores at Outer Shareable scope; use `(fence-seq)` (`dsb sy`) when full-system completion is required. Synchronization effects propagate transitively across `call-leaf` only for callees that perform MMIO, fences, atomics, or privileged ISA ops.
 
 ```lisp
+;; VirtIO-MMIO queue doorbell publication (x86-64 & AArch64).
 (def notify-queue ((regs (slice u8 mut)) (queue i64)) -> i64
   (fence-rel)
-  (mmio-put-u32! regs 80 queue) ;; virtio-mmio QueueNotify register, byte offset 0x50
+  (mmio-put-u32! regs 80 queue) ;; VirtIO-MMIO QueueNotify at byte offset 0x50
   (return 0))
 ```
 
-## Checked 64-bit Atomic Slice Operations and ISR Leaves
+Production ARM64 GICv3 Redistributor and VirtIO-MMIO HAL drivers written entirely in Typed Alien-S live in [`examples/alien_os/unified_a64/a64_hal_leaves.aln`](../examples/alien_os/unified_a64/a64_hal_leaves.aln).
 
-Typed Alien-S S2 adds checked, naturally 8-byte-aligned 64-bit atomic operations over byte slices on x86-64 and AArch64:
+---
 
-- `(atomic-load-acq-u64 s off)` -> `(slice u8)` or `(slice u8 mut)`: acquire 64-bit load (`mov` + compiler barrier on x86-64 TSO; `ldar` on AArch64).
-- `(atomic-store-rel-u64! s off val)` -> `(slice u8 mut)`: release 64-bit store (`mov` + compiler barrier on x86-64 TSO; `stlr` on AArch64).
-- `(atomic-cas-u64! s off expected desired)` -> `(slice u8 mut)`: seq-cst compare-and-swap returning the previous 64-bit word (`lock cmpxchg` on x86-64; baseline ARMv8.0 `ldaxr`/`stlxr` retry loop on AArch64).
-- `(atomic-xadd-u64! s off delta)` -> `(slice u8 mut)`: seq-cst atomic fetch-add returning the previous 64-bit word (`lock xadd` on x86-64; baseline ARMv8.0 `ldaxr`/`add`/`stlxr` retry loop on AArch64).
+## Checked 64-Bit Atomic Slice Operations and ISR Leaves
 
-Every atomic slice operation checks that both the slice base and `off` are 8-byte aligned and that `len >= 8` and `0 <= off <= len - 8`, trapping with `bounds` fail-closed on misalignment or OOB; a literal or constant-folded misaligned `off` compiles and traps the same way (an unproven access uses a computed `base + off` address). Proven difference-constraint bounds and 8-byte alignment facts are reused across subsequent accesses. All four operations carry synchronization effects (propagated transitively across `call-leaf`), remain `noguard` with zero GC safepoints, and retain `rt_prim_oob` in the shaker.
+Typed Alien-S provides naturally 8-byte-aligned 64-bit atomic operations over byte slices on both x86-64 and AArch64:
 
-Interrupt-safe leaves declare `(attrs isr)` directly after `-> i64`:
+- **`(atomic-load-acq-u64 s off)`** (`(slice u8)` or `(slice u8 mut)`): Acquire 64-bit load (`mov` + compiler barrier on x86-64 TSO; `ldar` on AArch64).
+- **`(atomic-store-rel-u64! s off val)`** (`(slice u8 mut)`): Release 64-bit store (`mov` + compiler barrier on x86-64 TSO; `stlr` on AArch64).
+- **`(atomic-cas-u64! s off expected desired)`** (`(slice u8 mut)`): Seq-cst compare-and-swap returning the previous 64-bit word (`lock cmpxchg` on x86-64; baseline ARMv8.0 `ldaxr`/`stlxr` retry loop on AArch64).
+- **`(atomic-xadd-u64! s off delta)`** (`(slice u8 mut)`): Seq-cst atomic fetch-add returning the previous 64-bit word (`lock xadd` on x86-64; baseline ARMv8.0 `ldaxr`/`add`/`stlxr` retry loop on AArch64).
+
+Every atomic operation enforces 8-byte alignment on both slice base and `off` plus `len >= 8` and `0 <= off <= len - 8`, trapping fail-closed with `bounds` on misalignment or out-of-bounds access. Proven bounds and 8-byte alignment facts reuse cleanly across subsequent operations.
+
+### Interrupt-Safe Leaves (`(attrs isr)`)
+
+Interrupt service routines declare `(attrs isr)` immediately after `-> i64`:
 
 ```lisp
+;; Interrupt-safe bitmask counter update: zero red-zone, zero FP/SIMD, full GPR preservation.
 (def irq_tick ((counters (slice u8 mut)) (mask i64)) -> i64 (attrs isr)
   (let ((bits i64 (popcnt-swar mask)))
     (return (atomic-xadd-u64! counters 0 bits))))
 ```
 
-- At expansion time, `(attrs isr)` leaves statically reject non-ISR-safe `(popcnt x)` (use `(popcnt-swar x)`) and reject `call-leaf` calls to non-`isr` leaves.
-- On the normal, non-trapping path on both x86-64 and AArch64, `(attrs isr)` leaves emit zero red-zone dependency, preserve all clobbered general-purpose registers (every GPR except the return register `rax`/`x0`, never touching platform register `x18` on AArch64), and use only integer ALU instructions (zero FP/SIMD on the normal path; bounds or alignment traps still transfer to the non-returning `rt_prim_oob` runtime trap).
-- Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_atomics_test.aln`](../tests/run_alien_s_s2_atomics_test.aln), covering alignment/OOB traps, 4-thread spinlock/xadd contention, GPR preservation, `popcnt-swar` parity, disassembly hygiene, and `alien-ir-verify --strict-unpriv`.
+- Statically rejects non-ISR-safe `(popcnt x)` (requiring `(popcnt-swar x)`) and rejects `call-leaf` calls to any leaf lacking `(attrs isr)`.
+- On the normal non-trapping path on both x86-64 and AArch64, emits zero red-zone dependency, preserves every clobbered GPR other than the return register (`rax`/`x0`, never touching platform register `x18` on AArch64), and uses strictly integer ALU instructions (zero FP/SIMD state clobber).
+- Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_atomics_test.aln`](../tests/run_alien_s_s2_atomics_test.aln) (alignment/OOB traps, 4-thread spinlock/xadd contention, GPR preservation, disassembly hygiene, and `alien-ir-verify --strict-unpriv`).
 
-## Privileged and ISA Intrinsics (D4a)
+---
 
-Typed Alien-S provides architecture-gated privileged and hardware ISA intrinsics for freestanding OS kernels and hardware abstraction layers. Every intrinsic lowers to the single privileged AIR-L opcode `l.isa` (`eff = read|write|sync`, `flags = mem-ordered|volatile|privileged`, zero GC safepoints), propagates synchronization effects across `call-leaf`, is excluded from constant loop unrolling, and fails closed on non-privileged AIR modules, wrong-architecture targets, and `wasm32`.
+## Privileged and ISA Intrinsics
 
-Multi-result intrinsics are bound with `(let-mv ((name1 i64) ...) <mv-intrinsic> body...)`, binding all outputs in parallel as `i64` locals.
+For freestanding OS kernels and bare-metal HALs, Typed Alien-S exposes architecture-gated hardware ISA intrinsics. Every intrinsic lowers to the single privileged AIR-L opcode `l.isa` (`eff = read|write|sync`, `flags = mem-ordered|volatile|privileged`, zero GC safepoints), propagates synchronization effects across `call-leaf`, disables constant loop unrolling, and fails closed on unprivileged AIR modules, wrong architectures, and `wasm32`.
 
 ### x86-64 Intrinsics
 
-- **Port I/O** (`port` in `dx`, low 16 bits; reads zero-extend to `i64`):
-  - `(x64-in8 port)` -> `i64` (`in al, dx`), `(x64-in16 port)` -> `i64` (`in ax, dx`), `(x64-in32 port)` -> `i64` (`in eax, dx`).
-  - `(x64-out8! port val)` (`out dx, al`), `(x64-out16! port val)` (`out dx, ax`), `(x64-out32! port val)` (`out dx, eax`).
-- **Model-Specific Registers**:
-  - `(x64-rdmsr msr)` -> `i64` (`rdmsr`, returning `(edx << 32) | eax`).
-  - `(x64-wrmsr! msr val)` (`wrmsr`, writing `eax = low32(val)`, `edx = high32(val)`).
-- **Timestamp Counter & Halt**:
-  - `(x64-rdtsc)` -> `i64` (`rdtsc`, returning `(edx << 32) | eax`).
-  - `(x64-hlt)` (`hlt`).
-- **CPUID** (preserves caller `rbx`):
-  - `(let-mv ((eax i64) (ebx i64) (ecx i64) (edx i64)) (x64-cpuid leaf subleaf) ...)` (all four outputs zero-extended 32-bit values).
-- **Hardware RNG with Carry Flag**:
-  - `(let-mv ((val i64) (ok i64)) (x64-rdrand) ...)` and `(let-mv ((val i64) (ok i64)) (x64-rdseed) ...)`: `ok` is `1` when `CF = 1` (valid entropy) and `0` when `CF = 0` (retry required; `val` is guaranteed `0` when `ok = 0`).
+- **Port I/O** (`port` in `dx` low 16 bits; reads zero-extend to `i64`):
+  - `(x64-in8 port)`, `(x64-in16 port)`, `(x64-in32 port)` -> `i64`.
+  - `(x64-out8! port val)`, `(x64-out16! port val)`, `(x64-out32! port val)`.
+- **Model-Specific Registers:** `(x64-rdmsr msr)` -> `i64` (`(edx << 32) | eax`) and `(x64-wrmsr! msr val)`.
+- **Timestamp Counter & Halt:** `(x64-rdtsc)` -> `i64` and `(x64-hlt)`.
+- **CPUID** (preserves caller `rbx`): `(let-mv ((eax i64) (ebx i64) (ecx i64) (edx i64)) (x64-cpuid leaf subleaf) ...)` (four zero-extended 32-bit outputs).
+- **Hardware RNG with Carry Flag:** `(let-mv ((val i64) (ok i64)) (x64-rdrand) ...)` and `(let-mv ((val i64) (ok i64)) (x64-rdseed) ...)` (`ok = 1` when `CF = 1`, `ok = 0` and `val = 0` on retry).
+
+```lisp
+;; Reads 64 bits of hardware entropy via RDRAND with bounded retries and writes to out[0..8).
+(def read-hw-entropy ((out (slice u8 mut))) -> i64
+  (if (< (len out) 8) (return -1))
+  (let ((tries i64 0))
+    (while (< tries 16)
+      (let-mv ((val i64) (ok i64)) (x64-rdrand)
+        (if (= ok 1)
+          (progn
+            (put-u64! out 0 val)
+            (return 1))))
+      (set! tries (+ tries 1)))
+    (return 0)))
+```
 
 ### AArch64 Intrinsics
 
-- **Allowlisted System Registers** (`(a64-mrs REG)` -> `i64` and `(a64-msr! REG val)`): compile-time and AIR-verifier fail-closed allowlist (case-insensitive symbol/name matching; any unlisted register or invalid read/write direction is rejected):
-  - **Read-only (`mrs` only)**: `CNTVCT_EL0`, `CNTFRQ_EL0`, `MPIDR_EL1`, `ID_AA64ISAR0_EL1`, `RNDR`, `RNDRRS`, `ICC_IAR0_EL1`, `ICC_IAR1_EL1`, `ICC_HPPIR0_EL1`, `ICC_HPPIR1_EL1`, `ICC_RPR_EL1`.
-  - **Write-only (`msr` only)**: `ICC_EOIR0_EL1`, `ICC_EOIR1_EL1`, `ICC_DIR_EL1`, `ICC_SGI1R_EL1`, `ICC_ASGI1R_EL1`, `ICC_SGI0R_EL1`.
-  - **Read-write (`mrs` and `msr`)**: `CNTV_CTL_EL0`, `CNTV_CVAL_EL0`, `CNTV_TVAL_EL0`, `ICC_PMR_EL1`, `ICC_BPR0_EL1`, `ICC_BPR1_EL1`, `ICC_CTLR_EL1`, `ICC_SRE_EL1`, `ICC_IGRPEN0_EL1`, `ICC_IGRPEN1_EL1`.
-- **Hardware RNG with Validity Flag**:
-  - `(let-mv ((val i64) (ok i64)) (a64-rndr) ...)` and `(let-mv ((val i64) (ok i64)) (a64-rndrrs) ...)`: reads `RNDR`/`RNDRRS` and sets `ok = 1` when `Z = 0` (valid) or `ok = 0` when `Z = 1` (`val = 0`).
-- **Hypervisor and Secure Monitor Calls (SMCCC `x0..x3` -> `x0..x3`)**:
-  - `(let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-hvc0 a0 a1 a2 a3) ...)` (`hvc #0`).
-  - `(let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-smc0 a0 a1 a2 a3) ...)` (`smc #0`).
-- **Wait, Cache Maintenance by VA, and Explicit Barriers**:
-  - `(a64-wfi)` (`wfi`).
-  - `(a64-dc-cvac addr)` (`dc cvac`), `(a64-dc-civac addr)` (`dc civac`), `(a64-dc-ivac addr)` (`dc ivac`), `(a64-ic-ivau addr)` (`ic ivau`).
-  - `(a64-dsb-sy)` (`dsb sy`), `(a64-dsb-ish)` (`dsb ish`), `(a64-dsb-ishst)` (`dsb ishst`), `(a64-isb)` (`isb`).
+- **Allowlisted System Registers (`(a64-mrs REG)` -> `i64`, `(a64-msr! REG val)`):** Enforced fail-closed at both expansion time and in `alien-ir-verify` (case-insensitive matching; unlisted registers or invalid directions are rejected):
+  - **Read-only (`mrs` only):** `CNTVCT_EL0`, `CNTFRQ_EL0`, `MPIDR_EL1`, `ID_AA64ISAR0_EL1`, `RNDR`, `RNDRRS`, `ICC_IAR0_EL1`, `ICC_IAR1_EL1`, `ICC_HPPIR0_EL1`, `ICC_HPPIR1_EL1`, `ICC_RPR_EL1`.
+  - **Write-only (`msr` only):** `ICC_EOIR0_EL1`, `ICC_EOIR1_EL1`, `ICC_DIR_EL1`, `ICC_SGI1R_EL1`, `ICC_ASGI1R_EL1`, `ICC_SGI0R_EL1`.
+  - **Read-write (`mrs` and `msr`):** `CNTV_CTL_EL0`, `CNTV_CVAL_EL0`, `CNTV_TVAL_EL0`, `ICC_PMR_EL1`, `ICC_BPR0_EL1`, `ICC_BPR1_EL1`, `ICC_CTLR_EL1`, `ICC_SRE_EL1`, `ICC_IGRPEN0_EL1`, `ICC_IGRPEN1_EL1`.
+- **Hardware RNG with Validity Flag:** `(let-mv ((val i64) (ok i64)) (a64-rndr) ...)` and `(let-mv ((val i64) (ok i64)) (a64-rndrrs) ...)` (`ok = 1` when `Z = 0`, else `ok = 0` and `val = 0`).
+- **Hypervisor & Secure Monitor Calls (SMCCC `x0..x3` -> `x0..x3`):** `(let-mv ((r0 i64) (r1 i64) (r2 i64) (r3 i64)) (a64-hvc0 a0 a1 a2 a3) ...)` (`hvc #0`) and `a64-smc0` (`smc #0`).
+- **Wait, Cache Maintenance by VA, and Explicit Barriers:** `(a64-wfi)`, `(a64-dc-cvac addr)`, `(a64-dc-civac addr)`, `(a64-dc-ivac addr)`, `(a64-ic-ivau addr)`, `(a64-dsb-sy)`, `(a64-dsb-ish)`, `(a64-dsb-ishst)`, `(a64-isb)`.
 
 Verified on x86-64 and AArch64 (`qemu-aarch64`) by [`tests/run_alien_s_s2_mmio_test.aln`](../tests/run_alien_s_s2_mmio_test.aln).
 
-## How Alien builds with it
+---
+
+## Real-World Leaf Patterns and Verified Performance
+
+Typed Alien-S powers real production data-plane and bare-metal OS leaves across the repository, frequently beating matched `gcc -O3` C11 twins while keeping bounds and alignment checks enabled:
+
+### Proven Authoring Patterns
+
+- **8-byte SWAR zero-byte scanning ([`bench/alien_os/alienhal_s2_leaves.aln`](../bench/alien_os/alienhal_s2_leaves.aln)):** `fdt_walk_64k_s2` peels two 8-byte `load-u64` SWAR zero-byte probes (`(w - 0x0101..01) & ~w & 0x8080..80` + `(shr (ctz m) 3)`) before falling into its loop, beating fair SWAR C11 `-O3` on 64 KiB Device Tree parsing.
+- **Zero-spill bitwise-fold validation ([`bench/alien_os/alienfs_s2_leaves.aln`](../bench/alien_os/alienfs_s2_leaves.aln)):** `os_acc_fs_allowed_s2` checks 43 packed `u64` provenance/lease/capability fields by folding XOR/range bits into one accumulator inside small `let` scopes (`<= 4` live registers, zero stack spills).
+- **Zero-SIMD constant-time bare-metal cryptography (`examples/alien_os/unified_x64/`):** Freestanding Stage-1 `cap_aes256_gcm_siv` and `cap_mldsa65_verify` (20 `--strict-unpriv` leaves) compile with zero SSE/AVX/x87/AMX instructions so Ring-0 boot kernels never touch FPU state.
+
+### Checked-In Benchmarks vs C11 `-O3` (`AMD EPYC Genoa`, x86-64)
+
+- **Ring-0 KVM microkernel syscalls ([`bench/alien_os/kvm/results.json`](../bench/alien_os/kvm/results.json)):**
+  - Beats bare-metal GCC `-O3` on all 5 functional Ring-0 workloads: `cap_check` (**49.12** vs `53.63 cyc`), `pte_map` (**48.72** vs `52.24 cyc`), `ipc_send_recv` (**97.10** vs `101.83 cyc`), `frame_alloc_free` (**109.63** vs `115.37 cyc`), and `cap_mint_check_revoke` (**140.75** vs `143.70 cyc`); the `null` round-trip control is at parity (`55.73` vs `55.78 cyc`).
+  - Hardware-isolated CR3+PCID multi-domain vs Linux ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)): IPC **228.5 ns** (**10.1x** faster than Linux `pipe2`) and hardware `#PF` fault + domain respawn **763.8 ns** (**106.5x** faster than Linux `fork`+`waitpid`; bare-metal C twin leads `fault_respawn` by <1% at `758.06 ns`).
+- **SMP + VirtIO-Net direct leaves ([`bench/alien_os/smp_net_results.json`](../bench/alien_os/smp_net_results.json)):**
+  - Beats the matched hardened C11 `-O3` twin across all 7 direct-call leaf workloads (`arp`, `http_get`, `rpc_add`, `sched_tick`, `udp_echo_64`, `udp_echo_1472`, `udp_echo_64_x32`).
+- **HW-HAL data-plane leaves ([`bench/alien_os/alienhal_results.json`](../bench/alien_os/alienhal_results.json)):**
+  - `nvme_4k_qd1`: **38.69 ns** p50 vs C11 `-O3` `47.00 ns` (**1.21x** faster).
+  - `fdt_64k`: **11.75 us** p50 vs C11 `-O3` `12.83 us` (**1.09x** faster).
+  - `acpi_walk`: **0.30 us** p50 vs C11 `-O3` `0.33 us` (**1.10x** faster).
+  - `timepage_seqlock`: **2.08 ns** p50 (within 2% of C11 `-O3` `2.04 ns`, C leads).
+- **AlienFS storage & access leaves ([`bench/alien_os/alienfs_results.json`](../bench/alien_os/alienfs_results.json)):**
+  - `aoslog_frame_verify`: **88.77 ns** vs GCC `-O3` `98.85 ns` (**1.11x** faster).
+  - `os_acc_fs_allowed`: **12.34 ns** vs GCC `-O3` `13.48 ns` (**1.09x** faster).
+  - `cow_snapshot_pin`: **6.57 ns** vs GCC `-O3` `6.99 ns` (**1.06x** faster).
+  - `hot_log_read_4k`: **721.11 ns** vs GCC `-O3` `729.76 ns` (**1.01x** faster).
+  - **Honest C11 lead:** GCC `-O3` still leads `hot_log_append` (`9.91` vs `10.86 ns`, SSE2 `movdqu` vs scalar `u64` copy).
+
+---
+
+## Compilation Pipeline, Runtime Integration, and Verification
+
+### How Typed Alien-S Lowers Through AIR-L
 
 ```text
-Alien source → AIR-H ─── legalize ──┐
-                                    ├─ AIR-L → register allocation / ASM → ELF
-Typed Alien-S → runtime `routine` ──┘
+Ordinary Alien  ──► AIR-H ─── legalize ──┐
+                                         ├─► AIR-L ──► MIR / RA / ASM ──► ELF / Mach-O / KVM
+Typed Alien-S   ──► Alien-S v2 `routine` ┘
 ```
 
-[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln#L2189) converts the quoted typed body to the existing portable runtime DSL, enforcing the surface subset and splitting slice parameters into ABI words. The normal runtime lowerer produces AIR-L; the existing x86-64 and AArch64 backends then select instructions and allocate registers. There is no second backend, and no requirement to produce or reparse Alien-S text while compiling ordinary Alien. Keeping the paths separate also keeps Alien's GC, boxing, and effect semantics out of typed leaf routines.
+[`xa-air-rt-s-expand`](../src/xa_air_rt_expand.aln) (single runtime leaves) and [`xa-air-rt-s-expand-mod`](../src/xa_air_rt_expand.aln) (multi-leaf modules) validate the typed surface subset, run difference-constraint BCE and loop versioning, split slice parameters into `(base, len)` ABI words, and emit ordinary portable Alien-S v2 `routine` forms. The standard runtime lowerer ([`xa_air_rt.aln`](../src/xa_air_rt.aln)) lowers those forms to AIR-L, and the existing x86-64 and AArch64 backends select instructions, allocate registers, and encode machine bytes with zero separate backend.
 
-Typed Alien-S runtime leaves:
+### Runtime Core Leaves & x86-64 Template Shards
 
-- [`src/xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln): [`rt_w1d_cmp_bytes`](../src/xa_air_rt_w1_data_hamt_a.aln#L25) (unsigned lexicographic byte comparator for `map-keys` strings, symbols via [`rt_w1d_cmp_str`](../src/xa_air_rt_w1_data_hamt_b.aln#L1758), and slices), [`rt_w1d_eq_bytes_raw`](../src/xa_air_rt_w1_data_hamt_a.aln#L76) (shared across [`rt_w1d_slice_eq_range`](../src/xa_air_rt_w1_data_hamt_b.aln#L2459), [`rt_b_slice_eq`](../src/xa_air_rt_w1_data_str.aln#L142), [`rt_str_range_eq`](../src/xa_air_rt_w1_data_str.aln#L253), and [`rt_b_string_eq_at`](../src/xa_air_rt_w1_data_str.aln#L388)), and [`rt_w1d_find_byte_raw`](../src/xa_air_rt_w1_data_pvec.aln#L24) (called by [`rt_b_u8_vec_find`](../src/xa_air_rt_w1_data_pvec.aln#L2162)).
-- [`src/xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln): [`rt_w1n_scan_dec_exp`](../src/xa_air_rt_w1_num.aln#L215) (shared by [`rt_el_scan`](../src/xa_air_rt_w1_num.aln#L1320) and [`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1518)).
+Typed Alien-S already implements hot portable runtime routines shared across all native builds:
 
-[`rt_w1n_parse_fixnum_fast`](../src/xa_air_rt_w1_num.aln#L175) (shared by [`rt_cstr_to_num`](../src/xa_air_rt_w1_num_big.aln#L1450) and [`rt_b_string_to_number`](../src/xa_air_rt_w1_num_big.aln#L1471)) is a hand-tuned Alien-S v2 `routine` that scans a bounded `(buf, n)` byte span with raw loads, so it is outside the typed subset. [`tests/run_alien_s_num_selftest.aln`](../tests/run_alien_s_num_selftest.aln) checks both numeric leaves for AIR validity, `noguard`, no GC/caps/`val`, and native x86-64/AArch64 results.
+- **Byte & string primitives ([`xa_air_rt_w1_data.aln`](../src/xa_air_rt_w1_data.aln)):** `rt_w1d_cmp_bytes` (unsigned lexicographic comparator for `map-keys` strings, symbols, and slices), `rt_w1d_eq_bytes_raw` (slice/string equality), and `rt_w1d_find_byte_raw` (`u8-vec-find`).
+- **Numeric scanning ([`xa_air_rt_w1_num.aln`](../src/xa_air_rt_w1_num.aln)):** `rt_w1n_scan_dec_exp` (shared by Eisel-Lemire `rt_el_scan` and `rt_f64_parse_exact`; verified by [`tests/run_alien_s_num_selftest.aln`](../tests/run_alien_s_num_selftest.aln)).
 
-On x86-64, all runtime routines (including these Typed Alien-S leaves) are preassembled into the generated template shards read by [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) (regenerate them with `make templates` after changing them, and check them with `make templates-check`); on AArch64 (`--target aarch64-linux`), runtime lowering runs as part of compilation.
+On x86-64, all portable runtime routines (including Typed Alien-S runtime leaves) are preassembled into template shards read by [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln). After editing a runtime leaf, regenerate shards with `make templates` and check freshness with `make templates-check`; AArch64 builds lower reachable runtime routines directly during compilation.
 
-## Verification Coverage (Layer-0 & KVM Microkernels)
+### Machine-IR Verification (`--strict-unpriv`) and Fuzzing Gates
 
-Typed Alien-S Layer-0 OS modules are verified across both execution and machine-IR gates:
+Every unprivileged Typed Alien-S systems module is checked mechanically by `build/alien-ir-verify --strict-unpriv` ([`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln), [`tools/ir_verify/xa_irv_mir_policy.aln`](../tools/ir_verify/xa_irv_mir_policy.aln)), which enforces:
 
-- **Layer-0 self-test** ([`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln)): executes `os_kernel_e2e`, `os_hardening_e2e` (overflow-free `sar` bounds, branchless forged `-1`/zero/negative epoch rejection, monotonic `obj_init` non-resurrection, and 32-bit modular IPC ring wraparound/corruption rejection), and trap-boundary probes on x86-64 and AArch64 (`qemu-aarch64`), and verifies **31/31** x86-64 and **31/31** AArch64 functions (19 kernel + 11 p1c + 1 bounded) under `build/alien-ir-verify --strict-unpriv`.
-- **KVM microkernel leaf suites under `alien-ir-verify --strict-unpriv`**:
-  - **K1 Ring-0 syscall microkernel** ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **28/28** x86-64 and **28/28** AArch64 wired directly into `kvm_build.aln` and `tests/run_os_kvm_test.aln`.
-  - **K4 1,000-domain density KVM** ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** x86-64 and **9/9** AArch64 wired directly into `kvm_build.aln` and `run_density_bench.aln` (including RAM-bounded `sar`-BCE `k4_write_pte`).
-  - **SMP + VirtIO-Net guest** ([`docs/ALIEN-OS-SMP-NET.md`](ALIEN-OS-SMP-NET.md)): **45/45** x86-64 and **45/45** AArch64 verified with zero stubbing.
+- Zero GC safepoints, zero `val`/tagged-heap operations, zero allocation, and zero forbidden runtime/FFI/capability calls.
+- Fail-closed rejection of privileged ISA opcodes (`in`/`out`, `rdmsr`/`wrmsr`, `hlt`, AArch64 system instructions) in unprivileged dumps.
+- Frame, callee-saved register, and jump-table bounds discipline across both x86-64 and AArch64 (tested against 1,055 x86-64 and 632 AArch64 negative exploit fixtures in `alien-ir-verify --self-test`).
+- For freestanding linked KVM/bare-metal images, build drivers additionally audit final linked `.alien.leaves` bytes against expected symbol maps, zero indirect calls, zero constant-pool leaks, and zero unexpected SIMD/FP opcodes.
 
-Next: first-class freestanding bare-metal compiler targets (`x86_64-none` / `aarch64-none`) and direct Lean 4 extraction for Typed Alien-S modules (see [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md), [`docs/ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md), and [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md)).
+Verified leaf & fuzz coverage across the repository:
+
+- **Differential fuzzing against C references (x86-64 & AArch64):**
+  - [`tests/run_alien_s_s1_fuzz.aln`](../tests/run_alien_s_s1_fuzz.aln): differentially fuzzes all arithmetic, bit, slice, struct, trap-boundary, and BCE forms against [`tests/alien_s_s1_fuzz_ref.c`](../tests/alien_s_s1_fuzz_ref.c).
+  - [`tests/run_alien_s_s2_p1c_fuzz.aln`](../tests/run_alien_s_s2_p1c_fuzz.aln): differentially fuzzes 2,048 generated leaves exercising checked MMIO, fences across `call-leaf` chains, loop versioning/hoisting, read-modify-write, proven-nonzero `tzcnt`, and eager conditions.
+  - [`tests/run_alien_s_s2_atomics_test.aln`](../tests/run_alien_s_s2_atomics_test.aln) and [`tests/run_alien_s_s2_mmio_test.aln`](../tests/run_alien_s_s2_mmio_test.aln): verify checked 64-bit atomics, `(attrs isr)` hygiene, MMIO alignment traps, and privileged x86-64/AArch64 ISA intrinsics.
+- **Production `--strict-unpriv` bare-metal leaf suites (both x86-64 & AArch64):**
+  - Layer-0 OS self-test ([`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln)): **31/31** leaves.
+  - K1 Ring-0 syscall microkernel ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **28/28** leaves.
+  - K4 1,000-domain density KVM ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** leaves.
+  - SMP + VirtIO-Net guest ([`ALIEN-OS-SMP-NET.md`](ALIEN-OS-SMP-NET.md)): **45/45** leaves.
+  - Boot image & Stage-1 KVM ([`ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md), [`stage1_kvm_leaves.aln`](../examples/alien_os/boot_stage1/stage1_kvm_leaves.aln), [`ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`](ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md)): **33/33** kernel + **3/3** user leaves, plus Stage-1 TPM 2.0 CRB MMIO leaves (`149,616 B` / `~146 KiB` fixture peak RAM).
+  - Hardware Desktop compositor (`examples/alien_os/desktop_hw/desktop_hw_leaves.aln`): **6/6** compositor/strip leaves on x86-64 and AArch64.
+  - Unified Capstone & AArch64 HAL ([`a64_hal_leaves.aln`](../examples/alien_os/unified_a64/a64_hal_leaves.aln), [`ALIEN-OS-HW-HAL-DESIGN.md`](ALIEN-OS-HW-HAL-DESIGN.md)): **60/60** unprivileged + **6/6** privileged x86-64 leaves, **20/20** freestanding `cap_mldsa65_verify` PQ leaves, and **13** AArch64 GICv3/VirtIO-MMIO HAL leaves (`8` `--strict-unpriv` + `5` privileged D4a).
+
+### Open Roadmap
+
+- First-class freestanding bare-metal compiler targets (`x86_64-none` and `aarch64-none`) removing custom linker/wrapper glue.
+- Direct mechanized Lean 4 extraction over Typed Alien-S modules (extending the existing extracted OS proofs in [`ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md)).
