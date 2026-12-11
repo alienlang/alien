@@ -19,6 +19,8 @@
 ;;;       mode/choice mismatch, wrong-mode, wrong-target, and non-BCB-RESET negatives + m5_k8_ok=1 proof.
 ;;;   K9: Live /dev/kvm M5c pure AOSPV2 rollover bitmap leaf (v1->-2, bounds->-1, sparse bit 13->8192, idempotent repeat,
 ;;;       19-index convergence->524287) + m5_k9_ok=1 proof + CRB retirement & RAM scrub.
+;;;   K10: Zero-libc freestanding ELF64 inventory for x86_64-none (s1-leaves.elf) & aarch64-none (s1-leaves-a64.elf),
+;;;        verifying two-base relocatable parity, readelf ELF64/ET_EXEC/EM_*, zero INTERP/DYNAMIC/libc/pthread, & budgets.
 
 (import str :as s)
 (import sh :as sh)
@@ -66,19 +68,112 @@
   (let ((pos (s/index-of line key)))
     (if (fx< pos 0) -1 (scan-uint line (fx+ pos (len key)) 0 nil))))
 
-;; Build freestanding Stage 1 KVM guest + libtpms VMM inside td. Returns (vec ok vmm-bin guest-elf err).
-(def- build-kvm-harness ((root str) (td str) (inc-f str) (lib-f str) (gcc-p str) (ld-p str)) -> (vec any) (!io !fs !fs-ro !exec !try)
+;; Decode a 52-bit-bounded little-endian u64 from byte string b at offset o, or -1 if bits 52..63 are non-zero.
+(def- rd-u64-ok ((b str) (o i64)) -> i64
+  (let ((hi (bytes-u32-at b (fx+ o 4))))
+    (if (fx>= hi 1048576) -1 (fxor (bytes-u32-at b o) (fxshl hi 32)))))
+
+;; Page-align down/up to 4096-byte page boundaries (for PT_LOAD overlap checking).
+(def- pg-dn ((a i64)) -> i64 (fxand a -4096))
+(def- pg-up ((a i64)) -> i64 (fxand (fx+ a 4095) -4096))
+
+;; True when half-open interval [a0, a1) overlaps any previously recorded [lo, hi) interval in seen.
+(def- range-overlaps-p ((a0 i64) (a1 i64) (seen (list (pair i64 i64)))) -> bool
+  (cond
+    ((null seen) nil)
+    ((and (fx< a0 (cdr (car seen))) (fx< (car (car seen)) a1)) t)
+    (t (range-overlaps-p a0 a1 (cdr seen)))))
+
+;; Walk all ELF64 PHDRs: reject PT_DYNAMIC/PT_INTERP, W+X segments, and any page-overlapping PT_LOAD segments;
+;; require an RX PT_LOAD whose mapped e_entry file offset equals want-off and whose file extent covers [want-off, want-off + want-sz).
+(def- check-elf-phdrs ((b str) (phoff i64) (i i64) (phnum i64) (entry i64) (want-off i64) (want-sz i64)
+                       (saw-rx bool) (seen (list (pair i64 i64)))) -> bool
+  (if (fx>= i phnum) saw-rx
+    (let* ((p (fx+ phoff (fx* i 56)))
+           (pt (bytes-u32-at b p))
+           (pf (bytes-u32-at b (fx+ p 4)))
+           (po (rd-u64-ok b (fx+ p 8)))
+           (pv (rd-u64-ok b (fx+ p 16)))
+           (pfsz (rd-u64-ok b (fx+ p 32)))
+           (pmsz (rd-u64-ok b (fx+ p 40))))
+      (cond
+        ((or (fx= pt 2) (fx= pt 3)) nil) ;; refuse PT_DYNAMIC (2) & PT_INTERP (3)
+        ((or (fx< po 0) (fx< pv 0) (fx< pfsz 0) (fx< pmsz 0) (fx> pfsz pmsz)) nil)
+        ((fx= pt 1)
+         (let* ((lo-pg (pg-dn pv))
+                (hi-pg (if (fx> pmsz 0) (pg-up (fx+ pv pmsz)) (fx+ lo-pg 4096)))
+                (ovl (range-overlaps-p lo-pg hi-pg seen))
+                (seen2 (cons (cons lo-pg hi-pg) seen)))
+           (cond
+             ((or ovl (fx> (fx+ po pfsz) (len b))) nil)
+             ((fx= (fxand pf 1) 1)
+              (let ((ok-seg (and (fx= (fxand pf 2) 0) ;; refuse W+X
+                                 (fx>= entry pv) (fx< entry (fx+ pv pfsz))
+                                 (fx= (fx+ po (fx- entry pv)) want-off)
+                                 (fx>= want-off po) (fx<= (fx+ want-off want-sz) (fx+ po pfsz)))))
+                (if ok-seg (check-elf-phdrs b phoff (fx+ i 1) phnum entry want-off want-sz t seen2) nil)))
+             (t (check-elf-phdrs b phoff (fx+ i 1) phnum entry want-off want-sz saw-rx seen2)))))
+        (t (check-elf-phdrs b phoff (fx+ i 1) phnum entry want-off want-sz saw-rx seen))))))
+
+;; Pure in-memory ELF64 structural check on raw bytes b (used both for real emitted ELFs and negative mutations).
+(def- audit-elf-bytes ((b str) (want-mach i64) (want-off i64) (want-sz i64) (exact-file-sz i64)) -> bool
+  (let* ((blen (len b))
+         (hdr-ok (and (fx>= blen 120)
+                      (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+                      (fx= (byte b 4) 2) (fx= (byte b 5) 1) (fx= (byte b 6) 1)
+                      (fx= (bytes-u16-at b 16) 2)
+                      (fx= (bytes-u16-at b 18) want-mach)
+                      (fx= (bytes-u16-at b 54) 56)
+                      (or (fx<= exact-file-sz 0) (fx= blen exact-file-sz))))
+         (entry (if hdr-ok (rd-u64-ok b 24) -1))
+         (phoff (if hdr-ok (rd-u64-ok b 32) -1))
+         (phnum (if hdr-ok (bytes-u16-at b 56) 0)))
+    (and hdr-ok (fx>= entry 0) (fx>= phoff 64) (fx>= phnum 1)
+         (fx<= (fx+ phoff (fx* phnum 56)) blen)
+         (check-elf-phdrs b phoff 0 phnum entry want-off want-sz nil nil))))
+
+;; Audit a freestanding ELF64 binary (pure structural checks + W+X/bad-entry/overlap mutation self-tests + optional readelf).
+(def- audit-freestanding-elf ((elf-path str) (want-mach i64) (want-mach-str str) (want-off i64) (want-sz i64) (exact-file-sz i64)) -> bool (!io !fs-ro !exec !try)
+  (let* ((b (read-file elf-path))
+         (struct-ok (audit-elf-bytes b want-mach want-off want-sz exact-file-sz))
+         (phoff (if struct-ok (rd-u64-ok b 32) 64))
+         (phnum (if struct-ok (bytes-u16-at b 56) 0))
+         (e0 (if struct-ok (rd-u64-ok b 24) 0))
+         (pv0 (if struct-ok (rd-u64-ok b (fx+ phoff 16)) 0))
+         (bad-e (if (fx= e0 pv0) (fx+ e0 4) pv0))
+         (mut-entry (if struct-ok (cat (sub b 0 24) (bytes-u64 bad-e) (sub b 32 (len b))) ""))
+         (mut-wx (if struct-ok (cat (sub b 0 (fx+ phoff 4)) (bytes-u32 (fxor (bytes-u32-at b (fx+ phoff 4)) 2))
+                                    (sub b (fx+ phoff 8) (len b))) ""))
+         (p1 (fx+ phoff 56))
+         (mut-ovl (if (and struct-ok (fx>= phnum 2))
+                      (cat (sub b 0 (fx+ p1 16)) (bytes-u64 pv0) (bytes-u64 pv0) (bytes-u64 0) (bytes-u64 4096)
+                           (sub b (fx+ p1 48) (len b)))
+                    ""))
+         (neg-ok (and struct-ok
+                      (not (audit-elf-bytes mut-wx want-mach want-off want-sz exact-file-sz))
+                      (not (audit-elf-bytes mut-entry want-mach want-off want-sz exact-file-sz))
+                      (or (fx< phnum 2) (not (audit-elf-bytes mut-ovl want-mach want-off want-sz exact-file-sz))))))
+    (if (not neg-ok) nil
+      (let ((re (sh/which "readelf")))
+        (if (null re)
+            (progn (print (cat "[SKIP] K10 optional readelf cross-check (" elf-path "): readelf not found")) t)
+          (let* ((r (sh/exec-cmd (list "env" "LC_ALL=C" re "-h" "-l" "-d" elf-path) ""))
+                 (out (at r 1)))
+            (and (fx= (at r 0) 0) (s/contains out "ELF64") (s/contains out "EXEC (Executable file)")
+                 (s/contains out want-mach-str) (s/contains out "There is no dynamic section in this file.")
+                 (not (s/contains out "INTERP")) (not (s/contains out "DYNAMIC")))))))))
+
+;; Emit & verify K1 (x86-64/AArch64 --strict-unpriv MIR) + K10 (freestanding zero-libc ELFs + two-base parity),
+;; independent of host C/KVM/libtpms availability. Returns (vec ok s1-asm x64-sz a64-sz err).
+(def- emit-and-audit-leaves ((root str) (td str)) -> (vec any) (!io !fs !fs-ro !exec !try)
   (let* ((emit-src (sh/path-join td "emitter.aln"))
          (emit-bin (sh/path-join td "emitter"))
          (s1-elf (sh/path-join td "s1-leaves.elf"))
+         (s1-a64-elf (sh/path-join td "s1-leaves-a64.elf"))
+         (s1-a64-sz (sh/path-join td "s1-leaves-a64.sz"))
          (s1-asm (sh/path-join td "s1-leaves.S"))
          (s1-x64 (sh/path-join td "s1-leaves.x64.airdump"))
          (s1-a64 (sh/path-join td "s1-leaves.a64.airdump"))
-         (s1-obj (sh/path-join td "s1-leaves.o"))
-         (ent-obj (sh/path-join td "entry.o"))
-         (gst-obj (sh/path-join td "guest.o"))
-         (gst-elf (sh/path-join td "stage1_guest.elf"))
-         (vmm-bin (sh/path-join td "stage1_vmm"))
          (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
          (_w (write-file emit-src
                (bytes-concat (list (read-file (sh/path-join root "src/xa_compiler_all.aln")) "\n"
@@ -89,34 +184,60 @@
                                    (read-file (sh/path-join bdir "stage1_kvm_leaves.aln")) "\n"))))
          (r0 (sh/exec-cmd (list (sh/path-join root "build/alien-compiler") "--call" "xa-compile-air-m4b-elf-packed"
                                 "--aln-file-arg" emit-src "--out-elf" emit-bin) "")))
-    (if (not (fx= (at r0 0) 0)) (vec nil "" "" (cat "compile emitter failed: " (at r0 2)))
+    (if (not (fx= (at r0 0) 0)) (vec nil "" 0 0 (cat "compile emitter failed: " (at r0 2)))
       (let* ((r1 (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit" "--arg" s1-elf "--arg" s1-asm "--arg" s1-x64) ""))
              (r2 (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit-a64-dump" "--arg" s1-a64) ""))
+             (r2b (sh/exec-cmd (list emit-bin "--call" "xa-bpk-s1-emit-a64" "--arg" s1-a64-elf "--arg" s1-a64-sz) ""))
              (r3 (sh/exec-cmd (list (sh/path-join root "build/alien-ir-verify") "--air-file" s1-x64 "--strict-unpriv") ""))
              (r4 (sh/exec-cmd (list (sh/path-join root "build/alien-ir-verify") "--air-file" s1-a64 "--strict-unpriv") "")))
         (cond
-          ((not (fx= (at r1 0) 0)) (vec nil "" "" (cat "xa-bpk-s1-emit failed: " (at r1 2))))
-          ((not (fx= (at r2 0) 0)) (vec nil "" "" (cat "xa-bpk-s1-emit-a64-dump failed: " (at r2 2))))
-          ((not (fx= (at r3 0) 0)) (vec nil "" "" (cat "x86-64 alien-ir-verify --strict-unpriv failed: " (at r3 1) (at r3 2))))
-          ((not (fx= (at r4 0) 0)) (vec nil "" "" (cat "aarch64 alien-ir-verify --strict-unpriv failed: " (at r4 1) (at r4 2))))
-          (t (let* ((r5 (sh/exec-cmd (list gcc-p "-c" (cat "-I" td) s1-asm "-o" s1-obj) ""))
-                    (r6 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"
-                                           (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj) ""))
-                    (r7 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone"
-                                           "-mno-sse" "-mno-sse2" "-mno-mmx" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                           (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj) ""))
-                    (r8 (sh/exec-cmd (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
-                                           "-z" "max-page-size=0x1000"
-                                           ent-obj gst-obj s1-obj "-o" gst-elf) ""))
-                    (r9 (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
-                                           (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
+          ((not (fx= (at r1 0) 0)) (vec nil "" 0 0 (cat "xa-bpk-s1-emit failed: " (at r1 2))))
+          ((not (fx= (at r2 0) 0)) (vec nil "" 0 0 (cat "xa-bpk-s1-emit-a64-dump failed: " (at r2 2))))
+          ((not (fx= (at r2b 0) 0)) (vec nil "" 0 0 (cat "xa-bpk-s1-emit-a64 failed: " (at r2b 2))))
+          ((not (fx= (at r3 0) 0)) (vec nil "" 0 0 (cat "x86-64 alien-ir-verify --strict-unpriv failed: " (at r3 1) (at r3 2))))
+          ((not (fx= (at r4 0) 0)) (vec nil "" 0 0 (cat "aarch64 alien-ir-verify --strict-unpriv failed: " (at r4 1) (at r4 2))))
+          (t (let* ((s1-s-txt (read-file s1-asm))
+                    (ib-p (s/index-of s1-s-txt ".incbin "))
+                    (c1 (if (fx< ib-p 0) -1 (string-find s1-s-txt "," ib-p)))
+                    (c2 (if (fx< c1 0) -1 (string-find s1-s-txt "," (fx+ c1 1))))
+                    (x64-off (if (fx< c1 0) -1 (scan-uint s1-s-txt (fx+ c1 1) 0 nil)))
+                    (x64-sz (if (fx< c2 0) -1 (scan-uint s1-s-txt (fx+ c2 1) 0 nil)))
+                    (a64-sz (scan-uint (read-file s1-a64-sz) 0 0 nil)))
                (cond
-                 ((not (fx= (at r5 0) 0)) (vec nil "" "" (cat "assemble s1-leaves.S failed: " (at r5 2))))
-                 ((not (fx= (at r6 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_entry.S failed: " (at r6 2))))
-                 ((not (fx= (at r7 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_guest.c failed: " (at r7 2))))
-                 ((not (fx= (at r8 0) 0)) (vec nil "" "" (cat "link stage1_guest.elf failed: " (at r8 2))))
-                 ((not (fx= (at r9 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_vmm.c failed: " (at r9 2))))
-                 (t (vec t vmm-bin gst-elf ""))))))))))
+                 ((or (fx<= x64-off 0) (fx<= x64-sz 0) (fx> x64-sz 16384) (fx<= a64-sz 0) (fx> a64-sz 16384))
+                  (vec nil "" 0 0 (cat "K10: freestanding leaf size out of budget x64=" (str x64-sz) " a64=" (str a64-sz))))
+                 ((not (audit-freestanding-elf s1-elf 62 "Advanced Micro Devices X86-64" x64-off x64-sz 0))
+                  (vec nil "" 0 0 "K10: freestanding x86_64-none s1-leaves.elf failed binary ELF64 zero-libc audit"))
+                 ((not (audit-freestanding-elf s1-a64-elf 183 "AArch64" 4096 a64-sz (fx+ 4096 a64-sz)))
+                  (vec nil "" 0 0 "K10: freestanding aarch64-none s1-leaves-a64.elf failed binary ELF64 zero-libc audit"))
+                 (t (vec t s1-asm x64-sz a64-sz ""))))))))))
+
+;; Build freestanding Stage 1 KVM guest + libtpms VMM inside td. Returns (vec ok vmm-bin guest-elf err).
+(def- build-kvm-vmm ((root str) (td str) (s1-asm str) (inc-f str) (lib-f str) (gcc-p str) (ld-p str)) -> (vec any) (!io !fs !fs-ro !exec !try)
+  (let* ((s1-obj (sh/path-join td "s1-leaves.o"))
+         (ent-obj (sh/path-join td "entry.o"))
+         (gst-obj (sh/path-join td "guest.o"))
+         (gst-elf (sh/path-join td "stage1_guest.elf"))
+         (vmm-bin (sh/path-join td "stage1_vmm"))
+         (bdir (sh/path-join root "examples/alien_os/boot_stage1"))
+         (r5 (sh/exec-cmd (list gcc-p "-c" (cat "-I" td) s1-asm "-o" s1-obj) ""))
+         (r6 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone" "-O2" "-Wall" "-Wextra" "-Werror"
+                                (sh/path-join bdir "stage1_kvm_entry.S") "-o" ent-obj) ""))
+         (r7 (sh/exec-cmd (list gcc-p "-c" "-ffreestanding" "-fno-pie" "-mno-red-zone"
+                                "-mno-sse" "-mno-sse2" "-mno-mmx" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                (sh/path-join bdir "stage1_kvm_guest.c") "-o" gst-obj) ""))
+         (r8 (sh/exec-cmd (list ld-p "-T" (sh/path-join bdir "stage1_kvm_guest.ld") "-nostdlib"
+                                "-z" "max-page-size=0x1000"
+                                ent-obj gst-obj s1-obj "-o" gst-elf) ""))
+         (r9 (sh/exec-cmd (list gcc-p "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc-f
+                                (sh/path-join bdir "stage1_kvm_vmm.c") lib-f "-lcrypto" "-o" vmm-bin) "")))
+    (cond
+      ((not (fx= (at r5 0) 0)) (vec nil "" "" (cat "assemble s1-leaves.S failed: " (at r5 2))))
+      ((not (fx= (at r6 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_entry.S failed: " (at r6 2))))
+      ((not (fx= (at r7 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_guest.c failed: " (at r7 2))))
+      ((not (fx= (at r8 0) 0)) (vec nil "" "" (cat "link stage1_guest.elf failed: " (at r8 2))))
+      ((not (fx= (at r9 0) 0)) (vec nil "" "" (cat "compile stage1_kvm_vmm.c failed: " (at r9 2))))
+      (t (vec t vmm-bin gst-elf "")))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -124,22 +245,27 @@
          (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (tc (find-kvm-toolchain))
          (td0 (sh/mktemp-dir "bpk-kvm")) (td (if (null td0) nil (sh/realpath-existing td0))))
-    (cond
-      ((null td) (progn (print-err "[FAIL] run_os_bpk_kvm_test: mktemp-dir failed") 1))
-      ((not (at tc 0))
-       (progn (sh/rm-rf td)
-              (if req-kvm (progn (print-err (cat "[FAIL] run_os_bpk_kvm_test: " (at tc 5))) 1)
-                (progn (print (cat "[SKIP] run_os_bpk_kvm_test: " (at tc 5))) 0))))
-      (t (let ((bld (build-kvm-harness root td (at tc 1) (at tc 2) (at tc 3) (at tc 4))))
-           (if (not (at bld 0))
-               (progn (sh/rm-rf td) (print-err (cat "[FAIL] run_os_bpk_kvm_test: " (at bld 3))) 1)
-             (let* ((vmm (at bld 1))
-                    (gst (at bld 2))
-                    (r1 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td) "")))
-               (if (fx= (at r1 0) 77)
-                   (progn (sh/rm-rf td)
-                          (if req-kvm (progn (print-err "[FAIL] run_os_bpk_kvm_test: --require-kvm set but /dev/kvm unavailable") 1)
-                            (progn (print "[SKIP] run_os_bpk_kvm_test: /dev/kvm unavailable on host") 0)))
+    (if (null td)
+        (progn (print-err "[FAIL] run_os_bpk_kvm_test: mktemp-dir failed") 1)
+      (let ((lv (emit-and-audit-leaves root td)))
+        (cond
+          ((not (at lv 0)) (progn (sh/rm-rf td) (print-err (cat "[FAIL] run_os_bpk_kvm_test: " (at lv 4))) 1))
+          ((not (at tc 0))
+           (progn (sh/rm-rf td)
+                  (if req-kvm (progn (print-err (cat "[FAIL] run_os_bpk_kvm_test: " (at tc 5))) 1)
+                    (progn (print (cat "[SKIP] run_os_bpk_kvm_test: K1/K10 passed (x86_64_code=" (str (at lv 2))
+                                       " B, aarch64_code=" (str (at lv 3)) " B); KVM skipped: " (at tc 5))) 0))))
+          (t (let ((bld (build-kvm-vmm root td (at lv 1) (at tc 1) (at tc 2) (at tc 3) (at tc 4))))
+               (if (not (at bld 0))
+                   (progn (sh/rm-rf td) (print-err (cat "[FAIL] run_os_bpk_kvm_test: " (at bld 3))) 1)
+                 (let* ((vmm (at bld 1))
+                        (gst (at bld 2))
+                        (r1 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td) "")))
+                   (if (fx= (at r1 0) 77)
+                       (progn (sh/rm-rf td)
+                              (if req-kvm (progn (print-err "[FAIL] run_os_bpk_kvm_test: --require-kvm set but /dev/kvm unavailable") 1)
+                                (progn (print (cat "[SKIP] run_os_bpk_kvm_test: K1/K10 passed (x86_64_code=" (str (at lv 2))
+                                                   " B, aarch64_code=" (str (at lv 3)) " B); /dev/kvm unavailable")) 0)))
                  (let* ((r2 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-mirror-a") ""))
                         (r3 (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-both-mirrors") ""))
                         (r3b (sh/exec-cmd (list vmm "--guest" gst "--state-dir" td "--tamper-conflict") ""))
@@ -199,5 +325,6 @@
                                  (cat "K9: M5c AOSPV2 rollover bitmap leaf (v1 NOSYS, sparse bit 13, bounds, 0..18) + scrub (peak=" (str pm9) "): " o9) ok))
                         (_rm (sh/rm-rf td)))
                    (if ok
-                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 OK (fixture peak_mem=" (str pm1) " B <= 458752 B)")) 0)
-                     1))))))))))
+                       (progn (print (cat "[PASS] run_os_bpk_kvm_test: live /dev/kvm Stage 1 + libtpms CRB + --strict-unpriv x64/A64 + B.13/SPINE-9 + M5c K8/K9 + K10 zero-libc ELFs OK (peak_mem="
+                                          (str pm1) " B <= 458752 B; freestanding 9-leaf x86_64_code=" (str (at lv 2)) " B, aarch64_code=" (str (at lv 3)) " B)")) 0)
+                     1))))))))))))

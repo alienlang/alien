@@ -1431,34 +1431,36 @@
   (def- valid-nst-p ((body str)) -> bool
     (valid-nst-loop body 0 (len body) 0))
 
+  ;; Wipe all live SecretSlots on ctx and return a terminal SansStepFatal with zero hot-path closure allocation.
+  (def- fail-step ((ctx SansIoCoreCtx) (code str)) -> SansIoStep
+    (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal (sansiocorectx-ctx-id ctx) code)))
+
   ;; Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
-  ;; Uses cached epoch RX key/IV/AES-GCM schedule; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
+  ;; Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
+  ;; secret-slot-tls13-open; advances rx-seq (or rotates RX half on KeyUpdate); wipes on fatal error/alert.
   (def sansio-open-app ((ctx SansIoCoreCtx) (rec-bytes str) (out-cap i64)) -> SansIoStep
     (let* ((cid (sansiocorectx-ctx-id ctx))
            (pair-sl (sansiocorectx-slot-handle ctx))
-           (stag (ready-slot-stag ctx))
-           (fail! (lambda ((code str)) -> SansIoStep
-                    (progn (sansio-wipe-ctx-slots! ctx) (SansStepFatal cid code)))))
+           (stag (ready-slot-stag ctx)))
       (cond
-        ((fx<= stag 0) (fail! "ERR_STATE"))
+        ((fx<= stag 0) (fail-step ctx "ERR_STATE"))
         ((or (fx< (sansiocorectx-rx-seq ctx) 0)
              (fx>= (sansiocorectx-rx-seq ctx) (sansiocorectx-aead-limit ctx)))
-         (fail! "ERR_LIMIT"))
+         (fail-step ctx "ERR_LIMIT"))
         ((or (fx< (len rec-bytes) 22) (not (fx= (byte rec-bytes 0) 23))
              (not (fx= (byte rec-bytes 1) 3)) (not (fx= (byte rec-bytes 2) 3))
              (not (fx= (fx+ 5 (tc/u16-be-at rec-bytes 3)) (len rec-bytes)))
              (fx> (tc/u16-be-at rec-bytes 3) (MAX-CIPHERTEXT)))
-         (fail! "ERR_NET_PROTO"))
+         (fail-step ctx "ERR_NET_PROTO"))
         (t
-         (let ((inner (secret-slot-tls13-open stag pair-sl (sansiocorectx-rx-seq ctx) rec-bytes)))
-           (if (null inner)
-             (fail! "ERR_TLS_BAD_RECORD_MAC")
-             (let ((sp (strip-inner inner)))
-               (if (null sp)
-                 (fail! "ERR_NET_PROTO")
-                 (let ((ict (car sp))
-                       (body (cdr sp))
-                       (ctx-next (make-sansiocorectx
+         (let ((sp (secret-slot-tls13-open stag pair-sl (sansiocorectx-rx-seq ctx) rec-bytes)))
+           (if (null sp)
+             (fail-step ctx "ERR_TLS_BAD_RECORD_MAC")
+             (let ((ict (car sp))
+                   (body (cdr sp)))
+               (if (fx= ict 0)
+                 (fail-step ctx "ERR_NET_PROTO")
+                 (let ((ctx-next (make-sansiocorectx
                                    cid (sansiocorectx-epoch ctx) (sansiocorectx-tx-seq ctx)
                                    (fx+ (sansiocorectx-rx-seq ctx) 1)
                                    (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx)
@@ -1467,17 +1469,17 @@
                      ;; Inner ApplicationData (23)
                      ((fx= ict 23)
                       (cond
-                        ((fx> (len body) (MAX-PLAINTEXT)) (fail! "ERR_NET_PROTO"))
+                        ((fx> (len body) (MAX-PLAINTEXT)) (fail-step ctx "ERR_NET_PROTO"))
                         ((fx> (len body) out-cap) (SansStepRetry ctx "ERR_SIZE"))
                         (t (SansStepOk ctx-next body (SansEvPlaintext body)))))
                      ;; Inner Alert (21): validate RFC 8446 AlertLevel in {1, 2}; wipe immediately on fatal alert
                      ((fx= ict 21)
                       (if (not (fx= (len body) 2))
-                        (fail! "ERR_NET_PROTO")
+                        (fail-step ctx "ERR_NET_PROTO")
                         (let ((lvl (byte body 0))
                               (desc (byte body 1)))
                           (cond
-                            ((not (or (fx= lvl 1) (fx= lvl 2))) (fail! "ERR_NET_PROTO"))
+                            ((not (or (fx= lvl 1) (fx= lvl 2))) (fail-step ctx "ERR_NET_PROTO"))
                             ((fx= desc 0) (SansStepOk ctx-next "" (SansEvCloseNotify)))
                             ((and (fx= lvl 1) (fx= desc 90)) (SansStepOk ctx-next "" (SansEvNone)))
                             (t
@@ -1503,7 +1505,7 @@
                                             0))
                                 (_w (pqc/tls-slot-wipe-all! tx-sec rx-sec nrx-sec 0)))
                            (if (fx<= new-pair 0)
-                             (fail! "ERR_STATE")
+                             (fail-step ctx "ERR_STATE")
                              (progn
                                (secret-slot-wipe! pair-sl)
                                (let ((ctx-ku (make-sansiocorectx
@@ -1513,8 +1515,8 @@
                                                (sansiocorectx-suite-id ctx) nil new-pair "")))
                                  (SansStepOk ctx-ku "" (SansEvKeyUpdate req)))))))
                         ((valid-nst-p body) (SansStepOk ctx-next "" (SansEvNone)))
-                        (t (fail! "ERR_NET_PROTO"))))
-                     (t (fail! "ERR_NET_PROTO"))))))))))))
+                        (t (fail-step ctx "ERR_NET_PROTO"))))
+                     (t (fail-step ctx "ERR_NET_PROTO"))))))))))))
 
   ;; Seal an inner plaintext with content type ict using cached TX key/IV/AES-GCM schedule for pair-slot at tx-seq.
   (def- seal-inner-record ((ctx SansIoCoreCtx) (ict i64) (body str) (out-cap i64)) -> SansIoStep

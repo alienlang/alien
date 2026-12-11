@@ -2902,7 +2902,7 @@
   (if (not (and (pairp lmod) (eq (car lmod) 'air-mod)))
     (xa-air-err "xa-air-opt-l-mod: expected air-mod record")
     (let* ((fns0 (xa-air-opt-kd-mod-pass (xa-air-mod-funcs lmod) (xa-air-mod-data lmod)))
-           (fns1 (xa-air-ptw-post-fns (xa-air-ptw-mod-pass-safe (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)) nil))
+           (fns1 (xa-air-ptw-post-fns-data (xa-air-ptw-mod-pass-safe (xa-air-opt-l-fns-pre-loop fns0 nil) (xa-air-mod-data lmod)) (xa-air-mod-data lmod)))
            (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs lmod) "privileged"))
            (fns (xa-air-l-fix-effects-opts fns1 priv-p)))
       (xa-air-ok (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) fns (xa-air-mod-attrs lmod))))))
@@ -2956,7 +2956,8 @@
              ((and (not (null fstore-m)) (xa-air-opt-l-sr-kills-mem-p ins)) nil)
              (t fstore-m)))
          (next (if (and (eq nfstore fstore-m) (eq nalloc alloc-m)) ext (list fit61-m nalloc nfstore)))
-         (sxf (if (equal opstr "l.storex") (xa-air-opt-l-fold-storex-inst iargs ifacts isrc iattrs ci64-m) nil))
+         (sxf0 (if (equal opstr "l.storex") (xa-air-opt-l-fold-storex-inst iargs ifacts isrc iattrs ci64-m) nil))
+         (sxf (if (and (null sxf0) (equal opstr "l.storex")) (xa-word-l-fold-storex-add iargs ifacts isrc iattrs def-m) sxf0))
          (ins1 (if (null sxf) ins sxf))
          (schg1 (or sub-chg (not (null sxf)))))
     (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst next tmp-id
