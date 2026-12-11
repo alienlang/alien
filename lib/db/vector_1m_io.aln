@@ -151,42 +151,41 @@
   (def- build-from-fd-body ((fd i64) (metric vec/VecDist) (mode v1m/CompactMode) (dim i64) (n i64)
                             (nlist i64) (nprobe i64) (rerank-k i64))
       -> (res/Result v1m/CompactVecIndex dbt/DbErr) !fs-ro
-    (let* ((sz (fd-size fd))
-           (need (fx* n (fx* dim 4))))
-      (cond
-        ((or (fx< dim 1) (fx> dim 65536) (fx< n 0) (fx< nlist 1) (fx< nprobe 1) (fx< rerank-k 1))
-         (res/Err (range-err "invalid build parameters")))
-        ((fx< sz need) (res/Err (io-err "f32 file shorter than n*dim*4")))
-        (t
-         (let* ((mc (v1m/compact-metric-code metric))
-                (mode-c (v1m/compact-mode-code mode))
-                (cb (v1m/compact-code-bytes mode-c dim))
-                (rw (v1m/compact-row-width dim))
-                (nl (imax 1 (imin 4096 (imin nlist (imax 1 n)))))
-                (step (imax 1 (fx/ n 8192))))
-           (match (sample-from-fd fd mc dim n step 0 nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok tr)
-              (let* ((cents (v1m/compact-train-cents tr nl dim rw))
-                     (sqp (cond
-                            ((fx= mode-c 1) (v1m/compact-train-sq8 tr dim))
-                            ((fx= mode-c 2) (v1m/compact-train-sq2 tr cents nl dim rw))
-                            (t (cons (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))))
-                     (p1r (if (fx= nl 1) (res/Ok (cons (i32-vec-make n 0) (i64-vec-make 1 n)))
-                            (stream-pass1 fd mc cents nl dim rw 0 n (v1m/compact-f64-zeros (fx+ nl 16))
-                              (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0) (i64-vec-make nl 0)))))
-                (match p1r
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok p1)
-                   (let* ((offs (v1m/compact-prefix-offs (cdr p1) 0 0 (i64-vec-make (fx+ nl 1) 0))))
-                     (match (stream-pass2 fd mc mode-c (car p1) cents (car sqp) (cdr sqp) dim cb rw 0 n
-                              (v1m/compact-copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
-                              (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok p2)
-                        (res/Ok (v1m/make-compactvecindex metric mc mode mode-c dim cb n nl (imax 1 (imin nprobe nl))
-                                  (imax 1 rerank-k) rw cents offs (ioplaced-ids p2) (ioplaced-rows p2)
-                                  (ioplaced-codes p2) (car sqp) (cdr sqp) 0 (u8-vec-make 0 0))))))))))))))))
+    (if (or (fx< dim 1) (fx> dim 65536) (fx< n 0) (fx> n 16777216) (fx< nlist 1) (fx< nprobe 1) (fx< rerank-k 1))
+      (res/Err (range-err "invalid build parameters"))
+      (let* ((sz (fd-size fd))
+             (need (fx* n (fx* dim 4))))
+        (if (fx< sz need)
+          (res/Err (io-err "f32 file shorter than n*dim*4"))
+          (let* ((mc (v1m/compact-metric-code metric))
+                 (mode-c (v1m/compact-mode-code mode))
+                 (cb (v1m/compact-code-bytes mode-c dim))
+                 (rw (v1m/compact-row-width dim))
+                 (nl (imax 1 (imin 4096 (imin nlist (imax 1 n)))))
+                 (step (imax 1 (fx/ n 8192))))
+            (match (sample-from-fd fd mc dim n step 0 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok tr)
+               (let* ((cents (v1m/compact-train-cents tr nl dim rw))
+                      (sqp (cond
+                             ((fx= mode-c 1) (v1m/compact-train-sq8 tr dim))
+                             ((fx= mode-c 2) (v1m/compact-train-sq2 tr cents nl dim rw))
+                             (t (cons (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)))))
+                      (p1r (if (fx= nl 1) (res/Ok (cons (i32-vec-make n 0) (i64-vec-make 1 n)))
+                             (stream-pass1 fd mc cents nl dim rw 0 n (v1m/compact-f64-zeros (fx+ nl 16))
+                               (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0) (i64-vec-make nl 0)))))
+                 (match p1r
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok p1)
+                    (let* ((offs (v1m/compact-prefix-offs (cdr p1) 0 0 (i64-vec-make (fx+ nl 1) 0))))
+                      (match (stream-pass2 fd mc mode-c (car p1) cents (car sqp) (cdr sqp) dim cb rw 0 n
+                               (v1m/compact-copy-i64 offs 0 (i64-vec-make (fx+ nl 1) 0))
+                               (i64-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx* n cb) 0))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok p2)
+                         (res/Ok (v1m/make-compactvecindex metric mc mode mode-c dim cb n nl (imax 1 (imin nprobe nl))
+                                   (imax 1 rerank-k) rw cents offs (ioplaced-ids p2) (ioplaced-rows p2)
+                                   (ioplaced-codes p2) (car sqp) (cdr sqp) 0 (u8-vec-make 0 0))))))))))))))))
 
   ;; Build a CompactVecIndex directly from a raw .f32 file via 2-pass streaming (assigning each vector's 0-based row
   ;; number as its external id), guaranteeing fd-close on all paths.
@@ -325,18 +324,29 @@
            ((res/Err e) (res/Err e))
            ((res/Ok top) (rerank-disk-loop ix fd qs cands r k (fx+ i 1) (write-pair-ids top (fx* i k) 0 out))))))))
 
+  ;; Overflow-safe nq * m product returning -1 when product exceeds Alien's 33,554,432-lane typed-vector ceiling.
+  (def- checked-batch-lanes ((nq i64) (m i64)) -> i64
+    (cond
+      ((or (fx< nq 0) (fx< m 0)) -1)
+      ((or (fx= nq 0) (fx= m 0)) 0)
+      ((fx> m (fx/ 33554432 nq)) -1)
+      (t (fx* nq m))))
+
   ;; Batch rerank precomputed nq*r coarse candidate positions via fd-pread-u8; bounds-checks positions and skips
   ;; tombstones, returning nq*k external ids (-1 padded) or failing closed with DbErr.
   (def compact-rerank-disk-batch ((ix v1m/CompactVecIndex) (fd i64) (qs (vec f32-vec)) (cands i32-vec)
                                   (r i64) (k i64)) -> (res/Result i64-vec dbt/DbErr) (!fs-ro !try)
-    (let* ((nq (len qs)))
+    (let* ((nq (len qs))
+           (need-c (checked-batch-lanes nq r))
+           (out-n (checked-batch-lanes nq k)))
       (cond
         ((or (fx< r 0) (fx< k 0)) (res/Err (range-err "r and k must be >= 0")))
-        ((fx< (i32-vec-len cands) (fx* nq r)) (res/Err (range-err "cands length smaller than nq*r")))
-        ((or (fx= k 0) (fx= nq 0)) (res/Ok (i64-vec-make (fx* nq k) -1)))
+        ((or (fx< need-c 0) (fx< (i32-vec-len cands) need-c)) (res/Err (range-err "cands length smaller than nq*r")))
+        ((fx< out-n 0) (res/Err (range-err "nq*k exceeds vector lane limit")))
+        ((or (fx= k 0) (fx= nq 0)) (res/Ok (i64-vec-make out-n -1)))
         (t
          (match (res/from-try (xa-try (lambda () -> (res/Result i64-vec dbt/DbErr)
-                                        (rerank-disk-loop ix fd qs cands r k 0 (i64-vec-make (fx* nq k) -1)))))
+                                        (rerank-disk-loop ix fd qs cands r k 0 (i64-vec-make out-n -1)))))
            ((res/Err msg) (res/Err (io-err (cat "disk batch rerank trapped: " msg))))
            ((res/Ok inner) inner))))))
 
@@ -344,11 +354,18 @@
   (def compact-search-disk-batch ((ix v1m/CompactVecIndex) (fd i64) (qs (vec f32-vec)) (k i64))
       -> (res/Result i64-vec dbt/DbErr) (!fs-ro !try)
     (let* ((kk0 (imax 0 k))
-           (nq (len qs)))
-      (if (or (fx= kk0 0) (fx= nq 0) (fx= (v1m/compact-count ix) 0)) (res/Ok (i64-vec-make (fx* nq kk0) -1))
-        (let* ((r (imin (v1m/compact-count ix) (imax kk0 (v1m/compactvecindex-rerank-k ix))))
-               (cands (v1m/compact-coarse-batch ix qs r)))
-          (compact-rerank-disk-batch ix fd qs cands r kk0)))))
+           (nq (len qs))
+           (out-n (checked-batch-lanes nq kk0)))
+      (cond
+        ((fx< out-n 0) (res/Err (range-err "nq*k exceeds vector lane limit")))
+        ((or (fx= kk0 0) (fx= nq 0) (fx= (v1m/compact-count ix) 0)) (res/Ok (i64-vec-make out-n -1)))
+        (t
+         (let* ((r (imin (v1m/compact-count ix) (imax kk0 (v1m/compactvecindex-rerank-k ix))))
+                (cands-n (checked-batch-lanes nq r)))
+           (if (fx< cands-n 0)
+             (res/Err (range-err "nq*r exceeds vector lane limit"))
+             (let ((cands (v1m/compact-coarse-batch ix qs r)))
+               (compact-rerank-disk-batch ix fd qs cands r kk0))))))))
 
   ;; Batch mmap rerank loop over precomputed nq*r coarse candidates.
   (def- rerank-mmap-loop ((ix v1m/CompactVecIndex) (mh i64) (qs (vec f32-vec)) (cands i32-vec) (r i64) (k i64)
@@ -368,14 +385,17 @@
   ;; skips tombstones, returning nq*k external ids (-1 padded) or failing closed with DbErr.
   (def compact-rerank-mmap-batch ((ix v1m/CompactVecIndex) (mh i64) (qs (vec f32-vec)) (cands i32-vec)
                                   (r i64) (k i64)) -> (res/Result i64-vec dbt/DbErr) (!fs-ro !try)
-    (let* ((nq (len qs)))
+    (let* ((nq (len qs))
+           (need-c (checked-batch-lanes nq r))
+           (out-n (checked-batch-lanes nq k)))
       (cond
         ((or (fx< r 0) (fx< k 0)) (res/Err (range-err "r and k must be >= 0")))
-        ((fx< (i32-vec-len cands) (fx* nq r)) (res/Err (range-err "cands length smaller than nq*r")))
-        ((or (fx= k 0) (fx= nq 0)) (res/Ok (i64-vec-make (fx* nq k) -1)))
+        ((or (fx< need-c 0) (fx< (i32-vec-len cands) need-c)) (res/Err (range-err "cands length smaller than nq*r")))
+        ((fx< out-n 0) (res/Err (range-err "nq*k exceeds vector lane limit")))
+        ((or (fx= k 0) (fx= nq 0)) (res/Ok (i64-vec-make out-n -1)))
         (t
          (match (res/from-try (xa-try (lambda () -> (res/Result i64-vec dbt/DbErr)
-                                        (rerank-mmap-loop ix mh qs cands r k 0 (i64-vec-make (fx* nq k) -1)))))
+                                        (rerank-mmap-loop ix mh qs cands r k 0 (i64-vec-make out-n -1)))))
            ((res/Err msg) (res/Err (io-err (cat "mmap batch rerank trapped: " msg))))
            ((res/Ok inner) inner))))))
 
@@ -383,11 +403,18 @@
   (def compact-search-mmap-batch ((ix v1m/CompactVecIndex) (mh i64) (qs (vec f32-vec)) (k i64))
       -> (res/Result i64-vec dbt/DbErr) (!fs-ro !try)
     (let* ((kk0 (imax 0 k))
-           (nq (len qs)))
-      (if (or (fx= kk0 0) (fx= nq 0) (fx= (v1m/compact-count ix) 0)) (res/Ok (i64-vec-make (fx* nq kk0) -1))
-        (let* ((r (imin (v1m/compact-count ix) (imax kk0 (v1m/compactvecindex-rerank-k ix))))
-               (cands (v1m/compact-coarse-batch ix qs r)))
-          (compact-rerank-mmap-batch ix mh qs cands r kk0)))))
+           (nq (len qs))
+           (out-n (checked-batch-lanes nq kk0)))
+      (cond
+        ((fx< out-n 0) (res/Err (range-err "nq*k exceeds vector lane limit")))
+        ((or (fx= kk0 0) (fx= nq 0) (fx= (v1m/compact-count ix) 0)) (res/Ok (i64-vec-make out-n -1)))
+        (t
+         (let* ((r (imin (v1m/compact-count ix) (imax kk0 (v1m/compactvecindex-rerank-k ix))))
+                (cands-n (checked-batch-lanes nq r)))
+           (if (fx< cands-n 0)
+             (res/Err (range-err "nq*r exceeds vector lane limit"))
+             (let ((cands (v1m/compact-coarse-batch ix qs r)))
+               (compact-rerank-mmap-batch ix mh qs cands r kk0))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Atomic crash-safe file persistence (save/load AV1M v1)
@@ -425,15 +452,16 @@
                   ((res/Err msg)
                    (let* ((_u (unlink-quiet tmp))) (res/Err (io-err (cat "rename trapped: " msg)))))))))))))
 
-  ;; Load a CompactVecIndex from an AV1M v1 file on disk, guaranteeing fd-close and failing closed on errors.
+  ;; Load a CompactVecIndex from an AV1M v1 file on disk (capped at 512 MiB), guaranteeing fd-close and failing closed on errors.
   (def compact-load ((path str)) -> (res/Result v1m/CompactVecIndex dbt/DbErr) (!fs !fs-ro !try)
-    (let* ((fd (fd-open path 0 0)))
+    (let* ((fd (fd-open path 64 0)))
       (if (fx< fd 0) (res/Err (io-err (cat "cannot open file: " path)))
         (let* ((tr (res/from-try
                      (xa-try (lambda () -> (res/Result str dbt/DbErr)
                                (let* ((sz (fd-size fd)))
                                  (cond
                                    ((fx< sz 0) (res/Err (io-err "fd-size failed")))
+                                   ((fx> sz 536870912) (res/Err (range-err "av1m file exceeds 512 MiB cap")))
                                    ((fx= sz 0) (res/Ok ""))
                                    (t
                                     (let* ((data (fd-pread fd sz 0)))

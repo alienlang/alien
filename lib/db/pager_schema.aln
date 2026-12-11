@@ -202,12 +202,13 @@
            ((or (fx= tag 3) (fx= tag 6)) (dec-bytes s o end k acc tag))
            (t nil))))))
 
-  ;; Decode the 8-byte i64 (tag 1, which must be a fixnum) or f64 (tag 2) value at o.
+  ;; Decode the 8-byte i64 (tag 1, which must be a fixnum) or finite f64 (tag 2) value at o.
   (def- dec-word ((s str) (o i64) (end i64) (k i64) (acc (list dbt/DbVal)) (tag i64)) -> (? (list dbt/DbVal))
     (cond
       ((fx> (fx+ o 9) end) nil)
       ((fx= tag 2)
-       (dec-vals s (fx+ o 9) end (fx- k 1) (cons (dbt/DbReal (bytes-f64-at s (fx+ o 1))) acc)))
+       (let ((r (bytes-f64-at s (fx+ o 1))))
+         (if (dbt/db-f64-finite-p r) (dec-vals s (fx+ o 9) end (fx- k 1) (cons (dbt/DbReal r) acc)) nil)))
       (t
        (let ((x (bytes-i64-at s (fx+ o 1))))
          (if (fixnump x) (dec-vals s (fx+ o 9) end (fx- k 1) (cons (dbt/DbInt x) acc)) nil)))))
@@ -439,17 +440,17 @@
            (_u (if (and (fx>= fd 0) (not rn)) (xa-try (lambda () (sys-unlink tmp))) nil)))
       (and rn (let ((drc (fd-fsync-dir dir))) (or (fx>= drc 0) (fx= drc -38))))))
 
-  ;; Read schema.aps read-only (never creating it): (0 . text) when present and non-empty, (1 . "") when it does
-  ;; not exist, (PS-ERR-SCHEMA . "") when it is empty, (PS-ERR-IO . "") on any other open, size or read failure.
+  ;; Read schema.aps read-only with O_NOFOLLOW (never creating it, capped at 64 KiB): (0 . text) when present and
+  ;; non-empty, (1 . "") when it does not exist, (PS-ERR-SCHEMA . "") when empty or oversized, (PS-ERR-IO . "") on I/O failure.
   (def- schema-read ((dir str)) -> (pair i64 str) (!fs !fs-ro !try)
-    (let* ((fd (fd-open (cat dir "/schema.aps") 0 0))
+    (let* ((fd (fd-open (cat dir "/schema.aps") 64 0))
            (n (if (fx>= fd 0) (fd-size fd) -1))
-           (r (if (fx> n 0) (xa-try (lambda () (fd-pread fd n 0))) (vec 'err "")))
+           (r (if (and (fx> n 0) (fx<= n 65536)) (xa-try (lambda () (fd-pread fd n 0))) (vec 'err "")))
            (_c (if (fx>= fd 0) (fd-close fd) 0))
            (text (if (eq (at r 0) 'ok) (at r 1) "")))
       (cond
         ((fx= fd -2) (cons 1 ""))
-        ((fx= n 0) (cons (PS-ERR-SCHEMA) ""))
+        ((or (fx= n 0) (fx> n 65536)) (cons (PS-ERR-SCHEMA) ""))
         ((and (fx> n 0) (fx= (len text) n)) (cons 0 text))
         (t (cons (PS-ERR-IO) "")))))
 
