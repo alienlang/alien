@@ -2007,7 +2007,8 @@ def xa_be_x64_shrink_wrap_ex(ir, air_l_fn, fr, fn_lbl, noguard_p, sv_m, use_cnt_
             spill_m = nth(3, sp)
             forbid_wm = (61496 | spill_m)
             cand_m = xa_be_x64_sw_prefix_cands(rest, {}, forbid_wm, 0, None)
-            if (cand_m is None):
+            if ((cand_m is None) or
+                ((not (cmod is None)) and al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))):
                 return xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
             else:
                 allow_et = (
@@ -2969,6 +2970,7 @@ def xa_be_x64_cold_call_wrap(ir, air_l_fn, fr, gcd_cold_m, clo_self_vids, has_jt
         (xa_be_x64_fr_alloca_base(fr) < 0) or
         pairp(clo_self_vids) or
         ((not (air_l_fn is None)) and (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2)) or
+        ((not (cmod is None)) and al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))) or
         al_truthy(xa_cmod_sandbox_p(cmod))):
         return cons(ir, cmod)
     else:

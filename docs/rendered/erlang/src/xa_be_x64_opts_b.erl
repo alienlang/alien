@@ -2417,7 +2417,9 @@ xa_be_x64_shrink_wrap_ex(Ir, AirLFn, Fr, FnLbl, NoguardP, SvM, UseCntM, Cmod) ->
                     SpillM = al_nth(3, Sp),
                     ForbidWm = (61496 bor SpillM),
                     CandM = xa_be_x64_sw_prefix_cands(Rest, #{}, ForbidWm, 0, nil),
-                    case (CandM =:= nil orelse CandM =:= []) of
+                    case ((CandM =:= nil orelse CandM =:= []) orelse
+                        ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
+                            al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod))))) of
                         true -> xa_be_x64_sw_fallthrough_ret(Ir, PrePro, Pro, Rest, Fr, SpillM, Cmod);
                         false ->
                             AllowEt = case al_truthy(NoguardP) of
@@ -3976,6 +3978,8 @@ xa_be_x64_cold_call_wrap(Ir, AirLFn, Fr, GcdColdM, CloSelfVids, HasJtblP, HasFpG
         (is_list(CloSelfVids) andalso CloSelfVids =/= []) orelse
         ((not (AirLFn =:= nil orelse AirLFn =:= [])) andalso
             (xa_be_x64_ret_gpr_count(xa_air_fn_rets(AirLFn), 0) >= 2)) orelse
+        ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
+            al_truthy(xa_tgt_win64_abi_p(xa_cmod_target_desc(Cmod)))) orelse
         al_truthy(xa_cmod_sandbox_p(Cmod))) of
         true -> al_cons(Ir, Cmod);
         false ->
