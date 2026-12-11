@@ -671,6 +671,39 @@
     (let ((f (car fns)))
       (xa-be-wasm-filter-air-fns (cdr fns) seen (if (null (get seen (xa-air-fn-name f))) acc (cons f acc))))))
 
+;; Collect callback Alien target names from `cbs` into root list `acc`.
+(def- xa-be-wasm-cb-targets (cbs acc)
+  (if (null cbs) acc (xa-be-wasm-cb-targets (cdr cbs) (cons (nth 1 (car cbs)) acc))))
+
+;; Map every live AIR function name in `kept` to its function code label `flbl` via `fn-lbl-map`.
+(def- xa-obj-kept-flbls (kept flm m)
+  (if (null kept)
+    m
+    (let* ((nm (xa-air-fn-name (car kept)))
+           (h (get flm nm)))
+      (xa-obj-kept-flbls (cdr kept) flm
+        (if (and (pairp h) (stringp (nth 0 h))) (put m (nth 0 h) t) m)))))
+
+;; Shake dead user AIR functions from entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` and `ffi-callback`
+;; targets) before codegen & runtime lowering. Returns `(list shaken-lmod kept-fn-map kept-flbl-map)`.
+(def xa-obj-shake-user-lmod-pair (lmod cmod top-fn fn-lbl-map lib-p exps cbs)
+  (let* ((ufns (xa-air-mod-funcs lmod))
+         (idx (xa-be-wasm-index-fns ufns (map) (map)))
+         (fn-m (car idx))
+         (ufn-set (cdr idx))
+         (lbl-rev (xa-be-wasm-ufn-lbl-rev fn-lbl-map (map-keys fn-lbl-map) (map)))
+         (r0 (xa-be-wasm-cb-targets cbs (xa-be-wasm-exp-targets exps nil)))
+         (r1 (if (and (stringp top-fn) (not (null (get ufn-set top-fn))))
+               (cons top-fn r0) r0))
+         (r2 (if lib-p
+               r1
+               (let ((ra (if (not (null (get ufn-set "xa-cli-main"))) (cons "xa-cli-main" r1) r1)))
+                 (if (not (null (get ufn-set "main"))) (cons "main" ra) ra))))
+         (seen (xa-be-wasm-ufn-reach r2 (map) fn-m ufn-set lbl-rev))
+         (kept (xa-be-wasm-filter-air-fns ufns seen nil))
+         (kflbls (xa-obj-kept-flbls kept fn-lbl-map (map))))
+    (list (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) kept (xa-air-mod-attrs lmod)) seen kflbls)))
+
 ;; Shake dead user AIR functions from Wasm32 entry roots (`main`/`xa-cli-main`, `top-fn`, `export-c` targets) before
 ;; runtime lowering so dead user modules never pull in runtime routines, symbols, or quotes.
 (def xa-be-wasm-shake-user-lmod (lmod cmod top-fn fn-lbl-map lib-p exps)
@@ -747,9 +780,9 @@
                        (xa-be-wasm-str-has-p nm "wire_dec"))
                  (put m3 "has-f64" t) m3))
            (m5 (if (or (xa-be-wasm-str-has-p nm "f32_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32")) (put m4 "has-f32v" t) m4))
-           (m6 (if (or (xa-be-wasm-str-has-p nm "f64_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_dot_batch")) (put m5 "has-f64v" t) m5))
+           (m6 (if (or (xa-be-wasm-str-has-p nm "f64_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_dot_batch") (xa-be-wasm-str-has-p nm "ext_bytes_f32_beam_search")) (put m5 "has-f64v" t) m5))
            (m7 (if (or (xa-be-wasm-str-has-p nm "i32_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_dot_batch")) (put m6 "has-i32v" t) m6))
-           (m8 (if (xa-be-wasm-str-has-p nm "i64_vec") (put m7 "has-i64v" t) m7))
+           (m8 (if (or (xa-be-wasm-str-has-p nm "i64_vec") (xa-be-wasm-str-has-p nm "ext_bytes_f32_beam_search")) (put m7 "has-i64v" t) m7))
            (m9 (if (or (xa-be-wasm-str-has-p nm "u8_vec") (equal nm "rt_b_bytes_from_tvec"))
                  (put m8 "has-u8v" t) m8))
            (m10 (if (xa-be-wasm-str-has-p nm "slice") (put m9 "has-slice" t) m9))

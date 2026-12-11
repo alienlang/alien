@@ -3747,6 +3747,46 @@ private func xaBeWasmDietCompactFbipBeamRoutines() -> Any? {
         ],
         [
             "routine",
+            "rt_fbip_ext_bytes_f32_beam_search",
+            [["q", "val"], ["eb", "val"], ["meta", "val"], ["s", "val"]],
+            "->",
+            ["val"],
+            ["if", ["==", ["call", "rt_w1d_eb_beam_chk", "q", "eb", "meta", "s"], 0], ["ret", [nil]]],
+            [
+                "let",
+                [
+                    [
+                        "c",
+                        "val",
+                        ["if", ["!=", ["call", "rt_w1d_f64v_inplace", "s"], 0], "s", ["call", "rt_w1d_f64v_copy", "s"]]
+                    ]
+                ],
+                [
+                    "let-mv",
+                    [["base", "i64"], ["_blen", "i64"]],
+                    ["call", "rt_ext_bytes_resolve", "eb"],
+                    [
+                        "if",
+                        [
+                            "==",
+                            [
+                                "call",
+                                "rt_w1d_eb_beam_run",
+                                ["val->i64", "q"],
+                                "base",
+                                ["val->i64", "meta"],
+                                ["val->i64", "c"]
+                            ],
+                            0
+                        ],
+                        ["ret", [nil]]
+                    ]
+                ],
+                ["ret", "c"]
+            ]
+        ],
+        [
+            "routine",
             "rt_fbip_f32_vec_rng_select",
             [
                 ["g", "val"],

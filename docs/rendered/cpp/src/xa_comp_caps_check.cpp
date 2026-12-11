@@ -1777,6 +1777,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     return int64_t{7};
   } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "ext-bytes-f32-dot-batch")) {
     return int64_t{8};
+  } else if (al_equal(argc, int64_t{4}) && al_equal(hn, "ext-bytes-f32-beam-search")) {
+    return int64_t{3};
   } else if (al_equal(argc, int64_t{9}) && al_equal(hn, "u8-vec-png-unfilter-row")) {
     return int64_t{2};
   } else if ((al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-byte-op")) ||

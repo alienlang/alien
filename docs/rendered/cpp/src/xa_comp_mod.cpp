@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 137 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 143 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -525,6 +525,7 @@ using XaCompPred = std::function<bool(A)>;
 [[nodiscard]] AlVal xa_qpair_split(auto xs, auto acc);
 [[nodiscard]] AlVal xa_init_build_qlist_spine(auto qv, auto ctx, auto mod);
 [[nodiscard]] AlVal xa_emit_data_btbl(auto mod, auto acc);
+[[nodiscard]] AlVal xa_build_user_data_shaken(auto mod, auto live_m);
 [[nodiscard]] AlVal xa_par_add_event_defs(auto evts, auto tbl, auto acc);
 [[nodiscard]] AlVal xa_par_fill_cacc(auto cacc, int64_t rev_idx, int64_t dst, std::vector<int64_t> out, auto rels_fwd);
 
@@ -2620,6 +2621,165 @@ using XaCompPred = std::function<bool(A)>;
 /// Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 [[nodiscard]] AlVal xa_build_user_data_pooled(auto mod) {
   return xa_build_user_data_opts(mod, true, true);
+}
+
+/// Filter a list of function names to those present in `kept-fns`, preserving order.
+// local
+[[nodiscard]] AlVal xa_filter_kept_fnames(auto names, auto kept_fns, auto acc) {
+  if (al_is_null(names)) {
+    return al_reverse(acc);
+  } else {
+    const auto nm = al_head(names);
+    return xa_filter_kept_fnames(
+      al_tail(names),
+      kept_fns,
+      al_if(al_is_null(al_get(kept_fns, nm)), [&]() { return acc; }, [&]() { return al_cons(nm, acc); })
+    );
+  }
+}
+
+/// Build a map of emitted `xen_<fid>` labels for all function names in `names`.
+// local
+[[nodiscard]] AlVal xa_build_xen_set(auto names, auto mod, auto m) {
+  if (al_is_null(names)) {
+    return m;
+  } else {
+    const auto frec = al_tail(xa_sb_get(al_head(names), xa_cmod_xcmfuns(mod)));
+    const auto elbl = xa_obj_sym("xen_", al_head(frec), mod);
+    return xa_build_xen_set(al_tail(names), mod, xa_sb_put(elbl, true, m));
+  }
+}
+
+/// Emit lifted-lambda `BTBL` entries strictly when their owning `xen_<fid>` symbol exists in `xen-set`.
+// local
+[[nodiscard]] AlVal xa_emit_data_lam_btbl_live(auto items, auto mod, auto xen_set, auto acc) {
+  if (al_is_null(items)) {
+    return acc;
+  } else {
+    const auto it = al_head(items);
+    if (al_is_pair(it) &&
+      al_equal(al_head(it), int64_t{0}) &&
+      al_is_pair(al_tail(it)) &&
+      al_is_str(al_nth(int64_t{1}, it))) {
+      const auto clbl = al_nth(int64_t{1}, it);
+      if (al_equal(clbl, "xa_bt_top_bar_mark")) {
+        return xa_asm(
+          acc,
+          quad_data(int64_t{1}),
+          quad_data(int64_t{0}),
+          quad_label("xa_bt_top_bar"),
+          xa_emit_data_lam_btbl_live(al_tail(items), mod, xen_set)
+        );
+      } else {
+        const auto fid = xa_parse_lam_btbl_fid(clbl, xa_cmod_xcmobjpfx(mod));
+        if (al_is_null(fid)) {
+          return xa_emit_data_lam_btbl_live(al_tail(items), mod, xen_set, acc);
+        } else {
+          const auto elbl = xa_obj_sym("xen_", fid, mod);
+          if (!(al_truthy(xa_sb_has_p(elbl, xen_set)))) {
+            return xa_emit_data_lam_btbl_live(al_tail(items), mod, xen_set, acc);
+          } else {
+            return xa_asm(
+              acc,
+              quad_label(elbl),
+              quad_label(clbl),
+              quad_data(int64_t{0}),
+              xa_emit_data_lam_btbl_live(al_tail(items), mod, xen_set)
+            );
+          }
+        }
+      }
+    } else {
+      return xa_emit_data_lam_btbl_live(al_tail(items), mod, xen_set, acc);
+    }
+  }
+}
+
+/// Drop dead 7-item `xa-rt-data-bclo` static closure records (`align8, label, qdata 10272, qlabel flbl, ...`)
+/// from forward `xcmdata` whose `flbl` was shaken out of `kept-flbls`.
+// local
+[[nodiscard]] AlVal xa_filter_xcmdata_bclo_fwd(auto xs, auto kept_flbls, auto acc) {
+  if (al_is_null(xs)) {
+    return acc;
+  } else {
+    const auto e0 = al_head(xs);
+    const auto r1 = al_tail(xs);
+    const auto r2 = al_if(al_is_pair(r1), [&]() { return al_tail(r1); }, [&]() { return nullptr; });
+    const auto r3 = al_if(al_is_pair(r2), [&]() { return al_tail(r2); }, [&]() { return nullptr; });
+    const auto r4 = al_if(al_is_pair(r3), [&]() { return al_tail(r3); }, [&]() { return nullptr; });
+    const auto r5 = al_if(al_is_pair(r4), [&]() { return al_tail(r4); }, [&]() { return nullptr; });
+    const auto r6 = al_if(al_is_pair(r5), [&]() { return al_tail(r5); }, [&]() { return nullptr; });
+    const auto drop_p = (al_is_pair(r6) &&
+      al_is_pair(e0) &&
+      al_equal(al_head(e0), int64_t{50}) &&
+      al_is_pair(al_head(r1)) &&
+      al_equal(al_head(al_head(r1)), int64_t{0}) &&
+      al_is_pair(al_head(r2)) &&
+      al_equal(al_head(al_head(r2)), int64_t{46}) &&
+      al_equal(al_nth(int64_t{1}, al_head(r2)), int64_t{10272}) &&
+      al_is_pair(al_head(r3)) &&
+      al_equal(al_head(al_head(r3)), int64_t{47}) &&
+      al_is_str(al_nth(int64_t{1}, al_head(r3))) &&
+      (!(al_truthy(xa_sb_has_p(al_nth(int64_t{1}, al_head(r3)), kept_flbls)))));
+    if (al_truthy(drop_p)) {
+      return xa_filter_xcmdata_bclo_fwd(al_tail(r6), kept_flbls, acc);
+    } else {
+      return xa_filter_xcmdata_bclo_fwd(r1, kept_flbls, al_cons(e0, acc));
+    }
+  }
+}
+
+/// Filter reversed `xcmdata` to drop dead lambda closure records whose target `flbl` is absent from `kept-flbls`.
+[[nodiscard]] AlVal xa_filter_xcmdata_live(auto xcmdata, auto kept_flbls) {
+  if (al_is_null(kept_flbls)) {
+    return xcmdata;
+  } else {
+    return xa_filter_xcmdata_bclo_fwd(al_reverse(xcmdata), kept_flbls, nullptr);
+  }
+}
+
+/// Pooled user data shaking dead functions (`kept-fns`) out of `xen_*`, `xclo_*`, `xa_exports_table`, and `BTBL`,
+/// while keeping complete backtrace symbolization for every live function when `xa_exports_table` is referenced.
+[[nodiscard]] AlVal xa_build_user_data_shaken_fns(auto mod, auto live_m, auto kept_fns, auto kept_flbls) {
+  const auto xdat = xa_filter_xcmdata_live(xa_cmod_xcmdata(mod), kept_flbls);
+  const auto mod2 = al_if(al_is_null(kept_flbls), [&]() { return mod; }, [&]() { return xa_cmod_upd(mod, al_sym(":data"), xdat); });
+  if (al_is_null(live_m) || (!(al_truthy(xa_sb_has_p("xa_exports_table", live_m))))) {
+    return xa_build_user_data_shaken(mod2, live_m);
+  } else if (al_is_null(kept_fns)) {
+    return xa_build_user_data_opts(mod2, true, true);
+  } else {
+    const auto kept_ord = xa_filter_kept_fnames(xa_cmod_xcmfunord(mod2), kept_fns, nullptr);
+    const auto kept_exps = xa_filter_kept_fnames(xa_host_export_names_for(mod2), kept_fns, nullptr);
+    const auto xen_set = xa_build_xen_set(kept_ord, mod2, AlMap{});
+    const auto rbigs = al_reverse(xa_cmod_xcmbigord(mod2));
+    const auto rsyms = al_reverse(xa_cmod_xcmsymord(mod2));
+    const auto d0 = xa_asm(nullptr, label("xa_user_globals_start"));
+    const auto d1 = xa_asm(d0, label("xa_const_globals_start"));
+    const auto d2 = xa_emit_data_bigslots(rbigs, mod2, d1);
+    const auto d3 = xa_emit_data_quoslots(al_reverse(xa_cmod_xcmquos(mod2)), mod2, d2);
+    const auto d4 = xa_emit_data_symslots(rsyms, mod2, d3);
+    const auto d4b = xa_asm(d4, label("xa_const_globals_end"));
+    const auto d4c = xa_asm(d4b, label("xa_mut_globals_start"));
+    const auto d4d = xa_emit_data_globs(al_reverse(xa_cmod_xcmglobord(mod2)), mod2, d4c);
+    const auto d4e = xa_asm(d4d, label("xa_mut_globals_end"));
+    const auto d5 = xa_asm(d4e, label("xa_user_globals_end"));
+    const auto d6 = xa_emit_data_symstrs(rsyms, mod2, d5);
+    const auto d7 = xa_emit_data_bigstrs(rbigs, mod2, d6);
+    const auto d8 = xa_emit_data_strs(al_reverse(xa_cmod_xcmstrord(mod2)), mod2, d7);
+    const auto d8b = xa_rev_prepend(xa_air_pool_raw_data(xdat), d8);
+    const auto d9 = xa_emit_data_fnclos(kept_ord, mod2, d8b);
+    const auto d10 = xa_asm(d9, label("xa_exports_table"));
+    const auto d11 = xa_emit_data_exports_body(kept_exps, mod2, d10);
+    const auto d12 = [&]() -> AlVal {
+      [[maybe_unused]] const auto _x_th_1 = d11;
+      [[maybe_unused]] const auto _x_th_2 = xa_emit_exports_btbl_term_onto(_x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = xa_emit_data_exports_body(kept_ord, mod2, _x_th_2);
+      [[maybe_unused]] const auto _x_th_4 = xa_emit_data_lam_btbl_live(xdat, mod2, xen_set, _x_th_3);
+      return xa_emit_exports_term_onto(_x_th_4);
+    }();
+    const auto d13 = al_if(al_truthy(xa_sb_has_p("xa_prof_table", live_m)), [&]() { return xa_emit_data_prof_table(mod2, d12); }, [&]() { return d12; });
+    return al_reverse(d13);
+  }
 }
 
 /// Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.

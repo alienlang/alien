@@ -747,6 +747,7 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["ext_bytes_cmp_str_range", 4n, "rt_ext_bytes_cmp_str_range"],
     ["ext_bytes_f32_dot_at", 4n, "rt_ext_bytes_f32_dot_at"],
     ["ext_bytes_f32_l2_at", 4n, "rt_ext_bytes_f32_l2_at"],
+    ["ext_bytes_f32_certify_slab", 5n, "rt_b_ext_bytes_f32_certify_slab"],
     ["ffi_secret_alloc", 1n, "rt_ffi_secret_alloc"],
     ["ffi_zeroize", 2n, "rt_ffi_zeroize"],
     ["sys_fd_read_ptr", 3n],
@@ -811,6 +812,7 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["f32_vec_dot_rows", 7n],
     ["f32_vec_dot_at", 5n],
     ["ext_bytes_f32_dot_batch", 9n],
+    ["ext_bytes_f32_beam_search", 4n],
     ["f64_beam_reset", 4n],
     ["f64_beam_merge", 7n],
     ["f64_beam_pop", 2n],
@@ -919,6 +921,8 @@ export function xaAirRtSimdFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_fbip_f32_vec_dot_batch") ||
     al_equal(rtn, "rt_b_ext_bytes_f32_dot_batch") ||
     al_equal(rtn, "rt_fbip_ext_bytes_f32_dot_batch") ||
+    al_equal(rtn, "rt_b_ext_bytes_f32_beam_search") ||
+    al_equal(rtn, "rt_fbip_ext_bytes_f32_beam_search") ||
     al_equal(rtn, "rt_b_f32_vec_dot_rows") ||
     al_equal(rtn, "rt_fbip_f32_vec_dot_rows") ||
     al_truthy(stringEqAt(rtn, 0n, "rt_b_f64_beam_")) ||

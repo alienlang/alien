@@ -1149,6 +1149,10 @@
           (cond ((equal idx 0) "ext-bytes") ((equal idx 2) "f32-vec") (t 1)))
          ((and (equal argc 9) (equal hn "ext-bytes-f32-dot-batch"))
           (cond ((equal idx 0) "f32-vec") ((equal idx 1) "ext-bytes") ((equal idx 5) "i32-vec") ((equal idx 8) "f64-vec") (t 1)))
+         ((and (equal argc 5) (equal hn "ext-bytes-f32-certify-slab"))
+          (if (equal idx 0) "ext-bytes" 1))
+         ((and (equal argc 4) (equal hn "ext-bytes-f32-beam-search"))
+          (cond ((equal idx 0) "f32-vec") ((equal idx 1) "ext-bytes") ((equal idx 2) "i64-vec") (t "f64-vec")))
          (t 0)))
       (102
        (cond

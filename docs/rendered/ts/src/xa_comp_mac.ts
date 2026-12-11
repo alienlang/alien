@@ -1042,6 +1042,10 @@ export function xaBuiltinInfoE(name: unknown): unknown {
     return [4n, "rt_ext_bytes_f32_l2_at", "rt_clo_ext_bytes_f32_l2_at"];
   } else if (al_equal(name, "ext-bytes-f32-dot-batch")) {
     return [9n, "rt_b_ext_bytes_f32_dot_batch", "rt_clo_ext_bytes_f32_dot_batch"];
+  } else if (al_equal(name, "ext-bytes-f32-certify-slab")) {
+    return [5n, "rt_b_ext_bytes_f32_certify_slab", "rt_clo_ext_bytes_f32_certify_slab"];
+  } else if (al_equal(name, "ext-bytes-f32-beam-search")) {
+    return [4n, "rt_b_ext_bytes_f32_beam_search", "rt_clo_ext_bytes_f32_beam_search"];
   } else {
     return null;
   }
@@ -4088,7 +4092,7 @@ export function xaTypBuiltinRetBool(hname: unknown, argc: unknown): unknown {
   if ((al_equal(argc, 3n) &&
     al_truthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at")))) {
     return "bool";
-  } else if ((al_equal(argc, 5n) && al_equal(hname, "ffi-memeq"))) {
+  } else if ((al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "ffi-memeq", "ext-bytes-f32-certify-slab")))) {
     return "bool";
   } else if (al_equal(argc, 1n)) {
     if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close", "secret-slot-live-p"))) {
@@ -4178,7 +4182,7 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 7n) && al_truthy(xaStrIn(hname, "f32-vec-dot-rows", "f64-beam-merge"))) ||
         (al_equal(argc, 10n) && al_truthy(xaStrIn(hname, "f32-beam-step", "f32-beam-search"))) ||
         (al_equal(argc, 6n) && al_truthy(xaStrIn(hname, "u8-vec-hamming-rows", "u8-vec-adc-rows"))) ||
-        (al_equal(argc, 4n) && al_equal(hname, "f64-beam-reset")) ||
+        (al_equal(argc, 4n) && al_truthy(xaStrIn(hname, "f64-beam-reset", "ext-bytes-f32-beam-search"))) ||
         (al_equal(argc, 2n) && al_equal(hname, "f64-beam-pop")) ||
         (al_equal(argc, 3n) && al_equal(hname, "f64-beam-sort")))) {
         return "f64-vec";

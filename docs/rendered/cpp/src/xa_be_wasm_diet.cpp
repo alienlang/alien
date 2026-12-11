@@ -8372,6 +8372,71 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     ),
     sexp(
       al_sym("routine"),
+      "rt_fbip_ext_bytes_f32_beam_search",
+      sexp(
+        sexp(al_sym("q"), al_sym("val")),
+        sexp(al_sym("eb"), al_sym("val")),
+        sexp(al_sym("meta"), al_sym("val")),
+        sexp(al_sym("s"), al_sym("val"))
+      ),
+      al_sym("->"),
+      sexp(al_sym("val")),
+      sexp(
+        al_sym("if"),
+        sexp(
+          al_sym("=="),
+          sexp(
+            al_sym("call"),
+            "rt_w1d_eb_beam_chk",
+            al_sym("q"),
+            al_sym("eb"),
+            al_sym("meta"),
+            al_sym("s")
+          ),
+          int64_t{0}
+        ),
+        sexp(al_sym("ret"), sexp(nullptr))
+      ),
+      sexp(
+        al_sym("let"),
+        sexp(
+          sexp(
+            al_sym("c"),
+            al_sym("val"),
+            sexp(
+              al_sym("if"),
+              sexp(al_sym("!="), sexp(al_sym("call"), "rt_w1d_f64v_inplace", al_sym("s")), int64_t{0}),
+              al_sym("s"),
+              sexp(al_sym("call"), "rt_w1d_f64v_copy", al_sym("s"))
+            )
+          )
+        ),
+        sexp(
+          al_sym("let-mv"),
+          sexp(sexp(al_sym("base"), al_sym("i64")), sexp(al_sym("_blen"), al_sym("i64"))),
+          sexp(al_sym("call"), "rt_ext_bytes_resolve", al_sym("eb")),
+          sexp(
+            al_sym("if"),
+            sexp(
+              al_sym("=="),
+              sexp(
+                al_sym("call"),
+                "rt_w1d_eb_beam_run",
+                sexp(al_sym("val->i64"), al_sym("q")),
+                al_sym("base"),
+                sexp(al_sym("val->i64"), al_sym("meta")),
+                sexp(al_sym("val->i64"), al_sym("c"))
+              ),
+              int64_t{0}
+            ),
+            sexp(al_sym("ret"), sexp(nullptr))
+          )
+        ),
+        sexp(al_sym("ret"), al_sym("c"))
+      )
+    ),
+    sexp(
+      al_sym("routine"),
       "rt_fbip_f32_vec_rng_select",
       sexp(
         sexp(al_sym("g"), al_sym("val")),
