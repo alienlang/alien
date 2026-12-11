@@ -1098,6 +1098,10 @@
 (def xac-resolve-fmt-bin ((opts xac-Opts) (self-dir str)) -> (xac-Result str) (!fs-ro !exec !try)
   (xac-resolve-tool opts "fmt-bin" self-dir (list "alien-fmt") "formatter" "--fmt-bin"))
 
+;; Resolve the native AIR/MIR verifier binary (alien-ir-verify).
+(def xac-resolve-ir-verify-bin ((opts xac-Opts) (self-dir str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (xac-resolve-tool opts "ir-verify-bin" self-dir (list "alien-ir-verify") "ir verifier" "--ir-verify-bin"))
+
 ;; Reverse-append a reversed prefix list onto a tail list in O(n) tail-recursive steps.
 (def (xac-rev-append a) ((rxs (list a)) (tail (list a))) -> (list a)
   (if (null rxs)
@@ -1172,7 +1176,9 @@
     (print "                            aarch64-linux-android (arm64-android, android-arm64),")
     (print "                            x86-64-linux-android (x86_64-linux-android, android-x64),")
     (print "                            x86-64-pc-windows-msvc (x86_64-pc-windows-msvc, x86-64-windows, win64),")
-    (print "                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)")
+    (print "                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1),")
+    (print "                            x86-64-none (x86_64-none, x86_64-unknown-none, x86-64-unknown-none, x86_64-none-elf),")
+    (print "                            aarch64-none (arm64-none, aarch64-unknown-none, aarch64-none-elf)")
     (print "  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)")
     (print "  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)")
     (print "  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)")
@@ -1251,6 +1257,7 @@
     (print "  --workers <N>             Parallel compile workers for --xao-cache")
     (print "  --compiler, --native-compiler <path>")
     (print "                            Native stage-2 compiler binary (auto-probes alien-compiler, xa_stage2)")
+    (xac-print-help-freestanding)
     (xac-print-help-run)
     (print "  --help, -h                Show this help message")
     0))
@@ -1448,7 +1455,9 @@
         (list "x86-64-linux-android" "x86_64-linux-android" "android-x64")
         (list "x86-64-pc-windows-msvc" "x86_64-pc-windows-msvc" "x86-64-windows" "win64")
         (list "wasm32-unknown-unknown" "wasm32" "wasm32-web")
-        (list "wasm32-wasi" "wasm32-wasip1")))
+        (list "wasm32-wasi" "wasm32-wasip1")
+        (list "x86-64-none" "x86_64-none" "x86_64-unknown-none" "x86-64-unknown-none" "x86_64-none-elf")
+        (list "aarch64-none" "arm64-none" "aarch64-unknown-none" "aarch64-none-elf")))
 
 ;; Scan the target table for a row whose canonical name or alias equals tgt, returning the canonical triple or nil.
 (def xac-normalize-target-loop ((rows any) (tgt str)) -> any
@@ -1461,9 +1470,9 @@
 (def xac-normalize-target ((tgt str)) -> any
   (xac-normalize-target-loop (xac-target-table) tgt))
 
-;; Human-readable list of the 10 canonical --target triples for diagnostics.
+;; Human-readable list of the 12 canonical --target triples for diagnostics.
 (def xac-target-expected-msg () -> str
-  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, or wasm32-wasi")
+  "expected x86-64-linux, aarch64-linux, aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-linux-android, x86-64-linux-android, x86-64-pc-windows-msvc, wasm32-unknown-unknown, wasm32-wasi, x86-64-none, or aarch64-none")
 
 ;; Consume and normalize the --target flag against all supported canonical triples and aliases.
 (def xac-take-target ((rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
@@ -1501,6 +1510,11 @@
 (def xac-wasm-target-p ((opts xac-Opts)) -> bool
   (or (equal (get opts "target") "wasm32-unknown-unknown")
       (equal (get opts "target") "wasm32-wasi")))
+
+;; Check whether the parsed CLI options target a freestanding bare-metal platform (x86-64-none or aarch64-none).
+(def xac-freestanding-target-p ((opts xac-Opts)) -> bool
+  (or (equal (get opts "target") "x86-64-none")
+      (equal (get opts "target") "aarch64-none")))
 
 ;; Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
 ;; -import-memory/-min-pages/-max-pages/-stack-size) is set.
@@ -1769,6 +1783,15 @@
     ((equal a "--profile") "profile")
     ((or (equal a "-g") (equal a "--debug-info")) "debug-info")
     ((or (equal a "-Werror") (equal a "--warn-error")) "warn-error")
+    ((equal a "--alien-s") "alien-s")
+    ((equal a "--allow-priv-isa") "allow-priv-isa")
+    ((equal a "--allow-fp-simd") "allow-fp-simd")
+    ((equal a "--standalone-leaves") "standalone-leaves")
+    ((equal a "--emit-prelude") "emit-prelude")
+    ((equal a "--import-prelude") "import-prelude")
+    ((equal a "--model-unchecked-as-checked") "model-unchecked-as-checked")
+    ((equal a "--check") "check")
+    ((equal a "--verify-lean") "verify-lean")
     (t nil)))
 
 ;; Map simple string-valued CLI flags to their options map key, or nil when not a simple string flag.
@@ -1804,6 +1827,22 @@
     ((equal a "--lean-bin") "lean-bin")
     ((equal a "--render-bin") "render-bin")
     ((equal a "--fmt-bin") "fmt-bin")
+    ((equal a "--out-bin") "out-bin")
+    ((equal a "--emit-symmap") "emit-symmap")
+    ((equal a "--emit-mir") "emit-mir")
+    ((equal a "--base-addr") "base-addr")
+    ((equal a "--phys-addr") "phys-addr")
+    ((equal a "--entry") "entry")
+    ((equal a "--section") "section")
+    ((equal a "--sym-prefix") "sym-prefix")
+    ((equal a "--leaf-align") "leaf-align")
+    ((equal a "--trap-mode") "trap-mode")
+    ((equal a "--ir-verify-bin") "ir-verify-bin")
+    ((equal a "--roots") "roots")
+    ((equal a "--prelude-module") "prelude-module")
+    ((equal a "--mmio-model") "mmio-model")
+    ((equal a "--isa-oracle") "isa-oracle")
+    ((equal a "--lean-exe") "lean-exe")
     (t nil)))
 
 ;; Consume and validate --wasm-min-pages / --wasm-max-pages as an integer in 1..65536.
@@ -1915,6 +1954,8 @@
         ((equal a "--link-lib") (xac-take-link-arg a rest opts "link-libs-rev"))
         ((equal a "--link-dir") (xac-take-link-arg a rest opts "link-dirs-rev"))
         ((equal a "--debug-prefix-map") (xac-take-link-arg a rest opts "debug-prefix-map-rev"))
+        ((equal a "--quoted-def") (xac-take-rep-str a rest opts "quoted-defs-rev"))
+        ((equal a "--source") (xac-take-rep-str a rest opts "sources-rev"))
         ((equal a "--gc-size") (xac-take-gc-size a rest opts))
         ((equal a "--gc-max-heap") (xac-take-gc-bytes a rest opts "gc-max-heap"))
         ((or (equal a "--lean-out") (equal a "--out") (equal a "--render-out"))
