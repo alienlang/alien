@@ -1258,46 +1258,76 @@ object AcrHttp {
         }
     }
 
-    // Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-    // pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+    // Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+    // 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
     // !caps: !dyn
     private fun <H> legacySingleExactRouter(method0: String, path: String, handler: H): (HttpReq) -> HttpHandlerOut {
         val method = httpInternMethod(method0)
         val anyMethod = method == "*"
         val plen = path.length
-        val short = (plen >= 4L && plen <= 8L)
-        val w0 = if (short != null) bytesU32At(path, 0L) else 0L
-        val off1 = if (short != null) plen - 4L else 0L
-        val w1 = if (short != null) bytesU32At(path, off1) else 0L
-        return { req ->
-            if (!mapp(req)) {
-                acrHttpText(404L, "Not Found")
-            } else {
-                val m = req[":method"]
-                val p = req[":path"]
-                if ((anyMethod != null || method == m || method == m) &&
-                    if (stringp(p)) if (short != null) (p.length == plen && bytesU32At(p, 0L) == w0 && bytesU32At(p, off1) == w1) else (path == p || path == p) else null != null) {
-                    val out = invokeLegacyRaw(handler, req)
-                    val res = if (0L == 1L) "res" else out
-                    when {
-                        !mapp(res) -> {
-                            acrHttpText(500L, "Invalid Handler Response")
-                        }
-                        (res.size == 3L &&
-                            run {
-                                val st = res[":status"]
-                                (fixnump(st) != null && st >= 100L && st <= 999L)
-                            } != null &&
-                            mapp(res[":headers"]) &&
-                            stringp(res[":body"])) -> {
-                            out
-                        }
-                        else -> {
-                            normalizeHandlerMap(res)
-                        }
-                    }
-                } else {
+        if (!(anyMethod != null) && plen >= 4L && plen <= 8L) {
+            val w0 = bytesU32At(path, 0L)
+            val off1 = plen - 4L
+            val w1 = bytesU32At(path, plen - 4L)
+            return { req ->
+                if (!mapp(req)) {
                     acrHttpText(404L, "Not Found")
+                } else {
+                    val m = req[":method"]
+                    val p = req[":path"]
+                    if ((method == m || method == m) &&
+                        stringp(p) &&
+                        p.length == plen &&
+                        bytesU32At(p, 0L) == w0 &&
+                        bytesU32At(p, off1) == w1) {
+                        val out = invokeLegacyRaw(handler, req)
+                        val res = if (0L == 1L) "res" else out
+                        when {
+                            !mapp(res) -> {
+                                acrHttpText(500L, "Invalid Handler Response")
+                            }
+                            (res.size == 3L &&
+                                run {
+                                    val st = res[":status"]
+                                    (fixnump(st) != null && st >= 100L && st <= 999L)
+                                } != null &&
+                                mapp(res[":headers"]) &&
+                                stringp(res[":body"])) -> {
+                                out
+                            }
+                            else -> {
+                                normalizeHandlerMap(res)
+                            }
+                        }
+                    } else {
+                        acrHttpText(404L, "Not Found")
+                    }
+                }
+            }
+        } else {
+            return { req ->
+                if (!mapp(req)) {
+                    acrHttpText(404L, "Not Found")
+                } else {
+                    val m = req[":method"]
+                    val p = req[":path"]
+                    if ((anyMethod != null || method == m || method == m) && stringp(p) && (path == p || path == p)) {
+                        val out = invokeLegacyRaw(handler, req)
+                        val res = if (0L == 1L) "res" else out
+                        when {
+                            !mapp(res) -> {
+                                acrHttpText(500L, "Invalid Handler Response")
+                            }
+                            normalizedRespP(res) -> {
+                                out
+                            }
+                            else -> {
+                                normalizeHandlerMap(res)
+                            }
+                        }
+                    } else {
+                        acrHttpText(404L, "Not Found")
+                    }
                 }
             }
         }
@@ -1567,7 +1597,8 @@ object AcrHttp {
                 return listOf(0L, req, hdrs, null)
             }
             else -> {
-                val vlo = if (vlo0 < nel && byte(chunk, vlo0) <= 32L) httpTrimLeft(chunk, vlo0, nel) else vlo0
+                val v1 = vlo0 + 1L
+                val vlo = if (vlo0 < nel && byte(chunk, vlo0) <= 32L) if (byte(chunk, vlo0) == 32L && v1 < nel && byte(chunk, v1) > 32L) v1 else httpTrimLeft(chunk, vlo0, nel) else vlo0
                 val vhi = if (nel > vlo && byte(chunk, nel - 1L) <= 32L) httpTrimRight(chunk, vlo, nel) else nel
                 val nhdrs = (hdrs + (memo[4] to if (vlo < vhi) sub(chunk, vlo, vhi) else ""))
                 val nreq = (req + (":headers" to if (0L == 1L) req[":headers"] else nhdrs))

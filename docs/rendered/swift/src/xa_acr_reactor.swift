@@ -1248,6 +1248,8 @@ private func xaAcrReactorNetSigs() -> Any? {
         ["rt_acr_tcp_peer_format", ["val", "i64", "i64", "i64"], ["val"]],
         ["rt_acr_tcp_peer_addr", ["val"], ["val"]],
         ["rt_acr_tcp_write_slow", ["i64", "val", "i64", "i64"], ["val"]],
+        ["rt_acr_tcp_write_pinned", ["i64", "val", "i64", "i64", "i64"], ["val"]],
+        ["rt_acr_tcp_write_err", ["i64"], ["val"]],
         ["rt_acr_tcp_write", ["val", "val", "val"], ["val"]],
         ["rt_acr_tcp_owner_cas", ["val", "val", "val", "val"], ["val"]],
         ["rt_acr_tcp_sendfile", ["val", "val", "val"], ["val"]],

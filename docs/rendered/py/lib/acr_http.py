@@ -23,10 +23,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -36,7 +36,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -48,8 +48,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1479,54 +1479,67 @@ def acr_http__legacy_routes[R](routes: list[R], acc: list[AcrHttp__LegacyRoute])
         rt = acr_http__legacy_route(head(routes))
         return acr_http__legacy_routes(tail(routes), (acc if (rt is None) else cons(rt, acc)))
 
-# Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-# pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+# Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+# 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
 # local
 # !caps: !dyn
 def acr_http__legacy_single_exact_router[H](method0: str, path: str, handler: H) -> Callable[[AcrHttp__HttpReq], AcrHttp__HttpHandlerOut]:
     method = http_intern_method(method0)
     any_method = al_equal(method, "*")
     plen = al_len(path)
-    short = (al_bool((plen >= 4)) and al_bool((plen <= 8)))
-    w0 = (bytes_u32_at(path, 0) if al_truthy(short) else 0)
-    off1 = (al_wrap((plen - 4)) if al_truthy(short) else 0)
-    w1 = (bytes_u32_at(path, off1) if al_truthy(short) else 0)
-    return (lambda req: (
-        acr_http__acr_http_text(404, "Not Found")
-        if (not mapp(req))
-        else (
-            lambda m, p:
-                (
+    if ((not al_truthy(any_method)) and (plen >= 4) and (plen <= 8)):
+        w0 = bytes_u32_at(path, 0)
+        off1 = al_wrap((plen - 4))
+        w1 = bytes_u32_at(path, al_wrap((plen - 4)))
+        return (lambda req: (
+            acr_http__acr_http_text(404, "Not Found")
+            if (not mapp(req))
+            else (
+                lambda m, p:
                     (
-                        lambda out:
-                            (
-                                lambda res:
-                                    (acr_http__acr_http_text(500, "Invalid Handler Response") if (not mapp(res)) else (out if (al_num_eq(al_len(res), 3) and
-                                        al_truthy((
-                                            lambda st:
-                                                ((al_bool((st >= 100)) and al_bool((st <= 999))) if al_truthy(fixnump(st)) else None)
-                                        )(res.get(sym(":status")))) and
-                                        mapp(res.get(sym(":headers"))) and
-                                        stringp(res.get(sym(":body")))) else acr_http__normalize_handler_map(res)))
-                            )((sym("res") if al_num_eq(0, 1) else out))
-                    )(acr_http__invoke_legacy_raw(handler, req))
-                    if ((al_truthy(any_method) or al_eq(method, m) or al_equal(method, m)) and
-                        al_truthy((
-                            (
+                        (
+                            lambda out:
                                 (
-                                    al_bool(al_num_eq(al_len(p), plen)) and
-                                    (al_bool(al_num_eq(bytes_u32_at(p, 0), w0)) and al_bool(al_num_eq(bytes_u32_at(p, off1), w1)))
-                                )
-                                if al_truthy(short)
-                                else (al_eq(path, p) or al_equal(path, p))
-                            )
-                            if stringp(p)
-                            else None
-                        )))
-                    else acr_http__acr_http_text(404, "Not Found")
-                )
-        )(req.get(sym(":method")), req.get(sym(":path")))
-    ))
+                                    lambda res:
+                                        (acr_http__acr_http_text(500, "Invalid Handler Response") if (not mapp(res)) else (out if (al_num_eq(al_len(res), 3) and
+                                            al_truthy((
+                                                lambda st:
+                                                    ((al_bool((st >= 100)) and al_bool((st <= 999))) if al_truthy(fixnump(st)) else None)
+                                            )(res.get(sym(":status")))) and
+                                            mapp(res.get(sym(":headers"))) and
+                                            stringp(res.get(sym(":body")))) else acr_http__normalize_handler_map(res)))
+                                )((sym("res") if al_num_eq(0, 1) else out))
+                        )(acr_http__invoke_legacy_raw(handler, req))
+                        if ((al_eq(method, m) or al_equal(method, m)) and
+                            stringp(p) and
+                            al_num_eq(al_len(p), plen) and
+                            al_num_eq(bytes_u32_at(p, 0), w0) and
+                            al_num_eq(bytes_u32_at(p, off1), w1))
+                        else acr_http__acr_http_text(404, "Not Found")
+                    )
+            )(req.get(sym(":method")), req.get(sym(":path")))
+        ))
+    else:
+        return (lambda req: (
+            acr_http__acr_http_text(404, "Not Found")
+            if (not mapp(req))
+            else (
+                lambda m, p:
+                    (
+                        (
+                            lambda out:
+                                (
+                                    lambda res:
+                                        (acr_http__acr_http_text(500, "Invalid Handler Response") if (not mapp(res)) else (out if al_truthy(acr_http__normalized_resp_p(res)) else acr_http__normalize_handler_map(res)))
+                                )((sym("res") if al_num_eq(0, 1) else out))
+                        )(acr_http__invoke_legacy_raw(handler, req))
+                        if ((al_truthy(any_method) or al_eq(method, m) or al_equal(method, m)) and
+                            stringp(p) and
+                            (al_eq(path, p) or al_equal(path, p)))
+                        else acr_http__acr_http_text(404, "Not Found")
+                    )
+            )(req.get(sym(":method")), req.get(sym(":path")))
+        ))
 
 # Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
 # Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed takes static tables.
@@ -1757,7 +1770,16 @@ def acr_http__conn_memo_delta[U](chunk: str, w: str, req: dict[str, U], hdrs: Ht
     )(al_wrap((nel - vlo0))))):
         return (0, req, hdrs, None)
     else:
-        vlo = (http_trim_left(chunk, vlo0, nel) if ((vlo0 < nel) and (al_at(chunk, vlo0) <= 32)) else vlo0)
+        v1 = al_wrap((vlo0 + 1))
+        vlo = (
+            (
+                v1
+                if (al_num_eq(al_at(chunk, vlo0), 32) and (v1 < nel) and (al_at(chunk, v1) > 32))
+                else http_trim_left(chunk, vlo0, nel)
+            )
+            if ((vlo0 < nel) and (al_at(chunk, vlo0) <= 32))
+            else vlo0
+        )
         vhi = (
             http_trim_right(chunk, vlo, nel)
             if ((nel > vlo) and (al_at(chunk, al_wrap((nel - 1))) <= 32))

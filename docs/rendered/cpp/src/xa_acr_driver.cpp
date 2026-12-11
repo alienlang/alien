@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 129 fns, 0 structs | 30 effectful]
+// [Alien pure view (cpp) | 132 fns, 0 structs | 30 effectful]
 
 #include <any>
 #include <cstddef>
@@ -245,8 +245,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -1426,14 +1425,24 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 }
 
 /// Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+/// stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
 // local
-[[nodiscard]] AlVal xa_acr_feature_target(auto target, auto node_p, auto reactor_p) {
-  if (al_truthy(node_p) && al_truthy(reactor_p)) {
+[[nodiscard]] AlVal xa_acr_feature_target(auto target, auto node_p, auto reactor_p, auto stash_mode) {
+  if (al_truthy(node_p) && al_truthy(reactor_p) && al_eq(stash_mode, al_sym("tracked"))) {
     return target;
   } else {
     const auto td = al_if(al_is_str(target), [&]() { return xa_tgt_lookup(target); }, [&]() { return target; });
     const auto chain = xa_air_rt_target_chain(target);
-    const auto r = al_if(al_truthy(reactor_p), [&]() { return chain; }, [&]() { return al_cons("acr-no-reactor", chain); });
+    const auto r0 = [&]() -> AlVal {
+      if (al_eq(stash_mode, al_sym("none"))) {
+        return al_cons("acr-no-recv-stash", chain);
+      } else if (al_eq(stash_mode, al_sym("open"))) {
+        return al_cons("acr-open-stash", chain);
+      } else {
+        return chain;
+      }
+    }();
+    const auto r = al_if(al_truthy(reactor_p), [&]() { return r0; }, [&]() { return al_cons("acr-no-reactor", r0); });
     return al_list(
       al_nth(int64_t{0}, td),
       al_nth(int64_t{1}, td),
@@ -1494,6 +1503,44 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   );
 }
 
+/// Return true iff refs contains string name nm.
+[[nodiscard]] AlVal xa_acr_refs_has_p(auto nm, auto refs) {
+  return al_and(
+    al_is_pair(refs),
+    [&]() -> AlVal {
+      return al_or(
+        al_equal(al_head(refs), nm),
+        [&]() -> AlVal {
+          return xa_acr_refs_has_p(nm, al_tail(refs));
+        }
+      );
+    }
+  );
+}
+
+/// Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
+[[nodiscard]] AlVal xa_acr_drop_stash_refs(auto refs, auto acc) {
+  if (al_is_null(refs)) {
+    return al_reverse(acc);
+  } else {
+    const auto x = al_head(refs);
+    return xa_acr_drop_stash_refs(
+      al_tail(refs),
+      al_if((al_equal(x, "rt_b_recv_stash_put") || al_equal(x, "rt_b_recv_stash_take")), [&]() { return acc; }, [&]() { return al_cons(x, acc); })
+    );
+  }
+}
+
+/// Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
+[[nodiscard]] AlVal xa_acr_add_stash_opt_refs(auto u_refs, auto opt_refs) {
+  const auto r1 = al_if(al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs)), [&]() { return al_cons("rt_acr_recv_stash_put", opt_refs); }, [&]() { return opt_refs; });
+  if (al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs))) {
+    return al_cons("rt_acr_recv_stash_take", r1);
+  } else {
+    return r1;
+  }
+}
+
 /// Recognize any node routine or remote registration endpoint, even without a node builtin root.
 // local
 [[nodiscard]] AlVal xa_acr_reached_node_p(auto names) {
@@ -1523,8 +1570,8 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
 /// Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
 /// independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
 // local
-[[nodiscard]] AlVal xa_acr_feature_reach(auto roots, auto aliases, auto bodies, auto target, auto node_p, auto reactor_p) {
-  const auto td = xa_acr_feature_target(target, node_p, reactor_p);
+[[nodiscard]] AlVal xa_acr_feature_reach(auto roots, auto aliases, auto bodies, auto target, auto node_p, auto reactor_p, auto stash_mode) {
+  const auto td = xa_acr_feature_target(target, node_p, reactor_p, stash_mode);
   const auto seen = xa_air_rt_raw_worklist(roots, AlMap{}, aliases, bodies, td, AlMap{});
   const auto node1 = al_or(node_p, [&]() -> AlVal { return xa_acr_reached_node_p(al_map_keys(seen)); });
   const auto reactor1 = al_or(
@@ -1541,7 +1588,7 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   if (al_equal(node1, node_p) && al_equal(reactor1, reactor_p)) {
     return al_cons(seen, td);
   } else {
-    return xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1);
+    return xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1, stash_mode);
   }
 }
 
@@ -1622,7 +1669,17 @@ template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(f
   const auto alias_m = xa_acr_optional_asm_leaves(xa_acr_add_fnlbl_aliases(al_map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1));
   const auto wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs));
   const auto node_p = al_or(al_is_pair(target), [&]() -> AlVal { return xa_acr_stock_node_ref_p(wl0); });
-  const auto reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p);
+  const auto stash_mode = [&]() -> AlVal {
+    if (al_is_pair(target)) {
+      return al_sym("open");
+    } else if (al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_put", wl0)) ||
+      al_truthy(xa_acr_refs_has_p("rt_b_recv_stash_take", wl0))) {
+      return al_sym("tracked");
+    } else {
+      return al_sym("none");
+    }
+  }();
+  const auto reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p, stash_mode);
   const auto visited = al_head(reach);
   const auto kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, nullptr);
   const auto kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, nullptr);

@@ -2192,7 +2192,7 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                 ["call-void", "rt_spin_lock", "w"],
                 xaAcrClFlushLoadLockedForm("w", "tc"),
                 [
-                    "let",
+                    "let*",
                     [
                         ["local_head", "i64", ["load", "i64", ["i64->ptr", "w"], 8]],
                         ["local_next", "i64", ["load", "i64", ["i64->ptr", "w"], 80]],
@@ -2209,6 +2209,26 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                                 1,
                                 0
                             ]
+                        ],
+                        ["thx", "i64", ["load", "i64", ["i64->ptr", "w"], 24]],
+                        [
+                            "local_tm",
+                            "i64",
+                            [
+                                "if",
+                                [
+                                    "or",
+                                    ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 126472]], 0], 0],
+                                    [
+                                        "and",
+                                        ["!=", "thx", 0],
+                                        ["!=", ["load", "i64", ["i64->ptr", "thx"], 0], 0],
+                                        ["or", ["==", "min_dl", 0], ["<", ["load", "i64", ["i64->ptr", "thx"], 16], "min_dl"]]
+                                    ]
+                                ],
+                                1,
+                                0
+                            ]
                         ]
                     ],
                     ["call-void", "rt_spin_unlock", "w"],
@@ -2216,7 +2236,13 @@ private func xaAcrRtSchedWorkerIdle() -> Any? {
                         "if",
                         [
                             "and",
-                            ["or", ["!=", "local_head", 0], ["!=", "local_next", 0], ["!=", "local_cl", 0]],
+                            [
+                                "or",
+                                ["!=", "local_head", 0],
+                                ["!=", "local_next", 0],
+                                ["!=", "local_cl", 0],
+                                ["!=", "local_tm", 0]
+                            ],
                             [
                                 "or",
                                 ["==", "sim", 0],
@@ -6380,98 +6406,42 @@ private func xaAcrRtSchedDimgRestore() -> Any? {
                     ["otop", "i64", ["load", "i64", ["i64->ptr", "blk"], 40]],
                     ["bm", "i64", ["+", "blk", ["load", "i64", ["i64->ptr", "blk"], 48]]],
                     ["nbw", "i64", ["shr", ["+", ["+", 110, ["shr", "used", 3]], 63], 6]],
+                    ["ctx", "i64", ["ptr->i64", ["alloca", 40]]]
+                ],
+                ["store", "i64", ["i64->ptr", "ctx"], 0, "bm"],
+                ["store", "i64", ["i64->ptr", "ctx"], 8, 0],
+                ["store", "i64", ["i64->ptr", "ctx"], 16, true],
+                ["store", "i64", ["i64->ptr", "ctx"], 24, "otop"],
+                ["store", "i64", ["i64->ptr", "ctx"], 32, "act"],
+                [
+                    "let*",
                     [
-                        "q0",
-                        "i64",
                         [
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            ["+", "tc", 122880],
-                            14,
-                            "bm",
-                            0,
-                            ["+", "bm", ["shl", "nbw", 3]],
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        ]
+                            "q0",
+                            "i64",
+                            [
+                                "call",
+                                "rt_acr_dimg_unpack",
+                                ["+", "tc", 122880],
+                                14,
+                                0,
+                                ["+", "bm", ["shl", "nbw", 3]],
+                                "ctx",
+                                "fresh"
+                            ]
+                        ],
+                        ["q1", "i64", ["call", "rt_acr_dimg_unpack", ["+", "tc", 8], 63, 14, "q0", "ctx", "fresh"]],
+                        ["q2", "i64", ["call", "rt_acr_dimg_unpack", ["+", "tc", 63392], 4, 77, "q1", "ctx", "fresh"]],
+                        ["q3", "i64", ["call", "rt_acr_dimg_unpack", ["+", "tc", 65472], 8, 81, "q2", "ctx", "fresh"]],
+                        ["q4", "i64", ["call", "rt_acr_dimg_unpack", ["+", "tc", 69632], 21, 89, "q3", "ctx", "fresh"]]
                     ],
+                    ["call", "rt_acr_dimg_unpack", ["-", "top", "used"], ["shr", "used", 3], 110, "q4", "ctx", 0],
+                    ["store", "i64", ["i64->ptr", "tc"], 0, "tc"],
                     [
-                        "q1",
-                        "i64",
-                        ["call", "rt_acr_dimg_unpack", ["+", "tc", 8], 63, "bm", 14, "q0", true, "otop", "act", "fresh"]
-                    ],
-                    [
-                        "q2",
-                        "i64",
-                        [
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            ["+", "tc", 63392],
-                            4,
-                            "bm",
-                            77,
-                            "q1",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        ]
-                    ],
-                    [
-                        "q3",
-                        "i64",
-                        [
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            ["+", "tc", 65472],
-                            8,
-                            "bm",
-                            81,
-                            "q2",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        ]
-                    ],
-                    [
-                        "q4",
-                        "i64",
-                        [
-                            "call",
-                            "rt_acr_dimg_unpack",
-                            ["+", "tc", 69632],
-                            21,
-                            "bm",
-                            89,
-                            "q3",
-                            true,
-                            "otop",
-                            "act",
-                            "fresh"
-                        ]
+                        "if",
+                        ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_wake_stats"]], 0], 1],
+                        ["call-void", "rt_acr_wake_stat_k", 5]
                     ]
-                ],
-                [
-                    "call",
-                    "rt_acr_dimg_unpack",
-                    ["-", "top", "used"],
-                    ["shr", "used", 3],
-                    "bm",
-                    110,
-                    "q4",
-                    true,
-                    "otop",
-                    "act",
-                    0
-                ],
-                ["store", "i64", ["i64->ptr", "tc"], 0, "tc"],
-                [
-                    "if",
-                    ["!=", ["load", "i64", ["i64->ptr", ["sym-addr", "acr_wake_stats"]], 0], 1],
-                    ["call-void", "rt_acr_wake_stat_k", 5]
                 ]
             ]
         ],

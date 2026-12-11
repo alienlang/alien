@@ -1559,6 +1559,8 @@ fn xa_acr_reactor_net_sigs() -> Val {
         vec!["rt_acr_tcp_peer_format", vec!["val", "i64", "i64", "i64"], vec!["val"]],
         vec!["rt_acr_tcp_peer_addr", vec!["val"], vec!["val"]],
         vec!["rt_acr_tcp_write_slow", vec!["i64", "val", "i64", "i64"], vec!["val"]],
+        vec!["rt_acr_tcp_write_pinned", vec!["i64", "val", "i64", "i64", "i64"], vec!["val"]],
+        vec!["rt_acr_tcp_write_err", vec!["i64"], vec!["val"]],
         vec!["rt_acr_tcp_write", vec!["val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_owner_cas", vec!["val", "val", "val", "val"], vec!["val"]],
         vec!["rt_acr_tcp_sendfile", vec!["val", "val", "val"], vec!["val"]],

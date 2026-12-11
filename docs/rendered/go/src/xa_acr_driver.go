@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 129 fns, 0 structs | 30 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 30 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -1088,14 +1091,24 @@ func xaAcrScanA64AsmRefs(insts any, acc any) any {
 }
 
 // Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+// stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
 // local
-func xaAcrFeatureTarget(target any, nodeP any, reactorP any) any {
-	if (alTruthy(nodeP) && alTruthy(reactorP)) {
+func xaAcrFeatureTarget(target any, nodeP any, reactorP any, stashMode any) any {
+	if (alTruthy(nodeP) && alTruthy(reactorP) && alEq(stashMode, alSym("tracked"))) {
 		return target
 	} else {
 		td := func() any { if stringp(target) { return xaTgtLookup(target) }; return target }()
 		chain := xaAirRtTargetChain(target)
-		r := func() any { if alTruthy(reactorP) { return chain }; return alCons("acr-no-reactor", chain) }()
+		r0 := func() any {
+			if alEq(stashMode, alSym("none")) {
+				return alCons("acr-no-recv-stash", chain)
+			} else if alEq(stashMode, alSym("open")) {
+				return alCons("acr-open-stash", chain)
+			} else {
+				return chain
+			}
+		}()
+		r := func() any { if alTruthy(reactorP) { return r0 }; return alCons("acr-no-reactor", r0) }()
 		return []any{
 			nth(0, td),
 			nth(1, td),
@@ -1156,6 +1169,39 @@ func xaAcrStockNodeRefP(refs any) any {
 	)
 }
 
+// Return true iff refs contains string name nm.
+func xaAcrRefsHasP(nm any, refs any) any {
+	return alAnd(
+		pairp(refs),
+		func() any {
+			return alOr(alEqual(alHead(refs), nm), func() any { return xaAcrRefsHasP(nm, alTail(refs)) })
+		},
+	)
+}
+
+// Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
+func xaAcrDropStashRefs(refs any, acc any) any {
+	if (refs == nil) {
+		return reverse(acc)
+	} else {
+		x := alHead(refs)
+		return xaAcrDropStashRefs(
+			alTail(refs),
+			func() any { if (alEqual(x, "rt_b_recv_stash_put") || alEqual(x, "rt_b_recv_stash_take")) { return acc }; return alCons(x, acc) }(),
+		)
+	}
+}
+
+// Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
+func xaAcrAddStashOptRefs(uRefs any, optRefs any) any {
+	r1 := func() any { if alTruthy(xaAcrRefsHasP("rt_b_recv_stash_put", uRefs)) { return alCons("rt_acr_recv_stash_put", optRefs) }; return optRefs }()
+	if alTruthy(xaAcrRefsHasP("rt_b_recv_stash_take", uRefs)) {
+		return alCons("rt_acr_recv_stash_take", r1)
+	} else {
+		return r1
+	}
+}
+
 // Recognize any node routine or remote registration endpoint, even without a node builtin root.
 // local
 func xaAcrReachedNodeP(names any) any {
@@ -1185,8 +1231,8 @@ func xaAcrReachedNodeP(names any) any {
 // Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
 // independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
 // local
-func xaAcrFeatureReach(roots any, aliases any, bodies any, target any, nodeP any, reactorP any) any {
-	td := xaAcrFeatureTarget(target, nodeP, reactorP)
+func xaAcrFeatureReach(roots any, aliases any, bodies any, target any, nodeP any, reactorP any, stashMode any) any {
+	td := xaAcrFeatureTarget(target, nodeP, reactorP, stashMode)
 	seen := xaAirRtRawWorklist(roots, map[any]any{}, aliases, bodies, td, map[any]any{})
 	node1 := alOr(nodeP, func() any { return xaAcrReachedNodeP(mapKeys(seen)) })
 	reactor1 := alOr(
@@ -1198,7 +1244,7 @@ func xaAcrFeatureReach(roots any, aliases any, bodies any, target any, nodeP any
 	if (alEqual(node1, nodeP) && alEqual(reactor1, reactorP)) {
 		return alCons(seen, td)
 	} else {
-		return xaAcrFeatureReach(roots, aliases, bodies, target, node1, reactor1)
+		return xaAcrFeatureReach(roots, aliases, bodies, target, node1, reactor1, stashMode)
 	}
 }
 
@@ -1272,7 +1318,17 @@ func xaAcrShakeOptBundle(optRforms any, dataNorm any, asmRefs any, userRefs any,
 	aliasM := xaAcrOptionalAsmLeaves(xaAcrAddFnlblAliases(mapKeys(fnLblMap), fnLblMap, aliasM0, aliasM1))
 	wl0 := xaRevPrepend(asmRefs, xaRevPrepend(extraRelocs, userRefs))
 	nodeP := alOr(pairp(target), func() any { return xaAcrStockNodeRefP(wl0) })
-	reach := xaAcrFeatureReach(wl0, aliasM, bodyM, target, nodeP, nodeP)
+	stashMode := func() any {
+		if pairp(target) {
+			return alSym("open")
+		} else if (alTruthy(xaAcrRefsHasP("rt_b_recv_stash_put", wl0)) ||
+			alTruthy(xaAcrRefsHasP("rt_b_recv_stash_take", wl0))) {
+			return alSym("tracked")
+		} else {
+			return alSym("none")
+		}
+	}()
+	reach := xaAcrFeatureReach(wl0, aliasM, bodyM, target, nodeP, nodeP, stashMode)
 	visited := alHead(reach)
 	keptRforms := xaAirRtRawFilterForms(optRforms, visited, nil)
 	keptData := xaAcrShakeDataNorm(dataNorm, visited, aliasM0, nil)

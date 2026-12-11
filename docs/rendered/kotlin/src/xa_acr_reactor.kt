@@ -1484,6 +1484,8 @@ private fun xaAcrReactorNetSigs(): Any? {
         listOf("rt_acr_tcp_peer_format", listOf("val", "i64", "i64", "i64"), listOf("val")),
         listOf("rt_acr_tcp_peer_addr", listOf("val"), listOf("val")),
         listOf("rt_acr_tcp_write_slow", listOf("i64", "val", "i64", "i64"), listOf("val")),
+        listOf("rt_acr_tcp_write_pinned", listOf("i64", "val", "i64", "i64", "i64"), listOf("val")),
+        listOf("rt_acr_tcp_write_err", listOf("i64"), listOf("val")),
         listOf("rt_acr_tcp_write", listOf("val", "val", "val"), listOf("val")),
         listOf("rt_acr_tcp_owner_cas", listOf("val", "val", "val", "val"), listOf("val")),
         listOf("rt_acr_tcp_sendfile", listOf("val", "val", "val"), listOf("val")),

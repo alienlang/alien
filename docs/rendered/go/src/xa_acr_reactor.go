@@ -48,6 +48,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -1765,6 +1768,8 @@ func xaAcrReactorNetSigs() any {
 		[]any{"rt_acr_tcp_peer_format", []any{"val", "i64", "i64", "i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_peer_addr", []any{"val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_write_slow", []any{"i64", "val", "i64", "i64"}, []any{"val"}},
+		[]any{"rt_acr_tcp_write_pinned", []any{"i64", "val", "i64", "i64", "i64"}, []any{"val"}},
+		[]any{"rt_acr_tcp_write_err", []any{"i64"}, []any{"val"}},
 		[]any{"rt_acr_tcp_write", []any{"val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_owner_cas", []any{"val", "val", "val", "val"}, []any{"val"}},
 		[]any{"rt_acr_tcp_sendfile", []any{"val", "val", "val"}, []any{"val"}},

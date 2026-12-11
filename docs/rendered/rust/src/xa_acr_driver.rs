@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 132 fns, 0 structs | 30 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -897,14 +897,16 @@ pub fn xa_acr_scan_a64_asm_refs(insts: Val, acc: Val) -> Val {
 }
 
 /// Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
+/// stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
 // local
-fn xa_acr_feature_target(target: Val, node_p: Val, reactor_p: Val) -> Val {
-    if (al_truthy(&(node_p)) && al_truthy(&(reactor_p))) {
+fn xa_acr_feature_target(target: Val, node_p: Val, reactor_p: Val, stash_mode: Val) -> Val {
+    if (al_truthy(&(node_p)) && al_truthy(&(reactor_p)) && al_eq(stash_mode, sym("tracked"))) {
         target
     } else {
         let td = (if stringp(target) { xa_tgt_lookup(target) } else { target });
         let chain = xa_air_rt_target_chain(target);
-        let r = (if al_truthy(&(reactor_p)) { chain } else { cons("acr-no-reactor", chain) });
+        let r0 = (if al_eq(stash_mode, sym("none")) { cons("acr-no-recv-stash", chain) } else { (if al_eq(stash_mode, sym("open")) { cons("acr-open-stash", chain) } else { chain }) });
+        let r = (if al_truthy(&(reactor_p)) { r0 } else { cons("acr-no-reactor", r0) });
         vec![
             nth(0, td),
             nth(1, td),
@@ -950,6 +952,43 @@ fn xa_acr_stock_node_ref_p(refs: Val) -> Val {
     }
 }
 
+/// Return true iff refs contains string name nm.
+pub fn xa_acr_refs_has_p(nm: Val, refs: Val) -> Val {
+    if pairp(refs) {
+        (if (head(refs) == nm) { true } else { xa_acr_refs_has_p(nm, tail(refs)) })
+    } else {
+        None
+    }
+}
+
+/// Remove stock rt_b_recv_stash_{put,take} from refs when a closed ACR executable links its own TC+122968 wrappers.
+pub fn xa_acr_drop_stash_refs(refs: Val, acc: Val) -> Val {
+    if refs.is_none() {
+        reverse(acc)
+    } else {
+        let x = head(refs);
+        xa_acr_drop_stash_refs(tail(refs), if ((x == "rt_b_recv_stash_put") || (x == "rt_b_recv_stash_take")) {
+            acc
+        } else {
+            cons(x, acc)
+        })
+    }
+}
+
+/// Add rt_acr_recv_stash_{put,take} to optional roots whenever user code references stock rt_b_recv_stash_{put,take}.
+pub fn xa_acr_add_stash_opt_refs(u_refs: Val, opt_refs: Val) -> Val {
+    let r1 = if al_truthy(&(xa_acr_refs_has_p("rt_b_recv_stash_put", u_refs))) {
+        cons("rt_acr_recv_stash_put", opt_refs)
+    } else {
+        opt_refs
+    };
+    if al_truthy(&(xa_acr_refs_has_p("rt_b_recv_stash_take", u_refs))) {
+        cons("rt_acr_recv_stash_take", r1)
+    } else {
+        r1
+    }
+}
+
 /// Recognize any node routine or remote registration endpoint, even without a node builtin root.
 // local
 fn xa_acr_reached_node_p(names: Val) -> Val {
@@ -974,8 +1013,8 @@ fn xa_acr_reached_node_p(names: Val) -> Val {
 /// Probe the closed call graph without passive scheduler/actor hooks. Re-enable features reached by any
 /// independent root, then rescan for their newly exposed dependencies. Each feature can only be added.
 // local
-fn xa_acr_feature_reach(roots: Val, aliases: Val, bodies: Val, target: Val, node_p: Val, reactor_p: Val) -> Val {
-    let td = xa_acr_feature_target(target, node_p, reactor_p);
+fn xa_acr_feature_reach(roots: Val, aliases: Val, bodies: Val, target: Val, node_p: Val, reactor_p: Val, stash_mode: Val) -> Val {
+    let td = xa_acr_feature_target(target, node_p, reactor_p, stash_mode);
     let seen = xa_air_rt_raw_worklist(roots, HashMap::new(), aliases, bodies, td, HashMap::new());
     let node1 = (if al_truthy(&(node_p)) { node_p } else { xa_acr_reached_node_p(map_keys(seen)) });
     let reactor1 = if al_truthy(&(reactor_p)) {
@@ -990,7 +1029,7 @@ fn xa_acr_feature_reach(roots: Val, aliases: Val, bodies: Val, target: Val, node
     if ((node1 == node_p) && (reactor1 == reactor_p)) {
         cons(seen, td)
     } else {
-        xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1)
+        xa_acr_feature_reach(roots, aliases, bodies, target, node1, reactor1, stash_mode)
     }
 }
 
@@ -1049,7 +1088,9 @@ pub fn xa_acr_shake_opt_bundle(opt_rforms: Val, data_norm: Val, asm_refs: Val, u
     let alias_m = xa_acr_optional_asm_leaves(xa_acr_add_fnlbl_aliases(map_keys(fn_lbl_map), fn_lbl_map, alias_m0, alias_m1));
     let wl0 = xa_rev_prepend(asm_refs, xa_rev_prepend(extra_relocs, user_refs));
     let node_p = (if pairp(target) { true } else { xa_acr_stock_node_ref_p(wl0) });
-    let reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p);
+    let stash_mode = (if pairp(target) { sym("open") } else { (if (al_truthy(&(xa_acr_refs_has_p("rt_b_recv_stash_put", wl0))) ||
+        al_truthy(&(xa_acr_refs_has_p("rt_b_recv_stash_take", wl0)))) { sym("tracked") } else { sym("none") }) });
+    let reach = xa_acr_feature_reach(wl0, alias_m, body_m, target, node_p, node_p, stash_mode);
     let visited = head(reach);
     let kept_rforms = xa_air_rt_raw_filter_forms(opt_rforms, visited, None);
     let kept_data = xa_acr_shake_data_norm(data_norm, visited, alias_m0, None);

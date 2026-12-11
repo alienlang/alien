@@ -53,6 +53,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,6 +107,17 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
+	case AlPair:
+		var n int64
+		cur := v
+		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
+			n++
+			cur = p.Tail
+		}
+		if s, ok := cur.([]any); ok {
+			n += int64(len(s))
+		}
+		return n
 	default:
 		return 0
 	}
@@ -1779,43 +1793,71 @@ func legacyRoutes[R any](routes []R, acc []LegacyRoute) []LegacyRoute {
 	}
 }
 
-// Dispatches a single exact legacy route in one fused closure: single mapp refinement (2 inline HAMT lookups),
-// pointer-identity method match, inline u32 compare for 4..8B paths, tailcall.clo, inline 3-key check.
+// Dispatches a single exact legacy route in one fused closure: specializes exact-method 4..8B paths into a
+// 6-capture closure and keeps a compact fused closure for wildcard or non-4..8B paths (zero extra closure hops).
 // local
 // !caps: !dyn
 func legacySingleExactRouter[H any](method0 string, path string, handler H) func(HttpReq) HttpHandlerOut {
 	method := httpInternMethod(method0)
 	anyMethod := alEqual(method, "*")
 	plen := alLen(path)
-	short := ((plen >= 4) && (plen <= 8))
-	w0 := func() any { if alTruthy(short) { return bytesU32At(path, 0) }; return 0 }()
-	off1 := func() any { if alTruthy(short) { return alWrap((plen - 4)) }; return 0 }()
-	w1 := func() any { if alTruthy(short) { return bytesU32At(path, off1) }; return 0 }()
-	return func(req any) any {
-		if (!mapp(req)) {
-			return acrHttpText(404, "Not Found")
-		} else {
-			m := alGet(req, alSym(":method"))
-			p := alGet(req, alSym(":path"))
-			if ((alTruthy(anyMethod) || alEq(method, m) || alEqual(method, m)) &&
-				alTruthy(func() any { if stringp(p) { return func() any { if alTruthy(short) { return ((alLen(p) == plen) && (bytesU32At(p, 0) == w0) && (bytesU32At(p, off1) == w1)) }; return (alEq(path, p) || alEqual(path, p)) }() }; return nil }())) {
-				out := invokeLegacyRaw(handler, req)
-				res := func() any { if (0 == 1) { return alSym("res") }; return out }()
-				if (!mapp(res)) {
-					return acrHttpText(500, "Invalid Handler Response")
-				} else if ((alLen(res) == 3) &&
-					alTruthy(func() any {
-						st := alGet(res, alSym(":status"))
-						return alAnd(fixnump(st), func() any { return ((st >= 100) && (st <= 999)) })
-					}()) &&
-					mapp(alGet(res, alSym(":headers"))) &&
-					stringp(alGet(res, alSym(":body")))) {
-					return out
-				} else {
-					return normalizeHandlerMap(res)
-				}
-			} else {
+	if ((!alTruthy(anyMethod)) && (plen >= 4) && (plen <= 8)) {
+		w0 := bytesU32At(path, 0)
+		off1 := alWrap((plen - 4))
+		w1 := bytesU32At(path, alWrap((plen - 4)))
+		return func(req any) any {
+			if (!mapp(req)) {
 				return acrHttpText(404, "Not Found")
+			} else {
+				m := alGet(req, alSym(":method"))
+				p := alGet(req, alSym(":path"))
+				if ((alEq(method, m) || alEqual(method, m)) &&
+					stringp(p) &&
+					(alLen(p) == plen) &&
+					(bytesU32At(p, 0) == w0) &&
+					(bytesU32At(p, off1) == w1)) {
+					out := invokeLegacyRaw(handler, req)
+					res := func() any { if (0 == 1) { return alSym("res") }; return out }()
+					if (!mapp(res)) {
+						return acrHttpText(500, "Invalid Handler Response")
+					} else if ((alLen(res) == 3) &&
+						alTruthy(func() any {
+							st := alGet(res, alSym(":status"))
+							return alAnd(fixnump(st), func() any { return ((st >= 100) && (st <= 999)) })
+						}()) &&
+						mapp(alGet(res, alSym(":headers"))) &&
+						stringp(alGet(res, alSym(":body")))) {
+						return out
+					} else {
+						return normalizeHandlerMap(res)
+					}
+				} else {
+					return acrHttpText(404, "Not Found")
+				}
+			}
+		}
+	} else {
+		return func(req any) any {
+			if (!mapp(req)) {
+				return acrHttpText(404, "Not Found")
+			} else {
+				m := alGet(req, alSym(":method"))
+				p := alGet(req, alSym(":path"))
+				if ((alTruthy(anyMethod) || alEq(method, m) || alEqual(method, m)) &&
+					stringp(p) &&
+					(alEq(path, p) || alEqual(path, p))) {
+					out := invokeLegacyRaw(handler, req)
+					res := func() any { if (0 == 1) { return alSym("res") }; return out }()
+					if (!mapp(res)) {
+						return acrHttpText(500, "Invalid Handler Response")
+					} else if alTruthy(normalizedRespP(res)) {
+						return out
+					} else {
+						return normalizeHandlerMap(res)
+					}
+				} else {
+					return acrHttpText(404, "Not Found")
+				}
 			}
 		}
 	}
@@ -2083,7 +2125,8 @@ func connMemoDelta[U any](chunk string, w string, req map[AlSym]U, hdrs Httphead
 	}()))) {
 		return 0, req, hdrs, nil
 	} else {
-		vlo := func() any { if ((vlo0 < nel) && (alAt(chunk, vlo0) <= 32)) { return httpTrimLeft(chunk, vlo0, nel) }; return vlo0 }()
+		v1 := alWrap((vlo0 + 1))
+		vlo := func() any { if ((vlo0 < nel) && (alAt(chunk, vlo0) <= 32)) { return func() any { if ((alAt(chunk, vlo0) == 32) && (v1 < nel) && (alAt(chunk, v1) > 32)) { return v1 }; return httpTrimLeft(chunk, vlo0, nel) }() }; return vlo0 }()
 		vhi := func() any { if ((nel > vlo) && (alAt(chunk, alWrap((nel - 1))) <= 32)) { return httpTrimRight(chunk, vlo, nel) }; return nel }()
 		nhdrs := alPut(hdrs, alAt(memo, 4), func() any { if (vlo < vhi) { return alSub(chunk, vlo, vhi) }; return "" }())
 		nreq := alPut(req, alSym(":headers"), func() any { if (0 == 1) { return req[alSym(":headers")] }; return nhdrs }())
