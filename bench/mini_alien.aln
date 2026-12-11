@@ -169,6 +169,16 @@
       (t
        (sym (slice s idx end))))))
 
+;; Cold continuation when bytes-scan-atom stops at `,` (44) or `` ` `` (96), which SPEC.md treats as atom chars.
+(def- bm-scan-atom-cont ((s str) (end i64) (n i64)) -> i64
+  (let ((c (byte s end)))
+    (if (or (= c 44) (= c 96))
+      (let ((end2 (bytes-scan-atom s (fx+ end 1))))
+        (if (and (< end2 n) (>= (byte s end2) 44))
+          (bm-scan-atom-cont s end2 n)
+          end2))
+      end)))
+
 ;; Tail-recursive list parser; acc qualifies for -O2 rlin FBIP in-place reverse.
 ;; Returns (values end fwd-list) normally, or (values (- dot-end) fwd-prefix) at '.'.
 (def- bm-parse-list-rev ((s str) (idx i64) (n i64) acc)
@@ -179,7 +189,8 @@
       (let ((cc (byte s i)))
         (cond
           ((> cc 41)
-           (let ((end (bytes-scan-atom s (fx+ i 1))))
+           (let* ((end0 (bytes-scan-atom s (fx+ i 1)))
+                  (end (if (and (< end0 n) (>= (byte s end0) 44)) (bm-scan-atom-cont s end0 n) end0)))
              (if (and (= cc 46) (= (fx- end i) 1) (pairp acc))
                (values (fx- 0 end) (reverse acc))
                (bm-parse-list-rev s end n (cons (bm-parse-atom-nil s i end) acc)))))
@@ -208,7 +219,10 @@
              ((>= i3 n) (error "Unclosed form or dangling quote"))
              ((= (byte s i3) 41)
               (values (fx+ i3 1) (bm-rev-append (reverse fwd) x)))
-             ((and (= (byte s i3) 46) (= (bytes-scan-atom s (fx+ i3 1)) (fx+ i3 1)))
+             ((and (= (byte s i3) 46)
+                   (let* ((e0 (bytes-scan-atom s (fx+ i3 1)))
+                          (e1 (if (and (< e0 n) (>= (byte s e0) 44)) (bm-scan-atom-cont s e0 n) e0)))
+                     (= e1 (fx+ i3 1))))
               (bm-finish-dot s (fx- 0 (fx+ i3 1)) n (bm-rev-append (reverse fwd) (list '. x))))
              (t
               (bind (end3 rest) (bm-parse-list s i3 n)
@@ -234,7 +248,8 @@
   (let ((cc (byte s i)))
     (cond
       ((> cc 41)
-       (let ((end (bytes-scan-atom s (fx+ i 1))))
+       (let* ((end0 (bytes-scan-atom s (fx+ i 1)))
+              (end (if (and (< end0 n) (>= (byte s end0) 44)) (bm-scan-atom-cont s end0 n) end0)))
          (values end (bm-parse-atom-nil s i end))))
       ((= cc 40)
        (bm-parse-list s (fx+ i 1) n))
@@ -256,7 +271,8 @@
       ((= cc 41)
        (error "Unexpected ')'"))
       (t
-       (let ((end (bytes-scan-atom s (fx+ i 1))))
+       (let* ((end0 (bytes-scan-atom s (fx+ i 1)))
+              (end (if (and (< end0 n) (>= (byte s end0) 44)) (bm-scan-atom-cont s end0 n) end0)))
          (values end (bm-parse-atom-nil s i end)))))))
 
 (def- bm-parse-top-nil ((s str) (idx i64) (n i64) acc)
