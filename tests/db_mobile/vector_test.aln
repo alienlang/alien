@@ -832,6 +832,93 @@
                              ((res/Ok hs) (fx= (len hs) 500))
                              ((res/Err _) nil))))))))))))
 
+;; Build allow-all PK map for [lo..hi] (tail-rec).
+(def- mk-allow-all-map ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+  (if (fx> lo hi) acc (mk-allow-all-map (fx+ lo 1) hi (put acc lo t))))
+
+;; Build deterministic 16-d vector for cosine parity testing.
+(def- mk-vec16 ((seed i64) (i i64) (v (!vec f64))) -> (pair (vec f64) i64)
+  (if (fx>= i 16)
+    (cons v seed)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
+           (x (f64- (f64/ (f64 (fxmod s1 2001)) 1000.0) 1.0)))
+      (mk-vec16 s1 (fx+ i 1) (vec-set v i x)))))
+
+;; Insert n 16-d vectors [i..n] into sidecar vs (tail-rec).
+(def- insert-rand-16d ((i i64) (n i64) (seed i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx> i n)
+    (res/Ok vs)
+    (let ((pr (mk-vec16 seed 0 (vec-make 16 0.0))))
+      (match (vc/vec-put vs i (car pr) (vc/make-vectoken i 1))
+        ((res/Err e) (res/Err e))
+        ((res/Ok vs1) (insert-rand-16d (fx+ i 1) n (cdr pr) vs1))))))
+
+;; Assert omitted filter (nil) and explicit allow-all filter produce bit-identical results across nq queries.
+(def- check-unfilt-vs-allowall-16d ((vs vc/VecSidecar) (all (map i64 bool)) (i i64) (nq i64) (seed i64)
+                                    (k i64) (ef i64)) -> bool
+  (if (fx>= i nq)
+    t
+    (let* ((pr (mk-vec16 seed 0 (vec-make 16 0.0)))
+           (q (car pr)))
+      (match (vc/vec-search vs q k ef nil nil)
+        ((res/Err _) nil)
+        ((res/Ok h0)
+         (match (vc/vec-search vs q k ef nil all)
+           ((res/Err _) nil)
+           ((res/Ok h1)
+            (if (hits-bit-eq-p h0 h1)
+              (check-unfilt-vs-allowall-16d vs all (fx+ i 1) nq (cdr pr) k ef)
+              nil))))))))
+
+;; Assert omitted filter and allow-all filter produce bit-identical results on 4-d sidecar across nq queries.
+(def- check-unfilt-vs-allowall-4d ((vs vc/VecSidecar) (all (map i64 bool)) (i i64) (nq i64)
+                                   (k i64) (ef i64)) -> bool
+  (if (fx>= i nq)
+    t
+    (let ((q (v4 (f64 (fx- (fx* i 37) 400)) (f64 (fx- (fx* i 71) 500))
+                 (f64 (fx- (fx* i 113) 600)) (f64 (fx- (fx* i 19) 100)))))
+      (match (vc/vec-search vs q k ef nil nil)
+        ((res/Err _) nil)
+        ((res/Ok h0)
+         (match (vc/vec-search vs q k ef nil all)
+           ((res/Err _) nil)
+           ((res/Ok h1)
+            (if (hits-bit-eq-p h0 h1)
+              (check-unfilt-vs-allowall-4d vs all (fx+ i 1) nq k ef)
+              nil))))))))
+
+;; Group 8: Unfiltered vs explicit allow-all filter bit-identity across plan 1 (exact scan), plan 3 (beam), and k > 512.
+(def- g-unfiltered-allow-all-parity () -> bool
+  (and
+    (chk "n=200 cosine 16-d ef=10 unfiltered vs allow-all: 0/60 diffs"
+         (match (vc/vec-sidecar-new (vc/MetricCosine) 16 4194304)
+           ((res/Err _) nil)
+           ((res/Ok s0)
+            (match (insert-rand-16d 1 200 77777 s0)
+              ((res/Err _) nil)
+              ((res/Ok s1)
+               (let ((sh (vc/vec-promote-delta s1))
+                     (all (mk-allow-all-map 1 200 (map))))
+                 (and (check-unfilt-vs-allowall-16d sh all 0 60 99991 10 10)
+                      (check-unfilt-vs-allowall-16d sh all 0 20 88881 10 64))))))))
+    (chk "n=600 L2 4-d k=600 (>512) and plan-3 beam (k=10, ef=16) unfiltered vs allow-all bit-identical"
+         (match (vc/vec-sidecar-new (vc/MetricL2) 4 4194304)
+           ((res/Err _) nil)
+           ((res/Ok s0)
+            (match (insert-rand-4d 1 600 54321 s0)
+              ((res/Err _) nil)
+              ((res/Ok s1)
+               (let ((sh (vc/vec-promote-delta s1))
+                     (all (mk-allow-all-map 1 600 (map)))
+                     (q0 (v4 0.0 0.0 0.0 0.0)))
+                 (and (match (vc/vec-search sh q0 600 64 nil nil)
+                        ((res/Err _) nil)
+                        ((res/Ok h0)
+                         (match (vc/vec-search sh q0 600 64 nil all)
+                           ((res/Err _) nil)
+                           ((res/Ok h1) (and (fx= (len h0) 600) (hits-bit-eq-p h0 h1))))))
+                      (check-unfilt-vs-allowall-4d sh all 0 30 10 16))))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -842,4 +929,5 @@
     ((not (g-rescore-regimes-and-mutants)) 5)
     ((not (g-max-dim-partial-promote)) 6)
     ((not (g-huge-ef-k-and-edges)) 7)
+    ((not (g-unfiltered-allow-all-parity)) 8)
     (t 0)))
