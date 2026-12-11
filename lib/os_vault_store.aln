@@ -196,14 +196,8 @@
          (bytes-byte (fxand (fxshr v 8) 255))
          (bytes-byte (fxand v 255))))
 
-  (def- u32-le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 24) 255))))
-
-  (def- u64-le ((v i64)) -> str
-    (cat (u32-le (fxand v 4294967295)) (u32-le (fxshr v 32))))
+  (def- u32-le ((v i64)) -> str (bytes-u32 v))
+  (def- u64-le ((v i64)) -> str (bytes-u64 v))
 
   (def- zero-bytes-loop ((n i64) (acc (list str))) -> str
     (if (fx<= n 0) (bytes-concat acc)
