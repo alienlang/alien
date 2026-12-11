@@ -129,6 +129,25 @@
              ((not (xc-content-ok s (fx+ q1 1) close n)) (r/Err (cat "invalid character or entity in attribute " nm)))
              (t (xc-attrs s (fx+ close 1) n (put seen nm t) (if (script-attr-p nm s (fx+ q1 1) close) (fx+ acts 1) acts)))))))))
 
+  ;; Validates a processing instruction or XML declaration starting at i ("<?"), returning the index after "?>".
+  ;; Only a lowercase <?xml declaration at byte 0 followed by whitespace is permitted; other targets must be valid
+  ;; XML names not equal to "xml" (case-insensitively) followed by immediate "?>" or XML whitespace.
+  (def- xc-pi ((s str) (i i64) (n i64)) -> (r/Result i64 str)
+    (let* ((ts (fx+ i 2))
+           (te (xc-name-end s ts n)))
+      (if (not (xc-name-ok s ts te))
+        (r/Err (cat "invalid processing instruction target at byte " (str i)))
+        (let* ((tgt (sub s ts te))
+               (ltgt (string-downcase tgt))
+               (xml-decl (equal ltgt "xml"))
+               (sep-ok (or (string-eq-at s te "?>") (and (fx< te n) (ws-p (byte s te))))))
+          (cond
+            ((and xml-decl (not (and (fx= i 0) (equal tgt "xml") (fx< te n) (ws-p (byte s te)))))
+             (r/Err (cat "misplaced or reserved XML declaration at byte " (str i))))
+            ((not sep-ok) (r/Err (cat "malformed processing instruction at byte " (str i))))
+            (t (let ((j (string-find s "?>" te)))
+                 (if (fx< j 0) (r/Err "unterminated processing instruction") (r/Ok (fx+ j 2))))))))))
+
   ;; Scans markup and text from i with the open-element stack; returns (elements . script carriers) at the end.
   (def xc-loop ((s str) (i i64) (n i64) (stack (list str)) (elems i64) (scripts i64)) -> (r/Result (pair i64 i64) str)
     (cond
@@ -153,11 +172,12 @@
               ((fx< j 0) (r/Err "unterminated CDATA section"))
               (t (xc-loop s (fx+ j 3) n stack elems scripts)))))
          ((string-eq-at s i "<?")
-          (let ((j (string-find s "?>" (fx+ i 2))))
-            (if (fx< j 0) (r/Err "unterminated processing instruction") (xc-loop s (fx+ j 2) n stack elems scripts))))
-         ((string-eq-at s i "<!")
-          (let ((j (bytes-find-byte s (fx+ i 2) 62)))
-            (if (or (fx< j 0) (fx> elems 0)) (r/Err "misplaced or unterminated declaration") (xc-loop s (fx+ j 1) n stack elems scripts))))
+          (match (xc-pi s i n)
+            ((r/Err e) (r/Err e))
+            ((r/Ok nxt) (xc-loop s nxt n stack elems scripts))))
+         ((string-eq-at s i "<!DOCTYPE") (r/Err "DOCTYPE declarations are disallowed"))
+         ((string-eq-at s i "<!ENTITY") (r/Err "ENTITY declarations are disallowed"))
+         ((string-eq-at s i "<!") (r/Err (cat "invalid XML declaration at byte " (str i))))
          ((string-eq-at s i "</")
           (let* ((j (bytes-find-byte s (fx+ i 2) 62))
                  (ne (xc-name-end s (fx+ i 2) n))

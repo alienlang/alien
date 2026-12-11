@@ -303,7 +303,16 @@
       (check "xml-cdata-end" (xml-bad "<a>]]></a>"))
       (check "xml-control" (xml-bad (cat "<a>" (bytes-byte 1) "</a>")))
       (check "xml-lt-attr" (xml-bad "<a x=\"<\"/>"))
-      (check "xml-unclosed" (xml-bad "<a><b>")))))
+      (check "xml-unclosed" (xml-bad "<a><b>"))
+      (check "xml-forbid-doctype" (xml-bad "<!DOCTYPE svg SYSTEM \"http://evil\"><svg/>"))
+      (check "xml-forbid-entity" (xml-bad "<!ENTITY xxe SYSTEM \"file:///etc/passwd\"><svg/>"))
+      (check "xml-forbid-garbage-decl" (xml-bad "<!GARBAGE><svg/>"))
+      (check "xml-pi-invalid-target" (and (xml-bad "<?123bad?><svg/>") (xml-bad "<??><svg/>")))
+      (check "xml-pi-missing-ws" (xml-bad "<?foo$bar?><svg/>"))
+      (check "xml-pi-late-xmldecl" (and (xml-bad "<svg><?xml version=\"1.0\"?></svg>")
+                                        (xml-bad " <?xml version=\"1.0\"?><svg/>")
+                                        (xml-bad "<?XML version=\"1.0\"?><svg/>")))
+      (check "xml-pi-valid" (equal (xml-counts "<?xml version=\"1.0\"?><?pi ok?><?pi2?><svg/>") (cons 1 0))))))
 
 ;; Option parsing for every mode, including clean usage errors.
 (def- test-cli ((fails (list str))) -> (list str)

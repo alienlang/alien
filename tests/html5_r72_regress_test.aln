@@ -344,8 +344,27 @@
       (lambda () -> str (pstat (h/html-parse-opts (cat "<template><col>a " twin) lim))) "html5: document exceeds max-nodes"
       (lambda () -> str (pstat (h/html-parse-opts (cat "<template><col>a " run) lim))) "html5: document exceeds max-nodes" 3 100 fails)))
 
+;; Sanitizer output-budget hardening: html5_sanitize enforces max-output inside push-esc, push-attrs, open-node, and
+;; initial strbuf sizing so a small output cap rejects multi-megabyte escape-heavy text or comments in O(cap) time.
+(def- san-cap-regress ((fails (list str))) -> (list str) (!io !try)
+  (let* ((lim (h/html-limits 67108864 512 1000 256 1024))
+         (opts (sz/sanitize-opts-with-limits (sz/sanitize-default-opts) lim))
+         (copts (sz/sanitize-opts-with-limits (sz/sanitize-opts (list "p") (list "title") (list "http" "https") t) lim))
+         (d-small (match (h/html-parse-fragment-opts (rep "&" 4000) "body" lim) ((res/Ok d) d) ((res/Err e) (error e))))
+         (d-big (match (h/html-parse-fragment-opts (rep "&" 4000000) "body" lim) ((res/Ok d) d) ((res/Err e) (error e))))
+         (c-small (match (h/html-parse-fragment-opts (cat "<!--" (rep "x" 4000) "-->") "body" lim) ((res/Ok d) d) ((res/Err e) (error e))))
+         (c-big (match (h/html-parse-fragment-opts (cat "<!--" (rep "x" 4000000) "-->") "body" lim) ((res/Ok d) d) ((res/Err e) (error e))))
+         (sstat (lambda ((r (res/Result str str))) -> str (match r ((res/Ok _) "OK") ((res/Err e) e)))))
+    (->> fails
+      (rel-probe "sanitize-doc stops at max-output on escape-heavy text"
+        (lambda () -> str (sstat (sz/html-sanitize-doc d-small opts))) "html5: sanitized output exceeds max-output bytes"
+        (lambda () -> str (sstat (sz/html-sanitize-doc d-big opts))) "html5: sanitized output exceeds max-output bytes" 4 20)
+      (rel-probe "sanitize-doc stops at max-output on oversized comments"
+        (lambda () -> str (sstat (sz/html-sanitize-doc c-small copts))) "html5: sanitized output exceeds max-output bytes"
+        (lambda () -> str (sstat (sz/html-sanitize-doc c-big copts))) "html5: sanitized output exceeds max-output bytes" 4 20))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str (!io !try)
-  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2)))))
+  (let ((fails (reverse (->> nil (r1) (r2) (r3) (r4) (r5) (r74-1) (r74-2) (r74-3) (r74-4) (r74-5) (r76-1) (r76-2) (san-cap-regress)))))
     (if (null fails) "REGRESS_R72_OK ALL_TESTS_PASSED"
       (error (cat "R72 REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
