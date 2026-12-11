@@ -14,7 +14,7 @@
 
 > **Core Thesis:** Alien is fast because three compounding multipliers reinforce one another across every layer of the stack:
 >
-> 1. **Language and compiler co-design:** Strict purity, immutability, affine uniqueness (`!T`), and a self-hosted direct-to-machine-code compiler eliminate the classic managed-runtime tax.
+> 1. **Language, type system, and compiler co-design:** Strict purity, immutability, affine uniqueness (`!T`), type-directed guard elision/unboxing/monomorphization, and a self-hosted direct-to-machine-code compiler eliminate the classic managed-runtime tax.
 > 2. **Full-stack vertical integration:** Eliminating serialization, FFI, GC, and process-boundary overhead from GPU ML kernels down to bare-metal OS leaves and zero-import Wasm32 apps.
 > 3. **Continuous AI-driven performance engineering:** Frontier AI models excelling at low-level compiler optimization and bottleneck hunting, persistent parallel performance swarms, a Benchmark-#1 ceiling-or-win discipline, proof-backed velocity, and independent cross-model adversarial review.
 
@@ -87,6 +87,35 @@ In Alien, verification does not compete with optimization; it makes aggressive o
   - Tags fold directly into x86-64 ModRM/SIB displacements (`[p+7]`, `[p+15]`, `[v+11+8i]`) and AArch64 unscaled `ldur`/`stur` offsets with zero untag instructions.
 - **Unboxed structs and vectors:** `SUBTAG_RAW_F64_STRUCT` (header kind `120`), `SUBTAG_RAW_I64_STRUCT` (kind `152`), and packed vectors (`f64-vec`, `f32-vec`, `i64-vec`, `i32-vec`, `u8-vec`) keep raw scalars contiguous with zero per-element boxing.
 - **Closed-world `def-` functions:** Enable parameter/return guard elision, interprocedural BCE, dead-code elimination, and raw unboxed `f64` calls.
+
+### Type System and Compiler Interplay
+
+Alien's type system is not a separate linter bolted onto a dynamic runtime; it directly feeds facts into AIR lowering and optimization so stronger types translate straight into faster machine code ([`xa_comp_types.aln`](../src/xa_comp_types.aln), [`xa_air_lower.aln`](../src/xa_air_lower.aln)):
+
+- **Zero-cost nominal `newtype` and effect-parameter erasure ([`xa_comp_newtype.aln`](../src/xa_comp_newtype.aln)):**
+  - `newtype` wrappers are checked nominally by the typechecker and erased inside `xa-infer-types-mod-core` before codegen type tables and unboxed `f64` lowering, emitting byte-identical AIR-L to their raw underlying types.
+  - Effect parameters on `struct`, `data`, and `type` (such as `(Router !io)` vs `(Router !pure)`) erase completely before lowering, preserving static effect variance at zero runtime cost.
+- **Type-directed unboxed `f64` calling convention ([`xa_comp_o2_rewrite.aln`](../src/xa_comp_o2_rewrite.aln), [`xa_air_lower_dual.aln`](../src/xa_air_lower_dual.aln)):**
+  - Static `f64` parameter and return types feed `xa-o2-attach-f64abi` so internal `def-` callers jump directly to raw XMM/D-register workers (`__air_lam_<name>_f64`) while exported functions expose a dual entry (raw worker plus guarded boxed wrapper).
+  - Running with `--no-typecheck` explicitly turns off both closed-world guard elision and the unboxed `f64` ABI while retaining safety via runtime guards, illustrating how directly typechecking drives codegen speed.
+- **Static monomorphization of traits and constrained generics ([`xa_comp_traits_mono.aln`](../src/xa_comp_traits_mono.aln)):**
+  - `trait` and `impl` calls, multi-parameter traits, associated types, and constrained generic headers (`(a Ord)`) monomorphize statically into direct calls with zero runtime dictionaries and zero vtables (dynamic dispatch is strictly opt-in via `(dyn Trait)`).
+- **Closed-world guard elision, self-tail bypass, and parameter-kind inference ([`xa_comp_rec.aln`](../src/xa_comp_rec.aln), [`internals.md`](internals.md)):**
+  - Public entry guards enforce safety once at module boundaries, while closed-world `def-` helpers drop parameter and return guards that every call site provably satisfies.
+  - Self-recursive guarded functions compile a second loop header (`xa-air-l-s1-*`) entered by self-tail calls that forward guarded struct, record, or length-indexed vector parameters unchanged, running entry checks once per outer call instead of once per iteration.
+  - Closed-world hypothesis solving (`xa-cwh-solve`) infers canonical record and plain-vector kinds even for unannotated `def-` loops from their typed call sites:
+    - An untyped 8-field record loop calling a typed helper drops from **164M** to **35M** instructions (**4.69x** fewer, matching the fully typed loop's `33M`).
+    - A `(vec i64 N)` dot-product loop (`N = 1024`, 50k reps) drops from **1,488M** to **771M** instructions (**1.93x** fewer) by hoisting the `__xa_plain_vec_p` check out of the loop.
+- **Length-indexed vectors and shared length variables driving BCE ([`xa_air_lower_tvec.aln`](../src/xa_air_lower_tvec.aln), [`xa_air_lower_h2l_flow.aln`](../src/xa_air_lower_h2l_flow.aln)):**
+  - Literal lengths (`(f64-vec N)`) and shared generic length variables (`(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 ...)`) erase to one entry guard whose `len == K` or `len b == len a` edge feeds AIR facts (`(len-is K)`, `(len-class ID)`, `(range 0 MAX)` via `bcetbl`), folding `len` to constants and eliminating inner-loop bounds checks across equal-length vectors.
+  - Compound linear-length guards like `(vec T (+ M N))` qualify for self-tail bypass, cutting a `(+ M N)` read loop from **2.99** to **1.21 ns/elem** (**2.47x** faster, matching raw `i64-vec`).
+  - Certified `len-lin` and `shape` relations (`xa-air-wproof-certify-fns`, re-verified on AIR-L by `xa-air-wproof-l-check`) clone guard-free verified twins (`__air_u_<name>`) entered strictly from certified direct call sites.
+- **Guard-to-fact handshake for unboxed structs and singleton unions:**
+  - Even when a public `struct` parameter guard stays, its success edge pins a known-struct fact onto the refined SSA value so every subsequent `SUBTAG_RAW_F64_STRUCT` and `SUBTAG_RAW_I64_STRUCT` field read compiles to an unchecked, unboxed scalar load; statically rejecting `vec-set` on declared `struct`/`data` types prevents raw-struct forgery without extra runtime tags.
+  - Singleton symbol unions (`(or 'get 'post 'put 'delete)`) check `case` exhaustiveness statically before lowering to O(1) multiplicative perfect-hash jump tables, and each membership check reduces to one tag test plus one interned-pointer compare.
+- **Affine `!T`, borrows `&T`, and capability types steering optimization ([`xa_comp_borrow.aln`](../src/xa_comp_borrow.aln), [`xa_comp_caps_check.aln`](../src/xa_comp_caps_check.aln)):**
+  - Uniqueness and borrow types directly emit FBIP destructive reuse ops (`h.vec.set.reuse`, `rt_fbip_strbuf_to_str`) and zero-copy concurrent `par-let` borrows.
+  - Static capability/effect types (`--caps none`, cross-unit `XIF1` effect stubs) populate compiler purity and totality tables (`totaltbl`) for safe CSE, dead-call elimination, and lock-free parallelization.
 
 ### Two-Tier, Parallel, and Cached Compilation Pipeline
 
