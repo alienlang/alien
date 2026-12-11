@@ -43,15 +43,17 @@
 (def- xa-r5w-rep (n vt acc)
   (if (fx<= n 0) acc (xa-r5w-rep (fx- n 1) vt (cons vt acc))))
 
-;; Emit exact 3-byte (bpp==3) or 4-byte (bpp==4) store of i32 local `vloc` to [dp=local 6], advance by bpp=local 10.
+;; Emit exact 2-byte (bpp==2), 3-byte (bpp==3), or 4-byte (bpp==4) store of i32 local `vloc` to [dp=local 6].
 ;; Params/locals: 6=dp, 7=rp, 8=pp, 9=rb, 10=bpp, 11=done, vloc=pixel i32.
 (def- xa-r5w-png-st-px (vloc acc)
   (xa-be-wasm-asm acc
-    (lget 10) (i32 3) (op 70) (if 64)
-      (lget 6) (lget vloc) (op 59) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 0)
-      (lget 6) (lget vloc) (i32 16) (op 118) (op 58) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 2)
-    (else)
+    (lget 10) (i32 4) (op 70) (if 64)
       (lget 6) (lget vloc) (op 54) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 0)
+    (else)
+      (lget 6) (lget vloc) (op 59) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 0)
+      (lget 10) (i32 3) (op 70) (if 64)
+        (lget 6) (lget vloc) (i32 16) (op 118) (op 58) (xa-obj-wasm-uleb 0) (xa-obj-wasm-uleb 2)
+      (end)
     (end)
     (lget 6) (lget 10) (op 106) (lset 6)
     (lget 7) (lget 10) (op 106) (lset 7)
@@ -59,8 +61,65 @@
     (lget 11) (lget 10) (op 106) (ltee 11)
     (i32 4) (op 106) (lget 9) (op 77) (xa-obj-wasm-br-if 0)))
 
+;; Emit tight Wasm32 bpp=1 PNG unfilter loops for Sub/FirstPaeth (1/6), Avg (3), FirstRowAvg (5, no pp load), Paeth (4).
+;; Uses i32 locals: 5=flt, 6=dp, 7=rp, 8=pp, 9=rb, 11=done, 12=cnt, 22=a, 23=c, 24=b, 25=pa/min, 26=pb, 27=pc, 28=pr.
+(def- xa-r5w-png-bpp1 (acc)
+  (xa-be-wasm-asm acc
+    (lget 9) (i32 0) (op 74) (if 64)
+      ;; Sub / FirstRowPaeth (1/6).
+      (lget 5) (i32 1) (op 70) (lget 5) (i32 6) (op 70) (op 114) (if 64)
+        (i32 0) (lset 22) (lget 9) (ltee 11) (lset 12)
+        (xa-obj-wasm-loop 64)
+          (lget 6) (lget 22) (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+          (xa-r5w-add32 6 1) (xa-r5w-add32 7 1)
+          (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+        (end)
+      (else)
+        ;; Avg (3).
+        (lget 5) (i32 3) (op 70) (if 64)
+          (i32 0) (lset 22) (lget 9) (ltee 11) (lset 12)
+          (xa-obj-wasm-loop 64)
+            (lget 6) (lget 22) (lget 8) (mem 45 0 0) (op 106) (i32 1) (op 118)
+            (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+            (xa-r5w-add32 6 1) (xa-r5w-add32 7 1) (xa-r5w-add32 8 1)
+            (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+          (end)
+        (else)
+          ;; FirstRowAvg (5): NEVER loads pp (local 8).
+          (lget 5) (i32 5) (op 70) (if 64)
+            (i32 0) (lset 22) (lget 9) (ltee 11) (lset 12)
+            (xa-obj-wasm-loop 64)
+              (lget 6) (lget 22) (i32 1) (op 118) (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+              (xa-r5w-add32 6 1) (xa-r5w-add32 7 1)
+              (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+            (end)
+          (else)
+            ;; Paeth (4): exact RFC 2083 tie-breaking.
+            (lget 5) (i32 4) (op 70) (if 64)
+              (i32 0) (lset 22) (i32 0) (lset 23) (lget 9) (ltee 11) (lset 12)
+              (xa-obj-wasm-loop 64)
+                (lget 8) (mem 45 0 0) (ltee 24) (lget 23) (op 107) (ltee 25)
+                (lget 22) (lget 23) (op 107) (ltee 26)
+                (op 106) (lset 27)
+                (lget 25) (i32 0) (op 72) (if 64) (i32 0) (lget 25) (op 107) (lset 25) (end)
+                (lget 26) (i32 0) (op 72) (if 64) (i32 0) (lget 26) (op 107) (lset 26) (end)
+                (lget 27) (i32 0) (op 72) (if 64) (i32 0) (lget 27) (op 107) (lset 27) (end)
+                (lget 22) (lset 28)
+                (lget 26) (lget 25) (op 72) (if 64) (lget 26) (lset 25) (lget 24) (lset 28) (end)
+                (lget 27) (lget 25) (op 72) (if 64) (lget 23) (lset 28) (end)
+                (lget 6) (lget 28) (lget 7) (mem 45 0 0) (op 106) (i32 255) (op 113) (ltee 22) (mem 58 0 0)
+                (lget 24) (lset 23)
+                (xa-r5w-add32 6 1) (xa-r5w-add32 7 1) (xa-r5w-add32 8 1)
+                (lget 12) (i32 1) (op 107) (ltee 12) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+              (end)
+            (end)
+          (end)
+        (end)
+      (end)
+    (end)))
+
 ;; Emit SIMD128 `rt_r5_png_unfilter_hw(fbm, dp, rp, pp, rb) -> done`.
-;; Accelerates Up (16B/iter across all bpp) + Sub/FirstPaeth/Avg/FirstAvg/Paeth for bpp in {3, 4} (exact 3B stores).
+;; Accelerates Up (16B/iter across all bpp), bpp=1 tight loops, and bpp in {2, 3, 4} SIMD loops.
 (def- xa-r5w-png-unfilter-rec ()
   (let ((body
           (xa-be-wasm-asm nil
@@ -79,8 +138,13 @@
                 (end)
               (end)
             (else)
-              ;; bpp in {3, 4} and rb >= 4.
-              (lget 9) (i32 4) (op 79) (lget 10) (i32 3) (op 70) (lget 10) (i32 4) (op 70) (op 114) (op 113) (if 64)
+              (lget 10) (i32 1) (op 70) (if 64)
+                (xa-r5w-png-bpp1)
+              (else)
+                ;; bpp in {2, 3, 4} and rb >= 4.
+                (lget 9) (i32 4) (op 79)
+                (lget 10) (i32 2) (op 70) (lget 10) (i32 3) (op 70) (op 114) (lget 10) (i32 4) (op 70) (op 114)
+                (op 113) (if 64)
                 ;; Filter 4 (Paeth): exact RFC 2083 in i16x8 (v13=a_w, v14=c_w, v15=x_w, v16=b_w, v17..v21=scratch).
                 (lget 5) (i32 4) (op 70) (if 64)
                   (i32 0) (xa-obj-wasm-simd 17) (ltee 13) (lset 14)
@@ -132,14 +196,110 @@
                   (end)
                 (end)
               (end)
+              (end)
             (end)
             (lget 11) (op 173))))
-    ;; Params: 5 i64 (0..4); Locals: 8 i32 (5..12) + 9 v128 (13..21).
+    ;; Params: 5 i64 (0..4); Locals: 8 i32 (5..12) + 9 v128 (13..21) + 7 i32 (22..28).
     (list "rt_r5_png_unfilter_hw" (xa-r5w-rep 5 126 nil) (list 126)
-      (xa-r5w-rep 8 127 (xa-r5w-rep 9 123 nil)) body)))
+      (xa-r5w-rep 8 127 (xa-r5w-rep 9 123 (xa-r5w-rep 7 127 nil))) body)))
+
+;; Emit SIMD128 VP8L serial modes 5, 6, 10 (exact floor ~avgr_u(~a,~b)) and 12, 13 (exact ClampAddSubtract Full/Half).
+;; Locals: 4=op, 5=dp, 6=pp, 7=px, 8=done, 9=cnt, 10=v_ff/v_L, 11=v_L/v_TL, 12=v_T, 13=v_TR/v_df, 14=v_tmp.
+(def- xa-r5w-vp8l-ext (acc)
+  (xa-be-wasm-asm acc
+    ;; Mode 5: ~avgr_u(avgr_u(~L, ~TR), ~T) + res.
+    (lget 4) (i32 5) (op 70) (if 64)
+      (i32 -1) (xa-obj-wasm-simd 15) (lset 10)
+      (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+      (lget 7) (ltee 8) (lset 9)
+      (xa-obj-wasm-loop 64)
+        (lget 5)
+        (lget 11) (lget 10) (xa-obj-wasm-simd 81)
+        (lget 6) (xa-r5w-vld32z 8) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+        (lget 6) (xa-r5w-vld32z 4) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+        (lget 10) (xa-obj-wasm-simd 81)
+        (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+        (xa-r5w-vst-lane 90 0 0)
+        (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+        (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+      (end)
+    (else)
+      ;; Mode 6: ~avgr_u(~L, ~TL) + res.
+      (lget 4) (i32 6) (op 70) (if 64)
+        (i32 -1) (xa-obj-wasm-simd 15) (lset 10)
+        (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+        (lget 7) (ltee 8) (lset 9)
+        (xa-obj-wasm-loop 64)
+          (lget 5)
+          (lget 11) (lget 10) (xa-obj-wasm-simd 81)
+          (lget 6) (xa-r5w-vld32z 0) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+          (lget 10) (xa-obj-wasm-simd 81)
+          (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+          (xa-r5w-vst-lane 90 0 0)
+          (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+          (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+        (end)
+      (else)
+        ;; Mode 10: ~avgr_u(avgr_u(~L, ~TL), avgr_u(~T, ~TR)) + res.
+        (lget 4) (i32 10) (op 70) (if 64)
+          (i32 -1) (xa-obj-wasm-simd 15) (lset 10)
+          (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+          (lget 7) (ltee 8) (lset 9)
+          (xa-obj-wasm-loop 64)
+            (lget 5)
+            (lget 11) (lget 10) (xa-obj-wasm-simd 81)
+            (lget 6) (xa-r5w-vld32z 0) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+            (lget 6) (xa-r5w-vld32z 4) (lget 10) (xa-obj-wasm-simd 81)
+            (lget 6) (xa-r5w-vld32z 8) (lget 10) (xa-obj-wasm-simd 81) (xa-obj-wasm-simd 123)
+            (xa-obj-wasm-simd 123) (lget 10) (xa-obj-wasm-simd 81)
+            (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+            (xa-r5w-vst-lane 90 0 0)
+            (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+            (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+          (end)
+        (else)
+          ;; Mode 12 (ClampAddSubtractFull): narrow_u(L_w + T_w - TL_w) + res.
+          (lget 4) (i32 12) (op 70) (if 64)
+            (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+            (lget 7) (ltee 8) (lset 9)
+            (xa-obj-wasm-loop 64)
+              (lget 5)
+              (lget 11) (xa-obj-wasm-simd 137)
+              (lget 6) (xa-r5w-vld32z 4) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 142)
+              (lget 6) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 145) (ltee 12)
+              (lget 12) (xa-obj-wasm-simd 102)
+              (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+              (xa-r5w-vst-lane 90 0 0)
+              (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+              (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+            (end)
+          (else)
+            ;; Mode 13 (ClampAddSubtractHalf): av=(L+T)>>u1, df=av-TL, tr=(df+(df>>u15))>>s1, narrow_u(av+tr)+res.
+            (lget 4) (i32 13) (op 70) (if 64)
+              (lget 5) (i32 4) (op 107) (xa-r5w-vld32z 0) (lset 11)
+              (lget 7) (ltee 8) (lset 9)
+              (xa-obj-wasm-loop 64)
+                (lget 11) (xa-obj-wasm-simd 137)
+                (lget 6) (xa-r5w-vld32z 4) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 142)
+                (i32 1) (xa-obj-wasm-simd 141) (ltee 12)
+                (lget 6) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 137) (xa-obj-wasm-simd 145) (ltee 13)
+                (lget 13) (i32 15) (xa-obj-wasm-simd 141) (xa-obj-wasm-simd 142)
+                (i32 1) (xa-obj-wasm-simd 140)
+                (lget 12) (xa-obj-wasm-simd 142) (lset 14)
+                (lget 5) (lget 14) (lget 14) (xa-obj-wasm-simd 102)
+                (lget 5) (xa-r5w-vld32z 0) (xa-obj-wasm-simd 110) (ltee 11)
+                (xa-r5w-vst-lane 90 0 0)
+                (xa-r5w-add32 5 4) (xa-r5w-add32 6 4)
+                (lget 9) (i32 1) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
+              (end)
+            (end)
+          (end)
+        (end)
+      (end)
+    (end)))
 
 ;; Emit SIMD128 `rt_r5_vp8l_xform_hw(opm, dp, pp, px) -> done`.
-;; Accelerates op 0 (SubtractGreen 4px/iter) and parallel ops 2, 3, 4, 8, 9 (4px/iter); returns 0 for serial ops.
+;; Accelerates op 0, parallel ops 2/3/4/8/9 (4px/iter), and serial ops 5/6/10/12/13.
 (def- xa-r5w-vp8l-xform-rec ()
   (let ((body
           (xa-be-wasm-asm nil
@@ -188,13 +348,15 @@
                       (lget 9) (i32 4) (op 107) (ltee 9) (i32 0) (op 74) (xa-obj-wasm-br-if 0)
                     (end)
                   (end)
+                (else)
+                  (xa-r5w-vp8l-ext)
                 (end)
               (end)
             (end)
             (lget 8) (op 173))))
-    ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 3 v128 (10..12).
+    ;; Params: 4 i64 (0..3); Locals: 6 i32 (4..9) + 5 v128 (10..14).
     (list "rt_r5_vp8l_xform_hw" (xa-r5w-rep 4 126 nil) (list 126)
-      (xa-r5w-rep 6 127 (xa-r5w-rep 3 123 nil)) body)))
+      (xa-r5w-rep 6 127 (xa-r5w-rep 5 123 nil)) body)))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Shared Wasm32 SIMD128 8x8 Transpose + IDCT/FDCT Helpers

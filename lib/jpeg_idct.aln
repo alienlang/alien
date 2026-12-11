@@ -5,7 +5,8 @@
 
 (module jpeg_idct
   (export zz-to-nat idct-dc-only-i32 idct-st-pass1 idct-st-pass1-4
-          idct-row-i32 idct-row4-i32 idct-pass2-st-i32 idct-pass2-st-4-i32 idct-full-8x8-i32!)
+          idct-row-i32 idct-row4-i32 idct-pass2-st-i32 idct-pass2-st-4-i32
+          idct-full-8x8-i32! idct-full-8x8-i32-base!)
 
   ;; Maps JPEG zigzag index k (0..63) to natural 8x8 row-major index (r * 8 + c).
   (def zz-to-nat ((k i64)) -> i64
@@ -258,6 +259,14 @@
   ;; else falls back cleanly to exact 61-bit scalar Pass 1 + Pass 2 without aborting on crafted overflow DCs.
   (def idct-full-8x8-i32! ((st &i64-vec) (dst !i32-vec) (off4 i64) (stride4 i64)) -> !i32-vec
     (if (idct-st-i32-ok? st 16 0)
+      (i32-vec-jpeg-idct8x8 dst off4 stride4 st 16)
+      (let (((ws !i64-vec) (idct-st-pass1 (copy-st-coeffs st (i64-vec-make 144 0) 16) 0)))
+        (idct-pass2-st-i32 ws dst off4 stride4 0))))
+
+  ;; Baseline-specialized full 8x8 IDCT: baseline AC |val|<=2047 * qt<=65535 < 2^28 always fits i32,
+  ;; so checking DC st[16] alone against [-2^30, 2^30-1] avoids scanning 64 slots on every normal block.
+  (def idct-full-8x8-i32-base! ((st &i64-vec) (dst !i32-vec) (off4 i64) (stride4 i64)) -> !i32-vec
+    (if (fx= (fxand (fx+ (i64-vec-ref st 16) 1073741824) -2147483648) 0)
       (i32-vec-jpeg-idct8x8 dst off4 stride4 st 16)
       (let (((ws !i64-vec) (idct-st-pass1 (copy-st-coeffs st (i64-vec-make 144 0) 16) 0)))
         (idct-pass2-st-i32 ws dst off4 stride4 0))))

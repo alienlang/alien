@@ -156,9 +156,22 @@
   (def- mag-cat ((v i64) (c i64)) -> i64
     (if (fx= v 0) c (mag-cat (fxshr v 1) (fx+ c 1))))
 
-  ;; Builds a 2048-entry lookup table mapping |val| in 0..2047 to JPEG magnitude category 0..11.
+  ;; Populates cat-lut[2048..4095] with packed (cat<<16)|(cat<<12)|amp for signed v = i - 1024 in [-1023, 1023].
+  (def- build-ac-tok-lut-loop ((dst !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i 2048)
+      dst
+      (let* ((v (fx- i 1024))
+             (av (if (fx< v 0) (fx- 0 v) v))
+             (cat (mag-cat av 0))
+             (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
+             (pk (fxor (fxshl cat 16) (fxor (fxshl cat 12) amp))))
+        (build-ac-tok-lut-loop (i64-vec-set dst (fx+ 2048 i) pk) (fx+ i 1)))))
+
+  ;; Builds a 4096-entry LUT: [0..2047] = mag-cat(|val|), [2048..4095] = prepacked AC token fields at v + 3072.
   (def- build-cat-lut-loop ((dst !i64-vec) (i i64)) -> i64-vec
-    (if (fx>= i 2048) dst (build-cat-lut-loop (i64-vec-set dst i (mag-cat i 0)) (fx+ i 1))))
+    (if (fx>= i 2048)
+      (build-ac-tok-lut-loop dst 0)
+      (build-cat-lut-loop (i64-vec-set dst i (mag-cat i 0)) (fx+ i 1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Canonical Huffman validation, standard Annex K tables, and Annex K.2 optimizer
@@ -1178,28 +1191,24 @@
                      (tok (fxor (fxor (fxshl (fx+ ac-base sym-v) 16) (fxshl cat 12)) amp)))
                 (tok-ac-loop! ws (fx+ k 1) lnz 0 cat-lut ac-base (tok-push! t1 tok)))))))))
 
-  ;; Fast unchecked AC token emitter with register-carried write cursor n (caller guarantees n + 65 <= cap).
-  (def- tok-ac-fast! ((ws &i64-vec) (k i64) (lnz i64) (run i64) (cat-lut i64-vec)
-                      (ac-base i64) (n i64) (tb !i32-vec)) -> !i32-vec
-    (if (fx> k lnz)
-      (if (fx< lnz 63)
-        (i32-vec-set (i32-vec-set tb n (fxshl ac-base 16)) 0 (fx+ n 1))
+  ;; Fast unchecked AC token emitter with pre-biased ws cursor k in [65..end], pre-shifted ac-sh, and 1-load AC LUT.
+  (def- tok-ac-fast! ((ws &i64-vec) (k i64) (end i64) (run i64) (cat-lut i64-vec)
+                      (ac-sh i64) (n i64) (tb !i32-vec)) -> !i32-vec
+    (if (fx> k end)
+      (if (fx< end 127)
+        (i32-vec-set (i32-vec-set tb n ac-sh) 0 (fx+ n 1))
         (i32-vec-set tb 0 n))
-      (let ((v (i64-vec-ref ws (fx+ 64 k))))
-        (if (fx= v 0)
-          (tok-ac-fast! ws (fx+ k 1) lnz (fx+ run 1) cat-lut ac-base n tb)
-          (let ((av (if (fx< v 0) (fx- 0 v) v)))
-            (cond
-              ((fx> av 1023) (i32-vec-set (i32-vec-set tb 0 n) 2 2))
-              ((fx>= run 16)
-               (tok-ac-fast! ws k lnz (fx- run 16) cat-lut ac-base (fx+ n 1)
-                             (i32-vec-set tb n (fxshl (fx+ ac-base 240) 16))))
-              (t
-               (let* ((cat (i64-vec-ref cat-lut av))
-                      (sym-v (fxor (fxshl run 4) cat))
-                      (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
-                      (tok (fxor (fxor (fxshl (fx+ ac-base sym-v) 16) (fxshl cat 12)) amp)))
-                 (tok-ac-fast! ws (fx+ k 1) lnz 0 cat-lut ac-base (fx+ n 1) (i32-vec-set tb n tok))))))))))
+      (let ((v (i64-vec-ref ws k)))
+        (cond
+          ((fx= v 0)
+           (tok-ac-fast! ws (fx+ k 1) end (fx+ run 1) cat-lut ac-sh n tb))
+          ((or (fx< v -1023) (fx> v 1023)) (i32-vec-set (i32-vec-set tb 0 n) 2 2))
+          ((fx>= run 16)
+           (tok-ac-fast! ws k end (fx- run 16) cat-lut ac-sh (fx+ n 1)
+                         (i32-vec-set tb n (fxor ac-sh 15728640))))
+          (t
+           (let ((tok (fxor ac-sh (fxor (fxshl run 20) (i64-vec-ref cat-lut (fx+ v 3072))))))
+             (tok-ac-fast! ws (fx+ k 1) end 0 cat-lut ac-sh (fx+ n 1) (i32-vec-set tb n tok))))))))
 
   ;; Encodes DC + AC tokens for quantized block ws[64..127] (last-nz in ws[0]) into affine tb.
   (def- tok-block! ((ws &i64-vec) (comp i64) (cat-lut i64-vec) (tb !i32-vec)) -> !i32-vec
@@ -1215,7 +1224,7 @@
         (if (and (fx= (i32-vec-ref tb 14) 1) (fx= (i32-vec-ref tb fslot) -1))
           (let (((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tb fslot n) (fx+ 9 comp) dc) (fx+ 3 comp) dc)))
             (if (fx<= (fx+ n 65) cap)
-              (tok-ac-fast! ws 1 lnz 0 cat-lut ac-base (fx+ n 1) (i32-vec-set t1 n -1))
+              (tok-ac-fast! ws 65 (fx+ 64 lnz) 0 cat-lut (fxshl ac-base 16) (fx+ n 1) (i32-vec-set t1 n -1))
               (tok-ac-loop! ws 1 lnz 0 cat-lut ac-base (tok-push! t1 -1))))
           (let* ((prev-dc (i32-vec-ref tb (fx+ 3 comp)))
                  (diff (fx- dc prev-dc))
@@ -1227,7 +1236,7 @@
                      (dtok (fxor (fxor (fxshl (fx+ dc-base dcat) 16) (fxshl dcat 12)) amp))
                      ((t1 !i32-vec) (i32-vec-set tb (fx+ 3 comp) dc)))
                 (if (fx<= (fx+ n 65) cap)
-                  (tok-ac-fast! ws 1 lnz 0 cat-lut ac-base (fx+ n 1) (i32-vec-set t1 n dtok))
+                  (tok-ac-fast! ws 65 (fx+ 64 lnz) 0 cat-lut (fxshl ac-base 16) (fx+ n 1) (i32-vec-set t1 n dtok))
                   (tok-ac-loop! ws 1 lnz 0 cat-lut ac-base (tok-push! t1 dtok))))))))))
 
   ;; Appends dummy luma block tokens (DC diff=0, AC EOB) into tb.
@@ -1396,7 +1405,7 @@
             (if (fx>= nbc 32)
               (let* ((rc (fx- nbc 32))
                      (w (fxand (fxshr nbb rc) 4294967295))
-                     (bm (if (fx= rc 0) 0 (fxand nbb (fx- (fxshl 1 rc) 1))))
+                     (bm (fxand nbb (fx- (fxshl 1 rc) 1)))
                      (inv (fxxor w 4294967295)))
                 (if (fx= (fxand (fxand (fx- inv 16843009) w) 2155905152) 0)
                   (let ((wle (fxor (fxor (fxshl (fxand w 255) 24) (fxshl (fxand w 65280) 8))
@@ -1627,7 +1636,7 @@
                       (r1 (if (fx= ch 3) (fdct/build-q-recip q1) r0))
                       (qp1 (if (fx= ch 3) (fdct/build-qpack q1 zz) qp0)))
                  (res/Ok (make-enccfg im w h ch sub (fx* w ch) mw mh mcols mrows (fx* mcols mw)
-                                      dri max-out zz (build-cat-lut-loop (i64-vec-make 2048 0) 0)
+                                      dri max-out zz (build-cat-lut-loop (i64-vec-make 4096 0) 0)
                                       q0 r0 q1 r1 qp0 qp1)))))))))
 
   ;; Encodes an 8-bit Gray8 or RGB8 Image into a Baseline DCT JPEG bitstream with explicit JpegEncOpts.
