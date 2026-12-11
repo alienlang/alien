@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 46 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 3 effectful]
 -module(alien_mod).
 -export([xav_a64_csp_t_ev/1, xav_a64_csp_real_cases/2]).
 
@@ -2040,52 +2040,62 @@ xav_a64_csp_bind_muts(Form, E) ->
         ]
     ].
 
-%% Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
-%% diagnostic string when the dump cannot be produced.
+%% Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP].
+% local
+% -spec xav_a64_csp_ptw_rng_src() -> string().
+xav_a64_csp_ptw_rng_src() ->
+    ("(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n" ++ "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n" ++ "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n" ++ "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n" ++ "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n" ++ "(def main () -> i64\n" ++ "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n" ++ "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n" ++ "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n" ++ "(main)\n").
+
+%% Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 % !caps: (!fs !exec !try)
 % -spec xav_a64_csp_real_cases(string(), string()) -> any().
 xav_a64_csp_real_cases(Comp, Td) ->
-    Fa = xav_a64_csp_real_dump(Comp, Td, "a64_csp_real", xav_a64_csp_real_src()),
-    Fb = xav_a64_csp_real_dump(Comp, Td, "a64_csp_far", xav_a64_csp_far_src()),
+    Fa = xav_a64_csp_real_dump(Comp, Td, "a64_csp_real", xav_a64_csp_real_src(), nil),
+    Fb = xav_a64_csp_real_dump(Comp, Td, "a64_csp_far", xav_a64_csp_far_src(), nil),
+    Fc = xav_a64_csp_real_dump(Comp, Td, "a64_csp_ptw_rng", xav_a64_csp_ptw_rng_src(), true),
     case is_list(Fa) of
         true -> Fa;
         false -> case is_list(Fb) of
             true -> Fb;
-            false -> Pick = xav_a64_csp_pick_site(al_nth(4, Fa), 0),
-            Pfar = xav_a64_csp_pick_far(al_nth(4, Fb), 0),
-            case (Pick =:= nil orelse Pick =:= []) of
-                true -> "real csp dump has no val cold-safepoint site";
-                false -> case (Pfar =:= nil orelse Pfar =:= []) of
-                    true -> "far-offset csp dump has no save slot below x29 - 256";
-                    false -> Far = xav_a64_csp_far_muts(Fb, Pfar),
-                    [
-                        al_cons(["a64-csp-real-pos", nil, Fa], al_nth(0, Far)),
-                        (xav_a64_csp_site_muts(Fa, Pick) ++ (xav_a64_csp_capture_mut(Fa, Pick) ++ (xav_a64_csp_bind_muts(Fa, al_nth(0, Pick)) ++ al_nth(1, Far)))),
+            false -> case is_list(Fc) of
+                true -> Fc;
+                false -> Pick = xav_a64_csp_pick_site(al_nth(4, Fa), 0),
+                Pfar = xav_a64_csp_pick_far(al_nth(4, Fb), 0),
+                case (Pick =:= nil orelse Pick =:= []) of
+                    true -> "real csp dump has no val cold-safepoint site";
+                    false -> case (Pfar =:= nil orelse Pfar =:= []) of
+                        true -> "far-offset csp dump has no save slot below x29 - 256";
+                        false -> Far = xav_a64_csp_far_muts(Fb, Pfar),
                         [
+                            [["a64-csp-real-pos", nil, Fa] | al_cons(["a64-csp-real-ptw-rng-o2", nil, Fc], al_nth(0, Far))],
+                            (xav_a64_csp_site_muts(Fa, Pick) ++ (xav_a64_csp_capture_mut(Fa, Pick) ++ (xav_a64_csp_bind_muts(Fa, al_nth(0, Pick)) ++ al_nth(1, Far)))),
                             [
-                                "a64-csp-real-neg-v1-root",
-                                al_cons('xa-air-a64-mir-dump', al_cdr(xav_a64_csp_take_n(Fa, 5))),
-                                "requires --legacy-dump"
+                                [
+                                    "a64-csp-real-neg-v1-root",
+                                    al_cons('xa-air-a64-mir-dump', al_cdr(xav_a64_csp_take_n(Fa, 5))),
+                                    "requires --legacy-dump"
+                                ]
                             ]
                         ]
-                    ]
+                    end
                 end
             end
         end
     end.
 
-%% Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
+%% Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic.
 % local
 % !caps: (!fs !exec !try)
-% -spec xav_a64_csp_real_dump(string(), string(), string(), string()) -> any().
-xav_a64_csp_real_dump(Comp, Td, Nm, Src) ->
+% -spec xav_a64_csp_real_dump(string(), string(), string(), string(), boolean()) -> any().
+xav_a64_csp_real_dump(Comp, Td, Nm, Src, O2) ->
     Sp = xav_path_join(Td, (Nm ++ ".aln")),
     Dp = xav_path_join(Td, (Nm ++ ".a64dump")),
     _W = write_file(Sp, Src),
-    {values, Ok, Msg} = xav_run_cmd(
-        [Comp, "--call", "xa-dump-air-a64-mir-to", "--aln-file-arg", Sp, "--arg", Dp],
-        ("dump-a64 " ++ Nm)
-    ),
+    Fn = case al_truthy(O2) of
+        true -> "xa-dump-air-a64-mir-o2-to";
+        false -> "xa-dump-air-a64-mir-to"
+    end,
+    {values, Ok, Msg} = xav_run_cmd([Comp, "--call", Fn, "--aln-file-arg", Sp, "--arg", Dp], ("dump-a64 " ++ Nm)),
     case (not al_truthy(Ok)) of
         true -> Msg;
         false -> al_car(parse_lisp(read_file(Dp)))

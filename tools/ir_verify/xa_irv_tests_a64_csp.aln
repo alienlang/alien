@@ -651,14 +651,28 @@
                          (xav-a64-csp-set-nth x 4 (cons 'def (cons (list (nth 0 d0) (list (list 'main (fx+ (nth 1 (car (nth 1 d0))) 1) 0)) (nth 2 d0)) (cdr ds))))))
         "def"))))
 
-;; Real-dump csp fixtures: `(pos negs strict-negs)` built from a compiled `-v2` dump of xav-a64-csp-real-src, or a
-;; diagnostic string when the dump cannot be produced.
+;; Kernel exercising -O2 PTW cold range traps (`rt_err_i32_rng`, `rt_err_u8_rng`) and nogc `u8-vec-u16-at` under [A-CSP].
+(def- xav-a64-csp-ptw-rng-src () -> str
+  (cat "(def noinl-id ((x i64)) -> i64 (if (fx= x 999999999) (fx+ x 1) x))\n"
+       "(def i32-fill ((v !i32-vec) (i i64) (n i64) (b i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) v (i32-fill (i32-vec-set v i (fx- b (fx* i 17))) (fx+ i 1) n b)))\n"
+       "(def u8-fill ((v !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) v (u8-fill (u8-vec-set v i (fx+ b i)) (fx+ i 1) n b)))\n"
+       "(def main () -> i64\n"
+       "  (let ((a (i32-fill (i32-vec-make 8 0) 0 8 (noinl-id 77)))\n"
+       "        (u (u8-fill (u8-vec-make 8 0) 0 8 (noinl-id 7))))\n"
+       "    (fx+ (i32-vec-ref a 0) (u8-vec-u16-at u 0))))\n"
+       "(main)\n"))
+
+;; Real-dump csp fixtures: `(pos negs strict-negs)` built from compiled `-v2` dumps, or a diagnostic string.
 (def xav-a64-csp-real-cases ((comp str) (td str)) -> any (!fs !exec !try)
-  (let ((fa (xav-a64-csp-real-dump comp td "a64_csp_real" (xav-a64-csp-real-src)))
-        (fb (xav-a64-csp-real-dump comp td "a64_csp_far" (xav-a64-csp-far-src))))
+  (let ((fa (xav-a64-csp-real-dump comp td "a64_csp_real" (xav-a64-csp-real-src) nil))
+        (fb (xav-a64-csp-real-dump comp td "a64_csp_far" (xav-a64-csp-far-src) nil))
+        (fc (xav-a64-csp-real-dump comp td "a64_csp_ptw_rng" (xav-a64-csp-ptw-rng-src) t)))
     (cond
       ((stringp fa) fa)
       ((stringp fb) fb)
+      ((stringp fc) fc)
       (t
        (let ((pick (xav-a64-csp-pick-site (nth 4 fa) 0))
              (pfar (xav-a64-csp-pick-far (nth 4 fb) 0)))
@@ -668,18 +682,19 @@
            (t
             (let ((far (xav-a64-csp-far-muts fb pfar)))
               (list
-                (cons (list "a64-csp-real-pos" nil fa) (nth 0 far))
+                (cons (list "a64-csp-real-pos" nil fa) (cons (list "a64-csp-real-ptw-rng-o2" nil fc) (nth 0 far)))
                 (append (xav-a64-csp-site-muts fa pick)
                   (append (xav-a64-csp-capture-mut fa pick) (append (xav-a64-csp-bind-muts fa (nth 0 pick)) (nth 1 far))))
                 (list (list "a64-csp-real-neg-v1-root"
                         (cons 'xa-air-a64-mir-dump (cdr (xav-a64-csp-take-n fa 5))) "requires --legacy-dump")))))))))))
 
-;; Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td`, or a diagnostic string.
-(def- xav-a64-csp-real-dump ((comp str) (td str) (nm str) (src str)) -> any (!fs !exec !try)
+;; Parsed `-v2` dump form of the kernel `src` compiled under the name `nm` in `td` (`o2` selects `-O2`), or a diagnostic.
+(def- xav-a64-csp-real-dump ((comp str) (td str) (nm str) (src str) (o2 bool)) -> any (!fs !exec !try)
   (let* ((sp (xav-path-join td (cat nm ".aln")))
          (dp (xav-path-join td (cat nm ".a64dump")))
-         (_w (write-file sp src)))
-    (bind (ok msg) (xav-run-cmd (list comp "--call" "xa-dump-air-a64-mir-to" "--aln-file-arg" sp "--arg" dp) (cat "dump-a64 " nm))
+         (_w (write-file sp src))
+         (fn (if o2 "xa-dump-air-a64-mir-o2-to" "xa-dump-air-a64-mir-to")))
+    (bind (ok msg) (xav-run-cmd (list comp "--call" fn "--aln-file-arg" sp "--arg" dp) (cat "dump-a64 " nm))
       (if (not ok) msg (car (parse-lisp (read-file dp)))))))
 
 ;; Run the real-dump csp fixtures (xav-a64-csp-real-cases) under Tier A with `--strict-binding` and without
