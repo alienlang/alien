@@ -610,7 +610,8 @@
         (emit-xcorr-all-accs (emit-xcorr-one-acc b (car p0) (fx* (cdr p0) 4) 0 m fused) (cdr rcps) m fused))))
 
   ;; Try emitting multi-splat NEON cross-correlation loop (e.g. `opus_pitch_xcorr`, 100% `a64_audit` clean).
-  (def- try-emit-xcorr-multi-for ((b buf/A64Buf) (p sc/Program) (env (map str ra/LocSlot))
+  ;; Guards `v3` when `v3-ok` is `nil` (25-local NEON pool has bit 24 -> `v3` live).
+  (def- try-emit-xcorr-multi-for ((b buf/A64Buf) (p sc/Program) (env (map str ra/LocSlot)) (v3-ok bool)
                                   (vn str) (n i64) (body (list ir/Stmt))
                                   (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> (? buf/A64Buf)
     (if (or (fx< n 2) (fx> n 4095))
@@ -618,7 +619,7 @@
       (if-some (hd (parse-splat-head vn body "" 0 nil))
         (let* ((src-rn (car hd)) (splats (car (cdr hd))) (rest (cdr (cdr hd)))
                (src-off (slab-f32-off p src-rn)) (m (len splats)))
-          (if (or (fx< src-off 0) (fx> m 4) (null rest))
+          (if (or (fx< src-off 0) (fx> m (if v3-ok 4 3)) (null rest))
             nil
             (if-some (gp (parse-xcorr-grps env vn splats rest nil nil -1 nil nil))
               (let* ((inv (car gp)) (wrns (car (cdr gp))) (fused (car (cdr (cdr gp))))
@@ -720,7 +721,7 @@
 
   ;; Try emitting `SFor vn n body` as a hoisted-base-pointer NEON GEMV (2x unrolled), bulk copy, xcorr, `TF32x4` dot, or copy/zero loop.
   (def try-emit-gemv-for ((b buf/A64Buf) (p sc/Program) (blk-rns (list str)) (env (map str ra/LocSlot))
-                          (vn str) (n i64) (body (list ir/Stmt))
+                          (v3-ok bool) (vn str) (n i64) (body (list ir/Stmt))
                           (eval-ix-fn (fn (buf/A64Buf ir/IExpr i64) buf/A64Buf))) -> (? buf/A64Buf)
     (if-some (bc (try-emit-copy-zero-for b p vn n body))
       bc
@@ -730,7 +731,7 @@
           bd
           (if-some (b4 (try-emit-xcorr4x4-for b p env vn n body eval-ix-fn))
             b4
-            (if-some (bx (try-emit-xcorr-multi-for b p env vn n body eval-ix-fn))
+            (if-some (bx (try-emit-xcorr-multi-for b p env v3-ok vn n body eval-ix-fn))
               bx
               (if (or (fx< n 2) (fx> n 4095) (null body) (null (cdr body)))
                 nil
