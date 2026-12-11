@@ -190,8 +190,9 @@ export function pollGamepadMask() {
     if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return 0;
     const pads = navigator.getGamepads();
     if (!pads) return 0;
+    const n = Math.min(pads.length | 0, 16);
     let mask = 0;
-    for (let i = 0; i < pads.length; i++) {
+    for (let i = 0; i < n; i++) {
       const p = pads[i];
       if (!p || !p.connected) continue;
       const ax0 = p.axes && p.axes.length > 0 ? p.axes[0] : 0;
@@ -212,7 +213,7 @@ export function pollGamepadMask() {
 export function prefersReducedMotion() {
   try {
     return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      && !!window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      && !!window.matchMedia('(prefers-reduced-motion: reduce)')?.matches;
   } catch (_) {
     return false;
   }
