@@ -135,9 +135,39 @@
          (equal (err-msg (sn/rtree-edge-overlaps (fv (list 0.0 0.0 1.0 1.0)) 1 bad-lim)) "spatial: invalid limits")
          joined)))
 
+;; M3: argsort-f64 orders NaN deterministically last, build-planar-components rejects self-loops, and
+;; rat-to-f64 avoids subnormal double rounding.
+(def check-m3 () -> bool
+  (let* ((nan (f64/ 0.0 0.0))
+         (k3 (fv (list 10.0 nan 1.0)))
+         (o3 (sr/argsort-f64 k3 3))
+         (k20 (fv (list 20.0 19.0 18.0 17.0 16.0 15.0 14.0 13.0 12.0 11.0 nan 9.0 8.0 7.0 6.0 5.0 4.0 3.0 2.0 1.0)))
+         (o20 (sr/argsort-f64 k20 20))
+         (nan-ok (and (fx= (i32-vec-ref o3 0) 2) (fx= (i32-vec-ref o3 1) 0) (fx= (i32-vec-ref o3 2) 1)
+                      (f64= (f64-vec-ref k20 (i32-vec-ref o20 0)) 1.0)
+                      (f64= (f64-vec-ref k20 (i32-vec-ref o20 18)) 20.0)
+                      (not (f64= (f64-vec-ref k20 (i32-vec-ref o20 19)) (f64-vec-ref k20 (i32-vec-ref o20 19))))))
+         (vxy (fv (list 0.0 0.0 1.0 0.0 2.0 0.0)))
+         (sl (iv (list 4 0 0 1 0 0 0 0 -1 0 1 1 2 1 0 2 1 2 -1 0 3)))
+         (sl-bad (bind ((bal bool) (_h i32-vec) (_a i32-vec) (_p i32-vec) (_s i32-vec) (_nc i64))
+                   (sn/build-planar-components vxy 3 sl 4)
+                   (not bal)))
+         (oob (iv (list 1 0 9 0 0 0)))
+         (oob-bad (bind ((bal bool) (_h i32-vec) (_a i32-vec) (_p i32-vec) (_s i32-vec) (_nc i64))
+                    (sn/build-planar-components vxy 3 oob 1)
+                    (not bal)))
+         (two52 4503599627370496)
+         (num (- (* 3 (* 2 two52)) 1))
+         (p64 18446744073709551616)
+         (p256 (* (* p64 p64) (* p64 p64)))
+         (p1024 (* (* p256 p256) (* p256 p256)))
+         (den (* p1024 (* p64 1099511627776)))
+         (sub-ok (= (f64->bits (sn/rat-to-f64 num den)) 1)))
+    (and nan-ok sl-bad oob-bad sub-ok)))
+
 ;; Runs every check and prints the package-runner marker.
 (def main () -> str
-  (let ((h1 (check-h1)) (h2 (check-h2)) (m1 (check-m1)) (m2 (check-m2)))
+  (let ((h1 (check-h1)) (h2 (check-h2)) (m1 (check-m1)) (m2 (and (check-m2) (check-m3))))
     (if (and h1 h2 m1 m2)
       "SPATIAL_R16_OK checks=4 ALL_TESTS_PASSED"
       (cat "SPATIAL_R16_FAIL " (str (list h1 h2 m1 m2))))))
