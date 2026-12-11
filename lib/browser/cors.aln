@@ -225,20 +225,21 @@
              (CorsAllow))))
         (t (CorsDeny "ERR_CORS_MODE: unknown CORS mode")))))
 
-  ;; Scan map keys case-insensitively when exact lowercase key lookup misses (never fails open on mixed-case maps!).
-  (def- hdr-scan-ci ((hdrs (map str str)) (ks (list str)) (key-lower str)) -> str
+  ;; Scan all map keys case-insensitively and fail closed with a sentinel on duplicate case variants.
+  (def- hdr-scan-ci-all ((hdrs (map str str)) (ks (list str)) (key-lower str)
+                         (found bool) (val str)) -> str
     (if (null ks)
-      ""
+      val
       (let ((k (car ks)))
         (if (equal (bytes-ascii-downcase k) key-lower)
-          (trim-ows (get hdrs k))
-          (hdr-scan-ci hdrs (cdr ks) key-lower)))))
+          (if found
+            "\n"
+            (hdr-scan-ci-all hdrs (cdr ks) key-lower t (trim-ows (get hdrs k))))
+          (hdr-scan-ci-all hdrs (cdr ks) key-lower found val)))))
 
-  ;; True case-insensitive header lookup over any response header map.
+  ;; True case-insensitive header lookup over any response header map (duplicate case variants fail closed).
   (def- hdr-get-ci ((hdrs (map str str)) (key-lower str)) -> str
-    (if (has hdrs key-lower)
-      (trim-ows (get hdrs key-lower))
-      (hdr-scan-ci hdrs (map-keys hdrs) key-lower)))
+    (hdr-scan-ci-all hdrs (map-keys hdrs) key-lower nil ""))
 
   ;; Split comma-separated CORS list header into trimmed tokens (optionally lowercased).
   (def- split-csv-loop ((s str) (i i64) (n i64) (down? bool) (acc (list str))) -> (list str)
