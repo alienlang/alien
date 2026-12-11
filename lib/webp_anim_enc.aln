@@ -528,7 +528,7 @@
         ((not (eq cs 'rgba)) (res/Err "webp-anim: lossy VP8 frame supports gray8, rgb8, or opaque rgba8"))
         (t
          (let* ((raw-rgb (fx* (fx* fw fh) 3))
-                (rgb-bytes (fxand (fx+ raw-rgb 127) -128)))
+                (rgb-bytes (veg/vp8-enc-cap-align raw-rgb)))
            (cond
              ((not (rgba8-all-opaque? im fw fh 0))
               (res/Err "webp-anim: lossy VP8 frame requires opaque pixels"))
@@ -630,21 +630,27 @@
                (y0e (fxand (cropbox-y0 box) -2))
                (w1 (fx+ (fx- (cropbox-x1 box) x0e) 1))
                (h1 (fx+ (fx- (cropbox-y1 box) y0e) 1))
-               (crop-bytes (fxshl (fx* w1 h1) 2))
+               (crop-px (fx* w1 h1))
+               (crop-bytes (fxshl crop-px 2))
+               (crop-work-need (fx+ (wll/webp-encode-work-max (animencopts-vp8l-preset opts) crop-px)
+                                    (fx+ crop-work (fx+ crop-px 24))))
                (rem-work-b (fx- (animencopts-max-working-bytes opts) (animstate-live-mem st))))
-          (if (fx> crop-bytes rem-work-b)
-            (res/Err "webp-anim: working memory budget exceeded")
-            (let ((crop-vec (extract-img-crop-rgba8! (u8-vec-make crop-bytes 0) im x0e y0e w1 h1 0)))
-              (match (img/image-make w1 h1 4 8 crop-vec)
-                ((res/Err e) (res/Err e))
-                ((res/Ok crop-im)
-                 (match (encode-lossless-frame crop-im opts (animstate-live-mem st)
-                                               (animstate-rem-work st) rem-out crop-work)
+          (cond
+            ((fx< (animstate-rem-work st) crop-work-need)
+             (res/Err "webp-anim: work budget exceeded"))
+            ((fx> crop-bytes rem-work-b)
+             (res/Err "webp-anim: working memory budget exceeded"))
+            (t (let ((crop-vec (extract-img-crop-rgba8! (u8-vec-make crop-bytes 0) im x0e y0e w1 h1 0)))
+                 (match (img/image-make w1 h1 4 8 crop-vec)
                    ((res/Err e) (res/Err e))
-                   ((res/Ok enc)
-                    (finish-frame-step st rest canvas x0e y0e w1 h1 dur nil nil fpx
-                                       (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
-                                       (encodedchunk-work-used enc) t nil)))))))))))
+                   ((res/Ok crop-im)
+                    (match (encode-lossless-frame crop-im opts (animstate-live-mem st)
+                                                  (animstate-rem-work st) rem-out crop-work)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok enc)
+                       (finish-frame-step st rest canvas x0e y0e w1 h1 dur nil nil fpx
+                                          (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                          (encodedchunk-work-used enc) t nil))))))))))))
 
   ;; Tail-recursively diffs and updates pixels across scanline y of affine !u8-vec canvas.
   (def- diff-update-px! ((st AnimState) (spec AnimFrameSpec) (rest (list AnimFrameSpec))
@@ -811,6 +817,8 @@
       (cond
         ((or (fx> total-len max-out) (fx> total-len 67108864))
          (res/Err "webp-anim: output byte budget exceeded"))
+        ((fx> (fx+ (animstate-live-mem st) total-len) (animencopts-max-working-bytes opts))
+         (res/Err "webp-anim: working memory budget exceeded"))
         ((fx< (animstate-rem-work st) total-len)
          (res/Err "webp-anim: work budget exceeded"))
         (t
