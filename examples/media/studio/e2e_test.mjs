@@ -8,15 +8,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import {
-  AMM_PIX_RGBA8,
-  AMM_FMT_PNG,
-  AMM_FMT_WEBP_LL,
-  AMM_FMT_WEBP_VP8,
-  AMM_FMT_JPEG,
-  AlienMediaWasm,
-} from './dist/index.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   generateBuiltinSamples,
   applyCameraPreset,
@@ -26,6 +18,8 @@ import {
   computeThumbnailBounds,
   computeCropRect,
   formatProbeSummary,
+  formatExifReadout,
+  decodeStudioSource,
   sanitizeXmpPreview,
   rgbaToNv21,
   rgbaToRgb8,
@@ -40,6 +34,74 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname, 'dist');
 const wasmPath = path.join(distDir, 'alien_media_full.wasm');
 assert.ok(fs.existsSync(wasmPath), `missing ${wasmPath}; run build_studio.aln first`);
+
+const distSdkPath = path.join(distDir, 'index.mjs');
+const repoSdkPath = path.resolve(__dirname, '../../../ext/media_mobile/web/index.mjs');
+const sdkPath = fs.existsSync(distSdkPath) ? distSdkPath : repoSdkPath;
+assert.ok(fs.existsSync(sdkPath), `missing SDK module at ${distSdkPath} or ${repoSdkPath}`);
+const {
+  AMM_PIX_RGBA8,
+  AMM_FMT_PNG,
+  AMM_FMT_WEBP_LL,
+  AMM_FMT_WEBP_VP8,
+  AMM_FMT_JPEG,
+  AMM_FMT_GIF,
+  AMM_FMT_BMP,
+  AlienMediaWasm,
+} = await import(pathToFileURL(sdkPath).href);
+
+/**
+ * Builds a minimal valid 2x2 GIF89a image (4 pixels: color 0, 1, 1, 0; LZW min code size 3).
+ */
+function makeMinimalGif2x2() {
+  return new Uint8Array([
+    // Header: GIF89a
+    0x47, 0x49, 0x46, 0x38, 0x39, 0x61,
+    // Logical Screen Descriptor: 2x2, GCT flag=1 (2 colors), bg=0, aspect=0
+    0x02, 0x00, 0x02, 0x00, 0x80, 0x00, 0x00,
+    // Global Color Table: color 0 = (16,128,240), color 1 = (240,96,32)
+    0x10, 0x80, 0xf0, 0xf0, 0x60, 0x20,
+    // Image Descriptor: left=0, top=0, w=2, h=2, flags=0
+    0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
+    // Image Data: LZW min code size = 3, 3-byte sub-block: clear(8), 0, 1, 1, 0, eoi(9)
+    0x03, 0x03, 0x08, 0x11, 0x90, 0x00,
+    // Trailer
+    0x3b,
+  ]);
+}
+
+/**
+ * Builds a minimal valid 4x4 24-bit uncompressed Windows BMP (BITMAPINFOHEADER).
+ */
+function makeMinimalBmp4x4() {
+  const w = 4;
+  const h = 4;
+  const pixelBytes = w * h * 3; // 12 bytes/row -> already 4-byte aligned
+  const totalBytes = 14 + 40 + pixelBytes;
+  const buf = new Uint8Array(totalBytes);
+  const dv = new DataView(buf.buffer);
+  // BITMAPFILEHEADER (14 bytes)
+  buf[0] = 0x42; // 'B'
+  buf[1] = 0x4d; // 'M'
+  dv.setUint32(2, totalBytes, true);
+  dv.setUint32(10, 54, true); // pixel offset
+  // BITMAPINFOHEADER (40 bytes)
+  dv.setUint32(14, 40, true);
+  dv.setInt32(18, w, true);
+  dv.setInt32(22, h, true);
+  dv.setUint16(26, 1, true); // planes
+  dv.setUint16(28, 24, true); // 24-bit BGR
+  dv.setUint32(30, 0, true); // BI_RGB
+  dv.setUint32(34, pixelBytes, true);
+  // Fill 4x4 BGR pixels
+  for (let i = 0; i < w * h; i++) {
+    const off = 54 + i * 3;
+    buf[off] = 200; // B
+    buf[off + 1] = 120; // G
+    buf[off + 2] = 40; // R
+  }
+  return buf;
+}
 
 const wasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
 const mod = new WebAssembly.Module(wasmBytes);
@@ -147,6 +209,74 @@ try {
   assert.equal(stickerMeta.totalBytes, 0);
   assert.equal(stickerMeta.xmpText, null);
 
+  // 4f. Verify GIF & BMP Studio decode (H1: extractMeta error caught cleanly -> meta=null; M1: thumbnail fallback)
+  const gifBytes = makeMinimalGif2x2();
+  const bmpBytes = makeMinimalBmp4x4();
+
+  const gifFull = decodeStudioSource(media, gifBytes, { autoOrient: true, thumbScale: 1, crop: 'full' });
+  assert.equal(gifFull.probe.format, AMM_FMT_GIF);
+  assert.equal(gifFull.meta, null, 'GIF extractMeta error must be caught and return null');
+  assert.equal(gifFull.decoded.width, 2);
+  assert.equal(gifFull.decoded.height, 2);
+  const gifRgba = toRgba8(gifFull.decoded);
+  assert.equal(gifRgba[0], 0x10, 'GIF pixel (0,0) R channel mismatch');
+  assert.equal(gifRgba[1], 0x80, 'GIF pixel (0,0) G channel mismatch');
+  assert.equal(gifRgba[2], 0xf0, 'GIF pixel (0,0) B channel mismatch');
+
+  const bmpFull = decodeStudioSource(media, bmpBytes, { autoOrient: true, thumbScale: 1, crop: 'full' });
+  assert.equal(bmpFull.probe.format, AMM_FMT_BMP);
+  assert.equal(bmpFull.meta, null, 'BMP extractMeta error must be caught and return null');
+  assert.equal(bmpFull.decoded.width, 4);
+  assert.equal(bmpFull.decoded.height, 4);
+  const bmpRgba = toRgba8(bmpFull.decoded);
+  assert.equal(bmpRgba[0], 40, 'BMP pixel (0,0) R channel mismatch');
+  assert.equal(bmpRgba[1], 120, 'BMP pixel (0,0) G channel mismatch');
+  assert.equal(bmpRgba[2], 200, 'BMP pixel (0,0) B channel mismatch');
+
+  // Verify GIF & BMP thumbnail mode gracefully falls back to full decode when unsupported (M1)
+  const gifThumb = decodeStudioSource(media, gifBytes, { autoOrient: true, thumbScale: 2, crop: 'full' });
+  assert.equal(gifThumb.thumbFallback, true, 'GIF thumbnail decode must trigger graceful full-decode fallback');
+  assert.equal(gifThumb.modeLabel, 'Full (Thumb N/A)');
+  assert.ok(gifThumb.thumbDetail.includes('showing full frame'));
+  assert.equal(gifThumb.decoded.width, 2);
+  assert.equal(gifThumb.decoded.height, 2);
+
+  const bmpThumb = decodeStudioSource(media, bmpBytes, { autoOrient: true, thumbScale: 2, crop: 'full' });
+  assert.equal(bmpThumb.thumbFallback, true, 'BMP thumbnail decode must trigger graceful full-decode fallback');
+  assert.equal(bmpThumb.modeLabel, 'Full (Thumb N/A)');
+  assert.ok(bmpThumb.thumbDetail.includes('showing full frame'));
+  assert.equal(bmpThumb.decoded.width, 4);
+  assert.equal(bmpThumb.decoded.height, 4);
+
+  // 4g. Verify EXIF readout & crop mode label on EXIF-6 JPEG region crop (M2)
+  const cropExif6 = decodeStudioSource(media, samples.exif6.bytes, {
+    autoOrient: true,
+    thumbScale: 1,
+    crop: 'center50',
+  });
+  assert.equal(cropExif6.isRegionCrop, true);
+  assert.equal(cropExif6.decoded.orientation, 1, 'decodeRegion returns stored orientation=1');
+  assert.equal(cropExif6.exifReadout.displayOrientation, 6, 'EXIF readout must display probe.orientation=6');
+  assert.ok(
+    cropExif6.exifReadout.metaExif.includes('6 (Rotate 90 CW)'),
+    `expected EXIF-6 label, got ${cropExif6.exifReadout.metaExif}`,
+  );
+  assert.ok(
+    cropExif6.exifReadout.metaExif.includes('(Stored orientation)'),
+    `expected (Stored orientation) in metaExif, got ${cropExif6.exifReadout.metaExif}`,
+  );
+  assert.ok(
+    cropExif6.modeLabel.includes('(Stored orientation)'),
+    `expected (Stored orientation) in modeLabel, got ${cropExif6.modeLabel}`,
+  );
+  assert.ok(
+    cropExif6.exifReadout.exifDetail.includes('6 (Rotate 90 CW)'),
+    `expected EXIF-6 in exifDetail, got ${cropExif6.exifReadout.exifDetail}`,
+  );
+  const directReadout = formatExifReadout({ orientation: 6 }, { orientation: 1, orientationApplied: false }, true);
+  assert.equal(directReadout.displayOrientation, 6);
+  assert.equal(directReadout.metaExif, '6 (Rotate 90 CW) (Stored orientation)');
+
   // 5. Verify all 6 Wasm32 camera presets run and produce distinct graded pixels
   const baseRgba = toRgba8(orientedExif);
   const presetDigests = new Set();
@@ -224,8 +354,9 @@ try {
   const rtName = typeof Bun !== 'undefined' ? `Bun ${Bun.version}` : `Node ${process.version}`;
   console.log(
     `[PASS] Mobile Media Studio v2 E2E (${rtName}): 0-import Wasm32, probe, thumbnails (1/2,1/4,1/8), ` +
-      `region crop, extractMeta (EXIF+XMP), EXIF-6 swap 192x128->128x192, ` +
-      `2560x1920 5MP JPEG+PNG+Grade, helper guards, 6 presets, 4 encoders (${report.join(', ')})`,
+      `region crop (stored-orient EXIF), extractMeta (EXIF+XMP), GIF+BMP decode & thumb fallback, ` +
+      `EXIF-6 swap 192x128->128x192, 2560x1920 5MP JPEG+PNG+Grade, helper guards, 6 presets, ` +
+      `4 encoders (${report.join(', ')})`,
   );
 } finally {
   media.dispose();
