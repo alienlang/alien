@@ -463,17 +463,43 @@
           (t (squash-from text (fx+ i 1) nil
                           (cat acc (if (and gap (fx> (len acc) 0)) " " "") (sub text i (fx+ i 1)))))))
 
-  ;; The index of the first `:=` at bracket depth 0 in text from i (`(`, `[`, `{`, and `⟨` nest), or -1.
+  ;; Scan for the theorem body-introducing `:=` at bracket depth 0, skipping Lean char literals (`')'`, `'('`, etc.)
+  ;; and matching inner `let`/`have` `:=` bindings after `:` so statements with char literals or `let x :=` never truncate.
+  (def- assign-at-depth0-scan ((text str) (i i64) (n i64) (depth i64) (seen-colon bool) (pending-let i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((c (byte text i)))
+        (cond
+          ((and (fx= c 39) (or (fx= i 0) (not (ident-byte-p (byte text (fx- i 1))))))
+           (let ((ce (match-char-lit text i n)))
+             (assign-at-depth0-scan text (if (fx> ce 0) ce (fx+ i 1)) n depth seen-colon pending-let)))
+          ((and (fx= depth 0) (fx= c 58) (fx< (fx+ i 1) n) (fx= (byte text (fx+ i 1)) 61))
+           (if (fx> pending-let 0)
+             (assign-at-depth0-scan text (fx+ i 2) n depth seen-colon (fx- pending-let 1))
+             i))
+          ((and (fx= depth 0) (fx= c 58)
+                (not (and (fx< (fx+ i 1) n) (or (fx= (byte text (fx+ i 1)) 61) (fx= (byte text (fx+ i 1)) 58)))))
+           (assign-at-depth0-scan text (fx+ i 1) n depth t pending-let))
+          ((or (fx= c 40) (fx= c 91) (fx= c 123))
+           (assign-at-depth0-scan text (fx+ i 1) n (fx+ depth 1) seen-colon pending-let))
+          ((or (fx= c 41) (fx= c 93) (fx= c 125))
+           (assign-at-depth0-scan text (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) seen-colon pending-let))
+          ((or (starts-with (sub text i n) "⟨") (starts-with (sub text i n) "⦃"))
+           (assign-at-depth0-scan text (fx+ i 3) n (fx+ depth 1) seen-colon pending-let))
+          ((or (starts-with (sub text i n) "⟩") (starts-with (sub text i n) "⦄"))
+           (assign-at-depth0-scan text (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) seen-colon pending-let))
+          ((ident-start-p c)
+           (let* ((e (scan-ident-cont text (fx+ i 1) n))
+                  (tok (sub text i e))
+                  (pl (if (and (fx= depth 0) seen-colon (or (equal tok "let") (equal tok "have")))
+                        (fx+ pending-let 1)
+                        pending-let)))
+             (assign-at-depth0-scan text e n depth seen-colon pl)))
+          (t (assign-at-depth0-scan text (fx+ i 1) n depth seen-colon pending-let))))))
+
+  ;; The index of the theorem body-introducing `:=` at bracket depth 0 in text from i, or -1.
   (def- assign-at-depth0 ((text str) (i i64) (depth i64)) -> i64
-    (cond ((fx>= (fx+ i 1) (len text)) -1)
-          ((and (fx= depth 0) (fx= (byte text i) 58) (fx= (byte text (fx+ i 1)) 61)) i)
-          ((or (fx= (byte text i) 40) (fx= (byte text i) 91) (fx= (byte text i) 123))
-           (assign-at-depth0 text (fx+ i 1) (fx+ depth 1)))
-          ((or (fx= (byte text i) 41) (fx= (byte text i) 93) (fx= (byte text i) 125))
-           (assign-at-depth0 text (fx+ i 1) (fx- depth 1)))
-          ((starts-with (sub text i (len text)) "⟨") (assign-at-depth0 text (fx+ i 3) (fx+ depth 1)))
-          ((starts-with (sub text i (len text)) "⟩") (assign-at-depth0 text (fx+ i 3) (fx- depth 1)))
-          (t (assign-at-depth0 text (fx+ i 1) depth))))
+    (assign-at-depth0-scan text i (len text) depth nil 0))
 
   ;; Scan code lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside
   ;; a definition, and 3 inside a proof. A theorem statement ends at its first `:=` at bracket depth 0 (or at the
