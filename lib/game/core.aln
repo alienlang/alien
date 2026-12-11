@@ -105,23 +105,26 @@
 
   ;; Normalizes -0.0 -> +0.0 and non-finite -> +0.0.
   (def ag-norm0 ((x f64)) -> f64
-    (if (not (fast-finite? x))
-      0.0
-      (if (f64= x 0.0) 0.0 x)))
+    (cond
+      ((not (fast-finite? x)) 0.0)
+      ((f64= x 0.0) 0.0)
+      (t x)))
 
   (def ag-f64-abs ((x f64)) -> f64
     (let ((v (ag-norm0 x)))
       (if (f64< v 0.0) (f64- 0.0 v) v)))
 
   (def ag-f64-min ((a f64) (b f64)) -> f64
-    (if (or (not (fast-finite? a)) (not (fast-finite? b)))
-      0.0
-      (if (f64< a b) (ag-norm0 a) (ag-norm0 b))))
+    (cond
+      ((or (not (fast-finite? a)) (not (fast-finite? b))) 0.0)
+      ((f64< a b) (ag-norm0 a))
+      (t (ag-norm0 b))))
 
   (def ag-f64-max ((a f64) (b f64)) -> f64
-    (if (or (not (fast-finite? a)) (not (fast-finite? b)))
-      0.0
-      (if (f64> a b) (ag-norm0 a) (ag-norm0 b))))
+    (cond
+      ((or (not (fast-finite? a)) (not (fast-finite? b))) 0.0)
+      ((f64> a b) (ag-norm0 a))
+      (t (ag-norm0 b))))
 
   (def ag-f64-clamp ((x f64) (lo f64) (hi f64)) -> f64
     (if (or (not (fast-finite? x)) (not (fast-finite? lo)) (not (fast-finite? hi)) (f64> lo hi))
@@ -162,28 +165,30 @@
 
   ;; Pinned deterministic inline polynomial trig (Section 5.2, < 6e-8 error, cutoff-free _sin_core).
   (def ag-sin-core ((x f64)) -> f64
-    (let* ((two-pi 6.283185307179586)
-           (inv-two-pi 0.15915494309189535)
-           (pi 3.141592653589793)
-           (half-pi 1.5707963267948966)
-           (k (ag-i64->f64 (f64->int (f64* x inv-two-pi))))
-           (r0 (f64- x (f64* k two-pi)))
-           (r1 (cond
-                 ((f64> r0 pi) (f64- r0 two-pi))
-                 ((f64< r0 (f64- 0.0 pi)) (f64+ r0 two-pi))
-                 (t r0)))
-           (r (cond
-                ((f64> r1 half-pi) (f64- pi r1))
-                ((f64< r1 (f64- 0.0 half-pi)) (f64- (f64- 0.0 pi) r1))
-                (t r1)))
-           (r2 (f64* r r))
-           (r3 (f64* r2 r))
-           (p (f64+ -0.16666666666666666
-                (f64* r2 (f64+ 0.008333333333333333
-                  (f64* r2 (f64+ -0.0001984126984126984
-                    (f64* r2 (f64+ 0.0000027557319223985893
-                      (f64* r2 -0.00000002505210838544172))))))))))
-      (ag-norm0 (f64+ r (f64* r3 p)))))
+    (if (or (not (fast-finite? x)) (f64> (ag-f64-abs x) 1000002.0))
+      0.0
+      (let* ((two-pi 6.283185307179586)
+             (inv-two-pi 0.15915494309189535)
+             (pi 3.141592653589793)
+             (half-pi 1.5707963267948966)
+             (k (ag-i64->f64 (f64->int (f64* x inv-two-pi))))
+             (r0 (f64- x (f64* k two-pi)))
+             (r1 (cond
+                   ((f64> r0 pi) (f64- r0 two-pi))
+                   ((f64< r0 (f64- 0.0 pi)) (f64+ r0 two-pi))
+                   (t r0)))
+             (r (cond
+                  ((f64> r1 half-pi) (f64- pi r1))
+                  ((f64< r1 (f64- 0.0 half-pi)) (f64- (f64- 0.0 pi) r1))
+                  (t r1)))
+             (r2 (f64* r r))
+             (r3 (f64* r2 r))
+             (p (f64+ -0.16666666666666666
+                  (f64* r2 (f64+ 0.008333333333333333
+                    (f64* r2 (f64+ -0.0001984126984126984
+                      (f64* r2 (f64+ 0.0000027557319223985893
+                        (f64* r2 -0.00000002505210838544172))))))))))
+        (ag-norm0 (f64+ r (f64* r3 p))))))
 
   (def ag-sin ((x f64)) -> f64
     (if (or (not (fast-finite? x)) (f64> (ag-f64-abs x) 1.0e6))
@@ -227,7 +232,12 @@
           (push-contract-slots mins maxs defs (fx+ i 1) n sb3)))))
 
   (def ag-param-contract-encode ((mins f64-vec) (maxs f64-vec) (defs f64-vec)) -> str
-    (let* ((n (let ((m (f64-vec-len mins))) (if (fx> m 64) 64 m)))
+    (let* ((n0 (f64-vec-len mins))
+           (n1 (f64-vec-len maxs))
+           (n2 (f64-vec-len defs))
+           (m0 (if (fx< n1 n0) n1 n0))
+           (m1 (if (fx< n2 m0) n2 m0))
+           (n (if (fx> m1 64) 64 m1))
            ((sb0 !strbuf) (strbuf-new 1544))
            ((sb1 !strbuf) (strbuf-push-u32! sb0 (magic-agpc)))
            ((sb2 !strbuf) (strbuf-push-u32! sb1 1))
@@ -259,7 +269,9 @@
         (fill-contract-defaults c (fx+ i 1) (f64-vec-set v i dv)))))
 
   (def ag-param-contract-defaults ((c str)) -> f64-vec
-    (fill-contract-defaults c 0 (f64-vec-make 64 0.0)))
+    (if (not (ag-param-contract-valid? c))
+      (f64-vec-make 64 0.0)
+      (fill-contract-defaults c 0 (f64-vec-make 64 0.0))))
 
   ;; ===========================================================================
   ;; AGIN v1 Binary Input Parser & Canonical Continuation Projection
@@ -389,14 +401,15 @@
              (coff (fx+ 8 (fx* i 24)))
              (lo (bytes-f64-at contract coff))
              (hi (bytes-f64-at contract (fx+ coff 8))))
-        (if strict-canon
-          (if (and (ag-f64-canonical? raw) (not (f64< raw lo)) (not (f64> raw hi)))
-            (parse-agov-params buf off (fx+ i 1) strict-canon contract (f64-vec-set v i raw))
-            (r/None))
-          (if (not (fast-finite? raw))
-            (r/None)
-            (parse-agov-params buf off (fx+ i 1) strict-canon contract
-              (f64-vec-set v i (ag-f64-clamp (ag-norm0 raw) lo hi))))))))
+        (cond
+          (strict-canon
+           (if (and (ag-f64-canonical? raw) (not (f64< raw lo)) (not (f64> raw hi)))
+             (parse-agov-params buf off (fx+ i 1) strict-canon contract (f64-vec-set v i raw))
+             (r/None)))
+          ((not (fast-finite? raw)) (r/None))
+          (t
+           (parse-agov-params buf off (fx+ i 1) strict-canon contract
+             (f64-vec-set v i (ag-f64-clamp (ag-norm0 raw) lo hi))))))))
 
   (def- parse-agov-spawns ((buf str) (off i64) (i i64) (cnt i64) (acc (list AgSpawn))) -> (r/Option (list AgSpawn))
     (if (fx>= i cnt)
@@ -448,6 +461,8 @@
              (r/None))
             ((and for-snapshot (or (not has-p) (not (fx= scnt 0)) (not (fx= fcnt 0)) (not (fx= n 528))))
              (r/None))
+            ((and has-p (not (ag-param-contract-valid? contract)))
+             (r/None))
             (t
              (let* ((pv-opt (if has-p
                               (parse-agov-params buf 16 0 for-snapshot contract (f64-vec-make 64 0.0))
@@ -466,10 +481,11 @@
                        ((r/None) (r/None))
                        ((r/Some fxs) (r/Some (make-agoverride has-p gen pv spawns fxs)))))))))))))))
 
-  (def- push-f64-vec ((v f64-vec) (i i64) (sb !strbuf)) -> !strbuf
+  (def- push-f64-vec ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i 64)
       sb
-      (push-f64-vec v (fx+ i 1) (strbuf-push-f64! sb (ag-norm0 (at v i))))))
+      (let ((val (if (fx< i n) (ag-norm0 (at v i)) 0.0)))
+        (push-f64-vec v (fx+ i 1) n (strbuf-push-f64! sb val)))))
 
   (def ag-encode-agov-params-only ((gen i64) (params f64-vec)) -> str
     (let* (((sb0 !strbuf) (strbuf-new 528))
@@ -479,7 +495,7 @@
            ((sb4 !strbuf) (strbuf-push-u32! sb3 (fxand gen 4294967295)))
            ((sb5 !strbuf) (strbuf-push-u16! sb4 0))
            ((sb6 !strbuf) (strbuf-push-u16! sb5 0))
-           ((sb7 !strbuf) (push-f64-vec params 0 sb6)))
+           ((sb7 !strbuf) (push-f64-vec params 0 (f64-vec-len params) sb6)))
       (strbuf-to-str sb7)))
 
   ;; ===========================================================================
@@ -564,13 +580,13 @@
             (t
              (let* ((stored-crc (bytes-u32-at buf (fx- n 4)))
                     (calc-crc (crc32-ieee-str 0 buf 0 (fx- n 4))))
-               (if (not (fx= stored-crc calc-crc))
-                 -7
-                 (if (fx= (fxand flags 1) 1)
-                   (match (ag-parse-agov (sub buf 68 596) contract t)
-                     ((r/None) -2)
-                     ((r/Some _) 0))
-                   0)))))))))
+               (cond
+                 ((not (fx= stored-crc calc-crc)) -7)
+                 ((fx= (fxand flags 1) 1)
+                  (match (ag-parse-agov (sub buf 68 596) contract t)
+                    ((r/None) -2)
+                    ((r/Some _) 0)))
+                 (t 0)))))))))
 
   (def ag-agst-extract-params-agov ((buf str)) -> str
     (if (and (fx>= (len buf) 600) (fx= (fxand (bytes-u16-at buf 6) 1) 1))
@@ -578,7 +594,13 @@
       ""))
 
   (def ag-agst-body ((buf str)) -> str
-    (let* ((has-agov (fxand (bytes-u16-at buf 6) 1))
-           (off (gagst/agst-body-offset has-agov))
-           (blen (bytes-u32-at buf 60)))
-      (sub buf off (fx+ off blen)))))
+    (let ((n (len buf)))
+      (if (fx< n 72)
+        ""
+        (let* ((has-agov (fxand (bytes-u16-at buf 6) 1))
+               (off (gagst/agst-body-offset has-agov))
+               (blen (bytes-u32-at buf 60))
+               (end (fx+ off blen)))
+          (if (or (fx< off 68) (fx< blen 0) (fx> end (fx- n 4)))
+            ""
+            (sub buf off end)))))))
