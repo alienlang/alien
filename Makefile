@@ -296,7 +296,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-os-unified-extract verify-os-capstone test-alienfs test-alienfs-hw-storage test-alienfs-hw-storage-release test-alienfs-modularity test-alienfs-extensions test-alienfs-desktop-sync test-os-desktop-browser bench-alienfs verify-alienfs verify-aliennet test-aliennet bench-aliennet verify-alienboot bench-alienboot verify-alienhal test-os-hal bench-alienhal test-os-unified test-os-capstone test-os-capstone-v21 test-os-capstone-pq test-os-capstone-aosw1 test-os-capstone-aosw3 test-os-capstone-aosw4 verify-interlock verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-db-mobile test-audio-rt verify-audio-rt test-game verify-game games-site test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-wave6 verify-wave7 verify-wave75 verify-wave8 verify-db verify-db-mobile verify-media verify-dw verify-playground verify-touch verify-browser verify-contracts verify-domains verify-os-ui test-os-desktop test-media bench-media test-os-unified-a64 test-os-wasm verify-os-whole-access test-os-whole-access verify-alienvault test-os-vault
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -1223,6 +1223,13 @@ verify-dw: build/alien-compiler build/alien build/alien-run
 	[ -f bench/verify/dw/DwOptProofs.lean ] || { echo "ERROR: missing bench/verify/dw/DwOptProofs.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/dw/DwOptProofs.lean
 
+# Verify AlienPic Wasm Playground safety proofs (bench/verify/playground/PlaygroundGuardProofs.lean).
+verify-playground: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/playground/PlaygroundGuardProofs.lean ] || { echo "ERROR: missing bench/verify/playground/PlaygroundGuardProofs.lean" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/playground/PlaygroundGuardProofs.lean
+
 # AlienTouch extracted Lean 4 files (generated extraction + proofs; referenced by verify-touch, verify-domains, and check-test-hygiene).
 TOUCH_LEAN_FILES := bench/verify/touch/TouchExtracted.lean bench/verify/touch/TouchExtractedProof.lean
 
@@ -1273,13 +1280,13 @@ verify-contracts: build/alien-compiler build/alien build/alien-lean build/alien-
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/contracts_demo.lean
 
 # Single-file domain proof gates that verify-domains runs in parallel (each also has its own standalone target:
-# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-browser, verify-touch, verify-contracts).
+# verify-web-core, verify-wave6, verify-wave7, verify-wave75, verify-wave8, verify-db, verify-db-mobile, verify-media, verify-dw, verify-playground, verify-browser, verify-touch, verify-contracts).
 VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/AlienWebWave6Safety.lean \
 	bench/verify/web/AlienWebWave7Safety.lean bench/verify/web/AlienWebWave75Safety.lean \
 	bench/verify/web/AlienWebWave8Safety.lean \
 	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
 	bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
-	bench/verify/dw/DwOptProofs.lean \
+	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
 	lib/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
 	bench/verify/touch/TouchExtractedProof.lean bench/verify/contracts_demo.lean
 
