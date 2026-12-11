@@ -227,12 +227,12 @@
           "drain_facts" "drain_within_prefix" "malformed_skipped" "drain_budget_stop" "drain_skipped"
           "group_atomic" "applied_frames_monotone" "drain_exact" "schedule_on_time"))
 
-  ;; The required theorems (layout, access, work) of the four checked-in Wave 1 certified kernels.
+  ;; The required theorems (layout, access, work) of the six checked-in Wave 1/2 certified kernels.
   (def cert-required-kernel-theorems () -> (list str) (ce/wave1-required-kernel-theorems))
 
-  ;; The theorem sections of the four checked-in Wave 1 certified kernels (`adsp_w1_gain_mix`,
-  ;; `adsp_w1_biquad8`, `adsp_w2_svf16`, and `adsp_w1_delay`), each declaring `<k>_layout_ok`,
-  ;; `<k>_access_in_bounds`, and `<k>_work_bound`.
+  ;; The theorem sections of the six checked-in Wave 1/2 certified kernels (`adsp_w1_gain_mix`,
+  ;; `adsp_w1_biquad8`, `adsp_w2_svf16`, `adsp_w1_delay`, `adsp_w3_synth64`, and `adsp_w6_comp_lim`),
+  ;; each declaring `<k>_layout_ok`, `<k>_access_in_bounds`, and `<k>_work_bound`.
   (def cert-kernel-sections () -> (list str) (ce/wave1-kernel-sections))
 
   ;; The generated-file banner that heads the rendered certificate.
