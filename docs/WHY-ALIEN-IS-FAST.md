@@ -207,7 +207,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **60.5k ops/s** ML-KEM-768 encap (**2.54x** OpenSSL, **4.73x** Go).
   - ML-DSA-65 verify: **16.5k ops/s** (**3.46x** OpenSSL, **3.83x** Go).
   - BMI2 (`mulx`) + ADX (`adcx`/`adox`) ECC field leaves: **53.3k ops/s** Ed25519 sign (**2.53x** OpenSSL) and **1.02x-1.22x** P-256 & X25519.
-  - Register-resident AVX-512F Argon2id keeping the full 1,024-byte block in `zmm0..zmm15` via in-register `vshufi64x2` transposes: **3.18x** faster than OpenSSL 3.5.9 in AlienKey (`23.06` vs `73.38 ms`) and **11.0x** faster Wasm32 unlock (`119.55 ms`).
+  - Register-resident AVX-512F Argon2id keeping the full 1,024-byte block in `zmm0..zmm15` via in-register `vshufi64x2` transposes: **2.35x** faster than OpenSSL 3.5.9 in AlienKey (`16.83` vs `39.63 ms`) and **74.71 ms** Wasm32 unlock on Node 24.
 - **Scorecard & audit scope ([`bench/crypto/results.json`](../bench/crypto/results.json), [`CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)):**
   - Strictly faster than OpenSSL 3.5.9 across all 16 core workloads (**1.01x-3.46x**).
   - Faster than or at parity with Go 1.27.3 across all 15 Go-supported workloads (leading 14/15 up to **4.73x**; SHA-256 parity at **1,423** vs `1,428 MB/s`).
@@ -290,7 +290,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Zero-syscall decision kernels & Typed Alien-S subsystem leaves:**
   - HW-HAL leaves: beat C11 `-O3` on NVMe 4K QD1 (**38.2 ns**, **1.15x**) and ACPI walk (**0.26 us**, **1.19x**).
   - AlienFS: hot 4 KiB reads (**80.6 ns**, **7.78x** SQLite3 `:memory:`), opaque O(1) `ReadView` pins (**147.7 ns**, **7.56x** SQLite3 WAL), authorized tag queries (**1.74 us**, **1.06x** SQLite3), and durable O(1) CoW snapshots (**3.87 us**, **12.12x** SQLite3 100-row copy).
-  - AlienKey: **3.18x** faster Argon2id and **2.12x** faster GCM-SIV than OpenSSL 3.5.9; **134.7 KiB** gz9 zero-import `vaultd.wasm`.
+  - AlienKey: **2.35x** faster Argon2id, **2.83x** faster GCM-SIV (beating OpenSSL GCM), **1.66x** faster v2 sync, and **1.03x** faster Passkeys vs OpenSSL 3.5.9; **125.4 KiB** gz9 zero-import `vaultd.wasm`.
   - Desktop: 10% damage blit **14.0 us** native p50 / **14.5 us** Wasm32 p50 (**14.75 us** Wasm32 p99 = **8.66x** tighter than V8 JS).
   - Desktop commit & decode: bitwise-fold `Root6` **23 ns** native / **19.9 ns** Wasm32; zero-alloc `Compact48` **11.6 us**.
 
