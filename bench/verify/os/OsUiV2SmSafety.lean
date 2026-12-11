@@ -137,7 +137,8 @@ private theorem inFix61_of_bounds {n : Int} (h1 : -1000000000000000 <= n) (h2 : 
   unfold inFix61; omega
 
 -- ===========================================================================
--- Section 1: V2-T1 (WM 2.0 Snap/Geometry/Ingress/Fence) — 14 public theorems
+-- Section 1: V2-T1 (Titlebar Strip Non-Overlap & Resize-Only), V2-T2 (Snap
+-- Disjointness & Narrow Fallback), and V2-T3 (Pointer Fence & Independence)
 -- ===========================================================================
 
 private theorem wm_geom_extract
@@ -558,8 +559,74 @@ theorem v2_t1_wm_grab_secure_or_locked_denied
     . exact absurd h2 hne
     . exact absurd h3 hne
 
+/-- V2-T2.1: Canonical wide viewport (1280x800, strip=32, title=28, dock=48) admits LEFT, RIGHT, and MAX snap tiles. -/
+theorem v2_t2_wm_snap_wide_canonical_admitted :
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed 1280 800 32 28 48 1 4 64 634 684 = true /\
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed 1280 800 32 28 48 2 642 64 634 684 = true /\
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed 1280 800 32 28 48 3 0 60 1280 692 = true := by
+  decide
+
+/-- V2-T2.2: Canonical narrow viewport (600x400, strip=32, title=28, dock=48) admits fallback MAX rect for modes 1..3. -/
+theorem v2_t2_wm_snap_narrow_canonical_admitted :
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed 600 400 32 28 48 1 0 60 600 292 = true /\
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed 600 400 32 28 48 2 0 60 600 292 = true /\
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed 600 400 32 28 48 3 0 60 600 292 = true := by
+  decide
+
+/-- V2-T2.3: Subminimum viewports (fb_w < 320 or work_h < 120) deny every snap rectangle. -/
+theorem v2_t2_wm_snap_subminimum_viewport_denied
+    (fb_w fb_h strip_h title_h dock_h snap_mode rx ry rw rh : Int)
+    (hfbw : inFix61 fb_w) (hfbh : inFix61 fb_h) (hsh : inFix61 strip_h)
+    (hth : inFix61 title_h) (hdh : inFix61 dock_h) (hsm : inFix61 snap_mode)
+    (hrx : inFix61 rx) (hry : inFix61 ry) (hrw : inFix61 rw) (hrh : inFix61 rh)
+    (hsub : fb_w < 320 \/ fb_h - (strip_h + title_h) - dock_h < 120) :
+    os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed fb_w fb_h strip_h title_h dock_h
+      snap_mode rx ry rw rh = false := by
+  cases hres : os_ui_v2_sm_os_ui_v2_wm_snap_rect_ok_typed fb_w fb_h strip_h title_h dock_h
+                 snap_mode rx ry rw rh
+  . rfl
+  . have he := wm_snap_extract hfbw hfbh hsh hth hdh hsm hrx hry hrw hrh hres
+    omega
+
+/-- V2-T3.1: Retiring contact A denies contact A while leaving a distinct live contact B admissible. -/
+theorem v2_t3_wm_grab_two_contact_retirement :
+    os_ui_v2_sm_os_ui_v2_wm_grab_live_ok_typed 1 10 10 9 1 1 1 0 0 5 5 2 2 3 3 7 7 0 0 0 = false /\
+    os_ui_v2_sm_os_ui_v2_wm_grab_live_ok_typed 1 11 11 9 0 2 2 0 0 5 5 2 2 3 3 7 7 0 0 0 = true := by
+  decide
+
+/-- V2-T3.2: Bumping input-only ptr_fence_gen leaves clipboard grant mint, clipboard read, and install commit invariant
+    (those three kernels bind strictly to V1 session_fence_gen and do not depend on ptr_fence_gen). -/
+theorem v2_t3_ptr_fence_gen_independent_of_clip_and_install
+    (ptr_fgen_before ptr_fgen_after : Int)
+    (ul sm fr q tcb occ unc act r18 unused pseq lseq psd lsd psg lsg pdd ldd pdg ldg
+     pmf lfep pdep ldep psfg lsfg now_ms
+     ch cd cg fd fg rmode loc_occ lod log_gen cocc sdom cseq gpres gused gboot lboot
+     gseq gsdom gddom gdgen gfep gdep gsfg giss gdead shwm sfhwm seff dhwm dfhwm dceil
+     sst sop rop sdom_i rdom_i dbok lflr svn smw isupd rupd odlive : Int) :
+    (let _ := ptr_fgen_before
+     os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed ul sm fr q tcb occ unc act r18 unused
+       pseq lseq psd lsd psg lsg pdd ldd pdg ldg pmf lfep pdep ldep psfg lsfg now_ms) =
+    (let _ := ptr_fgen_after
+     os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed ul sm fr q tcb occ unc act r18 unused
+       pseq lseq psd lsd psg lsg pdd ldd pdg ldg pmf lfep pdep ldep psfg lsfg now_ms) /\
+    (let _ := ptr_fgen_before
+     os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg rmode loc_occ lod log_gen
+       cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+       gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil) =
+    (let _ := ptr_fgen_after
+     os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg rmode loc_occ lod log_gen
+       cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+       gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil) /\
+    (let _ := ptr_fgen_before
+     os_ui_v2_sm_os_ui_v2_install_commit_ok_typed ul fr q sst r18 unused act sop rop sdom_i rdom_i
+       dbok psfg lsfg lflr svn smw isupd rupd odlive) =
+    (let _ := ptr_fgen_after
+     os_ui_v2_sm_os_ui_v2_install_commit_ok_typed ul fr q sst r18 unused act sop rop sdom_i rdom_i
+       dbok psfg lsfg lflr svn smw isupd rupd odlive) := by
+  exact ⟨rfl, rfl, rfl⟩
+
 -- ===========================================================================
--- Section 2: V2-T2 (Capability Clipboard Isolation & SYSTGT-CLIPBOARD = 8) — 12 public theorems
+-- Section 2: V2-T4 (CLIP-CAP Clipboard Mode Separation, Isolation & SYSTGT-CLIPBOARD = 8)
 -- ===========================================================================
 
 /-- V2-T2.1: Clipboard eligibility admits strictly HOLDER-APP (3) and canonical domains {3,4,5,6}. -/
@@ -683,8 +750,24 @@ theorem v2_t2_clip_grant_mint_session_fence_bound
   . rfl
   . unfold os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed at hres
     simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hps, aFxWrap_of_inFix61 hls] at hres
-    rcases hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hfeq, _⟩
+    rcases hres with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hfeq, _⟩
     exact absurd hfeq hne
+
+/-- V2-T4.13: Clipboard grant mint requires live_fep < V2_MAX_ID_VAL so live_fep + 1 never overflows 52-bit IDs. -/
+theorem v2_t4_clip_grant_mint_fep_headroom
+    (ul sm fr q tcb occ unc act r18 unused pseq lseq psd lsd psg lsg pdd ldd pdg ldg
+     pmf lfep pdep ldep psfg lsfg now_ms : Int)
+    (hlfep : inFix61 lfep)
+    (hok : os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed ul sm fr q tcb occ unc act r18 unused
+             pseq lseq psd lsd psg lsg pdd ldd pdg ldg pmf lfep pdep ldep psfg lsfg now_ms = true) :
+    1 <= lfep /\ lfep < 4503599627370495 := by
+  unfold os_ui_v2_sm_os_ui_v2_clip_grant_mint_ok_typed at hok
+  simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hlfep] at hok
+  have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
+  rw [wm] at hok
+  rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hlf, _, hlt, _⟩
+  have hid := (v2_id_iff hlfep).1 hlf
+  exact ⟨hid.1, hlt⟩
 
 /-- V2-T2.9: Clipboard grant mint is denied whenever clip_occupied != 1. -/
 theorem v2_t2_clip_grant_mint_unoccupied_denied
@@ -757,8 +840,364 @@ theorem v2_t2_clip_read_grant_single_use_and_live
   have w1 : aFxWrap 1 = 1 := rfl
   rw [w0, w1] at hmode
   rcases hmode with ⟨hco, _, _, hgp, hgu, _, _, hgb, _, hgs, _, hgdd_eq, _, hgdg_eq,
-                     _, _, _, _, _, _, _, _, hgsf, _, _, _, hle1, hle2, _⟩
+                     _, _, _, _, _, _, _, _, hgsf, _, _, _, hle1, hle2, _, _⟩
   exact ⟨hco, hgp, hgu, hgb, hgs, hgdd_eq, hgdg_eq, hgsf, hle1, hle2⟩
+
+/-- V2-T4.14: Cross-domain clipboard grant read (mode 1) enforces bounded grant TTL (gdead - giss <= 15000). -/
+theorem v2_t4_clip_read_grant_ttl_bounded
+    (ul sm fr q ch cd cg fd fg loc_occ lod log_gen cocc sdom cseq gpres gused gboot lboot
+     gseq gsdom gddom gdgen gfep lfep gdep ldep gsfg lsfg giss gdead now_ms shwm sfhwm seff
+     dhwm dfhwm dceil : Int)
+    (hgiss : inFix61 giss) (hgdead : inFix61 gdead) (hnow : inFix61 now_ms)
+    (hok : os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 1 loc_occ lod log_gen
+             cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+             gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil = true) :
+    giss <= now_ms /\ now_ms <= gdead /\ gdead - giss <= 15000 := by
+  unfold os_ui_v2_sm_os_ui_v2_clip_read_ok_typed at hok
+  simp only [dite_bool_true_iff] at hok
+  rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, hmode⟩
+  have hne : aFxWrap 1 ≠ aFxWrap 0 := by decide
+  rw [dite_eq_right hne] at hmode
+  have h1 : True := trivial
+  rw [dite_eq_left h1] at hmode
+  simp only [dite_bool_true_iff] at hmode
+  rcases hmode with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+                     hgi_ts, hgd_ts, _, hle1, hle2, httl, _⟩
+  have hgi := (v2_ts_iff hgiss).1 hgi_ts
+  have hgd := (v2_ts_iff hgdead).1 hgd_ts
+  have hdiff61 : inFix61 (gdead - giss) := by unfold inFix61; omega
+  rw [aFxWrap_of_inFix61 hgiss, aFxWrap_of_inFix61 hnow] at hle1
+  rw [aFxWrap_of_inFix61 hnow, aFxWrap_of_inFix61 hgdead] at hle2
+  rw [aFxSubInt_of_inFix61 hgdead hgiss hdiff61, aFxWrap_of_inFix61 hdiff61] at httl
+  have w15 : aFxWrap 15000 = 15000 := rfl
+  rw [w15] at httl
+  exact ⟨hle1, hle2, httl⟩
+
+/-- V2-T4.15: Mode-0 (CLIP-MODE-LOCAL) clipboard read is completely invariant to shared ledger and grant state. -/
+theorem v2_t4_clip_read_mode0_noninterference
+    (ul sm fr q ch cd cg fd fg loc_occ lod log_gen
+     cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+     gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil
+     cocc' sdom' cseq' gpres' gused' gboot' lboot' gseq' gsdom' gddom' gdgen' gfep' lfep' gdep' ldep'
+     gsfg' lsfg' giss' gdead' now_ms' shwm' sfhwm' seff' dhwm' dfhwm' dceil' : Int) :
+    os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 0 loc_occ lod log_gen
+      cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+      gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil =
+    os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 0 loc_occ lod log_gen
+      cocc' sdom' cseq' gpres' gused' gboot' lboot' gseq' gsdom' gddom' gdgen' gfep' lfep' gdep' ldep'
+      gsfg' lsfg' giss' gdead' now_ms' shwm' sfhwm' seff' dhwm' dfhwm' dceil' := by
+  unfold os_ui_v2_sm_os_ui_v2_clip_read_ok_typed
+  simp only [dite_eq_left trivial]
+
+/-- V2-T4.16: Mode-1 clipboard grant read fails closed on burned grant (grant_used = 1) or focus-epoch mismatch. -/
+theorem v2_t4_clip_read_grant_burn_and_focus_invalidation
+    (ul sm fr q ch cd cg fd fg loc_occ lod log_gen cocc sdom cseq gpres gused gboot lboot
+     gseq gsdom gddom gdgen gfep lfep gdep ldep gsfg lsfg giss gdead now_ms shwm sfhwm seff
+     dhwm dfhwm dceil : Int)
+    (hgused : inFix61 gused) (hgfep : inFix61 gfep) (hlfep : inFix61 lfep)
+    (hbad : gused = 1 \/ gfep ≠ lfep) :
+    os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 1 loc_occ lod log_gen
+      cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+      gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil = false := by
+  cases hres : os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 1 loc_occ lod log_gen
+                 cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+                 gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil
+  . rfl
+  . unfold os_ui_v2_sm_os_ui_v2_clip_read_ok_typed at hres
+    simp only [dite_bool_true_iff] at hres
+    rcases hres with ⟨_, _, _, _, _, _, _, _, _, _, hmode⟩
+    have hne : aFxWrap 1 ≠ aFxWrap 0 := by decide
+    rw [dite_eq_right hne] at hmode
+    rw [dite_eq_left trivial] at hmode
+    simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hgused, aFxWrap_of_inFix61 hgfep,
+               aFxWrap_of_inFix61 hlfep] at hmode
+    have w0 : aFxWrap 0 = 0 := rfl
+    rw [w0] at hmode
+    rcases hmode with ⟨_, _, _, _, hgu0, _, _, _, _, _, _, _, _, _, _, _, hfeq, _⟩
+    rcases hbad with h1 | hne2
+    . omega
+    . exact absurd hfeq hne2
+
+/-- V2-T4.17: Mode-1 clipboard grant read binds all grant fields (boot, seq, src, dst, gen, focus_ep, display_ep, sess_fgen, TTL). -/
+theorem v2_t4_clip_read_grant_full_binding
+    (ul sm fr q ch cd cg fd fg loc_occ lod log_gen cocc sdom cseq gpres gused gboot lboot
+     gseq gsdom gddom gdgen gfep lfep gdep ldep gsfg lsfg giss gdead now_ms shwm sfhwm seff
+     dhwm dfhwm dceil : Int)
+    (hcd : inFix61 cd) (hcg : inFix61 cg) (hcocc : inFix61 cocc) (hsdom : inFix61 sdom)
+    (hgpres : inFix61 gpres) (hgused : inFix61 gused) (hgboot : inFix61 gboot) (hlboot : inFix61 lboot)
+    (hgseq : inFix61 gseq) (hcseq : inFix61 cseq) (hgsdom : inFix61 gsdom)
+    (hgdd : inFix61 gddom) (hgdg : inFix61 gdgen) (hgfep : inFix61 gfep) (hlfep : inFix61 lfep)
+    (hgdep : inFix61 gdep) (hldep : inFix61 ldep) (hgsfg : inFix61 gsfg) (hlsfg : inFix61 lsfg)
+    (hgiss : inFix61 giss) (hgdead : inFix61 gdead) (hnow : inFix61 now_ms)
+    (hok : os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 1 loc_occ lod log_gen
+             cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+             gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil = true) :
+    cocc = 1 /\ gpres = 1 /\ gused = 0 /\ gboot = lboot /\ gseq = cseq /\ gsdom = sdom /\
+    gddom = cd /\ gdgen = cg /\ gfep = lfep /\ gdep = ldep /\ gsfg = lsfg /\
+    giss <= now_ms /\ now_ms <= gdead /\ gdead - giss <= 15000 := by
+  have httl := v2_t4_clip_read_grant_ttl_bounded ul sm fr q ch cd cg fd fg loc_occ lod log_gen
+                 cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+                 gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil hgiss hgdead hnow hok
+  unfold os_ui_v2_sm_os_ui_v2_clip_read_ok_typed at hok
+  simp only [dite_bool_true_iff] at hok
+  rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, hmode⟩
+  have hne : aFxWrap 1 ≠ aFxWrap 0 := by decide
+  rw [dite_eq_right hne] at hmode
+  rw [dite_eq_left trivial] at hmode
+  simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hcocc, aFxWrap_of_inFix61 hgpres,
+             aFxWrap_of_inFix61 hgused, aFxWrap_of_inFix61 hgboot, aFxWrap_of_inFix61 hlboot,
+             aFxWrap_of_inFix61 hgseq, aFxWrap_of_inFix61 hcseq, aFxWrap_of_inFix61 hgsdom,
+             aFxWrap_of_inFix61 hsdom, aFxWrap_of_inFix61 hgdd, aFxWrap_of_inFix61 hcd,
+             aFxWrap_of_inFix61 hgdg, aFxWrap_of_inFix61 hcg, aFxWrap_of_inFix61 hgfep,
+             aFxWrap_of_inFix61 hlfep, aFxWrap_of_inFix61 hgdep, aFxWrap_of_inFix61 hldep,
+             aFxWrap_of_inFix61 hgsfg, aFxWrap_of_inFix61 hlsfg] at hmode
+  have w0 : aFxWrap 0 = 0 := rfl
+  have w1 : aFxWrap 1 = 1 := rfl
+  rw [w0, w1] at hmode
+  rcases hmode with ⟨hco, _, _, hgp, hgu, _, _, hgb, _, hgs, hgsd, hgdd_eq, _, hgdg_eq,
+                     _, _, hgf, _, _, hgd, _, _, hgsf, _⟩
+  exact ⟨hco, hgp, hgu, hgb, hgs, hgsd, hgdd_eq, hgdg_eq, hgf, hgd, hgsf, httl.1, httl.2.1, httl.2.2⟩
+
+private theorem aFxAndInt_small {a b : Int}
+    (ha0 : 0 <= a) (ha : a <= 63) (hb0 : 0 <= b) (hb : b <= 63) :
+    aFxAndInt a b = ((a.toNat &&& b.toNat : Nat) : Int) := by
+  unfold aFxAndInt aFxModVal
+  have hea : Int.emod a 2305843009213693952 = a := Int.emod_eq_of_lt ha0 (by omega)
+  have heb : Int.emod b 2305843009213693952 = b := Int.emod_eq_of_lt hb0 (by omega)
+  rw [hea, heb]
+  have hle : a.toNat &&& b.toNat <= 63 := by
+    have : a.toNat &&& b.toNat <= a.toNat := Nat.and_le_left
+    omega
+  change aFxWrap ((a.toNat &&& b.toNat : Nat) : Int) = ((a.toNat &&& b.toNat : Nat) : Int)
+  apply aFxWrap_of_inFix61
+  unfold inFix61; omega
+
+private theorem bit6_implies_bit2_and_bit4 {a b : Nat}
+    (ha : a <= 63) (hb : b <= 63) (h : ((a &&& b) &&& 6) = 6) :
+    (a &&& 2) = 2 /\ (b &&& 2) = 2 /\ (a &&& 4) = 4 /\ (b &&& 4) = 4 := by
+  have hall : ∀ x < 64, ∀ y < 64, ((x &&& y) &&& 6) = 6 ->
+      (x &&& 2) = 2 /\ (y &&& 2) = 2 /\ (x &&& 4) = 4 /\ (y &&& 4) = 4 := by decide
+  exact hall a (by omega) b (by omega) h
+
+/-- V2-T4.18: Clipboard write admission implies OsAccessExtracted.os_acc_sink_gate_ok_typed for both SINK-UI-RENDER (2) and SINK-IPC-CLIP (4). -/
+theorem v2_t4_clip_write_implies_access_sink_gates
+    (ul sm fr q ch cd cg fd fg gok plen scap shwm sfhwm csk sceil : Int)
+    (hhwm : inFix61 shwm) (hfhwm : inFix61 sfhwm) (hcsk : inFix61 csk) (hsceil : inFix61 sceil)
+    (hok : os_ui_v2_sm_os_ui_v2_clip_write_ok_typed ul sm fr q ch cd cg fd fg gok plen scap
+             shwm sfhwm csk sceil = true) :
+    os_acc_sink_gate_ok_typed csk shwm sfhwm sceil 2 = true /\
+    os_acc_sink_gate_ok_typed csk shwm sfhwm sceil 4 = true := by
+  unfold os_ui_v2_sm_os_ui_v2_clip_write_ok_typed at hok
+  simp only [dite_bool_true_iff] at hok
+  rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, hh1, hh2, hlt3, hlt2, hc1, hs1, h6⟩
+  have hsh := (v2_in_iff hhwm (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hh1
+  have hsf := (v2_in_iff hfhwm (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hh2
+  have hcs := (v2_in_iff hcsk (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hc1
+  have hsc := (v2_in_iff hsceil (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hs1
+  rw [aFxWrap_of_inFix61 hhwm] at hlt3
+  rw [aFxWrap_of_inFix61 hfhwm] at hlt2
+  have w0 : aFxWrap 0 = 0 := rfl
+  have w1 : aFxWrap 1 = 1 := rfl
+  have w2 : aFxWrap 2 = 2 := rfl
+  have w3 : aFxWrap 3 = 3 := rfl
+  have w4 : aFxWrap 4 = 4 := rfl
+  have w6 : aFxWrap 6 = 6 := rfl
+  have w8 : aFxWrap 8 = 8 := rfl
+  have w16 : aFxWrap 16 = 16 := rfl
+  have w32 : aFxWrap 32 = 32 := rfl
+  have w63 : aFxWrap 63 = 63 := rfl
+  rw [w3] at hlt3; rw [w2] at hlt2
+  have hcs_ab : 0 <= aFxAndInt csk sceil /\ aFxAndInt csk sceil <= 63 := by
+    rw [aFxAndInt_small hcs.1 hcs.2 hsc.1 hsc.2]
+    have : csk.toNat &&& sceil.toNat <= csk.toNat := Nat.and_le_left
+    omega
+  have h6_val : aFxAndInt (aFxAndInt csk sceil) 6 = (((csk.toNat &&& sceil.toNat) &&& 6 : Nat) : Int) := by
+    rw [aFxAndInt_small hcs_ab.1 hcs_ab.2 (by omega) (by omega),
+        aFxAndInt_small hcs.1 hcs.2 hsc.1 hsc.2]
+    rfl
+  rw [h6_val] at h6
+  have h6_in61 : inFix61 (((csk.toNat &&& sceil.toNat) &&& 6 : Nat) : Int) := by
+    have : (csk.toNat &&& sceil.toNat) &&& 6 <= 6 := Nat.and_le_right
+    unfold inFix61; omega
+  rw [aFxWrap_of_inFix61 h6_in61, w6, decide_eq_true_eq] at h6
+  have h6nat : ((csk.toNat &&& sceil.toNat) &&& 6) = 6 := by omega
+  have hbits := bit6_implies_bit2_and_bit4 (by omega) (by omega) h6nat
+  have ha2 : aFxAndInt csk 2 = 2 := by
+    rw [aFxAndInt_small hcs.1 hcs.2 (by omega) (by omega)]; exact_mod_cast hbits.1
+  have hb2 : aFxAndInt sceil 2 = 2 := by
+    rw [aFxAndInt_small hsc.1 hsc.2 (by omega) (by omega)]; exact_mod_cast hbits.2.1
+  have ha4 : aFxAndInt csk 4 = 4 := by
+    rw [aFxAndInt_small hcs.1 hcs.2 (by omega) (by omega)]; exact_mod_cast hbits.2.2.1
+  have hb4 : aFxAndInt sceil 4 = 4 := by
+    rw [aFxAndInt_small hsc.1 hsc.2 (by omega) (by omega)]; exact_mod_cast hbits.2.2.2
+  constructor
+  . unfold os_acc_sink_gate_ok_typed
+    rw [ha2, hb2]
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+               decide_eq_false_iff_not, aFxWrap_of_inFix61 hcsk, aFxWrap_of_inFix61 hsceil,
+               aFxWrap_of_inFix61 hhwm, aFxWrap_of_inFix61 hfhwm,
+               w0, w1, w2, w3, w4, w8, w16, w32, w63]
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨Or.inl (Or.inl (Or.inl (Or.inl (Or.inr trivial)))), hcs.1⟩, hcs.2⟩,
+                      hsc.1⟩, hsc.2⟩, hsh.1⟩, hsh.2⟩, hsf.1⟩, hsf.2⟩, trivial⟩, trivial⟩,
+            Or.inl ⟨hlt3, hlt2⟩⟩, Or.inr (by omega)⟩
+  . unfold os_acc_sink_gate_ok_typed
+    rw [ha4, hb4]
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+               decide_eq_false_iff_not, aFxWrap_of_inFix61 hcsk, aFxWrap_of_inFix61 hsceil,
+               aFxWrap_of_inFix61 hhwm, aFxWrap_of_inFix61 hfhwm,
+               w0, w1, w2, w3, w4, w8, w16, w32, w63]
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨Or.inl (Or.inl (Or.inl (Or.inr trivial))), hcs.1⟩, hcs.2⟩,
+                      hsc.1⟩, hsc.2⟩, hsh.1⟩, hsh.2⟩, hsf.1⟩, hsf.2⟩, trivial⟩, trivial⟩,
+            Or.inl ⟨hlt3, hlt2⟩⟩, Or.inr (by omega)⟩
+
+/-- V2-T4.19: Mode-1 clipboard grant read implies OsAccessExtracted.os_acc_sink_gate_ok_typed for sinks 2 and 4. -/
+theorem v2_t4_clip_read_grant_implies_access_sink_gates
+    (ul sm fr q ch cd cg fd fg loc_occ lod log_gen cocc sdom cseq gpres gused gboot lboot
+     gseq gsdom gddom gdgen gfep lfep gdep ldep gsfg lsfg giss gdead now_ms shwm sfhwm seff
+     dhwm dfhwm dceil : Int)
+    (hhwm : inFix61 shwm) (hfhwm : inFix61 sfhwm) (hseff : inFix61 seff)
+    (hok : os_ui_v2_sm_os_ui_v2_clip_read_ok_typed ul sm fr q ch cd cg fd fg 1 loc_occ lod log_gen
+             cocc sdom cseq gpres gused gboot lboot gseq gsdom gddom gdgen gfep lfep gdep ldep
+             gsfg lsfg giss gdead now_ms shwm sfhwm seff dhwm dfhwm dceil = true) :
+    os_acc_sink_gate_ok_typed seff shwm sfhwm seff 2 = true /\
+    os_acc_sink_gate_ok_typed seff shwm sfhwm seff 4 = true := by
+  unfold os_ui_v2_sm_os_ui_v2_clip_read_ok_typed at hok
+  simp only [dite_bool_true_iff] at hok
+  rcases hok with ⟨_, _, _, _, _, _, _, _, _, _, hmode⟩
+  have hne : aFxWrap 1 ≠ aFxWrap 0 := by decide
+  rw [dite_eq_right hne, dite_eq_left trivial] at hmode
+  simp only [dite_bool_true_iff] at hmode
+  rcases hmode with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+                     _, _, _, _, _, _, hh1, hh2, hlt3, hlt2, hse1, hse6, _⟩
+  have hsh := (v2_in_iff hhwm (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hh1
+  have hsf := (v2_in_iff hfhwm (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hh2
+  have hse := (v2_in_iff hseff (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hse1
+  rw [aFxWrap_of_inFix61 hhwm] at hlt3
+  rw [aFxWrap_of_inFix61 hfhwm] at hlt2
+  have w0 : aFxWrap 0 = 0 := rfl
+  have w1 : aFxWrap 1 = 1 := rfl
+  have w2 : aFxWrap 2 = 2 := rfl
+  have w3 : aFxWrap 3 = 3 := rfl
+  have w4 : aFxWrap 4 = 4 := rfl
+  have w6 : aFxWrap 6 = 6 := rfl
+  have w8 : aFxWrap 8 = 8 := rfl
+  have w16 : aFxWrap 16 = 16 := rfl
+  have w32 : aFxWrap 32 = 32 := rfl
+  have w63 : aFxWrap 63 = 63 := rfl
+  rw [w3] at hlt3; rw [w2] at hlt2
+  have h6_val : aFxAndInt seff 6 = ((seff.toNat &&& 6 : Nat) : Int) := by
+    rw [aFxAndInt_small hse.1 hse.2 (by omega) (by omega)]; rfl
+  rw [h6_val] at hse6
+  have h6_in61 : inFix61 ((seff.toNat &&& 6 : Nat) : Int) := by
+    have : seff.toNat &&& 6 <= 6 := Nat.and_le_right
+    unfold inFix61; omega
+  rw [aFxWrap_of_inFix61 h6_in61, w6] at hse6
+  have h6nat : ((seff.toNat &&& seff.toNat) &&& 6) = 6 := by
+    rw [Nat.and_self]; omega
+  have hbits := bit6_implies_bit2_and_bit4 (by omega) (by omega) h6nat
+  have ha2 : aFxAndInt seff 2 = 2 := by
+    rw [aFxAndInt_small hse.1 hse.2 (by omega) (by omega)]; exact_mod_cast hbits.1
+  have ha4 : aFxAndInt seff 4 = 4 := by
+    rw [aFxAndInt_small hse.1 hse.2 (by omega) (by omega)]; exact_mod_cast hbits.2.2.1
+  constructor
+  . unfold os_acc_sink_gate_ok_typed
+    rw [ha2]
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+               decide_eq_false_iff_not, aFxWrap_of_inFix61 hseff, aFxWrap_of_inFix61 hhwm,
+               aFxWrap_of_inFix61 hfhwm, w0, w1, w2, w3, w4, w8, w16, w32, w63]
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨Or.inl (Or.inl (Or.inl (Or.inl (Or.inr trivial)))), hse.1⟩, hse.2⟩,
+                      hse.1⟩, hse.2⟩, hsh.1⟩, hsh.2⟩, hsf.1⟩, hsf.2⟩, trivial⟩, trivial⟩,
+            Or.inl ⟨hlt3, hlt2⟩⟩, Or.inr (by omega)⟩
+  . unfold os_acc_sink_gate_ok_typed
+    rw [ha4]
+    simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+               decide_eq_false_iff_not, aFxWrap_of_inFix61 hseff, aFxWrap_of_inFix61 hhwm,
+               aFxWrap_of_inFix61 hfhwm, w0, w1, w2, w3, w4, w8, w16, w32, w63]
+    exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨Or.inl (Or.inl (Or.inl (Or.inr trivial))), hse.1⟩, hse.2⟩,
+                      hse.1⟩, hse.2⟩, hsh.1⟩, hsh.2⟩, hsf.1⟩, hsf.2⟩, trivial⟩, trivial⟩,
+            Or.inl ⟨hlt3, hlt2⟩⟩, Or.inr (by omega)⟩
+
+/-- V2-T4.20: Merging canonical CLIP-WRITE (6) custody via OsAccessExtracted.os_acc_hwm_recv_typed preserves SINK-UI-RENDER (2) and attenuates SINK-SHARE (16). -/
+theorem v2_t4_clip_hwm_recv_preserves_ui_and_attenuates_share
+    (dst_hwm dst_fhwm dst_sinks_ceil src_hwm src_fhwm src_sinks_ceil src_dom dst_dom : Int)
+    (hdh : 0 <= dst_hwm /\ dst_hwm <= 4) (hdf : 0 <= dst_fhwm /\ dst_fhwm <= 4)
+    (hdc : 0 <= dst_sinks_ceil /\ dst_sinks_ceil <= 63)
+    (hsh : 0 <= src_hwm /\ src_hwm <= 4) (hsf : 0 <= src_fhwm /\ src_fhwm <= 4)
+    (hsc : 0 <= src_sinks_ceil /\ src_sinks_ceil <= 63)
+    (hsd : 1 <= src_dom /\ src_dom <= 4503599627370495)
+    (hdd : 1 <= dst_dom /\ dst_dom <= 4503599627370495)
+    (hui : aFxAndInt (aFxAndInt dst_sinks_ceil (aFxAndInt 6 src_sinks_ceil)) 2 = 2) :
+    let src_eff := aFxAndInt 6 src_sinks_ceil
+    let merged := os_acc_hwm_recv_typed dst_hwm dst_fhwm dst_sinks_ceil src_hwm src_fhwm src_eff src_dom dst_dom
+    let merged_sinks := merged / 256
+    aFxAndInt merged_sinks 2 = 2 /\ aFxAndInt merged_sinks 16 = 0 := by
+  intro src_eff merged merged_sinks
+  have hse_eq : src_eff = ((6 &&& src_sinks_ceil.toNat : Nat) : Int) := by
+    dsimp only [src_eff]; exact aFxAndInt_small (by omega) (by omega) hsc.1 hsc.2
+  have hse_le : 0 <= src_eff /\ src_eff <= 6 := by
+    rw [hse_eq]
+    have : 6 &&& src_sinks_ceil.toNat <= 6 := Nat.and_le_left
+    omega
+  have hdh61 : inFix61 dst_hwm := by unfold inFix61; omega
+  have hdf61 : inFix61 dst_fhwm := by unfold inFix61; omega
+  have hdc61 : inFix61 dst_sinks_ceil := by unfold inFix61; omega
+  have hsh61 : inFix61 src_hwm := by unfold inFix61; omega
+  have hsf61 : inFix61 src_fhwm := by unfold inFix61; omega
+  have hse61 : inFix61 src_eff := by unfold inFix61; omega
+  have hsd61 : inFix61 src_dom := by unfold inFix61; omega
+  have hdd61 : inFix61 dst_dom := by unfold inFix61; omega
+  have hns_eq : aFxAndInt dst_sinks_ceil src_eff = ((dst_sinks_ceil.toNat &&& src_eff.toNat : Nat) : Int) :=
+    aFxAndInt_small hdc.1 hdc.2 hse_le.1 (by omega)
+  have hns_le : 0 <= aFxAndInt dst_sinks_ceil src_eff /\ aFxAndInt dst_sinks_ceil src_eff <= 6 := by
+    rw [hns_eq]
+    have : dst_sinks_ceil.toNat &&& src_eff.toNat <= src_eff.toNat := Nat.and_le_right
+    omega
+  have hmerged_sinks : merged_sinks = aFxAndInt dst_sinks_ceil src_eff := by
+    dsimp only [merged_sinks, merged]
+    unfold os_acc_hwm_recv_typed
+    have hguard : (!((((((((((((((((decide ((aFxWrap dst_hwm) >= (aFxWrap 0))) && (decide ((aFxWrap dst_hwm) <= (aFxWrap 4)))) && (decide ((aFxWrap dst_fhwm) >= (aFxWrap 0)))) && (decide ((aFxWrap dst_fhwm) <= (aFxWrap 4)))) && (decide ((aFxWrap dst_sinks_ceil) >= (aFxWrap 0)))) && (decide ((aFxWrap dst_sinks_ceil) <= (aFxWrap 63)))) && (decide ((aFxWrap src_hwm) >= (aFxWrap 0)))) && (decide ((aFxWrap src_hwm) <= (aFxWrap 4)))) && (decide ((aFxWrap src_fhwm) >= (aFxWrap 0)))) && (decide ((aFxWrap src_fhwm) <= (aFxWrap 4)))) && (decide ((aFxWrap src_eff) >= (aFxWrap 0)))) && (decide ((aFxWrap src_eff) <= (aFxWrap 63)))) && (decide ((aFxWrap src_dom) >= (aFxWrap 1)))) && (decide ((aFxWrap src_dom) <= (aFxWrap 4503599627370495)))) && (decide ((aFxWrap dst_dom) >= (aFxWrap 1)))) && (decide ((aFxWrap dst_dom) <= (aFxWrap 4503599627370495))))) = false := by
+      simp only [Bool.not_eq_false', Bool.and_eq_true, decide_eq_true_eq,
+                 aFxWrap_of_inFix61 hdh61, aFxWrap_of_inFix61 hdf61, aFxWrap_of_inFix61 hdc61,
+                 aFxWrap_of_inFix61 hsh61, aFxWrap_of_inFix61 hsf61, aFxWrap_of_inFix61 hse61,
+                 aFxWrap_of_inFix61 hsd61, aFxWrap_of_inFix61 hdd61]
+      have w0 : aFxWrap 0 = 0 := rfl
+      have w1 : aFxWrap 1 = 1 := rfl
+      have w4 : aFxWrap 4 = 4 := rfl
+      have w63 : aFxWrap 63 = 63 := rfl
+      have wm : aFxWrap 4503599627370495 = 4503599627370495 := rfl
+      rw [w0, w1, w4, w63, wm]; omega
+    rw [dite_eq_right (by rw [hguard]; decide)]
+    dsimp only
+    have hpack : ∀ (nh nf ns : Int), 0 <= nh -> nh <= 4 -> 0 <= nf -> nf <= 4 -> 0 <= ns -> ns <= 6 ->
+        aFxAddInt (aFxAddInt nh (aFxMulInt nf 16)) (aFxMulInt ns 256) / 256 = ns := by
+      intro nh nf ns hnh0 hnh4 hnf0 hnf4 hns0 hns6
+      have hmul_nf : aFxMulInt nf 16 = nf * 16 := by
+        unfold aFxMulInt
+        rw [aFxWrap_of_inFix61 (n := nf) (by unfold inFix61; omega),
+            aFxWrap_of_inFix61 (n := 16) (by unfold inFix61; omega),
+            aFxWrap_of_inFix61 (n := nf * 16) (by unfold inFix61; omega)]
+      have hmul_ns : aFxMulInt ns 256 = ns * 256 := by
+        unfold aFxMulInt
+        rw [aFxWrap_of_inFix61 (n := ns) (by unfold inFix61; omega),
+            aFxWrap_of_inFix61 (n := 256) (by unfold inFix61; omega),
+            aFxWrap_of_inFix61 (n := ns * 256) (by unfold inFix61; omega)]
+      rw [hmul_nf, hmul_ns,
+          aFxAddInt_of_inFix61 (a := nh) (b := nf * 16) (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega),
+          aFxAddInt_of_inFix61 (a := nh + nf * 16) (b := ns * 256) (by unfold inFix61; omega) (by unfold inFix61; omega) (by unfold inFix61; omega)]
+      omega
+    apply hpack
+    . split <;> omega
+    . split <;> omega
+    . split <;> (try split) <;> (try split) <;> omega
+    . split <;> (try split) <;> (try split) <;> omega
+    . exact hns_le.1
+    . exact hns_le.2
+  rw [hmerged_sinks]
+  refine ⟨hui, ?_⟩
+  rw [aFxAndInt_small hns_le.1 (by omega) (by omega) (by omega)]
+  have hzero_all : ∀ x < 7, (x &&& 16) = 0 := by decide
+  have hzero : (aFxAndInt dst_sinks_ceil src_eff).toNat &&& 16 = 0 := hzero_all _ (by omega)
+  exact_mod_cast hzero
 
 /-- V2-T2.12: Any clipboard read_mode outside {0, 1} fails closed. -/
 theorem v2_t2_clip_read_invalid_mode_denied
@@ -784,7 +1223,7 @@ theorem v2_t2_clip_read_invalid_mode_denied
     exact Bool.noConfusion hmode
 
 -- ===========================================================================
--- Section 3: V2-T3 (Store AOSA1/AOSPKG2 Hybrid Install Ceiling) — 12 public theorems
+-- Section 3: V2-T5 (Store AOSA1/AOSPKG2 Install Ceiling & Boot Roots 13/14/15 Refinement)
 -- ===========================================================================
 
 /-- V2-T3.1: Install ceiling requires verifying slot, TC-STORE (2), sig_policy=1, pub_present=0, and quorum. -/
@@ -1002,8 +1441,220 @@ theorem v2_t3_install_commit_dom_range_and_update_guard
   have hb := (v2_in_iff hsdom (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hsd
   exact ⟨hb.1, hb.2, hupd⟩
 
+/-- V2-T5.13: Fresh/reinstall (is_update = 0) refinement over extracted Boot Root 13 (tier=5, arch=4) & Root 15 (dom_alloc)
+    composed with os_ui_v2_install_ceiling_ok_typed, proving tier/arch masks, trust/sig/quorum, domain bounds, OS SVN, and full ceiling. -/
+theorem v2_t5_store_fresh_install_refines_boot_root13_and_root15
+    (ul fr q sst tc sp pub thr nst anc mh wh fpin tc1 svn flr smw hreq mm cm cs ms ulen
+     flen nlen ilen klen rlen msurf mfb dsink rdom odlive coll nallow nconf
+     npub thp hrow rst rcl pin peq rot msvn mos ossv tm em icl dom_hwm : Int)
+    (hsst : inFix61 sst) (htc : inFix61 tc) (hsp : inFix61 sp) (hpub : inFix61 pub)
+    (hthr : inFix61 thr) (hnst : inFix61 nst) (hhreq : inFix61 hreq) (hmm : inFix61 mm)
+    (hcm : inFix61 cm) (hcs : inFix61 cs) (hms : inFix61 ms) (hu : inFix61 ulen)
+    (hf : inFix61 flen) (hn : inFix61 nlen) (hi : inFix61 ilen) (hk : inFix61 klen)
+    (hr : inFix61 rlen) (hmsurf : inFix61 msurf) (hmfb : inFix61 mfb) (hdsink : inFix61 dsink)
+    (hrdom : inFix61 rdom) (hmos : inFix61 mos) (hossv : inFix61 ossv) (hdhwm : inFix61 dom_hwm)
+    (hceil : os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+               svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+               coll nallow nconf = true)
+    (hboot : os_boot_access_os_ba_install_admit_core_typed sp nst thr npub thp hrow rst rcl pin pub peq rot
+               svn flr msvn mos ossv 5 tm 4 em
+               (if os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                     svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+                     coll nallow nconf then 1 else 0)
+               tc icl = true)
+    (halloc : os_boot_access_os_ba_dom_alloc_ok_typed rdom dom_hwm = true) :
+    aFxAndInt tm 32 ≠ 0 /\ aFxAndInt 4 em = 4 /\ tc = 2 /\ sp = 1 /\ pub = 0 /\
+    (1 <= thr /\ thr <= nst) /\ (64 <= rdom /\ rdom <= 99 /\ rdom = dom_hwm + 1) /\
+    mos <= ossv /\
+    (hreq = 3 /\ mm = 0 /\ cm = 0 /\ cs = 0 /\ ms = 0 /\ ulen = 1 /\
+     flen = 0 /\ nlen = 0 /\ ilen = 0 /\ klen = 0 /\ rlen = 0 /\
+     (1 <= msurf /\ msurf <= 2) /\ (1 <= mfb /\ mfb <= 4096000) /\ dsink = 2) := by
+  have hts := v2_t3_install_ceiling_trust_and_sig_policy ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+                coll nallow nconf hsst htc hsp hpub hthr hnst hceil
+  have hmc := v2_t3_install_ceiling_zero_media_and_consent ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+                coll nallow nconf hhreq hmm hcm hcs hms hceil
+  have hfn := v2_t3_install_ceiling_zero_fs_net_ipc_ks_res ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+                coll nallow nconf hu hf hn hi hk hr hceil
+  have hdom := v2_t3_install_ceiling_dom_below_browser_sub ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                 svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+                 coll nallow nconf hrdom hceil
+  have hsf := v2_t3_install_ceiling_surface_and_frame_caps ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 0 odlive
+                coll nallow nconf hmsurf hmfb hdsink hceil
+  unfold os_boot_access_os_ba_install_admit_core_typed at hboot
+  simp only [dite_bool_true_iff] at hboot
+  have hsem := hboot.2
+  unfold os_boot_access_os_ba_install_sem_ok_typed at hsem
+  simp only [Bool.and_eq_true, decide_eq_true_eq, aFxWrap_of_inFix61 hthr, aFxWrap_of_inFix61 hnst,
+             aFxWrap_of_inFix61 hmos, aFxWrap_of_inFix61 hossv] at hsem
+  have himg := hsem.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1
+  have hthr1 : 1 <= thr := by
+    have h := hsem.1.1.1.1.1.1.1.1.1.1.1.1.1.1.1.2
+    have w1 : aFxWrap 1 = 1 := rfl
+    rw [w1] at h; omega
+  have hmos_le : mos <= ossv := hsem.1.2
+  unfold os_boot_access_os_ba_image_ok_typed at himg
+  simp only [dite_bool_true_iff] at himg
+  rcases himg with ⟨htier, harch⟩
+  unfold os_boot_access_os_ba_tier_in_mask_typed at htier
+  have htb5 : os_boot_access_os_ba_tier_bit_typed 5 = 32 := by decide
+  rw [htb5] at htier
+  simp only [dite_bool_true_iff, Bool.not_eq_true', decide_eq_false_iff_not] at htier
+  have htm32 : aFxAndInt tm 32 ≠ 0 := by
+    intro h0; apply htier.2; rw [h0]
+  unfold os_boot_access_os_ba_arch_ok_typed at harch
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at harch
+  have hem4 : aFxAndInt 4 em = 4 := by
+    have h4eq := harch.2
+    have hle : (Int.emod 4 aFxModVal).toNat &&& (Int.emod em aFxModVal).toNat <= 4 := by
+      have : (Int.emod 4 aFxModVal).toNat &&& (Int.emod em aFxModVal).toNat <= (Int.emod 4 aFxModVal).toNat := Nat.and_le_left
+      have h4m : (Int.emod 4 aFxModVal).toNat = 4 := by decide
+      omega
+    have heq_nat : aFxAndInt 4 em = (((Int.emod 4 aFxModVal).toNat &&& (Int.emod em aFxModVal).toNat : Nat) : Int) := by
+      unfold aFxAndInt
+      change aFxWrap (((Int.emod 4 aFxModVal).toNat &&& (Int.emod em aFxModVal).toNat : Nat) : Int) = _
+      apply aFxWrap_of_inFix61; unfold inFix61; omega
+    have hw_and : aFxWrap (aFxAndInt 4 em) = aFxAndInt 4 em := by
+      rw [heq_nat]; apply aFxWrap_of_inFix61; unfold inFix61; omega
+    have w4 : aFxWrap 4 = 4 := rfl
+    rw [hw_and, w4] at h4eq; exact h4eq
+  unfold os_boot_access_os_ba_dom_alloc_ok_typed at halloc
+  simp only [Bool.and_eq_true, decide_eq_true_eq, aFxWrap_of_inFix61 hrdom, aFxWrap_of_inFix61 hdhwm] at halloc
+  have h63 : aFxWrap 63 = 63 := rfl
+  have h1m : aFxWrap 1048574 = 1048574 := rfl
+  rw [h63, h1m] at halloc
+  have hadd1 : aFxAddInt dom_hwm 1 = dom_hwm + 1 :=
+    aFxAddInt_of_inFix61 hdhwm (inFix61_of_bounds (by omega) (by omega)) (by unfold inFix61; omega)
+  have heq_dom : rdom = dom_hwm + 1 := by
+    have h := halloc.2
+    rw [hadd1, aFxWrap_of_inFix61 (by unfold inFix61; omega)] at h; exact h
+  exact ⟨htm32, hem4, hts.2.1, hts.2.2.1, hts.2.2.2.1, ⟨hthr1, hts.2.2.2.2⟩,
+         ⟨hdom.1, hdom.2.1, heq_dom⟩, hmos_le,
+         ⟨hmc.1, hmc.2.1, hmc.2.2.1, hmc.2.2.2.1, hmc.2.2.2.2, hfn.1,
+          hfn.2.1, hfn.2.2.1, hfn.2.2.2.1, hfn.2.2.2.2.1, hfn.2.2.2.2.2,
+          ⟨hsf.1, hsf.2.1⟩, ⟨hsf.2.2.1, hsf.2.2.2.1⟩, hsf.2.2.2.2⟩⟩
+
+/-- V2-T5.14: Boot Root 13 rejects tier_mask = 64 (T3-HW only) for desktop Store tier_code = 5 (bit 32). -/
+theorem v2_t5_store_install_rejects_t3_hw_only_tier_mask
+    (sp nst thr npub thp hrow rst rcl pin pub peq rot svn flr msvn mos ossv ab em cok tc icl : Int) :
+    os_boot_access_os_ba_install_admit_core_typed sp nst thr npub thp hrow rst rcl pin pub peq rot
+      svn flr msvn mos ossv 5 64 ab em cok tc icl = false := by
+  unfold os_boot_access_os_ba_install_admit_core_typed
+  split
+  . unfold os_boot_access_os_ba_install_sem_ok_typed
+    have h0 : os_boot_access_os_ba_image_ok_typed 5 64 ab em = false := by
+      unfold os_boot_access_os_ba_image_ok_typed
+      have ht : os_boot_access_os_ba_tier_in_mask_typed 5 64 = false := by decide
+      rw [ht]; rfl
+    rw [h0]; rfl
+  . rfl
+
+/-- V2-T5.15: Update (is_update = 1) refinement over extracted Boot Root 13 composed with os_ui_v2_install_ceiling_ok_typed,
+    proving old_dom_live = 0, SVN monotonic/equal-hash rule, OS SVN floor, and full capability ceiling. -/
+theorem v2_t5_store_update_refines_boot_root13
+    (ul fr q sst tc sp pub thr nst anc mh wh fpin tc1 svn flr smw hreq mm cm cs ms ulen
+     flen nlen ilen klen rlen msurf mfb dsink rdom odlive coll nallow nconf
+     npub thp hrow rst rcl pin peq rot msvn mos ossv tm em icl : Int)
+    (hsvn : inFix61 svn) (hflr : inFix61 flr) (hsmw : inFix61 smw) (hod : inFix61 odlive)
+    (hhreq : inFix61 hreq) (hmm : inFix61 mm) (hcm : inFix61 cm) (hcs : inFix61 cs) (hms : inFix61 ms)
+    (hu : inFix61 ulen) (hf : inFix61 flen) (hn : inFix61 nlen) (hi : inFix61 ilen)
+    (hk : inFix61 klen) (hr : inFix61 rlen) (hmsurf : inFix61 msurf) (hmfb : inFix61 mfb)
+    (hdsink : inFix61 dsink) (hrdom : inFix61 rdom) (hmos : inFix61 mos) (hossv : inFix61 ossv)
+    (hceil : os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+               svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+               coll nallow nconf = true)
+    (hboot : os_boot_access_os_ba_install_admit_core_typed sp nst thr npub thp hrow rst rcl pin pub peq rot
+               svn flr msvn mos ossv 5 tm 4 em
+               (if os_ui_v2_sm_os_ui_v2_install_ceiling_ok_typed ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                     svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+                     coll nallow nconf then 1 else 0)
+               tc icl = true) :
+    odlive = 0 /\ (svn > flr \/ (svn = flr /\ smw = 1)) /\ mos <= ossv /\
+    (64 <= rdom /\ rdom <= 99) /\
+    (hreq = 3 /\ mm = 0 /\ cm = 0 /\ cs = 0 /\ ms = 0 /\ ulen = 1 /\
+     flen = 0 /\ nlen = 0 /\ ilen = 0 /\ klen = 0 /\ rlen = 0 /\
+     (1 <= msurf /\ msurf <= 2) /\ (1 <= mfb /\ mfb <= 4096000) /\ dsink = 2) := by
+  have hod0 := v2_t3_install_ceiling_update_requires_old_dom_dead ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                 svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom odlive
+                 coll nallow nconf hod hceil
+  have hmon := v2_t3_install_ceiling_anti_rollback_svn ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                 svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+                 coll nallow nconf hsvn hflr hsmw hceil
+  have hmc := v2_t3_install_ceiling_zero_media_and_consent ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+                coll nallow nconf hhreq hmm hcm hcs hms hceil
+  have hfn := v2_t3_install_ceiling_zero_fs_net_ipc_ks_res ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+                coll nallow nconf hu hf hn hi hk hr hceil
+  have hdom := v2_t3_install_ceiling_dom_below_browser_sub ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                 svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+                 coll nallow nconf hrdom hceil
+  have hsf := v2_t3_install_ceiling_surface_and_frame_caps ul fr q sst tc sp pub thr nst anc mh wh fpin tc1
+                svn flr smw hreq mm cm cs ms ulen flen nlen ilen klen rlen msurf mfb dsink rdom 1 odlive
+                coll nallow nconf hmsurf hmfb hdsink hceil
+  unfold os_boot_access_os_ba_install_admit_core_typed at hboot
+  simp only [dite_bool_true_iff] at hboot
+  have hsem := hboot.2
+  unfold os_boot_access_os_ba_install_sem_ok_typed at hsem
+  simp only [Bool.and_eq_true, decide_eq_true_eq, aFxWrap_of_inFix61 hmos, aFxWrap_of_inFix61 hossv] at hsem
+  exact ⟨hod0, hmon, hsem.1.2, ⟨hdom.1, hdom.2.1⟩,
+         ⟨hmc.1, hmc.2.1, hmc.2.2.1, hmc.2.2.2.1, hmc.2.2.2.2, hfn.1,
+          hfn.2.1, hfn.2.2.1, hfn.2.2.2.1, hfn.2.2.2.2.1, hfn.2.2.2.2.2,
+          ⟨hsf.1, hsf.2.1⟩, ⟨hsf.2.2.1, hsf.2.2.2.1⟩, hsf.2.2.2.2⟩⟩
+
+/-- V2-T5.16: Store install commit & launch refinement over extracted Boot Root 14 (scope = 1) composed with
+    os_ui_v2_install_commit_ok_typed, proving reg_state = 2, lock_state = 1, session fence parity, and [64, 99] domain match. -/
+theorem v2_t5_store_commit_and_launch_refines_boot_root14
+    (ul fr q sst r18 un act sop rop sdom rdom dbok sfs sfl lflr svn smw isupd rupd odlive
+     dig cid sig reg_state mos ossv ab em iso sip lq lock_state tc_code tm tc icl : Int)
+    (hsdom : inFix61 sdom) (hrdom : inFix61 rdom) (hsfs : inFix61 sfs) (hsfl : inFix61 sfl)
+    (hreg : inFix61 reg_state) (hlk : inFix61 lock_state) (hmos : inFix61 mos) (hossv : inFix61 ossv)
+    (hlflr : inFix61 lflr) (hsvn : inFix61 svn)
+    (hcommit : os_ui_v2_sm_os_ui_v2_install_commit_ok_typed ul fr q sst r18 un act sop rop sdom rdom
+                 dbok sfs sfl lflr svn smw isupd rupd odlive = true)
+    (hlaunch : os_boot_access_os_ba_launch_ok_typed dig cid sig reg_state svn lflr mos ossv
+                 ab em iso sip lq 1 lock_state tc_code tm tc icl = true) :
+    reg_state = 2 /\ lock_state = 1 /\ sfs = sfl /\
+    (64 <= sdom /\ sdom <= 99 /\ sdom = rdom) /\ lflr <= svn /\ mos <= ossv := by
+  have hf_eq : sfs = sfl := by
+    by_cases heq : sfs = sfl
+    . exact heq
+    . have hfalse := v2_t3_install_commit_session_fence_bound ul fr q sst r18 un act sop rop sdom rdom
+                       dbok sfs sfl lflr svn smw isupd rupd odlive hsfs hsfl heq
+      rw [hfalse] at hcommit; exact Bool.noConfusion hcommit
+  have hdom_range : 64 <= sdom /\ sdom <= 99 /\ sdom = rdom := by
+    unfold os_ui_v2_sm_os_ui_v2_install_commit_ok_typed at hcommit
+    simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hsdom, aFxWrap_of_inFix61 hrdom] at hcommit
+    rcases hcommit with ⟨_, _, _, _, _, _, _, _, _, _, hsd, _, hdeq, _⟩
+    have hb := (v2_in_iff hsdom (inFix61_of_bounds (by omega) (by omega)) (inFix61_of_bounds (by omega) (by omega))).1 hsd
+    exact ⟨hb.1, hb.2, hdeq⟩
+  unfold os_boot_access_os_ba_launch_ok_typed at hlaunch
+  simp only [dite_bool_true_iff] at hlaunch
+  have hsem := hlaunch.2
+  unfold os_boot_access_os_ba_launch_sem_ok_typed at hsem
+  simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+             aFxWrap_of_inFix61 hreg, aFxWrap_of_inFix61 hlk,
+             aFxWrap_of_inFix61 hmos, aFxWrap_of_inFix61 hossv,
+             aFxWrap_of_inFix61 hlflr, aFxWrap_of_inFix61 hsvn] at hsem
+  have w0 : aFxWrap 0 = 0 := rfl
+  have w1 : aFxWrap 1 = 1 := rfl
+  have w2 : aFxWrap 2 = 2 := rfl
+  rw [w0, w1, w2] at hsem
+  have hreg2 : reg_state = 2 := hsem.1.1.1.1.1.1.1.2
+  have hflr_le : lflr <= svn := hsem.1.1.1.1.1.1.2
+  have hmos_le : mos <= ossv := hsem.1.1.1.1.1.2
+  have hlk1 : lock_state = 1 := by
+    have h := hsem.1.1.2
+    rcases h with h10 | hlk_eq
+    . omega
+    . exact hlk_eq
+  exact ⟨hreg2, hlk1, hf_eq, hdom_range, hflr_le, hmos_le⟩
+
 -- ===========================================================================
--- Section 4: V2-T4 (Bare-Metal KVM/AArch64 Compositor & Strip Parity) — 10 public theorems
+-- Section 4: V2-T1/V2-T2 Compositor & Strip Parity (Bare-Metal KVM/AArch64)
 -- ===========================================================================
 
 /-- V2-T4.1: App holder (3) is never permitted to claim strip/overlay layers (5 or 6). -/
@@ -1159,7 +1810,7 @@ theorem v2_t4_wm_snap_width_within_framebuffer
   omega
 
 -- ===========================================================================
--- Section 5: V2-T5 (Live Camera & Mic Revocation/Indicator/Audio-Worklet) — 12 public theorems
+-- Section 5: V2-T6 (Kernel-Owned MediaSlotState, V1 Root 15 Sensor-Power Bridge & Drain)
 -- ===========================================================================
 
 private theorem v2_permit_extract
@@ -1167,15 +1818,16 @@ private theorem v2_permit_extract
     (hok : os_ui_v2_sm_v2_permit_valid_p_typed sq pv pb lb ps rs pse lse psep lsep pdep ldep
              prg lrg ppe lpe now_ms exp_ms vq = true) :
     aFxWrap sq = 1 /\ aFxWrap pv = 1 /\ aFxWrap pb = aFxWrap lb /\
-    (aFxWrap rs = 1 \/ aFxWrap rs = 2) /\ aFxWrap ps = aFxWrap rs /\
+    (aFxWrap rs = 3 \/ aFxWrap rs = 4) /\ aFxWrap ps = aFxWrap rs /\
     aFxWrap pse = aFxWrap lse /\ aFxWrap psep = aFxWrap lsep /\
     aFxWrap pdep = aFxWrap ldep /\ aFxWrap prg = aFxWrap lrg /\
     aFxWrap ppe = aFxWrap lpe /\ aFxWrap now_ms < aFxWrap exp_ms /\ aFxWrap vq = 1 := by
   unfold os_ui_v2_sm_v2_permit_valid_p_typed at hok
   simp only [dite_bool_true_iff, Bool.or_eq_true, decide_eq_true_eq] at hok
   have w1 : aFxWrap 1 = 1 := rfl
-  have w2 : aFxWrap 2 = 2 := rfl
-  rw [w1, w2] at hok
+  have w3 : aFxWrap 3 = 3 := rfl
+  have w4 : aFxWrap 4 = 4 := rfl
+  rw [w1, w3, w4] at hok
   rcases hok with ⟨hsq, hpv, _, _, hpb, hrs, hps, _, _, hpse, _, _, hpsep, _, _, hpdep, _, _, hprg, _, _, hppe, _, _, hlt, hvq⟩
   exact ⟨hsq, hpv, hpb, hrs, hps, hpse, hpsep, hpdep, hprg, hppe, hlt, hvq⟩
 
@@ -1225,10 +1877,10 @@ theorem v2_t5_media_acquire_revoked_gen_denied
     rw [aFxWrap_of_inFix61 hprg, aFxWrap_of_inFix61 hlrg] at hp
     exact absurd hp.2.2.2.2.2.2.2.2.1 hne
 
-/-- V2-T5.4: Hardware media acquisition fails closed on sensor mismatch or invalid sensor ID. -/
+/-- V2-T6.4: Hardware media acquisition fails closed on sensor mismatch or invalid sensor ID (must be V1 CAMERA=3 or MIC=4). -/
 theorem v2_t5_media_acquire_sensor_mismatch_denied
     (ul fr q st sq pv pb lb ps rs pse lse psep lsep pdep ldep prg lrg ppe lpe now_ms exp_ms vq : Int)
-    (hps : inFix61 ps) (hrs : inFix61 rs) (hbad : ps ≠ rs \/ (rs ≠ 1 /\ rs ≠ 2)) :
+    (hps : inFix61 ps) (hrs : inFix61 rs) (hbad : ps ≠ rs \/ (rs ≠ 3 /\ rs ≠ 4)) :
     os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed ul fr q st sq pv pb lb ps rs pse lse
       psep lsep pdep ldep prg lrg ppe lpe now_ms exp_ms vq = false := by
   cases hres : os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed ul fr q st sq pv pb lb ps rs pse lse
@@ -1285,24 +1937,33 @@ theorem v2_t5_media_pending_stale_epoch_denied
     simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hle] at hres
     exact absurd hres.2.2.2.2.2.2.1 hne
 
-/-- V2-T5.8: Active media sampling/delivery requires SLOT-ACTIVE (2), matching epoch, live seqlock, and power epoch. -/
+/-- V2-T6.8: Active media sampling/delivery requires SLOT-ACTIVE (2), matching epoch, full live V1 permit bindings, and view_qualified=1. -/
 theorem v2_t5_media_active_requires_active_and_live_permit
     (ul fr q st re le sq pv pb lb ps rs pse lse psep lsep pdep ldep prg lrg ppe lpe now_ms exp_ms vq : Int)
     (hst : inFix61 st) (hre : inFix61 re) (hle : inFix61 le)
-    (hsq : inFix61 sq) (hpv : inFix61 pv) (hppe : inFix61 ppe) (hlpe : inFix61 lpe)
-    (hnow : inFix61 now_ms) (hexp : inFix61 exp_ms)
+    (hsq : inFix61 sq) (hpv : inFix61 pv) (hpb : inFix61 pb) (hlb : inFix61 lb)
+    (hps : inFix61 ps) (hrs : inFix61 rs) (hpse : inFix61 pse) (hlse : inFix61 lse)
+    (hpsep : inFix61 psep) (hlsep : inFix61 lsep) (hpdep : inFix61 pdep) (hldep : inFix61 ldep)
+    (hprg : inFix61 prg) (hlrg : inFix61 lrg) (hppe : inFix61 ppe) (hlpe : inFix61 lpe)
+    (hnow : inFix61 now_ms) (hexp : inFix61 exp_ms) (hvq : inFix61 vq)
     (hok : os_ui_v2_sm_os_ui_v2_hw_media_active_ok_typed ul fr q st re le sq pv pb lb ps rs pse lse
              psep lsep pdep ldep prg lrg ppe lpe now_ms exp_ms vq = true) :
-    st = 2 /\ re = le /\ sq = 1 /\ pv = 1 /\ ppe = lpe /\ now_ms < exp_ms := by
+    st = 2 /\ re = le /\ sq = 1 /\ pv = 1 /\ pb = lb /\ (rs = 3 \/ rs = 4) /\ ps = rs /\
+    pse = lse /\ psep = lsep /\ pdep = ldep /\ prg = lrg /\ ppe = lpe /\
+    now_ms < exp_ms /\ vq = 1 := by
   unfold os_ui_v2_sm_os_ui_v2_hw_media_active_ok_typed at hok
   simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hst, aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hle] at hok
   have w2 : aFxWrap 2 = 2 := rfl
   rw [w2] at hok
   rcases hok with ⟨_, _, _, h1, _, _, h2, hperm⟩
   have hp := v2_permit_extract hperm
-  rw [aFxWrap_of_inFix61 hsq, aFxWrap_of_inFix61 hpv, aFxWrap_of_inFix61 hppe,
-      aFxWrap_of_inFix61 hlpe, aFxWrap_of_inFix61 hnow, aFxWrap_of_inFix61 hexp] at hp
-  exact ⟨h1, h2, hp.1, hp.2.1, hp.2.2.2.2.2.2.2.2.2.1, hp.2.2.2.2.2.2.2.2.2.2.1⟩
+  rw [aFxWrap_of_inFix61 hsq, aFxWrap_of_inFix61 hpv, aFxWrap_of_inFix61 hpb, aFxWrap_of_inFix61 hlb,
+      aFxWrap_of_inFix61 hps, aFxWrap_of_inFix61 hrs, aFxWrap_of_inFix61 hpse, aFxWrap_of_inFix61 hlse,
+      aFxWrap_of_inFix61 hpsep, aFxWrap_of_inFix61 hlsep, aFxWrap_of_inFix61 hpdep, aFxWrap_of_inFix61 hldep,
+      aFxWrap_of_inFix61 hprg, aFxWrap_of_inFix61 hlrg, aFxWrap_of_inFix61 hppe, aFxWrap_of_inFix61 hlpe,
+      aFxWrap_of_inFix61 hnow, aFxWrap_of_inFix61 hexp, aFxWrap_of_inFix61 hvq] at hp
+  rcases hp with ⟨hsq1, hpv1, hpb1, hrs1, hps1, hpse1, hpsep1, hpdep1, hprg1, hppe1, hlt1, hvq1⟩
+  exact ⟨h1, h2, hsq1, hpv1, hpb1, hrs1, hps1, hpse1, hpsep1, hpdep1, hprg1, hppe1, hlt1, hvq1⟩
 
 /-- V2-T5.9: Active media sampling fails closed on permit expiry (now_ms >= permit_expires_ms) or power-epoch mismatch. -/
 theorem v2_t5_media_active_expired_or_power_mismatch_denied
@@ -1372,8 +2033,156 @@ theorem v2_t5_media_retire_deadline_or_unsettled_denied
     rcases hres with ⟨_, h1, h2, _, _, _, _, _, _, _, _, _, _, _, h3⟩
     omega
 
+private theorem v1_sensor_power_extract
+    {cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen
+     cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq
+     presented_seq ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+     evidence_ok quarantined lease_exp : Int}
+    (his : inFix61 ind_seq) (hps : inFix61 presented_seq)
+    (hie : inFix61 ind_ep) (hse : inFix61 sess_ep)
+    (hok : os_ui_access_os_ui_sensor_power_ok_core_typed cap_active tgt_dead anc_alive cap_boot
+             live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep
+             cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq presented_seq
+             ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+             evidence_ok quarantined lease_exp = true) :
+    1 <= ind_seq /\ ind_seq <= presented_seq /\ ind_ep = sess_ep := by
+  unfold os_ui_access_os_ui_sensor_power_ok_core_typed at hok
+  simp only [dite_bool_true_iff] at hok
+  have hml := hok.2.2.2
+  unfold os_ui_access_os_ui_media_live_p_typed at hml
+  simp only [dite_bool_true_iff, aFxWrap_of_inFix61 his, aFxWrap_of_inFix61 hps,
+             aFxWrap_of_inFix61 hie, aFxWrap_of_inFix61 hse] at hml
+  have w1 : aFxWrap 1 = 1 := rfl
+  rw [w1] at hml
+  rcases hml with ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hge1, hle, heq, _⟩
+  exact ⟨hge1, hle, heq⟩
+
+/-- V2-T6.13: Joint composition of V1 Root 15 (os_ui_sensor_power_ok_core) and os_ui_v2_hw_media_acquire_ok
+    over shared live (boot, sensor, sess, sess_ep, disp_ep, rev_gen, power_ep, now_ms). -/
+theorem v2_t6_sensor_power_and_media_acquire_joint
+    (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen
+     cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq
+     presented_seq ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+     evidence_ok quarantined lease_exp
+     ul fr st sq pv pb ps pse lse psep pdep ldep prg lrg ppe lpe exp_ms vq : Int)
+    (his : inFix61 ind_seq) (hpseq : inFix61 presented_seq) (hie : inFix61 ind_ep)
+    (hst : inFix61 st) (hsq : inFix61 sq) (hpv : inFix61 pv) (hpb : inFix61 pb) (hlb : inFix61 live_boot)
+    (hps : inFix61 ps) (hrs : inFix61 sensor) (hpse : inFix61 pse) (hlse : inFix61 lse)
+    (hpsep : inFix61 psep) (hlsep : inFix61 sess_ep) (hpdep : inFix61 pdep) (hldep : inFix61 ldep)
+    (hprg : inFix61 prg) (hlrg : inFix61 lrg) (hppe : inFix61 ppe) (hlpe : inFix61 lpe)
+    (hnow : inFix61 now_ms) (hexp : inFix61 exp_ms) (hvq : inFix61 vq)
+    (hr15 : os_ui_access_os_ui_sensor_power_ok_core_typed cap_active tgt_dead anc_alive cap_boot
+              live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep
+              cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq presented_seq
+              ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+              evidence_ok quarantined lease_exp = true)
+    (hacq : os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed ul fr quarantined st sq pv pb live_boot
+              ps sensor pse lse psep sess_ep pdep ldep prg lrg ppe lpe now_ms exp_ms vq = true) :
+    (1 <= ind_seq /\ ind_seq <= presented_seq /\ ind_ep = sess_ep) /\ st = 0 /\
+    (sq = 1 /\ pv = 1 /\ pb = live_boot /\ (sensor = 3 \/ sensor = 4) /\ ps = sensor /\
+     pse = lse /\ psep = sess_ep /\ pdep = ldep /\ prg = lrg /\ ppe = lpe /\
+     now_ms < exp_ms /\ vq = 1) := by
+  have h15 := v1_sensor_power_extract his hpseq hie hlsep hr15
+  unfold os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed at hacq
+  simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hst] at hacq
+  have w0 : aFxWrap 0 = 0 := rfl
+  rw [w0] at hacq
+  rcases hacq with ⟨_, _, _, hst0, hperm⟩
+  have hp := v2_permit_extract hperm
+  rw [aFxWrap_of_inFix61 hsq, aFxWrap_of_inFix61 hpv, aFxWrap_of_inFix61 hpb, aFxWrap_of_inFix61 hlb,
+      aFxWrap_of_inFix61 hps, aFxWrap_of_inFix61 hrs, aFxWrap_of_inFix61 hpse, aFxWrap_of_inFix61 hlse,
+      aFxWrap_of_inFix61 hpsep, aFxWrap_of_inFix61 hlsep, aFxWrap_of_inFix61 hpdep, aFxWrap_of_inFix61 hldep,
+      aFxWrap_of_inFix61 hprg, aFxWrap_of_inFix61 hlrg, aFxWrap_of_inFix61 hppe, aFxWrap_of_inFix61 hlpe,
+      aFxWrap_of_inFix61 hnow, aFxWrap_of_inFix61 hexp, aFxWrap_of_inFix61 hvq] at hp
+  exact ⟨h15, hst0, hp⟩
+
+/-- V2-T6.14: Joint composition of V1 Root 15 (os_ui_sensor_power_ok_core) and os_ui_v2_hw_media_pending_ok
+    over shared live (boot, sensor, sess, sess_ep, disp_ep, rev_gen, power_ep, now_ms). -/
+theorem v2_t6_sensor_power_and_media_pending_joint
+    (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen
+     cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq
+     presented_seq ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+     evidence_ok quarantined lease_exp
+     ul fr st re le sq pv pb ps pse lse psep pdep ldep prg lrg ppe lpe exp_ms vq : Int)
+    (his : inFix61 ind_seq) (hpseq : inFix61 presented_seq) (hie : inFix61 ind_ep)
+    (hst : inFix61 st) (hre : inFix61 re) (hle : inFix61 le)
+    (hsq : inFix61 sq) (hpv : inFix61 pv) (hpb : inFix61 pb) (hlb : inFix61 live_boot)
+    (hps : inFix61 ps) (hrs : inFix61 sensor) (hpse : inFix61 pse) (hlse : inFix61 lse)
+    (hpsep : inFix61 psep) (hlsep : inFix61 sess_ep) (hpdep : inFix61 pdep) (hldep : inFix61 ldep)
+    (hprg : inFix61 prg) (hlrg : inFix61 lrg) (hppe : inFix61 ppe) (hlpe : inFix61 lpe)
+    (hnow : inFix61 now_ms) (hexp : inFix61 exp_ms) (hvq : inFix61 vq)
+    (hr15 : os_ui_access_os_ui_sensor_power_ok_core_typed cap_active tgt_dead anc_alive cap_boot
+              live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep
+              cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq presented_seq
+              ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+              evidence_ok quarantined lease_exp = true)
+    (hpend : os_ui_v2_sm_os_ui_v2_hw_media_pending_ok_typed ul fr quarantined st re le sq pv pb live_boot
+               ps sensor pse lse psep sess_ep pdep ldep prg lrg ppe lpe now_ms exp_ms vq = true) :
+    (1 <= ind_seq /\ ind_seq <= presented_seq /\ ind_ep = sess_ep) /\ st = 1 /\ re = le /\
+    (sq = 1 /\ pv = 1 /\ pb = live_boot /\ (sensor = 3 \/ sensor = 4) /\ ps = sensor /\
+     pse = lse /\ psep = sess_ep /\ pdep = ldep /\ prg = lrg /\ ppe = lpe /\
+     now_ms < exp_ms /\ vq = 1) := by
+  have h15 := v1_sensor_power_extract his hpseq hie hlsep hr15
+  unfold os_ui_v2_sm_os_ui_v2_hw_media_pending_ok_typed at hpend
+  simp only [dite_bool_true_iff, aFxWrap_of_inFix61 hst, aFxWrap_of_inFix61 hre, aFxWrap_of_inFix61 hle] at hpend
+  have w1 : aFxWrap 1 = 1 := rfl
+  rw [w1] at hpend
+  rcases hpend with ⟨_, _, _, hst1, _, _, hreq_eq, hperm⟩
+  have hp := v2_permit_extract hperm
+  rw [aFxWrap_of_inFix61 hsq, aFxWrap_of_inFix61 hpv, aFxWrap_of_inFix61 hpb, aFxWrap_of_inFix61 hlb,
+      aFxWrap_of_inFix61 hps, aFxWrap_of_inFix61 hrs, aFxWrap_of_inFix61 hpse, aFxWrap_of_inFix61 hlse,
+      aFxWrap_of_inFix61 hpsep, aFxWrap_of_inFix61 hlsep, aFxWrap_of_inFix61 hpdep, aFxWrap_of_inFix61 hldep,
+      aFxWrap_of_inFix61 hprg, aFxWrap_of_inFix61 hlrg, aFxWrap_of_inFix61 hppe, aFxWrap_of_inFix61 hlpe,
+      aFxWrap_of_inFix61 hnow, aFxWrap_of_inFix61 hexp, aFxWrap_of_inFix61 hvq] at hp
+  exact ⟨h15, hst1, hreq_eq, hp⟩
+
+/-- V2-T6.15: Joint composition of V1 Root 15 (os_ui_sensor_power_ok_core) and os_ui_v2_hw_media_active_ok
+    over shared live (boot, sensor, sess, sess_ep, disp_ep, rev_gen, power_ep, now_ms). -/
+theorem v2_t6_sensor_power_and_media_active_joint
+    (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen
+     cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq
+     presented_seq ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+     evidence_ok quarantined lease_exp
+     ul fr st re le sq pv pb ps pse lse psep pdep ldep prg lrg ppe lpe exp_ms vq : Int)
+    (his : inFix61 ind_seq) (hpseq : inFix61 presented_seq) (hie : inFix61 ind_ep)
+    (hst : inFix61 st) (hre : inFix61 re) (hle : inFix61 le)
+    (hsq : inFix61 sq) (hpv : inFix61 pv) (hpb : inFix61 pb) (hlb : inFix61 live_boot)
+    (hps : inFix61 ps) (hrs : inFix61 sensor) (hpse : inFix61 pse) (hlse : inFix61 lse)
+    (hpsep : inFix61 psep) (hlsep : inFix61 sess_ep) (hpdep : inFix61 pdep) (hldep : inFix61 ldep)
+    (hprg : inFix61 prg) (hlrg : inFix61 lrg) (hppe : inFix61 ppe) (hlpe : inFix61 lpe)
+    (hnow : inFix61 now_ms) (hexp : inFix61 exp_ms) (hvq : inFix61 vq)
+    (hr15 : os_ui_access_os_ui_sensor_power_ok_core_typed cap_active tgt_dead anc_alive cap_boot
+              live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep
+              cap_slot_ep live_slot_ep sensor sess_state latest_ind ind_seq presented_seq
+              ind_ep sess_ep last_present_ms now_ms stall_ms win_shown page_visible
+              evidence_ok quarantined lease_exp = true)
+    (hact : os_ui_v2_sm_os_ui_v2_hw_media_active_ok_typed ul fr quarantined st re le sq pv pb live_boot
+              ps sensor pse lse psep sess_ep pdep ldep prg lrg ppe lpe now_ms exp_ms vq = true) :
+    (1 <= ind_seq /\ ind_seq <= presented_seq /\ ind_ep = sess_ep) /\ st = 2 /\ re = le /\
+    (sq = 1 /\ pv = 1 /\ pb = live_boot /\ (sensor = 3 \/ sensor = 4) /\ ps = sensor /\
+     pse = lse /\ psep = sess_ep /\ pdep = ldep /\ prg = lrg /\ ppe = lpe /\
+     now_ms < exp_ms /\ vq = 1) := by
+  have h15 := v1_sensor_power_extract his hpseq hie hlsep hr15
+  have ha := v2_t5_media_active_requires_active_and_live_permit ul fr quarantined st re le sq pv
+               pb live_boot ps sensor pse lse psep sess_ep pdep ldep prg lrg ppe lpe now_ms exp_ms vq
+               hst hre hle hsq hpv hpb hlb hps hrs hpse hlse hpsep hlsep hpdep hldep hprg hlrg
+               hppe hlpe hnow hexp hvq hact
+  exact ⟨h15, ha.1, ha.2.1, ha.2.2⟩
+
+/-- V2-T6.16: Positive joint witness proving V1 Root 15 + V2 acquire/pending/active are simultaneously satisfiable for CAMERA (3) and MIC (4). -/
+theorem v2_t6_sensor_power_and_media_joint_positive_witness :
+    (os_ui_access_os_ui_sensor_power_ok_core_typed 1 0 1 7 7 4 4 1 1 2 2 3 3 3 2 1 10 12 5 5 90 100 500 1 1 1 0 500 = true /\
+     os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed 1 0 0 0 1 1 7 7 3 3 2 2 5 5 4 4 6 6 8 8 100 200 1 = true /\
+     os_ui_v2_sm_os_ui_v2_hw_media_pending_ok_typed 1 0 0 1 9 9 1 1 7 7 3 3 2 2 5 5 4 4 6 6 8 8 100 200 1 = true /\
+     os_ui_v2_sm_os_ui_v2_hw_media_active_ok_typed 1 0 0 2 9 9 1 1 7 7 3 3 2 2 5 5 4 4 6 6 8 8 100 200 1 = true) /\
+    (os_ui_access_os_ui_sensor_power_ok_core_typed 1 0 1 7 7 4 4 1 1 2 2 3 3 4 2 1 10 12 5 5 90 100 500 1 1 1 0 500 = true /\
+     os_ui_v2_sm_os_ui_v2_hw_media_acquire_ok_typed 1 0 0 0 1 1 7 7 4 4 2 2 5 5 4 4 6 6 8 8 100 200 1 = true /\
+     os_ui_v2_sm_os_ui_v2_hw_media_pending_ok_typed 1 0 0 1 9 9 1 1 7 7 4 4 2 2 5 5 4 4 6 6 8 8 100 200 1 = true /\
+     os_ui_v2_sm_os_ui_v2_hw_media_active_ok_typed 1 0 0 2 9 9 1 1 7 7 4 4 2 2 5 5 4 4 6 6 8 8 100 200 1 = true) := by
+  decide
+
 -- ===========================================================================
--- Section 6: V2-T6 (AlienTerm dom=4 & AlienCalc Isolation + End-to-End Composition) — 12 public theorems
+-- Section 6: AlienTerm dom=4 & AlienCalc Isolation + End-to-End Composition
 -- ===========================================================================
 
 /-- V2-T6.1: AlienTerm (holder=3, dom=4) is an eligible built-in clipboard domain. -/
@@ -1612,6 +2421,11 @@ end OsUiV2SmSafety
 #print axioms OsUiV2SmSafety.v2_t1_wm_grab_retired_seq_denied
 #print axioms OsUiV2SmSafety.v2_t1_wm_grab_contact_retired_denied
 #print axioms OsUiV2SmSafety.v2_t1_wm_grab_secure_or_locked_denied
+#print axioms OsUiV2SmSafety.v2_t2_wm_snap_wide_canonical_admitted
+#print axioms OsUiV2SmSafety.v2_t2_wm_snap_narrow_canonical_admitted
+#print axioms OsUiV2SmSafety.v2_t2_wm_snap_subminimum_viewport_denied
+#print axioms OsUiV2SmSafety.v2_t3_wm_grab_two_contact_retirement
+#print axioms OsUiV2SmSafety.v2_t3_ptr_fence_gen_independent_of_clip_and_install
 #print axioms OsUiV2SmSafety.v2_t2_clip_eligible_only_builtin_apps
 #print axioms OsUiV2SmSafety.v2_t2_clip_eligible_excludes_store_and_browser
 #print axioms OsUiV2SmSafety.v2_t2_clip_write_requires_focus_and_gesture
@@ -1620,9 +2434,17 @@ end OsUiV2SmSafety
 #print axioms OsUiV2SmSafety.v2_t2_clip_write_secure_or_framed_denied
 #print axioms OsUiV2SmSafety.v2_t2_clip_grant_mint_requires_tcb_secure_receipt
 #print axioms OsUiV2SmSafety.v2_t2_clip_grant_mint_session_fence_bound
+#print axioms OsUiV2SmSafety.v2_t4_clip_grant_mint_fep_headroom
 #print axioms OsUiV2SmSafety.v2_t2_clip_grant_mint_unoccupied_denied
 #print axioms OsUiV2SmSafety.v2_t2_clip_read_local_same_instance_only
 #print axioms OsUiV2SmSafety.v2_t2_clip_read_grant_single_use_and_live
+#print axioms OsUiV2SmSafety.v2_t4_clip_read_grant_ttl_bounded
+#print axioms OsUiV2SmSafety.v2_t4_clip_read_mode0_noninterference
+#print axioms OsUiV2SmSafety.v2_t4_clip_read_grant_burn_and_focus_invalidation
+#print axioms OsUiV2SmSafety.v2_t4_clip_read_grant_full_binding
+#print axioms OsUiV2SmSafety.v2_t4_clip_write_implies_access_sink_gates
+#print axioms OsUiV2SmSafety.v2_t4_clip_read_grant_implies_access_sink_gates
+#print axioms OsUiV2SmSafety.v2_t4_clip_hwm_recv_preserves_ui_and_attenuates_share
 #print axioms OsUiV2SmSafety.v2_t2_clip_read_invalid_mode_denied
 #print axioms OsUiV2SmSafety.v2_t3_install_ceiling_trust_and_sig_policy
 #print axioms OsUiV2SmSafety.v2_t3_install_ceiling_zero_media_and_consent
@@ -1636,6 +2458,10 @@ end OsUiV2SmSafety
 #print axioms OsUiV2SmSafety.v2_t3_install_commit_requires_root18_receipt_and_digest
 #print axioms OsUiV2SmSafety.v2_t3_install_commit_session_fence_bound
 #print axioms OsUiV2SmSafety.v2_t3_install_commit_dom_range_and_update_guard
+#print axioms OsUiV2SmSafety.v2_t5_store_fresh_install_refines_boot_root13_and_root15
+#print axioms OsUiV2SmSafety.v2_t5_store_install_rejects_t3_hw_only_tier_mask
+#print axioms OsUiV2SmSafety.v2_t5_store_update_refines_boot_root13
+#print axioms OsUiV2SmSafety.v2_t5_store_commit_and_launch_refines_boot_root14
 #print axioms OsUiV2SmSafety.v2_t4_compositor_layer_app_confined
 #print axioms OsUiV2SmSafety.v2_t4_compositor_quarantined_denied
 #print axioms OsUiV2SmSafety.v2_t4_compositor_normal_app_surface_admitted
@@ -1658,6 +2484,10 @@ end OsUiV2SmSafety
 #print axioms OsUiV2SmSafety.v2_t5_media_retire_requires_retiring_and_settled
 #print axioms OsUiV2SmSafety.v2_t5_media_retire_resource_conditional_drain
 #print axioms OsUiV2SmSafety.v2_t5_media_retire_deadline_or_unsettled_denied
+#print axioms OsUiV2SmSafety.v2_t6_sensor_power_and_media_acquire_joint
+#print axioms OsUiV2SmSafety.v2_t6_sensor_power_and_media_pending_joint
+#print axioms OsUiV2SmSafety.v2_t6_sensor_power_and_media_active_joint
+#print axioms OsUiV2SmSafety.v2_t6_sensor_power_and_media_joint_positive_witness
 #print axioms OsUiV2SmSafety.v2_t6_alienterm_dom4_clip_eligible
 #print axioms OsUiV2SmSafety.v2_t6_aliencalc_dom_disjoint_from_alienterm
 #print axioms OsUiV2SmSafety.v2_t6_alienterm_cannot_impersonate_tcb_geom
