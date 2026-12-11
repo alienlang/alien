@@ -8,10 +8,10 @@
 (module audio_rt.x64_regalloc
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
-    LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-tmp-vreg lp-free-vreg
+    LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-caps lp-alloc-spill lp-alloc-tmp-vreg lp-free-vreg
     lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs
-    lp-free-vregs lp-free-vregs-cap lp-free-gregs
-    compute-last-use compute-last-use-ext
+    lp-free-vregs lp-free-vregs-cap lp-free-gregs lp-free-gregs-cap
+    compute-last-use compute-last-use-ext stmts-free-vars find-evictable-gregs
     stmts-peak-regs stmts-peak-gregs-no-xmasks stmts-live-out-vregs collect-v4-consts
     find-xmm-mask-vars stmts-mutates-var-p stmts-mutated-in-range-p stmts-mutated-before-lu-p expr-uses-var-p
     same-slot-p slot-freed-before-p first-dying-vreg remove-slot any-alias-mutated-p find-coalesce-dst)
@@ -66,6 +66,17 @@
   ;; Number of currently free XMM registers in `lp` (out of 10: `xmm4..xmm13`).
   (def lp-free-vregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-v lp) 0 10 0))
 
+  ;; Map GPR pool bit index (`0..3 -> r8..r11`, `4 -> r15`) to architectural x86-64 GPR number.
+  (def- gbit-to-reg ((bit i64)) -> i64 (if (fx< bit 4) (fx+ 8 bit) 15))
+
+  ;; Map architectural x86-64 GPR number (`r8..r11`, `r15`) back to GPR pool bit index (`0..4`).
+  (def- greg-to-bit ((reg i64)) -> i64 (if (fx= reg 15) 4 (fx- reg 8)))
+
+  ;; Number of currently free GPR registers in `lp` within cap `gcap` (`4` = `r8..r11`, `5` = `r8..r11, r15`).
+  (def lp-free-gregs-cap ((lp LocPool) (gcap i64)) -> i64
+    (let ((c (cond ((fx> gcap 5) 5) ((fx< gcap 0) 0) (t gcap))))
+      (count-free-bits (LocPool-used-g lp) 0 c 0)))
+
   ;; Number of currently free GPR registers in `lp` (out of 4: `r8..r11`).
   (def lp-free-gregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-g lp) 0 4 0))
 
@@ -104,10 +115,20 @@
       (make-LocPool (LocPool-used-g lp) (fxand (LocPool-used-v lp) (fxxor -1 (fxshl 1 (fx- r 4))))
                     (LocPool-used-s lp) (LocPool-max-s lp) (LocPool-max-v lp))))
 
-  ;; Allocate a register up to XMM cap `max-v` (clamped to `0..12`), else allocate a 16-byte stack spill slot.
-  (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
+  ;; Allocate a dedicated 16-byte stack spill slot for `ty` (used when evicting an outer GPR around an inner loop).
+  (def lp-alloc-spill ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool)
+    (let* ((us (LocPool-used-s lp))
+           (ms (LocPool-max-s lp))
+           (si (first-free-slot us 0))
+           (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
+      (cons (make-LocSlot nil si ty)
+            (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (cons si us) ms1 (LocPool-max-v lp)))))
+
+  ;; Allocate a register up to XMM cap `max-v` (`0..12`) and GPR cap `max-g` (`4`=`r8..r11`, `5`=`+r15`), else spill.
+  (def lp-alloc-caps ((lp LocPool) (ty ir/Ty) (max-v i64) (max-g i64)) -> (pair LocSlot LocPool)
     (let ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
           (cap-v (cond ((fx> max-v 12) 12) ((fx< max-v 0) 0) (t max-v)))
+          (cap-g (cond ((fx> max-g 5) 5) ((fx< max-g 0) 0) (t max-g)))
           (ug (LocPool-used-g lp))
           (uv (LocPool-used-v lp))
           (us (LocPool-used-s lp))
@@ -122,16 +143,20 @@
             (let* ((si (first-free-slot us 0))
                    (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
               (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv)))))
-        (let ((bit (first-free-bit ug 0 4)))
+        (let ((bit (first-free-bit ug 0 cap-g)))
           (if (fx>= bit 0)
-            (cons (make-LocSlot t (fx+ 8 bit) ty)
+            (cons (make-LocSlot t (gbit-to-reg bit) ty)
                   (make-LocPool (fxor ug (fxshl 1 bit)) uv us ms mv))
             (let* ((si (first-free-slot us 0))
                    (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
               (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv))))))))
 
+  ;; Allocate a register up to XMM cap `max-v` (clamped to `0..12`), else allocate a 16-byte stack spill slot.
+  (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
+    (lp-alloc-caps lp ty max-v 4))
+
   ;; Allocate a register (`xmm4..xmm13` / `r8..r11`), or spill slot when full.
-  (def lp-alloc ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool) (lp-alloc-cap lp ty 10))
+  (def lp-alloc ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool) (lp-alloc-caps lp ty 10 4))
 
   ;; Release `sl` back to `lp` (never reduces high-water `max-s` or `max-v`; ignores remat slots `idx < 0`).
   (def lp-free ((lp LocPool) (sl LocSlot)) -> LocPool
@@ -146,7 +171,7 @@
         ((LocSlot-is-reg sl)
          (if (or (ir/ty-float-p ty) (ir/ty-vector-p ty))
            (make-LocPool ug (fxand uv (fxxor -1 (fxshl 1 (fx- idx 4)))) us ms mv)
-           (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (fx- idx 8)))) uv us ms mv)))
+           (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (greg-to-bit idx)))) uv us ms mv)))
         ((fx< idx 0) lp)
         (t (make-LocPool ug uv (remove-int us idx nil) ms mv)))))
 
@@ -252,6 +277,40 @@
            (nested-uses (cdr ss) idx shadow (nested-uses body idx sh1 (expr-uses-filt test idx sh1 acc)))))
         ((ir/SOut _ e) (nested-uses (cdr ss) idx shadow (expr-uses-filt e idx shadow acc)))
         ((ir/SDelayWrite _ v) (nested-uses (cdr ss) idx shadow (expr-uses-filt v idx shadow acc))))))
+
+  ;; Free outer variables referenced or mutated inside `ss` (respecting `shadow`).
+  (def stmts-free-vars ((ss (list ir/Stmt)) (shadow (list str))) -> (map str i64)
+    (nested-uses ss 0 shadow (map)))
+
+  ;; Collect bitmask of GPRs (`bit k -> gbit-to-reg k`) held by any variable in `env` that appears in `used`.
+  (def- used-greg-mask ((ks (list str)) (env (map str LocSlot)) (used (map str i64)) (mask i64)) -> i64
+    (if (null ks) mask
+      (let* ((k (car ks)) (sl (map-get env k)))
+        (if (and (not (null sl)) (not (null (map-get used k))) (LocSlot-is-reg sl)
+                 (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl))))
+          (used-greg-mask (cdr ks) env used (fxor mask (fxshl 1 (greg-to-bit (LocSlot-idx sl)))))
+          (used-greg-mask (cdr ks) env used mask)))))
+
+  ;; Scan `ks` for up to `limit` live GPR locals in `env` whose physical register is live in `used-g` and disjoint from `busy-mask`.
+  (def- find-evict-loop ((ks (list str)) (env (map str LocSlot)) (used-g i64) (busy-mask i64)
+                         (skip str) (limit i64) (acc (list (pair str LocSlot)))) -> (list (pair str LocSlot))
+    (if (or (null ks) (fx<= limit 0)) (reverse acc)
+      (let* ((k (car ks))
+             (sl (map-get env k)))
+        (if (and (not (null sl)) (not (equal k skip)) (LocSlot-is-reg sl)
+                 (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl))))
+          (let ((bit (fxshl 1 (greg-to-bit (LocSlot-idx sl)))))
+            (if (and (not (fx= (fxand used-g bit) 0)) (fx= (fxand busy-mask bit) 0))
+              (find-evict-loop (cdr ks) env used-g (fxor busy-mask bit) skip (fx- limit 1) (cons (cons k sl) acc))
+              (find-evict-loop (cdr ks) env used-g busy-mask skip limit acc)))
+          (find-evict-loop (cdr ks) env used-g busy-mask skip limit acc)))))
+
+  ;; Return up to `limit` `(name . LocSlot)` live outer GPR locals whose physical GPRs are untouched by a loop body.
+  (def find-evictable-gregs ((lp LocPool) (env (map str LocSlot)) (used (map str i64)) (skip str) (limit i64))
+      -> (list (pair str LocSlot))
+    (let* ((ks (map-keys env))
+           (busy (used-greg-mask ks env used 0)))
+      (find-evict-loop ks env (LocPool-used-g lp) busy skip limit nil)))
 
   ;; Backward pass computing `def-idx -> last-use-idx` for every `SLet` in `ss`.
   (def- scan-back ((rev-ss (list ir/Stmt)) (idx i64) (live (map str i64)) (defs (map i64 i64))) -> (map i64 i64)
