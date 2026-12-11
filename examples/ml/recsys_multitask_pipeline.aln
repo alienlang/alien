@@ -1,27 +1,19 @@
-;;; examples/ml/recsys_multitask_pipeline.aln -- Complete 100% Pure-Alien Multi-Task RecSys
-;;; Pipeline Example (CPU-runnable end-to-end + pure CUDA-Graph PTX plan verification).
+;;; examples/ml/recsys_multitask_pipeline.aln -- Lean 100% Pure-Alien CPU Multi-Task RecSys
+;;; Pipeline Example (zero CUDA/PTX runtime bloat).
 ;;;
-;;; Demonstrates every layer of Alien-ML's integrated recommendation stack with zero external
-;;; dependencies or datasets:
+;;; Demonstrates every CPU layer of Alien-ML's integrated recommendation stack with zero external
+;;; dependencies or datasets (GPU PTX RecSys kernel catalogs are verified separately in
+;;; tests/ml/m24_* and tests/ml/m30_*):
 ;;;   1. Synthetic multi-task ranking data (requests x candidates, non-linear interactions).
-;;;   2. Piecewise-Linear Quantile Spec fitting (ml.tabular_layers).
+;;;   2. Piecewise-Linear Quantile Spec fitting (ml.ple_cpu, deduplicated empirical quantiles).
 ;;;   3. Native Oblivious GBDT training & scoring (ml.gbdt).
 ;;;   4. Simplex logit ensembling (ml.ensemble_recsys).
 ;;;   5. Weighted Normalized Entropy (NE), ROC-AUC, Calibration, and ECE (ml.eval_recsys).
-;;;   6. Pure --caps none CUDA-Graph PTX catalog verification across all 6 GPU RecSys
-;;;      accelerators: cuda_ple, cuda_recsys_sparse_emb, cuda_recsys_cross,
-;;;      cuda_listwise_attn, cuda_recsys_mmoe, and cuda_recsys_loss.
 
 (import ml.eval_recsys :as ev)
 (import ml.ensemble_recsys :as ens)
 (import ml.gbdt :as gbdt)
-(import ml.tabular_layers :as tl)
-(import ml.cuda_ple :as ple)
-(import ml.cuda_recsys_sparse_emb :as rse)
-(import ml.cuda_recsys_cross :as rc)
-(import ml.cuda_listwise_attn :as la)
-(import ml.cuda_recsys_mmoe :as mm)
-(import ml.cuda_recsys_loss :as rl)
+(import ml.ple_cpu :as ple)
 
 (def- det-val ((i i64) (salt i64)) -> f64
   (let ((h (fxmod (fx+ (fx* i 1103515245) salt) 2003)))
@@ -56,20 +48,7 @@
     (let ((v (f64+ bias (f64+ (f64* wa (f64-vec-ref a i)) (f64* wb (f64-vec-ref b i))))))
       (blend-logits a b wa wb bias (fx+ i 1) n (f64-vec-set dst i v)))))
 
-(def- verify-ptx-stack! () -> i64 (!io)
-  (let* ((k-ple  (length (ple/ple-all-kernels-for "sm_80")))
-         (k-emb  (length (rse/rse-all-kernels-for "sm_80")))
-         (k-x    (length (rc/rc-all-kernels-for "sm_80")))
-         (k-attn (length (la/lw-attn-all-kernels-for "sm_80")))
-         (k-mmoe (length (mm/rmmoe-all-kernels-for "sm_80")))
-         (k-loss (length (rl/rl-all-kernels-for "sm_80")))
-         (tot (fx+ (fx+ (fx+ k-ple k-emb) (fx+ k-x k-attn)) (fx+ k-mmoe k-loss))))
-    (print (cat "GPU PTX RecSys Stack Ready (pure --caps none, sm_80..sm_100): "
-                (str tot) " kernels [ple=" (str k-ple) ", sparse_emb=" (str k-emb)
-                ", cross=" (str k-x) ", listwise_attn=" (str k-attn)
-                ", mmoe=" (str k-mmoe) ", loss=" (str k-loss) "]"))
-    tot))
-
+;; Runs the end-to-end pure-Alien CPU PLE + Oblivious GBDT + simplex ensemble + eval pipeline.
 (def main () -> i64 (!io)
   (let* ((n-tr 800) (n-va 300) (d 4)
          (x-tr (let (((v !f64-vec) (f64-vec-make (fx* n-tr d) 0.0))) (fill-x v 0 n-tr d 17)))
@@ -78,9 +57,9 @@
          (y-va (let (((v !f64-vec) (f64-vec-make n-va 0.0))) (fill-labels x-va n-va d 0 v)))
          (w-tr (f64-vec-make n-tr 1.0))
          (w-va (f64-vec-make n-va 1.0))
-         ;; 1. Fit quantile Piecewise-Linear Encoding spec (ready for GPU ml.cuda_ple)
-         (ple-spec (tl/ple-fit-quantiles x-tr n-tr d 4 1.0e-6))
-         (ple-out-d (tl/plespec-out-dim ple-spec))
+         ;; 1. Fit real empirical quantile Piecewise-Linear Encoding spec (4 bins/feature, pure CPU)
+         (ple-spec (ple/ple-fit-quantiles-cpu x-tr n-tr d 4 1.0e-6))
+         (ple-out-d (ple/plecpuspec-out-dim ple-spec))
          ;; 2. Train pure-Alien Oblivious GBDT (ml.gbdt)
          (cfg (gbdt/make-gbdtcfg 36 4 32 0.12 2.0 1.0 1.0 0 42))
          (m-gbdt (gbdt/gbdt-fit x-tr y-tr w-tr n-tr d cfg))
@@ -95,14 +74,14 @@
          ;; 4. Evaluate weighted NE, ROC-AUC, Calibration, and ECE (ml.eval_recsys)
          (m-lin (ev/eval-binary-logits z-lin y-va w-va 10))
          (m-gb  (ev/eval-binary-logits z-gbdt y-va w-va 10))
-         (m-en  (ev/eval-binary-logits z-ens y-va w-va 10))
-         (n-ptx (verify-ptx-stack!)))
-    (print (cat "PLE quantile spec: in_dim=" (str d) " -> ple_dim=" (str ple-out-d)))
+         (m-en  (ev/eval-binary-logits z-ens y-va w-va 10)))
+    (print (cat "PLE CPU quantile spec: in_dim=" (str d) " -> ple_dim=" (str ple-out-d)
+                " (bins=" (str (length (ple/plecpuspec-bin-lo ple-spec))) ")"))
     (print (cat "Linear Baseline | NE=" (str (ev/evalsummary-ne m-lin)) " AUC=" (str (ev/evalsummary-roc-auc m-lin))))
     (print (cat "Oblivious GBDT  | NE=" (str (ev/evalsummary-ne m-gb))  " AUC=" (str (ev/evalsummary-roc-auc m-gb))))
     (print (cat "Simplex Blend   | NE=" (str (ev/evalsummary-ne m-en))  " AUC=" (str (ev/evalsummary-roc-auc m-en))
                 " Cal=" (str (ev/evalsummary-cal-ratio m-en)) " ECE=" (str (ev/evalsummary-ece m-en))
                 " w=[" (str (f64-vec-ref bw 0)) ", " (str (f64-vec-ref bw 1)) "]"))
-    (if (and (f64< (ev/evalsummary-ne m-gb) (ev/evalsummary-ne m-lin)) (fx> n-ptx 200))
+    (if (and (f64< (ev/evalsummary-ne m-gb) (ev/evalsummary-ne m-lin)) (fx> ple-out-d d))
       (progn (print "RECSYS_MULTITASK_PIPELINE_OK") 0)
       1)))

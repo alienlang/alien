@@ -13,7 +13,7 @@
   (import ml.shape :as sh)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
-  (import ml.nn :as nn)
+  (import ml.init :as minit)
   (import ml.autograd :as ag)
   (import ml.optim :as opt)
   (export JaggedBag make-jaggedbag jaggedbag-p
@@ -162,9 +162,7 @@
 
   ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
   (def- fan-in-std ((in-dim i64)) -> f64
-    (if (fx<= in-dim 0)
-      (error "recsys: fan-in-std requires positive in-dim")
-      (f64/ 1.0 (f64sqrt (f64 in-dim)))))
+    (minit/fan-in-std in-dim))
 
   ;; Looks up a required Tensor parameter by key or raises a contextual error.
   (def- param-get ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
@@ -580,7 +578,7 @@
       params
       (let* ((out-dim (car sizes))
              (lkey (ph/rng-split key idx))
-             (lin (nn/init-linear lkey in-dim out-dim t))
+             (lin (minit/init-linear lkey in-dim out-dim t))
              (base (cat prefix (cat "." (str idx))))
              (p1 (put params (cat base ".w") (param-get lin "w")))
              (p2 (put p1 (cat base ".b") (param-get lin "b"))))
@@ -930,7 +928,7 @@
         (if (fx<= sz 0)
           (error (cat "recsys: embedding table size must be positive for " nm))
           (let* ((std (fan-in-std sz))
-                 (tbl (nn/init-normal-tensor (ph/rng-split key idx) (list sz d) std)))
+                 (tbl (minit/init-normal-tensor (ph/rng-split key idx) (list sz d) std)))
             (init-sparse-tables-loop key (fx+ idx 1) d (cdr names) (cdr sizes)
                                      (put acc nm tbl)))))))
 
@@ -1276,8 +1274,8 @@
            (dv (hstucfg-v-dim cfg))
            (uvqk-dim (fx* h (fx+ (fx* 2 dv) (fx* 2 dq))))
            (hdv (fx* h dv))
-           (uvqk (nn/init-linear (ph/rng-split key 0) d uvqk-dim t))
-           (outp (nn/init-linear (ph/rng-split key 1) hdv d t))
+           (uvqk (minit/init-linear (ph/rng-split key 0) d uvqk-dim t))
+           (outp (minit/init-linear (ph/rng-split key 1) hdv d t))
            (p1 (put params (cat prefix ".norm1.w") (ten/tensor-ones (list d) 'f32)))
            (p2 (put p1 (cat prefix ".norm1.b") (ten/tensor-zeros (list d) 'f32)))
            (p3 (put p2 (cat prefix ".uvqk.w") (param-get uvqk "w")))
