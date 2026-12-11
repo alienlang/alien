@@ -41,9 +41,9 @@
     (let ((v (evaluation-value e)) (g (evaluation-gradient e)))
       (and (f64= (f64- v v) 0.0) (fx= d (f64-vec-len g)) (finite-trial? g))))
 
-  ;; Checks one gradient lane against [-tol, tol].
+  ;; Checks one gradient lane against [-tol, tol], rejecting NaN.
   (defmacro lane-ok (g i tol lo)
-    `(let ((_x (f64-vec-ref ,g ,i))) (not (or (f64> _x ,tol) (f64< _x ,lo)))))
+    `(let ((_x (f64-vec-ref ,g ,i))) (and (f64= _x _x) (not (or (f64> _x ,tol) (f64< _x ,lo))))))
 
   ;; Tests the infinity norm against the tolerance 4-wide, exiting at the first unconverged lane.
   (def- within-gradient? ((g f64-vec) (i i64) (size i64) (tol f64) (lo f64)) -> bool
