@@ -212,7 +212,11 @@
       ((= cc (enc/cc-gt)) (enc/cc-lt))
       (t (enc/cc-le))))
 
-  ;; Fast 4-insn compare-and-branch against a small constant fixnum v (0 <= v <= 511):
+  ;; Emit single-instruction CMP/CMN comparing tagged x0 against immediate i59 v in [-511, 511].
+  (def- emit-cmp-i59-imm ((st em/FnEmit) (v i64)) -> em/FnEmit
+    (em/emit-w st (if (>= v 0) (enc/ins-cmp-imm 0 (* v 8)) (enc/ins-cmn-imm 0 (* (- 0 v) 8)))))
+
+  ;; Fast 4-insn compare-and-branch against a small constant fixnum v (-511 <= v <= 511):
   ;; skips loading v into a second register, skips ORR, and avoids register-pair spills.
   (def- emit-cmp-const-falsy ((e fe/MirExpr) (cc i64) (v i64)
                               (env (list (pair str em/VarLoc)))
@@ -222,7 +226,7 @@
       ((em/LowOk s1)
        (let* ((s2 (em/emit-w s1 (enc/ins-tst-7 0)))
               (s3 (em/emit-br-trap-inv s2 (enc/cc-ne)))
-              (s4 (em/emit-w s3 (enc/ins-cmp-imm 0 (* v 8)))))
+              (s4 (emit-cmp-i59-imm s3 v)))
          (em/LowOk (em/emit-bcond s4 (enc/cc-invert cc) false-lbl))))))
 
   (def- lower-branch-cmp-pair ((cc i64) (l fe/MirExpr) (r fe/MirExpr)
@@ -242,13 +246,13 @@
                                 (st em/FnEmit) (false-lbl i64)) -> em/LowRes
     (match r
       ((fe/MEInt v)
-       (if (and (>= v 0) (<= v 511))
+       (if (and (>= v -511) (<= v 511))
          (emit-cmp-const-falsy l cc v env st false-lbl)
          (lower-branch-cmp-pair cc l r env st false-lbl)))
       (_
        (match l
          ((fe/MEInt v)
-          (if (and (>= v 0) (<= v 511))
+          (if (and (>= v -511) (<= v 511))
             (emit-cmp-const-falsy r (cmp-cc-swap cc) v env st false-lbl)
             (lower-branch-cmp-pair cc l r env st false-lbl)))
          (_ (lower-branch-cmp-pair cc l r env st false-lbl))))))
@@ -322,8 +326,8 @@
       ((em/LowErr c m) (em/LowErr c m))
       ((em/LowOk s1)
        (let ((s1w (em/emit-charge-work1 s1)))
-         (if (and (>= v 0) (<= v 511))
-           (em/LowOk (em/emit-bcond (em/emit-w s1w (enc/ins-cmp-imm 0 (* v 8))) (enc/cc-ne) false-lbl))
+         (if (and (>= v -511) (<= v 511))
+           (em/LowOk (em/emit-bcond (emit-cmp-i59-imm s1w v) (enc/cc-ne) false-lbl))
            (let ((s2 (em/emit-fixnum s1w 9 v)))
              (em/LowOk (em/emit-bcond (em/emit-w s2 (enc/ins-cmp-reg 0 9)) (enc/cc-ne) false-lbl))))))))
 
@@ -439,8 +443,8 @@
       st
       (let* ((k (car keys))
              (s0 (em/emit-charge-work1 st))
-             (s1 (if (and (>= k 0) (<= k 511))
-                   (em/emit-w s0 (enc/ins-cmp-imm 0 (* k 8)))
+             (s1 (if (and (>= k -511) (<= k 511))
+                   (emit-cmp-i59-imm s0 k)
                    (em/emit-w (em/emit-fixnum s0 9 k) (enc/ins-cmp-reg 0 9))))
              (s2 (em/emit-bcond s1 (enc/cc-eq) arm-lbl)))
         (emit-case-key-tests (cdr keys) arm-lbl s2))))
@@ -651,31 +655,87 @@
            (lower-binop-pair op lhs rhs env st))))
       (_ (lower-binop-pair op lhs rhs env st))))
 
-  ;; Lower MEBinOp with immediate ADDS/SUBS, constant arithmetic, and atom fast paths.
+  ;; Straight-line inline comparison against immediate i59 v in [-511, 511] (value position).
+  (def- emit-inline-cmp-imm ((st em/FnEmit) (cc i64) (v i64)) -> em/FnEmit
+    (let* ((s1 (em/emit-w st (enc/ins-tst-7 0)))
+           (s2 (em/emit-br-trap-inv s1 (enc/cc-ne)))
+           (s3 (emit-cmp-i59-imm s2 v))
+           (s4 (em/emit-w s3 (enc/ins-cset 0 cc))))
+      (em/emit-bool-box s4)))
+
+  ;; Straight-line inline `=` against immediate i59 v in [-511, 511] (exact 1-unit work charge).
+  (def- emit-inline-eq-imm ((st em/FnEmit) (v i64)) -> em/FnEmit
+    (let* ((s1 (em/emit-charge-work1 st))
+           (s2 (emit-cmp-i59-imm s1 v))
+           (s3 (em/emit-w s2 (enc/ins-cset 0 (enc/cc-eq)))))
+      (em/emit-bool-box s3)))
+
+  ;; Lower MEBinOp with immediate ADDS/SUBS/CMP/CMN, constant arithmetic, and atom fast paths.
   (def- lower-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                      (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (let ((is-add (equal op "+"))
-          (is-sub (equal op "-")))
+          (is-sub (equal op "-"))
+          (cmp-cc (cmp-op-cc op)))
       (cond
         ((or is-add is-sub)
          (match rhs
            ((fe/MEInt v)
-            (if (and (>= v 0) (<= v 511))
+            (if (and (>= v -511) (<= v 511))
               (match (lower-expr lhs env st nil)
                 ((em/LowErr c m) (em/LowErr c m))
-                ((em/LowOk s1) (em/LowOk (emit-inline-addsub-imm s1 is-sub v))))
+                ((em/LowOk s1)
+                 (let ((eff-sub (if (>= v 0) is-sub (not is-sub)))
+                       (mag (if (>= v 0) v (- 0 v))))
+                   (em/LowOk (emit-inline-addsub-imm s1 eff-sub mag)))))
               (lower-binop-pair op lhs rhs env st)))
            (_
             (if is-add
               (match lhs
                 ((fe/MEInt v)
-                 (if (and (>= v 0) (<= v 511))
+                 (if (and (>= v -511) (<= v 511))
                    (match (lower-expr rhs env st nil)
                      ((em/LowErr c m) (em/LowErr c m))
-                     ((em/LowOk s1) (em/LowOk (emit-inline-addsub-imm s1 nil v))))
+                     ((em/LowOk s1)
+                      (let ((eff-sub (< v 0))
+                            (mag (if (>= v 0) v (- 0 v))))
+                        (em/LowOk (emit-inline-addsub-imm s1 eff-sub mag)))))
                    (lower-binop-pair op lhs rhs env st)))
                 (_ (lower-binop-pair op lhs rhs env st)))
               (lower-binop-pair op lhs rhs env st)))))
+        ((>= cmp-cc 0)
+         (match rhs
+           ((fe/MEInt v)
+            (if (and (>= v -511) (<= v 511))
+              (match (lower-expr lhs env st nil)
+                ((em/LowErr c m) (em/LowErr c m))
+                ((em/LowOk s1) (em/LowOk (emit-inline-cmp-imm s1 cmp-cc v))))
+              (lower-binop-pair op lhs rhs env st)))
+           (_
+            (match lhs
+              ((fe/MEInt v)
+               (if (and (>= v -511) (<= v 511))
+                 (match (lower-expr rhs env st nil)
+                   ((em/LowErr c m) (em/LowErr c m))
+                   ((em/LowOk s1) (em/LowOk (emit-inline-cmp-imm s1 (cmp-cc-swap cmp-cc) v))))
+                 (lower-binop-pair op lhs rhs env st)))
+              (_ (lower-binop-pair op lhs rhs env st))))))
+        ((equal op "=")
+         (match rhs
+           ((fe/MEInt v)
+            (if (and (>= v -511) (<= v 511))
+              (match (lower-expr lhs env st nil)
+                ((em/LowErr c m) (em/LowErr c m))
+                ((em/LowOk s1) (em/LowOk (emit-inline-eq-imm s1 v))))
+              (lower-binop-pair op lhs rhs env st)))
+           (_
+            (match lhs
+              ((fe/MEInt v)
+               (if (and (>= v -511) (<= v 511))
+                 (match (lower-expr rhs env st nil)
+                   ((em/LowErr c m) (em/LowErr c m))
+                   ((em/LowOk s1) (em/LowOk (emit-inline-eq-imm s1 v))))
+                 (lower-binop-pair op lhs rhs env st)))
+              (_ (lower-binop-pair op lhs rhs env st))))))
         ((equal op "*")
          (match rhs
            ((fe/MEInt v)
@@ -1305,8 +1365,11 @@
                 ((em/LowOk s1)
                  (let ((t2 (em/emit-call-fn (em/emit-imm64 s1 2 tag) (stubs/STUB-MK-STRUCT2))))
                    (em/LowOk (em/emit-err-tbz t2 2))))))
-             ((or (= n 3) (= n 4))
-              (let ((sid (if (= n 3) (stubs/STUB-MK-STRUCT3) (stubs/STUB-MK-STRUCT4))))
+             ((and (>= n 3) (<= n 6))
+              (let ((sid (cond ((= n 3) (stubs/STUB-MK-STRUCT3))
+                               ((= n 4) (stubs/STUB-MK-STRUCT4))
+                               ((= n 5) (stubs/STUB-MK-STRUCT5))
+                               (t (stubs/STUB-MK-STRUCT6)))))
                 (match (lower-args-rev-regs args env st)
                   ((em/LowErr c m) (em/LowErr c m))
                   ((em/LowOk s1)

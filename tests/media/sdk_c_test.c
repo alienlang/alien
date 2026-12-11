@@ -160,6 +160,7 @@ static void test_abi_and_validation(void) {
             uint8_t  raw[sizeof(AmmImage)];
         } aliased_in;
         amm_image_init(&aliased_in.img_u);
+        aliased_in.img_u.width = 7u;
         uint8_t snap[sizeof(AmmImage)];
         memcpy(snap, aliased_in.raw, sizeof(snap));
         CHECK(amm_decode(aliased_in.raw, sizeof(aliased_in.raw), NULL, &aliased_in.img_u) == AMM_ERR_INVALID_ARG);
@@ -172,6 +173,25 @@ static void test_abi_and_validation(void) {
         amm_image_init(&aliased_lim.img_u);
         CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), &aliased_lim.lim_u, &aliased_lim.img_u) == AMM_ERR_INVALID_ARG);
         CHECK(aliased_lim.img_u.struct_size == sizeof(AmmImage));
+
+        /* R581: limits->struct_size is disjoint from out; only the limits tail overlaps out. */
+        union {
+            uint64_t align[16];
+            uint8_t  raw[128];
+        } lbuf;
+        memset(&lbuf, 0, sizeof(lbuf));
+        AmmLimits lval = amm_limits_default();
+        memcpy(lbuf.raw, &lval, sizeof(lval));
+        AmmImage oval;
+        amm_image_init(&oval);
+        oval.width = 7u;
+        memcpy(lbuf.raw + 8, &oval, sizeof(oval));
+        uint8_t lsnap[sizeof(lbuf.raw)];
+        memcpy(lsnap, lbuf.raw, sizeof(lsnap));
+        CHECK(amm_decode(k_tiny_png, sizeof(k_tiny_png), (const AmmLimits *)(const void *)lbuf.raw,
+                         (AmmImage *)(void *)(lbuf.raw + 8)) == AMM_ERR_INVALID_ARG);
+        CHECK(strstr(amm_last_error(), "overlapping") != NULL);
+        CHECK(memcmp(lbuf.raw, lsnap, sizeof(lsnap)) == 0);
     }
 
     /* Unknown format -> UNSUPPORTED_FORMAT */

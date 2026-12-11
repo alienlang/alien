@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 166 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_us/1, xav_fpm_us_put/2, xav_fpm_bare_p/1, xav_fpm_hp/1, xav_fpm_hp_put/2, xav_hp_join/2, xav_amir_hp_r12_ok_p/3, xav_amir_hp_step/6, xav_amir_hp_step_call/3, xav_amir_hp_prove_edge/6, xav_amir_mark_hp_edges/5, xav_us_add/4, xav_us_sub/4, xav_us_cut/3, xav_us_hit_p/3, xav_us_first_hit/3, xav_us_drop_below/2, xav_us_union/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_a64_first_bit/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5, xav_a64_sclo_mark_p/1, xav_a64_xstr_base_len/1, xav_a64_xstr_pay_rem/1, xav_a64_ro_mark_p/1, xav_a64_xstr_step_add/3, xav_a64_ro_load_bounded_p/3, xav_a64_ro_load_ok_p/4, xav_a64_ro_sa_load_ok_p/2, xav_a64_ubnd_alu_val/3, xav_a64_consts_inval_cset/2, xav_a64_build_xstr_lens/3, xav_a64_sa_step_ro_ubnd/6, xav_a64_sa_refine_ro_ubnd/5, xav_a64_sa_spoff_store/12, xav_a64_sa_prune_order/8, xav_a64_sa_imm_before/4, xav_a64_sa_sum_used8/1, xav_a64_sa_sum_eq_p/2, xav_a64_sa_sum_zero_p/1, xav_a64_sa_fp_bfs/4, xav_a64_sa_wl_enq/4, xav_a64_mv_flags_active_p/5, xav_a64_word_bit_overlap_p/4, xav_a64_load_width/1, xav_a64_load_off/1, xav_a64_code_lbl_mark/0, xav_a64_crec_field_ok_p/3, xav_a64_crec_store_ok_p/3, xav_a64_catch_top_src_ok_p/2, xav_a64_crec_install_src_p/2]).
+-export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_us/1, xav_fpm_us_put/2, xav_fpm_bare_p/1, xav_fpm_hp/1, xav_fpm_hp_put/2, xav_hp_join/2, xav_amir_hp_r12_ok_p/3, xav_amir_hp_step/6, xav_amir_hp_step_call/3, xav_amir_hp_prove_edge/6, xav_amir_mark_hp_edges/5, xav_us_add/4, xav_us_sub/4, xav_us_cut/3, xav_us_hit_p/3, xav_us_first_hit/3, xav_us_drop_below/2, xav_us_union/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_a64_first_bit/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_vsib_width/1, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_slot_eq_match_list/2, xav_eqi_sim_loop/8, xav_slot_eq_sim/5, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6, xav_nonnil_guard_edge/5, xav_a64_sclo_mark_p/1, xav_a64_xstr_base_len/1, xav_a64_xstr_pay_rem/1, xav_a64_ro_mark_p/1, xav_a64_xstr_step_add/3, xav_a64_ro_load_bounded_p/3, xav_a64_ro_load_ok_p/4, xav_a64_ro_sa_load_ok_p/2, xav_a64_ubnd_alu_val/3, xav_a64_hp_pre_merge/2, xav_a64_hp_pre_step/6, xav_a64_consts_inval_cset/2, xav_a64_build_xstr_lens/3, xav_a64_sa_step_ro_ubnd/6, xav_a64_sa_refine_ro_ubnd/5, xav_a64_sa_spoff_store/12, xav_a64_sa_prune_order/8, xav_a64_sa_imm_before/4, xav_a64_sa_sum_used8/1, xav_a64_sa_sum_eq_p/2, xav_a64_sa_sum_zero_p/1, xav_a64_sa_fp_bfs/4, xav_a64_sa_wl_enq/4, xav_a64_mv_flags_active_p/5, xav_a64_word_bit_overlap_p/4, xav_a64_load_width/1, xav_a64_load_off/1, xav_a64_code_lbl_mark/0, xav_a64_crec_field_ok_p/3, xav_a64_crec_store_ok_p/3, xav_a64_catch_top_src_ok_p/2, xav_a64_crec_install_src_p/2]).
 
 %% Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
 %% unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
@@ -3516,7 +3516,10 @@ xav_a64_ubnd_alu_val(Op, Ins, Sub0) ->
                 (Imms < Immr) andalso
                 (al_wrap((al_wrap((64 - Immr)) + al_wrap((Imms + 1)))) =< 31)) of
                 true -> al_wrap((al_wrap((al_wrap((al_wrap((1 bsl (al_wrap((Imms + 1)) band 63))) - 1)) bsl (al_wrap((64 - Immr)) band 63))) + 1));
-                false -> 0
+                false -> case (Sub > 0) of
+                    true -> Sub0;
+                    false -> 0
+                end
             end
         end;
         ubfm -> Immr_1 = xav_i3(Ins),
@@ -3554,6 +3557,143 @@ xav_a64_ubnd_alu_val(Op, Ins, Sub0) ->
             false -> 0
         end;
         _ -> 0
+    end.
+
+%% Merge two AArch64 `hp-pre` maps at a CFG join: keep identical register deltas (`0..30`) and intersect the 8-byte
+%% alignment bitmask stored under key `100` via bitwise `and`.
+% -spec xav_a64_hp_pre_merge(xai_int_int_map(), xai_int_int_map()) -> xai_int_int_map().
+xav_a64_hp_pre_merge(A, B) ->
+    case (A =:= B) of
+        true -> A;
+        false -> case ((al_len(A) =:= 0) orelse (al_len(B) =:= 0)) of
+            true -> #{};
+            false -> A8 = (al_map_get_or(A, 100, 0) band al_map_get_or(B, 100, 0)),
+            M0 = al_map_fold(fun(Acc, K, V) -> case ((K < 31) andalso maps:is_key(K, B) andalso (V =:= maps:get(K, B, nil))) of
+        true -> al_put(Acc, K, V);
+        false -> Acc
+    end end, #{}, A),
+            case (A8 =:= 0) of
+                true -> M0;
+                false -> al_put(M0, 100, A8)
+            end
+        end
+    end.
+
+%% Advance AArch64 `hp-pre` (`0..30 -> positive 8-byte-aligned delta above x27`, or `-1` for a dynamic bump proven
+%% non-negative, non-wrapping `<= 1 GiB` via `ubnds` and 8-byte aligned via key `100`); clears on any `x27`/`x26` write.
+% -spec xav_a64_hp_pre_step(list(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer(), integer()) -> xai_int_int_map().
+xav_a64_hp_pre_step(Ins, HpPre, Consts, Ubnds, Um, Wmask) ->
+    case (not ((Wmask band (xav_bit(27) bor xav_bit(26))) =:= 0)) of
+        true -> #{};
+        false ->
+            Op = al_car(Ins),
+            Hp0 = case (al_len(HpPre) =:= 0) of
+                true -> HpPre;
+                false ->
+                    al_map_fold(fun(Acc, K, _V) -> case ((K < 31) andalso (not ((Wmask band xav_bit(K)) =:= 0))) of
+        true -> maps:remove(K, Acc);
+        false -> Acc
+    end end, HpPre, HpPre)
+            end,
+            A8In = al_map_get_or(HpPre, 100, 0),
+            A80 = (A8In band (Wmask bxor 2147483647)),
+            Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
+                true -> xav_i1(Ins);
+                false -> -1
+            end,
+            A8Gen = case ((Rd < 0) orelse (Rd >= 31)) of
+                true -> 0;
+                false -> case ((Op =:= 'and-bm') andalso (xav_i3(Ins) =:= 61) andalso (xav_i4(Ins) =:= 60)) of
+                    true -> xav_bit(Rd);
+                    false -> case ((Op =:= ubfm) andalso
+                        al_truthy(fixnump(xav_i3(Ins))) andalso
+                        al_truthy(fixnump(xav_i4(Ins))) andalso
+                        (xav_i3(Ins) >= 33) andalso
+                        (xav_i3(Ins) =< 61) andalso
+                        (xav_i3(Ins) =:= al_wrap((xav_i4(Ins) + 1)))) of
+                        true -> xav_bit(Rd);
+                        false -> case ((Op =:= 'mov-rr') andalso
+                            al_truthy(fixnump(xav_i2(Ins))) andalso
+                            (xav_i2(Ins) < 31) andalso
+                            (not ((A8In band xav_bit(xav_i2(Ins))) =:= 0))) of
+                            true -> xav_bit(Rd);
+                            false -> case (((Op =:= 'add-i') orelse (Op =:= 'sub-i')) andalso
+                                al_truthy(fixnump(xav_i2(Ins))) andalso
+                                (xav_i2(Ins) < 31) andalso
+                                (not ((A8In band xav_bit(xav_i2(Ins))) =:= 0)) andalso
+                                ((xav_i3(Ins) band 7) =:= 0)) of
+                                true -> xav_bit(Rd);
+                                false -> case (((Op =:= 'add-i12') orelse (Op =:= 'sub-i12')) andalso
+                                    al_truthy(fixnump(xav_i2(Ins))) andalso
+                                    (xav_i2(Ins) < 31) andalso
+                                    (not ((A8In band xav_bit(xav_i2(Ins))) =:= 0))) of
+                                    true -> xav_bit(Rd);
+                                    false -> 0
+                                end
+                            end
+                        end
+                    end
+                end
+            end,
+            A81 = (A80 bor A8Gen),
+            Hp1 = case (not (A81 =:= 0)) of
+                true -> al_put(Hp0, 100, A81);
+                false -> case maps:is_key(100, Hp0) of
+                    true -> maps:remove(100, Hp0);
+                    false -> Hp0
+                end
+            end,
+            case ((Rd < 0) orelse (Rd >= 31)) of
+                true -> Hp1;
+                false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso (xav_i2(Ins) =:= 27)) of
+                    true -> D = case (Op =:= 'add-i12') of
+                        true -> al_wrap((xav_i3(Ins) * 4096));
+                        false -> xav_i3(Ins)
+                    end,
+                    case ((D > 0) andalso ((D band 7) =:= 0) andalso (D =< 1073741824)) of
+                        true -> al_put(Hp1, Rd, D);
+                        false -> Hp1
+                    end;
+                    false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
+                        (xav_i2(Ins) < 31) andalso
+                        maps:is_key(xav_i2(Ins), HpPre)) of
+                        true -> B = maps:get(xav_i2(Ins), HpPre, nil),
+                        D_1 = case (Op =:= 'add-i12') of
+                            true -> al_wrap((xav_i3(Ins) * 4096));
+                            false -> xav_i3(Ins)
+                        end,
+                        case ((B > 0) andalso
+                            ((B band 7) =:= 0) andalso
+                            (D_1 > 0) andalso
+                            ((D_1 band 7) =:= 0) andalso
+                            (al_wrap((B + D_1)) =< 1073741824)) of
+                            true -> al_put(Hp1, Rd, al_wrap((B + D_1)));
+                            false -> Hp1
+                        end;
+                        false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso (xav_i2(Ins) =:= 27)) of
+                            true -> Rm = xav_i3(Ins),
+                            case maps:is_key(Rm, Consts) of
+                                true -> C = maps:get(Rm, Consts, nil),
+                                case ((C > 0) andalso (C =< 1073741824) andalso ((C band 7) =:= 0)) of
+                                    true -> al_put(Hp1, Rd, C);
+                                    false -> Hp1
+                                end;
+                                false -> case ((Rm < 31) andalso
+                                    (not ((Um band xav_bit(Rm)) =:= 0)) andalso
+                                    (not ((A8In band xav_bit(Rm)) =:= 0)) andalso
+                                    al_truthy(begin
+                                        U = (maps:get(Rm, Ubnds, nil) band 2147483647),
+                                        ((U > 0) andalso (U =< 1073741824))
+                                    end)) of
+                                    true -> al_put(Hp1, Rd, -1);
+                                    false -> Hp1
+                                end
+                            end;
+                            false -> Hp1
+                        end
+                    end
+                end
+            end
     end.
 
 %% Drop tracked `cset` unsigned-bound keys `5000+d` from `consts` when `wmask` writes `d` or source `r` (O(1) skip via `5030`).

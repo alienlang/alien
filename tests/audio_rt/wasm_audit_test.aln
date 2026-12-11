@@ -335,7 +335,26 @@
          (bq-haddr (wl/wasm-region-addr bq bq-wml "hist_bq8"))
          (m-xf-nomask (patch-func-body bq-u 20
                         (strbuf-to-str
-                          (we/sb-f32-st! (we/sb-f32-c! (we/sb-lget! (strbuf-new 24) 0) 0) 2 bq-haddr)))))
+                          (we/sb-f32-st! (we/sb-f32-c! (we/sb-lget! (strbuf-new 24) 0) 0) 2 bq-haddr))))
+         ;; 37. Unbounded dynamic addend added to slab region base (`i32.add (i32.const bk_0_tgt) (local.get 0)`).
+         (m-add-unb (patch-func-body bq-u 20
+                      (strbuf-to-str
+                        (we/sb-f32-st!
+                          (we/sb-f32-c!
+                            (we/sb-op! (we/sb-lget! (we/sb-i32-c! (strbuf-new 32) bq-taddr) 0) (we/OP-I32-ADD))
+                            0)
+                          2 0))))
+         ;; 38. Bounded dynamic addend exceeding slab region size (`i32.add bk_0_tgt (local.get 0 & 255)`, 255 >= 160).
+         (m-add-oob (patch-func-body bq-u 20
+                      (strbuf-to-str
+                        (we/sb-f32-st!
+                          (we/sb-f32-c!
+                            (we/sb-op!
+                              (we/sb-op! (we/sb-i32-c! (we/sb-lget! (we/sb-i32-c! (strbuf-new 32) bq-taddr) 0) 255)
+                                         (we/OP-I32-AND))
+                              (we/OP-I32-ADD))
+                            0)
+                          2 0)))))
     (and (neg-rejects p nil m-mm "decode failed")
          (neg-rejects p nil m-lane-st "unknown or disallowed opcode")
          (neg-rejects p nil m-relsimd "unknown or disallowed opcode")
@@ -353,7 +372,9 @@
          (neg-rejects p t m-dyn-hdr "overlaps header atomic word")
          (neg-rejects p t m-sh-ov "overlaps header atomic word")
          (neg-rejects bq nil m-xf-oob "exceeds target region bounds")
-         (neg-rejects bq nil m-xf-nomask "unproven dynamic offset into crossfade history region"))))
+         (neg-rejects bq nil m-xf-nomask "unproven dynamic offset into crossfade history region")
+         (neg-rejects bq nil m-add-unb "unproven dynamic store")
+         (neg-rejects bq nil m-add-oob "unproven dynamic store"))))
 
 ;; Minimal valid shared Lean model text for pure WasmBundle manifest tests.
 (def- mini-model () -> str

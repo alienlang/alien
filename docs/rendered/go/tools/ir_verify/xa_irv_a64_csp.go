@@ -4109,7 +4109,8 @@ func xavA64CspMidRen(st []any, v []any, j int64, bid int64, ax []any) []any {
 	}
 }
 
-// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+// `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 // local
 func xavA64CspRunBlk(v []any, j int64, e int64, st []any, cx []any, ax []any, bstart map[any]any, s int64) []any {
 	if (j >= e) {
@@ -4119,12 +4120,10 @@ func xavA64CspRunBlk(v []any, j int64, e int64, st []any, cx []any, ax []any, bs
 		ins := alAt(v, j)
 		if ((bid >= 0) && alEq(alHead(ins), alSym("csneg"))) {
 			st1 := xavA64CspStep(st, ins, j, cx)
-			st2 := xavA64CspRenameChain(
-				st1,
-				xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j)),
-				alAt(ax, 8),
-			)
-			return xavA64CspRunBlk(v, alWrap((j + 1)), e, st2, cx, ax, bstart, s)
+			ch := xavA64CspEdgeRen(ax, alAt(alAt(ax, 2), alWrap((j - 1))), bid, alAt(alAt(ax, 2), j))
+			st2 := xavA64CspRenameChain(st1, ch, alAt(ax, 8))
+			st3 := func() any { if pairp(ch) { return xavA64CspBadSelClobIns(st1, st2, alAt(v, alWrap((j - 1))), ch, alAt(ax, 8)) }; return st2 }()
+			return xavA64CspRunBlk(v, alWrap((j + 1)), e, st3, cx, ax, bstart, s)
 		} else {
 			st1 := func() any { if (bid >= 0) { return xavA64CspMidRen(st, v, j, bid, ax) }; return st }()
 			return xavA64CspRunBlk(v, alWrap((j + 1)), e, xavA64CspStep(st1, ins, j, cx), cx, ax, bstart, s)

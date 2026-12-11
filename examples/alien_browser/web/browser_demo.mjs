@@ -18,13 +18,15 @@ const ASSET_VER = "17.0";
 
 // Pure V17 device-pixel inverse mapping with ancestor-clipped viewport bounds (§12.2.1).
 export function localDevPointFromRect(clientX, clientY, rect, backingW, backingH, zoom = 1) {
-  const rw = Math.max(1, Number(rect && rect.width) || 1);
-  const rh = Math.max(1, Number(rect && rect.height) || 1);
+  const rawW = Number(rect && rect.width);
+  const rawH = Number(rect && rect.height);
+  const rw = rawW > 0 ? rawW : 1;
+  const rh = rawH > 0 ? rawH : 1;
   const bw = Math.max(1, backingW | 0);
   const bh = Math.max(1, backingH | 0);
   const rx = (clientX - (Number(rect && rect.left) || 0));
   const ry = (clientY - (Number(rect && rect.top) || 0));
-  const inside = rx >= 0 && rx < rw && ry >= 0 && ry < rh;
+  const inside = rawW > 0 && rawH > 0 && rx >= 0 && rx < rw && ry >= 0 && ry < rh;
   const ix = Math.max(0, Math.min(bw - 1, Math.floor((rx * bw) / rw)));
   const iy = Math.max(0, Math.min(bh - 1, Math.floor((ry * bh) / rh)));
   const z = Number(zoom) > 0 ? Number(zoom) : 1;
@@ -46,7 +48,9 @@ export function v17SameOriginHttpsBarrier(docUrl, actionUrl, tupleMatch = true) 
 // Pure V17 one-shot click token admission gate (§12.2.4).
 export function v17CheckClickToken(token, nowMs, curNavSeq, curInc) {
   if (!token || token.consumed) return false;
-  if (Number(nowMs) > Number(token.deadlineMs)) return false;
+  const now = Number(nowMs);
+  const dl = Number(token.deadlineMs);
+  if (!Number.isFinite(now) || !Number.isFinite(dl) || now > dl) return false;
   if (token.navSeq !== curNavSeq || token.inc !== curInc) return false;
   token.consumed = true;
   return true;
