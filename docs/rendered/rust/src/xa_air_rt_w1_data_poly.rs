@@ -3915,10 +3915,34 @@ fn xa_air_rt_w1d_poly_part_05() -> Val {
             vec![sym("val")],
             vec![sym("attrs"), sym("noguard")],
             vec![
-                sym("memcpy"),
-                vec![sym("i64->ptr"), vec![sym("+"), sym("cur"), 16]],
-                vec![sym("i64->ptr"), sym("src")],
-                sym("n")
+                sym("if"),
+                vec![sym("u>="), sym("n"), 64],
+                vec![
+                    sym("impl"),
+                    vec![
+                        sym("x86-64"),
+                        vec![sym("call-void"), "rt_w1f_u8_copy_avx", vec![sym("+"), sym("cur"), 16], sym("src"), sym("n")]
+                    ],
+                    vec![
+                        sym("aarch64"),
+                        vec![sym("call-void"), "rt_w1f_u8_copy_avx", vec![sym("+"), sym("cur"), 16], sym("src"), sym("n")]
+                    ],
+                    vec![
+                        sym("portable"),
+                        vec![
+                            sym("memcpy"),
+                            vec![sym("i64->ptr"), vec![sym("+"), sym("cur"), 16]],
+                            vec![sym("i64->ptr"), sym("src")],
+                            sym("n")
+                        ]
+                    ]
+                ],
+                vec![
+                    sym("memcpy"),
+                    vec![sym("i64->ptr"), vec![sym("+"), sym("cur"), 16]],
+                    vec![sym("i64->ptr"), sym("src")],
+                    sym("n")
+                ]
             ],
             vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("cur"), 2]]]
         ],
@@ -3936,10 +3960,46 @@ fn xa_air_rt_w1d_poly_part_05() -> Val {
                     vec![sym("os"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("s")], 2]]
                 ],
                 vec![
-                    sym("memcpy"),
-                    vec![sym("i64->ptr"), vec![sym("+"), sym("oo"), 16]],
-                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("+"), sym("os"), 16], sym("si")]],
-                    sym("sub_len")
+                    sym("if"),
+                    vec![sym("u>="), sym("sub_len"), 64],
+                    vec![
+                        sym("impl"),
+                        vec![
+                            sym("x86-64"),
+                            vec![
+                                sym("call-void"),
+                                "rt_w1f_u8_copy_avx",
+                                vec![sym("+"), sym("oo"), 16],
+                                vec![sym("+"), vec![sym("+"), sym("os"), 16], sym("si")],
+                                sym("sub_len")
+                            ]
+                        ],
+                        vec![
+                            sym("aarch64"),
+                            vec![
+                                sym("call-void"),
+                                "rt_w1f_u8_copy_avx",
+                                vec![sym("+"), sym("oo"), 16],
+                                vec![sym("+"), vec![sym("+"), sym("os"), 16], sym("si")],
+                                sym("sub_len")
+                            ]
+                        ],
+                        vec![
+                            sym("portable"),
+                            vec![
+                                sym("memcpy"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("oo"), 16]],
+                                vec![sym("i64->ptr"), vec![sym("+"), vec![sym("+"), sym("os"), 16], sym("si")]],
+                                sym("sub_len")
+                            ]
+                        ]
+                    ],
+                    vec![
+                        sym("memcpy"),
+                        vec![sym("i64->ptr"), vec![sym("+"), sym("oo"), 16]],
+                        vec![sym("i64->ptr"), vec![sym("+"), vec![sym("+"), sym("os"), 16], sym("si")]],
+                        sym("sub_len")
+                    ]
                 ],
                 vec![sym("ret"), sym("out")]
             ]
@@ -9422,7 +9482,18 @@ fn xa_air_rt_w1d_poly_part_19() -> Val {
                 vec![
                     sym("if"),
                     vec![sym("u>="), sym("count"), 2048],
-                    vec![sym("memcpy"), sym("dp"), sym("sp"), sym("count")],
+                    vec![
+                        sym("impl"),
+                        vec![
+                            sym("x86-64"),
+                            vec![sym("call-void"), "rt_w1f_u8_copy_avx", sym("dst_i"), sym("src_i"), sym("count")]
+                        ],
+                        vec![
+                            sym("aarch64"),
+                            vec![sym("call-void"), "rt_w1f_u8_copy_avx", sym("dst_i"), sym("src_i"), sym("count")]
+                        ],
+                        vec![sym("portable"), vec![sym("memcpy"), sym("dp"), sym("sp"), sym("count")]]
+                    ],
                     vec![
                         sym("let"),
                         vec![
