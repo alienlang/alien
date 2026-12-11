@@ -10,6 +10,7 @@
 
 (module ml.cuda_fused_flash_decode
   (import ml.cuda_moe_route_fused :as mr)
+  (import ml.cuda_fused_flash_decode_tc :as tc)
   (export FlashDecodeCfg make-flashdecodecfg flashdecodecfg-p
           flashdecodecfg-dt flashdecodecfg-batch flashdecodecfg-n-q-heads flashdecodecfg-n-kv-heads
           flashdecodecfg-head-dim flashdecodecfg-kv-len flashdecodecfg-n-splits
@@ -563,7 +564,7 @@
   ;; Return all 7 PTX kernels for arch ("sm_80" or "sm_90").
   (def ffd-all-kernels-for ((arch str)) -> (list FfdKernel)
     (check-arch! arch)
-    (cons (make-ffdkernel (ffd-gqa4-name) (ffd-gqa4-ptx arch) 128)
+    (cons (make-ffdkernel (tc/ffd-tc-name) (tc/ffd-tc-ptx arch) 32)
           (flatmap (lambda ((dt sym))
                      (list (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
                            (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
@@ -598,7 +599,7 @@
            (use-g4 (and (eq dt 'bf16) (fx= d 128) (fx= hq (fx* hkv 4))
                         (not (flashdecodecfg-paged c)) (not (f64> (flashdecodecfg-softcap c) 0.0))))
            (p5 (if use-g4
-                 (mr/pe-klaunch "ffd" p4 kids (ffd-gqa4-name) (list s hkv b) 128
+                 (mr/pe-klaunch "ffd" p4 kids (tc/ffd-tc-name) (list s hkv b) 32
                    (list (rd dt rq) (rd dt rk) (rd dt rv)
                          (cat "w:f32:" (mr/pe-rref r-po)) (cat "w:f32:" (mr/pe-rref r-pl))
                          (u32a b) (u32a hq) (u32a hkv) (u32a tkv) (u32a s)
@@ -629,7 +630,7 @@
      (c FlashDecodeCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
     (check-arch! arch) (check-cfg! c)
     (let* ((dt (flashdecodecfg-dt c))
-           (ks (list (make-ffdkernel (ffd-gqa4-name) (ffd-gqa4-ptx arch) 128)
+           (ks (list (make-ffdkernel (tc/ffd-tc-name) (tc/ffd-tc-ptx arch) 32)
                      (make-ffdkernel (ffd-split-name dt) (ffd-split-ptx arch dt) 128)
                      (make-ffdkernel (ffd-reduce-name dt) (ffd-reduce-ptx arch dt) 128)))
            (lr (load-ks! load-k ks (map))))
