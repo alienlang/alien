@@ -182,23 +182,26 @@
                      (m (map str GgufTensor)) (order (list str))) -> (pair (map str GgufTensor) (list str))
     (if (null infos) (cons m (reverse order))
       (let* ((ti (car infos))
-             (rel (gguftensor-offset ti))
-             (abs (fx+ base rel)))
+             (rel (gguftensor-offset ti)))
         (cond
           ((not (fx= (fxmod rel align) 0)) (error (cat "gguf: misaligned tensor " (gguftensor-name ti))))
           ;; base <= size, rel <= size - base and nbytes <= size - abs, by subtraction (no wraparound).
-          ((or (fx> base size) (fx> rel (fx- size base)) (fx> (gguftensor-nbytes ti) (fx- size abs)))
+          ((or (fx> base size) (fx> rel (fx- size base)))
+           (error (cat "gguf: tensor past end of file " (gguftensor-name ti))))
+          ((fx> (gguftensor-nbytes ti) (fx- size (fx+ base rel)))
            (error (cat "gguf: tensor past end of file " (gguftensor-name ti))))
           ((has m (gguftensor-name ti)) (error (cat "gguf: duplicate tensor " (gguftensor-name ti))))
-          (t (place-infos (cdr infos) base align size
-               (put m (gguftensor-name ti) (make-gguftensor (gguftensor-name ti) (gguftensor-dims ti) (gguftensor-type ti)
-                                                           abs (gguftensor-nbytes ti)))
-               (cons (gguftensor-name ti) order)))))))
+          (t (let ((abs (fx+ base rel)))
+               (place-infos (cdr infos) base align size
+                 (put m (gguftensor-name ti) (make-gguftensor (gguftensor-name ti) (gguftensor-dims ti) (gguftensor-type ti)
+                                                             abs (gguftensor-nbytes ti)))
+                 (cons (gguftensor-name ti) order))))))))
 
   ;; Parses the GGUF header held in buf, a prefix of the size-byte file at path (the whole file or at
   ;; least its metadata and tensor directory). Raises on malformed or truncated input.
   (def gguf-parse ((path str) (buf str) (size i64)) -> GgufFile
-    (let* ((_m (if (and (fx>= (len buf) 24) (fx= (rd-u32 buf 0) 1179993927)) t (error "gguf: bad magic")))
+    (let* ((_s (if (and (fx>= size 0) (fx>= size (len buf))) t (error "gguf: truncated or malformed file")))
+           (_m (if (and (fx>= (len buf) 24) (fx= (rd-u32 buf 0) 1179993927)) t (error "gguf: bad magic")))
            (ver (rd-u32 buf 4))
            (_v (if (or (fx= ver 2) (fx= ver 3)) t (error (cat "gguf: unsupported version " (str ver)))))
            (nt (rd-u64 buf 8))
@@ -469,17 +472,21 @@
     (!io !fs !net !try)
     (let* ((dims (gguftensor-dims ti))
            (scheme (if (fx= (gguftensor-type ti) 8) 'ggml_q8_0 'ggml_q4_0)))
-      (if (not (fx= (length dims) 2)) (cons 'err (cat "gguf: quantized tensor must be 2-D: " (gguftensor-name ti)))
-        (let* ((n (nth 1 dims))
-               (k (car dims))
-               (sch (symbol-to-string scheme))
-               (args (cat " r:0 " (str n) " " (str k) " " (str heads)))
-               (r (rt/rt-batch-run sess nil (list 1 2)
-                                   (list (cat "FILE_READ " (gguffile-path g) " " (str (gguftensor-offset ti)) " u8 "
-                                              (str (gguftensor-nbytes ti)))
-                                         (cat "QD_PACK_W " sch args) (cat "QD_PACK_S " sch args)))))
-          (if (eq (car r) 'err) r
-            (cons 'ok (quant/make-quantweight scheme n k 32 (nth 0 (cdr r)) (nth 1 (cdr r)) (gguftensor-nbytes ti))))))))
+      (cond
+        ((not (fx= (length dims) 2)) (cons 'err (cat "gguf: quantized tensor must be 2-D: " (gguftensor-name ti))))
+        ((not (perm-geometry-ok-p dims heads))
+         (cons 'err (cat "gguf: tensor rows are not whole even-width heads: " (gguftensor-name ti))))
+        (t
+         (let* ((n (nth 1 dims))
+                (k (car dims))
+                (sch (symbol-to-string scheme))
+                (args (cat " r:0 " (str n) " " (str k) " " (str heads)))
+                (r (rt/rt-batch-run sess nil (list 1 2)
+                                    (list (cat "FILE_READ " (gguffile-path g) " " (str (gguftensor-offset ti)) " u8 "
+                                               (str (gguftensor-nbytes ti)))
+                                          (cat "QD_PACK_W " sch args) (cat "QD_PACK_S " sch args)))))
+           (if (eq (car r) 'err) r
+             (cons 'ok (quant/make-quantweight scheme n k 32 (nth 0 (cdr r)) (nth 1 (cdr r)) (gguftensor-nbytes ti)))))))))
 
   ;; Accumulated loader state: fp handles, quantized weights, and every handle created so far.
   (struct LoadAcc (fp (map str i64)) (q (map str quant/QuantWeight)) (created (list i64)) (qmode sym))

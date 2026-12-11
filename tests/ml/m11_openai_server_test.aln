@@ -118,21 +118,66 @@
                  (fx= (len rtf) 3)
                  (stringp (j/encode (car rb)))))))
 
-;; Tests strict OpenAI request JSON validator boundaries.
-(def test-validator () -> bool !io
-  (let ((ok1 (oai/oai-validate-chat-req
-               "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":32,\"temperature\":0.5,\"top_p\":0.9,\"stream\":true}"
-               512 "m"))
-        (bad1 (oai/oai-validate-chat-req "{not json" 512 "m"))
-        (bad2 (oai/oai-validate-chat-req "{\"messages\":[]}" 512 "m"))
-        (bad3 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"evil\",\"content\":\"hi\"}]}" 512 "m"))
-        (bad4 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":2.5}" 512 "m"))
-        (bad5 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}" 512 "m"))
-        (bad6 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":0.0}" 512 "m")))
+;; Tests strict OpenAI request JSON validator boundaries and scheduler hardening guards.
+(def test-validator () -> bool (!io !fs !fs-ro !try)
+  (let* ((ok1 (oai/oai-validate-chat-req
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":32,\"temperature\":0.5,\"top_p\":0.9,\"stream\":true}"
+                512 "m"))
+         (bad1 (oai/oai-validate-chat-req "{not json" 512 "m"))
+         (bad2 (oai/oai-validate-chat-req "{\"messages\":[]}" 512 "m"))
+         (bad3 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"evil\",\"content\":\"hi\"}]}" 512 "m"))
+         (bad4 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":2.5}" 512 "m"))
+         (bad5 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}" 512 "m"))
+         (bad6 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":0.0}" 512 "m"))
+         (p-cfg (cat "/tmp/oai_nh0_" (str (sys-time-ns)) ".json"))
+         (_wc (write-file p-cfg "{\"hidden_size\":64,\"num_attention_heads\":0}"))
+         (r-cfg (xa-try (lambda () (sv/sv-config-hf p-cfg))))
+         (_rm (sys-unlink p-cfg))
+         (fake-e (map 'nblocks 8 'max-seqs 4 'tmax 64 'max-ctx 64))
+         (s0 (sv/sched-new fake-e (map)))
+         (s1 (sv/sched-submit s0 (list 1 (list 10 11) 4 0 0.0 1.0 42)))
+         (r-dup (xa-try (lambda () (sv/sched-submit s1 (list 1 (list 20 21) 4 0 0.0 1.0 42)))))
+         (pfx (cat "/tmp/oai_tok_" (str (sys-time-ns))))
+         (p-dup (cat pfx "_dup.json"))
+         (p-ord (cat pfx "_ord.json"))
+         (p-sur (cat pfx "_sur.json"))
+         (p-neg (cat pfx "_neg.json"))
+         (p-wrp (cat pfx "_wrp.json"))
+         (p-oom (cat pfx "_oom.json"))
+         (p-mlm (cat pfx "_mlm.json"))
+         (_wd (write-file p-dup
+                "{\"vocab\":{\"a\":0,\"b\":1,\"c\":2,\"ab\":3,\"bc\":4,\"abc\":5},\"merges\":[\"a b\",\"b c\",\"a b\"]}"))
+         (_wo (write-file p-ord "{\"merges\":[\"a b\"],\"vocab\":{\"a\":0,\"b\":1,\"ab\":2}}"))
+         (_ws (write-file p-sur "{\"vocab\":{\"a\":0,\"\\uD800\":1},\"merges\":[]}"))
+         (_wn (write-file p-neg "{\"vocab\":{\"a\":-5,\"b\":1},\"merges\":[]}"))
+         (_ww (write-file p-wrp "{\"vocab\":{\"a\":1152921504606846976},\"merges\":[]}"))
+         (_wu (write-file p-oom "{\"vocab\":{\"a\":999999999},\"merges\":[]}"))
+         (_wm (write-file p-mlm "{\"vocab\":{\"a\":0,\"b\":1,\"ab\":2},\"merges\":[[\"a\"]]}"))
+         (t-dup (must "tok-dup" (l3t/l3tok-load-hf p-dup)))
+         (t-ord (must "tok-ord" (l3t/l3tok-load-hf p-ord)))
+         (t-sur (must "tok-sur" (l3t/l3tok-load-hf p-sur)))
+         (sur-b (l3t/l3tok-decode-id t-sur 1))
+         (e-neg (l3t/l3tok-load-hf p-neg))
+         (e-wrp (l3t/l3tok-load-hf p-wrp))
+         (e-oom (l3t/l3tok-load-hf p-oom))
+         (e-mlm (l3t/l3tok-load-hf p-mlm))
+         (_u1 (sys-unlink p-dup)) (_u2 (sys-unlink p-ord)) (_u3 (sys-unlink p-sur))
+         (_u4 (sys-unlink p-neg)) (_u5 (sys-unlink p-wrp)) (_u6 (sys-unlink p-oom)) (_u7 (sys-unlink p-mlm)))
     (check! "validator: accepts valid chat request & rejects 6 hostile/invalid payloads"
             (and (eq (car ok1) 'ok)
                  (eq (car bad1) 'err) (eq (car bad2) 'err) (eq (car bad3) 'err)
-                 (eq (car bad4) 'err) (eq (car bad5) 'err) (eq (car bad6) 'err)))))
+                 (eq (car bad4) 'err) (eq (car bad5) 'err) (eq (car bad6) 'err)))
+    (check! "tokenizer: dup merge keeps rank 0, merges-before-vocab loads, lone surrogate->U+FFFD, hostile IDs/merges rejected"
+            (and (equal (l3t/l3tok-encode t-dup "abc") (list 3 2))
+                 (equal (l3t/l3tok-encode t-ord "ab") (list 2))
+                 (fx= (len sur-b) 3) (fx= (byte sur-b 0) 239)
+                 (fx= (byte sur-b 1) 191) (fx= (byte sur-b 2) 189)
+                 (eq (car e-neg) 'err) (eq (car e-wrp) 'err)
+                 (eq (car e-oom) 'err) (eq (car e-mlm) 'err)))
+    (check! "scheduler: sv-config-hf rejects num_attention_heads=0 cleanly and sched-submit rejects duplicate id"
+            (and (eq (at r-cfg 0) 'err)
+                 (not (equal (str (at r-cfg 1)) "Division by zero"))
+                 (eq (at r-dup 0) 'err)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Section 2: Live HTTP/1.1 + SSE Server Integration & Chaos Tests on CUDA
