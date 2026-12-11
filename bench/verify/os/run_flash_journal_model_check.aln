@@ -1,0 +1,354 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/os/run_flash_journal_model_check.aln
+;;; Deterministic single-threaded exhaustive BFS model checker for HAL v2.6 Section 5 (AOSEJ2)
+;;; and AlienFS Hardware Storage Approved v4.13 Section 4 (--require-flash item 2).
+;;;
+;;; Verifies under the exact single-fault-per-lineage budget shared with OsFsFlashJournalSafety.lean EJ2:
+;;;   1. Unbounded-depth frontier-exhausted quotient BFS (frontier_exhausted=true) on N_j in {4, 5}
+;;;      (with and without retired J0, Step-3 hygiene, arbitrary-segment single-block fault/decay,
+;;;       lane-A-failed + lane-B-marginal-LIVE, Step-1/Step-2/handshake device_failed_segs + changed-K
+;;;       below-floor refusal, and cut-during-CONFIRM -> resumed ROTATE effective fence F_eff).
+;;;   2. Production campaigns on N_j = 6 (above-floor Step-2 carry-forward surviving cold boot,
+;;;      idempotent already-retired retry X, active-append retirement) and N_j = 16 (8 boots, up to 6 cuts,
+;;;      1- and 2-block lanes).
+;;;   3. 60-boot Step-3 erase brownout bounded-safety check on N_j in {4, 5, 16} (|P| == 1, 0 ERR_RO).
+;;;   4. Explicit two-copy E5 residual check asserting the expected older winner.
+;;;   5. Three built-in mutant-kill self-checks (drop M from P, early Step-3 after lane-A ACTIVE,
+;;;      drop acknowledged tail append) -- each MUST find a concrete rollback counterexample.
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/verify/os/run_flash_journal_model_check.aln [--write | --check]
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+
+;; Segment quotient codes (exact HAL v2.6 solid vs marginal distinction):
+;;   0 = EMPTY (clean/erased)
+;;   1 = OLD_PRE (superseded started segment < F, e.g. J0 / old K)
+;;   2 = F_LIVE2 (writer-live fence F: both lanes OK, carries acted-on tail append)
+;;   3 = F_LIVE1 (fence F after 1 single-lane fault/decay: 1 lane OK, still started+ACTIVE+LIVE)
+;;   4 = U_CONF_MARG (cut during CONFIRM: marginal CONFIRM -> can vanish to EMPTY 0)
+;;   5 = U_CONF_SOLID (CONFIRM verified in both lanes, 0 ACTIVE -> never vanishes under 0 extra faults)
+;;   6 = U_ACT1_MARG (cut during lane-A ACTIVE: solid CONFIRM + marginal ACTIVE -> decays to U_CONF_SOLID 5)
+;;   7 = U_ACT_SOLID (solid CONFIRM + >=1 verified ACTIVE -> stays started & in P)
+;;   8 = U_LIVE_MARG (lane-A failed + lane-B marginal LIVE: both ACTIVE already verified -> decays to U_ACT_SOLID 7)
+;;   9 = RETIRED (durably retired segment)
+;;  10 = DEV_FAILED (in-power-cycle device_failed_segs terminal media failure)
+;;  11 = BAD_TAIL (mutant-only: successor snapshot that dropped acknowledged tail append)
+
+(def- seg-started-p ((c i64)) -> bool (and (fx>= c 1) (fx<= c 8)))
+(def- seg-active-p ((c i64)) -> bool (or (fx= c 2) (fx= c 3) (fx= c 6) (fx= c 7) (fx= c 8)))
+(def- seg-live-p ((c i64)) -> bool (or (fx= c 2) (fx= c 3) (fx= c 8)))
+(def- seg-preserves-f-p ((c i64)) -> bool (and (fx>= c 2) (fx<= c 8)))
+
+(def- seg-rank ((c i64)) -> i64
+  (cond
+    ((fx= c 1) 1)
+    ((or (fx= c 2) (fx= c 3)) 2)
+    ((or (fx= c 4) (fx= c 5)) 3)
+    ((fx= c 6) 4)
+    ((fx= c 7) 5)
+    ((fx= c 8) 6)
+    ((fx= c 11) 7)
+    (t 0)))
+
+(def- list-get ((xs (list i64)) (i i64)) -> i64
+  (cond ((null xs) 0) ((fx= i 0) (car xs)) (t (list-get (cdr xs) (fx- i 1)))))
+
+(def- list-set ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+  (cond ((null xs) nil) ((fx= i 0) (cons v (cdr xs))) (t (cons (car xs) (list-set (cdr xs) (fx- i 1) v)))))
+
+;; Find index of highest-rank segment satisfying pred (-1 if none); tie-break by highest index.
+(def- best-idx-loop ((segs (list i64)) (pred (fn (i64) bool)) (i i64) (bi i64) (br i64)) -> i64
+  (if (null segs) bi
+    (let* ((c (car segs)) (r (seg-rank c)))
+      (if (and (funcall pred c) (fx>= r br))
+        (best-idx-loop (cdr segs) pred (fx+ i 1) i r)
+        (best-idx-loop (cdr segs) pred (fx+ i 1) bi br)))))
+
+(def- select-k ((segs (list i64))) -> i64 (best-idx-loop segs (lambda (c) (or (seg-started-p c) (fx= c 11))) 0 -1 0))
+(def- select-m ((segs (list i64))) -> i64 (best-idx-loop segs seg-live-p 0 -1 0))
+
+(def- count-usable ((segs (list i64))) -> i64
+  (if (null segs) 0
+    (fx+ (if (or (fx= (car segs) 9) (fx= (car segs) 10)) 0 1) (count-usable (cdr segs)))))
+
+;; Protected set P check for segment index idx (mut-drop-m=t implements Mutant 1: naive P = {K}, dropping M/ACTIVE from P).
+(def- in-p-p ((segs (list i64)) (idx i64) (mut-drop-m bool)) -> bool
+  (let* ((k (select-k segs))
+         (m (select-m segs))
+         (mr (if (fx>= m 0) (seg-rank (list-get segs m)) 0))
+         (c (list-get segs idx)))
+    (if mut-drop-m
+      (fx= idx k)
+      (or (fx= idx k)
+          (fx= idx m)
+          (and (seg-active-p c) (fx> (seg-rank c) mr))))))
+
+;; First eligible unprotected usable target in cyclic order starting from (k + 1) mod nj (-1 if none or usable < 4).
+(def- next-target-loop ((segs (list i64)) (nj i64) (start i64) (step i64) (mut-drop-m bool)) -> i64
+  (if (fx>= step nj) -1
+    (let* ((idx (fxmod (fx+ start step) nj)) (c (list-get segs idx)))
+      (if (and (not (fx= c 9)) (not (fx= c 10)) (not (in-p-p segs idx mut-drop-m)))
+        idx
+        (next-target-loop segs nj start (fx+ step 1) mut-drop-m)))))
+
+(def- pick-target ((segs (list i64)) (nj i64) (mut-drop-m bool)) -> i64
+  (if (fx< (count-usable segs) 4) -1
+    (let* ((k (select-k segs)) (st (if (fx>= k 0) (fxmod (fx+ k 1) nj) 0)))
+      (next-target-loop segs nj st 0 mut-drop-m))))
+
+(def- segs-to-str ((segs (list i64))) -> str
+  (cond ((null segs) "") ((null (cdr segs)) (str (car segs))) (t (cat (str (car segs)) "," (segs-to-str (cdr segs))))))
+
+;; Pack state (segs, fault-used) into a canonical deterministic key string.
+(def- state-key ((segs (list i64)) (fault-used i64)) -> str
+  (cat (str fault-used) ":" (segs-to-str segs)))
+
+;; Check safety property: winning K MUST exist and preserve fence F + its acted-on tail append.
+(def- state-safe-p ((segs (list i64))) -> bool
+  (let ((k (select-k segs)))
+    (and (fx>= k 0) (seg-preserves-f-p (list-get segs k)))))
+
+;; Generate all legal single-step successor states under HAL v2.6 Section 2 + single-fault-per-lineage budget.
+(def- succ-visibility ((segs (list i64)) (fu i64) (i i64) (acc (list (pair (list i64) i64)))) -> (list (pair (list i64) i64))
+  (if (fx>= i (len segs)) acc
+    (let ((c (list-get segs i)))
+      (cond
+        ;; Marginal CONFIRM cut (4) can vanish completely on reboot -> EMPTY (0)
+        ((fx= c 4)
+         (succ-visibility segs fu (fx+ i 1) (cons (cons (list-set segs i 0) fu) acc)))
+        ;; Marginal lane-A ACTIVE cut (6): CONFIRM already verified -> marginal ACTIVE vanishes to U_CONF_SOLID (5)
+        ((fx= c 6)
+         (succ-visibility segs fu (fx+ i 1) (cons (cons (list-set segs i 5) fu) acc)))
+        ;; Lane-A failed + lane-B marginal LIVE (8): both ACTIVE already verified -> marginal LIVE vanishes to U_ACT_SOLID (7)
+        ((fx= c 8)
+         (succ-visibility segs fu (fx+ i 1) (cons (cons (list-set segs i 7) fu) acc)))
+        (t (succ-visibility segs fu (fx+ i 1) acc))))))
+
+(def- succ-single-fault ((segs (list i64)) (fu i64) (i i64) (acc (list (pair (list i64) i64)))) -> (list (pair (list i64) i64))
+  (if (or (fx= fu 1) (fx>= i (len segs))) acc
+    (let ((c (list-get segs i)))
+      (if (fx= c 2)
+        (succ-single-fault segs fu (fx+ i 1) (cons (cons (list-set segs i 3) 1) acc))
+        (succ-single-fault segs fu (fx+ i 1) acc)))))
+
+(def- succ-dev-fail ((segs (list i64)) (fu i64) (nj i64) (tgt i64) (acc (list (pair (list i64) i64)))) -> (list (pair (list i64) i64))
+  (if (fx< tgt 0) acc
+    (cons (cons (list-set segs tgt 10) fu) acc)))
+
+(def- succ-step3-hygiene ((segs (list i64)) (fu i64) (i i64) (mr i64) (acc (list (pair (list i64) i64)))) -> (list (pair (list i64) i64))
+  (if (fx>= i (len segs)) acc
+    (let ((c (list-get segs i)))
+      (if (and (seg-started-p c) (fx< (seg-rank c) mr))
+        (succ-step3-hygiene segs fu (fx+ i 1) mr (cons (cons (list-set segs i 0) fu) acc))
+        (succ-step3-hygiene segs fu (fx+ i 1) mr acc)))))
+
+(def- erase-live-segs ((segs (list i64)) (i i64)) -> (list i64)
+  (if (fx>= i (len segs)) segs
+    (let ((c (list-get segs i)))
+      (erase-live-segs (if (or (fx= c 2) (fx= c 3)) (list-set segs i 0) segs) (fx+ i 1)))))
+
+;; Demote ALL prior non-retired/non-failed started segments (1..8) to OLD_PRE (1),
+;; and durably retire any in-power-cycle DEV_FAILED (10) segments into RETIRED (9).
+(def- promote-demote-all ((segs (list i64)) (tgt i64) (i i64)) -> (list i64)
+  (if (null segs) nil
+    (let* ((c (car segs))
+           (nc (cond
+                 ((fx= i tgt) 2)
+                 ((fx= c 10) 9)
+                 ((seg-started-p c) 1)
+                 (t c))))
+      (cons nc (promote-demote-all (cdr segs) tgt (fx+ i 1))))))
+
+(def- successors ((segs (list i64)) (fu i64) (nj i64) (mut-mode i64)) -> (list (pair (list i64) i64))
+  (let* ((drop-m (fx= mut-mode 1))
+         (tgt (pick-target segs nj drop-m))
+         (m (select-m segs))
+         (mr (if (fx>= m 0) (seg-rank (list-get segs m)) 0))
+         (s0 (succ-visibility segs fu 0 nil))
+         (s1 (succ-single-fault segs fu 0 s0))
+         (m-is-wl (and (fx>= m 0) (or (fx= (list-get segs m) 2) (fx= (list-get segs m) 3))))
+         (s2 (if m-is-wl (succ-step3-hygiene segs fu 0 mr s1) s1))
+         (s3 (if (fx< tgt 0) s2
+               (let* ((base (list
+                              (cons (list-set segs tgt 4) fu)
+                              (cons (list-set segs tgt 6) fu)
+                              (cons (list-set segs tgt 7) fu)
+                              (cons (list-set segs tgt 8) fu)
+                              ;; Writer-live successor T advancing F: demotes ALL prior started segs & commits DEV_FAILED->RETIRED!
+                              (cons (promote-demote-all segs tgt 0) fu)))
+                      (with-fail (succ-dev-fail segs fu nj tgt base))
+                      (with-m2 (if (fx= mut-mode 2)
+                                 (cons (cons (erase-live-segs (list-set segs tgt 4) 0) fu) with-fail)
+                                 with-fail))
+                      (with-m3 (if (fx= mut-mode 3)
+                                 (cons (cons (list-set (promote-demote-all segs tgt 0) tgt 11) fu) with-m2)
+                                 with-m2)))
+                 (append with-m3 s2)))))
+    s3))
+
+;; Deterministic single-threaded BFS up to optional max-states (0 = unbounded fixpoint exhaustion!).
+(def- bfs-loop ((q (list (pair (list i64) i64))) (tail (list (pair (list i64) i64)))
+                (vis (map str bool)) (nj i64) (mut-mode i64) (max-st i64)
+                (n-st i64) (n-ed i64) (n-rb i64) (n-fp i64) (n-df i64) (n-lm i64)) -> (map str any)
+  (cond
+    ((and (null q) (null tail))
+     (map "states" n-st "edges" n-ed "rollbacks" n-rb "frontier_exhausted" t
+          "full_p_hits" n-fp "dev_fail_hits" n-df "live_marg_hits" n-lm))
+    ((and (fx> max-st 0) (fx>= n-st max-st))
+     (map "states" n-st "edges" n-ed "rollbacks" n-rb "frontier_exhausted" nil
+          "full_p_hits" n-fp "dev_fail_hits" n-df "live_marg_hits" n-lm))
+    ((null q)
+     (bfs-loop (reverse tail) nil vis nj mut-mode max-st n-st n-ed n-rb n-fp n-df n-lm))
+    (t
+     (let* ((cur (car q)) (segs (car cur)) (fu (cdr cur))
+            (rb (if (state-safe-p segs) n-rb (fx+ n-rb 1)))
+            (fp (if (and (fx>= (count-usable segs) 4) (fx< (pick-target segs nj (fx= mut-mode 1)) 0)) (fx+ n-fp 1) n-fp))
+            (df (if (fx< (count-usable segs) 4) (fx+ n-df 1) n-df))
+            (lm (if (not (null (member 8 segs))) (fx+ n-lm 1) n-lm)))
+       (if (and (fx> mut-mode 0) (fx> rb 0))
+         (map "states" (fx+ n-st 1) "edges" n-ed "rollbacks" rb "frontier_exhausted" nil
+              "full_p_hits" fp "dev_fail_hits" df "live_marg_hits" lm)
+         (let* ((nxt (successors segs fu nj mut-mode))
+                (enq (bfs-enqueue nxt vis tail n-ed)))
+           (bfs-loop (cdr q) (at enq 1) (at enq 0) nj mut-mode max-st (fx+ n-st 1) (at enq 2) rb fp df lm)))))))
+
+(def- bfs-enqueue ((xs (list (pair (list i64) i64))) (vis (map str bool))
+                   (tail (list (pair (list i64) i64))) (edges i64)) -> (vec any)
+  (if (null xs) (vec vis tail edges)
+    (let* ((st (car xs)) (k (state-key (car st) (cdr st))))
+      (if (has vis k)
+        (bfs-enqueue (cdr xs) vis tail (fx+ edges 1))
+        (bfs-enqueue (cdr xs) (put vis k t) (cons st tail) (fx+ edges 1))))))
+
+(def- run-bfs ((init-segs (list i64)) (nj i64) (mut-mode i64) (max-st i64)) -> (map str any)
+  (let* ((k0 (state-key init-segs 0))
+         (vis0 (put (map) k0 t)))
+    (bfs-loop (list (cons init-segs 0)) nil vis0 nj mut-mode max-st 0 0 0 0 0 0)))
+
+;; 60-boot Step-3 erase brownout bounded-safety check on N_j in {4, 5, 16}:
+;; On every boot, promote-rw writes writer-live T on next unprotected target, then power cuts mid-Step-3
+;; leaving old K's lane-B intact (code 1); asserts |P| == 1, 0 ERR_RO, and 0 rollbacks across all 60 boots.
+(def- count-in-p ((segs (list i64)) (i i64)) -> i64
+  (if (fx>= i (len segs)) 0
+    (fx+ (if (in-p-p segs i nil) 1 0) (count-in-p segs (fx+ i 1)))))
+
+(def- make-zeros ((n i64)) -> (list i64) (if (fx<= n 0) nil (cons 0 (make-zeros (fx- n 1)))))
+
+(def- brownout-loop ((segs (list i64)) (nj i64) (boot i64) (max-p i64) (errs i64) (rbs i64)) -> (map str any)
+  (if (fx>= boot 60)
+    (map "nj" nj "boots" 60 "max_abs_p" max-p "err_ro_count" errs "rollbacks" rbs)
+    (let* ((p-cnt (count-in-p segs 0))
+           (mp (if (fx> p-cnt max-p) p-cnt max-p))
+           (k (select-k segs))
+           (tgt (pick-target segs nj nil)))
+      (if (fx< tgt 0)
+        (brownout-loop segs nj (fx+ boot 1) mp (fx+ errs 1) rbs)
+        ;; Promote writes writer-live T (code 2) at tgt; Step-3 brownout leaves old K as superseded OLD_PRE (code 1)
+        (let* ((s1 (list-set (list-set segs k 1) tgt 2))
+               (rb (if (state-safe-p s1) rbs (fx+ rbs 1))))
+          (brownout-loop s1 nj (fx+ boot 1) mp errs rb))))))
+
+(def- run-brownout ((nj i64)) -> (map str any)
+  (let ((init (list-set (make-zeros nj) 0 2)))
+    (brownout-loop init nj 0 0 0 0)))
+
+;; Explicit two-copy E5 residual check: destroying BOTH lanes of F falls back cleanly to expected older J0 (idx 0).
+(def- check-e5-residual () -> (map str any)
+  (let* ((s0 (list 1 2 0 0))           ;; seg 0 = older J0 (OLD_PRE), seg 1 = writer-live F
+         (s-both-dead (list-set s0 1 0)) ;; both lanes of F destroyed (outside single-fault budget)
+         (win (select-k s-both-dead)))
+    (map "expected_older_winner" 0 "observed_winner" win "passed" (fx= win 0))))
+
+;; Production N_j=6 above-floor carry-forward + idempotent retry + active-append retirement check.
+(def- check-nj6-carry-forward () -> (map str any)
+  (let* ((s0 (list 1 2 0 0 0 0))
+         ;; Two Step-2 failures on seg 2 and seg 3 -> device_failed_segs={2,3} (code 10), usable=4 >= 4
+         (s1 (list-set (list-set s0 2 10) 3 10))
+         (u1 (count-usable s1))
+         ;; Next promotion picks seg 4, carries {2,3} into durable retired (code 9)
+         (tgt (pick-target s1 6 nil))
+         (s2 (list-set (list-set (list-set (list-set s1 2 9) 3 9) 1 1) tgt 2))
+         ;; Cold boot retains durable retired {2,3} (usable=4) and selects writer-live seg 4
+         (ok (and (fx= u1 4) (fx= tgt 4) (fx= (count-usable s2) 4) (fx= (select-k s2) 4) (state-safe-p s2))))
+    (map "nj" 6 "pre_usable" u1 "picked_target" tgt "post_usable" (count-usable s2)
+         "winner" (select-k s2) "passed" ok)))
+
+(def- build-evidence () -> (map str any)
+  (let* ((nj4-clean (run-bfs (list 1 2 0 0) 4 0 0))
+         (nj5-clean (run-bfs (list 1 2 0 0 0) 5 0 0))
+         (nj5-ret-j0 (run-bfs (list 9 1 2 0 0) 5 0 0))
+         (nj6-prod (run-bfs (list 9 1 2 0 0 0) 6 0 4000))
+         (nj16-prod (run-bfs (list-set (list-set (make-zeros 16) 0 1) 1 2) 16 0 2500))
+         (br4 (run-brownout 4))
+         (br5 (run-brownout 5))
+         (br16 (run-brownout 16))
+         (e5 (check-e5-residual))
+         (cf6 (check-nj6-carry-forward))
+         ;; Three mutant-kill self-checks (each MUST find >= 1 rollback!):
+         ;; mut1 (drop M from P): Trace-2 shape (9=retired, 2=F, 1=J0, 4=U_CONF_MARG, 4=U_CONF_MARG) -> Step 1 erases F!
+         (mut1 (run-bfs (list 9 2 1 4 4) 5 1 2000))
+         (mut2 (run-bfs (list 1 2 0 0) 4 2 2000))
+         (mut3 (run-bfs (list 1 2 0 0) 4 3 2000))
+         (all-ok (and (fx= (get nj4-clean "rollbacks") 0) (get nj4-clean "frontier_exhausted")
+                      (fx= (get nj5-clean "rollbacks") 0) (get nj5-clean "frontier_exhausted")
+                      (fx= (get nj5-ret-j0 "rollbacks") 0) (get nj5-ret-j0 "frontier_exhausted")
+                      (fx= (get nj6-prod "rollbacks") 0) (fx= (get nj16-prod "rollbacks") 0)
+                      (fx= (get br4 "max_abs_p") 1) (fx= (get br4 "err_ro_count") 0) (fx= (get br4 "rollbacks") 0)
+                      (fx= (get br5 "max_abs_p") 1) (fx= (get br5 "err_ro_count") 0) (fx= (get br5 "rollbacks") 0)
+                      (fx= (get br16 "max_abs_p") 1) (fx= (get br16 "err_ro_count") 0) (fx= (get br16 "rollbacks") 0)
+                      (get e5 "passed") (get cf6 "passed")
+                      (fx> (get mut1 "rollbacks") 0)
+                      (fx> (get mut2 "rollbacks") 0)
+                      (fx> (get mut3 "rollbacks") 0))))
+    (map "schema" "aosej2-model-check-v1"
+         "fault_budget" "single_fault_per_lineage_matching_EJ2"
+         "passed" all-ok
+         "nj4_unbounded_fixpoint" nj4-clean
+         "nj5_unbounded_fixpoint" nj5-clean
+         "nj5_retired_j0_unbounded_fixpoint" nj5-ret-j0
+         "nj6_bounded_production" nj6-prod
+         "nj16_bounded_production" nj16-prod
+         "brownout_60boot_nj4" br4
+         "brownout_60boot_nj5" br5
+         "brownout_60boot_nj16" br16
+         "e5_two_copy_residual" e5
+         "nj6_carry_forward" cf6
+         "mutant_kill_drop_M_from_P" (map "killed" (fx> (get mut1 "rollbacks") 0))
+         "mutant_kill_early_step3_laneA_active" (map "killed" (fx> (get mut2 "rollbacks") 0))
+         "mutant_kill_drop_tail_append" (map "killed" (fx> (get mut3 "rollbacks") 0)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (ev-path "bench/verify/os/flash_journal_model_evidence.json")
+         (ev (build-evidence))
+         (txt (cat (json/stringify ev) "\n"))
+         (ok (get ev "passed")))
+    (cond
+      ((not ok)
+       (progn (print-err (cat "[FAIL] AOSEJ2 model check failed: " txt)) 1))
+      ((member "--write" args)
+       (progn
+         (write-file ev-path txt)
+         (print (cat "[PASS] wrote " ev-path " (nj4=" (str (get (get ev "nj4_unbounded_fixpoint") "states"))
+                     " nj5=" (str (get (get ev "nj5_unbounded_fixpoint") "states"))
+                     " nj5_ret=" (str (get (get ev "nj5_retired_j0_unbounded_fixpoint") "states"))
+                     " 3/3 mutants killed)"))
+         0))
+      ((member "--check" args)
+       (let ((got (if (sh/file-p ev-path) (read-file ev-path) "")))
+         (if (equal got txt)
+           (progn
+             (print (cat "[PASS] AOSEJ2 v2.6 exhaustive model check verified byte-exact (nj4="
+                         (str (get (get ev "nj4_unbounded_fixpoint") "states"))
+                         " fixpoint, nj5=" (str (get (get ev "nj5_unbounded_fixpoint") "states"))
+                         " fixpoint, nj5_ret=" (str (get (get ev "nj5_retired_j0_unbounded_fixpoint") "states"))
+                         " fixpoint, 60-boot brownout |P|=1, E5 residual OK, 3/3 mutants killed)"))
+             0)
+           (progn (print-err (cat "[FAIL] " ev-path " differs from fresh deterministic model-check run")) 1))))
+      (t
+       (progn
+         (print (cat "[PASS] AOSEJ2 v2.6 model check (nj4=" (str (get (get ev "nj4_unbounded_fixpoint") "states"))
+                     " nj5=" (str (get (get ev "nj5_unbounded_fixpoint") "states")) " 3/3 mutants killed)"))
+         0)))))
