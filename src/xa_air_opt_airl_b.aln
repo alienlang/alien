@@ -554,7 +554,7 @@
                       ((equal op "h.arena.exit") (xa-air-opt-gvn-av-empty))
                       ((and (not hi) (null attrs) (or (equal op "l.store") (equal op "l.storex")))
                        (xa-air-opt-gvn-filter-store av op (xa-air-inst-args ins) valtbl))
-                      ((xa-air-opt-gvn-barrier-p op attrs) (xa-air-opt-gvn-filter-pure av))
+                      ((xa-air-opt-gvn-barrier-p op attrs) (xa-air-opt-gvn-on-barrier op attrs av vctx1 valtbl))
                       (t av)))
               (nacc (cond (chg (cons ins acc))
                           (sub-chg (cons ins (xa-air-opt-gvn-prefix insts 0 i nil)))
@@ -2829,7 +2829,7 @@
                       (not (fx= (vec-len (xa-air-fn-blocks f1)) (vec-len (xa-air-fn-blocks f0)))))
                (xa-air-opt-l-fn-core f1)
                f1)))
-    (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-unroll-scan-fn f2)))))))
+    (xa-air-opt-l-o2-post (xa-air-opt-l-cse-imm64-fn (xa-air-opt-l-hoist-imm64-fn (xa-air-opt-bw-fn (xa-air-opt-loop-fn (xa-air-opt-l-o2-pre (xa-air-opt-l-unroll-scan-fn f2)))))))))
 
 (def xa-air-opt-l-fn (fn0)
   (xa-air-opt-l-fn-post (xa-air-opt-l-fn-pre fn0)))
