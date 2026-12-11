@@ -8,7 +8,7 @@ import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_workl
 import { buildAppCompactFrame, buildBrowserSubFrame } from './desktop_worker.mjs';
 import {
   isSafeInt, detectFramedRo, InputNormalizer,
-  clampWindowBounds, computeMaximizeGeom, computeSnapGeom, defaultWinGeom,
+  clampWindowBounds, computeMaximizeGeom, defaultWinGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim,
   maximizeWindowForShim, restoreWindowForShim, snapWindowForShim,
   handleCanvasPointerForShim, handleRoutedKeyForShim,
@@ -32,7 +32,7 @@ import { createV2Shell } from './desktop_v2_shell.mjs';
 
 export {
   isSafeInt, detectFramedRo, qualifyView, InputNormalizer,
-  clampWindowBounds, computeMaximizeGeom, computeSnapGeom,
+  clampWindowBounds, computeMaximizeGeom,
   ALLOWED_BROWSER_PAGES, validateBrowserUrl,
   OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob,
   WasmDesktopKernel, PresentationGate, mountRecoveryControls,
@@ -126,15 +126,18 @@ export class DesktopHostShim {
   }
   _appExec(ep, op, args) { return this.kernel.execJson({ ep, inc: 1, dom: ep, gen: 1, req_id: this.appReqIds[ep]++, body: JSON.stringify({ op, args }) }); }
   _nextHostNowMs(minMs) {
-    const wall = typeof performance?.now === 'function' ? Math.floor(performance.now()) + 1000 : (this._lastHostNowMs + 1);
     const kNow = this.kernel && isSafeInt(this.kernel._lastNowMs) ? this.kernel._lastNowMs : 0;
-    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : wall, Math.max(this._lastHostNowMs, kNow) + 1));
+    const pNow = typeof performance?.now === 'function' ? Math.floor(performance.now()) : 0;
+    if (!isSafeInt(this._perfDelta)) this._perfDelta = pNow - Math.max(this._lastHostNowMs, kNow);
+    const mono = typeof performance?.now === 'function' ? (pNow - this._perfDelta) : (this._lastHostNowMs + 1);
+    return (this._lastHostNowMs = Math.max(isSafeInt(minMs) && minMs >= 0 ? minMs : mono, Math.max(this._lastHostNowMs, kNow) + 1));
   }
   tickHost() {
     if (this.halted) return { ok: false, code: 'ERR_STATE' };
     const now = this._nextHostNowMs();
-    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: now }));
-    // Keep live kernel watchdog_ms synced while browser is responsive (zero weakening of the 1000 ms stall fence).
+    if (!isSafeInt(this._wallDelta)) this._wallDelta = Date.now() - now;
+    const r = this._guardKernel(() => this.kernel.execHostCtrl({ op: 'host_tick', now_ms: now, wall_ms: Math.max(now, Date.now() - this._wallDelta) }));
+    if (r?.locked && !this.locked) { this.locked = true; this._presentFromKernel?.(r); }
     if (r?.ok && this.fsMode === 'live' && !this.locked && !this.framedRo && !this.halted) this._afs('shim:inspector', 'afs_telemetry', {});
     return r;
   }
@@ -311,10 +314,10 @@ export class DesktopHostShim {
     return this.fsBridge.runMutatingOp(fn, opts);
   }
   _afs(port, op, args) {
-    const reply = this.kernel.execAppFs(port, this._afsReq++, op, args, { nowMs: this._nextHostNowMs() });
+    const now = this._nextHostNowMs(), wall = isSafeInt(this._wallDelta) ? Math.max(now, Date.now() - this._wallDelta) : now;
+    const reply = this.kernel.execAppFs(port, this._afsReq++, op, args, { nowMs: now, wallMs: wall });
     return this.locked || this.framedRo || this.halted ? null : this.kernel.deliverAppFs(reply);
   }
-  // Production AlienFiles write: a durable note in Space 2 through the bridge's write-ahead, fail-stop mutation queue.
   saveLiveNote(text = 'note') {
     if (this.fsMode !== 'live' || this.locked || this.framedRo) return Promise.resolve({ ok: false, code: 'ERR_STATE' });
     const label = `note_${Date.now() % 1000000}.md`, payload_hex = [...new TextEncoder().encode(String(text).slice(0, 512))].map((b) => b.toString(16).padStart(2, '0')).join('');
