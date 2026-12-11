@@ -49,10 +49,16 @@
     (name str)
     (params (list (pair str str))))
 
-  ;; Verify an attach grant matches the live session cookie, principal, view, origin, and TTL.
+  ;; Verify an attach grant matches the live session cookie, principal, view, origin, and TTL (fail-closed on bad clock/empty fields).
   (def live-grant-valid-p ((g AttachGrant) (principal str) (session-id str) (view-id str)
                            (origin str) (now-unix i64)) -> bool
-    (and (fx> (len (attachgrant-id g)) 0)
+    (and (fx> now-unix 0)
+         (fx> (len (attachgrant-id g)) 0)
+         (fx> (len principal) 0)
+         (fx> (len session-id) 0)
+         (fx> (len view-id) 0)
+         (fx> (len origin) 0)
+         (not (equal origin "null"))
          (equal (attachgrant-principal g) principal)
          (ct/ct-eq (attachgrant-session-id g) session-id)
          (equal (attachgrant-view-id g) view-id)

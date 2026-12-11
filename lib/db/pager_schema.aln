@@ -263,7 +263,7 @@
   ;; unindexable value.
   (def- val-prefix ((v dbt/DbVal)) -> i64
     (match v
-      ((dbt/DbInt x) (let ((p (fx+ x 33554432))) (cond ((fx< p 0) 0) ((fx> p (PMAX)) (PMAX)) (t p))))
+      ((dbt/DbInt x) (cond ((fx< x -33554432) 0) ((fx> x 33554431) (PMAX)) (t (fx+ x 33554432))))
       ((dbt/DbBool b) (if b 1 0))
       ((dbt/DbReal r) (real-prefix (if (f64= r 0.0) 0.0 r)))
       ((dbt/DbText s) (text-prefix s))

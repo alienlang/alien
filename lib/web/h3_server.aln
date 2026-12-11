@@ -521,7 +521,7 @@
               (bodyless (wt/resp-status-bodyless-p st))
               (hl (if (and head (not bodyless)) (head-body-len (wt/webresp-body resp)) -1))
               (fs1 (if strip (append fs (list (cons "alt-svc" alt-svc))) fs)))
-         (if (not (resp-values-ok fs)) (err-resp 500)
+         (if (not (resp-values-ok fs1)) (err-resp 500)
            (h3/make-h3response st
              (if (fx>= hl 0) (append fs1 (list (cons "content-length" (str hl)))) fs1)
              (if (or head bodyless) "" (resp-bytes (wt/webresp-body resp)))))))))
