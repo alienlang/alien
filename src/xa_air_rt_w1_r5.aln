@@ -17,14 +17,30 @@
       (cons (fxand (fxshr w 8) 255)
         (cons (fxand w 255) acc)))))
 
-;; Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0).
+;; Map natural 8x8 index (0..63) to JPEG zigzag index (0..63) for the read-only FDCT table.
+(def- xa-air-rt-w1r5-n2z-one (nat)
+  (let* ((r (fxshr nat 3)) (c (fxand nat 7)) (s (fx+ r c)))
+    (if (fx<= s 7)
+      (let ((tri (fxshr (fx* s (fx+ s 1)) 1)))
+        (if (fx= (fxand s 1) 0) (fx+ tri c) (fx+ tri r)))
+      (let* ((s2 (fx- 14 s)) (tri (fx- 64 (fxshr (fx* (fx+ s2 1) (fx+ s2 2)) 1))))
+        (if (fx= (fxand s 1) 0) (fx+ tri (fx- c (fx- s 7))) (fx+ tri (fx- r (fx- s 7))))))))
+
+;; Append 64-byte nat->zz table onto reversed accumulator acc (occupies bytes 1024..1087 of rt_d_w1r5_qrecip).
+(def- xa-air-rt-w1r5-n2z-loop (i acc)
+  (if (fx>= i 64)
+    (reverse acc)
+    (xa-air-rt-w1r5-n2z-loop (fx+ i 1) (cons (xa-air-rt-w1r5-n2z-one i) acc))))
+
+;; Build 256-entry LE u32 table of exact 24-bit reciprocals ((1 << 24) + q - 1) / q for q=1..255 (entry 0 = 0),
+;; followed by 64-byte nat->zz lookup table at byte offset 1024.
 (def- xa-air-rt-w1r5-qrecip-loop (q acc)
   (if (fx>= q 256)
-    (reverse acc)
+    (xa-air-rt-w1r5-n2z-loop 0 acc)
     (let ((r (if (fx= q 0) 0 (/ (fx+ 16777215 q) q))))
       (xa-air-rt-w1r5-qrecip-loop (fx+ q 1) (xa-air-rt-w1r5-push-u32 r acc)))))
 
-;; Returns the 1 KiB exact 24-bit reciprocal table bytes for JPEG FDCT quantization (q in 1..255).
+;; Returns the 1088-byte read-only FDCT table (1024B 24-bit reciprocals + 64B nat->zz at offset 1024).
 (def xa-air-rt-w1r5-qrecip-bytes ()
   (xa-air-rt-w1r5-qrecip-loop 0 nil))
 
@@ -626,11 +642,19 @@
                  (u> qoff qlen) (< (- qlen qoff) 64))
            (tailcall "rt_prim_oob_val"))
          (if (== sb 2) (call-void "rt_w1d_sb_charge" 8))
-         (let ((qp0 i64 (+ (+ qw 11) (shl qoff 3))) (k i64 0))
-           (while (< k 64)
-             (let ((qv i64 (load i64 (i64->ptr qp0) (shl k 3))))
-               (if (or (< qv 1) (> qv 255)) (tailcall "rt_prim_oob_val")))
-             (set! k (+ k 1))))
+         (let ((qp0 i64 (+ (+ qw 11) (shl qoff 3))) (k i64 0) (qacc i64 0))
+           (while (< k 512)
+             (let* ((q0 i64 (load i64 (i64->ptr qp0) k))
+                    (q1 i64 (load i64 (i64->ptr qp0) (+ k 8)))
+                    (q2 i64 (load i64 (i64->ptr qp0) (+ k 16)))
+                    (q3 i64 (load i64 (i64->ptr qp0) (+ k 24)))
+                    (m0 i64 (or (- q0 1) (- 255 q0)))
+                    (m1 i64 (or (- q1 1) (- 255 q1)))
+                    (m2 i64 (or (- q2 1) (- 255 q2)))
+                    (m3 i64 (or (- q3 1) (- 255 q3))))
+               (set! qacc (or qacc (or (or m0 m1) (or m2 m3)))))
+             (set! k (+ k 32)))
+           (if (< qacc 0) (tailcall "rt_prim_oob_val")))
          (let* ((q_ov i64 (if (and (== ww qw)
                                    (or (== qoff 0)
                                        (and (u< qoff coff) (u< (- coff qoff) 64))
