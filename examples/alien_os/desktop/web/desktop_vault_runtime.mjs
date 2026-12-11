@@ -144,44 +144,69 @@ export function createInProcVaultExec(wasmModule) {
   return { run, terminate: () => { dead = true; } };
 }
 
-export function runInProcV2Lab(v2WasmModule, demoKind, seedHex) {
+export function runInProcV2Lab(v2WasmModule, demoKind, seedHex, extra = {}) {
   const fnName = demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
     : (demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
-      : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo' : ''));
-  if (!fnName) {
+      : (demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
+        : (demoKind === 'pq_hybrid' ? 'vlt_v2_wasm_pq_hybrid_demo' : '')));
+  const isCustom = demoKind === 'import_user' || demoKind === 'backup_export';
+  if (!fnName && !isCustom) {
     return { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(demoKind)}` };
   }
   let ex = null;
-  let sb = null;
-  let sp = 0;
+  const outCap = 131072;
   let op2 = 0;
+  const hs = [];
+  const allocS = (s) => {
+    const b = TE.encode(String(s || ''));
+    const al = b.length || 1;
+    const p = Number(ex.alien_wasm_alloc(al));
+    if (p <= 0) throw new Error('ERR_NOMEM: vaultd_v2 alloc failed');
+    if (b.length > 0) new Uint8Array(ex.memory.buffer, p, b.length).set(b);
+    const h = { p, len: b.length, al, b };
+    hs.push(h);
+    return h;
+  };
   try {
     const inst = new WebAssembly.Instance(v2WasmModule, {});
     ex = inst.exports;
     if (typeof ex.alien_lib_init === 'function') ex.alien_lib_init();
-    if (typeof ex[fnName] !== 'function' || typeof ex.alien_wasm_alloc !== 'function' ||
-        typeof ex.alien_wasm_free !== 'function' || !ex.memory) {
-      return { ok: false, error: `ERR_CORRUPT: vaultd_v2.wasm missing required export ${fnName}` };
+    if (typeof ex.alien_wasm_alloc !== 'function' || typeof ex.alien_wasm_free !== 'function' || !ex.memory) {
+      return { ok: false, error: 'ERR_CORRUPT: vaultd_v2.wasm missing allocator/memory exports' };
     }
-    sb = TE.encode(seedHex);
-    sp = Number(ex.alien_wasm_alloc(sb.length || 1));
-    op2 = Number(ex.alien_wasm_alloc(32768));
-    if (sp <= 0 || op2 <= 0) {
-      return { ok: false, error: 'ERR_NOMEM: vaultd_v2 alloc failed' };
+    op2 = Number(ex.alien_wasm_alloc(outCap));
+    if (op2 <= 0) return { ok: false, error: 'ERR_NOMEM: vaultd_v2 alloc failed' };
+    let n2 = -1;
+    if (demoKind === 'import_user' && typeof ex.vlt_v2_wasm_import_user === 'function') {
+      const af = allocS(extra.importFormat || 'csv');
+      const at = allocS(extra.importText || '');
+      n2 = Number(ex.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), op2, BigInt(outCap)));
+    } else if (demoKind === 'backup_export' && typeof ex.vlt_v2_wasm_backup_export_restore === 'function') {
+      const ap = allocS(extra.backupPass || 'BackupPass#2026');
+      const as = allocS(seedHex);
+      const ac = allocS(extra.importText || '');
+      n2 = Number(ex.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
+    } else if (fnName && typeof ex[fnName] === 'function') {
+      const as = allocS(seedHex);
+      n2 = Number(ex[fnName](as.p, BigInt(as.len), op2, BigInt(outCap)));
+    } else {
+      return { ok: false, error: `ERR_CORRUPT: vaultd_v2.wasm missing required export ${fnName || demoKind}` };
     }
-    if (sb.length > 0) new Uint8Array(ex.memory.buffer, sp, sb.length).set(sb);
-    const n2 = Number(ex[fnName](sp, BigInt(sb.length), op2, 32768n));
-    return (n2 >= 0 && n2 <= 32768)
+    return (n2 >= 0 && n2 <= outCap)
       ? JSON.parse(TD.decode(new Uint8Array(ex.memory.buffer, op2, n2).slice()))
       : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
   } catch (err) {
     return { ok: false, error: `ERR_TRAP: ${String(err?.message || err)}` };
   } finally {
-    if (sb) sb.fill(0);
+    for (const h of hs) {
+      try { h.b.fill(0); } catch (_) {}
+      if (ex && ex.memory) {
+        try { if (h.p > 0) new Uint8Array(ex.memory.buffer, h.p, h.al).fill(0); } catch (_) {}
+        try { if (h.p > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(h.p); } catch (_) {}
+      }
+    }
     if (ex && ex.memory) {
-      try { if (sp > 0 && sb) new Uint8Array(ex.memory.buffer, sp, sb.length).fill(0); } catch (_) {}
-      try { if (sp > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(sp); } catch (_) {}
-      try { if (op2 > 0) new Uint8Array(ex.memory.buffer, op2, 32768).fill(0); } catch (_) {}
+      try { if (op2 > 0) new Uint8Array(ex.memory.buffer, op2, outCap).fill(0); } catch (_) {}
       try { if (op2 > 0 && typeof ex.alien_wasm_free === 'function') ex.alien_wasm_free(op2); } catch (_) {}
       try { if (typeof ex.alien_wasm_reset === 'function') ex.alien_wasm_reset(); } catch (_) {}
       try { new Uint8Array(ex.memory.buffer).fill(0); } catch (_) {}

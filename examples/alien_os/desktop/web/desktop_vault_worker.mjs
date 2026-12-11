@@ -167,29 +167,61 @@ function handleReq(msg) {
       }
       const fnName = msg.demoKind === 'rk1' ? 'vlt_v2_wasm_rk1_backup_demo'
         : (msg.demoKind === 'hw_uv1' ? 'vlt_v2_wasm_hw_uv1_demo'
-          : (msg.demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo' : ''));
-      if (!fnName || typeof e2[fnName] !== 'function') {
+          : (msg.demoKind === 'sync_relay' ? 'vlt_v2_wasm_sync_relay_demo'
+            : (msg.demoKind === 'pq_hybrid' ? 'vlt_v2_wasm_pq_hybrid_demo' : '')));
+      const isCustom = msg.demoKind === 'import_user' || msg.demoKind === 'backup_export';
+      if (!fnName && !isCustom) {
         resObj = { ok: false, error: `ERR_NOSYS: unknown v2 demo ${String(msg.demoKind)}` };
       } else if (typeof e2.alien_wasm_alloc !== 'function' || typeof e2.alien_wasm_free !== 'function' || !e2.memory) {
         resObj = { ok: false, error: 'ERR_CORRUPT: vaultd_v2.wasm missing allocator/memory exports' };
       } else {
-        const sb = TE.encode(seedHex);
-        const sp = Number(e2.alien_wasm_alloc(sb.length || 1));
-        const op2 = Number(e2.alien_wasm_alloc(32768));
+        const outCap = 131072;
+        const op2 = Number(e2.alien_wasm_alloc(outCap));
+        const hs = [];
+        const alloc2 = (s) => {
+          const b = TE.encode(String(s || ''));
+          if (b.length > MAX_REQ_STR_BYTES) throw new Error('ERR_SIZE: input exceeds 1 MiB cap');
+          const al = b.length || 1;
+          const p = Number(e2.alien_wasm_alloc(al));
+          if (p <= 0) throw new Error('ERR_NOMEM: vaultd_v2 alloc failed');
+          if (b.length > 0) new Uint8Array(e2.memory.buffer, p, b.length).set(b);
+          const h = { p, len: b.length, al, b };
+          hs.push(h);
+          return h;
+        };
         try {
-          if (sp <= 0 || op2 <= 0) {
+          if (op2 <= 0) {
             resObj = { ok: false, error: 'ERR_NOMEM: vaultd_v2 alloc failed' };
           } else {
-            new Uint8Array(e2.memory.buffer, sp, sb.length).set(sb);
-            const n2 = Number(e2[fnName](sp, BigInt(sb.length), op2, 32768n));
-            resObj = (n2 >= 0 && n2 <= 32768)
-              ? JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice()))
-              : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+            let n2 = -1;
+            if (msg.demoKind === 'import_user' && typeof e2.vlt_v2_wasm_import_user === 'function') {
+              const af = alloc2(msg.importFormat || 'csv');
+              const at = alloc2(msg.importText || '');
+              n2 = Number(e2.vlt_v2_wasm_import_user(af.p, BigInt(af.len), at.p, BigInt(at.len), op2, BigInt(outCap)));
+            } else if (msg.demoKind === 'backup_export' && typeof e2.vlt_v2_wasm_backup_export_restore === 'function') {
+              const ap = alloc2(msg.backupPass || 'BackupPass#2026');
+              const as = alloc2(seedHex);
+              const ac = alloc2(msg.importText || '');
+              n2 = Number(e2.vlt_v2_wasm_backup_export_restore(ap.p, BigInt(ap.len), as.p, BigInt(as.len), ac.p, BigInt(ac.len), op2, BigInt(outCap)));
+            } else if (fnName && typeof e2[fnName] === 'function') {
+              const as = alloc2(seedHex);
+              n2 = Number(e2[fnName](as.p, BigInt(as.len), op2, BigInt(outCap)));
+            } else {
+              resObj = { ok: false, error: `ERR_CORRUPT: vaultd_v2.wasm missing export ${fnName || msg.demoKind}` };
+              n2 = -999999;
+            }
+            if (n2 !== -999999) {
+              resObj = (n2 >= 0 && n2 <= outCap)
+                ? JSON.parse(TD.decode(new Uint8Array(e2.memory.buffer, op2, n2).slice()))
+                : { ok: false, error: `ERR_STATE: vaultd_v2 rc=${n2}` };
+            }
           }
         } finally {
-          sb.fill(0);
-          try { if (sp > 0) { new Uint8Array(e2.memory.buffer, sp, sb.length).fill(0); e2.alien_wasm_free(sp); } } catch (_) {}
-          try { if (op2 > 0) { new Uint8Array(e2.memory.buffer, op2, 32768).fill(0); e2.alien_wasm_free(op2); } } catch (_) {}
+          for (const h of hs) {
+            try { h.b.fill(0); } catch (_) {}
+            try { if (h.p > 0) { new Uint8Array(e2.memory.buffer, h.p, h.al).fill(0); e2.alien_wasm_free(h.p); } } catch (_) {}
+          }
+          try { if (op2 > 0) { new Uint8Array(e2.memory.buffer, op2, outCap).fill(0); e2.alien_wasm_free(op2); } } catch (_) {}
         }
       }
     } else {
