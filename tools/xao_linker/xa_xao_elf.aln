@@ -2665,3 +2665,94 @@
          nil))
       (t
        (values nil (cat "Failed to write ELF64 atomically to " out-elf))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Linux ELF64 `-g` `--bss-size` PT_LOAD + `.bss` Elf64_Shdr Synchronization
+;;; ---------------------------------------------------------------------------
+
+;; Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
+(def- xal-elf-u16le ((bs str) (off i64)) -> i64
+  (fxor (at bs off) (fxshl (at bs (fx+ off 1)) 8)))
+
+;; Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+(def- xal-elf-u64le ((bs str) (off i64)) -> i64
+  (fxor (xal-u32-le bs off) (fxshl (xal-u32-le bs (fx+ off 4)) 32)))
+
+;; True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
+(def- xal-elf-shstr-eq-bss-p ((bs str) (pos i64) (lim i64)) -> bool
+  (and (fx>= pos 0)
+       (fx<= (fx+ pos 5) lim)
+       (fx= (at bs pos) 46)
+       (fx= (at bs (fx+ pos 1)) 98)
+       (fx= (at bs (fx+ pos 2)) 115)
+       (fx= (at bs (fx+ pos 3)) 115)
+       (fx= (at bs (fx+ pos 4)) 0)))
+
+;; Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1.
+(def- xal-elf-find-bss-shdr-loop ((bs str) (shoff i64) (i i64) (shnum i64) (str-off i64) (str-end i64)) -> i64
+  (if (fx>= i shnum)
+    -1
+    (let* ((hdr (fx+ shoff (fx* i 64)))
+           (sh-name (xal-u32-le bs hdr))
+           (sh-type (xal-u32-le bs (fx+ hdr 4))))
+      (if (and (fx= sh-type 8)
+               (xal-elf-shstr-eq-bss-p bs (fx+ str-off sh-name) str-end))
+        hdr
+        (xal-elf-find-bss-shdr-loop bs shoff (fx+ i 1) shnum str-off str-end)))))
+
+;; Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid.
+(def- xal-elf-find-bss-shdr ((bs str)) -> i64
+  (let ((n (len bs)))
+    (if (fx< n 176)
+      -1
+      (let* ((shoff (xal-elf-u64le bs 40))
+             (shent (xal-elf-u16le bs 58))
+             (shnum (xal-elf-u16le bs 60))
+             (shstr (xal-elf-u16le bs 62))
+             (tbl-sz (fx* shnum 64)))
+        (if (or (not (fx= shent 64)) (fx<= shnum 0) (fx>= shstr shnum)
+                (fx< shoff 176) (fx> shoff (fx- n tbl-sz)))
+          -1
+          (let* ((shstr-hdr (fx+ shoff (fx* shstr 64)))
+                 (str-type (xal-u32-le bs (fx+ shstr-hdr 4)))
+                 (str-off (xal-elf-u64le bs (fx+ shstr-hdr 24)))
+                 (str-sz (xal-elf-u64le bs (fx+ shstr-hdr 32))))
+            (if (or (not (fx= str-type 3)) (fx< str-off 0) (fx< str-sz 0)
+                    (fx> str-off n) (fx> str-sz (fx- n str-off)))
+              -1
+              (xal-elf-find-bss-shdr-loop bs shoff 0 shnum str-off (fx+ str-off str-sz)))))))))
+
+;; True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120.
+(def- xal-elf64-rw-hdr-ok-p ((bs str)) -> bool
+  (and (fx>= (len bs) 176)
+       (fx= (at bs 0) 127) (fx= (at bs 1) 69) (fx= (at bs 2) 76) (fx= (at bs 3) 70)
+       (fx= (at bs 4) 2) (fx= (at bs 5) 1)
+       (fx= (xal-u32-le bs 120) 1)
+       (fx= (xal-u32-le bs 124) 6)))
+
+;; Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64.
+(def xal-dbg-patch-elf-bss-size ((bs str) (bss-size i64)) -> (? str)
+  (cond
+    ((fx= bss-size 180224) bs)
+    ((or (fx< bss-size 180224) (not (xal-elf64-rw-hdr-ok-p bs))) nil)
+    (t
+     (let ((bss-hdr (xal-elf-find-bss-shdr bs)))
+       (if (or (fx< bss-hdr 176) (fx> (fx+ bss-hdr 64) (len bs)))
+         nil
+         (let* ((p-vaddr (xal-elf-u64le bs 136))
+                (p-memsz (xal-elf-u64le bs 160))
+                (sh-addr (xal-elf-u64le bs (fx+ bss-hdr 16)))
+                (sh-sz-off (fx+ bss-hdr 32))
+                (sh-sz (xal-elf-u64le bs sh-sz-off)))
+           (if (not (and (fx>= sh-addr p-vaddr) (fx>= sh-sz 0)
+                         (fx= (fx+ sh-addr sh-sz) (fx+ p-vaddr p-memsz))))
+             nil
+             (let* ((delta (fx- bss-size 180224))
+                    (new-memsz (fx+ p-memsz delta))
+                    (new-sh-sz (fx+ sh-sz delta)))
+               (bytes-concat
+                 (list (sub bs 0 160)
+                       (bytes-u64 new-memsz)
+                       (sub bs 168 sh-sz-off)
+                       (bytes-u64 new-sh-sz)
+                       (sub bs (fx+ sh-sz-off 8) (len bs))))))))))))

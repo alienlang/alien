@@ -8,16 +8,22 @@
   (let ((arg0 (list-head-or cli-args "")))
     (or (equal arg0 "--help") (equal arg0 "-h"))))
 
+;; Print full CLI help text covering usage and `-g` / `--debug-prefix-map` target parity.
+(def- xal-print-help () !io
+  (progn
+    (print (xal-usage-line))
+    (print "Debug info (-g/--debug-info, --debug-prefix-map OLD=NEW): supported on x86_64-linux, aarch64-linux (ELF64 with synced PT_LOAD/.bss sh_size, including --acr/--acr-coop), aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim (BSD .a + link plan, or macOS clang + dsymutil <out>.dSYM), and x86_64-pc-windows-msvc (COFF .lib + .win64-link.json); Apple Silicon and Win64 reject --acr/--acr-coop.")))
+
 ;; Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
          (cli-args (if (null argv) nil (cdr argv))))
     (if (xal-help-arg-p cli-args)
-      (progn (print (xal-usage-line)) 0)
+      (progn (xal-print-help) 0)
       (bind (opts perr) (xal-parse-cli cli-args (xal-default-cli-opts))
         (cond
           (perr (progn (print (cat "ERROR: " perr)) 1))
-          ((eq opts 'help) (progn (print (xal-usage-line)) 0))
+          ((eq opts 'help) (progn (xal-print-help) 0))
           ((and (at opts 7) (at opts 10))
            (progn (print "ERROR: --verify-ir cannot be combined with --self-test") 1))
           ((at opts 7)

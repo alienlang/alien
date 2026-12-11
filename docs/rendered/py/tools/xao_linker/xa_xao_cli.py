@@ -100,9 +100,9 @@ def xal_parse_cli(args: XalStrlist, opts: list[Any]):
         tgt = al_at(opts, 8)
         if ((string_find(tcm, "+dmap:", 0) >= 0) and (string_find(tcm, "+dbg", 0) < 0)):
             return (None, "CLI error: --debug-prefix-map requires -g")
-        elif ((string_find(tcm, "+dbg", 0) >= 0) and
+        elif ((not al_equal(al_vec_get_or(opts, 13, ""), "")) and
             (not (al_equal(tgt, "x86_64-linux") or al_equal(tgt, "aarch64-linux")))):
-            return (None, ("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + tgt))
+            return (None, ("CLI error: --acr / --acr-coop is not supported on --target " + tgt + " in alien-link"))
         else:
             return (opts, None)
     else:
@@ -2848,7 +2848,10 @@ def xal_st_verify_ir(comp: str) -> str | None:
 def xal_run_self_test_all(comp: str):
     rerr = al_or(
         xal_st_reader_parity(),
-        lambda: al_or(xal_st_name_escape(), lambda: al_or(xal_st_cache_checks(), lambda: xal_st_a64_tests()))
+        lambda: al_or(
+            xal_st_name_escape(),
+            lambda: al_or(xal_st_cache_checks(), lambda: al_or(xal_st_a64_tests(), lambda: xal_st_dbg_parity()))
+        )
     )
     if (xal_rc_corpus_path() is None):
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
