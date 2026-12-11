@@ -10,6 +10,7 @@
 (import san_probe :as sp)
 (import str :as s)
 (import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.ref_speech :as rs)
 (import ml_mobile.ref_layout :as rl)
 (import mlm_test_common :as tc)
 
@@ -864,6 +865,173 @@
 (def- f16-hs->bytes ((hs (list i64)) (acc (list i64))) -> (list i64)
   (if (null hs) (reverse acc) (f16-hs->bytes (cdr hs) (cons (fxshr (car hs) 8) (cons (fxand (car hs) 255) acc)))))
 
+;; Reference RoPE NORMAL (interleaved pairs) on list xs with cos cs and sin ss (separate mul + sub/add, zero FMA).
+(def- ref-rope-normal ((xs (list f64)) (cs (list f64)) (ss (list f64)) (acc (list f64))) -> (list f64)
+  (if (null cs)
+    (reverse acc)
+    (let* ((x0 (rn/r32 (car xs))) (x1 (rn/r32 (car (cdr xs)))) (c (rn/r32 (car cs))) (s (rn/r32 (car ss)))
+           (r0 (rn/r32-sub (rn/r32-mul x0 c) (rn/r32-mul x1 s)))
+           (r1 (rn/r32-add (rn/r32-mul x0 s) (rn/r32-mul x1 c))))
+      (ref-rope-normal (cdr (cdr xs)) (cdr cs) (cdr ss) (cons r1 (cons r0 acc))))))
+
+;; Reference RoPE NEOX (half-split) on first half x0s and second half x1s: returns flat list (out0 ++ out1).
+(def- ref-rope-neox ((x0s (list f64)) (x1s (list f64)) (cs (list f64)) (ss (list f64))
+                     (a0 (list f64)) (a1 (list f64))) -> (list f64)
+  (if (null cs)
+    (append (reverse a0) (reverse a1))
+    (let* ((x0 (rn/r32 (car x0s))) (x1 (rn/r32 (car x1s))) (c (rn/r32 (car cs))) (s (rn/r32 (car ss)))
+           (r0 (rn/r32-sub (rn/r32-mul x0 c) (rn/r32-mul x1 s)))
+           (r1 (rn/r32-add (rn/r32-mul x0 s) (rn/r32-mul x1 c))))
+      (ref-rope-neox (cdr x0s) (cdr x1s) (cdr cs) (cdr ss) (cons r0 a0) (cons r1 a1)))))
+
+;; Split list xs into (first-k . rest).
+(def- split-at-f ((xs (list f64)) (k i64) (acc (list f64))) -> (pair (list f64) (list f64))
+  (if (fx<= k 0) (cons (reverse acc) xs) (split-at-f (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; One ROPE bit-exact record: ROPE mode hd x... cos... sin... want...
+(def- rope-line ((mode i64) (xs (list f64)) (cs (list f64)) (ss (list f64))) -> str
+  (let* ((hd (len xs))
+         (half (fx/ hd 2))
+         (ws (if (fx= mode 1)
+               (ref-rope-normal xs cs ss nil)
+               (let ((sp (split-at-f xs half nil))) (ref-rope-neox (car sp) (cdr sp) cs ss nil nil)))))
+    (cat "ROPE " (cat (str mode) (cat " " (cat (str hd)
+         (cat (hex-floats xs) (cat (hex-floats cs) (cat (hex-floats ss) (hex-floats ws))))))))))
+
+;; Sweep ROPE NORMAL (1) and NEOX (2) across every half % 4 tail residue plus edge cancellation/signed-zero cases.
+(def- rope-lines-loop ((hds (list i64)) (s i64) (acc (list str))) -> (list str)
+  (if (null hds)
+    (reverse acc)
+    (let* ((hd (car hds))
+           (half (fx/ hd 2))
+           (rx (rand-fs hd s 105 135 nil))
+           (rc (rand-fs half (cdr rx) 118 127 nil))
+           (rs0 (rand-fs half (cdr rc) 118 127 nil))
+           (xs (if (fx= (fxand hd 2) 0) (cons -0.0 (cdr (car rx))) (car rx))))
+      (rope-lines-loop (cdr hds) (xs32 (cdr rs0))
+                       (cons (rope-line 2 xs (car rc) (car rs0))
+                             (cons (rope-line 1 xs (car rc) (car rs0)) acc))))))
+
+;; ROPE edge records (FMA-sensitive cancellation, subnormals, signed zeros) + tail sweep.
+(def- rope-all-lines () -> (list str)
+  (let* ((x10 (list (rn/f32-from-bits 1065354240) (rn/f32-from-bits 1065353216) -0.0 0.0
+                    (mkf 0 0 7) (mkf 1 0 13) 1.5 -2.25 100.0 -100.0))
+         (c5 (list (rn/f32-from-bits 1065351168) 0.0 (rn/r32 0.8) (rn/r32 -0.6) 1.0))
+         (s5 (list 1.0 -0.0 (rn/r32 0.6) (rn/r32 0.8) -0.0)))
+    (append (list (rope-line 1 x10 c5 s5) (rope-line 2 x10 c5 s5))
+            (rope-lines-loop (list 2 4 6 8 10 14 16 18 22 30 32 64 66 98 128 130) 987654321 nil))))
+
+;; Reference binary32 SiLU: x * sigmoid32(x).
+(def- ref-silu32 ((x f64)) -> f64 (rn/r32-mul (rn/r32 x) (rs/sigmoid32 x)))
+
+;; Reference SiLU or SwiGLU over finite bit lists (returns nonfinite status 5 if any input bit is non-finite).
+(def- ref-silu-eval ((gs (list i64)) (us (list i64)) (has-up bool) (acc (list f64))) -> (pair i64 (list f64))
+  (if (null gs)
+    (cons 0 (reverse acc))
+    (let ((gu (car gs)) (uu (if has-up (car us) 0)))
+      (if (or (fx>= (fxand gu 2147483647) 2139095040)
+              (and has-up (fx>= (fxand uu 2147483647) 2139095040)))
+        (cons 5 nil)
+        (let* ((gf (rn/f32-from-bits gu))
+               (sv (ref-silu32 gf))
+               (yv (if has-up (rn/r32-mul sv (rn/f32-from-bits uu)) sv)))
+          (ref-silu-eval (cdr gs) (if has-up (cdr us) nil) has-up (cons yv acc)))))))
+
+;; One SILU / SWIGLU record: SILU n has_up gate... [up...] status [want... | -].
+(def- silu-line ((gs (list i64)) (us (list i64)) (has-up bool)) -> str
+  (let* ((ev (ref-silu-eval gs us has-up nil))
+         (st (car ev))
+         (tail (if (fx= st 0) (hex-floats (cdr ev)) " -")))
+    (cat "SILU " (cat (str (len gs)) (cat (if has-up " 1" " 0")
+         (cat (hex-words gs) (cat (if has-up (hex-words us) "")
+              (cat " " (cat (hexn st 1) tail)))))))))
+
+;; Boundary and edge binary32 bit patterns for 4-wide exp / SiLU / SwiGLU testing.
+(def- silu-edge-bits () -> (list i64)
+  (list (fb -104.5) (fb -103.972076) (fb -100.0) (fb -88.73)
+        (fb -88.722839) (fb -88.0) (fb -87.5) (fb -87.0)
+        (fb -86.9999) (fb -86.5) (fb -0.5) (fb -0.3465736)
+        (fb -1.0e-7) 2147483649 2147483648 0
+        1 (fb 1.0e-7) (fb 0.3465736) (fb 0.5)
+        (fb 86.5) (fb 86.9999) (fb 87.0) (fb 87.5)
+        (fb 88.0) (fb 88.722839) (fb 88.73) (fb 100.0)
+        (fb 104.0)))
+
+;; Sweep SILU and SWIGLU across tail lengths and random values.
+(def- silu-tail-loop ((ns (list i64)) (s i64) (acc (list str))) -> (list str)
+  (if (null ns)
+    (reverse acc)
+    (let* ((n (car ns))
+           (rg (rand-bits n s 112 133))
+           (ru (rand-bits n (cdr rg) 110 132)))
+      (silu-tail-loop (cdr ns) (xs32 (cdr ru))
+                      (cons (silu-line (car rg) (car ru) t)
+                            (cons (silu-line (car rg) nil nil) acc))))))
+
+;; All SILU / SWIGLU records: boundaries, mixed fast+slow 4-lane chunks, non-finite lanes, and tail sweep.
+(def- silu-all-lines () -> (list str)
+  (let* ((eb (silu-edge-bits))
+         (eu (fs->bits (rep-f (len eb) 0.75 nil)))
+         (mix1 (list (fb 1.0) (fb -90.0) 2147483648 (fb 2.5) (fb 87.0) (fb -0.5) (fb 0.5) (fb -87.0)))
+         (mixu (fs->bits (list 1.5 -2.0 3.0 0.25 -0.5 2.0 -1.0 0.125)))
+         (nf-g0 (list 2139095040 (fb 1.0) (fb 2.0) (fb 3.0) (fb 4.0)))
+         (nf-g3 (list (fb 1.0) (fb 2.0) (fb 3.0) 2143289344 (fb 4.0)))
+         (nf-gt (list (fb 1.0) (fb 2.0) (fb 3.0) (fb 4.0) 4286578688))
+         (nf-u2 (list (fb 1.0) (fb 2.0) 2141192193 (fb 3.0) (fb 4.0)))
+         (ok5 (fs->bits (list 1.0 2.0 3.0 4.0 5.0))))
+    (append (list (silu-line eb nil nil) (silu-line eb eu t)
+                  (silu-line mix1 nil nil) (silu-line mix1 mixu t)
+                  (silu-line nf-g0 nil nil) (silu-line nf-g3 nil nil) (silu-line nf-gt nil nil)
+                  (silu-line ok5 nf-u2 t) (silu-line nf-g3 ok5 t))
+            (silu-tail-loop (list 0 1 2 3 4 5 6 7 8 9 15 16 17 32 63 64 65) 135791113 nil))))
+
+;; Reference evaluation of ampk_store_f16_row on binary32 bit list us: (status . le-bytes).
+(def- ref-f2h4-eval ((us (list i64)) (acc (list i64))) -> (pair i64 (list i64))
+  (if (null us)
+    (cons 0 (reverse acc))
+    (let* ((u (car us))
+           (h (if (fx>= (fxand u 2147483647) 2139095040) 31744 (rn/f32-to-f16-bits (rn/f32-from-bits u)))))
+      (if (fx= (fxand h 31744) 31744)
+        (cons 5 nil)
+        (ref-f2h4-eval (cdr us) (cons (fxshr h 8) (cons (fxand h 255) acc)))))))
+
+;; One F2H4 record: F2H4 n off x... status (hex | -).
+(def- f2h4-line ((off i64) (us (list i64))) -> str
+  (let* ((ev (ref-f2h4-eval us nil))
+         (st (car ev))
+         (pay (if (and (fx= st 0) (fx> (len us) 0)) (hex-bytes (cdr ev)) "-")))
+    (cat "F2H4 " (cat (str (len us)) (cat " " (cat (str off)
+         (cat (hex-words us) (cat " " (cat (hexn st 1) (cat " " pay))))))))))
+
+;; Sweep F2H4 across tail lengths and alignment offsets 0..3.
+(def- f2h4-tail-loop ((ns (list i64)) (s i64) (idx i64) (acc (list str))) -> (list str)
+  (if (null ns)
+    (reverse acc)
+    (let* ((n (car ns))
+           (r (rand-bits n s 106 141)))
+      (f2h4-tail-loop (cdr ns) (xs32 (cdr r)) (fx+ idx 1) (cons (f2h4-line (fxand idx 3) (car r)) acc)))))
+
+;; All F2H4 records: RNE ties, subnormals, -0.0, 65504 vs 65520 overflow, NaN/Inf at every lane, and alignment/tail sweep.
+(def- f2h4-all-lines () -> (list str)
+  (let* ((finite-edges (list 0 2147483648 855638016 864026623 864026624 864026625
+                             3011510272 3011510273 939524095 939524096 947912704
+                             947916800 947924992 1065353216 1065361408 1065365504 1065369600
+                             1199562752 1199566847 3347046400 3347050495))
+         ;; Pure normal/zero 4-lane block so min-normal RNE tie 0x38801000 (947916800) hits Wasm SIMD128 fast path.
+         (fast-norm-ties (list 947916800 947924992 1065353216 1065361408
+                               1065365504 1065369600 1199562752 3347050495))
+         (ov-l0 (list 1199566848 1065353216 0 2147483648))
+         (ov-l2 (list 1065353216 2147483648 3347050496 1065353216))
+         (ov-tail (list 1065353216 1065353216 1065353216 1065353216 1199566848))
+         (inf-l1 (list 1065353216 2139095040 1065353216 1065353216))
+         (nan-l3 (list 1065353216 1065353216 1065353216 4290772993)))
+    (append (list (f2h4-line 0 finite-edges) (f2h4-line 1 finite-edges)
+                  (f2h4-line 2 finite-edges) (f2h4-line 3 finite-edges)
+                  (f2h4-line 0 fast-norm-ties) (f2h4-line 1 fast-norm-ties)
+                  (f2h4-line 0 ov-l0) (f2h4-line 1 ov-l2) (f2h4-line 2 ov-tail)
+                  (f2h4-line 3 inf-l1) (f2h4-line 0 nan-l3))
+            (f2h4-tail-loop (list 0 1 2 3 4 5 6 7 8 9 13 16 17 32 64) 246801357 0 nil))))
+
 ;; Every vector record, in a fixed order with fixed seeds.
 (def- all-lines () -> (list str)
   (concat-all
@@ -881,6 +1049,9 @@
           (df32-lines 390 521288629 nil)
           (math-tail-loop (math-tail-lens) 314159265 0 nil)
           (math-edge-lines)
+          (rope-all-lines)
+          (silu-all-lines)
+          (f2h4-all-lines)
           (cmp-pairs (cmp-values) (cmp-values) (cmp-values) nil) (relu-lines (cmp-values))
           (list (cat "DF32 1 80000000 3f800000 " (hexn (rn/f32-bits (rn/dot-f32 (list -0.0) (list 1.0))) 8))))))
 

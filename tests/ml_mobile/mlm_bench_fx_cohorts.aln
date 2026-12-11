@@ -746,7 +746,8 @@
            (corpus (fb/mk-verified-corpus 4 4 4))
            (csha (get corpus "corpus_sha256"))
            (models (fb/base-models-pins))
-           (m-stale (put models "sanity_nll_caps" (put (get models "sanity_nll_caps") "other_r313" 4.5)))
+           ;; Claim-relevant pin change so PL1 is excluded as a claim-stale pipelined PASS (BP-41 + BP-43).
+           (m-stale (put models "sanity_nll_caps" (put (get models "sanity_nll_caps") "model_src_sha1" 0.6)))
            (p1 (mk-win-pair "r3a" "s1" "E1" "EX1" "on" "no-lookahead" "llama.cpp" t))
            (p2 (mk-win-pair "r3b" "s2" "E1" "EX1" "on" "no-lookahead" "llama.cpp" t))
            (p-off (mk-win-pair "r3off" "p1" "E1" "EX1" "off" "pipelined" "llama.cpp" t))
