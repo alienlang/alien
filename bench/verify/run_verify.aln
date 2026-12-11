@@ -3659,6 +3659,10 @@
     (vec "OsNetWlObligations" 'proof "bench/verify/os/OsNetWlObligations.lean" nil nil)
     (vec "OsNetWlSmSafety" 'proof "bench/verify/os/OsNetWlSmSafety.lean" nil nil)
     (vec "AlienOsWlCert" 'proof "bench/verify/os/AlienOsWlCert.lean" nil nil)
+    (vec "OsNetWlV4Extracted" 'extracted "bench/verify/os/OsNetWlV4Extracted.lean" "lib/os_net_wl_v4_access.aln"
+         (rv-os-net-wl-v4-access-roots))
+    (vec "OsNetWlV4Safety" 'proof "bench/verify/os/OsNetWlV4Safety.lean" nil nil)
+    (vec "OsNetWlV4SmSafety" 'proof "bench/verify/os/OsNetWlV4SmSafety.lean" nil nil)
     (vec "ExtractedOsNetFreestanding" 'extracted "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
          "lib/os_net_freestanding.aln" "os-net-freestanding")
     (vec "OsNetFreestandingBridge" 'proof "bench/verify/os/OsNetFreestandingBridge.lean" nil nil)
@@ -3960,6 +3964,14 @@
        "os-net-h3-qpack-prefix-ok,os-net-h3-qpack-static-ok,os-net-h3-settings-key-forbidden-p,"
        "os-net-h3-settings-ok,os-net-h3-frame-reserved-acc-p,os-net-h3-frame-allowed-ok,"
        "os-net-h3-k7-credit-ok"))
+
+;; alien-lean roots of OsNetWlV4Extracted: all 13 additive pure roots of lib/os_net_wl_v4_access.aln.
+(def rv-os-net-wl-v4-access-roots ()
+  (cat "os-wl-v4-ble-slot-ok,os-wl-v4-ble-bond-resume-ok,os-wl-v4-wifi-auth-ok,"
+       "os-wl-v4-ft-roam-ok,os-wl-v4-failover-route-ok,os-wl-v4-usb-drain-fence-ok,"
+       "os-wl-v4-bond-revoke-ok,os-wl-v4-owe-v4-ok,os-wl-v4-activation-gate-ok,"
+       "os-wl-v4-policy-v2-ok,os-wl-v4-ble-bond-pair-ok,os-wl-v4-key-install-ok,"
+       "os-wl-v4-eapol-rx-ok"))
 
 ;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
 ;; decision kernel lib/os_net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
@@ -9606,6 +9618,9 @@
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
     ((equal label "OsNetWlSmSafety.lean") (list "Init"))
     ((equal label "AlienOsWlCert.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
+    ((equal label "OsNetWlV4Extracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetWlV4Safety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlV4Extracted"))
+    ((equal label "OsNetWlV4SmSafety.lean") (list "Init"))
     ((equal label "ExtractedOsNetFreestanding.lean") (list "Init"))
     ((equal label "OsNetFreestandingBridge.lean")
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
@@ -10840,6 +10855,36 @@
              "cert_demo_driver_domains_confined"
              "cert_demo_radios_distinct_and_disjoint"
              "cert_owe_wwan_route_isolation")))
+    ((equal label "OsNetWlV4Safety.lean")
+     (rv-prefix-names "OsNetWlV4Safety."
+       (list "WL4_S1_ble_slot_safety" "WL4_S2_ble_bond_resume_safety"
+             "WL4_S3_wifi_auth_safety" "WL4_S4_ft_roam_safety"
+             "WL4_S5_failover_route_safety" "WL4_S6_usb_drain_fence_safety"
+             "WL4_S7_bond_revoke_safety" "WL4_S8_owe_v4_safety"
+             "WL4_S9_activation_gate_safety" "WL4_S10_policy_v2_safety"
+             "WL4_S11_ble_bond_pair_safety" "WL4_S12_key_install_safety"
+             "WL4_S13_eapol_rx_safety" "WL4_S13b_retransmitted_m3_no_reinstall"
+             "WL4_REF_R11_ft_sae_implies_v3_root11" "WL4_REF_R15_ble_bond_pair_eq_v3_root15"
+             "WL4_REF_R13_key_install_eq_v3_root13" "WL4_REF_R12_eapol_rx_eq_v3_root12"
+             "WL4_W1_accept" "WL4_W1_reject" "WL4_W2_accept" "WL4_W2_reject"
+             "WL4_W3_accept" "WL4_W3_reject" "WL4_W4_accept" "WL4_W4_reject"
+             "WL4_W5_accept" "WL4_W5_reject" "WL4_W6_accept" "WL4_W6_reject"
+             "WL4_W7_accept" "WL4_W7_reject" "WL4_W8_accept" "WL4_W8_reject"
+             "WL4_W9_accept" "WL4_W9_reject" "WL4_W10_accept" "WL4_W10_reject"
+             "WL4_W11_accept" "WL4_W11_reject" "WL4_W12_accept" "WL4_W12_reject"
+             "WL4_W13_accept" "WL4_W13_reject")))
+    ((equal label "OsNetWlV4SmSafety.lean")
+     (rv-prefix-names "OsNetWlV4SmSafety."
+       (list "WSM4_1_zero_stale_out_and_no_early_realloc"
+             "WSM4_2_path1_holds_slot_and_cmd_status_incarnation"
+             "WSM4_3_path2_4slot_preclose_and_reset_ack_required"
+             "WSM4_4_usb_drain_token_single_use_and_attempt_bound"
+             "WSM4_5_save_then_queued_revoke_preserves_confirmed_save"
+             "WSM4_6_sticky_uncertain_lockout_and_revoke_commit"
+             "WSM4_7_vault_lock_cut_and_cold_boot"
+             "WSM4_8_caseA_switch_fences_departing_flows"
+             "WSM4_9_caseB1_and_caseB2_revalidation"
+             "WSM4_10_unauth_backup_non_escalation")))
     ((equal label "OsNetFreestandingBridge.lean")
      (rv-prefix-names "OsNetFreestandingBridge."
        (list "F1_os_net_zone_v4_equiv"
