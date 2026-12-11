@@ -380,6 +380,8 @@
          (if (valid-imm5-hsd (fxand (fxshr u 16) 31)) (AIVecPure rd) (AIUnknown u "vdup-elem invalid imm5")))
         ((fx= (fxand u 4292903936) 1845494784)
          (if (valid-imm5-hsd (fxand (fxshr u 16) 31)) (AIVecPure rd) (AIUnknown u "vins-elem invalid imm5")))
+        ;; NEON `ext vd.16b, vn.16b, vm.16b, #imm4` (`0xFFE08400 -> 0x6E000000`)
+        ((fx= (fxand u 4292903936) 1845493760) (AIVecPure rd))
         ;; NEON `umov`/`smov` -> GPR (`0x0E003C00` W umov H/S, `0x4E003C00` X umov D, `0x0E002C00` W smov H)
         ((or (fx= m16 234896384) (fx= m16 1308638208) (fx= m16 234892288))
          (let* ((imm5 (fxand (fxshr u 16) 31))
