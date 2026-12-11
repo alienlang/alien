@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_os_capstone_test.aln -- AlienOS Capstone Wave-1 full adversarial & positive KVM test driver.
-;;; Usage: build/alien-run --lib-dir lib tests/run_os_capstone_test.aln [--require-kvm] [WORKDIR]
+;;; Usage: build/alien-run --lib-dir lib tests/run_os_capstone_test.aln [--require-kvm] [--afs-only] [WORKDIR]
 ;;; Runs Wave-1 preflight, offline packer/policy/leaf gates, same-wave 4-vCPU KVM positive & cold-reboot
 ;;; persistence controls, NEG-1 (17 variants), NEG-2 (2 variants), NEG-3 (anti-rollback, lock contention
 ;;; before & after rename, Dekker SYS_SVC_READY vs Cut-1 race), NEG-7D (IpcDesc32, ReplyTicket, quotas,
@@ -1415,12 +1415,18 @@
         (if (not (equal dir work)) (sh/exec-timeout 20 nil (list "rm" "-rf" dir) ""))
         st))))
 
-;; Parse optional positional WORKDIR from argv (ignoring --require-kvm and --afs-only).
-(def- parse-workdir ((args (list str))) -> str
+;; Strict CLI parser: returns #(ok req-kvm afs-only workdir err), rejecting unknown flags or >1 positional WORKDIR.
+(def- parse-cli-loop ((args (list str)) (req-kvm bool) (afs-only bool) (work str)) -> (vec any)
   (cond
-    ((null args) "")
-    ((or (equal (car args) "--require-kvm") (equal (car args) "--afs-only")) (parse-workdir (cdr args)))
-    (t (car args))))
+    ((null args) (vec t req-kvm afs-only work ""))
+    ((equal (car args) "--require-kvm") (parse-cli-loop (cdr args) t afs-only work))
+    ((equal (car args) "--afs-only") (parse-cli-loop (cdr args) req-kvm t work))
+    ((s/starts-with (car args) "-")
+     (vec nil req-kvm afs-only work
+          (cat "unknown flag: " (car args) " (allowed: --require-kvm --afs-only [WORKDIR])")))
+    ((fx> (len work) 0)
+     (vec nil req-kvm afs-only work (cat "unexpected extra positional argument: " (car args))))
+    (t (parse-cli-loop (cdr args) req-kvm afs-only (car args)))))
 
 ;; Print summary and return 0 when zero failures (and zero skips under --require-kvm).
 (def- summarize ((st (list sym)) (req-kvm bool)) -> i64 !io
@@ -1461,31 +1467,36 @@
 
 ;; CLI entrypoint for Wave-1 Capstone adversarial test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv)))
-         (req-kvm (not (null (member "--require-kvm" args))))
-         (afs-only (not (null (member "--afs-only" args))))
-         (user-work (parse-workdir args))
-         (pre (check-preflight req-kvm))
-         (st-pre (car pre))
-         (can-kvm (cdr pre))
-         (st-off (check-offline)))
-    (cond
-      ((not can-kvm)
-       (summarize (append st-pre
-                          (append st-off
-                                  (list (skip "kvm: Wave-1 live KVM suite" "requires /dev/kvm + pcid + cc/as/ld"))))
-                  req-kvm))
-      ((fx> (len user-work) 0)
-       (progn
-         (sh/exec-timeout 10 nil (list "mkdir" "-p" user-work) "")
-         (summarize (append st-pre (append st-off (run-kvm-suite user-work afs-only))) req-kvm)))
-      (t
-       (let* ((rt (sh/exec-timeout 10 nil
-                    (list "mktemp" "-d" (if (sh/dir-p "/dev/shm") "/dev/shm/alien-os-capstone-XXXXXX"
-                                          "/tmp/alien-os-capstone-XXXXXX"))
-                    ""))
-              (work (s/trim (at rt 1)))
-              (res (summarize (append st-pre (append st-off (run-kvm-suite work afs-only))) req-kvm)))
-         (progn
-           (sh/exec-timeout 20 nil (list "rm" "-rf" work) "")
-           res))))))
+  (let ((cli (parse-cli-loop (cdr (sys-argv)) nil nil "")))
+    (if (not (at cli 0))
+      (progn (print-err (cat "[FAIL] run_os_capstone_test: " (at cli 4))) 2)
+      (let* ((req-kvm (at cli 1))
+             (afs-only (at cli 2))
+             (user-work (at cli 3))
+             (pre (check-preflight req-kvm))
+             (st-pre (car pre))
+             (can-kvm (cdr pre))
+             (st-off (check-offline)))
+        (cond
+          ((not can-kvm)
+           (summarize (append st-pre
+                              (append st-off
+                                      (list (skip "kvm: Wave-1 live KVM suite" "requires /dev/kvm + pcid + cc/as/ld"))))
+                      req-kvm))
+          ((fx> (len user-work) 0)
+           (let ((rmk (sh/exec-timeout 10 nil (list "mkdir" "-p" "--" user-work) "")))
+             (if (not (fx= (at rmk 0) 0))
+               (progn (print-err (cat "[FAIL] run_os_capstone_test: mkdir workdir failed: " (why rmk))) 1)
+               (summarize (append st-pre (append st-off (run-kvm-suite user-work afs-only))) req-kvm))))
+          (t
+           (let* ((rt (sh/exec-timeout 10 nil
+                        (list "mktemp" "-d" (if (sh/dir-p "/dev/shm") "/dev/shm/alien-os-capstone-XXXXXX"
+                                              "/tmp/alien-os-capstone-XXXXXX"))
+                        ""))
+                  (work (s/trim (at rt 1))))
+             (if (or (not (fx= (at rt 0) 0)) (fx= (len work) 0))
+               (progn (print-err (cat "[FAIL] run_os_capstone_test: mktemp workdir failed: " (why rt))) 1)
+               (let ((res (summarize (append st-pre (append st-off (run-kvm-suite work afs-only))) req-kvm)))
+                 (progn
+                   (sh/exec-timeout 20 nil (list "rm" "-rf" "--" work) "")
+                   res))))))))))
