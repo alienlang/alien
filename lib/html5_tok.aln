@@ -105,11 +105,9 @@
         (if (fx= start 0) src (sub src 3 n))
         (strbuf-to-str (norm-loop src start start n (if (fx< cr 0) n cr) (strbuf-new (fx+ (fx- n start) 16)))))))
 
-  ;; Scans a tag name from i to whitespace, `/`, `>` or n, returning (values end needs-rewrite?).
-  (def- name-end ((s str) (i i64) (n i64) (fix bool)) -> (values i64 bool)
-    (if (fx>= i n) (values i fix)
-      (let ((c (byte (class-lut) (byte s i))))
-        (if (fx= (fxand c 2) 2) (values i fix) (name-end s (fx+ i 1) n (or fix (fx= (fxand c 16) 16)))))))
+  ;; Scans a tag name from i to whitespace, `/`, `>` or n, returning end offset (single bit test per byte).
+  (def- name-end ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (or (fx>= i n) (fx= (fxand (byte lut (byte s i)) 2) 2)) i (name-end s (fx+ i 1) n lut)))
 
   ;; Finds the first `>` at or after i, returning (values data-end next) with next = n at EOF.
   (def- gt-end ((s str) (i i64) (n i64)) -> (values i64 i64)
@@ -160,39 +158,50 @@
   (def tok-lt ((s str) (pos i64) (n i64) (cdata? bool)) -> (values i64 i64 i64 i64)
     (let ((p1 (fx+ pos 1)))
       (if (fx>= p1 n) (values (tk text) pos p1 p1)
-        (let ((c (byte s p1)))
+        (let ((c (byte s p1)) (lut (class-lut)))
           (cond
-            ((fx= (fxand (byte (class-lut) c) 32) 32)
-             (bind (e _) (name-end s p1 n nil) (values (tk start) p1 e e)))
+            ((fx= (fxand (byte lut c) 32) 32)
+             (let ((e (name-end s p1 n lut))) (values (tk start) p1 e e)))
             ((fx= c 47)
              (let ((p2 (fx+ pos 2)))
                (cond
                  ((fx>= p2 n) (values (tk text) pos p2 p2))
-                 ((fx= (fxand (byte (class-lut) (byte s p2)) 32) 32)
-                  (bind (e _) (name-end s p2 n nil) (values (tk end) p2 e e)))
+                 ((fx= (fxand (byte lut (byte s p2)) 32) 32)
+                  (let ((e (name-end s p2 n lut))) (values (tk end) p2 e e)))
                  ((fx= (byte s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
                  (t (bogus s p2 n)))))
             ((fx= c 33) (markup-decl s pos n cdata?))
             ((fx= c 63) (bogus s p1 n))
             (t (values (tk text) pos p1 p1)))))))
 
+  ;; Skips tokenizer whitespace from i using the pre-loaded class table.
+  (def- skip-ws-l ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (fx= (fxand (byte lut (byte s i)) 1) 1)) (skip-ws-l s (fx+ i 1) n lut) i))
+
   ;; Skips tokenizer whitespace from i.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (fx= (fxand (byte (class-lut) (byte s i)) 1) 1)) (skip-ws s (fx+ i 1) n) i))
+    (skip-ws-l s i n (class-lut)))
 
-  ;; Scans an attribute name from i up to whitespace, `/`, `>` or `=`, returning (values end needs-rewrite?).
-  (def- attr-name-end ((s str) (i i64) (n i64) (fix bool)) -> (values i64 bool)
-    (if (fx>= i n) (values i fix)
-      (let ((c (byte (class-lut) (byte s i))))
-        (if (fx= (fxand c 4) 4) (values i fix) (attr-name-end s (fx+ i 1) n (or fix (fx= (fxand c 16) 16)))))))
+  ;; Scans the rest of an attribute name already known to need rewriting (only checks stop bit 4).
+  (def- attr-name-dirty ((s str) (i i64) (n i64) (lut str)) -> (values i64 bool)
+    (if (or (fx>= i n) (fx= (fxand (byte lut (byte s i)) 4) 4)) (values i t) (attr-name-dirty s (fx+ i 1) n lut)))
+
+  ;; Scans a clean (lowercase, no NUL) attribute name with a single combined bitmask check (bits 4|16 = 20).
+  (def- attr-name-end ((s str) (i i64) (n i64) (lut str)) -> (values i64 bool)
+    (if (fx>= i n) (values i nil)
+      (let ((c (byte lut (byte s i))))
+        (cond
+          ((fx= (fxand c 20) 0) (attr-name-end s (fx+ i 1) n lut))
+          ((fx= (fxand c 4) 4) (values i nil))
+          (t (attr-name-dirty s (fx+ i 1) n lut))))))
 
   ;; Scans an unquoted attribute value from i to whitespace, `>` or n.
-  (def- unquoted-end ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx= (fxand (byte (class-lut) (byte s i)) 8) 8)) i (unquoted-end s (fx+ i 1) n)))
+  (def- unquoted-end ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (or (fx>= i n) (fx= (fxand (byte lut (byte s i)) 8) 8)) i (unquoted-end s (fx+ i 1) n lut)))
 
   ;; Scans the value after `=` at eq, returning (values kind va vb next) where kind is (tk attr) or (tk eof).
-  (def- attr-value ((s str) (eq i64) (n i64)) -> (values i64 i64 i64 i64)
-    (let ((v (skip-ws s (fx+ eq 1) n)))
+  (def- attr-value ((s str) (eq i64) (n i64) (lut str)) -> (values i64 i64 i64 i64)
+    (let ((v (skip-ws-l s (fx+ eq 1) n lut)))
       (if (fx>= v n) (values (tk eof) 0 0 n)
         (let ((q (byte s v)))
           (cond
@@ -200,14 +209,14 @@
              (let ((close (bytes-find-byte s (fx+ v 1) q)))
                (if (fx< close 0) (values (tk eof) 0 0 n) (values (tk attr) (fx+ v 1) close (fx+ close 1)))))
             ((fx= q 62) (values (tk attr) v v v))
-            (t (let ((e (unquoted-end s v n)))
+            (t (let ((e (unquoted-end s v n lut)))
                  (if (fx>= e n) (values (tk eof) 0 0 n) (values (tk attr) v e e)))))))))
 
   ;; Scans the next attribute or tag end from i (13.2.5.32-42), returning (values kind na nb va vb fix next): kind
   ;; (tk attr) yields name [na, nb) (fix when it needs lowercasing or NUL repair) and raw value [va, vb); (tk gt) and
   ;; (tk sclose) end the tag before next; (tk eof) means the tag runs into EOF and is dropped.
   (def tok-attr ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64 i64 bool i64)
-    (let ((j (skip-ws s i n)))
+    (let* ((lut (class-lut)) (j (skip-ws-l s i n lut)))
       (if (fx>= j n) (values (tk eof) 0 0 0 0 nil n)
         (let ((c (byte s j)))
           (cond
@@ -216,12 +225,12 @@
              (cond ((fx>= (fx+ j 1) n) (values (tk eof) 0 0 0 0 nil n))
                    ((fx= (byte s (fx+ j 1)) 62) (values (tk sclose) 0 0 0 0 nil (fx+ j 2)))
                    (t (tok-attr s (fx+ j 1) n))))
-            (t (bind (k fix) (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n nil)
-                 (let ((m (skip-ws s k n)))
+            (t (bind (k fix) (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n lut)
+                 (let ((m (skip-ws-l s k n lut)))
                    (cond
                      ((fx>= m n) (values (tk eof) 0 0 0 0 nil n))
                      ((fx= (byte s m) 61)
-                      (bind (kind va vb nx) (attr-value s m n)
+                      (bind (kind va vb nx) (attr-value s m n lut)
                         (if (fx= kind (tk eof)) (values (tk eof) 0 0 0 0 nil n)
                           (values (tk attr) j k va vb fix nx))))
                      (t (values (tk attr) j k m m fix m)))))))))))

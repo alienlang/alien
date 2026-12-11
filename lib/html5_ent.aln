@@ -351,13 +351,18 @@ zscr:1D4CF zwj:200D zwnj:200C")
             (values (bytes-u32-at tb (fx+ full 32)) (bytes-u32-at tb (fx+ full 36)) (fx+ r 1))
             (legacy-match tb cnt s i (if (fx< r 6) r 6)))))))
 
-  ;; Scalar of the five references that dominate real documents (amp, lt, gt, quot, nbsp) when s[i..i+r) names
-  ;; one, else -1; a shortcut ahead of the table search with identical results.
+  ;; Scalar of the most common HTML entities when s[i..i+r) names one, else -1; exact shortcut ahead of binary search.
   (def- common-ref ((s str) (i i64) (r i64)) -> i64
     (case r
       ((2) (cond ((string-eq-at s i "lt") 60) ((string-eq-at s i "gt") 62) (t -1)))
-      ((3) (if (string-eq-at s i "amp") 38 -1))
-      ((4) (cond ((string-eq-at s i "quot") 34) ((string-eq-at s i "nbsp") 160) (t -1)))
+      ((3) (cond ((string-eq-at s i "amp") 38) ((string-eq-at s i "reg") 174) ((string-eq-at s i "deg") 176) (t -1)))
+      ((4) (cond ((string-eq-at s i "quot") 34) ((string-eq-at s i "nbsp") 160) ((string-eq-at s i "copy") 169)
+                 ((string-eq-at s i "apos") 39) ((string-eq-at s i "bull") 8226) ((string-eq-at s i "euro") 8364) (t -1)))
+      ((5) (cond ((string-eq-at s i "mdash") 8212) ((string-eq-at s i "ndash") 8211) ((string-eq-at s i "ldquo") 8220)
+                 ((string-eq-at s i "rdquo") 8221) ((string-eq-at s i "lsquo") 8216) ((string-eq-at s i "rsquo") 8217)
+                 ((string-eq-at s i "trade") 8482) ((string-eq-at s i "times") 215) ((string-eq-at s i "laquo") 171)
+                 ((string-eq-at s i "raquo") 187) (t -1)))
+      ((6) (if (string-eq-at s i "hellip") 8230 -1))
       (else -1)))
 
   ;; Maps C1 numeric references to their Windows-1252 scalars per WHATWG 13.2.5.80; other values pass through.
@@ -426,17 +431,35 @@ zscr:1D4CF zwj:200D zwnj:200C")
               ((sb3 !strbuf) (strbuf-push-byte! sb2 (fxor 128 (fxand (fxshr cp 6) 63)))))
          (strbuf-push-byte! sb3 (fxor 128 (fxand cp 63)))))))
 
+  ;; Scalar tail scan for `&` (38) or NUL (0) in s[i..b), returning offset or b.
+  (def- special-tail ((s str) (i i64) (b i64)) -> i64
+    (cond ((fx>= i b) b) ((or (fx= (byte s i) 38) (fx= (byte s i) 0)) i) (t (special-tail s (fx+ i 1) b))))
+
+  ;; 7-byte SWAR scan for `&` (38) or NUL (0) using fixnum-safe u32 reads (zero BigInt allocations).
+  (def- special-swar ((s str) (i i64) (b i64)) -> i64
+    (if (fx> (fx+ i 8) b) (special-tail s i b)
+      (let* ((w (fxor (bytes-u32-at s i) (fxshl (fxand (bytes-u32-at s (fx+ i 4)) 16777215) 32)))
+             (m7 36170086419038336) (l7 282578800148737)
+             (x1 (fxxor w 10737994405652006))
+             (hit (fxor (fxand (fxand (fx- w l7) (fxxor -1 w)) m7)
+                        (fxand (fxand (fx- x1 l7) (fxxor -1 x1)) m7))))
+        (if (fx= hit 0) (special-swar s (fx+ i 7) b) (special-tail s i b)))))
+
   ;; True when s[a..b) contains `&` or NUL, the only bytes the reference decoder rewrites (the range is clamped to s).
   (def html-ref-needs-decode? ((s str) (a int) (b int)) -> bool
-    (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s)))) (needs-decode? s a1 b1)))
+    (let* ((a1 (clamp-int a 0 (len s))) (b1 (clamp-int b a1 (len s))))
+      (fx< (special-end s a1 b1) b1)))
 
-  ;; html-ref-needs-decode? on an in-range s[a..b).
-  (def- needs-decode? ((s str) (a i64) (b i64)) -> bool
-    (cond ((fx>= a b) nil) ((or (fx= (byte s a) 38) (fx= (byte s a) 0)) t) (t (needs-decode? s (fx+ a 1) b))))
-
-  ;; Finds the next `&` or NUL in s[i..b), or b.
+  ;; Finds the next `&` or NUL in s[i..b), or b (inline scalar < 8, 7-byte SWAR 8..31, SIMD memchr >= 32).
   (def- special-end ((s str) (i i64) (b i64)) -> i64
-    (cond ((fx>= i b) b) ((or (fx= (byte s i) 38) (fx= (byte s i) 0)) i) (t (special-end s (fx+ i 1) b))))
+    (let ((rem (fx- b i)))
+      (cond
+        ((fx< rem 8) (special-tail s i b))
+        ((fx< rem 32) (special-swar s i b))
+        (t (let* ((ka (bytes-find-byte-in s i b 38))
+                  (ea (if (fx< ka 0) b ka))
+                  (kn (bytes-find-byte-in s i ea 0)))
+             (if (fx< kn 0) ea kn))))))
 
   ;; Pushes the scalars of a matched named reference.
   (def- push-pair ((sb !strbuf) (c1 i64) (c2 i64)) -> !strbuf
