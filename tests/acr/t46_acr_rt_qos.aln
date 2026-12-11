@@ -1167,6 +1167,25 @@
                 " probe actors for two 30 ms timeouts)"))
     t))
 
+;; On a closed non-empty channel with no prior consumer, the first receiver binds as sole consumer
+;; so a second actor gets QosRecvDenied instead of stealing buffered items.
+(def- test-closed-chan-consumer-bind () -> bool (!io !fs-ro !actors !try)
+  (let* (((ch Chan) (qos/qos-chan-new 4 1))
+         ((boss (pid ChanRep)) (self)))
+    (assert-ok "closed-bind send 1" (equal (qos/qos-try-send ch 101) (qos/QosAccepted 1)))
+    (assert-ok "closed-bind send 2" (equal (qos/qos-try-send ch 202) (qos/QosAccepted 2)))
+    (assert-ok "closed-bind close" (qos/qos-chan-close ch))
+    (assert-ok "closed-bind first take binds" (equal (qos/qos-recv ch 1000) (qos/QosGot 101)))
+    (spawn (lambda () (send boss (ChanRecvRep 'thief (qos/qos-recv ch 0)))) nil)
+    (recv-match
+      ((ChanRecvRep _ r) (assert-ok "closed-bind second actor denied" (equal r (qos/QosRecvDenied))))
+      ((:after 5000) (assert-ok "closed-bind thief reply" nil)))
+    (assert-ok "closed-bind sole consumer drains 2nd" (equal (qos/qos-recv ch 1000) (qos/QosGot 202)))
+    (assert-ok "closed-bind empty closed" (equal (qos/qos-recv ch 1000) (qos/QosRecvClosed)))
+    (assert-ok "closed-bind broker exits" (broker-gone ch 5000))
+    (print "  closed non-empty channel consumer binding ok")
+    t))
+
 ;; An unreadable environ path is trapped and reads as an empty environment.
 (def- test-environ-file () -> bool (!io !fs-ro !try)
   (let ((dir (qos/qos-config-from-file "/proc/self/task" nil))
@@ -1203,6 +1222,7 @@
     (assert-ok "future submit stamp" (test-future-stamp ms-spin))
     (assert-ok "wire-depth payloads" (test-deep-payload))
     (assert-ok "no probe spin" (test-no-probe-spin))
+    (assert-ok "closed chan consumer bind" (test-closed-chan-consumer-bind))
     (assert-ok "environ file" (test-environ-file))
     (print "PASS t46_acr_rt_qos")
     t))

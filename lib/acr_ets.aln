@@ -13,6 +13,17 @@
     EtsTable EtsShardCmd EtsShardReply
     ets-new ets-put ets-get ets-has ets-del ets-get-many ets-put-many
     ets-update-counter ets-size ets-keys ets-delete-table)
+  (import acr_ref :as ref)
+
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_pid_alive) p).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; Allocate a process-wide unique correlation reference (falling back to clock only on stock runtime).
+  (def- ets-fresh-ref () -> i64 (!io !actors)
+    (let ((r (ref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
 
   ;; ---------------------------------------------------------------------------
   ;; Typed Shard Actor Protocol & Table Handle
@@ -237,7 +248,7 @@
   ;; Public API
   ;; ---------------------------------------------------------------------------
 
-  ;; Emit a scalar shard call with a fresh ref, matching only its reply and optional error.
+  ;; Emit a scalar shard call with a fresh ref and dead-shard fast-fail, matching only its reply and optional error.
   (defmacro ets-key-rpc (tbl key command args reply field error-reply)
     (let* ((guard '(fx= r2# ref#))
            (pat (if field (list reply 'r2# field) (list reply 'r2#)))
@@ -245,11 +256,14 @@
            (timeout (list (list ':after (list 'ets-wait-ms)) nil))
            (clauses (if error-reply (list ok (list (list error-reply 'r2# '_) ':when guard nil) timeout)
                       (list ok timeout))))
-      (list 'progn (list 'ets-flush-stale)
-        (list 'let* (list (list (list 'me# (list 'pid 'EtsShardReply)) '(self)) '(ref# (sys-time-ns)))
-          (list 'send (list 'ets-shard-for tbl key)
-            (cons command (cons key (append args (list 'me# 'ref# (list 'ets-deadline))))))
-          (cons 'recv-match clauses)))))
+      (list 'let (list (list 'sh# (list 'ets-shard-for tbl key)))
+        (list 'if '(not (__acr_rt_pid_alive sh#))
+          nil
+          (list 'progn (list 'ets-flush-stale)
+            (list 'let* (list (list (list 'me# (list 'pid 'EtsShardReply)) '(self)) '(ref# (ets-fresh-ref)))
+              (list 'send 'sh#
+                (cons command (cons key (append args (list 'me# 'ref# (list 'ets-deadline))))))
+              (cons 'recv-match clauses)))))))
 
   ;; Insert or update a key-value pair in the sharded ETS table.
   (def ets-put ((tbl EtsTable) (key str) (val str)) -> bool (!io !actors)
@@ -292,23 +306,31 @@
     (let ((left (fx- (fx+ deadline 2000000000) (sys-time-ns))))
       (if (fx<= left 0) 0 (fx+ (fx/ left 1000000) 1))))
 
-  ;; Send one read batch per populated shard before awaiting any responses.
+  ;; Send one read batch per populated live shard; returns nil immediately if any target shard is dead.
   (def- ets-send-reads ((shards (list (pid EtsShardCmd))) (idx i64) (groups (map i64 (list str)))
                         (me (pid EtsShardReply)) (ref i64) (deadline i64)) -> bool !actors
     (if (null shards)
       t
       (let ((keys (get-or groups idx nil)))
-        (if (null keys) nil (send (car shards) (EtsCmdGetMany keys me ref deadline)))
-        (ets-send-reads (cdr shards) (fx+ idx 1) groups me ref deadline))))
+        (cond
+          ((null keys) (ets-send-reads (cdr shards) (fx+ idx 1) groups me ref deadline))
+          ((not (__acr_rt_pid_alive (car shards))) nil)
+          (t
+           (send (car shards) (EtsCmdGetMany keys me ref deadline))
+           (ets-send-reads (cdr shards) (fx+ idx 1) groups me ref deadline))))))
 
-  ;; Send each populated shard one ordered write batch.
+  ;; Send each populated live shard one ordered write batch; returns nil immediately if any target shard is dead.
   (def- ets-send-writes ((shards (list (pid EtsShardCmd))) (idx i64) (groups (map i64 (list (pair str str))))
                          (me (pid EtsShardReply)) (ref i64) (deadline i64)) -> bool !actors
     (if (null shards)
       t
       (let ((entries (get-or groups idx nil)))
-        (if (null entries) nil (send (car shards) (EtsCmdPutMany (reverse entries) me ref deadline)))
-        (ets-send-writes (cdr shards) (fx+ idx 1) groups me ref deadline))))
+        (cond
+          ((null entries) (ets-send-writes (cdr shards) (fx+ idx 1) groups me ref deadline))
+          ((not (__acr_rt_pid_alive (car shards))) nil)
+          (t
+           (send (car shards) (EtsCmdPutMany (reverse entries) me ref deadline))
+           (ets-send-writes (cdr shards) (fx+ idx 1) groups me ref deadline))))))
 
   ;; Merge shard replies as they arrive, discarding partial read results on timeout.
   (def- ets-await-reads ((n i64) (ref i64) (deadline i64) (acc (map str str))) -> (? (map str str)) (!io !actors)
@@ -327,16 +349,17 @@
         ((EtsReplyOk r2) :when (fx= r2 ref) (ets-await-writes (fx- n 1) ref deadline))
         ((:after (ets-batch-wait deadline)) nil))))
 
-  ;; Read one snapshot per occupied shard, omitting missing keys. Return nil on reply timeout.
+  ;; Read one snapshot per occupied shard, omitting missing keys. Return nil on dead shard or timeout.
   (def ets-get-many ((tbl EtsTable) (keys (list str))) -> (? (map str str)) (!io !actors)
     (if (null keys)
       (map)
       (let* ((groups (ets-group-keys keys (etstable-n-shards tbl) (map)))
              (_flushed (ets-flush-stale))
-             (ref (sys-time-ns))
-             (deadline (fx+ ref (fx* (ets-timeout-ms) 1000000))))
-        (ets-send-reads (etstable-shards tbl) 0 groups (self) ref deadline)
-        (ets-await-reads (len groups) ref deadline (map)))))
+             (ref (ets-fresh-ref))
+             (deadline (ets-deadline)))
+        (if (ets-send-reads (etstable-shards tbl) 0 groups (self) ref deadline)
+          (ets-await-reads (len groups) ref deadline (map))
+          nil))))
 
   ;; Write independently across shards; last duplicate wins. Failure may leave partial writes.
   (def ets-put-many ((tbl EtsTable) (entries (list (pair str str)))) -> bool (!io !actors)
@@ -344,41 +367,46 @@
       t
       (let* ((groups (ets-group-entries entries (etstable-n-shards tbl) (map)))
              (_flushed (ets-flush-stale))
-             (ref (sys-time-ns))
-             (deadline (fx+ ref (fx* (ets-timeout-ms) 1000000))))
-        (ets-send-writes (etstable-shards tbl) 0 groups (self) ref deadline)
-        (ets-await-writes (len groups) ref deadline))))
+             (ref (ets-fresh-ref))
+             (deadline (ets-deadline)))
+        (if (ets-send-writes (etstable-shards tbl) 0 groups (self) ref deadline)
+          (ets-await-writes (len groups) ref deadline)
+          nil))))
 
-  ;; Accumulate shard sizes by querying each shard sequentially.
+  ;; Accumulate shard sizes by querying each live shard sequentially (skipping dead shards without hanging).
   (def- ets-size-loop ((tbl EtsTable) (i i64) (n i64) (acc i64)) -> i64 (!io !actors)
     (if (fx>= i n)
       acc
-      (let* ((shard (nth i (etstable-shards tbl)))
-             ((me (pid EtsShardReply)) (self))
-             (ref (sys-time-ns))
-             (_s (send shard (EtsCmdSize me ref (ets-deadline))))
-             (sz (recv-match
-                   ((EtsReplyInt r2 val) :when (fx= r2 ref) val)
-                   ((:after (ets-wait-ms)) 0))))
-        (ets-size-loop tbl (fx+ i 1) n (fx+ acc sz)))))
+      (let ((shard (nth i (etstable-shards tbl))))
+        (if (not (__acr_rt_pid_alive shard))
+          (ets-size-loop tbl (fx+ i 1) n acc)
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (_s (send shard (EtsCmdSize me ref (ets-deadline))))
+                 (sz (recv-match
+                       ((EtsReplyInt r2 val) :when (fx= r2 ref) val)
+                       ((:after (ets-wait-ms)) 0))))
+            (ets-size-loop tbl (fx+ i 1) n (fx+ acc sz)))))))
 
   ;; Return the total number of entries across all shards (not an atomic cross-shard snapshot).
   (def ets-size ((tbl EtsTable)) -> i64 (!io !actors)
     (ets-flush-stale)
     (ets-size-loop tbl 0 (etstable-n-shards tbl) 0))
 
-  ;; Accumulate keys from each shard sequentially.
+  ;; Accumulate keys from each live shard sequentially (skipping dead shards without hanging).
   (def- ets-keys-loop ((tbl EtsTable) (i i64) (n i64) (acc (list str))) -> (list str) (!io !actors)
     (if (fx>= i n)
       acc
-      (let* ((shard (nth i (etstable-shards tbl)))
-             ((me (pid EtsShardReply)) (self))
-             (ref (sys-time-ns))
-             (_s (send shard (EtsCmdKeys me ref (ets-deadline))))
-             (ks (recv-match
-                   ((EtsReplyKeys r2 val) :when (fx= r2 ref) val)
-                   ((:after (ets-wait-ms)) nil))))
-        (ets-keys-loop tbl (fx+ i 1) n (append acc ks)))))
+      (let ((shard (nth i (etstable-shards tbl))))
+        (if (not (__acr_rt_pid_alive shard))
+          (ets-keys-loop tbl (fx+ i 1) n acc)
+          (let* (((me (pid EtsShardReply)) (self))
+                 (ref (ets-fresh-ref))
+                 (_s (send shard (EtsCmdKeys me ref (ets-deadline))))
+                 (ks (recv-match
+                       ((EtsReplyKeys r2 val) :when (fx= r2 ref) val)
+                       ((:after (ets-wait-ms)) nil))))
+            (ets-keys-loop tbl (fx+ i 1) n (append acc ks)))))))
 
   ;; Return all keys across all shards as a single flat list (not an atomic cross-shard snapshot).
   (def ets-keys ((tbl EtsTable)) -> (list str) (!io !actors)
