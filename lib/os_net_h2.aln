@@ -273,6 +273,22 @@
       ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) t)
       (t (has-upper-loop s (fx+ i 1) n))))
 
+  ;; True iff s contains CR (13), LF (10), or NUL (0) (RFC 9113 Section 8.2.1 smuggling guard).
+  (def- has-ctl-smuggle-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx= b 0) (fx= b 10) (fx= b 13))) t)
+      (t (has-ctl-smuggle-loop s (fx+ i 1) n))))
+
+  ;; True iff lowercase header name is a connection-specific header forbidden in HTTP/2 responses (RFC 9113 Section 8.2.2).
+  (def- h2-forbidden-resp-hdr-p ((nm str)) -> bool
+    (or (equal nm "connection")
+        (equal nm "keep-alive")
+        (equal nm "proxy-connection")
+        (equal nm "transfer-encoding")
+        (equal nm "upgrade")
+        (equal nm "te")))
+
   ;; Parse a strict 3-digit HTTP status code string (100..599), returning -1 on error.
   (def- parse-status-code ((s str)) -> i64
     (if (not (fx= (len s) 3))
@@ -590,9 +606,10 @@
                               (tbl2 (if do-index (os-net-h2-hpack-dyn-insert tbl nm val) tbl)))
                          (res/Ok (cons tbl2 (cons (cons nm val) p3))))))))))))))))
 
-  ;; Loop decoding all HPACK fields in block, enforcing <= 16,384 B header list and <= 128 headers.
+  ;; Loop decoding all HPACK fields in block, enforcing <= 16,384 B header list, <= 128 headers,
+  ;; and <= 2 leading dynamic table size updates (RFC 7541 Section 4.2).
   (def- hpack-decode-loop ((tbl H2DynTable) (block str) (pos i64) (n i64)
-                           (used i64) (cnt i64) (allow-sz-upd bool) (acc (list (pair str str))))
+                           (used i64) (cnt i64) (sz-upds i64) (acc (list (pair str str))))
     -> (res/Result (pair H2DynTable (list (pair str str))) i64)
     (if (fx>= pos n)
       (res/Ok (cons tbl (reverse acc)))
@@ -611,10 +628,10 @@
                     (let ((used2 (fx+ used (hpack-entry-size (car ent) (cdr ent)))))
                       (if (fx> used2 (H2-MAX-HEADER-LIST-SIZE))
                         (res/Err (H2-ERR-COMPRESSION-ERROR))
-                        (hpack-decode-loop tbl block (cdr iv) n used2 (fx+ cnt 1) nil (cons ent acc))))))))))
-          ;; Dynamic Table Size Update (001xxxxx) -- only valid before any header field (RFC 7541 Section 4.2)
+                        (hpack-decode-loop tbl block (cdr iv) n used2 (fx+ cnt 1) -1 (cons ent acc))))))))))
+          ;; Dynamic Table Size Update (001xxxxx) -- valid only before any header field, at most 2 updates (RFC 7541 §4.2)
           ((fx= (fxand b 224) 32)
-           (if (not allow-sz-upd)
+           (if (or (fx< sz-upds 0) (fx>= sz-upds 2))
              (res/Err (H2-ERR-COMPRESSION-ERROR))
              (match (os-net-h2-hpack-decode-int block pos 5)
                ((res/Err e) (res/Err e))
@@ -622,7 +639,7 @@
                 (match (os-net-h2-hpack-dyn-resize tbl (car iv))
                   ((res/Err e) (res/Err e))
                   ((res/Ok tbl2)
-                   (hpack-decode-loop tbl2 block (cdr iv) n used cnt t acc)))))))
+                   (hpack-decode-loop tbl2 block (cdr iv) n used cnt (fx+ sz-upds 1) acc)))))))
           ;; Literal with Incremental Indexing (01xxxxxx) / without (0000xxxx) / never (0001xxxx)
           (t
            (if (fx>= cnt (H2-MAX-HEADERS))
@@ -639,12 +656,12 @@
                          (used2 (fx+ used (hpack-entry-size (car hd) (cdr hd)))))
                     (if (fx> used2 (H2-MAX-HEADER-LIST-SIZE))
                       (res/Err (H2-ERR-COMPRESSION-ERROR))
-                      (hpack-decode-loop tbl2 block p2 n used2 (fx+ cnt 1) nil (cons hd acc)))))))))))))
+                      (hpack-decode-loop tbl2 block p2 n used2 (fx+ cnt 1) -1 (cons hd acc)))))))))))))
 
   ;; Decode an RFC 7541 HPACK header block under <= 16,384 B header-list and <= 128 header caps.
   (def os-net-h2-hpack-decode-block ((tbl H2DynTable) (block str))
     -> (res/Result (pair H2DynTable (list (pair str str))) i64)
-    (hpack-decode-loop tbl block 0 (len block) 0 0 t nil))
+    (hpack-decode-loop tbl block 0 (len block) 0 0 0 nil))
 
   ;; Encode a raw (non-Huffman) HPACK string literal.
   (def- hpack-encode-raw-str ((s str)) -> str
@@ -679,7 +696,7 @@
         (equal lname "host")
         (and (equal lname "te") (not (equal (ascii-lower val) "trailers")))))
 
-  ;; Encode caller request headers (lowercased, rejecting pseudo/connection-specific injection).
+  ;; Encode caller request headers (lowercased, rejecting pseudo/connection-specific/CRLF/NUL injection).
   (def- encode-req-hdrs-loop ((hdrs (list (pair str str))) (used i64) (cnt i64) (acc (list str)))
     -> (res/Result str str)
     (if (null hdrs)
@@ -689,7 +706,10 @@
              (val (cdr h))
              (used2 (fx+ used (hpack-entry-size nm val))))
         (cond
-          ((h2-forbidden-req-hdr-p nm val) (res/Err "ERR_ARG"))
+          ((or (h2-forbidden-req-hdr-p nm val)
+               (has-ctl-smuggle-loop nm 0 (len nm))
+               (has-ctl-smuggle-loop val 0 (len val)))
+           (res/Err "ERR_ARG"))
           ((or (fx>= cnt (H2-MAX-HEADERS)) (fx> used2 (H2-MAX-HEADER-LIST-SIZE))) (res/Err "ERR_LIMIT"))
           (t (encode-req-hdrs-loop (cdr hdrs) used2 (fx+ cnt 1)
                                    (cons (hpack-encode-pair nm val) acc)))))))
@@ -697,17 +717,24 @@
   ;; Encode HTTP/2 request pseudo-headers (:method, :scheme, :authority, :path) and caller headers.
   (def os-net-h2-hpack-encode-request ((method str) (authority str) (path str)
                                        (headers (list (pair str str)))) -> (res/Result str str)
-    (if (or (fx= (len method) 0) (fx= (len authority) 0) (fx= (len path) 0))
-      (res/Err "ERR_ARG")
-      (let* ((p0 (cat (hpack-encode-pair ":method" method)
-                      (hpack-encode-pair ":scheme" "https")
-                      (hpack-encode-pair ":authority" authority)
-                      (hpack-encode-pair ":path" path)))
-             (base-used (fx+ (fx+ (hpack-entry-size ":method" method) (hpack-entry-size ":scheme" "https"))
+    (cond
+      ((or (fx= (len method) 0) (fx= (len authority) 0) (fx= (len path) 0)
+           (has-ctl-smuggle-loop method 0 (len method))
+           (has-ctl-smuggle-loop authority 0 (len authority))
+           (has-ctl-smuggle-loop path 0 (len path)))
+       (res/Err "ERR_ARG"))
+      (t
+       (let ((base-used (fx+ (fx+ (hpack-entry-size ":method" method) (hpack-entry-size ":scheme" "https"))
                              (fx+ (hpack-entry-size ":authority" authority) (hpack-entry-size ":path" path)))))
-        (match (encode-req-hdrs-loop headers base-used 4 nil)
-          ((res/Err e) (res/Err e))
-          ((res/Ok rest) (res/Ok (cat p0 rest)))))))
+         (if (fx> base-used (H2-MAX-HEADER-LIST-SIZE))
+           (res/Err "ERR_LIMIT")
+           (let ((p0 (cat (hpack-encode-pair ":method" method)
+                          (hpack-encode-pair ":scheme" "https")
+                          (hpack-encode-pair ":authority" authority)
+                          (hpack-encode-pair ":path" path))))
+             (match (encode-req-hdrs-loop headers base-used 4 nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok rest) (res/Ok (cat p0 rest))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. RFC 9113 9-Byte Frame Encoder & Decoder
@@ -890,7 +917,7 @@
         (let* ((s (get sm sid))
                (pend (h2stream-pending-tx s))
                (plen (len pend)))
-          (if (or (fx= plen 0) (h2stream-end-stream-sent s))
+          (if (or (fx= plen 0) (h2stream-end-stream-sent s) (fx= (h2stream-state s) 4))
             c
             (let* ((cw (h2conn-send-conn-win c))
                    (sw (h2stream-send-win s))
@@ -1095,8 +1122,9 @@
              (apply-peer-settings (h2conn-with-peer-max-frame-size c val) pay (fx+ off 6) n)))
           (t (apply-peer-settings c pay (fx+ off 6) n))))))
 
-  ;; Validate decoded response header list: extract :status (100..599), reject uppercase names or
-  ;; pseudo-headers after regular headers, and return (status . regular-headers).
+  ;; Validate decoded response header list: extract :status (100..599), reject uppercase names,
+  ;; CRLF/NUL injection, forbidden connection-specific headers (RFC 9113 §8.2.2), and pseudo-headers
+  ;; after regular headers, returning (status . regular-headers).
   (def- validate-resp-headers ((hdrs (list (pair str str))) (status i64) (seen-reg bool)
                                (acc (list (pair str str))))
     -> (res/Result (pair i64 (list (pair str str))) i64)
@@ -1106,7 +1134,10 @@
         (res/Ok (cons status (reverse acc))))
       (let* ((h (car hdrs)) (nm (car h)) (val (cdr h)))
         (cond
-          ((or (fx= (len nm) 0) (has-upper-loop nm 0 (len nm)))
+          ((or (fx= (len nm) 0)
+               (has-upper-loop nm 0 (len nm))
+               (has-ctl-smuggle-loop nm 0 (len nm))
+               (has-ctl-smuggle-loop val 0 (len val)))
            (res/Err (H2-ERR-PROTOCOL-ERROR)))
           ((fx= (byte nm 0) 58)
            (if (or seen-reg (not (equal nm ":status")) (fx> status 0))
@@ -1115,7 +1146,23 @@
                (if (fx< st 100)
                  (res/Err (H2-ERR-PROTOCOL-ERROR))
                  (validate-resp-headers (cdr hdrs) st nil acc)))))
+          ((h2-forbidden-resp-hdr-p nm)
+           (res/Err (H2-ERR-PROTOCOL-ERROR)))
           (t (validate-resp-headers (cdr hdrs) status t (cons h acc)))))))
+
+  ;; Validate decoded response trailers: forbid pseudo-headers, uppercase, CRLF/NUL, and connection headers.
+  (def- validate-trailer-headers ((hdrs (list (pair str str)))) -> (res/Result bool i64)
+    (if (null hdrs)
+      (res/Ok t)
+      (let* ((h (car hdrs)) (nm (car h)) (val (cdr h)))
+        (if (or (fx= (len nm) 0)
+                (fx= (byte nm 0) 58)
+                (has-upper-loop nm 0 (len nm))
+                (has-ctl-smuggle-loop nm 0 (len nm))
+                (has-ctl-smuggle-loop val 0 (len val))
+                (h2-forbidden-resp-hdr-p nm))
+          (res/Err (H2-ERR-PROTOCOL-ERROR))
+          (validate-trailer-headers (cdr hdrs))))))
 
   ;; Finalize a complete HPACK header block for stream sid (with end-stream flag).
   (def- finish-header-block ((c H2Conn) (sid i64) (block str) (end-stream bool)) -> H2FeedResult
@@ -1137,40 +1184,46 @@
                  ((or (fx= (h2stream-state s) 3) (fx= (h2stream-state s) 4))
                   (conn-fail-goaway c1 (H2-ERR-STREAM-CLOSED)))
                  ((h2stream-headers-done s)
-                  ;; Trailers: require END_STREAM.
+                  ;; Trailers: require END_STREAM and valid regular-only headers; transition to 4 iff locally closed else 3.
                   (if (not end-stream)
                     (conn-fail-goaway c1 (H2-ERR-PROTOCOL-ERROR))
-                    (let* ((was-act (not (fx= (h2stream-state s) 4)))
-                           (s2 (h2stream-with-state (h2stream-with-end-stream-recv s t) 4))
-                           (c2 (h2conn-with-active-streams
-                                 (h2conn-with-streams c1 (put sm sid s2))
-                                 (if (and was-act (fx> (h2conn-active-streams c1) 0))
-                                   (fx- (h2conn-active-streams c1) 1)
-                                   (h2conn-active-streams c1)))))
-                      (make-h2feedresult c2 t 0 nil))))
+                    (match (validate-trailer-headers hdrs)
+                      ((res/Err e) (conn-fail-goaway c1 e))
+                      ((res/Ok _)
+                       (let* ((was-act (not (fx= (h2stream-state s) 4)))
+                              (next-st (if (h2stream-end-stream-sent s) 4 3))
+                              (s2 (h2stream-with-state (h2stream-with-end-stream-recv s t) next-st))
+                              (c2 (h2conn-with-active-streams
+                                    (h2conn-with-streams c1 (put sm sid s2))
+                                    (if (and was-act (fx= next-st 4) (fx> (h2conn-active-streams c1) 0))
+                                      (fx- (h2conn-active-streams c1) 1)
+                                      (h2conn-active-streams c1)))))
+                         (make-h2feedresult c2 t 0 nil))))))
                  (t
                   (match (validate-resp-headers hdrs 0 nil nil)
                     ((res/Err e) (conn-fail-goaway c1 e))
                     ((res/Ok rv)
                      (let* ((st-code (car rv))
-                            (is-info (and (fx>= st-code 100) (fx< st-code 200)))
-                            (done (and end-stream (not is-info)))
-                            (was-act (not (fx= (h2stream-state s) 4)))
-                            (next-st (if done (if (h2stream-end-stream-sent s) 4 3) (h2stream-state s)))
-                            (s2 (make-h2stream sid next-st (h2stream-send-win s) (h2stream-recv-win s)
-                                               (h2stream-pending-tx s)
-                                               (if is-info (h2stream-status s) st-code)
-                                               (if is-info (h2stream-resp-headers s) (cdr rv))
-                                               (h2stream-resp-body s)
-                                               (not is-info) done (h2stream-end-stream-sent s)
-                                               (h2stream-rst-err s) (h2stream-max-resp-bytes s)
-                                               (h2stream-buffered-bytes s) (h2stream-total-recvd s)))
-                            (c2 (h2conn-with-active-streams
-                                  (h2conn-with-streams c1 (put sm sid s2))
-                                  (if (and was-act (fx= next-st 4) (fx> (h2conn-active-streams c1) 0))
-                                    (fx- (h2conn-active-streams c1) 1)
-                                    (h2conn-active-streams c1)))))
-                       (make-h2feedresult c2 t 0 nil)))))))))))))
+                            (is-info (and (fx>= st-code 100) (fx< st-code 200))))
+                       (if (and is-info end-stream)
+                         (conn-fail-goaway c1 (H2-ERR-PROTOCOL-ERROR))
+                         (let* ((done (and end-stream (not is-info)))
+                                (was-act (not (fx= (h2stream-state s) 4)))
+                                (next-st (if done (if (h2stream-end-stream-sent s) 4 3) (h2stream-state s)))
+                                (s2 (make-h2stream sid next-st (h2stream-send-win s) (h2stream-recv-win s)
+                                                   (h2stream-pending-tx s)
+                                                   (if is-info (h2stream-status s) st-code)
+                                                   (if is-info (h2stream-resp-headers s) (cdr rv))
+                                                   (h2stream-resp-body s)
+                                                   (not is-info) done (h2stream-end-stream-sent s)
+                                                   (h2stream-rst-err s) (h2stream-max-resp-bytes s)
+                                                   (h2stream-buffered-bytes s) (h2stream-total-recvd s)))
+                                (c2 (h2conn-with-active-streams
+                                      (h2conn-with-streams c1 (put sm sid s2))
+                                      (if (and was-act (fx= next-st 4) (fx> (h2conn-active-streams c1) 0))
+                                        (fx- (h2conn-active-streams c1) 1)
+                                        (h2conn-active-streams c1)))))
+                           (make-h2feedresult c2 t 0 nil)))))))))))))))
 
   ;; Strip optional PADDED padding from a DATA or HEADERS payload, returning (Ok stripped) or (Err code).
   (def- strip-padding ((flags i64) (pay str)) -> (res/Result str i64)
@@ -1186,7 +1239,8 @@
 
   ;; Handle one incoming DATA frame on stream sid with signed flow-control accounting.
   ;; Receive windows are replenished ONLY on consumption (os-net-h2-consume-stream-body) or discard.
-  (def- handle-data-frame ((c H2Conn) (fr H2Frame)) -> H2FeedResult
+  ;; Empty non-END_STREAM DATA frames are rate-limited against CVE-2019-9518 empty-frame floods.
+  (def- handle-data-frame ((c H2Conn) (fr H2Frame) (now-ms i64)) -> H2FeedResult
     (let ((sid (h2frame-stream-id fr))
           (fl (h2frame-flags fr))
           (pay (h2frame-payload fr)))
@@ -1199,42 +1253,47 @@
             (match (strip-padding fl pay)
               ((res/Err e) (conn-fail-goaway c e))
               ((res/Ok data)
-               (let* ((c1 (h2conn-with-recv-conn-win c cw2))
-                      (sm (h2conn-streams c1)))
-                 (if (not (has sm sid))
-                   (conn-fail-goaway c1 (H2-ERR-STREAM-CLOSED))
-                   (let* ((s (get sm sid))
-                          (sw2 (fx- (h2stream-recv-win s) wire-len))
-                          (end-s (not (fx= (fxand fl (H2-FLAG-END-STREAM)) 0)))
-                          (new-total-recvd (fx+ (h2stream-total-recvd s) (len data))))
-                     (cond
-                       ((or (fx= (h2stream-state s) 3) (fx= (h2stream-state s) 4))
-                        (conn-fail-goaway c1 (H2-ERR-STREAM-CLOSED)))
-                       ((not (h2stream-headers-done s))
-                        (conn-fail-goaway c1 (H2-ERR-PROTOCOL-ERROR)))
-                       ((fx< sw2 0) (conn-fail-goaway c1 (H2-ERR-FLOW-CONTROL-ERROR)))
-                       ((fx> new-total-recvd (h2stream-max-resp-bytes s))
-                        (conn-fail-goaway c1 (H2-ERR-ENHANCE-YOUR-CALM)))
-                       (t
-                        (let* ((next-st (if end-s (if (h2stream-end-stream-sent s) 4 3) (h2stream-state s)))
-                               (s2 (make-h2stream sid next-st (h2stream-send-win s) sw2
-                                                  (h2stream-pending-tx s) (h2stream-status s)
-                                                  (h2stream-resp-headers s)
-                                                  (cat (h2stream-resp-body s) data)
-                                                  (h2stream-headers-done s) end-s
-                                                  (h2stream-end-stream-sent s) (h2stream-rst-err s)
-                                                  (h2stream-max-resp-bytes s)
-                                                  (fx+ (h2stream-buffered-bytes s) wire-len)
-                                                  new-total-recvd))
-                               (c2 (h2conn-with-active-streams
-                                     (h2conn-with-streams c1 (put sm sid s2))
-                                     (if (and (fx= next-st 4) (fx> (h2conn-active-streams c1) 0))
-                                       (fx- (h2conn-active-streams c1) 1)
-                                       (h2conn-active-streams c1)))))
-                          (make-h2feedresult c2 t 0 nil))))))))))))))
+               (let* ((end-s (not (fx= (fxand fl (H2-FLAG-END-STREAM)) 0)))
+                      (rc-empty (if (and (fx= (len data) 0) (not end-s))
+                                  (charge-ctrl-rate c now-ms)
+                                  (cons c t))))
+                 (if (not (cdr rc-empty))
+                   (conn-fail-goaway (car rc-empty) (H2-ERR-ENHANCE-YOUR-CALM))
+                   (let* ((c1 (h2conn-with-recv-conn-win (car rc-empty) cw2))
+                          (sm (h2conn-streams c1)))
+                     (if (not (has sm sid))
+                       (conn-fail-goaway c1 (H2-ERR-STREAM-CLOSED))
+                       (let* ((s (get sm sid))
+                              (sw2 (fx- (h2stream-recv-win s) wire-len))
+                              (new-total-recvd (fx+ (h2stream-total-recvd s) (len data))))
+                         (cond
+                           ((or (fx= (h2stream-state s) 3) (fx= (h2stream-state s) 4))
+                            (conn-fail-goaway c1 (H2-ERR-STREAM-CLOSED)))
+                           ((not (h2stream-headers-done s))
+                            (conn-fail-goaway c1 (H2-ERR-PROTOCOL-ERROR)))
+                           ((fx< sw2 0) (conn-fail-goaway c1 (H2-ERR-FLOW-CONTROL-ERROR)))
+                           ((fx> new-total-recvd (h2stream-max-resp-bytes s))
+                            (conn-fail-goaway c1 (H2-ERR-ENHANCE-YOUR-CALM)))
+                           (t
+                            (let* ((next-st (if end-s (if (h2stream-end-stream-sent s) 4 3) (h2stream-state s)))
+                                   (s2 (make-h2stream sid next-st (h2stream-send-win s) sw2
+                                                      (h2stream-pending-tx s) (h2stream-status s)
+                                                      (h2stream-resp-headers s)
+                                                      (cat (h2stream-resp-body s) data)
+                                                      (h2stream-headers-done s) end-s
+                                                      (h2stream-end-stream-sent s) (h2stream-rst-err s)
+                                                      (h2stream-max-resp-bytes s)
+                                                      (fx+ (h2stream-buffered-bytes s) wire-len)
+                                                      new-total-recvd))
+                                   (c2 (h2conn-with-active-streams
+                                         (h2conn-with-streams c1 (put sm sid s2))
+                                         (if (and (fx= next-st 4) (fx> (h2conn-active-streams c1) 0))
+                                           (fx- (h2conn-active-streams c1) 1)
+                                           (h2conn-active-streams c1)))))
+                              (make-h2feedresult c2 t 0 nil))))))))))))))))
 
   ;; Handle one incoming HEADERS frame on stream sid (starts header block or completes if END_HEADERS).
-  ;; Rejects even (server-initiated) stream IDs, unknown sid >= next-stream-id, and closed streams.
+  ;; Rejects even (server-initiated) stream IDs, unknown sid >= next-stream-id, closed streams, and self-dependency.
   (def- handle-headers-frame ((c H2Conn) (fr H2Frame) (now-ms i64)) -> H2FeedResult
     (let ((sid (h2frame-stream-id fr))
           (fl (h2frame-flags fr))
@@ -1252,23 +1311,27 @@
            ((res/Err e) (conn-fail-goaway c e))
            ((res/Ok p1)
             (let ((has-prio (not (fx= (fxand fl (H2-FLAG-PRIORITY)) 0))))
-              (if (and has-prio (fx< (len p1) 5))
-                (conn-fail-goaway c (H2-ERR-FRAME-SIZE-ERROR))
-                (let* ((frag (if has-prio (sub p1 5 (len p1)) p1))
-                       (end-s (not (fx= (fxand fl (H2-FLAG-END-STREAM)) 0)))
-                       (end-h (not (fx= (fxand fl (H2-FLAG-END-HEADERS)) 0))))
-                  (cond
-                    ((fx> (len frag) (H2-MAX-HEADER-LIST-SIZE))
-                     (conn-fail-goaway c (H2-ERR-ENHANCE-YOUR-CALM)))
-                    (end-h (finish-header-block c sid frag end-s))
-                    (t
-                     (let ((c1 (h2conn-with-cont-start-ms
-                                 (h2conn-with-cont-frames
-                                   (h2conn-with-cont-buf
-                                     (h2conn-with-cont-end-stream
-                                       (h2conn-with-cont-stream-id c sid) end-s)
-                                     frag) 0) now-ms)))
-                       (make-h2feedresult c1 t 0 nil)))))))))))))
+              (cond
+                ((and has-prio (fx< (len p1) 5))
+                 (conn-fail-goaway c (H2-ERR-FRAME-SIZE-ERROR)))
+                ((and has-prio (fx= (fxand (read-u32-be p1 0) 2147483647) sid))
+                 (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
+                (t
+                 (let* ((frag (if has-prio (sub p1 5 (len p1)) p1))
+                        (end-s (not (fx= (fxand fl (H2-FLAG-END-STREAM)) 0)))
+                        (end-h (not (fx= (fxand fl (H2-FLAG-END-HEADERS)) 0))))
+                   (cond
+                     ((fx> (len frag) (H2-MAX-HEADER-LIST-SIZE))
+                      (conn-fail-goaway c (H2-ERR-ENHANCE-YOUR-CALM)))
+                     (end-h (finish-header-block c sid frag end-s))
+                     (t
+                      (let ((c1 (h2conn-with-cont-start-ms
+                                  (h2conn-with-cont-frames
+                                    (h2conn-with-cont-buf
+                                      (h2conn-with-cont-end-stream
+                                        (h2conn-with-cont-stream-id c sid) end-s)
+                                      frag) 0) now-ms)))
+                        (make-h2feedresult c1 t 0 nil))))))))))))))
 
   ;; Handle one incoming CONTINUATION frame, enforcing <= 8 frames, <= 16 KiB, and 5,000 ms deadline.
   (def- handle-continuation-frame ((c H2Conn) (fr H2Frame) (now-ms i64)) -> H2FeedResult
@@ -1293,6 +1356,13 @@
              (make-h2feedresult (h2conn-with-cont-frames (h2conn-with-cont-buf c nbuf) nframes)
                                 t 0 nil)))))))
 
+  ;; Close stream s cleanly on reset/GOAWAY: clear pending TX & unread body so it can never resurrect or leak recv-conn-win.
+  (def- close-stream-clean ((s H2Stream) (err i64)) -> H2Stream
+    (make-h2stream (h2stream-id s) 4 (h2stream-send-win s) (h2stream-recv-win s)
+                   "" (h2stream-status s) (h2stream-resp-headers s) ""
+                   (h2stream-headers-done s) t t err
+                   (h2stream-max-resp-bytes s) 0 (h2stream-total-recvd s)))
+
   ;; Mark all streams with id > last-sid closed with REFUSED_STREAM upon receiving GOAWAY.
   (def- fail-streams-after-goaway ((sm (map i64 H2Stream)) (ks (list i64)) (last-sid i64)
                                    (act i64)) -> (pair (map i64 H2Stream) i64)
@@ -1300,9 +1370,13 @@
       (cons sm act)
       (let* ((sid (car ks)) (s (get sm sid)))
         (if (and (fx> sid last-sid) (not (fx= (h2stream-state s) 4)))
-          (let ((s2 (h2stream-with-rst-err (h2stream-with-state s 4) (H2-ERR-REFUSED-STREAM))))
+          (let ((s2 (close-stream-clean s (H2-ERR-REFUSED-STREAM))))
             (fail-streams-after-goaway (put sm sid s2) (cdr ks) last-sid (if (fx> act 0) (fx- act 1) 0)))
           (fail-streams-after-goaway sm (cdr ks) last-sid act)))))
+
+  ;; True iff non-zero stream ID sid is idle (even server-initiated or >= next-stream-id).
+  (def- idle-stream-id-p ((c H2Conn) (sid i64)) -> bool
+    (or (fx= (fxand sid 1) 0) (fx>= sid (h2conn-next-stream-id c))))
 
   ;; Handle one incoming WINDOW_UPDATE frame on stream 0 or an open stream (signed 32-bit overflow check).
   (def- handle-window-update-frame ((c H2Conn) (fr H2Frame)) -> H2FeedResult
@@ -1320,17 +1394,22 @@
                  (let* ((c1 (h2conn-with-send-conn-win c nw))
                         (c2 (flush-all-streams c1 (map-keys (h2conn-streams c1)))))
                    (make-h2feedresult c2 t 0 nil)))))
+            ((idle-stream-id-p c sid)
+             (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
             (t
              (let ((sm (h2conn-streams c)))
                (if (not (has sm sid))
                  (make-h2feedresult c t 0 nil)
                  (let* ((s (get sm sid))
                         (nw (fx+ (h2stream-send-win s) inc)))
-                   (if (fx> nw (H2-MAX-WINDOW-SIZE))
-                     (conn-fail-goaway c (H2-ERR-FLOW-CONTROL-ERROR))
-                     (let* ((c1 (h2conn-with-streams c (put sm sid (h2stream-with-send-win s nw))))
-                            (c2 (flush-stream-data c1 sid)))
-                       (make-h2feedresult c2 t 0 nil))))))))))))
+                   (cond
+                     ((fx= (h2stream-state s) 4) (make-h2feedresult c t 0 nil))
+                     ((fx> nw (H2-MAX-WINDOW-SIZE))
+                      (conn-fail-goaway c (H2-ERR-FLOW-CONTROL-ERROR)))
+                     (t
+                      (let* ((c1 (h2conn-with-streams c (put sm sid (h2stream-with-send-win s nw))))
+                             (c2 (flush-stream-data c1 sid)))
+                        (make-h2feedresult c2 t 0 nil)))))))))))))
 
   ;; Handle one incoming SETTINGS frame (flood-rate checked <= 16/s -> ENHANCE_YOUR_CALM).
   (def- handle-settings-frame ((c H2Conn) (fr H2Frame) (now-ms i64)) -> H2FeedResult
@@ -1376,11 +1455,12 @@
                  (make-h2feedresult (conn-queue-tx c1 (os-net-h2-encode-ping pay t)) t 0 nil)))))))))
 
   ;; Handle one incoming RST_STREAM frame (rapid-reset rate checked <= 16/s -> ENHANCE_YOUR_CALM).
+  ;; Rejects idle stream IDs (RFC 9113 §6.4), clears pending TX/RX buffers, and restores safe conn window.
   (def- handle-rst-stream-frame ((c H2Conn) (fr H2Frame) (now-ms i64)) -> H2FeedResult
     (let ((sid (h2frame-stream-id fr))
           (pay (h2frame-payload fr)))
       (cond
-        ((fx= sid 0) (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
+        ((or (fx= sid 0) (idle-stream-id-p c sid)) (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
         ((not (fx= (len pay) 4)) (conn-fail-goaway c (H2-ERR-FRAME-SIZE-ERROR)))
         (t
          (let ((rc (charge-rst-rate c now-ms)))
@@ -1392,14 +1472,20 @@
                (if (not (has sm sid))
                  (make-h2feedresult c1 t 0 nil)
                  (let* ((s (get sm sid))
+                        (buf-n (h2stream-buffered-bytes s))
                         (was-act (not (fx= (h2stream-state s) 4)))
-                        (s2 (h2stream-with-rst-err (h2stream-with-state s 4) err))
+                        (s2 (close-stream-clean s err))
                         (c2 (h2conn-with-active-streams
                               (h2conn-with-streams c1 (put sm sid s2))
                               (if (and was-act (fx> (h2conn-active-streams c1) 0))
                                 (fx- (h2conn-active-streams c1) 1)
-                                (h2conn-active-streams c1)))))
-                   (make-h2feedresult c2 t 0 nil))))))))))
+                                (h2conn-active-streams c1))))
+                        (c-inc (safe-conn-win-credit c2 buf-n))
+                        (c3 (if (fx> c-inc 0)
+                              (conn-queue-tx (h2conn-with-recv-conn-win c2 (fx+ (h2conn-recv-conn-win c2) c-inc))
+                                             (os-net-h2-encode-window-update 0 c-inc))
+                              c2)))
+                   (make-h2feedresult c3 t 0 nil))))))))))
 
   ;; Dispatch one decoded RFC 9113 frame, enforcing no interleaving during open CONTINUATION blocks.
   (def- dispatch-frame ((c H2Conn) (fr H2Frame) (now-ms i64)) -> H2FeedResult
@@ -1407,13 +1493,20 @@
       (cond
         ((and (fx> (h2conn-cont-stream-id c) 0) (not (fx= ft (H2-FRAME-CONTINUATION))))
          (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
-        ((fx= ft (H2-FRAME-DATA)) (handle-data-frame c fr))
+        ((fx= ft (H2-FRAME-DATA)) (handle-data-frame c fr now-ms))
         ((fx= ft (H2-FRAME-HEADERS)) (handle-headers-frame c fr now-ms))
         ((fx= ft (H2-FRAME-PRIORITY))
-         (cond
-           ((fx= (h2frame-stream-id fr) 0) (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
-           ((not (fx= (len (h2frame-payload fr)) 5)) (conn-fail-goaway c (H2-ERR-FRAME-SIZE-ERROR)))
-           (t (make-h2feedresult c t 0 nil))))
+         (let ((sid (h2frame-stream-id fr))
+               (pay (h2frame-payload fr)))
+           (cond
+             ((fx= sid 0) (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
+             ((not (fx= (len pay) 5)) (conn-fail-goaway c (H2-ERR-FRAME-SIZE-ERROR)))
+             ((fx= (fxand (read-u32-be pay 0) 2147483647) sid) (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
+             (t
+              (let ((rc (charge-ctrl-rate c now-ms)))
+                (if (not (cdr rc))
+                  (conn-fail-goaway (car rc) (H2-ERR-ENHANCE-YOUR-CALM))
+                  (make-h2feedresult (car rc) t 0 nil)))))))
         ((fx= ft (H2-FRAME-RST-STREAM)) (handle-rst-stream-frame c fr now-ms))
         ((fx= ft (H2-FRAME-SETTINGS)) (handle-settings-frame c fr now-ms))
         ((fx= ft (H2-FRAME-PUSH-PROMISE)) (conn-fail-goaway c (H2-ERR-PROTOCOL-ERROR)))
@@ -1438,7 +1531,11 @@
                 (make-h2feedresult c1 t 0 nil))))))
         ((fx= ft (H2-FRAME-WINDOW-UPDATE)) (handle-window-update-frame c fr))
         ((fx= ft (H2-FRAME-CONTINUATION)) (handle-continuation-frame c fr now-ms))
-        (t (make-h2feedresult c t 0 nil)))))
+        (t
+         (let ((rc (charge-ctrl-rate c now-ms)))
+           (if (not (cdr rc))
+             (conn-fail-goaway (car rc) (H2-ERR-ENHANCE-YOUR-CALM))
+             (make-h2feedresult (car rc) t 0 nil)))))))
 
   ;; Check whether an open HEADERS..CONTINUATION block has exceeded its 5,000 ms deadline.
   (def os-net-h2-check-deadline ((c H2Conn) (now-ms i64)) -> H2FeedResult

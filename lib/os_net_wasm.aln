@@ -1242,6 +1242,51 @@
                       ok (wasmv2table-next-bridge-id tbl) (wasmv2table-inflight tbl)
                       (wasmv2table-tickets tbl) (wasmv2table-tabs tbl) (wasmv2table-did-hwm tbl)))
 
+  ;; True iff s is a non-empty slot identifier free of '#' (35) and ASCII control chars (preventing key collisions).
+  (def- v2-slot-name-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx>= b 127) (fx= b 35))) nil)
+      (t (v2-slot-name-ok-loop s (fx+ i 1) n))))
+
+  (def- v2-slot-name-ok-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 128) (v2-slot-name-ok-loop s 0 n))))
+
+  ;; True iff s starts with ASCII prefix p.
+  (def- v2-starts-with-p ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+  ;; True iff s contains CR (13), LF (10), or NUL (0).
+  (def- v2-has-ctl-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx= b 0) (fx= b 10) (fx= b 13))) t)
+      (t (v2-has-ctl-p s (fx+ i 1) n))))
+
+  ;; True iff header name is unconditionally restricted across ALL V2 requests (including same-host).
+  (def- v2-restricted-hdr-name-p ((ln str)) -> bool
+    (or (fx= (len ln) 0)
+        (equal ln "origin") (equal ln "cookie") (equal ln "cookie2")
+        (equal ln "authorization") (equal ln "proxy-authorization")
+        (equal ln "host") (equal ln "connection") (equal ln "keep-alive")
+        (equal ln "transfer-encoding") (equal ln "te") (equal ln "upgrade")
+        (equal ln "referer") (equal ln "set-cookie") (equal ln "set-cookie2")
+        (v2-starts-with-p ln "proxy-") (v2-starts-with-p ln "sec-")))
+
+  ;; True iff every header in hs omits restricted names and CR/LF/NUL injection (unconditional even on same-host).
+  (def- v2-hdrs-unrestricted-p ((hs (list (pair str str)))) -> bool
+    (if (null hs)
+      t
+      (let* ((k (car (car hs)))
+             (v (cdr (car hs)))
+             (ln (bytes-ascii-downcase (trim-ows k))))
+        (if (or (v2-restricted-hdr-name-p ln)
+                (v2-has-ctl-p k 0 (len k))
+                (v2-has-ctl-p v 0 (len v)))
+          nil
+          (v2-hdrs-unrestricted-p (cdr hs))))))
+
   ;; Register or update a host-authenticated tab binding (origin, generations, nav_token limbs).
   ;; Rejects rebinding an existing slot unless tab-gen strictly increases (ERR_EXIST on equal,
   ;; ERR_STALE on lower), tearing down old-gen receipts and clearing old-gen did-hwm on upgrade.
@@ -1249,8 +1294,8 @@
                                     (tab-slot str) (tab-gen i64) (tab-origin str)
                                     (nav-str str)) -> (res/Result WasmV2Table str)
     (cond
-      ((or (equal auth-slot "") (equal tab-slot "") (fx<= auth-gen 0) (fx<= tab-gen 0)
-           (equal tab-origin ""))
+      ((or (not (v2-slot-name-ok-p auth-slot)) (not (v2-slot-name-ok-p tab-slot))
+           (fx<= auth-gen 0) (fx<= tab-gen 0) (equal tab-origin ""))
        (res/Err "ERR_ARG"))
       (t
        (let ((tabs0 (wasmv2table-tabs tbl)))
@@ -1393,7 +1438,11 @@
       -> (res/Result (pair WasmV2Table WasmV2Ticket) str)
     (cond
       ((not (wasmv2table-ipc-prov-verified tbl)) (res/Err "ERR_NOSYS"))
-      ((or (equal auth-slot "") (equal tab-slot "") (fx<= auth-gen 0) (fx<= tab-gen 0)) (res/Err "ERR_ARG"))
+      ((or (not (v2-slot-name-ok-p auth-slot)) (not (v2-slot-name-ok-p tab-slot))
+           (fx<= auth-gen 0) (fx<= tab-gen 0))
+       (res/Err "ERR_ARG"))
+      ((not (os-net-wasm-v2-method-ok-p method)) (res/Err "ERR_ARG"))
+      ((not (v2-hdrs-unrestricted-p headers)) (res/Err "ERR_RIGHTS"))
       ((or (fx>= (wasmv2table-inflight tbl) (WASM-V2-MAX-INFLIGHT))
            (fx>= (length (map-keys (wasmv2table-tickets tbl))) (WASM-V2-MAX-RECEIPTS)))
        (res/Err "ERR_LIMIT"))
@@ -1447,12 +1496,15 @@
                                 (res/Ok (cons tbl1 tkt))))))))))))))))))))
 
   ;; Record Exit 1 (admission-fail) or Exit 2 (pre-bind-cancel) NoHandleFinal receipt.
-  ;; Rejects existing TIMED-OUT or RETIRED tickets with ERR_STATE.
+  ;; Rejects invalid IDs/slots with ERR_ARG and existing TIMED-OUT or RETIRED tickets with ERR_STATE.
   (def os-net-wasm-v2-record-no-handle-final ((tbl WasmV2Table) (auth-slot str) (auth-gen i64)
                                               (tab-slot str) (tab-gen i64) (did i64)
                                               (exit-kind i64)) -> (res/Result WasmV2Table str)
     (let ((rk (v2-rcpt-key auth-slot auth-gen tab-slot tab-gen did)) (tm (wasmv2table-tickets tbl)))
       (cond
+        ((or (not (v2-slot-name-ok-p auth-slot)) (not (v2-slot-name-ok-p tab-slot))
+             (fx<= auth-gen 0) (fx<= tab-gen 0) (fx< did 1) (fx> did (wp/WASM-U52-MAX)))
+         (res/Err "ERR_ARG"))
         ((not (or (fx= exit-kind (WASM-V2-EXIT-ADMISSION-FAIL)) (fx= exit-kind (WASM-V2-EXIT-PRE-BIND-CANCEL))))
          (res/Err "ERR_ARG"))
         ((and (has tm rk)
@@ -1505,7 +1557,9 @@
         ((not (fx= (wasmv2ticket-state (get tm rk)) (WASM-V2-RCPT-RETIRED))) (res/Err "ERR_STATE"))
         (t (res/Ok (v2-tbl-with tbl (wasmv2table-inflight tbl) (del tm rk)))))))
 
-  ;; Deterministically reclaim all V2 receipts for (tab-slot, tab-gen) on navigation teardown.
+  ;; Deterministically reclaim all V2 receipts for (tab-slot, tab-gen) on navigation teardown,
+  ;; tombstone the torn-down tab binding (nav_token=(0,0) -> BT5 fails closed ERR_STALE on post-teardown
+  ;; admit while preserving tab-gen ceiling against same/lower re-registration), and clear its did-hwm.
   (def os-net-wasm-v2-teardown-gen ((tbl WasmV2Table) (tab-slot str) (tab-gen i64)) -> WasmV2Table
     (let* ((tm (wasmv2table-tickets tbl))
            (pr (map-fold (lambda ((acc (pair (map str WasmV2Ticket) i64)) (k str) (tkt WasmV2Ticket))
@@ -1516,8 +1570,25 @@
                              (cons (put (car acc) k tkt)
                                    (if (not (fx= (wasmv2ticket-state tkt) (WASM-V2-RCPT-RETIRED)))
                                      (fx+ (cdr acc) 1) (cdr acc)))))
-                         (cons (map) 0) tm)))
-      (v2-tbl-with tbl (cdr pr) (car pr))))
+                         (cons (map) 0) tm))
+           (tabs0 (wasmv2table-tabs tbl))
+           (hwm0 (wasmv2table-did-hwm tbl))
+           (tomb-p (and (has tabs0 tab-slot) (fx= (wasmv2tabbinding-tab-gen (get tabs0 tab-slot)) tab-gen)))
+           (tabs1 (if tomb-p
+                    (let ((old (get tabs0 tab-slot)))
+                      (put tabs0 tab-slot
+                           (make-wasmv2tabbinding (wasmv2tabbinding-auth-slot old)
+                                                  (wasmv2tabbinding-auth-gen old)
+                                                  tab-slot tab-gen
+                                                  (wasmv2tabbinding-tab-origin old) 0 0)))
+                    tabs0))
+           (hwm1 (if tomb-p
+                   (let ((old (get tabs0 tab-slot)))
+                     (del hwm0 (v2-hwm-key (wasmv2tabbinding-auth-slot old) tab-slot tab-gen)))
+                   hwm0)))
+      (make-wasmv2table (wasmv2table-host-origin tbl) (wasmv2table-allow-host-origin tbl)
+                        (wasmv2table-ipc-prov-verified tbl) (wasmv2table-next-bridge-id tbl)
+                        (cdr pr) (car pr) tabs1 hwm1)))
 
   ;; Single-commit-owner delivery gate: validates ACTIVE ticket + ACAO/3xx status, invokes commit-fn,
   ;; and atomically moves the ticket ACTIVE -> RETIRED (rejecting any second delivery with ERR_STATE).
