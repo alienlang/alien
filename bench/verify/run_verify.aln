@@ -3653,6 +3653,9 @@
     (vec "OsNetH3Extracted" 'extracted "bench/verify/os/OsNetH3Extracted.lean" "lib/os_net_h3_access.aln"
          (rv-os-net-h3-access-roots))
     (vec "OsNetH3Safety" 'proof "bench/verify/os/OsNetH3Safety.lean" nil nil)
+    (vec "OsNetBrowserTabExtracted" 'extracted "bench/verify/os/OsNetBrowserTabExtracted.lean"
+         "lib/browser/net_tab_access.aln" (rv-os-net-browser-tab-access-roots))
+    (vec "OsNetBrowserTabSafety" 'proof "bench/verify/os/OsNetBrowserTabSafety.lean" nil nil)
     (vec "OsNetWlExtracted" 'extracted "bench/verify/os/OsNetWlExtracted.lean" "lib/os_net_wl_access.aln"
          (rv-os-net-wl-access-roots))
     (vec "OsNetWlSafety" 'proof "bench/verify/os/OsNetWlSafety.lean" nil nil)
@@ -3972,6 +3975,15 @@
        "os-wl-v4-bond-revoke-ok,os-wl-v4-owe-v4-ok,os-wl-v4-activation-gate-ok,"
        "os-wl-v4-policy-v2-ok,os-wl-v4-ble-bond-pair-ok,os-wl-v4-key-install-ok,"
        "os-wl-v4-eapol-rx-ok"))
+;; alien-lean roots of OsNetBrowserTabExtracted: all 20 pure functions of the zero-import AlienBrowser
+;; TabPolicy & IPC kernel lib/browser/net_tab_access.aln (docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Section 7.1).
+(def rv-os-net-browser-tab-access-roots ()
+  (cat "tab-acc-flag-p,tab-acc-limb28-p,tab-acc-id-p,"
+       "tab-acc-token-ok,tab-acc-kind-cap-ok,tab-acc-hdr-allowed-ok,tab-acc-redirect-taint,"
+       "tab-acc-cors-expose-ok,tab-acc-prov-ipc-ok,tab-acc-wasm-preflight-ok,tab-acc-ipc-budget-ok,"
+       "browser-tab-admit-ok,browser-tab-status-3xx-class,browser-tab-cors-read-ok,"
+       "browser-tab-redirect-taint-ok,browser-tab-nopreflight-ok,browser-tab-nav-token-limbs-ok,"
+       "browser-tab-ticket-custody-ok,browser-tab-ipc-prov-ok,browser-tab-publish-cut-ok"))
 
 ;; alien-lean roots of OsNetWlExtracted: all 23 pure functions of the zero-import AlienOS Wireless
 ;; decision kernel lib/os_net_wl_access.aln (docs/ALIEN-OS-WIRELESS-DESIGN.md Section 7.1).
@@ -9613,6 +9625,8 @@
     ((equal label "OsNetQuicSafety.lean") (list "Init" "AlienPrelude" "OsNetQuicExtracted"))
     ((equal label "OsNetH3Extracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetH3Safety.lean") (list "Init" "AlienPrelude" "OsNetH3Extracted"))
+    ((equal label "OsNetBrowserTabExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetBrowserTabSafety.lean") (list "Init" "AlienPrelude" "OsNetBrowserTabExtracted"))
     ((equal label "OsNetWlExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetWlSafety.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted"))
     ((equal label "OsNetWlObligations.lean") (list "Init" "AlienPrelude" "OsNetWlExtracted" "OsNetWlSafety"))
@@ -10820,6 +10834,18 @@
              "H3_5a_settings_first_frame_no_dup_no_h2_forbidden"
              "H3_5b_goaway_monotonic_and_admit_bound"
              "H3_6_k7_dual_retirement_credit_hold")))
+    ((equal label "OsNetBrowserTabSafety.lean")
+     (rv-prefix-names "OsNetBrowserTabSafety."
+       (list "BT1_tab_admission_and_host_origin_default_deny"
+             "BT1b_kind_cap_and_restricted_header_confinement"
+             "BT2_status_3xx_distinction_and_cors_read_fail_closed"
+             "BT3_redirect_taint_monotonic"
+             "BT4_actual_host_origin_nopreflight_guard"
+             "BT5_nav_token_split_limb56_bounds_and_nonzero"
+             "BT6_owner_qualified_receipt_custody_and_nonconsuming_timeout"
+             "BT7_ipc_provenance_sink_ipc_local_gate"
+             "BT8_publication_cut_and_ipc_frame_budget"
+             "BT_atomic_prov_and_budget_iff")))
     ((equal label "OsNetWlSafety.lean")
      (rv-prefix-names "OsNetWlSafety." (rv-os-wl-safety-stems)))
     ((equal label "OsNetWlObligations.lean")
