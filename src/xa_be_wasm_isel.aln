@@ -726,7 +726,7 @@
                     (let ((p (xa-be-wasm-native-pops (xa-be-wasm-info-rvts info) ds nil)))
                       (xa-be-wasm-native-pad (cdr p) (xa-be-wasm-info-nres info) fx
                         (xa-be-wasm-native-recv (car p) fx (nth 0 cr)))))
-                   (t (xa-be-wasm-recv ds (nth 2 cr) (xa-be-wasm-info-nres info) fx (nth 0 cr))))))
+                   (t (xa-be-wasm-recv ds (nth 2 cr) nil fx (nth 0 cr))))))
         (cons (xa-be-wasm-reload-at bi ii xs fx a1) (nth 1 cr))))))
 
 ;; Push the closure-call operands (env, argv, argc, table index) for closure operand `clo` with staged args.
