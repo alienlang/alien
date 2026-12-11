@@ -2018,6 +2018,61 @@
                  " cpp=" (xar-st-m-tf cpp-ok) " other=" (xar-st-m-tf other-ok)
                  " pysyn=" (xar-st-m-tf py-syn) " jssyn=" (xar-st-m-tf js-syn))))))))
 
+;; Render every malformed/dotted AST probe across `langs` under `xa-try`, returning `""` on full pass or the first failure label.
+(def- xar-st-malformed-loop (cases langs) (!try)
+  (if (null cases)
+    ""
+    (let* ((c (car cases))
+           (cname (car c))
+           (src (cdr c))
+           (pres (xar-parse-lisp src)))
+      (if (null (car pres))
+        (cat cname ": parse failed")
+        (let ((fail (xar-st-malformed-langs cname src (cdr pres) langs)))
+          (if (fx> (len fail) 0) fail (xar-st-malformed-loop (cdr cases) langs)))))))
+
+;; Render one malformed/dotted probe across all target languages and return `""` when none crash or stack-overflow.
+(def- xar-st-malformed-langs ((cname str) (src str) forms langs) (!try)
+  (if (null langs)
+    ""
+    (let* ((lang (car langs))
+           (tr (xa-try
+                 (lambda ()
+                   (if (equal lang "compact")
+                     (xar-render-compact-src src forms (map))
+                     (xar-render-program-src src forms lang nil))))))
+      (if (and (vecp tr) (eq (at tr 0) 'ok))
+        (xar-st-malformed-langs cname src forms (cdr langs))
+        (cat cname "[" lang "]: " (str (if (vecp tr) (at tr 1) tr)))))))
+
+;; Verify malformed short forms and dotted AST lists never trigger stack overflow, Expected pair, or Runtime type error
+;; in any of the 10 renderer targets (`py`, `js`, `ts`, `rust`, `go`, `erl`, `cpp`, `swift`, `kotlin`, `compact`).
+(def xar-st-render-malformed () (!io !try)
+  (let* ((langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin" "compact"))
+         (cases (list
+                  (cons "let-empty" "(def f () (let))\n")
+                  (cons "bind-1" "(def f () (bind (a)))\n")
+                  (cons "match-empty" "(def f () (match))\n")
+                  (cons "setq-1" "(def f (x) (setq x))\n")
+                  (cons "while-empty" "(def f () (while))\n")
+                  (cons "data-num" "(data D 123)\n")
+                  (cons "def-bad-ps" "(def f 1 2)\n")
+                  (cons "dot-top" "(1 . 2)\n")
+                  (cons "dot-cond" "(def f () (cond (t . 1)))\n")
+                  (cons "dot-match" "(def f (x) (match x (1 . 2)))\n")
+                  (cons "dot-struct" "(struct S (a . i64))\n")
+                  (cons "dot-data" "(data D (A (x i64)) . b)\n")
+                  (cons "dot-mod" "(module M (def f () 1) . 2)\n")
+                  (cons "dot-import" "(import a . b)\n")
+                  (cons "dot-type" "(type T (a . b))\n")
+                  (cons "dot-call" "(def f (x) (+ 1 . x))\n")
+                  (cons "dot-while" "(def f () (while t . 1))\n")
+                  (cons "dot-progn" "(def f () (progn 1 . 2))\n")))
+         (fail (xar-st-malformed-loop cases langs))
+         (ok (fx= (len fail) 0)))
+    (xar-st-report "render-malformed" ok
+      (if ok "malformed & dotted AST forms render cleanly across all 10 targets" fail))))
+
 ;; Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
 ;; declarations and their `!io` applications, plus all six length-indexed vector annotations.
 (def xar-st-t9b-src ()

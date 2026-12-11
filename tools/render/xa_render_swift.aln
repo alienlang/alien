@@ -408,7 +408,7 @@
 
 ;; Translate a list of Alien type expressions into Swift type strings.
 (def xar-sw-render-type-list (tys kw env stbl tpset acc)
-  (if (null tys)
+  (if (not (pairp tys))
     (reverse acc)
     (xar-sw-render-type-list (cdr tys) kw env stbl tpset
       (cons (xar-sw-render-type-tp (car tys) kw env stbl tpset) acc))))
@@ -703,7 +703,7 @@
 
 ;; Render a list of infix operands in Swift with precedence-safe parenthesization.
 (def- xar-sw-render-infix-args (xs env stbl acc)
-  (if (null xs)
+  (if (not (pairp xs))
     (reverse acc)
     (xar-sw-render-infix-args (cdr xs) env stbl (cons (xar-sw-render-infix-arg (car xs) env stbl) acc))))
 

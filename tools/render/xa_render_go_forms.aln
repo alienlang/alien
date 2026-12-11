@@ -270,7 +270,7 @@
 ;; Render a sequence of Alien body forms into Go statements in either `ret` or `void` mode, wrapping
 ;; non-tail binding blocks in `{ ... }` so sequential `let`/`let*` bindings never redeclare Go locals.
 (def xar-go-render-stmts (stmts mode lvl env stbl multi-ret acc)
-  (if (null stmts)
+  (if (not (pairp stmts))
     (bytes-concat (reverse (cons (xar-go-emit-pass mode lvl multi-ret) acc)))
     (let ((cur (car stmts))
           (rem (cdr stmts)))
@@ -955,7 +955,7 @@
 
 ;; Prepare deduplicated exported Go field names, constructor param names, and field types, adding `*` on direct self-recursive fields.
 (def xar-go-prep-struct-fields (fields env stbl kw slow tpset acc-fn acc-pn acc-t seen-f)
-  (if (null fields)
+  (if (not (pairp fields))
     (values (reverse acc-fn) (reverse acc-pn) (reverse acc-t))
     (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
       (let* ((fbase (xar-go-field-name (str fsym) kw))

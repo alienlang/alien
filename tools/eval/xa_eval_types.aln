@@ -2327,6 +2327,215 @@
     ((null (cdr es)) (xae-t15-infer-raw-ty (car es) env ctx))
     (t (xae-t15-infer-seq-raw-ty (cdr es) env ctx))))
 
+;; Extracts raw field types from an ADT variant's `(field Type)` specs for pattern type binding.
+(def- xae-t15-data-vftys (fs acc)
+  (if (not (pairp fs))
+    (reverse acc)
+    (let ((fld (car fs)))
+      (xae-t15-data-vftys (cdr fs)
+        (cons (if (and (pairp fld) (pairp (cdr fld))) (cadr fld) nil) acc)))))
+
+;; Registers ADT variant constructors and field types from plain or generic `(data ...)` forms into `smap`.
+(def xae-t15-reg-data-form (f smap)
+  (if (not (pairp (cdr f)))
+    smap
+    (let ((hdr (cadr f)))
+      (cond
+        ((and (symbolp hdr) (not (null hdr)))
+         (xae-t15-reg-data-vs (cddr f) (string-downcase (str hdr)) nil smap))
+        ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
+         (let ((hi (xae-parse-type-hdr hdr "Data error")))
+           (xae-t15-reg-data-vs (cddr f) (at hi 0) (at hi 2) smap)))
+        (t smap)))))
+
+;; Registers each variant of an ADT (plain or generic with type params `tps`) into `smap`.
+(def- xae-t15-reg-data-vs (vs (dn str) tps smap)
+  (if (not (pairp vs))
+    smap
+    (let* ((v (car vs))
+           (vsym (cond ((and (pairp v) (symbolp (car v)) (not (null (car v)))) (car v))
+                       ((and (symbolp v) (not (null v))) v)
+                       (t nil)))
+           (sm2 (if (null vsym)
+                  smap
+                  (let* ((vn (string-downcase (str vsym)))
+                         (ftys (if (pairp v) (xae-t15-data-vftys (cdr v) nil) nil)))
+                    (if (null tps)
+                      (put (put smap (sym (cat "__t15_ctor:" vn)) (sym dn))
+                           (sym (cat "__t15_vftys:" vn)) ftys)
+                      (put smap (sym (cat "__t15_gvftys:" vn)) (vec dn tps ftys)))))))
+      (xae-t15-reg-data-vs (cdr vs) dn tps sm2))))
+
+;; Unwraps an option surface type `(? T)` (expanding non-generic aliases up to 8 hops) to `T`, else nil.
+(def xae-t15-unwrap-opt-ty (ty smap (d i64))
+  (cond
+    ((or (null ty) (fx> d 8)) nil)
+    ((and (symbolp ty) (not (null ty)))
+     (let ((a (xae-lookup-alias (string-downcase (str ty)) smap)))
+       (if (and (vecp a) (not (pairp (at a 0))))
+         (xae-t15-unwrap-opt-ty (at a 1) smap (fx+ d 1))
+         nil)))
+    ((and (pairp ty) (xae-proper-list-p ty) (symbolp (car ty))
+          (equal (string-downcase (str (car ty))) "?") (pairp (cdr ty)) (null (cddr ty)))
+     (cadr ty))
+    (t nil)))
+
+;; Sequentially binds `if-some`/`when-some` variables in `env` to their declared type or unwrapped `(? T)` element type.
+(def xae-t15-bind-some-env (spec env ctx)
+  (if (not (pairp spec))
+    env
+    (let* ((single (or (and (symbolp (car spec)) (not (null (car spec))))
+                       (and (pairp (car spec)) (symbolp (car (car spec))) (pairp (cdr (car spec)))
+                            (null (cddr (car spec))) (pairp (cdr spec)) (null (cddr spec)))))
+           (bs (if single (list spec) spec)))
+      (xae-t15-bind-some-loop bs env ctx))))
+
+;; Binds each `(lhs rhs)` entry of an `if-some`/`when-some` binding list into `env`.
+(def- xae-t15-bind-some-loop (bs env ctx)
+  (if (not (pairp bs))
+    env
+    (let ((b (car bs)))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xae-t15-bind-some-loop (cdr bs) env ctx)
+        (let ((lhs (car b))
+              (rhs (cadr b)))
+          (cond
+            ((and (pairp lhs) (symbolp (car lhs)) (not (null (car lhs))) (pairp (cdr lhs)))
+             (xae-t15-bind-some-loop (cdr bs) (put env (string-downcase (str (car lhs))) (cadr lhs)) ctx))
+            ((and (symbolp lhs) (not (null lhs)))
+             (let* ((rty (xae-t15-infer-raw-ty rhs env ctx))
+                    (uty (xae-t15-unwrap-opt-ty rty (at ctx 0) 0)))
+               (xae-t15-bind-some-loop (cdr bs) (put env (string-downcase (str lhs)) uty) ctx)))
+            (t (xae-t15-bind-some-loop (cdr bs) env ctx))))))))
+
+;; Instantiates the field types of ADT constructor `hn` against scrutinee type `scr-ty`, or nil when unknown.
+(def- xae-t15-match-variant-ftys ((hn str) scr-ty smap)
+  (let ((plain (get smap (sym (cat "__t15_vftys:" hn)))))
+    (if (not (null plain))
+      plain
+      (let ((gv (get smap (sym (cat "__t15_gvftys:" hn)))))
+        (if (or (null gv) (not (and (pairp scr-ty) (xae-proper-list-p scr-ty) (symbolp (car scr-ty)))))
+          nil
+          (let ((tps (at gv 1)))
+            (if (and (equal (string-downcase (str (car scr-ty))) (at gv 0))
+                     (fx= (xae-proper-list-len-loop tps 0) (xae-proper-list-len-loop (cdr scr-ty) 0)))
+              (xae-t15-subst-list (at gv 2) (xae-t21n-zip tps (cdr scr-ty) (map)) nil)
+              nil)))))))
+
+;; Maps `xae-t15-subst-many` over a list of raw field type expressions.
+(def- xae-t15-subst-list (ts bm acc)
+  (if (not (pairp ts))
+    (reverse acc)
+    (xae-t15-subst-list (cdr ts) bm (cons (if (null (car ts)) nil (xae-t15-subst-many (car ts) bm)) acc))))
+
+;; Zips sub-patterns `pats` with field types `ftys`, extending `env` with typed pattern bindings.
+(def- xae-t15-bind-pat-zip (pats ftys env smap)
+  (if (or (not (pairp pats)) (not (pairp ftys)))
+    env
+    (xae-t15-bind-pat-zip (cdr pats) (cdr ftys) (xae-t15-bind-pat-ty (car pats) (car ftys) env smap) smap)))
+
+;; Binds every sub-pattern in `pats` against one uniform element type `ety`.
+(def- xae-t15-bind-pat-all (pats ety env smap)
+  (if (not (pairp pats))
+    env
+    (xae-t15-bind-pat-all (cdr pats) ety (xae-t15-bind-pat-ty (car pats) ety env smap) smap)))
+
+;; Binds pattern variables in `pat` against raw scrutinee type `scr-ty` after shadowing outer names.
+(def xae-t15-bind-pat-env (pat scr-ty env ctx)
+  (let ((env0 (xae-t15-shadow-pat-vars pat env)))
+    (xae-t15-bind-pat-ty pat scr-ty env0 (at ctx 0))))
+
+;; Walks pattern `pat` against `scr-ty`, populating typed variable entries in `env`.
+(def- xae-t15-bind-pat-ty (pat scr-ty env smap)
+  (cond
+    ((and (symbolp pat) (not (null pat)))
+     (let ((s (string-downcase (str pat))))
+       (if (or (equal s "_") (equal s "t") (equal s "nil")
+               (and (fx> (len s) 0) (fx= (byte s 0) 58))
+               (not (null (get smap (sym (cat "__t15_ctor:" s)))))
+               (not (null (get smap (sym (cat "__dvar:" s))))))
+         env
+         (put env s scr-ty))))
+    ((not (and (pairp pat) (xae-proper-list-p pat) (symbolp (car pat)) (not (null (car pat))))) env)
+    (t
+     (let ((hn (string-downcase (str (car pat))))
+           (ps (cdr pat)))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "or")) env)
+         ((and (equal hn ":") (pairp ps) (pairp (cdr ps)))
+          (xae-t15-bind-pat-ty (car ps) (cadr ps) env smap))
+         ((and (equal hn "cons") (pairp ps) (pairp (cdr ps)) (null (cddr ps))
+               (pairp scr-ty) (xae-proper-list-p scr-ty) (symbolp (car scr-ty)))
+          (let ((sh (string-downcase (str (car scr-ty)))))
+            (cond
+              ((and (equal sh "pair") (pairp (cdr scr-ty)) (pairp (cddr scr-ty)))
+               (xae-t15-bind-pat-ty (cadr ps) (nth 2 scr-ty)
+                 (xae-t15-bind-pat-ty (car ps) (cadr scr-ty) env smap) smap))
+              ((and (equal sh "list") (pairp (cdr scr-ty)))
+               (xae-t15-bind-pat-ty (cadr ps) scr-ty
+                 (xae-t15-bind-pat-ty (car ps) (cadr scr-ty) env smap) smap))
+              (t env))))
+         ((and (or (equal hn "list") (equal hn "vec"))
+               (pairp scr-ty) (xae-proper-list-p scr-ty) (symbolp (car scr-ty))
+               (pairp (cdr scr-ty)))
+          (let ((sh (string-downcase (str (car scr-ty)))))
+            (if (or (equal sh hn) (and (equal hn "vec") (equal sh "pvec")))
+              (xae-t15-bind-pat-all ps (cadr scr-ty) env smap)
+              env)))
+         (t
+          (let ((ftys (xae-t15-match-variant-ftys hn scr-ty smap)))
+            (if (not (null ftys))
+              (xae-t15-bind-pat-zip ps ftys env smap)
+              env))))))))
+
+;; True when `test` is an unshadowed `t` or `else` default `cond` clause test.
+(def- xae-t15-cond-default-p (test env) -> bool
+  (and (symbolp test) (not (null test))
+       (let ((s (string-downcase (str test))))
+         (and (or (equal s "t") (equal s "else")) (not (has env s))))))
+
+;; Infers the shared raw surface type of an exhaustive `cond` whose clauses all agree on one non-nil type.
+(def- xae-t15-infer-cond-raw-ty (cls env ctx first)
+  (if (not (pairp cls))
+    nil
+    (let ((cl (car cls))
+          (rem (cdr cls)))
+      (if (not (and (pairp cl) (xae-proper-list-p cl) (pairp (cdr cl))))
+        nil
+        (let ((ty (xae-t15-infer-seq-raw-ty (cdr cl) env ctx)))
+          (cond
+            ((null ty) nil)
+            ((and (not (null first)) (not (equal (xae-t15-ty-norm-str ty) (xae-t15-ty-norm-str first)))) nil)
+            ((null rem) (if (xae-t15-cond-default-p (car cl) env) ty nil))
+            (t (xae-t15-infer-cond-raw-ty rem env ctx (if (null first) ty first)))))))))
+
+;; Extracts the body expression list of a `match` clause `(pat [:when guard] body...)`.
+(def- xae-t15-match-cl-body (cl)
+  (let ((rest (cdr cl)))
+    (if (and (pairp rest) (symbolp (car rest)) (not (null (car rest)))
+             (equal (string-downcase (str (car rest))) ":when")
+             (pairp (cdr rest)))
+      (cddr rest)
+      rest)))
+
+;; Infers the shared raw surface type of a `match` whose clauses all agree on one non-nil type.
+(def- xae-t15-infer-match-raw-ty (scr-ty cls env ctx first)
+  (if (not (pairp cls))
+    first
+    (let ((cl (car cls)))
+      (if (not (and (pairp cl) (xae-proper-list-p cl) (pairp (cdr cl))))
+        nil
+        (let* ((env2 (xae-t15-bind-pat-env (car cl) scr-ty env ctx))
+               (ty (xae-t15-infer-seq-raw-ty (xae-t15-match-cl-body cl) env2 ctx)))
+          (cond
+            ((null ty) nil)
+            ((and (not (null first)) (not (equal (xae-t15-ty-norm-str ty) (xae-t15-ty-norm-str first)))) nil)
+            (t (xae-t15-infer-match-raw-ty scr-ty (cdr cls) env ctx (if (null first) ty first)))))))))
+
+;; Joins two branch raw surface types when both are non-nil and canonically equal.
+(def- xae-t15-join-raw-ty (t1 t2)
+  (if (and (not (null t1)) (not (null t2)) (equal (xae-t15-ty-norm-str t1) (xae-t15-ty-norm-str t2))) t1 nil))
+
 ;; Infers a conservative raw surface type for a call form, matching the native monomorphizer (no untyped `cons`/`map`/empty `list`).
 (def- xae-t15-infer-call-raw-ty ((h str) args env ctx)
   (cond
@@ -2341,10 +2550,28 @@
      (xae-t15-infer-seq-raw-ty args env ctx))
     ((equal h "if")
      (if (fx= (xae-proper-list-len-loop args 0) 3)
-       (let ((t1 (xae-t15-infer-raw-ty (cadr args) env ctx))
-             (t2 (xae-t15-infer-raw-ty (nth 2 args) env ctx)))
-         (if (and (not (null t1)) (not (null t2)) (equal (xae-t15-ty-norm-str t1) (xae-t15-ty-norm-str t2))) t1 nil))
+       (xae-t15-join-raw-ty (xae-t15-infer-raw-ty (cadr args) env ctx)
+                            (xae-t15-infer-raw-ty (nth 2 args) env ctx))
        nil))
+    ((equal h "cond") (xae-t15-infer-cond-raw-ty args env ctx nil))
+    ((and (equal h "match") (pairp args) (pairp (cdr args)))
+     (xae-t15-infer-match-raw-ty (xae-t15-infer-raw-ty (car args) env ctx) (cdr args) env ctx nil))
+    ((and (equal h "if-some") (fx= (xae-proper-list-len-loop args 0) 3))
+     (let ((env2 (xae-t15-bind-some-env (car args) env ctx)))
+       (xae-t15-join-raw-ty (xae-t15-infer-raw-ty (cadr args) env2 ctx)
+                            (xae-t15-infer-raw-ty (nth 2 args) env ctx))))
+    ((and (equal h "when-some") (pairp args) (pairp (cdr args)))
+     (let ((tb (xae-t15-infer-seq-raw-ty (cdr args) (xae-t15-bind-some-env (car args) env ctx) ctx)))
+       (cond ((null tb) nil) ((not (null (xae-t15-unwrap-opt-ty tb (at ctx 0) 0))) tb) (t (list '? tb)))))
+    ((and (equal h "if-match") (fx= (xae-proper-list-len-loop args 0) 4))
+     (let* ((scr-ty (xae-t15-infer-raw-ty (cadr args) env ctx))
+            (env2 (xae-t15-bind-pat-env (car args) scr-ty env ctx)))
+       (xae-t15-join-raw-ty (xae-t15-infer-raw-ty (nth 2 args) env2 ctx)
+                            (xae-t15-infer-raw-ty (nth 3 args) env ctx))))
+    ((and (equal h "when-match") (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+     (let* ((scr-ty (xae-t15-infer-raw-ty (cadr args) env ctx))
+            (tb (xae-t15-infer-seq-raw-ty (cddr args) (xae-t15-bind-pat-env (car args) scr-ty env ctx) ctx)))
+       (cond ((null tb) nil) ((not (null (xae-t15-unwrap-opt-ty tb (at ctx 0) 0))) tb) (t (list '? tb)))))
     ((and (equal h "funcall") (pairp args) (pairp (car args)) (symbolp (car (car args)))
           (equal (string-downcase (str (car (car args)))) "lambda")
           (pairp (cdr (car args))) (xae-return-arrow-p (cddr (car args))))

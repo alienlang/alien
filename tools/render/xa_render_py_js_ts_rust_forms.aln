@@ -1109,7 +1109,7 @@
 
 ;; Render statement sequences, flattening tail bindings and sequencing in constant stack space.
 (def xar-render-stmts (stmts mode lvl env stbl lang acc)
-  (if (null stmts)
+  (if (not (pairp stmts))
     (bytes-concat (reverse (cons (xar-emit-pass mode lvl lang) acc)))
     (let ((cur (car stmts))
           (rem (cdr stmts)))
@@ -1712,7 +1712,7 @@
 ;; Sanitize struct/variant field names and render their optional gradual types within the active
 ;; scope.
 (def xar-prep-struct-fields-in (fields env stbl lang kw acc-n acc-t)
-  (if (null fields)
+  (if (not (pairp fields))
     (values (reverse acc-n) (reverse acc-t))
     (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
       (let* ((fnm (xar-sanitize-ident (str fsym) lang kw))

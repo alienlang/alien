@@ -615,7 +615,7 @@
 (xar-cge-m-twin
   ;; Translate a list of Alien type expressions into Go/C++20 type strings while respecting generic type parameters in scope.
   (def xar-L-render-type-list (tys kw env stbl tpset acc)
-    (if (null tys)
+    (if (not (pairp tys))
       (reverse acc)
       (xar-L-render-type-list (cdr tys) kw env stbl tpset
         (cons (xar-L-render-type-tp (car tys) kw env stbl tpset) acc)))))
@@ -806,8 +806,8 @@
   ;; Inspect a function body's tail expression to infer multi-return `(values ...)` arity when unannotated.
   (def xar-L-body-values-arity (body)
     (cond
-      ((null body) 0)
-      ((null (cdr body)) (xar-L-expr-values-arity (car body)))
+      ((not (pairp body)) 0)
+      ((not (pairp (cdr body))) (xar-L-expr-values-arity (car body)))
       (t (xar-L-body-values-arity (cdr body))))))
 
 ;; ---- Go Literals, Quotes, Quasiquote, Conditions & Expressions ----
@@ -1361,7 +1361,14 @@
            (equal hn "mv-let") (equal hn "bind") (equal hn "progn")
            (equal hn "with-arena") (equal hn "cond") (equal hn "case")
            (equal hn "match") (equal hn "recv-match") (equal hn "setq") (equal hn "while"))
-       (xar-go-render-iife expr env stbl))
+       (cond
+         ((and (equal hn "setq") (not (and (fx= (xar-proper-list-len args) 2) (symbolp (car args))))) "nil")
+         ((and (xar-str-eq2 hn "mv-let" "bind") (not (and (pairp args) (pairp (cdr args))))) "nil")
+         ((and (or (equal hn "let") (equal hn "par-let") (equal hn "let*")
+                   (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "while"))
+               (not (pairp args)))
+          "nil")
+         (t (xar-go-render-iife expr env stbl))))
       ((xar-adt-ctor-head-p hn env stbl)
        (xar-go-render-adt-lit hn args env stbl))
       ((xar-t21a-call-p hn env stbl)

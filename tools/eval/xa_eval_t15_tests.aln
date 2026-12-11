@@ -582,4 +582,19 @@
        (def (unw2 c :where (Seq c)) ((x c) (r (record (:e (Elem c)) (:x c)))) -> (Elem c) (get r ':e))
        (def id ((x any)) -> any x)
        (unw2 5 (id (map ':e 3 ':x 5)))"
+      (xae-make-env))
+    (xae-assert-run "t15-ctrl-cond-match-some-infer"
+      "(trait (Conv a b) (conv ((x a)) -> b))
+       (impl (Conv i64 str) (def conv ((x i64)) -> str (cat \"i:\" (str x))))
+       (impl (Conv str i64) (def conv ((x str)) -> i64 (len x)))
+       (data BoxI (BI (v i64)))
+       (def fc ((b bool) (x i64) (y i64)) -> str (conv (cond (b x) (t y))))
+       (def fis ((x (? i64))) -> str (if-some (v x) (conv v) \"none\"))
+       (def fws ((x (? i64))) -> (? str) (when-some (v x) (conv v)))
+       (def fma ((b BoxI)) -> str (match b ((BI v) (conv v))))
+       (def fim ((b BoxI)) -> str (if-match (BI v) b (conv v) \"none\"))
+       (def fwm ((b BoxI)) -> (? str) (when-match (BI v) b (conv v)))
+       (def fme ((k i64) (x i64) (y i64)) -> str (conv (match k (1 x) (_ y))))
+       (list (fc t 5 6) (fis nil) (fis 5) (fws nil) (fws 5) (fma (BI 5)) (fim (BI 5)) (fwm (BI 5)) (fme 1 5 6))"
+      (list "i:5" "none" "i:5" nil "i:5" "i:5" "i:5" "i:5" "i:5")
       (xae-make-env))))

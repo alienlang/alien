@@ -1022,7 +1022,7 @@
 
 ;; Render a sequence of Alien body forms into C++20 statements in `ret`, `ret-typed`, or `void` mode.
 (def xar-cpp-render-stmts (stmts mode lvl env stbl multi-ret acc)
-  (if (null stmts)
+  (if (not (pairp stmts))
     (bytes-concat (reverse (cons (xar-cpp-emit-nil-fallback mode lvl env stbl multi-ret) acc)))
     (let ((cur (car stmts))
           (rem (cdr stmts)))
@@ -1615,7 +1615,7 @@
 
 ;; Prepare deduplicated C++20 struct field names, constructor param names, and field types (boxing recursive/incomplete types in `AlBox<T>`).
 (def xar-cpp-prep-struct-fields (fields env stbl kw tpset box-set acc-fn acc-pn acc-t seen-f)
-  (if (null fields)
+  (if (not (pairp fields))
     (values (reverse acc-fn) (reverse acc-pn) (reverse acc-t))
     (bind (fsym has-ty ty) (xar-split-typed-item (car fields))
       (let* ((fbase (xar-cpp-sanitize-ident (str fsym) kw))

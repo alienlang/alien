@@ -32,8 +32,21 @@
       t
       (error (cat "alien-fmt write error for " path ": " (xaf-trim-right (nth 2 ex)))))))
 
+;; Safely read a non-directory file under `xa-try`, returning `(values t text)` or `(values nil err-msg)`.
+(def xaf-read-source-safe ((path str)) (!fs-ro !try)
+  (let* ((st-r (xa-try (lambda () (sys-stat path))))
+         (st (if (and (vecp st-r) (eq (at st-r 0) 'ok)) (at st-r 1) nil)))
+    (cond
+      ((null st) (values nil (cat "cannot read " path ": file not found")))
+      ((nth 3 st) (values nil (cat "cannot read " path ": is a directory")))
+      (t
+       (let ((rd (xa-try (lambda () (read-file path)))))
+         (if (and (vecp rd) (eq (at rd 0) 'ok))
+           (values t (at rd 1))
+           (values nil (cat "cannot read " path ": " (str (if (vecp rd) (at rd 1) rd))))))))))
+
 ;; Format, check, or atomically rewrite each CLI input file while enforcing comment preservation.
-(def xaf-process-files ((files xaf-StrList) in-place check-only (flags vec) (changed-cnt i64)) -> i64 (!io !fs !exec)
+(def xaf-process-files ((files xaf-StrList) in-place check-only (flags vec) (changed-cnt i64)) -> i64 (!io !fs !exec !try)
   (if (null files)
     (if (and check-only (fx> changed-cnt 0))
       (error (cat "alien-fmt --check: " (str changed-cnt) " file(s) need formatting"))
@@ -41,32 +54,36 @@
     (let ((path (car files)))
       (if (and in-place (xaf-not-regular-p path))
         (error (cat "alien-fmt: refusing to format symlink or non-regular file in place: " path))
-        (let ((src (read-file path)))
-          (bind (ok chg out) (xaf-format-source src flags)
-            (cond
-              ((null ok) (error (cat "alien-fmt parse error in " path ": " chg)))
-              ((and (not (eq src out)) (not (xaf-check-comments-preserved src out)))
-               (error (cat "alien-fmt internal error: comment drift in " path)))
-              (check-only
-               (if chg
-                 (progn
-                   (print (cat "[DIFF] " path))
-                   (xaf-process-files (cdr files) in-place check-only flags (fx+ changed-cnt 1)))
-                 (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))
-              (in-place
-               (if chg
-                 (progn
-                   (xaf-write-atomic path out)
-                   (print (cat "[FMT] " path " (" (str (len src)) " -> " (str (len out)) " B)"))
-                   (xaf-process-files (cdr files) in-place check-only flags (fx+ changed-cnt 1)))
-                 (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))
-              (t
-               (let ((has-more (not (null (cdr files)))))
-                 (progn
-                   (if (and has-more (fx> (len out) 0) (not (fx= (at out -1) 10)))
-                     (xaf-write-stdout (cat out "\n"))
-                     (xaf-write-stdout out))
-                   (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))))))))))
+        (bind (rok src) (xaf-read-source-safe path)
+          (if (null rok)
+            (progn
+              (print-err (cat "alien-fmt: " src))
+              1)
+            (bind (ok chg out) (xaf-format-source src flags)
+              (cond
+                ((null ok) (error (cat "alien-fmt parse error in " path ": " chg)))
+                ((and (not (eq src out)) (not (xaf-check-comments-preserved src out)))
+                 (error (cat "alien-fmt internal error: comment drift in " path)))
+                (check-only
+                 (if chg
+                   (progn
+                     (print (cat "[DIFF] " path))
+                     (xaf-process-files (cdr files) in-place check-only flags (fx+ changed-cnt 1)))
+                   (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))
+                (in-place
+                 (if chg
+                   (progn
+                     (xaf-write-atomic path out)
+                     (print (cat "[FMT] " path " (" (str (len src)) " -> " (str (len out)) " B)"))
+                     (xaf-process-files (cdr files) in-place check-only flags (fx+ changed-cnt 1)))
+                   (xaf-process-files (cdr files) in-place check-only flags changed-cnt)))
+                (t
+                 (let ((has-more (not (null (cdr files)))))
+                   (progn
+                     (if (and has-more (fx> (len out) 0) (not (fx= (at out -1) 10)))
+                       (xaf-write-stdout (cat out "\n"))
+                       (xaf-write-stdout out))
+                     (xaf-process-files (cdr files) in-place check-only flags changed-cnt))))))))))))
 
 ;; Collect all remaining arguments after `--` as literal file paths.
 (def xaf-parse-cli-files ((args xaf-StrList) (files xaf-StrList)) -> xaf-StrList
