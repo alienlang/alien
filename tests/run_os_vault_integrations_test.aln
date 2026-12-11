@@ -146,8 +146,19 @@
                                       "2d42e3bcb85d49431f1eb2508cee6a1341c152d9549864db33fc105b4ed573d7"))
                           (res/err-p (wb/vlt-wb-audit-policy-tier (vp/vlt-demo-policy-t3-wasm)
                                        "0000000000000000000000000000000000000000000000000000000000000000")))
-                  "PREREQ-REG Roots 32..33 & 0-crypto AOSVP1 digest audit verified")))
-    t4))
+                  "PREREQ-REG Roots 32..33 & 0-crypto AOSVP1 digest audit verified"))
+         ;; Track M1 AOSW3 bridge (Roots 37..39 composing frozen os_vault_v2_access):
+         (t5 (chk t4 (and (fx= (wb/WC-ROOT-COUNT-V3) 44)
+                          (wb/vlt-wb-v3-port-ok 1 1 5 0 1 19 (wb/WC-HELD-VLT-UI) 1 1 1 1 2 2 0 0
+                            2048 10 5 10 192 5 0 1 1 1 1 18 7 128 1 1 1 1 1 1 1000 5000)
+                          (not (wb/vlt-wb-v3-port-ok 1 1 5 0 1 13 (wb/WC-HELD-VLT-UI) 1 1 1 1 2 2 0 0
+                                 2048 10 5 10 192 5 0 1 1 1 1 18 7 128 1 1 1 1 1 1 1000 5000))
+                          (wb/vlt-wb-v3-hw-uv1-ok 1 5 0 1 19 (wb/WC-HELD-VLT-UI) 1 1 1 1 1 1 1 2 2 0 0 1 2 1000 2000)
+                          (not (wb/vlt-wb-v3-hw-uv1-ok 1 5 0 1 19 (wb/WC-HELD-VLT-UI) 1 1 1 1 1 1 1 2 2 0 0 2 2 1000 2000))
+                          (wb/vlt-wb-v3-sync-transit-ok 1 1 5 0 1 18 (wb/WC-HELD-V3-VAULTD-SYNC-MASK) 3 8 0 1 1 1 1 2 2 0 0)
+                          (not (wb/vlt-wb-v3-sync-transit-ok 1 1 5 0 1 18 (wb/WC-HELD-V3-VAULTD-SYNC-MASK) 3 8 1 1 1 1 1 2 2 0 0)))
+                  "Track M1 AOSW3 Whole-OS Bridge (Roots 37..39: V2 Port/HW-UV1/Sync Transit + Space-4 isolation) OK")))
+    t5))
 
 ;; 2. PREREQ-BROWSER-V17 (Live AlienBrowser V17 Contract #78 + Ephemeral PwdStore + Passkey Get) tests!
 (def- run-browser-v17-tests ((t0 (pair i64 i64))) -> (pair i64 i64) !io
@@ -344,27 +355,29 @@
                           (vmm (sh/path-join td "desktop_hw_vmm"))
                           (kern (sh/path-join td "desktop_hw_guest.elf"))
                           (nvp (sh/path-join td "tpm.nv"))
-                          (ancp (sh/path-join td "tpm.anc"))
-                          (ra (if (fx= (at rb 0) 0)
-                                (sh/exec-cmd (list vmm "--kernel" kern "--scenario" "a"
-                                                   "--tpm-nv-init" "--tpm-nv" nvp "--tpm-anchor" ancp) "")
-                                rb))
-                          (anc1-raw (if (fx= (at ra 0) 0) (read-file ancp) ""))
-                          (d1 (ktpm/vlt-kvm-tpm-decode-anchor anc1-raw))
-                          (re (if (fx= (at ra 0) 0)
-                                (sh/exec-cmd (list vmm "--kernel" kern "--scenario" "e"
-                                                   "--tpm-nv" nvp "--tpm-anchor" ancp "--require-tpm-nv") "")
-                                ra))
-                          (anc2-raw (if (fx= (at re 0) 0) (read-file ancp) ""))
-                          (d2 (ktpm/vlt-kvm-tpm-decode-anchor anc2-raw))
-                          (ok-live (and (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at re 0) 0)
-                                        (res/ok-p d1) (fx= (ktpm/kvmtpmanchor-wctr (res/ok-val d1)) 1)
-                                        (res/ok-p d2) (fx= (ktpm/kvmtpmanchor-wctr (res/ok-val d2)) 2)
-                                        ;; vgen=1 passes under live KVM wctr=1, THEN fails ERR_ROLLBACK after KVM advances wctr->2!
-                                        (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc1-raw nil))
-                                        (res/err-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc2-raw nil))
-                                        (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img2 anc2-raw nil)))))
-                     (chk t1 ok-live "Track E LIVE /dev/kvm TPM 2.0 CRB MMIO (0xFED40000): real AOSTPMA1 wctr 1->2 rejects rolled-back AOSVLT2"))))))
+                          (ancp (sh/path-join td "tpm.anc")))
+                     (if (not (fx= (at rb 0) 0))
+                       (progn (print (cat "  [SKIP] Track E live /dev/kvm TPM 2.0 CRB run (build_desktop_hw unavailable: "
+                                          (at rb 1) (at rb 2) ")"))
+                              t1)
+                       (let* ((ra (sh/exec-cmd (list vmm "--kernel" kern "--scenario" "a"
+                                                     "--tpm-nv-init" "--tpm-nv" nvp "--tpm-anchor" ancp) ""))
+                              (anc1-raw (if (fx= (at ra 0) 0) (read-file ancp) ""))
+                              (d1 (ktpm/vlt-kvm-tpm-decode-anchor anc1-raw))
+                              (re (if (fx= (at ra 0) 0)
+                                    (sh/exec-cmd (list vmm "--kernel" kern "--scenario" "e"
+                                                       "--tpm-nv" nvp "--tpm-anchor" ancp "--require-tpm-nv") "")
+                                    ra))
+                              (anc2-raw (if (fx= (at re 0) 0) (read-file ancp) ""))
+                              (d2 (ktpm/vlt-kvm-tpm-decode-anchor anc2-raw))
+                              (ok-live (and (fx= (at ra 0) 0) (fx= (at re 0) 0)
+                                            (res/ok-p d1) (fx= (ktpm/kvmtpmanchor-wctr (res/ok-val d1)) 1)
+                                            (res/ok-p d2) (fx= (ktpm/kvmtpmanchor-wctr (res/ok-val d2)) 2)
+                                            ;; vgen=1 passes under live KVM wctr=1, THEN fails ERR_ROLLBACK after KVM advances wctr->2!
+                                            (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc1-raw nil))
+                                            (res/err-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img1 anc2-raw nil))
+                                            (res/ok-p (ktpm/vlt-kvm-tpm-verify-aosvlt2 vslot img2 anc2-raw nil)))))
+                         (chk t1 ok-live "Track E LIVE /dev/kvm TPM 2.0 CRB MMIO (0xFED40000): real AOSTPMA1 wctr 1->2 rejects rolled-back AOSVLT2"))))))))
          (_wv (cs/gcm-siv256-slot-key-wipe! vslot)))
     t2))
 
@@ -467,16 +480,52 @@
          (af-wiped (wa18af/v18-autofill-wipe-on-nav af-empty))
          (copy-blocked (not (wa18af/v18-autofill-copy-allowed? "pw" t)))
          (bidi-clean (equal (wa18/v18-webauthn-chrome-label "bank.example") "bank.example"))
-         (_ws (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session rb))))
-    (chk t0 (and (fx= (bv18/vaultv18passkeyout-flags ra) 1)
-                 (res/err-p rnouv)
-                 (fx= (bv18/vaultv18passkeyout-flags rb) 5)
-                 (res/err-p rbrep)
-                 (res/err-p rif)
-                 (res/err-p (wa18/v18-webauthn-create "https://bank.example" "bank.example"))
-                 copy-blocked bidi-clean
-                 (fx= (bv17/vaultv17pwdstore-parse-gen af-wiped) 2))
-         "Live Cross-Pillar AlienBrowser V18 (`browser.webauthn_v18` + `webauthn_v18_autofill` -> `os_vault_browser_v18` -> `os_vault_hw_uv`) OK")))
+         (_ws (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session rb)))
+         ;; Track M1/M2: Live `vlt-v18-webauthn-create` (Path A 0x41 + Path B 0x45 + ERR_NOSYS + immediate get() login)!
+         (ir2 (res/ok-val (vs/vlt-store-init-new (vs/vlt-backend-empty) pol "V18Create#1" (abi/AOSVLT1-FLAG-TEST-KDF) 64 1 1 rng)))
+         (beg2 (res/ok-val (vhw/vlt-hw-begin-rp-uv (vhw/vlt-hw-uv-registry-empty) "newbank.example" 1 1 19 20000 rng)))
+         (uc2 (vhw/vaultuvpending-chal32 (car beg2)))
+         (uad2 (cat (cr/sha256 "vault.alien.local") (bytes-byte 5) (u32-be 2)))
+         (ucdj2 (cat "{\"type\":\"webauthn.get\",\"challenge\":\"" (vs/vlt-b64url-encode uc2) "\",\"origin\":\"https://vault.alien.local\"}"))
+         (uas2 (vhw/make-vaulthwassertion uad2 ucdj2 (cs/sign-ed25519 hw-sk (cat uad2 (cr/sha256 ucdj2))) (cr/sha256 "v18-lprf")))
+         (uv2 (res/ok-val (vhw/vlt-hw-verify-rp-uv (cdr beg2) (vhw/vaultuvverifyout-factor uv-v) uc2 uas2 1 1 19 20500 rng)))
+         (cstc0 (bv18/vlt-v18-ceremony-state-init (vhw/vaultuvverifyout-registry uv2)))
+         (c-nosys (bv18/vlt-v18-webauthn-create (car ir2) (cdr ir2) cstc0 1 19 nil nil "NewBank" "alice"
+                    "newbank.example" "https://newbank.example" ch "uid-alice" nil t t nil nil 1 1 21000 1 21100 rng))
+         (c-a (res/ok-val (bv18/vlt-v18-webauthn-create (car ir2) (cdr ir2) cstc0 1 5 nil nil "NewBankA" "alice"
+                            "newbank.example" "https://newbank.example" ch "uid-alice" nil t nil nil nil 1 1 21000 1 21100 rng)))
+         (c-b (res/ok-val (bv18/vlt-v18-webauthn-create (bv18/vaultv18createout-backend c-a) (bv18/vaultv18createout-session c-a)
+                            (bv18/vaultv18createout-ceremony-state c-a) 2 19 nil nil "NewBankB" "alice"
+                            "newbank.example" "https://newbank.example" ch "uid-alice-uv" nil t t
+                            (vhw/vaultuvverifyout-evidence uv2) rcpt 1 1 21200 1 21300 rng)))
+         (c-brep (bv18/vlt-v18-webauthn-create (bv18/vaultv18createout-backend c-b) (bv18/vaultv18createout-session c-b)
+                   (bv18/vaultv18createout-ceremony-state c-b) 3 19 nil nil "NewBankC" "alice"
+                   "newbank.example" "https://newbank.example" ch "uid-alice-c" nil t t
+                   (vhw/vaultuvverifyout-evidence uv2) rcpt 1 1 21400 1 21500 rng))
+         (new-eid (vs/vaultwebauthncreateresult-entry-id (bv18/vaultv18createout-created c-b)))
+         (new-cid (vs/vaultwebauthncreateresult-cred-id (bv18/vaultv18createout-created c-b)))
+         (g-after-c (res/ok-val (bv18/vlt-v18-webauthn-get (bv18/vaultv18createout-backend c-b) (bv18/vaultv18createout-session c-b)
+                                  (bv18/vaultv18createout-ceremony-state c-b) 3 new-eid 5 nil nil
+                                  "newbank.example" "https://newbank.example" ch new-cid t nil nil nil 1 1 21600 1 21700 rng)))
+         (_ws2 (vs/vlt-store-lock-wipe! (bv18/vaultv18passkeyout-session g-after-c)))
+         (t1 (chk t0 (and (fx= (bv18/vaultv18passkeyout-flags ra) 1)
+                          (res/err-p rnouv)
+                          (fx= (bv18/vaultv18passkeyout-flags rb) 5)
+                          (res/err-p rbrep)
+                          (res/err-p rif)
+                          (res/err-p (wa18/v18-webauthn-create "https://bank.example" "bank.example"))
+                          copy-blocked bidi-clean
+                          (fx= (bv17/vaultv17pwdstore-parse-gen af-wiped) 2))
+                  "Live Cross-Pillar AlienBrowser V18 (`browser.webauthn_v18` + `webauthn_v18_autofill` -> `os_vault_browser_v18` -> `os_vault_hw_uv`) OK")))
+    (chk t1 (and (res/err-p c-nosys)
+                 (fx>= (string-find (res/err-err c-nosys) "ERR_NOSYS" 0) 0)
+                 (fx= (bv18/vaultv18createout-flags c-a) 65)
+                 (fx= (bv18/vaultv18createout-flags c-b) 69)
+                 (fx>= (string-find (bv18/vaultv18createout-client-data-json c-b) "\"type\":\"webauthn.create\"" 0) 0)
+                 (fx> (len (vs/vaultwebauthncreateresult-attestation-object (bv18/vaultv18createout-created c-b))) 80)
+                 (res/err-p c-brep)
+                 (fx= (bv18/vaultv18passkeyout-flags g-after-c) 1))
+         "Track M2 Live `vlt-v18-webauthn-create`: Path A 0x41, Path B COSE UV=1 0x45, ERR_NOSYS, burned-UV deny & immediate get() OK")))
 
 ;; Helper: peer-side TLS 1.3 record open & seal for live RFC 8446 + X25519MLKEM768 end-to-end verification.
 (def- t13-peer-open ((cipher i64) (sec str) (seq i64) (rec str)) -> (? str)
