@@ -88,7 +88,10 @@
                (a64-direct-outs-p (sc/program-out-wires p) 0 co))
         (let* ((sp (car (opt/step-split-licm-budget k (car sts) 512)))
                (pl (opt/step-match-sfor-interchange k co (car sp) (cdr sp))))
-          (if (null pl) nil (cons (car sp) pl)))
+          ;; Deep >=4-state vector recurrences (e.g. W3_synth64) run 2x faster group-inner on wide-OoO
+          ;; ARM64 cores (Apple M-series) where inter-group ILP hides fdiv/FMA latency; keep SFor
+          ;; interchange on <=3-state loops.
+          (if (or (null pl) (fx> (len (opt/sfi-vg-flush pl)) 3)) nil (cons (car sp) pl)))
         nil)))
 
   ;; Compute exact maximum eval-stack slot depth needed across all steps of `p` (including LICM-unrolled bodies).
