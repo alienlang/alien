@@ -245,8 +245,8 @@ def xa_air_opt_kb_k(c):
     return [sym("k"), 0, c, c, c]
 
 # Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-# the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-# range, which only code no execution reaches can produce, gives up to nil.
+# the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+# a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 def xa_air_opt_kb_mk(src, s: int, m, lo, hi):
     if al_eq(src, sym("k")):
         return xa_air_opt_kb_k(m)
@@ -254,10 +254,15 @@ def xa_air_opt_kb_mk(src, s: int, m, lo, hi):
         return xa_air_opt_kb_k(0)
     else:
         pos = al_bool((m >= 0))
-        lo1 = (0 if (al_truthy(pos) and ((lo is None) or (lo < 0))) else lo)
-        hi1 = (m if (al_truthy(pos) and ((hi is None) or (hi > m))) else hi)
+        step = (xa_air_opt_kb_low_step(m, 1) if al_num_eq((m % 2), 0) else 1)
+        lo0 = (0 if (al_truthy(pos) and ((lo is None) or (lo < 0))) else lo)
+        hi0 = (m if (al_truthy(pos) and ((hi is None) or (hi > m))) else hi)
+        lo1 = (xa_air_opt_kb_align_lo(lo0, step) if (step > 1) else lo0)
+        hi1 = (xa_air_opt_kb_align_hi(hi0, step) if (step > 1) else hi0)
         both = (al_bool((not (lo1 is None))) and al_bool((not (hi1 is None))))
-        if (al_truthy(both) and (lo1 > hi1)):
+        if ((not (lo1 is None)) and (lo1 > 9223372036854775807)):
+            return None
+        elif (al_truthy(both) and (lo1 > hi1)):
             return None
         elif (al_truthy(both) and al_num_eq(lo1, hi1)):
             return xa_air_opt_kb_k(lo1)

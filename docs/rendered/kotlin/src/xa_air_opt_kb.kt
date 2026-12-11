@@ -260,8 +260,8 @@ fun xaAirOptKbK(c: Any?): Any? {
 }
 
 // Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-// the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-// range, which only code no execution reaches can produce, gives up to nil.
+// the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+// a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 fun xaAirOptKbMk(src: Any?, s: Long, m: Any?, lo: Any?, hi: Any?): Any? {
     when {
         src == "k" -> {
@@ -272,10 +272,16 @@ fun xaAirOptKbMk(src: Any?, s: Long, m: Any?, lo: Any?, hi: Any?): Any? {
         }
         else -> {
             val pos = m >= 0L
-            val lo1 = if (pos != null && (lo == null || lo < 0L)) 0L else lo
-            val hi1 = if (pos != null && (hi == null || hi > m)) m else hi
+            val step = if ((m % 2L) == 0L) xaAirOptKbLowStep(m, 1L) else 1L
+            val lo0 = if (pos != null && (lo == null || lo < 0L)) 0L else lo
+            val hi0 = if (pos != null && (hi == null || hi > m)) m else hi
+            val lo1 = if (step > 1L) xaAirOptKbAlignLo(lo0, step) else lo0
+            val hi1 = if (step > 1L) xaAirOptKbAlignHi(hi0, step) else hi0
             val both = (lo1 != null && hi1 != null)
             when {
+                (lo1 != null && lo1 > 9223372036854775807L) -> {
+                    return null
+                }
                 (both != null && lo1 > hi1) -> {
                     return null
                 }

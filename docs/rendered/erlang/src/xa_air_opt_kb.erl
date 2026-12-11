@@ -223,8 +223,8 @@ xa_air_opt_kb_k(C) ->
     [k, 0, C, C, C].
 
 %% Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-%% the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-%% range, which only code no execution reaches can produce, gives up to nil.
+%% the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+%% a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 % -spec xa_air_opt_kb_mk(any(), integer(), any(), any(), any()) -> any().
 xa_air_opt_kb_mk(Src, S, M, Lo, Hi) ->
     case (Src =:= k) of
@@ -232,27 +232,42 @@ xa_air_opt_kb_mk(Src, S, M, Lo, Hi) ->
         false -> case (M == 0) of
             true -> xa_air_opt_kb_k(0);
             false -> Pos = (M >= 0),
-            Lo1 = case (al_truthy(Pos) andalso ((Lo =:= nil orelse Lo =:= []) orelse (Lo < 0))) of
+            Step = case (al_mod(M, 2) == 0) of
+                true -> xa_air_opt_kb_low_step(M, 1);
+                false -> 1
+            end,
+            Lo0 = case (al_truthy(Pos) andalso ((Lo =:= nil orelse Lo =:= []) orelse (Lo < 0))) of
                 true -> 0;
                 false -> Lo
             end,
-            Hi1 = case (al_truthy(Pos) andalso ((Hi =:= nil orelse Hi =:= []) orelse (Hi > M))) of
+            Hi0 = case (al_truthy(Pos) andalso ((Hi =:= nil orelse Hi =:= []) orelse (Hi > M))) of
                 true -> M;
                 false -> Hi
             end,
+            Lo1 = case (Step > 1) of
+                true -> xa_air_opt_kb_align_lo(Lo0, Step);
+                false -> Lo0
+            end,
+            Hi1 = case (Step > 1) of
+                true -> xa_air_opt_kb_align_hi(Hi0, Step);
+                false -> Hi0
+            end,
             Both = ((not (Lo1 =:= nil orelse Lo1 =:= [])) andalso (not (Hi1 =:= nil orelse Hi1 =:= []))),
-            case (al_truthy(Both) andalso (Lo1 > Hi1)) of
+            case ((not (Lo1 =:= nil orelse Lo1 =:= [])) andalso (Lo1 > 9223372036854775807)) of
                 true -> nil;
-                false -> case (al_truthy(Both) andalso (Lo1 == Hi1)) of
-                    true -> xa_air_opt_kb_k(Lo1);
-                    false -> case (al_truthy(Both) andalso (Lo1 >= 0)) of
-                        true -> [Src, S, xa_air_opt_kb_and(M, xa_air_opt_kb_cover(Hi1)), Lo1, Hi1];
-                        false -> case ((Src =:= nil orelse Src =:= []) andalso
-                            (M == -1) andalso
-                            (Lo1 =:= nil orelse Lo1 =:= []) andalso
-                            (Hi1 =:= nil orelse Hi1 =:= [])) of
-                            true -> nil;
-                            false -> [Src, S, M, Lo1, Hi1]
+                false -> case (al_truthy(Both) andalso (Lo1 > Hi1)) of
+                    true -> nil;
+                    false -> case (al_truthy(Both) andalso (Lo1 == Hi1)) of
+                        true -> xa_air_opt_kb_k(Lo1);
+                        false -> case (al_truthy(Both) andalso (Lo1 >= 0)) of
+                            true -> [Src, S, xa_air_opt_kb_and(M, xa_air_opt_kb_cover(Hi1)), Lo1, Hi1];
+                            false -> case ((Src =:= nil orelse Src =:= []) andalso
+                                (M == -1) andalso
+                                (Lo1 =:= nil orelse Lo1 =:= []) andalso
+                                (Hi1 =:= nil orelse Hi1 =:= [])) of
+                                true -> nil;
+                                false -> [Src, S, M, Lo1, Hi1]
+                            end
                         end
                     end
                 end

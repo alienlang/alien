@@ -268,8 +268,8 @@ pub fn xa_air_opt_kb_k(c: Val) -> Val {
 }
 
 /// Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-/// the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-/// range, which only code no execution reaches can produce, gives up to nil.
+/// the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+/// a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 pub fn xa_air_opt_kb_mk(src: Val, s: i64, m: Val, lo: Val, hi: Val) -> Val {
     if al_eq(src, sym("k")) {
         xa_air_opt_kb_k(m)
@@ -277,10 +277,15 @@ pub fn xa_air_opt_kb_mk(src: Val, s: i64, m: Val, lo: Val, hi: Val) -> Val {
         xa_air_opt_kb_k(0)
     } else {
         let pos = (m >= 0);
-        let lo1 = (if (al_truthy(&(pos)) && (lo.is_none() || (lo < 0))) { 0 } else { lo });
-        let hi1 = (if (al_truthy(&(pos)) && (hi.is_none() || (hi > m))) { m } else { hi });
+        let step = (if (al_mod(m, 2) == 0) { xa_air_opt_kb_low_step(m, 1) } else { 1 });
+        let lo0 = (if (al_truthy(&(pos)) && (lo.is_none() || (lo < 0))) { 0 } else { lo });
+        let hi0 = (if (al_truthy(&(pos)) && (hi.is_none() || (hi > m))) { m } else { hi });
+        let lo1 = (if (step > 1) { xa_air_opt_kb_align_lo(lo0, step) } else { lo0 });
+        let hi1 = (if (step > 1) { xa_air_opt_kb_align_hi(hi0, step) } else { hi0 });
         let both = ((!lo1.is_none()) && (!hi1.is_none()));
-        if (al_truthy(&(both)) && (lo1 > hi1)) {
+        if ((!lo1.is_none()) && (lo1 > 9223372036854775807)) {
+            None
+        } else if (al_truthy(&(both)) && (lo1 > hi1)) {
             None
         } else if (al_truthy(&(both)) && (lo1 == hi1)) {
             xa_air_opt_kb_k(lo1)

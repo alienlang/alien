@@ -2445,7 +2445,7 @@ fun xaAirOptLDpInsts(insts: List<Any?>, i: Long, n: Long, st: Any?, gsubst: Any?
         val keepPtr = if (hasPtr != null || hasAdd != null) xaAirOptLDpNoncallNogcP(op, attrs) else true
         val keepAdd = (keepPtr != null || (noTcP != null && xaAirOptLDpNogcCallP(op, attrs) != null))
         val ptrM0 = if (!(hasPtr != null) || keepPtr != null) ptrM else emptyMap()
-        val addM0 = if (!(hasAdd != null) || keepAdd != null) addM else xaAirOptDpKeepVbits(mapKeys(addM), addM, emptyMap())
+        val addM0 = if (!(hasAdd != null) || keepAdd != null) addM else emptyMap()
         val srng1 = if (one != null && dty == "i64") xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) else srng
         val dpEx = if (one != null && dty == "i64") xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) else null
         val ptrM1 = if (dpEx == null) ptrM0 else dpEx.first

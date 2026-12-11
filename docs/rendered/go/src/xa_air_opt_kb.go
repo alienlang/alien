@@ -422,8 +422,8 @@ func xaAirOptKbK(c any) any {
 }
 
 // Normalized abstract value: a non-negative mask bounds the range to [0, m], a bounded non-negative range narrows
-// the mask, a one-point range or zero mask becomes a constant, a trivial value becomes nil (unknown), and an empty
-// range, which only code no execution reaches can produce, gives up to nil.
+// the mask, low-zero mask bits align non-negative bounds to multiples of `2^k`, a one-point range or zero mask becomes
+// a constant, a trivial value becomes nil (unknown), and an empty range gives up to nil.
 func xaAirOptKbMk(src any, s int64, m any, lo any, hi any) any {
 	if alEq(src, alSym("k")) {
 		return xaAirOptKbK(m)
@@ -431,10 +431,15 @@ func xaAirOptKbMk(src any, s int64, m any, lo any, hi any) any {
 		return xaAirOptKbK(0)
 	} else {
 		pos := (m >= 0)
-		lo1 := func() any { if (alTruthy(pos) && ((lo == nil) || (lo < 0))) { return 0 }; return lo }()
-		hi1 := func() any { if (alTruthy(pos) && ((hi == nil) || (hi > m))) { return m }; return hi }()
+		step := func() any { if (alMod(m, 2) == 0) { return xaAirOptKbLowStep(m, 1) }; return 1 }()
+		lo0 := func() any { if (alTruthy(pos) && ((lo == nil) || (lo < 0))) { return 0 }; return lo }()
+		hi0 := func() any { if (alTruthy(pos) && ((hi == nil) || (hi > m))) { return m }; return hi }()
+		lo1 := func() any { if (step > 1) { return xaAirOptKbAlignLo(lo0, step) }; return lo0 }()
+		hi1 := func() any { if (step > 1) { return xaAirOptKbAlignHi(hi0, step) }; return hi0 }()
 		both := ((!(lo1 == nil)) && (!(hi1 == nil)))
-		if (alTruthy(both) && (lo1 > hi1)) {
+		if ((!(lo1 == nil)) && (lo1 > 9223372036854775807)) {
+			return nil
+		} else if (alTruthy(both) && (lo1 > hi1)) {
 			return nil
 		} else if (alTruthy(both) && (lo1 == hi1)) {
 			return xaAirOptKbK(lo1)

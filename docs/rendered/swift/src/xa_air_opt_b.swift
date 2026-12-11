@@ -2082,7 +2082,7 @@ func xaAirOptLDpInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ st: Any?, _ gsub
         let keepPtr = ((hasPtr != nil || hasAdd != nil) ? xaAirOptLDpNoncallNogcP(op, attrs) : true)
         let keepAdd = (keepPtr != nil || (noTcP != nil && xaAirOptLDpNogcCallP(op, attrs) != nil))
         let ptrM0 = ((!(hasPtr != nil) || keepPtr != nil) ? ptrM : [:])
-        let addM0 = ((!(hasAdd != nil) || keepAdd != nil) ? addM : xaAirOptDpKeepVbits(mapKeys(addM), addM, [:]))
+        let addM0 = ((!(hasAdd != nil) || keepAdd != nil) ? addM : [:])
         let srng1 = ((one != nil && dty == "i64") ? xaAirOptLDpSrngInst(d0, op, args, valtbl, srng) : srng)
         let dpEx = ((one != nil && dty == "i64") ? xaAirOptDpTrackI64(d0, op, args, valtbl, ptrM0, srng1) : nil)
         let ptrM1 = (dpEx == nil ? ptrM0 : dpEx.0)

@@ -2063,16 +2063,27 @@ fn xa_air_opt_st_hcase_kept_p() -> Val {
     let lo = (if al_truthy(&(xa_air_err_p(pr))) { pr } else { xa_air_opt_l_mod(tail(pr)) });
     let lv = (if al_truthy(&(xa_air_err_p(lo))) { vec![None, None] } else { xa_air_verify_mod(tail(lo)) });
     let lfn = (if al_truthy(&(xa_air_err_p(lo))) { None } else { xa_air_opt_st_find_fn(tail(lo), "f") });
-    (
-        (!head(hv).is_none()) &&
-        (
-            (!hfn.is_none()) &&
-            (
-                (xa_air_fn_blocks(hfn).len() == 3) &&
-                ((!head(lv).is_none()) && ((!lfn.is_none()) && (xa_air_fn_blocks(lfn).len() == 3)))
-            )
-        )
-    )
+    if (!head(hv).is_none()) {
+        if (!hfn.is_none()) {
+            if (xa_air_fn_blocks(hfn).len() == 3) {
+                if (!head(lv).is_none()) {
+                    if (!lfn.is_none()) {
+                        (if (xa_air_fn_blocks(lfn).len() == 3) { xa_air_ipa2_soundness_st_p() } else { None })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum

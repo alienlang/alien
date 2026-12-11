@@ -2344,12 +2344,32 @@ func xaAirOptStHcaseKeptP() any {
 	lo := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptLMod(alTail(pr)) }()
 	lv := func() any { if alTruthy(xaAirErrP(lo)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(lo)) }()
 	lfn := func() any { if alTruthy(xaAirErrP(lo)) { return nil }; return xaAirOptStFindFn(alTail(lo), "f") }()
-	return ((!(alHead(hv) == nil)) &&
-		(!(hfn == nil)) &&
-		(alLen(xaAirFnBlocks(hfn)) == 3) &&
-		(!(alHead(lv) == nil)) &&
-		(!(lfn == nil)) &&
-		(alLen(xaAirFnBlocks(lfn)) == 3))
+	return alAnd(
+		(!(alHead(hv) == nil)),
+		func() any {
+			return alAnd(
+				(!(hfn == nil)),
+				func() any {
+					return alAnd(
+						(alLen(xaAirFnBlocks(hfn)) == 3),
+						func() any {
+							return alAnd(
+								(!(alHead(lv) == nil)),
+								func() any {
+									return alAnd(
+										(!(lfn == nil)),
+										func() any {
+											return alAnd((alLen(xaAirFnBlocks(lfn)) == 3), func() any { return xaAirIpa2SoundnessStP() })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum

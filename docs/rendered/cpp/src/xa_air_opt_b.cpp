@@ -472,14 +472,6 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
-template <typename M> inline auto al_map_keys(const M& m) {
-  using DM = std::decay_t<M>;
-  if constexpr (requires { typename DM::key_type; }) {
-    std::vector<typename DM::key_type> out; out.reserve(m.size());
-    for (const auto& kv : m) out.push_back(kv.first);
-    return out;
-  } else { (void)m; return std::vector<AlVal>{}; }
-}
 template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
@@ -3135,7 +3127,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     );
     const auto ptr_m0 = al_if(((!al_truthy(has_ptr)) || al_truthy(keep_ptr)), [&]() { return ptr_m; }, [&]() { return AlMap{}; });
-    const auto add_m0 = al_if(((!al_truthy(has_add)) || al_truthy(keep_add)), [&]() { return add_m; }, [&]() { return xa_air_opt_dp_keep_vbits(al_map_keys(add_m), add_m, AlMap{}); });
+    const auto add_m0 = al_if(((!al_truthy(has_add)) || al_truthy(keep_add)), [&]() { return add_m; }, [&]() { return AlMap{}; });
     const auto srng1 = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng); }, [&]() { return srng; });
     const auto dp_ex = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1); }, [&]() { return nullptr; });
     const auto ptr_m1 = al_if(al_is_null(dp_ex), [&]() { return ptr_m0; }, [&]() { return al_head(dp_ex); });

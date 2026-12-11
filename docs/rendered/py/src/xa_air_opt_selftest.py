@@ -2005,17 +2005,25 @@ def xa_air_opt_st_hcase_kept_p():
     lv = ([None, None] if al_truthy(xa_air_err_p(lo)) else xa_air_verify_mod(tail(lo)))
     lfn = (None if al_truthy(xa_air_err_p(lo)) else xa_air_opt_st_find_fn(tail(lo), "f"))
     return (
-        al_bool((not (head(hv) is None))) and
         (
-            al_bool((not (hfn is None))) and
             (
-                al_bool(al_num_eq(al_len(xa_air_fn_blocks(hfn)), 3)) and
                 (
-                    al_bool((not (head(lv) is None))) and
-                    (al_bool((not (lfn is None))) and al_bool(al_num_eq(al_len(xa_air_fn_blocks(lfn)), 3)))
+                    (
+                        (xa_air_ipa2_soundness_st_p() if al_num_eq(al_len(xa_air_fn_blocks(lfn)), 3) else None)
+                        if (not (lfn is None))
+                        else None
+                    )
+                    if (not (head(lv) is None))
+                    else None
                 )
+                if al_num_eq(al_len(xa_air_fn_blocks(hfn)), 3)
+                else None
             )
+            if (not (hfn is None))
+            else None
         )
+        if (not (head(hv) is None))
+        else None
     )
 
 # Tests AIR-H fixnum-cmp complement + passthrough threading + first-inst read-only PRE, NaN safety for non-fixnum
