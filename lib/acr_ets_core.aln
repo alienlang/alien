@@ -1,0 +1,1181 @@
+;;; lib/acr_ets_core.aln -- Pure hybrid dual-arena open-addressing hash engines for ACR ETS shards
+;;; Provides: (1) keyed 2-round 61-bit SplitMix odd-multiplier hash & 2-cycle Lemire fastrange,
+;;; (2) packed !i64-vec [key, val] 16 B/slot open-addressing table for i64 keys (0 GC pointers,
+;;; backward-shift deletion with 0 tombstones, automatic shrink), and (3) hybrid string table:
+;;; !i64-vec 16 B/slot metadata + !u8-vec compact byte slab (for <1 KiB values, 1.5x growth, 1.25x
+;;; compaction, auto-shrink) + zero-copy side (!vec str) arena for >=1 KiB values (0 copy on get).
+;;; Pure core (--caps none --strict-types), portable across x86-64, AArch64, and Wasm32.
+
+(module acr_ets_core
+  (export
+    ets-fx-max ets-fx-min ets-parse-fixnum ets-counter-add ets-i64-checked-add
+    splitmix61 splitmix61-seeded fastrange60 hash-str60 hash-str60-seeded hash-str31
+    ets-shard-idx-str ets-shard-idx-str-seeded ets-shard-idx-i64 ets-shard-idx-i64-seeded
+    ets-pow2-cap
+    i64t-new i64t-new-seeded i64t-cap i64t-mask i64t-size i64t-has0 i64t-val0 i64t-nid0 i64t-set-nid0
+    i64t-ret0 i64t-seed i64t-needs-grow-p i64t-can-grow-p i64t-should-shrink-p i64t-shrink-target
+    i64t-find-slot i64t-get i64t-has i64t-put-no-grow i64t-put i64t-resize-copy i64t-grow-copy
+    i64t-remap-tnodes i64t-remap-wheel
+    i64t-shift-wheel i64t-shift-tnodes i64t-del-slot i64t-del-zero i64t-del i64t-keys
+    strt-side-thresh strt-new-meta strt-new-meta-seeded strt-new-slab
+    strt-cap strt-mask strt-size strt-used strt-live strt-seed strt-init-slab
+    strt-big-len strt-big-live strt-bfree-len
+    strt-needs-grow-p strt-can-grow-meta-p strt-can-fit-slab-p strt-can-alloc-big-p
+    strt-should-shrink-meta-p strt-shrink-meta-target strt-should-shrink-slab-p strt-should-reset-bigs-p
+    strt-find-slot strt-get strt-has strt-slot-val-at strt-slot-side-vid
+    strt-slot-inplace-ok-p strt-slot-entry-bytes strt-entry-need
+    strt-slab-fits-p strt-slab-should-compact-p strt-slab-target-cap
+    strt-compact-slab strt-shrink-slab strt-compact-meta strt-grow-slab
+    strt-write-slab-val-inplace strt-write-slab-entry strt-write-slab-side-entry
+    strt-meta-update-inplace strt-meta-write-slot strt-meta-write-side-slot
+    strt-meta-alloc-big strt-meta-free-big strt-meta-reset-bigs strt-grow-bigs strt-grow-bfree
+    strt-meta-resize-copy strt-meta-grow-copy
+    strt-remap-tnodes strt-remap-wheel
+    strt-shift-wheel strt-shift-tnodes strt-del-slot
+    strt-keys strt-read-many)
+  (import acr_ets_wheel :as wh)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checked Fixnum Arithmetic & Decimal Counter Parsing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Largest 61-bit signed fixnum (2^60 - 1).
+  (def ets-fx-max () -> i64 1152921504606846975)
+
+  ;; Smallest 61-bit signed fixnum (-2^60).
+  (def ets-fx-min () -> i64 -1152921504606846976)
+
+  ;; Accumulate decimal digits with fixnum-only overflow check before each step; nil on bad input.
+  (def- parse-digits ((s str) (i i64) (n i64) (acc i64)) -> (? i64)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          nil
+          (let ((d (fx- b 48)))
+            (if (fx> acc (fx/ (fx- (ets-fx-max) d) 10))
+              nil
+              (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  ;; Parse an optionally negative decimal string into a 61-bit fixnum, or nil if invalid/out of range.
+  (def ets-parse-fixnum ((s str)) -> (? i64)
+    (let* ((n (len s))
+           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (start (if neg 1 0)))
+      (cond
+        ((fx>= start n) nil)
+        ((equal s "-1152921504606846976") (ets-fx-min))
+        (t
+         (let ((mag (parse-digits s start n 0)))
+           (cond
+             ((null mag) nil)
+             (neg (fx- 0 mag))
+             (t mag)))))))
+
+  ;; Add delta to optional decimal counter text without wrap; returns new i64 or 'badarg/'overflow.
+  (def ets-counter-add ((cur-text (? str)) (delta i64)) -> (or i64 sym)
+    (let ((cur (if (null cur-text) 0 (ets-parse-fixnum cur-text))))
+      (cond
+        ((null cur) 'badarg)
+        ((and (fx> delta 0) (fx> cur (fx- (ets-fx-max) delta))) 'overflow)
+        ((and (fx< delta 0) (fx< cur (fx- (ets-fx-min) delta))) 'overflow)
+        (t (fx+ cur delta)))))
+
+  ;; Checked fixnum addition returning nil on 61-bit overflow instead of wrapping.
+  (def ets-i64-checked-add ((cur i64) (delta i64)) -> (? i64)
+    (cond
+      ((and (fx> delta 0) (fx> cur (fx- (ets-fx-max) delta))) nil)
+      ((and (fx< delta 0) (fx< cur (fx- (ets-fx-min) delta))) nil)
+      (t (fx+ cur delta))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Keyed 2-Round 61-Bit SplitMix Hash & 2-Cycle Lemire Fastrange
+  ;; ---------------------------------------------------------------------------
+
+  ;; Keyed 2-round 61-bit SplitMix permutation (XOR-keyed before both rounds to resist HashDoS).
+  (def splitmix61-seeded ((x i64) (seed i64)) -> i64
+    (let* ((m 1152921504606846975)
+           (s (fx+ (fxxor x seed) 712545724962285505))
+           (a (fxand (fxxor s (fxshr s 30)) m))
+           (b (fxand (fx* a 1105712113983612345) m))
+           (c (fxand (fx* (fxxor (fxxor b (fxshr b 27)) seed) 346858237876965867) m)))
+      (fxxor c (fxshr c 31))))
+
+  ;; Unseeded 2-round 61-bit SplitMix hash in [0, 2^60 - 1] for deterministic standalone callers.
+  (def splitmix61 ((x i64)) -> i64
+    (splitmix61-seeded x 0))
+
+  ;; Map non-negative 60-bit hash h60 uniformly into [0, n - 1] via single-multiply Lemire fastrange.
+  (def fastrange60 ((h60 i64) (n i64)) -> i64
+    (fxmulhi h60 n))
+
+  ;; Keyed allocation-free 60-bit string hash: inline word loads for <= 8 B, seeded XXH32 for > 8 B.
+  (def hash-str60-seeded ((s str) (seed i64)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (splitmix61-seeded 0 seed))
+        ((fx<= n 3)
+         (let ((w (fxor (byte s 0)
+                        (fxor (fxshl (byte s (fxshr n 1)) 8)
+                              (fxor (fxshl (byte s (fx- n 1)) 16) (fxshl n 24))))))
+           (splitmix61-seeded w seed)))
+        ((fx<= n 8)
+         (let* ((m 1152921504606846975)
+                (lo (fxxor (bytes-u32-at s 0) seed))
+                (hi (fxxor (bytes-u32-at s (fx- n 4)) (fxshr seed 17)))
+                (a (fxand (fx* (fx+ lo (fxshl n 32)) 1105712113983612345) m))
+                (b (fxand (fx* (fxxor (fxxor a (fxshr a 27)) hi) 346858237876965867) m)))
+           (fxxor b (fxshr b 31))))
+        (t
+         (let ((s32 (fxand (fxxor seed 2654435761) 4294967295)))
+           (splitmix61-seeded (fxor (bytes-xxh32 s 0 n s32) (fxshl n 32)) seed))))))
+
+  ;; Unseeded 60-bit string hash for deterministic standalone callers.
+  (def hash-str60 ((s str)) -> i64
+    (hash-str60-seeded s 0))
+
+  ;; Extract a non-zero positive 31-bit hash tag in [1, 2^31 - 1] from a 60-bit hash (0 = empty).
+  (def hash-str31 ((h60 i64)) -> i64
+    (let ((h (fxand h60 2147483647)))
+      (if (fx= h 0) 1 h)))
+
+  ;; Keyed shard index in [0, n-shards - 1] for a string key using top hash bits via fastrange.
+  (def ets-shard-idx-str-seeded ((key str) (n-shards i64) (seed i64)) -> i64
+    (if (fx<= n-shards 1) 0 (fastrange60 (hash-str60-seeded key seed) n-shards)))
+
+  ;; Unseeded shard index in [0, n-shards - 1] for a string key.
+  (def ets-shard-idx-str ((key str) (n-shards i64)) -> i64
+    (ets-shard-idx-str-seeded key n-shards 0))
+
+  ;; Keyed shard index in [0, n-shards - 1] for an i64 key using top hash bits via fastrange.
+  (def ets-shard-idx-i64-seeded ((key i64) (n-shards i64) (seed i64)) -> i64
+    (if (fx<= n-shards 1) 0 (fastrange60 (splitmix61-seeded key seed) n-shards)))
+
+  ;; Unseeded shard index in [0, n-shards - 1] for an i64 key.
+  (def ets-shard-idx-i64 ((key i64) (n-shards i64)) -> i64
+    (ets-shard-idx-i64-seeded key n-shards 0))
+
+  ;; Round n up to a power of two within [16, max-cap].
+  (def- pow2-loop ((n i64) (p i64) (max-cap i64)) -> i64
+    (if (or (fx>= p n) (fx>= p max-cap)) p (pow2-loop n (fxshl p 1) max-cap)))
+
+  ;; Compute a valid power-of-two table capacity in [16, max-cap].
+  (def ets-pow2-cap ((n i64) (max-cap i64)) -> i64
+    (pow2-loop (if (fx< n 16) 16 n) 16 max-cap))
+
+  ;; Round non-negative byte size n up to a 64-byte cache-line multiple.
+  (def- align64 ((n i64)) -> i64
+    (fxshl (fxshr (fx+ n 63) 6) 6))
+
+  ;; True iff cyclic backward-shift must move slot cur into hole given home bucket home.
+  (def- shift-needed-p ((hole i64) (cur i64) (home i64) (mask i64)) -> bool
+    (fx< (fxand (fx- hole home) mask) (fxand (fx- cur home) mask)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Packed i64 -> i64 Dual-Arena Open-Addressing Table (16 B/slot, 0 GC ptrs)
+  ;; Header [0..9]: cap, mask, cnt, has0, val0, nid0, ret0, seed, init-cap, rsv
+  ;; Slots [10 .. 10 + 2*cap - 1]: interleaved [key, val], key=0 denotes empty
+  ;; ---------------------------------------------------------------------------
+
+  ;; Header offset: slot capacity (power of two).
+  (def- it-off-cap () -> i64 0)
+  ;; Header offset: slot bitmask (cap - 1).
+  (def- it-off-mask () -> i64 1)
+  ;; Header offset: live entry count (including key 0 when present).
+  (def- it-off-cnt () -> i64 2)
+  ;; Header offset: 1 iff key 0 is stored, else 0.
+  (def- it-off-has0 () -> i64 3)
+  ;; Header offset: stored value for key 0.
+  (def- it-off-val0 () -> i64 4)
+  ;; Header offset: timing-wheel node id for key 0 (-1 if none).
+  (def- it-off-nid0 () -> i64 5)
+  ;; Header offset: scratch return slot 0.
+  (def- it-off-ret0 () -> i64 6)
+  ;; Header offset: per-table 60-bit HashDoS seed.
+  (def- it-off-seed () -> i64 7)
+  ;; Header offset: minimum initial capacity floor preserved across shrink.
+  (def- it-off-icap () -> i64 8)
+  ;; Arena offset: start of interleaved [key, val] slots.
+  (def- it-off-slots () -> i64 10)
+  ;; Hard maximum slot count for packed i64 tables (10 + 2*8388608 <= 33554432).
+  (def- it-max-cap () -> i64 8388608)
+
+  ;; Allocate a fresh keyed packed i64->i64 table with power-of-two capacity >= init-cap and HashDoS seed.
+  (def i64t-new-seeded ((init-cap i64) (seed i64)) -> !i64-vec
+    (let* ((cap (ets-pow2-cap init-cap (it-max-cap)))
+           ((v !i64-vec) (i64-vec-make (fx+ (it-off-slots) (fxshl cap 1)) 0)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v (it-off-cap) cap)
+                                                         (it-off-mask) (fx- cap 1))
+                                            (it-off-nid0) -1)
+                                (it-off-seed) seed)
+                   (it-off-icap) cap)))
+
+  ;; Allocate a fresh unseeded packed i64->i64 table (seed = 0) for deterministic standalone callers.
+  (def i64t-new ((init-cap i64)) -> !i64-vec
+    (i64t-new-seeded init-cap 0))
+
+  ;; Read table slot capacity (power of two).
+  (def i64t-cap ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-cap)))
+
+  ;; Read table slot bitmask (cap - 1).
+  (def i64t-mask ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-mask)))
+
+  ;; Read total live entry count (including key 0 when present).
+  (def i64t-size ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-cnt)))
+
+  ;; Return 1 if key 0 is currently stored, else 0.
+  (def i64t-has0 ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-has0)))
+
+  ;; Read stored value for key 0 (valid when i64t-has0 is 1).
+  (def i64t-val0 ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-val0)))
+
+  ;; Read timing-wheel node id for key 0 (-1 if persistent or absent).
+  (def i64t-nid0 ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-nid0)))
+
+  ;; Update timing-wheel node id for key 0 in place.
+  (def i64t-set-nid0 ((tab !i64-vec) (nid i64)) -> !i64-vec
+    (i64-vec-set tab (it-off-nid0) nid))
+
+  ;; Read scratch return slot 0 from the last mutation.
+  (def i64t-ret0 ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-ret0)))
+
+  ;; Read the 60-bit per-table HashDoS seed stored in tab.
+  (def i64t-seed ((tab &i64-vec)) -> i64 (i64-vec-ref tab (it-off-seed)))
+
+  ;; True when inserting a brand-new nonzero key would reach the 75% load threshold.
+  (def i64t-needs-grow-p ((tab &i64-vec)) -> bool
+    (let ((nzc (fx- (i64-vec-ref tab (it-off-cnt)) (i64-vec-ref tab (it-off-has0))))
+          (cap (i64-vec-ref tab (it-off-cap))))
+      (fx>= (fxshl (fx+ nzc 1) 2) (fx* cap 3))))
+
+  ;; True iff tab can double its slot capacity without exceeding the 8,388,608-slot cap.
+  (def i64t-can-grow-p ((tab &i64-vec)) -> bool
+    (fx< (i64-vec-ref tab (it-off-cap)) (it-max-cap)))
+
+  ;; True when load falls to <= 12.5% (or empty) above the initial floor, warranting a hysteresis-safe shrink.
+  (def i64t-should-shrink-p ((tab &i64-vec)) -> bool
+    (let ((cap (i64-vec-ref tab (it-off-cap)))
+          (icap (i64-vec-ref tab (it-off-icap)))
+          (nzc (fx- (i64-vec-ref tab (it-off-cnt)) (i64-vec-ref tab (it-off-has0)))))
+      (and (fx> cap icap)
+           (or (fx= nzc 0) (and (fx>= cap 64) (fx<= (fxshl nzc 3) cap))))))
+
+  ;; Compute shrunk power-of-two slot capacity (>= init-cap, targeting <= 25% load post-shrink).
+  (def i64t-shrink-target ((tab &i64-vec)) -> i64
+    (let* ((icap (i64-vec-ref tab (it-off-icap)))
+           (nzc (fx- (i64-vec-ref tab (it-off-cnt)) (i64-vec-ref tab (it-off-has0))))
+           (need (fxshl nzc 2))
+           (p (ets-pow2-cap (if (fx< need 16) 16 need) (it-max-cap))))
+      (if (fx< p icap) icap p)))
+
+  ;; Linear probe for nonzero key: returns slot >= 0 on hit or -(empty_slot + 1) < 0 on miss.
+  (def- i64t-probe ((tab &i64-vec) (key i64) (slot i64) (mask i64)) -> i64
+    (let ((k (i64-vec-ref tab (fx+ (it-off-slots) (fxshl slot 1)))))
+      (cond
+        ((fx= k key) slot)
+        ((fx= k 0) (fx- -1 slot))
+        (t (i64t-probe tab key (fxand (fx+ slot 1) mask) mask)))))
+
+  ;; Locate key: -2 if key == 0 and present, >= 0 for nonzero hit slot, -1 if absent.
+  (def i64t-find-slot ((tab &i64-vec) (key i64)) -> i64
+    (if (fx= key 0)
+      (if (fx= (i64-vec-ref tab (it-off-has0)) 1) -2 -1)
+      (let* ((mask (i64-vec-ref tab (it-off-mask)))
+             (seed (i64-vec-ref tab (it-off-seed)))
+             (r (i64t-probe tab key (fxand (splitmix61-seeded key seed) mask) mask)))
+        (if (fx>= r 0) r -1))))
+
+  ;; Retrieve value for key in O(1), or nil if absent.
+  (def i64t-get ((tab &i64-vec) (key i64)) -> (? i64)
+    (if (fx= key 0)
+      (if (fx= (i64-vec-ref tab (it-off-has0)) 1) (i64-vec-ref tab (it-off-val0)) nil)
+      (let* ((mask (i64-vec-ref tab (it-off-mask)))
+             (seed (i64-vec-ref tab (it-off-seed)))
+             (r (i64t-probe tab key (fxand (splitmix61-seeded key seed) mask) mask)))
+        (if (fx>= r 0) (i64-vec-ref tab (fx+ (fx+ (it-off-slots) (fxshl r 1)) 1)) nil))))
+
+  ;; Return t iff key is currently stored in tab.
+  (def i64t-has ((tab &i64-vec) (key i64)) -> bool
+    (not (fx= (i64t-find-slot tab key) -1)))
+
+  ;; Insert a distinct nonzero (key, val) pair into an empty slot during table resize.
+  (def- i64t-rehash-insert ((dst !i64-vec) (key i64) (val i64) (slot i64) (mask i64)) -> !i64-vec
+    (let ((off (fx+ (it-off-slots) (fxshl slot 1))))
+      (if (fx= (i64-vec-ref dst off) 0)
+        (i64-vec-set (i64-vec-set dst off key) (fx+ off 1) val)
+        (i64t-rehash-insert dst key val (fxand (fx+ slot 1) mask) mask))))
+
+  ;; Scan old slots [i..old-cap) and rehash all nonzero entries into dst under seed.
+  (def- i64t-resize-loop ((old &i64-vec) (dst !i64-vec) (i i64) (old-cap i64)
+                          (nmask i64) (seed i64)) -> !i64-vec
+    (if (fx>= i old-cap)
+      dst
+      (let* ((off (fx+ (it-off-slots) (fxshl i 1)))
+             (k (i64-vec-ref old off)))
+        (if (fx= k 0)
+          (i64t-resize-loop old dst (fx+ i 1) old-cap nmask seed)
+          (let ((v (i64-vec-ref old (fx+ off 1))))
+            (i64t-resize-loop old
+              (i64t-rehash-insert dst k v (fxand (splitmix61-seeded k seed) nmask) nmask)
+              (fx+ i 1) old-cap nmask seed))))))
+
+  ;; Allocate a table of capacity ncap and rehash all entries from old (preserving key 0, seed, init-cap).
+  (def i64t-resize-copy ((old &i64-vec) (ncap i64)) -> !i64-vec
+    (if (fx> ncap (it-max-cap))
+      (error "acr_ets_core: i64 shard capacity exceeded")
+      (let* ((ocap (i64-vec-ref old (it-off-cap)))
+             (nmask (fx- ncap 1))
+             (seed (i64-vec-ref old (it-off-seed)))
+             ((d0 !i64-vec) (i64-vec-make (fx+ (it-off-slots) (fxshl ncap 1)) 0))
+             ((d1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set d0 (it-off-cap) ncap)
+                                                      (it-off-mask) nmask)
+                                         (it-off-cnt) (i64-vec-ref old (it-off-cnt))))
+             ((d2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set d1 (it-off-has0)
+                                                                               (i64-vec-ref old (it-off-has0)))
+                                                                  (it-off-val0) (i64-vec-ref old (it-off-val0)))
+                                                      (it-off-nid0) (i64-vec-ref old (it-off-nid0)))
+                                         (it-off-seed) seed))
+             ((d3 !i64-vec) (i64-vec-set d2 (it-off-icap) (i64-vec-ref old (it-off-icap)))))
+        (i64t-resize-loop old d3 0 ocap nmask seed))))
+
+  ;; Allocate a 2x-capacity table and rehash all entries from borrowed old table.
+  (def i64t-grow-copy ((old &i64-vec)) -> !i64-vec
+    (let ((ocap (i64-vec-ref old (it-off-cap))))
+      (if (fx>= ocap (it-max-cap))
+        (error "acr_ets_core: i64 shard capacity exceeded")
+        (i64t-resize-copy old (fxshl ocap 1)))))
+
+  ;; Remap TTL node back-index array from old table slots to resized ntab slots.
+  (def i64t-remap-tnodes ((old &i64-vec) (ntab &i64-vec) (otn &i32-vec) (ntn !i32-vec)
+                          (i i64) (ocap i64)) -> !i32-vec
+    (if (fx>= i ocap)
+      ntn
+      (let ((nid (i32-vec-ref otn i)))
+        (if (fx< nid 0)
+          (i64t-remap-tnodes old ntab otn ntn (fx+ i 1) ocap)
+          (let* ((k (i64-vec-ref old (fx+ (it-off-slots) (fxshl i 1))))
+                 (ns (i64t-find-slot ntab k)))
+            (i64t-remap-tnodes old ntab otn (if (fx>= ns 0) (i32-vec-set ntn ns nid) ntn)
+              (fx+ i 1) ocap))))))
+
+  ;; Remap timing-wheel ht-slot back-pointers from old table slots to resized ntab slots.
+  (def i64t-remap-wheel ((old &i64-vec) (ntab &i64-vec) (otn &i32-vec) (w !i64-vec)
+                         (i i64) (ocap i64)) -> !i64-vec
+    (if (fx>= i ocap)
+      w
+      (let ((nid (i32-vec-ref otn i)))
+        (if (fx< nid 0)
+          (i64t-remap-wheel old ntab otn w (fx+ i 1) ocap)
+          (let* ((k (i64-vec-ref old (fx+ (it-off-slots) (fxshl i 1))))
+                 (ns (i64t-find-slot ntab k)))
+            (i64t-remap-wheel old ntab otn (if (fx>= ns 0) (wh/wheel-set-ht w nid ns) w)
+              (fx+ i 1) ocap))))))
+
+  ;; Insert or update (key, val) assuming capacity already suffices; sets ret0=slot (-2 for key 0).
+  (def i64t-put-no-grow ((tab !i64-vec) (key i64) (val i64)) -> !i64-vec
+    (if (fx= key 0)
+      (let* ((was0 (i64-vec-ref tab (it-off-has0)))
+             (cnt (i64-vec-ref tab (it-off-cnt)))
+             ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab (it-off-has0) 1)
+                                                      (it-off-val0) val)
+                                         (it-off-cnt) (if (fx= was0 0) (fx+ cnt 1) cnt))))
+        (i64-vec-set t1 (it-off-ret0) -2))
+      (let* ((mask (i64-vec-ref tab (it-off-mask)))
+             (seed (i64-vec-ref tab (it-off-seed)))
+             (r (i64t-probe tab key (fxand (splitmix61-seeded key seed) mask) mask)))
+        (if (fx>= r 0)
+          (let ((off (fx+ (it-off-slots) (fxshl r 1))))
+            (i64-vec-set (i64-vec-set tab (fx+ off 1) val) (it-off-ret0) r))
+          (let* ((slot (fx- -1 r))
+                 (off (fx+ (it-off-slots) (fxshl slot 1)))
+                 (cnt (i64-vec-ref tab (it-off-cnt)))
+                 ((t1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set tab off key)
+                                                          (fx+ off 1) val)
+                                             (it-off-cnt) (fx+ cnt 1))))
+            (i64-vec-set t1 (it-off-ret0) slot))))))
+
+  ;; Insert or update (key, val) with automatic 2x growth at 75% load (no grow on update of existing key).
+  (def i64t-put ((tab !i64-vec) (key i64) (val i64)) -> !i64-vec
+    (if (and (not (fx= key 0)) (i64t-needs-grow-p tab))
+      (let ((hit (i64t-find-slot tab key)))
+        (if (fx>= hit 0)
+          (i64t-put-no-grow tab key val)
+          (i64t-put-no-grow (i64t-grow-copy tab) key val)))
+      (i64t-put-no-grow tab key val)))
+
+  ;; Pass 1 (TTL active): update timing-wheel ht-slot back-pointers along the backward-shift chain from hole.
+  (def- i64t-shift-wheel-loop ((tab &i64-vec) (tn &i32-vec) (w !i64-vec)
+                               (mask i64) (seed i64) (hole i64) (cur i64)) -> !i64-vec
+    (let ((k (i64-vec-ref tab (fx+ (it-off-slots) (fxshl cur 1)))))
+      (if (fx= k 0)
+        w
+        (let ((home (fxand (splitmix61-seeded k seed) mask)))
+          (if (shift-needed-p hole cur home mask)
+            (let* ((nid (i32-vec-ref tn cur))
+                   ((w1 !i64-vec) (if (fx>= nid 0) (wh/wheel-set-ht w nid hole) w)))
+              (i64t-shift-wheel-loop tab tn w1 mask seed cur (fxand (fx+ cur 1) mask)))
+            (i64t-shift-wheel-loop tab tn w mask seed hole (fxand (fx+ cur 1) mask)))))))
+
+  ;; Update timing-wheel back-pointers prior to deleting slot hole from tab.
+  (def i64t-shift-wheel ((tab &i64-vec) (tn &i32-vec) (w !i64-vec) (hole i64)) -> !i64-vec
+    (let ((mask (i64-vec-ref tab (it-off-mask)))
+          (seed (i64-vec-ref tab (it-off-seed))))
+      (i64t-shift-wheel-loop tab tn w mask seed hole (fxand (fx+ hole 1) mask))))
+
+  ;; Pass 2 (TTL active): shift tnodes entries along the backward-shift chain and clear vacated tail to -1.
+  (def- i64t-shift-tn-loop ((tab &i64-vec) (tn !i32-vec) (mask i64) (seed i64)
+                            (hole i64) (cur i64)) -> !i32-vec
+    (let ((k (i64-vec-ref tab (fx+ (it-off-slots) (fxshl cur 1)))))
+      (if (fx= k 0)
+        (i32-vec-set tn hole -1)
+        (let ((home (fxand (splitmix61-seeded k seed) mask)))
+          (if (shift-needed-p hole cur home mask)
+            (let ((nid (i32-vec-ref tn cur)))
+              (i64t-shift-tn-loop tab (i32-vec-set tn hole nid)
+                mask seed cur (fxand (fx+ cur 1) mask)))
+            (i64t-shift-tn-loop tab tn mask seed hole (fxand (fx+ cur 1) mask)))))))
+
+  ;; Shift TTL node index side array prior to deleting slot hole from tab.
+  (def i64t-shift-tnodes ((tab &i64-vec) (tn !i32-vec) (hole i64)) -> !i32-vec
+    (let ((mask (i64-vec-ref tab (it-off-mask)))
+          (seed (i64-vec-ref tab (it-off-seed))))
+      (i64t-shift-tn-loop tab tn mask seed hole (fxand (fx+ hole 1) mask))))
+
+  ;; Pass 3: backward-shift [key, val] slots in tab and zero the vacated tail slot (0 tombstones).
+  (def- i64t-shift-tab-loop ((tab !i64-vec) (mask i64) (seed i64) (hole i64) (cur i64)) -> !i64-vec
+    (let* ((coff (fx+ (it-off-slots) (fxshl cur 1)))
+           (k (i64-vec-ref tab coff)))
+      (if (fx= k 0)
+        (let ((hoff (fx+ (it-off-slots) (fxshl hole 1))))
+          (i64-vec-set (i64-vec-set tab hoff 0) (fx+ hoff 1) 0))
+        (let ((home (fxand (splitmix61-seeded k seed) mask)))
+          (if (shift-needed-p hole cur home mask)
+            (let* ((v (i64-vec-ref tab (fx+ coff 1)))
+                   (hoff (fx+ (it-off-slots) (fxshl hole 1)))
+                   ((t1 !i64-vec) (i64-vec-set (i64-vec-set tab hoff k) (fx+ hoff 1) v)))
+              (i64t-shift-tab-loop t1 mask seed cur (fxand (fx+ cur 1) mask)))
+            (i64t-shift-tab-loop tab mask seed hole (fxand (fx+ cur 1) mask)))))))
+
+  ;; Delete occupied nonzero slot hole via backward-shift deletion and decrement live count.
+  (def i64t-del-slot ((tab !i64-vec) (hole i64)) -> !i64-vec
+    (let* ((mask (i64-vec-ref tab (it-off-mask)))
+           (seed (i64-vec-ref tab (it-off-seed)))
+           (cnt (i64-vec-ref tab (it-off-cnt)))
+           ((t1 !i64-vec) (i64t-shift-tab-loop tab mask seed hole (fxand (fx+ hole 1) mask))))
+      (i64-vec-set (i64-vec-set t1 (it-off-cnt) (if (fx> cnt 0) (fx- cnt 1) 0))
+                   (it-off-ret0) 1)))
+
+  ;; Delete key 0 if present, clearing has0/val0/nid0 and decrementing count; sets ret0=1 if deleted.
+  (def i64t-del-zero ((tab !i64-vec)) -> !i64-vec
+    (if (fx= (i64-vec-ref tab (it-off-has0)) 0)
+      (i64-vec-set tab (it-off-ret0) 0)
+      (let ((cnt (i64-vec-ref tab (it-off-cnt))))
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set tab (it-off-has0) 0)
+                                                            (it-off-val0) 0)
+                                               (it-off-nid0) -1)
+                                  (it-off-cnt) (if (fx> cnt 0) (fx- cnt 1) 0))
+                     (it-off-ret0) 1))))
+
+  ;; Delete key from tab (non-TTL fast path with automatic hysteresis shrink); sets ret0=1 if deleted.
+  (def i64t-del ((tab !i64-vec) (key i64)) -> !i64-vec
+    (let* (((t1 !i64-vec)
+            (if (fx= key 0)
+              (i64t-del-zero tab)
+              (let ((slot (i64t-find-slot tab key)))
+                (if (fx< slot 0)
+                  (i64-vec-set tab (it-off-ret0) 0)
+                  (i64t-del-slot tab slot))))))
+      (if (and (fx= (i64-vec-ref t1 (it-off-ret0)) 1) (i64t-should-shrink-p t1))
+        (i64-vec-set (i64t-resize-copy t1 (i64t-shrink-target t1)) (it-off-ret0) 1)
+        t1)))
+
+  ;; Collect all live keys in tab into a list (descending scan, O(cap) no reverse).
+  (def- i64t-keys-loop ((tab &i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0)
+      (if (fx= (i64-vec-ref tab (it-off-has0)) 1) (cons 0 acc) acc)
+      (let ((k (i64-vec-ref tab (fx+ (it-off-slots) (fxshl i 1)))))
+        (i64t-keys-loop tab (fx- i 1) (if (fx= k 0) acc (cons k acc))))))
+
+  ;; Return all live keys stored in tab.
+  (def i64t-keys ((tab &i64-vec)) -> (list i64)
+    (i64t-keys-loop tab (fx- (i64-vec-ref tab (it-off-cap)) 1) nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hybrid String Table (!i64-vec meta + !u8-vec byte slab + (!vec str) side arena)
+  ;; Header [0..11]: cap, mask, cnt, used, live, big-len, big-live, seed, bfree-len, init-cap, init-slab, ret0
+  ;; Slots [12 .. 12 + 2*cap - 1]: [tag, slab_off] (16 B/slot)
+  ;;   tag = 0 -> empty; else (h31 << 28) | (ktag << 14) | vtag
+  ;;   vtag < 1024 (small inline val):
+  ;;     ktag < 16383: slab[off..] = key || val (klen + vlen B)
+  ;;     ktag = 16383, vtag = 16383: slab[off..] = u32(klen) || u32(vlen) || key || val (8 + klen + vlen B)
+  ;;   vtag = 16382 (zero-copy side val >= 1024 B in bigs[vid]):
+  ;;     ktag < 16383: slab[off..] = key || u32(vid) (klen + 4 B)
+  ;;     ktag = 16383: slab[off..] = u32(klen) || u32(vid) || key (8 + klen B)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Header offset: slot capacity (power of two).
+  (def- sm-off-cap () -> i64 0)
+  ;; Header offset: slot bitmask (cap - 1).
+  (def- sm-off-mask () -> i64 1)
+  ;; Header offset: live entry count.
+  (def- sm-off-cnt () -> i64 2)
+  ;; Header offset: slab bump pointer (bytes used).
+  (def- sm-off-used () -> i64 3)
+  ;; Header offset: sum of live entry byte footprints in slab.
+  (def- sm-off-live () -> i64 4)
+  ;; Header offset: bump high-water mark into side bigs vector.
+  (def- sm-off-blen () -> i64 5)
+  ;; Header offset: count of live entries stored in side bigs vector.
+  (def- sm-off-blive () -> i64 6)
+  ;; Header offset: per-table 60-bit HashDoS seed.
+  (def- sm-off-seed () -> i64 7)
+  ;; Header offset: free-index stack depth in bfree.
+  (def- sm-off-bfree () -> i64 8)
+  ;; Header offset: minimum initial slot capacity floor for shrink.
+  (def- sm-off-icap () -> i64 9)
+  ;; Header offset: minimum initial slab byte floor for shrink.
+  (def- sm-off-islab () -> i64 10)
+  ;; Header offset: scratch return slot 0.
+  (def- sm-off-ret0 () -> i64 11)
+  ;; Arena offset: start of interleaved [tag, slab_off] slots.
+  (def- sm-off-slots () -> i64 12)
+  ;; Hard maximum slot count for string meta tables (12 + 2*8388608 <= 33554432).
+  (def- sm-max-cap () -> i64 8388608)
+  ;; Hard maximum byte slab size per shard (256 MiB u8-vec-make limit).
+  (def- sm-max-slab () -> i64 268435456)
+  ;; Hard maximum side-arena large-value slots per shard.
+  (def- sm-max-bigs () -> i64 8388608)
+  ;; Inline vtag sentinel identifying a zero-copy side-arena value (>= 1024 B) in bigs[vid].
+  (def- sm-side-val () -> i64 16382)
+  ;; Inline length sentinel marking an 8-byte slab header for keys >= 16383 B.
+  (def- sm-large () -> i64 16383)
+
+  ;; Byte threshold at or above which string values are stored zero-copy in the side !vec str arena.
+  (def strt-side-thresh () -> i64 1024)
+
+  ;; Allocate a zero-initialized keyed string metadata vector with capacity >= init-cap, slab floor, and seed.
+  (def strt-new-meta-seeded ((init-cap i64) (init-slab i64) (seed i64)) -> !i64-vec
+    (let* ((cap (ets-pow2-cap init-cap (sm-max-cap)))
+           (isl (align64 (if (fx< init-slab 256) 256 (if (fx> init-slab 4194304) 4194304 init-slab))))
+           ((m !i64-vec) (i64-vec-make (fx+ (sm-off-slots) (fxshl cap 1)) 0)))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m (sm-off-cap) cap)
+                                                         (sm-off-mask) (fx- cap 1))
+                                            (sm-off-seed) seed)
+                                (sm-off-icap) cap)
+                   (sm-off-islab) isl)))
+
+  ;; Allocate an unseeded string metadata vector (seed = 0, slab floor 256 B) for standalone callers.
+  (def strt-new-meta ((init-cap i64)) -> !i64-vec
+    (strt-new-meta-seeded init-cap 256 0))
+
+  ;; Allocate an initial 64-byte-aligned byte slab (minimum 256 B, capped at 256 MiB).
+  (def strt-new-slab ((init-bytes i64)) -> !u8-vec
+    (let ((sz (align64 (if (fx< init-bytes 256) 256 (if (fx> init-bytes (sm-max-slab)) (sm-max-slab) init-bytes)))))
+      (u8-vec-make sz 0)))
+
+  ;; Read string table slot capacity.
+  (def strt-cap ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-cap)))
+
+  ;; Read string table slot mask (cap - 1).
+  (def strt-mask ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-mask)))
+
+  ;; Read string table live entry count.
+  (def strt-size ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-cnt)))
+
+  ;; Read current slab bump pointer (bytes used).
+  (def strt-used ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-used)))
+
+  ;; Read current sum of live entry byte footprints in the slab.
+  (def strt-live ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-live)))
+
+  ;; Read the 60-bit per-table HashDoS seed stored in meta.
+  (def strt-seed ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-seed)))
+
+  ;; Read minimum initial slab byte floor stored in meta.
+  (def strt-init-slab ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-islab)))
+
+  ;; Read bump high-water mark of the side large-value vector.
+  (def strt-big-len ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-blen)))
+
+  ;; Read count of live values currently stored in the side large-value vector.
+  (def strt-big-live ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-blive)))
+
+  ;; Read free-index stack depth in bfree.
+  (def strt-bfree-len ((meta &i64-vec)) -> i64 (i64-vec-ref meta (sm-off-bfree)))
+
+  ;; True when inserting one new entry would reach the 75% load threshold.
+  (def strt-needs-grow-p ((meta &i64-vec)) -> bool
+    (fx>= (fxshl (fx+ (i64-vec-ref meta (sm-off-cnt)) 1) 2)
+          (fx* (i64-vec-ref meta (sm-off-cap)) 3)))
+
+  ;; True iff meta can double its slot capacity without exceeding the 8,388,608-slot cap.
+  (def strt-can-grow-meta-p ((meta &i64-vec)) -> bool
+    (fx< (i64-vec-ref meta (sm-off-cap)) (sm-max-cap)))
+
+  ;; True iff appending need bytes will fit in slab (directly, via growth, or via compaction) within 256 MiB.
+  (def strt-can-fit-slab-p ((meta &i64-vec) (slab &u8-vec) (need i64)) -> bool
+    (or (fx<= (fx+ (i64-vec-ref meta (sm-off-used)) need) (u8-vec-len slab))
+        (fx<= (fx+ (i64-vec-ref meta (sm-off-used)) need) (sm-max-slab))
+        (fx<= (fx+ (i64-vec-ref meta (sm-off-live)) need) (sm-max-slab))))
+
+  ;; True iff allocating one new side large-value slot will succeed within the 8,388,608-entry cap.
+  (def strt-can-alloc-big-p ((meta &i64-vec)) -> bool
+    (or (fx> (i64-vec-ref meta (sm-off-bfree)) 0)
+        (fx< (i64-vec-ref meta (sm-off-blen)) (sm-max-bigs))))
+
+  ;; True when slot load drops to <= 12.5% (or empty) above initial floor, triggering hysteresis-safe meta shrink.
+  (def strt-should-shrink-meta-p ((meta &i64-vec)) -> bool
+    (let ((cap (i64-vec-ref meta (sm-off-cap)))
+          (icap (i64-vec-ref meta (sm-off-icap)))
+          (cnt (i64-vec-ref meta (sm-off-cnt))))
+      (and (fx> cap icap)
+           (or (fx= cnt 0) (and (fx>= cap 64) (fx<= (fxshl cnt 3) cap))))))
+
+  ;; Compute shrunk power-of-two slot capacity (>= init-cap, targeting <= 25% load post-shrink).
+  (def strt-shrink-meta-target ((meta &i64-vec)) -> i64
+    (let* ((icap (i64-vec-ref meta (sm-off-icap)))
+           (need (fxshl (i64-vec-ref meta (sm-off-cnt)) 2))
+           (p (ets-pow2-cap (if (fx< need 16) 16 need) (sm-max-cap))))
+      (if (fx< p icap) icap p)))
+
+  ;; True when live slab bytes fall to 0 or <= 25% of slab capacity above init-slab.
+  (def strt-should-shrink-slab-p ((meta &i64-vec) (slab &u8-vec)) -> bool
+    (let ((scap (u8-vec-len slab))
+          (isl (i64-vec-ref meta (sm-off-islab)))
+          (live (i64-vec-ref meta (sm-off-live))))
+      (and (fx> scap isl)
+           (or (fx= live 0) (and (fx>= scap 4096) (fx<= (fxshl live 2) scap))))))
+
+  ;; True when all side large values have been deleted and the backing vector holds > 32 empty slots.
+  (def strt-should-reset-bigs-p ((meta &i64-vec) (bigs (&vec str))) -> bool
+    (and (fx= (i64-vec-ref meta (sm-off-blive)) 0) (fx> (vec-len bigs) 32)))
+
+  ;; Pack (h31, klen, vlen) for an inline (< 1024 B) value into a positive 59-bit slot tag.
+  (def- pack-inline-tag ((h31 i64) (klen i64) (vlen i64)) -> i64
+    (if (fx< klen (sm-large))
+      (fxor (fxshl h31 28) (fxor (fxshl klen 14) vlen))
+      (fxor (fxshl h31 28) 268435455)))
+
+  ;; Pack (h31, klen) for a side-arena (>= 1024 B) value into a positive 59-bit slot tag.
+  (def- pack-side-tag ((h31 i64) (klen i64)) -> i64
+    (let ((kt (if (fx< klen (sm-large)) klen (sm-large))))
+      (fxor (fxshl h31 28) (fxor (fxshl kt 14) (sm-side-val)))))
+
+  ;; True iff tag denotes a large key (>= 16383 B) with a u32 klen header in slab.
+  (def- tag-large-key-p ((tag i64)) -> bool
+    (fx= (fxand (fxshr tag 14) (sm-large)) (sm-large)))
+
+  ;; True iff tag denotes a value stored zero-copy in side bigs[vid].
+  (def- tag-side-val-p ((tag i64)) -> bool
+    (fx= (fxand tag (sm-large)) (sm-side-val)))
+
+  ;; Extract 31-bit hash tag from slot tag.
+  (def- tag-h31 ((tag i64)) -> i64 (fxshr tag 28))
+
+  ;; Extract inline klen (valid when not tag-large-key-p).
+  (def- tag-klen ((tag i64)) -> i64 (fxand (fxshr tag 14) (sm-large)))
+
+  ;; Extract inline vlen (valid when neither tag-large-key-p nor tag-side-val-p).
+  (def- tag-vlen ((tag i64)) -> i64 (fxand tag (sm-large)))
+
+  ;; Total bytes required in slab for a (klen, vlen) entry (side values take only 4 B for u32 vid).
+  (def strt-entry-need ((klen i64) (vlen i64)) -> i64
+    (cond
+      ((fx>= vlen (strt-side-thresh))
+       (if (fx< klen (sm-large)) (fx+ klen 4) (fx+ 8 klen)))
+      ((fx< klen (sm-large)) (fx+ klen vlen))
+      (t (fx+ 8 (fx+ klen vlen)))))
+
+  ;; Total bytes currently occupied in slab by slot s.
+  (def strt-slot-entry-bytes ((meta &i64-vec) (slab &u8-vec) (s i64)) -> i64
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (i64-vec-ref meta moff))
+           (soff (i64-vec-ref meta (fx+ moff 1))))
+      (cond
+        ((tag-side-val-p tag)
+         (if (tag-large-key-p tag) (fx+ 8 (u8-vec-u32-at slab soff)) (fx+ (tag-klen tag) 4)))
+        ((tag-large-key-p tag)
+         (fx+ 8 (fx+ (u8-vec-u32-at slab soff) (u8-vec-u32-at slab (fx+ soff 4)))))
+        (t (fx+ (tag-klen tag) (tag-vlen tag))))))
+
+  ;; Return side-arena value index vid >= 0 for slot s, or -1 if slot s stores its value inline in slab.
+  (def strt-slot-side-vid ((meta &i64-vec) (slab &u8-vec) (s i64)) -> i64
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (i64-vec-ref meta moff)))
+      (if (not (tag-side-val-p tag))
+        -1
+        (let ((soff (i64-vec-ref meta (fx+ moff 1))))
+          (if (tag-large-key-p tag)
+            (u8-vec-u32-at slab (fx+ soff 4))
+            (u8-vec-u32-at slab (fx+ soff (tag-klen tag))))))))
+
+  ;; Materialize n bytes at slab[off..off+n) into an immutable str while borrowing slab (used for <1 KiB only).
+  (def- slab-read-str ((slab &u8-vec) (off i64) (n i64)) -> str
+    (cond
+      ((fx= n 0) "")
+      ((fx= n 1) (bytes-byte (u8-vec-ref slab off)))
+      ((fx= n 4) (bytes-u32 (u8-vec-u32-at slab off)))
+      (t (bytes-from-tvec (vec-sub slab off (fx+ off n)) 0 n))))
+
+  ;; Tail-recursive 7-byte u56 chunk comparison for strings longer than 14 bytes.
+  (def- slab-eq-long ((slab &u8-vec) (off i64) (s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx> (fx+ i 7) n)
+       (let ((tail (fx- n 7)))
+         (fx= (u8-vec-u56-at slab (fx+ off tail)) (bytes-u56-at s tail))))
+      ((fx= (u8-vec-u56-at slab (fx+ off i)) (bytes-u56-at s i))
+       (slab-eq-long slab off s (fx+ i 7) n))
+      (t nil)))
+
+  ;; Zero-allocation inline byte comparison of slab[off..off+n) against str s of length n.
+  (def- slab-eq-str ((slab &u8-vec) (off i64) (s str) (n i64)) -> bool
+    (cond
+      ((fx= n 0) t)
+      ((fx= n 1) (fx= (u8-vec-ref slab off) (byte s 0)))
+      ((fx= n 2) (fx= (u8-vec-u16-at slab off) (bytes-u16-at s 0)))
+      ((fx= n 3)
+       (and (fx= (u8-vec-u16-at slab off) (bytes-u16-at s 0))
+            (fx= (u8-vec-ref slab (fx+ off 2)) (byte s 2))))
+      ((fx<= n 6)
+       (let ((d (fx- n 4)))
+         (and (fx= (u8-vec-u32-at slab off) (bytes-u32-at s 0))
+              (fx= (u8-vec-u32-at slab (fx+ off d)) (bytes-u32-at s d)))))
+      ((fx= n 7) (fx= (u8-vec-u56-at slab off) (bytes-u56-at s 0)))
+      ((fx<= n 14)
+       (let ((d (fx- n 7)))
+         (and (fx= (u8-vec-u56-at slab off) (bytes-u56-at s 0))
+              (fx= (u8-vec-u56-at slab (fx+ off d)) (bytes-u56-at s d)))))
+      (t (slab-eq-long slab off s 0 n))))
+
+  ;; Check whether occupied slot with (tag, soff) matches (key, klen, h31).
+  (def- slot-key-match-p ((slab &u8-vec) (tag i64) (soff i64) (key str) (klen i64) (h31 i64)) -> bool
+    (cond
+      ((not (fx= (tag-h31 tag) h31)) nil)
+      ((tag-large-key-p tag)
+       (and (fx= (u8-vec-u32-at slab soff) klen)
+            (slab-eq-str slab (fx+ soff 8) key klen)))
+      (t
+       (and (fx= (tag-klen tag) klen)
+            (slab-eq-str slab soff key klen)))))
+
+  ;; Linear probe for small key (klen < 16383): checks both h31 and klen in one integer compare.
+  (def- strt-probe-small ((meta &i64-vec) (slab &u8-vec) (mask i64) (key str)
+                          (klen i64) (want-hk i64) (h31 i64) (slot i64)) -> i64
+    (let* ((moff (fx+ (sm-off-slots) (fxshl slot 1)))
+           (tag (i64-vec-ref meta moff)))
+      (cond
+        ((fx= tag 0) (fx- -1 slot))
+        ((and (fx= (fxshr tag 14) want-hk)
+              (slab-eq-str slab (i64-vec-ref meta (fx+ moff 1)) key klen))
+         slot)
+        (t (strt-probe-small meta slab mask key klen want-hk h31 (fxand (fx+ slot 1) mask))))))
+
+  ;; Linear probe for large key (klen >= 16383).
+  (def- strt-probe-large ((meta &i64-vec) (slab &u8-vec) (mask i64) (key str)
+                          (klen i64) (h31 i64) (slot i64)) -> i64
+    (let* ((moff (fx+ (sm-off-slots) (fxshl slot 1)))
+           (tag (i64-vec-ref meta moff)))
+      (cond
+        ((fx= tag 0) (fx- -1 slot))
+        ((slot-key-match-p slab tag (i64-vec-ref meta (fx+ moff 1)) key klen h31) slot)
+        (t (strt-probe-large meta slab mask key klen h31 (fxand (fx+ slot 1) mask))))))
+
+  ;; Locate string key: returns slot >= 0 on hit, or -(empty_slot + 1) < 0 on miss.
+  (def strt-find-slot ((meta &i64-vec) (slab &u8-vec) (key str) (h31 i64)) -> i64
+    (let ((mask (i64-vec-ref meta (sm-off-mask)))
+          (klen (len key)))
+      (if (fx< klen (sm-large))
+        (strt-probe-small meta slab mask key klen (fxor (fxshl h31 14) klen) h31 (fxand h31 mask))
+        (strt-probe-large meta slab mask key klen h31 (fxand h31 mask)))))
+
+  ;; Return the stored value at occupied slot s (zero-copy from bigs for >=1 KiB values).
+  (def strt-slot-val-at ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (s i64)) -> str
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (i64-vec-ref meta moff))
+           (soff (i64-vec-ref meta (fx+ moff 1))))
+      (cond
+        ((tag-side-val-p tag)
+         (let ((vid (if (tag-large-key-p tag)
+                      (u8-vec-u32-at slab (fx+ soff 4))
+                      (u8-vec-u32-at slab (fx+ soff (tag-klen tag))))))
+           (vec-ref bigs vid)))
+        ((tag-large-key-p tag)
+         (let ((kl (u8-vec-u32-at slab soff))
+               (vl (u8-vec-u32-at slab (fx+ soff 4))))
+           (slab-read-str slab (fx+ (fx+ soff 8) kl) vl)))
+        (t (slab-read-str slab (fx+ soff (tag-klen tag)) (tag-vlen tag))))))
+
+  ;; Lookup string key in O(1), returning stored value (zero-copy for >=1 KiB) or nil if absent.
+  (def strt-get ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (key str) (h31 i64)) -> (? str)
+    (let ((r (strt-find-slot meta slab key h31)))
+      (if (fx>= r 0) (strt-slot-val-at meta slab bigs r) nil)))
+
+  ;; Return t iff string key is present.
+  (def strt-has ((meta &i64-vec) (slab &u8-vec) (key str) (h31 i64)) -> bool
+    (fx>= (strt-find-slot meta slab key h31) 0))
+
+  ;; True iff updating occupied inline slot s with a small value (<1024 B) fits in place in slab.
+  (def strt-slot-inplace-ok-p ((meta &i64-vec) (s i64) (new-vlen i64)) -> bool
+    (let ((tag (i64-vec-ref meta (fx+ (sm-off-slots) (fxshl s 1)))))
+      (and (not (tag-large-key-p tag))
+           (not (tag-side-val-p tag))
+           (fx< new-vlen (strt-side-thresh))
+           (fx<= new-vlen (tag-vlen tag)))))
+
+  ;; Overwrite an existing inline slot's value bytes in place in slab (0 bump advance).
+  (def strt-write-slab-val-inplace ((meta &i64-vec) (slab !u8-vec) (s i64) (val str)) -> !u8-vec
+    (let ((vl (len val)))
+      (if (fx= vl 0)
+        slab
+        (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+               (kl (tag-klen (i64-vec-ref meta moff)))
+               (soff (i64-vec-ref meta (fx+ moff 1))))
+          (u8-vec-copy-str slab (fx+ soff kl) val)))))
+
+  ;; Update meta tag and live byte count after an in-place inline value overwrite at slot s.
+  (def strt-meta-update-inplace ((meta !i64-vec) (s i64) (h31 i64) (new-vlen i64)) -> !i64-vec
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (i64-vec-ref meta moff))
+           (kl (tag-klen tag))
+           (old-vl (tag-vlen tag))
+           (live (i64-vec-ref meta (sm-off-live)))
+           (nt (pack-inline-tag h31 kl new-vlen)))
+      (i64-vec-set (i64-vec-set meta moff nt)
+                   (sm-off-live) (fx- live (fx- old-vl new-vlen)))))
+
+  ;; True iff appending need bytes fits in slab without compaction or growth.
+  (def strt-slab-fits-p ((meta &i64-vec) (slab &u8-vec) (need i64)) -> bool
+    (fx<= (fx+ (i64-vec-ref meta (sm-off-used)) need) (u8-vec-len slab)))
+
+  ;; True iff compacting dead slab bytes (dead >= live or hitting 256 MiB) should run instead of growing.
+  (def strt-slab-should-compact-p ((meta &i64-vec) (slab &u8-vec) (need i64)) -> bool
+    (let ((live (i64-vec-ref meta (sm-off-live)))
+          (used (i64-vec-ref meta (sm-off-used))))
+      (and (fx<= (fx+ live need) (sm-max-slab))
+           (or (fx>= (fx- used live) live)
+               (fx> (fx+ used need) (sm-max-slab))))))
+
+  ;; Compute 64-byte-aligned slab capacity >= max(256, min-bytes), capped at 256 MiB.
+  (def strt-slab-target-cap ((min-bytes i64)) -> i64
+    (if (fx> min-bytes (sm-max-slab))
+      (error "acr_ets_core: string shard slab capacity exceeded")
+      (let ((a (align64 (if (fx< min-bytes 256) 256 min-bytes))))
+        (if (fx> a (sm-max-slab)) (sm-max-slab) a))))
+
+  ;; Compaction Pass 1: copy all live entries sequentially into fresh nslab while borrowing meta & old-slab.
+  (def- strt-compact-slab-loop ((meta &i64-vec) (oslab &u8-vec) (nslab !u8-vec)
+                                (s i64) (cap i64) (cur i64)) -> !u8-vec
+    (if (fx>= s cap)
+      nslab
+      (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+             (tag (i64-vec-ref meta moff)))
+        (if (fx= tag 0)
+          (strt-compact-slab-loop meta oslab nslab (fx+ s 1) cap cur)
+          (let* ((soff (i64-vec-ref meta (fx+ moff 1)))
+                 (eb (strt-slot-entry-bytes meta oslab s))
+                 ((ns1 !u8-vec) (if (fx> eb 0) (u8-vec-copy nslab cur oslab soff eb) nslab)))
+            (strt-compact-slab-loop meta oslab ns1 (fx+ s 1) cap (fx+ cur eb)))))))
+
+  ;; Allocate and populate a compacted slab targeting ~1.25x (live + need) bytes (tight memory footprint).
+  (def strt-compact-slab ((meta &i64-vec) (oslab &u8-vec) (need i64)) -> !u8-vec
+    (let* ((live (i64-vec-ref meta (sm-off-live)))
+           (isl (i64-vec-ref meta (sm-off-islab)))
+           (req (fx+ live need))
+           (pad (fx+ req (fxshr req 2)))
+           (want (if (fx< pad isl) isl pad))
+           (tcap (strt-slab-target-cap (if (fx> want (sm-max-slab)) req want))))
+      (strt-compact-slab-loop meta oslab (u8-vec-make tcap 0) 0 (i64-vec-ref meta (sm-off-cap)) 0)))
+
+  ;; Allocate and populate a shrunk slab targeting max(init-slab, ~1.5x live bytes) after mass deletes.
+  (def strt-shrink-slab ((meta &i64-vec) (oslab &u8-vec)) -> !u8-vec
+    (let* ((live (i64-vec-ref meta (sm-off-live)))
+           (isl (i64-vec-ref meta (sm-off-islab)))
+           (want (fx+ live (fxshr live 1)))
+           (tcap (strt-slab-target-cap (if (fx< want isl) isl want))))
+      (strt-compact-slab-loop meta oslab (u8-vec-make tcap 0) 0 (i64-vec-ref meta (sm-off-cap)) 0)))
+
+  ;; Compaction Pass 2: rewrite each live slot's slab_off to match compacted layout and reset used=live.
+  (def- strt-compact-meta-loop ((meta !i64-vec) (oslab &u8-vec) (s i64) (cap i64) (cur i64)) -> !i64-vec
+    (if (fx>= s cap)
+      (i64-vec-set (i64-vec-set meta (sm-off-used) cur) (sm-off-live) cur)
+      (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+             (tag (i64-vec-ref meta moff)))
+        (if (fx= tag 0)
+          (strt-compact-meta-loop meta oslab (fx+ s 1) cap cur)
+          (let ((eb (strt-slot-entry-bytes meta oslab s)))
+            (strt-compact-meta-loop (i64-vec-set meta (fx+ moff 1) cur) oslab (fx+ s 1) cap (fx+ cur eb)))))))
+
+  ;; Rewrite slot offsets in meta after strt-compact-slab or strt-shrink-slab while old slab is borrowed.
+  (def strt-compact-meta ((meta !i64-vec) (oslab &u8-vec)) -> !i64-vec
+    (let ((cap (i64-vec-ref meta (sm-off-cap))))
+      (strt-compact-meta-loop meta oslab 0 cap 0)))
+
+  ;; Grow slab by ~1.5x (up to 256 MiB) and bulk-copy used bytes via u8-vec-copy.
+  (def strt-grow-slab ((slab &u8-vec) (used i64) (need i64)) -> !u8-vec
+    (let* ((scap (u8-vec-len slab))
+           (g15 (fx+ scap (fxshr scap 1)))
+           (req (fx+ used need))
+           (reqp (fx+ req (fxshr req 3)))
+           (want (if (fx> g15 reqp) g15 reqp))
+           (ncap (strt-slab-target-cap (if (fx> want (sm-max-slab)) req want)))
+           ((ns !u8-vec) (u8-vec-make ncap 0)))
+      (if (fx> used 0) (u8-vec-copy ns 0 slab 0 used) ns)))
+
+  ;; Append inline (<1024 B val) (key, val) entry into slab at offset off.
+  (def strt-write-slab-entry ((slab !u8-vec) (off i64) (key str) (val str)) -> !u8-vec
+    (let ((kl (len key))
+          (vl (len val)))
+      (if (fx< kl (sm-large))
+        (let (((s1 !u8-vec) (if (fx> kl 0) (u8-vec-copy-str slab off key) slab)))
+          (if (fx> vl 0) (u8-vec-copy-str s1 (fx+ off kl) val) s1))
+        (let* (((s0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 slab off kl) (fx+ off 4) vl))
+               ((s1 !u8-vec) (if (fx> kl 0) (u8-vec-copy-str s0 (fx+ off 8) key) s0)))
+          (if (fx> vl 0) (u8-vec-copy-str s1 (fx+ (fx+ off 8) kl) val) s1)))))
+
+  ;; Append side-arena (>=1024 B val) entry ([key][u32 vid] or [u32 klen][u32 vid][key]) into slab at off.
+  (def strt-write-slab-side-entry ((slab !u8-vec) (off i64) (key str) (vid i64)) -> !u8-vec
+    (let ((kl (len key)))
+      (if (fx< kl (sm-large))
+        (let (((s1 !u8-vec) (if (fx> kl 0) (u8-vec-copy-str slab off key) slab)))
+          (u8-vec-set-u32 s1 (fx+ off kl) vid))
+        (let (((s0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 slab off kl) (fx+ off 4) vid)))
+          (if (fx> kl 0) (u8-vec-copy-str s0 (fx+ off 8) key) s0)))))
+
+  ;; Write inline-val slot s and update cnt/used/live (old-bytes=0 on fresh insert).
+  (def strt-meta-write-slot ((meta !i64-vec) (s i64) (h31 i64) (klen i64) (vlen i64)
+                             (new-off i64) (need i64) (old-bytes i64) (is-new bool)) -> !i64-vec
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (pack-inline-tag h31 klen vlen))
+           (cnt (i64-vec-ref meta (sm-off-cnt)))
+           (live (i64-vec-ref meta (sm-off-live)))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta moff tag) (fx+ moff 1) new-off))
+           ((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 (sm-off-used) (fx+ new-off need))
+                                       (sm-off-live) (fx+ (fx- live old-bytes) need))))
+      (if is-new (i64-vec-set m2 (sm-off-cnt) (fx+ cnt 1)) m2)))
+
+  ;; Write side-val slot s and update cnt/used/live (old-bytes=0 on fresh insert).
+  (def strt-meta-write-side-slot ((meta !i64-vec) (s i64) (h31 i64) (klen i64)
+                                  (new-off i64) (need i64) (old-bytes i64) (is-new bool)) -> !i64-vec
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (pack-side-tag h31 klen))
+           (cnt (i64-vec-ref meta (sm-off-cnt)))
+           (live (i64-vec-ref meta (sm-off-live)))
+           ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta moff tag) (fx+ moff 1) new-off))
+           ((m2 !i64-vec) (i64-vec-set (i64-vec-set m1 (sm-off-used) (fx+ new-off need))
+                                       (sm-off-live) (fx+ (fx- live old-bytes) need))))
+      (if is-new (i64-vec-set m2 (sm-off-cnt) (fx+ cnt 1)) m2)))
+
+  ;; Update meta counters when allocating one side large-value slot (from bfree if non-empty, else bump).
+  (def strt-meta-alloc-big ((meta !i64-vec) (from-free bool)) -> !i64-vec
+    (let ((blive (i64-vec-ref meta (sm-off-blive))))
+      (if from-free
+        (let ((bf (i64-vec-ref meta (sm-off-bfree))))
+          (i64-vec-set (i64-vec-set meta (sm-off-bfree) (fx- bf 1)) (sm-off-blive) (fx+ blive 1)))
+        (let ((blen (i64-vec-ref meta (sm-off-blen))))
+          (i64-vec-set (i64-vec-set meta (sm-off-blen) (fx+ blen 1)) (sm-off-blive) (fx+ blive 1))))))
+
+  ;; Update meta counters when freeing one side large-value slot onto bfree.
+  (def strt-meta-free-big ((meta !i64-vec)) -> !i64-vec
+    (let ((bf (i64-vec-ref meta (sm-off-bfree)))
+          (blive (i64-vec-ref meta (sm-off-blive))))
+      (i64-vec-set (i64-vec-set meta (sm-off-bfree) (fx+ bf 1))
+                   (sm-off-blive) (if (fx> blive 0) (fx- blive 1) 0))))
+
+  ;; Reset side-arena bump/freelist counters after reclaiming an empty bigs vector.
+  (def strt-meta-reset-bigs ((meta !i64-vec)) -> !i64-vec
+    (i64-vec-set (i64-vec-set meta (sm-off-blen) 0) (sm-off-bfree) 0))
+
+  ;; Copy [i..n) entries from src string vector into fresh dst string vector.
+  (def- copy-str-vec ((src (&vec str)) (dst (!vec str)) (i i64) (n i64)) -> (!vec str)
+    (if (fx>= i n) dst (copy-str-vec src (vec-set dst i (vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Grow side bigs vector by ~1.5x (min 16, max 8,388,608) while preserving indices.
+  (def strt-grow-bigs ((bigs (&vec str))) -> (!vec str)
+    (let* ((ocap (vec-len bigs))
+           (g15 (if (fx< ocap 16) 16 (fx+ ocap (fxshr ocap 1))))
+           (ncap (if (fx> g15 (sm-max-bigs)) (sm-max-bigs) g15)))
+      (copy-str-vec bigs (vec-make ncap "") 0 ocap)))
+
+  ;; Copy [i..n) entries from src i32-vec into fresh dst i32-vec.
+  (def- copy-i32-vec ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-vec src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Grow bfree i32-vec to match ncap (matching bigs capacity so freeing never overflows bfree).
+  (def strt-grow-bfree ((bfree &i32-vec) (bfree-len i64) (ncap i64)) -> !i32-vec
+    (copy-i32-vec bfree (i32-vec-make ncap 0) 0 bfree-len))
+
+  ;; Rehash one (tag, soff) slot into an empty bucket of resized meta dst.
+  (def- strt-rehash-put ((dst !i64-vec) (tag i64) (soff i64) (slot i64) (nmask i64)) -> !i64-vec
+    (let ((moff (fx+ (sm-off-slots) (fxshl slot 1))))
+      (if (fx= (i64-vec-ref dst moff) 0)
+        (i64-vec-set (i64-vec-set dst moff tag) (fx+ moff 1) soff)
+        (strt-rehash-put dst tag soff (fxand (fx+ slot 1) nmask) nmask))))
+
+  ;; Single-pass meta resize loop: rehashes directly from stored h31 without touching slab.
+  (def- strt-meta-resize-loop ((old &i64-vec) (dst !i64-vec) (i i64) (ocap i64) (nmask i64)) -> !i64-vec
+    (if (fx>= i ocap)
+      dst
+      (let* ((moff (fx+ (sm-off-slots) (fxshl i 1)))
+             (tag (i64-vec-ref old moff)))
+        (if (fx= tag 0)
+          (strt-meta-resize-loop old dst (fx+ i 1) ocap nmask)
+          (let ((soff (i64-vec-ref old (fx+ moff 1))))
+            (strt-meta-resize-loop old
+              (strt-rehash-put dst tag soff (fxand (tag-h31 tag) nmask) nmask)
+              (fx+ i 1) ocap nmask))))))
+
+  ;; Allocate a string metadata table of capacity ncap and rehash all entries in one pass (preserving headers).
+  (def strt-meta-resize-copy ((old &i64-vec) (ncap i64)) -> !i64-vec
+    (if (fx> ncap (sm-max-cap))
+      (error "acr_ets_core: string shard capacity exceeded")
+      (let* ((ocap (i64-vec-ref old (sm-off-cap)))
+             (nmask (fx- ncap 1))
+             ((d0 !i64-vec) (i64-vec-make (fx+ (sm-off-slots) (fxshl ncap 1)) 0))
+             ((d1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set d0 (sm-off-cap) ncap)
+                                                      (sm-off-mask) nmask)
+                                         (sm-off-cnt) (i64-vec-ref old (sm-off-cnt))))
+             ((d2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set d1 (sm-off-used) (i64-vec-ref old (sm-off-used)))
+                                                      (sm-off-live) (i64-vec-ref old (sm-off-live)))
+                                         (sm-off-blen) (i64-vec-ref old (sm-off-blen))))
+             ((d3 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set d2 (sm-off-blive) (i64-vec-ref old (sm-off-blive)))
+                                                      (sm-off-seed) (i64-vec-ref old (sm-off-seed)))
+                                         (sm-off-bfree) (i64-vec-ref old (sm-off-bfree))))
+             ((d4 !i64-vec) (i64-vec-set (i64-vec-set d3 (sm-off-icap) (i64-vec-ref old (sm-off-icap)))
+                                         (sm-off-islab) (i64-vec-ref old (sm-off-islab)))))
+        (strt-meta-resize-loop old d4 0 ocap nmask))))
+
+  ;; Allocate a 2x-capacity string metadata table and rehash all entries in one pass.
+  (def strt-meta-grow-copy ((old &i64-vec)) -> !i64-vec
+    (let ((ocap (i64-vec-ref old (sm-off-cap))))
+      (if (fx>= ocap (sm-max-cap))
+        (error "acr_ets_core: string shard capacity exceeded")
+        (strt-meta-resize-copy old (fxshl ocap 1)))))
+
+  ;; Find the exact slot in resized nmeta carrying (tag, soff) by probing from (tag-h31 & nmask).
+  (def- strt-find-by-soff ((nmeta &i64-vec) (tag i64) (soff i64) (slot i64) (nmask i64)) -> i64
+    (let* ((moff (fx+ (sm-off-slots) (fxshl slot 1)))
+           (nt (i64-vec-ref nmeta moff)))
+      (cond
+        ((fx= nt 0) -1)
+        ((and (fx= nt tag) (fx= (i64-vec-ref nmeta (fx+ moff 1)) soff)) slot)
+        (t (strt-find-by-soff nmeta tag soff (fxand (fx+ slot 1) nmask) nmask)))))
+
+  ;; Remap TTL node back-index array from old meta slots to resized nmeta slots.
+  (def strt-remap-tnodes ((old &i64-vec) (nmeta &i64-vec) (otn &i32-vec) (ntn !i32-vec)
+                          (i i64) (ocap i64)) -> !i32-vec
+    (if (fx>= i ocap)
+      ntn
+      (let ((nid (i32-vec-ref otn i)))
+        (if (fx< nid 0)
+          (strt-remap-tnodes old nmeta otn ntn (fx+ i 1) ocap)
+          (let* ((moff (fx+ (sm-off-slots) (fxshl i 1)))
+                 (tag (i64-vec-ref old moff))
+                 (soff (i64-vec-ref old (fx+ moff 1)))
+                 (nmask (i64-vec-ref nmeta (sm-off-mask)))
+                 (ns (strt-find-by-soff nmeta tag soff (fxand (tag-h31 tag) nmask) nmask)))
+            (strt-remap-tnodes old nmeta otn (if (fx>= ns 0) (i32-vec-set ntn ns nid) ntn)
+              (fx+ i 1) ocap))))))
+
+  ;; Remap timing-wheel ht-slot back-pointers from old meta slots to resized nmeta slots.
+  (def strt-remap-wheel ((old &i64-vec) (nmeta &i64-vec) (otn &i32-vec) (w !i64-vec)
+                         (i i64) (ocap i64)) -> !i64-vec
+    (if (fx>= i ocap)
+      w
+      (let ((nid (i32-vec-ref otn i)))
+        (if (fx< nid 0)
+          (strt-remap-wheel old nmeta otn w (fx+ i 1) ocap)
+          (let* ((moff (fx+ (sm-off-slots) (fxshl i 1)))
+                 (tag (i64-vec-ref old moff))
+                 (soff (i64-vec-ref old (fx+ moff 1)))
+                 (nmask (i64-vec-ref nmeta (sm-off-mask)))
+                 (ns (strt-find-by-soff nmeta tag soff (fxand (tag-h31 tag) nmask) nmask)))
+            (strt-remap-wheel old nmeta otn (if (fx>= ns 0) (wh/wheel-set-ht w nid ns) w)
+              (fx+ i 1) ocap))))))
+
+  ;; Backward-shift Pass 1 (TTL active): update wheel ht-slot back-pointers using unmodified meta.
+  (def- strt-sh-wh-loop ((meta &i64-vec) (tn &i32-vec) (w !i64-vec)
+                         (mask i64) (hole i64) (cur i64)) -> !i64-vec
+    (let ((tag (i64-vec-ref meta (fx+ (sm-off-slots) (fxshl cur 1)))))
+      (cond
+        ((fx= tag 0) w)
+        ((shift-needed-p hole cur (fxand (tag-h31 tag) mask) mask)
+         (let* ((nid (i32-vec-ref tn cur))
+                ((w1 !i64-vec) (if (fx>= nid 0) (wh/wheel-set-ht w nid hole) w)))
+           (strt-sh-wh-loop meta tn w1 mask cur (fxand (fx+ cur 1) mask))))
+        (t (strt-sh-wh-loop meta tn w mask hole (fxand (fx+ cur 1) mask))))))
+
+  ;; Update timing-wheel ht-slot back-pointers prior to deleting slot hole from string meta.
+  (def strt-shift-wheel ((meta &i64-vec) (tn &i32-vec) (w !i64-vec) (hole i64)) -> !i64-vec
+    (let ((mask (i64-vec-ref meta (sm-off-mask))))
+      (strt-sh-wh-loop meta tn w mask hole (fxand (fx+ hole 1) mask))))
+
+  ;; Backward-shift Pass 2 (TTL active): shift tnodes entries and clear vacated tail to -1.
+  (def- strt-sh-tn-loop ((meta &i64-vec) (tn !i32-vec) (mask i64) (hole i64) (cur i64)) -> !i32-vec
+    (let ((tag (i64-vec-ref meta (fx+ (sm-off-slots) (fxshl cur 1)))))
+      (cond
+        ((fx= tag 0) (i32-vec-set tn hole -1))
+        ((shift-needed-p hole cur (fxand (tag-h31 tag) mask) mask)
+         (let ((nid (i32-vec-ref tn cur)))
+           (strt-sh-tn-loop meta (i32-vec-set tn hole nid) mask cur (fxand (fx+ cur 1) mask))))
+        (t (strt-sh-tn-loop meta tn mask hole (fxand (fx+ cur 1) mask))))))
+
+  ;; Shift TTL node index side array prior to deleting slot hole from string meta.
+  (def strt-shift-tnodes ((meta &i64-vec) (tn !i32-vec) (hole i64)) -> !i32-vec
+    (let ((mask (i64-vec-ref meta (sm-off-mask))))
+      (strt-sh-tn-loop meta tn mask hole (fxand (fx+ hole 1) mask))))
+
+  ;; Backward-shift Pass 3: shift [tag, slab_off] slots in meta and zero vacated tail (0 tombstones).
+  (def- strt-sh-meta-loop ((meta !i64-vec) (mask i64) (hole i64) (cur i64)) -> !i64-vec
+    (let* ((coff (fx+ (sm-off-slots) (fxshl cur 1)))
+           (tag (i64-vec-ref meta coff)))
+      (cond
+        ((fx= tag 0)
+         (let ((hoff (fx+ (sm-off-slots) (fxshl hole 1))))
+           (i64-vec-set (i64-vec-set meta hoff 0) (fx+ hoff 1) 0)))
+        ((shift-needed-p hole cur (fxand (tag-h31 tag) mask) mask)
+         (let* ((soff (i64-vec-ref meta (fx+ coff 1)))
+                (hoff (fx+ (sm-off-slots) (fxshl hole 1)))
+                ((m1 !i64-vec) (i64-vec-set (i64-vec-set meta hoff tag) (fx+ hoff 1) soff)))
+           (strt-sh-meta-loop m1 mask cur (fxand (fx+ cur 1) mask))))
+        (t (strt-sh-meta-loop meta mask hole (fxand (fx+ cur 1) mask))))))
+
+  ;; Delete occupied string slot hole via backward-shift and decrement cnt and slab-live.
+  (def strt-del-slot ((meta !i64-vec) (slab &u8-vec) (hole i64)) -> !i64-vec
+    (let* ((eb (strt-slot-entry-bytes meta slab hole))
+           (mask (i64-vec-ref meta (sm-off-mask)))
+           (cnt (i64-vec-ref meta (sm-off-cnt)))
+           (live (i64-vec-ref meta (sm-off-live)))
+           ((m1 !i64-vec) (strt-sh-meta-loop meta mask hole (fxand (fx+ hole 1) mask))))
+      (i64-vec-set (i64-vec-set m1 (sm-off-cnt) (if (fx> cnt 0) (fx- cnt 1) 0))
+                   (sm-off-live) (if (fx> live eb) (fx- live eb) 0))))
+
+  ;; Materialize the stored key string at occupied slot s.
+  (def- strt-slot-key-at ((meta &i64-vec) (slab &u8-vec) (s i64)) -> str
+    (let* ((moff (fx+ (sm-off-slots) (fxshl s 1)))
+           (tag (i64-vec-ref meta moff))
+           (soff (i64-vec-ref meta (fx+ moff 1))))
+      (if (tag-large-key-p tag)
+        (slab-read-str slab (fx+ soff 8) (u8-vec-u32-at slab soff))
+        (slab-read-str slab soff (tag-klen tag)))))
+
+  ;; Collect all live string keys in descending slot order (O(cap), no sort or reverse).
+  (def- strt-keys-loop ((meta &i64-vec) (slab &u8-vec) (i i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx< i 0) acc)
+      ((fx= (i64-vec-ref meta (fx+ (sm-off-slots) (fxshl i 1))) 0)
+       (strt-keys-loop meta slab (fx- i 1) acc))
+      (t
+       (strt-keys-loop meta slab (fx- i 1) (cons (strt-slot-key-at meta slab i) acc)))))
+
+  ;; Return all live string keys currently stored in the hybrid table.
+  (def strt-keys ((meta &i64-vec) (slab &u8-vec)) -> (list str)
+    (strt-keys-loop meta slab (fx- (i64-vec-ref meta (sm-off-cap)) 1) nil))
+
+  ;; Read all present keys from a batch list into (key . val) pairs using the table's HashDoS seed.
+  (def strt-read-many ((meta &i64-vec) (slab &u8-vec) (bigs (&vec str)) (keys (list str))
+                       (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null keys)
+      acc
+      (let* ((k (car keys))
+             (v (strt-get meta slab bigs k (hash-str31 (hash-str60-seeded k (strt-seed meta))))))
+        (strt-read-many meta slab bigs (cdr keys) (if (null v) acc (cons (cons k v) acc)))))))

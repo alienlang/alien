@@ -2968,6 +2968,13 @@ def xrt_wave1_core_tail_jobs(repo, need_cd, env_s):
             "zerogapcg",
             xrt_aln_script(repo, "tests/multi_target/zero_gap_codegen_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "r434-frontend-soundness-hygiene", "", [
+            repo,
+            need_cd,
+            "r434fe",
+            xrt_aln_script(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", None),
+            env_s
         ])
     ]
 

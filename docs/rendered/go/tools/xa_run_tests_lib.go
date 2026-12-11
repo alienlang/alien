@@ -884,6 +884,7 @@ func xrtFmtCheckTestFilesC() []string {
 		"tests/act_harness_common.aln",
 		"tests/act_auth_check.aln",
 		"tests/act_tcp_check.aln",
+		"tests/compiler/r434_frontend_soundness_hygiene_test.aln",
 	}
 }
 

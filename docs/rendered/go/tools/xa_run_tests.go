@@ -4196,6 +4196,18 @@ func xrtWave1CoreTailJobs(repo any, needCd any, envS any) any {
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"r434-frontend-soundness-hygiene",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"r434fe",
+				xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 
