@@ -1189,9 +1189,20 @@ private fun xaAirRtW1sGcArenaRoutinesPart03(): Any? {
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_nur_rsv_base")), 0L)
                     ),
                     listOf(
-                        "re",
+                        "re0",
                         "i64",
                         listOf("load-acq", "i64", listOf("i64->ptr", listOf("sym-addr", "rt_nur_rsv_end")), 0L)
+                    ),
+                    listOf("mcap", "i64", listOf("call", "rt_w1s_max_heap_cap")),
+                    listOf(
+                        "re",
+                        "i64",
+                        listOf(
+                            "if",
+                            listOf("and", listOf(">", "mcap", 0L), listOf("u>", listOf("-", "re0", "ns"), "mcap")),
+                            listOf("+", "ns", "mcap"),
+                            "re0"
+                        )
                     )
                 ),
                 listOf(
@@ -3457,7 +3468,11 @@ private fun xaAirRtW1sLosRoutines(): Any? {
                 listOf("wasm32", listOf("ret", 0L)),
                 listOf(
                     "portable",
-                    listOf("if", listOf("==", "is_maj", 0L), listOf("ret", 0L)),
+                    listOf(
+                        "if",
+                        listOf("or", listOf("==", "is_maj", 0L), listOf(">", listOf("call", "rt_w1s_max_heap_cap"), 0L)),
+                        listOf("ret", 0L)
+                    ),
                     listOf(
                         "let*",
                         listOf(

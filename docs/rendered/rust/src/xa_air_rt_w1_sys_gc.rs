@@ -1464,9 +1464,24 @@ fn xa_air_rt_w1s_gc_arena_routines_part_03() -> Val {
                         ]
                     ],
                     vec![
-                        sym("re"),
+                        sym("re0"),
                         sym("i64"),
                         vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_nur_rsv_end"]], 0]
+                    ],
+                    vec![sym("mcap"), sym("i64"), vec![sym("call"), "rt_w1s_max_heap_cap"]],
+                    vec![
+                        sym("re"),
+                        sym("i64"),
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym(">"), sym("mcap"), 0],
+                                vec![sym("u>"), vec![sym("-"), sym("re0"), sym("ns")], sym("mcap")]
+                            ],
+                            vec![sym("+"), sym("ns"), sym("mcap")],
+                            sym("re0")
+                        ]
                     ]
                 ],
                 vec![
@@ -4231,7 +4246,15 @@ fn xa_air_rt_w1s_los_routines() -> Val {
                 vec![sym("wasm32"), vec![sym("ret"), 0]],
                 vec![
                     sym("portable"),
-                    vec![sym("if"), vec![sym("=="), sym("is_maj"), 0], vec![sym("ret"), 0]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("or"),
+                            vec![sym("=="), sym("is_maj"), 0],
+                            vec![sym(">"), vec![sym("call"), "rt_w1s_max_heap_cap"], 0]
+                        ],
+                        vec![sym("ret"), 0]
+                    ],
                     vec![
                         sym("let*"),
                         vec![

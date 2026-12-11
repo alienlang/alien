@@ -1306,9 +1306,24 @@ function xaAirRtW1sGcArenaRoutinesPart03() {
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_base"]], 0n]
           ],
           [
-            sym("re"),
+            sym("re0"),
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_nur_rsv_end"]], 0n]
+          ],
+          [sym("mcap"), sym("i64"), [sym("call"), "rt_w1s_max_heap_cap"]],
+          [
+            sym("re"),
+            sym("i64"),
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym(">"), sym("mcap"), 0n],
+                [sym("u>"), [sym("-"), sym("re0"), sym("ns")], sym("mcap")]
+              ],
+              [sym("+"), sym("ns"), sym("mcap")],
+              sym("re0")
+            ]
           ]
         ],
         [
@@ -3835,7 +3850,11 @@ function xaAirRtW1sLosRoutines() {
         [sym("wasm32"), [sym("ret"), 0n]],
         [
           sym("portable"),
-          [sym("if"), [sym("=="), sym("is_maj"), 0n], [sym("ret"), 0n]],
+          [
+            sym("if"),
+            [sym("or"), [sym("=="), sym("is_maj"), 0n], [sym(">"), [sym("call"), "rt_w1s_max_heap_cap"], 0n]],
+            [sym("ret"), 0n]
+          ],
           [
             sym("let*"),
             [

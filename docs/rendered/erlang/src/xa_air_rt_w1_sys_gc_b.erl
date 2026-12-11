@@ -744,13 +744,13 @@ xa_air_rt_w1s_rt_gc_run_path_a_form() ->
 %% Path B of `rt_gc_run`: 2-Gen minor GC (when no major request and nursery survivors fit in old-gen); promotes nursery live set into old-gen then publishes the new bump.
 % local
 xa_air_rt_w1s_rt_gc_run_path_b_form(AcrPoolP) ->
-    ['if', ['and', ['==', maj_req, 0], ['!=', ns, 0], ['!=', os, 0], ['u<=', ['+', ob, used_n], case al_truthy(AcrPoolP) of
+    ['if', ['and', ['==', maj_req, 0], ['!=', ns, 0], ['!=', os, 0]], ['let*', [[b_oe, i64, case al_truthy(AcrPoolP) of
     true -> [call, "rt_acr_old_soft_end", tc, os, oe, nsz];
     false -> oe
-end]], ['let', [[to_slot, i64, ['+', tc, 56]], [scan_s, i64, ob], [nsz_cur, i64, ['if', ['u>', ne, ns], ['-', ne, ns], 0]]], ['if', ['==', ob, os], ['call-void', "rt_w1s_thp_hint_heap", os, ['-', oe, os]]], ['call-void', "rt_w1s_gc_scan_all_roots_minor", tc, ns, nsz_cur, to_slot], (['let'] ++ [[[new_ob, i64, [call, "rt_w1s_gc_scan_minor_loop", scan_s, [load, i64, ['i64->ptr', to_slot], 0], ns, nsz_cur]]]] ++ [[store, i64, ['i64->ptr', to_slot], 0, new_ob]] ++ [['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, 0, 0, 0]] ++ [['call-void', "rt_w1s_fut_weak_sweep", tc, ns, ne, os, oe, 0]] ++ [['tc-store', 'remset-count', 0]] ++ [['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]]] ++ [['tc-store', 'gc-bytes-live', ['-', new_ob, os]]] ++ [['if', ['and', ['!=', alt_s, 0], ['==', ['and', alt_s, 1], 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]], [progn, ['if', ['u>', ['-', alt_e, alt_s], nsz], [progn, ['call-void', "rt_w1s_nursery_unmap", ns, ne], ['set!', ns, alt_s], ['set!', ne, alt_e], ['tc-store', 'nursery-start', alt_s], ['tc-store', 'nursery-end', alt_e], ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]], ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]], ['tc-store', 'old-alt-start', 0], ['tc-store', 'old-alt-end', 0]]]] ++ case al_truthy(AcrPoolP) of
+end], [mcap, i64, [call, "rt_w1s_max_heap_cap"]], [lim_oe, i64, ['if', ['and', ['>', mcap, 0], ['u>', ['-', b_oe, os], mcap]], ['+', os, mcap], b_oe]]], ['if', ['u<=', ['+', ob, used_n], lim_oe], ['let', [[to_slot, i64, ['+', tc, 56]], [scan_s, i64, ob], [nsz_cur, i64, ['if', ['u>', ne, ns], ['-', ne, ns], 0]]], ['if', ['==', ob, os], ['call-void', "rt_w1s_thp_hint_heap", os, ['-', oe, os]]], ['call-void', "rt_w1s_gc_scan_all_roots_minor", tc, ns, nsz_cur, to_slot], (['let'] ++ [[[new_ob, i64, [call, "rt_w1s_gc_scan_minor_loop", scan_s, [load, i64, ['i64->ptr', to_slot], 0], ns, nsz_cur]]]] ++ [[store, i64, ['i64->ptr', to_slot], 0, new_ob]] ++ [['call-void', "rt_w1s_gc_sweep_syms_2gen", tc, ns, ne, 0, 0, 0]] ++ [['call-void', "rt_w1s_fut_weak_sweep", tc, ns, ne, os, oe, 0]] ++ [['tc-store', 'remset-count', 0]] ++ [['tc-store', 'gc-minor-cnt', ['+', ['tc-load', 'gc-minor-cnt'], 1]]] ++ [['tc-store', 'gc-bytes-live', ['-', new_ob, os]]] ++ [['if', ['and', ['!=', alt_s, 0], ['==', ['and', alt_s, 1], 0], ['!=', alt_s, os], ['u>', alt_e, alt_s]], [progn, ['if', ['u>', ['-', alt_e, alt_s], nsz], [progn, ['call-void', "rt_w1s_nursery_unmap", ns, ne], ['set!', ns, alt_s], ['set!', ne, alt_e], ['tc-store', 'nursery-start', alt_s], ['tc-store', 'nursery-end', alt_e], ['tc-store', 'nursery-size', ['-', alt_e, alt_s]]], ['sys-void', munmap, alt_s, ['-', alt_e, alt_s]]], ['tc-store', 'old-alt-start', 0], ['tc-store', 'old-alt-end', 0]]]] ++ case al_truthy(AcrPoolP) of
     true -> [xa_air_rt_w1s_acr_grow_young(['-', new_ob, scan_s])];
     false -> nil
-end ++ [['set!', ne, [call, "rt_w1s_nursery_next_end", ns, ne, ['-', new_ob, scan_s]]]] ++ [['tc-store', 'nursery-end', ne]] ++ [['hp-set', ns]] ++ [['hl-set', ne]] ++ [['if', ['==', ['tc-load', sandbox], 2], [progn, [store, i64, ['i64->ptr', ['+', tc, 368]], 0, ne], [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ns], [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ns]]]] ++ [['call-void', "rt_w1s_sync_arenas", tc, ns]] ++ [[ret]])]].
+end ++ [['set!', ne, [call, "rt_w1s_nursery_next_end", ns, ne, ['-', new_ob, scan_s]]]] ++ [['tc-store', 'nursery-end', ne]] ++ [['hp-set', ns]] ++ [['hl-set', ne]] ++ [['if', ['==', ['tc-load', sandbox], 2], [progn, [store, i64, ['i64->ptr', ['+', tc, 368]], 0, ne], [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ns], [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ns]]]] ++ [['call-void', "rt_w1s_sync_arenas", tc, ns]] ++ [[ret]])]]]].
 
 %% Move an emptied ACR nursery only after all roots and weak objects have been processed; surv-expr names the bytes
 %% the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
@@ -1076,7 +1076,7 @@ end], [final_to, i64, ['if', ['==', [load, i64, ['i64->ptr', ['+', tc, 69648]], 
             xa_air_rt_w1s_acr_grow_young(0)
         ];
     false -> nil
-end ++ [['if', ['!=', ns, 0], [progn, ['set!', ne, [call, "rt_w1s_nursery_soft_end", ns, ne]], ['tc-store', 'nursery-end', ne], ['hp-set', ns], ['hl-set', ne], ['if', ['==', ['tc-load', sandbox], 2], [progn, [store, i64, ['i64->ptr', ['+', tc, 368]], 0, ne], [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ns], [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ns]]], ['call-void', "rt_w1s_sync_arenas", tc, ns]]]] ++ [['let', [[ysz, i64, ['if', ['!=', ns, 0], ['-', ne, ns], 0]]], ['if', ['==', ring_use, 0], xa_air_rt_w1s_rt_gc_run_path_c_trim(AcrPoolP), [progn, ['tc-store', 'old-end', ['+', new_old, [call, "rt_w1s_old_keep", new_sz, ['-', final_to, new_old], extra_need, ysz]]], ['if', ['!=', ring_keep, 0], [progn, ['tc-store', 'old-alt-start', ['or', os, 1]], ['tc-store', 'old-alt-end', ['+', os, ring_sz]]], ['let', [[rm2, i64, [sys, mmap, 0, ring_sz, 3, 16418, -1, 0]]], ['if', ['and', ['>', rm2, 0], ['u<=', rm2, -4096]], [progn, ['tc-store', 'old-alt-start', ['or', rm2, 1]], ['tc-store', 'old-alt-end', ['+', rm2, ring_sz]]], ['let*', [[oe0, i64, ['tc-load', 'old-end']], [te, i64, ['+', new_old, ['if', ['==', ['arch-id'], 1], ['and', ['+', ['-', oe0, new_old], 16383], -16384], ['and', ['+', ['-', oe0, new_old], 4095], -4096]]]]], ['if', ['u<', te, ['+', new_old, ring_sz]], ['sys-void', munmap, te, ['-', ['+', new_old, ring_sz], te]]]]]]]]], ['let', [[mcap, i64, [call, "rt_w1s_max_heap_cap"]]], ['if', ['and', ['>', mcap, 0], ['u>', ['+', ['-', final_to, new_old], extra_need], mcap]], [progn, ['if', ['u>', ['-', final_to, new_old], mcap], ['tc-store', 'old-end', final_to]], ['call-void', "rt_gc_oom"]]]]]])].
+end ++ [['if', ['!=', ns, 0], [progn, ['set!', ne, [call, "rt_w1s_nursery_soft_end", ns, ne]], ['tc-store', 'nursery-end', ne], ['hp-set', ns], ['hl-set', ne], ['if', ['==', ['tc-load', sandbox], 2], [progn, [store, i64, ['i64->ptr', ['+', tc, 368]], 0, ne], [store, i64, ['i64->ptr', ['+', tc, 408]], 0, ns], [store, i64, ['i64->ptr', ['+', tc, 416]], 0, ns]]], ['call-void', "rt_w1s_sync_arenas", tc, ns]]]] ++ [['let', [[ysz, i64, ['if', ['!=', ns, 0], ['-', ne, ns], 0]]], ['if', ['==', ring_use, 0], xa_air_rt_w1s_rt_gc_run_path_c_trim(AcrPoolP), [progn, ['tc-store', 'old-end', ['+', new_old, [call, "rt_w1s_old_keep", new_sz, ['-', final_to, new_old], extra_need, ysz]]], ['if', ['!=', ring_keep, 0], [progn, ['tc-store', 'old-alt-start', ['or', os, 1]], ['tc-store', 'old-alt-end', ['+', os, ring_sz]]], ['let', [[rm2, i64, [sys, mmap, 0, ring_sz, 3, 16418, -1, 0]]], ['if', ['and', ['>', rm2, 0], ['u<=', rm2, -4096]], [progn, ['tc-store', 'old-alt-start', ['or', rm2, 1]], ['tc-store', 'old-alt-end', ['+', rm2, ring_sz]]], ['let*', [[oe0, i64, ['tc-load', 'old-end']], [te, i64, ['+', new_old, ['if', ['==', ['arch-id'], 1], ['and', ['+', ['-', oe0, new_old], 16383], -16384], ['and', ['+', ['-', oe0, new_old], 4095], -4096]]]]], ['if', ['u<', te, ['+', new_old, ring_sz]], ['sys-void', munmap, te, ['-', ['+', new_old, ring_sz], te]]]]]]]]], ['let', [[mcap, i64, [call, "rt_w1s_max_heap_cap"]]], ['if', ['and', ['>', mcap, 0], ['u>', ['+', ['-', final_to, new_old], extra_need], mcap]], ['call-void', "rt_gc_oom"]]]]])].
 
 %% Build either stock `rt_gc_run` (acr-pool-p = nil, exact original form) or ACR's pooled `rt_acr_gc_run` (acr-pool-p = t).
 xa_air_rt_w1s_rt_gc_run_form_for(AcrPoolP) ->
@@ -3294,10 +3294,12 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
             [
                 'let*',
                 [
+                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
+                    [req_eff, i64, ['if', ['and', ['>', mcap, 0], ['u>', ['+', live_o, req], mcap]], 0, req]],
                     [nsz, i64, ['tc-load', 'nursery-size']],
                     [yz, i64, ['if', ['u>', young, nsz], young, nsz]],
                     [live_k, i64, ['if', ['==', ['tc-load', sandbox], 2], live_o, [shl, live_o, 1]]],
-                    [k0, i64, ['+', ['+', live_k, [call, "rt_w1s_req_room", req]], 4096]],
+                    [k0, i64, ['+', ['+', live_k, [call, "rt_w1s_req_room", req_eff]], 4096]],
                     [semi, i64, ['tc-load', 'semi-size']],
                     [k1, i64, ['+', ['if', ['u>', semi, k0], semi, k0], yz]],
                     [
@@ -3305,7 +3307,7 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
                         i64,
                         ['if', ['==', ['arch-id'], 1], ['and', ['+', k1, 16383], -16384], ['and', ['+', k1, 4095], -4096]]
                     ],
-                    [min_raw, i64, ['+', live_o, req]],
+                    [min_raw, i64, ['+', live_o, req_eff]],
                     [
                         min_k,
                         i64,
@@ -3322,7 +3324,6 @@ xa_air_rt_w1s_gc_arena_routines_b_part_09() ->
                         ['if', ['u>', 4294967296, ['+', yz, 16384]], ['-', 4294967296, ['+', yz, 16384]], 4294967296]
                     ],
                     [cap0, i64, ['if', ['==', ['arch-id'], 1], ['and', cap_raw, -16384], ['and', cap_raw, -4096]]],
-                    [mcap, i64, [call, "rt_w1s_max_heap_cap"]],
                     [cap1, i64, ['if', ['and', ['>', mcap, 0], ['u<', mcap, cap0]], mcap, cap0]],
                     [cap, i64, ['if', ['u>', min_k, cap1], min_k, cap1]],
                     [keep1, i64, ['if', ['u<', keep0, cap], keep0, cap]],

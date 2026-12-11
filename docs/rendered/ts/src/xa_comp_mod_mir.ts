@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 173 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 174 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2161,6 +2161,12 @@ export function xaCompileAirA64ToElfFull(forms: unknown, capsStr: unknown, shk: 
 /** @caps (!jit !io !try) */
 export function xaCompileAirA64ToElfPacked(forms: unknown): unknown {
   return xaBeA64CompileElfPacked(forms);
+}
+
+/** Compile the trusted `tools/xa_eval_ext.aln` evaluator into a packed AArch64 ELF64 binary with actor stash ops admitted. */
+/** @caps (!jit !io !try) */
+export function xaCompileAirA64ToElfEval(forms: unknown): unknown {
+  return xaBeA64CompileElfEval(forms);
 }
 
 /** Compile forms at `-O2` through the AIR AArch64 backend into a packed shaken AArch64 ELF64 binary. */

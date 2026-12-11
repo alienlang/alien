@@ -2209,13 +2209,28 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             )
           ),
           sexp(
-            al_sym("re"),
+            al_sym("re0"),
             al_sym("i64"),
             sexp(
               al_sym("load-acq"),
               al_sym("i64"),
               sexp(al_sym("i64->ptr"), sexp(al_sym("sym-addr"), "rt_nur_rsv_end")),
               int64_t{0}
+            )
+          ),
+          sexp(al_sym("mcap"), al_sym("i64"), sexp(al_sym("call"), "rt_w1s_max_heap_cap")),
+          sexp(
+            al_sym("re"),
+            al_sym("i64"),
+            sexp(
+              al_sym("if"),
+              sexp(
+                al_sym("and"),
+                sexp(al_sym(">"), al_sym("mcap"), int64_t{0}),
+                sexp(al_sym("u>"), sexp(al_sym("-"), al_sym("re0"), al_sym("ns")), al_sym("mcap"))
+              ),
+              sexp(al_sym("+"), al_sym("ns"), al_sym("mcap")),
+              al_sym("re0")
             )
           )
         ),
@@ -6163,7 +6178,11 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
           al_sym("portable"),
           sexp(
             al_sym("if"),
-            sexp(al_sym("=="), al_sym("is_maj"), int64_t{0}),
+            sexp(
+              al_sym("or"),
+              sexp(al_sym("=="), al_sym("is_maj"), int64_t{0}),
+              sexp(al_sym(">"), sexp(al_sym("call"), "rt_w1s_max_heap_cap"), int64_t{0})
+            ),
             sexp(al_sym("ret"), int64_t{0})
           ),
           sexp(
