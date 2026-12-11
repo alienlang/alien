@@ -37,8 +37,10 @@
 
   (import result :as res)
   (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
   (import db_mobile.segment :as seg)
   (import db_mobile.search_norm :as sn)
+  (import db_mobile.search_util :as su)
   (import db_mobile.search :as srch)
   (import db_mobile.search_view :as sv)
   (import db_mobile.search_attach :as sa)
@@ -105,228 +107,23 @@
     (del-bytes str))
 
   ;; ---------------------------------------------------------------------------
-  ;; Low-Level Binary, Varint, UTF-8, Lexicographic, and Streaming CRC32C Helpers
+  ;; Low-Level Binary and Varint Helpers (Shared With search_attach / search_util / codec)
   ;; ---------------------------------------------------------------------------
 
-  ;; Exact-int range predicate safe against untrusted BigInt container elements (returns nil instead of trapping).
-  (def- int-in-range-p ((n int) (lo i64) (hi i64)) -> bool (and (>= n lo) (<= n hi)))
   ;; True iff exact-int n lies in unsigned 60-bit range [0, 2^60 - 1].
-  (def- u60-ok-p ((n int)) -> bool (int-in-range-p n 0 (U60-MAX)))
+  (def- u60-ok-p ((n int)) -> bool (su/int-in-range-p n 0 (U60-MAX)))
   ;; True iff exact-int n lies in canonical signed 61-bit range [-2^60, 2^60 - 1].
-  (def- i61-ok-p ((n int)) -> bool (int-in-range-p n (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
-  ;; 8-byte-aligned document-table record stride for `nf` fields (`32` for `nf=1..8`, `40` for `nf=9..16`).
-  (def- doc-stride ((nf i64)) -> i64 (fx+ 24 (fxand (fx+ nf 7) -8)))
-  ;; Number of trailing zero padding bytes to align `n` up to a 4-byte boundary (0..3).
-  (def- pad4-len ((n i64)) -> i64 (fxand (fx- 4 (fxand n 3)) 3))
-  ;; Byte length of one valid UTF-8 code point from its lead byte `b`.
-  (def- utf8-cp-len ((b i64)) -> i64
-    (cond ((fx< b 128) 1) ((fx< b 224) 2) ((fx< b 240) 3) (t 4)))
-  ;; Extract exact n-code-point prefix of valid UTF-8 string `s`, or nil if shorter than n code points.
-  (def- prefix-ncps ((s str) (ncps i64) (pos i64) (n i64)) -> (? str)
-    (cond
-      ((fx<= ncps 0) (sub s 0 pos))
-      ((fx>= pos n) nil)
-      (t (let ((nxt (fx+ pos (utf8-cp-len (char-code-at s pos)))))
-           (if (fx> nxt n) nil (prefix-ncps s (fx- ncps 1) nxt n))))))
-  ;; Decode unsigned 60-bit LE integer at off, returning -1 if top 4 bits are nonzero.
-  (def- read-u60 ((raw str) (off i64)) -> i64
-    (let ((lo (bytes-u32-at raw off)) (hi (bytes-u32-at raw (fx+ off 4))))
-      (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
-  ;; Push signed 61-bit integer in canonical LE two's complement into sb.
-  (def- push-i61! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
-  ;; Decode canonical signed 61-bit two's-complement integer at off; returns (values val ok?).
-  (def- read-i61 ((raw str) (off i64)) -> (values i64 bool)
-    (let* ((lo (bytes-u32-at raw off))
-           (hi (bytes-u32-at raw (fx+ off 4)))
-           (top4 (fxand hi 4026531840)))
-      (cond
-        ((fx= top4 0) (values (fxor lo (fxshl hi 32)) t))
-        ((fx= top4 4026531840)
-         (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
-        (t (values 0 nil)))))
+  (def- i61-ok-p ((n int)) -> bool (su/int-in-range-p n (dbt/DB-I61-MIN) (dbt/DB-I61-MAX)))
+
   ;; Push unsigned LEB128 varint (v >= 0, u60) into sb (100% tail-recursive).
   (def- push-uvarint! ((sb !strbuf) (v i64)) -> !strbuf
     (if (fx< v 128)
       (strbuf-push-byte! sb v)
       (push-uvarint! (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
-  ;; Byte length (1..5) of canonical unsigned LEB128 encoding for u32 value `v`.
-  (def- uvarint-hdr-len ((v i64)) -> i64
-    (cond ((fx< v 128) 1) ((fx< v 16384) 2) ((fx< v 2097152) 3) ((fx< v 268435456) 4) (t 5)))
-
-  ;; Decode canonical unsigned LEB128 varint <= u32 max from raw[off..end); rejects overlong or > 5-byte encodings.
-  (def- read-uvarint-loop ((raw str) (off i64) (end i64) (shift i64) (acc i64)) -> (values i64 i64 bool)
-    (if (or (fx>= off end) (fx> shift 28))
-      (values 0 off nil)
-      (let* ((b (char-code-at raw off))
-             (lo (fxand b 127))
-             (cont (not (fx= (fxand b 128) 0))))
-        (cond
-          ;; Last byte of a 5-byte u32 varint may carry at most 4 bits (<= 15).
-          ((and (fx= shift 28) (or cont (fx> lo 15))) (values 0 off nil))
-          ;; Reject non-canonical trailing 0x00 byte on multi-byte varint.
-          ((and (not cont) (fx> shift 0) (fx= lo 0)) (values 0 off nil))
-          (t (let ((nxt (fxor acc (fxshl lo shift))))
-               (if cont
-                 (read-uvarint-loop raw (fx+ off 1) end (fx+ shift 7) nxt)
-                 (values nxt (fx+ off 1) t))))))))
-
-  ;; Decode canonical unsigned u32 LEB128 varint from raw[off..end).
-  (def- read-uvarint ((raw str) (off i64) (end i64)) -> (values i64 i64 bool)
-    (read-uvarint-loop raw off end 0 0))
 
   ;; Push n zero bytes into sb (100% tail-recursive).
   (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
-
-  ;; True iff every byte in raw[i..end) is 0x00 (100% tail-recursive).
-  (def- all-zero-p ((raw str) (i i64) (end i64)) -> bool
-    (or (fx>= i end) (and (fx= (char-code-at raw i) 0) (all-zero-p raw (fx+ i 1) end))))
-
-  ;; Strict RFC 3629 UTF-8 validation over s[i..end), returning code-point count or -1 if invalid (tail-rec).
-  (def- utf8-count-cps-loop ((s str) (i i64) (end i64) (cps i64)) -> i64
-    (if (fx>= i end)
-      cps
-      (let ((b0 (char-code-at s i)))
-        (cond
-          ((fx<= b0 127) (utf8-count-cps-loop s (fx+ i 1) end (fx+ cps 1)))
-          ((and (fx>= b0 194) (fx<= b0 223) (fx< (fx+ i 1) end))
-           (let ((b1 (char-code-at s (fx+ i 1))))
-             (if (and (fx>= b1 128) (fx<= b1 191))
-               (utf8-count-cps-loop s (fx+ i 2) end (fx+ cps 1))
-               -1)))
-          ((and (fx>= b0 224) (fx<= b0 239) (fx< (fx+ i 2) end))
-           (let ((b1 (char-code-at s (fx+ i 1))) (b2 (char-code-at s (fx+ i 2))))
-             (if (and (fx>= b2 128) (fx<= b2 191)
-                      (cond ((fx= b0 224) (and (fx>= b1 160) (fx<= b1 191)))
-                            ((fx= b0 237) (and (fx>= b1 128) (fx<= b1 159)))
-                            (t (and (fx>= b1 128) (fx<= b1 191)))))
-               (utf8-count-cps-loop s (fx+ i 3) end (fx+ cps 1))
-               -1)))
-          ((and (fx>= b0 240) (fx<= b0 244) (fx< (fx+ i 3) end))
-           (let ((b1 (char-code-at s (fx+ i 1)))
-                 (b2 (char-code-at s (fx+ i 2)))
-                 (b3 (char-code-at s (fx+ i 3))))
-             (if (and (fx>= b2 128) (fx<= b2 191) (fx>= b3 128) (fx<= b3 191)
-                      (cond ((fx= b0 240) (and (fx>= b1 144) (fx<= b1 191)))
-                            ((fx= b0 244) (and (fx>= b1 128) (fx<= b1 143)))
-                            (t (and (fx>= b1 128) (fx<= b1 191)))))
-               (utf8-count-cps-loop s (fx+ i 4) end (fx+ cps 1))
-               -1)))
-          (t -1)))))
-
-  ;; Byte-lexicographic comparison of two strings (-1, 0, +1; 100% tail-recursive).
-  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
-    (cond
-      ((and (fx>= i na) (fx>= i nb)) 0)
-      ((fx>= i na) -1)
-      ((fx>= i nb) 1)
-      (t (let ((ba (char-code-at a i)) (bb (char-code-at b i)))
-           (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
-
-  ;; Byte-lexicographic comparison of a and b (-1, 0, +1).
-  (def- str-cmp ((a str) (b str)) -> i64 (str-cmp-loop a b 0 (len a) (len b)))
-
-  ;; Zero-allocation byte-lexicographic comparison of slice raw[off..off+n) against string key (-1, 0, +1).
-  (def- slice-cmp-str-loop ((raw str) (off i64) (n i64) (key str) (nk i64) (i i64)) -> i64
-    (cond
-      ((and (fx>= i n) (fx>= i nk)) 0)
-      ((fx>= i n) -1)
-      ((fx>= i nk) 1)
-      (t (let ((ba (char-code-at raw (fx+ off i))) (bb (char-code-at key i)))
-           (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (slice-cmp-str-loop raw off n key nk (fx+ i 1))))))))
-
-  ;; Zero-allocation check whether slice raw[off..off+n) starts with prefix pref.
-  (def- slice-has-prefix-loop ((raw str) (off i64) (n i64) (pref str) (np i64) (i i64)) -> bool
-    (cond
-      ((fx>= i np) t)
-      ((fx>= i n) nil)
-      ((not (fx= (char-code-at raw (fx+ off i)) (char-code-at pref i))) nil)
-      (t (slice-has-prefix-loop raw off n pref np (fx+ i 1)))))
-
-  ;; True iff string s starts with prefix pref.
-  (def- str-has-prefix-p ((s str) (pref str)) -> bool
-    (let ((np (len pref))) (if (fx< (len s) np) nil (slice-has-prefix-loop s 0 (len s) pref np 0))))
-
-  ;; Exact shared-prefix byte length between strings a and b (100% tail-recursive).
-  (def- common-prefix-len ((a str) (b str) (i i64) (lim i64)) -> i64
-    (cond
-      ((fx>= i lim) i)
-      ((not (fx= (char-code-at a i) (char-code-at b i))) i)
-      (t (common-prefix-len a b (fx+ i 1) lim))))
-
-  ;; Reverse-append `rev` onto `tail` for tail-recursive string merge sort.
-  (def- rev-app-str ((rev (list str)) (tail (list str))) -> (list str)
-    (if (null rev) tail (rev-app-str (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two sorted string lists in byte-lexicographic order (100% tail-recursive).
-  (def- merge-str ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
-    (cond
-      ((null a) (rev-app-str acc b))
-      ((null b) (rev-app-str acc a))
-      ((fx<= (str-cmp (car a) (car b)) 0) (merge-str (cdr a) b (cons (car a) acc)))
-      (t (merge-str a (cdr b) (cons (car b) acc)))))
-
-  ;; Wrap each string in `xs` into a singleton sorted run (100% tail-recursive).
-  (def- str-to-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
-    (if (null xs) (reverse acc) (str-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Pairwise-merge adjacent sorted string runs (100% tail-recursive).
-  (def- str-merge-pairs ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (str-merge-pairs (cdr (cdr runs)) (cons (merge-str (car runs) (car (cdr runs)) nil) acc)))))
-  ;; Iteratively merge string runs until <= 1 sorted list remains (100% tail-recursive).
-  (def- str-sort-runs ((runs (list (list str)))) -> (list str)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (str-sort-runs (str-merge-pairs runs nil)))))
-  ;; Sort a list of strings in byte-lexicographic order (O(n log n), 100% tail-recursive).
-  (def- sort-strs ((xs (list str))) -> (list str) (str-sort-runs (str-to-runs xs nil)))
-  ;; GF(2) 32x32 matrix-vector product over reflected Castagnoli CRC32C polynomials (tail-rec).
-  (def- gf2-mat-vec ((mat (vec i64)) (v i64) (i i64) (acc i64)) -> i64
-    (if (fx= v 0)
-      acc
-      (gf2-mat-vec mat (fxshr v 1) (fx+ i 1)
-                   (if (fx= (fxand v 1) 1) (fxxor acc (vec-ref mat i)) acc))))
-  ;; Fill row `i` of GF(2) squared matrix `mat * mat` (100% tail-recursive).
-  (def- gf2-mat-sq-loop ((mat (vec i64)) (i i64) (out (!vec i64))) -> (vec i64)
-    (if (fx>= i 32)
-      out
-      (gf2-mat-sq-loop mat (fx+ i 1) (vec-set out i (gf2-mat-vec mat (vec-ref mat i) 0 0)))))
-  ;; Square a 32x32 GF(2) bit-matrix (100% tail-recursive).
-  (def- gf2-mat-sq ((mat (vec i64))) -> (vec i64) (gf2-mat-sq-loop mat 0 (vec-make 32 0)))
-  ;; Initialize shifted-identity rows 1..31 of the Castagnoli GF(2) shift matrix (tail-rec).
-  (def- gf2-init-odd-loop ((i i64) (out (!vec i64))) -> (vec i64)
-    (if (fx>= i 32)
-      out
-      (gf2-init-odd-loop (fx+ i 1) (vec-set out i (fxshl 1 (fx- i 1))))))
-
-  ;; Repeated-squaring loop advancing Castagnoli CRC1 by `len2` zero bytes over GF(2) (tail-rec).
-  (def- crc32c-combine-loop ((crc1 i64) (len2 i64) (odd (vec i64))) -> i64
-    (if (fx<= len2 0)
-      crc1
-      (let* ((even (gf2-mat-sq odd))
-             (c1 (if (fx= (fxand len2 1) 1) (gf2-mat-vec even crc1 0 0) crc1))
-             (l1 (fxshr len2 1)))
-        (if (fx<= l1 0)
-          c1
-          (let* ((odd2 (gf2-mat-sq even))
-                 (c2 (if (fx= (fxand l1 1) 1) (gf2-mat-vec odd2 c1 0 0) c1)))
-            (crc32c-combine-loop c2 (fxshr l1 1) odd2))))))
-
-  ;; Combine Castagnoli CRC32C(A) and CRC32C(B) where len(B) == len2, bit-exact with bytes-crc32c(A || B).
-  (def- crc32c-combine ((crc1 i64) (crc2 i64) (len2 i64)) -> i64
-    (if (fx<= len2 0)
-      (fxand crc1 4294967295)
-      (let* ((odd0 (gf2-init-odd-loop 1 (vec-set (vec-make 32 0) 0 2197175160)))
-             (even0 (gf2-mat-sq odd0))
-             (odd1 (gf2-mat-sq even0)))
-        (fxand (fxxor (crc32c-combine-loop (fxand crc1 4294967295) len2 odd1) (fxand crc2 4294967295))
-               4294967295))))
 
   ;; Count 1-bits in an 8-bit integer b (0..255).
   (def- popcount8 ((b i64)) -> i64
@@ -358,7 +155,7 @@
   (def- norms-ok-p ((norms (vec i64)) (i i64) (nf i64)) -> bool
     (if (fx>= i nf)
       t
-      (and (int-in-range-p (vec-ref norms i) 0 255) (norms-ok-p norms (fx+ i 1) nf))))
+      (and (su/int-in-range-p (vec-ref norms i) 0 255) (norms-ok-p norms (fx+ i 1) nf))))
 
   ;; Preflight-validate sorted document table before allocating !strbuf (100% tail-recursive).
   (def- doc-table-ok-p ((dvec (vec srch/DocEntry)) (ord i64) (nd i64) (nf i64) (rk-has bool)
@@ -374,11 +171,11 @@
         (if (or (not (i61-ok-p pk))
                 (and has-prev (fx<= (fx+ pk 0) prev-pk))
                 (and hr (not rk-has))
-                (and (not hr) (not (int-in-range-p rv 0 0)))
+                (and (not hr) (not (su/int-in-range-p rv 0 0)))
                 (not (i61-ok-p rv))
                 (not (fx= (vec-len norms) nf))
                 (not (norms-ok-p norms 0 nf))
-                (not (int-in-range-p dsum (sum-decoded-norms norms 0 nf 0) (sum-decoded-norms norms 0 nf 0))))
+                (not (su/int-in-range-p dsum (sum-decoded-norms norms 0 nf 0) (sum-decoded-norms norms 0 nf 0))))
           nil
           (doc-table-ok-p dvec (fx+ ord 1) nd nf rk-has t (fx+ pk 0))))))
 
@@ -393,10 +190,10 @@
       sb
       (let* ((de (vec-ref dvec ord))
              (hr (srch/docentry-has-rank de))
-             ((sb1 !strbuf) (push-i61! sb (srch/docentry-pk de)))
+             ((sb1 !strbuf) (cd/push-i61! sb (srch/docentry-pk de)))
              ((sb2 !strbuf) (push-zeros! (strbuf-push-byte! sb1 (if hr 1 0)) 3))
              ((sb3 !strbuf) (strbuf-push-u32! sb2 (srch/docentry-decoded-sum de)))
-             ((sb4 !strbuf) (push-i61! sb3 (if hr (srch/docentry-rank-val de) 0)))
+             ((sb4 !strbuf) (cd/push-i61! sb3 (if hr (srch/docentry-rank-val de) 0)))
              ((sb5 !strbuf) (push-zeros! (push-norms! (srch/docentry-norm-bytes de) 0 nf sb4) pad-n)))
         (encode-doc-table! dvec (fx+ ord 1) nd nf pad-n sb5))))
 
@@ -406,8 +203,8 @@
       t
       (let* ((tf (vec-ref tfs f))
              (bit (not (fx= (fxand fmask (fxshl 1 f)) 0))))
-        (if (or (and bit (not (int-in-range-p tf 1 (ADMF-MAX-TF))))
-                (and (not bit) (not (int-in-range-p tf 0 0))))
+        (if (or (and bit (not (su/int-in-range-p tf 1 (ADMF-MAX-TF))))
+                (and (not bit) (not (su/int-in-range-p tf 0 0))))
           nil
           (posting-tfs-ok-p tfs fmask (fx+ f 1) nf)))))
 
@@ -420,9 +217,9 @@
              (ord (srch/posting-ord p))
              (fm (srch/posting-fmask p))
              (tfs (srch/posting-tfs p)))
-        (if (or (not (int-in-range-p ord 0 (fx- nd 1)))
+        (if (or (not (su/int-in-range-p ord 0 (fx- nd 1)))
                 (and has-prev (fx<= (fx+ ord 0) prev-ord))
-                (not (int-in-range-p fm 1 max-mask))
+                (not (su/int-in-range-p fm 1 max-mask))
                 (not (fx= (vec-len tfs) nf))
                 (not (posting-tfs-ok-p tfs (fx+ fm 0) 0 nf)))
           nil
@@ -438,8 +235,8 @@
              (pv (vec-ref pvec ti))
              (df (vec-len pv)))
         (if (or (fx<= tlen 0) (fx> tlen (ADMF-MAX-TERM-BYTES))
-                (fx< (utf8-count-cps-loop tm 0 tlen 0) 1)
-                (and has-prev (fx<= (str-cmp tm prev-tm) 0))
+                (fx< (sa/utf8-count-cps tm tlen) 1)
+                (and has-prev (fx<= (su/str-cmp tm prev-tm) 0))
                 (fx<= df 0) (fx> df nd)
                 (not (term-postings-ok-p pv 0 df nd nf max-mask nil 0)))
           nil
@@ -485,7 +282,7 @@
           (let* ((blk-off (strbuf-len tb-sb))
                  (rem (fx- nt ti))
                  (ecnt (if (fx< rem (ADMF-BLOCK-SIZE)) rem (ADMF-BLOCK-SIZE)))
-                 (hdr-d (uvarint-hdr-len tlen))
+                 (hdr-d (sa/uvarint-hdr-len tlen))
                  ((bi1 !strbuf) (push-zeros!
                                   (strbuf-push-byte!
                                     (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! bi-sb blk-off) tlen) hdr-d)
@@ -495,37 +292,11 @@
                  ((tb2 !strbuf) (push-uvarint! (push-uvarint! (push-uvarint! tb1 df) post-off) post-len)))
             (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi1 po-sb1))
           (let* ((lim (if (fx< (len prev-tm) tlen) (len prev-tm) tlen))
-                 (sh (common-prefix-len prev-tm tm 0 lim))
+                 (sh (sa/common-prefix-len prev-tm tm 0 lim))
                  (slen (fx- tlen sh))
                  ((tb1 !strbuf) (strbuf-push-str! (push-uvarint! (push-uvarint! tb-sb sh) slen) (sub tm sh tlen)))
                  ((tb2 !strbuf) (push-uvarint! (push-uvarint! (push-uvarint! tb1 df) post-off) post-len)))
             (encode-terms-and-postings! tvec pvec (fx+ ti 1) nt nf tm tb2 bi-sb po-sb1))))))
-
-  ;; Compare two DocEntries directly on raw ADMF doc-table bytes by static rank + PK asc (-1, 0, +1).
-  (def- cmp-raw-docs ((raw str) (doc-base i64) (stride i64) (rk-has bool) (rk-desc bool)
-                      (ord-a i64) (ord-b i64)) -> i64
-    (let* ((oa (fx+ doc-base (fx* ord-a stride)))
-           (ob (fx+ doc-base (fx* ord-b stride)))
-           (c (if rk-has
-                (let ((ha (fx= (char-code-at raw (fx+ oa 8)) 1))
-                      (hb (fx= (char-code-at raw (fx+ ob 8)) 1)))
-                  (cond
-                    ((and (not ha) (not hb)) 0)
-                    ((not ha) 1)
-                    ((not hb) -1)
-                    (t (bind (ra _) (read-i61 raw (fx+ oa 16))
-                         (bind (rb _) (read-i61 raw (fx+ ob 16))
-                           (cond
-                             ((fx= ra rb) 0)
-                             (rk-desc (if (fx> ra rb) -1 1))
-                             (t (if (fx< ra rb) -1 1))))))))
-                (let ((sa (bytes-u32-at raw (fx+ oa 12))) (sb (bytes-u32-at raw (fx+ ob 12))))
-                  (cond ((fx< sa sb) -1) ((fx> sa sb) 1) (t 0))))))
-      (cond
-        ((not (fx= c 0)) c)
-        ((fx< ord-a ord-b) -1)
-        ((fx> ord-a ord-b) 1)
-        (t 0))))
 
   ;; Push validated strictly ascending ordinals as delta-varints into sb (100% tail-recursive).
   (def- push-delta-ords! ((ords (list i64)) (has-prev bool) (prev i64) (sb !strbuf)) -> !strbuf
@@ -562,10 +333,10 @@
 
   ;; Zero-pad byte string `s` to a 4-byte boundary (returns `s` unchanged if already aligned).
   (def- pad4-str ((s str)) -> str
-    (let ((p (pad4-len (len s))))
+    (let ((p (sa/pad4-len (len s))))
       (if (fx= p 0) s (strbuf-to-str (push-zeros! (strbuf-push-str! (strbuf-new (fx+ (len s) p)) s) p)))))
 
-  ;; Assemble `ADMF` v1 88-byte header, streaming GF(2) Castagnoli CRC32C, and final flat byte buffer.
+  ;; Assemble `ADMF` v1 88-byte header, incremental Castagnoli CRC32C, and final flat byte buffer.
   (def- finish-admf-bytes ((tid i64) (dver i64) (sid i64) (nf i64) (flags i64) (nd i64) (nt i64) (nb i64)
                            (np12 i64) (s-doc str) (s-tb str) (s-bi str) (s-po str) (s-pi str) (s-pd str))
       -> (res/Result str SearchSegErr)
@@ -589,13 +360,10 @@
                ((h4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! h3 0) total) tid)
                                                dver))
                (hdr (strbuf-to-str (strbuf-push-u64! h4 sid)))
-               (c1 (crc32c-combine (bytes-crc32c hdr 0 (ADMF-HEADER-BYTES))
-                                   (bytes-crc32c s-doc 0 (len s-doc)) (len s-doc)))
-               (c2 (crc32c-combine c1 (bytes-crc32c s-tb 0 (len s-tb)) (len s-tb)))
-               (c3 (crc32c-combine c2 (bytes-crc32c s-bi 0 (len s-bi)) (len s-bi)))
-               (c4 (crc32c-combine c3 (bytes-crc32c s-po 0 (len s-po)) (len s-po)))
-               (c5 (crc32c-combine c4 (bytes-crc32c s-pi 0 (len s-pi)) (len s-pi)))
-               (crc (crc32c-combine c5 (bytes-crc32c s-pd 0 (len s-pd)) (len s-pd)))
+               (c1 (crc32c-str (crc32c-str 0 hdr 0 (ADMF-HEADER-BYTES)) s-doc 0 (len s-doc)))
+               (c2 (crc32c-str (crc32c-str c1 s-tb 0 (len s-tb)) s-bi 0 (len s-bi)))
+               (c3 (crc32c-str (crc32c-str c2 s-po 0 (len s-po)) s-pi 0 (len s-pi)))
+               (crc (crc32c-str c3 s-pd 0 (len s-pd)))
                ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) s-doc))
                ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! o1 s-tb) s-bi)
                                                                  s-po)
@@ -613,7 +381,7 @@
             (res/Ok (ext-bytes-to-str raw 0 n)))
           (let* ((tid (srch/searchdef-tid sd)) (dver (srch/searchdef-def-version sd))
                  (sid (srch/searchseg-seg-id sg)) (nf (vec-len (srch/searchdef-fields sd)))
-                 (stride (doc-stride nf)) (rk (srch/searchdef-rank sd))
+                 (stride (sa/doc-stride nf)) (rk (srch/searchdef-rank sd))
                  (rk-has (srch/staticrankspec-has-col rk)) (rk-desc (and rk-has (srch/staticrankspec-desc rk)))
                  (flags (fxor (if rk-has 1 0) (if rk-desc 2 0)))
                  (cs (srch/searchseg-compact sg)))
@@ -627,7 +395,7 @@
                                              (equal rk-desc (sv/compactseg-rk-desc cs)))))))
                 (cond
                   ((or (not (fx= (sv/compactseg-nf cs) nf)) (not (u60-ok-p tid)) (not (u60-ok-p dver))
-                       (not (int-in-range-p sid 1 (U60-MAX))) (fx< nd 1) (fx> nd (ADMF-MAX-DOCS))
+                       (not (su/int-in-range-p sid 1 (U60-MAX))) (fx< nd 1) (fx> nd (ADMF-MAX-DOCS))
                        (fx> nt (ADMF-MAX-TERMS)) (fx> np12 (ADMF-MAX-PREF12))
                        (and (fx= nt 0) (not (fx= np12 0))) (and (fx> nt 0) (fx= np12 0)))
                    (res/Err (sa/SsegBadArg)))
@@ -642,9 +410,9 @@
                      (tvec (srch/searchseg-terms sg)) (pvec (srch/searchseg-postings sg)) (nt (vec-len tvec))
                      (nb (if (fx= nt 0) 0 (fx/ (fx+ nt (fx- (ADMF-BLOCK-SIZE) 1)) (ADMF-BLOCK-SIZE))))
                      (pm (srch/searchseg-pref12-postings sg)) (tm (srch/searchseg-pref12-top200 sg))
-                     (pks (sort-strs (map-keys pm))) (np12 (len pks)) (max-mask (fx- (fxshl 1 nf) 1)))
+                     (pks (su/sort-strs (map-keys pm))) (np12 (len pks)) (max-mask (fx- (fxshl 1 nf) 1)))
                 (cond
-                  ((or (not (u60-ok-p tid)) (not (u60-ok-p dver)) (not (int-in-range-p sid 1 (U60-MAX)))
+                  ((or (not (u60-ok-p tid)) (not (u60-ok-p dver)) (not (su/int-in-range-p sid 1 (U60-MAX)))
                        (fx< nd 1) (fx> nd (ADMF-MAX-DOCS)) (not (fx= nt (vec-len pvec)))
                        (fx> nt (ADMF-MAX-TERMS)) (fx> np12 (ADMF-MAX-PREF12))
                        (and (fx= nt 0) (not (fx= np12 0))) (and (fx> nt 0) (fx= np12 0)))
@@ -748,7 +516,7 @@
 
   ;; Verify every key in del-m is an exact-int in [0, nd) (100% tail-recursive).
   (def- del-keys-valid-p ((ks (list i64)) (nd i64)) -> bool
-    (or (null ks) (and (int-in-range-p (car ks) 0 (fx- nd 1)) (del-keys-valid-p (cdr ks) nd))))
+    (or (null ks) (and (su/int-in-range-p (car ks) 0 (fx- nd 1)) (del-keys-valid-p (cdr ks) nd))))
 
   ;; Preflight-validate sorted per-term delete adjustments (adj exact-int in [1, dcnt]; tail-rec).
   (def- del-adjs-ok-p ((ks (list str)) (adj-m (map str i64)) (dcnt i64)) -> bool
@@ -758,8 +526,8 @@
              (tlen (len tm))
              (adj (get adj-m tm)))
         (if (or (fx< tlen 1) (fx> tlen (ADMF-MAX-TERM-BYTES))
-                (fx< (utf8-count-cps-loop tm 0 tlen 0) 1)
-                (not (int-in-range-p adj 1 dcnt)))
+                (fx< (sa/utf8-count-cps tm tlen) 1)
+                (not (su/int-in-range-p adj 1 dcnt)))
           nil
           (del-adjs-ok-p (cdr ks) adj-m dcnt)))))
 
@@ -769,7 +537,7 @@
     (if (fx>= i df)
       (values t acc)
       (let ((o (srch/posting-ord (vec-ref pv i))))
-        (if (or (not (int-in-range-p o 0 (fx- nd 1))) (and has-prev (fx<= o prev)))
+        (if (or (not (su/int-in-range-p o 0 (fx- nd 1))) (and has-prev (fx<= o prev)))
           (values nil 0)
           (count-del-pvec pv (fx+ i 1) df nd del-m t o (if (has del-m o) (fx+ acc 1) acc))))))
 
@@ -780,7 +548,7 @@
     (if (fx>= ti nt)
       (fx= seen (len (map-keys adj-m)))
       (let* ((tm (vec-ref tvec ti)) (pv (vec-ref pvec ti)))
-        (if (or (fx<= (len tm) 0) (and has-prev (fx<= (str-cmp tm prev-tm) 0)))
+        (if (or (fx<= (len tm) 0) (and has-prev (fx<= (su/str-cmp tm prev-tm) 0)))
           nil
           (bind (pok dc) (count-del-pvec pv 0 (vec-len pv) nd del-m nil 0 0)
             (let* ((has-a (has adj-m tm))
@@ -847,12 +615,12 @@
              (sid (srch/searchseg-seg-id sg)) (nd (srch/searchseg-doc-count sg))
              (del-m (srch/searchseg-deleted sg)) (adj-m (srch/searchseg-term-del-adj sg))
              (bbytes (fx/ (fx+ nd 7) 8)))
-        (if (or (not (u60-ok-p tid)) (not (u60-ok-p dver)) (not (int-in-range-p sid 1 (U60-MAX)))
+        (if (or (not (u60-ok-p tid)) (not (u60-ok-p dver)) (not (su/int-in-range-p sid 1 (U60-MAX)))
                 (fx< nd 1) (fx> nd (ADMF-MAX-DOCS))
                 (not (del-keys-valid-p (map-keys del-m) nd)))
           (res/Err (sa/SsegBadDel))
           (bind (dcnt s-bm) (encode-bitmap! del-m 0 bbytes nd 0 (strbuf-new bbytes))
-            (let* ((raw-aks (map-keys adj-m)) (acnt (len raw-aks)) (aks (sort-strs raw-aks)))
+            (let* ((raw-aks (map-keys adj-m)) (acnt (len raw-aks)) (aks (su/sort-strs raw-aks)))
               (if (or (and (fx= dcnt 0) (fx> acnt 0)) (fx> acnt (ADMF-MAX-TERMS))
                       (not (del-adjs-ok-p aks adj-m dcnt))
                       (not (del-adjs-complete-p sg nd del-m adj-m dcnt aks)))
@@ -868,9 +636,8 @@
                                                            (fx+ sid 0)))
                            ((h2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! h1 nd) dcnt) acnt))
                            (hdr (strbuf-to-str (strbuf-push-u32! h2 total)))
-                           (c1 (crc32c-combine (bytes-crc32c hdr 0 (ADMD-HEADER-BYTES))
-                                               (bytes-crc32c s-bm 0 (len s-bm)) (len s-bm)))
-                           (crc (crc32c-combine c1 (bytes-crc32c s-adj 0 (len s-adj)) (len s-adj)))
+                           (crc (crc32c-str (crc32c-str (crc32c-str 0 hdr 0 (ADMD-HEADER-BYTES)) s-bm 0 (len s-bm))
+                                            s-adj 0 (len s-adj)))
                            ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) s-bm)))
                       (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! o1 s-adj) crc)))))))))))))
 
@@ -900,12 +667,6 @@
       out
       (fill-dt-vec dtmap (fx+ ord 1) nd (vec-set out ord (if (has dtmap ord) (get dtmap ord) nil)))))
 
-  ;; Compute field bitmask for TF vector tfs[f..nf) (100% tail-recursive).
-  (def- tfs-fmask-loop ((tfs (vec i64)) (f i64) (nf i64) (acc i64)) -> i64
-    (if (fx>= f nf)
-      acc
-      (tfs-fmask-loop tfs (fx+ f 1) nf (if (fx> (vec-ref tfs f) 0) (fxor acc (fxshl 1 f)) acc))))
-
   ;; Materialize one term's postings from ordinal list into (vec Posting), updating dtmap (tail-rec).
   (def- mat-term-ords-loop ((v SearchSegView) (ti TermInfo) (tm str) (ords (list i64)) (i i64) (nf i64)
                             (pv (!vec srch/Posting)) (dtmap (map i64 (list str))))
@@ -915,7 +676,7 @@
       (let* ((ord (car ords))
              (tfs0 (search-seg-view-posting-tfs v ti ord))
              (tfs (if (null tfs0) (vec-make nf 0) tfs0))
-             (fm (tfs-fmask-loop tfs 0 nf 0))
+             (fm (su/tfs-fmask tfs 0 nf 0))
              (old-ts (if (has dtmap ord) (get dtmap ord) nil)))
         (mat-term-ords-loop v ti tm (cdr ords) (fx+ i 1) nf
                             (vec-set pv i (srch/make-posting ord fm tfs))
@@ -953,7 +714,7 @@
   ;; Materialize a validated SearchSegView (+ optional SearchDelRec) into an in-memory SearchSeg.
   (def search-seg-materialize ((v SearchSegView) (seg-id i64) (dr (? SearchDelRec)))
       -> (res/Result srch/SearchSeg SearchSegErr)
-    (if (or (not (int-in-range-p seg-id 1 (U60-MAX))) (not (fx= seg-id (sa/searchsegview-seg-id v))))
+    (if (or (not (su/int-in-range-p seg-id 1 (U60-MAX))) (not (fx= seg-id (sa/searchsegview-seg-id v))))
       (res/Err (sa/SsegBadArg))
       (let ((del-ok (if (null dr) t (match (search-seg-attach-del v dr) ((res/Err _) nil) ((res/Ok _) t)))))
         (if (not del-ok)
