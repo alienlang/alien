@@ -52,26 +52,23 @@
              ((o2 !u8-vec) (u8-vec-swizzle4 o1 off o1 off 1546 cnt)))
         (rgba-u8! src (fx+ i cnt) n o2))))
 
-  ;; Combines deferred subtract-green inverse with direct R1 u8-vec-set-u32 RGBA output packing (2x sequential stores).
+  ;; Combines deferred subtract-green inverse with RGBA swizzle via L1-chunked R4 SIMD (swizzle4 + AVX2/NEON byte-op add).
+  ;; 2145 = 1 | (4<<3) | (1<<6) | (4<<9) broadcasts [G, 0, G, 0]; 1546 swizzles [B, G, R, A] -> [R, G, B, A].
+  (def- rgba-green-u8-go! ((src i32-vec) (i i64) (n i64) (scr !u8-vec) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((rem (fx- n i))
+             (cnt (if (fx> rem 4096) 4096 rem))
+             (off (fxshl i 2))
+             ((o1 !u8-vec) (copy-i32-u8! src i (fx+ i cnt) out off))
+             ((s1 !u8-vec) (u8-vec-swizzle4 scr 0 o1 off 2145 cnt))
+             ((o2 !u8-vec) (u8-vec-swizzle4 o1 off o1 off 1546 cnt))
+             ((o3 !u8-vec) (u8-vec-byte-op 0 o2 off o2 off s1 0 (fxshl cnt 2))))
+        (rgba-green-u8-go! src (fx+ i cnt) n s1 o3))))
+
+  ;; Entrypoint for R4 SIMD deferred subtract-green + BGRA->RGBA output packing (allocates one 16 KiB L1 scratch).
   (def- rgba-green-u8! ((src i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (cond
-      ((fx<= (fx+ i 2) n)
-       (let* ((o (fxshl i 2))
-              (v0 (i32-vec-ref src i)) (g0 (fxand (fxshr v0 8) 255))
-              (rb0 (fxand (fx+ (fxand v0 16711935) (fxor (fxshl g0 16) g0)) 16711935))
-              (p0 (fxor (fxand v0 4278255360) (fxor (fxshr rb0 16) (fxshl (fxand rb0 255) 16))))
-              ((o1 !u8-vec) (u8-vec-set-u32 out o p0))
-              (v1 (i32-vec-ref src (fx+ i 1))) (g1 (fxand (fxshr v1 8) 255))
-              (rb1 (fxand (fx+ (fxand v1 16711935) (fxor (fxshl g1 16) g1)) 16711935))
-              (p1 (fxor (fxand v1 4278255360) (fxor (fxshr rb1 16) (fxshl (fxand rb1 255) 16)))))
-         (rgba-green-u8! src (fx+ i 2) n (u8-vec-set-u32 o1 (fx+ o 4) p1))))
-      ((fx< i n)
-       (let* ((v (i32-vec-ref src i))
-              (g (fxand (fxshr v 8) 255))
-              (rb (fxand (fx+ (fxand v 16711935) (fxor (fxshl g 16) g)) 16711935))
-              (pixel (fxor (fxand v 4278255360) (fxor (fxshr rb 16) (fxshl (fxand rb 255) 16)))))
-         (rgba-green-u8! src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) pixel))))
-      (t out)))
+    (rgba-green-u8-go! src i n (u8-vec-make 16384 0) out))
 
   ;; Pre-swizzles a 256-entry ARGB palette into little-endian RGBA u32 words (stored in i64-vec for zero s32 overhead).
   (def- swizzle-pal-rgba ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
