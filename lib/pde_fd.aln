@@ -226,38 +226,45 @@
              (e (f64+ vi (f64* w (f64+ (f64+ (f64* lo vprev) (f64* di vi)) (f64* up vnext))))))
         (rhs-pass (f64-vec-set buf (fx+ wk i) e) lo di up w wk (fx+ i 1) m vi vnext))))
 
-  ;; One projected Gauss-Seidel/SOR sweep in place with unpacked constants and register-carried neighbors; branching
-  ;; on early exercise (obi > cand) breaks the divsd carry chain across in-the-money nodes while remaining bit-exact.
-  (def- psor-sweep-loop ((buf !f64-vec) (sub f64) (sup f64) (diag f64) (omega f64)
+  ;; One projected Gauss-Seidel/SOR sweep in place with unpacked constants and register-carried neighbors.
+  ;; Deep in-the-money nodes already locked to the obstacle (vi == obi and lhs < diag_cut * obi) bypass the
+  ;; 14-cycle divsd and store completely while breaking the vprev carry chain; remaining nodes keep separate
+  ;; tail branches on (obi > cand) plus branchless maxsd error tracking (NaN propagates via vprev to exit).
+  (def- psor-sweep-loop ((buf !f64-vec) (sub f64) (sup f64) (diag f64) (omega f64) (diag-cut f64)
                          (ob i64) (wk i64) (i i64) (m i64) (vprev f64) (vi f64) (err f64)) -> !f64-vec
     (if (fx>= i m)
-      (f64-vec-set buf (fx+ wk m) err)
+      (f64-vec-set buf (fx+ wk m) (if (f64= vprev vprev) err vprev))
       (let* ((vnext (f64-vec-ref buf (fx+ i 1)))
-             (gs (f64/ (f64- (f64- (f64-vec-ref buf (fx+ wk i)) (f64* sub vprev)) (f64* sup vnext)) diag))
-             (cand (f64+ vi (f64* omega (f64- gs vi))))
+             (lhs (f64- (f64- (f64-vec-ref buf (fx+ wk i)) (f64* sub vprev)) (f64* sup vnext)))
              (obi (f64-vec-ref buf (fx+ ob i))))
-        (if (f64> obi cand)
-          (let* ((dv (f64- obi vi))
-                 (d (if (f64< dv 0.0) (f64- 0.0 dv) dv))
-                 (err1 (if (or (f64> d err) (not (f64= d d))) d err)))
-            (psor-sweep-loop (f64-vec-set buf i obi) sub sup diag omega ob wk (fx+ i 1) m obi vnext err1))
-          (let* ((dv (f64- cand vi))
-                 (d (if (f64< dv 0.0) (f64- 0.0 dv) dv))
-                 (err1 (if (or (f64> d err) (not (f64= d d))) d err)))
-            (psor-sweep-loop (f64-vec-set buf i cand) sub sup diag omega ob wk (fx+ i 1) m cand vnext err1))))))
+        (if (and (f64= vi obi) (f64> obi 0.0) (f64< obi 1.0e150) (f64< lhs (f64* diag-cut obi)))
+          (psor-sweep-loop buf sub sup diag omega diag-cut ob wk (fx+ i 1) m obi vnext err)
+          (let* ((gs (f64/ lhs diag))
+                 (cand (f64+ vi (f64* omega (f64- gs vi)))))
+            (if (f64> obi cand)
+              (let* ((dv (f64- obi vi))
+                     (ndv (f64- 0.0 dv))
+                     (d (if (f64> dv ndv) dv ndv))
+                     (err1 (if (f64> d err) d err)))
+                (psor-sweep-loop (f64-vec-set buf i obi) sub sup diag omega diag-cut ob wk (fx+ i 1) m obi vnext err1))
+              (let* ((dv (f64- cand vi))
+                     (ndv (f64- 0.0 dv))
+                     (d (if (f64> dv ndv) dv ndv))
+                     (err1 (if (f64> d err) d err)))
+                (psor-sweep-loop (f64-vec-set buf i cand) sub sup diag omega diag-cut ob wk (fx+ i 1) m cand vnext err1))))))))
 
   ;; Repeats PSOR sweeps until the largest change is at most tol and stores the sweeps used in slot err-slot, or -1
   ;; when a sweep produces NaN, exceeds 1,000 sweeps or exhausts budget.
-  (def- psor-solve ((buf !f64-vec) (sub f64) (sup f64) (diag f64) (omega f64) (tol f64)
+  (def- psor-solve ((buf !f64-vec) (sub f64) (sup f64) (diag f64) (omega f64) (diag-cut f64) (tol f64)
                     (ob i64) (wk i64) (err-slot i64) (m i64) (b0 f64) (n i64) (budget i64)) -> !f64-vec
     (let* ((v1 (f64-vec-ref buf 1))
-           ((b2 !f64-vec) (psor-sweep-loop buf sub sup diag omega ob wk 1 m b0 v1 0.0))
+           ((b2 !f64-vec) (psor-sweep-loop buf sub sup diag omega diag-cut ob wk 1 m b0 v1 0.0))
            (err (f64-vec-ref b2 err-slot)))
       (cond
         ((not (f64= err err)) (f64-vec-set b2 err-slot -1.0))
         ((not (f64> err tol)) (f64-vec-set b2 err-slot (f64 (fx+ n 1))))
         ((or (fx>= (fx+ n 1) budget) (fx>= n 1000)) (f64-vec-set b2 err-slot -1.0))
-        (t (psor-solve b2 sub sup diag omega tol ob wk err-slot m b0 (fx+ n 1) budget)))))
+        (t (psor-solve b2 sub sup diag omega diag-cut tol ob wk err-slot m b0 (fx+ n 1) budget)))))
 
   ;; One projected step ending at tau: fixed right-hand side, new boundary values, then PSOR.
   (def- psor-step ((buf !f64-vec) (sp Spec) (st Step) (s0 f64) (sm f64) (tau f64) (budget i64)) -> !f64-vec
@@ -268,8 +275,11 @@
            (v0 (f64-vec-ref buf 0)) (v1 (f64-vec-ref buf 1))
            ((b1 !f64-vec) (rhs-pass buf (spec-lo sp) (spec-di sp) (spec-up sp) (step-w st) wk 1 m v0 v1))
            (b0 (left-value sp s0 tau))
-           ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 0 b0) m (right-value sp sm tau))))
-      (psor-solve b2 (step-sub st) (step-sup st) (step-diag st) (step-omega st) (spec-tol sp) ob wk err-slot m b0 0 budget)))
+           ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 0 b0) m (right-value sp sm tau)))
+           (diag (step-diag st)) (omega (step-omega st))
+           (diag-cut (if (and (f64> diag 0.0) (f64< diag 1.0e150) (not (f64< omega 1.0)))
+                       (f64* diag 0.999999999999) (f64/ 0.0 0.0))))
+      (psor-solve b2 (step-sub st) (step-sup st) diag omega diag-cut (spec-tol sp) ob wk err-slot m b0 0 budget)))
 
   ;; Marching state: steps done, sweeps used, the spot-node value before the latest full step.
   (struct March (n i64) (sweeps i64) (prev f64))
