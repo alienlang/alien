@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/studio_test.aln -- End-to-end tests for AlienAudio DSP Studio (build_studio.aln,
 ;;; publish_pages.aln, studio_app.mjs + adsp_main.mjs/adsp_ring.mjs/adsp_processor.mjs across all 12
 ;;; audited wasm32 modules) and emit_kernel.aln (c11, wasm, a64, x64, named & positional CLI, Phase 2).
-;;; Runs under alien-run (`./build/alien-run --lib-dir lib tests/audio_rt/studio_test.aln`).
+;;; Runs via `./build/alien --lib-dir lib --file tests/audio_rt/studio_test.aln --run main`.
 
 (import sh :as sh)
 (import str :as s)
@@ -138,6 +138,79 @@
       (expect-publish-fail root d7 "inline <script>" "forbidden inline script body"))
     (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
     0))
+
+;; Additional adversarial HTML5/CSP/CLI security controls for publish_pages.aln and emit_kernel.aln.
+(def- test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Negative 8: HTML5 slash-attribute separator bypass (`<button id="btn-start" / onclick="x()">`)
+  (let* ((d8 (sh/path-join tdir "neg_slash_on"))
+         (_c (clone-dir sdir d8))
+         (hp (sh/path-join d8 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\"")))
+    (write-file hp h1)
+    (repin-asset-manifest d8 "index.html" h0 h1)
+    (expect-publish-fail root d8 "event handler" "HTML5 slash-separated onclick= bypass"))
+  ;; Negative 9: inline `<style>` tag bypass
+  (let* ((d9 (sh/path-join tdir "neg_style_tag"))
+         (_c (clone-dir sdir d9))
+         (hp (sh/path-join d9 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "</head>" "<style>body{background:red}</style></head>")))
+    (write-file hp h1)
+    (repin-asset-manifest d9 "index.html" h0 h1)
+    (expect-publish-fail root d9 "forbidden <style>" "inline <style> tag bypass"))
+  ;; Negative 10: protocol-relative external `<script src="//evil.com/pwn.js">`
+  (let* ((d10 (sh/path-join tdir "neg_proto_rel"))
+         (_c (clone-dir sdir d10))
+         (hp (sh/path-join d10 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>")))
+    (write-file hp h1)
+    (repin-asset-manifest d10 "index.html" h0 h1)
+    (expect-publish-fail root d10 "protocol-relative" "protocol-relative script URL bypass"))
+  ;; Negative 11: extra injected CSP directive (`script-src-elem data: blob:`)
+  (let* ((d11 (sh/path-join tdir "neg_extra_csp"))
+         (_c (clone-dir sdir d11))
+         (hp (sh/path-join d11 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "form-action 'none'" "form-action 'none'; script-src-elem data: blob:")))
+    (write-file hp h1)
+    (repin-asset-manifest d11 "index.html" h0 h1)
+    (expect-publish-fail root d11 "exact 8 allowed directives" "extra CSP directive injection"))
+  ;; Negative 12: duplicate CSP token bypassing set equality (`script-src 'self' 'self'`)
+  (let* ((d12 (sh/path-join tdir "neg_dup_csp"))
+         (_c (clone-dir sdir d12))
+         (hp (sh/path-join d12 "index.html"))
+         (h0 (read-file hp))
+         (h1 (replace-once h0 "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'")))
+    (write-file hp h1)
+    (repin-asset-manifest d12 "index.html" h0 h1)
+    (expect-publish-fail root d12 "CSP script-src" "duplicate CSP token bypass"))
+  ;; Negative 13: non-hex 64-char `--expected-manifest-sha` MUST exit 2
+  (let* ((bad-sha "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")
+         (r-sha (run-script root "examples/audio_rt/studio/publish_pages.aln"
+                            (list "--check-only" "--out-dir" sdir "--expected-manifest-sha" bad-sha))))
+    (assert-true (fx= (at r-sha 0) 2) "non-hex --expected-manifest-sha must exit 2"))
+  ;; Negative 14: `emit_kernel.aln` must refuse existing directory destination BEFORE touching any existing bundle file!
+  (let* ((d14 (sh/path-join tdir "neg_ek_dir_dest"))
+         (r0 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11")))
+         (_0 (assert-true (fx= (at r0 0) 0) "setup gain_mix bundle for torn-write test"))
+         (c-path (sh/path-join d14 "adsp_w1_gain_mix.c"))
+         (cert-path (sh/path-join d14 "adsp_w1_gain_mix.cert.lean")))
+    (write-file c-path "SENTINEL_UNTOUCHED\n")
+    (sys-unlink cert-path)
+    (assert-true (sys-mkdir cert-path) "create obstructing directory at .cert.lean")
+    (let ((r1 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11"))))
+      (assert-true (not (fx= (at r1 0) 0)) "emit_kernel must fail when destination path is a directory")
+      (assert-true (equal (read-file c-path) "SENTINEL_UNTOUCHED\n")
+                   "emit_kernel must NOT partially overwrite .c before refusing directory destination")))
+  ;; Negative 15: `emit_kernel.aln` must reject empty named flag values
+  (let ((r-ek1 (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "" "--out" (sh/path-join tdir "ek_empty"))))
+        (r-ek2 (run-script root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "gain_mix" "--out" ""))))
+    (assert-true (fx= (at r-ek1 0) 2) "emit_kernel --kernel '' must exit 2")
+    (assert-true (fx= (at r-ek2 0) 2) "emit_kernel --out '' must exit 2"))
+  (print "[OK] studio_test: 8 additional HTML5/CSP/atomic-publish adversarial controls PASSED")
+  0)
 
 ;; Verify `emit_kernel.aln` output files and ELF magic for x64 target.
 (def- check-emit-target ((root str) (tdir str) (kname str) (tgt str) (named-p bool)) -> i64 (!fs-ro !exec)
@@ -339,6 +412,17 @@
     "  const ts = studioApp.buildConvolverTables(kind, 48000, 375);\n"
     "  assert(ts.length === 4 && ts.every((t) => t.values.length === 49500), 'IR tables ' + kind);\n"
     "}\n"
+    "// Verify non-finite NaN/Inf sanitization in studio_app.mjs helpers\n"
+    "for (const bad of [studioApp.peakingCoeffs(1000, 48000, NaN), studioApp.peakingCoeffs(1000, 0, 6),\n"
+    "                   studioApp.peakingCoeffs(200, 48000, Infinity), studioApp.peakingCoeffs(1000, 48000, 6, 0)]) {\n"
+    "  assert(bad.length === 5 && bad.every(Number.isFinite) && studioApp.biquadSectionAdmissible(bad), 'sanitized peakingCoeffs');\n"
+    "}\n"
+    "const sanP = studioApp.buildParamEvents([{ id: 0, value: NaN }, { id: 1, value: Infinity }], 'unshared', 0);\n"
+    "assert(sanP.every((e) => Number.isFinite(e.value) && e.value === 0), 'sanitized buildParamEvents');\n"
+    "const sanB = studioApp.buildBankBandEvents(0, 0, [NaN, 0, 0, 2.0, -2.0], 'unshared', 0);\n"
+    "assert(sanB.length === 6 && sanB[1].value === 1 && sanB.slice(2).every((e) => e.value === 0), 'sanitized buildBankBandEvents');\n"
+    "assert(Number.isFinite(studioApp.computeRms(new Float32Array([NaN, Infinity, 0.5]))), 'sanitized computeRms');\n"
+    "assert(studioApp.computeDbReduction(NaN, 0.1) === 0 && studioApp.computeDbReduction(0.5, NaN) >= 0, 'sanitized computeDbReduction');\n"
     "console.log('[OK] studio_node_harness: all 12 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
 ;; Run the real Node.js Studio harness and web_worklet_browser_test.mjs --studio-dir self-check.
@@ -368,6 +452,7 @@
 (def- run-all ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((sdir (sh/path-join tdir "studio_pages")))
     (test-studio-build-and-publish root tdir sdir)
+    (test-studio-adversarial-controls root tdir sdir)
     (test-studio-node-and-browser root tdir sdir)
     (test-emit-kernel root tdir)
     (print "[PASS] studio_test: ALL Studio build/publish/Wasm12/CSP/CLI/x64 gates PASSED")
