@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 166 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 173 fns, 0 structs | 21 effectful]
 % effects: spawn=2, pmap=2
 -module(alien_mod).
--export([xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_phdr_align/6, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/6, xal_check_obj_uniq_rels/7, xal_verify_abi_rels/2, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/7, xal_check_obj_cap_rels/8, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1]).
+-export([xal_is_lisp_ws/1, xal_is_lisp_delim/1, xal_skip_lisp_str/3, xal_skip_bar_sym/3, xal_bar_name/1, xal_scan_lisp_atom/4, xal_cap_name_mask/1, xal_cap_tok_mask/1, xal_put_nonzero_mask/3, xal_rec_defun/7, xal_finalize_mod_defs_loop/8, xal_mdefs_raw_map/2, xal_flush_mod_refs_loop/3, xal_flush_mod_refs/1, xal_rec_form_def/9, xal_push_decl_tok/2, xal_push_mask_decls_loop/4, xal_decl_start/2, xal_finish_scan_decls/3, xal_scan_in_hdr_p/1, xal_scan_loop/14, xal_skip_shebang/2, xal_scan_sigs/1, xal_pack_top_ord_loop/2, xal_pack_ext_cands_loop/6, xal_pack_pruned_refs_loop/6, xal_pack_imports_loop/3, xal_sig_scanner_ver/0, xal_sig_entry_hash/1, xal_scan_summary/4, xal_enc_sig_entries/3, xal_save_sig_cache/3, xal_dec_sig_entries/5, xal_load_sig_cache/2, xal_fmt_extern_items/2, xal_format_externs/1, xal_read_manifest_loop/5, xal_dup_def_name/1, xal_dup_scan_files/3, xal_dup_parse/1, xal_dup_extract_defs/2, xal_dup_skip_str/3, xal_dup_skip_bar/3, xal_dup_fast_loop/8, xal_dup_defs_for_src/1, xal_dup_worker_loop/1, xal_spawn_dup_workers/3, xal_dup_pool_loop/4, xal_dup_merge_one/4, xal_dup_merge_all/5, xal_dup_scan_srcs_seq/5, xal_manifest_dup_err_with_srcs/3, xal_manifest_dup_err_par/2, xal_read_manifest/1, xal_pack_ehdr_arch/2, xal_pack_phdr_align/6, xal_reg_defs_loop/8, xal_reg_defs/5, xal_idx_list/3, xal_detect_arch_loop/3, xal_detect_arch/1, xal_collect_top_syms/3, xal_p1_text/9, xal_p1_text_start/3, xal_a64_add_veneer/4, xal_a64_outside_thresh/2, xal_a64_text_vas_loop/5, xal_a64_scan_obj_rels/9, xal_a64_scan_objs/7, xal_a64_scan_inits/7, xal_collect_a64_veneers/7, xal_map_fx_keys_eq/3, xal_map_fx_eq/2, xal_p1_layout_a64_loop/4, xal_p1_layout_text/3, xal_p1_cdata_loop/5, xal_p1_cdata/5, xal_p1_gmdata_loop/8, xal_p1_gmdata_start/5, xal_read_exp_va_or_sym/5, xal_collect_exps_obj/9, xal_exports_term_bytes/1, xal_collect_exps_all/8, xal_collect_exps_fast/3, xal_read_btbl_va_or_sym/5, xal_obj_barrier_va/5, xal_collect_btbl_bin/8, xal_collect_btbl_exp_fallback/7, xal_collect_btbl_all/8, xal_collect_btbl_fast/5, xal_resolve_obj_syms_loop/8, xal_resolve_obj/4, xal_resolve_all_objs_loop/6, xal_resolve_all_objs/2, xal_has_xclo_sym/1, xal_scan_xclo_defs_loop/7, xal_resolve_lazy_xclo/4, xal_reresolve_missed_objs/5, xal_check_sym_list/4, xal_collect_ext_exp_obj/7, xal_collect_ext_exp_all/5, xal_build_exps_slow_obj/10, xal_build_exps_slow_all/9, xal_build_exps_slow/5, xal_collect_ext_btbl_bin/7, xal_collect_ext_btbl_all/5, xal_build_btbl_slow_bin/8, xal_build_btbl_slow_exp/8, xal_build_btbl_slow_all/9, xal_build_btbl_slow/5, xal_take_n/3, xal_format_missing/1, xal_resolve_target/3, xal_patch_text_loop/12, xal_patch_text_a64_loop/14, xal_patch_cdata_loop/10, xal_patch_job_text/9, xal_exec_patch_job/1, xal_patch_worker_loop/1, xal_patch_pool_loop/4, xal_patch_seq_loop/2, xal_spawn_patch_workers/3, xal_sum_patch_work/2, xal_run_patch_jobs/2, xal_build_patch_jobs/9, xal_emit_texts_patched/7, xal_emit_init_calls/4, xal_emit_init_calls_a64/6, xal_emit_a64_veneers/3, xal_emit_cdatas_patched/4, xal_emit_gmdatas/5, xal_count_rels_loop/3, xal_collect_all_uexp_bin/5, xal_collect_all_uexp/2, xal_opt_strip_u/1, xal_parse_rel_sym/1, xal_check_one_uniq/6, xal_check_obj_uniq_rels/7, xal_verify_abi_rels/2, xal_verify_uniq_links_loop/2, xal_verify_uniq_links/1, xal_collect_cap_info/4, xal_check_one_cap/7, xal_check_obj_cap_rels/8, xal_verify_cap_links_loop/2, xal_verify_cap_links/1, xal_link_xao_objects_with_thresh_staged/6, xal_link_xao_objects_with_thresh/5, xal_link_xao_objects_staged/5, xal_link_xao_objects/4, xal_link_emit_elf64/1, xal_dbg_patch_elf_bss_size/2]).
 
 %% Check whether a byte is Lisp whitespace recognized by the signature scanner (matches parse-lisp).
 % -spec xal_is_lisp_ws(integer()) -> boolean().
@@ -5269,6 +5269,134 @@ xal_link_emit_elf64(St) ->
             end
         end
     ).
+
+%% Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
+% local
+% -spec xal_elf_u16le(string(), integer()) -> integer().
+xal_elf_u16le(Bs, Off) ->
+    (al_at(Bs, Off) bor al_wrap((al_at(Bs, al_wrap((Off + 1))) bsl 8))).
+
+%% Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+% local
+% -spec xal_elf_u64le(string(), integer()) -> integer().
+xal_elf_u64le(Bs, Off) ->
+    (xal_u32_le(Bs, Off) bor al_wrap((xal_u32_le(Bs, al_wrap((Off + 4))) bsl 32))).
+
+%% True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
+% local
+% -spec xal_elf_shstr_eq_bss_p(string(), integer(), integer()) -> boolean().
+xal_elf_shstr_eq_bss_p(Bs, Pos, Lim) ->
+    ((Pos >= 0) andalso
+        (al_wrap((Pos + 5)) =< Lim) andalso
+        (al_at(Bs, Pos) =:= 46) andalso
+        (al_at(Bs, al_wrap((Pos + 1))) =:= 98) andalso
+        (al_at(Bs, al_wrap((Pos + 2))) =:= 115) andalso
+        (al_at(Bs, al_wrap((Pos + 3))) =:= 115) andalso
+        (al_at(Bs, al_wrap((Pos + 4))) =:= 0)).
+
+%% Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1.
+% local
+% -spec xal_elf_find_bss_shdr_loop(string(), integer(), integer(), integer(), integer(), integer()) -> integer().
+xal_elf_find_bss_shdr_loop(Bs, Shoff, I, Shnum, StrOff, StrEnd) ->
+    case (I >= Shnum) of
+        true -> -1;
+        false ->
+            Hdr = al_wrap((Shoff + al_wrap((I * 64)))),
+            ShName = xal_u32_le(Bs, Hdr),
+            ShType = xal_u32_le(Bs, al_wrap((Hdr + 4))),
+            case ((ShType =:= 8) andalso
+                al_truthy(xal_elf_shstr_eq_bss_p(Bs, al_wrap((StrOff + ShName)), StrEnd))) of
+                true -> Hdr;
+                false -> xal_elf_find_bss_shdr_loop(Bs, Shoff, al_wrap((I + 1)), Shnum, StrOff, StrEnd)
+            end
+    end.
+
+%% Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid.
+% local
+% -spec xal_elf_find_bss_shdr(string()) -> integer().
+xal_elf_find_bss_shdr(Bs) ->
+    N = al_len(Bs),
+    case (N < 176) of
+        true -> -1;
+        false ->
+            Shoff = xal_elf_u64le(Bs, 40),
+            Shent = xal_elf_u16le(Bs, 58),
+            Shnum = xal_elf_u16le(Bs, 60),
+            Shstr = xal_elf_u16le(Bs, 62),
+            TblSz = al_wrap((Shnum * 64)),
+            case ((not (Shent =:= 64)) orelse
+                (Shnum =< 0) orelse
+                (Shstr >= Shnum) orelse
+                (Shoff < 176) orelse
+                (Shoff > al_wrap((N - TblSz)))) of
+                true -> -1;
+                false ->
+                    ShstrHdr = al_wrap((Shoff + al_wrap((Shstr * 64)))),
+                    StrType = xal_u32_le(Bs, al_wrap((ShstrHdr + 4))),
+                    StrOff = xal_elf_u64le(Bs, al_wrap((ShstrHdr + 24))),
+                    StrSz = xal_elf_u64le(Bs, al_wrap((ShstrHdr + 32))),
+                    case ((not (StrType =:= 3)) orelse
+                        (StrOff < 0) orelse
+                        (StrSz < 0) orelse
+                        (StrOff > N) orelse
+                        (StrSz > al_wrap((N - StrOff)))) of
+                        true -> -1;
+                        false -> xal_elf_find_bss_shdr_loop(Bs, Shoff, 0, Shnum, StrOff, al_wrap((StrOff + StrSz)))
+                    end
+            end
+    end.
+
+%% True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120.
+% local
+% -spec xal_elf64_rw_hdr_ok_p(string()) -> boolean().
+xal_elf64_rw_hdr_ok_p(Bs) ->
+    ((al_len(Bs) >= 176) andalso
+        (al_at(Bs, 0) =:= 127) andalso
+        (al_at(Bs, 1) =:= 69) andalso
+        (al_at(Bs, 2) =:= 76) andalso
+        (al_at(Bs, 3) =:= 70) andalso
+        (al_at(Bs, 4) =:= 2) andalso
+        (al_at(Bs, 5) =:= 1) andalso
+        (xal_u32_le(Bs, 120) =:= 1) andalso
+        (xal_u32_le(Bs, 124) =:= 6)).
+
+%% Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64.
+% -spec xal_dbg_patch_elf_bss_size(string(), integer()) -> string() | nil.
+xal_dbg_patch_elf_bss_size(Bs, BssSize) ->
+    case (BssSize =:= 180224) of
+        true -> Bs;
+        false -> case ((BssSize < 180224) orelse (not al_truthy(xal_elf64_rw_hdr_ok_p(Bs)))) of
+            true -> nil;
+            false -> BssHdr = xal_elf_find_bss_shdr(Bs),
+            case ((BssHdr < 176) orelse (al_wrap((BssHdr + 64)) > al_len(Bs))) of
+                true -> nil;
+                false ->
+                    PVaddr = xal_elf_u64le(Bs, 136),
+                    PMemsz = xal_elf_u64le(Bs, 160),
+                    ShAddr = xal_elf_u64le(Bs, al_wrap((BssHdr + 16))),
+                    ShSzOff = al_wrap((BssHdr + 32)),
+                    ShSz = xal_elf_u64le(Bs, ShSzOff),
+                    case (not ((ShAddr >= PVaddr) andalso
+                        (ShSz >= 0) andalso
+                        (al_wrap((ShAddr + ShSz)) =:= al_wrap((PVaddr + PMemsz))))) of
+                        true -> nil;
+                        false ->
+                            Delta = al_wrap((BssSize - 180224)),
+                            NewMemsz = al_wrap((PMemsz + Delta)),
+                            NewShSz = al_wrap((ShSz + Delta)),
+                            bytes_concat(
+                                [
+                                    al_sub(Bs, 0, 160),
+                                    bytes_u64(NewMemsz),
+                                    al_sub(Bs, 168, ShSzOff),
+                                    bytes_u64(NewShSz),
+                                    al_sub(Bs, al_wrap((ShSzOff + 8)), al_len(Bs))
+                                ]
+                            )
+                    end
+            end
+        end
+    end.
 
 %% Alien semantics helpers
 
