@@ -409,7 +409,7 @@
     (got-settings bool) (goaway-in bool) (wbuf (list str)) (wbytes i64)
     (routes-dispatch (GsDisp !e)) (routes-paths (map str i64)) (opts GrpcServerOpts) (peer-cert str)
     (preface-until i64) (cont-at i64) (progress-at i64) (activity i64) (rx-progress i64) (buf-bytes i64)
-    (watchers (map (pid GsWatchMsg) i64)) (idle (list (pid GsWatchMsg))))
+    (watchers (map (pid GsWatchMsg) i64)) (idle (list (pid GsWatchMsg))) (flood gc/GsFlood))
 
   ;; Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
   (struct (GsSet !e) (err i64) (st (GsConn !e)))
@@ -1294,7 +1294,7 @@
            ((fx= (fxand sid 1) 0) (gs-fatal st1 1 "even stream id from client"))
            ((fx<= sid (gsconn-last-sid st1)) (gs-push st1 (h2/acr-h2-frame-rst-stream sid 5)))
            (t
-            (let ((st2 (gsconn-with-last-sid st1 sid)))
+            (let ((st2 (gsconn-with-flood (gsconn-with-last-sid st1 sid) (gc/gs-flood-open (gsconn-flood st1)))))
               (cond
                 ((gsconn-goaway-in st2) (gs-push st2 (h2/acr-h2-frame-rst-stream sid 7)))
                 ((or (fx>= (len (gsconn-streams st2)) (grpcserveropts-max-streams (gsconn-opts st2)))
@@ -1532,20 +1532,22 @@
         ((fx= ftype 0) (gs-on-data st frame at-ns))
         ((fx= ftype 1) (gs-on-headers st frame at-ns))
         ((fx= ftype 3)
-         (if (and (not (has (gsconn-streams st) sid)) (gs-idle-sid-p st sid))
-           (gs-fatal st 1 "RST_STREAM on idle stream")
-           (gs-drop st sid)))
+         (if (and (not (has (gsconn-streams st) sid)) (gs-idle-sid-p st sid)) (gs-fatal st 1 "RST_STREAM on idle stream")
+           (let ((fl (gc/gs-flood-reset (gsconn-flood st))))
+             (if (null fl) (gs-fatal st 11 "rapid reset flood") (gs-drop (gsconn-with-flood st fl) sid)))))
         ((fx= ftype 4)
-         (if (not (fx= (fxand flags 1) 0))
-           st
-           (let ((r (gs-settings-loop (if (gsconn-got-settings st) st (gs-bump (gsconn-with-got-settings st t)))
-                      payload 0)))
-             (if (fx= (gsset-err r) 0)
-               (gs-drain (gs-push (gsset-st r) (h2/acr-h2-frame-settings-ack)))
-               (gs-fatal st (gsset-err r) "invalid SETTINGS")))))
+         (if (not (fx= (fxand flags 1) 0)) st
+           (let ((fl (gc/gs-flood-ctl (gsconn-flood st))))
+             (if (null fl) (gs-fatal st 11 "control frame flood")
+               (let ((r (gs-settings-loop (gsconn-with-flood (if (gsconn-got-settings st) st (gs-bump (gsconn-with-got-settings st t))) fl) payload 0)))
+                 (if (fx= (gsset-err r) 0) (gs-drain (gs-push (gsset-st r) (h2/acr-h2-frame-settings-ack)))
+                   (gs-fatal st (gsset-err r) "invalid SETTINGS")))))))
         ((fx= ftype 5) (gs-fatal st 1 "PUSH_PROMISE from client"))
         ((fx= ftype 6)
-         (if (fx= (fxand flags 1) 0) (gs-push st (h2/acr-h2-frame-ping payload t)) st))
+         (if (not (fx= (fxand flags 1) 0)) st
+           (let ((fl (gc/gs-flood-ctl (gsconn-flood st))))
+             (if (null fl) (gs-fatal st 11 "control frame flood")
+               (gs-push (gsconn-with-flood st fl) (h2/acr-h2-frame-ping payload t))))))
         ((fx= ftype 7) (gsconn-with-goaway-in st t))
         ((fx= ftype 8) (gs-on-window-update st sid (fxand (gc/rd-u32 payload 0) 2147483647)))
         ((fx= ftype 9) (gs-fatal st 1 "unexpected CONTINUATION"))
@@ -1743,7 +1745,7 @@
                       (h2/acr-h2-frame-window-update 0 (fx- (gs-conn-window) 65535))))
            (st (make-gsconn tr (h2/acr-h2-hpack-new 4096) (h2/acr-h2-hpack-new 4096) (map) 0 0 nil nil
                  (gs-conn-window) 0 65535 65535 16384 nil nil (list init) (len init) dispatch paths opts peer-cert until 0
-                 now 0 0 0 (map) nil)))
+                 now 0 0 0 (map) nil (gc/gs-flood-new))))
       (monitor reader)
       (gs-loop st reader 0 0)))
 
