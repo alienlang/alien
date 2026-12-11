@@ -467,8 +467,10 @@
                  (lsk-p (enc/buf-new-lbl b)) (l-sk (car lsk-p)) (b1 (cdr lsk-p))
                  (b2 (enc/x-jcc (enc/x-alu-ri (enc/x-mov-rm b1 0 (enc/RAX) (enc/RBX) coff) 7 0 (enc/RAX) per) (enc/CC-B) l-sk))
                  (rns (find-blk-rns (sc/program-block-bufs p) si))
-                 (ctx (ex/stepctx-with-pin
-                        (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap) pin-p))
+                 (ctx (ex/stepctx-with-r15
+                        (ex/stepctx-with-pin
+                          (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map rns dmap) pin-p)
+                        t))
                  (rb (ex/emit-step-body b2 ctx lp (map) (ir/step-body st)))
                  (b3 (enc/x-mov-mr (enc/x-alu-rr (car rb) 6 0 (enc/RAX) (enc/RAX)) 0 (enc/RBX) coff (enc/RAX))))
             (emit-phase2-per (enc/buf-def-lbl b3 l-sk) p (cdr sts) (fx+ si 1)

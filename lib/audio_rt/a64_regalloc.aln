@@ -556,15 +556,15 @@
   (def- pick-best-str ((ks (list str)) (m (map str i64)) (picked (list str)) (bk str) (bs i64)) -> (pair str i64)
     (if (null ks) (cons bk bs)
       (let* ((k (car ks)) (c (or (map-get m k) 0)))
-        (if (and (null (member k picked)) (fx>= c 2) (fx> c bs))
+        (if (and (null (member k picked)) (fx>= c 1) (fx> c bs))
           (pick-best-str (cdr ks) m picked k c)
           (pick-best-str (cdr ks) m picked bk bs)))))
 
-  ;; Take top `cap` `"<rn>:<extra-sh>"` keys with count `>= 2`.
+  ;; Take top `cap` `"<rn>:<extra-sh>"` keys with count `>= 1` (highest-frequency regions first).
   (def- top-k-str ((ks (list str)) (m (map str i64)) (cap i64) (acc (list str))) -> (list str)
     (if (fx<= cap 0) (reverse acc)
       (let ((b (pick-best-str ks m acc "" 0)))
-        (if (fx< (cdr b) 2) (reverse acc)
+        (if (fx< (cdr b) 1) (reverse acc)
           (top-k-str ks m (fx- cap 1) (cons (car b) acc))))))
 
   ;; Collect top `cap` hottest `"<rn>:<extra-sh>"` region accesses indexed by `SFor` variable `vn` (`count >= 2`).
