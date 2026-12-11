@@ -264,80 +264,62 @@ export async function createAlienOsHost({
     const manBytes = TE.encode(manStr);
     const inBuf = manBytes.length > 0 ? allocBytes(cur, manBytes, "os.boot.in") : { ptr: 0, len: 0, allocLen: 0 };
     let cap = 16384;
-    let outPtr = 0;
-    let clean = false;
-    try {
+    let outPtr = alloc(cap);
+    assertWasmRegion(memory, outPtr, cap, "os.boot.out");
+    if (inBuf.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, "os.boot");
+    let rc = Number(cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
+    if (rc <= -17) {
+      const nextCap = -rc - 1;
+      if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) {
+        throw new Error(`ERR_BOOT: invalid resize cap=${nextCap}`);
+      }
+      free(outPtr, cap);
+      outPtr = 0;
+      cap = nextCap;
       outPtr = alloc(cap);
-      assertWasmRegion(memory, outPtr, cap, "os.boot.out");
-      if (inBuf.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, "os.boot");
-      let rc = Number(cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
-      if (rc <= -17) {
-        const nextCap = -rc - 1;
-        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) {
-          throw new Error(`ERR_BOOT: invalid resize cap=${nextCap}`);
-        }
-        free(outPtr, cap);
-        outPtr = 0;
-        cap = nextCap;
-        outPtr = alloc(cap);
-        assertWasmRegion(memory, outPtr, cap, "os.boot.resize");
-        if (inBuf.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, "os.boot.resize");
-        rc = Number(cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
-      }
-      if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
-        const detail = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
-        throw new Error(`ERR_BOOT: os_k_boot failed rc=${rc}${detail ? ` (${detail})` : ""}`);
-      }
-      assertWasmRegion(memory, outPtr, rc, "os.boot.ret");
-      const jsonStr = TD.decode(new Uint8Array(memory.buffer, outPtr, rc));
-      const parsed = JSON.parse(jsonStr);
-      clean = true;
-      return parsed;
-    } finally {
-      if (clean) {
-        try {
-          if (outPtr) free(outPtr, cap);
-          if (inBuf.ptr) free(inBuf.ptr, inBuf.allocLen);
-        } catch { /* recovered on next call if poisoned */ }
-      }
+      assertWasmRegion(memory, outPtr, cap, "os.boot.resize");
+      if (inBuf.ptr) assertDisjointRegions(inBuf.ptr, inBuf.allocLen, outPtr, cap, "os.boot.resize");
+      rc = Number(cur.os_k_boot(BigInt(bId), BigInt(flags), inBuf.ptr, BigInt(inBuf.len), outPtr, BigInt(cap)));
     }
+    if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
+      const detail = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
+      throw new Error(`ERR_BOOT: os_k_boot failed rc=${rc}${detail ? ` (${detail})` : ""}`);
+    }
+    assertWasmRegion(memory, outPtr, rc, "os.boot.ret");
+    const jsonStr = TD.decode(new Uint8Array(memory.buffer, outPtr, rc));
+    const parsed = JSON.parse(jsonStr);
+    if (outPtr) free(outPtr, cap);
+    if (inBuf.ptr) free(inBuf.ptr, inBuf.allocLen);
+    return parsed;
   }
 
   function callOsRead(reqId) {
     const cur = exp;
     const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = cur;
     let cap = 16384;
-    let outPtr = 0;
-    let clean = false;
-    try {
+    let outPtr = alloc(cap);
+    assertWasmRegion(memory, outPtr, cap, "os.read.out");
+    let rc = Number(cur.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
+    if (rc <= -17) {
+      const nextCap = -rc - 1;
+      if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) {
+        throw new Error(`ERR_READ: invalid resize cap=${nextCap}`);
+      }
+      free(outPtr, cap);
+      outPtr = 0;
+      cap = nextCap;
       outPtr = alloc(cap);
-      assertWasmRegion(memory, outPtr, cap, "os.read.out");
-      let rc = Number(cur.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
-      if (rc <= -17) {
-        const nextCap = -rc - 1;
-        if (!Number.isSafeInteger(nextCap) || nextCap <= cap || nextCap > OS_MAX_RESIZE_BYTES) {
-          throw new Error(`ERR_READ: invalid resize cap=${nextCap}`);
-        }
-        free(outPtr, cap);
-        outPtr = 0;
-        cap = nextCap;
-        outPtr = alloc(cap);
-        assertWasmRegion(memory, outPtr, cap, "os.read.resize");
-        rc = Number(cur.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
-      }
-      if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
-        const detail = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
-        throw new Error(`ERR_READ: os_k_read(${reqId}) failed rc=${rc}${detail ? ` (${detail})` : ""}`);
-      }
-      assertWasmRegion(memory, outPtr, rc, "os.read.ret");
-      const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
-      clean = true;
-      return parsed;
-    } finally {
-      if (clean && outPtr) {
-        try { free(outPtr, cap); } catch { /* ignore */ }
-      }
+      assertWasmRegion(memory, outPtr, cap, "os.read.resize");
+      rc = Number(cur.os_k_read(BigInt(reqId), outPtr, BigInt(cap)));
     }
+    if (!Number.isSafeInteger(rc) || rc <= 0 || rc > cap) {
+      const detail = typeof cur.alien_last_error === "function" ? readWasmCString(memory, cur.alien_last_error()) : "";
+      throw new Error(`ERR_READ: os_k_read(${reqId}) failed rc=${rc}${detail ? ` (${detail})` : ""}`);
+    }
+    assertWasmRegion(memory, outPtr, rc, "os.read.ret");
+    const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
+    if (outPtr) free(outPtr, cap);
+    return parsed;
   }
 
   function recoverFromTrap(reason) {
@@ -352,7 +334,9 @@ export async function createAlienOsHost({
       exp = instantiateOsExports();
       trapRecoveryCount++;
       bootId++;
-      const booted = callOsBoot(bootId, roLatched ? 1 : 0, manifestText);
+      // If framed_ro was latched after an operator object revocation, re-revoke first then immediately re-latch RO.
+      const deferLatch = roLatched && opRevokedObjs.size > 0;
+      const booted = callOsBoot(bootId, (roLatched && !deferLatch) ? 1 : 0, manifestText);
       if (!booted.ok) {
         throw new Error(`ERR_TRAP_RECOVERY: AlienOS kernel failed re-boot: ${booted.error || reason}`);
       }
@@ -366,14 +350,20 @@ export async function createAlienOsHost({
       }
       // Fail-closed re-enforcement of every operator-revoked object on the freshly recovered kernel instance!
       for (const obj of [...opRevokedObjs]) {
-        const slot = findSlot("init", obj, OS_G);
-        if (!slot) throw new Error(`missing init grant slot to re-revoke ${obj}`);
-        const rv = execAs("init", "cap_revoke_object", [obj]);
+        const slot = findSlot("init", obj, OS_K);
+        if (!slot) throw new Error(`missing init revoke slot to re-revoke ${obj}`);
+        const rv = execAs("init", "cap_revoke", [slot, "obj"]);
         if (!rv.ok || recoveryNestedTrap) {
           throw new Error(`re-revoke ${obj} failed during recovery: ${rv.error || "trapped"}`);
         }
       }
-      if (opRevokedObjs.size > 0) {
+      if (deferLatch) {
+        const lr = execAs("init", "latch_ro", []);
+        if (!lr.ok || recoveryNestedTrap) {
+          throw new Error(`re-latch framed_ro failed during recovery: ${lr.error || "trapped"}`);
+        }
+      }
+      if (opRevokedObjs.size > 0 || deferLatch) {
         refreshSnapshot();
         if (recoveryNestedTrap) throw new Error("post-revoke snapshot trapped during recovery");
       }
@@ -416,23 +406,16 @@ export async function createAlienOsHost({
     const payload = JSON.stringify({ req_id: reqId, principal: principalObj, op, args });
     const bytes = TE.encode(payload);
     const cur = exp;
-    let inBuf = null;
-    let clean = false;
     try {
-      inBuf = allocBytes(cur, bytes, "os.exec.in");
+      const inBuf = allocBytes(cur, bytes, "os.exec.in");
       const rc = Number(cur.os_k_exec(inBuf.ptr, BigInt(inBuf.len)));
-      clean = true;
+      if (inBuf.ptr) cur.alien_wasm_free(inBuf.ptr, inBuf.allocLen);
       if (rc < 0) {
         return { ok: false, preCommit: true, rc, error: `ERR_PRECOMMIT(${rc})`, effects: [] };
       }
       return callOsRead(reqId);
     } catch (err) {
-      clean = false;
       return recoverFromTrap(String(err?.message || err));
-    } finally {
-      if (clean && inBuf && inBuf.ptr) {
-        try { cur.alien_wasm_free(inBuf.ptr, inBuf.allocLen); } catch { /* ignore */ }
-      }
     }
   }
 

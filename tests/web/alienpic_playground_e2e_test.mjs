@@ -1620,7 +1620,60 @@ const {
   const afterRec = transientOsHost.execAs("init", "post_recovery_ping", ["x".repeat(240)]);
   assert.equal(afterRec.ok, true, "Kernel must remain fully operable after transient trap recovery");
 
-  // (g) Trusted Types policy enforcement (same-dir allowlisted Workers, no query/hash, sandbox="" + <!doctype html> SSR)
+  // (f3) Real alien_os.wasm transient trap recovery MUST re-enforce opRevokedObjs via cap_revoke(slot, "obj")
+  //      and (f4) preserve BOTH opRevokedObjs AND sticky framed_ro when latch_ro followed revokeObj!
+  {
+    const origInst = WebAssembly.Instance;
+    let trapNextExec = false;
+    WebAssembly.Instance = function WrappedInstance(mod, imports) {
+      const real = new origInst(mod, imports);
+      const wrap = {};
+      for (const k of Object.keys(real.exports)) wrap[k] = real.exports[k];
+      const origExec = wrap.os_k_exec;
+      wrap.os_k_exec = function (...args) {
+        if (trapNextExec) {
+          trapNextExec = false;
+          throw new WebAssembly.RuntimeError("simulated transient os trap");
+        }
+        return origExec(...args);
+      };
+      return { exports: wrap };
+    };
+    try {
+      // (f3) opRevokedObjs without framed_ro
+      const revTrapHost = await createAlienOsHost({ osWasmBytes, framedReadOnly: false });
+      assert.equal(revTrapHost.revokeObj("o_db").ok, true);
+      trapNextExec = true;
+      const r3 = revTrapHost.execAs("shell", "clock_ns", []);
+      assert.equal(r3.ok, false);
+      assert.equal(r3.recovered, true, "Real alien_os.wasm trap with opRevokedObjs must recover via cap_revoke");
+      assert.equal(r3.faulted, false);
+      assert.equal(revTrapHost.getWasmStats().kernelFaulted, false);
+      assert.equal(revTrapHost.checkDbWrite("after_trap").ok, false, "o_db must stay revoked after trap recovery");
+      assert.equal(revTrapHost.vfsRead("shell", "/etc/motd").ok, true, "Unrevoked o_vfs must stay usable after trap recovery");
+
+      // (f4) opRevokedObjs + sticky framed_ro latched afterwards
+      assert.equal(revTrapHost.latchRo().ok, true);
+      trapNextExec = true;
+      const r4 = revTrapHost.execAs("shell", "clock_ns", []);
+      assert.equal(r4.ok, false);
+      assert.equal(r4.recovered, true, "Real alien_os.wasm trap with opRevokedObjs + framed_ro must recover cleanly");
+      assert.equal(r4.faulted, false);
+      assert.equal(revTrapHost.isFramedReadOnly(), true, "framed_ro must stay latched after trap recovery");
+      assert.equal(revTrapHost.checkDbRead("after_ro_trap").ok, false, "o_db must remain revoked after framed_ro trap recovery");
+      assert.equal(revTrapHost.vfsWrite("workbench", "/apps/alienpic/ui.aln", ";; denied").ok, false, "framed_ro must still refuse writes");
+      assert.equal(revTrapHost.vfsRead("shell", "/etc/motd").ok, true, "Read-only VFS reads must still work after recovery");
+    } finally {
+      WebAssembly.Instance = origInst;
+    }
+  }
+
+  // (e3) Invalid initCap (<= 0 or > maxResizeBytes) rejected before alloc
+  mode = "ok";
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 0 }), /invalid initCap/i);
+  assert.throws(() => caller.callJson("op", new TextEncoder().encode("{}"), { initCap: 2 * 1024 * 1024 }), /invalid initCap/i);
+
+  // (g) Trusted Types policy enforcement (same-dir allowlisted Workers, no query/hash/credentials, sandbox="" + <!doctype html> SSR)
   const createdPolicies = [];
   const origTT = globalThis.trustedTypes;
   globalThis.trustedTypes = {
@@ -1637,6 +1690,8 @@ const {
     assert.equal(okWorker.__tt, "alien-pg-worker");
     assert.equal(okWorker.url, "https://alienlang.github.io/alien/playground/playground_wh_worker.mjs");
     assert.throws(() => createTrustedWorkerUrl("https://evil.example/playground_wh_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /origin mismatch/i);
+    assert.throws(() => createTrustedWorkerUrl("https://user:pass@alienlang.github.io/alien/playground/playground_wh_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /credentials rejected/i);
+    assert.throws(() => createTrustedWorkerUrl("ftp://alienlang.github.io/alien/playground/playground_wh_worker.mjs", "ftp://alienlang.github.io/alien/playground/a.mjs"), /protocol rejected/i);
     assert.throws(() => createTrustedWorkerUrl("/other-repo/playground_wh_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /Unauthorized worker/i);
     assert.throws(() => createTrustedWorkerUrl("./playground_wh_worker.mjs?x=1", "https://alienlang.github.io/alien/playground/a.mjs"), /query\/hash rejected/i);
     assert.throws(() => createTrustedWorkerUrl("./evil_worker.mjs", "https://alienlang.github.io/alien/playground/a.mjs"), /Unauthorized worker/i);
@@ -1648,6 +1703,8 @@ const {
     assert.throws(() => assignTrustedSsrSrcdoc(safeFrame, "<script>alert(1)</script>"), /<!doctype html>/i);
     const unsafeFrame = { getAttribute: (k) => (k === "sandbox" ? "allow-scripts" : null), srcdoc: null };
     assert.throws(() => assignTrustedSsrSrcdoc(unsafeFrame, "<!doctype html><html><body>Bad</body></html>"), /non-sandboxed/i);
+    const nonIframe = { tagName: "DIV", getAttribute: (k) => (k === "sandbox" ? "" : null), srcdoc: null };
+    assert.throws(() => assignTrustedSsrSrcdoc(nonIframe, "<!doctype html><html><body>Bad</body></html>"), /non-sandboxed/i);
     assert(createdPolicies.includes("alien-pg-worker") && createdPolicies.includes("alien-pg-ssr"));
   } finally {
     if (origTT === undefined) delete globalThis.trustedTypes;

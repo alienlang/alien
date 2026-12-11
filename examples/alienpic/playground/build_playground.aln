@@ -20,17 +20,16 @@
     (if (= (at r 0) 0) (at r 1)
       (error (cat "build_playground: " (car argv) " failed\n" (at r 1) (at r 2))))))
 
-;; Decode an unsigned 32-bit LEB128 value starting at p, returning (val . next-pos).
-(def- wasm-u32-leb ((b str) (p i64) (mult i64) (acc i64)) -> (pair i64 i64)
-  (let ((n (len b)))
-    (need (and (< p n) (<= mult 268435456)) "truncated or overflowing Wasm LEB128")
-    (let* ((v (byte b p))
-           (lo (if (< v 128) v (- v 128)))
-           (next (+ acc (* lo mult))))
-      (need (<= next 4294967295) "Wasm u32 LEB128 exceeds 32 bits")
-      (if (< v 128)
-        (cons next (+ p 1))
-        (wasm-u32-leb b (+ p 1) (* mult 128) next)))))
+;; Decode an unsigned 32-bit LEB128 value in [p, lim), returning (val . next-pos).
+(def- wasm-u32-leb ((b str) (p i64) (lim i64) (mult i64) (acc i64)) -> (pair i64 i64)
+  (need (and (< p lim) (<= mult 268435456)) "truncated or overflowing Wasm LEB128")
+  (let* ((v (byte b p))
+         (lo (if (< v 128) v (- v 128)))
+         (next (+ acc (* lo mult))))
+    (need (<= next 4294967295) "Wasm u32 LEB128 exceeds 32 bits")
+    (if (< v 128)
+      (cons next (+ p 1))
+      (wasm-u32-leb b (+ p 1) lim (* mult 128) next))))
 
 ;; Map Wasm section ID to canonical WebAssembly 2.0 + EH ordering rank (0 = custom).
 ;; Spec order: Type(1), Import(2), Function(3), Table(4), Memory(5), Tag(13), Global(6),
@@ -42,62 +41,120 @@
     ((= id 7) 8) ((= id 8) 9) ((= id 9) 10) ((= id 12) 11)
     ((= id 10) 12) ((= id 11) 13) (t -1)))
 
-;; Check whether a string appears in a list of strings.
-(def- str-in-list ((s str) (xs (list str))) -> bool
+;; Look up an export's kind byte in (name . kind) pairs, or -1 if absent.
+(def- export-kind-of ((s str) (xs (list (pair str i64)))) -> i64
   (cond
-    ((null xs) nil)
-    ((equal s (car xs)) t)
-    (t (str-in-list s (cdr xs)))))
+    ((null xs) -1)
+    ((equal s (car (car xs))) (cdr (car xs)))
+    (t (export-kind-of s (cdr xs)))))
 
-;; Parse export section entries and accumulate exported symbol names.
-(def- wasm-parse-exports ((b str) (p i64) (end i64) (rem i64) (acc (list str))) -> (list str)
+;; Validate one Wasm 32-bit limits entry (flags 0=min, 1=min+max; rejects shared/memory64), returning next pos.
+(def- wasm-check-limits ((b str) (p i64) (end i64) (cap i64) (what str)) -> i64
+  (need (< p end) (cat "truncated Wasm " what " limits flags"))
+  (let ((flags (byte b p)))
+    (need (or (= flags 0) (= flags 1)) (cat "forbidden Wasm " what " limits flags=" (str flags)))
+    (let* ((lo (wasm-u32-leb b (+ p 1) end 1 0))
+           (mn (car lo)))
+      (need (<= mn cap) (cat "Wasm " what " min exceeds cap"))
+      (if (= flags 0)
+        (cdr lo)
+        (let* ((hi (wasm-u32-leb b (cdr lo) end 1 0))
+               (mx (car hi)))
+          (need (and (<= mn mx) (<= mx cap)) (cat "Wasm " what " max out of bounds"))
+          (cdr hi))))))
+
+;; Validate Wasm table section entries (funcref/externref, bounded 32-bit limits, exact section end).
+(def- wasm-check-tables ((b str) (p i64) (end i64) (rem i64)) -> bool
+  (if (= rem 0)
+    (progn (need (= p end) "Wasm table section trailing bytes") t)
+    (progn
+      (need (< p end) "truncated Wasm table reftype")
+      (let ((rt (byte b p)))
+        (need (or (= rt 112) (= rt 111)) (cat "invalid Wasm table reftype=" (str rt)))
+        (wasm-check-tables b (wasm-check-limits b (+ p 1) end 65536 "table") end (- rem 1))))))
+
+;; Validate Wasm memory section (exactly 1 non-shared 32-bit linear memory <= 65536 pages, exact section end).
+(def- wasm-check-memories ((b str) (body i64) (end i64)) -> bool
+  (let* ((cnt (wasm-u32-leb b body end 1 0))
+         (_ (need (= (car cnt) 1) (cat "Wasm module must declare exactly 1 memory (found " (str (car cnt)) ")")))
+         (after (wasm-check-limits b (cdr cnt) end 65536 "memory")))
+    (need (= after end) "Wasm memory section trailing bytes")
+    t))
+
+;; Parse export section entries enforcing valid kinds (0..4) and unique names, returning (name . kind) pairs.
+(def- wasm-parse-exports ((b str) (p i64) (end i64) (rem i64) (acc (list (pair str i64)))) -> (list (pair str i64))
   (if (= rem 0)
     (progn (need (= p end) "Wasm export section trailing bytes") acc)
-    (let* ((nl (wasm-u32-leb b p 1 0))
+    (let* ((nl (wasm-u32-leb b p end 1 0))
            (ns (cdr nl))
            (ne (+ ns (car nl)))
            (_ (need (<= ne end) "Wasm export name truncated"))
            (nm (sub b ns ne))
+           (_ (need (= (export-kind-of nm acc) -1) (cat "duplicate Wasm export: " nm)))
            (kp (+ ne 1))
            (_ (need (<= kp end) "Wasm export kind truncated"))
-           (ix (wasm-u32-leb b kp 1 0)))
+           (kd (byte b ne))
+           (_ (need (and (>= kd 0) (<= kd 4)) (cat "invalid Wasm export kind=" (str kd))))
+           (ix (wasm-u32-leb b kp end 1 0)))
       (need (<= (cdr ix) end) "Wasm export index truncated")
-      (wasm-parse-exports b (cdr ix) end (- rem 1) (cons nm acc)))))
+      (wasm-parse-exports b (cdr ix) end (- rem 1) (cons (cons nm kd) acc)))))
 
-;; Walk every section of a Wasm binary, enforcing canonical order, 0 imports, and stripped metadata.
-(def- wasm-walk-sections ((b str) (p i64) (last-rank i64) (allow-name bool) (exps (list str))) -> (list str)
+;; Validate custom section name against forbidden debug, provenance, and dynamic-linking metadata.
+(def- wasm-check-custom ((b str) (body i64) (end i64) (allow-name bool)) -> bool
+  (let* ((nl (wasm-u32-leb b body end 1 0))
+         (ns (cdr nl))
+         (ne (+ ns (car nl)))
+         (_ (need (<= ne end) "truncated Wasm custom section name"))
+         (cname (sub b ns ne)))
+    (need (not (equal cname "producers")) "forbidden Wasm custom section: producers")
+    (need (not (equal cname "sourceMappingURL")) "forbidden Wasm custom section: sourceMappingURL")
+    (need (not (equal cname "external_debug_info")) "forbidden Wasm custom section: external_debug_info")
+    (need (not (equal cname "linking")) "forbidden Wasm custom section: linking")
+    (need (not (equal cname "dylink")) "forbidden Wasm custom section: dylink")
+    (need (not (equal cname "dylink.0")) "forbidden Wasm custom section: dylink.0")
+    (need (or allow-name (not (equal cname "name"))) "unexpected unstripped Wasm custom section: name")
+    t))
+
+;; Walk every section of a Wasm binary, enforcing canonical order, 0 imports, memory/table/start bounds, and exports.
+(def- wasm-walk-sections ((b str) (p i64) (last-rank i64) (allow-name bool) (exps (list (pair str i64))))
+  -> (list (pair str i64))
   (let ((n (len b)))
     (if (= p n)
       exps
       (let* ((id (byte b p))
              (rk (wasm-sec-rank id))
              (_ (need (>= rk 0) (cat "unknown Wasm section id=" (str id))))
-             (sz (wasm-u32-leb b (+ p 1) 1 0))
+             (sz (wasm-u32-leb b (+ p 1) n 1 0))
              (body (cdr sz))
              (end (+ body (car sz)))
              (_ (need (<= end n) "truncated Wasm section")))
         (cond
           ((= id 0)
-           (let* ((nl (wasm-u32-leb b body 1 0))
-                  (ns (cdr nl))
-                  (ne (+ ns (car nl)))
-                  (_ (need (<= ne end) "truncated Wasm custom section name"))
-                  (cname (sub b ns ne)))
-             (need (not (equal cname "producers")) "forbidden Wasm custom section: producers")
-             (need (not (equal cname "sourceMappingURL")) "forbidden Wasm custom section: sourceMappingURL")
-             (need (or allow-name (not (equal cname "name"))) "unexpected unstripped Wasm custom section: name")
-             (wasm-walk-sections b end last-rank allow-name exps)))
+           (wasm-check-custom b body end allow-name)
+           (wasm-walk-sections b end last-rank allow-name exps))
           ((= id 2)
-           (let ((cnt (wasm-u32-leb b body 1 0)))
+           (let ((cnt (wasm-u32-leb b body end 1 0)))
              (need (= (car cnt) 0) (cat "Wasm module must have 0 imports (found " (str (car cnt)) ")"))
              (need (= (cdr cnt) end) "Wasm import section trailing bytes")
              (need (> rk last-rank) "out-of-order Wasm import section")
              (wasm-walk-sections b end rk allow-name exps)))
+          ((= id 4)
+           (need (> rk last-rank) "out-of-order Wasm table section")
+           (let ((cnt (wasm-u32-leb b body end 1 0)))
+             (wasm-check-tables b (cdr cnt) end (car cnt))
+             (wasm-walk-sections b end rk allow-name exps)))
+          ((= id 5)
+           (need (> rk last-rank) "out-of-order Wasm memory section")
+           (wasm-check-memories b body end)
+           (wasm-walk-sections b end rk allow-name exps))
           ((= id 7)
            (need (> rk last-rank) "out-of-order Wasm export section")
-           (let* ((cnt (wasm-u32-leb b body 1 0))
+           (let* ((cnt (wasm-u32-leb b body end 1 0))
                   (parsed (wasm-parse-exports b (cdr cnt) end (car cnt) exps)))
              (wasm-walk-sections b end rk allow-name parsed)))
+          ((= id 8)
+           (need nil "forbidden Wasm start section (playground modules must not auto-execute on instantiate)")
+           exps)
           (t
            (need (> rk last-rank) (cat "out-of-order Wasm section id=" (str id)))
            (wasm-walk-sections b end rk allow-name exps)))))))
@@ -110,14 +167,18 @@
       (need (not (s/contains b (car pats))) (cat "forbidden provenance string '" (car pats) "' in " path))
       (check-no-provenance path b (cdr pats)))))
 
-;; Assert every required export exists and every forbidden export is absent.
-(def- check-export-lists ((path str) (exps (list str)) (req (list str)) (forbid (list str))) -> bool
+;; Assert every required export exists with exact kind (memory=2, functions=0) and forbidden exports are absent.
+(def- check-export-lists ((path str) (exps (list (pair str i64))) (req (list str)) (forbid (list str))) -> bool
   (cond
     ((not (null req))
-     (need (str-in-list (car req) exps) (cat path " missing required export: " (car req)))
-     (check-export-lists path exps (cdr req) forbid))
+     (let* ((nm (car req))
+            (want (if (equal nm "memory") 2 0))
+            (got (export-kind-of nm exps)))
+       (need (= got want)
+         (cat path " missing or mistyped required export " nm " (want kind=" (str want) " got=" (str got) ")"))
+       (check-export-lists path exps (cdr req) forbid)))
     ((not (null forbid))
-     (need (not (str-in-list (car forbid) exps)) (cat path " exports forbidden symbol: " (car forbid)))
+     (need (= (export-kind-of (car forbid) exps) -1) (cat path " exports forbidden symbol: " (car forbid)))
      (check-export-lists path exps nil (cdr forbid)))
     (t t)))
 
