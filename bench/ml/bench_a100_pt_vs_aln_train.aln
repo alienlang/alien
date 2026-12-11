@@ -34,7 +34,7 @@
 ;;;        [--sparse-embed-grad 1|0] [--f32-dgrad-msplit 2]
 ;;;        [--stripe 128] [--pad-vocab 1|0] [--full-parity 0|1]
 ;;;        [--matched-bf16-grad 1|0] [--round-attn-grad 0|1] [--round-weight-grad 0|1]
-;;;        [--trials 5] [--reps 20] [--device 0]
+;;;        [--matched-step5 auto|1|0] [--trials 5] [--reps 20] [--device 0]
 
 (import str :as s)
 (import ml.runtime :as rt)
@@ -305,20 +305,28 @@
 ;; Elements per parameter chunk file (128 MiB of f32, under the runtime's single-read cap).
 (def chunk-elems () -> i64 33554432)
 
-;; Uploads the chunked flat f32 init params.f32.NNN of [k*chunk, n) into slot p.
-(def load-params! ((sess rt/RtSession) (dir str) (p i64) (n i64) (k i64)) -> any (!io !fs !fs-ro !net !try)
+;; Uploads chunked flat f32 files <stem>.NNN of [k*chunk, n) into device slot p, failing closed on extra trailing chunks.
+(def load-chunked! ((sess rt/RtSession) (dir str) (stem str) (p i64) (n i64) (k i64)) -> any (!io !fs !fs-ro !net !try)
   (let ((off (fx* k (chunk-elems))))
-    (if (fx>= off n) nil
+    (if (fx>= off n)
+      (let ((extra (cat dir "/" stem "." (pad3 k))))
+        (if (not (null (sys-stat extra)))
+          (error (cat "FATAL [" stem "]: unexpected extra trailing chunk " extra))
+          nil))
       (let* ((cnt (if (fx< (fx- n off) (chunk-elems)) (fx- n off) (chunk-elems)))
-             (path (cat dir "/params.f32." (pad3 k)))
+             (path (cat dir "/" stem "." (pad3 k)))
              (raw (read-file path)))
         (if (not (fx= (len raw) (fx* 4 cnt)))
-          (error (cat "FATAL [params]: " path " has " (str (len raw)) " bytes, expected " (str (fx* 4 cnt))))
+          (error (cat "FATAL [" stem "]: " path " has " (str (len raw)) " bytes, expected " (str (fx* 4 cnt))))
           (let ((tmp (must (rt/rt-upload-bytes sess "f32" cnt raw) (cat "upload " path))))
             (must (xf/xf-cast! sess tmp (xat p off) cnt) "place-chunk")
             (must (rt/rt-sync sess) "sync-chunk")
             (must (rt/rt-free sess tmp) "free-chunk")
-            (load-params! sess dir p n (fx+ k 1))))))))
+            (load-chunked! sess dir stem p n (fx+ k 1))))))))
+
+;; Uploads the chunked flat f32 init params.f32.NNN of [k*chunk, n) into slot p.
+(def load-params! ((sess rt/RtSession) (dir str) (p i64) (n i64) (k i64)) -> any (!io !fs !fs-ro !net !try)
+  (load-chunked! sess dir "params.f32" p n k))
 
 ;; Appends elements [off, n) of an f32 slot to path in 32 MiB pieces (under the string size cap).
 (def dump-go ((sess rt/RtSession) (h i64) (n i64) (off i64) (path str)) -> any (!io !fs !fs-ro !net !try)
@@ -431,7 +439,7 @@
          (pb (if bf (alloc! sess "bf16" (fx- ns prefix)) 0)))
     (if (fx> ns n) (must (xf/xf-zero! sess (xat p n) (fx- ns n)) "zero-pad-rows") nil)
     (if bf (must (xf/xf-cast! sess (xat p prefix) pb (fx- ns prefix)) "cast-shadow") nil)
-    (put-all c (list (cons "P" p) (cons "PB" pb) (cons "W" (if bf pb p)) (cons "G" (zeros! sess gn))
+    (put-all c (list (cons "P" p) (cons "PB" pb) (cons "W" (if bf pb p)) (cons "G" (zeros! sess gn)) (cons "gn" gn)
                      (cons "GB" (if bwg (alloc! sess "bf16" (fx- ns prefix)) 0))
                      (cons "eprev" (if (get c "seg") (must (rt/rt-fill sess 'i64 (gi c "M") 0) "fill-prev") 0))
                      (cons "emask" (if (get c "seg") (must (rt/rt-fill sess 'i32 (fx/ (fx+ (gi c "V") 31) 32) 0) "fill-mask")
@@ -1105,6 +1113,48 @@
     (if full (dump-slot! sess (gi ctx "P") (n-params ctx) (cat dir "/alien_params.f32")) nil)
     (list losses gnorms pnorm)))
 
+;; Advances optimizer state beta-power step counter n times via XFORM_OPT_BEGIN.
+(def opt-advance-n! ((sess rt/RtSession) (st i64) (lr f64) (n i64)) -> any (!io !net !try)
+  (if (fx<= n 0) nil
+    (progn
+      (must (xf/xf-opt-begin! sess st lr 0.9 0.95) "opt-advance")
+      (opt-advance-n! sess st lr (fx- n 1)))))
+
+;; Replays the captured graph on batch 5 from PyTorch's exact step-4 (params, m, v, t=4) state for BF16 parity.
+;; Leaves G, emask and eprev intact from the timed batch-1 replays so sparse-embed carry-over clearing is live-tested.
+(def run-matched-step5! ((sess rt/RtSession) (ctx (map str any)) (gid i64) (dir str) (mode str)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((probe (cat dir "/ref_step4_params.f32.000"))
+         (have (not (null (sys-stat probe))))
+         (want (and (get ctx "bf16") (get ctx "full") (not (equal mode "0")))))
+    (cond
+      ((not want) nil)
+      ((and (equal mode "1") (not have)) (error (cat "FATAL [matched-step5]: missing " probe)))
+      ((not have) nil)
+      (t
+       (let* ((n (n-params ctx)) (ns (n-store ctx)) (prefix (off-layer ctx 0))
+              (p (gi ctx "P")) (am (gi ctx "AM")) (av (gi ctx "AV")) (st (gi ctx "state")))
+         (load-chunked! sess dir "ref_step4_params.f32" p n 0)
+         (load-chunked! sess dir "ref_step4_m.f32" am n 0)
+         (load-chunked! sess dir "ref_step4_v.f32" av n 0)
+         (if (fx> ns n)
+           (progn
+             (must (xf/xf-zero! sess (xat p n) (fx- ns n)) "m5-zero-p-pad")
+             (must (xf/xf-zero! sess (xat am n) (fx- ns n)) "m5-zero-m-pad")
+             (must (xf/xf-zero! sess (xat av n) (fx- ns n)) "m5-zero-v-pad"))
+           nil)
+         (must (xf/xf-cast! sess (xat p prefix) (gi ctx "PB") (fx- ns prefix)) "m5-cast-shadow")
+         (must (xf/xf-zero! sess st 8) "m5-zero-state")
+         (opt-advance-n! sess st (base-lr) (fx- (parity-batches) 1))
+         (must (rt/rt-sync sess) "m5-prep-sync")
+         (use-batch! sess ctx (parity-batches))
+         (must (cg/cg-run! sess gid t 1) "m5-run")
+         (let* ((loss (raw-f32-at (must (rt/rt-download-bytes sess (gi ctx "loss")) "m5-dl-loss") 0))
+                (gn (f64sqrt (state-sumsq! sess st))))
+           (write-file (cat dir "/alien_matched_step5_loss.f32") (f32-bytes loss))
+           (write-file (cat dir "/alien_matched_step5_gnorm.f32") (f32-bytes gn))
+           (dump-grads! sess ctx (cat dir "/alien_matched_step5_grads.f32"))
+           (dump-slot! sess p n (cat dir "/alien_matched_step5_params.f32"))))))))
+
 ;; Removes old outputs before any new run can write a partial set of parity files.
 (def clear-outputs! ((dir str) (files (list str))) -> any !fs
   (if (null files) nil
@@ -1121,7 +1171,9 @@
          (dir (cat data "/" (get cfg "cell")))
          (_c (clear-outputs! dir (list "alien_result.json" "alien_losses.f32" "alien_gnorms.f32" "alien_pnorm.f32"
                                       "alien_grads.f32" "alien_grads_step5.f32" "alien_params.f32"
-                                      "alien_tensor_gnorms.f32" "alien_tensor_pnorms.f32")))
+                                      "alien_tensor_gnorms.f32" "alien_tensor_pnorms.f32"
+                                      "alien_matched_step5_loss.f32" "alien_matched_step5_gnorm.f32"
+                                      "alien_matched_step5_grads.f32" "alien_matched_step5_params.f32")))
          (adt (if (get cfg "bf16") "bf16" "f32"))
          (full (or (get opts "full") (s/starts-with (get cfg "cell") "gpt-")))
          (mc (put-all cfg (list (cons "matched" (get opts "matched")) (cons "stripe" stripe)
@@ -1146,6 +1198,7 @@
          (e0 (must (cs/event-create! sess) "ev-create"))
          (e1 (must (cs/event-create! sess) "ev-create"))
          (tr (reverse (time-trials! sess gid e0 e1 (gi opts "trials") (gi opts "reps") nil)))
+         (_m5 (run-matched-step5! sess ctx gid dir (get opts "mstep5")))
          (peak (or (get info "peak_bytes") "null"))
          (js (result-json (put ctx "gpu_name" (gpu-label info)) (pair-col tr t nil) (pair-col tr nil nil) peak
                           (nth 0 par) (nth 1 par) (nth 2 par) (gi opts "reps"))))
@@ -1180,7 +1233,8 @@
                        (cons "splitk" (not (equal (argv-opt "--splitk-dgrad" "1") "0")))
                        (cons "splitk_n" (argv-int "--splitk-n" 0))
                        (cons "seg" (not (equal (argv-opt "--sparse-embed-grad" "1") "0")))
-                       (cons "msplit" (argv-int "--f32-dgrad-msplit" 2)))))
+                       (cons "msplit" (argv-int "--f32-dgrad-msplit" 2))
+                       (cons "mstep5" (argv-opt "--matched-step5" "auto")))))
 
 ;; Entry point.
 (def main () (!io !fs !fs-ro !net !exec !try)

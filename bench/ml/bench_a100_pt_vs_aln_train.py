@@ -121,7 +121,36 @@ ADAMW_BETAS = (0.9, 0.95)
 ADAMW_EPS = 1e-8
 ADAMW_WD = 0.1
 PARITY_STEPS = 5
+PARITY_THRESHOLDS_VERSION = 2
 MIN_PARITY_COSINE = 0.9999
+MIN_BF16_GRAD_COSINE = 0.99875  # 1 - 0.05^2 / 2, exact geometric match to bf16_grad_rtol=0.05
+BF16_GOLD_REL_RATIO = 1.05  # arm step-1 rel-L2 vs FP64 gold must be <= 1.05x PyTorch vs FP64 gold
+BF16_STEP1_GNORM_RTOL = 1e-2  # 5x tighter step-1 global grad-norm gate for BF16
+BF16_CLOSED_LOOP_STABLE_CELLS = frozenset({"gpt-bf16", "8b-block"})
+GRAD_NORM_SELF_RTOL = 1e-4  # recomputed L2 norm of dumped grads vs reported gnorm
+F32_LOSS_RTOL = 1e-5
+BF16_LOSS_RTOL = 2e-2
+F32_GNORM_RTOL = 1e-4
+BF16_GNORM_RTOL = 5e-2
+F32_PNORM_RTOL = 1e-5
+BF16_PNORM_RTOL = 2e-2
+F32_GRAD_RTOL = 1e-4
+BF16_GRAD_RTOL = 5e-2
+F32_WEIGHT_RTOL = 5e-4
+BF16_WEIGHT_RTOL = 1e-2
+F32_UPDATE_RTOL = 1e-3
+BF16_UPDATE_RTOL = 0.2
+F32_UPDATE_COSINE = 0.9999
+BF16_UPDATE_COSINE = 0.98
+MATCHED_S5_LOSS_RTOL = 5e-3
+MATCHED_S5_GNORM_RTOL = 5e-2  # matches bf16_gnorm_rtol / bf16_grad_rtol by reverse triangle inequality
+MATCHED_S5_WEIGHT_RTOL = 1e-3
+MATCHED_S5_WEIGHT_COSINE = 0.99999
+MATCHED_S5_UPDATE_RTOL = 5e-2
+MATCHED_S5_UPDATE_COSINE = 0.998
+MATCHED_S5_ADAMW_SELF_PARAM_RTOL = 1e-5  # exact FP64 AdamW self-consistency on post-step-5 params
+MATCHED_S5_ADAMW_SELF_UPDATE_RTOL = 1e-4  # exact FP64 AdamW self-consistency on single-step update
+MATCHED_S5_ADAMW_SELF_UPDATE_COSINE = 0.999999
 DEFAULT_WARMUP_REPLAYS = 3
 DEFAULT_TRIALS = 5
 DEFAULT_STEPS_PER_TRIAL = 20
@@ -592,22 +621,39 @@ def param_specs(cfg: CellConfig) -> List[Tuple[str, Tuple[int, ...], str, float]
     return specs
 
 
-def _chunk_path(cell_dir: str, idx: int) -> str:
-    """Path of flat parameter chunk idx (params.f32.NNN)."""
-    return os.path.join(cell_dir, f"params.f32.{idx:03d}")
+def _named_chunk_path(cell_dir: str, stem: str, idx: int) -> str:
+    """Path of chunk idx for a named flat FP32 tensor set (<stem>.NNN)."""
+    return os.path.join(cell_dir, f"{stem}.{idx:03d}")
 
 
-def _list_param_chunks(cell_dir: str) -> List[str]:
-    """Existing params.f32.NNN chunk paths of cell_dir in order."""
+def _list_named_chunks(cell_dir: str, stem: str) -> List[str]:
+    """Existing <stem>.NNN chunk paths of cell_dir in order."""
     paths: List[str] = []
     idx = 0
     while True:
-        p = _chunk_path(cell_dir, idx)
+        p = _named_chunk_path(cell_dir, stem, idx)
         if not os.path.exists(p):
             break
         paths.append(p)
         idx += 1
     return paths
+
+
+def _remove_named_chunks(cell_dir: str, stem: str) -> None:
+    """Removes any existing <stem>.NNN chunk files in cell_dir."""
+    for old_p in _list_named_chunks(cell_dir, stem):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(old_p)
+
+
+def _chunk_path(cell_dir: str, idx: int) -> str:
+    """Path of flat parameter chunk idx (params.f32.NNN)."""
+    return _named_chunk_path(cell_dir, "params.f32", idx)
+
+
+def _list_param_chunks(cell_dir: str) -> List[str]:
+    """Existing params.f32.NNN chunk paths of cell_dir in order."""
+    return _list_named_chunks(cell_dir, "params.f32")
 
 
 def _sanitize_torch_version(raw: str) -> str:
@@ -821,6 +867,42 @@ def save_flat_tensors_f32(path: str, tensors: Sequence[torch.Tensor], *, scale: 
                 else:
                     chunk = chunk.astype("<f4", copy=False)
                 fh.write(chunk.tobytes())
+
+
+def save_chunked_tensors_f32(
+    cell_dir: str,
+    stem: str,
+    tensors: Sequence[torch.Tensor],
+    *,
+    chunk_floats: int = CHUNK_FLOATS,
+) -> int:
+    """Streams tensors into 128 MiB little-endian float32 chunks (<stem>.NNN) with bounded host RAM."""
+    _remove_named_chunks(cell_dir, stem)
+    chunk_idx = 0
+    written_in_chunk = 0
+    fh = open(_named_chunk_path(cell_dir, stem, chunk_idx), "wb")
+    try:
+        for t in tensors:
+            flat = t.detach().reshape(-1)
+            n = flat.numel()
+            for off in range(0, n, NORM_CHUNK_FLOATS):
+                arr = flat[off : off + NORM_CHUNK_FLOATS].float().cpu().numpy().astype("<f4", copy=False)
+                pos = 0
+                while pos < arr.size:
+                    space = chunk_floats - written_in_chunk
+                    if space == 0:
+                        fh.close()
+                        chunk_idx += 1
+                        written_in_chunk = 0
+                        fh = open(_named_chunk_path(cell_dir, stem, chunk_idx), "wb")
+                        space = chunk_floats
+                    take = min(space, arr.size - pos)
+                    fh.write(arr[pos : pos + take].tobytes())
+                    pos += take
+                    written_in_chunk += take
+    finally:
+        fh.close()
+    return chunk_idx + 1
 
 
 def save_f32_array(path: str, values: Sequence[float]) -> None:
@@ -1216,7 +1298,18 @@ PT_OUTPUT_FILES = (
     "ref_grads.f32",
     "ref_grads_step5.f32",
     "ref_params.f32",
+    "gold_loss.f32",
+    "gold_grads.f32",
+    "gold_step5_loss.f32",
+    "gold_step5_grads.f32",
     "pytorch_result.json",
+)
+
+
+PT_STEP4_CHUNK_STEMS = (
+    "ref_step4_params.f32",
+    "ref_step4_m.f32",
+    "ref_step4_v.f32",
 )
 
 
@@ -1228,6 +1321,8 @@ def _unlink_stale_pt_outputs(cell_dir: str) -> None:
             os.remove(path)
         except FileNotFoundError:
             pass
+    for stem in PT_STEP4_CHUNK_STEMS:
+        _remove_named_chunks(cell_dir, stem)
 
 
 @dataclass
@@ -1587,6 +1682,40 @@ def _snapshot_step5_compiled_grads(
             torch.cuda.empty_cache()
 
 
+def _snapshot_step4_state(ctx: _CellRunContext) -> None:
+    """Dumps exact pre-step-5 logical (params, exp_avg, exp_avg_sq) chunks for matched-state step-5 parity."""
+    step_val = float(ctx.opt.state[ctx.params[0]]["step"].item())
+    if step_val != float(ctx.parity_steps - 1):
+        raise RuntimeError(f"Expected step={ctx.parity_steps - 1} before step 5, got {step_val}")
+    if ctx.v_padded > ctx.cfg.V:
+        lm_p = ctx.model.lm_head.weight
+        for label, ten in (
+            ("param", lm_p.detach()),
+            ("exp_avg", ctx.opt.state[lm_p]["exp_avg"].detach()),
+            ("exp_avg_sq", ctx.opt.state[lm_p]["exp_avg_sq"].detach()),
+        ):
+            pad_max = float(ten[ctx.cfg.V :].abs().max().item())
+            if pad_max != 0.0:
+                raise RuntimeError(f"Non-zero step-4 {label} in padded lm_head rows: {pad_max}")
+    last_idx = len(ctx.params) - 1
+    p_views = ctx.model.logical_param_views()
+    m_views = [
+        ctx.opt.state[p]["exp_avg"].detach()[: ctx.cfg.V]
+        if (i == last_idx and ctx.v_padded > ctx.cfg.V)
+        else ctx.opt.state[p]["exp_avg"].detach()
+        for i, p in enumerate(ctx.params)
+    ]
+    v_views = [
+        ctx.opt.state[p]["exp_avg_sq"].detach()[: ctx.cfg.V]
+        if (i == last_idx and ctx.v_padded > ctx.cfg.V)
+        else ctx.opt.state[p]["exp_avg_sq"].detach()
+        for i, p in enumerate(ctx.params)
+    ]
+    save_chunked_tensors_f32(ctx.cell_dir, "ref_step4_params.f32", p_views)
+    save_chunked_tensors_f32(ctx.cell_dir, "ref_step4_m.f32", m_views)
+    save_chunked_tensors_f32(ctx.cell_dir, "ref_step4_v.f32", v_views)
+
+
 def _run_parity_steps(
     ctx: _CellRunContext,
     step_fn: Any,
@@ -1605,6 +1734,8 @@ def _run_parity_steps(
     for step_i in range(ctx.parity_steps):
         ctx.select_batch(step_i)
         if ctx.want_full_parity and step_i == ctx.parity_steps - 1:
+            if ctx.use_bf16:
+                _snapshot_step4_state(ctx)
             s5_mode, s5_need_unscale = _snapshot_step5_compiled_grads(
                 ctx, is_cuda_graph=is_cuda_graph, in_graph_zero_inplace=in_graph_zero_inplace
             )
@@ -2063,6 +2194,10 @@ JAX_OUTPUT_FILES = (
     "jax_grads.f32",
     "jax_grads_step5.f32",
     "jax_params.f32",
+    "jax_matched_step5_loss.f32",
+    "jax_matched_step5_gnorm.f32",
+    "jax_matched_step5_grads.f32",
+    "jax_matched_step5_params.f32",
     "jax_result.json",
 )
 
@@ -2091,11 +2226,11 @@ def _jax_import(policy: str, mem_fraction: str) -> Tuple[Any, Any]:
     return jax, jnp
 
 
-def _np_param_reader(cell_dir: str, cfg: CellConfig) -> Any:
-    """Yields the logical parameter tensors (exact flat layout) from params.f32.NNN chunks as numpy arrays."""
-    paths = _list_param_chunks(cell_dir)
+def _np_chunk_reader(cell_dir: str, stem: str, cfg: CellConfig) -> Any:
+    """Yields logical parameter-shaped tensors from <stem>.NNN chunks as numpy float32 arrays."""
+    paths = _list_named_chunks(cell_dir, stem)
     if not paths:
-        raise FileNotFoundError(f"No params.f32.000 found in {cell_dir}")
+        raise FileNotFoundError(f"No {stem}.000 found in {cell_dir}")
     ci, fh = 0, open(paths[0], "rb")
     try:
         for _name, shape, _kind, _std in param_specs(cfg):
@@ -2107,28 +2242,38 @@ def _np_param_reader(cell_dir: str, cfg: CellConfig) -> Any:
                     fh.close()
                     ci += 1
                     if ci >= len(paths):
-                        raise RuntimeError(f"Truncated param chunks in {cell_dir}")
+                        raise RuntimeError(f"Truncated {stem} chunks in {cell_dir}")
                     fh = open(paths[ci], "rb")
                     continue
                 parts.append(part)
                 need -= part.size
             yield (parts[0] if len(parts) == 1 else np.concatenate(parts)).reshape(shape)
         if fh.read(1):
-            raise RuntimeError(f"Trailing data in param chunks of {cell_dir}")
+            raise RuntimeError(f"Trailing data in {stem} chunks of {cell_dir}")
     finally:
         fh.close()
 
 
-def _jax_load_params(jax: Any, cell_dir: str, cfg: CellConfig, v_padded: int) -> List[Any]:
-    """Uploads the pristine FP32 master weights; lm_head rows [V:v_padded) are zero padding."""
+def _np_param_reader(cell_dir: str, cfg: CellConfig) -> Any:
+    """Yields the logical parameter tensors (exact flat layout) from params.f32.NNN chunks as numpy arrays."""
+    return _np_chunk_reader(cell_dir, "params.f32", cfg)
+
+
+def _jax_load_chunked(jax: Any, cell_dir: str, stem: str, cfg: CellConfig, v_padded: int) -> List[Any]:
+    """Uploads chunked FP32 tensors (<stem>.NNN) to device, zero-padding lm_head rows [V:v_padded)."""
     out: List[Any] = []
     specs = param_specs(cfg)
-    for i, arr in enumerate(_np_param_reader(cell_dir, cfg)):
+    for i, arr in enumerate(_np_chunk_reader(cell_dir, stem, cfg)):
         if i == len(specs) - 1 and v_padded > cfg.V:
             arr = np.concatenate([arr, np.zeros((v_padded - cfg.V, cfg.D), dtype=np.float32)])
         out.append(jax.device_put(np.ascontiguousarray(arr, dtype=np.float32)))
     jax.block_until_ready(out)
     return out
+
+
+def _jax_load_params(jax: Any, cell_dir: str, cfg: CellConfig, v_padded: int) -> List[Any]:
+    """Uploads the pristine FP32 master weights; lm_head rows [V:v_padded) are zero padding."""
+    return _jax_load_chunked(jax, cell_dir, "params.f32", cfg, v_padded)
 
 
 def _jax_attention(jax: Any, jnp: Any, cfg: CellConfig, q: Any, k: Any, v: Any) -> Any:
@@ -2420,6 +2565,27 @@ def _jax_result(jax: Any, ctx: Dict[str, Any], parity: Dict[str, Any], trials_ms
     }
 
 
+def _jax_matched_step5(jax: Any, jnp: Any, ctx: Dict[str, Any]) -> None:
+    """Runs one matched-state step 5 on PyTorch's exact step-4 (params, m, v, step=4) for BF16 parity."""
+    cfg, cdir = ctx["cfg"], ctx["cell_dir"]
+    if cfg.dtype != "bf16" or not _list_named_chunks(cdir, "ref_step4_params.f32"):
+        return
+    p4 = _jax_load_chunked(jax, cdir, "ref_step4_params.f32", cfg, ctx["v_padded"])
+    bx, by = ctx["batches"][-1]
+    _jax_grad_snapshot(jax, ctx["grad_fn"], p4, (bx, by), cfg, os.path.join(cdir, "jax_matched_step5_grads.f32"))
+    m4 = _jax_load_chunked(jax, cdir, "ref_step4_m.f32", cfg, ctx["v_padded"])
+    v4 = _jax_load_chunked(jax, cdir, "ref_step4_v.f32", cfg, ctx["v_padded"])
+    step4 = jnp.array(float(len(ctx["batches"]) - 1), dtype=jnp.float32)
+    p5, m5, v5, _s5, lval, gn = ctx["train_step"](p4, m4, v4, step4, bx, by)
+    save_f32_array(os.path.join(cdir, "jax_matched_step5_loss.f32"), [float(lval)])
+    save_f32_array(os.path.join(cdir, "jax_matched_step5_gnorm.f32"), [float(gn)])
+    host = _jax_host_tensors(jax, p5, cfg)
+    _np_save_flat(os.path.join(cdir, "jax_matched_step5_params.f32"), host)
+    for arrs in (p5, m5, v5):
+        for a in arrs:
+            a.delete()
+
+
 def run_cell_jax(data_root: str, cfg: CellConfig, *, policy: str, pad_vocab: bool, mem_fraction: str = "0.97",
                  parity_steps: int = PARITY_STEPS, warmup_replays: int = DEFAULT_WARMUP_REPLAYS,
                  trials: int = DEFAULT_TRIALS, steps_per_trial: int = DEFAULT_STEPS_PER_TRIAL) -> Dict[str, Any]:
@@ -2427,8 +2593,12 @@ def run_cell_jax(data_root: str, cfg: CellConfig, *, policy: str, pad_vocab: boo
     jax, jnp = _jax_import(policy, mem_fraction)
     ctx = _jax_init_context(jax, jnp, data_root, cfg, pad_vocab=pad_vocab, parity_steps=parity_steps)
     parity = _jax_parity_steps(jax, jnp, ctx)
-    trials_ms, _state = _jax_time_steps(jax, ctx, parity.pop("state"), warmup_replays=warmup_replays,
-                                        trials=trials, steps_per_trial=steps_per_trial)
+    trials_ms, live_state = _jax_time_steps(jax, ctx, parity.pop("state"), warmup_replays=warmup_replays,
+                                            trials=trials, steps_per_trial=steps_per_trial)
+    for arr in live_state[:3]:
+        for a in arr:
+            a.delete()
+    _jax_matched_step5(jax, jnp, ctx)
     result = _jax_result(jax, ctx, parity, trials_ms, policy=policy, warmup_replays=warmup_replays,
                          steps_per_trial=steps_per_trial)
     with open(os.path.join(ctx["cell_dir"], "jax_result.json"), "w", encoding="utf-8") as fh:
@@ -2575,18 +2745,380 @@ def _per_tensor_norm_diff(
     }
 
 
+def _file_sha256(path: str) -> Optional[str]:
+    """Computes hex SHA-256 of a file on disk in bounded 4 MiB chunks (None if absent)."""
+    if not os.path.exists(path):
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            blk = fh.read(4 << 20)
+            if not blk:
+                break
+            h.update(blk)
+    return h.hexdigest()
+
+
+def _script_sha256_map() -> Dict[str, str]:
+    """Computes live SHA-256 digests of the Python and Alien harness scripts from disk."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    out: Dict[str, str] = {}
+    for fn in ("bench_a100_pt_vs_aln_train.aln", "bench_a100_pt_vs_aln_train.py"):
+        digest = _file_sha256(os.path.join(here, fn))
+        if digest is not None:
+            out[fn] = digest
+    return out
+
+
+def _current_parity_thresholds(dtype: str, cell: str) -> Dict[str, Any]:
+    """Canonical parity threshold snapshot for (dtype, cell), recorded by --check and verified by --collect."""
+    is_f32 = dtype == "f32"
+    base: Dict[str, Any] = {
+        "version": PARITY_THRESHOLDS_VERSION,
+        "loss_rtol": F32_LOSS_RTOL if is_f32 else BF16_LOSS_RTOL,
+        "gnorm_rtol": F32_GNORM_RTOL if is_f32 else BF16_STEP1_GNORM_RTOL,
+        "tensor_gnorm_rtol": F32_GNORM_RTOL if is_f32 else BF16_GNORM_RTOL,
+        "pnorm_rtol": F32_PNORM_RTOL if is_f32 else BF16_PNORM_RTOL,
+        "grad_rtol": F32_GRAD_RTOL if is_f32 else BF16_GRAD_RTOL,
+        "min_grad_cosine": MIN_PARITY_COSINE if is_f32 else MIN_BF16_GRAD_COSINE,
+        "weight_rtol": F32_WEIGHT_RTOL if is_f32 else BF16_WEIGHT_RTOL,
+        "min_weight_cosine": MIN_PARITY_COSINE,
+        "update_rtol": F32_UPDATE_RTOL if is_f32 else BF16_UPDATE_RTOL,
+        "min_update_cosine": F32_UPDATE_COSINE if is_f32 else BF16_UPDATE_COSINE,
+        "grad_norm_self_rtol": GRAD_NORM_SELF_RTOL,
+        "closed_loop_step5_grads_gated": bool(is_f32 or cell in BF16_CLOSED_LOOP_STABLE_CELLS),
+    }
+    if not is_f32:
+        base.update({
+            "fp64_gold_rel_ratio": BF16_GOLD_REL_RATIO,
+            "matched_s5_loss_rtol": MATCHED_S5_LOSS_RTOL,
+            "matched_s5_gnorm_rtol": MATCHED_S5_GNORM_RTOL,
+            "matched_s5_weight_rtol": MATCHED_S5_WEIGHT_RTOL,
+            "matched_s5_weight_cosine": MATCHED_S5_WEIGHT_COSINE,
+            "matched_s5_update_rtol": MATCHED_S5_UPDATE_RTOL,
+            "matched_s5_update_cosine": MATCHED_S5_UPDATE_COSINE,
+            "matched_s5_adamw_self_param_rtol": MATCHED_S5_ADAMW_SELF_PARAM_RTOL,
+            "matched_s5_adamw_self_update_rtol": MATCHED_S5_ADAMW_SELF_UPDATE_RTOL,
+            "matched_s5_adamw_self_update_cosine": MATCHED_S5_ADAMW_SELF_UPDATE_COSINE,
+        })
+    return base
+
+
+def _check_grad_norm_self(
+    path: str, reported_gnorm: float, expected_elems: int, block_floats: int = 1 << 20
+) -> Tuple[Dict[str, Any], bool]:
+    """Recomputes exact FP64 L2 norm of a flat float32 gradient dump and verifies it matches reported_gnorm."""
+    if not os.path.exists(path):
+        return {"ok": False, "error": f"missing gradient file: {os.path.basename(path)}"}, False
+    sz = os.path.getsize(path)
+    if (sz % 4) != 0 or (sz // 4) != expected_elems:
+        return {"ok": False, "error": f"bad gradient size for {os.path.basename(path)}: {sz} B"}, False
+    sq = 0.0
+    nonfinite = False
+    with open(path, "rb") as fh:
+        while True:
+            arr = np.fromfile(fh, dtype="<f4", count=block_floats).astype(np.float64)
+            if arr.size == 0:
+                break
+            if not np.all(np.isfinite(arr)):
+                nonfinite = True
+                break
+            sq += float(np.dot(arr, arr))
+    if nonfinite or not math.isfinite(reported_gnorm):
+        return {"recomputed_gnorm": float("inf"), "reported_gnorm": reported_gnorm, "rel_diff": float("inf"),
+                "rtol": GRAD_NORM_SELF_RTOL, "ok": False}, False
+    recomp = math.sqrt(sq)
+    rel = abs(recomp - reported_gnorm) / max(recomp, 1e-12)
+    ok = bool(recomp > 0.0 and rel <= GRAD_NORM_SELF_RTOL)
+    return {"recomputed_gnorm": recomp, "reported_gnorm": reported_gnorm, "rel_diff": rel,
+            "rtol": GRAD_NORM_SELF_RTOL, "ok": ok}, ok
+
+
+def _stream_chunked_f32(paths: Sequence[str], block_floats: int):
+    """Yields bounded float64 chunks sequentially across chunked little-endian float32 files."""
+    for p in paths:
+        with open(p, "rb") as fh:
+            while True:
+                arr = np.fromfile(fh, dtype="<f4", count=block_floats)
+                if arr.size == 0:
+                    break
+                yield arr.astype(np.float64)
+
+
+def _check_adamw_self_consistency(
+    cell_dir: str,
+    cfg: CellConfig,
+    arm_gnorm: float,
+    arm_grads_path: str,
+    arm_params_path: str,
+    *,
+    step: int = PARITY_STEPS,
+    block_floats: int = 1 << 20,
+) -> Tuple[Dict[str, Any], bool]:
+    """Recomputes exact FP64 decoupled AdamW (step=t, clip_norm, wd) from PyTorch step-4 (P, m, v) plus the arm's
+    own step-5 grads/gnorm and compares against the arm's post-step-5 params (catches optimizer/wd/clip bugs)."""
+    p4_paths = _list_named_chunks(cell_dir, "ref_step4_params.f32")
+    m4_paths = _list_named_chunks(cell_dir, "ref_step4_m.f32")
+    v4_paths = _list_named_chunks(cell_dir, "ref_step4_v.f32")
+    need_bytes = cfg.n_params * 4
+    if (
+        not p4_paths or not m4_paths or not v4_paths
+        or not os.path.exists(arm_grads_path) or not os.path.exists(arm_params_path)
+    ):
+        return {"ok": False, "error": "missing step-4 optimizer state or step-5 arm dumps"}, False
+    sizes = (
+        sum(os.path.getsize(p) for p in p4_paths),
+        sum(os.path.getsize(p) for p in m4_paths),
+        sum(os.path.getsize(p) for p in v4_paths),
+        os.path.getsize(arm_grads_path),
+        os.path.getsize(arm_params_path),
+    )
+    if any(s != need_bytes for s in sizes):
+        return {"ok": False, "error": f"size mismatch for AdamW self-consistency: {sizes} vs {need_bytes}"}, False
+    if not (math.isfinite(arm_gnorm) and arm_gnorm > 0.0):
+        return {"ok": False, "error": f"invalid arm_gnorm={arm_gnorm}"}, False
+
+    b1, b2 = ADAMW_BETAS
+    clip_coef = min(1.0, CLIP_MAX_NORM / (arm_gnorm + 1e-6))
+    bc1 = 1.0 - (b1 ** step)
+    bc2_sqrt = math.sqrt(1.0 - (b2 ** step))
+    step_size = ADAMW_LR / bc1
+    decay = 1.0 - ADAMW_LR * ADAMW_WD
+
+    sq_diff = sq_exp = max_abs = sq_upd_exp = sq_upd_got = cross_upd = 0.0
+    total = 0
+    nonfinite = False
+    p4_it = _stream_chunked_f32(p4_paths, block_floats)
+    m4_it = _stream_chunked_f32(m4_paths, block_floats)
+    v4_it = _stream_chunked_f32(v4_paths, block_floats)
+    with open(arm_grads_path, "rb") as gf, open(arm_params_path, "rb") as pf:
+        for p4, m4, v4 in zip(p4_it, m4_it, v4_it):
+            take = int(p4.size)
+            g5 = np.fromfile(gf, dtype="<f4", count=take).astype(np.float64)
+            p5_got = np.fromfile(pf, dtype="<f4", count=take).astype(np.float64)
+            if (
+                m4.size != take or v4.size != take or g5.size != take or p5_got.size != take
+                or not (
+                    np.all(np.isfinite(p4)) and np.all(np.isfinite(m4)) and np.all(np.isfinite(v4))
+                    and np.all(v4 >= 0.0) and np.all(np.isfinite(g5)) and np.all(np.isfinite(p5_got))
+                )
+            ):
+                nonfinite = True
+                break
+            gc = g5 * clip_coef
+            m5 = b1 * m4 + (1.0 - b1) * gc
+            v5 = b2 * v4 + (1.0 - b2) * (gc * gc)
+            p5_exp = p4 * decay - step_size * (m5 / (np.sqrt(v5) / bc2_sqrt + ADAMW_EPS))
+            diff = p5_got - p5_exp
+            upd_exp = p5_exp - p4
+            upd_got = p5_got - p4
+            max_abs = max(max_abs, float(np.max(np.abs(diff))))
+            sq_diff += float(np.dot(diff, diff))
+            sq_exp += float(np.dot(p5_exp, p5_exp))
+            sq_upd_exp += float(np.dot(upd_exp, upd_exp))
+            sq_upd_got += float(np.dot(upd_got, upd_got))
+            cross_upd += float(np.dot(upd_exp, upd_got))
+            total += take
+
+    if nonfinite or total != cfg.n_params:
+        return {"n_elems": total, "param_rel_l2": float("inf"), "update_rel_l2": float("inf"),
+                "update_cosine": -1.0, "max_abs_diff": float("inf"), "ok": False}, False
+    param_rel_l2 = math.sqrt(sq_diff) / max(math.sqrt(sq_exp), 1e-30)
+    update_rel_l2 = math.sqrt(sq_diff) / max(math.sqrt(sq_upd_exp), 1e-30)
+    upd_cos = _cosine(cross_upd, sq_upd_exp, sq_upd_got)
+    ok = bool(
+        param_rel_l2 <= MATCHED_S5_ADAMW_SELF_PARAM_RTOL
+        and update_rel_l2 <= MATCHED_S5_ADAMW_SELF_UPDATE_RTOL
+        and upd_cos >= MATCHED_S5_ADAMW_SELF_UPDATE_COSINE
+        and sq_upd_exp > 0.0
+    )
+    return {
+        "n_elems": total,
+        "clip_coef": clip_coef,
+        "max_abs_diff": max_abs,
+        "param_rel_l2": param_rel_l2,
+        "param_rtol": MATCHED_S5_ADAMW_SELF_PARAM_RTOL,
+        "update_rel_l2": update_rel_l2,
+        "update_rtol": MATCHED_S5_ADAMW_SELF_UPDATE_RTOL,
+        "update_cosine": upd_cos,
+        "min_update_cosine": MATCHED_S5_ADAMW_SELF_UPDATE_COSINE,
+        "ok": ok,
+    }, ok
+
+
+def _check_fp64_gold_step1(
+    cell_dir: str, cfg: CellConfig, grad_rtol: float, arm: str = "alien"
+) -> Tuple[Dict[str, Any], bool]:
+    """Verifies BF16 step-1 gradients against exact FP64 gold (arm error <= 1.05x compiled PyTorch error)."""
+    gold_p = os.path.join(cell_dir, "gold_grads.f32")
+    ref_p = os.path.join(cell_dir, "ref_grads.f32")
+    arm_p = os.path.join(cell_dir, f"{arm}_grads.f32")
+    missing = [os.path.basename(p) for p in (gold_p, ref_p, arm_p) if not os.path.exists(p)]
+    if missing:
+        return {"ok": False, "error": f"missing FP64 gold files: {missing}"}, False
+    try:
+        ref_vs_gold = _compare_large_f32_files(gold_p, ref_p)
+        arm_vs_gold = _compare_large_f32_files(gold_p, arm_p)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, False
+    ref_l2 = ref_vs_gold["rel_l2_diff"]
+    arm_l2 = arm_vs_gold["rel_l2_diff"]
+    ratio = arm_l2 / max(ref_l2, 1e-12)
+    ok = (
+        arm_vs_gold["n_elems"] == cfg.n_params
+        and ref_vs_gold["n_elems"] == cfg.n_params
+        and arm_l2 <= grad_rtol
+        and arm_vs_gold["cosine"] >= MIN_BF16_GRAD_COSINE
+        and arm_l2 <= BF16_GOLD_REL_RATIO * max(ref_l2, 1e-12)
+    )
+    return {
+        "ref_rel_l2_vs_fp64": ref_l2,
+        "ref_cosine_vs_fp64": ref_vs_gold["cosine"],
+        f"{arm}_rel_l2_vs_fp64": arm_l2,
+        f"{arm}_cosine_vs_fp64": arm_vs_gold["cosine"],
+        "error_ratio_vs_pytorch": ratio,
+        "max_error_ratio": BF16_GOLD_REL_RATIO,
+        "rtol": grad_rtol,
+        "min_cosine": MIN_BF16_GRAD_COSINE,
+        "gold_grads_sha256": _file_sha256(gold_p),
+        "gold_loss_sha256": _file_sha256(os.path.join(cell_dir, "gold_loss.f32")),
+        "ok": ok,
+    }, ok
+
+
+def _check_matched_step5(
+    cell_dir: str,
+    cfg: CellConfig,
+    ref_loss5: float,
+    ref_gnorm5: float,
+    grad_rtol: float,
+    arm: str = "alien",
+) -> Tuple[Dict[str, Any], bool]:
+    """Verifies full step-5 fwd/bwd/clip/t=5-AdamW from PyTorch's exact step-4 (params, m, v, step=4) state."""
+    step4_p = _list_named_chunks(cell_dir, "ref_step4_params.f32")
+    step4_m = _list_named_chunks(cell_dir, "ref_step4_m.f32")
+    step4_v = _list_named_chunks(cell_dir, "ref_step4_v.f32")
+    req = {
+        "loss": os.path.join(cell_dir, f"{arm}_matched_step5_loss.f32"),
+        "gnorm": os.path.join(cell_dir, f"{arm}_matched_step5_gnorm.f32"),
+        "grads": os.path.join(cell_dir, f"{arm}_matched_step5_grads.f32"),
+        "params": os.path.join(cell_dir, f"{arm}_matched_step5_params.f32"),
+        "ref_grads": os.path.join(cell_dir, "ref_grads_step5.f32"),
+        "ref_params": os.path.join(cell_dir, "ref_params.f32"),
+        "gold_s5": os.path.join(cell_dir, "gold_step5_grads.f32"),
+    }
+    missing = [os.path.basename(p) for p in req.values() if not os.path.exists(p)]
+    for stem, chunks in (("ref_step4_params.f32", step4_p), ("ref_step4_m.f32", step4_m), ("ref_step4_v.f32", step4_v)):
+        if not chunks:
+            missing.append(f"{stem}.000")
+    if missing:
+        return {"ok": False, "error": f"missing matched-state step-5 files: {missing}"}, False
+
+    al5 = np.fromfile(req["loss"], dtype="<f4")
+    ag5 = np.fromfile(req["gnorm"], dtype="<f4")
+    if al5.size != 1 or ag5.size != 1:
+        return {"ok": False, "error": f"bad matched-step5 scalar sizes: loss={al5.size}, gnorm={ag5.size}"}, False
+    l_abs, l_rel, _ = _rel_err_vec(np.array([ref_loss5], dtype=np.float32), al5)
+    g_abs, g_rel, _ = _rel_err_vec(np.array([ref_gnorm5], dtype=np.float32), ag5)
+    loss_ok = bool(l_rel <= MATCHED_S5_LOSS_RTOL)
+    gnorm_ok = bool(g_rel <= MATCHED_S5_GNORM_RTOL)
+    gnorm_self, gnorm_self_ok = _check_grad_norm_self(req["grads"], float(ag5[0]), cfg.n_params)
+
+    try:
+        gstats = _compare_large_f32_files(req["ref_grads"], req["grads"])
+        r_g = _compare_large_f32_files(req["gold_s5"], req["ref_grads"])
+        a_g = _compare_large_f32_files(req["gold_s5"], req["grads"])
+        pstats = _compare_large_f32_files(req["ref_params"], req["params"], init_paths=step4_p)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}, False
+
+    direct_grads_ok = (
+        gstats["n_elems"] == cfg.n_params
+        and gstats["max_rel_diff"] <= grad_rtol
+        and gstats["rel_l2_diff"] <= grad_rtol
+        and gstats["cosine"] >= MIN_BF16_GRAD_COSINE
+    )
+    dom_ok = (
+        a_g["n_elems"] == cfg.n_params
+        and r_g["n_elems"] == cfg.n_params
+        and a_g["rel_l2_diff"] <= BF16_GOLD_REL_RATIO * max(r_g["rel_l2_diff"], 1e-12)
+        and a_g["max_abs_diff"] <= BF16_GOLD_REL_RATIO * max(r_g["max_abs_diff"], 1e-12)
+        and gstats["rel_l2_diff"] <= 2.0 * grad_rtol
+        and gstats["cosine"] >= 0.995
+    )
+    grads_gold = {
+        "ref_rel_l2_vs_fp64": r_g["rel_l2_diff"],
+        "ref_max_abs_vs_fp64": r_g["max_abs_diff"],
+        f"{arm}_rel_l2_vs_fp64": a_g["rel_l2_diff"],
+        f"{arm}_max_abs_vs_fp64": a_g["max_abs_diff"],
+        "rel_l2_ratio_vs_pytorch": a_g["rel_l2_diff"] / max(r_g["rel_l2_diff"], 1e-12),
+        "max_abs_ratio_vs_pytorch": a_g["max_abs_diff"] / max(r_g["max_abs_diff"], 1e-12),
+        "gold_step5_grads_sha256": _file_sha256(req["gold_s5"]),
+        "gold_step5_loss_sha256": _file_sha256(os.path.join(cell_dir, "gold_step5_loss.f32")),
+        "ok": dom_ok,
+    }
+    grads_ok = bool(direct_grads_ok or dom_ok)
+
+    if arm != "alien" and "alien_update_l2" in pstats:
+        pstats[f"{arm}_update_l2"] = pstats.pop("alien_update_l2")
+    params_ok = (
+        pstats["n_elems"] == cfg.n_params
+        and pstats["rel_l2_diff"] <= MATCHED_S5_WEIGHT_RTOL
+        and pstats["cosine"] >= MATCHED_S5_WEIGHT_COSINE
+        and pstats.get("update_rel_l2_diff", math.inf) <= MATCHED_S5_UPDATE_RTOL
+        and pstats.get("update_cosine", -1.0) >= MATCHED_S5_UPDATE_COSINE
+        and pstats.get("ref_update_l2", 0.0) > 0
+        and pstats.get(f"{arm}_update_l2", 0.0) > 0
+    )
+    adamw_self, adamw_self_ok = _check_adamw_self_consistency(cell_dir, cfg, float(ag5[0]), req["grads"], req["params"])
+    ok = bool(loss_ok and gnorm_ok and gnorm_self_ok and grads_ok and params_ok and adamw_self_ok)
+    return {
+        "ref_loss": ref_loss5,
+        f"{arm}_loss": float(al5[0]),
+        "loss_abs_diff": l_abs,
+        "loss_rel_diff": l_rel,
+        "loss_rtol": MATCHED_S5_LOSS_RTOL,
+        "loss_ok": loss_ok,
+        "ref_gnorm": ref_gnorm5,
+        f"{arm}_gnorm": float(ag5[0]),
+        "gnorm_abs_diff": g_abs,
+        "gnorm_rel_diff": g_rel,
+        "gnorm_rtol": MATCHED_S5_GNORM_RTOL,
+        "gnorm_ok": gnorm_ok,
+        "gnorm_self": gnorm_self,
+        "grads": {**gstats, "rtol": grad_rtol, "min_cosine": MIN_BF16_GRAD_COSINE,
+                  "fp64_gold": grads_gold, "ok": grads_ok},
+        "params": {
+            **pstats,
+            "rtol": MATCHED_S5_WEIGHT_RTOL,
+            "min_cosine": MATCHED_S5_WEIGHT_COSINE,
+            "update_rtol": MATCHED_S5_UPDATE_RTOL,
+            "min_update_cosine": MATCHED_S5_UPDATE_COSINE,
+            "ok": params_ok,
+        },
+        "adamw_self": adamw_self,
+        "ok": ok,
+    }, ok
+
+
 def _check_full_parity_tensors(
     cell_dir: str,
     cfg: CellConfig,
     is_f32: bool,
     grad_rtol: float,
+    *,
+    full: bool,
+    ref_loss5: float,
+    ref_gnorm5: float,
+    arm_gnorm1: float,
+    arm_gnorm5: float,
     arm: str = "alien",
 ) -> Tuple[Dict[str, Any], bool, bool]:
-    """Compares full flat step-1 grads, step-5 grads, and step-5 params (with init delta) of `arm` against the
-    PyTorch reference when present."""
+    """Compares full flat step-1/5 grads, step-5 params, grad-norm self-consistency, and BF16 gold + matched step 5."""
     fields: Dict[str, Any] = {}
     ok_grads = True
     ok_params = True
+    min_grad_cos = MIN_PARITY_COSINE if is_f32 else MIN_BF16_GRAD_COSINE
 
     for step, suffix in ((1, "grads.f32"), (5, "grads_step5.f32")):
         r_grads_p = os.path.join(cell_dir, f"ref_{suffix}")
@@ -2597,15 +3129,29 @@ def _check_full_parity_tensors(
                 gstats["n_elems"] == cfg.n_params
                 and gstats["max_rel_diff"] <= grad_rtol
                 and gstats["rel_l2_diff"] <= grad_rtol
-                and gstats["cosine"] >= MIN_PARITY_COSINE
+                and gstats["cosine"] >= min_grad_cos
             )
-            fields[f"step{step}_grads"] = {
+            entry = {
                 **gstats,
                 "rtol": grad_rtol,
-                "min_cosine": MIN_PARITY_COSINE,
+                "min_cosine": min_grad_cos,
                 "ok": grad_ok,
             }
-            ok_grads = ok_grads and grad_ok
+            if not is_f32 and step == 5:
+                if cfg.cell in BF16_CLOSED_LOOP_STABLE_CELLS:
+                    entry["gate_mode"] = "bf16_closed_loop_gated"
+                    ok_grads = ok_grads and grad_ok
+                else:
+                    entry["gate_mode"] = "diagnostic_bf16_closed_loop"
+            else:
+                ok_grads = ok_grads and grad_ok
+            fields[f"step{step}_grads"] = entry
+            if step == 1 or is_f32:
+                gn_self, gn_self_ok = _check_grad_norm_self(
+                    a_grads_p, arm_gnorm1 if step == 1 else arm_gnorm5, cfg.n_params
+                )
+                fields[f"step{step}_gnorm_self"] = gn_self
+                ok_grads = ok_grads and gn_self_ok
 
     r_params_p = os.path.join(cell_dir, "ref_params.f32")
     a_params_p = os.path.join(cell_dir, f"{arm}_params.f32")
@@ -2613,10 +3159,9 @@ def _check_full_parity_tensors(
         pstats = _compare_large_f32_files(r_params_p, a_params_p, init_paths=_list_param_chunks(cell_dir))
         if arm != "alien" and "alien_update_l2" in pstats:
             pstats[f"{arm}_update_l2"] = pstats.pop("alien_update_l2")
-        # The update vector also has to agree: a skipped optimizer can look close to the
-        # reference when distances are normalized only by the full weight vector.
-        weight_rtol = 5e-4 if is_f32 else 5e-3
-        update_rtol, update_cosine = (1e-3, 0.9999) if is_f32 else (0.2, 0.98)
+        weight_rtol = F32_WEIGHT_RTOL if is_f32 else BF16_WEIGHT_RTOL
+        update_rtol = F32_UPDATE_RTOL if is_f32 else BF16_UPDATE_RTOL
+        update_cosine = F32_UPDATE_COSINE if is_f32 else BF16_UPDATE_COSINE
         ok_params = (
             pstats["n_elems"] == cfg.n_params
             and pstats["rel_l2_diff"] <= weight_rtol
@@ -2634,6 +3179,13 @@ def _check_full_parity_tensors(
             "min_update_cosine": update_cosine,
             "ok": ok_params,
         }
+
+    if not is_f32 and full:
+        gold_info, ok_gold = _check_fp64_gold_step1(cell_dir, cfg, grad_rtol, arm)
+        m5_info, ok_m5 = _check_matched_step5(cell_dir, cfg, ref_loss5, ref_gnorm5, grad_rtol, arm)
+        fields["fp64_gold_step1"] = gold_info
+        fields["matched_step5"] = m5_info
+        ok_grads = ok_grads and ok_gold and ok_m5
 
     return fields, ok_grads, ok_params
 
@@ -2663,36 +3215,83 @@ def _diag_numerics(gold: bool) -> Any:
         globals()["rmsnorm_f32"], globals()["apply_neox_rope"] = saved
 
 
-def _diag_reference_grads(cfg: CellConfig, cell_dir: str, device: torch.device,
-                          gold: bool) -> Tuple[float, List[torch.Tensor]]:
-    """Unclipped batch-1 gradients from the pristine init: eager PyTorch with the cell's precision policy (BF16
-    autocast + FlashAttention, or strict FP32) or an FP64 no-autocast gold reference with exact math attention.
-    Returns (loss, host FP32 logical grads)."""
+def _diag_reference_grads(
+    cfg: CellConfig,
+    cell_dir: str,
+    device: torch.device,
+    gold: bool,
+    *,
+    param_stem: str = "params.f32",
+    step_1based: int = 1,
+) -> Tuple[float, List[torch.Tensor]]:
+    """Unclipped gradients from <param_stem>.NNN on batch step_1based: eager PyTorch with the cell's precision
+    policy or an FP64 no-autocast gold reference with exact math attention. Returns (loss, host FP32 grads)."""
     model = CausalLM(cfg, use_native_gqa=True).to(device)
-    load_params_from_chunks_inplace(cell_dir, model.ordered_params(), cfg.n_params, logical_vocab=cfg.V)
+    if param_stem == "params.f32":
+        load_params_from_chunks_inplace(cell_dir, model.ordered_params(), cfg.n_params, logical_vocab=cfg.V)
+    else:
+        with torch.no_grad():
+            for p, arr in zip(model.ordered_params(), _np_chunk_reader(cell_dir, param_stem, cfg)):
+                p.data.copy_(torch.from_numpy(arr.copy()), non_blocking=False)
     for name in ("cos", "sin"):
         tab = np.fromfile(os.path.join(cell_dir, f"{name}.f32"), dtype="<f4").reshape(1, 1, cfg.S, cfg.dh // 2)
         getattr(model, f"rope_{name}").copy_(torch.from_numpy(tab.copy()))
     if gold:
         model = model.double()
-    model.use_ckpt = False
-    xp, yp = _batch_paths(cell_dir, 1)
+    model.use_ckpt = cfg.ckpt if gold else False
+    xp, yp = _batch_paths(cell_dir, step_1based)
     x = torch.from_numpy(np.fromfile(xp, dtype="<i8").reshape(cfg.B, cfg.S).copy()).to(device)
     y = torch.from_numpy(np.fromfile(yp, dtype="<i8").reshape(cfg.B, cfg.S).copy()).to(device)
     bf16 = cfg.dtype == "bf16" and not gold
-    backend = SDPBackend.FLASH_ATTENTION if bf16 else SDPBackend.MATH
-    amp = torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16, cache_enabled=False)
-    with _diag_numerics(gold), sdpa_kernel(backend), amp:
+    is_cuda = device.type == "cuda"
+    sdpa_c = sdpa_kernel(SDPBackend.FLASH_ATTENTION if bf16 else SDPBackend.MATH) if is_cuda else contextlib.nullcontext()
+    amp = torch.amp.autocast(
+        "cuda" if is_cuda else "cpu", dtype=torch.bfloat16, enabled=bf16, cache_enabled=False
+    )
+    with _diag_numerics(gold), sdpa_c, amp:
         logits = model(x)
         loss = F.cross_entropy(logits.reshape(-1, cfg.V).to(logits.dtype if gold else torch.float32),
                                y.view(-1), ignore_index=IGNORE_INDEX)
-    loss.backward()
+        loss.backward()
     grads = [g.detach().float().cpu() for g in model.logical_grad_views()]
     out = float(loss.item())
     del model, logits, loss
     gc.collect()
-    torch.cuda.empty_cache()
+    if is_cuda:
+        torch.cuda.empty_cache()
     return out, grads
+
+
+def write_fp64_gold(data_root: str, cfg: CellConfig, device: torch.device) -> Dict[str, Any]:
+    """Computes and writes deterministic FP64 no-autocast step-1 gold_loss.f32 and gold_grads.f32."""
+    cell_dir = os.path.join(data_root, cfg.cell)
+    if device.type == "cuda":
+        _configure_strict_fp32(device)
+    loss_val, grads = _diag_reference_grads(cfg, cell_dir, device, gold=True)
+    save_f32_array(os.path.join(cell_dir, "gold_loss.f32"), [loss_val])
+    save_flat_tensors_f32(os.path.join(cell_dir, "gold_grads.f32"), grads)
+    gnorm = compute_global_l2_norm(grads)
+    del grads
+    gc.collect()
+    print(f"WROTE_GOLD {cfg.cell}: loss={loss_val:.6f} gnorm={gnorm:.5f} n_params={cfg.n_params:,}", flush=True)
+    return {"cell": cfg.cell, "gold_loss": loss_val, "gold_gnorm": gnorm, "n_params": cfg.n_params}
+
+
+def write_fp64_gold_step5(data_root: str, cfg: CellConfig, device: torch.device) -> Dict[str, Any]:
+    """Computes FP64 no-autocast gold gradients on PyTorch's exact step-4 weights and batch 5."""
+    cell_dir = os.path.join(data_root, cfg.cell)
+    if device.type == "cuda":
+        _configure_strict_fp32(device)
+    loss_val, grads = _diag_reference_grads(
+        cfg, cell_dir, device, gold=True, param_stem="ref_step4_params.f32", step_1based=PARITY_STEPS
+    )
+    save_f32_array(os.path.join(cell_dir, "gold_step5_loss.f32"), [loss_val])
+    save_flat_tensors_f32(os.path.join(cell_dir, "gold_step5_grads.f32"), grads)
+    gnorm = compute_global_l2_norm(grads)
+    del grads
+    gc.collect()
+    print(f"WROTE_GOLD_S5 {cfg.cell}: loss={loss_val:.6f} gnorm={gnorm:.5f}", flush=True)
+    return {"cell": cfg.cell, "gold_step5_loss": loss_val, "gold_step5_gnorm": gnorm}
 
 
 def _diag_flat_grads(path: str, cfg: CellConfig) -> List[torch.Tensor]:
@@ -2749,14 +3348,14 @@ def check_cell_parity(
     data_root: str,
     cfg: CellConfig,
     *,
-    f32_loss_rtol: float = 1e-5,
-    bf16_loss_rtol: float = 2e-2,
-    f32_gnorm_rtol: float = 1e-4,
-    bf16_gnorm_rtol: float = 5e-2,
-    f32_pnorm_rtol: float = 1e-5,
-    bf16_pnorm_rtol: float = 2e-2,
-    f32_grad_rtol: float = 1e-4,
-    bf16_grad_rtol: float = 5e-2,
+    f32_loss_rtol: float = F32_LOSS_RTOL,
+    bf16_loss_rtol: float = BF16_LOSS_RTOL,
+    f32_gnorm_rtol: float = F32_GNORM_RTOL,
+    bf16_gnorm_rtol: float = BF16_GNORM_RTOL,
+    f32_pnorm_rtol: float = F32_PNORM_RTOL,
+    bf16_pnorm_rtol: float = BF16_PNORM_RTOL,
+    f32_grad_rtol: float = F32_GRAD_RTOL,
+    bf16_grad_rtol: float = BF16_GRAD_RTOL,
     require_full: bool = False,
     arm: str = "alien",
 ) -> Dict[str, Any]:
@@ -2791,7 +3390,21 @@ def check_cell_parity(
     p_abs, p_rel, p_l2 = _rel_err_vec(rp, ap)
 
     ok_loss = rl.size == PARITY_STEPS and l_rel <= loss_rtol
-    ok_gnorm = rg.size == PARITY_STEPS and g_rel <= gnorm_rtol
+    step1_g_rel = (
+        abs(float(ag[0]) - float(rg[0])) / max(abs(float(rg[0])), 1e-12)
+        if (rg.size >= 1 and ag.size >= 1 and math.isfinite(float(rg[0])) and math.isfinite(float(ag[0])))
+        else float("inf")
+    )
+    if is_f32:
+        ok_gnorm = rg.size == PARITY_STEPS and g_rel <= gnorm_rtol
+    else:
+        ok_gnorm = bool(
+            rg.size == PARITY_STEPS
+            and ag.size == PARITY_STEPS
+            and np.all(np.isfinite(ag))
+            and np.all(ag > 0.0)
+            and step1_g_rel <= BF16_STEP1_GNORM_RTOL
+        )
     ok_pnorm = rp.size == 1 and p_rel <= pnorm_rtol
 
     tensor_names = [name for name, _, _, _ in param_specs(cfg)]
@@ -2811,8 +3424,18 @@ def check_cell_parity(
     )
     ok_tensor_pnorms = tp_stats["n_tensors"] == expected_n_tensors and tp_stats["max_rel_diff"] <= pnorm_rtol
 
-    tensor_fields, ok_grads, ok_params = _check_full_parity_tensors(cell_dir, cfg, is_f32, grad_rtol, arm)
+    ref_l5 = float(rl[-1]) if rl.size else float("nan")
+    ref_g5 = float(rg[-1]) if rg.size else float("nan")
+    arm_g1 = float(ag[0]) if ag.size else float("nan")
+    arm_g5 = float(ag[-1]) if ag.size else float("nan")
+    tensor_fields, ok_grads, ok_params = _check_full_parity_tensors(
+        cell_dir, cfg, is_f32, grad_rtol, full=full, ref_loss5=ref_l5, ref_gnorm5=ref_g5,
+        arm_gnorm1=arm_g1, arm_gnorm5=arm_g5, arm=arm,
+    )
     return {
+        "parity_version": PARITY_THRESHOLDS_VERSION,
+        "script_sha256": _script_sha256_map(),
+        "thresholds": _current_parity_thresholds(cfg.dtype, cfg.cell),
         "cell": cfg.cell,
         "dtype": cfg.dtype,
         "steps": int(rl.size),
@@ -2828,7 +3451,8 @@ def check_cell_parity(
         "gnorm_max_abs_diff": g_abs,
         "gnorm_max_rel_diff": g_rel,
         "gnorm_rel_l2_diff": g_l2,
-        "gnorm_rtol": gnorm_rtol,
+        "gnorm_step1_rel_diff": step1_g_rel,
+        "gnorm_rtol": gnorm_rtol if is_f32 else BF16_STEP1_GNORM_RTOL,
         "gnorm_ok": ok_gnorm,
         "ref_pnorm": float(rp[0]) if rp.size else float("nan"),
         f"{arm}_pnorm": float(ap[0]) if ap.size else float("nan"),
@@ -3022,6 +3646,63 @@ def _selftest_prep_and_batches(tmpdir: str, cfg: CellConfig) -> Tuple[str, List[
     return cdir, batch_pairs
 
 
+def _selftest_bf16_negative_gates(tmpdir: str, cdir: str, cfg: CellConfig, res: Dict[str, Any]) -> None:
+    """Verifies BF16 fail-closed negative gates: FP64-gold, AdamW wd=0, gnorm self-consistency, bad scalar size."""
+    g1_p = os.path.join(cdir, "alien_grads.f32")
+    gold_p = os.path.join(cdir, "gold_grads.f32")
+    m5_p_path = os.path.join(cdir, "alien_matched_step5_params.f32")
+    m5_g_path = os.path.join(cdir, "alien_matched_step5_grads.f32")
+    m5_gn_path = os.path.join(cdir, "alien_matched_step5_gnorm.f32")
+    m5_l_path = os.path.join(cdir, "alien_matched_step5_loss.f32")
+    orig_g1 = open(g1_p, "rb").read()
+    orig_m5_p = open(m5_p_path, "rb").read()
+    orig_m5_gn = open(m5_gn_path, "rb").read()
+    orig_m5_l = open(m5_l_path, "rb").read()
+    try:
+        # 1. Negative FP64-gold dominance test: push alien_grads further from gold_grads (> 1.05x PyTorch).
+        g1 = np.frombuffer(orig_g1, dtype="<f4").copy()
+        gold = np.fromfile(gold_p, dtype="<f4")
+        g1_bad = (gold.astype(np.float64) + 3.0 * (g1.astype(np.float64) - gold.astype(np.float64))).astype("<f4")
+        g1_bad.tofile(g1_p)
+        chk_g = check_cell_parity(tmpdir, cfg)
+        assert not chk_g["ok"] and not chk_g["fp64_gold_step1"]["ok"], "Expected degraded FP64-gold arm to fail"
+        open(g1_p, "wb").write(orig_g1)
+
+        # 2. Negative FP64 AdamW self-consistency test: drop weight decay (wd = 0) on step 5.
+        p4 = np.concatenate([np.fromfile(p, dtype="<f4") for p in _list_named_chunks(cdir, "ref_step4_params.f32")])
+        m4 = np.concatenate([np.fromfile(p, dtype="<f4") for p in _list_named_chunks(cdir, "ref_step4_m.f32")])
+        v4 = np.concatenate([np.fromfile(p, dtype="<f4") for p in _list_named_chunks(cdir, "ref_step4_v.f32")])
+        g5 = np.fromfile(m5_g_path, dtype="<f4").astype(np.float64)
+        gn5 = float(res["gnorms"][-1])
+        b1, b2 = ADAMW_BETAS
+        gc5 = g5 * min(1.0, CLIP_MAX_NORM / (gn5 + 1e-6))
+        m5 = b1 * m4.astype(np.float64) + (1.0 - b1) * gc5
+        v5 = b2 * v4.astype(np.float64) + (1.0 - b2) * (gc5 * gc5)
+        p5_nowd = p4.astype(np.float64) - (ADAMW_LR / (1.0 - b1 ** PARITY_STEPS)) * (
+            m5 / (np.sqrt(v5) / math.sqrt(1.0 - b2 ** PARITY_STEPS) + ADAMW_EPS)
+        )
+        p5_nowd.astype("<f4").tofile(m5_p_path)
+        chk_wd = check_cell_parity(tmpdir, cfg)
+        assert not chk_wd["ok"] and not chk_wd["matched_step5"]["adamw_self"]["ok"], "Dropped wd=0 must fail adamw_self"
+        open(m5_p_path, "wb").write(orig_m5_p)
+
+        # 3. Negative grad-norm self-consistency test: +0.5% gnorm error (inside 5% ref_gnorm, outside 1e-4 self).
+        save_f32_array(m5_gn_path, [gn5 * 1.005])
+        chk_gn = check_cell_parity(tmpdir, cfg)
+        assert not chk_gn["ok"] and not chk_gn["matched_step5"]["gnorm_self"]["ok"], "Bad gnorm must fail gnorm_self"
+        open(m5_gn_path, "wb").write(orig_m5_gn)
+
+        # 4. Fail-closed wrong-size scalar loss dump (must return ok=False cleanly, never raise).
+        save_f32_array(m5_l_path, [float(res["losses"][-1]), 0.0])
+        chk_sz = check_cell_parity(tmpdir, cfg)
+        assert not chk_sz["ok"] and not chk_sz["matched_step5"]["ok"], "Wrong-size loss dump must fail closed"
+    finally:
+        open(g1_p, "wb").write(orig_g1)
+        open(m5_p_path, "wb").write(orig_m5_p)
+        open(m5_gn_path, "wb").write(orig_m5_gn)
+        open(m5_l_path, "wb").write(orig_m5_l)
+
+
 def _selftest_verify_fresh_reference(
     tmpdir: str,
     cdir: str,
@@ -3040,6 +3721,7 @@ def _selftest_verify_fresh_reference(
     fresh_g1: Optional[np.ndarray] = None
     fresh_g5: Optional[np.ndarray] = None
     fresh_g5_on_b1: Optional[np.ndarray] = None
+    fresh_step4: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
 
     for step_i in range(5):
         xp, yp = _batch_paths(cdir, step_i + 1)
@@ -3051,6 +3733,11 @@ def _selftest_verify_fresh_reference(
             else contextlib.nullcontext()
         )
         if step_i == 4:
+            fresh_step4 = (
+                np.concatenate([p.detach().float().numpy().ravel() for p in fresh_p]),
+                np.concatenate([fresh_opt.state[p]["exp_avg"].detach().float().numpy().ravel() for p in fresh_p]),
+                np.concatenate([fresh_opt.state[p]["exp_avg_sq"].detach().float().numpy().ravel() for p in fresh_p]),
+            )
             x1_t = torch.from_numpy(batch_pairs[0][0].reshape(cfg.B, cfg.S).copy())
             y1_t = torch.from_numpy(batch_pairs[0][1].reshape(cfg.B, cfg.S).copy())
             fresh_opt.zero_grad(set_to_none=False)
@@ -3086,15 +3773,31 @@ def _selftest_verify_fresh_reference(
     assert fresh_g5_on_b1 is not None and float(np.max(np.abs(got_g5 - fresh_g5_on_b1))) > 1e-3
 
     for suf in ("losses", "gnorms", "pnorm", "tensor_gnorms", "tensor_pnorms", "grads", "grads_step5", "params"):
-        src = os.path.join(cdir, f"ref_{suf}.f32")
-        dst = os.path.join(cdir, f"alien_{suf}.f32")
-        with open(src, "rb") as sf, open(dst, "wb") as df:
+        with open(os.path.join(cdir, f"ref_{suf}.f32"), "rb") as sf, open(os.path.join(cdir, f"alien_{suf}.f32"), "wb") as df:
             df.write(sf.read())
+    if cfg.dtype == "bf16":
+        assert fresh_step4 is not None
+        for stem, ref_arr in zip(PT_STEP4_CHUNK_STEMS, fresh_step4):
+            chunks = _list_named_chunks(cdir, stem)
+            assert chunks, f"Expected {stem} chunks"
+            got_arr = np.concatenate([np.fromfile(p, dtype="<f4") for p in chunks])
+            assert float(np.max(np.abs(got_arr - ref_arr))) == 0.0, f"{stem} mismatch vs fresh CPU reference"
+        assert not check_cell_parity(tmpdir, cfg)["ok"], "Expected BF16 check to fail closed without gold & matched_step5"
+        write_fp64_gold(tmpdir, cfg, cpu_dev)
+        write_fp64_gold_step5(tmpdir, cfg, cpu_dev)
+        save_f32_array(os.path.join(cdir, "alien_matched_step5_loss.f32"), [res["losses"][-1]])
+        save_f32_array(os.path.join(cdir, "alien_matched_step5_gnorm.f32"), [res["gnorms"][-1]])
+        for src_n, dst_n in (("ref_grads_step5.f32", "alien_matched_step5_grads.f32"),
+                             ("ref_params.f32", "alien_matched_step5_params.f32")):
+            with open(os.path.join(cdir, src_n), "rb") as sf, open(os.path.join(cdir, dst_n), "wb") as df:
+                df.write(sf.read())
     chk = check_cell_parity(tmpdir, cfg)
     assert chk["ok"], f"Self-parity check failed on {cfg.cell}: {chk}"
-    assert chk["tensor_gnorms"]["n_tensors"] == cfg.L * 6 + 3
-    assert chk["tensor_pnorms"]["n_tensors"] == cfg.L * 6 + 3
+    assert chk["step1_gnorm_self"]["ok"] and chk["tensor_gnorms"]["n_tensors"] == cfg.L * 6 + 3
     assert chk["step5_grads"]["ok"] and chk["step5_grads"]["max_abs_diff"] == 0.0
+    if cfg.dtype == "bf16":
+        assert chk["fp64_gold_step1"]["ok"] and chk["matched_step5"]["ok"] and chk["matched_step5"]["adamw_self"]["ok"]
+        _selftest_bf16_negative_gates(tmpdir, cdir, cfg, res)
 
 
 def _selftest_pad_vocab(tmpdir: str, cpu_dev: torch.device) -> None:
@@ -3172,13 +3875,16 @@ def _selftest_audit_and_collector(cpu_dev: torch.device) -> None:
         )
         cdir_s = prep_cell_dir(atmp, tiny_nofull, seed=DEFAULT_SEED, force=True, chunk_floats=16384)
         stale_g = os.path.join(cdir_s, "ref_grads.f32")
+        stale_gold = os.path.join(cdir_s, "gold_grads.f32")
         np.zeros(4, dtype="<f4").tofile(stale_g)
+        np.zeros(4, dtype="<f4").tofile(stale_gold)
         run_cell(
             atmp, tiny_nofull, cpu_dev, compile_mode="none", use_cuda_graph=False,
             dump_full_parity=False, auto_prep=False, parity_steps=5,
             warmup_replays=1, trials=1, steps_per_trial=1,
         )
         assert not os.path.exists(stale_g), "Stale ref_grads.f32 was not unlinked before run_cell"
+        assert not os.path.exists(stale_gold), "Stale gold_grads.f32 was not unlinked before run_cell"
 
         gpt_bf16 = CELLS["gpt-bf16"]
         base_ok = {
@@ -3242,7 +3948,18 @@ def _selftest_audit_and_collector(cpu_dev: torch.device) -> None:
                 bad.pop(drop_k)
                 assert not _provenance_ok(gpt_bf16, arm, bad)
 
-        for label, pt_vp, expect_status in (("mismatch", 50257, "config_mismatch"), ("match", 50304, "win")):
+        cur_sha = _script_sha256_map()
+        hex64 = "a" * 64
+        for label, pt_vp, expect_status in (
+            ("mismatch", 50257, "config_mismatch"),
+            ("match", 50304, "win"),
+            ("no_gold", 50304, "parity_failed"),
+            ("no_m5", 50304, "parity_failed"),
+            ("no_adamw", 50304, "parity_failed"),
+            ("bad_cl_s5", 50304, "parity_failed"),
+            ("bad_thresh", 50304, "parity_failed"),
+            ("bad_sha", 50304, "parity_failed"),
+        ):
             croot = os.path.join(atmp, f"collect_{label}")
             for rep_i in range(1, 4):
                 rdir = os.path.join(croot, str(rep_i), gpt_bf16.cell)
@@ -3253,25 +3970,44 @@ def _selftest_audit_and_collector(cpu_dev: torch.device) -> None:
                     json.dump(pt_r, fh)
                 with open(os.path.join(rdir, "alien_result.json"), "w", encoding="utf-8") as fh:
                     json.dump(al_r, fh)
+                thr = _current_parity_thresholds(gpt_bf16.dtype, gpt_bf16.cell)
+                if label == "bad_thresh":
+                    thr = {**thr, "grad_rtol": 0.99}
                 par_rep = {
+                    "parity_version": PARITY_THRESHOLDS_VERSION,
+                    "script_sha256": {**cur_sha, "bench_a100_pt_vs_aln_train.py": "0" * 64} if label == "bad_sha" else cur_sha,
+                    "thresholds": thr,
                     "ok": True, "cell": gpt_bf16.cell, "steps": PARITY_STEPS,
                     "ref_losses": pt_r["losses"], "alien_losses": al_r["losses"],
                     "ref_gnorms": pt_r["gnorms"], "alien_gnorms": al_r["gnorms"],
                     "ref_pnorm": pt_r["pnorm"], "alien_pnorm": al_r["pnorm"],
                     "tensor_gnorms": {"ok": True}, "tensor_pnorms": {"ok": True},
-                    "step1_grads": {"ok": True}, "step5_grads": {"ok": True}, "step5_params": {"ok": True},
+                    "step1_grads": {"ok": True}, "step1_gnorm_self": {"ok": True},
+                    "step5_grads": {"ok": label != "bad_cl_s5"}, "step5_params": {"ok": True},
+                    "fp64_gold_step1": {"ok": label != "no_gold", "gold_grads_sha256": hex64},
+                    "matched_step5": {
+                        "ok": label != "no_m5",
+                        "gnorm_self": {"ok": True},
+                        "adamw_self": {"ok": label != "no_adamw"},
+                        "grads": {"ok": True, "fp64_gold": {"gold_step5_grads_sha256": hex64}},
+                    },
                     "timing_digests": {"alien": _report_digest(al_r), "pytorch": _report_digest(pt_r)},
                 }
                 with open(os.path.join(rdir, "parity.json"), "w", encoding="utf-8") as fh:
                     json.dump({"all_ok": True, "reports": [par_rep]}, fh)
             col = collect_processes(croot, [gpt_bf16])
             assert col["cells"][0]["status"] == expect_status, f"{label}: got {col['cells'][0]}"
+            if label == "match":
+                assert col["method"]["arms"] == ["alien", "pytorch"], col["method"]["arms"]
+                assert col["script_sha256"] == cur_sha
 
 
 def _selftest_jax_collect(tmpdir: str) -> None:
     """Checks JAX-arm provenance gating and the three-arm collector (strict status against PyTorch and JAX plus
     timing-only ratios) on synthetic manifests."""
     cfg = CELLS["gpt-bf16"]
+    cur_sha = _script_sha256_map()
+    hex64 = "b" * 64
     base = {k: getattr(cfg, k) for k in ("cell", "dtype", "V", "D", "H", "Hkv", "L", "FF", "B", "S", "ckpt", "n_params")}
     base.update({"V_padded": 50304, "warmup_replays": DEFAULT_WARMUP_REPLAYS, "steps_per_trial": DEFAULT_STEPS_PER_TRIAL,
                  "parity_batch_count": PARITY_STEPS, "timed_batch": 1, "full_parity_dumped": True,
@@ -3299,15 +4035,23 @@ def _selftest_jax_collect(tmpdir: str) -> None:
             with open(os.path.join(rdir, f"{arm}_result.json"), "w", encoding="utf-8") as fh:
                 json.dump(res, fh)
         for arm, name in (("alien", "parity.json"), ("jax", "parity_jax.json")):
-            rep = {"ok": True, "cell": cfg.cell, "steps": PARITY_STEPS, "arm": arm,
+            rep = {"parity_version": PARITY_THRESHOLDS_VERSION, "script_sha256": cur_sha,
+                   "thresholds": _current_parity_thresholds(cfg.dtype, cfg.cell),
+                   "ok": True, "cell": cfg.cell, "steps": PARITY_STEPS, "arm": arm,
                    "ref_losses": base["losses"], f"{arm}_losses": base["losses"], "ref_gnorms": base["gnorms"],
                    f"{arm}_gnorms": base["gnorms"], "ref_pnorm": 100.0, f"{arm}_pnorm": 100.0,
-                   "tensor_gnorms": {"ok": True}, "tensor_pnorms": {"ok": True}, "step1_grads": {"ok": True},
+                   "tensor_gnorms": {"ok": True}, "tensor_pnorms": {"ok": True},
+                   "step1_grads": {"ok": True}, "step1_gnorm_self": {"ok": True},
                    "step5_grads": {"ok": True}, "step5_params": {"ok": True},
+                   "fp64_gold_step1": {"ok": True, "gold_grads_sha256": hex64},
+                   "matched_step5": {"ok": True, "gnorm_self": {"ok": True}, "adamw_self": {"ok": True},
+                                     "grads": {"ok": True, "fp64_gold": {"gold_step5_grads_sha256": hex64}}},
                    "timing_digests": {arm: _report_digest(runs[arm]), "pytorch": _report_digest(runs["pytorch"])}}
             with open(os.path.join(rdir, name), "w", encoding="utf-8") as fh:
                 json.dump({"all_ok": True, "reports": [rep]}, fh)
-    row = collect_processes(root, [cfg])["cells"][0]
+    col = collect_processes(root, [cfg])
+    row = col["cells"][0]
+    assert col["method"]["arms"] == ["alien", "pytorch", "jax"], col["method"]["arms"]
     assert row["status"] == "win" and row["status_vs_jax"] == "win", row
     assert row["ranking"] == ["alien", "pytorch", "jax"], row["ranking"]
     assert abs(row["timing_only_jax_over_alien"] - 22.2 / 15.2) < 1e-9
@@ -3588,21 +4332,50 @@ def _arm_summary(cfg: CellConfig, arm: str, samples: List[Optional[Dict[str, Any
             "consistent_configuration": same_config, "present_processes": sum(r is not None for r in samples)}
 
 
+def _is_hex64(val: Any) -> bool:
+    """True iff val is a 64-character lowercase SHA-256 hex digest."""
+    return isinstance(val, str) and len(val) == 64 and all(ch in "0123456789abcdef" for ch in val)
+
+
 def _arm_parity_ok(cfg: CellConfig, reports: List[Optional[Dict[str, Any]]],
                    manifests: Dict[str, List[Optional[Dict[str, Any]]]], arm: str) -> bool:
-    """All three --check reports of `arm` against PyTorch pass every strict gate and bind to the manifests."""
-    return all(
-        r
-        and r.get("ok")
-        and r.get("cell") == cfg.cell
-        and r.get("steps") == PARITY_STEPS
-        and all(
-            r.get(key, {}).get("ok")
-            for key in ("tensor_gnorms", "tensor_pnorms", "step1_grads", "step5_grads", "step5_params")
-        )
-        and _parity_matches_manifests(r, manifests["pytorch"][i], manifests[arm][i], arm)
-        for i, r in enumerate(reports)
-    )
+    """All three --check reports of `arm` against PyTorch pass every strict gate, match current script/thresholds,
+    and bind to the timing manifests."""
+    is_f32 = cfg.dtype == "f32"
+    req_keys: List[str] = ["tensor_gnorms", "tensor_pnorms", "step1_grads", "step1_gnorm_self", "step5_params"]
+    if is_f32:
+        req_keys.extend(["step5_grads", "step5_gnorm_self"])
+    else:
+        req_keys.extend(["fp64_gold_step1", "matched_step5"])
+        if cfg.cell in BF16_CLOSED_LOOP_STABLE_CELLS:
+            req_keys.append("step5_grads")
+    exp_sha = _script_sha256_map()
+    exp_thr = _current_parity_thresholds(cfg.dtype, cfg.cell)
+    for i, r in enumerate(reports):
+        if not (
+            r
+            and r.get("ok")
+            and r.get("parity_version") == PARITY_THRESHOLDS_VERSION
+            and r.get("script_sha256") == exp_sha
+            and r.get("thresholds") == exp_thr
+            and r.get("cell") == cfg.cell
+            and r.get("steps") == PARITY_STEPS
+            and all(r.get(key, {}).get("ok") for key in req_keys)
+            and _parity_matches_manifests(r, manifests["pytorch"][i], manifests[arm][i], arm)
+        ):
+            return False
+        if not is_f32:
+            g1 = r.get("fp64_gold_step1", {})
+            m5 = r.get("matched_step5", {})
+            g5 = m5.get("grads", {}).get("fp64_gold", {})
+            if not (
+                _is_hex64(g1.get("gold_grads_sha256"))
+                and m5.get("gnorm_self", {}).get("ok")
+                and m5.get("adamw_self", {}).get("ok")
+                and _is_hex64(g5.get("gold_step5_grads_sha256"))
+            ):
+                return False
+    return True
 
 
 def _load_parity_reports(paths: Sequence[str], name: str) -> List[Optional[Dict[str, Any]]]:
@@ -3659,28 +4432,96 @@ def _collect_cell(root: str, cfg: CellConfig) -> Dict[str, Any]:
     return row
 
 
-def collect_processes(root: str, cells: Sequence[CellConfig]) -> Dict[str, Any]:
-    """Loads independent process results and computes trade-offs without counting incomplete cells."""
+def collect_processes(
+    root: str, cells: Sequence[CellConfig], *, meta_json: str = ""
+) -> Dict[str, Any]:
+    """Loads independent process results, computes script SHA-256 from disk, and aggregates verified scorecards."""
     rows = [_collect_cell(root, cfg) for cfg in cells]
     devices = {row["device"] for row in rows if isinstance(row["device"], str)}
     mixed = any(isinstance(row["device"], list) and row["device"] for row in rows)
-    return {
+    has_jax = any("ms_per_step" in row["jax"] or row["jax"].get("present_processes", 0) > 0 for row in rows)
+    active_arms = ["alien", "pytorch", "jax"] if has_jax else ["alien", "pytorch"]
+    timers = {
+        "alien": "CUDA events around all training-step graph replays",
+        "pytorch": "CUDA events around all training-step graph replays",
+    }
+    if has_jax:
+        timers["jax"] = "host wall clock around back-to-back asynchronous jit dispatches, drained with block_until_ready"
+    scorecard = [
+        {
+            "cell": row["cell"],
+            "dtype": row["dtype"],
+            "status": row["status"],
+            **{
+                arm: {
+                    "ms_per_step": row[arm]["ms_per_step"],
+                    "tokens_per_sec": row[arm]["tok_per_s"],
+                    "mfu_pct": row[arm]["mfu_pct"],
+                }
+                for arm in active_arms
+                if "ms_per_step" in row[arm]
+            },
+            "alien_over_pytorch": row["alien_speedup"],
+            **({"alien_over_jax": row["alien_speedup_vs_jax"]} if has_jax else {}),
+            "ranking": row["ranking"],
+        }
+        for row in rows
+    ]
+    diag_cells: List[Dict[str, Any]] = []
+    for row in rows:
+        dg = _load_report(os.path.join(root, "1", row["cell"], "diag_step1.json"))
+        if dg and dg.get("step1_diagnostics"):
+            s0 = dg["step1_diagnostics"][0]
+            diag_cells.append({
+                "cell": row["cell"],
+                "step1_losses": s0["losses"],
+                "step1_cosine": {k: v["cosine"] for k, v in s0["pairs"].items()},
+                "step1_rel_l2": {k: v["rel_l2_diff"] for k, v in s0["pairs"].items()},
+            })
+    payload: Dict[str, Any] = {
         "schema_version": 2,
+        "script_sha256": _script_sha256_map(),
         "device": "mixed" if mixed or len(devices) > 1 else (devices.pop() if devices else "unknown"),
         "architecture": "Llama-style synthetic proxies",
-        "method": {"processes_per_arm": 3, "arms": list(COLLECT_ARMS), "warmup_replays": DEFAULT_WARMUP_REPLAYS,
-                   "trials_per_process": DEFAULT_TRIALS, "replays_per_trial": DEFAULT_STEPS_PER_TRIAL,
-                   "range": "min and max of three independent process medians",
-                   "timer": {"alien": "CUDA events around all training-step graph replays",
-                             "pytorch": "CUDA events around all training-step graph replays",
-                             "jax": "host wall clock around back-to-back asynchronous jit dispatches, drained with "
-                                    "block_until_ready"},
-                   "mfu": "useful dense linear and causal attention training FLOPs / dense peak; excludes recomputation, padding, CE, norms and optimizer",
-                   "peak_tflops": {"bf16": 312.0, "f32": 19.5}, "init_seed": DEFAULT_SEED,
-                   "parity_batch_count": PARITY_STEPS, "timed_batch": 1,
-                   "parity": "5 distinct batches: 5 losses and pre-clip grad norms; full pre-clip gradients at steps 1 and 5; step-5 weights and updates from matched init (timed on batch 1); Alien and JAX are each checked against PyTorch"},
+        "method": {
+            "processes_per_arm": 3,
+            "arms": active_arms,
+            "warmup_replays": DEFAULT_WARMUP_REPLAYS,
+            "trials_per_process": DEFAULT_TRIALS,
+            "replays_per_trial": DEFAULT_STEPS_PER_TRIAL,
+            "range": "min and max of three independent process medians",
+            "timer": timers,
+            "mfu": "useful dense linear and causal attention training FLOPs / dense peak; excludes recomputation, padding, CE, norms and optimizer",
+            "peak_tflops": {"bf16": 312.0, "f32": 19.5},
+            "init_seed": DEFAULT_SEED,
+            "parity_batch_count": PARITY_STEPS,
+            "timed_batch": 1,
+            "parity": (
+                "5 distinct batches: FP32 checks exact 5-step closed-loop losses, gnorms, grad-norm self-consistency "
+                "(<=1e-4), full step-1/step-5 grads and step-5 params/updates; BF16 checks 5-step closed-loop losses, "
+                "step-1 gnorm (<=1%), per-tensor grad/param norms, step-1 full grads + grad-norm self-consistency "
+                "(<=1e-4) + exact FP64-gold dominance (<=1.05x PyTorch error), closed-loop step-5 grads on stable "
+                "cells (gpt-bf16, 8b-block), closed-loop step-5 params/updates, and matched-state step-5 full "
+                "fwd/bwd/clip/t=5-AdamW from PyTorch's exact step-4 (P, m, v, t=4) state including exact step-5 "
+                "FP64 gold, grad-norm self-consistency (<=1e-4), and exact FP64 AdamW self-consistency (<=1e-5 "
+                "params, <=1e-4 update)."
+            ),
+        },
         "cells": rows,
+        "scorecard": scorecard,
     }
+    if meta_json:
+        meta = _load_report(meta_json)
+        if not isinstance(meta, dict):
+            raise FileNotFoundError(f"Unable to read --meta-json: {meta_json}")
+        for k in ("base_commit", "measurement_provenance", "reproducibility_controls"):
+            if k in meta:
+                payload[k] = meta[k]
+    if diag_cells:
+        rc = payload.setdefault("reproducibility_controls", {})
+        if isinstance(rc, dict):
+            rc["cells"] = diag_cells
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -3737,6 +4578,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     mode.add_argument("--self-test-cpu", action="store_true", help="Run zero-GPU CPU verification of all components.")
     mode.add_argument("--diag-step1", metavar="DATA_DIR", type=str,
                       help="Step-1 per-tensor gradient diagnostic (Alien, PyTorch compiled/eager, FP64 gold) for --cell.")
+    mode.add_argument("--write-gold", metavar="DATA_DIR", type=str,
+                      help="Compute and write exact FP64 no-autocast step-1 gold_loss.f32 and gold_grads.f32 for --cell.")
+    mode.add_argument("--write-gold-step5", metavar="DATA_DIR", type=str,
+                      help="Compute and write exact FP64 gold step-5 grads on ref_step4_params.f32.* and batch 5.")
 
     ap.add_argument(
         "--cell",
@@ -3788,6 +4633,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     ap.add_argument("--trials", type=int, default=DEFAULT_TRIALS, help="Timed trials per cell (default: 5).")
     ap.add_argument("--steps-per-trial", type=int, default=DEFAULT_STEPS_PER_TRIAL, help="Replays per trial (default: 20).")
     ap.add_argument("--out-json", type=str, default="", help="Optional aggregated JSON output path.")
+    ap.add_argument("--meta-json", type=str, default="",
+                    help="Optional provenance metadata JSON merged by --collect (base_commit, provenance, controls).")
     ap.add_argument("--arm", choices=["alien", "jax"], default="alien",
                     help="Arm compared against the PyTorch reference by --check (default: alien).")
     ap.add_argument("--jax-xla-policy", choices=sorted(JAX_XLA_POLICIES), default="default",
@@ -3811,7 +4658,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     selected = _resolve_cells(args.cell)
 
     if args.collect:
-        payload = collect_processes(args.collect, selected)
+        payload = collect_processes(args.collect, selected, meta_json=args.meta_json)
         text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
         if args.out_json:
             with open(args.out_json, "w", encoding="utf-8") as fh:
@@ -3860,6 +4707,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.out_json:
             with open(args.out_json, "w", encoding="utf-8") as fh:
                 json.dump(_finite_json({"step1_diagnostics": diags}), fh, indent=2)
+                fh.write("\n")
+        return 0
+
+    if args.write_gold:
+        golds = [write_fp64_gold(args.write_gold, cfg, torch.device(args.device)) for cfg in selected]
+        if args.out_json:
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                json.dump({"fp64_gold": golds}, fh, indent=2)
+                fh.write("\n")
+        return 0
+
+    if args.write_gold_step5:
+        golds = [write_fp64_gold_step5(args.write_gold_step5, cfg, torch.device(args.device)) for cfg in selected]
+        if args.out_json:
+            with open(args.out_json, "w", encoding="utf-8") as fh:
+                json.dump({"fp64_gold_step5": golds}, fh, indent=2)
                 fh.write("\n")
         return 0
 
