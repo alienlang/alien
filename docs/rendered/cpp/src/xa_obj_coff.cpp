@@ -1409,7 +1409,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 /// and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 [[nodiscard]] AlVal xa_obj_coff_init_program_ir_qs(auto cmod, auto top_fn, auto tc_r15_p) {
-  const auto qmod0 = xa_cmod_upd(cmod, al_sym(":code"), nullptr, al_sym(":cold"), nullptr);
+  const auto qmod0 = al_cons(nullptr, al_cons(nullptr, al_tail(al_tail(cmod))));
   const auto sq = al_if(al_truthy(xa_cmod_sandbox_p(qmod0)), [&]() { return nullptr; }, [&]() { return xa_qs_static_quos(al_reverse(xa_cmod_xcmquos(qmod0)), nullptr); });
   if (al_is_null(sq)) {
     const auto ipr = xa_obj_x64_init_program_ir_opts(cmod, top_fn, tc_r15_p);

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 221 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -184,6 +184,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
@@ -1981,6 +1982,8 @@ func xacPrintHelp() int64 {
 	print("  -g, --debug-info          Add DWARF debug info, unwind tables and symbols (x86-64/AArch64 Linux, Apple Mach-O, wasm32); docs/DEBUG-INFO.md")
 	print("  --debug-prefix-map O=N    With -g, write source paths under O as under N (repeatable; O may be relative)")
 	print("  --diag-format=FMT         Diagnostic format: rich (source snippets + carets, default) or plain (also ALIEN_DIAG_PLAIN=1)")
+	print("  --warn=KIND               Opt-in static warnings: unused, shadow, or all (off by default; repeatable)")
+	print("  -Werror, --warn-error     Treat any emitted compiler warning as a fatal compile error")
 	print("  --profile                 Compile instrumented ELF64 and pass --profile on run")
 	print("  --profile-json            Compile instrumented ELF64 and pass --profile-json on run")
 	print("  --trace <fn>              Trace function calls (or \"*\") during compiled execution")
@@ -2703,6 +2706,8 @@ func xacBoolFlagKey(a string) any {
 		return "profile"
 	} else if (alEqual(a, "-g") || alEqual(a, "--debug-info")) {
 		return "debug-info"
+	} else if (alEqual(a, "-Werror") || alEqual(a, "--warn-error")) {
+		return "warn-error"
 	} else {
 		return nil
 	}
@@ -2791,6 +2796,31 @@ func xacTakeWasmPages(flag string, rest XacStrList, opts XacOpts, key string) Xa
 	}
 }
 
+// Validate and merge one --warn category (unused, shadow, all) into the options warn-mask bitset.
+// local
+func xacSetWarn(val string, rest XacStrList, opts XacOpts) XacResult[any] {
+	cur := alMapGetOr(opts, "warn-mask", 0)
+	if alEqual(val, "unused") {
+		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", (cur | 1)))
+	} else if alEqual(val, "shadow") {
+		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", (cur | 2)))
+	} else if alEqual(val, "all") {
+		return xacParseArgsLoop(rest, alPut(opts, "warn-mask", (cur | 3)))
+	} else {
+		return alCons(nil, alCat("unknown --warn category (expected unused, shadow, or all): ", val))
+	}
+}
+
+// Consume the argument following --warn and merge it into the options warn-mask bitset.
+// local
+func xacTakeWarn(rest XacStrList, opts XacOpts) XacResult[any] {
+	if (rest == nil) {
+		return alCons(nil, "missing value for --warn (expected unused, shadow, or all)")
+	} else {
+		return xacSetWarn(alHead(rest), alTail(rest), opts)
+	}
+}
+
 // Map unsigned-integer CLI flags to their options map key, or nil when not a simple uint flag.
 // local
 func xacUintFlagKey(a string) any {
@@ -2845,6 +2875,10 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeDiagFormat(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--diag-format=")) {
 			return xacSetDiagFormat(alSub(a, 14, alLen(a)), rest, opts)
+		} else if alEqual(a, "--warn") {
+			return xacTakeWarn(rest, opts)
+		} else if alTruthy(xacStartsWithP(a, "--warn=")) {
+			return xacSetWarn(alSub(a, 7, alLen(a)), rest, opts)
 		} else if alEqual(a, "--acr-workers") {
 			return xacTakeAcrWorkers(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--acr-workers=")) {
@@ -2958,5 +2992,938 @@ func xacAppendRunFlags(baseCmd XacStrList, opts XacOpts) XacStrList {
 		}
 	}()
 	return reverse(r9)
+}
+
+// True when identifier name should be ignored by unused/shadow warnings (_-prefixed or keywords).
+// local
+func xacWarnIgnoredP(s string) bool {
+	return ((alLen(s) == 0) ||
+		(alAt(s, 0) == 95) ||
+		alEqual(s, "&rest") ||
+		alEqual(s, "->") ||
+		alEqual(s, "t") ||
+		alEqual(s, "nil"))
+}
+
+// Lowercased symbol string for non-nil symbols, or "" for all other values.
+// local
+func xacWarnSymStr(x any) string {
+	if (symbolp(x) && (!(x == nil))) {
+		return stringDowncase(alStr(x))
+	} else {
+		return ""
+	}
+}
+
+// Lowercased head symbol name of a pair form, or "".
+// local
+func xacWarnHead(f any) string {
+	if pairp(f) {
+		return xacWarnSymStr(alHead(f))
+	} else {
+		return ""
+	}
+}
+
+// Extract lowercased definition name from `foo` or `(foo a !e)`.
+// local
+func xacWarnDefName(hdr any) string {
+	if (symbolp(hdr) && (!(hdr == nil))) {
+		return stringDowncase(alStr(hdr))
+	} else if pairp(hdr) {
+		return xacWarnSymStr(alHead(hdr))
+	} else {
+		return ""
+	}
+}
+
+// Extract binder symbol name from `x` or `(x T)`.
+// local
+func xacWarnBinderName(b any) string {
+	if (symbolp(b) && (!(b == nil))) {
+		return stringDowncase(alStr(b))
+	} else if pairp(b) {
+		return xacWarnSymStr(alHead(b))
+	} else {
+		return ""
+	}
+}
+
+// Add parameter names from a parameter list into `env`.
+// local
+func xacWarnBindParams(ps any, env XacStrSet) XacStrSet {
+	if (!pairp(ps)) {
+		return env
+	} else {
+		nm := xacWarnBinderName(alHead(ps))
+		return xacWarnBindParams(
+			alTail(ps),
+			func() any { if (alEqual(nm, "") || alEqual(nm, "&rest")) { return env }; return alPut(env, nm, true) }(),
+		)
+	}
+}
+
+// Skip optional `-> RetType` and optional effect tag (`!io` or `(!io !fs)`) before a function body.
+// local
+func xacWarnSkipRetEff(body any) any {
+	b1 := func() any { if (pairp(body) && alEqual(xacWarnSymStr(alHead(body)), "->") && pairp(alTail(body))) { return alTail(alTail(body)) }; return body }()
+	h := func() any { if pairp(b1) { return alHead(b1) }; return nil }()
+	hs := xacWarnSymStr(h)
+	hcs := func() any { if pairp(h) { return xacWarnSymStr(alHead(h)) }; return "" }()
+	isEff := (((alLen(hs) > 1) && (alAt(hs, 0) == 33)) || ((alLen(hcs) > 1) && (alAt(hcs, 0) == 33)))
+	if (alTruthy(isEff) && pairp(alTail(b1))) {
+		return alTail(b1)
+	} else {
+		return b1
+	}
+}
+
+// Push all elements of a list onto worklist `stk`.
+// local
+func xacWarnPushList(xs any, stk []any) []any {
+	if (!pairp(xs)) {
+		return stk
+	} else {
+		return xacWarnPushList(alTail(xs), alCons(alHead(xs), stk))
+	}
+}
+
+// Push all elements of vector `v` from `i` to `n` onto worklist `stk`.
+// local
+func xacWarnPushVec(v []any, i int64, n int64, stk []any) []any {
+	if (i >= n) {
+		return stk
+	} else {
+		return xacWarnPushVec(v, alWrap((i + 1)), n, alCons(alAt(v, i), stk))
+	}
+}
+
+// Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+// local
+func xacWarnCollectSymsStk(stk []any, acc XacStrSet) XacStrSet {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if (symbolp(x) && (!(x == nil))) {
+			s := stringDowncase(alStr(x))
+			sl := stringFind(s, "/", 0)
+			a1 := alPut(acc, s, true)
+			a2 := func() any { if (sl > 0) { return alPut(a1, alCat("@pfx:", alSub(s, 0, alWrap((sl + 1)))), true) }; return a1 }()
+			return xacWarnCollectSymsStk(rest, a2)
+		} else if pairp(x) {
+			return xacWarnCollectSymsStk(alCons(alHead(x), alCons(alTail(x), rest)), acc)
+		} else if vecp(x) {
+			return xacWarnCollectSymsStk(xacWarnPushVec(x, 0, alLen(x), rest), acc)
+		} else {
+			return xacWarnCollectSymsStk(rest, acc)
+		}
+	}
+}
+
+// Increment counts in `cnts` for every key in `ks`.
+// local
+func xacWarnBumpCounts(ks XacStrList, cnts XacStrIntMap) XacStrIntMap {
+	if (ks == nil) {
+		return cnts
+	} else {
+		k := alHead(ks)
+		return xacWarnBumpCounts(alTail(ks), alPut(cnts, k, alWrap((alMapGetOr(cnts, k, 0) + 1))))
+	}
+}
+
+// Flatten top-level forms (unpacking `(module M ...)` bodies) while collecting `(export ...)` symbols.
+// local
+func xacWarnFlattenTop(forms any, acc []any, exps XacStrSet) struct{ Head []any; Tail XacStrSet } {
+	if (!pairp(forms)) {
+		return struct{ Head []any; Tail XacStrSet }{Head: reverse(acc), Tail: exps}
+	} else {
+		f := alHead(forms)
+		h := xacWarnHead(f)
+		if (alEqual(h, "module") && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+			return xacWarnFlattenTop(append(alTail(alTail(f)), alTail(forms)), acc, exps)
+		} else if alEqual(h, "export") {
+			return xacWarnFlattenTop(alTail(forms), alCons(f, acc), xacWarnCollectSymsStk(alTail(f), exps))
+		} else {
+			return xacWarnFlattenTop(alTail(forms), alCons(f, acc), exps)
+		}
+	}
+}
+
+// Build per-form symbol presence counts across all top-level forms.
+// local
+func xacWarnCountForms(forms []any, cnts XacStrIntMap) XacStrIntMap {
+	if (forms == nil) {
+		return cnts
+	} else {
+		fset := xacWarnCollectSymsStk([]any{alHead(forms)}, map[any]any{})
+		return xacWarnCountForms(alTail(forms), xacWarnBumpCounts(mapKeys(fset), cnts))
+	}
+}
+
+// True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`.
+// local
+func xacWarnAnyOnlyUsedP(xs any, cnts XacStrIntMap) bool {
+	if (!pairp(xs)) {
+		return nil
+	} else {
+		nm := xacWarnSymStr(alHead(xs))
+		if ((alLen(nm) > 0) && (alMapGetOr(cnts, nm, 0) > 1)) {
+			return true
+		} else {
+			return xacWarnAnyOnlyUsedP(alTail(xs), cnts)
+		}
+	}
+}
+
+// Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil.
+// local
+func xacWarnCheckImport(f any, cnts XacStrIntMap, exps XacStrSet) any {
+	if (!(pairp(alTail(f)) && pairp(alTail(alTail(f))))) {
+		return nil
+	} else {
+		modNm := xacWarnSymStr(nth(1, f))
+		kw := xacWarnSymStr(nth(2, f))
+		arg := func() any { if pairp(alTail(alTail(alTail(f)))) { return nth(3, f) }; return nil }()
+		if alEqual(kw, ":as") {
+			al := xacWarnSymStr(arg)
+			if ((!alTruthy(xacWarnIgnoredP(al))) &&
+				(alMapGetOr(cnts, alCat("@pfx:", al, "/"), 0) == 0) &&
+				(!(alHas(exps, al)))) {
+				return []any{"unused", modNm, alCat("unused import '", modNm, "' (alias '", al, "')"), ""}
+			} else {
+				return nil
+			}
+		} else if (alEqual(kw, ":only") && pairp(arg)) {
+			if ((!(alTruthy(xacWarnAnyOnlyUsedP(arg, cnts)))) &&
+				(alMapGetOr(cnts, alCat("@pfx:", modNm, "/"), 0) == 0)) {
+				return []any{"unused", modNm, alCat("unused import '", modNm, "'"), ""}
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Check top-level private `def-`/`defun-local` definitions and explicit imports for unused items.
+// local
+func xacWarnTopUnused(forms []any, cnts XacStrIntMap, exps XacStrSet, acc [][]any) [][]any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		h := xacWarnHead(f)
+		if ((alEqual(h, "def-") || alEqual(h, "defun-local")) && pairp(alTail(f))) {
+			nm := xacWarnDefName(nth(1, f))
+			if ((!alTruthy(xacWarnIgnoredP(nm))) &&
+				(!(alEqual(nm, "main"))) &&
+				(!(alEqual(nm, "xa-cli-main"))) &&
+				(!(alHas(exps, nm))) &&
+				(alMapGetOr(cnts, nm, 0) <= 1)) {
+				return xacWarnTopUnused(
+					alTail(forms),
+					cnts,
+					exps,
+					alCons([]any{"unused", nm, alCat("unused private function '", nm, "'"), ""}, acc),
+				)
+			} else {
+				return xacWarnTopUnused(alTail(forms), cnts, exps, acc)
+			}
+		} else if alEqual(h, "import") {
+			w := xacWarnCheckImport(f, cnts, exps)
+			return xacWarnTopUnused(
+				alTail(forms),
+				cnts,
+				exps,
+				func() any { if alTruthy(w) { return alCons(w, acc) }; return acc }(),
+			)
+		} else {
+			return xacWarnTopUnused(alTail(forms), cnts, exps, acc)
+		}
+	}
+}
+
+// Bind pattern variables from a `match` pattern into `env`.
+// local
+func xacWarnBindPatStk(stk []any, env XacStrSet) XacStrSet {
+	if (stk == nil) {
+		return env
+	} else {
+		p := alHead(stk)
+		rest := alTail(stk)
+		if (symbolp(p) && (!(p == nil))) {
+			nm := stringDowncase(alStr(p))
+			return xacWarnBindPatStk(
+				rest,
+				func() any { if alEqual(nm, "_") { return env }; return alPut(env, nm, true) }(),
+			)
+		} else if pairp(p) {
+			h := xacWarnSymStr(alHead(p))
+			if (alEqual(h, "quote") || alEqual(h, "quasiquote")) {
+				return xacWarnBindPatStk(rest, env)
+			} else {
+				return xacWarnBindPatStk(xacWarnPushList(alTail(p), rest), env)
+			}
+		} else {
+			return xacWarnBindPatStk(rest, env)
+		}
+	}
+}
+
+// True when `target` is bound by any pair in `bnds` (let binding list).
+// local
+func xacWarnBndsBindP(bnds any, target string) bool {
+	if (!pairp(bnds)) {
+		return nil
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) && alEqual(xacWarnBinderName(alHead(b)), target)) {
+			return true
+		} else {
+			return xacWarnBndsBindP(alTail(bnds), target)
+		}
+	}
+}
+
+// Push binding init expressions of `let` onto `stk` with `qq=0`.
+// local
+func xacWarnPushLetInits(bnds any, stk []any) []any {
+	if (!pairp(bnds)) {
+		return stk
+	} else {
+		b := alHead(bnds)
+		return xacWarnPushLetInits(
+			alTail(bnds),
+			func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alCons(nth(1, b), 0), stk) }; return stk }(),
+		)
+	}
+}
+
+// Push `let*` init expressions (and `body` if `target` is never rebound) onto `stk` until `target` is shadowed.
+// local
+func xacWarnPushLetstarFree(bnds any, body any, target string, stk []any) []any {
+	if (!pairp(bnds)) {
+		return xacWarnPushQlist(body, 0, stk)
+	} else {
+		b := alHead(bnds)
+		s1 := func() any { if (pairp(b) && pairp(alTail(b))) { return alCons(alCons(nth(1, b), 0), stk) }; return stk }()
+		if (pairp(b) && alEqual(xacWarnBinderName(alHead(b)), target)) {
+			return s1
+		} else {
+			return xacWarnPushLetstarFree(alTail(bnds), body, target, s1)
+		}
+	}
+}
+
+// Push list elements paired with quasiquote depth `qq` onto `stk`.
+// local
+func xacWarnPushQlist(xs any, qq int64, stk []any) []any {
+	if (!pairp(xs)) {
+		return stk
+	} else {
+		return xacWarnPushQlist(alTail(xs), qq, alCons(alCons(alHead(xs), qq), stk))
+	}
+}
+
+// Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
+// local
+func xacWarnPushMatchFree(cls any, target string, stk []any) []any {
+	if (!pairp(cls)) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && (!(alHas(xacWarnBindPatStk([]any{alHead(cl)}, map[any]any{}), target)))) {
+			return xacWarnPushMatchFree(alTail(cls), target, xacWarnPushQlist(alTail(cl), 0, stk))
+		} else {
+			return xacWarnPushMatchFree(alTail(cls), target, stk)
+		}
+	}
+}
+
+// Collect all locally defined `defmacro` names in `forms` into a lowercase name set.
+// local
+func xacWarnCollectLocalMacros(forms []any, acc XacStrSet) XacStrSet {
+	if (forms == nil) {
+		return acc
+	} else {
+		f := alHead(forms)
+		h := xacWarnHead(f)
+		if (alEqual(h, "defmacro") && pairp(alTail(f))) {
+			nm := xacWarnDefName(nth(1, f))
+			return xacWarnCollectLocalMacros(
+				alTail(forms),
+				func() any { if alEqual(nm, "") { return acc }; return alPut(acc, nm, true) }(),
+			)
+		} else {
+			return xacWarnCollectLocalMacros(alTail(forms), acc)
+		}
+	}
+}
+
+// Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it).
+// local
+func xacWarnFreeStk(target string, macs XacStrSet, stk []any) bool {
+	if (stk == nil) {
+		return nil
+	} else {
+		it := alHead(stk)
+		ex := alHead(it)
+		qq := alTail(it)
+		rest := alTail(stk)
+		if (symbolp(ex) && (!(ex == nil))) {
+			if ((qq == 0) && alEqual(stringDowncase(alStr(ex)), target)) {
+				return true
+			} else {
+				return xacWarnFreeStk(target, macs, rest)
+			}
+		} else if (!pairp(ex)) {
+			return xacWarnFreeStk(target, macs, rest)
+		} else {
+			h := xacWarnSymStr(alHead(ex))
+			args := alTail(ex)
+			if alEqual(h, "quote") {
+				return xacWarnFreeStk(target, macs, rest)
+			} else if alEqual(h, "quasiquote") {
+				return xacWarnFreeStk(target, macs, xacWarnPushQlist(args, alWrap((qq + 1)), rest))
+			} else if (alEqual(h, "unquote") || alEqual(h, "unquote-splicing")) {
+				if (qq > 0) {
+					return xacWarnFreeStk(target, macs, xacWarnPushQlist(args, alWrap((qq - 1)), rest))
+				} else {
+					return xacWarnFreeStk(target, macs, rest)
+				}
+			} else if (qq > 0) {
+				return xacWarnFreeStk(
+					target,
+					macs,
+					alCons(alCons(alHead(ex), qq), alCons(alCons(alTail(ex), qq), rest)),
+				)
+			} else if alHas(macs, h) {
+				return true
+			} else if (alEqual(h, "let") && pairp(args)) {
+				named := (symbolp(alHead(args)) && (!(alHead(args) == nil)) && pairp(alTail(args)))
+				lname := func() any { if alTruthy(named) { return xacWarnSymStr(alHead(args)) }; return "" }()
+				bnds := func() any { if alTruthy(named) { return nth(1, args) }; return alHead(args) }()
+				body := func() any { if alTruthy(named) { return alTail(alTail(args)) }; return alTail(args) }()
+				s1 := xacWarnPushLetInits(bnds, rest)
+				s2 := func() any { if (alEqual(lname, target) || alTruthy(xacWarnBndsBindP(bnds, target))) { return s1 }; return xacWarnPushQlist(body, 0, s1) }()
+				return xacWarnFreeStk(target, macs, s2)
+			} else if (alEqual(h, "let*") && pairp(args)) {
+				return xacWarnFreeStk(target, macs, xacWarnPushLetstarFree(alHead(args), alTail(args), target, rest))
+			} else if (alEqual(h, "lambda") && pairp(args)) {
+				if alHas(xacWarnBindParams(alHead(args), map[any]any{}), target) {
+					return xacWarnFreeStk(target, macs, rest)
+				} else {
+					return xacWarnFreeStk(target, macs, xacWarnPushQlist(xacWarnSkipRetEff(alTail(args)), 0, rest))
+				}
+			} else if ((alEqual(h, "bind") || alEqual(h, "mv-let")) && pairp(args) && pairp(alTail(args))) {
+				s1 := alCons(alCons(nth(1, args), 0), rest)
+				s2 := func() any { if alHas(xacWarnBindParams(alHead(args), map[any]any{}), target) { return s1 }; return xacWarnPushQlist(alTail(alTail(args)), 0, s1) }()
+				return xacWarnFreeStk(target, macs, s2)
+			} else if (alEqual(h, "match") && pairp(args)) {
+				return xacWarnFreeStk(
+					target,
+					macs,
+					alCons(alCons(alHead(args), 0), xacWarnPushMatchFree(alTail(args), target, rest)),
+				)
+			} else {
+				return xacWarnFreeStk(target, macs, xacWarnPushQlist(ex, 0, rest))
+			}
+		}
+	}
+}
+
+// Push `(vec expr env qq)` frames for a list of expressions onto `stk`.
+// local
+func xacWarnPushFrames(xs any, env XacStrSet, qq int64, stk [][]any) [][]any {
+	if (!pairp(xs)) {
+		return stk
+	} else {
+		return xacWarnPushFrames(alTail(xs), env, qq, alCons([]any{alHead(xs), env, qq}, stk))
+	}
+}
+
+// Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
+// local
+func xacWarnCheckLet(bnds any, body any, env XacStrSet, benv XacStrSet, mask int64, macs XacStrSet, fn string, stk [][]any, warns [][]any) []any {
+	if (!pairp(bnds)) {
+		return []any{benv, xacWarnPushFrames(body, benv, 0, stk), warns}
+	} else {
+		b := alHead(bnds)
+		if (!(pairp(b) && pairp(alTail(b)))) {
+			return xacWarnCheckLet(alTail(bnds), body, env, benv, mask, macs, fn, stk, warns)
+		} else {
+			nm := xacWarnBinderName(alHead(b))
+			ign := xacWarnIgnoredP(nm)
+			w1 := func() any { if ((!alTruthy(ign)) && (!((mask & 2) == 0)) && alHas(env, nm)) { return alCons([]any{"shadow", nm, alCat("variable '", nm, "' shadows outer binding"), fn}, warns) }; return warns }()
+			w2 := func() any {
+				if ((!alTruthy(ign)) &&
+					(!((mask & 1) == 0)) &&
+					(!(alTruthy(xacWarnFreeStk(nm, macs, xacWarnPushQlist(body, 0, nil)))))) {
+					return alCons([]any{"unused", nm, alCat("unused variable '", nm, "' in let"), fn}, w1)
+				} else {
+					return w1
+				}
+			}()
+			benv2 := func() any { if alEqual(nm, "") { return benv }; return alPut(benv, nm, true) }()
+			return xacWarnCheckLet(
+				alTail(bnds),
+				body,
+				env,
+				benv2,
+				mask,
+				macs,
+				fn,
+				alCons([]any{nth(1, b), env, 0}, stk),
+				w2,
+			)
+		}
+	}
+}
+
+// Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`.
+// local
+func xacWarnCheckLetstar(bnds any, body any, env XacStrSet, mask int64, macs XacStrSet, fn string, stk [][]any, warns [][]any) []any {
+	if (!pairp(bnds)) {
+		return []any{xacWarnPushFrames(body, env, 0, stk), warns}
+	} else {
+		b := alHead(bnds)
+		if (!(pairp(b) && pairp(alTail(b)))) {
+			return xacWarnCheckLetstar(alTail(bnds), body, env, mask, macs, fn, stk, warns)
+		} else {
+			nm := xacWarnBinderName(alHead(b))
+			ign := xacWarnIgnoredP(nm)
+			w1 := func() any { if ((!alTruthy(ign)) && (!((mask & 2) == 0)) && alHas(env, nm)) { return alCons([]any{"shadow", nm, alCat("variable '", nm, "' shadows outer binding"), fn}, warns) }; return warns }()
+			w2 := func() any {
+				if ((!alTruthy(ign)) &&
+					(!((mask & 1) == 0)) &&
+					(!(alTruthy(xacWarnFreeStk(nm, macs, xacWarnPushLetstarFree(alTail(bnds), body, nm, nil)))))) {
+					return alCons([]any{"unused", nm, alCat("unused variable '", nm, "' in let*"), fn}, w1)
+				} else {
+					return w1
+				}
+			}()
+			env2 := func() any { if alEqual(nm, "") { return env }; return alPut(env, nm, true) }()
+			return xacWarnCheckLetstar(
+				alTail(bnds),
+				body,
+				env2,
+				mask,
+				macs,
+				fn,
+				alCons([]any{nth(1, b), env, 0}, stk),
+				w2,
+			)
+		}
+	}
+}
+
+// Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
+// local
+func xacWarnPushMatchFrames(cls any, env XacStrSet, stk [][]any) [][]any {
+	if (!pairp(cls)) {
+		return stk
+	} else {
+		cl := alHead(cls)
+		if pairp(cl) {
+			env2 := xacWarnBindPatStk([]any{alHead(cl)}, env)
+			return xacWarnPushMatchFrames(alTail(cls), env, xacWarnPushFrames(alTail(cl), env2, 0, stk))
+		} else {
+			return xacWarnPushMatchFrames(alTail(cls), env, stk)
+		}
+	}
+}
+
+// Explicit-stack body walker collecting unused/shadow warnings for one function.
+// local
+func xacWarnWalkFn(stk [][]any, mask int64, macs XacStrSet, fn string, warns [][]any) [][]any {
+	if (stk == nil) {
+		return warns
+	} else {
+		fr := alHead(stk)
+		ex := alAt(fr, 0)
+		env := alAt(fr, 1)
+		qq := alAt(fr, 2)
+		rest := alTail(stk)
+		if (!pairp(ex)) {
+			return xacWarnWalkFn(rest, mask, macs, fn, warns)
+		} else {
+			h := xacWarnSymStr(alHead(ex))
+			args := alTail(ex)
+			if alEqual(h, "quote") {
+				return xacWarnWalkFn(rest, mask, macs, fn, warns)
+			} else if alEqual(h, "quasiquote") {
+				return xacWarnWalkFn(xacWarnPushFrames(args, env, alWrap((qq + 1)), rest), mask, macs, fn, warns)
+			} else if (alEqual(h, "unquote") || alEqual(h, "unquote-splicing")) {
+				if (qq > 0) {
+					return xacWarnWalkFn(xacWarnPushFrames(args, env, alWrap((qq - 1)), rest), mask, macs, fn, warns)
+				} else {
+					return xacWarnWalkFn(rest, mask, macs, fn, warns)
+				}
+			} else if (qq > 0) {
+				return xacWarnWalkFn(
+					alCons([]any{alHead(ex), env, qq}, alCons([]any{alTail(ex), env, qq}, rest)),
+					mask,
+					macs,
+					fn,
+					warns,
+				)
+			} else if (alEqual(h, "let") && pairp(args)) {
+				named := (symbolp(alHead(args)) && (!(alHead(args) == nil)) && pairp(alTail(args)))
+				lname := func() any { if alTruthy(named) { return xacWarnSymStr(alHead(args)) }; return "" }()
+				bnds := func() any { if alTruthy(named) { return nth(1, args) }; return alHead(args) }()
+				body := func() any { if alTruthy(named) { return alTail(alTail(args)) }; return alTail(args) }()
+				benv0 := func() any { if alEqual(lname, "") { return env }; return alPut(env, lname, true) }()
+				r := xacWarnCheckLet(bnds, body, env, benv0, mask, macs, fn, rest, warns)
+				return xacWarnWalkFn(alAt(r, 1), mask, macs, fn, alAt(r, 2))
+			} else if (alEqual(h, "let*") && pairp(args)) {
+				r := xacWarnCheckLetstar(alHead(args), alTail(args), env, mask, macs, fn, rest, warns)
+				return xacWarnWalkFn(alAt(r, 0), mask, macs, fn, alAt(r, 1))
+			} else if (alEqual(h, "lambda") && pairp(args)) {
+				env2 := xacWarnBindParams(alHead(args), env)
+				return xacWarnWalkFn(
+					xacWarnPushFrames(xacWarnSkipRetEff(alTail(args)), env2, 0, rest),
+					mask,
+					macs,
+					fn,
+					warns,
+				)
+			} else if ((alEqual(h, "bind") || alEqual(h, "mv-let")) && pairp(args) && pairp(alTail(args))) {
+				env2 := xacWarnBindParams(alHead(args), env)
+				return xacWarnWalkFn(
+					alCons([]any{nth(1, args), env, 0}, xacWarnPushFrames(alTail(alTail(args)), env2, 0, rest)),
+					mask,
+					macs,
+					fn,
+					warns,
+				)
+			} else if (alEqual(h, "match") && pairp(args)) {
+				return xacWarnWalkFn(
+					alCons([]any{alHead(args), env, 0}, xacWarnPushMatchFrames(alTail(args), env, rest)),
+					mask,
+					macs,
+					fn,
+					warns,
+				)
+			} else {
+				return xacWarnWalkFn(xacWarnPushFrames(ex, env, 0, rest), mask, macs, fn, warns)
+			}
+		}
+	}
+}
+
+// Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings.
+// local
+func xacWarnWalkDefs(forms []any, mask int64, macs XacStrSet, acc [][]any) [][]any {
+	if (forms == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(forms)
+		h := xacWarnHead(f)
+		if ((alEqual(h, "def") ||
+				alEqual(h, "def-") ||
+				alEqual(h, "defun") ||
+				alEqual(h, "defun-local") ||
+				alEqual(h, "defmacro")) &&
+			pairp(alTail(f)) &&
+			pairp(alTail(alTail(f)))) {
+			fn := xacWarnDefName(nth(1, f))
+			env0 := xacWarnBindParams(nth(2, f), map[any]any{})
+			body := xacWarnSkipRetEff(alTail(alTail(alTail(f))))
+			ws := xacWarnWalkFn(xacWarnPushFrames(body, env0, 0, nil), mask, macs, fn, acc)
+			return xacWarnWalkDefs(alTail(forms), mask, macs, ws)
+		} else if (alEqual(h, "impl") && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+			return xacWarnWalkDefs(append(alTail(alTail(f)), alTail(forms)), mask, macs, acc)
+		} else {
+			return xacWarnWalkDefs(alTail(forms), mask, macs, acc)
+		}
+	}
+}
+
+// True for ASCII bytes that belong to a bare Lisp symbol token.
+// local
+func xacWarnSymChP(c int64) bool {
+	return ((c > 32) &&
+		(c < 127) &&
+		(!(c == 40)) &&
+		(!(c == 41)) &&
+		(!(c == 91)) &&
+		(!(c == 93)) &&
+		(!(c == 34)) &&
+		(!(c == 39)) &&
+		(!(c == 59)) &&
+		(!(c == 44)) &&
+		(!(c == 96)) &&
+		(!(c == 124)))
+}
+
+// Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`.
+// local
+func xacWarnSkipStr(s string, i int64, n int64, ln int64) any {
+	if (i >= n) {
+		return alCons(i, ln)
+	} else if (alAt(s, i) == 92) {
+		nl := func() any { if ((alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 10)) { return alWrap((ln + 1)) }; return ln }()
+		return xacWarnSkipStr(s, alWrap((i + 2)), n, nl)
+	} else if (alAt(s, i) == 34) {
+		return alCons(alWrap((i + 1)), ln)
+	} else if (alAt(s, i) == 10) {
+		return xacWarnSkipStr(s, alWrap((i + 1)), n, alWrap((ln + 1)))
+	} else {
+		return xacWarnSkipStr(s, alWrap((i + 1)), n, ln)
+	}
+}
+
+// Scan a `|...|` escaped symbol starting right after the opening `|`, returning `(vec next-i next-ln next-ls content)`.
+// local
+func xacWarnReadPipeSym(s string, i int64, n int64, ln int64, ls int64, acc XacStrList) []any {
+	if (i >= n) {
+		return []any{i, ln, ls, bytesConcat(reverse(acc))}
+	} else {
+		c := alAt(s, i)
+		if ((c == 92) && (alWrap((i + 1)) < n)) {
+			nc := alAt(s, alWrap((i + 1)))
+			nln := func() any { if (nc == 10) { return alWrap((ln + 1)) }; return ln }()
+			nls := func() any { if (nc == 10) { return alWrap((i + 2)) }; return ls }()
+			return xacWarnReadPipeSym(s, alWrap((i + 2)), n, nln, nls, alCons(bytesByte(nc), acc))
+		} else if (c == 124) {
+			return []any{alWrap((i + 1)), ln, ls, bytesConcat(reverse(acc))}
+		} else if (c == 10) {
+			return xacWarnReadPipeSym(s, alWrap((i + 1)), n, alWrap((ln + 1)), alWrap((i + 1)), alCons("\n", acc))
+		} else {
+			return xacWarnReadPipeSym(s, alWrap((i + 1)), n, ln, ls, alCons(bytesByte(c), acc))
+		}
+	}
+}
+
+// Advance to the end of a bare symbol token starting at `i`.
+// local
+func xacWarnSymEnd(s string, i int64, n int64) int64 {
+	if ((i < n) && alTruthy(xacWarnSymChP(alAt(s, i)))) {
+		return xacWarnSymEnd(s, alWrap((i + 1)), n)
+	} else {
+		return i
+	}
+}
+
+// Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
+// local
+func xacWarnFindTok(s string, sym string, i int64, n int64, ln int64, ls int64, needLp bool) any {
+	if (i >= n) {
+		return nil
+	} else {
+		c := alAt(s, i)
+		if (c == 10) {
+			return xacWarnFindTok(s, sym, alWrap((i + 1)), n, alWrap((ln + 1)), alWrap((i + 1)), needLp)
+		} else if (c == 59) {
+			nl := stringFind(s, "\n", i)
+			if (nl < 0) {
+				return nil
+			} else {
+				return xacWarnFindTok(s, sym, alWrap((nl + 1)), n, alWrap((ln + 1)), alWrap((nl + 1)), needLp)
+			}
+		} else if (c == 34) {
+			r := xacWarnSkipStr(s, alWrap((i + 1)), n, ln)
+			return xacWarnFindTok(
+				s,
+				sym,
+				alHead(r),
+				n,
+				alTail(r),
+				func() any { if (alTail(r) == ln) { return ls }; return alHead(r) }(),
+				needLp,
+			)
+		} else if (c == 124) {
+			r := xacWarnReadPipeSym(s, alWrap((i + 1)), n, ln, ls, nil)
+			tok := stringDowncase(alAt(r, 3))
+			if (alEqual(tok, sym) && ((!alTruthy(needLp)) || ((i > 0) && (alAt(s, alWrap((i - 1))) == 40)))) {
+				return []any{i, ln, alWrap((alWrap((i - ls)) + 1)), alAt(r, 0), alAt(r, 1), alAt(r, 2)}
+			} else {
+				return xacWarnFindTok(s, sym, alAt(r, 0), n, alAt(r, 1), alAt(r, 2), needLp)
+			}
+		} else if alTruthy(xacWarnSymChP(c)) {
+			e := xacWarnSymEnd(s, i, n)
+			tok := stringDowncase(alSub(s, i, e))
+			if (alEqual(tok, sym) && ((!alTruthy(needLp)) || ((i > 0) && (alAt(s, alWrap((i - 1))) == 40)))) {
+				return []any{i, ln, alWrap((alWrap((i - ls)) + 1)), e, ln, ls}
+			} else {
+				return xacWarnFindTok(s, sym, e, n, ln, ls, needLp)
+			}
+		} else {
+			return xacWarnFindTok(s, sym, alWrap((i + 1)), n, ln, ls, needLp)
+		}
+	}
+}
+
+// Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`.
+// local
+func xacWarnLocate(src string, w []any) []any {
+	n := alLen(src)
+	kind := alAt(w, 0)
+	sym := alAt(w, 1)
+	fn := alAt(w, 3)
+	fnHit := func() any { if (alLen(fn) > 0) { return xacWarnFindTok(src, fn, 0, n, 1, 0, nil) }; return nil }()
+	i0 := func() any { if alTruthy(fnHit) { return alAt(fnHit, 0) }; return 0 }()
+	ln0 := func() any { if alTruthy(fnHit) { return alAt(fnHit, 1) }; return 1 }()
+	ls0 := func() any { if alTruthy(fnHit) { return alWrap((alAt(fnHit, 0) - alWrap((alAt(fnHit, 2) - 1)))) }; return 0 }()
+	h1 := xacWarnFindTok(src, sym, i0, n, ln0, ls0, (alLen(fn) > 0))
+	hit := func() any {
+		if (alEqual(kind, "shadow") && alTruthy(h1)) {
+			return alOr(
+				xacWarnFindTok(src, sym, alAt(h1, 3), n, alAt(h1, 4), alAt(h1, 5), true),
+				func() any {
+					return h1
+				},
+			)
+		} else {
+			return alOr(
+				h1,
+				func() any {
+					return alOr(
+						xacWarnFindTok(src, sym, i0, n, ln0, ls0, nil),
+						func() any {
+							return xacWarnFindTok(src, sym, 0, n, 1, 0, nil)
+						},
+					)
+				},
+			)
+		}
+	}()
+	if alTruthy(hit) {
+		return []any{alAt(hit, 1), alAt(hit, 2)}
+	} else {
+		return []any{1, 1}
+	}
+}
+
+// Attach `(line, col)` spans to raw warnings, returning `(vec kind sym msg line col)` entries.
+// local
+func xacWarnAttachLocs(src string, ws [][]any, acc [][]any) [][]any {
+	if (ws == nil) {
+		return reverse(acc)
+	} else {
+		w := alHead(ws)
+		loc := xacWarnLocate(src, w)
+		return xacWarnAttachLocs(
+			src,
+			alTail(ws),
+			alCons([]any{alAt(w, 0), alAt(w, 1), alAt(w, 2), alAt(loc, 0), alAt(loc, 1)}, acc),
+		)
+	}
+}
+
+// Analyze entry source `src` under `warn-mask` (bit 0 = unused, bit 1 = shadow) and return located warning vectors.
+// !caps: !try
+func xacWarnAnalyzeSrc(src string, mask int64) [][]any {
+	if (mask == 0) {
+		return nil
+	} else {
+		pr := xaTry(
+			func() any {
+				return xaStdParseLisp(src)
+			},
+		)
+		if (!(alEq(alAt(pr, 0), alSym("ok")))) {
+			return nil
+		} else {
+			fl := xacWarnFlattenTop(alAt(pr, 1), nil, map[any]any{})
+			forms := alHead(fl)
+			exps := alTail(fl)
+			macs := xacWarnCollectLocalMacros(forms, map[any]any{})
+			topWs := func() any { if (!((mask & 1) == 0)) { return xacWarnTopUnused(forms, xacWarnCountForms(forms, map[any]any{}), exps, nil) }; return nil }()
+			fnWs := xacWarnWalkDefs(forms, mask, macs, nil)
+			return xacWarnAttachLocs(src, append(topWs, fnWs), nil)
+		}
+	}
+}
+
+// Extract 1-based line `target` from `text` for warning caret rendering.
+// local
+func xacWarnLineAt(text string, i int64, n int64, cur int64, target int64) string {
+	if (i > n) {
+		return ""
+	} else {
+		nl := stringFind(text, "\n", i)
+		end := func() any { if (nl < 0) { return n }; return nl }()
+		if (cur == target) {
+			e2 := func() any { if ((end > i) && (alAt(text, alWrap((end - 1))) == 13)) { return alWrap((end - 1)) }; return end }()
+			return alSub(text, i, e2)
+		} else if (nl < 0) {
+			return ""
+		} else {
+			return xacWarnLineAt(text, alWrap((nl + 1)), n, alWrap((cur + 1)), target)
+		}
+	}
+}
+
+// Repeat single-character string `ch` `n` times (clamped to 0..256).
+// local
+func xacWarnRep(ch string, n int64, acc XacStrList) string {
+	if (n <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return xacWarnRep(ch, alWrap((n - 1)), alCons(ch, acc))
+	}
+}
+
+// Format located warnings for stderr in rich caret format or plain single-line format.
+func xacWarnFormatText(file string, src string, ws [][]any, plain bool, acc XacStrList) string {
+	if (ws == nil) {
+		return bytesConcat(reverse(acc))
+	} else {
+		w := alHead(ws)
+		kind := alAt(w, 0)
+		sym := alAt(w, 1)
+		msg := alAt(w, 2)
+		ln := alAt(w, 3)
+		col := alAt(w, 4)
+		lstr := alStr(ln)
+		cstr := alStr(col)
+		txt := func() any {
+			if alTruthy(plain) {
+				return alCat(file, ":", lstr, ":", cstr, ": warning[", kind, "]: ", msg, "\n")
+			} else {
+				lt := xacWarnLineAt(src, 0, alLen(src), 1, ln)
+				c0 := func() any { if (col > 0) { return alWrap((col - 1)) }; return 0 }()
+				c1 := func() any { if (c0 > alLen(lt)) { return alLen(lt) }; return c0 }()
+				nlInSym := stringFind(sym, "\n", 0)
+				w0 := func() any { if (nlInSym >= 0) { return alWrap((nlInSym + 1)) }; return alLen(sym) }()
+				wlen := func() any { if (w0 > 0) { return w0 }; return 1 }()
+				w1 := func() any { if (wlen > 64) { return 64 }; return wlen }()
+				return alCat("warning[", kind, "]: ", msg, "\n", "  --> ", file, ":", lstr, ":", cstr, "\n", "  ", lstr, " | ", lt, "\n", "  ", xacWarnRep(" ", alLen(lstr), nil), " | ", xacWarnRep(" ", c1, nil), xacWarnRep("^", w1, nil), "\n")
+			}
+		}()
+		return xacWarnFormatText(file, src, alTail(ws), plain, alCons(txt, acc))
+	}
+}
+
+// Serialize located warnings as a JSON array string `[{...},...]`.
+func xacWarnJsonArray(file string, ws [][]any, acc XacStrList) string {
+	if (ws == nil) {
+		return alCat("[", bytesConcat(reverse(acc)), "]")
+	} else {
+		w := alHead(ws)
+		item := bytesConcat(
+			[]any{
+				func() any { if (acc == nil) { return "" }; return "," }(),
+				"{\"kind\":",
+				xacJsonStr(alAt(w, 0)),
+				",\"message\":",
+				xacJsonStr(alAt(w, 2)),
+				",\"file\":",
+				xacJsonStr(file),
+				",\"line\":",
+				alStr(alAt(w, 3)),
+				",\"col\":",
+				alStr(alAt(w, 4)),
+				",\"symbol\":",
+				xacJsonStr(alAt(w, 1)),
+				"}",
+			},
+		)
+		return xacWarnJsonArray(file, alTail(ws), alCons(item, acc))
+	}
 }
 

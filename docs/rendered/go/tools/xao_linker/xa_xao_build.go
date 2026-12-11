@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 187 fns, 0 structs | 64 effectful]
-// effects: sys-exec=11, spawn=2
+// [Alien pure view (go) | 204 fns, 0 structs | 67 effectful]
+// effects: sys-exec=14, spawn=2
 package alien
 
 // Alien semantics helpers used below
@@ -3510,12 +3510,20 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 		return xalFailStaged(stageInfo, "Invalid workers (must be 0..64)")
 	} else if ((bssSize < 0) || (bssSize > 268435456)) {
 		return xalFailStaged(stageInfo, "Invalid bss-size (must be 0..268435456)")
+	} else if (alTruthy(xalDbgModeP(tcMode)) &&
+		(!(alEqual(target, "x86_64-linux") || alEqual(target, "aarch64-linux")))) {
+		return xalFailStaged(
+			stageInfo,
+			alCat("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", target),
+		)
 	} else if alEqual(target, "aarch64-apple-darwin") {
 		return xalBuildMachoManifest(manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
 	} else if (alEqual(target, "aarch64-apple-ios") ||
 		alEqual(target, "aarch64-apple-ios-sim") ||
 		alEqual(target, "x86_64-pc-windows-msvc")) {
 		return xalBuildExtTargetManifest(target, manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
+	} else if alTruthy(xalDbgModeP(tcMode)) {
+		return xalBuildLinuxDbgManifest(target, manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
 	} else {
 		return xalLetChain(
 			xalFailStaged(stageInfo),
@@ -4646,6 +4654,464 @@ func xalBuildExtTargetManifest(target string, manifestPath string, outPath strin
 				}
 			}
 		}
+	}
+}
+
+// True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag.
+func xalDbgModeP(tcMode string) bool {
+	return (stringFind(tcMode, "+dbg", 0) >= 0)
+}
+
+// Convert one lowercase/uppercase hex ASCII byte to 0..15, or -1 if invalid.
+// local
+func xalDbgHexVal(c int64) int64 {
+	if ((c >= 48) && (c <= 57)) {
+		return alWrap((c - 48))
+	} else if ((c >= 97) && (c <= 102)) {
+		return alWrap((c - 87))
+	} else if ((c >= 65) && (c <= 70)) {
+		return alWrap((c - 55))
+	} else {
+		return -1
+	}
+}
+
+// Decode a hex-encoded byte string `s` from `i` to `n`.
+// local
+func xalDbgHexDecode(s string, i int64, n int64, acc XalStrlist) string {
+	if (alWrap((i + 1)) >= n) {
+		return bytesConcat(reverse(acc))
+	} else {
+		hi := xalDbgHexVal(alAt(s, i))
+		lo := xalDbgHexVal(alAt(s, alWrap((i + 1))))
+		if ((hi < 0) || (lo < 0)) {
+			return bytesConcat(reverse(acc))
+		} else {
+			return xalDbgHexDecode(s, alWrap((i + 2)), n, alCons(bytesByte((alWrap(alShl(hi, 4)) | lo)), acc))
+		}
+	}
+}
+
+// Extract all `+dmap:<hex>` `--debug-prefix-map` `(old . new)` pairs from `tc-mode` in CLI order.
+// local
+func xalDbgExtractMaps(tcMode string, pos int64, acc []XalStrpair) []XalStrpair {
+	hit := stringFind(tcMode, "+dmap:", pos)
+	if (hit < 0) {
+		return reverse(acc)
+	} else {
+		hs := alWrap((hit + 6))
+		nxt := stringFind(tcMode, "+", hs)
+		he := func() any { if (nxt < 0) { return alLen(tcMode) }; return nxt }()
+		raw := xalDbgHexDecode(alSub(tcMode, hs, he), 0, alWrap((he - hs)), nil)
+		eqp := stringFind(raw, "=", 0)
+		acc2 := func() any { if (eqp > 0) { return alCons(alCons(alSub(raw, 0, eqp), alSub(raw, alWrap((eqp + 1)), alLen(raw))), acc) }; return acc }()
+		return xalDbgExtractMaps(tcMode, he, acc2)
+	}
+}
+
+// Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+// local
+func xalDbgLispStrLoop(s string, i int64, n int64, acc XalStrlist) string {
+	if (i >= n) {
+		return alCat("\"", bytesConcat(reverse(acc)), "\"")
+	} else {
+		c := alAt(s, i)
+		return xalDbgLispStrLoop(
+			s,
+			alWrap((i + 1)),
+			n,
+			func() any {
+				if (c == 92) {
+					return alCons("\\\\", acc)
+				} else if (c == 34) {
+					return alCons("\\\"", acc)
+				} else if (c == 10) {
+					return alCons("\\n", acc)
+				} else {
+					return alCons(bytesByte(c), acc)
+				}
+			}(),
+		)
+	}
+}
+
+// Format a list of strings as an Alien string list literal `("a" "b" ...)`.
+// local
+func xalDbgLispSlist(xs XalStrlist, acc XalStrlist) string {
+	if (xs == nil) {
+		return alCat("(", bytesConcat(reverse(acc)), ")")
+	} else {
+		return xalDbgLispSlist(
+			alTail(xs),
+			alCons(alCat(func() any { if (acc == nil) { return "" }; return " " }(), xalDbgLispStrLoop(alHead(xs), 0, alLen(alHead(xs)), nil)), acc),
+		)
+	}
+}
+
+// Format a list of `(old . new)` pairs as an Alien alist literal `(("old" . "new") ...)`.
+// local
+func xalDbgLispPlist(ps []XalStrpair, acc XalStrlist) string {
+	if (ps == nil) {
+		return alCat("(", bytesConcat(reverse(acc)), ")")
+	} else {
+		p := alHead(ps)
+		return xalDbgLispPlist(
+			alTail(ps),
+			alCons(alCat(func() any { if (acc == nil) { return "" }; return " " }(), "(", xalDbgLispStrLoop(alHead(p), 0, alLen(alHead(p)), nil), " . ", xalDbgLispStrLoop(alTail(p), 0, alLen(alTail(p)), nil), ")"), acc),
+		)
+	}
+}
+
+// Resolve the current working directory via `pwd`, falling back to `"/"`.
+// local
+// !caps: (!exec !try)
+func xalDbgCwd() string {
+	r := sysExec([]any{"pwd"}, "")
+	o := alHead(alTail(r))
+	if ((alHead(r) == 0) && (alLen(o) > 1)) {
+		return alSub(o, 0, alWrap((alLen(o) - 1)))
+	} else {
+		return "/"
+	}
+}
+
+// Make relative paths absolute against `cwd` while preserving manifest order.
+// local
+func xalDbgAbsPaths(cwd string, ps XalStrlist, acc XalStrlist) XalStrlist {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		ap := func() any { if ((alLen(p) > 0) && (alAt(p, 0) == 47)) { return p }; return xalPathJoin(cwd, p) }()
+		return xalDbgAbsPaths(cwd, alTail(ps), alCons(ap, acc))
+	}
+}
+
+// Collect source hashes from `fvec` in manifest order `0..n-1`.
+// local
+func xalDbgOrderedHashes(fvec []any, i int64, n int64, acc XalStrlist) XalStrlist {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xalDbgOrderedHashes(fvec, alWrap((i + 1)), n, alCons(alAt(alAt(fvec, i), 4), acc))
+	}
+}
+
+// True when `bs` begins with a valid 64-byte ELF header (`\x7fELF`).
+// local
+func xalDbgElfValidP(bs any) bool {
+	return (stringp(bs) &&
+		(alLen(bs) >= 64) &&
+		(alAt(bs, 0) == 127) &&
+		(alAt(bs, 1) == 69) &&
+		(alAt(bs, 2) == 76) &&
+		(alAt(bs, 3) == 70))
+}
+
+// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+// local
+func xalDbgCompileArgv(compBin string, target string, tcMode string, manPath string, outElf string, dbgSpec string) XalStrlist {
+	isA64 := alEqual(target, "aarch64-linux")
+	o2 := xalO2ModeP(tcMode)
+	acr := xalAcrModeOf(tcMode)
+	vir := xalVerifyIrModeP(tcMode)
+	entry := func() any {
+		if (!(alEqual(acr, ""))) {
+			if alTruthy(isA64) {
+				return "xa-acr-compile-a64-elf-opts"
+			} else {
+				return "xa-acr-compile-elf-opts"
+			}
+		} else if alTruthy(vir) {
+			return "xa-compile-air-elf-verified"
+		} else if alTruthy(isA64) {
+			return "xa-compile-air-a64-elf-dbg"
+		} else {
+			return "xa-compile-air-m4b-elf-dbg"
+		}
+	}()
+	argsS := func() any {
+		if (!(alEqual(acr, ""))) {
+			return alCat("(", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), func() any { if alEqual(acr, "acr-coop") { return "nil " }; return "t " }(), "nil \"all\" nil ", dbgSpec, ")")
+		} else if alTruthy(vir) {
+			return alCat("(\"all\" t nil nil ", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), "nil nil ", func() any { if alTruthy(isA64) { return "t " }; return "nil " }(), dbgSpec, ")")
+		} else {
+			return alCat("(\"all\" t nil nil ", func() any { if alTruthy(o2) { return "t " }; return "nil " }(), "nil nil ", dbgSpec, ")")
+		}
+	}()
+	b0 := []any{compBin, "--call", entry, "--aln-manifest", manPath, "--args", argsS, "--out-elf", outElf}
+	b1 := func() any {
+		if (stringFind(tcMode, "strict", 0) >= 0) {
+			return append(b0, []any{"--strict-types"})
+		} else if (stringFind(tcMode, "notc", 0) >= 0) {
+			return append(b0, []any{"--no-typecheck"})
+		} else {
+			return b0
+		}
+	}()
+	b2 := func() any { if (stringFind(tcMode, "+fp-contract=fast", 0) >= 0) { return append(b1, []any{"--fp-contract=fast"}) }; return b1 }()
+	lse := func() any { if alTruthy(isA64) { return xalA64LseDdFlag(tcMode) }; return nil }()
+	if alTruthy(lse) {
+		return append(b2, []any{lse})
+	} else {
+		return b2
+	}
+}
+
+// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// local
+func xalDbgRdU64Le(bs string, off int64) int64 {
+	return (alAt(bs, off) | (alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)) | (alWrap(alShl(alAt(bs, alWrap((off + 2))), 16)) | (alWrap(alShl(alAt(bs, alWrap((off + 3))), 24)) | (alWrap(alShl(alAt(bs, alWrap((off + 4))), 32)) | (alWrap(alShl(alAt(bs, alWrap((off + 5))), 40)) | (alWrap(alShl(alAt(bs, alWrap((off + 6))), 48)) | alWrap(alShl(alAt(bs, alWrap((off + 7))), 56)))))))))
+}
+
+// Encode a 64-bit integer as 8 little-endian bytes.
+// local
+func xalDbgWrU64Le(v int64) string {
+	return bytesConcat(
+		[]any{
+			bytesByte((v & 255)),
+			bytesByte((alShr(v, 8) & 255)),
+			bytesByte((alShr(v, 16) & 255)),
+			bytesByte((alShr(v, 24) & 255)),
+			bytesByte((alShr(v, 32) & 255)),
+			bytesByte((alShr(v, 40) & 255)),
+			bytesByte((alShr(v, 48) & 255)),
+			bytesByte((alShr(v, 56) & 255)),
+		},
+	)
+}
+
+// Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+// local
+func xalDbgPatchBssSize(bs string, bssSize int64) *string {
+	if (bssSize == 180224) {
+		return bs
+	} else if ((alLen(bs) < 176) ||
+		(!(alAt(bs, 120) == 1)) ||
+		(!(alAt(bs, 121) == 0)) ||
+		(!(alAt(bs, 122) == 0)) ||
+		(!(alAt(bs, 123) == 0)) ||
+		(!(alAt(bs, 124) == 6)) ||
+		(!(alAt(bs, 125) == 0)) ||
+		(!(alAt(bs, 126) == 0)) ||
+		(!(alAt(bs, 127) == 0))) {
+		return nil
+	} else {
+		oldMemsz := xalDbgRdU64Le(bs, 160)
+		newMemsz := alWrap((oldMemsz + alWrap((bssSize - 180224))))
+		return bytesConcat([]any{alSub(bs, 0, 160), xalDbgWrU64Le(newMemsz), alSub(bs, 168, alLen(bs))})
+	}
+}
+
+// Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
+// local
+// !caps: (!io !fs !exec !try)
+func xalDbgEnsureElf(target string, absPaths XalStrlist, ordHashes XalStrlist, compiler []any, tcMode string, bssSize int64, cacheDir string, cwd string) (any, any, any) {
+	compKey := alAt(compiler, 1)
+	dkey := xalHash16Multi(alCons("elf-dbg-v1", alCons(compKey, alCons(target, alCons(tcMode, alCons(alStr(bssSize), alCons(cwd, append(absPaths, ordHashes))))))))
+	elfPath := xalPathJoin(cacheDir, alCat("elfdbg_", dkey, ".elf"))
+	shaPath := xalPathJoin(cacheDir, alCat("elfdbg_", dkey, ".sha256"))
+	cElf := xalReadInput(elfPath)
+	cSha := xalReadInput(shaPath)
+	hitP := alAnd(
+		xalDbgElfValidP(cElf),
+		func() any {
+			return (stringp(cSha) && alEqual(xalSha256Hex(alCat("ELF-DBG-V1\n", dkey, "\n", cElf)), cSha))
+		},
+	)
+	if alTruthy(hitP) {
+		return cElf, true, nil
+	} else {
+		snap0 := alAt(compiler, 0)
+		compBytes := alVecGetOr(compiler, 7, nil)
+		compBin := func() any {
+			if (stringp(snap0) && (alLen(snap0) > 0)) {
+				return snap0
+			} else if stringp(compBytes) {
+				return xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes)
+			} else {
+				return nil
+			}
+		}()
+		if (compBin == nil) {
+			return nil, nil, "Cannot materialize private compiler snapshot for -g ELF64 build"
+		} else {
+			tag := alStr(sysTimeNs())
+			tmpMan := alCat(elfPath, ".man.", tag)
+			tmpElf := alCat(elfPath, ".tmp.", tag)
+			tmpSha := alCat(shaPath, ".tmp.", tag)
+			pmaps := xalDbgExtractMaps(tcMode, 0, nil)
+			dspec := alCat("(", xalDbgLispStrLoop(cwd, 0, alLen(cwd), nil), " ", xalDbgLispSlist(reverse(absPaths), nil), " () ", xalDbgLispPlist(pmaps, nil), " nil)")
+			_wm := bytesWriteFile(bytesConcat(xalMachoManLines(absPaths, nil)), tmpMan, 384)
+			ex := sysExec(xalDbgCompileArgv(compBin, target, tcMode, tmpMan, tmpElf, dspec), "")
+			xaTry(
+				func() any {
+					return sysUnlink(tmpMan)
+				},
+			)
+			if (!(alHead(ex) == 0)) {
+				xaTry(
+					func() any {
+						return sysUnlink(tmpElf)
+					},
+				)
+				return nil, nil, alCat("-g ELF64 compile failed: ", nth(2, ex), alHead(alTail(ex)))
+			} else {
+				bs0 := xalReadInput(tmpElf)
+				if (!alTruthy(xalDbgElfValidP(bs0))) {
+					xaTry(
+						func() any {
+							return sysUnlink(tmpElf)
+						},
+					)
+					return nil, nil, "Invalid ELF64 binary emitted for -g build"
+				} else {
+					bs := xalDbgPatchBssSize(bs0, bssSize)
+					if (bs == nil) {
+						xaTry(
+							func() any {
+								return sysUnlink(tmpElf)
+							},
+						)
+						return nil, nil, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"
+					} else {
+						wroteP := alOr((bssSize == 180224), func() any { return bytesWriteFile(bs, tmpElf, 384) })
+						dig := xalSha256Hex(alCat("ELF-DBG-V1\n", dkey, "\n", bs))
+						chOk := alAnd(
+							wroteP,
+							func() any {
+								return (alHead(sysExec([]any{"/bin/chmod", "0600", tmpElf}, "")) == 0)
+							},
+						)
+						pubOk := alAnd(
+							chOk,
+							func() any {
+								return alAnd(
+									bytesWriteFile(dig, tmpSha, 384),
+									func() any {
+										return alAnd(sysRename(tmpElf, elfPath), func() any { return sysRename(tmpSha, shaPath) })
+									},
+								)
+							},
+						)
+						if alTruthy(pubOk) {
+							return bs, nil, nil
+						} else {
+							xaTry(
+								func() any {
+									return sysUnlink(tmpElf)
+								},
+							)
+							xaTry(
+								func() any {
+									return sysUnlink(tmpSha)
+								},
+							)
+							return nil, nil, alCat("Cannot publish cached -g ELF64 binary: ", elfPath)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
+// !caps: (!io !fs !exec !actors !try)
+func xalBuildLinuxDbgManifest(target string, manifestPath string, outElf string, compiler []any, cacheDir string, wbPair XalIntpair, tTot0 int64) any {
+	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
+	bssSize := alTail(wbPair)
+	compilerLabel := alAt(compiler, 2)
+	keyPath := alVecGetOr(compiler, 5, nil)
+	stagingDir := alVecGetOr(compiler, 6, nil)
+	stageInfo := alVecGetOr(compiler, 8, nil)
+	preUpaths := alVecGetOr(compiler, 9, nil)
+	tcMode := alVecGetOr(compiler, 10, "")
+	tScan0 := sysTimeNs()
+	planPath := xalPathJoin(cacheDir, xalPlanFileNameFor(target))
+	if (bssSize < 180224) {
+		return xalFailStaged(
+			stageInfo,
+			"--bss-size < 180224 is not supported with -g (minimum runtime BSS is 180224)",
+		)
+	} else {
+		return xalLetChain(
+			xalFailStaged(stageInfo),
+			(bindOk(calias(cerr), xalOutputCacheAlias(outElf, cacheDir, keyPath, planPath, stagingDir)))(
+				failIf(calias),
+				func() any {
+					_, _ = func() any { if alTruthy(preUpaths) { return alValues(preUpaths, nil) }; return xalReadManifest(manifestPath) }()
+					return nil
+				}(),
+				func() any {
+					_, _ = func() any { if ((!alTruthy(merr)) && (preUpaths == nil)) { return xalOutputInputAlias(outElf, alCons(compilerLabel, alCons(manifestPath, userPaths))) }; return alValues(nil, nil) }()
+					return nil
+				}(),
+				failIf(merr),
+				failIf(aliasErr),
+				failWhen(alias, alCat("XAO output aliases a build input: ", alias)),
+				bindOk(fstats(srcMap, ferr), xalHashAllSourcesWithSrcs(userPaths, nw)),
+			),
+			func() any {
+				dupErr := xalManifestDupErrWithSrcs(userPaths, nw, srcMap)
+				if stringp(dupErr) {
+					return xalFailStaged(stageInfo, dupErr)
+				} else {
+					fvec := alApply(vec, fstats)
+					nUser := alLen(fvec)
+					cwd := xalDbgCwd()
+					absPaths := xalDbgAbsPaths(cwd, userPaths, nil)
+					ordHashes := xalDbgOrderedHashes(fvec, 0, nUser, nil)
+					scanNs := alWrap((sysTimeNs() - tScan0))
+					tComp0 := sysTimeNs()
+					elfBytes, hitP, cerr2 := xalDbgEnsureElf(target, absPaths, ordHashes, compiler, tcMode, bssSize, cacheDir, cwd)
+					if alTruthy(cerr2) {
+						return xalFailStaged(stageInfo, cerr2)
+					} else {
+						compNs := alWrap((sysTimeNs() - tComp0))
+						tLnk0 := sysTimeNs()
+						if (!(alTruthy(xalPublishElfWithStage(elfBytes, outElf, stageInfo)))) {
+							return xalFailStaged(stageInfo, alCat("Failed to publish -g ELF64 atomically to ", outElf))
+						} else {
+							lnkNs := alWrap((sysTimeNs() - tLnk0))
+							totNs := alWrap((sysTimeNs() - tTot0))
+							hits := func() any { if alTruthy(hitP) { return 1 }; return 0 }()
+							misses := func() any { if alTruthy(hitP) { return 0 }; return 1 }()
+							xalCleanupStageInfo(stageInfo)
+							return alValues([]any{
+								outElf,
+								manifestPath,
+								compilerLabel,
+								cacheDir,
+								nUser,
+								nUser,
+								true,
+								hits,
+								misses,
+								hits,
+								misses,
+								hitP,
+								true,
+								alWrap(alDiv(alWrap((scanNs + 50000)), 100000)),
+								alWrap(alDiv(alWrap((compNs + 50000)), 100000)),
+								0,
+								alWrap(alDiv(alWrap((lnkNs + 50000)), 100000)),
+								alWrap(alDiv(alWrap((totNs + 50000)), 100000)),
+								alLen(elfBytes),
+								0,
+								0,
+								0,
+								0,
+								0,
+								0,
+								"linux-dbg-elf",
+								target,
+							}, nil)
+						}
+					}
+				}
+			}(),
+		)
 	}
 }
 
