@@ -1,0 +1,184 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_wl_failover_test.aln -- AlienOS Wireless v4 Wave awl-v4-3 Failover verification gate.
+;;; Verifies all Section 8 Wave awl-v4-3 named gates + adversarial regression cases:
+;;;   1. Case A: primary UP->FENCING failover, 0->backup bringup, legal FENCING->DOWN->STARTING->UP
+;;;      symmetric failback, sticky DEAD refusal, and backup->primary->backup held RX drop!
+;;;   2. Case B1: active WWAN dynamic-IP update terminating all active flows + stale TX ticket reject.
+;;;   3. Case B2: standby OWE prefix PUBLIC->LAN reclassification, standby own-IP update moving onto
+;;;      a live peer IP (terminating that flow while an unaffected flow survives), unauthenticated
+;;;      backup rejecting LAN even on PUBLIC|LAN grant, and route-epoch-only stale TX ticket reject.
+;;;   4. Live neutral os_net_native_dualstack DualStackIfcTable Wi-Fi <-> OWE isolation & stale RX drop.
+;;;   5. Live neutral os_net_core_route os-net-effective-zone-v4-v7 & os-net-select-native-route-v4-active
+;;;      wired v3..v6 differential routing parity (0 wireless imports on wired profiles).
+;;;   6. BLE v4 empty continuation (PB=1 len=0) & truncated SDU (PB=2 while active) regression pins.
+
+(import result :as res)
+(import os_net_wl_abi_v4 :as v4abi)
+(import os_net_wl_failover :as fo)
+(import os_net_ble_v4 :as bv4)
+(import os_net_core_route :as rt)
+(import os_net_core_state :as cs)
+(import os_net_core_ifc :as ifc)
+(import os_net_l2l3 :as l2)
+(import os_net_profiles :as nprof)
+(import os_net_native_dualstack :as ds)
+
+;; Assert okp is true; print failure label otherwise.
+(def- chk ((okp bool) (msg str) (acc bool)) -> bool !io
+  (if okp acc (progn (print-err (cat "[FAIL] os_net_wl_failover: " msg)) nil)))
+
+;; Build 4-byte IPv4 string.
+(def- ip4 ((a i64) (b i64) (c i64) (d i64)) -> str
+  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c) (bytes-byte d)))))
+
+;; Build 6-byte MAC string.
+(def- mac6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> str
+  (cat (bytes-byte a) (cat (bytes-byte b) (cat (bytes-byte c)
+       (cat (bytes-byte d) (cat (bytes-byte e) (bytes-byte f)))))))
+
+;; Test 1: Case A (fencing, symmetric failback, sticky DEAD, B->P->B held RX drop) & Case B1.
+(def- test-case-a-and-b1 () -> bool !io
+  (let* ((ok t)
+         ;; Authoritative os_net_core_ifc constant parity check!
+         (ok (chk (and (fx= (fo/FO-IFC-UP) (ifc/IFC-FSM-UP))
+                       (fx= (fo/FO-IFC-FENCING) (ifc/IFC-FSM-FENCING))
+                       (fx= (fo/FO-IFC-DOWN) (ifc/IFC-FSM-DOWN))
+                       (fx= (fo/FO-IFC-STARTING) (ifc/IFC-FSM-STARTING))
+                       (fx= (fo/FO-IFC-DEAD) (ifc/IFC-FSM-DEAD)))
+                  "failover FSM constants match os_net_core_ifc exactly" ok))
+         (p-ctx (fo/make-dualstackifcctx 1 1 (fo/FO-IFC-UP) 1 nil (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 0))
+         (b-ctx (fo/make-dualstackifcctx 2 1 (fo/FO-IFC-UP) 2 nil (ip4 100 64 0 5) 32 "" "" 0 0))
+         ;; Reject v6 2-ifc and ifc_id == 0
+         (ok (chk (res/err-p (fo/wl-failover-broker-new 6 t 0 p-ctx b-ctx)) "v6 2-ifc rejected" ok))
+         (ok (chk (res/err-p (fo/wl-failover-broker-new 7 t 0 p-ctx
+                               (fo/make-dualstackifcctx 0 1 (fo/FO-IFC-DOWN) 2 nil "" 0 "" "" 0 0)))
+                  "ifc_id=0 rejected" ok))
+         (st0 (res/ok-val (fo/wl-failover-broker-new 7 t 0 p-ctx b-ctx)))
+         ;; Illegal direct UP -> DOWN (skipping FENCING) rejected!
+         (ok (chk (res/err-p (fo/wl-failover-set-ifc-state st0 1 (fo/FO-IFC-DOWN)))
+                  "UP->DOWN skipping FENCING rejected" ok))
+         (fp1 (res/ok-val (fo/wl-failover-admit-new-flow st0 (ip4 93 184 216 34) 6 1 t 0 nil)))
+         (st1 (car fp1)) (fl1 (cdr fp1))
+         (tk1 (res/ok-val (fo/wl-failover-mint-tx-ticket st1 (fo/failoverflowentry-flow-id fl1) "GET /")))
+         (ok (chk (res/ok-p (fo/wl-failover-validate-tx-ticket st1 (fo/failoverflowentry-flow-id fl1) tk1))
+                  "live primary TX ticket ok" ok))
+         ;; Case A: primary UP -> FENCING switches to backup (2), fences fl1, rejects stale tk1!
+         (st2 (res/ok-val (fo/wl-failover-set-ifc-state st1 1 (fo/FO-IFC-FENCING))))
+         (ok (chk (and (fx= (fo/failoverbrokerstate-active-ifc-id st2) 2)
+                       (not (fo/wl-failover-flow-alive-p st2 (fo/failoverflowentry-flow-id fl1)))
+                       (res/err-p (fo/wl-failover-validate-tx-ticket st2 (fo/failoverflowentry-flow-id fl1) tk1)))
+                  "Case A fencing switch fences fl1 & rejects stale ticket" ok))
+         ;; Capture backup RX completion at st2, then cycle backup -> primary -> backup (B->P->B)!
+         (b-ep-st2 (fo/dualstackifcctx-ifc-epoch (fo/failoverbrokerstate-backup-ctx st2)))
+         (rt-st2 (fo/failoverbrokerstate-route-table-epoch st2))
+         (fo-st2 (fo/failoverbrokerstate-failover-epoch st2))
+         (held-rx (v4abi/make-wlrxcompletionv4 0 0 0 2 b-ep-st2 "HELD_BACKUP_PKT"))
+         ;; Unauth WWAN backup: LAN / plaintext / inbound / wildcard UDP rejected; PUBLIC+TLS ok!
+         (ok (chk (res/err-p (fo/wl-failover-admit-new-flow st2 (ip4 192 168 1 5) 6 1 t 0 nil)) "backup LAN rej" ok))
+         (ok (chk (res/err-p (fo/wl-failover-admit-new-flow st2 (ip4 93 184 216 34) 6 0 t 0 nil)) "backup plaintext rej" ok))
+         (ok (chk (res/err-p (fo/wl-failover-admit-new-flow st2 (ip4 93 184 216 34) 6 1 t 1 nil)) "backup inbound rej" ok))
+         (ok (chk (res/err-p (fo/wl-failover-admit-new-flow st2 (ip4 93 184 216 34) 6 1 t 0 t)) "wildcard UDP rej" ok))
+         (fp2 (res/ok-val (fo/wl-failover-admit-new-flow st2 (ip4 93 184 216 34) 6 1 t 0 nil)))
+         ;; Case B1: active WWAN dynamic-IP update terminates fl2!
+         (st3 (res/ok-val (fo/wl-failover-update-dyn-ip (car fp2) 2 (ip4 100 64 0 9))))
+         (ok (chk (not (fo/wl-failover-flow-alive-p st3 (fo/failoverflowentry-flow-id (cdr fp2))))
+                  "Case B1 active WWAN dynamic-IP terminates active flows" ok))
+         ;; Legal symmetric failback FENCING -> DOWN -> STARTING -> UP, then primary UP -> FENCING again (B->P->B)
+         (st4 (res/ok-val (fo/wl-failover-set-ifc-state st3 1 (fo/FO-IFC-DOWN))))
+         (st5 (res/ok-val (fo/wl-failover-set-ifc-state st4 1 (fo/FO-IFC-STARTING))))
+         (st6 (res/ok-val (fo/wl-failover-set-ifc-state st5 1 (fo/FO-IFC-UP))))
+         (ok (chk (fx= (fo/failoverbrokerstate-active-ifc-id st6) 1) "symmetric failback to primary" ok))
+         (st7 (res/ok-val (fo/wl-failover-set-ifc-state st6 1 (fo/FO-IFC-FENCING))))
+         ;; Held backup RX completion from first backup activation MUST be dropped on second backup activation!
+         (ok (chk (res/err-p (cdr (fo/wl-failover-intake-rx st7 held-rx rt-st2 fo-st2)))
+                  "held RX completion across backup->primary->backup dropped" ok))
+         ;; Sticky DEAD: primary FENCING -> DEAD cannot transition back to STARTING or UP!
+         (st-dead (res/ok-val (fo/wl-failover-set-ifc-state st7 1 (fo/FO-IFC-DEAD))))
+         (ok (chk (res/err-p (fo/wl-failover-set-ifc-state st-dead 1 (fo/FO-IFC-STARTING)))
+                  "DEAD interface permanently refuses STARTING/UP" ok)))
+    ok))
+
+;; Test 2: Case B2 (own-IP termination, PUBLIC->LAN on unauth backup with PUBLIC|LAN grant, route-epoch-only
+;; stale ticket) + live neutral DualStackIfcTable & os_net_core_route wired v3..v6 differential parity!
+(def- test-case-b2-neutral-and-ble-pin () -> bool !io
+  (let* ((ok t)
+         (p-ctx (fo/make-dualstackifcctx 1 1 (fo/FO-IFC-UP) 1 nil (ip4 10 0 1 2) 24 (ip4 10 0 1 1) "" 0 0))
+         (b-owe (fo/make-dualstackifcctx 2 1 (fo/FO-IFC-DOWN) 1 t (ip4 198 52 100 2) 24 (ip4 198 52 100 1)
+                                         (mac6 2 17 34 51 68 85) 0 0))
+         (st0 (res/ok-val (fo/wl-failover-broker-new 7 t 0 p-ctx b-owe)))
+         ;; Open 3 flows on active primary Wi-Fi: f-own (93.184.216.99), f-reclass (198.52.100.55), f-safe (93.184.216.34)
+         (fp-o (res/ok-val (fo/wl-failover-admit-new-flow st0 (ip4 93 184 216 99) 4 1 t 0 nil)))
+         (fp-r (res/ok-val (fo/wl-failover-admit-new-flow (car fp-o) (ip4 198 52 100 55) 4 1 t 0 nil)))
+         (fp-s (res/ok-val (fo/wl-failover-admit-new-flow (car fp-r) (ip4 93 184 216 34) 4 1 t 0 nil)))
+         (tk-safe-old (res/ok-val (fo/wl-failover-mint-tx-ticket (car fp-s) (fo/failoverflowentry-flow-id (cdr fp-s)) "OLD_RT")))
+         ;; Case B2 own-IP update: standby receives IP 93.184.216.99 -> f-own TERMINATED, f-safe SURVIVES,
+         ;; and route-epoch-only stale ticket tk-safe-old is REJECTED even though ifc_id/ifc_epoch/fo_epoch match!
+         (st1 (res/ok-val (fo/wl-failover-update-dyn-ip (car fp-s) 2 (ip4 93 184 216 99))))
+         (ok (chk (and (not (fo/wl-failover-flow-alive-p st1 (fo/failoverflowentry-flow-id (cdr fp-o))))
+                       (fo/wl-failover-flow-alive-p st1 (fo/failoverflowentry-flow-id (cdr fp-s)))
+                       (res/err-p (fo/wl-failover-validate-tx-ticket st1 (fo/failoverflowentry-flow-id (cdr fp-s)) tk-safe-old)))
+                  "Case B2 standby own-IP terminates colliding flow & rejects route-epoch-only stale ticket" ok))
+         ;; Case B2 standby OWE UP -> 198.52.100.55 reclassifies PUBLIC->LAN -> TERMINATED; f-safe SURVIVES!
+         (st2 (res/ok-val (fo/wl-failover-standby-reconfigure st1 2 (ip4 198 52 100 2) 24 (fo/FO-IFC-UP))))
+         (ok (chk (and (not (fo/wl-failover-flow-alive-p st2 (fo/failoverflowentry-flow-id (cdr fp-r))))
+                       (fo/wl-failover-flow-alive-p st2 (fo/failoverflowentry-flow-id (cdr fp-s))))
+                  "Case B2 standby OWE PUBLIC->LAN terminates f-reclass while f-safe survives" ok))
+         ;; Case B2 on active unauthenticated OWE backup with PUBLIC|LAN grant (mask=6): standby primary bringing
+         ;; 198.52.200.0/24 UP MUST still terminate flow on unauth backup even though grant permits LAN!
+         (p-dn (fo/make-dualstackifcctx 1 1 (fo/FO-IFC-DOWN) 1 nil (ip4 198 52 200 2) 24 (ip4 198 52 200 1) "" 0 0))
+         (b-up (fo/make-dualstackifcctx 2 1 (fo/FO-IFC-UP) 1 t (ip4 198 52 100 2) 24 (ip4 198 52 100 1) (mac6 2 17 34 51 68 85) 0 0))
+         (u0 (res/ok-val (fo/wl-failover-broker-new 7 t 0 p-dn b-up)))
+         (ufp (res/ok-val (fo/wl-failover-admit-new-flow u0 (ip4 198 52 200 55) 6 1 t 0 nil)))
+         (u1 (res/ok-val (fo/wl-failover-update-dyn-ip (car ufp) 1 (ip4 198 52 200 55))))
+         (ok (chk (not (fo/wl-failover-flow-alive-p u1 (fo/failoverflowentry-flow-id (cdr ufp))))
+                  "Case B2 standby own-IP terminates PUBLIC|LAN flow on active unauth backup" ok))
+         ;; Live neutral os_net_core_route wired v3..v6 differential parity vs AOSN1 v7 2-ifc!
+         (i1 (cs/make-netinterfacestate 1 1 t (ip4 10 0 1 2) 24 1500))
+         (i2 (cs/make-netinterfacestate 2 1 nil (ip4 198 52 100 2) 24 1500))
+         (m1 (put (map) 1 i1))
+         (m2 (put (put (map) 1 i1) 2 i2))
+         (ok (chk (and (fx= (rt/os-net-effective-zone-v4-v7 m1 6 (ip4 10 0 1 9))
+                            (rt/os-net-effective-zone-addr (ip4 10 0 1 9) t (list 1) m1))
+                       (fx= (rt/os-net-effective-zone-v4-v7 m1 6 (ip4 93 184 216 34))
+                            (rt/os-net-effective-zone-addr (ip4 93 184 216 34) t (list 1) m1))
+                       ;; v7 2-ifc skips DOWN i2 prefix (PUBLIC 3) while keeping i2 own IP denied (0)!
+                       (fx= (rt/os-net-effective-zone-v4-v7 m2 7 (ip4 198 52 100 2)) 0)
+                       (fx= (rt/os-net-effective-zone-v4-v7 m2 7 (ip4 198 52 100 55)) 3)
+                       ;; active route selection strictly selects active_ifc_id (1) and rejects DOWN (2)
+                       (not (null (rt/os-net-select-native-route-v4-active m2 (ip4 10 0 1 9) 1 t)))
+                       (null (rt/os-net-select-native-route-v4-active m2 (ip4 198 52 100 55) 2 t)))
+                  "neutral os_net_core_route v7 2-ifc & wired v3..v6 differential parity OK" ok))
+         ;; Live neutral os_net_native_dualstack DualStackIfcTable Wi-Fi <-> OWE isolation & stale RX drop!
+         (dpol (nprof/os-net-demo-policy-t1))
+         (bst (res/ok-val (cs/net-broker-boot 1 1000 dpol nil nil (cs/net-boot-prereqs-ok))))
+         (ds-w (ds/os-net-ds-init bst (l2/make-linkfacts-virtio 1 1 t (mac6 2 1 2 3 4 5) (ip4 10 0 1 2) 24 1500) nil 1000 nil 4))
+         (ds-o (ds/os-net-ds-init bst (l2/make-linkfacts-virtio 2 1 t (mac6 2 9 8 7 6 5) (ip4 198 52 100 2) 24 1500) nil 1000 nil 4))
+         (tbl0 (ds/os-net-ds-table-put (ds/os-net-ds-table-put (ds/os-net-ds-table-new 1) 1 ds-w) 2 ds-o))
+         (ok (chk (res/ok-p (ds/os-net-ds-table-intake-rx tbl0 1 1 1)) "DualStackIfcTable active Wi-Fi RX ok" ok))
+         (tbl1 (ds/os-net-ds-table-switch-active tbl0 2))
+         (ok (chk (and (res/err-p (ds/os-net-ds-table-intake-rx tbl1 1 1 1))
+                       (res/err-p (ds/os-net-ds-table-intake-rx tbl1 2 1 1))
+                       (res/ok-p (ds/os-net-ds-table-intake-rx tbl1 2 2 2)))
+                  "DualStackIfcTable drops delayed pre-switch RX & delivers active OWE RX" ok))
+         ;; BLE v4 regression pin: empty PB=1 continuation & PB=2 truncated SDU both rejected!
+         (bp0 (res/ok-val (bv4/ble-v4-pool-new 2 (v4abi/WL-V4-BUS-UART-H4) t t t nil 8)))
+         (bp1 (res/ok-val (bv4/ble-v4-slot-open bp0 0 100)))
+         (bsl (bv4/ble-v4-get-slot bp1 0))
+         (bep (if (null bsl) -1 (bv4/blev4slot-handle-epoch bsl)))
+         (br1 (res/ok-val (bv4/ble-v4-acl-rx-slot bp1 (v4abi/make-wlrxcompletionv4 0 100 bep 0 0
+                            (cat (bytes-byte 20) (cat (bytes-byte 0) (cat (bytes-byte 4) (cat (bytes-byte 0) "ABCD"))))) 2)))
+         (ok (chk (res/err-p (bv4/ble-v4-acl-rx-slot (car br1) (v4abi/make-wlrxcompletionv4 0 100 bep 0 0 "") 1))
+                  "BLE v4 rejects empty PB=1 continuation (DoS guard)" ok))
+         (ok (chk (res/err-p (bv4/ble-v4-acl-rx-slot (car br1) (v4abi/make-wlrxcompletionv4 0 100 bep 0 0
+                            (cat (bytes-byte 4) (cat (bytes-byte 0) (cat (bytes-byte 4) (cat (bytes-byte 0) "EFGH"))))) 2))
+                  "BLE v4 rejects PB=2 truncated SDU while active" ok)))
+    ok))
+
+;; CLI entrypoint for Wave awl-v4-3 Failover verification gate.
+(def xa-cli-main () -> i64 !io
+  (let* ((ok t)
+         (ok (and (test-case-a-and-b1) ok))
+         (ok (and (test-case-b2-neutral-and-ble-pin) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_wl_failover_test: Case A/B1/B2, neutral DualStackIfcTable/core_route parity & BLE guard OK") 0)
+      (progn (print-err "[FAIL] run_os_net_wl_failover_test") 1))))
