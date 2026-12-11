@@ -123,25 +123,25 @@
                          (fx+ (stream-count st) 1) nil))))
 
   ;; The decompression jobs of one stream message (none for other message kinds).
-  (def- message-jobs ((st Stream) (msg m/Message) (body i64)) -> (r/Result (list (pair i64 rd/Job)) str)
+  (def- message-jobs ((st Stream) (msg m/Message) (body i64) (sel (vec i64))) -> (r/Result (list (pair i64 rd/Job)) str)
     (let ((sc (stream-schema st)) (lim (stream-lim st)))
       (case (m/message-kind msg)
         ((2) (ok-let ((d (m/parse-dictionary-batch (m/message-header msg) lim)))
                (rd/plan-dictionary (stream-src st) body (m/message-body msg) d (stream-fields st) lim)))
         ((3) (ok-let ((h (m/parse-record-batch (m/message-header msg) lim)))
-               (rd/plan-batch (stream-src st) body (m/message-body msg) h sc (all-indices (len (m/schema-fields sc)) nil) lim)))
+               (rd/plan-batch (stream-src st) body (m/message-body msg) h sc sel lim)))
         (else (r/Ok nil)))))
 
   ;; Applies the next message with its buffers decompressed ahead of time (pre, already charged up to used):
   ;; returns the batch it yields (nil for a dictionary batch or the end) and the advanced stream.
-  (def- stream-step ((st Stream) (fr rd/Frame) (pre (map i64 m/Buf)) (used i64)) -> (r/Result (pair (? m/Batch) Stream) str)
+  (def- stream-step ((st Stream) (fr rd/Frame) (pre (map i64 m/Buf)) (used i64) (sel (vec i64))) -> (r/Result (pair (? m/Batch) Stream) str)
     (match fr
       ((rd/EndOfStream n) (r/Ok (cons nil (make-stream (stream-src st) (stream-schema st) n (stream-dicts st) (stream-fields st)
                                                       (stream-lim st) used (stream-count st) t))))
       ((rd/Framed msg body next)
        (case (m/message-kind msg)
          ((2) (ok-let ((st2 (stream-dict st msg body next pre used))) (r/Ok (cons nil st2))))
-         ((3) (stream-batch st msg body next pre used))
+         ((3) (stream-batch st msg body next pre used sel))
          (else (r/Err "arrow: unexpected schema message inside a stream"))))))
 
   ;; Reads the next frame of a stream, refusing a message past the message limit (the end of the stream is not a
@@ -152,35 +152,40 @@
         ((rd/Framed _m _b _n) (if (fx>= (stream-count st) (m/limits-batches (stream-lim st))) (r/Err "arrow: stream exceeds the batch limit") (r/Ok fr)))
         (_ (r/Ok fr)))))
 
+  ;; Advances stream cursor reusing precomputed all-column selection vector sel.
+  (def- stream-next-sel ((st Stream) (sel (vec i64))) -> (r/Result (pair (? m/Batch) Stream) str)
+    (if (stream-done st) (r/Ok (cons nil st))
+      (ok-let ((fr (next-frame st))
+               (js (match fr ((rd/Framed msg body _n) (message-jobs st msg body sel)) (_ (r/Ok nil))))
+               (pre (predecompress js (stream-used st) (stream-lim st)))
+               (x (stream-step st fr (car pre) (cdr pre) sel)))
+        (if (or (not (null (car x))) (stream-done (cdr x))) (r/Ok x) (stream-next-sel (cdr x) sel)))))
+
   ;; Returns the next record batch (applying dictionary batches on the way; each message's compressed buffers
   ;; are decompressed in parallel) and the advanced stream, or nil at the end of the stream.
   (def stream-next ((st Stream)) -> (r/Result (pair (? m/Batch) Stream) str)
     (if (stream-done st) (r/Ok (cons nil st))
-      (ok-let ((fr (next-frame st))
-               (js (match fr ((rd/Framed msg body _n) (message-jobs st msg body)) (_ (r/Ok nil))))
-               (pre (predecompress js (stream-used st) (stream-lim st)))
-               (x (stream-step st fr (car pre) (cdr pre))))
-        (if (or (not (null (car x))) (stream-done (cdr x))) (r/Ok x) (stream-next (cdr x))))))
+      (stream-next-sel st (all-indices (len (m/schema-fields (stream-schema st))) nil))))
 
   ;; Loads a record batch message of a stream with every column.
-  (def- stream-batch ((st Stream) (msg m/Message) (body i64) (next i64) (pre (map i64 m/Buf)) (used i64))
+  (def- stream-batch ((st Stream) (msg m/Message) (body i64) (next i64) (pre (map i64 m/Buf)) (used i64) (sel (vec i64)))
     -> (r/Result (pair (? m/Batch) Stream) str)
     (let ((sc (stream-schema st)))
       (ok-let ((h (m/parse-record-batch (m/message-header msg) (stream-lim st)))
-               (x (rd/load-batch (stream-src st) body (m/message-body msg) h sc (all-indices (len (m/schema-fields sc)) nil)
+               (x (rd/load-batch (stream-src st) body (m/message-body msg) h sc sel
                                  (stream-dicts st) (stream-lim st) used pre)))
         (r/Ok (cons (car x) (make-stream (stream-src st) sc next (stream-dicts st) (stream-fields st) (stream-lim st) (cdr x)
                                          (fx+ (stream-count st) 1) nil))))))
 
   ;; Scans every frame of a stream (up to the message limit) with its decompression jobs, without loading any.
-  (def- scan ((st Stream) (pos i64) (count i64) (acc (list (pair rd/Frame (list (pair i64 rd/Job))))))
+  (def- scan ((st Stream) (pos i64) (count i64) (sel (vec i64)) (acc (list (pair rd/Frame (list (pair i64 rd/Job))))))
     -> (r/Result (list (pair rd/Frame (list (pair i64 rd/Job)))) str)
     (ok-let ((fr (rd/read-frame (stream-src st) pos (len (stream-src st)) (stream-lim st))))
       (match fr
         ((rd/EndOfStream _n) (r/Ok (reverse (cons (cons fr nil) acc))))
         ((rd/Framed msg body next)
          (if (fx>= count (m/limits-batches (stream-lim st))) (r/Err "arrow: stream exceeds the batch limit")
-           (ok-let ((js (message-jobs st msg body))) (scan st next (fx+ count 1) (cons (cons fr js) acc))))))))
+           (ok-let ((js (message-jobs st msg body sel))) (scan st next (fx+ count 1) sel (cons (cons fr js) acc))))))))
 
   ;; All jobs of scanned frames, in order: each frame's jobs are prepended in reverse and the result reversed once,
   ;; so collecting is linear in the number of jobs.
@@ -193,17 +198,19 @@
 
   ;; Replays scanned frames with their pre-decompressed buffers (results from index k on), collecting batches.
   (def- replay ((st Stream) (fs (list (pair rd/Frame (list (pair i64 rd/Job))))) (rs (vec (r/Result m/Buf str))) (k i64) (used i64)
-                (acc (list m/Batch))) -> (r/Result Table str)
+                (sel (vec i64)) (acc (list m/Batch))) -> (r/Result Table str)
     (if (null fs) (r/Ok (make-table (stream-schema st) (reverse acc) nil))
-      (ok-let ((pre (buffers-of (cdr (car fs)) rs k (map))) (x (stream-step st (car (car fs)) (car pre) used)))
+      (ok-let ((pre (buffers-of (cdr (car fs)) rs k (map))) (x (stream-step st (car (car fs)) (car pre) used sel)))
         (let ((b (car x)))
-          (replay (cdr x) (cdr fs) rs (cdr pre) (stream-used (cdr x)) (if (null b) acc (cons b acc)))))))
+          (replay (cdr x) (cdr fs) rs (cdr pre) (stream-used (cdr x)) sel (if (null b) acc (cons b acc)))))))
 
   ;; Reads a whole stream under explicit limits: one scan plans every message, all compressed buffers are
   ;; decompressed together in parallel (their declared sizes charged first), then the messages are applied in order.
   (def read-stream-limited ((s str) (lim m/Limits)) -> (r/Result Table str)
-    (ok-let ((st (stream-open-limited s lim)) (fs (scan st (stream-pos st) 0 nil)) (x (run-planned (all-jobs fs nil) 0 lim)))
-      (replay st fs (car x) 0 (cdr x) nil)))
+    (ok-let ((st (stream-open-limited s lim)))
+      (let ((sel (all-indices (len (m/schema-fields (stream-schema st))) nil)))
+        (ok-let ((fs (scan st (stream-pos st) 0 sel nil)) (x (run-planned (all-jobs fs nil) 0 lim)))
+          (replay st fs (car x) 0 (cdr x) sel nil)))))
 
   ;; Reads a whole stream under the default limits.
   (def read-stream ((s str)) -> (r/Result Table str) (read-stream-limited s (m/default-limits)))
@@ -357,7 +364,7 @@
   (def- int-bytes ((s str) (p i64) (w i64) (signed bool)) -> int
     (case w
       ((1) (let ((x (byte s p))) (if (and signed (fx>= x 128)) (fx- x 256) x)))
-      ((2) (let ((x (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))) (if (and signed (fx>= x 32768)) (fx- x 65536) x)))
+      ((2) (let ((x (bytes-u16-at s p))) (if (and signed (fx>= x 32768)) (fx- x 65536) x)))
       ((4) (let ((x (bytes-u32-at s p))) (if (and signed (fx>= x 2147483648)) (fx- x 4294967296) x)))
       (else (if signed (bytes-i64-at s p) (bytes-u64-at s p)))))
 
@@ -365,7 +372,8 @@
   ;; preserved; 0 for nulls and other types).
   (def int-at ((a m/Array) (i i64)) -> int
     (let* ((ty (m/array-type a)) (w (m/fixed-width ty)) (b (m/array-b1 a)))
-      (if (or (not (valid? a i)) (not (null (m/array-dict a))) (not (member w (list 1 2 4 8)))
+      (if (or (not (valid? a i)) (not (null (m/array-dict a)))
+              (not (or (fx= w 1) (fx= w 2) (fx= w 4) (fx= w 8)))
               (match ty ((m/TFloat _p) t) ((m/TFixedBinary _w) t) ((m/TDecimal _p _s _b) t) (_ nil)))
         0 (int-bytes (m/buf-src b) (fx+ (m/buf-off b) (fx* i w)) w (signed? ty)))))
 
@@ -381,28 +389,13 @@
         ((m/TFloat _p) (if (and (valid? a i) (null (m/array-dict a))) (int-bytes (m/buf-src b) (fx+ (m/buf-off b) (fx* i w)) w nil) 0))
         (_ 0))))
 
-  ;; 2^k as an exact double for k in [-1074, 1023].
-  (def- pow2 ((k i64)) -> f64
-    (cond ((fx> k 59) (f64* 576460752303423488.0 (pow2 (fx- k 59))))
-          ((fx< k -59) (f64* (f64/ 1.0 576460752303423488.0) (pow2 (fx+ k 59))))
-          ((fx>= k 0) (f64 (fxshl 1 k)))
-          (t (f64/ 1.0 (f64 (fxshl 1 (fx- 0 k)))))))
-
-  ;; Exact double of IEEE bits with exponent field e (width ebits), mantissa m (mbits wide) and sign.
-  (def- float-of ((neg bool) (e i64) (m i64) (emax i64) (mbits i64) (bias i64)) -> f64
-    (let ((mag (cond ((fx= e emax) (if (fx= m 0) (f64/ 1.0 0.0) (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0))))
-                     ((fx= e 0) (f64* (f64 m) (pow2 (fx- (fx- 1 bias) mbits))))
-                     (t (f64* (f64 (fxor m (fxshl 1 mbits))) (pow2 (fx- (fx- e bias) mbits)))))))
-      (if neg (f64* mag -1.0) mag)))
-
   ;; Entry i of a half, single or double array as an exact f64 (NaN payloads collapse to the native NaN; use
   ;; float-bits for exact bits); 0.0 when null.
   (def float-at ((a m/Array) (i i64)) -> f64
     (let* ((ty (m/array-type a)) (w (m/fixed-width ty)) (b (m/array-b1 a)) (s (m/buf-src b)) (p (fx+ (m/buf-off b) (fx* i w))))
       (if (not (and (valid? a i) (null (m/array-dict a)) (match ty ((m/TFloat _p) t) (_ nil)))) 0.0
         (case w
-          ((2) (let ((x (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))))
-                 (float-of (fx>= x 32768) (fxand (fxshr x 10) 31) (fxand x 1023) 31 10 15)))
+          ((2) (let ((x (f16-bits->f32 (bytes-u16-at s p)))) (if (f64= x x) x (column-nan s (fx+ p 1)))))
           ((4) (let ((x (bytes-f32-at s p))) (if (f64= x x) x (column-nan s (fx+ p 3)))))
           (else (let ((x (bytes-f64-at s p))) (if (f64= x x) x (column-nan s (fx+ p 7)))))))))
 
@@ -415,7 +408,8 @@
           ((m/TFloat p)
            (let ((w (m/fixed-width (m/array-type a))))
              (cond
-               ((fx= p 0) (f64-vec-from-list (half-list a (fx- n 1) nil)))
+               ((fx= p 0) (fill-half-column (m/buf-src b) (m/buf-off b) (m/array-validity a)
+                            (fx= (m/array-nulls a) 0) 0 n (f64-vec-make n 0.0)))
                ((and (fx= p 2) (fx= (m/array-nulls a) 0) (fx<= n 8388608)
                      (rd/buf-ok? b) (fx<= n (fx/ (m/buf-len b) 8)))
                 (let* ((out (bytes-to-f64-vec (m/buf-src b) (m/buf-off b) n)) (sum (f64-vec-sum out)))
@@ -445,9 +439,16 @@
                out)))
         (fill-float-column s (fx+ pos w) w valid dense (fx+ i 1) n next))))
 
-  ;; Converts entries i down to 0 of a half-float array.
-  (def- half-list ((a m/Array) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (half-list a (fx- i 1) (cons (float-at a i) acc))))
+  ;; Widens half-floats directly into the packed f64-vec result without building an intermediate list.
+  (def- fill-half-column ((s str) (pos i64) (valid m/Buf) (dense bool)
+                          (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out
+      (let (((next !f64-vec)
+             (if (or dense (rd/bit-set? valid i))
+               (let ((x (f16-bits->f32 (bytes-u16-at s pos))))
+                 (f64-vec-set out i (if (f64= x x) x (column-nan s (fx+ pos 1)))))
+               out)))
+        (fill-half-column s (fx+ pos 2) valid dense (fx+ i 1) n next))))
 
   ;; Entry i of a boolean array (nil for nulls and dictionary-encoded arrays, whose b1 holds indices).
   (def bool-at ((a m/Array) (i i64)) -> bool
