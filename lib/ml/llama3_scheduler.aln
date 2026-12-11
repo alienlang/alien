@@ -276,16 +276,28 @@
   (def- w4-bytes ((n i64) (k i64)) -> i64
     (fx+ (fx* 2 (fx* n (fx/ k 4))) (fx* 4 (fx* n (fx/ k 128)))))
 
-  ;; Opens every shard and maps tensor name -> fid: (fids . name-map).
+  ;; Best-effort closes all safetensors shard fids on an error path so daemon slots do not leak.
+  (def- close-open-fids! ((sess rt/RtSession) (fids (list i64))) -> bool (!io !net !try)
+    (if (null fids)
+      t
+      (progn (xa-try (lambda () (st/st-close! sess (car fids))))
+             (close-open-fids! sess (cdr fids)))))
+
+  ;; Opens every shard and maps tensor name -> fid: (fids . name-map); closes opened fids on failure.
   (def- open-shards ((sess rt/RtSession) (files (list str)) (fids (list i64)) (names any)) -> (pair (list i64) any)
     (!io !net !try)
     (if (null files)
       (cons fids names)
-      (let* ((o (st/st-open! sess (car files)))
-             (fid (if (eq (car o) 'ok) (car (cdr o)) (error (cat "llama3_scheduler: open " (car files) ": " (str (cdr o))))))
-             (ls (st/st-list! sess fid)))
-        (if (eq (car ls) 'err) (error (cat "llama3_scheduler: list " (car files))) nil)
-        (open-shards sess (cdr files) (cons fid fids) (add-names (cdr ls) fid names)))))
+      (let ((o (st/st-open! sess (car files))))
+        (if (not (eq (car o) 'ok))
+          (progn (close-open-fids! sess fids)
+                 (error (cat "llama3_scheduler: open " (car files) ": " (str (cdr o)))))
+          (let* ((fid (car (cdr o)))
+                 (ls (st/st-list! sess fid)))
+            (if (eq (car ls) 'err)
+              (progn (close-open-fids! sess (cons fid fids))
+                     (error (cat "llama3_scheduler: list " (car files))))
+              (open-shards sess (cdr files) (cons fid fids) (add-names (cdr ls) fid names))))))))
   ;; Adds (name -> fid) for every listed entry.
   (def- add-names ((ls (list any)) (fid i64) (m any)) -> any
     (if (null ls) m (add-names (cdr ls) fid (put m (nth 1 (car ls)) fid))))
