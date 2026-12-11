@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 230 fns, 26 structs | 133 effectful]
+% [Alien pure view (erlang) | 231 fns, 26 structs | 134 effectful]
 % effects: spawn=9
 -module(acr_grpc).
 -export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpctlskeyupdate/1, make_grpctlslink/5, grpctlslink_transport/1, grpctlslink_ctl/1, grpctlslink_cipher/1, grpctlslink_alpn/1, grpctlslink_peer_cert/1, grpcrecvmsg/1, grpcrecveof/0, grpcrecverr/2, grpcstreamconn_transport/1, grpcstreamconn_ctl/1, grpcstreamconn_authority/1, grpcstreamconn_cipher/1, grpcstreamconn_alpn/1, grpcstreamconn_peer_cert/1, grpcclientstream_sid/1, make_grpcresponse/5, grpcresponse_status/1, grpcresponse_message/1, grpcresponse_payload/1, grpcresponse_headers/1, grpcresponse_trailers/1, make_grpcstreamresponse/5, grpcstreamresponse_status/1, grpcstreamresponse_message/1, grpcstreamresponse_messages/1, grpcstreamresponse_headers/1, grpcstreamresponse_trailers/1, grpcclient_h2/1, grpcclient_transport/1, grpcclient_ctl/1, grpcclient_authority/1, grpcclient_cipher/1, grpcclient_alpn/1, grpcclient_peer_cert/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, make_grpcroutes/2, grpcroutes_unary/1, grpcroutes_stream/1, grpc_route_unary/4, grpc_route_stream/4, grpc_route_client_stream/4, grpc_route_bidi/4, grpc_with_interceptor/2, grpc_with_post_interceptor/2, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_stream_send/2, grpc_stream_recv_timeout/2, grpc_stream_recv/1, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1, grpc_stream_connect/2, grpc_stream_connect_opts/4, grpc_stream_connect_tls/4, grpc_stream_connect_tls_opts/6, grpc_open_bidi/5, grpc_open_client_stream/5, grpc_client_send/2, grpc_client_close_send/1, grpc_client_recv/1, grpc_client_recv_timeout/2, grpc_client_cancel/1, grpc_client_finish/1, grpc_stream_rekey/2, grpc_stream_close/1]).
@@ -54,9 +54,8 @@
 %% Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
 -record(gsinstate, {active, buf, msgs, err, waiter}).
 
-%% Per-stream server state: path, headers and body chunks, receive and send window accounting, queued
-%% response bytes, pending trailers, an emit waiter, the RPC deadline, rx timestamp, and streaming input state.
--record(gsstream, {path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at, in}).
+%% Per-stream server state: path, headers, chunks, windows, response queue, trailers, deadline, clen, and input.
+-record(gsstream, {path, headers, chunks, recv_bytes, recv_win, unacked, remote_closed, watcher, send_win, resp_started, out, out_off, out_bytes, trailers, finished, waiter, deadline, rx_at, clen, data_bytes, in}).
 
 %% What a running server dispatches through: a caller-supplied thunk or a route table (use-routes
 %% selects). Both publish their handlers' effects as the covariant !e, so no call here is dynamic.
@@ -572,7 +571,7 @@ gsinstate_with_err(Rec, Val) -> Rec#gsinstate{err = Val}.
 gsinstate_waiter(#gsinstate{waiter = Val}) -> Val.
 gsinstate_with_waiter(Rec, Val) -> Rec#gsinstate{waiter = Val}.
 
-make_gsstream(Path, Headers, Chunks, RecvBytes, RecvWin, Unacked, RemoteClosed, Watcher, SendWin, RespStarted, Out, OutOff, OutBytes, Trailers, Finished, Waiter, Deadline, RxAt, In) -> #gsstream{path = Path, headers = Headers, chunks = Chunks, recv_bytes = RecvBytes, recv_win = RecvWin, unacked = Unacked, remote_closed = RemoteClosed, watcher = Watcher, send_win = SendWin, resp_started = RespStarted, out = Out, out_off = OutOff, out_bytes = OutBytes, trailers = Trailers, finished = Finished, waiter = Waiter, deadline = Deadline, rx_at = RxAt, in = In}.
+make_gsstream(Path, Headers, Chunks, RecvBytes, RecvWin, Unacked, RemoteClosed, Watcher, SendWin, RespStarted, Out, OutOff, OutBytes, Trailers, Finished, Waiter, Deadline, RxAt, Clen, DataBytes, In) -> #gsstream{path = Path, headers = Headers, chunks = Chunks, recv_bytes = RecvBytes, recv_win = RecvWin, unacked = Unacked, remote_closed = RemoteClosed, watcher = Watcher, send_win = SendWin, resp_started = RespStarted, out = Out, out_off = OutOff, out_bytes = OutBytes, trailers = Trailers, finished = Finished, waiter = Waiter, deadline = Deadline, rx_at = RxAt, clen = Clen, data_bytes = DataBytes, in = In}.
 gsstream_p(X) -> is_record(X, gsstream).
 gsstream_path(#gsstream{path = Val}) -> Val.
 gsstream_with_path(Rec, Val) -> Rec#gsstream{path = Val}.
@@ -610,6 +609,10 @@ gsstream_deadline(#gsstream{deadline = Val}) -> Val.
 gsstream_with_deadline(Rec, Val) -> Rec#gsstream{deadline = Val}.
 gsstream_rx_at(#gsstream{rx_at = Val}) -> Val.
 gsstream_with_rx_at(Rec, Val) -> Rec#gsstream{rx_at = Val}.
+gsstream_clen(#gsstream{clen = Val}) -> Val.
+gsstream_with_clen(Rec, Val) -> Rec#gsstream{clen = Val}.
+gsstream_data_bytes(#gsstream{data_bytes = Val}) -> Val.
+gsstream_with_data_bytes(Rec, Val) -> Rec#gsstream{data_bytes = Val}.
 gsstream_in(#gsstream{in = Val}) -> Val.
 gsstream_with_in(Rec, Val) -> Rec#gsstream{in = Val}.
 
@@ -1127,6 +1130,17 @@ gs_drop(St, Sid) ->
 % -spec gs_reset(gsconn(), integer(), integer()) -> gsconn().
 gs_reset(St, Sid, ErrCode) ->
     gs_drop(gs_push(St, acr_h2:acr_h2_frame_rst_stream(Sid, ErrCode)), Sid).
+
+%% Reset stream sid while counting against the rapid-reset / MadeYouReset flood budget (GOAWAY ENHANCE_YOUR_CALM).
+% local
+% !caps: (!io !actors !try !e)
+% -spec gs_reset_checked(gsconn(), integer(), integer()) -> gsconn() | nil.
+gs_reset_checked(St, Sid, ErrCode) ->
+    Fl = acr_grpc_codec:gs_flood_reset(gsconn_flood(St)),
+    case (Fl =:= nil orelse Fl =:= []) of
+        true -> gs_fatal(St, 11, "rapid reset flood");
+        false -> gs_reset(gsconn_with_flood(St, Fl), Sid, ErrCode)
+    end.
 
 %% Send an HTTP-level error response (no gRPC status) and end the stream.
 % local
@@ -2138,7 +2152,7 @@ gs_dispatch(St, Sid, S) ->
 %% (dispatching immediately when the HEADERS already ended the stream).
 % local
 % !caps: (!io !actors !e !try)
-% -spec gs_open_stream(gsconn(), integer(), list({string(), string()}), boolean(), integer()) -> gsconn().
+% -spec gs_open_stream(gsconn(), integer(), list({string(), string()}), boolean(), integer()) -> gsconn() | nil.
 gs_open_stream(St, Sid, Pairs, Es, AtNs) ->
     R = acr_grpc_codec:gs_req_hdrs(Pairs),
     Ps = acr_grpc_codec:gsreqhdrs_pseudo(R),
@@ -2146,53 +2160,63 @@ gs_open_stream(St, Sid, Pairs, Es, AtNs) ->
     Path = al_map_get_or(Ps, ":path", ""),
     TmoS = al_map_get_or(Hs, "grpc-timeout", ""),
     Enc = al_map_get_or(Hs, "grpc-encoding", "identity"),
+    Clen = acr_grpc_codec:gs_hdr_clen(Hs),
     case (not (acr_grpc_codec:gsreqhdrs_err(R) =:= "")) of
-        true -> gs_push(St, acr_h2:acr_h2_frame_rst_stream(Sid, 1));
-        false -> case (not (maps:get(":method", Ps, nil) =:= "POST")) of
-            true -> gs_reject_http(St, Sid, Es, 405);
-            false -> case (not al_truthy(acr_grpc_codec:grpc_content_type_p(al_map_get_or(Hs, "content-type", "")))) of
-                true -> gs_reject_http(St, Sid, Es, 415);
-                false -> case (not (al_map_get_or(Hs, "te", "") =:= "trailers")) of
-                    true -> gs_reject(St, Sid, Es, 13, "te: trailers required");
-                    false -> case (not (Enc =:= "identity")) of
-                        true -> gs_reject(St, Sid, Es, 12, ("unsupported grpc-encoding " ++ Enc));
-                        false -> case (maps:is_key("grpc-timeout", Hs) andalso (grpc_parse_timeout(TmoS) < 0)) of
-                            true -> gs_reject(St, Sid, Es, 13, "malformed grpc-timeout");
-                            false -> case (not maps:is_key(Path, gsconn_routes_paths(St))) of
-                                true -> gs_reject(St, Sid, Es, 12, ("unknown method " ++ Path));
-                                false -> StreamIn = (maps:get(Path, gsconn_routes_paths(St), nil) =:= 2),
-                                S = make_gsstream(
-                                    Path,
-                                    Hs,
-                                    nil,
-                                    0,
-                                    gs_stream_window(),
-                                    0,
-                                    Es,
-                                    nil,
-                                    gsconn_peer_init_win(St),
-                                    nil,
-                                    nil,
-                                    0,
-                                    0,
-                                    nil,
-                                    nil,
-                                    nil,
-                                    gs_deadline(St, Hs, AtNs),
-                                    AtNs,
-                                    make_gsinstate(StreamIn, acr_grpc_stream:grpc_input_empty(), acr_grpc_stream:mq_empty(), nil, nil)
-                                ),
-                                St1 = gs_put(St, Sid, S),
-                                case al_truthy(gs_expired_p(S, acr_net:acr_monotonic_ns())) of
-                                    true -> gs_expire(St1, Sid, S);
-                                    false -> case al_truthy(StreamIn) of
-                                        true -> case (gs_busy_handlers(St1) >= grpcserveropts_max_streams(gsconn_opts(St1))) of
-                                            true -> gs_reject(St1, Sid, Es, 14, "too many in-flight handlers");
-                                            false -> gs_start_handler(St1, Sid, S, "", gs_handler_md(St1, Hs))
-                                        end;
-                                        false -> case al_truthy(Es) of
-                                            true -> gs_dispatch(St1, Sid, S);
-                                            false -> St1
+        true -> gs_reset_checked(St, Sid, 1);
+        false -> case (al_truthy(Es) andalso (Clen > 0)) of
+            true -> gs_reset_checked(St, Sid, 1);
+            false -> case (not (maps:get(":method", Ps, nil) =:= "POST")) of
+                true -> gs_reject_http(St, Sid, Es, 405);
+                false -> case (not al_truthy(acr_grpc_codec:grpc_content_type_p(al_map_get_or(Hs, "content-type", "")))) of
+                    true -> gs_reject_http(St, Sid, Es, 415);
+                    false -> case (not (al_map_get_or(Hs, "te", "") =:= "trailers")) of
+                        true -> gs_reject(St, Sid, Es, 13, "te: trailers required");
+                        false -> case (not (Enc =:= "identity")) of
+                            true -> gs_reject(St, Sid, Es, 12, ("unsupported grpc-encoding " ++ Enc));
+                            false -> case (maps:is_key("grpc-timeout", Hs) andalso (grpc_parse_timeout(TmoS) < 0)) of
+                                true -> gs_reject(St, Sid, Es, 13, "malformed grpc-timeout");
+                                false -> case (not maps:is_key(Path, gsconn_routes_paths(St))) of
+                                    true -> gs_reject(St, Sid, Es, 12, ("unknown method " ++ Path));
+                                    false -> StreamIn = (maps:get(Path, gsconn_routes_paths(St), nil) =:= 2),
+                                    S = make_gsstream(
+                                        Path,
+                                        Hs,
+                                        nil,
+                                        0,
+                                        gs_stream_window(),
+                                        0,
+                                        Es,
+                                        nil,
+                                        gsconn_peer_init_win(St),
+                                        nil,
+                                        nil,
+                                        0,
+                                        0,
+                                        nil,
+                                        nil,
+                                        nil,
+                                        gs_deadline(St, Hs, AtNs),
+                                        AtNs,
+                                        Clen,
+                                        0,
+                                        make_gsinstate(StreamIn, acr_grpc_stream:grpc_input_empty(), acr_grpc_stream:mq_empty(), nil, nil)
+                                    ),
+                                    St1 = gs_put(St, Sid, S),
+                                    case ((not al_truthy(StreamIn)) andalso
+                                        (Clen > al_wrap((grpcserveropts_max_recv(gsconn_opts(St)) + 5)))) of
+                                        true -> gs_reject(St1, Sid, Es, 8, "request exceeds max receive message size");
+                                        false -> case al_truthy(gs_expired_p(S, acr_net:acr_monotonic_ns())) of
+                                            true -> gs_expire(St1, Sid, S);
+                                            false -> case al_truthy(StreamIn) of
+                                                true -> case (gs_busy_handlers(St1) >= grpcserveropts_max_streams(gsconn_opts(St1))) of
+                                                    true -> gs_reject(St1, Sid, Es, 14, "too many in-flight handlers");
+                                                    false -> gs_start_handler(St1, Sid, S, "", gs_handler_md(St1, Hs))
+                                                end;
+                                                false -> case al_truthy(Es) of
+                                                    true -> gs_dispatch(St1, Sid, S);
+                                                    false -> St1
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -2216,17 +2240,20 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
         case maps:is_key(Sid, Ss) of
             true -> S = maps:get(Sid, Ss, nil),
             case al_truthy(gsstream_remote_closed(S)) of
-                true -> gs_reset(St1, Sid, 5);
+                true -> gs_reset_checked(St1, Sid, 5);
                 false -> case (not al_truthy(Es)) of
-                    true -> gs_reset(St1, Sid, 1);
+                    true -> gs_reset_checked(St1, Sid, 1);
                     false -> case (not (acr_grpc_codec:gsreqhdrs_err(acr_grpc_codec:gs_parse_hdrs(pairs, true, nil, acr_grpc_codec:make_gsreqhdrs("", #{}, #{}), #{})) =:= "")) of
-                        true -> gs_reset(St1, Sid, 1);
-                        false -> case al_truthy(gsstream_finished(S)) of
-                            true -> gs_put(St1, Sid, gsstream_with_remote_closed(S, true));
-                            false -> case al_truthy(gsinstate_active(gsstream_in(S))) of
-                                true -> gs_on_data_stream(St1, Sid, S, "", 0, true, AtNs);
-                                false -> S1 = gsstream_with_remote_closed(S, true),
-                                gs_dispatch(gs_put(St1, Sid, S1), Sid, S1)
+                        true -> gs_reset_checked(St1, Sid, 1);
+                        false -> case ((gsstream_clen(S) >= 0) andalso (not (gsstream_data_bytes(S) =:= gsstream_clen(S)))) of
+                            true -> gs_reset_checked(St1, Sid, 1);
+                            false -> case al_truthy(gsstream_finished(S)) of
+                                true -> gs_put(St1, Sid, gsstream_with_remote_closed(S, true));
+                                false -> case al_truthy(gsinstate_active(gsstream_in(S))) of
+                                    true -> gs_on_data_stream(St1, Sid, S, "", 0, true, AtNs);
+                                    false -> S1 = gsstream_with_remote_closed(S, true),
+                                    gs_dispatch(gs_put(St1, Sid, S1), Sid, S1)
+                                end
                             end
                         end
                     end
@@ -2235,13 +2262,13 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
             false -> case ((Sid band 1) =:= 0) of
                 true -> gs_fatal(St1, 1, "even stream id from client");
                 false -> case (Sid =< gsconn_last_sid(St1)) of
-                    true -> gs_push(St1, acr_h2:acr_h2_frame_rst_stream(Sid, 5));
+                    true -> gs_fatal(St1, 1, "HEADERS on closed or non-increasing stream ID");
                     false -> St2 = gsconn_with_flood(gsconn_with_last_sid(St1, Sid), acr_grpc_codec:gs_flood_open(gsconn_flood(St1))),
                     case al_truthy(gsconn_goaway_in(St2)) of
-                        true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
+                        true -> gs_reset_checked(St2, Sid, 7);
                         false -> case ((al_len(gsconn_streams(St2)) >= grpcserveropts_max_streams(gsconn_opts(St2))) orelse
                             (gs_busy_handlers(St2) >= grpcserveropts_max_streams(gsconn_opts(St2)))) of
-                            true -> gs_push(St2, acr_h2:acr_h2_frame_rst_stream(Sid, 7));
+                            true -> gs_reset_checked(St2, Sid, 7);
                             false -> gs_open_stream(St2, Sid, pairs, Es, AtNs)
                         end
                     end
@@ -2340,15 +2367,15 @@ gs_rx_credit(St, N) ->
 %% Feed DATA bytes into a streaming-input (client-stream or bidi) stream in O(1) amortized queue time,
 %% enforcing the per-connection buffered request cap and waking a pull waiter or failing on framing error.
 % local
-% !caps: (!actors !e)
-% -spec gs_on_data_stream(gsconn(), integer(), gsstream(), string(), integer(), boolean(), integer()) -> gsconn().
+% !caps: (!io !actors !try !e)
+% -spec gs_on_data_stream(gsconn(), integer(), gsstream(), string(), integer(), boolean(), integer()) -> gsconn() | nil.
 gs_on_data_stream(St, Sid, S, Data, N, Es, AtNs) ->
     In = gsstream_in(S),
     Pw = gsinstate_waiter(In),
     BaseBuf = acr_grpc_stream:grpc_buf_sub(gsconn_buf_bytes(St), gsstream_recv_bytes(S)),
     case ((Pw =:= nil orelse Pw =:= []) andalso
         (al_wrap((gsconn_buf_bytes(St) + al_len(Data))) > acr_grpc_stream:grpc_max_conn_buf())) of
-        true -> gs_reset(St, Sid, 11);
+        true -> gs_reset_checked(St, Sid, 11);
         false ->
             Fr = acr_grpc_stream:grpc_feed_frames(
                 gsinstate_buf(In),
@@ -2379,7 +2406,7 @@ gs_on_data_stream(St, Sid, S, Data, N, Es, AtNs) ->
             NewHeld = acr_grpc_stream:grpc_in_buffered(acr_grpc_stream:grpcfeedres_buf(Fr), al_cdr(PopRes)),
             Nbuf = al_wrap((BaseBuf + NewHeld)),
             case (Nbuf > acr_grpc_stream:grpc_max_conn_buf()) of
-                true -> gs_reset(St, Sid, 11);
+                true -> gs_reset_checked(St, Sid, 11);
                 false ->
                     In1 = make_gsinstate(
                         true,
@@ -2436,7 +2463,7 @@ gs_on_data_stream(St, Sid, S, Data, N, Es, AtNs) ->
     end.
 
 %% Handle DATA: enforce connection and stream receive windows, per-stream and per-connection request
-%% buffer caps, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
+%% buffer caps, content-length, and stream state; buffer the body (or decode incrementally) and dispatch on END_STREAM.
 % local
 % !caps: (!io !actors !e !try)
 % -spec gs_on_data(gsconn(), acr_h2:h2frame(), integer()) -> gsconn() | nil.
@@ -2458,76 +2485,81 @@ gs_on_data(St, Frame, AtNs) ->
                 false -> case (S0 =:= nil orelse S0 =:= []) of
                     true -> St0;
                     false -> case al_truthy(gsstream_remote_closed(S0)) of
-                        true -> gs_reset(St0, Sid, 5);
+                        true -> gs_reset_checked(St0, Sid, 5);
                         false -> case (al_wrap((gsstream_recv_win(S0) - N)) < 0) of
-                            true -> gs_reset(St0, Sid, 3);
+                            true -> gs_reset_checked(St0, Sid, 3);
                             false -> case al_truthy(gsstream_finished(S0)) of
                                 true -> gs_put(
                                     St0,
                                     Sid,
                                     gsstream_with_remote_closed(gsstream_with_recv_win(S0, al_wrap((gsstream_recv_win(S0) - N))), Es)
                                 );
-                                false -> case al_truthy(gsinstate_active(gsstream_in(S0))) of
-                                    true -> gs_on_data_stream(St0, Sid, S0, acr_grpc_codec:strip_data(Flags, Payload), N, Es, AtNs);
-                                    false -> S = S0,
-                                    Data = acr_grpc_codec:strip_data(Flags, Payload),
-                                    Dlen = al_len(Data),
-                                    Total = al_wrap((gsstream_recv_bytes(S) + Dlen)),
-                                    Nbuf = al_wrap((gsconn_buf_bytes(St0) + Dlen)),
-                                    case (Total > al_wrap((grpcserveropts_max_recv(gsconn_opts(St0)) + 5))) of
-                                        true -> gs_reject(St0, Sid, Es, 8, "request exceeds max receive message size");
-                                        false -> case (Nbuf > acr_grpc_stream:grpc_max_conn_buf()) of
-                                            true -> gs_reset(St0, Sid, 11);
-                                            false -> Un = al_wrap((gsstream_unacked(S) + N)),
-                                            Credit = ((not al_truthy(Es)) andalso (Un >= al_wrap(al_div(gs_stream_window(), 4)))),
-                                            S1 = gsstream_with_rx_at(
-                                                gsstream_with_remote_closed(
-                                                    gsstream_with_unacked(
-                                                        gsstream_with_recv_win(
-                                                            gsstream_with_recv_bytes(
-                                                                gsstream_with_chunks(
-                                                                    S,
-                                                                    case (Dlen > 0) of
-                                                                        true -> al_cons(Data, gsstream_chunks(S));
-                                                                        false -> gsstream_chunks(S)
-                                                                    end
+                                false -> Data = acr_grpc_codec:strip_data(Flags, Payload),
+                                Dlen = al_len(Data),
+                                Dtot = al_wrap((gsstream_data_bytes(S0) + Dlen)),
+                                Clen = gsstream_clen(S0),
+                                S = gsstream_with_data_bytes(S0, Dtot),
+                                case ((Clen >= 0) andalso ((Dtot > Clen) orelse (al_truthy(Es) andalso (not (Dtot =:= Clen))))) of
+                                    true -> gs_reset_checked(St0, Sid, 1);
+                                    false -> case al_truthy(gsinstate_active(gsstream_in(S))) of
+                                        true -> gs_on_data_stream(St0, Sid, S, Data, N, Es, AtNs);
+                                        false -> Total = al_wrap((gsstream_recv_bytes(S) + Dlen)),
+                                        Nbuf = al_wrap((gsconn_buf_bytes(St0) + Dlen)),
+                                        case (Total > al_wrap((grpcserveropts_max_recv(gsconn_opts(St0)) + 5))) of
+                                            true -> gs_reject(St0, Sid, Es, 8, "request exceeds max receive message size");
+                                            false -> case (Nbuf > acr_grpc_stream:grpc_max_conn_buf()) of
+                                                true -> gs_reset_checked(St0, Sid, 11);
+                                                false -> Un = al_wrap((gsstream_unacked(S) + N)),
+                                                Credit = ((not al_truthy(Es)) andalso (Un >= al_wrap(al_div(gs_stream_window(), 4)))),
+                                                S1 = gsstream_with_rx_at(
+                                                    gsstream_with_remote_closed(
+                                                        gsstream_with_unacked(
+                                                            gsstream_with_recv_win(
+                                                                gsstream_with_recv_bytes(
+                                                                    gsstream_with_chunks(
+                                                                        S,
+                                                                        case (Dlen > 0) of
+                                                                            true -> al_cons(Data, gsstream_chunks(S));
+                                                                            false -> gsstream_chunks(S)
+                                                                        end
+                                                                    ),
+                                                                    Total
                                                                 ),
-                                                                Total
+                                                                al_wrap((al_wrap((gsstream_recv_win(S) - N)) + case al_truthy(Credit) of
+                                                                    true -> Un;
+                                                                    false -> 0
+                                                                end))
                                                             ),
-                                                            al_wrap((al_wrap((gsstream_recv_win(S) - N)) + case al_truthy(Credit) of
-                                                                true -> Un;
-                                                                false -> 0
-                                                            end))
+                                                            case al_truthy(Credit) of
+                                                                true -> 0;
+                                                                false -> Un
+                                                            end
                                                         ),
-                                                        case al_truthy(Credit) of
-                                                            true -> 0;
-                                                            false -> Un
-                                                        end
+                                                        Es
                                                     ),
-                                                    Es
+                                                    case (Dlen > 0) of
+                                                        true -> AtNs;
+                                                        false -> gsstream_rx_at(S)
+                                                    end
                                                 ),
-                                                case (Dlen > 0) of
-                                                    true -> AtNs;
-                                                    false -> gsstream_rx_at(S)
+                                                St1 = gs_put(
+                                                    gs_rx_credit(
+                                                        gsconn_with_buf_bytes(
+                                                            case al_truthy(Credit) of
+                                                                true -> gs_push(St0, acr_h2:acr_h2_frame_window_update(Sid, Un));
+                                                                false -> St0
+                                                            end,
+                                                            Nbuf
+                                                        ),
+                                                        Dlen
+                                                    ),
+                                                    Sid,
+                                                    S1
+                                                ),
+                                                case al_truthy(Es) of
+                                                    true -> gs_dispatch(St1, Sid, S1);
+                                                    false -> St1
                                                 end
-                                            ),
-                                            St1 = gs_put(
-                                                gs_rx_credit(
-                                                    gsconn_with_buf_bytes(
-                                                        case al_truthy(Credit) of
-                                                            true -> gs_push(St0, acr_h2:acr_h2_frame_window_update(Sid, Un));
-                                                            false -> St0
-                                                        end,
-                                                        Nbuf
-                                                    ),
-                                                    Dlen
-                                                ),
-                                                Sid,
-                                                S1
-                                            ),
-                                            case al_truthy(Es) of
-                                                true -> gs_dispatch(St1, Sid, S1);
-                                                false -> St1
                                             end
                                         end
                                     end
@@ -2614,7 +2646,7 @@ gs_on_window_update(St, Sid, Inc) ->
         false -> case ((Inc =:= 0) andalso (not maps:is_key(Sid, Ss)) andalso al_truthy(gs_idle_sid_p(St, Sid))) of
             true -> gs_fatal(St, 1, "WINDOW_UPDATE on idle stream");
             false -> case (Inc =:= 0) of
-                true -> gs_reset(St, Sid, 1);
+                true -> gs_reset_checked(St, Sid, 1);
                 false -> case (Sid =:= 0) of
                     true -> Nw = al_wrap((gsconn_conn_send_win(St) + Inc)),
                     case (Nw > 2147483647) of
@@ -2624,7 +2656,7 @@ gs_on_window_update(St, Sid, Inc) ->
                     false -> case maps:is_key(Sid, Ss) of
                         true -> Nw_1 = al_wrap((gsstream_send_win(maps:get(Sid, Ss, nil)) + Inc)),
                         case (Nw_1 > 2147483647) of
-                            true -> gs_reset(St, Sid, 3);
+                            true -> gs_reset_checked(St, Sid, 3);
                             false -> gs_drain(gs_put(St, Sid, gsstream_with_send_win(maps:get(Sid, Ss, nil), Nw_1)))
                         end;
                         false -> case al_truthy(gs_idle_sid_p(St, Sid)) of

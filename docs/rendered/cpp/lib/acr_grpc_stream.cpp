@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 118 fns, 21 structs | 70 effectful]
+// [Alien pure view (cpp) | 120 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 
 #include <any>
@@ -760,9 +760,19 @@ struct GcSend {
   int64_t tok;
 };
 
+struct GcSendCancel {
+  int64_t sid;
+  int64_t tok;
+};
+
 struct GcCloseSend {
   int64_t sid;
   AlPid<GcReply> reply_to;
+  int64_t tok;
+};
+
+struct GcCloseSendCancel {
+  int64_t sid;
   int64_t tok;
 };
 
@@ -792,7 +802,7 @@ struct GcClose {
   int64_t tok;
 };
 
-using GcMsg = std::variant<GcInFrame, GcInEnd, GcOpen, GcSend, GcCloseSend, GcRecv, GcRecvCancel, GcCancel, GcFinish, GcClose>;
+using GcMsg = std::variant<GcInFrame, GcInEnd, GcOpen, GcSend, GcSendCancel, GcCloseSend, GcCloseSendCancel, GcRecv, GcRecvCancel, GcCancel, GcFinish, GcClose>;
 
 /// Multiplexed streaming gRPC client connection handle (supports concurrent bidi & client streams).
 struct GrpcStreamConn {
@@ -833,6 +843,8 @@ struct GcStream {
   bool headers_done;
   int64_t http_status;
   int64_t interim;
+  int64_t clen;
+  int64_t recv_bytes;
   std::unordered_map<std::string, std::string> headers;
   std::unordered_map<std::string, std::string> trailers;
   GrpcInput in_buf;
@@ -847,8 +859,8 @@ struct GcStream {
   std::optional<std::pair<AlPid<GcReply>, int64_t>> finish_waiter;
 };
 
-[[nodiscard]] inline GcStream make_gcstream(int64_t send_win, MsgQueue out, int64_t out_off, int64_t out_bytes, bool local_closing, bool local_closed, int64_t recv_win, int64_t unacked, bool headers_done, int64_t http_status, int64_t interim, std::unordered_map<std::string, std::string> headers, std::unordered_map<std::string, std::string> trailers, GrpcInput in_buf, MsgQueue in_msgs, bool done, int64_t status, std::string message, int64_t deadline, std::optional<std::pair<AlPid<GcReply>, int64_t>> send_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> close_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> recv_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> finish_waiter) {
-  return GcStream{std::move(send_win), std::move(out), std::move(out_off), std::move(out_bytes), std::move(local_closing), std::move(local_closed), std::move(recv_win), std::move(unacked), std::move(headers_done), std::move(http_status), std::move(interim), std::move(headers), std::move(trailers), std::move(in_buf), std::move(in_msgs), std::move(done), std::move(status), std::move(message), std::move(deadline), std::move(send_waiter), std::move(close_waiter), std::move(recv_waiter), std::move(finish_waiter)};
+[[nodiscard]] inline GcStream make_gcstream(int64_t send_win, MsgQueue out, int64_t out_off, int64_t out_bytes, bool local_closing, bool local_closed, int64_t recv_win, int64_t unacked, bool headers_done, int64_t http_status, int64_t interim, int64_t clen, int64_t recv_bytes, std::unordered_map<std::string, std::string> headers, std::unordered_map<std::string, std::string> trailers, GrpcInput in_buf, MsgQueue in_msgs, bool done, int64_t status, std::string message, int64_t deadline, std::optional<std::pair<AlPid<GcReply>, int64_t>> send_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> close_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> recv_waiter, std::optional<std::pair<AlPid<GcReply>, int64_t>> finish_waiter) {
+  return GcStream{std::move(send_win), std::move(out), std::move(out_off), std::move(out_bytes), std::move(local_closing), std::move(local_closed), std::move(recv_win), std::move(unacked), std::move(headers_done), std::move(http_status), std::move(interim), std::move(clen), std::move(recv_bytes), std::move(headers), std::move(trailers), std::move(in_buf), std::move(in_msgs), std::move(done), std::move(status), std::move(message), std::move(deadline), std::move(send_waiter), std::move(close_waiter), std::move(recv_waiter), std::move(finish_waiter)};
 }
 
 /// Complete state of a streaming client connection coordinator.
@@ -2073,6 +2085,8 @@ struct GcPass;
       nullptr,
       int64_t{0},
       int64_t{0},
+      int64_t{-1},
+      int64_t{0},
       AlMap{},
       AlMap{},
       grpc_input_empty(),
@@ -2229,6 +2243,40 @@ struct GcPass;
   }
 }
 
+/// Retract a timed-out send waiter so subsequent sends are not wedged.
+// local
+[[nodiscard]] GcConn gc_on_send_cancel(GcConn st, int64_t sid, int64_t tok) {
+  const auto ss = st.streams;
+  if (!(al_has(ss, sid))) {
+    return st;
+  } else {
+    const auto s = al_get(ss, sid);
+    const auto sw = s.send_waiter;
+    if ((!al_is_null(sw)) && (al_tail(sw) == tok)) {
+      return gc_put(st, sid, gcstream_with_send_waiter(s, nullptr));
+    } else {
+      return st;
+    }
+  }
+}
+
+/// Retract a timed-out close-send waiter without wedging the stream.
+// local
+[[nodiscard]] GcConn gc_on_close_send_cancel(GcConn st, int64_t sid, int64_t tok) {
+  const auto ss = st.streams;
+  if (!(al_has(ss, sid))) {
+    return st;
+  } else {
+    const auto s = al_get(ss, sid);
+    const auto cw = s.close_waiter;
+    if ((!al_is_null(cw)) && (al_tail(cw) == tok)) {
+      return gc_put(st, sid, gcstream_with_close_waiter(s, nullptr));
+    } else {
+      return st;
+    }
+  }
+}
+
 /// Handle GcCancel: send RST_STREAM(CANCEL) if still active and delete stream state immediately.
 // local
 // effects: (!actors !try)
@@ -2341,6 +2389,7 @@ struct GcPass;
         const auto ph = h2c::parse_header_block(pairs, int64_t{1});
         const auto perr = h2c::h2parsedheaders_err(ph);
         const auto hst = h2c::h2parsedheaders_status(ph);
+        const auto clen = h2c::h2parsedheaders_clen(ph);
         const auto hdrs = gc::md_decode(h2c::h2parsedheaders_headers(ph));
         if (!(al_equal(perr, ""))) {
           return gc_complete_stream(
@@ -2370,20 +2419,34 @@ struct GcPass;
           } else {
             return gc_put(st1, sid, gcstream_with_interim(s, al_fx_add(s.interim, int64_t{1})));
           }
+        } else if (es && (clen > int64_t{0})) {
+          return gc_complete_stream(
+            gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+            sid,
+            int64_t{13},
+            "content-length mismatch",
+            {}
+          );
         } else if (es) {
           const auto st_msg = gc_resolve_status(hst, hdrs, {}, true);
-          const auto s1 = gcstream_with_headers(
-            gcstream_with_http_status(gcstream_with_headers_done(s, true), hst),
-            hdrs
+          const auto s1 = gcstream_with_clen(
+            gcstream_with_headers(
+              gcstream_with_http_status(gcstream_with_headers_done(s, true), hst),
+              hdrs
+            ),
+            clen
           );
           return gc_complete_stream(gc_put(st1, sid, s1), sid, al_head(st_msg), al_tail(st_msg), {});
         } else {
           return gc_put(
             st1,
             sid,
-            gcstream_with_headers(
-              gcstream_with_http_status(gcstream_with_headers_done(s, true), hst),
-              hdrs
+            gcstream_with_clen(
+              gcstream_with_headers(
+                gcstream_with_http_status(gcstream_with_headers_done(s, true), hst),
+                hdrs
+              ),
+              clen
             )
           );
         }
@@ -2393,6 +2456,14 @@ struct GcPass;
           sid,
           int64_t{13},
           "trailers without END_STREAM",
+          {}
+        );
+      } else if ((s.clen >= int64_t{0}) && (!(s.recv_bytes == s.clen))) {
+        return gc_complete_stream(
+          gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
+          sid,
+          int64_t{13},
+          "content-length mismatch",
           {}
         );
       } else {
@@ -2475,41 +2546,56 @@ struct GcPass;
         );
       } else {
         const auto data = gc::strip_data(flags, payload);
-        const auto fr = grpc_feed_frames(s.in_buf, data, st0.max_recv, al_truthy(es));
-        const auto ferr = fr.err;
-        const auto mq1 = mq_push_list(s.in_msgs, fr.msgs);
-        const auto rw = s.recv_waiter;
-        const auto deliver = ((!al_is_null(rw)) && (!mq_empty_p(mq1)));
-        const auto pop_res = al_if(al_truthy(deliver), [&]() { return mq_pop(mq1); }, [&]() { return al_cons(nullptr, mq1); });
-        const auto pop_m = al_head(pop_res);
-        const auto rem_mq = al_tail(pop_res);
-        const auto s1 = gcstream_with_recv_waiter(
-          gcstream_with_in_msgs(
-            gcstream_with_in_buf(
-              gcstream_with_unacked(gcstream_with_recv_win(s, swin), al_fx_add(s.unacked, n)),
-              fr.buf
-            ),
-            rem_mq
-          ),
-          al_if(al_truthy(deliver), [&]() { return nullptr; }, [&]() { return rw; })
-        );
-        const auto st1 = gc_credit_stream(gc_put(st0, sid, s1), sid);
-        if (al_truthy(deliver) && (!al_is_null(pop_m))) {
-          (void)(gc_ack_recv(rw, GrpcRecvMsg{pop_m}));
-        }
-        if (!al_is_null(ferr)) {
+        const auto nbytes = al_fx_add(s.recv_bytes, al_len(data));
+        const auto clen = s.clen;
+        if ((clen >= int64_t{0}) && ((nbytes > clen) || (al_truthy(es) && (!(nbytes == clen))))) {
           return gc_complete_stream(
-            gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{8})),
+            gc_push(st0, h2::acr_h2_frame_rst_stream(sid, int64_t{1})),
             sid,
-            al_head(ferr),
-            al_tail(ferr),
+            int64_t{13},
+            "content-length mismatch",
             {}
           );
-        } else if (al_truthy(es)) {
-          const auto st_msg = gc_resolve_status(s1.http_status, s1.headers, {}, true);
-          return gc_complete_stream(st1, sid, al_head(st_msg), al_tail(st_msg), {});
         } else {
-          return st1;
+          const auto fr = grpc_feed_frames(s.in_buf, data, st0.max_recv, al_truthy(es));
+          const auto ferr = fr.err;
+          const auto mq1 = mq_push_list(s.in_msgs, fr.msgs);
+          const auto rw = s.recv_waiter;
+          const auto deliver = ((!al_is_null(rw)) && (!mq_empty_p(mq1)));
+          const auto pop_res = al_if(al_truthy(deliver), [&]() { return mq_pop(mq1); }, [&]() { return al_cons(nullptr, mq1); });
+          const auto pop_m = al_head(pop_res);
+          const auto rem_mq = al_tail(pop_res);
+          const auto s1 = gcstream_with_recv_bytes(
+            gcstream_with_recv_waiter(
+              gcstream_with_in_msgs(
+                gcstream_with_in_buf(
+                  gcstream_with_unacked(gcstream_with_recv_win(s, swin), al_fx_add(s.unacked, n)),
+                  fr.buf
+                ),
+                rem_mq
+              ),
+              al_if(al_truthy(deliver), [&]() { return nullptr; }, [&]() { return rw; })
+            ),
+            nbytes
+          );
+          const auto st1 = gc_credit_stream(gc_put(st0, sid, s1), sid);
+          if (al_truthy(deliver) && (!al_is_null(pop_m))) {
+            (void)(gc_ack_recv(rw, GrpcRecvMsg{pop_m}));
+          }
+          if (!al_is_null(ferr)) {
+            return gc_complete_stream(
+              gc_push(st1, h2::acr_h2_frame_rst_stream(sid, int64_t{8})),
+              sid,
+              al_head(ferr),
+              al_tail(ferr),
+              {}
+            );
+          } else if (al_truthy(es)) {
+            const auto st_msg = gc_resolve_status(s1.http_status, s1.headers, {}, (nbytes == int64_t{0}));
+            return gc_complete_stream(st1, sid, al_head(st_msg), al_tail(st_msg), {});
+          } else {
+            return st1;
+          }
         }
       }
     }
@@ -2966,11 +3052,15 @@ struct GcPass;
       }
     }
     if (const auto* xar_v = al_get_if<GcInEnd>(xar_m)) {
-      [[maybe_unused]] const auto _code = xar_v->code;
+      const auto code = xar_v->code;
       const auto detail = xar_v->detail;
-      const auto st1 = gc_shutdown(st, detail);
-      (void)(gc_closed_loop(st1));
-      return std::nullopt;
+      if (code == int64_t{0}) {
+        const auto st1 = gc_shutdown(st, detail);
+        (void)(gc_closed_loop(st1));
+        return std::nullopt;
+      } else {
+        return gc_fatal(st, code, detail);
+      }
     }
     if (al_is_pair(xar_m) &&
       al_eq(al_head(xar_m), al_sym("down")) &&
@@ -2998,11 +3088,21 @@ struct GcPass;
       const auto tok = xar_v->tok;
       return gc_on_send(st, sid, payload, reply_to, tok);
     }
+    if (const auto* xar_v = al_get_if<GcSendCancel>(xar_m)) {
+      const auto sid = xar_v->sid;
+      const auto tok = xar_v->tok;
+      return gc_on_send_cancel(st, sid, tok);
+    }
     if (const auto* xar_v = al_get_if<GcCloseSend>(xar_m)) {
       const auto sid = xar_v->sid;
       const auto reply_to = xar_v->reply_to;
       const auto tok = xar_v->tok;
       return gc_on_close_send(st, sid, reply_to, tok);
+    }
+    if (const auto* xar_v = al_get_if<GcCloseSendCancel>(xar_m)) {
+      const auto sid = xar_v->sid;
+      const auto tok = xar_v->tok;
+      return gc_on_close_send_cancel(st, sid, tok);
     }
     if (const auto* xar_v = al_get_if<GcRecv>(xar_m)) {
       const auto sid = xar_v->sid;
@@ -3232,12 +3332,14 @@ struct GcPass;
 // effects: (!io !actors)
 [[nodiscard]] bool grpc_client_send(GrpcClientStream cs, std::string payload) {
   const auto coord = cs.coord;
+  const auto sid = cs.sid;
   const auto tok = net::acr_monotonic_ns();
   const AlPid<GcReply> me = al_self();
   const auto wait = stream_wait_ms(cs, int64_t{60000});
-  (void)(al_send(coord, GcSend{cs.sid, payload, me, tok}));
+  (void)(al_send(coord, GcSend{sid, payload, me, tok}));
   const auto xar_msg = al_recv_timeout(wait); // recv-match
   if (al_is_null(xar_msg)) {
+    (void)(al_send(coord, GcSendCancel{sid, tok}));
     return false;
   } else {
     const auto xar_m = al_at_c<1>(xar_msg);
@@ -3256,12 +3358,14 @@ struct GcPass;
 // effects: (!io !actors)
 [[nodiscard]] bool grpc_client_close_send(GrpcClientStream cs) {
   const auto coord = cs.coord;
+  const auto sid = cs.sid;
   const auto tok = net::acr_monotonic_ns();
   const AlPid<GcReply> me = al_self();
   const auto wait = stream_wait_ms(cs, int64_t{30000});
-  (void)(al_send(coord, GcCloseSend{cs.sid, me, tok}));
+  (void)(al_send(coord, GcCloseSend{sid, me, tok}));
   const auto xar_msg = al_recv_timeout(wait); // recv-match
   if (al_is_null(xar_msg)) {
+    (void)(al_send(coord, GcCloseSendCancel{sid, tok}));
     return false;
   } else {
     const auto xar_m = al_at_c<1>(xar_msg);
