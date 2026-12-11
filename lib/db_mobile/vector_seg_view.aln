@@ -200,30 +200,8 @@
   ;; Convert signed 32-bit word from `i32-vec-ref` into unsigned 32-bit i64 `[0, 4294967295]`.
   (def- i32->u32 ((x i64)) -> i64 (fxand x 4294967295))
 
-  ;; Verify all `n` records in `node_pks` (in `i32-vec` `pvec`, 6 i32s per node) have canonical `i61` triples (inlined `i32-vec-ref`).
-  (def- check-node-pks-i32 ((pvec i32-vec) (idx i64) (u i64) (n i64)) -> bool
-    (if (fx>= u n)
-      t
-      (let ((t0 (fxshr (i32->u32 (i32-vec-ref pvec (fx+ idx 1))) 28))
-            (t1 (fxshr (i32->u32 (i32-vec-ref pvec (fx+ idx 3))) 28))
-            (t2 (fxshr (i32->u32 (i32-vec-ref pvec (fx+ idx 5))) 28)))
-        (if (and (or (fx= t0 0) (fx= t0 15))
-                 (or (fx= t1 0) (fx= t1 15))
-                 (or (fx= t2 0) (fx= t2 15)))
-          (check-node-pks-i32 pvec (fx+ idx 6) (fx+ u 1) n)
-          nil))))
-
-  ;; Decode canonical signed 61-bit i64 at i32 index `idx` in `pvec`; returns `(values val ok?)`.
-  (def- read-i61-i32 ((pvec i32-vec) (idx i64)) -> (values i64 bool)
-    (let* ((lo (i32->u32 (i32-vec-ref pvec idx)))
-           (hi (i32->u32 (i32-vec-ref pvec (fx+ idx 1))))
-           (top (fxshr hi 28)))
-      (cond
-        ((fx= top 0) (values (fxor lo (fxshl hi 32)) t))
-        ((fx= top 15) (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
-        (t (values 0 nil)))))
-
-  ;; Verify `sorted_pk_ord` (starting at i32 index `sidx = 6 * n`) is strictly ascending canonical `i61` and bijects with `node_pks`.
+  ;; Verify `sorted_pk_ord` (starting at i32 index `sidx = 6 * n`) is strictly ascending canonical `i61`,
+  ;; bijects with `node_pks`, AND every node's `(tok_a, tok_b)` is canonical `i61` (single pass, inlined `i32-vec-ref`).
   (def- check-sorted-po-i32 ((pvec i32-vec) (sidx i64) (i i64) (n i64)
                              (has-prev bool) (prev-pk i64)) -> bool
     (if (fx>= i n)
@@ -238,14 +216,18 @@
            (let* ((pk (if (fx= top 0)
                         (fxor lo (fxshl hi 32))
                         (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32)))))
-                  (nidx (fx* ord 6)))
+                  (nidx (fx* ord 6))
+                  (t1 (fxshr (i32->u32 (i32-vec-ref pvec (fx+ nidx 3))) 28))
+                  (t2 (fxshr (i32->u32 (i32-vec-ref pvec (fx+ nidx 5))) 28)))
              (if (or (and has-prev (fx<= pk prev-pk))
                      (not (fx= (i32->u32 (i32-vec-ref pvec nidx)) lo))
-                     (not (fx= (i32->u32 (i32-vec-ref pvec (fx+ nidx 1))) hi)))
+                     (not (fx= (i32->u32 (i32-vec-ref pvec (fx+ nidx 1))) hi))
+                     (and (not (fx= t1 0)) (not (fx= t1 15)))
+                     (and (not (fx= t2 0)) (not (fx= t2 15))))
                nil
                (check-sorted-po-i32 pvec (fx+ sidx 3) (fx+ i 1) n t pk))))))))
 
-  ;; Scan `levels[0..n)` from transient string `lstr`, populating `up-base` and accumulating `sum` and `max-seen`.
+  ;; Scan `levels[0..n)` from string `lstr`, populating `ub` (inlined `char-code-at`).
   (def- scan-levels-str ((lstr str) (u i64) (n i64) (ml i64) (sum i64) (max-seen i64)
                          (ub !i32-vec)) -> (values bool i64 i64 i32-vec)
     (if (fx>= u n)
@@ -256,7 +238,7 @@
           (scan-levels-str lstr (fx+ u 1) n ml (fx+ sum lv) (imax max-seen lv)
                            (i32-vec-set ub u sum))))))
 
-  ;; Scan tombstone bitmap from transient string `tstr`, verifying unused trailing bits are 0 and counting tombstones.
+  ;; Scan tombstone bitmap from arena-allocated string `tstr`, verifying unused trailing bits are 0.
   (def- scan-tomb-str ((tstr str) (bi i64) (tbytes i64) (n i64) (cnt i64)) -> (values bool i64)
     (if (fx>= bi tbytes)
       (values t cnt)
@@ -266,6 +248,24 @@
         (if (and is-last (not (fx= rem 0)) (not (fx= (fxshr b rem) 0)))
           (values nil 0)
           (scan-tomb-str tstr (fx+ bi 1) tbytes n (fx+ cnt (popcount-u8 b)))))))
+
+  ;; Verify tombstones + `node_pks` + `sorted_pk_ord` bijection inside one `with-arena` frame (zero retained heap).
+  (def- verify-tomb-and-pks-in-arena ((raw ext-bytes) (toff i64) (tbytes i64)
+                                      (poff i64) (pbytes i64) (n i64) (want-live i64)) -> bool
+    (with-arena
+      (let ((tstr (ext-bytes-to-str raw toff tbytes)))
+        (bind (tok tcnt) (scan-tomb-str tstr 0 tbytes n 0)
+          (if (or (not tok) (not (fx= (fx- n tcnt) want-live)))
+            nil
+            (let ((pvec (bytes-to-i32-vec (ext-bytes-to-str raw poff pbytes) 0 (fx* n 9))))
+              (check-sorted-po-i32 pvec (fx* n 6) 0 n nil 0)))))))
+
+  ;; Populate `up-base` and verify `levels[0..n)` with arena-reclaimed `lstr`.
+  (def- scan-levels-into ((raw ext-bytes) (goff i64) (n i64) (ml i64) (utot i64) (ep i64)
+                          (ub !i32-vec)) -> (pair bool i32-vec)
+    (let ((lstr (ext-bytes-to-str raw goff n)))
+      (bind (lok lsum lmax ub1) (scan-levels-str lstr 0 n ml 0 -1 ub)
+        (cons (and lok (fx= lsum utot) (fx= lmax ml) (fx= (char-code-at lstr ep) ml)) ub1))))
 
   ;; Parse and validate the 80-byte `ADMH v1` header fields on a CRC-verified `ext-bytes` buffer.
   (def- parse-header-ext ((raw ext-bytes)) -> (res/Result VsegHeader i64)
@@ -372,23 +372,16 @@
                       (fx< g-end 0) (not (fx= (align8 g-end) poff))
                       (not (zeros-ext-p raw g-end poff)))
                 (res/Err (VSEG-ERR-BAD-SEG))
-                (let ((lstr (ext-bytes-to-str raw goff n)))
-                  (bind (lok lsum lmax ub) (scan-levels-str lstr 0 n ml 0 -1 (i32-vec-make n 0))
-                    (if (or (not lok) (not (fx= lsum utot)) (not (fx= lmax ml))
-                            (not (fx= (char-code-at lstr ep) ml)))
-                      (res/Err (VSEG-ERR-BAD-SEG))
-                      (let ((tstr (ext-bytes-to-str raw toff tbytes)))
-                        (bind (tok tcnt) (scan-tomb-str tstr 0 tbytes n 0)
-                          (let* ((sorted-off (fx+ poff (fx* n 24)))
-                                 (pvec (bytes-to-i32-vec (ext-bytes-to-str raw poff pbytes) 0 (fx* n 9))))
-                            (if (or (not tok) (not (fx= (fx- n tcnt) (vsegheader-n-live hdr)))
-                                    (not (check-node-pks-i32 pvec 0 0 n))
-                                    (not (check-sorted-po-i32 pvec (fx* n 6) 0 n nil 0)))
-                              (res/Err (VSEG-ERR-BAD-SEG))
-                              (let ((vw (make-vectorsegview raw hdr l0-off-pos l0-nbr-pos e0
-                                                            up-off-pos up-nbr-pos eu sorted-off tbytes
-                                                            ub host-mapped nil import-id)))
-                                (if certify-lanes (vseg-certify-all vw) (res/Ok vw)))))))))))))))))
+                (let ((lpr (scan-levels-into raw goff n ml utot ep (i32-vec-make n 0))))
+                  (if (not (car lpr))
+                    (res/Err (VSEG-ERR-BAD-SEG))
+                    (let ((sorted-off (fx+ poff (fx* n 24))))
+                      (if (not (verify-tomb-and-pks-in-arena raw toff tbytes poff pbytes n (vsegheader-n-live hdr)))
+                        (res/Err (VSEG-ERR-BAD-SEG))
+                        (let ((vw (make-vectorsegview raw hdr l0-off-pos l0-nbr-pos e0
+                                                      up-off-pos up-nbr-pos eu sorted-off tbytes
+                                                      (cdr lpr) host-mapped nil import-id)))
+                          (if certify-lanes (vseg-certify-all vw) (res/Ok vw))))))))))))))
 
   ;; Open a standalone `ADMH v1` snapshot directly over `ext-bytes` with strict preflight, CRC32C,
   ;; section/padding checks, tombstone certification, global PK bijection certification, and optional full lane/CSR certification.
@@ -425,11 +418,17 @@
         meta
         (cd/add-u60 meta (ext-bytes-len (vectorsegview-raw view))))))
 
-  ;; True iff ordinal `u` is tombstoned in the base `ADMH v1` tombstone bitmap.
-  (def vseg-base-tomb-p ((view VectorSegView) (u i64)) -> bool
+  ;; Internal unchecked base tombstone bit test (caller proved `0 <= u < n_nodes`).
+  (def- base-tomb-unchecked ((view VectorSegView) (u i64)) -> bool
     (let* ((toff (vsegheader-tomb-off (vectorsegview-hdr view)))
            (b (ext-bytes-u8-at (vectorsegview-raw view) (fx+ toff (fxshr u 3)))))
       (not (fx= (fxand b (fxshl 1 (fxand u 7))) 0))))
+
+  ;; True iff ordinal `u` is in range and tombstoned in the base `ADMH v1` tombstone bitmap.
+  (def vseg-base-tomb-p ((view VectorSegView) (u i64)) -> bool
+    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
+      nil
+      (base-tomb-unchecked view u)))
 
   ;; True iff ordinal `u` is tombstoned in the fixed-size overlay tombstone bitmap `ov-bm`.
   (def vseg-ov-tomb-p ((ov-bm u8-vec) (u i64)) -> bool
@@ -437,37 +436,57 @@
       (and (fx>= u 0) (fx< bi (u8-vec-len ov-bm))
            (not (fx= (fxand (u8-vec-ref ov-bm bi) (fxshl 1 (fxand u 7))) 0)))))
 
-  ;; True iff ordinal `u` is tombstoned in either the base bitmap or the overlay bitmap.
+  ;; Internal unchecked combined tombstone test (caller proved `0 <= u < n_nodes`).
+  (def- ord-deleted-unchecked ((view VectorSegView) (ov-bm u8-vec) (u i64)) -> bool
+    (or (base-tomb-unchecked view u) (vseg-ov-tomb-p ov-bm u)))
+
+  ;; True iff ordinal `u` is in range and tombstoned in either the base bitmap or the overlay bitmap.
   (def vseg-ord-deleted-p ((view VectorSegView) (ov-bm u8-vec) (u i64)) -> bool
-    (or (vseg-base-tomb-p view u) (vseg-ov-tomb-p ov-bm u)))
+    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
+      nil
+      (ord-deleted-unchecked view ov-bm u)))
 
   ;; Copy `ov-bm` into a fresh affine `!u8-vec` of identical length (tail-rec).
   (def- copy-u8-vec ((src u8-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n) dst (copy-u8-vec src (fx+ i 1) n (u8-vec-set dst i (u8-vec-ref src i)))))
 
-  ;; Return a new fixed-size `u8-vec` with overlay tombstone bit `u` set (pure; never mutates `ov-bm`).
+  ;; Return a new fixed-size `u8-vec` with overlay tombstone bit `u` set (pure; returns `ov-bm` unchanged if OOB).
   (def vseg-ov-set ((ov-bm u8-vec) (u i64)) -> u8-vec
-    (let* ((bi (fxshr u 3))
-           (n (u8-vec-len ov-bm))
-           (old (u8-vec-ref ov-bm bi))
-           (nb (fxor old (fxshl 1 (fxand u 7)))))
-      (if (fx= old nb)
+    (let ((bi (fxshr u 3))
+          (n (u8-vec-len ov-bm)))
+      (if (or (fx< u 0) (fx>= bi n))
         ov-bm
-        (u8-vec-set (copy-u8-vec ov-bm 0 n (u8-vec-make n 0)) bi nb))))
+        (let* ((old (u8-vec-ref ov-bm bi))
+               (nb (fxor old (fxshl 1 (fxand u 7)))))
+          (if (fx= old nb)
+            ov-bm
+            (u8-vec-set (copy-u8-vec ov-bm 0 n (u8-vec-make n 0)) bi nb))))))
 
-  ;; Read certified canonical `i61` primary key of ordinal `u` from `node_pks`.
-  (def vseg-read-node-pk ((view VectorSegView) (u i64)) -> i64
+  ;; Internal unchecked canonical PK read from `node_pks` (caller proved `0 <= u < n_nodes`).
+  (def- read-node-pk-unchecked ((view VectorSegView) (u i64)) -> i64
     (bind (pk _ok) (read-i61-ext (vectorsegview-raw view)
                                  (fx+ (vsegheader-pk-off (vectorsegview-hdr view)) (fx* u 24)))
       pk))
 
-  ;; Read certified canonical `(tok-a . tok-b)` incarnation token of ordinal `u` from `node_pks`.
-  (def vseg-read-token ((view VectorSegView) (u i64)) -> (pair i64 i64)
+  ;; Range-checked read of certified canonical `i61` primary key of ordinal `u` from `node_pks`.
+  (def vseg-read-node-pk ((view VectorSegView) (u i64)) -> (res/Result i64 i64)
+    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
+      (res/Err (VSEG-ERR-BAD-ARG))
+      (res/Ok (read-node-pk-unchecked view u))))
+
+  ;; Internal unchecked canonical `(tok-a . tok-b)` read from `node_pks` (caller proved `0 <= u < n_nodes`).
+  (def- read-token-unchecked ((view VectorSegView) (u i64)) -> (pair i64 i64)
     (let* ((raw (vectorsegview-raw view))
            (base (fx+ (vsegheader-pk-off (vectorsegview-hdr view)) (fx* u 24))))
       (bind (ta _ok1) (read-i61-ext raw (fx+ base 8))
         (bind (tb _ok2) (read-i61-ext raw (fx+ base 16))
           (cons ta tb)))))
+
+  ;; Range-checked read of certified canonical `(tok-a . tok-b)` incarnation token of ordinal `u` from `node_pks`.
+  (def vseg-read-token ((view VectorSegView) (u i64)) -> (res/Result (pair i64 i64) i64)
+    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
+      (res/Err (VSEG-ERR-BAD-ARG))
+      (res/Ok (read-token-unchecked view u))))
 
   ;; Binary search over certified strictly-ascending `sorted_pk_ord[lo..hi]` (tail-rec).
   (def- bsearch-pk-loop ((raw ext-bytes) (poff i64) (soff i64) (lo i64) (hi i64) (target i64))
@@ -569,8 +588,8 @@
              (c (if (f64= r 0.0) 0.0 r)))
         (demote-f64-row vraw (fx+ j 1) dim (f64+ n2 (f64* c c)) o2))))
 
-  ;; Decode and canonically validate one vector row `u` (f32 or pre-demotion f64 + cosine unit norm).
-  (def vseg-read-row-checked ((view VectorSegView) (u i64)) -> (res/Result f32-vec i64)
+  ;; Internal unchecked canonical row decode + validation (caller proved `0 <= u < n_nodes`).
+  (def- read-row-checked-unchecked ((view VectorSegView) (u i64)) -> (res/Result f32-vec i64)
     (let* ((raw (vectorsegview-raw view))
            (hdr (vectorsegview-hdr view))
            (dim (vsegheader-dim hdr))
@@ -595,77 +614,104 @@
              (res/Err (VSEG-ERR-BAD-SEG)))
             (t (res/Ok fv)))))))
 
-  ;; Exact left-to-right f64 L2 squared distance over canonical f32 vectors (bit-identical to `vc/vec-scalar-dist`).
+  ;; Range-checked decode and canonical validation of vector row `u` (f32 or pre-demotion f64 + cosine unit norm).
+  (def vseg-read-row-checked ((view VectorSegView) (u i64)) -> (res/Result f32-vec i64)
+    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
+      (res/Err (VSEG-ERR-BAD-ARG))
+      (read-row-checked-unchecked view u)))
+
+  ;; Exact left-to-right f64 L2 squared distance over canonical f32 vectors (8x unrolled, bit-identical to `vc/vec-scalar-dist`).
   (def- l2-dist-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
     (cond
-      ((fx<= (fx+ i 4) dim)
+      ((fx<= (fx+ i 8) dim)
        (let* ((d0 (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
               (d1 (f64- (f32-vec-ref a (fx+ i 1)) (f32-vec-ref b (fx+ i 1))))
               (d2 (f64- (f32-vec-ref a (fx+ i 2)) (f32-vec-ref b (fx+ i 2))))
               (d3 (f64- (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3))))
+              (d4 (f64- (f32-vec-ref a (fx+ i 4)) (f32-vec-ref b (fx+ i 4))))
+              (d5 (f64- (f32-vec-ref a (fx+ i 5)) (f32-vec-ref b (fx+ i 5))))
+              (d6 (f64- (f32-vec-ref a (fx+ i 6)) (f32-vec-ref b (fx+ i 6))))
+              (d7 (f64- (f32-vec-ref a (fx+ i 7)) (f32-vec-ref b (fx+ i 7))))
               (a0 (f64+ acc (f64* d0 d0)))
               (a1 (f64+ a0 (f64* d1 d1)))
               (a2 (f64+ a1 (f64* d2 d2)))
-              (a3 (f64+ a2 (f64* d3 d3))))
-         (l2-dist-loop a b (fx+ i 4) dim a3)))
+              (a3 (f64+ a2 (f64* d3 d3)))
+              (a4 (f64+ a3 (f64* d4 d4)))
+              (a5 (f64+ a4 (f64* d5 d5)))
+              (a6 (f64+ a5 (f64* d6 d6)))
+              (a7 (f64+ a6 (f64* d7 d7))))
+         (l2-dist-loop a b (fx+ i 8) dim a7)))
       ((fx>= i dim) (canon-zero acc))
       (t
        (let ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i))))
          (l2-dist-loop a b (fx+ i 1) dim (f64+ acc (f64* d d)))))))
 
-  ;; Exact left-to-right f64 dot product over canonical f32 vectors (bit-identical to `vc/vec-scalar-dist`).
+  ;; Exact left-to-right f64 dot product over canonical f32 vectors (8x unrolled, bit-identical to `vc/vec-scalar-dist`).
   (def- dot-dist-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
     (cond
-      ((fx<= (fx+ i 4) dim)
+      ((fx<= (fx+ i 8) dim)
        (let* ((a0 (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i))))
               (a1 (f64+ a0 (f64* (f32-vec-ref a (fx+ i 1)) (f32-vec-ref b (fx+ i 1)))))
               (a2 (f64+ a1 (f64* (f32-vec-ref a (fx+ i 2)) (f32-vec-ref b (fx+ i 2)))))
-              (a3 (f64+ a2 (f64* (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3))))))
-         (dot-dist-loop a b (fx+ i 4) dim a3)))
+              (a3 (f64+ a2 (f64* (f32-vec-ref a (fx+ i 3)) (f32-vec-ref b (fx+ i 3)))))
+              (a4 (f64+ a3 (f64* (f32-vec-ref a (fx+ i 4)) (f32-vec-ref b (fx+ i 4)))))
+              (a5 (f64+ a4 (f64* (f32-vec-ref a (fx+ i 5)) (f32-vec-ref b (fx+ i 5)))))
+              (a6 (f64+ a5 (f64* (f32-vec-ref a (fx+ i 6)) (f32-vec-ref b (fx+ i 6)))))
+              (a7 (f64+ a6 (f64* (f32-vec-ref a (fx+ i 7)) (f32-vec-ref b (fx+ i 7))))))
+         (dot-dist-loop a b (fx+ i 8) dim a7)))
       ((fx>= i dim) acc)
       (t
        (dot-dist-loop a b (fx+ i 1) dim (f64+ acc (f64* (f32-vec-ref a i) (f32-vec-ref b i)))))))
 
-  ;; Fused unboxed single-pass cosine validator + scorer: validates every f32 lane and unit norm while computing
-  ;; exact left-to-right `1.0 - dot(a, b)` with ZERO helper calls (returns `VSEG-INVALID-SCORE` on corruption).
-  ;; Note: for MetricCosine, if `s0+s1+s2+s3` is NaN, +Inf, or >= 1.1529216e18, unit norm <= 1.000001 is impossible.
+  ;; True iff any of 8 f64 lanes is `-0.0` (invoked only on the rare `prod == 0.0` slow path).
+  (def- any-neg-zero-8 ((b0 f64) (b1 f64) (b2 f64) (b3 f64) (b4 f64) (b5 f64) (b6 f64) (b7 f64)) -> bool
+    (or (neg-zero-p b0) (neg-zero-p b1) (neg-zero-p b2) (neg-zero-p b3)
+        (neg-zero-p b4) (neg-zero-p b5) (neg-zero-p b6) (neg-zero-p b7)))
+
+  ;; Fused unboxed 8x-unrolled single-pass cosine validator + scorer:
+  ;; NaN, Inf, and `|x| > 2^30` are guaranteed caught by final `cosine-unit-p` over monotonically non-decreasing `n2`;
+  ;; `-0.0` is caught via a single `prod == 0.0` branch per 8 lanes (`10x` fewer branches, exact left-to-right `f64`).
   (def- checked-cosine-loop ((a f32-vec) (b f32-vec) (i i64) (dim i64) (dot f64) (n2 f64)) -> f64
     (cond
-      ((fx<= (fx+ i 4) dim)
+      ((fx<= (fx+ i 8) dim)
        (let* ((b0 (f32-vec-ref b i))
               (b1 (f32-vec-ref b (fx+ i 1)))
               (b2 (f32-vec-ref b (fx+ i 2)))
               (b3 (f32-vec-ref b (fx+ i 3)))
-              (s0 (f64* b0 b0)) (s1 (f64* b1 b1)) (s2 (f64* b2 b2)) (s3 (f64* b3 b3)))
-         (cond
-           ((not (f64< (f64+ (f64+ s0 s1) (f64+ s2 s3)) 1.1529216e18))
-            (VSEG-INVALID-SCORE))
-           ((and (or (f64= b0 0.0) (f64= b1 0.0) (f64= b2 0.0) (f64= b3 0.0))
-                 (or (and (f64= b0 0.0) (not (= (f64->bits b0) 0)))
-                     (and (f64= b1 0.0) (not (= (f64->bits b1) 0)))
-                     (and (f64= b2 0.0) (not (= (f64->bits b2) 0)))
-                     (and (f64= b3 0.0) (not (= (f64->bits b3) 0)))))
-            (VSEG-INVALID-SCORE))
-           (t
-            (let* ((d0 (f64+ dot (f64* (f32-vec-ref a i) b0)))
-                   (d1 (f64+ d0 (f64* (f32-vec-ref a (fx+ i 1)) b1)))
-                   (d2 (f64+ d1 (f64* (f32-vec-ref a (fx+ i 2)) b2)))
-                   (d3 (f64+ d2 (f64* (f32-vec-ref a (fx+ i 3)) b3)))
-                   (n0 (f64+ n2 s0))
-                   (n1 (f64+ n0 s1))
-                   (n2b (f64+ n1 s2))
-                   (n3 (f64+ n2b s3)))
-              (checked-cosine-loop a b (fx+ i 4) dim d3 n3))))))
+              (b4 (f32-vec-ref b (fx+ i 4)))
+              (b5 (f32-vec-ref b (fx+ i 5)))
+              (b6 (f32-vec-ref b (fx+ i 6)))
+              (b7 (f32-vec-ref b (fx+ i 7)))
+              (p0 (f64* (f64* b0 b1) (f64* b2 b3)))
+              (p1 (f64* (f64* b4 b5) (f64* b6 b7))))
+         (if (and (f64= (f64* p0 p1) 0.0) (any-neg-zero-8 b0 b1 b2 b3 b4 b5 b6 b7))
+           (VSEG-INVALID-SCORE)
+           (let* ((d0 (f64+ dot (f64* (f32-vec-ref a i) b0)))
+                  (d1 (f64+ d0 (f64* (f32-vec-ref a (fx+ i 1)) b1)))
+                  (d2 (f64+ d1 (f64* (f32-vec-ref a (fx+ i 2)) b2)))
+                  (d3 (f64+ d2 (f64* (f32-vec-ref a (fx+ i 3)) b3)))
+                  (d4 (f64+ d3 (f64* (f32-vec-ref a (fx+ i 4)) b4)))
+                  (d5 (f64+ d4 (f64* (f32-vec-ref a (fx+ i 5)) b5)))
+                  (d6 (f64+ d5 (f64* (f32-vec-ref a (fx+ i 6)) b6)))
+                  (d7 (f64+ d6 (f64* (f32-vec-ref a (fx+ i 7)) b7)))
+                  (n0 (f64+ n2 (f64* b0 b0)))
+                  (n1 (f64+ n0 (f64* b1 b1)))
+                  (n2b (f64+ n1 (f64* b2 b2)))
+                  (n3 (f64+ n2b (f64* b3 b3)))
+                  (n4 (f64+ n3 (f64* b4 b4)))
+                  (n5 (f64+ n4 (f64* b5 b5)))
+                  (n6 (f64+ n5 (f64* b6 b6)))
+                  (n7 (f64+ n6 (f64* b7 b7))))
+             (checked-cosine-loop a b (fx+ i 8) dim d7 n7)))))
       ((fx>= i dim)
        (if (cosine-unit-p dim n2) (canon-zero (f64- 1.0 dot)) (VSEG-INVALID-SCORE)))
       (t
-       (let* ((bi (f32-vec-ref b i))
-              (si (f64* bi bi)))
-         (if (and (f64< si 1.1529216e18) (or (not (f64= bi 0.0)) (= (f64->bits bi) 0)))
+       (let ((bi (f32-vec-ref b i)))
+         (if (neg-zero-p bi)
+           (VSEG-INVALID-SCORE)
            (checked-cosine-loop a b (fx+ i 1) dim
                                 (f64+ dot (f64* (f32-vec-ref a i) bi))
-                                (f64+ n2 si))
-           (VSEG-INVALID-SCORE))))))
+                                (f64+ n2 (f64* bi bi))))))))
 
   ;; Deterministic left-to-right scalar distance kernel matching `vc/vec-scalar-dist` bit-for-bit.
   (def vseg-scalar-dist ((metric-code i64) (dim i64) (a f32-vec) (b f32-vec)) -> f64
@@ -674,8 +720,12 @@
       ((fx= metric-code (VSEG-METRIC-IP)) (canon-zero (f64- 0.0 (dot-dist-loop a b 0 dim 0.0))))
       (t (canon-zero (f64- 1.0 (dot-dist-loop a b 0 dim 0.0))))))
 
-  ;; Unboxed row validation + exact left-to-right `f64` scoring (returns `VSEG-INVALID-SCORE` on corruption; zero Result boxing).
-  (def- score-node-unboxed ((view VectorSegView) (qv f32-vec) (u i64)) -> f64
+  ;; Exact power-of-two scale factors `2^-832` and `2^+832` for zero-allocation `i61` bit-exact `f64` return across `with-arena`.
+  (def- F64-ARENA-SCALE-DN () -> f64 3.491753744649773e-251)
+  (def- F64-ARENA-SCALE-UP () -> f64 2.863890391847496e+250)
+
+  ;; Compute raw unboxed distance for node `u` (allocates transient row buffers in current arena).
+  (def- score-node-direct ((view VectorSegView) (qv f32-vec) (u i64)) -> f64
     (let* ((hdr (vectorsegview-hdr view))
            (dim (vsegheader-dim hdr))
            (mc (vsegheader-metric-code hdr)))
@@ -693,20 +743,51 @@
                       0 dim)))
            (checked-cosine-loop qv fv 0 dim 0.0 0.0)))
         (t
-         (match (vseg-read-row-checked view u)
+         (match (read-row-checked-unchecked view u)
            ((res/Err _) (VSEG-INVALID-SCORE))
            ((res/Ok fv) (vseg-scalar-dist mc dim qv fv)))))))
 
-  ;; Validate row `u` and compute exact left-to-right scalar `f64` distance to canonical query `qv`.
+  ;; Evaluate distance inside a `with-arena` frame and return an immediate `i61` fixnum encoding the exact 64-bit
+  ;; IEEE-754 result (`-1` invalid, `0` zero, `-2` rare exponent fallback, else signed bit-exact `x * 2^-832`),
+  ;; so `rt_arena_exit` rewinds in O(1) with ZERO evacuation, ZERO old-gen growth, and ZERO outer-arena dirtying!
+  (def- score-node-arena-packed ((view VectorSegView) (qv f32-vec) (u i64)) -> i64
+    (with-arena
+      (let ((sc (score-node-direct view qv u)))
+        (cond
+          ((f64< sc -1.0e300) -1)
+          ((f64= sc 0.0) 0)
+          (t
+           (let ((ax (if (f64< sc 0.0) (f64- 0.0 sc) sc)))
+             (if (or (f64< ax 1.0e-55) (not (f64< ax 1.0e19)))
+               -2
+               (let ((ub (f64->bits (f64* ax (F64-ARENA-SCALE-DN)))))
+                 (cond
+                   ((not (fixnump ub)) -2)
+                   ((f64< sc 0.0) (fx- 0 ub))
+                   (t ub))))))))))
+
+  ;; Unboxed row validation + exact left-to-right `f64` scoring with O(1) zero-evacuation arena rewind.
+  (def- score-node-unboxed ((view VectorSegView) (qv f32-vec) (u i64)) -> f64
+    (let ((p (score-node-arena-packed view qv u)))
+      (cond
+        ((fx= p -1) (VSEG-INVALID-SCORE))
+        ((fx= p 0) 0.0)
+        ((fx= p -2) (score-node-direct view qv u))
+        ((fx< p 0) (f64- 0.0 (f64* (bits->f64 (fx- 0 p)) (F64-ARENA-SCALE-UP))))
+        (t (f64* (bits->f64 p) (F64-ARENA-SCALE-UP))))))
+
+  ;; Range-checked row validation and exact left-to-right scalar `f64` distance to canonical query `qv`.
   (def vseg-score-node ((view VectorSegView) (qv f32-vec) (u i64)) -> (res/Result f64 i64)
-    (let ((sc (score-node-unboxed view qv u)))
-      (if (f64< sc -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)) (res/Ok sc))))
+    (if (or (fx< u 0) (fx>= u (vsegheader-n-nodes (vectorsegview-hdr view))))
+      (res/Err (VSEG-ERR-BAD-ARG))
+      (let ((sc (score-node-unboxed view qv u)))
+        (if (f64< sc -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)) (res/Ok sc)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Fail-Closed CSR Adjacency Verification & Full Upfront Certification
+  ;; Fail-Closed Fast-L1 CSR Adjacency Verification & Full Upfront Certification
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff neighbor `v` already appeared in `nvec[0..k)` (inlined L1 scan, zero runtime calls).
+  ;; True iff neighbor `v` already appeared in `nvec[0..k)` (inlined L1 `i32-vec-ref`, zero runtime calls).
   (def- csr-dup-in-i32 ((nvec i32-vec) (j i64) (k i64) (v i64)) -> bool
     (cond
       ((fx>= j k) nil)
@@ -725,7 +806,7 @@
           nil
           (check-csr-slice-i32 raw goff nvec (fx+ k 1) deg u n layer)))))
 
-  ;; Read and fail-closed validate CSR slice `(ok? nbr-i32-vec deg)` for node `u` at `layer` (inlined L1 iteration).
+  ;; Read and fail-closed validate CSR slice `(ok? nbr-i32-vec deg)` (inlined L1 iteration inside caller's arena).
   (def- get-checked-csr-slice ((view VectorSegView) (u i64) (layer i64)) -> (values bool i32-vec i64)
     (let* ((raw (vectorsegview-raw view))
            (hdr (vectorsegview-hdr view))
@@ -736,8 +817,8 @@
         (let* ((opos (vectorsegview-l0-off-pos view))
                (npos (vectorsegview-l0-nbr-pos view))
                (e0 (vectorsegview-e0 view))
-               (o0 (ext-bytes-u32-at raw (fx+ opos (fx* u 4))))
-               (o1 (ext-bytes-u32-at raw (fx+ opos (fx* (fx+ u 1) 4))))
+               (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl u 2))))
+               (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ u 1) 2))))
                (deg (fx- o1 o0)))
           (if (or (fx< o0 0) (fx< deg 0) (fx> o1 e0) (fx> deg (fx* 2 mp)))
             (values nil (i32-vec-make 0 0) 0)
@@ -752,8 +833,8 @@
                (opos (vectorsegview-up-off-pos view))
                (npos (vectorsegview-up-nbr-pos view))
                (eu (vectorsegview-eu view))
-               (o0 (ext-bytes-u32-at raw (fx+ opos (fx* blk 4))))
-               (o1 (ext-bytes-u32-at raw (fx+ opos (fx* (fx+ blk 1) 4))))
+               (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl blk 2))))
+               (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ blk 1) 2))))
                (deg (fx- o1 o0)))
           (if (or (fx< o0 0) (fx< deg 0) (fx> o1 eu) (fx> deg mp))
             (values nil (i32-vec-make 0 0) 0)
@@ -765,26 +846,33 @@
                 (values t nvec deg)
                 (values nil (i32-vec-make 0 0) 0))))))))
 
-  ;; Certify all upper-layer CSR lists of node `u` across `l..lv` (tail-rec).
+  ;; Certify all upper-layer CSR lists of node `u` across `l..lv` (reclaimed inside caller's arena, tail-rec).
   (def- certify-up-node ((view VectorSegView) (u i64) (l i64) (lv i64)) -> bool
     (if (fx> l lv)
       t
       (bind (ok _ns _deg) (get-checked-csr-slice view u l)
         (if ok (certify-up-node view u (fx+ l 1) lv) nil))))
 
-  ;; Certify all `n_nodes` layer-0 and upper-layer CSR lists AND all `n_nodes` vector rows (tail-rec).
-  (def- certify-all-loop ((view VectorSegView) (u i64) (n i64) (goff i64)) -> bool
-    (if (fx>= u n)
-      t
+  ;; Certify node `u` (layer-0 CSR, upper-layer CSRs, and vector row) inside one `with-arena` frame (zero GC growth).
+  (def- certify-node-in-arena ((view VectorSegView) (u i64) (goff i64)) -> bool
+    (with-arena
       (bind (ok0 _ns _deg) (get-checked-csr-slice view u 0)
         (if (not ok0)
           nil
           (let ((lv (ext-bytes-u8-at (vectorsegview-raw view) (fx+ goff u))))
             (if (and (fx> lv 0) (not (certify-up-node view u 1 lv)))
               nil
-              (match (vseg-read-row-checked view u)
+              (match (read-row-checked-unchecked view u)
                 ((res/Err _) nil)
-                ((res/Ok _) (certify-all-loop view (fx+ u 1) n goff)))))))))
+                ((res/Ok _) t))))))))
+
+  ;; Certify all `n_nodes` layer-0 and upper-layer CSR lists AND all `n_nodes` vector rows (tail-rec).
+  (def- certify-all-loop ((view VectorSegView) (u i64) (n i64) (goff i64)) -> bool
+    (cond
+      ((fx>= u n) t)
+      ((certify-node-in-arena view u goff)
+       (certify-all-loop view (fx+ u 1) n goff))
+      (t nil)))
 
   ;; Certify ALL CSR adjacency lists and ALL `n_nodes` vector rows (including tombstoned rows); O(1) if already certified.
   (def vseg-certify-all ((view VectorSegView)) -> (res/Result VectorSegView i64)
@@ -886,71 +974,67 @@
   (def- grow-f64-loop ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (grow-f64-loop src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
 
-  ;; True iff `(d1, u1)` is strictly better than `(d2, u2)` for candidate min-heap ordering (`dist ASC, ord ASC`).
-  (def- cand-better-p ((d1 f64) (u1 f64) (d2 f64) (u2 f64)) -> bool
-    (or (f64< d1 d2) (and (f64= d1 d2) (f64< u1 u2))))
+  ;; True iff `(d1, u1)` is strictly better than `(d2, u2)` under canonical `(dist ASC, pk ASC)` ordering.
+  (def- res-better-p ((view VectorSegView) (d1 f64) (u1 i64) (d2 f64) (u2 i64)) -> bool
+    (cond
+      ((f64< d1 d2) t)
+      ((f64> d1 d2) nil)
+      (t (fx< (read-node-pk-unchecked view u1) (read-node-pk-unchecked view u2)))))
 
-  ;; Sift up slot `i` in single-vector candidate min-heap `cand` (`2*i = dist`, `2*i+1 = (f64 ord)`, tail-rec).
-  (def- minheap-sift-up ((cand !f64-vec) (i i64)) -> !f64-vec
+  ;; Sift up slot `i` in single-vector candidate min-heap `cand` (`dist ASC, pk ASC`, tail-rec).
+  (def- minheap-sift-up ((view VectorSegView) (cand !f64-vec) (i i64)) -> !f64-vec
     (if (fx<= i 0)
       cand
       (let* ((p (fxshr (fx- i 1) 1))
              (i2 (fxshl i 1)) (p2 (fxshl p 1))
              (di (f64-vec-ref cand i2)) (ui (f64-vec-ref cand (fx+ i2 1)))
              (dp (f64-vec-ref cand p2)) (up (f64-vec-ref cand (fx+ p2 1))))
-        (if (cand-better-p di ui dp up)
+        (if (res-better-p view di (f64->int ui) dp (f64->int up))
           (let* (((c1 !f64-vec) (f64-vec-set (f64-vec-set cand i2 dp) (fx+ i2 1) up))
                  ((c2 !f64-vec) (f64-vec-set (f64-vec-set c1 p2 di) (fx+ p2 1) ui)))
-            (minheap-sift-up c2 p))
+            (minheap-sift-up view c2 p))
           cand))))
 
   ;; Sift down slot `i` in single-vector candidate min-heap `cand` of length `sz` (tail-rec).
-  (def- minheap-sift-down ((cand !f64-vec) (i i64) (sz i64)) -> !f64-vec
+  (def- minheap-sift-down ((view VectorSegView) (cand !f64-vec) (i i64) (sz i64)) -> !f64-vec
     (let ((l (fx+ (fxshl i 1) 1)))
       (if (fx>= l sz)
         cand
         (let* ((r (fx+ l 1))
                (l2 (fxshl l 1))
-               (dl (f64-vec-ref cand l2)) (ul (f64-vec-ref cand (fx+ l2 1)))
+               (dl (f64-vec-ref cand l2)) (ul (f64->int (f64-vec-ref cand (fx+ l2 1))))
                (b (if (and (fx< r sz)
-                           (cand-better-p (f64-vec-ref cand (fxshl r 1))
-                                          (f64-vec-ref cand (fx+ (fxshl r 1) 1)) dl ul))
+                           (res-better-p view (f64-vec-ref cand (fxshl r 1))
+                                         (f64->int (f64-vec-ref cand (fx+ (fxshl r 1) 1))) dl ul))
                     r l))
                (b2 (fxshl b 1)) (i2 (fxshl i 1))
                (db (f64-vec-ref cand b2)) (ub (f64-vec-ref cand (fx+ b2 1)))
                (di (f64-vec-ref cand i2)) (ui (f64-vec-ref cand (fx+ i2 1))))
-          (if (cand-better-p db ub di ui)
+          (if (res-better-p view db (f64->int ub) di (f64->int ui))
             (let* (((c1 !f64-vec) (f64-vec-set (f64-vec-set cand i2 db) (fx+ i2 1) ub))
                    ((c2 !f64-vec) (f64-vec-set (f64-vec-set c1 b2 di) (fx+ b2 1) ui)))
-              (minheap-sift-down c2 b sz))
+              (minheap-sift-down view c2 b sz))
             cand)))))
 
   ;; Push `(dist, u)` into single-vector candidate min-heap `cand` (current count `sz`), doubling if full.
-  (def- minheap-push ((cand !f64-vec) (sz i64) (dist f64) (u i64)) -> !f64-vec
+  (def- minheap-push ((view VectorSegView) (cand !f64-vec) (sz i64) (dist f64) (u i64)) -> !f64-vec
     (let ((cap (fxshr (f64-vec-len cand) 1))
           (s2 (fxshl sz 1)))
       (if (fx< sz cap)
-        (minheap-sift-up (f64-vec-set (f64-vec-set cand s2 dist) (fx+ s2 1) (f64 u)) sz)
+        (minheap-sift-up view (f64-vec-set (f64-vec-set cand s2 dist) (fx+ s2 1) (f64 u)) sz)
         (let* ((nlen (fx* (f64-vec-len cand) 2))
                ((c0 !f64-vec) (grow-f64-loop cand 0 s2 (f64-vec-make nlen 0.0))))
-          (minheap-sift-up (f64-vec-set (f64-vec-set c0 s2 dist) (fx+ s2 1) (f64 u)) sz)))))
+          (minheap-sift-up view (f64-vec-set (f64-vec-set c0 s2 dist) (fx+ s2 1) (f64 u)) sz)))))
 
   ;; Pop root slot from single-vector candidate min-heap `cand` of length `sz` (`sz >= 1`).
-  (def- minheap-pop ((cand !f64-vec) (sz i64)) -> !f64-vec
+  (def- minheap-pop ((view VectorSegView) (cand !f64-vec) (sz i64)) -> !f64-vec
     (let ((nsz (fx- sz 1)))
       (if (fx<= nsz 0)
         cand
         (let* ((last2 (fxshl nsz 1))
                (dl (f64-vec-ref cand last2))
                (ul (f64-vec-ref cand (fx+ last2 1))))
-          (minheap-sift-down (f64-vec-set (f64-vec-set cand 0 dl) 1 ul) 0 nsz)))))
-
-  ;; True iff `(d1, u1)` is strictly better than `(d2, u2)` under canonical `(dist ASC, pk ASC)` ordering.
-  (def- res-better-p ((view VectorSegView) (d1 f64) (u1 i64) (d2 f64) (u2 i64)) -> bool
-    (cond
-      ((f64< d1 d2) t)
-      ((f64> d1 d2) nil)
-      (t (fx< (vseg-read-node-pk view u1) (vseg-read-node-pk view u2)))))
+          (minheap-sift-down view (f64-vec-set (f64-vec-set cand 0 dl) 1 ul) 0 nsz)))))
 
   ;; Sift up slot `i` in single-vector result max-heap `rvec` (root is worst `(dist DESC, pk DESC)`, tail-rec).
   (def- maxheap-sift-up ((view VectorSegView) (rvec !f64-vec) (i i64)) -> !f64-vec
@@ -1006,13 +1090,13 @@
       (let* ((i2 (fxshl i 1))
              (d (f64-vec-ref rvec i2))
              (u (f64->int (f64-vec-ref rvec (fx+ i2 1)))))
-        (maxheap-to-list view rvec (fx+ i 1) rsz (cons (cons (vseg-read-node-pk view u) d) acc)))))
+        (maxheap-to-list view rvec (fx+ i 1) rsz (cons (cons (read-node-pk-unchecked view u) d) acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Upper-Layer Greedy Descent & Layer-0 Beam Search (Plan 1 / Plan 2 / Plan 3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Scan one upper-layer adjacency slice `nvec[k..deg)` for the neighbor strictly improving `best-d` (tail-rec).
+  ;; Scan one upper-layer adjacency slice `nvec[k..deg)` for neighbor improving `best-d` (PK tie-break, L1 i32-vec-ref).
   (def- greedy-nbr-loop ((view VectorSegView) (qv f32-vec) (nvec i32-vec) (k i64) (deg i64)
                          (best-u i64) (best-d f64) (improved bool)) -> (res/Result (pair (pair i64 f64) bool) i64)
     (if (fx>= k deg)
@@ -1021,7 +1105,9 @@
              (dv (score-node-unboxed view qv v)))
         (cond
           ((f64< dv -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)))
-          ((or (f64< dv best-d) (and improved (f64= dv best-d) (fx< v best-u)))
+          ((or (f64< dv best-d)
+               (and improved (f64= dv best-d)
+                    (fx< (read-node-pk-unchecked view v) (read-node-pk-unchecked view best-u))))
            (greedy-nbr-loop view qv nvec (fx+ k 1) deg v dv t))
           (t
            (greedy-nbr-loop view qv nvec (fx+ k 1) deg best-u best-d improved))))))
@@ -1042,15 +1128,17 @@
                  (upper-greedy-loop view qv (car pr) (cdr pr) layer)
                  (upper-greedy-loop view qv cur cur-d (fx- layer 1))))))))))
 
-  ;; True iff ordinal `u` is live and accepted by optional match bitmap `mbm`.
+  ;; True iff ordinal `u` is live and accepted by optional match bitmap `mbm` (caller proved `0 <= u < n_nodes`).
   (def- ord-matches-p ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (u i64)) -> bool
     (if (null mbm)
-      (not (vseg-ord-deleted-p view ov-bm u))
+      (not (ord-deleted-unchecked view ov-bm u))
       (vis-test mbm u)))
 
-  ;; Single zero-copy tail-recursive layer-0 beam state machine (`phase`: 0=pop, 1=hop-1, 2=ACORN hop-2).
+  ;; Single tail-recursive layer-0 beam state machine (`phase`: 0=pop, 1=hop-1, 2=ACORN hop-2).
+  ;; Uses inlined L1 `i32-vec-ref` for neighbor slices, zero-evacuation per-visit `with-arena` rewind,
+  ;; and enforces Plan-2 2-hop budget `hop2-rem` independently of result-distance eligibility `keep`.
   (def- beam-step ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (qv f32-vec)
-                   (ef i64) (acorn bool) (phase i64)
+                   (ef i64) (acorn bool) (hop2-rem i64) (phase i64)
                    (nv1 i32-vec) (k1 i64) (d1 i64) (nv2 i32-vec) (k2 i64) (d2 i64)
                    (vis !u8-vec) (cand !f64-vec) (csz i64) (rvec !f64-vec) (rsz i64))
       -> (res/Result (list (pair i64 f64)) i64)
@@ -1059,17 +1147,17 @@
        (if (or (fx<= csz 0) (and (fx>= rsz ef) (f64> (f64-vec-ref cand 0) (f64-vec-ref rvec 0))))
          (res/Ok (maxheap-to-list view rvec 0 rsz nil))
          (let* ((u (f64->int (f64-vec-ref cand 1)))
-                ((c1 !f64-vec) (minheap-pop cand csz)))
+                ((c1 !f64-vec) (minheap-pop view cand csz)))
            (bind (ok nvec deg) (get-checked-csr-slice view u 0)
              (if (not ok)
                (res/Err (VSEG-ERR-BAD-SEG))
-               (beam-step view ov-bm mbm qv ef acorn 1 nvec 0 deg nv2 0 0 vis c1 (fx- csz 1) rvec rsz))))))
+               (beam-step view ov-bm mbm qv ef acorn hop2-rem 1 nvec 0 deg nv2 0 0 vis c1 (fx- csz 1) rvec rsz))))))
       ((fx= phase 1)
        (if (fx>= k1 d1)
-         (beam-step view ov-bm mbm qv ef acorn 0 nv1 0 0 nv2 0 0 vis cand csz rvec rsz)
+         (beam-step view ov-bm mbm qv ef acorn hop2-rem 0 nv1 0 0 nv2 0 0 vis cand csz rvec rsz)
          (let ((v (i32-vec-ref nv1 k1)))
            (if (not (fx= (fxand (u8-vec-ref vis (fxshr v 3)) (fxshl 1 (fxand v 7))) 0))
-             (beam-step view ov-bm mbm qv ef acorn 1 nv1 (fx+ k1 1) d1 nv2 0 0 vis cand csz rvec rsz)
+             (beam-step view ov-bm mbm qv ef acorn hop2-rem 1 nv1 (fx+ k1 1) d1 nv2 0 0 vis cand csz rvec rsz)
              (let* (((vis1 !u8-vec) (vis-set! vis v))
                     (dv (score-node-unboxed view qv v)))
                (if (f64< dv -1.0e300)
@@ -1078,42 +1166,47 @@
                        (keep (or (fx< rsz ef) (not (f64> dv (f64-vec-ref rvec 0))))))
                    (cond
                      ((and matched keep)
-                      (let* (((c1 !f64-vec) (minheap-push cand csz dv v))
+                      (let* (((c1 !f64-vec) (minheap-push view cand csz dv v))
                              ((r1 !f64-vec) (maxheap-insert view rvec rsz ef dv v))
                              (rsz1 (if (fx< rsz ef) (fx+ rsz 1) rsz)))
-                        (beam-step view ov-bm mbm qv ef acorn 1 nv1 (fx+ k1 1) d1 nv2 0 0 vis1 c1 (fx+ csz 1) r1 rsz1)))
-                     ((and (not matched) acorn keep)
+                        (beam-step view ov-bm mbm qv ef acorn hop2-rem 1 nv1 (fx+ k1 1) d1 nv2 0 0
+                                   vis1 c1 (fx+ csz 1) r1 rsz1)))
+                     ((and (not matched) acorn (fx> hop2-rem 0))
                       (bind (ok2 nvec2 deg2) (get-checked-csr-slice view v 0)
                         (if (not ok2)
                           (res/Err (VSEG-ERR-BAD-SEG))
-                          (let (((c1 !f64-vec) (minheap-push cand csz dv v)))
-                            (beam-step view ov-bm mbm qv ef acorn 2 nv1 (fx+ k1 1) d1 nvec2 0 deg2
-                                       vis1 c1 (fx+ csz 1) rvec rsz)))))
+                          (let (((c1 !f64-vec) (if keep (minheap-push view cand csz dv v) cand))
+                                (csz1 (if keep (fx+ csz 1) csz)))
+                            (beam-step view ov-bm mbm qv ef acorn (fx- hop2-rem 1) 2 nv1 (fx+ k1 1) d1
+                                       nvec2 0 deg2 vis1 c1 csz1 rvec rsz)))))
                      (keep
-                      (let (((c1 !f64-vec) (minheap-push cand csz dv v)))
-                        (beam-step view ov-bm mbm qv ef acorn 1 nv1 (fx+ k1 1) d1 nv2 0 0 vis1 c1 (fx+ csz 1) rvec rsz)))
+                      (let (((c1 !f64-vec) (minheap-push view cand csz dv v)))
+                        (beam-step view ov-bm mbm qv ef acorn hop2-rem 1 nv1 (fx+ k1 1) d1 nv2 0 0
+                                   vis1 c1 (fx+ csz 1) rvec rsz)))
                      (t
-                      (beam-step view ov-bm mbm qv ef acorn 1 nv1 (fx+ k1 1) d1 nv2 0 0 vis1 cand csz rvec rsz))))))))))
+                      (beam-step view ov-bm mbm qv ef acorn hop2-rem 1 nv1 (fx+ k1 1) d1 nv2 0 0
+                                 vis1 cand csz rvec rsz))))))))))
       (t
        (if (fx>= k2 d2)
-         (beam-step view ov-bm mbm qv ef acorn 1 nv1 k1 d1 nv2 0 0 vis cand csz rvec rsz)
+         (beam-step view ov-bm mbm qv ef acorn hop2-rem 1 nv1 k1 d1 nv2 0 0 vis cand csz rvec rsz)
          (let ((w (i32-vec-ref nv2 k2)))
            (if (not (fx= (fxand (u8-vec-ref vis (fxshr w 3)) (fxshl 1 (fxand w 7))) 0))
-             (beam-step view ov-bm mbm qv ef acorn 2 nv1 k1 d1 nv2 (fx+ k2 1) d2 vis cand csz rvec rsz)
+             (beam-step view ov-bm mbm qv ef acorn hop2-rem 2 nv1 k1 d1 nv2 (fx+ k2 1) d2 vis cand csz rvec rsz)
              (let* (((vis1 !u8-vec) (vis-set! vis w))
                     (dw (score-node-unboxed view qv w)))
                (if (f64< dw -1.0e300)
                  (res/Err (VSEG-ERR-BAD-SEG))
                  (let ((keep (or (fx< rsz ef) (not (f64> dw (f64-vec-ref rvec 0))))))
                    (if (not keep)
-                     (beam-step view ov-bm mbm qv ef acorn 2 nv1 k1 d1 nv2 (fx+ k2 1) d2 vis1 cand csz rvec rsz)
-                     (let (((c1 !f64-vec) (minheap-push cand csz dw w)))
+                     (beam-step view ov-bm mbm qv ef acorn hop2-rem 2 nv1 k1 d1 nv2 (fx+ k2 1) d2
+                                vis1 cand csz rvec rsz)
+                     (let (((c1 !f64-vec) (minheap-push view cand csz dw w)))
                        (if (ord-matches-p view ov-bm mbm w)
                          (let* (((r1 !f64-vec) (maxheap-insert view rvec rsz ef dw w))
                                 (rsz1 (if (fx< rsz ef) (fx+ rsz 1) rsz)))
-                           (beam-step view ov-bm mbm qv ef acorn 2 nv1 k1 d1 nv2 (fx+ k2 1) d2
+                           (beam-step view ov-bm mbm qv ef acorn hop2-rem 2 nv1 k1 d1 nv2 (fx+ k2 1) d2
                                       vis1 c1 (fx+ csz 1) r1 rsz1))
-                         (beam-step view ov-bm mbm qv ef acorn 2 nv1 k1 d1 nv2 (fx+ k2 1) d2
+                         (beam-step view ov-bm mbm qv ef acorn hop2-rem 2 nv1 k1 d1 nv2 (fx+ k2 1) d2
                                     vis1 c1 (fx+ csz 1) rvec rsz)))))))))))))
 
   ;; Execute upper-layer descent + layer-0 beam search with width `ef` (Plan 2 if `acorn`, else Plan 3).
@@ -1134,13 +1227,14 @@
                    (ccap (imin (fx+ n 1) (imax 256 (fx* ef 8))))
                    ((c0 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-make (fxshl ccap 1) 0.0) 0 sd) 1 (f64 su)))
                    ((r0 !f64-vec) (f64-vec-make (fxshl ef 1) 0.0))
-                   (empty-nv (i32-vec-make 0 0)))
+                   (empty-nv (i32-vec-make 0 0))
+                   (h2b (if acorn ef 0)))
               (if (ord-matches-p view ov-bm mbm su)
-                (beam-step view ov-bm mbm qv ef acorn 0 empty-nv 0 0 empty-nv 0 0 vis0 c0 1
+                (beam-step view ov-bm mbm qv ef acorn h2b 0 empty-nv 0 0 empty-nv 0 0 vis0 c0 1
                            (f64-vec-set (f64-vec-set r0 0 sd) 1 (f64 su)) 1)
-                (beam-step view ov-bm mbm qv ef acorn 0 empty-nv 0 0 empty-nv 0 0 vis0 c0 1 r0 0)))))))))
+                (beam-step view ov-bm mbm qv ef acorn h2b 0 empty-nv 0 0 empty-nv 0 0 vis0 c0 1 r0 0)))))))))
 
-  ;; Exact scan over all live ordinals `u..n-1` accepted by optional `mbm`, scoring with `vseg-score-node` (tail-rec).
+  ;; Exact scan over all live ordinals `u..n-1` accepted by optional `mbm`, scoring with `score-node-unboxed` (tail-rec).
   (def- scan-exact-loop ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (qv f32-vec)
                          (u i64) (n i64) (acc (list (pair i64 f64))))
       -> (res/Result (list (pair i64 f64)) i64)
@@ -1148,10 +1242,10 @@
       ((fx>= u n) (res/Ok acc))
       ((not (ord-matches-p view ov-bm mbm u)) (scan-exact-loop view ov-bm mbm qv (fx+ u 1) n acc))
       (t
-       (match (vseg-score-node view qv u)
-         ((res/Err e) (res/Err e))
-         ((res/Ok d)
-          (scan-exact-loop view ov-bm mbm qv (fx+ u 1) n (cons (cons (vseg-read-node-pk view u) d) acc)))))))
+       (let ((d (score-node-unboxed view qv u)))
+         (if (f64< d -1.0e300)
+           (res/Err (VSEG-ERR-BAD-SEG))
+           (scan-exact-loop view ov-bm mbm qv (fx+ u 1) n (cons (cons (read-node-pk-unchecked view u) d) acc)))))))
 
   ;; Build packed match bitmap from sparse `allowed` PK list via O(|allowed| log N) binary search (tail-rec).
   (def- build-mbm-from-keys ((view VectorSegView) (ov-bm u8-vec) (ks (list i64))
@@ -1159,7 +1253,7 @@
     (if (null ks)
       (cons bm cnt)
       (bind (found ord _ta _tb) (vseg-find-pk view (car ks))
-        (if (and found (not (vseg-ord-deleted-p view ov-bm ord))
+        (if (and found (not (ord-deleted-unchecked view ov-bm ord))
                  (fx= (fxand (u8-vec-ref bm (fxshr ord 3)) (fxshl 1 (fxand ord 7))) 0))
           (build-mbm-from-keys view ov-bm (cdr ks) (vis-set! bm ord) (fx+ cnt 1))
           (build-mbm-from-keys view ov-bm (cdr ks) bm cnt)))))
@@ -1169,20 +1263,20 @@
                         (u i64) (n i64) (bm !u8-vec) (cnt i64)) -> (pair u8-vec i64)
     (cond
       ((fx>= u n) (cons bm cnt))
-      ((vseg-ord-deleted-p view ov-bm u) (build-mbm-scan view ov-bm allowed (fx+ u 1) n bm cnt))
-      ((has allowed (vseg-read-node-pk view u))
+      ((ord-deleted-unchecked view ov-bm u) (build-mbm-scan view ov-bm allowed (fx+ u 1) n bm cnt))
+      ((has allowed (read-node-pk-unchecked view u))
        (build-mbm-scan view ov-bm allowed (fx+ u 1) n (vis-set! bm u) (fx+ cnt 1)))
       (t (build-mbm-scan view ov-bm allowed (fx+ u 1) n bm cnt))))
 
-  ;; Choose 3-regime filtered search plan (0=empty, 1=prefilter exact, 2=ACORN 2-hop, 3=adaptive beam).
-  (def- select-filter-plan ((n i64) (matched i64) (k i64) (ef i64)) -> i64
+  ;; Choose 3-regime filtered search plan using effective live count `n-live` (0=empty, 1=exact, 2=ACORN, 3=adaptive beam).
+  (def- select-filter-plan ((n-live i64) (matched i64) (k i64) (ef i64)) -> i64
     (cond
-      ((or (fx<= n 0) (fx<= matched 0) (fx<= k 0)) 0)
+      ((or (fx<= n-live 0) (fx<= matched 0) (fx<= k 0)) 0)
       ((or (fx<= matched k) (fx<= matched (fx* 4 ef))
-           (fx<= (fx* matched 100) (fx* n 2))
-           (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n 6))))
+           (fx<= (fx* matched 100) (fx* n-live 2))
+           (and (fx<= matched 10000) (fx<= (fx* matched 100) (fx* n-live 6))))
        1)
-      ((fx<= (fx* matched 100) (fx* n 30)) 2)
+      ((fx<= (fx* matched 100) (fx* n-live 30)) 2)
       (t 3)))
 
   ;; Search `VectorSegView` for top-k nearest live vectors with exact scan or 3-regime filtered HNSW traversal.
@@ -1214,7 +1308,7 @@
                 ((res/Err e) (res/Err e))
                 ((res/Ok hs) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs nil)) k nil)))))
              (t
-              (let ((plan (select-filter-plan n matched k ef)))
+              (let ((plan (select-filter-plan n-live-eff matched k ef)))
                 (cond
                   ((fx= plan 0) (res/Ok nil))
                   ((fx= plan 1)
@@ -1231,11 +1325,8 @@
                           ((res/Err e) (res/Err e))
                           ((res/Ok hs1) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs1 nil)) k nil))))))))
                   (t
-                   (let* ((sel-pct (fx/ (fx* matched 100) n))
-                          (unfiltered (and (null allowed) (fx= n-live-eff n)))
-                          (ef-sc (if unfiltered
-                                   ef
-                                   (imin n (imax ef (fx/ (fx* ef 130) (imax 31 sel-pct)))))))
+                   (let* ((sel-pct (fx/ (fx* matched 100) n-live-eff))
+                          (ef-sc (imin n (imax ef (fx/ (fx* ef 130) (imax 31 sel-pct))))))
                      (match (run-beam-search view ov-bm mbm qv ef-sc nil)
                        ((res/Err e) (res/Err e))
                        ((res/Ok hs3)
@@ -1257,13 +1348,13 @@
       -> (res/Result (list (pair i64 (pair (pair i64 i64) f32-vec))) i64)
     (cond
       ((fx>= u n) (res/Ok (reverse acc)))
-      ((vseg-ord-deleted-p view ov-bm u) (collect-live-loop view ov-bm (fx+ u 1) n acc))
+      ((ord-deleted-unchecked view ov-bm u) (collect-live-loop view ov-bm (fx+ u 1) n acc))
       (t
-       (match (vseg-read-row-checked view u)
+       (match (read-row-checked-unchecked view u)
          ((res/Err e) (res/Err e))
          ((res/Ok fv)
-          (let ((pk (vseg-read-node-pk view u))
-                (tok (vseg-read-token view u)))
+          (let ((pk (read-node-pk-unchecked view u))
+                (tok (read-token-unchecked view u)))
             (collect-live-loop view ov-bm (fx+ u 1) n (cons (cons pk (cons tok fv)) acc))))))))
 
   ;; Extract all live validated entries from `view` for heap materialization, rebuild, or dirty export.

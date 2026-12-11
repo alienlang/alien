@@ -3298,6 +3298,7 @@ out:
 
 static uint64_t g_vec_exp_seq = 0u;
 
+#if !defined(__APPLE__)
 static bool vec_stat_matches_managed(const struct stat *st, bool has_ed, uint64_t ed_dev, uint64_t ed_ino,
                                      bool has_vs, uint64_t vs_dev, uint64_t vs_ino) {
     if (has_ed && (uint64_t)st->st_dev == ed_dev && (uint64_t)st->st_ino == ed_ino) {
@@ -3307,6 +3308,19 @@ static bool vec_stat_matches_managed(const struct stat *st, bool has_ed, uint64_
         return true;
     }
     return false;
+}
+#endif
+
+static bool vec_names_eq_ci(const char *a, const char *b) {
+    if (a == NULL || b == NULL) return false;
+    while (*a != '\0' && *b != '\0') {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return (*a == '\0' && *b == '\0');
 }
 
 static AdmStatus vec_check_parent_outside_managed(const AdmStoreHandle *h, int pfd) {
@@ -3482,6 +3496,7 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
     }
 
     int pfd = -1;
+    int open_err = 0;
     if (slash == NULL) {
         pfd = openat(AT_FDCWD, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 #if defined(__linux__) && defined(O_PATH)
@@ -3491,8 +3506,10 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
 #else
         (void)allow_opath_fallback;
 #endif
+        open_err = errno;
     } else if (slash == path) {
         pfd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        open_err = errno;
     } else {
         size_t dlen = (size_t)(slash - path);
         char *pdir = (char *)malloc(dlen + 1u);
@@ -3507,10 +3524,12 @@ AdmStatus adm_store_vec_split_and_check_parent(const AdmStoreHandle *h, const ch
             pfd = open(pdir, O_PATH | O_DIRECTORY | O_CLOEXEC);
         }
 #endif
+        open_err = errno;
         free(pdir);
     }
     if (pfd < 0) {
-        return (errno == ENOENT) ? ADM_ERR_NOT_FOUND : ((errno == ENOTDIR || errno == ELOOP) ? ADM_ERR_BAD_ARG : ADM_ERR_IO);
+        return (open_err == ENOENT) ? ADM_ERR_NOT_FOUND
+                                    : ((open_err == ENOTDIR || open_err == ELOOP) ? ADM_ERR_BAD_ARG : ADM_ERR_IO);
     }
 
     AdmStatus ast = vec_check_parent_outside_managed(h, pfd);
@@ -3668,14 +3687,20 @@ AdmStatus adm_store_vec_open_and_stage(AdmStoreHandle *h, const char *path, bool
     free(cbuf);
     close(sfd);
 
-    if (!copy_ok || fsync(dfd) < 0 || fchmod(dfd, 0400) < 0) {
+    if (!copy_ok || fchmod(dfd, 0400) < 0 || fsync(dfd) < 0) {
         close(dfd);
         (void)unlinkat(sdir_fd, sname, 0);
         close(sdir_fd);
         return ADM_ERR_IO;
     }
     close(dfd);
-    (void)fsync(sdir_fd);
+    int derr = 0;
+    if (flush_dir_fd(h->store, sdir_fd, "vec_staging", &derr) < 0 &&
+        derr != EINVAL && derr != EBADF && derr != EROFS) {
+        (void)unlinkat(sdir_fd, sname, 0);
+        close(sdir_fd);
+        return ADM_ERR_IO;
+    }
 
     int mfd = openat(sdir_fd, sname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (mfd < 0) {
@@ -3746,6 +3771,13 @@ AdmStatus adm_store_vec_export_commit(int parent_fd, const char *leaf,
         uint64_t seq = __sync_add_and_fetch(&g_vec_exp_seq, 1u);
         snprintf(tmp_leaf, sizeof(tmp_leaf), ".adm_vec_exp_%lu_%llu.tmp",
                  pid, (unsigned long long)seq);
+        if (vec_names_eq_ci(tmp_leaf, leaf)) {
+            snprintf(tmp_leaf, sizeof(tmp_leaf), ".adm_vec_exp_%lu_%llu_x.tmp",
+                     pid, (unsigned long long)seq);
+            if (vec_names_eq_ci(tmp_leaf, leaf)) {
+                continue;
+            }
+        }
         tfd = openat(parent_fd, tmp_leaf, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC, 0600);
         if (tfd >= 0) break;
         if (errno != EEXIST) break;
