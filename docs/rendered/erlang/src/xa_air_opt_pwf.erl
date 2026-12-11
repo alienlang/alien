@@ -5139,8 +5139,10 @@ xa_air_l_expc_fn_set(Exps, Acc) ->
     case (Exps =:= nil orelse Exps =:= []) of
         true -> Acc;
         false ->
-            Afn = string:lowercase(al_str(xa_ffi_exp_alien_fn(al_car(Exps)))),
-            xa_air_l_expc_fn_set(al_cdr(Exps), al_put(Acc, Afn, true))
+            xa_air_l_expc_fn_set(
+                al_cdr(Exps),
+                al_put(Acc, string:lowercase(al_str(xa_ffi_exp_alien_fn(al_car(Exps)))), true)
+            )
     end.
 
 %% Build lowercased set of Alien function names targeted by static `ffi-callback` declarations.
@@ -5193,11 +5195,11 @@ xa_air_l_tag_mod_locals_loop(Fns, Locals, Exports, ExpcM, CbSet, Tfn, Acc) ->
             xa_air_l_tag_mod_locals_loop(al_cdr(Fns), Locals, Exports, ExpcM, CbSet, Tfn, al_cons(Nfn, Acc))
     end.
 
+%% Tag strictly private `def-` AIR functions in `fns` with `"mod-local"` for closed-world seeding.
 xa_air_l_tag_mod_locals(Fns, Cmod, Tfn, CbMap) ->
     Locals = xa_cmod_xcmlocals(Cmod),
     Exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(Cmod), #{}),
-    Exps = al_cdr(xa_ffi_collect_decls(xa_cmod_xcmtops(Cmod))),
-    ExpcM = xa_air_l_expc_fn_set(Exps, #{}),
+    ExpcM = xa_air_l_expc_fn_set(al_cdr(xa_ffi_collect_decls(xa_cmod_xcmtops(Cmod))), #{}),
     CbSet = xa_air_l_cb_fn_set(xa_obj_cb_fn_names(xa_ffi_collect_callbacks(Cmod), nil), #{}),
     xa_air_l_tag_mod_locals_loop(Fns, Locals, Exports, ExpcM, CbSet, Tfn, nil).
 
@@ -5366,10 +5368,19 @@ xa_air_opt_kd_scan_call_insts(Insts, I, N, Self, Cm, EscM, SeedM) ->
                 (is_list(Args) andalso Args =/= []) andalso
                 (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym')) of
                 true ->
-                    Tgt = al_str(xa_air_v_op_arg1(al_car(Args))),
-                    Nesc = xa_air_opt_kd_mark_esc_ops(al_cdr(Args), EscM),
-                    Nseed = xa_air_opt_kd_add_seed(Tgt, xa_air_opt_kd_eval_cargs(al_cdr(Args), Cm, nil), SeedM),
-                    xa_air_opt_kd_scan_call_insts(Insts, al_wrap((I + 1)), N, Self, Cm, Nesc, Nseed);
+                    xa_air_opt_kd_scan_call_insts(
+                        Insts,
+                        al_wrap((I + 1)),
+                        N,
+                        Self,
+                        Cm,
+                        xa_air_opt_kd_mark_esc_ops(al_cdr(Args), EscM),
+                        xa_air_opt_kd_add_seed(
+                            al_str(xa_air_v_op_arg1(al_car(Args))),
+                            xa_air_opt_kd_eval_cargs(al_cdr(Args), Cm, nil),
+                            SeedM
+                        )
+                    );
                 false ->
                     xa_air_opt_kd_scan_call_insts(
                         Insts,
@@ -5383,6 +5394,7 @@ xa_air_opt_kd_scan_call_insts(Insts, I, N, Self, Cm, EscM, SeedM) ->
             end
     end.
 
+%% Scan blocks `b..nb-1` of caller `self` for escapes and direct calls/tailcalls into `mod-local` callees.
 % local
 % -spec xa_air_opt_kd_scan_call_blks(list(), integer(), integer(), any(), any(), any(), any()) -> any().
 xa_air_opt_kd_scan_call_blks(Blocks, B, Nb, Self, Cm, EscM, SeedM) ->
@@ -5406,10 +5418,19 @@ xa_air_opt_kd_scan_call_blks(Blocks, B, Nb, Self, Cm, EscM, SeedM) ->
                 (is_list(Targs) andalso Targs =/= []) andalso
                 (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
                 true ->
-                    Tgt = al_str(xa_air_v_op_arg1(al_car(Targs))),
-                    Nesc = xa_air_opt_kd_mark_esc_ops(al_cdr(Targs), al_car(Ir)),
-                    Nseed = xa_air_opt_kd_add_seed(Tgt, xa_air_opt_kd_eval_cargs(al_cdr(Targs), Cm1, nil), al_cdr(Ir)),
-                    xa_air_opt_kd_scan_call_blks(Blocks, al_wrap((B + 1)), Nb, Self, Cm1, Nesc, Nseed);
+                    xa_air_opt_kd_scan_call_blks(
+                        Blocks,
+                        al_wrap((B + 1)),
+                        Nb,
+                        Self,
+                        Cm1,
+                        xa_air_opt_kd_mark_esc_ops(al_cdr(Targs), al_car(Ir)),
+                        xa_air_opt_kd_add_seed(
+                            al_str(xa_air_v_op_arg1(al_car(Targs))),
+                            xa_air_opt_kd_eval_cargs(al_cdr(Targs), Cm1, nil),
+                            al_cdr(Ir)
+                        )
+                    );
                 false ->
                     xa_air_opt_kd_scan_call_blks(
                         Blocks,
@@ -5423,6 +5444,7 @@ xa_air_opt_kd_scan_call_blks(Blocks, B, Nb, Self, Cm, EscM, SeedM) ->
             end
     end.
 
+%% Scan all module functions `fns` for escapes and call-site constant seeds.
 % local
 xa_air_opt_kd_scan_fns(Fns, EscM, SeedM) ->
     case (Fns =:= nil orelse Fns =:= []) of
@@ -5451,10 +5473,7 @@ xa_air_opt_kd_scan_data_stk(Stk, EscM) ->
             end
     end.
 
-% local
-xa_air_opt_kd_scan_data(Ds, EscM) ->
-    xa_air_opt_kd_scan_data_stk(Ds, EscM).
-
+%% True when `xs` holds at least one non-nil seed tuple element.
 % local
 xa_air_opt_kd_has_nonnil_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
@@ -5465,49 +5484,33 @@ xa_air_opt_kd_has_nonnil_p(Xs) ->
         end
     end.
 
+%% True when `fn` is an eligible non-entry, non-FFI `mod-local` candidate for KD seeding.
 % local
 xa_air_opt_kd_mod_local_ok_p(Fn) ->
-    Attrs = xa_air_fn_attrs(Fn),
-    case al_truthy(xa_air_v_has_attr_p(Attrs, "mod-local")) of
+    A = xa_air_fn_attrs(Fn),
+    case al_truthy(xa_air_v_has_attr_p(A, "mod-local")) of
         true ->
-            ((not al_truthy(xa_air_v_has_attr_p(Attrs, "entry"))) andalso
-                (not al_truthy(xa_air_v_has_attr_p(Attrs, "ffi-export"))));
+            ((not al_truthy(xa_air_v_has_attr_p(A, "entry"))) andalso
+                (not al_truthy(xa_air_v_has_attr_p(A, "ffi-export"))));
         false -> nil
     end.
 
+%% Apply `xa-air-opt-kd-apply-one` across a list of AIR-L functions `fns`.
 % local
-xa_air_opt_kd_apply_mod_fns(Fns, EscM, SeedM, Acc) ->
+xa_air_opt_kd_apply_mod_fns(Fns, KdCtx, Acc) ->
     case (Fns =:= nil orelse Fns =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            Fn = al_car(Fns),
-            Nm = al_str(xa_air_fn_name(Fn)),
-            Tup = case (al_truthy(xa_air_opt_kd_mod_local_ok_p(Fn)) andalso
-                (not maps:is_key(Nm, EscM)) andalso
-                maps:is_key(Nm, SeedM)) of
-                true -> maps:get(Nm, SeedM, nil);
-                false -> nil
-            end,
-            Ok = case (is_list(Tup) andalso Tup =/= []) of
-                true ->
-                    case (xa_list_len(Tup) =:= xa_list_len(xa_air_fn_params(Fn))) of
-                        true ->
-                            xa_air_opt_kd_has_nonnil_p(Tup);
-                        false -> nil
-                    end;
-                false -> nil
-            end,
-            Fn1 = case al_truthy(Ok) of
-                true -> xa_air_opt_kd_fn_seeded(Fn, Tup);
-                false -> Fn
-            end,
-            xa_air_opt_kd_apply_mod_fns(al_cdr(Fns), EscM, SeedM, al_cons(Fn1, Acc))
+            xa_air_opt_kd_apply_mod_fns(
+                al_cdr(Fns),
+                KdCtx,
+                al_cons(xa_air_opt_kd_apply_one(al_car(Fns), KdCtx), Acc)
+            )
     end.
 
 %% Collect `(esc-m . seed-m)` for closed-world `mod-local` functions once across a module's functions + data.
 xa_air_opt_kd_collect_seeds(Fns, Data) ->
-    Esc0 = xa_air_opt_kd_scan_data(Data, #{}),
-    xa_air_opt_kd_scan_fns(Fns, Esc0, #{}).
+    xa_air_opt_kd_scan_fns(Fns, xa_air_opt_kd_scan_data_stk(Data, #{}), #{}).
 
 %% Apply `xa-air-opt-kd-fn-seeded` to one AIR-L function `fn` using precomputed `kd-ctx = (esc-m . seed-m)`.
 xa_air_opt_kd_apply_one(Fn, KdCtx) ->
@@ -5515,12 +5518,10 @@ xa_air_opt_kd_apply_one(Fn, KdCtx) ->
         true -> Fn;
         false ->
             Nm = al_str(xa_air_fn_name(Fn)),
-            EscM = al_car(KdCtx),
-            SeedM = al_cdr(KdCtx),
             Tup = case (al_truthy(xa_air_opt_kd_mod_local_ok_p(Fn)) andalso
-                (not maps:is_key(Nm, EscM)) andalso
-                maps:is_key(Nm, SeedM)) of
-                true -> maps:get(Nm, SeedM, nil);
+                (not maps:is_key(Nm, al_car(KdCtx))) andalso
+                maps:is_key(Nm, al_cdr(KdCtx))) of
+                true -> maps:get(Nm, al_cdr(KdCtx), nil);
                 false -> nil
             end,
             Ok = case (is_list(Tup) andalso Tup =/= []) of
@@ -5543,7 +5544,7 @@ xa_air_opt_kd_mod_pass(Fns, Data) ->
     Sr = xa_air_opt_kd_collect_seeds(Fns, Data),
     case (al_len(al_cdr(Sr)) =:= 0) of
         true -> Fns;
-        false -> xa_air_opt_kd_apply_mod_fns(Fns, al_car(Sr), al_cdr(Sr), nil)
+        false -> xa_air_opt_kd_apply_mod_fns(Fns, Sr, nil)
     end.
 
 %% Helper attaching `"mod-local"` in-memory on selected fixture functions (cannot be parsed from text).
@@ -5553,8 +5554,7 @@ xa_air_opt_kd_st_tag_local(Fns, Names, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Fn = al_car(Fns),
-            Nm = al_str(xa_air_fn_name(Fn)),
-            Nfn = case (not al_null(member(Nm, Names))) of
+            Nfn = case (not al_null(member(al_str(xa_air_fn_name(Fn)), Names))) of
                 true ->
                     xa_air_mk_fn(
                         xa_air_fn_name(Fn),
@@ -5578,8 +5578,17 @@ xa_air_opt_kd_st_tag_local(Fns, Names, Acc) ->
 %% self-call arg joining, un-tagged l.fix.word masking, reserved parser rejection of nz/u32/mod-local),
 %% and `l.mul` `2^k +/- 1` / tagged `(y >> 3) * (8 * C)`.
 xa_air_opt_kd_st_src() ->
-    ("(air-module kd_st\n" ++ "  (func kd_pos_u32 ((x i64)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (m i64) (l.and x (i 4095)))\n" ++ "      (= (d i64) (l.add m (i 1)))\n" ++ "      (= (q i64) (l.sdiv (i 2000000) d))\n" ++ "      (= (p i64) (l.mul q d))\n" ++ "      (= (r i64) (l.sub (i 2000000) p))\n" ++ "      (= (adj i64) (l.sar r (i 63)))\n" ++ "      (= (out i64) (l.add q adj))\n" ++ "      (ret out)))\n" ++ "  (func kd_signed_keep ((a i64) (b i64)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((a i64) (b i64))\n" ++ "      (= (q i64) (l.sdiv a b))\n" ++ "      (ret q)))\n" ++ "  (func kd_mul_k ((x val (fix))) -> (i64)\n" ++ "    (attrs (effects) loop-opt)\n" ++ "    (block entry ((x val (fix)))\n" ++ "      (= (w i64) (l.val.bits x))\n" ++ "      (= (u i64) (l.sar w (i 3)))\n" ++ "      (= (m1 i64) (l.mul u (i 248)))\n" ++ "      (= (m2 i64) (l.mul u (i 8828121960)))\n" ++ "      (= (r i64) (l.add m1 m2))\n" ++ "      (ret r)))\n" ++ "  (func kd_seq_loops ((k i64)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((k i64)) (jump la (i 1)))\n" ++ "    (block la ((i i64)) (attrs loop-header) (= (ca b1) (l.eq k (i 0))) (br ca (la (i 0)) (lb i (i 0))))\n" ++ "    (block lb ((d i64) (z i64)) (attrs loop-header) (= (cb b1) (l.eq z (i 0))) (br cb (lb d (i 1)) done))\n" ++ "    (block done () (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n" ++ "  (func kd_both_pt_cmp ((x i64) (y i64)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((x i64) (y i64)) (= (c b1) (l.lt x y)) (= (cx b1) (l.eq x (i 0))) (br cx bx done))\n" ++ "    (block bx () (= (cy b1) (l.eq y (i 1))) (br cy by done))\n" ++ "    (block by () (br c bt done))\n" ++ "    (block bt () (= (q i64) (l.sdiv (i 10) x)) (ret q))\n" ++ "    (block done () (ret (i 0))))\n" ++ "  (func kd_self_rec ((a i64)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((a i64)) (= (c b1) (l.eq a (i 1))) (br c r0 d0))\n" ++ "    (block r0 () (= (rv i64) (call (sym kd_self_rec) (i 0))) (ret rv))\n" ++ "    (block d0 () (= (q i64) (l.sdiv (i 10) a)) (ret q)))\n" ++ "  (func kd_self_caller () -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry () (tailcall (sym kd_self_rec) (i 1))))\n" ++ "  (func kd_fix_mask_callee ((v val)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n" ++ "  (func kd_fix_mask_caller () -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry () (= (v val) (l.fix.word (i 9))) (tailcall (sym kd_fix_mask_callee) v)))\n" ++ "  (func kd_fix_nil_callee ((v val)) -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n" ++ "  (func kd_fix_nil_caller () -> (i64)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry () (= (v val) (l.fix.word (i 9)) (attr tag0 nil) (attr tag0 t)) (tailcall (sym kd_fix_nil_callee) v)))\n" ++ "  (func kd_mod_loop ((i val (fix)) (n val (fix)) (b val (fix))) -> (val)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((i val (fix)) (n val (fix)) (b val (fix)))\n" ++ "      (attrs loop-header)\n" ++ "      (= (iw i64) (l.val.bits i))\n" ++ "      (= (nw i64) (l.val.bits n))\n" ++ "      (= (c b1) (l.ge iw nw))\n" ++ "      (br c done body))\n" ++ "    (block done () (ret b))\n" ++ "    (block body ()\n" ++ "      (= (bw i64) (l.val.bits b))\n" ++ "      (= (bu i64) (l.sar bw (i 3)))\n" ++ "      (= (q i64) (l.sdiv bu (i 10)))\n" ++ "      (= (q8 i64) (l.shl q (i 3)))\n" ++ "      (= (bv val) (l.fix.word q8) (attr tag0 t))\n" ++ "      (= (i2 i64) (l.add iw (i 8)))\n" ++ "      (= (iv val) (l.fix.word i2) (attr tag0 t))\n" ++ "      (jump entry iv n bv)))\n" ++ "  (func kd_caller ((n val (fix))) -> (val)\n" ++ "    (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((n val (fix)))\n" ++ "      (= (z val) (h.const (i 0)))\n" ++ "      (= (b0 val) (h.const (i 1000)))\n" ++ "      (tailcall (sym kd_mod_loop) z n b0))))\n").
+    ("(air-module kd_st\n" ++ "  (func kd_pos_u32 ((x i64)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((x i64)) (= (m i64) (l.and x (i 4095))) (= (d i64) (l.add m (i 1)))\n" ++ "      (= (q i64) (l.sdiv (i 2000000) d)) (= (p i64) (l.mul q d)) (= (r i64) (l.sub (i 2000000) p))\n" ++ "      (= (adj i64) (l.sar r (i 63))) (= (out i64) (l.add q adj)) (ret out)))\n" ++ "  (func kd_signed_keep ((a i64) (b i64)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((a i64) (b i64)) (= (q i64) (l.sdiv a b)) (ret q)))\n" ++ "  (func kd_mul_k ((x val (fix))) -> (i64) (attrs (effects) loop-opt)\n" ++ "    (block entry ((x val (fix))) (= (w i64) (l.val.bits x)) (= (u i64) (l.sar w (i 3)))\n" ++ "      (= (m1 i64) (l.mul u (i 248))) (= (m2 i64) (l.mul u (i 8828121960))) (= (r i64) (l.add m1 m2)) (ret r)))\n" ++ "  (func kd_seq_loops ((k i64)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((k i64)) (jump la (i 1)))\n" ++ "    (block la ((i i64)) (attrs loop-header) (= (ca b1) (l.eq k (i 0))) (br ca (la (i 0)) (lb i (i 0))))\n" ++ "    (block lb ((d i64) (z i64)) (attrs loop-header) (= (cb b1) (l.eq z (i 0))) (br cb (lb d (i 1)) done))\n" ++ "    (block done () (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n" ++ "  (func kd_both_pt_cmp ((x i64) (y i64)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((x i64) (y i64)) (= (c b1) (l.lt x y)) (= (cx b1) (l.eq x (i 0))) (br cx bx done))\n" ++ "    (block bx () (= (cy b1) (l.eq y (i 1))) (br cy by done))\n" ++ "    (block by () (br c bt done))\n" ++ "    (block bt () (= (q i64) (l.sdiv (i 10) x)) (ret q))\n" ++ "    (block done () (ret (i 0))))\n" ++ "  (func kd_self_rec ((a i64)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((a i64)) (= (c b1) (l.eq a (i 1))) (br c r0 d0))\n" ++ "    (block r0 () (= (rv i64) (call (sym kd_self_rec) (i 0))) (ret rv))\n" ++ "    (block d0 () (= (q i64) (l.sdiv (i 10) a)) (ret q)))\n" ++ "  (func kd_self_caller () -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry () (tailcall (sym kd_self_rec) (i 1))))\n" ++ "  (func kd_fix_mask_callee ((v val)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n" ++ "  (func kd_fix_mask_caller () -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry () (= (v val) (l.fix.word (i 9))) (tailcall (sym kd_fix_mask_callee) v)))\n" ++ "  (func kd_fix_nil_callee ((v val)) -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((v val)) (= (w i64) (l.val.bits v)) (= (d i64) (l.sub w (i 8))) (= (q i64) (l.sdiv (i 10) d)) (ret q)))\n" ++ "  (func kd_fix_nil_caller () -> (i64) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry () (= (v val) (l.fix.word (i 9)) (attr tag0 nil) (attr tag0 t)) (tailcall (sym kd_fix_nil_callee) v)))\n" ++ "  (func kd_mod_loop ((i val (fix)) (n val (fix)) (b val (fix))) -> (val) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((i val (fix)) (n val (fix)) (b val (fix))) (attrs loop-header)\n" ++ "      (= (iw i64) (l.val.bits i)) (= (nw i64) (l.val.bits n)) (= (c b1) (l.ge iw nw)) (br c done body))\n" ++ "    (block done () (ret b))\n" ++ "    (block body () (= (bw i64) (l.val.bits b)) (= (bu i64) (l.sar bw (i 3))) (= (q i64) (l.sdiv bu (i 10)))\n" ++ "      (= (q8 i64) (l.shl q (i 3))) (= (bv val) (l.fix.word q8) (attr tag0 t))\n" ++ "      (= (i2 i64) (l.add iw (i 8))) (= (iv val) (l.fix.word i2) (attr tag0 t)) (jump entry iv n bv)))\n" ++ "  (func kd_caller ((n val (fix))) -> (val) (attrs (effects div trap) loop-opt)\n" ++ "    (block entry ((n val (fix))) (= (z val) (h.const (i 0))) (= (b0 val) (h.const (i 1000)))\n" ++ "      (tailcall (sym kd_mod_loop) z n b0))))\n").
 
+%% True when function `nm` exists in `m` with exact `l.udiv` (`u`) and `l.sdiv` (`s`) counts.
+% local
+xa_air_opt_kd_st_div_ok(M, Nm, U, S) ->
+    ((not (M =:= nil orelse M =:= [])) andalso
+        (not al_null(xa_air_opt_licm_st_find_fn(M, Nm))) andalso
+        (xa_air_opt_loop_st_n(M, Nm, "l.udiv") =:= U) andalso
+        (xa_air_opt_loop_st_n(M, Nm, "l.sdiv") =:= S)).
+
+%% Runs the known-divisor AIR-L self-test suite.
 xa_air_opt_kd_selftest() ->
     Pr = xa_air_parse_str(xa_air_opt_kd_st_src()),
     PNz = xa_air_parse_str("(air-module bad (func f ((a i64) (b i64)) -> (i64) (block e ((a i64) (b i64)) (= (q i64) (l.udiv a b) (attr nz t)) (ret q))))"),
@@ -5609,42 +5618,6 @@ xa_air_opt_kd_selftest() ->
                 true -> [nil, nil];
                 false -> xa_air_verify_mod_opts(M, true)
             end,
-            FPos = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_pos_u32")
-            end,
-            FSgn = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_signed_keep")
-            end,
-            FMk = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_mul_k")
-            end,
-            FSeq = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_seq_loops")
-            end,
-            FPt = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_both_pt_cmp")
-            end,
-            FSr = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_self_rec")
-            end,
-            FFm = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_fix_mask_callee")
-            end,
-            FFn = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_fix_nil_callee")
-            end,
-            FMl = case (M =:= nil orelse M =:= []) of
-                true -> nil;
-                false -> xa_air_opt_licm_st_find_fn(M, "kd_mod_loop")
-            end,
             xa_air_opt_licm_st_fails(
                 [
                     xa_air_opt_licm_st_check(xa_air_err_p(PNz), "kd-parse-reject-nz"),
@@ -5653,85 +5626,58 @@ xa_air_opt_kd_selftest() ->
                     xa_air_opt_licm_st_check((not al_null(al_car(V0))), "kd-in-verify"),
                     xa_air_opt_licm_st_check((not al_null(al_car(V1))), "kd-out-verify"),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FPos) of
+                        case al_truthy(xa_air_opt_kd_st_div_ok(M, "kd_pos_u32", 1, 0)) of
                             true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_pos_u32", "l.udiv") =:= 1) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_pos_u32", "l.sdiv") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_pos_u32", "l.mul") =:= 0));
+                                (xa_air_opt_loop_st_n(M, "kd_pos_u32", "l.mul") =:= 0);
                             false -> nil
                         end,
                         "kd-pos-u32-div-and-rem-elided"
                     ),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FSgn) of
-                            true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_signed_keep", "l.sdiv") =:= 1) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_signed_keep", "l.udiv") =:= 0));
-                            false -> nil
-                        end,
+                        xa_air_opt_kd_st_div_ok(M, "kd_signed_keep", 0, 1),
                         "kd-signed-div-preserved"
                     ),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FMk) of
+                        case al_truthy(M) of
                             true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_mul_k", "l.sar") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_mul_k", "l.shl") =:= 1) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_mul_k", "l.mul") =:= 1));
+                                case al_truthy(xa_air_opt_licm_st_find_fn(M, "kd_mul_k")) of
+                                    true ->
+                                        ((xa_air_opt_loop_st_n(M, "kd_mul_k", "l.sar") =:= 0) andalso
+                                            (xa_air_opt_loop_st_n(M, "kd_mul_k", "l.shl") =:= 1) andalso
+                                            (xa_air_opt_loop_st_n(M, "kd_mul_k", "l.mul") =:= 1));
+                                    false -> nil
+                                end;
                             false -> nil
                         end,
                         "kd-mul-k-and-tag0-sar-elided"
                     ),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FSeq) of
-                            true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_seq_loops", "l.udiv") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_seq_loops", "l.sdiv") =:= 1));
-                            false -> nil
-                        end,
+                        xa_air_opt_kd_st_div_ok(M, "kd_seq_loops", 0, 1),
                         "kd-seq-loop-fwd-edge-sound"
                     ),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FPt) of
-                            true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_both_pt_cmp", "l.udiv") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_both_pt_cmp", "l.sdiv") =:= 1));
-                            false -> nil
-                        end,
+                        xa_air_opt_kd_st_div_ok(M, "kd_both_pt_cmp", 0, 1),
                         "kd-both-pt-cmp-orient-sound"
                     ),
+                    xa_air_opt_licm_st_check(xa_air_opt_kd_st_div_ok(M, "kd_self_rec", 0, 1), "kd-self-rec-call-sound"),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FSr) of
-                            true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_self_rec", "l.udiv") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_self_rec", "l.sdiv") =:= 1));
-                            false -> nil
-                        end,
-                        "kd-self-rec-call-sound"
-                    ),
-                    xa_air_opt_licm_st_check(
-                        case al_truthy(FFm) of
-                            true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_fix_mask_callee", "l.udiv") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_fix_mask_callee", "l.sdiv") =:= 1));
-                            false -> nil
-                        end,
+                        xa_air_opt_kd_st_div_ok(M, "kd_fix_mask_callee", 0, 1),
                         "kd-fix-word-untagged-mask-sound"
                     ),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FFn) of
-                            true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_fix_nil_callee", "l.udiv") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_fix_nil_callee", "l.sdiv") =:= 1));
-                            false -> nil
-                        end,
+                        xa_air_opt_kd_st_div_ok(M, "kd_fix_nil_callee", 0, 1),
                         "kd-fix-word-tag0-nil-sound"
                     ),
                     xa_air_opt_licm_st_check(
-                        case al_truthy(FMl) of
+                        case al_truthy(M) of
                             true ->
-                                ((xa_air_opt_loop_st_n(M, "kd_mod_loop", "l.umulh") >= 1) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_mod_loop", "l.mulh") =:= 0) andalso
-                                    (xa_air_opt_loop_st_n(M, "kd_mod_loop", "l.sdiv") =:= 0));
+                                case al_truthy(xa_air_opt_licm_st_find_fn(M, "kd_mod_loop")) of
+                                    true ->
+                                        ((xa_air_opt_loop_st_n(M, "kd_mod_loop", "l.umulh") >= 1) andalso
+                                            (xa_air_opt_loop_st_n(M, "kd_mod_loop", "l.mulh") =:= 0) andalso
+                                            (xa_air_opt_loop_st_n(M, "kd_mod_loop", "l.sdiv") =:= 0));
+                                    false -> nil
+                                end;
                             false -> nil
                         end,
                         "kd-mod-local-seed-umulh"
@@ -5745,15 +5691,13 @@ xa_air_opt_kd_selftest() ->
 %% Verifies loop-constant hoisting never substitutes an `i64` constant SSA var into `i32` `l.mul` or `i32` `l.lt`.
 % local
 xa_air_opt_kd_st_hoist_sub64_ok() ->
-    S1 = ("(air-module lh_sub64 (func f ((n i64) (x i32)) -> (i32) (attrs (effects div) loop-opt)" ++ " (block e ((n i64) (x i32)) (jump lp (i 0) x))" ++ " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))" ++ " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))" ++ "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2))" ++ " (block done () (ret a))))"),
+    S1 = ("(air-module lh_sub64 (func f ((n i64) (x i32)) -> (i32) (attrs (effects div) loop-opt)" ++ " (block e ((n i64) (x i32)) (jump lp (i 0) x))" ++ " (block lp ((i i64) (a i32)) (attrs loop-header) (= (c b1) (l.ge i n)) (br c done body))" ++ " (block body () (= (m i32) (l.mul a (i 4294967299))) (= (cm b1) (l.lt (i 100000) a))" ++ "  (= (m2 i32) (l.select cm m a)) (= (i2 i64) (l.add i (i 1))) (jump lp i2 m2)) (block done () (ret a))))"),
     P1 = xa_air_parse_str(S1),
     case al_truthy(xa_air_err_p(P1)) of
         true -> nil;
         false ->
             Fn0 = al_car(xa_air_mod_funcs(al_cdr(P1))),
-            Fn1 = xa_air_opt_l_hoist_imm64_fn(Fn0),
-            Fn2 = xa_be_a64_hoist_loop_consts(Fn0),
-            ((Fn1 =:= Fn0) andalso (Fn2 =:= Fn0))
+            ((xa_air_opt_l_hoist_imm64_fn(Fn0) =:= Fn0) andalso (xa_be_a64_hoist_loop_consts(Fn0) =:= Fn0))
     end.
 
 %% Alien semantics helpers
