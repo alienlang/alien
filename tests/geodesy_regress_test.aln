@@ -135,9 +135,23 @@
          (s 0.5) (e2 0.0066943799901413165))
     (and (f64= a (e/geo-atan2 1.0 2.0)) (f64= b (e/geo-arc-ratio-m s e2)))))
 
+;; Signed zero is preserved on atan(-0.0) and atan2(y, x) when negative finite y / positive finite x underflows to 0.
+(def- neg-zero? ((x f64)) -> bool
+  (and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)))
+
+;; C99 signed-zero regression for geo-atan and geo-atan2 across ellipsoid and geodesic kernels.
+(def atan2-signed-zero () -> bool
+  (and (neg-zero? (e/geo-atan2 -1.0e-320 1.0e300))
+       (neg-zero? (g/geo-atan2 -1.0e-320 1.0e300))
+       (neg-zero? (e/geo-atan2 -5.0e-324 1.0e10))
+       (neg-zero? (e/geo-atan2 -0.0 1.0))
+       (neg-zero? (e/geo-atan -0.0))
+       (not (neg-zero? (e/geo-atan2 1.0e-320 1.0e300)))
+       (not (neg-zero? (e/geo-atan 0.0)))))
+
 ;; Require every regression and expose each check separately for baseline replay.
 (def main () -> str
   (if (and (oblate-astroid) (legacy-bracket) (prolate-astroid) (prolate-poles) (prolate-near-symmetric) (webmerc-corners)
-           (polar-tm-strip) (template-selector) (template-nan) (template-single-eval))
+           (polar-tm-strip) (template-selector) (template-nan) (template-single-eval) (atan2-signed-zero))
     "GEODESY_REVIEW_OK ALL_TESTS_PASSED"
     (error "geodesy review regression failed")))
