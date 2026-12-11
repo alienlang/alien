@@ -448,9 +448,9 @@
           (got (crc32-slice ctab data (fx+ pos 4) (fx+ (fx+ pos 8) clen))))
       (fx= want got)))
 
-  ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while charging rem-work.
+  ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while pre-admitting memory and work.
   (def- png-scan-chunks ((ctab i64-vec) (data str) (n i64) (pos i64) (hdr PngTileHdr) (val-tail bool)
-                         (idat-st i64) (rev-idats (list (pair i64 i64))) (cnt i64)
+                         (mwb i64) (idat-st i64) (rev-idats (list (pair i64 i64))) (cnt i64)
                          (rw i64)) -> (res/Result PngTileHdr str)
     (cond
       ((fx>= pos n) (res/Err "tile: PNG missing IEND chunk"))
@@ -478,10 +478,12 @@
               (cond
                 ((fx= idat-st 2) (res/Err "tile: non-contiguous PNG IDAT chunks"))
                 ((fx>= cnt 16384) (res/Err "tile: PNG exceeds 16384 IDAT chunk limit"))
+                ((not (mtg/tile-png-work-mem-ok? (pngtilehdr-w hdr) (pngtilehdr-store-bpp hdr) (fx+ cnt 1) mwb))
+                 (res/Err "tile: working memory budget exceeded"))
                 ((and val-tail (fx< rw1 clen)) (res/Err "tile: work budget exceeded"))
                 ((and val-tail (not (png-crc-ok? ctab data pos clen))) (res/Err "tile: invalid PNG IDAT CRC"))
                 (t (let ((rw2 (if val-tail (fx- rw1 clen) rw1)))
-                     (png-scan-chunks ctab data n nxt hdr val-tail 1
+                     (png-scan-chunks ctab data n nxt hdr val-tail mwb 1
                                       (cons (cons off end) rev-idats) (fx+ cnt 1) rw2)))))
              ((string-eq-at data (fx+ pos 4) "PLTE")
               (cond
@@ -495,7 +497,7 @@
                 (t (let* ((pv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
                           (h1 (pngtilehdr-with-plte-n (pngtilehdr-with-plte (pngtilehdr-with-has-plte hdr t) pv)
                                                       (fx/ clen 3))))
-                     (png-scan-chunks ctab data n nxt h1 val-tail idat-st rev-idats cnt (fx- rw1 clen))))))
+                     (png-scan-chunks ctab data n nxt h1 val-tail mwb idat-st rev-idats cnt (fx- rw1 clen))))))
              ((string-eq-at data (fx+ pos 4) "tRNS")
               (let ((ct (pngtilehdr-ct hdr)))
                 (cond
@@ -506,14 +508,14 @@
                   ((fx> clen (pngtilehdr-plte-n hdr)) (res/Err "tile: PNG tRNS exceeds PLTE entries"))
                   ((fx< rw1 clen) (res/Err "tile: work budget exceeded"))
                   ((not (png-crc-ok? ctab data pos clen)) (res/Err "tile: invalid PNG tRNS CRC"))
-                  ((fx= clen 0) (png-scan-chunks ctab data n nxt hdr val-tail idat-st rev-idats cnt rw1))
+                  ((fx= clen 0) (png-scan-chunks ctab data n nxt hdr val-tail mwb idat-st rev-idats cnt rw1))
                   (t (let* ((tv (copy-str-u8 data off clen (u8-vec-make clen 0) 0))
                             (h1 (pngtilehdr-with-out-fmt
                                   (pngtilehdr-with-out-bpp
                                     (pngtilehdr-with-trns (pngtilehdr-with-has-trns hdr t) tv) 4) 'rgba8)))
-                       (png-scan-chunks ctab data n nxt h1 val-tail idat-st rev-idats cnt (fx- rw1 clen)))))))
+                       (png-scan-chunks ctab data n nxt h1 val-tail mwb idat-st rev-idats cnt (fx- rw1 clen)))))))
              (t (let ((nst (if (fx= idat-st 1) 2 idat-st)))
-                  (png-scan-chunks ctab data n nxt hdr val-tail nst rev-idats cnt rw1))))))))
+                  (png-scan-chunks ctab data n nxt hdr val-tail mwb nst rev-idats cnt rw1))))))))
 
   ;; Parses PNG header and validates streaming matrix (non-interlaced 8-bit Gray/RGB/Pal8/RGBA).
   (def- png-parse-tile-hdr ((data str) (n i64) (lim TileLimits)) -> (res/Result PngTileHdr str)
@@ -540,7 +542,8 @@
                          (ofmt (cond ((fx= ct 0) 'gray8) ((fx= ct 2) 'rgb8) ((fx= ct 3) 'rgb8) (t 'rgba8)))
                          (h0 (make-pngtilehdr w h ct sbpp obpp ofmt nil (u8-vec-make 0 0) 0 nil
                                               (u8-vec-make 0 0) nil 0 (fx- rw0 33))))
-                    (png-scan-chunks ctab data n 33 h0 (tilelimits-validate-tail lim) 0 nil 0 (fx- rw0 33))))))))))
+                    (png-scan-chunks ctab data n 33 h0 (tilelimits-validate-tail lim)
+                                     (tilelimits-max-working-bytes lim) 0 nil 0 (fx- rw0 33))))))))))
 
   ;; Validates every palette index in scanline buf[base..base+iw) is < plte-n.
   (def- check-pal-row ((buf &u8-vec) (base i64) (i i64) (iw i64) (pn i64)) -> bool
@@ -619,11 +622,36 @@
       (let ((sbpp (pngtilehdr-store-bpp hdr)))
         (copy-borrowed-u8 pp (fx+ cur-off (fx* rx sbpp)) dst doff 0 (fx* rw sbpp)))))
 
-  ;; Streams PNG scanlines for ROI [rx..rx+rw) x [ry..ry+rh), stopping at ry+rh unless validate-tail=t.
+  ;; Unfilters PNG scanline in place inside the 2-row ring pp (slot size rb+1; filter byte at cur-slot, data at cur-slot+1).
+  (def- unfilter-ring-inplace! ((pp !u8-vec) (cur-d i64) (prev-d i64) (ft i64) (has-prev bool)
+                                (bpp i64) (i i64) (rb i64)) -> !u8-vec
+    (if (or (fx>= i rb) (fx= ft 0) (and (fx= ft 2) (not has-prev)))
+      pp
+      (let* ((x (u8-vec-ref pp (fx+ cur-d i)))
+             (a (if (fx>= i bpp) (u8-vec-ref pp (fx+ cur-d (fx- i bpp))) 0))
+             (b (if has-prev (u8-vec-ref pp (fx+ prev-d i)) 0))
+             (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref pp (fx+ prev-d (fx- i bpp))) 0))
+             (p (cond
+                  ((fx= ft 1) a)
+                  ((fx= ft 2) b)
+                  ((fx= ft 3) (fxshr (fx+ a b) 1))
+                  (t (let* ((p0 (fx- (fx+ a b) c))
+                            (pa (let ((d (fx- p0 a))) (if (fx< d 0) (fx- 0 d) d)))
+                            (pb (let ((d (fx- p0 b))) (if (fx< d 0) (fx- 0 d) d)))
+                            (pc (let ((d (fx- p0 c))) (if (fx< d 0) (fx- 0 d) d))))
+                       (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
+                             ((fx<= pb pc) b)
+                             (t c)))))))
+        (unfilter-ring-inplace! (u8-vec-set pp (fx+ cur-d i) (fxand (fx+ x p) 255))
+                                cur-d prev-d ft has-prev bpp (fx+ i 1) rb))))
+
+  ;; Streams PNG scanlines into a 2-row in-place ring (exact 2*(rb+1) bytes, zero per-row allocation) for ROI decode.
   (def- png-region-loop ((zs ds/ZlibStream) (hdr PngTileHdr) (rx i64) (ry i64) (rw-px i64) (rh i64)
                          (stop-y i64) (val-tail bool) (y i64) (fill i64) (rb i64) (rw i64)
-                         (raw !u8-vec) (pp !u8-vec) (dst !u8-vec)) -> (res/Result u8-vec str)
-    (let ((need (fx+ 1 rb)))
+                         (pp !u8-vec) (dst !u8-vec)) -> (res/Result u8-vec str)
+    (let* ((need (fx+ 1 rb))
+           (cur-slot (if (fx= (fxand y 1) 0) 0 need))
+           (prev-slot (if (fx= (fxand y 1) 0) need 0)))
       (cond
         ((fx>= y stop-y)
          (if val-tail
@@ -644,29 +672,29 @@
              (cond
                ((fx= code -1) (res/Err (ds/zlibstep-err-msg st)))
                ((fx< rw1 0) (res/Err "tile: work budget exceeded"))
-               (t (let* (((raw1 !u8-vec) (if (fx> prod 0) (copy-str-into-u8 (ds/zlibstep-bytes st) prod raw fill) raw))
+               (t (let* (((pp1 !u8-vec) (if (fx> prod 0) (copy-str-into-u8 (ds/zlibstep-bytes st) prod pp (fx+ cur-slot fill)) pp))
                          (fill1 (fx+ fill prod)))
                     (if (and (fx= code 1) (fx< fill1 need))
                       (res/Err "tile: truncated PNG scanline data")
-                      (png-region-loop zs1 hdr rx ry rw-px rh stop-y val-tail y fill1 rb rw1 raw1 pp dst))))))))
+                      (png-region-loop zs1 hdr rx ry rw-px rh stop-y val-tail y fill1 rb rw1 pp1 dst))))))))
         ((fx< rw rb) (res/Err "tile: work budget exceeded"))
-        (t (let ((ft (u8-vec-ref raw 0)))
+        (t (let ((ft (u8-vec-ref pp cur-slot)))
              (if (or (fx< ft 0) (fx> ft 4))
                (res/Err "tile: invalid PNG filter byte")
                (let* ((rw2 (fx- rw rb))
-                      (cur-off (if (fx= (fxand y 1) 0) 0 rb))
-                      (prev-off (if (fx= (fxand y 1) 0) rb 0))
-                      ((pp1 !u8-vec) (pu/unfilter-u8-to-u8! (freeze-u8 raw) 0 pp cur-off prev-off (fx> y 0) rb (pngtilehdr-store-bpp hdr))))
+                      (cur-d (fx+ cur-slot 1))
+                      (prev-d (fx+ prev-slot 1))
+                      ((pp1 !u8-vec) (unfilter-ring-inplace! pp cur-d prev-d ft (fx> y 0)
+                                                             (pngtilehdr-store-bpp hdr) 0 rb)))
                  (if (and (fx= (pngtilehdr-ct hdr) 3)
-                          (not (check-pal-row pp1 cur-off 0 (pngtilehdr-w hdr) (pngtilehdr-plte-n hdr))))
+                          (not (check-pal-row pp1 cur-d 0 (pngtilehdr-w hdr) (pngtilehdr-plte-n hdr))))
                    (res/Err "tile: PNG palette index out of range")
                    (let (((dst1 !u8-vec)
                           (if (and (fx>= y ry) (fx< y (fx+ ry rh)))
                             (let ((doff (fx* (fx- y ry) (fx* rw-px (pngtilehdr-out-bpp hdr)))))
-                              (png-copy-roi-row pp1 cur-off hdr rx rw-px dst doff))
+                              (png-copy-roi-row pp1 cur-d hdr rx rw-px dst doff))
                             dst)))
-                     (png-region-loop zs hdr rx ry rw-px rh stop-y val-tail (fx+ y 1) 0 rb rw2
-                                      (u8-vec-make need 0) pp1 dst1))))))))))
+                     (png-region-loop zs hdr rx ry rw-px rh stop-y val-tail (fx+ y 1) 0 rb rw2 pp1 dst1))))))))))
 
   ;; Decodes a PNG ROI into a packed mf/Frame under TileLimits.
   (def- decode-png-region ((data str) (n i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
@@ -696,20 +724,22 @@
                              (stop-y (if val-tail ih (fx+ ry rh)))
                              (out-nb (fx* (fx* rw-px rh) obpp)))
                         (match (png-region-loop zs hdr rx ry rw-px rh stop-y val-tail 0 0 rb (cdr zr)
-                                                (u8-vec-make (fx+ 1 rb) 0) (u8-vec-make (fx* 2 rb) 0)
+                                                (u8-vec-make (fx* 2 (fx+ 1 rb)) 0)
                                                 (u8-vec-make out-nb 0))
                           ((res/Err e) (res/Err e))
                           ((res/Ok pix)
                            (mf/frame-make-packed rw-px rh (pngtilehdr-out-fmt hdr) pix
                                                  (mf/frame-limits rw-px rh (fx* rw-px rh) out-nb)))))))))))))))
 
-  ;; Streams PNG scanlines into horizontal strips of height <= strip-h, folding each strip via fold.
+  ;; Streams PNG scanlines into horizontal strips of height <= strip-h using a 2*(rb+1) in-place ring.
   (def- (png-strips-loop a) ((zs ds/ZlibStream) (hdr PngTileHdr) (strip-h i64) (val-tail bool)
                              (y i64) (fill i64) (sy i64) (cur-sh i64) (rb i64) (rw i64)
-                             (raw !u8-vec) (pp !u8-vec) (sbuf !u8-vec) (acc a)
+                             (pp !u8-vec) (sbuf !u8-vec) (acc a)
                              (fold (fn (a i64 mf/Frame) a))) -> (res/Result a str)
-    (let ((ih (pngtilehdr-h hdr)) (iw (pngtilehdr-w hdr)) (obpp (pngtilehdr-out-bpp hdr))
-          (need (fx+ 1 rb)))
+    (let* ((ih (pngtilehdr-h hdr)) (iw (pngtilehdr-w hdr)) (obpp (pngtilehdr-out-bpp hdr))
+           (need (fx+ 1 rb))
+           (cur-slot (if (fx= (fxand y 1) 0) 0 need))
+           (prev-slot (if (fx= (fxand y 1) 0) need 0)))
       (cond
         ((fx>= y ih)
          (if val-tail
@@ -730,24 +760,25 @@
              (cond
                ((fx= code -1) (res/Err (ds/zlibstep-err-msg st)))
                ((fx< rw1 0) (res/Err "tile: work budget exceeded"))
-               (t (let* (((raw1 !u8-vec) (if (fx> prod 0) (copy-str-into-u8 (ds/zlibstep-bytes st) prod raw fill) raw))
+               (t (let* (((pp1 !u8-vec) (if (fx> prod 0) (copy-str-into-u8 (ds/zlibstep-bytes st) prod pp (fx+ cur-slot fill)) pp))
                          (fill1 (fx+ fill prod)))
                     (if (and (fx= code 1) (fx< fill1 need))
                       (res/Err "tile: truncated PNG scanline data")
-                      (png-strips-loop zs1 hdr strip-h val-tail y fill1 sy cur-sh rb rw1 raw1 pp sbuf acc fold))))))))
+                      (png-strips-loop zs1 hdr strip-h val-tail y fill1 sy cur-sh rb rw1 pp1 sbuf acc fold))))))))
         ((fx< rw rb) (res/Err "tile: work budget exceeded"))
-        (t (let ((ft (u8-vec-ref raw 0)))
+        (t (let ((ft (u8-vec-ref pp cur-slot)))
              (if (or (fx< ft 0) (fx> ft 4))
                (res/Err "tile: invalid PNG filter byte")
                (let* ((rw2 (fx- rw rb))
-                      (cur-off (if (fx= (fxand y 1) 0) 0 rb))
-                      (prev-off (if (fx= (fxand y 1) 0) rb 0))
-                      ((pp1 !u8-vec) (pu/unfilter-u8-to-u8! (freeze-u8 raw) 0 pp cur-off prev-off (fx> y 0) rb (pngtilehdr-store-bpp hdr))))
+                      (cur-d (fx+ cur-slot 1))
+                      (prev-d (fx+ prev-slot 1))
+                      ((pp1 !u8-vec) (unfilter-ring-inplace! pp cur-d prev-d ft (fx> y 0)
+                                                             (pngtilehdr-store-bpp hdr) 0 rb)))
                  (if (and (fx= (pngtilehdr-ct hdr) 3)
-                          (not (check-pal-row pp1 cur-off 0 iw (pngtilehdr-plte-n hdr))))
+                          (not (check-pal-row pp1 cur-d 0 iw (pngtilehdr-plte-n hdr))))
                    (res/Err "tile: PNG palette index out of range")
                    (let* ((doff (fx* (fx- y sy) (fx* iw obpp)))
-                          ((sbuf1 !u8-vec) (png-copy-roi-row pp1 cur-off hdr 0 iw sbuf doff))
+                          ((sbuf1 !u8-vec) (png-copy-roi-row pp1 cur-d hdr 0 iw sbuf doff))
                           (ny (fx+ y 1)))
                      (if (fx= (fx- ny sy) cur-sh)
                        (let ((snb (fx* (fx* iw cur-sh) obpp)))
@@ -758,10 +789,8 @@
                             (let* ((acc1 (funcall fold acc sy fr-out))
                                    (nsh (if (fx< ny ih) (mtg/strip-height-for ih ny strip-h) 0))
                                    ((nsbuf !u8-vec) (u8-vec-make (fx* (fx* iw nsh) obpp) 0)))
-                              (png-strips-loop zs hdr strip-h val-tail ny 0 ny nsh rb rw2
-                                               (u8-vec-make need 0) pp1 nsbuf acc1 fold)))))
-                       (png-strips-loop zs hdr strip-h val-tail ny 0 sy cur-sh rb rw2
-                                        (u8-vec-make need 0) pp1 sbuf1 acc fold)))))))))))
+                              (png-strips-loop zs hdr strip-h val-tail ny 0 ny nsh rb rw2 pp1 nsbuf acc1 fold)))))
+                       (png-strips-loop zs hdr strip-h val-tail ny 0 sy cur-sh rb rw2 pp1 sbuf1 acc fold)))))))))))
 
   ;; Streams a PNG image into strips of height <= strip-h under TileLimits.
   (def- (decode-png-strips a) ((data str) (n i64) (strip-h i64) (lim TileLimits) (init a)
@@ -788,7 +817,7 @@
                     (if (fx= (ds/zlibstep-status st0) -1)
                       (res/Err (ds/zlibstep-err-msg st0))
                       (png-strips-loop zs hdr strip-h (tilelimits-validate-tail lim) 0 0 0 sh0 rb (cdr zr)
-                                       (u8-vec-make (fx+ 1 rb) 0) (u8-vec-make (fx* 2 rb) 0)
+                                       (u8-vec-make (fx* 2 (fx+ 1 rb)) 0)
                                        (u8-vec-make (fx* (fx* iw sh0) obpp) 0) init fold)))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -938,6 +967,7 @@
     (cond
       ((not (fx= pmk 0))
        (cond
+         ((fx= pmk 216) (res/Err "tile: unexpected SOI after JPEG scan"))
          ((fx= pmk 217) (res/Ok rw))
          ((fx= pmk 218) (res/Err "tile: multi-scan JPEG unsupported in streaming mode"))
          ((or (and (fx>= pmk 208) (fx<= pmk 215)) (fx= pmk 1))
