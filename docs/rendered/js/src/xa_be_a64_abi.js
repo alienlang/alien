@@ -418,7 +418,10 @@ function xaBeA64RtNogcP(rtName) {
             al_equal(rtName, "rt_b_string_eq_at") ||
             (
               al_equal(rtName, "rt_b_bytes_u32_at") ||
-              (al_equal(rtName, "rt_val_to_raw_i64") || al_equal(rtName, "rt_w1d_in_nursery"))
+              (
+                al_equal(rtName, "rt_val_to_raw_i64") ||
+                (al_equal(rtName, "rt_w1d_in_nursery") || al_equal(rtName, "rt_ffi_memcpy_raw"))
+              )
             )
           )
         );

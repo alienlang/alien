@@ -349,7 +349,7 @@ func xaAirRtPalCoreOpenFlags() any {
 				alSym("impl"),
 				[]any{alSym("static"), []any{alSym("ret")}},
 				[]any{
-					alSym("x86-64-linux"),
+					alSym("x86-64"),
 					[]any{
 						alSym("let*"),
 						[]any{

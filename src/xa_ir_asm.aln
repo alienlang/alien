@@ -851,16 +851,27 @@
     (label ".Lrt_sse42_noavx_key")
     (ascii "ALIEN_NO_AVX2=")))
 
-;; Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + AVX2 for C-hosted `--out-obj`/`--lib` binaries
-;; that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_avx2_fma` when AVX2+FMA+YMM are active. Keeps rbx.
+;; Emit `rt_x64_detect_avx2_fma()`: probe CPUID + OSXSAVE + XGETBV(0) + F16C + AVX2 for C-hosted `--out-obj`/`--lib`
+;; binaries that skip static-ELF `m4b_detect_cpu_features`, storing 1 into `rt_has_f16c` and `rt_has_avx2_fma` when
+;; active. Preserves rbx.
 (def xa-rt-x64-detect-avx2-onto (acc)
   (xa-asm acc
     (label "rt_x64_detect_avx2_fma")
     (push 3)
     (mov-ri 0 0) (cpuid)
-    (cmp-ri 0 7) (jcc "b" ".Lrt_det_avx2_done")
+    (mov-rr 8 0)
+    (cmp-ri 8 1) (jcc "b" ".Lrt_det_avx2_done")
     (mov-ri 0 1) (cpuid)
-    (and-ri 1 402657280) (cmp-ri 1 402657280) (jcc "ne" ".Lrt_det_avx2_done")
+    (mov-rr 9 1)
+    (mov-rr 10 9)
+    (and-ri 10 939524096) (cmp-ri 10 939524096) (jcc "ne" ".Lrt_det_chk_avx2")
+    (xor-rr 1 1) (xgetbv)
+    (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
+    (mov-ri 0 1) (mov-ripr "rt_has_f16c" 0)
+    (label ".Lrt_det_chk_avx2")
+    (cmp-ri 8 7) (jcc "b" ".Lrt_det_avx2_done")
+    (mov-rr 10 9)
+    (and-ri 10 402657280) (cmp-ri 10 402657280) (jcc "ne" ".Lrt_det_avx2_done")
     (xor-rr 1 1) (xgetbv)
     (and-ri 0 6) (cmp-ri 0 6) (jcc "ne" ".Lrt_det_avx2_done")
     (mov-ri 0 7) (xor-rr 1 1) (cpuid)

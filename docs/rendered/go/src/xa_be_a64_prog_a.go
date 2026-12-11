@@ -417,7 +417,18 @@ func xaBeA64RtDataHwTailOpts(tgtDesc any, minos any, shaniP any) any {
 			[]any{alSym("lbl"), "rt_has_sha_ni"},
 			[]any{alSym("u64"), func() any { if alTruthy(appleP) { return 1 }; return 0 }()},
 			[]any{alSym("lbl"), "rt_has_sse42"},
-			[]any{alSym("u64"), func() any { if alTruthy(crc32P) { return 1 }; return 2 }()},
+			[]any{
+				alSym("u64"),
+				func() any {
+					if alTruthy(crc32P) {
+						return 1
+					} else if ((!(tgtDesc == nil)) && alTruthy(xaTgtLinuxKernelP(tgtDesc))) {
+						return 0
+					} else {
+						return 2
+					}
+				}(),
+			},
 		},
 		xaAppendFast(
 			func() any {

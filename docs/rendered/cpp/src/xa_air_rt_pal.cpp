@@ -653,7 +653,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         al_sym("impl"),
         sexp(al_sym("static"), sexp(al_sym("ret"))),
         sexp(
-          al_sym("x86-64-linux"),
+          al_sym("x86-64"),
           sexp(
             al_sym("let*"),
             sexp(

@@ -1,0 +1,174 @@
+#!/usr/bin/env alien-run
+;;; p9_a64_lib_simd_ffi_test.aln -- Verify AArch64 --lib media/CRC32C HW probe & 64B NEON FFI memcpy.
+;;; Checks:
+;;;   1. aarch64-linux-android & aarch64-linux --lib emit getauxval(16) + getenv probes in rt_w1f_media_hw_flags
+;;;      and rt_crc32c_raw (fixing envp==NULL fallback that disabled NEON R4/R5 & HW CRC32 in --lib mode).
+;;;   2. aarch64-linux-android, aarch64-linux & aarch64-apple-darwin --lib emit 64B NEON ldp/stp q0..q3 loops
+;;;      in rt_ffi_memcpy_raw and route rt_ffi_read_bytes / rt_ffi_read_f64_vec / rt_ffi_read_i64_vec through it.
+;;;   3. Live QEMU AArch64 execution of ffi-read-bytes, ffi-write-bytes, ffi-read-str, ffi-read-f64-vec,
+;;;      ffi-write-f64-vec, ffi-read-i64-vec, and ffi-write-i64-vec across 0..4097 bytes (aligned + unaligned)
+;;;      matches native x86-64 bit-for-bit.
+
+(import sh :as sh)
+
+;; Print one pass/fail check line and return 0 on pass or 1 on failure.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " msg)) 0)
+    (progn (print (cat "[FAIL] " msg)) 1)))
+
+;; Execute argv and return stdout, raising on non-zero exit status.
+(def- must-exec ((argv (list str)) (label str)) -> str (!io !exec)
+  (let ((res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0)
+      (at res 1)
+      (error (cat label " failed (rc=" (str (at res 0)) "): " (at res 2) " | " (at res 1))))))
+
+;; Return true when needle occurs anywhere inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Build a --lib C-ABI source exercising media HW flags, CRC32C, and FFI buffer reads/writes.
+(def- lib-probe-src () -> str
+  (cat
+    "(def test-media-r4 ((n i64)) -> i64\n"
+    "  (let ((c (u8-vec-fill (u8-vec-make n 0) 0 n 17)))\n"
+    "    (+ (crc32-ieee-u8-vec 0 c 0 n)\n"
+    "       (crc32c-u8-vec 0 c 0 n)\n"
+    "       (adler32-update 1 c 0 n))))\n"
+    "(def test-ffi-copy ((src int) (dst int) (n i64)) -> i64 !ffi\n"
+    "  (let* ((v (ffi-read-bytes src n))\n"
+    "         (w (ffi-write-bytes dst n v))\n"
+    "         (s (ffi-read-str src n))\n"
+    "         (fv (ffi-read-f64-vec src 16))\n"
+    "         (iv (ffi-read-i64-vec src 16)))\n"
+    "    (+ w (string-length s) (u8-vec-ref v 0) (f64-vec-len fv) (i64-vec-len iv))))\n"
+    "(export-c \"test_media_r4\" test-media-r4 ((n i32)) -> i64)\n"
+    "(export-c \"test_ffi_copy\" test-ffi-copy ((src c-ptr) (dst c-ptr) (n i32)) -> i64)\n"))
+
+;; Build a standalone source exercising 64B NEON FFI memcpy across 0..4097 bytes (aligned + unaligned) and vectors.
+(def- live-ffi-src () -> str
+  (cat
+    "(def- fill-pat! ((p int) (n i64) (i i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) 0\n"
+    "    (progn (ffi-write-u8 p i (fxand (fx+ (fx* i 37) 13) 255))\n"
+    "           (fill-pat! p n (fx+ i 1)))))\n"
+    "(def- hash-u8v ((v u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-u8v v (fx+ i 1) n (fxand (fx+ (fx* h 131) (u8-vec-ref v i)) 1073741823))))\n"
+    "(def- hash-ptr ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) h\n"
+    "    (hash-ptr p (fx+ i 1) n (fxand (fx+ (fx* h 131) (ffi-read-u8 p i)) 1073741823))))\n"
+    "(def- test-one-len ((sbuf int) (dbuf int) (off i64) (n i64)) -> i64 !ffi\n"
+    "  (let* ((sp (+ sbuf off))\n"
+    "         (dp (+ dbuf (fxand (fx+ off 3) 15)))\n"
+    "         (_ (fill-pat! sp n 0))\n"
+    "         (v (ffi-read-bytes sp n))\n"
+    "         (w (ffi-write-bytes dp n v))\n"
+    "         (st (ffi-read-str sp n))\n"
+    "         (h1 (hash-u8v v 0 n 17))\n"
+    "         (h2 (hash-ptr dp 0 n 17)))\n"
+    "    (if (and (fx= w n) (fx= (string-length st) n) (fx= h1 h2))\n"
+    "      (fxand (fx+ h1 (fx+ (crc32-ieee-u8-vec 0 v 0 n) (crc32c-u8-vec 0 v 0 n))) 1073741823)\n"
+    "      -1)))\n"
+    "(def- run-lens ((sbuf int) (dbuf int) (lens (list i64)) (off i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (null lens) acc\n"
+    "    (let ((r (test-one-len sbuf dbuf off (car lens))))\n"
+    "      (if (fx< r 0) -1\n"
+    "        (run-lens sbuf dbuf (cdr lens) (fxand (fx+ off 5) 15) (fxand (fx+ (fx* acc 33) r) 1073741823))))))\n"
+    "(def- test-vecs ((sbuf int) (dbuf int) (n i64)) -> i64 !ffi\n"
+    "  (let* ((_ (fill-pat! sbuf (fx* n 8) 0))\n"
+    "         (iv (ffi-read-i64-vec sbuf n))\n"
+    "         (wi (ffi-write-i64-vec dbuf n iv))\n"
+    "         (iv2 (ffi-read-i64-vec dbuf n))\n"
+    "         (fv (ffi-read-f64-vec sbuf n))\n"
+    "         (wf (ffi-write-f64-vec dbuf n fv))\n"
+    "         (fv2 (ffi-read-f64-vec dbuf n)))\n"
+    "    (if (and (fx= wi n) (fx= wf n) (equal iv iv2) (equal fv fv2))\n"
+    "      (fx+ (i64-vec-len iv2) (f64-vec-len fv2))\n"
+    "      -1)))\n"
+    "(def main () -> i64 (!ffi !io)\n"
+    "  (let* ((sbuf (ffi-alloc-buf 8192))\n"
+    "         (dbuf (ffi-alloc-buf 8192))\n"
+    "         (lens (list 0 1 2 3 4 7 8 15 16 17 31 32 33 63 64 65 66 95 127 128 129 255 256 257 1025 4097))\n"
+    "         (h (run-lens sbuf dbuf lens 0 0))\n"
+    "         (v (test-vecs sbuf dbuf 131))\n"
+    "         (_ (ffi-free-buf sbuf 8192))\n"
+    "         (_ (ffi-free-buf dbuf 8192)))\n"
+    "    (progn (print (cat \"FFI_NEON=\" (str h) \" VEC=\" (str v))) 0)))\n"))
+
+;; Compile --lib object for tgt and verify HW probe and 64B NEON FFI memcpy disassembly.
+(def- check-lib-disasm ((alien-bin str) (objdump str) (dir str) (tgt str) (expect-auxval bool)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join dir "lib_probe.aln"))
+         (obj (sh/path-join dir (cat "lib_" tgt ".o")))
+         (_ (must-exec (list alien-bin "-O2" "--target" tgt "--out-obj" obj
+                             "--lib" "--strict-types" "--strict-c-abi" "--file" src)
+              (cat "compile --lib " tgt)))
+         (dis-hw (if expect-auxval
+                   (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_w1f_media_hw_flags,rt_crc32c_raw" obj)
+                     (cat "objdump hw " tgt))
+                   (must-exec (list objdump "-d" "-r" obj) (cat "objdump all " tgt))))
+         (dis-mc (if expect-auxval
+                   (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_ffi_memcpy_raw,rt_ffi_read_bytes" obj)
+                     (cat "objdump mc " tgt))
+                   dis-hw))
+         (f0 (if expect-auxval
+               (fx+ (check (and (has-sub dis-hw "getauxval") (has-sub dis-hw "getenv"))
+                      (cat tgt " --lib rt_w1f_media_hw_flags/rt_crc32c_raw call getauxval+getenv"))
+                    (check (and (has-sub dis-hw "tbnz\tw0, #0x1") (has-sub dis-hw "tbnz\tw0, #0x4")
+                                (has-sub dis-hw "tbnz\tw0, #0x7"))
+                      (cat tgt " --lib probes ASIMD (bit 1), PMULL (bit 4), and CRC32 (bit 7)")))
+               (check (not (has-sub dis-hw "getauxval"))
+                 (cat tgt " --lib Mach-O uses static Apple HW baseline without getauxval"))))
+         (f1 (check (and (has-sub dis-mc "ldp\tq0, q1") (has-sub dis-mc "ldp\tq2, q3")
+                         (has-sub dis-mc "stp\tq0, q1") (has-sub dis-mc "stp\tq2, q3"))
+               (cat tgt " --lib rt_ffi_memcpy_raw emits 64B NEON ldp/stp q0..q3 loop")))
+         (f2 (if expect-auxval
+               (check (has-sub dis-mc "<rt_ffi_memcpy_raw>")
+                 (cat tgt " --lib rt_ffi_read_bytes delegates to 64B NEON rt_ffi_memcpy_raw"))
+               0)))
+    (fx+ f0 (fx+ f1 f2))))
+
+;; Compile x86-64-linux-android --lib object and verify rt_pal_init_fsgsbase invokes rt_x64_detect_avx2_fma (AVX2+F16C).
+(def- check-x64-android-lib ((alien-bin str) (objdump str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join dir "lib_probe.aln"))
+         (obj (sh/path-join dir "lib_x64_android.o"))
+         (_ (must-exec (list alien-bin "-O2" "--target" "x86-64-linux-android" "--out-obj" obj
+                             "--lib" "--strict-types" "--strict-c-abi" "--file" src)
+              "compile --lib x86-64-linux-android"))
+         (dis (must-exec (list objdump "-d" "-r" "--disassemble-symbols=rt_pal_init_fsgsbase,rt_x64_detect_avx2_fma" obj)
+                "objdump x64 android")))
+    (fx+ (check (and (has-sub dis "getenv") (has-sub dis "rt_x64_detect_avx2_fma"))
+           "x86-64-linux-android --lib rt_pal_init_fsgsbase probes env and calls rt_x64_detect_avx2_fma")
+         (check (and (has-sub dis "cpuid") (has-sub dis "xgetbv") (has-sub dis "0x38000000"))
+           "x86-64-linux-android --lib rt_x64_detect_avx2_fma probes both F16C (0x38000000) and AVX2+FMA"))))
+
+;; Run all AArch64 --lib media/CRC32C HW probe & 64B NEON FFI memcpy checks.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien-bin "./build/alien")
+         (objdump "/opt/llvm/bin/llvm-objdump")
+         (rc
+           (sh/with-temp-dir "p9_a64_lib_simd"
+             (lambda (dir)
+               (let* ((_ (write-file (sh/path-join dir "lib_probe.aln") (lib-probe-src)))
+                      (_ (write-file (sh/path-join dir "live_ffi.aln") (live-ffi-src)))
+                      (f0 (check-lib-disasm alien-bin objdump dir "aarch64-linux-android" t))
+                      (f1 (check-lib-disasm alien-bin objdump dir "aarch64-linux" t))
+                      (f2 (check-lib-disasm alien-bin objdump dir "aarch64-apple-darwin" nil))
+                      (f2b (check-x64-android-lib alien-bin objdump dir))
+                      (x64-bin (sh/path-join dir "live_x64"))
+                      (a64-bin (sh/path-join dir "live_a64"))
+                      (_ (must-exec (list alien-bin "-O2" "--file" (sh/path-join dir "live_ffi.aln") "--out-elf" x64-bin)
+                           "compile live_x64"))
+                      (_ (must-exec (list alien-bin "-O2" "--target" "aarch64-linux" "--file" (sh/path-join dir "live_ffi.aln") "--out-elf" a64-bin)
+                           "compile live_a64"))
+                      (out-x64 (must-exec (list x64-bin "--call" "main") "run live_x64"))
+                      (out-a64 (must-exec (list "qemu-aarch64" a64-bin "--call" "main") "run live_a64"))
+                      (f3 (check (and (has-sub out-x64 "FFI_NEON=") (has-sub out-x64 "VEC=262")
+                                      (not (has-sub out-x64 "FFI_NEON=-1"))
+                                      (equal out-x64 out-a64))
+                            (cat "QEMU AArch64 64B NEON FFI memcpy (0..4097B unaligned + f64/i64 vecs) == x86-64: " out-a64))))
+                 (fx+ (fx+ f0 f1) (fx+ (fx+ f2 f2b) f3)))))))
+    (if (fx= rc 0)
+      (progn (print "=== p9_a64_lib_simd_ffi_test: PASS (0 failures) ===") 0)
+      (progn (print (cat "=== p9_a64_lib_simd_ffi_test: FAIL (" (str rc) " failures) ===")) 1))))
