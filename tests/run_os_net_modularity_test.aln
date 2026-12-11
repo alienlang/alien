@@ -196,6 +196,14 @@
       "os_net_flow" "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
       "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
       "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))
+    ("T2-native-tls-http"
+     "examples/alien_os/net/net_t2_native_tls_http.aln"
+     "tests/fixtures/os_net_closures/t2_native_tls_http.txt"
+     ("os_net_tls_host" "os_net_host_*" "os_net_dns_sec" "os_net_dns*" "dns"
+      "os_net_ws*" "os_net_alnr*" "os_net_entropy_host" "os_net_wasm*" "os_net_mock"
+      "os_net_flow*" "os_net_wl*" "os_net_wpa3" "os_net_wland" "os_net_wlan_drv"
+      "os_net_ble*" "os_net_wpan*" "os_net_wwan*"
+      "web.*" "web/*" "browser.*" "browser/*" "touch*" "raster*"))
     ("T2-quic-h3"
      "examples/alien_os/net/net_t2_quic_h3.aln"
      "tests/fixtures/os_net_closures/t2_quic_h3.txt"
