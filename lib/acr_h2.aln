@@ -1026,26 +1026,23 @@
   ;; Open a new client stream: refuse past max-streams (counting reset streams whose handlers still
   ;; run), reject malformed headers, and dispatch at once when the request carries no body.
   (def- (srv-on-new-stream !e) ((ss H2SrvState) (sid i64) (pairs (list (pair str str))) (es bool)
-                                (handler (fn (H2ReqMap) H2RespMap !e))) -> H2SrvState (!io !actors !e)
+                                (handler (fn (H2ReqMap) H2RespMap !e))) -> (? H2SrvState) (!io !actors !e)
     (let* ((ss (srv-await-slot ss 100))
            (ph (parse-header-block pairs 0))
            (writer (h2srvstate-writer ss)))
       (cond
         ((fx>= (len (h2srvstate-active ss)) (h2srvstate-max-streams ss))
-         (send writer (H2WCancelAndReset sid 7))
-         ss)
+         (srv-reset-stream-checked ss sid 7))
         ((not (equal (h2parsedheaders-err ph) ""))
-         (send writer (H2WCancelAndReset sid 1))
-         ss)
+         (srv-reset-stream-checked ss sid 1))
         ((fx> (h2parsedheaders-clen ph) (h2srvstate-max-body ss))
-         (send writer (H2WCancelAndReset sid 8))
-         ss)
+         (srv-reset-stream-checked ss sid 8))
         (t
          (send writer (H2WOpenStream sid))
          (let ((ss1 (h2srvstate-with-active ss (active-set (h2srvstate-active ss) sid 1))))
            (cond
              ((and es (fx> (h2parsedheaders-clen ph) 0))
-              (srv-reset-stream ss1 sid 1))
+              (srv-reset-stream-checked ss1 sid 1))
              (es
               (srv-dispatch ss1 sid (h2parsedheaders-method ph) (h2parsedheaders-path ph)
                 (h2parsedheaders-scheme ph) (h2parsedheaders-authority ph)
@@ -1060,14 +1057,14 @@
   ;; Handle trailing HEADERS on an open server stream: it must carry END_STREAM, hold no
   ;; pseudo-headers, and satisfy content-length; trailers are delivered apart from the headers.
   (def- (srv-on-trailers !e) ((ss H2SrvState) (sid i64) (pairs (list (pair str str))) (es bool)
-                              (handler (fn (H2ReqMap) H2RespMap !e))) -> H2SrvState (!io !actors !e)
+                              (handler (fn (H2ReqMap) H2RespMap !e))) -> (? H2SrvState) (!io !actors !e)
     (let ((st (get (h2srvstate-streams ss) sid))
           (ph (parse-header-block pairs 2)))
       (cond
         ((or (not es) (not (equal (h2parsedheaders-err ph) "")))
-         (srv-reset-stream ss sid 1))
+         (srv-reset-stream-checked ss sid 1))
         ((and (fx>= (h2srvstream-clen st) 0) (not (fx= (h2srvstream-clen st) (h2srvstream-recv-bytes st))))
-         (srv-reset-stream ss sid 1))
+         (srv-reset-stream-checked ss sid 1))
         (t
          (srv-dispatch ss sid (h2srvstream-method st) (h2srvstream-path st) (h2srvstream-scheme st)
            (h2srvstream-authority st) (h2srvstream-headers st) (h2parsedheaders-headers ph)
@@ -1141,7 +1138,7 @@
           (if upd-c (send writer (H2WSendRaw (acr-h2-frame-window-update 0 ccons1))) nil)
           (cond
             ((srv-idle-p ss1 sid) (srv-goaway ss1 1 "DATA on idle stream"))
-            ((not (has (h2srvstate-streams ss1) sid)) (srv-reset-stream ss1 sid 5))
+            ((not (has (h2srvstate-streams ss1) sid)) (srv-reset-stream-checked ss1 sid 5))
             (t
              (let* ((st (get (h2srvstate-streams ss1) sid))
                     (data (hp/strip-data-padding flags payload))
@@ -1154,10 +1151,10 @@
                                (h2srvstream-body-chunks st)
                                (cons data (h2srvstream-body-chunks st)))))
                (cond
-                 ((fx> flen (h2srvstream-recv-win st)) (srv-reset-stream ss1 sid 3))
-                 ((fx> nbytes (h2srvstate-max-body ss1)) (srv-reset-stream ss1 sid 8))
-                 ((and (fx>= clen 0) (fx> nbytes clen)) (srv-reset-stream ss1 sid 1))
-                 ((and es (fx>= clen 0) (not (fx= nbytes clen))) (srv-reset-stream ss1 sid 1))
+                 ((fx> flen (h2srvstream-recv-win st)) (srv-reset-stream-checked ss1 sid 3))
+                 ((fx> nbytes (h2srvstate-max-body ss1)) (srv-reset-stream-checked ss1 sid 8))
+                 ((and (fx>= clen 0) (fx> nbytes clen)) (srv-reset-stream-checked ss1 sid 1))
+                 ((and es (fx>= clen 0) (not (fx= nbytes clen))) (srv-reset-stream-checked ss1 sid 1))
                  (es
                   ;; Dispatch hands the body to the handler, so these bytes never join the buffer.
                   (srv-dispatch ss1 sid (h2srvstream-method st) (h2srvstream-path st) (h2srvstream-scheme st)
@@ -1167,7 +1164,7 @@
                  ;; connection is capped: the stream that would push it past the budget is shed with
                  ;; ENHANCE_YOUR_CALM (it was never dispatched, so the peer may retry it) while every
                  ;; other stream keeps running. Memory is bounded by buf-max plus one frame.
-                 ((fx> nbuffered (h2srvstate-buf-max ss1)) (srv-reset-stream ss1 sid 11))
+                 ((fx> nbuffered (h2srvstate-buf-max ss1)) (srv-reset-stream-checked ss1 sid 11))
                  (t
                   (let* ((swin1 (fx- (h2srvstream-recv-win st) flen))
                          (scons1 (fx+ (h2srvstream-recv-consumed st) flen))
@@ -1254,9 +1251,13 @@
        (srv-stop-workers ss)
        'proto-err)
       ((H2SrvWriterEv sid kind)
-       (h2-srv-coord-loop (srv-apply-writer-ev ss sid kind) tr handler))
+       (if-some (r (srv-check-writer-flood (srv-apply-writer-ev ss sid kind)))
+         (h2-srv-coord-loop r tr handler)
+         (progn (srv-stop-workers ss) 'closed)))
       ((H2SrvWriterEvs evs)
-       (h2-srv-coord-loop (srv-apply-writer-evs ss evs) tr handler))
+       (if-some (r (srv-check-writer-flood (srv-apply-writer-evs ss evs)))
+         (h2-srv-coord-loop r tr handler)
+         (progn (srv-stop-workers ss) 'closed)))
       ((H2SrvCtlAck)
        (h2-srv-coord-loop
          (h2srvstate-with-ctl-pending ss (hp/fx-max 0 (fx- (h2srvstate-ctl-pending ss) 1))) tr handler))
