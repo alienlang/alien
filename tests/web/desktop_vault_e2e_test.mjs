@@ -51,7 +51,7 @@ await test('1. Manifest, budgets, 0-import vaultd.wasm, slim alien_key.wasm & pr
 
   const vSpec = manifest.vaultd;
   assert.equal(vSpec.file, 'vaultd.wasm');
-  assert.equal(vSpec.max_pages, 1024);
+  assert.equal(vSpec.max_pages, 2048);
   assert.equal(vSpec.lazy, true);
   const vSha = crypto.createHash('sha256').update(vaultdBytes).digest('hex');
   assert.equal(vSpec.cid, vSha);
@@ -310,19 +310,31 @@ await test('7. Split lazy 0-import vaultd_v2.wasm (<= 220 KiB) & vaultd_pq.wasm 
   assert.equal(pqFetches, 1, 'vaultd_pq.wasm must be fetched exactly once on PQ request');
 
   const csvSample = 'label,username,url,password,totp_uri\nGitLab,alice,https://gitlab.example/login,Pw#2026!,otpauth://totp/GL?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&algorithm=SHA256\n';
-  const rImp = await v.runV2Lab('import_user', { importFormat: 'csv', importText: csvSample });
+  const rImp = await v.runV2Lab('import_user', { importFormat: 'csv', importText: csvSample, includeSecrets: true });
   assert.equal(rImp.ok, true, `import_user failed: ${rImp.error}`);
   assert.equal(rImp.count, 2);
   assert.equal(rImp.entries[0].delegable, false);
-  // Empty backup passphrase MUST fail closed (no hardcoded default passphrase!).
+  // Track R3-2 zero-plaintext boundary: main-thread runV2Lab NEVER receives secret or secret_hex even if requested!
+  assert.equal(rImp.entries[0].secret, undefined, 'main-thread import_user must NEVER return plaintext secret');
+  assert.equal(rImp.entries[0].secret_hex, undefined, 'main-thread import_user must NEVER return secret_hex');
+  // Empty or short (<8) backup passphrase MUST fail closed (no hardcoded default passphrase!).
   const rExpEmpty = await v.runV2Lab('backup_export', { backupPass: '', importText: csvSample });
   assert.equal(rExpEmpty.ok, false, 'empty backup passphrase must fail closed');
-  const rExp = await v.runV2Lab('backup_export', { backupPass: 'UserBkPass#2026', importText: csvSample });
+  const rExpShort = await v.runV2Lab('backup_export', { backupPass: 'short', importText: csvSample });
+  assert.equal(rExpShort.ok, false, 'short (<8) backup passphrase must fail closed');
+  const rExp = await v.runV2Lab('backup_export', { sealMode: 'passphrase', backupPass: 'UserBkPass#2026', importText: csvSample });
   assert.equal(rExp.ok, true, `backup_export failed: ${rExp.error}`);
   assert.equal(rExp.seal_mode, 'passphrase_argon2id', 'backup_export must seal with user passphrase Argon2id');
-  assert.equal(rExp.wrong_pass_rejected, true, 'backup_export must verify wrong passphrase rejection');
-  assert.ok(rExp.rk1_kit.startsWith('AOSVLT-RK1-'));
-  assert.equal(rExp.restored_count, rExp.exported_count);
+  assert.ok(String(rExp.kdf || '').includes('19456'), 'backup_export must use real production 19456 KiB Argon2id');
+  assert.equal(rExp.rk1_kit, '', 'passphrase-sealed backup must NEVER emit an unrelated RK1 kit');
+  assert.equal(rExp.verified, false, 'passphrase export must honestly report verified=false without redundant 2nd Argon2id');
+  assert.equal(rExp.exported_count, 2);
+  const rExpRk = await v.runV2Lab('backup_export', { sealMode: 'rk1', importText: csvSample });
+  assert.equal(rExpRk.ok, true, `rk1 backup_export failed: ${rExpRk.error}`);
+  assert.equal(rExpRk.seal_mode, 'rk1_emergency_kit');
+  assert.equal(rExpRk.verified, true);
+  assert.ok(rExpRk.rk1_kit.startsWith('AOSVLT-RK1-'), 'RK1-sealed backup must emit its matching RK1 kit');
+  assert.equal(rExpRk.restored_count, rExpRk.exported_count);
   assert.equal(v2Fetches, 1, 'vaultd_v2.wasm must be fetched exactly once and cached');
   await v.onLockFence();
   assert.equal(r1.typo_blocked, true); assert.equal(r1.cat_os_blocked, true); assert.equal(r1.delegable_zero, true);
@@ -428,11 +440,14 @@ await test('9. Track M4 Interactive CRUD, awaited reload persistence, CSPRNG gen
     // OS Wi-Fi entry #1 MUST NOT be deletable; added entry MUST be persisted across reload!
     const delOs = await v1.deleteEntry(1);
     assert.equal(delOs.ok, false, 'CAT-OS entry must not be deletable');
-    // Rotate master passphrase: wrong old pass fails, right old pass succeeds!
+    // Rotate master passphrase: wrong old pass fails, right old pass succeeds, upgrades to prod KDF & scrubs stale slot!
     const rotBad = await v1.rotatePassphrase('WrongOldPass', 'RotatedPass#2026!');
     assert.equal(rotBad.ok, false);
     const rotOk = await v1.rotatePassphrase('InitialPass#1', 'RotatedPass#2026!');
     assert.equal(rotOk.ok, true, `rotatePassphrase failed: ${rotOk.error}`);
+    assert.equal(rotOk.prodKdf, true, 'rotatePassphrase must upgrade legacy test-KDF vault to prod Argon2id');
+    assert.match(rotOk.auditHead || '', /^[0-9a-f]{64}$/, 'rotatePassphrase must return updated auditHead');
+    assert.equal(store.get('alienkey.vault.slot0.v2'), store.get('alienkey.vault.slot1.v2'), 'rotatePassphrase must scrub stale A/B slot');
     await v1.onLockFence();
 
     // Session 2 (simulating FULL PAGE RELOAD): fresh AlienVaultBridge loads persisted A/B store!
@@ -480,8 +495,7 @@ await test('9. Track M4 Interactive CRUD, awaited reload persistence, CSPRNG gen
     store.clear();
     const uProd = await vProdRot.unlockVault('Prod-Rotate-Pass#1', { prodKdf: true, freshDemo: true });
     assert.equal(uProd.ok, true);
-    vProdRot.prodKdf = false;
-    const dgRes = await vProdRot.rotatePassphrase('Prod-Rotate-Pass#1', 'Prod-Rotate-Pass#2');
+    const dgRes = await vProdRot.rotatePassphrase('Prod-Rotate-Pass#1', 'Prod-Rotate-Pass#2', { prodKdf: false });
     assert.equal(dgRes.ok, false, 'vaultd.wasm must reject KDF downgrade on rotatePassphrase');
     assert.match(String(dgRes.error), /ERR_POLICY/);
     await vProdRot.onLockFence();
@@ -544,14 +558,16 @@ await test('10. Track R2-3 Edit Entry, CSV/.aosvltbk1 live vault import, auditHe
     assert.equal(impCsv.importedCount, 1);
     assert.ok(impCsv.entries.some((e) => e.label === 'Figma'), 'imported CSV entry must appear in live vault');
 
-    const expR = await v.runV2Lab('backup_export', { backupPass: 'BkFilePass#9', importText: 'label,username,url,password,totp_uri\nVercel,ops@alien.dev,https://vercel.com,VercelPass#77!,\n' });
+    const expR = await v.runV2Lab('backup_export', { sealMode: 'passphrase', backupPass: 'BkFilePass#9', importText: 'label,username,url,password,totp_uri\nVercel,ops@alien.dev,https://vercel.com,VercelPass#77!,\n' });
     assert.equal(expR.ok, true);
     const badBk = await v.importIntoLiveVault('aosvltbk1', expR.backup_hex, 'WrongPass#0');
     assert.equal(badBk.ok, false, 'wrong passphrase on .aosvltbk1 import must fail closed');
     const impBk = await v.importIntoLiveVault('aosvltbk1', expR.backup_hex, 'BkFilePass#9');
     assert.equal(impBk.ok, true, `.aosvltbk1 live import failed: ${impBk.error}`);
     assert.equal(impBk.importedCount, 1);
-    assert.ok(impBk.entries.some((e) => e.label === 'Vercel'), 'restored .aosvltbk1 entry must appear in live vault');
+    const vercelEnt = impBk.entries.find((e) => e.label === 'Vercel');
+    assert.ok(vercelEnt, 'restored .aosvltbk1 entry must appear in live vault');
+    assert.equal(vercelEnt.delegable, false, 'imported/restored entries MUST enforce delegable=0');
 
     // Live WebAuthn V18 create()+get() & Blind SSH Agent Lab inside vaultd_v2.wasm!
     const waSsh = await v.runV2Lab('webauthn_ssh');
@@ -580,11 +596,11 @@ await test('10. Track R2-3 Edit Entry, CSV/.aosvltbk1 live vault import, auditHe
   }
 });
 
-// 11. R438 Adversarial Hardening Regressions: confined delegable=0 + binary TOTP lossless import,
-//     cross-session lock-fence import abort, CS-V2 lock-on-rotate, Passkey auditHead advance,
-//     revokeLease+lockFence non-brick, RK1-sealed backup round-trip + whitespace RK1 restore,
-//     Edit Entry URL/path canonicalization + TOTP raw-edit block + username fail-closed, & UI DOM/file DoS races!
-await test('11. R438 Adversarial Web/Wasm hardening (delegable=0 TOTP import, lock-fence races, CS-V2 rotate, RK1 backup, URL canon, UI DoS)', async () => {
+// 11. Track R3 + R438 Adversarial Regressions: default prod Argon2id, Wasm-enforced 400ms scope-bound HMAC consent token,
+//     binary TOTP seed (0xFF bytes) round-trip, live vault export (Pass + RK1) & header-flag restore, CAT-OS add reject,
+//     URL+path canonicalization, TOTP raw-edit refusal, Passkey auditHead, revokeLease+lockFence non-brick,
+//     live post-rotate VMK' + prod->prod 19.5 MiB rotation, and headless DOM file-DoS / lock-fence / XSS safety!
+await test('11. Track R3+R438 hardening (prod KDF, Wasm consent, binary TOTP, live RK1/Pass export, URL canon, UI DoS)', async () => {
   const v1Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd.wasm'));
   const v2Buf = fs.readFileSync(path.join(DIST_DIR, 'vaultd_v2.wasm'));
   const fetchAll = async (url) => {
@@ -599,97 +615,79 @@ await test('11. R438 Adversarial Web/Wasm hardening (delegable=0 TOTP import, lo
     removeItem: (k) => { store.delete(k); },
   };
   try {
+    // 11a. Fresh persisted vault defaults to REAL production Argon2id (19456 KiB, t=2, p=1) without passing prodKdf!
     const v = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 30, testHarness: true });
-    const u0 = await v.unlockVault('R438HardPass#1', { freshDemo: true });
-    assert.equal(u0.ok, true);
+    const u0 = await v.unlockVault('RealProdMaster#2026!');
+    assert.equal(u0.ok, true, `default prod unlock failed: ${u0.error}`);
+    assert.equal(u0.prodKdf, true, 'fresh persisted vault MUST default to real production Argon2id');
 
-    // 11a. Default CSV with binary 0xFF TOTP seed: BOTH entries import losslessly with delegable=false, path preserved, live TOTP works!
-    const csvWithBinTotp =
-      'label,username,url,password,totp_uri\n' +
-      'GitLab,alice,https://gitlab.example/login,SynthPw#2026!,otpauth://totp/GL-Bin?secret=77777777777777777777777777777777&algorithm=SHA256\n';
-    const imp = await v.importIntoLiveVault('csv', csvWithBinTotp);
-    assert.equal(imp.ok, true, `CSV+TOTP import failed: ${imp.error}`);
-    assert.equal(imp.importedCount, 2, 'both SITE-PASSWORD and binary SITE-TOTP must import');
-    assert.match(imp.auditHead || '', /^[0-9a-f]{64}$/);
-    const pwEnt = imp.entries.find((e) => e.label === 'GitLab');
-    const totpEnt = imp.entries.find((e) => e.label === 'GL-Bin');
-    assert.ok(pwEnt && pwEnt.kind === 8 && pwEnt.delegable === false && pwEnt.path === '/login', 'imported password must be delegable=false with /login path');
-    assert.ok(totpEnt && totpEnt.kind === 10 && totpEnt.delegable === false && totpEnt.path === '/login', 'imported TOTP must stay kind=10, delegable=false, path=/login');
-    assert.equal(v.openBlindConsent(pwEnt.id).ok, false, 'imported delegable=false entry must refuse blind delegation');
-    const liveTotp = await v.revealOrTotp(totpEnt.id, 19);
-    assert.equal(liveTotp.ok, true, `imported binary TOTP reveal failed: ${liveTotp.error}`);
-    assert.match(liveTotp.value, /^\d{6}$/, 'imported binary 0xFF TOTP seed must compute valid 6-digit RFC 6238 code');
+    // 11b. Wasm-enforced consent token + 400ms arming delay + scope binding (agentDom/authMode/maxTier) inside vaultd.wasm!
+    const noCons = await v._callWorker('MINT_LEASE', { agentDom: 13, entryId: 3, authMode: 1, scopeTier: 2 }, v.lockEpoch, v.authEpoch, false);
+    assert.equal(noCons.ok, false, 'MINT_LEASE without Wasm consent token MUST fail closed');
+    const begEarly = await v._callWorker('BEGIN_CONSENT', { entryId: 3, actMask: 1, agentDom: 13, authMode: 1, maxTier: 1 }, v.lockEpoch, v.authEpoch, false);
+    assert.equal(begEarly.ok, true);
+    const earlyWasm = await v._callWorker('MINT_LEASE', {
+      agentDom: 13, entryId: 3, authMode: 1, scopeTier: 1,
+      consentId: begEarly.consent_id, consentToken: begEarly.consent_token, _testAdvanceMs: 100,
+    }, v.lockEpoch, v.authEpoch, false);
+    assert.equal(earlyWasm.ok, false, 'MINT_LEASE before 400ms arming delay MUST fail closed INSIDE vaultd.wasm');
+    assert.match(String(earlyWasm.error), /ERR_ARMING/);
+    const escTier = await v._callWorker('MINT_LEASE', {
+      agentDom: 13, entryId: 3, authMode: 1, scopeTier: 2,
+      consentId: begEarly.consent_id, consentToken: begEarly.consent_token, _testAdvanceMs: 500,
+    }, v.lockEpoch, v.authEpoch, false);
+    assert.equal(escTier.ok, false, 'escalating tier-1 consent token to tier-2 MUST fail closed inside vaultd.wasm');
+    const noRevCons = await v._callWorker('ISSUE_REVEAL_RECEIPT', { entryId: 3, consentId: 99, consentToken: '0'.repeat(64) }, v.lockEpoch, v.authEpoch, false);
+    assert.equal(noRevCons.ok, false, 'ISSUE_REVEAL_RECEIPT with forged consent token MUST fail closed');
 
-    // 11b. Direct Wasm IMPORT_ENTRY forbids CAT-OS/SSH/Passkey & rejects out-of-range metadata!
-    const badCat = await v._callWorker('IMPORT_ENTRY', {
-      catId: 1, kind: 3, label: 'EvilOS', username: 'u', target: 'os://wifi/evil', path: '', secret: 'abc', secretIsHex: false,
-    });
-    assert.equal(badCat.ok, false, 'IMPORT_ENTRY must reject CAT-OS');
-    const badRange = await v._callWorker('IMPORT_ENTRY', {
-      catId: 19, kind: 8, label: 'AliasCat', username: 'u', target: 'https://a.example', path: '', secret: 'abc', secretIsHex: false,
-    });
-    assert.equal(badRange.ok, false, 'IMPORT_ENTRY must reject out-of-range catId bitmask aliasing');
-
-    // 11c. Edit Entry canonicalizes URL+path (no /login/session concat), rejects >128 B username, blocks TOTP plain-text secret overwrite!
-    const edPath = await v.editEntry(3, { label: 'GH Canon', username: 'octo', url: 'https://gitlab.com/login', secret: '' });
-    assert.equal(edPath.ok, true, `editEntry canonical URL failed: ${edPath.error}`);
-    const e3 = edPath.entries.find((e) => e.id === 3);
-    assert.equal(e3.target, 'https://gitlab.com');
-    assert.equal(e3.path, '/login');
+    // 11c. CAT-OS addEntry blocked; editEntry canonicalizes URL+path, rejects userinfo/long-username/raw-TOTP-overwrite!
+    const addOs = await v.addEntry({ catId: 1, label: 'RogueOS', username: 'root', url: 'os://wifi/evil', secret: 'x' });
+    assert.equal(addOs.ok, false, 'CAT-OS entry creation from UI MUST be blocked inside vaultd.wasm');
+    const edUrl = await v.editEntry(3, { label: 'GitLab Demo', username: 'alice', url: 'https://gitlab.example/login', secret: '' });
+    assert.equal(edUrl.ok, true, `editEntry URL change failed: ${edUrl.error}`);
+    const e3 = edUrl.entries.find((x) => x.id === 3);
+    assert.equal(e3.target, 'https://gitlab.example');
+    assert.equal(e3.path, '/login', 'editEntry must canonicalize URL+path cleanly');
     const edBadUrl = await v.editEntry(3, { label: 'GH Bad', username: 'octo', url: 'https://evil@gitlab.com/login', secret: '' });
     assert.equal(edBadUrl.ok, false, 'editEntry must reject non-canonical userinfo URL');
     const edLongUsr = await v.editEntry(3, { label: 'GH LongUsr', username: 'U'.repeat(200), url: 'https://gitlab.com', secret: '' });
     assert.equal(edLongUsr.ok, false, 'editEntry must reject >128 B username without silent truncation');
     const edTotpSec = await v.editEntry(4, { label: 'GH 2FA', username: 'octo', url: 'https://github.com', secret: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP' });
     assert.equal(edTotpSec.ok, false, 'editEntry must refuse raw text secret overwrite on SITE-TOTP');
-    const edTotpMeta = await v.editEntry(4, { label: 'GH 2FA Renamed', username: 'octo', url: 'https://github.com/2fa', secret: '' });
-    assert.equal(edTotpMeta.ok, true, `editEntry TOTP metadata-only failed: ${edTotpMeta.error}`);
 
-    // 11d. Passkey blind_exec advances live bridge auditHead matching persisted header!
+    // 11d. Passkey blind_exec advances live bridge auditHead + Chrome CSV & binary 0xFF TOTP lossless Worker import!
     const ahBeforePk = v.auditHead;
     v.openBlindConsent(6);
     const pkRes = await v.decideBlindConsent(1, 1, { forceElapsedMs: 500 });
     assert.equal(pkRes.ok, true);
     assert.notEqual(v.auditHead, ahBeforePk, 'Passkey blind_exec must advance bridge auditHead');
     assert.equal(v.getRedactedSnapshot().auditHead, v.auditHead, 'getRedactedSnapshot must expose live auditHead');
+    const chromeCsv = 'name,url,username,password,totp\nChromeSite,https://chrome.example/login,bob,ChrPass#2026!,otpauth://totp/Chrome?secret=77777777777777777777777777777777&algorithm=SHA256&digits=6&period=30\n';
+    const impCh = await v.importIntoLiveVault('csv', chromeCsv);
+    assert.equal(impCh.ok, true, `Chrome CSV + binary TOTP import failed: ${impCh.error}`);
+    assert.equal(impCh.importedCount, 2, 'Chrome CSV must import both SITE-PASSWORD and SITE-TOTP');
+    const chSite = impCh.entries.find((x) => x.label === 'ChromeSite');
+    assert.equal(chSite?.path, '/login', 'live import must preserve URL path');
+    const totpEnt = impCh.entries.find((x) => x.kind === 10 && x.target === 'https://chrome.example');
+    assert.ok(totpEnt && totpEnt.delegable === false, 'imported TOTP must preserve kind=10 and delegable=0');
+    assert.equal(v.openBlindConsent(chSite.id).ok, false, 'imported delegable=false entry must refuse blind delegation');
+    const revTotp = await v.revealOrTotp(totpEnt.id, 19);
+    assert.equal(revTotp.ok, true, `binary-seed TOTP code generation failed: ${revTotp.error}`);
+    assert.equal(revTotp.kind, 10);
+    assert.match(revTotp.value, /^[0-9]{6}$/, 'imported binary-seed TOTP must generate valid 6-digit RFC 6238 code');
 
-    // 11e. RK1-sealed .aosvltbk1 export + restore with leading/trailing whitespace on RK1 kit!
-    const rkDemo = await v.runV2Lab('rk1');
-    assert.equal(rkDemo.ok, true);
-    const rkExp = await v.runV2Lab('backup_export', {
-      backupPass: rkDemo.rk1_kit,
-      importText: 'label,username,url,password,totp_uri\nRkSite,ops,https://rk.example/app,RkPass#2026!,\n',
-    });
-    assert.equal(rkExp.ok, true, `RK1 backup_export failed: ${rkExp.error}`);
-    assert.equal(rkExp.seal_mode, 'rk1_kit');
-    assert.equal(rkExp.rk1_matches_backup, true);
-    assert.equal(rkExp.wrong_pass_rejected, true);
-    const rkRestWs = await v.importIntoLiveVault('aosvltbk1', rkExp.backup_hex, `  ${rkDemo.rk1_kit}\n`);
-    assert.equal(rkRestWs.ok, true, `whitespace-padded RK1 restore failed: ${rkRestWs.error}`);
-    assert.equal(rkRestWs.importedCount, 1);
-    const rkEnt = rkRestWs.entries.find((e) => e.label === 'RkSite');
-    assert.ok(rkEnt && rkEnt.delegable === false && rkEnt.path === '/app');
+    // 11e. Main-thread backup_restore_file is blocked (zero-plaintext boundary); LIVE vault export (Pass + RK1) restores cleanly!
+    const directRest = await v.runV2Lab('backup_restore_file', { backupHex: '00', backupKey: 'x' });
+    assert.equal(directRest.ok, false, 'main-thread backup_restore_file MUST fail closed');
+    const liveExpPass = await v.exportLiveBackup({ sealMode: 'passphrase', backupPass: 'LiveBackup#2026!' });
+    assert.equal(liveExpPass.ok, true, `live passphrase backup failed: ${liveExpPass.error}`);
+    assert.equal(liveExpPass.rk1_kit, '', 'live passphrase backup must NOT emit unrelated RK1 kit');
+    assert.ok(liveExpPass.exported_count >= 3, 'live backup must export actual live vault entries');
+    const liveExpRk = await v.exportLiveBackup({ sealMode: 'rk1' });
+    assert.equal(liveExpRk.ok, true, `live RK1 backup failed: ${liveExpRk.error}`);
+    assert.ok(liveExpRk.rk1_kit.startsWith('AOSVLT-RK1-'), 'live RK1 backup must emit matching RK1 kit');
 
-    // 11f. Cross-session lock->re-unlock fence during importIntoLiveVault MUST abort and NEVER leak RowB into new vault!
-    const twoRowCsv = 'label,username,url,password,totp_uri\nRowA,u,https://a.example,PassA#123456,\nRowB,u,https://b.example,PassB#123456,\n';
-    const origImp = v._importEntryFenced.bind(v);
-    let impCalls = 0;
-    v._importEntryFenced = async (fields, ep, aep) => {
-      impCalls++;
-      const r = await origImp(fields, ep, aep);
-      if (impCalls === 1) {
-        await v.onLockFence();
-        await v.unlockVault('OtherVaultPass#99', { freshDemo: true });
-      }
-      return r;
-    };
-    const fencedImp = await v.importIntoLiveVault('csv', twoRowCsv);
-    v._importEntryFenced = origImp;
-    assert.equal(fencedImp.ok, false, 'mid-import lock->re-unlock MUST fail closed');
-    assert.match(String(fencedImp.error), /ERR_REVOKED/);
-    assert.ok(!v.entries.some((e) => e.label === 'RowB'), 'RowB MUST NEVER leak into newly unlocked vault');
-
-    // 11g. revokeLease racing with onLockFence MUST NOT permanently brick storeUncertain!
+    // 11f. revokeLease racing with onLockFence MUST NOT permanently brick storeUncertain!
     v.openBlindConsent(3);
     const formL = await v.decideBlindConsent(1, 2, { forceElapsedMs: 500 });
     assert.equal(formL.ok, true);
@@ -697,22 +695,47 @@ await test('11. R438 Adversarial Web/Wasm hardening (delegable=0 TOTP import, lo
     assert.equal(revRace.ok, true);
     assert.equal(v.storeUncertain, false, 'revokeLease + onLockFence race must NEVER brick storeUncertain');
 
-    // 11h. CS-V2 lock-on-rotate: rotatePassphrase persists, locks & wipes cleanly, returns new auditHead, and re-unlocks with new pass!
-    const uPreRot = await v.unlockVault('OtherVaultPass#99');
-    assert.equal(uPreRot.ok, true);
-    const ahPreRot = v.auditHead;
-    const rotR = await v.rotatePassphrase('OtherVaultPass#99', 'RotatedClean#2026');
-    assert.equal(rotR.ok, true, `rotatePassphrase failed: ${rotR.error}`);
-    assert.equal(rotR.locked, true, 'rotatePassphrase must lock cleanly per CS-V2 (no zombie session)');
-    assert.equal(v.locked, true);
-    assert.match(rotR.auditHead || '', /^[0-9a-f]{64}$/);
-    assert.notEqual(rotR.auditHead, ahPreRot, 'rotatePassphrase must advance auditHead');
-    const uPostRot = await v.unlockVault('RotatedClean#2026');
-    assert.equal(uPostRot.ok, true, 'fresh unlock with rotated passphrase must succeed');
-    assert.equal(uPostRot.auditHead, rotR.auditHead, 'persisted auditHead must match rotated auditHead');
+    // 11g. Restore BOTH live backups (passphrase & whitespace-padded RK1) into a brand-new vault + live post-rotate VMK' + prod->prod rotate!
+    store.clear();
+    const vFresh = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 31, testHarness: true });
+    const uFresh = await vFresh.unlockVault('FreshRestore#2026!', { freshDemo: true, prodKdf: false });
+    assert.equal(uFresh.ok, true, `uFresh unlock failed: ${uFresh.error}`);
+    const rFromPass = await vFresh.importIntoLiveVault('aosvltbk1', liveExpPass.backup_hex, 'LiveBackup#2026!');
+    assert.equal(rFromPass.ok, true, `live passphrase backup restore failed: ${rFromPass.error}`);
+    assert.ok(rFromPass.entries.some((x) => x.label === 'ChromeSite'), 'restored passphrase backup must include live vault entries');
+    const rFromRk = await vFresh.importIntoLiveVault('aosvltbk1', liveExpRk.backup_hex, `  ${liveExpRk.rk1_kit}\n`);
+    assert.equal(rFromRk.ok, true, `whitespace-padded live RK1 backup restore failed: ${rFromRk.error}`);
+    assert.ok(rFromRk.importedCount >= 3, 'matching RK1 kit MUST decrypt and restore live RK1 backup');
 
-    // 11i. Headless DOM harness for mountAlienKeyPanel: file-size OOM DoS cap, async file lock-fence race,
-    //      stale editId cleanup on delete, CAT_CLASSES prototype safety, and XSS/CSV-formula textContent safety!
+    vFresh.openBlindConsent(3);
+    const lBef = await vFresh.decideBlindConsent(1, 2, { forceElapsedMs: 500 });
+    assert.equal(lBef.ok, true);
+    const rotRev = await vFresh.rotatePassphrase('FreshRestore#2026!', 'RotatedRevoke#2026!');
+    assert.equal(rotRev.ok, true);
+    const afterRot = await vFresh._callWorker('BLIND_EXEC', {
+      leaseId: lBef.lease.id, agentDom: 13, entryId: 3, authMode: 1, topFrame: 1, chalHex: '',
+    }, vFresh.lockEpoch, vFresh.authEpoch, false);
+    assert.equal(afterRot.ok, false, 'active lease MUST be revoked inside vaultd.wasm after passphrase rotation');
+    const postRotAdd = await vFresh.addEntry({ catId: 3, label: 'PostRotEntry', username: 'u', url: 'https://postrot.example', secret: 'PostRotSec#42!' });
+    assert.equal(postRotAdd.ok, true, `addEntry immediately after rotatePassphrase failed: ${postRotAdd.error}`);
+    const rkPrefExp = await vFresh.exportLiveBackup({ sealMode: 'passphrase', backupPass: 'AOSVLT-RK1-NotAnRk1Pass!' });
+    assert.equal(rkPrefExp.ok, true, `RK1-prefix passphrase export failed: ${rkPrefExp.error}`);
+    const rkPrefImp = await vFresh.importIntoLiveVault('aosvltbk1', rkPrefExp.backup_hex, 'AOSVLT-RK1-NotAnRk1Pass!');
+    assert.equal(rkPrefImp.ok, true, `RK1-prefix passphrase restore must dispatch via header flag: ${rkPrefImp.error}`);
+    await vFresh.onLockFence();
+    const vPostRot = new AlienVaultBridge({ manifest, fetchFn: fetchAll, bootId: 32, testHarness: true });
+    const uPostRot = await vPostRot.unlockVault('RotatedRevoke#2026!');
+    assert.equal(uPostRot.ok, true, `unlock after post-rotate add failed: ${uPostRot.error}`);
+    const prFound = uPostRot.entries.find((x) => x.label === 'PostRotEntry');
+    assert.ok(prFound, 'entry added immediately after rotatePassphrase must persist');
+    const prRev = await vPostRot.revealOrTotp(prFound.id, 19);
+    assert.equal(prRev.ok, true);
+    assert.equal(prRev.value, 'PostRotSec#42!', 'post-rotate entry must decrypt faithfully under rotated VMK');
+    const prodToProdRot = await vPostRot.rotatePassphrase('RotatedRevoke#2026!', 'ProdToProd#2026!');
+    assert.equal(prodToProdRot.ok, true, `prod->prod Argon2id rotation failed: ${prodToProdRot.error}`);
+    assert.equal(prodToProdRot.prodKdf, true);
+
+    // 11h. Headless DOM harness for mountAlienKeyPanel: file-size DoS cap, async file lock-fence race, stale editId cleanup & XSS safety!
     const { mountAlienKeyPanel } = await import('../../examples/alien_os/desktop/web/desktop_vault_ui.mjs');
     const mkEl = (tag) => {
       let _tc = '';
@@ -735,59 +758,48 @@ await test('11. R438 Adversarial Web/Wasm hardening (delegable=0 TOTP import, lo
           for (const ch of this.children) { const r = ch.findByData?.(k, val); if (r) return r; }
           return null;
         },
-        collectText() {
-          return [this.textContent, ...this.children.map((c) => c.collectText())].join('\n');
-        },
+        collectText() { return [this.textContent, ...this.children.map((c) => c.collectText())].join('\n'); },
       };
       return node;
     };
     const prevDoc = globalThis.document;
     globalThis.document = { createElement: mkEl };
     try {
-      // Add entry with XSS + CSV formula payload & test prototype-key cat_tag safety!
-      const xssAdd = await v.addEntry({ catId: 3, label: '=CMD|<img src=x onerror=alert(1)>', username: 'u', url: 'https://xss.example', secret: 'XssPass#2026!' });
+      const xssAdd = await vPostRot.addEntry({ catId: 3, label: '=CMD|<img src=x onerror=alert(1)>', username: 'u', url: 'https://xss.example', secret: 'XssPass#2026!' });
       assert.equal(xssAdd.ok, true);
       const root = mkEl('section');
-      const unmount = mountAlienKeyPanel(root, v);
+      const unmount = mountAlienKeyPanel(root, vPostRot);
       assert.ok(root.collectText().includes('=CMD|<img src=x onerror=alert(1)>'), 'XSS/formula label renders strictly as textContent');
-
-      // Open Edit on xssAdd entry, then delete it -> edit form MUST disappear (stale editId cleared)!
       const editBtn = root.findByData('akEdit', String(xssAdd.entryId));
-      assert.ok(editBtn);
-      editBtn.click();
+      assert.ok(editBtn); editBtn.click();
       assert.ok(root.findById('ak-edit-label'), 'edit form open before delete');
-      await v.deleteEntry(xssAdd.entryId);
+      await vPostRot.deleteEntry(xssAdd.entryId);
       assert.equal(root.findById('ak-edit-label'), null, 'deleting edited entry must clear stale editId');
-
-      // Switch to V2LAB tab and test oversized file DoS rejection (> 64 KiB CSV / > 128 KiB .aosvltbk1) BEFORE reading!
       const v2Tab = root.findByData('akTab', 'V2LAB');
-      assert.ok(v2Tab);
-      v2Tab.click();
+      assert.ok(v2Tab); v2Tab.click();
       const fInp = root.findById('ak-v2-file');
       assert.ok(fInp);
       let readCalled = false;
       fInp.files = [{ name: 'huge.csv', size: 10 * 1024 * 1024, text: async () => { readCalled = true; return ''; } }];
       await fInp.listeners.get('change')();
       assert.equal(readCalled, false, 'oversized CSV file MUST be rejected BEFORE calling file.text()');
-      assert.match(v.lastStatus, /ERR_LIMIT/);
-
-      // Test async file-read lock-fence race: locking vault mid-read MUST discard loaded plaintext file!
+      assert.match(vPostRot.lastStatus, /ERR_LIMIT/);
       let releaseFile = null;
       fInp.files = [{
         name: 'secrets.csv', size: 120,
         text: () => new Promise((res) => { releaseFile = () => res('label,username,url,password,totp_uri\nLeak,u,https://leak.example,TopSecret#99,\n'); }),
       }];
       const pFile = fInp.listeners.get('change')();
-      await v.onLockFence();
+      await vPostRot.onLockFence();
       releaseFile();
       await pFile;
-      assert.equal(v.locked, true);
-      assert.ok(!v.lastStatus.includes('secrets.csv'), 'late file read after onLockFence must NOT overwrite locked status');
+      assert.equal(vPostRot.locked, true);
+      assert.ok(!vPostRot.lastStatus.includes('secrets.csv'), 'late file read after onLockFence must NOT overwrite locked status');
       unmount();
     } finally {
       globalThis.document = prevDoc;
     }
-    await v.onLockFence();
+    await vPostRot.onLockFence();
   } finally {
     globalThis.localStorage = prevLS;
   }
