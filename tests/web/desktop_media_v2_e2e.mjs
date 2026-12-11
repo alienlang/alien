@@ -45,6 +45,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const WEB_DIR = path.join(REPO_ROOT, 'examples/alien_os/desktop/web');
 const WORKLET_SHA256_PIN = '42211d609e815d62739c2170140a1105a6b8a295086980b17644b5b10f9525a9';
+const WORKLET_BYTES = fs.readFileSync(path.join(REPO_ROOT, "examples/alien_os/desktop/web/desktop_worklet.mjs"));
+function pinnedWorkletOpts() {
+  return {
+    expectedWorkletSha256: WORKLET_SHA256_PIN,
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => WORKLET_BYTES.buffer.slice(WORKLET_BYTES.byteOffset, WORKLET_BYTES.byteOffset + WORKLET_BYTES.byteLength) }),
+    createBlobUrl: () => ({ url: "blob:pinned-worklet", revoke: false }),
+  };
+}
 
 const sha256Hex = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
 
@@ -268,6 +276,7 @@ async function testGroup1FixtureAndLiveBasics() {
   const MIC_SINKS = 3;
   let lastNode = null;
   const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
     mode: 'live',
     nowMs: clock.nowMs,
     scheduleTimer: clock.scheduleTimer,
@@ -377,10 +386,11 @@ async function testGroup3PauseVsTerminal() {
     await cam.handleDisposition('user_stop');
   }
 
-  // Correlated PowerLost(4) -> PAUSE; uncorrelated PowerLost(4) during pending resume -> TERMINAL!
-  assert.equal(classifySessionDisposition('power_lost_4', { correlatedExpiryRailOff: true, duringPendingResume: false }), MEDIA_DISPOSITION.PAUSE);
-  assert.equal(classifySessionDisposition('power_lost_4', { correlatedExpiryRailOff: false, duringPendingResume: false }), MEDIA_DISPOSITION.TERMINAL);
-  assert.equal(classifySessionDisposition('power_lost_4', { correlatedExpiryRailOff: true, duringPendingResume: true }), MEDIA_DISPOSITION.TERMINAL);
+  // Correlated PowerLost(4) with matching cycle tuple -> PAUSE; missing/uncorrelated or pending resume -> TERMINAL!
+  assert.equal(classifySessionDisposition('power_lost_4', { cycleTuple: { powerEp: 4, sessEp: 1 }, powerEp: 4, sessEp: 1, expiryRailOff: true, duringPendingResume: false }), MEDIA_DISPOSITION.PAUSE);
+  assert.equal(classifySessionDisposition('power_lost_4', { cycleTuple: { powerEp: 4, sessEp: 1 }, powerEp: 5, sessEp: 1, expiryRailOff: true, duringPendingResume: false }), MEDIA_DISPOSITION.TERMINAL);
+  assert.equal(classifySessionDisposition('power_lost_4', { correlatedExpiryRailOff: true, duringPendingResume: false }), MEDIA_DISPOSITION.TERMINAL);
+  assert.equal(classifySessionDisposition('power_lost_4', { cycleTuple: { powerEp: 4, sessEp: 1 }, powerEp: 4, sessEp: 1, expiryRailOff: true, duringPendingResume: true }), MEDIA_DISPOSITION.TERMINAL);
 
   for (const termCause of ['pagehide', 'pageshow_persisted', 'track_ended', 'user_stop', 'display_gen_retire', 'media_gen_retire']) {
     const clock = new FakeClock(1000);
@@ -496,6 +506,7 @@ async function testGroup5StopDuringNeverSettlingPostAcqAwait() {
         closeFn: () => closeDef.promise,
       });
       const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
         mode: 'live',
         nowMs: clock.nowMs,
         scheduleTimer: clock.scheduleTimer,
@@ -547,6 +558,7 @@ async function testGroup6AuthorizedPermissionDenial() {
     const clock = new FakeClock(1000);
     let attempt = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -578,6 +590,7 @@ async function testGroup6AuthorizedPermissionDenial() {
       closeFn: closeMode === 'reject' ? () => Promise.reject(new Error('close_failed')) : () => new Promise(() => {}),
     });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -620,6 +633,7 @@ async function testGroup7PendingAcquisitionExemption() {
       const track = makeMockTrack('audio');
       const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
       const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
         mode: 'live',
         nowMs: clock.nowMs,
         scheduleTimer: clock.scheduleTimer,
@@ -687,6 +701,7 @@ async function testGroup8Unified500MsDrainBoundary() {
     const closeDef = defer();
     const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -712,6 +727,7 @@ async function testGroup8Unified500MsDrainBoundary() {
     const closeDef = defer();
     const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -746,6 +762,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const clock = new FakeClock(1000);
     let tries = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -804,6 +821,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const track = makeMockTrack('audio');
     const ctx = makeMockAudioContext({ addModule: () => modDef.promise });
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -830,6 +848,7 @@ async function testGroup9PendingCancelAndStaleAwaitEdges() {
     const clock = new FakeClock(1000);
     let node = null;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -863,6 +882,7 @@ async function testGroup10RefuseNewSessionAndFixtureWhileRetiringOrHeld() {
   const closeDef = defer();
   const ctx = makeMockAudioContext({ closeFn: () => closeDef.promise });
   const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
     mode: 'live',
     nowMs: clock.nowMs,
     scheduleTimer: clock.scheduleTimer,
@@ -984,6 +1004,7 @@ async function testGroup12LazyAdspWasmAndMonitorUi() {
       let lastPcmNode = null;
       const pcmOut = [];
       const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
         mode: 'live',
         nowMs: clock.nowMs,
         scheduleTimer: clock.scheduleTimer,
@@ -1184,6 +1205,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     let seenMicConstraints = null;
     const rogueVideo = makeMockTrack('video');
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1206,6 +1228,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const gumDef = defer();
     let ctxCreated = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1233,6 +1256,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const clock = new FakeClock(1000);
     let gumCalled = 0;
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1348,6 +1372,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     const nodes = [];
     const delivered = [];
     const mic = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1537,6 +1562,7 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
 
     // ERR_UNSUPPORTED_RATE must NOT emit misleading fallback: 'fixture'!
     const micBadRate = new MediaSlotController(SENSOR_MIC, {
+    ...pinnedWorkletOpts(),
       mode: 'live',
       nowMs: clock.nowMs,
       scheduleTimer: clock.scheduleTimer,
@@ -1585,6 +1611,28 @@ async function testGroup13AdversarialSecurityAndConcurrencyRegressions() {
     panel.destroy();
   }
 
+    // 13k. Missing worklet SHA-256 pin fails closed without calling addWorkletModule (Opus merge MEDIUM)
+  {
+    const clock = new FakeClock(15000);
+    let addModCalls = 0;
+    const micUnpinned = new MediaSlotController(SENSOR_MIC, {
+      mode: "live",
+      nowMs: clock.nowMs,
+      scheduleTimer: clock.scheduleTimer,
+      clearTimer: clock.clearTimer,
+      getPermitState: () => makePermit(SENSOR_MIC, { permitExpiresMs: 30000 }),
+      getUserMedia: async () => makeMockStream([makeMockTrack("audio")]),
+      createAudioContext: () => makeMockAudioContext({ sampleRate: 48000, addModule: async () => { addModCalls++; } }),
+      createWorkletNode: (_ctx, _nm, o) => makeMockWorkletNode(o.processorOptions.epoch),
+    });
+    const res = await micUnpinned.start();
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "ERR_CORRUPT");
+    assert.equal(addModCalls, 0, "unpinned worklet must never call addWorkletModule");
+    assert.equal(micUnpinned.slotState, SLOT_IDLE);
+    // Idle power_lost_4 without a cycle tuple must classify as TERMINAL (Opus merge LOW-2)
+    assert.equal(classifySessionDisposition("power_lost_4", { correlatedExpiryRailOff: true }), MEDIA_DISPOSITION.TERMINAL);
+  }
   console.log('[PASS] Group 13: ALL adversarial security & concurrency regressions (Sol #2-#9 + Opus M3/L1-L5)');
 }
 
