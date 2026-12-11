@@ -754,13 +754,15 @@
       (pack-row-cells row (fx+ j 1) w (strbuf-push-byte! (strbuf-push-str! out (vec-ref row j)) 31))))
 
   ;; Pack fallback Rows vector into CsvFlat for non-default dialects, CR inputs, or custom limits.
-  (def- rows-to-flat ((rows Rows) (r i64) (nr i64) (offs !i32-vec) (out !strbuf)) -> CsvFlat
-    (if (fx>= r nr)
-      (let ((olen (strbuf-len out)))
-        (make-csvflat (strbuf-to-str out) olen (i32-vec-set offs nr olen) nr))
-      (let* (((offs !i32-vec) (i32-vec-set offs r (strbuf-len out)))
-             (row (vec-ref rows r)))
-        (rows-to-flat rows (fx+ r 1) nr offs (pack-row-cells row 0 (vec-len row) out)))))
+  ;; Fails closed before strbuf-to-str if flat framing pushes output past the 64 MiB runtime string cap.
+  (def- rows-to-flat ((rows Rows) (r i64) (nr i64) (offs !i32-vec) (out !strbuf)) -> (res/Result CsvFlat str)
+    (let ((olen (strbuf-len out)))
+      (cond
+        ((fx> olen 67108864) (res/Err "csv: output exceeds max-bytes"))
+        ((fx>= r nr) (res/Ok (make-csvflat (strbuf-to-str out) olen (i32-vec-set offs nr olen) nr)))
+        (t (let* (((offs !i32-vec) (i32-vec-set offs r olen))
+                  (row (vec-ref rows r)))
+             (rows-to-flat rows (fx+ r 1) nr offs (pack-row-cells row 0 (vec-len row) out)))))))
 
   ;; Return the complete US/RS-delimited flat payload as a string (zero copy).
   (def csvflat-data-str ((flat CsvFlat)) -> str
@@ -801,8 +803,9 @@
                (t (match (parse-bytes src o)
                     ((res/Err e) (res/Err e))
                     ((res/Ok rows)
-                     (let ((nr (vec-len rows)))
-                       (res/Ok (rows-to-flat rows 0 nr (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx+ n 64))))))))))))))
+                     (let ((nr (vec-len rows))
+                           (cap (if (fx> (fx+ n 64) 67108864) 67108864 (fx+ n 64))))
+                       (rows-to-flat rows 0 nr (i32-vec-make (fx+ nr 1) 0) (strbuf-new cap))))))))))))
 
   ;; Decode CSV into a flat US(0x1F)/RS(0x1E)-delimited CsvFlat table under custom dialect and resource limits.
   ;; Rejects inputs containing literal 0x1E or 0x1F bytes so flat record/field boundaries stay unambiguous.
