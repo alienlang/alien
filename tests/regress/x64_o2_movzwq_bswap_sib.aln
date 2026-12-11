@@ -1,0 +1,86 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Gap 1 (movzwq zero-extend) & Gap 2 (big-endian word load/store + SWAR bswap32/bswap16 + SIB i32):
+;; verifies exact unsigned 16-bit & 32-bit big-endian / little-endian reads, SWAR byte-swap stores and pushes
+;; across sign-bit values (0x8000, 0xffff, 0x80000001, 0xdeadbeef), dynamic offsets, and out-of-bounds traps.
+
+;; Opaque identity so the optimizer cannot fold trap cases away.
+(def- hide (x) (car (list x)))
+
+;; Capture thunk result as `#(ok v)` or `#(err msg)`.
+(def- try1 (f) (!try) (xa-try f))
+
+;; Unsigned 16-bit read from string at constant and dynamic offsets (movzwq path).
+(def read-u16-str ((s str) (i i64)) -> i64
+  (fx+ (bytes-u16-at s 0) (bytes-u16-at s i)))
+
+;; Unsigned 16-bit read from u8-vec at dynamic offset (movzwq SIB path).
+(def read-u16-vec ((v &u8-vec) (i i64)) -> i64
+  (u8-vec-u16-at v i))
+
+;; Big-endian 16-bit and 32-bit reads from string.
+(def read-be-str ((s str) (i i64)) -> i64
+  (fx+ (bytes-u16be-at s i) (bytes-u32be-at s (fx+ i 2))))
+
+;; SWAR 32-bit byte-swap written via u8-vec-set-u32 (recognized into l.bswap + SIB i32 store).
+(def swar-write-u32be ((v !u8-vec) (off i64) (x i64)) -> !u8-vec
+  (let ((sw (fxor (fxor (fxshl (fxand x 255) 24) (fxshl (fxand x 65280) 8))
+                  (fxor (fxand (fxshr x 8) 65280) (fxand (fxshr x 24) 255)))))
+    (u8-vec-set-u32 v off sw)))
+
+;; SWAR 32-bit byte-swap pushed to strbuf via strbuf-push-u32! (recognized into l.bswap).
+(def swar-push-u32be ((sb !strbuf) (x i64)) -> !strbuf
+  (let ((sw (fxor (fxor (fxand (fxshr x 24) 255) (fxand (fxshr x 8) 65280))
+                  (fxor (fxand (fxshl x 8) 16711680) (fxand (fxshl x 24) 4278190080)))))
+    (strbuf-push-u32! sb sw)))
+
+;; SWAR 32-bit byte-swap with unmasked `(fxshr x 24)` on unbounded `x`: MUST NOT fold to `l.bswap` (pins `xa-air-bsw-ubound-p`).
+(def unbounded-swar32 ((x i64)) -> i64
+  (fxor (fxor (fxshl (fxand x 255) 24) (fxshl (fxand x 65280) 8))
+        (fxor (fxand (fxshr x 8) 65280) (fxshr x 24))))
+
+;; SWAR 16-bit byte-swap with unmasked `(fxshr x 8)` on unbounded `x`: MUST NOT fold to `l.bswap` (pins `xa-air-bsw-ubound-p`).
+(def unbounded-swar16 ((x i64)) -> i64
+  (fxor (fxshl (fxand x 255) 8) (fxshr x 8)))
+
+;; Copy bytes of u8-vec `v[i..n)` into strbuf `sb`.
+(def- u8v-to-sb ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8v-to-sb v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Write four big-endian 32-bit words via SWAR store and push, then read back as u16/u16be/u32/u32be.
+(def main () (!try)
+  (let* (((v0 !u8-vec) (u8-vec-make 16 0))
+         ((v1 !u8-vec) (swar-write-u32be v0 0 3735928559))
+         ((v2 !u8-vec) (swar-write-u32be v1 4 2147483649))
+         ((v3 !u8-vec) (swar-write-u32be v2 8 16909060))
+         (v4 (swar-write-u32be v3 12 4294901760))
+         ((sb0 !strbuf) (strbuf-new 8))
+         ((sb1 !strbuf) (swar-push-u32be sb0 305419896))
+         ((sb2 !strbuf) (swar-push-u32be sb1 4278255360))
+         (s (strbuf-to-str sb2))
+         (svec (u8v-to-sb v4 0 16 (strbuf-new 16))))
+    (list
+      (read-u16-str s 2)
+      (read-u16-str s 6)
+      (read-u16-vec v4 0)
+      (read-u16-vec v4 2)
+      (read-u16-vec v4 12)
+      (u8-vec-u32-at v4 0)
+      (u8-vec-u32-at v4 4)
+      (u8-vec-u32-at v4 8)
+      (u8-vec-u32-at v4 12)
+      (read-be-str s 0)
+      (bytes-u32be-at s 0)
+      (bytes-u32be-at s 4)
+      (bytes-u16-at svec 0)
+      (bytes-u16be-at svec 0)
+      (bytes-u32be-at svec 0)
+      (bytes-u32be-at svec 4)
+      (bytes-u32be-at svec 8)
+      (bytes-u32be-at svec 12)
+      (unbounded-swar32 (hide 550062966392))
+      (unbounded-swar32 (hide -305419896))
+      (unbounded-swar16 (hide 8393268))
+      (unbounded-swar16 (hide -4660))
+      (try1 (lambda () (bytes-u16-at (hide s) 7)))
+      (try1 (lambda () (bytes-u32be-at (hide s) 5)))
+      (try1 (lambda () (u8-vec-u16-at (hide v4) -1))))))

@@ -1,0 +1,61 @@
+;; regress: modes=o1,o2,gc64k,a64,eval,notc
+;; Gap 5b (LICM for pure vector length and vector sum loads in tight loops): verifies exact results across
+;; 0-trip (zero-speculation), 1-trip, and multi-trip loops for `i64-vec-len`, `i64-vec-sum`, `f64-vec-sum`,
+;; `u8-vec-sum`, empty vectors, negative values, and a mutating loop where `vec-sum` MUST NOT be hoisted.
+
+;; Tight counted loop reading `i64-vec-len` on every iteration (hoisted out of loop via dominator-guard LICM).
+(def- loop-veclen ((v &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (loop-veclen v (fx+ i 1) n (fx+ acc (fx+ (i64-vec-len v) (i64-vec-ref v (fxand i 7)))))))
+
+;; Tight read-only counted loop calling `i64-vec-sum` on every iteration (hoisted into guarded preheader).
+(def- loop-i64-sum ((v &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (loop-i64-sum v (fx+ i 1) n (fx+ acc (i64-vec-sum v)))))
+
+;; Tight read-only counted loop calling `f64-vec-sum` on every iteration (hoisted into guarded preheader).
+(def- loop-f64-sum ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (loop-f64-sum v (fx+ i 1) n (f64+ acc (f64-vec-sum v)))))
+
+;; Tight read-only counted loop calling `u8-vec-sum` on every iteration (hoisted into guarded preheader).
+(def- loop-u8-sum ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (loop-u8-sum v (fx+ i 1) n (fx+ acc (u8-vec-sum v)))))
+
+;; Mutating loop: modifies `v` on each trip before calling `i64-vec-sum` (MUST NOT hoist `i64-vec-sum`).
+(def- loop-mut-sum ((v !i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* (((v2 !i64-vec) (i64-vec-set v (fxand i 7) (fx+ (i64-vec-ref v (fxand i 7)) 1)))
+           (s (i64-vec-sum v2)))
+      (loop-mut-sum v2 (fx+ i 1) n (fx+ acc s)))))
+
+;; Fill `i64-vec` with signed values `i - 3`.
+(def- fill-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (fill-i64 (i64-vec-set v i (fx- i 3)) (fx+ i 1) n)))
+
+;; Verify 0-trip, 1-trip, 25-trip, empty-vector, and mutating-loop soundness.
+(def main ()
+  (let* ((vi (fill-i64 (i64-vec-make 8 0) 0 8))
+         (vi0 (i64-vec-make 0 0))
+         (vf (f64-vec-set (f64-vec-make 4 1.5) 2 3.5))
+         (vu (u8-vec-set (u8-vec-make 8 10) 0 25))
+         ((vm !i64-vec) (i64-vec-make 8 0)))
+    (list
+      (loop-veclen vi 5 5 77)
+      (loop-veclen vi 0 1 0)
+      (loop-veclen vi 0 16 0)
+      (loop-i64-sum vi 10 10 99)
+      (loop-i64-sum vi 0 1 0)
+      (loop-i64-sum vi 0 25 0)
+      (loop-i64-sum vi0 0 10 5)
+      (loop-f64-sum vf 4 4 1.25)
+      (loop-f64-sum vf 0 10 0.0)
+      (loop-u8-sum vu 3 3 11)
+      (loop-u8-sum vu 0 10 0)
+      (loop-mut-sum vm 0 8 0))))
