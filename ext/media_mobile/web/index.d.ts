@@ -17,6 +17,9 @@ export declare const AMM_FMT_PNG: 1;
 export declare const AMM_FMT_WEBP_LL: 2;
 export declare const AMM_FMT_WEBP_VP8: 3;
 export declare const AMM_FMT_JPEG: 4;
+export declare const AMM_FMT_GIF: 5;
+export declare const AMM_FMT_BMP: 6;
+export declare const AMM_FMT_WEBP_ANIM: 7;
 
 export declare const WASM_EXCHANGE_IN_BYTES: number;
 export declare const WASM_EXCHANGE_OUT_BYTES: number;
@@ -44,6 +47,23 @@ export interface DecodedImage {
   pixelFormat: number;
   orientation: number;
   orientationApplied: boolean;
+}
+
+export interface MediaProbe {
+  format: number;
+  width: number;
+  height: number;
+  channels: number;
+  bitDepth: number;
+  interlaced: boolean;
+  progressive: boolean;
+  orientation: number;
+}
+
+export interface MediaMeta {
+  icc: Uint8Array | null;
+  exif: Uint8Array | null;
+  xmp: Uint8Array | null;
 }
 
 export interface WasmOptions {
@@ -88,5 +108,8 @@ export declare class AlienMediaWasm {
     presetId: number,
     frameSeed: number,
   ): Uint8Array;
+  probe(data: Uint8Array): MediaProbe;
+  decodeRegion(data: Uint8Array, rx: number, ry: number, rw: number, rh: number): DecodedImage;
+  extractMeta(data: Uint8Array): MediaMeta;
   dispose(): void;
 }

@@ -1025,6 +1025,11 @@ private fun xafStT18FormsAndDiscovery(): Any? {
             "(def f (v)\n" + "  (match v\n" + "    ((record (:and)) (and (and 1 2) 3))))\n",
             all
         ),
+        xafStUnchanged(
+            "t18-fold-record-pun-shadows-import-blocked",
+            "(module foo (export bar) (def bar () -> i64 999))\n" + "(import foo)\n" + "(defmacro match-bar (x b)\n" + "  `(match ,x\n" + "     ((record (:bar)) ,b)))\n" + "(def main (r)\n" + "  (match r\n" + "    ((record (:bar)) (+ bar 1))))\n",
+            listOf(true, true, true, true, true, null)
+        ),
         xafStT18Bool(
             "t18-disc-alpha-default-uses-outer-binder",
             run {

@@ -326,7 +326,10 @@
          (j1 (jm/jmes-search "join(',', @)" (jp/JArr (vec (jp/JStr s64)))))
          (j2 (jm/jmes-search "join(',', @)" (jp/JArr (vec (jp/JStr s34) (jp/JStr s34)))))
          (j3 (jm/jmes-search-opts "join(',', @)" (jp/JArr (vec (jp/JStr "aaaaaaaaaa") (jp/JStr "bbbbbbbbbb")))
-                                  (jm/jmopts-with-max-steps (jm/default-jm-opts) 3))))
+                                  (jm/jmopts-with-max-steps (jm/default-jm-opts) 3)))
+         (gdoc (jp/JObj (put (put (map) "g" (jp/JStr (sub s34 0 1048576))) "xs" (jp/JArr (vec (jp/JStr "a") (jp/JStr "b") (jp/JStr "c"))))))
+         (j4 (jm/jmes-search-opts "join(g, xs)" gdoc (jm/jmopts-with-max-steps (jm/default-jm-opts) 1000)))
+         (j5 (jm/jmes-search-opts "join(g, xs)" gdoc (jm/jmopts-with-max-steps (jm/default-jm-opts) 100000))))
     (verdict "R306"
       (->> nil
         (ck (null (jpt/json-canonical-key (jp/JStr s64) 100000000))
@@ -340,7 +343,14 @@
         (ck (match j1 ((res/Ok (jp/JStr out)) (fx= (len out) 67108864)) (_ nil))
             "join(',', [64 MiB]) has 0 separators and must succeed")
         (ck (err? j2) "join(',', [35 MiB, 35 MiB]) must fail with 64 MiB limit")
-        (ck (err? j3) "join exceeding max-steps must fail closed")))))
+        (ck (err? j3) "join exceeding max-steps must fail closed")
+        (ck (equal (jpt/json-canonical-key (jp/JStr "hello") 29) "s5:hello") "canonical key fits a cap of exactly its length (string)")
+        (ck (null (jpt/json-canonical-key (jp/JStr "hello") 28)) "canonical key is nil one byte under the cap (string)")
+        (ck (equal (jpt/json-canonical-key (jp/JInt 12345) 6) "i12345") "canonical key fits a cap of exactly its length (integer)")
+        (ck (null (jpt/json-canonical-key (jp/JInt 12345) 5)) "canonical key is nil one byte under the cap (integer)")
+        (ck (not (null (jpt/json-canonical-key (jp/JStr s34) 100000000))) "a 35 MB string still keys under the 64 MiB clamp")
+        (ck (err? j4) "join charges the separator bytes against max-steps")
+        (ck (not (err? j5)) "join with a 1 MiB separator within the step budget succeeds")))))
 
 ;; Runs every group.
 (def main () -> str

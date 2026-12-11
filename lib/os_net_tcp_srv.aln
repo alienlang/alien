@@ -652,10 +652,13 @@
     (if (not (has (tcpsrvtable-listeners tbl) listen-id))
       (make-tcpsrvstepout tbl nil "ERR_ENOENT")
       (let* ((lsn (get (tcpsrvtable-listeners tbl) listen-id))
+             (exp-fbit (if (fx= (tcplistener-family lsn) 6) 2 1))
              (mss-floor (if (fx= (tcplistener-family lsn) 6) (sa/SRV-MIN-MSS-V6) (sa/SRV-MIN-MSS-V4))))
-        (if (and (fx> peer-mss 0) (fx< peer-mss mss-floor))
+        (if (or (fx< peer-port 1) (fx> peer-port 65535)
+                (and (fx> peer-mss 0) (fx< peer-mss mss-floor)))
           (make-tcpsrvstepout tbl nil "ERR_ARG")
           (let* ((zone-ok (b01 (and (or (fx= peer-zone 1) (fx= peer-zone 2))
+                                    (fx= peer-family-bit exp-fbit)
                                     (fx= (fxand (tcplistener-family-mask lsn) peer-family-bit)
                                          peer-family-bit))))
                  (live-ok (b01 (and (tcplistener-open lsn)
@@ -805,6 +808,7 @@
                              accept-room eff-croom)
                            (fx= (srvacceptauth-peer-zone auth) peer-zone)
                            (fx= (srvacceptauth-peer-family-bit auth) peer-family-bit)
+                           (fx= peer-family-bit (if (fx= (tcplistener-family lsn1) 6) 2 1))
                            (or (fx= peer-zone 1) (fx= peer-zone 2))
                            (os-net-tcp-srv-accept-allowed-p auth nil 0)))
                (make-tcpsrvstepout tbl1 nil "ERR_PERM")
@@ -822,9 +826,21 @@
                    ((res/Ok pair-tc)
                     (make-tcpsrvstepout (car pair-tc) nil "")))))))))))
 
+  ;; Verify NS5 live TX authority before emitting a SYN-RCVD challenge RST on an invalid ACK.
+  (def- syn-rcvd-rst-tx-ok-p ((lsn TcpListener) (ent SrvSynEntry) (auth SrvAcceptAuth)) -> bool
+    (let ((lease-ok (b01 (acc/os-net-lease-ok (srvacceptauth-now-ms auth)
+                                              (srvacceptauth-lease-exp auth))))
+          (ep-ok (b01 (and (fx= (srvsynentry-ifc-epoch ent) (tcplistener-ifc-epoch lsn))
+                           (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn))))))
+      (and (tcplistener-open lsn)
+           (sa/os-net-tcp-srv-tx-ok
+             (sa/SRV-SYN-RCVD) (srvacceptauth-cap-active auth)
+             (srvacceptauth-anc-alive auth) lease-ok ep-ok
+             (srvacceptauth-quarantined auth)))))
+
   ;; Handle incoming final ACK on listen-id (promotes matching stateful SYN-RCVD or stateless cookie).
-  ;; Enforces SYN-RCVD TTL sweep, RFC 5961 challenge RST on bad ACK, live (ifc-epoch, listen-gen,
-  ;; peer-zone, peer-family-bit) bindings, and per-listener/global conn-room reservation.
+  ;; Enforces SYN-RCVD TTL sweep, NS5-gated RFC 5961 challenge RST on bad ACK, live (ifc-epoch,
+  ;; listen-gen, peer-zone, peer-family-bit) bindings, and per-listener/global conn-room reservation.
   (def os-net-tcp-srv-on-ack ((tbl TcpSrvTable) (listen-id i64) (auth SrvAcceptAuth)
                               (peer-ip str) (peer-port i64) (seg-seq i64) (seg-ack i64)
                               (peer-zone i64) (peer-family-bit i64) (now-ms i64)) -> TcpSrvStepOut
@@ -848,23 +864,27 @@
                             seg-ack (srvsynentry-srv-isn ent) exp-ack 65535 0)))
             (cond
               ((not (fx= seg-act (sa/SRV-SEG-ACCEPT)))
-               ;; Invalid ACK in SYN-RCVD: emit rate-limited challenge RST (ctrl-rate 100/s).
-               (match (l2/l2l3-rate-window-try (tcplistener-ctrl-rate lsn) now-ms)
-                 ((res/Err _e) (make-tcpsrvstepout tbl-sw nil "ERR_PERM"))
-                 ((res/Ok cr2)
-                  (let* ((lsn-c (tcplistener-with-ctrl-rate lsn cr2))
-                         (tbl-c (tcpsrvtable-with-listeners
-                                  tbl-sw (put (tcpsrvtable-listeners tbl-sw) listen-id lsn-c))))
-                    (make-tcpsrvstepout
-                      tbl-c
-                      (list (SrvEmitSeg listen-id (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn)
-                                        (tcplistener-family lsn) (tcplistener-bind-ip lsn)
-                                        (tcplistener-bind-port lsn) peer-ip peer-port
-                                        (ta/os-net-tcp-u32 seg-ack) 0 (tcp/TCP-FLAG-RST) 0 0 ""))
-                      "ERR_PERM")))))
+               ;; Invalid ACK in SYN-RCVD: emit rate-limited challenge RST strictly under NS5 tx-ok.
+               (if (not (syn-rcvd-rst-tx-ok-p lsn ent auth))
+                 (make-tcpsrvstepout tbl-sw nil "ERR_REVOKED")
+                 (match (l2/l2l3-rate-window-try (tcplistener-ctrl-rate lsn) now-ms)
+                   ((res/Err _e) (make-tcpsrvstepout tbl-sw nil "ERR_PERM"))
+                   ((res/Ok cr2)
+                    (let* ((lsn-c (tcplistener-with-ctrl-rate lsn cr2))
+                           (tbl-c (tcpsrvtable-with-listeners
+                                    tbl-sw (put (tcpsrvtable-listeners tbl-sw) listen-id lsn-c))))
+                      (make-tcpsrvstepout
+                        tbl-c
+                        (list (SrvEmitSeg listen-id (tcplistener-ifc-id lsn) (tcplistener-ifc-epoch lsn)
+                                          (tcplistener-family lsn) (tcplistener-bind-ip lsn)
+                                          (tcplistener-bind-port lsn) peer-ip peer-port
+                                          (ta/os-net-tcp-u32 seg-ack) 0 (tcp/TCP-FLAG-RST) 0 0 ""))
+                        "ERR_PERM"))))))
               ((or (not (fx= (srvsynentry-ifc-epoch ent) (tcplistener-ifc-epoch lsn)))
                    (not (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn)))
                    (not (fx= (srvacceptauth-listen-gen auth) (tcplistener-listen-gen lsn)))
+                   (not (fx= peer-zone (srvsynentry-peer-zone ent)))
+                   (not (fx= peer-family-bit (srvsynentry-peer-family-bit ent)))
                    (not (fx= (srvacceptauth-peer-zone auth) (srvsynentry-peer-zone ent)))
                    (not (fx= (srvacceptauth-peer-family-bit auth) (srvsynentry-peer-family-bit ent)))
                    (fx<= (srv-conn-room tbl-sw lsn) 0)
@@ -910,7 +930,12 @@
                               (if pr (sub-clamp0 (tcplistener-reserved-conns lsn) 1)
                                 (tcplistener-reserved-conns lsn)))
                             (fx+ (tcplistener-active-conns-count lsn) 1))))
-               (if (not (os-net-tcp-srv-accept-allowed-p auth pr age))
+               (if (or (not (fx= (srvacceptauth-ifc-epoch auth) (tcplistener-ifc-epoch lsn)))
+                       (not (fx= (tcp/tcpconn-ifc-epoch c) (tcplistener-ifc-epoch lsn)))
+                       (not (fx= (srvacceptauth-listen-gen auth) (tcplistener-listen-gen lsn)))
+                       (not (fx= (srvacceptauth-peer-zone auth) (srvpendingchild-peer-zone ch)))
+                       (not (fx= (srvacceptauth-peer-family-bit auth) (srvpendingchild-peer-family-bit ch)))
+                       (not (os-net-tcp-srv-accept-allowed-p auth pr age)))
                  (res/Err "ERR_PERM")
                  (let ((tbl2 (make-tcpsrvtable
                                (put (tcpsrvtable-listeners tbl) listen-id lsn2)
@@ -1071,15 +1096,19 @@
                              (ta/os-net-tcp-u32 seg-ack) (tcp/tcpconn-snd-una c)))
                   (fin-acked (b01 (fx= (ta/os-net-tcp-u32 seg-ack)
                                        (ta/os-net-tcp-u32 (tcp/tcpconn-snd-nxt c)))))
+                  (already-peer-fin (or (fx= sst (sa/SRV-CLOSE-WAIT))
+                                        (fx= sst (sa/SRV-LAST-ACK))
+                                        (fx= sst (sa/SRV-CLOSING))))
+                  (eff-fin (and is-fin (not already-peer-fin)))
                   (nxt-s (cond
-                           (is-fin (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-FIN) fin-acked))
+                           (eff-fin (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-FIN) fin-acked))
                            ((and (or (fx= sst (sa/SRV-LAST-ACK))
                                      (fx= sst (sa/SRV-FIN-WAIT-1))
                                      (fx= sst (sa/SRV-CLOSING)))
                                  (fx= fin-acked 1))
                             (sa/os-net-tcp-srv-state-step sst (sa/SRV-EV-ACK) 1))
                            (t sst)))
-                  (adv (fx+ plen (if is-fin 1 0)))
+                  (adv (fx+ plen (if eff-fin 1 0)))
                   (new-rcv (ta/os-net-tcp-u32 (fx+ (tcp/tcpconn-rcv-nxt c) adv)))
                   (new-rx-used (fx+ (tcp/tcpconn-rx-credit-used c) plen))
                   (new-rwnd (sub-clamp0 (tcp/tcpconn-rcv-wnd c) plen))
@@ -1099,9 +1128,9 @@
                                        (tcp/tcpconn-local-port c) (tcp/tcpconn-peer-ip c)
                                        (tcp/tcpconn-peer-port c) (tcp/tcpconn-snd-nxt c)
                                        new-rcv (tcp/TCP-FLAG-ACK) new-rwnd 0 ""))
-                  (cmds (if (or (fx> plen 0) is-fin)
+                  (cmds (if (or (fx> plen 0) eff-fin)
                           (let ((deliv (SrvDeliverRx tcp-id (tcp/tcpconn-tcp-gen c)
-                                                     (tcp/tcpsegment-payload seg) is-fin)))
+                                                     (tcp/tcpsegment-payload seg) eff-fin)))
                             (if tx-ok (list deliv ack-cmd) (list deliv)))
                           nil)))
              (make-tcpsrvstepout tbl2 cmds "")))))))

@@ -28,6 +28,7 @@
           STUB-STR-BYTE-LEN STUB-STRUCT-TAG-OF STUB-STRUCT-PRED STUB-FREEZE
           STUB-MK-VEC1 STUB-MK-VEC2 STUB-MK-VEC3 STUB-MK-VEC4 STUB-MK-VEC5 STUB-MK-VEC6
           STUB-MK-STRUCT1 STUB-MK-STRUCT2 STUB-MK-STRUCT3 STUB-MK-STRUCT4
+          STUB-MK-STRUCT5 STUB-MK-STRUCT6
           emit-used-stubs)
 
   ;; Negative FnCallFixup IDs for module-local runtime stubs.
@@ -80,6 +81,8 @@
   (def STUB-MK-VEC5 () -> i64 -30)
   (def STUB-MK-STRUCT4 () -> i64 -31)
   (def STUB-MK-VEC6 () -> i64 -32)
+  (def STUB-MK-STRUCT5 () -> i64 -33)
+  (def STUB-MK-STRUCT6 () -> i64 -34)
 
   (struct StubReloc
     (widx i64)
@@ -1357,17 +1360,19 @@
                        ((= n 3) (STUB-MK-VEC3)) ((= n 4) (STUB-MK-VEC4))
                        ((= n 5) (STUB-MK-VEC5)) (t (STUB-MK-VEC6))) s35)))
 
-  ;; -26..-28 / -31: zero-spill register-arg small struct allocators:
-  ;;   STUB-MK-STRUCT1(x1=tag, x0=f0)                     -> x0=AM_TAG_STRUCT (work=2, alloc=24B)
-  ;;   STUB-MK-STRUCT2(x2=tag, x1=f0, x0=f1)              -> x0=AM_TAG_STRUCT (work=3, alloc=32B)
-  ;;   STUB-MK-STRUCT3(x3=tag, x2=f0, x1=f1, x0=f2)       -> x0=AM_TAG_STRUCT (work=4, alloc=40B)
-  ;;   STUB-MK-STRUCT4(x4=tag, x3=f0, x2=f1, x1=f2, x0=f3)-> x0=AM_TAG_STRUCT (work=5, alloc=48B)
+  ;; -26..-28 / -31 / -33..-34: zero-spill register-arg small struct allocators:
+  ;;   STUB-MK-STRUCT1(x1=tag, x0=f0)                             -> x0=AM_TAG_STRUCT (work=2, alloc=24B)
+  ;;   STUB-MK-STRUCT2(x2=tag, x1=f0, x0=f1)                      -> x0=AM_TAG_STRUCT (work=3, alloc=32B)
+  ;;   STUB-MK-STRUCT3(x3=tag, x2=f0, x1=f1, x0=f2)               -> x0=AM_TAG_STRUCT (work=4, alloc=40B)
+  ;;   STUB-MK-STRUCT4(x4=tag, x3=f0, x2=f1, x1=f2, x0=f3)        -> x0=AM_TAG_STRUCT (work=5, alloc=48B)
+  ;;   STUB-MK-STRUCT5(x5=tag, x4=f0, x3=f1, x2=f2, x1=f3, x0=f4) -> x0=AM_TAG_STRUCT (work=6, alloc=56B)
+  ;;   STUB-MK-STRUCT6(x6=tag, x5=f0..x0=f5)                      -> x0=AM_TAG_STRUCT (work=7, alloc=64B)
   (def- build-mk-struct-reg ((n i64)) -> StubChunk
     (let* ((work-cost (+ 1 n))
            (plen (+ 8 (* n 8)))
            (total (+ 8 plen))
-           (frame (if (= n 4) 64 48))
-           (fp-slot (if (= n 4) 6 4))
+           (frame (if (>= n 4) 64 48))
+           (fp-slot (if (>= n 4) 6 4))
            (tag-reg n)
            (s0 (sb-new))
            (s1 (sb-w s0 (enc/ins-ldr-x 9 19 12))) ; ctx->work (offset 96)
@@ -1398,8 +1403,14 @@
                   ((= n 2) (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 1 0 11 2)))
                   ((= n 3) (sb-w (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 2 1 11 2))
                                  (enc/ins-str-x 0 11 4)))
-                  (t (sb-w (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 3 2 11 2))
-                           (enc/ins-stp 1 0 11 4)))))
+                  ((= n 4) (sb-w (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 3 2 11 2))
+                                 (enc/ins-stp 1 0 11 4)))
+                  ((= n 5) (sb-w (sb-w (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 4 3 11 2))
+                                       (enc/ins-stp 2 1 11 4))
+                                 (enc/ins-str-x 0 11 6)))
+                  (t (sb-w (sb-w (sb-w (sb-w s20b (enc/ins-stp 13 14 11 0)) (enc/ins-stp 5 4 11 2))
+                                 (enc/ins-stp 3 2 11 4))
+                           (enc/ins-stp 1 0 11 6)))))
            (s22 (sb-w s21 (enc/ins-add-imm 0 11 4))) ; tag AM_TAG_STRUCT
            (s23 (sb-w s22 (enc/ins-ret 30)))
            ;; Slow path: spill fields onto aligned frame and call am_rt_mk_struct(ctx, tag, fields, n, err).
@@ -1411,7 +1422,13 @@
                   ((= n 1) (sb-w s26a (enc/ins-str-x 0 31 0)))
                   ((= n 2) (sb-w (sb-w s26a (enc/ins-stp 1 0 31 0)) (enc/ins-mov 1 2)))
                   ((= n 3) (sb-w (sb-w (sb-w s26a (enc/ins-stp 2 1 31 0)) (enc/ins-str-x 0 31 2)) (enc/ins-mov 1 3)))
-                  (t (sb-w (sb-w (sb-w s26a (enc/ins-stp 3 2 31 0)) (enc/ins-stp 1 0 31 2)) (enc/ins-mov 1 4)))))
+                  ((= n 4) (sb-w (sb-w (sb-w s26a (enc/ins-stp 3 2 31 0)) (enc/ins-stp 1 0 31 2)) (enc/ins-mov 1 4)))
+                  ((= n 5) (sb-w (sb-w (sb-w (sb-w s26a (enc/ins-stp 4 3 31 0)) (enc/ins-stp 2 1 31 2))
+                                       (enc/ins-str-x 0 31 4))
+                                 (enc/ins-mov 1 5)))
+                  (t (sb-w (sb-w (sb-w (sb-w s26a (enc/ins-stp 5 4 31 0)) (enc/ins-stp 3 2 31 2))
+                                 (enc/ins-stp 1 0 31 4))
+                           (enc/ins-mov 1 6)))))
            (s28 (sb-w s27 (enc/ins-mov 0 19)))
            (s29 (sb-w s28 (enc/ins-add-imm 2 31 0)))
            (s30 (sb-w s29 (enc/ins-movz 3 n 0)))
@@ -1421,7 +1438,8 @@
            (s34 (sb-w s33 (enc/ins-add-imm 31 31 frame)))
            (s35 (sb-w s34 (enc/ins-ret 30))))
       (sb-finish (cond ((= n 1) (STUB-MK-STRUCT1)) ((= n 2) (STUB-MK-STRUCT2))
-                       ((= n 3) (STUB-MK-STRUCT3)) (t (STUB-MK-STRUCT4))) s35)))
+                       ((= n 3) (STUB-MK-STRUCT3)) ((= n 4) (STUB-MK-STRUCT4))
+                       ((= n 5) (STUB-MK-STRUCT5)) (t (STUB-MK-STRUCT6))) s35)))
 
   ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
@@ -1438,6 +1456,8 @@
       ((= id (STUB-MK-STRUCT2)) (build-mk-struct-reg 2))
       ((= id (STUB-MK-STRUCT3)) (build-mk-struct-reg 3))
       ((= id (STUB-MK-STRUCT4)) (build-mk-struct-reg 4))
+      ((= id (STUB-MK-STRUCT5)) (build-mk-struct-reg 5))
+      ((= id (STUB-MK-STRUCT6)) (build-mk-struct-reg 6))
       ((= id (STUB-STRUCT-GET)) (build-struct-get))
       ((= id (STUB-VEC-GET)) (build-vec-get))
       ((= id (STUB-CAR)) (build-pair-acc nil))
@@ -1479,5 +1499,6 @@
             (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF)
             (STUB-STRUCT-PRED) (STUB-FREEZE)
             (STUB-MK-VEC1) (STUB-MK-VEC2) (STUB-MK-VEC3) (STUB-MK-VEC4) (STUB-MK-VEC5) (STUB-MK-VEC6)
-            (STUB-MK-STRUCT1) (STUB-MK-STRUCT2) (STUB-MK-STRUCT3) (STUB-MK-STRUCT4))
+            (STUB-MK-STRUCT1) (STUB-MK-STRUCT2) (STUB-MK-STRUCT3) (STUB-MK-STRUCT4)
+            (STUB-MK-STRUCT5) (STUB-MK-STRUCT6))
       used nil)))

@@ -3815,7 +3815,8 @@ fn xav_a64_csp_mid_ren(st: Vec<Val>, v: Vec<Val>, j: i64, bid: i64, ax: Vec<Val>
     }
 }
 
-/// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
+/// Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner, a wrong-operand
+/// `csel` before the start clobbered on both arms, including the `csneg` arm that renames after its step).
 // local
 fn xav_a64_csp_run_blk(v: Vec<Val>, j: i64, e: i64, st: Vec<Val>, cx: Vec<Val>, ax: Vec<Val>, bstart: HashMap<Val, Val>, s: i64) -> Vec<Val> {
     if (j >= e) {
@@ -3825,8 +3826,14 @@ fn xav_a64_csp_run_blk(v: Vec<Val>, j: i64, e: i64, st: Vec<Val>, cx: Vec<Val>, 
         let ins = al_at(v, j);
         if ((bid >= 0) && al_eq(head(ins), sym("csneg"))) {
             let st1 = xav_a64_csp_step(st, ins, j, cx);
-            let st2 = xav_a64_csp_rename_chain(st1, xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j)), al_at(ax, 8));
-            xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st2, cx, ax, bstart, s)
+            let ch = xav_a64_csp_edge_ren(ax, al_at(al_at(ax, 2), al_wrap((j - 1))), bid, al_at(al_at(ax, 2), j));
+            let st2 = xav_a64_csp_rename_chain(st1, ch, al_at(ax, 8));
+            let st3 = if pairp(ch) {
+                xav_a64_csp_bad_sel_clob_ins(st1, st2, al_at(v, al_wrap((j - 1))), ch, al_at(ax, 8))
+            } else {
+                st2
+            };
+            xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, st3, cx, ax, bstart, s)
         } else {
             let st1 = (if (bid >= 0) { xav_a64_csp_mid_ren(st, v, j, bid, ax) } else { st });
             xav_a64_csp_run_blk(v, al_wrap((j + 1)), e, xav_a64_csp_step(st1, ins, j, cx), cx, ax, bstart, s)

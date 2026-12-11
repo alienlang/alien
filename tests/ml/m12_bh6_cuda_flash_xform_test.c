@@ -1615,6 +1615,120 @@ static void r575_fix_pin_cases(RtState *st) {
     st->cu.is_mock = saved_mock;
 }
 #undef R575_TB2
+static CUfunction fp4_last_fn;
+
+static CUresult fp4_launch_count(CUfunction f, unsigned gx, unsigned gy, unsigned gz,
+                                 unsigned bx, unsigned by, unsigned bz, unsigned smem,
+                                 CUstream stream, void **params, void **extra) {
+    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream; (void)params; (void)extra;
+    ++launches;
+    fp4_last_fn = f;
+    return CUDA_SUCCESS;
+}
+
+static int dispatch_fp4(RtState *st, const char *command) {
+    char line[600], *toks[32] = {NULL}, *save = NULL;
+    int n = 0;
+    snprintf(line, sizeof(line), "REQ 1 %s", command);
+    for (char *p = strtok_r(line, " ", &save); p && n < 32; p = strtok_r(NULL, " ", &save))
+        toks[n++] = p;
+    code[0] = message[0] = '\0';
+    return rt_fp4_lt_try_dispatch(st, toks[2], toks, n, code, message, sizeof(message));
+}
+
+/* Pin FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 alias/overlap validation in rt_cublaslt_fp4.h:
+ * exact in-place aliasing (xs == x or xs == r) and half-open adjacency stay allowed,
+ * while partial overlaps between xs and x/r (and exact/partial overlaps with w/q/sf)
+ * fail closed with ERR_INVALID_ARG before launching any kernel. */
+static void fp4_res_rmsnorm_quant_alias_cases(RtState *st) {
+    enum { M = 4, D = 32 };
+    const uint64_t xb = (uint64_t)M * (uint64_t)D * 2u;
+    bool saved_mock = st->cu.is_mock;
+    char saved_arch[sizeof(st->sm_arch)];
+    memcpy(saved_arch, st->sm_arch, sizeof(saved_arch));
+    CUresult (*saved_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned,
+                             unsigned, unsigned, CUstream, void **, void **) = st->cu.cuLaunchKernel;
+    st->cu.is_mock = false;
+    snprintf(st->sm_arch, sizeof(st->sm_arch), "sm_100");
+    st->cu.cuLaunchKernel = fp4_launch_count;
+
+    uint64_t harena = allocate(st, DT_U8, 0x8000);
+    uint64_t hx = allocate(st, DT_BF16, M * D);
+    uint64_t hr = allocate(st, DT_BF16, M * D);
+    uint64_t hw = allocate(st, DT_BF16, D);
+    uint64_t hxs = allocate(st, DT_BF16, M * D);
+    uint64_t hq = allocate(st, DT_U8, M * D / 2);
+    uint64_t hsf = allocate(st, DT_U8, 128 * 4);
+    uint64_t hs[7] = {harena, hx, hr, hw, hxs, hq, hsf};
+    CUdeviceptr orig[7];
+    for (int i = 0; i < 7; ++i) orig[i] = rt_lookup_handle_peek(st, hs[i])->dev_ptr;
+    CUdeviceptr abase = (orig[0] + 255u) & ~(CUdeviceptr)255u;
+
+    struct {
+        uint64_t ox, or_, ow, oxs, oq, osf;
+        int use_r, use_xs, use_w;
+        int expect_ok;
+    } cases[] = {
+        /* Disjoint layouts */
+        {0x0000, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 1, 1, 1, 1},
+        {0x0000, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0, 1, 1, 1},
+        {0x0000, 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 1, 0, 1, 1},
+        /* Exact in-place aliasing allowed */
+        {0x0000, 0x1000, 0x2000, 0x0000, 0x4000, 0x5000, 1, 1, 1, 1},
+        {0x0000, 0x1000, 0x2000, 0x0000, 0x4000, 0x5000, 0, 1, 1, 1},
+        {0x0000, 0x1000, 0x2000, 0x1000, 0x4000, 0x5000, 1, 1, 1, 1},
+        {0x0000, 0x0000, 0x2000, 0x0000, 0x4000, 0x5000, 1, 1, 1, 1},
+        /* Partial overlap between xs and x / r rejected */
+        {0x0000, 0x1000, 0x2000, 0x0010, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x1000, 0x2000, 0x0010, 0x4000, 0x5000, 0, 1, 1, 0},
+        {0x0000, 0x1000, 0x2000, 0x0040, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x1000, 0x2000, 0x00f0, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0010, 0x1000, 0x2000, 0x0000, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x1000, 0x2000, 0x1020, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x0040, 0x2000, 0x0000, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x0040, 0x2000, 0x3000, 0x4000, 0x5000, 1, 0, 1, 1},
+        {0x0000, 0x0040, 0x2000, 0x0040, 0x4000, 0x5000, 1, 1, 1, 0},
+        /* Half-open adjacency allowed; last-16B overlap rejected */
+        {0x0000, 0x1000, 0x2000, xb,     0x4000, 0x5000, 1, 1, 1, 1},
+        {0x0400, 0x1000, 0x2000, 0x0400 - xb, 0x4000, 0x5000, 1, 1, 1, 1},
+        {0x0000, 0x1000, 0x2000, xb - 16u, 0x4000, 0x5000, 1, 1, 1, 0},
+        /* Exact overlap against weight or quantized outputs rejected */
+        {0x0000, 0x1000, 0x2000, 0x2000, 0x4000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x1000, 0x2000, 0x3000, 0x0000, 0x5000, 1, 1, 1, 0},
+        {0x0000, 0x1000, 0x2000, 0x3000, 0x4000, 0x3000, 1, 1, 1, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        char cmd[512];
+        rt_lookup_handle_peek(st, hx)->dev_ptr = abase + (CUdeviceptr)cases[i].ox;
+        rt_lookup_handle_peek(st, hr)->dev_ptr = abase + (CUdeviceptr)cases[i].or_;
+        rt_lookup_handle_peek(st, hw)->dev_ptr = abase + (CUdeviceptr)cases[i].ow;
+        rt_lookup_handle_peek(st, hxs)->dev_ptr = abase + (CUdeviceptr)cases[i].oxs;
+        rt_lookup_handle_peek(st, hq)->dev_ptr = abase + (CUdeviceptr)cases[i].oq;
+        rt_lookup_handle_peek(st, hsf)->dev_ptr = abase + (CUdeviceptr)cases[i].osf;
+        snprintf(cmd, sizeof(cmd),
+                 "FP4_RESIDUAL_RMSNORM_QUANT_NVFP4 %llu %llu %llu %llu %llu %llu %d %d 0.00001",
+                 (unsigned long long)hx, (unsigned long long)(cases[i].use_r ? hr : 0),
+                 (unsigned long long)(cases[i].use_w ? hw : 0),
+                 (unsigned long long)(cases[i].use_xs ? hxs : 0),
+                 (unsigned long long)hq, (unsigned long long)hsf, M, D);
+        unsigned prev = launches;
+        fp4_last_fn = NULL;
+        int rc = dispatch_fp4(st, cmd);
+        if (cases[i].expect_ok) {
+            CHECK(rc == 1 && launches == prev + 1 &&
+                  fp4_last_fn == ((RtFp4LtState *)st->fp4_lt_state)->fn_res_rmsnorm_quant_nvfp4);
+        } else {
+            CHECK(rc == -1 && strcmp(code, "ERR_INVALID_ARG") == 0 && launches == prev && !st->poisoned);
+        }
+    }
+
+    for (int i = 0; i < 7; ++i) rt_lookup_handle_peek(st, hs[i])->dev_ptr = orig[i];
+    for (int i = 0; i < 7; ++i) rt_free_slot_idx(st, rt_handle_slot(hs[i]));
+    st->cu.cuLaunchKernel = saved_launch;
+    memcpy(st->sm_arch, saved_arch, sizeof(saved_arch));
+    st->cu.is_mock = saved_mock;
+}
+
 static void mock_cases(RtState *st) {
     ptx_oracles();
     launch_saved = st->cu.cuLaunchKernel;
@@ -1630,6 +1744,7 @@ static void mock_cases(RtState *st) {
     qcomms_capture_case(st, h);
     multimodal_and_spec_guard_cases(st);
     wave19_r2_audit_cases(st);
+    fp4_res_rmsnorm_quant_alias_cases(st);
     r575_pin_cases(st);
     r575_fix_pin_cases(st);
     for (unsigned i = 0; i < sizeof(h) / sizeof(h[0]); ++i) rt_free_slot_idx(st, rt_handle_slot(h[i]));

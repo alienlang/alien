@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -812,51 +812,28 @@ fn xav_t2_check_no_stray_in_loads(arch: String, fn_name: String, imap: Val, i: i
     } else {
         let ins = al_vec_ref(imap, i);
         let hi = al_wrap((16 + al_wrap((8 * m_in))));
-        let hit = if (arch == "a64") {
-            if pairp(ins) {
-                if (al_eq(head(ins), sym("ldr-d")) || al_eq(head(ins), sym("ldr-x"))) {
-                    if (xav_list_len(ins) >= 4) {
-                        if (nth(2, ins) == 29) {
-                            if al_truthy(&(fixnump(nth(3, ins)))) {
-                                ((nth(3, ins) >= 16) && (nth(3, ins) < hi))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+        let hit = (if (!pairp(ins)) { None } else { (if (arch == "a64") { {
+            let op = head(ins);
+            let w = xav_a64_load_width(op);
+            let di = xav_a64_dyn_index(ins);
+            if ((w > 0) && (di < 0)) {
+                let b = if (al_eq(op, sym("ldp-off")) ||
+                        al_eq(op, sym("ldp-post")) ||
+                        al_eq(op, sym("ldp-d-off")) ||
+                        al_eq(op, sym("ldp-q-off"))) {
+                    xav_i3(ins)
                 } else {
-                    None
-                }
+                    xav_i2(ins)
+                };
+                let lo = xav_a64_load_off(ins);
+                ((b == 29) && ((lo < hi) && (al_wrap((lo + w)) > 16)))
             } else {
                 None
             }
-        } else {
-            if pairp(ins) {
-                if ((head(ins) == 2) || (head(ins) == 95)) {
-                    if (xav_list_len(ins) >= 4) {
-                        if (nth(2, ins) == 5) {
-                            if al_truthy(&(fixnump(nth(3, ins)))) {
-                                ((nth(3, ins) >= 16) && (nth(3, ins) < hi))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
+        } } else { {
+            let (mk, base, disp, w) = xav_amir_mem_info(ins);
+            (((mk == 1) || (mk == 2)) && ((base == 5) && ((disp < hi) && (al_wrap((disp + w)) > 16))))
+        } }) });
         if al_truthy(&(hit)) {
             (None, concat(fn_name, "@", i.to_string(), ": Tier-2 incoming slot read outside entry-copy window"))
         } else {
@@ -938,20 +915,50 @@ fn xav_t2_bar_inst_p(arch: String, ins: Val) -> bool {
                         (
                             al_eq(op, sym("cbnz")) ||
                             (
-                                al_eq(op, sym("bl")) ||
+                                al_eq(op, sym("tbz")) ||
                                 (
-                                    al_eq(op, sym("blr")) ||
+                                    al_eq(op, sym("tbnz")) ||
                                     (
-                                        al_eq(op, sym("ret")) ||
+                                        al_eq(op, sym("bl")) ||
                                         (
+                                            al_eq(op, sym("blr")) ||
                                             (
-                                                al_eq(op, sym("sub-i")) ||
+                                                al_eq(op, sym("br")) ||
                                                 (
-                                                    al_eq(op, sym("add-i")) ||
-                                                    (al_eq(op, sym("sub-r")) || (al_eq(op, sym("add-r")) || al_eq(op, sym("mov-rr"))))
+                                                    al_eq(op, sym("ret")) ||
+                                                    (
+                                                        al_eq(op, sym("brk")) ||
+                                                        (
+                                                            al_eq(op, sym("stp-pre")) ||
+                                                            (
+                                                                al_eq(op, sym("ldp-post")) ||
+                                                                (
+                                                                    (
+                                                                        al_eq(op, sym("sub-i")) ||
+                                                                        (
+                                                                            al_eq(op, sym("add-i")) ||
+                                                                            (
+                                                                                al_eq(op, sym("sub-i12")) ||
+                                                                                (
+                                                                                    al_eq(op, sym("add-i12")) ||
+                                                                                    (
+                                                                                        al_eq(op, sym("sub-r")) ||
+                                                                                        (
+                                                                                            al_eq(op, sym("add-r")) ||
+                                                                                            (al_eq(op, sym("sub-ext")) || (al_eq(op, sym("add-ext")) || al_eq(op, sym("mov-rr"))))
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    ) &&
+                                                                    (pairp(tail(ins)) && (nth(1, ins) == 31))
+                                                                )
+                                                            )
+                                                        )
+                                                    )
                                                 )
-                                            ) &&
-                                            (pairp(tail(ins)) && (nth(1, ins) == 31))
+                                            )
                                         )
                                     )
                                 )
@@ -963,37 +970,58 @@ fn xav_t2_bar_inst_p(arch: String, ins: Val) -> bool {
         )
     } else {
         let op = head(ins);
-        (
-            (op == 0) ||
-            (
-                (op == 5) ||
-                (
-                    (op == 7) ||
-                    (
-                        (op == 9) ||
-                        (
-                            (op == 18) ||
-                            (
-                                (op == 19) ||
-                                (
-                                    (op == 21) ||
-                                    (
-                                        (op == 59) ||
-                                        (
-                                            (op == 60) ||
-                                            (
-                                                ((op == 1) || ((op == 11) || ((op == 12) || (op == 14)))) &&
-                                                (pairp(tail(ins)) && (nth(1, ins) == 4))
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+        if (op == 0) {
+            true
+        } else {
+            if (op == 5) {
+                true
+            } else {
+                if (op == 6) {
+                    true
+                } else {
+                    if (op == 7) {
+                        true
+                    } else {
+                        if (op == 8) {
+                            true
+                        } else {
+                            if (op == 9) {
+                                true
+                            } else {
+                                if (op == 18) {
+                                    true
+                                } else {
+                                    if (op == 19) {
+                                        true
+                                    } else {
+                                        if (op == 20) {
+                                            true
+                                        } else {
+                                            if (op == 21) {
+                                                true
+                                            } else {
+                                                if (op == 59) {
+                                                    true
+                                                } else {
+                                                    if (op == 60) {
+                                                        true
+                                                    } else {
+                                                        {
+                                                            let (_rm, wm, _xr, _xw) = xav_amir_rw_masks(ins);
+                                                            (!((wm & 16) == 0))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3641,7 +3669,7 @@ fn xav_t2_check_calls_loop(arch: String, fn_name: String, recs: Val, acs: Val, i
     }
 }
 
-/// Reject any `[sp + disp]` (`0 <= disp < out-bytes`) store at base `sp` depth not covered by `used` (ignoring
+/// Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
 /// AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
 // local
 fn xav_t2_check_no_stray_out_stores(arch: String, fn_name: String, imap: Val, i: i64, n: i64, out_bytes: i64, used: Val) -> Val {
@@ -3656,69 +3684,15 @@ fn xav_t2_check_no_stray_out_stores(arch: String, fn_name: String, imap: Val, i:
             (arch == "a64") &&
             ((ins == vec![sym("str-x"), 16, 31, 0]) && (prev == vec![sym("sub-i"), 31, 31, 16]))
         );
-        let hit = (if al_truthy(&(a64_tmp_spill)) { None } else { (if (arch == "a64") { al_or(
-            if pairp(ins) {
-                if (al_eq(head(ins), sym("str-d")) || al_eq(head(ins), sym("str-x"))) {
-                    if (xav_list_len(ins) >= 4) {
-                        if (nth(2, ins) == 31) {
-                            if al_truthy(&(fixnump(nth(3, ins)))) {
-                                ((nth(3, ins) >= 0) && (nth(3, ins) < out_bytes))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            },
-            || if pairp(ins) {
-                if (al_eq(head(ins), sym("stp-d-off")) || al_eq(head(ins), sym("stp-off"))) {
-                    if (xav_list_len(ins) >= 5) {
-                        if (nth(3, ins) == 31) {
-                            if al_truthy(&(fixnump(nth(4, ins)))) {
-                                ((nth(4, ins) >= 0) && (al_wrap((nth(4, ins) * 8)) < out_bytes))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        ) } else { if pairp(ins) {
-            if ((head(ins) == 3) || (head(ins) == 96)) {
-                if (xav_list_len(ins) >= 4) {
-                    if (nth(1, ins) == 4) {
-                        if al_truthy(&(fixnump(nth(2, ins)))) {
-                            ((nth(2, ins) >= 0) && (nth(2, ins) < out_bytes))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+        let hit = (if (al_truthy(&(a64_tmp_spill)) || (!pairp(ins))) { None } else { (if (arch == "a64") { {
+            let (is_st, base, lo, hi) = xav_t2_a64_store_span(ins);
+            (if al_truthy(&(is_st)) { ((base == 31) && ((lo < out_bytes) && (hi > 0))) } else { None })
+        } } else { {
+            let (mk, base, disp, w) = xav_amir_mem_info(ins);
+            (
+                ((mk == 3) || ((mk == 4) || (mk == 5))) &&
+                ((base == 4) && ((disp < out_bytes) && (al_wrap((disp + w)) > 0)))
+            )
         } }) });
         if al_truthy(&(hit)) {
             (None, concat(fn_name, "@", i.to_string(), ": stray store into Tier-2 outgoing stack area"))
@@ -3762,49 +3736,31 @@ fn xav_t2_check_raw_mv_no_tc_loop(arch: String, fn_name: String, imap: Val, i: i
         (true, "OK")
     } else {
         let ins = al_vec_ref(imap, i);
-        let hit = (if (arch == "a64") { (if (pairp(ins) &&
-            al_eq(head(ins), sym("str-x")) &&
-            (xav_list_len(ins) >= 4) &&
-            (nth(2, ins) == 28) &&
-            al_truthy(&(fixnump(nth(3, ins))))) { {
-            let off = nth(3, ins);
-            if ((off == 216) || ((off >= 232) && (off < 264))) {
-                true
-            } else if (off == 224) {
-                ((!(nth(1, ins) == 31)) || (!al_truthy(&(has_call))))
+        let hit = (if (!pairp(ins)) { None } else { (if (arch == "a64") { {
+            let (is_st, base, lo, hi) = xav_t2_a64_store_span(ins);
+            if (al_truthy(&(is_st)) && (base == 28) && (lo < 264) && (hi > 216)) {
+                (!(al_truthy(&(has_call)) &&
+                    (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) &&
+                    (nth(1, ins) == 31) &&
+                    (lo == 224)))
             } else {
                 None
             }
-        } } else { (if (pairp(ins) &&
-            al_eq(head(ins), sym("stp-off")) &&
-            (xav_list_len(ins) >= 5) &&
-            (nth(3, ins) == 28) &&
-            al_truthy(&(fixnump(nth(4, ins)))) &&
-            (al_wrap((nth(4, ins) * 8)) >= 216) &&
-            (al_wrap((nth(4, ins) * 8)) < 264)) { true } else { None }) }) } else { (if (pairp(ins) &&
-            (head(ins) == 71) &&
+        } } else { (if ((head(ins) == 71) &&
             (xav_list_len(ins) >= 3) &&
             al_truthy(&(fixnump(nth(1, ins)))) &&
-            (nth(1, ins) >= 216) &&
-            (nth(1, ins) < 264)) { {
+            (nth(1, ins) < 264) &&
+            (al_wrap((nth(1, ins) + 8)) > 216)) { {
             let off = nth(1, ins);
             let reg = nth(2, ins);
             let prev = (if (i > 0) { al_vec_ref(imap, al_wrap((i - 1))) } else { None });
             let zero_clr = (if al_truthy(&(has_call)) { ((off == 224) && (prev == vec![163, reg, reg])) } else { None });
             (!al_truthy(&(zero_clr)))
-        } } else { (if (pairp(ins) &&
-            (head(ins) == 150) &&
+        } } else { (if ((head(ins) == 150) &&
             (xav_list_len(ins) >= 3) &&
-            al_truthy(&(fixnump(nth(1, ins))))) { {
-            let off = nth(1, ins);
-            if ((off == 216) || ((off >= 232) && (off < 264))) {
-                true
-            } else if (off == 224) {
-                ((!(nth(2, ins) == 0)) || (!al_truthy(&(has_call))))
-            } else {
-                None
-            }
-        } } else { None }) }) });
+            al_truthy(&(fixnump(nth(1, ins)))) &&
+            (nth(1, ins) < 264) &&
+            (al_wrap((nth(1, ins) + 8)) > 216)) { (!(al_truthy(&(has_call)) && (nth(1, ins) == 224) && (nth(2, ins) == 0))) } else { None }) }) }) });
         if al_truthy(&(hit)) {
             (None, concat(fn_name, "@", i.to_string(), ": raw-mv function must not write TC mv-count/mv-marker/mv-roots (216..263)"))
         } else {
@@ -4333,39 +4289,56 @@ fn xav_t2_merge_mvmin(ks: Val, cand: Val, mvmin: Val) -> Val {
     }
 }
 
-/// Collect direct/indirect tailcall targets of x86-64 MIR `insts` (op 7 to another function label, or op 60 `'indirect`).
+/// Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
+/// target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
 // local
-fn xav_t2_x64_tail_edges(insts: Val, fset: Val, acc: Val) -> Val {
-    if (!pairp(insts)) {
+fn xav_t2_x64_tail_edges(imap: Val, i: i64, n: i64, l2b: Val, fset: Val, acc: Val) -> Val {
+    if (i >= n) {
         acc
     } else {
-        let ins = head(insts);
+        let ins = al_vec_ref(imap, i);
         let op = (if pairp(ins) { head(ins) } else { -1 });
-        if ((op == 7) && pairp(tail(ins)) && stringp(nth(1, ins)) && fset.contains_key(nth(1, ins))) {
-            xav_t2_x64_tail_edges(tail(insts), fset, cons(nth(1, ins), acc))
+        if ((op == 5) || (op == 6) || (op == 7) || (op == 8)) {
+            let tgt = (if ((op == 5) || (op == 6)) { (if (xav_list_len(ins) >= 3) { nth(2, ins) } else { None }) } else { (if pairp(tail(ins)) { nth(1, ins) } else { None }) });
+            if (tgt.is_none() || l2b.contains_key(xav_lbl_key(tgt)) || al_truthy(&(xav_trap_label_p(tgt)))) {
+                xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, acc)
+            } else if (stringp(tgt) && fset.contains_key(tgt)) {
+                xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, cons(tgt, acc))
+            } else {
+                xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, cons(sym("indirect"), acc))
+            }
         } else if (op == 60) {
-            xav_t2_x64_tail_edges(tail(insts), fset, cons(sym("indirect"), acc))
+            let (_jl, tlbl) = xav_amir_jtbl_load_site(imap, 0, al_wrap((i - 1)), xav_i1(ins), 3);
+            if tlbl.is_none() {
+                xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, cons(sym("indirect"), acc))
+            } else {
+                xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, acc)
+            }
         } else {
-            xav_t2_x64_tail_edges(tail(insts), fset, acc)
+            xav_t2_x64_tail_edges(imap, al_wrap((i + 1)), n, l2b, fset, acc)
         }
     }
 }
 
-/// Collect `(fn-name . targets)` tail-edge list across `fents`.
+/// Collect `(fn-name . targets)` tail-edge list across `fents` using indexed `(imap, l2b)` from `icache`.
 // local
-fn xav_t2_collect_tail_edges(fents: Val, fset: Val, acc: Val) -> Val {
+fn xav_t2_collect_tail_edges(fents: Val, fset: Val, icache: Val, acc: Val) -> Val {
     if (!pairp(fents)) {
         acc
     } else {
         let fe = head(fents);
         let fn_name = (if (pairp(fe) && stringp(nth(0, fe))) { nth(0, fe) } else { None });
-        let insts = (if (pairp(fe) && (xav_list_len(fe) >= 5)) { nth(4, fe) } else { None });
-        let ts = if (stringp(fn_name) && pairp(insts)) {
-            xav_t2_x64_tail_edges(insts, fset, None)
+        let idx_res = if (stringp(fn_name) && (!icache.is_none()) && icache.contains_key(fn_name)) {
+            icache.get(fn_name)
         } else {
             None
         };
-        xav_t2_collect_tail_edges(tail(fents), fset, (if ts.is_none() { acc } else { cons(cons(fn_name, ts), acc) }))
+        let ts = if idx_res.is_none() {
+            (if stringp(fn_name) { vec![sym("indirect")] } else { None })
+        } else {
+            xav_t2_x64_tail_edges(nth(1, idx_res), 0, nth(0, idx_res), nth(4, idx_res), fset, None)
+        };
+        xav_t2_collect_tail_edges(tail(fents), fset, icache, (if ts.is_none() { acc } else { cons(cons(fn_name, ts), acc) }))
     }
 }
 
@@ -4441,7 +4414,7 @@ pub fn xav_t2_seed_raw_mv_mvmin(fents: Val, lmod: Val, mvmin: Val, icache: Val) 
             let cand1 = xav_t2_mvmin_cfg_fix(meta, cand0, mvmin, icache, al_wrap((2 + cand0.len())));
             let m1 = xav_t2_merge_mvmin(map_keys(cand1), cand1, mvmin);
             let fset = xav_t2_fn_name_set(fents, HashMap::new());
-            let edges = xav_t2_collect_tail_edges(fents, fset, None);
+            let edges = xav_t2_collect_tail_edges(fents, fset, icache, None);
             if edges.is_none() {
                 m1
             } else {
@@ -4502,6 +4475,41 @@ fn xav_tier2_verify_loop(arch: String, fents: Val, pos_afns: Val, fmap: Val, see
                 }
             }
         }
+    }
+}
+
+/// Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent).
+// local
+fn xav_t2_raw_mv_set_loop(fents: Val, pos_afns: Val, fmap: Val, acc: XaiStrSet) -> XaiStrSet {
+    if (!pairp(fents)) {
+        acc
+    } else {
+        let fe = head(fents);
+        let pafn = (if pairp(pos_afns) { head(pos_afns) } else { None });
+        let next_p = (if pairp(pos_afns) { tail(pos_afns) } else { None });
+        let fn_name = (if (pairp(fe) && stringp(nth(0, fe))) { nth(0, fe) } else { None });
+        if (!stringp(fn_name)) {
+            xav_t2_raw_mv_set_loop(tail(fents), next_p, fmap, acc)
+        } else {
+            let (ok, _msg, afn) = xav_t2_bind_one_air_fn(fe, fn_name, fmap, pafn, true);
+            let parts = (if (al_truthy(&(ok)) && (!afn.is_none())) { xav_t2_air_fn_parts(afn) } else { None });
+            let conv = (if parts.is_none() { "legacy" } else { xav_t2_air_conv(nth(2, parts)) });
+            xav_t2_raw_mv_set_loop(tail(fents), next_p, fmap, if al_truthy(&(xav_t2_conv_has_p(conv, "raw-mv"))) {
+                map_put(acc, fn_name, true)
+            } else {
+                acc
+            })
+        }
+    }
+}
+
+/// Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
+pub fn xav_t2_raw_mv_set(fents: Val, lmod: Val) -> XaiStrSet {
+    let afns = (if lmod.is_none() { None } else { xav_t2_lmod_funcs(lmod) });
+    if (afns.is_none() || (!pairp(fents))) {
+        HashMap::new()
+    } else {
+        xav_t2_raw_mv_set_loop(fents, (if (xav_list_len(fents) == xav_list_len(afns)) { afns } else { None }), xav_t2_air_fn_map(afns, HashMap::new()), HashMap::new())
     }
 }
 

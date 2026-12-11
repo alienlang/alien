@@ -67,8 +67,8 @@
 
   ;; Build `KState` regions for one Freeverb node owned by `owner`:
   ;; `st` (16 comb LP floats), `wp` (shared ring cursor in `0..2047`), 4 interleaved `TF32x4` comb ring buffers
-  ;; (`cl03`, `cl47`, `cr03`, `cr47`, each `2048 * 4 = 8192` floats), and 4 stereo-paired allpass buffers (`ap0..3`,
-  ;; each `1024 * 2 = 2048` floats, lane 0 = L, lane 1 = R).
+  ;; (`cl03`, `cl47`, `cr03`, `cr47`, each `2048 * 4 = 8192` floats), and 4 stereo-paired `TF32x4` allpass buffers
+  ;; (`ap0`: `1024 * 4 = 4096` floats; `ap1..3`: `512 * 4 = 2048` floats, lane 0 = L, lane 1 = R).
   (def freeverb-regions ((pfx str) (owner str)) -> (list ir/Region)
     (list
       (ir/make-region (cat pfx "_st") (ir/EF32) 16 16 (ir/KState) owner)
@@ -77,14 +77,10 @@
       (ir/make-region (cat pfx "_cl47") (ir/EF32) 8192 16 (ir/KState) owner)
       (ir/make-region (cat pfx "_cr03") (ir/EF32) 8192 16 (ir/KState) owner)
       (ir/make-region (cat pfx "_cr47") (ir/EF32) 8192 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_al0") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_al1") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_al2") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_al3") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ar0") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ar1") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ar2") (ir/EF32) 1024 16 (ir/KState) owner)
-      (ir/make-region (cat pfx "_ar3") (ir/EF32) 1024 16 (ir/KState) owner)))
+      (ir/make-region (cat pfx "_ap0") (ir/EF32) 4096 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ap1") (ir/EF32) 2048 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ap2") (ir/EF32) 2048 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ap3") (ir/EF32) 2048 16 (ir/KState) owner)))
 
   ;; `DelaySpec` list for Freeverb (empty: all 24 circular buffers share the single `wp` cursor).
   (def freeverb-delay-specs ((pfx str) (owner str)) -> (list sc/DelaySpec)
@@ -115,22 +111,28 @@
         (ir/SLet wv v4 (safe-t v4 (fmac fused v4 (ir/XVar fv) (ir/XVar "vfb") (ir/XVar "vin"))))
         (ir/SStore v4 buf wr-ix (ir/XVar wv)))))
 
-  ;; Emit 4 series allpass filters (`tag0..3` at `d0..d3`, feedback `0.5`) sharing `wp & 1023`, mutating `xname`.
-  (def- emit-allpass4 ((fused bool) (xname str) (pfx str) (tag str) (lens (list i64)) (i i64) (acc (list ir/Stmt)))
-      -> (list ir/Stmt)
-    (if (null lens)
+  ;; Emit 4 fused stereo 2-lane `TF32x4` series allpass stages (`ap0..3`, feedback `0.5`, lane 0 = L, lane 1 = R)
+  ;; mutating `vxy`, omitting redundant `safe-t` barriers on `vxy` (`bv` and buffer writes are already guarded).
+  (def- emit-allpass4-stereo ((fused bool) (pfx str) (llens (list i64)) (rlens (list i64))
+                              (i i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null llens)
       acc
-      (let* ((f32 (ir/TF32))
-             (ln (cat pfx "_" tag (str i)))
-             (bv (cat xname "_b" (str i)))
-             (rd-ix (ir/IMask 10 (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- 1024 (car lens))))))
-             (wr-ix (ir/IMask 10 (ir/IVar "wp"))))
-        (emit-allpass4 fused xname pfx tag (cdr lens) (fx+ i 1)
+      (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+             (bits (if (fx= i 0) 10 9))
+             (cap (fxshl 1 bits))
+             (ap (cat pfx "_ap" (str i)))
+             (bv (cat "ap_b" (str i)))
+             (sl (ir/IMask bits (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- cap (car llens))))))
+             (sr (ir/IMask bits (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- cap (car rlens))))))
+             (bl (ir/XLoad f32 ap (ir/IMulc 4 sl)))
+             (br (ir/XLoad f32 ap (ir/IAdd (ir/IMulc 4 sr) (ir/IConst 1))))
+             (wr-ix (ir/IMulc 4 (ir/IMask bits (ir/IVar "wp")))))
+        (emit-allpass4-stereo fused pfx (cdr llens) (cdr rlens) (fx+ i 1)
           (append acc
             (list
-              (ir/SLet bv f32 (ir/XLoad f32 ln rd-ix))
-              (ir/SStore f32 ln wr-ix (safe-t f32 (fmac fused f32 (ir/XVar bv) (kf32 0.5) (ir/XVar xname))))
-              (ir/SSet xname (safe-t f32 (ir/XFBin (ir/FSub) f32 (ir/XVar bv) (ir/XVar xname))))))))))
+              (ir/SLet bv v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (kv4 0.0) bl) br))
+              (ir/SStore v4 ap wr-ix (safe-t v4 (fmac fused v4 (ir/XVar bv) (kv4 0.5) (ir/XVar "vxy"))))
+              (ir/SSet "vxy" (ir/XFBin (ir/FSub) v4 (ir/XVar bv) (ir/XVar "vxy")))))))))
 
   ;; Lower Freeverb (2 in -> 2 out) at sample rate `sr` (`44100` or `48000 Hz`).
   ;; All parameter-only calculations sit in `head` before any `SStore` so `opt_licm` hoists them out of frame loops.
@@ -181,10 +183,13 @@
              (sum-ap
                (append
                  (list
-                   (ir/SLet "yl" f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ol0") (ir/XVar "ol1"))))
-                   (ir/SLet "yr" f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "or0") (ir/XVar "or1")))))
-                 (append (emit-allpass4 fused "yl" pfx "al" (ap-lens-l sr) 0 nil)
-                         (emit-allpass4 fused "yr" pfx "ar" (ap-lens-r sr) 0 nil))))
+                   (ir/SLet "yl0" f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ol0") (ir/XVar "ol1"))))
+                   (ir/SLet "yr0" f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "or0") (ir/XVar "or1"))))
+                   (ir/SLet "vxy" v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (kv4 0.0) (ir/XVar "yl0")) (ir/XVar "yr0"))))
+                 (append (emit-allpass4-stereo fused pfx (ap-lens-l sr) (ap-lens-r sr) 0 nil)
+                         (list
+                           (ir/SLet "yl" f32 (ir/XExtract v4 0 (ir/XVar "vxy")))
+                           (ir/SLet "yr" f32 (ir/XExtract v4 1 (ir/XVar "vxy")))))))
              (mix-out
                (list
                  (ir/SStore i32 wp-rn (ir/IConst 0)

@@ -337,7 +337,7 @@ export class CaptureController {
 
   // Permanently dispose the controller and any attachment/listeners (scoped to `expectedNode` when provided).
   dispose(expectedNode = undefined) {
-    if (expectedNode !== undefined && expectedNode !== this._node && this._node !== null) return false;
+    if (expectedNode !== undefined && expectedNode !== this._node) return false;
     this._disposed = true;
     this._nodeTerminal = true;
     this._retireAttachment();

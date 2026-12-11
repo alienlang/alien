@@ -75,7 +75,7 @@ typedef struct AmDesktopHost AmDesktopHost;
 
 typedef struct {
     int  (*measure_text)(void *ctx, uint16_t font_size_q4, uint16_t weight,
-                         int32_t max_w_q4, int32_t max_lines, uint16_t flags,
+                         int32_t max_w_q4, int32_t max_lines, uint16_t font_id,
                          const uint8_t *utf8, uint16_t len,
                          int32_t *out_w_q4, int32_t *out_h_q4);
     int  (*present_frame)(void *ctx, const AmDesktopHost *host, const AmDesktopTree *tree);
@@ -122,6 +122,13 @@ int am_desktop_host_send_tap(AmDesktopHost *h, uint32_t node_id, uint32_t handle
 
 /* Inspect committed tree node by ID (NULL if absent). */
 const AmDesktopNode *am_desktop_find_node(const AmDesktopTree *tree, uint32_t id);
+
+/* Phase-1 shadow AMBP decode/validate and AMMQ->AMMR measure helpers. */
+int am_desktop_validate_patch(AmDesktopHost *h, const uint8_t *patch_bytes, uint32_t patch_len,
+                              uint16_t *out_flags);
+int am_desktop_answer_ammq(AmDesktopHost *h, uint64_t pending_token,
+                           const uint8_t *ammq_bytes, uint32_t ammq_len,
+                           size_t *out_ammr_len);
 
 /* Software RGBA framebuffer rasterizer for committed tree (w_px * h_px * 4 bytes). */
 int am_desktop_render_rgba(const AmDesktopTree *tree, uint32_t w_px, uint32_t h_px,

@@ -228,9 +228,10 @@ export async function playSpeakerChimeViaBridge(shim, freqHz = 660, durationMs =
           if (!pinned) { try { localCtx.close(); } catch (_) {} return { ok: false, code: 'ERR_STATE', detail: 'cannot create pinned worklet URL' }; }
           try { await localCtx.audioWorklet.addModule(pinned.url); } finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
           if (!stillAuth()) { try { localCtx.close(); } catch (_) {} return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' }; }
-          if (typeof globalThis.AudioWorkletNode === 'function') { const node = new globalThis.AudioWorkletNode(localCtx, 'alien-chime-synth'); node.connect(localCtx.destination); shim.audioWorkletNode = node; }
+          if (shim.audioCtx) { try { localCtx.close(); } catch (_) {} localCtx = null; }
+          else if (typeof globalThis.AudioWorkletNode === 'function') { const node = new globalThis.AudioWorkletNode(localCtx, 'alien-chime-synth'); node.connect(localCtx.destination); shim.audioWorkletNode = node; }
         }
-        shim.audioCtx = localCtx; localCtx = null;
+        if (localCtx) { if (shim.audioCtx) { try { localCtx.close(); } catch (_) {} } else shim.audioCtx = localCtx; localCtx = null; }
       }
       if (shim.audioCtx && shim.audioCtx.state === 'suspended' && typeof shim.audioCtx.resume === 'function') { await Promise.race([shim.audioCtx.resume(), new Promise((res) => setTimeout(res, 40))]); if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' }; }
       if (shim.audioWorkletNode && shim.audioCtx?.state === 'running') { shim.audioWorkletNode.port.postMessage({ type: 'chime', freqHz, durationMs }); audioState = 'played'; } else audioState = shim.audioCtx?.state || 'suspended';
@@ -358,10 +359,9 @@ export class DesktopAdspObserver {
       const node = new this.AudioWorkletNodeCtor(audioCtx, 'alien-desktop-adsp', { processorOptions: { epoch, wasmBytes: wr.bytes }, numberOfInputs: 1, numberOfOutputs: 0 });
       this.node = node; this.sourceNode = sourceNode; sourceNode?.connect?.(node);
       node.onprocessorerror = (ev) => { if (genOk()) this._fail(ev?.message || 'processorerror', gen); };
-      this._readyTimer = this.scheduleTimer(() => { if (genOk() && this.status === 'attaching') this._fail('dsp_ready_timeout', gen); }, this.readinessTimeoutMs);
       if (node.port) node.port.onmessage = (ev) => {
         const m = ev?.data; if (!m || typeof m !== 'object' || !genOk()) return;
-        if (m.type === 'dsp_ready') { if (m.epoch !== epoch) return; this._clearReadyTimer(); this.status = 'active'; this.banner = ''; this.onStatusChange?.('active', ''); return; }
+        if (m.type === 'dsp_ready') { if (m.epoch !== epoch || this.status !== 'attaching') return; if (!this.isMeterAllowed()) { this._fail('superseded_during_attach', gen); return; } this._clearReadyTimer(); this.status = 'active'; this.banner = ''; this.onStatusChange?.('active', ''); return; }
         if (m.type === 'dsp_error') { this._fail(m.detail || 'dsp_error', gen); return; }
         if (m.type === 'meter_snapshot') {
           if (!this.isMeterAllowed()) { this.clearMeters(); return; }
@@ -370,7 +370,8 @@ export class DesktopAdspObserver {
           this.onMeter?.(this.lastMeter); try { node.port.postMessage({ type: 'meter_ack', epoch: m.epoch, seq: m.seq }); } catch (_) {}
         }
       };
-      return { ok: true, status: this.status, node };
+      this._readyTimer = this.scheduleTimer(() => { if (genOk() && this.status === 'attaching') this._fail('dsp_ready_timeout', gen); }, this.readinessTimeoutMs);
+      return this.status === 'unavailable' ? { ok: false, status: this.status, banner: this.banner, reason: 'dsp_ready_timeout' } : { ok: true, status: this.status, node };
     } catch (err) { return !genOk() ? { ok: false, stale: true, reason: 'superseded' } : this._fail(err?.message || 'attach_exception', gen); }
   }
 }
@@ -388,7 +389,7 @@ export class MediaSlotController {
       fetchFn: opts.fetchFn || ((u) => globalThis.fetch(u)), createBlobUrl: opts.createBlobUrl || createPinnedModuleUrl,
       scheduleTimer: opts.scheduleTimer || ((fn, ms) => setTimeout(fn, ms)), clearTimer: opts.clearTimer || ((id) => clearTimeout(id)),
       onAuthOn: opts.onAuthOn || null, onAuthOff: opts.onAuthOff || null, onQuarantine: opts.onQuarantine || null, onCapRevoked: opts.onCapRevoked || null, onPermitRevoked: opts.onPermitRevoked || null, onDeliveryDisabled: opts.onDeliveryDisabled || null, onPcmBlock: opts.onPcmBlock || null, onCameraFrame: opts.onCameraFrame || null,
-      _cycle: null, _lastCycleTuple: null, _resampler: new BrokerResampler441To48(), _drainPromise: null, _drainResolve: null, _workletAckResolve: null, _retiringEpoch: 0,
+      _cycle: null, _resampler: new BrokerResampler441To48(), _drainPromise: null, _drainResolve: null, _workletAckResolve: null, _retiringEpoch: 0,
     });
   }
   setMode(mode) { if (mode === 'fixture' || mode === 'live') this.mode = mode; return this.mode; }
@@ -426,7 +427,7 @@ export class MediaSlotController {
     if (!this.capGranted || this.capRevoked) return { ok: false, code: 'ERR_CAP_REVOKED', slotState: this.slotState };
     const p0 = this._guardParams(0); if (!this.getRoot15Ok() || !osUiV2HwMediaAcquireOk(p0)) return { ok: false, code: 'ERR_PERMIT', slotState: this.slotState };
     const myEpoch = ++this.liveEpoch, cycle = { epoch: myEpoch, tuple: { boot: p0.liveBoot, sensor: this.sensorId, sess: p0.liveSess, sessEp: p0.liveSessEp, dispEp: p0.liveDispEp, powerEp: p0.livePowerEp }, tracks: [], audioCtx: null, workletNode: null, sourceNode: null, adspObserver: null };
-    this._cycle = cycle; this._lastCycleTuple = cycle.tuple;
+    this._cycle = cycle;
     Object.assign(this, { slotState: SLOT_PENDING, mode, acqSettled: 1, hasTracks: 0, tracksEnded: 0, hasWorklet: 0, workletDrained: 0, hasAudioCtx: 0, ctxClosed: 0, retireFailed: 0, indicatorHeld: true, pausedResumable: false });
     this._resampler.reset();
     const stillMine = () => this._cycle === cycle && this.slotState === SLOT_PENDING && this.liveEpoch === myEpoch;
@@ -474,12 +475,12 @@ export class MediaSlotController {
     this.slotState = SLOT_ACTIVE; this.onCount++; this.onAuthOn?.({ sensorId: this.sensorId, epoch: myEpoch, mode: this.mode, nowMs: this.nowMs() }); return { ok: true, epoch: myEpoch, slotState: this.slotState, mode: this.mode };
   }
   handleDisposition(cause, ctx = {}) {
-    const c = cause === 'power_lost_4' ? { ...ctx, cycleTuple: this._cycle?.tuple || this._lastCycleTuple, duringPendingResume: Boolean(ctx.duringPendingResume || this.pausedResumable || this.slotState === SLOT_PENDING) } : ctx;
+    const c = cause === 'power_lost_4' ? { ...ctx, cycleTuple: this._cycle?.tuple || null, duringPendingResume: Boolean(ctx.duringPendingResume || this.pausedResumable || this.slotState === SLOT_PENDING) } : ctx;
     const disp = classifySessionDisposition(cause, c);
     this.onPermitRevoked?.({ sensorId: this.sensorId, cause, disposition: disp }); this.onDeliveryDisabled?.({ sensorId: this.sensorId, cause, disposition: disp });
     this._cycle?.adspObserver?.clearMeters();
     if (disp === MEDIA_DISPOSITION.TERMINAL) { this.capRevoked = true; this.capGranted = false; this.pausedResumable = false; this.onCapRevoked?.({ sensorId: this.sensorId, cause }); }
-    else this.pausedResumable = this.capGranted && !this.capRevoked;
+    else this.pausedResumable = !this.quarantined && this.slotState !== SLOT_PERMANENTLY_HELD && this.capGranted && !this.capRevoked && (this.slotState === SLOT_PENDING || this.slotState === SLOT_ACTIVE || this.slotState === SLOT_RETIRING || this.pausedResumable);
     return (this.slotState === SLOT_PENDING || this.slotState === SLOT_ACTIVE) ? this._beginRetire(cause) : Promise.resolve({ ok: true, disposition: disp, slotState: this.slotState });
   }
   _beginRetire(_cause) {
@@ -496,10 +497,10 @@ export class MediaSlotController {
   async _executeDrain() {
     let settled = false, timerId = null; const cycle = this._cycle;
     const done = (res) => { if (settled) return; settled = true; if (timerId != null) this.clearTimer(timerId); const r = this._drainResolve; this._drainResolve = null; this._workletAckResolve = null; r?.(res); };
-    const latchHeld = (reason) => { if (settled || this.slotState !== SLOT_RETIRING) return; this.retireFailed = 1; this.slotState = SLOT_PERMANENTLY_HELD; this.quarantined = true; this.indicatorHeld = true; this.pausedResumable = false; this.onQuarantine?.({ sensorId: this.sensorId, reason, nowMs: this.nowMs(), drainDeadlineMs: this.drainDeadlineMs }); done({ ok: false, slotState: SLOT_PERMANENTLY_HELD, offEmitted: false, reason }); };
+    const latchHeld = (reason) => { if (settled || this.slotState !== SLOT_RETIRING) return; try { cycle?.workletNode?.disconnect?.(); } catch (_) {} this.retireFailed = 1; this.slotState = SLOT_PERMANENTLY_HELD; this.quarantined = true; this.indicatorHeld = true; this.pausedResumable = false; this.onQuarantine?.({ sensorId: this.sensorId, reason, nowMs: this.nowMs(), drainDeadlineMs: this.drainDeadlineMs }); done({ ok: false, slotState: SLOT_PERMANENTLY_HELD, offEmitted: false, reason }); };
     const deadlineRace = new Promise((_, rej) => { timerId = this.scheduleTimer(() => rej(new Error('drain_deadline')), Math.max(0, this.drainDeadlineMs - this.nowMs()) + 1); });
     try {
-      if (this.hasWorklet === 1) { const ackP = new Promise((res) => { this._workletAckResolve = res; }); try { cycle?.workletNode?.port?.postMessage({ type: 'retire', epoch: this._retiringEpoch }); } catch (_) {} await Promise.race([ackP, deadlineRace]); if (settled || this.nowMs() > this.drainDeadlineMs) { latchHeld('worklet_retire_timeout'); return; } this.workletDrained = 1; } else this.workletDrained = 1;
+      if (this.hasWorklet === 1) { const ackP = new Promise((res) => { this._workletAckResolve = res; }); try { cycle?.workletNode?.port?.postMessage({ type: 'retire', epoch: this._retiringEpoch }); } catch (_) {} await Promise.race([ackP, deadlineRace]); if (settled || this.nowMs() > this.drainDeadlineMs) { latchHeld('worklet_retire_timeout'); return; } try { cycle?.workletNode?.disconnect?.(); } catch (_) {} this.workletDrained = 1; } else this.workletDrained = 1;
       if (this.hasAudioCtx === 1) { await Promise.race([cycle.audioCtx.close(), deadlineRace]); if (settled || this.nowMs() > this.drainDeadlineMs) { latchHeld('audio_ctx_close_timeout'); return; } this.ctxClosed = 1; } else this.ctxClosed = 1;
     } catch (err) { latchHeld(err?.message || 'drain_error'); return; }
     if (settled) return;

@@ -438,6 +438,52 @@
           (not (null (opt/step-match-sfor-interchange k co (car sp) (cdr sp)))))
         nil)))
 
+  ;; True when `ws` are strictly direct 1-to-1 `WireIn 0 .. ci-1`.
+  (def- cfg-direct-ins-p ((ws (list sc/Wire)) (ch i64) (ci i64)) -> bool
+    (cond
+      ((null ws) (fx= ch ci))
+      (t (match (car ws)
+           ((sc/WireIn c) (and (fx= c ch) (cfg-direct-ins-p (cdr ws) (fx+ ch 1) ci)))
+           (_ nil)))))
+
+  ;; True when every bank in `bs` other than `xf-id` has `fade_len <= 0`.
+  (def- cfg-other-banks-noxf-p ((bs (list sc/BankSpec)) (xf-id i64)) -> bool
+    (if (null bs) t
+      (let ((b (car bs)))
+        (and (or (fx= (sc/bankspec-id b) xf-id) (fx<= (sc/bankspec-fade-len b) 0))
+             (cfg-other-banks-noxf-p (cdr bs) xf-id)))))
+
+  ;; Count exact natural loops emitted by `emit-a64-cas-chans` for cascade channels `cs`.
+  (def- cfg-cas-chans-loops ((hoist (list ir/Stmt)) (cs (list opt/CascadeChan)) (acc i64)) -> i64
+    (cond
+      ((null cs) acc)
+      ((and (not (null (cdr cs))) (opt/cas-lockstep-p hoist (car cs) (car (cdr cs))))
+       (cfg-cas-chans-loops hoist (cdr (cdr cs)) (fx+ acc 6)))
+      (t (cfg-cas-chans-loops hoist (cdr cs)
+           (fx+ acc (if (not (null (opt/cas-widen-f32x4 hoist (car cs)))) 4 2))))))
+
+  ;; Exact loop-count delta relative to `(1 inner_frame_loop + frame-step-loops)` when `emit_a64` uses cascade interchange.
+  (def- cfg-cas-delta ((p sc/Program) (fsl i64)) -> i64
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (ci (ir/kernel-chans-in k))
+           (co (ir/kernel-chans-out k))
+           (xb (sc/step-xf-bank p 0))
+           (xf-id (if (null xb) -1 (sc/bankspec-id xb))))
+      (if (and (fx= (len sts) 1) (fx>= ci 1) (fx>= co 1)
+               (null (sc/program-delays p))
+               (cfg-other-banks-noxf-p (sc/program-banks p) xf-id)
+               (equal (ir/step-kind (car sts)) (ir/SKFrame))
+               (cfg-direct-ins-p (car (sc/program-step-wires p)) 0 ci)
+               (cfg-direct-outs-p (sc/program-out-wires p) 0 co))
+        (if-some (pl (opt/step-match-cascade-interchange k ci co (ir/step-body (car sts))))
+          (let ((cl (fx+ 2 (cfg-cas-chans-loops (opt/cas-hoist pl) (opt/cas-chans pl) 0))))
+            (if (not (null xb))
+              (fx+ cl (fx- (frame-step-loops p sts 0 0 0) fsl))
+              (fx- cl (fx+ 1 fsl))))
+          0)
+        0)))
+
   ;; Exact expected number of natural loop headers emitted for ABI entry `role` (`"_init"`, `"_process"`, etc.).
   (def- expected-loops ((p sc/Program) (role str)) -> i64
     (let ((k (sc/program-kernel p)))
@@ -463,7 +509,8 @@
                       (fx+ (if (fx> ci 0) 2 0) (if (fx> co 0) 2 0))))
                 (dr (fx+ 3 (classify-loops p)))
                 (seg (fx+ 4 (process-extra-loops p (sc/program-banks p) 0)))
-                (fr (fx+ (frame-step-loops p (ir/kernel-steps k) 0 2048 0) (if (cfg-sfi-p p) 2 0)))
+                (fsl (frame-step-loops p (ir/kernel-steps k) 0 2048 0))
+                (fr (fx+ fsl (if (cfg-sfi-p p) 2 (cfg-cas-delta p fsl))))
                 (pr (periodic-step-loops (ir/kernel-steps k) 0)))
            (fx+ io (fx+ dr (fx+ seg (fx+ fr pr))))))
         (t 0))))

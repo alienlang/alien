@@ -16,20 +16,25 @@
 
   ;; Master/voice gain in milli-units [0, 1000] (0.0 .. 1.0).
   (def au-clamp-gain-milli ((g i64)) -> i64
-    (if (fx< g 0) 0 (if (fx> g 1000) 1000 g)))
+    (cond
+      ((fx< g 0) 0)
+      ((fx> g 1000) 1000)
+      (t g)))
 
   ;; Web Audio AudioContext sample rate guard [8000, 192000] Hz.
   (def au-sample-rate-ok? ((sr i64)) -> bool
     (and (fx>= sr 8000) (fx<= sr 192000)))
 
-  ;; Wasm linear memory output slice [off, off + 512) must be 4-byte aligned and in-bounds.
+  ;; Wasm linear memory output slice [off, off + 512) must be 4-byte aligned and in-bounds (overflow-safe).
   (def au-wasm-out-valid? ((off i64) (mem-bytes i64)) -> bool
     (if (or (fx< off 0) (fx< mem-bytes 512))
       nil
       (and (fx= (fxand off 3) 0)
-           (fx<= (fx+ off 512) mem-bytes))))
+           (fx<= off (fx- mem-bytes 512)))))
 
   ;; Reactive synthwave tempo clamp [60, 220] BPM.
   (def au-clamp-bpm ((bpm i64)) -> i64
-    (if (fx< bpm 60) 60 (if (fx> bpm 220) 220 bpm)))
-)
+    (cond
+      ((fx< bpm 60) 60)
+      ((fx> bpm 220) 220)
+      (t bpm))))

@@ -743,8 +743,8 @@
          (f-a7pr (parse-def-form pf "(def- decode-a7-pass-rows "))
          (f-a7p (parse-def-form pf "(def- decode-a7-passes "))
          (f-pf (parse-def-form pf "(def- unfilt-paeth "))
-         (f-pu1 (parse-def-form pu "(def- s-paeth1-sb "))
-         (f-pug (parse-def-form pu "(def- s-gen-row "))
+         (f-pu1 (parse-def-form pu "(def- s-gen-row-to-u8! "))
+         (f-pug (parse-def-form pu "(def- s-gen-u8-to-u8! "))
          (f-vct (parse-def-form pn "(def- valid-ct-bd? "))
          ;; W5 forms
          (f-icd (parse-def-form im "(def image-check-dims "))
@@ -785,8 +785,8 @@
              (list "png_filter:decode-a7-pass-rows:start" (live-call-in-expr? f-a7pr "pg/a7-pass-row-start"))
              (list "png_filter:decode-a7-passes:step" (live-call-in-expr? f-a7p "pg/a7-pixel-step"))
              (list "png_filter:unfilt-paeth" (live-call-in-expr? f-pf "pg/paeth"))
-             (list "png_unfilter:s-paeth1-sb" (live-call-in-expr? f-pu1 "pg/paeth"))
-             (list "png_unfilter:s-gen-row" (live-call-in-expr? f-pug "pg/paeth"))
+             (list "png_unfilter:s-gen-row-to-u8!" (live-call-in-expr? f-pu1 "pg/paeth"))
+             (list "png_unfilter:s-gen-u8-to-u8!" (live-call-in-expr? f-pug "pg/paeth"))
              (list "png:valid-ct-bd?" (live-call-in-expr? f-vct "pg/valid-ct-bd?"))
              ;; W5 Rule 1: predicates control distinct accept/reject branches
              (list "image:image-check-dims:pred" (pred-controls-distinct-branch? f-icd "mg/check-dims-code" ""))
@@ -1214,7 +1214,8 @@
 
 ;; Prohibited wildcard module family prefixes (matching any shard under these families).
 (def- prohibited-decode-prefixes () -> (list str)
-  (list "webp_encode" "jpeg_enc" "webp_vp8_enc" "media_ffi_full"))
+  (list "webp_encode" "jpeg_enc" "webp_vp8_enc" "media_ffi_full"
+        "webp_anim_enc" "media_meta" "media_tile"))
 
 ;; True iff module name m matches any prefix in pfxs.
 (def- matches-any-prefix? ((m str) (pfxs (list str))) -> bool
@@ -1516,7 +1517,16 @@
          (miss39 (check-decode-import-closure (decode-only-roots) "jpeg" jp39 nil))
          ;; 40) Unresolved file-backed import in decode-only root must fail closed
          (pd40 (replace-once pd "(import result :as res)" "(import result :as res)\n  (import nonexistent_media_mod_xyz :as bad)"))
-         (miss40 (check-decode-import-closure (decode-only-roots) "png_decode" pd40 nil)))
+         (miss40 (check-decode-import-closure (decode-only-roots) "png_decode" pd40 nil))
+         ;; 41) Wave 12 prohibited webp_anim_enc import in decode-only closure
+         (mdc41 (replace-once mdc "(import result :as res)" "(import result :as res)\n  (import webp_anim_enc :as bad)"))
+         (miss41 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc41 nil))
+         ;; 42) Wave 12 prohibited media_meta import in decode-only closure
+         (mdc42 (replace-once mdc "(import result :as res)" "(import result :as res)\n  (import media_meta :as bad)"))
+         (miss42 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc42 nil))
+         ;; 43) Wave 12 prohibited media_tile import in decode-only closure
+         (mdc43 (replace-once mdc "(import result :as res)" "(import result :as res)\n  (import media_tile :as bad)"))
+         (miss43 (check-decode-import-closure (decode-only-roots) "media_decode_core" mdc43 nil)))
     (cond
       ((not (str-in-list? "webp_vp8_enc:finalize-riff:final-caps-ok" miss33))
        (progn (print-err "[FAIL] media proof self-test: weakened vp8-enc-final-caps-ok was accepted") 1))
@@ -1534,7 +1544,13 @@
        (progn (print-err "[FAIL] media proof self-test: webp import in jpeg root was accepted") 1))
       ((not (any-starts-with? miss40 "closure:png_decode:unresolved-import:nonexistent_media_mod_xyz"))
        (progn (print-err "[FAIL] media proof self-test: unresolved import in png_decode was accepted") 1))
-      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=40") 0)))))
+      ((not (any-starts-with? miss41 "closure:media_ffi_decode_wasm:prohibited:webp_anim_enc"))
+       (progn (print-err "[FAIL] media proof self-test: prohibited webp_anim_enc import was accepted") 1))
+      ((not (any-starts-with? miss42 "closure:media_ffi_decode_wasm:prohibited:media_meta"))
+       (progn (print-err "[FAIL] media proof self-test: prohibited media_meta import was accepted") 1))
+      ((not (any-starts-with? miss43 "closure:media_ffi_decode_wasm:prohibited:media_tile"))
+       (progn (print-err "[FAIL] media proof self-test: prohibited media_tile import was accepted") 1))
+      (t (progn (print "MEDIA_EXTRACTION_SELFTEST_OK cases=43") 0)))))
 
 ;; Automated negative gate self-test without mutating repository files.
 (def- run-self-test ((runner str) (rv-path str) (proofs-path str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1715,4 +1731,4 @@
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
-                   (progn (print "MEDIA_EXTRACTION_OK theorems=59") 0)))))))))))
+                   (progn (print "MEDIA_EXTRACTION_OK theorems=73") 0)))))))))))

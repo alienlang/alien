@@ -52,13 +52,11 @@ static int adsp_apple_cleanup_fail(AudioUnit au, int initialized, int err_code) 
   return err_code;
 }
 
-static int adsp_apple_create_and_start(void *user, struct adsp_ca_ctx *ctx, uint32_t sample_rate,
-                                       uint32_t h_max, uint32_t *out_eff_rate,
-                                       uint32_t *out_eff_max_slice, void **out_unit_handle) {
-  struct adsp_apple_host *host = (struct adsp_apple_host *)user;
-  if (!host || !ctx || !out_unit_handle) return -1;
-  *out_unit_handle = NULL;
-
+/* Configure & initialize an AudioUnit and read back effective rate/slice BEFORE starting AudioOutputUnitStart. */
+static int adsp_apple_configure_unit(struct adsp_apple_host *host, struct adsp_ca_ctx *ctx,
+                                     uint32_t sample_rate, uint32_t h_max,
+                                     uint32_t *out_eff_rate, uint32_t *out_eff_max_slice,
+                                     AudioUnit *out_au) {
   AudioComponentDescription desc;
   memset(&desc, 0, sizeof(desc));
   desc.componentType = kAudioUnitType_Output;
@@ -142,13 +140,42 @@ static int adsp_apple_create_and_start(void *user, struct adsp_ca_ctx *ctx, uint
   if (!isfinite(eff_rate_d) || eff_rate_d <= 0.0 || eff_rate_d > 4294967295.0) {
     return adsp_apple_cleanup_fail(au, 1, -10);
   }
-  if (out_eff_rate) *out_eff_rate = (uint32_t)(eff_rate_d + 0.5);
-  if (out_eff_max_slice) *out_eff_max_slice = (uint32_t)eff_slice;
+  uint32_t eff_rate_u = (uint32_t)(eff_rate_d + 0.5);
+  uint32_t eff_slice_u = (uint32_t)eff_slice;
+  if (out_eff_rate) *out_eff_rate = eff_rate_u;
+  if (out_eff_max_slice) *out_eff_max_slice = eff_slice_u;
 
+  /* Validate effective sample rate and max slice BEFORE starting AudioOutputUnitStart (M5). */
+  if (eff_rate_u != sample_rate || eff_slice_u > h_max) {
+    return adsp_apple_cleanup_fail(au, 1, -12);
+  }
+
+  *out_au = au;
+  return 0;
+}
+
+static int adsp_apple_start_unit(struct adsp_apple_host *host, AudioUnit au) {
   if (!host->use_manual_render) {
-    st = AudioOutputUnitStart(au);
+    OSStatus st = AudioOutputUnitStart(au);
     if (st != noErr) return adsp_apple_cleanup_fail(au, 1, -11);
   }
+  return 0;
+}
+
+static int adsp_apple_create_and_start(void *user, struct adsp_ca_ctx *ctx, uint32_t sample_rate,
+                                       uint32_t h_max, uint32_t *out_eff_rate,
+                                       uint32_t *out_eff_max_slice, void **out_unit_handle) {
+  struct adsp_apple_host *host = (struct adsp_apple_host *)user;
+  if (!host || !ctx || !out_unit_handle) return -1;
+  *out_unit_handle = NULL;
+
+  AudioUnit au = NULL;
+  int crc = adsp_apple_configure_unit(host, ctx, sample_rate, h_max, out_eff_rate, out_eff_max_slice, &au);
+  if (crc != 0) return crc;
+
+  int src = adsp_apple_start_unit(host, au);
+  if (src != 0) return src;
+
   *out_unit_handle = (void *)au;
   return 0;
 }

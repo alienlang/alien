@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 189 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1129,50 +1129,31 @@ func xavT2CheckNoStrayInLoads(arch string, fnName string, imap any, i int64, n i
 		ins := alVecRef(imap, i)
 		hi := alWrap((16 + alWrap((8 * mIn))))
 		hit := func() any {
-			if alEqual(arch, "a64") {
-				return alAnd(
-					pairp(ins),
-					func() any {
-						return alAnd(
-							(alEq(alHead(ins), alSym("ldr-d")) || alEq(alHead(ins), alSym("ldr-x"))),
-							func() any {
-								return alAnd(
-									(xavListLen(ins) >= 4),
-									func() any {
-										return alAnd(
-											alEqual(nth(2, ins), 29),
-											func() any {
-												return alAnd(fixnump(nth(3, ins)), func() any { return ((nth(3, ins) >= 16) && (nth(3, ins) < hi)) })
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+			if (!pairp(ins)) {
+				return nil
+			} else if alEqual(arch, "a64") {
+				op := alHead(ins)
+				w := xavA64LoadWidth(op)
+				di := xavA64DynIndex(ins)
+				if ((w > 0) && (di < 0)) {
+					b := func() any {
+						if (alEq(op, alSym("ldp-off")) ||
+							alEq(op, alSym("ldp-post")) ||
+							alEq(op, alSym("ldp-d-off")) ||
+							alEq(op, alSym("ldp-q-off"))) {
+							return xavI3(ins)
+						} else {
+							return xavI2(ins)
+						}
+					}()
+					lo := xavA64LoadOff(ins)
+					return (alEqual(b, 29) && (lo < hi) && (alWrap((lo + w)) > 16))
+				} else {
+					return nil
+				}
 			} else {
-				return alAnd(
-					pairp(ins),
-					func() any {
-						return alAnd(
-							(alEqual(alHead(ins), 2) || alEqual(alHead(ins), 95)),
-							func() any {
-								return alAnd(
-									(xavListLen(ins) >= 4),
-									func() any {
-										return alAnd(
-											alEqual(nth(2, ins), 5),
-											func() any {
-												return alAnd(fixnump(nth(3, ins)), func() any { return ((nth(3, ins) >= 16) && (nth(3, ins) < hi)) })
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+				mk, base, disp, w := xavAmirMemInfo(ins)
+				return (((mk == 1) || (mk == 2)) && (base == 5) && (disp < hi) && (alWrap((disp + w)) > 16))
 			}
 		}()
 		if alTruthy(hit) {
@@ -1250,13 +1231,23 @@ func xavT2BarInstP(arch string, ins any) bool {
 			alEq(op, alSym("bcond")) ||
 			alEq(op, alSym("cbz")) ||
 			alEq(op, alSym("cbnz")) ||
+			alEq(op, alSym("tbz")) ||
+			alEq(op, alSym("tbnz")) ||
 			alEq(op, alSym("bl")) ||
 			alEq(op, alSym("blr")) ||
+			alEq(op, alSym("br")) ||
 			alEq(op, alSym("ret")) ||
+			alEq(op, alSym("brk")) ||
+			alEq(op, alSym("stp-pre")) ||
+			alEq(op, alSym("ldp-post")) ||
 			((alEq(op, alSym("sub-i")) ||
 					alEq(op, alSym("add-i")) ||
+					alEq(op, alSym("sub-i12")) ||
+					alEq(op, alSym("add-i12")) ||
 					alEq(op, alSym("sub-r")) ||
 					alEq(op, alSym("add-r")) ||
+					alEq(op, alSym("sub-ext")) ||
+					alEq(op, alSym("add-ext")) ||
 					alEq(op, alSym("mov-rr"))) &&
 				pairp(alTail(ins)) &&
 				alEqual(nth(1, ins), 31)))
@@ -1264,16 +1255,20 @@ func xavT2BarInstP(arch string, ins any) bool {
 		op := alHead(ins)
 		return (alEqual(op, 0) ||
 			alEqual(op, 5) ||
+			alEqual(op, 6) ||
 			alEqual(op, 7) ||
+			alEqual(op, 8) ||
 			alEqual(op, 9) ||
 			alEqual(op, 18) ||
 			alEqual(op, 19) ||
+			alEqual(op, 20) ||
 			alEqual(op, 21) ||
 			alEqual(op, 59) ||
 			alEqual(op, 60) ||
-			((alEqual(op, 1) || alEqual(op, 11) || alEqual(op, 12) || alEqual(op, 14)) &&
-				pairp(alTail(ins)) &&
-				alEqual(nth(1, ins), 4)))
+			alTruthy(func() any {
+				_, wm, _, _ := xavAmirRwMasks(ins)
+				return (!((wm & 16) == 0))
+			}()))
 	}
 }
 
@@ -4329,7 +4324,7 @@ func xavT2CheckCallsLoop(arch string, fnName string, recs any, acs any, imap any
 	}
 }
 
-// Reject any `[sp + disp]` (`0 <= disp < out-bytes`) store at base `sp` depth not covered by `used` (ignoring
+// Reject any `[sp + disp]` overlapping `[0, out-bytes)` store at base `sp` depth not covered by `used` (ignoring
 // AArch64 temporary `(sub-i 31 31 16) (str-x 16 31 0)` scratch spills).
 // local
 func xavT2CheckNoStrayOutStores(arch string, fnName string, imap any, i int64, n int64, outBytes int64, used any) any {
@@ -4344,92 +4339,17 @@ func xavT2CheckNoStrayOutStores(arch string, fnName string, imap any, i int64, n
 			alEqual(ins, []any{alSym("str-x"), 16, 31, 0}) &&
 			alEqual(prev, []any{alSym("sub-i"), 31, 31, 16}))
 		hit := func() any {
-			if alTruthy(a64TmpSpill) {
+			if (alTruthy(a64TmpSpill) || (!pairp(ins))) {
 				return nil
 			} else if alEqual(arch, "a64") {
-				return alOr(
-					alAnd(
-						pairp(ins),
-						func() any {
-							return alAnd(
-								(alEq(alHead(ins), alSym("str-d")) || alEq(alHead(ins), alSym("str-x"))),
-								func() any {
-									return alAnd(
-										(xavListLen(ins) >= 4),
-										func() any {
-											return alAnd(
-												alEqual(nth(2, ins), 31),
-												func() any {
-													return alAnd(
-														fixnump(nth(3, ins)),
-														func() any {
-															return ((nth(3, ins) >= 0) && (nth(3, ins) < outBytes))
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					),
-					func() any {
-						return alAnd(
-							pairp(ins),
-							func() any {
-								return alAnd(
-									(alEq(alHead(ins), alSym("stp-d-off")) || alEq(alHead(ins), alSym("stp-off"))),
-									func() any {
-										return alAnd(
-											(xavListLen(ins) >= 5),
-											func() any {
-												return alAnd(
-													alEqual(nth(3, ins), 31),
-													func() any {
-														return alAnd(
-															fixnump(nth(4, ins)),
-															func() any {
-																return ((nth(4, ins) >= 0) && (alWrap((nth(4, ins) * 8)) < outBytes))
-															},
-														)
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+				isSt, base, lo, hi := xavT2A64StoreSpan(ins)
+				return alAnd(isSt, func() any { return ((base == 31) && (lo < outBytes) && (hi > 0)) })
 			} else {
-				return alAnd(
-					pairp(ins),
-					func() any {
-						return alAnd(
-							(alEqual(alHead(ins), 3) || alEqual(alHead(ins), 96)),
-							func() any {
-								return alAnd(
-									(xavListLen(ins) >= 4),
-									func() any {
-										return alAnd(
-											alEqual(nth(1, ins), 4),
-											func() any {
-												return alAnd(
-													fixnump(nth(2, ins)),
-													func() any {
-														return ((nth(2, ins) >= 0) && (nth(2, ins) < outBytes))
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
+				mk, base, disp, w := xavAmirMemInfo(ins)
+				return (((mk == 3) || (mk == 4) || (mk == 5)) &&
+					(base == 4) &&
+					(disp < outBytes) &&
+					(alWrap((disp + w)) > 0))
 			}
 		}()
 		if alTruthy(hit) {
@@ -4471,54 +4391,34 @@ func xavT2CheckRawMvNoTcLoop(arch string, fnName string, imap any, i int64, n in
 	} else {
 		ins := alVecRef(imap, i)
 		hit := func() any {
-			if alEqual(arch, "a64") {
-				if (pairp(ins) &&
-					alEq(alHead(ins), alSym("str-x")) &&
-					(xavListLen(ins) >= 4) &&
-					alEqual(nth(2, ins), 28) &&
-					alTruthy(fixnump(nth(3, ins)))) {
-					off := nth(3, ins)
-					if ((off == 216) || ((off >= 232) && (off < 264))) {
-						return true
-					} else if (off == 224) {
-						return ((!(alEqual(nth(1, ins), 31))) || (!alTruthy(hasCall)))
-					} else {
-						return nil
-					}
-				} else if (pairp(ins) &&
-					alEq(alHead(ins), alSym("stp-off")) &&
-					(xavListLen(ins) >= 5) &&
-					alEqual(nth(3, ins), 28) &&
-					alTruthy(fixnump(nth(4, ins))) &&
-					(alWrap((nth(4, ins) * 8)) >= 216) &&
-					(alWrap((nth(4, ins) * 8)) < 264)) {
-					return true
+			if (!pairp(ins)) {
+				return nil
+			} else if alEqual(arch, "a64") {
+				isSt, base, lo, hi := xavT2A64StoreSpan(ins)
+				if (alTruthy(isSt) && (base == 28) && (lo < 264) && (hi > 216)) {
+					return (!(alTruthy(hasCall) &&
+						(alEq(alHead(ins), alSym("str-x")) || alEq(alHead(ins), alSym("stur-x"))) &&
+						alEqual(nth(1, ins), 31) &&
+						(lo == 224)))
 				} else {
 					return nil
 				}
-			} else if (pairp(ins) &&
-				alEqual(alHead(ins), 71) &&
+			} else if (alEqual(alHead(ins), 71) &&
 				(xavListLen(ins) >= 3) &&
 				alTruthy(fixnump(nth(1, ins))) &&
-				(nth(1, ins) >= 216) &&
-				(nth(1, ins) < 264)) {
+				(nth(1, ins) < 264) &&
+				(alWrap((nth(1, ins) + 8)) > 216)) {
 				off := nth(1, ins)
 				reg := nth(2, ins)
 				prev := func() any { if (i > 0) { return alVecRef(imap, alWrap((i - 1))) }; return nil }()
 				zeroClr := alAnd(hasCall, func() any { return ((off == 224) && alEqual(prev, []any{163, reg, reg})) })
 				return (!alTruthy(zeroClr))
-			} else if (pairp(ins) &&
-				alEqual(alHead(ins), 150) &&
+			} else if (alEqual(alHead(ins), 150) &&
 				(xavListLen(ins) >= 3) &&
-				alTruthy(fixnump(nth(1, ins)))) {
-				off := nth(1, ins)
-				if ((off == 216) || ((off >= 232) && (off < 264))) {
-					return true
-				} else if (off == 224) {
-					return ((!(alEqual(nth(2, ins), 0))) || (!alTruthy(hasCall)))
-				} else {
-					return nil
-				}
+				alTruthy(fixnump(nth(1, ins))) &&
+				(nth(1, ins) < 264) &&
+				(alWrap((nth(1, ins) + 8)) > 216)) {
+				return (!(alTruthy(hasCall) && (nth(1, ins) == 224) && alEqual(nth(2, ins), 0)))
 			} else {
 				return nil
 			}
@@ -5145,37 +5045,63 @@ func xavT2MergeMvmin(ks any, cand any, mvmin any) any {
 	}
 }
 
-// Collect direct/indirect tailcall targets of x86-64 MIR `insts` (op 7 to another function label, or op 60 `'indirect`).
+// Collect direct/indirect/conditional tailcall targets of x86-64 MIR `imap` (`op 5/6/7/8` to any non-local non-trap
+// target, or non-jump-table `op 60` as `'indirect`); targets outside `fset` (such as `rt_*` helpers) record `'indirect`.
 // local
-func xavT2X64TailEdges(insts any, fset any, acc any) any {
-	if (!pairp(insts)) {
+func xavT2X64TailEdges(imap any, i int64, n int64, l2b any, fset any, acc any) any {
+	if (i >= n) {
 		return acc
 	} else {
-		ins := alHead(insts)
+		ins := alVecRef(imap, i)
 		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
-		if (alEqual(op, 7) && pairp(alTail(ins)) && stringp(nth(1, ins)) && alHas(fset, nth(1, ins))) {
-			return xavT2X64TailEdges(alTail(insts), fset, alCons(nth(1, ins), acc))
+		if (alEqual(op, 5) || alEqual(op, 6) || alEqual(op, 7) || alEqual(op, 8)) {
+			tgt := func() any {
+				if (alEqual(op, 5) || alEqual(op, 6)) {
+					if (xavListLen(ins) >= 3) {
+						return nth(2, ins)
+					} else {
+						return nil
+					}
+				} else if pairp(alTail(ins)) {
+					return nth(1, ins)
+				} else {
+					return nil
+				}
+			}()
+			if ((tgt == nil) || alHas(l2b, xavLblKey(tgt)) || alTruthy(xavTrapLabelP(tgt))) {
+				return xavT2X64TailEdges(imap, alWrap((i + 1)), n, l2b, fset, acc)
+			} else if (stringp(tgt) && alHas(fset, tgt)) {
+				return xavT2X64TailEdges(imap, alWrap((i + 1)), n, l2b, fset, alCons(tgt, acc))
+			} else {
+				return xavT2X64TailEdges(imap, alWrap((i + 1)), n, l2b, fset, alCons(alSym("indirect"), acc))
+			}
 		} else if alEqual(op, 60) {
-			return xavT2X64TailEdges(alTail(insts), fset, alCons(alSym("indirect"), acc))
+			_, tlbl := xavAmirJtblLoadSite(imap, 0, alWrap((i - 1)), xavI1(ins), 3)
+			if (tlbl == nil) {
+				return xavT2X64TailEdges(imap, alWrap((i + 1)), n, l2b, fset, alCons(alSym("indirect"), acc))
+			} else {
+				return xavT2X64TailEdges(imap, alWrap((i + 1)), n, l2b, fset, acc)
+			}
 		} else {
-			return xavT2X64TailEdges(alTail(insts), fset, acc)
+			return xavT2X64TailEdges(imap, alWrap((i + 1)), n, l2b, fset, acc)
 		}
 	}
 }
 
-// Collect `(fn-name . targets)` tail-edge list across `fents`.
+// Collect `(fn-name . targets)` tail-edge list across `fents` using indexed `(imap, l2b)` from `icache`.
 // local
-func xavT2CollectTailEdges(fents any, fset any, acc any) any {
+func xavT2CollectTailEdges(fents any, fset any, icache any, acc any) any {
 	if (!pairp(fents)) {
 		return acc
 	} else {
 		fe := alHead(fents)
 		fnName := func() any { if (pairp(fe) && stringp(nth(0, fe))) { return nth(0, fe) }; return nil }()
-		insts := func() any { if (pairp(fe) && (xavListLen(fe) >= 5)) { return nth(4, fe) }; return nil }()
-		ts := func() any { if (stringp(fnName) && pairp(insts)) { return xavT2X64TailEdges(insts, fset, nil) }; return nil }()
+		idxRes := func() any { if (stringp(fnName) && (!(icache == nil)) && alHas(icache, fnName)) { return alGet(icache, fnName) }; return nil }()
+		ts := func() any { if (idxRes == nil) { return func() any { if stringp(fnName) { return []any{alSym("indirect")} }; return nil }() }; return xavT2X64TailEdges(nth(1, idxRes), 0, nth(0, idxRes), nth(4, idxRes), fset, nil) }()
 		return xavT2CollectTailEdges(
 			alTail(fents),
 			fset,
+			icache,
 			func() any { if (ts == nil) { return acc }; return alCons(alCons(fnName, ts), acc) }(),
 		)
 	}
@@ -5266,7 +5192,7 @@ func xavT2SeedRawMvMvmin(fents any, lmod any, mvmin any, icache any) any {
 			cand1 := xavT2MvminCfgFix(meta, cand0, mvmin, icache, alWrap((2 + alLen(cand0))))
 			m1 := xavT2MergeMvmin(mapKeys(cand1), cand1, mvmin)
 			fset := xavT2FnNameSet(fents, map[any]any{})
-			edges := xavT2CollectTailEdges(fents, fset, nil)
+			edges := xavT2CollectTailEdges(fents, fset, icache, nil)
 			if (edges == nil) {
 				return m1
 			} else {
@@ -5336,6 +5262,47 @@ func xavTier2VerifyLoop(arch string, fents any, posAfns any, fmap any, seenAfns 
 				}
 			}
 		}
+	}
+}
+
+// Collect set of bound AIR-L `raw-mv` function names across MIR entries `fents` (empty map when `lmod` is absent).
+// local
+func xavT2RawMvSetLoop(fents any, posAfns any, fmap any, acc XaiStrSet) XaiStrSet {
+	if (!pairp(fents)) {
+		return acc
+	} else {
+		fe := alHead(fents)
+		pafn := func() any { if pairp(posAfns) { return alHead(posAfns) }; return nil }()
+		nextP := func() any { if pairp(posAfns) { return alTail(posAfns) }; return nil }()
+		fnName := func() any { if (pairp(fe) && stringp(nth(0, fe))) { return nth(0, fe) }; return nil }()
+		if (!stringp(fnName)) {
+			return xavT2RawMvSetLoop(alTail(fents), nextP, fmap, acc)
+		} else {
+			ok, _, afn := xavT2BindOneAirFn(fe, fnName, fmap, pafn, true)
+			parts := func() any { if (alTruthy(ok) && (!(afn == nil))) { return xavT2AirFnParts(afn) }; return nil }()
+			conv := func() any { if (parts == nil) { return "legacy" }; return xavT2AirConv(nth(2, parts)) }()
+			return xavT2RawMvSetLoop(
+				alTail(fents),
+				nextP,
+				fmap,
+				func() any { if alTruthy(xavT2ConvHasP(conv, "raw-mv")) { return alPut(acc, fnName, true) }; return acc }(),
+			)
+		}
+	}
+}
+
+// Map each bound AIR-L `raw-mv` MIR function name in `fents` to `t` (empty map when `lmod` is absent).
+func xavT2RawMvSet(fents any, lmod any) XaiStrSet {
+	afns := func() any { if (lmod == nil) { return nil }; return xavT2LmodFuncs(lmod) }()
+	if ((afns == nil) || (!pairp(fents))) {
+		return map[any]any{}
+	} else {
+		return xavT2RawMvSetLoop(
+			fents,
+			func() any { if (xavListLen(fents) == xavListLen(afns)) { return afns }; return nil }(),
+			xavT2AirFnMap(afns, map[any]any{}),
+			map[any]any{},
+		)
 	}
 }
 

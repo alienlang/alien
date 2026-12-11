@@ -5,7 +5,7 @@ export const lineHQ4 = (q) => Math.ceil(q * 1.25);
 export class TextMeasurer {
 constructor({ ctx, segmenter } = {}) {
 this.ctx = ctx;
-this.seg = segmenter !== undefined ? segmenter : typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
+this.seg = segmenter !== undefined ? segmenter : globalThis.Intl?.Segmenter ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : null;
 this.recent = new Map(); this.pinned = new Map();
 }
 wq4(s) { return Math.ceil(this.ctx.measureText(s).width * 16); }
