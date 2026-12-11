@@ -3245,7 +3245,8 @@ xar_st_run_one(Idx, Td) ->
         25 -> xar_st_r4_11_sem(Td);
         26 -> A = xar_st_rev_parity(Td),
         B = xar_st_audit_len_nan(Td),
-        case al_truthy(A) of true -> B; false -> nil end;
+        C = xar_st_render_esc_inject(Td),
+        case al_truthy(A) of true -> case al_truthy(B) of true -> C; false -> nil end; false -> nil end;
         27 -> xar_st_sol_5_compact();
         28 -> xar_st_containers_and_helpers(Td);
         29 -> xar_st_wave2_typing(Td);

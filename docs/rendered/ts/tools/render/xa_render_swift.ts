@@ -151,12 +151,19 @@ function xarSkSanitizeBlkLoop(s: string, i: bigint, n: bigint, seg: bigint, acc:
         );
       })()))) {
       return xarSkSanitizeBlkLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons(" ", xarCgeFlush(s, seg, al_wrap((i + 1n)), acc)));
+    } else if (al_truthy(xarCoreMLsPsP(s, i, n, cc))) {
+      return xarSkSanitizeBlkLoop(s, al_wrap((i + 3n)), n, al_wrap((i + 3n)), cons(" ", xarCgeFlush(s, seg, i, acc)));
     } else if ((cc >= 128n)) {
-      const k = xarUtf8SeqLen(s, i, n);
-      if ((k > 0n)) {
-        return xarSkSanitizeBlkLoop(s, al_wrap((i + k)), n, seg, acc);
+      const bk = xarCppBidiLen(s, i, n);
+      if ((bk > 0n)) {
+        return xarSkSanitizeBlkLoop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), cons("?", xarCgeFlush(s, seg, i, acc)));
       } else {
-        return xarSkSanitizeBlkLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons("?", xarCgeFlush(s, seg, i, acc)));
+        const k = xarUtf8SeqLen(s, i, n);
+        if ((k > 0n)) {
+          return xarSkSanitizeBlkLoop(s, al_wrap((i + k)), n, seg, acc);
+        } else {
+          return xarSkSanitizeBlkLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons("?", xarCgeFlush(s, seg, i, acc)));
+        }
       }
     } else {
       return xarSkSanitizeBlkLoop(s, al_wrap((i + 1n)), n, seg, acc);

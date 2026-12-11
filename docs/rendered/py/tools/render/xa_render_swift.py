@@ -115,12 +115,18 @@ def xar_sk_sanitize_blk_loop(s: str, i: int, n: int, seg: int, acc) -> str:
                     )
             )(al_at(s, al_wrap((i + 1)))))):
             return xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
+        elif al_truthy(xar_core_m_ls_ps_p(s, i, n, cc)):
+            return xar_sk_sanitize_blk_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), cons(" ", xar_cge_flush(s, seg, i, acc)))
         elif (cc >= 128):
-            k = xar_utf8_seq_len(s, i, n)
-            if (k > 0):
-                return xar_sk_sanitize_blk_loop(s, al_wrap((i + k)), n, seg, acc)
+            bk = xar_cpp_bidi_len(s, i, n)
+            if (bk > 0):
+                return xar_sk_sanitize_blk_loop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), cons("?", xar_cge_flush(s, seg, i, acc)))
             else:
-                return xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", xar_cge_flush(s, seg, i, acc)))
+                k = xar_utf8_seq_len(s, i, n)
+                if (k > 0):
+                    return xar_sk_sanitize_blk_loop(s, al_wrap((i + k)), n, seg, acc)
+                else:
+                    return xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", xar_cge_flush(s, seg, i, acc)))
         else:
             return xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, seg, acc)
 

@@ -103,12 +103,19 @@ fn xar_sk_sanitize_blk_loop(s: String, i: i64, n: i64, seg: i64, acc: Val) -> St
                 (((cc == 42) && (d == 47)) || ((cc == 47) && (d == 42)))
             }))) {
             xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", xar_cge_flush(s, seg, al_wrap((i + 1)), acc)))
+        } else if al_truthy(&(xar_core_m_ls_ps_p(s, i, n, cc))) {
+            xar_sk_sanitize_blk_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), cons(" ", xar_cge_flush(s, seg, i, acc)))
         } else if (cc >= 128) {
-            let k = xar_utf8_seq_len(s, i, n);
-            if (k > 0) {
-                xar_sk_sanitize_blk_loop(s, al_wrap((i + k)), n, seg, acc)
+            let bk = xar_cpp_bidi_len(s, i, n);
+            if (bk > 0) {
+                xar_sk_sanitize_blk_loop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), cons("?", xar_cge_flush(s, seg, i, acc)))
             } else {
-                xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", xar_cge_flush(s, seg, i, acc)))
+                let k = xar_utf8_seq_len(s, i, n);
+                if (k > 0) {
+                    xar_sk_sanitize_blk_loop(s, al_wrap((i + k)), n, seg, acc)
+                } else {
+                    xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", xar_cge_flush(s, seg, i, acc)))
+                }
             }
         } else {
             xar_sk_sanitize_blk_loop(s, al_wrap((i + 1)), n, seg, acc)

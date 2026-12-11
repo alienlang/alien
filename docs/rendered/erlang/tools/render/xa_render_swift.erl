@@ -101,20 +101,41 @@ xar_sk_sanitize_blk_loop(S, I, N, Seg, Acc) ->
                         al_wrap((I + 1)),
                         al_cons(" ", xar_cge_flush(S, Seg, al_wrap((I + 1)), Acc))
                     );
-                    false -> case (Cc >= 128) of
-                        true -> K = xar_utf8_seq_len(S, I, N),
-                        case (K > 0) of
-                            true -> xar_sk_sanitize_blk_loop(S, al_wrap((I + K)), N, Seg, Acc);
-                            false ->
-                                xar_sk_sanitize_blk_loop(
-                                    S,
-                                    al_wrap((I + 1)),
-                                    N,
-                                    al_wrap((I + 1)),
-                                    al_cons("?", xar_cge_flush(S, Seg, I, Acc))
-                                )
-                        end;
-                        false -> xar_sk_sanitize_blk_loop(S, al_wrap((I + 1)), N, Seg, Acc)
+                    false -> case al_truthy(xar_core_m_ls_ps_p(S, I, N, Cc)) of
+                        true -> xar_sk_sanitize_blk_loop(
+                            S,
+                            al_wrap((I + 3)),
+                            N,
+                            al_wrap((I + 3)),
+                            al_cons(" ", xar_cge_flush(S, Seg, I, Acc))
+                        );
+                        false -> case (Cc >= 128) of
+                            true -> Bk = xar_cpp_bidi_len(S, I, N),
+                            case (Bk > 0) of
+                                true ->
+                                    xar_sk_sanitize_blk_loop(
+                                        S,
+                                        al_wrap((I + Bk)),
+                                        N,
+                                        al_wrap((I + Bk)),
+                                        al_cons("?", xar_cge_flush(S, Seg, I, Acc))
+                                    );
+                                false ->
+                                    K = xar_utf8_seq_len(S, I, N),
+                                    case (K > 0) of
+                                        true -> xar_sk_sanitize_blk_loop(S, al_wrap((I + K)), N, Seg, Acc);
+                                        false ->
+                                            xar_sk_sanitize_blk_loop(
+                                                S,
+                                                al_wrap((I + 1)),
+                                                N,
+                                                al_wrap((I + 1)),
+                                                al_cons("?", xar_cge_flush(S, Seg, I, Acc))
+                                            )
+                                    end
+                            end;
+                            false -> xar_sk_sanitize_blk_loop(S, al_wrap((I + 1)), N, Seg, Acc)
+                        end
                     end
                 end
             end

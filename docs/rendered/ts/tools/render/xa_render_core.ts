@@ -968,12 +968,18 @@ export function xarCompactStrLoop(s: unknown, i: unknown, n: unknown, seg: unkno
       const acc2 = xarCoreMFlush(s, seg, i, acc);
       return xarCompactStrLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), (al_truthy(lastWs) ? acc2 : cons(" ", acc2)), true);
     } else if ((cc >= 128n)) {
-      const k = xarUtf8SeqLen(s, i, n);
-      if ((k > 0n)) {
-        return xarCompactStrLoop(s, al_wrap((i + k)), n, seg, acc, null);
-      } else {
+      const bk = xarCppBidiLen(s, i, n);
+      if ((bk > 0n)) {
         const acc2 = xarCoreMFlush(s, seg, i, acc);
-        return xarCompactStrLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons("?", acc2), null);
+        return xarCompactStrLoop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), cons("?", acc2), null);
+      } else {
+        const k = xarUtf8SeqLen(s, i, n);
+        if ((k > 0n)) {
+          return xarCompactStrLoop(s, al_wrap((i + k)), n, seg, acc, null);
+        } else {
+          const acc2 = xarCoreMFlush(s, seg, i, acc);
+          return xarCompactStrLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), cons("?", acc2), null);
+        }
       }
     } else {
       return xarCompactStrLoop(s, al_wrap((i + 1n)), n, seg, acc, null);
@@ -982,7 +988,7 @@ export function xarCompactStrLoop(s: unknown, i: unknown, n: unknown, seg: unkno
 }
 
 /**
- * Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `* /`
+ * Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `* /`
  * and `/ *` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
  */
 export function xarSanitizeCommentLoop(s: unknown, i: unknown, n: unknown, seg: unknown, isBlock: unknown, acc: unknown): unknown {
@@ -1015,12 +1021,18 @@ export function xarSanitizeCommentLoop(s: unknown, i: unknown, n: unknown, seg: 
       const acc2 = xarCoreMFlush(s, seg, al_wrap((i + 1n)), acc);
       return xarSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons(" ", acc2));
     } else if ((cc >= 128n)) {
-      const k = xarUtf8SeqLen(s, i, n);
-      if ((k > 0n)) {
-        return xarSanitizeCommentLoop(s, al_wrap((i + k)), n, seg, isBlock, acc);
-      } else {
+      const bk = xarCppBidiLen(s, i, n);
+      if ((bk > 0n)) {
         const acc2 = xarCoreMFlush(s, seg, i, acc);
-        return xarSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons("?", acc2));
+        return xarSanitizeCommentLoop(s, al_wrap((i + bk)), n, al_wrap((i + bk)), isBlock, cons("?", acc2));
+      } else {
+        const k = xarUtf8SeqLen(s, i, n);
+        if ((k > 0n)) {
+          return xarSanitizeCommentLoop(s, al_wrap((i + k)), n, seg, isBlock, acc);
+        } else {
+          const acc2 = xarCoreMFlush(s, seg, i, acc);
+          return xarSanitizeCommentLoop(s, al_wrap((i + 1n)), n, al_wrap((i + 1n)), isBlock, cons("?", acc2));
+        }
       }
     } else {
       return xarSanitizeCommentLoop(s, al_wrap((i + 1n)), n, seg, isBlock, acc);

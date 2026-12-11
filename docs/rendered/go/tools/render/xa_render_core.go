@@ -1120,12 +1120,18 @@ func xarCompactStrLoop(s any, i any, n any, seg any, acc any, lastWs any) any {
 				true,
 			)
 		} else if (cc >= 128) {
-			k := xarUtf8SeqLen(s, i, n)
-			if (k > 0) {
-				return xarCompactStrLoop(s, alWrap((i + k)), n, seg, acc, nil)
-			} else {
+			bk := xarCppBidiLen(s, i, n)
+			if (bk > 0) {
 				acc2 := xarCoreMFlush(s, seg, i, acc)
-				return xarCompactStrLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), alCons("?", acc2), nil)
+				return xarCompactStrLoop(s, alWrap((i + bk)), n, alWrap((i + bk)), alCons("?", acc2), nil)
+			} else {
+				k := xarUtf8SeqLen(s, i, n)
+				if (k > 0) {
+					return xarCompactStrLoop(s, alWrap((i + k)), n, seg, acc, nil)
+				} else {
+					acc2 := xarCoreMFlush(s, seg, i, acc)
+					return xarCompactStrLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), alCons("?", acc2), nil)
+				}
 			}
 		} else {
 			return xarCompactStrLoop(s, alWrap((i + 1)), n, seg, acc, nil)
@@ -1133,7 +1139,7 @@ func xarCompactStrLoop(s any, i any, n any, seg any, acc any, lastWs any) any {
 	}
 }
 
-// Strip line breaks (including U+2028/U+2029), NUL bytes, and ill-formed UTF-8 bytes, and break `*/`
+// Strip line breaks (including U+2028/U+2029), NUL bytes, bidi control characters, and ill-formed UTF-8 bytes, and break `*/`
 // and `/*` inside block comments so rendered comments stay syntactically safe across all targets (including Rust nested comments).
 func xarSanitizeCommentLoop(s any, i any, n any, seg any, isBlock any, acc any) any {
 	if (i >= n) {
@@ -1162,12 +1168,18 @@ func xarSanitizeCommentLoop(s any, i any, n any, seg any, isBlock any, acc any) 
 			acc2 := xarCoreMFlush(s, seg, alWrap((i + 1)), acc)
 			return xarSanitizeCommentLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), isBlock, alCons(" ", acc2))
 		} else if (cc >= 128) {
-			k := xarUtf8SeqLen(s, i, n)
-			if (k > 0) {
-				return xarSanitizeCommentLoop(s, alWrap((i + k)), n, seg, isBlock, acc)
-			} else {
+			bk := xarCppBidiLen(s, i, n)
+			if (bk > 0) {
 				acc2 := xarCoreMFlush(s, seg, i, acc)
-				return xarSanitizeCommentLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), isBlock, alCons("?", acc2))
+				return xarSanitizeCommentLoop(s, alWrap((i + bk)), n, alWrap((i + bk)), isBlock, alCons("?", acc2))
+			} else {
+				k := xarUtf8SeqLen(s, i, n)
+				if (k > 0) {
+					return xarSanitizeCommentLoop(s, alWrap((i + k)), n, seg, isBlock, acc)
+				} else {
+					acc2 := xarCoreMFlush(s, seg, i, acc)
+					return xarSanitizeCommentLoop(s, alWrap((i + 1)), n, alWrap((i + 1)), isBlock, alCons("?", acc2))
+				}
 			}
 		} else {
 			return xarSanitizeCommentLoop(s, alWrap((i + 1)), n, seg, isBlock, acc)

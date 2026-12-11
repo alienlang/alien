@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1565,7 +1565,7 @@ pub fn xar_render_impl_env(f: Val, env: Val, stbl: Val, lang: Val) -> Val {
             concat(bodies, "# ", note, cnote, "\nclass ", label, xar_py_tgen(tvars, bounds, env, stbl, kw, None), ":\n", (if tbl.is_none() { "    pass\n" } else { xar_impl_py_binds(tbl, None) }), "\n", fwd)
         } else if (lang == "js") {
             let bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None);
-            concat(bodies, "/** ", note, cnote, (if tvars.is_none() { "" } else { concat(" @template ", string_join(tvars, ", ")) }), " @type {", tname, "<", tystr, ">} */\n", "const ", label, " = Object.freeze({", (if tbl.is_none() { "" } else { concat(" ", xar_impl_obj_entries(tbl, None), " ") }), "});\n\n", fwd)
+            concat(bodies, "/** ", note, xar_sanitize_comment(cnote, true), (if tvars.is_none() { "" } else { concat(" @template ", string_join(tvars, ", ")) }), " @type {", tname, "<", xar_sanitize_comment(tystr, true), ">} */\n", "const ", label, " = Object.freeze({", (if tbl.is_none() { "" } else { concat(" ", xar_impl_obj_entries(tbl, None), " ") }), "});\n\n", fwd)
         } else if ((lang == "ts") && (!tvars.is_none())) {
             let bodies = xar_render_impl_bodies(renamed, env, stbl, lang, None);
             let ents = xar_ts_impl_entries(f, ty, tbl, xar_impl_tpset_of(tvars, f), env, stbl, kw);
@@ -2552,8 +2552,8 @@ pub fn xar_render_module(form: Val, stbl: Val, lang: Val, annotate: Val) -> Val 
     }
 }
 
-/// Map an Alien FFI boundary type name to its Rust C-ABI type string.
-pub fn xar_ffi_rust_ty(tname: String) -> String {
+/// Map an Alien FFI boundary type name to its sanitized Rust C-ABI type string.
+pub fn xar_ffi_rust_ty(tname: String, kw: Val) -> String {
     if ((tname == "i64") || (tname == "int")) {
         "i64"
     } else if (tname == "u64") {
@@ -2562,6 +2562,18 @@ pub fn xar_ffi_rust_ty(tname: String) -> String {
         "i32"
     } else if (tname == "u32") {
         "u32"
+    } else if (tname == "i16") {
+        "i16"
+    } else if (tname == "u16") {
+        "u16"
+    } else if (tname == "i8") {
+        "i8"
+    } else if (tname == "u8") {
+        "u8"
+    } else if (tname == "isize") {
+        "isize"
+    } else if (tname == "usize") {
+        "usize"
     } else if (tname == "f64") {
         "f64"
     } else if (tname == "f32") {
@@ -2575,7 +2587,7 @@ pub fn xar_ffi_rust_ty(tname: String) -> String {
     } else if (tname == "void") {
         "()"
     } else {
-        tname
+        xar_pascal_ident(tname, kw)
     }
 }
 
@@ -2591,7 +2603,7 @@ pub fn xar_ffi_fmt_params_loop(ps: Val, lang: Val, kw: Val, acc: Val) -> Val {
             xar_sanitize_ident(p.to_string(), lang, kw)
         };
         let pty = (if (pairp(p) && pairp(tail(p))) { head(tail(p)) } else { None });
-        let ts = (if al_truthy(&(xar_ffi_cfn_ty_p(pty))) { xar_ffi_cfn_text(pty, lang) } else { (if pty.is_none() { "i64" } else { (if (lang == "rust") { xar_ffi_rust_ty(string_downcase(pty.to_string())) } else { string_downcase(pty.to_string()) }) }) });
+        let ts = (if al_truthy(&(xar_ffi_cfn_ty_p(pty))) { xar_ffi_cfn_text(pty, lang, kw) } else { (if pty.is_none() { "i64" } else { (if (lang == "rust") { xar_ffi_rust_ty(string_downcase(pty.to_string()), kw) } else { string_downcase(pty.to_string()) }) }) });
         xar_ffi_fmt_params_loop(tail(ps), lang, kw, cons(concat(pn, ": ", ts), acc))
     }
 }
@@ -2611,23 +2623,23 @@ pub fn xar_ffi_cfn_ty_p(ty: Val) -> bool {
 }
 
 /// Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
-pub fn xar_ffi_cfn_member_tys(ps: Val, lang: Val, acc: Val) -> Val {
+pub fn xar_ffi_cfn_member_tys(ps: Val, lang: Val, kw: Val, acc: Val) -> Val {
     if (!pairp(ps)) {
         reverse(acc)
     } else {
         let p = head(ps);
         let t0 = (if (pairp(p) && pairp(tail(p))) { string_downcase(head(tail(p)).to_string()) } else { "i64" });
-        xar_ffi_cfn_member_tys(tail(ps), lang, cons((if (lang == "rust") { xar_ffi_rust_ty(t0) } else { t0 }), acc))
+        xar_ffi_cfn_member_tys(tail(ps), lang, kw, cons((if (lang == "rust") { xar_ffi_rust_ty(t0, kw) } else { t0 }), acc))
     }
 }
 
 /// Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
-pub fn xar_ffi_cfn_text(ty: Val, lang: String) -> String {
+pub fn xar_ffi_cfn_text(ty: Val, lang: String, kw: Val) -> String {
     let ps = head(tail(ty));
     let rty = string_downcase((nth(3, ty)).to_string());
-    let mts = string_join(xar_ffi_cfn_member_tys(ps, lang, None), ", ");
+    let mts = string_join(xar_ffi_cfn_member_tys(ps, lang, kw, None), ", ");
     if (lang == "rust") {
-        concat("extern \"C\" fn(", mts, ")", (if (rty == "void") { "" } else { concat(" -> ", xar_ffi_rust_ty(rty)) }))
+        concat("extern \"C\" fn(", mts, ")", (if (rty == "void") { "" } else { concat(" -> ", xar_ffi_rust_ty(rty, kw)) }))
     } else {
         concat("c-fn(", mts, ") -> ", rty)
     }
@@ -2635,7 +2647,7 @@ pub fn xar_ffi_cfn_text(ty: Val, lang: String) -> String {
 
 /// Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
 pub fn xar_ffi_cb_sig_text(ps: Val, rty: Val) -> String {
-    concat(string_join(xar_ffi_cfn_member_tys(ps, "alien", None), ","), "->", string_downcase(rty.to_string()))
+    concat(string_join(xar_ffi_cfn_member_tys(ps, "alien", HashMap::new(), None), ","), "->", string_downcase(rty.to_string()))
 }
 
 /// Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
@@ -2806,7 +2818,17 @@ pub fn xar_ffi_ret_name(tail_2: Val) -> String {
     }
 }
 
-/// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+/// Sanitize one single-line FFI comment payload using C++20 rules (trailing `\` splice + trigraphs + bidi) when `lang` is `"cpp"`.
+// local
+fn xar_ffi_san_line(s: String, lang: String) -> String {
+    if (lang == "cpp") {
+        xar_cpp_sanitize_comment(s, None)
+    } else {
+        xar_sanitize_comment(s, None)
+    }
+}
+
+/// Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 pub fn xar_render_extern_c(f: Val, env: Val, lang: Val) -> String {
     let kw = xar_env_kw(env);
     let aname = (if pairp(tail(f)) { head(tail(f)).to_string() } else { "extern_fn" });
@@ -2816,21 +2838,23 @@ pub fn xar_render_extern_c(f: Val, env: Val, lang: Val) -> String {
     let rname = xar_ffi_ret_name(rtail);
     let san = xar_sanitize_ident(aname, lang, kw);
     let pstr = xar_ffi_fmt_params_loop(ps, lang, kw, None);
-    let csan = xar_sanitize_comment(csym, None);
     if (lang == "rust") {
-        let ret_s = (if (rname == "void") { "" } else { concat(" -> ", xar_ffi_rust_ty(rname)) });
+        let ret_s = (if (rname == "void") { "" } else { concat(" -> ", xar_ffi_rust_ty(rname, kw)) });
         let lnk = (if (san == csym) { "" } else { concat("    #[link_name = ", xar_escape_str(csym), "]\n") });
         concat("// !caps: !ffi\nextern \"C\" {\n", lnk, "    pub fn ", san, "(", pstr, ")", ret_s, ";\n}\n\n")
-    } else if (lang == "py") {
-        concat("# !caps: !ffi\n# extern-c: ", xar_sanitize_comment(aname, None), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
-    } else if (lang == "erl") {
-        concat("% !caps: !ffi\n% extern-c: ", xar_sanitize_comment(aname, None), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
     } else {
-        concat("// !caps: !ffi\n// extern-c: ", xar_sanitize_comment(aname, None), " -> \"", csan, "\"(", pstr, ") -> ", rname, "\n\n")
+        let body = xar_ffi_san_line(concat(aname, " -> \"", csym, "\"(", pstr, ") -> ", rname), lang);
+        if (lang == "py") {
+            concat("# !caps: !ffi\n# extern-c: ", body, "\n\n")
+        } else if (lang == "erl") {
+            concat("% !caps: !ffi\n% extern-c: ", body, "\n\n")
+        } else {
+            concat("// !caps: !ffi\n// extern-c: ", body, "\n\n")
+        }
     }
 }
 
-/// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+/// Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 pub fn xar_render_export_c(f: Val, env: Val, lang: Val) -> String {
     let kw = xar_env_kw(env);
     let csym = (if pairp(tail(f)) { head(tail(f)).to_string() } else { "export_fn" });
@@ -2839,21 +2863,28 @@ pub fn xar_render_export_c(f: Val, env: Val, lang: Val) -> String {
     let rtail = (if (xar_proper_list_len(f) >= 5) { tail(tail(tail(tail(f)))) } else { None });
     let rname = xar_ffi_ret_name(rtail);
     let pstr = xar_ffi_fmt_params_loop(ps, lang, kw, None);
-    let csan = xar_sanitize_comment(csym, None);
-    let asan = xar_sanitize_comment(afn, None);
     if (lang == "rust") {
+        let c_san = xar_sanitize_ident(csym, "rust", kw);
+        let attr = if (c_san == csym) {
+            "#[no_mangle]\n"
+        } else {
+            concat("#[export_name = ", xar_escape_str(csym), "]\n")
+        };
         let fn_san = xar_sanitize_ident(afn, "rust", kw);
         let args_s = xar_ffi_arg_names_loop(ps, "rust", kw, None);
         let is_void = (rname == "void");
-        let ret_s = (if al_truthy(&(is_void)) { "" } else { concat(" -> ", xar_ffi_rust_ty(rname)) });
+        let ret_s = (if al_truthy(&(is_void)) { "" } else { concat(" -> ", xar_ffi_rust_ty(rname, kw)) });
         let call_s = concat(fn_san, "(", args_s, ")", (if al_truthy(&(is_void)) { ";" } else { "" }));
-        concat("#[no_mangle]\npub extern \"C\" fn ", csym, "(", pstr, ")", ret_s, " {\n    ", call_s, "\n}\n\n")
-    } else if (lang == "py") {
-        concat("# export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
-    } else if (lang == "erl") {
-        concat("% export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+        concat(attr, "pub extern \"C\" fn ", c_san, "(", pstr, ")", ret_s, " {\n    ", call_s, "\n}\n\n")
     } else {
-        concat("// export-c: \"", csan, "\" -> ", asan, "(", pstr, ") -> ", rname, "\n\n")
+        let body = xar_ffi_san_line(concat("\"", csym, "\" -> ", afn, "(", pstr, ") -> ", rname), lang);
+        if (lang == "py") {
+            concat("# export-c: ", body, "\n\n")
+        } else if (lang == "erl") {
+            concat("% export-c: ", body, "\n\n")
+        } else {
+            concat("// export-c: ", body, "\n\n")
+        }
     }
 }
 

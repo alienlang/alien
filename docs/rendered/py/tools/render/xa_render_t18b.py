@@ -295,13 +295,15 @@ def xar_t18b_trait_effs(f):
         else:
             return tail(hit)
 
-# Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+# Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 def xar_t18b_trait_eff_comment(f, pfx: str) -> str:
     es = xar_t18b_trait_effs(f)
     if (es is None):
         return ""
     else:
-        return (pfx + "Effects: " + string_join(xar_map_list(es, (lambda e: str(e))), " ") + "\n")
+        raw = string_join(xar_map_list(es, (lambda e: str(e))), " ")
+        is_blk = al_equal(pfx, " * ")
+        return (pfx + "Effects: " + xar_cpp_sanitize_comment(raw, is_blk) + "\n")
 
 # Return true when a trait form was marked `(:alien-t18b-dyn)` by the T18B pre-pass.
 def xar_t18b_trait_is_dyn_p(f) -> bool:

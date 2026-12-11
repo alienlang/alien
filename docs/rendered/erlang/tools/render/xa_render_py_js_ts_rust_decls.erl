@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 144 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_trait_dflt_ty/1, xar_trait_method_sig/5, xar_ty_list_mentions_sym_p/2, xar_ty_mentions_sym_nested_p/3, xar_params_mention_sym_nested_p/2, xar_trait_method_needs_sized_p/2, xar_trait_note/1, xar_bounds_join/7, xar_py_tgen/6, xar_br_tgen/7, xar_bounds_note_in/7, xar_bounds_note/5, xar_multi_bound_p/1, xar_ts_ext_fwd_decls/5, xar_render_trait_env/4, xar_impl_ty_label_in/3, xar_trait_dflt_of/2, xar_trait_default_method_code/9, xar_rust_default_body/4, xar_trait_defaults_companion/6, xar_impl_ty_label/1, xar_impl_label_in/7, xar_ts_super_getters/7, xar_render_impl_bodies/5, xar_render_impl_rust_items/4, xar_impl_fn_name_for/5, xar_render_impl_rust_items_of/3, xar_ts_impl_entries/7, xar_impl_tpset_of/2, xar_impl_tparams/4, xar_impl_fn_name/5, xar_impl_member_names_in/5, xar_impl_member_table/5, xar_impl_py_binds/2, xar_impl_obj_entries/2, xar_impl_is_last_p/2, xar_ident_like_p/1, xar_rust_clone_bound_args/2, xar_ty_head_label/1, xar_ty_elem_head/1, xar_py_elem_guard/3, xar_impl_len_guard/4, xar_impl_resolve_tkey/3, xar_js_prim_tyname_p/1, xar_tkey_mod/2, xar_py_adt_variant_names/6, xar_js_adt_tag_checks/9, xar_str_lt_loop/3, xar_str_insert_sorted/2, xar_ts_sort_field_names/3, xar_ts_entry_struct_sig/3, xar_ts_collect_struct_sigs/4, xar_ts_split_ambig_structs/7, xar_ts_ambig_clauses/6, xar_ts_struct_in_checks/4, xar_impl_type_test_ex/8, xar_split_testable/7, xar_order_entries/5, xar_impl_has_member_p/2, xar_impl_entries_for/9, xar_trait_dispatch_idx_loop/3, xar_trait_dispatch_idx/2, xar_forwarder_params/7, xar_forwarder_clauses/8, xar_render_forwarder_ex/8, xar_ts_any_params/2, xar_trait_method_lows/2, xar_trait_fwd_ident/4, xar_render_trait_forwarders_loop/12, xar_render_trait_forwarders/4, xar_rust_trait_fwd_loop/8, xar_rust_generic_forwarder/7, xar_rust_concrete_forwarder/6, xar_rust_trait_forwarders/3, xar_trim_trailing_blank/1, xar_render_impl_env/4, xar_js_struct_assigns/2, xar_render_export/2, xar_export_names/2, xar_prep_data_fields_in/9, xar_js_data_jsdoc/5, xar_py_data_has_self_p/3, xar_render_data_py_in/9, xar_render_data_rust_in/8, xar_render_data_ts_in/10, xar_render_data_js_in/10, xar_render_data_env/4, xar_render_type_alias_env/4, xar_indent_lines_loop/6, xar_indent_block/2, xar_parse_import_opts/5, xar_san_sym_list/4, xar_ts_fmt_only_specs_seen/5, xar_ts_fmt_only_specs/4, xar_ts_render_ext_import_seen/3, xar_rust_only_syms/5, xar_render_import_in/3, xar_wrap_rust_mods/3, xar_collect_mod_flat_defs/5, xar_collect_top_defs_loop/5, xar_seed_def_names_loop/5, xar_env_seed_top_defs_in/4, xar_env_seed_top_defs/3, xar_docblock_form_p/1, xar_render_doc_prefix_loop/4, xar_render_doc_jsdoc_body/2, xar_render_docblock_lines/2, xar_render_docblock_for/5, xar_ts_ext_import_p/2, xar_ts_hoist_mod_imports/5, xar_render_module_env/7, xar_ts_fresh_imp_id/3, xar_ts_seed_id_list/2, xar_ts_seed_data_variants/4, xar_ts_seed_top_taken/4, xar_ts_prescan_only_ids/4, xar_ts_prescan_imports_loop/4, xar_ts_prescan_imports/2, xar_render_module/4, xar_ffi_rust_ty/1, xar_ffi_fmt_params_loop/4, xar_ffi_cfn_ty_p/1, xar_ffi_cfn_member_tys/3, xar_ffi_cfn_text/2, xar_ffi_cb_sig_text/2, xar_ffi_cb_norm_expr/1, xar_ffi_cb_norm_list/2, xar_ffi_cb_rev_onto/2, xar_ffi_cb_any_p/1, xar_ffi_cb_norm_forms/1, xar_ffi_arg_names_loop/4, xar_ffi_ret_name/1, xar_render_extern_c/3, xar_render_export_c/3, xar_top_decl_form_p/1, xar_render_top_form_env/8, xar_render_top_loop_env_full/11, xar_render_top_loop_env_seen/10, xar_render_top_loop_env/9]).
+-export([xar_trait_dflt_ty/1, xar_trait_method_sig/5, xar_ty_list_mentions_sym_p/2, xar_ty_mentions_sym_nested_p/3, xar_params_mention_sym_nested_p/2, xar_trait_method_needs_sized_p/2, xar_trait_note/1, xar_bounds_join/7, xar_py_tgen/6, xar_br_tgen/7, xar_bounds_note_in/7, xar_bounds_note/5, xar_multi_bound_p/1, xar_ts_ext_fwd_decls/5, xar_render_trait_env/4, xar_impl_ty_label_in/3, xar_trait_dflt_of/2, xar_trait_default_method_code/9, xar_rust_default_body/4, xar_trait_defaults_companion/6, xar_impl_ty_label/1, xar_impl_label_in/7, xar_ts_super_getters/7, xar_render_impl_bodies/5, xar_render_impl_rust_items/4, xar_impl_fn_name_for/5, xar_render_impl_rust_items_of/3, xar_ts_impl_entries/7, xar_impl_tpset_of/2, xar_impl_tparams/4, xar_impl_fn_name/5, xar_impl_member_names_in/5, xar_impl_member_table/5, xar_impl_py_binds/2, xar_impl_obj_entries/2, xar_impl_is_last_p/2, xar_ident_like_p/1, xar_rust_clone_bound_args/2, xar_ty_head_label/1, xar_ty_elem_head/1, xar_py_elem_guard/3, xar_impl_len_guard/4, xar_impl_resolve_tkey/3, xar_js_prim_tyname_p/1, xar_tkey_mod/2, xar_py_adt_variant_names/6, xar_js_adt_tag_checks/9, xar_str_lt_loop/3, xar_str_insert_sorted/2, xar_ts_sort_field_names/3, xar_ts_entry_struct_sig/3, xar_ts_collect_struct_sigs/4, xar_ts_split_ambig_structs/7, xar_ts_ambig_clauses/6, xar_ts_struct_in_checks/4, xar_impl_type_test_ex/8, xar_split_testable/7, xar_order_entries/5, xar_impl_has_member_p/2, xar_impl_entries_for/9, xar_trait_dispatch_idx_loop/3, xar_trait_dispatch_idx/2, xar_forwarder_params/7, xar_forwarder_clauses/8, xar_render_forwarder_ex/8, xar_ts_any_params/2, xar_trait_method_lows/2, xar_trait_fwd_ident/4, xar_render_trait_forwarders_loop/12, xar_render_trait_forwarders/4, xar_rust_trait_fwd_loop/8, xar_rust_generic_forwarder/7, xar_rust_concrete_forwarder/6, xar_rust_trait_forwarders/3, xar_trim_trailing_blank/1, xar_render_impl_env/4, xar_js_struct_assigns/2, xar_render_export/2, xar_export_names/2, xar_prep_data_fields_in/9, xar_js_data_jsdoc/5, xar_py_data_has_self_p/3, xar_render_data_py_in/9, xar_render_data_rust_in/8, xar_render_data_ts_in/10, xar_render_data_js_in/10, xar_render_data_env/4, xar_render_type_alias_env/4, xar_indent_lines_loop/6, xar_indent_block/2, xar_parse_import_opts/5, xar_san_sym_list/4, xar_ts_fmt_only_specs_seen/5, xar_ts_fmt_only_specs/4, xar_ts_render_ext_import_seen/3, xar_rust_only_syms/5, xar_render_import_in/3, xar_wrap_rust_mods/3, xar_collect_mod_flat_defs/5, xar_collect_top_defs_loop/5, xar_seed_def_names_loop/5, xar_env_seed_top_defs_in/4, xar_env_seed_top_defs/3, xar_docblock_form_p/1, xar_render_doc_prefix_loop/4, xar_render_doc_jsdoc_body/2, xar_render_docblock_lines/2, xar_render_docblock_for/5, xar_ts_ext_import_p/2, xar_ts_hoist_mod_imports/5, xar_render_module_env/7, xar_ts_fresh_imp_id/3, xar_ts_seed_id_list/2, xar_ts_seed_data_variants/4, xar_ts_seed_top_taken/4, xar_ts_prescan_only_ids/4, xar_ts_prescan_imports_loop/4, xar_ts_prescan_imports/2, xar_render_module/4, xar_ffi_rust_ty/2, xar_ffi_fmt_params_loop/4, xar_ffi_cfn_ty_p/1, xar_ffi_cfn_member_tys/4, xar_ffi_cfn_text/3, xar_ffi_cb_sig_text/2, xar_ffi_cb_norm_expr/1, xar_ffi_cb_norm_list/2, xar_ffi_cb_rev_onto/2, xar_ffi_cb_any_p/1, xar_ffi_cb_norm_forms/1, xar_ffi_arg_names_loop/4, xar_ffi_ret_name/1, xar_render_extern_c/3, xar_render_export_c/3, xar_top_decl_form_p/1, xar_render_top_form_env/8, xar_render_top_loop_env_full/11, xar_render_top_loop_env_seen/10, xar_render_top_loop_env/9]).
 
 %% Parameter type each target falls back to when a trait method header leaves a parameter untyped.
 % -spec xar_trait_dflt_ty(string()) -> string().
@@ -1796,10 +1796,10 @@ xar_render_impl_env(F, Env, Stbl, Lang) ->
 end ++ "\n" ++ Fwd);
                 false -> case (Lang =:= "js") of
                     true -> Bodies_1 = xar_render_impl_bodies(Renamed, Env, Stbl, Lang, nil),
-                    (Bodies_1 ++ "/** " ++ Note ++ Cnote ++ case (Tvars =:= nil orelse Tvars =:= []) of
+                    (Bodies_1 ++ "/** " ++ Note ++ xar_sanitize_comment(Cnote, true) ++ case (Tvars =:= nil orelse Tvars =:= []) of
     true -> "";
     false -> (" @template " ++ string_join(Tvars, ", "))
-end ++ " @type {" ++ Tname ++ "<" ++ Tystr ++ ">} */\n" ++ "const " ++ Label ++ " = Object.freeze({" ++ case (Tbl =:= nil orelse Tbl =:= []) of
+end ++ " @type {" ++ Tname ++ "<" ++ xar_sanitize_comment(Tystr, true) ++ ">} */\n" ++ "const " ++ Label ++ " = Object.freeze({" ++ case (Tbl =:= nil orelse Tbl =:= []) of
     true -> "";
     false -> (" " ++ xar_impl_obj_entries(Tbl, nil) ++ " ")
 end ++ "});\n\n" ++ Fwd);
@@ -2950,9 +2950,9 @@ xar_render_module(Form, Stbl, Lang, Annotate) ->
         false -> Body
     end.
 
-%% Map an Alien FFI boundary type name to its Rust C-ABI type string.
-% -spec xar_ffi_rust_ty(string()) -> string().
-xar_ffi_rust_ty(Tname) ->
+%% Map an Alien FFI boundary type name to its sanitized Rust C-ABI type string.
+% -spec xar_ffi_rust_ty(string(), any()) -> string().
+xar_ffi_rust_ty(Tname, Kw) ->
     case ((Tname =:= "i64") orelse (Tname =:= "int")) of
         true -> "i64";
         false -> case (Tname =:= "u64") of
@@ -2961,19 +2961,37 @@ xar_ffi_rust_ty(Tname) ->
                 true -> "i32";
                 false -> case (Tname =:= "u32") of
                     true -> "u32";
-                    false -> case (Tname =:= "f64") of
-                        true -> "f64";
-                        false -> case (Tname =:= "f32") of
-                            true -> "f32";
-                            false -> case (Tname =:= "bool") of
-                                true -> "bool";
-                                false -> case (Tname =:= "c-ptr") of
-                                    true -> "*mut core::ffi::c_void";
-                                    false -> case (Tname =:= "c-str") of
-                                        true -> "*const core::ffi::c_char";
-                                        false -> case (Tname =:= "void") of
-                                            true -> "()";
-                                            false -> Tname
+                    false -> case (Tname =:= "i16") of
+                        true -> "i16";
+                        false -> case (Tname =:= "u16") of
+                            true -> "u16";
+                            false -> case (Tname =:= "i8") of
+                                true -> "i8";
+                                false -> case (Tname =:= "u8") of
+                                    true -> "u8";
+                                    false -> case (Tname =:= "isize") of
+                                        true -> "isize";
+                                        false -> case (Tname =:= "usize") of
+                                            true -> "usize";
+                                            false -> case (Tname =:= "f64") of
+                                                true -> "f64";
+                                                false -> case (Tname =:= "f32") of
+                                                    true -> "f32";
+                                                    false -> case (Tname =:= "bool") of
+                                                        true -> "bool";
+                                                        false -> case (Tname =:= "c-ptr") of
+                                                            true -> "*mut core::ffi::c_void";
+                                                            false -> case (Tname =:= "c-str") of
+                                                                true -> "*const core::ffi::c_char";
+                                                                false -> case (Tname =:= "void") of
+                                                                    true -> "()";
+                                                                    false -> xar_pascal_ident(Tname, Kw)
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
                                         end
                                     end
                                 end
@@ -3000,11 +3018,11 @@ xar_ffi_fmt_params_loop(Ps, Lang, Kw, Acc) ->
                 false -> nil
             end,
             Ts = case al_truthy(xar_ffi_cfn_ty_p(Pty)) of
-                true -> xar_ffi_cfn_text(Pty, Lang);
+                true -> xar_ffi_cfn_text(Pty, Lang, Kw);
                 false -> case (Pty =:= nil orelse Pty =:= []) of
                     true -> "i64";
                     false -> case (Lang =:= "rust") of
-                        true -> xar_ffi_rust_ty(string:lowercase(al_str(Pty)));
+                        true -> xar_ffi_rust_ty(string:lowercase(al_str(Pty)), Kw);
                         false -> string:lowercase(al_str(Pty))
                     end
                 end
@@ -3023,7 +3041,7 @@ xar_ffi_cfn_ty_p(Ty) ->
         al_pairp(al_cdr(al_cdr(al_cdr(Ty))))).
 
 %% Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
-xar_ffi_cfn_member_tys(Ps, Lang, Acc) ->
+xar_ffi_cfn_member_tys(Ps, Lang, Kw, Acc) ->
     case (not (is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
         false ->
@@ -3035,24 +3053,25 @@ xar_ffi_cfn_member_tys(Ps, Lang, Acc) ->
             xar_ffi_cfn_member_tys(
                 al_cdr(Ps),
                 Lang,
+                Kw,
                 al_cons(case (Lang =:= "rust") of
-                    true -> xar_ffi_rust_ty(T0);
+                    true -> xar_ffi_rust_ty(T0, Kw);
                     false -> T0
                 end, Acc)
             )
     end.
 
 %% Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
-% -spec xar_ffi_cfn_text(any(), string()) -> string().
-xar_ffi_cfn_text(Ty, Lang) ->
+% -spec xar_ffi_cfn_text(any(), string(), any()) -> string().
+xar_ffi_cfn_text(Ty, Lang, Kw) ->
     Ps = al_car(al_cdr(Ty)),
     Rty = string:lowercase(al_str(al_nth(3, Ty))),
-    Mts = string_join(xar_ffi_cfn_member_tys(Ps, Lang, nil), ", "),
+    Mts = string_join(xar_ffi_cfn_member_tys(Ps, Lang, Kw, nil), ", "),
     case (Lang =:= "rust") of
         true ->
             ("extern \"C\" fn(" ++ Mts ++ ")" ++ case (Rty =:= "void") of
     true -> "";
-    false -> (" -> " ++ xar_ffi_rust_ty(Rty))
+    false -> (" -> " ++ xar_ffi_rust_ty(Rty, Kw))
 end);
         false -> ("c-fn(" ++ Mts ++ ") -> " ++ Rty)
     end.
@@ -3060,7 +3079,7 @@ end);
 %% Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
 % -spec xar_ffi_cb_sig_text(any(), any()) -> string().
 xar_ffi_cb_sig_text(Ps, Rty) ->
-    (string_join(xar_ffi_cfn_member_tys(Ps, "alien", nil), ",") ++ "->" ++ string:lowercase(al_str(Rty))).
+    (string_join(xar_ffi_cfn_member_tys(Ps, "alien", #{}, nil), ",") ++ "->" ++ string:lowercase(al_str(Rty))).
 
 %% Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
 xar_ffi_cb_norm_expr(E) ->
@@ -3237,7 +3256,16 @@ xar_ffi_ret_name(Tail) ->
         end
     end.
 
-%% Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+%% Sanitize one single-line FFI comment payload using C++20 rules (trailing `\` splice + trigraphs + bidi) when `lang` is `"cpp"`.
+% local
+% -spec xar_ffi_san_line(string(), string()) -> string().
+xar_ffi_san_line(S, Lang) ->
+    case (Lang =:= "cpp") of
+        true -> xar_cpp_sanitize_comment(S, nil);
+        false -> xar_sanitize_comment(S, nil)
+    end.
+
+%% Render `(extern-c alien-name "c_sym" ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 % -spec xar_render_extern_c(any(), any(), any()) -> string().
 xar_render_extern_c(F, Env, Lang) ->
     Kw = xar_env_kw(Env),
@@ -3260,27 +3288,29 @@ xar_render_extern_c(F, Env, Lang) ->
     Rname = xar_ffi_ret_name(Rtail),
     San = xar_sanitize_ident(Aname, Lang, Kw),
     Pstr = xar_ffi_fmt_params_loop(Ps, Lang, Kw, nil),
-    Csan = xar_sanitize_comment(Csym, nil),
     case (Lang =:= "rust") of
-        true -> RetS = case (Rname =:= "void") of
-            true -> "";
-            false -> (" -> " ++ xar_ffi_rust_ty(Rname))
-        end,
-        Lnk = case (San =:= Csym) of
-            true -> "";
-            false -> ("    #[link_name = " ++ xar_escape_str(Csym) ++ "]\n")
-        end,
-        ("// !caps: !ffi\nextern \"C\" {\n" ++ Lnk ++ "    pub fn " ++ San ++ "(" ++ Pstr ++ ")" ++ RetS ++ ";\n}\n\n");
-        false -> case (Lang =:= "py") of
-            true -> ("# !caps: !ffi\n# extern-c: " ++ xar_sanitize_comment(Aname, nil) ++ " -> \"" ++ Csan ++ "\"(" ++ Pstr ++ ") -> " ++ Rname ++ "\n\n");
-            false -> case (Lang =:= "erl") of
-                true -> ("% !caps: !ffi\n% extern-c: " ++ xar_sanitize_comment(Aname, nil) ++ " -> \"" ++ Csan ++ "\"(" ++ Pstr ++ ") -> " ++ Rname ++ "\n\n");
-                false -> ("// !caps: !ffi\n// extern-c: " ++ xar_sanitize_comment(Aname, nil) ++ " -> \"" ++ Csan ++ "\"(" ++ Pstr ++ ") -> " ++ Rname ++ "\n\n")
+        true ->
+            RetS = case (Rname =:= "void") of
+                true -> "";
+                false -> (" -> " ++ xar_ffi_rust_ty(Rname, Kw))
+            end,
+            Lnk = case (San =:= Csym) of
+                true -> "";
+                false -> ("    #[link_name = " ++ xar_escape_str(Csym) ++ "]\n")
+            end,
+            ("// !caps: !ffi\nextern \"C\" {\n" ++ Lnk ++ "    pub fn " ++ San ++ "(" ++ Pstr ++ ")" ++ RetS ++ ";\n}\n\n");
+        false ->
+            Body = xar_ffi_san_line((Aname ++ " -> \"" ++ Csym ++ "\"(" ++ Pstr ++ ") -> " ++ Rname), Lang),
+            case (Lang =:= "py") of
+                true -> ("# !caps: !ffi\n# extern-c: " ++ Body ++ "\n\n");
+                false -> case (Lang =:= "erl") of
+                    true -> ("% !caps: !ffi\n% extern-c: " ++ Body ++ "\n\n");
+                    false -> ("// !caps: !ffi\n// extern-c: " ++ Body ++ "\n\n")
+                end
             end
-        end
     end.
 
-%% Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, and Erlang.
+%% Render `(export-c "c_sym" alien-fn ((p t) ...) -> ret)` across Py, JS, TS, Rust, Go, C++20, Swift, Kotlin, and Erlang.
 % -spec xar_render_export_c(any(), any(), any()) -> string().
 xar_render_export_c(F, Env, Lang) ->
     Kw = xar_env_kw(Env),
@@ -3302,28 +3332,34 @@ xar_render_export_c(F, Env, Lang) ->
     end,
     Rname = xar_ffi_ret_name(Rtail),
     Pstr = xar_ffi_fmt_params_loop(Ps, Lang, Kw, nil),
-    Csan = xar_sanitize_comment(Csym, nil),
-    Asan = xar_sanitize_comment(Afn, nil),
     case (Lang =:= "rust") of
-        true -> FnSan = xar_sanitize_ident(Afn, "rust", Kw),
-        ArgsS = xar_ffi_arg_names_loop(Ps, "rust", Kw, nil),
-        IsVoid = (Rname =:= "void"),
-        RetS = case al_truthy(IsVoid) of
-            true -> "";
-            false -> (" -> " ++ xar_ffi_rust_ty(Rname))
-        end,
-        CallS = (FnSan ++ "(" ++ ArgsS ++ ")" ++ case al_truthy(IsVoid) of
+        true ->
+            CSan = xar_sanitize_ident(Csym, "rust", Kw),
+            Attr = case (CSan =:= Csym) of
+                true -> "#[no_mangle]\n";
+                false -> ("#[export_name = " ++ xar_escape_str(Csym) ++ "]\n")
+            end,
+            FnSan = xar_sanitize_ident(Afn, "rust", Kw),
+            ArgsS = xar_ffi_arg_names_loop(Ps, "rust", Kw, nil),
+            IsVoid = (Rname =:= "void"),
+            RetS = case al_truthy(IsVoid) of
+                true -> "";
+                false -> (" -> " ++ xar_ffi_rust_ty(Rname, Kw))
+            end,
+            CallS = (FnSan ++ "(" ++ ArgsS ++ ")" ++ case al_truthy(IsVoid) of
     true -> ";";
     false -> ""
 end),
-        ("#[no_mangle]\npub extern \"C\" fn " ++ Csym ++ "(" ++ Pstr ++ ")" ++ RetS ++ " {\n    " ++ CallS ++ "\n}\n\n");
-        false -> case (Lang =:= "py") of
-            true -> ("# export-c: \"" ++ Csan ++ "\" -> " ++ Asan ++ "(" ++ Pstr ++ ") -> " ++ Rname ++ "\n\n");
-            false -> case (Lang =:= "erl") of
-                true -> ("% export-c: \"" ++ Csan ++ "\" -> " ++ Asan ++ "(" ++ Pstr ++ ") -> " ++ Rname ++ "\n\n");
-                false -> ("// export-c: \"" ++ Csan ++ "\" -> " ++ Asan ++ "(" ++ Pstr ++ ") -> " ++ Rname ++ "\n\n")
+            (Attr ++ "pub extern \"C\" fn " ++ CSan ++ "(" ++ Pstr ++ ")" ++ RetS ++ " {\n    " ++ CallS ++ "\n}\n\n");
+        false ->
+            Body = xar_ffi_san_line(("\"" ++ Csym ++ "\" -> " ++ Afn ++ "(" ++ Pstr ++ ") -> " ++ Rname), Lang),
+            case (Lang =:= "py") of
+                true -> ("# export-c: " ++ Body ++ "\n\n");
+                false -> case (Lang =:= "erl") of
+                    true -> ("% export-c: " ++ Body ++ "\n\n");
+                    false -> ("// export-c: " ++ Body ++ "\n\n")
+                end
             end
-        end
     end.
 
 %% Return true when a top-level or module form renders as a declaration item rather than a bare statement.

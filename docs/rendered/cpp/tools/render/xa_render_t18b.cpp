@@ -823,18 +823,20 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
   }
 }
 
-/// Format a single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
+/// Format a sanitized single-line effect-parameter comment for a trait declaration, or `""` when none were erased.
 [[nodiscard]] std::string xar_t18b_trait_eff_comment(auto f, std::string pfx) {
   const auto es = xar_t18b_trait_effs(f);
   if (al_is_null(es)) {
     return "";
   } else {
-    return al_cat(pfx, "Effects: ", al_string_join(xar_map_list(
+    const auto raw = al_string_join(xar_map_list(
       es,
       [=](auto e) -> AlVal {
         return al_str(e);
       }
-    ), " "), "\n");
+    ), " ");
+    const auto is_blk = al_equal(pfx, " * ");
+    return al_cat(pfx, "Effects: ", xar_cpp_sanitize_comment(raw, is_blk), "\n");
   }
 }
 

@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 63 fns, 0 structs | 25 effectful]
-# effects: sys-exec=8
+# [Alien pure view (python) | 64 fns, 0 structs | 26 effectful]
+# effects: sys-exec=10
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3627,6 +3627,94 @@ def xar_st_audit_len_nan(td):
                             )(xar_which_cached("node", td))
                     )(xar_which_cached("python3", td))
             )(xar_st_m_rgo(go_src, tail(p2), None))
+        )
+
+# Verify FFI code-injection guards (Rust export-c/extern-c), cross-language comment/JSDoc breakout
+# neutralization (extern-c/export-c, T18B effects, T12/T15 JSDoc), C++20 trigraph/line-splice/bidi safety.
+# !caps: (!io !fs !exec !try)
+def xar_st_render_esc_inject(td):
+    rlo = (bytes_byte(226) + bytes_byte(128) + bytes_byte(174))
+    src = (";; doc " + rlo + " */\n" + "(def my-fn () -> i64 42)\n" + "(export-c \"foo() { evil(); } fn bar\" my-fn () -> i64)\n" + "(extern-c ext-fn \"ext\\\"fn\" ((x |i64\nEVIL_PARAM|)) -> |void\nEVIL_RET\\\\|)\n" + "(def bidi-fn ((x '|a*/b??=c" + rlo + "d|)) -> '|ok??=1| '|ok??=1|)\n" + "(trait (Store s |!*/ EVIL_EFF /*\nEVIL_EFF2|)\n" + "  (def get-v ((x s) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| |!*/ EVIL_EFF /*\nEVIL_EFF2|))\n" + "(impl (Store '|*/ EVIL_IMPL /*|)\n" + "  (def get-v ((x '|*/ EVIL_IMPL /*|) (k '|*/ EVIL_SYM /*|)) -> '|*/ EVIL_RET2 /*| '|*/ EVIL_RET2 /*|))\n" + "(trait (Conv a b) (:type Elem) (def cvt ((x a)) -> b))\n" + "(impl (Conv '|*/ EVIL_T15 /*| i64) (:type Elem '|*/ EVIL_ASSOC /*|)\n" + "  (def cvt ((x '|*/ EVIL_T15 /*|)) -> i64 1))\n")
+    pres = xar_parse_lisp(src)
+    if (head(pres) is None):
+        return xar_st_report("render-esc-inject", None, ("parse error: " + tail(pres)))
+    else:
+        fs = tail(pres)
+        rs = xar_st_m_rs(src, fs, "rust", None)
+        py = xar_st_m_rs(src, fs, "py", None)
+        js = xar_st_m_rs(src, fs, "js", None)
+        cpp = xar_st_m_rs(src, fs, "cpp", None)
+        go = xar_st_m_rgo(src, fs, None)
+        erl = xar_st_m_rs(src, fs, "erl", None)
+        sw = xar_st_m_rs(src, fs, "swift", None)
+        kt = xar_st_m_rs(src, fs, "kotlin", None)
+        rs_ok = xar_st_m_chk(
+            rs,
+            _has("#[export_name = \"foo() { evil(); } fn bar\"]"),
+            _no("fn foo() {", "\nevil_param", "\nevil_eff2", rlo)
+        )
+        py_ok = xar_st_m_chk(py, _no("\nevil_param", "\nevil_ret", "\nevil_eff2", ("# doc " + rlo)))
+        js_ok = xar_st_m_chk(
+            js,
+            _no("\nevil_param", "\nevil_eff2", "*/ evil_eff", "*/ evil_sym", "*/ evil_impl", "*/ evil_t15", rlo)
+        )
+        cpp_ok = xar_st_m_chk(cpp, _has("\\ //"), _no("\nevil_param", "\nevil_eff2", "??=", rlo))
+        other_ok = (
+            (
+                (
+                    xar_st_m_chk(kt, _no("\nevil_param", "\nevil_eff2", rlo))
+                    if al_truthy(xar_st_m_chk(sw, _no("\nevil_param", "\nevil_eff2", rlo)))
+                    else None
+                )
+                if al_truthy(xar_st_m_chk(erl, _no("\nevil_param", "\nevil_eff2", rlo)))
+                else None
+            )
+            if al_truthy(xar_st_m_chk(go, _no("\nevil_param", "\nevil_eff2", rlo)))
+            else None
+        )
+        pyb = xar_which_cached("python3", td)
+        nodeb = xar_which_cached("node", td)
+        pyf = xar_path_join(td, "esc_inj.py")
+        jsf = xar_path_join(td, "esc_inj.js")
+        _wp = write_file(pyf, py)
+        _wj = write_file(jsf, js)
+        py_syn = (
+            True
+            if ((pyb is None) or al_num_eq(al_len(pyb), 0))
+            else al_bool(al_num_eq(head(sys_exec([pyb, "-m", "py_compile", pyf], "")), 0))
+        )
+        js_syn = (
+            True
+            if ((nodeb is None) or al_num_eq(al_len(nodeb), 0))
+            else al_bool(al_num_eq(head(sys_exec([nodeb, "--check", jsf], "")), 0))
+        )
+        ok = (
+            (
+                (
+                    (
+                        ((js_syn if al_truthy(py_syn) else None) if al_truthy(other_ok) else None)
+                        if al_truthy(cpp_ok)
+                        else None
+                    )
+                    if al_truthy(js_ok)
+                    else None
+                )
+                if al_truthy(py_ok)
+                else None
+            )
+            if al_truthy(rs_ok)
+            else None
+        )
+        xar_safe_unlink(pyf)
+        xar_safe_unlink(jsf)
+        return xar_st_report(
+            "render-esc-inject",
+            ok,
+            (
+                "FFI/JSDoc/comment injection, bidi, trigraph & C++ splice guards ok"
+                if al_truthy(ok)
+                else ("rs=" + xar_st_m_tf(rs_ok) + " py=" + xar_st_m_tf(py_ok) + " js=" + xar_st_m_tf(js_ok) + " cpp=" + xar_st_m_tf(cpp_ok) + " other=" + xar_st_m_tf(other_ok) + " pysyn=" + xar_st_m_tf(py_syn) + " jssyn=" + xar_st_m_tf(js_syn))
+            )
         )
 
 # Alien source exercising every Wave-T9B typing form: effect-parameterized `struct`/`data`/`type`
