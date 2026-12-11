@@ -678,14 +678,18 @@
                (t (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES)
                                                                 (segheader-payload-len hdr))))))))))))
 
-  ;; Decode and validate only the 80-byte ADMS v1 header (delegates to shared ext-bytes decoder).
+  ;; Decode and validate only the 80-byte ADMS v1 header (delegates to shared ext-bytes decoder; guards 1 GiB limit).
   (def adms-header-decode ((raw str)) -> (res/Result SegHeader SegErr)
-    (adms-header-decode-ext (ext-bytes-from-str raw)))
+    (if (fx> (len raw) 1073741824)
+      (res/Err (SegBadLength))
+      (adms-header-decode-ext (ext-bytes-from-str raw))))
 
-  ;; Decode and validate a complete ADMS v1 segment (delegates validation to adms-decode-ext and slices payload).
+  ;; Decode and validate a complete ADMS v1 segment (delegates validation to adms-decode-ext; guards 1 GiB limit).
   (def adms-decode ((raw str)) -> (res/Result Segment SegErr)
-    (match (adms-decode-ext (ext-bytes-from-str raw))
-      ((res/Err e) (res/Err e))
-      ((res/Ok se)
-       (res/Ok (make-segment (segmentext-header se)
-                             (sub raw (ADMS-HEADER-BYTES) (fx- (len raw) 4))))))))
+    (if (fx> (len raw) 1073741824)
+      (res/Err (SegBadLength))
+      (match (adms-decode-ext (ext-bytes-from-str raw))
+        ((res/Err e) (res/Err e))
+        ((res/Ok se)
+         (res/Ok (make-segment (segmentext-header se)
+                               (sub raw (ADMS-HEADER-BYTES) (fx- (len raw) 4)))))))))
