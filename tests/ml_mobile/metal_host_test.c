@@ -574,6 +574,14 @@ static int test_plan_dtype_and_reduction(const char *q_path, const char *f16_pat
         CHECK(i == 0 ? (r != AMPK_MTL_REJ_REDUCTION_LEN) : (ok == 0 && r == AMPK_MTL_REJ_REDUCTION_LEN),
               "head_dim cap & mod-16 boundary (256 passes; 257, 0, 24, 40 rejected)");
     }
+    memcpy(mcopy, m->pi.meta, sizeof(mcopy));
+    ampk_store_u32(mcopy + AMPK_M_KV_FORMAT, AMPK_DT_Q8_0);
+    ampk_store_u32(mcopy + AMPK_M_HEAD_DIM, 48u);
+    fake = *m;
+    fake.pi.meta = mcopy;
+    r = AMPK_MTL_OK;
+    CHECK(ampk_metal_plan_eligible(&fake, &gen, NULL, &r) == 0 && r == AMPK_MTL_REJ_REDUCTION_LEN,
+          "Q8_0 KV rejects head_dim=48 (not multiple of 32)");
 
     ampk_close(m);
     CHECK(check_ledger_eq(0u, 0u), "dtype/reduction clean ledger");
