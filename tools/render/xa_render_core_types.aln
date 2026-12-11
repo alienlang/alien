@@ -780,7 +780,7 @@
     ((and (pairp item) (symbolp (car item)) (pairp (cdr item)))
      (cond
        ((null (cddr item)) (values (car item) t (cadr item) nil nil))
-       ((null (cdr (cddr item)))
+       ((and (pairp (cddr item)) (null (cdr (cddr item))))
         (values (car item) t (cadr item) t (car (cddr item))))
        (t (values '_ nil nil nil nil))))
     ((symbolp item) (values item nil nil nil nil))
@@ -937,7 +937,7 @@
 
 ;; Render a list of Alien type expressions into target-language type strings in order.
 (def xar-render-type-list-in (tys lang kw env stbl acc)
-  (if (null tys)
+  (if (not (pairp tys))
     (reverse acc)
     (xar-render-type-list-in (cdr tys) lang kw env stbl
       (cons (xar-render-type-in (car tys) lang kw env stbl) acc))))
@@ -1217,14 +1217,14 @@
 
 ;; Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 (def xar-field-names-loop (fields acc)
-  (if (null fields)
+  (if (not (pairp fields))
     (reverse acc)
     (bind (fnm _has _ty) (xar-split-typed-item (car fields))
       (xar-field-names-loop (cdr fields) (cons fnm acc)))))
 
 ;; Extract raw field type expressions (`nil` for untyped or type-parameterized fields) from struct/variant specs.
 (def xar-field-tys-loop (fields tpset acc)
-  (if (null fields)
+  (if (not (pairp fields))
     (reverse acc)
     (bind (_fnm has-ty ty) (xar-split-typed-item (car fields))
       (let ((keep (and has-ty
@@ -1432,7 +1432,7 @@
 ;; Check whether any field of a `data` variant sanitizes to a candidate JS/TS discriminant property
 ;; name.
 (def xar-data-fields-have-name-p (fields target kw)
-  (if (null fields)
+  (if (not (pairp fields))
     nil
     (bind (fsym _has _ty) (xar-split-typed-item (car fields))
       (let ((fnm (xar-sanitize-ident (str fsym) "js" kw)))
@@ -1442,7 +1442,7 @@
 
 ;; Check whether any variant of an ADT already uses a candidate discriminant property name.
 (def xar-data-variants-have-field-p (variants target kw)
-  (if (null variants)
+  (if (not (pairp variants))
     nil
     (let ((v (car variants)))
       (if (and (pairp v) (xar-data-fields-have-name-p (cdr v) target kw))
@@ -1463,7 +1463,7 @@
 ;; Mark which variant fields recursively reference the enclosing ADT so Rust rendering wraps them in
 ;; `Box<T>`.
 (def xar-data-self-flags (fields tlow acc)
-  (if (null fields)
+  (if (not (pairp fields))
     (reverse acc)
     (bind (_fsym has-ty ty) (xar-split-typed-item (car fields))
       (let ((is-self (and has-ty
@@ -1778,7 +1778,7 @@
 ;; Register ADT variant constructors, `-p` predicates, and `<variant>-<field>` accessors in an inline
 ;; module's definition set.
 (def xar-mod-add-data-var-defs (mdefs variants)
-  (if (null variants)
+  (if (not (pairp variants))
     mdefs
     (let ((v (car variants)))
       (cond
@@ -1841,7 +1841,7 @@
 ;; Register every variant of a `data` ADT in the symbol table with its fields, owning ADT, recursion
 ;; flags, and PascalCase base.
 (def xar-prescan-data-variants (tlow variants stbl cases mod-pfx)
-  (if (null variants)
+  (if (not (pairp variants))
     stbl
     (let ((v (car variants)))
       (cond
@@ -2152,7 +2152,7 @@
 ;; First pre-scan pass registering inline modules, exports, defs, `struct`/`data` headers, type
 ;; parameters, and ADT variants.
 (def xar-prescan-type-hdrs-loop (forms stbl cases mod-pfx)
-  (if (null forms)
+  (if (not (pairp forms))
     stbl
     (let* ((f (car forms))
            (rem (cdr forms)))
@@ -2281,7 +2281,7 @@
 ;; Second pre-scan pass resolving `struct` field lists (now that all type headers are known) and
 ;; registering struct accessors.
 (def xar-prescan-type-fields-loop (forms stbl mod-ctx mod-pfx)
-  (if (null forms)
+  (if (not (pairp forms))
     stbl
     (let* ((f (car forms))
            (rem (cdr forms)))
@@ -2330,7 +2330,7 @@
 ;; Third pre-scan pass counting functions, types, effectful definitions, and effectful primitives
 ;; across top-level and module bodies.
 (def xar-prescan-top-loop-mod (forms df st ef sx jt sp pm io stbl cases mod-ctx mod-pfx)
-  (if (null forms)
+  (if (not (pairp forms))
     (vec df st ef sx jt sp pm stbl io)
     (let* ((f (car forms))
            (rem (cdr forms)))

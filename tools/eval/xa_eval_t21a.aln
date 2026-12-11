@@ -1248,15 +1248,18 @@
                                (xae-t21n-exs after env2 cx nil)))))
        e))
     ((equal h "match")
-     (if (pairp args) (cons (car e) (cons (xae-t21n-ex (car args) env cx) (xae-t21n-cls (cdr args) env cx 'pat nil))) e))
-    ((equal h "recv-match") (cons (car e) (xae-t21n-cls args env cx 'pat nil)))
+     (if (pairp args)
+       (cons (car e) (cons (xae-t21n-ex (car args) env cx)
+                           (xae-t21n-cls (cdr args) env cx 'pat (xae-t21n-ty (car args) env cx) nil)))
+       e))
+    ((equal h "recv-match") (cons (car e) (xae-t21n-cls args env cx 'pat nil nil)))
     ((equal h "case")
-     (if (pairp args) (cons (car e) (cons (xae-t21n-ex (car args) env cx) (xae-t21n-cls (cdr args) env cx 'key nil))) e))
-    ((equal h "cond") (cons (car e) (xae-t21n-cls args env cx 'cond nil)))
+     (if (pairp args) (cons (car e) (cons (xae-t21n-ex (car args) env cx) (xae-t21n-cls (cdr args) env cx 'key nil nil))) e))
+    ((equal h "cond") (cons (car e) (xae-t21n-cls args env cx 'cond nil nil)))
     ((or (equal h "if-some") (equal h "when-some")) (xae-t21n-some e args env cx))
     ((or (equal h "if-match") (equal h "when-match"))
      (if (and (pairp args) (pairp (cdr args)))
-       (let ((env2 (xae-t15-shadow-pat-vars (car args) env)))
+       (let ((env2 (xae-t21n-pat-env (car args) (xae-t21n-ty (cadr args) env cx) env cx)))
          (cons (car e) (cons (car args) (cons (xae-t21n-ex (cadr args) env cx)
                                               (if (and (equal h "if-match") (pairp (cddr args)))
                                                 (cons (xae-t21n-ex (nth 2 args) env2 cx) (xae-t21n-exs (cdr (cddr args)) env cx nil))
@@ -1293,50 +1296,70 @@
          (xae-t21n-let-bnds (cdr bnds) outer (put cur (string-downcase (str b)) nil) is-star cx (cons b acc)))
         (t (xae-t21n-let-bnds (cdr bnds) outer cur is-star cx (cons b acc)))))))
 
-;; Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+;; Normalizes newly bound raw surface types in `env1` (differing from `env0`) under `cx`.
+(def- xae-t21n-norm-env (ks env0 env1 cx acc)
+  (if (not (pairp ks))
+    acc
+    (let* ((k (car ks))
+           (v (get env1 k)))
+      (xae-t21n-norm-env (cdr ks) env0 env1 cx
+        (if (and (not (null v)) (not (and (has env0 k) (equal (get env0 k) v))))
+          (put acc k (xae-t21n-decl-ty v cx))
+          acc)))))
+
+;; Binds pattern variables of `pat` against normalized scrutinee type `scr-ty` under `cx`.
+(def- xae-t21n-pat-env (pat scr-ty env cx)
+  (let ((env1 (xae-t15-bind-pat-env pat scr-ty env (at cx 0))))
+    (xae-t21n-norm-env (map-keys env1) env env1 cx env1)))
+
+;; Rewrites `match`/`recv-match` (`'pat`: pattern variables bind from `scr-ty`), `case` (`'key`: datum keys kept) or `cond`
 ;; (`'cond`: every element rewritten) clauses.
-(def xae-t21n-cls (cls env cx (mode sym) acc)
+(def xae-t21n-cls (cls env cx (mode sym) scr-ty acc)
   (if (not (pairp cls))
     (reverse acc)
     (let ((cl (car cls)))
-      (xae-t21n-cls (cdr cls) env cx mode
+      (xae-t21n-cls (cdr cls) env cx mode scr-ty
         (cons (cond
                 ((not (pairp cl)) cl)
                 ((eq mode 'cond) (xae-t21n-exs cl env cx nil))
                 ((eq mode 'key) (cons (car cl) (xae-t21n-exs (cdr cl) env cx nil)))
-                (t (cons (car cl) (xae-t21n-exs (cdr cl) (xae-t15-shadow-pat-vars (car cl) env) cx nil))))
+                (t (cons (car cl) (xae-t21n-exs (cdr cl) (xae-t21n-pat-env (car cl) scr-ty env cx) cx nil))))
               acc)))))
 
-;; Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+;; Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders unwrap `(? T) -> T` sequentially.
 (def xae-t21n-some (e args env cx)
   (if (not (and (pairp args) (pairp (car args))))
     (cons (car e) (xae-t21n-exs args env cx nil))
     (let* ((spec (car args))
-           (single (and (symbolp (car spec)) (not (null (car spec)))))
-           (bs (if single (list spec) spec))
-           (nbs (xae-t21n-some-bnds bs env cx nil))
-           (env2 (xae-t21n-some-env bs env))
-           (nspec (if single (car nbs) nbs)))
-      (if (and (equal (string-downcase (str (car e))) "if-some") (pairp (cdr args)))
-        (cons (car e) (cons nspec (cons (xae-t21n-ex (cadr args) env2 cx) (xae-t21n-exs (cddr args) env cx nil))))
-        (cons (car e) (cons nspec (xae-t21n-exs (cdr args) env2 cx nil)))))))
+           (single (or (and (symbolp (car spec)) (not (null (car spec))))
+                       (and (pairp (car spec)) (symbolp (car (car spec))) (pairp (cdr (car spec)))
+                            (null (cddr (car spec))) (pairp (cdr spec)) (null (cddr spec)))))
+           (bs (if single (list spec) spec)))
+      (bind (nbs env2) (xae-t21n-some-bnds bs env cx nil)
+        (let ((nspec (if single (car nbs) nbs)))
+          (if (and (equal (string-downcase (str (car e))) "if-some") (pairp (cdr args)))
+            (cons (car e) (cons nspec (cons (xae-t21n-ex (cadr args) env2 cx) (xae-t21n-exs (cddr args) env cx nil))))
+            (cons (car e) (cons nspec (xae-t21n-exs (cdr args) env2 cx nil)))))))))
 
-;; Rewrites the initializers of `if-some`/`when-some` binders.
+;; Rewrites `if-some`/`when-some` bindings sequentially while extending `env` with declared or unwrapped `(? T)` types.
 (def xae-t21n-some-bnds (bs env cx acc)
   (if (not (pairp bs))
-    (reverse acc)
+    (values (reverse acc) env)
     (let ((b (car bs)))
-      (xae-t21n-some-bnds (cdr bs) env cx
-        (cons (if (and (pairp b) (pairp (cdr b))) (cons (car b) (xae-t21n-exs (cdr b) env cx nil)) b) acc)))))
-
-;; Shadows the names `if-some`/`when-some` binders introduce.
-(def xae-t21n-some-env (bs env)
-  (if (not (pairp bs))
-    env
-    (xae-t21n-some-env (cdr bs)
-      (if (and (pairp (car bs)) (symbolp (car (car bs))) (not (null (car (car bs)))))
-        (put env (string-downcase (str (car (car bs)))) nil)
-        env))))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xae-t21n-some-bnds (cdr bs) env cx (cons b acc))
+        (let* ((lhs (car b))
+               (rhs (cadr b))
+               (nrhs (xae-t21n-exs (cdr b) env cx nil))
+               (env2 (cond
+                       ((and (pairp lhs) (symbolp (car lhs)) (not (null (car lhs))) (pairp (cdr lhs)))
+                        (put env (string-downcase (str (car lhs))) (xae-t21n-decl-ty (cadr lhs) cx)))
+                       ((and (symbolp lhs) (not (null lhs)))
+                        (let* ((rty (xae-t21n-ty rhs env cx))
+                               (uty (xae-t15-unwrap-opt-ty rty (at (at cx 0) 0) 0)))
+                          (put env (string-downcase (str lhs)) (if (null uty) nil (xae-t21n-decl-ty uty cx)))))
+                       (t env))))
+          (xae-t21n-some-bnds (cdr bs) env2 cx (cons (cons lhs nrhs) acc)))))))
 
 ;; True when `h` names a method of a declared single-parameter trait.
 (def xae-t21n-sp-method-p ((h str) cx) -> bool

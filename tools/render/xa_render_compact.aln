@@ -835,7 +835,7 @@
 
 ;; Record generated data constructor, predicate (`V-p`), and field accessor names in the top-level shadow map.
 (def xar-cs-add-data-variants (vs acc)
-  (if (null vs)
+  (if (not (pairp vs))
     acc
     (let ((v (car vs)))
       (cond
@@ -874,7 +874,7 @@
 
 ;; Collect all top-level and module-nested definition, macro, struct, data, and `:only`-imported names that shadow builtin aliases.
 (def xar-cs-collect-topfns-loop (forms acc)
-  (if (null forms)
+  (if (not (pairp forms))
     acc
     (let ((f (car forms))
           (rem (cdr forms)))

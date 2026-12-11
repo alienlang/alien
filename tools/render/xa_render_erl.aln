@@ -546,7 +546,7 @@
 
 ;; Render a list of Alien type expressions into Erlang `-type`/`-spec` syntax strings.
 (def xar-erl-render-type-list (tys env stbl tpset acc)
-  (if (null tys)
+  (if (not (pairp tys))
     (reverse acc)
     (xar-erl-render-type-list (cdr tys) env stbl tpset
       (cons (xar-erl-render-type (car tys) env stbl tpset) acc))))
@@ -1335,9 +1335,9 @@
 
 ;; Render sequence of expressions (progn / body). If in-seq is nil and >1 expr, wrap in begin..end.
 (def xar-erl-render-seq-items (exprs env stbl lvl acc)
-  (if (null exprs)
+  (if (not (pairp exprs))
     (values (reverse acc) (xar-erl-env-used env))
-    (let ((is-last (null (cdr exprs))))
+    (let ((is-last (not (pairp (cdr exprs)))))
       (bind (s u1) (xar-erl-expr (car exprs) env stbl is-last lvl)
         (xar-erl-render-seq-items (cdr exprs) (xar-erl-env-with-used env u1) stbl lvl (cons s acc))))))
 
@@ -1345,8 +1345,8 @@
 (def xar-erl-render-body (exprs env stbl in-seq lvl)
   (let ((pad (xar-indent lvl)))
     (cond
-      ((null exprs) (values "nil" (xar-erl-env-used env)))
-      ((null (cdr exprs)) (xar-erl-expr (car exprs) env stbl in-seq lvl))
+      ((not (pairp exprs)) (values "nil" (xar-erl-env-used env)))
+      ((not (pairp (cdr exprs))) (xar-erl-expr (car exprs) env stbl in-seq lvl))
       (t
        (bind (items u1) (xar-erl-render-seq-items exprs env stbl (if in-seq lvl (fx+ lvl 1)) nil)
          (let ((sep (cat ",\n" (xar-indent (if in-seq lvl (fx+ lvl 1))))))
