@@ -184,6 +184,65 @@
     (assert-throws! "rollout-new rejects max-seq=0" (xa-try (lambda () (gro/grpo70-rollout-new! nil nil 2 4 0))))
     t))
 
+;; Verifies non-bucket tmax ceiling coverage, scheduler constructor bounds, aged-SRPF overflow safety,
+;; RR pf-win honoring, FCFS ordering, and mid-chunked-prefill abort with active decoders (0 leaks).
+(def- test-aged-srpf-and-buckets () -> bool (!io !try)
+  ;; Non-bucket tmax in [1, 2048] gets an even ceiling bucket >= tmax without breaking exact buckets.
+  (check! "ceil-bucket 3 == 4" (fx= (tp4/tp4-ceil-bucket 3) 4))
+  (check! "ceil-bucket 10 == 16" (fx= (tp4/tp4-ceil-bucket 10) 16))
+  (check! "ceil-bucket 100 == 128" (fx= (tp4/tp4-ceil-bucket 100) 128))
+  (check! "ceil-bucket 1500 == 1536" (fx= (tp4/tp4-ceil-bucket 1500) 1536))
+  (check! "ceil-bucket 192 == 192" (fx= (tp4/tp4-ceil-bucket 192) 192))
+  (check! "ceil-bucket 2048 == 2048" (fx= (tp4/tp4-ceil-bucket 2048) 2048))
+  (check! "buckets(100) covers 100 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 100) 100) 128))
+  (check! "buckets(3) covers 3 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 3) 3) 4))
+  (check! "buckets(1500) covers 1500 tokens" (fx= (tp4/tp4-bucket-of (tp4/tp4-buckets 1500) 1500) 1536))
+  (check! "buckets(0) == nil" (null (tp4/tp4-buckets 0)))
+  (assert-throws! "ceil-bucket rejects 0" (xa-try (lambda () (tp4/tp4-ceil-bucket 0))))
+  (assert-throws! "ceil-bucket rejects 2049" (xa-try (lambda () (tp4/tp4-ceil-bucket 2049))))
+  ;; Scheduler constructor rejects non-positive max-seqs / nblocks / budget / chunk cleanly.
+  (assert-throws! "sched-new rejects max-seqs=0" (xa-try (lambda () (srv/tp4-sched-new 0 64 128 16 t nil))))
+  (assert-throws! "sched-new rejects nblocks=0" (xa-try (lambda () (srv/tp4-sched-new 4 0 128 16 t nil))))
+  (assert-throws! "sched-new rejects budget=0" (xa-try (lambda () (srv/tp4-sched-new 4 64 0 16 t nil))))
+  (assert-throws! "sched-new rejects chunk=0" (xa-try (lambda () (srv/tp4-sched-new 4 64 128 0 t nil))))
+  (assert-throws! "sched-new rejects chunk=-4" (xa-try (lambda () (srv/tp4-sched-new 4 64 128 -4 t nil))))
+  ;; Extreme wait-step aging must never overflow i64 and flip priority sign.
+  (let* ((sc0 (srv/tp4-sched-new 8 1024 128 64 nil nil))
+         (sc1 (srv/tp4-sched-submit sc0 1 (iota 10 4000 nil) 2 t))
+         (sc2 (put sc1 'steps 100000000000000000))
+         (sc3 (srv/tp4-sched-submit sc2 2 (iota 9000 10 nil) 2 t))
+         (pl-ov (srv/tp4-sched-plan sc3))
+         (pinfo-ov (nth 3 pl-ov)))
+    (check! "aged-SRPF huge wait-steps promotes old long req 1 first without i64 overflow"
+            (fx= (car (car pinfo-ov)) 1)))
+  ;; RR mode honors configured pf-win (pf-win=2 rotates only first 2 prefillers; req 3 stays 3rd).
+  (let* ((sr0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 8 256 32 32 nil nil) 32 'rr 2))
+         (sr1 (srv/tp4-sched-submit (srv/tp4-sched-submit (srv/tp4-sched-submit sr0 1 (iota 10 64 nil) 2 t)
+                                                          2 (iota 100 64 nil) 2 t)
+                                    3 (iota 200 64 nil) 2 t))
+         (sr2 (put sr1 'steps 1))
+         (pl-rr (srv/tp4-sched-plan sr2))
+         (pinfo-rr (nth 3 pl-rr)))
+    (check! "RR pf-win=2 at step=1 selects req 2 first" (fx= (car (car pinfo-rr)) 2)))
+  ;; FCFS preserves submission order even when a shorter prompt arrives second.
+  (let* ((sf0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 8 256 32 32 nil nil) 32 'fcfs 4))
+         (sf1 (srv/tp4-sched-submit (srv/tp4-sched-submit sf0 1 (iota 10 64 nil) 2 t) 2 (iota 100 8 nil) 2 t))
+         (pl-fc (srv/tp4-sched-plan sf1)))
+    (check! "FCFS schedules longer req 1 before shorter req 2" (fx= (car (car (nth 3 pl-fc))) 1)))
+  ;; Abort mid-chunked-prefill while an active decoder runs under aged-SRPF -> 0 KV block or row leaks.
+  (let* ((sm0 (srv/tp4-sched-set-policy (srv/tp4-sched-new 8 128 128 64 t (list 128001)) 64 'aged-srpf 12))
+         (sm1 (srv/tp4-sched-submit sm0 1 (iota 10 16 nil) 2 t))
+         (pl1 (srv/tp4-sched-plan sm1))
+         (sm2 (car (srv/tp4-sched-apply-outs (nth 0 pl1) (nth 2 pl1) (list 77) (nth 3 pl1))))
+         (sm3 (srv/tp4-sched-submit sm2 2 (iota 500 128 nil) 2 t))
+         (pl2 (srv/tp4-sched-plan sm3))
+         (sm4 (car (srv/tp4-sched-apply-outs (nth 0 pl2) (nth 2 pl2) (list 78) (nth 3 pl2))))
+         (sm5 (srv/tp4-sched-abort sm4 2))
+         (lc (srv/tp4-sched-leak-check sm5)))
+    (check! "aged-SRPF mixed abort leaves scheduler idle" (srv/tp4-sched-idle-p sm5))
+    (check! "aged-SRPF mixed abort leaks 0 KV blocks or rows" (and (nth 0 lc) (fx= (nth 1 lc) 128) (fx= (nth 2 lc) 0))))
+  t)
+
 ;; Main entrypoint for m15_tp4_oai_hardening_test.
 (def main () -> i64 (!io !fs-ro !net !try)
   (test-mid-prefill-abort)
@@ -191,5 +250,6 @@
   (test-oai-boundaries)
   (test-engine-bounds)
   (test-grpo-hardening)
+  (test-aged-srpf-and-buckets)
   (print "M15_TP4_OAI_HARDENING_PASS")
   0)
