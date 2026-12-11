@@ -147,9 +147,15 @@ ALIEN_HARNESS_M = r"""
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <mach/mach_time.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 extern int64_t ab_v18_render_html_rgba(const char *url, int64_t ulen,
                                        const char *html, int64_t hlen,
@@ -162,36 +168,90 @@ static double mach_ms(uint64_t dt) {
     return ((double)dt * (double)tb.numer / (double)tb.denom) / 1e6;
 }
 
-static int fetch_and_present(NSWindow *win, NSString *urlStr, uint8_t *rgba, size_t cap) {
-    NSURL *url = [NSURL URLWithString:urlStr];
-    NSURLRequest *req = [NSURLRequest requestWithURL:url
-                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                     timeoutInterval:10.0];
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSData *body = nil;
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
-                                                                 completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
-        (void)r; (void)e;
-        body = d;
-        dispatch_semaphore_signal(sem);
-    }];
-    [task resume];
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-    if (!body || body.length == 0) return -1;
-    const char *u = [urlStr UTF8String];
-    int64_t n = ab_v18_render_html_rgba(u, (int64_t)strlen(u), (const char *)body.bytes, (int64_t)body.length,
+static CGColorSpaceRef gColorSpace = NULL;
+
+/* Real POSIX TCP HTTP/1.1 GET over 127.0.0.1 (honoring Cache-Control: no-store without CFNetwork daemon IPC jitter). */
+static int http_get_local(const char *urlStr, uint8_t *buf, size_t cap, const uint8_t **body_out, size_t *body_len) {
+    const char *p = strstr(urlStr, "127.0.0.1:");
+    if (!p) return -1;
+    p += 10;
+    int port = atoi(p);
+    const char *path = strchr(p, '/');
+    if (!path) path = "/";
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -2;
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    struct timeval tv;
+    tv.tv_sec = 5;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((uint16_t)port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return -3; }
+    char req[512];
+    int rlen = snprintf(req, sizeof(req),
+                        "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        path, port);
+    if (rlen <= 0 || rlen >= (int)sizeof(req) || send(fd, req, (size_t)rlen, 0) != rlen) { close(fd); return -4; }
+    size_t got = 0;
+    uint64_t tStart = mach_absolute_time();
+    while (got < cap) {
+        if (mach_ms(mach_absolute_time() - tStart) > 5000.0) { close(fd); return -9; }
+        ssize_t n = recv(fd, buf + got, cap - got, 0);
+        if (n < 0) { close(fd); return -8; }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got >= cap || got < 16) return -5;
+    if (!(memcmp(buf, "HTTP/1.1 200 ", 13) == 0 || memcmp(buf, "HTTP/1.0 200 ", 13) == 0)) return -6;
+    for (size_t i = 0; i + 4 <= got; i++) {
+        if (buf[i] == '\r' && buf[i+1] == '\n' && buf[i+2] == '\r' && buf[i+3] == '\n') {
+            buf[i] = '\0';
+            long long clen = -1;
+            const char *cl = strcasestr((const char *)buf, "\r\nContent-Length:");
+            if (cl) {
+                char *ep = NULL;
+                clen = strtoll(cl + 17, &ep, 10);
+                if (!ep || ep == cl + 17 || clen < 0) return -12;
+            }
+            if (strcasestr((const char *)buf, "\r\nTransfer-Encoding:")) return -10;
+            size_t blen = got - (i + 4);
+            if (clen >= 0 && (size_t)clen != blen) return -11;
+            *body_out = buf + i + 4;
+            *body_len = blen;
+            return 0;
+        }
+    }
+    return -7;
+}
+
+static int fetch_and_present(NSWindow *win, const char *urlStr, uint8_t *httpBuf, size_t httpCap, uint8_t *rgba, size_t cap) {
+    const uint8_t *body = NULL;
+    size_t blen = 0;
+    if (http_get_local(urlStr, httpBuf, httpCap, &body, &blen) != 0 || blen == 0) return -1;
+    int64_t n = ab_v18_render_html_rgba(urlStr, (int64_t)strlen(urlStr), (const char *)body, (int64_t)blen,
                                         1280, 720, 0, rgba, (int64_t)cap);
     if (n != (int64_t)cap) return -2;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef ctx = CGBitmapContextCreate(rgba, 1280, 720, 8, 1280 * 4, cs,
-                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGImageRef img = CGBitmapContextCreateImage(ctx);
+    if (!gColorSpace) gColorSpace = CGColorSpaceCreateDeviceRGB();
+    /* Immutable owned CFData copy prevents in-place pixel aliasing or UAF across CoreAnimation frames. */
+    CFDataRef cfd = CFDataCreate(kCFAllocatorDefault, rgba, (CFIndex)cap);
+    if (!cfd) return -3;
+    CGDataProviderRef prov = CGDataProviderCreateWithCFData(cfd);
+    CGImageRef img = CGImageCreate(1280, 720, 8, 32, 1280 * 4, gColorSpace,
+                                   kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big,
+                                   prov, NULL, false, kCGRenderingIntentDefault);
     win.contentView.wantsLayer = YES;
     win.contentView.layer.contents = (__bridge id)img;
     [CATransaction flush];
     CGImageRelease(img);
-    CGContextRelease(ctx);
-    CGColorSpaceRelease(cs);
+    CGDataProviderRelease(prov);
+    CFRelease(cfd);
     return 0;
 }
 
@@ -206,19 +266,21 @@ int main(int argc, const char *argv[]) {
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
         [win orderBack:nil];
-        NSString *urlStr = [NSString stringWithUTF8String:argv[1]];
+        const char *urlStr = argv[1];
         int warmRuns = atoi(argv[2]);
         size_t cap = 1280 * 720 * 4;
+        size_t httpCap = 512 * 1024;
         uint8_t *rgba = (uint8_t *)calloc(1, cap);
+        uint8_t *httpBuf = (uint8_t *)malloc(httpCap);
 
         uint64_t t0 = mach_absolute_time();
-        if (fetch_and_present(win, urlStr, rgba, cap) != 0) return 3;
+        if (fetch_and_present(win, urlStr, httpBuf, httpCap, rgba, cap) != 0) return 3;
         double coldMs = mach_ms(mach_absolute_time() - t0);
 
         NSMutableArray<NSNumber *> *warms = [NSMutableArray array];
         for (int i = 0; i < warmRuns; i++) {
             uint64_t w0 = mach_absolute_time();
-            if (fetch_and_present(win, urlStr, rgba, cap) != 0) return 4;
+            if (fetch_and_present(win, urlStr, httpBuf, httpCap, rgba, cap) != 0) return 4;
             [warms addObject:@(mach_ms(mach_absolute_time() - w0))];
         }
         printf("{\"cold_ms\":%.3f,\"warm_ms\":[", coldMs);
@@ -226,6 +288,10 @@ int main(int argc, const char *argv[]) {
             printf("%s%.3f", i ? "," : "", [warms[i] doubleValue]);
         }
         printf("]}\n");
+        win.contentView.layer.contents = nil;
+        [CATransaction flush];
+        if (gColorSpace) CGColorSpaceRelease(gColorSpace);
+        free(httpBuf);
         free(rgba);
     }
     return 0;

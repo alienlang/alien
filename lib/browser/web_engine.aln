@@ -22,7 +22,7 @@
           web-page-with-view web-page-visible-view
           web-has-scripts? web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs web-key-page
           web-load-page web-load-page-v9 web-load-page-gen web-click-page web-click-page-v9
-          web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page!
+          web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page! web-paint-page-scroll!
           web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json
           web-focus-next-control-json web-page-img-count web-page-control-count)
 
@@ -406,4 +406,9 @@
                              (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
                              (limits lim/BrowserLimits)) -> WebPage
     (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl vw vh dark
-           (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg))))
+           (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) limits pg "" (webpage-parse-gen pg)))
+
+  (def web-paint-page-scroll! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (old-sy i64) (new-sy i64) (same-env bool)
+                               (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                               (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
+    (wec/web-paint-page-scroll! buf w h dpr-q4 old-sy new-sy same-env pg f0 a0 f1 a1 f2 a2)))

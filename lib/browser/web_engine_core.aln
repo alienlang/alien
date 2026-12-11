@@ -21,7 +21,7 @@
           webpage-img-cache webpage-stickies webpage-fixeds webpage-clips webpage-parse-gen web-page-with-strip-offset
           web-page-with-view web-page-visible-view webpage-bg-dark-flag hit-viewport
           web-has-scripts? web-layout-parsed web-render-page-nojs web-click-page-nojs web-input-page-nojs web-key-page-nojs
-          web-hover-url web-paint-page!
+          web-hover-url web-paint-page! web-paint-page-clip! web-paint-page-scroll!
           web-click-info-json web-click-info-json-vp web-find-text-json web-find-in-page-v12-json
           web-focus-next-control-json web-page-img-count web-page-control-count)
 
@@ -43,6 +43,7 @@
   (import browser.web_v13 :as w13)
   (import browser.web_v14 :as w14)
   (import browser.web_v15 :as w15)
+  (import browser.web_v18_paint :as p18)
 
   ;; One flat display box in CSS px page coordinates. kind: 0 rect/card, 1 text line run, 2 link text, 3 button,
   ;; 4 input, 5 horizontal rule, 6 image placeholder; font-slot: 0 sans, 1 bold, 2 mono; opacity 0..255.
@@ -753,11 +754,14 @@
            (sh (ws/sflag st "shadow"))
            (a0 (empty-acc))
            (v15g (get-or (ws/sty-vars st) " __v15_grad" "")) (v15s (get-or (ws/sty-vars st) " __v15_sh" ""))
-           (a0s (if (fx> (len v15s) 0) (push-box a0 10 x0 y w h 0 0 0 0 rad 0 0 v15s "" "" nil nil op) a0))
+           (sh-bg (if (fx= (len v15g) 0) bg (if (w15/v15-gradient-str-opaque? v15g) bg 0)))
+           (a0s (if (fx> (len v15s) 0) (push-box a0 10 x0 y w h sh-bg 0 0 0 rad 0 0 v15s "" "" nil nil op) a0))
            (a1 (cond ((fx> (len v15g) 0) (push-box a0s 9 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 v15g "" "" nil nil op))
                      ((or (not (= bg 0)) (> bw 0) sh) (push-box a0s 0 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 "" "" "" nil sh op))
                      (t a0s)))
-           (a2 (if (> (ws/sg st "bl" 0) 0) (push-box a1 0 x0 y (ws/sg st "bl" 0) h (ws/sg st "blc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a1))
+           (a1i (if (and (fx> (len v15s) 0) (w15/v15-has-inset-shadow? v15s))
+                  (push-box a1 10 x0 y w h 0 0 0 bw rad 0 0 v15s "" "" t nil op) a1))
+           (a2 (if (> (ws/sg st "bl" 0) 0) (push-box a1i 0 x0 y (ws/sg st "bl" 0) h (ws/sg st "blc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a1i))
            (a2b (if (> (ws/sg st "br" 0) 0) (push-box a2 0 (- (+ x0 w) (ws/sg st "br" 0)) y (ws/sg st "br" 0) h (ws/sg st "brc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a2))
            (a3 (if (> (ws/sg st "bb" 0) 0) (push-box a2b 5 x0 (- (+ y h) (ws/sg st "bb" 0)) w (ws/sg st "bb" 0) 0 0 (ws/sg st "bbc" (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a2b))
            (a4 (if (> (ws/sg st "bt" 0) 0) (push-box a3 5 x0 y w (ws/sg st "bt" 0) 0 0 (ws/sg st "btc" (ws/c-bdr d)) 1 0 0 0 "" "" "" nil nil op) a3))
@@ -1033,9 +1037,14 @@
                          (wp/make-paintfonts-adv f0 a0 f1 a1 f2 a2) lims prev dom-keys has-ext-js over
                          (wgt/keys-to-clk js-click-keys (map)) scripts-ran 0 (wgt/count-ignored (lh/legacynode-children root) 0)
                          js-logs pstate pgen)))
-  ;; True when (x, y) lies inside box b.
+  ;; True when (x, y) lies inside box b (honoring exact Q16 circular border-radius SDF on rounded surfaces).
   (def- inside? ((b WebBox) (x i64) (y i64)) -> bool
-    (and (>= x (webbox-x b)) (< x (+ (webbox-x b) (webbox-w b))) (>= y (webbox-y b)) (< y (+ (webbox-y b) (webbox-h b)))))
+    (let ((bx (webbox-x b)) (by (webbox-y b)) (bw (webbox-w b)) (bh (webbox-h b)))
+      (if (and (>= x bx) (< x (+ bx bw)) (>= y by) (< y (+ by bh)))
+        (let ((r (webbox-rad-px b)))
+          (if (or (fx<= r 1) (fx= (webbox-kind b) 3)) t
+            (p18/v18-point-in-rrect-p-q16? (p18/v18-norm-radii-p bx by bw bh r r r r) (fx+ (fxshl x 16) 32768) (fx+ (fxshl y 16) 32768))))
+        nil)))
   ;; True for boxes that react to the pointer: links, click-handler targets, buttons and inputs.
   (def- interactive? ((b WebBox)) -> bool
     (or (not (equal (webbox-href b) "")) (not (equal (webbox-dom-id b) "")) (= (webbox-kind b) 3) (= (webbox-kind b) 4)))
@@ -1345,18 +1354,58 @@
   (def- sticky-scroll-go ((ss (vec WebSticky)) (k i64) (ns i64) (scroll i64) (ch i64) (i i64)) -> i64
     (if (>= k ns) scroll (let* ((s (at ss k)) (oy (websticky-orig-y s)) (tp (websticky-top-px s)))
       (if (and (>= i (websticky-b0 s)) (< i (websticky-b1 s)) (> (+ scroll tp) oy)) (- scroll (- (w14/v14-sticky-clamp-y oy tp (websticky-h s) scroll 0 ch 0) oy)) (sticky-scroll-go ss (+ k 1) ns scroll ch i)))))
-  (def web-paint-page! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
+  (def web-paint-page-clip! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage)
+                             (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                             (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas)) (clip r/ClipRect)) -> !u8-vec
     (if (or (<= w 0) (<= h 0) (< (len buf) (* w h 4))) buf
       (let* ((q (ws/clampi dpr-q4 8 64)) (vh (/ (* h 16) q)) (s0 scroll-y) (s1 (+ scroll-y vh)) (ch (webpage-content-h pg))
              (bs (webpage-boxes pg)) (ims (webpage-imgs pg)) (ss (webpage-stickies pg)) (ns (len ss)) (fs (webpagedata-fixeds pg)) (nf (len fs))
              (al (webpagedata-abs-layers pg)) (na (len al)) (cs (webpagedata-clips pg)) (nc (len cs))
              (fxd (wp/plan-v15-fx-budget-p bs q (lambda ((bi i64)) -> i64 (eff-scroll-for-box fs nf ss ns scroll-y ch bi)) w h webbox-kind webbox-x webbox-y webbox-w webbox-h webbox-text))
              (fp0 (wp/make-paintfonts f0 a0 f1 a1 f2 a2 nil nil nil)) (has-ttf (or (not (null f0)) (not (null f1)) (not (null f2))))
-             (f (if has-ttf (warm-fonts fp0 bs ss ns fs nf scroll-y 0 (len bs) q s0 s1) fp0)) (clip (r/make-cliprect 0 0 w h))
-             ((b1 !u8-vec) (wp/fill-rect! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg))))
+             (f (if has-ttf (warm-fonts fp0 bs ss ns fs nf scroll-y 0 (len bs) q s0 s1) fp0))
+             ((b1 !u8-vec) (wp/fill-rect-clip! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg)) clip))
              (nc-eff (if (and (> nc 0) (w12/clip-scroll-ok? scroll-y)) nc 0))
              ((b2 !u8-vec) (paint-loop! b1 w h q scroll-y f bs ims ss ns fs nf al na cs nc-eff 0 fxd 0 (len bs) s0 s1 clip))
              ((b2a !u8-vec) (if (= na 0) b2 (paint-abs! b2 w h q scroll-y f bs ims al cs nc fxd 0 na clip)))
              ((b2b !u8-vec) (if (= nc 0) b2a (wp/paint-scrollbars! b2a w h q scroll-y (= (webpage-bg-dark-flag pg) 1) cs 0 nc clip)))
              ((b3 !u8-vec) (if (= ns 0) b2b (paint-stickies! b2b w h q scroll-y ch f bs ims ss cs nc fxd 0 ns clip))))
-        (if (= nf 0) b3 (paint-fixeds! b3 w h q f bs ims fs cs nc fxd 0 nf clip))))))
+        (if (= nf 0) b3 (paint-fixeds! b3 w h q f bs ims fs cs nc fxd 0 nf clip)))))
+
+  (def web-paint-page! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (scroll-y i64) (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas)) (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
+    (web-paint-page-clip! buf w h dpr-q4 scroll-y pg f0 a0 f1 a1 f2 a2 (r/make-cliprect 0 0 w h)))
+
+  ;; Overlap-safe reverse row shift (dst-y > src-y) for upward scroll-shift pixel reuse.
+  (def- shift-rows-down! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec
+    (if (fx<= rem 0) buf
+      (let* ((k (fx- rem 1))
+             ((b1 !u8-vec) (u8-vec-blit-2d buf (fx* (fx+ dy k) stride) stride buf (fx* (fx+ sy k) stride) stride stride 1)))
+        (shift-rows-down! b1 stride sy dy k))))
+
+  ;; Check whether any box carries a shadow/gradient emitter with non-zero blur reach (forces full repaint on scroll).
+  (def- boxes-have-fx-reach? ((bs (vec WebBox)) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((or (fx= (webbox-kind (at bs i)) 10) (webbox-shadow (at bs i))) t)
+          (t (boxes-have-fx-reach? bs (fx+ i 1) n))))
+
+  ;; Scroll-accelerated backing paint backed by `web_v18_paint/v18-scroll-shift-plan`:
+  ;; validates backing framebuffer dimensions/length before shifting intact rows via `u8-vec-blit-2d`.
+  (def web-paint-page-scroll! ((buf !u8-vec) (w i64) (h i64) (dpr-q4 i64) (old-sy i64) (new-sy i64) (same-env bool)
+                               (pg WebPage) (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas)) (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                               (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))) -> !u8-vec
+    (if (or (fx<= w 0) (fx> w 2560) (fx<= h 0) (fx> h 1600) (fx< (len buf) (fxshl (fx* w h) 2)))
+      buf
+      (let* ((bs (webpage-boxes pg))
+             (has-ov (or (fx> (len (webpagedata-fixeds pg)) 0) (fx> (len (webpagedata-stickies pg)) 0)))
+             (reach (if (boxes-have-fx-reach? bs 0 (len bs)) 16 0))
+             (plan (p18/v18-scroll-shift-plan same-env has-ov nil reach old-sy new-sy dpr-q4 h)))
+        (if (not (p18/scrollplanv18-reuse plan))
+          (web-paint-page! buf w h dpr-q4 new-sy pg f0 a0 f1 a1 f2 a2)
+          (let* ((stride (fxshl w 2))
+                 (sy0 (p18/scrollplanv18-src-y0 plan)) (dy0 (p18/scrollplanv18-dst-y0 plan))
+                 (ch (p18/scrollplanv18-copy-h plan))
+                 ((b1 !u8-vec) (if (fx<= dy0 sy0)
+                                 (u8-vec-blit-2d buf (fx* dy0 stride) stride buf (fx* sy0 stride) stride stride ch)
+                                 (shift-rows-down! buf stride sy0 dy0 ch))))
+            (web-paint-page-clip! b1 w h dpr-q4 new-sy pg f0 a0 f1 a1 f2 a2
+              (r/make-cliprect 0 (p18/scrollplanv18-dirty-y0 plan) w (p18/scrollplanv18-dirty-y1 plan)))))))))

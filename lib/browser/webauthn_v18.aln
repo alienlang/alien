@@ -17,11 +17,18 @@
           webauthngetreqv18-chrome-cdj-built webauthngetreqv18-user-present
           webauthngetreqv18-uv-required webauthngetreqv18-ceremony-id
           webauthngetreqv18-entry-id webauthngetreqv18-challenge32 webauthngetreqv18-cred-id
+          WebAuthnCreateReqV18 make-webauthncreatereqv18 webauthncreatereqv18-p
+          webauthncreatereqv18-origin webauthncreatereqv18-rp-id webauthncreatereqv18-is-top-level
+          webauthncreatereqv18-chrome-cdj-built webauthncreatereqv18-user-present
+          webauthncreatereqv18-uv-required webauthncreatereqv18-ceremony-id
+          webauthncreatereqv18-label webauthncreatereqv18-username
+          webauthncreatereqv18-challenge32 webauthncreatereqv18-user-handle webauthncreatereqv18-delegable
           v18-webauthn-rp-is-ip?
           v18-webauthn-multi-tenant-suffix?
           v18-webauthn-rp-id-ok?
           v18-webauthn-chrome-label
           v18-webauthn-create
+          v18-webauthn-create-passkey
           v18-webauthn-get)
 
   (import result :as res)
@@ -39,6 +46,11 @@
     (origin str) (rp-id str) (is-top-level bool) (chrome-cdj-built bool)
     (user-present bool) (uv-required bool) (ceremony-id i64) (entry-id i64)
     (challenge32 str) (cred-id str))
+
+  (struct WebAuthnCreateReqV18
+    (origin str) (rp-id str) (is-top-level bool) (chrome-cdj-built bool)
+    (user-present bool) (uv-required bool) (ceremony-id i64)
+    (label str) (username str) (challenge32 str) (user-handle str) (delegable bool))
 
   (def- all-ipv4-chars? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
@@ -98,10 +110,77 @@
   (def v18-webauthn-chrome-label ((raw str)) -> str
     (bd18/v18-strip-chrome-bidi raw))
 
-  ;; Fail-closed stub for `navigator.credentials.create()` until AlienKey attestation create() lands.
+  ;; Legacy 2-arg fail-closed stub kept for backwards compatibility; use `v18-webauthn-create-passkey`.
   (def v18-webauthn-create ((origin str) (rp-id str)) -> (res/Result str str)
     (let ((_ (cat origin "|" rp-id)))
-      (res/Err "ERR_NOSYS: navigator.credentials.create() requires AlienKey create() attestation backend")))
+      (res/Err "ERR_NOSYS: use v18-webauthn-create-passkey with vault backend & ceremony state")))
+
+  ;; Unified AlienBrowser V18 WebAuthn `navigator.credentials.create()` adapter over `bv18/vlt-v18-webauthn-create`:
+  ;; Enforces exact-host non-IP RP-ID, Contract #82, fresh UP=1, Bidi-stripped chrome label/username,
+  ;; Path A (dom=5/19, flags=0x41) and Path B COSE hardware UV=1 (dom=19, flags=0x45, fail-closed ERR_NOSYS without UV).
+  (def v18-webauthn-create-passkey ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                    (cst bv18/VaultV18CeremonyState) (req WebAuthnCreateReqV18)
+                                    (caller-dom i64) (caller-untrusted bool) (is-agent bool)
+                                    (uv-ev (? vhw/VaultUvEvidence)) (rcpt (? vhw/VaultActionRcptV2))
+                                    (live-boot i64) (live-lock-ep i64) (now-mono-ms i64)
+                                    (post-live-lock-ep i64) (post-now-mono-ms i64)
+                                    (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result bv18/VaultV18CreateOut str)
+    (let* ((orig (webauthncreatereqv18-origin req))
+           (rp (webauthncreatereqv18-rp-id req))
+           (top? (webauthncreatereqv18-is-top-level req))
+           (cdj? (webauthncreatereqv18-chrome-cdj-built req))
+           (up? (webauthncreatereqv18-user-present req))
+           (uvr? (webauthncreatereqv18-uv-required req))
+           (cid (webauthncreatereqv18-ceremony-id req))
+           (ch (webauthncreatereqv18-challenge32 req))
+           (uh (webauthncreatereqv18-user-handle req))
+           (lbl (v18-webauthn-chrome-label (webauthncreatereqv18-label req)))
+           (usr (v18-webauthn-chrome-label (webauthncreatereqv18-username req)))
+           (https-ok (and (fx>= (len orig) 9) (equal (sub orig 0 8) "https://")))
+           (not-ip? (not (v18-webauthn-rp-is-ip? rp)))
+           (min2? (has-min2-labels? rp))
+           (rp-ok (v18-webauthn-rp-id-ok? rp orig top?))
+           (uh-ok (and (fx>= (len uh) 1) (fx<= (len uh) 64)))
+           (lbl-ok (and (fx>= (len lbl) 1) (fx<= (len lbl) 128) (fx<= (len usr) 128)))
+           (fresh-cid (and (fx> cid 0) (fx<= cid 2147483647) (fx> cid (bv18/vaultv18ceremonystate-last-ceremony-id cst))))
+           (dom-ok (and (not is-agent) (if uvr? (fx= caller-dom 19) (or (fx= caller-dom 5) (fx= caller-dom 19)))))
+           (has-hw (and (not (null uv-ev)) (not (null rcpt))))
+           (rcpt-ok (if (null rcpt) nil
+                      (and (vhw/vaultactionrcptv2-valid rcpt)
+                           (vhw/vaultactionrcptv2-unused rcpt)
+                           (fx= (fxand (vhw/vaultactionrcptv2-op-mask rcpt) 2048) 2048))))
+           (in-ddl (fx<= now-mono-ms post-now-mono-ms))
+           (gate (if (and (fx>= caller-dom 0) (fx<= caller-dom 255) (fx>= (len ch) 0) (fx<= (len ch) 256)
+                          (fx>= cid -100) (fx<= cid 2147483647))
+                   (vs18/sec-webauthn-v18-ok
+                     (if top? 1 0) 1 (if https-ok 1 0) 1 1
+                     1 (if rp-ok 1 0) (if rp-ok 1 0) (if not-ip? 1 0) (if min2? 1 0)
+                     (if uh-ok 1 0) 1 (if in-ddl 1 0) (if caller-untrusted 1 0)
+                     (if cdj? 1 0) (if cdj? 1 0) 1 (if fresh-cid 1 0) (if up? 1 0)
+                     (if (fx= (len ch) 32) 1 0) (if fresh-cid 1 0) (if up? 1 0)
+                     (if (and uvr? has-hw rcpt-ok) 1 0) (if uvr? 1 0)
+                     (if is-agent 1 0) (if rcpt-ok 1 0) (if (and has-hw (fx= caller-dom 19)) 1 0)
+                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
+                     (if (and has-hw (fx= live-lock-ep post-live-lock-ep)) 1 0)
+                     caller-dom caller-dom (len ch) (if (fx> cid 0) cid 0))
+                   0)))
+      (cond
+        (caller-untrusted (res/Err "ERR_PERM: WebAuthn create() denied for untrusted caller"))
+        ((not dom-ok) (res/Err "ERR_PERM: WebAuthn create() unauthorized caller domain"))
+        ((not top?) (res/Err "ERR_PERM: WebAuthn create() forbidden in cross-origin / non-top-level frame"))
+        ((not up?) (res/Err "ERR_PERM: WebAuthn create() requires confirmed fresh user presence (UP=1)"))
+        ((not rp-ok) (res/Err "ERR_PERM: WebAuthn create() rp_id rejected by exact-host non-IP policy"))
+        ((or (not (fx= (len ch) 32)) (not uh-ok) (not lbl-ok))
+         (res/Err "ERR_INVAL: WebAuthn create() challenge/user-handle/label invalid"))
+        ((and uvr? (not has-hw))
+         (res/Err "ERR_NOSYS: UV=1 create required but no verified COSE hardware VaultUvEvidence supplied"))
+        ((fx= gate 0)
+         (res/Err "ERR_PERM: WebAuthn V18 contract #82 rejected create ceremony"))
+        (t
+         (bv18/vlt-v18-webauthn-create be sess cst cid caller-dom caller-untrusted is-agent
+           lbl usr rp orig ch uh (webauthncreatereqv18-delegable req) cdj? uvr?
+           uv-ev rcpt live-boot live-lock-ep now-mono-ms post-live-lock-ep post-now-mono-ms rng)))))
 
   ;; Unified AlienBrowser V18 WebAuthn `navigator.credentials.get()` adapter:
   ;; Computes every Contract #82 guard from real request/caller inputs (zero fake constant overrides).

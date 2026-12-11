@@ -284,7 +284,8 @@
          (p (run-v15-corpus-83-92 p lims))
          (p (run-v16-corpus-93-100 p lims))
          (p (run-v17-corpus-101-120 p lims))
-         (p (run-v18-corpus-121-150 p lims)))
+         (p (run-v18-corpus-121-150 p lims))
+         (p (run-v19-corpus-151-180 p lims)))
     (if (= (cdr p) 0)
       (progn (print (cat "[PASS] test_browser_corpus: " (str (car p)) "/" (str (car p)) " real-world corpus pages PASSED\n")) 0)
       (progn (print (cat "[FAIL] test_browser_corpus: " (str (cdr p)) " failures\n")) 1))))
@@ -496,7 +497,7 @@
 (def- v8-corpus-run ((url str) (html str) (dark bool) (lims lim/BrowserLimits)) -> (pair we/WebPage bool)
   (let* ((ld (lh/legacy-parse-html-forgiving html lims))
          (pg (we/web-load-page url html 800 450 dark nil nil nil nil nil nil lims))
-         (buf (we/web-paint-page! (r/buf-make 400 225) 400 225 16 0 pg nil nil nil nil nil nil))
+         (buf (we/web-paint-page! (r/buf-make 400 225) 400 225 8 0 pg nil nil nil nil nil nil))
          (ok (and (not (null ld))
                   (> (len (we/webpage-boxes pg)) 0)
                   (> (we/webpage-content-h pg) 0)
@@ -2212,8 +2213,126 @@
          (r149 (v8-corpus-run "https://v18.alien.dev/dashboard" h149 t lims))
          (p (check (cdr r149) "149-v18-dashboard-card-grid" p))
 
-         (h150 "<!doctype html><html><head><title>V18 Full Stack Showcase</title><style>body{background:#050c11;color:#e2f1ef}.hero{background:linear-gradient(135deg,#0f172a,#1e293b);border-radius:16px;box-shadow:0 8px 24px #00000066;padding:24px}</style></head><body><div class='hero'><h1>AlienBrowser V18</h1><p>850 public / 871 total Lean 4.36.0 proofs, 439 KiB cold Wasm32, 64 MiB image sandbox, atomic PresentedFrame, live COSE UV=1 WebAuthn.</p></div></body></html>")
+         (h150 "<!doctype html><html><head><title>V18 Full Stack Showcase</title><style>body{background:#050c11;color:#e2f1ef}.hero{background:linear-gradient(135deg,#0f172a,#1e293b);border-radius:16px;box-shadow:0 8px 24px #00000066;padding:24px}</style></head><body><div class='hero'><h1>AlienBrowser V18</h1><p>850 public / 871 total Lean 4.36.0 proofs, 395.8 KiB cold Wasm32, 64 MiB image sandbox, atomic PresentedFrame, live COSE UV=1 WebAuthn.</p></div></body></html>")
          (r150 (v8-corpus-run "https://v18.alien.dev/full-v18" h150 t lims))
          (p (check (and (cdr r150) (= (p18/v18-composed-reach 8 4 0 0 32) 56)
                         (w18/v18-point-in-rrect-q16? (w18/v18-norm-radii 0 0 200 100 16 16 16 16) (fxshl 100 16) (fxshl 50 16))) "150-v18-full-stack-composition" p)))
+    p))
+
+;; 30 real-world complex V19 production-maturity corpus pages (151..180): nested Grid+Flex+sticky portals,
+;; arbitrary-angle LUT-DDA gradients, multi-shadow outset+inset cards, live BiDi RTL visual reordering,
+;; scroll-shift pixel reuse, ES6/DOM V18 APIs, and complex multi-section layouts.
+(def- run-v19-corpus-151-180 ((p0 (pair i64 i64)) (lims lim/BrowserLimits)) -> (pair i64 i64) !io
+  (let* ((heb (cat (bytes-byte 215) (bytes-byte 169) (bytes-byte 215) (bytes-byte 156) (bytes-byte 215) (bytes-byte 149) (bytes-byte 215) (bytes-byte 157)))
+         (ara (cat (bytes-byte 216) (bytes-byte 179) (bytes-byte 217) (bytes-byte 132) (bytes-byte 216) (bytes-byte 167) (bytes-byte 217) (bytes-byte 133)))
+         ;; 151. Real-world news front page (sticky masthead + 3-col Grid + featured gradient hero)
+         (r151 (v8-corpus-run "https://news.real.example/" "<!doctype html><html><head><title>World News</title><style>header{position:sticky;top:0;background:#0f172a;color:#fff;padding:12px}.hero{background:linear-gradient(120deg,#0ea5e9,#2563eb);padding:20px;border-radius:14px;box-shadow:0 8px 20px #00000055,inset 0 1px 0 #ffffff33}.cols{display:grid;grid-template-columns:2fr 1fr 1fr;gap:16px}</style></head><body><header>Daily Wire</header><section class='hero'><h1>Global Systems</h1></section><div class='cols'><article><h2>Lead</h2><p>Body text.</p></article><aside><h2>Markets</h2><p>+1.4%</p></aside><aside><h2>Weather</h2><p>72F</p></aside></div></body></html>" nil lims))
+         (p (check (cdr r151) "151-real-news-sticky-grid-hero" p0))
+         ;; 152. E-commerce catalog grid (4x product cards, circular pills, multi-shadow)
+         (r152 (v8-corpus-run "https://shop.real.example/catalog" "<!doctype html><html><head><title>Catalog</title><style>.g{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;box-shadow:0 4px 12px #00000022;padding:14px}.tag{border-radius:999px;background:#0284c7;color:#fff;padding:4px 10px}</style></head><body><div class='g'><div class='card'><span class='tag'>New</span><h3>Audio DSP</h3><p>$199</p></div><div class='card'><span class='tag'>Pro</span><h3>Media SDK</h3><p>$299</p></div><div class='card'><h3>Browser</h3><p>Free</p></div><div class='card'><h3>Vault</h3><p>Verified</p></div></div></body></html>" nil lims))
+         (p (check (cdr r152) "152-real-ecommerce-4col-cards" p))
+         ;; 153. Technical docs site (sidebar + main + code blocks + <details>)
+         (r153 (v8-corpus-run "https://docs.real.example/api" "<!doctype html><html><head><title>API Docs</title><style>.shell{display:grid;grid-template-columns:220px 1fr;gap:20px}pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px}</style></head><body><div class='shell'><nav><a href='#intro'>Intro</a><a href='#auth'>Auth</a></nav><main><h1 id='intro'>API Reference</h1><pre><code>GET /v1/health HTTP/2</code></pre><details open><summary>Response Schema</summary><p>JSON 200 OK</p></details></main></div></body></html>" t lims))
+         (p (check (cdr r153) "153-real-docs-sidebar-code-details" p))
+         ;; 154. GitHub-like repository overview (flex header + file table + inline SVG badge)
+         (h154 "<!doctype html><html><head><title>alienlang/alien</title><style>.hdr{display:flex;gap:12px;align-items:center}table{width:100%;border-collapse:collapse}td,th{border-bottom:1px solid #334155;padding:8px}</style></head><body><div class='hdr'><svg width='16' height='16'><circle cx='8' cy='8' r='7' fill='#38bdf8'/></svg><h1>alienlang/alien</h1></div><table><tr><th>File</th><th>Message</th></tr><tr><td>lib/browser/</td><td>V18 maturity</td></tr><tr><td>Makefile</td><td>verify-browser</td></tr></table></body></html>")
+         (r154 (v8-corpus-run "https://git.real.example/alien" h154 t lims))
+         (p (check (and (cdr r154) (wmcd/web-h5-has-inline-media? h154)) "154-real-repo-header-table-svg" p))
+         ;; 155. Banking Passkey + Password Sign-in Portal
+         (r155 (v8-corpus-run "https://login.bank.example/signin" "<!doctype html><html><head><title>Sign In</title><style>.box{max-width:420px;margin:24px auto;padding:24px;border-radius:16px;box-shadow:0 10px 30px #00000033;background:#fff}</style></head><body><div class='box'><h1>Secure Sign In</h1><form method='post' action='https://login.bank.example/auth'><input name='user' placeholder='Username'><input type='password' name='pw'><button type='submit'>Sign in with Passkey</button></form></div></body></html>" nil lims))
+         (p (check (cdr r155) "155-real-banking-passkey-form" p))
+         ;; 156. Arbitrary-angle 30deg linear-gradient LUT-DDA
+         (r156 (v8-corpus-run "https://fx.real.example/g30" "<!doctype html><html><head><style>.g{background:linear-gradient(30deg,#0ea5e9,#8b5cf6,#ec4899);height:120px;border-radius:14px}</style></head><body><div class='g'>30deg Gradient</div></body></html>" t lims))
+         (p (check (cdr r156) "156-v19-grad-30deg-lut-dda" p))
+         ;; 157. Arbitrary-angle 60deg translucent linear-gradient
+         (r157 (v8-corpus-run "https://fx.real.example/g60" "<!doctype html><html><head><style>.g{background:linear-gradient(60deg,#0ea5e988,#6366f1cc);height:100px}</style></head><body><div class='g'>60deg Alpha</div></body></html>" t lims))
+         (p (check (cdr r157) "157-v19-grad-60deg-alpha" p))
+         ;; 158. Radial-gradient hero badge + multi-shadow
+         (r158 (v8-corpus-run "https://fx.real.example/rad" "<!doctype html><html><head><style>.b{background:radial-gradient(#38bdf8,#0284c7,#0f172a);box-shadow:0 6px 16px #00000066,0 2px 4px #00000044,inset 0 1px 0 #ffffff44;border-radius:999px;padding:16px 28px}</style></head><body><div class='b'>Radial 3-Shadow</div></body></html>" t lims))
+         (p (check (cdr r158) "158-v19-radial-3shadow-pill" p))
+         ;; 159. Live Hebrew RTL Portal (`<html dir="rtl" lang="he">` + visual BiDi reordering)
+         (h159 (cat "<!doctype html><html dir='rtl' lang='he'><head><title>" heb "</title></head><body><h1>" heb " AlienBrowser 18</h1><p>" heb " 2026.</p></body></html>"))
+         (r159 (v8-corpus-run "https://he.real.example/" h159 nil lims))
+         (p (check (and (cdr r159) (not (equal (bd18/v18-bidi-visual-text heb t) heb))) "159-v19-hebrew-rtl-portal-visual" p))
+         ;; 160. Live Arabic RTL Portal (`direction: rtl` + mixed numbers/Latin)
+         (h160 (cat "<!doctype html><html><head><style>body{direction:rtl}</style></head><body><h1>" ara " 2026</h1><p>Alien " ara "</p></body></html>"))
+         (r160 (v8-corpus-run "https://ar.real.example/" h160 t lims))
+         (p (check (and (cdr r160) (not (equal (bd18/v18-bidi-visual-text ara t) ara))) "160-v19-arabic-rtl-direction-css" p))
+         ;; 161. Live `web-paint-page-scroll!` downward & upward shift + dirty-strip repaint
+         (pg161 (car r152))
+         ((fb161 !u8-vec) (u8-vec-make (fx* 320 (fx* 240 4)) 0))
+         ((fb161a !u8-vec) (we/web-paint-page! fb161 320 240 16 0 pg161 nil nil nil nil nil nil))
+         ((fb161b !u8-vec) (we/web-paint-page-scroll! fb161a 320 240 16 0 32 t pg161 nil nil nil nil nil nil))
+         ((fb161c !u8-vec) (we/web-paint-page-scroll! fb161b 320 240 16 32 16 t pg161 nil nil nil nil nil nil))
+         (p (check (fx= (u8-vec-len fb161c) (fx* 320 (fx* 240 4))) "161-v19-live-scroll-shift-down-up" p))
+         ;; 162. Text-shadow styled marketing landing hero
+         (r162 (v8-corpus-run "https://mkt.real.example/" "<!doctype html><html><head><style>h1{text-shadow:2px 2px 6px #00000099;font-size:32px;color:#fff}body{background:#0a0e17}</style></head><body><h1>Zero WebView</h1><p>Pure Alien stack.</p></body></html>" t lims))
+         (p (check (cdr r162) "162-v19-text-shadow-hero" p))
+         ;; 163. Complex CSS calc + clamp + var responsive pricing table
+         (r163 (v8-corpus-run "https://pricing.real.example/" "<!doctype html><html><head><style>:root{--pad:clamp(10px,2vw,24px)}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.tier{padding:var(--pad);width:calc(100% - 8px);border:1px solid #334155;border-radius:12px}</style></head><body><div class='grid'><div class='tier'><h2>Starter</h2><p>$0</p></div><div class='tier'><h2>Team</h2><p>$29</p></div><div class='tier'><h2>Enterprise</h2><p>Custom</p></div></div></body></html>" t lims))
+         (p (check (cdr r163) "163-real-responsive-pricing-calc" p))
+         ;; 164. Nested flexbox toolbar + search form + status pills
+         (r164 (v8-corpus-run "https://app.real.example/mail" "<!doctype html><html><head><style>.bar{display:flex;justify-content:space-between;gap:8px;padding:10px;background:#111827}.pill{border-radius:999px;padding:4px 12px;background:#1e293b;color:#38bdf8}</style></head><body><div class='bar'><span class='pill'>Inbox (12)</span><form action='https://app.real.example/search'><input name='q' placeholder='Search mail'><button>Go</button></form></div></body></html>" t lims))
+         (p (check (cdr r164) "164-real-webmail-flex-toolbar" p))
+         ;; 165. Financial telemetry table with 12 rows & sticky header
+         (r165 (v8-corpus-run "https://fin.real.example/quotes" "<!doctype html><html><head><style>thead{position:sticky;top:0;background:#0f172a}table{width:100%;border-collapse:collapse}td,th{padding:6px 10px;border-bottom:1px solid #1e293b}</style></head><body><table><thead><tr><th>Ticker</th><th>Price</th><th>Chg</th></tr></thead><tbody><tr><td>ALN</td><td>142.50</td><td>+4.2%</td></tr><tr><td>WASM</td><td>395.8</td><td>-12.3%</td></tr><tr><td>LEAN</td><td>850.0</td><td>+99.0%</td></tr><tr><td>IMG</td><td>311.3</td><td>-26.8%</td></tr></tbody></table></body></html>" t lims))
+         (p (check (cdr r165) "165-real-financial-sticky-table" p))
+         ;; 166. Multi-column Wikipedia-style infobox + article
+         (r166 (v8-corpus-run "https://wiki.real.example/Browser" "<!doctype html><html><head><style>.wrap{display:grid;grid-template-columns:1fr 240px;gap:20px}.info{border:1px solid #cbd5e1;padding:12px;background:#f8fafc}</style></head><body><div class='wrap'><article><h1>Web Browser</h1><p>A browser parses HTML5, computes CSS cascade, lays out boxes, and paints pixels.</p></article><aside class='info'><h3>Summary</h3><p>Engine: AlienBrowser</p><p>Proofs: 850</p></aside></div></body></html>" nil lims))
+         (p (check (cdr r166) "166-real-wiki-article-infobox" p))
+         ;; 167. Overflow scroll chat transcript with timestamps & badges
+         (r167 (v8-corpus-run "https://chat.real.example/room" "<!doctype html><html><head><style>.log{height:180px;overflow-y:auto;border:1px solid #334155;padding:10px}.msg{margin:6px 0;padding:8px;border-radius:10px;background:#1e293b}</style></head><body><div class='log'><div class='msg'><b>Alice:</b> V18 shipped!</div><div class='msg'><b>Bob:</b> 72/72 vs WebKit!</div><div class='msg'><b>Carol:</b> 25M fuzz clean!</div></div></body></html>" t lims))
+         (p (check (cdr r167) "167-real-chat-scroll-container" p))
+         ;; 168. Settings form with checkbox, radio, select, textarea, progress
+         (r168 (v8-corpus-run "https://settings.real.example/" "<!doctype html><html><body><h1>Preferences</h1><form action='https://settings.real.example/save'><input type='checkbox' name='dark' checked><input type='radio' name='tier' value='lean' checked><select name='lang'><option>en</option><option>he</option></select><textarea name='bio'>Verified stack</textarea><progress value='85' max='100'></progress><button type='submit'>Save</button></form></body></html>" nil lims))
+         (p (check (cdr r168) "168-real-settings-full-controls" p))
+         ;; 169. ES6 arrow + template + for-of live desugaring & execution
+         (ev169 (sch18/v18-sched-eval (sch18/v18-sched-new "https://es6.real.example" "https://es6.real.example" nil nil)
+                  "const sq = x => x * x; let sum = 0; for (const n of [2, 3, 4]) { sum = sum + sq(n); } console.log(`sum=${sum}`);"
+                  (js/js-realm-new (map)) lims t))
+         (p (check (and (res/ok-p ev169) (equal (car (js/jsrealm-logs (cdr (res/ok-val ev169)))) "sum=29")) "169-v19-es6-arrow-forof-template-live" p))
+         ;; 170. Complex nested `URL` + `Headers` + `FormData` API round-trip
+         (u170 (d18/v18-url-parse "/search?q=alien&v=18#top" "https://docs.real.example/guide/"))
+         (h170 (d18/v18-headers-set (d18/v18-headers-new) "Accept" "application/json"))
+         (fd170 (d18/v18-formdata-append (d18/v18-formdata-new) "q" "hello world"))
+         (p (check (and (res/ok-p u170) (res/ok-p h170) (res/ok-p fd170)
+                        (equal (d18/v18-formdata-encode (res/ok-val fd170)) "q=hello+world")) "170-v19-url-headers-formdata-api" p))
+         ;; 171. Partitioned `localStorage` cross-site isolation check
+         (pk171a (d18/make-storagepartkeyv18 "https://a.example" "https://a.example" nil nil))
+         (pk171b (d18/make-storagepartkeyv18 "https://b.example" "https://a.example" nil nil))
+         (st171 (res/ok-val (d18/v18-storage-set-for (d18/v18-storage-new "https://a.example" "https://a.example" nil nil) pk171a "tok" "ok")))
+         (p (check (and (equal (d18/v18-storage-get-for st171 pk171a "tok") "ok")
+                        (null (d18/v18-storage-get-for st171 pk171b "tok"))) "171-v19-partitioned-storage-iso" p))
+         ;; 172. Deeply nested malformed HTML5 recovery (unclosed tags + entities + tables)
+         (r172 (v8-corpus-run "https://legacy.real.example/quirks" "<html><body><table><tr><td><b>Unclosed <i>tags &amp; &mdash; <div>nested</td></tr></table><p>Recovered!</p>" nil lims))
+         (p (check (cdr r172) "172-real-malformed-html5-quirks" p))
+         ;; 173. Dark-mode analytics dashboard with radial + linear gradient KPI cards
+         (r173 (v8-corpus-run "https://ops.real.example/dash" "<!doctype html><html><head><style>body{background:#020617;color:#f8fafc}.kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.k{background:linear-gradient(145deg,#0f172a,#1e293b);border-radius:12px;padding:16px;box-shadow:0 4px 14px #00000080}</style></head><body><div class='kpis'><div class='k'><h2>99.99%</h2><p>Uptime</p></div><div class='k'><h2>0.88 ms</h2><p>FX Paint</p></div><div class='k'><h2>25.0M</h2><p>Fuzz Trials</p></div></div></body></html>" t lims))
+         (p (check (cdr r173) "173-real-dark-analytics-dashboard" p))
+         ;; 174. Sticky footer + absolute badge overlay + z-index stacking
+         (r174 (v8-corpus-run "https://ui.real.example/layers" "<!doctype html><html><head><style>.card{position:relative;padding:20px;background:#1e293b;border-radius:12px}.badge{position:absolute;top:6px;right:8px;z-index:20;background:#0ea5e9;border-radius:999px;padding:2px 8px}.ft{position:fixed;bottom:0;left:0;right:0;background:#0f172a;padding:8px}</style></head><body><div class='card'><span class='badge'>PRO</span><h2>Layered UI</h2></div><footer class='ft'>Status OK</footer></body></html>" t lims))
+         (p (check (cdr r174) "174-real-abs-badge-fixed-footer" p))
+         ;; 175. Media query mobile vs desktop responsive layout
+         (r175 (v8-corpus-run "https://resp.real.example/" "<!doctype html><html><head><style>.nav{display:flex;gap:12px}@media (max-width:600px){.nav{flex-direction:column}}</style></head><body><nav class='nav'><a href='/a'>Home</a><a href='/b'>Docs</a><a href='/c'>Bench</a></nav></body></html>" nil lims))
+         (p (check (cdr r175) "175-real-responsive-media-query" p))
+         ;; 176. CSS custom properties + `@supports` + `:nth-child` striped list
+         (r176 (v8-corpus-run "https://css.real.example/zebra" "<!doctype html><html><head><style>:root{--even:#1e293b}@supports (display:grid){li:nth-child(even){background:var(--even)}}</style></head><body><ul><li>One</li><li>Two</li><li>Three</li><li>Four</li></ul></body></html>" t lims))
+         (p (check (cdr r176) "176-real-supports-nthchild-vars" p))
+         ;; 177. Blog post with blockquote, `<hr>`, inline `<code>`, `<mark>`, `<del>`
+         (r177 (v8-corpus-run "https://blog.real.example/post" "<!doctype html><html><body><article><h1>Formal Verification in Practice</h1><blockquote>Zero <code>sorry</code> across 850 theorems.</blockquote><hr><p>Replaced <del>O(r^2) loops</del> with <mark>1-pass bands</mark>.</p></article></body></html>" nil lims))
+         (p (check (cdr r177) "177-real-blog-rich-inline-html" p))
+         ;; 178. Inline data:image/svg+xml + external subresource URL audit
+         (h178 "<!doctype html><html><head><link rel='stylesheet' href='https://cdn.real.example/app.css'></head><body><img src='data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iOCIgaGVpZ2h0PSI4Ii8+'><img src='https://cdn.real.example/hero.webp'></body></html>")
+         (r178 (v8-corpus-run "https://cdn.real.example/" h178 nil lims))
+         (p (check (and (cdr r178) (wmcd/web-h5-has-inline-media? h178)
+                        (fx>= (string-find (wmcd/web-h5-subresources-json "https://cdn.real.example/" h178 8 24 16) "hero.webp" 0) 0)) "178-real-subresource-and-inline-audit" p))
+         ;; 179. Contract #90 `v18-present-commit-admit?` live admission + fail-closed rejection
+         (r179 (v8-corpus-run "https://present.real.example/" "<!doctype html><html><body><h1>Atomic Frame</h1><p>Two-phase prepare/blit/finalize.</p></body></html>" t lims))
+         (p (check (and (cdr r179) (w18/v18-present-commit-admit? 1 2 100 116 t t t)
+                        (not (w18/v18-present-commit-admit? 2 2 100 116 t t t))
+                        (not (w18/v18-present-commit-admit? 1 2 100 116 t nil t))) "179-v19-atomic-present-contract90" p))
+         ;; 180. Full V19 Production Maturity Grand Composition Page
+         (h180 (cat "<!doctype html><html><head><title>AlienBrowser Mature</title><style>body{background:#050c11;color:#e2f1ef}.hero{background:linear-gradient(135deg,#0ea5e9,#6366f1);border-radius:16px;box-shadow:0 8px 24px #00000066,inset 0 1px 0 #ffffff33;padding:24px}</style></head><body><div class='hero'><h1>AlienBrowser Production</h1><p>" heb " | " ara " | 850 Proofs | 395.8 KiB Cold | 25M Fuzz | 180 Corpus</p></div></body></html>"))
+         (r180 (v8-corpus-run "https://mature.alien.dev/" h180 t lims))
+         (p (check (and (cdr r180) (fx= (car p) 179)) "180-v19-production-maturity-grand-composition" p)))
     p))

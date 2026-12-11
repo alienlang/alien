@@ -1,0 +1,134 @@
+;;; tests/browser/check_browser_extraction.aln -- Gate 24: Zero-Drift Formal Extraction, SHA-256 Pinning &
+;;; Production Caller Verification for AlienBrowser (`verify_sec.aln`, `verify_sec_v18.aln`, `verify_sec_theorems.lean`).
+;;; 100% pure Alien + POSIX shell (ZERO python3 dependency!).
+;;; Fails closed on any contract/Lean SHA-256 drift, missing extracted contract, sorry/admit/axiom/unsafe/Mathlib,
+;;; or orphaned V18/core extracted contract with zero real call sites in `lib/browser/*.aln`.
+
+(import sh :as sh)
+
+(def- sh-cap ((cmd str)) -> (pair i64 str) (!io !exec)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" cmd) "")))
+    (cons (at r 0) (at r 1))))
+
+(def- say ((s str)) -> i64 !io (progn (print (cat s "\n")) 0))
+
+(def- has-sub? ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Pure-Alien Lean 4 comment stripper handling NESTED `/- ... -/` block comments and `-- ...` line comments.
+(def- skip-line ((s str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (byte s i) 10) i) (t (skip-line s (fx+ i 1) n))))
+
+(def- skip-lean-str ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (skip-lean-str s (fx+ i 2) n))
+    ((fx= (byte s i) 34) (fx+ i 1))
+    (t (skip-lean-str s (fx+ i 1) n))))
+
+;; Skip Lean char literal `'.'` or `'\x'` (e.g. `'"'` or `'\''`) so `'"'` never opens a phantom string!
+(def- try-skip-lean-char ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((and (fx<= (fx+ i 4) n) (fx= (byte s (fx+ i 1)) 92) (fx= (byte s (fx+ i 3)) 39)) (fx+ i 4))
+    ((and (fx<= (fx+ i 3) n) (not (fx= (byte s (fx+ i 1)) 39)) (not (fx= (byte s (fx+ i 1)) 10))
+          (fx= (byte s (fx+ i 2)) 39))
+     (fx+ i 3))
+    (t -1)))
+
+(def- strip-lean-comments-go ((s str) (i i64) (n i64) (bdep i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ;; Skip Lean char literals (`'"'`, `'\''`, etc.) before checking `"`
+        ((and (fx= bdep 0) (fx= b 39) (fx> (try-skip-lean-char s i n) 0))
+         (strip-lean-comments-go s (try-skip-lean-char s i n) n 0 (strbuf-push-byte! sb 32)))
+        ;; Preserve double-quoted string literals outside block comments so `"/-"` never starts a comment
+        ((and (fx= bdep 0) (fx= b 34))
+         (let ((ni (skip-lean-str s (fx+ i 1) n)))
+           (strip-lean-comments-go s ni n 0 (strbuf-push-byte! sb 32))))
+        ;; Nested block comment open `/-`
+        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 45))
+         (strip-lean-comments-go s (fx+ i 2) n (fx+ bdep 1) (strbuf-push-byte! sb 32)))
+        ;; Nested block comment close `-/`
+        ((and (fx> bdep 0) (fx= b 45) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+         (strip-lean-comments-go s (fx+ i 2) n (fx- bdep 1) (strbuf-push-byte! sb 32)))
+        ;; Inside block comment: preserve newlines only
+        ((fx> bdep 0)
+         (strip-lean-comments-go s (fx+ i 1) n bdep (if (fx= b 10) (strbuf-push-byte! sb 10) sb)))
+        ;; Line comment `--`
+        ((and (fx= b 45) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 45))
+         (strip-lean-comments-go s (skip-line s (fx+ i 2) n) n 0 sb))
+        (t (strip-lean-comments-go s (fx+ i 1) n 0 (strbuf-push-byte! sb b)))))))
+
+(def- word-ch? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 39)))
+
+;; Word-boundary scan for forbidden Lean tokens in comment-stripped source.
+(def- has-word-go? ((s str) (w str) (wl i64) (i i64) (n i64)) -> bool
+  (let ((p (string-find s w i)))
+    (if (fx< p 0)
+      nil
+      (let ((l-ok (or (fx= p 0) (not (word-ch? (byte s (fx- p 1))))))
+            (r-ok (or (fx>= (fx+ p wl) n) (not (word-ch? (byte s (fx+ p wl)))))))
+        (if (and l-ok r-ok) t (has-word-go? s w wl (fx+ p 1) n))))))
+
+(def- has-forbidden-lean-tokens? ((clean str)) -> bool
+  (let ((n (len clean)))
+    (or (has-word-go? clean "sorry" 5 0 n)
+        (has-word-go? clean "admit" 5 0 n)
+        (has-word-go? clean "axiom" 5 0 n)
+        (has-word-go? clean "unsafe" 6 0 n)
+        (has-word-go? clean "native_decide" 13 0 n)
+        (has-word-go? clean "Mathlib" 7 0 n))))
+
+;; Verify every contract name in `xs` has a real non-comment call site `([mod/]fn ...)` in `lib/browser/*.aln`
+;; outside `verify_sec.aln` and `verify_sec_v18.aln`.
+(def- check-callers ((xs (list str))) -> bool (!io !exec)
+  (if (null xs)
+    t
+    (let* ((fn (car xs))
+           (cmd (cat "grep -rn --include='*.aln' -E '\\(([a-zA-Z0-9_-]+/)?" fn "([[:space:]]|\\)|$)' lib/browser/ examples/alien_browser/ "
+                     "| grep -v 'verify_sec.aln:' | grep -v 'verify_sec_v18.aln:' "
+                     "| grep -vE ':[^:]+:[[:space:]]*;' | grep -q '" fn "'"))
+           (r (sh-cap cmd)))
+      (if (fx= (car r) 0)
+        (check-callers (cdr xs))
+        (progn (say (cat "[FAIL] check_browser_extraction: orphaned contract with 0 live .aln call sites: " fn)) nil)))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs-ro)
+  (let* ((v18-contracts (list "sec-webauthn-v18-ok" "sec-storage-iso-v18-ok" "sec-event-loop-v18-ok"
+                              "sec-css-v18-fx-ok" "sec-bidi-rtl-v18-ok" "sec-ws-sse-v18-ok"
+                              "sec-os-desktop-v18-ok" "sec-tile-cache-v18-ok" "sec-anim-present-v18-ok"))
+         (core-contracts (list "sec-mixed-content-ok" "sec-redirect-ok" "sec-img-dim-clamp"
+                               "sec-subresource-img-ok" "sec-css-gradient-ok" "sec-css-shadow-ok"
+                               "sec-hidpi-strip-r0" "sec-strip-scroll-bounds-ok" "sec-form-url-ok"))
+         (lean-src (read-file "lib/browser/verify_sec_theorems.lean"))
+         (lean-clean (strip-lean-comments-go lean-src 0 (len lean-src) 0 (strbuf-new (len lean-src))))
+         (sha-chk (sh-cap "sha256sum -c lib/browser/verify_sec_manifest.sha256"))
+         (c81-chk (sh-cap "n=$(grep -cE '^[[:space:]]*\\(def sec-' lib/browser/verify_sec.aln) && test \"$n\" = \"81\""))
+         (c9-chk  (sh-cap "n=$(grep -cE '^[[:space:]]*\\(def sec-' lib/browser/verify_sec_v18.aln) && test \"$n\" = \"9\""))
+         (pub-chk (sh-cap "n=$(grep -cE '^theorem ' lib/browser/verify_sec_theorems.lean) && test \"$n\" = \"760\""))
+         (tot-chk (sh-cap "n=$(grep -cE '^[[:space:]]*(private )?(theorem|lemma) ' lib/browser/verify_sec_theorems.lean) && test \"$n\" = \"781\"")))
+    (cond
+      ((not (fx= (car sha-chk) 0))
+       (progn (print (cdr sha-chk)) (say "[FAIL] check_browser_extraction: SHA-256 manifest drift vs lib/browser/verify_sec_manifest.sha256") 1))
+      ((not (fx= (car c81-chk) 0))
+       (progn (say "[FAIL] check_browser_extraction: verify_sec.aln sec-* count != 81") 1))
+      ((not (fx= (car c9-chk) 0))
+       (progn (say "[FAIL] check_browser_extraction: verify_sec_v18.aln sec-* count != 9") 1))
+      ((not (fx= (car pub-chk) 0))
+       (progn (say "[FAIL] check_browser_extraction: verify_sec_theorems.lean public theorem count != 760") 1))
+      ((not (fx= (car tot-chk) 0))
+       (progn (say "[FAIL] check_browser_extraction: verify_sec_theorems.lean total theorem count != 781") 1))
+      ((has-forbidden-lean-tokens? lean-clean)
+       (progn (say "[FAIL] check_browser_extraction: forbidden sorry/admit/axiom/unsafe/Mathlib found in verify_sec_theorems.lean") 1))
+      ((not (has-sub? lean-clean "v18_grand_unified_master"))
+       (progn (say "[FAIL] check_browser_extraction: missing v18_grand_unified_master theorem") 1))
+      ((not (check-callers v18-contracts)) 1)
+      ((not (check-callers core-contracts)) 1)
+      (t
+       (progn
+         (say "[PASS] check_browser_extraction: 3/3 SHA-256 manifest pins OK, 90 extracted contracts (81+9) & 760/781 Lean theorems (0 sorry/axiom/Mathlib, pure-Alien nested-comment audit), 9/9 V18 + 9/9 core live .aln call sites verified")
+         0)))))

@@ -204,7 +204,23 @@
              ((res/Ok body-js)
               (cons eend (cat "function(" params "){return " body-js ";}")))))))))
 
-  ;; Check `for (const|let|var <id> of <expr>) {` at index `i`, recursively desugaring `<expr>`.
+  ;; Match closing `}` of a block starting at `i` (one past `{`), honoring strings, templates, and comments.
+  (def- find-block-close ((s str) (i i64) (n i64) (dep i64)) -> i64
+    (if (fx>= i n) -1
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+           (find-block-close s (skip-line-comment s (fx+ i 2) n) n dep))
+          ((and (fx= c 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+           (let ((ni (skip-block-comment s (fx+ i 2) n))) (if (fx< ni 0) -1 (find-block-close s ni n dep))))
+          ((or (fx= c 34) (fx= c 39)) (find-block-close s (skip-quoted s (fx+ i 1) n c) n dep))
+          ((fx= c 96) (find-block-close s (skip-backtick s (fx+ i 1) n 0) n dep))
+          ((fx= c 123) (find-block-close s (fx+ i 1) n (fx+ dep 1)))
+          ((fx= c 125) (if (fx= dep 1) i (find-block-close s (fx+ i 1) n (fx- dep 1))))
+          (t (find-block-close s (fx+ i 1) n dep))))))
+
+  ;; Check `for (const|let|var <id> of <expr>) { body }` at index `i`, wrapping the entire desugared loop in
+  ;; a single `{var __v18aN=(...);for(...){...}}` block statement so unbraced `if (cond) for (...) {}` stays atomic.
   (def- try-for-of ((s str) (i i64) (n i64) (idx i64) (dep i64) (cap i64)) -> (pair i64 str)
     (if (not (and (fx< (fx+ i 4) n) (string-eq-at s i "for") (not (ident-ch? (byte s (fx+ i 3))))))
       (cons -1 "")
@@ -225,16 +241,25 @@
                   (cons -1 "")
                   (let* ((e0 (skip-ws s (fx+ o0 2) n))
                          (cp (find-arrow-expr-end s e0 n 0 0 0 t))
-                         (lb (if (and (fx< cp n) (fx= (byte s cp) 41)) (skip-ws s (fx+ cp 1) n) -1)))
-                    (if (or (fx< lb 0) (fx>= lb n) (not (fx= (byte s lb) 123)))
+                         (lb (if (and (fx< cp n) (fx= (byte s cp) 41)) (skip-ws s (fx+ cp 1) n) -1))
+                         (rb (if (and (fx>= lb 0) (fx< lb n) (fx= (byte s lb) 123)) (find-block-close s (fx+ lb 1) n 1) -1)))
+                    (if (fx< rb 0)
                       (cons -1 "")
                       (match (desugar-pass (sub s e0 cp) (fx+ dep 1) cap)
                         ((res/Err _) (cons -1 ""))
                         ((res/Ok arr-expr)
-                         (let ((iv (cat "__v18i" (str idx)))
-                               (av (cat "__v18a" (str idx))))
-                           (cons (fx+ lb 1)
-                                 (cat "for(var " iv "=0," av "=(" arr-expr ");" iv "<" av ".length;" iv "++){var " vn "=" av "[" iv "];")))))))))))))))
+                         (match (desugar-pass (sub s (fx+ lb 1) rb) (fx+ dep 1) cap)
+                           ((res/Err _) (cons -1 ""))
+                           ((res/Ok body-js)
+                            ;; Refuse lexical `const`/`let` for-of desugar when body creates closures (prevents shared-`var` capture bug).
+                            (if (and (or (equal kw "const") (equal kw "let"))
+                                     (or (fx>= (string-find body-js "function" 0) 0)
+                                         (fx>= (string-find body-js "=>" 0) 0)))
+                              (cons -1 "")
+                              (let ((iv (if (fx= dep 0) (cat "__v18i" (str idx)) (cat "__v18i" (str dep) "_" (str idx))))
+                                    (av (if (fx= dep 0) (cat "__v18a" (str idx)) (cat "__v18a" (str dep) "_" (str idx)))))
+                                (cons (fx+ rb 1)
+                                      (cat "{var " av "=(" arr-expr ");for(var " iv "=0;" iv "<" av ".length;" iv "=" iv "+1){var " vn "=" av "[" iv "];" body-js "}}"))))))))))))))))))
 
   (def- scan-go ((s str) (i i64) (n i64) (dep i64) (cap i64) (for-id i64) (sb !strbuf)) -> (res/Result str str)
     (cond

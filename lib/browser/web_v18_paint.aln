@@ -16,6 +16,9 @@
           ScrollPlanV18 make-scrollplanv18 scrollplanv18-p
           scrollplanv18-reuse scrollplanv18-src-y0 scrollplanv18-dst-y0
           scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1
+          PaintRRectV18 make-paintrrectv18 paintrrectv18-p paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h
+          paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl
+          v18-norm-radii-p v18-point-in-rrect-p-q16?
           v18-composed-reach
           v18-tile-grid-new
           v18-tile-grid-clear
@@ -29,6 +32,8 @@
           v18-scroll-shift-plan
           v18-fill-span-rgba!
           v18-blend-span-rgba!)
+
+  (import browser.verify_sec_v18 :as vs18)
 
   (def V18-TILE-SZ () -> i64 256)
   (def V18-MAX-TILES () -> i64 70)
@@ -51,6 +56,9 @@
   ;; Overlap-safe integral-row scroll-shift plan for backing frame copy + dirty strip repaint.
   (struct ScrollPlanV18
     (reuse bool) (src-y0 i64) (dst-y0 i64) (copy-h i64) (dirty-y0 i64) (dirty-y1 i64))
+
+  ;; Circular per-corner rounded rect in CSS or backing integer units (tl, tr, br, bl normalized).
+  (struct PaintRRectV18 (x i64) (y i64) (w i64) (h i64) (tl i64) (tr i64) (br i64) (bl i64))
 
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
     (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
@@ -133,13 +141,19 @@
                (fx= (tileslotv18-reach s) reach)
                (v18-tile-list-eq? (tileslotv18-deps s) deps))))))
 
-  ;; Commit an exact tile slot entry after rendering tile `tid` (refuses out-of-range reach > 96).
+  ;; Commit an exact tile slot entry after rendering tile `tid` (guarded by extracted Lean Contract #89).
   (def v18-tile-store ((g TileGridV18) (tid i64) (doc-gen i64) (dpr-q4 i64) (dark i64)
                        (reach i64) (deps (list TileCmdV18))) -> TileGridV18
-    (let ((sl (tilegridv18-slots g)))
-      (if (or (fx< tid 0) (fx>= tid (len sl)) (fx< reach 0) (fx> reach (V18-MAX-REACH-PX)))
+    (let* ((sl (tilegridv18-slots g))
+           (bw (tilegridv18-bw g)) (bh (tilegridv18-bh g))
+           (tx (tilegridv18-cols g)) (ty (tilegridv18-rows g))
+           (tcnt (fx* tx ty)))
+      (if (or (fx< tid 0) (fx>= tid (len sl)) (fx< reach 0) (fx> reach (V18-MAX-REACH-PX))
+              (fx< bw 1) (fx> bw 2560) (fx< bh 1) (fx> bh 1600) (fx< dpr-q4 8) (fx> dpr-q4 64)
+              (not (fx= (vs18/sec-tile-cache-v18-ok 256 256 bw bh dpr-q4 tx ty tcnt reach reach
+                          1 0 0 0 0 1 1 1 1 0 0 0 0) 1)))
         g
-        (make-tilegridv18 (tilegridv18-cols g) (tilegridv18-rows g) (tilegridv18-bw g) (tilegridv18-bh g)
+        (make-tilegridv18 tx ty bw bh
           (vec-set sl tid (make-tileslotv18 t doc-gen dpr-q4 dark reach deps))))))
 
   ;; Reverse-propagate composed filter/shadow reach to compute the backing input rect `[x0,y0,x1,y1]`
@@ -261,4 +275,51 @@
              buf
              (let* ((off0 (fxshl (fx+ (fx* y bw) ax0) 2))
                     (end (fx+ off0 (fxshl cnt 2))))
-               (blend-span-go! buf off0 end r g b aa (fx- 255 aa))))))))))
+               (blend-span-go! buf off0 end r g b aa (fx- 255 aa)))))))))
+
+  ;; --- CSS Backgrounds 3 §5.5 Circular Per-Corner Radius Normalizer & Exact Zero-Shift Q16 SDF ---
+
+  (def- scale-floor-q16 ((r i64) (f-q16 i64)) -> i64
+    (if (fx>= f-q16 65536) r (fxshr (fx* r f-q16) 16)))
+
+  (def- pair-factor-q16 ((dim i64) (a i64) (b i64)) -> i64
+    (let ((sum (fx+ a b)))
+      (cond ((fx<= dim 0) 0) ((fx<= sum dim) 65536) (t (fx/ (fxshl dim 16) sum)))))
+
+  (def v18-norm-radii-p ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> PaintRRectV18
+    (let* ((w (clampi bw 0 1000000000)) (h (clampi bh 0 1000000000))
+           (rtl (clampi tl 0 1000000000)) (rtr (clampi tr 0 1000000000))
+           (rbr (clampi br 0 1000000000)) (rbl (clampi bl 0 1000000000))
+           (f (imin (imin (pair-factor-q16 w rtl rtr) (pair-factor-q16 w rbl rbr))
+                    (imin (pair-factor-q16 h rtl rbl) (pair-factor-q16 h rtr rbr)))))
+      (make-paintrrectv18 (clampi x -1000000000 1000000000) (clampi y -1000000000 1000000000) w h
+                          (scale-floor-q16 rtl f) (scale-floor-q16 rtr f)
+                          (scale-floor-q16 rbr f) (scale-floor-q16 rbl f))))
+
+  (def- in-corner-q16? ((dx i64) (dy i64) (r i64)) -> bool
+    (let ((lim (fxshl 2560 16)))
+      (if (or (fx< dx 0) (fx< dy 0) (fx<= r 0) (fx> r lim) (fx> dx r) (fx> dy r))
+        nil
+        (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)))))
+
+  (def v18-point-in-rrect-p-q16? ((rr PaintRRectV18) (px-q16 i64) (py-q16 i64)) -> bool
+    (let ((rx (paintrrectv18-x rr)) (ry (paintrrectv18-y rr)) (rw0 (paintrrectv18-w rr)) (rh0 (paintrrectv18-h rr)))
+      (if (or (fx<= rw0 0) (fx<= rh0 0) (fx< rx -1000000000) (fx> rx 1000000000)
+              (fx< ry -1000000000) (fx> ry 1000000000) (fx> rw0 1000000000) (fx> rh0 1000000000))
+        nil
+        (let* ((x0 (fxshl rx 16)) (y0 (fxshl ry 16))
+               (x1 (fxshl (fx+ rx rw0) 16)) (y1 (fxshl (fx+ ry rh0) 16)))
+          (if (or (fx< px-q16 x0) (fx>= px-q16 x1) (fx< py-q16 y0) (fx>= py-q16 y1))
+            nil
+            (let* ((lx (fx- px-q16 x0)) (ly (fx- py-q16 y0))
+                   (rw (fxshl rw0 16)) (rh (fxshl rh0 16))
+                   (tl (fxshl (clampi (paintrrectv18-tl rr) 0 1000000000) 16))
+                   (tr (fxshl (clampi (paintrrectv18-tr rr) 0 1000000000) 16))
+                   (br (fxshl (clampi (paintrrectv18-br rr) 0 1000000000) 16))
+                   (bl (fxshl (clampi (paintrrectv18-bl rr) 0 1000000000) 16)))
+              (cond
+                ((and (fx> tl 0) (fx< lx tl) (fx< ly tl)) (in-corner-q16? (fx- tl lx) (fx- tl ly) tl))
+                ((and (fx> tr 0) (fx> lx (fx- rw tr)) (fx< ly tr)) (in-corner-q16? (fx- lx (fx- rw tr)) (fx- tr ly) tr))
+                ((and (fx> br 0) (fx> lx (fx- rw br)) (fx> ly (fx- rh br))) (in-corner-q16? (fx- lx (fx- rw br)) (fx- ly (fx- rh br)) br))
+                ((and (fx> bl 0) (fx< lx bl) (fx> ly (fx- rh bl))) (in-corner-q16? (fx- bl lx) (fx- ly (fx- rh bl)) bl))
+                (t t)))))))))

@@ -381,11 +381,47 @@
       (pending-fetches-go (cdr es)
         (if (equal (js/jseffect-kind e) "fetch") (cons (js/jseffect-url e) acc) acc)))))
 
-;; Execute all inline `<script>` sources in order via forgiving runner; returns `(pair realm scripts-ran)`.
+;; Scan for statement-level ES2024 `import`/`class` keywords outside strings & comments so string literals
+;; mentioning `"class "` never disable ES6 desugaring.
+(def- es2024-id-ch? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36)))
+
+(def- es2024-ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+(def- has-es2024-kw-go? ((s str) (i i64) (n i64) (q i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (byte s i)))
+      (cond
+        ((fx> q 0)
+         (cond ((and (fx= b 92) (fx< (fx+ i 1) n)) (has-es2024-kw-go? s (fx+ i 2) n q))
+               ((fx= b q) (has-es2024-kw-go? s (fx+ i 1) n 0))
+               (t (has-es2024-kw-go? s (fx+ i 1) n q))))
+        ((or (fx= b 34) (fx= b 39) (fx= b 96)) (has-es2024-kw-go? s (fx+ i 1) n b))
+        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+         (let ((nl (bytes-find-byte s (fx+ i 2) 10))) (if (fx< nl 0) nil (has-es2024-kw-go? s (fx+ nl 1) n 0))))
+        ((and (fx= b 47) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 42))
+         (let ((ec (string-find s "*/" (fx+ i 2)))) (if (fx< ec 0) nil (has-es2024-kw-go? s (fx+ ec 2) n 0))))
+        ((and (or (fx= i 0) (not (es2024-id-ch? (byte s (fx- i 1)))))
+              (or (and (fx< (fx+ i 6) n) (equal (sub s i (fx+ i 6)) "import") (es2024-ws? (byte s (fx+ i 6))))
+                  (and (fx< (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "class") (es2024-ws? (byte s (fx+ i 5))))))
+         t)
+        (t (has-es2024-kw-go? s (fx+ i 1) n 0))))))
+
+;; Desugar ES6 syntax (`const`/`let`, arrow fns, template literals, for-of) when safe,
+;; preserving raw source if statement-level ES2024 `import`/`class` constructs are present.
+(def- maybe-desugar-es6 ((src str)) -> str
+  (if (or (fx= (len src) 0) (has-es2024-kw-go? src 0 (len src) 0))
+    src
+    (match (es6/v18-es6-desugar src)
+      ((res/Ok s1) s1)
+      ((res/Err _) src))))
+
+;; Execute all inline `<script>` sources in order via V18 ES6 desugarer + forgiving runner; returns `(pair realm scripts-ran)`.
 (def- run-scripts-go ((ss (list str)) (r js/JsRealm) (lims lim/BrowserLimits) (ran i64)) -> (pair js/JsRealm i64)
   (if (null ss)
     (cons r ran)
-    (let* ((res0 (jc/js-exec-forgiving (car ss) r lims))
+    (let* ((res0 (jc/js-exec-forgiving (maybe-desugar-es6 (car ss)) r lims))
            (r1 (at res0 0)))
       (run-scripts-go (cdr ss) r1 lims (if (fx> (at res0 1) 0) (fx+ ran 1) ran)))))
 
@@ -408,8 +444,8 @@
 
 ;; --- Exported Wasm32 C-ABI Entrypoints ---
 
-;; Return the AlienBrowser lazy JS-DOM worker ABI version (14).
-(def browser-js-version () -> i64 17)
+;; Return the AlienBrowser lazy JS-DOM worker ABI version (18).
+(def browser-js-version () -> i64 18)
 
 ;; Split optional `"kind:val"` event spec into `(pair kind val)`.
 (def- split-event-spec ((s str)) -> (pair str str)
@@ -776,7 +812,7 @@
       ((not (d15/v15-headroom-enter-ok? (liveslotv15-next-turn sl) (len (liveslotv15-pending sl)))) -1)
       (t
        (let* ((r0 (liveslotv15-realm sl)) (tid (liveslotv15-next-turn sl))
-              (src (read-opt-str src-ptr src-len)) (lims (lim/browser-default-limits))
+              (src (maybe-desugar-es6 (read-opt-str src-ptr src-len))) (lims (lim/browser-default-limits))
               (f0 (js/jsrealm-fuel-used r0)) (mut0 (js/jsrealm-dom-mutations r0))
               (eff0 (len (js/jsrealm-effects r0))) (pend0 (liveslotv15-pending sl)))
          (match (js/js-exec-source-no-flush src r0 lims)
@@ -1272,9 +1308,57 @@
                               ",\"logs\":" (jstr-arr-v18 logs t (strbuf-push-byte! (strbuf-new 32) 91)) "}")
                          out-buf out-cap)))))))))
 
+;; V18 JS-DOM API bridge (`URL`, `Headers`, `FormData`, partitioned `Storage`) over `browser.js_dom_v18`.
+(def browser-js-v18-dom-api-json ((op-ptr any) (op-len i64) (arg1-ptr any) (arg1-len i64)
+                                  (arg2-ptr any) (arg2-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< op-len 1) (fx> op-len 64) (fx< arg1-len 0) (fx> arg1-len 4096)
+         (fx< arg2-len 0) (fx> arg2-len 4096) (fx< out-cap 0)
+         (ffi-ptr-null? op-ptr) (and (fx> arg1-len 0) (ffi-ptr-null? arg1-ptr))
+         (and (fx> arg2-len 0) (ffi-ptr-null? arg2-ptr))) -1)
+    (t
+     (with-arena
+       (let ((op (ffi-read-str op-ptr op-len))
+             (a1 (if (fx= arg1-len 0) "" (ffi-read-str arg1-ptr arg1-len)))
+             (a2 (if (fx= arg2-len 0) "" (ffi-read-str arg2-ptr arg2-len))))
+         (cond
+           ((equal op "url_parse")
+            (match (d18/v18-url-parse a1 a2)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+              ((res/Ok u)
+               (write-out (cat "{\"ok\":true,\"href\":" (json/quote-str (d18/v18-url-href u))
+                               ",\"origin\":" (json/quote-str (d18/urlv18-origin u))
+                               ",\"host\":" (json/quote-str (d18/urlv18-host u))
+                               ",\"pathname\":" (json/quote-str (d18/urlv18-path u)) "}") out-buf out-cap))))
+           ((equal op "headers_set")
+            (match (d18/v18-headers-set (d18/v18-headers-new) a1 a2)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+              ((res/Ok hs)
+               (let ((v (d18/v18-headers-get hs a1)))
+                 (write-out (cat "{\"ok\":true,\"value\":" (json/quote-str (if (null v) "" v)) "}") out-buf out-cap)))))
+           ((equal op "formdata_enc")
+            (match (d18/v18-formdata-append (d18/v18-formdata-new) a1 a2)
+              ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+              ((res/Ok fd)
+               (write-out (cat "{\"ok\":true,\"encoded\":" (json/quote-str (d18/v18-formdata-encode fd)) "}") out-buf out-cap))))
+           ((equal op "storage_put")
+            (let* ((pk (d18/make-storagepartkeyv18 a1 a1 nil nil))
+                   (st0 (d18/v18-storage-new a1 a1 nil nil)))
+              (match (d18/v18-storage-set-for st0 pk "k" a2)
+                ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
+                ((res/Ok st1)
+                 (let ((v (d18/v18-storage-get-for st1 pk "k")))
+                   (write-out (cat "{\"ok\":true,\"value\":" (json/quote-str (if (null v) "" v))
+                                   ",\"bytes\":" (str (d18/storageisov18-bytes st1)) "}") out-buf out-cap))))))
+           (t (write-out "{\"ok\":false,\"error\":\"ERR_OP\"}" out-buf out-cap))))))))
+
 (export-c "browser_js_put_image_snap_v17" browser-js-put-image-snap-v17
   ((nav-seq i64) (inc i64) (node-uid i64) (img-req-id i64) (w i64) (h i64) (tainted i64)
    (rgba-ptr c-ptr) (rgba-len i64)) -> i64)
 
 (export-c "browser_js_v18_eval_es6_json" browser-js-v18-eval-es6-json
   ((src-ptr c-ptr) (src-len i64) (orig-ptr c-ptr) (orig-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_js_v18_dom_api_json" browser-js-v18-dom-api-json
+  ((op-ptr c-ptr) (op-len i64) (arg1-ptr c-ptr) (arg1-len i64) (arg2-ptr c-ptr) (arg2-len i64)
+   (out-buf c-ptr) (out-cap i64)) -> i64)

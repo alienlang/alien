@@ -562,7 +562,7 @@
                   (let ((c (find-color v))) (if (>= c 0) (let ((s1 (sp st "bg" c))) (if (equal p "background") (del-var s1 " __v15_grad") s1)) st)))))))
       ((equal p "box-shadow")
        (let ((s1 (sp-bit st 64 (if (equal v "none") 0 1))))
-         (if (equal v "none") (del-var s1 " __v15_sh") (if (null (w15/v15-parse-box-shadow v)) s1 (set-vars s1 (put (sty-vars s1) " __v15_sh" v))))))
+         (if (equal v "none") (del-var s1 " __v15_sh") (if (null (w15/v15-parse-box-shadows v)) s1 (set-vars s1 (put (sty-vars s1) " __v15_sh" v))))))
       (t st)))
 
   ;; Apply one resolved declaration (lowercase property, var()-resolved value) to the style (first-byte dispatched).
@@ -616,6 +616,10 @@
                 (if (or (not (fx= td 0)) (sty-has-box s1)) (sp s1 "tdec" td) s1)))
              ((equal p "text-transform") (sp-bit st 16 (if (equal v "uppercase") 1 0)))
              ((equal p "text-overflow") (sp st "tovf" (w14/v14-parse-text-overflow v)))
+             ((equal p "text-shadow")
+              (if (or (equal v "none") (null (w15/v15-parse-box-shadow v)))
+                (del-var st " __v18_tsh")
+                (set-vars st (put (sty-vars st) " __v18_tsh" v))))
              ((equal p "transform")
               (let ((tr (w14/v14-parse-transform v vw 600)) (stx (if (or (equal v "none") (fx= (len v) 0)) (del-var st " __v16_xf") (set-vars st (put (sty-vars st) " __v16_xf" v)))))
                 (if (or (w14/v14-transform-active? tr) (sty-has-box stx))
@@ -668,6 +672,12 @@
              (t (apply-layout st p v vw))))
           ((= b0 97)
            (if (equal p "aspect-ratio") (set-vars st (put (sty-vars st) " __v17_ar" v)) (apply-layout st p v vw)))
+          ((= b0 100)
+           (if (equal p "direction")
+             (cond ((equal v "rtl") (set-vars (sp st "align" 2) (put (sty-vars st) " __v18_dir" "rtl")))
+                   ((equal v "ltr") (set-vars (sp st "align" 0) (put (sty-vars st) " __v18_dir" "ltr")))
+                   (t st))
+             (apply-layout st p v vw)))
           ((= b0 122)
            (if (equal p "z-index")
              (let ((zp (w13/v13-parse-zindex v))) (if (car zp) (sp st "z" (w17/v17-clamp-zindex (cdr zp))) st))
@@ -765,8 +775,12 @@
                            (t s1)))))
              (bg (get-or attrs "bgcolor" ""))
              (s3 (if (= (len bg) 0) s2 (let ((c (css/css-color-rgba bg))) (if (>= c 0) (sp s2 "bg" c) s2))))
+             (d0 (fast-lo (trim (get-or attrs "dir" ""))))
+             (s4 (cond ((equal d0 "rtl") (set-vars (sp s3 "align" 2) (put (sty-vars s3) " __v18_dir" "rtl")))
+                       ((equal d0 "ltr") (set-vars (sp s3 "align" 0) (put (sty-vars s3) " __v18_dir" "ltr")))
+                       (t s3)))
              (wa (if (or (equal tg "table") (equal tg "td") (equal tg "th")) (get-or attrs "width" "") "")))
-        (if (= (len wa) 0) s3 (apply-layout s3 "width" (trim wa) vw)))))
+        (if (= (len wa) 0) s4 (apply-layout s4 "width" (trim wa) vw)))))
 
   ;; --- 56-bit ancestor Bloom filter & fast selector bucketing ---
 
