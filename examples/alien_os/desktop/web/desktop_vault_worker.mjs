@@ -297,6 +297,22 @@ async function handleReq(msg) {
         ([al, au, ar, as0, asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_edit_entry(
           BigInt(safeIntArg(msg.entryId)), al.p, BigInt(al.len), au.p, BigInt(au.len),
           ar.p, BigInt(ar.len), as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
+    } else if (op === 'IMPORT_ENTRY') {
+      const seedHex = workerSeedHex();
+      if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
+      const range = (v, d, mx) => { const n = safeIntArg(v, d); if (n > mx) throw new Error('ERR_ARG: import metadata out of range'); return BigInt(n); };
+      const mb = range(msg.catId, 3, 15)
+        | (range(msg.kind, 8, 15) << 4n)
+        | (range(msg.totpAlg, 0, 15) << 8n)
+        | (range(msg.totpPeriod, 0, 255) << 12n)
+        | (range(msg.totpDigits, 0, 15) << 20n)
+        | (range(msg.methodMask, 0, 255) << 24n)
+        | (range(msg.headerKind, 0, 15) << 32n)
+        | (BigInt(msg.secretIsHex ? 1 : 0) << 36n);
+      resObj = withAllocs([String(msg.label || ''), String(msg.username || ''), String(msg.target || ''), String(msg.path || ''), String(msg.secret || ''), seedHex],
+        ([al, au, at, ap, as0, asd]) => callJsonOut((optr, ocap) => e.vlt_wasm_import_entry(
+          mb, al.p, BigInt(al.len), au.p, BigInt(au.len), at.p, BigInt(at.len), ap.p, BigInt(ap.len),
+          as0.p, BigInt(as0.len), asd.p, BigInt(asd.len), nowMs, optr, BigInt(ocap))));
     } else if (op === 'DELETE_ENTRY') {
       const seedHex = workerSeedHex();
       if (!seedHex) { port.postMessage({ ok: false, error: 'ERR_RNG: missing CSPRNG seed', reqId, op, lockEpoch: sessionMeta.lockEpoch }); return; }
@@ -364,7 +380,7 @@ self.onmessage = async (ev) => {
       'alien_wasm_alloc', 'alien_wasm_free', 'vlt_wasm_init_demo', 'vlt_wasm_unlock_list',
       'vlt_wasm_issue_reveal_receipt', 'vlt_wasm_reveal_or_totp', 'vlt_wasm_mint_lease',
       'vlt_wasm_revoke_lease', 'vlt_wasm_blind_exec', 'vlt_wasm_wipe_ack',
-      'vlt_wasm_add_entry', 'vlt_wasm_edit_entry', 'vlt_wasm_delete_entry', 'vlt_wasm_gen_password',
+      'vlt_wasm_add_entry', 'vlt_wasm_edit_entry', 'vlt_wasm_import_entry', 'vlt_wasm_delete_entry', 'vlt_wasm_gen_password',
       'vlt_wasm_health_audit', 'vlt_wasm_rotate_pass',
     ];
     for (const nm of reqExps) {
