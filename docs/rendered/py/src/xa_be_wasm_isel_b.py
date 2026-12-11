@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1201,9 +1201,9 @@ def xa_be_wasm_nl_layer(fns, nogc, ok_callees):
 # Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 # (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 def xa_be_wasm_nat_leaf_set(fns, nogc):
-    l0 = xa_be_wasm_nl_layer(fns, nogc, {})
-    l1 = xa_be_wasm_nl_layer(fns, nogc, l0)
-    return xa_be_wasm_nl_layer(fns, nogc, l1)
+    __th_1 = xa_be_wasm_nl_layer(fns, nogc, {})
+    __th_2 = xa_be_wasm_nl_layer(fns, nogc, __th_1)
+    return xa_be_wasm_nl_layer(fns, nogc, __th_2)
 
 # Scan instructions of one block (see xa-be-wasm-scan-fn).
 def xa_be_wasm_scan_insts(insts, i, n, mc, s, r, am, fpp, cp):
@@ -2670,6 +2670,26 @@ def xa_be_wasm_shake_compact(fs, nimp, roots, all_nms):
         ordered = xa_append_fast(hot, cold)
         remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m)
         return cons(xa_obj_wasm_pp_hot_keep(ordered, remap, None), remap)
+
+# Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+def xa_be_wasm_shake_compact_dbg(fs, nimp, roots, all_nms):
+    seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, {}), {})
+    imp_m = xa_obj_wasm_pp_imp_map(0, nimp, {})
+    if (al_wrap((nimp + al_len(seen))) <= 128):
+        remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m)
+        kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, None, None, None)
+        return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
+    else:
+        cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, {})
+        sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None))
+        sp = xa_be_wasm_split_at(sorted, al_wrap((128 - nimp)), None)
+        hot = head(sp)
+        nm_m = xa_be_wasm_nm_map(all_nms, 0, {})
+        cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(tail(sp), nm_m, None), None))
+        ordered = xa_append_fast(hot, cold)
+        remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m)
+        kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, None, None, None)
+        return [nth(0, kr), remap, nth(1, kr), nth(2, kr)]
 
 # True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 # Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).

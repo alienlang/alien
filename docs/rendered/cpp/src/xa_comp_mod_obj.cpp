@@ -2920,10 +2920,16 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
   const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
   const auto coff_p = al_and((!al_is_null(tgt_desc)), [&]() -> AlVal { return xa_tgt_coff_p(tgt_desc); });
-  const auto shake_p = ((!al_truthy(uses_jit_p)) &&
-    (!al_truthy(coff_p)) &&
-    (!al_truthy(xa_cmod_sandbox_p(cmod0))) &&
-    al_is_null(xa_cmod_xcmprof(cmod0)));
+  const auto shake_p = al_and(
+    lib_p,
+    [&]() -> AlVal {
+      return ((al_is_pair(exps) || al_is_pair(cbs)) &&
+        (!al_truthy(uses_jit_p)) &&
+        (!al_truthy(coff_p)) &&
+        (!al_truthy(xa_cmod_sandbox_p(cmod0))) &&
+        al_is_null(xa_cmod_xcmprof(cmod0)));
+    }
+  );
   const auto shk_pr = al_if(al_truthy(shake_p), [&]() { return xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs); }, [&]() { return al_list(lmod, nullptr, nullptr); });
   const auto lmod1 = al_nth(int64_t{0}, shk_pr);
   const auto kept_fns = al_nth(int64_t{1}, shk_pr);
@@ -3480,9 +3486,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto cbs = xa_ffi_collect_callbacks(cmod0);
   const auto has_ffi = ((!al_is_null(exps)) || (!al_is_null(exts)) || (!al_is_null(cbs)));
   const auto uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_pre);
-  const auto shake_p = ((!al_truthy(uses_jit_p)) &&
-    (!al_truthy(xa_cmod_sandbox_p(cmod0))) &&
-    al_is_null(xa_cmod_xcmprof(cmod0)));
+  const auto shake_p = al_and(
+    lib_p,
+    [&]() -> AlVal {
+      return ((al_is_pair(exps) || al_is_pair(cbs)) &&
+        (!al_truthy(uses_jit_p)) &&
+        (!al_truthy(xa_cmod_sandbox_p(cmod0))) &&
+        al_is_null(xa_cmod_xcmprof(cmod0)));
+    }
+  );
   const auto shk_pr = al_if(al_truthy(shake_p), [&]() { return xa_obj_shake_user_lmod_pair(lmod, cmod0, top_fn, fn_lbl_map, lib_p, exps, cbs); }, [&]() { return al_list(lmod, nullptr, nullptr); });
   const auto lmod1 = al_nth(int64_t{0}, shk_pr);
   const auto kept_fns = al_nth(int64_t{1}, shk_pr);

@@ -3802,7 +3802,7 @@ def xa_be_wasm_compile_mod_opts_v(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_
     dbg = xa_be_wasm_o(mc6, "dbg")
     shk_roots = xa_append_fast(tslots, root_fidxs)
     all_nms = xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin))
-    shk = (xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots) if (not (dbg is None)) else (xa_be_wasm_shake_compact(nth(0, fin), nimp, shk_roots, all_nms) if al_truthy(xa_be_wasm_o(mc6, "compact")) else xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots)))
+    shk = (xa_be_wasm_shake_compact_dbg(nth(0, fin), nimp, shk_roots, all_nms) if ((not (dbg is None)) and al_truthy(xa_be_wasm_o(mc6, "compact"))) else (xa_obj_wasm_pp_shake_dbg(nth(0, fin), nimp, shk_roots) if (not (dbg is None)) else (xa_be_wasm_shake_compact(nth(0, fin), nimp, shk_roots, all_nms) if al_truthy(xa_be_wasm_o(mc6, "compact")) else xa_obj_wasm_pp_shake(nth(0, fin), nimp, shk_roots))))
     shk_fns = head(shk)
     remap = (tail(shk) if (dbg is None) else nth(1, shk))
     dbg_rows = (None if (dbg is None) else nth(2, shk))

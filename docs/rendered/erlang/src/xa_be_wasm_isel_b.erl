@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 156 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_nf_scan_insts/10, xa_be_wasm_nf_scan_term/9, xa_be_wasm_nf_scan_blks/11, xa_be_wasm_nf_summaries/5, xa_be_wasm_nf_all_in_p/2, xa_be_wasm_nf_tail_rev/2, xa_be_wasm_nf_outside_seeds/3, xa_be_wasm_nf_tail_close/3, xa_be_wasm_nf_keep_not_bad/3, xa_be_wasm_nf_step/4, xa_be_wasm_nf_step_raw/4, xa_be_wasm_noframe_nat_set/3, xa_be_wasm_insts_no_sp_p/4, xa_be_wasm_all_sp_cold_p/4, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_nat_leaf_set/2, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2, xa_be_wasm_shake_compact/4, xa_be_wasm_imm_ret_round/4, xa_be_wasm_stamp_imm_fns/4, xa_be_wasm_sync_tsb_from_fp/2, xa_be_wasm_diet_strbuf_i64_routines/0, xa_be_wasm_diet_sget_routines/0, xa_be_wasm_exps_has_ty_p/2, xa_be_wasm_exp_params_at/6, xa_be_wasm_exp_params/5, xa_be_wasm_ffi_pvts/2]).
+-export([xa_be_wasm_outlined_frame_p/2, xa_be_wasm_epi/3, xa_be_wasm_nf_scan_insts/10, xa_be_wasm_nf_scan_term/9, xa_be_wasm_nf_scan_blks/11, xa_be_wasm_nf_summaries/5, xa_be_wasm_nf_all_in_p/2, xa_be_wasm_nf_tail_rev/2, xa_be_wasm_nf_outside_seeds/3, xa_be_wasm_nf_tail_close/3, xa_be_wasm_nf_keep_not_bad/3, xa_be_wasm_nf_step/4, xa_be_wasm_nf_step_raw/4, xa_be_wasm_noframe_nat_set/3, xa_be_wasm_insts_no_sp_p/4, xa_be_wasm_all_sp_cold_p/4, xa_be_wasm_pro/3, xa_be_wasm_edge_idx/2, xa_be_wasm_label_level/2, xa_be_wasm_fwd_depth/4, xa_be_wasm_edge_copy/5, xa_be_wasm_edge/6, xa_be_wasm_back_edge/5, xa_be_wasm_edge_push/5, xa_be_wasm_edge_pop/3, xa_be_wasm_brif_p/3, xa_be_wasm_brif/5, xa_be_wasm_fall_p/3, xa_be_wasm_br_arm/6, xa_be_wasm_emit_br/5, xa_be_wasm_emit_ret/4, xa_be_wasm_ret_extra/5, xa_be_wasm_ret_after_call/4, xa_be_wasm_retguard/1, xa_be_wasm_rcall/3, xa_be_wasm_ricall/3, xa_be_wasm_emit_tailcall/4, xa_be_wasm_guard_ret/5, xa_be_wasm_stage_tail/5, xa_be_wasm_emit_tailcall_clo/4, xa_be_wasm_trap_fn/1, xa_be_wasm_lower_term/5, xa_be_wasm_emit_switch/6, xa_be_wasm_switch_arms/9, xa_be_wasm_op_supported_p/1, xa_be_wasm_fn_unsup/2, xa_be_wasm_unsup_blks/4, xa_be_wasm_unsup_rt_msg/2, xa_be_wasm_unsup_insts/4, xa_be_wasm_unsup_term/2, xa_be_wasm_data_lbl_known_p/2, xa_be_wasm_assign_locals/7, xa_be_wasm_assign_params/5, xa_be_wasm_assign_dsts/7, xa_be_wasm_assign_dlist/5, xa_be_wasm_seed_params/5, xa_be_wasm_inst_stage/2, xa_be_wasm_term_stage/2, xa_be_wasm_scan_fn/9, xa_be_wasm_call_op_p/1, xa_be_wasm_native_reserve/1, xa_be_wasm_nat_leaf_set/2, xa_be_wasm_scan_insts/9, xa_be_wasm_bparams/4, xa_be_wasm_label_targets/5, xa_be_wasm_label_marks/6, xa_be_wasm_label_levels/5, xa_be_wasm_dispatch_plan/7, xa_be_wasm_insts_has_hnd_p/3, xa_be_wasm_fn_has_hnd_p/3, xa_be_wasm_mk_fx/5, xa_be_wasm_emit_blk/5, xa_be_wasm_emit_insts/7, xa_be_wasm_emit_blks/6, xa_be_wasm_open_blocks/2, xa_be_wasm_alloc_pro/3, xa_be_wasm_emit_dispatch/2, xa_be_wasm_init_slot_params/3, xa_be_wasm_emit_body/3, xa_be_wasm_compile_fn/5, xa_be_wasm_ns_bump/2, xa_be_wasm_ns_count_insts/4, xa_be_wasm_ns_count/4, xa_be_wasm_ns_p/2, xa_be_wasm_ns_split/6, xa_be_wasm_ns_insts/7, xa_be_wasm_ns_blks/6, xa_be_wasm_nosimd_fn/1, xa_be_wasm_compile_fns/6, xa_be_wasm_vinfo/1, xa_be_wasm_vop_ty/2, xa_be_wasm_vfl_p/1, xa_be_wasm_vbin_code/2, xa_be_wasm_vpush2/6, xa_be_wasm_vfmm_code/2, xa_be_wasm_emit_v_i64mm/6, xa_be_wasm_emit_v_i8mul/5, xa_be_wasm_push_vbin/5, xa_be_wasm_emit_vbin/5, xa_be_wasm_push_vsqrt/4, xa_be_wasm_emit_vsqrt/4, xa_be_wasm_vlane_f64/6, xa_be_wasm_vlane_i64/6, xa_be_wasm_vconst_rep/4, xa_be_wasm_emit_vbcast/4, xa_be_wasm_emit_vextract/4, xa_be_wasm_emit_vmovemask/4, xa_be_wasm_emit_vwiden/4, xa_be_wasm_vred_i/8, xa_be_wasm_vred_f/8, xa_be_wasm_vred_stack/8, xa_be_wasm_vred_stack_op/2, xa_be_wasm_emit_vreduce/4, xa_be_wasm_simd_op_p/1, xa_be_wasm_vop_p/1, xa_be_wasm_v128_ty_p/1, xa_be_wasm_v_wide_dsts_p/1, xa_be_wasm_v_wide_ty_p/1, xa_be_wasm_v_wide_p/3, xa_be_wasm_peep_dead_rw/6, xa_be_wasm_peep_and_id/4, xa_be_wasm_peep_narrow_unscale/2, xa_be_wasm_shake_compact/4, xa_be_wasm_shake_compact_dbg/4, xa_be_wasm_imm_ret_round/4, xa_be_wasm_stamp_imm_fns/4, xa_be_wasm_sync_tsb_from_fp/2, xa_be_wasm_diet_strbuf_i64_routines/0, xa_be_wasm_diet_sget_routines/0, xa_be_wasm_exps_has_ty_p/2, xa_be_wasm_exp_params_at/6, xa_be_wasm_exp_params/5, xa_be_wasm_ffi_pvts/2]).
 
 %% True when outlined shadow-frame prologue/epilogue helpers may be emitted strictly as a matched pair.
 %% Disabled for functions with catch/try handlers (`has-hnd`) so `$fp`/`tprev` always use local-based restoration.
@@ -1527,9 +1527,9 @@ xa_be_wasm_nl_layer(Fns, Nogc, OkCallees) ->
 %% Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 %% (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 xa_be_wasm_nat_leaf_set(Fns, Nogc) ->
-    L0 = xa_be_wasm_nl_layer(Fns, Nogc, #{}),
-    L1 = xa_be_wasm_nl_layer(Fns, Nogc, L0),
-    xa_be_wasm_nl_layer(Fns, Nogc, L1).
+    _Th1 = xa_be_wasm_nl_layer(Fns, Nogc, #{}),
+    _Th2 = xa_be_wasm_nl_layer(Fns, Nogc, _Th1),
+    xa_be_wasm_nl_layer(Fns, Nogc, _Th2).
 
 %% Scan instructions of one block (see xa-be-wasm-scan-fn).
 xa_be_wasm_scan_insts(Insts, I, N, Mc, S, R, Am, Fpp, Cp) ->
@@ -3426,6 +3426,28 @@ xa_be_wasm_shake_compact(Fs, Nimp, Roots, AllNms) ->
             al_cons(xa_obj_wasm_pp_hot_keep(Ordered, Remap_1, nil), Remap_1)
     end.
 
+%% Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+xa_be_wasm_shake_compact_dbg(Fs, Nimp, Roots, AllNms) ->
+    Seen = xa_obj_wasm_pp_reach(Roots, xa_obj_wasm_pp_callmap(Fs, Nimp, #{}), #{}),
+    ImpM = xa_obj_wasm_pp_imp_map(0, Nimp, #{}),
+    case (al_wrap((Nimp + al_len(Seen))) =< 128) of
+        true ->
+            Remap = xa_obj_wasm_pp_renum(Fs, Nimp, Nimp, Seen, ImpM),
+            Kr = xa_obj_wasm_pp_keep_dbg(Fs, Nimp, Seen, Remap, nil, nil, nil),
+            [al_nth(0, Kr), Remap, al_nth(1, Kr), al_nth(2, Kr)];
+        false ->
+            Cnts = xa_obj_wasm_pp_call_counts(Fs, Nimp, Seen, #{}),
+            Sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(Fs, Nimp, Seen, Cnts, nil)),
+            Sp = xa_be_wasm_split_at(Sorted, al_wrap((128 - Nimp)), nil),
+            Hot = al_car(Sp),
+            NmM = xa_be_wasm_nm_map(AllNms, 0, #{}),
+            Cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(al_cdr(Sp), NmM, nil), nil)),
+            Ordered = xa_append_fast(Hot, Cold),
+            Remap_1 = xa_obj_wasm_pp_hot_renum(Ordered, Nimp, ImpM),
+            Kr_1 = xa_obj_wasm_pp_hot_keep_dbg(Ordered, Remap_1, nil, nil, nil),
+            [al_nth(0, Kr_1), Remap_1, al_nth(1, Kr_1), al_nth(2, Kr_1)]
+    end.
+
 %% True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 %% Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
 % local
@@ -3868,11 +3890,10 @@ xa_be_wasm_params_has_ty_p(Params, Want) ->
 xa_be_wasm_exps_has_ty_p(Exps, Want) ->
     case (Exps =:= nil orelse Exps =:= []) of
         true -> nil;
-        false ->
-            case al_truthy(xa_be_wasm_params_has_ty_p(xa_ffi_exp_params(al_car(Exps)), Want)) of
-                true -> true;
-                false -> xa_be_wasm_exps_has_ty_p(al_cdr(Exps), Want)
-            end
+        false -> case al_truthy(xa_be_wasm_params_has_ty_p(xa_ffi_exp_params(al_car(Exps)), Want)) of
+            true -> true;
+            false -> xa_be_wasm_exps_has_ty_p(al_cdr(Exps), Want)
+        end
     end.
 
 %% Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).

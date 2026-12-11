@@ -607,7 +607,7 @@ function xaireParseFact(form) {
     const n = xaireListLen(form);
     if ((al_equal(hd, "kind") && (n === 2n))) {
       const k = xaireIdentStr(nth(1n, form));
-      if ((stringp(k) && (!(xaireKindInfo(k) === null)))) {
+      if ((stringp(k) && (al_equal(k, "list") || (!(xaireKindInfo(k) === null))))) {
         return xaireOk(["kind", k]);
       } else {
         return xaireErr("invalid kind in fact");
@@ -633,6 +633,20 @@ function xaireParseFact(form) {
         return xaireOk(["len-of", vn]);
       } else {
         return xaireErr("invalid len-of in fact");
+      }
+    } else if ((al_equal(hd, "len-is") && (n === 2n))) {
+      const k = nth(1n, form);
+      if ((numberp(k) && (!f64p(k)) && (k >= 0n) && (k <= 1048576n))) {
+        return xaireOk(["len-is", k]);
+      } else {
+        return xaireErr("invalid len-is in fact");
+      }
+    } else if ((al_equal(hd, "len-class") && (n === 2n))) {
+      const c = xaireIdentStr(nth(1n, form));
+      if ((stringp(c) && (al_len(c) > 0n))) {
+        return xaireOk(["len-class", c]);
+      } else {
+        return xaireErr("invalid len-class in fact");
       }
     } else if ((al_equal(hd, "len-lin") && (n >= 2n))) {
       return xaireParseLenLin(form);

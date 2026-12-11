@@ -65,7 +65,7 @@ fun xaAirParseFact(form: Any?): Any? {
             when {
                 (hd == "kind" && n == 2L) -> {
                     val k = xaAirIdentStr(nth(1L, form))
-                    if (stringp(k) && xaAirKindInfo(k) != null) {
+                    if (stringp(k) && (k == "list" || xaAirKindInfo(k) != null)) {
                         return xaAirOk(listOf("kind", k))
                     } else {
                         return xaAirErr("air-parse: invalid kind in fact")

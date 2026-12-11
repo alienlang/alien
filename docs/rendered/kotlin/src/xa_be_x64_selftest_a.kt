@@ -2939,7 +2939,13 @@ fun xaBeX64SelftestC7(s: Any?): Any? {
         xaBeX64IrHasExactOpP(sxRbp, listOf(44L, 2L, 5L, 1L)) != null &&
         xaBeX64IrHasExactOpP(sxR13, listOf(44L, 2L, 13L, 1L)) != null &&
         !(xaBeX64IrHasOpP(sxRsp, 44L) != null) &&
-        xaBeX64IrHasOpP(sxRsp, 34L) != null &&
+        xaBeX64IrHasExactOpP(sxRsp, listOf(148L, 11L, 0L, 11L, 3L, 0L)) != null &&
+        (xaBeX64CheckIrOpts(
+            Pair(listOf(0L, "xfn_sx"), xaAppendFast(sxRsp, listOf(listOf(21L)))),
+            null,
+            0L,
+            true
+        )).first != null &&
         xaBeX64IrHasExactOpP(sxR12, listOf(44L, 2L, 0L, 12L)) != null &&
         xaListLen(sxR12) == 1L &&
         xaBeX64IrHasExactOpP(sxD16, listOf(44L, 2L, 0L, 1L, 16L)) != null &&
@@ -6188,10 +6194,36 @@ fun xaBeX64SelftestC17(s: Any?): Any? {
         !(xaBeX64IrHasExactOpP(p2RiprChain11, listOf(17L, "ext_g", 11L)) != null) &&
         pairp(nth(0L, p2RiprJitMv)) &&
         pairp(nth(0L, p2RiprJitCh)) &&
-        xaBeX64IrHasExactOpP(p2SetccLive, listOf(140L, "l", 8L)) != null &&
-        xaBeX64IrHasExactOpP(p2SetccLive, listOf(141L, 8L)) != null &&
-        xaBeX64IrHasExactOpP(p2SetccLive, listOf(6L, "ge", 10L)) != null &&
+        !(xaBeX64IrHasOpP(p2SetccLive, 140L) != null) &&
+        !(xaBeX64IrHasOpP(p2SetccLive, 141L) != null) &&
+        xaBeX64IrHasExactOpP(p2SetccLive, listOf(5L, "ge", 10L)) != null &&
+        xaBeX64IrHasExactOpP(p2SetccLive, listOf(4L, 8L, 1L)) != null &&
+        xaBeX64IrHasExactOpP(p2SetccLive, listOf(4L, 8L, 0L)) != null &&
         !(xaBeX64IrHasOpP(p2SetccLive, 10L) != null) &&
+        run {
+            val mp = xaBeX64LivenessOpt(
+                listOf(
+                    listOf(0L, "xfn_setcc_mp"),
+                    listOf(22L, 7L, 6L),
+                    listOf(140L, "l", 8L),
+                    listOf(141L, 8L),
+                    listOf(10L, 8L, 0L),
+                    listOf(6L, "e", 10L),
+                    listOf(1L, 0L, 8L),
+                    listOf(21L),
+                    listOf(0L, 11L),
+                    listOf(4L, 8L, 3L),
+                    listOf(7L, 10L),
+                    listOf(0L, 10L),
+                    listOf(14L, 0L, 8L, 5L),
+                    listOf(21L)
+                )
+            )
+            (xaBeX64IrHasExactOpP(mp, listOf(140L, "l", 8L)) != null &&
+                xaBeX64IrHasExactOpP(mp, listOf(141L, 8L)) != null &&
+                xaBeX64IrHasExactOpP(mp, listOf(6L, "ge", 10L)) != null &&
+                !(xaBeX64IrHasOpP(mp, 10L) != null))
+        } != null &&
         xaBeX64IrHasExactOpP(p2SibSt, listOf(2L, 0L, 5L, -16L)) != null &&
         xaBeX64IrHasExactOpP(p2OvlSt, listOf(2L, 0L, 5L, -16L)) != null &&
         xaBeX64IrHasExactOpP(p2SibEsc, listOf(2L, 0L, 5L, -16L)) != null &&
@@ -6938,7 +6970,10 @@ fun xaBeX64SelftestC19(s: Any?): Any? {
                     "r13",
                     xaBeX64IrHasExactOpP(sxR13, listOf(44L, 2L, 13L, 1L)),
                     "rsp",
-                    listOf(!(xaBeX64IrHasOpP(sxRsp, 44L) != null), xaBeX64IrHasOpP(sxRsp, 34L)),
+                    listOf(
+                        !(xaBeX64IrHasOpP(sxRsp, 44L) != null),
+                        xaBeX64IrHasExactOpP(sxRsp, listOf(148L, 11L, 0L, 11L, 3L, 0L))
+                    ),
                     "r12",
                     listOf(xaBeX64IrHasExactOpP(sxR12, listOf(44L, 2L, 0L, 12L)), xaListLen(sxR12)),
                     "d16",

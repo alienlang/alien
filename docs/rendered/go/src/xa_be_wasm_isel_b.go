@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1581,9 +1581,9 @@ func xaBeWasmNlLayer(fns any, nogc any, okCallees any) any {
 // Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 // (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 func xaBeWasmNatLeafSet(fns any, nogc any) any {
-	l0 := xaBeWasmNlLayer(fns, nogc, map[any]any{})
-	l1 := xaBeWasmNlLayer(fns, nogc, l0)
-	return xaBeWasmNlLayer(fns, nogc, l1)
+	__th_1 := xaBeWasmNlLayer(fns, nogc, map[any]any{})
+	__th_2 := xaBeWasmNlLayer(fns, nogc, __th_1)
+	return xaBeWasmNlLayer(fns, nogc, __th_2)
 }
 
 // Scan instructions of one block (see xa-be-wasm-scan-fn).
@@ -3281,6 +3281,28 @@ func xaBeWasmShakeCompact(fs any, nimp any, roots any, allNms any) any {
 		ordered := xaAppendFast(hot, cold)
 		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
 		return alCons(xaObjWasmPpHotKeep(ordered, remap, nil), remap)
+	}
+}
+
+// Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+func xaBeWasmShakeCompactDbg(fs any, nimp any, roots any, allNms any) any {
+	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
+	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
+	if (alWrap((nimp + alLen(seen))) <= 128) {
+		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
+		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil, nil)
+		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
+	} else {
+		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
+		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
+		sp := xaBeWasmSplitAt(sorted, alWrap((128 - nimp)), nil)
+		hot := alHead(sp)
+		nmM := xaBeWasmNmMap(allNms, 0, map[any]any{})
+		cold := xaBeWasmNmFold(xaObjWasmPpHotRuns(xaBeWasmRekeyNm(alTail(sp), nmM, nil), nil))
+		ordered := xaAppendFast(hot, cold)
+		remap := xaObjWasmPpHotRenum(ordered, nimp, impM)
+		kr := xaObjWasmPpHotKeepDbg(ordered, remap, nil, nil, nil)
+		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
 	}
 }
 

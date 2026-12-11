@@ -594,7 +594,11 @@ func xaAcrReactorTcpReadCoreRoutines() any {
 							[]any{alSym("or"), []any{alSym("<="), alSym("m"), 0}, []any{alSym("u>"), alSym("m"), -4096}},
 							[]any{alSym("ret"), 0},
 						},
-						[]any{alSym("call"), "rt_acr_madvise", alSym("m"), 50200576, 15},
+						[]any{
+							alSym("impl"),
+							[]any{alSym("linux-kernel"), []any{alSym("call"), "rt_acr_madvise", alSym("m"), 50200576, 15}},
+							[]any{alSym("portable"), []any{alSym("progn")}},
+						},
 						[]any{
 							alSym("let-mv"),
 							[]any{[]any{alSym("seen"), alSym("i64")}, []any{alSym("ok"), alSym("b1")}},

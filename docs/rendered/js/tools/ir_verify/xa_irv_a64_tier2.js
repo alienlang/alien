@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 192 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 196 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1643,16 +1643,21 @@ function xavT2StepCallTok(arch, tgt, lblToAir, idx, tmap) {
     }
   } else {
     const isAir = al_bool(lblToAir.has(tgt));
+    const t1a = (
+      ((!al_truthy(isAir)) && al_equal(tgt, "rt_w1d_vec_writable") && tmap.has("hclean"))
+        ? mapPut(t1, "hclean", "1")
+        : t1
+    );
     const cname = (al_truthy(isAir) ? (lblToAir.get(tgt) ?? null) : tgt);
     const ck = ((al_truthy(isAir) ? "cc:" : "rcc:") + cname);
     const pfx = (al_truthy(isAir) ? "call:" : "rtcall:");
-    const k = (t1.has(ck) ? (t1.get(ck) ?? null) : 0n);
+    const k = (t1a.has(ck) ? (t1a.get(ck) ?? null) : 0n);
     if (al_truthy(fixnump(k))) {
       const ctok = (pfx + cname + "#" + al_str(k));
-      return mapPut(mapPut(mapPut(t1, ck, al_wrap((k + 1n))), "f:0", ctok), "g:0", ctok);
+      return mapPut(mapPut(mapPut(t1a, ck, al_wrap((k + 1n))), "f:0", ctok), "g:0", ctok);
     } else {
       const itok = ("inst:" + al_str(idx));
-      return mapPut(mapPut(mapPut(t1, ck, "?"), "f:0", itok), "g:0", itok);
+      return mapPut(mapPut(mapPut(t1a, ck, "?"), "f:0", itok), "g:0", itok);
     }
   }
 }
@@ -1743,7 +1748,65 @@ function xavT2AirBlkPnames(ps, acc) {
   }
 }
 
-/** Collect `(bname -> param-names)` and `(bname -> list-of-jump-arg-lists)` across AIR-L blocks `blks`. */
+/** Target block name of a bare label `lbl` or parameterized branch target `(lbl a0 ...)`. */
+// local
+/** @returns {string} */
+function xavT2AirArmTgt(arm) {
+  return xavAirId((pairp(arm) ? head(arm) : arm));
+}
+
+/** Record incoming edge arguments of branch target `arm` (`lbl` or `(lbl a0 ...)`) into `jmap`. */
+// local
+function xavT2AirAddArm(arm, jmap) {
+  const tgt = xavT2AirArmTgt(arm);
+  if ((al_len(tgt) > 0n)) {
+    return mapPut(jmap, tgt, cons((pairp(arm) ? tail(arm) : null), al_map_get_or(jmap, tgt, null)));
+  } else {
+    return jmap;
+  }
+}
+
+/** Record incoming edge arguments of `switch` case pairs `((k arm) ...)` into `jmap`. */
+// local
+function xavT2AirAddSwArms(cases, jmap) {
+  if ((!pairp(cases))) {
+    return jmap;
+  } else {
+    const c = head(cases);
+    return xavT2AirAddSwArms(tail(cases), ((pairp(c) && (xavListLen(c) >= 2n)) ? xavT2AirAddArm(nth(1n, c), jmap) : jmap));
+  }
+}
+
+/** Record incoming edge arguments from an AIR-L terminator (`jump`, `br`, `switch`) into `jmap`. */
+// local
+function xavT2AirAddTermJumps(term, jmap) {
+  if ((!pairp(term))) {
+    return jmap;
+  } else {
+    const op = xavAirId(head(term));
+    const n = xavListLen(term);
+    if ((al_equal(op, "jump") && (n >= 2n))) {
+      if (pairp(nth(1n, term))) {
+        return xavT2AirAddArm(nth(1n, term), jmap);
+      } else {
+        const tgt = xavAirId(nth(1n, term));
+        if ((al_len(tgt) > 0n)) {
+          return mapPut(jmap, tgt, cons(tail(tail(term)), al_map_get_or(jmap, tgt, null)));
+        } else {
+          return jmap;
+        }
+      }
+    } else if ((al_equal(op, "br") && (n >= 4n))) {
+      return xavT2AirAddArm(nth(3n, term), xavT2AirAddArm(nth(2n, term), jmap));
+    } else if ((al_equal(op, "switch") && (n >= 3n))) {
+      return xavT2AirAddSwArms(tail(tail(tail(term))), xavT2AirAddArm(nth(2n, term), jmap));
+    } else {
+      return jmap;
+    }
+  }
+}
+
+/** Collect `(bname -> param-names)` and `(bname -> list-of-incoming-arg-lists)` across AIR-L blocks `blks`. */
 // local
 function xavT2AirCollectJumps(blks, bparams, jmap) {
   if ((!pairp(blks))) {
@@ -1759,14 +1822,7 @@ function xavT2AirCollectJumps(blks, bparams, jmap) {
       const b0 = tail(tail(tail(blk)));
       const body = ((pairp(b0) && pairp(head(b0)) && al_equal(xavAirId(head(head(b0))), "attrs")) ? tail(b0) : b0);
       const term = (pairp(body) ? head(reverse(body)) : null);
-      const jm1 = (
-        (pairp(term) && al_equal(xavAirId(head(term)), "jump") && (xavListLen(term) >= 3n))
-          ? (() => {
-            const tgt = xavAirId(nth(1n, term));
-            return mapPut(jmap, tgt, cons(tail(tail(term)), al_map_get_or(jmap, tgt, null)));
-          })()
-          : jmap
-      );
+      const jm1 = xavT2AirAddTermJumps(term, jmap);
       return xavT2AirCollectJumps(tail(blks), bp1, jm1);
     }
   }
@@ -1831,11 +1887,11 @@ function xavT2AirTermSuccs(term) {
     const op = xavAirId(head(term));
     const n = xavListLen(term);
     if ((al_equal(op, "jump") && (n >= 2n))) {
-      return [xavAirId(nth(1n, term))];
+      return [xavT2AirArmTgt(nth(1n, term))];
     } else if ((al_equal(op, "br") && (n >= 4n))) {
-      return [xavAirId(nth(2n, term)), xavAirId(nth(3n, term))];
+      return [xavT2AirArmTgt(nth(2n, term)), xavT2AirArmTgt(nth(3n, term))];
     } else if ((al_equal(op, "switch") && (n >= 3n))) {
-      return xavT2AirSwitchSuccs(tail(tail(tail(term))), [xavAirId(nth(2n, term))]);
+      return xavT2AirSwitchSuccs(tail(tail(tail(term))), [xavT2AirArmTgt(nth(2n, term))]);
     } else {
       return null;
     }
@@ -1849,7 +1905,7 @@ function xavT2AirSwitchSuccs(cases, acc) {
     return acc;
   } else {
     const c = head(cases);
-    return xavT2AirSwitchSuccs(tail(cases), ((pairp(c) && (xavListLen(c) >= 2n)) ? cons(xavAirId(nth(1n, c)), acc) : acc));
+    return xavT2AirSwitchSuccs(tail(cases), ((pairp(c) && (xavListLen(c) >= 2n)) ? cons(xavT2AirArmTgt(nth(1n, c)), acc) : acc));
   }
 }
 
@@ -2185,7 +2241,8 @@ function xavT2AirHeapWriteP(op, rhs) {
     al_equal(op, "call.ind"))) {
     return true;
   } else if ((al_equal(op, "call.rt") && pairp(rhs) && (xavListLen(rhs) >= 2n))) {
-    return al_bool((!(al_equal(xavT2AirCallName(nth(1n, rhs)), "rt_f64_unbox"))));
+    const cn = xavT2AirCallName(nth(1n, rhs));
+    return al_bool((!(al_equal(cn, "rt_f64_unbox") || al_equal(cn, "rt_w1d_vec_writable"))));
   } else {
     return null;
   }

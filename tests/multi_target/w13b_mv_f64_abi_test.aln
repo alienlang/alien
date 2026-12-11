@@ -651,7 +651,7 @@
                  "(def- h ((k i64)) -> f64\n"
                  "  (let* ((v0 (c k)) (v1 (if (fx> k 3) (c 1) 0.0)) (v2 (c 2)))\n"
                  "    (f64+ (f64+ v1 v2) (f18 2 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 v0))))\n"
-                 "(def main () -> i64 !io (if (f64> (h 5) 0.0) 0 1))\n")))
+                 "(def main () -> i64 !io (if (f64> (f64+ (h 5) (h 1)) 0.0) 0 1))\n")))
          (_d1 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" g2-src "--arg" g2-dx) ""))
          (_d2 (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-o2-to" "--aln-file-arg" g2-src "--arg" g2-da) ""))
          (_d3 (sh/exec-cmd (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" cc-src "--arg" cc-dx) ""))
@@ -753,8 +753,8 @@
                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(ldur-d 25 19 3)\"{print \"(stur-d 24 19 3)\"; print; done=1; next} "
                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(36/, \"(calls (37\"); gsub(/ 35\\)/, \" 36)\"); f=0} {print}' '" g2-da "' > '" box3-a "'")) ""))
          (_mnx (sh/exec-cmd (list "/bin/sh" "-c"
-                 (cat "awk '/^\\(\"xfn_193\"/{f=1} f && /^\\(15 0 /{hl=$3; sub(/\\)$/, \"\", hl)} f && hl!=\"\" && $0==\"(0 \" hl \")\"{h=1} f && h && !done && $0==\"(1 3 0)\"{print; print \"(142 5 -48 0)\"; print \"(4 7 8)\"; print \"(9 \\\"xfn_192\\\")\"; print \"(7 \" hl \")\"; done=1; next} "
-                      "f && /^\\)/{gsub(/\\(calls \\(117/, \"(calls (121\"); gsub(/ 113\\)/, \" 117)\"); gsub(/ 114\\)/, \" 118)\"); gsub(/ 116\\)/, \" 120)\"); f=0} {print}' '" ncr-dx "' > '" ncr-atk-x "'")) ""))
+                 (cat "awk '/^\\(\"xfn_193\"/{f=1; yoff=\"\"} f && yoff==\"\" && /^\\(96 5 -[0-9]+ /{yoff=$3} f && /^\\(15 0 /{hl=$3; sub(/\\)$/, \"\", hl)} f && hl!=\"\" && $0==\"(0 \" hl \")\"{h=1} f && h && !done && $0==\"(1 3 0)\"{if(yoff==\"\")yoff=-48; print; print \"(142 5 \" yoff \" 0)\"; print \"(4 7 8)\"; print \"(9 \\\"xfn_192\\\")\"; print \"(7 \" hl \")\"; done=1; next} "
+                      "f && /^\\)/{p=index($0, \"(calls (\"); if(p>0){pre=substr($0,1,p-1); rest=substr($0,p); q=index(rest, \"))))\"); mid=substr(rest,1,q+3); suf=substr(rest,q+4); out=\"\"; while(match(mid, /\\(calls \\([0-9]+| [0-9]+\\)/)){tok=substr(mid,RSTART,RLENGTH); out=out substr(mid,1,RSTART-1); if(substr(tok,1,1)==\"(\"){n=substr(tok,9)+4; out=out \"(calls (\" n}else{n=substr(tok,2,length(tok)-2)+4; out=out \" \" n \")\"} mid=substr(mid,RSTART+RLENGTH)} $0=pre out mid suf} f=0} {print}' '" ncr-dx "' > '" ncr-atk-x "'")) ""))
          (_mna (sh/exec-cmd (list "/bin/sh" "-c"
                  (cat "awk 'NR==1{sub(/xa-air-a64-mir-dump-v2/, \"xa-air-a64-mir-dump\")} /^\\(\"xfn_3\"/{f=1} f && !done && $0==\"(lbl 15)\"{print; print \"(stur-x 31 29 -144)\"; print \"(bl \\\"xfn_2\\\")\"; print \"(b 15)\"; done=1; next} "
                       "f && /^\\)/{sub(/\\(csp-v1 .*\\(air-fn /, \"(air-fn \"); gsub(/\\(calls \\(125/, \"(calls (128\"); gsub(/ 122\\)/, \" 125)\"); gsub(/ 124\\)/, \" 127)\"); f=0} {print}' '" ncr-da "' > '" ncr-atk-a "'")) ""))

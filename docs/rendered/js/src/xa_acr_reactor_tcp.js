@@ -450,7 +450,11 @@ function xaAcrReactorTcpReadCoreRoutines() {
             sym("let"),
             [[sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, 50200576n, 3n, 16418n, -1n, 0n]]],
             [sym("if"), [sym("or"), [sym("<="), sym("m"), 0n], [sym("u>"), sym("m"), -4096n]], [sym("ret"), 0n]],
-            [sym("call"), "rt_acr_madvise", sym("m"), 50200576n, 15n],
+            [
+              sym("impl"),
+              [sym("linux-kernel"), [sym("call"), "rt_acr_madvise", sym("m"), 50200576n, 15n]],
+              [sym("portable"), [sym("progn")]]
+            ],
             [
               sym("let-mv"),
               [[sym("seen"), sym("i64")], [sym("ok"), sym("b1")]],

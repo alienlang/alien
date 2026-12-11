@@ -18274,7 +18274,7 @@
        (cond
          ((and (equal hd "kind") (equal n 2))
           (let ((k (xa-air-ident-str (nth 1 form))))
-            (if (and (stringp k) (not (null (xa-air-kind-info k))))
+            (if (and (stringp k) (or (equal k "list") (not (null (xa-air-kind-info k)))))
               (xa-air-ok (list "kind" k))
               (xa-air-err "air-parse: invalid kind in fact"))))
          ((and (equal hd "tag") (equal n 2))
@@ -66833,13 +66833,14 @@
   '(
     ;; Apple arms sign-extend libSystem int results, (sext i64 (trunc i32 ...)): AAPCS64 leaves the upper half
     ;; of x0 unspecified for a 32-bit return, so a -1 would otherwise read as 4294967295.
-    ;; Probe Linux/Android x86-64 AT_HWCAP2(26) bit 1 (HWCAP2_FSGSBASE=2) and AVX2+FMA+F16C CPUID/XGETBV for C-hosted
-    ;; objects/libs, honoring ALIEN_NO_AVX2=1, ALIEN_FORCE_NO_FMA3=1, and ALIEN_NO_SSE42=1 matching static-ELF startup.
+    ;; Probe Linux x86-64 AT_HWCAP2(26) bit 1 (HWCAP2_FSGSBASE=2) and Linux/Android AVX2+FMA+F16C CPUID/XGETBV for
+    ;; C-hosted objects/libs, honoring ALIEN_NO_AVX2=1, ALIEN_FORCE_NO_FMA3=1, and ALIEN_NO_SSE42=1 matching static-ELF
+    ;; startup. Android x86-64 uses tc-r15 and skips getauxval to keep Bionic imports zero-glibc.
     (routine "rt_pal_init_fsgsbase" () -> ()
       (attrs noguard no-tc)
       (impl
         (static (ret))
-        (x86-64
+        (x86-64-linux
           (let* ((hw2 i64 (call-ext-raw "getauxval" 0 26))
                  (p_no_avx i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_avx2")) 14)))
                  (p_no_fma i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_fma3")) 14)))
@@ -66855,6 +66856,26 @@
                                       (== (zext i64 (load i8 (i64->ptr p_no_sse) 1)) 0)) 1 0)))
             (store-rel i64 (i64->ptr (sym-addr "rt_has_fsgsbase")) 0
               (if (!= (and hw2 2) 0) 1 0))
+            (if (!= no_sse 0)
+              (store i64 (i64->ptr (sym-addr "rt_has_sse42")) 0 2)
+              (if (!= no_avx 0)
+                (store i64 (i64->ptr (sym-addr "rt_has_sse42")) 0 8)))
+            (if (and (== no_avx 0) (== no_fma 0))
+              (call-void "rt_x64_detect_avx2_fma"))
+            (ret)))
+        (x86-64-linux-android
+          (let* ((p_no_avx i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_avx2")) 14)))
+                 (p_no_fma i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_fma3")) 14)))
+                 (p_no_sse i64 (call-ext-raw "getenv" 0 (+ (val->i64 (data "rt_d_pal_no_sse42")) 14)))
+                 (no_avx i64 (if (and (!= p_no_avx 0)
+                                      (== (zext i64 (load i8 (i64->ptr p_no_avx) 0)) 49)
+                                      (== (zext i64 (load i8 (i64->ptr p_no_avx) 1)) 0)) 1 0))
+                 (no_fma i64 (if (and (!= p_no_fma 0)
+                                      (== (zext i64 (load i8 (i64->ptr p_no_fma) 0)) 49)
+                                      (== (zext i64 (load i8 (i64->ptr p_no_fma) 1)) 0)) 1 0))
+                 (no_sse i64 (if (and (!= p_no_sse 0)
+                                      (== (zext i64 (load i8 (i64->ptr p_no_sse) 0)) 49)
+                                      (== (zext i64 (load i8 (i64->ptr p_no_sse) 1)) 0)) 1 0)))
             (if (!= no_sse 0)
               (store i64 (i64->ptr (sym-addr "rt_has_sse42")) 0 2)
               (if (!= no_avx 0)
@@ -171581,7 +171602,7 @@ QH U2 ^ !QH0 xA8w
         ((xa-air-opt-lv-vt-inv-node-p x) (if (equal x y) (xa-air-opt-lv-vt-eq (cdr wl) l eb) nil))
         ((eq (car x) 'l)
          (if (and (equal (nth 1 x) (nth 1 y)) (equal (nth 2 x) (nth 2 y)) (fx= (fx+ (nth 3 x) (fx* eb l)) (nth 3 y))
-                  (equal (nth 4 x) (nth 4 y)) (equal (nth 5 x) (nth 5 y)))
+                  (equal (nth 4 x) (nth 4 y)))
            (xa-air-opt-lv-vt-eq (cdr wl) l eb)
            nil))
         ((or (eq (car x) 'o) (eq (car x) 'f))
@@ -171632,7 +171653,7 @@ QH U2 ^ !QH0 xA8w
            (k (fx/ dc eb)))
       (if (or (not (fx= (fx* k eb) dc)) (fx< k 0) (fx>= k g) (has m k) (not (equal (nth 2 e) (nth 2 first)))
               (not (equal (nth 3 e) (nth 3 first))) (not (equal (nth 4 e) (nth 4 first)))
-              (not (equal (nth 6 e) (nth 6 first))) (not (equal (nth 7 e) (nth 7 first))))
+              (not (equal (nth 6 e) (nth 6 first))))
         nil
         (xa-air-opt-lv-slp-lanes (cdr es) first c0 g eb (put m k e))))))
 
@@ -171687,7 +171708,7 @@ QH U2 ^ !QH0 xA8w
   (if (null ls)
     (cons poss ps)
     (let* ((x (car ls))
-           (ok (if (eq mode 'u) (has chk (str (nth 7 x))) (equal (xa-air-opt-lv-dv (nth 2 x) cx c 0) eb)))
+           (ok (if (eq mode 'u) (has chk (xa-air-opt-lv-slp-idx-key (nth 7 x) (vec-ref cx 3) (vec-ref cx 1))) (equal (xa-air-opt-lv-dv (nth 2 x) cx c 0) eb)))
            (p2 (if ok (xa-air-opt-lv-ms-x x gs mode u eb ps) 'no)))
       (if (eq p2 'no) nil (xa-air-opt-lv-ms-alias (cdr ls) gs mode cx c u eb chk (put poss (nth 6 x) t) p2)))))
 
@@ -171753,19 +171774,25 @@ QH U2 ^ !QH0 xA8w
       (vec ety u (xa-air-opt-lv-ms-early gs mode nil) (cdr al) (cdr lv) mode
            (if (or (equal ety "f64") (equal ety "f32")) (xa-air-opt-lv-nn-scan ts nil) nil)))))
 
-;; Map of the resolved index operands (as strings) of the bounds checks among `chks`.
-(def xa-air-opt-lv-slp-chk (chks pb m)
+;; Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+(def xa-air-opt-lv-slp-idx-key (op pb fx)
+  (let* ((da (if (equal (xa-air-opt-loop-def-op op fx) "l.val.bits") (xa-air-opt-loop-def-args op fx) nil))
+         (v (if (and (pairp da) (null (cdr da))) (xa-air-opt-lv-u-res (car da) pb 0) nil)))
+    (if (and (xa-air-opt-licm-var-p v) (xa-air-opt-bw-nonptr-p (nth 1 v) fx)) (cat "vb:" (nth 1 v)) (str op))))
+
+;; Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+(def xa-air-opt-lv-slp-chk (chks pb fx m)
   (cond
     ((null chks) m)
     ((eq (car (car chks)) 'b)
-     (xa-air-opt-lv-slp-chk (cdr chks) pb (put m (str (xa-air-opt-lv-u-res (nth 1 (car chks)) pb 0)) t)))
-    (t (xa-air-opt-lv-slp-chk (cdr chks) pb m))))
+     (xa-air-opt-lv-slp-chk (cdr chks) pb fx (put m (xa-air-opt-lv-slp-idx-key (xa-air-opt-lv-u-res (nth 1 (car chks)) pb 0) pb fx) t)))
+    (t (xa-air-opt-lv-slp-chk (cdr chks) pb fx m))))
 
 ;; True when the index of every store entry of `es` is a checked index of `chk`.
-(def xa-air-opt-lv-slp-st-chk-p (es chk)
+(def xa-air-opt-lv-slp-st-chk-p (es chk pb fx)
   (cond
     ((null es) t)
-    ((has chk (str (nth 9 (car es)))) (xa-air-opt-lv-slp-st-chk-p (cdr es) chk))
+    ((has chk (xa-air-opt-lv-slp-idx-key (nth 9 (car es)) pb fx)) (xa-air-opt-lv-slp-st-chk-p (cdr es) chk pb fx))
     (t nil)))
 
 ;; True when operand `a` is in the list `xs`.
@@ -171781,7 +171808,7 @@ QH U2 ^ !QH0 xA8w
   (if (null es)
     (xa-air-opt-lv-slp-part-out keys m nil)
     (let* ((e (car es))
-           (k (str (list (nth 2 e) (nth 3 e) (nth 4 e) (nth 6 e) (nth 7 e)))))
+           (k (str (list (nth 2 e) (nth 3 e) (nth 4 e) (nth 6 e)))))
       (xa-air-opt-lv-slp-part (cdr es) (if (has m k) keys (cons k keys)) (put m k (cons e (get m k)))))))
 
 ;; Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
@@ -171814,9 +171841,9 @@ QH U2 ^ !QH0 xA8w
 ;; bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 (def xa-air-opt-lv-slp-plan (ws cx)
   (let* ((es (xa-air-opt-lv-slp-ents (reverse (vec-ref ws 4)) cx nil))
-         (chk (xa-air-opt-lv-slp-chk (vec-ref ws 5) (vec-ref ws 1) (map)))
+         (chk (xa-air-opt-lv-slp-chk (vec-ref ws 5) (vec-ref ws 1) (vec-ref cx 1) (map)))
          (ety (if (pairp es) (nth 2 (car es)) ""))
-         (ps (if (and (pairp es) (xa-air-opt-lv-slp-st-chk-p es chk)) (xa-air-opt-lv-slp-part es nil (map)) nil))
+         (ps (if (and (pairp es) (xa-air-opt-lv-slp-st-chk-p es chk (vec-ref ws 1) (vec-ref cx 1))) (xa-air-opt-lv-slp-part es nil (map)) nil))
          (gs (if (and (pairp ps) (fx<= (xa-list-len ps) 4)) (xa-air-opt-lv-slp-gbuild ps cx ety (vec-ref ws 3) nil) nil)))
     (xa-air-opt-lv-ms-plan gs ety 0 'u cx 0 chk (vec-ref ws 3))))
 
@@ -226486,7 +226513,8 @@ QH U2 ^ !QH0 xA8w
                 (xa-be-x64-ir-has-exact-op-p sx-rbp (list 44 2 5 1))
                 (xa-be-x64-ir-has-exact-op-p sx-r13 (list 44 2 13 1))
                 (not (xa-be-x64-ir-has-op-p sx-rsp 44))
-                (xa-be-x64-ir-has-op-p sx-rsp 34)
+                (xa-be-x64-ir-has-exact-op-p sx-rsp (list 148 11 0 11 3 0))
+                (car (xa-be-x64-check-ir-opts (cons (list 0 "xfn_sx") (xa-append-fast sx-rsp (list (list 21)))) nil 0 t))
                 (xa-be-x64-ir-has-exact-op-p sx-r12 (list 44 2 0 12))
                 (fx= (xa-list-len sx-r12) 1)
                 (xa-be-x64-ir-has-exact-op-p sx-d16 (list 44 2 0 1 16))
@@ -227302,10 +227330,20 @@ QH U2 ^ !QH0 xA8w
              (not (xa-be-x64-ir-has-exact-op-p p2-ripr-chain11 (list 17 "ext_g" 11)))
              (pairp (nth 0 p2-ripr-jit-mv))
              (pairp (nth 0 p2-ripr-jit-ch))
-             (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 140 "l" 8))
-             (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 141 8))
-             (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 6 "ge" 10))
+             (not (xa-be-x64-ir-has-op-p p2-setcc-live 140))
+             (not (xa-be-x64-ir-has-op-p p2-setcc-live 141))
+             (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 5 "ge" 10))
+             (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 4 8 1))
+             (xa-be-x64-ir-has-exact-op-p p2-setcc-live (list 4 8 0))
              (not (xa-be-x64-ir-has-op-p p2-setcc-live 10))
+             (let ((mp (xa-be-x64-liveness-opt
+                         (list (list 0 "xfn_setcc_mp") (list 22 7 6) (list 140 "l" 8) (list 141 8) (list 10 8 0)
+                               (list 6 "e" 10) (list 1 0 8) (list 21) (list 0 11) (list 4 8 3) (list 7 10)
+                               (list 0 10) (list 14 0 8 5) (list 21)))))
+               (and (xa-be-x64-ir-has-exact-op-p mp (list 140 "l" 8))
+                    (xa-be-x64-ir-has-exact-op-p mp (list 141 8))
+                    (xa-be-x64-ir-has-exact-op-p mp (list 6 "ge" 10))
+                    (not (xa-be-x64-ir-has-op-p mp 10))))
              (xa-be-x64-ir-has-exact-op-p p2-sib-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-ovl-st (list 2 0 5 -16))
              (xa-be-x64-ir-has-exact-op-p p2-sib-esc (list 2 0 5 -16))
@@ -227435,7 +227473,7 @@ QH U2 ^ !QH0 xA8w
                 's8 (xa-be-x64-ir-has-exact-op-p sx-s8 (list 41 0 1 2))
                 'rbp (xa-be-x64-ir-has-exact-op-p sx-rbp (list 44 2 5 1))
                 'r13 (xa-be-x64-ir-has-exact-op-p sx-r13 (list 44 2 13 1))
-                'rsp (list (not (xa-be-x64-ir-has-op-p sx-rsp 44)) (xa-be-x64-ir-has-op-p sx-rsp 34))
+                'rsp (list (not (xa-be-x64-ir-has-op-p sx-rsp 44)) (xa-be-x64-ir-has-exact-op-p sx-rsp (list 148 11 0 11 3 0)))
                 'r12 (list (xa-be-x64-ir-has-exact-op-p sx-r12 (list 44 2 0 12)) (xa-list-len sx-r12))
                 'd16 (xa-be-x64-ir-has-exact-op-p sx-d16 (list 44 2 0 1 16))
                 'sd16 (xa-be-x64-ir-has-exact-op-p sx-sd16 (list 45 0 1 2 16))
@@ -279271,6 +279309,8 @@ QH U2 ^ !QH0 xA8w
          (shk-roots (xa-append-fast tslots root-fidxs))
          (all-nms (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin)))
          (shk (cond
+                ((and (not (null dbg)) (xa-be-wasm-o mc6 "compact"))
+                 (xa-be-wasm-shake-compact-dbg (nth 0 fin) nimp shk-roots all-nms))
                 ((not (null dbg)) (xa-obj-wasm-pp-shake-dbg (nth 0 fin) nimp shk-roots))
                 ((xa-be-wasm-o mc6 "compact") (xa-be-wasm-shake-compact (nth 0 fin) nimp shk-roots all-nms))
                 (t (xa-obj-wasm-pp-shake (nth 0 fin) nimp shk-roots))))
@@ -282084,9 +282124,9 @@ QH U2 ^ !QH0 xA8w
 ;; Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 ;; (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 (def xa-be-wasm-nat-leaf-set (fns nogc)
-  (let* ((l0 (xa-be-wasm-nl-layer fns nogc (map)))
-         (l1 (xa-be-wasm-nl-layer fns nogc l0)))
-    (xa-be-wasm-nl-layer fns nogc l1)))
+  (->> (xa-be-wasm-nl-layer fns nogc (map))
+    (xa-be-wasm-nl-layer fns nogc)
+    (xa-be-wasm-nl-layer fns nogc)))
 
 ;; Scan instructions of one block (see xa-be-wasm-scan-fn).
 (def xa-be-wasm-scan-insts (insts i n mc s r am fpp cp)
@@ -283019,6 +283059,25 @@ QH U2 ^ !QH0 xA8w
              (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m)))
         (cons (xa-obj-wasm-pp-hot-keep ordered remap nil) remap)))))
 
+;; Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+(def xa-be-wasm-shake-compact-dbg (fs nimp roots all-nms)
+  (let* ((seen (xa-obj-wasm-pp-reach roots (xa-obj-wasm-pp-callmap fs nimp (map)) (map)))
+         (imp-m (xa-obj-wasm-pp-imp-map 0 nimp (map))))
+    (if (fx<= (fx+ nimp (map-len seen)) 128)
+      (let* ((remap (xa-obj-wasm-pp-renum fs nimp nimp seen imp-m))
+             (kr (xa-obj-wasm-pp-keep-dbg fs nimp seen remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr)))
+      (let* ((cnts (xa-obj-wasm-pp-call-counts fs nimp seen (map)))
+             (sorted (xa-obj-wasm-pp-sort-hot (xa-obj-wasm-pp-hot-ents fs nimp seen cnts nil)))
+             (sp (xa-be-wasm-split-at sorted (fx- 128 nimp) nil))
+             (hot (car sp))
+             (nm-m (xa-be-wasm-nm-map all-nms 0 (map)))
+             (cold (xa-be-wasm-nm-fold (xa-obj-wasm-pp-hot-runs (xa-be-wasm-rekey-nm (cdr sp) nm-m nil) nil)))
+             (ordered (xa-append-fast hot cold))
+             (remap (xa-obj-wasm-pp-hot-renum ordered nimp imp-m))
+             (kr (xa-obj-wasm-pp-hot-keep-dbg ordered remap nil nil nil)))
+        (list (nth 0 kr) remap (nth 1 kr) (nth 2 kr))))))
+
 ;; True when operand `opnd` is a non-heap-pointer immediate (`imm-i` within 61-bit fixnum range, or `imm-nil`/`imm-true`/`imm-bool`).
 ;; Rejects wide BigInt `imm-i` constants (which lower to heap BigInt objects via `xbig_*` and MUST stay GC-rooted).
 (def- xa-be-wasm-imm-const-opnd-p (opnd)
@@ -283225,11 +283284,10 @@ QH U2 ^ !QH0 xA8w
 
 ;; True when any `export-c` declaration in `exps` takes a parameter of FFI type `want` (e.g. `"c-bytes"`).
 (def xa-be-wasm-exps-has-ty-p (exps want)
-  (if (null exps)
-    nil
-    (if (xa-be-wasm-params-has-ty-p (xa-ffi-exp-params (car exps)) want)
-      t
-      (xa-be-wasm-exps-has-ty-p (cdr exps) want))))
+  (cond
+    ((null exps) nil)
+    ((xa-be-wasm-params-has-ty-p (xa-ffi-exp-params (car exps)) want) t)
+    (t (xa-be-wasm-exps-has-ty-p (cdr exps) want))))
 
 ;; Convert each export parameter into a val stored in frame slot si (consuming 2 i32 locals for `c-bytes`).
 (def xa-be-wasm-exp-params-at (ps si li fx mc acc)
@@ -400252,7 +400310,8 @@ QH U2 ^ !QH0 xA8w
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-pre))
          (coff-p (and (not (null tgt-desc)) (xa-tgt-coff-p tgt-desc)))
-         (shake-p (and (not uses-jit-p) (not coff-p) (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
+         (shake-p (and lib-p (or (pairp exps) (pairp cbs)) (not uses-jit-p) (not coff-p)
+                       (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
          (shk-pr (if shake-p (xa-obj-shake-user-lmod-pair lmod cmod0 top-fn fn-lbl-map lib-p exps cbs) (list lmod nil nil)))
          (lmod1 (nth 0 shk-pr))
          (kept-fns (nth 1 shk-pr))
@@ -400513,7 +400572,8 @@ QH U2 ^ !QH0 xA8w
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
          (uses-jit-p (xa-air-m4b-mod-uses-jit-p lmod bclo-pre))
-         (shake-p (and (not uses-jit-p) (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
+         (shake-p (and lib-p (or (pairp exps) (pairp cbs)) (not uses-jit-p)
+                       (not (xa-cmod-sandbox-p cmod0)) (null (xa-cmod-xcmprof cmod0))))
          (shk-pr (if shake-p (xa-obj-shake-user-lmod-pair lmod cmod0 top-fn fn-lbl-map lib-p exps cbs) (list lmod nil nil)))
          (lmod1 (nth 0 shk-pr))
          (kept-fns (nth 1 shk-pr))
@@ -439884,7 +439944,7 @@ QH U2 ^ !QH0 xA8w
                 (progn (sys-void munmap shards 4096)
                        (call-void "rt_spin_unlock" lk)
                        (call-void "rt_fatal_str" (data "acr_d_msg_reactor_init_err")) (ret)))
-              (call "rt_acr_madvise" fst 67108864 15)
+              (impl (linux-kernel (call "rt_acr_madvise" fst 67108864 15)) (portable (progn)))
               (store-rel i64 (i64->ptr (sym-addr "acr_reactor_fdst")) 0 fst)
               ;; Reactor busy-poll rounds after a productive batch (ALIEN_ACR_REACTOR_SPIN, default 0 = off).
               (let ((rspin_n i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_rspin")) 23 0 0 4096)))
@@ -441036,7 +441096,7 @@ QH U2 ^ !QH0 xA8w
                   (call-void "rt_spin_unlock" init_lk)
                   (sys-void close fd)
                   (ret (nil))))
-              (call "rt_acr_madvise" tbl 67108864 15)
+              (impl (linux-kernel (call "rt_acr_madvise" tbl 67108864 15)) (portable (progn)))
               ;; Register Linux PRIVATE_EXPEDITED membarrier once before publishing tbl so every thread that
               ;; observes tbl via load-acq also observes the immutable per-worker hazard-pin table.
               (impl
@@ -444741,7 +444801,7 @@ QH U2 ^ !QH0 xA8w
         (if (== pages 0)
           (let ((m i64 (sys mmap 0 50200576 3 16418 -1 0)))
             (if (or (<= m 0) (u> m -4096)) (ret 0))
-            (call "rt_acr_madvise" m 50200576 15)
+            (impl (linux-kernel (call "rt_acr_madvise" m 50200576 15)) (portable (progn)))
             (let-mv ((seen i64) (ok b1)) (cas i64 (i64->ptr slot) 0 0 m)
               (if ok
                 (set! pages m)

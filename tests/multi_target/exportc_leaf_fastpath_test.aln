@@ -12,7 +12,7 @@
 ;;;      unattached pthread (shutdown succeeds while it is alive) and calls after alien_lib_shutdown;
 ;;;   L2 the same host in semantics-only mode (path checks off, ABI checks on);
 ;;;   T1 the library still compiles for aarch64-linux, x86-64-linux-android, x86-64-pc-windows-msvc and as a
-;;;      standalone (non --lib) x86-64 object, none of which gets the leaf entry.
+;;;      standalone (non --lib) x86-64 object (standalone gets no leaf entry; --lib parity is tested by p7_leaf_export_parity_test).
 ;;; Bench: --bench N [--base-alien <older build/alien>] [--rounds R] [--cpu C] times N calls per export, interleaving
 ;;; base and new runs R times, and prints median ns/call and the speedup.
 ;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/exportc_leaf_fastpath_test.aln [--bench N ...]
@@ -195,7 +195,7 @@
                        (rm (if (fx= (nth 0 rs) 0) (lfp-run "run host sem" (list "timeout" "120" exe-sem)) rs)))
                   (lfp-check s2 "L2-semantics-only-all-ok" (and (fx= (nth 0 rm) 0) (s/contains (nth 1 rm) "ALL_OK"))))))
          (st3 (lfp-other-target st2 alien tmp src "aarch64-linux" t nil objdump))
-         (st4 (lfp-other-target st3 alien tmp src "x86-64-linux-android" t t objdump))
+         (st4 (lfp-other-target st3 alien tmp src "x86-64-linux-android" t nil objdump))
          (st5 (lfp-other-target st4 alien tmp src "x86-64-pc-windows-msvc" t nil objdump)))
     (lfp-other-target st5 alien tmp src "x86-64-linux" nil t objdump)))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2259,8 +2259,7 @@ func xaAirOptLvVtEq(wl any, l int64, eb int64) any {
 			if (alEqual(nth(1, x), nth(1, y)) &&
 				alEqual(nth(2, x), nth(2, y)) &&
 				(alWrap((nth(3, x) + alWrap((eb * l)))) == nth(3, y)) &&
-				alEqual(nth(4, x), nth(4, y)) &&
-				alEqual(nth(5, x), nth(5, y))) {
+				alEqual(nth(4, x), nth(4, y))) {
 				return xaAirOptLvVtEq(alTail(wl), l, eb)
 			} else {
 				return nil
@@ -2356,8 +2355,7 @@ func xaAirOptLvSlpLanes(es any, first any, c0 int64, g int64, eb int64, m any) a
 			(!(alEqual(nth(2, e), nth(2, first)))) ||
 			(!(alEqual(nth(3, e), nth(3, first)))) ||
 			(!(alEqual(nth(4, e), nth(4, first)))) ||
-			(!(alEqual(nth(6, e), nth(6, first)))) ||
-			(!(alEqual(nth(7, e), nth(7, first))))) {
+			(!(alEqual(nth(6, e), nth(6, first))))) {
 			return nil
 		} else {
 			return xaAirOptLvSlpLanes(alTail(es), first, c0, g, eb, alPut(m, k, e))
@@ -2456,7 +2454,7 @@ func xaAirOptLvMsAlias(ls any, gs any, mode any, cx any, c int64, u int64, eb in
 		return alCons(poss, ps)
 	} else {
 		x := alHead(ls)
-		ok := func() any { if alEq(mode, alSym("u")) { return alHas(chk, alStr(nth(7, x))) }; return alEqual(xaAirOptLvDv(nth(2, x), cx, c, 0), eb) }()
+		ok := func() any { if alEq(mode, alSym("u")) { return alHas(chk, xaAirOptLvSlpIdxKey(nth(7, x), alVecRef(cx, 3), alVecRef(cx, 1))) }; return alEqual(xaAirOptLvDv(nth(2, x), cx, c, 0), eb) }()
 		p2 := func() any { if alTruthy(ok) { return xaAirOptLvMsX(x, gs, mode, u, eb, ps) }; return alSym("no") }()
 		if alEq(p2, alSym("no")) {
 			return nil
@@ -2591,27 +2589,39 @@ func xaAirOptLvMsPlan(gs any, ety any, u int64, mode any, cx any, c int64, chk a
 	}
 }
 
-// Map of the resolved index operands (as strings) of the bounds checks among `chks`.
-func xaAirOptLvSlpChk(chks any, pb any, m any) any {
+// Canonical bounds-check key for `op`: normalizes `(l.val.bits v)` of a non-pointer `v` to `"vb:<v>"`.
+func xaAirOptLvSlpIdxKey(op any, pb any, fx any) any {
+	da := func() any { if alEqual(xaAirOptLoopDefOp(op, fx), "l.val.bits") { return xaAirOptLoopDefArgs(op, fx) }; return nil }()
+	v := func() any { if (pairp(da) && (alTail(da) == nil)) { return xaAirOptLvURes(alHead(da), pb, 0) }; return nil }()
+	if (alTruthy(xaAirOptLicmVarP(v)) && alTruthy(xaAirOptBwNonptrP(nth(1, v), fx))) {
+		return alCat("vb:", nth(1, v))
+	} else {
+		return alStr(op)
+	}
+}
+
+// Map of the resolved index operands (canonicalized keys) of the bounds checks among `chks`.
+func xaAirOptLvSlpChk(chks any, pb any, fx any, m any) any {
 	if (chks == nil) {
 		return m
 	} else if alEq(alHead(alHead(chks)), alSym("b")) {
 		return xaAirOptLvSlpChk(
 			alTail(chks),
 			pb,
-			alPut(m, alStr(xaAirOptLvURes(nth(1, alHead(chks)), pb, 0)), true),
+			fx,
+			alPut(m, xaAirOptLvSlpIdxKey(xaAirOptLvURes(nth(1, alHead(chks)), pb, 0), pb, fx), true),
 		)
 	} else {
-		return xaAirOptLvSlpChk(alTail(chks), pb, m)
+		return xaAirOptLvSlpChk(alTail(chks), pb, fx, m)
 	}
 }
 
 // True when the index of every store entry of `es` is a checked index of `chk`.
-func xaAirOptLvSlpStChkP(es any, chk any) any {
+func xaAirOptLvSlpStChkP(es any, chk any, pb any, fx any) any {
 	if (es == nil) {
 		return true
-	} else if alHas(chk, alStr(nth(9, alHead(es)))) {
-		return xaAirOptLvSlpStChkP(alTail(es), chk)
+	} else if alHas(chk, xaAirOptLvSlpIdxKey(nth(9, alHead(es)), pb, fx)) {
+		return xaAirOptLvSlpStChkP(alTail(es), chk, pb, fx)
 	} else {
 		return nil
 	}
@@ -2635,7 +2645,7 @@ func xaAirOptLvSlpPart(es any, keys any, m any) any {
 		return xaAirOptLvSlpPartOut(keys, m, nil)
 	} else {
 		e := alHead(es)
-		k := alStr([]any{nth(2, e), nth(3, e), nth(4, e), nth(6, e), nth(7, e)})
+		k := alStr([]any{nth(2, e), nth(3, e), nth(4, e), nth(6, e)})
 		return xaAirOptLvSlpPart(
 			alTail(es),
 			func() any { if alHas(m, k) { return keys }; return alCons(k, keys) }(),
@@ -2697,9 +2707,9 @@ func xaAirOptLvSlpGbuild(ps any, cx any, ety any, lds any, acc any) any {
 // bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 func xaAirOptLvSlpPlan(ws any, cx any) any {
 	es := xaAirOptLvSlpEnts(reverse(alVecRef(ws, 4)), cx, nil)
-	chk := xaAirOptLvSlpChk(alVecRef(ws, 5), alVecRef(ws, 1), map[any]any{})
+	chk := xaAirOptLvSlpChk(alVecRef(ws, 5), alVecRef(ws, 1), alVecRef(cx, 1), map[any]any{})
 	ety := func() any { if pairp(es) { return nth(2, alHead(es)) }; return "" }()
-	ps := func() any { if (pairp(es) && alTruthy(xaAirOptLvSlpStChkP(es, chk))) { return xaAirOptLvSlpPart(es, nil, map[any]any{}) }; return nil }()
+	ps := func() any { if (pairp(es) && alTruthy(xaAirOptLvSlpStChkP(es, chk, alVecRef(ws, 1), alVecRef(cx, 1)))) { return xaAirOptLvSlpPart(es, nil, map[any]any{}) }; return nil }()
 	gs := func() any { if (pairp(ps) && (xaListLen(ps) <= 4)) { return xaAirOptLvSlpGbuild(ps, cx, ety, alVecRef(ws, 3), nil) }; return nil }()
 	return xaAirOptLvMsPlan(gs, ety, 0, alSym("u"), cx, 0, chk, alVecRef(ws, 3))
 }

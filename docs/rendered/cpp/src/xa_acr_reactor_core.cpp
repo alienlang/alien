@@ -8145,7 +8145,14 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   sexp(al_sym("ret"))
                 )
               ),
-              sexp(al_sym("call"), "rt_acr_madvise", al_sym("fst"), int64_t{67108864}, int64_t{15}),
+              sexp(
+                al_sym("impl"),
+                sexp(
+                  al_sym("linux-kernel"),
+                  sexp(al_sym("call"), "rt_acr_madvise", al_sym("fst"), int64_t{67108864}, int64_t{15})
+                ),
+                sexp(al_sym("portable"), sexp(al_sym("progn")))
+              ),
               sexp(
                 al_sym("store-rel"),
                 al_sym("i64"),

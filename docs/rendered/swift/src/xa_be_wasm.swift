@@ -4669,7 +4669,9 @@ func xaBeWasmCompileModOptsV(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblM
     let shkRoots = xaAppendFast(tslots, rootFidxs)
     let allNms = xaAppendFast(xaBeWasmImportNames(imports, nil), nth(2, fin))
     let shk = ({
-        if dbg != nil {
+        if (dbg != nil && xaBeWasmO(mc6, "compact") != nil) {
+            return xaBeWasmShakeCompactDbg(nth(0, fin), nimp, shkRoots, allNms)
+        } else if dbg != nil {
             return xaObjWasmPpShakeDbg(nth(0, fin), nimp, shkRoots)
         } else if xaBeWasmO(mc6, "compact") != nil {
             return xaBeWasmShakeCompact(nth(0, fin), nimp, shkRoots, allNms)

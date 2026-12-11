@@ -2249,10 +2249,16 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloPre)
 	coffP := alAnd((!(tgtDesc == nil)), func() any { return xaTgtCoffP(tgtDesc) })
-	shakeP := ((!alTruthy(usesJitP)) &&
-		(!alTruthy(coffP)) &&
-		(!alTruthy(xaCmodSandboxP(cmod0))) &&
-		(xaCmodXcmprof(cmod0) == nil))
+	shakeP := alAnd(
+		libP,
+		func() any {
+			return ((pairp(exps) || pairp(cbs)) &&
+				(!alTruthy(usesJitP)) &&
+				(!alTruthy(coffP)) &&
+				(!alTruthy(xaCmodSandboxP(cmod0))) &&
+				(xaCmodXcmprof(cmod0) == nil))
+		},
+	)
 	shkPr := func() any { if alTruthy(shakeP) { return xaObjShakeUserLmodPair(lmod, cmod0, topFn, fnLblMap, libP, exps, cbs) }; return []any{lmod, nil, nil} }()
 	lmod1 := nth(0, shkPr)
 	keptFns := nth(1, shkPr)
@@ -2719,7 +2725,15 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 	cbs := xaFfiCollectCallbacks(cmod0)
 	hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloPre)
-	shakeP := ((!alTruthy(usesJitP)) && (!alTruthy(xaCmodSandboxP(cmod0))) && (xaCmodXcmprof(cmod0) == nil))
+	shakeP := alAnd(
+		libP,
+		func() any {
+			return ((pairp(exps) || pairp(cbs)) &&
+				(!alTruthy(usesJitP)) &&
+				(!alTruthy(xaCmodSandboxP(cmod0))) &&
+				(xaCmodXcmprof(cmod0) == nil))
+		},
+	)
 	shkPr := func() any { if alTruthy(shakeP) { return xaObjShakeUserLmodPair(lmod, cmod0, topFn, fnLblMap, libP, exps, cbs) }; return []any{lmod, nil, nil} }()
 	lmod1 := nth(0, shkPr)
 	keptFns := nth(1, shkPr)

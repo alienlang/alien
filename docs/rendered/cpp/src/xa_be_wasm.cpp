@@ -7335,7 +7335,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   const auto shk_roots = xa_append_fast(tslots, root_fidxs);
   const auto all_nms = xa_append_fast(xa_be_wasm_import_names(imports, nullptr), al_nth(int64_t{2}, fin));
   const auto shk = [&]() -> AlVal {
-    if (!al_is_null(dbg)) {
+    if ((!al_is_null(dbg)) && al_truthy(xa_be_wasm_o(mc6, "compact"))) {
+      return xa_be_wasm_shake_compact_dbg(al_nth(int64_t{0}, fin), nimp, shk_roots, all_nms);
+    } else if (!al_is_null(dbg)) {
       return xa_obj_wasm_pp_shake_dbg(al_nth(int64_t{0}, fin), nimp, shk_roots);
     } else if (al_truthy(xa_be_wasm_o(mc6, "compact"))) {
       return xa_be_wasm_shake_compact(al_nth(int64_t{0}, fin), nimp, shk_roots, all_nms);

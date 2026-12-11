@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 156 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2111,9 +2111,9 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
 /// Compute the inter-procedural bounded-depth `nat-leaf` set: `nogc` functions executing in O(1) engine stack depth
 /// (acyclic non-tail call DAG of depth <= 2, closed under tailcalls). Callers calling only `nat-leaf` need no stack guard.
 [[nodiscard]] AlVal xa_be_wasm_nat_leaf_set(auto fns, auto nogc) {
-  const auto l0 = xa_be_wasm_nl_layer(fns, nogc, AlMap{});
-  const auto l1 = xa_be_wasm_nl_layer(fns, nogc, l0);
-  return xa_be_wasm_nl_layer(fns, nogc, l1);
+  [[maybe_unused]] const auto _x_th_1 = xa_be_wasm_nl_layer(fns, nogc, AlMap{});
+  [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_nl_layer(fns, nogc, _x_th_1);
+  return xa_be_wasm_nl_layer(fns, nogc, _x_th_2);
 }
 
 /// Scan instructions of one block (see xa-be-wasm-scan-fn).
@@ -4081,6 +4081,28 @@ inline int64_t al_string_find(const std::string& s, const std::string& pat, int6
     const auto ordered = xa_append_fast(hot, cold);
     const auto remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
     return al_cons(xa_obj_wasm_pp_hot_keep(ordered, remap, nullptr), remap);
+  }
+}
+
+/// Like `xa-be-wasm-shake-compact`, returning `(list funcs remap exact-dbg-rows lmaps)` so `-g` preserves exact Code bytes.
+[[nodiscard]] AlVal xa_be_wasm_shake_compact_dbg(auto fs, auto nimp, auto roots, auto all_nms) {
+  const auto seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, AlMap{}), AlMap{});
+  const auto imp_m = xa_obj_wasm_pp_imp_map(int64_t{0}, nimp, AlMap{});
+  if (al_fx_add(nimp, al_len(seen)) <= int64_t{128}) {
+    const auto remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
+    const auto kr = xa_obj_wasm_pp_keep_dbg(fs, nimp, seen, remap, nullptr, nullptr, nullptr);
+    return al_list(al_nth(int64_t{0}, kr), remap, al_nth(int64_t{1}, kr), al_nth(int64_t{2}, kr));
+  } else {
+    const auto cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, AlMap{});
+    const auto sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, nullptr));
+    const auto sp = xa_be_wasm_split_at(sorted, al_fx_sub(int64_t{128}, nimp), nullptr);
+    const auto hot = al_head(sp);
+    const auto nm_m = xa_be_wasm_nm_map(all_nms, int64_t{0}, AlMap{});
+    const auto cold = xa_be_wasm_nm_fold(xa_obj_wasm_pp_hot_runs(xa_be_wasm_rekey_nm(al_tail(sp), nm_m, nullptr), nullptr));
+    const auto ordered = xa_append_fast(hot, cold);
+    const auto remap = xa_obj_wasm_pp_hot_renum(ordered, nimp, imp_m);
+    const auto kr = xa_obj_wasm_pp_hot_keep_dbg(ordered, remap, nullptr, nullptr, nullptr);
+    return al_list(al_nth(int64_t{0}, kr), remap, al_nth(int64_t{1}, kr), al_nth(int64_t{2}, kr));
   }
 }
 
