@@ -294,7 +294,11 @@
     (check-emit-target root tdir "multiband_comp3" "wasm" t)
     (check-emit-target root tdir "multiband_comp3" "a64" t)
     (check-emit-target root tdir "multiband_comp3" "x64" t)
-    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, 5 Phase 2 kernels x 4 targets)")
+    ;; Phase 3 kernels + Win64 COFF target
+    (check-emit-target root tdir "fm4_synth" "coff" t)
+    (check-emit-target root tdir "tape_sat" "wasm" t)
+    (check-emit-target root tdir "w8b_neural_ns" "wasm" t)
+    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
     0))
 
 ;; Build the Node.js verification script that loads ALL 12 built Studio modules through real adsp_main/adsp_processor/studio_app.
@@ -333,7 +337,7 @@
     "const fakeCtx = { sampleRate: 48000, renderQuantumSize: 128, createGain: () => new FakeGain() };\n"
     "const sm = JSON.parse(fs.readFileSync(path.join(sdir, 'studio_manifest.json'), 'utf8'));\n"
     "const keys = studioApp.STUDIO_MODULE_KEYS;\n"
-    "assert(keys.length === 12, 'expected 12 STUDIO_MODULE_KEYS');\n"
+    "assert(keys.length === 19, 'expected 19 STUDIO_MODULE_KEYS');\n"
     "for (const k of keys) {\n"
     "  const ent = sm.modules[k];\n"
     "  assert(ent, 'missing manifest entry ' + k);\n"
@@ -423,7 +427,7 @@
     "assert(sanB.length === 6 && sanB[1].value === 1 && sanB.slice(2).every((e) => e.value === 0), 'sanitized buildBankBandEvents');\n"
     "assert(Number.isFinite(studioApp.computeRms(new Float32Array([NaN, Infinity, 0.5]))), 'sanitized computeRms');\n"
     "assert(studioApp.computeDbReduction(NaN, 0.1) === 0 && studioApp.computeDbReduction(0.5, NaN) >= 0, 'sanitized computeDbReduction');\n"
-    "console.log('[OK] studio_node_harness: all 12 built Studio wasm32 modules verified in shared & unshared modes');\n"))
+    "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
 
 ;; Run the real Node.js Studio harness and web_worklet_browser_test.mjs --studio-dir self-check.
 (def- test-studio-node-and-browser ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec)
@@ -437,7 +441,7 @@
              (e1 (s/trim (at r1 2))))
         (if (not (equal o1 "")) (print o1) nil)
         (assert-true (fx= (at r1 0) 0) (cat "studio_node_harness failed:\n" o1 "\n" e1))
-        (assert-true (s/contains o1 "all 12 built Studio wasm32 modules verified")
+        (assert-true (s/contains o1 "all 19 built Studio wasm32 modules verified")
                      "studio_node_harness missing pass marker")
         (let* ((br (sh/path-join root "tests/audio_rt/web_worklet_browser_test.mjs"))
                (r2 (sh/exec-cmd (list node-bin br "--studio-dir" sdir "--self-check") ""))
