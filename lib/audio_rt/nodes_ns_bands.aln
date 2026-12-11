@@ -286,7 +286,7 @@
                      (ir/SFor "q" 40
                        (append
                          (list
-                           (ir/SLet "yv" v4 (tb-fir-v4-expr fused fi ext-rn))
+                           (ir/SLet "yv" v4 (safe-v4 (tb-fir-v4-expr fused fi ext-rn)))
                            (ir/SStore v4 b0-rn q4
                                       (safe-v4 (fmac-t fused v4 (kv4 d0) (ir/XVar "yv") (ir/XLoad v4 b0-rn q4)))))
                          (append b1-up
@@ -343,14 +343,14 @@
                  (m0 (ir/XFBin (ir/FMul) v4 (kv4 d0) (ir/XLoad v4 b0-rn q4)))
                  (m1 (if (f64= d1 0.0) m0 (fmac-t fused v4 (kv4 d1) (ir/XLoad v4 b1-rn q4) m0)))
                  (m2 (fmac-t fused v4 (kv4 d2) (ir/XLoad v4 b2-rn q4) m1))
-                 (prep (list (ir/SFor "q" 40 (list (ir/SStore v4 sub-rn q4 m2)))))
+                 (prep (list (ir/SFor "q" 40 (list (ir/SStore v4 sub-rn q4 (safe-v4 m2))))))
                  (fir-acc
                    (list
                      (ir/SFor "q" 40
                        (list
                          (ir/SStore v4 acc-rn q4
-                                    (fmac-t fused v4 (kv4 3.0) (tb-fir-v4-expr fused fi ext-rn)
-                                            (ir/XLoad v4 acc-rn q4))))))))
+                                    (safe-v4 (fmac-t fused v4 (kv4 3.0) (safe-v4 (tb-fir-v4-expr fused fi ext-rn))
+                                                     (ir/XLoad v4 acc-rn q4)))))))))
             (emit-tb-sy-shifts fused us (fx+ sh 1) b0-rn b1-rn b2-rn sub-rn acc-rn ext-rn
               (append acc
                 (append prep
