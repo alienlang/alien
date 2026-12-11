@@ -91,6 +91,7 @@
     (any-alpha bool)
     (f0-full bool)
     (canvas-valid bool)
+    (prev-disp bool)
     (frames (list EncodedFrame)))
 
   ;; Constructs an AnimFrameSpec value.
@@ -594,6 +595,8 @@
            (clen (len chunk))
            (anmf-bytes (fx+ 24 clen))
            (ef (make-encodedframe ex ey ew eh dur eblend edisp chunk))
+           (bg-opaque (fx= (fxand (fxshr (animencopts-bg-argb opts) 24) 255) 255))
+           (disp-alpha (and (fx> idx 0) (animstate-prev-disp st) (not is-f0-full) (not bg-opaque)))
            (st1 (make-animstate opts
                                 (fx+ idx 1)
                                 (fx+ (animstate-cum-dur st) dur)
@@ -601,9 +604,10 @@
                                 (fx+ (animstate-cur-out st) anmf-bytes)
                                 (fx+ (animstate-live-mem st) clen)
                                 (fx- (animstate-rem-work st) work-used)
-                                (or (animstate-any-alpha st) has-alpha)
+                                (or (animstate-any-alpha st) (or has-alpha disp-alpha))
                                 (if (fx= idx 0) is-f0-full (animstate-f0-full st))
                                 next-valid
+                                edisp
                                 (cons ef (animstate-frames st)))))
       (encode-frames-loop st1 rest canvas)))
 
@@ -645,7 +649,7 @@
                    ((res/Err e) (res/Err e))
                    ((res/Ok crop-im)
                     (match (encode-lossless-frame crop-im opts (animstate-live-mem st)
-                                                  (animstate-rem-work st) rem-out crop-work)
+                                                  (animstate-rem-work st) rem-out (fx+ crop-work crop-px))
                       ((res/Err e) (res/Err e))
                       ((res/Ok enc)
                        (finish-frame-step st rest canvas x0e y0e w1 h1 dur nil nil fpx
@@ -878,7 +882,7 @@
            (if (fx> canvas-bytes mwb)
              (res/Err "webp-anim: working memory budget exceeded")
              (let* (((canvas !u8-vec) (u8-vec-make canvas-bytes 0))
-                    (st0 (make-animstate opts 0 0 0 44 canvas-bytes mw nil nil nil nil)))
+                    (st0 (make-animstate opts 0 0 0 44 canvas-bytes mw nil nil nil nil nil)))
                (match (encode-frames-loop st0 frames canvas)
                  ((res/Err e) (res/Err e))
                  ((res/Ok done) (assemble-container (car done) (cdr done))))))))))))

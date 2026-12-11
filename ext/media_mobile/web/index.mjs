@@ -381,6 +381,15 @@ export class AlienMediaWasm {
     return rc;
   }
 
+  _allocGuarded(nbytes) {
+    this._ensureAlive();
+    try {
+      return Number(this._exports.alien_wasm_alloc(nbytes)) >>> 0;
+    } catch (err) {
+      this._poison(`amm: alien_wasm_alloc threw ${err?.name ?? 'Error'}: ${err?.message ?? String(err)}`);
+    }
+  }
+
   /**
    * @param {Uint8Array} data
    * @returns {number} orientation 1..8
@@ -704,7 +713,7 @@ export class AlienMediaWasm {
         const dvNeed = new DataView(this._exports.memory.buffer, this._metaPtr, 32);
         const needBytes = dvNeed.getUint32(24, true);
         if (needBytes > useCap && needBytes <= WASM_EXCHANGE_MAX_BYTES) {
-          tmpPtr = Number(this._exports.alien_wasm_alloc(needBytes)) >>> 0;
+          tmpPtr = this._allocGuarded(needBytes);
           if (!tmpPtr) {
             throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate decodeRegion buffer');
           }
@@ -796,7 +805,7 @@ export class AlienMediaWasm {
         const dvNeed = new DataView(this._exports.memory.buffer, this._metaPtr, 16);
         const totalNeed = dvNeed.getUint32(12, true);
         if (totalNeed > useCap && totalNeed <= WASM_EXCHANGE_MAX_BYTES) {
-          tmpPtr = Number(this._exports.alien_wasm_alloc(totalNeed)) >>> 0;
+          tmpPtr = this._allocGuarded(totalNeed);
           if (!tmpPtr) {
             throw new AlienMediaError(AMM_ERR_OOM, 'amm: failed to allocate extractMeta buffer');
           }
