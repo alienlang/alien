@@ -3,7 +3,6 @@
   (import result :as r)
   (import stats_num :as num)
   (import ml.math_pure :as m)
-  (import ml.num :as ieee)
   (import queue_markov :as q)
   (export Jackson jackson-nodes jackson-l jackson-w jackson-x jackson-empty
     Closed closed-x closed-l closed-r Partition partition-x partition-log-g
@@ -32,8 +31,8 @@
 
   ;; Use Neumaier compensation to retain actual escape even when the rounded row sums to one.
   (def- route-escape ((p f64-vec) (i i64) (end i64) (s f64) (err f64)) -> f64
-    (if (fx= i end) (f64- (f64- 1.0 s) err)
-      (let ((x (at p i)))
+    (if (fx>= i end) (f64- (f64- 1.0 s) err)
+      (let ((x (f64-vec-ref p i)))
         (if (and (nonnegative? x) (not (f64> x 1.0)))
           (let* ((t0 (f64+ s x)) (e (if (f64< s x) (f64+ (f64- x t0) s) (f64+ (f64- s t0) x))))
             (route-escape p (fx+ i 1) end t0 (f64+ err e)))
@@ -42,87 +41,87 @@
   ;; Check all rates/counts and charge the total Erlang recurrence work across nodes.
   (def- open-valid ((gamma f64-vec) (mu f64-vec) (cs i32-vec) (p f64-vec)
                     (i i64) (n i64) (work i64)) -> bool
-    (if (fx= i n) t
-      (let* ((c (at cs i)) (start (fx* i n)) (e (route-escape p start (fx+ start n) 0.0 0.0)))
-        (and (fixnump c) (fx>= c 1) (fx<= c work) (nonnegative? (at gamma i))
-             (positive? (at mu i)) (nonnegative? e)
+    (if (fx>= i n) t
+      (let* ((c (i32-vec-ref cs i)) (start (fx* i n)) (e (route-escape p start (fx+ start n) 0.0 0.0)))
+        (and (fx>= c 1) (fx<= c work) (nonnegative? (f64-vec-ref gamma i))
+             (positive? (f64-vec-ref mu i)) (nonnegative? e)
              (open-valid gamma mu cs p (fx+ i 1) n (fx- work c))))))
 
   ;; Store the augmented routing table with escape in column n and external flow in n+1.
   (def- open-copy ((p f64-vec) (g f64-vec) (i i64) (j i64) (n i64) (a !f64-vec)) -> !f64-vec
-    (cond ((fx= i n) a)
+    (cond ((fx>= i n) a)
       ((fx= j n)
        (let* ((start (fx* i n)) (e (route-escape p start (fx+ start n) 0.0 0.0)) (base (ix i (fx+ n 2) n)))
-         (open-copy p g (fx+ i 1) 0 n (put (put a base e) (fx+ base 1) (at g i)))))
-      (t (open-copy p g i (fx+ j 1) n (put a (ix i (fx+ n 2) j) (at p (ix i n j)))))))
+         (open-copy p g (fx+ i 1) 0 n (f64-vec-set (f64-vec-set a base e) (fx+ base 1) (f64-vec-ref g i)))))
+      (t (open-copy p g i (fx+ j 1) n (f64-vec-set a (ix i (fx+ n 2) j) (f64-vec-ref p (ix i n j)))))))
 
   ;; The pivot equals the probability of routing to a remaining different node or exiting.
   (def- pivot ((a &f64-vec) (base i64) (j i64) (n i64) (s f64)) -> f64
-    (if (fx> j n) s (pivot a base (fx+ j 1) n (f64+ s (at a (fx+ base j))))))
+    (if (fx> j n) s (pivot a base (fx+ j 1) n (f64+ s (f64-vec-ref a (fx+ base j))))))
 
   ;; Transfer eliminated external traffic to the remaining nodes; normalize the routing row.
   (def- forward-rhs ((a !f64-vec) (base i64) (j i64) (n i64) (d f64) (g f64)) -> !f64-vec
     (if (fx> j n) a
-      (let* ((old (fx+ base j)) (f (f64/ (at a old) d))
-             ((a !f64-vec) (put a old f)))
+      (let* ((old (fx+ base j)) (f (f64/ (f64-vec-ref a old) d))
+             ((a !f64-vec) (f64-vec-set a old f)))
         (if (fx= j n) a
-          (let* ((rhs (ix j (fx+ n 2) (fx+ n 1))) (val (f64+ (at a rhs) (f64* g f))))
-            (forward-rhs (put a rhs val) base (fx+ j 1) n d g))))))
+          (let* ((rhs (ix j (fx+ n 2) (fx+ n 1))) (val (f64+ (f64-vec-ref a rhs) (f64* g f))))
+            (forward-rhs (f64-vec-set a rhs val) base (fx+ j 1) n d g))))))
 
   ;; Update surviving transitions and escape without subtractive cancellation on the diagonal.
   (def- forward-row ((a !f64-vec) (from i64) (to i64) (row i64) (j i64) (n i64) (via f64)) -> !f64-vec
     (cond ((fx> j n) a)
       ((fx= j row) (forward-row a from to row (fx+ j 1) n via))
-      (t (let* ((idx (fx+ to j)) (val (f64+ (at a idx) (f64* via (at a (fx+ from j))))))
-           (forward-row (put a idx val)
+      (t (let* ((idx (fx+ to j)) (val (f64+ (f64-vec-ref a idx) (f64* via (f64-vec-ref a (fx+ from j))))))
+           (forward-row (f64-vec-set a idx val)
              from to row (fx+ j 1) n via)))))
 
   ;; Eliminate the pivot from all incoming rows, retaining its column for back substitution.
   (def- forward ((a !f64-vec) (k i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx= i n) a
-      (let* ((s (fx+ n 2)) (from (fx* k s)) (to (fx* i s)) (via (at a (fx+ to k))))
+    (if (fx>= i n) a
+      (let* ((s (fx+ n 2)) (from (fx* k s)) (to (fx* i s)) (via (f64-vec-ref a (fx+ to k))))
         (if (f64= via 0.0) (forward a k (fx+ i 1) n)
           (forward (forward-row a from to i (fx+ k 1) n via) k (fx+ i 1) n)))))
 
   ;; GTH-style positive elimination: zero escape pivot detects a closed communicating class.
   (def- eliminate ((a !f64-vec) (k i64) (n i64)) -> (r/Result f64-vec str)
-    (if (fx= k n) (r/Ok a)
+    (if (fx>= k n) (r/Ok a)
       (let* ((base (ix k (fx+ n 2) 0)) (next (fx+ k 1))
-             (d (pivot a base next n 0.0)) (rhs (fx+ base (fx+ n 1))) (g (at a rhs)))
+             (d (pivot a base next n 0.0)) (rhs (fx+ base (fx+ n 1))) (g (f64-vec-ref a rhs)))
         (if (and (positive? d) (nonnegative? g))
-          (eliminate (forward (forward-rhs (put a (fx+ base k) d) base next n d g) k next n) next n)
+          (eliminate (forward (forward-rhs (f64-vec-set a (fx+ base k) d) base next n d g) k next n) next n)
           (r/Err "Jackson: closed routing class or traffic overflow")))))
 
   ;; Compute the incoming stream from stations solved in later elimination steps.
   (def- incoming ((a f64-vec) (x &f64-vec) (k i64) (j i64) (n i64) (s f64)) -> f64
-    (if (fx= j n) s
-      (incoming a x k (fx+ j 1) n (f64+ s (f64* (at a (ix j (fx+ n 2) k)) (at x j))))))
+    (if (fx>= j n) s
+      (incoming a x k (fx+ j 1) n (f64+ s (f64* (f64-vec-ref a (ix j (fx+ n 2) k)) (f64-vec-ref x j))))))
 
   ;; Solve the remaining triangular equations in descending station order.
   (def- back ((a f64-vec) (x !f64-vec) (k i64) (n i64)) -> (r/Result f64-vec str)
     (if (fx< k 0) (r/Ok x)
       (let* ((base (ix k (fx+ n 2) 0))
-             (rate (f64/ (incoming a x k (fx+ k 1) n (at a (fx+ base (fx+ n 1)))) (at a (fx+ base k)))))
-        (if (nonnegative? rate) (back a (put x k rate) (fx- k 1) n)
+             (rate (f64/ (incoming a x k (fx+ k 1) n (f64-vec-ref a (fx+ base (fx+ n 1)))) (f64-vec-ref a (fx+ base k)))))
+        (if (nonnegative? rate) (back a (f64-vec-set x k rate) (fx- k 1) n)
           (r/Err "Jackson: traffic overflow")))))
 
   ;; Store one checked M/M/c node and aggregate its contribution to network measures.
   (def- (open-nodes a) ((lim a) (g f64-vec) (x f64-vec) (mu f64-vec) (c i32-vec)
                          (i i64) (n i64) (rows !f64-vec) (l f64) (ext f64) (p0 f64)) -> (r/Result Jackson str)
-    (if (fx= i n)
+    (if (fx>= i n)
       (let ((w (if (f64= ext 0.0) 0.0 (f64/ l ext))))
         (if (and (num/finite? l) (num/finite? ext) (num/finite? w))
           (r/Ok (make-jackson rows l w ext p0)) (r/Err "Jackson: aggregate overflow")))
-      (let ((lambda (at x i)) (server (at c i)))
-        (match (q/queue-mmc lim server lambda (at mu i))
+      (let ((lambda (f64-vec-ref x i)) (server (i32-vec-ref c i)))
+        (match (q/queue-mmc lim server lambda (f64-vec-ref mu i))
           ((r/Err e) (r/Err e))
           ((r/Ok o)
            (let* ((avg (q/queuemmc-mean o)) (p (q/queuemmc-empty o)) (b (fx* i 6))
                   (l0 (q/queuemean-l avg))
-                  ((rows !f64-vec) (put (put (put rows b lambda) (fx+ b 1) l0) (fx+ b 2) (q/queuemean-w avg)))
-                  ((rows !f64-vec) (put (put (put rows (fx+ b 3) (q/queuemean-lq avg))
+                  ((rows !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set rows b lambda) (fx+ b 1) l0) (fx+ b 2) (q/queuemean-w avg)))
+                  ((rows !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set rows (fx+ b 3) (q/queuemean-lq avg))
                                           (fx+ b 4) (q/queuemean-wq avg)) (fx+ b 5) p)))
-             (open-nodes lim g x mu c (fx+ i 1) n rows (f64+ l l0) (f64+ ext (at g i)) (f64* p0 p))))))))
+             (open-nodes lim g x mu c (fx+ i 1) n rows (f64+ l l0) (f64+ ext (f64-vec-ref g i)) (f64* p0 p))))))))
 
   ;; Solve open Jackson traffic with nonnegative elimination and reject unstable stations.
   (def (queue-jackson-open a) ((lim a) (gamma f64-vec) (routing f64-vec) (mu f64-vec) (servers i32-vec)) -> (r/Result Jackson str)
@@ -141,15 +140,15 @@
 
   ;; Validate station types and visits, returning a positive scale once all demand is checked.
   (def- demand-scale ((v f64-vec) (s f64-vec) (kind i32-vec) (i i64) (n i64) (max f64)) -> f64
-    (if (fx= i n) max
-      (let* ((vi (at v i)) (si (at s i)) (k (at kind i)) (d (f64* vi si)))
+    (if (fx>= i n) max
+      (let* ((vi (f64-vec-ref v i)) (si (f64-vec-ref s i)) (k (i32-vec-ref kind i)) (d (f64* vi si)))
         (if (and (nonnegative? vi) (positive? si) (nonnegative? d) (or (fx= k 0) (fx= k 1)))
           (demand-scale v s kind (fx+ i 1) n (num/max-f max d)) 0.0))))
 
   ;; Pack dimensionless demands once, so iterations never repeat products of visits and service times.
   (def- demand ((v f64-vec) (s f64-vec) (i i64) (n i64) (scale f64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i n) out
-      (demand v s (fx+ i 1) n scale (put out i (f64/ (f64* (at v i) (at s i)) scale)))))
+    (if (fx>= i n) out
+      (demand v s (fx+ i 1) n scale (f64-vec-set out i (f64/ (f64* (f64-vec-ref v i) (f64-vec-ref s i)) scale)))))
 
   ;; Check population, station arrays, and cells before any MVA or partition allocation.
   (def- (closed-shape? a) ((lim a) (pop int) (v f64-vec) (s f64-vec) (kind i32-vec)) -> bool
@@ -160,7 +159,7 @@
   ;; Builds masked demands dm[i] = (0.0 for delay stations, d[i] for single-server) so MVA updates stay branchless.
   (def- server-demands ((d f64-vec) (kind i32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out
-      (server-demands d kind (fx+ i 1) n (f64-vec-set out i (if (fx= (at kind i) 1) 0.0 (f64-vec-ref d i))))))
+      (server-demands d kind (fx+ i 1) n (f64-vec-set out i (if (fx= (i32-vec-ref kind i) 1) 0.0 (f64-vec-ref d i))))))
 
   ;; Accumulates residence demand in exact lane order 0..n-1 with Kahan compensation (delay lanes hold q0[i]=0).
   (def- mva-cycle ((d f64-vec) (q0 &f64-vec) (i i64) (n i64) (s f64) (err f64)) -> f64
@@ -171,7 +170,7 @@
   ;; Fallback intermediate update when throughput is nonfinite, avoiding 0 * Inf = NaN on delay lanes.
   (def- mva-step-safe ((d f64-vec) (kind i32-vec) (q0 !f64-vec) (x f64) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) q0
-      (let ((val (if (fx= (at kind i) 1) 0.0 (f64* x (f64* (f64-vec-ref d i) (f64+ 1.0 (f64-vec-ref q0 i)))))))
+      (let ((val (if (fx= (i32-vec-ref kind i) 1) 0.0 (f64* x (f64* (f64-vec-ref d i) (f64+ 1.0 (f64-vec-ref q0 i)))))))
         (mva-step-safe d kind (f64-vec-set q0 i val) x (fx+ i 1) n))))
 
   ;; Compute final per-visit response times r0[i] = s[i] * (1.0 + q0[i]) branchlessly (q0[i]=0 on delay lanes).
@@ -260,8 +259,8 @@
 
   ;; Sum delay demands or find the largest load-independent demand for the fixed point.
   (def- collect-demand ((d f64-vec) (kind i32-vec) (j i64) (n i64) (delay bool) (a f64)) -> f64
-    (if (fx= j n) a
-      (let ((k (at kind j)) (x (at d j)))
+    (if (fx>= j n) a
+      (let ((k (i32-vec-ref kind j)) (x (f64-vec-ref d j)))
         (collect-demand d kind (fx+ j 1) n delay
           (if delay (if (fx= k 1) (f64+ a x) a) (if (fx= k 0) (num/max-f a x) a))))))
 
@@ -274,19 +273,20 @@
   (def- delay-seed ((g !f64-vec) (i i64) (pop i64) (ld f64) (prev f64)) -> !f64-vec
     (if (fx> i pop) g
       (let ((w (f64+ prev (f64- ld (m/log (f64 i))))))
-        (delay-seed (put g i w) (fx+ i 1) pop ld w))))
+        (delay-seed (f64-vec-set g i w) (fx+ i 1) pop ld w))))
 
   ;; Buzen's in-place recurrence for one load-independent station in log units.
   (def- convolve ((g !f64-vec) (i i64) (pop i64) (ld f64) (prev f64)) -> !f64-vec
     (if (fx> i pop) g
-      (let ((w (log-add (at g i) (f64+ ld prev))))
-        (convolve (put g i w) (fx+ i 1) pop ld w))))
+      (let ((w (log-add (f64-vec-ref g i) (f64+ ld prev))))
+        (convolve (f64-vec-set g i w) (fx+ i 1) pop ld w))))
 
   ;; Convolve only load-independent stations; delay stations are already combined.
   (def- partition ((g !f64-vec) (d f64-vec) (kind i32-vec) (j i64) (n i64) (pop i64)) -> !f64-vec
-    (if (fx= j n) g
-      (partition (if (and (fx= (at kind j) 0) (f64> (at d j) 0.0))
-                   (convolve g 1 pop (m/log (at d j)) 0.0) g) d kind (fx+ j 1) n pop)))
+    (if (fx>= j n) g
+      (let ((dj (f64-vec-ref d j)))
+        (partition (if (and (fx= (i32-vec-ref kind j) 0) (f64> dj 0.0))
+                     (convolve g 1 pop (m/log dj) 0.0) g) d kind (fx+ j 1) n pop))))
 
   ;; Compute the closed population normalizer and throughput G(N-1)/G(N).
   (def (queue-buzen-closed a) ((lim a) (pop int) (v f64-vec) (s f64-vec) (kind i32-vec)) -> (r/Result Partition str)
@@ -297,10 +297,10 @@
           ((fx= pop 0) (r/Ok (make-partition 0.0 0.0)))
           (t (let* (((p i64) (narrow pop)) (d (demand v s 0 n scale (f64-vec-make n 0.0)))
                     (delay (collect-demand d kind 0 n t 0.0))
-                    ((init !f64-vec) (put (f64-vec-make (fx+ p 1) (ieee/f64-ninf)) 0 0.0))
+                    ((init !f64-vec) (put (f64-vec-make (fx+ p 1) (f64/ -1.0 0.0)) 0 0.0))
                     (g (partition (delay-seed init 1 p (m/log delay) 0.0) d kind 0 n p))
-                    (gn (at g p)) (log-g (f64+ gn (f64* (f64 p) (m/log scale))))
-                    (x (f64/ (m/exp (f64- (at g (fx- p 1)) gn)) scale)))
+                    (gn (f64-vec-ref g p)) (log-g (f64+ gn (f64* (f64 p) (m/log scale))))
+                    (x (f64/ (m/exp (f64- (f64-vec-ref g (fx- p 1)) gn)) scale)))
                (if (and (positive? x) (num/finite? log-g)) (r/Ok (make-partition x log-g))
                  (r/Err "Buzen: numerical overflow"))))))
       (r/Err "Buzen: invalid shape or budget")))
@@ -311,14 +311,14 @@
 
   ;; Bound the root using only the normalized demand actually present on the network.
   (def- demand-sum ((d f64-vec) (i i64) (n i64) (s f64) (err f64)) -> f64
-    (if (fx= i n) s
-      (let* ((y (f64- (at d i) err)) (next (f64+ s y)))
+    (if (fx>= i n) s
+      (let* ((y (f64- (f64-vec-ref d i) err)) (next (f64+ s y)))
         (demand-sum d (fx+ i 1) n next (f64- (f64- next s) y)))))
 
   ;; Sum population without losing small contributions among many lightly visited stations.
   (def- approx-total ((d f64-vec) (kind i32-vec) (i i64) (n i64) (delta f64) (alpha f64) (peak f64) (s f64) (err f64)) -> f64
-    (if (fx= i n) s
-      (let* ((di (at d i)) (q0 (if (f64= di 0.0) 0.0 (f64/ di (denom di (fx= (at kind i) 1) delta alpha peak))))
+    (if (fx>= i n) s
+      (let* ((di (f64-vec-ref d i)) (q0 (if (f64= di 0.0) 0.0 (f64/ di (denom di (fx= (i32-vec-ref kind i) 1) delta alpha peak))))
              (y (f64- q0 err)) (next (f64+ s y)))
         (approx-total d kind (fx+ i 1) n delta alpha peak next (f64- (f64- next s) y)))))
 
@@ -334,11 +334,11 @@
   ;; Reconstruct per-station response and population from the residual to the closest pole.
   (def- approx-out ((d f64-vec) (s f64-vec) (kind i32-vec) (i i64) (n i64) (delta f64) (alpha f64) (peak f64)
                     (den f64) (x f64) (ls !f64-vec) (rs !f64-vec)) -> (r/Result Closed str)
-    (if (fx= i n) (r/Ok (make-closed x ls rs))
-      (let* ((di (at d i)) (is (fx= (at kind i) 1)) (gap (denom di is delta alpha peak))
-             (qi (f64/ di gap)) (ri (if is (at s i) (f64* (at s i) (f64/ den gap)))))
+    (if (fx>= i n) (r/Ok (make-closed x ls rs))
+      (let* ((di (f64-vec-ref d i)) (is (fx= (i32-vec-ref kind i) 1)) (gap (denom di is delta alpha peak))
+             (qi (f64/ di gap)) (si (f64-vec-ref s i)) (ri (if is si (f64* si (f64/ den gap)))))
         (if (and (nonnegative? qi) (positive? ri))
-          (approx-out d s kind (fx+ i 1) n delta alpha peak den x (put ls i qi) (put rs i ri))
+          (approx-out d s kind (fx+ i 1) n delta alpha peak den x (f64-vec-set ls i qi) (f64-vec-set rs i ri))
           (r/Err "approximate MVA: response overflow")))))
 
   ;; Solve the single-class Bard-Schweitzer approximation with a bounded scalar search.
