@@ -1134,18 +1134,12 @@
     (if (or ok (fx>= n tries)) (vec ok n (cat (at r 1) (at r 2)))
       (afs-run work base img mode want tries (fx+ n 1) cpus))))
 
-;; The ops mode on four vCPUs (SMP), falling back to one vCPU only when every SMP attempt lost a domain to the
-;; host-load TLB shootdown quarantine; the report names the vCPU count that passed.
+;; The ops mode strictly requires four vCPUs (SMP) with NO 1-vCPU fallback credit (Approved v4.13 Section 4).
 (def- afs-run-ops ((work str) (base str) (img str)) -> (vec any) (!fs !fs-ro !exec)
   (let ((r (afs-run work base img "afs_ops" "CAPSTONE_AFS_OPS_OK" 4 1 "4")))
-    (cond
-      ((at r 0) (vec t (cat "smp=4 attempts=" (str (at r 1))) (at r 2)))
-      ((not (has-sub (at r 2) " why=2 ")) r)
-      (t
-       (let ((r1 (afs-run work base img "afs_ops" "CAPSTONE_AFS_OPS_OK" 2 1 "1")))
-         (vec (at r1 0) (cat "smp=1 (4-vCPU attempts failed: "
-                             (s/trim (sub (at r 2) 0 (if (fx< 160 (len (at r 2))) 160 (len (at r 2))))) ")")
-              (at r1 2)))))))
+    (if (at r 0)
+      (vec t (cat "smp=4 attempts=" (str (at r 1))) (at r 2))
+      (vec nil (cat "4-vCPU SMP required (no 1-vCPU fallback): " (at r 2)) (at r 2)))))
 
 ;; Host-side canonical mount of an image through unmodified lib os-fs-mount; returns #(rc stdout stderr).
 (def- afs-verify ((img str)) -> (vec any) (!fs-ro !exec)
@@ -1421,11 +1415,11 @@
         (if (not (equal dir work)) (sh/exec-timeout 20 nil (list "rm" "-rf" dir) ""))
         st))))
 
-;; Parse optional positional WORKDIR from argv (ignoring --require-kvm).
+;; Parse optional positional WORKDIR from argv (ignoring --require-kvm and --afs-only).
 (def- parse-workdir ((args (list str))) -> str
   (cond
     ((null args) "")
-    ((equal (car args) "--require-kvm") (parse-workdir (cdr args)))
+    ((or (equal (car args) "--require-kvm") (equal (car args) "--afs-only")) (parse-workdir (cdr args)))
     (t (car args))))
 
 ;; Print summary and return 0 when zero failures (and zero skips under --require-kvm).
@@ -1437,8 +1431,8 @@
       (print (cat "CAPSTONE-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)))
       (if (and (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1))))
 
-;; Run the full live KVM Wave-1 suite inside workdir after build_unified.aln succeeds.
-(def- run-kvm-suite ((work str)) -> (list sym) (!io !fs !fs-ro !exec)
+;; Run the live KVM suite inside workdir after build_unified.aln succeeds (afs-only runs release hygiene + all 19 afs: checks).
+(def- run-kvm-suite ((work str) (afs-only bool)) -> (list sym) (!io !fs !fs-ro !exec)
   (let* ((rb (sh/exec-timeout 180 nil
                (list "build/alien-run" "--lib-dir" "lib"
                      "examples/alien_os/unified_x64/build_unified.aln" work) ""))
@@ -1450,9 +1444,10 @@
              (rpt (pack-disk-kern work (cat work "/unified_test.elf") test-img 2 "normal"))
              (st-pt (report (fx= (at rpt 0) 0) "build: pack matching test disk image for unified_test.elf"
                             (if (fx= (at rpt 0) 0) "" (why rpt)))))
-        (if (not (fx= (at rpt 0) 0))
-          (list st-b st-pt)
-          (append (list st-b st-pt)
+        (cond
+          ((not (fx= (at rpt 0) 0)) (list st-b st-pt))
+          (afs-only (append (list st-b st-pt) (append (check-release-hygiene work) (check-afs work))))
+          (t (append (list st-b st-pt)
                   (append (check-release-hygiene work)
                           (append (check-positive work)
                                   (append (check-neg1-neg2 work)
@@ -1462,12 +1457,13 @@
                                                                   (append (check-cli work)
                                                                           (append (check-wave2 work)
                                                                                   (append (check-wave3 work)
-                                                                                          (check-afs work))))))))))))))))
+                                                                                          (check-afs work)))))))))))))))))
 
 ;; CLI entrypoint for Wave-1 Capstone adversarial test suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
          (req-kvm (not (null (member "--require-kvm" args))))
+         (afs-only (not (null (member "--afs-only" args))))
          (user-work (parse-workdir args))
          (pre (check-preflight req-kvm))
          (st-pre (car pre))
@@ -1482,14 +1478,14 @@
       ((fx> (len user-work) 0)
        (progn
          (sh/exec-timeout 10 nil (list "mkdir" "-p" user-work) "")
-         (summarize (append st-pre (append st-off (run-kvm-suite user-work))) req-kvm)))
+         (summarize (append st-pre (append st-off (run-kvm-suite user-work afs-only))) req-kvm)))
       (t
        (let* ((rt (sh/exec-timeout 10 nil
                     (list "mktemp" "-d" (if (sh/dir-p "/dev/shm") "/dev/shm/alien-os-capstone-XXXXXX"
                                           "/tmp/alien-os-capstone-XXXXXX"))
                     ""))
               (work (s/trim (at rt 1)))
-              (res (summarize (append st-pre (append st-off (run-kvm-suite work))) req-kvm)))
+              (res (summarize (append st-pre (append st-off (run-kvm-suite work afs-only))) req-kvm)))
          (progn
            (sh/exec-timeout 20 nil (list "rm" "-rf" work) "")
            res))))))

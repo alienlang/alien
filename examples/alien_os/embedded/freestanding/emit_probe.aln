@@ -51,3 +51,78 @@
              "((\"xfn_footprint_probe\" 0 0 t " (str ir) " nil"
              (xa-be-a64-mir-dump-ev nil ir) ")))\n")))
     "ok"))
+
+;; Emit the 4-root freestanding T0 inventory (t0_chain_alive, t0_hwm_next, t0_entry_visible_core, t0_fs_allowed_core)
+;; into a single closed relocatable span with zero generated data pool and two-base byte equality.
+(def xa-afp-t0-flat (fns x64)
+  (if (null fns) nil
+    (let* ((ir0 (car fns)) (ir (if x64 (xa-norm-insts ir0) ir0)))
+      (append ir (xa-afp-t0-flat (cdr fns) x64)))))
+
+(def xa-afp-t0-x64-entries (names fns)
+  (if (null names) nil
+    (cons (list (car names) 0 0 t (xa-norm-insts (car fns)) nil)
+          (xa-afp-t0-x64-entries (cdr names) (cdr fns)))))
+
+(def xa-afp-t0-a64-entries (names fns)
+  (if (null names) ""
+    (let ((nm (car names)) (ir (car fns)))
+      (cat "(\"" nm "\" 0 0 t " (str ir) " nil" (xa-be-a64-mir-dump-ev nil ir) ")"
+           (if (null (cdr names)) "" " ")
+           (xa-afp-t0-a64-entries (cdr names) (cdr fns))))))
+
+(def xa-afp-t0-sym-off (nm offs base x64)
+  (let ((raw (if x64 (get offs nm) (xa-be-a64-lookup-lbl nm offs t))))
+    (if (>= raw base) (- raw base) raw)))
+
+(def xa-afp-t0-asm-syms (names offs total base x64)
+  (if (null names) ""
+    (let* ((nm (car names))
+           (st (xa-afp-t0-sym-off nm offs base x64))
+           (en (if (null (cdr names)) total (xa-afp-t0-sym-off (car (cdr names)) offs base x64)))
+           (sz (- en st))
+           (ty (if x64 "@function" "%function")))
+      (cat ".globl " nm "\n.type " nm ", " ty "\n.set " nm ", _t0_leaves_base + " (str st) "\n"
+           ".size " nm ", " (str sz) "\n"
+           (xa-afp-t0-asm-syms (cdr names) offs total base x64)))))
+
+(def xa-afp-emit-t0 (src target dst) !fs-rw
+  (let* ((x64 (equal target "x86-64"))
+         (routines (xa-air-rt-s-expand-mod (parse-lisp (read-file src))))
+         (names (list "xfn_t0_chain_alive" "xfn_t0_hwm_next" "xfn_t0_entry_visible_core" "xfn_t0_fs_allowed_core"))
+         (lmap (map "t0_chain_alive" (list "xfn_t0_chain_alive" nil 6)
+                    "t0_hwm_next" (list "xfn_t0_hwm_next" nil 6)
+                    "t0_entry_visible_core" (list "xfn_t0_entry_visible_core" nil 6)
+                    "t0_fs_allowed_core" (list "xfn_t0_fs_allowed_core" nil 6)))
+         (m (xa-air-rt-lower-mod "t0_leaves" routines target))
+         (opt (xa-air-opt-l-mod m))
+         (res (cond
+                ((xa-air-err-p opt) opt)
+                (x64 (xa-be-x64-compile-mod-opts (cdr opt) lmap (xa-cmod-new) nil t))
+                (t (xa-be-a64-compile-mod-opts (cdr opt) lmap (xa-cmod-new) nil t)))))
+    (cond
+      ((xa-air-err-p res) (error (cdr res)))
+      ((or (not (= (len (car (cdr res))) 4)) (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))))
+       (error "expected 4 closed T0 leaves and no generated data pool"))
+      (t
+       (let* ((fns (car (cdr res)))
+              (flat (xa-afp-t0-flat fns x64))
+              (lay1 (if x64 (xa-pass1-loop flat 0 33554432 (map)) (xa-be-a64-layout-code-fixpoint flat 0 33554432)))
+              (lay2 (if x64 (xa-pass1-loop flat 0 1107296288 (map)) (xa-be-a64-layout-code-fixpoint flat 0 1107296288)))
+              (_ (if (and (not x64) (or (not (equal flat (nth 2 lay1))) (not (equal flat (nth 2 lay2)))))
+                   (error "AArch64 branch relaxation changed T0 MIR") nil))
+              (code1 (if x64 (xa-obj-chunks-str (xa-pass2-raw-loop flat 0 33554432 (cdr lay1) nil))
+                       (xa-obj-chunks-str (xa-be-a64-encode-loop flat 0 33554432 (nth 1 lay1) nil))))
+              (code2 (if x64 (xa-obj-chunks-str (xa-pass2-raw-loop flat 0 1107296288 (cdr lay2) nil))
+                       (xa-obj-chunks-str (xa-be-a64-encode-loop flat 0 1107296288 (nth 1 lay2) nil))))
+              (offs (if x64 (cdr lay1) (nth 1 lay1))))
+         (if (not (equal code1 code2)) (error "T0 two-base encoding mismatch") nil)
+         (write-file (cat dst "/t0.bin") code1)
+         (write-file (cat dst "/t0.mir")
+           (if x64 (cat (str (list 'xa-air-mir-dump target nil nil (xa-afp-t0-x64-entries names fns))) "\n")
+             (cat (xa-be-a64-mir-dump-head target nil nil) "(" (xa-afp-t0-a64-entries names fns) "))\n")))
+         (write-file (cat dst "/t0.S")
+           (cat ".section .text.afs_leaves,\"ax\",%progbits\n_t0_leaves_base:\n.incbin \"" dst "/t0.bin\"\n"
+                (xa-afp-t0-asm-syms names offs (len code1) 33554432 x64)
+                ".section .note.GNU-stack,\"\",%progbits\n"))
+         "ok")))))

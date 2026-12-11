@@ -1,0 +1,286 @@
+#!/usr/bin/env alien-run
+;;; bench/alien_os/alienfs_hw_storage_ram.aln
+;;; Real compiled native -O2 linked peak-RAM measurement harness for AOSEJ2 journal-only replay
+;;; and end-to-end two-phase AOSW1 promotion on T1-Enc NOR (1,536 blocks) and 1 GiB SPI-NAND (8,000 blocks).
+;;;
+;;; Scope: host_native_x64_measurement_only (Approved v4.13 Section 3.3 & Section 4 item 4).
+;;; Measures simultaneous /proc/self/status VmHWM (peak RSS) separately from fixture backing,
+;;; includes a +4 MiB extra-scratch sensitivity probe proving added scratch moves reported peak,
+;;; and updates/checks the `flash_journal_ram` record inside bench/alien_os/alienhal_results.json.
+;;; Usage: build/alien-run --lib-dir lib bench/alien_os/alienfs_hw_storage_ram.aln [--write | --check]
+
+(import sh :as sh)
+(import str :as s)
+(import json :as json)
+
+;; Shared /proc/self/status VmRSS / VmHWM reader embedded into both compiled native -O2 probes.
+(def- proc-mem-src () -> str
+  (cat
+    "(def- parse-kb ((txt str) (key str)) -> i64\n"
+    "  (let ((i (s/index-of txt key)))\n"
+    "    (if (fx< i 0) -1\n"
+    "      (let ((j (fx+ i (len key))))\n"
+    "        (parse-kb-skip txt j)))))\n"
+    "(def- parse-kb-skip ((txt str) (i i64)) -> i64\n"
+    "  (if (fx>= i (len txt)) -1\n"
+    "    (let ((c (byte txt i)))\n"
+    "      (if (and (fx>= c 48) (fx<= c 57)) (parse-kb-num txt i 0) (parse-kb-skip txt (fx+ i 1))))))\n"
+    "(def- parse-kb-num ((txt str) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i (len txt)) (fx* acc 1024)\n"
+    "    (let ((c (byte txt i)))\n"
+    "      (if (and (fx>= c 48) (fx<= c 57)) (parse-kb-num txt (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) (fx* acc 1024)))))\n"
+    "(def- read-vm-pair () -> (pair i64 i64) !fs-ro\n"
+    "  (let ((st (read-file \"/proc/self/status\")))\n"
+    "    (cons (parse-kb st \"VmRSS:\") (parse-kb st \"VmHWM:\"))))\n"))
+
+;; Shared helper constructing a 64-torn-extent + 1-pending-erase AOSEJ2 lane image + streaming reader callback.
+(def- build-lane-src () -> str
+  (cat
+    "(def- enc-rec ((g ej/EjGeometry) (k i64) (sq i64) (b i64) (a i64) (bv i64)) -> str\n"
+    "  (ej/ej-pad-to (res/ok-val (ej/ej-encode-record (ej/make-ejrecord k sq b a bv \"\"))) (ej/ejgeometry-stride g)))\n"
+    "(def- append-torn ((g ej/EjGeometry) (n i64) (sq i64) (acc str)) -> str\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((blk (fx+ 4 n))\n"
+    "           (p (enc-rec g 5 sq blk 0 1))\n"
+    "           (f (enc-rec g 7 (fx+ sq 1) blk 0 1)))\n"
+    "      (append-torn g (fx- n 1) (fx+ sq 2) (cat acc p f)))))\n"
+    "(def- build-lane ((g ej/EjGeometry)) -> str\n"
+    "  (let* ((snap (ej/ej-pad-to (res/ok-val (ej/ej-encode-fresh-snapshot g 100 0 \"ram-probe-uuid01\")) (ej/ejgeometry-stride g)))\n"
+    "         (r-st (enc-rec g 10 101 0 0 0))\n"
+    "         (r-cf (enc-rec g 11 102 0 0 0))\n"
+    "         (r-ac (enc-rec g 12 103 0 0 0))\n"
+    "         (r-lv (enc-rec g 13 104 0 0 0))\n"
+    "         (r-t64 (append-torn g 64 105 \"\"))\n"
+    "         (r-in (enc-rec g 3 233 4 0 0)))\n"
+    "    (cat snap r-st r-cf r-ac r-lv r-t64 r-in)))\n"
+    "(def- make-pool-reader ((g ej/EjGeometry) (lane str)) -> (fn (i64 i64) (res/Result str str))\n"
+    "  (let* ((poff (ej/ejgeometry-pool-off g))\n"
+    "         (eb (ej/ej-block-bytes g))\n"
+    "         (lsz (fx* (fx/ (ej/ejgeometry-segment-blocks g) 2) eb))\n"
+    "         (seg0-end (fx+ poff (fx* 2 lsz))))\n"
+    "    (lambda ((off i64) (n i64)) -> (res/Result str str)\n"
+    "      (if (or (fx< off poff) (fx>= off seg0-end))\n"
+    "        (res/Ok (s/repeat (bytes-byte 255) n))\n"
+    "        (let* ((rel (fx- off poff))\n"
+    "               (in-lane (if (fx< rel lsz) rel (fx- rel lsz)))\n"
+    "               (llen (len lane)))\n"
+    "          (cond\n"
+    "            ((fx>= in-lane llen) (res/Ok (s/repeat (bytes-byte 255) n)))\n"
+    "            ((fx<= (fx+ in-lane n) llen) (res/Ok (sub lane in-lane (fx+ in-lane n))))\n"
+    "            (t (res/Ok (cat (sub lane in-lane llen) (s/repeat (bytes-byte 255) (fx- (fx+ in-lane n) llen)))))))))))\n"
+    "(def- touch-scratch ((sz i64)) -> i64\n"
+    "  (if (fx<= sz 0) 0\n"
+    "    (let ((buf (s/repeat (bytes-byte 90) sz)))\n"
+    "      (fx+ (len buf) (byte buf (fx- sz 1))))))\n"))
+
+;; Build worst-case 64-torn-extent + 1-pending-erase AOSEJ2 journal pool fixture and measure replay peak RAM.
+(def- journal-probe-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import str :as s)\n"
+    "(import os_hal_flash_ej :as ej)\n"
+    (proc-mem-src)
+    (build-lane-src)
+    "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+    "  (let* ((args (cdr (sys-argv)))\n"
+    "         (mode (car args))\n"
+    "         (extra-mb (if (null (cdr args)) 0 (s/parse-int-strict (car (cdr args)))))\n"
+    "         (is-nand (equal mode \"nand\"))\n"
+    "         ;; T1-Enc NOR: 1,536 blocks * 4 KiB (1 B unit, 4096 units/blk, 4 seg-blks, 16 pool segs, 32 B stride)\n"
+    "         ;; 1 GiB SPI-NAND: 8,000 blocks * 128 KiB (2 KiB unit, 64 units/blk, 6 seg-blks, 16 pool segs, 2 KiB stride)\n"
+    "         (g (if is-nand\n"
+    "              (ej/make-ejgeometry 8000 8192 64 2048 6 16 2048 \"nand-1gib-8000b1\" 0 1073741824 1086324736 8192)\n"
+    "              (ej/make-ejgeometry 1536 1536 4096 1 4 16 32 \"nor-t1enc-1536b1\" 0 6291456 6815744 16384)))\n"
+    "         (lane (build-lane g))\n"
+    "         (rd (make-pool-reader g lane))\n"
+    "         (m-before (read-vm-pair))\n"
+    "         ;; Allocate sensitivity scratch BEFORE replay and hold live AFTER replay to validate simultaneous peak RAM!\n"
+    "         (sbuf (if (fx> extra-mb 0) (s/repeat (bytes-byte 90) (fx* extra-mb 1048576)) \"\"))\n"
+    "         (rep (res/ok-val (ej/ej-replay-pool g 7 1 rd)))\n"
+    "         (tc (ej/ej-torn-count rep))\n"
+    "         (rc (ej/ej-recovery-count rep))\n"
+    "         (mq (res/ok-val (ej/ej-map-query rep 7 (ej/ejreplay-epoch rep))))\n"
+    "         (sc (if (fx> (len sbuf) 0) (fx+ (len sbuf) (byte sbuf (fx- (len sbuf) 1))) 0))\n"
+    "         (m-after (read-vm-pair)))\n"
+    "    (progn\n"
+    "      (print (cat \"RSS_BEFORE=\" (str (car m-before)) \" HWM_BEFORE=\" (str (cdr m-before))\n"
+    "                  \" RSS_AFTER=\" (str (car m-after)) \" HWM_AFTER=\" (str (cdr m-after))\n"
+    "                  \" TORN=\" (str tc) \" REC=\" (str rc) \" MAP_LEN=\" (str (len mq)) \" SCRATCH=\" (str sc)))\n"
+    "      0)))\n"))
+
+;; End-to-end promotion peak RAM probe: replays worst-case 1,536-block NOR or 8,000-block NAND + builds & hashes
+;; complete streaming AOSW1 witness over all logical blocks (covering all 0..N-1 blocks + 64 torn extents + pending).
+(def- promo-probe-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import str :as s)\n"
+    "(import os_hal_flash_ej :as ej)\n"
+    "(import os_fs_flash_hal :as raw)\n"
+    (proc-mem-src)
+    (build-lane-src)
+    "(def- mk-descs ((b i64) (nblks i64) (u i64) (acc (list raw/FlashDesc))) -> (list raw/FlashDesc)\n"
+    "  (if (fx>= b nblks) (reverse acc)\n"
+    "    (let ((cls (cond ((fx= b 4) 1) ((and (fx>= b 5) (fx<= b 68)) 2) (t 4))))\n"
+    "      (mk-descs (fx+ b 1) nblks u (cons (raw/make-flashdesc b cls 0 u) acc)))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs-ro)\n"
+    "  (let* ((args (cdr (sys-argv)))\n"
+    "         (mode (car args))\n"
+    "         (extra-mb (if (null (cdr args)) 0 (s/parse-int-strict (car (cdr args)))))\n"
+    "         (is-nand (equal mode \"nand\"))\n"
+    "         (g (if is-nand\n"
+    "              (ej/make-ejgeometry 8000 8192 64 2048 6 16 2048 \"nand-1gib-8000b1\" 0 1073741824 1086324736 8192)\n"
+    "              (ej/make-ejgeometry 1536 1536 4096 1 4 16 32 \"nor-t1enc-1536b1\" 0 6291456 6815744 16384)))\n"
+    "         (nblks (ej/ejgeometry-blocks g))\n"
+    "         (u (ej/ejgeometry-units g))\n"
+    "         (pu (ej/ejgeometry-unit g))\n"
+    "         (eb (fx* u pu))\n"
+    "         (lane (build-lane g))\n"
+    "         (rd (make-pool-reader g lane))\n"
+    "         (m-before (read-vm-pair))\n"
+    "         (sbuf (if (fx> extra-mb 0) (s/repeat (bytes-byte 90) (fx* extra-mb 1048576)) \"\"))\n"
+    "         (rep (res/ok-val (ej/ej-replay-pool g 7 1 rd)))\n"
+    "         (tc (ej/ej-torn-count rep))\n"
+    "         (rc (ej/ej-recovery-count rep))\n"
+    "         (mq (res/ok-val (ej/ej-map-query rep 7 (ej/ejreplay-epoch rep))))\n"
+    "         (z32 (sha256 \"ram-probe-blk-digest\"))\n"
+    "         (su (fx/ (fx+ 99 pu) pu))\n"
+    "         (stride (fx* pu su))\n"
+    "         (dig (list (raw/make-flashdigest 0 0 stride z32) (raw/make-flashdigest 1 0 stride z32)\n"
+    "                    (raw/make-flashdigest 2 0 eb z32) (raw/make-flashdigest 3 0 eb z32)))\n"
+    "         (descs (cons (raw/make-flashdesc 0 4 su u) (cons (raw/make-flashdesc 1 4 su u) (mk-descs 4 nblks u nil))))\n"
+    "         (slots (list (raw/make-flashslot 1 0 2 0) (raw/make-flashslot 1 1 2 0)))\n"
+    "         (ev (raw/make-flashevidence nblks eb pu (fx/ u su) dig descs slots mq))\n"
+    "         (sem (raw/make-flashsemantic 2 (list (raw/make-flashrow 0 0 1) (raw/make-flashrow 1 0 1)) (res/None) (raw/flash-clean-empty-decision)))\n"
+    "         (pin (raw/make-flashpin 7 (ej/ejreplay-epoch rep) 1 1))\n"
+    "         (w (raw/make-flashwitness pin ev sem))\n"
+    "         (wsz (raw/flash-witness-size ev))\n"
+    "         (wh-r (raw/flash-witness-hash w wsz))\n"
+    "         (wh (if (res/ok-p wh-r) (res/ok-val wh-r) (error (cat \"wh-err: \" (res/err-err wh-r)))))\n"
+    "         (sc (if (fx> (len sbuf) 0) (fx+ (len sbuf) (byte sbuf (fx- (len sbuf) 1))) 0))\n"
+    "         (m-after (read-vm-pair)))\n"
+    "    (progn\n"
+    "      (print (cat \"RSS_BEFORE=\" (str (car m-before)) \" HWM_BEFORE=\" (str (cdr m-before))\n"
+    "                  \" RSS_AFTER=\" (str (car m-after)) \" HWM_AFTER=\" (str (cdr m-after))\n"
+    "                  \" TORN=\" (str tc) \" REC=\" (str rc) \" WITNESS_BYTES=\" (str wsz) \" HASH_LEN=\" (str (len wh)) \" SCRATCH=\" (str sc)))\n"
+    "      0)))\n"))
+
+(def- parse-kv ((out str) (key str)) -> i64
+  (let* ((pat (cat key "=")) (i (s/index-of out pat)))
+    (if (fx< i 0) -1
+      (let* ((rest (sub out (fx+ i (len pat)) (len out)))
+             (tok (car (s/split-ws rest))))
+        (s/parse-int-strict tok)))))
+
+(def- run-probe ((bin str) (mode str) (extra-mb i64)) -> (map str any) (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil (list bin mode (str extra-mb)) ""))
+         (out (at r 1)))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "RAM probe failed (" bin " " mode "): " out " " (at r 2)))
+      (let* ((rb (parse-kv out "RSS_BEFORE"))
+             (hb (parse-kv out "HWM_BEFORE"))
+             (ra (parse-kv out "RSS_AFTER"))
+             (ha (parse-kv out "HWM_AFTER"))
+             (tc (parse-kv out "TORN"))
+             (rc (parse-kv out "REC"))
+             (delta (if (fx> ha hb) (fx- ha hb) 0)))
+        (if (or (not (fx= tc 64)) (not (fx= rc 64)))
+          (error (cat "RAM probe fixture mismatch (expected TORN=64 REC=64, got TORN=" (str tc) " REC=" (str rc) ")"))
+          (map "rss_before_bytes" rb "hwm_before_bytes" hb
+               "rss_after_bytes" ra "hwm_after_bytes" ha
+               "torn_extents" tc "recovery_count" rc
+               "working_peak_delta_bytes" delta))))))
+
+(def- measure-all ((work str)) -> (map str any) (!fs !fs-ro !exec)
+  (let* ((j-src (sh/path-join work "journal_ram_probe.aln"))
+         (j-bin (sh/path-join work "journal_ram_probe"))
+         (p-src (sh/path-join work "promo_ram_probe.aln"))
+         (p-bin (sh/path-join work "promo_ram_probe"))
+         (_ (write-file j-src (journal-probe-src)))
+         (_ (write-file p-src (promo-probe-src)))
+         (cj (sh/exec-timeout 180 nil (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" j-src "--out-elf" j-bin) ""))
+         (cp (sh/exec-timeout 180 nil (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" p-src "--out-elf" p-bin) "")))
+    (cond
+      ((not (fx= (at cj 0) 0)) (error (cat "compile journal_ram_probe failed: " (at cj 1) (at cj 2))))
+      ((not (fx= (at cp 0) 0)) (error (cat "compile promo_ram_probe failed: " (at cp 1) (at cp 2))))
+      (t
+       (let* ((j-nor (run-probe j-bin "nor" 0))
+              (j-nand (run-probe j-bin "nand" 0))
+              (p-nor (run-probe p-bin "nor" 0))
+              (p-nand (run-probe p-bin "nand" 0))
+              ;; Sensitivity self-check: +4 MiB extra scratch MUST strictly increase reported VmHWM!
+              (j-nor-sens (run-probe j-bin "nor" 4))
+              (sens-delta (fx- (get j-nor-sens "hwm_after_bytes") (get j-nor "hwm_after_bytes")))
+              (sens-ok (fx>= sens-delta 3145728)))
+         (map "schema" "aosej2-ram-v1"
+              "scope" "host_native_x64_measurement_only"
+              "fixture_worst_case" "64_torn_extents_1_pending_erase_16_pool_segments"
+              "simflash_backing_isolated" t
+              "sensitivity_probe_4mib_delta_bytes" sens-delta
+              "sensitivity_probe_passed" sens-ok
+              "journal_only_t1_enc_nor_1536blk" j-nor
+              "journal_only_spi_nand_1gib_8000blk" j-nand
+              "promotion_e2e_t1_enc_nor_1536blk" p-nor
+              "promotion_e2e_spi_nand_1gib_8000blk" p-nand))))))
+
+(def- pos-num-p ((x any)) -> bool (and (numberp x) (> x 0)))
+
+(def- valid-ram-rec-p ((m any)) -> bool
+  (and (mapp m)
+       (equal (get-or m "schema" "") "aosej2-ram-v1")
+       (equal (get-or m "scope" "") "host_native_x64_measurement_only")
+       (let ((sp (get-or m "sensitivity_probe_passed" nil))) (or (eq sp t) (json/json-true-p sp)))
+       (mapp (get-or m "journal_only_t1_enc_nor_1536blk" nil))
+       (mapp (get-or m "journal_only_spi_nand_1gib_8000blk" nil))
+       (mapp (get-or m "promotion_e2e_t1_enc_nor_1536blk" nil))
+       (mapp (get-or m "promotion_e2e_spi_nand_1gib_8000blk" nil))
+       (pos-num-p (get (get m "journal_only_t1_enc_nor_1536blk") "hwm_after_bytes"))
+       (pos-num-p (get (get m "journal_only_spi_nand_1gib_8000blk") "hwm_after_bytes"))
+       (pos-num-p (get (get m "promotion_e2e_t1_enc_nor_1536blk") "hwm_after_bytes"))
+       (pos-num-p (get (get m "promotion_e2e_spi_nand_1gib_8000blk") "hwm_after_bytes"))))
+
+;; Splice ,"flash_journal_ram":<rec-json> right before the final '}' of alienhal_results.json
+;; so existing key ordering expected by alienhal_bench.aln --check is preserved byte-for-byte.
+(def- splice-ram-field ((raw str) (rec-json str)) -> str
+  (let* ((trimmed (s/trim raw))
+         (marker ",\"flash_journal_ram\":")
+         (idx (s/index-of trimmed marker))
+         (base (if (fx>= idx 0) (sub trimmed 0 idx) (sub trimmed 0 (fx- (len trimmed) 1)))))
+    (cat base marker rec-json "}\n")))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (res-path "bench/alien_os/alienhal_results.json"))
+    (cond
+      ((member "--write" args)
+       (sh/with-temp-dir "alienfs_hw_ram" (lambda ((work str)) -> i64
+         (let* ((rec (measure-all work))
+                (raw (read-file res-path))
+                (upd-txt (splice-ram-field raw (json/stringify rec)))
+                (chk-p (json/parse upd-txt)))
+           (if (or (not (valid-ram-rec-p rec)) (not (and (car chk-p) (mapp (cdr chk-p)))))
+             (progn (print-err "[FAIL] RAM probe produced invalid or failed sensitivity record") 1)
+             (progn
+               (write-file res-path upd-txt)
+               (print (cat "[PASS] recorded host-native -O2 flash_journal_ram in " res-path
+                           " (nor_j_hwm=" (str (get (get rec "journal_only_t1_enc_nor_1536blk") "hwm_after_bytes"))
+                           "B nand_j_hwm=" (str (get (get rec "journal_only_spi_nand_1gib_8000blk") "hwm_after_bytes"))
+                           "B nor_p_hwm=" (str (get (get rec "promotion_e2e_t1_enc_nor_1536blk") "hwm_after_bytes"))
+                           "B nand_p_hwm=" (str (get (get rec "promotion_e2e_spi_nand_1gib_8000blk") "hwm_after_bytes"))
+                           "B sens_delta=" (str (get rec "sensitivity_probe_4mib_delta_bytes")) "B)"))
+               0))))))
+      ((member "--check" args)
+       (sh/with-temp-dir "alienfs_hw_ram_chk" (lambda ((work str)) -> i64
+         (let* ((cur-p (json/parse (read-file res-path)))
+                (cur (if (and (car cur-p) (mapp (cdr cur-p))) (cdr cur-p) (map)))
+                (stored (get-or cur "flash_journal_ram" nil))
+                (live (measure-all work)))
+           (if (and (valid-ram-rec-p stored) (valid-ram-rec-p live))
+             (progn
+               (print (cat "[PASS] flash_journal_ram verified (host_native_x64_measurement_only, sensitivity +"
+                           (str (get live "sensitivity_probe_4mib_delta_bytes")) "B)"))
+               0)
+             (progn (print-err "[FAIL] flash_journal_ram missing, invalid, or sensitivity probe failed") 1))))))
+      (t
+       (sh/with-temp-dir "alienfs_hw_ram_run" (lambda ((work str)) -> i64
+         (let ((rec (measure-all work)))
+           (progn (print (json/stringify rec)) (if (valid-ram-rec-p rec) 0 1)))))))))

@@ -3,6 +3,7 @@
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
+(import json :as json)
 (import crypto :as c)
 (import crypto_safe :as cs)
 (import os_boot_codec :as bc)
@@ -1200,43 +1201,311 @@
       (cons "R3-N L1: zero-length direct ej-exec-write on halted executor returns ERR_FLASH_RO"
         (and (res/err-p (cdr r-zw)) (equal (ej/ejoperr-token (res/err-err (cdr r-zw))) "ERR_FLASH_RO")))) 0)))
 
-;; Local simulator conformance never substitutes for release evidence; every --require-* gate fails closed.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
-  (let ((f (fx+ (compile-adapter)
-             (fx+ (r3-wear-and-zero-tests)
-               (fx+ (record-tests)
-               (fx+ (replay-tests nil)
-                 (fx+ (replay-tests t)
-                   (fx+ (witness-tests)
-                     (fx+ (aosk-tests)
-                       (fx+ (failure-tests)
-                         (fx+ (writable-executor-tests nil)
-                           (fx+ (writable-executor-tests t)
-                             (fx+ (provisioning-cut-tests)
-                               (fx+ (promotion-tests nil)
-                                 (fx+ (promotion-tests t)
-                                   (fx+ (genesis-tests nil)
-                                     (fx+ (genesis-tests t)
-                                       (fx+ (anchor-tests)
-                                         (fx+ (reclaim-tests)
-                                           (fx+ (evidence-tests nil)
-                                             (fx+ (evidence-tests t)
-                                               (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))
-        (args (sys-argv)))
+;; ---------------------------------------------------------------------------
+;; Approved v4.13 Runtime Regressions, Transitive D2 Manifest & Two-Layer Gates
+;; ---------------------------------------------------------------------------
+
+;; Externally pinned canonical SHA-256 of bench/verify/os/flash_journal_d2_manifest.json
+;; (derived mechanically from complete transitive import closure + docs normative body + Lean + tools).
+(def- D2-MANIFEST-PINNED-SHA256 () -> str
+  "37e9ea6d0b4b0eff1e94f5b02af10af9eaa80c027b11807457df9c20d1ffa864")
+
+;; Exercise all Approved v4.13 runtime guards: disjoint SiliconQualAuth vs SimFlashAuth, floor-scoped
+;; two-phase revocation_update_fence + single nv_revocation_owner + registration inheritance + doorbell
+;; Root-23/parent commitment projection, whole-write pre-rotation key-block permit + op=4 INTENT binding,
+;; device_failed_segs preservation on pre-submission veto, Phase-2 post-state retired union, Step-4
+;; below-floor precedence over ERR_STALE, and device-scoped fs-quiesce fence.
+(def- v413-runtime-tests () -> i64 !io
+  (let* ((sim-tok (ej/make-simflashauth "sim-only"))
+         (fl0 (ej/ej-rev-floor-new 5))
+         (reg0 (ej/ej-phys-register-executor fl0 1 "brd-a" "nor-w25q" 10))
+         (reg-other (ej/ej-phys-register-executor fl0 9 "brd-other" "nor-w25q" 10))
+         (cert-ok (ej/make-siliconqualcert "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" 100 500 5 "prod-root-v1" t))
+         (cert-dev (ej/make-siliconqualcert "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" 100 500 5 "dev-signer" t))
+         (cert-sim (ej/make-siliconqualcert "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" 100 500 5 "sim-signer" t))
+         (cert-old-rel (ej/make-siliconqualcert "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-old" 100 500 5 "prod-root-v1" t))
+         (cert-sub-brd (ej/make-siliconqualcert "brd-other" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" 100 500 5 "prod-root-v1" t))
+         (cert-exp (ej/make-siliconqualcert "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" 100 200 5 "prod-root-v1" t))
+         (auth-r (ej/ej-mint-silicon-qual-auth cert-ok "prod-root-v1" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl0 10))
+         (auth-ok (res/ok-val auth-r))
+         ;; Single-owner two-phase revocation fence + overlapping updater + indeterminate hold + replacement registration
+         (fl-f1 (res/ok-val (ej/ej-rev-floor-begin-update fl0 101)))
+         (fl-overlap (ej/ej-rev-floor-begin-update fl-f1 202))
+         (reg-join (ej/ej-phys-register-executor fl-f1 2 "brd-a" "nor-w25q" 10))
+         (db-join-veto (ej/ej-phys-doorbell-check reg-join fl-f1 auth-ok 10 t 200 250 nil nil nil nil))
+         (fl-indet (res/ok-val (ej/ej-rev-floor-indeterminate-hold fl-f1 101)))
+         (fl-still-fenced (ej/ej-rev-floor-begin-update fl-indet 202))
+         (fl-res (res/ok-val (ej/ej-rev-floor-resolve-readback fl-indet 101 6)))
+         (cert-e6 (ej/make-siliconqualcert "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" 100 500 6 "prod-root-v1" t))
+         (auth-e6 (res/ok-val (ej/ej-mint-silicon-qual-auth cert-e6 "prod-root-v1" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl-res 10)))
+         (db-join-unblocked (ej/ej-phys-doorbell-check reg-join fl-res auth-e6 10 t 200 250 nil nil nil nil))
+         (db-wrong-brd (ej/ej-phys-doorbell-check reg-other fl0 auth-ok 10 t 200 250 nil nil nil nil))
+         ;; Doorbell outcomes: absent auth (post-Layer-1 physical FORMAT), first-doorbell AOSB-only Step-C clean veto,
+         ;; lost-completion PROG jrec_maybe_durable=t -> INDETERMINATE, post-Step-3 WIPE_DEK -> COMMITTED-REPAIR
+         (db-no-auth (ej/ej-phys-doorbell-check reg0 fl0 nil 10 t 200 250 nil nil nil nil))
+         (db-first-veto (ej/ej-phys-doorbell-check reg0 fl-res auth-ok 10 t 200 250 nil nil nil nil))
+         (db-lost-prog (ej/ej-phys-doorbell-check reg0 fl-res auth-ok 10 t 200 250 t nil nil nil))
+         (db-wipe-step4 (ej/ej-phys-doorbell-check reg0 fl-res auth-ok 10 t 200 250 t t nil t))
+         (db-live-ok (ej/ej-phys-doorbell-check reg0 fl0 auth-ok 10 t 200 250 nil nil nil nil))
+         ;; device_failed_segs: confirmed media failure inserts, verified pre-submission floor_lock veto leaves unchanged
+         (df0 (map))
+         (df-veto (ej/ej-dev-fail-record df0 3 (ej/doorbelloutcome-media-fail db-first-veto)))
+         (df-media (ej/ej-dev-fail-record df-veto 3 t))
+         ;; Phase-2 idempotent post-state retired union (pre={2}, prior={2,0} incl active-append 0, step12={}, step3={})
+         (pre-r (put (map) 2 t))
+         (prior-df (put (put (map) 2 t) 0 t))
+         (post-ok (put (put (map) 0 t) 2 t))
+         (post-extra (put (put (put (map) 0 t) 2 t) 3 t))
+         ;; Device-scoped fs-quiesce fence
+         (qf (ej/ej-quiesce-fence-latch "dev-nor-0" 10)))
+    (checks "v4.13 runtime guards" (list
+      (cons "SimFlashAuth tag distinct and SiliconQualAuth mints on valid prod cert" (and (equal (ej/simflashauth-tag sim-tok) "sim-only") (res/ok-p auth-r)))
+      (cons "dev-signer and sim-signer certificates rejected ERR_KIND"
+        (and (equal (ej/ej-mint-silicon-qual-auth cert-dev "dev-signer" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl0 10) (res/Err "ERR_KIND"))
+             (equal (ej/ej-mint-silicon-qual-auth cert-sim "sim-signer" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl0 10) (res/Err "ERR_KIND"))))
+      (cons "stale release digest, substituted board, expired clock, and missing clock rejected ERR_KIND"
+        (and (res/err-p (ej/ej-mint-silicon-qual-auth cert-old-rel "prod-root-v1" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl0 10))
+             (res/err-p (ej/ej-mint-silicon-qual-auth cert-sub-brd "prod-root-v1" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl0 10))
+             (res/err-p (ej/ej-mint-silicon-qual-auth cert-exp "prod-root-v1" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" t 200 250 fl0 10))
+             (res/err-p (ej/ej-mint-silicon-qual-auth cert-ok "prod-root-v1" "brd-a" "nor-w25q" "geom-dig-1" 44 "rel-dig-v413" nil 200 250 fl0 10))))
+      (cons "single nv_revocation_owner rejects overlapping updater and holds indeterminate fence until readback"
+        (and (res/err-p fl-overlap) (res/err-p fl-still-fenced) (not (ej/revocationfloor-fenced fl-res)) (fx= (ej/revocationfloor-epoch fl-res) 6)))
+      (cons "replacement executor registration respects live revocation fence, unblocks at e6, and rejects wrong-board auth"
+        (and (not (ej/doorbelloutcome-ok db-join-veto))
+             (equal (ej/doorbelloutcome-cmd-err db-join-veto) "ERR_KIND") (not (ej/doorbelloutcome-mutated db-join-veto))
+             (ej/doorbelloutcome-ok db-join-unblocked) (not (ej/doorbelloutcome-ok db-wrong-brd))))
+      (cons "absent SiliconQualAuth (post-Layer-1 physical FORMAT) refused ERR_KIND with zero mutations"
+        (and (not (ej/doorbelloutcome-ok db-no-auth)) (equal (ej/doorbelloutcome-cmd-err db-no-auth) "ERR_KIND") (not (ej/doorbelloutcome-mutated db-no-auth))))
+      (cons "first-doorbell veto (AOSB-only Step-C, zero milestones) -> NOT-ISSUED / FS-OUTCOME-ERR-CLEAN"
+        (and (not (ej/doorbelloutcome-ok db-first-veto)) (not (ej/doorbelloutcome-hal-indet db-first-veto))
+             (fx= (ej/doorbelloutcome-fs-outcome db-first-veto) 1)))
+      (cons "lost-completion PROG veto (jrec_maybe_durable=1) -> sticky INDETERMINATE"
+        (and (not (ej/doorbelloutcome-ok db-lost-prog)) (ej/doorbelloutcome-hal-indet db-lost-prog)
+             (fx= (ej/doorbelloutcome-fs-outcome db-lost-prog) 2)))
+      (cons "post-Step-3 WIPE_DEK Step-4 doorbell veto -> FS-OUTCOME-COMMITTED-REPAIR (3)"
+        (and (not (ej/doorbelloutcome-ok db-wipe-step4)) (ej/doorbelloutcome-hal-indet db-wipe-step4)
+             (fx= (ej/doorbelloutcome-fs-outcome db-wipe-step4) 3)))
+      (cons "valid SiliconQualAuth with unfenced floor passes doorbell" (and (ej/doorbelloutcome-ok db-live-ok) (ej/doorbelloutcome-mutated db-live-ok)))
+      (cons "floor_lock veto leaves device_failed_segs unchanged while confirmed media failure inserts"
+        (and (fx= (len (map-keys df-veto)) 0) (has df-media 3)))
+      (cons "whole-write pre-rotation key-block permit: cross-block 1..2 FRESH refused ERR_KIND; post-DONE permitted; op=4 INTENT bound"
+        (and (equal (ej/ej-key-write-preflight-ok-p 4096 8192 4096 nil t nil) (res/Err "ERR_KIND"))
+             (equal (ej/ej-key-write-preflight-ok-p 8192 4096 4096 nil t t) (res/Err "ERR_KIND"))
+             (equal (ej/ej-key-write-preflight-ok-p 8192 4096 4096 nil nil nil) (res/Err "ERR_KIND"))
+             (equal (ej/ej-key-write-preflight-ok-p 8192 4096 4096 nil nil t) (res/Ok t))
+             (equal (ej/ej-key-write-preflight-ok-p 8192 4096 4096 t t nil) (res/Ok t))
+             (equal (ej/ej-key-write-preflight-ok-p 16384 4096 4096 nil t nil) (res/Ok t))
+             (ej/ej-key-op4-ok-p 2 2 t) (not (ej/ej-key-op4-ok-p 2 3 t)) (not (ej/ej-key-op4-ok-p 2 2 nil))))
+      (cons "Phase-2 idempotent post-state retired union accepts active-append+retry and rejects unexplained extra retirement & <4 floor"
+        (and (ej/ej-phase2-retired-ok-p 6 pre-r prior-df (map) (map) post-ok)
+             (not (ej/ej-phase2-retired-ok-p 6 pre-r prior-df (map) (map) post-extra))
+             (not (ej/ej-phase2-retired-ok-p 5 pre-r prior-df (map) (map) post-ok))))
+      (cons "combined Step-3 below-floor + Step-4 attach-gen change yields ERR_RO precedence"
+        (and (equal (ej/ej-step4-below-floor-code t t) "ERR_RO") (equal (ej/ej-step4-below-floor-code nil t) "ERR_STALE")))
+      (cons "device-scoped fs-quiesce fence blocks replacement reattach until verified drain/reset"
+        (and (not (ej/ej-quiesce-can-attach-p qf "dev-nor-0" nil)) (ej/ej-quiesce-can-attach-p qf "dev-nor-0" t)))) 0)))
+
+;; Mechanically compute the transitive import closure of a list of lib/<mod>.aln entry points.
+(def- scan-imports-forms ((fs any) (acc (list str))) -> (list str)
+  (cond
+    ((null fs) acc)
+    ((not (pairp (car fs))) (scan-imports-forms (cdr fs) acc))
+    ((and (symbolp (car (car fs))) (equal (str (car (car fs))) "import") (pairp (cdr (car fs))))
+     (scan-imports-forms (cdr fs) (cons (str (car (cdr (car fs)))) acc)))
+    ((and (symbolp (car (car fs))) (equal (str (car (car fs))) "module") (pairp (cdr (car fs))))
+     (scan-imports-forms (cdr fs) (scan-imports-forms (cdr (cdr (car fs))) acc)))
+    (t (scan-imports-forms (cdr fs) acc))))
+
+(def- mod-to-lib-path ((m str)) -> str
+  (cat "lib/" (s/replace-all m "." "/") ".aln"))
+
+(def- closure-bfs ((q (list str)) (vis (map str bool))) -> (list str) !fs-ro
+  (if (null q) (s/sort-strings (map-keys vis))
+    (let ((p (car q)))
+      (cond
+        ((has vis p) (closure-bfs (cdr q) vis))
+        ((not (sh/file-p p)) (error (cat "D2 manifest closure missing imported module: " p)))
+        (t (let* ((imps (scan-imports-forms (parse-lisp (read-file p)) nil))
+                  (next (map-mod-paths imps nil)))
+             (closure-bfs (append (cdr q) next) (put vis p t))))))))
+
+(def- map-mod-paths ((ms (list str)) (acc (list str))) -> (list str)
+  (if (null ms) acc (map-mod-paths (cdr ms) (cons (mod-to-lib-path (car ms)) acc))))
+
+;; Complete normative body of docs/ALIEN-FS-HW-STORAGE-DESIGN.md after the status paragraph (line 3),
+;; covering the intro paragraph and all Sections 1..4 while avoiding status-line self-hash circularity.
+(def- normative-design-body ((raw str)) -> str
+  (let* ((st (s/index-of raw "**Status:"))
+         (e1 (if (fx< st 0) -1 (s/index-of (sub raw st (len raw)) "\n\n"))))
+    (if (fx< e1 0) raw (sub raw (fx+ st (fx+ e1 2)) (len raw)))))
+
+;; Normalize ONLY the 64-hex literal inside D2-MANIFEST-PINNED-SHA256 so the runner's entire gate/test
+;; logic is covered by the D2 manifest without creating a circular self-hash.
+(def- normalized-runner-bytes () -> str !fs-ro
+  (let ((raw (read-file "tests/run_alienfs_hw_storage_test.aln"))
+        (pin (D2-MANIFEST-PINNED-SHA256)))
+    (s/replace-all raw (cat "\"" pin "\"") "\"<PINNED_D2_MANIFEST_SHA256>\"")))
+
+(def- hash-files-map ((ps (list str)) (m (map str str))) -> (map str str) !fs-ro
+  (if (null ps) m
+    (let ((p (car ps)))
+      (hash-files-map (cdr ps) (put m p (s/bytes-to-hex (sha256 (read-file p))))))))
+
+(def- build-d2-manifest-json () -> str !fs-ro
+  (let* ((trans-mods (closure-bfs
+                       (list "lib/os_fs_flash_hal.aln" "lib/os_hal_flash_ej.aln" "lib/os_keystore.aln"
+                             "lib/os_hal_core.aln" "lib/os_hal_spinor.aln" "lib/os_hal_spinand.aln"
+                             "lib/os_hal_sim_flash.aln" "lib/os_fs_wire.aln" "lib/os_fs_log.aln"
+                             "lib/os_fs_store.aln" "lib/os_fs_crypto.aln" "lib/os_fs_crypto_aosk.aln"
+                             "lib/os_access_profiles.aln") (map)))
+         (extra (list "docs/ALIEN-OS-HW-HAL-FLASH-JOURNAL-DESIGN.md"
+                      "docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md"
+                      "bench/verify/AlienPrelude.lean"
+                      "bench/verify/os/OsDevAccessExtracted.lean"
+                      "bench/verify/os/OsDevAccessSafety.lean"
+                      "bench/verify/os/OsFsFlashJournalSafety.lean"
+                      "bench/verify/run_verify.aln"
+                      "bench/verify/os/run_flash_journal_model_check.aln"
+                      "bench/verify/os/flash_journal_model_evidence.json"
+                      "bench/alien_os/alienfs_hw_storage_ram.aln"))
+         (all-files (s/sort-strings (append trans-mods extra)))
+         (fmap (put (hash-files-map all-files (map))
+                    "tests/run_alienfs_hw_storage_test.aln#normalized"
+                    (s/bytes-to-hex (sha256 (normalized-runner-bytes)))))
+         (norm-dig (s/bytes-to-hex (sha256 (normative-design-body (read-file "docs/ALIEN-FS-HW-STORAGE-DESIGN.md")))))
+         (doc (map "schema" "aosej2-d2-ratification-manifest-v1"
+                   "design_normative_body_sha256" norm-dig
+                   "transitive_module_count" (len trans-mods)
+                   "file_count" (fx+ (len all-files) 1)
+                   "files" fmap)))
+    (cat (json/stringify doc) "\n")))
+
+;; Verify all four software-certifiable --require-flash sub-gates live (manifest FIRST before covered tools!).
+(def- run-require-flash () -> bool (!io !fs-ro !exec)
+  (let* ((man-path "bench/verify/os/flash_journal_d2_manifest.json")
+         (live-man (build-d2-manifest-json))
+         (disk-man (if (sh/file-p man-path) (read-file man-path) ""))
+         (man-dig (s/bytes-to-hex (sha256 live-man)))
+         (ok-man (and (equal disk-man live-man) (equal man-dig (D2-MANIFEST-PINNED-SHA256))))
+         (_ (if ok-man (print (cat "[PASS] --require-flash D2 transitive manifest verified (sha256=" man-dig ")"))
+              (print-err (cat "[FAIL] --require-flash D2 manifest drift (live=" man-dig " pinned=" (D2-MANIFEST-PINNED-SHA256) ")"))))
+         (r-lean (sh/exec-timeout 180 nil (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln"
+                                                "--verify-acr-file" "bench/verify/os/OsFsFlashJournalSafety.lean") ""))
+         (ok-lean (fx= (at r-lean 0) 0))
+         (_ (if ok-lean (print (s/trim (at r-lean 1)))
+              (print-err (cat "[FAIL] --require-flash Lean proof: " (at r-lean 1) (at r-lean 2)))))
+         (r-mc (sh/exec-timeout 180 nil (list "build/alien-run" "--lib-dir" "lib"
+                                              "bench/verify/os/run_flash_journal_model_check.aln" "--check") ""))
+         (ok-mc (fx= (at r-mc 0) 0))
+         (_ (if ok-mc (print (s/trim (at r-mc 1)))
+              (print-err (cat "[FAIL] --require-flash model check: " (at r-mc 1) (at r-mc 2)))))
+         (r-ram (sh/exec-timeout 240 nil (list "build/alien-run" "--lib-dir" "lib"
+                                               "bench/alien_os/alienfs_hw_storage_ram.aln" "--check") ""))
+         (ok-ram (fx= (at r-ram 0) 0))
+         (_ (if ok-ram (print (s/trim (at r-ram 1)))
+              (print-err (cat "[FAIL] --require-flash linked peak RAM: " (at r-ram 1) (at r-ram 2))))))
+    (and ok-man ok-lean ok-mc ok-ram)))
+
+;; Verify --require-kvm: live 4-vCPU x86-64 Capstone Ring-3 AlienFS service + 24/24 strict MIR + qemu-aarch64 leaf parity.
+(def- run-require-kvm () -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 1200 nil (list "build/alien-run" "--lib-dir" "lib"
+                                            "tests/run_os_capstone_test.aln" "--require-kvm" "--afs-only") ""))
+         (ok (fx= (at r 0) 0)))
+    (progn
+      (print (s/trim (at r 1)))
+      (if ok t (progn (print-err (cat "[FAIL] --require-kvm Capstone AlienFS service gate failed:\n" (at r 2))) nil)))))
+
+;; Verify --require-footprint: freestanding x86_64-none + aarch64-none ELF audit + Layer-1 T0 4-root leaf + source fence.
+(def- run-require-footprint () -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 240 nil (list "build/alien-run" "--lib-dir" "lib"
+                                           "tests/run_alienfs_footprint_test.aln" "--base-ref" "origin/main") ""))
+         (ok (fx= (at r 0) 0)))
+    (progn
+      (print (s/trim (at r 1)))
+      (if ok t (progn (print-err (cat "[FAIL] --require-footprint gate failed:\n" (at r 2))) nil)))))
+
+;; Strict closed flag validator: rejects any unknown/misspelled flag before running tests (exit 2).
+(def- unknown-flags ((args (list str)) (allowed (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((not (null (member (car args) allowed))) (unknown-flags (cdr args) allowed acc))
+    (t (unknown-flags (cdr args) allowed (cons (car args) acc)))))
+
+;; Execute local conformance, strict-type adapter check, v4.13 runtime guards, and strict two-layer gates.
+(def xa-cli-main () -> i64 (!fs-ro !fs-rw !exec !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (allowed (list "--require-flash" "--require-kvm" "--require-footprint"
+                        "--require-silicon-qual" "--require-baremetal-qemu" "--write-manifest"))
+         (bad (unknown-flags args allowed nil))
+         (wm (not (null (member "--write-manifest" args))))
+         (req-fl (not (null (member "--require-flash" args))))
+         (req-kvm (not (null (member "--require-kvm" args))))
+         (req-fp (not (null (member "--require-footprint" args))))
+         (req-sil (not (null (member "--require-silicon-qual" args))))
+         (req-qemu (not (null (member "--require-baremetal-qemu" args)))))
     (cond
-      ((fx> f 0) (progn (print-err (cat "[FAIL] hardware storage: " (str f) " assertions")) 1))
-      ((or (member "--require-flash" args) (member "--require-kvm" args) (member "--require-footprint" args))
+      ((not (null bad))
        (progn
-         (if (member "--require-flash" args)
-           (print-err "[FAIL] --require-flash: restart-closure proof, exhaustive v2.6 model result, D2 ratification, signed part qualification and RAM reports are absent") nil)
-         (if (member "--require-kvm" args)
-           (print-err "[FAIL] --require-kvm: the Capstone filesystem service gate (real KVM guest, strict MIR and parity) is not part of this suite") nil)
-         (if (member "--require-footprint" args)
-           (print-err "[FAIL] --require-footprint: exact-ELF freestanding execution, audits and manifests are not part of this suite") nil)
-         1))
-      (t (progn
-           (print "[SKIP] flash release evidence: restart-closure proof, model check, D2 ratification, signed qualification and RAM reports absent")
-           (print "[SKIP] Capstone filesystem service gate: not part of this local suite")
-           (print "[SKIP] freestanding footprint gate: not part of this local suite")
-           (print "[PASSED-WITH-SKIPS] hardware storage: offline conformance and simulated writable NOR/NAND lifecycle (3 skipped)")
-           0)))))
+         (print-err (cat "[FAIL] unknown flag(s): " (string-join bad " ")
+                         " (allowed: " (string-join allowed " ") ")"))
+         2))
+      ((and wm (or req-fl req-kvm req-fp req-sil req-qemu))
+       (progn
+         (print-err "[FAIL] --write-manifest cannot be combined with any --require-* gate flag")
+         2))
+      (wm
+       (let* ((txt (build-d2-manifest-json))
+              (dig (s/bytes-to-hex (sha256 txt))))
+         (progn
+           (write-file "bench/verify/os/flash_journal_d2_manifest.json" txt)
+           (print (cat "[PASS] wrote bench/verify/os/flash_journal_d2_manifest.json (sha256=" dig ")"))
+           0)))
+      (t
+       (let ((f (fx+ (compile-adapter)
+                  (fx+ (r3-wear-and-zero-tests)
+                    (fx+ (v413-runtime-tests)
+                      (fx+ (record-tests)
+                        (fx+ (replay-tests nil)
+                          (fx+ (replay-tests t)
+                            (fx+ (witness-tests)
+                              (fx+ (aosk-tests)
+                                (fx+ (failure-tests)
+                                  (fx+ (writable-executor-tests nil)
+                                    (fx+ (writable-executor-tests t)
+                                      (fx+ (provisioning-cut-tests)
+                                        (fx+ (promotion-tests nil)
+                                          (fx+ (promotion-tests t)
+                                            (fx+ (genesis-tests nil)
+                                              (fx+ (genesis-tests t)
+                                                (fx+ (anchor-tests)
+                                                  (fx+ (reclaim-tests)
+                                                    (fx+ (evidence-tests nil)
+                                                      (fx+ (evidence-tests t)
+                                                        (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))))
+         (cond
+           ((fx> f 0) (progn (print-err (cat "[FAIL] hardware storage: " (str f) " assertions")) 1))
+           ((or req-fl req-kvm req-fp req-sil req-qemu)
+            (let* ((ok-fl (if req-fl (run-require-flash) t))
+                   (ok-kvm (if req-kvm (run-require-kvm) t))
+                   (ok-fp (if req-fp (run-require-footprint) t))
+                   (ok-sil (if req-sil
+                             (progn (print-err "[FAIL] --require-silicon-qual: signed AOSH1-SILQUAL1 physical SPI-NOR/NAND silicon bench qualification certificate absent (physical flash remains strictly read-only)") nil)
+                             t))
+                   (ok-qemu (if req-qemu
+                              (progn (print-err "[FAIL] --require-baremetal-qemu: qemu-system-x86_64 / qemu-system-aarch64 and full 4-profile TCG exact-ELF execution evidence absent") nil)
+                              t)))
+              (if (and ok-fl ok-kvm ok-fp ok-sil ok-qemu)
+                (progn
+                  (if (and req-fl req-kvm req-fp)
+                    (print "[PASS] hardware storage Layer-1 software-certification release gate (flash Lean/BFS/D2/RAM + live 4-vCPU KVM Capstone AFS + freestanding x86_64-none/aarch64-none T0 ELF OK; physical silicon qualification and bare-metal QEMU TCG system execution remain gated by --require-silicon-qual and --require-baremetal-qemu)")
+                    (print (cat "[PASS] hardware storage requested gate subset passed (flash=" (if req-fl "req" "skip")
+                                " kvm=" (if req-kvm "req" "skip") " footprint=" (if req-fp "req" "skip") ")")))
+                  0)
+                1)))
+           (t
+            (progn
+              (print "[SKIP] flash release gate: pass --require-flash to run Lean EJ1..EJ8, exhaustive BFS, D2 manifest & peak RAM")
+              (print "[SKIP] Capstone filesystem service gate: pass --require-kvm to run live 4-vCPU KVM AFS suite")
+              (print "[SKIP] freestanding footprint gate: pass --require-footprint to run x86_64-none/aarch64-none T0 ELF audit")
+              (print "[PASSED-WITH-SKIPS] hardware storage: offline conformance, v4.13 runtime guards and simulated writable NOR/NAND lifecycle (3 skipped)")
+              0))))))))
