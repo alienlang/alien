@@ -96,19 +96,20 @@ static int load_elf64(const char *path, uint8_t *ram, uint64_t *entry_out) {
 
 static int setup_long_mode(int kvm_fd, int vcpu_fd, uint8_t *ram, uint64_t entry_rip) {
     uint64_t cr4_hardening = 0ull;
-    struct {
+    union {
         struct kvm_cpuid2 hdr;
-        struct kvm_cpuid_entry2 entries[256];
+        uint8_t raw[sizeof(struct kvm_cpuid2) + 256u * sizeof(struct kvm_cpuid_entry2)];
     } cpuid;
     memset(&cpuid, 0, sizeof cpuid);
     cpuid.hdr.nent = 256u;
     if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, &cpuid.hdr) == 0) {
         if (ioctl(vcpu_fd, KVM_SET_CPUID2, &cpuid.hdr) != 0) return -1;
-        for (uint32_t i = 0; i < cpuid.hdr.nent; ++i) {
-            if (cpuid.entries[i].function == 7u && cpuid.entries[i].index == 0u) {
-                if (cpuid.entries[i].ebx & (1u << 7))  cr4_hardening |= (1ull << 20);
-                if (cpuid.entries[i].ebx & (1u << 20)) cr4_hardening |= (1ull << 21);
-                if (cpuid.entries[i].ecx & (1u << 2))  cr4_hardening |= (1ull << 11);
+        uint32_t nent = (cpuid.hdr.nent < 256u) ? cpuid.hdr.nent : 256u;
+        for (uint32_t i = 0; i < nent; ++i) {
+            if (cpuid.hdr.entries[i].function == 7u && cpuid.hdr.entries[i].index == 0u) {
+                if (cpuid.hdr.entries[i].ebx & (1u << 7))  cr4_hardening |= (1ull << 20);
+                if (cpuid.hdr.entries[i].ebx & (1u << 20)) cr4_hardening |= (1ull << 21);
+                if (cpuid.hdr.entries[i].ecx & (1u << 2))  cr4_hardening |= (1ull << 11);
             }
         }
     }
@@ -528,19 +529,23 @@ int main(int argc, char **argv) {
             }
             continue;
         } else if (run->exit_reason == KVM_EXIT_IO) {
+            size_t io_bytes = (size_t)run->io.size * (size_t)run->io.count;
+            if (run->io.data_offset >= (uint64_t)run_sz ||
+                io_bytes > (size_t)run_sz - (size_t)run->io.data_offset) {
+                rc = 1; break;
+            }
             uint8_t *p = (uint8_t *)run + run->io.data_offset;
             if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_COM1_PORT && run->io.size == 1) {
                 if (!is.enabled) {
                     for (uint32_t i = 0; i < run->io.count; ++i) putchar((int)p[i]);
                     fflush(stdout);
                 }
-            } else if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_SHUTDOWN_PORT && run->io.size == 2) {
+            } else if (run->io.direction == KVM_EXIT_IO_OUT && run->io.port == DHW_SHUTDOWN_PORT &&
+                       run->io.size == 2 && run->io.count >= 1u) {
                 uint16_t v = 0; memcpy(&v, p, 2);
                 if (v == DHW_SHUTDOWN_VAL) shutdown_ok = 1;
             } else if (run->io.direction == KVM_EXIT_IO_IN) {
-                size_t io_bytes = (size_t)run->io.size * (size_t)run->io.count;
-                if (run->io.data_offset < (uint64_t)run_sz && io_bytes <= (size_t)run_sz - (size_t)run->io.data_offset)
-                    memset(p, 0, io_bytes);
+                memset(p, 0, io_bytes);
             }
         } else if (run->exit_reason == KVM_EXIT_MMIO) {
             if (run->mmio.len != 4u) { rc = 1; break; }

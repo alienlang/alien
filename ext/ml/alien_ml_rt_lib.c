@@ -4717,7 +4717,11 @@ static CUresult st_cp_d2h(void *d, CUdeviceptr s, size_t n, CUstream st) {
     return 0;
 }
 static CUresult st_cp_sync(CUstream s) { (void)s; return 0; }
-static CUresult st_cp_reg(void *p, size_t n, unsigned f) { (void)p; (void)n; (void)f; return 0; }
+static int g_st_cp_reg_fail;
+static CUresult st_cp_reg(void *p, size_t n, unsigned f) {
+    (void)p; (void)n; (void)f;
+    return g_st_cp_reg_fail ? (CUresult)2 : (CUresult)0;
+}
 static CUresult st_cp_unreg(void *p) { (void)p; return 0; }
 static ncclResult_t st_cp_allgather(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t comm, CUstream s) {
     (void)dt; (void)comm; (void)s;
@@ -4778,6 +4782,91 @@ static void st_dma_cp_reprepare_keeps_waits(void) {
     free(st);
 }
 
+/* The other release_waits sites: the SHM_CP_PREPARE verification-failure exit keeps the process group, and a retry
+ * re-prepares the same control page, so it must leave the CP wait semaphores armed. Full teardown (rt_dma_free) must
+ * release this rank's CP and ReduceScatter wait values on the mapped control page before it unmaps it. */
+static void st_dma_cp_failed_prepare_and_teardown(void) {
+    RtState *st = (RtState *)calloc(1, sizeof(RtState));
+    uint8_t *dev = (uint8_t *)calloc(1, 1u << 16);
+    void *ctl_mem = NULL;
+    st_check(st && dev && posix_memalign(&ctl_mem, 4096, RT_DMA_CTL_BYTES) == 0, "cp_failed_prepare alloc");
+    if (!st || !dev || !ctl_mem) {
+        free(st); free(dev); free(ctl_mem);
+        return;
+    }
+    memset(ctl_mem, 0, RT_DMA_CTL_BYTES);
+    st->is_cuda = true; st->cu.loaded = true;
+    st->cu.cuMemcpyHtoDAsync_v2 = st_cp_h2d; st->cu.cuMemcpyDtoHAsync_v2 = st_cp_d2h; st->cu.cuStreamSynchronize = st_cp_sync;
+    g_st_cp_lo = dev; g_st_cp_hi = dev + (1u << 16);
+    __typeof__(g_nccl) saved_nccl = g_nccl;
+    __typeof__(g_osg) saved_osg = g_osg;
+    RtDistGroup saved_pg = g_dist_groups[0];
+    RtDmaChan saved_c = g_dma[0];
+    const void *prev_owner = g_rt_reg_owner;
+    g_rt_reg_owner = st;
+    g_nccl.loaded = true; g_nccl.ncclAllGather = st_cp_allgather;
+    g_osg.cuMemHostRegister = st_cp_reg; g_osg.cuMemHostUnregister = st_cp_unreg;
+    RtDistGroup *pg = &g_dist_groups[0];
+    memset(pg, 0, sizeof(*pg));
+    pg->active = true; pg->is_nccl = true; pg->owner = st; pg->world_size = 2; pg->rank = 0; pg->pg_id = 0;
+    pg->timeout_ms = 100; pg->nccl_comm = (ncclComm_t)(uintptr_t)0x1;
+    RtDmaChan *c = &g_dma[0];
+    memset(c, 0, sizeof(*c));
+    c->map = (uint8_t *)ctl_mem; c->dev = (CUdeviceptr)(uintptr_t)ctl_mem; c->scratch = (CUdeviceptr)(uintptr_t)dev;
+    c->stage = dev + (1u << 15);
+    c->state = RT_DMA_READY; c->gen = g_dist_close_gen[0]; c->st = st; c->W = 2; c->rank = 0; c->node = -1;
+    char code[64] = {0}, err[256] = {0};
+    int ready = 0;
+    bool ok1 = rt_dma_cp_prepare(st, 0, 4096, 4096, &ready, code, err, sizeof(err)) && ready == 1;
+    RtDmaCtl *ctl = rt_dma_ctl(c);
+    ctl->cp_dkv_rdy[0] = 3; ctl->cp_dkv_dn[0][0] = 2; ctl->cp_dkv_dn[1][0] = 3;
+    g_st_cp_reg_fail = 1; /* every phase-3 record says ok=0: rt_dma_all_ok(..., 3) fails while NCCL stays healthy */
+    bool ok2 = rt_dma_cp_prepare(st, 0, 65536, 65536, &ready, code, err, sizeof(err)) && ready == 0 &&
+               c->cp_state == RT_DMA_FAILED;
+    g_st_cp_reg_fail = 0;
+    bool armed = ctl->cp_dkv_rdy[0] == 3 && ctl->cp_dkv_dn[0][0] == 2 && ctl->cp_dkv_dn[1][0] == 3;
+    bool ok3 = rt_dma_cp_prepare(st, 0, 65536, 65536, &ready, code, err, sizeof(err)) && ready == 1;
+    st_check(ok1 && ok2 && armed && ok3 && ctl->cp_dkv_rdy[0] == 3 && ctl->cp_dkv_dn[0][0] == 2 &&
+             ctl->cp_dkv_dn[1][0] == 3 && !atomic_load(&c->cp_fault),
+             "SHM_CP_PREPARE verification-failure exit and its retry keep the CP wait semaphores armed");
+    rt_dma_cp_free(st, c, false); /* joins the CP worker before the control page moves */
+    char nm[64];
+    snprintf(nm, sizeof(nm), "/alien-st-ctl-%d", (int)getpid());
+    int fd = shm_open(nm, O_RDWR | O_CREAT | O_EXCL, 0600);
+    uint8_t *a = MAP_FAILED, *b = MAP_FAILED;
+    if (fd >= 0) {
+        (void)shm_unlink(nm);
+        if (ftruncate(fd, RT_DMA_CTL_BYTES) == 0) {
+            a = mmap(NULL, RT_DMA_CTL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            b = mmap(NULL, RT_DMA_CTL_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        }
+        close(fd);
+    }
+    bool mapped = a != MAP_FAILED && b != MAP_FAILED;
+    st_check(mapped, "teardown control page mapping");
+    if (mapped) {
+        memcpy(a, ctl_mem, RT_DMA_CTL_BYTES);
+        RtDmaCtl *bc = (RtDmaCtl *)(void *)b;
+        bc->rs_go_up[0] = 7; bc->rs_go_dn[0] = 7;
+        c->map = a; c->bytes = RT_DMA_CTL_BYTES; c->scratch = 0; c->stage = NULL;
+        rt_dma_free(st, c); /* unmaps a; b still shows the page */
+        st_check(bc->cp_dkv_rdy[0] == UINT64_MAX / 2u && bc->cp_dkv_dn[0][0] == UINT64_MAX / 2u &&
+                 bc->cp_dkv_dn[1][0] == UINT64_MAX / 2u && bc->rs_go_up[0] == UINT64_MAX / 2u &&
+                 bc->rs_go_dn[0] == UINT64_MAX / 2u, "rt_dma_free releases the CP and ReduceScatter wait semaphores");
+    } else if (a != MAP_FAILED) {
+        munmap(a, RT_DMA_CTL_BYTES);
+    }
+    if (b != MAP_FAILED) munmap(b, RT_DMA_CTL_BYTES);
+    g_dma[0] = saved_c;
+    g_dist_groups[0] = saved_pg;
+    g_rt_reg_owner = prev_owner;
+    g_osg = saved_osg;
+    g_nccl = saved_nccl;
+    free(ctl_mem);
+    free(dev);
+    free(st);
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--dlopen") == 0) return st_dlopen_host(argv[2]);
     st_check(alien_ml_ffi_abi_version() == RT_FFI_ABI_VERSION, "ABI version");
@@ -4797,6 +4886,7 @@ int main(int argc, char **argv) {
     st_shm_verbs();
     st_dma_rl_guards();
     st_dma_cp_reprepare_keeps_waits();
+    st_dma_cp_failed_prepare_and_teardown();
     st_aba();
     st_session_id_limit();
     st_sigbus();
