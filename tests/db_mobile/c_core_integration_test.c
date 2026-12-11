@@ -1274,6 +1274,104 @@ static void run_search_tests(AdmShell *sh, const char *db_name, bool keep_db) {
         CHECK(adm_db_destroy(sh, db_name) == ADM_OK, "search: destroy");
     }
 
+    /* R2 OP-OPEN-DEFS pre-replay SearchDef recovery + mmap_override=1 via adm_db_open_with_opts. */
+    {
+        uint8_t od_salt[8];
+        CHECK(adm_shell_random_bytes(od_salt, sizeof(od_salt)) == ADM_OK, "search-od: random salt");
+        build_create_3col_table(&msg, "od_docs", od_salt);
+        CHECK(adm_db_create(sh, "search_open_defs_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                            msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+              "search-od: create db");
+        AdmDbHandle *odb = NULL;
+        CHECK(adm_db_open(sh, "search_open_defs_db", 1, &odb, &writable, &degraded) == ADM_OK,
+              "search-od: open db");
+        /* Register SearchDef on empty table -> checkpoint (cut_rows=0 + STRUCT-KIND-SEARCH). */
+        body.len = 0u;
+        mv_list(&body, 7u);
+        mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
+        mv_list(&body, 1u); mv_list(&body, 2u); mv_int(&body, 1); mv_real(&body, 2.0);
+        mv_bool(&body, true); mv_int(&body, 2); mv_bool(&body, true);
+        CHECK(exec_ok(odb, 70u, &body, resp, 262144u, &rlen, &cur), "search-od: register def on empty table");
+        CHECK(adm_db_maintain_checkpoint(odb, resp, 262144u, &rlen) == ADM_OK,
+              "search-od: checkpoint empty table with STRUCT-KIND-SEARCH");
+        /* Write 2 post-cut rows into ADML log so OP-OPEN-DEFS replay populates SearchIndex automatically. */
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 2u);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 1);
+            mv_list(&body, 3u); mv_int(&body, 1); mv_str(&body, "alpine summit trail"); mv_int(&body, 50);
+          mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u); mv_int(&body, 2);
+            mv_list(&body, 3u); mv_int(&body, 2); mv_str(&body, "alpine glacier peak"); mv_int(&body, 90);
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(odb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+              "search-od: write 2 post-cut rows");
+        CHECK(adm_db_close(odb) == ADM_OK, "search-od: close before adm_db_open_with_opts");
+        odb = NULL;
+
+        /* Mismatched def-version in open_defs_mv MUST fail closed. */
+        Buf bad_defs;
+        buf_init(&bad_defs, 128u);
+        mv_list(&bad_defs, 1u);
+        mv_list(&bad_defs, 6u);
+          mv_int(&bad_defs, 1); mv_int(&bad_defs, 2);
+          mv_list(&bad_defs, 1u); mv_list(&bad_defs, 2u); mv_int(&bad_defs, 1); mv_real(&bad_defs, 2.0);
+          mv_bool(&bad_defs, true); mv_int(&bad_defs, 2); mv_bool(&bad_defs, true);
+        AdmOpenOpts bad_opts;
+        memset(&bad_opts, 0, sizeof(bad_opts));
+        bad_opts.require_writable = 1;
+        bad_opts.mmap_override = 1;
+        bad_opts.open_defs_mv = bad_defs.data;
+        bad_opts.open_defs_mv_len = bad_defs.len;
+        CHECK(adm_db_open_with_opts(sh, "search_open_defs_db", &bad_opts, &odb, &writable, &degraded) != ADM_OK &&
+                  odb == NULL,
+              "search-od: mismatched OP-OPEN-DEFS def-version fails closed");
+        buf_free(&bad_defs);
+
+        /* Matching OP-OPEN-DEFS recovers SearchIndex immediately on open (zero manual act-10 call!). */
+        Buf good_defs;
+        buf_init(&good_defs, 128u);
+        mv_list(&good_defs, 1u);
+        mv_list(&good_defs, 6u);
+          mv_int(&good_defs, 1); mv_int(&good_defs, 1);
+          mv_list(&good_defs, 1u); mv_list(&good_defs, 2u); mv_int(&good_defs, 1); mv_real(&good_defs, 2.0);
+          mv_bool(&good_defs, true); mv_int(&good_defs, 2); mv_bool(&good_defs, true);
+        AdmOpenOpts good_opts;
+        memset(&good_opts, 0, sizeof(good_opts));
+        good_opts.require_writable = 1;
+        good_opts.mmap_override = 1;
+        good_opts.open_defs_mv = good_defs.data;
+        good_opts.open_defs_mv_len = good_defs.len;
+        CHECK(adm_db_open_with_opts(sh, "search_open_defs_db", &good_opts, &odb, &writable, &degraded) == ADM_OK &&
+                  odb != NULL,
+              "search-od: adm_db_open_with_opts with matching OP-OPEN-DEFS succeeds");
+        buf_free(&good_defs);
+        CHECK(adm_db_mapped_segment_count(odb) >= 1u,
+              "search-od: mmap_override=1 maps >= 1 segment on reopened search db");
+
+        body.len = 0u;
+        mv_list(&body, 5u);
+        mv_int(&body, 1); mv_str(&body, "alpine"); mv_int(&body, 10); mv_bool(&body, false); mv_bool(&body, false);
+        CHECK(exec_ok(odb, 20u, &body, resp, 262144u, &rlen, &cur),
+              "search-od: immediate OP-SEARCH succeeds after OP-OPEN-DEFS without act-10 re-register");
+        uint32_t od_c = 0u, od_hc = 0u, od_p1 = 0u, od_p2 = 0u;
+        int64_t od_hid = 0, od_lsn = 0, od_pk1 = 0, od_pk2 = 0;
+        double od_sc1 = 0.0, od_sc2 = 0.0;
+        CHECK(mv_rd_list(&cur, &od_c) && od_c == 5u &&
+                  mv_rd_int(&cur, &od_hid) && mv_rd_int(&cur, &od_lsn) &&
+                  mv_rd_list(&cur, &od_hc) && od_hc == 2u &&
+                  mv_rd_list(&cur, &od_p1) && od_p1 == 2u &&
+                  mv_rd_int(&cur, &od_pk1) && od_pk1 == 2 && mv_rd_real(&cur, &od_sc1) &&
+                  mv_rd_list(&cur, &od_p2) && od_p2 == 2u &&
+                  mv_rd_int(&cur, &od_pk2) && od_pk2 == 1 && mv_rd_real(&cur, &od_sc2),
+              "search-od: OP-OPEN-DEFS replay ranks pk=2 ahead of pk=1");
+
+        CHECK(adm_db_close(odb) == ADM_OK, "search-od: close");
+        CHECK(adm_db_destroy(sh, "search_open_defs_db") == ADM_OK, "search-od: destroy");
+    }
+
     buf_free(&body);
     buf_free(&msg);
     free(resp);
@@ -1393,13 +1491,17 @@ static void run_full_tests(AdmShell *sh) {
     mv_int(&body, 2); mv_int(&body, 0);
     CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vec-put pk=20");
 
+    /* Promote vector delta into an HNSW shard (act 23) so act 25 emits an ADMH v1 HNSW graph snapshot! */
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 23); mv_int(&body, 2);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vec-promote-delta into HNSW shard");
+
     /* Execute OP-SEARCH for "quant" -> pk=10. */
     body.len = 0u;
     mv_list(&body, 5u);
     mv_int(&body, 1); mv_str(&body, "quant"); mv_int(&body, 5); mv_bool(&body, false); mv_bool(&body, false);
     CHECK(exec_ok(db, 20u, &body, resp, 262144u, &rlen, &cur), "full: OP-SEARCH 'quant'");
 
-    /* Execute OP-VECTOR-SEARCH (op=21) near [0.95, 0.05, 0, 0] -> top hit pk=10. */
+    /* Execute OP-VECTOR-SEARCH (op=21) near [0.95, 0.05, 0, 0] -> capture exact + HNSW scores for ADMH parity. */
     body.len = 0u;
     mv_list(&body, 8u);
     mv_int(&body, 2);
@@ -1407,16 +1509,36 @@ static void run_full_tests(AdmShell *sh) {
     mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, true);
     mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
     CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: OP-VECTOR-SEARCH");
-    uint32_t outer_c = 0u, hits_c = 0u, pair_c = 0u;
-    int64_t v_pk = 0;
-    double v_sc = 0.0;
+    uint32_t outer_c = 0u, hits_c = 0u, pair_c = 0u, pair_c2 = 0u;
+    int64_t v_pk = 0, v_pk2 = 0;
+    double v_sc = 0.0, v_sc2 = 0.0;
     CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
               mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
               mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
-              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
-          "full: OP-VECTOR-SEARCH top hit is pk=10");
+              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc) &&
+              mv_rd_list(&cur, &pair_c2) && pair_c2 == 2u &&
+              mv_rd_int(&cur, &v_pk2) && v_pk2 == 20 && mv_rd_real(&cur, &v_sc2),
+          "full: OP-VECTOR-SEARCH top hits are pk=10 then pk=20");
+    double pre_exact_sc1 = v_sc, pre_exact_sc2 = v_sc2;
 
-    /* Flush & encode search segments (act 11 + 13) and vector sidecar (act 25) before checkpoint! */
+    body.len = 0u;
+    mv_list(&body, 8u);
+    mv_int(&body, 2);
+    mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, false);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: OP-VECTOR-SEARCH HNSW before ADMH save");
+    int64_t pre_hnsw_pk1 = 0, pre_hnsw_pk2 = 0;
+    double pre_hnsw_sc1 = 0.0, pre_hnsw_sc2 = 0.0;
+    CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
+              mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
+              mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
+              mv_rd_int(&cur, &pre_hnsw_pk1) && pre_hnsw_pk1 == 10 && mv_rd_real(&cur, &pre_hnsw_sc1) &&
+              mv_rd_list(&cur, &pair_c2) && pair_c2 == 2u &&
+              mv_rd_int(&cur, &pre_hnsw_pk2) && pre_hnsw_pk2 == 20 && mv_rd_real(&cur, &pre_hnsw_sc2),
+          "full: OP-VECTOR-SEARCH HNSW before ADMH save returns pk=10 then pk=20");
+
+    /* Flush & encode search segments (act 11 + 13) and vector sidecar (act 25 -> ADMH v1) before checkpoint! */
     body.len = 0u; mv_list(&body, 2u); mv_int(&body, 11); mv_int(&body, 1);
     CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: search flush-delta");
 
@@ -1440,13 +1562,14 @@ static void run_full_tests(AdmShell *sh) {
     if (admd_copy != NULL && admd_n > 0u) memcpy(admd_copy, admd_p, admd_n);
 
     body.len = 0u; mv_list(&body, 2u); mv_int(&body, 25); mv_int(&body, 2);
-    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector encode-seg (ADMV)");
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector encode-seg (ADMH v1)");
     uint32_t venc_c = 0u;
     const uint8_t *admv_p = NULL;
     size_t admv_n = 0u;
     CHECK(mv_rd_list(&cur, &venc_c) && venc_c == 1u &&
-              mv_rd_bytes_or_str(&cur, 6u, &admv_p, &admv_n) && admv_n > 0u,
-          "full: parsed encoded ADMV vector segment");
+              mv_rd_bytes_or_str(&cur, 6u, &admv_p, &admv_n) &&
+              admv_n >= 4u && memcmp(admv_p, "ADMH", 4u) == 0,
+          "full: action 25 emits ADMH v1 snapshot with 'ADMH' magic");
     uint8_t *admv_copy = (uint8_t *)malloc(admv_n > 0u ? admv_n : 1u);
     if (admv_copy != NULL && admv_n > 0u) memcpy(admv_copy, admv_p, admv_n);
 
@@ -1465,7 +1588,7 @@ static void run_full_tests(AdmShell *sh) {
     CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
           "full: pk=10 survived reopen");
 
-    /* Restore search (act 10 + act 14) and vector (act 26) sidecars and assert LIVE queries after reopen! */
+    /* Restore search (act 10 + act 14) and vector (act 26 ADMH v1) sidecars and assert LIVE bit-identical queries! */
     body.len = 0u;
     mv_list(&body, 7u);
     mv_int(&body, 10); mv_int(&body, 1); mv_int(&body, 1);
@@ -1484,7 +1607,13 @@ static void run_full_tests(AdmShell *sh) {
     mv_list(&body, 5u);
     mv_int(&body, 26); mv_int(&body, 2); mv_int(&body, INT64_C(4) * 1024 * 1024);
     mv_bytes(&body, admv_copy, admv_n); mv_int(&body, 1);
-    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector reopen-seg (ADMV) after reopen");
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "full: vector reopen-seg (ADMH v1) after reopen");
+    uint32_t vload_c = 0u;
+    int64_t vload_live = 0, vload_shards = 0;
+    CHECK(mv_rd_list(&cur, &vload_c) && vload_c == 2u &&
+              mv_rd_int(&cur, &vload_live) && vload_live == 2 &&
+              mv_rd_int(&cur, &vload_shards) && vload_shards == 1,
+          "full: action 26 ADMH v1 load reports live_count=2, shard_count=1");
 
     free(admf_copy);
     free(admd_copy);
@@ -1505,20 +1634,42 @@ static void run_full_tests(AdmShell *sh) {
               mv_rd_int(&cur, &sr_pk) && sr_pk == 10 && mv_rd_real(&cur, &sr_sc),
           "full: LIVE OP-SEARCH after reopen returns pk=10");
 
-    /* Assert LIVE OP-VECTOR-SEARCH after checkpoint -> close -> reopen! */
+    /* Assert BIT-IDENTICAL LIVE OP-VECTOR-SEARCH (exact & HNSW) after ADMH v1 save -> reopen -> load! */
     body.len = 0u;
     mv_list(&body, 8u);
     mv_int(&body, 2);
     mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
     mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, true);
     mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
-    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-VECTOR-SEARCH after reopen");
-    outer_c = 0u; hits_c = 0u; pair_c = 0u; v_pk = 0; v_sc = 0.0;
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-VECTOR-SEARCH exact after ADMH load");
+    outer_c = 0u; hits_c = 0u; pair_c = 0u; pair_c2 = 0u; v_pk = 0; v_pk2 = 0; v_sc = 0.0; v_sc2 = 0.0;
     CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
               mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
               mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
-              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc),
-          "full: LIVE OP-VECTOR-SEARCH after reopen returns top hit pk=10");
+              mv_rd_int(&cur, &v_pk) && v_pk == 10 && mv_rd_real(&cur, &v_sc) &&
+              mv_rd_list(&cur, &pair_c2) && pair_c2 == 2u &&
+              mv_rd_int(&cur, &v_pk2) && v_pk2 == 20 && mv_rd_real(&cur, &v_sc2) &&
+              memcmp(&v_sc, &pre_exact_sc1, sizeof(double)) == 0 &&
+              memcmp(&v_sc2, &pre_exact_sc2, sizeof(double)) == 0,
+          "full: ADMH v1 exact OP-VECTOR-SEARCH scores are bit-identical after reopen");
+
+    body.len = 0u;
+    mv_list(&body, 8u);
+    mv_int(&body, 2);
+    mv_list(&body, 4u); mv_real(&body, 0.95); mv_real(&body, 0.05); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 16); mv_bool(&body, false);
+    mv_null(&body); mv_null(&body); mv_real(&body, 60.0);
+    CHECK(exec_ok(db, 21u, &body, resp, 262144u, &rlen, &cur), "full: LIVE OP-VECTOR-SEARCH HNSW after ADMH load");
+    outer_c = 0u; hits_c = 0u; pair_c = 0u; pair_c2 = 0u; v_pk = 0; v_pk2 = 0; v_sc = 0.0; v_sc2 = 0.0;
+    CHECK(mv_rd_list(&cur, &outer_c) && outer_c == 1u &&
+              mv_rd_list(&cur, &hits_c) && hits_c == 2u &&
+              mv_rd_list(&cur, &pair_c) && pair_c == 2u &&
+              mv_rd_int(&cur, &v_pk) && v_pk == pre_hnsw_pk1 && mv_rd_real(&cur, &v_sc) &&
+              mv_rd_list(&cur, &pair_c2) && pair_c2 == 2u &&
+              mv_rd_int(&cur, &v_pk2) && v_pk2 == pre_hnsw_pk2 && mv_rd_real(&cur, &v_sc2) &&
+              memcmp(&v_sc, &pre_hnsw_sc1, sizeof(double)) == 0 &&
+              memcmp(&v_sc2, &pre_hnsw_sc2, sizeof(double)) == 0,
+          "full: ADMH v1 HNSW OP-VECTOR-SEARCH results are bit-identical after reopen");
 
     /* Regression (Item 7): undersized resp_cap on adm_db_write_raw preserves committed ADMR for adm_db_read_response! */
     body.len = 0u;
@@ -2247,6 +2398,39 @@ static void run_r2_mmap_tests(AdmShell *sh) {
     CHECK(adm_db_get_pk(db3, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
           "R2: point lookup parity on mmap_override = 2 fallback");
     CHECK(adm_db_close(db3) == ADM_OK, "R2: close mmap_override = 2 db");
+
+    /* 4. Shell mmap toggle (false) + mmap_override = 0 (maps 0) vs mmap_override = 1 (force ON maps >= 1)
+     *    + adm_db_request_ckpt_cancel returns ADM_ERR_BUSY and leaves DB cleanly checkpointable! */
+    CHECK(adm_shell_set_mmap_enabled(sh, false) == ADM_OK && adm_shell_mmap_enabled(sh) == false,
+          "R2: adm_shell_set_mmap_enabled(false) updates shell default");
+    AdmDbHandle *db4 = NULL;
+    CHECK(adm_db_open_with_opts(sh, "r2_mmap_none_db", &opts_def, &db4, &writable, &degraded) == ADM_OK,
+          "R2: reopen with shell mmap=false and mmap_override=0 succeeds");
+    CHECK(adm_db_mapped_segment_count(db4) == 0u,
+          "R2: shell mmap=false + mmap_override=0 maps 0 segments");
+    CHECK(adm_db_close(db4) == ADM_OK, "R2: close shell mmap=false db");
+
+    AdmOpenOpts opts_on;
+    memset(&opts_on, 0, sizeof(opts_on));
+    opts_on.require_writable = 1;
+    opts_on.mmap_override = 1;
+    AdmDbHandle *db5 = NULL;
+    CHECK(adm_db_open_with_opts(sh, "r2_mmap_none_db", &opts_on, &db5, &writable, &degraded) == ADM_OK,
+          "R2: reopen with shell mmap=false and mmap_override=1 (force on) succeeds");
+    CHECK(adm_db_mapped_segment_count(db5) >= 1u,
+          "R2: mmap_override=1 maps >= 1 segment even when shell mmap is false");
+
+    adm_db_request_ckpt_cancel(db5);
+    CHECK(adm_db_maintain_checkpoint(db5, resp, 262144u, &rlen) == ADM_ERR_BUSY,
+          "R2: adm_db_request_ckpt_cancel causes maintain_checkpoint to return ADM_ERR_BUSY");
+    CHECK(adm_db_get_pk(db5, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "R2: point lookup remains healthy after cancelled checkpoint");
+    CHECK(adm_db_maintain_checkpoint(db5, resp, 262144u, &rlen) == ADM_OK,
+          "R2: subsequent maintain_checkpoint succeeds cleanly after cancel flag clears");
+    CHECK(adm_db_close(db5) == ADM_OK, "R2: close mmap_override=1 db");
+
+    CHECK(adm_shell_set_mmap_enabled(sh, true) == ADM_OK && adm_shell_mmap_enabled(sh) == true,
+          "R2: restore adm_shell_set_mmap_enabled(true)");
 
     CHECK(adm_db_destroy(sh, "r2_mmap_none_db") == ADM_OK, "R2: destroy r2_mmap_none_db");
     free(resp);
