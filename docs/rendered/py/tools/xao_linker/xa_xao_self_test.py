@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 45 fns, 0 structs | 10 effectful]
+# [Alien pure view (python) | 47 fns, 0 structs | 10 effectful]
 # effects: sys-exec=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -16,10 +16,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -29,12 +29,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -1816,4 +1816,189 @@ def xal_st_xif_t14_cross_unit(comp: str, qemu: str):
             )
         )
     )
+
+# Build a minimal synthetic ELF64 with RW `PT_LOAD`, `.shstrtab`, and optional `.bss` `Elf64_Shdr` for self-testing.
+# local
+def xal_st_synth_dbg_elf(with_bss: bool, ei_class: int, ei_data: int, bss_addr: int) -> str:
+    shnum = (3 if al_truthy(with_bss) else 2)
+    shstrndx = (2 if al_truthy(with_bss) else 1)
+    ehdr = bytes_concat(
+        [
+            bytes_byte(127),
+            "ELF",
+            bytes_byte(ei_class),
+            bytes_byte(ei_data),
+            xal_zeros(34),
+            bytes_u64(192),
+            xal_zeros(10),
+            bytes_byte(64),
+            bytes_byte(0),
+            bytes_byte(shnum),
+            bytes_byte(0),
+            bytes_byte(shstrndx),
+            bytes_byte(0)
+        ]
+    )
+    ph_rx = xal_zeros(56)
+    ph_rw = bytes_concat(
+        [
+            bytes_u32(1),
+            bytes_u32(6),
+            bytes_u64(0),
+            bytes_u64(4194304),
+            bytes_u64(4194304),
+            bytes_u64(4096),
+            bytes_u64(184320),
+            bytes_u64(4096)
+        ]
+    )
+    shstr = bytes_concat([bytes_byte(0), ".bss", bytes_byte(0), ".shstrtab", bytes_byte(0)])
+    sh_null = xal_zeros(64)
+    sh_bss = bytes_concat(
+        [
+            bytes_u32(1),
+            bytes_u32(8),
+            bytes_u64(3),
+            bytes_u64(bss_addr),
+            bytes_u64(4096),
+            bytes_u64(180224),
+            xal_zeros(24)
+        ]
+    )
+    sh_str = bytes_concat(
+        [
+            bytes_u32(6),
+            bytes_u32(3),
+            bytes_u64(0),
+            bytes_u64(0),
+            bytes_u64(176),
+            bytes_u64(16),
+            xal_zeros(24)
+        ]
+    )
+    if al_truthy(with_bss):
+        return bytes_concat([ehdr, ph_rx, ph_rw, shstr, sh_null, sh_bss, sh_str])
+    else:
+        return bytes_concat([ehdr, ph_rx, ph_rw, shstr, sh_null, sh_str])
+
+# Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
+def xal_st_dbg_parity() -> str | None:
+    ok_mac = xal_err_of(
+        xal_parse_cli(
+            [
+                "--target",
+                "aarch64-apple-darwin",
+                "-g",
+                "--debug-prefix-map",
+                "/a=/b",
+                "--debug-prefix-map",
+                "/c=/d"
+            ],
+            xal_default_cli_opts()
+        )
+    )
+    ok_ios = xal_err_of(
+        xal_parse_cli(
+            ["--target", "aarch64-apple-ios", "-g", "--debug-prefix-map", "/a=/b"],
+            xal_default_cli_opts()
+        )
+    )
+    ok_sim = xal_err_of(xal_parse_cli(["--target", "aarch64-apple-ios-sim", "-g"], xal_default_cli_opts()))
+    ok_win = xal_err_of(
+        xal_parse_cli(
+            ["--target", "x86_64-pc-windows-msvc", "-g", "--debug-prefix-map", "/x=/y"],
+            xal_default_cli_opts()
+        )
+    )
+    ok_acr_lin = xal_err_of(xal_parse_cli(["--target", "x86_64-linux", "--acr", "-g"], xal_default_cli_opts()))
+    ok_acr_a64 = xal_err_of(xal_parse_cli(["--target", "aarch64-linux", "--acr-coop", "-g"], xal_default_cli_opts()))
+    bad_map = xal_err_of(
+        xal_parse_cli(
+            ["--target", "aarch64-apple-darwin", "--debug-prefix-map", "/a=/b"],
+            xal_default_cli_opts()
+        )
+    )
+    bad_acr_mac = xal_err_of(xal_parse_cli(["--target", "aarch64-apple-darwin", "--acr-coop", "-g"], xal_default_cli_opts()))
+    bad_acr_ios = xal_err_of(xal_parse_cli(["--target", "aarch64-apple-ios", "--acr", "-g"], xal_default_cli_opts()))
+    bad_acr_win = xal_err_of(xal_parse_cli(["--target", "x86_64-pc-windows-msvc", "--acr", "-g"], xal_default_cli_opts()))
+    mopts = (
+        lambda o, _e:
+            o
+    )(*(xal_parse_cli(
+            [
+                "--target",
+                "aarch64-apple-darwin",
+                "-g",
+                "--debug-prefix-map",
+                "/a=/b",
+                "--debug-prefix-map",
+                "/c=/d"
+            ],
+            xal_default_cli_opts()
+        )))
+    dflags = (
+        xal_dbg_obj_cli_flags(al_at(mopts, 9), "/wd", ["/wd/main.aln", "/wd/lib.aln"])
+        if al_truthy(mopts)
+        else None
+    )
+    elf0 = xal_st_synth_dbg_elf(True, 2, 1, 4198400)
+    elf_same = xal_dbg_patch_elf_bss_size(elf0, 180224)
+    elf_big = xal_dbg_patch_elf_bss_size(elf0, 524288)
+    elf_nobss = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(None, 2, 1, 4198400), 524288)
+    elf_cls32 = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(True, 1, 1, 4198400), 524288)
+    elf_be = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(True, 2, 2, 4198400), 524288)
+    elf_drift = xal_dbg_patch_elf_bss_size(xal_st_synth_dbg_elf(True, 2, 1, 4198408), 524288)
+    if (al_truthy(ok_mac) or
+        al_truthy(ok_ios) or
+        al_truthy(ok_sim) or
+        al_truthy(ok_win) or
+        al_truthy(ok_acr_lin) or
+        al_truthy(ok_acr_a64)):
+        return ("dbg-parity self-test: valid -g target rejected: " + str((
+            ok_mac
+            if al_truthy(ok_mac)
+            else (
+                ok_ios
+                if al_truthy(ok_ios)
+                else (
+                    ok_sim
+                    if al_truthy(ok_sim)
+                    else (ok_win if al_truthy(ok_win) else (ok_acr_lin if al_truthy(ok_acr_lin) else ok_acr_a64))
+                )
+            )
+        )))
+    elif (bad_map is None):
+        return "dbg-parity self-test: --debug-prefix-map without -g was not rejected"
+    elif ((bad_acr_mac is None) or (bad_acr_ios is None) or (bad_acr_win is None)):
+        return "dbg-parity self-test: non-Linux --acr/--acr-coop was not rejected"
+    elif (not al_equal(dflags, [
+        "--debug-comp-dir",
+        "/wd",
+        "--debug-src",
+        "/wd/main.aln",
+        "--debug-src",
+        "/wd/lib.aln",
+        "--debug-map",
+        "/a=/b",
+        "--debug-map",
+        "/c=/d"
+    ])):
+        return ("dbg-parity self-test: unexpected obj CLI debug flags: " + str(dflags))
+    elif (not al_equal(elf_same, elf0)):
+        return "dbg-parity self-test: --bss-size 180224 mutated ELF bytes"
+    elif ((elf_big is None) or
+        (not al_num_eq(al_len(elf_big), al_len(elf0))) or
+        (not al_num_eq(xal_elf_u64le(elf_big, 160), 528384)) or
+        (not al_num_eq(xal_elf_u64le(elf_big, 288), 524288)) or
+        (not al_equal(al_sub(elf_big, 0, 160), al_sub(elf0, 0, 160))) or
+        (not al_equal(al_sub(elf_big, 168, 288), al_sub(elf0, 168, 288))) or
+        (not al_equal(al_sub(elf_big, 296, al_len(elf_big)), al_sub(elf0, 296, al_len(elf0))))):
+        return "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch"
+    elif ((not (elf_nobss is None)) or
+        (not (elf_cls32 is None)) or
+        (not (elf_be is None)) or
+        (not (elf_drift is None))):
+        return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
+    else:
+        return None
 

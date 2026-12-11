@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 166 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3932,5 +3932,154 @@ pub fn xal_link_emit_elf64(st: Vec<Val>) -> Val {
             n_rel64
         ], None) } else { (None, concat("Failed to write ELF64 atomically to ", out_elf)) }) })
     )
+}
+
+/// Read a little-endian unsigned 16-bit integer from `bs` at byte offset `off`.
+// local
+fn xal_elf_u16le(bs: String, off: i64) -> i64 {
+    (al_at(bs, off) | al_wrap((al_at(bs, al_wrap((off + 1))) << 8)))
+}
+
+/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// local
+fn xal_elf_u64le(bs: String, off: i64) -> i64 {
+    (xal_u32_le(bs, off) | al_wrap((xal_u32_le(bs, al_wrap((off + 4))) << 32)))
+}
+
+/// True when the NUL-terminated `.shstrtab` entry at `pos` (bounded by `lim`) equals `".bss"`.
+// local
+fn xal_elf_shstr_eq_bss_p(bs: String, pos: i64, lim: i64) -> bool {
+    (
+        (pos >= 0) &&
+        (
+            (al_wrap((pos + 5)) <= lim) &&
+            (
+                (al_at(bs, pos) == 46) &&
+                (
+                    (al_at(bs, al_wrap((pos + 1))) == 98) &&
+                    (
+                        (al_at(bs, al_wrap((pos + 2))) == 115) &&
+                        ((al_at(bs, al_wrap((pos + 3))) == 115) && (al_at(bs, al_wrap((pos + 4))) == 0))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Scan section headers `i..shnum-1` for the `SHT_NOBITS` (8) `".bss"` section, returning its byte offset or -1.
+// local
+fn xal_elf_find_bss_shdr_loop(bs: String, shoff: i64, i: i64, shnum: i64, str_off: i64, str_end: i64) -> i64 {
+    if (i >= shnum) {
+        -1
+    } else {
+        let hdr = al_wrap((shoff + al_wrap((i * 64))));
+        let sh_name = xal_u32_le(bs, hdr);
+        let sh_type = xal_u32_le(bs, al_wrap((hdr + 4)));
+        if ((sh_type == 8) &&
+            al_truthy(&(xal_elf_shstr_eq_bss_p(bs, al_wrap((str_off + sh_name)), str_end)))) {
+            hdr
+        } else {
+            xal_elf_find_bss_shdr_loop(bs, shoff, al_wrap((i + 1)), shnum, str_off, str_end)
+        }
+    }
+}
+
+/// Locate the `.bss` `Elf64_Shdr` byte offset via `e_shoff` and `e_shstrndx`, returning -1 if absent or invalid.
+// local
+fn xal_elf_find_bss_shdr(bs: String) -> i64 {
+    let n = bs.len();
+    if (n < 176) {
+        -1
+    } else {
+        let shoff = xal_elf_u64le(bs, 40);
+        let shent = xal_elf_u16le(bs, 58);
+        let shnum = xal_elf_u16le(bs, 60);
+        let shstr = xal_elf_u16le(bs, 62);
+        let tbl_sz = al_wrap((shnum * 64));
+        if ((!(shent == 64)) ||
+            (shnum <= 0) ||
+            (shstr >= shnum) ||
+            (shoff < 176) ||
+            (shoff > al_wrap((n - tbl_sz)))) {
+            -1
+        } else {
+            let shstr_hdr = al_wrap((shoff + al_wrap((shstr * 64))));
+            let str_type = xal_u32_le(bs, al_wrap((shstr_hdr + 4)));
+            let str_off = xal_elf_u64le(bs, al_wrap((shstr_hdr + 24)));
+            let str_sz = xal_elf_u64le(bs, al_wrap((shstr_hdr + 32)));
+            if ((!(str_type == 3)) ||
+                (str_off < 0) ||
+                (str_sz < 0) ||
+                (str_off > n) ||
+                (str_sz > al_wrap((n - str_off)))) {
+                -1
+            } else {
+                xal_elf_find_bss_shdr_loop(bs, shoff, 0, shnum, str_off, al_wrap((str_off + str_sz)))
+            }
+        }
+    }
+}
+
+/// True when `bs` begins with a valid little-endian ELF64 header and RW `PT_LOAD` at offset 120.
+// local
+fn xal_elf64_rw_hdr_ok_p(bs: String) -> bool {
+    (
+        (bs.len() >= 176) &&
+        (
+            (al_at(bs, 0) == 127) &&
+            (
+                (al_at(bs, 1) == 69) &&
+                (
+                    (al_at(bs, 2) == 76) &&
+                    (
+                        (al_at(bs, 3) == 70) &&
+                        (
+                            (al_at(bs, 4) == 2) &&
+                            ((al_at(bs, 5) == 1) && ((xal_u32_le(bs, 120) == 1) && (xal_u32_le(bs, 124) == 6)))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` by `bss-size - 180224` on `-g` ELF64.
+pub fn xal_dbg_patch_elf_bss_size(bs: String, bss_size: i64) -> Option<String> {
+    if (bss_size == 180224) {
+        bs
+    } else if ((bss_size < 180224) || (!al_truthy(&(xal_elf64_rw_hdr_ok_p(bs))))) {
+        None
+    } else {
+        let bss_hdr = xal_elf_find_bss_shdr(bs);
+        if ((bss_hdr < 176) || (al_wrap((bss_hdr + 64)) > bs.len())) {
+            None
+        } else {
+            let p_vaddr = xal_elf_u64le(bs, 136);
+            let p_memsz = xal_elf_u64le(bs, 160);
+            let sh_addr = xal_elf_u64le(bs, al_wrap((bss_hdr + 16)));
+            let sh_sz_off = al_wrap((bss_hdr + 32));
+            let sh_sz = xal_elf_u64le(bs, sh_sz_off);
+            if (!((sh_addr >= p_vaddr) &&
+                (sh_sz >= 0) &&
+                (al_wrap((sh_addr + sh_sz)) == al_wrap((p_vaddr + p_memsz))))) {
+                None
+            } else {
+                let delta = al_wrap((bss_size - 180224));
+                let new_memsz = al_wrap((p_memsz + delta));
+                let new_sh_sz = al_wrap((sh_sz + delta));
+                bytes_concat(
+                    vec![
+                        (&bs[0..160] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        bytes_u64(new_memsz),
+                        (&bs[168..sh_sz_off] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                        bytes_u64(new_sh_sz),
+                        (&bs[al_wrap((sh_sz_off + 8))..bs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    ]
+                )
+            }
+        }
+    }
 }
 
