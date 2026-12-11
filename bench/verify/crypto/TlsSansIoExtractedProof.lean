@@ -300,4 +300,146 @@ theorem aval_cipher_ctag_bridge [AValModel] :
   simp [ctag__gtcipher, cipher__gtctag, sansio_cs_aes128_gcm, sansio_cs_aes256_gcm, sansio_cs_chacha20,
         aGuard, aIn61, aRet61, aFxEq, aFxHalf, aTruth]
 
+private theorem qso_aFxWrap_nat (n : Nat) (hn : n < 4294967296) :
+    aFxWrap (n : Int) = (n : Int) :=
+  aFxWrap_eq_of_in61 ⟨by omega, by omega⟩
+
+private theorem qso_emod_nat (n : Nat) (hn : n < 4294967296) :
+    (Int.emod (n : Int) aFxModVal).toNat = n := by
+  have heq : Int.emod (n : Int) aFxModVal = (n : Int) := by
+    change (n : Int) % 2305843009213693952 = (n : Int)
+    omega
+  rw [heq]; omega
+
+private theorem qso_fdiv_pow2 (n k : Nat) :
+    Int.fdiv (n : Int) ((2 : Int) ^ k) = ((n / 2 ^ k : Nat) : Int) := by
+  have hpos : (0 : Int) ≤ (2 : Int) ^ k := Int.pow_nonneg (by decide)
+  rw [Int.fdiv_eq_ediv_of_nonneg _ hpos]
+  change (n : Int) / ((2 ^ k : Nat) : Int) = ((n / 2 ^ k : Nat) : Int)
+  exact (Int.natCast_ediv n (2 ^ k)).symm
+
+private theorem qso_and_255 (n : Nat) : n &&& 255 = n % 256 := by
+  have h : (255 : Nat) = 2 ^ 8 - 1 := by decide
+  rw [h, Nat.and_two_pow_sub_one_eq_mod]
+
+private theorem qso_shift_or_add (a b k : Nat) (hb : b < 2 ^ k) :
+    (a <<< k) ||| b = 2 ^ k * a + b := by
+  apply Nat.eq_of_testBit_eq
+  intro j
+  rw [Nat.testBit_or, Nat.testBit_shiftLeft, Nat.testBit_two_pow_mul_add a hb]
+  by_cases hj : j < k
+  · have hge : ¬(j ≥ k) := by omega
+    simp [hj, hge]
+  · have hge : j ≥ k := by omega
+    have hbj : b.testBit j = false :=
+      Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by decide) hge))
+    simp [hj, hge, hbj]
+
+private theorem qso_bswap32_formula (n : Nat) (hn : n < 4294967296) :
+    bswap32_typed (n : Int) =
+      (((n % 256) * 16777216 + ((n / 256) % 256) * 65536 +
+        ((n / 65536) % 256) * 256 + (n / 16777216) : Nat) : Int) := by
+  have h8 : (Int.emod (aFxWrap 8) 64).toNat = 8 := by decide
+  have h16 : (Int.emod (aFxWrap 16) 64).toNat = 16 := by decide
+  have h24 : (Int.emod (aFxWrap 24) 64).toNat = 24 := by decide
+  have h255 : (Int.emod 255 aFxModVal).toNat = 255 := by decide
+  have hn8 : n / 256 < 4294967296 := by omega
+  have hn16 : n / 65536 < 4294967296 := by omega
+  have hn24 : n / 16777216 < 256 := by omega
+  have hb3 : (n / 16777216) % 256 = n / 16777216 := Nat.mod_eq_of_lt hn24
+  have hsh0 : (n % 256) <<< 24 < 4294967296 := by rw [Nat.shiftLeft_eq]; omega
+  have hsh1 : ((n / 256) % 256) <<< 16 < 4294967296 := by rw [Nat.shiftLeft_eq]; omega
+  have hsh2 : ((n / 65536) % 256) <<< 8 < 4294967296 := by rw [Nat.shiftLeft_eq]; omega
+  have ha1 : (((n / 65536) % 256) <<< 8) ||| (n / 16777216) =
+      256 * ((n / 65536) % 256) + (n / 16777216) :=
+    qso_shift_or_add ((n / 65536) % 256) (n / 16777216) 8 (by omega)
+  have ha2 : (((n / 256) % 256) <<< 16) ||| (256 * ((n / 65536) % 256) + (n / 16777216)) =
+      65536 * ((n / 256) % 256) + (256 * ((n / 65536) % 256) + (n / 16777216)) :=
+    qso_shift_or_add ((n / 256) % 256) (256 * ((n / 65536) % 256) + (n / 16777216)) 16 (by omega)
+  have ha3 : ((n % 256) <<< 24) ||| (65536 * ((n / 256) % 256) + (256 * ((n / 65536) % 256) + (n / 16777216))) =
+      16777216 * (n % 256) + (65536 * ((n / 256) % 256) + (256 * ((n / 65536) % 256) + (n / 16777216))) :=
+    qso_shift_or_add (n % 256) (65536 * ((n / 256) % 256) + (256 * ((n / 65536) % 256) + (n / 16777216))) 24 (by omega)
+  have hor2_lt : (((n / 65536) % 256) <<< 8) ||| (n / 16777216) < 4294967296 := by rw [ha1]; omega
+  have hor1_lt : (((n / 256) % 256) <<< 16) ||| ((((n / 65536) % 256) <<< 8) ||| (n / 16777216)) < 4294967296 := by
+    rw [ha1, ha2]; omega
+  simp only [bswap32_typed, aFxOrInt, aFxShlInt, aFxAndInt, aFxShrInt, Int.ofNat_eq_natCast,
+             h8, h16, h24, h255, qso_aFxWrap_nat n hn, qso_emod_nat n hn,
+             qso_fdiv_pow2 n 8, qso_fdiv_pow2 n 16, qso_fdiv_pow2 n 24,
+             qso_aFxWrap_nat _ hn8, qso_aFxWrap_nat _ hn16,
+             qso_aFxWrap_nat _ (by omega : n / 16777216 < 4294967296),
+             qso_emod_nat _ hn8, qso_emod_nat _ hn16,
+             qso_emod_nat _ (by omega : n / 16777216 < 4294967296),
+             qso_and_255, hb3,
+             qso_aFxWrap_nat _ (by omega : n % 256 < 4294967296),
+             qso_aFxWrap_nat _ (by omega : (n / 256) % 256 < 4294967296),
+             qso_aFxWrap_nat _ (by omega : (n / 65536) % 256 < 4294967296),
+             qso_emod_nat _ (by omega : n % 256 < 4294967296),
+             qso_emod_nat _ (by omega : (n / 256) % 256 < 4294967296),
+             qso_emod_nat _ (by omega : (n / 65536) % 256 < 4294967296),
+             qso_aFxWrap_nat _ hsh0, qso_aFxWrap_nat _ hsh1, qso_aFxWrap_nat _ hsh2,
+             qso_emod_nat _ hsh0, qso_emod_nat _ hsh1, qso_emod_nat _ hsh2,
+             qso_aFxWrap_nat _ hor2_lt, qso_emod_nat _ hor2_lt,
+             qso_aFxWrap_nat _ hor1_lt, qso_emod_nat _ hor1_lt]
+  rw [ha1, ha2, ha3]
+  have hrew : 16777216 * (n % 256) + (65536 * ((n / 256) % 256) + (256 * ((n / 65536) % 256) + n / 16777216)) =
+      (n % 256) * 16777216 + ((n / 256) % 256) * 65536 + ((n / 65536) % 256) * 256 + n / 16777216 := by omega
+  rw [hrew]
+  exact qso_aFxWrap_nat _ (by omega)
+
+private theorem qso_bytes_recombine (b0 b1 b2 b3 : Nat)
+    (_h0 : b0 < 256) (h1 : b1 < 256) (h2 : b2 < 256) (h3 : b3 < 256) :
+    let m := b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+    (m % 256) * 16777216 + ((m / 256) % 256) * 65536 + ((m / 65536) % 256) * 256 + (m / 16777216) =
+      b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 := by
+  intro m
+  have hm0 : m % 256 = b3 := by omega
+  have hm1 : (m / 256) % 256 = b2 := by omega
+  have hm2 : (m / 65536) % 256 = b1 := by omega
+  have hm3 : m / 16777216 = b0 := by omega
+  omega
+
+/-- QUIC sans-I/O handshake buffer DoS cap equals `16384` bytes (`MAX_HS_BUF = MAX_PLAINTEXT`). -/
+theorem quic_hs_buf_cap_exact :
+    max_hs_buf_typed = 16384 ∧ max_hs_buf_typed = max_plaintext_typed := by
+  decide
+
+/-- QUIC RFC 9001 Section 5.3 `bswap32` maps every u32 packet-number half into `[0, 2^32)`. -/
+theorem quic_bswap32_bounds (x : Int) (hx : 0 ≤ x ∧ x < 4294967296) :
+    0 ≤ bswap32_typed x ∧ bswap32_typed x < 4294967296 := by
+  have hxn : x = (x.toNat : Int) := by omega
+  rw [hxn, qso_bswap32_formula x.toNat (by omega)]
+  omega
+
+/-- QUIC RFC 9001 Section 5.3 `bswap32` involution: `bswap32 (bswap32 x) = x` for every `0 <= x < 2^32`. -/
+theorem quic_bswap32_involutive (x : Int) (hx : 0 ≤ x ∧ x < 4294967296) :
+    bswap32_typed (bswap32_typed x) = x := by
+  have hxn : x = (x.toNat : Int) := by omega
+  rw [hxn]
+  have hn : x.toNat < 4294967296 := by omega
+  rw [qso_bswap32_formula x.toNat hn]
+  have hm : (x.toNat % 256) * 16777216 + ((x.toNat / 256) % 256) * 65536 +
+            ((x.toNat / 65536) % 256) * 256 + (x.toNat / 16777216) < 4294967296 := by omega
+  rw [qso_bswap32_formula _ hm]
+  have hdec : (x.toNat % 256) + ((x.toNat / 256) % 256) * 256 +
+              ((x.toNat / 65536) % 256) * 65536 + (x.toNat / 16777216) * 16777216 = x.toNat := by
+    have hd1 : x.toNat / 256 / 256 = x.toNat / 65536 := Nat.div_div_eq_div_mul x.toNat 256 256
+    have hd2 : x.toNat / 65536 / 256 = x.toNat / 16777216 := Nat.div_div_eq_div_mul x.toNat 65536 256
+    omega
+  have hrec := qso_bytes_recombine (x.toNat % 256) ((x.toNat / 256) % 256)
+    ((x.toNat / 65536) % 256) (x.toNat / 16777216)
+    (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) (Nat.mod_lt _ (by decide)) (by omega)
+  rw [hrec.trans hdec]
+
+/-- QUIC RFC 9001 Section 5.3 `bswap32` injectivity: distinct u32 packet-number halves never collide. -/
+theorem quic_bswap32_injective (x y : Int) (hx : 0 ≤ x ∧ x < 4294967296) (hy : 0 ≤ y ∧ y < 4294967296)
+    (heq : bswap32_typed x = bswap32_typed y) : x = y := by
+  rw [← quic_bswap32_involutive x hx, ← quic_bswap32_involutive y hy, heq]
+
+/-- Upper-word identity used by QUIC `pn-nonce-fast` when `pn < 2^32`: `bswap32_typed 0 = 0`,
+    so `w1 XOR bswap32(0) = w1` leaves the upper IV word unchanged. -/
+theorem quic_pn_nonce_fast_zero_hi (w1 : Nat) :
+    w1 ^^^ (bswap32_typed 0).toNat = w1 := by
+  have hz : (bswap32_typed 0).toNat = 0 := by decide
+  rw [hz, Nat.xor_zero]
+
 end TlsSansIoExtractedProof
