@@ -250,7 +250,7 @@ static int bind_event(void *c, uint32_t id, uint8_t ev, uint32_t hd,
   if (rc)
     return rc;
   AmMockView *v = find(m, id);
-  if (!v || !am_profile_event_admitted(AM_PROFILE_UI_V1, ev))
+  if (!v || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, v->kind, ev))
     return AM_ERR_INVALID;
   v->handlers[ev] = hd;
   v->handler_epoch[ev] = ep;

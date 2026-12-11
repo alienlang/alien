@@ -48,6 +48,7 @@ if (b[PINCH] && !el.amP) { el.amP = 1; on("touchmove", (e) => this.touch(e, id),
 if (el.amG) return;
 el.amG = new Map();
 for (const p of "click,pointerdown:down,pointermove:move,pointerup:up,pointercancel:cancel,lostpointercapture:cancel,touchstart:touch,touchend:touch,touchcancel:touch,change,input".split(",")) { const [t, f = t] = p.split(":"); on(t, (e) => this[f](e, id, el), true); }
+for (const s of ["start", "end"]) on("composition" + s, (e) => { if (!(el.amIme = s === "start" ? 1 : 0)) this.input(e, id, el); }, true);
 }
 rec(kind, id, a) { return { kind, target: id, handler: this.h.bound(id, kind), arg0: 0, arg1: 0, arg2: 0, arg3: this.h.epoch(), arg4: 0, aux: 0, ...a }; }
 click(e, id) {
@@ -65,6 +66,7 @@ this.taps.set(id, { ...p, at: this.now(), timer: this.t.setTimeout(() => { this.
 }
 change(e, id, el) { el.type === "checkbox" && this.h.bound(id, TOGGLE) && this.h.emitDirect(this.rec(TOGGLE, id, { arg1: +el.checked }), e); }
 input(e, id, el) {
+if (el.amIme || e?.isComposing) return;
 el.amRev = (((el.amRev & ~1) + 2) >>> 0) || 2;
 if (this.h.bound(id, TEXT)) this.h.emitDirect(this.rec(TEXT, id, { arg1: el.amRev, str: capUtf8(el.value || "") }), e);
 }

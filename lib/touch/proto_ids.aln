@@ -52,6 +52,11 @@
           AM-PROP-SCALE-Q8 AM-PROP-TRANSLATE-X-Q4 AM-PROP-TRANSLATE-Y-Q4
           AM-PROP-ROTATE-Q4 AM-PROP-ANIM-DURATION-MS AM-PROP-ANIM-CURVE
           AM-PROP-SHEET-DETENT
+          AM-PROP-INPUT-TYPE AM-PROP-RETURN-KEY AM-PROP-FOCUSED
+          AM-INPUT-TEXT AM-INPUT-EMAIL AM-INPUT-NUMBER AM-INPUT-SEARCH AM-INPUT-PASSWORD
+          AM-RETURN-DEFAULT AM-RETURN-DONE AM-RETURN-NEXT AM-RETURN-SEARCH AM-RETURN-SEND
+          AM-LIFECYCLE-FOREGROUND AM-LIFECYCLE-BACKGROUND AM-LIFECYCLE-MEMORY-WARN
+          AM-LIFECYCLE-THEME-LIGHT AM-LIFECYCLE-THEME-DARK
           AM-PROP-TEXT AM-PROP-PLACEHOLDER AM-PROP-ASSET-ID
           AM-PROP-A11Y-LABEL AM-PROP-A11Y-ROLE AM-PROP-TEST-ID
           AM-PROP-IMAGE-URI AM-PROP-IMAGE-PLACEHOLDER
@@ -66,7 +71,7 @@
           AM-EV-VIEWPORT AM-EV-TAP AM-EV-LONG-PRESS AM-EV-TEXT-CHANGE
           AM-EV-TOGGLE AM-EV-SCROLL AM-EV-NAV-POP AM-EV-TIMER AM-EV-EFFECT-RESULT
           AM-EV-SWIPE AM-EV-REFRESH AM-EV-INSETS AM-EV-DEEP-LINK
-          AM-EV-PINCH AM-EV-PAN AM-EV-DOUBLE-TAP AM-EV-NATIVE-EVENT
+          AM-EV-PINCH AM-EV-PAN AM-EV-DOUBLE-TAP AM-EV-NATIVE-EVENT AM-EV-LIFECYCLE
           AM-EV-KIND-MAX AM-EV-KIND-MAX-WAVE3 AM-EV-KIND-MAX-UI
           AM-EFF-TIMER AM-EFF-LOG AM-EFF-HAPTIC AM-EFF-HTTP AM-EFF-STORAGE AM-EFF-NATIVE
           AM-CAP-NONE AM-CAP-TIMER AM-CAP-LOG AM-CAP-HAPTIC AM-CAP-NET AM-CAP-STORAGE
@@ -271,6 +276,24 @@
   (def AM-PROP-ANIM-DURATION-MS () -> i64 27)
   (def AM-PROP-ANIM-CURVE () -> i64 28)
   (def AM-PROP-SHEET-DETENT () -> i64 29)
+  (def AM-PROP-INPUT-TYPE () -> i64 30)
+  (def AM-PROP-RETURN-KEY () -> i64 31)
+  (def AM-PROP-FOCUSED () -> i64 32)
+  (def AM-INPUT-TEXT () -> i64 0)
+  (def AM-INPUT-EMAIL () -> i64 1)
+  (def AM-INPUT-NUMBER () -> i64 2)
+  (def AM-INPUT-SEARCH () -> i64 3)
+  (def AM-INPUT-PASSWORD () -> i64 4)
+  (def AM-RETURN-DEFAULT () -> i64 0)
+  (def AM-RETURN-DONE () -> i64 1)
+  (def AM-RETURN-NEXT () -> i64 2)
+  (def AM-RETURN-SEARCH () -> i64 3)
+  (def AM-RETURN-SEND () -> i64 4)
+  (def AM-LIFECYCLE-FOREGROUND () -> i64 0)
+  (def AM-LIFECYCLE-BACKGROUND () -> i64 1)
+  (def AM-LIFECYCLE-MEMORY-WARN () -> i64 2)
+  (def AM-LIFECYCLE-THEME-LIGHT () -> i64 3)
+  (def AM-LIFECYCLE-THEME-DARK () -> i64 4)
 
   ;; UTF-8 string prop IDs: Legacy 100..105, Wave 3 106..107, UI v1 108..109.
   (def AM-PROP-TEXT () -> i64 100)
@@ -327,6 +350,7 @@
   (def AM-EV-PAN () -> i64 16)
   (def AM-EV-DOUBLE-TAP () -> i64 17)
   (def AM-EV-NATIVE-EVENT () -> i64 18)
+  (def AM-EV-LIFECYCLE () -> i64 19)
   (def AM-EV-KIND-MAX () -> i64 9)
   (def AM-EV-KIND-MAX-WAVE3 () -> i64 14)
   (def AM-EV-KIND-MAX-UI () -> i64 18)
@@ -449,7 +473,7 @@
     (cond
       ((= profile 0) (and (>= prop-id 1) (<= prop-id 17)))
       ((= profile 1) (and (>= prop-id 1) (<= prop-id 22)))
-      ((= profile 2) (and (>= prop-id 1) (<= prop-id 29)))
+      ((= profile 2) (and (>= prop-id 1) (<= prop-id 32)))
       (t nil)))
 
   ;; Return true iff prop-id is an admitted UTF-8 string prop for profile.
@@ -466,7 +490,7 @@
       (cond
         ((= profile 0) legacy)
         ((= profile 1) (or legacy (and (>= ev-kind 11) (<= ev-kind 14))))
-        ((= profile 2) (or legacy (and (>= ev-kind 11) (<= ev-kind 18))))
+        ((= profile 2) (or legacy (and (>= ev-kind 11) (<= ev-kind 19))))
         (t nil))))
 
   ;; Explicit VNode/AM_BP_BIND_EVENT bindability predicate (18 on AM_VIEW_NATIVE only).
@@ -531,7 +555,7 @@
       ((or (= prop-id 5) (= prop-id 6) (= prop-id 17))
        (and (>= val 0) (<= val 536870911)))
       ((= prop-id 8) (and (>= val 0) (<= val 255)))
-      ((or (= prop-id 10) (= prop-id 11) (= prop-id 12) (= prop-id 20))
+      ((or (= prop-id 10) (= prop-id 11) (= prop-id 12) (= prop-id 20) (= prop-id 32))
        (or (= val 0) (= val 1)))
       ((= prop-id 14) (and (>= val 0) (<= val 65535)))
       ((or (= prop-id 15) (= prop-id 18) (= prop-id 21) (= prop-id 29))
@@ -544,6 +568,7 @@
       ((= prop-id 26) (and (>= val -5760) (<= val 5760)))
       ((= prop-id 27) (and (>= val 0) (<= val 10000)))
       ((= prop-id 28) (and (>= val 0) (<= val 3)))
+      ((or (= prop-id 30) (= prop-id 31)) (and (>= val 0) (<= val 4)))
       (t nil)))
 
   ;; Return true iff x lies within the signed 59-bit I_MOB domain.

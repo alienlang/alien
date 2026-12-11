@@ -344,18 +344,9 @@ static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
   return n.view == v ? n : nil;
 }
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n);
+static void applyTextFieldFormProp(AMUIKitNode *n, uint16_t p, int32_t x);
 static bool supportsGestureTap(AmViewKind kind) {
-  switch (kind) {
-  case AM_VIEW_BOX:
-  case AM_VIEW_VSTACK:
-  case AM_VIEW_HSTACK:
-  case AM_VIEW_ZSTACK:
-  case AM_VIEW_TEXT:
-  case AM_VIEW_IMAGE:
-    return true;
-  default:
-    return false;
-  }
+  return kind <= AM_VIEW_TEXT || kind == AM_VIEW_IMAGE;
 }
 static void applyPendingText(AMUIKitViewController *vc, AMUIKitNode *n) {
   if (n.kind != AM_VIEW_TEXT_FIELD || n.pendingText == nil ||
@@ -1012,6 +1003,11 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
   case AM_PROP_SHEET_DETENT:
     n.sheetDetent = x;
     break;
+  case AM_PROP_INPUT_TYPE:
+  case AM_PROP_RETURN_KEY:
+  case AM_PROP_FOCUSED:
+    applyTextFieldFormProp(n, p, x);
+    break;
   case AM_PROP_NAV_TRANSITION:
     n.navTransition = (uint8_t)x;
     break;
@@ -1248,7 +1244,7 @@ static int ui_bind(void *c, uint32_t id, uint8_t ev, uint32_t hd, uint32_t ep,
                    uint64_t incarnation, uint32_t gen, uint32_t jump) {
   AMUIKitViewController *vc = VC(c);
   AMUIKitNode *n = N(vc, id);
-  if (!n || !am_profile_event_admitted(AM_PROFILE_UI_V1, ev))
+  if (!n || ev > AM_EV_KIND_MAX_UI || !am_profile_event_bindable(AM_PROFILE_UI_V1, n.kind, ev))
     return AM_ERR_INVALID;
   if (ev == AM_EV_NATIVE_EVENT && n->_handlers[ev] != hd)
     n.bindGen += 1;

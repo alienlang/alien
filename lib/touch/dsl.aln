@@ -19,6 +19,7 @@
           p-image-fit p-image-aspect p-image-uri p-image-placeholder
           p-refreshing p-nav-transition p-a11y-traits
           p-scale p-translate p-rotate p-anim p-sheet-detent
+          p-input-type p-return-key p-focused
           p-native-kind p-native-config
           on-tap on-long-press on-text-change on-toggle on-scroll
           on-swipe on-refresh on-pinch on-pan on-double-tap on-native
@@ -309,6 +310,18 @@
   ;; Set UI v1 sheet detent mode (0=large, 1=medium, 2=medium_and_large).
   (def p-sheet-detent ((n ui/VNode) (detent i64)) -> ui/VNode
     (ui/vnode-set-i32 n (p/AM-PROP-SHEET-DETENT) detent))
+
+  ;; Set UI v1 text field input type (0=text, 1=email, 2=number, 3=search, 4=password).
+  (def p-input-type ((n ui/VNode) (kind i64)) -> ui/VNode
+    (ui/vnode-set-i32 n (p/AM-PROP-INPUT-TYPE) kind))
+
+  ;; Set UI v1 keyboard return key action (0=default, 1=done, 2=next, 3=search, 4=send).
+  (def p-return-key ((n ui/VNode) (action i64)) -> ui/VNode
+    (ui/vnode-set-i32 n (p/AM-PROP-RETURN-KEY) action))
+
+  ;; Set UI v1 declarative focus state (0=blur, 1=focus) on AM_VIEW_TEXT_FIELD.
+  (def p-focused ((n ui/VNode) (focused bool)) -> ui/VNode
+    (ui/vnode-set-i32 n (p/AM-PROP-FOCUSED) (if focused 1 0)))
 
   ;; Set UI v1 immutable native view kind identifier on AM_VIEW_NATIVE.
   (def p-native-kind ((n ui/VNode) (kind str)) -> ui/VNode

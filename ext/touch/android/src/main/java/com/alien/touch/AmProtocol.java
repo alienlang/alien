@@ -264,6 +264,9 @@ public final class AmProtocol {
     public static final int PROP_ANIM_DURATION_MS = 27;
     public static final int PROP_ANIM_CURVE = 28;
     public static final int PROP_SHEET_DETENT = 29;
+    public static final int PROP_INPUT_TYPE = 30;
+    public static final int PROP_RETURN_KEY = 31;
+    public static final int PROP_FOCUSED = 32;
     public static final int PROP_IMAGE_URI = 106;
     public static final int PROP_IMAGE_PLACEHOLDER = 107;
     public static final int PROP_NATIVE_KIND = 108;
@@ -275,6 +278,21 @@ public final class AmProtocol {
     public static final int SHEET_DETENT_LARGE = 0;
     public static final int SHEET_DETENT_MEDIUM = 1;
     public static final int SHEET_DETENT_MEDIUM_AND_LARGE = 2;
+    public static final int INPUT_TEXT = 0;
+    public static final int INPUT_EMAIL = 1;
+    public static final int INPUT_NUMBER = 2;
+    public static final int INPUT_SEARCH = 3;
+    public static final int INPUT_PASSWORD = 4;
+    public static final int RETURN_DEFAULT = 0;
+    public static final int RETURN_DONE = 1;
+    public static final int RETURN_NEXT = 2;
+    public static final int RETURN_SEARCH = 3;
+    public static final int RETURN_SEND = 4;
+    public static final int LIFECYCLE_FOREGROUND = 0;
+    public static final int LIFECYCLE_BACKGROUND = 1;
+    public static final int LIFECYCLE_MEMORY_WARN = 2;
+    public static final int LIFECYCLE_THEME_LIGHT = 3;
+    public static final int LIFECYCLE_THEME_DARK = 4;
     public static final int GEST_PHASE_BEGIN = 0;
     public static final int GEST_PHASE_CHANGE = 1;
     public static final int GEST_PHASE_END = 2;
@@ -289,6 +307,7 @@ public final class AmProtocol {
     public static final int EV_DOUBLE_TAP = 17;
     public static final int EV_NATIVE_EVENT = 18;
     public static final int EV_KIND_MAX_UI = 18;
+    public static final int EV_LIFECYCLE = 19;
     public static final int EFF_NATIVE = 6;
     public static final int CAP_NATIVE = 32;
 
@@ -309,7 +328,7 @@ public final class AmProtocol {
     public static boolean isProfileI32Prop(int profile, int propId) {
         if (profile == PROFILE_LEGACY_V1) return propId >= PROP_BG_RGBA && propId <= PROP_SCROLL_CONTENT_H;
         if (profile == PROFILE_WAVE3_V1)  return propId >= PROP_BG_RGBA && propId <= PROP_A11Y_TRAITS;
-        if (profile == PROFILE_UI_V1)     return propId >= PROP_BG_RGBA && propId <= PROP_SHEET_DETENT;
+        if (profile == PROFILE_UI_V1)     return propId >= PROP_BG_RGBA && propId <= PROP_FOCUSED;
         return false;
     }
 
@@ -324,7 +343,7 @@ public final class AmProtocol {
         boolean legacy = evKind >= EV_VIEWPORT && evKind <= EV_EFFECT_RESULT;
         if (profile == PROFILE_LEGACY_V1) return legacy;
         if (profile == PROFILE_WAVE3_V1)  return legacy || (evKind >= EV_SWIPE && evKind <= EV_DEEP_LINK);
-        if (profile == PROFILE_UI_V1)     return legacy || (evKind >= EV_SWIPE && evKind <= EV_NATIVE_EVENT);
+        if (profile == PROFILE_UI_V1)     return legacy || (evKind >= EV_SWIPE && evKind <= EV_LIFECYCLE);
         return false;
     }
 
@@ -441,6 +460,7 @@ public final class AmProtocol {
             case PROP_ENABLED:
             case PROP_CLIP:
             case PROP_REFRESHING:
+            case PROP_FOCUSED:
                 return val == 0 || val == 1;
             case PROP_MAX_LINES:
                 return val >= 0 && val <= 65535;
@@ -466,6 +486,9 @@ public final class AmProtocol {
                 return val >= 0 && val <= 10000;
             case PROP_ANIM_CURVE:
                 return val >= 0 && val <= 3;
+            case PROP_INPUT_TYPE:
+            case PROP_RETURN_KEY:
+                return val >= 0 && val <= 4;
             default:
                 return false;
         }

@@ -103,6 +103,7 @@ const lKey = (e) => `${e.screen}:${e.root}:${e.pres}`;
 const px = (v) => v / 16 + "px";
 const TAGS = { 5: "button", 6: "input", 7: "img", 10: "input" };
 const SCR = { overflowY: "auto", overscrollBehaviorY: "contain" };
+const IT = "text email text search password  done next search send".split(" ");
 export class Reconciler {
 constructor(o) {
 OA(this, o, { els: new Map(), committed: emptyShadow(), vp: { wQ4: 0, hQ4: 0, safeTopQ4: 0 }, layers: [], gen: 0 });
@@ -168,7 +169,14 @@ for (const [a, i] of [["aria-label", 103], ["role", 104], ["data-testid", 105]])
 if (k !== 9 || i !== 104) str[i] === undefined ? el.removeAttribute(a) : el.setAttribute(a, str[i]);
 if (k === 4 && n.f) renderPlan(el, this.measurer.planFor(n.id, text, fz, fw, p[14] | 0, n.f[2]));
 if (k === 5) el.textContent = text;
-if (k === 6) { if (this.doc.activeElement !== el || (p[13] | 0) & 1) el.value = text; el.placeholder = str[101] ?? ""; }
+if (k === 6) {
+const it = p[30] | 0, fc = p[32] | 0, tp = IT[it] || "text";
+if (el.type !== tp) { el.amIme = 0; el.type = tp; }
+el.inputMode = it === 2 ? "numeric" : "";
+el.enterKeyHint = IT[5 + (p[31] | 0)] || ""; el.placeholder = str[101] ?? "";
+if (!el.amIme && (this.doc.activeElement !== el || (p[13] | 0) & 1)) el.value = text;
+if ((prev?.p[32] | 0) !== fc) fc ? el.focus?.() : el.blur?.();
+}
 if (k === 7) {
 if (/^[\w.-]+(\/[\w.-]+)*$/.test(str[102] || "") && !str[102].includes("..")) { const u = this.assetUrl(str[102]); if (el.amSrc !== u) el.src = el.amSrc = u; }
 el.style.objectFit = ["contain", "cover", "fill"][p[18] | 0] || "contain";

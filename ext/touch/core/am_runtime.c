@@ -852,7 +852,8 @@ static int process_event(AmApp *app, NodeIdx *ix, const AmEvRec *r, bool allow_u
              * standalone invocation fails closed. */
             return AM_ERR_INVALID;
         case AM_EV_DEEP_LINK:
-            /* §A.5.4 defense in depth: step_inner already verified singleton,
+        case AM_EV_LIFECYCLE:
+            /* §A.5.4 / Wave 26D defense in depth: step_inner already verified singleton,
              * flags==0, has_tree, in_sync, and committed_code_epoch. */
             if (!app->has_tree || !allow_ui || r->arg3_u != app->committed_code_epoch) {
                 return AM_ERR_INVALID;
@@ -1135,7 +1136,7 @@ static int step_inner(AmApp *app, const uint8_t *amev, size_t len, AmPatchEnvelo
         uint8_t k = app->ev_recs[i].kind;
         if (k == AM_EV_VIEWPORT) has_vp = true;
         else if (k == AM_EV_INSETS) has_insets = true;
-        else if (k == AM_EV_DEEP_LINK) has_dl = true;
+        else if (k == AM_EV_DEEP_LINK || k == AM_EV_LIFECYCLE) has_dl = true;
     }
     /* §A.5.4 DEEP_LINK admission (checked before quarantine/recovery/damping):
      * must be a singleton flags-0 batch after first mount, in sync with the
