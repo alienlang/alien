@@ -1726,10 +1726,12 @@
           ((fx<= lsn (rd st (hx ckpt))) (replay-recs (wr st (hx rnext) (fx+ lsn 1)) p (fx+ w sz) nw))
           (t
            (let* ((ml (if (fx> lsn (rd st (hx lsn))) lsn (rd st (hx lsn))))
-                  (rows (fx+ (rd st (hx rows)) (wb/rec-row-delta ty)))
-                  ((s1 !i64-vec) (wr (wr (wr st (hx lsn) ml) (hx rows) rows) (hx rnext) (fx+ lsn 1)))
+                  (cur-rows (rd st (hx rows))) (rdlt (wb/rec-row-delta ty))
+                  (rows-bad (or (and (fx< rdlt 0) (fx< cur-rows (fx- 0 rdlt))) (and (fx> rdlt 0) (fx> cur-rows (fx- 1152921504606846975 rdlt)))))
+                  ((s1 !i64-vec) (if rows-bad (set-err st (PG-ERR-WAL)) (wr (wr (wr st (hx lsn) ml) (hx rows) (fx+ cur-rows rdlt)) (hx rnext) (fx+ lsn 1))))
                   ((s2 !i64-vec)
                    (cond
+                     (rows-bad s1)
                      ((or (fx= ty (wx rowinc)) (fx= ty (wx rowdec)) (fx= ty (wx sput)) (fx= ty (wx sflush))) s1)
                      ((fx= ty (wx rowadd)) (replay-rowadd s1 p o))
                      ((fx= ty (wx rowset)) (if (fx>= (bytes-i64-at p (fx+ o 24)) 0) (wr s1 (hx rows) (bytes-i64-at p (fx+ o 24))) (set-err s1 (PG-ERR-WAL))))
