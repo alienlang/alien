@@ -37,17 +37,9 @@
   (def- height ((x Node)) -> i64
     (match x ((Leaf _ _ _ _) 0) ((LeafPair _ _ _ _ _ _ _ _) 1) ((Fork _ _ _ _ _ _ h) h)))
 
-  ;; Creates a packed identity vector for root membership using 4-wide fused stores.
+  ;; Creates a packed identity vector for root membership (param 0 enables __pwf).
   (def- row-ids ((a !i32-vec) (i i64) (r i64)) -> i32-vec
-    (cond
-      ((fx<= (fx+ i 4) r)
-       (let* (((w0 !i32-vec) (i32-vec-set a i i))
-              ((w1 !i32-vec) (i32-vec-set w0 (fx+ i 1) (fx+ i 1)))
-              ((w2 !i32-vec) (i32-vec-set w1 (fx+ i 2) (fx+ i 2)))
-              ((w3 !i32-vec) (i32-vec-set w2 (fx+ i 3) (fx+ i 3))))
-         (row-ids w3 (fx+ i 4) r)))
-      ((fx= i r) a)
-      (t (row-ids (i32-vec-set a i i) (fx+ i 1) r))))
+    (if (fx= i r) a (row-ids (i32-vec-set a i i) (fx+ i 1) r)))
 
   ;; Sums 4 dense regression gradients in exact left-to-right row order.
   (def- totals-reg ((ids i32-vec) (grad f64-vec) (i i64) (hi i64) (g f64)) -> f64
@@ -101,33 +93,33 @@
             ((_q2 !f64-vec) (hreg-four ,bs ,off 8 4096 ,g ,one _q1)))
        (hreg-four ,bs ,off 12 6144 ,g ,one _q2)))
 
-  ;; 6-parameter zero-spill root histogram fill for 16-feature dense regression (binds row offset and g once).
-  (def- hist-reg-root16 ((bs u8-vec) (grad f64-vec) (i i64) (rows i64) (one f64) (v !f64-vec)) -> f64-vec
+  ;; 6-parameter zero-spill root histogram fill for 16-feature dense regression (param 0 v enables __pwf).
+  (def- hist-reg-root16 ((v !f64-vec) (bs u8-vec) (grad f64-vec) (i i64) (rows i64) (one f64)) -> !f64-vec
     (if (fx= i rows) v
       (let ((off (fx* i 16)) (g (f64-vec-ref grad i)))
-        (hist-reg-root16 bs grad (fx+ i 1) rows one (hreg-sixteen bs off g one v)))))
+        (hist-reg-root16 (hreg-sixteen bs off g one v) bs grad (fx+ i 1) rows one))))
 
-  ;; Row-major histogram fill for 16-feature regression nodes (loads ids[i] and grad[r] once per 16 features).
-  (def- hist-reg-16 ((bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64) (v !f64-vec)) -> f64-vec
+  ;; Row-major histogram fill for 16-feature regression nodes (param 0 v enables __pwf).
+  (def- hist-reg-16 ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
     (if (fx= i hi) v
       (let* ((r (i32-vec-ref ids i)) (off (fx* r 16)) (g (f64-vec-ref grad r)))
-        (hist-reg-16 bs ids grad (fx+ i 1) hi one (hreg-sixteen bs off g one v)))))
+        (hist-reg-16 (hreg-sixteen bs off g one v) bs ids grad (fx+ i 1) hi one))))
 
-  ;; Walks all features of one row 4-wide for general-dimension regression histograms.
-  (def- hist-reg-feats ((bs u8-vec) (off i64) (j i64) (dim i64) (base i64) (g f64) (one f64) (v !f64-vec)) -> !f64-vec
+  ;; Walks all features of one row 4-wide for general-dimension regression histograms (param 0 v enables __pwf).
+  (def- hist-reg-feats ((v !f64-vec) (bs u8-vec) (off i64) (j i64) (dim i64) (base i64) (g f64) (one f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) dim)
-       (hist-reg-feats bs off (fx+ j 4) dim (fx+ base 2048) g one (hreg-four bs off j base g one v)))
+       (hist-reg-feats (hreg-four bs off j base g one v) bs off (fx+ j 4) dim (fx+ base 2048) g one))
       ((fx= j dim) v)
-      (t (hist-reg-feats bs off (fx+ j 1) dim (fx+ base 512) g one (hreg-lane bs off j base g one v)))))
+      (t (hist-reg-feats (hreg-lane bs off j base g one v) bs off (fx+ j 1) dim (fx+ base 512) g one))))
 
-  ;; Row-major histogram fill for arbitrary-dimension regression nodes.
-  (def- hist-reg-gen ((bs u8-vec) (ids i32-vec) (grad f64-vec) (dim i64) (i i64) (hi i64)
-                      (one f64) (v !f64-vec)) -> f64-vec
+  ;; Row-major histogram fill for arbitrary-dimension regression nodes (param 0 v enables __pwf).
+  (def- hist-reg-gen ((v !f64-vec) (bs u8-vec) (ids i32-vec) (grad f64-vec) (dim i64) (i i64) (hi i64)
+                      (one f64)) -> !f64-vec
     (if (fx= i hi) v
       (let ((r (i32-vec-ref ids i)))
-        (hist-reg-gen bs ids grad dim (fx+ i 1) hi one
-          (hist-reg-feats bs (fx* r dim) 0 dim 0 (f64-vec-ref grad r) one v)))))
+        (hist-reg-gen (hist-reg-feats v bs (fx* r dim) 0 dim 0 (f64-vec-ref grad r) one)
+          bs ids grad dim (fx+ i 1) hi one))))
 
   ;; Updates one binary-loss feature's [g, h, count] bucket using already-loaded g, h, and 1.0.
   (defmacro hbin-lane (bs off j base g h one v)
@@ -145,32 +137,32 @@
             ((_v2 !f64-vec) (hbin-lane ,bs ,off (fx+ ,j0 2) (fx+ ,b0 1536) ,g ,h ,one _v1)))
        (hbin-lane ,bs ,off (fx+ ,j0 3) (fx+ ,b0 2304) ,g ,h ,one _v2)))
 
-  ;; Row-major binary-loss histogram fill for 16-feature nodes (loads ids[i], g, h once per 16 features).
-  (def- hist-bin-16 ((bs u8-vec) (ids i32-vec) (gh f64-vec) (i i64) (hi i64) (one f64) (v !f64-vec)) -> f64-vec
+  ;; Row-major binary-loss histogram fill for 16-feature nodes (param 0 v enables __pwf).
+  (def- hist-bin-16 ((v !f64-vec) (bs u8-vec) (ids i32-vec) (gh f64-vec) (i i64) (hi i64) (one f64)) -> !f64-vec
     (if (fx= i hi) v
       (let* ((r (i32-vec-ref ids i)) (off (fx* r 16)) (gi (fx* r 2))
              (g (f64-vec-ref gh gi)) (h (f64-vec-ref gh (fx+ gi 1)))
              ((v0 !f64-vec) (hbin-four bs off 0 0 g h one v))
              ((v1 !f64-vec) (hbin-four bs off 4 3072 g h one v0))
              ((v2 !f64-vec) (hbin-four bs off 8 6144 g h one v1)))
-        (hist-bin-16 bs ids gh (fx+ i 1) hi one (hbin-four bs off 12 9216 g h one v2)))))
+        (hist-bin-16 (hbin-four bs off 12 9216 g h one v2) bs ids gh (fx+ i 1) hi one))))
 
-  ;; Walks all features of one binary-loss row 4-wide after loading g and h once.
-  (def- hist-bin-feats ((bs u8-vec) (off i64) (j i64) (dim i64) (base i64) (g f64) (h f64)
-                        (one f64) (v !f64-vec)) -> !f64-vec
+  ;; Walks all features of one binary-loss row 4-wide after loading g and h once (param 0 v enables __pwf).
+  (def- hist-bin-feats ((v !f64-vec) (bs u8-vec) (off i64) (j i64) (dim i64) (base i64) (g f64) (h f64)
+                        (one f64)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) dim)
-       (hist-bin-feats bs off (fx+ j 4) dim (fx+ base 3072) g h one (hbin-four bs off j base g h one v)))
+       (hist-bin-feats (hbin-four bs off j base g h one v) bs off (fx+ j 4) dim (fx+ base 3072) g h one))
       ((fx= j dim) v)
-      (t (hist-bin-feats bs off (fx+ j 1) dim (fx+ base 768) g h one (hbin-lane bs off j base g h one v)))))
+      (t (hist-bin-feats (hbin-lane bs off j base g h one v) bs off (fx+ j 1) dim (fx+ base 768) g h one))))
 
-  ;; Row-major binary-loss histogram fill (loads ids[i], g, h once per dim features).
-  (def- hist-bin-gen ((bs u8-vec) (ids i32-vec) (gh f64-vec) (dim i64) (i i64) (hi i64)
-                      (one f64) (v !f64-vec)) -> f64-vec
+  ;; Row-major binary-loss histogram fill (param 0 v enables __pwf).
+  (def- hist-bin-gen ((v !f64-vec) (bs u8-vec) (ids i32-vec) (gh f64-vec) (dim i64) (i i64) (hi i64)
+                      (one f64)) -> !f64-vec
     (if (fx= i hi) v
       (let* ((r (i32-vec-ref ids i)) (j (fx* 2 r)))
-        (hist-bin-gen bs ids gh dim (fx+ i 1) hi one
-          (hist-bin-feats bs (fx* r dim) 0 dim 0 (f64-vec-ref gh j) (f64-vec-ref gh (fx+ j 1)) one v)))))
+        (hist-bin-gen (hist-bin-feats v bs (fx* r dim) 0 dim 0 (f64-vec-ref gh j) (f64-vec-ref gh (fx+ j 1)) one)
+          bs ids gh dim (fx+ i 1) hi one))))
 
   ;; Computes G^2/(H+lambda) divide-first to limit intermediate overflow, in the caller's float registers.
   (defmacro newton-score (grad hess lam)
@@ -185,8 +177,8 @@
            ((c5 !f64-vec) (f64-vec-set c4 4 min-leaf)))
       (f64-vec-set c5 5 max-c)))
 
-  ;; Zero-allocation Wave-10 NHR binary-loss scan (3-lane buckets): returns -1 or best-off.
-  (def- scan-feature ((v f64-vec) (cfg f64-vec) (off i64) (end i64)
+  ;; Zero-allocation binary-loss scan (3-lane buckets) over borrowed histogram: returns -1 or best-off.
+  (def- scan-feature ((v &f64-vec) (cfg f64-vec) (off i64) (end i64)
                       (gl f64) (hl f64) (cnt f64) (best f64) (best-off i64)) -> i64
     (if (fx= off end) best-off
       (let ((c0 (f64-vec-ref v (fx+ off 2))) (next (fx+ off 3)))
@@ -204,7 +196,7 @@
                      (scan-feature v cfg next end ng nh c best best-off))))))))))
 
   ;; Recomputes exact gain and left count for a winning binary-loss feature (called at most ~2x per node).
-  (def- bin-win ((v f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (hl f64) (cnt f64)) -> (pair f64 i64)
+  (def- bin-win ((v &f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (hl f64) (cnt f64)) -> (pair f64 i64)
     (if (fx> off stop)
       (let* ((g (f64-vec-ref cfg 0)) (h (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2)) (rh (f64- h hl))
              (gain (f64- (f64+ (newton-score gl hl lam)
@@ -213,8 +205,8 @@
       (bin-win v cfg (fx+ off 3) stop (f64+ gl (f64-vec-ref v off))
         (f64+ hl (f64-vec-ref v (fx+ off 1))) (f64+ cnt (f64-vec-ref v (fx+ off 2))))))
 
-  ;; Zero-allocation Wave-10 NHR exact regression scan: returns -1 if no bin beats best, else best-off.
-  (def- scan-reg-exact ((v f64-vec) (cfg f64-vec) (off i64) (end i64)
+  ;; Zero-allocation exact regression scan over borrowed histogram: returns -1 if no bin beats best, else best-off.
+  (def- scan-reg-exact ((v &f64-vec) (cfg f64-vec) (off i64) (end i64)
                         (gl f64) (cnt f64) (best f64) (best-off i64)) -> i64
     (if (fx= off end) best-off
       (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
@@ -233,7 +225,7 @@
                      (scan-reg-exact v cfg next end ng c best best-off))))))))))
 
   ;; Recomputes exact gain and left count for the rare winning feature (called at most ~2x per node).
-  (def- reg-win ((v f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (cnt f64)) -> (pair f64 i64)
+  (def- reg-win ((v &f64-vec) (cfg f64-vec) (off i64) (stop i64) (gl f64) (cnt f64)) -> (pair f64 i64)
     (if (fx> off stop)
       (let* ((g (f64-vec-ref cfg 0)) (size (f64-vec-ref cfg 1)) (lam (f64-vec-ref cfg 2))
              (r (f64- size cnt)) (rg (f64- g gl))
@@ -242,8 +234,8 @@
         (cons (f64- (f64+ lscore rscore) (f64-vec-ref cfg 3)) (f64->int cnt)))
       (reg-win v cfg (fx+ off 2) stop (f64+ gl (f64-vec-ref v off)) (f64+ cnt (f64-vec-ref v (fx+ off 1))))))
 
-  ;; Zero-allocation Wave-10 NHR regression scan with runner-up tracking: packs (best-off+1)<<24 | (run-off+1).
-  (def- scan-reg-cert ((v f64-vec) (cfg f64-vec) (off i64) (end i64)
+  ;; Zero-allocation regression scan with runner-up tracking over borrowed histogram: packs (best-off+1)<<24 | (run-off+1).
+  (def- scan-reg-cert ((v &f64-vec) (cfg f64-vec) (off i64) (end i64)
                        (gl f64) (cnt f64) (best f64) (runner f64) (best-off i64) (run-off i64)) -> i64
     (if (fx= off end) (fxor (fxshl (fx+ best-off 1) 24) (fx+ run-off 1))
       (let ((c0 (f64-vec-ref v (fx+ off 1))) (next (fx+ off 2)))
@@ -264,8 +256,8 @@
                       (scan-reg-cert v cfg next end ng c best gain best-off off))
                      (t (scan-reg-cert v cfg next end ng c best runner best-off run-off)))))))))))
 
-  ;; Scans all features in ascending order so strict gain comparison preserves deterministic tie breaking.
-  (def- scan-multi ((v f64-vec) (cfg f64-vec) (dim i64) (stride i64) (j i64) (best Cut) (certify bool)) -> Cut
+  ;; Scans all features in ascending order via borrowed &f64-vec so hist stays linear for in-place subtraction.
+  (def- scan-multi ((v &f64-vec) (cfg f64-vec) (dim i64) (stride i64) (j i64) (best Cut) (certify bool)) -> Cut
     (if (fx= j dim) best
       (let* ((off (fx* stride (fx* 256 j))) (end (fx+ off (fx* 255 stride))) (gain (cut-gain best)))
         (cond
@@ -296,45 +288,44 @@
                             best)))
                (scan-multi v cfg dim stride (fx+ j 1) next nil)))))))
 
-  ;; Stably partitions one row slice into a single output buffer ([0, left) and [left, size)) 2-wide.
-  ;; Uses L1-hot feature-major bin column bs[base + r] (zero stride multiply, 20 KB working set).
-  (def- divide ((bs u8-vec) (ids i32-vec) (base i64) (bin i64) (i i64) (hi i64)
-                (out !i32-vec) (a i64) (b0 i64)) -> i32-vec
+  ;; Stably partitions one row slice into a single output buffer ([0, left) and [left, size)) 2-wide (param 0 enables __pwf).
+  (def- divide ((out !i32-vec) (bs u8-vec) (ids i32-vec) (base i64) (bin i64) (i i64) (hi i64)
+                (a i64) (b0 i64)) -> i32-vec
     (cond
       ((fx<= (fx+ i 2) hi)
        (let ((r0 (i32-vec-ref ids i)) (r1 (i32-vec-ref ids (fx+ i 1))))
          (if (fx<= (u8-vec-ref bs (fx+ base r0)) bin)
            (let (((w0 !i32-vec) (i32-vec-set out a r0)))
              (if (fx<= (u8-vec-ref bs (fx+ base r1)) bin)
-               (divide bs ids base bin (fx+ i 2) hi (i32-vec-set w0 (fx+ a 1) r1) (fx+ a 2) b0)
-               (divide bs ids base bin (fx+ i 2) hi (i32-vec-set w0 b0 r1) (fx+ a 1) (fx+ b0 1))))
+               (divide (i32-vec-set w0 (fx+ a 1) r1) bs ids base bin (fx+ i 2) hi (fx+ a 2) b0)
+               (divide (i32-vec-set w0 b0 r1) bs ids base bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))))
            (let (((w0 !i32-vec) (i32-vec-set out b0 r0)))
              (if (fx<= (u8-vec-ref bs (fx+ base r1)) bin)
-               (divide bs ids base bin (fx+ i 2) hi (i32-vec-set w0 a r1) (fx+ a 1) (fx+ b0 1))
-               (divide bs ids base bin (fx+ i 2) hi (i32-vec-set w0 (fx+ b0 1) r1) a (fx+ b0 2)))))))
+               (divide (i32-vec-set w0 a r1) bs ids base bin (fx+ i 2) hi (fx+ a 1) (fx+ b0 1))
+               (divide (i32-vec-set w0 (fx+ b0 1) r1) bs ids base bin (fx+ i 2) hi a (fx+ b0 2)))))))
       ((fx= i hi) out)
       (t (let ((r (i32-vec-ref ids i)))
            (if (fx<= (u8-vec-ref bs (fx+ base r)) bin)
-             (divide bs ids base bin (fx+ i 1) hi (i32-vec-set out a r) (fx+ a 1) b0)
-             (divide bs ids base bin (fx+ i 1) hi (i32-vec-set out b0 r) a (fx+ b0 1)))))))
+             (divide (i32-vec-set out a r) bs ids base bin (fx+ i 1) hi (fx+ a 1) b0)
+             (divide (i32-vec-set out b0 r) bs ids base bin (fx+ i 1) hi a (fx+ b0 1)))))))
 
   ;; Calculates the regularized Newton leaf value, storing the leaf's row slice for training score writes.
   (def- leaf-value ((g f64) (h f64) (lambda2 f64) (ids i32-vec) (lo i64) (hi i64)) -> Node
     (let* ((d (f64+ h lambda2)) (w (if (f64> d 0.0) (f64/ (f64- 0.0 g) d) 0.0)))
       (Leaf w ids lo hi)))
 
-  ;; Zeroes and fills a node's histogram in row-major order, loading each row's gradient once.
-  (def- fresh-hist ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (is-root bool)) -> f64-vec
+  ;; Zeroes and fills a node's histogram in row-major order, returning a uniquely owned !f64-vec for in-place subtraction.
+  (def- fresh-hist ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (is-root bool)) -> !f64-vec
     (let* ((dim (train-dim ctx)) (bs (b/bins-row-ids (train-bins ctx))) (gh (train-gh ctx)))
       (if (train-binary ctx)
         (let (((v !f64-vec) (f64-vec-make (fx* dim 768) 0.0)))
-          (if (fx= dim 16) (hist-bin-16 bs ids gh lo hi 1.0 v)
-            (hist-bin-gen bs ids gh dim lo hi 1.0 v)))
+          (if (fx= dim 16) (hist-bin-16 v bs ids gh lo hi 1.0)
+            (hist-bin-gen v bs ids gh dim lo hi 1.0)))
         (let (((v !f64-vec) (f64-vec-make (fx* dim 512) 0.0)))
           (cond
-            ((and (fx= dim 16) is-root) (hist-reg-root16 bs gh 0 (train-rows ctx) 1.0 v))
-            ((fx= dim 16) (hist-reg-16 bs ids gh lo hi 1.0 v))
-            (t (hist-reg-gen bs ids gh dim lo hi 1.0 v)))))))
+            ((and (fx= dim 16) is-root) (hist-reg-root16 v bs gh 0 (train-rows ctx) 1.0))
+            ((fx= dim 16) (hist-reg-16 v bs ids gh lo hi 1.0))
+            (t (hist-reg-gen v bs ids gh dim lo hi 1.0)))))))
 
   ;; Builds the node's invariant scan config vector.
   (def- node-cfg ((ctx Train) (size i64) (g f64) (h f64)) -> f64-vec
@@ -362,7 +353,7 @@
           (split-reg-totals bs ids grad base bin (fx+ i 1) hi gl (f64+ gr gv))))))
 
   ;; Freezes one split, using zero-alloc LeafPair when both children are guaranteed leaves.
-  (def- branch ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64) (hist f64-vec)
+  (def- branch ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64) (hist !f64-vec)
                 (best Cut) (stride i64) (approx i64)) -> Node
     (let* ((size (fx- hi lo)) (a (cut-left-size best)) (b0 (fx- size a)) (f (cut-feature best))
            (bin (cut-bin best)) (bins (train-bins ctx)) (base (fx* f (train-rows ctx)))
@@ -374,7 +365,7 @@
                (wl (if (f64> dl 0.0) (f64/ (f64- 0.0 (car lr)) dl) 0.0))
                (wr (if (f64> dr 0.0) (f64/ (f64- 0.0 (cdr lr)) dr) 0.0)))
           (LeafPair f th bin wl wr ids lo hi))
-        (let* ((part (divide (b/bins-ids bins) ids base bin lo hi (i32-vec-make size 0) 0 a))
+        (let* ((part (divide (i32-vec-make size 0) (b/bins-ids bins) ids base bin lo hi 0 a))
                (next (fx- depth 1))
                (children (if (and (fx= stride 2) (fx> depth 1) (fx> budget 2) (fx>= size 128)
                                   (f64> (train-sum-error ctx) 0.0))
@@ -384,27 +375,27 @@
                (hx (height x)) (hy (height y)) (mh (fx+ 1 (if (fx> hx hy) hx hy))))
           (Fork f th x y (fx+ 1 (fx+ (nodes x) (nodes y))) (fx+ (leaves x) (leaves y)) mh)))))
 
-  ;; Fills only the smaller child from scratch. Left still consumes its leaf budget first.
-  (def- grow-paired ((ctx Train) (part i32-vec) (mid i64) (size i64) (parent f64-vec)
+  ;; Fills only the smaller child from scratch and subtracts in place into parent (zero large-child allocation).
+  (def- grow-paired ((ctx Train) (part i32-vec) (mid i64) (size i64) (parent !f64-vec)
                      (depth i64) (budget i64) (a i64) (b i64) (approx i64)) -> (pair Node Node)
     (if (fx<= a b)
-      (let* ((small (fresh-hist ctx part 0 mid nil))
-             (x (grow ctx part 0 mid depth (fx- budget 1) small 0 nil))
-             (large (f64-vec-axpy -1.0 small parent)))
+      (let* (((small !f64-vec) (fresh-hist ctx part 0 mid nil))
+             ((large !f64-vec) (f64-vec-axpy -1.0 small parent))
+             (x (grow ctx part 0 mid depth (fx- budget 1) small 0 nil)))
         (cons x (grow ctx part mid size depth (fx- budget (leaves x)) large (fx+ approx 1) nil)))
-      (let* ((small (fresh-hist ctx part mid size nil))
-             (large (f64-vec-axpy -1.0 small parent))
+      (let* (((small !f64-vec) (fresh-hist ctx part mid size nil))
+             ((large !f64-vec) (f64-vec-axpy -1.0 small parent))
              (x (grow ctx part 0 mid depth (fx- budget 1) large (fx+ approx 1) nil)))
         (cons x (grow ctx part mid size depth (fx- budget (leaves x)) small 0 nil)))))
 
   ;; Uses direct sums for small nodes and logistic Hessians.
   (def- grow-unpaired ((ctx Train) (part i32-vec) (mid i64) (size i64) (depth i64) (budget i64)) -> (pair Node Node)
-    (let ((x (grow ctx part 0 mid depth (fx- budget 1) nil 0 nil)))
-      (cons x (grow ctx part mid size depth (fx- budget (leaves x)) nil 0 nil))))
+    (let ((x (grow ctx part 0 mid depth (fx- budget 1) (f64-vec-make 0 0.0) 0 nil)))
+      (cons x (grow ctx part mid size depth (fx- budget (leaves x)) (f64-vec-make 0 0.0) 0 nil))))
 
-  ;; Retains exact split and leaf reductions, falling back cleanly when subtraction is uncertain.
+  ;; Retains exact split and leaf reductions, threading hint linearly for in-place sibling subtraction.
   (def- grow ((ctx Train) (ids i32-vec) (lo i64) (hi i64) (depth i64) (budget i64)
-              (hint (? f64-vec)) (approx i64) (is-root bool)) -> Node
+              (hint !f64-vec) (approx i64) (is-root bool)) -> Node
     (let* ((size (fx- hi lo)) (opts (train-opts ctx)) (lambda2 (gbdtoptions-lambda2 opts))
            (bin (train-binary ctx))
            (tot (if bin (totals-bin ids (train-gh ctx) lo hi 0.0 0.0)
@@ -414,10 +405,10 @@
       (if (or (fx= depth 0) (fx<= budget 1) (fx< size (fx* 2 (gbdtoptions-min-leaf opts))))
         (leaf-value g h lambda2 ids lo hi)
         (let* ((stride (if bin 3 2)) (cfg (node-cfg ctx size g h))
-               (hist (if (null hint) (fresh-hist ctx ids lo hi is-root) hint))
+               ((hist !f64-vec) (if (fx= (f64-vec-len hint) 0) (fresh-hist ctx ids lo hi is-root) hint))
                (best (scan-multi hist cfg (train-dim ctx) stride 0 (make-cut 0.0 -1 -1 0 0.0) (fx> approx 0))))
           (cond
-            ((not (certified? ctx best approx)) (grow ctx ids lo hi depth budget nil 0 is-root))
+            ((not (certified? ctx best approx)) (grow ctx ids lo hi depth budget (f64-vec-make 0 0.0) 0 is-root))
             ((fx< (cut-feature best) 0) (leaf-value g h lambda2 ids lo hi))
             (t (branch ctx ids lo hi depth budget hist best stride approx)))))))
 
@@ -429,46 +420,32 @@
           ((f64< v (f64- 0.0 m)) (max-grad-dense g j size (f64- 0.0 v)))
           (t (max-grad-dense g j size m))))))
 
-  ;; Extracts every odd-stride gradient from legacy interleaved [g, h] buffers into a dense vector.
-  (def- extract-grad ((gh f64-vec) (i i64) (rows i64) (v !f64-vec)) -> f64-vec
-    (if (fx= i rows) v (extract-grad gh (fx+ i 1) rows (f64-vec-set v i (f64-vec-ref gh (fx* i 2))))))
+  ;; Extracts every odd-stride gradient from legacy interleaved [g, h] buffers into a dense vector (param 0 enables __pwf).
+  (def- extract-grad ((v !f64-vec) (gh f64-vec) (i i64) (rows i64)) -> f64-vec
+    (if (fx= i rows) v (extract-grad (f64-vec-set v i (f64-vec-ref gh (fx* i 2))) gh (fx+ i 1) rows)))
 
-  ;; Writes one leaf's weight directly into delta[ids[lo..hi)] 4-wide using fused packed stores.
-  (def- fill-leaf-delta ((ids i32-vec) (i i64) (hi i64) (w f64) (delta !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 4) hi)
-       (let* (((d0 !f64-vec) (f64-vec-set delta (i32-vec-ref ids i) w))
-              ((d1 !f64-vec) (f64-vec-set d0 (i32-vec-ref ids (fx+ i 1)) w))
-              ((d2 !f64-vec) (f64-vec-set d1 (i32-vec-ref ids (fx+ i 2)) w))
-              ((d3 !f64-vec) (f64-vec-set d2 (i32-vec-ref ids (fx+ i 3)) w)))
-         (fill-leaf-delta ids (fx+ i 4) hi w d3)))
-      ((fx= i hi) delta)
-      (t (fill-leaf-delta ids (fx+ i 1) hi w (f64-vec-set delta (i32-vec-ref ids i) w)))))
+  ;; Writes one leaf's weight directly into delta[ids[lo..hi)] (param 0 delta enables __pwf).
+  (def- fill-leaf-delta ((delta !f64-vec) (ids i32-vec) (i i64) (hi i64) (w f64)) -> !f64-vec
+    (if (fx= i hi) delta
+      (fill-leaf-delta (f64-vec-set delta (i32-vec-ref ids i) w) ids (fx+ i 1) hi w)))
 
-  ;; Writes left or right leaf weight directly into delta[ids[lo..hi)] using L1-hot feature-major bins.
-  (def- fill-pair-delta ((bs u8-vec) (ids i32-vec) (base i64) (bin i64)
-                         (i i64) (hi i64) (wl f64) (wr f64) (delta !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ i 2) hi)
-       (let* ((r0 (i32-vec-ref ids i)) (r1 (i32-vec-ref ids (fx+ i 1)))
-              (w0 (if (fx<= (u8-vec-ref bs (fx+ base r0)) bin) wl wr))
-              (w1 (if (fx<= (u8-vec-ref bs (fx+ base r1)) bin) wl wr))
-              ((d0 !f64-vec) (f64-vec-set delta r0 w0)))
-         (fill-pair-delta bs ids base bin (fx+ i 2) hi wl wr (f64-vec-set d0 r1 w1))))
-      ((fx= i hi) delta)
-      (t (let* ((r (i32-vec-ref ids i))
-                (w (if (fx<= (u8-vec-ref bs (fx+ base r)) bin) wl wr)))
-           (fill-pair-delta bs ids base bin (fx+ i 1) hi wl wr (f64-vec-set delta r w))))))
+  ;; Writes left or right leaf weight directly into delta[ids[lo..hi)] using L1-hot feature-major bins (param 0 enables __pwf).
+  (def- fill-pair-delta ((delta !f64-vec) (bs u8-vec) (ids i32-vec) (base i64) (bin i64)
+                         (i i64) (hi i64) (wl f64) (wr f64)) -> !f64-vec
+    (if (fx= i hi) delta
+      (let* ((r (i32-vec-ref ids i))
+             (w (if (fx<= (u8-vec-ref bs (fx+ base r)) bin) wl wr)))
+        (fill-pair-delta (f64-vec-set delta r w) bs ids base bin (fx+ i 1) hi wl wr))))
 
   ;; Populates training-row predictions for the entire tree directly from leaf partitions (zero tree-scores).
-  (def- fill-delta ((x Node) (bs u8-vec) (rows i64) (delta !f64-vec)) -> !f64-vec
+  (def- fill-delta ((delta !f64-vec) (x Node) (bs u8-vec) (rows i64)) -> !f64-vec
     (match x
-      ((Leaf w ids lo hi) (fill-leaf-delta ids lo hi w delta))
-      ((LeafPair f _ bin wl wr ids lo hi) (fill-pair-delta bs ids (fx* f rows) bin lo hi wl wr delta))
-      ((Fork _ _ l r _ _ _) (fill-delta r bs rows (fill-delta l bs rows delta)))))
+      ((Leaf w ids lo hi) (fill-leaf-delta delta ids lo hi w))
+      ((LeafPair f _ bin wl wr ids lo hi) (fill-pair-delta delta bs ids (fx* f rows) bin lo hi wl wr))
+      ((Fork _ _ l r _ _ _) (fill-delta (fill-delta delta l bs rows) r bs rows))))
 
   ;; Packs preorder split words (feature + right*4096, or -1 for leaf) directly from the temporary tree.
-  (def- pack-splits ((x Node) (i i64) (splits !i32-vec)) -> !i32-vec
+  (def- pack-splits ((splits !i32-vec) (x Node) (i i64)) -> !i32-vec
     (match x
       ((Leaf _ _ _ _) (i32-vec-set splits i -1))
       ((LeafPair f _ _ _ _ _ _ _)
@@ -478,11 +455,11 @@
       ((Fork f _ l r _ _ _)
        (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
               ((s1 !i32-vec) (i32-vec-set splits i (fx+ f (fx* ri 4096))))
-              ((s2 !i32-vec) (pack-splits l li s1)))
-         (pack-splits r ri s2)))))
+              ((s2 !i32-vec) (pack-splits s1 l li)))
+         (pack-splits s2 r ri)))))
 
   ;; Packs preorder split thresholds and leaf weights directly from the temporary tree.
-  (def- pack-vals ((x Node) (i i64) (vals !f64-vec)) -> !f64-vec
+  (def- pack-vals ((vals !f64-vec) (x Node) (i i64)) -> !f64-vec
     (match x
       ((Leaf w _ _ _) (f64-vec-set vals i w))
       ((LeafPair _ th _ wl wr _ _ _)
@@ -492,11 +469,11 @@
       ((Fork _ th l r _ _ _)
        (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
               ((v1 !f64-vec) (f64-vec-set vals i th))
-              ((v2 !f64-vec) (pack-vals l li v1)))
-         (pack-vals r ri v2)))))
+              ((v2 !f64-vec) (pack-vals v1 l li)))
+         (pack-vals v2 r ri)))))
 
   ;; Fills a padded complete-binary-tree feature table for depth <= 6 (leaf subtrees pad with feature 0).
-  (def- fill-cfeats ((x Node) (slot i64) (rem i64) (cf !i32-vec)) -> !i32-vec
+  (def- fill-cfeats ((cf !i32-vec) (x Node) (slot i64) (rem i64)) -> !i32-vec
     (if (fx= rem 0) cf
       (match x
         ((Leaf _ _ _ _) cf)
@@ -504,42 +481,42 @@
         ((Fork f _ l r _ _ _)
          (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
                 ((c1 !i32-vec) (i32-vec-set cf slot f))
-                ((c2 !i32-vec) (fill-cfeats l ls (fx- rem 1) c1)))
-           (fill-cfeats r rs (fx- rem 1) c2))))))
+                ((c2 !i32-vec) (fill-cfeats c1 l ls (fx- rem 1))))
+           (fill-cfeats c2 r rs (fx- rem 1)))))))
 
   ;; Propagates a leaf weight down to every complete-tree leaf slot inside its padded subtree.
-  (def- pad-cvals ((slot i64) (rem i64) (w f64) (cv !f64-vec)) -> !f64-vec
+  (def- pad-cvals ((cv !f64-vec) (slot i64) (rem i64) (w f64)) -> !f64-vec
     (if (fx= rem 0) (f64-vec-set cv slot w)
       (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
-             ((v1 !f64-vec) (pad-cvals ls (fx- rem 1) w cv)))
-        (pad-cvals rs (fx- rem 1) w v1))))
+             ((v1 !f64-vec) (pad-cvals cv ls (fx- rem 1) w)))
+        (pad-cvals v1 rs (fx- rem 1) w))))
 
   ;; Fills complete-binary-tree thresholds (internal slots) and leaf weights (bottom row) for depth <= 6.
-  (def- fill-cvals ((x Node) (slot i64) (rem i64) (cv !f64-vec)) -> !f64-vec
+  (def- fill-cvals ((cv !f64-vec) (x Node) (slot i64) (rem i64)) -> !f64-vec
     (match x
-      ((Leaf w _ _ _) (pad-cvals slot rem w cv))
+      ((Leaf w _ _ _) (pad-cvals cv slot rem w))
       ((LeafPair _ th _ wl wr _ _ _)
        (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
               ((v1 !f64-vec) (f64-vec-set cv slot th))
-              ((v2 !f64-vec) (pad-cvals ls (fx- rem 1) wl v1)))
-         (pad-cvals rs (fx- rem 1) wr v2)))
+              ((v2 !f64-vec) (pad-cvals v1 ls (fx- rem 1) wl)))
+         (pad-cvals v2 rs (fx- rem 1) wr)))
       ((Fork _ th l r _ _ _)
        (let* ((ls (fx+ (fx* slot 2) 1)) (rs (fx+ ls 1))
               ((v1 !f64-vec) (f64-vec-set cv slot th))
-              ((v2 !f64-vec) (fill-cvals l ls (fx- rem 1) v1)))
-         (fill-cvals r rs (fx- rem 1) v2)))))
+              ((v2 !f64-vec) (fill-cvals v1 l ls (fx- rem 1))))
+         (fill-cvals v2 r rs (fx- rem 1))))))
 
   ;; Packages a grown tree padded to target depth pad-d (when 1 <= pad-d <= 6) and fills delta in place.
   (def- finalize-tree ((root Node) (bs u8-vec) (rows i64) (pad-d i64) (delta !f64-vec)) -> (pair BuiltTree f64-vec)
     (let* ((sz (nodes root))
-           (splits (pack-splits root 0 (i32-vec-make sz 0)))
-           (vals (pack-vals root 0 (f64-vec-make sz 0.0)))
+           (splits (pack-splits (i32-vec-make sz 0) root 0))
+           (vals (pack-vals (f64-vec-make sz 0.0) root 0))
            (use-c (and (fx> pad-d 0) (fx<= pad-d 6)))
            (intern (if use-c (fx- (fxshl 1 pad-d) 1) 0))
            (total (if use-c (fx- (fxshl 1 (fx+ pad-d 1)) 1) 0))
-           (cfeats (if use-c (fill-cfeats root 0 pad-d (i32-vec-make intern 0)) (i32-vec-make 0 0)))
-           (cvals (if use-c (fill-cvals root 0 pad-d (f64-vec-make total 0.0)) (f64-vec-make 0 0.0)))
-           (d-out (fill-delta root bs rows delta)))
+           (cfeats (if use-c (fill-cfeats (i32-vec-make intern 0) root 0 pad-d) (i32-vec-make 0 0)))
+           (cvals (if use-c (fill-cvals (f64-vec-make total 0.0) root 0 pad-d) (f64-vec-make 0 0.0)))
+           (d-out (fill-delta delta root bs rows)))
       (cons (make-builttree splits vals cfeats cvals (if use-c pad-d -1)) d-out)))
 
   ;; Fits one regression tree from dense 1-lane gradients and writes exact training-row predictions into delta.
@@ -549,7 +526,7 @@
            (err (if (and (f64> m 1e-140) (f64< m 1e145)) (f64* m (f64* 1e-15 (f64 (fx* rows rows)))) 0.0))
            (ctx (make-train bins grad rows dim opts nil err m))
            (dmax (gbdtoptions-depth opts))
-           (root (grow ctx root-ids 0 rows dmax (gbdtoptions-leaves opts) nil 0 t)))
+           (root (grow ctx root-ids 0 rows dmax (gbdtoptions-leaves opts) (f64-vec-make 0 0.0) 0 t)))
       (finalize-tree root (b/bins-ids bins) rows (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1) delta)))
 
   ;; Fits one binary-loss tree from interleaved [g, h] and writes exact training-row predictions into delta.
@@ -557,11 +534,11 @@
                        (opts GBDTOptions) (delta !f64-vec)) -> (pair BuiltTree f64-vec)
     (let* ((ctx (make-train bins gh rows dim opts t 0.0 0.0))
            (dmax (gbdtoptions-depth opts))
-           (root (grow ctx root-ids 0 rows dmax (gbdtoptions-leaves opts) nil 0 t)))
+           (root (grow ctx root-ids 0 rows dmax (gbdtoptions-leaves opts) (f64-vec-make 0 0.0) 0 t)))
       (finalize-tree root (b/bins-ids bins) rows (if (and (fx> dmax 0) (fx<= dmax 6)) dmax -1) delta)))
 
   ;; Freezes the tree into contiguous 4-lane records: [feature, cut/weight, left, right] for legacy callers.
-  (def- flatten ((x Node) (i i64) (v !f64-vec)) -> !f64-vec
+  (def- flatten ((v !f64-vec) (x Node) (i i64)) -> !f64-vec
     (let ((off (fx* i 4)))
       (match x
         ((Leaf w _ _ _) (f64-vec-set (f64-vec-set v off -1.0) (fx+ off 1) w))
@@ -575,19 +552,19 @@
          (let* ((li (fx+ i 1)) (ri (fx+ li (nodes l)))
                 ((w !f64-vec) (f64-vec-set (f64-vec-set v off (f64 f)) (fx+ off 1) th))
                 ((u !f64-vec) (f64-vec-set (f64-vec-set w (fx+ off 2) (f64 li)) (fx+ off 3) (f64 ri)))
-                ((buf !f64-vec) (flatten l li u)))
-           (flatten r ri buf))))))
+                ((buf !f64-vec) (flatten u l li)))
+           (flatten buf r ri))))))
 
   ;; Fits one unscaled histogram tree to the current gradient and Hessian lanes (legacy public entry).
   (def build-tree ((bins b/Bins) (gh f64-vec) (rows i64) (dim i64) (opts GBDTOptions) (binary bool)) -> f64-vec
-    (let* ((data (if binary gh (extract-grad gh 0 rows (f64-vec-make rows 0.0))))
+    (let* ((data (if binary gh (extract-grad (f64-vec-make rows 0.0) gh 0 rows)))
            (m (if binary 0.0 (max-grad-dense data 0 rows 0.0)))
            (err (if (and (f64> m 1e-140) (f64< m 1e145)) (f64* m (f64* 1e-15 (f64 (fx* rows rows)))) 0.0))
            (ctx (make-train bins data rows dim opts binary err m))
            (rids (row-ids (i32-vec-make rows 0) 0 rows))
-           (root (grow ctx rids 0 rows (gbdtoptions-depth opts) (gbdtoptions-leaves opts) nil 0 t))
+           (root (grow ctx rids 0 rows (gbdtoptions-depth opts) (gbdtoptions-leaves opts) (f64-vec-make 0 0.0) 0 t))
            ((v !f64-vec) (n/fresh-f64 (fx* 4 (nodes root)))))
-      (flatten root 0 v)))
+      (flatten v root 0)))
 
   ;; Scores a legacy [feature, cut/weight, left, right] tree record for internal clients.
   (def tree-score ((tree f64-vec) (x f64-vec) (row-base i64) (i i64)) -> f64
