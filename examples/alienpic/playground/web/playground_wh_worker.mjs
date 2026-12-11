@@ -3,12 +3,12 @@
 // Echoes (workerGen, resetEpoch, catalogRev) on every response for host 3-tuple admission checks,
 // and supports AlienOS 2-phase staged linear ArrayBuffer transfers (STAGE_TRANSFER -> IPC_RELEASE/IPC_DISCARD).
 
+import { compileWasmModule, createStatelessWasmCaller } from "./playground_wasm_rt.mjs";
+
 const TE = new TextEncoder();
-const TD = new TextDecoder();
 const WH_RECYCLE_BYTES = 24 * 1024 * 1024;
 
-let wasmMod = null;
-let exp = null;
+let wasmCaller = null;
 let workerGen = 0;
 let resetEpoch = 0;
 let catalogRev = 0;
@@ -31,68 +31,9 @@ function bytesToB64(bytes) {
   return btoa(bin);
 }
 
-/** Recycle stateless Warehouse Wasm instance from cached WebAssembly.Module (~0.2 ms) so 50K queries never OOM. */
-function ensureFreshInstance(force = false) {
-  if (!wasmMod) throw new Error("Warehouse Wasm not initialized");
-  if (force || !exp || exp.memory.buffer.byteLength >= WH_RECYCLE_BYTES) {
-    exp = new WebAssembly.Instance(wasmMod, {}).exports;
-  }
-}
-
 function callWasm(fnName, inBytes, initCap = 524288) {
-  ensureFreshInstance(inBytes.length >= 262144 && exp && exp.memory.buffer.byteLength >= 8 * 1024 * 1024);
-  const { memory, alien_wasm_alloc: alloc, alien_wasm_free: free } = exp;
-  const inLen = inBytes.length;
-  const inPtr = alloc(Math.max(1, inLen));
-  if (!inPtr) {
-    exp = new WebAssembly.Instance(wasmMod, {}).exports;
-    throw new Error("warehouse wasm alloc OOM (in)");
-  }
-  if (inLen > 0) new Uint8Array(memory.buffer, inPtr, inLen).set(inBytes);
-  let cap = initCap;
-  let outPtr = alloc(cap);
-  if (!outPtr) {
-    exp = new WebAssembly.Instance(wasmMod, {}).exports;
-    throw new Error("warehouse wasm alloc OOM (out)");
-  }
-  let needRecycle = true;
-  try {
-    let rc = Number(exp[fnName](inPtr, BigInt(inLen), outPtr, BigInt(cap)));
-    if (rc <= -2) {
-      free(outPtr, cap);
-      cap = -rc - 1;
-      outPtr = alloc(cap);
-      if (!outPtr) throw new Error("warehouse wasm alloc OOM (resize)");
-      rc = Number(exp[fnName](inPtr, BigInt(inLen), outPtr, BigInt(cap)));
-    }
-    if (rc <= 0) {
-      let errMsg = `${fnName} failed (rc=${rc})`;
-      if (typeof exp.alien_last_error === "function") {
-        const ep = exp.alien_last_error();
-        const mem = new Uint8Array(memory.buffer);
-        let q = ep;
-        while (q < mem.length && mem[q]) q++;
-        const s = TD.decode(mem.subarray(ep, q)).trim();
-        if (s) errMsg = s;
-      }
-      return { ok: false, error: errMsg };
-    }
-    const parsed = JSON.parse(TD.decode(new Uint8Array(memory.buffer, outPtr, rc)));
-    needRecycle = false;
-    return parsed;
-  } finally {
-    if (!needRecycle) {
-      try {
-        free(inPtr, Math.max(1, inLen));
-        free(outPtr, cap);
-      } catch {
-        needRecycle = true;
-      }
-    }
-    if (needRecycle || (exp && exp.memory.buffer.byteLength >= WH_RECYCLE_BYTES)) {
-      exp = new WebAssembly.Instance(wasmMod, {}).exports;
-    }
-  }
+  if (!wasmCaller) throw new Error("Warehouse Wasm not initialized");
+  return wasmCaller.callJson(fnName, inBytes, { initCap });
 }
 
 function applyCatalogPayload(candCatalog, nextResetEpoch, nextCatalogRev, id, type, t0) {
@@ -117,16 +58,21 @@ async function handleMsg(msg) {
     resetEpoch = Number(msg.resetEpoch || 0);
     catalogRev = Number(msg.catalogRev || 0);
     stagedTransfers.clear();
+    let mod;
     if (msg.wasmModule instanceof WebAssembly.Module) {
-      wasmMod = msg.wasmModule;
+      mod = msg.wasmModule;
     } else if (msg.wasmBytes) {
-      wasmMod = await WebAssembly.compile(msg.wasmBytes);
+      mod = await compileWasmModule(msg.wasmBytes);
     } else {
       const resp = await fetch(msg.wasmUrl || "./alienpic_warehouse.wasm");
       if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching warehouse wasm`);
-      wasmMod = await WebAssembly.compile(await resp.arrayBuffer());
+      mod = await compileWasmModule(await resp.arrayBuffer());
     }
-    exp = new WebAssembly.Instance(wasmMod, {}).exports;
+    wasmCaller = createStatelessWasmCaller({
+      module: mod,
+      maxLinearBytes: WH_RECYCLE_BYTES,
+      label: "warehouse",
+    });
     return { id, type, workerGen, resetEpoch, catalogRev, ok: true, ms: performance.now() - t0 };
   }
 
