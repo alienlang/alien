@@ -204,12 +204,18 @@
        2)
       (t 1)))
 
-  ;; Index just past the `*/` closing a block comment opened before i (or n when unterminated).
+  ;; Index just past the `*/` closing a block comment opened before i (or n when unterminated), plus whether a line break appeared.
   (def- skip-block-comment ((s str) (i i64) (n i64)) -> i64
     (cond
       ((>= (+ i 1) n) n)
       ((and (= (byte s i) 42) (= (byte s (+ i 1)) 47)) (+ i 2))
       (t (skip-block-comment s (+ i 1) n))))
+
+  ;; True when slice s[i, end) contains LF (10) or CR (13).
+  (def- span-has-nl? ((s str) (i i64) (end i64)) -> bool
+    (cond ((fx>= i end) nil)
+          ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) t)
+          (t (span-has-nl? s (fx+ i 1) end))))
 
   ;; Find a raw template segment's closing backtick or `${`, skipping escaped bytes.
   (def template-piece-end ((s str) (i i64) (n i64)) -> i64
@@ -296,11 +302,12 @@
     (cond
       ((>= cnt max-toks) (res/Err "ERR_LIMIT: JS token count exceeded"))
       ((>= i n) (res/Ok (apply vec (reverse (cons (make-jtok "eof" "" t) acc)))))
-      ((jws? (byte s i)) (lex-loop s (+ i 1) n cnt max-toks acc (or nl (= (byte s i) 10))))
+      ((jws? (byte s i)) (lex-loop s (+ i 1) n cnt max-toks acc (or nl (= (byte s i) 10) (= (byte s i) 13))))
       ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 47))
        (lex-loop s (skip-line s (+ i 2) n) n cnt max-toks acc nl))
       ((and (< (+ i 1) n) (= (byte s i) 47) (= (byte s (+ i 1)) 42))
-       (lex-loop s (skip-block-comment s (+ i 2) n) n cnt max-toks acc t))
+       (let ((e (skip-block-comment s (+ i 2) n)))
+         (lex-loop s e n cnt max-toks acc (or nl (span-has-nl? s (+ i 2) e)))))
       ((= (byte s i) 96)
        (let ((end (template-end s (+ i 1) n 0)))
          (if (< end 0) (res/Err "SyntaxError: malformed or too-deep template literal")
