@@ -23,6 +23,7 @@ import { buildPresets, createCodeEditor, DB_PRESETS, WAREHOUSE_PRESETS } from ".
 import { bytesToBase64, base64ToBytes, createPackManager, isFramedReadOnly } from "./playground_packs.mjs";
 import { createWarehouseClient } from "./playground_wh_client.mjs";
 import { createAlienOsHost } from "./playground_os_host.mjs";
+import { assignTrustedSsrSrcdoc, createTrustedWorkerUrl } from "./playground_wasm_rt.mjs";
 import { createAlienOsUi } from "./playground_os_ui.mjs";
 
 import {
@@ -379,10 +380,16 @@ export async function bootPlayground() {
       && typeof r.contentType === "string" && r.contentType.toLowerCase().includes("text/html");
     ssrFrame.setAttribute?.("sandbox", "");
     if (isSafeHtml) {
-      ssrFrame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb SafeHtml SSR</title></head><body>${r.body}</body></html>`;
+      assignTrustedSsrSrcdoc(
+        ssrFrame,
+        `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb SafeHtml SSR</title></head><body>${r.body}</body></html>`
+      );
     } else {
       const esc = String(r.body ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-      ssrFrame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb Plain Response</title></head><body><pre>${esc}</pre></body></html>`;
+      assignTrustedSsrSrcdoc(
+        ssrFrame,
+        `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb Plain Response</title></head><body><pre>${esc}</pre></body></html>`
+      );
     }
   }
 
@@ -429,7 +436,7 @@ export async function bootPlayground() {
       whReady = true;
       renderWhSummary(whSummary);
 
-      const mlW = new Worker(new URL("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
+      const mlW = new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
       mlRpc = makeWorkerRpc(mlW);
       mlLastPackB64 = bytesToBase64(recPack.bytes);
       const initMl = await mlRpc.call({
@@ -976,7 +983,7 @@ export async function bootPlayground() {
     try {
       aiStatus.textContent = "Downloading & SHA-256 verifying Mini-GPT INT8 pack (153 KiB)...";
       const pk = await packs.loadPack("alienpic_agent_llm_q8", { optional: true });
-      const w = new Worker(new URL("./playground_llm_worker.mjs", import.meta.url), { type: "module" });
+      const w = new Worker(createTrustedWorkerUrl("./playground_llm_worker.mjs", import.meta.url), { type: "module" });
       llmRpc = makeWorkerRpc(w);
       const initR = await llmRpc.call({
         type: "INIT",
@@ -1285,7 +1292,7 @@ export async function bootPlayground() {
           mlReady = false;
           if (mlRpc) { mlRpc.terminate(); mlRpc = null; }
         } else if (phase === "recover") {
-          const mlW = new Worker(new URL("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
+          const mlW = new Worker(createTrustedWorkerUrl("./playground_ml_worker.mjs", import.meta.url), { type: "module" });
           mlRpc = makeWorkerRpc(mlW);
           if (mlLastPackB64) {
             const initR = await mlRpc.call({
