@@ -202,7 +202,7 @@ class WorkerTransport {
     return this._terminated;
   }
 
-  terminate() {
+  _failTransport(err) {
     if (this._terminated) return;
     this._terminated = true;
     if (this._worker) {
@@ -214,14 +214,21 @@ class WorkerTransport {
       this._worker = null;
       this._port = null;
     }
+    if (sharedWorkerState && sharedWorkerState.transport === this) {
+      sharedWorkerState = null;
+    }
     for (const p of this._pending.values()) {
-      p.reject(new AlienDBError('handle-poisoned', 'worker transport terminated'));
+      p.reject(err);
     }
     this._pending.clear();
     for (const s of this._streams.values()) {
       try { s.end('closed'); } catch { /* ignore */ }
     }
     this._streams.clear();
+  }
+
+  terminate() {
+    this._failTransport(new AlienDBError('handle-poisoned', 'worker transport terminated'));
   }
 
   async ensureCapabilities() {
@@ -262,11 +269,19 @@ class WorkerTransport {
         );
       }
     };
+    const onTransportError = (ev) => {
+      const detail = ev?.message || ev?.type || 'worker transport error';
+      this._failTransport(new AlienDBError('handle-poisoned', `worker transport failed: ${detail}`));
+    };
     if (typeof port.addEventListener === 'function') {
       port.addEventListener('message', onMessage);
+      port.addEventListener('error', onTransportError);
+      port.addEventListener('messageerror', onTransportError);
       if (typeof port.start === 'function') port.start();
     } else {
       port.onmessage = onMessage;
+      port.onerror = onTransportError;
+      port.onmessageerror = onTransportError;
     }
   }
 
@@ -318,7 +333,17 @@ class WorkerTransport {
     const id = this._nextRpcId++;
     return await new Promise((resolve, reject) => {
       this._pending.set(id, { resolve, reject });
-      this._port.postMessage({ id, cmd, args });
+      try {
+        this._port.postMessage({ id, cmd, args });
+      } catch (err) {
+        this._pending.delete(id);
+        reject(
+          new AlienDBError(
+            'handle-poisoned',
+            `worker postMessage failed: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+        );
+      }
     });
   }
 
