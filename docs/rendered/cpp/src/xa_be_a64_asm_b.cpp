@@ -6668,8 +6668,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
     return (xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins)) | al_shl((xa_be_a64_peep_gbit(al_head(al_tail(ins))) | xa_be_a64_peep_gbit(al_nth(int64_t{2}, ins))), int64_t{29}));
   } else if (al_equal(xar_case_k, al_sym("ldp-post"))) {
     return (xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins)) | al_shl((xa_be_a64_peep_gbit(al_head(al_tail(ins))) | (xa_be_a64_peep_gbit(al_nth(int64_t{2}, ins)) | xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins)))), int64_t{29}));
-  } else if (al_equal(xar_case_k, al_sym("stp-off")) || al_equal(xar_case_k, al_sym("stp-pre"))) {
+  } else if (al_equal(xar_case_k, al_sym("stp-off"))) {
     return (xa_be_a64_peep_gbit(al_head(al_tail(ins))) | (xa_be_a64_peep_gbit(al_nth(int64_t{2}, ins)) | xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins))));
+  } else if (al_equal(xar_case_k, al_sym("stp-pre"))) {
+    return ((xa_be_a64_peep_gbit(al_head(al_tail(ins))) | (xa_be_a64_peep_gbit(al_nth(int64_t{2}, ins)) | xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins)))) | al_shl(xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins)), int64_t{29}));
   } else if (al_equal(xar_case_k, al_sym("stp-d-off")) || al_equal(xar_case_k, al_sym("ldp-d-off")) || al_equal(xar_case_k, al_sym("stp-q-off")) || al_equal(xar_case_k, al_sym("ldp-q-off")) || al_equal(xar_case_k, al_sym("v-dup-gpr"))) {
     return xa_be_a64_peep_gbit(al_nth(int64_t{3}, ins));
   } else if (al_equal(xar_case_k, al_sym("bl"))) {
