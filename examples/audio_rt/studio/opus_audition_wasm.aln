@@ -30,7 +30,12 @@
   (if (fx>= i n)
     (strbuf-to-str sb)
     (let* ((x (f64-vec-ref src i))
-           (cl (cond ((f64< x -1.0) -1.0) ((f64> x 1.0) 1.0) (t x)))
+           (cl
+             (cond
+               ((not (f64= x x)) 0.0)
+               ((f64< x -1.0) -1.0)
+               ((f64> x 1.0) 1.0)
+               (t x)))
            (iv (f64->int (f64* cl 32767.0)))
            (u (fxand iv 65535)))
       (f64->i16-bytes-loop src (fx+ i 1) n

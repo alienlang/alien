@@ -834,12 +834,36 @@
                                 (append ps (list p0 p1 p2 p3 p4)) bs (append gs (list gn)) pm))))
         (_ (res/Err "ERR_WEB_AUDIO_STAGE: unexpected standalone node inside graph subgraph")))))
 
-  ;; Fold a contiguous run of graph-lowerable nodes into `SubAcc`.
+  ;; Count distinct external upstream input IDs referenced by `run` (outside `run-id-set`).
+  (def- collect-ext-ins-node ((ins (list i64)) (in-run (map i64 bool)) (seen (list i64))) -> (list i64)
+    (if (null ins) seen
+      (let ((id (car ins)))
+        (if (or (has in-run id) (not (null (member id seen))))
+          (collect-ext-ins-node (cdr ins) in-run seen)
+          (collect-ext-ins-node (cdr ins) in-run (cons id seen))))))
+
+  ;; Collect distinct external input IDs across all nodes in `run`.
+  (def- collect-run-ext-ins ((run (list WebAudioNode)) (in-run (map i64 bool)) (seen (list i64))) -> (list i64)
+    (if (null run) seen
+      (collect-run-ext-ins (cdr run) in-run (collect-ext-ins-node (webaudionode-inputs (car run)) in-run seen))))
+
+  ;; Build a lookup map of node IDs present inside `run`.
+  (def- run-id-map ((run (list WebAudioNode)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null run) acc (run-id-map (cdr run) (put acc (webaudionode-id (car run)) t))))
+
+  ;; Fold a contiguous run of graph-lowerable nodes into `SubAcc` (rejecting multi-source cross-stage fan-in fail-closed).
   (def- build-subacc ((sr i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
+    (let ((ext-ins (collect-run-ext-ins run (run-id-map run (map)) nil)))
+      (if (fx> (len ext-ins) 1)
+        (res/Err "ERR_WEB_AUDIO_STAGE: cross-stage multi-source fan-in requires explicit stage mixer")
+        (build-subacc-loop sr run acc))))
+
+  ;; Inner loop folding nodes into `SubAcc`.
+  (def- build-subacc-loop ((sr i64) (run (list WebAudioNode)) (acc SubAcc)) -> (res/Result SubAcc str)
     (if (null run) (res/Ok acc)
       (match (add-graph-node sr acc (car run))
         ((res/Err e) (res/Err e))
-        ((res/Ok a1) (build-subacc sr (cdr run) a1)))))
+        ((res/Ok a1) (build-subacc-loop sr (cdr run) a1)))))
 
   ;; Collect node IDs of a run in order.
   (def- run-ids ((run (list WebAudioNode)) (acc (list i64))) -> (list i64)
