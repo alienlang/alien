@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,7 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -42,8 +42,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -600,7 +600,6 @@ def xa_be_wasm_scfg_emit_mid_term(tm, mid, join, fx, mc, acc):
         return xa_be_wasm_lower_term(tm, mid, fx, mc, acc)
 
 # Emit block `bi` together with its inlined single-pred `mid = bi + 1` diamond inside `(if 64 ... end)`.
-# local
 def xa_be_wasm_scfg_emit_inlif(blks, bi, il, fx, mc, acc):
     mid = nth(0, il)
     join = nth(1, il)
@@ -725,7 +724,6 @@ def xa_be_wasm_scfg_depth(kind, target, d, lstack):
         return xa_be_wasm_scfg_depth(kind, target, al_wrap((d + 1)), tail(lstack))
 
 # Open `(block 64)` for each target in `ts` (already descending), pushing `(cons 'blk t)` onto `lstack`.
-# local
 def xa_be_wasm_scfg_open_blks(ts, lstack, acc):
     if (ts is None):
         return cons(lstack, acc)
@@ -733,7 +731,6 @@ def xa_be_wasm_scfg_open_blks(ts, lstack, acc):
         return xa_be_wasm_scfg_open_blks(tail(ts), cons(cons(sym("blk"), head(ts)), lstack), xa_obj_wasm_block(64, acc))
 
 # Close any loops on top of `lstack` whose `lend` equals `bi`.
-# local
 def xa_be_wasm_scfg_close_loops(bi, lend, lstack, acc):
     if (pairp(lstack) and
         al_eq(head(head(lstack)), sym("loop")) and
@@ -765,30 +762,49 @@ def xa_be_wasm_scfg_emit_blks(blks, bi, nb, lend, nlbl, stgts, inlif, iskip, lst
         ls1 = (tail(lstack) if al_truthy(close_b) else lstack)
         a1 = (xa_obj_wasm_end(acc) if al_truthy(close_b) else acc)
         is_lp = al_bool((not (lend.get(bi) is None)))
-        hlst = (
-            (
-                lambda sp:
-                    (
-                        lambda lh:
-                            (None if (lh is None) else lh.get(bi))
-                    )((None if (sp is None) else sp.get("lhoist")))
-            )(fx.get("mchk-span"))
-            if al_truthy(is_lp)
+        sp = (fx.get("mchk-span") if al_truthy(is_lp) else None)
+        gh = (
+            (lambda gm: (None if (gm is None) else gm.get(bi)))(sp.get("ghoist"))
+            if (al_truthy(is_lp) and (not (sp is None)) and (not al_truthy(xa_be_wasm_o(mc, "compact"))))
             else None
         )
-        hr = (cons(a1, mc) if (hlst is None) else xa_be_wasm_lhoist_emit_list(hlst, fx, mc, a1))
-        ls2 = (cons(cons(sym("loop"), bi), ls1) if al_truthy(is_lp) else ls1)
-        a2 = (xa_obj_wasm_loop(64, head(hr)) if al_truthy(is_lp) else head(hr))
-        opn = (xa_be_wasm_scfg_open_blks(stgts.get(bi), ls2, a2) if al_truthy(is_lp) else cons(ls2, a2))
-        fx1 = map_put(map_put(fx, "lstack", head(opn)), "cur-bi", bi)
-        il = inlif.get(bi)
-        r = (
-            xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, bi), bi, fx1, tail(hr), tail(opn))
-            if (il is None)
-            else xa_be_wasm_scfg_emit_inlif(blks, bi, il, fx1, tail(hr), tail(opn))
-        )
-        cl = xa_be_wasm_scfg_close_loops(bi, lend, head(opn), head(r))
-        return xa_be_wasm_scfg_emit_blks(blks, al_wrap((bi + 1)), nb, lend, nlbl, stgts, inlif, iskip, head(cl), fx, tail(r), tail(cl))
+        if (not (gh is None)):
+            le = lend.get(bi)
+            gr = xa_be_wasm_scfg_emit_guarded_loop(
+                blks,
+                bi,
+                le,
+                lend,
+                nlbl,
+                stgts,
+                inlif,
+                iskip,
+                gh,
+                ls1,
+                fx,
+                mc,
+                a1
+            )
+            return xa_be_wasm_scfg_emit_blks(blks, al_wrap((le + 1)), nb, lend, nlbl, stgts, inlif, iskip, nth(0, gr), fx, nth(2, gr), nth(1, gr))
+        else:
+            hlst = (
+                (lambda lh: (None if (lh is None) else lh.get(bi)))(sp.get("lhoist"))
+                if (al_truthy(is_lp) and (not (sp is None)))
+                else None
+            )
+            hr = (cons(a1, mc) if (hlst is None) else xa_be_wasm_lhoist_emit_list(hlst, fx, mc, a1))
+            ls2 = (cons(cons(sym("loop"), bi), ls1) if al_truthy(is_lp) else ls1)
+            a2 = (xa_obj_wasm_loop(64, head(hr)) if al_truthy(is_lp) else head(hr))
+            opn = (xa_be_wasm_scfg_open_blks(stgts.get(bi), ls2, a2) if al_truthy(is_lp) else cons(ls2, a2))
+            fx1 = map_put(map_put(fx, "lstack", head(opn)), "cur-bi", bi)
+            il = inlif.get(bi)
+            r = (
+                xa_be_wasm_emit_blk(xa_air_v_blk_at(blks, bi), bi, fx1, tail(hr), tail(opn))
+                if (il is None)
+                else xa_be_wasm_scfg_emit_inlif(blks, bi, il, fx1, tail(hr), tail(opn))
+            )
+            cl = xa_be_wasm_scfg_close_loops(bi, lend, head(opn), head(r))
+            return xa_be_wasm_scfg_emit_blks(blks, al_wrap((bi + 1)), nb, lend, nlbl, stgts, inlif, iskip, head(cl), fx, tail(r), tail(cl))
 
 # Emit a function body using its certified reducible structured CFG plan (zero `$tpc`, zero `br_table`).
 def xa_be_wasm_scfg_emit_body(fn, fx, mc):
@@ -991,7 +1007,9 @@ def xa_be_wasm_may_grow_p(ins, ng):
         return True
     elif al_equal(op, "call.rt"):
         nm = xa_air_v_callee_name(xa_air_inst_args(ins))
-        return al_bool((not (al_equal(nm, "rt_w1d_vec_writable") or al_equal(nm, "rt_w1d_in_nursery"))))
+        return al_bool((not (al_equal(nm, "rt_w1d_vec_writable") or
+            al_equal(nm, "rt_w1d_in_nursery") or
+            al_equal(nm, "rt_w1d_hash_seed"))))
     else:
         return None
 
@@ -1345,8 +1363,9 @@ def xa_be_wasm_mchk_insts(insts, ii, n, bi, cur, skip, spans, ng, valtbl, aff):
                 k0 = nth(4, acc)
                 om = cur.get(bnm)
                 key = al_wrap((al_wrap((bi * 4294967296)) + ii))
-                if ((not (skip.get(key) is None)) or
-                    ((not (om is None)) and al_truthy(xa_be_wasm_mchk_covered_p(map_keys(om), om, k, w)))):
+                if (not (skip.get(key) is None)):
+                    return xa_be_wasm_mchk_insts(insts, al_wrap((ii + 1)), n, bi, xa_be_wasm_mchk_add(cur, bnm, k, w), skip, spans, ng, valtbl, aff)
+                elif ((not (om is None)) and al_truthy(xa_be_wasm_mchk_covered_p(map_keys(om), om, k, w))):
                     return xa_be_wasm_mchk_insts(insts, al_wrap((ii + 1)), n, bi, cur, map_put(skip, key, True), spans, ng, valtbl, aff)
                 else:
                     sp = (
@@ -1375,48 +1394,107 @@ def xa_be_wasm_mchk_blks(blks, bi, nb, preds, lend, outs, skip, spans, ng, valtb
         r = xa_be_wasm_mchk_insts(insts, 0, xa_air_v_ninsts(insts), bi, in_m, skip, spans, ng, valtbl, aff)
         return xa_be_wasm_mchk_blks(blks, al_wrap((bi + 1)), nb, preds, lend, map_put(outs, bi, nth(0, r)), nth(1, r), nth(2, r), ng, valtbl, aff)
 
-# Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars and whether any store occurs.
+# Scan instructions in `H..E` checking zero safepoints/growth, recording defined vars, stores, and trapping ops.
 # local
-def xa_be_wasm_lh_scan_insts(insts, ii, n, ng, defs, has_st):
+def xa_be_wasm_lh_scan_insts(insts, ii, n, ng, defs, has_st, has_trap):
     if (ii >= n):
-        return [True, defs, has_st]
+        return [True, defs, has_st, has_trap]
     else:
         ins = xa_air_v_inst_at(insts, ii)
         op = str(xa_air_inst_op(ins))
         if (al_truthy(xa_be_wasm_safepoint_p(ins, ng)) or al_truthy(xa_be_wasm_may_grow_p(ins, ng))):
-            return [None, defs, has_st]
+            return [None, defs, has_st, has_trap]
         else:
             st2 = (
                 has_st
                 if al_truthy(has_st)
                 else (
                     al_equal(op, "l.store") or
-                    (al_equal(op, "l.store.rel") or (al_equal(op, "l.store.sc") or al_equal(op, "l.storex")))
+                    (
+                        al_equal(op, "l.store.rel") or
+                        (
+                            al_equal(op, "l.store.sc") or
+                            (
+                                al_equal(op, "l.store.vol") or
+                                (
+                                    al_equal(op, "l.storex") or
+                                    (
+                                        al_equal(op, "v.store") or
+                                        (
+                                            al_equal(op, "l.tc.store") or
+                                            (
+                                                al_equal(op, "l.memcpy") or
+                                                (
+                                                    al_equal(op, "l.memset") or
+                                                    (al_equal(op, "l.cas") or (al_equal(op, "l.xchg") or al_equal(op, "l.xadd")))
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            tr2 = (
+                has_trap
+                if al_truthy(has_trap)
+                else (
+                    al_equal(op, "l.sdiv") or
+                    (al_equal(op, "l.srem") or (al_equal(op, "l.udiv") or al_equal(op, "l.urem")))
                 )
             )
             ds = xa_air_inst_dsts(ins)
             defs2 = (map_put(defs, str(xa_air_v_dst_name(head(ds))), True) if pairp(ds) else defs)
-            return xa_be_wasm_lh_scan_insts(insts, al_wrap((ii + 1)), n, ng, defs2, st2)
+            return xa_be_wasm_lh_scan_insts(insts, al_wrap((ii + 1)), n, ng, defs2, st2, tr2)
 
-# Check blocks `bi..le` for purity/no-grow/single-exit-at-header and collect vars defined inside `H+1..E`.
+# True when terminator `tm` has no hidden back-edges (`jump`/`br`/`ret`/`tailcall`/`trap`/`unreachable`).
 # local
-def xa_be_wasm_lh_scan_blks(blks, bi, lh, le, bidx, ng, defs, has_st):
+def xa_be_wasm_lh_term_safe_p(tm):
+    if (tm is None):
+        return None
+    else:
+        op = str(xa_air_term_op(tm))
+        return (
+            al_equal(op, "jump") or
+            (
+                al_equal(op, "br") or
+                (
+                    al_equal(op, "ret") or
+                    (al_equal(op, "tailcall") or (al_equal(op, "trap") or al_equal(op, "unreachable")))
+                )
+            )
+        )
+
+# Scan blocks `bi..le` for purity/no-grow, collecting `(list ok defs has-st has-early has-trap ninsts)`.
+# local
+def xa_be_wasm_lh_scan_blks(blks, bi, lh, le, bidx, ng, defs, has_st, has_early, has_trap, ninsts):
     if (bi > le):
-        return [True, defs, has_st]
+        return [True, defs, has_st, has_early, has_trap, ninsts]
     else:
         b = xa_air_v_blk_at(blks, bi)
         insts = xa_air_blk_insts(b)
+        ni = xa_air_v_ninsts(insts)
         defs0 = (defs if al_num_eq(bi, lh) else xa_be_wasm_lh_add_params(xa_air_blk_params(b), defs))
-        ir = xa_be_wasm_lh_scan_insts(insts, 0, xa_air_v_ninsts(insts), ng, defs0, has_st)
+        ir = xa_be_wasm_lh_scan_insts(insts, 0, ni, ng, defs0, has_st, has_trap)
         if (not al_truthy(nth(0, ir))):
-            return [None, defs, has_st]
+            return [None, defs, has_st, has_early, has_trap, ninsts]
         else:
             tm = xa_air_blk_term(b)
-            ok_tm = (True if al_num_eq(bi, lh) else xa_be_wasm_lh_term_in_loop_p(tm, lh, le, bidx))
-            if (not al_truthy(ok_tm)):
-                return [None, defs, has_st]
+            safe_tm = (True if al_num_eq(bi, lh) else xa_be_wasm_lh_term_safe_p(tm))
+            if (not al_truthy(safe_tm)):
+                return [None, defs, has_st, has_early, has_trap, ninsts]
             else:
-                return xa_be_wasm_lh_scan_blks(blks, al_wrap((bi + 1)), lh, le, bidx, ng, nth(1, ir), nth(2, ir))
+                early2 = (
+                    has_early
+                    if al_truthy(has_early)
+                    else (
+                        al_bool((not al_num_eq(bi, lh))) and
+                        al_bool((not al_truthy(xa_be_wasm_lh_term_in_loop_p(tm, lh, le, bidx))))
+                    )
+                )
+                return xa_be_wasm_lh_scan_blks(blks, al_wrap((bi + 1)), lh, le, bidx, ng, nth(1, ir), nth(2, ir), early2, nth(3, ir), al_wrap((ninsts + ni)))
 
 # Add block parameter names to defined-in-loop map `defs`.
 # local
@@ -1667,7 +1745,6 @@ def xa_be_wasm_lh_chk_edges(edges, iv_pi, iv_nm, hps, aff, inv_map, want_step):
             return xa_be_wasm_lh_chk_edges(tail(edges), iv_pi, iv_nm, hps, aff, tail(r), head(r))
 
 # True when variable `nm` is loop-invariant in `H..E` (either invariant header param or defined outside `H..E`).
-# local
 def xa_be_wasm_lh_inv_p(nm, defs, hpm, inv_map):
     if (not (hpm.get(nm) is None)):
         return al_bool((not (inv_map.get(nm) is None)))
@@ -1675,7 +1752,6 @@ def xa_be_wasm_lh_inv_p(nm, defs, hpm, inv_map):
         return al_bool((defs.get(nm) is None))
 
 # Match index var `inm` against loop counter `iv-nm` either directly (`sh = 0`) or via `(l.sar iv 3)` (`sh = 3`).
-# local
 def xa_be_wasm_lh_match_idx(inm, sc, off_val, iv_nm, aff, sar3):
     nm = xa_be_wasm_mchk_norm_idx(inm, sc, off_val, aff)
     if al_equal(head(nm), iv_nm):
@@ -1691,7 +1767,6 @@ def xa_be_wasm_lh_match_idx(inm, sc, off_val, iv_nm, aff, sar3):
             return None
 
 # Follow unconditional strictly-forward `(jump nxt ...)` chain from `cur` inside `[lh+1, le]` collecting hoistable accesses.
-# local
 def xa_be_wasm_lh_collect_chain(blks, cur, lh, le, bidx, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands):
     b = xa_air_v_blk_at(blks, cur)
     insts = xa_air_blk_insts(b)
@@ -1706,15 +1781,34 @@ def xa_be_wasm_lh_collect_chain(blks, cur, lh, le, bidx, iv_nm, defs, hpm, inv_m
     else:
         return c2
 
-# Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed accesses.
-# local
+# Scan instructions `ii..n-1` of block `bi` collecting hoistable `(base, iv-nm, scale, sh)` indexed & 32B-`vpair` accesses.
 def xa_be_wasm_lh_collect_insts(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands):
     if (ii >= n):
         return cands
     else:
         ins = xa_air_v_inst_at(insts, ii)
         op = str(xa_air_inst_op(ins))
-        if (not (al_equal(op, "l.loadx") or al_equal(op, "l.storex"))):
+        if (al_equal(op, "v.load") or al_equal(op, "v.store")):
+            vc = xa_be_wasm_lh_match_vpair(
+                insts,
+                ii,
+                n,
+                bi,
+                is_body,
+                iv_nm,
+                defs,
+                hpm,
+                inv_map,
+                valtbl,
+                aff,
+                sar3,
+                cands
+            )
+            if (not (vc is None)):
+                return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 2)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, vc)
+            else:
+                return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
+        elif (not (al_equal(op, "l.loadx") or al_equal(op, "l.storex"))):
             return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
         else:
             args = xa_air_inst_args(ins)
@@ -1756,7 +1850,7 @@ def xa_be_wasm_lh_collect_insts(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv
                     prev = cands.get(ck)
                     key = al_wrap((al_wrap((bi * 4294967296)) + ii))
                     ent = (
-                        [bsym, sc, sh, k, e, [key], is_body]
+                        [bsym, sc, sh, k, e, [key], is_body, None]
                         if (prev is None)
                         else [
                             bsym,
@@ -1765,7 +1859,8 @@ def xa_be_wasm_lh_collect_insts(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv
                             (k if (k < nth(3, prev)) else nth(3, prev)),
                             (e if (e > nth(4, prev)) else nth(4, prev)),
                             cons(key, nth(5, prev)),
-                            al_or(nth(6, prev), lambda: is_body)
+                            al_or(nth(6, prev), lambda: is_body),
+                            nth(7, prev)
                         ]
                     )
                     return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, map_put(cands, ck, ent))
@@ -1773,34 +1868,20 @@ def xa_be_wasm_lh_collect_insts(insts, ii, n, bi, is_body, iv_nm, defs, hpm, inv
                     return xa_be_wasm_lh_collect_insts(insts, al_wrap((ii + 1)), n, bi, is_body, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, cands)
 
 # Mark all instruction keys in `ks` in `skip`.
-# local
 def xa_be_wasm_lh_mark_skip(ks, skip):
     if (ks is None):
         return skip
     else:
         return xa_be_wasm_lh_mark_skip(tail(ks), map_put(skip, head(ks), True))
 
-# Commit valid candidate spans from `cands` into `(cons skip hoist-list)` for loop header `lh`.
+# Analyze one certified loop `lh..le` for Mode 1 or Mode 2 bounds-check hoisting, returning `(list skip vp-skip lhoist ghoist)`.
 # local
-def xa_be_wasm_lh_commit(cks, cands, iv_sym, lim_op, step, skip, hacc):
-    if (cks is None):
-        return cons(skip, hacc)
-    else:
-        e = cands.get(head(cks))
-        lo = nth(3, e)
-        hi = nth(4, e)
-        if (al_truthy(nth(6, e)) and ((hi - lo) <= 4096) and (hi > lo)):
-            return xa_be_wasm_lh_commit(tail(cks), cands, iv_sym, lim_op, step, xa_be_wasm_lh_mark_skip(nth(5, e), skip), cons([nth(0, e), iv_sym, lim_op, nth(1, e), nth(2, e), step, lo, hi], hacc))
-        else:
-            return xa_be_wasm_lh_commit(tail(cks), cands, iv_sym, lim_op, step, skip, hacc)
-
-# Analyze one certified loop `lh..le` for hoistable `l.loadx`/`l.storex` bounds checks, returning `(cons skip lhoist)`.
-# local
-def xa_be_wasm_lh_one_loop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoist):
+def xa_be_wasm_lh_one_loop(blks, lh, le, all_hs, bidx, ng, valtbl, aff, sar3, skip, vp_skip, lhoist, ghoist):
     hb = xa_air_v_blk_at(blks, lh)
     tm = xa_air_blk_term(hb)
+    unch = [skip, vp_skip, lhoist, ghoist]
     if ((tm is None) or (not al_equal(str(xa_air_term_op(tm)), "br"))):
-        return cons(skip, lhoist)
+        return unch
     else:
         targs = xa_air_term_args(tm)
         ti0 = bidx.get(str(xa_air_v_op_arg1(nth(1, targs))))
@@ -1813,7 +1894,7 @@ def xa_be_wasm_lh_one_loop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
         body_true = (in0 if al_truthy(exit1) else None)
         body_bi = (ti1 if al_truthy(exit_true) else (ti0 if al_truthy(body_true) else -1))
         if (body_bi < 0):
-            return cons(skip, lhoist)
+            return unch
         else:
             hinsts = xa_air_blk_insts(hb)
             ca = head(xa_air_term_args(tm))
@@ -1823,12 +1904,16 @@ def xa_be_wasm_lh_one_loop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
                 else None
             )
             cop = ("" if (cins is None) else str(xa_air_inst_op(cins)))
-            cmp_ok = al_or(
+            lt_p = al_or(
                 (al_equal(cop, "l.ge") if al_truthy(exit_true) else None),
                 lambda: (al_equal(cop, "l.lt") if al_truthy(body_true) else None)
             )
-            if (not al_truthy(cmp_ok)):
-                return cons(skip, lhoist)
+            le_p = al_or(
+                (al_equal(cop, "l.gt") if al_truthy(exit_true) else None),
+                lambda: (al_equal(cop, "l.le") if al_truthy(body_true) else None)
+            )
+            if (not (al_truthy(lt_p) or al_truthy(le_p))):
+                return unch
             else:
                 cargs = xa_air_inst_args(cins)
                 lhs = nth(0, cargs)
@@ -1842,12 +1927,12 @@ def xa_be_wasm_lh_one_loop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
                 iv_nm = (head(iv_ap) if ((not (iv_ap is None)) and al_num_eq(tail(iv_ap), 0)) else None)
                 iv_pi = (-1 if (iv_nm is None) else xa_be_wasm_lh_param_idx(hps, iv_nm, 0))
                 if (iv_pi < 0):
-                    return cons(skip, lhoist)
+                    return unch
                 else:
-                    sc = xa_be_wasm_lh_scan_blks(blks, lh, lh, le, bidx, ng, {}, None)
+                    sc = xa_be_wasm_lh_scan_blks(blks, lh, lh, le, bidx, ng, {}, None, None, None, 0)
                     is_wfh = xa_air_v_has_attr_p(xa_air_blk_attrs(hb), "lv-wfh")
-                    if ((not al_truthy(nth(0, sc))) or ((not al_truthy(is_wfh)) and al_truthy(nth(2, sc)))):
-                        return cons(skip, lhoist)
+                    if (not al_truthy(nth(0, sc))):
+                        return unch
                     else:
                         defs = nth(1, sc)
                         hpm = xa_be_wasm_lh_add_params(hps, {})
@@ -1876,12 +1961,21 @@ def xa_be_wasm_lh_one_loop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
                             else lim_op
                         )
                         lim_ok = (
-                            (
-                                True
-                                if (al_eq(xa_air_v_op_tag(lim_norm), sym("imm-i")) and
-                                    (xa_air_v_op_arg1(lim_norm) > 0) and
-                                    (xa_air_v_op_arg1(lim_norm) <= 34359738368))
-                                else (
+                            al_or(
+                                (
+                                    (
+                                        al_bool((xa_air_v_op_arg1(lim_norm) <= 34359738368))
+                                        if al_truthy((
+                                            al_bool((xa_air_v_op_arg1(lim_norm) >= -34359738368))
+                                            if al_truthy(le_p)
+                                            else al_bool((xa_air_v_op_arg1(lim_norm) > -34359738368))
+                                        ))
+                                        else None
+                                    )
+                                    if al_eq(xa_air_v_op_tag(lim_norm), sym("imm-i"))
+                                    else None
+                                ),
+                                lambda: (
                                     xa_be_wasm_lh_inv_p(str(xa_air_v_op_arg1(lim_norm)), defs, hpm, inv_map)
                                     if al_eq(xa_air_v_op_tag(lim_norm), sym("var"))
                                     else None
@@ -1891,25 +1985,53 @@ def xa_be_wasm_lh_one_loop(blks, lh, le, bidx, ng, valtbl, aff, sar3, skip, lhoi
                             else None
                         )
                         if (not al_truthy(lim_ok)):
-                            return cons(skip, lhoist)
+                            return unch
                         else:
                             iv_sym = xa_air_v_dst_name(nth(iv_pi, hps))
-                            cands = xa_be_wasm_lh_collect_chain(blks, body_bi, lh, le, bidx, iv_nm, defs, hpm, inv_map, valtbl, aff, sar3, {})
-                            cm = xa_be_wasm_lh_commit(map_keys(cands), cands, iv_sym, lim_norm, step, skip, None)
-                            if (tail(cm) is None):
-                                return cons(skip, lhoist)
-                            else:
-                                return cons(head(cm), map_put(lhoist, lh, tail(cm)))
+                            trap_ok = (
+                                (
+                                    (is_wfh if al_truthy(is_wfh) else al_bool((not al_truthy(nth(2, sc)))))
+                                    if (not al_truthy(nth(4, sc)))
+                                    else None
+                                )
+                                if (not al_truthy(nth(3, sc)))
+                                else None
+                            )
+                            return xa_be_wasm_lh_plan_loop(
+                                blks,
+                                lh,
+                                le,
+                                body_bi,
+                                bidx,
+                                all_hs,
+                                iv_sym,
+                                iv_nm,
+                                lim_norm,
+                                step,
+                                le_p,
+                                trap_ok,
+                                nth(5, sc),
+                                defs,
+                                hpm,
+                                inv_map,
+                                valtbl,
+                                aff,
+                                sar3,
+                                skip,
+                                vp_skip,
+                                lhoist,
+                                ghoist
+                            )
 
 # Run loop-invariant indexed bounds-check hoisting across all loops in `lend`.
 # local
-def xa_be_wasm_lh_all_loops(hs, blks, lend, bidx, ng, valtbl, aff, sar3, skip, lhoist):
+def xa_be_wasm_lh_all_loops(hs, all_hs, blks, lend, bidx, ng, valtbl, aff, sar3, skip, vp_skip, lhoist, ghoist):
     if (hs is None):
-        return cons(skip, lhoist)
+        return [skip, vp_skip, lhoist, ghoist]
     else:
         lh = head(hs)
-        r = xa_be_wasm_lh_one_loop(blks, lh, lend.get(lh), bidx, ng, valtbl, aff, sar3, skip, lhoist)
-        return xa_be_wasm_lh_all_loops(tail(hs), blks, lend, bidx, ng, valtbl, aff, sar3, head(r), tail(r))
+        r = xa_be_wasm_lh_one_loop(blks, lh, lend.get(lh), all_hs, bidx, ng, valtbl, aff, sar3, skip, vp_skip, lhoist, ghoist)
+        return xa_be_wasm_lh_all_loops(tail(hs), all_hs, blks, lend, bidx, ng, valtbl, aff, sar3, nth(0, r), nth(1, r), nth(2, r), nth(3, r))
 
 # Map block name strings to block indices `0..nb-1`.
 # local
@@ -1920,7 +2042,6 @@ def xa_be_wasm_lh_bidx(blks, bi, nb, m):
         return xa_be_wasm_lh_bidx(blks, al_wrap((bi + 1)), nb, map_put(m, str(xa_air_blk_name(xa_air_v_blk_at(blks, bi))), bi))
 
 # Apply optional arithmetic shift right by 3 (`sh = 3`) and power-of-two stride `sc` (`1`, `2`, `4`, or `8`) to `i64`.
-# local
 def xa_be_wasm_lhoist_scale(sc, sh, acc):
     a0 = (xa_obj_wasm_op(135, xa_obj_wasm_i64_const(3, acc)) if al_num_eq(sh, 3) else acc)
     if al_num_eq(sc, 1):
@@ -1932,16 +2053,15 @@ def xa_be_wasm_lhoist_scale(sc, sh, acc):
     else:
         return xa_obj_wasm_op(134, xa_obj_wasm_i64_const(3, a0))
 
-# Push exact last loop-counter value `iv_max` (`lim - 1` for step 1, else `(lim-1) - ((lim-1-iv_0) & (step-1))`).
-# local
-def xa_be_wasm_lhoist_push_ivmax(iv_op, lim_op, step, fx, mc, acc):
+# Push exact last loop-counter value `iv_max` (`hi - ((hi - iv_0) & (step - 1))`, where `hi = lim` if `le-p` else `lim - 1`).
+def xa_be_wasm_lhoist_push_ivmax(iv_op, lim_op, step, le_p, fx, mc, acc):
     r0 = xa_be_wasm_op(lim_op, 126, None, fx, mc, acc)
-    a0 = xa_obj_wasm_op(125, xa_obj_wasm_i64_const(1, head(r0)))
+    a0 = (head(r0) if al_truthy(le_p) else xa_obj_wasm_op(125, xa_obj_wasm_i64_const(1, head(r0))))
     if al_num_eq(step, 1):
         return cons(a0, tail(r0))
     else:
         r1 = xa_be_wasm_op(lim_op, 126, None, fx, tail(r0), a0)
-        a1 = xa_obj_wasm_op(125, xa_obj_wasm_i64_const(1, head(r1)))
+        a1 = (head(r1) if al_truthy(le_p) else xa_obj_wasm_op(125, xa_obj_wasm_i64_const(1, head(r1))))
         r2 = xa_be_wasm_op(iv_op, 126, None, fx, tail(r1), a1)
         a2 = (
             lambda __th_1:
@@ -1955,7 +2075,7 @@ def xa_be_wasm_lhoist_push_ivmax(iv_op, lim_op, step, fx, mc, acc):
         )(head(r2))
         return cons(a2, tail(r2))
 
-# Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi)` before `loop`.
+# Emit one hoisted pre-loop bounds check for `(list base-sym iv-sym lim-op sc sh step lo hi le-p)` before `loop`.
 # local
 def xa_be_wasm_lhoist_emit_one(ent, fx, mc, acc):
     base_op = [sym("var"), nth(0, ent)]
@@ -1966,13 +2086,17 @@ def xa_be_wasm_lhoist_emit_one(ent, fx, mc, acc):
     step = nth(5, ent)
     lo = nth(6, ent)
     hi = nth(7, ent)
+    le_p = nth(8, ent)
     span = (hi - lo)
     is_imm = al_eq(xa_air_v_op_tag(lim_op), sym("imm-i"))
     r0 = xa_be_wasm_op(iv_op, 126, None, fx, mc, acc)
     r1 = xa_be_wasm_op(lim_op, 126, None, fx, tail(r0), head(r0))
     a1 = (
         lambda __th_1:
-            (lambda __th_2: xa_obj_wasm_if(64, __th_2))(xa_obj_wasm_op(83, __th_1))
+            (
+                lambda __th_2:
+                    xa_obj_wasm_if(64, __th_2)
+            )(xa_obj_wasm_op((87 if al_truthy(le_p) else 83), __th_1))
     )(head(r1))
     r2 = xa_be_wasm_op(iv_op, 126, None, fx, tail(r1), a1)
     a2 = (
@@ -1992,7 +2116,7 @@ def xa_be_wasm_lhoist_emit_one(ent, fx, mc, acc):
                         lambda __th_1:
                             (
                                 lambda __th_2:
-                                    (lambda __th_3: xa_be_wasm_oob_br(__th_3))(xa_obj_wasm_op(86, __th_2))
+                                    (lambda __th_3: xa_be_wasm_oob_br(__th_3))(xa_obj_wasm_op(85, __th_2))
                             )(xa_obj_wasm_i64_const(34359738368, __th_1))
                     )(head(rl)),
                     tail(rl)
@@ -2016,7 +2140,8 @@ def xa_be_wasm_lhoist_emit_one(ent, fx, mc, acc):
     )(xa_be_wasm_lhoist_scale(sc, sh, head(r4b)))
     r5 = xa_be_wasm_op(base_op, 126, None, fx, tail(r4b), a4)
     if (al_truthy(is_imm) and al_num_eq(step, 1) and al_num_eq(sh, 0)):
-        hi_off = (((xa_air_v_op_arg1(lim_op) - 1) * sc) + (lo - 4096))
+        lv = xa_air_v_op_arg1(lim_op)
+        hi_off = (((lv if al_truthy(le_p) else (lv - 1)) * sc) + (lo - 4096))
         return cons(
             (
                 lambda __th_1:
@@ -2034,7 +2159,7 @@ def xa_be_wasm_lhoist_emit_one(ent, fx, mc, acc):
             tail(r5)
         )
     else:
-        r6 = xa_be_wasm_lhoist_push_ivmax(iv_op, lim_op, step, fx, tail(r5), head(r5))
+        r6 = xa_be_wasm_lhoist_push_ivmax(iv_op, lim_op, step, le_p, fx, tail(r5), head(r5))
         a6b = xa_be_wasm_lhoist_scale(sc, sh, head(r6))
         return cons(
             (
@@ -2069,20 +2194,20 @@ def xa_be_wasm_lhoist_emit_list(hlst, fx, mc, acc):
 def xa_be_wasm_mchk_plan(blks, infos, nb, scfg, ng, valtbl):
     preds = xa_be_wasm_ssync_preds(infos, 0, nb, {})
     lend = ({} if (scfg is None) else nth(1, scfg))
+    lhs = (None if ((scfg is None) or al_num_eq(al_len(lend), 0)) else map_keys(lend))
     aff = xa_be_wasm_mchk_aff_blks(blks, 0, nb, {})
-    sar3 = (
-        {}
-        if ((scfg is None) or al_num_eq(al_len(lend), 0))
-        else xa_be_wasm_lh_sar3_blks(blks, 0, nb, aff, {})
-    )
+    sar3 = ({} if (lhs is None) else xa_be_wasm_lh_sar3_blks(blks, 0, nb, aff, {}))
     lh_r = (
-        cons({}, {})
-        if ((scfg is None) or al_num_eq(al_len(lend), 0))
-        else xa_be_wasm_lh_all_loops(map_keys(lend), blks, lend, xa_be_wasm_lh_bidx(blks, 0, nb, {}), ng, valtbl, aff, sar3, {}, {})
+        [{}, {}, {}, {}]
+        if (lhs is None)
+        else xa_be_wasm_lh_all_loops(lhs, lhs, blks, lend, xa_be_wasm_lh_bidx(blks, 0, nb, {}), ng, valtbl, aff, sar3, {}, {}, {}, {})
     )
-    res = xa_be_wasm_mchk_blks(blks, 0, nb, preds, lend, {}, head(lh_r), {}, ng, valtbl, aff)
-    spans = (map_put(tail(res), "lhoist", tail(lh_r)) if (al_len(tail(lh_r)) > 0) else tail(res))
-    return cons(head(res), spans)
+    res = xa_be_wasm_mchk_blks(blks, 0, nb, preds, lend, {}, nth(0, lh_r), {}, ng, valtbl, aff)
+    sp0 = tail(res)
+    sp1 = (map_put(sp0, "vp-skip", nth(1, lh_r)) if (al_len(nth(1, lh_r)) > 0) else sp0)
+    sp2 = (map_put(sp1, "lhoist", nth(2, lh_r)) if (al_len(nth(2, lh_r)) > 0) else sp1)
+    sp3 = (map_put(sp2, "ghoist", nth(3, lh_r)) if (al_len(nth(3, lh_r)) > 0) else sp2)
+    return cons(head(res), sp3)
 
 # True when the current block should emit inline biased bounds checks rather than outlined `__wasm_chk*`/`ld64` calls.
 def xa_be_wasm_inline_mem_p(bi, fx, mc):

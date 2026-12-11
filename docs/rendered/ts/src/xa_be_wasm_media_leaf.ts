@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 69 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 84 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
   if (a === null || typeof a !== "object") return a === b ? true : null;
@@ -4982,5 +4983,418 @@ export function xaBeWasmGdPruneMerge(blks: unknown, bi: unknown, nb: unknown, en
       return xaBeWasmGdPruneMerge(blks, al_wrap((bi + 1n)), nb, entry, reach, bmap, inCnt, mapPut(emitted, bn, true), tail(pr), cons(head(pr), acc));
     }
   }
+}
+
+/** True when no other loop header in `hs` lies strictly inside `(lh, le]`. */
+export function xaBeWasmLhInnermostP(hs: unknown, lh: unknown, le: unknown): unknown {
+  if ((hs === null)) {
+    return true;
+  } else if (((head(hs) > lh) && (head(hs) <= le))) {
+    return null;
+  } else {
+    return xaBeWasmLhInnermostP(tail(hs), lh, le);
+  }
+}
+
+/** Try to match adjacent 2x128-bit `v.load`/`v.store` pair at `ii, ii+1` against loop counter `iv-nm`, updating `cands`. */
+export function xaBeWasmLhMatchVpair(insts: unknown, ii: unknown, n: unknown, bi: unknown, isBody: unknown, ivNm: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, cands: unknown): unknown {
+  if ((al_wrap((ii + 1n)) >= n)) {
+    return null;
+  } else {
+    const ins0 = xaAirVInstAt(insts, ii);
+    const ins1 = xaAirVInstAt(insts, al_wrap((ii + 1n)));
+    const op0 = al_str(xaAirInstOp(ins0));
+    const op1 = al_str(xaAirInstOp(ins1));
+    if ((!(al_equal(op0, op1) && (al_equal(op0, "v.load") || al_equal(op0, "v.store"))))) {
+      return null;
+    } else {
+      const a0 = xaAirInstArgs(ins0);
+      const a1 = xaAirInstArgs(ins1);
+      const bop0 = nth(1n, a0);
+      const oop0 = nth(2n, a0);
+      const bop1 = nth(1n, a1);
+      const oop1 = nth(2n, a1);
+      const v128Ok = (
+        al_equal(op0, "v.load")
+          ? (
+            al_truthy(xaBeWasmV128TyP(xaAirVDstType(head(xaAirInstDsts(ins0)))))
+              ? xaBeWasmV128TyP(xaAirVDstType(head(xaAirInstDsts(ins1))))
+              : null
+          )
+          : (
+            al_truthy(xaBeWasmV128TyP(xaAirVOpType(nth(3n, a0), valtbl)))
+              ? xaBeWasmV128TyP(xaAirVOpType(nth(3n, a1), valtbl))
+              : null
+          )
+      );
+      if ((!(al_truthy(v128Ok) &&
+        al_equal(bop0, bop1) &&
+        al_eq(xaAirVOpTag(bop0), sym("var")) &&
+        al_eq(xaAirVOpTag(oop0), sym("var")) &&
+        al_eq(xaAirVOpTag(oop1), sym("var"))))) {
+        return null;
+      } else {
+        const bsym = xaAirVOpArg1(bop0);
+        const bnm = al_str(bsym);
+        const onm0 = al_str(xaAirVOpArg1(oop0));
+        const onm1 = al_str(xaAirVOpArg1(oop1));
+        const m0 = xaBeWasmLhMatchIdx(onm0, 1n, 0n, ivNm, aff, sar3);
+        const m1 = xaBeWasmLhMatchIdx(onm1, 1n, 0n, ivNm, aff, sar3);
+        if (((!(m0 === null)) &&
+          (!(m1 === null)) &&
+          (head(m0) === head(m1)) &&
+          (tail(m1) === (tail(m0) + 16n)) &&
+          al_truthy(xaBeWasmLhInvP(bnm, defs, hpm, invMap)))) {
+          const sh = head(m0);
+          const k = tail(m0);
+          const e = (k + 32n);
+          const ck = (bnm + (bytesByte(0n) + ("1:" + al_str(sh))));
+          const prev = (cands.get(ck) ?? null);
+          const vk = (al_str(bi) + (":" + (bnm + (":" + onm0))));
+          const ent = (
+            (prev === null)
+              ? [bsym, 1n, sh, k, e, null, isBody, [vk]]
+              : [
+                bsym,
+                1n,
+                sh,
+                ((k < nth(3n, prev)) ? k : nth(3n, prev)),
+                ((e > nth(4n, prev)) ? e : nth(4n, prev)),
+                nth(5n, prev),
+                al_or(nth(6n, prev), () => isBody),
+                cons(vk, nth(7n, prev))
+              ]
+          );
+          return mapPut(cands, ck, ent);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Collect all eligible `l.loadx`/`l.storex`/32B-`vpair` candidates across blocks `bi..le` for guarded hoisting. */
+export function xaBeWasmLhCollectAllBlks(blks: unknown, bi: unknown, le: unknown, ivNm: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, cands: unknown): unknown {
+  if ((bi > le)) {
+    return cands;
+  } else {
+    const insts = xaAirBlkInsts(xaAirVBlkAt(blks, bi));
+    const c2 = xaBeWasmLhCollectInsts(
+      insts,
+      0n,
+      xaAirVNinsts(insts),
+      bi,
+      true,
+      ivNm,
+      defs,
+      hpm,
+      invMap,
+      valtbl,
+      aff,
+      sar3,
+      cands
+    );
+    return xaBeWasmLhCollectAllBlks(blks, al_wrap((bi + 1n)), le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, c2);
+  }
+}
+
+/** Commit valid candidate spans from `cands` into `(list skip vp-skip hoist-list)` for a loop. */
+export function xaBeWasmLhCommitV(cks: unknown, cands: unknown, ivSym: unknown, limOp: unknown, step: unknown, leP: unknown, skip: unknown, vpSkip: unknown, hacc: unknown): unknown {
+  if ((cks === null)) {
+    return [skip, vpSkip, hacc];
+  } else {
+    const e = (cands.get(head(cks)) ?? null);
+    const lo = nth(3n, e);
+    const hi = nth(4n, e);
+    if ((al_truthy(nth(6n, e)) &&
+      (lo >= -2147483648n) &&
+      (hi <= 2147483647n) &&
+      ((hi - lo) <= 4096n) &&
+      (hi > lo))) {
+      return xaBeWasmLhCommitV(tail(cks), cands, ivSym, limOp, step, leP, xaBeWasmLhMarkSkip(nth(5n, e), skip), xaBeWasmLhMarkSkip(nth(7n, e), vpSkip), cons([nth(0n, e), ivSym, limOp, nth(1n, e), nth(2n, e), step, lo, hi, leP], hacc));
+    } else {
+      return xaBeWasmLhCommitV(tail(cks), cands, ivSym, limOp, step, leP, skip, vpSkip, hacc);
+    }
+  }
+}
+
+/** Plan Mode 1 (trapping preheader) or Mode 2 (non-trapping guarded fast/slow split) hoisting for one validated loop. */
+export function xaBeWasmLhPlanLoop(blks: unknown, lh: unknown, le: unknown, bodyBi: unknown, bidx: unknown, allHs: unknown, ivSym: unknown, ivNm: unknown, limNorm: unknown, step: unknown, leP: unknown, trapOk: unknown, ninsts: unknown, defs: unknown, hpm: unknown, invMap: unknown, valtbl: unknown, aff: unknown, sar3: unknown, skip: unknown, vpSkip: unknown, lhoist: unknown, ghoist: unknown): unknown {
+  const cm1 = (
+    al_truthy(trapOk)
+      ? (() => {
+        const c1 = xaBeWasmLhCollectChain(
+          blks,
+          bodyBi,
+          lh,
+          le,
+          bidx,
+          ivNm,
+          defs,
+          hpm,
+          invMap,
+          valtbl,
+          aff,
+          sar3,
+          new Map()
+        );
+        return xaBeWasmLhCommitV(mapKeys(c1), c1, ivSym, limNorm, step, leP, skip, vpSkip, null);
+      })()
+      : null
+  );
+  if (((!(cm1 === null)) && (!(nth(2n, cm1) === null)))) {
+    return [nth(0n, cm1), nth(1n, cm1), mapPut(lhoist, lh, nth(2n, cm1)), ghoist];
+  } else if ((al_truthy(xaBeWasmLhInnermostP(allHs, lh, le)) && (ninsts <= 80n))) {
+    const c2 = xaBeWasmLhCollectAllBlks(blks, al_wrap((lh + 1n)), le, ivNm, defs, hpm, invMap, valtbl, aff, sar3, new Map());
+    const cm2 = xaBeWasmLhCommitV(mapKeys(c2), c2, ivSym, limNorm, step, leP, new Map(), new Map(), null);
+    if ((nth(2n, cm2) === null)) {
+      return [skip, vpSkip, lhoist, ghoist];
+    } else {
+      return [skip, vpSkip, lhoist, mapPut(ghoist, lh, [nth(2n, cm2), nth(0n, cm2), nth(1n, cm2)])];
+    }
+  } else {
+    return [skip, vpSkip, lhoist, ghoist];
+  }
+}
+
+/** Merge all keys `ks` from map `src` into map `dst` (with value `t`). */
+export function xaBeWasmLhMergeMap(ks: unknown, src: unknown, dst: unknown): unknown {
+  if ((ks === null)) {
+    return dst;
+  } else {
+    const k = head(ks);
+    return xaBeWasmLhMergeMap(tail(ks), src, (((src.get(k) ?? null) === null) ? dst : mapPut(dst, k, true)));
+  }
+}
+
+/** Emit non-trapping `oob_lo | oob_hi` check for one entry in `hlst` (`tb` holds precomputed `iv_max`). */
+// local
+function xaBeWasmGhoistEmitOneChk(ent: unknown, ivOp: unknown, tb: unknown, fx_2: unknown, mc: unknown, acc: unknown, firstP: unknown): unknown {
+  const baseOp = [sym("var"), nth(0n, ent)];
+  const sc = nth(3n, ent);
+  const sh = nth(4n, ent);
+  const lo = nth(6n, ent);
+  const span = (nth(7n, ent) - lo);
+  const r0 = xaBeWasmOp(baseOp, 126n, null, fx_2, mc, acc);
+  const r1 = xaBeWasmOp(ivOp, 126n, null, fx_2, tail(r0), head(r0));
+  const a1 = (() => {
+    const __th_1 = xaBeWasmLhoistScale(sc, sh, head(r1));
+    const __th_2 = xaObjWasmOp(124n, __th_1);
+    const __th_3 = xaObjWasmI64Const((lo - 4096n), __th_2);
+    const __th_4 = xaObjWasmOp(124n, __th_3);
+    return xaBeWasmChkLimitFx(span, fx_2, __th_4);
+  })();
+  const a1b = (al_truthy(firstP) ? a1 : xaObjWasmOp(114n, a1));
+  const r2 = xaBeWasmOp(baseOp, 126n, null, fx_2, tail(r1), a1b);
+  const a2 = (() => {
+    const __th_1 = xaObjWasmLocalGet(tb, head(r2));
+    const __th_2 = xaBeWasmLhoistScale(sc, sh, __th_1);
+    const __th_3 = xaObjWasmOp(124n, __th_2);
+    const __th_4 = xaObjWasmI64Const((lo - 4096n), __th_3);
+    const __th_5 = xaObjWasmOp(124n, __th_4);
+    const __th_6 = xaBeWasmChkLimitFx(span, fx_2, __th_5);
+    return xaObjWasmOp(114n, __th_6);
+  })();
+  return cons(a2, tail(r2));
+}
+
+/** Emit OR-ed OOB checks for every hoisted span in `hlst`, leaving `0` iff all spans are in `[4096, g_memlim)`. */
+// local
+function xaBeWasmGhoistEmitChks(hlst: unknown, ivOp: unknown, tb: unknown, fx_2: unknown, mc: unknown, acc: unknown, firstP: unknown): unknown {
+  if ((hlst === null)) {
+    return cons(acc, mc);
+  } else {
+    const r = xaBeWasmGhoistEmitOneChk(head(hlst), ivOp, tb, fx_2, mc, acc, firstP);
+    return xaBeWasmGhoistEmitChks(tail(hlst), ivOp, tb, fx_2, tail(r), head(r), null);
+  }
+}
+
+/** Emit non-trapping preheader boolean guard (`i32` 1 = all hoisted spans safe for fast loop, 0 = run slow fallback). */
+export function xaBeWasmGhoistEmitGuard(hlst: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  const e0 = head(hlst);
+  const ivOp = [sym("var"), nth(1n, e0)];
+  const limOp = nth(2n, e0);
+  const step = nth(5n, e0);
+  const leP = nth(8n, e0);
+  const isImm = al_eq(xaAirVOpTag(limOp), sym("imm-i"));
+  const tb = (fx_2.get("tb") ?? null);
+  const r0 = xaBeWasmOp(ivOp, 126n, null, fx_2, mc, acc);
+  const r1 = xaBeWasmOp(limOp, 126n, null, fx_2, tail(r0), head(r0));
+  const a1 = xaObjWasmOp((al_truthy(leP) ? 87n : 83n), head(r1));
+  const r2 = xaBeWasmOp(ivOp, 126n, null, fx_2, tail(r1), a1);
+  const a2 = (() => {
+    const __th_1 = head(r2);
+    const __th_2 = xaObjWasmI64Const(-34359738368n, __th_1);
+    const __th_3 = xaObjWasmOp(89n, __th_2);
+    return xaObjWasmOp(113n, __th_3);
+  })();
+  const r3 = (
+    al_truthy(isImm)
+      ? cons(a2, tail(r2))
+      : (() => {
+        const rl = xaBeWasmOp(limOp, 126n, null, fx_2, tail(r2), a2);
+        return cons(
+          (() => {
+            const __th_1 = head(rl);
+            const __th_2 = xaObjWasmI64Const(34359738368n, __th_1);
+            const __th_3 = xaObjWasmOp(87n, __th_2);
+            return xaObjWasmOp(113n, __th_3);
+          })(),
+          tail(rl)
+        );
+      })()
+  );
+  const aIf = xaObjWasmIf(127n, head(r3));
+  const rmx = xaBeWasmLhoistPushIvmax(ivOp, limOp, step, leP, fx_2, tail(r3), aIf);
+  const amx = xaObjWasmLocalSet(tb, head(rmx));
+  const rc = xaBeWasmGhoistEmitChks(hlst, ivOp, tb, fx_2, tail(rmx), amx, true);
+  const aEnd = (() => {
+    const __th_1 = head(rc);
+    const __th_2 = xaObjWasmOp(69n, __th_1);
+    const __th_3 = xaObjWasmElse(__th_2);
+    const __th_4 = xaObjWasmI32Const(0n, __th_3);
+    return xaObjWasmEnd(__th_4);
+  })();
+  return cons(aEnd, tail(rc));
+}
+
+/** Emit blocks `cur..end-bi` inside an already-opened innermost `(loop 64)`, preserving `lstack` and `inlif`. */
+// local
+function xaBeWasmScfgEmitRange(blks: unknown, cur: unknown, hdrBi: unknown, endBi: unknown, nlbl: unknown, inlif: unknown, iskip: unknown, lstack: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  if ((cur > endBi)) {
+    return [lstack, acc, mc];
+  } else if ((!((iskip.get(cur) ?? null) === null))) {
+    return xaBeWasmScfgEmitRange(blks, al_wrap((cur + 1n)), hdrBi, endBi, nlbl, inlif, iskip, lstack, fx_2, mc, acc);
+  } else {
+    const closeB = (
+      al_bool((cur > hdrBi)) &&
+      (
+        pairp(lstack) &&
+        (al_eq(head(head(lstack)), sym("blk")) && al_bool((tail(head(lstack)) === cur)))
+      )
+    );
+    const _chk = (
+      ((cur > hdrBi) && (!((nlbl.get(cur) ?? null) === null)) && (!al_truthy(closeB)))
+        ? (() => { throw new Error("xa-be-wasm: misaligned structured block label in guarded loop"); })()
+        : true
+    );
+    const ls1 = (al_truthy(closeB) ? tail(lstack) : lstack);
+    const a1 = (al_truthy(closeB) ? xaObjWasmEnd(acc) : acc);
+    const fx1 = mapPut(mapPut(fx_2, "lstack", ls1), "cur-bi", cur);
+    const il = (inlif.get(cur) ?? null);
+    const r = (
+      (il === null)
+        ? xaBeWasmEmitBlk(xaAirVBlkAt(blks, cur), cur, fx1, mc, a1)
+        : xaBeWasmScfgEmitInlif(blks, cur, il, fx1, mc, a1)
+    );
+    return xaBeWasmScfgEmitRange(blks, al_wrap((cur + 1n)), hdrBi, endBi, nlbl, inlif, iskip, ls1, fx_2, tail(r), head(r));
+  }
+}
+
+/** Emit one innermost `(loop 64 ... end)` for `bi..le` with label stack `ls-base` and function context `fx`. */
+// local
+function xaBeWasmScfgEmitInnerLoop(blks: unknown, bi: unknown, le: unknown, nlbl: unknown, stgts: unknown, inlif: unknown, iskip: unknown, lsBase: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  const ls2 = cons(cons(sym("loop"), bi), lsBase);
+  const a2 = xaObjWasmLoop(64n, acc);
+  const opn = xaBeWasmScfgOpenBlks((stgts.get(bi) ?? null), ls2, a2);
+  const rr = xaBeWasmScfgEmitRange(blks, bi, bi, le, nlbl, inlif, iskip, head(opn), fx_2, mc, tail(opn));
+  const lsEnd = nth(0n, rr);
+  if ((pairp(lsEnd) && al_eq(head(head(lsEnd)), sym("loop")) && (tail(head(lsEnd)) === bi))) {
+    return cons(xaObjWasmEnd(nth(1n, rr)), nth(2n, rr));
+  } else {
+    throw new Error("xa-be-wasm: misaligned inner loop close in guarded split");
+  }
+}
+
+/** Emit a Mode 2 non-trapping guarded fast/slow loop split for innermost loop `bi..le` and close any outer loops at `le`. */
+export function xaBeWasmScfgEmitGuardedLoop(blks: unknown, bi: unknown, le: unknown, lend: unknown, nlbl: unknown, stgts: unknown, inlif: unknown, iskip: unknown, gh: unknown, ls1: unknown, fx_2: unknown, mc: unknown, acc: unknown): unknown {
+  const hlst = nth(0n, gh);
+  const fskip = nth(1n, gh);
+  const fvp = nth(2n, gh);
+  const gr = xaBeWasmGhoistEmitGuard(hlst, fx_2, mc, acc);
+  const lsIf = cons(cons(sym("guard"), bi), ls1);
+  const aIf = xaObjWasmIf(64n, head(gr));
+  const sk0 = (() => {
+    const s = (fx_2.get("mchk-skip") ?? null);
+    if ((s === null)) {
+      return new Map();
+    } else {
+      return s;
+    }
+  })();
+  const skFast = xaBeWasmLhMergeMap(mapKeys(fskip), fskip, sk0);
+  const vp0 = (() => {
+    const sp = (fx_2.get("mchk-span") ?? null);
+    const v = ((sp === null) ? null : (sp.get("vp-skip") ?? null));
+    if ((v === null)) {
+      return new Map();
+    } else {
+      return v;
+    }
+  })();
+  const vpFast = xaBeWasmLhMergeMap(mapKeys(fvp), fvp, vp0);
+  const fxFast = mapPut(mapPut(fx_2, "mchk-skip", skFast), "vp-skip", vpFast);
+  const rf = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fxFast, tail(gr), aIf);
+  const rs = xaBeWasmScfgEmitInnerLoop(blks, bi, le, nlbl, stgts, inlif, iskip, lsIf, fx_2, tail(rf), xaObjWasmElse(head(rf)));
+  const aEnd = xaObjWasmEnd(head(rs));
+  const cl = xaBeWasmScfgCloseLoops(le, lend, ls1, aEnd);
+  return [head(cl), tail(cl), tail(rs)];
+}
+
+/** Compile one AIR-L fixture function with `mc` and type index `ti`, returning `(list ti locals body)`. */
+// local
+function xaBeWasmAirlFxFn(fn: unknown, ti: unknown, mc: unknown): unknown {
+  const fx_2 = xaBeWasmMkFx(fn, null, null, null, mc);
+  const r = xaBeWasmEmitBody(fn, fx_2, mc);
+  const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);
+  const rv = xaBeWasmResVts(xaAirFnRets(fn));
+  const pp = xaObjWasmPpBody(reverse(head(r)), xaListLen(pv), reverse((fx_2.get("ltypes") ?? null)), rv, 0n);
+  const rm = mapPut(mapPut(new Map(), 0n, 0n), 1n, 1n);
+  return [ti, nth(2n, pp), xaObjWasmPpFix(nth(0n, pp), rm, nth(3n, pp), null)];
+}
+
+/** Compile all AIR-L fixture functions `fs` starting at type `ti` / func `fi`, collecting types, bodies, exports, names. */
+// local
+function xaBeWasmAirlFxLoop(fs: unknown, ti: unknown, fi: unknown, mc: unknown, tys: unknown, fns: unknown, exps: unknown, nms: unknown): unknown {
+  if ((fs === null)) {
+    return [reverse(tys), reverse(fns), reverse(exps), reverse(nms)];
+  } else {
+    const fn = head(fs);
+    const nm = al_str(xaAirFnName(fn));
+    const pv = xaBeWasmParamVts(xaAirFnParams(fn), null);
+    const rv = xaBeWasmResVts(xaAirFnRets(fn));
+    return xaBeWasmAirlFxLoop(tail(fs), al_wrap((ti + 1n)), al_wrap((fi + 1n)), mc, cons([pv, rv], tys), cons(xaBeWasmAirlFxFn(fn, ti, mc), fns), cons([nm, 0n, fi], exps), cons(nm, nms));
+  }
+}
+
+/** CLI entry (`--call xa-be-wasm-airl-fixture-cli -- IN.air OUT.wasm`) lowering an AIR-L module to a runnable `.wasm`. */
+/** @caps (!io !fs) */
+export function xaBeWasmAirlFixtureCli(): unknown {
+  const av = xaObjCliAfterDd(sysArgv());
+  const pr = xaAirParseStr(readFile(nth(0n, av)));
+  const m = (al_truthy(xaAirErrP(pr)) ? (() => { throw new Error(tail(pr)); })() : tail(pr));
+  const chk = xaAirVerifyModOpts(m, true);
+  const fs = (
+    al_truthy(head(chk))
+      ? xaAirModFuncs(m)
+      : (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, chk), "")); })()
+  );
+  const infos = mapPut(mapPut(new Map(), "rt_wasm_oob_trap", [0n]), "rt_div_zero", [1n]);
+  const mc = mapPut(mapPut(mapPut(new Map(), "nogc", new Map()), "fns", infos), "wo", new Map());
+  const r = xaBeWasmAirlFxLoop(fs, 1n, 2n, mc, [[null, null]], null, [["memory", 2n, 0n]], ["host:div0", "host:trap"]);
+  const bytes = xaObjWasmEmit(
+    [
+      cons(sym("types"), nth(0n, r)),
+      cons(sym("imports"), [["host", "trap", 0n], ["host", "div0", 0n]]),
+      cons(sym("funcs"), nth(1n, r)),
+      cons(sym("memory"), [2n, 2n]),
+      cons(sym("globals"), xaBeWasmGlobals(126976n, 0n, 0n, new Map())),
+      cons(sym("exports"), nth(2n, r)),
+      cons(sym("names"), nth(3n, r))
+    ]
+  );
+  xaObjWriteFile(nth(1n, av), bytes);
+  return 0n;
 }
 

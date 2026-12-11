@@ -1,0 +1,638 @@
+#!/usr/bin/env alien-run
+;;; Phase 7 Track 1: Wasm32 preheader g_memlim hoisting for proven in-bounds l.loadx, l.storex,
+;;; early-exit loops, conditional RMW diamonds, 2x128-bit SIMD vpair loops, and direct AIR-L fixtures.
+;;; Verifies live execution in Node & Bun, real bytecode check-pattern mchk decoding, Mode 1 & Mode 2
+;;; l.le/l.gt exits, negative limits, steps 8/16/32, forced Mode 2 slow-path execution, negative AIR-L
+;;; rejection cases, 0-byte `-g` Code-section drift + llvm-dwarfdump --verify, and ALIEN_PAR_WORKERS=1/2/4.
+;;; Usage: ./build/alien-run --lib-dir lib tests/multi_target/p7_wasm_loadx_memlim_test.aln
+
+;; Trim trailing CR/LF characters from stdout.
+(def- p7w-trim ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (> n 0) (or (= (byte s (- n 1)) 10) (= (byte s (- n 1)) 13)))
+      (p7w-trim (sub s 0 (- n 1)))
+      s)))
+
+;; Run a command via sys-exec and return stdout or raise an error with stderr.
+(def- p7w-exec-ok ((label str) (argv (list str))) -> str !exec
+  (let* ((res (sys-exec argv ""))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (= rc 0)
+      out
+      (error (cat "p7_wasm_loadx_memlim_test: " label " failed (rc=" (str rc) "): " err "\n" out)))))
+
+;; Discover a host binary via PATH, /opt/llvm/bin, or $HOME/bin without hardcoded user paths.
+(def- p7w-find-bin ((name str)) -> str !exec
+  (let* ((cmd (cat "command -v " name " 2>/dev/null || "
+                   "([ -x \"/opt/llvm/bin/" name "\" ] && printf '%s' \"/opt/llvm/bin/" name "\") || "
+                   "([ -x \"$HOME/bin/" name "\" ] && printf '%s' \"$HOME/bin/" name "\") || true"))
+         (p (sys-exec (list "sh" "-c" cmd) "")))
+    (p7w-trim (at p 1))))
+
+;; Compute SHA-256 hex digest of a file using sha256sum.
+(def- p7w-sha256 ((path str)) -> str !exec
+  (let* ((out (p7w-trim (p7w-exec-ok (cat "sha256 " path) (list "sha256sum" path))))
+         (sp (string-find out " " 0)))
+    (if (> sp 0) (sub out 0 sp) out)))
+
+;; Assert that two files have identical SHA-256 digests.
+(def- p7w-assert-same-sha ((label str) (a str) (b str)) -> i64 !exec
+  (let ((ha (p7w-sha256 a))
+        (hb (p7w-sha256 b)))
+    (if (equal ha hb)
+      0
+      (error (cat "p7_wasm_loadx_memlim_test: " label " SHA-256 mismatch: " ha " vs " hb)))))
+
+;; Generate Wasm32 test library covering f64/i32/u8 loadx/storex, early-exit, RMW diamonds, SIMD, and alloc loops.
+(def- p7w-lib-src () -> str
+  (cat "(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+       "  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64 (fx+ (fx* i 2) 1))) (fx+ i 1) n)))\n"
+       "(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+       "  (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx+ (fx* i 3) 5)) (fx+ i 1) n)))\n"
+       "(def- fill-u8 ((v !u8-vec) (i i64) (n i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i 7) 3) 255)) (fx+ i 1) n)))\n"
+       "(def- sum-f64 ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+       "  (if (fx>= i n) acc (sum-f64 v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))\n"
+       "(def- sum-i32 ((v &i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (sum-i32 v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))\n"
+       "(def- sum-u8 ((v &u8-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc (sum-u8 v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))\n"
+       "(def- find-f64-hit ((xs &f64-vec) (ys &f64-vec) (j i64) (n i64) (tx f64) (ty f64)) -> i64\n"
+       "  (if (fx< j n)\n"
+       "    (let* ((dx (f64- (f64-vec-ref xs j) tx)) (dy (f64- (f64-vec-ref ys j) ty)))\n"
+       "      (if (f64< (f64+ (f64* dx dx) (f64* dy dy)) 1.0) j (find-f64-hit xs ys (fx+ j 1) n tx ty)))\n"
+       "    n))\n"
+       "(def- find-i32 ((v &i32-vec) (i i64) (n i64) (tgt i64)) -> i64\n"
+       "  (if (fx>= i n) -1 (if (fx= (i32-vec-ref v i) tgt) i (find-i32 v (fx+ i 1) n tgt))))\n"
+       "(def- find-u8 ((v &u8-vec) (i i64) (n i64) (tgt i64)) -> i64\n"
+       "  (if (fx>= i n) -1 (if (fx= (u8-vec-ref v i) tgt) i (find-u8 v (fx+ i 1) n tgt))))\n"
+       "(def- find-b ((s str) (i i64) (n i64) (tgt i64)) -> i64\n"
+       "  (if (fx>= i n) -1 (if (fx= (byte s i) tgt) i (find-b s (fx+ i 1) n tgt))))\n"
+       "(def- rmw-cond-f64 ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64)) -> f64\n"
+       "  (if (fx>= i n)\n"
+       "    (f64+ (sum-f64 xs 0 n 0.0) (sum-f64 ys 0 n 0.0))\n"
+       "    (let* ((x0 (f64-vec-ref xs i)) (y0 (f64-vec-ref ys i))\n"
+       "           (nx (if (f64< x0 20.0) (f64+ x0 10.0) (f64- x0 5.0)))\n"
+       "           (ny (if (f64> y0 15.0) (f64* y0 0.5) (f64+ y0 2.0))))\n"
+       "      (rmw-cond-f64 (f64-vec-set xs i nx) (f64-vec-set ys i ny) (fx+ i 1) n))))\n"
+       "(def- simd-scale-f64 ((xs !f64-vec) (ys !f64-vec) (i i64) (n i64)) -> f64\n"
+       "  (if (fx>= i n)\n"
+       "    (f64+ (sum-f64 xs 0 n 0.0) (sum-f64 ys 0 n 0.0))\n"
+       "    (let* ((x0 (f64-vec-ref xs i)) (y0 (f64-vec-ref ys i))\n"
+       "           (d (f64sqrt (f64+ (f64+ (f64* x0 x0) (f64* y0 y0)) 1.0))))\n"
+       "      (simd-scale-f64 (f64-vec-set xs i (f64+ x0 d)) (f64-vec-set ys i (f64- y0 d)) (fx+ i 1) n))))\n"
+       "(def- alloc-in-loop ((v !f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+       "  (if (fx>= i n)\n"
+       "    (f64+ acc (sum-f64 v 0 n 0.0))\n"
+       "    (let* ((tmp (f64-vec-make 64 (f64 i)))\n"
+       "           (cur (f64-vec-ref v i)))\n"
+       "      (alloc-in-loop (f64-vec-set v i (f64+ cur 1.0)) (fx+ i 1) n (f64+ acc (f64-vec-ref tmp 0))))))\n"
+       "(def- ex-f64-all ((n i64)) -> f64\n"
+       "  (rmw-cond-f64 (fill-f64 (f64-vec-make n 0.0) 0 n) (fill-f64 (f64-vec-make n 0.0) 0 n) 0 n))\n"
+       "(def- ex-simd ((n i64)) -> f64\n"
+       "  (simd-scale-f64 (fill-f64 (f64-vec-make n 0.0) 0 n) (fill-f64 (f64-vec-make n 0.0) 0 n) 0 n))\n"
+       "(def- ex-i32-sum ((n i64)) -> i64 (sum-i32 (fill-i32 (i32-vec-make n 0) 0 n) 0 n 0))\n"
+       "(def- ex-u8-sum ((n i64)) -> i64 (sum-u8 (fill-u8 (u8-vec-make n 0) 0 n) 0 n 0))\n"
+       "(def- ex-find-f64 ((n i64) (lo i64) (lim i64) (tx f64) (ty f64)) -> i64\n"
+       "  (let ((xs (fill-f64 (f64-vec-make n 0.0) 0 n)) (ys (fill-f64 (f64-vec-make n 0.0) 0 n)))\n"
+       "    (find-f64-hit xs ys lo lim tx ty)))\n"
+       "(def- ex-find-i32 ((n i64) (lo i64) (lim i64) (tgt i64)) -> i64\n"
+       "  (find-i32 (fill-i32 (i32-vec-make n 0) 0 n) lo lim tgt))\n"
+       "(def- ex-find-u8 ((n i64) (lo i64) (lim i64) (tgt i64)) -> i64\n"
+       "  (find-u8 (fill-u8 (u8-vec-make n 0) 0 n) lo lim tgt))\n"
+       "(def- ex-find-b ((lo i64) (lim i64) (tgt i64)) -> i64\n"
+       "  (find-b \"0123456789abcdefXYZ\" lo lim tgt))\n"
+       "(def- ex-alloc-loop ((n i64)) -> f64\n"
+       "  (alloc-in-loop (fill-f64 (f64-vec-make n 0.0) 0 n) 0 n 0.0))\n"
+       "(export-c \"ex_f64_all\" ex-f64-all ((n i64)) -> f64)\n"
+       "(export-c \"ex_simd\" ex-simd ((n i64)) -> f64)\n"
+       "(export-c \"ex_i32_sum\" ex-i32-sum ((n i64)) -> i64)\n"
+       "(export-c \"ex_u8_sum\" ex-u8-sum ((n i64)) -> i64)\n"
+       "(export-c \"ex_find_f64\" ex-find-f64 ((n i64) (lo i64) (lim i64) (tx f64) (ty f64)) -> i64)\n"
+       "(export-c \"ex_find_i32\" ex-find-i32 ((n i64) (lo i64) (lim i64) (tgt i64)) -> i64)\n"
+       "(export-c \"ex_find_u8\" ex-find-u8 ((n i64) (lo i64) (lim i64) (tgt i64)) -> i64)\n"
+       "(export-c \"ex_find_b\" ex-find-b ((lo i64) (lim i64) (tgt i64)) -> i64)\n"
+       "(export-c \"ex_alloc_loop\" ex-alloc-loop ((n i64)) -> f64)\n"))
+
+;; Build `n` dummy `l.add` AIR instructions starting at `k` to exceed the 80-instruction Mode 2 cap.
+(def- p7w-air-pad-adds ((k i64) (n i64) (prev str) (acc str)) -> str
+  (if (fx>= k n)
+    acc
+    (let ((nm (cat "z" (str k))))
+      (p7w-air-pad-adds (fx+ k 1) n nm
+        (cat acc " (= (" nm " i64) (l.add " prev " (i 1)))")))))
+
+;; Positive AIR-L fixtures covering Mode 1 and Mode 2 with `l.le` and `l.gt` loop-exit headers.
+(def- p7w-air-pos-le-gt () -> str
+  (cat "  (func m1_le_sum ((base i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64))\n"
+       "      (= (c b1) (l.le i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func m1_gt_sum ((base i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64))\n"
+       "      (= (c b1) (l.gt i lim)) (br c done body))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func m2_le_find ((base i64) (i0 i64) (lim i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0)))\n"
+       "    (block hdr ((i i64))\n"
+       "      (= (c b1) (l.le i lim)) (br c body miss))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret i))\n"
+       "    (block next () (= (i1 i64) (l.add i (i 1))) (jump (hdr i1)))\n"
+       "    (block miss () (ret (i -1))))\n"
+       "  (func m2_gt_find ((base i64) (i0 i64) (lim i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0)))\n"
+       "    (block hdr ((i i64))\n"
+       "      (= (c b1) (l.gt i lim)) (br c miss body))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret i))\n"
+       "    (block next () (= (i1 i64) (l.add i (i 1))) (jump (hdr i1)))\n"
+       "    (block miss () (ret (i -1))))\n"))
+
+;; Positive AIR-L fixtures for negative immediate limits, steps 8/16/32, and L1 `l.sdiv`/`l.xadd` Mode 2 fallback.
+(def- p7w-air-pos-neg-steps () -> str
+  (cat "  (func m1_neg_imm ((base i64) (i0 i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64))\n"
+       "      (= (c b1) (l.le i (i -2))) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func m2_neg_imm ((base i64) (i0 i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0)))\n"
+       "    (block hdr ((i i64))\n"
+       "      (= (c b1) (l.le i (i -2))) (br c body miss))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret i))\n"
+       "    (block next () (= (i1 i64) (l.add i (i 1))) (jump (hdr i1)))\n"
+       "    (block miss () (ret (i -999))))\n"
+       "  (func m2_step8 ((base i64) (i0 i64) (lim i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0)))\n"
+       "    (block hdr ((i i64)) (= (c b1) (l.lt i lim)) (br c body miss))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 1) (i 0)))\n"
+       "      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret i))\n"
+       "    (block next () (= (i1 i64) (l.add i (i 8))) (jump (hdr i1)))\n"
+       "    (block miss () (ret (i -1))))\n"
+       "  (func m2_step16 ((base i64) (i0 i64) (lim i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0)))\n"
+       "    (block hdr ((i i64)) (= (c b1) (l.le i lim)) (br c body miss))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 1) (i 0)))\n"
+       "      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret i))\n"
+       "    (block next () (= (i1 i64) (l.add i (i 16))) (jump (hdr i1)))\n"
+       "    (block miss () (ret (i -1))))\n"
+       "  (func m2_step32 ((base i64) (i0 i64) (lim i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0)))\n"
+       "    (block hdr ((i i64)) (= (c b1) (l.lt i lim)) (br c body miss))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 1) (i 0)))\n"
+       "      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret i))\n"
+       "    (block next () (= (i1 i64) (l.add i (i 32))) (jump (hdr i1)))\n"
+       "    (block miss () (ret (i -1))))\n"
+       "  (func m2_sdiv_trap ((base i64) (i0 i64) (lim i64) (dv i64)) -> (i64)\n"
+       "    (attrs (effects read div trap) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (dv i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (q i64) (l.sdiv v dv)) (= (a1 i64) (l.add acc q))\n"
+       "      (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func m2_xadd_store ((base i64) (cntp i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read write div sync) (caps))\n"
+       "    (block entry ((base i64) (cntp i64) (i0 i64) (lim i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (= (cp ptr) (l.i64.to.ptr cntp)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (o i64) (l.xadd (type i64) cp (i 0) (i 1)) (ord sc))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"))
+
+;; Negative AIR-L fixtures (part A): non-uniform step, iv modified on continue, base/lim defined inside loop.
+(def- p7w-air-neg-a () -> str
+  (cat "  (func neg_nonuniform_step ((base i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (lo i64) (l.and v (i 1))) (= (e b1) (l.eq lo (i 0))) (br e s1 s2))\n"
+       "    (block s1 () (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block s2 () (= (i2 i64) (l.add i (i 2))) (jump (hdr i2 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func neg_iv_mod_continue ((base i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (z b1) (l.eq v (i 0))) (br z cont norm))\n"
+       "    (block cont () (= (ic i64) (l.add i (i 3))) (jump (hdr ic acc)))\n"
+       "    (block norm () (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func neg_base_in_loop ((base i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64)) (jump (hdr i0 base (i 0))))\n"
+       "    (block hdr ((i i64) (b i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (p ptr) (l.i64.to.ptr b))\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 b a1)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func neg_lim_in_loop ((base i64) (limp i64) (i0 i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (limp i64) (i0 i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (= (lp ptr) (l.i64.to.ptr limp)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64))\n"
+       "      (= (lim i64) (l.load (type i64) lp (i 0)))\n"
+       "      (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (a1 i64) (l.add acc v)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"))
+
+;; Negative AIR-L fixtures (part B): `switch` terminator, non-innermost outer loop, and >80-inst Mode 2 cap.
+(def- p7w-air-neg-b () -> str
+  (cat "  (func neg_switch_loop ((base i64) (i0 i64) (lim i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (k i64) (l.and v (i 1)))\n"
+       "      (switch k ((i 0) (sw0 v)) (default (sw1 v))))\n"
+       "    (block sw0 ((x0 i64)) (= (a1 i64) (l.add acc x0)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block sw1 ((x1 i64)) (= (a2 i64) (l.add acc (i 1))) (= (i2 i64) (l.add i (i 1))) (jump (hdr i2 a2)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func neg_outer_nested ((base i64) (n i64) (m i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (n i64) (m i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (outer (i 0) (i 0))))\n"
+       "    (block outer ((i i64) (acc i64)) (= (co b1) (l.lt i n)) (br co obody done))\n"
+       "    (block obody ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (hit b1) (l.eq v tgt)) (br hit early (inner (i 0) acc)))\n"
+       "    (block early () (ret i))\n"
+       "    (block inner ((j i64) (s i64)) (= (ci b1) (l.lt j m)) (br ci istep onext))\n"
+       "    (block istep () (= (s1 i64) (l.add s v)) (= (j1 i64) (l.add j (i 1))) (jump (inner j1 s1)))\n"
+       "    (block onext () (= (i1 i64) (l.add i (i 1))) (jump (outer i1 s)))\n"
+       "    (block done () (ret acc)))\n"
+       "  (func neg_over_80 ((base i64) (i0 i64) (lim i64) (tgt i64)) -> (i64)\n"
+       "    (attrs (effects read div) (caps))\n"
+       "    (block entry ((base i64) (i0 i64) (lim i64) (tgt i64))\n"
+       "      (= (p ptr) (l.i64.to.ptr base)) (jump (hdr i0 (i 0))))\n"
+       "    (block hdr ((i i64) (acc i64)) (= (c b1) (l.lt i lim)) (br c body done))\n"
+       "    (block body ()\n"
+       "      (= (v i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
+       "      (= (z0 i64) (l.add v (i 0)))"
+       (p7w-air-pad-adds 1 82 "z0" "")
+       "\n      (= (m b1) (l.eq v tgt)) (br m hit next))\n"
+       "    (block hit () (ret z81))\n"
+       "    (block next () (= (a1 i64) (l.add acc z81)) (= (i1 i64) (l.add i (i 1))) (jump (hdr i1 a1)))\n"
+       "    (block done () (ret acc)))\n"))
+
+;; Assemble the complete AIR-L fixture module covering all positive and negative hoisting cases.
+(def- p7w-air-fixture-src () -> str
+  (cat "(air-module P7WasmLh\n  (attrs privileged)\n"
+       (p7w-air-pos-le-gt)
+       (p7w-air-pos-neg-steps)
+       (p7w-air-neg-a)
+       (p7w-air-neg-b)
+       ")\n"))
+
+;; JS helper part 1: Wasm parser and exact bytecode check-pattern `mchk` decoder (globals 13/21..25, $tlim8, __wasm_chk*).
+(def- p7w-js-decoder () -> str
+  (cat "import fs from 'node:fs';\n"
+       "import assert from 'node:assert/strict';\n"
+       "const [,, libW, libDbgW, libCmpW, bkW, airW] = process.argv;\n"
+       "function uleb(b, p) { let r = 0, s = 0; while (true) { const x = b[p++]; r |= (x & 0x7f) << s; if (!(x & 0x80)) return [r, p]; s += 7; } }\n"
+       "function sleb(b, p) { let r = 0n, s = 0n; while (true) { const x = BigInt(b[p++]); r |= (x & 0x7fn) << s; s += 7n; if (!(x & 0x80n)) { if (x & 0x40n) r |= (~0n) << s; return [r, p]; } } }\n"
+       "function parseWasm(path) {\n"
+       "  const b = fs.readFileSync(path); let p = 8, nImp = 0, codeSec = null; const bodies = [], names = new Map();\n"
+       "  while (p < b.length) {\n"
+       "    const id = b[p++]; let sz; [sz, p] = uleb(b, p); const end = p + sz;\n"
+       "    if (id === 2) { let cnt; [cnt, p] = uleb(b, p); for (let i = 0; i < cnt; i++) { let l; [l, p] = uleb(b, p); p += l; [l, p] = uleb(b, p); p += l; const k = b[p++]; if (k === 0) { [l, p] = uleb(b, p); nImp++; } else if (k === 1) { p++; const fl = b[p++]; [l, p] = uleb(b, p); if (fl & 1) [l, p] = uleb(b, p); } else if (k === 2) { const fl = b[p++]; [l, p] = uleb(b, p); if (fl & 1) [l, p] = uleb(b, p); } else p += 2; } }\n"
+       "    else if (id === 10) { codeSec = b.subarray(p, end); let cnt; [cnt, p] = uleb(b, p); for (let i = 0; i < cnt; i++) { let bsz; [bsz, p] = uleb(b, p); bodies.push(b.subarray(p, p + bsz)); p += bsz; } }\n"
+       "    else if (id === 0) { let nl; [nl, p] = uleb(b, p); const sn = b.subarray(p, p + nl).toString('utf8'); p += nl; if (sn === 'name') { while (p < end) { const sid = b[p++]; let ssz; [ssz, p] = uleb(b, p); const send = p + ssz; if (sid === 1) { let cnt; [cnt, p] = uleb(b, p); for (let i = 0; i < cnt; i++) { let idx, l; [idx, p] = uleb(b, p); [l, p] = uleb(b, p); names.set(idx, b.subarray(p, p + l).toString('utf8')); p += l; } } p = send; } } }\n"
+       "    p = end;\n"
+       "  }\n"
+       "  return { codeSec, bodies, names, nImp };\n"
+       "}\n"
+       "function isLimGlobal(g) { return g === 13 || (g >= 21 && g <= 25); }\n"
+       "function isChkHelper(nm) { return nm.startsWith('__wasm_chk') || nm.startsWith('__wasm_ld') || nm.startsWith('__wasm_st') || nm === '__wasm_memcpy' || nm === '__wasm_memset'; }\n"
+       "function scanLoops(buf, names) {\n"
+       "  let q = 0, ldecl; [ldecl, q] = uleb(buf, q); for (let i = 0; i < ldecl; i++) { let c; [c, q] = uleb(buf, q); q++; }\n"
+       "  const st = [], lstack = [], out = [], win = [], tlim8 = new Set();\n"
+       "  const incMchk = () => { if (!lstack.length) return; lstack[lstack.length - 1].ownMchk++; for (const l of lstack) l.mchk++; };\n"
+       "  const pushWin = (op, arg) => {\n"
+       "    win.push([op, arg]); if (win.length > 6) win.shift();\n"
+       "    const n = win.length;\n"
+       "    if (n >= 2 && win[n - 2][0] === 35 && win[n - 2][1] === 24 && (op === 33 || op === 34)) tlim8.add(arg);\n"
+       "    if (lstack.length && (op === 13 || op === 4)) {\n"
+       "      const p1 = n >= 2 ? win[n - 2] : null, p2 = n >= 3 ? win[n - 3] : null;\n"
+       "      const p3 = n >= 4 ? win[n - 4] : null, p4 = n >= 5 ? win[n - 5] : null;\n"
+       "      if (p1 && (p1[0] === 86 || p1[0] === 90)) {\n"
+       "        if (p2 && p2[0] === 35 && isLimGlobal(p2[1])) incMchk();\n"
+       "        else if (p2 && p2[0] === 32 && tlim8.has(p2[1])) incMchk();\n"
+       "        else if (p2 && p2[0] === 125 && p3 && p3[0] === 66 && p4 && p4[0] === 35 && isLimGlobal(p4[1])) incMchk();\n"
+       "      }\n"
+       "    }\n"
+       "  };\n"
+       "  while (q < buf.length) {\n"
+       "    const op = buf[q++]; let arg = 0;\n"
+       "    if (op === 2 || op === 3 || op === 4) { arg = buf[q++]; const k = op === 3 ? 'loop' : (op === 2 ? 'block' : 'if'); pushWin(op, arg); st.push(k); if (k === 'loop') { const lp = { mchk: 0, ownMchk: 0, calls: 0, ld: 0, st: 0, vld: 0, vst: 0, depth: lstack.length }; out.push(lp); lstack.push(lp); } continue; }\n"
+       "    else if (op === 11) { if (st.pop() === 'loop') lstack.pop(); }\n"
+       "    else if (op === 12 || op === 13 || op === 16 || op === 18) { [arg, q] = uleb(buf, q); if (lstack.length && (op === 16 || op === 18)) { for (const l of lstack) l.calls++; if (isChkHelper(names.get(arg) || '')) incMchk(); } }\n"
+       "    else if (op === 14) { let n; [n, q] = uleb(buf, q); for (let i = 0; i <= n; i++) { let x; [x, q] = uleb(buf, q); } }\n"
+       "    else if (op === 17 || op === 19) { let x; [x, q] = uleb(buf, q); [x, q] = uleb(buf, q); }\n"
+       "    else if (op >= 32 && op <= 36) { [arg, q] = uleb(buf, q); }\n"
+       "    else if (op >= 40 && op <= 62) { let a, o; [a, q] = uleb(buf, q); [o, q] = uleb(buf, q); if (lstack.length) { const c = lstack[lstack.length - 1]; if (op <= 53) c.ld++; else c.st++; } }\n"
+       "    else if (op === 63 || op === 64) q++;\n"
+       "    else if (op === 65) { let v; [v, q] = sleb(buf, q); arg = v; }\n"
+       "    else if (op === 66) { let v; [v, q] = sleb(buf, q); arg = v; }\n"
+       "    else if (op === 67) q += 4; else if (op === 68) q += 8;\n"
+       "    else if (op === 0xfc) { let sub; [sub, q] = uleb(buf, q); if (sub === 8) { let x; [x, q] = uleb(buf, q); q++; } else if (sub === 9 || sub === 13 || (sub >= 15 && sub <= 17)) { let x; [x, q] = uleb(buf, q); } else if (sub === 10) q += 2; else if (sub === 11) q++; else if (sub === 12 || sub === 14) { let x; [x, q] = uleb(buf, q); [x, q] = uleb(buf, q); } }\n"
+       "    else if (op === 0xfd) { let sub; [sub, q] = uleb(buf, q); if ((sub >= 0 && sub <= 11) || (sub >= 84 && sub <= 91)) { if (lstack.length) { const c = lstack[lstack.length - 1]; if (sub === 0) c.vld++; if (sub === 11) c.vst++; } let a, o; [a, q] = uleb(buf, q); [o, q] = uleb(buf, q); if (sub >= 84) q++; } else if (sub === 12 || sub === 13) q += 16; else if (sub >= 21 && sub <= 34) q++; }\n"
+       "    pushWin(op, arg);\n"
+       "  }\n"
+       "  return out;\n"
+       "}\n"
+       "function loopsOf(w, fnName) {\n"
+       "  for (let i = 0; i < w.bodies.length; i++) if (w.names.get(w.nImp + i) === fnName) return scanLoops(w.bodies[i], w.names);\n"
+       "  throw new Error('missing function ' + fnName);\n"
+       "}\n"))
+
+;; JS helper part 2: Alien library + bench_kernels bytecode and live execution checks.
+(def- p7w-js-lib-checks () -> str
+  (cat "const pDef = parseWasm(libW), pDbg = parseWasm(libDbgW), pBk = parseWasm(bkW), pAir = parseWasm(airW);\n"
+       "assert.equal(Buffer.compare(pDef.codeSec, pDbg.codeSec), 0, '-g Code section drift must be 0 B');\n"
+       "for (const fn of ['find-f64-hit', 'find-i32', 'find-u8', 'find-b', 'rmw-cond-f64']) {\n"
+       "  const ls = loopsOf(pDef, fn);\n"
+       "  assert.ok(ls.length >= 2 && ls[0].mchk === 0 && ls[0].calls === 0 && ls[1].mchk > 0,\n"
+       "    fn + ' must have Mode-2 fast mchk=0 and slow mchk>0, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "const simdLs = loopsOf(pDef, 'simd-scale-f64');\n"
+       "assert.ok(simdLs.some(l => l.vld > 0 && l.vst > 0 && l.calls === 0 && l.mchk === 0), 'simd-scale-f64 must have unchecked vpair loop: ' + JSON.stringify(simdLs));\n"
+       "const allocLs = loopsOf(pDef, 'alloc-in-loop');\n"
+       "assert.ok(allocLs.length > 0 && allocLs.every(l => l.calls > 0 && l.mchk > 0), 'alloc-in-loop must NOT hoist: ' + JSON.stringify(allocLs));\n"
+       "for (const fn of ['g2-find-hit', 'g2-int', 'g1-hit-g', 'g1-move-e']) {\n"
+       "  const ls = loopsOf(pBk, fn);\n"
+       "  assert.ok(ls.length > 0 && ls[0].mchk === 0 && ls[0].calls === 0, 'bench_kernels ' + fn + ' loop#0 must have mchk=0 calls=0, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "async function runLibSuite(wasmPath, tag) {\n"
+       "  const { instance } = await WebAssembly.instantiate(fs.readFileSync(wasmPath), {});\n"
+       "  const ex = instance.exports;\n"
+       "  const expectF64All = (n) => { let s = 0; for (let i = 0; i < n; i++) { const v = 2 * i + 1; s += (v < 20 ? v + 10 : v - 5) + (v > 15 ? v * 0.5 : v + 2); } return s; };\n"
+       "  const expectSimd = (n) => { let s = 0; for (let i = 0; i < n; i++) { const v = 2 * i + 1; s += 2 * v; } return s; };\n"
+       "  const expectI32 = (n) => { let s = 0n; for (let i = 0; i < n; i++) s += BigInt(3 * i + 5); return s; };\n"
+       "  const expectU8 = (n) => { let s = 0n; for (let i = 0; i < n; i++) s += BigInt((7 * i + 3) & 255); return s; };\n"
+       "  assert.ok(Math.abs(ex.ex_f64_all(64n) - expectF64All(64)) < 1e-9, tag + ' f64_all');\n"
+       "  assert.ok(Math.abs(ex.ex_simd(64n) - expectSimd(64)) < 1e-9, tag + ' simd');\n"
+       "  assert.equal(ex.ex_i32_sum(64n), expectI32(64), tag + ' i32_sum');\n"
+       "  assert.equal(ex.ex_u8_sum(64n), expectU8(64), tag + ' u8_sum');\n"
+       "  assert.equal(ex.ex_find_f64(32n, 0n, 32n, 21.0, 21.0), 10n, tag + ' find_f64 hit');\n"
+       "  assert.equal(ex.ex_find_f64(32n, 0n, 32n, 999.0, 999.0), 32n, tag + ' find_f64 miss');\n"
+       "  assert.equal(ex.ex_find_i32(32n, 0n, 32n, 41n), 12n, tag + ' find_i32 hit');\n"
+       "  assert.equal(ex.ex_find_i32(32n, 0n, 32n, 99999n), -1n, tag + ' find_i32 miss');\n"
+       "  assert.equal(ex.ex_find_u8(32n, 0n, 32n, BigInt((7 * 15 + 3) & 255)), 15n, tag + ' find_u8 hit');\n"
+       "  assert.equal(ex.ex_find_u8(32n, 0n, 32n, 250n), -1n, tag + ' find_u8 miss');\n"
+       "  assert.equal(ex.ex_find_b(0n, 19n, 88n), 16n, tag + ' find_b hit X');\n"
+       "  assert.equal(ex.ex_find_b(0n, 19n, 64n), -1n, tag + ' find_b miss');\n"
+       "  assert.equal(ex.ex_find_b(0n, 1000000n, 89n), 17n, tag + ' find_b early-exit before OOB');\n"
+       "  assert.equal(ex.ex_find_f64(16n, 16n, 16n, 1.0, 1.0), 16n, tag + ' 0-trip equal');\n"
+       "  assert.equal(ex.ex_find_f64(16n, 12n, 4n, 1.0, 1.0), 4n, tag + ' 0-trip lo>lim');\n"
+       "  assert.equal(ex.ex_find_i32(0n, 0n, 0n, 5n), -1n, tag + ' 0-trip empty i32');\n"
+       "  assert.equal(ex.ex_find_u8(0n, 0n, 0n, 3n), -1n, tag + ' 0-trip empty u8');\n"
+       "  assert.equal(ex.ex_find_f64(16n, 0n, 1000000n, 7.0, 7.0), 3n, tag + ' early-exit before OOB f64');\n"
+       "  assert.equal(ex.ex_find_i32(16n, 0n, 1000000000000n, 11n), 2n, tag + ' early-exit huge lim i32');\n"
+       "  assert.equal(ex.ex_find_u8(16n, 0n, 1000000n, BigInt((7 * 4 + 3) & 255)), 4n, tag + ' early-exit before OOB u8');\n"
+       "  let expAlloc = 0; for (let i = 0; i < 40; i++) expAlloc += i + (2 * i + 2);\n"
+       "  assert.ok(Math.abs(ex.ex_alloc_loop(40n) - expAlloc) < 1e-9, tag + ' alloc-in-loop');\n"
+       "  const mustTrap = (name, fn) => { let ok = false; try { fn(); } catch (_) { ok = true; } assert.ok(ok, tag + ' must trap: ' + name); };\n"
+       "  mustTrap('neg idx f64', () => ex.ex_find_f64(16n, -17n, 4n, 999.0, 999.0));\n"
+       "  mustTrap('oob idx f64', () => ex.ex_find_f64(16n, 0n, 20n, 999.0, 999.0));\n"
+       "  mustTrap('neg idx i32', () => ex.ex_find_i32(16n, -17n, 4n, 99999n));\n"
+       "  mustTrap('oob idx i32', () => ex.ex_find_i32(16n, 0n, 20n, 99999n));\n"
+       "  mustTrap('neg idx u8', () => ex.ex_find_u8(16n, -17n, 4n, 250n));\n"
+       "  mustTrap('oob idx u8', () => ex.ex_find_u8(16n, 0n, 20n, 250n));\n"
+       "  mustTrap('oob idx find_b', () => ex.ex_find_b(0n, 30n, 64n));\n"
+       "}\n"
+       "await runLibSuite(libW, 'default');\n"
+       "await runLibSuite(libCmpW, 'compact');\n"))
+
+;; JS helper part 3: Direct AIR-L fixture bytecode assertions and live runtime verification in Node & Bun.
+(def- p7w-js-air-checks () -> str
+  (cat "// Direct AIR-L fixture bytecode verification\n"
+       "for (const fn of ['m1_le_sum', 'm1_gt_sum', 'm1_neg_imm']) {\n"
+       "  const ls = loopsOf(pAir, fn);\n"
+       "  assert.ok(ls.length === 1 && ls[0].mchk === 0 && ls[0].calls === 0, fn + ' Mode 1 expected 1 loop mchk=0, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "for (const fn of ['m2_le_find', 'm2_gt_find', 'm2_neg_imm', 'm2_step8', 'm2_step16', 'm2_step32', 'm2_sdiv_trap']) {\n"
+       "  const ls = loopsOf(pAir, fn);\n"
+       "  assert.ok(ls.length === 2 && ls[0].mchk === 0 && ls[1].mchk > 0, fn + ' Mode 2 expected fast mchk=0 & slow mchk>0, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "{\n"
+       "  const ls = loopsOf(pAir, 'm2_xadd_store');\n"
+       "  assert.ok(ls.length === 2 && ls[0].mchk === 1 && ls[1].mchk === 2, 'm2_xadd_store expected Mode 2 (1 vs 2 checks), got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "for (const fn of ['neg_nonuniform_step', 'neg_iv_mod_continue', 'neg_base_in_loop', 'neg_lim_in_loop', 'neg_switch_loop', 'neg_over_80']) {\n"
+       "  const ls = loopsOf(pAir, fn);\n"
+       "  assert.ok(ls.length === 1 && ls[0].mchk > 0, fn + ' negative fixture must NOT hoist (1 loop, mchk>0), got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "{\n"
+       "  const ls = loopsOf(pAir, 'neg_outer_nested');\n"
+       "  const outers = ls.filter(l => l.depth === 0);\n"
+       "  assert.ok(outers.length === 1 && outers[0].ownMchk > 0, 'neg_outer_nested outer loop must NOT split/hoist, got ' + JSON.stringify(ls));\n"
+       "}\n"
+       "// Direct AIR-L fixture live execution (including forced Mode 2 slow path and trap-kind verification)\n"
+       "const airImp = { host: { trap: () => { throw new Error('OOB'); }, div0: () => { throw new Error('DIV0'); } } };\n"
+       "const { instance: airInst } = await WebAssembly.instantiate(fs.readFileSync(airW), airImp);\n"
+       "const ax = airInst.exports;\n"
+       "const dv = new DataView(ax.memory.buffer);\n"
+       "const BASE = 8192;\n"
+       "for (let i = 0; i < 64; i++) dv.setBigInt64(BASE + i * 8, BigInt((i + 1) * 10), true);\n"
+       "const expectTrap = (name, kind, fn) => {\n"
+       "  let got = null; try { fn(); } catch (e) { got = e.message; }\n"
+       "  assert.equal(got, kind, 'AIR-L ' + name + ' expected trap ' + kind + ', got ' + got);\n"
+       "};\n"
+       "// 1. Mode 1 & Mode 2 l.le / l.gt exits (inclusive bounds, 0-trip, negative variable lim, OOB, forced slow path)\n"
+       "assert.equal(ax.m1_le_sum(BigInt(BASE), 0n, 7n), 360n, 'm1_le_sum 0..7');\n"
+       "assert.equal(ax.m1_le_sum(0n, 5n, 4n), 0n, 'm1_le_sum 0-trip');\n"
+       "assert.equal(ax.m1_le_sum(BigInt(BASE + 80), -10n, -2n), 450n, 'm1_le_sum neg var lim');\n"
+       "expectTrap('m1_le_sum guard page', 'OOB', () => ax.m1_le_sum(4088n, 0n, 1n));\n"
+       "expectTrap('m1_le_sum upper oob', 'OOB', () => ax.m1_le_sum(BigInt(131072 - 16), 0n, 2n));\n"
+       "assert.equal(ax.m1_gt_sum(BigInt(BASE), 0n, 7n), 360n, 'm1_gt_sum 0..7');\n"
+       "assert.equal(ax.m1_gt_sum(0n, 5n, 4n), 0n, 'm1_gt_sum 0-trip');\n"
+       "expectTrap('m1_gt_sum upper oob', 'OOB', () => ax.m1_gt_sum(BigInt(131072 - 16), 0n, 2n));\n"
+       "assert.equal(ax.m2_le_find(BigInt(BASE), 0n, 7n, 80n), 7n, 'm2_le_find fast hit last');\n"
+       "assert.equal(ax.m2_le_find(BigInt(BASE), 0n, 7n, 999n), -1n, 'm2_le_find fast miss');\n"
+       "assert.equal(ax.m2_le_find(0n, 5n, 4n, 10n), -1n, 'm2_le_find 0-trip');\n"
+       "assert.equal(ax.m2_le_find(BigInt(BASE), 0n, 1000000n, 10n), 0n, 'm2_le_find FORCED slow hit iter 0');\n"
+       "assert.equal(ax.m2_le_find(BigInt(BASE), 0n, 1000000n, 20n), 1n, 'm2_le_find FORCED slow hit iter 1');\n"
+       "expectTrap('m2_le_find FORCED slow oob', 'OOB', () => ax.m2_le_find(BigInt(BASE), 0n, 1000000n, 999999n));\n"
+       "assert.equal(ax.m2_gt_find(BigInt(BASE), 0n, 7n, 80n), 7n, 'm2_gt_find fast hit last');\n"
+       "assert.equal(ax.m2_gt_find(BigInt(BASE), 0n, 7n, 999n), -1n, 'm2_gt_find fast miss');\n"
+       "assert.equal(ax.m2_gt_find(0n, 5n, 4n, 10n), -1n, 'm2_gt_find 0-trip');\n"
+       "assert.equal(ax.m2_gt_find(BigInt(BASE), 0n, 1000000n, 10n), 0n, 'm2_gt_find FORCED slow hit iter 0');\n"
+       "assert.equal(ax.m2_gt_find(BigInt(BASE), 0n, 1000000n, 20n), 1n, 'm2_gt_find FORCED slow hit iter 1');\n"
+       "expectTrap('m2_gt_find FORCED slow oob', 'OOB', () => ax.m2_gt_find(BigInt(BASE), 0n, 1000000n, 999999n));\n"
+       "// 2. Negative immediate limit (i64.gt_u -> i64.gt_s fix)\n"
+       "assert.equal(ax.m1_neg_imm(BigInt(BASE + 80), -10n), 450n, 'm1_neg_imm -10..-2');\n"
+       "assert.equal(ax.m1_neg_imm(0n, -1n), 0n, 'm1_neg_imm 0-trip');\n"
+       "expectTrap('m1_neg_imm oob', 'OOB', () => ax.m1_neg_imm(4104n, -10n));\n"
+       "assert.equal(ax.m2_neg_imm(BigInt(BASE + 80), -10n, 90n), -2n, 'm2_neg_imm fast hit at -2');\n"
+       "assert.equal(ax.m2_neg_imm(BigInt(BASE + 80), -10n, 777n), -999n, 'm2_neg_imm fast miss');\n"
+       "dv.setBigInt64(131072 - 64, 5555n, true);\n"
+       "assert.equal(ax.m2_neg_imm(BigInt(131072 + 16), -10n, 5555n), -10n, 'm2_neg_imm FORCED slow hit iter 0');\n"
+       "expectTrap('m2_neg_imm FORCED slow oob', 'OOB', () => ax.m2_neg_imm(BigInt(131072 + 16), -10n, 8888n));\n"
+       "// 3. Mode 2 with power-of-two steps 8, 16, 32 (fast path + non-aligned lim + forced slow path + OOB)\n"
+       "assert.equal(ax.m2_step8(BigInt(BASE), 0n, 64n, 80n), 56n, 'm2_step8 fast hit');\n"
+       "assert.equal(ax.m2_step8(BigInt(BASE), 0n, 64n, 999n), -1n, 'm2_step8 fast miss');\n"
+       "assert.equal(ax.m2_step8(BigInt(BASE), 0n, 1000000n, 10n), 0n, 'm2_step8 FORCED slow iter 0');\n"
+       "assert.equal(ax.m2_step8(BigInt(BASE), 0n, 1000000n, 20n), 8n, 'm2_step8 FORCED slow iter 1');\n"
+       "expectTrap('m2_step8 FORCED slow oob', 'OOB', () => ax.m2_step8(BigInt(BASE), 0n, 1000000n, 999999n));\n"
+       "assert.equal(ax.m2_step16(BigInt(BASE), 0n, 63n, 70n), 48n, 'm2_step16 fast hit non-aligned lim');\n"
+       "assert.equal(ax.m2_step16(BigInt(BASE), 0n, 63n, 999n), -1n, 'm2_step16 fast miss');\n"
+       "assert.equal(ax.m2_step16(BigInt(BASE), 0n, 1000000n, 10n), 0n, 'm2_step16 FORCED slow iter 0');\n"
+       "assert.equal(ax.m2_step16(BigInt(BASE), 0n, 1000000n, 30n), 16n, 'm2_step16 FORCED slow iter 1');\n"
+       "expectTrap('m2_step16 FORCED slow oob', 'OOB', () => ax.m2_step16(BigInt(BASE), 0n, 1000000n, 999999n));\n"
+       "dv.setBigInt64(131072 - 32, 4242n, true);\n"
+       "assert.equal(ax.m2_step32(BigInt(131072 - 32), 0n, 32n, 4242n), 0n, 'm2_step32 boundary non-aligned iv_max');\n"
+       "assert.equal(ax.m2_step32(BigInt(BASE), 0n, 128n, 130n), 96n, 'm2_step32 fast hit');\n"
+       "assert.equal(ax.m2_step32(BigInt(BASE), 0n, 1000000n, 10n), 0n, 'm2_step32 FORCED slow iter 0');\n"
+       "assert.equal(ax.m2_step32(BigInt(BASE), 0n, 1000000n, 50n), 32n, 'm2_step32 FORCED slow iter 1');\n"
+       "expectTrap('m2_step32 FORCED slow oob', 'OOB', () => ax.m2_step32(BigInt(BASE), 0n, 1000000n, 999999n));\n"
+       "// 4. L1 l.sdiv and l.xadd Mode 2 fallback (trap ordering + side-effect preservation)\n"
+       "assert.equal(ax.m2_sdiv_trap(BigInt(BASE), 0n, 8n, 2n), 180n, 'm2_sdiv_trap fast');\n"
+       "expectTrap('m2_sdiv_trap div0 before OOB', 'DIV0', () => ax.m2_sdiv_trap(BigInt(BASE), 0n, 1000000n, 0n));\n"
+       "const CNTP = 6144; dv.setBigInt64(CNTP, 0n, true);\n"
+       "assert.equal(ax.m2_xadd_store(BigInt(BASE), BigInt(CNTP), 0n, 4n), 100n, 'm2_xadd_store fast');\n"
+       "assert.equal(dv.getBigInt64(CNTP, true), 4n, 'm2_xadd_store fast count');\n"
+       "dv.setBigInt64(CNTP, 0n, true);\n"
+       "expectTrap('m2_xadd_store slow oob', 'OOB', () => ax.m2_xadd_store(BigInt(131072 - 16), BigInt(CNTP), 0n, 10n));\n"
+       "assert.equal(dv.getBigInt64(CNTP, true), 2n, 'm2_xadd_store ran 2 valid iters before OOB');\n"
+       "// 5. Negative AIR-L fixtures runtime parity + OOB trap checks\n"
+       "dv.setBigInt64(BASE + 0, 2n, true); dv.setBigInt64(BASE + 8, 3n, true); dv.setBigInt64(BASE + 24, 4n, true);\n"
+       "assert.equal(ax.neg_nonuniform_step(BigInt(BASE), 0n, 4n), 9n, 'neg_nonuniform_step');\n"
+       "dv.setBigInt64(BASE + 0, 5n, true); dv.setBigInt64(BASE + 8, 0n, true); dv.setBigInt64(BASE + 32, 7n, true);\n"
+       "assert.equal(ax.neg_iv_mod_continue(BigInt(BASE), 0n, 5n), 12n, 'neg_iv_mod_continue');\n"
+       "for (let i = 0; i < 8; i++) dv.setBigInt64(BASE + i * 8, BigInt((i + 1) * 10), true);\n"
+       "assert.equal(ax.neg_base_in_loop(BigInt(BASE), 0n, 4n), 100n, 'neg_base_in_loop');\n"
+       "dv.setBigInt64(CNTP, 4n, true);\n"
+       "assert.equal(ax.neg_lim_in_loop(BigInt(BASE), BigInt(CNTP), 0n), 100n, 'neg_lim_in_loop');\n"
+       "dv.setBigInt64(BASE + 0, 10n, true); dv.setBigInt64(BASE + 8, 11n, true); dv.setBigInt64(BASE + 16, 12n, true);\n"
+       "assert.equal(ax.neg_switch_loop(BigInt(BASE), 0n, 3n), 23n, 'neg_switch_loop');\n"
+       "assert.equal(ax.neg_outer_nested(BigInt(BASE), 4n, 3n, 999n), 3n * (10n + 11n + 12n + 40n), 'neg_outer_nested miss');\n"
+       "assert.equal(ax.neg_outer_nested(BigInt(BASE), 4n, 3n, 12n), 2n, 'neg_outer_nested early hit');\n"
+       "assert.equal(ax.neg_over_80(BigInt(BASE), 0n, 4n, 11n), 92n, 'neg_over_80 hit');\n"
+       "assert.equal(ax.neg_over_80(BigInt(BASE), 0n, 4n, 999n), (10n + 81n) + (11n + 81n) + (12n + 81n) + (40n + 81n), 'neg_over_80 miss');\n"
+       "expectTrap('neg_nonuniform_step oob', 'OOB', () => ax.neg_nonuniform_step(BigInt(131072 - 8), 0n, 4n));\n"
+       "expectTrap('neg_iv_mod_continue oob', 'OOB', () => ax.neg_iv_mod_continue(BigInt(131072 - 8), 0n, 4n));\n"
+       "expectTrap('neg_base_in_loop oob', 'OOB', () => ax.neg_base_in_loop(BigInt(131072 - 8), 0n, 4n));\n"
+       "dv.setBigInt64(CNTP, 4n, true);\n"
+       "expectTrap('neg_lim_in_loop oob', 'OOB', () => ax.neg_lim_in_loop(BigInt(131072 - 8), BigInt(CNTP), 0n));\n"
+       "expectTrap('neg_switch_loop oob', 'OOB', () => ax.neg_switch_loop(BigInt(131072 - 8), 0n, 4n));\n"
+       "expectTrap('neg_outer_nested oob', 'OOB', () => ax.neg_outer_nested(BigInt(131072 - 8), 4n, 2n, 999n));\n"
+       "expectTrap('neg_over_80 oob', 'OOB', () => ax.neg_over_80(BigInt(131072 - 8), 0n, 4n, 999n));\n"
+       "const rt = typeof Bun !== 'undefined' ? ('bun ' + Bun.version) : ('node ' + process.version);\n"
+       "console.log('[PASS] ' + rt + ': p7 loadx/storex/vpair + direct AIR-L Mode1/Mode2/slow-path/negatives + real mchk decoder');\n"))
+
+;; Combine the JS harness sections into one ES module script.
+(def- p7w-js-harness () -> str
+  (cat (p7w-js-decoder) (p7w-js-lib-checks) (p7w-js-air-checks)))
+
+;; Compile a Wasm32 library with optional extra flags and optional ALIEN_PAR_WORKERS setting.
+(def- p7w-build-wasm ((label str) (src str) (out str) (extra (list str)) (workers str)) -> str !exec
+  (let* ((base (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--strict-types" "--wasm-no-eh"
+                     "--wasm-min-pages" "16" "--wasm-max-pages" "512" "--lib-dir" "lib"))
+         (argv (append base (append extra (list "--file" src "--out-obj" out)))))
+    (if (> (len workers) 0)
+      (p7w-exec-ok label (cons "env" (cons (cat "ALIEN_PAR_WORKERS=" workers) argv)))
+      (p7w-exec-ok label argv))))
+
+;; Run all Phase 7 Track 1 Wasm32 preheader g_memlim hoisting checks and clean up temporary artifacts.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((node (p7w-find-bin "node"))
+         (bun (p7w-find-bin "bun"))
+         (ddump (p7w-find-bin "llvm-dwarfdump"))
+         (_n (if (> (len node) 0) 0 (error "p7_wasm_loadx_memlim_test: node not found")))
+         (tmp (p7w-trim (p7w-exec-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-p7w-XXXXXX"))))
+         (src (cat tmp "/p7_lib.aln"))
+         (air (cat tmp "/p7_air.air"))
+         (js (cat tmp "/check.mjs"))
+         (lib-w (cat tmp "/lib_w1.wasm"))
+         (lib-w2 (cat tmp "/lib_w2.wasm"))
+         (lib-w4 (cat tmp "/lib_w4.wasm"))
+         (lib-dbg (cat tmp "/lib_dbg.wasm"))
+         (lib-cmp (cat tmp "/lib_cmp.wasm"))
+         (bk-w (cat tmp "/bench_kernels.wasm"))
+         (air-w (cat tmp "/p7_air.wasm")))
+    (write-file src (p7w-lib-src))
+    (write-file air (p7w-air-fixture-src))
+    (write-file js (p7w-js-harness))
+    (p7w-exec-ok "airl fixture"
+      (list "./build/alien-compiler" "--call" "xa-be-wasm-airl-fixture-cli" "--" air air-w))
+    (p7w-build-wasm "build w1" src lib-w nil "1")
+    (p7w-build-wasm "build w2" src lib-w2 nil "2")
+    (p7w-build-wasm "build w4" src lib-w4 nil "4")
+    (p7w-assert-same-sha "ALIEN_PAR_WORKERS=1 vs 2" lib-w lib-w2)
+    (p7w-assert-same-sha "ALIEN_PAR_WORKERS=1 vs 4" lib-w lib-w4)
+    (p7w-build-wasm "build -g" src lib-dbg (list "-g") "1")
+    (p7w-build-wasm "build compact" src lib-cmp (list "--wasm-compact") "1")
+    (p7w-build-wasm "build bench_kernels" "bench/games/bench_kernels_wasm.aln" bk-w nil "1")
+    (print (p7w-trim (p7w-exec-ok "node harness" (list node js lib-w lib-dbg lib-cmp bk-w air-w))))
+    (if (> (len bun) 0)
+      (print (p7w-trim (p7w-exec-ok "bun harness" (list bun js lib-w lib-dbg lib-cmp bk-w air-w))))
+      (print "[SKIP] bun: bun not found"))
+    (if (> (len ddump) 0)
+      (progn
+        (p7w-exec-ok "llvm-dwarfdump --verify" (list ddump "--verify" lib-dbg))
+        (print "[PASS] llvm-dwarfdump --verify passed on -g wasm with guarded loop hoisting"))
+      (print "[SKIP] llvm-dwarfdump: llvm-dwarfdump not found"))
+    (p7w-exec-ok "cleanup" (list "rm" "-rf" tmp))
+    (print "p7_wasm_loadx_memlim_test: ALL PASS")
+    0))
