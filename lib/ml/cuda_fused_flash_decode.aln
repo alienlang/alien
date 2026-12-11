@@ -301,6 +301,59 @@
       (cat "  shl.b32 %r40, " r0 ", 16; mov.b32 " f0 ", %r40; and.b32 %r41, " r0 ", 0xffff0000; mov.b32 " f1 ", %r41;")
       (cat "  shl.b32 %r42, " r1 ", 16; mov.b32 " f2 ", %r42; and.b32 %r43, " r1 ", 0xffff0000; mov.b32 " f3 ", %r43;")))
 
+  (def- emit-gqa4-dot-j ((j i64) (sdst str)) -> (list str)
+    (let ((off (str (fx* j 256))))
+      (append
+        (list (cat "  ld.shared.v2.u32 {%r36, %r37}, [%r44+" off "];"))
+        (unpack-v2-bf16 "%r36" "%r37" "%f8" "%f9" "%f10" "%f11")
+        (list
+          (cat "  mul.f32 " sdst ", %f16, %f8; fma.rn.f32 " sdst ", %f17, %f9, " sdst ";")
+          (cat "  fma.rn.f32 " sdst ", %f18, %f10, " sdst "; fma.rn.f32 " sdst ", %f19, %f11, " sdst ";")
+          (cat "  shfl.sync.bfly.b32 %f5, " sdst ", 16, 31, 0xffffffff; add.f32 " sdst ", " sdst ", %f5;")
+          (cat "  shfl.sync.bfly.b32 %f5, " sdst ", 8,  31, 0xffffffff; add.f32 " sdst ", " sdst ", %f5;")
+          (cat "  shfl.sync.bfly.b32 %f5, " sdst ", 4,  31, 0xffffffff; add.f32 " sdst ", " sdst ", %f5;")
+          (cat "  shfl.sync.bfly.b32 %f5, " sdst ", 2,  31, 0xffffffff; add.f32 " sdst ", " sdst ", %f5;")
+          (cat "  shfl.sync.bfly.b32 %f5, " sdst ", 1,  31, 0xffffffff; add.f32 " sdst ", " sdst ", %f5;")
+          (cat "  mul.f32 " sdst ", " sdst ", %f0;")))))
+
+  (def- emit-gqa4-v-j ((j i64) (wreg str)) -> (list str)
+    (let ((off (str (fx* j 256))))
+      (append
+        (list (cat "  ld.shared.v2.u32 {%r36, %r37}, [%r44+" off "];"))
+        (unpack-v2-bf16 "%r36" "%r37" "%f8" "%f9" "%f10" "%f11")
+        (list
+          (cat "  fma.rn.f32 %f20, " wreg ", %f8, %f20; fma.rn.f32 %f21, " wreg ", %f9, %f21;")
+          (cat "  fma.rn.f32 %f22, " wreg ", %f10, %f22; fma.rn.f32 %f23, " wreg ", %f11, %f23;")))))
+
+  (def- emit-gqa4-full8 () -> (list str)
+    (append
+      (list "  mov.u32 %r44, sm_k; add.u32 %r44, %r44, %r31; add.u32 %r44, %r44, %r45;")
+      (emit-gqa4-dot-j 0 "%f24") (emit-gqa4-dot-j 1 "%f25")
+      (emit-gqa4-dot-j 2 "%f26") (emit-gqa4-dot-j 3 "%f27")
+      (emit-gqa4-dot-j 4 "%f28") (emit-gqa4-dot-j 5 "%f29")
+      (emit-gqa4-dot-j 6 "%f30") (emit-gqa4-dot-j 7 "%f31")
+      (list
+        ;; Tile-level max + ONE single rescale of O + parallel ex2 over all 8 weights!
+        "  max.f32 %f4, %f24, %f25; max.f32 %f5, %f26, %f27; max.f32 %f6, %f28, %f29; max.f32 %f7, %f30, %f31;"
+        "  max.f32 %f4, %f4, %f5; max.f32 %f6, %f6, %f7; max.f32 %f4, %f4, %f6; max.f32 %f5, %f14, %f4;"
+        "  sub.f32 %f6, %f14, %f5; mul.f32 %f6, %f6, 0f3fb8aa3b; ex2.approx.f32 %f6, %f6;"
+        "  mov.f32 %f14, %f5; mul.f32 %f15, %f15, %f6;"
+        "  mul.f32 %f20, %f20, %f6; mul.f32 %f21, %f21, %f6; mul.f32 %f22, %f22, %f6; mul.f32 %f23, %f23, %f6;"
+        "  sub.f32 %f24, %f24, %f5; mul.f32 %f24, %f24, 0f3fb8aa3b; ex2.approx.f32 %f24, %f24; add.f32 %f15, %f15, %f24;"
+        "  sub.f32 %f25, %f25, %f5; mul.f32 %f25, %f25, 0f3fb8aa3b; ex2.approx.f32 %f25, %f25; add.f32 %f15, %f15, %f25;"
+        "  sub.f32 %f26, %f26, %f5; mul.f32 %f26, %f26, 0f3fb8aa3b; ex2.approx.f32 %f26, %f26; add.f32 %f15, %f15, %f26;"
+        "  sub.f32 %f27, %f27, %f5; mul.f32 %f27, %f27, 0f3fb8aa3b; ex2.approx.f32 %f27, %f27; add.f32 %f15, %f15, %f27;"
+        "  sub.f32 %f28, %f28, %f5; mul.f32 %f28, %f28, 0f3fb8aa3b; ex2.approx.f32 %f28, %f28; add.f32 %f15, %f15, %f28;"
+        "  sub.f32 %f29, %f29, %f5; mul.f32 %f29, %f29, 0f3fb8aa3b; ex2.approx.f32 %f29, %f29; add.f32 %f15, %f15, %f29;"
+        "  sub.f32 %f30, %f30, %f5; mul.f32 %f30, %f30, 0f3fb8aa3b; ex2.approx.f32 %f30, %f30; add.f32 %f15, %f15, %f30;"
+        "  sub.f32 %f31, %f31, %f5; mul.f32 %f31, %f31, 0f3fb8aa3b; ex2.approx.f32 %f31, %f31; add.f32 %f15, %f15, %f31;"
+        "  mov.u32 %r44, sm_v; add.u32 %r44, %r44, %r31; add.u32 %r44, %r44, %r45;")
+      (emit-gqa4-v-j 0 "%f24") (emit-gqa4-v-j 1 "%f25")
+      (emit-gqa4-v-j 2 "%f26") (emit-gqa4-v-j 3 "%f27")
+      (emit-gqa4-v-j 4 "%f28") (emit-gqa4-v-j 5 "%f29")
+      (emit-gqa4-v-j 6 "%f30") (emit-gqa4-v-j 7 "%f31")
+      (list "  bra L_G4_TNX;")))
+
   (def ffd-gqa4-ptx ((arch str)) -> str
     (join-nl
       (append
@@ -315,7 +368,7 @@
           "  .reg .pred %p<4>;"
           "  .reg .u32 %r<48>;"
           "  .reg .u64 %rd<32>;"
-          "  .reg .f32 %f<24>;"
+          "  .reg .f32 %f<32>;"
           "  .shared .align 16 .u8 sm_k[4096];"
           "  .shared .align 16 .u8 sm_v[4096];"
           "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;"
@@ -374,8 +427,11 @@
           "  cp.async.cg.shared.global [%r39], [%rd24], 16;"
           "L_G4_CWAIT:"
           "  cp.async.commit_group; cp.async.wait_group 1; bar.sync 0;"
-          ;; Inner loop over j = 0..min(8, t1-t)-1 tokens in SMEM[buf]!
-          "  sub.u32 %r33, %r20, %r19; min.u32 %r33, %r33, 8; mov.u32 %r34, 0;"
+          "  sub.u32 %r33, %r20, %r19; setp.lt.u32 %p0, %r33, 8; @%p0 bra L_G4_TAIL;")
+        (emit-gqa4-full8)
+        (list
+          "L_G4_TAIL:"
+          "  mov.u32 %r34, 0;"
           "L_G4_J:"
           "  setp.ge.u32 %p0, %r34, %r33; @%p0 bra L_G4_TNX;"
           "  shl.b32 %r35, %r34, 8; add.u32 %r35, %r35, %r31; add.u32 %r35, %r35, %r45;"
