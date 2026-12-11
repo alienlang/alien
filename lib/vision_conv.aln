@@ -219,7 +219,7 @@
                ((next-col !f64-vec) (,span src w (fx+ (fx* y w) sx) (fx- y hy0) (fx- end hy0) col)))
           (,self src w h sx end hy0 hy1 border next-col)))
        (t
-        (let* ((sy (local-border-idx y h border))
+        (let* ((sy (c/border-idx y h border))
                (src-i (fx+ (fx* sy w) sx))
                (v (if (fx< sy 0) 0.0 ,read-lane)))
           (,self src w h sx (fx+ y 1) hy0 hy1 border (f64-vec-set col (fx- y hy0) v))))))
@@ -229,20 +229,7 @@
                      (border BorderMode) (col !f64-vec)) -> f64-vec
     (pack-col-body pack-u8-col pack-u8-col-span (f64 (u8-vec-ref src src-i))))
 
-  ;; Packs four adjacent in-bounds u8 columns [sx, sx+4) over rows [i, iend) in one cache-friendly pass.
-  (def- pack-u8-4cols-span ((src u8-vec) (w i64) (o i64) (i i64) (iend i64)
-                            (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
-    (if (fx>= i iend)
-      (vec c0 c1 c2 c3)
-      (let ((v0 (f64 (u8-vec-ref src o)))
-            (v1 (f64 (u8-vec-ref src (fx+ o 1))))
-            (v2 (f64 (u8-vec-ref src (fx+ o 2))))
-            (v3 (f64 (u8-vec-ref src (fx+ o 3)))))
-        (pack-u8-4cols-span src w (fx+ o w) (fx+ i 1) iend
-                            (f64-vec-set c0 i v0) (f64-vec-set c1 i v1)
-                            (f64-vec-set c2 i v2) (f64-vec-set c3 i v3)))))
-
-  ;; Packs four adjacent in-bounds u8 columns including top and bottom vertical border rows.
+  ;; Packs four adjacent in-bounds u8 columns including top and bottom vertical border rows (shares c/pack-u8-4cols-span).
   (def- pack-u8-4cols ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (hy0 i64) (hy1 i64)
                        (border BorderMode) (c0 !f64-vec) (c1 !f64-vec) (c2 !f64-vec) (c3 !f64-vec))
     -> (tuple f64-vec f64-vec f64-vec f64-vec)
@@ -251,7 +238,7 @@
       ((and (fx>= y 0) (fx< y h))
        (let ((end (if (fx< h hy1) h hy1)))
          (if (fx>= end hy1)
-           (pack-u8-4cols-span src w (fx+ (fx* y w) sx) (fx- y hy0) (fx- end hy0) c0 c1 c2 c3)
+           (c/pack-u8-4cols-span src w (fx+ (fx* y w) sx) (fx- y hy0) (fx- end hy0) c0 c1 c2 c3)
            (let ((o (fx+ (fx* y w) sx)) (ly (fx- y hy0)))
              (pack-u8-4cols src w h sx (fx+ y 1) hy0 hy1 border
                             (f64-vec-set c0 ly (f64 (u8-vec-ref src o)))
@@ -259,7 +246,7 @@
                             (f64-vec-set c2 ly (f64 (u8-vec-ref src (fx+ o 2))))
                             (f64-vec-set c3 ly (f64 (u8-vec-ref src (fx+ o 3)))))))))
       (t
-       (let* ((sy (local-border-idx y h border)) (ly (fx- y hy0)))
+       (let* ((sy (c/border-idx y h border)) (ly (fx- y hy0)))
          (if (fx< sy 0)
            (pack-u8-4cols src w h sx (fx+ y 1) hy0 hy1 border
                           (f64-vec-set c0 ly 0.0) (f64-vec-set c1 ly 0.0)
@@ -279,7 +266,7 @@
       ((and (fx<= (fx+ k 4) mw) (fx>= (fx+ hx0 k) 0) (fx<= (fx+ (fx+ hx0 k) 4) w))
        (let* ((sx (fx+ hx0 k))
               (q (if (and (fx>= hy0 0) (fx<= hy1 h))
-                   (pack-u8-4cols-span src w (fx+ (fx* hy0 w) sx) 0 (fx- hy1 hy0)
+                   (c/pack-u8-4cols-span src w (fx+ (fx* hy0 w) sx) 0 (fx- hy1 hy0)
                                        (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0)
                                        (f64-vec-make mh4 0.0) (f64-vec-make mh4 0.0))
                    (pack-u8-4cols src w h sx hy0 hy0 hy1 border
@@ -290,7 +277,7 @@
               ((d3 (!vec f64-vec)) (vec-set d2 (fx+ k 2) (at q 2))))
          (pack-u8-halo-cols src w h hx0 mw hy0 hy1 mh4 border zcol (fx+ k 4) (vec-set d3 (fx+ k 3) (at q 3)))))
       (t
-       (let* ((sx (local-border-idx (fx+ hx0 k) w border))
+       (let* ((sx (c/border-idx (fx+ hx0 k) w border))
               (col (if (fx< sx 0)
                      zcol
                      (pack-u8-col src w h sx hy0 hy0 hy1 border (f64-vec-make mh4 0.0)))))
@@ -306,7 +293,7 @@
                             (border BorderMode) (zcol f64-vec) (k i64) (dst (!vec f64-vec))) -> (vec f64-vec)
     (if (fx>= k mw)
       dst
-      (let* ((sx (local-border-idx (fx+ hx0 k) w border))
+      (let* ((sx (c/border-idx (fx+ hx0 k) w border))
              (col (if (fx< sx 0)
                     zcol
                     (pack-f64-col src w h sx hy0 hy0 hy1 border (f64-vec-make mh4 0.0)))))
@@ -370,38 +357,10 @@
       (vpass-gen-taps hrows cy ky (fx+ i 1) klen ry
         (f64-vec-axpy (f64-vec-ref ky i) (vec-ref hrows (fx+ cy (fx- i ry))) acc))))
 
-  ;; Quantization of an f64 to u8 [0, 255] with hoisted 0.0/255.0/0.5 constants in XMM registers.
-  (defmacro fast-round-u8-c (x c0 c255 c05)
-    `(let ((v# ,x))
-       (cond
-         ((not (f64> v# ,c0)) 0)
-         ((not (f64< v# ,c255)) 255)
-         (t (f64->int (f64+ v# ,c05))))))
-
-  ;; Quantization of an f64 to u8 [0, 255] (NaN and x <= 0 to 0, x >= 255 to 255, else round half up), expanded
-  ;; inline so the per-pixel row loops make no call.
-  (defmacro fast-round-u8 (x)
-    `(fast-round-u8-c ,x 0.0 255.0 0.5))
-
-  ;; Fast inline border index mapping avoiding cross-module calls in per-pixel loops.
-  (def- local-border-idx ((i i64) (n i64) (mode BorderMode)) -> i64
-    (cond
-      ((and (fx>= i 0) (fx< i n)) i)
-      ((eq mode 'zero) -1)
-      ((fx<= n 1) 0)
-      ((eq mode 'clamp) (if (fx< i 0) 0 (fx- n 1)))
-      (t (let* ((period (fxshl (fx- n 1) 1))
-                (m0 (fxmod i period))
-                (m (if (fx< m0 0) (fx+ m0 period) m0)))
-           (if (fx< m n) m (fx- period m))))))
-
-  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff with hoisted constants.
+  ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff via shared core quant-row-u8-c.
   (def- quant-row-u8-c ((row f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)
                         (c0 f64) (c255 f64) (c05 f64)) -> !u8-vec
-    (if (fx>= x w)
-      dst
-      (quant-row-u8-c row (u8-vec-set dst (fx+ roff x) (fast-round-u8-c (f64-vec-ref row x) c0 c255 c05))
-                      roff (fx+ x 1) w c0 c255 c05)))
+    (c/quant-row-u8-c row dst roff x w c0 c255 c05))
 
   ;; Quantizes one f64 row to u8 clamped to [0, 255] inside affine dst at roff.
   (def- quant-row-u8 ((row f64-vec) (dst !u8-vec) (roff i64) (x i64) (w i64)) -> !u8-vec
@@ -1209,24 +1168,23 @@
       (let* ((st (vec-ref strips i)) (sl (u8-vec-len st)))
         (concat-u8-uniq strips (fx+ i 1) n (c/copy-u8-span dst off st 0 sl) (fx+ off sl)))))
 
-  ;; Four-way unrolled strong-edge seed scan skipping chunks with no 255 bytes before tail-calling DFS hysteresis.
+  ;; Four-byte word-load strong-edge seed scan skipping all-zero 4-pixel chunks in one compare before DFS hysteresis.
   (def- canny-seed4 ((edges !u8-vec) (i i64) (px4 i64) (px i64) (stk !i32-vec) (sp i64) (w i64) (h i64)) -> !u8-vec
     (if (fx>= i px4)
       (canny-seed-tail edges i px stk sp w h)
-      (let ((b0 (u8-vec-ref edges i)) (b1 (u8-vec-ref edges (fx+ i 1)))
-            (b2 (u8-vec-ref edges (fx+ i 2))) (b3 (u8-vec-ref edges (fx+ i 3))))
-        (if (and (not (fx= b0 255)) (not (fx= b1 255)) (not (fx= b2 255)) (not (fx= b3 255)))
+      (let ((word (u8-vec-u32-at edges i)))
+        (if (fx= word 0)
           (canny-seed4 edges (fx+ i 4) px4 px stk sp w h)
-          (let* ((p0 (fx= b0 255))
+          (let* ((p0 (fx= (fxand word 255) 255))
                  ((s1 !i32-vec) (if p0 (i32-vec-set stk sp i) stk))
                  (sp1 (if p0 (fx+ sp 1) sp))
-                 (p1 (fx= b1 255))
+                 (p1 (fx= (fxand (fxshr word 8) 255) 255))
                  ((s2 !i32-vec) (if p1 (i32-vec-set s1 sp1 (fx+ i 1)) s1))
                  (sp2 (if p1 (fx+ sp1 1) sp1))
-                 (p2 (fx= b2 255))
+                 (p2 (fx= (fxand (fxshr word 16) 255) 255))
                  ((s3 !i32-vec) (if p2 (i32-vec-set s2 sp2 (fx+ i 2)) s2))
                  (sp3 (if p2 (fx+ sp2 1) sp2))
-                 (p3 (fx= b3 255)))
+                 (p3 (fx= (fxshr word 24) 255)))
             (canny-seed4 edges (fx+ i 4) px4 px (if p3 (i32-vec-set s3 sp3 (fx+ i 3)) s3)
                          (if p3 (fx+ sp3 1) sp3) w h))))))
 
@@ -1274,29 +1232,10 @@
           (canny-hyst-dfs edges stk sp0 w h)
           (canny-hyst-nbrs edges stk sp0 idx 0 w h)))))
 
-  ;; Four-way unrolled weak-edge clearing skipping chunks with no weak (128) bytes.
-  (def- canny-clear-weak4 ((edges !u8-vec) (i i64) (px4 i64) (px i64)) -> u8-vec
-    (if (fx>= i px4)
-      (canny-clear-weak-tail edges i px)
-      (let ((b0 (u8-vec-ref edges i)) (b1 (u8-vec-ref edges (fx+ i 1)))
-            (b2 (u8-vec-ref edges (fx+ i 2))) (b3 (u8-vec-ref edges (fx+ i 3))))
-        (if (and (not (fx= b0 128)) (not (fx= b1 128)) (not (fx= b2 128)) (not (fx= b3 128)))
-          (canny-clear-weak4 edges (fx+ i 4) px4 px)
-          (let* (((e1 !u8-vec) (if (fx= b0 128) (u8-vec-set edges i 0) edges))
-                 ((e2 !u8-vec) (if (fx= b1 128) (u8-vec-set e1 (fx+ i 1) 0) e1))
-                 ((e3 !u8-vec) (if (fx= b2 128) (u8-vec-set e2 (fx+ i 2) 0) e2)))
-            (canny-clear-weak4 (if (fx= b3 128) (u8-vec-set e3 (fx+ i 3) 0) e3) (fx+ i 4) px4 px))))))
-
-  ;; Scalar tail clearing remaining unpromoted weak edges (128 -> 0) in place.
-  (def- canny-clear-weak-tail ((edges !u8-vec) (i i64) (px i64)) -> u8-vec
-    (cond
-      ((fx>= i px) edges)
-      ((fx= (u8-vec-ref edges i) 128) (canny-clear-weak-tail (u8-vec-set edges i 0) (fx+ i 1) px))
-      (t (canny-clear-weak-tail edges (fx+ i 1) px))))
-
-  ;; Clears remaining unpromoted weak edges (128 -> 0) in place.
+  ;; Clears remaining unpromoted weak edges (128 -> 0) via native u8-vec-lut256 (0->0, 128->0, 255->255).
   (def- canny-clear-weak ((edges !u8-vec) (i i64) (px i64)) -> u8-vec
-    (canny-clear-weak4 edges i (fxand px (fx- 0 4)) px))
+    (let ((lut (u8-vec-set (u8-vec-make 256 0) 255 255)))
+      (u8-vec-lut256 edges i edges i lut (fx- px i))))
 
   ;; Shared validated Canny edge detector with fused single-fork pmap-vec frontend and O(1)-stack hysteresis.
   (def- canny-impl ((g GrayImg) (sigma f64) (low f64) (high f64) (lim VisionLimits)
