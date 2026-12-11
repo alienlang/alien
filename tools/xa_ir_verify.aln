@@ -157,6 +157,8 @@
       ((get cfg "help") (cons t cfg))
       ((and (get cfg "allow-priv-isa") (not (get cfg "strict-unpriv")))
        (cons nil "--allow-priv-isa requires --strict-unpriv"))
+      ((and (get cfg "fs-target") (not (get cfg "strict-unpriv")))
+       (cons nil (cat "freestanding --target " (str (get cfg "target-val")) " requires --strict-unpriv")))
       (t (cons t cfg)))
     (let ((a (car args))
           (rem (cdr args)))
@@ -175,6 +177,8 @@
            (let ((av (car rem))
                  (tv (get cfg "target-val")))
              (cond
+               ((not (null (get cfg "arch-val")))
+                (cons nil "duplicate --arch flag"))
                ((and (not (null tv)) (not (equal av (get cfg "target-arch"))))
                 (cons nil (cat "--arch " av " conflicts with --target " tv)))
                ((and (not (null tv)) (get cfg "fs-target"))
@@ -187,6 +191,8 @@
              (let ((tv (car rem))
                    (av (get cfg "arch-val")))
                (cond
+                 ((not (null (get cfg "target-val")))
+                  (cons nil "duplicate --target flag"))
                  ((and (not (null av)) (not (equal (car tp) av)))
                   (cons nil (cat "--target " tv " conflicts with --arch " av)))
                  ((and (not (null av)) (cdr tp))
