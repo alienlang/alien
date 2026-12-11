@@ -1042,6 +1042,48 @@
              (error (cat pfx (cat ": duplicate field name " (cat fnm (cat " in " ctx)))))
              (xa-mac-validate-fields (cdr fields) pfx ctx (xa-sb-put fnm t seen)))))))))
 
+;; Recognizes nullary builtin/scalar value type names eligible for bare-field auto-promotion,
+;; excluding form-head keywords and compound-only type constructors (`?`, `tuple`, `or`, `record`, `dyn`).
+(def xa-mac-promotable-builtin-p (s)
+  (and (or (xa-builtin-type-name-p s) (xa-numeric-type-name-p s))
+       (null (xa-str-in s "type" "module" "import" "struct" "data" "values" "_" "t" "nil"
+                        "?" "tuple" "or" "record" "dyn"))))
+
+;; Opus-R479 / Neon-R479b: Auto-promotes a bare-symbol field spec whose name is a 0-arity declared type
+;; (newtype, struct, data, or type alias), an in-scope value generic type parameter, or a nullary builtin value
+;; type to the equivalent `(name type)` spec with the lowercase type as the field name. A bare-symbol spec in
+;; `(struct Box (OrderId))`, `(data MyBox (B OrderId))` or `(data (Box a) (B a))` otherwise reads as the FIELD
+;; NAME with NO type annotation, so the generated constructor's parameter `(def mkbox (OrderId) ...)` accepts
+;; ANY value and a later read casts into `OrderId` under gradual typing - a silent newtype forgery
+;; (`(take (B 42))` of the sort R434 sealed for `apply`). Form-head keywords, compound-only type constructors,
+;; parameterized (arity > 0) declared types, and non-type names keep their untyped field meaning, and improper
+;; field-list tails are preserved verbatim so `xa-mac-validate-fields` still rejects malformed dotted lists.
+(def xa-mac-rewrite-fields-type-promote (fields stbl tpset acc)
+  (cond
+    ((null fields) (reverse acc))
+    ((not (pairp fields)) (xa-rev-prepend acc fields))
+    (t
+     (let* ((sp (car fields))
+            (bare (and (symbolp sp) (not (null sp)) (not (eq sp t)))))
+       (cond
+         ((null bare)
+          (xa-mac-rewrite-fields-type-promote (cdr fields) stbl tpset (cons sp acc)))
+         (t
+          (let* ((fnm (string-downcase (str sp)))
+                 (td (xa-avl-get (cat "__typ_decl:" fnm) stbl))
+                 (nt (if (null td) (xa-avl-get (cat " ?ntmeta:" fnm) stbl) nil))
+                 (prom
+                   (cond
+                     ((not (null td)) (equal (nth 1 (cdr td)) 0))
+                     ((not (null nt)) (equal (nth 1 (cdr nt)) 0))
+                     ((and (not (null (xa-sb-has-p fnm tpset)))
+                           (> (len fnm) 0)
+                           (not (equal (at fnm 0) 33)))
+                      t)
+                     (t (xa-mac-promotable-builtin-p fnm)))))
+            (xa-mac-rewrite-fields-type-promote (cdr fields) stbl tpset
+              (cons (if prom (list (sym fnm) sp) sp) acc)))))))))
+
 ;; Validates up to 64 ADT variants (forbidding `nil`/`t`/`_`) and constructs variant tag and field metadata.
 (def xa-mac-data-build-vmeta-in (tname vars base idx acc racc stbl tpset)
   (cond
@@ -1057,7 +1099,8 @@
          (let ((vname (if (symbolp v) (string-downcase (str v)) (string-downcase (str (car v))))))
            (if (xa-str-in vname "nil" "t" "_" "record" ":")
              (error (cat "Data error: reserved variant name " vname))
-             (let* ((fspecs (if (pairp v) (cdr v) nil))
+             (let* ((fspecs0 (if (pairp v) (cdr v) nil))
+                    (fspecs (xa-mac-rewrite-fields-type-promote fspecs0 stbl tpset nil))
                     (_fchk (xa-mac-validate-fields fspecs "Data error" (cat tname (cat "/" vname)) nil))
                     (fnames (xa-mac-struct-fnames fspecs nil))
                     (ftypes (xa-mac-struct-ftypes-in fspecs stbl tpset nil))
@@ -1214,7 +1257,8 @@
                     (ntparams (nth 1 hinfo))
                     (tparams (nth 2 hinfo))
                     (tpset (xa-str-list-to-avl tparams nil))
-                    (fields (xa-mac-struct-fields-in-with f stbl tpset))
+                    (fields0 (xa-mac-struct-fields-in-with f stbl tpset))
+                    (fields (xa-mac-rewrite-fields-type-promote fields0 stbl tpset nil))
                     (_fchk (xa-mac-validate-fields fields "Struct error" nstr nil))
                     (ftypes (xa-mac-struct-ftypes-in fields stbl tpset nil))
                     (isf64raw (and (equal ntparams 0) (xa-typ-all-f64-fields-p ftypes)))
@@ -1337,7 +1381,8 @@
          (tparams (nth 2 hinfo))
          (tpsyms (if (pairp hdr) (cdr hdr) nil))
          (tpset (xa-str-list-to-avl tparams nil))
-         (fields (xa-mac-struct-fields-in-with form stbl tpset))
+         (fields0 (xa-mac-struct-fields-in-with form stbl tpset))
+         (fields (xa-mac-rewrite-fields-type-promote fields0 stbl tpset nil))
          (tag (sym (cat "__struct_" nstr)))
          (nf (xa-list-len fields))
          (fnames (xa-mac-struct-fnames fields nil))
@@ -1409,7 +1454,8 @@
     acc
     (let* ((v (car vars))
            (vname (if (symbolp v) (string-downcase (str v)) (string-downcase (str (car v)))))
-           (fspecs (if (symbolp v) nil (cdr v)))
+           (fspecs0 (if (symbolp v) nil (cdr v)))
+           (fspecs (xa-mac-rewrite-fields-type-promote fspecs0 stbl tpset nil))
            (tagk (+ base idx))
            (m (xa-list-len fspecs))
            (fnames (xa-mac-struct-fnames fspecs nil))
