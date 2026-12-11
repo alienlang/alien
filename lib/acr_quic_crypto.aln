@@ -20,6 +20,7 @@
     quic-slot-keys-wipe!
     UnmaskedShort make-unmaskedshort unmaskedshort-pn unmaskedshort-hdr unmaskedshort-ct-off unmaskedshort-b0
     unmask-short-cipher open-short-unmasked
+    unmask-short-slot-cipher open-short-slot-unmasked protect-short-slot-cipher
     protect-short-raw protect-long-raw unprotect-raw unprotect-raw-any
     protect-short-cipher protect-long-cipher unprotect-cipher
     quic-hybrid-client-share quic-srv-kex quic-cli-kex quic-build-ch
@@ -302,6 +303,56 @@
       (if (or (not (fx= (len key) klen)) (not (fx= (len iv) 12))) nil
         (quic-aead-open cipher key (w/pn-nonce iv (unmaskedshort-pn u)) (unmaskedshort-hdr u)
           (sub pkt (unmaskedshort-ct-off u) end)))))
+
+  ;; Compute 5-byte QUIC HP mask using hp-slot (AES-128-ECB inside SecretSlot) when hp-slot > 0, else hp bytes.
+  (def- hp-mask-slot-or-bytes ((cipher i64) (hp-slot i64) (hp str) (sample str)) -> (? str)
+    (cond
+      ((and (fx= cipher (cipher-aes-128-gcm)) (fx> hp-slot 0) (secret-slot-live-p hp-slot))
+       (sub (secret-slot-aes128-ecb hp-slot sample) 0 5))
+      ((fx= (len hp) (quic-key-len cipher))
+       (quic-hp-mask-for cipher hp sample))
+      (t nil)))
+
+  ;; Remove RFC 9001 header protection from a 1-RTT short header using SecretSlot hp-slot (AES-128) or hp bytes.
+  (def unmask-short-slot-cipher ((cipher i64) (pkt str) (pnoff i64) (end i64)
+                                 (hp-slot i64) (hp str) (largest i64)) -> (? UnmaskedShort)
+    (if (or (not (or (fx= cipher (cipher-aes-128-gcm)) (fx= cipher (cipher-aes-256-gcm))
+                     (fx= cipher (cipher-chacha20-poly1305))))
+            (fx< pnoff 1) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))
+            (not (fx= (fxand (byte pkt 0) 128) 0)))
+      nil
+      (let ((mask (hp-mask-slot-or-bytes cipher hp-slot hp (sub pkt (fx+ pnoff 4) (fx+ pnoff 20)))))
+        (if (null mask) nil
+          (let* ((b0 (fxxor (byte pkt 0) (fxand (byte mask 0) 31)))
+                 (pnlen (fx+ (fxand b0 3) 1))
+                 (pnraw (w/xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
+                 (pn (w/pn-decode largest (w/be-int pnraw 0 (len pnraw) 0) (fx* 8 pnlen)))
+                 (hdr (cat (w/b1 b0) (sub pkt 1 pnoff) pnraw)))
+            (make-unmaskedshort pn hdr (fx+ pnoff pnlen) b0))))))
+
+  ;; Authenticate and decrypt a previously unmasked 1-RTT packet reading the AEAD key directly from key-slot.
+  (def open-short-slot-unmasked ((cipher i64) (pkt str) (u UnmaskedShort) (end i64)
+                                 (key-slot i64) (iv str)) -> (? str)
+    (if (or (fx<= key-slot 0) (not (secret-slot-live-p key-slot)) (not (fx= (len iv) 12)))
+      nil
+      (secret-slot-aead-open (quic-slot-alg cipher) key-slot (w/pn-nonce iv (unmaskedshort-pn u))
+        (unmaskedshort-hdr u) (sub pkt (unmaskedshort-ct-off u) end))))
+
+  ;; Build a protected 1-RTT short header packet reading the AEAD key directly from key-slot (and AES-128 HP
+  ;; from hp-slot when > 0), with zero GC-heap AEAD key copy.
+  (def protect-short-slot-cipher ((cipher i64) (phase i64) (dcid str) (pn i64) (largest-acked i64) (payload str)
+                                  (key-slot i64) (iv str) (hp-slot i64) (hp str)) -> str
+    (let* ((pnlen (w/pn-encode-len pn largest-acked))
+           (hdr (cat (w/b1 (fxor 64 (fxor (fxshl (fxand phase 1) 2) (fx- pnlen 1)))) dcid (w/pn-bytes pn pnlen)))
+           (pnoff (fx+ 1 (len dcid)))
+           (pl (w/pad-min payload (fx- 4 pnlen)))
+           (ct (secret-slot-aead-seal (quic-slot-alg cipher) key-slot (w/pn-nonce iv pn) hdr pl))
+           (soff (fx- 4 pnlen))
+           (mask (hp-mask-slot-or-bytes cipher hp-slot hp (sub ct soff (fx+ soff 16)))))
+      (if (null mask) ""
+        (let ((b0 (fxxor (byte hdr 0) (fxand (byte mask 0) 31)))
+              (pnm (w/xor-bytes (sub hdr pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen)))))
+          (cat (w/b1 b0) (sub hdr 1 pnoff) pnm ct)))))
 
   ;; Encrypt payload under hdr and apply RFC 9001 header protection with an explicit suite.
   (def- protect-raw ((cipher i64) (hdr str) (pnoff i64) (pnlen i64) (pn i64) (payload str) (key str) (iv str) (hp str)

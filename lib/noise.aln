@@ -36,7 +36,13 @@
           handshakereadresult-payload handshakereadresult-transport
           TransportStepResult make-transportstepresult transportstepresult-state transportstepresult-data
           noise-handshake-init noise-write-message noise-read-message
-          noise-encrypt-transport noise-decrypt-transport noise-rekey-send noise-rekey-recv)
+          noise-encrypt-transport noise-decrypt-transport noise-rekey-send noise-rekey-recv
+          NoiseSlotTransport
+          noiseslottransport-handshake-hash noiseslottransport-remote-static
+          noiseslottransport-initiator noiseslottransport-closed
+          NoiseSlotStepResult make-noiseslotstepresult noiseslotstepresult-state noiseslotstepresult-data
+          noise-transport-into-slots noise-slot-live? noise-slot-encrypt noise-slot-decrypt
+          noise-slot-rekey-send! noise-slot-rekey-recv! noise-slot-close!)
 
   ;; Noise Protocol rev 34 Section 3 maximum message length (65,535 bytes).
   (def noise-max-message-len () -> i64 65535)
@@ -565,4 +571,131 @@
       ((res/Ok ncs)
        (res/Ok (make-transportstate (transportstate-send-cs ts) ncs
                  (transportstate-handshake-hash ts) (transportstate-remote-static ts)
-                 (transportstate-initiator ts)))))))
+                 (transportstate-initiator ts))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. SecretSlot-Backed Zero-GC-Residue TransportState
+  ;; ---------------------------------------------------------------------------
+
+  ;; Non-moving wipeable SecretSlot-backed Noise transport state (zero GC-heap traffic keys).
+  (struct NoiseSlotTransport
+    (send-slot i64) (send-hi i64) (send-lo i64)
+    (recv-slot i64) (recv-hi i64) (recv-lo i64)
+    (handshake-hash str) (remote-static (? str)) (initiator bool) (closed bool))
+
+  ;; Result of one SecretSlot transport encrypt or decrypt step.
+  (struct NoiseSlotStepResult (state NoiseSlotTransport) (data str))
+
+  ;; Advance a (hi . lo) 64-bit nonce pair by 1.
+  (def- inc-nonce-pair ((hi i64) (lo i64)) -> (pair i64 i64)
+    (if (fx= lo (u32-max)) (cons (fx+ hi 1) 0) (cons hi (fx+ lo 1))))
+
+  ;; Move a completed TransportState's send and recv keys into non-moving wipeable SecretSlots.
+  (def noise-transport-into-slots ((ts TransportState)) -> (res/Result NoiseSlotTransport str)
+    (let* ((scs (transportstate-send-cs ts)) (rcs (transportstate-recv-cs ts))
+           (sk (cipherstate-key scs)) (rk (cipherstate-key rcs)))
+      (cond
+        ((or (null sk) (null rk) (not (fx= (len sk) 32)) (not (fx= (len rk) 32)))
+         (res/Err "noise: transport requires 32-byte send and recv keys"))
+        ((or (not (nonce-halves-valid? (cipherstate-n-hi scs) (cipherstate-n-lo scs)))
+             (not (nonce-halves-valid? (cipherstate-n-hi rcs) (cipherstate-n-lo rcs))))
+         (res/Err "noise: transport nonce half out of u32 range"))
+        (t
+         (res/Ok (make-noiseslottransport
+                   (secret-slot-from-bytes sk) (cipherstate-n-hi scs) (cipherstate-n-lo scs)
+                   (secret-slot-from-bytes rk) (cipherstate-n-hi rcs) (cipherstate-n-lo rcs)
+                   (transportstate-handshake-hash ts) (transportstate-remote-static ts)
+                   (transportstate-initiator ts) nil))))))
+
+  ;; True iff both SecretSlot traffic keys remain live (not wiped/closed).
+  (def noise-slot-live? ((ts NoiseSlotTransport)) -> bool
+    (and (not (noiseslottransport-closed ts))
+         (fx> (noiseslottransport-send-slot ts) 0) (secret-slot-live-p (noiseslottransport-send-slot ts))
+         (fx> (noiseslottransport-recv-slot ts) 0) (secret-slot-live-p (noiseslottransport-recv-slot ts))))
+
+  ;; Encrypt one transport message directly from send-slot (zero GC-heap key copy).
+  (def noise-slot-encrypt ((ts NoiseSlotTransport) (plaintext str)) -> (res/Result NoiseSlotStepResult str)
+    (let ((sl (noiseslottransport-send-slot ts))
+          (hi (noiseslottransport-send-hi ts))
+          (lo (noiseslottransport-send-lo ts)))
+      (cond
+        ((noiseslottransport-closed ts) (res/Err "noise: slot transport is closed"))
+        ((or (fx<= sl 0) (not (secret-slot-live-p sl))) (res/Err "noise: send SecretSlot wiped"))
+        ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
+        ((fx> (len plaintext) (noise-max-transport-plaintext)) (res/Err "noise: transport plaintext exceeds 65519 bytes"))
+        ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
+        (t
+         (let ((ct (secret-slot-aead-seal 3 sl (make-aead-nonce hi lo) "" plaintext))
+               (np (inc-nonce-pair hi lo)))
+           (res/Ok (make-noiseslotstepresult
+                     (make-noiseslottransport sl (car np) (cdr np)
+                       (noiseslottransport-recv-slot ts) (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
+                       (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+                       (noiseslottransport-initiator ts) nil)
+                     ct)))))))
+
+  ;; Decrypt and authenticate one transport message directly from recv-slot (zero GC-heap key copy).
+  (def noise-slot-decrypt ((ts NoiseSlotTransport) (ciphertext str)) -> (res/Result NoiseSlotStepResult str)
+    (let ((sl (noiseslottransport-recv-slot ts))
+          (hi (noiseslottransport-recv-hi ts))
+          (lo (noiseslottransport-recv-lo ts))
+          (n (len ciphertext)))
+      (cond
+        ((noiseslottransport-closed ts) (res/Err "noise: slot transport is closed"))
+        ((or (fx<= sl 0) (not (secret-slot-live-p sl))) (res/Err "noise: recv SecretSlot wiped"))
+        ((not (nonce-halves-valid? hi lo)) (res/Err "noise: nonce half out of u32 range"))
+        ((fx< n 16) (res/Err "noise: transport ciphertext shorter than 16-byte tag"))
+        ((fx> n (noise-max-message-len)) (res/Err "noise: transport ciphertext exceeds 65535 bytes"))
+        ((nonce-exhausted? hi lo) (res/Err "noise: cipher nonce exhausted"))
+        (t
+         (let ((pt (secret-slot-aead-open 3 sl (make-aead-nonce hi lo) "" ciphertext)))
+           (if (null pt)
+             (res/Err "noise: authentication failed")
+             (let ((np (inc-nonce-pair hi lo)))
+               (res/Ok (make-noiseslotstepresult
+                         (make-noiseslottransport (noiseslottransport-send-slot ts)
+                           (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
+                           sl (car np) (cdr np)
+                           (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+                           (noiseslottransport-initiator ts) nil)
+                         pt)))))))))
+
+  ;; Rekey send-slot per Noise rev 34 Section 4.2 (derives ENCRYPT(k, 2^64-1, "", 0^32)[0..32) into a fresh
+  ;; SecretSlot and wipes the superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
+  (def noise-slot-rekey-send! ((ts NoiseSlotTransport)) -> (res/Result NoiseSlotTransport str)
+    (let ((sl (noiseslottransport-send-slot ts)))
+      (if (or (noiseslottransport-closed ts) (fx<= sl 0) (not (secret-slot-live-p sl)))
+        (res/Err "noise: cannot rekey closed or wiped send slot")
+        (let* ((ct (secret-slot-aead-seal 3 sl (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32)))
+               (nsl (secret-slot-from-bytes (sub ct 0 32)))
+               (_w (secret-slot-wipe! sl)))
+          (res/Ok (make-noiseslottransport nsl (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
+                    (noiseslottransport-recv-slot ts) (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
+                    (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+                    (noiseslottransport-initiator ts) nil))))))
+
+  ;; Rekey recv-slot per Noise rev 34 Section 4.2 (loads successor key into a fresh SecretSlot and wipes the
+  ;; superseded SecretSlot immediately; note the transient ciphertext slice passes through GC).
+  (def noise-slot-rekey-recv! ((ts NoiseSlotTransport)) -> (res/Result NoiseSlotTransport str)
+    (let ((sl (noiseslottransport-recv-slot ts)))
+      (if (or (noiseslottransport-closed ts) (fx<= sl 0) (not (secret-slot-live-p sl)))
+        (res/Err "noise: cannot rekey closed or wiped recv slot")
+        (let* ((ct (secret-slot-aead-seal 3 sl (make-aead-nonce (u32-max) (u32-max)) "" (zeros 32)))
+               (nsl (secret-slot-from-bytes (sub ct 0 32)))
+               (_w (secret-slot-wipe! sl)))
+          (res/Ok (make-noiseslottransport (noiseslottransport-send-slot ts)
+                    (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
+                    nsl (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
+                    (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+                    (noiseslottransport-initiator ts) nil))))))
+
+  ;; Deterministically wipe both SecretSlots (store-rel + fence) and mark the transport closed.
+  (def noise-slot-close! ((ts NoiseSlotTransport)) -> NoiseSlotTransport
+    (let ((_1 (if (and (fx> (noiseslottransport-send-slot ts) 0) (secret-slot-live-p (noiseslottransport-send-slot ts)))
+                (secret-slot-wipe! (noiseslottransport-send-slot ts)) nil))
+          (_2 (if (and (fx> (noiseslottransport-recv-slot ts) 0) (secret-slot-live-p (noiseslottransport-recv-slot ts)))
+                (secret-slot-wipe! (noiseslottransport-recv-slot ts)) nil)))
+      (make-noiseslottransport 0 (noiseslottransport-send-hi ts) (noiseslottransport-send-lo ts)
+        0 (noiseslottransport-recv-hi ts) (noiseslottransport-recv-lo ts)
+        (noiseslottransport-handshake-hash ts) (noiseslottransport-remote-static ts)
+        (noiseslottransport-initiator ts) t))))
