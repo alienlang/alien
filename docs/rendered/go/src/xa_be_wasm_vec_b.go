@@ -2127,20 +2127,40 @@ func xaBeWasmGdMatchSub104(b_sub any, v any, err any, bmap any, uc any) any {
 					(xaAirBlkParams(b120) == nil) &&
 					(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(b120), "handler")))) &&
 					(xaAirVNinsts(xaAirBlkInsts(b120)) == 1) &&
-					alEqual(alStr(xaAirTermOp(xaAirBlkTerm(b120))), "br")) {
+					(!(xaAirBlkTerm(b120) == nil))) {
 					j0 := xaAirVInstAt(xaAirBlkInsts(b120), 0)
 					c2 := xaBeWasmGdDst(j0)
 					ja := xaAirInstArgs(j0)
-					jta := xaAirTermArgs(xaAirBlkTerm(b120))
+					jtm := xaAirBlkTerm(b120)
+					jop := alStr(xaAirTermOp(jtm))
+					jta := xaAirTermArgs(jtm)
+					eq120 := alAnd(
+						c2,
+						func() any {
+							return (alEqual(alStr(xaAirInstOp(j0)), "l.eq") &&
+								(xaListLen(ja) == 2) &&
+								alEq(xaAirVOpTag(nth(0, ja)), alSym("var")) &&
+								alEqual(xaAirVOpArg1(nth(0, ja)), sv) &&
+								alEq(xaAirVOpTag(nth(1, ja)), alSym("imm-i")) &&
+								alEqual(xaAirVOpArg1(nth(1, ja)), 120))
+						},
+					)
+					jmpErr := alAnd(
+						eq120,
+						func() any {
+							return (alEqual(svu, 2) &&
+								(alGet(uc, c2) == nil) &&
+								alEqual(jop, "jump") &&
+								(xaListLen(jta) == 1) &&
+								alEq(alHead(alHead(jta)), alSym("blk-ref")) &&
+								alEqual(nth(1, alHead(jta)), err) &&
+								(nth(2, alHead(jta)) == nil))
+						},
+					)
 					f2 := func() any {
-						if (alTruthy(c2) &&
+						if (alTruthy(eq120) &&
 							alEqual(alGet(uc, c2), 1) &&
-							alEqual(alStr(xaAirInstOp(j0)), "l.eq") &&
-							(xaListLen(ja) == 2) &&
-							alEq(xaAirVOpTag(nth(0, ja)), alSym("var")) &&
-							alEqual(xaAirVOpArg1(nth(0, ja)), sv) &&
-							alEq(xaAirVOpTag(nth(1, ja)), alSym("imm-i")) &&
-							alEqual(xaAirVOpArg1(nth(1, ja)), 120) &&
+							alEqual(jop, "br") &&
 							(xaListLen(jta) == 3) &&
 							alEq(xaAirVOpTag(nth(0, jta)), alSym("var")) &&
 							alEqual(xaAirVOpArg1(nth(0, jta)), c2) &&
@@ -2152,7 +2172,9 @@ func xaBeWasmGdMatchSub104(b_sub any, v any, err any, bmap any, uc any) any {
 							return nil
 						}
 					}()
-					if (f2 == nil) {
+					if alTruthy(jmpErr) {
+						return okNm
+					} else if (f2 == nil) {
 						return nil
 					} else if alEqual(svu, 2) {
 						if (alEqual(f2, err) || alTruthy(xaBeWasmGdJumpOnlyP(alGet(bmap, f2), err))) {
@@ -2475,6 +2497,8 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 				tb := xaBeWasmGdDst(t1)
 				ta_v := xaBeWasmGdDst(t2)
 				ct0 := xaBeWasmGdDst(t3)
+				cseCt := alAnd(ct0, func() any { return alEqual(alGet(uc, ct0), 4) })
+				lb1Ct := alAnd(ct0, func() any { return alEqual(alGet(uc, ct0), 1) })
 				blo := func() any {
 					if (alTruthy(tv) &&
 						alTruthy(tb) &&
@@ -2482,8 +2506,8 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 						alTruthy(ct0) &&
 						alEqual(alGet(uc, tv), 4) &&
 						alEqual(alGet(uc, tb), 4) &&
-						alEqual(alGet(uc, ta_v), 2) &&
-						alEqual(alGet(uc, ct0), 4) &&
+						((alTruthy(cseCt) && alEqual(alGet(uc, ta_v), 2)) ||
+							(alTruthy(lb1Ct) && (alEqual(alGet(uc, ta_v), 3) || alEqual(alGet(uc, ta_v), 4)))) &&
 						alEqual(alStr(xaAirInstOp(t0)), "l.load") &&
 						alEqual(xaAirVOpArg1(nth(0, xaAirInstArgs(t0))), "val") &&
 						alEq(xaAirVOpTag(nth(1, xaAirInstArgs(t0))), alSym("var")) &&
@@ -2532,9 +2556,15 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 							(xaListLen(lota) == 3) &&
 							alEqual(xaAirVOpArg1(nth(0, lota)), clo) &&
 							(nth(2, nth(1, lota)) == nil) &&
-							(xaListLen(loFa) == 1) &&
-							alEq(xaAirVOpTag(alHead(loFa)), alSym("var")) &&
-							alEqual(xaAirVOpArg1(alHead(loFa)), ct0)) {
+							alTruthy(func() any {
+								if alTruthy(cseCt) {
+									return ((xaListLen(loFa) == 1) &&
+										alEq(xaAirVOpTag(alHead(loFa)), alSym("var")) &&
+										alEqual(xaAirVOpArg1(alHead(loFa)), ct0))
+								} else {
+									return (loFa == nil)
+								}
+							}())) {
 							return alGet(bmap, nth(1, nth(1, lota)))
 						} else {
 							return nil
@@ -2566,9 +2596,15 @@ func xaBeWasmGdMatchAdt(b_len any, v any, err any, bmap any, uc any) any {
 							alEqual(xaAirVOpArg1(nth(0, hita)), chi) &&
 							(nth(2, nth(1, hita)) == nil) &&
 							alEqual(bj_nm, nth(1, nth(2, lota))) &&
-							(xaListLen(hiFa) == 1) &&
-							alEq(xaAirVOpTag(alHead(hiFa)), alSym("var")) &&
-							alEqual(xaAirVOpArg1(alHead(hiFa)), ct0) &&
+							alTruthy(func() any {
+								if alTruthy(cseCt) {
+									return ((xaListLen(hiFa) == 1) &&
+										alEq(xaAirVOpTag(alHead(hiFa)), alSym("var")) &&
+										alEqual(xaAirVOpArg1(alHead(hiFa)), ct0))
+								} else {
+									return (hiFa == nil)
+								}
+							}()) &&
 							alTruthy(xaBeWasmGdAdtSlowOkP(
 								alGet(bmap, nth(1, nth(2, tta))),
 								alGet(bmap, bj_nm),

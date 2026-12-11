@@ -1713,20 +1713,32 @@ private func xaBeWasmGdMatchSub104(_ b_sub: Any?, _ v: Any?, _ err: Any?, _ bmap
                     xaAirBlkParams(b120) == nil &&
                     !(xaAirVHasAttrP(xaAirBlkAttrs(b120), "handler") != nil) &&
                     xaAirVNinsts(xaAirBlkInsts(b120)) == 1 &&
-                    String(xaAirTermOp(xaAirBlkTerm(b120))) == "br") {
+                    xaAirBlkTerm(b120) != nil) {
                     let j0 = xaAirVInstAt(xaAirBlkInsts(b120), 0)
                     let c2 = xaBeWasmGdDst(j0)
                     let ja = xaAirInstArgs(j0)
-                    let jta = xaAirTermArgs(xaAirBlkTerm(b120))
+                    let jtm = xaAirBlkTerm(b120)
+                    let jop = String(xaAirTermOp(jtm))
+                    let jta = xaAirTermArgs(jtm)
+                    let eq120 = (c2 != nil &&
+                        String(xaAirInstOp(j0)) == "l.eq" &&
+                        xaListLen(ja) == 2 &&
+                        xaAirVOpTag(nth(0, ja)) == "var" &&
+                        xaAirVOpArg1(nth(0, ja)) == sv &&
+                        xaAirVOpTag(nth(1, ja)) == "imm-i" &&
+                        xaAirVOpArg1(nth(1, ja)) == 120)
+                    let jmpErr = (eq120 != nil &&
+                        svu == 2 &&
+                        uc[c2] == nil &&
+                        jop == "jump" &&
+                        xaListLen(jta) == 1 &&
+                        jta.0.0 == "blk-ref" &&
+                        nth(1, jta.0) == err &&
+                        (nth(2, jta.0)) == nil)
                     let f2 = ({
-                        if (c2 != nil &&
+                        if (eq120 != nil &&
                             uc[c2] == 1 &&
-                            String(xaAirInstOp(j0)) == "l.eq" &&
-                            xaListLen(ja) == 2 &&
-                            xaAirVOpTag(nth(0, ja)) == "var" &&
-                            xaAirVOpArg1(nth(0, ja)) == sv &&
-                            xaAirVOpTag(nth(1, ja)) == "imm-i" &&
-                            xaAirVOpArg1(nth(1, ja)) == 120 &&
+                            jop == "br" &&
                             xaListLen(jta) == 3 &&
                             xaAirVOpTag(nth(0, jta)) == "var" &&
                             xaAirVOpArg1(nth(0, jta)) == c2 &&
@@ -1738,7 +1750,9 @@ private func xaBeWasmGdMatchSub104(_ b_sub: Any?, _ v: Any?, _ err: Any?, _ bmap
                             return nil
                         }
                     }())
-                    if f2 == nil {
+                    if jmpErr != nil {
+                        return okNm
+                    } else if f2 == nil {
                         return nil
                     } else if svu == 2 {
                         if (f2 == err || xaBeWasmGdJumpOnlyP(bmap[f2], err) != nil) {
@@ -2051,6 +2065,8 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                 let tb = xaBeWasmGdDst(t1)
                 let ta_v = xaBeWasmGdDst(t2)
                 let ct0 = xaBeWasmGdDst(t3)
+                let cseCt = (ct0 != nil && uc[ct0] == 4)
+                let lb1Ct = (ct0 != nil && uc[ct0] == 1)
                 let blo = ({
                     if (tv != nil &&
                         tb != nil &&
@@ -2058,8 +2074,7 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                         ct0 != nil &&
                         uc[tv] == 4 &&
                         uc[tb] == 4 &&
-                        uc[ta_v] == 2 &&
-                        uc[ct0] == 4 &&
+                        ((cseCt != nil && uc[ta_v] == 2) || (lb1Ct != nil && (uc[ta_v] == 3 || uc[ta_v] == 4))) &&
                         String(xaAirInstOp(t0)) == "l.load" &&
                         xaAirVOpArg1(nth(0, xaAirInstArgs(t0))) == "val" &&
                         xaAirVOpTag(nth(1, xaAirInstArgs(t0))) == "var" &&
@@ -2108,9 +2123,7 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                             xaListLen(lota) == 3 &&
                             xaAirVOpArg1(nth(0, lota)) == clo &&
                             (nth(2, nth(1, lota))) == nil &&
-                            xaListLen(loFa) == 1 &&
-                            xaAirVOpTag(loFa.0) == "var" &&
-                            xaAirVOpArg1(loFa.0) == ct0) {
+                            (cseCt != nil ? (xaListLen(loFa) == 1 && xaAirVOpTag(loFa.0) == "var" && xaAirVOpArg1(loFa.0) == ct0) : loFa == nil)) {
                             return bmap[nth(1, nth(1, lota))]
                         } else {
                             return nil
@@ -2142,9 +2155,7 @@ private func xaBeWasmGdMatchAdt(_ b_len: Any?, _ v: Any?, _ err: Any?, _ bmap: A
                             xaAirVOpArg1(nth(0, hita)) == chi &&
                             (nth(2, nth(1, hita))) == nil &&
                             bj_nm == nth(1, nth(2, lota)) &&
-                            xaListLen(hiFa) == 1 &&
-                            xaAirVOpTag(hiFa.0) == "var" &&
-                            xaAirVOpArg1(hiFa.0) == ct0 &&
+                            (cseCt != nil ? (xaListLen(hiFa) == 1 && xaAirVOpTag(hiFa.0) == "var" && xaAirVOpArg1(hiFa.0) == ct0) : hiFa == nil) &&
                             xaBeWasmGdAdtSlowOkP(
                                 bmap[nth(1, nth(2, tta))],
                                 bmap[bj_nm],
