@@ -225,10 +225,10 @@ export class DesktopHostShim {
   async initBrowserExtras(preloadedManifest = null) {
     if (this.framedRo) this.opfs.setReadOnly(true);
     else await this.opfs.init();
-    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; this.browserV16.setManifest(preloadedManifest); this.alienVault.setManifest(preloadedManifest); return; }
-    if (this.manifest && typeof this.manifest === 'object') { this.browserV16.setManifest(this.manifest); this.alienVault.setManifest(this.manifest); return; }
+    if (preloadedManifest && typeof preloadedManifest === 'object') { this.manifest = preloadedManifest; this.browserV16.setManifest(preloadedManifest); this.alienVault.setManifest(preloadedManifest); if (this.fsSync) this.fsSync.manifest = preloadedManifest; return; }
+    if (this.manifest && typeof this.manifest === 'object') { this.browserV16.setManifest(this.manifest); this.alienVault.setManifest(this.manifest); if (this.fsSync) this.fsSync.manifest = this.manifest; return; }
     if (typeof fetch === 'function' && typeof window !== 'undefined') {
-      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); this.browserV16.setManifest(this.manifest); this.alienVault.setManifest(this.manifest); } } catch (_) {}
+      try { const resp = await fetch('./desktop_manifest.json'); if (resp.ok) { this.manifest = await resp.json(); this.browserV16.setManifest(this.manifest); this.alienVault.setManifest(this.manifest); if (this.fsSync) this.fsSync.manifest = this.manifest; } } catch (_) {}
     }
   }
 
@@ -496,7 +496,7 @@ export class DesktopHostShim {
       if (r.ok) {
         const wasUnlocked = !this.locked;
         this.curW = r.fb_w; this.curH = r.fb_h; this.locked = r.lock_state !== 1;
-        if ((wasUnlocked && this.locked) || r.qstate !== 0) { this._hideDrawers(); if (this.alienVault) this.alienVault.onLockFence(); }
+        if ((wasUnlocked && this.locked) || r.qstate !== 0) { this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence(); this._stopMediaAndAudio(); }
         if (this.locked || r.qstate !== 0 || this.framedRo) this._overlayOpenSubId = 0;
         else if (resized && this._overlayOpenSubId > 0) this._overlayOpenSubId = r.submission_id;
         this._notifyCamera(Array.isArray(r.indicators) && r.indicators.includes('camera'));
@@ -548,7 +548,7 @@ export class DesktopHostShim {
     if (this.halted || this.framedRo) return { ok: false, code: 'ERR_STATE' };
     return this._guardKernel(() => {
       this._hideDrawers();
-      if (this.alienVault) this.alienVault.onLockFence();
+      this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence();
       this.dragState = null; this.resizeState = null; this.overlayPress = null; this._overlayOpenSubId = 0; this._stopMediaAndAudio();
       const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
       if (r.status === 'OK') {
