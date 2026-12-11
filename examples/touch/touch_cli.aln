@@ -204,6 +204,21 @@
 (def- emit-bc ((source str)) -> (? str) !io
   (emit-bc-at "<input>" source))
 
+;; Native pure-Alien magic and symbol-table audit for direct Mach-O / ELF64 objects emitted by aot-arm64-compile-src.
+(def- audit-direct-arm64-bytes ((bytes str) (macho bool)) -> bool !io
+  (let* ((ok-magic (and (>= (len bytes) 8)
+                        (if macho
+                          (and (= (byte bytes 0) 207) (= (byte bytes 1) 250)
+                               (= (byte bytes 2) 237) (= (byte bytes 3) 254))
+                          (and (= (byte bytes 0) 127) (= (byte bytes 1) 69)
+                               (= (byte bytes 2) 76) (= (byte bytes 3) 70)))))
+         (lo (string-downcase bytes))
+         (bad (or (s/contains lo "reload") (s/contains lo "am_vm_invoke")
+                  (s/contains lo "am_vm_load_slot") (s/contains lo "am_dev_tape"))))
+    (if (and ok-magic (not bad))
+      (progn (print "[PASS] release direct ARM64 native symbol audit: 0 VM/reload/tape symbols") t)
+      (progn (print-err "release direct ARM64 native symbol audit failed") nil))))
+
 ;; Emit native Mach-O (ios-arm64) or ELF64 (android-arm64) directly without clang.
 (def- build-direct-arm64 ((source-path str) (src str) (target str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((macho (equal target "ios-arm64"))
@@ -214,11 +229,15 @@
       (progn
         (print-err (fe/fe-format-diag src source-path (arm64/aot-arm64-err-code r) (arm64/aot-arm64-err-msg r)))
         (fail (cat "Direct ARM64 (" (str (arm64/aot-arm64-err-code r)) "): " (arm64/aot-arm64-err-msg r))))
-      (progn
-        (write-file obj (arm64/aot-arm64-ok-bytes r))
-        (if (or (not release) (audit obj macho))
-          (publish obj (cat out "/" target ".o"))
-          1)))))
+      (let ((bytes (arm64/aot-arm64-ok-bytes r)))
+        (write-file obj bytes)
+        (let ((ok-audit (if (not release)
+                          t
+                          (and (audit-direct-arm64-bytes bytes macho)
+                               (if (null (nm-tool macho)) t (audit obj macho))))))
+          (if ok-audit
+            (publish obj (cat out "/" target ".o"))
+            1))))))
 
 ;; Produce one portable or platform-specific module, with a real compiler check in all C11 modes.
 (def- build-aot ((source-path str) (src str) (target str) (release bool) (aot-only bool) (direct bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1153,13 +1172,25 @@
                                "short" "static" "strictfp" "super" "switch" "synchronized" "this"
                                "throw" "throws" "transient" "true" "try" "void" "volatile" "while"))))))
 
-;; Canonicalize a path via `realpath -m` (or `readlink -f` fallback); empty on failure.
+;; Canonicalize a path via `realpath -m --` (or `readlink -f --` fallback); empty on failure (fail closed).
 (def- canon-path ((p str)) -> str !exec
-  (let ((r1 (sh/exec-cmd (list "realpath" "-m" p) "")))
+  (let ((r1 (sh/exec-cmd (list "realpath" "-m" "--" p) "")))
     (if (= (at r1 0) 0)
       (s/trim (at r1 1))
-      (let ((r2 (sh/exec-cmd (list "readlink" "-f" p) "")))
-        (if (= (at r2 0) 0) (s/trim (at r2 1)) p)))))
+      (let ((r2 (sh/exec-cmd (list "readlink" "-f" "--" p) "")))
+        (if (= (at r2 0) 0) (s/trim (at r2 1)) "")))))
+
+;; Strip trailing slashes from p while preserving root "/".
+(def- trim-end-slash ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (> n 1) (= (at p (- n 1)) 47))
+      (trim-end-slash (sub p 0 (- n 1)))
+      p)))
+
+;; True iff raw path argument is non-empty, NUL-free, and does not start with '-' (flag injection guard).
+(def- valid-dir-arg? ((raw str)) -> bool
+  (let ((o (s/trim raw)))
+    (and (> (len o) 0) (< (bytes-find-byte o 0 0) 0) (not (s/starts-with o "-")))))
 
 ;; True iff canonical path cand equals base or is nested inside base on a path-segment boundary.
 (def- path-under? ((cand str) (base str)) -> bool
@@ -1168,7 +1199,7 @@
 ;; True iff canonicalized --out overlaps any protected repository source tree (handles absolute paths & symlinks).
 (def- out-overlaps-repo? ((raw-out str)) -> bool !exec
   (let* ((o (s/trim raw-out))
-         (co (if (equal o "") "" (canon-path o)))
+         (co (if (not (valid-dir-arg? o)) "" (canon-path o)))
          (root (canon-path ".")))
     (if (or (equal co "") (equal root "") (equal co root))
       t
@@ -1180,7 +1211,58 @@
           (path-under? co (cat root "/examples"))
           (path-under? co (cat root "/tools"))
           (path-under? co (cat root "/bench"))
+          (path-under? co (cat root "/.github"))
           (path-under? co (cat root "/.git"))))))
+
+;; True iff path is an existing regular entry, directory, or symlink (catches dangling symlinks too).
+(def- entry-or-symlink-p ((p str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (or (sh/symlink-p p) (sh/exists-p p))))))
+    (if (eq (at r 0) 'ok) (if (at r 1) t nil) t)))
+
+;; Create directory p rejecting symlinks at p or any created/existing relative segment under base, and rechecking repo overlap.
+(def- safe-mkdir-segments ((base str) (segs (list str))) -> bool (!fs !fs-ro !exec !try)
+  (if (null segs) t
+    (let* ((seg (car segs))
+           (nxt (if (equal seg "") base (cat base "/" seg))))
+      (cond
+        ((equal seg "") (safe-mkdir-segments base (cdr segs)))
+        ((or (equal seg ".") (equal seg "..")) nil)
+        ((let ((sr (xa-try (lambda () -> bool (sh/symlink-p nxt)))))
+           (or (not (eq (at sr 0) 'ok)) (at sr 1)))
+         nil)
+        ((out-overlaps-repo? nxt) nil)
+        (t
+         (let ((ok (cond
+                     ((sh/dir-p nxt) t)
+                     ((sh/exists-p nxt) nil)
+                     (t (progn (sys-mkdir nxt) (and (not (sh/symlink-p nxt)) (sh/dir-p nxt)))))))
+           (if ok (safe-mkdir-segments nxt (cdr segs)) nil)))))))
+
+;; Ensure root directory exists without being a symlink or overlapping the repo, then create rel-sub segments safely.
+(def- safe-mkdir-under ((root str) (rel-sub str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((clean (trim-end-slash (s/trim root))))
+    (cond
+      ((or (not (valid-dir-arg? clean)) (out-overlaps-repo? clean)) nil)
+      ((let ((sr (xa-try (lambda () -> bool (sh/symlink-p clean)))))
+         (or (not (eq (at sr 0) 'ok)) (at sr 1)))
+       nil)
+      ((not (sh/mkdir-p clean)) nil)
+      ((or (sh/symlink-p clean) (not (sh/dir-p clean)) (out-overlaps-repo? clean)) nil)
+      ((equal rel-sub "") t)
+      (t (safe-mkdir-segments clean (s/split-char rel-sub 47))))))
+
+;; Atomically write content to dst without ever following a symlink or overwriting a directory.
+(def- safe-write-file ((dst str) (content str)) -> bool (!fs !try)
+  (sh/write-atomic dst content 420))
+
+;; Copy a single source file into dst atomically without following symlinks at dst.
+(def- safe-copy-file ((src str) (dst str)) -> bool (!fs !fs-ro !try)
+  (if (not (sh/file-p src))
+    nil
+    (let ((rd (xa-try (lambda () -> str (read-file src)))))
+      (if (eq (at rd 0) 'ok)
+        (sh/write-atomic dst (at rd 1) 420)
+        nil))))
 
 ;; Lowercase ASCII helper for bundle IDs and artifact filenames.
 (def- lower-ascii-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -1235,39 +1317,46 @@
        "          (make-style -1 1024 0 536870911 0 536870911 128 160 128 160 128 0 1 -1 1 2 255 0) nil))\n"
        "      (make-style -1 -1 0 536870911 0 536870911 256 256 256 256 160 0 1 -1 0 0 255 0) nil)))\n"))
 
-;; Scaffold a ready-to-run AlienTouch project directory without clobbering existing files.
-(def- init-command ((args (list str))) -> i64 (!io !fs !fs-ro !try)
+;; Scaffold a ready-to-run AlienTouch project directory without clobbering existing files or following symlinks.
+(def- init-command ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null args)
     (usage 2)
-    (let* ((dir (car args))
+    (let* ((dir (trim-end-slash (car args)))
            (opts (options (cdr args) (list "--name") nil (map))))
       (if (null opts)
         (usage 2)
         (let* ((raw-name (get opts "--name"))
                (app-name (if (null raw-name) "HelloTouch" raw-name))
-               (app-path (cat dir "/app.aln")))
+               (app-path (cat dir "/app.aln"))
+               (tape-path (cat dir "/smoke.tape"))
+               (mf-path (cat dir "/touch.manifest"))
+               (rd-path (cat dir "/README.md")))
           (cond
+            ((not (valid-dir-arg? dir))
+             (fail (cat "init: invalid directory argument: " dir)))
+            ((out-overlaps-repo? dir)
+             (fail (cat "init: refusing directory overlapping repository source tree: " dir)))
             ((not (valid-pack-name? app-name))
              (fail (cat "init: invalid --name (expected [A-Za-z][A-Za-z0-9_-]{0,47}, non-keyword): " app-name)))
-            ((or (sh/file-p app-path) (sh/file-p (cat dir "/smoke.tape"))
-                 (sh/file-p (cat dir "/touch.manifest")) (sh/file-p (cat dir "/README.md")))
-             (fail (cat "init: refusing to overwrite existing starter file(s) in " dir)))
-            ((not (sh/mkdir-p dir))
-             (fail (cat "init: cannot create directory " dir)))
+            ((or (entry-or-symlink-p app-path) (entry-or-symlink-p tape-path)
+                 (entry-or-symlink-p mf-path) (entry-or-symlink-p rd-path))
+             (fail (cat "init: refusing to overwrite existing starter file(s) or symlink(s) in " dir)))
+            ((not (safe-mkdir-under dir ""))
+             (fail (cat "init: cannot create non-symlink directory " dir)))
             (t
              (let ((tape "TAP 5 1 0 0 0\nTAP 5 1 0 0 0\nTAP 7 3 0 0 0\n")
                    (mf (cat "name=" app-name "\nentry=app.aln\nprofile=ui_v1\ntargets=ios,android,web\n"))
                    (rd (cat "# " app-name "\n\nGenerated by `touch_cli.aln init`.\n\n"
                             "Quick commands (from Alien repo root):\n"
                             "- Lint accessibility: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict " app-path "`\n"
-                            "- Replay smoke tape: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln replay " app-path " " dir "/smoke.tape`\n"
+                            "- Replay smoke tape: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln replay " app-path " " tape-path "`\n"
                             "- Pack iOS/Android/Web bundles: `./build/alien-run --lib-dir lib examples/touch/touch_cli.aln pack " app-path " --target all --out " dir "/dist --name " app-name "`\n")))
-               (write-file app-path (starter-app-aln app-name))
-               (write-file (cat dir "/smoke.tape") tape)
-               (write-file (cat dir "/touch.manifest") mf)
-               (write-file (cat dir "/README.md") rd)
-               (print (cat "[PASS] initialized AlienTouch app '" app-name "' in " dir))
-               0))))))))
+               (if (and (safe-write-file app-path (starter-app-aln app-name))
+                        (safe-write-file tape-path tape)
+                        (safe-write-file mf-path mf)
+                        (safe-write-file rd-path rd))
+                 (progn (print (cat "[PASS] initialized AlienTouch app '" app-name "' in " dir)) 0)
+                 (fail (cat "init: failed to write starter files safely in " dir)))))))))))
 
 ;; Encode one 4-bit nibble into lowercase ASCII hex digit.
 (def- hex-digit ((n i64)) -> i64 (if (< n 10) (+ 48 n) (+ 87 n)))
@@ -1305,14 +1394,14 @@
       (bytes-to-b64-loop s (+ i 3) n
         (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb c0) c1) c2) c3)))))
 
-;; Copy a list of repository files into dest-dir preserving basenames; fails closed on first error.
-(def- copy-files-to ((files (list str)) (dest-dir str)) -> bool (!io !fs !fs-ro !exec)
+;; Copy a list of repository files into dest-dir atomically preserving basenames; fails closed on symlinks or errors.
+(def- copy-files-to ((files (list str)) (dest-dir str)) -> bool (!io !fs !fs-ro !try)
   (if (null files) t
     (let* ((src (car files))
            (parts (s/split-char src 47))
            (base (car (reverse parts)))
            (dst (cat dest-dir "/" base)))
-      (if (and (sh/file-p src) (sh/cp-file src dst))
+      (if (safe-copy-file src dst)
         (copy-files-to (cdr files) dest-dir)
         (progn (print-err (cat "pack: failed to copy " src " -> " dst)) nil)))))
 
@@ -1339,14 +1428,17 @@
                           "ext/touch/ios/am_ios_reconciler_events.h" "ext/touch/ios/am_uikit_node_map.h"
                           "ext/touch/ios/AMUIKitHost.h" "ext/touch/ios/AMUIKitHostAnim.h"
                           "ext/touch/ios/AMUIKitHostChrome.h" "ext/touch/ios/AMUIKitHostPresent.h")))
-    (if (not (and (sh/mkdir-p core-dir) (sh/mkdir-p host-dir) (sh/mkdir-p sw-dir) (sh/mkdir-p art-dir)))
-      (fail (cat "pack ios: cannot create directories under " ios-dir))
+    (if (not (and (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
+                  (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/ios")
+                  (safe-mkdir-under out-root "ios/Sources/AlienTouchSwiftUI")
+                  (safe-mkdir-under out-root "ios/Artifacts")))
+      (fail (cat "pack ios: refusing symlink or unsafe directory under " ios-dir))
       (let ((rc-obj (build-direct-arm64 source-path src "ios-arm64" t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
           ((not (and (copy-files-to core-files core-dir) (copy-files-to ios-files host-dir)
-                     (sh/cp-file "ext/touch/ios/include/module.modulemap" (cat host-dir "/module.modulemap"))
-                     (sh/cp-file "ext/touch/ios/swiftui/AMSwiftUIBridge.swift" (cat sw-dir "/AMSwiftUIBridge.swift"))))
+                     (safe-copy-file "ext/touch/ios/include/module.modulemap" (cat host-dir "/module.modulemap"))
+                     (safe-copy-file "ext/touch/ios/swiftui/AMSwiftUIBridge.swift" (cat sw-dir "/AMSwiftUIBridge.swift"))))
            (fail "pack ios: failed to stage SwiftPM sources"))
           (t
            (let ((pkg (cat "// swift-tools-version: 5.9\nimport PackageDescription\n\n"
@@ -1369,14 +1461,18 @@
                  (guide (cat "# " app-name " iOS SwiftPM Drop-In Package\n\n"
                              "1. Add this `ios/` directory as a local Swift Package in Xcode.\n"
                              "2. Link `Artifacts/" slug "_ios_arm64.o` (zero-VM Direct ARM64 Mach-O) in Other Linker Flags.\n"
-                             "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n")))
-             (if (not (sys-rename (cat art-dir "/ios-arm64.o") (cat art-dir "/" slug "_ios_arm64.o")))
-               (fail "pack ios: failed to rename ios-arm64.o artifact")
-               (progn
-                 (write-file (cat ios-dir "/Package.swift") pkg)
-                 (write-file (cat ios-dir "/INTEGRATION.md") guide)
-                 (let ((lm (write-linemap source-path src art-dir)))
-                   (if (= lm 0) (progn (print (cat "[PASS] pack ios: SwiftPM package written to " ios-dir)) 0) lm)))))))))))
+                             "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n"))
+                 (final-o (cat art-dir "/" slug "_ios_arm64.o")))
+             (cond
+               ((or (sh/symlink-p final-o) (sh/dir-p final-o)
+                    (not (sys-rename (cat art-dir "/ios-arm64.o") final-o)))
+                (fail "pack ios: failed to rename ios-arm64.o artifact"))
+               ((not (and (safe-write-file (cat ios-dir "/Package.swift") pkg)
+                          (safe-write-file (cat ios-dir "/INTEGRATION.md") guide)))
+                (fail "pack ios: failed to write SwiftPM manifest files safely"))
+               (t
+                (let ((lm (write-linemap source-path src art-dir)))
+                  (if (= lm 0) (progn (print (cat "[PASS] pack ios: SwiftPM package written to " ios-dir)) 0) lm)))))))))))
 
 ;; Extract space-separated basenames of `.c` files so CMakeLists.txt stays mechanically derived from copied sources.
 (def- cmake-c-basenames ((files (list str)) (acc (list str))) -> str
@@ -1422,14 +1518,16 @@
                         "ext/touch/android/src/main/java/com/alien/touch/AlienViewReconciler.java"
                         "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
                         "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java")))
-    (if (not (and (sh/mkdir-p cpp-dir) (sh/mkdir-p comp-dir) (sh/mkdir-p art-dir)))
-      (fail (cat "pack android: cannot create directories under " and-dir))
+    (if (not (and (safe-mkdir-under out-root "android/src/main/cpp")
+                  (safe-mkdir-under out-root "android/src/main/java/com/alien/touch/compose")
+                  (safe-mkdir-under out-root "android/Artifacts")))
+      (fail (cat "pack android: refusing symlink or unsafe directory under " and-dir))
       (let ((rc-obj (build-direct-arm64 source-path src "android-arm64" t dir art-dir)))
         (cond
           ((not (= rc-obj 0)) rc-obj)
           ((not (and (copy-files-to c-files cpp-dir) (copy-files-to h-files cpp-dir)
                      (copy-files-to j-files java-dir)
-                     (sh/cp-file "ext/touch/android/compose/AlienComposeBridge.kt" (cat comp-dir "/AlienComposeBridge.kt"))))
+                     (safe-copy-file "ext/touch/android/compose/AlienComposeBridge.kt" (cat comp-dir "/AlienComposeBridge.kt"))))
            (fail "pack android: failed to stage AAR sources"))
           (t
            (let* ((gradle (cat "plugins {\n  id 'com.android.library'\n  id 'org.jetbrains.kotlin.android'\n}\n\nandroid {\n"
@@ -1451,15 +1549,19 @@
                           "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY)\n"
                           "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections)\n"
                           "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)\n"
-                          "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o log)\n")))
-             (if (not (sys-rename (cat art-dir "/android-arm64.o") (cat art-dir "/" slug "_android_arm64.o")))
-               (fail "pack android: failed to rename android-arm64.o artifact")
-               (progn
-                 (write-file (cat and-dir "/build.gradle") gradle)
-                 (write-file (cat and-dir "/src/main/AndroidManifest.xml") mf)
-                 (write-file (cat cpp-dir "/CMakeLists.txt") cm)
-                 (let ((lm (write-linemap source-path src art-dir)))
-                   (if (= lm 0) (progn (print (cat "[PASS] pack android: Gradle/AAR module written to " and-dir)) 0) lm)))))))))))
+                          "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o log)\n"))
+                 (final-o (cat art-dir "/" slug "_android_arm64.o")))
+             (cond
+               ((or (sh/symlink-p final-o) (sh/dir-p final-o)
+                    (not (sys-rename (cat art-dir "/android-arm64.o") final-o)))
+                (fail "pack android: failed to rename android-arm64.o artifact"))
+               ((not (and (safe-write-file (cat and-dir "/build.gradle") gradle)
+                          (safe-write-file (cat and-dir "/src/main/AndroidManifest.xml") mf)
+                          (safe-write-file (cat cpp-dir "/CMakeLists.txt") cm)))
+                (fail "pack android: failed to write Gradle/CMake files safely"))
+               (t
+                (let ((lm (write-linemap source-path src art-dir)))
+                  (if (= lm 0) (progn (print (cat "[PASS] pack android: Gradle/AAR module written to " and-dir)) 0) lm)))))))))))
 
 ;; Compute the HTML Subresource Integrity token `sha256-<base64>` for raw bytes.
 (def- sri-token ((bytes str)) -> str
@@ -1506,8 +1608,8 @@
 ;; Emit a self-contained Web/PWA dist with core Wasm, app AOT Wasm, bundled JS, SRI-pinned HTML, and SRI manifest.
 (def- pack-web ((source-path str) (src str) (app-name str) (dir str) (out-root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((web-dir (cat out-root "/web")))
-    (if (not (sh/mkdir-p web-dir))
-      (fail (cat "pack web: cannot create directory " web-dir))
+    (if (not (safe-mkdir-under out-root "web"))
+      (fail (cat "pack web: refusing symlink or unsafe directory " web-dir))
       (let* ((rc-app (build-wasm source-path src dir web-dir))
              (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
              (ok-core (if (= rc-app 0)
@@ -1535,8 +1637,6 @@
                      (boot-js (packed-web-boot-js core-sri app-sri))
                      (js-sri (sri-token js-bundle))
                      (boot-sri (sri-token boot-js))
-                     (gen-hex (bytes-to-hex-loop (sha256 (cat core-sri "|" app-sri "|" js-sri)) 0 6 (strbuf-new 16)))
-                     (sw-js (packed-web-sw-js gen-hex))
                      (mf (cat "{\"name\":\"" app-name "\",\"short_name\":\"" app-name
                               "\",\"start_url\":\"./\",\"display\":\"standalone\","
                               "\"background_color\":\"#0b0d12\",\"theme_color\":\"#0b0d12\"}\n"))
@@ -1550,23 +1650,29 @@
                                 "<link rel=\"modulepreload\" href=\"./alien_touch_web.mjs\" integrity=\"" js-sri "\" crossorigin=\"anonymous\">\n"
                                 "<style>html,body,#app{margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:-apple-system,system-ui,sans-serif}</style>\n"
                                 "<script type=\"module\" src=\"./boot.mjs\" integrity=\"" boot-sri "\" crossorigin=\"anonymous\"></script>\n"
-                                "</head>\n<body><div id=\"app\"></div><noscript>" app-name " requires JavaScript and WebAssembly.</noscript></body>\n</html>\n")))
-                (write-file (cat web-dir "/alien_touch_web.mjs") js-bundle)
-                (write-file (cat web-dir "/boot.mjs") boot-js)
-                (write-file (cat web-dir "/index.html") html)
-                (write-file (cat web-dir "/sw.js") sw-js)
-                (write-file (cat web-dir "/manifest.webmanifest") mf)
-                (let ((sri (cat "{\n  \"schema\": \"alien.touch.sri.v1\",\n  \"app\": \"" app-name "\",\n  \"files\": {\n"
-                                (sri-entry web-dir "alien_touch_core.wasm") ",\n"
-                                (sri-entry web-dir "app.aot.wasm") ",\n"
-                                (sri-entry web-dir "alien_touch_web.mjs") ",\n"
-                                (sri-entry web-dir "boot.mjs") ",\n"
-                                (sri-entry web-dir "index.html") ",\n"
-                                (sri-entry web-dir "manifest.webmanifest") ",\n"
-                                (sri-entry web-dir "sw.js") "\n  }\n}\n")))
-                  (write-file (cat web-dir "/sri-manifest.json") sri)
-                  (print (cat "[PASS] pack web: deployable PWA + SHA-256 SRI manifest written to " web-dir))
-                  0))))))))))
+                                "</head>\n<body><div id=\"app\"></div><noscript>" app-name " requires JavaScript and WebAssembly.</noscript></body>\n</html>\n"))
+                     (gen-hex (bytes-to-hex-loop
+                                (sha256 (cat core-sri "|" app-sri "|" js-sri "|" boot-sri "|"
+                                             (sri-token mf) "|" (sri-token html)))
+                                0 6 (strbuf-new 16)))
+                     (sw-js (packed-web-sw-js gen-hex)))
+                (if (not (and (safe-write-file (cat web-dir "/alien_touch_web.mjs") js-bundle)
+                              (safe-write-file (cat web-dir "/boot.mjs") boot-js)
+                              (safe-write-file (cat web-dir "/index.html") html)
+                              (safe-write-file (cat web-dir "/sw.js") sw-js)
+                              (safe-write-file (cat web-dir "/manifest.webmanifest") mf)))
+                  (fail (cat "pack web: refusing symlink or failed atomic write in " web-dir))
+                  (let ((sri (cat "{\n  \"schema\": \"alien.touch.sri.v1\",\n  \"app\": \"" app-name "\",\n  \"files\": {\n"
+                                  (sri-entry web-dir "alien_touch_core.wasm") ",\n"
+                                  (sri-entry web-dir "app.aot.wasm") ",\n"
+                                  (sri-entry web-dir "alien_touch_web.mjs") ",\n"
+                                  (sri-entry web-dir "boot.mjs") ",\n"
+                                  (sri-entry web-dir "index.html") ",\n"
+                                  (sri-entry web-dir "manifest.webmanifest") ",\n"
+                                  (sri-entry web-dir "sw.js") "\n  }\n}\n")))
+                    (if (safe-write-file (cat web-dir "/sri-manifest.json") sri)
+                      (progn (print (cat "[PASS] pack web: deployable PWA + SHA-256 SRI manifest written to " web-dir)) 0)
+                      (fail (cat "pack web: refusing symlink or failed atomic write of sri-manifest.json in " web-dir))))))))))))))
 
 ;; Dispatch `touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn]`.
 (def- pack-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1574,12 +1680,13 @@
     (if (or (null opts) (not (has opts "--target")) (not (has opts "--out")))
       (usage 2)
       (let* ((tgt (get opts "--target"))
-             (out (get opts "--out"))
+             (out (trim-end-slash (get opts "--out")))
              (raw-name (get opts "--name"))
              (app-name (if (null raw-name) "AlienApp" raw-name))
              (allow-a11y (has opts "--allow-a11y-warn")))
         (cond
           ((not (sh/file-p path)) (fail (cat "pack: app not found: " path)))
+          ((not (valid-dir-arg? out)) (fail (cat "pack: invalid --out path: " out)))
           ((out-overlaps-repo? out)
            (fail (cat "pack: refusing --out overlapping repository source tree: " out)))
           ((not (valid-pack-name? app-name))
