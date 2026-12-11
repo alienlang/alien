@@ -416,6 +416,8 @@
       mutEpoch++;
       mutBusy = false;
       pendingAgov = null;
+      tickNum = 0;
+      scrubIdx = -1;
       snapRing.length = 0;
       replayLog.length = 0;
       stepUsHistory.length = 0;
@@ -423,6 +425,12 @@
       if (btnPause) btnPause.textContent = 'Pause';
       if (scrubRange) { scrubRange.max = '0'; scrubRange.value = '0'; }
       if (scrubLabel) scrubLabel.textContent = '0/0';
+      if (tTickEl) tTickEl.textContent = 'tick: 0';
+      if (tScoreEl) tScoreEl.textContent = 'score: 0';
+      if (tComboEl) tComboEl.textContent = 'combo: 0';
+      if (tWaveEl) tWaveEl.textContent = 'wave: 1';
+      if (tStepEl) tStepEl.textContent = 'step: 0 us';
+      if (tMemEl) tMemEl.textContent = 'heap: 0 KiB';
       statusPill.textContent = 'LOADING';
       const resp = await fetch(`../${gameId}/${gameId}.wasm`);
       const bytes = new Uint8Array(await resp.arrayBuffer());
@@ -472,9 +480,20 @@
     const scrubLabel = document.getElementById('scrub-label');
     const btnReplayShare = document.getElementById('btn-replay-share');
     let studioPaused = false;
-    const snapRing = []; // Bounded 30 deterministic AGST v1 snapshots (every 10 ticks)
-    const replayLog = []; // Bounded 300 compact inputs for 1-tap ?replay= export
+    let scrubIdx = -1;
+    const snapRing = []; // Bounded 30 deterministic AGST snapshots (every 10 ticks)
+    const replayLog = []; // First 300 tick-0-anchored compact inputs for deterministic ?replay= export
     const stepUsHistory = [];
+
+    function syncTelemetryStrip(fallbackTick) {
+      const tel = host.readTelemetry();
+      if (tel && tel.length >= 4) {
+        tTickEl.textContent = `tick: ${Math.round(tel[0] || fallbackTick)}`;
+        tScoreEl.textContent = `score: ${Math.round(tel[1] || 0)}`;
+        tComboEl.textContent = `combo: ${Math.round(tel[2] || 0)}`;
+        tWaveEl.textContent = `wave: ${Math.max(1, Math.round(tel[3] || 1))}`;
+      }
+    }
 
     btnPause.addEventListener('click', () => {
       studioPaused = !studioPaused;
@@ -489,7 +508,11 @@
       btnPause.textContent = 'Resume';
       const rc = host.restore(ent.snap);
       if (rc === 0 && host.lastFrame) {
+        scrubIdx = idx;
+        tickNum = ent.tick;
         host.render(host.lastFrame);
+        mGen.textContent = String(host.lastFrame.mutatorGen || 0);
+        syncTelemetryStrip(ent.tick);
         scrubLabel.textContent = `T${ent.tick} (${idx + 1}/${snapRing.length})`;
       }
     });
@@ -497,11 +520,11 @@
     btnReplayShare.addEventListener('click', async () => {
       try {
         const base = new URL(`../${gameSelect.value}/`, location.href).toString();
-        const url = encodeReplayShareUrl(base, 20261210, replayLog.slice(-300));
+        const url = encodeReplayShareUrl(base, host.seed, replayLog.slice(0, 300));
         if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(url);
-        logLine(`Copied deterministic ?replay= (${Math.min(300, replayLog.length)} frames)`);
+        addLog(`Copied deterministic ?replay= (${Math.min(300, replayLog.length)} frames, seed ${host.seed})`, 'st-ok');
       } catch (_) {
-        logLine('Replay link generated.');
+        addLog('Replay link generated.', 'st-warn');
       }
     });
 
@@ -511,6 +534,15 @@
       try {
         if (!stepBusy && !studioPaused && host.ex) {
           stepBusy = true;
+          if (scrubIdx >= 0) {
+            if (scrubIdx < snapRing.length - 1) {
+              snapRing.length = scrubIdx + 1;
+              scrubRange.max = String(Math.max(0, snapRing.length - 1));
+              scrubRange.value = scrubRange.max;
+            }
+            if (tickNum < replayLog.length) replayLog.length = Math.max(0, tickNum);
+            scrubIdx = -1;
+          }
           tickNum++;
           if ((tickNum % 30) === 0) mProb.textContent = pacer.formatBadge();
           const aginObj = {
@@ -520,8 +552,9 @@
             ptrY: ptrDown ? ptrY : 430,
             ptrFlags: ptrDown ? 1 : 0
           };
-          if (replayLog.length >= 300) replayLog.shift();
-          replayLog.push([aginObj.keysDown, aginObj.keysPressed, aginObj.ptrX, aginObj.ptrY, 16667]);
+          if (replayLog.length < 300) {
+            replayLog.push([aginObj.keysDown, aginObj.keysPressed, aginObj.ptrX, aginObj.ptrY, 16667]);
+          }
           if (mutActive && workerReady && worker && !mutBusy) {
             const tel = host.readTelemetry();
             if (tel) {
@@ -550,13 +583,7 @@
             stepUsHistory.push(stepUs);
             if (stepUsHistory.length > 90) stepUsHistory.shift();
             if ((tickNum % 6) === 0) {
-              const tel = host.readTelemetry();
-              if (tel && tel.length >= 4) {
-                tTickEl.textContent = `tick: ${Math.round(tel[0] || tickNum)}`;
-                tScoreEl.textContent = `score: ${Math.round(tel[1] || 0)}`;
-                tComboEl.textContent = `combo: ${Math.round(tel[2] || 0)}`;
-                tWaveEl.textContent = `wave: ${Math.max(1, Math.round(tel[3] || 1))}`;
-              }
+              syncTelemetryStrip(tickNum);
               tStepEl.textContent = `step: ${stepUs} us`;
               if (host.ex && host.ex.memory) {
                 tMemEl.textContent = `heap: ${Math.round(host.ex.memory.buffer.byteLength / 1024)} KiB`;
