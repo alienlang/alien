@@ -359,6 +359,25 @@
   (if (null xs) t
     (and (flat-matches-parse? (car xs) o) (let-check-flat (cdr xs) o))))
 
+;; Builds n copies of unit into a single string for large-input stack-safety tests.
+(def- rep-csv ((unit str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-csv unit (fx- n 1) (strbuf-push-str! sb unit))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth on 3,000-row quoted flat parse and std/generic formatting.
+(def- wasm-stack-tests ((o csv/CsvOpts)) -> bool
+  (let* ((qsrc (rep-csv "\"a\",\"b\"\n" 3000 (strbuf-new 32768)))
+         (rows (vec-make 3000 (vec "a" "b")))
+         (gen-o (csv/csvopts-with-delimiter o ";")))
+    (and (match (csv/csv-parse-flat-opts qsrc o)
+           ((res/Ok ft) (fx= (csv/csvflat-nrows ft) 3000))
+           ((res/Err _) nil))
+         (match (csv/csv-format-opts rows o)
+           ((res/Ok s) (fx= (len s) 15000))
+           ((res/Err _) nil))
+         (match (csv/csv-format-opts rows gen-o)
+           ((res/Ok s) (fx= (len s) 15000))
+           ((res/Err _) nil)))))
+
 ;; Identify the failing class without requiring I/O or a throwing assertion.
 (def main () -> str
   (let ((o (csv/default-csv-opts)))
@@ -373,4 +392,5 @@
       ((not (bom-round-trip-tests o)) "FAIL: leading BOM round trip")
       ((not (forged-opts-tests o)) "FAIL: forged CsvOpts bit-pack clamping")
       ((not (flat-table-tests o)) "FAIL: csv-parse-flat differential parity")
+      ((not (wasm-stack-tests o)) "FAIL: Wasm32 --wasm-no-tail-call stack safety")
       (t "ALL_TESTS_PASSED"))))

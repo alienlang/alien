@@ -638,6 +638,19 @@
 (def- failures ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (failures (cdr xs) (if (fx= (len (car xs)) 0) acc (cons (car xs) acc)))))
 
+;; Builds n candidate DepVersion releases of pkg "a" depending on incompatible "b" for resolver stack-safety checks.
+(def- mk-bt-vers ((i i64) (n i64) (acc (list sv/DepVersion))) -> (list sv/DepVersion)
+  (if (fx> i n) acc
+    (mk-bt-vers (fx+ i 1) n (cons (sv/make-depversion (cat "1.0." (str i)) (list (cons "b" "^2.0.0"))) acc))))
+
+;; Verifies O(1) Wasm32 shadow-stack depth when dep-resolve backtracks across 3,000 candidates.
+(def- test-wasm-stack () -> bool
+  (let ((reg (list (sv/make-deppackage "b" (list (sv/make-depversion "1.0.0" nil)))
+                   (sv/make-deppackage "a" (mk-bt-vers 0 2999 nil)))))
+    (match (sv/dep-resolve reg (list (cons "a" ">=1.0.0")))
+      ((r/Err _) t)
+      ((r/Ok _) nil))))
+
 ;; Exercises every public surface without capabilities.
 (def main () -> str
   (let* ((checks (append (vector-tests) (order-tests) (desugar-tests) (reject-tests) (match-tests) (cargo-tests)
@@ -645,6 +658,7 @@
                          (normalization-tests) (budget-ceiling-tests)
                          (list (test (test-prerelease-length-limit) "bounded prerelease successors")
                                (test (test-final-candidate-budget) "final candidate respects step budget")
-                               (test (test-t12-refined-comps) "Wave-T12 SemVerComp field invariants"))))
+                               (test (test-t12-refined-comps) "Wave-T12 SemVerComp field invariants")
+                               (test (test-wasm-stack) "Wasm32 3000-candidate resolver stack safety"))))
          (fail (failures checks nil)))
     (if (null fail) (cat "ALL_TESTS_PASSED " (str (length checks)) " checks") (cat "FAIL: " (format-sexp fail)))))
