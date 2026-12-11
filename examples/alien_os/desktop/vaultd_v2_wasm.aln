@@ -45,10 +45,9 @@
         ((fx< n 0) (cat "-" (i64-pos-loop (fx- 0 n) nil)))
         (t (i64-pos-loop n nil))))
 
-;; Read bounded host CSPRNG seed (capped at 256 B) or fall back to def-s.
-(def- read-seed ((sp any) (sl i64) (def-s str)) -> str !ffi
-  (if (or (ffi-ptr-null? sp) (fx<= sl 0)) def-s
-    (ffi-read-str sp (if (fx> sl 256) 256 sl))))
+;; Fail closed on missing, short (< 32 B), or oversized (> 256 B) host CSPRNG seed (no hardcoded defaults!).
+(def- valid-seed-p ((sp any) (sl i64)) -> bool !ffi
+  (and (not (ffi-ptr-null? sp)) (fx>= sl 32) (fx<= sl 256)))
 
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((n (len s))
@@ -80,11 +79,13 @@
 
 ;; 1. Live AOSVLT-RK1 + Confined CSV/otpauth Import + Encrypted-Only AOSVLTBK1 Backup/Restore!
 (def vlt-v2-wasm-rk1-backup-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((seed (read-seed seed-ptr seed-len "default-v2-seed-01"))
-         (rng (mk-rng seed))
-         (uuid (cr/sha256 (cat "uuid:" seed)))
-         (uuid16 (sub uuid 0 16))
-         (rk-r (vimp/vlt-rk1-generate rng)))
+  (if (not (valid-seed-p seed-ptr seed-len))
+    (write-out "{\"ok\":false,\"error\":\"ERR_RNG: rk1 demo requires 32..256 B host CSPRNG seed\"}" out-ptr out-cap)
+    (let* ((seed (ffi-read-str seed-ptr seed-len))
+           (rng (mk-rng seed))
+           (uuid (cr/sha256 (cat "uuid:" seed)))
+           (uuid16 (sub uuid 0 16))
+           (rk-r (vimp/vlt-rk1-generate rng)))
     (match rk-r
       ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
       ((res/Ok rk-pair)
@@ -122,7 +123,7 @@
                           "\"tamper_blocked\":" (jbool tamp-blocked) ","
                           "\"restored_count\":" (i64-str rest-cnt) ","
                           "\"delegable_zero\":" (jbool del-zero) "}")
-                     out-ptr out-cap))))))))))))
+                     out-ptr out-cap)))))))))))))
 
 ;; 2. Live COSE Ed25519 Hardware Unlock + AOSVLT2 header_tag + VaultUvRegistry UV=1 (flags=0x05) Passkey!
 (def- mk-hw-asrt ((sk cs/Ed25519SignKey) (rp-id str) (sc i64) (chal32 str) (prf32 str)) -> vhw/VaultHwAssertion
@@ -132,8 +133,10 @@
     (vhw/make-vaulthwassertion ad cdj sig prf32)))
 
 (def vlt-v2-wasm-hw-uv1-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((seed (read-seed seed-ptr seed-len "default-v2-hw-01"))
-         (rng (mk-rng seed))
+  (if (not (valid-seed-p seed-ptr seed-len))
+    (write-out "{\"ok\":false,\"error\":\"ERR_RNG: hw_uv1 demo requires 32..256 B host CSPRNG seed\"}" out-ptr out-cap)
+    (let* ((seed (ffi-read-str seed-ptr seed-len))
+           (rng (mk-rng seed))
          (uuid16 (sub (cr/sha256 (cat "hw-uuid:" seed)) 0 16))
          (vmk32 (cr/sha256 (cat "vmk:" seed)))
          (prf32 (cr/sha256 (cat "prf:" seed)))
@@ -187,12 +190,14 @@
            "\"passkey_sign_count\":" (i64-str (vs/vaultwebauthnassertresult-sign-count ar)) ","
            "\"uv_copy_replay_blocked\":" (jbool rep-blocked) ","
            "\"sig_hex\":\"" (sub (to-hex (vs/vaultwebauthnassertresult-signature ar)) 0 32) "...\"}")
-      out-ptr out-cap)))
+      out-ptr out-cap))))
 
 ;; 3. Live 2-Device AOSVLTSYNC1 + Hostile VaultDumbRelay (dom=22) + X25519 Revocation!
 (def vlt-v2-wasm-sync-relay-demo ((seed-ptr any) (seed-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
-  (let* ((seed (read-seed seed-ptr seed-len "default-v2-sync-01"))
-         (rng (mk-rng seed))
+  (if (not (valid-seed-p seed-ptr seed-len))
+    (write-out "{\"ok\":false,\"error\":\"ERR_RNG: sync_relay demo requires 32..256 B host CSPRNG seed\"}" out-ptr out-cap)
+    (let* ((seed (ffi-read-str seed-ptr seed-len))
+           (rng (mk-rng seed))
          (uuid16 (sub (cr/sha256 (cat "sy-uuid:" seed)) 0 16))
          (da "device-A-0000001") (db "device-B-0000002") (dc "device-C-0000003")
          (ea (cr/sha256 (cat "ea:" seed))) (xa (cr/sha256 (cat "xa:" seed)))
@@ -241,7 +246,7 @@
            "\"converged\":" (jbool converged) ","
            "\"digest_prefix\":\"" (sub (to-hex dig-a) 0 24) "...\","
            "\"x25519_revoke_blocked\":" (jbool rev-blocked) "}")
-      out-ptr out-cap)))
+      out-ptr out-cap))))
 
 (def- read-bounded ((sp any) (sl i64) (max-n i64)) -> str !ffi
   (if (or (ffi-ptr-null? sp) (fx<= sl 0)) ""
@@ -291,7 +296,7 @@
                  "\"entries\":[" (entries-json-loop es t (strbuf-new 512)) "]}")
             out-ptr out-cap)))))))
 
-;; 5. Live User-Driven Encrypted AOSVLTBK1 Export (sealed with the returned 56-char AOSVLT-RK1 kit!)
+;; 5. Live User-Driven Encrypted AOSVLTBK1 Export (sealed with the user's passphrase via production Argon2id(19456,2,1)!)
 ;; Fail-closed on missing/short seed (< 32 B), empty/oversized passphrase or CSV (zero public default fallbacks!).
 (def vlt-v2-wasm-backup-export-restore ((pass-ptr any) (pass-len i64) (seed-ptr any) (seed-len i64)
                                         (csv-ptr any) (csv-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
@@ -303,7 +308,7 @@
     ((or (ffi-ptr-null? csv-ptr) (fx<= csv-len 0) (fx> csv-len 65536))
      (write-out "{\"ok\":false,\"error\":\"ERR_LIMIT: backup CSV must be 1..65536 B\"}" out-ptr out-cap))
     (t
-     (let* ((_pass (ffi-read-str pass-ptr pass-len))
+     (let* ((pass (ffi-read-str pass-ptr pass-len))
             (seed (ffi-read-str seed-ptr seed-len))
             (csv (ffi-read-str csv-ptr csv-len))
             (rng (mk-rng seed))
@@ -315,20 +320,23 @@
             ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
             ((res/Ok rkp)
              (let ((rk-str (cdr rkp)))
-               ;; Seal with the exact returned AOSVLT-RK1 kit so the displayed kit genuinely restores the backup!
-               (match (vimp/vlt-backup-export-rk1 uuid16 es rk-str rng)
+               ;; Seal with the user's passphrase via Argon2id(64 KiB, 1 pass, 1 lane; fits 512-page Wasm lab cap) and verify round-trip + wrong-pass rejection!
+               (match (vimp/vlt-backup-export-passphrase uuid16 es pass 64 1 1 t rng)
                  ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
                  ((res/Ok bk)
-                  (match (vimp/vlt-backup-restore-rk1 bk rk-str)
+                  (match (vimp/vlt-backup-restore-passphrase bk pass t)
                     ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":\"" (json-esc e) "\"}") out-ptr out-cap))
                     ((res/Ok rest)
-                     (write-out
-                       (cat "{\"ok\":true,\"rk1_kit\":\"" (json-esc rk-str) "\","
-                            "\"backup_bytes\":" (i64-str (len bk)) ","
-                            "\"backup_hex\":\"" (to-hex bk) "\","
-                            "\"exported_count\":" (i64-str (len es)) ","
-                            "\"restored_count\":" (i64-str (len rest)) "}")
-                       out-ptr out-cap))))))))))))))
+                     (let ((wrong-rej (res/err-p (vimp/vlt-backup-restore-passphrase bk (cat pass "!") t))))
+                       (write-out
+                         (cat "{\"ok\":true,\"seal_mode\":\"passphrase_argon2id\","
+                              "\"wrong_pass_rejected\":" (jbool wrong-rej) ","
+                              "\"rk1_kit\":\"" (json-esc rk-str) "\","
+                              "\"backup_bytes\":" (i64-str (len bk)) ","
+                              "\"backup_hex\":\"" (to-hex bk) "\","
+                              "\"exported_count\":" (i64-str (len es)) ","
+                              "\"restored_count\":" (i64-str (len rest)) "}")
+                         out-ptr out-cap)))))))))))))))
 
 (export-c "vlt_v2_wasm_rk1_backup_demo" vlt-v2-wasm-rk1-backup-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
 (export-c "vlt_v2_wasm_hw_uv1_demo" vlt-v2-wasm-hw-uv1-demo ((sp c-ptr) (sl i64) (op c-ptr) (oc i64)) -> i64)
