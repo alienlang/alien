@@ -1181,9 +1181,13 @@
 
 (def- v2-decl-prins ((ps (list Prin)) (m (map i64 bool))) -> (map i64 bool) (if (null ps) m (v2-decl-prins (cdr ps) (put m (prin-dom (car ps)) t))))
 (def- v3-listen-rows ((rs (list NetRow)) (acc (list (list i64)))) -> (list (list i64)) (if (null rs) (reverse acc)
-  (let ((v (netrow-v (car rs)))) (v3-listen-rows (cdr rs) (if (fx= (wa-nth v 1) 1) (cons (list (wa-nth v 4) (wa-nth v 9) (wa-nth v 10) (wa-nth v 11)) acc) acc)))))
-(def- v3-app-info ((a App)) -> v3/V3AppInfo (v3/make-v3appinfo (app-dom a) (app-tc a) (not (null (app-uirow a))) (any-row (lambda (r) (fx= (wa-nth r 2) 4)) (app-fscap a))
-  (or (not (null (app-fscap a))) (not (null (app-netcap a))) (not (null (app-devcap a))) (not (null (app-kscap a))) (any-row (lambda (r) (fx>= (wa-nth r 1) 3)) (app-uicap a))) (v3-listen-rows (app-netcap a) nil)))
+  (let ((v (netrow-v (car rs)))) (v3-listen-rows (cdr rs) (if (fx= (wa-nth v 1) 1) (cons (list (wa-nth v 4) (wa-nth v 9) (wa-nth v 10) (wa-nth v 11) (wa-nth v 5) (wa-nth v 6) (wa-nth v 7) (wa-nth v 8) (wa-nth v 12) (wa-nth v 15)) acc) acc)))))
+(def- v3-app-info ((a App)) -> v3/V3AppInfo (v3/make-v3appinfo (app-dom a) (app-tc a) (not (null (app-uirow a)))
+  (or (any-row (lambda (r) (fx= (wa-nth r 2) 4)) (app-fscap a)) (any-row (lambda (r) (fx= (wa-nth r 0) 4)) (app-fsceil a)))
+  (or (not (null (app-fscap a))) (not (null (app-netcap a))) (not (null (app-devcap a))) (not (null (app-kscap a)))
+      (not (null (app-fsceil a))) (not (null (app-netceil a))) (not (null (app-devceil a))) (not (null (app-ksceil a)))
+      (any-row (lambda (r) (fx>= (wa-nth r 1) 3)) (app-uicap a)) (any-row (lambda (r) (not (fx= (fxand (wa-nth r 0) 56) 0))) (app-uiceil a)))
+  (v3-listen-rows (app-netcap a) nil)))
 (def- v3-held-map ((as (list App)) (m (map i64 i64))) -> (map i64 i64) (if (null as) m (let ((a (car as))) (v3-held-map (cdr as) (put m (app-dom a) (fxor (get-or m (app-dom a) 0) (held-caps-of a)))))))
 (def- v2-collect-apps ((as (list App)) (decl (map i64 bool)) (hm (map i64 i64)) (fsr (list (pair i64 i64)))
                        (fsc (list (list i64))) (fscl (list (list i64))) (ksr (list (pair i64 i64))) (d18n bool)) -> (vec any)
@@ -1200,7 +1204,7 @@
              (f2 (lmap (lambda ((f v2/V2Finding)) -> Finding (make-finding (v2/v2finding-dom f) 9 0 (v2/v2finding-code f) "aosw2" (v2/v2finding-detail f)))
                        (v2/v2-audit-inventory (man-tier m) (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) sp)))
              (f3 (if (null sp3) nil (lmap (lambda ((f v3/V3Finding)) -> Finding (make-finding (v3/v3finding-dom f) (fx+ 10 (v3/v3finding-step f)) 0 (v3/v3finding-code f) "aosw3" (v3/v3finding-detail f)))
-                                          (v3/v3-audit-inventory (at c 0) (v3-held-map (man-apps m) (map)) (lmap v3-app-info (man-apps m)) sp sp3)))))
+                                          (v3/v3-audit-inventory (at c 0) (v3-held-map (man-apps m) (map)) (at c 1) (lmap v3-app-info (man-apps m)) sp sp3)))))
         (append f2 f3)))))
 
 ;; Run items 1 to 8 (plus V2 inventory checks on AOSW2) over a manifest (bind-extra carries canonical item 2 findings).
@@ -1235,9 +1239,9 @@
   (cat "[FAIL] " (finding-code f) " app=" (finding-app f) " dom=" (str (finding-dom f)) " row=" (str (finding-row f)) " "
        (finding-detail f)))
 
-;; Print the findings (restricted to app when non-empty; global findings always print).
+;; Print the findings (restricted to app when non-empty; global and V2/V3 findings always print).
 (def- print-findings ((fs (list Finding)) (app str)) -> i64 !io (if (null fs) 0 (let ((f (car fs)))
-      (progn (if (or (equal app "") (equal (finding-app f) app) (equal (finding-app f) "-")) (print (finding-line f)) nil)
+      (progn (if (or (equal app "") (equal (finding-app f) app) (member-s (finding-app f) (list "-" "aosw2" "aosw3"))) (print (finding-line f)) nil)
              (fx+ 1 (print-findings (cdr fs) app))))))
 
 ;; ---------------------------------------------------------------------------
@@ -1744,10 +1748,18 @@
 
 ;; One tier section and its qualified theorem names (whole-d3 preserves whole-manifest aosw3_digest across --app).
 (def- cert-section ((top str) (m Man) (app str) (whole-d3 str)) -> (pair str (list str))
-  (let* ((as (filter-apps (sort-apps (man-apps m) nil) app nil)) (mv2 (man-v2 m)) (mv3 (man-v3 m))
+  (let* ((as (filter-apps (sort-apps (man-apps m) nil) app nil))
+         (mv2 (man-v2 m))
+         (mv3 (man-v3 m))
          (m2 (make-man (man-version m) (man-mode m) (man-tier m) (man-boot m) (man-svn m) (man-arch m) (man-binds m) (man-prins m) as mv2 mv3))
-         (at (app-thms m2)) (ns (ns-of m))
-         (d3 (if (not (equal whole-d3 "")) whole-d3 (if (or (null mv2) (null mv3)) "" (v3/v3-spec-digest-hex (v2/v2-spec-digest-hex (aosw1-digest m) mv2) mv3))))
+         (at (app-thms m2))
+         (ns (ns-of m))
+         (d3
+           (cond
+             ((not (equal whole-d3 "")) whole-d3)
+             ((or (null mv2) (null mv3)) "")
+             (t
+              (v3/v3-spec-digest-hex (v2/v2-spec-digest-hex (aosw1-digest m) mv2) mv3))))
          (v2-txt (cond ((fx= (man-mode m) 0) (v2/v2-canonical-cert-thms (man-tier m))) ((null mv2) "") (t (v2/v2-manifest-cert-thms (man-tier m) mv2))))
          (v3-txt (if (or (null mv2) (null mv3)) "" (v3/v3-manifest-cert-thms d3 mv3)))
          (v2-nms (if (or (fx= (man-mode m) 0) (not (null mv2))) (list "wos_v2_wl_profile_matrix_ok" "wos_v2_vlt_profile_matrix_ok") nil))
@@ -1881,19 +1893,31 @@
 (def- lean-id-p ((x str) (i i64)) -> bool (or (fx>= i (len x))
       (let ((c (byte x i))) (and (or (in-p c 65 90) (in-p c 97 122) (in-p c 48 57) (fx= c 95)) (lean-id-p x (fx+ i 1))))))
 
-;; Emit (--emit-lean) or byte-compare (--check) the certificate; returns 0 ok, 1 ERR_WOS_CERT, 2 I/O.
-(def- emit-or-check ((text str) (check-p bool) (path str)) -> i64 (!io !fs !try) (if check-p
-    (let ((tr (xa-try (lambda () (read-file path))))) (cond
-        ((not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2))
-        ((equal (at tr 1) text) (progn (print (cat "[PASS] certificate " path " is byte-exact")) 0))
-        (t (progn (print "[FAIL] ERR_WOS_CERT app=- dom=0 row=0 certificate bytes differ from a fresh emission") 1))))
-    (let ((tr (xa-try (lambda () (write-file path text)))))
-      (if (eq (at tr 0) 'ok) (progn (print (cat "[OK] wrote " path)) 0) (progn (print-err (cat "ERROR: cannot write " path)) 2)))))
+;; True when path has a .. traversal segment, is a symlink/directory, or fails lstat (fail closed for --emit-lean).
+(def- bad-emit-path-p ((path str)) -> bool (!fs-ro !try)
+  (or (member-s ".." (s/split-char path 47))
+      (let ((tr (xa-try (lambda () (sys-lstat path)))))
+        (if (not (eq (at tr 0) 'ok)) t
+          (let ((st (at tr 1))) (and (not (null st)) (not (fx= (fxand (nth 2 st) 61440) 32768))))))))
+
+;; Emit (--emit-lean) or byte-compare (--check) the certificate; returns 0 ok, 1 ERR_WOS_CERT, 2 I/O or unsafe path.
+(def- emit-or-check ((text str) (check-p bool) (path str)) -> i64 (!io !fs !try)
+  (cond
+    (check-p
+     (let ((tr (xa-try (lambda () (read-file path))))) (cond
+         ((not (eq (at tr 0) 'ok)) (progn (print-err (cat "ERROR: cannot read " path)) 2))
+         ((equal (at tr 1) text) (progn (print (cat "[PASS] certificate " path " is byte-exact")) 0))
+         (t (progn (print "[FAIL] ERR_WOS_CERT app=- dom=0 row=0 certificate bytes differ from a fresh emission") 1)))))
+    ((bad-emit-path-p path)
+     (progn (print-err (cat "ERROR: refusing unsafe certificate path " path)) 2))
+    (t
+     (let ((tr (xa-try (lambda () (write-file path text)))))
+       (if (eq (at tr 0) 'ok) (progn (print (cat "[OK] wrote " path)) 0) (progn (print-err (cat "ERROR: cannot write " path)) 2))))))
 
 ;; The certificate namespace: always starts with AlienOsWholeSystemCert or WosCert_ so it can never collide with any
-;; Lean 4 keyword regardless of output basename; "" when the basename is not a valid ASCII identifier.
+;; Lean 4 keyword regardless of output basename or --app name; "" when invalid.
 (def- cert-module ((canonical bool) (has-app bool) (app str) (path str)) -> str (cond
-    (has-app (module-of (cat "AlienOsWholeSystemCert_" (s/replace-all app "-" "_"))))
+    (has-app (let ((n (cat "AlienOsWholeSystemCert_" (s/replace-all app "-" "_")))) (if (lean-id-p n 0) n "")))
     (canonical "AlienOsWholeSystemCert")
     (t (let ((n (module-of path)))
          (cond ((equal n "") "") ((s/starts-with n "AlienOsWholeSystemCert") n) (t (cat "WosCert_" n)))))))
