@@ -9,7 +9,6 @@
 ;;; 100% pure (--caps none --strict-types), 0 !dyn, Wave R0 compliant.
 
 (module touch.mvc
-  (import touch.proto_ids :as p)
   (import touch.ui :as ui)
   (import touch.dsl :as dsl)
   (import touch.codec :as cod)
@@ -139,7 +138,7 @@
   (def- str-ends-with? ((src str) (suf str)) -> bool
     (let ((ns (len src))
           (nf (len suf)))
-      (and (>= ns nf) (equal (sub src (- ns nf) ns) suf))))
+      (and (>= ns nf) (equal (sub src (fx- ns nf) ns) suf))))
 
   ;; Run sequential before-action guards fail-closed; first BeforeHalt skips remaining guards and action.
   (def (run-before-actions ctx resp !e) ((guards (list (fn (ctx) (mvcc/BeforeOutcome ctx resp) !e)))
@@ -178,20 +177,20 @@
          (reverse acc1)))
       ((= (byte path i) 47)
        (let ((acc1 (if (> i start) (cons (sub path start i) acc) acc)))
-         (split-segs path (+ i 1) n (+ i 1) acc1)))
-      (t (split-segs path (+ i 1) n start acc))))
+         (split-segs path (fx+ i 1) n (fx+ i 1) acc1)))
+      (t (split-segs path (fx+ i 1) n start acc))))
 
   ;; Parse non-negative base-10 integer string strictly within 61-bit Alien fixnum max (2^60 - 1 = 1152921504606846975).
   (def- parse-uint-loop ((src str) (i i64) (n i64) (acc i64)) -> (res/Option i64)
     (if (>= i n)
       (res/Some acc)
       (let* ((b (byte src i))
-             (d (- b 48)))
+             (d (fx- b 48)))
         (if (or (< b 48) (> b 57)
                 (> acc 115292150460684697)
                 (and (= acc 115292150460684697) (> d 5)))
           (res/None)
-          (parse-uint-loop src (+ i 1) n (+ (* acc 10) d))))))
+          (parse-uint-loop src (fx+ i 1) n (fx+ (fx* acc 10) d))))))
 
   ;; Parse a strictly non-negative integer segment.
   (def- parse-uint ((src str)) -> (res/Option i64)
@@ -213,7 +212,7 @@
                 (match (parse-uint seg)
                   ((res/None) (res/None))
                   ((res/Some _)
-                   (let ((pname (sub body 0 (- (len body) 4))))
+                   (let ((pname (sub body 0 (fx- (len body) 4))))
                      (match-segs (cdr pats) (cdr segs) (cons (cons pname seg) acc)))))
                 (match-segs (cdr pats) (cdr segs) (cons (cons body seg) acc)))))
            ((equal pat seg) (match-segs (cdr pats) (cdr segs) acc))
@@ -265,7 +264,7 @@
                 (and (>= b 65) (<= b 90))
                 (and (>= b 97) (<= b 122))
                 (= b 95) (= b 45))
-          (valid-route-seg-loop? s (+ i 1) n)
+          (valid-route-seg-loop? s (fx+ i 1) n)
           nil))))
 
   (def- valid-route-seg? ((s str)) -> bool
@@ -282,7 +281,7 @@
         (if (and (> (len pat) 1) (= (byte pat 0) 58))
           (let* ((body (sub pat 1 (len pat)))
                  (is-i64 (str-ends-with? body ":i64"))
-                 (pname (if is-i64 (sub body 0 (- (len body) 4)) body)))
+                 (pname (if is-i64 (sub body 0 (fx- (len body) 4)) body)))
             (match (lookup-param params pname)
               ((res/None) "")
               ((res/Some v)
@@ -350,7 +349,7 @@
          (cond
            ((not (equal ech ch)) (cons cur nil))
            ((touchsynccursor-needs-resync cur) (cons cur nil))
-           ((or (< egen gen) (> seq (+ last 1)))
+           ((or (< egen gen) (> seq (fx+ last 1)))
             (cons (make-touchsynccursor ch last gen t) nil))
            ((<= seq last) (cons cur nil))
            (t (cons (make-touchsynccursor ch seq egen nil) t)))))))
@@ -364,7 +363,7 @@
   ;; Trim leading ASCII space (0x20) and trailing CR (0x0D) from one SSE line.
   (def- trim-sse-val ((s str)) -> str
     (let* ((n (len s))
-           (e (if (and (> n 0) (= (byte s (- n 1)) 13)) (- n 1) n))
+           (e (if (and (> n 0) (= (byte s (fx- n 1)) 13)) (fx- n 1) n))
            (b (if (and (> e 0) (= (byte s 0) 32)) 1 0)))
       (sub s b e)))
 
@@ -375,8 +374,8 @@
        (let ((acc1 (if (> i start) (cons (sub src start i) acc) acc)))
          (reverse acc1)))
       ((= (byte src i) 10)
-       (split-lines src (+ i 1) n (+ i 1) (cons (sub src start i) acc)))
-      (t (split-lines src (+ i 1) n start acc))))
+       (split-lines src (fx+ i 1) n (fx+ i 1) (cons (sub src start i) acc)))
+      (t (split-lines src (fx+ i 1) n start acc))))
 
   (struct SseScan
     (ev str)
@@ -389,7 +388,7 @@
       (make-ssescan ev-nm (if (null datas) "" (bytes-concat (reverse datas))) saw-cmt)
       (let* ((line (car ls))
              (n (len line))
-             (e (if (and (> n 0) (= (byte line (- n 1)) 13)) (- n 1) n))
+             (e (if (and (> n 0) (= (byte line (fx- n 1)) 13)) (fx- n 1) n))
              (clean (sub line 0 e)))
         (cond
           ((= (len clean) 0) (scan-sse-lines (cdr ls) ev-nm datas saw-cmt))
@@ -407,7 +406,7 @@
     (cond
       ((>= i n) nil)
       ((= (byte s i) 0) t)
-      (t (has-nul-loop s (+ i 1) n))))
+      (t (has-nul-loop s (fx+ i 1) n))))
 
   ;; Skip a JSON string literal starting after its opening quote; returns index after closing quote or -1.
   (def- skip-json-str ((s str) (i i64) (n i64)) -> i64
@@ -415,10 +414,10 @@
       -1
       (let ((b (byte s i)))
         (cond
-          ((= b 34) (+ i 1))
+          ((= b 34) (fx+ i 1))
           ((< b 32) -1)
-          ((= b 92) (if (< (+ i 1) n) (skip-json-str s (+ i 2) n) -1))
-          (t (skip-json-str s (+ i 1) n))))))
+          ((= b 92) (if (< (fx+ i 1) n) (skip-json-str s (fx+ i 2) n) -1))
+          (t (skip-json-str s (fx+ i 1) n))))))
 
   ;; Skip ASCII JSON whitespace.
   (def- skip-ws ((s str) (i i64) (n i64)) -> i64
@@ -426,7 +425,7 @@
       i
       (let ((b (byte s i)))
         (if (or (= b 32) (= b 9) (= b 10) (= b 13))
-          (skip-ws s (+ i 1) n)
+          (skip-ws s (fx+ i 1) n)
           i))))
 
   ;; Skip a flat JSON value (string, number, bool, null, or balanced nested object/array).
@@ -435,9 +434,9 @@
       -1
       (let ((b (byte s i)))
         (cond
-          ((= b 34) (skip-json-str s (+ i 1) n))
-          ((= b 123) (skip-json-nested s (+ i 1) n 0 (+ depth 1)))
-          ((= b 91) (skip-json-nested s (+ i 1) n 1 (+ depth 1)))
+          ((= b 34) (skip-json-str s (fx+ i 1) n))
+          ((= b 123) (skip-json-nested s (fx+ i 1) n 0 (fx+ depth 1)))
+          ((= b 91) (skip-json-nested s (fx+ i 1) n 1 (fx+ depth 1)))
           (t (skip-json-atom s i n))))))
 
   ;; Skip balanced nested JSON containers enforcing exact `{}` / `[]` delimiter matching (bit 0 = `}`, bit 1 = `]`,
@@ -470,7 +469,7 @@
       (let ((b (byte s i)))
         (if (or (= b 44) (= b 125) (= b 93) (= b 32) (= b 9) (= b 10) (= b 13))
           i
-          (skip-json-atom s (+ i 1) n)))))
+          (skip-json-atom s (fx+ i 1) n)))))
 
   ;; Locate the value start offset for a top-level key in a JSON object (immune to nested string spoofing).
   (def- find-top-field-loop ((s str) (i i64) (n i64) (key str)) -> i64
@@ -480,14 +479,14 @@
         ((= (byte s p) 125) -1)
         ((not (= (byte s p) 34)) -1)
         (t
-         (let ((k-end (skip-json-str s (+ p 1) n)))
+         (let ((k-end (skip-json-str s (fx+ p 1) n)))
            (if (< k-end 0)
              -1
-             (let* ((k-str (sub s (+ p 1) (- k-end 1)))
+             (let* ((k-str (sub s (fx+ p 1) (fx- k-end 1)))
                     (c-pos (skip-ws s k-end n)))
                (if (or (>= c-pos n) (not (= (byte s c-pos) 58)))
                  -1
-                 (let ((v-pos (skip-ws s (+ c-pos 1) n)))
+                 (let ((v-pos (skip-ws s (fx+ c-pos 1) n)))
                    (if (equal k-str key)
                      v-pos
                      (let ((v-end (skip-json-val s v-pos n 0)))
@@ -495,67 +494,67 @@
                          -1
                          (let ((nx (skip-ws s v-end n)))
                            (if (and (< nx n) (= (byte s nx) 44))
-                             (find-top-field-loop s (+ nx 1) n key)
+                             (find-top-field-loop s (fx+ nx 1) n key)
                              -1))))))))))))))
 
   (def- find-top-field ((raw str) (key str)) -> i64
     (let* ((n (len raw))
            (p (skip-ws raw 0 n)))
       (if (and (< p n) (= (byte raw p) 123))
-        (find-top-field-loop raw (+ p 1) n key)
+        (find-top-field-loop raw (fx+ p 1) n key)
         -1)))
 
   ;; Value of the four hex digits at s[i..i+4), or -1 when one is missing or not a hex digit.
   (def- json-hex4 ((s str) (i i64) (n i64) (k i64) (acc i64)) -> i64
     (cond
       ((= k 4) acc)
-      ((>= (+ i k) n) -1)
+      ((>= (fx+ i k) n) -1)
       (t
-       (let* ((b (byte s (+ i k)))
-              (d (cond ((and (>= b 48) (<= b 57)) (- b 48))
-                       ((and (>= b 97) (<= b 102)) (- b 87))
-                       ((and (>= b 65) (<= b 70)) (- b 55))
+       (let* ((b (byte s (fx+ i k)))
+              (d (cond ((and (>= b 48) (<= b 57)) (fx- b 48))
+                       ((and (>= b 97) (<= b 102)) (fx- b 87))
+                       ((and (>= b 65) (<= b 70)) (fx- b 55))
                        (t -1))))
-         (if (< d 0) -1 (json-hex4 s i n (+ k 1) (+ (* acc 16) d)))))))
+         (if (< d 0) -1 (json-hex4 s i n (fx+ k 1) (fx+ (fx* acc 16) d)))))))
 
   ;; UTF-8 bytes of one Unicode scalar value (callers exclude surrogates and values past U+10FFFF).
   (def- json-utf8 ((cp i64)) -> str
-    (let ((t6 (bytes-byte (+ 128 (fxand cp 63)))))
+    (let ((t6 (bytes-byte (fx+ 128 (fxand cp 63)))))
       (cond
         ((< cp 128) (bytes-byte cp))
-        ((< cp 2048) (cat (bytes-byte (+ 192 (fxshr cp 6))) t6))
-        ((< cp 65536) (cat (bytes-byte (+ 224 (fxshr cp 12))) (bytes-byte (+ 128 (fxand (fxshr cp 6) 63))) t6))
-        (t (cat (bytes-byte (+ 240 (fxshr cp 18))) (bytes-byte (+ 128 (fxand (fxshr cp 12) 63)))
-                (bytes-byte (+ 128 (fxand (fxshr cp 6) 63))) t6)))))
+        ((< cp 2048) (cat (bytes-byte (fx+ 192 (fxshr cp 6))) t6))
+        ((< cp 65536) (cat (bytes-byte (fx+ 224 (fxshr cp 12))) (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63))) t6))
+        (t (cat (bytes-byte (fx+ 240 (fxshr cp 18))) (bytes-byte (fx+ 128 (fxand (fxshr cp 12) 63)))
+                (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63))) t6)))))
 
   ;; Decodes the \uXXXX escape whose backslash is s[i] into (bytes . next index), joining a surrogate pair; U+0000,
   ;; malformed hex and lone surrogates fail closed, as in mvc.sync.
   (def- json-u-escape ((s str) (i i64) (n i64)) -> (res/Option (pair str i64))
-    (let ((cp (json-hex4 s (+ i 2) n 0 0)))
+    (let ((cp (json-hex4 s (fx+ i 2) n 0 0)))
       (cond
         ((or (< cp 1) (and (>= cp 56320) (<= cp 57343))) (res/None))
         ((and (>= cp 55296) (<= cp 56319))
-         (let ((lo (if (and (< (+ i 7) n) (= (byte s (+ i 6)) 92) (= (byte s (+ i 7)) 117))
-                     (json-hex4 s (+ i 8) n 0 0) -1)))
+         (let ((lo (if (and (< (fx+ i 7) n) (= (byte s (fx+ i 6)) 92) (= (byte s (fx+ i 7)) 117))
+                     (json-hex4 s (fx+ i 8) n 0 0) -1)))
            (if (and (>= lo 56320) (<= lo 57343))
-             (res/Some (cons (json-utf8 (+ 65536 (+ (* (- cp 55296) 1024) (- lo 56320)))) (+ i 12)))
+             (res/Some (cons (json-utf8 (fx+ 65536 (fx+ (fx* (fx- cp 55296) 1024) (fx- lo 56320)))) (fx+ i 12)))
              (res/None))))
-        (t (res/Some (cons (json-utf8 cp) (+ i 6)))))))
+        (t (res/Some (cons (json-utf8 cp) (fx+ i 6)))))))
 
   ;; Decodes the escape whose backslash is s[i] into (bytes . next index); escapes RFC 8259 lacks fail closed.
   (def- json-escape ((s str) (i i64) (n i64)) -> (res/Option (pair str i64))
-    (if (>= (+ i 1) n)
+    (if (>= (fx+ i 1) n)
       (res/None)
-      (let ((nx (byte s (+ i 1))))
+      (let ((nx (byte s (fx+ i 1))))
         (cond
-          ((= nx 34) (res/Some (cons "\"" (+ i 2))))
-          ((= nx 92) (res/Some (cons "\\" (+ i 2))))
-          ((= nx 47) (res/Some (cons "/" (+ i 2))))
-          ((= nx 110) (res/Some (cons "\n" (+ i 2))))
-          ((= nx 114) (res/Some (cons "\r" (+ i 2))))
-          ((= nx 116) (res/Some (cons "\t" (+ i 2))))
-          ((= nx 98) (res/Some (cons (bytes-byte 8) (+ i 2))))
-          ((= nx 102) (res/Some (cons (bytes-byte 12) (+ i 2))))
+          ((= nx 34) (res/Some (cons "\"" (fx+ i 2))))
+          ((= nx 92) (res/Some (cons "\\" (fx+ i 2))))
+          ((= nx 47) (res/Some (cons "/" (fx+ i 2))))
+          ((= nx 110) (res/Some (cons "\n" (fx+ i 2))))
+          ((= nx 114) (res/Some (cons "\r" (fx+ i 2))))
+          ((= nx 116) (res/Some (cons "\t" (fx+ i 2))))
+          ((= nx 98) (res/Some (cons (bytes-byte 8) (fx+ i 2))))
+          ((= nx 102) (res/Some (cons (bytes-byte 12) (fx+ i 2))))
           ((= nx 117) (json-u-escape s i n))
           (t (res/None))))))
 
@@ -572,7 +571,7 @@
            (match (json-escape s i n)
              ((res/None) (res/None))
              ((res/Some e) (unescape-json-str s (cdr e) (cdr e) n (cons (car e) (cons (sub s start i) acc))))))
-          (t (unescape-json-str s start (+ i 1) n acc))))))
+          (t (unescape-json-str s start (fx+ i 1) n acc))))))
 
   ;; Read bounded signed base-10 integer (<= 15 digits, strict JSON terminator, no leading-zero abuse).
   (def- json-int-term? ((b i64)) -> bool
@@ -588,23 +587,23 @@
            ((and (>= b 48) (<= b 57))
             (if (and (= digits 1) (= acc 0))
               (res/None)
-              (parse-json-i64-loop s (+ i 1) n (+ (* acc 10) (- b 48)) (+ digits 1))))
+              (parse-json-i64-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) (fx+ digits 1))))
            ((and (> digits 0) (json-int-term? b)) (res/Some acc))
            (t (res/None)))))))
 
   (def- parse-json-i64-at ((s str) (i i64)) -> (res/Option i64)
     (let ((n (len s)))
       (if (and (< i n) (= (byte s i) 45))
-        (match (parse-json-i64-loop s (+ i 1) n 0 0)
+        (match (parse-json-i64-loop s (fx+ i 1) n 0 0)
           ((res/None) (res/None))
-          ((res/Some v) (res/Some (- 0 v))))
+          ((res/Some v) (res/Some (fx- 0 v))))
         (parse-json-i64-loop s i n 0 0))))
 
   ;; Extract top-level string field "k" from canonical JSON object emitted by mvc.stream.
   (def- jfield-str ((raw str) (key str)) -> (res/Option str)
     (let ((vpos (find-top-field raw key)))
       (if (and (>= vpos 0) (< vpos (len raw)) (= (byte raw vpos) 34))
-        (unescape-json-str raw (+ vpos 1) (+ vpos 1) (len raw) nil)
+        (unescape-json-str raw (fx+ vpos 1) (fx+ vpos 1) (len raw) nil)
         (res/None))))
 
   ;; Extract top-level i64 field "k" from canonical JSON object emitted by mvc.stream.
@@ -678,24 +677,24 @@
       ((>= i n) (bytes-concat (reverse acc)))
       ((= (byte s i) 38)
        (cond
-         ((and (<= (+ i 6) n) (equal (sub s i (+ i 6)) "&quot;"))
-          (unescape-html-loop s (+ i 6) n (cons "\"" acc)))
-         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&amp;"))
-          (unescape-html-loop s (+ i 5) n (cons "&" acc)))
-         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&lt;"))
-          (unescape-html-loop s (+ i 4) n (cons "<" acc)))
-         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "&gt;"))
-          (unescape-html-loop s (+ i 4) n (cons ">" acc)))
-         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "&#39;"))
-          (unescape-html-loop s (+ i 5) n (cons "'" acc)))
-         (t (unescape-html-loop s (+ i 1) n (cons "&" acc)))))
-      (t (unescape-html-loop s (+ i 1) n (cons (sub s i (+ i 1)) acc)))))
+         ((and (<= (fx+ i 6) n) (equal (sub s i (fx+ i 6)) "&quot;"))
+          (unescape-html-loop s (fx+ i 6) n (cons "\"" acc)))
+         ((and (<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "&amp;"))
+          (unescape-html-loop s (fx+ i 5) n (cons "&" acc)))
+         ((and (<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "&lt;"))
+          (unescape-html-loop s (fx+ i 4) n (cons "<" acc)))
+         ((and (<= (fx+ i 4) n) (equal (sub s i (fx+ i 4)) "&gt;"))
+          (unescape-html-loop s (fx+ i 4) n (cons ">" acc)))
+         ((and (<= (fx+ i 5) n) (equal (sub s i (fx+ i 5)) "&#39;"))
+          (unescape-html-loop s (fx+ i 5) n (cons "'" acc)))
+         (t (unescape-html-loop s (fx+ i 1) n (cons "&" acc)))))
+      (t (unescape-html-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))
 
   (def- strip-outer-json ((s str) (i i64) (n i64)) -> str
     (cond
       ((>= i n) "")
       ((= (byte s i) 123) (sub s i n))
-      (t (strip-outer-json s (+ i 1) n))))
+      (t (strip-outer-json s (fx+ i 1) n))))
 
   ;; Parse raw JSON object bytes into an AlienPicDelta without HTML unescaping.
   (def- parse-alienpic-delta-json ((raw str)) -> (res/Option AlienPicDelta)

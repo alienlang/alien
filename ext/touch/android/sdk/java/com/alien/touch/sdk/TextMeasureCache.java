@@ -30,8 +30,11 @@ final class TextMeasureCache {
     MeasuredSize get(int hash, int fontId, int sizeAndWeight, int width, int maxLines, String text) {
         int start = (hash & (BUCKETS - 1)) * WAYS;
         for (int i = start; i < start + WAYS; i++) {
-            if (hashes[i] == hash && fontIds[i] == fontId && sizesAndWeights[i] == sizeAndWeight
-                    && widths[i] == width && lines[i] == maxLines && text.equals(texts[i])) {
+            String cached = texts[i];
+            if (cached != null && hashes[i] == hash && fontIds[i] == fontId
+                    && sizesAndWeights[i] == sizeAndWeight
+                    && widths[i] == width && lines[i] == maxLines
+                    && (cached == text || text.equals(cached))) {
                 return sizes[i];
             }
         }

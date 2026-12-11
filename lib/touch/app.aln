@@ -371,7 +371,7 @@
 
   ;; AMEF bytes already staged this turn: the 16-byte header plus 8 + payload per record.
   (def- amef-staged-bytes ((acc (list cod/AmefRecord)) (n i64)) -> i64
-    (if (null acc) n (amef-staged-bytes (cdr acc) (+ n 8 (len (cod/amefrecord-payload (car acc)))))))
+    (if (null acc) n (amef-staged-bytes (cdr acc) (fx+ (fx+ n 8) (len (cod/amefrecord-payload (car acc)))))))
 
   ;; Register emitted effects into pending-async table (enforcing 256-slot cap and ID rollover).
   ;; Prepend each receipt to the reverse accumulator instead of copying prior receipts.
@@ -392,7 +392,7 @@
                           (match (cod/validate-eff-native-payload pay) ((res/Err e) e) ((res/Ok _) 0))
                           0))
              ;; One more record must fit the 256 KiB AMEF buffer (AM_SLAB_MAX effect_buf_bytes).
-             (overflow (> (+ (amef-staged-bytes acc (p/AM-AMEF-HDR-SIZE)) 8 (len pay)) 262144)))
+             (overflow (> (fx+ (fx+ (amef-staged-bytes acc (p/AM-AMEF-HDR-SIZE)) 8) (len pay)) 262144)))
         ;; Same precedence as am_runtime.c add_effect: kind admission, payload size and
         ;; AM_EFF_NATIVE framing (INVALID / UTF8) precede the id-rollover and slot caps, then the
         ;; UI_V1 pre-commit AMEF guard (AM_ERR_OOM) and am_amef_add's count and space caps.
@@ -407,7 +407,7 @@
           (t
            (let ((pend1 (if tracks-async (cons (cons async-evk next-id) pend) pend))
                  (rec (cod/make-amefrecord next-id k pay)))
-             (register-effects profile (cdr effs) pend1 (+ next-id 1) (cons rec acc))))))))
+             (register-effects profile (cdr effs) pend1 (fx+ next-id 1) (cons rec acc))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Event batch processing accumulator
@@ -620,7 +620,7 @@
                                                     (rec/mountednode-last-host-rev mn))))
                 (if (or (not (= (rec/mountednode-kind mn) (p/AM-VIEW-TEXT-FIELD)))
                         (= bound 0) (not (= bound hid))
-                        (<= rev 0) (>= rev (p/AM-ROLLOVER-LIMIT)) (not (= (mod rev 2) 0)) (<= rev last-hrev))
+                        (<= rev 0) (>= rev (p/AM-ROLLOVER-LIMIT)) (not (= (fxmod rev 2) 0)) (<= rev last-hrev))
                   (res/Ok acc)
                   (let* ((fid (rec/mountednode-field-id mn))
                          (hrevs1 (put-staged-host-rev (batchacc-host-revs acc) nid rev))
@@ -721,16 +721,16 @@
                (rx (if (< vp-w sl) vp-w sl))
                (ry (if (< vp-h st) vp-h st))
                (bot (if (> sb kb) sb kb))
-               (rw (p/am-clamp-i64 (- (- vp-w rx) sr) 0 (p/AM-Q4-COORD-MAX)))
-               (rh (p/am-clamp-i64 (- (- vp-h ry) bot) 0 (p/AM-Q4-COORD-MAX))))
+               (rw (p/am-clamp-i64 (fx- (fx- vp-w rx) sr) 0 (p/AM-Q4-COORD-MAX)))
+               (rh (p/am-clamp-i64 (fx- (fx- vp-h ry) bot) 0 (p/AM-Q4-COORD-MAX))))
           (vec rx ry rw rh))
-        (let ((rh (p/am-clamp-i64 (- (- vp-h st) sb) 0 (p/AM-Q4-COORD-MAX))))
+        (let ((rh (p/am-clamp-i64 (fx- (fx- vp-h st) sb) 0 (p/AM-Q4-COORD-MAX))))
           (vec 0 st vp-w rh)))))
 
   ;; Compute sheet height matching am_layout.c (using root-y and AM_SHEET_TOP_MARGIN_Q4 under UI_V1).
   (def- pres-entry-h ((profile i64) (pk i64) (vp-h i64) (root-y i64) (content-h i64)) -> i64
     (if (and (= profile (p/AM-PROFILE-UI-V1)) (= pk (p/AM-PRES-SHEET)))
-      (p/am-clamp-i64 (- (- vp-h root-y) (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
+      (p/am-clamp-i64 (fx- (fx- vp-h root-y) (p/AM-SHEET-TOP-MARGIN-Q4)) 0 (p/AM-Q4-COORD-MAX))
       content-h))
 
   ;; Every root of vt with the offered size it lays out in, main tree first.
@@ -825,7 +825,7 @@
                 ;; or already-consumed (kind, id) is rejected (R15 H-8).
                 (res/none-p (remove-async k id (appruntime-pending-async rt) nil)))
           (res/Err (p/AM-ERR-INVALID))
-          (let* ((tok (+ (appruntime-pending-token rt) 1))
+          (let* ((tok (fx+ (appruntime-pending-token rt) 1))
                  (pend1 (res/some-val (remove-async k id (appruntime-pending-async rt) nil)))
                  (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
                                            (appruntime-committed-frame-seq rt) nil)))
@@ -884,7 +884,7 @@
                                                      (appruntime-next-view-epoch rt))
          ((res/Err e) (res/Err e))
          ((res/Ok rout)
-          (let* ((tok (+ (appruntime-pending-token rt) 1))
+          (let* ((tok (fx+ (appruntime-pending-token rt) 1))
                  (nsnap (rec/reconcileoutput-snapshot rout))
                  (lrt0 (match (rec/treesnapshot-root nsnap)
                          ((res/None) nil)
@@ -977,7 +977,7 @@
                                                      eff-recs)))
                    ((res/Err e) (res/Err e))
                    ((res/Ok eff-bytes)
-                    (let* ((tok (+ (appruntime-pending-token rt) 1))
+                    (let* ((tok (fx+ (appruntime-pending-token rt) 1))
                            (nsnap (rec/reconcileoutput-snapshot rout))
                            (used-rst (rec/reconcileoutput-used-full-reset rout))
                            (sl0 (match (rec/treesnapshot-root nsnap)

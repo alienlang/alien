@@ -99,7 +99,7 @@
 
   ;; Encode signed 32-bit integer as 4-byte little-endian two's-complement string.
   (def- wr-i32 ((v i64)) -> str
-    (bytes-u32 (fxand (if (>= v 0) v (+ 4294967296 v)) 4294967295)))
+    (bytes-u32 (fxand (if (>= v 0) v (fx+ 4294967296 v)) 4294967295)))
 
   ;; Encode unsigned 64-bit integer as 8-byte little-endian string.
   (def- wr-u64 ((v i64)) -> str
@@ -110,9 +110,9 @@
   ;; Read unsigned 32-bit little-endian integer from buf starting at offset off.
   (def- rd-u32 ((buf str) (off i64)) -> i64
     (let ((b0 (byte buf off))
-          (b1 (byte buf (+ off 1)))
-          (b2 (byte buf (+ off 2)))
-          (b3 (byte buf (+ off 3))))
+          (b1 (byte buf (fx+ off 1)))
+          (b2 (byte buf (fx+ off 2)))
+          (b3 (byte buf (fx+ off 3))))
       (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
 
   ;; ---------------------------------------------------------------------------
@@ -123,20 +123,20 @@
   (def- repeat-byte-loop ((b i64) (n i64) (acc (list str))) -> str
     (if (<= n 0)
       (bytes-concat (reverse acc))
-      (repeat-byte-loop b (- n 1) (cons (bytes-byte b) acc))))
+      (repeat-byte-loop b (fx- n 1) (cons (bytes-byte b) acc))))
 
   ;; Right-pad str s with NUL bytes to reach exactly n bytes.
   (def- pad-zero ((s str) (n i64)) -> str
     (let ((slen (len s)))
       (if (>= slen n)
         s
-        (cat s (repeat-byte-loop 0 (- n slen) nil)))))
+        (cat s (repeat-byte-loop 0 (fx- n slen) nil)))))
 
   ;; XOR two equal-length byte strings into a new string.
   (def- xor-bytes-loop ((a str) (b str) (i i64) (n i64) (acc (list str))) -> str
     (if (>= i n)
       (bytes-concat (reverse acc))
-      (xor-bytes-loop a b (+ i 1) n
+      (xor-bytes-loop a b (fx+ i 1) n
                       (cons (bytes-byte (fxxor (byte a i) (byte b i))) acc))))
 
   ;; Compute HMAC-SHA256(key, msg) returning the raw 32-byte MAC (RFC 2104).
@@ -157,7 +157,7 @@
   (def- reload-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> i64
     (if (>= i n)
       diff
-      (reload-ct-eq-loop a b (+ i 1) n
+      (reload-ct-eq-loop a b (fx+ i 1) n
                          (fxor diff (fxxor (byte a i) (byte b i))))))
 
   ;; ---------------------------------------------------------------------------
@@ -204,7 +204,7 @@
       ((not (= (len key) (RELOAD-KEY-BYTES)))
        (ReloadErr (p/AM-ERR-INVALID) "key must be exactly 32 bytes"))
       ((or (< (len ambc) 80)
-           (> (len ambc) (- (RELOAD-PREBODY-MAX) 0)))
+           (> (len ambc) (fx- (RELOAD-PREBODY-MAX) 0)))
        (ReloadErr (p/AM-ERR-INVALID)
                   "ambc body out of 1..4 MiB bounds (minimum AMBC header+SHA256)"))
       ((< reload-seq 1)
@@ -228,7 +228,7 @@
          (res/Err (cons (p/AM-ERR-INVALID) "request too short for header")))
         (t
          (let* ((ambc-len (rd-u32 req 24))
-                (want-total (+ hdr-size ambc-len)))
+                (want-total (fx+ hdr-size ambc-len)))
            (cond
              ((or (< ambc-len 80) (> ambc-len (RELOAD-PREBODY-MAX)))
               (res/Err (cons (p/AM-ERR-INVALID) "ambc_len out of range 80..4MiB")))
