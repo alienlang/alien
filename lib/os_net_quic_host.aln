@@ -335,7 +335,10 @@
                                (cond
                                  ((qv1/quicstreamstate-reset qst)
                                   (fail-scrub qport c-rx (abi/net-err-reset)))
-                                 ((not (qv1/quicstreamstate-has-final qst))
+                                 ((or (not (qv1/quicstreamstate-has-final qst))
+                                      (not (fx= (qv1/quicstreamstate-rx-recvd qst)
+                                                (qv1/quicstreamstate-final-size qst)))
+                                      (not (null (qv1/quicstreamstate-rx-ooo qst))))
                                   (fail-scrub qport c-rx (abi/net-err-proto)))
                                  (t
                                   (let ((rx-buf (qv1/quicstreamstate-rx-buf qst)))
