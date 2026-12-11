@@ -39,6 +39,25 @@
 #include <time.h>
 #include <unistd.h>
 
+extern int32_t alien_lib_init(void);
+extern int32_t alien_lib_thread_detach(void);
+extern int32_t alien_lib_shutdown(void);
+extern const char *alien_last_error(void);
+extern int64_t adm_profile_level(void);
+extern int64_t adm_serve_loop(void *ctx);
+extern int64_t alien_ext_bytes_register(const void *base, size_t len, uint64_t owner_tag, uint32_t unmap_mode, uint64_t res_id);
+extern int32_t alien_ext_bytes_unpin(int64_t slot_tok);
+extern int32_t alien_ext_bytes_revoke(int64_t slot_tok);
+extern int32_t alien_ext_bytes_va_reserve(uint64_t byte_len, uint64_t *out_res_id);
+extern int32_t alien_ext_bytes_va_release(uint64_t res_id);
+extern int64_t adm_open_r1(void);
+extern int64_t adm_close_r1(int64_t h);
+__attribute__((weak)) int64_t adm_vec_bind_incarnation_r1(int64_t h, int64_t inc_id);
+__attribute__((weak)) int64_t adm_vec_reopen_ext_r1(int64_t h, const void *meta_ptr, int64_t meta_len,
+                                                    int64_t slot_tok, void *dst_ptr, int64_t cap);
+
+static bool find_single_ed_dir(const char *name_dir, char *out, size_t cap);
+
 static int g_checks = 0;
 static int g_fails = 0;
 
@@ -435,6 +454,70 @@ static void run_direct_shell_test(const AdmConfig *cfg) {
           "direct shell fails closed with ADM_ERR_LOCKED on non-owner get/close/destroy");
     CHECK(adm_db_get_pk(ddb, 1, 42, resp, 262144u, &dlen) == ADM_OK && dlen > 7u,
           "direct handle remains intact on owner thread after rejected non-owner close");
+
+    /* When running on profile_full (level == 3), test direct-mode R1 FFI owner binding, short-cap, null-dst,
+     * and cross-handle slot_tok rejection with explicit slot_tok liveness assertions (Opus M4; Sol #1, #15). */
+    if (adm_db_profile_level(dsh) >= 3 && adm_vec_reopen_ext_r1 != NULL && adm_vec_bind_incarnation_r1 != NULL) {
+        int64_t h_a = adm_open_r1();
+        int64_t h_b = adm_open_r1();
+        CHECK(h_a > 0 && h_b > 0 && h_a != h_b, "direct-p2vec: open two live R1 handles on same TC");
+        CHECK(adm_vec_bind_incarnation_r1(h_a, 999999) == 0 &&
+                  adm_vec_bind_incarnation_r1(h_b, 888888) == 0,
+              "direct-p2vec: bind distinct incarnation tags to h_a and h_b");
+        /* Re-binding h_a to a different incarnation tag must fail closed! */
+        CHECK(adm_vec_bind_incarnation_r1(h_a, 777777) == ADM_ABI_ERR_BAD_HANDLE,
+              "direct-p2vec: re-binding incarnation tag to different value rejected");
+
+        uint8_t dummy_admh[92];
+        memset(dummy_admh, 0, sizeof(dummy_admh));
+        memcpy(dummy_admh, "ADMH", 4u);
+        adm_put_le32(dummy_admh + 4u, 1u);
+        adm_put_le32(dummy_admh + 8u, 1u);
+        adm_put_le32(dummy_admh + 12u, 1u);
+        adm_put_le32(dummy_admh + 16u, 4u);
+        adm_put_le32(dummy_admh + 24u, 16u);
+        adm_put_le32(dummy_admh + 28u, 100u);
+        adm_put_le32(dummy_admh + 32u, 0xFFFFFFFFu);
+        adm_put_le32(dummy_admh + 36u, 0xFFFFFFFFu);
+        adm_put_le32(dummy_admh + 48u, 80u);
+        adm_put_le32(dummy_admh + 52u, 80u);
+        adm_put_le32(dummy_admh + 56u, 88u);
+        adm_put_le32(dummy_admh + 60u, 88u);
+        adm_put_le32(dummy_admh + 88u, adm_crc32c(dummy_admh, 88u));
+
+        int64_t tok = alien_ext_bytes_register(dummy_admh, sizeof(dummy_admh), 999999u, 0u, 0u);
+        CHECK(tok > 0, "direct-p2vec: register test ext-bytes slot_tok");
+
+        uint8_t meta[64];
+        memset(meta, 0, sizeof(meta));
+        adm_put_le64(meta + 0u, 999999u);
+        adm_put_le64(meta + 8u, 55u);
+        adm_put_le64(meta + 16u, 1u);
+        adm_put_le64(meta + 24u, 4194304u);
+        adm_put_le32(meta + 32u, 1u);
+        const char *imp = "vec-import-99-55";
+        memcpy(meta + 36u, imp, strlen(imp));
+        size_t mlen = 36u + strlen(imp);
+
+        uint8_t ack[512];
+        /* Short ack buffer (< 512) -> ADM_ABI_ERR_RANGE (-4), handle & slot_tok stay live! */
+        CHECK(adm_vec_reopen_ext_r1(h_a, meta, (int64_t)mlen, tok, ack, 256) == ADM_ABI_ERR_RANGE,
+              "direct-p2vec: short cap (<512) returns ADM_ABI_ERR_RANGE before take/wrap");
+        /* Null dst -> ADM_ABI_ERR_SPAN (-2), handle & slot_tok stay live! */
+        CHECK(adm_vec_reopen_ext_r1(h_a, meta, (int64_t)mlen, tok, NULL, 512) == ADM_ABI_ERR_SPAN,
+              "direct-p2vec: null dst returns ADM_ABI_ERR_SPAN before take/wrap");
+        /* Cross-handle owner rejection (h_a meta/tok passed to h_b) -> ADM_ABI_ERR_BAD_HANDLE (-1)! */
+        CHECK(adm_vec_reopen_ext_r1(h_b, meta, (int64_t)mlen, tok, ack, 512) == ADM_ABI_ERR_BAD_HANDLE,
+              "direct-p2vec: cross-handle owner mismatch rejected with ADM_ABI_ERR_BAD_HANDLE");
+        /* Even on matching h_a, missing trusted host one-use pending bind -> ADM_ABI_ERR_BAD_HANDLE (-1)! */
+        CHECK(adm_vec_reopen_ext_r1(h_a, meta, (int64_t)mlen, tok, ack, 512) == ADM_ABI_ERR_BAD_HANDLE,
+              "direct-p2vec: missing trusted pending bind on h_a rejected with ADM_ABI_ERR_BAD_HANDLE");
+        /* Verify both handles remain IDLE and slot_tok is still live (unpin + revoke == 0)! */
+        CHECK(adm_close_r1(h_a) == 0 && adm_close_r1(h_b) == 0,
+              "direct-p2vec: both handles remained clean IDLE and closed cleanly");
+        CHECK(alien_ext_bytes_unpin(tok) == 0 && alien_ext_bytes_revoke(tok) == 0,
+              "direct-p2vec: slot_tok remained live and revocable cleanly after all rejected calls");
+    }
 
     /* Reentrant self-close inside durability-loss callback must return ADM_ERR_LOCKED without deadlock/UAF. */
     struct SelfCloseCbCtx scctx = { ddb, 0, 0 };
@@ -2003,6 +2086,61 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
                            out_pt, sizeof(out_pt), &out_pt_n) == ADM_ERR_AUTH_FAILED,
           "seal: tampered sync ciphertext rejected with ADM_ERR_AUTH_FAILED");
 
+    /* 3b. Sealed-handle vector guards (Opus M4): COPY_ON_MUTABLE rejected BEFORE vec_staging/ creation,
+     *     adm_db_vec_export_file rejected unconditionally, INPLACE_IMMUTABLE permitted without creating vec_staging/. */
+    if (adm_db_profile_level(sh) >= 3) {
+        char s_enc[256], s_ndir[512], s_eddir[800], s_stg[900];
+        CHECK(adm_encode_name("sealed_c_db", s_enc, sizeof(s_enc)) == ADM_OK, "seal-vec: encode name");
+        snprintf(s_ndir, sizeof(s_ndir), "%s/%s", root_dir, s_enc);
+        CHECK(find_single_ed_dir(s_ndir, s_eddir, sizeof(s_eddir)), "seal-vec: find edition dir");
+        snprintf(s_stg, sizeof(s_stg), "%s/vec_staging", s_eddir);
+
+        /* Write a canonical empty 92-byte ADMH v1 file outside root_dir. */
+        char ext_admh[512], ext_out[512];
+        snprintf(ext_admh, sizeof(ext_admh), "/tmp/adm_seal_vec_%lu.admh", (unsigned long)getpid());
+        snprintf(ext_out, sizeof(ext_out), "/tmp/adm_seal_vec_out_%lu.admh", (unsigned long)getpid());
+        uint8_t emp92[92];
+        memset(emp92, 0, sizeof(emp92));
+        memcpy(emp92, "ADMH", 4u);
+        adm_put_le32(emp92 + 4u, 1u);
+        adm_put_le32(emp92 + 8u, 1u);
+        adm_put_le32(emp92 + 12u, 1u);
+        adm_put_le32(emp92 + 16u, 4u);
+        adm_put_le32(emp92 + 24u, 16u);
+        adm_put_le32(emp92 + 28u, 100u);
+        adm_put_le32(emp92 + 32u, 0xFFFFFFFFu);
+        adm_put_le32(emp92 + 36u, 0xFFFFFFFFu);
+        adm_put_le32(emp92 + 48u, 80u);
+        adm_put_le32(emp92 + 52u, 80u);
+        adm_put_le32(emp92 + 56u, 88u);
+        adm_put_le32(emp92 + 60u, 88u);
+        adm_put_le32(emp92 + 88u, adm_crc32c(emp92, 88u));
+        FILE *sfp = fopen(ext_admh, "wb");
+        CHECK(sfp != NULL && fwrite(emp92, 1u, sizeof(emp92), sfp) == sizeof(emp92) && fclose(sfp) == 0,
+              "seal-vec: write canonical empty ADMH v1 fixture");
+
+        struct stat st_s;
+        CHECK(stat(s_stg, &st_s) != 0 && errno == ENOENT, "seal-vec: vec_staging absent before test");
+        int64_t slc = -1, ssc = -1;
+        CHECK(adm_db_vec_reopen_file(db, 50, 1, ext_admh, 4194304u, ADM_VEC_IMPORT_COPY_ON_MUTABLE,
+                                     &slc, &ssc) == ADM_ERR_BAD_ARG,
+              "seal-vec: COPY_ON_MUTABLE rejected on sealed handle with ADM_ERR_BAD_ARG");
+        CHECK(stat(s_stg, &st_s) != 0 && errno == ENOENT,
+              "seal-vec: vec_staging/ NOT created when COPY_ON_MUTABLE rejected on sealed handle");
+        CHECK(adm_db_vec_export_file(db, 50, ext_out) == ADM_ERR_BAD_ARG,
+              "seal-vec: adm_db_vec_export_file rejected unconditionally on sealed handle");
+        CHECK(stat(ext_out, &st_s) != 0 && errno == ENOENT,
+              "seal-vec: rejected export created no plaintext file");
+        CHECK(adm_db_vec_reopen_file(db, 50, 1, ext_admh, 4194304u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,
+                                     &slc, &ssc) == ADM_OK && slc == 0 && ssc == 0,
+              "seal-vec: INPLACE_IMMUTABLE succeeds on sealed handle");
+        CHECK(stat(s_stg, &st_s) != 0 && errno == ENOENT,
+              "seal-vec: INPLACE_IMMUTABLE created no vec_staging/ dir");
+        CHECK(adm_db_vec_drop(db, 50) == ADM_OK, "seal-vec: drop on sealed handle ok");
+        (void)unlink(ext_admh);
+        (void)unlink(ext_out);
+    }
+
     CHECK(adm_db_close(db) == ADM_OK, "seal: close db1");
     db = NULL;
 
@@ -2481,6 +2619,148 @@ static bool vec_search_top1(AdmDbHandle *db, int64_t sid, double q0, double q1,
     return ok;
 }
 
+/* Barrier-controlled concurrent reopen vs raw act=27 short-buffer race harness (Opus M4; Sol #15). */
+struct P2VecRaceCtx {
+    AdmDbHandle *db;
+    const char *path;
+    const uint8_t *raw27;
+    size_t raw27_len;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int ready;
+    int go;
+    int32_t rc_reopen;
+    int32_t rc_raw;
+};
+
+static void *p2vec_race_reopen_fn(void *arg) {
+    struct P2VecRaceCtx *c = (struct P2VecRaceCtx *)arg;
+    pthread_mutex_lock(&c->mu);
+    c->ready++;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->go) pthread_cond_wait(&c->cv, &c->mu);
+    pthread_mutex_unlock(&c->mu);
+    int64_t lc = 0, sc = 0;
+    c->rc_reopen = adm_db_vec_reopen_file(c->db, 12, 1, c->path, 4194304u,
+                                          ADM_VEC_IMPORT_INPLACE_IMMUTABLE, &lc, &sc);
+    return NULL;
+}
+
+static void *p2vec_race_raw27_fn(void *arg) {
+    struct P2VecRaceCtx *c = (struct P2VecRaceCtx *)arg;
+    pthread_mutex_lock(&c->mu);
+    c->ready++;
+    pthread_cond_broadcast(&c->cv);
+    while (!c->go) pthread_cond_wait(&c->cv, &c->mu);
+    pthread_mutex_unlock(&c->mu);
+    uint8_t tiny[8];
+    size_t out_n = 0u;
+    c->rc_raw = adm_db_exec_raw(c->db, c->raw27, c->raw27_len, tiny, sizeof(tiny), &out_n);
+    return NULL;
+}
+
+/* Child-process serve-loop fallback test (Sol #7) + heap-fallback aggregate budget test (Sol #4).
+ * Runs in a fresh pre-init child process before parent adm_shell_create so alien_lib_init is clean. */
+static void run_p2vec_serve_loop_child(const char *tmpdir) {
+    char sdir[640], sroot[700];
+    snprintf(sdir, sizeof(sdir), "%s/srv_vec", tmpdir);
+    snprintf(sroot, sizeof(sroot), "%s/AlienDB-Mobile-v1", sdir);
+    CHECK(mkdir(sdir, 0700) == 0, "p2vec-srv: mkdir");
+
+    AdmConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.root_dir = sroot;
+    cfg.container_dir = sdir;
+    cfg.process_budget_bytes = UINT64_C(64) * 1024u * 1024u;
+
+    AdmEngineOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.lib_init = alien_lib_init;
+    ops.thread_detach = alien_lib_thread_detach;
+    ops.lib_shutdown = alien_lib_shutdown;
+    ops.last_error = alien_last_error;
+    ops.profile_level = adm_profile_level;
+    ops.serve_loop = adm_serve_loop;
+
+    AdmShell *sh = NULL;
+    CHECK(adm_shell_create_with_ops(&cfg, &ops, &sh) == ADM_OK && sh != NULL,
+          "p2vec-srv: adm_shell_create_with_ops(adm_serve_loop) ok");
+    adm_shell_store(sh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+    uint8_t salt[8] = {5, 6, 7, 8, 1, 2, 3, 4};
+    build_create_3col_table(&msg, "items", salt);
+    CHECK(adm_db_create(sh, "srv_vec_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "p2vec-srv: create db");
+
+    AdmDbHandle *db = NULL;
+    int32_t w = 0, d = 0;
+    CHECK(adm_db_open(sh, "srv_vec_db", 1, &db, &w, &d) == ADM_OK && db != NULL,
+          "p2vec-srv: open db on serve-loop shell");
+
+    /* Insert 2 rows, build sidecar sid=2, export via serve-loop adm_db_vec_export_file, then reopen as sid=3! */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 2u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 10);
+        mv_list(&body, 3u); mv_int(&body, 10); mv_str(&body, "alpha"); mv_int(&body, 1);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 20);
+        mv_list(&body, 3u); mv_int(&body, 20); mv_str(&body, "beta"); mv_int(&body, 2);
+    mv_int(&body, INT64_C(64) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK, "p2vec-srv: write 2 rows");
+
+    MvCur cur;
+    body.len = 0u; mv_list(&body, 6u);
+    mv_int(&body, 20); mv_int(&body, 2); mv_int(&body, 2); mv_int(&body, 4);
+    mv_int(&body, INT64_C(4) * 1024 * 1024); mv_int(&body, 1);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec-srv: register vec sid=2");
+    body.len = 0u; mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 10);
+    mv_list(&body, 4u); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 1); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec-srv: vec-put pk=10");
+    body.len = 0u; mv_list(&body, 6u);
+    mv_int(&body, 21); mv_int(&body, 2); mv_int(&body, 20);
+    mv_list(&body, 4u); mv_real(&body, 0.0); mv_real(&body, 1.0); mv_real(&body, 0.0); mv_real(&body, 0.0);
+    mv_int(&body, 2); mv_int(&body, 0);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec-srv: vec-put pk=20");
+    body.len = 0u; mv_list(&body, 2u); mv_int(&body, 23); mv_int(&body, 2);
+    CHECK(exec_ok(db, 70u, &body, resp, 262144u, &rlen, &cur), "p2vec-srv: promote delta");
+
+    char srv_exp[700];
+    snprintf(srv_exp, sizeof(srv_exp), "%s/srv_out.admh", sdir);
+    CHECK(adm_db_vec_export_file(db, 2, srv_exp) == ADM_OK,
+          "p2vec-srv: serve-loop adm_db_vec_export_file succeeds");
+
+    int64_t lc = 0, sc = 0;
+    CHECK(adm_db_vec_reopen_file(db, 3, 77, srv_exp, 4194304u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,
+                                 &lc, &sc) == ADM_OK && lc == 2 && sc == 1,
+          "p2vec-srv: serve-loop heap fallback reopen succeeds with bound tid=77");
+    int64_t top1 = 0;
+    CHECK(vec_search_top1(db, 3, 0.95, 0.05, resp, 262144u, &top1) && top1 == 10,
+          "p2vec-srv: serve-loop search returns pk=10");
+    uint32_t rsh = 0u;
+    uint64_t rlv = 0u;
+    CHECK(adm_db_vec_rebuild(db, 3, &rsh, &rlv) == ADM_OK && rsh == 1u && rlv == 2u,
+          "p2vec-srv: serve-loop adm_db_vec_rebuild succeeds");
+    CHECK(adm_db_vec_drop(db, 3) == ADM_OK, "p2vec-srv: serve-loop adm_db_vec_drop succeeds");
+    CHECK(adm_db_close(db) == ADM_OK, "p2vec-srv: close db");
+    CHECK(adm_shell_reserved_bytes(sh) == 0u, "p2vec-srv: 0 leaked reserved bytes after close");
+    CHECK(adm_db_destroy(sh, "srv_vec_db") == ADM_OK, "p2vec-srv: destroy db");
+    CHECK(adm_shell_destroy(sh) == ADM_OK, "p2vec-srv: destroy shell");
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
 static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const char *tmpdir) {
     uint8_t *resp = (uint8_t *)malloc(262144u);
     size_t rlen = 0u;
@@ -2724,6 +3004,104 @@ static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const ch
         if (tpfd >= 0) close(tpfd);
     }
 
+    /* 4b. Export temp-name aliasing regression (Sol #8): request exact next .adm_vec_exp_<pid>_<seq>.tmp as leaf! */
+    {
+        int epfd2 = open(ext_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        CHECK(epfd2 >= 0, "p2vec: open ext_dir for temp-name alias check");
+        if (epfd2 >= 0) {
+            /* Probe several consecutive candidate seq numbers as destination leaves to ensure no aliasing. */
+            unsigned long mypid = (unsigned long)getpid();
+            for (unsigned long s = 1u; s <= 12u; s++) {
+                char alias_leaf[128];
+                snprintf(alias_leaf, sizeof(alias_leaf), ".adm_vec_exp_%lu_%lu.tmp", mypid, s);
+                CHECK(adm_store_vec_export_commit(epfd2, alias_leaf, (const uint8_t *)"ALIASOK!", 8u) == ADM_OK,
+                      "p2vec: export commit succeeds cleanly even when leaf matches temp pattern");
+                char full_a[700];
+                snprintf(full_a, sizeof(full_a), "%s/%s", ext_dir, alias_leaf);
+                char chk_b[16] = {0};
+                FILE *afp = fopen(full_a, "rb");
+                CHECK(afp != NULL && fread(chk_b, 1u, 8u, afp) == 8u && fclose(afp) == 0 &&
+                          memcmp(chk_b, "ALIASOK!", 8u) == 0,
+                      "p2vec: temp-pattern destination contains exact committed bytes");
+                (void)unlink(full_a);
+            }
+            close(epfd2);
+        }
+    }
+
+    /* 4c. Staging directory fsync failure cleanup (Sol #17): inject ADM_FAULT_DIR_FLUSH on vec_staging -> ADM_ERR_IO! */
+    {
+        adm_shell_store(sh)->faults.fail_op = ADM_FAULT_DIR_FLUSH;
+        adm_shell_store(sh)->faults.fail_match_name = "vec_staging";
+        adm_shell_store(sh)->faults.fail_countdown = 0;
+        adm_shell_store(sh)->faults.fail_once = true;
+        CHECK(adm_db_vec_reopen_file(db, 14, 1, exp_path, 4194304u, ADM_VEC_IMPORT_COPY_ON_MUTABLE,
+                                     &live_c, &shard_c) == ADM_ERR_IO,
+              "p2vec: staging dir fsync failure aborts with ADM_ERR_IO");
+        adm_shell_store(sh)->faults.fail_op = ADM_FAULT_NONE;
+        adm_shell_store(sh)->faults.fail_match_name = NULL;
+    }
+
+    /* 4d. Missing-SID rebuild returns ADM_ERR_NOT_FOUND (Sol #14), and barrier-controlled concurrent
+     *     adm_db_vec_reopen_file vs raw act=27 short-buffer race leaks 0 mapped slots (Opus M4; Sol #15)! */
+    CHECK(adm_db_vec_rebuild(db, 999, &reb_sh, &reb_live) == ADM_ERR_NOT_FOUND,
+          "p2vec: missing-sid adm_db_vec_rebuild returns ADM_ERR_NOT_FOUND");
+    {
+        Buf b27, m27;
+        buf_init(&b27, 64u);
+        buf_init(&m27, 64u);
+        mv_list(&b27, 2u);
+        mv_int(&b27, 27);
+        mv_int(&b27, 12);
+        finish_admq(&m27, 70u, &b27);
+        uint32_t m_pre_race = adm_db_mapped_segment_count(db);
+        for (int iter = 0; iter < 6; iter++) {
+            struct P2VecRaceCtx rctx;
+            memset(&rctx, 0, sizeof(rctx));
+            rctx.db = db;
+            rctx.path = exp_path;
+            rctx.raw27 = m27.data;
+            rctx.raw27_len = m27.len;
+            pthread_mutex_init(&rctx.mu, NULL);
+            pthread_cond_init(&rctx.cv, NULL);
+            pthread_t t_a, t_b;
+            CHECK(pthread_create(&t_a, NULL, p2vec_race_reopen_fn, &rctx) == 0 &&
+                      pthread_create(&t_b, NULL, p2vec_race_raw27_fn, &rctx) == 0,
+                  "p2vec: spawn barrier race threads");
+            pthread_mutex_lock(&rctx.mu);
+            while (rctx.ready < 2) pthread_cond_wait(&rctx.cv, &rctx.mu);
+            rctx.go = 1;
+            pthread_cond_broadcast(&rctx.cv);
+            pthread_mutex_unlock(&rctx.mu);
+            pthread_join(t_a, NULL);
+            pthread_join(t_b, NULL);
+            pthread_cond_destroy(&rctx.cv);
+            pthread_mutex_destroy(&rctx.mu);
+            /* Either reopen won op_mu first (rc_reopen == ADM_OK, rc_raw == ADM_ERR_BAD_ARG blocked by
+             * op_mu guard), OR raw act=27 won first with short buf (rc_raw == ADM_ERR_CAPACITY_EXCEEDED
+             * leaving slot PENDING -> rc_reopen == ADM_ERR_LOCKED with 0 leaked mappings)! */
+            if (rctx.rc_raw == ADM_ERR_CAPACITY_EXCEEDED) {
+                size_t dlen2 = 0u;
+                (void)adm_db_read_response(db, resp, 262144u, &dlen2);
+            }
+            CHECK((rctx.rc_reopen == ADM_OK && rctx.rc_raw == ADM_ERR_BAD_ARG) ||
+                      (rctx.rc_raw == ADM_ERR_CAPACITY_EXCEEDED &&
+                       (rctx.rc_reopen == ADM_ERR_LOCKED || rctx.rc_reopen == ADM_OK)),
+                  "p2vec-race: concurrent reopen and short-buf act=27 cleanly serialized");
+            if (rctx.rc_reopen == ADM_OK) {
+                CHECK(adm_db_mapped_segment_count(db) == m_pre_race + 1u,
+                      "p2vec-race: mapped count exact after concurrent reopen");
+                CHECK(adm_db_vec_drop(db, 12) == ADM_OK && adm_db_mapped_segment_count(db) == m_pre_race,
+                      "p2vec-race: drop cleanly revoked mapping with 0 leaks");
+            } else {
+                CHECK(adm_db_mapped_segment_count(db) == m_pre_race,
+                      "p2vec-race: pending-rejected reopen leaked 0 mapped slots");
+            }
+        }
+        buf_free(&b27);
+        buf_free(&m27);
+    }
+
     /* 5. Close DB, plant crash orphan inside vec_staging/, verify writable reopen sweeps ONLY vec_staging/! */
     CHECK(adm_db_close(db) == ADM_OK, "p2vec: close writable db");
     char stg_dir[900], orphan_file[960];
@@ -2744,6 +3122,8 @@ static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const ch
     CHECK(adm_db_vec_reopen_file(db_ro, 7, 1, exp_path, 4194304u, ADM_VEC_IMPORT_INPLACE_IMMUTABLE,
                                  &live_c, &shard_c) == ADM_OK && live_c == 2 && shard_c == 1,
           "p2vec: INPLACE_IMMUTABLE succeeds on read-only handle");
+    CHECK(adm_db_vec_rebuild(db_ro, 7, &reb_sh, &reb_live) == ADM_ERR_BAD_ARG,
+          "p2vec: adm_db_vec_rebuild on read-only handle returns ADM_ERR_BAD_ARG (Sol #14)");
     CHECK(vec_search_top1(db_ro, 7, 0.95, 0.05, resp, 262144u, &top1) && top1 == 10,
           "p2vec: OP-VECTOR-SEARCH succeeds on read-only handle");
     CHECK(adm_db_vec_drop(db_ro, 7) == ADM_OK, "p2vec: drop succeeds on read-only handle");
@@ -2768,7 +3148,20 @@ static void run_r2_p2_vector_host_tests(AdmShell *sh, const char *root, const ch
     CHECK(adm_db_mapped_segment_count(db_hm) == 0u, "p2vec: mmap_override=2 holds 0 mapped segments");
     CHECK(vec_search_top1(db_hm, 8, 0.05, 0.95, resp, 262144u, &top1) && top1 == 20,
           "p2vec: search on heap-attachment fallback returns pk=20");
+    /* Verify heap-fallback aggregate budget releases cleanly on drop and close (Sol #4). */
+    uint64_t res_with_heap = adm_shell_reserved_bytes(sh);
+    CHECK(adm_db_vec_drop(db_hm, 8) == ADM_OK, "p2vec: drop heap-fallback sid=8");
+    CHECK(adm_shell_reserved_bytes(sh) < res_with_heap,
+          "p2vec: heap-fallback reserved bytes released on drop (Sol #4)");
     CHECK(adm_db_close(db_hm) == ADM_OK, "p2vec: close heap-fallback db");
+
+    /* 8. Explicit [SKIP] reporting for platform-only live device checks (Opus M4). */
+#if !defined(__ANDROID__)
+    printf("[SKIP] p2vec Android getFilesDir() live device check: non-Android host\n");
+#endif
+#if !defined(__APPLE__)
+    printf("[SKIP] p2vec iOS Simulator Documents & case-insensitive APFS check: non-Apple host\n");
+#endif
 
     CHECK(adm_db_destroy(sh, "p2_vec_db") == ADM_OK, "p2vec: destroy p2_vec_db (incl vec_staging)");
     free(resp);
@@ -2831,16 +3224,32 @@ int main(int argc, char **argv) {
     cfg.root_dir = root;
     cfg.container_dir = tmpdir;
 
-    /* Test adm_shell_create_direct in a fresh pre-init child process (alien_lib_shutdown is one-shot per process). */
+    /* Test adm_shell_create_direct and serve-loop vector fallback in fresh pre-init child processes
+     * (alien_lib_shutdown is one-shot per process). */
     if (!keep_root) {
         pid_t dpid = fork();
         if (dpid == 0) {
+            g_fails = 0;
+            g_checks = 0;
             run_direct_shell_test(&cfg);
             _exit((g_fails == 0) ? 0 : 1);
         }
         int dwst = 0;
         CHECK(dpid > 0 && waitpid(dpid, &dwst, 0) == dpid && WIFEXITED(dwst) && WEXITSTATUS(dwst) == 0,
               "direct R1 shell child suite passed");
+
+        if (adm_profile_level() >= 3) {
+            pid_t spid = fork();
+            if (spid == 0) {
+                g_fails = 0;
+                g_checks = 0;
+                run_p2vec_serve_loop_child(tmpdir);
+                _exit((g_fails == 0) ? 0 : 1);
+            }
+            int swst = 0;
+            CHECK(spid > 0 && waitpid(spid, &swst, 0) == spid && WIFEXITED(swst) && WEXITSTATUS(swst) == 0,
+                  "p2vec: serve-loop shell heap fallback child suite passed (Sol #7)");
+        }
     }
 
     AdmShell *sh = NULL;
