@@ -2888,3 +2888,90 @@
 ;; Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`.
 (def xa-air-ra-build-intervals (mfn order live-in live-out)
   (xa-air-ra-build-intervals-core mfn order live-in live-out nil))
+
+;; Active positions of ascending ranges `rs` within [from-s, lim], ignoring cold-tail positions past `lim` for hot values.
+(def- xa-air-ra-ranges-len-lim (rs (from-s i64) (lim i64) (acc i64)) -> i64
+  (if (null rs)
+    acc
+    (let* ((r (car rs))
+           (lo0 (car r))
+           (hi0 (cdr r)))
+      (cond
+        ((fx> lo0 lim) acc)
+        ((fx< hi0 from-s) (xa-air-ra-ranges-len-lim (cdr rs) from-s lim acc))
+        (t
+         (let ((lo (if (fx< lo0 from-s) from-s lo0))
+               (hi (if (fx> hi0 lim) lim hi0)))
+           (xa-air-ra-ranges-len-lim (cdr rs) from-s lim (fx+ acc (fx+ (fx- hi lo) 1)))))))))
+
+;; Hot active register-time of `rs` from `from-s` onward: clamps at `hot-end` for hot intervals, full length for cold ones.
+(def xa-air-ra-ranges-len-hot (rs (from-s i64) (hot-end i64)) -> i64
+  (if (and (fx>= hot-end 0) (fx<= from-s hot-end))
+    (xa-air-ra-ranges-len-lim rs from-s hot-end 0)
+    (xa-air-ra-ranges-len-from rs from-s 0)))
+
+;; Collects all unexpired occupancy records in `occ` whose live ranges intersect `rs`.
+(def xa-air-ra-lx-conflicts (occ rs (s i64) acc)
+  (cond
+    ((null occ) acc)
+    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
+     (xa-air-ra-lx-conflicts (cdr occ) rs s (cons (car occ) acc)))
+    (t (xa-air-ra-lx-conflicts (cdr occ) rs s acc))))
+
+;; Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`.
+(def- xa-air-ra-evict-many-loop (occ rs (s i64) (hot-end i64) weight-m (wsum i64) (lsum i64) (mend i64))
+  (cond
+    ((null occ) (vec wsum lsum mend))
+    ((and (fx>= (car (car occ)) s) (xa-air-ra-ranges-meet-p (car (cdr (car occ))) rs))
+     (let* ((ent (car occ))
+            (other (cdr (cdr ent)))
+            (w (xa-air-ra-iv-weight (vec-ref other 0) weight-m))
+            (rl (xa-air-ra-ranges-len-hot (car (cdr ent)) s hot-end)))
+       (xa-air-ra-evict-many-loop (cdr occ) rs s hot-end weight-m (fx+ wsum w) (fx+ lsum rl)
+         (xa-air-ra-max2 mend (car ent)))))
+    (t (xa-air-ra-evict-many-loop (cdr occ) rs s hot-end weight-m wsum lsum mend))))
+
+;; Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil.
+(def xa-air-ra-evict-many (occ rs (s i64) (hot-end i64) (iv-d i64) (iv-w i64) weight-m)
+  (let* ((sm (xa-air-ra-evict-many-loop occ rs s hot-end weight-m 0 0 -1))
+         (ws (vec-ref sm 0))
+         (ow (xa-air-ra-density-len ws (vec-ref sm 1))))
+    (if (and (fx< ws iv-w) (fx< ow iv-d)) (cons ow (vec-ref sm 2)) nil)))
+
+;; Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`.
+(def- xa-air-ra-lx-find-evict-rest (ent i cands active rs s cm hot-end iv-len iv-d iv-w weight-m best best-w best-end)
+  (let ((sc (if (eq ent 'many) (xa-air-ra-evict-many (vec-ref active i) rs s hot-end iv-d iv-w weight-m) nil)))
+    (if (and (not (null sc)) (or (fx< best 0) (fx< (car sc) best-w) (and (fx= (car sc) best-w) (fx> (cdr sc) best-end))))
+      (xa-air-ra-lx-find-evict (cdr cands) active rs s cm hot-end iv-len iv-d iv-w weight-m i (car sc) (cdr sc))
+      (xa-air-ra-lx-find-evict (cdr cands) active rs s cm hot-end iv-len iv-d iv-w weight-m best best-w best-end))))
+
+;; Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`.
+(def xa-air-ra-lx-evict-drop (confs loc-map occ spills)
+  (if (null confs)
+    (vec loc-map occ spills)
+    (let* ((ent (car confs))
+           (other (cdr (cdr ent))))
+      (xa-air-ra-lx-evict-drop (cdr confs) (del loc-map (vec-ref other 0))
+        (xa-air-ra-occ-drop occ ent nil) (cons other spills)))))
+
+;; Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
+;; register (zero new callee saves); returns `(list fi ent r)` or nil.
+(def xa-air-ra-lx-reloc-fixed ((fi i64) rs (s i64) cx active pm (used i64))
+  (let ((ent (xa-air-ra-lx-conflict (vec-ref active fi) rs s nil)))
+    (if (not (pairp ent))
+      nil
+      (let ((v (cdr (cdr ent))))
+        (if (or (fx< (vec-ref v 2) 0) (not (null (vec-ref v 6)))
+                (not (null (xa-air-ra-iv-ein v))) (not (null (xa-air-ra-iv-eout v)))
+                (not (null (xa-air-ra-iv-croot v))))
+          nil
+          (let ((code (xa-air-ra-lx-cand-code v (vec-ref cx 3))))
+            (if (null code)
+              nil
+              (let* ((vc (vec-ref (vec-ref cx 6) code))
+                     (vrs (car (cdr ent)))
+                     (vcm (if (and (fx= code 1) (has (vec-ref cx 13) (xa-air-ra-iv-class v)))
+                            (fxor (xa-air-ra-lx-clob-mask v cx) (vec-ref (vec-ref cx 7) 0))
+                            (xa-air-ra-lx-clob-mask v cx)))
+                     (r (xa-air-ra-lx-reloc-pick vc fi v vrs vcm active pm (fxor used (vec-ref cx 10)) t)))
+                (if (fx>= r 0) (list fi ent r) nil)))))))))

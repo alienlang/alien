@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 238 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4255,5 +4255,174 @@ function xaAirRaBuildIntervalsTgt(mfn, order, liveIn, liveOut, singleBlkP, targe
 /** Multi-block interval-construction entry point wrapping `xa-air-ra-build-intervals-core`. */
 function xaAirRaBuildIntervals(mfn, order, liveIn, liveOut) {
   return xaAirRaBuildIntervalsCore(mfn, order, liveIn, liveOut, null);
+}
+
+/** Active positions of ascending ranges `rs` within [from-s, lim], ignoring cold-tail positions past `lim` for hot values. */
+// local
+/** @param {bigint} fromS @param {bigint} lim @param {bigint} acc @returns {bigint} */
+function xaAirRaRangesLenLim(rs, fromS, lim, acc) {
+  if ((rs === null)) {
+    return acc;
+  } else {
+    const r = head(rs);
+    const lo0 = head(r);
+    const hi0 = tail(r);
+    if ((lo0 > lim)) {
+      return acc;
+    } else if ((hi0 < fromS)) {
+      return xaAirRaRangesLenLim(tail(rs), fromS, lim, acc);
+    } else {
+      const lo = ((lo0 < fromS) ? fromS : lo0);
+      const hi = ((hi0 > lim) ? lim : hi0);
+      return xaAirRaRangesLenLim(tail(rs), fromS, lim, al_wrap((acc + al_wrap((al_wrap((hi - lo)) + 1n)))));
+    }
+  }
+}
+
+/** Hot active register-time of `rs` from `from-s` onward: clamps at `hot-end` for hot intervals, full length for cold ones. */
+/** @param {bigint} fromS @param {bigint} hotEnd @returns {bigint} */
+function xaAirRaRangesLenHot(rs, fromS, hotEnd) {
+  if (((hotEnd >= 0n) && (fromS <= hotEnd))) {
+    return xaAirRaRangesLenLim(rs, fromS, hotEnd, 0n);
+  } else {
+    return xaAirRaRangesLenFrom(rs, fromS, 0n);
+  }
+}
+
+/** Collects all unexpired occupancy records in `occ` whose live ranges intersect `rs`. */
+/** @param {bigint} s */
+function xaAirRaLxConflicts(occ, rs, s, acc) {
+  if ((occ === null)) {
+    return acc;
+  } else if (((head(head(occ)) >= s) && al_truthy(xaAirRaRangesMeetP(head(tail(head(occ))), rs)))) {
+    return xaAirRaLxConflicts(tail(occ), rs, s, cons(head(occ), acc));
+  } else {
+    return xaAirRaLxConflicts(tail(occ), rs, s, acc);
+  }
+}
+
+/** Sums total weight, remaining hot active length from `s`, and max span end across conflicting occupants of `occ`. */
+// local
+/** @param {bigint} s @param {bigint} hotEnd @param {bigint} wsum @param {bigint} lsum @param {bigint} mend */
+function xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, wsum, lsum, mend) {
+  if ((occ === null)) {
+    return [wsum, lsum, mend];
+  } else if (((head(head(occ)) >= s) && al_truthy(xaAirRaRangesMeetP(head(tail(head(occ))), rs)))) {
+    const ent = head(occ);
+    const other = tail(tail(ent));
+    const w = xaAirRaIvWeight(al_vec_ref(other, 0n), weightM);
+    const rl = xaAirRaRangesLenHot(head(tail(ent)), s, hotEnd);
+    return xaAirRaEvictManyLoop(tail(occ), rs, s, hotEnd, weightM, al_wrap((wsum + w)), al_wrap((lsum + rl)), xaAirRaMax2(mend, head(ent)));
+  } else {
+    return xaAirRaEvictManyLoop(tail(occ), rs, s, hotEnd, weightM, wsum, lsum, mend);
+  }
+}
+
+/** Multi-occupant eviction score for `occ` (only called on `'many` conflicts); returns `(density . max-end)` or nil. */
+/** @param {bigint} s @param {bigint} hotEnd @param {bigint} ivD @param {bigint} ivW */
+function xaAirRaEvictMany(occ, rs, s, hotEnd, ivD, ivW, weightM) {
+  const sm = xaAirRaEvictManyLoop(occ, rs, s, hotEnd, weightM, 0n, 0n, -1n);
+  const ws = al_vec_ref(sm, 0n);
+  const ow = xaAirRaDensityLen(ws, al_vec_ref(sm, 1n));
+  if (((ws < ivW) && (ow < ivD))) {
+    return cons(ow, al_vec_ref(sm, 2n));
+  } else {
+    return null;
+  }
+}
+
+/** Fallback step of `xa-air-ra-lx-find-evict` checking `'many` conflicts before advancing to `(cdr cands)`. */
+// local
+function xaAirRaLxFindEvictRest(ent, i, cands, active, rs, s, cm, hotEnd, ivLen, ivD, ivW, weightM, best, bestW, bestEnd) {
+  const sc = (
+    al_eq(ent, sym("many"))
+      ? xaAirRaEvictMany(al_vec_ref(active, i), rs, s, hotEnd, ivD, ivW, weightM)
+      : null
+  );
+  if (((!(sc === null)) &&
+    ((best < 0n) || (head(sc) < bestW) || ((head(sc) === bestW) && (tail(sc) > bestEnd))))) {
+    return xaAirRaLxFindEvict(
+      tail(cands),
+      active,
+      rs,
+      s,
+      cm,
+      hotEnd,
+      ivLen,
+      ivD,
+      ivW,
+      weightM,
+      i,
+      head(sc),
+      tail(sc)
+    );
+  } else {
+    return xaAirRaLxFindEvict(
+      tail(cands),
+      active,
+      rs,
+      s,
+      cm,
+      hotEnd,
+      ivLen,
+      ivD,
+      ivW,
+      weightM,
+      best,
+      bestW,
+      bestEnd
+    );
+  }
+}
+
+/** Removes all conflicting occupancy records `confs` from `loc-map` and `occ` and prepends their intervals to `spills`. */
+function xaAirRaLxEvictDrop(confs, locMap, occ, spills) {
+  if ((confs === null)) {
+    return [locMap, occ, spills];
+  } else {
+    const ent = head(confs);
+    const other = tail(tail(ent));
+    return xaAirRaLxEvictDrop(tail(confs), mapDel(locMap, al_vec_ref(other, 0n)), xaAirRaOccDrop(occ, ent, null), cons(other, spills));
+  }
+}
+
+/**
+ * Attempts to relocate an un-coalesced lone occupant of fixed register `fi` into a free caller-saved or already-used
+ * register (zero new callee saves); returns `(list fi ent r)` or nil.
+ */
+/** @param {bigint} fi @param {bigint} s @param {bigint} used */
+function xaAirRaLxRelocFixed(fi, rs, s, cx, active, pm, used) {
+  const ent = xaAirRaLxConflict(al_vec_ref(active, fi), rs, s, null);
+  if ((!pairp(ent))) {
+    return null;
+  } else {
+    const v = tail(tail(ent));
+    if (((al_vec_ref(v, 2n) < 0n) ||
+      (!(al_vec_ref(v, 6n) === null)) ||
+      (!(xaAirRaIvEin(v) === null)) ||
+      (!(xaAirRaIvEout(v) === null)) ||
+      (!(xaAirRaIvCroot(v) === null)))) {
+      return null;
+    } else {
+      const code = xaAirRaLxCandCode(v, al_vec_ref(cx, 3n));
+      if ((code === null)) {
+        return null;
+      } else {
+        const vc = al_vec_ref(al_vec_ref(cx, 6n), code);
+        const vrs = head(tail(ent));
+        const vcm = (
+          ((code === 1n) && (al_vec_ref(cx, 13n)).has(xaAirRaIvClass(v)))
+            ? (xaAirRaLxClobMask(v, cx) | al_vec_ref(al_vec_ref(cx, 7n), 0n))
+            : xaAirRaLxClobMask(v, cx)
+        );
+        const r = xaAirRaLxRelocPick(vc, fi, v, vrs, vcm, active, pm, (used | al_vec_ref(cx, 10n)), true);
+        if ((r >= 0n)) {
+          return [fi, ent, r];
+        } else {
+          return null;
+        }
+      }
+    }
+  }
 }
 

@@ -1168,7 +1168,7 @@ function xaBeX64SteadySelftest(cmod0) {
     [1n, 5n, 4n],
     [20n, 0n],
     [18n, 3n],
-    [9n, "rt_str_range_to_sym"],
+    [9n, "rt_b_cons"],
     [2n, 3n, 5n, -16n],
     [1n, 4n, 5n],
     [19n, 5n],
@@ -1176,14 +1176,17 @@ function xaBeX64SteadySelftest(cmod0) {
   ];
   const rtcOut = xaBeX64RtTailcall(rtcIn, null);
   const rtcOk = (
-    al_equal(head(reverse(rtcOut)), [7n, "rt_str_range_to_sym"]) &&
+    al_equal(head(reverse(rtcOut)), [7n, "rt_b_cons"]) &&
     (
       al_bool((!(al_truthy(xaBeX64IrHasOpP(rtcOut, 9n))))) &&
       (
-        al_equal(xaBeX64RtTailcall([[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]], null), [[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]]) &&
+        al_equal(xaBeX64RtTailcall([[9n, "rt_b_vec_ref"], [1n, 4n, 5n], [19n, 5n], [21n]], null), [[9n, "rt_b_vec_ref"], [1n, 4n, 5n], [19n, 5n], [21n]]) &&
         (
-          al_bool(((xaBeX64SteadyPrescan(rtcIn, null, null, null, 0n) & 10n) === 2n)) &&
-          al_bool(((xaBeX64SteadyPrescan(cons([14n, 7n, 5n, -40n], rtcIn), null, null, null, 0n) & 8n) === 8n))
+          al_equal(xaBeX64RtTailcall([[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]], null), [[9n, "rt_b_custom_unknown"], [1n, 4n, 5n], [19n, 5n], [21n]]) &&
+          (
+            al_bool(((xaBeX64SteadyPrescan(rtcIn, null, null, null, 0n) & 10n) === 2n)) &&
+            al_bool(((xaBeX64SteadyPrescan(cons([14n, 7n, 5n, -40n], rtcIn), null, null, null, 0n) & 8n) === 8n))
+          )
         )
       )
     )
