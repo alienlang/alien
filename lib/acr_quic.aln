@@ -400,7 +400,11 @@
     (close-req (? QPend)) (close-code i64) (close-reason str) (close-dgram str) (close-resends i64)
     (close-due bool) (linger i64) (discard i64) (announced bool)
     (born i64) (rx-bytes i64) (tx-bytes i64) (validated bool) (path-resps i64)
-    (path qcc/QPath) (cids qcc/QCids) (rd (? (pid QMsg))) (ku qtx/QKeyUp) (ku-prev-exp i64) (ku-next-rx QKeys) (gso qtx/QGso) (app-goaway i64))
+    (path qcc/QPath) (cids qcc/QCids) (rd (? (pid QMsg))) (ku qtx/QSlotKu) (ku-prev-exp i64) (gso qtx/QGso) (app-goaway i64))
+
+  ;; True when space i has active send keys (1-RTT reads live SecretSlots from qconn-ku).
+  (def- space-tx-ok ((c QConn) (i i64)) -> bool
+    (if (fx= i 2) (qtx/sku-live-p (qconn-ku c)) (keys-ok (qspace-tx (cspace c i)))))
 
   ;; Fresh packet number space with the given keys.
   (def- new-space ((tx QKeys) (rx QKeys)) -> QSpace
@@ -424,7 +428,7 @@
                   (map) nil nil flow (qcc/cubic-new-cong)
                   (make-qcnt 0 0 0 0 0 0) hs nil nil nil endpoint nil now -1 "" -1 -1 nil 0 "" "" 0 nil 0 0
                   nil now 0 0 client 0 (qcc/empty-path (seed-bytes seed "path-secret")) (qcc/cids-init scid) rd
-                  (qtx/ku-empty) -1 (no-keys) (qtx/make-qgso t nil 0 0) -1)))
+                  (qtx/sku-empty) -1 (qtx/make-qgso t nil 0 0) -1)))
 
   ;; Space i of the connection (0 Initial, 1 Handshake, 2 application).
   (def- cspace ((c QConn) (i i64)) -> QSpace
@@ -543,13 +547,8 @@
                      c2))
                (c4 (if (fx> (len (qtx/hsstepres-c1 r)) 0) (queue-crypto c3 1 (qtx/hsstepres-c1 r)) c3))
                (c5 (if (fx> (len (qtx/hsstepres-ap-tx r)) 0)
-                     (let ((nxt (qtx/ku-precompute-next-rx cipher (qtx/hsstepres-ap-rx r))))
-                       (qconn-with-ku-next-rx
-                         (qconn-with-ku
-                           (install-keys c4 2 (quic-derive-keys-for cipher (qtx/hsstepres-ap-tx r))
-                             (quic-derive-keys-for cipher (qtx/hsstepres-ap-rx r)))
-                           (qtx/ku-init cipher (qtx/hsstepres-ap-tx r) (qtx/hsstepres-ap-rx r)))
-                         (make-qkeys (car (cdr nxt)) (cdr (cdr nxt)) (car nxt))))
+                     (let ((_old (qtx/sku-wipe! (qconn-ku c4))))
+                       (qconn-with-ku c4 (qtx/sku-init cipher (qtx/hsstepres-ap-tx r) (qtx/hsstepres-ap-rx r))))
                      c4))
                (c6 (if (and (qtx/hsstepres-est r) (not (qconn-client c5))) (srv-finish-est c5) c5))
                (c7 (if (qtx/hsstepres-est r) (qconn-with-state c6 1) c6)))
@@ -874,58 +873,48 @@
                  (c4 (frames-loop c3v i fs now)))
             (if (and (not (qconn-client c4)) (fx= i 1) (keys-ok (qspace-tx (qconn-sp0 c4)))) (discard-space c4 0) c4))))))
 
-  ;; Rotate local 1-RTT write keys to the next key phase, preserving the header protection key.
+  ;; Rotate local 1-RTT write SecretSlots to the next key phase, preserving the header protection key.
   (def- rotate-tx-keys ((c QConn)) -> QConn
-    (let* ((sp (qconn-sp2 c))
-           (tx (qspace-tx sp))
-           (r (qtx/ku-rotate-tx (qconn-ku c) (qhs-cipher (qconn-hs c)) (qspace-next-pn sp)))
-           (ntx (make-qkeys (car (cdr r)) (cdr (cdr r)) (qkeys-hp tx))))
-      (qconn-with-ku (cset c 2 (qspace-with-tx sp ntx)) (car r))))
+    (qconn-with-ku c (qtx/sku-rotate-tx! (qconn-ku c) (qspace-next-pn (qconn-sp2 c)))))
 
-  ;; Clear expired previous-phase 1-RTT receive keys once the 3-PTO window elapses (RFC 9001 Section 6.5).
+  ;; Clear and wipe expired previous-phase 1-RTT receive SecretSlot once the 3-PTO window elapses (RFC 9001 Section 6.5).
   (def- expire-prev-ku ((c QConn) (now i64)) -> QConn
     (let ((exp (qconn-ku-prev-exp c)))
       (if (and (fx>= exp 0) (fx>= now exp))
-        (qconn-with-ku-prev-exp (qconn-with-ku c (qtx/ku-clear-prev (qconn-ku c))) -1)
+        (qconn-with-ku-prev-exp (qconn-with-ku c (qtx/sku-clear-prev! (qconn-ku c))) -1)
         c)))
 
-  ;; Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
-  (def- commit-1rtt-ku ((c QConn) (sp QSpace) (rx QKeys) (res qtx/KuOpenRes) (st i64) (ku2 qtx/QKeyUp) (now i64)) -> QConn
+  ;; Commit a verified 1-RTT SecretSlot Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
+  (def- commit-1rtt-ku ((c QConn) (res qtx/SkuOpenRes) (st i64) (ku2 qtx/QSlotKu) (now i64)) -> QConn
     (if (fx= st 1)
-      (if (fx= (qtx/qkeyup-first-rx-pn ku2) (qtx/qkeyup-first-rx-pn (qconn-ku c))) c (qconn-with-ku c ku2))
-      (let* ((nrx (make-qkeys (qtx/kuopenres-rx-key res) (qtx/kuopenres-rx-iv res) (qkeys-hp rx)))
-             (exp (fx+ now (fx* 3 (qtx/pto-deadline-val 0 t (qconn-cc c) 2))))
-             (nxt (qtx/ku-precompute-next-rx (qhs-cipher (qconn-hs c)) (qtx/qkeyup-rx-sec ku2)))
-             (c1 (qconn-with-ku-next-rx
-                   (qconn-with-ku-prev-exp (qconn-with-ku (cset c 2 (qspace-with-rx sp nrx)) ku2) exp)
-                   (make-qkeys (car (cdr nxt)) (cdr (cdr nxt)) (car nxt)))))
-        (if (qtx/kuopenres-rotate-tx res) (rotate-tx-keys c1) c1))))
+      (if (fx= (qtx/qslotku-first-rx-pn ku2) (qtx/qslotku-first-rx-pn (qconn-ku c))) c (qconn-with-ku c ku2))
+      (let ((exp (fx+ now (fx* 3 (qtx/pto-deadline-val 0 t (qconn-cc c) 2)))))
+        (qconn-with-ku-prev-exp
+          (qconn-with-ku c (qtx/sku-commit-rx! ku2 (qtx/skuopenres-pn res)
+                             (qtx/skuopenres-rotate-tx res) (qspace-next-pn (qconn-sp2 c))))
+          exp))))
 
   ;; Count a 1-RTT authentication failure; reaching the integrity limit is AEAD_LIMIT_REACHED (RFC 9001 Section 6.6).
-  (def- open-failed ((c QConn) (ku2 qtx/QKeyUp)) -> QConn
+  (def- open-failed ((c QConn) (ku2 qtx/QSlotKu)) -> QConn
     (let ((c1 (qconn-with-ku c ku2)))
-      (if (fx>= (qtx/qkeyup-rx-fails ku2) (qtx/qkeyup-integ-limit ku2)) (fail c1 15 "AEAD_LIMIT_REACHED") c1)))
+      (if (fx>= (qtx/qslotku-rx-fails ku2) (qtx/qslotku-integ-limit ku2)) (fail c1 15 "AEAD_LIMIT_REACHED") c1)))
 
-  ;; Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
+  ;; Unprotect a 1-RTT packet with SecretSlot RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
   ;; and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
   (def- on-1rtt-packet ((c0 QConn) (pkt str) (h QHdr) (now i64)) -> QConn
     (let* ((c (expire-prev-ku c0 now))
            (sp (qconn-sp2 c))
-           (rx (qspace-rx sp))
-           (nrx-c (qconn-ku-next-rx c))
-           (res (qtx/ku-unprotect-1rtt-cached (qconn-ku c) (qhs-cipher (qconn-hs c)) pkt (qhdr-pnoff h) (qhdr-end h)
-                  (qkeys-key rx) (qkeys-iv rx) (qkeys-hp rx) (qspace-largest-rx sp)
-                  (qkeys-hp nrx-c) (qkeys-key nrx-c) (qkeys-iv nrx-c)))
-           (st (qtx/kuopenres-status res))
-           (ku2 (qtx/kuopenres-ku res)))
+           (res (qtx/sku-unprotect-1rtt (qconn-ku c) pkt (qhdr-pnoff h) (qhdr-end h) (qspace-largest-rx sp)))
+           (st (qtx/skuopenres-status res))
+           (ku2 (qtx/skuopenres-ku res)))
       (cond
         ((fx= st 0) (open-failed c ku2))
         ((and (fx= st 2) (not (fx= (qconn-state c) 1))) (fail c 14 "KEY_UPDATE_ERROR"))
-        ((and (fx= st 2) (reserved-set nil (qtx/kuopenres-b0 res))) (fail c 10 "reserved header bits set"))
-        ((and (fx= st 2) (quic-pn-window-dup (qspace-rx-ranges sp) (qspace-rx-floor sp) (qtx/kuopenres-pn res))) c)
+        ((and (fx= st 2) (reserved-set nil (qtx/skuopenres-b0 res))) (fail c 10 "reserved header bits set"))
+        ((and (fx= st 2) (quic-pn-window-dup (qspace-rx-ranges sp) (qspace-rx-floor sp) (qtx/skuopenres-pn res))) c)
         (t
-         (accept-packet (commit-1rtt-ku c sp rx res st ku2 now) 2 h
-           (make-qpacket (qtx/kuopenres-pn res) (qtx/kuopenres-payload res) (qtx/kuopenres-b0 res)) now)))))
+         (accept-packet (commit-1rtt-ku c res st ku2 now) 2 h
+           (make-qpacket (qtx/skuopenres-pn res) (qtx/skuopenres-payload res) (qtx/skuopenres-b0 res)) now)))))
 
   ;; Total bytes currently held in pre-authentication early 1-RTT packet buffer.
   (def- list-byte-sum ((xs (list str)) (acc i64)) -> i64
@@ -944,7 +933,7 @@
              (if (and (fx< (len (qconn-early c)) 16) (fx<= (len pkt) 1500)
                       (fx<= (fx+ (list-byte-sum (qconn-early c) 0) (len pkt)) 16384))
                (qconn-with-early c (append (qconn-early c) (list pkt))) c))
-            ((and (fx= i 2) (keys-ok (qspace-rx sp))) (on-1rtt-packet c pkt h now))
+            ((and (fx= i 2) (qtx/sku-live-p (qconn-ku c))) (on-1rtt-packet c pkt h now))
             ((keys-ok (qspace-rx sp))
              (let ((up (unprotect-any (qhs-cipher (qconn-hs c)) pkt h (qspace-rx sp) (qspace-largest-rx sp))))
                (if (null up) c (accept-packet c i h up now))))
@@ -982,25 +971,21 @@
     (if (not (fx= (qconn-state c) 1)) c
       (let ((h (quic-parse-header d 8)))
         (if (or (null h) (qhdr-long h) (not (qcc/cids-has-local (qconn-cids c) (qhdr-dcid h)))
-                (not (keys-ok (qspace-rx (qconn-sp2 c))))) c
+                (not (qtx/sku-live-p (qconn-ku c)))) c
           (let* ((c-ex (expire-prev-ku c now))
                  (sp2 (qconn-sp2 c-ex))
-                 (rx (qspace-rx sp2))
-                 (nrx-c (qconn-ku-next-rx c-ex))
-                 (res (qtx/ku-unprotect-1rtt-cached (qconn-ku c-ex) (qhs-cipher (qconn-hs c-ex)) d (qhdr-pnoff h) (qhdr-end h)
-                        (qkeys-key rx) (qkeys-iv rx) (qkeys-hp rx) (qspace-largest-rx sp2)
-                        (qkeys-hp nrx-c) (qkeys-key nrx-c) (qkeys-iv nrx-c)))
-                 (st (qtx/kuopenres-status res))
-                 (ku2 (qtx/kuopenres-ku res)))
+                 (res (qtx/sku-unprotect-1rtt (qconn-ku c-ex) d (qhdr-pnoff h) (qhdr-end h) (qspace-largest-rx sp2)))
+                 (st (qtx/skuopenres-status res))
+                 (ku2 (qtx/skuopenres-ku res)))
             (cond
               ((fx= st 0) (open-failed c-ex ku2))
-              ((reserved-set nil (qtx/kuopenres-b0 res)) (fail c-ex 10 "reserved header bits set"))
-              ((quic-pn-window-dup (qspace-rx-ranges sp2) (qspace-rx-floor sp2) (qtx/kuopenres-pn res)) c-ex)
+              ((reserved-set nil (qtx/skuopenres-b0 res)) (fail c-ex 10 "reserved header bits set"))
+              ((quic-pn-window-dup (qspace-rx-ranges sp2) (qspace-rx-floor sp2) (qtx/skuopenres-pn res)) c-ex)
               (t
-               (let* ((up (make-qpacket (qtx/kuopenres-pn res) (qtx/kuopenres-payload res) (qtx/kuopenres-b0 res)))
+               (let* ((up (make-qpacket (qtx/skuopenres-pn res) (qtx/skuopenres-payload res) (qtx/skuopenres-b0 res)))
                       (fs (quic-decode-frames (qpacket-payload up))))
                  (if (null fs) (fail c-ex 7 "frame encoding error")
-                   (let* ((c0 (commit-1rtt-ku c-ex sp2 rx res st ku2 now))
+                   (let* ((c0 (commit-1rtt-ku c-ex res st ku2 now))
                           (sp2b (qconn-sp2 c0))
                           (p0 (qconn-path c0)))
                      (if (and (equal ip (qcc/qpath-ip p0)) (fx= port (qcc/qpath-port p0))
@@ -1012,16 +997,14 @@
                               (pfs (if (fx> (len rchal) 0) (list (FPathResponse rchal) (FPathChallenge (qcc/qpath-challenge p1)))
                                      (list (FPathChallenge (qcc/qpath-challenge p1)))))
                               (ku-m (qconn-ku c0))
-                              (can-seal (fx< (qtx/qkeyup-tx-pkts ku-m) (fx- (qtx/qkeyup-conf-limit ku-m) 1)))
+                              (can-seal (fx< (qtx/qslotku-tx-pkts ku-m) (fx- (qtx/qslotku-conf-limit ku-m) 1)))
                               (pn (qspace-next-pn sp2b))
-                              (tx (qspace-tx sp2b))
                               (pr (if can-seal
-                                    (qtx/mig-finish-probe p1 (qhs-cipher (qconn-hs c0)) (qtx/qkeyup-tx-phase ku-m)
-                                      (qconn-dcid c0) pn (qspace-largest-acked sp2b) (quic-encode-frames pfs)
-                                      (qkeys-key tx) (qkeys-iv tx) (qkeys-hp tx))
+                                    (qtx/sku-mig-finish-probe p1 ku-m (qconn-dcid c0) pn
+                                      (qspace-largest-acked sp2b) (quic-encode-frames pfs))
                                     (cons p1 nil)))
                               (c1 (if (cdr pr)
-                                    (qconn-with-ku (cset c0 2 (qspace-with-next-pn sp2b (fx+ pn 1))) (qtx/ku-inc-tx-pkts ku-m))
+                                    (qconn-with-ku (cset c0 2 (qspace-with-next-pn sp2b (fx+ pn 1))) (qtx/sku-inc-tx-pkts ku-m))
                                     c0)))
                          (accept-packet (qconn-with-path c1 (car pr)) 2 h up now)))))))))))))
 
@@ -1105,15 +1088,17 @@
 
   ;; Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
   (def quic-debug-acks ((cfg QuicConfig) (n i64) (step i64) (fs (list QFrame)) (now i64) (ptos i64)) -> (list i64)
-    (let* ((k (quic-derive-keys (sha256 "acr_quic debug acks")))
-           (c0 (install-keys (qconn-with-state (debug-conn nil "" 0 cfg (sha256 "acr_quic debug")) 1) 2 k k))
+    (let* ((sec (sha256 "acr_quic debug acks"))
+           (c0 (qconn-with-ku (qconn-with-state (debug-conn nil "" 0 cfg (sha256 "acr_quic debug")) 1)
+                 (qtx/sku-init (qc/cipher-chacha20-poly1305) sec sec)))
            (sp (cspace c0 2))
            (sent (debug-sent 0 n (imax step 1) (SnTip)))
            (c1 (qconn-with-cc (cset c0 2 (qspace-with-next-pn (qspace-with-sent sp sent) n))
                  (qcong-with-bif (qconn-cc c0) (sent-bytes (sn-all sent nil) 0))))
            (c (debug-ptos (frames-loop c1 2 fs now) ptos))
            (sp2 (cspace c 2))
-           (left (sn-all (qspace-sent sp2) nil)))
+           (left (sn-all (qspace-sent sp2) nil))
+           (_w (qtx/sku-wipe! (qconn-ku c))))
       (list (qconn-err-code c) (len left) (qcong-bif (qconn-cc c)) (qspace-largest-acked sp2) (qcong-cwnd (qconn-cc c))
             (qcnt-lost (qconn-cnt c)) (len (qspace-pending sp2)) (pn-sum left 0) (loss-deadline c 2) (pto-deadline c 2)
             (pending-digest (qspace-pending sp2) 0 0))))
@@ -1124,34 +1109,36 @@
 
   ;; Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
   (def quic-debug-mig ((cfg QuicConfig) (seed str) (ds (list (pair str (pair str i64))))) -> (list str)
-    (let* ((k (quic-derive-keys (sha256 "acr_quic debug mig")))
+    (let* ((sec (sha256 "acr_quic debug mig"))
            (cc0 (qcong-with-srtt (qcong-with-cwnd (qcc/cubic-new-cong) 60000) 20000000))
            (c00 (debug-conn nil "10.0.0.1" 4433 cfg seed))
-           (c0 (qconn-with-hs (qconn-with-cc (install-keys (qconn-with-state c00 1) 2 k k) cc0)
+           (c0 (qconn-with-hs (qconn-with-cc (qconn-with-ku (qconn-with-state c00 1)
+                                               (qtx/sku-init (qc/cipher-chacha20-poly1305) sec sec)) cc0)
                  (qhs-with-cipher (qconn-hs c00) (qc/cipher-chacha20-poly1305))))
-           (c (debug-mig-loop c0 ds 1000)))
+           (c (debug-mig-loop c0 ds 1000))
+           (_w (qtx/sku-wipe! (qconn-ku c))))
       (list (qconn-ip c) (str (qconn-port c)) (str (qcong-cwnd (qconn-cc c))) (str (qcong-srtt (qconn-cc c)))
             (qcc/qpath-challenge (qconn-path c)) (str (len (qcc/qpath-probe (qconn-path c)))))))
 
   ;; Test hook: exercise 1-RTT Key Update, migration AEAD limits, build-packet short-circuit, and MTU cap.
   (def quic-debug-ku ((cfg QuicConfig) (cipher i64) (tx-sec str) (rx-sec str) (st0 i64)
                       (integ-lim i64) (conf-lim i64) (mode i64) (ds (list (pair str (pair str i64))))) -> (list i64)
-    (let* ((tk (quic-derive-keys-for cipher tx-sec))
-           (rk (quic-derive-keys-for cipher rx-sec))
-           (ku0 (qtx/qkeyup-with-conf-limit (qtx/qkeyup-with-integ-limit (qtx/ku-init cipher tx-sec rx-sec) integ-lim) conf-lim))
+    (let* ((ku0 (qtx/qslotku-with-conf-limit (qtx/qslotku-with-integ-limit (qtx/sku-init cipher tx-sec rx-sec) integ-lim) conf-lim))
            (c00 (debug-conn (fx= st0 0) "10.0.0.1" 4433 cfg (sha256 "debug-ku")))
-           (c0 (qconn-with-flow (qconn-with-ku (qconn-with-hs (install-keys (qconn-with-state c00 st0) 2 tk rk)
+           (c0 (qconn-with-flow (qconn-with-ku (qconn-with-hs (qconn-with-state c00 st0)
                                                   (qhs-with-cipher (qconn-hs c00) cipher)) ku0)
                  (qflow-with-peer-max-udp (qflow-with-peer-max-data (qconn-flow c00) 65536) 65527)))
            (res (cond
                   ((fx= mode 0) (cons (debug-mig-loop c0 ds 1000) ""))
-                  ((fx= mode 1) (build-packet (qconn-with-ku c0 (qtx/qkeyup-with-tx-pkts ku0 conf-lim)) 2 (list (FPing)) 1000))
+                  ((fx= mode 1) (build-packet (qconn-with-ku c0 (qtx/qslotku-with-tx-pkts ku0 conf-lim)) 2 (list (FPing)) 1000))
                   (t (let* ((c1 (qconn-with-sendq (put-stream c0 (qtx/stream-append-tx (new-stream 1 65536 65536) (zeros 2000) nil)) (list 1)))
                             (np (next-packet c1 2)))
                        (build-packet (car np) 2 (cdr np) 1000)))))
-           (ku (qconn-ku (car res))))
-      (list (qconn-err-code (car res)) (qtx/qkeyup-rx-phase ku) (qtx/qkeyup-tx-phase ku) (qtx/qkeyup-updates ku)
-            (qtx/qkeyup-rx-fails ku) (qtx/qkeyup-tx-pkts ku) (qspace-next-pn (qconn-sp2 (car res))) (len (cdr res)))))
+           (ku (qconn-ku (car res)))
+           (out (list (qconn-err-code (car res)) (qtx/qslotku-rx-phase ku) (qtx/qslotku-tx-phase ku) (qtx/qslotku-updates ku)
+                  (qtx/qslotku-rx-fails ku) (qtx/qslotku-tx-pkts ku) (qspace-next-pn (qconn-sp2 (car res))) (len (cdr res))))
+           (_w (qtx/sku-wipe! ku)))
+      out))
 
   ;; 13. Send path
 
@@ -1207,17 +1194,21 @@
   ;; and flag client Initial discard upon sending the first Handshake packet (RFC 9001 Section 4.9.1).
   (def- build-packet ((c0 QConn) (i i64) (fs (list QFrame)) (now i64)) -> (pair QConn str)
     (let* ((ku0 (qconn-ku c0))
-           (c (if (and (fx= i 2) (fx>= (qtx/qkeyup-tx-pkts ku0) (fx- (qtx/qkeyup-conf-limit ku0) 1)))
-                (if (qtx/ku-can-initiate ku0 (qspace-largest-acked (qconn-sp2 c0))) (rotate-tx-keys c0) (fail c0 15 "AEAD_LIMIT_REACHED"))
+           (c (if (and (fx= i 2) (fx>= (qtx/qslotku-tx-pkts ku0) (fx- (qtx/qslotku-conf-limit ku0) 1)))
+                (if (qtx/sku-can-initiate ku0 (qspace-largest-acked (qconn-sp2 c0))) (rotate-tx-keys c0) (fail c0 15 "AEAD_LIMIT_REACHED"))
                 c0)))
       (if (conn-done c) (cons c "")
         (let* ((sp (cspace c i))
                (pn (qspace-next-pn sp))
                (elic (frames-eliciting fs))
                (tx (qspace-tx sp))
-               (pkt (qtx/protect-space-pkt i (qhs-cipher (qconn-hs c)) (qtx/qkeyup-tx-phase (qconn-ku c))
-                      (qconn-dcid c) (qconn-scid c) pn (qspace-largest-acked sp) (quic-encode-frames fs)
-                      (qkeys-key tx) (qkeys-iv tx) (qkeys-hp tx) (and (has-path-frame fs) (amp-ok c 1200))))
+               (raw-fs (quic-encode-frames fs))
+               (pkt (if (fx= i 2)
+                      (qtx/sku-protect-1rtt (qconn-ku c) (qconn-dcid c) pn (qspace-largest-acked sp) raw-fs
+                        (and (has-path-frame fs) (amp-ok c 1200)))
+                      (qtx/protect-space-pkt i (qhs-cipher (qconn-hs c)) 0
+                        (qconn-dcid c) (qconn-scid c) pn (qspace-largest-acked sp) raw-fs
+                        (qkeys-key tx) (qkeys-iv tx) (qkeys-hp tx) nil)))
                (cnt (qconn-cnt c))
                (app (and (fx= i 2) elic))
                (every (quicconfig-drop-every (qconn-cfg c)))
@@ -1229,7 +1220,7 @@
                (cnt2 (qcnt-with-dropped (qcnt-with-app-elic (qcnt-with-sent cnt (fx+ (qcnt-sent cnt) 1))
                                            (fx+ (qcnt-app-elic cnt) (if app 1 0)))
                        (fx+ (qcnt-dropped cnt) (if drop 1 0))))
-               (c1 (if (fx= i 2) (qconn-with-ku c (qtx/ku-inc-tx-pkts (qconn-ku c))) c))
+               (c1 (if (fx= i 2) (qconn-with-ku c (qtx/sku-inc-tx-pkts (qconn-ku c))) c))
                (c2 (if (and (qconn-client c1) (fx= i 1) (keys-ok (qspace-tx (qconn-sp0 c1))))
                      (qconn-with-discard c1 (fxor (qconn-discard c1) 1)) c1)))
           (cons (add-tx (qconn-with-cnt (qconn-with-cc (cset c2 i sp2) cc2) cnt2) (len pkt)) (if drop "" pkt))))))
@@ -1243,7 +1234,7 @@
 
   ;; Collect packets for space i up to burst cap and transmit via UDP_SEGMENT GSO with sendmmsg fallback.
   (def- flush-batch ((c QConn) (i i64) (now i64) (n i64) (lim i64) (acc (list str))) -> QConn !io
-    (if (or (fx>= n lim) (conn-done c) (not (keys-ok (qspace-tx (cspace c i)))) (not (amp-ok c (max-pkt))))
+    (if (or (fx>= n lim) (conn-done c) (not (space-tx-ok c i)) (not (amp-ok c (max-pkt))))
       (flush-gso c acc)
       (let* ((r (next-packet c i)) (fs (cdr r)))
         (if (null fs) (flush-gso (car r) acc)
@@ -1252,7 +1243,7 @@
 
   ;; Send packets in space i honouring CUBIC paced burst cap and anti-amplification budget.
   (def- flush-space ((c QConn) (i i64) (now i64) (n i64)) -> QConn !io
-    (if (not (keys-ok (qspace-tx (cspace c i)))) c
+    (if (not (space-tx-ok c i)) c
       (flush-batch c i now n (if (fx= i 2) (qcc/cubic-burst-cap (qconn-cc c)) 16) nil)))
 
   ;; Send any pending migration PATH_CHALLENGE/PATH_RESPONSE probe to the candidate peer address.
@@ -1288,7 +1279,7 @@
   ;; Highest space with send keys, preferring 1-RTT for application closes.
   (def- close-space ((c QConn)) -> i64
     (qtx/close-space-idx (keys-ok (qspace-tx (qconn-sp0 c))) (keys-ok (qspace-tx (qconn-sp1 c)))
-      (keys-ok (qspace-tx (qconn-sp2 c))) (qconn-state c)))
+      (qtx/sku-live-p (qconn-ku c)) (qconn-state c)))
 
   ;; Send CONNECTION_CLOSE immediately and enter the closing state, enforcing the 1-RTT AEAD send budget.
   (def- local-close ((c QConn) (app bool) (code i64) (reason str) (now i64)) -> QConn !io
@@ -1297,15 +1288,18 @@
            (sp (if (fx< i 0) (cspace c 0) (cspace c i)))
            (tx (qspace-tx sp))
            (ku (qconn-ku c))
-           (in-budget (or (not (fx= i 2)) (fx< (qtx/qkeyup-tx-pkts ku) (qtx/qkeyup-conf-limit ku))))
+           (in-budget (or (not (fx= i 2)) (fx< (qtx/qslotku-tx-pkts ku) (qtx/qslotku-conf-limit ku))))
            (pkt (if in-budget
-                  (qtx/protect-space-pkt i (qhs-cipher (qconn-hs c)) (qtx/qkeyup-tx-phase ku)
-                    (qconn-dcid c) (qconn-scid c) (qspace-next-pn sp) (qspace-largest-acked sp)
-                    (quic-encode-frame f) (qkeys-key tx) (qkeys-iv tx) (qkeys-hp tx) nil)
+                  (if (fx= i 2)
+                    (qtx/sku-protect-1rtt ku (qconn-dcid c) (qspace-next-pn sp) (qspace-largest-acked sp)
+                      (quic-encode-frame f) nil)
+                    (qtx/protect-space-pkt i (qhs-cipher (qconn-hs c)) 0
+                      (qconn-dcid c) (qconn-scid c) (qspace-next-pn sp) (qspace-largest-acked sp)
+                      (quic-encode-frame f) (qkeys-key tx) (qkeys-iv tx) (qkeys-hp tx) nil))
                   ""))
            (sendable (and (fx> (len pkt) 0) (amp-ok c (len pkt))))
            (_s (if sendable (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) pkt 0) nil))
-           (c1 (if (and (fx= i 2) (fx> (len pkt) 0)) (qconn-with-ku c (qtx/ku-inc-tx-pkts ku)) c)))
+           (c1 (if (and (fx= i 2) (fx> (len pkt) 0)) (qconn-with-ku c (qtx/sku-inc-tx-pkts ku)) c)))
       (add-tx (qconn-with-local-code (qconn-with-close-dgram (qconn-with-state c1 2) pkt) code) (if sendable (len pkt) 0))))
 
   ;; 14. API servicing
@@ -1508,9 +1502,11 @@
           (if (null (qcc/qcids-ep-unreg cs)) nil (send ep (QConnDown (qcc/qcids-ep-unreg cs))))
           (qconn-with-cids c (qcc/cids-clear-ep cs))))))
 
-  ;; Answer every pending call before the connection actor exits and close client reader/socket if owned.
+  ;; Answer every pending call before the connection actor exits, deterministically wipe all 1-RTT SecretSlots,
+  ;; and close client reader/socket if owned.
   (def- conn-exit ((c QConn)) -> sym (!io !actors)
     (progn
+      (qtx/sku-wipe! (qconn-ku c))
       (service c (fx+ (sys-time-ns) 1000000000000000))
       (let ((rd (qconn-rd c)))
         (if (and (qconn-client c) (not (null rd))) (qtx/close-after-reader-generic rd (qconn-fd c)) nil))
@@ -1533,7 +1529,7 @@
 
   ;; Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
   (def- api-key-update ((c QConn)) -> (pair QConn bool)
-    (if (and (fx= (qconn-state c) 1) (qtx/ku-can-initiate (qconn-ku c) (qspace-largest-acked (qconn-sp2 c))))
+    (if (and (fx= (qconn-state c) 1) (qtx/sku-can-initiate (qconn-ku c) (qspace-largest-acked (qconn-sp2 c))))
       (cons (queue-frame (rotate-tx-keys c) 2 (FPing)) t)
       (cons c nil)))
 
@@ -1647,7 +1643,7 @@
         ((QMigrate reply tag) (let ((r (api-migrate c))) (send reply (QRBool tag (cdr r))) (conn-step (car r))))
         ((QKeyUpdate reply tag) (let ((r (api-key-update c))) (send reply (QRBool tag (cdr r))) (conn-step (car r))))
         ((QKuInfo reply tag)
-         (let ((ku (qconn-ku c))) (send reply (QRPair tag (qtx/qkeyup-tx-phase ku) (qtx/qkeyup-updates ku))) (conn-loop c)))
+         (let ((ku (qconn-ku c))) (send reply (QRPair tag (qtx/qslotku-tx-phase ku) (qtx/qslotku-updates ku))) (conn-loop c)))
         ((QGsoInfo reply tag)
          (let ((g (qconn-gso c))) (send reply (QRPair tag (qtx/qgso-bursts g) (qtx/qgso-pkts g))) (conn-loop c)))
         ((QInfo reply tag) (send reply (QRInfo tag (stats-of c))) (conn-loop c))
