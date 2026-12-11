@@ -747,9 +747,17 @@
     (let ((fast (fast-step-vector-search st raw budget)))
       (if (not (null fast))
         fast
-        (match (pr/admq-decode raw budget)
-          ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-          ((res/Ok msg) (full-step-msg st msg))))))
+        (let* ((ss0 (fullstate-search st))
+               (fo (core/core-fast-step-open-select (sstep/searchstate-core ss0) raw budget)))
+          (if (not (null fo))
+            (make-fullstepout
+              (make-fullstate (sstep/search-state-with-core ss0 (core/stepout-state fo))
+                              (fullstate-vectors st) (fullstate-vec-tids st)
+                              (fullstate-inc-seq st) (fullstate-owner-inc-id st))
+              (core/stepout-resp fo) (core/stepout-poisoned fo))
+            (match (pr/admq-decode raw budget)
+              ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+              ((res/Ok msg) (full-step-msg st msg))))))))
 
   ;; Decode one raw ADMQ binary request and execute it under FullState.
   (def full-step-raw ((st FullState) (raw str)) -> FullStepOut

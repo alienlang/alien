@@ -524,7 +524,14 @@
               (and (fx= (err-code (sg/adms-header-decode b-64m)) 0)
                    (fx= (err-code (sg/adms-decode b-64m)) 1)
                    (fx= (err-code (sg/adms-header-decode b-64m1)) 17)
-                   (fx= (err-code (sg/adms-decode b-64m1)) 17))))))
+                   (fx= (err-code (sg/adms-decode b-64m1)) 17)))
+         (chk "admn-decode-at matches admn-decode at non-zero offset and rejects out-of-bounds"
+              (let ((wrapped (cat "PREFIX_26_BYTES_PADDING!!!" (cat s-base "TAIL9"))))
+                (and (equal (sg/admn-decode-at wrapped 26) (sg/admn-decode s-base))
+                     (fx= (err-code (sg/admn-decode-at wrapped -1)) 1)
+                     (fx= (err-code (sg/admn-decode-at wrapped 32)) 1)
+                     (fx= (err-code (sg/admn-decode-at "short" 1152921504606846975)) 1)
+                     (fx= (err-code (sg/admn-decode-at (cat "PREFIX_26_BYTES_PADDING!!!" s-badpad) 26)) 8)))))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64

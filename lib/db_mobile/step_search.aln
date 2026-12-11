@@ -576,9 +576,12 @@
 
   ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it under SearchState.
   (def search-step-raw-budget ((st SearchState) (raw str) (budget i64)) -> SearchStepOut
-    (match (pr/admq-decode raw budget)
-      ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-      ((res/Ok msg) (search-step-msg st msg))))
+    (let ((fo (core/core-fast-step-open-select (searchstate-core st) raw budget)))
+      (if (not (null fo))
+        (wrap-core-out st fo)
+        (match (pr/admq-decode raw budget)
+          ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
+          ((res/Ok msg) (search-step-msg st msg))))))
 
   ;; Decode one raw ADMQ binary request and execute it under SearchState.
   (def search-step-raw ((st SearchState) (raw str)) -> SearchStepOut
