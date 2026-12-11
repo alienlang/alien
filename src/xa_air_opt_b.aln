@@ -1253,7 +1253,7 @@
            (keep-ptr (if (or has-ptr has-add) (xa-air-opt-l-dp-noncall-nogc-p op attrs) t))
            (keep-add (or keep-ptr (and no-tc-p (xa-air-opt-l-dp-nogc-call-p op attrs))))
            (ptr-m0 (if (or (not has-ptr) keep-ptr) ptr-m (map)))
-           (add-m0 (if (or (not has-add) keep-add) add-m (xa-air-opt-dp-keep-vbits (map-keys add-m) add-m (map))))
+           (add-m0 (if (or (not has-add) keep-add) add-m (map)))
            (srng1 (if (and one (equal dty "i64")) (xa-air-opt-l-dp-srng-inst d0 op args valtbl srng) srng))
            (dp-ex (if (and one (equal dty "i64")) (xa-air-opt-dp-track-i64 d0 op args valtbl ptr-m0 srng1) nil))
            (ptr-m1 (if (null dp-ex) ptr-m0 (car dp-ex)))

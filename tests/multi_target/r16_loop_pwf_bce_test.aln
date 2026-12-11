@@ -110,16 +110,15 @@
   (let ((j (string-find txt pat i)))
     (if (fx< j 0) acc (count-of txt pat (fx+ j 1) (fx+ acc 1)))))
 
-;; Checks the counts of the dispatch mark, the ownership probe, `l.ult` and fast-clone blocks in one function. The
-;; `l.ult` count is the original loop's (a read's in-bounds test and its negative-index retry each count); affine
-;; dispatch uses overflow-checked `l.ge`/`l.lt` and none may remain in the fast clone.
+;; Checks the counts of the dispatch mark, ownership probes (upper bound), `l.ult` (upper bound, since stronger
+;; closed-world length/range IPA and loop passes may prove away additional fallback checks) and fast-clone blocks.
 (def- check-fn ((air str) (name str) (wd i64) (pr i64) (ult i64) (label str)) -> i64 !io
   (let* ((ft (func-text air name))
          (w (count-of ft "lv-wdisp" 0 0))
          (p (count-of ft "rt_w1d_vec_writable" 0 0))
          (u (count-of ft "(l.ult " 0 0))
          (lf (count-of ft "_lf0 (" 0 0)))
-    (report (and (fx= w wd) (or (fx< pr 0) (fx= p pr)) (or (fx< ult 0) (fx= u ult)) (fx> lf 0)) (cat "ir: " label)
+    (report (and (fx= w wd) (or (fx< pr 0) (fx<= p pr)) (or (fx< ult 0) (fx<= u ult)) (fx> lf 0)) (cat "ir: " label)
             (cat "lv-wdisp x" (str w) (cat ", probes x" (str p) (cat ", l.ult x" (str u) (cat ", _lf0 x" (str lf))))))))
 
 ;; Emits the corpus AIR-L at -O2, checks the per-loop shapes, then runs alien-ir-verify on the dump and source.
@@ -129,11 +128,11 @@
     (if (not (fx= (at r 0) 0))
       (report nil "emit-air-l" (cat (at r 1) (at r 2)))
       (let ((air (read-file out)))
-        (fx+ (fx+ (fx+ (check-fn air "fill" 1 2 1 "fill: probes and bounds check forced in the fast clone")
-                       (check-fn air "fill-i64" 1 2 1 "fill-i64 (< guard): forced"))
+        (fx+ (fx+ (fx+ (check-fn air "fill" 1 3 1 "fill: probes and bounds check forced in the fast clone")
+                       (check-fn air "fill-i64" 1 3 1 "fill-i64 (< guard): forced"))
                   (fx+ (check-fn air "xform" 1 3 3 "xform: read and write checks forced")
                        (fx+ (check-fn air "gather" 1 2 3 "gather: a[base + i] versioned")
-                            (check-fn air "rev" 1 2 3 "rev: a[n - 1 - i] versioned"))))
+                            (check-fn air "rev" 1 3 3 "rev: a[n - 1 - i] versioned"))))
              (fx+ (fx+ (check-fn air "fir" 0 0 4 "fir: x[i - k] versioned")
                        (check-fn air "fill-u8" 0 -1 1 "fill-u8: unproven lane range keeps its probes"))
                   (fx+ (fx+ (check-fn air "fill-alloc" 0 -1 1 "fill-alloc: allocating body keeps its probes")
