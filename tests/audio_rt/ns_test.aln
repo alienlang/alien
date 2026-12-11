@@ -125,17 +125,32 @@
     (and (not (null wf)) (wfilt-bounded-p wf 0 0.089)
          (not (null wi)) (all-zero-vf-p wi 0))))
 
+;; Fill a `vec` from a list of `ev/Val`.
+(def- fill-const-vec ((v (vec ev/Val)) (i i64) (xs (list ev/Val))) -> (vec ev/Val)
+  (if (null xs) v (fill-const-vec (vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Apply a list of `sc/ConstInit` entries to an evaluation slab.
+(def- apply-const-inits ((sl ev/Slab) (cs (list sc/ConstInit))) -> ev/Slab
+  (if (null cs)
+    sl
+    (let* ((c (car cs))
+           (rn (sc/constinit-region c))
+           (vs (sc/constinit-values c))
+           (v (fill-const-vec (vec-make (len vs) (ev/VF 0.0)) 0 vs)))
+      (apply-const-inits (ev/slab-put sl rn v) (cdr cs)))))
+
 ;; 5. ThreeBandFilterBank 48 kHz synthesis isolates single-sample band overflow (no +Inf->NaN cascade into downstream samples).
 (def- t-ns-bands-overflow-guard () -> bool
-  (let* ((regs (append (nsb/ns-bands-state-regions 48000 "syn" "t")
-                       (list (ir/make-region "b0" (ir/EF32) 160 16 (ir/KState) "syn")
-                             (ir/make-region "b1" (ir/EF32) 160 16 (ir/KState) "syn")
-                             (ir/make-region "b2" (ir/EF32) 160 16 (ir/KState) "syn")
-                             (ir/make-region "full" (ir/EF32) 480 16 (ir/KState) "syn"))))
+  (let* ((regs (append (nsb/ns-bands-const-regions 48000)
+                       (append (nsb/ns-bands-state-regions 48000 "syn" "t")
+                               (list (ir/make-region "b0" (ir/EF32) 160 16 (ir/KState) "syn")
+                                     (ir/make-region "b1" (ir/EF32) 160 16 (ir/KState) "syn")
+                                     (ir/make-region "b2" (ir/EF32) 160 16 (ir/KState) "syn")
+                                     (ir/make-region "full" (ir/EF32) 480 16 (ir/KState) "syn")))))
          (st (ir/make-step "syn" (ir/SKBlock 1) 0 0
                (nsb/emit-split-synthesis-48k nil "b0" "b1" "b2" "full" "t")))
          (k (ir/make-kernel "test_syn" 1 0 0 (list 48000) 4 4 4 nil 1048576 regs (list st)))
-         (sl0 (ev/slab-of k))
+         (sl0 (apply-const-inits (ev/slab-of k) (nsb/ns-bands-const-inits 48000)))
          (v2 (vec-set (vec-make 160 (ev/VF 1.0)) 0 (ev/VF (fe/f32-round 2.5e38))))
          (sl1 (ev/slab-put (ev/slab-put (ev/slab-put sl0 "b0" v2) "b1" v2) "b2" v2))
          (r (res/ok-val (ev/eval-step k st sl1 (ev/make-prims nil nil (map)))))
