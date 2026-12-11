@@ -52,6 +52,9 @@
     ((equal name "secret-slot-from-bytes") (list 1 "rt_b_secret_slot_from_bytes" "rt_clo_secret_slot_from_bytes"))
     ((equal name "secret-slot-random") (list 1 "rt_b_secret_slot_random" "rt_clo_secret_slot_random"))
     ((equal name "secret-slot-len") (list 1 "rt_b_secret_slot_len" "rt_clo_secret_slot_len"))
+    ((equal name "secret-slot-live-p") (list 1 "rt_b_secret_slot_live_p" "rt_clo_secret_slot_live_p"))
+    ((equal name "secret-slot-slice") (list 3 "rt_b_secret_slot_slice" "rt_clo_secret_slot_slice"))
+    ((equal name "secret-slot-concat") (list 2 "rt_b_secret_slot_concat" "rt_clo_secret_slot_concat"))
     ((equal name "secret-slot-wipe!") (list 1 "rt_b_secret_slot_wipe" "rt_clo_secret_slot_wipe"))
     ((equal name "secret-slot-aead-seal") (list 5 "rt_b_secret_slot_aead_seal" "rt_clo_secret_slot_aead_seal"))
     ((equal name "secret-slot-aead-open") (list 5 "rt_b_secret_slot_aead_open" "rt_clo_secret_slot_aead_open"))
@@ -181,6 +184,8 @@
                                         "bytes-chacha20-poly1305-seal" "bytes-aes256-gcm-siv-seal"))
      "str")
     ((and (equal argc 1) (xa-str-in hn "secret-slot-from-bytes" "secret-slot-random" "secret-slot-len")) 1)
+    ((and (equal argc 2) (equal hn "secret-slot-concat")) 1)
+    ((and (equal argc 3) (equal hn "secret-slot-slice")) 1)
     ((and (equal argc 5) (equal hn "secret-slot-aead-seal")) "str")
     ((and (equal argc 7) (equal hn "secret-slot-aead-seal-into")) "u8-vec")
     ((and (equal argc 7) (equal hn "secret-slot-aead-open-into")) "opt:u8-vec")
@@ -217,7 +222,9 @@
     ((and (equal argc 4) (xa-word-xxh-p hn)) (cond ((equal idx 0) "str") ((equal idx 3) "int") (t 1)))
     ((and (equal argc 4) (xa-word-aead4-p hn)) "str")
     ((and (equal argc 1) (equal hn "secret-slot-from-bytes")) "str")
-    ((and (equal argc 1) (xa-str-in hn "secret-slot-random" "secret-slot-len" "secret-slot-wipe!")) 1)
+    ((and (equal argc 1) (xa-str-in hn "secret-slot-random" "secret-slot-len" "secret-slot-live-p" "secret-slot-wipe!")) 1)
+    ((and (equal argc 2) (equal hn "secret-slot-concat")) 1)
+    ((and (equal argc 3) (equal hn "secret-slot-slice")) 1)
     ((and (equal argc 5) (xa-str-in hn "secret-slot-aead-seal" "secret-slot-aead-open")) (if (fx< idx 2) 1 "str"))
     ((and (equal argc 7) (xa-str-in hn "secret-slot-aead-seal-into" "secret-slot-aead-open-into"))
      (cond ((or (equal idx 0) (equal idx 5)) "u8-vec") ((or (equal idx 3) (equal idx 4)) "str") (t 1)))
@@ -288,6 +295,7 @@
                     "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec"
                     "rt_b_adler32_update" "rt_b_adler32_combine"
                     "rt_b_secret_slot_from_bytes" "rt_b_secret_slot_random" "rt_b_secret_slot_len"
+                    "rt_b_secret_slot_slice" "rt_b_secret_slot_concat"
                     "rt_b_secret_slot_hmac_into" "rt_b_secret_slot_hkdf_expand")) "fix")
     ((xa-str-in rtn "rt_b_u8_vec_set_u16" "rt_fbip_u8_vec_set_u16"
                     "rt_b_u8_vec_set_u32" "rt_fbip_u8_vec_set_u32"
@@ -351,7 +359,7 @@
 (def xa-word-rt-arity2-p (rtn)
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
       (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block"
-                                            "rt_b_bytes_hmac_sha1" "rt_b_bytes_hmac_sha256_mac" "rt_b_secret_slot_aes128_ecb" "rt_b_secret_slot_ct_eq"
+                                            "rt_b_bytes_hmac_sha1" "rt_b_bytes_hmac_sha256_mac" "rt_b_secret_slot_aes128_ecb" "rt_b_secret_slot_ct_eq" "rt_b_secret_slot_concat"
                                             "rt_ext_bytes_u8_at" "rt_ext_bytes_u16_at" "rt_ext_bytes_u32_at"
                                             "rt_ext_bytes_i64_at" "rt_ext_bytes_u64_at" "rt_ext_bytes_eq")
       (equal rtn "rt_keccak4x_hw") (equal rtn "rt_keccak1x_hw") (equal rtn "rt_keccak1x_avx512")))
@@ -369,7 +377,7 @@
                  "rt_b_bytes_hmac_sha256_init" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
                  "rt_pqc_hw_probe" "rt_media_hw_probe"
                  "rt_ext_bytes_from_str" "rt_ext_bytes_len" "rt_ffi_ext_bytes_wrap"
-                 "rt_b_secret_slot_from_bytes" "rt_b_secret_slot_random" "rt_b_secret_slot_len" "rt_b_secret_slot_wipe")))
+                 "rt_b_secret_slot_from_bytes" "rt_b_secret_slot_random" "rt_b_secret_slot_len" "rt_b_secret_slot_live_p" "rt_b_secret_slot_wipe")))
 
 ;; The `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
 ;; forms, each returning an i64-vec or raising.
@@ -381,7 +389,7 @@
 ;; SecretSlot HMAC/IV12, Adler-32 combine, the IEEE CRC-32 HW leaf, and u8-vec LE word stores.
 (def xa-word-rt-arity3-p (rtn)
   (xa-str-in rtn "rt_b_bytes_keccak_absorb" "rt_b_bytes_blake2b" "rt_b_bytes_modexp_ct" "rt_b_adler32_combine"
-             "rt_crc32_ieee_hw" "rt_b_secret_slot_hmac_into" "rt_b_secret_slot_hkdf_iv12"
+             "rt_crc32_ieee_hw" "rt_b_secret_slot_hmac_into" "rt_b_secret_slot_hkdf_iv12" "rt_b_secret_slot_slice"
              "rt_b_u8_vec_set_u16" "rt_fbip_u8_vec_set_u16"
              "rt_b_u8_vec_set_u32" "rt_fbip_u8_vec_set_u32"
              "rt_b_u8_vec_set_u56" "rt_fbip_u8_vec_set_u56"
