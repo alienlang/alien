@@ -378,6 +378,31 @@
     (check-pinch "distinguishing_descending_frac"
                  0 0 256 17 512 16 4096 2400 1200 128 -64 3200 1600
                  512 -663 -476 -663 -476 65525 1215)
+    (let* ((tf0 (d/p-focused (d/p-return-key (d/p-input-type (d/ui-text-field 1 (ui/default-style) 1 "hi" 1) 4) 4) t))
+           (p-ok (cod/make-amevpacket 0 1 1
+                   (list (cod/make-amevrecord (p/AM-EV-LIFECYCLE) 0 0 10 (p/AM-LIFECYCLE-BACKGROUND) 0 0 1 0 0 ""))))
+           (p-bad5 (cod/make-amevpacket 0 1 1
+                     (list (cod/make-amevrecord (p/AM-EV-LIFECYCLE) 0 0 10 5 0 0 1 0 0 ""))))
+           (p-badtid (cod/make-amevpacket 0 1 1
+                       (list (cod/make-amevrecord (p/AM-EV-LIFECYCLE) 1 0 10 0 0 0 1 0 0 ""))))
+           (enc-ok (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) p-ok))
+           (wire-ok (match enc-ok ((res/Ok s) s) ((res/Err _) ""))))
+      (check (and (p/am-profile-prop-i32-p 2 30) (p/am-profile-prop-i32-p 2 31)
+                  (p/am-profile-prop-i32-p 2 32) (not (p/am-profile-prop-i32-p 2 33))
+                  (not (p/am-profile-prop-i32-p 1 30))
+                  (p/am-prop-i32-valid-p 30 0) (p/am-prop-i32-valid-p 30 4) (not (p/am-prop-i32-valid-p 30 5))
+                  (p/am-prop-i32-valid-p 31 0) (p/am-prop-i32-valid-p 31 4) (not (p/am-prop-i32-valid-p 31 5))
+                  (p/am-prop-i32-valid-p 32 0) (p/am-prop-i32-valid-p 32 1) (not (p/am-prop-i32-valid-p 32 2))
+                  (p/am-profile-event-admitted-p 2 19) (not (p/am-profile-event-admitted-p 1 19))
+                  (not (p/am-profile-event-bindable-p 2 6 19))
+                  (ui/vnode-p tf0))
+             "w26d pure proto/dsl form & lifecycle admission")
+      (check (and (match enc-ok ((res/Ok _) t) (_ nil))
+                  (match (cod/decode-amev-profile (p/AM-PROFILE-UI-V1) wire-ok) ((res/Ok _) t) (_ nil))
+                  (match (cod/decode-amev-profile (p/AM-PROFILE-WAVE3-V1) wire-ok) ((res/Err _) t) (_ nil))
+                  (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) p-bad5) ((res/Err _) t) (_ nil))
+                  (match (cod/encode-amev-profile (p/AM-PROFILE-UI-V1) p-badtid) ((res/Err _) t) (_ nil)))
+             "w26d pure codec AM_EV_LIFECYCLE parity with C11"))
     (print "[PASS] lib/touch/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
     (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")

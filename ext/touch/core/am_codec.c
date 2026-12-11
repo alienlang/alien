@@ -200,6 +200,12 @@ int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmE
                 if (r->str_len > AM_NATIVE_EVENT_STR_MAX) return AM_ERR_INVALID;
                 if (am_bytes_have_nul(r->str, r->str_len)) return AM_ERR_INVALID;
                 break;
+            case AM_EV_LIFECYCLE:
+                if (r->target_node_id != 0U || r->handler_id != 0U) return AM_ERR_INVALID;
+                if (r->arg0 < AM_LIFECYCLE_FOREGROUND || r->arg0 > AM_LIFECYCLE_THEME_DARK) return AM_ERR_INVALID;
+                if (r->arg1_u != 0U || r->arg2 != 0 || r->arg4_u != 0U || r->aux_seq != 0U || r->str_len != 0U)
+                    return AM_ERR_INVALID;
+                break;
             /* Wave 3 record semantics: these kinds are unreachable in
              * AM_PROFILE_LEGACY_V1 (am_profile_event_admitted rejects them
              * above) so the branches gate wave3-v1 and ui-v1 only. */

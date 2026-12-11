@@ -777,8 +777,22 @@
          (f9 (result "CLI syntax diagnostic pinpoints unmatched ')' with paren hint" r-syn
                      (and (not (= (at r-syn 0) 0))
                           (s/contains (at r-syn 2) (cat " --> " bad-syn ":3:1"))
-                          (s/contains (at r-syn 2) "balanced parentheses")))))
-    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9)))
+                          (s/contains (at r-syn 2) "balanced parentheses"))))
+         ;; Wave 26D: End-to-end AOT symbolication from emitted app.linemap.tsv back to exact file:line
+         (sym-src (cat out "/w26d_sym_app.aln"))
+         (_ (write-file sym-src
+              (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def helper-div ((x i64)) -> i64 (/ 100 x))\n"
+                   "(def update ((s State) (ev Event)) (cons (make-State (helper-div (State-n s))) nil))\n"
+                   "(def view ((s State)) (v-text 1 (default-style) (int->str (State-n s))))\n")))
+         (sym-out (cat out "/w26d_sym_dist"))
+         (r-sb (sh/exec-cmd (list cli "build" sym-src "--target" "wasm" "--out" sym-out) ""))
+         (r-sym (sh/exec-cmd (list cli "symbolicate" (cat sym-out "/app.linemap.tsv") "1" "0") ""))
+         (f10 (result "CLI build --target wasm + symbolicate resolves fn_id=1 to exact helper-div line 3" r-sym
+                      (and (= (at r-sb 0) 0) (= (at r-sym 0) 0)
+                           (s/contains (at r-sym 1) (cat sym-src ":3"))))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10)))
 
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
