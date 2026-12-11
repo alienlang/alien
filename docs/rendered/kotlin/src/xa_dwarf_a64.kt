@@ -626,7 +626,7 @@ fun xaDwaFfiScanSaves(s: Any?, off: Any?, fnlen: Any?, p: Any?, fsz: Any?, gmask
                     val so = 8L * xaDwaSext((w shr 15L) and 127L, 7L)
                     val s1 = fsz - so
                     val s2 = fsz - (so + 8L)
-                    if (s2 > 0L && (s1 and 7L) == 0L) {
+                    if (so >= 0L && s2 > 0L && (s1 and 7L) == 0L) {
                         return xaDwaFfiScanSaves(
                             s,
                             off,
@@ -645,7 +645,7 @@ fun xaDwaFfiScanSaves(s: Any?, off: Any?, fnlen: Any?, p: Any?, fsz: Any?, gmask
                     val so = 8L * xaDwaSext((w shr 15L) and 127L, 7L)
                     val s1 = fsz - so
                     val s2 = fsz - (so + 8L)
-                    if (s2 > 0L && (s1 and 7L) == 0L) {
+                    if (so >= 0L && s2 > 0L && (s1 and 7L) == 0L) {
                         return xaDwaFfiScanSaves(
                             s,
                             off,
@@ -799,9 +799,17 @@ fun xaDwaFfiFnOps(s: Any?, off: Any?, fnlen: Any?): Any? {
                 val p1 = p0 + 4L
                 val o0 = xaDwcUleb(fsz, Pair(14L, xaDwcEmitAdvance(p1 shr 2L, null)))
                 val r1 = xaDwaFfiEmitSaves(saves, p1, o0)
-                val r2 = xaDwaFfiEmitLoads(loads, r1.first, r1.second)
                 val pEnd = addP + 4L
-                return xaDwcUleb(0L, Pair(14L, xaDwcEmitAdvance((pEnd - r2.first) shr 2L, r2.second)))
+                if (loads.first.first < r1.first) {
+                    return null
+                } else {
+                    val r2 = xaDwaFfiEmitLoads(loads, r1.first, r1.second)
+                    if (pEnd < r2.first) {
+                        return null
+                    } else {
+                        return xaDwcUleb(0L, Pair(14L, xaDwcEmitAdvance((pEnd - r2.first) shr 2L, r2.second)))
+                    }
+                }
             }
         }
     }

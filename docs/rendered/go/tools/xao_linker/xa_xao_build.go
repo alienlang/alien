@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 68 effectful]
+// [Alien pure view (go) | 205 fns, 0 structs | 68 effectful]
 // effects: sys-exec=14, spawn=2
 package alien
 
@@ -3524,6 +3524,12 @@ func xalBuildManifestPrivate(manifestPath string, outElf string, compiler []any,
 		return xalFailStaged(stageInfo, "Invalid workers (must be 0..64)")
 	} else if ((bssSize < 0) || (bssSize > 268435456)) {
 		return xalFailStaged(stageInfo, "Invalid bss-size (must be 0..268435456)")
+	} else if (alTruthy(xalDbgModeP(tcMode)) &&
+		(!(alEqual(target, "x86_64-linux") || alEqual(target, "aarch64-linux")))) {
+		return xalFailStaged(
+			stageInfo,
+			alCat("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", target),
+		)
 	} else if alEqual(target, "aarch64-apple-darwin") {
 		return xalBuildMachoManifest(manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
 	} else if (alEqual(target, "aarch64-apple-ios") ||
@@ -4212,6 +4218,18 @@ func xalSigOverrideSigs(names XalStrlist, smap XalVecmap, ovr XalStrset, sovr Xa
 	}
 }
 
+// Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+// local
+func xalCoffU16le(bs string, off int64) int64 {
+	return (alAt(bs, off) | alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)))
+}
+
+// Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+// local
+func xalCoffU32le(bs string, off int64) int64 {
+	return ((alAt(bs, off) | alWrap(alShl(alAt(bs, alWrap((off + 1))), 8))) | (alWrap(alShl(alAt(bs, alWrap((off + 2))), 16)) | alWrap(alShl(alAt(bs, alWrap((off + 3))), 24))))
+}
+
 // Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
 // local
 func xalCoffU32be(v int64) string {
@@ -4225,9 +4243,9 @@ func xalCoffX64ValidP(bs string) bool {
 	if (n < 20) {
 		return nil
 	} else {
-		mach := xalElfU16le(bs, 0)
-		symOff := xalU32Le(bs, 8)
-		nsyms := xalU32Le(bs, 12)
+		mach := xalCoffU16le(bs, 0)
+		symOff := xalCoffU32le(bs, 8)
+		nsyms := xalCoffU32le(bs, 12)
 		return ((mach == 34404) &&
 			((symOff == 0) || ((symOff >= 20) && (alWrap((symOff + alWrap((nsyms * 18)))) <= n))))
 	}
@@ -4246,8 +4264,8 @@ func xalCoffNulEnd(bs string, i int64, lim int64) int64 {
 // Decode a COFF symbol name at `pos` (8-byte inline short name or `strtab-off + offset` long name).
 // local
 func xalCoffSymName(bs string, pos int64, strtabOff int64, n int64) string {
-	if (xalU32Le(bs, pos) == 0) {
-		soff := alWrap((strtabOff + xalU32Le(bs, alWrap((pos + 4)))))
+	if (xalCoffU32le(bs, pos) == 0) {
+		soff := alWrap((strtabOff + xalCoffU32le(bs, alWrap((pos + 4)))))
 		if ((soff < strtabOff) || (soff >= n)) {
 			return ""
 		} else {
@@ -4265,7 +4283,7 @@ func xalCoffExtSymsLoop(bs string, symOff int64, nsyms int64, strtabOff int64, n
 		return reverse(acc)
 	} else {
 		pos := alWrap((symOff + alWrap((idx * 18))))
-		sec := xalElfU16le(bs, alWrap((pos + 12)))
+		sec := xalCoffU16le(bs, alWrap((pos + 12)))
 		sclass := alAt(bs, alWrap((pos + 16)))
 		naux := alAt(bs, alWrap((pos + 17)))
 		nextIdx := alWrap((idx + alWrap((1 + naux))))
@@ -4329,8 +4347,8 @@ func xalCoffNulJoin(syms XalStrlist, acc XalStrlist) string {
 // local
 func xalCoffLibPack(memberName string, objBytes string) string {
 	n := alLen(objBytes)
-	symOff := xalU32Le(objBytes, 8)
-	nsyms := xalU32Le(objBytes, 12)
+	symOff := xalCoffU32le(objBytes, 8)
+	nsyms := xalCoffU32le(objBytes, 12)
 	strtabOff := alWrap((symOff + alWrap((nsyms * 18))))
 	syms := func() any { if ((symOff > 0) && (nsyms > 0)) { return xalCoffExtSymsLoop(objBytes, symOff, nsyms, strtabOff, n, 0, nil) }; return nil }()
 	cnt := xalListLen(syms)
@@ -4355,7 +4373,7 @@ func xalCoffLibPack(memberName string, objBytes string) string {
 
 // Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
 // local
-func xalExtObjArgv(compBin string, target string, tcMode string, inFlag string, inVal string, outObj string, cwd string, dbgSrcs XalStrlist) XalStrlist {
+func xalExtObjArgv(compBin string, target string, tcMode string, inFlag string, inVal string, outObj string) XalStrlist {
 	isIos := (alEqual(target, "aarch64-apple-ios") || alEqual(target, "aarch64-apple-ios-sim"))
 	b0 := append(
 		[]any{compBin, "--call", "xa-compile-air-obj-cli", "--", "--target", target},
@@ -4377,9 +4395,7 @@ func xalExtObjArgv(compBin string, target string, tcMode string, inFlag string, 
 	dp := func() any { if alTruthy(isIos) { return xalA64DpDdFlag(tcMode) }; return nil }()
 	b5 := func() any { if alTruthy(lse) { return append(b4, []any{lse}) }; return b4 }()
 	b6 := func() any { if alTruthy(dp) { return append(b5, []any{dp}) }; return b5 }()
-	dflags := xalDbgObjCliFlags(tcMode, cwd, dbgSrcs)
-	b7 := func() any { if alTruthy(dflags) { return append(b6, dflags) }; return b6 }()
-	return append(b7, []any{inFlag, inVal})
+	return append(b6, []any{inFlag, inVal})
 }
 
 // Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
@@ -4389,11 +4405,7 @@ func xalExtObjArgv(compBin string, target string, tcMode string, inFlag string, 
 func xalExtEnsureObj(target string, topoIdxs []int64, fvec []any, ordHashes XalStrlist, srcMap any, compiler []any, tcMode string, cacheDir string) (any, any, any, any) {
 	isWin := alEqual(target, "x86_64-pc-windows-msvc")
 	compKey := alAt(compiler, 1)
-	dbgP := xalDbgModeP(tcMode)
-	cwd := func() any { if alTruthy(dbgP) { return xalDbgCwd() }; return "" }()
-	absPaths := func() any { if alTruthy(dbgP) { return xalDbgAbsPaths(cwd, xalMachoIdxField(topoIdxs, fvec, 1, nil), nil) }; return nil }()
-	dbgSrcs := func() any { if alTruthy(dbgP) { return reverse(absPaths) }; return nil }()
-	okey := func() any { if alTruthy(dbgP) { return xalHash16Multi(alCons("ext-obj-dbg-v1", alCons(compKey, alCons(target, alCons(tcMode, alCons(cwd, append(absPaths, ordHashes))))))) }; return xalHash16Multi(alCons("ext-obj-v1", alCons(compKey, alCons(target, alCons(tcMode, ordHashes))))) }()
+	okey := xalHash16Multi(alCons("ext-obj-v1", alCons(compKey, alCons(target, alCons(tcMode, ordHashes)))))
 	pfx := func() any { if alTruthy(isWin) { return "coff_" }; return "ios_" }()
 	ext := func() any { if alTruthy(isWin) { return ".obj" }; return ".o" }()
 	dom := func() any { if alTruthy(isWin) { return "COFF-OBJ-V1\n" }; return "IOS-OBJ-V1\n" }()
@@ -4452,8 +4464,6 @@ func xalExtEnsureObj(target string, topoIdxs []int64, fvec []any, ordHashes XalS
 						func() any { if alTruthy(tmpMan) { return "--aln-manifest" }; return "--file" }(),
 						alOr(tmpMan, func() any { return alHead(stagedPaths) }),
 						tmpObj,
-						cwd,
-						dbgSrcs,
 					)
 					ex := sysExec(argv, "")
 					if alTruthy(tmpMan) {
@@ -4510,24 +4520,12 @@ func xalExtEnsureObj(target string, topoIdxs []int64, fvec []any, ordHashes XalS
 
 // Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
 // local
-func xalExtLinkPlanJson(target string, outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool, dbgP bool) string {
+func xalExtLinkPlanJson(target string, outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool) string {
 	cmd := func() any {
 		if alEqual(target, "aarch64-apple-ios") {
 			return []any{"clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", outPath}
 		} else if alEqual(target, "aarch64-apple-ios-sim") {
 			return []any{"clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", outPath}
-		} else if alTruthy(dbgP) {
-			return []any{
-				"lld-link",
-				"/nologo",
-				"/debug:dwarf",
-				"/subsystem:console",
-				outPath,
-				"kernel32.lib",
-				"ws2_32.lib",
-				"bcrypt.lib",
-				"libcmt.lib",
-			}
 		} else {
 			return []any{
 				"lld-link",
@@ -4564,9 +4562,6 @@ func xalExtLinkPlanJson(target string, outPath string, objPath string, parseHits
 			",\n",
 			"  \"obj_hit\": ",
 			func() any { if alTruthy(objHit) { return "true" }; return "false" }(),
-			",\n",
-			"  \"debug\": ",
-			func() any { if alTruthy(dbgP) { return "true" }; return "false" }(),
 			"\n",
 			"}\n",
 		},
@@ -4629,15 +4624,7 @@ func xalBuildExtTargetManifest(target string, manifestPath string, outPath strin
 						compNs := alWrap((sysTimeNs() - tComp0))
 						tLnk0 := sysTimeNs()
 						arBytes := func() any { if alTruthy(isWin) { return xalCoffLibPack("app.obj", objBytes) }; return xalBsdArPack("app.o", objBytes) }()
-						planJson := xalExtLinkPlanJson(
-							target,
-							outPath,
-							objPath,
-							parseHits,
-							parseMisses,
-							objHit,
-							xalDbgModeP(tcMode),
-						)
+						planJson := xalExtLinkPlanJson(target, outPath, objPath, parseHits, parseMisses, objHit)
 						linkErr := xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo)
 						if alTruthy(linkErr) {
 							return xalFailStaged(stageInfo, linkErr)
@@ -4919,10 +4906,49 @@ func xalDbgHashesMatchP(ps XalStrlist, hs XalStrlist) bool {
 	}
 }
 
-// Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` when `--bss-size > 180224`.
+// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// local
+func xalDbgRdU64Le(bs string, off int64) int64 {
+	return (alAt(bs, off) | (alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)) | (alWrap(alShl(alAt(bs, alWrap((off + 2))), 16)) | (alWrap(alShl(alAt(bs, alWrap((off + 3))), 24)) | (alWrap(alShl(alAt(bs, alWrap((off + 4))), 32)) | (alWrap(alShl(alAt(bs, alWrap((off + 5))), 40)) | (alWrap(alShl(alAt(bs, alWrap((off + 6))), 48)) | alWrap(alShl(alAt(bs, alWrap((off + 7))), 56)))))))))
+}
+
+// Encode a 64-bit integer as 8 little-endian bytes.
+// local
+func xalDbgWrU64Le(v int64) string {
+	return bytesConcat(
+		[]any{
+			bytesByte((v & 255)),
+			bytesByte((alShr(v, 8) & 255)),
+			bytesByte((alShr(v, 16) & 255)),
+			bytesByte((alShr(v, 24) & 255)),
+			bytesByte((alShr(v, 32) & 255)),
+			bytesByte((alShr(v, 40) & 255)),
+			bytesByte((alShr(v, 48) & 255)),
+			bytesByte((alShr(v, 56) & 255)),
+		},
+	)
+}
+
+// Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
 // local
 func xalDbgPatchBssSize(bs string, bssSize int64) *string {
-	return xalDbgPatchElfBssSize(bs, bssSize)
+	if (bssSize == 180224) {
+		return bs
+	} else if ((alLen(bs) < 176) ||
+		(!(alAt(bs, 120) == 1)) ||
+		(!(alAt(bs, 121) == 0)) ||
+		(!(alAt(bs, 122) == 0)) ||
+		(!(alAt(bs, 123) == 0)) ||
+		(!(alAt(bs, 124) == 6)) ||
+		(!(alAt(bs, 125) == 0)) ||
+		(!(alAt(bs, 126) == 0)) ||
+		(!(alAt(bs, 127) == 0))) {
+		return nil
+	} else {
+		oldMemsz := xalDbgRdU64Le(bs, 160)
+		newMemsz := alWrap((oldMemsz + alWrap((bssSize - 180224))))
+		return bytesConcat([]any{alSub(bs, 0, 160), xalDbgWrU64Le(newMemsz), alSub(bs, 168, alLen(bs))})
+	}
 }
 
 // Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
@@ -4930,7 +4956,7 @@ func xalDbgPatchBssSize(bs string, bssSize int64) *string {
 // !caps: (!io !fs !exec !try)
 func xalDbgEnsureElf(target string, absPaths XalStrlist, ordHashes XalStrlist, compiler []any, tcMode string, bssSize int64, cacheDir string, cwd string) (any, any, any) {
 	compKey := alAt(compiler, 1)
-	dkey := xalHash16Multi(alCons("elf-dbg-v2", alCons(compKey, alCons(target, alCons(tcMode, alCons(alStr(bssSize), alCons(cwd, append(absPaths, ordHashes))))))))
+	dkey := xalHash16Multi(alCons("elf-dbg-v1", alCons(compKey, alCons(target, alCons(tcMode, alCons(alStr(bssSize), alCons(cwd, append(absPaths, ordHashes))))))))
 	elfPath := xalPathJoin(cacheDir, alCat("elfdbg_", dkey, ".elf"))
 	shaPath := xalPathJoin(cacheDir, alCat("elfdbg_", dkey, ".sha256"))
 	cElf := xalReadInput(elfPath)
@@ -4938,7 +4964,7 @@ func xalDbgEnsureElf(target string, absPaths XalStrlist, ordHashes XalStrlist, c
 	hitP := alAnd(
 		xalDbgElfValidP(cElf),
 		func() any {
-			return (stringp(cSha) && alEqual(xalSha256Hex(alCat("ELF-DBG-V2\n", dkey, "\n", cElf)), cSha))
+			return (stringp(cSha) && alEqual(xalSha256Hex(alCat("ELF-DBG-V1\n", dkey, "\n", cElf)), cSha))
 		},
 	)
 	if alTruthy(hitP) {
@@ -5010,10 +5036,10 @@ func xalDbgEnsureElf(target string, absPaths XalStrlist, ordHashes XalStrlist, c
 									return sysUnlink(tmpElf)
 								},
 							)
-							return nil, nil, "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64"
+							return nil, nil, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"
 						} else {
 							wroteP := alOr((bssSize == 180224), func() any { return bytesWriteFile(bs, tmpElf, 384) })
-							dig := xalSha256Hex(alCat("ELF-DBG-V2\n", dkey, "\n", bs))
+							dig := xalSha256Hex(alCat("ELF-DBG-V1\n", dkey, "\n", bs))
 							chOk := alAnd(
 								wroteP,
 								func() any {

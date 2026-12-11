@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Name of one parameter spec (a symbol, or `(name type ...)`), or nil for `&`-markers and destructuring patterns.
@@ -218,7 +218,7 @@ def xa_dwl_inv_walk(wl, fname, pnames, inv, mut):
             args = tail(expr)
             if al_equal(hn, "quote"):
                 return xa_dwl_inv_walk(rest, fname, pnames, inv, mut)
-            elif al_equal(hn, "setq"):
+            elif (al_equal(hn, "setq") or al_equal(hn, "__xa_setq")):
                 vs = (symbol_to_string(head(args)) if (pairp(args) and symbolp(head(args))) else None)
                 idx = (xa_dwl_param_idx(vs, pnames, 0) if ((not (vs is None)) and (not (vs in sh))) else -1)
                 bit = (xa_dwl_bit(idx) if ((idx >= 0) and (idx < 30)) else 0)
@@ -226,7 +226,7 @@ def xa_dwl_inv_walk(wl, fname, pnames, inv, mut):
                 mut1 = (mut | bit)
                 wl1 = (xa_dwl_inv_push_exprs(tail(args), sh, rest) if pairp(args) else rest)
                 return xa_dwl_inv_walk(wl1, fname, pnames, inv1, mut1)
-            elif al_equal(hn, "let"):
+            elif (al_equal(hn, "let") or al_equal(hn, "par-let")):
                 if pairp(args):
                     lr = xa_dwl_inv_push_let(head(args), sh, rest, sh)
                     wl1 = xa_dwl_inv_push_exprs(tail(args), tail(lr), head(lr))
@@ -246,7 +246,7 @@ def xa_dwl_inv_walk(wl, fname, pnames, inv, mut):
                     return xa_dwl_inv_walk(wl1, fname, pnames, inv, mut)
                 else:
                     return xa_dwl_inv_walk(rest, fname, pnames, inv, mut)
-            elif (al_equal(hn, "mv-let") or al_equal(hn, "multiple-value-bind")):
+            elif (al_equal(hn, "mv-let") or al_equal(hn, "bind") or al_equal(hn, "multiple-value-bind")):
                 if (pairp(args) and pairp(tail(args))):
                     wl1 = cons(cons(head(tail(args)), sh), rest)
                     wl2 = xa_dwl_inv_push_exprs(tail(tail(args)), xa_dwl_sh_add_list(head(args), sh), wl1)
@@ -729,21 +729,21 @@ def xa_dwl_a64_fp_mem_ops(w, x16o, x17o, load_p):
         if al_num_eq((w & 4292873216), (4164943872 if al_truthy(load_p) else 4160749568)):
             imm9 = ((w >> 12) & 511)
             d = al_wrap((boff + (al_wrap((imm9 - 512)) if (imm9 >= 256) else imm9)))
-            if (rt < 31):
+            if ((not al_truthy(load_p)) or (rt < 31)):
                 return [cons(rt, d)]
             else:
                 return None
         elif al_num_eq((w & 4290772992), (4181721088 if al_truthy(load_p) else 4177526784)):
             d = al_wrap((boff + al_wrap((8 * ((w >> 10) & 4095)))))
-            if (rt < 31):
+            if ((not al_truthy(load_p)) or (rt < 31)):
                 return [cons(rt, d)]
             else:
                 return None
         elif al_num_eq((w & 4290772992), (2839543808 if al_truthy(load_p) else 2835349504)):
             imm7 = ((w >> 15) & 127)
             d = al_wrap((boff + al_wrap((8 * (al_wrap((imm7 - 128)) if (imm7 >= 64) else imm7)))))
-            a1 = ([cons(rt2, al_wrap((d + 8)))] if (rt2 < 31) else None)
-            if (rt < 31):
+            a1 = ([cons(rt2, al_wrap((d + 8)))] if ((not al_truthy(load_p)) or (rt2 < 31)) else None)
+            if ((not al_truthy(load_p)) or (rt < 31)):
                 return cons(cons(rt, d), a1)
             else:
                 return a1
@@ -873,7 +873,11 @@ def xa_dwl_apply_spills(mask, slots, spills):
         r = head(sp)
         d = tail(sp)
         s1 = xa_dwl_slot_kill_rng(slots, d, al_wrap((d + 8)), None)
-        s2 = (xa_dwl_slot_add(s1, d, None) if (not al_num_eq((mask & xa_dwl_bit(r)), 0)) else s1)
+        s2 = (
+            xa_dwl_slot_add(s1, d, None)
+            if ((r >= 0) and (r < 31) and (not al_num_eq((mask & xa_dwl_bit(r)), 0)))
+            else s1
+        )
         return xa_dwl_apply_spills(mask, s2, tail(spills))
 
 # Apply reload pairs `loads` (`(dst . fp-off)`) to one parameter `(mask . slots)`, returning updated `mask`.

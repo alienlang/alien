@@ -8,16 +8,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -39,7 +37,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
@@ -265,7 +264,7 @@ export function xaDwlInvWalk(wl: unknown, fname: unknown, pnames: unknown, inv: 
       const args = tail(expr);
       if (al_equal(hn, "quote")) {
         return xaDwlInvWalk(rest, fname, pnames, inv, mut);
-      } else if (al_equal(hn, "setq")) {
+      } else if ((al_equal(hn, "setq") || al_equal(hn, "__xa_setq"))) {
         const vs = ((pairp(args) && symbolp(head(args))) ? symbolToString(head(args)) : null);
         const idx = (((!(vs === null)) && (!sh.has(vs))) ? xaDwlParamIdx(vs, pnames, 0n) : -1n);
         const bit = (((idx >= 0n) && (idx < 30n)) ? xaDwlBit(idx) : 0n);
@@ -273,7 +272,7 @@ export function xaDwlInvWalk(wl: unknown, fname: unknown, pnames: unknown, inv: 
         const mut1 = (mut | bit);
         const wl1 = (pairp(args) ? xaDwlInvPushExprs(tail(args), sh, rest) : rest);
         return xaDwlInvWalk(wl1, fname, pnames, inv1, mut1);
-      } else if (al_equal(hn, "let")) {
+      } else if ((al_equal(hn, "let") || al_equal(hn, "par-let"))) {
         if (pairp(args)) {
           const lr = xaDwlInvPushLet(head(args), sh, rest, sh);
           const wl1 = xaDwlInvPushExprs(tail(args), tail(lr), head(lr));
@@ -296,7 +295,7 @@ export function xaDwlInvWalk(wl: unknown, fname: unknown, pnames: unknown, inv: 
         } else {
           return xaDwlInvWalk(rest, fname, pnames, inv, mut);
         }
-      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "multiple-value-bind"))) {
+      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind") || al_equal(hn, "multiple-value-bind"))) {
         if ((pairp(args) && pairp(tail(args)))) {
           const wl1 = cons(cons(head(tail(args)), sh), rest);
           const wl2 = xaDwlInvPushExprs(tail(tail(args)), xaDwlShAddList(head(args), sh), wl1);
@@ -847,14 +846,14 @@ export function xaDwlA64FpMemOps(w: unknown, x16o: unknown, x17o: unknown, loadP
     if (((w & 4292873216n) === (al_truthy(loadP) ? 4164943872n : 4160749568n))) {
       const imm9 = ((w >> 12n) & 511n);
       const d = al_wrap((boff + ((imm9 >= 256n) ? al_wrap((imm9 - 512n)) : imm9)));
-      if ((rt < 31n)) {
+      if (((!al_truthy(loadP)) || (rt < 31n))) {
         return [cons(rt, d)];
       } else {
         return null;
       }
     } else if (((w & 4290772992n) === (al_truthy(loadP) ? 4181721088n : 4177526784n))) {
       const d = al_wrap((boff + al_wrap((8n * ((w >> 10n) & 4095n)))));
-      if ((rt < 31n)) {
+      if (((!al_truthy(loadP)) || (rt < 31n))) {
         return [cons(rt, d)];
       } else {
         return null;
@@ -862,8 +861,8 @@ export function xaDwlA64FpMemOps(w: unknown, x16o: unknown, x17o: unknown, loadP
     } else if (((w & 4290772992n) === (al_truthy(loadP) ? 2839543808n : 2835349504n))) {
       const imm7 = ((w >> 15n) & 127n);
       const d = al_wrap((boff + al_wrap((8n * ((imm7 >= 64n) ? al_wrap((imm7 - 128n)) : imm7)))));
-      const a1 = ((rt2 < 31n) ? [cons(rt2, al_wrap((d + 8n)))] : null);
-      if ((rt < 31n)) {
+      const a1 = (((!al_truthy(loadP)) || (rt2 < 31n)) ? [cons(rt2, al_wrap((d + 8n)))] : null);
+      if (((!al_truthy(loadP)) || (rt < 31n))) {
         return cons(cons(rt, d), a1);
       } else {
         return a1;
@@ -1017,7 +1016,7 @@ export function xaDwlApplySpills(mask: unknown, slots: unknown, spills: unknown)
     const r = head(sp);
     const d = tail(sp);
     const s1 = xaDwlSlotKillRng(slots, d, al_wrap((d + 8n)), null);
-    const s2 = ((!((mask & xaDwlBit(r)) === 0n)) ? xaDwlSlotAdd(s1, d, null) : s1);
+    const s2 = (((r >= 0n) && (r < 31n) && (!((mask & xaDwlBit(r)) === 0n))) ? xaDwlSlotAdd(s1, d, null) : s1);
     return xaDwlApplySpills(mask, s2, tail(spills));
   }
 }

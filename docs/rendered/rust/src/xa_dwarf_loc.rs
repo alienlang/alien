@@ -235,7 +235,7 @@ pub fn xa_dwl_inv_walk(wl: Val, fname: Val, pnames: Val, inv: Val, mut_: Val) ->
             let args = tail(expr);
             if (hn == "quote") {
                 xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
-            } else if (hn == "setq") {
+            } else if ((hn == "setq") || (hn == "__xa_setq")) {
                 let vs = (if (pairp(args) && symbolp(head(args))) { symbol_to_string(head(args)) } else { None });
                 let idx = (if ((!vs.is_none()) && (!sh.contains_key(vs))) { xa_dwl_param_idx(vs, pnames, 0) } else { -1 });
                 let bit = (if ((idx >= 0) && (idx < 30)) { xa_dwl_bit(idx) } else { 0 });
@@ -243,7 +243,7 @@ pub fn xa_dwl_inv_walk(wl: Val, fname: Val, pnames: Val, inv: Val, mut_: Val) ->
                 let mut1 = (mut_ | bit);
                 let wl1 = (if pairp(args) { xa_dwl_inv_push_exprs(tail(args), sh, rest) } else { rest });
                 xa_dwl_inv_walk(wl1, fname, pnames, inv1, mut1)
-            } else if (hn == "let") {
+            } else if ((hn == "let") || (hn == "par-let")) {
                 if pairp(args) {
                     let lr = xa_dwl_inv_push_let(head(args), sh, rest, sh);
                     let wl1 = xa_dwl_inv_push_exprs(tail(args), tail(lr), head(lr));
@@ -266,7 +266,7 @@ pub fn xa_dwl_inv_walk(wl: Val, fname: Val, pnames: Val, inv: Val, mut_: Val) ->
                 } else {
                     xa_dwl_inv_walk(rest, fname, pnames, inv, mut_)
                 }
-            } else if ((hn == "mv-let") || (hn == "multiple-value-bind")) {
+            } else if ((hn == "mv-let") || (hn == "bind") || (hn == "multiple-value-bind")) {
                 if (pairp(args) && pairp(tail(args))) {
                     let wl1 = cons(cons(head(tail(args)), sh), rest);
                     let wl2 = xa_dwl_inv_push_exprs(tail(tail(args)), xa_dwl_sh_add_list(head(args), sh), wl1);
@@ -801,14 +801,14 @@ pub fn xa_dwl_a64_fp_mem_ops(w: Val, x16o: Val, x17o: Val, load_p: Val) -> Val {
         if ((w & 4292873216) == (if al_truthy(&(load_p)) { 4164943872 } else { 4160749568 })) {
             let imm9 = ((w >> 12) & 511);
             let d = al_wrap((boff + (if (imm9 >= 256) { al_wrap((imm9 - 512)) } else { imm9 })));
-            if (rt < 31) {
+            if ((!al_truthy(&(load_p))) || (rt < 31)) {
                 vec![cons(rt, d)]
             } else {
                 None
             }
         } else if ((w & 4290772992) == (if al_truthy(&(load_p)) { 4181721088 } else { 4177526784 })) {
             let d = al_wrap((boff + al_wrap((8 * ((w >> 10) & 4095)))));
-            if (rt < 31) {
+            if ((!al_truthy(&(load_p))) || (rt < 31)) {
                 vec![cons(rt, d)]
             } else {
                 None
@@ -816,8 +816,8 @@ pub fn xa_dwl_a64_fp_mem_ops(w: Val, x16o: Val, x17o: Val, load_p: Val) -> Val {
         } else if ((w & 4290772992) == (if al_truthy(&(load_p)) { 2839543808 } else { 2835349504 })) {
             let imm7 = ((w >> 15) & 127);
             let d = al_wrap((boff + al_wrap((8 * (if (imm7 >= 64) { al_wrap((imm7 - 128)) } else { imm7 })))));
-            let a1 = (if (rt2 < 31) { vec![cons(rt2, al_wrap((d + 8)))] } else { None });
-            if (rt < 31) {
+            let a1 = (if ((!al_truthy(&(load_p))) || (rt2 < 31)) { vec![cons(rt2, al_wrap((d + 8)))] } else { None });
+            if ((!al_truthy(&(load_p))) || (rt < 31)) {
                 cons(cons(rt, d), a1)
             } else {
                 a1
@@ -977,7 +977,11 @@ pub fn xa_dwl_apply_spills(mask: Val, slots: Val, spills: Val) -> Val {
         let r = head(sp);
         let d = tail(sp);
         let s1 = xa_dwl_slot_kill_rng(slots, d, al_wrap((d + 8)), None);
-        let s2 = (if (!((mask & xa_dwl_bit(r)) == 0)) { xa_dwl_slot_add(s1, d, None) } else { s1 });
+        let s2 = if ((r >= 0) && (r < 31) && (!((mask & xa_dwl_bit(r)) == 0))) {
+            xa_dwl_slot_add(s1, d, None)
+        } else {
+            s1
+        };
         xa_dwl_apply_spills(mask, s2, tail(spills))
     }
 }

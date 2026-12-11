@@ -3732,10 +3732,12 @@ fn xa_rt_media_probe_x64_ir() -> Val {
             sub_ri(11, 1),
             jmp(2),
             label(3),
-            movzx_rm8(0, 9, 1),
-            cmp_ri(0, 0),
-            jcc("ne", 1),
             movzx_rm8(0, 9, 0),
+            cmp_ri(0, 0),
+            jcc("e", 1),
+            movzx_rm8(2, 9, 1),
+            cmp_ri(2, 0),
+            jcc("ne", 1),
             cmp_ri(0, 49),
             jcc("e", 9),
             cmp_ri(0, 50),
@@ -4897,7 +4899,7 @@ pub fn xa_be_x64_sdot_temp(avoid: Val) -> Val {
     xa_be_x64_pick_temp_loop(vec![15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
 }
 
-/// Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+/// Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
 // local
 fn xa_be_x64_sdot_used_xmms(xm: Val, i: i64, n: i64, mask: i64) -> Val {
     if (!vecp(xm)) {
@@ -4906,7 +4908,7 @@ fn xa_be_x64_sdot_used_xmms(xm: Val, i: i64, n: i64, mask: i64) -> Val {
         mask
     } else {
         let xl = al_vec_ref(xm, i);
-        xa_be_x64_sdot_used_xmms(xm, al_wrap((i + 1)), n, if (pairp(xl) && al_eq(head(xl), sym("xmm"))) {
+        xa_be_x64_sdot_used_xmms(xm, al_wrap((i + 1)), n, if (pairp(xl) && (al_eq(head(xl), sym("xmm")) || al_eq(head(xl), sym("ymm")))) {
             (mask | al_wrap((1 << (tail(xl) & 63))))
         } else {
             mask

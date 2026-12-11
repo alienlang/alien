@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 4 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 3 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,14 +6,16 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
-  if (a === null || typeof a !== "object") return a === b ? true : null;
-  if (b === null || typeof b !== "object") return null;
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a.constructor !== b.constructor) return null;
-  const ka = Object.keys(a), kb = Object.keys(b);
-  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -60,21 +62,13 @@ function xalHelpArgP(cliArgs) {
   return (al_equal(arg0, "--help") || al_equal(arg0, "-h"));
 }
 
-/** Print full CLI help text covering usage and `-g` / `--debug-prefix-map` target parity. */
-// local
-/** @caps !io */
-function xalPrintHelp() {
-  print(xalUsageLine());
-  return print("Debug info (-g/--debug-info, --debug-prefix-map OLD=NEW): supported on x86_64-linux, aarch64-linux (ELF64 with synced PT_LOAD/.bss sh_size, including --acr/--acr-coop), aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim (BSD .a + link plan, or macOS clang + dsymutil <out>.dSYM), and x86_64-pc-windows-msvc (COFF .lib + .win64-link.json); Apple Silicon and Win64 reject --acr/--acr-coop.");
-}
-
 /** Exported standalone alien-link entrypoint: parse CLI args, run --self-test or incremental manifest build, and print stats. */
 /** @caps (!io !fs !exec !actors !try) @returns {bigint} */
 function xaCliMain() {
   const argv = sysArgv();
   const cliArgs = ((argv === null) ? null : tail(argv));
   if (al_truthy(xalHelpArgP(cliArgs))) {
-    xalPrintHelp();
+    print(xalUsageLine());
     return 0n;
   } else {
     const [opts, perr] = xalParseCli(cliArgs, xalDefaultCliOpts());
@@ -82,7 +76,7 @@ function xaCliMain() {
       print(("ERROR: " + perr));
       return 1n;
     } else if (al_eq(opts, sym("help"))) {
-      xalPrintHelp();
+      print(xalUsageLine());
       return 0n;
     } else if ((al_truthy(al_at(opts, 7n)) && al_truthy(al_at(opts, 10n)))) {
       print("ERROR: --verify-ir cannot be combined with --self-test");

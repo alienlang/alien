@@ -487,7 +487,7 @@ def xa_dwa_ffi_scan_saves(s, off, fnlen, p, fsz, gmask, fmask, acc):
             so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)))
             s1 = al_wrap((fsz - so))
             s2 = al_wrap((fsz - al_wrap((so + 8))))
-            if ((s2 > 0) and al_num_eq((s1 & 7), 0)):
+            if ((so >= 0) and (s2 > 0) and al_num_eq((s1 & 7), 0)):
                 return xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, (gmask | (al_wrap((1 << (al_wrap((rt - 19)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 19)) & 63))))), fmask, cons(cons(p1, cons(rt2, s2)), cons(cons(p1, cons(rt, s1)), acc)))
             else:
                 return None
@@ -497,7 +497,7 @@ def xa_dwa_ffi_scan_saves(s, off, fnlen, p, fsz, gmask, fmask, acc):
             so = al_wrap((8 * xa_dwa_sext(((w >> 15) & 127), 7)))
             s1 = al_wrap((fsz - so))
             s2 = al_wrap((fsz - al_wrap((so + 8))))
-            if ((s2 > 0) and al_num_eq((s1 & 7), 0)):
+            if ((so >= 0) and (s2 > 0) and al_num_eq((s1 & 7), 0)):
                 return xa_dwa_ffi_scan_saves(s, off, fnlen, p1, fsz, gmask, (fmask | (al_wrap((1 << (al_wrap((rt - 8)) & 63))) | al_wrap((1 << (al_wrap((rt2 - 8)) & 63))))), cons(cons(p1, cons(al_wrap((64 + rt2)), s2)), cons(cons(p1, cons(al_wrap((64 + rt)), s1)), acc)))
             else:
                 return None
@@ -606,9 +606,15 @@ def xa_dwa_ffi_fn_ops(s, off, fnlen):
                 p1 = al_wrap((p0 + 4))
                 o0 = xa_dwc_uleb(fsz, cons(14, xa_dwc_emit_advance((p1 >> 2), None)))
                 r1 = xa_dwa_ffi_emit_saves(saves, p1, o0)
-                r2 = xa_dwa_ffi_emit_loads(loads, head(r1), tail(r1))
                 p_end = al_wrap((add_p + 4))
-                return xa_dwc_uleb(0, cons(14, xa_dwc_emit_advance((al_wrap((p_end - head(r2))) >> 2), tail(r2))))
+                if (head(head(loads)) < head(r1)):
+                    return None
+                else:
+                    r2 = xa_dwa_ffi_emit_loads(loads, head(r1), tail(r1))
+                    if (p_end < head(r2)):
+                        return None
+                    else:
+                        return xa_dwc_uleb(0, cons(14, xa_dwc_emit_advance((al_wrap((p_end - head(r2))) >> 2), tail(r2))))
 
 # Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
 # flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.

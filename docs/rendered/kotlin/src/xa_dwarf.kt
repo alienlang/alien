@@ -3049,9 +3049,31 @@ fun xaDwX64FfiSweep(pts: Any?, evs: Any?, all: Any?, pending: Any?, fnlen: Any?,
             val arg = xaDwcPkArg(pk)
             val cfa1 = xaDwcStepEv(`in`.first, pk, kind, evs.second, all, fnlen, null)
             val bit = xaDwX64FfiBit(arg)
+            val expSp = run {
+                when {
+                    arg == 3L -> {
+                        16L
+                    }
+                    arg == 12L -> {
+                        32L
+                    }
+                    arg == 13L -> {
+                        40L
+                    }
+                    arg == 14L -> {
+                        48L
+                    }
+                    arg == 15L -> {
+                        56L
+                    }
+                    else -> {
+                        -1L
+                    }
+                }
+            }
             val cm1 = run {
                 when {
-                    (kind == 1L && p >= pro && p < (pro + 10L) && !(bit == 0L)) -> {
+                    (kind == 1L && p >= pro && p < (pro + 10L) && !(bit == 0L) && xaDwcStSp(cfa1) == expSp) -> {
                         `in`.second or bit
                     }
                     (kind == 2L && !(bit == 0L)) -> {

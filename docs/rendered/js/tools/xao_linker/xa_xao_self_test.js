@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 47 fns, 0 structs | 10 effectful]
+// [Alien pure view (js) | 45 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,14 +9,16 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
-  if (a === null || typeof a !== "object") return a === b ? true : null;
-  if (b === null || typeof b !== "object") return null;
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a.constructor !== b.constructor) return null;
-  const ka = Object.keys(a), kb = Object.keys(b);
-  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -38,8 +40,7 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
-  if (v === null) return 0n;
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2064,196 +2065,5 @@ function xalStXifT14CrossUnit(comp, qemu) {
       )
     )
   );
-}
-
-/** Build a minimal synthetic ELF64 with RW `PT_LOAD`, `.shstrtab`, and optional `.bss` `Elf64_Shdr` for self-testing. */
-// local
-/** @param {boolean} withBss @param {bigint} eiClass @param {bigint} eiData @param {bigint} bssAddr @returns {string} */
-function xalStSynthDbgElf(withBss, eiClass, eiData, bssAddr) {
-  const shnum = (al_truthy(withBss) ? 3n : 2n);
-  const shstrndx = (al_truthy(withBss) ? 2n : 1n);
-  const ehdr = bytesConcat(
-    [
-      bytesByte(127n),
-      "ELF",
-      bytesByte(eiClass),
-      bytesByte(eiData),
-      xalZeros(34n),
-      bytesU64(192n),
-      xalZeros(10n),
-      bytesByte(64n),
-      bytesByte(0n),
-      bytesByte(shnum),
-      bytesByte(0n),
-      bytesByte(shstrndx),
-      bytesByte(0n)
-    ]
-  );
-  const phRx = xalZeros(56n);
-  const phRw = bytesConcat(
-    [
-      bytesU32(1n),
-      bytesU32(6n),
-      bytesU64(0n),
-      bytesU64(4194304n),
-      bytesU64(4194304n),
-      bytesU64(4096n),
-      bytesU64(184320n),
-      bytesU64(4096n)
-    ]
-  );
-  const shstr = bytesConcat([bytesByte(0n), ".bss", bytesByte(0n), ".shstrtab", bytesByte(0n)]);
-  const shNull = xalZeros(64n);
-  const shBss = bytesConcat(
-    [
-      bytesU32(1n),
-      bytesU32(8n),
-      bytesU64(3n),
-      bytesU64(bssAddr),
-      bytesU64(4096n),
-      bytesU64(180224n),
-      xalZeros(24n)
-    ]
-  );
-  const shStr = bytesConcat(
-    [
-      bytesU32(6n),
-      bytesU32(3n),
-      bytesU64(0n),
-      bytesU64(0n),
-      bytesU64(176n),
-      bytesU64(16n),
-      xalZeros(24n)
-    ]
-  );
-  if (al_truthy(withBss)) {
-    return bytesConcat([ehdr, phRx, phRw, shstr, shNull, shBss, shStr]);
-  } else {
-    return bytesConcat([ehdr, phRx, phRw, shstr, shNull, shStr]);
-  }
-}
-
-/** Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync. */
-/** @returns {(string | null)} */
-function xalStDbgParity() {
-  const okMac = xalErrOf(
-    xalParseCli(
-      [
-        "--target",
-        "aarch64-apple-darwin",
-        "-g",
-        "--debug-prefix-map",
-        "/a=/b",
-        "--debug-prefix-map",
-        "/c=/d"
-      ],
-      xalDefaultCliOpts()
-    )
-  );
-  const okIos = xalErrOf(
-    xalParseCli(
-      ["--target", "aarch64-apple-ios", "-g", "--debug-prefix-map", "/a=/b"],
-      xalDefaultCliOpts()
-    )
-  );
-  const okSim = xalErrOf(xalParseCli(["--target", "aarch64-apple-ios-sim", "-g"], xalDefaultCliOpts()));
-  const okWin = xalErrOf(
-    xalParseCli(
-      ["--target", "x86_64-pc-windows-msvc", "-g", "--debug-prefix-map", "/x=/y"],
-      xalDefaultCliOpts()
-    )
-  );
-  const okAcrLin = xalErrOf(xalParseCli(["--target", "x86_64-linux", "--acr", "-g"], xalDefaultCliOpts()));
-  const okAcrA64 = xalErrOf(xalParseCli(["--target", "aarch64-linux", "--acr-coop", "-g"], xalDefaultCliOpts()));
-  const badMap = xalErrOf(
-    xalParseCli(
-      ["--target", "aarch64-apple-darwin", "--debug-prefix-map", "/a=/b"],
-      xalDefaultCliOpts()
-    )
-  );
-  const badAcrMac = xalErrOf(xalParseCli(["--target", "aarch64-apple-darwin", "--acr-coop", "-g"], xalDefaultCliOpts()));
-  const badAcrIos = xalErrOf(xalParseCli(["--target", "aarch64-apple-ios", "--acr", "-g"], xalDefaultCliOpts()));
-  const badAcrWin = xalErrOf(xalParseCli(["--target", "x86_64-pc-windows-msvc", "--acr", "-g"], xalDefaultCliOpts()));
-  const mopts = (() => {
-    const [o, _e] = xalParseCli(
-    [
-      "--target",
-      "aarch64-apple-darwin",
-      "-g",
-      "--debug-prefix-map",
-      "/a=/b",
-      "--debug-prefix-map",
-      "/c=/d"
-    ],
-    xalDefaultCliOpts()
-  );
-    return o;
-  })();
-  const dflags = (
-    al_truthy(mopts)
-      ? xalDbgObjCliFlags(al_at(mopts, 9n), "/wd", ["/wd/main.aln", "/wd/lib.aln"])
-      : null
-  );
-  const elf0 = xalStSynthDbgElf(true, 2n, 1n, 4198400n);
-  const elfSame = xalDbgPatchElfBssSize(elf0, 180224n);
-  const elfBig = xalDbgPatchElfBssSize(elf0, 524288n);
-  const elfNobss = xalDbgPatchElfBssSize(xalStSynthDbgElf(null, 2n, 1n, 4198400n), 524288n);
-  const elfCls32 = xalDbgPatchElfBssSize(xalStSynthDbgElf(true, 1n, 1n, 4198400n), 524288n);
-  const elfBe = xalDbgPatchElfBssSize(xalStSynthDbgElf(true, 2n, 2n, 4198400n), 524288n);
-  const elfDrift = xalDbgPatchElfBssSize(xalStSynthDbgElf(true, 2n, 1n, 4198408n), 524288n);
-  if ((al_truthy(okMac) ||
-    al_truthy(okIos) ||
-    al_truthy(okSim) ||
-    al_truthy(okWin) ||
-    al_truthy(okAcrLin) ||
-    al_truthy(okAcrA64))) {
-    return ("dbg-parity self-test: valid -g target rejected: " + al_str((
-      al_truthy(okMac)
-        ? okMac
-        : (
-          al_truthy(okIos)
-            ? okIos
-            : (
-              al_truthy(okSim)
-                ? okSim
-                : (al_truthy(okWin) ? okWin : (al_truthy(okAcrLin) ? okAcrLin : okAcrA64))
-            )
-        )
-    )));
-  } else if ((badMap === null)) {
-    return "dbg-parity self-test: --debug-prefix-map without -g was not rejected";
-  } else if (((badAcrMac === null) || (badAcrIos === null) || (badAcrWin === null))) {
-    return "dbg-parity self-test: non-Linux --acr/--acr-coop was not rejected";
-  } else if ((!(al_equal(dflags, [
-    "--debug-comp-dir",
-    "/wd",
-    "--debug-src",
-    "/wd/main.aln",
-    "--debug-src",
-    "/wd/lib.aln",
-    "--debug-map",
-    "/a=/b",
-    "--debug-map",
-    "/c=/d"
-  ])))) {
-    return ("dbg-parity self-test: unexpected obj CLI debug flags: " + al_str(dflags));
-  } else if ((!(al_equal(elfSame, elf0)))) {
-    return "dbg-parity self-test: --bss-size 180224 mutated ELF bytes";
-  } else if (((elfBig === null) ||
-    (!(al_len(elfBig) === al_len(elf0))) ||
-    (!(xalElfU64le(elfBig, 160n) === 528384n)) ||
-    (!(xalElfU64le(elfBig, 288n) === 524288n)) ||
-    (!(al_equal(al_sub(elfBig, 0n, 160n), al_sub(elf0, 0n, 160n)))) ||
-    (!(al_equal(al_sub(elfBig, 168n, 288n), al_sub(elf0, 168n, 288n)))) ||
-    (!(al_equal(al_sub(elfBig, 296n, al_len(elfBig)), al_sub(elf0, 296n, al_len(elf0))))))) {
-    return "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch";
-  } else if (((!(elfNobss === null)) ||
-    (!(elfCls32 === null)) ||
-    (!(elfBe === null)) ||
-    (!(elfDrift === null)))) {
-    return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed";
-  } else {
-    return null;
-  }
 }
 

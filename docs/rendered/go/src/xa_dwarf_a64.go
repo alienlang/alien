@@ -618,7 +618,7 @@ func xaDwaFfiScanSaves(s any, off any, fnlen any, p any, fsz any, gmask any, fma
 			so := alWrap((8 * xaDwaSext((alShr(w, 15) & 127), 7)))
 			s1 := alWrap((fsz - so))
 			s2 := alWrap((fsz - alWrap((so + 8))))
-			if ((s2 > 0) && ((s1 & 7) == 0)) {
+			if ((so >= 0) && (s2 > 0) && ((s1 & 7) == 0)) {
 				return xaDwaFfiScanSaves(
 					s,
 					off,
@@ -636,7 +636,7 @@ func xaDwaFfiScanSaves(s any, off any, fnlen any, p any, fsz any, gmask any, fma
 			so := alWrap((8 * xaDwaSext((alShr(w, 15) & 127), 7)))
 			s1 := alWrap((fsz - so))
 			s2 := alWrap((fsz - alWrap((so + 8))))
-			if ((s2 > 0) && ((s1 & 7) == 0)) {
+			if ((so >= 0) && (s2 > 0) && ((s1 & 7) == 0)) {
 				return xaDwaFfiScanSaves(
 					s,
 					off,
@@ -788,9 +788,17 @@ func xaDwaFfiFnOps(s any, off any, fnlen any) any {
 				p1 := alWrap((p0 + 4))
 				o0 := xaDwcUleb(fsz, alCons(14, xaDwcEmitAdvance(alShr(p1, 2), nil)))
 				r1 := xaDwaFfiEmitSaves(saves, p1, o0)
-				r2 := xaDwaFfiEmitLoads(loads, alHead(r1), alTail(r1))
 				pEnd := alWrap((addP + 4))
-				return xaDwcUleb(0, alCons(14, xaDwcEmitAdvance(alShr(alWrap((pEnd - alHead(r2))), 2), alTail(r2))))
+				if (alHead(alHead(loads)) < alHead(r1)) {
+					return nil
+				} else {
+					r2 := xaDwaFfiEmitLoads(loads, alHead(r1), alTail(r1))
+					if (pEnd < alHead(r2)) {
+						return nil
+					} else {
+						return xaDwcUleb(0, alCons(14, xaDwcEmitAdvance(alShr(alWrap((pEnd - alHead(r2))), 2), alTail(r2))))
+					}
+				}
 			}
 		}
 	}

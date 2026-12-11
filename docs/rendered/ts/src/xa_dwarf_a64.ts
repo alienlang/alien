@@ -575,7 +575,7 @@ export function xaDwaFfiScanSaves(s: unknown, off: unknown, fnlen: unknown, p: u
       const so = al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n)));
       const s1 = al_wrap((fsz - so));
       const s2 = al_wrap((fsz - al_wrap((so + 8n))));
-      if (((s2 > 0n) && ((s1 & 7n) === 0n))) {
+      if (((so >= 0n) && (s2 > 0n) && ((s1 & 7n) === 0n))) {
         return xaDwaFfiScanSaves(s, off, fnlen, p1, fsz, (gmask | (al_wrap((1n << (al_wrap((rt - 19n)) & 63n))) | al_wrap((1n << (al_wrap((rt2 - 19n)) & 63n))))), fmask, cons(cons(p1, cons(rt2, s2)), cons(cons(p1, cons(rt, s1)), acc)));
       } else {
         return null;
@@ -584,7 +584,7 @@ export function xaDwaFfiScanSaves(s: unknown, off: unknown, fnlen: unknown, p: u
       const so = al_wrap((8n * xaDwaSext(((w >> 15n) & 127n), 7n)));
       const s1 = al_wrap((fsz - so));
       const s2 = al_wrap((fsz - al_wrap((so + 8n))));
-      if (((s2 > 0n) && ((s1 & 7n) === 0n))) {
+      if (((so >= 0n) && (s2 > 0n) && ((s1 & 7n) === 0n))) {
         return xaDwaFfiScanSaves(s, off, fnlen, p1, fsz, gmask, (fmask | (al_wrap((1n << (al_wrap((rt - 8n)) & 63n))) | al_wrap((1n << (al_wrap((rt2 - 8n)) & 63n))))), cons(cons(p1, cons(al_wrap((64n + rt2)), s2)), cons(cons(p1, cons(al_wrap((64n + rt)), s1)), acc)));
       } else {
         return null;
@@ -705,9 +705,17 @@ export function xaDwaFfiFnOps(s: unknown, off: unknown, fnlen: unknown): unknown
         const p1 = al_wrap((p0 + 4n));
         const o0 = xaDwcUleb(fsz, cons(14n, xaDwcEmitAdvance((p1 >> 2n), null)));
         const r1 = xaDwaFfiEmitSaves(saves, p1, o0);
-        const r2 = xaDwaFfiEmitLoads(loads, head(r1), tail(r1));
         const pEnd = al_wrap((addP + 4n));
-        return xaDwcUleb(0n, cons(14n, xaDwcEmitAdvance((al_wrap((pEnd - head(r2))) >> 2n), tail(r2))));
+        if ((head(head(loads)) < head(r1))) {
+          return null;
+        } else {
+          const r2 = xaDwaFfiEmitLoads(loads, head(r1), tail(r1));
+          if ((pEnd < head(r2))) {
+            return null;
+          } else {
+            return xaDwcUleb(0n, cons(14n, xaDwcEmitAdvance((al_wrap((pEnd - head(r2))) >> 2n), tail(r2))));
+          }
+        }
       }
     }
   }

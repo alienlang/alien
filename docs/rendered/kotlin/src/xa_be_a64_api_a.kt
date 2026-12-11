@@ -1515,8 +1515,11 @@ fun xaBeA64RcsUsesFpSpLrP(ins: Any?): Any? {
         "lbl", "b", "b-far", "bcond", "bcond-far", "bl", "ret", "nop", "brk", "dmb-oshld", "dmb-osh", "dmb-ishld", "dmb-ish", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "fadd-d", "fsub-d", "fmul-d", "fdiv-d", "fsqrt-d", "fmadd-d", "fmsub-d", "fcmp-d", "fcsel-d", "fmov-dd", "fadd-s", "fsub-s", "fmul-s", "fdiv-s", "fsqrt-s", "fmadd-s", "fmsub-s", "fcmp-s", "fmov-ss", "fcvt-ds", "fcvt-sd", "fcvt-sh", "fcvt-hs", "v-fcvtl-h", "v-fcvtl2-h", "v-fcvtn-h", "v-fcvtn2-h", "cnt-8b", "addv-8b", "v-mov", "v-fcvtl", "v-fcvtl2", "v-sxtl", "v-addp-d", "v-faddp-d", "v-dup-s", "v-dup-d", "v-movi0", "fmov-di", "v-add", "v-sub", "v-mul", "v-mla", "v-smin", "v-smax", "v-cmeq", "v-cmgt", "v-fadd", "v-fsub", "v-fmul", "v-fdiv", "v-fsqrt", "v-fmla", "v-fmls", "v-fcmeq", "v-fcmgt", "v-orr", "v-and", "v-eor", "v-bsl", "v-rev32", "v-sha1c", "v-sha1p", "v-sha1m", "v-sha1su0", "v-sha1h", "v-sha1su1", "v-sha256h", "v-sha256h2", "v-sha256su0", "v-sha256su1", "v-smull-h8", "v-smull2-h8", "v-smull-s4", "v-smull2-s4", "v-addp-s4", "v-saddlp-s4", "v-sdot-s4", "v-ushr", "v-usra", "v-addv", "v-sminv", "v-smaxv", "v-dup-elt" -> {
             return null
         }
-        "mov-rr", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12", "add-ext", "sub-ext" -> {
+        "mov-rr", "add-i", "sub-i", "add-i12", "sub-i12", "adds-i", "subs-i", "adds-i12", "subs-i12" -> {
             return (nth(1L, ins) >= 29L || nth(2L, ins) >= 29L)
+        }
+        "add-ext", "sub-ext" -> {
+            return (nth(1L, ins) >= 29L || nth(2L, ins) >= 29L || nth(3L, ins) == 29L || nth(3L, ins) == 30L)
         }
         "cmp-sp", "stp-pre", "ldp-post" -> {
             return true
@@ -1964,7 +1967,16 @@ private fun xaBeA64TcOvfFindSlots(xs: Any?, refLbls: Any?, wrCnt: Any?, badSlot:
                 if (d == 0L) {
                     return xaBeA64TcOvfFindSlots(r1, refLbls, wrCnt, badSlot, regM, slotM)
                 } else {
-                    val rm1 = if (nth(1L, ins) >= 0L && nth(1L, ins) <= 30L && d == (1L shl nth(1L, ins))) (regM - nth(1L, ins)) else emptyMap()
+                    val rm1 = run {
+                        if (numberp(nth(1L, ins)) &&
+                            nth(1L, ins) >= 0L &&
+                            nth(1L, ins) <= 30L &&
+                            d == (1L shl nth(1L, ins))) {
+                            (regM - nth(1L, ins))
+                        } else {
+                            emptyMap()
+                        }
+                    }
                     return xaBeA64TcOvfFindSlots(r1, refLbls, wrCnt, badSlot, rm1, slotM)
                 }
             }

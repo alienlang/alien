@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 47 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 45 fns, 0 structs | 10 effectful]
 // effects: sys-exec=3
 package alien
 
@@ -51,9 +51,6 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
-	case AlPair:
-		y, ok := b.(AlPair)
-		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -104,17 +101,6 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	case map[any]any:
 		return int64(len(x))
-	case AlPair:
-		var n int64
-		cur := v
-		for p, ok := cur.(AlPair); ok; p, ok = cur.(AlPair) {
-			n++
-			cur = p.Tail
-		}
-		if s, ok := cur.([]any); ok {
-			n += int64(len(s))
-		}
-		return n
 	default:
 		return 0
 	}
@@ -2396,190 +2382,5 @@ func xalStXifT14CrossUnit(comp string, qemu string) any {
 			)
 		},
 	)
-}
-
-// Build a minimal synthetic ELF64 with RW `PT_LOAD`, `.shstrtab`, and optional `.bss` `Elf64_Shdr` for self-testing.
-// local
-func xalStSynthDbgElf(withBss bool, eiClass int64, eiData int64, bssAddr int64) string {
-	shnum := func() any { if alTruthy(withBss) { return 3 }; return 2 }()
-	shstrndx := func() any { if alTruthy(withBss) { return 2 }; return 1 }()
-	ehdr := bytesConcat(
-		[]any{
-			bytesByte(127),
-			"ELF",
-			bytesByte(eiClass),
-			bytesByte(eiData),
-			xalZeros(34),
-			bytesU64(192),
-			xalZeros(10),
-			bytesByte(64),
-			bytesByte(0),
-			bytesByte(shnum),
-			bytesByte(0),
-			bytesByte(shstrndx),
-			bytesByte(0),
-		},
-	)
-	phRx := xalZeros(56)
-	phRw := bytesConcat(
-		[]any{
-			bytesU32(1),
-			bytesU32(6),
-			bytesU64(0),
-			bytesU64(4194304),
-			bytesU64(4194304),
-			bytesU64(4096),
-			bytesU64(184320),
-			bytesU64(4096),
-		},
-	)
-	shstr := bytesConcat([]any{bytesByte(0), ".bss", bytesByte(0), ".shstrtab", bytesByte(0)})
-	shNull := xalZeros(64)
-	shBss := bytesConcat(
-		[]any{
-			bytesU32(1),
-			bytesU32(8),
-			bytesU64(3),
-			bytesU64(bssAddr),
-			bytesU64(4096),
-			bytesU64(180224),
-			xalZeros(24),
-		},
-	)
-	shStr := bytesConcat(
-		[]any{
-			bytesU32(6),
-			bytesU32(3),
-			bytesU64(0),
-			bytesU64(0),
-			bytesU64(176),
-			bytesU64(16),
-			xalZeros(24),
-		},
-	)
-	if alTruthy(withBss) {
-		return bytesConcat([]any{ehdr, phRx, phRw, shstr, shNull, shBss, shStr})
-	} else {
-		return bytesConcat([]any{ehdr, phRx, phRw, shstr, shNull, shStr})
-	}
-}
-
-// Verify `-g` / `--debug-prefix-map` CLI parity across all 6 targets, non-Linux `--acr` rejection, and ELF64 `.bss` shdr sync.
-func xalStDbgParity() *string {
-	okMac := xalErrOf(
-		xalParseCli(
-			[]any{
-				"--target",
-				"aarch64-apple-darwin",
-				"-g",
-				"--debug-prefix-map",
-				"/a=/b",
-				"--debug-prefix-map",
-				"/c=/d",
-			},
-			xalDefaultCliOpts(),
-		),
-	)
-	okIos := xalErrOf(
-		xalParseCli(
-			[]any{"--target", "aarch64-apple-ios", "-g", "--debug-prefix-map", "/a=/b"},
-			xalDefaultCliOpts(),
-		),
-	)
-	okSim := xalErrOf(xalParseCli([]any{"--target", "aarch64-apple-ios-sim", "-g"}, xalDefaultCliOpts()))
-	okWin := xalErrOf(
-		xalParseCli(
-			[]any{"--target", "x86_64-pc-windows-msvc", "-g", "--debug-prefix-map", "/x=/y"},
-			xalDefaultCliOpts(),
-		),
-	)
-	okAcrLin := xalErrOf(xalParseCli([]any{"--target", "x86_64-linux", "--acr", "-g"}, xalDefaultCliOpts()))
-	okAcrA64 := xalErrOf(xalParseCli([]any{"--target", "aarch64-linux", "--acr-coop", "-g"}, xalDefaultCliOpts()))
-	badMap := xalErrOf(
-		xalParseCli(
-			[]any{"--target", "aarch64-apple-darwin", "--debug-prefix-map", "/a=/b"},
-			xalDefaultCliOpts(),
-		),
-	)
-	badAcrMac := xalErrOf(xalParseCli([]any{"--target", "aarch64-apple-darwin", "--acr-coop", "-g"}, xalDefaultCliOpts()))
-	badAcrIos := xalErrOf(xalParseCli([]any{"--target", "aarch64-apple-ios", "--acr", "-g"}, xalDefaultCliOpts()))
-	badAcrWin := xalErrOf(xalParseCli([]any{"--target", "x86_64-pc-windows-msvc", "--acr", "-g"}, xalDefaultCliOpts()))
-	mopts := func() any {
-		o, _ := xalParseCli(
-		[]any{
-			"--target",
-			"aarch64-apple-darwin",
-			"-g",
-			"--debug-prefix-map",
-			"/a=/b",
-			"--debug-prefix-map",
-			"/c=/d",
-		},
-		xalDefaultCliOpts(),
-	)
-		return o
-	}()
-	dflags := func() any { if alTruthy(mopts) { return xalDbgObjCliFlags(alAt(mopts, 9), "/wd", []any{"/wd/main.aln", "/wd/lib.aln"}) }; return nil }()
-	elf0 := xalStSynthDbgElf(true, 2, 1, 4198400)
-	elfSame := xalDbgPatchElfBssSize(elf0, 180224)
-	elfBig := xalDbgPatchElfBssSize(elf0, 524288)
-	elfNobss := xalDbgPatchElfBssSize(xalStSynthDbgElf(nil, 2, 1, 4198400), 524288)
-	elfCls32 := xalDbgPatchElfBssSize(xalStSynthDbgElf(true, 1, 1, 4198400), 524288)
-	elfBe := xalDbgPatchElfBssSize(xalStSynthDbgElf(true, 2, 2, 4198400), 524288)
-	elfDrift := xalDbgPatchElfBssSize(xalStSynthDbgElf(true, 2, 1, 4198408), 524288)
-	if (alTruthy(okMac) ||
-		alTruthy(okIos) ||
-		alTruthy(okSim) ||
-		alTruthy(okWin) ||
-		alTruthy(okAcrLin) ||
-		alTruthy(okAcrA64)) {
-		return alCat("dbg-parity self-test: valid -g target rejected: ", alStr(alOr(
-			okMac,
-			func() any {
-				return alOr(
-					okIos,
-					func() any {
-						return alOr(
-							okSim,
-							func() any {
-								return alOr(okWin, func() any { return alOr(okAcrLin, func() any { return okAcrA64 }) })
-							},
-						)
-					},
-				)
-			},
-		)))
-	} else if (badMap == nil) {
-		return "dbg-parity self-test: --debug-prefix-map without -g was not rejected"
-	} else if ((badAcrMac == nil) || (badAcrIos == nil) || (badAcrWin == nil)) {
-		return "dbg-parity self-test: non-Linux --acr/--acr-coop was not rejected"
-	} else if (!(alEqual(dflags, []any{
-		"--debug-comp-dir",
-		"/wd",
-		"--debug-src",
-		"/wd/main.aln",
-		"--debug-src",
-		"/wd/lib.aln",
-		"--debug-map",
-		"/a=/b",
-		"--debug-map",
-		"/c=/d",
-	}))) {
-		return alCat("dbg-parity self-test: unexpected obj CLI debug flags: ", alStr(dflags))
-	} else if (!(alEqual(elfSame, elf0))) {
-		return "dbg-parity self-test: --bss-size 180224 mutated ELF bytes"
-	} else if ((elfBig == nil) ||
-		(!(alLen(elfBig) == alLen(elf0))) ||
-		(!(xalElfU64le(elfBig, 160) == 528384)) ||
-		(!(xalElfU64le(elfBig, 288) == 524288)) ||
-		(!(alEqual(alSub(elfBig, 0, 160), alSub(elf0, 0, 160)))) ||
-		(!(alEqual(alSub(elfBig, 168, 288), alSub(elf0, 168, 288)))) ||
-		(!(alEqual(alSub(elfBig, 296, alLen(elfBig)), alSub(elf0, 296, alLen(elf0)))))) {
-		return "dbg-parity self-test: ELF64 PT_LOAD/.bss sh_size patch mismatch"
-	} else if ((!(elfNobss == nil)) || (!(elfCls32 == nil)) || (!(elfBe == nil)) || (!(elfDrift == nil))) {
-		return "dbg-parity self-test: invalid ELF64 header or misaligned .bss did not fail closed"
-	} else {
-		return nil
-	}
 }
 

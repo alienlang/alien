@@ -61,8 +61,8 @@ func xalParseCli(_ args: XalStrlist, _ opts: [Any]) -> Any? {
         let tgt = opts[8]
         if (stringFind(tcm, "+dmap:", 0) >= 0 && stringFind(tcm, "+dbg", 0) < 0) {
             return (nil, "CLI error: --debug-prefix-map requires -g")
-        } else if (!(vecGetOr(opts, 13, "") == "") && !(tgt == "x86_64-linux" || tgt == "aarch64-linux")) {
-            return (nil, "CLI error: --acr / --acr-coop is not supported on --target " + tgt + " in alien-link")
+        } else if (stringFind(tcm, "+dbg", 0) >= 0 && !(tgt == "x86_64-linux" || tgt == "aarch64-linux")) {
+            return (nil, "CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + tgt)
         } else {
             return (opts, nil)
         }
@@ -3201,8 +3201,7 @@ func xalRunSelfTestAll(_ comp: String) -> Any? {
     let rerr = (xalStReaderParity() != nil ||
         xalStNameEscape() != nil ||
         xalStCacheChecks() != nil ||
-        xalStA64Tests() != nil ||
-        xalStDbgParity() != nil)
+        xalStA64Tests() != nil)
     if xalRcCorpusPath() == nil {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)")
     }

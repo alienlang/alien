@@ -83,9 +83,8 @@ pub fn xal_parse_cli(args: XalStrlist, opts: Vec<Val>) -> Val {
         let tgt = al_at(opts, 8);
         if ((string_find(tcm, "+dmap:", 0) >= 0) && (string_find(tcm, "+dbg", 0) < 0)) {
             (None, "CLI error: --debug-prefix-map requires -g")
-        } else if ((!(al_vec_get_or(opts, 13, "") == "")) &&
-            (!((tgt == "x86_64-linux") || (tgt == "aarch64-linux")))) {
-            (None, concat("CLI error: --acr / --acr-coop is not supported on --target ", tgt, " in alien-link"))
+        } else if ((string_find(tcm, "+dbg", 0) >= 0) && (!((tgt == "x86_64-linux") || (tgt == "aarch64-linux")))) {
+            (None, concat("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", tgt))
         } else {
             (opts, None)
         }
@@ -3218,10 +3217,7 @@ fn xal_st_verify_ir(comp: String) -> Option<String> {
 pub fn xal_run_self_test_all(comp: String) -> Val {
     let rerr = al_or(
         xal_st_reader_parity(),
-        || al_or(
-            xal_st_name_escape(),
-            || al_or(xal_st_cache_checks(), || al_or(xal_st_a64_tests(), || xal_st_dbg_parity()))
-        )
+        || al_or(xal_st_name_escape(), || al_or(xal_st_cache_checks(), || xal_st_a64_tests()))
     );
     if xal_rc_corpus_path().is_none() {
         print("[SKIP] reader-corpus: tests/reader_corpus.aln not found (run from the repo root)");

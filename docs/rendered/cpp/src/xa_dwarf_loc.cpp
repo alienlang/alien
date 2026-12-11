@@ -269,8 +269,7 @@ template <typename A, typename B> inline bool al_equal(const A& a, const B& b) {
     else { (void)a; (void)b; return false; }
   } else if constexpr (std::is_same_v<DA, bool> && std::is_same_v<DB, bool>) return a == b;
   else if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
-    const double x = static_cast<double>(a), y = static_cast<double>(b);
-    return ((x != x) && (y != y)) || x == y;
+    return static_cast<double>(a) == static_cast<double>(b);
   } else if constexpr (std::is_convertible_v<DA, std::string_view> && std::is_convertible_v<DB, std::string_view>) {
     return std::string_view(a) == std::string_view(b);
   } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) return static_cast<int64_t>(a) == static_cast<int64_t>(b);
@@ -398,7 +397,12 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
   if constexpr (requires { c.size(); }) return static_cast<int64_t>(c.size());
-  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) return c.is_str() ? static_cast<int64_t>(c.sv.size()) : 0;
+  else if constexpr (requires { c.is_str(); requires std::is_same_v<std::decay_t<decltype(c.sv)>, std::string>; }) {
+    if (c.is_str()) return static_cast<int64_t>(c.sv.size());
+    if (const auto* vp = c.template try_as<std::vector<D>>()) return static_cast<int64_t>(vp->size());
+    if (const auto* mp = c.template try_as<std::unordered_map<D, D>>()) return static_cast<int64_t>(mp->size());
+    return 0;
+  }
   else if constexpr (requires { c.has_value(); *c; }) return c.has_value() ? al_len(*c) : int64_t{0};
   else if constexpr (requires { std::tuple_size<D>::value; }) { (void)c; return static_cast<int64_t>(std::tuple_size_v<D>); }
   else if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>) return static_cast<int64_t>(std::string_view(c).size());
@@ -710,7 +714,7 @@ inline std::string al_string_downcase(std::string s) {
       const auto args = al_tail(expr);
       if (al_equal(hn, "quote")) {
         return xa_dwl_inv_walk(rest, fname, pnames, inv, mut);
-      } else if (al_equal(hn, "setq")) {
+      } else if (al_equal(hn, "setq") || al_equal(hn, "__xa_setq")) {
         const auto vs = al_if((al_is_pair(args) && al_is_sym(al_head(args))), [&]() { return al_str(al_head(args)); }, [&]() { return nullptr; });
         const auto idx = al_if(((!al_is_null(vs)) && (!(al_has(sh, vs)))), [&]() { return xa_dwl_param_idx(vs, pnames, int64_t{0}); }, [&]() { return int64_t{-1}; });
         const auto bit = al_if(((idx >= int64_t{0}) && (idx < int64_t{30})), [&]() { return xa_dwl_bit(idx); }, [&]() { return int64_t{0}; });
@@ -718,7 +722,7 @@ inline std::string al_string_downcase(std::string s) {
         const auto mut1 = (mut | bit);
         const auto wl1 = al_if(al_is_pair(args), [&]() { return xa_dwl_inv_push_exprs(al_tail(args), sh, rest); }, [&]() { return rest; });
         return xa_dwl_inv_walk(wl1, fname, pnames, inv1, mut1);
-      } else if (al_equal(hn, "let")) {
+      } else if (al_equal(hn, "let") || al_equal(hn, "par-let")) {
         if (al_is_pair(args)) {
           const auto lr = xa_dwl_inv_push_let(al_head(args), sh, rest, sh);
           const auto wl1 = xa_dwl_inv_push_exprs(al_tail(args), al_tail(lr), al_head(lr));
@@ -741,7 +745,7 @@ inline std::string al_string_downcase(std::string s) {
         } else {
           return xa_dwl_inv_walk(rest, fname, pnames, inv, mut);
         }
-      } else if (al_equal(hn, "mv-let") || al_equal(hn, "multiple-value-bind")) {
+      } else if (al_equal(hn, "mv-let") || al_equal(hn, "bind") || al_equal(hn, "multiple-value-bind")) {
         if (al_is_pair(args) && al_is_pair(al_tail(args))) {
           const auto wl1 = al_cons(al_cons(al_head(al_tail(args)), sh), rest);
           const auto wl2 = xa_dwl_inv_push_exprs(
@@ -1355,14 +1359,14 @@ inline std::string al_string_downcase(std::string s) {
     if ((w & int64_t{4292873216LL}) == (al_truthy(load_p) ? int64_t{4164943872LL} : int64_t{4160749568LL})) {
       const auto imm9 = (al_shr(w, int64_t{12}) & int64_t{511});
       const auto d = al_fx_add(boff, al_if((imm9 >= int64_t{256}), [&]() { return al_fx_sub(imm9, int64_t{512}); }, [&]() { return imm9; }));
-      if (rt < int64_t{31}) {
+      if ((!al_truthy(load_p)) || (rt < int64_t{31})) {
         return al_list(al_cons(rt, d));
       } else {
         return nullptr;
       }
     } else if ((w & int64_t{4290772992LL}) == (al_truthy(load_p) ? int64_t{4181721088LL} : int64_t{4177526784LL})) {
       const auto d = al_fx_add(boff, al_fx_mul(int64_t{8}, (al_shr(w, int64_t{10}) & int64_t{4095})));
-      if (rt < int64_t{31}) {
+      if ((!al_truthy(load_p)) || (rt < int64_t{31})) {
         return al_list(al_cons(rt, d));
       } else {
         return nullptr;
@@ -1370,8 +1374,8 @@ inline std::string al_string_downcase(std::string s) {
     } else if ((w & int64_t{4290772992LL}) == (al_truthy(load_p) ? int64_t{2839543808LL} : int64_t{2835349504LL})) {
       const auto imm7 = (al_shr(w, int64_t{15}) & int64_t{127});
       const auto d = al_fx_add(boff, al_fx_mul(int64_t{8}, al_if((imm7 >= int64_t{64}), [&]() { return al_fx_sub(imm7, int64_t{128}); }, [&]() { return imm7; })));
-      const auto a1 = al_if((rt2 < int64_t{31}), [&]() { return al_list(al_cons(rt2, al_fx_add(d, int64_t{8}))); }, [&]() { return nullptr; });
-      if (rt < int64_t{31}) {
+      const auto a1 = al_if(((!al_truthy(load_p)) || (rt2 < int64_t{31})), [&]() { return al_list(al_cons(rt2, al_fx_add(d, int64_t{8}))); }, [&]() { return nullptr; });
+      if ((!al_truthy(load_p)) || (rt < int64_t{31})) {
         return al_cons(al_cons(rt, d), a1);
       } else {
         return a1;
@@ -1566,7 +1570,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto r = al_head(sp);
     const auto d = al_tail(sp);
     const auto s1 = xa_dwl_slot_kill_rng(slots, d, al_fx_add(d, int64_t{8}), nullptr);
-    const auto s2 = al_if((!((mask & xa_dwl_bit(r)) == int64_t{0})), [&]() { return xa_dwl_slot_add(s1, d, nullptr); }, [&]() { return s1; });
+    const auto s2 = al_if(((r >= int64_t{0}) && (r < int64_t{31}) && (!((mask & xa_dwl_bit(r)) == int64_t{0}))), [&]() { return xa_dwl_slot_add(s1, d, nullptr); }, [&]() { return s1; });
     return xa_dwl_apply_spills(mask, s2, al_tail(spills));
   }
 }

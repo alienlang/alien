@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 201 fns, 0 structs | 68 effectful]
+% [Alien pure view (erlang) | 205 fns, 0 structs | 68 effectful]
 % effects: sys-exec=14, spawn=2
 -module(alien_mod).
 -export([xal_mac_tolower/1, xal_mac_delim_p/1, xal_mac_skip_cmt/3, xal_mac_skip_str/3, xal_mac_match_at_p/3, xal_mac_bar_unesc/1, xal_mac_defmacro_byte/1, xal_mac_scan_bar/5, xal_may_have_defmacro_loop/4, xal_any_has_defmacro_loop_with/2, xal_any_has_defmacro_loop/1, xal_package_unit_srcs_loop_with/4, xal_package_unit_srcs_loop/3, xal_prelude_macro_names_loop/2, xal_prelude_macro_names/1, xal_unit_needs_mexp_loop/4, xal_unit_needs_mexp_p/2, xal_xme_path_narrow/7, xal_index_pre_mod_entries/2, xal_split_prelude_parts/5, xal_split_prelude/2, xal_unit_mod_refs_loop/8, xal_unit_narrow_pre_shas/2, xal_ref_mod_entries_loop/3, xal_xme_collect_loop/14, xal_xme_load_fstats/7, xal_upre_path/5, xal_parse_upre/1, xal_cleanup_upre_tmps/2, xal_exec_upre_job_nt/2, xal_upre_collect_loop/10, xal_upre_merge_types/2, xal_upre_types_list/3, xal_upre_put_strs/2, xal_upre_put_mod_pubs/2, xal_upre_put_mod_exps/3, xal_upre_refs_hit_pub_p/2, xal_upre_merge_mods/3, xal_upre_merge_items/4, xal_format_sexp_lines/2, xal_upre_load_merge/11, xal_prepare_macro_fstats_with/8, xal_prelude_memo_path/3, xal_package_all_src/2, xal_extract_macro_prelude/4, xal_macro_fstats_from_prelude/11, xal_prepare_macro_fstats_full/10, xal_prepare_macro_fstats/7, xal_plan_user_objs/23, xal_plan_all_objs/7, xal_ns_to_ms10/1, xal_fmt_ms10/1, xal_cleanup_stage_info/1, xal_finish_build_staged/8, xal_reap_stale_tmps_script/0, xal_reap_old_format_script/0, xal_hex_run_p/3, xal_legacy_hex16_before_p/2, xal_may_be_legacy_entry_p/1, xal_scan_reap_needs_loop/3, xal_cache_reap_needs/1, xal_check_cache_entries_script/0, xal_has_bad_ctrl_loop/3, xal_has_bad_ctrl_p/1, xal_abs_path_p/1, xal_has_dot_seg_p/1, xal_lstat_symlink_p/1, xal_dir_p/1, xal_match_at_loop/5, xal_proc_env_find_loop/5, xal_getenv/1, xal_current_dir/0, xal_realpath_f_loop/4, xal_realpath_f/1, xal_logical_cwd/0, xal_walk_abs_symlink_stack/2, xal_check_abs_symlink_hit/1, xal_path_symlink_hit/1, xal_prepare_cache_dir/1, xal_strip_trail_slashes_loop/2, xal_strip_trail_slashes/1, xal_split_segs_loop/5, xal_split_segs/1, xal_abs_parent/1, xal_realpath_m_loop/3, xal_realpath_missing/1, xal_resolve_out_native/1, xal_in_dir_p/2, xal_stat_may_be_ef_p/2, xal_read_proc_env/0, xal_env_get_loop/5, xal_env_get/2, xal_default_key_from_env/1, xal_trim_trail_lf/2, xal_sh_resolve_out_script/0, xal_format_cache_alias/1, xal_output_cache_alias_sh/5, xal_native_same_p/4, xal_native_in_dir_p/5, xal_output_cache_alias/5, xal_output_input_alias_loop/3, xal_output_input_alias_native_loop/5, xal_output_input_alias/2, xal_norm_target/1, xal_preflight_build/2, xal_cache_dir_access_err/1, xal_compiler_build_mode_ex/6, xal_o2_mode_p/1, xal_acr_mode_of/1, xal_build_dd_flags_ext/1, xal_rt_acr_key/3, xal_build_manifest_target_tc/7, xal_build_manifest_target/6, xal_rt_compile_worker/2, xal_join_rt_actor/1, xal_incr_pipeline/20, xal_run_miss_build/21, xal_ensure_cached_compiler_snap/3, xal_run_miss_with_compiler/21, xal_build_manifest_private/5, xal_tgen_mod_of/1, xal_tgen_name_p/1, xal_tgen_int_in_p/3, xal_tgen_tp_p/1, xal_tgen_tps_p/2, xal_tgen_def_p/2, xal_tgen_links_p/2, xal_tgen_stub_tail_p/1, xal_tgen_cap_spec_p/1, xal_tgen_bang_p/1, xal_tgen_all_bang_p/1, xal_tgen_has_body_p/1, xal_tgen_stub_p/3, xal_tgen_has_rest_p/1, xal_tgen_valid_p/1, xal_tgen_frees_p/1, xal_tgen_forms/2, xal_tgen_add_names/3, xal_tgen_add_links/3, xal_tgen_tokens/3, xal_tgen_ext_val/1, xal_tgen_link_map/2, xal_tgen_link_map_one/2, xal_tgen_extend/7, xal_tgen_bin_names/4, xal_tgen_add_externs/2, xal_tgen_ext_names/2, xal_tgen_add_externs_loop/4, xal_comdat_sym_p/1, xal_dup_sym_fn/1, xal_comdat_agree_p/3, xal_comdat_ident_p/3, xal_dup_syms_bin/7, xal_dup_syms_loop/3, xal_check_dup_syms/1, xal_stub_cap_mask/1, xal_stub_cap_list_mask/2, xal_xif_seed_impl_caps/3, xal_sig_stdlib_overrides/5, xal_sig_overrides_of/3, xal_sig_override_sigs/7, xal_build_ext_target_manifest/7, xal_dbg_mode_p/1, xal_build_linux_dbg_manifest/7]).
@@ -3538,90 +3538,97 @@ xal_build_manifest_private(ManifestPath, OutElf, Compiler, CacheDir, WbPair) ->
             true -> xal_fail_staged(StageInfo, "Invalid workers (must be 0..64)");
             false -> case ((BssSize < 0) orelse (BssSize > 268435456)) of
                 true -> xal_fail_staged(StageInfo, "Invalid bss-size (must be 0..268435456)");
-                false -> case (Target =:= "aarch64-apple-darwin") of
-                    true -> xal_build_macho_manifest(ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
-                    false -> case ((Target =:= "aarch64-apple-ios") orelse
-                        (Target =:= "aarch64-apple-ios-sim") orelse
-                        (Target =:= "x86_64-pc-windows-msvc")) of
-                        true -> xal_build_ext_target_manifest(Target, ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
-                        false -> case al_truthy(xal_dbg_mode_p(TcMode)) of
-                            true -> xal_build_linux_dbg_manifest(Target, ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
-                            false -> xal_let_chain(
-                                xal_fail_staged(StageInfo),
-                                (nw(
-                                    case (Workers =< 0) of
-                                        true -> 4;
-                                        false -> Workers
-                                    end
-                                ))(t_scan0(sys_time_ns()), plan_path(xal_path_join(CacheDir, xal_plan_file_name_for(Target))), bind_ok(calias(cerr), xal_output_cache_alias(OutElf, CacheDir, KeyPath, 'plan-path', StagingDir)), fail_if(calias), begin
-                                    {values, UserPaths, Merr} = case al_truthy(PreUpaths) of
-                                        true -> {values, PreUpaths, nil};
-                                        false -> xal_read_manifest(ManifestPath)
-                                    end,
-                                    nil
-                                end, begin
-                                    {values, Alias, AliasErr} = case ((not al_truthy(merr)) andalso (PreUpaths =:= nil orelse PreUpaths =:= [])) of
-                                        true -> xal_output_input_alias(OutElf, [CompilerLabel | al_cons(ManifestPath, 'user-paths')]);
-                                        false -> {values, nil, nil}
-                                    end,
-                                    nil
-                                end, fail_if(merr), fail_if('alias-err'), fail_when(alias, ("XAO output aliases a build input: " ++ alias)), bind_ok(fstats('src-map', ferr), xal_hash_all_sources_with_srcs('user-paths', nw)), n_user(xal_list_len('user-paths')), mkey(xal_manifest_key(CompKey, fstats)), begin
-                                    {values, PlanOk, PIncStd, PX2s, PRaws} = xal_try_load_plan_par(Secret, 'plan-path', mkey, CacheDir, nw),
-                                    nil
-                                end),
-                                case al_truthy('plan-ok') of
-                                    true ->
-                                        ScanNs = al_wrap((sys_time_ns() - 't-scan0')),
-                                        NAll = xal_list_len('p-x2s'),
-                                        Meta = al_vec([
-                                            OutElf,
-                                            ManifestPath,
-                                            CompilerLabel,
-                                            CacheDir,
-                                            'n-user',
-                                            'p-inc-std',
-                                            NAll,
-                                            0,
-                                            'n-user',
-                                            0,
-                                            true,
-                                            true,
-                                            nw,
-                                            BssSize,
-                                            Secret
-                                        ]),
-                                        xal_finish_build_staged('p-x2s', 'p-raws', nil, Meta, TTot0, ScanNs, 0, StageInfo);
-                                    false ->
-                                        DupErr = xal_manifest_dup_err_with_srcs('user-paths', nw, 'src-map'),
-                                        case is_list(DupErr) of
-                                            true -> xal_fail_staged(StageInfo, DupErr);
-                                            false ->
-                                                xal_run_miss_with_compiler(
-                                                    'user-paths',
-                                                    fstats,
-                                                    'src-map',
-                                                    mkey,
-                                                    'plan-path',
-                                                    ManifestPath,
-                                                    OutElf,
-                                                    CompilerBin,
-                                                    CompBytes,
-                                                    CompKey,
-                                                    CompilerLabel,
-                                                    Secret,
-                                                    Target,
-                                                    IsA64,
-                                                    CacheDir,
-                                                    nw,
-                                                    BssSize,
-                                                    TTot0,
-                                                    't-scan0',
-                                                    StageInfo,
-                                                    TcMode
-                                                )
+                false -> case (al_truthy(xal_dbg_mode_p(TcMode)) andalso
+                    (not ((Target =:= "x86_64-linux") orelse (Target =:= "aarch64-linux")))) of
+                    true -> xal_fail_staged(
+                        StageInfo,
+                        ("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " ++ Target)
+                    );
+                    false -> case (Target =:= "aarch64-apple-darwin") of
+                        true -> xal_build_macho_manifest(ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
+                        false -> case ((Target =:= "aarch64-apple-ios") orelse
+                            (Target =:= "aarch64-apple-ios-sim") orelse
+                            (Target =:= "x86_64-pc-windows-msvc")) of
+                            true -> xal_build_ext_target_manifest(Target, ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
+                            false -> case al_truthy(xal_dbg_mode_p(TcMode)) of
+                                true -> xal_build_linux_dbg_manifest(Target, ManifestPath, OutElf, Compiler, CacheDir, WbPair, TTot0);
+                                false -> xal_let_chain(
+                                    xal_fail_staged(StageInfo),
+                                    (nw(
+                                        case (Workers =< 0) of
+                                            true -> 4;
+                                            false -> Workers
                                         end
-                                end
-                            )
+                                    ))(t_scan0(sys_time_ns()), plan_path(xal_path_join(CacheDir, xal_plan_file_name_for(Target))), bind_ok(calias(cerr), xal_output_cache_alias(OutElf, CacheDir, KeyPath, 'plan-path', StagingDir)), fail_if(calias), begin
+                                        {values, UserPaths, Merr} = case al_truthy(PreUpaths) of
+                                            true -> {values, PreUpaths, nil};
+                                            false -> xal_read_manifest(ManifestPath)
+                                        end,
+                                        nil
+                                    end, begin
+                                        {values, Alias, AliasErr} = case ((not al_truthy(merr)) andalso (PreUpaths =:= nil orelse PreUpaths =:= [])) of
+                                            true -> xal_output_input_alias(OutElf, [CompilerLabel | al_cons(ManifestPath, 'user-paths')]);
+                                            false -> {values, nil, nil}
+                                        end,
+                                        nil
+                                    end, fail_if(merr), fail_if('alias-err'), fail_when(alias, ("XAO output aliases a build input: " ++ alias)), bind_ok(fstats('src-map', ferr), xal_hash_all_sources_with_srcs('user-paths', nw)), n_user(xal_list_len('user-paths')), mkey(xal_manifest_key(CompKey, fstats)), begin
+                                        {values, PlanOk, PIncStd, PX2s, PRaws} = xal_try_load_plan_par(Secret, 'plan-path', mkey, CacheDir, nw),
+                                        nil
+                                    end),
+                                    case al_truthy('plan-ok') of
+                                        true ->
+                                            ScanNs = al_wrap((sys_time_ns() - 't-scan0')),
+                                            NAll = xal_list_len('p-x2s'),
+                                            Meta = al_vec([
+                                                OutElf,
+                                                ManifestPath,
+                                                CompilerLabel,
+                                                CacheDir,
+                                                'n-user',
+                                                'p-inc-std',
+                                                NAll,
+                                                0,
+                                                'n-user',
+                                                0,
+                                                true,
+                                                true,
+                                                nw,
+                                                BssSize,
+                                                Secret
+                                            ]),
+                                            xal_finish_build_staged('p-x2s', 'p-raws', nil, Meta, TTot0, ScanNs, 0, StageInfo);
+                                        false ->
+                                            DupErr = xal_manifest_dup_err_with_srcs('user-paths', nw, 'src-map'),
+                                            case is_list(DupErr) of
+                                                true -> xal_fail_staged(StageInfo, DupErr);
+                                                false ->
+                                                    xal_run_miss_with_compiler(
+                                                        'user-paths',
+                                                        fstats,
+                                                        'src-map',
+                                                        mkey,
+                                                        'plan-path',
+                                                        ManifestPath,
+                                                        OutElf,
+                                                        CompilerBin,
+                                                        CompBytes,
+                                                        CompKey,
+                                                        CompilerLabel,
+                                                        Secret,
+                                                        Target,
+                                                        IsA64,
+                                                        CacheDir,
+                                                        nw,
+                                                        BssSize,
+                                                        TTot0,
+                                                        't-scan0',
+                                                        StageInfo,
+                                                        TcMode
+                                                    )
+                                            end
+                                    end
+                                )
+                            end
                         end
                     end
                 end
@@ -4418,6 +4425,18 @@ xal_sig_override_sigs(Names, Smap, Ovr, Sovr, Gmap, Umap, Cmap) ->
             end
     end.
 
+%% Read an unsigned 16-bit little-endian integer at byte offset `off` in `bs`.
+% local
+% -spec xal_coff_u16le(string(), integer()) -> integer().
+xal_coff_u16le(Bs, Off) ->
+    (al_at(Bs, Off) bor al_wrap((al_at(Bs, al_wrap((Off + 1))) bsl 8))).
+
+%% Read an unsigned 32-bit little-endian integer at byte offset `off` in `bs`.
+% local
+% -spec xal_coff_u32le(string(), integer()) -> integer().
+xal_coff_u32le(Bs, Off) ->
+    ((al_at(Bs, Off) bor al_wrap((al_at(Bs, al_wrap((Off + 1))) bsl 8))) bor (al_wrap((al_at(Bs, al_wrap((Off + 2))) bsl 16)) bor al_wrap((al_at(Bs, al_wrap((Off + 3))) bsl 24)))).
+
 %% Encode an unsigned 32-bit big-endian integer as a 4-byte binary string for COFF `.lib` linker member `/`.
 % local
 % -spec xal_coff_u32be(integer()) -> string().
@@ -4432,9 +4451,9 @@ xal_coff_x64_valid_p(Bs) ->
     case (N < 20) of
         true -> nil;
         false ->
-            Mach = xal_elf_u16le(Bs, 0),
-            SymOff = xal_u32_le(Bs, 8),
-            Nsyms = xal_u32_le(Bs, 12),
+            Mach = xal_coff_u16le(Bs, 0),
+            SymOff = xal_coff_u32le(Bs, 8),
+            Nsyms = xal_coff_u32le(Bs, 12),
             ((Mach =:= 34404) andalso
                 ((SymOff =:= 0) orelse
                     ((SymOff >= 20) andalso (al_wrap((SymOff + al_wrap((Nsyms * 18)))) =< N))))
@@ -4453,9 +4472,9 @@ xal_coff_nul_end(Bs, I, Lim) ->
 % local
 % -spec xal_coff_sym_name(string(), integer(), integer(), integer()) -> string().
 xal_coff_sym_name(Bs, Pos, StrtabOff, N) ->
-    case (xal_u32_le(Bs, Pos) =:= 0) of
+    case (xal_coff_u32le(Bs, Pos) =:= 0) of
         true ->
-            Soff = al_wrap((StrtabOff + xal_u32_le(Bs, al_wrap((Pos + 4))))),
+            Soff = al_wrap((StrtabOff + xal_coff_u32le(Bs, al_wrap((Pos + 4))))),
             case ((Soff < StrtabOff) orelse (Soff >= N)) of
                 true -> "";
                 false -> al_sub(Bs, Soff, xal_coff_nul_end(Bs, Soff, N))
@@ -4471,7 +4490,7 @@ xal_coff_ext_syms_loop(Bs, SymOff, Nsyms, StrtabOff, N, Idx, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Pos = al_wrap((SymOff + al_wrap((Idx * 18)))),
-            Sec = xal_elf_u16le(Bs, al_wrap((Pos + 12))),
+            Sec = xal_coff_u16le(Bs, al_wrap((Pos + 12))),
             Sclass = al_at(Bs, al_wrap((Pos + 16))),
             Naux = al_at(Bs, al_wrap((Pos + 17))),
             NextIdx = al_wrap((Idx + al_wrap((1 + Naux)))),
@@ -4536,8 +4555,8 @@ xal_coff_nul_join(Syms, Acc) ->
 % -spec xal_coff_lib_pack(string(), string()) -> string().
 xal_coff_lib_pack(MemberName, ObjBytes) ->
     N = al_len(ObjBytes),
-    SymOff = xal_u32_le(ObjBytes, 8),
-    Nsyms = xal_u32_le(ObjBytes, 12),
+    SymOff = xal_coff_u32le(ObjBytes, 8),
+    Nsyms = xal_coff_u32le(ObjBytes, 12),
     StrtabOff = al_wrap((SymOff + al_wrap((Nsyms * 18)))),
     Syms = case ((SymOff > 0) andalso (Nsyms > 0)) of
         true -> xal_coff_ext_syms_loop(ObjBytes, SymOff, Nsyms, StrtabOff, N, 0, nil);
@@ -4570,8 +4589,8 @@ xal_coff_lib_pack(MemberName, ObjBytes) ->
 
 %% Build `xa-compile-air-obj-cli` argv for iOS (`--lib` enforced), iOS-Sim (`--lib`), or Win64 COFF targets.
 % local
-% -spec xal_ext_obj_argv(string(), string(), string(), string(), string(), string(), string(), xal_strlist()) -> xal_strlist().
-xal_ext_obj_argv(CompBin, Target, TcMode, InFlag, InVal, OutObj, Cwd, DbgSrcs) ->
+% -spec xal_ext_obj_argv(string(), string(), string(), string(), string(), string()) -> xal_strlist().
+xal_ext_obj_argv(CompBin, Target, TcMode, InFlag, InVal, OutObj) ->
     IsIos = ((Target =:= "aarch64-apple-ios") orelse (Target =:= "aarch64-apple-ios-sim")),
     B0 = ([CompBin, "--call", "xa-compile-air-obj-cli", "--", "--target", Target] ++ case al_truthy(IsIos) of
     true -> ["--lib", "--out-obj", OutObj];
@@ -4612,12 +4631,7 @@ end),
         true -> (B5 ++ [Dp]);
         false -> B5
     end,
-    Dflags = xal_dbg_obj_cli_flags(TcMode, Cwd, DbgSrcs),
-    B7 = case al_truthy(Dflags) of
-        true -> (B6 ++ Dflags);
-        false -> B6
-    end,
-    (B7 ++ [InFlag, InVal]).
+    (B6 ++ [InFlag, InVal]).
 
 %% Compile or reuse the cached iOS Mach-O `.o` or Win64 COFF `.obj` using the verified compiler snapshot and
 %% TOCTOU-free staged source copies, with key-bound SHA-256 verification and mode-0600 atomic cache publication.
@@ -4627,23 +4641,7 @@ end),
 xal_ext_ensure_obj(Target, TopoIdxs, Fvec, OrdHashes, SrcMap, Compiler, TcMode, CacheDir) ->
     IsWin = (Target =:= "x86_64-pc-windows-msvc"),
     CompKey = al_at(Compiler, 1),
-    DbgP = xal_dbg_mode_p(TcMode),
-    Cwd = case al_truthy(DbgP) of
-        true -> xal_dbg_cwd();
-        false -> ""
-    end,
-    AbsPaths = case al_truthy(DbgP) of
-        true -> xal_dbg_abs_paths(Cwd, xal_macho_idx_field(TopoIdxs, Fvec, 1, nil), nil);
-        false -> nil
-    end,
-    DbgSrcs = case al_truthy(DbgP) of
-        true -> lists:reverse(AbsPaths);
-        false -> nil
-    end,
-    Okey = case al_truthy(DbgP) of
-        true -> xal_hash16_multi(["ext-obj-dbg-v1" | [CompKey | [Target | [TcMode | al_cons(Cwd, (AbsPaths ++ OrdHashes))]]]]);
-        false -> xal_hash16_multi(["ext-obj-v1" | [CompKey | [Target | al_cons(TcMode, OrdHashes)]]])
-    end,
+    Okey = xal_hash16_multi(["ext-obj-v1" | [CompKey | [Target | al_cons(TcMode, OrdHashes)]]]),
     Pfx = case al_truthy(IsWin) of
         true -> "coff_";
         false -> "ios_"
@@ -4723,9 +4721,7 @@ xal_ext_ensure_obj(Target, TopoIdxs, Fvec, OrdHashes, SrcMap, Compiler, TcMode, 
                                             _ ->
                                                 al_car(StagedPaths)
                                         end,
-                                        TmpObj,
-                                        Cwd,
-                                        DbgSrcs
+                                        TmpObj
                                     ),
                                     Ex = sys_exec(Argv, ""),
                                     case al_truthy(TmpMan) of
@@ -4781,35 +4777,22 @@ xal_ext_ensure_obj(Target, TopoIdxs, Fvec, OrdHashes, SrcMap, Compiler, TcMode, 
 
 %% Build deterministic JSON link plan sidecar for iOS, iOS-Sim, or Win64 cached static libraries.
 % local
-% -spec xal_ext_link_plan_json(string(), string(), string(), integer(), integer(), boolean(), boolean()) -> string().
-xal_ext_link_plan_json(Target, OutPath, ObjPath, ParseHits, ParseMisses, ObjHit, DbgP) ->
+% -spec xal_ext_link_plan_json(string(), string(), string(), integer(), integer(), boolean()) -> string().
+xal_ext_link_plan_json(Target, OutPath, ObjPath, ParseHits, ParseMisses, ObjHit) ->
     Cmd = case (Target =:= "aarch64-apple-ios") of
         true -> ["clang", "-arch", "arm64", "-mios-version-min=17.0", "-Wl,-dead_strip", OutPath];
         false -> case (Target =:= "aarch64-apple-ios-sim") of
             true -> ["clang", "-arch", "arm64", "-mios-simulator-version-min=17.0", "-Wl,-dead_strip", OutPath];
-            false -> case al_truthy(DbgP) of
-                true -> [
-                    "lld-link",
-                    "/nologo",
-                    "/debug:dwarf",
-                    "/subsystem:console",
-                    OutPath,
-                    "kernel32.lib",
-                    "ws2_32.lib",
-                    "bcrypt.lib",
-                    "libcmt.lib"
-                ];
-                false -> [
-                    "lld-link",
-                    "/nologo",
-                    "/subsystem:console",
-                    OutPath,
-                    "kernel32.lib",
-                    "ws2_32.lib",
-                    "bcrypt.lib",
-                    "libcmt.lib"
-                ]
-            end
+            false -> [
+                "lld-link",
+                "/nologo",
+                "/subsystem:console",
+                OutPath,
+                "kernel32.lib",
+                "ws2_32.lib",
+                "bcrypt.lib",
+                "libcmt.lib"
+            ]
         end
     end,
     bytes_concat(
@@ -4835,12 +4818,6 @@ xal_ext_link_plan_json(Target, OutPath, ObjPath, ParseHits, ParseMisses, ObjHit,
             ",\n",
             "  \"obj_hit\": ",
             case al_truthy(ObjHit) of
-                true -> "true";
-                false -> "false"
-            end,
-            ",\n",
-            "  \"debug\": ",
-            case al_truthy(DbgP) of
                 true -> "true";
                 false -> "false"
             end,
@@ -4919,15 +4896,7 @@ end),
                                                 true -> xal_coff_lib_pack("app.obj", ObjBytes);
                                                 false -> xal_bsd_ar_pack("app.o", ObjBytes)
                                             end,
-                                            PlanJson = xal_ext_link_plan_json(
-                                                Target,
-                                                OutPath,
-                                                ObjPath,
-                                                ParseHits,
-                                                ParseMisses,
-                                                ObjHit,
-                                                xal_dbg_mode_p(TcMode)
-                                            ),
+                                            PlanJson = xal_ext_link_plan_json(Target, OutPath, ObjPath, ParseHits, ParseMisses, ObjHit),
                                             LinkErr = xal_macho_publish_pair(OutPath, ArBytes, PlanP, PlanJson, StageInfo),
                                             case al_truthy(LinkErr) of
                                                 true -> xal_fail_staged(StageInfo, LinkErr);
@@ -5248,11 +5217,50 @@ xal_dbg_hashes_match_p(Ps, Hs) ->
         end
     end.
 
-%% Expand both RW `PT_LOAD` `p_memsz` and the `.bss` `Elf64_Shdr` `sh_size` when `--bss-size > 180224`.
+%% Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+% local
+% -spec xal_dbg_rd_u64_le(string(), integer()) -> integer().
+xal_dbg_rd_u64_le(Bs, Off) ->
+    (al_at(Bs, Off) bor (al_wrap((al_at(Bs, al_wrap((Off + 1))) bsl 8)) bor (al_wrap((al_at(Bs, al_wrap((Off + 2))) bsl 16)) bor (al_wrap((al_at(Bs, al_wrap((Off + 3))) bsl 24)) bor (al_wrap((al_at(Bs, al_wrap((Off + 4))) bsl 32)) bor (al_wrap((al_at(Bs, al_wrap((Off + 5))) bsl 40)) bor (al_wrap((al_at(Bs, al_wrap((Off + 6))) bsl 48)) bor al_wrap((al_at(Bs, al_wrap((Off + 7))) bsl 56))))))))).
+
+%% Encode a 64-bit integer as 8 little-endian bytes.
+% local
+% -spec xal_dbg_wr_u64_le(integer()) -> string().
+xal_dbg_wr_u64_le(V) ->
+    bytes_concat(
+        [
+            bytes_byte((V band 255)),
+            bytes_byte(((V bsr 8) band 255)),
+            bytes_byte(((V bsr 16) band 255)),
+            bytes_byte(((V bsr 24) band 255)),
+            bytes_byte(((V bsr 32) band 255)),
+            bytes_byte(((V bsr 40) band 255)),
+            bytes_byte(((V bsr 48) band 255)),
+            bytes_byte(((V bsr 56) band 255))
+        ]
+    ).
+
+%% Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
 % local
 % -spec xal_dbg_patch_bss_size(string(), integer()) -> string() | nil.
 xal_dbg_patch_bss_size(Bs, BssSize) ->
-    xal_dbg_patch_elf_bss_size(Bs, BssSize).
+    case (BssSize =:= 180224) of
+        true -> Bs;
+        false -> case ((al_len(Bs) < 176) orelse
+            (not (al_at(Bs, 120) =:= 1)) orelse
+            (not (al_at(Bs, 121) =:= 0)) orelse
+            (not (al_at(Bs, 122) =:= 0)) orelse
+            (not (al_at(Bs, 123) =:= 0)) orelse
+            (not (al_at(Bs, 124) =:= 6)) orelse
+            (not (al_at(Bs, 125) =:= 0)) orelse
+            (not (al_at(Bs, 126) =:= 0)) orelse
+            (not (al_at(Bs, 127) =:= 0))) of
+            true -> nil;
+            false -> OldMemsz = xal_dbg_rd_u64_le(Bs, 160),
+            NewMemsz = al_wrap((OldMemsz + al_wrap((BssSize - 180224)))),
+            bytes_concat([al_sub(Bs, 0, 160), xal_dbg_wr_u64_le(NewMemsz), al_sub(Bs, 168, al_len(Bs))])
+        end
+    end.
 
 %% Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
 % local
@@ -5260,14 +5268,14 @@ xal_dbg_patch_bss_size(Bs, BssSize) ->
 % -spec xal_dbg_ensure_elf(string(), xal_strlist(), xal_strlist(), list(), string(), integer(), string(), string()) -> any().
 xal_dbg_ensure_elf(Target, AbsPaths, OrdHashes, Compiler, TcMode, BssSize, CacheDir, Cwd) ->
     CompKey = al_at(Compiler, 1),
-    Dkey = xal_hash16_multi(["elf-dbg-v2" | [CompKey | [Target | [TcMode | [al_str(BssSize) | al_cons(Cwd, (AbsPaths ++ OrdHashes))]]]]]),
+    Dkey = xal_hash16_multi(["elf-dbg-v1" | [CompKey | [Target | [TcMode | [al_str(BssSize) | al_cons(Cwd, (AbsPaths ++ OrdHashes))]]]]]),
     ElfPath = xal_path_join(CacheDir, ("elfdbg_" ++ Dkey ++ ".elf")),
     ShaPath = xal_path_join(CacheDir, ("elfdbg_" ++ Dkey ++ ".sha256")),
     CElf = xal_read_input(ElfPath),
     CSha = xal_read_input(ShaPath),
     HitP = case al_truthy(xal_dbg_elf_valid_p(CElf)) of
         true ->
-            (is_list(CSha) andalso (xal_sha256_hex(("ELF-DBG-V2\n" ++ Dkey ++ "\n" ++ CElf)) =:= CSha));
+            (is_list(CSha) andalso (xal_sha256_hex(("ELF-DBG-V1\n" ++ Dkey ++ "\n" ++ CElf)) =:= CSha));
         false -> nil
     end,
     case al_truthy(HitP) of
@@ -5315,14 +5323,14 @@ xal_dbg_ensure_elf(Target, AbsPaths, OrdHashes, Compiler, TcMode, BssSize, Cache
                                             case (Bs =:= nil orelse Bs =:= []) of
                                                 true ->
                                                     al_try(fun() -> sys_unlink(TmpElf) end),
-                                                    {values, nil, nil, "Cannot patch RW PT_LOAD p_memsz and .bss sh_size for --bss-size in -g ELF64"};
+                                                    {values, nil, nil, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64"};
                                                 false ->
                                                     WroteP = case (BssSize =:= 180224) of
                                                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                                         _ ->
                                                             bytes_write_file(Bs, TmpElf, 384)
                                                     end,
-                                                    Dig = xal_sha256_hex(("ELF-DBG-V2\n" ++ Dkey ++ "\n" ++ Bs)),
+                                                    Dig = xal_sha256_hex(("ELF-DBG-V1\n" ++ Dkey ++ "\n" ++ Bs)),
                                                     ChOk = case al_truthy(WroteP) of
                                                         true ->
                                                             (al_car(sys_exec(["/bin/chmod", "0600", TmpElf], "")) =:= 0);

@@ -4347,10 +4347,12 @@ xa_rt_media_probe_x64_ir() ->
     sub_ri(11, 1),
     jmp(2),
     label(3),
-    movzx_rm8(0, 9, 1),
-    cmp_ri(0, 0),
-    jcc("ne", 1),
     movzx_rm8(0, 9, 0),
+    cmp_ri(0, 0),
+    jcc("e", 1),
+    movzx_rm8(2, 9, 1),
+    cmp_ri(2, 0),
+    jcc("ne", 1),
     cmp_ri(0, 49),
     jcc("e", 9),
     cmp_ri(0, 50),
@@ -5622,7 +5624,7 @@ xa_be_x64_sdot_save(Xs, Off, StoreP, St) ->
 xa_be_x64_sdot_temp(Avoid) ->
     xa_be_x64_pick_temp_loop([15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], Avoid).
 
-%% Bitmask of XMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
+%% Bitmask of XMM/YMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
 % local
 % -spec xa_be_x64_sdot_used_xmms(any(), integer(), integer(), integer()) -> any().
 xa_be_x64_sdot_used_xmms(Xm, I, N, Mask) ->
@@ -5635,7 +5637,7 @@ xa_be_x64_sdot_used_xmms(Xm, I, N, Mask) ->
                 Xm,
                 al_wrap((I + 1)),
                 N,
-                case ((is_list(Xl) andalso Xl =/= []) andalso (al_car(Xl) =:= xmm)) of
+                case ((is_list(Xl) andalso Xl =/= []) andalso ((al_car(Xl) =:= xmm) orelse (al_car(Xl) =:= ymm))) of
                     true -> (Mask bor al_wrap((1 bsl (al_cdr(Xl) band 63))));
                     false -> Mask
                 end

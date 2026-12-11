@@ -2890,8 +2890,23 @@ func xaDwX64FfiSweep(_ pts: Any?, _ evs: Any?, _ all: Any?, _ pending: Any?, _ f
             let arg = xaDwcPkArg(pk)
             let cfa1 = xaDwcStepEv(`in`.0, pk, kind, evs.1, all, fnlen, nil)
             let bit = xaDwX64FfiBit(arg)
+            let expSp = ({
+                if arg == 3 {
+                    return 16
+                } else if arg == 12 {
+                    return 32
+                } else if arg == 13 {
+                    return 40
+                } else if arg == 14 {
+                    return 48
+                } else if arg == 15 {
+                    return 56
+                } else {
+                    return -1
+                }
+            }())
             let cm1 = ({
-                if (kind == 1 && p >= pro && p < (pro + 10) && !(bit == 0)) {
+                if (kind == 1 && p >= pro && p < (pro + 10) && !(bit == 0) && xaDwcStSp(cfa1) == expSp) {
                     return `in`.1 | bit
                 } else if (kind == 2 && !(bit == 0)) {
                     return `in`.1 & (bit ^ 31)
