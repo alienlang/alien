@@ -6,6 +6,7 @@
 
 (module bench_cohorts
   (import bench_jcs :as bj)
+  (import bench_pins :as bp)
   (import bench_quality :as bq)
   (import bench_replay :as br)
   (import bench_screens :as bs)
@@ -17,6 +18,7 @@
           replayout-head-sha replayout-cohorts replayout-cohort-order
           replayout-void-by-k replayout-void-total replayout-anomalies replayout-replayed-verdicts
           derive-claim-key derive-claim-key-base
+          claim-stale-pass-excluded?
           lookup-governing-quality
           replay-cohorts-and-results)
 
@@ -413,155 +415,13 @@
                         (cohortstate-invalid-at cs) (cohortstate-term-inelig-at cs) (cohortstate-void-for-k cs)
                         (cohortstate-pins-sha cs) (cohortstate-stale-pins cs))))
 
-  ;; Return JObjMap at key k inside obj, or empty map when absent or non-object.
-  (def- obj-or-empty ((m bj/JObjMap) (k str)) -> bj/JObjMap
-    (match (bj/obj-obj m k) ((res/Some sub) sub) ((res/None) (map))))
-
-  ;; Resolve the effective FP32 reference sha for key k (corpus.fp32_ref_index first, else models.fp32_ref_pins).
-  (def- k-scoped-ref-sha ((bc bj/JObjMap) (bm bj/JObjMap) (k str)) -> str
-    (let ((s1 (bj/obj-str (obj-or-empty bc "fp32_ref_index") k "")))
-      (if (fx> (len s1) 0) s1 (bj/obj-str (obj-or-empty bm "fp32_ref_pins") k ""))))
-
-  ;; Return JStr when key k in m is a string, else JNull (matches fresh-models-pin-ok? semantics).
-  (def- k-opt-str-jv ((m bj/JObjMap) (k str)) -> bj/JVal
-    (match (bj/obj-str-opt m k) ((res/Some s) (bj/JStr s)) ((res/None) (bj/JNull))))
-
-  ;; Project only the exact 3 freshness_pins[src] fields read by fresh-models-pin-ok? (inert extra fields ignored!).
-  (def- k-scoped-freshness-pin ((bm bj/JObjMap) (src str)) -> bj/JVal
-    (match (bj/obj-obj (obj-or-empty bm "freshness_pins") src)
-      ((res/None) (bj/JNull))
-      ((res/Some fpm)
-       (bj/JObj (put (put (put (map)
-                  "comparator_artifact_sha256" (k-opt-str-jv fpm "comparator_artifact_sha256"))
-                  "ampk_artifact_sha256" (k-opt-str-jv fpm "ampk_artifact_sha256"))
-                  "corpus_sha256" (k-opt-str-jv fpm "corpus_sha256"))))))
-
-  ;; Project only the exact models.json pins & fields that claim (ra, rc, metric) reads in Steps 0..2 & Cond 3 (BP-36/43).
-  (def- k-scoped-models-slice ((bm bj/JObjMap) (ra bj/JObjMap) (rc bj/JObjMap) (src str) (pt str)
-                               (is-whisp bool) (is-vis bool) (need-llm bool) (need-del bool)) -> bj/JObjMap
-    (let* ((wl-key (cat src "|" pt "|" (bj/obj-str (obj-or-empty ra "workload") "mode" "")))
-           (kv-key (cat src "|" pt))
-           (c-arm (bj/obj-str rc "arm" ""))
-           (matched-p (equal (bj/obj-str rc "config" "") "matched"))
-           (fm-p (equal (bj/obj-str rc "comparison_class" "format-matched") "format-matched"))
-           (a-bk (bj/obj-str ra "backend" ""))
-           (apin (obj-or-empty (obj-or-empty bm "comparator_runtime_params") c-arm))
-           (crp0 (put (map) "canonical" (bj/obj-get apin "canonical")))
-           (crp (if matched-p crp0 (put crp0 "best_allowlist" (bj/obj-get apin "best_allowlist"))))
-           (c-wfb (bj/obj-str (obj-or-empty rc "whisper") "fallback" ""))
-           (ctrl-key (cond
-                       ((and need-llm (not fm-p)) (cat "llama.cpp|" src "|" a-bk))
-                       ((and is-whisp (or (not fm-p) (equal c-wfb "on"))) (cat "whisper.cpp|" src "|" a-bk))
-                       (t "")))
-           (m0 (put (put (put (put (map)
-                 "workload_pin" (bj/obj-get (obj-or-empty bm "workload_pins") wl-key))
-                 "kv_capacity_pin" (if is-vis (bj/JNull) (bj/obj-get (obj-or-empty bm "kv_capacity_pins") kv-key)))
-                 "comparator_runtime_params" (bj/JObj crp))
-                 "freshness_pin" (k-scoped-freshness-pin bm src)))
-           (m1 (if need-llm (put m0 "sanity_nll_cap" (bj/obj-get (obj-or-empty bm "sanity_nll_caps") src)) m0))
-           (m2 (if (fx> (len ctrl-key) 0)
-                 (put m1 "control_pin" (bj/obj-get (obj-or-empty bm "control_pins") ctrl-key)) m1))
-           (m3 (if need-del
-                 (let ((xc (obj-or-empty bm "xnnpack_control_pins")))
-                   (put (put m2 "xnnpack_export_pin" (bj/obj-get (obj-or-empty bm "xnnpack_export_pins") src))
-                        "xnnpack_control_pin" (if (has xc src) (get xc src) (bj/obj-get xc "default"))))
-                 m2))
-           (m4 (if is-whisp
-                 (let ((w0 (put m3 "whisper_audio_ctx_pin" (bj/obj-get bm "whisper_audio_ctx_pin"))))
-                   (if (equal c-wfb "on")
-                     (put w0 "whisper_system_settings" (bj/obj-get (obj-or-empty bm "whisper_system_settings") c-arm))
-                     w0))
-                 m3)))
-      (if is-vis
-        (put m4 "exec_artifact_quant_pin"
-             (bj/obj-get (obj-or-empty bm "exec_artifact_quant_pins") (bj/obj-str ra "exec_artifact_sha256" "")))
-        m4)))
-
-  ;; Project only the exact corpus.json slices & resolved FP32 references read by claim (ra, rc, metric) (BP-36/43).
-  (def- k-scoped-corpus-slice ((bc bj/JObjMap) (bm bj/JObjMap) (ra bj/JObjMap) (rc bj/JObjMap)
-                               (src str) (pt str) (is-whisp bool) (is-vis bool)
-                               (need-dec bool) (need-pre bool)) -> bj/JObjMap
-    (cond
-      (is-whisp (put (put (map) "modality" (bj/JStr "whisper")) "whisper" (bj/obj-get bc "whisper")))
-      (is-vis (put (put (map) "modality" (bj/JStr "vision")) "vision" (bj/obj-get bc "vision")))
-      (t
-       (let* ((fm-p (equal (bj/obj-str rc "comparison_class" "format-matched") "format-matched"))
-              (lm (obj-or-empty bc "llm_margins"))
-              (lm-cls (obj-or-empty lm (if fm-p "format_matched" "system")))
-              (lm-fm (obj-or-empty lm "format_matched"))
-              (refs (obj-or-empty bc "fp32_references"))
-              (c0 (put (map) "modality" (bj/JStr "llm")))
-              (c1 (if need-dec
-                    (let ((dsha (k-scoped-ref-sha bc bm (cat src "|" pt "|decode"))))
-                      (put (put (put (put (put (put (put (put c0
-                        "decode_margin" (bj/obj-get lm-cls "decode"))
-                        "fm_decode_margin" (if fm-p (bj/JNull) (bj/obj-get lm-fm "decode")))
-                        "decode_excerpt_count" (bj/obj-get bc "decode_excerpt_count"))
-                        "decode_positions_per_excerpt" (bj/obj-get bc "decode_positions_per_excerpt"))
-                        "decode_scored_positions" (bj/obj-get bc "decode_scored_positions"))
-                        "decode_excerpts" (bj/obj-get bc "decode_excerpts"))
-                        "dec_ref_sha" (bj/JStr dsha))
-                        "dec_ref" (bj/obj-get refs dsha)))
-                    c0))
-              (c2 (if need-pre
-                    (let ((psha (k-scoped-ref-sha bc bm (cat src "|" pt "|prefill"))))
-                      (put (put (put (put (put (put c1
-                        "prefill_margin" (bj/obj-get lm-cls "prefill"))
-                        "fm_prefill_margin" (if fm-p (bj/JNull) (bj/obj-get lm-fm "prefill")))
-                        "prefill_prompt_count" (bj/obj-get bc "prefill_prompt_count"))
-                        "prefill_prompts" (bj/obj-get bc "prefill_prompts"))
-                        "pre_ref_sha" (bj/JStr psha))
-                        "pre_ref" (bj/obj-get refs psha)))
-                    c1))
-              (a-arm (bj/obj-str ra "arm" ""))
-              (c-arm (bj/obj-str rc "arm" ""))
-              (need-qpar (and need-dec
-                              (or (and (or (equal a-arm "mlx-lm") (equal a-arm "mlx-swift"))
-                                       (equal (bj/obj-str ra "schedule" "") "pipelined"))
-                                  (and (or (equal c-arm "mlx-lm") (equal c-arm "mlx-swift"))
-                                       (equal (bj/obj-str rc "schedule" "") "pipelined"))))))
-         (if need-qpar
-           (put (put (put c2
-             "parity_prompt_count" (bj/obj-get bc "parity_prompt_count"))
-             "parity_prompts" (bj/obj-get bc "parity_prompts"))
-             "parity_prompts_sha256" (bj/obj-get bc "parity_prompts_sha256"))
-           c2)))))
-
-  ;; Compute exact K-and-metric-scoped (corpus, models) pin SHA-256 directly from (bc, bm).
-  ;; Projects ONLY the exact entries & fields read by THIS claim K and metric in Steps 0..2 & Cond 3
-  ;; (never same-model unused keys or inert extra fields! BP-33/36/40/43).
-  (def- claim-scoped-pins-sha-from ((bc bj/JObjMap) (bm bj/JObjMap)
-                                    (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
-    (let ((src (bj/obj-str (obj-or-empty ra "model") "source_sha256" "")))
-      (if (fx= (len src) 0)
-        ""
-        (let* ((pt (str (bj/obj-int ra "prompt_tokens" 0)))
-               (is-mem (mem-metric? metric))
-               (is-whisp (or (equal metric "whisper_encode") (equal metric "whisper_decode_per_token")
-                             (and is-mem (res/some-p (bj/obj-obj ra "whisper")))))
-               (is-vis (and (not is-whisp)
-                            (or (equal metric "vision_embed")
-                                (and is-mem (equal (bj/obj-str ra "metric_family" "") "vision")))))
-               (is-llm (and (not is-whisp) (not is-vis)))
-               (c-del (bj/obj-str rc "delegate" ""))
-               (need-del (and (equal (bj/obj-str rc "config" "") "best")
-                              (equal (bj/obj-str rc "arm" "") "executorch")
-                              (fx> (len c-del) 0) (not (equal c-del "xnnpack"))))
-               (need-dec (and is-llm (or (equal metric "decode") is-mem need-del)))
-               (need-pre (and is-llm (or (equal metric "prefill") (equal metric "ttft_warm")
-                                         (equal metric "ttft_open_empty_cache")
-                                         (equal metric "ttft_open_warm_cache") is-mem need-del)))
-               (mslice (k-scoped-models-slice bm ra rc src pt is-whisp is-vis (or need-dec need-pre) need-del))
-               (cslice (k-scoped-corpus-slice bc bm ra rc src pt is-whisp is-vis need-dec need-pre)))
-          (bj/jcs-sha256-or (bj/JObj (put (put (map) "corpus" (bj/JObj cslice)) "models" (bj/JObj mslice))) "")))))
-
   ;; Compute exact K-and-metric-scoped pin SHA-256 from intact replay_bundle_file (fail-closed "" on error).
   (def- claim-scoped-pins-jcs-sha ((bf str) (files (map str str))
                                    (ra bj/JObjMap) (rc bj/JObjMap) (metric str)) -> str
     (match (validate-bundle-snapshot bf files)
       ((res/Err _) "")
       ((res/Ok bctx)
-       (claim-scoped-pins-sha-from (car (car bctx)) (cdr (car bctx)) ra rc metric))))
+       (bp/claim-scoped-pins-sha-from (car (car bctx)) (cdr (car bctx)) ra rc metric))))
 
   ;; Compute P_prev(X): max registration_seq of a "pass" cohort P on key K with P.seq < max-seq that was NOT
   ;; already repair_invalidated before x-reg-idx AND whose claim-scoped (corpus, models) pins JCS-equal X's (BP-33/BP-36).
@@ -1316,6 +1176,11 @@
 
   ;; ---- Latest-Cohort Dominance, Exact K \ {schedule} Decode Join, & Domain 2 Projection ----
 
+  ;; Pure predicate deciding whether a stale-pins PASS cohort is excluded from X_latest (BP-43).
+  ;; Fails closed (returns nil, keeping cohort as X_latest anchor) whenever either digest is empty.
+  (def claim-stale-pass-excluded? ((stale-pins bool) (status str) (c-sha str) (l-sha str)) -> bool
+    (and stale-pins (equal status "pass") (fx> (len c-sha) 0) (fx> (len l-sha) 0) (not (equal c-sha l-sha))))
+
   ;; Memoize K-scoped claim-stale-pass exclusion once per cohort before Domain 2 publication (O(N), BP-43/T4-09).
   ;; Excludes a stale-pins PASS from X_latest / K \ {schedule} ONLY when BOTH frozen & live K-scoped digests are
   ;; non-empty AND differ; empty digests fail closed (cohort anchors X_latest).
@@ -1325,13 +1190,13 @@
       acc
       (let* ((id (car ids))
              (c (get cohorts id))
-             (excl (and (cohortstate-stale-pins c)
-                        (equal (cohortstate-status c) "pass")
-                        (let ((c-sha (cohortstate-pins-sha c))
-                              (l-sha (claim-scoped-pins-sha-from corpus models
+             (excl (if (and (cohortstate-stale-pins c) (equal (cohortstate-status c) "pass"))
+                     (let ((c-sha (cohortstate-pins-sha c))
+                           (l-sha (bp/claim-scoped-pins-sha-from corpus models
                                                                  (cohortstate-reg-a c) (cohortstate-reg-c c)
                                                                  (cohortstate-metric c))))
-                          (and (fx> (len c-sha) 0) (fx> (len l-sha) 0) (not (equal c-sha l-sha)))))))
+                       (claim-stale-pass-excluded? t "pass" c-sha l-sha))
+                     nil)))
         (build-claim-stale-pass-map cohorts (cdr ids) corpus models (if excl (put acc id t) acc)))))
 
   ;; True iff cohort c is in the memoized K-scoped claim-stale-pass exclusion set (BP-37/BP-39/BP-41/BP-43).
