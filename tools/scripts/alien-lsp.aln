@@ -192,10 +192,12 @@
       b
       "buffer.aln")))
 
-;; True when the document's regular file on disk holds exactly text (FIFOs, devices and size mismatches are never read).
+;; True when the document's non-symlink regular file on disk holds exactly text (symlinks, FIFOs, devices, oversized
+;; files and size mismatches are never read).
 (def- same-on-disk ((p str) (text str)) -> bool (!fs-ro !try)
-  (let ((st (if (> (len p) 0) (stat-safe p) nil)))
-    (and (not (null st)) (= (ftype st) 32768) (= (nth 0 st) (len text)) (equal (sh/read-file-or p nil) text))))
+  (let ((st (if (> (len p) 0) (lstat-safe p) nil)))
+    (and (not (null st)) (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes)) (= (nth 0 st) (len text))
+         (equal (sh/read-file-or p nil) text))))
 
 ;; Runs the compiler check of a document: its own file when the buffer matches disk, else a copy in a fresh scratch
 ;; directory that is removed as soon as the check ends.
@@ -233,14 +235,17 @@
 ;; Largest module or documentation file the server reads (16 MiB).
 (def- max-file-bytes () -> i64 16777216)
 
-;; True when every prefix of absolute directory root exists as a real directory (no symlinks, as the compiler's
-;; module search requires).
+;; True when every prefix of absolute directory root exists as a real directory (no symlinks, "." or "..", as the
+;; compiler's module search requires).
 (def- root-ok-p ((cur str) (segs (list str))) -> bool (!fs-ro !try)
   (if (null segs)
     t
-    (let* ((next (cat cur "/" (car segs)))
-           (st (lstat-safe next)))
-      (and (not (null st)) (= (ftype st) 16384) (root-ok-p next (cdr segs))))))
+    (let ((seg (car segs)))
+      (if (or (equal seg ".") (equal seg ".."))
+        nil
+        (let* ((next (cat cur "/" seg))
+               (st (lstat-safe next)))
+          (and (not (null st)) (= (ftype st) 16384) (root-ok-p next (cdr segs))))))))
 
 ;; Walks rel's segments under cur with lstat: ok path, missing, or refused (symlink or a non-regular leaf);
 ;; the leaf must be a regular file of at most 16 MiB.
@@ -312,6 +317,11 @@
 (def- read-capped ((p str)) -> (? str) (!fs-ro !try)
   (let ((st (if (> (len p) 0) (lstat-safe p) nil)))
     (if (and (not (null st)) (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes))) (sh/read-file-or p nil) nil)))
+
+;; Text of a regular file (following symlinks for CLI paths/fds) of at most cap bytes, or nil.
+(def- read-regular-capped ((p str) (cap i64)) -> (? str) (!fs-ro !try)
+  (let ((st (if (> (len p) 0) (stat-safe p) nil)))
+    (if (and (not (null st)) (= (ftype st) 32768) (<= (nth 0 st) cap)) (sh/read-file-or p nil) nil)))
 
 ;; After initialize: resolves the library dir and loads docs/api-reference.md for builtin hover and completion.
 (def- after-init ((env Env) (srv lsp/Server)) -> lsp/Server (!fs-ro !try)
@@ -389,7 +399,11 @@
                         (cond
                           ((stringp text) (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) text) "done"))
                           (chunk-ok (serve-loop env run0 (lsp/framer-new) "chunk"))
-                          ((equal kind "file") (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) (read-file "/proc/self/fd/0")) "done"))
+                          ((equal kind "file")
+                           (let ((ftxt (read-regular-capped "/proc/self/fd/0" (* 2 (lsp/max-body-bytes)))))
+                             (if (stringp ftxt)
+                               (serve-loop env run0 (lsp/framer-feed (lsp/framer-new) ftxt) "done")
+                               (progn (warn "stdin file exceeds 64 MiB limit or cannot be read") (make-run (run-srv run0) (run-tmp run0) 1 0)))))
                           (t (serve-loop env run0 (lsp/framer-new) "line"))))))
          (_c (cleanup tmp)))
     (if (eq (at res 0) 'ok)
@@ -400,7 +414,7 @@
 
 ;; --oneshot-index: the index summary plus compiler diagnostics of one file, as one JSON object.
 (def- oneshot ((env Env) (p str)) -> i64 (!io !fs-ro !exec !try)
-  (let ((text (sh/read-file-or p nil)))
+  (let ((text (read-regular-capped p (max-file-bytes))))
     (if (not (stringp text))
       (progn (warn (cat "cannot read " p)) 1)
       (let* ((ap (let ((a (abs-or-empty p))) (if (> (len a) 0) a p)))
@@ -501,7 +515,7 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
       ((or (null args) (equal (car args) "--stdio")) (serve (discover) nil))
       ((or (equal (car args) "--help") (equal (car args) "-h")) (progn (print (usage)) 0))
       ((and (equal (car args) "--replay") (pairp (cdr args)))
-       (let ((text (sh/read-file-or (cadr args) nil)))
+       (let ((text (read-regular-capped (cadr args) (* 2 (lsp/max-body-bytes)))))
          (if (stringp text) (serve (discover) text) (progn (warn (cat "cannot read " (cadr args))) 1))))
       ((and (equal (car args) "--oneshot-index") (pairp (cdr args))) (oneshot (discover) (cadr args)))
       ((equal (car args) "--self-test") (self-test (discover)))
