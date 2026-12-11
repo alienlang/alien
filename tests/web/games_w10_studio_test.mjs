@@ -5,8 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import {
-  AlienGameHost, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation, renderAgdlToCanvas2D
+  AlienGameHost, FramePacer, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation, renderAgdlToCanvas2D
 } from '../../ext/game/web/alien_game_host.mjs';
+import { SimulatedNetworkLink, rbSlot, rbTargetClamped, sanitizeInput } from '../../ext/game/web/game_rollback_net.mjs';
 
 const ROOT = process.cwd();
 const SITE = path.join(ROOT, 'build/games-site');
@@ -20,7 +21,16 @@ async function verifyStudioPageAndShareLinks() {
   assert.ok(html.includes('ALLOWED_GAMES'), 'studio must allowlist game ids');
   assert.ok(!html.includes('innerHTML'), 'studio must not use innerHTML');
   assert.ok(html.includes('Chaos Director'), 'studio must expose serverless Chaos Director');
+  assert.ok(html.includes('auto-sliders') && html.includes('setSynthPatch'), 'studio must wire auto-sliders & AGMP v2 live audio synth patching');
+  assert.ok(html.includes('aether_drift_3d'), 'studio must support Game #8 Aether Drift 3D');
   assert.ok(html.includes('res.mutatorGen') && !html.includes('res.activeMutatorGen'), 'studio must read validateAgdl res.mutatorGen');
+
+  const fp = new FramePacer(64);
+  for (let i = 0; i < 64; i++) fp.record(i % 16 === 0 ? 24.5 : 16.6);
+  const st = fp.stats();
+  assert.equal(st.samples, 64);
+  assert.equal(st.dropped, 4);
+  assert.ok(st.fps >= 55 && st.p99 >= 24.0, `unexpected FramePacer stats: ${JSON.stringify(st)}`);
 
   const sample = '(agmp-mutator 1 (set-param 0 1.45) (set-param 1 1.65))';
   const url = encodeAgmpShareUrl('https://alienlang.github.io/alien/games/studio/?game=hyperion_3d', sample);
@@ -61,8 +71,8 @@ function verifyCanvas2DHardening() {
   assert.ok(fillCalls <= 256, `starfield must cap at 256 draws, got ${fillCalls}`);
 }
 
-async function verifyAll7GamesBootAndDeterministicHash() {
-  const games = ['plasma_rift', 'hyperion_3d', 'saucer_breaker', 'nebula_drop', 'swarm_gliese', 'kepler_dash', 'titan_defense'];
+async function verifyAll8GamesBootAndDeterministicHash() {
+  const games = ['plasma_rift', 'hyperion_3d', 'aether_drift_3d', 'saucer_breaker', 'nebula_drop', 'swarm_gliese', 'kepler_dash', 'titan_defense'];
   const hashes = {};
   for (const id of games) {
     const wasmBytes = fs.readFileSync(path.join(SITE, `${id}/${id}.wasm`));
@@ -143,12 +153,42 @@ async function verifyCrossIsaLockstep() {
   return `x86-64==Wasm32 (pr=${m[1]}, h3=${m[2]})`;
 }
 
+function verify100kRollbackAndPacketFuzzer() {
+  // 100,000-iteration randomized SimulatedNetworkLink + rollback window/slot/input fuzzing
+  let rng = 0x1337c0de;
+  const next = () => {
+    rng ^= (rng << 13) >>> 0;
+    rng ^= (rng >>> 17) >>> 0;
+    rng ^= (rng << 5) >>> 0;
+    return rng >>> 0;
+  };
+  const link = new SimulatedNetworkLink({ seed: 42, latencyTicks: 4, jitterTicks: 2, lossPct: 18 });
+  let deliveredBundles = 0;
+  for (let t = 0; t < 100000; t++) {
+    const inp = sanitizeInput({ keysDown: next() & 31, keysPressed: next() & 16, ptrX: (next() % 360), ptrY: (next() % 640), ptrFlags: next() & 1 });
+    link.send(t, inp, t);
+    const slot = rbSlot(t);
+    assert.ok(slot >= 0 && slot < 16, `rbSlot out of bounds: ${slot}`);
+    const tgt = rbTargetClamped(Math.max(0, t - 12), t, Math.max(0, t - (next() % 20)));
+    assert.ok(tgt >= Math.max(0, t - 12) && tgt <= t, `rbTargetClamped out of bounds: ${tgt}`);
+    const bundles = link.deliver(t);
+    for (const b of bundles) {
+      assert.ok(Array.isArray(b) && b.length <= 16, 'redundant bundle must stay <= 16');
+      for (const pkt of b) assert.ok(pkt.tick <= t, 'net sim must never deliver from future');
+      deliveredBundles++;
+    }
+  }
+  assert.ok(deliveredBundles > 70000 && deliveredBundles < 95000, `100k fuzzer expected realistic drop curve, got ${deliveredBundles}`);
+  return deliveredBundles;
+}
+
 async function main() {
   await verifyStudioPageAndShareLinks();
   verifyCanvas2DHardening();
-  const hashes = await verifyAll7GamesBootAndDeterministicHash();
+  const hashes = await verifyAll8GamesBootAndDeterministicHash();
   const xisa = await verifyCrossIsaLockstep();
-  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + Chaos Director + 7/7 games lockstep (${Object.keys(hashes).length}/7) + cross-ISA ${xisa} verified`);
+  const fuzzed = verify100kRollbackAndPacketFuzzer();
+  console.log(`[PASS] games_w10_studio: /games/studio/ CSP + Auto-Sliders + AudioWorklet Patch + 8/8 games lockstep (${Object.keys(hashes).length}/8) + 100k net fuzzer (${fuzzed} pkts) + cross-ISA ${xisa} verified`);
 }
 
 main().catch((err) => {

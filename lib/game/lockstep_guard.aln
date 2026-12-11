@@ -1,0 +1,32 @@
+;;; lib/game/lockstep_guard.aln -- Pure integer cross-ISA replay & rollback ring guards (G-P10).
+;;; Mechanically extracted by alien-lean into bench/verify/game/GameExtracted.lean.
+
+(module game.lockstep_guard
+  (export g10-ring-cap g10-ring-slot g10-max-replay-ticks g10-replay-wire-bytes
+          g10-replay-len-valid? g10-clamp-dt-us g10-norm-seed
+          g10-rollback-window-valid? g10-pacer-window-clamp)
+
+  (def g10-ring-cap () -> i64 16)
+  (def g10-max-replay-ticks () -> i64 300)
+
+  (def g10-ring-slot ((tick i64)) -> i64
+    (fxmod (if (fx< tick 0) 0 tick) 16))
+
+  (def g10-replay-wire-bytes ((n i64)) -> i64
+    (fx+ 8 (fx* n 10)))
+
+  (def g10-replay-len-valid? ((n i64) (bytes i64)) -> bool
+    (and (fx>= n 0) (fx<= n 300) (fx= bytes (g10-replay-wire-bytes n))))
+
+  (def g10-clamp-dt-us ((dt i64)) -> i64
+    (if (fx< dt 1000) 1000 (if (fx> dt 50000) 50000 dt)))
+
+  (def g10-norm-seed ((s i64)) -> i64
+    (if (fx= s 0) 2049 s))
+
+  (def g10-rollback-window-valid? ((confirmed i64) (current i64)) -> bool
+    (and (fx>= confirmed 0) (fx>= current confirmed) (fx<= (fx- current confirmed) 16)))
+
+  (def g10-pacer-window-clamp ((w i64)) -> i64
+    (if (fx< w 16) 16 (if (fx> w 240) 240 w)))
+)
