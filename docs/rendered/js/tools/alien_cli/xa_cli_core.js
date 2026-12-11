@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 221 fns, 0 structs | 53 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 53 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,16 +9,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -40,7 +38,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -3235,7 +3234,21 @@ function xacWarnPushVec(v, i, n, stk) {
   }
 }
 
-/** Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes. */
+/**
+ * Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+ * Index of the last `/` byte in `s`, or -1 when absent.
+ */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} last @returns {bigint} */
+function xacWarnLastSlash(s, i, n, last) {
+  if ((i >= n)) {
+    return last;
+  } else {
+    return xacWarnLastSlash(s, al_wrap((i + 1n)), n, ((al_at(s, i) === 47n) ? i : last));
+  }
+}
+
+/** Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus module qualifiers. */
 // local
 /** @param {readonly unknown[]} stk @param {XacStrSet} acc @returns {XacStrSet} */
 function xacWarnCollectSymsStk(stk, acc) {
@@ -3246,7 +3259,7 @@ function xacWarnCollectSymsStk(stk, acc) {
     const rest = tail(stk);
     if ((symbolp(x) && (!(x === null)))) {
       const s = stringDowncase(al_str(x));
-      const sl = stringFind(s, "/", 0n);
+      const sl = xacWarnLastSlash(s, 0n, al_len(s), -1n);
       const a1 = mapPut(acc, s, true);
       const a2 = ((sl > 0n) ? mapPut(a1, ("@pfx:" + al_sub(s, 0n, al_wrap((sl + 1n)))), true) : a1);
       return xacWarnCollectSymsStk(rest, a2);
@@ -3291,19 +3304,21 @@ function xacWarnFlattenTop(forms, acc, exps) {
   }
 }
 
-/** Build per-form symbol presence counts across all top-level forms. */
+/** Build per-form symbol presence counts across all non-import top-level forms so imports never self-count. */
 // local
 /** @param {readonly unknown[]} forms @param {XacStrIntMap} cnts @returns {XacStrIntMap} */
 function xacWarnCountForms(forms, cnts) {
   if ((forms === null)) {
     return cnts;
+  } else if (al_equal(xacWarnHead(head(forms)), "import")) {
+    return xacWarnCountForms(tail(forms), cnts);
   } else {
     const fset = xacWarnCollectSymsStk([head(forms)], new Map());
     return xacWarnCountForms(tail(forms), xacWarnBumpCounts(mapKeys(fset), cnts));
   }
 }
 
-/** True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`. */
+/** True when any symbol in `:only` list `xs` appears in at least one non-import top-level form. */
 // local
 /** @param {unknown} xs @param {XacStrIntMap} cnts @returns {boolean} */
 function xacWarnAnyOnlyUsedP(xs, cnts) {
@@ -3311,7 +3326,7 @@ function xacWarnAnyOnlyUsedP(xs, cnts) {
     return null;
   } else {
     const nm = xacWarnSymStr(head(xs));
-    if (((al_len(nm) > 0n) && (al_map_get_or(cnts, nm, 0n) > 1n))) {
+    if (((al_len(nm) > 0n) && (al_map_get_or(cnts, nm, 0n) > 0n))) {
       return true;
     } else {
       return xacWarnAnyOnlyUsedP(tail(xs), cnts);
@@ -3319,7 +3334,7 @@ function xacWarnAnyOnlyUsedP(xs, cnts) {
   }
 }
 
-/** Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil. */
+/** Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "" 'import)` or nil. */
 // local
 /** @param {unknown} f @param {XacStrIntMap} cnts @param {XacStrSet} exps @returns {unknown} */
 function xacWarnCheckImport(f, cnts, exps) {
@@ -3334,14 +3349,14 @@ function xacWarnCheckImport(f, cnts, exps) {
       if (((!al_truthy(xacWarnIgnoredP(al))) &&
         (al_map_get_or(cnts, ("@pfx:" + al + "/"), 0n) === 0n) &&
         (!exps.has(al)))) {
-        return ["unused", modNm, ("unused import '" + modNm + "' (alias '" + al + "')"), ""];
+        return ["unused", modNm, ("unused import '" + modNm + "' (alias '" + al + "')"), "", sym("import")];
       } else {
         return null;
       }
     } else if ((al_equal(kw, ":only") && pairp(arg))) {
       if (((!(al_truthy(xacWarnAnyOnlyUsedP(arg, cnts)))) &&
         (al_map_get_or(cnts, ("@pfx:" + modNm + "/"), 0n) === 0n))) {
-        return ["unused", modNm, ("unused import '" + modNm + "'"), ""];
+        return ["unused", modNm, ("unused import '" + modNm + "'"), "", sym("import")];
       } else {
         return null;
       }
@@ -3367,7 +3382,7 @@ function xacWarnTopUnused(forms, cnts, exps, acc) {
         (!(al_equal(nm, "xa-cli-main"))) &&
         (!exps.has(nm)) &&
         (al_map_get_or(cnts, nm, 0n) <= 1n))) {
-        return xacWarnTopUnused(tail(forms), cnts, exps, cons(["unused", nm, ("unused private function '" + nm + "'"), ""], acc));
+        return xacWarnTopUnused(tail(forms), cnts, exps, cons(["unused", nm, ("unused private function '" + nm + "'"), "", sym("def")], acc));
       } else {
         return xacWarnTopUnused(tail(forms), cnts, exps, acc);
       }
@@ -3380,27 +3395,91 @@ function xacWarnTopUnused(forms, cnts, exps, acc) {
   }
 }
 
+/** Collect bare nullary constructor names from `(data TypeName Ctor1 (Ctor2 ...) ...)` clauses into `acc`. */
+// local
+/** @param {unknown} cs @param {XacStrSet} acc @returns {XacStrSet} */
+function xacWarnAddDataCtors(cs, acc) {
+  if ((!pairp(cs))) {
+    return acc;
+  } else {
+    const c = head(cs);
+    return xacWarnAddDataCtors(tail(cs), ((symbolp(c) && (!(c === null))) ? mapPut(acc, stringDowncase(al_str(c)), true) : acc));
+  }
+}
+
+/** Collect all nullary `(data ...)` constructor names declared in `forms` into a lowercase name set. */
+// local
+/** @param {readonly unknown[]} forms @param {XacStrSet} acc @returns {XacStrSet} */
+function xacWarnCollectCtors(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const h = xacWarnHead(f);
+    if ((al_equal(h, "data") && pairp(tail(f)) && pairp(tail(tail(f))))) {
+      return xacWarnCollectCtors(tail(forms), xacWarnAddDataCtors(tail(tail(f)), acc));
+    } else {
+      return xacWarnCollectCtors(tail(forms), acc);
+    }
+  }
+}
+
+/** True when symbol `p` in a `match` pattern binds a local variable (not wildcard, bool, keyword, qualified, or nullary ctor). */
+// local
+/** @param {unknown} p @param {XacStrSet} ctors @returns {boolean} */
+function xacWarnPatVarP(p, ctors) {
+  if ((!(symbolp(p) && (!(p === null))))) {
+    return null;
+  } else {
+    const raw = al_str(p);
+    if ((al_len(raw) === 0n)) {
+      return null;
+    } else {
+      const c0 = al_at(raw, 0n);
+      const low = stringDowncase(raw);
+      return (
+        al_bool((!(c0 === 58n))) &&
+        (
+          al_bool((stringFind(raw, "/", 0n) < 0n)) &&
+          (
+            al_bool((!ctors.has(low))) &&
+            (
+              al_bool((!(al_equal(low, "_")))) &&
+              (
+                al_bool((!(al_equal(low, "t")))) &&
+                (
+                  al_bool((!(al_equal(low, "nil")))) &&
+                  (al_bool((!(al_equal(low, "else")))) && al_bool((!(al_equal(low, "&rest")))))
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+  }
+}
+
 /** Bind pattern variables from a `match` pattern into `env`. */
 // local
-/** @param {readonly unknown[]} stk @param {XacStrSet} env @returns {XacStrSet} */
-function xacWarnBindPatStk(stk, env) {
+/** @param {readonly unknown[]} stk @param {XacStrSet} ctors @param {XacStrSet} env @returns {XacStrSet} */
+function xacWarnBindPatStk(stk, ctors, env) {
   if ((stk === null)) {
     return env;
   } else {
     const p = head(stk);
     const rest = tail(stk);
-    if ((symbolp(p) && (!(p === null)))) {
-      const nm = stringDowncase(al_str(p));
-      return xacWarnBindPatStk(rest, (al_equal(nm, "_") ? env : mapPut(env, nm, true)));
+    if (al_truthy(xacWarnPatVarP(p, ctors))) {
+      return xacWarnBindPatStk(rest, ctors, mapPut(env, stringDowncase(al_str(p)), true));
     } else if (pairp(p)) {
       const h = xacWarnSymStr(head(p));
       if ((al_equal(h, "quote") || al_equal(h, "quasiquote"))) {
-        return xacWarnBindPatStk(rest, env);
+        return xacWarnBindPatStk(rest, ctors, env);
       } else {
-        return xacWarnBindPatStk(xacWarnPushList(tail(p), rest), env);
+        return xacWarnBindPatStk(xacWarnPushList(tail(p), rest), ctors, env);
       }
     } else {
-      return xacWarnBindPatStk(rest, env);
+      return xacWarnBindPatStk(rest, ctors, env);
     }
   }
 }
@@ -3461,18 +3540,30 @@ function xacWarnPushQlist(xs, qq, stk) {
   }
 }
 
-/** Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`. */
+/** Push `case` clause body expressions onto `stk`, skipping quoted key datums. */
 // local
-/** @param {unknown} cls @param {string} target @param {readonly unknown[]} stk @returns {readonly unknown[]} */
-function xacWarnPushMatchFree(cls, target, stk) {
+/** @param {unknown} cls @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacWarnPushCaseFree(cls, stk) {
   if ((!pairp(cls))) {
     return stk;
   } else {
     const cl = head(cls);
-    if ((pairp(cl) && (!(xacWarnBindPatStk([head(cl)], new Map())).has(target)))) {
-      return xacWarnPushMatchFree(tail(cls), target, xacWarnPushQlist(tail(cl), 0n, stk));
+    return xacWarnPushCaseFree(tail(cls), ((pairp(cl) && pairp(tail(cl))) ? xacWarnPushQlist(tail(cl), 0n, stk) : stk));
+  }
+}
+
+/** Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`. */
+// local
+/** @param {unknown} cls @param {string} target @param {XacStrSet} ctors @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xacWarnPushMatchFree(cls, target, ctors, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && (!(xacWarnBindPatStk([head(cl)], ctors, new Map())).has(target)))) {
+      return xacWarnPushMatchFree(tail(cls), target, ctors, xacWarnPushQlist(tail(cl), 0n, stk));
     } else {
-      return xacWarnPushMatchFree(tail(cls), target, stk);
+      return xacWarnPushMatchFree(tail(cls), target, ctors, stk);
     }
   }
 }
@@ -3497,8 +3588,8 @@ function xacWarnCollectLocalMacros(forms, acc) {
 
 /** Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it). */
 // local
-/** @param {string} target @param {XacStrSet} macs @param {readonly unknown[]} stk @returns {boolean} */
-function xacWarnFreeStk(target, macs, stk) {
+/** @param {string} target @param {[XacStrSet, XacStrSet]} ctx @param {readonly unknown[]} stk @returns {boolean} */
+function xacWarnFreeStk(target, ctx, stk) {
   if ((stk === null)) {
     return null;
   } else {
@@ -3510,29 +3601,32 @@ function xacWarnFreeStk(target, macs, stk) {
       if (((qq === 0n) && al_equal(stringDowncase(al_str(ex)), target))) {
         return true;
       } else {
-        return xacWarnFreeStk(target, macs, rest);
+        return xacWarnFreeStk(target, ctx, rest);
       }
     } else if ((!pairp(ex))) {
-      return xacWarnFreeStk(target, macs, rest);
+      return xacWarnFreeStk(target, ctx, rest);
     } else {
       const h = xacWarnSymStr(head(ex));
       const args = tail(ex);
-      if (al_equal(h, "quote")) {
-        return xacWarnFreeStk(target, macs, rest);
+      if (((qq === 0n) && al_equal(h, "quote"))) {
+        return xacWarnFreeStk(target, ctx, rest);
       } else if (al_equal(h, "quasiquote")) {
-        return xacWarnFreeStk(target, macs, xacWarnPushQlist(args, al_wrap((qq + 1n)), rest));
+        return xacWarnFreeStk(target, ctx, xacWarnPushQlist(args, al_wrap((qq + 1n)), rest));
       } else if ((al_equal(h, "unquote") || al_equal(h, "unquote-splicing"))) {
         if ((qq > 0n)) {
-          return xacWarnFreeStk(target, macs, xacWarnPushQlist(args, al_wrap((qq - 1n)), rest));
+          return xacWarnFreeStk(target, ctx, xacWarnPushQlist(args, al_wrap((qq - 1n)), rest));
         } else {
-          return xacWarnFreeStk(target, macs, rest);
+          return xacWarnFreeStk(target, ctx, rest);
         }
       } else if ((qq > 0n)) {
-        return xacWarnFreeStk(target, macs, cons(cons(head(ex), qq), cons(cons(tail(ex), qq), rest)));
-      } else if (macs.has(h)) {
+        return xacWarnFreeStk(target, ctx, cons(cons(head(ex), qq), cons(cons(tail(ex), qq), rest)));
+      } else if (ctx[0].has(h)) {
         return true;
-      } else if ((al_equal(h, "let") && pairp(args))) {
-        const named = (symbolp(head(args)) && (al_bool((!(head(args) === null))) && pairp(tail(args))));
+      } else if (((al_equal(h, "let") || al_equal(h, "par-let")) && pairp(args))) {
+        const named = (
+          al_equal(h, "let") &&
+          (symbolp(head(args)) && (al_bool((!(head(args) === null))) && pairp(tail(args))))
+        );
         const lname = (al_truthy(named) ? xacWarnSymStr(head(args)) : "");
         const bnds = (al_truthy(named) ? nth(1n, args) : head(args));
         const body = (al_truthy(named) ? tail(tail(args)) : tail(args));
@@ -3542,14 +3636,14 @@ function xacWarnFreeStk(target, macs, stk) {
             ? s1
             : xacWarnPushQlist(body, 0n, s1)
         );
-        return xacWarnFreeStk(target, macs, s2);
+        return xacWarnFreeStk(target, ctx, s2);
       } else if ((al_equal(h, "let*") && pairp(args))) {
-        return xacWarnFreeStk(target, macs, xacWarnPushLetstarFree(head(args), tail(args), target, rest));
+        return xacWarnFreeStk(target, ctx, xacWarnPushLetstarFree(head(args), tail(args), target, rest));
       } else if ((al_equal(h, "lambda") && pairp(args))) {
         if ((xacWarnBindParams(head(args), new Map())).has(target)) {
-          return xacWarnFreeStk(target, macs, rest);
+          return xacWarnFreeStk(target, ctx, rest);
         } else {
-          return xacWarnFreeStk(target, macs, xacWarnPushQlist(xacWarnSkipRetEff(tail(args)), 0n, rest));
+          return xacWarnFreeStk(target, ctx, xacWarnPushQlist(xacWarnSkipRetEff(tail(args)), 0n, rest));
         }
       } else if (((al_equal(h, "bind") || al_equal(h, "mv-let")) && pairp(args) && pairp(tail(args)))) {
         const s1 = cons(cons(nth(1n, args), 0n), rest);
@@ -3558,110 +3652,131 @@ function xacWarnFreeStk(target, macs, stk) {
             ? s1
             : xacWarnPushQlist(tail(tail(args)), 0n, s1)
         );
-        return xacWarnFreeStk(target, macs, s2);
-      } else if ((al_equal(h, "match") && pairp(args))) {
-        return xacWarnFreeStk(target, macs, cons(cons(head(args), 0n), xacWarnPushMatchFree(tail(args), target, rest)));
+        return xacWarnFreeStk(target, ctx, s2);
+      } else if ((al_equal(h, "case") && pairp(args))) {
+        return xacWarnFreeStk(target, ctx, cons(cons(head(args), 0n), xacWarnPushCaseFree(tail(args), rest)));
+      } else if (((al_equal(h, "match") || al_equal(h, "recv-match-timeout")) && pairp(args))) {
+        return xacWarnFreeStk(target, ctx, cons(cons(head(args), 0n), xacWarnPushMatchFree(tail(args), target, ctx[1], rest)));
+      } else if (al_equal(h, "recv-match")) {
+        return xacWarnFreeStk(target, ctx, xacWarnPushMatchFree(args, target, ctx[1], rest));
       } else {
-        return xacWarnFreeStk(target, macs, xacWarnPushQlist(ex, 0n, rest));
+        return xacWarnFreeStk(target, ctx, xacWarnPushQlist(ex, 0n, rest));
       }
     }
   }
 }
 
-/** Push `(vec expr env qq)` frames for a list of expressions onto `stk`. */
+/** Push `(vec expr env qq lenv)` frames for a list of expressions onto `stk`. */
 // local
-/** @param {unknown} xs @param {XacStrSet} env @param {bigint} qq @param {readonly (readonly unknown[])[]} stk @returns {readonly (readonly unknown[])[]} */
-function xacWarnPushFrames(xs, env, qq, stk) {
+/** @param {unknown} xs @param {XacStrSet} env @param {bigint} qq @param {XacStrSet} lenv @param {readonly (readonly unknown[])[]} stk @returns {readonly (readonly unknown[])[]} */
+function xacWarnPushFrames(xs, env, qq, lenv, stk) {
   if ((!pairp(xs))) {
     return stk;
   } else {
-    return xacWarnPushFrames(tail(xs), env, qq, cons([head(xs), env, qq], stk));
+    return xacWarnPushFrames(tail(xs), env, qq, lenv, cons([head(xs), env, qq, lenv], stk));
   }
 }
 
-/** Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`. */
+/** Check all bindings of one `let`/`par-let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`. */
 // local
-/** @param {unknown} bnds @param {unknown} body @param {XacStrSet} env @param {XacStrSet} benv @param {bigint} mask @param {XacStrSet} macs @param {string} fn @param {readonly (readonly unknown[])[]} stk @param {readonly (readonly unknown[])[]} warns @returns {readonly unknown[]} */
-function xacWarnCheckLet(bnds, body, env, benv, mask, macs, fn, stk, warns) {
+/** @param {unknown} bnds @param {unknown} body @param {XacStrSet} env @param {XacStrSet} benv @param {XacStrSet} lenv @param {XacStrSet} blenv @param {bigint} mask @param {[XacStrSet, XacStrSet]} ctx @param {string} fn @param {string} lbl @param {readonly (readonly unknown[])[]} stk @param {readonly (readonly unknown[])[]} warns @returns {readonly unknown[]} */
+function xacWarnCheckLet(bnds, body, env, benv, lenv, blenv, mask, ctx, fn, lbl, stk, warns) {
   if ((!pairp(bnds))) {
-    return [benv, xacWarnPushFrames(body, benv, 0n, stk), warns];
+    return [benv, xacWarnPushFrames(body, benv, 0n, blenv, stk), warns];
   } else {
     const b = head(bnds);
     if ((!(pairp(b) && pairp(tail(b))))) {
-      return xacWarnCheckLet(tail(bnds), body, env, benv, mask, macs, fn, stk, warns);
+      return xacWarnCheckLet(tail(bnds), body, env, benv, lenv, blenv, mask, ctx, fn, lbl, stk, warns);
     } else {
       const nm = xacWarnBinderName(head(b));
       const ign = xacWarnIgnoredP(nm);
+      const stag = (lenv.has(nm) ? sym("shadow-local") : sym("shadow-param"));
       const w1 = (
         ((!al_truthy(ign)) && (!((mask & 2n) === 0n)) && env.has(nm))
-          ? cons(["shadow", nm, ("variable '" + nm + "' shadows outer binding"), fn], warns)
+          ? cons(["shadow", nm, ("variable '" + nm + "' shadows outer binding"), fn, stag], warns)
           : warns
       );
       const w2 = (
         ((!al_truthy(ign)) &&
           (!((mask & 1n) === 0n)) &&
-          (!(al_truthy(xacWarnFreeStk(nm, macs, xacWarnPushQlist(body, 0n, null))))))
-          ? cons(["unused", nm, ("unused variable '" + nm + "' in let"), fn], w1)
+          (!(al_truthy(xacWarnFreeStk(nm, ctx, xacWarnPushQlist(body, 0n, null))))))
+          ? cons(["unused", nm, ("unused variable '" + nm + "' in " + lbl), fn, sym("unused")], w1)
           : w1
       );
       const benv2 = (al_equal(nm, "") ? benv : mapPut(benv, nm, true));
-      return xacWarnCheckLet(tail(bnds), body, env, benv2, mask, macs, fn, cons([nth(1n, b), env, 0n], stk), w2);
+      const blenv2 = (al_equal(nm, "") ? blenv : mapPut(blenv, nm, true));
+      return xacWarnCheckLet(tail(bnds), body, env, benv2, lenv, blenv2, mask, ctx, fn, lbl, cons([nth(1n, b), env, 0n, lenv], stk), w2);
     }
   }
 }
 
 /** Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`. */
 // local
-/** @param {unknown} bnds @param {unknown} body @param {XacStrSet} env @param {bigint} mask @param {XacStrSet} macs @param {string} fn @param {readonly (readonly unknown[])[]} stk @param {readonly (readonly unknown[])[]} warns @returns {readonly unknown[]} */
-function xacWarnCheckLetstar(bnds, body, env, mask, macs, fn, stk, warns) {
+/** @param {unknown} bnds @param {unknown} body @param {XacStrSet} env @param {XacStrSet} lenv @param {bigint} mask @param {[XacStrSet, XacStrSet]} ctx @param {string} fn @param {readonly (readonly unknown[])[]} stk @param {readonly (readonly unknown[])[]} warns @returns {readonly unknown[]} */
+function xacWarnCheckLetstar(bnds, body, env, lenv, mask, ctx, fn, stk, warns) {
   if ((!pairp(bnds))) {
-    return [xacWarnPushFrames(body, env, 0n, stk), warns];
+    return [xacWarnPushFrames(body, env, 0n, lenv, stk), warns];
   } else {
     const b = head(bnds);
     if ((!(pairp(b) && pairp(tail(b))))) {
-      return xacWarnCheckLetstar(tail(bnds), body, env, mask, macs, fn, stk, warns);
+      return xacWarnCheckLetstar(tail(bnds), body, env, lenv, mask, ctx, fn, stk, warns);
     } else {
       const nm = xacWarnBinderName(head(b));
       const ign = xacWarnIgnoredP(nm);
+      const stag = (lenv.has(nm) ? sym("shadow-local") : sym("shadow-param"));
       const w1 = (
         ((!al_truthy(ign)) && (!((mask & 2n) === 0n)) && env.has(nm))
-          ? cons(["shadow", nm, ("variable '" + nm + "' shadows outer binding"), fn], warns)
+          ? cons(["shadow", nm, ("variable '" + nm + "' shadows outer binding"), fn, stag], warns)
           : warns
       );
       const w2 = (
         ((!al_truthy(ign)) &&
           (!((mask & 1n) === 0n)) &&
-          (!(al_truthy(xacWarnFreeStk(nm, macs, xacWarnPushLetstarFree(tail(bnds), body, nm, null))))))
-          ? cons(["unused", nm, ("unused variable '" + nm + "' in let*"), fn], w1)
+          (!(al_truthy(xacWarnFreeStk(nm, ctx, xacWarnPushLetstarFree(tail(bnds), body, nm, null))))))
+          ? cons(["unused", nm, ("unused variable '" + nm + "' in let*"), fn, sym("unused")], w1)
           : w1
       );
       const env2 = (al_equal(nm, "") ? env : mapPut(env, nm, true));
-      return xacWarnCheckLetstar(tail(bnds), body, env2, mask, macs, fn, cons([nth(1n, b), env, 0n], stk), w2);
+      const lenv2 = (al_equal(nm, "") ? lenv : mapPut(lenv, nm, true));
+      return xacWarnCheckLetstar(tail(bnds), body, env2, lenv2, mask, ctx, fn, cons([nth(1n, b), env, 0n, lenv], stk), w2);
     }
+  }
+}
+
+/** Push `case` clause body frames onto `stk`, skipping quoted key datums. */
+// local
+/** @param {unknown} cls @param {XacStrSet} env @param {XacStrSet} lenv @param {readonly (readonly unknown[])[]} stk @returns {readonly (readonly unknown[])[]} */
+function xacWarnPushCaseFrames(cls, env, lenv, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    return xacWarnPushCaseFrames(tail(cls), env, lenv, ((pairp(cl) && pairp(tail(cl))) ? xacWarnPushFrames(tail(cl), env, 0n, lenv, stk) : stk));
   }
 }
 
 /** Push `match` clause bodies onto `stk` with each clause's pattern variables bound. */
 // local
-/** @param {unknown} cls @param {XacStrSet} env @param {readonly (readonly unknown[])[]} stk @returns {readonly (readonly unknown[])[]} */
-function xacWarnPushMatchFrames(cls, env, stk) {
+/** @param {unknown} cls @param {XacStrSet} env @param {XacStrSet} lenv @param {XacStrSet} ctors @param {readonly (readonly unknown[])[]} stk @returns {readonly (readonly unknown[])[]} */
+function xacWarnPushMatchFrames(cls, env, lenv, ctors, stk) {
   if ((!pairp(cls))) {
     return stk;
   } else {
     const cl = head(cls);
     if (pairp(cl)) {
-      const env2 = xacWarnBindPatStk([head(cl)], env);
-      return xacWarnPushMatchFrames(tail(cls), env, xacWarnPushFrames(tail(cl), env2, 0n, stk));
+      const env2 = xacWarnBindPatStk([head(cl)], ctors, env);
+      const lenv2 = xacWarnBindPatStk([head(cl)], ctors, lenv);
+      return xacWarnPushMatchFrames(tail(cls), env, lenv, ctors, xacWarnPushFrames(tail(cl), env2, 0n, lenv2, stk));
     } else {
-      return xacWarnPushMatchFrames(tail(cls), env, stk);
+      return xacWarnPushMatchFrames(tail(cls), env, lenv, ctors, stk);
     }
   }
 }
 
 /** Explicit-stack body walker collecting unused/shadow warnings for one function. */
 // local
-/** @param {readonly (readonly unknown[])[]} stk @param {bigint} mask @param {XacStrSet} macs @param {string} fn @param {readonly (readonly unknown[])[]} warns @returns {readonly (readonly unknown[])[]} */
-function xacWarnWalkFn(stk, mask, macs, fn, warns) {
+/** @param {readonly (readonly unknown[])[]} stk @param {bigint} mask @param {[XacStrSet, XacStrSet]} ctx @param {string} fn @param {readonly (readonly unknown[])[]} warns @returns {readonly (readonly unknown[])[]} */
+function xacWarnWalkFn(stk, mask, ctx, fn, warns) {
   if ((stk === null)) {
     return warns;
   } else {
@@ -3669,45 +3784,56 @@ function xacWarnWalkFn(stk, mask, macs, fn, warns) {
     const ex = al_at(fr, 0n);
     const env = al_at(fr, 1n);
     const qq = al_at(fr, 2n);
+    const lenv = al_at(fr, 3n);
     const rest = tail(stk);
     if ((!pairp(ex))) {
-      return xacWarnWalkFn(rest, mask, macs, fn, warns);
+      return xacWarnWalkFn(rest, mask, ctx, fn, warns);
     } else {
       const h = xacWarnSymStr(head(ex));
       const args = tail(ex);
-      if (al_equal(h, "quote")) {
-        return xacWarnWalkFn(rest, mask, macs, fn, warns);
+      if (((qq === 0n) && al_equal(h, "quote"))) {
+        return xacWarnWalkFn(rest, mask, ctx, fn, warns);
       } else if (al_equal(h, "quasiquote")) {
-        return xacWarnWalkFn(xacWarnPushFrames(args, env, al_wrap((qq + 1n)), rest), mask, macs, fn, warns);
+        return xacWarnWalkFn(xacWarnPushFrames(args, env, al_wrap((qq + 1n)), lenv, rest), mask, ctx, fn, warns);
       } else if ((al_equal(h, "unquote") || al_equal(h, "unquote-splicing"))) {
         if ((qq > 0n)) {
-          return xacWarnWalkFn(xacWarnPushFrames(args, env, al_wrap((qq - 1n)), rest), mask, macs, fn, warns);
+          return xacWarnWalkFn(xacWarnPushFrames(args, env, al_wrap((qq - 1n)), lenv, rest), mask, ctx, fn, warns);
         } else {
-          return xacWarnWalkFn(rest, mask, macs, fn, warns);
+          return xacWarnWalkFn(rest, mask, ctx, fn, warns);
         }
       } else if ((qq > 0n)) {
-        return xacWarnWalkFn(cons([head(ex), env, qq], cons([tail(ex), env, qq], rest)), mask, macs, fn, warns);
-      } else if ((al_equal(h, "let") && pairp(args))) {
-        const named = (symbolp(head(args)) && (al_bool((!(head(args) === null))) && pairp(tail(args))));
+        return xacWarnWalkFn(cons([head(ex), env, qq, lenv], cons([tail(ex), env, qq, lenv], rest)), mask, ctx, fn, warns);
+      } else if (((al_equal(h, "let") || al_equal(h, "par-let")) && pairp(args))) {
+        const named = (
+          al_equal(h, "let") &&
+          (symbolp(head(args)) && (al_bool((!(head(args) === null))) && pairp(tail(args))))
+        );
         const lname = (al_truthy(named) ? xacWarnSymStr(head(args)) : "");
         const bnds = (al_truthy(named) ? nth(1n, args) : head(args));
         const body = (al_truthy(named) ? tail(tail(args)) : tail(args));
         const benv0 = (al_equal(lname, "") ? env : mapPut(env, lname, true));
-        const r = xacWarnCheckLet(bnds, body, env, benv0, mask, macs, fn, rest, warns);
-        return xacWarnWalkFn(al_at(r, 1n), mask, macs, fn, al_at(r, 2n));
+        const blenv0 = (al_equal(lname, "") ? lenv : mapPut(lenv, lname, true));
+        const r = xacWarnCheckLet(bnds, body, env, benv0, lenv, blenv0, mask, ctx, fn, h, rest, warns);
+        return xacWarnWalkFn(al_at(r, 1n), mask, ctx, fn, al_at(r, 2n));
       } else if ((al_equal(h, "let*") && pairp(args))) {
-        const r = xacWarnCheckLetstar(head(args), tail(args), env, mask, macs, fn, rest, warns);
-        return xacWarnWalkFn(al_at(r, 0n), mask, macs, fn, al_at(r, 1n));
+        const r = xacWarnCheckLetstar(head(args), tail(args), env, lenv, mask, ctx, fn, rest, warns);
+        return xacWarnWalkFn(al_at(r, 0n), mask, ctx, fn, al_at(r, 1n));
       } else if ((al_equal(h, "lambda") && pairp(args))) {
         const env2 = xacWarnBindParams(head(args), env);
-        return xacWarnWalkFn(xacWarnPushFrames(xacWarnSkipRetEff(tail(args)), env2, 0n, rest), mask, macs, fn, warns);
+        const lenv2 = xacWarnBindParams(head(args), lenv);
+        return xacWarnWalkFn(xacWarnPushFrames(xacWarnSkipRetEff(tail(args)), env2, 0n, lenv2, rest), mask, ctx, fn, warns);
       } else if (((al_equal(h, "bind") || al_equal(h, "mv-let")) && pairp(args) && pairp(tail(args)))) {
         const env2 = xacWarnBindParams(head(args), env);
-        return xacWarnWalkFn(cons([nth(1n, args), env, 0n], xacWarnPushFrames(tail(tail(args)), env2, 0n, rest)), mask, macs, fn, warns);
-      } else if ((al_equal(h, "match") && pairp(args))) {
-        return xacWarnWalkFn(cons([head(args), env, 0n], xacWarnPushMatchFrames(tail(args), env, rest)), mask, macs, fn, warns);
+        const lenv2 = xacWarnBindParams(head(args), lenv);
+        return xacWarnWalkFn(cons([nth(1n, args), env, 0n, lenv], xacWarnPushFrames(tail(tail(args)), env2, 0n, lenv2, rest)), mask, ctx, fn, warns);
+      } else if ((al_equal(h, "case") && pairp(args))) {
+        return xacWarnWalkFn(cons([head(args), env, 0n, lenv], xacWarnPushCaseFrames(tail(args), env, lenv, rest)), mask, ctx, fn, warns);
+      } else if (((al_equal(h, "match") || al_equal(h, "recv-match-timeout")) && pairp(args))) {
+        return xacWarnWalkFn(cons([head(args), env, 0n, lenv], xacWarnPushMatchFrames(tail(args), env, lenv, ctx[1], rest)), mask, ctx, fn, warns);
+      } else if (al_equal(h, "recv-match")) {
+        return xacWarnWalkFn(xacWarnPushMatchFrames(args, env, lenv, ctx[1], rest), mask, ctx, fn, warns);
       } else {
-        return xacWarnWalkFn(xacWarnPushFrames(ex, env, 0n, rest), mask, macs, fn, warns);
+        return xacWarnWalkFn(xacWarnPushFrames(ex, env, 0n, lenv, rest), mask, ctx, fn, warns);
       }
     }
   }
@@ -3715,8 +3841,8 @@ function xacWarnWalkFn(stk, mask, macs, fn, warns) {
 
 /** Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings. */
 // local
-/** @param {readonly unknown[]} forms @param {bigint} mask @param {XacStrSet} macs @param {readonly (readonly unknown[])[]} acc @returns {readonly (readonly unknown[])[]} */
-function xacWarnWalkDefs(forms, mask, macs, acc) {
+/** @param {readonly unknown[]} forms @param {bigint} mask @param {[XacStrSet, XacStrSet]} ctx @param {readonly (readonly unknown[])[]} acc @returns {readonly (readonly unknown[])[]} */
+function xacWarnWalkDefs(forms, mask, ctx, acc) {
   if ((forms === null)) {
     return reverse(acc);
   } else {
@@ -3732,12 +3858,12 @@ function xacWarnWalkDefs(forms, mask, macs, acc) {
       const fn = xacWarnDefName(nth(1n, f));
       const env0 = xacWarnBindParams(nth(2n, f), new Map());
       const body = xacWarnSkipRetEff(tail(tail(tail(f))));
-      const ws = xacWarnWalkFn(xacWarnPushFrames(body, env0, 0n, null), mask, macs, fn, acc);
-      return xacWarnWalkDefs(tail(forms), mask, macs, ws);
+      const ws = xacWarnWalkFn(xacWarnPushFrames(body, env0, 0n, new Map(), null), mask, ctx, fn, acc);
+      return xacWarnWalkDefs(tail(forms), mask, ctx, ws);
     } else if ((al_equal(h, "impl") && pairp(tail(f)) && pairp(tail(tail(f))))) {
-      return xacWarnWalkDefs(append(tail(tail(f)), tail(forms)), mask, macs, acc);
+      return xacWarnWalkDefs(append(tail(tail(f)), tail(forms)), mask, ctx, acc);
     } else {
-      return xacWarnWalkDefs(tail(forms), mask, macs, acc);
+      return xacWarnWalkDefs(tail(forms), mask, ctx, acc);
     }
   }
 }
@@ -3776,21 +3902,24 @@ function xacWarnSymChP(c) {
   );
 }
 
-/** Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`. */
+/** Skip a double-quoted string literal starting at `i`, returning `(vec next-i next-ln next-ls)`. */
 // local
-/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} ln @returns {unknown} */
-function xacWarnSkipStr(s, i, n, ln) {
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @returns {readonly unknown[]} */
+function xacWarnSkipStr(s, i, n, ln, ls) {
   if ((i >= n)) {
-    return cons(i, ln);
+    return [i, ln, ls];
   } else if ((al_at(s, i) === 92n)) {
-    const nl = (((al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 10n)) ? al_wrap((ln + 1n)) : ln);
-    return xacWarnSkipStr(s, al_wrap((i + 2n)), n, nl);
+    if (((al_wrap((i + 1n)) < n) && (al_at(s, al_wrap((i + 1n))) === 10n))) {
+      return xacWarnSkipStr(s, al_wrap((i + 2n)), n, al_wrap((ln + 1n)), al_wrap((i + 2n)));
+    } else {
+      return xacWarnSkipStr(s, al_wrap((i + 2n)), n, ln, ls);
+    }
   } else if ((al_at(s, i) === 34n)) {
-    return cons(al_wrap((i + 1n)), ln);
+    return [al_wrap((i + 1n)), ln, ls];
   } else if ((al_at(s, i) === 10n)) {
-    return xacWarnSkipStr(s, al_wrap((i + 1n)), n, al_wrap((ln + 1n)));
+    return xacWarnSkipStr(s, al_wrap((i + 1n)), n, al_wrap((ln + 1n)), al_wrap((i + 1n)));
   } else {
-    return xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln);
+    return xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln, ls);
   }
 }
 
@@ -3828,6 +3957,231 @@ function xacWarnSymEnd(s, i, n) {
   }
 }
 
+/** Skip ASCII whitespace and `;` line comments from `i`, returning `(vec next-i next-ln next-ls)`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @returns {readonly unknown[]} */
+function xacWarnSkipWs(s, i, n, ln, ls) {
+  if ((i >= n)) {
+    return [i, ln, ls];
+  } else {
+    const c = al_at(s, i);
+    if ((c === 10n)) {
+      return xacWarnSkipWs(s, al_wrap((i + 1n)), n, al_wrap((ln + 1n)), al_wrap((i + 1n)));
+    } else if ((c <= 32n)) {
+      return xacWarnSkipWs(s, al_wrap((i + 1n)), n, ln, ls);
+    } else if ((c === 59n)) {
+      const nl = stringFind(s, "\n", i);
+      if ((nl < 0n)) {
+        return [n, ln, ls];
+      } else {
+        return xacWarnSkipWs(s, al_wrap((nl + 1n)), n, al_wrap((ln + 1n)), al_wrap((nl + 1n)));
+      }
+    } else {
+      return [i, ln, ls];
+    }
+  }
+}
+
+/** Read one bare or `|...|` symbol at `i`, returning `(vec low start-i ln col end-i end-ln end-ls)` or nil. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @returns {unknown} */
+function xacWarnReadSym(s, i, n, ln, ls) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 124n)) {
+      const r = xacWarnReadPipeSym(s, al_wrap((i + 1n)), n, ln, ls, null);
+      return [
+        stringDowncase(al_at(r, 3n)),
+        i,
+        ln,
+        al_wrap((al_wrap((i - ls)) + 1n)),
+        al_at(r, 0n),
+        al_at(r, 1n),
+        al_at(r, 2n)
+      ];
+    } else if (al_truthy(xacWarnSymChP(c))) {
+      const e = xacWarnSymEnd(s, i, n);
+      return [stringDowncase(al_sub(s, i, e)), i, ln, al_wrap((al_wrap((i - ls)) + 1n)), e, ln, ls];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Skip one balanced S-expression starting at `i` (call with `depth=0`), returning `(vec next-i next-ln next-ls)`. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @param {bigint} depth @returns {readonly unknown[]} */
+function xacWarnSkipSexp(s, i, n, ln, ls, depth) {
+  if ((i >= n)) {
+    return [i, ln, ls];
+  } else {
+    const c = al_at(s, i);
+    if ((depth === 0n)) {
+      if (((c === 40n) || (c === 91n))) {
+        return xacWarnSkipSexp(s, al_wrap((i + 1n)), n, ln, ls, 1n);
+      } else if ((c === 34n)) {
+        return xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln, ls);
+      } else if ((c === 124n)) {
+        const r = xacWarnReadPipeSym(s, al_wrap((i + 1n)), n, ln, ls, null);
+        return [al_at(r, 0n), al_at(r, 1n), al_at(r, 2n)];
+      } else if (al_truthy(xacWarnSymChP(c))) {
+        return [xacWarnSymEnd(s, i, n), ln, ls];
+      } else {
+        return [al_wrap((i + 1n)), ln, ls];
+      }
+    } else if ((c === 10n)) {
+      return xacWarnSkipSexp(s, al_wrap((i + 1n)), n, al_wrap((ln + 1n)), al_wrap((i + 1n)), depth);
+    } else if ((c === 59n)) {
+      const nl = stringFind(s, "\n", i);
+      if ((nl < 0n)) {
+        return [n, ln, ls];
+      } else {
+        return xacWarnSkipSexp(s, al_wrap((nl + 1n)), n, al_wrap((ln + 1n)), al_wrap((nl + 1n)), depth);
+      }
+    } else if ((c === 34n)) {
+      const r = xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln, ls);
+      return xacWarnSkipSexp(s, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n), depth);
+    } else if ((c === 124n)) {
+      const r = xacWarnReadPipeSym(s, al_wrap((i + 1n)), n, ln, ls, null);
+      return xacWarnSkipSexp(s, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n), depth);
+    } else if (((c === 40n) || (c === 91n))) {
+      return xacWarnSkipSexp(s, al_wrap((i + 1n)), n, ln, ls, al_wrap((depth + 1n)));
+    } else if (((c === 41n) || (c === 93n))) {
+      if ((depth === 1n)) {
+        return [al_wrap((i + 1n)), ln, ls];
+      } else {
+        return xacWarnSkipSexp(s, al_wrap((i + 1n)), n, ln, ls, al_wrap((depth - 1n)));
+      }
+    } else {
+      return xacWarnSkipSexp(s, al_wrap((i + 1n)), n, ln, ls, depth);
+    }
+  }
+}
+
+/** True when `kw` introduces a top-level or impl function/macro definition. */
+// local
+/** @param {string} kw @returns {boolean} */
+function xacWarnDefKwP(kw) {
+  return (
+    al_equal(kw, "def") ||
+    (
+      al_equal(kw, "def-") ||
+      (al_equal(kw, "defun") || (al_equal(kw, "defun-local") || al_equal(kw, "defmacro")))
+    )
+  );
+}
+
+/** Match `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, returning header loc or body start `(vec i ln ls)`. */
+// local
+/** @param {string} s @param {string} fn @param {boolean} wantHdr @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @returns {unknown} */
+function xacWarnMatchDefAt(s, fn, wantHdr, i, n, ln, ls) {
+  const w1 = xacWarnSkipWs(s, al_wrap((i + 1n)), n, ln, ls);
+  const kw = xacWarnReadSym(s, al_at(w1, 0n), n, al_at(w1, 1n), al_at(w1, 2n));
+  if (((kw === null) || (!(al_truthy(xacWarnDefKwP(al_at(kw, 0n))))))) {
+    return null;
+  } else {
+    const w2 = xacWarnSkipWs(s, al_at(kw, 4n), n, al_at(kw, 5n), al_at(kw, 6n));
+    const j = al_at(w2, 0n);
+    const gen = (al_bool((j < n)) && al_bool((al_at(s, j) === 40n)));
+    const w3 = (al_truthy(gen) ? xacWarnSkipWs(s, al_wrap((j + 1n)), n, al_at(w2, 1n), al_at(w2, 2n)) : w2);
+    const nm = xacWarnReadSym(s, al_at(w3, 0n), n, al_at(w3, 1n), al_at(w3, 2n));
+    if (((nm === null) || (!(al_equal(al_at(nm, 0n), fn))))) {
+      return null;
+    } else if (al_truthy(wantHdr)) {
+      return [al_at(nm, 1n), al_at(nm, 2n), al_at(nm, 3n)];
+    } else {
+      const afterHdr = (
+        al_truthy(gen)
+          ? xacWarnSkipSexp(s, j, n, al_at(w2, 1n), al_at(w2, 2n), 0n)
+          : [al_at(nm, 4n), al_at(nm, 5n), al_at(nm, 6n)]
+      );
+      const wp = xacWarnSkipWs(s, al_at(afterHdr, 0n), n, al_at(afterHdr, 1n), al_at(afterHdr, 2n));
+      return xacWarnSkipSexp(s, al_at(wp, 0n), n, al_at(wp, 1n), al_at(wp, 2n), 0n);
+    }
+  }
+}
+
+/** Scan `s` for `(def* fn ...)` (respecting strings/comments/`|...|`), returning header loc or post-params body start. */
+// local
+/** @param {string} s @param {string} fn @param {boolean} wantHdr @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @returns {unknown} */
+function xacWarnFindDef(s, fn, wantHdr, i, n, ln, ls) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 10n)) {
+      return xacWarnFindDef(s, fn, wantHdr, al_wrap((i + 1n)), n, al_wrap((ln + 1n)), al_wrap((i + 1n)));
+    } else if ((c === 59n)) {
+      const nl = stringFind(s, "\n", i);
+      if ((nl < 0n)) {
+        return null;
+      } else {
+        return xacWarnFindDef(s, fn, wantHdr, al_wrap((nl + 1n)), n, al_wrap((ln + 1n)), al_wrap((nl + 1n)));
+      }
+    } else if ((c === 34n)) {
+      const r = xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln, ls);
+      return xacWarnFindDef(s, fn, wantHdr, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n));
+    } else if ((c === 124n)) {
+      const r = xacWarnReadPipeSym(s, al_wrap((i + 1n)), n, ln, ls, null);
+      return xacWarnFindDef(s, fn, wantHdr, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n));
+    } else if ((c === 40n)) {
+      const hit = xacWarnMatchDefAt(s, fn, wantHdr, i, n, ln, ls);
+      if (al_truthy(hit)) {
+        return hit;
+      } else {
+        return xacWarnFindDef(s, fn, wantHdr, al_wrap((i + 1n)), n, ln, ls);
+      }
+    } else {
+      return xacWarnFindDef(s, fn, wantHdr, al_wrap((i + 1n)), n, ln, ls);
+    }
+  }
+}
+
+/** Scan `s` for `(import mod-nm ...)`, returning `(vec start-i ln col)` of `mod-nm` or nil. */
+// local
+/** @param {string} s @param {string} modNm @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @returns {unknown} */
+function xacWarnFindImport(s, modNm, i, n, ln, ls) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const c = al_at(s, i);
+    if ((c === 10n)) {
+      return xacWarnFindImport(s, modNm, al_wrap((i + 1n)), n, al_wrap((ln + 1n)), al_wrap((i + 1n)));
+    } else if ((c === 59n)) {
+      const nl = stringFind(s, "\n", i);
+      if ((nl < 0n)) {
+        return null;
+      } else {
+        return xacWarnFindImport(s, modNm, al_wrap((nl + 1n)), n, al_wrap((ln + 1n)), al_wrap((nl + 1n)));
+      }
+    } else if ((c === 34n)) {
+      const r = xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln, ls);
+      return xacWarnFindImport(s, modNm, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n));
+    } else if ((c === 124n)) {
+      const r = xacWarnReadPipeSym(s, al_wrap((i + 1n)), n, ln, ls, null);
+      return xacWarnFindImport(s, modNm, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n));
+    } else if ((c === 40n)) {
+      const w1 = xacWarnSkipWs(s, al_wrap((i + 1n)), n, ln, ls);
+      const kw = xacWarnReadSym(s, al_at(w1, 0n), n, al_at(w1, 1n), al_at(w1, 2n));
+      if ((al_truthy(kw) && al_equal(al_at(kw, 0n), "import"))) {
+        const w2 = xacWarnSkipWs(s, al_at(kw, 4n), n, al_at(kw, 5n), al_at(kw, 6n));
+        const nm = xacWarnReadSym(s, al_at(w2, 0n), n, al_at(w2, 1n), al_at(w2, 2n));
+        if ((al_truthy(nm) && al_equal(al_at(nm, 0n), modNm))) {
+          return [al_at(nm, 1n), al_at(nm, 2n), al_at(nm, 3n)];
+        } else {
+          return xacWarnFindImport(s, modNm, al_wrap((i + 1n)), n, ln, ls);
+        }
+      } else {
+        return xacWarnFindImport(s, modNm, al_wrap((i + 1n)), n, ln, ls);
+      }
+    } else {
+      return xacWarnFindImport(s, modNm, al_wrap((i + 1n)), n, ln, ls);
+    }
+  }
+}
+
 /** Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`. */
 // local
 /** @param {string} s @param {string} sym_2 @param {bigint} i @param {bigint} n @param {bigint} ln @param {bigint} ls @param {boolean} needLp @returns {unknown} */
@@ -3846,8 +4200,8 @@ function xacWarnFindTok(s, sym_2, i, n, ln, ls, needLp) {
         return xacWarnFindTok(s, sym_2, al_wrap((nl + 1n)), n, al_wrap((ln + 1n)), al_wrap((nl + 1n)), needLp);
       }
     } else if ((c === 34n)) {
-      const r = xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln);
-      return xacWarnFindTok(s, sym_2, head(r), n, tail(r), ((tail(r) === ln) ? ls : head(r)), needLp);
+      const r = xacWarnSkipStr(s, al_wrap((i + 1n)), n, ln, ls);
+      return xacWarnFindTok(s, sym_2, al_at(r, 0n), n, al_at(r, 1n), al_at(r, 2n), needLp);
     } else if ((c === 124n)) {
       const r = xacWarnReadPipeSym(s, al_wrap((i + 1n)), n, ln, ls, null);
       const tok = stringDowncase(al_at(r, 3n));
@@ -3872,38 +4226,60 @@ function xacWarnFindTok(s, sym_2, i, n, ln, ls, needLp) {
   }
 }
 
-/** Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`. */
+/** Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in source text `src`. */
 // local
 /** @param {string} src @param {readonly unknown[]} w @returns {readonly unknown[]} */
 function xacWarnLocate(src, w) {
   const n = al_len(src);
-  const kind = al_at(w, 0n);
   const sym_2 = al_at(w, 1n);
   const fn = al_at(w, 3n);
-  const fnHit = ((al_len(fn) > 0n) ? xacWarnFindTok(src, fn, 0n, n, 1n, 0n, null) : null);
-  const i0 = (al_truthy(fnHit) ? al_at(fnHit, 0n) : 0n);
-  const ln0 = (al_truthy(fnHit) ? al_at(fnHit, 1n) : 1n);
-  const ls0 = (al_truthy(fnHit) ? al_wrap((al_at(fnHit, 0n) - al_wrap((al_at(fnHit, 2n) - 1n)))) : 0n);
-  const h1 = xacWarnFindTok(src, sym_2, i0, n, ln0, ls0, al_bool((al_len(fn) > 0n)));
-  const hit = (
-    (al_equal(kind, "shadow") && al_truthy(h1))
-      ? al_or(
-        xacWarnFindTok(src, sym_2, al_at(h1, 3n), n, al_at(h1, 4n), al_at(h1, 5n), true),
-        () => h1
-      )
-      : (
-        al_truthy(h1)
-          ? h1
-          : al_or(
-            xacWarnFindTok(src, sym_2, i0, n, ln0, ls0, null),
-            () => xacWarnFindTok(src, sym_2, 0n, n, 1n, 0n, null)
-          )
-      )
-  );
-  if (al_truthy(hit)) {
-    return [al_at(hit, 1n), al_at(hit, 2n)];
+  const tag = al_at(w, 4n);
+  if (al_eq(tag, sym("import"))) {
+    const hit = al_or(
+      xacWarnFindImport(src, sym_2, 0n, n, 1n, 0n),
+      () => xacWarnFindTok(src, sym_2, 0n, n, 1n, 0n, null)
+    );
+    if (al_truthy(hit)) {
+      return [al_at(hit, 1n), al_at(hit, 2n)];
+    } else {
+      return [1n, 1n];
+    }
+  } else if (al_eq(tag, sym("def"))) {
+    const hit = al_or(
+      xacWarnFindDef(src, sym_2, true, 0n, n, 1n, 0n),
+      () => xacWarnFindTok(src, sym_2, 0n, n, 1n, 0n, null)
+    );
+    if (al_truthy(hit)) {
+      return [al_at(hit, 1n), al_at(hit, 2n)];
+    } else {
+      return [1n, 1n];
+    }
   } else {
-    return [1n, 1n];
+    const bpos = ((al_len(fn) > 0n) ? xacWarnFindDef(src, fn, null, 0n, n, 1n, 0n) : null);
+    const i0 = (al_truthy(bpos) ? al_at(bpos, 0n) : 0n);
+    const ln0 = (al_truthy(bpos) ? al_at(bpos, 1n) : 1n);
+    const ls0 = (al_truthy(bpos) ? al_at(bpos, 2n) : 0n);
+    const h1 = xacWarnFindTok(src, sym_2, i0, n, ln0, ls0, al_bool((al_len(fn) > 0n)));
+    const hit = (
+      (al_eq(tag, sym("shadow-local")) && al_truthy(h1))
+        ? al_or(
+          xacWarnFindTok(src, sym_2, al_at(h1, 3n), n, al_at(h1, 4n), al_at(h1, 5n), true),
+          () => h1
+        )
+        : (
+          al_truthy(h1)
+            ? h1
+            : al_or(
+              xacWarnFindTok(src, sym_2, i0, n, ln0, ls0, null),
+              () => xacWarnFindTok(src, sym_2, 0n, n, 1n, 0n, null)
+            )
+        )
+    );
+    if (al_truthy(hit)) {
+      return [al_at(hit, 1n), al_at(hit, 2n)];
+    } else {
+      return [1n, 1n];
+    }
   }
 }
 
@@ -3938,12 +4314,13 @@ function xacWarnAnalyzeSrc(src, mask) {
       const forms = head(fl);
       const exps = tail(fl);
       const macs = xacWarnCollectLocalMacros(forms, new Map());
+      const ctors = xacWarnCollectCtors(forms, new Map());
       const topWs = (
         (!((mask & 1n) === 0n))
           ? xacWarnTopUnused(forms, xacWarnCountForms(forms, new Map()), exps, null)
           : null
       );
-      const fnWs = xacWarnWalkDefs(forms, mask, macs, null);
+      const fnWs = xacWarnWalkDefs(forms, mask, cons(macs, ctors), null);
       return xacWarnAttachLocs(src, append(topWs, fnWs), null);
     }
   }
@@ -3976,7 +4353,7 @@ function xacWarnRep(ch, n, acc) {
   if ((n <= 0n)) {
     return bytesConcat(acc);
   } else {
-    return xacWarnRep(ch, al_wrap((n - 1n)), cons(ch, acc));
+    return xacWarnRep(ch, al_wrap((((n > 256n) ? 256n : n) - 1n)), cons(ch, acc));
   }
 }
 

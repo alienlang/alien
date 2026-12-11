@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 221 fns, 0 structs | 53 effectful]
+% [Alien pure view (erlang) | 234 fns, 0 structs | 53 effectful]
 % effects: sys-exec=7
 -module(alien_mod).
 -export([xac_write_stdout/1, xac_print_err_raw/2, xac_write_stderr/1, xac_err/1, xac_norm_rc/1, xac_forward_io/2, xac_hex_nibble/1, xac_json_esc_char/1, xac_cont_at_p/5, xac_utf8_len/3, xac_json_esc_loop/5, xac_json_esc/1, xac_json_str/1, xac_bad_ctrl_byte_p/1, xac_has_bad_ctrl_loop/3, xac_has_bad_ctrl_p/1, xac_bad_path_ctrl_byte_p/1, xac_has_bad_path_ctrl_loop/3, xac_has_bad_path_ctrl_p/1, xac_lisp_esc_char/1, xac_lisp_esc_loop/5, xac_lisp_esc/1, xac_lisp_str/1, xac_sh_quote_loop/5, xac_sh_quote/1, xac_list_contains_p/2, xac_ws_byte_p/1, xac_trim_left/3, xac_trim_right/3, xac_trim/1, xac_starts_with_p/2, xac_match_at_loop/5, xac_str_find_loop/5, xac_str_find_from/3, xac_str_contains_p/2, xac_find_nl/3, xac_skip_ws_nl/3, xac_first_err_line/1, xac_classify_err/1, xac_fn_end_loop/3, xac_extract_err_fn/1, xac_emit_json_err_fn/5, xac_emit_json_err/4, xac_err_opts/5, xac_pick_err_msg/3, xac_find_line_with/4, xac_pick_lean_err_msg/3, xac_format_ms/1, xac_parse_uint_loop/4, xac_parse_uint/1, xac_last_slash/2, xac_dirname/1, xac_path_join/2, xac_starts_with_dash/1, xac_try_stat/1, xac_try_lstat/1, xac_regular_file_p/1, xac_executable_p/1, xac_file_size/1, xac_abs_path_p/1, xac_regular_exec_p/1, xac_probe_exec/1, xac_which/1, xac_sh_trust_fns/0, xac_strip_trailing_slashes_loop/2, xac_strip_trailing_slashes/1, xac_lstat_symlink_p/1, xac_lstat_regular_p/1, xac_split_path_segs_loop/5, xac_split_path_segs/1, xac_path_parent/1, xac_realpath_loop/5, xac_realpath_core/2, xac_realpath/1, xac_realpath_missing/1, xac_real_self_dir/1, xac_host_is_macos_p/0, xac_apple_os_symlink_target/1, xac_sh_portable_fns/0, xac_abs_join/2, xac_join_all_loop/3, xac_join_all/2, xac_find_tool/2, xac_which_first/1, xac_mktemp_dir/1, xac_rm_temp_dir/1, xac_explicit_path/1, xac_exec_ok_p/1, xac_resolve_tool/6, xac_resolve_compiler/2, xac_resolve_xao_linker/2, xac_resolve_opt_bin/2, xac_resolve_lean_bin/2, xac_resolve_verify_bin/2, xac_resolve_render_bin/2, xac_resolve_fmt_bin/2, xac_rev_append/2, xac_safe_unlink/1, xac_print_help/0, xac_print_help_wasm/0, xac_print_help_run/0, xac_default_opts/0, xac_take_str/4, xac_validate_args/1, xac_take_uint/4, xac_take_gc_size/3, xac_set_fp_contract/3, xac_set_diag_format/3, xac_take_diag_format/2, xac_set_runtime/3, xac_take_runtime/2, xac_set_acr_workers/3, xac_take_acr_workers/2, xac_target_name/1, xac_a64_target_p/1, xac_any_a64_target_p/1, xac_darwin_target_p/1, xac_ios_target_p/1, xac_apple_target_p/1, xac_non_x64_target_p/1, xac_obj_mode_p/1, xac_effective_lib_p/1, xac_target_table/0, xac_normalize_target_loop/2, xac_normalize_target/1, xac_target_expected_msg/0, xac_take_target/2, xac_take_android_api/2, xac_android_api/1, xac_android_target_p/1, xac_windows_target_p/1, xac_wasm_target_p/1, xac_wasm_flags_p/1, xac_elf_exe_target_p/1, xac_obj_only_hint/1, xac_c_ident_head_p/1, xac_c_ident_body_p/1, xac_c_ident_loop/3, xac_c_ident_p/1, xac_take_lib_prefix/2, xac_split_dots_loop/5, xac_apple_ver_part_ok_p/2, xac_valid_apple_ver_p/1, xac_take_apple_ver/4, xac_take_link_arg/4, xac_valid_render_lang_p/1, xac_take_render/2, xac_normalize_git_diff_lang/1, xac_take_git_diff/2, xac_caps_flag_name_ok_p/1, xac_caps_parts_valid_loop/4, xac_caps_valid_p/1, xac_take_caps/2, xac_take_assemble/2, xac_take_mod_cache/2, xac_take_wasm_pages/4, xac_parse_args_loop/2, xac_pos_uint_str/1, xac_push_opt_kv/3, xac_push_opt_flag/3, xac_append_run_flags/2, xac_warn_analyze_src/2, xac_warn_format_text/5, xac_warn_json_array/3]).
@@ -3130,6 +3130,25 @@ xac_warn_push_vec(V, I, N, Stk) ->
     end.
 
 %% Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus `alias/` prefixes.
+%% Index of the last `/` byte in `s`, or -1 when absent.
+% local
+% -spec xac_warn_last_slash(string(), integer(), integer(), integer()) -> integer().
+xac_warn_last_slash(S, I, N, Last) ->
+    case (I >= N) of
+        true -> Last;
+        false ->
+            xac_warn_last_slash(
+                S,
+                al_wrap((I + 1)),
+                N,
+                case (al_at(S, I) =:= 47) of
+                    true -> I;
+                    false -> Last
+                end
+            )
+    end.
+
+%% Collect every symbol token appearing in `stk` (including quoted/quasiquoted forms) plus module qualifiers.
 % local
 % -spec xac_warn_collect_syms_stk(list(any()), xac_strset()) -> xac_strset().
 xac_warn_collect_syms_stk(Stk, Acc) ->
@@ -3140,7 +3159,7 @@ xac_warn_collect_syms_stk(Stk, Acc) ->
             Rest = al_cdr(Stk),
             case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
                 true -> S = string:lowercase(al_str(X)),
-                Sl = string_find(S, "/", 0),
+                Sl = xac_warn_last_slash(S, 0, al_len(S), -1),
                 A1 = al_put(Acc, S, true),
                 A2 = case (Sl > 0) of
                     true -> al_put(A1, ("@pfx:" ++ al_sub(S, 0, al_wrap((Sl + 1)))), true);
@@ -3186,18 +3205,20 @@ xac_warn_flatten_top(Forms, Acc, Exps) ->
             end
     end.
 
-%% Build per-form symbol presence counts across all top-level forms.
+%% Build per-form symbol presence counts across all non-import top-level forms so imports never self-count.
 % local
 % -spec xac_warn_count_forms(list(any()), xac_strintmap()) -> xac_strintmap().
 xac_warn_count_forms(Forms, Cnts) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> Cnts;
-        false ->
-            Fset = xac_warn_collect_syms_stk([al_car(Forms)], #{}),
+        false -> case (xac_warn_head(al_car(Forms)) =:= "import") of
+            true -> xac_warn_count_forms(al_cdr(Forms), Cnts);
+            false -> Fset = xac_warn_collect_syms_stk([al_car(Forms)], #{}),
             xac_warn_count_forms(al_cdr(Forms), xac_warn_bump_counts(maps:keys(Fset), Cnts))
+        end
     end.
 
-%% True when any symbol in `:only` list `xs` has ref-count > 1 in `cnts`.
+%% True when any symbol in `:only` list `xs` appears in at least one non-import top-level form.
 % local
 % -spec xac_warn_any_only_used_p(any(), xac_strintmap()) -> boolean().
 xac_warn_any_only_used_p(Xs, Cnts) ->
@@ -3205,13 +3226,13 @@ xac_warn_any_only_used_p(Xs, Cnts) ->
         true -> nil;
         false ->
             Nm = xac_warn_sym_str(al_car(Xs)),
-            case ((al_len(Nm) > 0) andalso (al_map_get_or(Cnts, Nm, 0) > 1)) of
+            case ((al_len(Nm) > 0) andalso (al_map_get_or(Cnts, Nm, 0) > 0)) of
                 true -> true;
                 false -> xac_warn_any_only_used_p(al_cdr(Xs), Cnts)
             end
     end.
 
-%% Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "")` or nil.
+%% Inspect one `(import ...)` form and return a warning tuple `(vec "unused" sym msg "" 'import)` or nil.
 % local
 % -spec xac_warn_check_import(any(), xac_strintmap(), xac_strset()) -> any().
 xac_warn_check_import(F, Cnts, Exps) ->
@@ -3229,13 +3250,13 @@ xac_warn_check_import(F, Cnts, Exps) ->
                 case ((not al_truthy(xac_warn_ignored_p(Al))) andalso
                     (al_map_get_or(Cnts, ("@pfx:" ++ Al ++ "/"), 0) =:= 0) andalso
                     (not maps:is_key(Al, Exps))) of
-                    true -> al_vec(["unused", ModNm, ("unused import '" ++ ModNm ++ "' (alias '" ++ Al ++ "')"), ""]);
+                    true -> al_vec(["unused", ModNm, ("unused import '" ++ ModNm ++ "' (alias '" ++ Al ++ "')"), "", import]);
                     false -> nil
                 end;
                 false -> case ((Kw =:= ":only") andalso (is_list(Arg) andalso Arg =/= [])) of
                     true -> case ((not al_truthy(xac_warn_any_only_used_p(Arg, Cnts))) andalso
                         (al_map_get_or(Cnts, ("@pfx:" ++ ModNm ++ "/"), 0) =:= 0)) of
-                        true -> al_vec(["unused", ModNm, ("unused import '" ++ ModNm ++ "'"), ""]);
+                        true -> al_vec(["unused", ModNm, ("unused import '" ++ ModNm ++ "'"), "", import]);
                         false -> nil
                     end;
                     false -> nil
@@ -3264,7 +3285,7 @@ xac_warn_top_unused(Forms, Cnts, Exps, Acc) ->
                             al_cdr(Forms),
                             Cnts,
                             Exps,
-                            al_cons(al_vec(["unused", Nm, ("unused private function '" ++ Nm ++ "'"), ""]), Acc)
+                            al_cons(al_vec(["unused", Nm, ("unused private function '" ++ Nm ++ "'"), "", def]), Acc)
                         );
                     false -> xac_warn_top_unused(al_cdr(Forms), Cnts, Exps, Acc)
                 end;
@@ -3284,31 +3305,80 @@ xac_warn_top_unused(Forms, Cnts, Exps, Acc) ->
             end
     end.
 
+%% Collect bare nullary constructor names from `(data TypeName Ctor1 (Ctor2 ...) ...)` clauses into `acc`.
+% local
+% -spec xac_warn_add_data_ctors(any(), xac_strset()) -> xac_strset().
+xac_warn_add_data_ctors(Cs, Acc) ->
+    case (not (is_list(Cs) andalso Cs =/= [])) of
+        true -> Acc;
+        false ->
+            C = al_car(Cs),
+            xac_warn_add_data_ctors(
+                al_cdr(Cs),
+                case (is_atom(C) andalso (not (C =:= nil orelse C =:= []))) of
+                    true -> al_put(Acc, string:lowercase(al_str(C)), true);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Collect all nullary `(data ...)` constructor names declared in `forms` into a lowercase name set.
+% local
+% -spec xac_warn_collect_ctors(list(any()), xac_strset()) -> xac_strset().
+xac_warn_collect_ctors(Forms, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Forms),
+            H = xac_warn_head(F),
+            case ((H =:= "data") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
+                true -> xac_warn_collect_ctors(al_cdr(Forms), xac_warn_add_data_ctors(al_cdr(al_cdr(F)), Acc));
+                false -> xac_warn_collect_ctors(al_cdr(Forms), Acc)
+            end
+    end.
+
+%% True when symbol `p` in a `match` pattern binds a local variable (not wildcard, bool, keyword, qualified, or nullary ctor).
+% local
+% -spec xac_warn_pat_var_p(any(), xac_strset()) -> boolean().
+xac_warn_pat_var_p(P, Ctors) ->
+    case (not (is_atom(P) andalso (not (P =:= nil orelse P =:= [])))) of
+        true -> nil;
+        false ->
+            Raw = al_str(P),
+            case (al_len(Raw) =:= 0) of
+                true -> nil;
+                false ->
+                    C0 = al_at(Raw, 0),
+                    Low = string:lowercase(Raw),
+                    ((not (C0 =:= 58)) andalso
+                        (string_find(Raw, "/", 0) < 0) andalso
+                        (not maps:is_key(Low, Ctors)) andalso
+                        (not (Low =:= "_")) andalso
+                        (not (Low =:= "t")) andalso
+                        (not (Low =:= "nil")) andalso
+                        (not (Low =:= "else")) andalso
+                        (not (Low =:= "&rest")))
+            end
+    end.
+
 %% Bind pattern variables from a `match` pattern into `env`.
 % local
-% -spec xac_warn_bind_pat_stk(list(any()), xac_strset()) -> xac_strset().
-xac_warn_bind_pat_stk(Stk, Env) ->
+% -spec xac_warn_bind_pat_stk(list(any()), xac_strset(), xac_strset()) -> xac_strset().
+xac_warn_bind_pat_stk(Stk, Ctors, Env) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Env;
         false ->
             P = al_car(Stk),
             Rest = al_cdr(Stk),
-            case (is_atom(P) andalso (not (P =:= nil orelse P =:= []))) of
-                true -> Nm = string:lowercase(al_str(P)),
-                xac_warn_bind_pat_stk(
-                    Rest,
-                    case (Nm =:= "_") of
-                        true -> Env;
-                        false -> al_put(Env, Nm, true)
-                    end
-                );
+            case al_truthy(xac_warn_pat_var_p(P, Ctors)) of
+                true -> xac_warn_bind_pat_stk(Rest, Ctors, al_put(Env, string:lowercase(al_str(P)), true));
                 false -> case (is_list(P) andalso P =/= []) of
                     true -> H = xac_warn_sym_str(al_car(P)),
                     case ((H =:= "quote") orelse (H =:= "quasiquote")) of
-                        true -> xac_warn_bind_pat_stk(Rest, Env);
-                        false -> xac_warn_bind_pat_stk(xac_warn_push_list(al_cdr(P), Rest), Env)
+                        true -> xac_warn_bind_pat_stk(Rest, Ctors, Env);
+                        false -> xac_warn_bind_pat_stk(xac_warn_push_list(al_cdr(P), Rest), Ctors, Env)
                     end;
-                    false -> xac_warn_bind_pat_stk(Rest, Env)
+                    false -> xac_warn_bind_pat_stk(Rest, Ctors, Env)
                 end
             end
     end.
@@ -3371,18 +3441,35 @@ xac_warn_push_qlist(Xs, Qq, Stk) ->
         false -> xac_warn_push_qlist(al_cdr(Xs), Qq, al_cons(al_cons(al_car(Xs), Qq), Stk))
     end.
 
+%% Push `case` clause body expressions onto `stk`, skipping quoted key datums.
+% local
+% -spec xac_warn_push_case_free(any(), list(any())) -> list(any()).
+xac_warn_push_case_free(Cls, Stk) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Stk;
+        false ->
+            Cl = al_car(Cls),
+            xac_warn_push_case_free(
+                al_cdr(Cls),
+                case ((is_list(Cl) andalso Cl =/= []) andalso al_pairp(al_cdr(Cl))) of
+                    true -> xac_warn_push_qlist(al_cdr(Cl), 0, Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
 %% Push `match` clause bodies onto `stk` only for clauses whose pattern does not shadow `target`.
 % local
-% -spec xac_warn_push_match_free(any(), string(), list(any())) -> list(any()).
-xac_warn_push_match_free(Cls, Target, Stk) ->
+% -spec xac_warn_push_match_free(any(), string(), xac_strset(), list(any())) -> list(any()).
+xac_warn_push_match_free(Cls, Target, Ctors, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
         false ->
             Cl = al_car(Cls),
             case ((is_list(Cl) andalso Cl =/= []) andalso
-                (not maps:is_key(Target, xac_warn_bind_pat_stk([al_car(Cl)], #{})))) of
-                true -> xac_warn_push_match_free(al_cdr(Cls), Target, xac_warn_push_qlist(al_cdr(Cl), 0, Stk));
-                false -> xac_warn_push_match_free(al_cdr(Cls), Target, Stk)
+                (not maps:is_key(Target, xac_warn_bind_pat_stk([al_car(Cl)], Ctors, #{})))) of
+                true -> xac_warn_push_match_free(al_cdr(Cls), Target, Ctors, xac_warn_push_qlist(al_cdr(Cl), 0, Stk));
+                false -> xac_warn_push_match_free(al_cdr(Cls), Target, Ctors, Stk)
             end
     end.
 
@@ -3411,8 +3498,8 @@ xac_warn_collect_local_macros(Forms, Acc) ->
 
 %% Explicit-stack lexical free-variable check: true when `target` appears free in `stk` (or a local macro call could capture it).
 % local
-% -spec xac_warn_free_stk(string(), xac_strset(), list(any())) -> boolean().
-xac_warn_free_stk(Target, Macs, Stk) ->
+% -spec xac_warn_free_stk(string(), {xac_strset(), xac_strset()}, list(any())) -> boolean().
+xac_warn_free_stk(Target, Ctx, Stk) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
@@ -3423,27 +3510,30 @@ xac_warn_free_stk(Target, Macs, Stk) ->
             case (is_atom(Ex) andalso (not (Ex =:= nil orelse Ex =:= []))) of
                 true -> case ((Qq =:= 0) andalso (string:lowercase(al_str(Ex)) =:= Target)) of
                     true -> true;
-                    false -> xac_warn_free_stk(Target, Macs, Rest)
+                    false -> xac_warn_free_stk(Target, Ctx, Rest)
                 end;
                 false -> case (not (is_list(Ex) andalso Ex =/= [])) of
-                    true -> xac_warn_free_stk(Target, Macs, Rest);
+                    true -> xac_warn_free_stk(Target, Ctx, Rest);
                     false -> H = xac_warn_sym_str(al_car(Ex)),
                     Args = al_cdr(Ex),
-                    case (H =:= "quote") of
-                        true -> xac_warn_free_stk(Target, Macs, Rest);
+                    case ((Qq =:= 0) andalso (H =:= "quote")) of
+                        true -> xac_warn_free_stk(Target, Ctx, Rest);
                         false -> case (H =:= "quasiquote") of
-                            true -> xac_warn_free_stk(Target, Macs, xac_warn_push_qlist(Args, al_wrap((Qq + 1)), Rest));
+                            true -> xac_warn_free_stk(Target, Ctx, xac_warn_push_qlist(Args, al_wrap((Qq + 1)), Rest));
                             false -> case ((H =:= "unquote") orelse (H =:= "unquote-splicing")) of
                                 true -> case (Qq > 0) of
-                                    true -> xac_warn_free_stk(Target, Macs, xac_warn_push_qlist(Args, al_wrap((Qq - 1)), Rest));
-                                    false -> xac_warn_free_stk(Target, Macs, Rest)
+                                    true -> xac_warn_free_stk(Target, Ctx, xac_warn_push_qlist(Args, al_wrap((Qq - 1)), Rest));
+                                    false -> xac_warn_free_stk(Target, Ctx, Rest)
                                 end;
                                 false -> case (Qq > 0) of
-                                    true -> xac_warn_free_stk(Target, Macs, [al_cons(al_car(Ex), Qq) | al_cons(al_cons(al_cdr(Ex), Qq), Rest)]);
-                                    false -> case maps:is_key(H, Macs) of
+                                    true -> xac_warn_free_stk(Target, Ctx, [al_cons(al_car(Ex), Qq) | al_cons(al_cons(al_cdr(Ex), Qq), Rest)]);
+                                    false -> case maps:is_key(H, al_car(Ctx)) of
                                         true -> true;
-                                        false -> case ((H =:= "let") andalso (is_list(Args) andalso Args =/= [])) of
-                                            true -> Named = (is_atom(al_car(Args)) andalso (not al_null(al_car(Args))) andalso al_pairp(al_cdr(Args))),
+                                        false -> case (((H =:= "let") orelse (H =:= "par-let")) andalso (is_list(Args) andalso Args =/= [])) of
+                                            true -> Named = ((H =:= "let") andalso
+                                                is_atom(al_car(Args)) andalso
+                                                (not al_null(al_car(Args))) andalso
+                                                al_pairp(al_cdr(Args))),
                                             Lname = case al_truthy(Named) of
                                                 true -> xac_warn_sym_str(al_car(Args));
                                                 false -> ""
@@ -3461,17 +3551,13 @@ xac_warn_free_stk(Target, Macs, Stk) ->
                                                 true -> S1;
                                                 false -> xac_warn_push_qlist(Body, 0, S1)
                                             end,
-                                            xac_warn_free_stk(Target, Macs, S2);
+                                            xac_warn_free_stk(Target, Ctx, S2);
                                             false -> case ((H =:= "let*") andalso (is_list(Args) andalso Args =/= [])) of
-                                                true -> xac_warn_free_stk(
-                                                    Target,
-                                                    Macs,
-                                                    xac_warn_push_letstar_free(al_car(Args), al_cdr(Args), Target, Rest)
-                                                );
+                                                true -> xac_warn_free_stk(Target, Ctx, xac_warn_push_letstar_free(al_car(Args), al_cdr(Args), Target, Rest));
                                                 false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                                     true -> case maps:is_key(Target, xac_warn_bind_params(al_car(Args), #{})) of
-                                                        true -> xac_warn_free_stk(Target, Macs, Rest);
-                                                        false -> xac_warn_free_stk(Target, Macs, xac_warn_push_qlist(xac_warn_skip_ret_eff(al_cdr(Args)), 0, Rest))
+                                                        true -> xac_warn_free_stk(Target, Ctx, Rest);
+                                                        false -> xac_warn_free_stk(Target, Ctx, xac_warn_push_qlist(xac_warn_skip_ret_eff(al_cdr(Args)), 0, Rest))
                                                     end;
                                                     false -> case (((H =:= "bind") orelse (H =:= "mv-let")) andalso
                                                         (is_list(Args) andalso Args =/= []) andalso
@@ -3481,14 +3567,25 @@ xac_warn_free_stk(Target, Macs, Stk) ->
                                                             true -> S1_1;
                                                             false -> xac_warn_push_qlist(al_cdr(al_cdr(Args)), 0, S1_1)
                                                         end,
-                                                        xac_warn_free_stk(Target, Macs, S2_1);
-                                                        false -> case ((H =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
+                                                        xac_warn_free_stk(Target, Ctx, S2_1);
+                                                        false -> case ((H =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
                                                             true -> xac_warn_free_stk(
                                                                 Target,
-                                                                Macs,
-                                                                al_cons(al_cons(al_car(Args), 0), xac_warn_push_match_free(al_cdr(Args), Target, Rest))
+                                                                Ctx,
+                                                                al_cons(al_cons(al_car(Args), 0), xac_warn_push_case_free(al_cdr(Args), Rest))
                                                             );
-                                                            false -> xac_warn_free_stk(Target, Macs, xac_warn_push_qlist(Ex, 0, Rest))
+                                                            false -> case (((H =:= "match") orelse (H =:= "recv-match-timeout")) andalso
+                                                                (is_list(Args) andalso Args =/= [])) of
+                                                                true -> xac_warn_free_stk(
+                                                                    Target,
+                                                                    Ctx,
+                                                                    al_cons(al_cons(al_car(Args), 0), xac_warn_push_match_free(al_cdr(Args), Target, al_cdr(Ctx), Rest))
+                                                                );
+                                                                false -> case (H =:= "recv-match") of
+                                                                    true -> xac_warn_free_stk(Target, Ctx, xac_warn_push_match_free(Args, Target, al_cdr(Ctx), Rest));
+                                                                    false -> xac_warn_free_stk(Target, Ctx, xac_warn_push_qlist(Ex, 0, Rest))
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -3503,51 +3600,62 @@ xac_warn_free_stk(Target, Macs, Stk) ->
             end
     end.
 
-%% Push `(vec expr env qq)` frames for a list of expressions onto `stk`.
+%% Push `(vec expr env qq lenv)` frames for a list of expressions onto `stk`.
 % local
-% -spec xac_warn_push_frames(any(), xac_strset(), integer(), list(list())) -> list(list()).
-xac_warn_push_frames(Xs, Env, Qq, Stk) ->
+% -spec xac_warn_push_frames(any(), xac_strset(), integer(), xac_strset(), list(list())) -> list(list()).
+xac_warn_push_frames(Xs, Env, Qq, Lenv, Stk) ->
     case (not (is_list(Xs) andalso Xs =/= [])) of
         true -> Stk;
-        false -> xac_warn_push_frames(al_cdr(Xs), Env, Qq, al_cons(al_vec([al_car(Xs), Env, Qq]), Stk))
+        false -> xac_warn_push_frames(al_cdr(Xs), Env, Qq, Lenv, al_cons(al_vec([al_car(Xs), Env, Qq, Lenv]), Stk))
     end.
 
-%% Check all bindings of one `let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
+%% Check all bindings of one `let`/`par-let` form for unused/shadow warnings and return `(vec body-env new-stk new-warns)`.
 % local
-% -spec xac_warn_check_let(any(), any(), xac_strset(), xac_strset(), integer(), xac_strset(), string(), list(list()), list(list())) -> list().
-xac_warn_check_let(Bnds, Body, Env, Benv, Mask, Macs, Fn, Stk, Warns) ->
+% -spec xac_warn_check_let(any(), any(), xac_strset(), xac_strset(), xac_strset(), xac_strset(), integer(), {xac_strset(), xac_strset()}, string(), string(), list(list()), list(list())) -> list().
+xac_warn_check_let(Bnds, Body, Env, Benv, Lenv, Blenv, Mask, Ctx, Fn, Lbl, Stk, Warns) ->
     case (not (is_list(Bnds) andalso Bnds =/= [])) of
-        true -> al_vec([Benv, xac_warn_push_frames(Body, Benv, 0, Stk), Warns]);
+        true -> al_vec([Benv, xac_warn_push_frames(Body, Benv, 0, Blenv, Stk), Warns]);
         false ->
             B = al_car(Bnds),
             case (not ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)))) of
-                true -> xac_warn_check_let(al_cdr(Bnds), Body, Env, Benv, Mask, Macs, Fn, Stk, Warns);
+                true -> xac_warn_check_let(al_cdr(Bnds), Body, Env, Benv, Lenv, Blenv, Mask, Ctx, Fn, Lbl, Stk, Warns);
                 false ->
                     Nm = xac_warn_binder_name(al_car(B)),
                     Ign = xac_warn_ignored_p(Nm),
+                    Stag = case maps:is_key(Nm, Lenv) of
+                        true -> 'shadow-local';
+                        false -> 'shadow-param'
+                    end,
                     W1 = case ((not al_truthy(Ign)) andalso (not ((Mask band 2) =:= 0)) andalso maps:is_key(Nm, Env)) of
-                        true -> al_cons(al_vec(["shadow", Nm, ("variable '" ++ Nm ++ "' shadows outer binding"), Fn]), Warns);
+                        true -> al_cons(al_vec(["shadow", Nm, ("variable '" ++ Nm ++ "' shadows outer binding"), Fn, Stag]), Warns);
                         false -> Warns
                     end,
                     W2 = case ((not al_truthy(Ign)) andalso
                         (not ((Mask band 1) =:= 0)) andalso
-                        (not al_truthy(xac_warn_free_stk(Nm, Macs, xac_warn_push_qlist(Body, 0, nil))))) of
-                        true -> al_cons(al_vec(["unused", Nm, ("unused variable '" ++ Nm ++ "' in let"), Fn]), W1);
+                        (not al_truthy(xac_warn_free_stk(Nm, Ctx, xac_warn_push_qlist(Body, 0, nil))))) of
+                        true -> al_cons(al_vec(["unused", Nm, ("unused variable '" ++ Nm ++ "' in " ++ Lbl), Fn, unused]), W1);
                         false -> W1
                     end,
                     Benv2 = case (Nm =:= "") of
                         true -> Benv;
                         false -> al_put(Benv, Nm, true)
                     end,
+                    Blenv2 = case (Nm =:= "") of
+                        true -> Blenv;
+                        false -> al_put(Blenv, Nm, true)
+                    end,
                     xac_warn_check_let(
                         al_cdr(Bnds),
                         Body,
                         Env,
                         Benv2,
+                        Lenv,
+                        Blenv2,
                         Mask,
-                        Macs,
+                        Ctx,
                         Fn,
-                        al_cons(al_vec([al_nth(1, B), Env, 0]), Stk),
+                        Lbl,
+                        al_cons(al_vec([al_nth(1, B), Env, 0, Lenv]), Stk),
                         W2
                     )
             end
@@ -3555,64 +3663,99 @@ xac_warn_check_let(Bnds, Body, Env, Benv, Mask, Macs, Fn, Stk, Warns) ->
 
 %% Check all bindings of one `let*` form sequentially for unused/shadow warnings and return `(vec new-stk new-warns)`.
 % local
-% -spec xac_warn_check_letstar(any(), any(), xac_strset(), integer(), xac_strset(), string(), list(list()), list(list())) -> list().
-xac_warn_check_letstar(Bnds, Body, Env, Mask, Macs, Fn, Stk, Warns) ->
+% -spec xac_warn_check_letstar(any(), any(), xac_strset(), xac_strset(), integer(), {xac_strset(), xac_strset()}, string(), list(list()), list(list())) -> list().
+xac_warn_check_letstar(Bnds, Body, Env, Lenv, Mask, Ctx, Fn, Stk, Warns) ->
     case (not (is_list(Bnds) andalso Bnds =/= [])) of
-        true -> al_vec([xac_warn_push_frames(Body, Env, 0, Stk), Warns]);
+        true -> al_vec([xac_warn_push_frames(Body, Env, 0, Lenv, Stk), Warns]);
         false ->
             B = al_car(Bnds),
             case (not ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B)))) of
-                true -> xac_warn_check_letstar(al_cdr(Bnds), Body, Env, Mask, Macs, Fn, Stk, Warns);
+                true -> xac_warn_check_letstar(al_cdr(Bnds), Body, Env, Lenv, Mask, Ctx, Fn, Stk, Warns);
                 false ->
                     Nm = xac_warn_binder_name(al_car(B)),
                     Ign = xac_warn_ignored_p(Nm),
+                    Stag = case maps:is_key(Nm, Lenv) of
+                        true -> 'shadow-local';
+                        false -> 'shadow-param'
+                    end,
                     W1 = case ((not al_truthy(Ign)) andalso (not ((Mask band 2) =:= 0)) andalso maps:is_key(Nm, Env)) of
-                        true -> al_cons(al_vec(["shadow", Nm, ("variable '" ++ Nm ++ "' shadows outer binding"), Fn]), Warns);
+                        true -> al_cons(al_vec(["shadow", Nm, ("variable '" ++ Nm ++ "' shadows outer binding"), Fn, Stag]), Warns);
                         false -> Warns
                     end,
                     W2 = case ((not al_truthy(Ign)) andalso
                         (not ((Mask band 1) =:= 0)) andalso
-                        (not al_truthy(xac_warn_free_stk(Nm, Macs, xac_warn_push_letstar_free(al_cdr(Bnds), Body, Nm, nil))))) of
-                        true -> al_cons(al_vec(["unused", Nm, ("unused variable '" ++ Nm ++ "' in let*"), Fn]), W1);
+                        (not al_truthy(xac_warn_free_stk(Nm, Ctx, xac_warn_push_letstar_free(al_cdr(Bnds), Body, Nm, nil))))) of
+                        true -> al_cons(al_vec(["unused", Nm, ("unused variable '" ++ Nm ++ "' in let*"), Fn, unused]), W1);
                         false -> W1
                     end,
                     Env2 = case (Nm =:= "") of
                         true -> Env;
                         false -> al_put(Env, Nm, true)
                     end,
+                    Lenv2 = case (Nm =:= "") of
+                        true -> Lenv;
+                        false -> al_put(Lenv, Nm, true)
+                    end,
                     xac_warn_check_letstar(
                         al_cdr(Bnds),
                         Body,
                         Env2,
+                        Lenv2,
                         Mask,
-                        Macs,
+                        Ctx,
                         Fn,
-                        al_cons(al_vec([al_nth(1, B), Env, 0]), Stk),
+                        al_cons(al_vec([al_nth(1, B), Env, 0, Lenv]), Stk),
                         W2
                     )
             end
     end.
 
+%% Push `case` clause body frames onto `stk`, skipping quoted key datums.
+% local
+% -spec xac_warn_push_case_frames(any(), xac_strset(), xac_strset(), list(list())) -> list(list()).
+xac_warn_push_case_frames(Cls, Env, Lenv, Stk) ->
+    case (not (is_list(Cls) andalso Cls =/= [])) of
+        true -> Stk;
+        false ->
+            Cl = al_car(Cls),
+            xac_warn_push_case_frames(
+                al_cdr(Cls),
+                Env,
+                Lenv,
+                case ((is_list(Cl) andalso Cl =/= []) andalso al_pairp(al_cdr(Cl))) of
+                    true -> xac_warn_push_frames(al_cdr(Cl), Env, 0, Lenv, Stk);
+                    false -> Stk
+                end
+            )
+    end.
+
 %% Push `match` clause bodies onto `stk` with each clause's pattern variables bound.
 % local
-% -spec xac_warn_push_match_frames(any(), xac_strset(), list(list())) -> list(list()).
-xac_warn_push_match_frames(Cls, Env, Stk) ->
+% -spec xac_warn_push_match_frames(any(), xac_strset(), xac_strset(), xac_strset(), list(list())) -> list(list()).
+xac_warn_push_match_frames(Cls, Env, Lenv, Ctors, Stk) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> Stk;
         false ->
             Cl = al_car(Cls),
             case (is_list(Cl) andalso Cl =/= []) of
                 true ->
-                    Env2 = xac_warn_bind_pat_stk([al_car(Cl)], Env),
-                    xac_warn_push_match_frames(al_cdr(Cls), Env, xac_warn_push_frames(al_cdr(Cl), Env2, 0, Stk));
-                false -> xac_warn_push_match_frames(al_cdr(Cls), Env, Stk)
+                    Env2 = xac_warn_bind_pat_stk([al_car(Cl)], Ctors, Env),
+                    Lenv2 = xac_warn_bind_pat_stk([al_car(Cl)], Ctors, Lenv),
+                    xac_warn_push_match_frames(
+                        al_cdr(Cls),
+                        Env,
+                        Lenv,
+                        Ctors,
+                        xac_warn_push_frames(al_cdr(Cl), Env2, 0, Lenv2, Stk)
+                    );
+                false -> xac_warn_push_match_frames(al_cdr(Cls), Env, Lenv, Ctors, Stk)
             end
     end.
 
 %% Explicit-stack body walker collecting unused/shadow warnings for one function.
 % local
-% -spec xac_warn_walk_fn(list(list()), integer(), xac_strset(), string(), list(list())) -> list(list()).
-xac_warn_walk_fn(Stk, Mask, Macs, Fn, Warns) ->
+% -spec xac_warn_walk_fn(list(list()), integer(), {xac_strset(), xac_strset()}, string(), list(list())) -> list(list()).
+xac_warn_walk_fn(Stk, Mask, Ctx, Fn, Warns) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Warns;
         false ->
@@ -3620,31 +3763,48 @@ xac_warn_walk_fn(Stk, Mask, Macs, Fn, Warns) ->
             Ex = al_at(Fr, 0),
             Env = al_at(Fr, 1),
             Qq = al_at(Fr, 2),
+            Lenv = al_at(Fr, 3),
             Rest = al_cdr(Stk),
             case (not (is_list(Ex) andalso Ex =/= [])) of
-                true -> xac_warn_walk_fn(Rest, Mask, Macs, Fn, Warns);
+                true -> xac_warn_walk_fn(Rest, Mask, Ctx, Fn, Warns);
                 false ->
                     H = xac_warn_sym_str(al_car(Ex)),
                     Args = al_cdr(Ex),
-                    case (H =:= "quote") of
-                        true -> xac_warn_walk_fn(Rest, Mask, Macs, Fn, Warns);
+                    case ((Qq =:= 0) andalso (H =:= "quote")) of
+                        true -> xac_warn_walk_fn(Rest, Mask, Ctx, Fn, Warns);
                         false -> case (H =:= "quasiquote") of
-                            true -> xac_warn_walk_fn(xac_warn_push_frames(Args, Env, al_wrap((Qq + 1)), Rest), Mask, Macs, Fn, Warns);
+                            true -> xac_warn_walk_fn(
+                                xac_warn_push_frames(Args, Env, al_wrap((Qq + 1)), Lenv, Rest),
+                                Mask,
+                                Ctx,
+                                Fn,
+                                Warns
+                            );
                             false -> case ((H =:= "unquote") orelse (H =:= "unquote-splicing")) of
                                 true -> case (Qq > 0) of
-                                    true -> xac_warn_walk_fn(xac_warn_push_frames(Args, Env, al_wrap((Qq - 1)), Rest), Mask, Macs, Fn, Warns);
-                                    false -> xac_warn_walk_fn(Rest, Mask, Macs, Fn, Warns)
+                                    true ->
+                                        xac_warn_walk_fn(
+                                            xac_warn_push_frames(Args, Env, al_wrap((Qq - 1)), Lenv, Rest),
+                                            Mask,
+                                            Ctx,
+                                            Fn,
+                                            Warns
+                                        );
+                                    false -> xac_warn_walk_fn(Rest, Mask, Ctx, Fn, Warns)
                                 end;
                                 false -> case (Qq > 0) of
                                     true -> xac_warn_walk_fn(
-                                        [al_vec([al_car(Ex), Env, Qq]) | al_cons(al_vec([al_cdr(Ex), Env, Qq]), Rest)],
+                                        [al_vec([al_car(Ex), Env, Qq, Lenv]) | al_cons(al_vec([al_cdr(Ex), Env, Qq, Lenv]), Rest)],
                                         Mask,
-                                        Macs,
+                                        Ctx,
                                         Fn,
                                         Warns
                                     );
-                                    false -> case ((H =:= "let") andalso (is_list(Args) andalso Args =/= [])) of
-                                        true -> Named = (is_atom(al_car(Args)) andalso (not al_null(al_car(Args))) andalso al_pairp(al_cdr(Args))),
+                                    false -> case (((H =:= "let") orelse (H =:= "par-let")) andalso (is_list(Args) andalso Args =/= [])) of
+                                        true -> Named = ((H =:= "let") andalso
+                                            is_atom(al_car(Args)) andalso
+                                            (not al_null(al_car(Args))) andalso
+                                            al_pairp(al_cdr(Args))),
                                         Lname = case al_truthy(Named) of
                                             true -> xac_warn_sym_str(al_car(Args));
                                             false -> ""
@@ -3661,17 +3821,22 @@ xac_warn_walk_fn(Stk, Mask, Macs, Fn, Warns) ->
                                             true -> Env;
                                             false -> al_put(Env, Lname, true)
                                         end,
-                                        R = xac_warn_check_let(Bnds, Body, Env, Benv0, Mask, Macs, Fn, Rest, Warns),
-                                        xac_warn_walk_fn(al_at(R, 1), Mask, Macs, Fn, al_at(R, 2));
+                                        Blenv0 = case (Lname =:= "") of
+                                            true -> Lenv;
+                                            false -> al_put(Lenv, Lname, true)
+                                        end,
+                                        R = xac_warn_check_let(Bnds, Body, Env, Benv0, Lenv, Blenv0, Mask, Ctx, Fn, H, Rest, Warns),
+                                        xac_warn_walk_fn(al_at(R, 1), Mask, Ctx, Fn, al_at(R, 2));
                                         false -> case ((H =:= "let*") andalso (is_list(Args) andalso Args =/= [])) of
-                                            true -> R_1 = xac_warn_check_letstar(al_car(Args), al_cdr(Args), Env, Mask, Macs, Fn, Rest, Warns),
-                                            xac_warn_walk_fn(al_at(R_1, 0), Mask, Macs, Fn, al_at(R_1, 1));
+                                            true -> R_1 = xac_warn_check_letstar(al_car(Args), al_cdr(Args), Env, Lenv, Mask, Ctx, Fn, Rest, Warns),
+                                            xac_warn_walk_fn(al_at(R_1, 0), Mask, Ctx, Fn, al_at(R_1, 1));
                                             false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
                                                 true -> Env2 = xac_warn_bind_params(al_car(Args), Env),
+                                                Lenv2 = xac_warn_bind_params(al_car(Args), Lenv),
                                                 xac_warn_walk_fn(
-                                                    xac_warn_push_frames(xac_warn_skip_ret_eff(al_cdr(Args)), Env2, 0, Rest),
+                                                    xac_warn_push_frames(xac_warn_skip_ret_eff(al_cdr(Args)), Env2, 0, Lenv2, Rest),
                                                     Mask,
-                                                    Macs,
+                                                    Ctx,
                                                     Fn,
                                                     Warns
                                                 );
@@ -3679,22 +3844,42 @@ xac_warn_walk_fn(Stk, Mask, Macs, Fn, Warns) ->
                                                     (is_list(Args) andalso Args =/= []) andalso
                                                     al_pairp(al_cdr(Args))) of
                                                     true -> Env2_1 = xac_warn_bind_params(al_car(Args), Env),
+                                                    Lenv2_1 = xac_warn_bind_params(al_car(Args), Lenv),
                                                     xac_warn_walk_fn(
-                                                        al_cons(al_vec([al_nth(1, Args), Env, 0]), xac_warn_push_frames(al_cdr(al_cdr(Args)), Env2_1, 0, Rest)),
+                                                        al_cons(al_vec([al_nth(1, Args), Env, 0, Lenv]), xac_warn_push_frames(al_cdr(al_cdr(Args)), Env2_1, 0, Lenv2_1, Rest)),
                                                         Mask,
-                                                        Macs,
+                                                        Ctx,
                                                         Fn,
                                                         Warns
                                                     );
-                                                    false -> case ((H =:= "match") andalso (is_list(Args) andalso Args =/= [])) of
+                                                    false -> case ((H =:= "case") andalso (is_list(Args) andalso Args =/= [])) of
                                                         true -> xac_warn_walk_fn(
-                                                            al_cons(al_vec([al_car(Args), Env, 0]), xac_warn_push_match_frames(al_cdr(Args), Env, Rest)),
+                                                            al_cons(al_vec([al_car(Args), Env, 0, Lenv]), xac_warn_push_case_frames(al_cdr(Args), Env, Lenv, Rest)),
                                                             Mask,
-                                                            Macs,
+                                                            Ctx,
                                                             Fn,
                                                             Warns
                                                         );
-                                                        false -> xac_warn_walk_fn(xac_warn_push_frames(Ex, Env, 0, Rest), Mask, Macs, Fn, Warns)
+                                                        false -> case (((H =:= "match") orelse (H =:= "recv-match-timeout")) andalso
+                                                            (is_list(Args) andalso Args =/= [])) of
+                                                            true -> xac_warn_walk_fn(
+                                                                al_cons(al_vec([al_car(Args), Env, 0, Lenv]), xac_warn_push_match_frames(al_cdr(Args), Env, Lenv, al_cdr(Ctx), Rest)),
+                                                                Mask,
+                                                                Ctx,
+                                                                Fn,
+                                                                Warns
+                                                            );
+                                                            false -> case (H =:= "recv-match") of
+                                                                true -> xac_warn_walk_fn(
+                                                                    xac_warn_push_match_frames(Args, Env, Lenv, al_cdr(Ctx), Rest),
+                                                                    Mask,
+                                                                    Ctx,
+                                                                    Fn,
+                                                                    Warns
+                                                                );
+                                                                false -> xac_warn_walk_fn(xac_warn_push_frames(Ex, Env, 0, Lenv, Rest), Mask, Ctx, Fn, Warns)
+                                                            end
+                                                        end
                                                     end
                                                 end
                                             end
@@ -3709,8 +3894,8 @@ xac_warn_walk_fn(Stk, Mask, Macs, Fn, Warns) ->
 
 %% Walk all function definitions (including `(impl ...)` bodies) to collect local unused/shadow warnings.
 % local
-% -spec xac_warn_walk_defs(list(any()), integer(), xac_strset(), list(list())) -> list(list()).
-xac_warn_walk_defs(Forms, Mask, Macs, Acc) ->
+% -spec xac_warn_walk_defs(list(any()), integer(), {xac_strset(), xac_strset()}, list(list())) -> list(list()).
+xac_warn_walk_defs(Forms, Mask, Ctx, Acc) ->
     case (Forms =:= nil orelse Forms =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -3726,11 +3911,11 @@ xac_warn_walk_defs(Forms, Mask, Macs, Acc) ->
                 true -> Fn = xac_warn_def_name(al_nth(1, F)),
                 Env0 = xac_warn_bind_params(al_nth(2, F), #{}),
                 Body = xac_warn_skip_ret_eff(al_cdr(al_cdr(al_cdr(F)))),
-                Ws = xac_warn_walk_fn(xac_warn_push_frames(Body, Env0, 0, nil), Mask, Macs, Fn, Acc),
-                xac_warn_walk_defs(al_cdr(Forms), Mask, Macs, Ws);
+                Ws = xac_warn_walk_fn(xac_warn_push_frames(Body, Env0, 0, #{}, nil), Mask, Ctx, Fn, Acc),
+                xac_warn_walk_defs(al_cdr(Forms), Mask, Ctx, Ws);
                 false -> case ((H =:= "impl") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
-                    true -> xac_warn_walk_defs((al_cdr(al_cdr(F)) ++ al_cdr(Forms)), Mask, Macs, Acc);
-                    false -> xac_warn_walk_defs(al_cdr(Forms), Mask, Macs, Acc)
+                    true -> xac_warn_walk_defs((al_cdr(al_cdr(F)) ++ al_cdr(Forms)), Mask, Ctx, Acc);
+                    false -> xac_warn_walk_defs(al_cdr(Forms), Mask, Ctx, Acc)
                 end
             end
     end.
@@ -3752,23 +3937,22 @@ xac_warn_sym_ch_p(C) ->
         (not (C =:= 96)) andalso
         (not (C =:= 124))).
 
-%% Skip a double-quoted string literal starting at `i`, returning `(cons next-i next-line)`.
+%% Skip a double-quoted string literal starting at `i`, returning `(vec next-i next-ln next-ls)`.
 % local
-% -spec xac_warn_skip_str(string(), integer(), integer(), integer()) -> any().
-xac_warn_skip_str(S, I, N, Ln) ->
+% -spec xac_warn_skip_str(string(), integer(), integer(), integer(), integer()) -> list().
+xac_warn_skip_str(S, I, N, Ln, Ls) ->
     case (I >= N) of
-        true -> al_cons(I, Ln);
+        true -> al_vec([I, Ln, Ls]);
         false -> case (al_at(S, I) =:= 92) of
-            true -> Nl = case ((al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 10)) of
-                true -> al_wrap((Ln + 1));
-                false -> Ln
-            end,
-            xac_warn_skip_str(S, al_wrap((I + 2)), N, Nl);
+            true -> case ((al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 10)) of
+                true -> xac_warn_skip_str(S, al_wrap((I + 2)), N, al_wrap((Ln + 1)), al_wrap((I + 2)));
+                false -> xac_warn_skip_str(S, al_wrap((I + 2)), N, Ln, Ls)
+            end;
             false -> case (al_at(S, I) =:= 34) of
-                true -> al_cons(al_wrap((I + 1)), Ln);
+                true -> al_vec([al_wrap((I + 1)), Ln, Ls]);
                 false -> case (al_at(S, I) =:= 10) of
-                    true -> xac_warn_skip_str(S, al_wrap((I + 1)), N, al_wrap((Ln + 1)));
-                    false -> xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln)
+                    true -> xac_warn_skip_str(S, al_wrap((I + 1)), N, al_wrap((Ln + 1)), al_wrap((I + 1)));
+                    false -> xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln, Ls)
                 end
             end
         end
@@ -3819,6 +4003,231 @@ xac_warn_sym_end(S, I, N) ->
         false -> I
     end.
 
+%% Skip ASCII whitespace and `;` line comments from `i`, returning `(vec next-i next-ln next-ls)`.
+% local
+% -spec xac_warn_skip_ws(string(), integer(), integer(), integer(), integer()) -> list().
+xac_warn_skip_ws(S, I, N, Ln, Ls) ->
+    case (I >= N) of
+        true -> al_vec([I, Ln, Ls]);
+        false ->
+            C = al_at(S, I),
+            case (C =:= 10) of
+                true -> xac_warn_skip_ws(S, al_wrap((I + 1)), N, al_wrap((Ln + 1)), al_wrap((I + 1)));
+                false -> case (C =< 32) of
+                    true -> xac_warn_skip_ws(S, al_wrap((I + 1)), N, Ln, Ls);
+                    false -> case (C =:= 59) of
+                        true -> Nl = string_find(S, "\n", I),
+                        case (Nl < 0) of
+                            true -> al_vec([N, Ln, Ls]);
+                            false -> xac_warn_skip_ws(S, al_wrap((Nl + 1)), N, al_wrap((Ln + 1)), al_wrap((Nl + 1)))
+                        end;
+                        false -> al_vec([I, Ln, Ls])
+                    end
+                end
+            end
+    end.
+
+%% Read one bare or `|...|` symbol at `i`, returning `(vec low start-i ln col end-i end-ln end-ls)` or nil.
+% local
+% -spec xac_warn_read_sym(string(), integer(), integer(), integer(), integer()) -> any().
+xac_warn_read_sym(S, I, N, Ln, Ls) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            C = al_at(S, I),
+            case (C =:= 124) of
+                true -> R = xac_warn_read_pipe_sym(S, al_wrap((I + 1)), N, Ln, Ls, nil),
+                al_vec([
+                    string:lowercase(al_at(R, 3)),
+                    I,
+                    Ln,
+                    al_wrap((al_wrap((I - Ls)) + 1)),
+                    al_at(R, 0),
+                    al_at(R, 1),
+                    al_at(R, 2)
+                ]);
+                false -> case al_truthy(xac_warn_sym_ch_p(C)) of
+                    true -> E = xac_warn_sym_end(S, I, N),
+                    al_vec([string:lowercase(al_sub(S, I, E)), I, Ln, al_wrap((al_wrap((I - Ls)) + 1)), E, Ln, Ls]);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Skip one balanced S-expression starting at `i` (call with `depth=0`), returning `(vec next-i next-ln next-ls)`.
+% local
+% -spec xac_warn_skip_sexp(string(), integer(), integer(), integer(), integer(), integer()) -> list().
+xac_warn_skip_sexp(S, I, N, Ln, Ls, Depth) ->
+    case (I >= N) of
+        true -> al_vec([I, Ln, Ls]);
+        false ->
+            C = al_at(S, I),
+            case (Depth =:= 0) of
+                true -> case ((C =:= 40) orelse (C =:= 91)) of
+                    true -> xac_warn_skip_sexp(S, al_wrap((I + 1)), N, Ln, Ls, 1);
+                    false -> case (C =:= 34) of
+                        true -> xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln, Ls);
+                        false -> case (C =:= 124) of
+                            true -> R = xac_warn_read_pipe_sym(S, al_wrap((I + 1)), N, Ln, Ls, nil),
+                            al_vec([al_at(R, 0), al_at(R, 1), al_at(R, 2)]);
+                            false -> case al_truthy(xac_warn_sym_ch_p(C)) of
+                                true -> al_vec([xac_warn_sym_end(S, I, N), Ln, Ls]);
+                                false -> al_vec([al_wrap((I + 1)), Ln, Ls])
+                            end
+                        end
+                    end
+                end;
+                false -> case (C =:= 10) of
+                    true -> xac_warn_skip_sexp(S, al_wrap((I + 1)), N, al_wrap((Ln + 1)), al_wrap((I + 1)), Depth);
+                    false -> case (C =:= 59) of
+                        true -> Nl = string_find(S, "\n", I),
+                        case (Nl < 0) of
+                            true -> al_vec([N, Ln, Ls]);
+                            false -> xac_warn_skip_sexp(S, al_wrap((Nl + 1)), N, al_wrap((Ln + 1)), al_wrap((Nl + 1)), Depth)
+                        end;
+                        false -> case (C =:= 34) of
+                            true -> R_1 = xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln, Ls),
+                            xac_warn_skip_sexp(S, al_at(R_1, 0), N, al_at(R_1, 1), al_at(R_1, 2), Depth);
+                            false -> case (C =:= 124) of
+                                true -> R_2 = xac_warn_read_pipe_sym(S, al_wrap((I + 1)), N, Ln, Ls, nil),
+                                xac_warn_skip_sexp(S, al_at(R_2, 0), N, al_at(R_2, 1), al_at(R_2, 2), Depth);
+                                false -> case ((C =:= 40) orelse (C =:= 91)) of
+                                    true -> xac_warn_skip_sexp(S, al_wrap((I + 1)), N, Ln, Ls, al_wrap((Depth + 1)));
+                                    false -> case ((C =:= 41) orelse (C =:= 93)) of
+                                        true -> case (Depth =:= 1) of
+                                            true -> al_vec([al_wrap((I + 1)), Ln, Ls]);
+                                            false -> xac_warn_skip_sexp(S, al_wrap((I + 1)), N, Ln, Ls, al_wrap((Depth - 1)))
+                                        end;
+                                        false -> xac_warn_skip_sexp(S, al_wrap((I + 1)), N, Ln, Ls, Depth)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% True when `kw` introduces a top-level or impl function/macro definition.
+% local
+% -spec xac_warn_def_kw_p(string()) -> boolean().
+xac_warn_def_kw_p(Kw) ->
+    ((Kw =:= "def") orelse
+        (Kw =:= "def-") orelse
+        (Kw =:= "defun") orelse
+        (Kw =:= "defun-local") orelse
+        (Kw =:= "defmacro")).
+
+%% Match `(def <fn> ...)` or `(def (<fn> ...) ...)` at opening `(` offset `i`, returning header loc or body start `(vec i ln ls)`.
+% local
+% -spec xac_warn_match_def_at(string(), string(), boolean(), integer(), integer(), integer(), integer()) -> any().
+xac_warn_match_def_at(S, Fn, WantHdr, I, N, Ln, Ls) ->
+    W1 = xac_warn_skip_ws(S, al_wrap((I + 1)), N, Ln, Ls),
+    Kw = xac_warn_read_sym(S, al_at(W1, 0), N, al_at(W1, 1), al_at(W1, 2)),
+    case ((Kw =:= nil orelse Kw =:= []) orelse (not al_truthy(xac_warn_def_kw_p(al_at(Kw, 0))))) of
+        true -> nil;
+        false ->
+            W2 = xac_warn_skip_ws(S, al_at(Kw, 4), N, al_at(Kw, 5), al_at(Kw, 6)),
+            J = al_at(W2, 0),
+            Gen = ((J < N) andalso (al_at(S, J) =:= 40)),
+            W3 = case al_truthy(Gen) of
+                true -> xac_warn_skip_ws(S, al_wrap((J + 1)), N, al_at(W2, 1), al_at(W2, 2));
+                false -> W2
+            end,
+            Nm = xac_warn_read_sym(S, al_at(W3, 0), N, al_at(W3, 1), al_at(W3, 2)),
+            case ((Nm =:= nil orelse Nm =:= []) orelse (not (al_at(Nm, 0) =:= Fn))) of
+                true -> nil;
+                false -> case al_truthy(WantHdr) of
+                    true -> al_vec([al_at(Nm, 1), al_at(Nm, 2), al_at(Nm, 3)]);
+                    false -> AfterHdr = case al_truthy(Gen) of
+                        true -> xac_warn_skip_sexp(S, J, N, al_at(W2, 1), al_at(W2, 2), 0);
+                        false -> al_vec([al_at(Nm, 4), al_at(Nm, 5), al_at(Nm, 6)])
+                    end,
+                    Wp = xac_warn_skip_ws(S, al_at(AfterHdr, 0), N, al_at(AfterHdr, 1), al_at(AfterHdr, 2)),
+                    xac_warn_skip_sexp(S, al_at(Wp, 0), N, al_at(Wp, 1), al_at(Wp, 2), 0)
+                end
+            end
+    end.
+
+%% Scan `s` for `(def* fn ...)` (respecting strings/comments/`|...|`), returning header loc or post-params body start.
+% local
+% -spec xac_warn_find_def(string(), string(), boolean(), integer(), integer(), integer(), integer()) -> any().
+xac_warn_find_def(S, Fn, WantHdr, I, N, Ln, Ls) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            C = al_at(S, I),
+            case (C =:= 10) of
+                true -> xac_warn_find_def(S, Fn, WantHdr, al_wrap((I + 1)), N, al_wrap((Ln + 1)), al_wrap((I + 1)));
+                false -> case (C =:= 59) of
+                    true -> Nl = string_find(S, "\n", I),
+                    case (Nl < 0) of
+                        true -> nil;
+                        false -> xac_warn_find_def(S, Fn, WantHdr, al_wrap((Nl + 1)), N, al_wrap((Ln + 1)), al_wrap((Nl + 1)))
+                    end;
+                    false -> case (C =:= 34) of
+                        true -> R = xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln, Ls),
+                        xac_warn_find_def(S, Fn, WantHdr, al_at(R, 0), N, al_at(R, 1), al_at(R, 2));
+                        false -> case (C =:= 124) of
+                            true -> R_1 = xac_warn_read_pipe_sym(S, al_wrap((I + 1)), N, Ln, Ls, nil),
+                            xac_warn_find_def(S, Fn, WantHdr, al_at(R_1, 0), N, al_at(R_1, 1), al_at(R_1, 2));
+                            false -> case (C =:= 40) of
+                                true -> Hit = xac_warn_match_def_at(S, Fn, WantHdr, I, N, Ln, Ls),
+                                case al_truthy(Hit) of
+                                    true -> Hit;
+                                    false -> xac_warn_find_def(S, Fn, WantHdr, al_wrap((I + 1)), N, Ln, Ls)
+                                end;
+                                false -> xac_warn_find_def(S, Fn, WantHdr, al_wrap((I + 1)), N, Ln, Ls)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Scan `s` for `(import mod-nm ...)`, returning `(vec start-i ln col)` of `mod-nm` or nil.
+% local
+% -spec xac_warn_find_import(string(), string(), integer(), integer(), integer(), integer()) -> any().
+xac_warn_find_import(S, ModNm, I, N, Ln, Ls) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            C = al_at(S, I),
+            case (C =:= 10) of
+                true -> xac_warn_find_import(S, ModNm, al_wrap((I + 1)), N, al_wrap((Ln + 1)), al_wrap((I + 1)));
+                false -> case (C =:= 59) of
+                    true -> Nl = string_find(S, "\n", I),
+                    case (Nl < 0) of
+                        true -> nil;
+                        false -> xac_warn_find_import(S, ModNm, al_wrap((Nl + 1)), N, al_wrap((Ln + 1)), al_wrap((Nl + 1)))
+                    end;
+                    false -> case (C =:= 34) of
+                        true -> R = xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln, Ls),
+                        xac_warn_find_import(S, ModNm, al_at(R, 0), N, al_at(R, 1), al_at(R, 2));
+                        false -> case (C =:= 124) of
+                            true -> R_1 = xac_warn_read_pipe_sym(S, al_wrap((I + 1)), N, Ln, Ls, nil),
+                            xac_warn_find_import(S, ModNm, al_at(R_1, 0), N, al_at(R_1, 1), al_at(R_1, 2));
+                            false -> case (C =:= 40) of
+                                true -> W1 = xac_warn_skip_ws(S, al_wrap((I + 1)), N, Ln, Ls),
+                                Kw = xac_warn_read_sym(S, al_at(W1, 0), N, al_at(W1, 1), al_at(W1, 2)),
+                                case (al_truthy(Kw) andalso (al_at(Kw, 0) =:= "import")) of
+                                    true ->
+                                        W2 = xac_warn_skip_ws(S, al_at(Kw, 4), N, al_at(Kw, 5), al_at(Kw, 6)),
+                                        Nm = xac_warn_read_sym(S, al_at(W2, 0), N, al_at(W2, 1), al_at(W2, 2)),
+                                        case (al_truthy(Nm) andalso (al_at(Nm, 0) =:= ModNm)) of
+                                            true -> al_vec([al_at(Nm, 1), al_at(Nm, 2), al_at(Nm, 3)]);
+                                            false -> xac_warn_find_import(S, ModNm, al_wrap((I + 1)), N, Ln, Ls)
+                                        end;
+                                    false -> xac_warn_find_import(S, ModNm, al_wrap((I + 1)), N, Ln, Ls)
+                                end;
+                                false -> xac_warn_find_import(S, ModNm, al_wrap((I + 1)), N, Ln, Ls)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Find `(vec start-i line col end-i end-ln end-ls)` of standalone symbol `sym` (bare or `|...|`) starting at `i`.
 % local
 % -spec xac_warn_find_tok(string(), string(), integer(), integer(), integer(), integer(), boolean()) -> any().
@@ -3836,19 +4245,8 @@ xac_warn_find_tok(S, Sym, I, N, Ln, Ls, NeedLp) ->
                         false -> xac_warn_find_tok(S, Sym, al_wrap((Nl + 1)), N, al_wrap((Ln + 1)), al_wrap((Nl + 1)), NeedLp)
                     end;
                     false -> case (C =:= 34) of
-                        true -> R = xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln),
-                        xac_warn_find_tok(
-                            S,
-                            Sym,
-                            al_car(R),
-                            N,
-                            al_cdr(R),
-                            case (al_cdr(R) =:= Ln) of
-                                true -> Ls;
-                                false -> al_car(R)
-                            end,
-                            NeedLp
-                        );
+                        true -> R = xac_warn_skip_str(S, al_wrap((I + 1)), N, Ln, Ls),
+                        xac_warn_find_tok(S, Sym, al_at(R, 0), N, al_at(R, 1), al_at(R, 2), NeedLp);
                         false -> case (C =:= 124) of
                             true -> R_1 = xac_warn_read_pipe_sym(S, al_wrap((I + 1)), N, Ln, Ls, nil),
                             Tok = string:lowercase(al_at(R_1, 3)),
@@ -3873,52 +4271,74 @@ xac_warn_find_tok(S, Sym, I, N, Ln, Ls, NeedLp) ->
             end
     end.
 
-%% Locate `(vec line col)` for a warning `(vec kind sym msg fn)` in source text `src`.
+%% Locate `(vec line col)` for a warning `(vec kind sym msg fn tag)` in source text `src`.
 % local
 % -spec xac_warn_locate(string(), list()) -> list().
 xac_warn_locate(Src, W) ->
     N = al_len(Src),
-    Kind = al_at(W, 0),
     Sym = al_at(W, 1),
     Fn = al_at(W, 3),
-    FnHit = case (al_len(Fn) > 0) of
-        true -> xac_warn_find_tok(Src, Fn, 0, N, 1, 0, nil);
-        false -> nil
-    end,
-    I0 = case al_truthy(FnHit) of
-        true -> al_at(FnHit, 0);
-        false -> 0
-    end,
-    Ln0 = case al_truthy(FnHit) of
-        true -> al_at(FnHit, 1);
-        false -> 1
-    end,
-    Ls0 = case al_truthy(FnHit) of
-        true -> al_wrap((al_at(FnHit, 0) - al_wrap((al_at(FnHit, 2) - 1))));
-        false -> 0
-    end,
-    H1 = xac_warn_find_tok(Src, Sym, I0, N, Ln0, Ls0, (al_len(Fn) > 0)),
-    Hit = case ((Kind =:= "shadow") andalso al_truthy(H1)) of
-        true ->
-            case xac_warn_find_tok(Src, Sym, al_at(H1, 3), N, al_at(H1, 4), al_at(H1, 5), true) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    H1
-            end;
-        false ->
-            case H1 of
+    Tag = al_at(W, 4),
+    case (Tag =:= import) of
+        true -> Hit = case xac_warn_find_import(Src, Sym, 0, N, 1, 0) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xac_warn_find_tok(Src, Sym, 0, N, 1, 0, nil)
+        end,
+        case al_truthy(Hit) of
+            true -> al_vec([al_at(Hit, 1), al_at(Hit, 2)]);
+            false -> al_vec([1, 1])
+        end;
+        false -> case (Tag =:= def) of
+            true -> Hit_1 = case xac_warn_find_def(Src, Sym, true, 0, N, 1, 0) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case xac_warn_find_tok(Src, Sym, I0, N, Ln0, Ls0, nil) of
+                    xac_warn_find_tok(Src, Sym, 0, N, 1, 0, nil)
+            end,
+            case al_truthy(Hit_1) of
+                true -> al_vec([al_at(Hit_1, 1), al_at(Hit_1, 2)]);
+                false -> al_vec([1, 1])
+            end;
+            false -> Bpos = case (al_len(Fn) > 0) of
+                true -> xac_warn_find_def(Src, Fn, nil, 0, N, 1, 0);
+                false -> nil
+            end,
+            I0 = case al_truthy(Bpos) of
+                true -> al_at(Bpos, 0);
+                false -> 0
+            end,
+            Ln0 = case al_truthy(Bpos) of
+                true -> al_at(Bpos, 1);
+                false -> 1
+            end,
+            Ls0 = case al_truthy(Bpos) of
+                true -> al_at(Bpos, 2);
+                false -> 0
+            end,
+            H1 = xac_warn_find_tok(Src, Sym, I0, N, Ln0, Ls0, (al_len(Fn) > 0)),
+            Hit_2 = case ((Tag =:= 'shadow-local') andalso al_truthy(H1)) of
+                true ->
+                    case xac_warn_find_tok(Src, Sym, al_at(H1, 3), N, al_at(H1, 4), al_at(H1, 5), true) of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            xac_warn_find_tok(Src, Sym, 0, N, 1, 0, nil)
+                            H1
+                    end;
+                false ->
+                    case H1 of
+                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                        _ ->
+                            case xac_warn_find_tok(Src, Sym, I0, N, Ln0, Ls0, nil) of
+                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                _ ->
+                                    xac_warn_find_tok(Src, Sym, 0, N, 1, 0, nil)
+                            end
                     end
+            end,
+            case al_truthy(Hit_2) of
+                true -> al_vec([al_at(Hit_2, 1), al_at(Hit_2, 2)]);
+                false -> al_vec([1, 1])
             end
-    end,
-    case al_truthy(Hit) of
-        true -> al_vec([al_at(Hit, 1), al_at(Hit, 2)]);
-        false -> al_vec([1, 1])
+        end
     end.
 
 %% Attach `(line, col)` spans to raw warnings, returning `(vec kind sym msg line col)` entries.
@@ -3952,11 +4372,12 @@ xac_warn_analyze_src(Src, Mask) ->
                     Forms = al_car(Fl),
                     Exps = al_cdr(Fl),
                     Macs = xac_warn_collect_local_macros(Forms, #{}),
+                    Ctors = xac_warn_collect_ctors(Forms, #{}),
                     TopWs = case (not ((Mask band 1) =:= 0)) of
                         true -> xac_warn_top_unused(Forms, xac_warn_count_forms(Forms, #{}), Exps, nil);
                         false -> nil
                     end,
-                    FnWs = xac_warn_walk_defs(Forms, Mask, Macs, nil),
+                    FnWs = xac_warn_walk_defs(Forms, Mask, al_cons(Macs, Ctors), nil),
                     xac_warn_attach_locs(Src, (TopWs ++ FnWs), nil)
             end
     end.
@@ -3992,7 +4413,15 @@ xac_warn_line_at(Text, I, N, Cur, Target) ->
 xac_warn_rep(Ch, N, Acc) ->
     case (N =< 0) of
         true -> bytes_concat(Acc);
-        false -> xac_warn_rep(Ch, al_wrap((N - 1)), al_cons(Ch, Acc))
+        false ->
+            xac_warn_rep(
+                Ch,
+                al_wrap((case (N > 256) of
+                    true -> 256;
+                    false -> N
+                end - 1)),
+                al_cons(Ch, Acc)
+            )
     end.
 
 %% Format located warnings for stderr in rich caret format or plain single-line format.

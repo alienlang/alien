@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 173 fns, 0 structs | 90 effectful]
+// [Alien pure view (ts) | 174 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -9,16 +9,14 @@ const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // o
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a: any, b: any): any { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a: any, b: any): any { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -40,7 +38,8 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v: any): any { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2890,7 +2889,7 @@ function xrtWave1DwarfJobs(repo: unknown, needCd: unknown, envS: unknown): unkno
 /** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
 // local
 function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: unknown, scriptPath: unknown, envS: unknown, envM5b: unknown): unknown {
-  append(
+  return append(
     xrtWave1DwarfJobs(repo, needCd, envS),
     [
       xrtCmdJob("alien-runner summary-selftest", "", [selfExe, "summary-selftest"], [cons("PATH", scriptPath), cons("ALIEN_TEST_JOBS", null)], wd, null),
@@ -3094,41 +3093,42 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       xrtMkJob(sym("temp-cmd"), "p4-modcache-macho", "", [repo, needCd, "p4t3", xrtAlnScript(repo, "tests/compiler/p4_modcache_macho_test.aln", null), envS])
     ]
   );
-  return def_2(
-    xrtWave1CoreTailJobs,
-    repo(needCd, envS),
-    [
-      xrtMkJob(sym("temp-cmd"), "p5-diag-macro-link", "", [repo, needCd, "p5t4", xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", null), envS]),
-      xrtMkJob(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", [
-        repo,
-        needCd,
-        "p6t4",
-        xrtAlnScript(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", null),
-        envS
-      ]),
-      xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
-        repo,
-        needCd,
-        "o2licmsroa",
-        xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", null),
-        envS
-      ]),
-      xrtMkJob(sym("temp-cmd"), "o2-gvn-shl3-gcd-opt", "", [
-        repo,
-        needCd,
-        "o2gvnshl3",
-        xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", null),
-        envS
-      ]),
-      xrtMkJob(sym("temp-cmd"), "x64-uarch-codegen", "", [
-        repo,
-        needCd,
-        "x64uarch",
-        xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", null),
-        envS
-      ])
-    ]
-  );
+}
+
+/** Build Wave 1 tail compiler hardening and microarchitecture verification jobs in deterministic order. */
+// local
+function xrtWave1CoreTailJobs(repo: unknown, needCd: unknown, envS: unknown): unknown {
+  return [
+    xrtMkJob(sym("temp-cmd"), "p5-diag-macro-link", "", [repo, needCd, "p5t4", xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p6-warn-zero-waiver-xao-dbg", "", [
+      repo,
+      needCd,
+      "p6t4",
+      xrtAlnScript(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o2-licm-loopsroa-soundness", "", [
+      repo,
+      needCd,
+      "o2licmsroa",
+      xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "o2-gvn-shl3-gcd-opt", "", [
+      repo,
+      needCd,
+      "o2gvnshl3",
+      xrtAlnScript(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", null),
+      envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "x64-uarch-codegen", "", [
+      repo,
+      needCd,
+      "x64uarch",
+      xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", null),
+      envS
+    ])
+  ];
 }
 
 /**
