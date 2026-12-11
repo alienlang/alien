@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 37 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 38 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1413,6 +1413,19 @@ def xa_air_rt_w1d_slice_part_04():
                                 sym("x86-64"),
                                 [
                                     sym("if"),
+                                    [
+                                        sym("and"),
+                                        [sym(">="), sym("n"), 64],
+                                        [
+                                            sym("!="),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                            0
+                                        ]
+                                    ],
+                                    [sym("tailcall"), "rt_w1x_eq_bytes_avx_val", sym("a"), sym("b"), sym("n")]
+                                ],
+                                [
+                                    sym("if"),
                                     [sym(">="), sym("n"), 32],
                                     [
                                         sym("let"),
@@ -1645,6 +1658,19 @@ def xa_air_rt_w1d_slice_part_04():
                             [
                                 [sym("a"), sym("ptr"), [sym("i64->ptr"), sym("pa")]],
                                 [sym("b"), sym("ptr"), [sym("i64->ptr"), sym("pb")]]
+                            ],
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">="), sym("n"), 64],
+                                    [
+                                        sym("!="),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                        0
+                                    ]
+                                ],
+                                [sym("tailcall"), "rt_w1x_eq_bytes_avx_val", sym("a"), sym("b"), sym("n")]
                             ],
                             [
                                 sym("if"),
@@ -2295,12 +2321,12 @@ def xa_air_rt_w1d_slice_part_05():
             [
                 sym("let*"),
                 [
-                    [sym("last_idx"), sym("i64"), [sym("-"), sym("nlen"), 1]],
+                    [sym("li"), sym("i64"), [sym("-"), sym("nlen"), 1]],
                     [sym("c0"), sym("i64"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("np"), 0]]],
                     [
                         sym("clast"),
                         sym("i64"),
-                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("np"), sym("last_idx")]]
+                        [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("np"), sym("li")]]
                     ],
                     [sym("pos"), sym("i64"), sym("si")]
                 ],
@@ -2314,64 +2340,24 @@ def xa_air_rt_w1d_slice_part_05():
                             [sym("=="), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("hp"), sym("pos")]], sym("c0")],
                             [
                                 sym("=="),
-                                [
-                                    sym("zext"),
-                                    sym("i64"),
-                                    [sym("load"), sym("i8"), sym("hp"), [sym("+"), sym("pos"), sym("last_idx")]]
-                                ],
+                                [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("hp"), [sym("+"), sym("pos"), sym("li")]]],
                                 sym("clast")
                             ]
                         ],
                         [
-                            sym("let"),
-                            [[sym("k"), sym("i64"), 1], [sym("ok"), sym("i64"), 1]],
+                            sym("progn"),
+                            [sym("if"), [sym("=="), sym("li"), 1], [sym("ret"), [sym("fix-word"), [sym("shl"), sym("pos"), 3]]]],
                             [
-                                sym("while"),
-                                [sym("<="), [sym("+"), sym("k"), 8], sym("last_idx")],
-                                [
-                                    sym("if"),
-                                    [
-                                        sym("!="),
-                                        [sym("load"), sym("i64"), sym("hp"), [sym("+"), sym("pos"), sym("k")]],
-                                        [sym("load"), sym("i64"), sym("np"), sym("k")]
-                                    ],
-                                    [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]
-                                ],
-                                [sym("set!"), sym("k"), [sym("+"), sym("k"), 8]]
-                            ],
-                            [
-                                sym("if"),
-                                [sym("and"), [sym("!="), sym("ok"), 0], [sym("<="), [sym("+"), sym("k"), 4], sym("last_idx")]],
-                                [
-                                    sym("if"),
-                                    [
-                                        sym("!="),
-                                        [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("hp"), [sym("+"), sym("pos"), sym("k")]]],
-                                        [sym("zext"), sym("i64"), [sym("load"), sym("i32"), sym("np"), sym("k")]]
-                                    ],
-                                    [sym("set!"), sym("ok"), 0],
-                                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 4]]
-                                ]
-                            ],
-                            [
-                                sym("if"),
-                                [sym("!="), sym("ok"), 0],
-                                [
-                                    sym("while"),
-                                    [sym("<"), sym("k"), sym("last_idx")],
-                                    [
-                                        sym("if"),
-                                        [
-                                            sym("!="),
-                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("hp"), [sym("+"), sym("pos"), sym("k")]]],
-                                            [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("np"), sym("k")]]
-                                        ],
-                                        [sym("progn"), [sym("set!"), sym("ok"), 0], [sym("break")]]
-                                    ],
-                                    [sym("set!"), sym("k"), [sym("+"), sym("k"), 1]]
-                                ]
-                            ],
-                            [sym("if"), [sym("!="), sym("ok"), 0], [sym("ret"), [sym("fix-word"), [sym("shl"), sym("pos"), 3]]]]
+                                sym("tailcall"),
+                                "rt_w1d_sfind_verify_resume",
+                                sym("hp"),
+                                sym("np"),
+                                sym("pos"),
+                                sym("lim"),
+                                [sym("+"), sym("li"), 1],
+                                1,
+                                1
+                            ]
                         ]
                     ],
                     [sym("set!"), sym("pos"), [sym("+"), sym("pos"), 1]]
@@ -2464,23 +2450,47 @@ def xa_air_rt_w1d_slice_part_05():
                     [[sym("nxt"), sym("i64"), [sym("+"), sym("pos"), sym("step")]]],
                     [sym("if"), [sym(">"), sym("nxt"), sym("lim")], [sym("ret"), [sym("i64->val"), -8]]],
                     [
-                        sym("impl"),
+                        sym("let"),
+                        [[sym("span"), sym("i64"), [sym("-"), sym("lim"), sym("nxt")]]],
                         [
-                            sym("x86-64"),
+                            sym("impl"),
                             [
-                                sym("if"),
-                                [sym("and"), [sym("=="), sym("step"), 32], [sym(">="), [sym("-"), sym("lim"), sym("nxt")], 31]],
-                                [sym("tailcall"), "rt_w1d_sfind_avx2", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                                sym("x86-64"),
+                                [
+                                    sym("if"),
+                                    [sym("and"), [sym(">="), sym("step"), 32], [sym(">="), sym("span"), 31]],
+                                    [sym("tailcall"), "rt_w1d_sfind_avx2", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 15],
+                                    [sym("tailcall"), "rt_w1d_sfind_sse2", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 7],
+                                    [sym("tailcall"), "rt_w1d_sfind_tail8", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                                ],
+                                [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
                             ],
-                            [sym("tailcall"), "rt_w1d_sfind_sse2", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
-                        ],
-                        [
-                            sym("aarch64"),
-                            [sym("tailcall"), "rt_w1d_sfind_neon", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
-                        ],
-                        [
-                            sym("portable"),
-                            [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                            [
+                                sym("aarch64"),
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 15],
+                                    [sym("tailcall"), "rt_w1d_sfind_neon", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 7],
+                                    [sym("tailcall"), "rt_w1d_sfind_tail8", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                                ],
+                                [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                            ],
+                            [
+                                sym("portable"),
+                                [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("nxt"), sym("lim"), sym("nlen")]
+                            ]
                         ]
                     ]
                 ]
@@ -2488,11 +2498,101 @@ def xa_air_rt_w1d_slice_part_05():
         ]
     ]
 
-# Part 6 of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
-# `rt_w1d_sfind_sse2` .. `rt_w1d_sfind_swar` (4 routines), verbatim in template order.
+# Part 6a of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
+# `rt_w1d_sfind_tail8` .. `rt_w1d_sfind_avx2` (3 routines), verbatim in template order.
 # local
-def xa_air_rt_w1d_slice_part_06():
+def xa_air_rt_w1d_slice_part_06a():
     return [
+        [
+            sym("routine"),
+            "rt_w1d_sfind_tail8",
+            [
+                [sym("hp"), sym("ptr")],
+                [sym("np"), sym("ptr")],
+                [sym("si"), sym("i64")],
+                [sym("lim"), sym("i64")],
+                [sym("nlen"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let*"),
+                [
+                    [sym("ones"), sym("i64"), 72340172838076673],
+                    [sym("highs"), sym("i64"), -9187201950435737472],
+                    [
+                        sym("pat0"),
+                        sym("i64"),
+                        [sym("*"), [sym("zext"), sym("i64"), [sym("load"), sym("i8"), sym("np"), 0]], sym("ones")]
+                    ],
+                    [sym("x0"), sym("i64"), [sym("xor"), [sym("load"), sym("i64"), sym("hp"), sym("si")], sym("pat0")]],
+                    [
+                        sym("hz0"),
+                        sym("i64"),
+                        [
+                            sym("and"),
+                            [sym("and"), [sym("-"), sym("x0"), sym("ones")], [sym("xor"), sym("x0"), -1]],
+                            sym("highs")
+                        ]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("hz0"), 0],
+                    [
+                        sym("tailcall"),
+                        "rt_w1d_sfind_tail",
+                        sym("hp"),
+                        sym("np"),
+                        [sym("+"), sym("si"), [sym("shr"), [sym("ctz"), sym("hz0")], 3]],
+                        sym("lim"),
+                        sym("nlen")
+                    ]
+                ],
+                [
+                    sym("let*"),
+                    [
+                        [sym("last8"), sym("i64"), [sym("-"), sym("lim"), 7]],
+                        [
+                            sym("y0"),
+                            sym("i64"),
+                            [sym("xor"), [sym("load"), sym("i64"), sym("hp"), sym("last8")], sym("pat0")]
+                        ],
+                        [
+                            sym("hy0"),
+                            sym("i64"),
+                            [
+                                sym("and"),
+                                [sym("and"), [sym("-"), sym("y0"), sym("ones")], [sym("xor"), sym("y0"), -1]],
+                                sym("highs")
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("hy0"), 0],
+                        [
+                            sym("let"),
+                            [
+                                [sym("cand"), sym("i64"), [sym("+"), sym("last8"), [sym("shr"), [sym("ctz"), sym("hy0")], 3]]],
+                                [sym("lo"), sym("i64"), [sym("+"), sym("si"), 8]]
+                            ],
+                            [
+                                sym("tailcall"),
+                                "rt_w1d_sfind_tail",
+                                sym("hp"),
+                                sym("np"),
+                                [sym("select"), [sym("<"), sym("cand"), sym("lo")], sym("lo"), sym("cand")],
+                                sym("lim"),
+                                sym("nlen")
+                            ]
+                        ]
+                    ],
+                    [sym("ret"), [sym("i64->val"), -8]]
+                ]
+            ]
+        ],
         [
             sym("routine"),
             "rt_w1d_sfind_sse2",
@@ -2513,14 +2613,19 @@ def xa_air_rt_w1d_slice_part_06():
                     [
                         sym("if"),
                         [sym("<"), [sym("-"), sym("lim"), sym("si")], 15],
-                        [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("si"), sym("lim"), sym("nlen")]
+                        [
+                            sym("if"),
+                            [sym(">="), [sym("-"), sym("lim"), sym("si")], 7],
+                            [sym("tailcall"), "rt_w1d_sfind_tail8", sym("hp"), sym("np"), sym("si"), sym("lim"), sym("nlen")],
+                            [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("si"), sym("lim"), sym("nlen")]
+                        ]
                     ],
                     [
                         sym("let*"),
                         [
                             [sym("cur0"), sym("ptr"), [sym("ptr+"), sym("hp"), sym("si")]],
                             [sym("cur1"), sym("ptr"), [sym("ptr+"), sym("cur0"), [sym("-"), sym("nlen"), 1]]],
-                            [sym("end0"), sym("i64"), [sym("+"), [sym("ptr->i64"), sym("hp")], [sym("-"), sym("lim"), 15]]],
+                            [sym("end16"), sym("i64"), [sym("+"), [sym("ptr->i64"), sym("hp")], [sym("-"), sym("lim"), 15]]],
                             [
                                 sym("vc0"),
                                 [sym("vec"), sym("i8"), 16],
@@ -2541,8 +2646,90 @@ def xa_air_rt_w1d_slice_part_06():
                             ]
                         ],
                         [
-                            sym("while"),
-                            [sym("u<="), [sym("ptr->i64"), sym("cur0")], sym("end0")],
+                            sym("if"),
+                            [sym("u<="), [sym("+"), [sym("ptr->i64"), sym("cur0")], 16], sym("end16")],
+                            [
+                                sym("let"),
+                                [[sym("end32"), sym("i64"), [sym("-"), sym("end16"), 16]]],
+                                [
+                                    sym("while"),
+                                    [sym("u<="), [sym("ptr->i64"), sym("cur0")], sym("end32")],
+                                    [
+                                        sym("let*"),
+                                        [
+                                            [
+                                                sym("m0"),
+                                                sym("i64"),
+                                                [
+                                                    sym("and"),
+                                                    [
+                                                        sym("vmask"),
+                                                        [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 16], sym("cur0"), 0], sym("vc0")]
+                                                    ],
+                                                    [
+                                                        sym("vmask"),
+                                                        [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 16], sym("cur1"), 0], sym("vcl")]
+                                                    ]
+                                                ]
+                                            ],
+                                            [
+                                                sym("m1"),
+                                                sym("i64"),
+                                                [
+                                                    sym("and"),
+                                                    [
+                                                        sym("vmask"),
+                                                        [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 16], sym("cur0"), 16], sym("vc0")]
+                                                    ],
+                                                    [
+                                                        sym("vmask"),
+                                                        [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 16], sym("cur1"), 16], sym("vcl")]
+                                                    ]
+                                                ]
+                                            ],
+                                            [sym("m"), sym("i64"), [sym("or"), sym("m0"), [sym("shl"), sym("m1"), 16]]]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("!="), sym("m"), 0],
+                                            [
+                                                sym("let"),
+                                                [
+                                                    [sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]],
+                                                    [
+                                                        sym("nl"),
+                                                        sym("i64"),
+                                                        [sym("+"), [sym("-"), [sym("ptr->i64"), sym("cur1")], [sym("ptr->i64"), sym("cur0")]], 1]
+                                                    ]
+                                                ],
+                                                [
+                                                    sym("if"),
+                                                    [sym("=="), sym("nl"), 2],
+                                                    [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("+"), sym("pos"), [sym("ctz"), sym("m")]], 3]]]
+                                                ],
+                                                [
+                                                    sym("tailcall"),
+                                                    "rt_w1d_sfind_verify_resume",
+                                                    sym("hp"),
+                                                    sym("np"),
+                                                    sym("pos"),
+                                                    [sym("+"), [sym("-"), sym("end32"), [sym("ptr->i64"), sym("hp")]], 31],
+                                                    sym("nl"),
+                                                    sym("m"),
+                                                    32
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("cur0"), [sym("ptr+"), sym("cur0"), 32]],
+                                    [sym("set!"), sym("cur1"), [sym("ptr+"), sym("cur1"), 32]]
+                                ],
+                                [sym("set!"), sym("end16"), [sym("+"), sym("end32"), 16]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("u<="), [sym("ptr->i64"), sym("cur0")], sym("end16")],
                             [
                                 sym("let"),
                                 [
@@ -2567,10 +2754,17 @@ def xa_air_rt_w1d_slice_part_06():
                                     [sym("!="), sym("m"), 0],
                                     [
                                         sym("let"),
-                                        [[sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]]],
+                                        [
+                                            [sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]],
+                                            [
+                                                sym("nl"),
+                                                sym("i64"),
+                                                [sym("+"), [sym("-"), [sym("ptr->i64"), sym("cur1")], [sym("ptr->i64"), sym("cur0")]], 1]
+                                            ]
+                                        ],
                                         [
                                             sym("if"),
-                                            [sym("=="), sym("nlen"), 2],
+                                            [sym("=="), sym("nl"), 2],
                                             [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("+"), sym("pos"), [sym("ctz"), sym("m")]], 3]]]
                                         ],
                                         [
@@ -2579,22 +2773,90 @@ def xa_air_rt_w1d_slice_part_06():
                                             sym("hp"),
                                             sym("np"),
                                             sym("pos"),
-                                            sym("lim"),
-                                            sym("nlen"),
+                                            [sym("+"), [sym("-"), sym("end16"), [sym("ptr->i64"), sym("hp")]], 15],
+                                            sym("nl"),
                                             sym("m"),
                                             16
                                         ]
                                     ]
-                                ]
-                            ],
-                            [sym("set!"), sym("cur0"), [sym("ptr+"), sym("cur0"), 16]],
-                            [sym("set!"), sym("cur1"), [sym("ptr+"), sym("cur1"), 16]]
+                                ],
+                                [sym("set!"), sym("cur0"), [sym("ptr+"), sym("cur0"), 16]],
+                                [sym("set!"), sym("cur1"), [sym("ptr+"), sym("cur1"), 16]]
+                            ]
                         ],
                         [
                             sym("let"),
-                            [[sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]]],
-                            [sym("if"), [sym(">"), sym("pos"), sym("lim")], [sym("ret"), [sym("i64->val"), -8]]],
-                            [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("pos"), sym("lim"), sym("nlen")]
+                            [
+                                [sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]],
+                                [sym("last"), sym("i64"), [sym("-"), sym("end16"), [sym("ptr->i64"), sym("hp")]]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("<="), sym("pos"), [sym("+"), sym("last"), 15]],
+                                [
+                                    sym("let*"),
+                                    [
+                                        [
+                                            sym("nl"),
+                                            sym("i64"),
+                                            [sym("+"), [sym("-"), [sym("ptr->i64"), sym("cur1")], [sym("ptr->i64"), sym("cur0")]], 1]
+                                        ],
+                                        [sym("hm"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_simd_hmask"]]]],
+                                        [
+                                            sym("m"),
+                                            sym("i64"),
+                                            [
+                                                sym("and"),
+                                                [
+                                                    sym("and"),
+                                                    [
+                                                        sym("vmask"),
+                                                        [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 16], sym("hp"), sym("last")], sym("vc0")]
+                                                    ],
+                                                    [
+                                                        sym("vmask"),
+                                                        [
+                                                            sym("veq"),
+                                                            [
+                                                                sym("vload"),
+                                                                [sym("vec"), sym("i8"), 16],
+                                                                sym("hp"),
+                                                                [sym("+"), sym("last"), [sym("-"), sym("nl"), 1]]
+                                                            ],
+                                                            sym("vcl")
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("load"), sym("i64"), sym("hm"), [sym("shl"), [sym("-"), sym("pos"), sym("last")], 3]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("m"), 0],
+                                        [
+                                            sym("progn"),
+                                            [
+                                                sym("if"),
+                                                [sym("=="), sym("nl"), 2],
+                                                [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("+"), sym("last"), [sym("ctz"), sym("m")]], 3]]]
+                                            ],
+                                            [
+                                                sym("tailcall"),
+                                                "rt_w1d_sfind_verify_resume",
+                                                sym("hp"),
+                                                sym("np"),
+                                                sym("last"),
+                                                [sym("+"), sym("last"), 15],
+                                                sym("nl"),
+                                                sym("m"),
+                                                16
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("ret"), [sym("i64->val"), -8]]
                         ]
                     ]
                 ],
@@ -2603,7 +2865,14 @@ def xa_air_rt_w1d_slice_part_06():
                     [sym("tailcall"), "rt_w1d_sfind_tail", sym("hp"), sym("np"), sym("si"), sym("lim"), sym("nlen")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Part 6b of the Group C slice/string routine bundle assembled by xa-air-rt-w1d-slice-routines:
+# `rt_w1d_sfind_avx2` .. `rt_w1d_sfind_swar` (3 routines), verbatim in template order.
+# local
+def xa_air_rt_w1d_slice_part_06b():
+    return [
         [
             sym("routine"),
             "rt_w1d_sfind_avx2",
@@ -2626,7 +2895,7 @@ def xa_air_rt_w1d_slice_part_06():
                         [
                             [sym("cur0"), sym("ptr"), [sym("ptr+"), sym("hp"), sym("si")]],
                             [sym("cur1"), sym("ptr"), [sym("ptr+"), sym("cur0"), [sym("-"), sym("nlen"), 1]]],
-                            [sym("end0"), sym("i64"), [sym("+"), [sym("ptr->i64"), sym("hp")], [sym("-"), sym("lim"), 31]]],
+                            [sym("end32"), sym("i64"), [sym("+"), [sym("ptr->i64"), sym("hp")], [sym("-"), sym("lim"), 31]]],
                             [
                                 sym("vc0"),
                                 [sym("vec"), sym("i8"), 32],
@@ -2648,7 +2917,7 @@ def xa_air_rt_w1d_slice_part_06():
                         ],
                         [
                             sym("while"),
-                            [sym("u<="), [sym("ptr->i64"), sym("cur0")], sym("end0")],
+                            [sym("u<="), [sym("ptr->i64"), sym("cur0")], sym("end32")],
                             [
                                 sym("let"),
                                 [
@@ -2676,10 +2945,17 @@ def xa_air_rt_w1d_slice_part_06():
                                         [sym("vzeroupper")],
                                         [
                                             sym("let"),
-                                            [[sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]]],
+                                            [
+                                                [sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]],
+                                                [
+                                                    sym("nl"),
+                                                    sym("i64"),
+                                                    [sym("+"), [sym("-"), [sym("ptr->i64"), sym("cur1")], [sym("ptr->i64"), sym("cur0")]], 1]
+                                                ]
+                                            ],
                                             [
                                                 sym("if"),
-                                                [sym("=="), sym("nlen"), 2],
+                                                [sym("=="), sym("nl"), 2],
                                                 [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("+"), sym("pos"), [sym("ctz"), sym("m")]], 3]]]
                                             ],
                                             [
@@ -2688,8 +2964,8 @@ def xa_air_rt_w1d_slice_part_06():
                                                 sym("hp"),
                                                 sym("np"),
                                                 sym("pos"),
-                                                sym("lim"),
-                                                sym("nlen"),
+                                                [sym("+"), [sym("-"), sym("end32"), [sym("ptr->i64"), sym("hp")]], 31],
+                                                sym("nl"),
                                                 sym("m"),
                                                 32
                                             ]
@@ -2700,12 +2976,81 @@ def xa_air_rt_w1d_slice_part_06():
                             [sym("set!"), sym("cur0"), [sym("ptr+"), sym("cur0"), 32]],
                             [sym("set!"), sym("cur1"), [sym("ptr+"), sym("cur1"), 32]]
                         ],
-                        [sym("vzeroupper")],
                         [
                             sym("let"),
-                            [[sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]]],
-                            [sym("if"), [sym(">"), sym("pos"), sym("lim")], [sym("ret"), [sym("i64->val"), -8]]],
-                            [sym("tailcall"), "rt_w1d_sfind_sse2", sym("hp"), sym("np"), sym("pos"), sym("lim"), sym("nlen")]
+                            [
+                                [sym("pos"), sym("i64"), [sym("-"), [sym("ptr->i64"), sym("cur0")], [sym("ptr->i64"), sym("hp")]]],
+                                [sym("last"), sym("i64"), [sym("-"), sym("end32"), [sym("ptr->i64"), sym("hp")]]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("<="), sym("pos"), [sym("+"), sym("last"), 31]],
+                                [
+                                    sym("let*"),
+                                    [
+                                        [
+                                            sym("nl"),
+                                            sym("i64"),
+                                            [sym("+"), [sym("-"), [sym("ptr->i64"), sym("cur1")], [sym("ptr->i64"), sym("cur0")]], 1]
+                                        ],
+                                        [sym("hm"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_simd_hmask"]]]],
+                                        [
+                                            sym("m"),
+                                            sym("i64"),
+                                            [
+                                                sym("and"),
+                                                [
+                                                    sym("and"),
+                                                    [
+                                                        sym("vmask"),
+                                                        [sym("veq"), [sym("vload"), [sym("vec"), sym("i8"), 32], sym("hp"), sym("last")], sym("vc0")]
+                                                    ],
+                                                    [
+                                                        sym("vmask"),
+                                                        [
+                                                            sym("veq"),
+                                                            [
+                                                                sym("vload"),
+                                                                [sym("vec"), sym("i8"), 32],
+                                                                sym("hp"),
+                                                                [sym("+"), sym("last"), [sym("-"), sym("nl"), 1]]
+                                                            ],
+                                                            sym("vcl")
+                                                        ]
+                                                    ]
+                                                ],
+                                                [sym("load"), sym("i64"), sym("hm"), [sym("shl"), [sym("-"), sym("pos"), sym("last")], 3]]
+                                            ]
+                                        ]
+                                    ],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("m"), 0],
+                                        [
+                                            sym("progn"),
+                                            [sym("vzeroupper")],
+                                            [
+                                                sym("if"),
+                                                [sym("=="), sym("nl"), 2],
+                                                [sym("ret"), [sym("fix-word"), [sym("shl"), [sym("+"), sym("last"), [sym("ctz"), sym("m")]], 3]]]
+                                            ],
+                                            [
+                                                sym("tailcall"),
+                                                "rt_w1d_sfind_verify_resume",
+                                                sym("hp"),
+                                                sym("np"),
+                                                sym("last"),
+                                                [sym("+"), sym("last"), 31],
+                                                sym("nl"),
+                                                sym("m"),
+                                                32
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [sym("vzeroupper")],
+                            [sym("ret"), [sym("i64->val"), -8]]
                         ]
                     ]
                 ],
@@ -3050,23 +3395,62 @@ def xa_air_rt_w1d_slice_part_07():
                     [[sym("lim"), sym("i64"), [sym("-"), sym("hlen"), sym("nlen")]]],
                     [sym("if"), [sym(">"), sym("si"), sym("lim")], [sym("ret"), [sym("i64->val"), -8]]],
                     [
-                        sym("impl"),
+                        sym("let"),
+                        [[sym("span"), sym("i64"), [sym("-"), sym("lim"), sym("si")]]],
                         [
-                            sym("x86-64"),
+                            sym("impl"),
                             [
-                                sym("if"),
+                                sym("x86-64"),
                                 [
-                                    sym("and"),
-                                    [sym(">="), [sym("-"), sym("lim"), sym("si")], 31],
+                                    sym("if"),
                                     [
-                                        sym("!="),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
-                                        0
+                                        sym("and"),
+                                        [sym(">="), sym("span"), 31],
+                                        [
+                                            sym("!="),
+                                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                                            0
+                                        ]
+                                    ],
+                                    [
+                                        sym("tailcall"),
+                                        "rt_w1d_sfind_avx2",
+                                        [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                        [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                        sym("si"),
+                                        sym("lim"),
+                                        sym("nlen")
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 15],
+                                    [
+                                        sym("tailcall"),
+                                        "rt_w1d_sfind_sse2",
+                                        [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                        [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                        sym("si"),
+                                        sym("lim"),
+                                        sym("nlen")
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 7],
+                                    [
+                                        sym("tailcall"),
+                                        "rt_w1d_sfind_tail8",
+                                        [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                        [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                        sym("si"),
+                                        sym("lim"),
+                                        sym("nlen")
                                     ]
                                 ],
                                 [
                                     sym("tailcall"),
-                                    "rt_w1d_sfind_avx2",
+                                    "rt_w1d_sfind_tail",
                                     [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
                                     [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
                                     sym("si"),
@@ -3075,37 +3459,54 @@ def xa_air_rt_w1d_slice_part_07():
                                 ]
                             ],
                             [
-                                sym("tailcall"),
-                                "rt_w1d_sfind_sse2",
-                                [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
-                                [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
-                                sym("si"),
-                                sym("lim"),
-                                sym("nlen")
-                            ]
-                        ],
-                        [
-                            sym("aarch64"),
+                                sym("aarch64"),
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 15],
+                                    [
+                                        sym("tailcall"),
+                                        "rt_w1d_sfind_neon",
+                                        [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                        [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                        sym("si"),
+                                        sym("lim"),
+                                        sym("nlen")
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym(">="), sym("span"), 7],
+                                    [
+                                        sym("tailcall"),
+                                        "rt_w1d_sfind_tail8",
+                                        [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                        [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                        sym("si"),
+                                        sym("lim"),
+                                        sym("nlen")
+                                    ]
+                                ],
+                                [
+                                    sym("tailcall"),
+                                    "rt_w1d_sfind_tail",
+                                    [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                    [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                    sym("si"),
+                                    sym("lim"),
+                                    sym("nlen")
+                                ]
+                            ],
                             [
-                                sym("tailcall"),
-                                "rt_w1d_sfind_neon",
-                                [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
-                                [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
-                                sym("si"),
-                                sym("lim"),
-                                sym("nlen")
-                            ]
-                        ],
-                        [
-                            sym("portable"),
-                            [
-                                sym("tailcall"),
-                                "rt_w1d_sfind_swar",
-                                [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
-                                [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
-                                sym("si"),
-                                sym("lim"),
-                                sym("nlen")
+                                sym("portable"),
+                                [
+                                    sym("tailcall"),
+                                    "rt_w1d_sfind_swar",
+                                    [sym("i64->ptr"), [sym("+"), sym("wh"), 14]],
+                                    [sym("i64->ptr"), [sym("+"), sym("wn"), 14]],
+                                    sym("si"),
+                                    sym("lim"),
+                                    sym("nlen")
+                                ]
                             ]
                         ]
                     ]
@@ -3163,7 +3564,8 @@ def xa_air_rt_w1d_slice_routines():
             xa_air_rt_w1d_slice_part_03(),
             xa_air_rt_w1d_slice_part_04(),
             xa_air_rt_w1d_slice_part_05(),
-            xa_air_rt_w1d_slice_part_06(),
+            xa_air_rt_w1d_slice_part_06a(),
+            xa_air_rt_w1d_slice_part_06b(),
             xa_air_rt_w1d_slice_part_07()
         ]
     )
@@ -4404,27 +4806,37 @@ def xa_air_rt_w1d_vec_make_routines():
                         [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 104]],
                         [sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
                         [
-                            sym("while"),
-                            [sym(">"), sym("k"), 0],
-                            [sym("store"), sym("i64"), sym("dp"), 0, sym("wi")],
-                            [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8]],
-                            [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
-                        ],
-                        [
-                            sym("if"),
+                            sym("let"),
                             [
-                                sym("and"),
-                                [sym(">"), sym("n"), 0],
-                                [sym("u<"), [sym("-"), [sym("and"), sym("wi"), 7], 1], 6],
                                 [
-                                    sym("or"),
-                                    [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
-                                    [sym("u>="), [sym("-"), sym("p"), sym("ns")], [sym("-"), sym("ne"), sym("ns")]]
+                                    sym("res"),
+                                    sym("val"),
+                                    [
+                                        sym("call"),
+                                        "rt_w1x_fill64",
+                                        sym("dp"),
+                                        sym("n"),
+                                        sym("wi"),
+                                        [sym("i64->val"), [sym("or"), sym("p"), 5]]
+                                    ]
                                 ]
                             ],
-                            [sym("call-void"), "rt_rem_slot", [sym("+"), sym("p"), 16], sym("wi")]
-                        ],
-                        [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5]]]
+                            [
+                                sym("if"),
+                                [
+                                    sym("and"),
+                                    [sym(">"), sym("n"), 0],
+                                    [sym("u<"), [sym("-"), [sym("and"), sym("wi"), 7], 1], 6],
+                                    [
+                                        sym("or"),
+                                        [sym("!="), [sym("tc-load"), sym("arena-depth")], 0],
+                                        [sym("u>="), [sym("-"), sym("p"), sym("ns")], [sym("-"), sym("ne"), sym("ns")]]
+                                    ]
+                                ],
+                                [sym("call-void"), "rt_rem_slot", [sym("+"), sym("p"), 16], sym("wi")]
+                            ],
+                            [sym("ret"), sym("res")]
+                        ]
                     ]
                 ],
                 [
@@ -4479,32 +4891,59 @@ def xa_air_rt_w1d_vec_make_routines():
                                     [
                                         [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("cur")]],
                                         [sym("dp"), sym("ptr"), [sym("i64->ptr"), [sym("+"), sym("cur"), 16]]],
-                                        [sym("wi"), sym("i64"), [sym("val->i64"), sym("init")]],
-                                        [sym("k"), sym("i64"), [sym("shr"), sym("n"), 3]]
+                                        [sym("wi"), sym("i64"), [sym("val->i64"), sym("init")]]
                                     ],
                                     [sym("store"), sym("i64"), sym("pp"), 0, [sym("or"), [sym("shl"), sym("totb"), 8], 104]],
                                     [sym("store"), sym("i64"), sym("pp"), 8, sym("n")],
                                     [
-                                        sym("while"),
-                                        [sym(">"), sym("k"), 0],
-                                        [sym("store"), sym("i64"), sym("dp"), 0, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 8, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 16, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 24, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 32, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 40, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 48, sym("wi")],
-                                        [sym("store"), sym("i64"), sym("dp"), 56, sym("wi")],
-                                        [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 64]],
-                                        [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                                        sym("if"),
+                                        [sym(">="), sym("n"), 24],
+                                        [
+                                            sym("tailcall"),
+                                            "rt_w1x_fill64",
+                                            sym("dp"),
+                                            sym("n"),
+                                            sym("wi"),
+                                            [sym("i64->val"), [sym("or"), sym("cur"), 5]]
+                                        ]
                                     ],
-                                    [sym("set!"), sym("k"), [sym("and"), sym("n"), 7]],
                                     [
-                                        sym("while"),
-                                        [sym(">"), sym("k"), 0],
-                                        [sym("store"), sym("i64"), sym("dp"), 0, sym("wi")],
-                                        [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8]],
-                                        [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                                        sym("let"),
+                                        [[sym("k"), sym("i64"), sym("n")]],
+                                        [
+                                            sym("while"),
+                                            [sym(">="), sym("k"), 8],
+                                            [sym("store"), sym("i64"), sym("dp"), 0, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 8, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 16, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 24, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 32, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 40, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 48, sym("wi")],
+                                            [sym("store"), sym("i64"), sym("dp"), 56, sym("wi")],
+                                            [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 64]],
+                                            [sym("set!"), sym("k"), [sym("-"), sym("k"), 8]]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym(">="), sym("k"), 4],
+                                            [
+                                                sym("progn"),
+                                                [sym("store"), sym("i64"), sym("dp"), 0, sym("wi")],
+                                                [sym("store"), sym("i64"), sym("dp"), 8, sym("wi")],
+                                                [sym("store"), sym("i64"), sym("dp"), 16, sym("wi")],
+                                                [sym("store"), sym("i64"), sym("dp"), 24, sym("wi")],
+                                                [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 32]],
+                                                [sym("set!"), sym("k"), [sym("-"), sym("k"), 4]]
+                                            ]
+                                        ],
+                                        [
+                                            sym("while"),
+                                            [sym(">"), sym("k"), 0],
+                                            [sym("store"), sym("i64"), sym("dp"), 0, sym("wi")],
+                                            [sym("set!"), sym("dp"), [sym("ptr+"), sym("dp"), 8]],
+                                            [sym("set!"), sym("k"), [sym("-"), sym("k"), 1]]
+                                        ]
                                     ],
                                     [sym("ret"), [sym("i64->val"), [sym("or"), sym("cur"), 5]]]
                                 ]
@@ -7809,15 +8248,15 @@ def xa_air_rt_w1d_strbuf_freeze_routines():
                         [sym("!="), [sym("and"), sym("w"), 7], 5],
                         [sym("=="), [sym("tc-load"), sym("sandbox")], 2]
                     ],
-                    [sym("tailcall"), "rt_b_strbuf_to_str", sym("sb")]
+                    [sym("tailcall"), "rt_b_strbuf_to_str", [sym("i64->val"), sym("w")]]
                 ],
                 [
-                    sym("let*"),
+                    sym("let"),
                     [[sym("hdr"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], -5]]],
                     [
                         sym("if"),
                         [sym("!="), [sym("and"), sym("hdr"), 248], 208],
-                        [sym("tailcall"), "rt_b_strbuf_to_str", sym("sb")]
+                        [sym("tailcall"), "rt_b_strbuf_to_str", [sym("i64->val"), sym("w")]]
                     ],
                     [
                         sym("let*"),
@@ -7825,12 +8264,12 @@ def xa_air_rt_w1d_strbuf_freeze_routines():
                             [sym("n"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], 3]],
                             [sym("wa"), sym("i64"), [sym("and"), sym("n"), -8]],
                             [sym("end"), sym("i64"), [sym("+"), [sym("-"), sym("w"), 5], [sym("shr"), sym("hdr"), 8]]],
-                            [sym("send"), sym("i64"), [sym("+"), [sym("-"), sym("w"), 5], [sym("+"), sym("wa"), 32]]]
+                            [sym("send"), sym("i64"), [sym("+"), [sym("+"), sym("w"), 27], sym("wa")]]
                         ],
                         [
                             sym("if"),
                             [sym("or"), [sym("=="), sym("n"), 0], [sym("u>"), sym("send"), sym("end")]],
-                            [sym("tailcall"), "rt_b_strbuf_to_str", sym("sb")]
+                            [sym("tailcall"), "rt_b_strbuf_to_str", [sym("i64->val"), sym("w")]]
                         ],
                         [
                             sym("let*"),
@@ -7846,79 +8285,55 @@ def xa_air_rt_w1d_strbuf_freeze_routines():
                                     [sym("u<"), [sym("-"), sym("w"), 5], sym("lo")],
                                     [sym("u>="), [sym("-"), sym("w"), 5], [sym("tc-load"), sym("nursery-end")]]
                                 ],
-                                [sym("tailcall"), "rt_w1d_fbip_strbuf_to_str_old", sym("sb")]
+                                [sym("tailcall"), "rt_w1d_fbip_strbuf_to_str_old", [sym("i64->val"), sym("w")]]
                             ]
                         ],
                         [
                             sym("if"),
                             [sym("=="), sym("end"), [sym("hp-get")]],
+                            [sym("hp-set"), sym("send")],
                             [
-                                sym("progn"),
+                                sym("let"),
+                                [[sym("tail"), sym("i64"), [sym("-"), sym("end"), sym("send")]]],
                                 [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), sym("w")],
-                                    [sym("+"), sym("wa"), 19],
+                                    sym("if"),
+                                    [sym("and"), [sym("u>"), sym("tail"), 4096], [sym("u<"), sym("n"), sym("tail")]],
+                                    [sym("tailcall"), "rt_b_strbuf_to_str", [sym("i64->val"), sym("w")]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("tail"), 0],
                                     [
-                                        sym("and"),
-                                        [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], [sym("+"), sym("wa"), 19]],
-                                        [sym("-"), [sym("shl"), 1, [sym("shl"), [sym("and"), sym("n"), 7], 3]], 1]
+                                        sym("store"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), sym("send")],
+                                        0,
+                                        [sym("or"), [sym("shl"), sym("tail"), 8], 16]
                                     ]
-                                ],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 11, sym("n")],
-                                [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), sym("w")],
-                                    3,
-                                    [sym("or"), [sym("shl"), [sym("+"), sym("wa"), 24], 8], 16]
-                                ],
-                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], -5, 2064],
-                                [sym("hp-set"), sym("send")],
-                                [sym("ret"), [sym("i64->val"), [sym("+"), sym("w"), 5]]]
+                                ]
                             ]
                         ],
                         [
-                            sym("let"),
-                            [[sym("tail"), sym("i64"), [sym("-"), sym("end"), sym("send")]]],
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("w")],
+                            3,
+                            [sym("or"), [sym("shl"), [sym("+"), sym("wa"), 24], 8], 16]
+                        ],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 11, sym("n")],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], -5, 2064],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("send")],
+                            -8,
                             [
-                                sym("if"),
-                                [sym("and"), [sym("u>"), sym("tail"), 4096], [sym("u<"), sym("n"), sym("tail")]],
-                                [sym("tailcall"), "rt_b_strbuf_to_str", sym("sb")]
-                            ],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                [sym("i64->ptr"), sym("w")],
-                                [sym("+"), sym("wa"), 19],
-                                [
-                                    sym("and"),
-                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("w")], [sym("+"), sym("wa"), 19]],
-                                    [sym("-"), [sym("shl"), 1, [sym("shl"), [sym("and"), sym("n"), 7], 3]], 1]
-                                ]
-                            ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], 11, sym("n")],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                [sym("i64->ptr"), sym("w")],
-                                3,
-                                [sym("or"), [sym("shl"), [sym("+"), sym("wa"), 24], 8], 16]
-                            ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("w")], -5, 2064],
-                            [
-                                sym("if"),
-                                [sym("!="), sym("tail"), 0],
-                                [
-                                    sym("store"),
-                                    sym("i64"),
-                                    [sym("i64->ptr"), sym("send")],
-                                    0,
-                                    [sym("or"), [sym("shl"), sym("tail"), 8], 16]
-                                ]
-                            ],
-                            [sym("ret"), [sym("i64->val"), [sym("+"), sym("w"), 5]]]
-                        ]
+                                sym("and"),
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("send")], -8],
+                                [sym("-"), [sym("shl"), 1, [sym("shl"), [sym("and"), sym("n"), 7], 3]], 1]
+                            ]
+                        ],
+                        [sym("ret"), [sym("i64->val"), [sym("+"), sym("w"), 5]]]
                     ]
                 ]
             ]
