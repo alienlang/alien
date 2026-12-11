@@ -1199,9 +1199,9 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
 
     /* Extend PCR 12 (close before init!) and PCR 13 (tpm_mode + pq_stage1_active), then confirm both
      * in a single HMAC-authenticated TPM2_PCR_Read({12, 13}). */
-    u8 p12_in[13 + 32], p12_dig[32], p12_val[32];
-    ktpm_cpy(p12_in, "AOSV21P12CLOSE", 13);
-    ktpm_cpy(p12_in + 13, aosu1_hash, 32);
+    u8 p12_in[14 + 32], p12_dig[32], p12_val[32];
+    ktpm_cpy(p12_in, "AOSV21P12CLOSE", 14);
+    ktpm_cpy(p12_in + 14, aosu1_hash, 32);
     ktpm_sha256(p12_in, sizeof p12_in, p12_dig);
     if (ktpm_pcr_extend(&hs, 12u, p12_dig) != 0) {
         ktpm_zero(g_tpm_cdi_auth, 32);
@@ -1211,11 +1211,11 @@ i64 ktpm_stage1_init(const u8 aosu1_hash[32], u64 rel_svn, u8 pq_active,
         return AOS_ETPM_FAULT;
     }
 
-    u8 p13_in[8 + 2 + 32], p13_ev[32], p13_exp_cat[64], p13_exp[32], p13_val[32];
-    ktpm_cpy(p13_in, "AOSV21P13", 8);
-    p13_in[8] = 1u; /* tpm_mode = 1 */
-    p13_in[9] = pq_active ? 1u : 0u;
-    ktpm_cpy(p13_in + 10, aosu1_hash, 32);
+    u8 p13_in[9 + 2 + 32], p13_ev[32], p13_exp_cat[64], p13_exp[32], p13_val[32];
+    ktpm_cpy(p13_in, "AOSV21P13", 9);
+    p13_in[9] = 1u; /* tpm_mode = 1 */
+    p13_in[10] = pq_active ? 1u : 0u;
+    ktpm_cpy(p13_in + 11, aosu1_hash, 32);
     ktpm_sha256(p13_in, sizeof p13_in, p13_ev);
     ktpm_zero(p13_exp_cat, 32);
     ktpm_cpy(p13_exp_cat + 32, p13_ev, 32);
@@ -1447,15 +1447,15 @@ void ktpm_run_w1_test(u64 test_mode, const u8 aosu1_hash[32], u64 rel_svn) {
     } else if (test_mode == 204) { /* neg10a_pcr13: PCR 13 matches SHA256(0^32 || SHA256("AOSV21P13"||1||0||aosu1)) */
         ktpm_sess_t hs;
         if (ktpm_start_session(KTPM_SE_HMAC, &hs) != 0) ktpm_test_halt(0, "pcr13_sess");
-        u8 p13_val[32], p12_val[32], p13_in[42], p13_ev[32], p13_cat[64], p13_exp[32];
-        ktpm_cpy(p13_in, "AOSV21P13", 8);
-        p13_in[8] = 1u;
-#if defined(CAPSTONE_PQ_STAGE1) && (CAPSTONE_PQ_STAGE1 != 0)
+        u8 p13_val[32], p12_val[32], p13_in[43], p13_ev[32], p13_cat[64], p13_exp[32];
+        ktpm_cpy(p13_in, "AOSV21P13", 9);
         p13_in[9] = 1u;
+#if defined(CAPSTONE_PQ_STAGE1) && (CAPSTONE_PQ_STAGE1 != 0)
+        p13_in[10] = 1u;
 #else
-        p13_in[9] = 0u;
+        p13_in[10] = 0u;
 #endif
-        ktpm_cpy(p13_in + 10, aosu1_hash, 32);
+        ktpm_cpy(p13_in + 11, aosu1_hash, 32);
         ktpm_sha256(p13_in, sizeof p13_in, p13_ev);
         ktpm_zero(p13_cat, 32);
         ktpm_cpy(p13_cat + 32, p13_ev, 32);
