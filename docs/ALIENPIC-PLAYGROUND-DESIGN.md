@@ -16,48 +16,48 @@ All 6 Alien-compiled modules build with `build/alien --target wasm32-web -O1 --v
 
 - **`alien_touch_vm_dev.wasm`:**
   - **Pure `.aln` Dependencies:** `ext/touch/core/*` (C11->wasm32, `producers` stripped, 0 imports)
-  - **Raw Size:** 114.2 KiB
-  - **Gzip-9 Size:** 52.2 KiB
+  - **Raw Size:** 114.9 KiB
+  - **Gzip-9 Size:** 52.8 KiB
   - **Measured (Node v24 / Bun 1.3.11):** `< 1 ms` hot-reload; `0.31 MiB` initial linear RAM
   - **Loading & Thread:** Eager, main thread (`alien_touch_web.mjs` + `playground_live_host.mjs`)
 - **`alien_touch_compiler.wasm`:**
-  - **Pure `.aln` Dependencies:** `touch.{fe,bc_emit}` (`--verify-ir --wasm-compact --wasm-stack-size 512`, 0 imports)
-  - **Raw Size:** 327.5 KiB
-  - **Gzip-9 Size:** 124.2 KiB
-  - **Measured (Node v24 / Bun 1.3.11):** `13.2 ms` / `17.5 ms` full `alienpic_live.aln` AMBC compile (`1.00 MiB` init RAM)
+  - **Pure `.aln` Dependencies:** `touch.{fe,fe_sexpr,bc_emit,inc_compile}` (direct zero-`f64`/zero-`BigInt` reader, `--verify-ir --wasm-compact --wasm-stack-size 512`, 0 imports)
+  - **Raw Size:** 222.9 KiB
+  - **Gzip-9 Size:** 81.1 KiB
+  - **Measured (Node v24 / Bun 1.3.11):** `10.34 ms` / `12.23 ms` full `alienpic_live.aln` AMBC compile (`1.00 MiB` init RAM)
   - **Loading & Thread:** Eager, main thread (`playground_wasm_rt.mjs`)
 - **`alienpic_backend.wasm`:**
-  - **Pure `.aln` Dependencies:** `web.*` + `db.{store,btree,aql,sql_render,graph,wal}` (`--verify-ir --wasm-compact --wasm-stack-size 512`, 0 imports)
-  - **Raw Size:** 657.0 KiB
-  - **Gzip-9 Size:** 267.5 KiB
-  - **Measured (Node v24 / Bun 1.3.11):** `2.8 ms` / `3.9 ms` AlienQL query; `1.85 ms` / `1.92 ms` SafeHtml SSR `/p/24` (`1.00 MiB` init RAM)
+  - **Pure `.aln` Dependencies:** `web.*` + `db.{store,btree,aql,sql_render,graph,wal}` (`--verify-ir --wasm-compact --wasm-stack-size 512`, HS256-tree-shaken `web.auth`, 0 imports)
+  - **Raw Size:** 519.8 KiB
+  - **Gzip-9 Size:** 192.5 KiB
+  - **Measured (Node v24 / Bun 1.3.11):** `1.17 ms` / `1.39 ms` AlienQL query; `0.65 ms` / `0.74 ms` SafeHtml SSR `/p/24` (`1.00 MiB` init RAM)
   - **Loading & Thread:** Eager, main thread (`playground_wasm_rt.mjs`)
 - **`alien_os.wasm`:**
   - **Pure `.aln` Dependencies:** `examples/alien_os/os_wasm_live.aln` (`--verify-ir --wasm-compact --wasm-stack-size 512`, 0 imports)
-  - **Raw Size:** 331.5 KiB
-  - **Gzip-9 Size:** 125.3 KiB
-  - **Measured (Node v24 / Bun 1.3.11):** `2.67 ms` / `1.99 ms` 10-domain `< 8 KiB` paginated snapshot (`1.00 MiB` init RAM)
+  - **Raw Size:** 278.9 KiB
+  - **Gzip-9 Size:** 106.4 KiB
+  - **Measured (Node v24 / Bun 1.3.11):** `2.34 ms` / `1.94 ms` 10-domain `< 8 KiB` paginated snapshot (`1.00 MiB` init RAM)
   - **Loading & Thread:** Eager, main thread (`playground_os_host.mjs` + `playground_wasm_rt.mjs`)
 - **`alienpic_warehouse.wasm`:**
-  - **Pure `.aln` Dependencies:** `dw.{schema,column,plan,aql,aql_exec_vec,sql_render}` (`--verify-ir --wasm-stack-size 256`, 0 imports)
-  - **Raw Size:** 1.94 MiB
-  - **Gzip-9 Size:** 640.6 KiB
-  - **Measured (Node v24 / Bun 1.3.11):** `78.1 ms` / `88.0 ms` 40K funnel, `724.0 ms` / `690.5 ms` 40K star join, `698.6 ms` / `637.5 ms` 40K CTE + Window
+  - **Pure `.aln` Dependencies:** `dw.{schema,column,format_core,plan,aql,aql_exec_vec,sql_render}` (`--verify-ir --wasm-stack-size 256`, 0 imports)
+  - **Raw Size:** 1.76 MiB
+  - **Gzip-9 Size:** 576.2 KiB
+  - **Measured (Node v24 / Bun 1.3.11):** `10.0 ms` / `11.4 ms` warm 40K funnel (`110.0 ms` / `125.3 ms` cold), `61.3 ms` / `63.8 ms` warm 40K star join (`123.5 ms` / `144.7 ms` cold), `10.5 ms` / `11.8 ms` warm 40K CTE + `:having` + Window (`74.6 ms` / `80.1 ms` cold)
   - **Loading & Thread:** Lazy, **`playground_wh_worker.mjs`** (`playground_wasm_rt.mjs`)
 - **`alienpic_ml.wasm`:**
   - **Pure `.aln` Dependencies:** `ml.{tensor,ops,autograd,nn,optim,recsys_models,math_pure}` (`--verify-ir --wasm-stack-size 256`, 0 imports)
-  - **Raw Size:** 740.2 KiB
-  - **Gzip-9 Size:** 260.8 KiB
-  - **Measured (Node v24 / Bun 1.3.11):** `63.0 ms` / `65.1 ms` 48-row DCNv2 AdamW step; sealed `eng_auc=0.718` vs `0.567`, `vir_auc=0.695` vs `0.503`
+  - **Raw Size:** 701.5 KiB
+  - **Gzip-9 Size:** 250.4 KiB
+  - **Measured (Node v24 / Bun 1.3.11):** `16.66 ms` / `18.70 ms` 48-row DCNv2 AdamW step (shared-memo `ml-eval-pure`); sealed `eng_auc=0.718` vs `0.567`, `vir_auc=0.695` vs `0.503`
   - **Loading & Thread:** Lazy, **`playground_ml_worker.mjs`** (`playground_wasm_rt.mjs`)
 - **`alienpic_llm.wasm`:**
-  - **Pure `.aln` Dependencies:** Pure KV-cached `f32-vec` RoPE SwiGLU + `ml.{bpe,sampling}` (`--verify-ir --wasm-stack-size 256`, 0 imports)
-  - **Raw Size:** 631.3 KiB
-  - **Gzip-9 Size:** 225.6 KiB
-  - **Measured (Node v24 / Bun 1.3.11):** `36.8 tok/s` / `43.8 tok/s` INT8 KV-cached Mini-GPT (`153 KiB` `q8_row` pack, Gate A `1.91e-6`)
+  - **Pure `.aln` Dependencies:** Pure KV-cached `f32-vec` RoPE SwiGLU + `ml.{bpe,sampling}` (zero `ml.tensor`/`ml.nn` import, `--verify-ir --wasm-stack-size 256`, 0 imports)
+  - **Raw Size:** 409.8 KiB
+  - **Gzip-9 Size:** 151.3 KiB
+  - **Measured (Node v24 / Bun 1.3.11):** `598.8 tok/s` / `574.7 tok/s` warm INT8 KV-cached Mini-GPT with RFC 8259 JSON PDA (`6.68 ms` / `6.96 ms` warm, `117.1 ms` / `139.2 ms` cold PDA init; `153 KiB` `q8_row` pack; cross-target Gate A `1.91e-6` via `llm_eval_logits` vs native `ml.nn/minigpt-forward`)
   - **Loading & Thread:** On-demand, **`playground_llm_worker.mjs`** (`playground_wasm_rt.mjs`)
 
-*Transfer-size & real-browser validation note*: All 7 zero-import `.wasm` modules combined total **`4.67 MiB` raw / `1.66 MiB` gz9** (`19.81 MiB` combined initial linear RAM; **`3.31 MiB`** eager cold-boot RAM), plus **`100.1 KiB` gz9** for the minified Web Shell (`index.html`, `playground.css`, consolidated `alien_touch_web.mjs`, `playground_live_host.mjs`, `playground_wasm_rt.mjs`, `playground_share.mjs`, and IDE/OS modules). Eager cold boot (`os` + `vm-dev` + `compiler` + `backend` + Web Shell) is **`685.4 KiB` gz9**. Verified live in real **iPhone 17 Pro / iOS 27.0 Mobile Safari** and Apple WebKit (`390x844` mobile, `1280x860` desktop, and live `#pg1=` shared permalink hydration) with **0 console errors**, **0 CSP/Trusted Types violations**, **0 horizontal overflow**, and **0 HTTP 404s**. Warehouse, ML, LLM, and optional data/model packs load strictly lazily or on demand.
+*Transfer-size & real-browser validation note*: All 7 zero-import `.wasm` modules combined total **`3.96 MiB` raw / `1.38 MiB` gz9** (`19.75 MiB` combined initial linear RAM; **`3.31 MiB`** eager cold-boot RAM), plus **`102.5 KiB` gz9** for the minified Web Shell (`index.html`, `playground.css`, consolidated `alien_touch_web.mjs`, `playground_live_host.mjs`, `playground_wasm_rt.mjs`, `playground_share.mjs`, and IDE/OS modules). Eager cold boot (`os` + `vm-dev` + `compiler` + `backend` + Web Shell) is **`535.3 KiB` gz9**. Verified live in real **iOS 27.0 Mobile Safari** and Apple WebKit (`390x844` mobile, `1280x860` desktop, and live `#pg1=` shared permalink hydration) with **0 console errors**, **0 CSP/Trusted Types violations**, **0 horizontal overflow**, and **0 HTTP 404s**. Warehouse, ML, LLM, and optional data/model packs load strictly lazily or on demand.
 
 ### Feasibility Scope
 - **Included in this build**:

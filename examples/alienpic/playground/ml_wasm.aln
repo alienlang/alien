@@ -457,19 +457,34 @@
               ",\"features\":" (ints-json (modelspec-feat-mask sp) t "") "}")
          out-buf out-cap)))))
 
+;; Collect param tensors in key order for single-pass shared-memo DAG realization.
+(def- collect-param-tensors ((ks (list str)) (ps (map str ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (if (null ks) (reverse acc) (collect-param-tensors (cdr ks) ps (cons (get ps (car ks)) acc))))
+
+;; Rebuild a realized param map from matching keys and realized tensor list.
+(def- rebuild-param-map ((ks (list str)) (ts (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (or (null ks) (null ts)) acc (rebuild-param-map (cdr ks) (cdr ts) (put acc (car ks) (car ts)))))
+
+;; Realize scalar loss and every updated param tensor in ONE shared-memo ml-eval-pure pass (O(V+E)).
+(def- realize-loss-and-params ((loss ten/Tensor) (ps (map str ten/Tensor))) -> (pair f64 (map str ten/Tensor))
+  (let* ((ks (map-keys ps))
+         (ts (collect-param-tensors ks ps nil))
+         (real (ten/ml-eval-pure (cons loss ts)))
+         (lval (car (ten/tensor-to-list (car real)))))
+    (cons lval (rebuild-param-map ks (cdr real) (map)))))
+
 ;; Validate an ALNM1 kind=1 binary pack and return its metadata + tensor count.
 (def ml-validate-pack ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
-    (match (alnm/alnm-decode (ffi-read-str in-ptr in-len))
+    (match (alnm/alnm-decode-recsys (ffi-read-str in-ptr in-len)
+             "ml_validate_pack: expected ALNM1 kind=1 (recsys_bundle)")
       ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
       ((res/Ok pk)
-       (if (not (fx= (alnm/alnmpack-kind pk) (alnm/ALNM-KIND-RECSYS)))
-         (write-out (err-json "ml_validate_pack: expected ALNM1 kind=1 (recsys_bundle)") out-buf out-cap)
-         (write-out
-           (cat "{\"ok\":true,\"kind\":1,\"ntensors\":" (str (len (map-keys (alnm/alnmpack-tensors pk))))
-                ",\"meta\":" (alnm/alnmpack-meta-json pk) "}")
-           out-buf out-cap))))))
+       (write-out
+         (cat "{\"ok\":true,\"kind\":1,\"ntensors\":" (str (len (map-keys (alnm/alnmpack-tensors pk))))
+              ",\"meta\":" (alnm/alnmpack-meta-json pk) "}")
+         out-buf out-cap)))))
 
 ;; Initialize a fresh ALNM1 kind=1 pack from model.aln source + frozen world_priors JSON.
 (def ml-init-pack ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -495,7 +510,7 @@
                     (ts (append (pack-sub-params (map-keys ep) ep "eng." nil)
                                 (pack-sub-params (map-keys vp) vp "vir." nil)))
                     (mjs (make-recsys-meta-json arch xl edims vdims priors-js (modelspec-feat-mask sp)))
-                    (raw (alnm/alnm-encode (alnm/ALNM-KIND-RECSYS) mjs ts)))
+                    (raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) mjs ts)))
                (write-out
                  (cat "{\"ok\":true,\"pack_b64\":" (json/quote-str (crypto/base64-encode raw))
                       ",\"bytes\":" (str (len raw)) "}")
@@ -518,7 +533,7 @@
             (match (crypto/base64-decode pb64)
               ((res/Err e) (write-out (err-json e) out-buf out-cap))
               ((res/Ok raw-pk)
-               (match (alnm/alnm-decode raw-pk)
+               (match (alnm/alnm-decode-recsys raw-pk "ml_train_step: expected ALNM1 kind=1 (recsys_bundle)")
                  ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
                  ((res/Ok pk)
                   (let* ((meta (alnm/alnmpack-meta pk))
@@ -538,18 +553,22 @@
                          (ep0 (extract-sub-params (map-keys ts) ts "eng." 4 (map)))
                          (vp0 (extract-sub-params (map-keys ts) ts "vir." 4 (map)))
                          (evg (ag/value-and-grad (lambda (p) (bce-loss (eng-forward arch xl edims p x) ye)) ep0))
-                         (eloss (car (ten/tensor-to-list (car evg))))
-                         (ep1 (if (equal opt-name "sgd")
-                                (car (opt/sgd-step ep0 (cdr evg) (opt/sgd-init ep0) lr 0.0 0.0001))
-                                (car (opt/adamw-step ep0 (cdr evg) (opt/adamw-init ep0) lr 0.9 0.999 1e-8 0.001))))
+                         (ep1-lazy (if (equal opt-name "sgd")
+                                     (car (opt/sgd-step ep0 (cdr evg) (opt/sgd-init ep0) lr 0.0 0.0001))
+                                     (car (opt/adamw-step ep0 (cdr evg) (opt/adamw-init ep0) lr 0.9 0.999 1e-8 0.001))))
+                         (ep-real (realize-loss-and-params (car evg) ep1-lazy))
+                         (eloss (car ep-real))
+                         (ep1 (cdr ep-real))
                          (vvg (ag/value-and-grad (lambda (p) (bce-loss (vir-forward vdims p x) yv)) vp0))
-                         (vloss (car (ten/tensor-to-list (car vvg))))
-                         (vp1 (if (equal opt-name "sgd")
-                                (car (opt/sgd-step vp0 (cdr vvg) (opt/sgd-init vp0) lr 0.0 0.0001))
-                                (car (opt/adamw-step vp0 (cdr vvg) (opt/adamw-init vp0) lr 0.9 0.999 1e-8 0.001))))
+                         (vp1-lazy (if (equal opt-name "sgd")
+                                     (car (opt/sgd-step vp0 (cdr vvg) (opt/sgd-init vp0) lr 0.0 0.0001))
+                                     (car (opt/adamw-step vp0 (cdr vvg) (opt/adamw-init vp0) lr 0.9 0.999 1e-8 0.001))))
+                         (vp-real (realize-loss-and-params (car vvg) vp1-lazy))
+                         (vloss (car vp-real))
+                         (vp1 (cdr vp-real))
                          (new-ts (append (pack-sub-params (map-keys ep1) ep1 "eng." nil)
                                          (pack-sub-params (map-keys vp1) vp1 "vir." nil)))
-                         (out-raw (alnm/alnm-encode (alnm/ALNM-KIND-RECSYS) (alnm/alnmpack-meta-json pk) new-ts)))
+                         (out-raw (alnm/alnm-encode-f32 (alnm/ALNM-KIND-RECSYS) (alnm/alnmpack-meta-json pk) new-ts)))
                     (write-out
                       (cat "{\"ok\":true,\"eng_loss\":" (str eloss)
                            ",\"vir_loss\":" (str vloss)
@@ -571,7 +590,7 @@
             (match (crypto/base64-decode pb64)
               ((res/Err e) (write-out (err-json e) out-buf out-cap))
               ((res/Ok raw-pk)
-               (match (alnm/alnm-decode raw-pk)
+               (match (alnm/alnm-decode-recsys raw-pk "ml_eval_split: expected ALNM1 kind=1 (recsys_bundle)")
                  ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
                  ((res/Ok pk)
                   (let* ((meta (alnm/alnmpack-meta pk))
@@ -588,8 +607,10 @@
                          (x (ten/tensor-from-f32-list (list n 8) (at xy 0)))
                          (ep (extract-sub-params (map-keys ts) ts "eng." 4 (map)))
                          (vp (extract-sub-params (map-keys ts) ts "vir." 4 (map)))
-                         (epreds (ten/tensor-to-list (ops/t-sigmoid (eng-forward arch xl edims ep x))))
-                         (vpreds-all (ten/tensor-to-list (ops/t-sigmoid (vir-forward vdims vp x))))
+                         (both (ten/ml-eval-pure (list (ops/t-sigmoid (eng-forward arch xl edims ep x))
+                                                       (ops/t-sigmoid (vir-forward vdims vp x)))))
+                         (epreds (ten/tensor-to-list (car both)))
+                         (vpreds-all (ten/tensor-to-list (car (cdr both))))
                          (vpreds (take-col2 vpreds-all 0 nil))
                          (spreds (take-col2 vpreds-all 1 nil))
                          (yl-eng (at xy 1))
@@ -634,7 +655,7 @@
             (match (crypto/base64-decode pb64)
               ((res/Err e) (write-out (err-json e) out-buf out-cap))
               ((res/Ok raw-pk)
-               (match (alnm/alnm-decode raw-pk)
+               (match (alnm/alnm-decode-recsys raw-pk "ml_score_online: expected ALNM1 kind=1 (recsys_bundle)")
                  ((res/Err msg) (write-out (err-json msg) out-buf out-cap))
                  ((res/Ok pk)
                   (let* ((meta (alnm/alnmpack-meta pk))
