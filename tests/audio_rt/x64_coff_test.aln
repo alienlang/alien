@@ -241,78 +241,75 @@
     (match (ex64/emit-x64-coff p)
       ((res/Err _) nil)
       ((res/Ok bs)
-        (match (cd/decode-x64-coff bs)
-          ((res/Err _) nil)
-          ((res/Ok obj)
-            (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
-                   (sy-proc (find-sym (cd/coffdecobj-syms obj) (cat pfx "_process")))
-                   (sy-ps (find-sym (cd/coffdecobj-syms obj) (cat pfx "_param_set")))
-                   (pr-proc (if (null sy-proc) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-proc))))
-                   (pr-ps (if (null sy-ps) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-ps)))))
-              (if (or (null pr-proc) (null pr-ps))
-                nil
-                (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-proc) (cd/coffpdatarec-end pr-proc) (dec/MODE-DIRECT))
-                  ((res/Err _) nil)
-                  ((res/Ok ins-proc)
-                    (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-ps) (cd/coffpdatarec-end pr-ps) (dec/MODE-DIRECT))
-                      ((res/Err _) nil)
-                      ((res/Ok ins-ps)
-                        (let* (
-                               ;; M1a: Clobbered xmm6 in prologue (`vmovdqa [rsp+64], xmm6` -> change reg field to xmm7: ModRM 0x74 -> 0x7C)
-                               (i-x6-sv (nth 9 ins-proc))
-                               (m-x6-pro (patch-text bs obj (fx+ (dec/decinsn-off i-x6-sv) 3) (mk-bs (list 124) (strbuf-new 1))))
-                               (ok-m1a (must-reject p m-x6-pro))
-                               ;; M1b: Clobbered xmm6 in epilogue (`vmovdqa xmm6, [rsp+64]` -> ModRM 0x74 -> 0x7C)
-                               (ri-p (find-first-ret ins-proc 0))
-                               (i-x6-rs (nth (fx- ri-p 21) ins-proc))
-                               (m-x6-epi (patch-text bs obj (fx+ (dec/decinsn-off i-x6-rs) 3) (mk-bs (list 124) (strbuf-new 1))))
-                               (ok-m1b (must-reject p m-x6-epi))
-                               ;; M2a: Missing `rdi` save in prologue (`mov [rsp+8], rdi` -> overwrite `rdi` ModRM 0x7C with `rax` 0x44)
-                               (i-rdi-sv (nth 3 ins-proc))
-                               (m-rdi (patch-text bs obj (fx+ (dec/decinsn-off i-rdi-sv) 2) (mk-bs (list 68) (strbuf-new 1))))
-                               (ok-m2a (must-reject p m-rdi))
-                               ;; M2b: Missing `rsi` restore in epilogue (`mov rsi, [rsp+16]` -> ModRM 0x74 -> 0x44 `rax`)
-                               (i-rsi-rs (nth (fx- ri-p 7) ins-proc))
-                               (m-rsi (patch-text bs obj (fx+ (dec/decinsn-off i-rsi-rs) 2) (mk-bs (list 68) (strbuf-new 1))))
-                               (ok-m2b (must-reject p m-rsi))
-                               ;; M3: `_param_set` reading `xmm0` instead of `xmm2` (`vmovaps xmm0, xmm2` -> `vmovaps xmm0, xmm0`: ModRM 0xC2 -> 0xC0)
-                               (i-ps-vmov (nth 27 ins-ps))
-                               (m-ps-x0 (patch-text bs obj (fx+ (dec/decinsn-off i-ps-vmov) 3) (mk-bs (list 192) (strbuf-new 1))))
-                               (ok-m3 (must-reject p m-ps-x0))
-                               ;; M4: `UWOP_PUSH_NONVOL (0)` for mov-saved GPR in `.xdata` (first GPR op after 10 XMM ops = byte 4 + 40 + 1)
-                               (xoff-p (cd/coffpdatarec-unwind-off pr-proc))
-                               (m-uw-push (patch-xdata bs obj (fx+ xoff-p 45) (mk-bs (list 240) (strbuf-new 1)))) ;; r15 + op=0 (PUSH_NONVOL)
-                               (ok-m4 (must-reject p m-uw-push))
-                               ;; M5a: ELF `-4` double-bias in-section disp32 on `REL32`
-                               (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
-                               (ok-m5a (if (null r4) nil
-                                         (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -4)))))
-                               ;; M5b: ELF `-5` double-bias in-section disp32 on `REL32_1` (check on W3 synth64 or gain_mix if present)
-                               (ok-m5b (t-mutant-rel32-1 p2))
-                               ;; M6: `frame_sz >= 4096` (`sub rsp, imm32` at `insns[1]` -> patch imm32 at `+3` to `4096`!)
-                               (i-sub (nth 1 ins-proc))
-                               (m-f4096 (patch-text bs obj (fx+ (dec/decinsn-off i-sub) 3) (pack-u32 4096)))
-                               (ok-m6 (must-reject p m-f4096))
-                               ;; M7: `UNW_FLAG_EHANDLER` (`Version=1 | Flags=1 -> 0x09`) in `.xdata`
-                               (m-eh (patch-xdata bs obj xoff-p (mk-bs (list 9) (strbuf-new 1))))
-                               (ok-m7 (must-reject p m-eh))
-                               ;; M8: Writable+executable `.text` section header Characteristics (`off = 20 + 36 = 56`, OR `0x80000000`)
-                               (m-wx (patch-bytes bs 59 (mk-bs (list 224) (strbuf-new 1))))
-                               (ok-m8 (must-reject p m-wx))
-                               ;; M9..M12: Forged [r12]/[rax] writes, unguarded div/idiv, stray back-edges, vucomis* EFLAGS clobber
-                               (h-err (t-hardening-mutants p bs obj ins-proc ri-p))
-                               (ok-hard (equal h-err ""))
-                               ;; M13..M17: Swapped section headers, non-zero .text sym Value, RIP-relative .rdata write,
-                               ;; non-proc _bank_set/[rax] write, and jmp-barrier vucomis* EFLAGS bypass
-                               (s-err (t-extra-mutants p bs obj ins-proc))
-                               (ok-extra (equal s-err "")))
-                          (cond
-                            ((not ok-hard)
-                             (error (cat "hardening mutant failed: " h-err)))
-                            ((not ok-extra)
-                             (error (cat "extra mutant failed: " s-err)))
-                            (t
-                             (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8 ok-hard ok-extra))))))))))))))))
+       (match (cd/decode-x64-coff bs)
+         ((res/Err _) nil)
+         ((res/Ok obj)
+          (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                 (sy-proc (find-sym (cd/coffdecobj-syms obj) (cat pfx "_process")))
+                 (sy-ps (find-sym (cd/coffdecobj-syms obj) (cat pfx "_param_set")))
+                 (pr-proc (if (null sy-proc) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-proc))))
+                 (pr-ps (if (null sy-ps) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-ps)))))
+            (if (or (null pr-proc) (null pr-ps)) nil
+              (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-proc) (cd/coffpdatarec-end pr-proc) (dec/MODE-DIRECT))
+                ((res/Err _) nil)
+                ((res/Ok ins-proc)
+                 (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-ps) (cd/coffpdatarec-end pr-ps) (dec/MODE-DIRECT))
+                   ((res/Err _) nil)
+                   ((res/Ok ins-ps)
+                    (let* (;; M1a: Clobbered xmm6 in prologue (`vmovdqa [rsp+64], xmm6` -> change reg field to xmm7: ModRM 0x74 -> 0x7C)
+                           (i-x6-sv (nth 9 ins-proc))
+                           (m-x6-pro (patch-text bs obj (fx+ (dec/decinsn-off i-x6-sv) 3) (mk-bs (list 124) (strbuf-new 1))))
+                           (ok-m1a (must-reject p m-x6-pro))
+                           ;; M1b: Clobbered xmm6 in epilogue (`vmovdqa xmm6, [rsp+64]` -> ModRM 0x74 -> 0x7C)
+                           (ri-p (find-first-ret ins-proc 0))
+                           (i-x6-rs (nth (fx- ri-p 21) ins-proc))
+                           (m-x6-epi (patch-text bs obj (fx+ (dec/decinsn-off i-x6-rs) 3) (mk-bs (list 124) (strbuf-new 1))))
+                           (ok-m1b (must-reject p m-x6-epi))
+                           ;; M2a: Missing `rdi` save in prologue (`mov [rsp+8], rdi` -> overwrite `rdi` ModRM 0x7C with `rax` 0x44)
+                           (i-rdi-sv (nth 3 ins-proc))
+                           (m-rdi (patch-text bs obj (fx+ (dec/decinsn-off i-rdi-sv) 2) (mk-bs (list 68) (strbuf-new 1))))
+                           (ok-m2a (must-reject p m-rdi))
+                           ;; M2b: Missing `rsi` restore in epilogue (`mov rsi, [rsp+16]` -> ModRM 0x74 -> 0x44 `rax`)
+                           (i-rsi-rs (nth (fx- ri-p 7) ins-proc))
+                           (m-rsi (patch-text bs obj (fx+ (dec/decinsn-off i-rsi-rs) 2) (mk-bs (list 68) (strbuf-new 1))))
+                           (ok-m2b (must-reject p m-rsi))
+                           ;; M3: `_param_set` reading `xmm0` instead of `xmm2` (`vmovaps xmm0, xmm2` -> `vmovaps xmm0, xmm0`: ModRM 0xC2 -> 0xC0)
+                           (i-ps-vmov (nth 27 ins-ps))
+                           (m-ps-x0 (patch-text bs obj (fx+ (dec/decinsn-off i-ps-vmov) 3) (mk-bs (list 192) (strbuf-new 1))))
+                           (ok-m3 (must-reject p m-ps-x0))
+                           ;; M4: `UWOP_PUSH_NONVOL (0)` for mov-saved GPR in `.xdata` (first GPR op after 10 XMM ops = byte 4 + 40 + 1)
+                           (xoff-p (cd/coffpdatarec-unwind-off pr-proc))
+                           (m-uw-push (patch-xdata bs obj (fx+ xoff-p 45) (mk-bs (list 240) (strbuf-new 1)))) ;; r15 + op=0 (PUSH_NONVOL)
+                           (ok-m4 (must-reject p m-uw-push))
+                           ;; M5a: ELF `-4` double-bias in-section disp32 on `REL32`
+                           (r4 (find-rel-type (cd/coffdecobj-text-rels obj) 4))
+                           (ok-m5a (if (null r4) nil
+                                     (must-reject p (patch-text bs obj (cd/coffdecrel-vaddr r4) (pack-u32 -4)))))
+                           ;; M5b: ELF `-5` double-bias in-section disp32 on `REL32_1` (check on W3 synth64 or gain_mix if present)
+                           (ok-m5b (t-mutant-rel32-1 p2))
+                           ;; M6: `frame_sz >= 4096` (`sub rsp, imm32` at `insns[1]` -> patch imm32 at `+3` to `4096`!)
+                           (i-sub (nth 1 ins-proc))
+                           (m-f4096 (patch-text bs obj (fx+ (dec/decinsn-off i-sub) 3) (pack-u32 4096)))
+                           (ok-m6 (must-reject p m-f4096))
+                           ;; M7: `UNW_FLAG_EHANDLER` (`Version=1 | Flags=1 -> 0x09`) in `.xdata`
+                           (m-eh (patch-xdata bs obj xoff-p (mk-bs (list 9) (strbuf-new 1))))
+                           (ok-m7 (must-reject p m-eh))
+                           ;; M8: Writable+executable `.text` section header Characteristics (`off = 20 + 36 = 56`, OR `0x80000000`)
+                           (m-wx (patch-bytes bs 59 (mk-bs (list 224) (strbuf-new 1))))
+                           (ok-m8 (must-reject p m-wx))
+                           ;; M9..M12: Forged [r12]/[rax] writes, unguarded div/idiv, stray back-edges, vucomis* EFLAGS clobber
+                           (h-err (t-hardening-mutants p bs obj ins-proc ri-p))
+                           ;; M13a..M13e: Non-`_process` slab-ptr provenance (add reg, OOB disp, SIB [rbx], CFG join) & vucomi branch-target gap
+                           (np-err (t-nonproc-hardening-mutants p bs obj ins-proc))
+                           (ok-hard (and (equal h-err "") (equal np-err "")))
+                           ;; M13..M17: Swapped section headers, non-zero .text sym Value, RIP-relative .rdata write,
+                           ;; non-proc _bank_set/[rax] write, and jmp-barrier vucomis* EFLAGS bypass
+                           (s-err (t-extra-mutants p bs obj ins-proc))
+                           (ok-extra (equal s-err "")))
+                      (cond
+                        ((not ok-hard) (error (cat "hardening mutant failed: " (cat h-err np-err))))
+                        ((not ok-extra) (error (cat "extra mutant failed: " s-err)))
+                        (t (and ok-m1a ok-m1b ok-m2a ok-m2b ok-m3 ok-m4 ok-m5a ok-m5b ok-m6 ok-m7 ok-m8 ok-hard ok-extra)))))))))))))))
 
 ;; Find first instruction matching `pred` in `insns` starting at index `i`.
 (def- find-insn-idx ((insns (list dec/DecInsn)) (i i64) (pred (fn (dec/DecInsn) bool))) -> i64
@@ -499,6 +496,59 @@
       ((not ok-m16) "M16")
       ((not ok-m17) "M17")
       (t ""))))
+
+;; Find first index in `[i, lim)` with a clean forward non-RIP/non-ret span of at least `need` bytes.
+(def- find-clean-span-idx ((insns (list dec/DecInsn)) (i i64) (lim i64) (need i64)) -> i64
+  (cond ((fx>= i lim) -1)
+        ((fx>= (fwd-clean-bytes insns i lim need 0) need) i)
+        (t (find-clean-span-idx insns (fx+ i 1) lim need))))
+
+;; Test M3 auditor-hardening negative mutants (Holes A-D):
+;; M13a: `lea rcx,[rbx+264]; add rcx,rax; mov [rcx],eax` unbounded add slab provenance leak
+;; M13b: `lea rcx,[rbx+264]; mov [rcx+0x100000],eax` out-of-bounds slab-pointer displacement
+;; M13c: `mov [rbx+rax*4+264],eax` indexed SIB store through `[rbx]` in non-`_process`
+;; M13d: branch target landing strictly between `vucomiss` and `jp` in `_process`
+;; M13e: CFG join point skipping `lea rcx,[rbx+264]` into `mov [rcx],eax` in non-`_process`
+(def- t-nonproc-hardening-mutants ((p sc/Program) (bs str) (obj cd/CoffDecObj)
+                                   (ins-proc (list dec/DecInsn))) -> str
+  (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+         (sy-rp (find-sym (cd/coffdecobj-syms obj) (cat pfx "_ring_push_n")))
+         (pr-rp (if (null sy-rp) nil (find-pdata (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val sy-rp)))))
+    (if (null pr-rp) "M13-no-rp"
+      (match (dec/decode-span (cd/coffdecobj-text obj) (cd/coffpdatarec-begin pr-rp) (cd/coffpdatarec-end pr-rp) (dec/MODE-DIRECT))
+        ((res/Err _) "M13-dec-rp")
+        ((res/Ok ins-rp)
+         (let* ((lim-rp (fx- (len ins-rp) 12))
+                (i-rp (find-clean-span-idx ins-rp 15 lim-rp 16))
+                (lim-pr (fx- (len ins-proc) 21))
+                (i-pr (find-clean-span-idx ins-proc 32 lim-pr 16)))
+           (if (or (fx< i-rp 0) (fx< i-pr 0)) "M13-no-span"
+             (let* ((off-rp (dec/decinsn-off (nth i-rp ins-rp)))
+                    (len-rp (fwd-clean-bytes ins-rp i-rp lim-rp 16 0))
+                    (off-pr (dec/decinsn-off (nth i-pr ins-proc)))
+                    (len-pr (fwd-clean-bytes ins-proc i-pr lim-pr 16 0))
+                    ;; M13a: lea rcx,[rbx+264] (48 8D 8B 08 01 00 00); add rcx,rax (48 01 C1); mov [rcx],eax (89 01)
+                    (p13a (pad-nops (list 72 141 139 8 1 0 0 72 1 193 137 1) len-rp))
+                    (ok-a (must-reject-with p (patch-text bs obj off-rp p13a) "unauthorized base-reg store"))
+                    ;; M13b: lea rcx,[rbx+264]; mov [rcx+0x100000],eax (89 81 00 00 10 00)
+                    (p13b (pad-nops (list 72 141 139 8 1 0 0 137 129 0 0 16 0) len-rp))
+                    (ok-b (must-reject-with p (patch-text bs obj off-rp p13b) "out-of-bounds slab-pointer store"))
+                    ;; M13c: mov [rbx+rax*4+264],eax (89 84 83 08 01 00 00)
+                    (p13c (pad-nops (list 137 132 131 8 1 0 0) len-rp))
+                    (ok-c (must-reject-with p (patch-text bs obj off-rp p13c) "forbidden indexed SIB [rbx] store"))
+                    ;; M13d: jmp +4 (E9 04 00 00 00); vucomiss xmm0,xmm0 (C5 F8 2E C0); nop (90); jp +0 (0F 8A 00 00 00 00)
+                    (p13d (pad-nops (list 233 4 0 0 0 197 248 46 192 144 15 138 0 0 0 0) len-pr))
+                    (ok-d (must-reject-with p (patch-text bs obj off-pr p13d) "vucomis* parity branch EFLAGS clobbered"))
+                    ;; M13e: je +7 (0F 84 07 00 00 00); lea rcx,[rbx+264] (48 8D 8B 08 01 00 00); mov [rcx],eax (89 01)
+                    (p13e (pad-nops (list 15 132 7 0 0 0 72 141 139 8 1 0 0 137 1) len-rp))
+                    (ok-e (must-reject-with p (patch-text bs obj off-rp p13e) "unauthorized base-reg store")))
+               (cond
+                 ((not ok-a) "M13a")
+                 ((not ok-b) "M13b")
+                 ((not ok-c) "M13c")
+                 ((not ok-d) "M13d")
+                 ((not ok-e) "M13e")
+                 (t ""))))))))))
 
 ;; Helper for M5b: test ELF `-5` double-bias on a `REL32_1` relocation (or verify `-4` on W3 if zero `REL32_1` emitted).
 (def- t-mutant-rel32-1 ((p sc/Program)) -> bool
