@@ -167,25 +167,39 @@
   (def- clip ((s str)) -> str
     (if (fx> (len s) 128) (cat (sub s 0 128) "...") s))
 
-  ;; Indexes the subschema v at loc whose parent base is base.
-  (def- ix-walk ((ix Idx) (v jp/JVal) (loc str) (base str) (depth i64)) -> (res/Result Idx str)
-    (cond
-      ((fx> depth 512) (res/Err "jsonschema: schema nesting exceeds 512 levels"))
-      (t
-       (match v
-         ((jp/JObj m) (ix-obj ix m loc base depth))
-         (_ (res/Ok (idx-with-bases ix (put (idx-bases ix) loc base))))))))
+  ;; Worklist item for iterative DFS indexing so deep schemas up to 512 levels use O(1) call stack.
+  (struct IxTask (v jp/JVal) (loc str) (base str) (depth i64))
 
-  ;; Indexes an object schema: $id (ignored beside a Draft-07 $ref), anchors, then its subschemas.
-  (def- ix-obj ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64)) -> (res/Result Idx str)
+  ;; Prepends reversed list acc onto tail without allocating extra frames.
+  (def- (rev-onto-list a) ((acc (list a)) (tail (list a))) -> (list a)
+    (if (null acc) tail (rev-onto-list (cdr acc) (cons (car acc) tail))))
+
+  ;; Indexes all queued subschemas iteratively in DFS pre-order.
+  (def- ix-loop ((ix Idx) (tasks (list IxTask))) -> (res/Result Idx str)
+    (if (null tasks)
+      (res/Ok ix)
+      (let* ((t0 (car tasks))
+             (rest (cdr tasks))
+             (depth (ixtask-depth t0))
+             (loc (ixtask-loc t0))
+             (base (ixtask-base t0)))
+        (if (fx> depth 512)
+          (res/Err "jsonschema: schema nesting exceeds 512 levels")
+          (match (ixtask-v t0)
+            ((jp/JObj m) (ix-obj ix m loc base depth rest))
+            (_ (ix-loop (idx-with-bases ix (put (idx-bases ix) loc base)) rest)))))))
+
+  ;; Indexes an object schema: $id (ignored beside a Draft-07 $ref), anchors, then queues its subschemas.
+  (def- ix-obj ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64) (rest (list IxTask)))
+               -> (res/Result Idx str)
     (let* ((d7 (fx= (idx-draft ix) 7))
            (idv (if (and d7 (has m "$ref")) nil (str-mem m "$id"))))
       (cond
-        ((null idv) (ix-anchors ix m loc base depth))
+        ((null idv) (ix-anchors ix m loc base depth rest))
         ((and (fx> (len idv) 0) (fx= (byte idv 0) 35))
          (if (and d7 (fx> (len idv) 1))
-           (ix-anchors (idx-with-anch ix (put (idx-anch ix) (cat base idv) loc)) m loc base depth)
-           (ix-anchors ix m loc base depth)))
+           (ix-anchors (idx-with-anch ix (put (idx-anch ix) (cat base idv) loc)) m loc base depth rest)
+           (ix-anchors ix m loc base depth rest)))
         (t
          (match (resolve-uri base idv)
            ((res/Err e) (res/Err e))
@@ -196,10 +210,11 @@
                    (ix2 (if (and d7 (fx> (len frag) 1) (not (fx= (byte frag 1) 47)))
                           (idx-with-anch ix1 (put (idx-anch ix1) (cat nb frag) loc))
                           ix1)))
-              (ix-anchors ix2 m loc nb depth))))))))
+              (ix-anchors ix2 m loc nb depth rest))))))))
 
-  ;; Records the base of loc, its 2020-12 $anchor and $dynamicAnchor, then indexes the children.
-  (def- ix-anchors ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64)) -> (res/Result Idx str)
+  ;; Records the base of loc, its 2020-12 $anchor and $dynamicAnchor, then queues child subschemas in DFS order.
+  (def- ix-anchors ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64) (rest (list IxTask)))
+                   -> (res/Result Idx str)
     (let* ((ix1 (idx-with-bases ix (put (idx-bases ix) loc base)))
            (d20 (fx= (idx-draft ix) 2020))
            (a (if d20 (str-mem m "$anchor") nil))
@@ -208,54 +223,50 @@
            (ix3 (if (null da)
                   ix2
                   (idx-with-dyn (idx-with-anch ix2 (put (idx-anch ix2) (cat base "#" da) loc))
-                                (put (idx-dyn ix2) (cat base "#" da) loc)))))
-      (ix-kids ix3 m (kid-kws) loc base depth)))
+                                (put (idx-dyn ix2) (cat base "#" da) loc))))
+           (kids (ix-kids m (kid-kws) loc base depth nil)))
+      (ix-loop ix3 (rev-onto-list kids rest))))
 
-  ;; Indexes the subschemas held by the keywords kws of m.
-  (def- ix-kids ((ix Idx) (m (map str jp/JVal)) (kws (list (pair str i64))) (loc str) (base str) (depth i64))
-    -> (res/Result Idx str)
+  ;; Collects child IxTasks (newest first) for the keywords kws of m.
+  (def- ix-kids ((m (map str jp/JVal)) (kws (list (pair str i64))) (loc str) (base str) (depth i64) (acc (list IxTask)))
+                -> (list IxTask)
     (if (null kws)
-      (res/Ok ix)
+      acc
       (let ((k (car (car kws))))
         (if (not (has m k))
-          (ix-kids ix m (cdr kws) loc base depth)
-          (match (ix-kid ix (get m k) (cdr (car kws)) (loc-child loc k) base depth)
-            ((res/Err e) (res/Err e))
-            ((res/Ok ix2) (ix-kids ix2 m (cdr kws) loc base depth)))))))
+          (ix-kids m (cdr kws) loc base depth acc)
+          (ix-kids m (cdr kws) loc base depth (ix-kid (get m k) (cdr (car kws)) (loc-child loc k) base depth acc))))))
 
-  ;; Indexes one keyword value of the given shape.
-  (def- ix-kid ((ix Idx) (v jp/JVal) (kind i64) (loc str) (base str) (depth i64)) -> (res/Result Idx str)
+  ;; Collects child IxTasks for one keyword value of the given shape.
+  (def- ix-kid ((v jp/JVal) (kind i64) (loc str) (base str) (depth i64) (acc (list IxTask))) -> (list IxTask)
     (cond
-      ((fx= kind 0) (ix-walk ix v loc base (fx+ depth 1)))
+      ((fx= kind 0) (cons (make-ixtask v loc base (fx+ depth 1)) acc))
       ((fx= kind 1)
        (match v
-         ((jp/JObj mm) (ix-map ix mm (map-keys mm) loc base depth))
-         (_ (res/Ok ix))))
+         ((jp/JObj mm) (ix-map mm (map-keys mm) loc base depth acc))
+         (_ acc)))
       (t
        (match v
-         ((jp/JArr xs) (ix-arr ix xs 0 loc base depth))
-         (_ (if (fx= kind 3) (ix-walk ix v loc base (fx+ depth 1)) (res/Ok ix)))))))
+         ((jp/JArr xs) (ix-arr xs 0 loc base depth acc))
+         (_ (if (fx= kind 3) (cons (make-ixtask v loc base (fx+ depth 1)) acc) acc))))))
 
-  ;; Indexes every member value of an object of schemas.
-  (def- ix-map ((ix Idx) (mm (map str jp/JVal)) (ks (list str)) (loc str) (base str) (depth i64)) -> (res/Result Idx str)
+  ;; Collects child IxTasks for every member value of an object of schemas.
+  (def- ix-map ((mm (map str jp/JVal)) (ks (list str)) (loc str) (base str) (depth i64) (acc (list IxTask)))
+               -> (list IxTask)
     (if (null ks)
-      (res/Ok ix)
-      (match (ix-walk ix (get mm (car ks)) (loc-child loc (car ks)) base (fx+ depth 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok ix2) (ix-map ix2 mm (cdr ks) loc base depth)))))
+      acc
+      (ix-map mm (cdr ks) loc base depth (cons (make-ixtask (get mm (car ks)) (loc-child loc (car ks)) base (fx+ depth 1)) acc))))
 
-  ;; Indexes every element of an array of schemas.
-  (def- ix-arr ((ix Idx) (xs (vec jp/JVal)) (i i64) (loc str) (base str) (depth i64)) -> (res/Result Idx str)
+  ;; Collects child IxTasks for every element of an array of schemas.
+  (def- ix-arr ((xs (vec jp/JVal)) (i i64) (loc str) (base str) (depth i64) (acc (list IxTask))) -> (list IxTask)
     (if (fx>= i (len xs))
-      (res/Ok ix)
-      (match (ix-walk ix (at xs i) (loc-index loc i) base (fx+ depth 1))
-        ((res/Err e) (res/Err e))
-        ((res/Ok ix2) (ix-arr ix2 xs (fx+ i 1) loc base depth)))))
+      acc
+      (ix-arr xs (fx+ i 1) loc base depth (cons (make-ixtask (at xs i) (loc-index loc i) base (fx+ depth 1)) acc))))
 
   ;; Indexes document d (retrieval URI base), registering its root as a resource under that URI.
   (def- ix-doc ((ix Idx) (doc jp/JVal) (d i64) (base str)) -> (res/Result Idx str)
     (let ((root (loc-key d "")))
-      (ix-walk (idx-with-res ix (put (idx-res ix) base root)) doc root base 0)))
+      (ix-loop (idx-with-res ix (put (idx-res ix) base root)) (list (make-ixtask doc root base 0)))))
 
   ;; Indexes the extra documents (index 1 on).
   (def- ix-extra ((ix Idx) (rs (list (pair str jp/JVal))) (d i64)) -> (res/Result Idx str)
@@ -269,19 +280,22 @@
   ;; Compile state
   ;; ---------------------------------------------------------------------------
 
-  ;; Compiler state: documents and their display prefixes, the index, location ids, compiled nodes, references still
-  ;; to compile (location . base), the next id, dialect, format assertion, node cap, pattern cache, whether any
-  ;; $dynamicRef was compiled and the DFA table bytes still available to patterns (4 MiB per schema).
+  ;; Worklist item for iterative DFS subschema compilation so deep schemas up to 512 levels use O(1) call stack.
+  (struct CompTask (v jp/JVal) (loc str) (base str) (via str) (depth i64))
+
+  ;; Compiler state: documents and their display prefixes, the index, location ids, compiled nodes, inline child
+  ;; worklist (DFS order), references still to compile (location . base), the next id, dialect, format assertion,
+  ;; node cap, pattern cache, whether any $dynamicRef was compiled and the DFA table bytes still available (4 MiB).
   (struct CSt (docs (vec jp/JVal)) (names (vec str)) (ix Idx) (ids (map str i64)) (nodes (map i64 Node))
-    (pend (list (pair str str))) (next i64) (draft i64) (fmt bool) (maxn i64) (rxc (map str pd/Pat)) (dynref bool)
-    (dfab i64))
+    (sub (list CompTask)) (pend (list (pair str str))) (next i64) (draft i64) (fmt bool) (maxn i64)
+    (rxc (map str pd/Pat)) (dynref bool) (dfab i64))
 
   ;; Keyword-compile context: the schema object, its location, base and nesting depth.
   (struct Cx (m (map str jp/JVal)) (loc str) (base str) (depth i64))
 
-  ;; Keywords compiled so far (newest first per group) and the compiler state.
+  ;; Keywords compiled so far (newest first per group), queued inline child tasks (newest first), and compiler state.
   (struct Acc (any (list Check)) (nums (list Check)) (strs (list Check)) (arrs (list Check)) (objs (list Check))
-    (post (list Check)) (st CSt))
+    (post (list Check)) (kids (list CompTask)) (st CSt))
 
   ;; Display path of a location: the pointer for the root document, "URI#pointer" for extra documents.
   (def- display ((st CSt) (loc str)) -> str
@@ -308,9 +322,8 @@
           ((res/Ok v) (res/Ok v))
           ((res/Err _) (res/Err (cat "jsonschema: reference target " (clip (display st loc)) " does not exist")))))))
 
-  ;; Compiles the subschema v at loc (base unless the index recorded one), returning its node id. A location already
-  ;; compiled is reused, so references and shared positions never compile twice.
-  (def- cnode ((st CSt) (v jp/JVal) (loc str) (base0 str) (via str) (depth i64)) -> (res/Result (pair i64 CSt) str)
+  ;; Compiles one subschema node without recursing into children, prepending its child tasks onto cst-sub.
+  (def- cnode-one ((st CSt) (v jp/JVal) (loc str) (base0 str) (via str) (depth i64)) -> (res/Result (pair i64 CSt) str)
     (match (alloc st loc)
       ((res/Err e) (res/Err e))
       ((res/Ok r)
@@ -328,8 +341,31 @@
                 ((jp/JObj m)
                  (match (cobj s1 m loc base depth)
                    ((res/Err e) (res/Err e))
-                   ((res/Ok a) (res/Ok (cons id (put-node (acc-st a) id (acc-node a (display s1 loc) via base)))))))
+                   ((res/Ok a)
+                    (let* ((s2 (put-node (acc-st a) id (acc-node a (display s1 loc) via base)))
+                           (s3 (cst-with-sub s2 (rev-onto-list (acc-kids a) (cst-sub s2)))))
+                      (res/Ok (cons id s3))))))
                 (_ (res/Err (cat "jsonschema: " (clip (display s1 loc)) ": a schema must be an object or a boolean")))))))))))
+
+  ;; Iteratively drains queued inline child subschemas in DFS pre-order using O(1) call stack.
+  (def- drain-sub ((st CSt)) -> (res/Result CSt str)
+    (let ((qs (cst-sub st)))
+      (if (null qs)
+        (res/Ok st)
+        (let ((t0 (car qs))
+              (s1 (cst-with-sub st (cdr qs))))
+          (match (cnode-one s1 (comptask-v t0) (comptask-loc t0) (comptask-base t0) (comptask-via t0) (comptask-depth t0))
+            ((res/Err e) (res/Err e))
+            ((res/Ok r) (drain-sub (cdr r))))))))
+
+  ;; Compiles the subschema v at loc and all of its inline descendants iteratively, returning its node id.
+  (def- cnode ((st CSt) (v jp/JVal) (loc str) (base0 str) (via str) (depth i64)) -> (res/Result (pair i64 CSt) str)
+    (match (cnode-one st v loc base0 via depth)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (match (drain-sub (cdr r))
+         ((res/Err e) (res/Err e))
+         ((res/Ok s2) (res/Ok (cons (car r) s2)))))))
 
   ;; Stores a compiled node.
   (def- put-node ((st CSt) (id i64) (n Node)) -> CSt
@@ -347,7 +383,7 @@
   ;; Compiles the keywords of object schema m (only $ref when Draft-07 puts it beside other keywords).
   (def- cobj ((st CSt) (m (map str jp/JVal)) (loc str) (base str) (depth i64)) -> (res/Result Acc str)
     (let ((cx (make-cx m loc base depth))
-          (a (make-acc nil nil nil nil nil nil st)))
+          (a (make-acc nil nil nil nil nil nil nil st)))
       (if (and (fx= (cst-draft st) 7) (has m "$ref"))
         (kw-ref cx a)
         (run-steps (kw-steps) cx a))))
@@ -375,11 +411,20 @@
       ((4) (acc-with-objs a (cons c (acc-objs a))))
       (else (acc-with-post a (cons c (acc-post a))))))
 
-  ;; Compiles child subschema v at loc (holding keyword via), returning its id.
+  ;; Allocates an id for child subschema v at loc and queues it for iterative DFS compilation without recursing.
   (def- child ((a Acc) (cx Cx) (v jp/JVal) (loc str) (via str)) -> (res/Result (pair i64 Acc) str)
-    (match (cnode (acc-st a) v loc (cx-base cx) via (fx+ (cx-depth cx) 1))
+    (match (alloc (acc-st a) loc)
       ((res/Err e) (res/Err e))
-      ((res/Ok r) (res/Ok (cons (car r) (acc-with-st a (cdr r)))))))
+      ((res/Ok r)
+       (let ((id (car r))
+             (s1 (cdr r))
+             (d1 (fx+ (cx-depth cx) 1)))
+         (cond
+           ((has (cst-nodes s1) id) (res/Ok (cons id (acc-with-st a s1))))
+           ((fx> d1 512) (res/Err "jsonschema: schema nesting exceeds 512 levels"))
+           (t
+            (let ((a1 (acc-with-st a s1)))
+              (res/Ok (cons id (acc-with-kids a1 (cons (make-comptask v loc (cx-base cx) via d1) (acc-kids a1))))))))))))
 
   ;; Compiles member k of the schema object as one subschema, or returns id -1 when absent.
   (def- child-kw ((a Acc) (cx Cx) (k str)) -> (res/Result (pair i64 Acc) str)
@@ -929,7 +974,7 @@
            ((res/Err e) (res/Err e))
            ((res/Ok ix)
             (let ((st (make-cst (apply vec (cons root (map-cdrs rs nil))) (apply vec (cons base (map-cars rs nil))) ix (map) (map)
-                                nil 0 draft fmt-assert (if (fx< max-nodes 1) 1 max-nodes) (map) nil 4194304)))
+                                nil nil 0 draft fmt-assert (if (fx< max-nodes 1) 1 max-nodes) (map) nil 4194304)))
               (compile-root st root base draft))))))))
 
   ;; Compiles the root document, the reference targets and the dynamic anchors, then freezes the node table.
@@ -949,9 +994,15 @@
                 (let ((rb (get (idx-bases (cst-ix s2)) (loc-key 0 ""))))
                   (res/Ok (make-cschema (node-table s2 0 nil) (car r) (car r2) (cst-dynref s2) draft rb))))))))))))
 
+  ;; Fills nodes[i..n) directly into an exact-sized unique vector without apply vec.
+  (def- fill-nodes ((nodes (map i64 Node)) (i i64) (n i64) (dst (!vec Node))) -> (vec Node)
+    (if (fx>= i n) (let ((done dst)) done) (fill-nodes nodes (fx+ i 1) n (put dst i (get nodes i)))))
+
   ;; Nodes 0..next-1 in id order.
-  (def- node-table ((st CSt) (i i64) (acc (list Node))) -> (vec Node)
-    (if (fx>= i (cst-next st)) (apply vec (reverse acc)) (node-table st (fx+ i 1) (cons (get (cst-nodes st) i) acc))))
+  (def- node-table ((st CSt) (i i64) (_acc (list Node))) -> (vec Node)
+    (let ((n (cst-next st))
+          (ns (cst-nodes st)))
+      (if (fx<= n i) (vec) (fill-nodes ns (fx+ i 1) n (vec-make (fx- n i) (get ns i))))))
 
   ;; Values of (uri . doc) pairs, in order.
   (def- map-cdrs ((rs (list (pair str jp/JVal))) (acc (list jp/JVal))) -> (list jp/JVal)

@@ -757,7 +757,14 @@
       (ck-q "fast < 2^53+4 exact" "$[?@.x < 9007199254740996.0].x"
         (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[9007199254740993,9007199254740995,-9007199254740993]")
       (ck-q "fast < -2^53 exact" "$[?@.x < -9007199254740992.0].x"
-        (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[-9007199254740993]"))))
+        (pj "[{'x':9007199254740993},{'x':9007199254740995},{'x':-9007199254740993}]") "[-9007199254740993]")
+      ;; 12. deep nested filter parsing at depth 64 and default max-depth 256 (Wasm32 stack safety)
+      (ck "nested filter depth 64 compiles under default opts"
+        (res/ok-p (jp/jpath-compile (cat "$" (rep "[?@" 64) " == 1" (rep "]" 64)))))
+      (ck "nested filter depth 256 compiles under default opts"
+        (res/ok-p (jp/jpath-compile (cat "$" (rep "[?@" 256) " == 1" (rep "]" 256)))))
+      (ck-qerr "nested filter depth 257 rejected under default opts"
+        (cat "$" (rep "[?@" 257) " == 1" (rep "]" 257))))))
 
 ;; Erases a value's static type, so raw maps of any depth can be built for the bridge checks.
 (def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
