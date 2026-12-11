@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 67 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 69 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -50,6 +50,9 @@ func alEqual(a, b any) bool { // structural equality
 			}
 		}
 		return true
+	case AlPair:
+		y, ok := b.(AlPair)
+		return ok && alEqual(x.Head, y.Head) && alEqual(x.Tail, y.Tail)
 	default:
 		return alEq(a, b)
 	}
@@ -1889,6 +1892,80 @@ func xaBeWasmDietNegFixtureA() any {
 				[]any{alSym("ret"), alSym("res")},
 			},
 		},
+		[]any{
+			alSym("func"),
+			alSym("neg_veclen_shared_braw"),
+			[]any{[]any{alSym("v"), alSym("val")}, []any{alSym("p"), alSym("b1")}},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("attrs"),
+				[]any{alSym("effects"), alSym("read"), alSym("div")},
+				[]any{alSym("caps")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("v"), alSym("val")}, []any{alSym("p"), alSym("b1")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("h"), alSym("i64")},
+					[]any{alSym("l.load"), []any{alSym("type"), alSym("i64")}, alSym("v"), []any{alSym("i"), -5}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("s"), alSym("i64")},
+					[]any{alSym("l.and"), alSym("h"), []any{alSym("i"), 248}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("i104"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("s"), []any{alSym("i"), 104}},
+				},
+				[]any{alSym("br"), alSym("i104"), alSym("b104"), alSym("braw")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("b104"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("d0"), alSym("i64")},
+					[]any{alSym("l.load"), []any{alSym("type"), alSym("i64")}, alSym("v"), []any{alSym("i"), 3}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("d1"), alSym("i64")},
+					[]any{alSym("l.shl"), alSym("d0"), []any{alSym("i"), 3}},
+				},
+				[]any{alSym("="), []any{alSym("d2"), alSym("val")}, []any{alSym("l.fix.word"), alSym("d1")}},
+				[]any{alSym("jump"), alSym("bj"), alSym("d2")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("braw"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("e0"), alSym("i64")},
+					[]any{alSym("l.shr"), alSym("h"), []any{alSym("i"), 8}},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("e1"), alSym("i64")},
+					[]any{alSym("l.sub"), alSym("e0"), []any{alSym("i"), 8}},
+				},
+				[]any{alSym("="), []any{alSym("e2"), alSym("val")}, []any{alSym("l.fix.word"), alSym("e1")}},
+				[]any{alSym("jump"), alSym("bj"), alSym("e2")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bj"),
+				[]any{[]any{alSym("res"), alSym("val")}},
+				[]any{alSym("br"), alSym("p"), alSym("bret"), alSym("braw")},
+			},
+			[]any{alSym("block"), alSym("bret"), nil, []any{alSym("ret"), alSym("res")}},
+		},
 	}
 }
 
@@ -2483,6 +2560,261 @@ func xaBeWasmDietNegFixtureB() any {
 				[]any{alSym("trap"), []any{alSym("sym"), alSym("user")}, alSym("ef")},
 			},
 		},
+		[]any{
+			alSym("func"),
+			alSym("neg_match2_shared_ch0"),
+			[]any{
+				[]any{alSym("v"), alSym("val")},
+				[]any{alSym("vl"), alSym("val")},
+				[]any{alSym("p"), alSym("b1")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("attrs"),
+				[]any{
+					alSym("effects"),
+					alSym("read"),
+					alSym("write"),
+					alSym("alloc"),
+					alSym("move"),
+					alSym("hp"),
+					alSym("trap"),
+					alSym("div"),
+					alSym("noreturn"),
+				},
+				[]any{alSym("caps")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("vl"), alSym("val")},
+					[]any{alSym("p"), alSym("b1")},
+				},
+				[]any{alSym("="), []any{alSym("lb"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("vl")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("c0"), alSym("b1")},
+					[]any{alSym("l.ge"), alSym("lb"), []any{alSym("i"), 8}},
+				},
+				[]any{alSym("br"), alSym("c0"), alSym("brt"), alSym("bmf")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("brt"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("r"), alSym("val")},
+					[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_wasm_vref0")}, alSym("v")},
+				},
+				[]any{alSym("jump"), alSym("bt"), alSym("r")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bt"),
+				[]any{[]any{alSym("tp"), alSym("val")}},
+				[]any{alSym("="), []any{alSym("eb"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("tp")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("ce0"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("eb"), []any{alSym("i"), 80}},
+				},
+				[]any{alSym("br"), alSym("ce0"), alSym("ch0"), alSym("cx1")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("ch0"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("ci0"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("lb"), []any{alSym("i"), 16}},
+				},
+				[]any{alSym("br"), alSym("ci0"), alSym("a0"), alSym("bma")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("cx1"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("xi1"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("eb"), []any{alSym("i"), 88}},
+				},
+				[]any{alSym("br"), alSym("xi1"), alSym("ch1"), alSym("bmf")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("ch1"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("ci1"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("lb"), []any{alSym("i"), 16}},
+				},
+				[]any{alSym("br"), alSym("ci1"), alSym("a1"), alSym("bma")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("a0"),
+				nil,
+				[]any{alSym("br"), alSym("p"), alSym("a1"), alSym("ch0")},
+			},
+			[]any{alSym("block"), alSym("a1"), nil, []any{alSym("ret"), alSym("vl")}},
+			[]any{
+				alSym("block"),
+				alSym("bma"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("em"), alSym("val")},
+					[]any{alSym("h.const"), []any{alSym("data"), alSym("str_ma")}},
+				},
+				[]any{alSym("trap"), []any{alSym("sym"), alSym("user")}, alSym("em")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bmf"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("ef"), alSym("val")},
+					[]any{alSym("h.const"), []any{alSym("data"), alSym("str_mf")}},
+				},
+				[]any{alSym("trap"), []any{alSym("sym"), alSym("user")}, alSym("ef")},
+			},
+		},
+		[]any{
+			alSym("func"),
+			alSym("pos_match2_coll"),
+			[]any{
+				[]any{alSym("v"), alSym("val")},
+				[]any{alSym("vl"), alSym("val")},
+				[]any{alSym("__wm2a_0"), alSym("val")},
+				[]any{alSym("__wm2f_0"), alSym("val")},
+				[]any{alSym("__wm2r_0"), alSym("val")},
+				[]any{alSym("__wm2c_0"), alSym("val")},
+			},
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{
+				alSym("attrs"),
+				[]any{
+					alSym("effects"),
+					alSym("read"),
+					alSym("write"),
+					alSym("alloc"),
+					alSym("move"),
+					alSym("hp"),
+					alSym("trap"),
+					alSym("div"),
+					alSym("noreturn"),
+				},
+				[]any{alSym("caps")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{
+					[]any{alSym("v"), alSym("val")},
+					[]any{alSym("vl"), alSym("val")},
+					[]any{alSym("__wm2a_0"), alSym("val")},
+					[]any{alSym("__wm2f_0"), alSym("val")},
+					[]any{alSym("__wm2r_0"), alSym("val")},
+					[]any{alSym("__wm2c_0"), alSym("val")},
+				},
+				[]any{alSym("="), []any{alSym("lb"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("vl")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("c0"), alSym("b1")},
+					[]any{alSym("l.ge"), alSym("lb"), []any{alSym("i"), 8}},
+				},
+				[]any{alSym("br"), alSym("c0"), alSym("brt"), alSym("bmf")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("brt"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("r"), alSym("val")},
+					[]any{alSym("call.rt"), []any{alSym("sym"), alSym("rt_wasm_vref0")}, alSym("v")},
+				},
+				[]any{alSym("jump"), alSym("bt"), alSym("r")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bt"),
+				[]any{[]any{alSym("tp"), alSym("val")}},
+				[]any{alSym("="), []any{alSym("eb"), alSym("i64")}, []any{alSym("l.val.bits"), alSym("tp")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("ce0"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("eb"), []any{alSym("i"), 80}},
+				},
+				[]any{alSym("br"), alSym("ce0"), alSym("ch0"), alSym("cx1")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("ch0"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("ci0"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("lb"), []any{alSym("i"), 16}},
+				},
+				[]any{alSym("br"), alSym("ci0"), alSym("a0"), alSym("bma")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("cx1"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("xi1"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("eb"), []any{alSym("i"), 88}},
+				},
+				[]any{alSym("br"), alSym("xi1"), alSym("ch1"), alSym("bmf")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("ch1"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("ci1"), alSym("b1")},
+					[]any{alSym("l.eq"), alSym("lb"), []any{alSym("i"), 16}},
+				},
+				[]any{alSym("br"), alSym("ci1"), alSym("a1"), alSym("bma")},
+			},
+			[]any{alSym("block"), alSym("a0"), nil, []any{alSym("ret"), alSym("__wm2a_0")}},
+			[]any{alSym("block"), alSym("a1"), nil, []any{alSym("ret"), alSym("__wm2r_0")}},
+			[]any{
+				alSym("block"),
+				alSym("bma"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("em"), alSym("val")},
+					[]any{alSym("h.const"), []any{alSym("data"), alSym("str_ma")}},
+				},
+				[]any{alSym("trap"), []any{alSym("sym"), alSym("user")}, alSym("em")},
+			},
+			[]any{
+				alSym("block"),
+				alSym("bmf"),
+				nil,
+				[]any{
+					alSym("="),
+					[]any{alSym("ef"), alSym("val")},
+					[]any{alSym("h.const"), []any{alSym("data"), alSym("str_mf")}},
+				},
+				[]any{alSym("trap"), []any{alSym("sym"), alSym("user")}, alSym("ef")},
+			},
+		},
 	}
 }
 
@@ -2660,21 +2992,36 @@ func xaBeWasmDietNegSelftestCli() any {
 										(xaAirVNblks(xaAirFnBlocks(nth(4, fa))) == 6),
 										func() any {
 											return alAnd(
-												(!(alTruthy(xaBeWasmDietFnCallsP(nth(0, fb), "rt_wasm_match_adt2")))),
+												(!(alTruthy(xaBeWasmDietFnCallsP(nth(5, fa), "rt_b_vec_len")))),
 												func() any {
 													return alAnd(
-														(!(alTruthy(xaBeWasmDietFnCallsP(nth(1, fb), "rt_wasm_chk_adt")))),
+														(!(alTruthy(xaBeWasmDietFnCallsP(nth(0, fb), "rt_wasm_match_adt2")))),
 														func() any {
 															return alAnd(
-																(xaAirVNblks(xaAirFnBlocks(nth(2, fb))) == 3),
+																(!(alTruthy(xaBeWasmDietFnCallsP(nth(1, fb), "rt_wasm_chk_adt")))),
 																func() any {
 																	return alAnd(
-																		(xaAirVNblks(xaAirFnBlocks(nth(3, fb))) == 2),
+																		(xaAirVNblks(xaAirFnBlocks(nth(2, fb))) == 3),
 																		func() any {
 																			return alAnd(
-																				(xaAirVNblks(xaAirFnBlocks(nth(3, fbd))) == 3),
+																				(xaAirVNblks(xaAirFnBlocks(nth(3, fb))) == 2),
 																				func() any {
-																					return xaBeWasmDietFnCallsP(nth(4, fb), "rt_wasm_match_adt2")
+																					return alAnd(
+																						(xaAirVNblks(xaAirFnBlocks(nth(3, fbd))) == 3),
+																						func() any {
+																							return alAnd(
+																								xaBeWasmDietFnCallsP(nth(4, fb), "rt_wasm_match_adt2"),
+																								func() any {
+																									return alAnd(
+																										(!(alTruthy(xaBeWasmDietFnCallsP(nth(5, fb), "rt_wasm_match_adt2")))),
+																										func() any {
+																											return xaBeWasmDietFnCallsP(nth(6, fb), "rt_wasm_match_adt2")
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
 																				},
 																			)
 																		},
@@ -3314,6 +3661,8 @@ func xaBeWasmGdMatch2Check(is any, ni any, ta any, entry any, bmap any, uc any, 
 				(xaListLen(nth(1, rt0)) == 1) &&
 				alEq(xaAirVOpTag(alHead(nth(1, rt0))), alSym("var")) &&
 				(nth(3, rt0) == nil) &&
+				(!(alEqual(rt0Nm, entry))) &&
+				alEqual(alGet(inCnt, rt0Nm), 1) &&
 				(!(alEqual(btNm, entry))) &&
 				alEqual(alGet(inCnt, btNm), 1)) {
 				return alGet(bmap, btNm)
@@ -3365,10 +3714,10 @@ func xaBeWasmGdMatch2Check(is any, ni any, ta any, entry any, bmap any, uc any, 
 			)
 			ch0Nm := func() any { if alTruthy(btOk) { return nth(1, nth(1, tta)) }; return nil }()
 			cx1Nm := func() any { if alTruthy(btOk) { return nth(1, nth(2, tta)) }; return nil }()
-			mCh0 := func() any { if alTruthy(btOk) { return xaBeWasmDmEqBr(alGet(bmap, ch0Nm), lb, 16, uc) }; return nil }()
-			mCx1 := func() any { if (!(mCh0 == nil)) { return xaBeWasmDmEqBr(alGet(bmap, cx1Nm), eb, nil, uc) }; return nil }()
+			mCh0 := func() any { if (alTruthy(btOk) && (!(alEqual(ch0Nm, entry))) && alEqual(alGet(inCnt, ch0Nm), 1)) { return xaBeWasmDmEqBr(alGet(bmap, ch0Nm), lb, 16, uc) }; return nil }()
+			mCx1 := func() any { if ((!(mCh0 == nil)) && (!(alEqual(cx1Nm, entry))) && alEqual(alGet(inCnt, cx1Nm), 1)) { return xaBeWasmDmEqBr(alGet(bmap, cx1Nm), eb, nil, uc) }; return nil }()
 			ch1Nm := func() any { if ((!(mCx1 == nil)) && alEqual(nth(2, mCx1), errNm)) { return nth(1, mCx1) }; return nil }()
-			mCh1 := func() any { if (ch1Nm == nil) { return nil }; return xaBeWasmDmEqBr(alGet(bmap, ch1Nm), lb, 16, uc) }()
+			mCh1 := func() any { if ((!(ch1Nm == nil)) && (!(alEqual(ch1Nm, entry))) && alEqual(alGet(inCnt, ch1Nm), 1)) { return xaBeWasmDmEqBr(alGet(bmap, ch1Nm), lb, 16, uc) }; return nil }()
 			ma0 := func() any { if (mCh0 == nil) { return nil }; return xaBeWasmGdErrStr(alGet(bmap, nth(2, mCh0))) }()
 			ma1 := func() any { if (mCh1 == nil) { return nil }; return xaBeWasmGdErrStr(alGet(bmap, nth(2, mCh1))) }()
 			if (alTruthy(ma0) && alEqual(ma1, ma0)) {
@@ -3433,10 +3782,10 @@ func xaBeWasmGdMatch2Blks(blks any, bi any, nb any, entry any, bmap any, uc any,
 			)
 		} else {
 			tsrc := xaAirTermSrc(tm)
-			vma := alCat("__wm2a_", alStr(nid))
-			vmf := alCat("__wm2f_", alStr(nid))
-			vr := alCat("__wm2r_", alStr(nid))
-			vc := alCat("__wm2c_", alStr(nid))
+			vma := alHead(xaBeWasmGdFresh("__wm2a_", vt, uc, nid))
+			vmf := alHead(xaBeWasmGdFresh("__wm2f_", vt, uc, nid))
+			vr := alHead(xaBeWasmGdFresh("__wm2r_", vt, uc, nid))
+			vc := alHead(xaBeWasmGdFresh("__wm2c_", vt, uc, nid))
 			p0 := xaBeWasmGdPrefixRev(is, 0, alWrap((ni - 2)), nil)
 			p1 := alCons(xaAirMkInst(
 				[]any{[]any{vc, "b1"}},
@@ -4729,7 +5078,9 @@ func xaBeWasmDmPass1(blks any, bi any, nb any, bmap any, uc any, icm any, s104m 
 		lj1 := func() any { if (alTruthy(brOk) && (sbm == nil) && (t5m == nil)) { return xaBeWasmDmLoadJump(alGet(bmap, t1), uc) }; return nil }()
 		rtj := func() any { if (!(lj1 == nil)) { return xaBeWasmDmRtJump(alGet(bmap, f1), uc) }; return nil }()
 		lj2 := func() any { if ((!(lj1 == nil)) && (rtj == nil)) { return xaBeWasmDmLoadJump(alGet(bmap, f1), uc) }; return nil }()
-		rv := alCat("__wdm_", alStr(nid))
+		fr := xaBeWasmGdFresh("__wdm_", vt, uc, nid)
+		rv := alHead(fr)
+		nid1 := alTail(fr)
 		if (!(sbm == nil)) {
 			return xaBeWasmDmPass1(
 				blks,
@@ -4743,7 +5094,7 @@ func xaBeWasmDmPass1(blks any, bi any, nb any, bmap any, uc any, icm any, s104m 
 				usarm,
 				fixm,
 				alPut(vt, rv, []any{rv, "val", nil}),
-				alWrap((nid + 1)),
+				nid1,
 				alCons(xaBeWasmDmMkBlk(
 					b,
 					xaBeWasmGdPrefixRev(insts, 0, alWrap((ni - nth(0, sbm))), nil),
@@ -4777,7 +5128,7 @@ func xaBeWasmDmPass1(blks any, bi any, nb any, bmap any, uc any, icm any, s104m 
 				usarm,
 				fixm,
 				alPut(vt, rv, []any{rv, "val", nil}),
-				alWrap((nid + 1)),
+				nid1,
 				alCons(xaBeWasmDmMkBlk(b, p0, rv, nth(0, t5m), nth(1, t5m), nth(2, t5m), nil, tsrc), acc),
 			)
 		} else if ((!(lj1 == nil)) &&
@@ -4807,7 +5158,7 @@ func xaBeWasmDmPass1(blks any, bi any, nb any, bmap any, uc any, icm any, s104m 
 				usarm,
 				fixm,
 				alPut(vt, rv, []any{rv, "val", nil}),
-				alWrap((nid + 1)),
+				nid1,
 				alCons(xaBeWasmDmMkBlk(
 					b,
 					xaBeWasmGdPrefixRev(insts, 0, ni, nil),
@@ -4838,7 +5189,7 @@ func xaBeWasmDmPass1(blks any, bi any, nb any, bmap any, uc any, icm any, s104m 
 				usarm,
 				fixm,
 				alPut(vt, rv, []any{rv, "val", nil}),
-				alWrap((nid + 1)),
+				nid1,
 				alCons(xaBeWasmDmMkBlk(
 					b,
 					xaBeWasmGdPrefixRev(insts, 0, ni, nil),
@@ -4872,7 +5223,7 @@ func xaBeWasmDmPass1(blks any, bi any, nb any, bmap any, uc any, icm any, s104m 
 
 // Pass 2 of diamond outlining: collapse known-vec `sub == 104` `vec-len` diamonds once `is104` has no external uses.
 // local
-func xaBeWasmDmPass2(blks any, bi any, nb any, bmap any, uc any, vt any, nid any, acc any) any {
+func xaBeWasmDmPass2(blks any, bi any, nb any, entry any, bmap any, uc any, inCnt any, vt any, nid any, acc any) any {
 	if (bi >= nb) {
 		return []any{xaAirListToVec(reverse(acc)), vt, nid}
 	} else {
@@ -4896,8 +5247,9 @@ func xaBeWasmDmPass2(blks any, bi any, nb any, bmap any, uc any, vt any, nid any
 				a0 := xaAirInstArgs(i0)
 				a1 := xaAirInstArgs(i1)
 				a2 := xaAirInstArgs(i2)
+				brawNm := nth(1, nth(2, ta))
 				b104 := alGet(bmap, nth(1, nth(1, ta)))
-				braw := alGet(bmap, nth(1, nth(2, ta)))
+				braw := alGet(bmap, brawNm)
 				j := func() any {
 					if ((!(b104 == nil)) &&
 						(!(xaAirBlkTerm(b104) == nil)) &&
@@ -4912,6 +5264,8 @@ func xaBeWasmDmPass2(blks any, bi any, nb any, bmap any, uc any, vt any, nid any
 					alTruthy(c1) &&
 					alTruthy(j) &&
 					alEqual(xaAirVOpArg1(nth(0, ta)), c1) &&
+					(!(alEqual(brawNm, entry))) &&
+					alEqual(alGet(inCnt, brawNm), 1) &&
 					alEqual(alGet(uc, hv), 2) &&
 					alEqual(alGet(uc, sv), 1) &&
 					alEqual(alGet(uc, c1), 1) &&
@@ -4943,15 +5297,18 @@ func xaBeWasmDmPass2(blks any, bi any, nb any, bmap any, uc any, vt any, nid any
 			}
 		}()
 		if (!(hit == nil)) {
-			rv := alCat("__wdm_", alStr(nid))
+			fr := xaBeWasmGdFresh("__wdm_", vt, uc, nid)
+			rv := alHead(fr)
 			return xaBeWasmDmPass2(
 				blks,
 				alWrap((bi + 1)),
 				nb,
+				entry,
 				bmap,
 				uc,
+				inCnt,
 				alPut(vt, rv, []any{rv, "val", nil}),
-				alWrap((nid + 1)),
+				alTail(fr),
 				alCons(xaBeWasmDmMkBlk(
 					b,
 					xaBeWasmGdPrefixRev(insts, 0, alWrap((ni - 3)), nil),
@@ -4964,7 +5321,7 @@ func xaBeWasmDmPass2(blks any, bi any, nb any, bmap any, uc any, vt any, nid any
 				), acc),
 			)
 		} else {
-			return xaBeWasmDmPass2(blks, alWrap((bi + 1)), nb, bmap, uc, vt, nid, alCons(b, acc))
+			return xaBeWasmDmPass2(blks, alWrap((bi + 1)), nb, entry, bmap, uc, inCnt, vt, nid, alCons(b, acc))
 		}
 	}
 }
@@ -5019,8 +5376,11 @@ func xaBeWasmDietDiamondsFns(fns any, acc any) any {
 						0,
 						nil,
 					)
-					sc1 := xaBeWasmGdScanBlks(nth(0, r1), 0, nb, map[any]any{}, map[any]any{})
-					r2 := xaBeWasmDmPass2(nth(0, r1), 0, nb, alHead(sc1), alTail(sc1), nth(1, r1), nth(2, r1), nil)
+					blks1 := nth(0, r1)
+					sc1 := xaBeWasmGdScanBlks(blks1, 0, nb, map[any]any{}, map[any]any{})
+					in1 := xaBeWasmGdPredCounts(blks1, 0, nb, map[any]any{})
+					entry := xaAirBlkName(xaAirVBlkAt(blks1, 0))
+					r2 := xaBeWasmDmPass2(blks1, 0, nb, entry, alHead(sc1), alTail(sc1), in1, nth(1, r1), nth(2, r1), nil)
 					return xaAirMkFn(
 						xaAirFnName(fn),
 						xaAirFnParams(fn),
@@ -5036,6 +5396,99 @@ func xaBeWasmDietDiamondsFns(fns any, acc any) any {
 				}
 			}(), acc),
 		)
+	}
+}
+
+// Merge linear jump chain starting from `head-b` (currently at `cur-b`) into `(cons merged-blk consumed-set)`.
+// local
+func xaBeWasmGdMergeChain(headB any, curB any, entry any, bmap any, inCnt any, emitted any, consumed any, irev any) any {
+	tm := xaAirBlkTerm(curB)
+	ta := func() any { if ((!(tm == nil)) && alEqual(alStr(xaAirTermOp(tm)), "jump")) { return xaAirTermArgs(tm) }; return nil }()
+	tn := func() any {
+		if ((xaListLen(ta) == 1) &&
+			alEq(alHead(alHead(ta)), alSym("blk-ref")) &&
+			(nth(2, alHead(ta)) == nil)) {
+			return nth(1, alHead(ta))
+		} else {
+			return nil
+		}
+	}()
+	tb := func() any {
+		if ((!(tn == nil)) &&
+			(!(alEqual(tn, entry))) &&
+			(!(alEqual(tn, xaAirBlkName(curB)))) &&
+			(!(alEqual(tn, xaAirBlkName(headB)))) &&
+			(alGet(emitted, tn) == nil) &&
+			(alGet(consumed, tn) == nil) &&
+			alEqual(alGet(inCnt, tn), 1)) {
+			return alGet(bmap, tn)
+		} else {
+			return nil
+		}
+	}()
+	if ((!(tb == nil)) &&
+		(xaAirBlkParams(tb) == nil) &&
+		(!(alTruthy(xaAirVHasAttrP(xaAirBlkAttrs(tb), "handler"))))) {
+		tis := xaAirBlkInsts(tb)
+		irev1 := xaBeWasmGdPrefixRev(tis, 0, xaAirVNinsts(tis), irev)
+		return xaBeWasmGdMergeChain(headB, tb, entry, bmap, inCnt, emitted, alPut(consumed, tn, true), irev1)
+	} else {
+		return alCons(xaAirMkBlk(
+			xaAirBlkId(headB),
+			xaAirBlkName(headB),
+			xaAirBlkParams(headB),
+			xaAirListToVec(reverse(irev)),
+			tm,
+			xaAirBlkAttrs(headB),
+		), consumed)
+	}
+}
+
+// Filter `blks[bi..nb-1]` to reachable non-consumed blocks and merge single-predecessor jump chains.
+func xaBeWasmGdPruneMerge(blks any, bi any, nb any, entry any, reach any, bmap any, inCnt any, emitted any, consumed any, acc any) any {
+	if (bi >= nb) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		b := xaAirVBlkAt(blks, bi)
+		bn := xaAirBlkName(b)
+		if ((alGet(reach, bn) == nil) || (!(alGet(consumed, bn) == nil))) {
+			return xaBeWasmGdPruneMerge(
+				blks,
+				alWrap((bi + 1)),
+				nb,
+				entry,
+				reach,
+				bmap,
+				inCnt,
+				emitted,
+				consumed,
+				acc,
+			)
+		} else {
+			is := xaAirBlkInsts(b)
+			pr := xaBeWasmGdMergeChain(
+				b,
+				b,
+				entry,
+				bmap,
+				inCnt,
+				alPut(emitted, bn, true),
+				consumed,
+				xaBeWasmGdPrefixRev(is, 0, xaAirVNinsts(is), nil),
+			)
+			return xaBeWasmGdPruneMerge(
+				blks,
+				alWrap((bi + 1)),
+				nb,
+				entry,
+				reach,
+				bmap,
+				inCnt,
+				alPut(emitted, bn, true),
+				alTail(pr),
+				alCons(alHead(pr), acc),
+			)
+		}
 	}
 }
 
