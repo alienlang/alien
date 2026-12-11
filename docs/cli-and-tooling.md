@@ -1,6 +1,6 @@
 # Alien CLI & Tooling Reference
 
-This page is the complete operational reference for building, testing, compiling across all 10 targets, optimizing, formatting, rendering, profiling, and debugging Alien programs (including the Alien-native LSP `tools/scripts/alien-lsp.aln`, flamegraph profiler `tools/scripts/alien-flamegraph.aln`, and shrinking property tester `tools/scripts/alien-prop.aln`).
+This page is the complete operational reference for building, testing, compiling across all 12 targets (10 hosted native/Wasm32 plus 2 freestanding bare-metal), optimizing, formatting, rendering, profiling, and debugging Alien programs (including the Alien-native LSP `tools/scripts/alien-lsp.aln`, flamegraph profiler `tools/scripts/alien-flamegraph.aln`, and shrinking property tester `tools/scripts/alien-prop.aln`).
 
 > **Related docs:** [README](../README.md) · [Language Guide](language-guide.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Reference](ACR.md) · [API Reference](api-reference.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmarks & Charts](benchmarks.md) · [AIR Spec](AIR.md)
 
@@ -387,6 +387,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - **Linux & Android:** `x86-64-linux`, `aarch64-linux`, `aarch64-linux-android`, `x86-64-linux-android` (aliases: `x86_64-linux`, `arm64-linux`, `aarch64`, `arm64-android`, `android-x64`)
   - **Apple & Windows:** `aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86-64-pc-windows-msvc` (aliases: `arm64-macos`, `arm64-ios`, `arm64-ios-sim`, `win64`)
   - **WebAssembly:** `wasm32-unknown-unknown` (`wasm32`, `wasm32-web`), `wasm32-wasi` (`wasm32-wasip1`)
+  - **Freestanding bare-metal (Typed Alien-S):** `x86-64-none` (aliases: `x86_64-none`, `x86_64-unknown-none`, `x86-64-unknown-none`, `x86_64-none-elf`) and `aarch64-none` (aliases: `arm64-none`, `aarch64-unknown-none`, `aarch64-none-elf`)
 - **`--a64-lse` / `--no-a64-lse`:**
   - Force ARMv8.1-A LSE atomics (`casal`/`ldaddal`/`swpal`) on or off (baseline ARMv8.0 LL/SC) for AArch64 targets (also `ALIEN_A64_LSE=1|0`; CLI overrides env).
   - Auto-enabled on `aarch64-apple-darwin`, `aarch64-apple-ios-sim`, and `aarch64-apple-ios` with `--minos >= 16` (default `17.0`); disabled on iOS `< 16`, `aarch64-linux`, and `aarch64-linux-android`.
@@ -476,6 +477,39 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--xao-linker <path>` / `--workers <N>`:** Override `alien-link` binary path / parallel compile workers for `--xao-cache`.
 - **`--compiler`, `--native-compiler <path>`:** Native Stage-2 compiler binary (auto-probes `alien-compiler`, `xa_stage2`).
 - **`--`:** End of options; arguments after `--` are rejected by `alien` (use `--args` for function arguments).
+
+### Freestanding Typed Alien-S & `--lean --alien-s` Flags
+
+Freestanding compilation (`--target x86-64-none` or `--target aarch64-none`) and direct Typed Alien-S Lean 4 extraction (`--lean --alien-s`) validate against strict positive option allowlists (see [`ALIEN-S.md`](ALIEN-S.md) and [`ALIEN-S-FREESTANDING-LEAN-DESIGN.md`](ALIEN-S-FREESTANDING-LEAN-DESIGN.md)):
+
+- **Freestanding compile flags (`--target x86-64-none`, `--target aarch64-none`):**
+  - **`--alien-s`:** Explicit Typed Alien-S mode (implied on freestanding `*-none` targets; selects the Typed Alien-S extractor under `--lean`).
+  - **`--quoted-def <d1,d2,...>`:** Repeatable or comma-separated list of 0-arg quoted-def functions in `--file` providing Typed Alien-S module forms via the canonical Lisp reader (zero evaluation).
+  - **`--out-bin <path>`:** Emit flat position-independent machine code bytes (combine freely with `--out-obj` and `--out-elf`; at least one primary output is required).
+  - **`--emit-symmap <path>`:** Emit a deterministic manifest of leaf offsets, non-padded sizes, trap mapping, 4-tuple relocations, and per-leaf SHA-256 digests (S-expression by default; JSON when `<path>` ends in `.json`).
+  - **`--emit-mir <path>`:** Emit the canonical post-RA x86-64 or AArch64 MIR dump.
+  - **`--base-addr <addr>`:** Page-aligned virtual load address (`p_vaddr`, decimal or `0x`-hex) for `--out-elf`, validated across the full mapped 48-bit canonical VA span (default `0x02000000` on `x86-64-none`, `0x42000000` on `aarch64-none`).
+  - **`--phys-addr <addr>`:** Page-aligned physical load address (`p_paddr`) for `--out-elf` (defaults to `--base-addr` in the low VA half; required when `--base-addr` is in the high VA half).
+  - **`--entry <leaf>`:** Exported leaf name for `ET_EXEC` `e_entry` under `--out-elf` (default: first leaf in module order).
+  - **`--section <name>`:** Executable section name for `--out-obj` (default `.text`).
+  - **`--sym-prefix <pfx>`:** Optional ASCII symbol prefix prepended to emitted ELF, C header, and symmap leaf names.
+  - **`--leaf-align <1|4|16|32|64>`:** Per-leaf code alignment in bytes (default `32`; `1` is rejected on `aarch64-none`).
+  - **`--trap-mode <inline|extern|sym:NAME>`:** Bounds-trap (`rt_prim_oob`) lowering: `inline` appends a local `ud2`/`brk #1` stub (default); `extern` and `sym:NAME` emit direct external calls to a `noreturn` assembly panic stub (`--out-obj` only).
+  - **`--allow-priv-isa`:** Opt-in permission for target-matching privileged `l.isa` intrinsics (`x64-*` on `x86-64-none`, `a64-*` on `aarch64-none`; off by default).
+  - **`--allow-fp-simd`:** Opt-in permission for hardware `(popcnt x)` in non-ISR leaves (off by default; `(attrs isr)` leaves always require `(popcnt-swar x)`).
+  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target *-none --strict-unpriv [--allow-priv-isa]`) prior to atomic output publication.
+- **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
+  - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
+  - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
+  - **`--standalone-leaves`:** Enable standalone runtime-leaf extraction (`xa-air-rt-s-expand` quoted-def shape, relaxing the 6-word ABI cap and `rt_*` name reservation while disallowing `struct-layout` and `call-leaf`).
+  - **`--roots <a,b,...>`:** Extract only the listed root leaves, their transitive `call-leaf` callees, and referenced `struct-layout` definitions.
+  - **`--emit-prelude`:** Emit the complete versioned Init-only `AlienSModel.lean` prelude (`SRes`, `Flow`, `IoEnv`, checked RAM/MMIO/atomic/ISA operations, and proved `sPopcntSwar_eq_sPopcnt`).
+  - **`--import-prelude` / `--prelude-module <Mod>`:** Import the shared prelude module (default `AlienSModel`; `--prelude-module` overrides the imported module name and requires `--import-prelude`).
+  - **`--mmio-model <trace|ram>`:** Select MMIO semantics (`trace` default via unified stepped `IoEnv`; `ram` opt-in for RAM-backed device fixtures).
+  - **`--isa-oracle <x86-64|aarch64>`:** Opt-in target-gated privileged ISA modeling via unified stepped `IoEnv` (off by default; wrong-ISA ops fail closed).
+  - **`--model-unchecked-as-checked`:** Opt-in modeling of `at-unchecked` as checked byte loads with explicit provenance comments (rejected by default).
+  - **`--check`:** Re-extract in memory and compare byte-for-byte against existing `--out` (exits non-zero on 1-byte drift).
+  - **`--verify-lean` / `--lean-exe <path>`:** Elaborate the emitted Lean 4 file with `lean -DwarningAsError=true` in an isolated private temporary directory (`--lean-exe` forwards as `alien-lean --lean <path>`).
 
 ### Execution Flags (`--run` / `--call` / `--jit-aln`)
 
@@ -951,7 +985,8 @@ All 16 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Purpose & Key Flags:** Proof-carrying parallel E-Graph AST optimizer: `--file <in.aln>`, `--out <out.aln>`, `--lib-dir <dir>` (repeatable), `--emit-lean-proof <out.lean>`, `--laws <laws.aln>`, `--iters <N>` (default `4`), `--node-cap <N>` (default `250`), `--stats`, `--list-builtin-laws`, `--list-builtin-law-definitions`, `--self-test`.
 - **`alien-lean`:**
   - **Source:** [`tools/xa_lean.aln`](../tools/xa_lean.aln)
-  - **Purpose & Key Flags:** Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`, `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--roots <a,b,...>` (extract only the named definitions and their callees, module-qualified names optional; an unknown or ambiguous name fails, and only the kept code must be modelled), `--lean <path>`, `--jobs <1..16>` (default `12`, capped at 8 or 12 by CPU affinity), `--stats`, `--self-test` (32 suites).
+  - **Pure Alien Extraction Flags:** Mechanized pure Alien -> Lean 4 extractor: `--file <in.aln>`, `--out <out.lean>`, `--module <Name>` (default `AlienExtracted`), `--roots <a,b,...>` (extract only the named definitions and their callees, module-qualified names optional; an unknown or ambiguous name fails, and only the kept code must be modelled), `--emit-prelude`, `--import-prelude`, `--lean <path>`, `--jobs <1..16>` (default `12`, capped at 8 or 12 by CPU affinity), `--stats`, `--self-test`.
+  - **Typed Alien-S Extraction Flags (`--alien-s`):** Direct mechanized Typed Alien-S -> Init-only Lean 4 extractor (`AlienSModel`): `--alien-s`, `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`, repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--out <out.lean>`, `--module <Name>` (default `AlienSExtracted`), `--emit-prelude`, `--import-prelude`, `--prelude-module <Mod>`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>`, `--model-unchecked-as-checked`, `--check`, `--verify-lean`, `--lean <path>` (invoked via `--lean-exe <path>` on `build/alien --lean --alien-s`), `--stats`.
 - **`alien-verify`:**
   - **Source:** [`tools/xa_verify.aln`](../tools/xa_verify.aln)
   - **Purpose & Key Flags:** Zero-dependency native certifying formal verifier (0 Lean, 0 Python, 0 libc): `--file <path>`, `--equiv-orig <orig.aln>`, `--json`, `--stats`, `--self-test` (27 suites).
@@ -967,9 +1002,9 @@ All 16 native tools are written in pure-by-default Alien, compile to zero-libc s
   - **Key Flags:** `--eval-file <path>` (`--call <fn>`, `--args <sexp>`) or `--eval <expr>`; `--raw`, `--check-contracts`, `--gc-size <N>`, `--gc-thresh <N>`, `--gc-stats`, `--profile`, `--dist-node2`, `--self-test`. Modules must be defined in the same input (no `lib/` import resolution).
 - **`alien-ir-verify`:**
   - **Source:** [`tools/xa_ir_verify.aln`](../tools/xa_ir_verify.aln)
-  - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling `alien --expand-macros` and `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps; `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful closures). AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate passes it), and `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left inconsistent (see [Verification and Security](verification-and-security.md)).
+  - **IR & MIR Verification:** `--file <aln>` checks `-O1` and `-O2` (flattening imports via sibling `alien --expand-macros` and `--lib-dir <dir>`); `--air-file <dump>` checks AIR/MIR dumps; `--strict-unpriv` enforces Tier B capability-free MIR policy (rejecting FFI, JIT, I/O, effectful closures); `--allow-priv-isa` (valid only with `--strict-unpriv`) permits strictly the narrow Typed Alien-S `l.isa` MIR lowering matrix while retaining all capability-free, no-FFI, no-JIT, and no-GC checks. AArch64 MIR dumps use the versioned `xa-air-a64-mir-dump-v2` root with per-function `csp-v1` cold-safepoint evidence; `--legacy-dump` accepts a historical `-v1` root (no gate passes it), and `--strict-binding` rejects any `csp-v1` AIR binding the post-emission passes left inconsistent (see [Verification and Security](verification-and-security.md)).
   - **Constant-Time Taint (`--ct-check` / `--ct-check-all`):** Audits AIR-L and post-RA x86-64/AArch64 MIR (`--arch aarch64`, `--ct-declassify <fn>`, `--ct-level a\|b\|both`, per-field struct specs `<fn>:<i[s\|v\|n\|x\|[fields]\|r[fields]],...>`, or `;; ct-check:` docblocks) with remediation hints and `CT-CHECK SUMMARY` (see [Constant-Time Taint Verification](CRYPTOGRAPHY.md#constant-time-taint-verification---ct-check)).
-  - **Machine-Code Leaf Audit & Misc:** `--ct-leaf <elf>` / `--ct-leaf-hex <hex>` with `--leaf <sym>` audits hand-emitted crypto leaves (see [Machine-Code Leaf Audit](CRYPTOGRAPHY.md#machine-code-leaf-audit---ct-leaf)). Also supports `--arch x86-64\|aarch64`, `--target x86_64-linux\|aarch64-linux`, `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`, `--verbose`/`-v`, `--self-test` (`--selftest`).
+  - **Machine-Code Leaf Audit & Misc:** `--ct-leaf <elf>` / `--ct-leaf-hex <hex>` with `--leaf <sym>` audits hand-emitted crypto leaves (see [Machine-Code Leaf Audit](CRYPTOGRAPHY.md#machine-code-leaf-audit---ct-leaf)). Also supports `--arch x86-64\|aarch64`, `--target x86_64-linux\|aarch64-linux\|x86-64-none\|aarch64-none` (freestanding `*-none` targets bind the dump root to the selected ISA and require `--strict-unpriv`), `--check-encoder`, `--jobs <1..16>` (default `8`), `--compiler <path>`, `--verbose`/`-v`, `--self-test` (`--selftest`).
 - **`alien-air-eval`:**
   - **Source:** [`tools/xa_air_eval.aln`](../tools/xa_air_eval.aln)
   - **Purpose & Key Flags:** Portable AIR-H / AIR-L reference interpreter & fact checker: `--file <path>`, `--eval '<air-mod>'`, `--call <fn>` (default `xa_main`/`main`), `--args '(<arg> ...)'`, `--check-facts`, `--fuel <N>` (default `10000000`), `--expect-trap <KIND>`, `--self-test` (122 checks).
