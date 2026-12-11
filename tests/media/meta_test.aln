@@ -1,0 +1,676 @@
+;;; tests/media/meta_test.aln -- Wave 12 Part B comprehensive unified ICC / EXIF / XMP metadata test suite.
+;;; Run: build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/media/meta_test.aln --run main
+
+(import result :as res)
+(import deflate :as z)
+(import image :as img)
+(import image_codec :as ic)
+(import png :as png)
+(import jpeg_enc :as jenc)
+(import webp_encode :as wenc)
+(import media_exif_tiff :as et)
+(import media_frame :as mf)
+(import media_decode_core :as mdc)
+(import media_meta_geom :as mg)
+(import media_meta :as mm)
+
+;; Appends msg to errs when ok is false.
+(def- chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+  (if ok errs (cons msg errs)))
+
+;; Encodes unsigned 16-bit big-endian integer as 2-byte string.
+(def- u16be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Encodes unsigned 32-bit big-endian integer as 4-byte string.
+(def- u32be ((v i64)) -> str
+  (cat (u16be (fxand (fxshr v 16) 65535)) (u16be (fxand v 65535))))
+
+;; Encodes unsigned 16-bit little-endian integer as 2-byte string.
+(def- u16le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encodes unsigned 24-bit little-endian integer as 3-byte string.
+(def- u24le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255))
+       (cat (bytes-byte (fxand (fxshr v 8) 255))
+            (bytes-byte (fxand (fxshr v 16) 255)))))
+
+;; Encodes unsigned 32-bit little-endian integer as 4-byte string.
+(def- u32le ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Encodes 16-bit integer in little-endian (le=t) or big-endian order.
+(def- e16 ((v i64) (le bool)) -> str
+  (if le (u16le v) (u16be v)))
+
+;; Encodes 32-bit integer in little-endian (le=t) or big-endian order.
+(def- e32 ((v i64) (le bool)) -> str
+  (if le (u32le v) (u32be v)))
+
+;; Repeats byte b n times into a string.
+(def- rep-byte-go ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (rep-byte-go b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Builds a string of n copies of byte b.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (rep-byte-go b n (strbuf-new n)))
+
+;; Builds a framed PNG chunk with valid CRC-32.
+(def- mk-png-chunk ((ctype str) (payload str)) -> str
+  (let* ((body (cat ctype payload))
+         (crc (crc32-ieee-str 0 body 0 (len body))))
+    (cat (u32be (len payload)) (cat body (u32be crc)))))
+
+;; Builds a framed PNG chunk with intentionally corrupted CRC-32.
+(def- mk-png-chunk-bad-crc ((ctype str) (payload str)) -> str
+  (let* ((body (cat ctype payload))
+         (crc (fxxor (crc32-ieee-str 0 body 0 (len body)) 1)))
+    (cat (u32be (len payload)) (cat body (u32be crc)))))
+
+;; Inserts a raw PNG chunk immediately after the 8-byte signature + 25-byte IHDR chunk.
+(def- png-insert-after-ihdr ((png-bytes str) (chunk str)) -> str
+  (cat (sub png-bytes 0 33) (cat chunk (sub png-bytes 33 (len png-bytes)))))
+
+;; Builds a padded WebP RIFF chunk.
+(def- mk-webp-chunk ((fcc str) (payload str)) -> str
+  (let ((n (len payload)))
+    (if (fx= (fxand n 1) 1)
+      (cat fcc (cat (u32le n) (cat payload (bytes-byte 0))))
+      (cat fcc (cat (u32le n) payload)))))
+
+;; Wraps WebP chunk list in a valid RIFF....WEBP header.
+(def- mk-webp-riff ((body str)) -> str
+  (cat "RIFF" (cat (u32le (fx+ 4 (len body))) (cat "WEBP" body))))
+
+;; Builds a minimal valid ICC profile of length n (>= 128) with color space cs4 ("RGB " or "GRAY") at bytes 16..19.
+(def- mk-icc-lcg-go ((n i64) (i i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((nxt (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (mk-icc-lcg-go n (fx+ i 1) nxt (strbuf-push-byte! sb (fxand (fxshr nxt 16) 255))))))
+
+;; Builds a deterministic ICC profile of size n >= 128 with header color space cs4 and pseudo-random body.
+(def- mk-icc ((n i64) (cs4 str) (seed i64)) -> str
+  (let* ((hdr (cat (u32be n) (cat (rep-byte 0 12) (cat cs4 (rep-byte 0 108)))))
+         (body (if (fx> n 128) (mk-icc-lcg-go (fx- n 128) 0 seed (strbuf-new (fx- n 128))) "")))
+    (cat hdr body)))
+
+;; Builds a raw TIFF EXIF with one IFD0 Orientation tag (0x0112) in little-endian (le=t) or big-endian order.
+(def- mk-tiff-orient ((ori i64) (le bool)) -> str
+  (cat (if le "II" "MM")
+       (cat (e16 42 le)
+            (cat (e32 8 le)
+                 (cat (e16 1 le)
+                      (cat (e16 274 le)
+                           (cat (e16 3 le)
+                                (cat (e32 1 le)
+                                     (cat (e16 ori le)
+                                          (cat (e16 0 le) (e32 0 le)))))))))))
+
+;; Builds a raw TIFF EXIF with one non-orientation IFD0 tag (0x010F Make) so tag 0x0112 is absent.
+(def- mk-tiff-no-orient ((le bool)) -> str
+  (cat (if le "II" "MM")
+       (cat (e16 42 le)
+            (cat (e32 8 le)
+                 (cat (e16 1 le)
+                      (cat (e16 271 le)
+                           (cat (e16 2 le)
+                                (cat (e32 4 le)
+                                     (cat "ABC" (cat (bytes-byte 0) (e32 0 le)))))))))))
+
+;; Builds a raw TIFF EXIF with duplicate IFD0 tag 0x0112 entries.
+(def- mk-tiff-dup-orient ((le bool)) -> str
+  (let ((ent (cat (e16 274 le) (cat (e16 3 le) (cat (e32 1 le) (cat (e16 6 le) (e16 0 le)))))))
+    (cat (if le "II" "MM")
+         (cat (e16 42 le)
+              (cat (e32 8 le)
+                   (cat (e16 2 le) (cat ent (cat ent (e32 0 le)))))))))
+
+;; Builds a raw TIFF EXIF with tag 0x0112 having custom type and count (for negative tests).
+(def- mk-tiff-bad-orient ((ty i64) (cnt i64) (le bool)) -> str
+  (cat (if le "II" "MM")
+       (cat (e16 42 le)
+            (cat (e32 8 le)
+                 (cat (e16 1 le)
+                      (cat (e16 274 le)
+                           (cat (e16 ty le)
+                                (cat (e32 cnt le)
+                                     (cat (e32 6 le) (e32 0 le))))))))))
+
+;; Builds a synthetic 4x2 RGB8 img/Image fixture.
+(def- mk-rgb-4x2 () -> (res/Result img/Image str)
+  (img/image-make 4 2 3 8 (u8-vec-make 24 120)))
+
+;; Builds a synthetic 4x2 Gray8 img/Image fixture.
+(def- mk-gray-4x2 () -> (res/Result img/Image str)
+  (img/image-make 4 2 1 8 (u8-vec-make 8 90)))
+
+;; Builds a synthetic 4x2 RGBA8 img/Image fixture with partial transparency (alpha=128).
+(def- mk-rgba-alpha-4x2 () -> (res/Result img/Image str)
+  (let* ((px (cat (bytes-byte 200) (cat (bytes-byte 100) (cat (bytes-byte 50) (bytes-byte 128)))))
+         (s (cat (cat (cat px px) (cat px px)) (cat (cat px px) (cat px px)))))
+    (img/image-make 4 2 4 8 (u8-vec-copy-str (u8-vec-make 32 0) 0 s))))
+
+;; Unwraps Result str str or returns empty string on Err.
+(def- unwrap-str ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err _) "")))
+
+;; True iff Result is Err.
+(def- (is-err? a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+;; True iff string hay contains sub-string needle.
+(def- str-contains? ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; ---------------------------------------------------------------------------
+;; Bitwriter for constructing an empty-dynamic-block flood zlib stream
+;; ---------------------------------------------------------------------------
+
+;; Accumulates LSB-first bits into a reversed list of byte strings.
+(struct BW (bits i64) (cnt i64) (acc (list str)))
+
+;; Flushes full bytes from bits into acc.
+(def- bw-flush ((bits i64) (cnt i64) (acc (list str))) -> BW
+  (if (fx< cnt 8)
+    (make-bw bits cnt acc)
+    (bw-flush (fxshr bits 8) (fx- cnt 8) (cons (bytes-byte (fxand bits 255)) acc))))
+
+;; Appends k low bits of v to bitwriter w.
+(def- bw-put ((w BW) (v i64) (k i64)) -> BW
+  (bw-flush (fxor (bw-bits w) (fxshl v (bw-cnt w))) (fx+ (bw-cnt w) k) (bw-acc w)))
+
+;; Appends one non-final empty dynamic Huffman block (HCLEN=14, sym1=0, sym18=1, EOB=0).
+(def- emit-empty-dyn ((w BW)) -> BW
+  (let* ((w1 (bw-put (bw-put (bw-put (bw-put (bw-put w 0 1) 2 2) 0 5) 0 5) 14 4))
+         (w2 (bw-put (bw-put (bw-put w1 0 6) 1 3) 0 42))
+         (w3 (bw-put w2 1 3))
+         (w4 (bw-put (bw-put (bw-put (bw-put w3 1 1) 127 7) 1 1) 107 7))
+         (w5 (bw-put (bw-put (bw-put w4 0 1) 0 1) 0 1)))
+    w5))
+
+;; Emits k non-final empty dynamic Huffman blocks.
+(def- emit-empty-dyn-n ((w BW) (k i64)) -> BW
+  (if (fx<= k 0) w (emit-empty-dyn-n (emit-empty-dyn w) (fx- k 1))))
+
+;; Builds a valid zlib stream containing k empty dynamic blocks + final empty fixed block (decompresses to "").
+(def- mk-empty-dyn-flood-zlib ((k i64)) -> str
+  (let* ((w0 (make-bw 0 0 nil))
+         (w1 (emit-empty-dyn-n w0 k))
+         (w2 (bw-put (bw-put (bw-put w1 1 1) 1 2) 0 7))
+         (acc (if (fx> (bw-cnt w2) 0) (cons (bytes-byte (fxand (bw-bits w2) 255)) (bw-acc w2)) (bw-acc w2)))
+         (raw (bytes-concat (reverse acc))))
+    (cat (cat (bytes-byte 120) (bytes-byte 1)) (cat raw (u32be 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 1: Pure _geom wrap-free predicates (P18)
+;; ---------------------------------------------------------------------------
+
+;; Verifies all 4 wrap-free predicates in lib/media_meta_geom.aln on boundary and negative inputs.
+(def- test-geom ((errs (list str))) -> (list str)
+  (let* ((e1 (chk (and (mg/meta-icc-seq-ok? 1 1) (mg/meta-icc-seq-ok? 1 255) (mg/meta-icc-seq-ok? 255 255)
+                       (not (mg/meta-icc-seq-ok? 0 1)) (not (mg/meta-icc-seq-ok? 2 1))
+                       (not (mg/meta-icc-seq-ok? 1 0)) (not (mg/meta-icc-seq-ok? 1 256))
+                       (not (mg/meta-icc-seq-ok? -1 5)))
+                  "geom-icc-seq" errs))
+         (e2 (chk (and (mg/meta-icc-total-ok? 0 0 0) (mg/meta-icc-total-ok? 100 50 150)
+                       (mg/meta-icc-total-ok? 0 16777216 16777216)
+                       (not (mg/meta-icc-total-ok? 100 51 150)) (not (mg/meta-icc-total-ok? 0 1 16777217))
+                       (not (mg/meta-icc-total-ok? -1 0 100)) (not (mg/meta-icc-total-ok? 0 -1 100))
+                       (not (mg/meta-icc-total-ok? 200 0 100)))
+                  "geom-icc-total" e1))
+         (e3 (chk (and (mg/meta-chunk-len-ok? 0 0) (mg/meta-chunk-len-ok? 16777216 16777216)
+                       (not (mg/meta-chunk-len-ok? -1 100)) (not (mg/meta-chunk-len-ok? 101 100))
+                       (not (mg/meta-chunk-len-ok? 0 16777217)))
+                  "geom-chunk-len" e2))
+         (e4 (chk (and (mg/meta-jpeg-seg-len-ok? 65527 6) (mg/meta-jpeg-seg-len-ok? 65504 29)
+                       (mg/meta-jpeg-seg-len-ok? 65519 14) (mg/meta-jpeg-seg-len-ok? 0 256)
+                       (not (mg/meta-jpeg-seg-len-ok? 65528 6)) (not (mg/meta-jpeg-seg-len-ok? 65505 29))
+                       (not (mg/meta-jpeg-seg-len-ok? 65520 14)) (not (mg/meta-jpeg-seg-len-ok? 0 257))
+                       (not (mg/meta-jpeg-seg-len-ok? -1 6)) (not (mg/meta-jpeg-seg-len-ok? 0 -1)))
+                  "geom-jpeg-seg-len" e3)))
+    e4))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 2: JPEG multi-segment > 70 KiB ICC (in-order, reordered, negative) & APP1 caps
+;; ---------------------------------------------------------------------------
+
+;; Builds a JPEG APP2 ICC_PROFILE segment with explicit (seq, cnt) and payload.
+(def- mk-jpeg-icc-seg ((seq i64) (cnt i64) (payload str)) -> str
+  (cat (cat (bytes-byte 255) (bytes-byte 226))
+       (cat (u16be (fx+ 16 (len payload)))
+            (cat "ICC_PROFILE" (cat (bytes-byte 0) (cat (bytes-byte seq) (cat (bytes-byte cnt) payload)))))))
+
+;; Tests > 70 KiB multi-segment JPEG APP2 ICC round-trip (in-order & reordered), malformed ICC, and APP1 caps.
+(def- test-jpeg-icc-and-caps ((base-jpg str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (icc72 (mk-icc 72000 "RGB " 42))
+         (xmp-s "<x:xmpmeta>hello \xc3\xa9 \xe2\x9c\x93 \xf0\x9f\x9a\x80</x:xmpmeta>")
+         (exif-s (mk-tiff-orient 1 t))
+         (m-in (mm/make-mediameta icc72 exif-s xmp-s))
+         (inj (unwrap-str (mm/media-inject-meta base-jpg m-in 'verbatim lim)))
+         (e1 (chk (match (mm/media-extract-meta inj lim)
+                    ((res/Ok m) (and (equal (mm/mediameta-icc m) icc72)
+                                     (equal (mm/mediameta-exif m) exif-s)
+                                     (equal (mm/mediameta-xmp m) xmp-s)))
+                    ((res/Err _) nil))
+                  "jpeg-72k-icc-inorder" errs))
+         ;; Reordered 2-segment ICC: seq=2/2 before seq=1/2
+         (p1 (sub icc72 0 65519))
+         (p2 (sub icc72 65519 72000))
+         (tail (sub base-jpg 2 (len base-jpg)))
+         (soi (cat (bytes-byte 255) (bytes-byte 216)))
+         (j-reord (cat soi (cat (mk-jpeg-icc-seg 2 2 p2) (cat (mk-jpeg-icc-seg 1 2 p1) tail))))
+         (e2 (chk (match (mm/media-extract-meta j-reord lim)
+                    ((res/Ok m) (equal (mm/mediameta-icc m) icc72))
+                    ((res/Err _) nil))
+                  "jpeg-72k-icc-reordered" e1))
+         ;; Negative ICC: duplicate seq, missing seq, mismatched cnt, truncated < 14B
+         (j-dup (cat soi (cat (mk-jpeg-icc-seg 1 2 p1) (cat (mk-jpeg-icc-seg 1 2 p1) tail))))
+         (j-miss (cat soi (cat (mk-jpeg-icc-seg 1 2 p1) tail)))
+         (j-mis (cat soi (cat (mk-jpeg-icc-seg 1 2 p1) (cat (mk-jpeg-icc-seg 2 3 p2) tail))))
+         (j-trunc (cat soi (cat (cat (bytes-byte 255) (bytes-byte 226))
+                                (cat (u16be 15) (cat "ICC_PROFILE" (cat (bytes-byte 0) (cat (bytes-byte 1) tail)))))))
+         (e3 (chk (and (is-err? (mm/media-extract-meta j-dup lim))
+                       (is-err? (mm/media-extract-meta j-miss lim))
+                       (is-err? (mm/media-extract-meta j-mis lim))
+                       (is-err? (mm/media-extract-meta j-trunc lim)))
+                  "jpeg-icc-negatives" e2))
+         ;; JPEG APP1 caps: EXIF > 65527 refused, XMP > 65504 refused; exact caps accepted
+         (big-exif (rep-byte 65 65528))
+         (big-xmp (rep-byte 65 65505))
+         (ok-exif (rep-byte 65 65527))
+         (ok-xmp (rep-byte 65 65504))
+         (e4 (chk (and (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil big-exif nil) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil nil big-xmp) 'verbatim lim))
+                       (not (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil ok-exif nil) 'verbatim lim)))
+                       (not (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil nil ok-xmp) 'verbatim lim))))
+                  "jpeg-app1-caps" e3)))
+    e4))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 3: Cross-format EXIF Orientation=6 ('verbatim, 'normalize-to-1, 'strip-exif)
+;; ---------------------------------------------------------------------------
+
+;; Tests cross-format Orientation=6 handling on JPEG, PNG, and WebP for all 3 orient-policy modes and TIFF variants.
+(def- test-cross-format-orientation ((base-jpg str) (base-png str) (base-webp str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (ml (mdc/media-default-limits))
+         (ex-ii (mk-tiff-orient 6 t))
+         (ex-mm (mk-tiff-orient 6 nil))
+         (icc-s (mk-icc 160 "RGB " 7))
+         (xmp-s "<xmp>ori6</xmp>")
+         ;; Verbatim JPEG & WebP -> auto-oriented decode swaps 4x2 -> 2x4, EXIF parses as 6
+         (j-verb (unwrap-str (mm/media-inject-meta base-jpg (mm/make-mediameta nil ex-ii nil) 'verbatim lim)))
+         (w-verb (unwrap-str (mm/media-inject-meta base-webp (mm/make-mediameta nil ex-ii nil) 'verbatim lim)))
+         (p-verb (unwrap-str (mm/media-inject-meta base-png (mm/make-mediameta nil ex-ii nil) 'verbatim lim)))
+         (e1 (chk (and (match (mdc/decode-image-raster-limits-only-opts j-verb ml 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 2)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 4)
+                                           (fx= (mdc/decodedmedia-orientation dm) 6)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-verb ml 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 2)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 4)
+                                           (fx= (mdc/decodedmedia-orientation dm) 6)))
+                         ((res/Err _) nil))
+                       (match (mm/media-extract-meta p-verb lim)
+                         ((res/Ok m) (let ((ex (mm/mediameta-exif m)))
+                                       (and (not (null ex))
+                                            (match (et/exif-parse-tiff-orientation ex 0 (len ex))
+                                              ((res/Ok o) (fx= o 6))
+                                              ((res/Err _) nil)))))
+                         ((res/Err _) nil))
+                       ;; PNG explicit frame-orient with extracted orientation 6 swaps 4x2 -> 2x4
+                       (match (mdc/decode-image-raster-limits-only-opts p-verb ml 'none t)
+                         ((res/Ok dm)
+                          (match (mf/frame-orient (mdc/decodedmedia-frame dm) 6
+                                                  (mf/frame-default-limits) (mf/pipeline-default-limits))
+                            ((res/Ok fo) (and (fx= (mf/frame-width fo) 2) (fx= (mf/frame-height fo) 4)))
+                            ((res/Err _) nil)))
+                         ((res/Err _) nil)))
+                  "orient6-verbatim-cross-fmt" errs))
+         ;; normalize-to-1: II & MM preserve exact length and patch to 1
+         (j-n-ii (unwrap-str (mm/media-inject-meta base-jpg (mm/make-mediameta nil ex-ii nil) 'normalize-to-1 lim)))
+         (p-n-mm (unwrap-str (mm/media-inject-meta base-png (mm/make-mediameta nil ex-mm nil) 'normalize-to-1 lim)))
+         (w-n-ii (unwrap-str (mm/media-inject-meta base-webp (mm/make-mediameta nil ex-ii nil) 'normalize-to-1 lim)))
+         (e2 (chk (and (match (mdc/decode-image-raster-limits-only-opts j-n-ii ml 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 4)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 2)
+                                           (fx= (mdc/decodedmedia-orientation dm) 1)))
+                         ((res/Err _) nil))
+                       (match (mdc/decode-image-raster-limits-only-opts w-n-ii ml 'all t)
+                         ((res/Ok dm) (and (fx= (mf/frame-width (mdc/decodedmedia-frame dm)) 4)
+                                           (fx= (mf/frame-height (mdc/decodedmedia-frame dm)) 2)
+                                           (fx= (mdc/decodedmedia-orientation dm) 1)))
+                         ((res/Err _) nil))
+                       (match (mm/media-extract-meta j-n-ii lim)
+                         ((res/Ok m) (let ((ex (mm/mediameta-exif m)))
+                                       (and (not (null ex)) (fx= (len ex) (len ex-ii))
+                                            (match (et/exif-parse-tiff-orientation ex 0 (len ex))
+                                              ((res/Ok o) (fx= o 1)) ((res/Err _) nil)))))
+                         ((res/Err _) nil))
+                       (match (mm/media-extract-meta p-n-mm lim)
+                         ((res/Ok m) (let ((ex (mm/mediameta-exif m)))
+                                       (and (not (null ex)) (fx= (len ex) (len ex-mm))
+                                            (match (et/exif-parse-tiff-orientation ex 0 (len ex))
+                                              ((res/Ok o) (fx= o 1)) ((res/Err _) nil)))))
+                         ((res/Err _) nil)))
+                  "orient6-normalize-ii-mm" e1))
+         ;; normalize-to-1: absent tag -> exact no-op; duplicate / wrong type / wrong count / malformed -> Err
+         (ex-abs (mk-tiff-no-orient t))
+         (p-abs (unwrap-str (mm/media-inject-meta base-png (mm/make-mediameta nil ex-abs nil) 'normalize-to-1 lim)))
+         (e3 (chk (and (match (mm/media-extract-meta p-abs lim)
+                         ((res/Ok m) (equal (mm/mediameta-exif m) ex-abs))
+                         ((res/Err _) nil))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil (mk-tiff-dup-orient t) nil) 'normalize-to-1 lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil (mk-tiff-bad-orient 4 1 t) nil) 'normalize-to-1 lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil (mk-tiff-bad-orient 3 2 t) nil) 'normalize-to-1 lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil "BADTIFF!" nil) 'normalize-to-1 lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil ex-ii nil) 'unknown-policy lim)))
+                  "orient-normalize-edge-cases" e2))
+         ;; strip-exif: omits EXIF while keeping ICC & XMP
+         (p-strip (unwrap-str (mm/media-inject-meta base-png (mm/make-mediameta icc-s ex-ii xmp-s) 'strip-exif lim)))
+         (e4 (chk (match (mm/media-extract-meta p-strip lim)
+                    ((res/Ok m) (and (null (mm/mediameta-exif m))
+                                     (equal (mm/mediameta-icc m) icc-s)
+                                     (equal (mm/mediameta-xmp m) xmp-s)))
+                    ((res/Err _) nil))
+                  "orient-strip-exif" e3)))
+    e4))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 4: PNG iTXt 5-field grammar, compressed iTXt, and strict NUL-free UTF-8 XMP
+;; ---------------------------------------------------------------------------
+
+;; Tests compressed & uncompressed PNG iTXt, truncation at all 5 fields, invalid UTF-8, and embedded NUL rejection.
+(def- test-png-itxt-and-utf8 ((base-png str) (base-jpg str) (base-webp str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (xmp-ok "<x:xmpmeta>UTF8 \xc3\xa9 \xe4\xb8\xad \xf0\x9f\x8c\x9f</x:xmpmeta>")
+         ;; Compressed PNG iTXt (compression_flag=1, method=0)
+         (zxmp (z/zlib-compress-level xmp-ok 1))
+         (comp-itxt (mk-png-chunk "iTXt"
+                      (cat "XML:com.adobe.xmp"
+                           (cat (bytes-byte 0)
+                                (cat (bytes-byte 1)
+                                     (cat (bytes-byte 0)
+                                          (cat "en" (cat (bytes-byte 0) (cat (bytes-byte 0) zxmp)))))))))
+         (p-comp (png-insert-after-ihdr base-png comp-itxt))
+         (e1 (chk (match (mm/media-extract-meta p-comp lim)
+                    ((res/Ok m) (equal (mm/mediameta-xmp m) xmp-ok))
+                    ((res/Err _) nil))
+                  "png-compressed-itxt" errs))
+         ;; Truncation at each of the 5 iTXt fields
+         (t1 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" "XML:com.adobe.xmp")))
+         (t2 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (bytes-byte 0)))))
+         (t3 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (bytes-byte 0))))))
+         (t4 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) "en")))))))
+         (t5 (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) "tr"))))))))
+         (e2 (chk (and (is-err? (mm/media-extract-meta t1 lim))
+                       (is-err? (mm/media-extract-meta t2 lim))
+                       (is-err? (mm/media-extract-meta t3 lim))
+                       (is-err? (mm/media-extract-meta t4 lim))
+                       (is-err? (mm/media-extract-meta t5 lim)))
+                  "png-itxt-5field-truncation" e1))
+         ;; Strict NUL-free RFC 3629 UTF-8 rejection on BOTH inject and extract
+         (bad-ff (cat "<a>" (cat (bytes-byte 255) "</a>")))
+         (bad-sur (cat "<a>" (cat (bytes-byte 237) (cat (bytes-byte 160) (cat (bytes-byte 128) "</a>")))))
+         (bad-ovl (cat "<a>" (cat (bytes-byte 192) (cat (bytes-byte 175) "</a>"))))
+         (bad-hi (cat "<a>" (cat (bytes-byte 244) (cat (bytes-byte 144) (cat (bytes-byte 128) (cat (bytes-byte 128) "</a>"))))))
+         (bad-nul (cat "<a>" (cat (bytes-byte 0) "</a>")))
+         (itxt-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+         (p-bad-ff (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-hdr bad-ff))))
+         (p-bad-sur (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-hdr bad-sur))))
+         (p-bad-nul (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-hdr bad-nul))))
+         (e3 (chk (and (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-ff) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-sur) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-ovl) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-hi) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta nil nil bad-nul) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-jpg (mm/make-mediameta nil nil bad-nul) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-webp (mm/make-mediameta nil nil bad-nul) 'verbatim lim))
+                       (is-err? (mm/media-extract-meta p-bad-ff lim))
+                       (is-err? (mm/media-extract-meta p-bad-sur lim))
+                       (is-err? (mm/media-extract-meta p-bad-nul lim)))
+                  "xmp-utf8-and-nul-reject" e2)))
+    e3))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 5: PNG sRGB strip, cICP reject, ICC color-space match, working-mem & 4 MiB round-trip
+;; ---------------------------------------------------------------------------
+
+;; Tests PNG color signaling rules, exact-fit 70 KiB / 1 MiB max-working-bytes, and 4 MiB default-limits round-trip.
+(def- test-png-color-and-budgets ((base-png str) (gray-png str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (icc-rgb (mk-icc 256 "RGB " 11))
+         (icc-gray (mk-icc 256 "GRAY" 13))
+         (p-srgb (png-insert-after-ihdr base-png (mk-png-chunk "sRGB" (bytes-byte 0))))
+         (p-cicp (png-insert-after-ihdr base-png (mk-png-chunk "cICP" (cat (bytes-byte 1) (cat (bytes-byte 13) (cat (bytes-byte 0) (bytes-byte 1)))))))
+         ;; sRGB stripped when injecting ICC; iCCP before IDAT
+         (p-srgb-inj (unwrap-str (mm/media-inject-meta p-srgb (mm/make-mediameta icc-rgb nil nil) 'verbatim lim)))
+         (e1 (chk (and (not (str-contains? p-srgb-inj "sRGB"))
+                       (str-contains? p-srgb-inj "iCCP")
+                       (fx< (string-find p-srgb-inj "iCCP" 0) (string-find p-srgb-inj "IDAT" 0))
+                       (match (mm/media-extract-meta p-srgb-inj lim)
+                         ((res/Ok m) (equal (mm/mediameta-icc m) icc-rgb))
+                         ((res/Err _) nil)))
+                  "png-srgb-strip" errs))
+         ;; cICP rejected when injecting ICC; allowed when icc=nil
+         (e2 (chk (and (is-err? (mm/media-inject-meta p-cicp (mm/make-mediameta icc-rgb nil nil) 'verbatim lim))
+                       (not (is-err? (mm/media-inject-meta p-cicp (mm/make-mediameta nil (mk-tiff-orient 1 t) nil) 'verbatim lim))))
+                  "png-cicp-reject" e1))
+         ;; ICC color space mismatch & < 128B header
+         (e3 (chk (and (is-err? (mm/media-inject-meta base-png (mm/make-mediameta icc-gray nil nil) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta gray-png (mm/make-mediameta icc-rgb nil nil) 'verbatim lim))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta (rep-byte 0 64) nil nil) 'verbatim lim))
+                       (match (mm/media-inject-meta gray-png (mm/make-mediameta icc-gray nil nil) 'verbatim lim)
+                         ((res/Ok gp) (match (mm/media-extract-meta gp lim)
+                                        ((res/Ok m) (equal (mm/mediameta-icc m) icc-gray))
+                                        ((res/Err _) nil)))
+                         ((res/Err _) nil)))
+                  "png-icc-colorspace-match" e2))
+         ;; Exact-fit max-working-bytes on 70 KiB (71,680 B) and 1 MiB (1,048,576 B) ICC profiles
+         (icc-70k (mk-icc 71680 "RGB " 101))
+         (wm-70k (fx+ (fx* 4 71680) 524288))
+         (lim-70k-ok (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 wm-70k 2147483648))
+         (lim-70k-no (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 (fx- wm-70k 1) 2147483648))
+         (icc-1m (mk-icc 1048576 "RGB " 202))
+         (wm-1m (fx+ (fx* 4 1048576) 524288))
+         (lim-1m-ok (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 wm-1m 2147483648))
+         (lim-1m-no (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 (fx- wm-1m 1) 2147483648))
+         (e4 (chk (and (not (is-err? (mm/media-inject-meta base-png (mm/make-mediameta icc-70k nil nil) 'verbatim lim-70k-ok)))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta icc-70k nil nil) 'verbatim lim-70k-no))
+                       (not (is-err? (mm/media-inject-meta base-png (mm/make-mediameta icc-1m nil nil) 'verbatim lim-1m-ok)))
+                       (is-err? (mm/media-inject-meta base-png (mm/make-mediameta icc-1m nil nil) 'verbatim lim-1m-no)))
+                  "png-exact-working-bytes-70k-1m" e3))
+         ;; 4 MiB near-incompressible ICC round-trip under default limits (max-work = 2 Gi)
+         (icc-4m (mk-icc 4194304 "RGB " 303))
+         (p-4m-res (mm/media-inject-meta base-png (mm/make-mediameta icc-4m nil nil) 'verbatim lim))
+         (e5 (chk (match p-4m-res
+                    ((res/Err _) nil)
+                    ((res/Ok p4m)
+                     (match (mm/media-extract-meta p4m lim)
+                       ((res/Ok m) (equal (mm/mediameta-icc m) icc-4m))
+                       ((res/Err _) nil))))
+                  "png-4m-incompressible-icc-roundtrip" e4)))
+    e5))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 6: WebP VP8X preservation, simple-VP8L alpha remux, and double-injection idempotency
+;; ---------------------------------------------------------------------------
+
+;; Tests WebP VP8X ALPH/ANIM/unknown preservation, simple VP8L alpha promotion, and exact-fit idempotency.
+(def- test-webp-and-idempotency ((base-jpg str) (base-png str) (alpha-webp str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (icc-s (mk-icc 144 "RGB " 55))
+         (exif-raw (mk-tiff-orient 6 t))
+         (exif-pref (cat "Exif" (cat (bytes-byte 0) (cat (bytes-byte 0) exif-raw))))
+         (xmp-s "<xmp>webp-ok</xmp>")
+         ;; Synthetic VP8X with anim(0x02) + alpha(0x10) + ICCP(0x20) + EXIF(0x08) + XMP(0x04) = 0x3E
+         (vp8x-c (mk-webp-chunk "VP8X"
+                   (cat (bytes-byte 62) (cat (rep-byte 0 3) (cat (u24le 3) (u24le 1))))))
+         (alph-c (mk-webp-chunk "ALPH" "abc"))
+         (vp8-c (mk-webp-chunk "VP8 " (cat (rep-byte 0 3) (cat (bytes-byte 157) (cat (bytes-byte 1) (cat (bytes-byte 42) (cat (u16le 4) (u16le 2))))))))
+         (anim-c (mk-webp-chunk "ANIM" (cat (u32le 0) (u16le 0))))
+         (unk-c (mk-webp-chunk "FOOB" "hello"))
+         (w-full (mk-webp-riff
+                   (cat vp8x-c
+                        (cat (mk-webp-chunk "ICCP" icc-s)
+                             (cat alph-c
+                                  (cat vp8-c
+                                       (cat anim-c
+                                            (cat unk-c
+                                                 (cat (mk-webp-chunk "EXIF" exif-pref)
+                                                      (mk-webp-chunk "XMP " xmp-s))))))))))
+         ;; Extract strips "Exif\0\0" prefix
+         (e1 (chk (match (mm/media-extract-meta w-full lim)
+                    ((res/Ok m) (and (equal (mm/mediameta-icc m) icc-s)
+                                     (equal (mm/mediameta-exif m) exif-raw)
+                                     (equal (mm/mediameta-xmp m) xmp-s)))
+                    ((res/Err _) nil))
+                  "webp-vp8x-extract-strip-exif-prefix" errs))
+         ;; Strip all metadata -> preserves ALPH->VP8 adjacency, ANIM, FOOB, and VP8X anim|alpha (0x12)
+         (w-stripped (unwrap-str (mm/media-inject-meta w-full (mm/make-mediameta nil nil nil) 'verbatim lim)))
+         (e2 (chk (and (fx= (byte w-stripped 20) 18)
+                       (not (str-contains? w-stripped "ICCP"))
+                       (not (str-contains? w-stripped "EXIF"))
+                       (not (str-contains? w-stripped "XMP "))
+                       (str-contains? w-stripped (cat alph-c vp8-c))
+                       (str-contains? w-stripped anim-c)
+                       (str-contains? w-stripped unk-c))
+                  "webp-vp8x-preserve-alph-anim-unk" e1))
+         ;; Simple VP8L with alpha_is_used=1 promoted to VP8X with alpha bit 0x10 + XMP bit 0x04 = 0x14
+         (w-alpha-inj (unwrap-str (mm/media-inject-meta alpha-webp (mm/make-mediameta nil nil xmp-s) 'verbatim lim)))
+         (e3 (chk (and (string-eq-at w-alpha-inj 12 "VP8X")
+                       (fx= (fxand (byte w-alpha-inj 20) 20) 20)
+                       (match (mm/media-extract-meta w-alpha-inj lim)
+                         ((res/Ok m) (equal (mm/mediameta-xmp m) xmp-s))
+                         ((res/Err _) nil)))
+                  "webp-simple-vp8l-alpha-remux" e2))
+         ;; Double-injection idempotency under exact-fit max-work (JPEG + PNG)
+         (m2 (mm/make-mediameta icc-s exif-raw xmp-s))
+         (j1 (unwrap-str (mm/media-inject-meta base-jpg m2 'verbatim lim)))
+         (j-exact-w (fx+ (fx* 2 (len j1)) (fx+ (len icc-s) (fx+ (len exif-raw) (len xmp-s)))))
+         (j-lim-ok (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 j-exact-w))
+         (j-lim-no (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 (fx- j-exact-w 1)))
+         (p1 (unwrap-str (mm/media-inject-meta base-png m2 'verbatim lim)))
+         (p-exact-w (fx+ (fx+ (fx* 2 (len p1)) (fx+ (len icc-s) (fx+ (len exif-raw) (len xmp-s))))
+                         (fx+ (fx* (len icc-s) 320) 65536)))
+         (p-lim-ok (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 p-exact-w))
+         (p-lim-no (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 (fx- p-exact-w 1)))
+         (e4 (chk (and (match (mm/media-inject-meta j1 m2 'verbatim j-lim-ok)
+                         ((res/Ok j2) (equal j1 j2))
+                         ((res/Err _) nil))
+                       (is-err? (mm/media-inject-meta j1 m2 'verbatim j-lim-no))
+                       (match (mm/media-inject-meta p1 m2 'verbatim p-lim-ok)
+                         ((res/Ok p2) (equal p1 p2))
+                         ((res/Err _) nil))
+                       (is-err? (mm/media-inject-meta p1 m2 'verbatim p-lim-no)))
+                  "double-inject-idempotency-exact-work" e3)))
+    e4))
+
+;; ---------------------------------------------------------------------------
+;; Test Group 7: Adversarial PNG bombs, empty-block flood, bad CRC, trailing zlib, missing IEND
+;; ---------------------------------------------------------------------------
+
+;; Builds a valid 100 MiB (104,857,600 B) zlib bomb from 100 x 1 MiB zero chunks.
+(def- mk-100m-bomb-go ((z1m str) (k i64) (pb i64) (pc i64) (ad i64) (acc (list str))) -> str
+  (let* ((is-last (fx= k 1))
+         (ch (z/deflate-compress-chunk z1m 1 is-last pb pc))
+         (ad2 (z/adler32-update ad z1m))
+         (acc2 (cons (z/deflatechunk-bytes ch) acc)))
+    (if is-last
+      (cat (cat (bytes-byte 120) (bytes-byte 1)) (cat (bytes-concat (reverse acc2)) (u32be ad2)))
+      (mk-100m-bomb-go z1m (fx- k 1) (z/deflatechunk-pending-bits ch) (z/deflatechunk-pending-cnt ch) ad2 acc2))))
+
+;; Tests PNG 100 MiB zlib bomb, empty-dynamic-block flood, bad CRC, trailing zlib bytes, missing IEND, and extract scratch cap.
+(def- test-adversarial-png ((base-png str) (errs (list str))) -> (list str)
+  (let* ((lim (mm/meta-default-limits))
+         (iccp-hdr (cat "ICC" (cat (bytes-byte 0) (bytes-byte 0))))
+         ;; True 100 MiB (104,857,600 B) zlib bomb vs 4 MiB default max-icc-bytes cap
+         (z-100m (mk-100m-bomb-go (rep-byte 0 1048576) 100 0 0 1 nil))
+         (p-bomb (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr z-100m))))
+         (e1 (chk (match (mm/media-extract-meta p-bomb lim)
+                    ((res/Err msg) (equal msg "meta: inflated metadata exceeds limit"))
+                    ((res/Ok _) nil))
+                  "png-iccp-100m-zlib-bomb" errs))
+         ;; Empty-dynamic-block flood: 64 empty dynamic blocks pass; 66 fail with inflate work budget exceeded
+         (p-dyn64 (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (mk-empty-dyn-flood-zlib 64)))))
+         (p-flood (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (mk-empty-dyn-flood-zlib 66)))))
+         (e2 (chk (and (match (mm/media-extract-meta p-dyn64 lim)
+                         ((res/Ok m) (equal (mm/mediameta-icc m) ""))
+                         ((res/Err _) nil))
+                       (match (mm/media-extract-meta p-flood lim)
+                         ((res/Err msg) (equal msg "meta: inflate work budget exceeded"))
+                         ((res/Ok _) nil)))
+                  "png-iccp-empty-dyn-flood" e1))
+         ;; Bad CRC on iCCP, eXIf, iTXt
+         (z-small (z/zlib-compress-level (mk-icc 128 "RGB " 9) 1))
+         (p-bad-crc1 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "iCCP" (cat iccp-hdr z-small))))
+         (p-bad-crc2 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "eXIf" (mk-tiff-orient 1 t))))
+         (itxt-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+         (p-bad-crc3 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "iTXt" (cat itxt-hdr "<x/>"))))
+         (e3 (chk (and (is-err? (mm/media-extract-meta p-bad-crc1 lim))
+                       (is-err? (mm/media-extract-meta p-bad-crc2 lim))
+                       (is-err? (mm/media-extract-meta p-bad-crc3 lim)))
+                  "png-bad-crc-reject" e2))
+         ;; Trailing bytes after valid zlib stream in iCCP
+         (p-trail (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (cat z-small "X")))))
+         (e4 (chk (is-err? (mm/media-extract-meta p-trail lim)) "png-iccp-trailing-zlib" e3))
+         ;; Missing IEND (strip last 12 bytes)
+         (p-no-iend (sub base-png 0 (fx- (len base-png) 12)))
+         (e5 (chk (and (is-err? (mm/media-extract-meta p-no-iend lim))
+                       (is-err? (mm/media-inject-meta p-no-iend (mm/make-mediameta nil nil "<x/>") 'verbatim lim)))
+                  "png-missing-iend" e4))
+         ;; Duplicate iCCP / eXIf / XMP iTXt rejected on extract
+         (iccp-c (mk-png-chunk "iCCP" (cat iccp-hdr z-small)))
+         (exif-c (mk-png-chunk "eXIf" (mk-tiff-orient 1 t)))
+         (xmp-c (mk-png-chunk "iTXt" (cat itxt-hdr "<x/>")))
+         (e6 (chk (and (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat iccp-c iccp-c)) lim))
+                       (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat exif-c exif-c)) lim))
+                       (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat xmp-c xmp-c)) lim)))
+                  "png-duplicate-meta-reject" e5))
+         ;; Extract scratch preflight: 3*cap + 262144 exact vs 1-under
+         (p-small (png-insert-after-ihdr base-png iccp-c))
+         (cap-s 1024)
+         (wm-ext (fx+ (fx* 3 cap-s) 262144))
+         (lim-ext-ok (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 wm-ext 2147483648))
+         (lim-ext-no (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 (fx- wm-ext 1) 2147483648))
+         (e7 (chk (and (not (is-err? (mm/media-extract-meta p-small lim-ext-ok)))
+                       (is-err? (mm/media-extract-meta p-small lim-ext-no)))
+                  "png-extract-scratch-exact" e6)))
+    e7))
+
+;; Encodes a Result Image str using encoder fn f, returning "" on any Err.
+(def- encode-res ((r (res/Result img/Image str)) (f (fn (img/Image) (res/Result str str)))) -> str
+  (match r
+    ((res/Err _) "")
+    ((res/Ok im) (unwrap-str (f im)))))
+
+;; Entrypoint executing all Wave 12 Part B metadata tests; returns "MEDIA_META_OK" on full pass.
+(def main () -> str
+  (let* ((im-rgb (mk-rgb-4x2))
+         (im-gray (mk-gray-4x2))
+         (im-alpha (mk-rgba-alpha-4x2))
+         (base-jpg (encode-res im-rgb (lambda (im) (jenc/jpeg-encode im 80))))
+         (base-png (encode-res im-rgb (lambda (im) (png/png-encode im))))
+         (gray-png (encode-res im-gray (lambda (im) (png/png-encode im))))
+         (base-webp (encode-res im-rgb (lambda (im) (wenc/encode im nil (ic/codec-default-limits)))))
+         (alpha-webp (encode-res im-alpha (lambda (im) (wenc/encode im nil (ic/codec-default-limits)))))
+         (e0 (chk (and (fx> (len base-jpg) 0) (fx> (len base-png) 0)
+                       (fx> (len gray-png) 0) (fx> (len base-webp) 0)
+                       (fx> (len alpha-webp) 0))
+                  "fixture-encode" nil))
+         (e1 (test-geom e0))
+         (e2 (test-jpeg-icc-and-caps base-jpg e1))
+         (e3 (test-cross-format-orientation base-jpg base-png base-webp e2))
+         (e4 (test-png-itxt-and-utf8 base-png base-jpg base-webp e3))
+         (e5 (test-png-color-and-budgets base-png gray-png e4))
+         (e6 (test-webp-and-idempotency base-jpg base-png alpha-webp e5))
+         (e7 (test-adversarial-png base-png e6)))
+    (if (null e7)
+      "MEDIA_META_OK"
+      (cat "FAIL: " (car (reverse e7))))))
