@@ -24,7 +24,8 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `game_render_gl.mjs` (`~8.7 KiB` gzip-9): Unified WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF `AGDL v1` renderer supporting world-theme aurora backdrops (`op=12`), barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian HDR bloom, and automatic Canvas2D fallback.
   - `game_audio.mjs` + `game_audio_worklet.mjs` + `adsp_game_sfx.unshared.wasm` (`4.2 KiB` gzip-9, 0 imports): Off-thread `AudioWorklet` 64-voice polyphonic SVF+ADSR synthesizer emitted directly from `lib/audio_rt/kernels_w2.aln` (`audio_rt.emit_wasm` + `audio_rt.wasm_audit`), with reactive synthwave arpeggiation synced to `active_mutator_gen`, `commit_seq`-keyed deduplication, and headless fallback.
   - `game_rollback_net.mjs` + `rollback_lab.html` (`/games/rollback-lab/`): Playable dual-peer 16-tick rollback netcode lab (supporting both 2D *Plasma Rift* and 3D *Hyperion 3D v2* via `?game=hyperion_3d`) with simulated latency/packet-loss sliders, bit-exact `AGST v1` convergence hashing, and zero-server WebRTC DataChannel P2P pairing.
-  - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 8 games (including *Aether Drift 3D*) with auto-parsed numeric sliders, live `AudioWorklet` synth patching, `FramePacer` telemetry, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
+  - `games_studio.html` (`/games/studio/`): Interactive zero-server `.aln` live-mod studio across all 9 games (including *Aether Drift 3D* and *Void Sentinel 3D*) with `AGMP v2` reactive presets (`when`/`cond`/`pulse`/`lerp`/named `(tel ...)`), auto-parsed numeric sliders, live `AudioWorklet` synth patching, `FramePacer` telemetry, 1-tap `?agmp=` share links, and a browser-side procedural Chaos Director.
+  - `manifest.webmanifest` + `sw.js`: Zero-dependency offline-first Mobile PWA caching all 9 Wasm32 games, WebGL2 Z-buffer renderer, `AudioWorklet`, and `AGMP v2` compiler for instant offline iOS/Android play.
   - `game_store.mjs`: Lazy `db_mobile`-aligned high-score store probing OPFS + WebLocks + Wasm tail calls, falling back cleanly to `localStorage` and in-memory storage on missing APIs or quota errors.
   - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`44.4 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
 
@@ -105,7 +106,7 @@ Run the full AlienGames pure unit test suite, site builder, and headless Wasm32 
 make test-game
 ```
 
-Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 11 pure leaf modules in `lib/game/` and verifies all 75 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
+Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 13 pure leaf modules in `lib/game/` and verifies all 90 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
 
 ```bash
 make verify-game
@@ -126,7 +127,7 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Eleven pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
+Thirteen pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`, `lib/game/math3d_guard.aln`, `lib/game/net_frame_guard.aln`, `lib/game/audio_guard.aln`, `lib/game/cam3d_guard.aln`, `lib/game/lockstep_guard.aln`, `lib/game/agmp_v2_guard.aln`, `lib/game/depth3d_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.
@@ -138,6 +139,8 @@ Eleven pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `li
 - **AudioWorklet `audio_rt` Synth64 Safety (`G-P8`):** Proves exact 128-frame / 512-byte stereo quantum constants, 64-voice slot range, gain & BPM clamps, and 4-byte aligned in-bounds Wasm linear-memory output slicing.
 - **6-DOF Camera, Boost Ring & Particle Guards (`G-P9`):** Proves bounded bank angle (`[-620, 620]` mrad), boost permille (`[0, 1000]`), combo range (`[1, 12]`), positive ring near-plane depth (`>= 850` mm), ring radius (`[750, 1800]` mm), canyon slice cap (`<= 16`), and particle budget (`<= 64`).
 - **Cross-ISA Replay & Rollback Ring Invariants (`G-P10`):** Proves modular 16-slot ring bounds, bounded replay wire length (`<= 3008` bytes), clamped step `dt_us` (`[1000, 50000]`), nonzero seed normalization, rollback horizon monotonicity (`<= 16`), and `FramePacer` ring bounds (`[16, 240]`).
+- **`AGMP v2` Reactive Branch, Telemetry Alias & Desugaring Safety (`G-P11`):** Proves named telemetry alias slots lie in `[0, 6]`, reactive `when`/`cond` recursion depth stays `<= 28`, branch fuel deduction strictly descends under `250000`, `lerp` (`11 + na + nb + nt`) and `pulse` (`13 + nf + nlo + nhi`) desugaring node costs stay strictly bounded, and commit generation counters stay positive and non-wrapping.
+- **WebGL2 Hardware Z-Buffer, Point-Light & Boss Arena Guards (`G-P12`):** Proves 16-bit depth quantization stays inside `[1, 65535]`, strict near/far depth ordering, positive bounded point-light radii (`2*r < vw`), shield HP `[0, 64]`, deterministic boss tier max HP `[56, 1640]`, active bolt caps `[0, 28]`, and PWA offline cache entry caps `[1, 128]`.
 
 ## Writing a New Game
 

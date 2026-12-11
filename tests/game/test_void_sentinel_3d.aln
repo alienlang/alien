@@ -1,0 +1,34 @@
+;;; tests/game/test_void_sentinel_3d.aln -- Pure deterministic unit tests for Game #9 Void Sentinel 3D.
+
+(import result :as r)
+(import game.core :as gcore)
+(import void_sentinel_3d :as vs)
+
+(def- step-n ((st vs/VoidSentinelState) (k i64)) -> vs/VoidSentinelState
+  (if (fx<= k 0) st (step-n (vs/vs-step st "" "" 16667) (fx- k 1))))
+
+(def main () -> i64
+  (let* ((s0 (vs/vs-init 90210 360 640))
+         (s1 (step-n s0 180))
+         (s2 (step-n (vs/vs-init 90210 360 640) 180))
+         (dl1 (vs/vs-render s1 0))
+         (dl2 (vs/vs-render s2 0))
+         (snap (vs/vs-snapshot s1))
+         (tel (vs/vs-telemetry s1)))
+    (cond
+      ((not (gcore/ag-bytes-eq? (vs/vs-game-id) "void_sentinel_3d")) 1)
+      ((not (fx= (len (vs/vs-schema-hash)) 32)) 2)
+      ((not (fx= (len (vs/vs-param-contract)) 1544)) 3)
+      ((not (fx= (vs/vs-state-tick s1) 180)) 4)
+      ((not (gcore/ag-bytes-eq? dl1 dl2)) 5)
+      ((not (fx= (len tel) 512)) 6)
+      ((not (fx> (vs/vs-state-score s1) 0)) 7)
+      (t
+       (match (vs/vs-restore s0 snap)
+         ((r/Err _) 8)
+         ((r/Ok rs)
+          (if (and (fx= (vs/vs-state-tick rs) 180)
+                   (fx= (vs/vs-state-score rs) (vs/vs-state-score s1))
+                   (fx= (vs/vs-state-boss-hp rs) (vs/vs-state-boss-hp s1)))
+            0
+            9)))))))

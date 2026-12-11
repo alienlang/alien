@@ -1,12 +1,14 @@
-;;; examples/games/hyperion_3d/hyperion_3d_native.aln -- Native arm64/x86-64 serve-loop
-;;; entrypoint for Flagship 3D Hyperion 3D v2 (iOS UIKit/Metal, Android JNI, macOS, Linux).
-;;; Holds HyperionState strictly as a tail-recursive loop parameter on the dedicated game
-;;; thread (zero defvar, zero ffi-state-get/set, 100% GC-rooted across frames).
+;;; examples/games/hyperion_3d/hyperion_3d_native.aln -- Multi-game native arm64/x86-64 serve-loop
+;;; entrypoint linking Hyperion 3D v2 (seed%3=0), Aether Drift 3D (seed%3=1), and Void Sentinel 3D
+;;; (seed%3=2) into one zero-WebView native binary (iOS UIKit/Metal, Android JNI, macOS, Linux).
+;;; Holds state strictly as a tail-recursive loop parameter on the dedicated game thread.
 
 (import result :as r)
 (import game.core :as gcore)
 (import game.ffi_native :as gnat)
 (import hyperion_3d :as h3)
+(import aether_drift_3d :as ad)
+(import void_sentinel_3d :as vs)
 
 (extern-c host-wait-cmd "ag_host_wait_cmd" ((ctx c-ptr) (out-hdr-16b c-ptr)) -> i32)
 (extern-c host-in-ptr "ag_host_in_ptr" ((ctx c-ptr)) -> c-ptr)
@@ -16,7 +18,54 @@
 (extern-c host-hdr-scratch "ag_host_hdr_scratch" ((ctx c-ptr)) -> c-ptr)
 (extern-c host-post-reply "ag_host_post_reply" ((ctx c-ptr) (rc i32)) -> i32)
 
-(def- serve-loop ((ctx int) (st-opt (r/Option h3/HyperionState))) -> i64 !ffi
+(data Native3DState
+  (NgHyperion (st h3/HyperionState))
+  (NgAether (st ad/AetherDriftState))
+  (NgSentinel (st vs/VoidSentinelState)))
+
+(def- ng-init ((seed i64) (vw i64) (vh i64)) -> Native3DState
+  (let ((sel (fxmod (fxand seed 2147483647) 3)))
+    (cond
+      ((fx= sel 1) (NgAether (ad/ad-init seed vw vh)))
+      ((fx= sel 2) (NgSentinel (vs/vs-init seed vw vh)))
+      (t (NgHyperion (h3/h3-init seed vw vh))))))
+
+(def- ng-step ((st Native3DState) (in-b str) (ovr-b str) (dt i64)) -> (pair i64 Native3DState)
+  (match st
+    ((NgHyperion s) (let ((r0 (h3/h3-step s in-b ovr-b dt))) (cons (car r0) (NgHyperion (cdr r0)))))
+    ((NgAether s)   (let ((r0 (ad/ad-step s in-b ovr-b dt))) (cons (car r0) (NgAether (cdr r0)))))
+    ((NgSentinel s) (cons 0 (NgSentinel (vs/vs-step s in-b ovr-b dt))))))
+
+(def- ng-render ((st Native3DState)) -> str
+  (match st
+    ((NgHyperion s) (h3/h3-render s))
+    ((NgAether s)   (ad/ad-render s))
+    ((NgSentinel s) (vs/vs-render s 0))))
+
+(def- ng-snapshot ((st Native3DState)) -> str
+  (match st
+    ((NgHyperion s) (h3/h3-snapshot s))
+    ((NgAether s)   (ad/ad-snapshot s))
+    ((NgSentinel s) (vs/vs-snapshot s))))
+
+(def- ng-restore ((buf str)) -> (r/Result Native3DState i64)
+  (match (h3/h3-restore buf)
+    ((r/Ok s) (r/Ok (NgHyperion s)))
+    ((r/Err _)
+     (match (ad/ad-restore buf)
+       ((r/Ok s) (r/Ok (NgAether s)))
+       ((r/Err _)
+        (match (vs/vs-restore (vs/vs-init 90210 360 640) buf)
+          ((r/Ok s) (r/Ok (NgSentinel s)))
+          ((r/Err rc) (r/Err rc))))))))
+
+(def- ng-telemetry ((st Native3DState)) -> str
+  (match st
+    ((NgHyperion s) (h3/h3-telemetry s))
+    ((NgAether s)   (ad/ad-telemetry s))
+    ((NgSentinel s) (vs/vs-telemetry s))))
+
+(def- serve-loop ((ctx int) (st-opt (r/Option Native3DState))) -> i64 !ffi
   (let* ((hdr-p (host-hdr-scratch ctx))
          (has-cmd (host-wait-cmd ctx hdr-p)))
     (if (fx= has-cmd 0)
@@ -33,8 +82,7 @@
              (ovr-b (if (fx> ovr-len 0) (sub raw-in (fx- in-len ovr-len) in-len) ""))
              (cmd (gnat/make-agnativecmd op a0 a1 a2 in-b ovr-b))
              (res (gnat/native-ag-dispatch-one st-opt cmd
-                    h3/h3-init h3/h3-step h3/h3-render
-                    h3/h3-snapshot h3/h3-restore h3/h3-telemetry))
+                    ng-init ng-step ng-render ng-snapshot ng-restore ng-telemetry))
              (next-st (car res))
              (rep (cdr res))
              (rc (gnat/agnativereply-rc rep))

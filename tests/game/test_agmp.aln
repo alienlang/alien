@@ -189,9 +189,32 @@
             ((r/Err _) 305)
             ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 306)))))))))
 
+;; Verifies AGMP v2 reactive sugar: when, unless, cond, not, and, or, lerp, pulse, and named tel aliases.
+(def- test-agmp-v2-reactive () -> i64
+  (let* ((src "(begin (set-param 0 (lerp 10.0 30.0 0.25)) (set-param 1 (pulse 0.05 1.0 3.0)) (when (and (>= (tel tick) 10.0) (not (< (tel score) 5.0))) (set-param 2 42.0)) (unless (or (< (tel tick) 0.0) (> (tel combo) 99.0)) (set-param 3 7.0)) (cond ((> (tel tick) 100.0) (set-param 4 9.0)) ((>= (tel tick) 5.0) (set-param 4 5.0)) (else (set-param 4 1.0))))")
+         (tel (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 64 0.0) 0 12.0) 1 8.0) 2 2.0))
+         (params (make-test-params)))
+    (match (geval/agmp-eval-source src tel params 5)
+      ((r/Err _) 401)
+      ((r/Ok agov)
+       (cond
+         ((not (f64= (bytes-f64-at agov 16) 15.0)) 402) ;; lerp(10,30,0.25) = 15.0
+         ((not (f64= (bytes-f64-at agov 32) 42.0)) 403) ;; when(tick>=10 && !(score<5)) -> 42.0
+         ((not (f64= (bytes-f64-at agov 40) 7.0)) 404)  ;; unless(false || false) -> 7.0
+         ((not (f64= (bytes-f64-at agov 48) 5.0)) 405)  ;; cond second branch -> 5.0
+         ((match (gast/agmp-parse-source "(when (> (tel tick) 0.0))") ((r/None) nil) ((r/Some _) t)) 406)
+         ((match (gast/agmp-parse-source "(tel nonexistent_metric)") ((r/None) nil) ((r/Some _) t)) 407)
+         ((match (gast/agmp-parse-source "(cond (1.0))") ((r/None) nil) ((r/Some _) t)) 408)
+         (t
+          (match (gcomp/agmp-compile-source src)
+            ((r/Err _) 409)
+            ((r/Ok wasm) (if (fx= (gaud/agmp-audit-wasm wasm) 0) 0 410)))))))))
+
 ;; Entry point executing all AGMP parser, evaluator, compiler, and auditor tests.
 (def main () -> i64
   (let ((r1 (test-eval-and-compile)))
     (if (not (fx= r1 0)) r1
       (let ((r2 (test-audit-rejections)))
-        (if (not (fx= r2 0)) r2 (test-safe-math-and-repeat))))))
+        (if (not (fx= r2 0)) r2
+          (let ((r3 (test-safe-math-and-repeat)))
+            (if (not (fx= r3 0)) r3 (test-agmp-v2-reactive))))))))

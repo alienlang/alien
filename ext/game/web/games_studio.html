@@ -51,6 +51,7 @@
         <option value="plasma_rift">Plasma Rift (2D HDR)</option>
         <option value="hyperion_3d">Hyperion 3D v2</option>
         <option value="aether_drift_3d">Aether Drift 3D</option>
+        <option value="void_sentinel_3d">Void Sentinel 3D</option>
         <option value="saucer_breaker">Saucer Breaker</option>
         <option value="nebula_drop">Nebula Drop</option>
         <option value="swarm_gliese">Swarm of Gliese</option>
@@ -101,7 +102,7 @@
     import { AlienAudioRtEngine } from '../assets/game_audio.mjs';
 
     const ALLOWED_GAMES = new Set([
-      'plasma_rift', 'hyperion_3d', 'aether_drift_3d', 'saucer_breaker', 'nebula_drop',
+      'plasma_rift', 'hyperion_3d', 'aether_drift_3d', 'void_sentinel_3d', 'saucer_breaker', 'nebula_drop',
       'swarm_gliese', 'kepler_dash', 'titan_defense'
     ]);
 
@@ -114,12 +115,16 @@
 
     const PRESETS = [
       {
+        name: 'Reactive Combo',
+        src: '(begin\n  (set-param 0 1.45)\n  (set-param 2 (pulse 0.06 1.2 2.4))\n  (when (>= (tel combo) 2.0)\n    (set-param 1 2.25)\n    (set-param 3 1.85))\n  (cond\n    ((>= (tel score) 500.0) (set-param 4 2.1))\n    (else (set-param 4 1.15))))'
+      },
+      {
         name: 'Hypernova',
         src: '(progn\n  (set-param 1 3.0)\n  (set-param 2 5.0)\n  (set-param 6 2.0)\n  (set-param 12 16.0))'
       },
       {
-        name: 'Vortex Sine',
-        src: '(progn\n  (set-param 8 (+ 2.2 (* 1.2 (sin (* (tel 0) 0.05)))))\n  (set-param 11 4.8)\n  (set-param 2 4.0)\n  (set-param 1 5.0))'
+        name: 'Pulse Sine',
+        src: '(begin\n  (set-param 8 (pulse 0.05 1.0 3.4))\n  (set-param 11 4.8)\n  (set-param 2 (lerp 2.0 5.0 (* (tel tick) 0.002)))\n  (set-param 1 5.0))'
       },
       {
         name: 'Overdrive',

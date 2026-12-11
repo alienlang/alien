@@ -1087,6 +1087,203 @@ theorem gp10_pacer_window_clamp_bounds (w : Int) (h0 : -100000 ≤ w) (h1 : w �
     · simp only [c2, ↓reduceDIte]; omega
     · simp only [c2, ↓reduceDIte]; omega
 
+-- ===========================================================================
+-- G-P11: AGMP v2 Reactive Conditionals, Telemetry Aliases & Desugaring Bounds
+-- ===========================================================================
+
+theorem gp11_agmp2_constants_exact :
+    game_agmp_v2_guard_g11_max_tel_alias_typed = 6 ∧
+    game_agmp_v2_guard_g11_max_cond_depth_typed = 28 ∧
+    game_agmp_v2_guard_g11_max_ast_nodes_typed = 512 := by
+  decide
+
+theorem gp11_tel_alias_valid_bounds (idx : Int) (h0 : -1000 ≤ idx) (h1 : idx ≤ 1000) :
+    game_agmp_v2_guard_g11_tel_alias_valid_p_typed idx = true → 0 ≤ idx ∧ idx ≤ 6 := by
+  unfold game_agmp_v2_guard_g11_tel_alias_valid_p_typed
+  rw [wrap_id idx (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 6 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  intro h; omega
+
+theorem gp11_cond_depth_ok_bounds (d : Int) (h0 : -1000 ≤ d) (h1 : d ≤ 1000) :
+    game_agmp_v2_guard_g11_cond_depth_ok_p_typed d = true → 0 ≤ d ∧ d ≤ 28 := by
+  unfold game_agmp_v2_guard_g11_cond_depth_ok_p_typed
+  rw [wrap_id d (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 28 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  intro h; omega
+
+theorem gp11_branch_fuel_strict_descent (fuel cost : Int)
+    (hf0 : -1000000 ≤ fuel) (hf1 : fuel ≤ 1000000)
+    (hc0 : -1000000 ≤ cost) (hc1 : cost ≤ 1000000) :
+    game_agmp_v2_guard_g11_branch_fuel_ok_p_typed fuel cost = true →
+    0 < cost ∧ cost < fuel ∧ fuel ≤ 250000 := by
+  unfold game_agmp_v2_guard_g11_branch_fuel_ok_p_typed
+  rw [wrap_id fuel (by omega) (by omega), wrap_id cost (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 250000 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  intro h; omega
+
+theorem gp11_lerp_node_cost_bounded (na nb nt : Int)
+    (ha0 : 1 ≤ na) (ha1 : na ≤ 128)
+    (hb0 : 1 ≤ nb) (hb1 : nb ≤ 128)
+    (ht0 : 1 ≤ nt) (ht1 : nt ≤ 128) :
+    14 ≤ game_agmp_v2_guard_g11_lerp_node_cost_typed na nb nt ∧
+    game_agmp_v2_guard_g11_lerp_node_cost_typed na nb nt ≤ 395 := by
+  unfold game_agmp_v2_guard_g11_lerp_node_cost_typed
+  rw [wrap_id na (by omega) (by omega), wrap_id nb (by omega) (by omega), wrap_id nt (by omega) (by omega),
+      wrap_id 1 (by decide) (by decide), wrap_id 128 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (((((na < 1 ∨ nb < 1) ∨ nt < 1) ∨ na > 128) ∨ nb > 128) ∨ nt > 128) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [add_id nb nt (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id na (nb + nt) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id 11 (na + (nb + nt)) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+theorem gp11_pulse_node_cost_bounded (nf nlo nhi : Int)
+    (hf0 : 1 ≤ nf) (hf1 : nf ≤ 128)
+    (hl0 : 1 ≤ nlo) (hl1 : nlo ≤ 128)
+    (hh0 : 1 ≤ nhi) (hh1 : nhi ≤ 128) :
+    16 ≤ game_agmp_v2_guard_g11_pulse_node_cost_typed nf nlo nhi ∧
+    game_agmp_v2_guard_g11_pulse_node_cost_typed nf nlo nhi ≤ 397 := by
+  unfold game_agmp_v2_guard_g11_pulse_node_cost_typed
+  rw [wrap_id nf (by omega) (by omega), wrap_id nlo (by omega) (by omega), wrap_id nhi (by omega) (by omega),
+      wrap_id 1 (by decide) (by decide), wrap_id 128 (by decide) (by decide)]
+  simp only [Bool.or_eq_true, decide_eq_true_eq]
+  have hnot : ¬ (((((nf < 1 ∨ nlo < 1) ∨ nhi < 1) ∨ nf > 128) ∨ nlo > 128) ∨ nhi > 128) := by omega
+  simp only [hnot, ↓reduceDIte]
+  rw [add_id nlo nhi (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id nf (nlo + nhi) (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      add_id 13 (nf + (nlo + nhi)) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+theorem gp11_clamp_node_budget_bounds (n : Int) (h0 : -100000 ≤ n) (h1 : n ≤ 100000) :
+    1 ≤ game_agmp_v2_guard_g11_clamp_node_budget_typed n ∧
+    game_agmp_v2_guard_g11_clamp_node_budget_typed n ≤ 512 := by
+  unfold game_agmp_v2_guard_g11_clamp_node_budget_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 512 (by decide) (by decide)]
+  by_cases c1 : n < 1
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : n > 512
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp11_reactive_gen_next_positive (gen : Int) (h0 : -1000 ≤ gen) (h1 : gen ≤ 2000000000) :
+    1 ≤ game_agmp_v2_guard_g11_reactive_gen_next_typed gen ∧
+    game_agmp_v2_guard_g11_reactive_gen_next_typed gen ≤ 1000000000 := by
+  unfold game_agmp_v2_guard_g11_reactive_gen_next_typed
+  rw [wrap_id gen (by omega) (by omega), wrap_id 0 (by decide) (by decide),
+      wrap_id 1000000000 (by decide) (by decide)]
+  by_cases c : gen < 0 ∨ gen ≥ 1000000000
+  · simp only [Bool.or_eq_true, decide_eq_true_eq, c, ↓reduceDIte]; omega
+  · simp only [Bool.or_eq_true, decide_eq_true_eq, c, ↓reduceDIte]
+    rw [add_id gen 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    omega
+
+-- ===========================================================================
+-- G-P12: WebGL2 Hardware Z-Buffer, Point-Light & Void Sentinel 3D Guards
+-- ===========================================================================
+
+theorem gp12_depth3d_constants_exact :
+    game_depth3d_guard_g12_z16_min_typed = 1 ∧
+    game_depth3d_guard_g12_z16_max_typed = 65535 ∧
+    game_depth3d_guard_g12_max_bolts_typed = 28 ∧
+    game_depth3d_guard_g12_shield_count_typed = 4 := by
+  decide
+
+theorem gp12_clamp_z16_bounds (z : Int) (h0 : -1000000 ≤ z) (h1 : z ≤ 1000000) :
+    1 ≤ game_depth3d_guard_g12_clamp_z16_typed z ∧
+    game_depth3d_guard_g12_clamp_z16_typed z ≤ 65535 := by
+  unfold game_depth3d_guard_g12_clamp_z16_typed
+  rw [wrap_id z (by omega) (by omega), wrap_id 1 (by decide) (by decide), wrap_id 65535 (by decide) (by decide)]
+  by_cases c1 : z < 1
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : z > 65535
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp12_depth_ordered_strict (zn zf : Int)
+    (h0 : -100000 ≤ zn) (h1 : zn ≤ 100000) (h2 : -100000 ≤ zf) (h3 : zf ≤ 100000) :
+    game_depth3d_guard_g12_depth_ordered_p_typed zn zf = true →
+    1 ≤ zn ∧ zn < zf ∧ zf ≤ 65535 := by
+  unfold game_depth3d_guard_g12_depth_ordered_p_typed
+  rw [wrap_id zn (by omega) (by omega), wrap_id zf (by omega) (by omega),
+      wrap_id 1 (by decide) (by decide), wrap_id 65535 (by decide) (by decide)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  intro h; omega
+
+theorem gp12_light_radius_ok_strict (r vw : Int)
+    (h0 : -10000 ≤ r) (h1 : r ≤ 10000) (h2 : -10000 ≤ vw) (h3 : vw ≤ 10000) :
+    game_depth3d_guard_g12_light_radius_ok_p_typed r vw = true →
+    0 < r ∧ 2 * r < vw ∧ 240 ≤ vw ∧ vw ≤ 4096 := by
+  unfold game_depth3d_guard_g12_light_radius_ok_p_typed
+  rw [wrap_id r (by omega) (by omega), wrap_id vw (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide),
+      wrap_id 240 (by decide) (by decide), wrap_id 4096 (by decide) (by decide),
+      mul_id r 2 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      wrap_id (r * 2) (by omega) (by omega)]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  intro h; omega
+
+theorem gp12_clamp_shield_hp_bounds (hp : Int) (h0 : -10000 ≤ hp) (h1 : hp ≤ 10000) :
+    0 ≤ game_depth3d_guard_g12_clamp_shield_hp_typed hp ∧
+    game_depth3d_guard_g12_clamp_shield_hp_typed hp ≤ 64 := by
+  unfold game_depth3d_guard_g12_clamp_shield_hp_typed
+  rw [wrap_id hp (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 64 (by decide) (by decide)]
+  by_cases c1 : hp < 0
+  · simp only [c1, ↓reduceDIte]; omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : hp > 64
+    · simp only [c2, ↓reduceDIte]; omega
+    · simp only [c2, ↓reduceDIte]; omega
+
+theorem gp12_boss_max_hp_bounds (tier : Int) (h0 : -1000 ≤ tier) (h1 : tier ≤ 1000) :
+    56 ≤ game_depth3d_guard_g12_boss_max_hp_typed tier ∧
+    game_depth3d_guard_g12_boss_max_hp_typed tier ≤ 1640 := by
+  unfold game_depth3d_guard_g12_boss_max_hp_typed
+  rw [wrap_id tier (by omega) (by omega), wrap_id 1 (by decide) (by decide),
+      wrap_id 100 (by decide) (by decide)]
+  by_cases c1 : tier < 1
+  · simp only [c1, ↓reduceDIte]
+    rw [mul_id 1 16 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+        add_id 40 (1 * 16) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)]
+    omega
+  · simp only [c1, ↓reduceDIte]
+    by_cases c2 : tier > 100
+    · simp only [c2, ↓reduceDIte]
+      rw [mul_id 100 16 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide),
+          add_id 40 (100 * 16) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)]
+      omega
+    · simp only [c2, ↓reduceDIte]
+      rw [mul_id tier 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+          add_id 40 (tier * 16) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+      omega
+
+theorem gp12_clamp_bolt_count_and_pwa_bounds (n : Int) (h0 : -10000 ≤ n) (h1 : n ≤ 10000) :
+    0 ≤ game_depth3d_guard_g12_clamp_bolt_count_typed n ∧
+    game_depth3d_guard_g12_clamp_bolt_count_typed n ≤ 28 ∧
+    (game_depth3d_guard_g12_pwa_cache_entries_ok_p_typed n = true → 1 ≤ n ∧ n ≤ 128) := by
+  unfold game_depth3d_guard_g12_clamp_bolt_count_typed game_depth3d_guard_g12_pwa_cache_entries_ok_p_typed
+  rw [wrap_id n (by omega) (by omega), wrap_id 0 (by decide) (by decide),
+      wrap_id 28 (by decide) (by decide), wrap_id 1 (by decide) (by decide),
+      wrap_id 128 (by decide) (by decide)]
+  refine ⟨?_, ?_, ?_⟩
+  · by_cases c1 : n < 0
+    · simp only [c1, ↓reduceDIte]; omega
+    · simp only [c1, ↓reduceDIte]
+      by_cases c2 : n > 28
+      · simp only [c2, ↓reduceDIte]; omega
+      · simp only [c2, ↓reduceDIte]; omega
+  · by_cases c1 : n < 0
+    · simp only [c1, ↓reduceDIte]; omega
+    · simp only [c1, ↓reduceDIte]
+      by_cases c2 : n > 28
+      · simp only [c2, ↓reduceDIte]; omega
+      · simp only [c2, ↓reduceDIte]; omega
+  · simp only [Bool.and_eq_true, decide_eq_true_eq]
+    intro h; omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -1167,3 +1364,18 @@ end GameProofs
 #print axioms GameProofs.gp10_norm_seed_nonzero
 #print axioms GameProofs.gp10_rollback_window_valid_bounds
 #print axioms GameProofs.gp10_pacer_window_clamp_bounds
+#print axioms GameProofs.gp11_agmp2_constants_exact
+#print axioms GameProofs.gp11_tel_alias_valid_bounds
+#print axioms GameProofs.gp11_cond_depth_ok_bounds
+#print axioms GameProofs.gp11_branch_fuel_strict_descent
+#print axioms GameProofs.gp11_lerp_node_cost_bounded
+#print axioms GameProofs.gp11_pulse_node_cost_bounded
+#print axioms GameProofs.gp11_clamp_node_budget_bounds
+#print axioms GameProofs.gp11_reactive_gen_next_positive
+#print axioms GameProofs.gp12_depth3d_constants_exact
+#print axioms GameProofs.gp12_clamp_z16_bounds
+#print axioms GameProofs.gp12_depth_ordered_strict
+#print axioms GameProofs.gp12_light_radius_ok_strict
+#print axioms GameProofs.gp12_clamp_shield_hp_bounds
+#print axioms GameProofs.gp12_boss_max_hp_bounds
+#print axioms GameProofs.gp12_clamp_bolt_count_and_pwa_bounds

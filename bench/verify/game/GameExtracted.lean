@@ -986,4 +986,194 @@ def game_lockstep_guard_g10_pacer_window_clamp_int (__xal_var_w : Int) : Int :=
 @[simp] def game_lockstep_guard_g10_pacer_window_clamp_typed (__xal_var_w : Int) : Int :=
   (if _h : (aFxWrap __xal_var_w) < (aFxWrap 16) then 16 else (if _h : (aFxWrap __xal_var_w) > (aFxWrap 240) then 240 else __xal_var_w))
 
+/-- Alien type: Int -/
+def game_agmp_v2_guard_g11_max_tel_alias : AVal :=
+  (aRet61 (AVal.int 6))
+
+def game_agmp_v2_guard_g11_max_tel_alias_int : Int :=
+  6
+
+@[simp] def game_agmp_v2_guard_g11_max_tel_alias_typed : Int :=
+  6
+
+/-- Alien type: Int -/
+def game_agmp_v2_guard_g11_max_cond_depth : AVal :=
+  (aRet61 (AVal.int 28))
+
+def game_agmp_v2_guard_g11_max_cond_depth_int : Int :=
+  28
+
+@[simp] def game_agmp_v2_guard_g11_max_cond_depth_typed : Int :=
+  28
+
+/-- Alien type: Int -/
+def game_agmp_v2_guard_g11_max_ast_nodes : AVal :=
+  (aRet61 (AVal.int 512))
+
+def game_agmp_v2_guard_g11_max_ast_nodes_int : Int :=
+  512
+
+@[simp] def game_agmp_v2_guard_g11_max_ast_nodes_typed : Int :=
+  512
+
+/-- Alien type: (idx : Int) -> Bool -/
+def game_agmp_v2_guard_g11_tel_alias_valid_p (__xal_var_idx : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_idx) (if aTruth (aFxGe __xal_var_idx (AVal.int 0)) then (aFxLe __xal_var_idx (AVal.int 6)) else AVal.nil))
+
+@[simp] def game_agmp_v2_guard_g11_tel_alias_valid_p_typed (__xal_var_idx : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_idx) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_idx) <= (aFxWrap 6))))
+
+/-- Alien type: (d : Int) -> Bool -/
+def game_agmp_v2_guard_g11_cond_depth_ok_p (__xal_var_d : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_d) (if aTruth (aFxGe __xal_var_d (AVal.int 0)) then (aFxLe __xal_var_d (AVal.int 28)) else AVal.nil))
+
+@[simp] def game_agmp_v2_guard_g11_cond_depth_ok_p_typed (__xal_var_d : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_d) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_d) <= (aFxWrap 28))))
+
+/-- Alien type: (fuel_v : Int) -> (cost : Int) -> Bool -/
+def game_agmp_v2_guard_g11_branch_fuel_ok_p (__xal_var_fuel : AVal) (__xal_var_cost : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_fuel) (aGuard (aIn61 __xal_var_cost) (if aTruth (aFxGe __xal_var_fuel (AVal.int 0)) then (if aTruth (aFxLe __xal_var_fuel (AVal.int 250000)) then (if aTruth (aFxGt __xal_var_cost (AVal.int 0)) then (aFxLt __xal_var_cost __xal_var_fuel) else AVal.nil) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_agmp_v2_guard_g11_branch_fuel_ok_p_typed (__xal_var_fuel : Int) (__xal_var_cost : Int) : Bool :=
+  ((((decide ((aFxWrap __xal_var_fuel) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_fuel) <= (aFxWrap 250000)))) && (decide ((aFxWrap __xal_var_cost) > (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_cost) < (aFxWrap __xal_var_fuel))))
+
+/-- Alien type: (na : Int) -> (nb : Int) -> (nt : Int) -> Int -/
+def game_agmp_v2_guard_g11_lerp_node_cost (__xal_var_na : AVal) (__xal_var_nb : AVal) (__xal_var_nt : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_na) (aGuard (aIn61 __xal_var_nb) (aGuard (aIn61 __xal_var_nt) (aRet61 (if aTruth (let __xal_or := (aFxLt __xal_var_na (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxLt __xal_var_nb (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxLt __xal_var_nt (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxGt __xal_var_na (AVal.int 128)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxGt __xal_var_nb (AVal.int 128)); if aTruth __xal_or then __xal_or else (aFxGt __xal_var_nt (AVal.int 128))))))) then (AVal.int (-1)) else (aFxAdd (AVal.int 11) (aFxAdd __xal_var_na (aFxAdd __xal_var_nb __xal_var_nt))))))))
+
+@[simp] def game_agmp_v2_guard_g11_lerp_node_cost_typed (__xal_var_na : Int) (__xal_var_nb : Int) (__xal_var_nt : Int) : Int :=
+  (if _h : ((((((decide ((aFxWrap __xal_var_na) < (aFxWrap 1))) || (decide ((aFxWrap __xal_var_nb) < (aFxWrap 1)))) || (decide ((aFxWrap __xal_var_nt) < (aFxWrap 1)))) || (decide ((aFxWrap __xal_var_na) > (aFxWrap 128)))) || (decide ((aFxWrap __xal_var_nb) > (aFxWrap 128)))) || (decide ((aFxWrap __xal_var_nt) > (aFxWrap 128)))) then (-1) else (aFxAddInt 11 (aFxAddInt __xal_var_na (aFxAddInt __xal_var_nb __xal_var_nt))))
+
+/-- Alien type: (nf : Int) -> (nlo : Int) -> (nhi : Int) -> Int -/
+def game_agmp_v2_guard_g11_pulse_node_cost (__xal_var_nf : AVal) (__xal_var_nlo : AVal) (__xal_var_nhi : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_nf) (aGuard (aIn61 __xal_var_nlo) (aGuard (aIn61 __xal_var_nhi) (aRet61 (if aTruth (let __xal_or := (aFxLt __xal_var_nf (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxLt __xal_var_nlo (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxLt __xal_var_nhi (AVal.int 1)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxGt __xal_var_nf (AVal.int 128)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxGt __xal_var_nlo (AVal.int 128)); if aTruth __xal_or then __xal_or else (aFxGt __xal_var_nhi (AVal.int 128))))))) then (AVal.int (-1)) else (aFxAdd (AVal.int 13) (aFxAdd __xal_var_nf (aFxAdd __xal_var_nlo __xal_var_nhi))))))))
+
+@[simp] def game_agmp_v2_guard_g11_pulse_node_cost_typed (__xal_var_nf : Int) (__xal_var_nlo : Int) (__xal_var_nhi : Int) : Int :=
+  (if _h : ((((((decide ((aFxWrap __xal_var_nf) < (aFxWrap 1))) || (decide ((aFxWrap __xal_var_nlo) < (aFxWrap 1)))) || (decide ((aFxWrap __xal_var_nhi) < (aFxWrap 1)))) || (decide ((aFxWrap __xal_var_nf) > (aFxWrap 128)))) || (decide ((aFxWrap __xal_var_nlo) > (aFxWrap 128)))) || (decide ((aFxWrap __xal_var_nhi) > (aFxWrap 128)))) then (-1) else (aFxAddInt 13 (aFxAddInt __xal_var_nf (aFxAddInt __xal_var_nlo __xal_var_nhi))))
+
+/-- Alien type: (n : Int) -> Int -/
+def game_agmp_v2_guard_g11_clamp_node_budget (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (aRet61 (if aTruth (aFxLt __xal_var_n (AVal.int 1)) then (AVal.int 1) else (if aTruth (aFxGt __xal_var_n (AVal.int 512)) then (AVal.int 512) else __xal_var_n))))
+
+def game_agmp_v2_guard_g11_clamp_node_budget_int (__xal_var_n : Int) : Int :=
+  (if (aFxWrap __xal_var_n) < (aFxWrap 1) then 1 else (if (aFxWrap __xal_var_n) > (aFxWrap 512) then 512 else __xal_var_n))
+
+@[simp] def game_agmp_v2_guard_g11_clamp_node_budget_typed (__xal_var_n : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_n) < (aFxWrap 1) then 1 else (if _h : (aFxWrap __xal_var_n) > (aFxWrap 512) then 512 else __xal_var_n))
+
+/-- Alien type: (nodes : Int) -> Bool -/
+def game_agmp_v2_guard_g11_desugar_nodes_ok_p (__xal_var_nodes : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_nodes) (if aTruth (aFxGe __xal_var_nodes (AVal.int 1)) then (aFxLe __xal_var_nodes (AVal.int 512)) else AVal.nil))
+
+@[simp] def game_agmp_v2_guard_g11_desugar_nodes_ok_p_typed (__xal_var_nodes : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_nodes) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_nodes) <= (aFxWrap 512))))
+
+/-- Alien type: (gen : Int) -> Int -/
+def game_agmp_v2_guard_g11_reactive_gen_next (__xal_var_gen : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_gen) (aRet61 (if aTruth (let __xal_or := (aFxLt __xal_var_gen (AVal.int 0)); if aTruth __xal_or then __xal_or else (aFxGe __xal_var_gen (AVal.int 1000000000))) then (AVal.int 1) else (aFxAdd __xal_var_gen (AVal.int 1)))))
+
+@[simp] def game_agmp_v2_guard_g11_reactive_gen_next_typed (__xal_var_gen : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_gen) < (aFxWrap 0))) || (decide ((aFxWrap __xal_var_gen) >= (aFxWrap 1000000000)))) then 1 else (aFxAddInt __xal_var_gen 1))
+
+/-- Alien type: Int -/
+def game_depth3d_guard_g12_z16_min : AVal :=
+  (aRet61 (AVal.int 1))
+
+def game_depth3d_guard_g12_z16_min_int : Int :=
+  1
+
+@[simp] def game_depth3d_guard_g12_z16_min_typed : Int :=
+  1
+
+/-- Alien type: Int -/
+def game_depth3d_guard_g12_z16_max : AVal :=
+  (aRet61 (AVal.int 65535))
+
+def game_depth3d_guard_g12_z16_max_int : Int :=
+  65535
+
+@[simp] def game_depth3d_guard_g12_z16_max_typed : Int :=
+  65535
+
+/-- Alien type: Int -/
+def game_depth3d_guard_g12_max_bolts : AVal :=
+  (aRet61 (AVal.int 28))
+
+def game_depth3d_guard_g12_max_bolts_int : Int :=
+  28
+
+@[simp] def game_depth3d_guard_g12_max_bolts_typed : Int :=
+  28
+
+/-- Alien type: Int -/
+def game_depth3d_guard_g12_shield_count : AVal :=
+  (aRet61 (AVal.int 4))
+
+def game_depth3d_guard_g12_shield_count_int : Int :=
+  4
+
+@[simp] def game_depth3d_guard_g12_shield_count_typed : Int :=
+  4
+
+/-- Alien type: (z : Int) -> Int -/
+def game_depth3d_guard_g12_clamp_z16 (__xal_var_z : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_z) (aRet61 (if aTruth (aFxLt __xal_var_z (AVal.int 1)) then (AVal.int 1) else (if aTruth (aFxGt __xal_var_z (AVal.int 65535)) then (AVal.int 65535) else __xal_var_z))))
+
+def game_depth3d_guard_g12_clamp_z16_int (__xal_var_z : Int) : Int :=
+  (if (aFxWrap __xal_var_z) < (aFxWrap 1) then 1 else (if (aFxWrap __xal_var_z) > (aFxWrap 65535) then 65535 else __xal_var_z))
+
+@[simp] def game_depth3d_guard_g12_clamp_z16_typed (__xal_var_z : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_z) < (aFxWrap 1) then 1 else (if _h : (aFxWrap __xal_var_z) > (aFxWrap 65535) then 65535 else __xal_var_z))
+
+/-- Alien type: (z_near : Int) -> (z_far : Int) -> Bool -/
+def game_depth3d_guard_g12_depth_ordered_p (__xal_var_z_45_near : AVal) (__xal_var_z_45_far : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_z_45_near) (aGuard (aIn61 __xal_var_z_45_far) (if aTruth (aFxGe __xal_var_z_45_near (AVal.int 1)) then (if aTruth (aFxLt __xal_var_z_45_near __xal_var_z_45_far) then (aFxLe __xal_var_z_45_far (AVal.int 65535)) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_depth3d_guard_g12_depth_ordered_p_typed (__xal_var_z_45_near : Int) (__xal_var_z_45_far : Int) : Bool :=
+  (((decide ((aFxWrap __xal_var_z_45_near) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_z_45_near) < (aFxWrap __xal_var_z_45_far)))) && (decide ((aFxWrap __xal_var_z_45_far) <= (aFxWrap 65535))))
+
+/-- Alien type: (r_px : Int) -> (vw : Int) -> Bool -/
+def game_depth3d_guard_g12_light_radius_ok_p (__xal_var_r_45_px : AVal) (__xal_var_vw : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_r_45_px) (aGuard (aIn61 __xal_var_vw) (if aTruth (aFxGt __xal_var_r_45_px (AVal.int 0)) then (if aTruth (aFxGe __xal_var_vw (AVal.int 240)) then (if aTruth (aFxLe __xal_var_vw (AVal.int 4096)) then (aFxLt (aFxMul __xal_var_r_45_px (AVal.int 2)) __xal_var_vw) else AVal.nil) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_depth3d_guard_g12_light_radius_ok_p_typed (__xal_var_r_45_px : Int) (__xal_var_vw : Int) : Bool :=
+  ((((decide ((aFxWrap __xal_var_r_45_px) > (aFxWrap 0))) && (decide ((aFxWrap __xal_var_vw) >= (aFxWrap 240)))) && (decide ((aFxWrap __xal_var_vw) <= (aFxWrap 4096)))) && (decide ((aFxWrap (aFxMulInt __xal_var_r_45_px 2)) < (aFxWrap __xal_var_vw))))
+
+/-- Alien type: (hp : Int) -> Int -/
+def game_depth3d_guard_g12_clamp_shield_hp (__xal_var_hp : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_hp) (aRet61 (if aTruth (aFxLt __xal_var_hp (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_hp (AVal.int 64)) then (AVal.int 64) else __xal_var_hp))))
+
+def game_depth3d_guard_g12_clamp_shield_hp_int (__xal_var_hp : Int) : Int :=
+  (if (aFxWrap __xal_var_hp) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_hp) > (aFxWrap 64) then 64 else __xal_var_hp))
+
+@[simp] def game_depth3d_guard_g12_clamp_shield_hp_typed (__xal_var_hp : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_hp) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_hp) > (aFxWrap 64) then 64 else __xal_var_hp))
+
+/-- Alien type: (tier : Int) -> Int -/
+def game_depth3d_guard_g12_boss_max_hp (__xal_var_tier : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tier) (aRet61 (let __xal_var_tc := (if aTruth (aFxLt __xal_var_tier (AVal.int 1)) then (AVal.int 1) else (if aTruth (aFxGt __xal_var_tier (AVal.int 100)) then (AVal.int 100) else __xal_var_tier)); (aFxAdd (AVal.int 40) (aFxMul __xal_var_tc (AVal.int 16))))))
+
+def game_depth3d_guard_g12_boss_max_hp_int (__xal_var_tier : Int) : Int :=
+  (let __xal_var_tc := (if (aFxWrap __xal_var_tier) < (aFxWrap 1) then 1 else (if (aFxWrap __xal_var_tier) > (aFxWrap 100) then 100 else __xal_var_tier)); (aFxAddInt 40 (aFxMulInt __xal_var_tc 16)))
+
+@[simp] def game_depth3d_guard_g12_boss_max_hp_typed (__xal_var_tier : Int) : Int :=
+  (let __xal_var_tc := (if _h : (aFxWrap __xal_var_tier) < (aFxWrap 1) then 1 else (if _h : (aFxWrap __xal_var_tier) > (aFxWrap 100) then 100 else __xal_var_tier)); (aFxAddInt 40 (aFxMulInt __xal_var_tc 16)))
+
+/-- Alien type: (n : Int) -> Int -/
+def game_depth3d_guard_g12_clamp_bolt_count (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (aRet61 (if aTruth (aFxLt __xal_var_n (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_n (AVal.int 28)) then (AVal.int 28) else __xal_var_n))))
+
+def game_depth3d_guard_g12_clamp_bolt_count_int (__xal_var_n : Int) : Int :=
+  (if (aFxWrap __xal_var_n) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_n) > (aFxWrap 28) then 28 else __xal_var_n))
+
+@[simp] def game_depth3d_guard_g12_clamp_bolt_count_typed (__xal_var_n : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_n) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_n) > (aFxWrap 28) then 28 else __xal_var_n))
+
+/-- Alien type: (n : Int) -> Bool -/
+def game_depth3d_guard_g12_pwa_cache_entries_ok_p (__xal_var_n : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_n) (if aTruth (aFxGe __xal_var_n (AVal.int 1)) then (aFxLe __xal_var_n (AVal.int 128)) else AVal.nil))
+
+@[simp] def game_depth3d_guard_g12_pwa_cache_entries_ok_p_typed (__xal_var_n : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_n) >= (aFxWrap 1))) && (decide ((aFxWrap __xal_var_n) <= (aFxWrap 128))))
+
 end GameExtracted
