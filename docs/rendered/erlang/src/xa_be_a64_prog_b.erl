@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 159 fns, 0 structs | 8 effectful]
+% [Alien pure view (erlang) | 165 fns, 0 structs | 8 effectful]
 -module(alien_mod).
--export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
+-export([xa_be_a64_trampoline_ir/0, xa_be_a64_tramp_catch_only_ir/0, xa_be_a64_tramp_core_ir_shaken/5, xa_be_a64_trampoline_ir_shaken_ext/12, xa_be_a64_trampoline_ir_shaken/3, xa_be_a64_trampoline_ir_opts/1, xa_be_a64_init_syms_loop/3, xa_be_a64_init_bigs_loop/3, xa_be_a64_q_list_split/2, xa_be_a64_f64_two64/0, xa_be_a64_f64_ldexp/2, xa_be_a64_f64_scale_step/4, xa_be_a64_f64_to_bits/1, xa_be_a64_q_init_vec_loop/6, xa_be_a64_init_qvec_heap/6, xa_be_a64_q_init_vec_heap_loop/7, xa_be_a64_q_init_list_loop/6, xa_be_a64_init_qmap/5, xa_be_a64_init_qlist/5, xa_be_a64_init_qval/5, xa_be_a64_init_quotes_loop/4, xa_be_a64_init_program_core/6, xa_be_a64_init_program_ir/3, xa_be_a64_shake_add_clo_ref/2, xa_be_a64_shake_fn_refs_inst/2, xa_be_a64_shake_fn_refs_term/2, xa_be_a64_shake_scan_insts/4, xa_be_a64_shake_scan_blks/4, xa_be_a64_shake_scan_mod_fns/2, xa_be_a64_shake_reg_aliases/3, xa_be_a64_shake_build_rt_maps/4, xa_be_a64_shake_worklist/4, xa_be_a64_shake_filter_fns/3, xa_be_a64_shake_rt_fns/3, xa_be_a64_collect_bclo_flbls/3, xa_be_a64_merge_bclos_loop/3, xa_be_a64_merge_bclos/2, xa_be_a64_collect_lbls_into/2, xa_be_a64_extra_roots/3, xa_be_a64_unused_jit_cli_stubs/1, xa_be_a64_collect_sdefs_into/2, xa_be_a64_collect_chunks_lbls/2, xa_be_a64_finish_elf_from_user_opts/8, xa_be_a64_finish_elf_from_user/7, xa_be_a64_merge_top_fused/3, xa_be_a64_build_elf_from_air_opts/8, xa_be_a64_build_elf_from_cmod/2, xa_be_a64_cmod_with_tgt/1, xa_be_a64_build_elf_from_cmod_tgt/2, xa_be_a64_build_elf_from_air/5, xa_be_a64_compile_elf_packed/1, xa_be_a64_compile_to_elf_file/2, xa_be_a64_jit_ext_tbl/2, xa_be_a64_jit_lookup_ext/2, xa_be_a64_jit_emit_mov64_onto/3, xa_be_a64_jit_add_veneer/5, xa_be_a64_jit_rewrite_code/7, xa_be_a64_jit_rewrite_data/4, xa_be_a64_emit_jit/4, xa_be_a64_data_quote/4, xa_be_a64_compile_jit_from_cmod/3, xa_be_a64_compile_jit/3, xa_be_a64_compile_jit_sandbox/4, xa_be_a64_xao_widen_ext_bcond/3, xa_be_a64_enc_text_xao_bcond_far/6, xa_be_a64_enc_text_xao_cbz_far/7, xa_be_a64_enc_text_xao_tbz_far/8, xa_be_a64_enc_text_xao_loop/6, xa_be_a64_enc_text_xao_chs/1, xa_be_a64_enc_text_xao/1, xa_be_a64_enc_text_xao_bin/1, xa_be_a64_enc_data_xao_loop/5, xa_be_a64_enc_data_xao/1, xa_be_a64_enc_data_xao_bin/1, xa_be_a64_tramp_save_regs/3, xa_be_a64_tramp_load_regs/3, xa_be_a64_tramp_reg_pairs/4, xa_be_a64_tramp_save_tc_loop/3, xa_be_a64_tramp_restore_tc_loop/3, xa_be_a64_tramp_tc_specs/0, xa_be_a64_tramp_init_gc_slots/3, xa_be_a64_tramp_marshal_args_cls/5, xa_be_a64_tramp_load_alien_args/3, xa_be_a64_tramp_marshal_ret/3, xa_be_a64_tramp_err_ret/3, xa_be_a64_tramp_zero_ret/2, xa_be_a64_tramp_sa_tc_onto/3, xa_be_a64_tramp_clear_err_onto/5, xa_be_a64_emit_c_tramp_core_lse_err/8, xa_be_a64_emit_c_tramp_core_lse/7, xa_be_a64_leaf_sig_ok_2/4, xa_be_a64_leaf_sig_ok_p/3, xa_be_a64_leaf_air_ok_p/3, xa_be_a64_leaf_fix_regs/3, xa_be_a64_leaf_stack_tail/1, xa_be_a64_leaf_strip_head/3, xa_be_a64_leaf_labels/4, xa_be_a64_leaf_cc_mask/1, xa_be_a64_leaf_read_p/3, xa_be_a64_leaf_reads_p/4, xa_be_a64_leaf_transfer/8, xa_be_a64_leaf_fpr_ok_p/1, xa_be_a64_leaf_fread_p/2, xa_be_a64_leaf_freads_p/3, xa_be_a64_leaf_ftransfer/9, xa_be_a64_leaf_mins/2, xa_be_a64_leaf_branch_pos/1, xa_be_a64_leaf_mir_ok_p/5, xa_be_a64_leaf_label/2, xa_be_a64_leaf_emit/7, xa_be_a64_leaf_strip_mv/2, xa_be_a64_leaf_strip_dbg/2, xa_be_a64_leaf_clone_fp/7, xa_be_a64_leaf_clone/6, xa_be_a64_leaf_check_args/4, xa_be_a64_leaf_tag_args/3, xa_be_a64_leaf_entry/4, xa_be_a64_leaf_index/3, xa_be_a64_leaf_tramp/4, xa_be_a64_leaf_st_ir/1, xa_be_a64_leaf_st_mir/2, xa_be_a64_leaf_st_air/3, xa_be_a64_leaf_selftest/0, xa_be_a64_emit_c_tramp_core/6, xa_be_a64_emit_export_c_tramp_lbl_opts_lse/6, xa_be_a64_emit_export_c_tramp_lbl_opts/5, xa_be_a64_emit_export_c_tramp_lbl/4, xa_be_a64_emit_callback_tramps_loop/6, xa_be_a64_emit_callback_tramps_lse/5, xa_be_a64_emit_callback_tramps/4, xa_be_a64_emit_export_c_tramp/3, xa_be_a64_emit_lib_lifecycle_wrappers/1, xa_be_a64_emit_pthread_start_tramp/0, xa_be_a64_emit_darwin_main_sized/3, xa_be_a64_emit_darwin_main/2, xa_be_a64_emit_linux_c_main/2, xa_a64_media_leaf_ir/2]).
 
 %% Concatenate all hand-written AArch64 startup, GC, closure, thread, try/catch, and sandbox trampolines.
 xa_be_a64_trampoline_ir() ->
@@ -3125,23 +3125,33 @@ xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc,
 xa_be_a64_emit_c_tramp_core_lse(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP) ->
     xa_be_a64_emit_c_tramp_core_lse_err(CSym, AlienFn, Params, RetTy, LibP, TgtDesc, LseP, 0).
 
-%% Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
-%% need the general conversion unless we can prove their range, not just their tag.
-xa_be_a64_leaf_sig_ok_p(Params, RetTy, N) ->
+%% Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+%% returning `i64`/`int`/`bool`/`void`/`f64`.
+xa_be_a64_leaf_sig_ok_2(Params, RetTy, Ng, Nf) ->
     case (Params =:= nil orelse Params =:= []) of
-        true -> xa_be_a64_in_list_p(RetTy, ["i64", "int", "bool", "void"]);
+        true -> xa_be_a64_in_list_p(RetTy, ["i64", "int", "bool", "void", "f64"]);
         false ->
             Fty = xa_be_x64_param_fty(al_car(Params)),
-            case (N < 8) of
-                true ->
-                    case (al_truthy(xa_be_x64_leaf_int_fty_p(Fty)) orelse (Fty =:= "bool")) of
+            case (Fty =:= "f64") of
+                true -> case (Nf < 8) of
+                    true ->
+                        xa_be_a64_leaf_sig_ok_2(al_cdr(Params), RetTy, Ng, al_wrap((Nf + 1)));
+                    false -> nil
+                end;
+                false -> case (al_truthy(xa_be_x64_leaf_int_fty_p(Fty)) orelse (Fty =:= "bool")) of
+                    true -> case (Ng < 8) of
                         true ->
-                            xa_be_a64_leaf_sig_ok_p(al_cdr(Params), RetTy, al_wrap((N + 1)));
+                            xa_be_a64_leaf_sig_ok_2(al_cdr(Params), RetTy, al_wrap((Ng + 1)), Nf);
                         false -> nil
                     end;
-                false -> nil
+                    false -> nil
+                end
             end
     end.
+
+%% Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs.
+xa_be_a64_leaf_sig_ok_p(Params, RetTy, N) ->
+    xa_be_a64_leaf_sig_ok_2(Params, RetTy, N, 0).
 
 %% Share the architecture-independent AIR-L proof with x64: strict val/SSA
 %% shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
@@ -3152,19 +3162,19 @@ xa_be_a64_leaf_air_ok_p(Fn, Params, RetTy) ->
         false -> nil
     end.
 
-%% Record which argument registers the C entry will initialize to tagged fixnums.
+%% Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
 xa_be_a64_leaf_fix_regs(Params, I, Acc) ->
     case (Params =:= nil orelse Params =:= []) of
         true -> Acc;
         false ->
-            xa_be_a64_leaf_fix_regs(
-                al_cdr(Params),
-                al_wrap((I + 1)),
-                case al_truthy(xa_be_x64_leaf_int_fty_p(xa_be_x64_param_fty(al_car(Params)))) of
-                    true -> al_cons(I, Acc);
-                    false -> Acc
+            Fty = xa_be_x64_param_fty(al_car(Params)),
+            case (Fty =:= "f64") of
+                true -> xa_be_a64_leaf_fix_regs(al_cdr(Params), I, Acc);
+                false -> case al_truthy(xa_be_x64_leaf_int_fty_p(Fty)) of
+                    true -> xa_be_a64_leaf_fix_regs(al_cdr(Params), al_wrap((I + 1)), al_cons(I, Acc));
+                    false -> xa_be_a64_leaf_fix_regs(al_cdr(Params), al_wrap((I + 1)), Acc)
                 end
-            )
+            end
     end.
 
 %% Identify the only removable stack check: the canonical frameless check, at
@@ -3294,9 +3304,62 @@ end)));
         false -> fail
     end.
 
+%% True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
+xa_be_a64_leaf_fpr_ok_p(R) ->
+    (is_number(R) andalso (((R >= 0) andalso (R =< 7)) orelse ((R >= 16) andalso (R =< 31)))).
+
+%% Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
+xa_be_a64_leaf_fread_p(R, Defs) ->
+    case al_truthy(xa_be_a64_leaf_fpr_ok_p(R)) of
+        true ->
+            (not ((Defs band al_wrap((1 bsl (al_wrap((24 + R)) band 63)))) =:= 0));
+        false -> nil
+    end.
+
+%% Tail-recursively check FPR read operands at MIR positions `positions`.
+xa_be_a64_leaf_freads_p(Ins, Positions, Defs) ->
+    case (Positions =:= nil orelse Positions =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_be_a64_leaf_fread_p(al_nth(al_car(Positions), Ins), Defs)) of
+            true -> xa_be_a64_leaf_freads_p(Ins, al_cdr(Positions), Defs);
+            false -> nil
+        end
+    end.
+
+%% Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes.
+xa_be_a64_leaf_ftransfer(Ins, Defs, Arity, Greads, Freads, ZrP, Wkind, CcPos, FlagsDef) ->
+    Dst = al_nth(1, Ins),
+    Cc = case al_truthy(CcPos) of
+        true -> xa_be_a64_leaf_cc_mask(al_nth(CcPos, Ins));
+        false -> 0
+    end,
+    WOk = case (Wkind =:= nil orelse Wkind =:= []) of
+        true -> true;
+        false -> case (Wkind =:= fpr) of
+            true -> xa_be_a64_leaf_fpr_ok_p(Dst);
+            false -> (is_number(Dst) andalso (Dst >= 0) andalso (Dst =< 17))
+        end
+    end,
+    WBit = case (Wkind =:= nil orelse Wkind =:= []) of
+        true -> 0;
+        false -> case (Wkind =:= fpr) of
+            true -> al_wrap((1 bsl (al_wrap((24 + Dst)) band 63)));
+            false -> al_wrap((1 bsl (Dst band 63)))
+        end
+    end,
+    case ((xa_list_len(Ins) =:= Arity) andalso
+        al_truthy(WOk) andalso
+        (Cc >= 0) andalso
+        ((Cc band Defs) =:= Cc) andalso
+        al_truthy(xa_be_a64_leaf_reads_p(Ins, Greads, Defs, ZrP)) andalso
+        al_truthy(xa_be_a64_leaf_freads_p(Ins, Freads, Defs))) of
+        true -> (Defs bor al_wrap((FlagsDef + WBit)));
+        false -> fail
+    end.
+
 %% MIR allowlist, with explicit architectural read/write fields. No framing,
-%% SP, platform register x18, TC, memory (except rt_val_t), FP, call,
-%% indirect control flow, division, or syscall may reach the clone.
+%% SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+%% memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
 xa_be_a64_leaf_mins(Ins, Defs) ->
     case al_car(Ins) of
         lbl -> Defs;
@@ -3337,6 +3400,13 @@ xa_be_a64_leaf_mins(Ins, Defs) ->
             true -> xa_be_a64_leaf_transfer(Ins, Defs, 3, nil, nil, true, nil, 0);
             false -> fail
         end;
+        AlCase_18 when AlCase_18 =:= 'fadd-d'; AlCase_18 =:= 'fsub-d'; AlCase_18 =:= 'fmul-d'; AlCase_18 =:= 'fdiv-d' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 4, nil, [2, 3], nil, fpr, nil, 0);
+        AlCase_19 when AlCase_19 =:= 'fsqrt-d'; AlCase_19 =:= 'fmov-dd' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 3, nil, [2], nil, fpr, nil, 0);
+        AlCase_20 when AlCase_20 =:= 'fmadd-d'; AlCase_20 =:= 'fmsub-d' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 5, nil, [2, 3, 4], nil, fpr, nil, 0);
+        AlCase_21 when AlCase_21 =:= 'fmov-dx'; AlCase_21 =:= 'scvtf-dx' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 3, [2], nil, true, fpr, nil, 0);
+        'fmov-xd' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 3, nil, [2], nil, gpr, nil, 0);
+        'fcmp-d' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 3, nil, [1, 2], nil, nil, nil, 15728640);
+        'fcsel-d' -> xa_be_a64_leaf_ftransfer(Ins, Defs, 5, nil, [2, 3], nil, fpr, 4, 0);
         _ -> fail
     end.
 
@@ -3380,7 +3450,13 @@ xa_be_a64_leaf_mir_ok_p(Code, Labels, Wl, Seen, RetTy) ->
                     case ((Next =:= fail) orelse (al_truthy(Dst) andalso (Target =:= nil orelse Target =:= []))) of
                         true -> fail;
                         false -> case (Op =:= ret) of
-                            true -> case ((RetTy =:= "void") orelse al_truthy(xa_be_a64_leaf_read_p(0, Defs, nil))) of
+                            true -> case al_truthy(case (RetTy =:= "void") of
+                                true -> true;
+                                false -> case (RetTy =:= "f64") of
+                                    true -> xa_be_a64_leaf_fread_p(0, Defs);
+                                    false -> xa_be_a64_leaf_read_p(0, Defs, nil)
+                                end
+                            end) of
                                 true -> xa_be_a64_leaf_mir_ok_p(Code, Labels, al_cdr(Wl), Seen1, RetTy);
                                 false -> fail
                             end;
@@ -3494,8 +3570,8 @@ xa_be_a64_leaf_strip_dbg(Xs, Acc) ->
         end
     end.
 
-%% Verify and clone the compiled body or decline without changing the export.
-xa_be_a64_leaf_clone(Ir, Flbl, CSym, Fixr, Nargs, RetTy) ->
+%% Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly.
+xa_be_a64_leaf_clone_fp(Ir, Flbl, CSym, Fixr, Ngpr, Nfpr, RetTy) ->
     Rest = case ((is_list(Ir) andalso Ir =/= []) andalso (al_car(Ir) =:= [lbl, Flbl])) of
         true -> xa_be_a64_leaf_strip_dbg(al_cdr(Ir), nil);
         false -> fail
@@ -3505,16 +3581,10 @@ xa_be_a64_leaf_clone(Ir, Flbl, CSym, Fixr, Nargs, RetTy) ->
             Body = xa_be_a64_leaf_strip_head(xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(Rest), nil), Fixr, nil),
             Labels = xa_be_a64_leaf_labels(Body, 0, #{}, al_put(#{}, al_str(Flbl), true)),
             Code = xa_air_list_to_vec(Body),
+            InitDefs = (al_wrap((al_wrap((1 bsl (Ngpr band 63))) - 1)) bor al_wrap((al_wrap((al_wrap((1 bsl (Nfpr band 63))) - 1)) bsl 24))),
             Seen = case (Labels =:= fail) of
                 true -> fail;
-                false ->
-                    xa_be_a64_leaf_mir_ok_p(
-                        Code,
-                        Labels,
-                        [al_cons(0, al_wrap((al_wrap((1 bsl (Nargs band 63))) - 1)))],
-                        #{},
-                        RetTy
-                    )
+                false -> xa_be_a64_leaf_mir_ok_p(Code, Labels, [al_cons(0, InitDefs)], #{}, RetTy)
             end,
             case (Seen =:= fail) of
                 true -> nil;
@@ -3532,46 +3602,56 @@ xa_be_a64_leaf_clone(Ir, Flbl, CSym, Fixr, Nargs, RetTy) ->
         false -> nil
     end.
 
+%% Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export.
+xa_be_a64_leaf_clone(Ir, Flbl, CSym, Fixr, Nargs, RetTy) ->
+    xa_be_a64_leaf_clone_fp(Ir, Flbl, CSym, Fixr, Nargs, 0, RetTy).
+
 %% Reject out-of-range integer/pointer args before touching any incoming C
-%% register. Compare an i64 against its sign-extended low 61 bits; unsigned
-%% arguments (including c-ptr) must have all of bits 63:60 clear.
+%% register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 xa_be_a64_leaf_check_args(Ps, I, Slow, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
         false ->
             Fty = xa_be_x64_param_fty(al_car(Ps)),
-            A = case ((Fty =:= "i64") orelse (Fty =:= "int")) of
-                true -> [[bcond, "ne", Slow] | [['cmp-r', I, 9] | al_cons([sbfm, 9, I, 0, 60], Acc)]];
-                false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
-                    true -> [[cbnz, 9, Slow] | al_cons([ubfm, 9, I, 60, 63], Acc)];
-                    false -> Acc
-                end
-            end,
-            xa_be_a64_leaf_check_args(al_cdr(Ps), al_wrap((I + 1)), Slow, A)
+            case (Fty =:= "f64") of
+                true -> xa_be_a64_leaf_check_args(al_cdr(Ps), I, Slow, Acc);
+                false ->
+                    A = case ((Fty =:= "i64") orelse (Fty =:= "int")) of
+                        true -> [[bcond, "ne", Slow] | [['cmp-r', I, 9] | al_cons([sbfm, 9, I, 0, 60], Acc)]];
+                        false -> case ((Fty =:= "u64") orelse (Fty =:= "c-ptr")) of
+                            true -> [[cbnz, 9, Slow] | al_cons([ubfm, 9, I, 60, 63], Acc)];
+                            false -> Acc
+                        end
+                    end,
+                    xa_be_a64_leaf_check_args(al_cdr(Ps), al_wrap((I + 1)), Slow, A)
+            end
     end.
 
-%% Tag the scalars after the last possible fallback. Ignore the unspecified
-%% upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+%% Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 xa_be_a64_leaf_tag_args(Ps, I, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> Acc;
         false ->
             Fty = xa_be_x64_param_fty(al_car(Ps)),
-            A = case (Fty =:= "bool") of
-                true -> _Th1 = Acc,
-                _Th2 = al_cons(['adr-ldr-x', 9, "rt_val_t"], _Th1),
-                _Th3 = al_cons([movz, 10, 7, 0], _Th2),
-                _Th4 = al_cons(['tst-bm', I, 0, 7], _Th3),
-                al_cons([csel, I, 9, 10, "ne"], _Th4);
-                false -> case (Fty =:= "i32") of
-                    true -> [[ubfm, I, I, 61, 60] | al_cons([sbfm, I, I, 0, 31], Acc)];
-                    false -> case (Fty =:= "u32") of
-                        true -> al_cons([ubfm, I, I, 61, 31], Acc);
-                        false -> al_cons([ubfm, I, I, 61, 60], Acc)
-                    end
-                end
-            end,
-            xa_be_a64_leaf_tag_args(al_cdr(Ps), al_wrap((I + 1)), A)
+            case (Fty =:= "f64") of
+                true -> xa_be_a64_leaf_tag_args(al_cdr(Ps), I, Acc);
+                false ->
+                    A = case (Fty =:= "bool") of
+                        true -> _Th1 = Acc,
+                        _Th2 = al_cons(['adr-ldr-x', 9, "rt_val_t"], _Th1),
+                        _Th3 = al_cons([movz, 10, 7, 0], _Th2),
+                        _Th4 = al_cons(['tst-bm', I, 0, 7], _Th3),
+                        al_cons([csel, I, 9, 10, "ne"], _Th4);
+                        false -> case (Fty =:= "i32") of
+                            true -> [[ubfm, I, I, 61, 60] | al_cons([sbfm, I, I, 0, 31], Acc)];
+                            false -> case (Fty =:= "u32") of
+                                true -> al_cons([ubfm, I, I, 61, 31], Acc);
+                                false -> al_cons([ubfm, I, I, 61, 60], Acc)
+                            end
+                        end
+                    end,
+                    xa_be_a64_leaf_tag_args(al_cdr(Ps), al_wrap((I + 1)), A)
+            end
     end.
 
 %% Acquire publication of the lifecycle state before observing library globals.
@@ -3628,20 +3708,44 @@ xa_be_a64_leaf_tramp(D, Flbl, Idx, General) ->
     CSym = xa_ffi_exp_c_sym(D),
     Ps = xa_ffi_exp_params(D),
     Rt = al_str(xa_ffi_exp_ret(D)),
-    Clone = case ((is_list(Hit) andalso Hit =/= []) andalso
-        (al_car(General) =:= [lbl, CSym]) andalso
-        (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D)))) andalso
-        al_truthy(xa_be_a64_leaf_air_ok_p(al_car(Hit), Ps, Rt))) of
+    HasF64 = case (Rt =:= "f64") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_be_leaf_has_f64_p(Ps)
+    end,
+    OkHdr = case (is_list(Hit) andalso Hit =/= []) of
         true ->
-            xa_be_a64_leaf_clone(
-                al_cdr(Hit),
-                Flbl,
-                CSym,
-                xa_be_a64_leaf_fix_regs(Ps, 0, nil),
-                xa_list_len(Ps),
-                Rt
-            );
+            case (al_car(General) =:= [lbl, CSym]) of
+                true ->
+                    case al_truthy(xa_be_a64_leaf_sig_ok_p(Ps, Rt, 0)) of
+                        true ->
+                            (string:lowercase(al_str(xa_air_fn_name(al_car(Hit)))) =:= string:lowercase(al_str(xa_ffi_exp_alien_fn(D))));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
         false -> nil
+    end,
+    Clone = case (not al_truthy(OkHdr)) of
+        true -> nil;
+        false -> case al_truthy(HasF64) of
+            true -> Lfn = xa_be_leaf_unbox_air(al_car(Hit), Ps, Rt),
+            case (Lfn =:= nil orelse Lfn =:= []) of
+                true -> nil;
+                false -> xa_be_a64_leaf_compile_clone(Lfn, Flbl, CSym, Ps, Rt)
+            end;
+            false -> case al_truthy(xa_be_x64_leaf_air_ok_p(al_car(Hit), Ps, Rt)) of
+                true -> xa_be_a64_leaf_clone(
+                    al_cdr(Hit),
+                    Flbl,
+                    CSym,
+                    xa_be_a64_leaf_fix_regs(Ps, 0, nil),
+                    xa_list_len(Ps),
+                    Rt
+                );
+                false -> nil
+            end
+        end
     end,
     case (Clone =:= nil orelse Clone =:= []) of
         true -> General;
@@ -3705,7 +3809,10 @@ xa_be_a64_leaf_selftest() ->
             [syscall, nil, [[svc, 0], [ret]]],
             [break, nil, [[brk, 0]]],
             [divide, nil, [[udiv, 0, 0, 1], [ret]]],
-            [fp, nil, [['fmov-dx', 0, 1], [ret]]],
+            ['fp-ok', true, [['fmov-dx', 0, 1], ['fadd-d', 0, 0, 0], ['fmov-xd', 0, 0], [ret]]],
+            ['fp-callee-save', nil, [['fmov-dx', 8, 1], [ret]]],
+            ['fp-uninit', nil, [['fadd-d', 0, 0, 1], [ret]]],
+            ['fp-mem', nil, [['ldr-d', 0, 1, 0], [ret]]],
             [tls, nil, [['mrs-tpidr', 0], [ret]]],
             [store, nil, [['str-x', 0, 1, 0], [ret]]],
             [load, nil, [['ldr-x', 0, 1, 0], [ret]]],
@@ -3865,7 +3972,8 @@ xa_be_a64_leaf_selftest() ->
             ],
             ["A-stack-parameter", xa_be_a64_leaf_sig_ok_p(Ip, "i64", 8), nil],
             ["A-range-checked-return", xa_be_a64_leaf_sig_ok_p(Ip, "u32", 0), nil],
-            ["A-fp-parameter", xa_be_a64_leaf_sig_ok_p([["x" | "f64"]], "void", 0), nil]
+            ["A-f64-parameter", xa_be_a64_leaf_sig_ok_p([["x" | "f64"]], "f64", 0), true],
+            ["A-f32-parameter", xa_be_a64_leaf_sig_ok_p([["x" | "f32"]], "void", 0), nil]
         ],
         0
     ),

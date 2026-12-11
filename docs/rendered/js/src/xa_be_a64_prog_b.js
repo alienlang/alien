@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 8 effectful]
+// [Alien pure view (js) | 165 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -8,16 +8,14 @@ const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only n
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
 const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
-function al_equal(a, b) { // equal: structural; returns true or null
-  if (a === b) return true;
+function al_equal(a, b) { // equal: structural (NaN != NaN even in shared containers); returns true or null
+  if (a === null || typeof a !== "object") return a === b ? true : null;
+  if (b === null || typeof b !== "object") return null;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
-  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
-  if (a && b && typeof a === "object" && typeof b === "object") {
-    if (a.constructor !== b.constructor) return null;
-    const ka = Object.keys(a), kb = Object.keys(b);
-    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
-  }
-  return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(k, k) === true && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a.constructor !== b.constructor) return null;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
 }
 function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out = [];
@@ -39,7 +37,8 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
-function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+function al_len(v) { // len: nil -> 0n, strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  if (v === null) return 0n;
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
@@ -2705,24 +2704,27 @@ function xaBeA64EmitCTrampCoreLse(cSym, alienFn, params, retTy, libP, tgtDesc, l
 }
 
 /**
- * Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
- * need the general conversion unless we can prove their range, not just their tag.
+ * Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+ * returning `i64`/`int`/`bool`/`void`/`f64`.
  */
-function xaBeA64LeafSigOkP(params, retTy, n) {
+function xaBeA64LeafSigOk2(params, retTy, ng, nf) {
   if ((params === null)) {
-    return xaBeA64InListP(retTy, ["i64", "int", "bool", "void"]);
+    return xaBeA64InListP(retTy, ["i64", "int", "bool", "void", "f64"]);
   } else {
     const fty = xaBeX64ParamFty(head(params));
-    return (
-      (n < 8n)
-        ? (
-          al_truthy(al_or(xaBeX64LeafIntFtyP(fty), () => al_equal(fty, "bool")))
-            ? xaBeA64LeafSigOkP(tail(params), retTy, al_wrap((n + 1n)))
-            : null
-        )
-        : null
-    );
+    if (al_equal(fty, "f64")) {
+      return ((nf < 8n) ? xaBeA64LeafSigOk2(tail(params), retTy, ng, al_wrap((nf + 1n))) : null);
+    } else if ((al_truthy(xaBeX64LeafIntFtyP(fty)) || al_equal(fty, "bool"))) {
+      return ((ng < 8n) ? xaBeA64LeafSigOk2(tail(params), retTy, al_wrap((ng + 1n)), nf) : null);
+    } else {
+      return null;
+    }
   }
+}
+
+/** Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs. */
+function xaBeA64LeafSigOkP(params, retTy, n) {
+  return xaBeA64LeafSigOk2(params, retTy, n, 0n);
 }
 
 /**
@@ -2733,12 +2735,19 @@ function xaBeA64LeafAirOkP(fn, params, retTy) {
   return (al_truthy(xaBeA64LeafSigOkP(params, retTy, 0n)) ? xaBeX64LeafAirOkP(fn, params, retTy) : null);
 }
 
-/** Record which argument registers the C entry will initialize to tagged fixnums. */
+/** Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params). */
 function xaBeA64LeafFixRegs(params, i, acc) {
   if ((params === null)) {
     return acc;
   } else {
-    return xaBeA64LeafFixRegs(tail(params), al_wrap((i + 1n)), (al_truthy(xaBeX64LeafIntFtyP(xaBeX64ParamFty(head(params)))) ? cons(i, acc) : acc));
+    const fty = xaBeX64ParamFty(head(params));
+    if (al_equal(fty, "f64")) {
+      return xaBeA64LeafFixRegs(tail(params), i, acc);
+    } else if (al_truthy(xaBeX64LeafIntFtyP(fty))) {
+      return xaBeA64LeafFixRegs(tail(params), al_wrap((i + 1n)), cons(i, acc));
+    } else {
+      return xaBeA64LeafFixRegs(tail(params), al_wrap((i + 1n)), acc);
+    }
   }
 }
 
@@ -2872,10 +2881,56 @@ function xaBeA64LeafTransfer(ins, defs, arity, reads, zrP, writeP, ccPos, flagsD
   }
 }
 
+/** True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved). */
+function xaBeA64LeafFprOkP(r) {
+  return (
+    numberp(r) &&
+    ((al_bool((r >= 0n)) && al_bool((r <= 7n))) || (al_bool((r >= 16n)) && al_bool((r <= 31n))))
+  );
+}
+
+/** Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`). */
+function xaBeA64LeafFreadP(r, defs) {
+  return (
+    al_truthy(xaBeA64LeafFprOkP(r))
+      ? al_bool((!((defs & al_wrap((1n << (al_wrap((24n + r)) & 63n)))) === 0n)))
+      : null
+  );
+}
+
+/** Tail-recursively check FPR read operands at MIR positions `positions`. */
+function xaBeA64LeafFreadsP(ins, positions, defs) {
+  if ((positions === null)) {
+    return true;
+  } else if (al_truthy(xaBeA64LeafFreadP(nth(head(positions), ins), defs))) {
+    return xaBeA64LeafFreadsP(ins, tail(positions), defs);
+  } else {
+    return null;
+  }
+}
+
+/** Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes. */
+function xaBeA64LeafFtransfer(ins, defs, arity, greads, freads, zrP, wkind, ccPos, flagsDef) {
+  const dst = nth(1n, ins);
+  const cc = (al_truthy(ccPos) ? xaBeA64LeafCcMask(nth(ccPos, ins)) : 0n);
+  const wOk = ((wkind === null) ? true : (al_eq(wkind, sym("fpr")) ? xaBeA64LeafFprOkP(dst) : (numberp(dst) && (al_bool((dst >= 0n)) && al_bool((dst <= 17n))))));
+  const wBit = ((wkind === null) ? 0n : (al_eq(wkind, sym("fpr")) ? al_wrap((1n << (al_wrap((24n + dst)) & 63n))) : al_wrap((1n << (dst & 63n)))));
+  if (((xaListLen(ins) === arity) &&
+    al_truthy(wOk) &&
+    (cc >= 0n) &&
+    ((cc & defs) === cc) &&
+    al_truthy(xaBeA64LeafReadsP(ins, greads, defs, zrP)) &&
+    al_truthy(xaBeA64LeafFreadsP(ins, freads, defs)))) {
+    return (defs | al_wrap((flagsDef + wBit)));
+  } else {
+    return sym("fail");
+  }
+}
+
 /**
  * MIR allowlist, with explicit architectural read/write fields. No framing,
- * SP, platform register x18, TC, memory (except rt_val_t), FP, call,
- * indirect control flow, division, or syscall may reach the clone.
+ * SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+ * memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
  */
 function xaBeA64LeafMins(ins, defs) {
   switch (head(ins)) {
@@ -3049,6 +3104,40 @@ function xaBeA64LeafMins(ins, defs) {
         return sym("fail");
       }
     }
+    case sym("fadd-d"):
+    case sym("fsub-d"):
+    case sym("fmul-d"):
+    case sym("fdiv-d"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 4n, null, [2n, 3n], null, sym("fpr"), null, 0n);
+    }
+    case sym("fsqrt-d"):
+    case sym("fmov-dd"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 3n, null, [2n], null, sym("fpr"), null, 0n);
+    }
+    case sym("fmadd-d"):
+    case sym("fmsub-d"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 5n, null, [2n, 3n, 4n], null, sym("fpr"), null, 0n);
+    }
+    case sym("fmov-dx"):
+    case sym("scvtf-dx"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 3n, [2n], null, true, sym("fpr"), null, 0n);
+    }
+    case sym("fmov-xd"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 3n, null, [2n], null, sym("gpr"), null, 0n);
+    }
+    case sym("fcmp-d"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 3n, null, [1n, 2n], null, null, null, 15728640n);
+    }
+    case sym("fcsel-d"):
+    {
+      return xaBeA64LeafFtransfer(ins, defs, 5n, null, [2n, 3n], null, sym("fpr"), 4n, 0n);
+    }
     default:
     {
       return sym("fail");
@@ -3114,7 +3203,7 @@ function xaBeA64LeafMirOkP(code, labels, wl, seen, retTy) {
       if ((al_eq(next, sym("fail")) || (al_truthy(dst) && (target === null)))) {
         return sym("fail");
       } else if (al_eq(op, sym("ret"))) {
-        if ((al_equal(retTy, "void") || al_truthy(xaBeA64LeafReadP(0n, defs, null)))) {
+        if (al_truthy((al_equal(retTy, "void") ? true : (al_equal(retTy, "f64") ? xaBeA64LeafFreadP(0n, defs) : xaBeA64LeafReadP(0n, defs, null))))) {
           return xaBeA64LeafMirOkP(code, labels, tail(wl), seen1, retTy);
         } else {
           return sym("fail");
@@ -3227,8 +3316,8 @@ function xaBeA64LeafStripDbg(xs, acc) {
   }
 }
 
-/** Verify and clone the compiled body or decline without changing the export. */
-function xaBeA64LeafClone(ir, flbl, cSym, fixr, nargs, retTy) {
+/** Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly. */
+function xaBeA64LeafCloneFp(ir, flbl, cSym, fixr, ngpr, nfpr, retTy) {
   const rest = (
     (pairp(ir) && al_equal(head(ir), [sym("lbl"), flbl]))
       ? xaBeA64LeafStripDbg(tail(ir), null)
@@ -3238,10 +3327,11 @@ function xaBeA64LeafClone(ir, flbl, cSym, fixr, nargs, retTy) {
     const body = xaBeA64LeafStripHead(xaBeA64LeafStripMv(xaBeA64LeafStackTail(rest), null), fixr, null);
     const labels = xaBeA64LeafLabels(body, 0n, new Map(), mapPut(new Map(), al_str(flbl), true));
     const code = xaAirListToVec(body);
+    const initDefs = (al_wrap((al_wrap((1n << (ngpr & 63n))) - 1n)) | al_wrap((al_wrap((al_wrap((1n << (nfpr & 63n))) - 1n)) << 24n)));
     const seen = (
       al_eq(labels, sym("fail"))
         ? sym("fail")
-        : xaBeA64LeafMirOkP(code, labels, [cons(0n, al_wrap((al_wrap((1n << (nargs & 63n))) - 1n)))], new Map(), retTy)
+        : xaBeA64LeafMirOkP(code, labels, [cons(0n, initDefs)], new Map(), retTy)
     );
     if (al_eq(seen, sym("fail"))) {
       return null;
@@ -3253,41 +3343,50 @@ function xaBeA64LeafClone(ir, flbl, cSym, fixr, nargs, retTy) {
   }
 }
 
+/** Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export. */
+function xaBeA64LeafClone(ir, flbl, cSym, fixr, nargs, retTy) {
+  return xaBeA64LeafCloneFp(ir, flbl, cSym, fixr, nargs, 0n, retTy);
+}
+
 /**
  * Reject out-of-range integer/pointer args before touching any incoming C
- * register. Compare an i64 against its sign-extended low 61 bits; unsigned
- * arguments (including c-ptr) must have all of bits 63:60 clear.
+ * register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
  */
 function xaBeA64LeafCheckArgs(ps, i, slow, acc) {
   if ((ps === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(ps));
-    const a = ((al_equal(fty, "i64") || al_equal(fty, "int")) ? cons(
-      [sym("bcond"), "ne", slow],
-      cons([sym("cmp-r"), i, 9n], cons([sym("sbfm"), 9n, i, 0n, 60n], acc))
-    ) : ((al_equal(fty, "u64") || al_equal(fty, "c-ptr")) ? cons([sym("cbnz"), 9n, slow], cons([sym("ubfm"), 9n, i, 60n, 63n], acc)) : acc));
-    return xaBeA64LeafCheckArgs(tail(ps), al_wrap((i + 1n)), slow, a);
+    if (al_equal(fty, "f64")) {
+      return xaBeA64LeafCheckArgs(tail(ps), i, slow, acc);
+    } else {
+      const a = ((al_equal(fty, "i64") || al_equal(fty, "int")) ? cons(
+        [sym("bcond"), "ne", slow],
+        cons([sym("cmp-r"), i, 9n], cons([sym("sbfm"), 9n, i, 0n, 60n], acc))
+      ) : ((al_equal(fty, "u64") || al_equal(fty, "c-ptr")) ? cons([sym("cbnz"), 9n, slow], cons([sym("ubfm"), 9n, i, 60n, 63n], acc)) : acc));
+      return xaBeA64LeafCheckArgs(tail(ps), al_wrap((i + 1n)), slow, a);
+    }
   }
 }
 
-/**
- * Tag the scalars after the last possible fallback. Ignore the unspecified
- * upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
- */
+/** Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`). */
 function xaBeA64LeafTagArgs(ps, i, acc) {
   if ((ps === null)) {
     return acc;
   } else {
     const fty = xaBeX64ParamFty(head(ps));
-    const a = (al_equal(fty, "bool") ? (() => {
-      const __th_1 = acc;
-      const __th_2 = cons([sym("adr-ldr-x"), 9n, "rt_val_t"], __th_1);
-      const __th_3 = cons([sym("movz"), 10n, 7n, 0n], __th_2);
-      const __th_4 = cons([sym("tst-bm"), i, 0n, 7n], __th_3);
-      return cons([sym("csel"), i, 9n, 10n, "ne"], __th_4);
-    })() : (al_equal(fty, "i32") ? cons([sym("ubfm"), i, i, 61n, 60n], cons([sym("sbfm"), i, i, 0n, 31n], acc)) : (al_equal(fty, "u32") ? cons([sym("ubfm"), i, i, 61n, 31n], acc) : cons([sym("ubfm"), i, i, 61n, 60n], acc))));
-    return xaBeA64LeafTagArgs(tail(ps), al_wrap((i + 1n)), a);
+    if (al_equal(fty, "f64")) {
+      return xaBeA64LeafTagArgs(tail(ps), i, acc);
+    } else {
+      const a = (al_equal(fty, "bool") ? (() => {
+        const __th_1 = acc;
+        const __th_2 = cons([sym("adr-ldr-x"), 9n, "rt_val_t"], __th_1);
+        const __th_3 = cons([sym("movz"), 10n, 7n, 0n], __th_2);
+        const __th_4 = cons([sym("tst-bm"), i, 0n, 7n], __th_3);
+        return cons([sym("csel"), i, 9n, 10n, "ne"], __th_4);
+      })() : (al_equal(fty, "i32") ? cons([sym("ubfm"), i, i, 61n, 60n], cons([sym("sbfm"), i, i, 0n, 31n], acc)) : (al_equal(fty, "u32") ? cons([sym("ubfm"), i, i, 61n, 31n], acc) : cons([sym("ubfm"), i, i, 61n, 60n], acc))));
+      return xaBeA64LeafTagArgs(tail(ps), al_wrap((i + 1n)), a);
+    }
   }
 }
 
@@ -3343,14 +3442,28 @@ function xaBeA64LeafTramp(d, flbl, idx, general) {
   const cSym = xaFfiExpCSym(d);
   const ps = xaFfiExpParams(d);
   const rt = al_str(xaFfiExpRet(d));
-  const clone = (
-    (pairp(hit) &&
-      al_equal(head(general), [sym("lbl"), cSym]) &&
-      al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d)))) &&
-      al_truthy(xaBeA64LeafAirOkP(head(hit), ps, rt)))
-      ? xaBeA64LeafClone(tail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0n, null), xaListLen(ps), rt)
+  const hasF64 = (al_equal(rt, "f64") ? true : xaBeLeafHasF64P(ps));
+  const okHdr = (
+    pairp(hit)
+      ? (
+        al_equal(head(general), [sym("lbl"), cSym])
+          ? (
+            al_truthy(xaBeA64LeafSigOkP(ps, rt, 0n))
+              ? al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))
+              : null
+          )
+          : null
+      )
       : null
   );
+  const clone = ((!al_truthy(okHdr)) ? null : (al_truthy(hasF64) ? (() => {
+    const lfn = xaBeLeafUnboxAir(head(hit), ps, rt);
+    if ((lfn === null)) {
+      return null;
+    } else {
+      return xaBeA64LeafCompileClone(lfn, flbl, cSym, ps, rt);
+    }
+  })() : (al_truthy(xaBeX64LeafAirOkP(head(hit), ps, rt)) ? xaBeA64LeafClone(tail(hit), flbl, cSym, xaBeA64LeafFixRegs(ps, 0n, null), xaListLen(ps), rt) : null)));
   if ((clone === null)) {
     return general;
   } else {
@@ -3426,7 +3539,14 @@ function xaBeA64LeafSelftest() {
     [sym("syscall"), null, [[sym("svc"), 0n], [sym("ret")]]],
     [sym("break"), null, [[sym("brk"), 0n]]],
     [sym("divide"), null, [[sym("udiv"), 0n, 0n, 1n], [sym("ret")]]],
-    [sym("fp"), null, [[sym("fmov-dx"), 0n, 1n], [sym("ret")]]],
+    [
+      sym("fp-ok"),
+      true,
+      [[sym("fmov-dx"), 0n, 1n], [sym("fadd-d"), 0n, 0n, 0n], [sym("fmov-xd"), 0n, 0n], [sym("ret")]]
+    ],
+    [sym("fp-callee-save"), null, [[sym("fmov-dx"), 8n, 1n], [sym("ret")]]],
+    [sym("fp-uninit"), null, [[sym("fadd-d"), 0n, 0n, 1n], [sym("ret")]]],
+    [sym("fp-mem"), null, [[sym("ldr-d"), 0n, 1n, 0n], [sym("ret")]]],
     [sym("tls"), null, [[sym("mrs-tpidr"), 0n], [sym("ret")]]],
     [sym("store"), null, [[sym("str-x"), 0n, 1n, 0n], [sym("ret")]]],
     [sym("load"), null, [[sym("ldr-x"), 0n, 1n, 0n], [sym("ret")]]],
@@ -3694,7 +3814,8 @@ function xaBeA64LeafSelftest() {
       ],
       ["A-stack-parameter", xaBeA64LeafSigOkP(ip, "i64", 8n), null],
       ["A-range-checked-return", xaBeA64LeafSigOkP(ip, "u32", 0n), null],
-      ["A-fp-parameter", xaBeA64LeafSigOkP([cons("x", "f64")], "void", 0n), null]
+      ["A-f64-parameter", xaBeA64LeafSigOkP([cons("x", "f64")], "f64", 0n), true],
+      ["A-f32-parameter", xaBeA64LeafSigOkP([cons("x", "f32")], "void", 0n), null]
     ],
     0n
   );

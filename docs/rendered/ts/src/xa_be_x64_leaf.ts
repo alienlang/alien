@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 218 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -490,25 +490,38 @@ export function xaBeX64LeafAirOkP(fn: unknown, params: unknown, retTy: unknown):
 }
 
 /**
- * Report whether r is a caller-saved scratch GPR a leaf clone may touch (rax rcx rdx rsi rdi r8 r9 r10 r11): rbx,
- * rsp, rbp and r12..r15 (C callee-saved; Alien roots, hp/hl, frame and stack) are never allowed.
+ * Report whether r is a caller-saved GPR a leaf clone may touch: SysV rax/rcx/rdx/rsi/rdi/r8..r11, or Win64
+ * rax/rcx/rdx/r8..r11 (rdi and rsi are callee-saved on Win64 and strictly forbidden there).
  */
-export function xaBeX64LeafRegOkP(r: unknown): unknown {
+export function xaBeX64LeafRegOkPWin(r: unknown, win64P: unknown): unknown {
   return (
     numberp(r) &&
     (
       (al_bool((r >= 0n)) && al_bool((r <= 2n))) ||
-      (al_bool((r === 6n)) || (al_bool((r === 7n)) || (al_bool((r >= 8n)) && al_bool((r <= 11n)))))
+      (
+        (al_bool((!al_truthy(win64P))) && (al_bool((r === 6n)) || al_bool((r === 7n)))) ||
+        (al_bool((r >= 8n)) && al_bool((r <= 11n)))
+      )
     )
   );
 }
 
+/** Report whether r is a SysV caller-saved scratch GPR. */
+export function xaBeX64LeafRegOkP(r: unknown): unknown {
+  return xaBeX64LeafRegOkPWin(r, null);
+}
+
+/** Report whether x is a caller-saved XMM register: xmm0..xmm15 on SysV, xmm0..xmm5 only on Win64 (xmm6..15 nonvol). */
+export function xaBeX64LeafXmmOkP(x: unknown, win64P: unknown): unknown {
+  return (numberp(x) && (al_bool((x >= 0n)) && al_bool((x <= (al_truthy(win64P) ? 5n : 15n)))));
+}
+
 /**
- * Check one clone instruction: register-only integer move/ALU/compare/select/shift/bit ops over scratch GPRs, the
- * RIP-relative load of rt_val_t, align16 padding, ret, and branches to clone labels (keys of lm). Any store, other
- * load, push/pop or rsp/rbp use, call, gs:/TC access, syscall, division, SSE/AVX op or external branch fails.
+ * Check one clone instruction: register-only integer or scalar SSE2 ops over ABI-volatile GPRs/XMMs, the RIP-relative
+ * load of rt_val_t, align16 padding, ret, and branches to clone labels (keys of lm). Any store, memory load, push/pop,
+ * rsp/rbp/callee-saved use, call, gs:/TC access, syscall, division, AVX or external branch fails.
  */
-export function xaBeX64LeafMinsOkP(ins: unknown, lm: unknown): unknown {
+export function xaBeX64LeafMinsOkPOpts(ins: unknown, lm: unknown, win64P: unknown): unknown {
   const op = (pairp(ins) ? head(ins) : null);
   if ((!numberp(op))) {
     return null;
@@ -519,7 +532,11 @@ export function xaBeX64LeafMinsOkP(ins: unknown, lm: unknown): unknown {
   } else if (((op === 7n) || (op === 8n))) {
     return al_bool(lm.has(nth(1n, ins)));
   } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 29n, 30n, 37n, 56n, 69n, 77n, 78n, 189n, 139n, 163n]))) {
-    return (al_truthy(xaBeX64LeafRegOkP(nth(1n, ins))) ? xaBeX64LeafRegOkP(nth(2n, ins)) : null);
+    return (
+      al_truthy(xaBeX64LeafRegOkPWin(nth(1n, ins), win64P))
+        ? xaBeX64LeafRegOkPWin(nth(2n, ins), win64P)
+        : null
+    );
   } else if (al_truthy(xaBeX64LeafInP(op, [
     4n,
     10n,
@@ -543,28 +560,67 @@ export function xaBeX64LeafMinsOkP(ins: unknown, lm: unknown): unknown {
     207n,
     141n
   ]))) {
-    return xaBeX64LeafRegOkP(nth(1n, ins));
+    return xaBeX64LeafRegOkPWin(nth(1n, ins), win64P);
   } else if ((op === 148n)) {
     return (
-      al_truthy(xaBeX64LeafRegOkP(nth(1n, ins)))
-        ? (al_truthy(xaBeX64LeafRegOkP(nth(2n, ins))) ? xaBeX64LeafRegOkP(nth(3n, ins)) : null)
+      al_truthy(xaBeX64LeafRegOkPWin(nth(1n, ins), win64P))
+        ? (
+          al_truthy(xaBeX64LeafRegOkPWin(nth(2n, ins), win64P))
+            ? xaBeX64LeafRegOkPWin(nth(3n, ins), win64P)
+            : null
+        )
         : null
     );
   } else if ((op === 76n)) {
-    return (al_truthy(xaBeX64LeafRegOkP(nth(2n, ins))) ? xaBeX64LeafRegOkP(nth(3n, ins)) : null);
+    return (
+      al_truthy(xaBeX64LeafRegOkPWin(nth(2n, ins), win64P))
+        ? xaBeX64LeafRegOkPWin(nth(3n, ins), win64P)
+        : null
+    );
   } else if ((op === 140n)) {
-    return xaBeX64LeafRegOkP(nth(2n, ins));
+    return xaBeX64LeafRegOkPWin(nth(2n, ins), win64P);
   } else if ((op === 145n)) {
     return (
       al_truthy(xaBeX64LeafInP(nth(1n, ins), [8n, 16n, 32n]))
-        ? (al_truthy(xaBeX64LeafRegOkP(nth(2n, ins))) ? xaBeX64LeafRegOkP(nth(3n, ins)) : null)
+        ? (
+          al_truthy(xaBeX64LeafRegOkPWin(nth(2n, ins), win64P))
+            ? xaBeX64LeafRegOkPWin(nth(3n, ins), win64P)
+            : null
+        )
         : null
     );
   } else if ((op === 16n)) {
-    return (al_truthy(xaBeX64LeafRegOkP(nth(1n, ins))) ? al_equal(nth(2n, ins), "rt_val_t") : null);
+    return (
+      al_truthy(xaBeX64LeafRegOkPWin(nth(1n, ins), win64P))
+        ? al_equal(nth(2n, ins), "rt_val_t")
+        : null
+    );
+  } else if (al_truthy(xaBeX64LeafInP(op, [79n, 92n]))) {
+    return (
+      al_truthy(xaBeX64LeafXmmOkP(nth(1n, ins), win64P))
+        ? xaBeX64LeafRegOkPWin(nth(2n, ins), win64P)
+        : null
+    );
+  } else if ((op === 80n)) {
+    return (
+      al_truthy(xaBeX64LeafRegOkPWin(nth(1n, ins), win64P))
+        ? xaBeX64LeafXmmOkP(nth(2n, ins), win64P)
+        : null
+    );
+  } else if (al_truthy(xaBeX64LeafInP(op, [83n, 86n, 87n, 88n, 89n, 90n, 91n, 94n, 152n, 168n, 184n, 185n, 195n]))) {
+    return (
+      al_truthy(xaBeX64LeafXmmOkP(nth(1n, ins), win64P))
+        ? xaBeX64LeafXmmOkP(nth(2n, ins), win64P)
+        : null
+    );
   } else {
     return null;
   }
+}
+
+/** Check one SysV clone instruction against the register-only allowlist. */
+export function xaBeX64LeafMinsOkP(ins: unknown, lm: unknown): unknown {
+  return xaBeX64LeafMinsOkPOpts(ins, lm, null);
 }
 
 /** Report whether IR instruction ins reads the flags (jcc, cmovcc, setcc, adc, sbb). */
@@ -584,7 +640,7 @@ export function xaBeX64LeafAllFlags(): unknown {
  */
 export function xaBeX64LeafFlagsDef(ins: unknown): unknown {
   const op = head(ins);
-  if (al_truthy(xaBeX64LeafInP(op, [10n, 11n, 12n, 13n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 31n, 32n, 33n, 61n, 69n, 163n]))) {
+  if (al_truthy(xaBeX64LeafInP(op, [10n, 11n, 12n, 13n, 22n, 23n, 24n, 25n, 26n, 27n, 28n, 31n, 32n, 33n, 61n, 69n, 91n, 163n]))) {
     return xaBeX64LeafAllFlags();
   } else if ((al_truthy(xaBeX64LeafInP(op, [34n, 35n, 36n])) && numberp(nth(2n, ins)))) {
     const c = (nth(2n, ins) & 63n);
@@ -696,7 +752,23 @@ export function xaBeX64LeafFlagsDeadP(xs: unknown, live: unknown, tails: unknown
     69n,
     77n,
     78n,
+    79n,
+    80n,
+    83n,
+    86n,
+    87n,
+    88n,
+    89n,
+    90n,
+    91n,
+    92n,
+    94n,
+    152n,
+    168n,
+    184n,
+    185n,
     189n,
+    195n,
     137n,
     183n,
     138n,
@@ -719,9 +791,34 @@ export function xaBeX64LeafFlagsDeadP(xs: unknown, live: unknown, tails: unknown
  */
 export function xaBeX64LeafReadsRegP(ins: unknown, r: unknown): unknown {
   const op = head(ins);
-  if (al_truthy(xaBeX64LeafInP(op, [0n, 4n, 5n, 6n, 7n, 8n, 16n, 21n, 51n, 191n]))) {
+  if (al_truthy(xaBeX64LeafInP(op, [
+    0n,
+    4n,
+    5n,
+    6n,
+    7n,
+    8n,
+    16n,
+    21n,
+    51n,
+    80n,
+    83n,
+    86n,
+    87n,
+    88n,
+    89n,
+    90n,
+    91n,
+    94n,
+    152n,
+    168n,
+    184n,
+    185n,
+    191n,
+    195n
+  ]))) {
     return null;
-  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 56n, 77n]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [1n, 14n, 56n, 77n, 79n, 92n]))) {
     return al_equal(nth(2n, ins), r);
   } else if (al_equal(op, 145n)) {
     return al_equal(nth(3n, ins), r);
@@ -843,6 +940,24 @@ export function xaBeX64LeafStripHead(xs: unknown, fixr: unknown, acc: unknown, s
     return xaBeX64LeafStripHead(tail(xs), (al_truthy(xaBeX64LeafInP(nth(2n, head(xs)), fixr)) ? cons(nth(1n, head(xs)), fx2) : fx2), cons(head(xs), acc), sd, tails);
   } else {
     return cons(sd, xaRevPrepend(acc, xs));
+  }
+}
+
+/**
+ * Remove zero-byte `-g` DWARF statement labels `(0 "xdbg_*")` before cloning so `-g` and non-`-g` produce
+ * byte-identical `.text`; any branch to a stripped label fails closed in `xa-be-x64-leaf-reach`.
+ */
+export function xaBeX64LeafStripDbg(xs: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if ((pairp(head(xs)) &&
+    al_equal(head(head(xs)), 0n) &&
+    stringp(nth(1n, head(xs))) &&
+    (al_len(nth(1n, head(xs))) >= 5n) &&
+    al_truthy(stringEqAt(nth(1n, head(xs)), 0n, "xdbg_")))) {
+    return xaBeX64LeafStripDbg(tail(xs), acc);
+  } else {
+    return xaBeX64LeafStripDbg(tail(xs), cons(head(xs), acc));
   }
 }
 
@@ -991,17 +1106,17 @@ export function xaBeX64LeafRetConv(retTy: unknown): unknown {
 /**
  * Copy one reachable block's instructions onto the reversed clone acc up to its first ret or jmp (later ones are dead;
  * align16 padding is kept), renaming branch targets through lm with short branches widened to rel32 and conv placed
- * before each ret. Returns 'fail when an instruction fails xa-be-x64-leaf-mins-ok-p.
+ * before each ret. Returns 'fail when an instruction fails xa-be-x64-leaf-mins-ok-p-opts.
  */
-export function xaBeX64LeafEmitInsts(xs: unknown, lm: unknown, conv: unknown, dead: unknown, acc: unknown): unknown {
+export function xaBeX64LeafEmitInsts(xs: unknown, lm: unknown, conv: unknown, dead: unknown, win64P: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     return acc;
   } else {
     const ins = head(xs);
     const op = (pairp(ins) ? head(ins) : null);
     if (al_truthy(dead)) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
-    } else if ((!(al_truthy(xaBeX64LeafMinsOkP(ins, lm))))) {
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, win64P, ((al_equal(ins, [51n]) || al_equal(ins, [191n])) ? cons(ins, acc) : acc));
+    } else if ((!(al_truthy(xaBeX64LeafMinsOkPOpts(ins, lm, win64P))))) {
       return sym("fail");
     } else if (al_equal(op, 21n)) {
       const acc1 = (
@@ -1022,13 +1137,13 @@ export function xaBeX64LeafEmitInsts(xs: unknown, lm: unknown, conv: unknown, de
           })()
           : xaRevPrepend(conv, acc)
       );
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons(ins, acc1));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, win64P, cons(ins, acc1));
     } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons([7n, (lm.get(nth(1n, ins)) ?? null)], acc));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, win64P, cons([7n, (lm.get(nth(1n, ins)) ?? null)], acc));
     } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, win64P, cons([5n, nth(1n, ins), (lm.get(nth(2n, ins)) ?? null)], acc));
     } else {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, cons(ins, acc));
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, null, win64P, cons(ins, acc));
     }
   }
 }
@@ -1037,17 +1152,17 @@ export function xaBeX64LeafEmitInsts(xs: unknown, lm: unknown, conv: unknown, de
  * Emit the reachable blocks of blks (layout order) onto the reversed clone acc under their clone labels (lm also maps
  * the entry to the clone entry label); 'fail on a whitelist failure.
  */
-export function xaBeX64LeafEmitBlks(blks: unknown, seen: unknown, lm: unknown, conv: unknown, acc: unknown): unknown {
+export function xaBeX64LeafEmitBlks(blks: unknown, seen: unknown, lm: unknown, conv: unknown, win64P: unknown, acc: unknown): unknown {
   if ((blks === null)) {
     return acc;
   } else if (((seen.get(head(head(blks))) ?? null) === null)) {
-    return xaBeX64LeafEmitBlks(tail(blks), seen, lm, conv, acc);
+    return xaBeX64LeafEmitBlks(tail(blks), seen, lm, conv, win64P, acc);
   } else {
-    const r = xaBeX64LeafEmitInsts(tail(head(blks)), lm, conv, null, cons([0n, (lm.get(head(head(blks))) ?? null)], acc));
+    const r = xaBeX64LeafEmitInsts(tail(head(blks)), lm, conv, null, win64P, cons([0n, (lm.get(head(head(blks))) ?? null)], acc));
     if (al_eq(r, sym("fail"))) {
       return sym("fail");
     } else {
-      return xaBeX64LeafEmitBlks(tail(blks), seen, lm, conv, r);
+      return xaBeX64LeafEmitBlks(tail(blks), seen, lm, conv, win64P, r);
     }
   }
 }
@@ -1066,19 +1181,12 @@ export function xaBeX64LeafEndsP(racc: unknown): unknown {
   }
 }
 
-/**
- * Machine-level half of the leaf proof: build, from export target IR u-ir (entry flbl), the TC-free clone the entry
- * falls into. Strips the TC[224] reset, drops the dead entry checks (fixr: argument registers holding tagged
- * fixnums), renames internal labels under pfx (entry -> leaf-lbl), keeps only blocks reachable from the entry, widens
- * short branches, puts the C return conversion before each ret and checks every kept instruction. When the stack
- * guard was dropped, its r11 load is gone, so the clone may not read r11 at all. Returns the clone IR, or nil when
- * the body branches back to its entry or any step fails.
- */
-export function xaBeX64LeafCloneIr(uIr: unknown, flbl: unknown, leafLbl: unknown, pfx: unknown, fixr: unknown, retTy: unknown): unknown {
+/** Machine-level half of the leaf proof with Win64 volatile-register enforcement when `win64-p` is set. */
+export function xaBeX64LeafCloneIrOpts(uIr: unknown, flbl: unknown, leafLbl: unknown, pfx: unknown, fixr: unknown, retTy: unknown, win64P: unknown): unknown {
   const ir = xaNormInsts(uIr);
   const body0 = (
     (pairp(ir) && al_equal(head(ir), [0n, flbl]))
-      ? xaBeX64LeafStripGs224(tail(ir), null)
+      ? xaBeX64LeafStripGs224(xaBeX64LeafStripDbg(tail(ir), null), null)
       : sym("fail")
   );
   const lm = (
@@ -1101,43 +1209,27 @@ export function xaBeX64LeafCloneIr(uIr: unknown, flbl: unknown, leafLbl: unknown
   const r = (
     al_eq(seen, sym("fail"))
       ? sym("fail")
-      : xaBeX64LeafEmitBlks(blks, seen, mapPut(lm, flbl, leafLbl), xaBeX64LeafRetConv(retTy), null)
+      : xaBeX64LeafEmitBlks(blks, seen, mapPut(lm, flbl, leafLbl), xaBeX64LeafRetConv(retTy), win64P, null)
   );
+  const fwd = (al_eq(r, sym("fail")) ? null : reverse(r));
   if (((!(al_eq(r, sym("fail")))) &&
     al_truthy(xaBeX64LeafEndsP(r)) &&
-    (!(al_truthy(head(sh)) && al_truthy(xaBeX64LeafAnyReadsP(r, 11n)))))) {
-    return reverse(r);
+    ((!al_truthy(head(sh))) ||
+      al_truthy(xaBeX64LeafR11DeadP(fwd, 11n, xaBeX64LeafLabelTails(fwd, new Map()), new Map()))))) {
+    return fwd;
   } else {
     return null;
   }
 }
 
-/**
- * Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first:
- * guard the library state, range check and tag the C scalars in place, then fall into the verified clone, which
- * returns straight to the C caller. A guard miss jumps to the general FFI v2 trampoline at .Ltramp_slow_<c-sym>
- * with every C argument register intact.
- */
+/** SysV wrapper for `xa-be-x64-leaf-clone-ir-opts`. */
+export function xaBeX64LeafCloneIr(uIr: unknown, flbl: unknown, leafLbl: unknown, pfx: unknown, fixr: unknown, retTy: unknown): unknown {
+  return xaBeX64LeafCloneIrOpts(uIr, flbl, leafLbl, pfx, fixr, retTy, null);
+}
+
+/** Emit a SysV x86-64 --lib export-c trampoline with explicit `:on-error` sentinel that tries the leaf path first. */
 export function xaBeX64EmitExportCTrampLeafErr(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, onErr: unknown, clone: unknown): unknown {
-  const lSlow = (".Ltramp_slow_" + cSym);
-  const slow = xaBeX64EmitExportCTrampSysvV2Err(cSym, alienFn, params, retTy, null, onErr);
-  const g0 = (() => {
-    const __th_1 = [[0n, cSym]];
-    const __th_2 = cons([16n, 11n, "rt_lib_init_state"], __th_1);
-    const __th_3 = cons([33n, 11n, 1n], __th_2);
-    const __th_4 = cons([16n, 10n, "rt_lib_err_active"], __th_3);
-    const __th_5 = cons([25n, 11n, 10n], __th_4);
-    const __th_6 = cons([16n, 10n, "rt_lib_init_errbuf"], __th_5);
-    const __th_7 = cons([31n, 10n, 255n], __th_6);
-    return cons([25n, 11n, 10n], __th_7);
-  })();
-  const g1 = cons([5n, "ne", lSlow], xaBeX64TrampLeafChkArgs(params, 0n, lSlow, g0));
-  const g2 = xaBeX64TrampLeafTagArgs(params, 0n, g1);
-  if (al_equal(head(slow), [0n, cSym])) {
-    return xaRevPrepend(g2, xaAppendFast(clone, cons([0n, lSlow], tail(slow))));
-  } else {
-    throw new Error(("xa-be-x64-emit-export-c-tramp-leaf: general trampoline must start at its C symbol: " + cSym));
-  }
+  return xaBeX64LeafEmitTrampTd(cSym, alienFn, params, retTy, onErr, clone, null);
 }
 
 /** Emit a SysV x86-64 --lib export-c leaf-entry trampoline with default zero error sentinel. */
@@ -1145,20 +1237,9 @@ export function xaBeX64EmitExportCTrampLeaf(cSym: unknown, alienFn: unknown, par
   return xaBeX64EmitExportCTrampLeafErr(cSym, alienFn, params, retTy, 0n, clone);
 }
 
-/**
- * Report whether target descriptor td takes the leaf entry: x86-64 Linux with the gs:-based TC (nil is the default
- * x86-64-linux target); Android-x64 tc-r15 and Win64 keep the general trampoline.
- */
+/** Report whether target descriptor td takes the leaf entry: all x86-64 --lib targets (Linux SysV, Android tc-r15, Win64). */
 export function xaBeX64LeafTargetP(td: unknown): unknown {
-  return (
-    (td === null)
-      ? true
-      : (
-        al_truthy(xaTgtX64P(td))
-          ? (al_truthy(xaTgtLinuxP(td)) ? al_bool((!al_truthy(xaTgtTcR15P(td)))) : null)
-          : null
-      )
-  );
+  return ((td === null) ? true : xaTgtX64P(td));
 }
 
 /** Index compiled user function IR lists by entry label, pairing each with its AIR-L function: label -> (fn . ir). */
@@ -1173,37 +1254,35 @@ export function xaBeX64LeafIndex(funcs: unknown, irs: unknown, m: unknown): unkn
   }
 }
 
-/**
- * Build the leaf-entry trampoline of export d (target label flbl) from the compiled-function index idx, or nil when
- * its signature, the AIR-L proof or the machine-level clone check rules it out.
- */
-export function xaBeX64LeafTrampTry(d: unknown, flbl: unknown, idx: unknown): unknown {
+/** Build the leaf-entry trampoline of export d (target label flbl) from idx for target td, or nil when proofs decline. */
+export function xaBeX64LeafTrampTry(d: unknown, flbl: unknown, idx: unknown, td: unknown): unknown {
   const params = xaFfiExpParams(d);
   const retTy = al_str(xaFfiExpRet(d));
   const cSym = xaFfiExpCSym(d);
+  const win64P = ((!(td === null)) ? xaTgtWin64AbiP(td) : null);
   const hit = (idx.get(flbl) ?? null);
-  const ok = (
+  const hasF64 = (al_equal(retTy, "f64") ? true : xaBeLeafHasF64P(params));
+  const nameOk = (
     pairp(hit)
       ? (
-        al_truthy(xaBeX64LeafSigOkP(params, retTy, 0n))
-          ? (
-            al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))
-              ? xaBeX64LeafAirOkP(head(hit), params, retTy)
-              : null
-          )
+        al_truthy(xaBeX64LeafSigOkTdP(params, retTy, win64P, 0n, 0n))
+          ? al_equal(stringDowncase(al_str(xaAirFnName(head(hit)))), stringDowncase(al_str(xaFfiExpAlienFn(d))))
           : null
       )
       : null
   );
-  const clone = (
-    al_truthy(ok)
-      ? xaBeX64LeafCloneIr(tail(hit), flbl, (".Lleaf_" + cSym), (".Llf_" + (cSym + "_")), xaBeX64LeafFixRegs(params, 0n, null), retTy)
-      : null
-  );
+  const clone = ((!al_truthy(nameOk)) ? null : ((al_truthy(hasF64) || al_truthy(win64P)) ? (() => {
+    const lfn = (al_truthy(hasF64) ? xaBeLeafUnboxAir(head(hit), params, retTy) : (al_truthy(xaBeX64LeafAirOkP(head(hit), params, retTy)) ? head(hit) : null));
+    if ((lfn === null)) {
+      return null;
+    } else {
+      return xaBeX64LeafCompileClone(lfn, flbl, cSym, params, retTy, win64P, td);
+    }
+  })() : (al_truthy(xaBeX64LeafAirOkP(head(hit), params, retTy)) ? xaBeX64LeafCloneIrOpts(tail(hit), flbl, (".Lleaf_" + cSym), (".Llf_" + (cSym + "_")), xaBeX64LeafFixRegs(params, 0n, null), retTy, null) : null)));
   if ((clone === null)) {
     return null;
   } else {
-    return xaBeX64EmitExportCTrampLeafErr(cSym, flbl, params, retTy, xaFfiExpOnError(d), clone);
+    return xaBeX64LeafEmitTrampTd(cSym, flbl, params, retTy, xaFfiExpOnError(d), clone, td);
   }
 }
 
@@ -1214,8 +1293,29 @@ export function xaBeX64EmitExportCTrampsLoop(exps: unknown, libPfx: unknown, td:
   } else {
     const d = head(exps);
     const flbl = xaObjResolveFnLbl(xaFfiExpAlienFn(d), fnLblMap);
-    const lir = ((idx === null) ? null : xaBeX64LeafTrampTry(d, flbl, idx));
-    return xaBeX64EmitExportCTrampsLoop(tail(exps), libPfx, td, fnLblMap, idx, cons(((lir === null) ? xaBeX64EmitExportCTrampLblTd(d, libPfx, flbl, td) : lir), acc));
+    const lir = ((idx === null) ? null : xaBeX64LeafTrampTry(d, flbl, idx, td));
+    const r15Gen = (
+      (lir === null)
+        ? (
+          (!(td === null))
+            ? (al_truthy(xaTgtTcR15P(td)) ? al_bool((!al_truthy(xaTgtWin64AbiP(td)))) : null)
+            : null
+        )
+        : null
+    );
+    const tir = (
+      (lir === null)
+        ? (() => {
+          const g = xaBeX64EmitExportCTrampLblTd(d, libPfx, flbl, td);
+          if (al_truthy(r15Gen)) {
+            return xaBeX64LeafPatchR15Err(g, xaFfiExpCSym(d), 0n, null);
+          } else {
+            return g;
+          }
+        })()
+        : lir
+    );
+    return xaBeX64EmitExportCTrampsLoop(tail(exps), libPfx, td, fnLblMap, idx, cons(tir, acc));
   }
 }
 
@@ -1631,6 +1731,58 @@ export function xaBeX64LeafSelftestCasesM(good: unknown, expGood: unknown, trap:
       "M-mixed-label",
       xaBeX64LeafStClone(xaBeX64LeafStIr([[10n, 7n, 0n], [5n, "e", "9"], [14n, 0n, 7n, 8n], [21n], [0n, "9"], [21n]]), [7n], "i64"),
       null
+    ],
+    [
+      "M-sse-reg-ok",
+      xaBeX64LeafStClone([[0n, "f"], [86n, 0n, 1n], [21n]], null, "f64"),
+      [[0n, ".Lleaf_t"], [86n, 0n, 1n], [21n]]
+    ],
+    [
+      "M-win64-rdi-bad",
+      xaBeX64LeafCloneIrOpts([[0n, "f"], [1n, 0n, 7n], [21n]], "f", ".Lleaf_t", ".Llf_t_", null, "i64", true),
+      null
+    ],
+    [
+      "M-win64-xmm6-bad",
+      xaBeX64LeafCloneIrOpts([[0n, "f"], [86n, 0n, 6n], [21n]], "f", ".Lleaf_t", ".Llf_t_", null, "f64", true),
+      null
+    ],
+    [
+      "M-win64-ok",
+      xaBeX64LeafCloneIrOpts([[0n, "f"], [86n, 0n, 1n], [21n]], "f", ".Lleaf_t", ".Llf_t_", null, "f64", true),
+      [[0n, ".Lleaf_t"], [86n, 0n, 1n], [21n]]
+    ],
+    [
+      "M-dbg-transparent",
+      xaBeX64LeafStClone(xaAppendFast(
+        [
+          [0n, "f"],
+          [0n, "xdbg_f_0"],
+          [13n, 7n, 7n],
+          [5n, "ne", 9n],
+          [0n, "xdbg_f_1"],
+          [14n, 0n, 7n, 8n],
+          [21n]
+        ],
+        trap
+      ), [7n], "i64"),
+      expGood
+    ],
+    [
+      "M-stack-r11-def-ok",
+      xaBeX64LeafStClone(xaAppendFast(
+        [
+          [0n, "f"],
+          [70n, 11n, 504n],
+          [22n, 4n, 11n],
+          [5n, "be", "rt_sb_stack_err"],
+          [4n, 11n, 0n],
+          [79n, 0n, 11n],
+          [21n]
+        ],
+        trap
+      ), null, "f64"),
+      [[0n, ".Lleaf_t"], [4n, 11n, 0n], [79n, 0n, 11n], [21n]]
     ]
   ];
 }

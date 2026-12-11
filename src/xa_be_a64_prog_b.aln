@@ -1979,14 +1979,22 @@
 ;;; TC-free C-ABI leaves for AArch64 --lib objects
 ;;; ============================================================================
 
-;; Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
-;; need the general conversion unless we can prove their range, not just their tag.
-(def xa-be-a64-leaf-sig-ok-p (params ret-ty n)
+;; Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+;; returning `i64`/`int`/`bool`/`void`/`f64`.
+(def xa-be-a64-leaf-sig-ok-2 (params ret-ty ng nf)
   (if (null params)
-    (xa-be-a64-in-list-p ret-ty '("i64" "int" "bool" "void"))
+    (xa-be-a64-in-list-p ret-ty '("i64" "int" "bool" "void" "f64"))
     (let ((fty (xa-be-x64-param-fty (car params))))
-      (and (fx< n 8) (or (xa-be-x64-leaf-int-fty-p fty) (equal fty "bool"))
-           (xa-be-a64-leaf-sig-ok-p (cdr params) ret-ty (fx+ n 1))))))
+      (cond
+        ((equal fty "f64")
+         (and (fx< nf 8) (xa-be-a64-leaf-sig-ok-2 (cdr params) ret-ty ng (fx+ nf 1))))
+        ((or (xa-be-x64-leaf-int-fty-p fty) (equal fty "bool"))
+         (and (fx< ng 8) (xa-be-a64-leaf-sig-ok-2 (cdr params) ret-ty (fx+ ng 1) nf)))
+        (t nil)))))
+
+;; Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs.
+(def xa-be-a64-leaf-sig-ok-p (params ret-ty n)
+  (xa-be-a64-leaf-sig-ok-2 params ret-ty n 0))
 
 ;; Share the architecture-independent AIR-L proof with x64: strict val/SSA
 ;; shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
@@ -1994,12 +2002,15 @@
   (and (xa-be-a64-leaf-sig-ok-p params ret-ty 0)
        (xa-be-x64-leaf-air-ok-p fn params ret-ty)))
 
-;; Record which argument registers the C entry will initialize to tagged fixnums.
+;; Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
 (def xa-be-a64-leaf-fix-regs (params i acc)
   (if (null params)
     acc
-    (xa-be-a64-leaf-fix-regs (cdr params) (fx+ i 1)
-      (if (xa-be-x64-leaf-int-fty-p (xa-be-x64-param-fty (car params))) (cons i acc) acc))))
+    (let ((fty (xa-be-x64-param-fty (car params))))
+      (cond
+        ((equal fty "f64") (xa-be-a64-leaf-fix-regs (cdr params) i acc))
+        ((xa-be-x64-leaf-int-fty-p fty) (xa-be-a64-leaf-fix-regs (cdr params) (fx+ i 1) (cons i acc)))
+        (t (xa-be-a64-leaf-fix-regs (cdr params) (fx+ i 1) acc))))))
 
 ;; Identify the only removable stack check: the canonical frameless check, at
 ;; entry. A sized guard, or this sequence anywhere else, remains a proof failure.
@@ -2074,9 +2085,43 @@
       (fxor defs (fx+ flags-def (if write-p (fxshl 1 dst) 0)))
       'fail)))
 
+;; True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
+(def xa-be-a64-leaf-fpr-ok-p (r)
+  (and (numberp r) (or (and (fx>= r 0) (fx<= r 7)) (and (fx>= r 16) (fx<= r 31)))))
+
+;; Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
+(def xa-be-a64-leaf-fread-p (r defs)
+  (and (xa-be-a64-leaf-fpr-ok-p r) (not (fx= (fxand defs (fxshl 1 (fx+ 24 r))) 0))))
+
+;; Tail-recursively check FPR read operands at MIR positions `positions`.
+(def xa-be-a64-leaf-freads-p (ins positions defs)
+  (cond
+    ((null positions) t)
+    ((xa-be-a64-leaf-fread-p (nth (car positions) ins) defs)
+     (xa-be-a64-leaf-freads-p ins (cdr positions) defs))
+    (t nil)))
+
+;; Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes.
+(def xa-be-a64-leaf-ftransfer (ins defs arity greads freads zr-p wkind cc-pos flags-def)
+  (let* ((dst (nth 1 ins))
+         (cc (if cc-pos (xa-be-a64-leaf-cc-mask (nth cc-pos ins)) 0))
+         (w-ok (cond
+                 ((null wkind) t)
+                 ((eq wkind 'fpr) (xa-be-a64-leaf-fpr-ok-p dst))
+                 (t (and (numberp dst) (fx>= dst 0) (fx<= dst 17)))))
+         (w-bit (cond
+                  ((null wkind) 0)
+                  ((eq wkind 'fpr) (fxshl 1 (fx+ 24 dst)))
+                  (t (fxshl 1 dst)))))
+    (if (and (fx= (xa-list-len ins) arity) w-ok (fx>= cc 0) (fx= (fxand cc defs) cc)
+             (xa-be-a64-leaf-reads-p ins greads defs zr-p)
+             (xa-be-a64-leaf-freads-p ins freads defs))
+      (fxor defs (fx+ flags-def w-bit))
+      'fail)))
+
 ;; MIR allowlist, with explicit architectural read/write fields. No framing,
-;; SP, platform register x18, TC, memory (except rt_val_t), FP, call,
-;; indirect control flow, division, or syscall may reach the clone.
+;; SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+;; memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
 (def xa-be-a64-leaf-mins (ins defs)
   (case (car ins)
     ((lbl) defs)
@@ -2112,6 +2157,13 @@
     ((csel csinc csinv csneg) (xa-be-a64-leaf-transfer ins defs 5 '(2 3) t t 4 0))
     ((cset) (xa-be-a64-leaf-transfer ins defs 3 nil nil t 2 0))
     ((adr-ldr-x) (if (equal (nth 2 ins) "rt_val_t") (xa-be-a64-leaf-transfer ins defs 3 nil nil t nil 0) 'fail))
+    ((fadd-d fsub-d fmul-d fdiv-d) (xa-be-a64-leaf-ftransfer ins defs 4 nil '(2 3) nil 'fpr nil 0))
+    ((fsqrt-d fmov-dd) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(2) nil 'fpr nil 0))
+    ((fmadd-d fmsub-d) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3 4) nil 'fpr nil 0))
+    ((fmov-dx scvtf-dx) (xa-be-a64-leaf-ftransfer ins defs 3 '(2) nil t 'fpr nil 0))
+    ((fmov-xd) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(2) nil 'gpr nil 0))
+    ((fcmp-d) (xa-be-a64-leaf-ftransfer ins defs 3 nil '(1 2) nil nil nil 15728640))
+    ((fcsel-d) (xa-be-a64-leaf-ftransfer ins defs 5 nil '(2 3) nil 'fpr 4 0))
     (else 'fail)))
 
 ;; Locate the direct branch label; all other instructions fall through or return.
@@ -2142,7 +2194,10 @@
            (cond
              ((or (eq next 'fail) (and dst (null target))) 'fail)
              ((eq op 'ret)
-              (if (or (equal ret-ty "void") (xa-be-a64-leaf-read-p 0 defs nil))
+              (if (cond
+                    ((equal ret-ty "void") t)
+                    ((equal ret-ty "f64") (xa-be-a64-leaf-fread-p 0 defs))
+                    (t (xa-be-a64-leaf-read-p 0 defs nil)))
                 (xa-be-a64-leaf-mir-ok-p code labels (cdr wl) seen1 ret-ty)
                 'fail))
              (t (xa-be-a64-leaf-mir-ok-p code labels
@@ -2196,8 +2251,8 @@
      (xa-be-a64-leaf-strip-dbg (cdr xs) acc))
     (t (xa-be-a64-leaf-strip-dbg (cdr xs) (cons (car xs) acc)))))
 
-;; Verify and clone the compiled body or decline without changing the export.
-(def xa-be-a64-leaf-clone (ir flbl c-sym fixr nargs ret-ty)
+;; Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly.
+(def xa-be-a64-leaf-clone-fp (ir flbl c-sym fixr ngpr nfpr ret-ty)
   (let ((rest (if (and (pairp ir) (equal (car ir) (list 'lbl flbl)))
                 (xa-be-a64-leaf-strip-dbg (cdr ir) nil)
                 'fail)))
@@ -2205,46 +2260,53 @@
       (let* ((body (xa-be-a64-leaf-strip-head (xa-be-a64-leaf-strip-mv (xa-be-a64-leaf-stack-tail rest) nil) fixr nil))
              (labels (xa-be-a64-leaf-labels body 0 (map) (put (map) (str flbl) t)))
              (code (xa-air-list-to-vec body))
+             (init-defs (fxor (fx- (fxshl 1 ngpr) 1) (fxshl (fx- (fxshl 1 nfpr) 1) 24)))
              (seen (if (eq labels 'fail) 'fail
-                     (xa-be-a64-leaf-mir-ok-p code labels (list (cons 0 (fx- (fxshl 1 nargs) 1))) (map) ret-ty))))
+                     (xa-be-a64-leaf-mir-ok-p code labels (list (cons 0 init-defs)) (map) ret-ty))))
         (if (eq seen 'fail) nil
           (xa-be-a64-leaf-emit code 0 labels seen (cat ".Llf_a64_" (str (len c-sym)) "_" c-sym "_") ret-ty
             (list (list 'lbl (cat ".Lleaf_a64_" c-sym))))))
       nil)))
 
+;; Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export.
+(def xa-be-a64-leaf-clone (ir flbl c-sym fixr nargs ret-ty)
+  (xa-be-a64-leaf-clone-fp ir flbl c-sym fixr nargs 0 ret-ty))
+
 ;; Reject out-of-range integer/pointer args before touching any incoming C
-;; register. Compare an i64 against its sign-extended low 61 bits; unsigned
-;; arguments (including c-ptr) must have all of bits 63:60 clear.
+;; register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 (def xa-be-a64-leaf-check-args (ps i slow acc)
   (if (null ps)
     acc
-    (let* ((fty (xa-be-x64-param-fty (car ps)))
-           (a (cond
-                ((or (equal fty "i64") (equal fty "int"))
-                 (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc))))
-                ((or (equal fty "u64") (equal fty "c-ptr"))
-                 (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 i 60 63) acc)))
-                (t acc))))
-      (xa-be-a64-leaf-check-args (cdr ps) (fx+ i 1) slow a))))
+    (let ((fty (xa-be-x64-param-fty (car ps))))
+      (if (equal fty "f64")
+        (xa-be-a64-leaf-check-args (cdr ps) i slow acc)
+        (let ((a (cond
+                   ((or (equal fty "i64") (equal fty "int"))
+                    (cons (list 'bcond "ne" slow) (cons (list 'cmp-r i 9) (cons (list 'sbfm 9 i 0 60) acc))))
+                   ((or (equal fty "u64") (equal fty "c-ptr"))
+                    (cons (list 'cbnz 9 slow) (cons (list 'ubfm 9 i 60 63) acc)))
+                   (t acc))))
+          (xa-be-a64-leaf-check-args (cdr ps) (fx+ i 1) slow a))))))
 
-;; Tag the scalars after the last possible fallback. Ignore the unspecified
-;; upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+;; Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 (def xa-be-a64-leaf-tag-args (ps i acc)
   (if (null ps)
     acc
-    (let* ((fty (xa-be-x64-param-fty (car ps)))
-           (a (cond
-                ((equal fty "bool")
-                 (->> acc
-                   (cons '(adr-ldr-x 9 "rt_val_t"))
-                   (cons '(movz 10 7 0))
-                   (cons (list 'tst-bm i 0 7))
-                   (cons (list 'csel i 9 10 "ne"))))
-                ((equal fty "i32")
-                 (cons (list 'ubfm i i 61 60) (cons (list 'sbfm i i 0 31) acc)))
-                ((equal fty "u32") (cons (list 'ubfm i i 61 31) acc))
-                (t (cons (list 'ubfm i i 61 60) acc)))))
-      (xa-be-a64-leaf-tag-args (cdr ps) (fx+ i 1) a))))
+    (let ((fty (xa-be-x64-param-fty (car ps))))
+      (if (equal fty "f64")
+        (xa-be-a64-leaf-tag-args (cdr ps) i acc)
+        (let ((a (cond
+                   ((equal fty "bool")
+                    (->> acc
+                      (cons '(adr-ldr-x 9 "rt_val_t"))
+                      (cons '(movz 10 7 0))
+                      (cons (list 'tst-bm i 0 7))
+                      (cons (list 'csel i 9 10 "ne"))))
+                   ((equal fty "i32")
+                    (cons (list 'ubfm i i 61 60) (cons (list 'sbfm i i 0 31) acc)))
+                   ((equal fty "u32") (cons (list 'ubfm i i 61 31) acc))
+                   (t (cons (list 'ubfm i i 61 60) acc)))))
+          (xa-be-a64-leaf-tag-args (cdr ps) (fx+ i 1) a))))))
 
 ;; Acquire publication of the lifecycle state before observing library globals.
 ;; All fallback branches precede argument changes; the original C ABI frame and
@@ -2281,12 +2343,19 @@
 (def xa-be-a64-leaf-tramp (d flbl idx general)
   (let* ((hit (if (null idx) nil (get idx flbl)))
          (c-sym (xa-ffi-exp-c-sym d)) (ps (xa-ffi-exp-params d)) (rt (str (xa-ffi-exp-ret d)))
-         (clone (if (and (pairp hit) (equal (car general) (list 'lbl c-sym))
-                         (equal (string-downcase (str (xa-air-fn-name (car hit))))
-                           (string-downcase (str (xa-ffi-exp-alien-fn d))))
-                         (xa-be-a64-leaf-air-ok-p (car hit) ps rt))
-                  (xa-be-a64-leaf-clone (cdr hit) flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (xa-list-len ps) rt)
-                  nil)))
+         (has-f64 (or (equal rt "f64") (xa-be-leaf-has-f64-p ps)))
+         (ok-hdr (and (pairp hit) (equal (car general) (list 'lbl c-sym))
+                      (xa-be-a64-leaf-sig-ok-p ps rt 0)
+                      (equal (string-downcase (str (xa-air-fn-name (car hit))))
+                        (string-downcase (str (xa-ffi-exp-alien-fn d))))))
+         (clone (cond
+                  ((not ok-hdr) nil)
+                  (has-f64
+                   (let ((lfn (xa-be-leaf-unbox-air (car hit) ps rt)))
+                     (if (null lfn) nil (xa-be-a64-leaf-compile-clone lfn flbl c-sym ps rt))))
+                  ((xa-be-x64-leaf-air-ok-p (car hit) ps rt)
+                   (xa-be-a64-leaf-clone (cdr hit) flbl c-sym (xa-be-a64-leaf-fix-regs ps 0 nil) (xa-list-len ps) rt))
+                  (t nil))))
     (if (null clone) general (xa-be-a64-leaf-entry c-sym ps clone general))))
 
 ;; Common entry shape for MIR mutation cases, with a genuinely dead failure block.
@@ -2330,7 +2399,10 @@
                  (syscall nil ((svc 0) (ret)))
                  (break nil ((brk 0)))
                  (divide nil ((udiv 0 0 1) (ret)))
-                 (fp nil ((fmov-dx 0 1) (ret)))
+                 (fp-ok t ((fmov-dx 0 1) (fadd-d 0 0 0) (fmov-xd 0 0) (ret)))
+                 (fp-callee-save nil ((fmov-dx 8 1) (ret)))
+                 (fp-uninit nil ((fadd-d 0 0 1) (ret)))
+                 (fp-mem nil ((ldr-d 0 1 0) (ret)))
                  (tls nil ((mrs-tpidr 0) (ret)))
                  (store nil ((str-x 0 1 0) (ret)))
                  (load nil ((ldr-x 0 1 0) (ret)))
@@ -2419,7 +2491,8 @@
                                                                      (car ip) (car ip) (car ip) (car ip)) "i64" 0) t)
                  (list "A-stack-parameter" (xa-be-a64-leaf-sig-ok-p ip "i64" 8) nil)
                  (list "A-range-checked-return" (xa-be-a64-leaf-sig-ok-p ip "u32" 0) nil)
-                 (list "A-fp-parameter" (xa-be-a64-leaf-sig-ok-p '(("x" . "f64")) "void" 0) nil))
+                 (list "A-f64-parameter" (xa-be-a64-leaf-sig-ok-p '(("x" . "f64")) "f64" 0) t)
+                 (list "A-f32-parameter" (xa-be-a64-leaf-sig-ok-p '(("x" . "f32")) "void" 0) nil))
                0)))
     (cat "OK " (str (fx+ nm na)))))
 

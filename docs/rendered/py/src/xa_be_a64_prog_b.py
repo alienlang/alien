@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 165 fns, 0 structs | 8 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,10 +17,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -30,7 +30,7 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -42,8 +42,8 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -2801,22 +2801,23 @@ def xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, 
 def xa_be_a64_emit_c_tramp_core_lse(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p):
     return xa_be_a64_emit_c_tramp_core_lse_err(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc, lse_p, 0)
 
-# Qualify register-only FFI signatures. Checked/narrow/unsigned returns still
-# need the general conversion unless we can prove their range, not just their tag.
-def xa_be_a64_leaf_sig_ok_p(params, ret_ty, n):
+# Qualify AAPCS64 register-only FFI signatures: <= 8 GPR (int/ptr/bool) and <= 8 FPR (`f64`) params,
+# returning `i64`/`int`/`bool`/`void`/`f64`.
+def xa_be_a64_leaf_sig_ok_2(params, ret_ty, ng, nf):
     if (params is None):
-        return xa_be_a64_in_list_p(ret_ty, ["i64", "int", "bool", "void"])
+        return xa_be_a64_in_list_p(ret_ty, ["i64", "int", "bool", "void", "f64"])
     else:
         fty = xa_be_x64_param_fty(head(params))
-        return (
-            (
-                xa_be_a64_leaf_sig_ok_p(tail(params), ret_ty, al_wrap((n + 1)))
-                if al_truthy(al_or(xa_be_x64_leaf_int_fty_p(fty), lambda: al_equal(fty, "bool")))
-                else None
-            )
-            if (n < 8)
-            else None
-        )
+        if al_equal(fty, "f64"):
+            return (xa_be_a64_leaf_sig_ok_2(tail(params), ret_ty, ng, al_wrap((nf + 1))) if (nf < 8) else None)
+        elif (al_truthy(xa_be_x64_leaf_int_fty_p(fty)) or al_equal(fty, "bool")):
+            return (xa_be_a64_leaf_sig_ok_2(tail(params), ret_ty, al_wrap((ng + 1)), nf) if (ng < 8) else None)
+        else:
+            return None
+
+# Qualify AAPCS64 register-only FFI signatures starting from GPR count `n` and 0 FPRs.
+def xa_be_a64_leaf_sig_ok_p(params, ret_ty, n):
+    return xa_be_a64_leaf_sig_ok_2(params, ret_ty, n, 0)
 
 # Share the architecture-independent AIR-L proof with x64: strict val/SSA
 # shape, scalar allowlist, unique blocks and a greatest fixpoint for fixnum returns.
@@ -2827,16 +2828,18 @@ def xa_be_a64_leaf_air_ok_p(fn, params, ret_ty):
         else None
     )
 
-# Record which argument registers the C entry will initialize to tagged fixnums.
+# Record which GPR argument registers the C entry will initialize to tagged fixnums (skipping `f64` params).
 def xa_be_a64_leaf_fix_regs(params, i, acc):
     if (params is None):
         return acc
     else:
-        return xa_be_a64_leaf_fix_regs(tail(params), al_wrap((i + 1)), (
-            cons(i, acc)
-            if al_truthy(xa_be_x64_leaf_int_fty_p(xa_be_x64_param_fty(head(params))))
-            else acc
-        ))
+        fty = xa_be_x64_param_fty(head(params))
+        if al_equal(fty, "f64"):
+            return xa_be_a64_leaf_fix_regs(tail(params), i, acc)
+        elif al_truthy(xa_be_x64_leaf_int_fty_p(fty)):
+            return xa_be_a64_leaf_fix_regs(tail(params), al_wrap((i + 1)), cons(i, acc))
+        else:
+            return xa_be_a64_leaf_fix_regs(tail(params), al_wrap((i + 1)), acc)
 
 # Identify the only removable stack check: the canonical frameless check, at
 # entry. A sized guard, or this sequence anywhere else, remains a proof failure.
@@ -2943,9 +2946,49 @@ def xa_be_a64_leaf_transfer(ins, defs, arity, reads, zr_p, write_p, cc_pos, flag
     else:
         return sym("fail")
 
+# True when `r` is an AAPCS64 caller-saved volatile FPR (`d0..d7` or `d16..d31`; `d8..d15` are callee-saved).
+def xa_be_a64_leaf_fpr_ok_p(r):
+    return (
+        numberp(r) and
+        ((al_bool((r >= 0)) and al_bool((r <= 7))) or (al_bool((r >= 16)) and al_bool((r <= 31))))
+    )
+
+# Prove an FPR read uses an initialized volatile `d0..d7` or `d16..d31` (tracked in bits 24..55 of `defs`).
+def xa_be_a64_leaf_fread_p(r, defs):
+    return (
+        al_bool((not al_num_eq((defs & al_wrap((1 << (al_wrap((24 + r)) & 63)))), 0)))
+        if al_truthy(xa_be_a64_leaf_fpr_ok_p(r))
+        else None
+    )
+
+# Tail-recursively check FPR read operands at MIR positions `positions`.
+def xa_be_a64_leaf_freads_p(ins, positions, defs):
+    if (positions is None):
+        return True
+    elif al_truthy(xa_be_a64_leaf_fread_p(nth(head(positions), ins), defs)):
+        return xa_be_a64_leaf_freads_p(ins, tail(positions), defs)
+    else:
+        return None
+
+# Check one scalar FP MIR instruction's shape, GPR/FPR reads, condition code, and definite GPR/FPR/NZCV writes.
+def xa_be_a64_leaf_ftransfer(ins, defs, arity, greads, freads, zr_p, wkind, cc_pos, flags_def):
+    dst = nth(1, ins)
+    cc = (xa_be_a64_leaf_cc_mask(nth(cc_pos, ins)) if al_truthy(cc_pos) else 0)
+    w_ok = (True if (wkind is None) else (xa_be_a64_leaf_fpr_ok_p(dst) if al_eq(wkind, sym("fpr")) else (numberp(dst) and (al_bool((dst >= 0)) and al_bool((dst <= 17))))))
+    w_bit = (0 if (wkind is None) else (al_wrap((1 << (al_wrap((24 + dst)) & 63))) if al_eq(wkind, sym("fpr")) else al_wrap((1 << (dst & 63)))))
+    if (al_num_eq(xa_list_len(ins), arity) and
+        al_truthy(w_ok) and
+        (cc >= 0) and
+        al_num_eq((cc & defs), cc) and
+        al_truthy(xa_be_a64_leaf_reads_p(ins, greads, defs, zr_p)) and
+        al_truthy(xa_be_a64_leaf_freads_p(ins, freads, defs))):
+        return (defs | al_wrap((flags_def + w_bit)))
+    else:
+        return sym("fail")
+
 # MIR allowlist, with explicit architectural read/write fields. No framing,
-# SP, platform register x18, TC, memory (except rt_val_t), FP, call,
-# indirect control flow, division, or syscall may reach the clone.
+# SP, platform register x18, TC, callee-saved GPR/FPR (`x19..x30`, `d8..d15`),
+# memory (except `rt_val_t`), call, indirect control flow, division, or syscall.
 def xa_be_a64_leaf_mins(ins, defs):
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, sym("lbl")):
@@ -2997,6 +3040,20 @@ def xa_be_a64_leaf_mins(ins, defs):
             return xa_be_a64_leaf_transfer(ins, defs, 3, None, None, True, None, 0)
         else:
             return sym("fail")
+    elif al_equal(__xar_case_k, sym("fadd-d")) or al_equal(__xar_case_k, sym("fsub-d")) or al_equal(__xar_case_k, sym("fmul-d")) or al_equal(__xar_case_k, sym("fdiv-d")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 4, None, [2, 3], None, sym("fpr"), None, 0)
+    elif al_equal(__xar_case_k, sym("fsqrt-d")) or al_equal(__xar_case_k, sym("fmov-dd")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 3, None, [2], None, sym("fpr"), None, 0)
+    elif al_equal(__xar_case_k, sym("fmadd-d")) or al_equal(__xar_case_k, sym("fmsub-d")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 5, None, [2, 3, 4], None, sym("fpr"), None, 0)
+    elif al_equal(__xar_case_k, sym("fmov-dx")) or al_equal(__xar_case_k, sym("scvtf-dx")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 3, [2], None, True, sym("fpr"), None, 0)
+    elif al_equal(__xar_case_k, sym("fmov-xd")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 3, None, [2], None, sym("gpr"), None, 0)
+    elif al_equal(__xar_case_k, sym("fcmp-d")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 3, None, [1, 2], None, None, None, 15728640)
+    elif al_equal(__xar_case_k, sym("fcsel-d")):
+        return xa_be_a64_leaf_ftransfer(ins, defs, 5, None, [2, 3], None, sym("fpr"), 4, 0)
     else:
         return sym("fail")
 
@@ -3038,7 +3095,7 @@ def xa_be_a64_leaf_mir_ok_p(code, labels, wl, seen, ret_ty):
             if (al_eq(next, sym("fail")) or (al_truthy(dst) and (target is None))):
                 return sym("fail")
             elif al_eq(op, sym("ret")):
-                if (al_equal(ret_ty, "void") or al_truthy(xa_be_a64_leaf_read_p(0, defs, None))):
+                if al_truthy((True if al_equal(ret_ty, "void") else (xa_be_a64_leaf_fread_p(0, defs) if al_equal(ret_ty, "f64") else xa_be_a64_leaf_read_p(0, defs, None)))):
                     return xa_be_a64_leaf_mir_ok_p(code, labels, tail(wl), seen1, ret_ty)
                 else:
                     return sym("fail")
@@ -3114,8 +3171,8 @@ def xa_be_a64_leaf_strip_dbg(xs, acc):
     else:
         return xa_be_a64_leaf_strip_dbg(tail(xs), cons(head(xs), acc))
 
-# Verify and clone the compiled body or decline without changing the export.
-def xa_be_a64_leaf_clone(ir, flbl, c_sym, fixr, nargs, ret_ty):
+# Verify and clone the compiled body with `ngpr` GPR and `nfpr` FPR inputs, or decline cleanly.
+def xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, ngpr, nfpr, ret_ty):
     rest = (
         xa_be_a64_leaf_strip_dbg(tail(ir), None)
         if (pairp(ir) and al_equal(head(ir), [sym("lbl"), flbl]))
@@ -3125,10 +3182,11 @@ def xa_be_a64_leaf_clone(ir, flbl, c_sym, fixr, nargs, ret_ty):
         body = xa_be_a64_leaf_strip_head(xa_be_a64_leaf_strip_mv(xa_be_a64_leaf_stack_tail(rest), None), fixr, None)
         labels = xa_be_a64_leaf_labels(body, 0, {}, map_put({}, str(flbl), True))
         code = xa_air_list_to_vec(body)
+        init_defs = (al_wrap((al_wrap((1 << (ngpr & 63))) - 1)) | al_wrap((al_wrap((al_wrap((1 << (nfpr & 63))) - 1)) << 24)))
         seen = (
             sym("fail")
             if al_eq(labels, sym("fail"))
-            else xa_be_a64_leaf_mir_ok_p(code, labels, [cons(0, al_wrap((al_wrap((1 << (nargs & 63))) - 1)))], {}, ret_ty)
+            else xa_be_a64_leaf_mir_ok_p(code, labels, [cons(0, init_defs)], {}, ret_ty)
         )
         if al_eq(seen, sym("fail")):
             return None
@@ -3137,38 +3195,46 @@ def xa_be_a64_leaf_clone(ir, flbl, c_sym, fixr, nargs, ret_ty):
     else:
         return None
 
+# Verify and clone an integer/bool compiled body (zero FPR inputs) or decline without changing the export.
+def xa_be_a64_leaf_clone(ir, flbl, c_sym, fixr, nargs, ret_ty):
+    return xa_be_a64_leaf_clone_fp(ir, flbl, c_sym, fixr, nargs, 0, ret_ty)
+
 # Reject out-of-range integer/pointer args before touching any incoming C
-# register. Compare an i64 against its sign-extended low 61 bits; unsigned
-# arguments (including c-ptr) must have all of bits 63:60 clear.
+# register (`f64` params stay in `d0..d7` without advancing GPR index `i`).
 def xa_be_a64_leaf_check_args(ps, i, slow, acc):
     if (ps is None):
         return acc
     else:
         fty = xa_be_x64_param_fty(head(ps))
-        a = (cons([sym("bcond"), "ne", slow], cons([sym("cmp-r"), i, 9], cons([sym("sbfm"), 9, i, 0, 60], acc))) if (al_equal(fty, "i64") or al_equal(fty, "int")) else (cons([sym("cbnz"), 9, slow], cons([sym("ubfm"), 9, i, 60, 63], acc)) if (al_equal(fty, "u64") or al_equal(fty, "c-ptr")) else acc))
-        return xa_be_a64_leaf_check_args(tail(ps), al_wrap((i + 1)), slow, a)
+        if al_equal(fty, "f64"):
+            return xa_be_a64_leaf_check_args(tail(ps), i, slow, acc)
+        else:
+            a = (cons([sym("bcond"), "ne", slow], cons([sym("cmp-r"), i, 9], cons([sym("sbfm"), 9, i, 0, 60], acc))) if (al_equal(fty, "i64") or al_equal(fty, "int")) else (cons([sym("cbnz"), 9, slow], cons([sym("ubfm"), 9, i, 60, 63], acc)) if (al_equal(fty, "u64") or al_equal(fty, "c-ptr")) else acc))
+            return xa_be_a64_leaf_check_args(tail(ps), al_wrap((i + 1)), slow, a)
 
-# Tag the scalars after the last possible fallback. Ignore the unspecified
-# upper bits of bool/i32/u32 exactly as the general trampoline's narrow loads do.
+# Tag the integer/bool scalars after the last possible fallback (`f64` params stay raw in `d0..d7`).
 def xa_be_a64_leaf_tag_args(ps, i, acc):
     if (ps is None):
         return acc
     else:
         fty = xa_be_x64_param_fty(head(ps))
-        a = ((
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        cons([sym("csel"), i, 9, 10, "ne"], __th_4)
-                                )(cons([sym("tst-bm"), i, 0, 7], __th_3))
-                        )(cons([sym("movz"), 10, 7, 0], __th_2))
-                )(cons([sym("adr-ldr-x"), 9, "rt_val_t"], __th_1))
-        )(acc) if al_equal(fty, "bool") else (cons([sym("ubfm"), i, i, 61, 60], cons([sym("sbfm"), i, i, 0, 31], acc)) if al_equal(fty, "i32") else (cons([sym("ubfm"), i, i, 61, 31], acc) if al_equal(fty, "u32") else cons([sym("ubfm"), i, i, 61, 60], acc))))
-        return xa_be_a64_leaf_tag_args(tail(ps), al_wrap((i + 1)), a)
+        if al_equal(fty, "f64"):
+            return xa_be_a64_leaf_tag_args(tail(ps), i, acc)
+        else:
+            a = ((
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            cons([sym("csel"), i, 9, 10, "ne"], __th_4)
+                                    )(cons([sym("tst-bm"), i, 0, 7], __th_3))
+                            )(cons([sym("movz"), 10, 7, 0], __th_2))
+                    )(cons([sym("adr-ldr-x"), 9, "rt_val_t"], __th_1))
+            )(acc) if al_equal(fty, "bool") else (cons([sym("ubfm"), i, i, 61, 60], cons([sym("sbfm"), i, i, 0, 31], acc)) if al_equal(fty, "i32") else (cons([sym("ubfm"), i, i, 61, 31], acc) if al_equal(fty, "u32") else cons([sym("ubfm"), i, i, 61, 60], acc))))
+            return xa_be_a64_leaf_tag_args(tail(ps), al_wrap((i + 1)), a)
 
 # Acquire publication of the lifecycle state before observing library globals.
 # All fallback branches precede argument changes; the original C ABI frame and
@@ -3228,14 +3294,24 @@ def xa_be_a64_leaf_tramp(d, flbl, idx, general):
     c_sym = xa_ffi_exp_c_sym(d)
     ps = xa_ffi_exp_params(d)
     rt = str(xa_ffi_exp_ret(d))
-    clone = (
-        xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt)
-        if (pairp(hit) and
-            al_equal(head(general), [sym("lbl"), c_sym]) and
-            al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d)))) and
-            al_truthy(xa_be_a64_leaf_air_ok_p(head(hit), ps, rt)))
+    has_f64 = (True if al_equal(rt, "f64") else xa_be_leaf_has_f64_p(ps))
+    ok_hdr = (
+        (
+            (
+                al_equal(string_downcase(str(xa_air_fn_name(head(hit)))), string_downcase(str(xa_ffi_exp_alien_fn(d))))
+                if al_truthy(xa_be_a64_leaf_sig_ok_p(ps, rt, 0))
+                else None
+            )
+            if al_equal(head(general), [sym("lbl"), c_sym])
+            else None
+        )
+        if pairp(hit)
         else None
     )
+    clone = (None if (not al_truthy(ok_hdr)) else ((
+        lambda lfn:
+            (None if (lfn is None) else xa_be_a64_leaf_compile_clone(lfn, flbl, c_sym, ps, rt))
+    )(xa_be_leaf_unbox_air(head(hit), ps, rt)) if al_truthy(has_f64) else (xa_be_a64_leaf_clone(tail(hit), flbl, c_sym, xa_be_a64_leaf_fix_regs(ps, 0, None), xa_list_len(ps), rt) if al_truthy(xa_be_x64_leaf_air_ok_p(head(hit), ps, rt)) else None)))
     if (clone is None):
         return general
     else:
@@ -3296,7 +3372,14 @@ def xa_be_a64_leaf_selftest():
         [sym("syscall"), None, [[sym("svc"), 0], [sym("ret")]]],
         [sym("break"), None, [[sym("brk"), 0]]],
         [sym("divide"), None, [[sym("udiv"), 0, 0, 1], [sym("ret")]]],
-        [sym("fp"), None, [[sym("fmov-dx"), 0, 1], [sym("ret")]]],
+        [
+            sym("fp-ok"),
+            True,
+            [[sym("fmov-dx"), 0, 1], [sym("fadd-d"), 0, 0, 0], [sym("fmov-xd"), 0, 0], [sym("ret")]]
+        ],
+        [sym("fp-callee-save"), None, [[sym("fmov-dx"), 8, 1], [sym("ret")]]],
+        [sym("fp-uninit"), None, [[sym("fadd-d"), 0, 0, 1], [sym("ret")]]],
+        [sym("fp-mem"), None, [[sym("ldr-d"), 0, 1, 0], [sym("ret")]]],
         [sym("tls"), None, [[sym("mrs-tpidr"), 0], [sym("ret")]]],
         [sym("store"), None, [[sym("str-x"), 0, 1, 0], [sym("ret")]]],
         [sym("load"), None, [[sym("ldr-x"), 0, 1, 0], [sym("ret")]]],
@@ -3544,7 +3627,8 @@ def xa_be_a64_leaf_selftest():
             ],
             ["A-stack-parameter", xa_be_a64_leaf_sig_ok_p(ip, "i64", 8), None],
             ["A-range-checked-return", xa_be_a64_leaf_sig_ok_p(ip, "u32", 0), None],
-            ["A-fp-parameter", xa_be_a64_leaf_sig_ok_p([cons("x", "f64")], "void", 0), None]
+            ["A-f64-parameter", xa_be_a64_leaf_sig_ok_p([cons("x", "f64")], "f64", 0), True],
+            ["A-f32-parameter", xa_be_a64_leaf_sig_ok_p([cons("x", "f32")], "void", 0), None]
         ],
         0
     )
