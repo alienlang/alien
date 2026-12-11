@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 181 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4018,7 +4018,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// AIR-L dominating predicated value propagation, signed/unsigned interval folding, and pure CSE (`-O2`/`no-tc`/`noguard`).
-[[nodiscard]] AlVal xa_air_opt_l_dom_prop_fn(auto fn) {
+[[nodiscard]] AlVal xa_air_opt_l_dom_prop_core(auto fn) {
   const auto attrs = xa_air_fn_attrs(fn);
   const auto blocks = xa_air_fn_blocks(fn);
   const auto nb = al_len(blocks);
@@ -4074,6 +4074,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
       }
     }
   }
+}
+
+/// (Wrapped entry point: runs normalized-index domination right after `xa-air-opt-l-dom-prop-core`.)
+[[nodiscard]] AlVal xa_air_opt_l_dom_prop_fn(auto fn) {
+  return xa_air_opt_l_norm_idx_fn(xa_air_opt_l_dom_prop_core(fn));
 }
 
 /// True when integer operand `y` has proven 3 trailing zero bits (multiple of 8: `l.val.bits` of a proven `(fix)` val,
@@ -6249,12 +6254,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
                   return al_or(
                     ((!al_truthy(al_at_c<5>(cx))) && (!al_truthy(al_at_c<10>(cx)))),
                     [&]() -> AlVal {
-                      return al_and(
-                        (!al_truthy(al_at_c<11>(cx))),
-                        [&]() -> AlVal {
-                          return xa_air_opt_licm_lut_str_p(c);
-                        }
-                      );
+                      return xa_air_opt_licm_lut_str_p(c);
                     }
                   );
                 }
@@ -6272,10 +6272,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   return xa_air_opt_licm_small_hot_loop(bids, bm, blocks, nb, ni, int64_t{0});
 }
 
-/// Tail-recursive bound check: hot_blks <= 32, hot_insts <= 200, total_blks <= 100 (prevents slow liveness on unrolled loops).
+/// Tail-recursive bound check: hot_blks <= 64, hot_insts <= 700, total_blks <= 220 (covers unrolled LUT loops like base64).
 // local
 [[nodiscard]] AlVal xa_air_opt_licm_small_hot_loop(auto bids, auto bm, auto blocks, int64_t nb, int64_t ni, int64_t tot) {
-  if ((nb > int64_t{32}) || (ni > int64_t{200}) || (tot > int64_t{100})) {
+  if ((nb > int64_t{64}) || (ni > int64_t{700}) || (tot > int64_t{220})) {
     return nullptr;
   } else if (al_is_null(bids)) {
     return true;

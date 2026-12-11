@@ -2537,8 +2537,17 @@ fn xa_air_ptw_ro_rt_p(rtn: Val) -> Val {
             (
                 (rtn == "rt_b_i32_vec_ref") ||
                 (
-                    (rtn == "rt_b_char_code_at") ||
-                    ((rtn == "rt_b_u8_vec_eq_range") || ((rtn == "rt_b_car") || (rtn == "rt_b_cdr")))
+                    (rtn == "rt_b_u8_vec_u16_at") ||
+                    (
+                        (rtn == "rt_b_u8_vec_u32_at") ||
+                        (
+                            (rtn == "rt_b_u8_vec_u56_at") ||
+                            (
+                                (rtn == "rt_b_char_code_at") ||
+                                ((rtn == "rt_b_u8_vec_eq_range") || ((rtn == "rt_b_car") || (rtn == "rt_b_cdr")))
+                            )
+                        )
+                    )
                 )
             )
         )
@@ -2875,13 +2884,8 @@ fn xa_air_ptw_analyze_fn(fn_: Val, all_names: Val) -> Val {
                     } else {
                         let rr = xa_air_opt_blks_rpo(blocks, blkidx);
                         let p1 = vec![head(vps)];
-                        let plist = if (pairp(sites) &&
-                                pairp(tail(vps)) &&
-                                (!(al_truthy(&(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p1, sk)))))) {
-                            vps
-                        } else {
-                            p1
-                        };
+                        let p2 = (if pairp(tail(vps)) { vec![head(tail(vps))] } else { None });
+                        let plist = (if (sites.is_none() || p2.is_none()) { p1 } else { (if al_truthy(&(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p1, sk))) { p1 } else { (if al_truthy(&(xa_air_ptw_local_sites_ok_p(head(rr), blocks, preds, deadf, sites, p2, sk))) { p2 } else { vps }) }) });
                         vec![fn_, plist, vps, sk, sites, tail(sr), blkidx, rr, preds, deadf]
                     }
                 }
@@ -2936,8 +2940,8 @@ fn xa_air_ptw_prop_kinds_step(ks: Val, cands: Val, chg: Val) -> Val {
         let nk = head(pr);
         let nnp = tail(pr);
         let new_k = (if (k0.is_none() && (!nk.is_none()) && (!(al_eq(nk, sym("mix"))))) { nk } else { k0 });
-        let new_pl = (if ((nnp > xa_list_len(pl0)) && (xa_list_len(vps) >= nnp)) { vps } else { pl0 });
-        if ((!(al_eq(new_k, k0))) || (!(xa_list_len(new_pl) == xa_list_len(pl0)))) {
+        let new_pl = xa_air_ptw_infer_caller_pl(r[5], cands, vps, pl0, r[4], nnp);
+        if ((!(al_eq(new_k, k0))) || (!(new_pl == pl0))) {
             xa_air_ptw_prop_kinds_step(tail(ks), map_put(cands, nm, vec![r[0], new_pl, vps, new_k, r[4], r[5], r[6], r[7], r[8], r[9]]), true)
         } else {
             xa_air_ptw_prop_kinds_step(tail(ks), cands, chg)
@@ -5134,7 +5138,7 @@ pub fn xa_air_opt_bw_ule_dom_p(vr: Val, k: i64, b: i64, cx: Val, n: i64) -> Val 
 }
 
 pub fn xa_air_opt_l_fn_post_ro(fn_: Val, ro_fns: Val) -> Val {
-    xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn_, ro_fns)))))
+    xa_air_wproof_l_check(xa_air_opt_br_select_fn(xa_air_opt_sb_batch_fn(xa_air_opt_lv_id_tramp_fn(xa_air_opt_l_pwf_reopt(xa_air_opt_pwf_fn_ro(fn_, ro_fns))))))
 }
 
 pub fn xa_air_opt_l_fn_post(fn_: Val) -> Val {

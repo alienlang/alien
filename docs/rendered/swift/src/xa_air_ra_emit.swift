@@ -1845,7 +1845,7 @@ func xaAirRaChkPreciseInsts(_ minsts: Any?, _ i: Any?, _ blkStart: Any?, _ live:
         let uses = mi[1]
         let dset = xaAirRaChkLiveGen(defs, [:])
         let specialP = (clobs != nil || spP != nil || callP != nil || cspP != nil || !((fl & 32) == 0))
-        let colocP = (spP != nil || callP != nil || cspP != nil || !((fl & 32) == 0))
+        let colocP = (spP != nil || cspP != nil || !((fl & 32) == 0))
         let errs1a = ({
             if !(specialP != nil) {
                 return errs

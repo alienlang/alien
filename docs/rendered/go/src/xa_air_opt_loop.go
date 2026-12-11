@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 256 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -60,6 +60,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -2644,11 +2645,16 @@ func xaAirOptLoopLowMtP(cks any, wf any, lp any, iv any, fx any) any {
 }
 
 // BCE dispatch state `#(ok sm k ms)`: `sm` tests a short trip (`L' - B0 < mt*c`, L' of xa-air-opt-loop-leff) by the first
-// `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) & (c - 1))` for a
-// power-of-two c (low bits are exact even when the difference wraps), else `L' - 1` (tagged: & -8). `ok` conjoins
-// `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne` guard, every group test (xa-air-opt-loop-gcond)
-// free of signed overflow, and the writable plan's probes (`wf`). Returns nil when a term cannot be materialized.
+// `k` instructions; the IV spans B0 to its last value below L', exactly `L' - 1 - ((L' - 1 - B0) mod c)` for any
+// constant positive stride c (power-of-two via bitmask, non-power-of-two via unsigned remainder when `div-ok`),
+// else `L' - 1` (tagged: & -8). `ok` conjoins `B0 < L'`, `L' + c > L'`, `(L' - B0) & (c - 1) = 0` under an `l.ne`
+// guard, every group test (xa-air-opt-loop-gcond) free of signed overflow, and the writable plan's probes (`wf`).
+// Returns nil when a term cannot be materialized.
 func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk any) any {
+	return xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, nil)
+}
+
+func xaAirOptLoopBceCondEx(cks any, fcks any, wf any, lp any, iv any, fx any, dk any, divOk any) any {
 	am := alVecRef(dk, 2)
 	pval := alVecRef(iv, 2)
 	c := alVecRef(iv, 5)
@@ -2710,7 +2716,13 @@ func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk a
 		s3 := func() any { if (alHead(dv) == nil) { return alTail(dv) }; return xaAirOptLoopGood("l.eq", alHead(dv), []any{alSym("imm-i"), 0}, alTail(dv), fx) }()
 		lm1 := xaAirOptLoopSemit(s3, "lv_lm1", "i64", "l.sub", []any{lim, []any{alSym("imm-i"), 1}}, fx)
 		p2 := ((c > 1) && ((c & alWrap((c - 1))) == 0))
-		rd := func() any { if alTruthy(p2) { return xaAirOptLoopSemit(alTail(lm1), "lv_rd", "i64", "l.sub", []any{alHead(lm1), alHead(b0)}, fx) }; return lm1 }()
+		np2 := alAnd(
+			divOk,
+			func() any {
+				return ((!alTruthy(p2)) && (c > func() any { if alTruthy(pval) { return 8 }; return 1 }()))
+			},
+		)
+		rd := func() any { if (alTruthy(p2) || alTruthy(np2)) { return xaAirOptLoopSemit(alTail(lm1), "lv_rd", "i64", "l.sub", []any{alHead(lm1), alHead(b0)}, fx) }; return lm1 }()
 		rm := func() any {
 			if alTruthy(p2) {
 				return xaAirOptLoopSemit(
@@ -2721,12 +2733,21 @@ func xaAirOptLoopBceCond(cks any, fcks any, wf any, lp any, iv any, fx any, dk a
 					[]any{alHead(rd), []any{alSym("imm-i"), alWrap((c - 1))}},
 					fx,
 				)
+			} else if alTruthy(np2) {
+				return xaAirOptLoopSemit(
+					alTail(rd),
+					"lv_rm",
+					"i64",
+					"l.urem",
+					[]any{alHead(rd), []any{alSym("imm-i"), c}},
+					fx,
+				)
 			} else {
 				return rd
 			}
 		}()
 		xhi := func() any {
-			if alTruthy(p2) {
+			if (alTruthy(p2) || alTruthy(np2)) {
 				return xaAirOptLoopSemit(alTail(rm), "lv_xh", "i64", "l.sub", []any{alHead(lm1), alHead(rm)}, fx)
 			} else if alTruthy(pval) {
 				return xaAirOptLoopSemit(
@@ -3330,7 +3351,9 @@ func xaAirOptLoopBceN(fn any, fx any, lp any, iv any, mn int64) any {
 		} else {
 			wf := xaAirOptLoopWfPlan(fx, lp, iv, cks, fcks)
 			dk := xaAirOptLoopDisp(lp, fx, alTail(lc))
-			cr := xaAirOptLoopBceCond(cks, fcks, wf, lp, iv, fx, dk)
+			eff := xaAirFnEffects(fn)
+			divOk := (numberp(eff) && (!((eff & 64) == 0)))
+			cr := xaAirOptLoopBceCondEx(cks, fcks, wf, lp, iv, fx, dk, divOk)
 			if (cr == nil) {
 				return nil
 			} else {
@@ -3421,6 +3444,293 @@ func xaAirOptLoopAllInSetP(ids any, set any) any {
 // overflow branches and the planned setter sites (`wf`) of the clone, and routes the preheader through the dispatch:
 // its first block sends short trips to the original loop, its second block (marked `lv-wdisp` under a writable plan,
 // for the ACR revocation xa-air-opt-loop-unforce-fn) picks the clone when every term `cr` holds.
+// Inside a BCE fast clone whose tagged fixnum IV `ivp` has proven no-overflow `iv + c` (`lim + c > lim` in dispatch),
+// emit `(= (iv_sar0 i64) (l.sar iv_x 3))` in cloned header `fh` and rewrite every `(l.sar (l.add y (i 8*K)) 3)`
+// (where `y` is `iv_x` or `(l.val.bits ivp)` and `0 < 8*K <= c`) to `(l.add iv_sar0 (i K))`, unlocking `l.loadx`/`l.storex`
+// immediate displacement folding in `xa-air-opt-l-idx-disp-fn`.
+// local
+func xaAirOptLoopIvSarCollect(blks any, ivp any, ivx any, c int64, bitsM any, addM any) any {
+	if (blks == nil) {
+		return alCons(bitsM, addM)
+	} else {
+		insts := xaAirBlkInsts(alHead(blks))
+		r := xaAirOptLoopIvSarCinsts(insts, 0, alLen(insts), ivp, ivx, c, bitsM, addM)
+		return xaAirOptLoopIvSarCollect(alTail(blks), ivp, ivx, c, alHead(r), alTail(r))
+	}
+}
+
+// local
+func xaAirOptLoopIvSarCinsts(insts []any, i int64, n int64, ivp any, ivx any, c int64, bitsM any, addM any) any {
+	if (i >= n) {
+		return alCons(bitsM, addM)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		d0 := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return xaAirVDstName(alHead(ds)) }; return nil }()
+		if ((!(d0 == nil)) &&
+			alEqual(op, "l.val.bits") &&
+			pairp(as) &&
+			(alTail(as) == nil) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+			alEqual(xaAirVOpArg1(alHead(as)), ivp)) {
+			return xaAirOptLoopIvSarCinsts(insts, alWrap((i + 1)), n, ivp, ivx, c, alPut(bitsM, d0, true), addM)
+		} else if ((!(d0 == nil)) &&
+			alEqual(op, "l.add") &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			(alTail(alTail(as)) == nil) &&
+			alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+			alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+			alTruthy(func() any {
+				vn := xaAirVOpArg1(nth(0, as))
+				m := xaAirVOpArg1(nth(1, as))
+				return alAnd(
+					(alEqual(vn, ivx) || alHas(bitsM, vn)),
+					func() any {
+						return alAnd(
+							numberp(m),
+							func() any {
+								return alAnd(
+									(!f64p(m)),
+									func() any {
+										return alAnd(xaAirLFixnumFits(m), func() any { return ((m > 0) && (m <= c) && ((m & 7) == 0)) })
+									},
+								)
+							},
+						)
+					},
+				)
+			}())) {
+			return xaAirOptLoopIvSarCinsts(
+				insts,
+				alWrap((i + 1)),
+				n,
+				ivp,
+				ivx,
+				c,
+				bitsM,
+				alPut(addM, d0, alShr(xaAirVOpArg1(nth(1, as)), 3)),
+			)
+		} else {
+			return xaAirOptLoopIvSarCinsts(insts, alWrap((i + 1)), n, ivp, ivx, c, bitsM, addM)
+		}
+	}
+}
+
+// local
+func xaAirOptLoopIvSarRwInsts(insts []any, i int64, n int64, ivx any, sar0 any, bitsM any, addM any, acc any, chg any) any {
+	if (i >= n) {
+		return alCons(func() any { if alTruthy(chg) { return xaAirListToVec(reverse(acc)) }; return insts }(), chg)
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		ok := (alEqual(op, "l.sar") &&
+			pairp(ds) &&
+			(alTail(ds) == nil) &&
+			alEqual(alStr(xaAirVDstType(alHead(ds))), "i64") &&
+			pairp(as) &&
+			pairp(alTail(as)) &&
+			(alTail(alTail(as)) == nil) &&
+			alEq(xaAirVOpTag(nth(0, as)), alSym("var")) &&
+			alEq(xaAirVOpTag(nth(1, as)), alSym("imm-i")) &&
+			alEqual(xaAirVOpArg1(nth(1, as)), 3))
+		sn := func() any { if alTruthy(ok) { return xaAirVOpArg1(nth(0, as)) }; return nil }()
+		k := func() any {
+			if (!alTruthy(ok)) {
+				return nil
+			} else if alHas(addM, sn) {
+				return alGet(addM, sn)
+			} else if (alEqual(sn, ivx) || alHas(bitsM, sn)) {
+				return 0
+			} else {
+				return nil
+			}
+		}()
+		nins := func() any {
+			if (k == nil) {
+				return ins
+			} else {
+				return xaAirMkInst(
+					ds,
+					"l.add",
+					[]any{[]any{alSym("var"), sar0}, []any{alSym("imm-i"), k}},
+					xaAirInstFacts(ins),
+					xaAirInstSrc(ins),
+					xaAirInstAttrs(ins),
+				)
+			}
+		}()
+		chg1 := alOr(chg, func() any { return (!(k == nil)) })
+		return xaAirOptLoopIvSarRwInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			ivx,
+			sar0,
+			bitsM,
+			addM,
+			func() any {
+				if alTruthy(chg) {
+					return alCons(nins, acc)
+				} else if (!(k == nil)) {
+					return alCons(nins, xaAirOptGvnPrefix(insts, 0, i, nil))
+				} else {
+					return nil
+				}
+			}(),
+			chg1,
+		)
+	}
+}
+
+// local
+func xaAirOptLoopIvSarRwBlks(blks any, fh any, ivx any, sar0 any, bitsM any, addM any, acc any, chg any) any {
+	if (blks == nil) {
+		return alCons(reverse(acc), chg)
+	} else {
+		blk := alHead(blks)
+		bn := xaAirBlkName(blk)
+		insts := xaAirBlkInsts(blk)
+		if alEqual(bn, fh) {
+			return xaAirOptLoopIvSarRwBlks(alTail(blks), fh, ivx, sar0, bitsM, addM, alCons(blk, acc), chg)
+		} else {
+			r := xaAirOptLoopIvSarRwInsts(insts, 0, alLen(insts), ivx, sar0, bitsM, addM, nil, nil)
+			nblk := func() any {
+				if alTruthy(alTail(r)) {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						bn,
+						xaAirBlkParams(blk),
+						alHead(r),
+						xaAirBlkTerm(blk),
+						xaAirBlkAttrs(blk),
+					)
+				} else {
+					return blk
+				}
+			}()
+			return xaAirOptLoopIvSarRwBlks(
+				alTail(blks),
+				fh,
+				ivx,
+				sar0,
+				bitsM,
+				addM,
+				alCons(nblk, acc),
+				alOr(chg, func() any { return alTail(r) }),
+			)
+		}
+	}
+}
+
+// local
+func xaAirOptLoopIvSarInsHdr(blks any, fh any, ivx any, sar0 any, acc any) any {
+	if (blks == nil) {
+		return reverse(acc)
+	} else {
+		blk := alHead(blks)
+		if (!(alEqual(xaAirBlkName(blk), fh))) {
+			return xaAirOptLoopIvSarInsHdr(alTail(blks), fh, ivx, sar0, alCons(blk, acc))
+		} else {
+			insts := xaAirBlkInsts(blk)
+			sins := xaAirMkInst(
+				[]any{[]any{sar0, "i64"}},
+				"l.sar",
+				[]any{[]any{alSym("var"), ivx}, []any{alSym("imm-i"), 3}},
+				nil,
+				nil,
+				nil,
+			)
+			ninsts := xaAirListToVec(reverse(alCons(sins, xaAirOptGvnPrefix(insts, 0, alLen(insts), nil))))
+			nblk := xaAirMkBlk(
+				xaAirBlkId(blk),
+				fh,
+				xaAirBlkParams(blk),
+				ninsts,
+				xaAirBlkTerm(blk),
+				xaAirBlkAttrs(blk),
+			)
+			return xaAirOptLoopIvSarInsHdr(alTail(blks), fh, ivx, sar0, alCons(nblk, acc))
+		}
+	}
+}
+
+// Locate block named `nm` in list `blks`, else nil.
+// local
+func xaAirOptLoopFindBlk(blks any, nm any) any {
+	if (blks == nil) {
+		return nil
+	} else if alEqual(xaAirBlkName(alHead(blks)), nm) {
+		return alHead(blks)
+	} else {
+		return xaAirOptLoopFindBlk(alTail(blks), nm)
+	}
+}
+
+// Locate the first `(= (dst i64) (l.val.bits ivp))` destination name in `insts[i..n)`, else nil.
+// local
+func xaAirOptLoopFindIvx(insts []any, i int64, n int64, ivp any) any {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		as := xaAirInstArgs(ins)
+		if (alEqual(alStr(xaAirInstOp(ins)), "l.val.bits") &&
+			pairp(ds) &&
+			(alTail(ds) == nil) &&
+			pairp(as) &&
+			(alTail(as) == nil) &&
+			alEq(xaAirVOpTag(alHead(as)), alSym("var")) &&
+			alEqual(xaAirVOpArg1(alHead(as)), ivp)) {
+			return xaAirVDstName(alHead(ds))
+		} else {
+			return xaAirOptLoopFindIvx(insts, alWrap((i + 1)), n, ivp)
+		}
+	}
+}
+
+// local
+func xaAirOptLoopFoldIvSar(cblks any, fh any, iv any, fn any, fx any, taken any) any {
+	pval := alVecRef(iv, 2)
+	c := alVecRef(iv, 5)
+	pidx := alVecRef(iv, 0)
+	fblk := func() any { if (alTruthy(pval) && (c > 8)) { return xaAirOptLoopFindBlk(cblks, fh) }; return nil }()
+	fps := func() any { if (fblk == nil) { return nil }; return xaAirBlkParams(fblk) }()
+	ivp := func() any { if (pairp(fps) && (pidx >= 0) && (pidx < xaListLen(fps))) { return xaAirVDstName(nth(pidx, fps)) }; return nil }()
+	ivx := func() any {
+		if (ivp == nil) {
+			return nil
+		} else {
+			fi := xaAirBlkInsts(fblk)
+			return xaAirOptLoopFindIvx(fi, 0, alLen(fi), ivp)
+		}
+	}()
+	if ((ivp == nil) || (ivx == nil)) {
+		return cblks
+	} else {
+		col := xaAirOptLoopIvSarCollect(cblks, ivp, ivx, c, alPut(map[any]any{}, ivx, true), map[any]any{})
+		bitsM := alHead(col)
+		addM := alTail(col)
+		if (alLen(addM) == 0) {
+			return cblks
+		} else {
+			sar0 := xaAirOptLoopFreshBlk("lv_s", "", 0, xaAirFnValtbl(fn), taken)
+			rw := xaAirOptLoopIvSarRwBlks(cblks, fh, ivx, sar0, bitsM, addM, nil, nil)
+			if alTruthy(alTail(rw)) {
+				return xaAirOptLoopIvSarInsHdr(alHead(rw), fh, ivx, sar0, nil)
+			} else {
+				return cblks
+			}
+		}
+	}
+}
+
+// Emit dispatch blocks + fast clone for one BCE'd loop.
 func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm any, dk any, cr any, rids any, wf any) any {
 	blocks := alVecRef(fx, 0)
 	ms := alVecRef(cr, 3)
@@ -3435,7 +3745,8 @@ func xaAirOptLoopBceApply(fn any, fx any, lp any, iv any, cks any, fcks any, rm 
 	cb2 := xaAirOptLoopForce(cb1, alVecRef(iv, 9), blocks, bmap, 2)
 	hn := alVecRef(lp, 5)
 	fh := alGet(bmap, hn)
-	cb3 := func() any { if (wf == nil) { return cb2 }; return xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh) }()
+	cb3a := func() any { if (wf == nil) { return cb2 }; return xaAirOptLoopMarkFh(xaAirOptLoopWfForce(nth(0, wf), cb2, blocks, bmap, nth(3, wf)), fh) }()
+	cb3 := xaAirOptLoopFoldIvSar(cb3a, fh, iv, fn, fx, alVecRef(cl, 3))
 	dps := xaAirOptLoopParamVars(alVecRef(dk, 1), nil)
 	sp := xaAirOptLoopSplit(reverse(alVecRef(ms, 0)), alVecRef(cr, 2), nil)
 	tn := xaAirOptLoopFreshBlk(alVecRef(dk, 0), "_t", 0, alVecRef(fx, 1), alVecRef(cl, 3))
