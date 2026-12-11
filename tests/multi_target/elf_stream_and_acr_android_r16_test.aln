@@ -248,6 +248,7 @@
                      (read-file "tools/alien_cli/xa_cli_warn_unreach.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_daemon_jit.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_compile.aln") "\n"
+                     (read-file "tools/alien_cli/xa_cli_compile_b.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_bundle.aln") "\n"
                      (read-file "tools/alien_cli/xa_cli_verify.aln") "\n"
                      (read-file "tools/xa_cli.aln")))
