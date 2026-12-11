@@ -122,7 +122,22 @@
                 (error "worker crash after recv")))))
     (s/session-send p3 9)
     (check (closed-bool (s/session-close p3) 'error) "session-close reports worker crash")
-    (check (null (recv-timeout 0)) "zero stale DOWN after crashing session")))
+    (check (null (recv-timeout 0)) "zero stale DOWN after crashing session"))
+  ;; Regression: calling session-close / recv / offer / send / select after peer DOWN was already
+  ;; consumed must return SessionClosed / nil immediately instead of deadlocking forever.
+  (let ((p4 (s/session-spawn
+              (lambda ((peer (s/SessionPeer i64 i64))) -> bool
+                (s/session-send peer 11)
+                t))))
+    (check (fx= (reply (s/session-recv p4)) 11) "post-dead initial recv")
+    (check (closed (s/session-recv p4) 'normal) "post-dead first closed")
+    (check (closed-bool (s/session-close p4) 'closed) "session-close after consumed DOWN does not deadlock")
+    (check (closed (s/session-recv p4) 'closed) "second session-recv after consumed DOWN does not deadlock")
+    (check (let ((o (s/session-offer p4))) (and (s/sessionclosed-p o) (eq (s/sessionclosed-reason o) 'closed)))
+           "session-offer after consumed DOWN does not deadlock")
+    (check (null (s/session-send p4 99)) "session-send after consumed DOWN returns nil")
+    (check (null (s/session-select p4 t)) "session-select after consumed DOWN returns nil")
+    (check (null (recv-timeout 0)) "zero stale mail after post-dead session calls")))
 
 ;; Consume n items in FIFO order on a credited session lane.
 (def- recv-n-session ((peer (s/SessionPeer i64 i64)) (i i64) (n i64)) -> bool !actors

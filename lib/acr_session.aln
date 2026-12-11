@@ -132,7 +132,8 @@
           (progn (send peer (SessionAck (self) n)) t)
           (progn (send owner (SessionPending peer-id n)) t)))))
 
-  ;; Spend one outgoing credit before sending a frame; record peer DOWN if observed.
+  ;; Spend one outgoing credit before sending a frame; record peer DOWN if observed, and fail
+  ;; immediately if the peer is already dead with its DOWN previously consumed.
   (def- (session-spend a b) ((endpoint (SessionPeer a b))) -> bool !actors
     (let ((owner (sessionpeer-local endpoint)) (peer (sessionpeer-remote endpoint)))
       (if (not (equal (self) owner))
@@ -148,17 +149,34 @@
                       ((:after 0) nil))))
           (if dead
             nil
-            (recv-match
-              ((SessionAck from count) :when (equal from peer)
-               (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
-               t)
-              ((SessionPeerDown from reason) :when (equal from peer)
-               (send owner (SessionPeerDown from reason))
-               nil)
-              ((list 'down from reason) :when (equal from peer)
-               (session-drain-acks peer)
-               (send owner (SessionPeerDown from reason))
-               nil)))))))
+            (let ((fast (recv-match
+                          ((SessionAck from count) :when (equal from peer)
+                           (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
+                           'ok)
+                          ((SessionPeerDown from reason) :when (equal from peer)
+                           (send owner (SessionPeerDown from reason))
+                           'dead)
+                          ((list 'down from reason) :when (equal from peer)
+                           (session-drain-acks peer)
+                           (send owner (SessionPeerDown from reason))
+                           'dead)
+                          ((:after 0) 'none))))
+              (cond
+                ((eq fast 'ok) t)
+                ((eq fast 'dead) nil)
+                ((not (__acr_rt_pid_alive peer)) nil)
+                (t
+                 (recv-match
+                   ((SessionAck from count) :when (equal from peer)
+                    (if (fx> count 1) (send owner (SessionAck from (fx- count 1))) nil)
+                    t)
+                   ((SessionPeerDown from reason) :when (equal from peer)
+                    (send owner (SessionPeerDown from reason))
+                    nil)
+                   ((list 'down from reason) :when (equal from peer)
+                    (session-drain-acks peer)
+                    (send owner (SessionPeerDown from reason))
+                    nil))))))))))
 
   ;; Send a credited typed data step to the peer in a local session.
   (def (session-send a b) ((endpoint (SessionPeer a b)) (value b)) -> bool !actors
@@ -175,19 +193,39 @@
           (cap (sessionpeer-capacity endpoint)))
       (if (not (equal (self) owner))
         (make-sessionclosed 'not-owner)
-        (recv-match
-          ((SessionData from value) :when (equal from peer)
-           (session-return-credit owner peer peer-id cap)
-           (make-sessionreply value))
-          ((Select from _) :when (equal from peer)
-           (session-return-credit owner peer peer-id cap)
-           (make-sessionclosed 'protocol))
-          ((SessionPeerDown from reason) :when (equal from peer)
-           (session-drain-acks peer)
-           (make-sessionclosed reason))
-          ((list 'down from reason) :when (equal from peer)
-           (session-drain-acks peer)
-           (make-sessionclosed reason))))))
+        (let ((queued (recv-match
+                        ((SessionData from value) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-sessionreply value))
+                        ((Select from _) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-sessionclosed 'protocol))
+                        ((SessionPeerDown from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((list 'down from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((:after 0) nil))))
+          (cond
+            ((not (null queued)) queued)
+            ((not (__acr_rt_pid_alive peer))
+             (session-drain-acks peer)
+             (make-sessionclosed 'closed))
+            (t
+             (recv-match
+               ((SessionData from value) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-sessionreply value))
+               ((Select from _) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-sessionclosed 'protocol))
+               ((SessionPeerDown from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason))
+               ((list 'down from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason)))))))))
 
   ;; Choose the next branch (nil left, t right) for both session participants.
   (def (session-select a b) ((endpoint (SessionPeer a b)) (right bool)) -> bool !actors
@@ -203,33 +241,73 @@
           (cap (sessionpeer-capacity endpoint)))
       (if (not (equal (self) owner))
         (make-sessionclosed 'not-owner)
-        (recv-match
-          ((Select from right) :when (equal from peer)
-           (session-return-credit owner peer peer-id cap)
-           (make-offer right))
-          ((SessionData from _) :when (equal from peer)
-           (session-return-credit owner peer peer-id cap)
-           (make-sessionclosed 'protocol))
-          ((SessionPeerDown from reason) :when (equal from peer)
-           (session-drain-acks peer)
-           (make-sessionclosed reason))
-          ((list 'down from reason) :when (equal from peer)
-           (session-drain-acks peer)
-           (make-sessionclosed reason))))))
+        (let ((queued (recv-match
+                        ((Select from right) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-offer right))
+                        ((SessionData from _) :when (equal from peer)
+                         (session-return-credit owner peer peer-id cap)
+                         (make-sessionclosed 'protocol))
+                        ((SessionPeerDown from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((list 'down from reason) :when (equal from peer)
+                         (session-drain-acks peer)
+                         (make-sessionclosed reason))
+                        ((:after 0) nil))))
+          (cond
+            ((not (null queued)) queued)
+            ((not (__acr_rt_pid_alive peer))
+             (session-drain-acks peer)
+             (make-sessionclosed 'closed))
+            (t
+             (recv-match
+               ((Select from right) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-offer right))
+               ((SessionData from _) :when (equal from peer)
+                (session-return-credit owner peer peer-id cap)
+                (make-sessionclosed 'protocol))
+               ((SessionPeerDown from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason))
+               ((list 'down from reason) :when (equal from peer)
+                (session-drain-acks peer)
+                (make-sessionclosed reason)))))))))
 
-  ;; Drain remaining peer frames and credits until the peer's terminal DOWN arrives.
+  ;; Drain remaining peer frames and credits until the peer's terminal DOWN arrives, or return
+  ;; SessionClosed 'closed immediately if the peer is already dead with its DOWN already consumed.
   (def- (session-join-peer m) ((peer (pid m))) -> (or bool SessionClosed) !actors
-    (recv-match
-      ((SessionPeerDown from reason) :when (equal from peer)
-       (session-drain-acks peer)
-       (if (eq reason 'normal) t (make-sessionclosed reason)))
-      ((list 'down from reason) :when (equal from peer)
-       (session-drain-acks peer)
-       (if (eq reason 'normal) t (make-sessionclosed reason)))
-      ((SessionAck from _) :when (equal from peer) (session-join-peer peer))
-      ((SessionPending from _) :when (equal from peer) (session-join-peer peer))
-      ((SessionData from _) :when (equal from peer) (session-join-peer peer))
-      ((Select from _) :when (equal from peer) (session-join-peer peer))))
+    (let ((step (recv-match
+                  ((SessionPeerDown from reason) :when (equal from peer)
+                   (session-drain-acks peer)
+                   (if (eq reason 'normal) t (make-sessionclosed reason)))
+                  ((list 'down from reason) :when (equal from peer)
+                   (session-drain-acks peer)
+                   (if (eq reason 'normal) t (make-sessionclosed reason)))
+                  ((SessionAck from _) :when (equal from peer) 'more)
+                  ((SessionPending from _) :when (equal from peer) 'more)
+                  ((SessionData from _) :when (equal from peer) 'more)
+                  ((Select from _) :when (equal from peer) 'more)
+                  ((:after 0) 'empty))))
+      (cond
+        ((eq step 'more) (session-join-peer peer))
+        ((not (eq step 'empty)) step)
+        ((not (__acr_rt_pid_alive peer))
+         (session-drain-acks peer)
+         (make-sessionclosed 'closed))
+        (t
+         (recv-match
+           ((SessionPeerDown from reason) :when (equal from peer)
+            (session-drain-acks peer)
+            (if (eq reason 'normal) t (make-sessionclosed reason)))
+           ((list 'down from reason) :when (equal from peer)
+            (session-drain-acks peer)
+            (if (eq reason 'normal) t (make-sessionclosed reason)))
+           ((SessionAck from _) :when (equal from peer) (session-join-peer peer))
+           ((SessionPending from _) :when (equal from peer) (session-join-peer peer))
+           ((SessionData from _) :when (equal from peer) (session-join-peer peer))
+           ((Select from _) :when (equal from peer) (session-join-peer peer)))))))
 
   ;; Finish a local session cleanly when the owner ends on send/select, draining
   ;; remaining credits and consuming the peer's DOWN notice with zero stale messages.
