@@ -131,25 +131,25 @@
             (t (ok-let ((v (validity valid n)) (d (pack-ints xs w (signed-type? ty) (strbuf-new (fx* w n)))))
                  (built ty n v (whole d) (m/empty-buf) (vec)))))))
 
-  ;; Packs i64-vec lanes into 1-byte integers with pure fixnum range checks.
+  ;; Packs i64-vec lanes into 1-byte integers with pure fixnum range checks (rejecting BigInt lanes cleanly).
   (def- pack-vec-1 ((xs &i64-vec) (i i64) (n i64) (lo i64) (hi i64) (b !strbuf)) -> (r/Result str str)
     (if (fx>= i n) (r/Ok (strbuf-to-str b))
       (let ((x (i64-vec-ref xs i)))
-        (if (or (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
+        (if (or (not (fixnump x)) (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
           (pack-vec-1 xs (fx+ i 1) n lo hi (strbuf-push-byte! b (fxand x 255)))))))
 
-  ;; Packs i64-vec lanes into 2-byte integers with pure fixnum range checks.
+  ;; Packs i64-vec lanes into 2-byte integers with pure fixnum range checks (rejecting BigInt lanes cleanly).
   (def- pack-vec-2 ((xs &i64-vec) (i i64) (n i64) (lo i64) (hi i64) (b !strbuf)) -> (r/Result str str)
     (if (fx>= i n) (r/Ok (strbuf-to-str b))
       (let ((x (i64-vec-ref xs i)))
-        (if (or (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
+        (if (or (not (fixnump x)) (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
           (pack-vec-2 xs (fx+ i 1) n lo hi (strbuf-push-u16! b x))))))
 
-  ;; Packs i64-vec lanes into 4-byte integers with pure fixnum range checks.
+  ;; Packs i64-vec lanes into 4-byte integers with pure fixnum range checks (rejecting BigInt lanes cleanly).
   (def- pack-vec-4 ((xs &i64-vec) (i i64) (n i64) (lo i64) (hi i64) (b !strbuf)) -> (r/Result str str)
     (if (fx>= i n) (r/Ok (strbuf-to-str b))
       (let ((x (i64-vec-ref xs i)))
-        (if (or (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
+        (if (or (not (fixnump x)) (fx< x lo) (fx> x hi)) (r/Err "arrow: integer out of range for its type")
           (pack-vec-4 xs (fx+ i 1) n lo hi (strbuf-push-u32! b x))))))
 
   ;; Packs the lanes of an i64-vec for widths 1, 2, or 4 bytes.
