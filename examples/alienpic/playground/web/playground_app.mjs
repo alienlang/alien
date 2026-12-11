@@ -24,6 +24,7 @@ import { bytesToBase64, base64ToBytes, createPackManager, isFramedReadOnly } fro
 import { createWarehouseClient } from "./playground_wh_client.mjs";
 import { createAlienOsHost } from "./playground_os_host.mjs";
 import { assignTrustedSsrSrcdoc, createTrustedWorkerUrl } from "./playground_wasm_rt.mjs";
+import { encodeShareHash, decodeShareHash } from "./playground_share.mjs";
 import { createAlienOsUi } from "./playground_os_ui.mjs";
 
 import {
@@ -1352,6 +1353,80 @@ export async function bootPlayground() {
   osUi.appendTerminalLine("", "AlienOS microkernel booted in WebAssembly (10 isolated domains, capability-gated). Type 'help' or click a proof scenario.");
   osUi.refresh();
 
+  // Zero-server shareable workspace permalinks (#pg1= / #pg1z=) + global Ctrl/Cmd+Enter run shortcut.
+  const shareBtn = doc.getElementById("pg-share-btn");
+  async function createSharePermalink() {
+    files[activeTab] = editor.getValue();
+    const wsMode = doc.getElementById("pg-root")?.dataset?.osMode || "playground";
+    const snap = { tab: activeTab, ws: wsMode };
+    snap[activeTab] = files[activeTab];
+    const hash = await encodeShareHash(snap);
+    const baseHref = win.location ? `${win.location.origin}${win.location.pathname}${win.location.search}` : "";
+    const fullUrl = `${baseHref}${hash}`;
+    if (!framed && win.history && typeof win.history.replaceState === "function") {
+      try { win.history.replaceState(null, "", hash); } catch { /* ignore */ }
+    }
+    let copied = false;
+    try {
+      if (win.navigator?.clipboard?.writeText) {
+        await win.navigator.clipboard.writeText(fullUrl);
+        copied = true;
+      }
+    } catch { /* clipboard may be unavailable in non-secure or headless contexts */ }
+    setStatus("ok", copied
+      ? `Copied zero-server share link (${hash.length} chars) to clipboard`
+      : framed
+        ? `Share link generated (${hash.length} chars) in framed read-only mode`
+        : `Share link ready (${hash.length} chars) in URL fragment`);
+    return fullUrl;
+  }
+  if (shareBtn) {
+    shareBtn.addEventListener("click", () => {
+      createSharePermalink().catch((e) => setStatus("err", `Share link failed: ${e?.message || e}`));
+    });
+  }
+  doc.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+      const target = ev.target;
+      if (target && (target.id === "pg-ai-input" || target.id === "pg-os-term-input" || target.id === "pg-textarea")) return;
+      ev.preventDefault();
+      applyActiveTab(editor.getValue());
+    }
+  });
+
+  // Hydrate validated #pg1= / #pg1z= shared workspace link (strictly read-only on load: never auto-executes or mutates storage).
+  if (win.location?.hash && (win.location.hash.startsWith("#pg1=") || win.location.hash.startsWith("#pg1z="))) {
+    try {
+      const shared = await decodeShareHash(win.location.hash);
+      if (shared) {
+        for (const k of ["ui", "backend", "aql", "wh", "ml"]) {
+          if (typeof shared[k] === "string") files[k] = shared[k];
+        }
+        // Sync active editor buffer BEFORE switchTab() so switchTab() does not overwrite files[activeTab] with stale default text!
+        editor.setValue(files[activeTab], "aln");
+        if (shared.ws) {
+          const rootEl = doc.getElementById("pg-root");
+          if (rootEl) rootEl.dataset.osMode = shared.ws;
+          for (const b of doc.querySelectorAll(".pg-ws-mode-btn")) {
+            const on = b.dataset.wsMode === shared.ws;
+            b.classList.toggle("pg-ws-active", on);
+            b.setAttribute("aria-pressed", on ? "true" : "false");
+          }
+          host?.viewport();
+        }
+        if (shared.tab) {
+          switchTab(shared.tab);
+          if (shared.tab === "aql") switchInsp("db");
+          else if (shared.tab === "wh") switchInsp("wh");
+          else if (shared.tab === "ml") switchInsp("ml");
+        }
+        setStatus("ok", "Loaded shared workspace link (review code and click Run)");
+      }
+    } catch (e) {
+      setStatus("err", `Ignored invalid shared link: ${e?.message || e}`);
+    }
+  }
+
   win.__alienPicPlayground = {
     engine,
     whClient,
@@ -1365,6 +1440,9 @@ export async function bootPlayground() {
     switchInsp,
     setTheme,
     setPlatform,
+    createSharePermalink,
+    encodeShareHash,
+    decodeShareHash,
   };
 }
 
