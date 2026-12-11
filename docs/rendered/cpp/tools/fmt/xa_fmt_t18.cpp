@@ -1658,6 +1658,11 @@ inline int64_t al_bytes_find_byte(const std::string& s, int64_t start, int64_t b
       al_cat("(def f (v)\n", "  (match v\n", "    ((record (:and)) (and (and 1 2) 3))))\n"),
       all
     ),
+    xaf_st_unchanged(
+      "t18-fold-record-pun-shadows-import-blocked",
+      al_cat("(module foo (export bar) (def bar () -> i64 999))\n", "(import foo)\n", "(defmacro match-bar (x b)\n", "  `(match ,x\n", "     ((record (:bar)) ,b)))\n", "(def main (r)\n", "  (match r\n", "    ((record (:bar)) (+ bar 1))))\n"),
+      std::vector<AlVal>{true, true, true, true, true, nullptr}
+    ),
     xaf_st_t18_bool(
       "t18-disc-alpha-default-uses-outer-binder",
       [&]() -> AlVal {
