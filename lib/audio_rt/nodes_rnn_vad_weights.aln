@@ -235,31 +235,26 @@
         (cons (pack-u8x4-vi (hex-u8 hx i) (hex-u8 hx (fx+ i 1))
                             (hex-u8 hx (fx+ i 2)) (hex-u8 hx (fx+ i 3))) acc))))
 
-  ;; Pack `W_in` (`6` tiles * `42` cols * `4` lanes) as 252 `i32` words onto `acc`.
-  (def- pack-u8-win ((hx str) (g i64) (i i64) (acc (list ev/Val))) -> (list ev/Val)
-    (cond
-      ((fx>= g 6) acc)
-      ((fx>= i 42) (pack-u8-win hx (fx+ g 1) 0 acc))
-      (t (let ((b (fx+ (fx* i 24) (fxshl g 2))))
-           (pack-u8-win hx g (fx+ i 1)
-             (cons (pack-u8x4-vi (hex-u8 hx b) (hex-u8 hx (fx+ b 1))
-                                 (hex-u8 hx (fx+ b 2)) (hex-u8 hx (fx+ b 3))) acc))))))
+  ;; Pack `W_in` in contiguous row-major `[i][0..23]` (`42` inputs * `6` tiles * `4` lanes = 252 `i32` words)
+  ;; so unpacked `rv_w` hits 256-bit YMM paired GEMV (`emit_x64_gemv`) and contiguous NEON streaming (`emit_a64_gemv`).
+  (def- pack-u8-win ((hx str) (acc (list ev/Val))) -> (list ev/Val)
+    (pack-u8-linear hx 0 1008 acc))
 
-  ;; Pack GRU weight matrix (`W` or `U`, `3` gates * `6` tiles * `24` cols * `4` lanes) as 432 `i32` words onto `acc`.
-  (def- pack-u8-gru ((hx str) (q i64) (g i64) (i i64) (acc (list ev/Val))) -> (list ev/Val)
+  ;; Pack GRU weight matrix (`W` or `U`) in gate-major `[q][i][0..23]` (`3` gates * `24` cols * `6` tiles = 432 `i32` words).
+  (def- pack-u8-gru ((hx str) (q i64) (i i64) (g i64) (acc (list ev/Val))) -> (list ev/Val)
     (cond
       ((fx>= q 3) acc)
-      ((fx>= g 6) (pack-u8-gru hx (fx+ q 1) 0 0 acc))
-      ((fx>= i 24) (pack-u8-gru hx q (fx+ g 1) 0 acc))
+      ((fx>= i 24) (pack-u8-gru hx (fx+ q 1) 0 0 acc))
+      ((fx>= g 6) (pack-u8-gru hx q (fx+ i 1) 0 acc))
       (t (let ((b (fx+ (fx* i 72) (fx+ (fx* q 24) (fxshl g 2)))))
-           (pack-u8-gru hx q g (fx+ i 1)
+           (pack-u8-gru hx q i (fx+ g 1)
              (cons (pack-u8x4-vi (hex-u8 hx b) (hex-u8 hx (fx+ b 1))
                                  (hex-u8 hx (fx+ b 2)) (hex-u8 hx (fx+ b 3))) acc))))))
 
   ;; All 6 RNNoise int8 weight tensors packed 4x signed `int8` per `i32` (`1146` words = 4,584 B vs 18,336 B f32):
   ;; `[0..251]=W_in, [252..257]=B_in, [258..689]=W_gru, [690..1121]=U_gru, [1122..1139]=B_gru, [1140..1145]=W_out`.
   (def rnn-vad-packed-weights-vals () -> (list ev/Val)
-    (let* ((a1 (pack-u8-win (raw-input-dense-w) 0 0 nil))
+    (let* ((a1 (pack-u8-win (raw-input-dense-w) nil))
            (a2 (pack-u8-linear (raw-input-dense-b) 0 24 a1))
            (a3 (pack-u8-gru (raw-hidden-gru-w) 0 0 0 a2))
            (a4 (pack-u8-gru (raw-hidden-gru-u) 0 0 0 a3))
