@@ -551,7 +551,22 @@
           (movz 16 3 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stp-off 16 16 29 -4)
           (movz 8 1 0) (stur-x 8 29 -31) (bl "rt_b_cons")
           (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
-      "R2/R3 violation: unaligned store (stur-x) overlaps GC-root or header slots")))
+      "R2/R3 violation: unaligned store (stur-x) overlaps GC-root or header slots")
+    ;; R4: uncounted frame (meta-ngc=0, no [x29-8] header) saving modified x19 in raw stack before GC call must be rejected
+    (list "a64-r14-neg-r4-uncounted-csroot" nil
+      (xav-a64-r14-v1 "xfn_r14n17" 0
+        '((lbl "xfn_r14n17") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (stur-x 19 29 -16) (mov-rr 19 0) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R4 violation: modified callee-saved GC root reg x19 not saved in counted GC slot")
+    ;; R2: mov-rr alias of x29 used to store unboxed f64 into counted GC slot [x29-24] must be rejected
+    (list "a64-r14-neg-r2-movrr-fp-alias" nil
+      (xav-a64-r14-v1 "xfn_r14n18" 2
+        '((lbl "xfn_r14n18") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stp-off 19 16 29 -2) (movz 16 7 0) (stur-x 16 29 -24)
+          (mov-rr 8 29) (stur-d 0 8 -24) (bl "rt_b_cons")
+          (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "R2 violation: unboxed float/narrow write")))
 
 ;; All machine-only csp-v1, P9-2 R1-R4 GC-root, and L2-Opus AIR-bound negative fixtures.
 (def- xav-a64-neg-csp-cases () -> list

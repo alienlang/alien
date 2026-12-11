@@ -52,10 +52,11 @@
     (list "a64-pos-frameless-leaf" t
       (xav-a64-dump "xfn_a64p1"
         '((lbl "xfn_a64p1") (add-i 0 0 8) (dmb-ish) (ret))))
-    ;; P2: framed function with callee-saved x19/x20 save/restore and pure rt_b_cons call
+    ;; P2: framed function with counted header [x29-8]=2, callee-saved x19/x20 save/restore, and rt_b_cons call
     (list "a64-pos-framed-cs-call" t
       (xav-a64-dump "xfn_a64p2"
         '((lbl "xfn_a64p2") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 32)
+          (movz 16 2 0) (stur-x 16 29 -8)
           (stp-off 20 19 29 -3) (mov-rr 19 0) (mov-rr 20 1)
           (bl "rt_b_cons")
           (ldp-off 20 19 29 -3) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
