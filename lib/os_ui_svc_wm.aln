@@ -102,13 +102,13 @@
   (def- str-starts-with-p ((s str) (pfx str)) -> bool
     (let ((n (len pfx))) (and (fx>= (len s) n) (equal (sub s 0 n) pfx))))
 
-  ;; Update one mutable field of UiKernelState by tag k (0:caps 1:disp 2:wm 3:ledger 4:media 5:focus 6:gest 7:grants 8:draw).
-  (def kst-set ((st svc/UiKernelState) (k i64) (v any)) -> svc/UiKernelState
+  ;; Shared 42-field UiKernelState rebuilder eliminating duplicate constructor codegen in Wasm32.
+  (def- kst-rebuild ((st svc/UiKernelState) (k i64) (v any) (doms any) (tj any) (tr any) (fc any)) -> svc/UiKernelState
     (svc/make-uikernelstate
       (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st)
       (svc/uikernelstate-watchdog-ms st) (svc/uikernelstate-wall-ms st) (svc/uikernelstate-watchdog-wall-ms st)
       (svc/uikernelstate-page-visible st) (svc/uikernelstate-pres-facts st) (svc/uikernelstate-rows st)
-      (svc/uikernelstate-domains st) (svc/uikernelstate-egress-epochs st)
+      doms (svc/uikernelstate-egress-epochs st)
       (if (fx= k 0) v (svc/uikernelstate-caps st))
       (if (fx= k 1) v (svc/uikernelstate-display st)) (svc/uikernelstate-ring st)
       (if (fx= k 2) v (svc/uikernelstate-wm st)) (svc/uikernelstate-shell st)
@@ -117,32 +117,22 @@
       (if (fx= k 6) v (svc/uikernelstate-gestures st)) (svc/uikernelstate-pub-slots st)
       (svc/uikernelstate-pubs st) (svc/uikernelstate-pub-ver-seq st) (svc/uikernelstate-reservations st)
       (svc/uikernelstate-next-ep-resv st) (svc/uikernelstate-outbound st) (svc/uikernelstate-preps st)
-      (svc/uikernelstate-tile-jobs st) (svc/uikernelstate-tile-resident st)
-      (if (fx= k 7) v (svc/uikernelstate-inspector-grants st)) (svc/uikernelstate-next-id st)
+      tj tr (if (fx= k 7) v (svc/uikernelstate-inspector-grants st)) (svc/uikernelstate-next-id st)
       (svc/uikernelstate-dom-names st) (svc/uikernelstate-op-gens st) (svc/uikernelstate-ref-state st)
       (svc/uikernelstate-effects st)
       (if (fx= k 8) v (svc/uikernelstate-pending-draw-id st))
       (if (fx= k 8) nil (svc/uikernelstate-pending-draw-written st))
       (if (fx= k 8) nil (svc/uikernelstate-pending-draw-settled st))
-      (svc/uikernelstate-recompose-needed st) nil t (svc/uikernelstate-fs-catalog st)))
+      (svc/uikernelstate-recompose-needed st) nil t fc))
+
+  ;; Update one mutable field of UiKernelState by tag k (0:caps 1:disp 2:wm 3:ledger 4:media 5:focus 6:gest 7:grants 8:draw).
+  (def kst-set ((st svc/UiKernelState) (k i64) (v any)) -> svc/UiKernelState
+    (kst-rebuild st k v (svc/uikernelstate-domains st) (svc/uikernelstate-tile-jobs st)
+                 (svc/uikernelstate-tile-resident st) (svc/uikernelstate-fs-catalog st)))
 
   ;; Update domains, tile-jobs, tile-resident, and fs-catalog on UiKernelState atomically.
   (def- kst-with-fs-sync ((st svc/UiKernelState) (doms any) (tj any) (tr any) (fc (map str any))) -> svc/UiKernelState
-    (svc/make-uikernelstate
-      (svc/uikernelstate-boot-id st) (svc/uikernelstate-display-epoch st) (svc/uikernelstate-now-ms st)
-      (svc/uikernelstate-watchdog-ms st) (svc/uikernelstate-wall-ms st) (svc/uikernelstate-watchdog-wall-ms st)
-      (svc/uikernelstate-page-visible st) (svc/uikernelstate-pres-facts st) (svc/uikernelstate-rows st)
-      doms (svc/uikernelstate-egress-epochs st) (svc/uikernelstate-caps st)
-      (svc/uikernelstate-display st) (svc/uikernelstate-ring st) (svc/uikernelstate-wm st)
-      (svc/uikernelstate-shell st) (svc/uikernelstate-ledger st) (svc/uikernelstate-media st)
-      (svc/uikernelstate-focus st) (svc/uikernelstate-queues st) (svc/uikernelstate-gestures st)
-      (svc/uikernelstate-pub-slots st) (svc/uikernelstate-pubs st) (svc/uikernelstate-pub-ver-seq st)
-      (svc/uikernelstate-reservations st) (svc/uikernelstate-next-ep-resv st) (svc/uikernelstate-outbound st)
-      (svc/uikernelstate-preps st) tj tr (svc/uikernelstate-inspector-grants st)
-      (svc/uikernelstate-next-id st) (svc/uikernelstate-dom-names st) (svc/uikernelstate-op-gens st)
-      (svc/uikernelstate-ref-state st) (svc/uikernelstate-effects st)
-      (svc/uikernelstate-pending-draw-id st) (svc/uikernelstate-pending-draw-written st)
-      (svc/uikernelstate-pending-draw-settled st) (svc/uikernelstate-recompose-needed st) nil t fc))
+    (kst-rebuild st -1 nil doms tj tr fc))
 
   ;; Replace ScanoutAuthority inside UiKernelState's consent ledger.
   (def- kst-with-sa ((st svc/UiKernelState) (sa con/ScanoutAuthority)) -> svc/UiKernelState
@@ -893,11 +883,13 @@
   ;; Arm or disarm Root 6 overlay exposure state upon host_report_present confirmation.
   (def- update-overlay-on-present ((g any) (sa con/ScanoutAuthority) (sub-id i64)
                                    (auth-gen i64) (view-ep i64) (ver bool) (now-ms i64)) -> any
-    (let ((open-sub (jm-i64 g "overlay_open_sub_id" 0)))
+    (let ((open-sub (jm-i64 g "overlay_open_sub_id" 0))
+          (gap (fx> (fx- now-ms (jm-i64 g "overlay_last_alive_ms" now-ms)) 1000)))
       (cond
         ((equal (jm-str g "overlay_mode" "none") "none") g)
         ((fenced-p g sa) (clear-ov g))
         ((not ver) (disarm-ov g))
+        (gap (put (put (disarm-ov g) "overlay_open_sub_id" (fx+ (get g "sub_id") 1)) "overlay_last_alive_ms" now-ms))
         ((and (fx> open-sub 0) (fx>= sub-id open-sub) (fx= auth-gen (get g "auth_gen")) (fx>= view-ep 1))
          (if (or (fx<= (jm-i64 g "overlay_presented_ms" 0) 0)
                  (not (fx= (jm-i64 g "overlay_presented_view_epoch" 0) view-ep))
@@ -971,7 +963,7 @@
                (fs-ph (dfs/desktopfsstate-mount-phase (get g "fs")))
                (fs-q (or (equal fs-ph "quarantined_in_session") (equal fs-ph "quarantined_ro")))
                (quar (or (con/os-consent-quarantined-p sa) fs-q))
-               (neutral-ho (and (not framed) (equal pend "neutral")))
+               (neutral-ho (and (not framed) (equal pend "neutral") (fx= (con/scanoutauthority-lock-state sa) 4)))
                (lock-ov (and (or lk fs-q) (not neutral-ho))) (lk-ho (and lock-ov (not framed) req-lk-ho))
                (rebind-ho (and (not framed) (or (equal pend "lock") neutral-ho)))
                (sub1 (fx+ (get g "sub_id") 1))
@@ -1616,25 +1608,34 @@
                 (dfs/os-fs-desktop-rollback dstate dom-id sid (jm-i64 args "snap_id" 0) now-ms)))
              (t (dfs/make-desktopfsout dstate nil "ERR_NOSYS" op (fsw/FS-OUTCOME-ERR-CLEAN) nil (dfs/desktopfsstate-dirty dstate) (map))))))))
 
+  ;; Shared lock-barrier teardown core: revoke all media permits, wipe V2 clip/store/ptrq, optionally run keystore lock barrier & app reset bump.
+  (def- apply-lock-barrier-core ((g any) (sv uisvc/UiServiceState) (kst svc/UiKernelState)
+                                 (sa con/ScanoutAuthority) (need-barrier bool) (clear-ho bool)) -> (pair any svc/UiKernelState)
+    (let* ((fg (con/scanoutauthority-fence-gen sa))
+           (kst1 (kst-set kst 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst))))
+           (ks0 (if (has g "ks") (get g "ks") nil))
+           (rb (if (and need-barrier (not (null ks0))) (ks/os-ks-fixture-lock-barrier ks0 fg) (res/Err "")))
+           (ks-fin (if (res/ok-p rb) (ks/ksbarrierack-ks (res/ok-val rb)) ks0))
+           (sa-fin (if (res/ok-p rb)
+                     (let ((ra (con/os-consent-ack-keystore-barrier sa (ks/ksbarrierack-fence-gen (res/ok-val rb)))))
+                       (if (res/ok-p ra) (res/ok-val ra) sa))
+                     sa))
+           (kst2 (v2/os-ui-v2-clip-wipe (kst-with-sa kst1 sa-fin)))
+           (sv1 (let ((su (uisvc/os-ui-service-update-kst sv kst2))) (if need-barrier (bump-all-app-resets su) su)))
+           (g0 (if need-barrier (fence-fs-handles (clear-ov g) nil) (clear-ov g)))
+           (g1 (merge-map g0 (map "svc" sv1 "ks" ks-fin "cam_live" nil "mic_live" nil
+                                  "req_inds" (indicator-names (eff-ind kst2 (med/SENSOR-CAMERA) nil)
+                                                              (eff-ind kst2 (med/SENSOR-MIC) nil)))))
+           (g2 (if clear-ho
+                 (merge-map g1 (map "pending_handoff" "none" "handoff_sub_id" 0 "handoff_auth_gen" 0 "handoff_token" 0))
+                 g1)))
+      (cons g2 kst2)))
+
   ;; Commit watchdog gap lock fence when scheduling gap (> 1000 ms) fired during afs_* prelude,
   ;; completing the keystore lock barrier, revoking all live media permits, and clearing cam/mic latches.
   (def- commit-watchdog-fs-fence ((g any) (sv uisvc/UiServiceState) (kst1 svc/UiKernelState)) -> any
-    (let* ((sa1 (con/os-consent-enter-locking (kst-sa kst1)))
-           (fg1 (con/scanoutauthority-fence-gen sa1))
-           (ks0 (if (has g "ks") (get g "ks") nil))
-           (rb (if (null ks0) (res/Err "") (ks/os-ks-fixture-lock-barrier ks0 fg1)))
-           (ks-fin (if (res/ok-p rb) (ks/ksbarrierack-ks (res/ok-val rb)) ks0))
-           (sa2 (if (res/ok-p rb)
-                  (let ((ra (con/os-consent-ack-keystore-barrier sa1 (ks/ksbarrierack-fence-gen (res/ok-val rb)))))
-                    (if (res/ok-p ra) (res/ok-val ra) sa1))
-                  sa1))
-           (kst2 (v2/os-ui-v2-clip-wipe (kst-set (kst-with-sa kst1 sa2) 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst1)))))
-           (sv2 (bump-all-app-resets (uisvc/os-ui-service-update-kst sv kst2)))
-           (g1 (merge-map (fence-fs-handles (clear-ov g) nil)
-                              (map "svc" sv2 "ks" ks-fin "cam_live" nil "mic_live" nil
-                                   "req_inds" (indicator-names (eff-ind kst2 (med/SENSOR-CAMERA) nil)
-                                                                   (eff-ind kst2 (med/SENSOR-MIC) nil))))))
-      (repaint-fb-now g1 kst2 t)))
+    (let ((r (apply-lock-barrier-core g sv kst1 (con/os-consent-enter-locking (kst-sa kst1)) t nil)))
+      (repaint-fb-now (car r) (cdr r) t)))
 
   ;; Execute authenticated host-multiplexed afs_* op with os_ui_session_sm clock & fence enforcement.
   (def exec-app-fs-op ((g any) (sv uisvc/UiServiceState) (kst0 svc/UiKernelState) (m any)
@@ -1881,29 +1882,15 @@
          (if framed (host-err g "ERR_STATE" "framed_ro blocks host_w1_setup") (do-host-w1-setup g sv kst m)))
         (t (exec-host-desktop-ctrl g sv kst op m)))))
 
-  ;; Unconditionally revoke media permits and clear overlays on fresh SAK; complete keystore barrier if pending.
+  ;; Unconditionally revoke media permits, clear overlays & pending handoff on fresh SAK; complete keystore barrier if pending.
   (def run-sak-lock-barrier ((g (map str any)) (sv uisvc/UiServiceState) (prev-ls i64)) -> (map str any)
     (let ((kst1 (uisvc/uiservicestate-kst sv)))
       (if (null kst1) (put g "svc" sv)
         (let* ((sa1 (kst-sa kst1)) (fg1 (con/scanoutauthority-fence-gen sa1))
                (cur-ls (con/scanoutauthority-lock-state sa1))
                (exp-ls (ssm/os-ui-ssm-sak-next-lock prev-ls (if (get g "framed_ro") 1 0)))
-               (kst2 (kst-set kst1 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst1))))
                (need-barrier (or (fx= (ssm/os-ui-ssm-sak-barrier-needed prev-ls cur-ls) 1)
                                  (not (fx= cur-ls exp-ls))
-                                 (not (fx= (con/scanoutauthority-barrier-acked-fence sa1) fg1))))
-               (rb (if need-barrier (ks/os-ks-fixture-lock-barrier (get g "ks") fg1) (res/Err "")))
-               (ks-fin (if (res/ok-p rb) (ks/ksbarrierack-ks (res/ok-val rb)) (get g "ks")))
-               (kst3 (v2/os-ui-v2-clip-wipe
-                       (if (res/ok-p rb)
-                         (let ((ra (con/os-consent-ack-keystore-barrier sa1 (ks/ksbarrierack-fence-gen (res/ok-val rb)))))
-                           (if (res/ok-p ra) (kst-with-sa kst2 (res/ok-val ra)) kst2))
-                         kst2)))
-               (sv2 (let ((sv-u (uisvc/os-ui-service-update-kst sv kst3)))
-                      (if need-barrier (bump-all-app-resets sv-u) sv-u)))
-               (g0 (if need-barrier (fence-fs-handles (clear-ov g) nil) (clear-ov g))))
-          (merge-map g0
-                     (map "svc" sv2 "ks" ks-fin "cam_live" nil "mic_live" nil
-                          "req_inds" (indicator-names (eff-ind kst3 (med/SENSOR-CAMERA) nil)
-                                                      (eff-ind kst3 (med/SENSOR-MIC) nil))))))))
+                                 (not (fx= (con/scanoutauthority-barrier-acked-fence sa1) fg1)))))
+          (car (apply-lock-barrier-core g sv kst1 sa1 need-barrier t))))))
 )
