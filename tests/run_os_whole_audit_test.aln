@@ -236,7 +236,7 @@
   (or (null fs)
       (and (or (not (and (pairp (car fs)) (symbolp (car (car fs))) (equal (str (car (car fs))) "import")))
                (not (null (member (str (car (cdr (car fs))))
-                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access" "os_whole_audit_v2" "os_whole_audit_v3"
+                                  (list "result" "str" "os_access" "os_net_access" "os_ui_access" "os_dev_access" "os_boot_access" "os_whole_access" "os_whole_audit_v2" "os_whole_audit_v3" "os_whole_audit_v4"
                                         "os_whole_ceilings" "os_access_profiles" "os_access_cert" "os_net_profiles" "os_net_url" "os_ui_profiles"
                                         "os_dev_profiles" "os_dev_cert")))))
            (imports-ok (cdr fs)))))
@@ -408,11 +408,15 @@
          (f2 (read-file (sh/path-join root "lib/os_whole_audit_v2.aln")))
          (f3 (read-file (sh/path-join root "lib/os_vault_profiles.aln")))
          (f4 (read-file (sh/path-join root "lib/os_whole_audit_v3.aln")))
+         (f5 (read-file (sh/path-join root "lib/os_whole_audit_v4.aln")))
+         (f6 (read-file (sh/path-join root "lib/os_whole_v4_access.aln")))
          (bad (or (s/contains f1 "(import crypto") (s/contains f1 "(import os_net_wl_profiles")
                   (s/contains f2 "(import crypto") (s/contains f2 "(import os_net_wl_profiles")
                   (s/contains f3 "(import crypto")
-                  (s/contains f4 "(import crypto") (s/contains f4 "(import os_net_wl_profiles"))))
-    (chk (not bad) "tools/os_whole_audit.aln & lib/os_whole_audit_v{2,3}.aln have zero crypto/os_net_wl_profiles imports" ok)))
+                  (s/contains f4 "(import crypto") (s/contains f4 "(import os_net_wl_profiles")
+                  (s/contains f5 "(import crypto") (s/contains f5 "(import os_net_wl_profiles")
+                  (s/contains f6 "(import crypto") (s/contains f6 "(import os_net_wl_profiles"))))
+    (chk (not bad) "tools/os_whole_audit.aln & lib/os_whole_audit_v{2,3,4}.aln + os_whole_v4_access.aln have zero crypto imports" ok)))
 
 ;; Comprehensive AOSW2 positive & negative manifest probes + AOSWL1 digest parity + zero-crypto check.
 (def- test-aosw2-probes ((root str)) -> bool (!io !fs !exec !try)
@@ -796,6 +800,46 @@
                   "--app still prints AOSW3 V3 [FAIL] diagnostics instead of silent exit 1" ok)))
     ok))
 
+;; AOSW4 probes: golden aosw4_digest, V4 domain/cap permutation invariance, principal KS grant projection,
+;; --require-v4 downgrade rejection, static V4 Lean cert emission + byte-exact --check + row-deletion rejection.
+(def- test-aosw4-probes ((root str)) -> bool (!io !fs !exec !try)
+  (let ((tdir (sh/mktemp-dir "os_whole_v4_audit")))
+    (if (null tdir) nil
+      (let* ((ok t)
+             (f4 (sh/path-join root "tests/fixtures/os_whole/v4_full_os.aosw4"))
+             (f3 (sh/path-join root "tests/fixtures/os_whole/v3_tcp_srv.aosw3"))
+             (cert (sh/path-join tdir "AlienOsWholeSystemCert_v4.lean"))
+             (r-ok (audit root (list "--manifest" f4 "--require-v4" "--emit-lean" cert)))
+             (r-chk (audit root (list "--manifest" f4 "--require-v4" "--check" cert)))
+             (ct (if (sh/file-p cert) (read-file cert) ""))
+             (cert-del (sh/path-join tdir "AlienOsWholeSystemCert_v4_del.lean"))
+             (_ (write-file cert-del (s/replace-all ct "    os_whole_v4_access_os_whole_v4_manifest_domain_ok_typed 64 134217792 2 0 0 0 0 15 0 = true" "    True")))
+             (r-del (audit root (list "--manifest" f4 "--require-v4" "--check" cert-del)))
+             (r-v3 (audit root (list "--manifest" f3 "--require-v4")))
+             (raw4 (read-file f4))
+             (perm4 (s/replace-all
+                      (s/replace-all raw4 "(v4-caps (boot-m5-agg boot-m5-unlock))" "(v4-caps (boot-m5-unlock boot-m5-agg))")
+                      "(v4-caps (vlt-pq-propose vlt-pq-quorum))" "(v4-caps (vlt-pq-quorum vlt-pq-propose))"))
+             (fp4 (sh/path-join tdir "v4_perm.aosw4"))
+             (_ (write-file fp4 perm4))
+             (r-perm (audit root (list "--manifest" fp4 "--require-v4")))
+             (gold "8f7d02bbf795046aafd17b7f6beb1f949076001710dea05158fd0fbc77041fa6")
+             (ok (chk (and (fx= (at r-ok 0) 0) (fx= (at r-chk 0) 0)
+                           (s/contains (at r-ok 1) (cat "aosw4_digest=" gold))
+                           (s/contains (at r-chk 1) "is byte-exact")
+                           (s/contains ct "wos_v4_digest_pinned")
+                           (s/contains ct "wos_v4_domains_all_closed")
+                           (s/contains ct "os_whole_v4_access_os_whole_v4_manifest_domain_ok_typed 2 103079346176 0 0 0 0 1 15 320 = true"))
+                      "AOSW4 golden digest, principal KS projection & byte-exact static Lean cert OK" ok))
+             (ok (chk (and (fx= (at r-perm 0) 0) (s/contains (at r-perm 1) (cat "aosw4_digest=" gold)))
+                      "AOSW4 v4-caps token-order permutation invariance preserves aosw4_digest" ok))
+             (ok (chk (and (not (fx= (at r-del 0) 0)) (s/contains (at r-del 1) "ERR_WOS_CERT"))
+                      "AOSW4 row-deleted certificate rejected by --check with ERR_WOS_CERT" ok))
+             (ok (chk (and (not (fx= (at r-v3 0) 0)) (s/contains (at r-v3 1) "ERR_WOS_VERSION"))
+                      "AOSW4 --require-v4 rejects AOSW3 manifest with ERR_WOS_VERSION" ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cwd0 (sh/cwd))
@@ -806,10 +850,11 @@
          (ok4 (test-digest-and-cert root))
          (ok5 (test-regressions root))
          (ok6 (test-aosw2-probes root))
-         (ok7 (test-aosw3-probes root)))
-    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)
+         (ok7 (test-aosw3-probes root))
+         (ok8 (test-aosw4-probes root)))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)
       (progn (print (cat "[PASS] run_os_whole_audit_test: 5 canonical tiers, " (str (len (fixtures))) " single-code fixtures, "
-                         (str (len (bad-snapshots))) " snapshot fixtures, AOSW2+AOSW3 probes, T-V3-DIGEST-CANON, T-V3-ERR-CODES, bind join, trust maps, UI formula, digest, certificate, "
+                         (str (len (bad-snapshots))) " snapshot fixtures, AOSW2+AOSW3+AOSW4 probes, T-V3-DIGEST-CANON, T-V3-ERR-CODES, bind join, trust maps, UI formula, digest, certificate, "
                          "strict CLI and per-app emission OK"))
              0)
       1)))

@@ -3676,14 +3676,32 @@
     (vec "OsVaultExtracted" 'extracted "bench/verify/vault/OsVaultExtracted.lean" "lib/os_vault_access.aln"
          (rv-os-vault-access-roots))
     (vec "OsVaultV2Extracted" 'extracted "bench/verify/vault/OsVaultV2Extracted.lean" "lib/os_vault_v2_access.aln" nil)
+    (vec "OsVaultPqExtracted" 'extracted "bench/verify/vault/OsVaultPqExtracted.lean" "lib/os_vault_pq_access.aln" nil)
     (vec "OsWholeSystemExtracted" 'extracted "bench/verify/os/OsWholeSystemExtracted.lean" "lib/os_whole_access.aln"
          (rv-os-whole-access-roots))
+    (vec "OsWholeSystemV4Extracted" 'extracted "bench/verify/whole_v4/OsWholeSystemV4Extracted.lean" "lib/os_whole_v4_access.aln"
+         (rv-os-whole-v4-access-roots))
     (vec "OsWholeSystemSafety" 'proof "bench/verify/os/OsWholeSystemSafety.lean" nil nil)
     (vec "OsWholeSystemSafetyV2" 'proof "bench/verify/whole_v2/OsWholeSystemSafetyV2.lean" nil nil)
     (vec "OsWholeSystemSafetyV3" 'proof "bench/verify/whole_v3/OsWholeSystemSafetyV3.lean" nil nil)
+    (vec "OsWholeSystemSafetyV4" 'proof "bench/verify/whole_v4/OsWholeSystemSafetyV4.lean" nil nil)
     (vec "OsFsFlashJournalSafety" 'proof "bench/verify/os/OsFsFlashJournalSafety.lean" nil nil)
     (vec "OsWholeSystemObligations" 'proof "bench/verify/os/OsWholeSystemObligations.lean" nil nil)
     (vec "AlienOsWholeSystemCert" 'proof "bench/verify/os/AlienOsWholeSystemCert.lean" nil nil)))
+
+(def- rv-os-whole-v4-access-roots () -> str ()
+  (cat "os_whole_v4_access/os-whole-v4-vault-pq-op-ok,"
+       "os_whole_v4_access/os-whole-v4-wl-wifi-roam-ok,"
+       "os_whole_v4_access/os-whole-v4-wl-ble-bond-ok,"
+       "os_whole_v4_access/os-whole-v4-wl-usb-failover-ok,"
+       "os_whole_v4_access/os-whole-v4-net-tcp-tls-ok,"
+       "os_whole_v4_access/os-whole-v4-net-quic-h3-ok,"
+       "os_whole_v4_access/os-whole-v4-boot-m5-agg-ok,"
+       "os_whole_v4_access/os-whole-v4-boot-m5-unlock-ok,"
+       "os_whole_v4_access/os-whole-v4-media-capture-ok,"
+       "os_whole_v4_access/os-whole-v4-ui-session-sak-ok,"
+       "os_whole_v4_access/os-whole-v4-flash-silicon-write-ok,"
+       "os_whole_v4_access/os-whole-v4-manifest-domain-ok"))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -9701,6 +9719,8 @@
      (list "Init" "AlienPrelude" "OsNetAccessExtracted" "ExtractedOsNetFreestanding"))
     ((equal label "OsVaultExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsVaultV2Extracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsVaultPqExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsWholeSystemV4Extracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsWholeSystemExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsWholeSystemSafety.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetAccessExtracted" "OsUiAccessExtracted"
@@ -9712,6 +9732,12 @@
     ((equal label "OsWholeSystemSafetyV3.lean")
      (list "Init" "AlienPrelude" "OsWholeSystemExtracted" "OsAccessExtracted" "OsNetIpv6Extracted"
            "OsNetTcpSrvExtracted" "OsVaultV2Extracted" "OsUiV2SmExtracted" "OsAccessSafety"))
+    ((equal label "OsWholeSystemSafetyV4.lean")
+     (list "Init" "AlienPrelude" "OsWholeSystemV4Extracted" "OsAccessSafety"
+           "OsNetAccessExtracted" "OsDevAccessExtracted" "OsVaultPqExtracted"
+           "OsNetWlV4Extracted" "OsNetTcpExtracted" "OsNetTlsNativeExtracted"
+           "OsNetQuicExtracted" "OsNetH3Extracted" "OsBootM5SmExtracted"
+           "OsUiMediaSmExtracted" "OsUiSessionSmExtracted"))
     ((equal label "OsFsFlashJournalSafety.lean")
      (list "Init"))
     ((equal label "OsWholeSystemObligations.lean")
@@ -11070,6 +11096,31 @@
              "W12e_witness_r41_both_store_phases"
              "W12e_witness_r42_all_4_media_phases_and_speaker_denied"
              "W12e_witness_r43_r44_same_boot_reboot_reset_and_nonparticipant")))
+    ((equal label "OsWholeSystemSafetyV4.lean")
+     (rv-prefix-names "OsWholeSystemSafetyV4."
+       (list "W5v4_bridge_net_prov" "W5v4_bridge_dev_flash_op" "W5v4_bridge_pq_wrap"
+             "W5v4_bridge_pq_transition" "W5v4_bridge_pq_quorum" "W5v4_bridge_pq_accept"
+             "W5v4_bridge_wl4_wifi_auth" "W5v4_bridge_wl4_ft_roam" "W5v4_bridge_wl4_owe_v4"
+             "W5v4_bridge_wl4_ble_slot" "W5v4_bridge_wl4_ble_pair" "W5v4_bridge_wl4_ble_resume"
+             "W5v4_bridge_wl4_bond_revoke" "W5v4_bridge_wl4_usb_fence" "W5v4_bridge_wl4_failover"
+             "W5v4_bridge_wl4_activation" "W5v4_bridge_wl4_policy_v2"
+             "W5v4_bridge_tcp_open" "W5v4_bridge_tls_chain_time" "W5v4_bridge_h3_frame"
+             "W5v4_bridge_m5_agg_begin" "W5v4_bridge_m5_agg_finish" "W5v4_bridge_m5_unlock_admit"
+             "W5v4_bridge_m5_aead_class" "W5v4_bridge_media_preview" "W5v4_bridge_media_still"
+             "W5v4_bridge_media_pcm" "W5v4_bridge_media_shutter"
+             "W13a_40bit_pairwise_disjoint" "W13a_seven_v4_roles_pairwise_mutually_exclusive"
+             "W13a_store_and_framed_ro_forbid_exact"
+             "W13_root45_pq_requires_unlocked_fence" "W13_root52_unlock_release_coherent"
+             "W13_root53_media_lock_fence_and_indicator"
+             "W14_net_v4_ifc_confinement" "W14a_root49_tcp_requires_endpoint_dial"
+             "W14b_root49_tls_aead_and_ca_chain_time" "W14c_root50_quic_h3_guards"
+             "W14d_root46_wifi_feature_enable" "W14e_root48_usb_and_failover_ifc"
+             "W15a_root51_m5_frozen_and_reserve_bounds" "W15b_root45_pq_quorum_and_ordering"
+             "W15c_root55_flash_silicon_qual_disjoint"
+             "W16a_low28_preservation" "W16b_root56_eligibility_and_confinement"
+             "W16c_root54_sticky_framed_ro_and_non_promotion"
+             "W16d_root45_witnesses" "W16d_roots46_47_48_witnesses"
+             "W16d_roots49_50_witnesses" "W16d_roots51_to_56_witnesses")))
     ((equal label "OsFsFlashJournalSafety.lean")
      (rv-prefix-names "OsFsFlashJournalSafety."
        (list "EJ1_handshake_and_single_fault_survival"
