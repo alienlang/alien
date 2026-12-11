@@ -1,0 +1,281 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/tls_sansio_openssl_test.aln -- Live wire-level RFC 8446 interop test of lib/acr_tls_sansio_core.aln
+;;; against OpenSSL 3.5.9 libssl (memory BIOs, zero sockets, zero Python):
+;;;   1. 1-RTT X25519 + AES-128-GCM-SHA256 + AppData + peer KeyUpdate + close_notify
+;;;   2. 1-RTT X25519 + AES-256-GCM-SHA384 + AppData + peer KeyUpdate + close_notify
+;;;   3. 1-RTT X25519 + ChaCha20-Poly1305-SHA256 + AppData + peer KeyUpdate + close_notify
+;;;   4. 1-RTT Hybrid PQ X25519MLKEM768 + AES-256-GCM-SHA384 + AppData + peer KeyUpdate + close_notify
+;;;   5. HelloRetryRequest + stateless cookie (OpenSSL SSL_stateless) on X25519 & X25519MLKEM768
+;;;   6. mTLS (OpenSSL SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT verifying Alien Ed25519 client cert/CV/Fin)
+
+(import result :as r)
+(import str :as s)
+(import sh :as sh)
+(import crypto :as c)
+(import acr_tls_crypto :as tc)
+(import acr_tls_sansio_core :as core)
+(import x509 :as x509)
+(import x509_ext :as xext)
+
+;; Unwrap Result or fail loudly with context.
+(def- (must a) ((v (r/Result a str)) (what str)) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error (cat what ": " e)))))
+
+;; Wrap a 32-byte Ed25519 private seed into standard RFC 8410 OneAsymmetricKey PKCS#8 DER (48 bytes).
+(def- ed25519-pkcs8-der ((seed32 str)) -> str
+  (cat (must (c/hex-decode "302e020100300506032b657004220420") "pkcs8-hdr") seed32))
+
+;; Build a self-signed Ed25519 X.509v3 certificate valid across [1700000000, 1900000000] for server or clientAuth.
+(def- build-ed25519-cert ((seed32 str) (cn str) (eku-oid str)) -> str
+  (let* ((pub (must (c/ed25519-public-key seed32) "ed-pub"))
+         (spec (x509/make-certbuildspec
+                 11 (list (cons "CN" cn)) (list (cons "CN" cn))
+                 1700000000 1900000000
+                 t nil 0 (fxor (xext/ku-digital-signature) (xext/ku-key-cert-sign))
+                 (list eku-oid) (list cn) nil nil nil nil nil nil nil)))
+    (must (x509/x509-build-self-signed spec (x509/PrivEd25519 seed32 pub)) "build-cert")))
+
+;; C11 source for the memory-BIO OpenSSL 3.5+ libssl server peer helper (part 1: headers & hex I/O).
+(def- peer-c-head () -> str
+  (cat "#include <openssl/ssl.h>\n#include <openssl/err.h>\n#include <openssl/x509.h>\n"
+       "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "static void die(const char *m){fprintf(stderr,\"PEER_ERR: %s\\n\",m);ERR_print_errors_fp(stderr);exit(1);}\n"
+       "static void hex_out(const unsigned char *b,size_t n){for(size_t i=0;i<n;i++)printf(\"%02x\",b[i]);printf(\"\\n\");fflush(stdout);}\n"
+       "static size_t hex_in(unsigned char *d,size_t cap){\n"
+       "  static char ln[262144]; if(!fgets(ln,sizeof(ln),stdin))exit(2);\n"
+       "  size_t L=strlen(ln); while(L>0&&(ln[L-1]=='\\n'||ln[L-1]=='\\r'))L--;\n"
+       "  if((L&1)||L/2>cap)die(\"bad hex\");\n"
+       "  for(size_t i=0;i<L/2;i++){unsigned v=0;if(sscanf(ln+2*i,\"%2x\",&v)!=1)die(\"hex\");d[i]=(unsigned char)v;}\n"
+       "  return L/2;}\n"
+       "static int gck(SSL *s,unsigned char *c,size_t *l){(void)s;const char *k=\"ossl-hrr-cookie-v1\";memcpy(c,k,18);*l=18;return 1;}\n"
+       "static int vck(SSL *s,const unsigned char *c,size_t l){(void)s;return l==18&&memcmp(c,\"ossl-hrr-cookie-v1\",18)==0;}\n"))
+
+;; C11 source for the memory-BIO OpenSSL 3.5+ libssl server peer helper (part 2: main driver).
+(def- peer-c-main () -> str
+  (cat "int main(int argc,char **argv){\n"
+       "  if(argc<6)die(\"args\");\n"
+       "  SSL_CTX *ctx=SSL_CTX_new(TLS_server_method());\n"
+       "  if(!ctx)die(\"ctx\");\n"
+       "  if(!SSL_CTX_set_min_proto_version(ctx,TLS1_3_VERSION)||!SSL_CTX_set_max_proto_version(ctx,TLS1_3_VERSION))die(\"ver\");\n"
+       "  if(!SSL_CTX_set_ciphersuites(ctx,argv[3])||!SSL_CTX_set1_groups_list(ctx,argv[4]))die(\"suite/grp\");\n"
+       "  if(!SSL_CTX_use_certificate_file(ctx,argv[1],SSL_FILETYPE_ASN1)||!SSL_CTX_use_PrivateKey_file(ctx,argv[2],SSL_FILETYPE_ASN1))die(\"cert/key\");\n"
+       "  if(strcmp(argv[5],\"mtls\")==0){\n"
+       "    FILE *f=fopen(argv[6],\"rb\");\n"
+       "    if(!f)die(\"ca\");\n"
+       "    unsigned char b[8192];\n"
+       "    size_t n=fread(b,1,sizeof(b),f);\n"
+       "    fclose(f);\n"
+       "    const unsigned char *p=b;\n"
+       "    X509 *ca=d2i_X509(NULL,&p,(long)n);\n"
+       "    if(!ca)die(\"d2i\");\n"
+       "    if(!X509_STORE_add_cert(SSL_CTX_get_cert_store(ctx),ca))die(\"store\");\n"
+       "    X509_free(ca);\n"
+       "    SSL_CTX_set_verify(ctx,SSL_VERIFY_PEER|SSL_VERIFY_FAIL_IF_NO_PEER_CERT,NULL);\n"
+       "  }\n"
+       "  if(strcmp(argv[5],\"hrr\")==0){\n"
+       "    SSL_CTX_set_stateless_cookie_generate_cb(ctx,gck);\n"
+       "    SSL_CTX_set_stateless_cookie_verify_cb(ctx,vck);\n"
+       "  }\n"
+       "  SSL *ssl=SSL_new(ctx);\n"
+       "  BIO *rb=BIO_new(BIO_s_mem()),*wb=BIO_new(BIO_s_mem());\n"
+       "  SSL_set_bio(ssl,rb,wb);\n"
+       "  SSL_set_accept_state(ssl);\n"
+       "  static unsigned char buf[65536];\n"
+       "  if(strcmp(argv[5],\"hrr\")==0){\n"
+       "    size_t n1=hex_in(buf,sizeof(buf));\n"
+       "    BIO_write(rb,buf,(int)n1);\n"
+       "    if(SSL_stateless(ssl)!=0)die(\"stateless1\");\n"
+       "    int o1=BIO_read(wb,buf,sizeof(buf));\n"
+       "    if(o1<=0)die(\"hrr_out\");\n"
+       "    hex_out(buf,(size_t)o1);\n"
+       "    size_t n2=hex_in(buf,sizeof(buf));\n"
+       "    BIO_write(rb,buf,(int)n2);\n"
+       "    if(SSL_stateless(ssl)!=1)die(\"stateless2\");\n"
+       "    int o2=BIO_read(wb,buf,sizeof(buf));\n"
+       "    if(o2<=0)die(\"sh2_out\");\n"
+       "    hex_out(buf,(size_t)o2);\n"
+       "  } else {\n"
+       "    size_t n1=hex_in(buf,sizeof(buf));\n"
+       "    BIO_write(rb,buf,(int)n1);\n"
+       "    int rc=SSL_accept(ssl);\n"
+       "    if(rc>0||SSL_get_error(ssl,rc)!=SSL_ERROR_WANT_READ)die(\"accept1\");\n"
+       "    int o1=BIO_read(wb,buf,sizeof(buf));\n"
+       "    if(o1<=0)die(\"fl_out\");\n"
+       "    hex_out(buf,(size_t)o1);\n"
+       "  }\n"
+       "  size_t nc=hex_in(buf,sizeof(buf));\n"
+       "  BIO_write(rb,buf,(int)nc);\n"
+       "  if(SSL_accept(ssl)!=1)die(\"accept_fin\");\n"
+       "  size_t na=hex_in(buf,sizeof(buf));\n"
+       "  BIO_write(rb,buf,(int)na);\n"
+       "  int g=SSL_read(ssl,buf,sizeof(buf));\n"
+       "  if(g!=15||memcmp(buf,\"PING-FROM-ALIEN\",15)!=0)die(\"ping\");\n"
+       "  if(strcmp(argv[5],\"mtls\")==0){\n"
+       "    X509 *pe=SSL_get1_peer_certificate(ssl);\n"
+       "    if(!pe||SSL_get_verify_result(ssl)!=X509_V_OK)die(\"mtls_ver\");\n"
+       "    X509_free(pe);\n"
+       "  }\n"
+       "  if(SSL_write(ssl,\"PONG-FROM-OPENSSL\",17)!=17)die(\"pong_w\");\n"
+       "  int o3=BIO_read(wb,buf,sizeof(buf));\n"
+       "  if(o3<=0)die(\"pong_r\");\n"
+       "  hex_out(buf,(size_t)o3);\n"
+       "  if(strcmp(argv[5],\"1rtt\")==0){\n"
+       "    if(!SSL_key_update(ssl,SSL_KEY_UPDATE_REQUESTED))die(\"ku\");\n"
+       "    if(SSL_write(ssl,\"POST-KU-OPENSSL\",15)!=15)die(\"ku_w\");\n"
+       "    int o4=BIO_read(wb,buf,sizeof(buf));\n"
+       "    if(o4<=0)die(\"ku_r\");\n"
+       "    hex_out(buf,(size_t)o4);\n"
+       "    size_t nk=hex_in(buf,sizeof(buf));\n"
+       "    BIO_write(rb,buf,(int)nk);\n"
+       "    int g2=SSL_read(ssl,buf,sizeof(buf));\n"
+       "    if(g2!=13||memcmp(buf,\"POST-KU-ALIEN\",13)!=0)die(\"ku_ping\");\n"
+       "    int g3=SSL_read(ssl,buf,sizeof(buf));\n"
+       "    if(g3!=0||SSL_get_error(ssl,g3)!=SSL_ERROR_ZERO_RETURN)die(\"cn\");\n"
+       "  }\n"
+       "  SSL_free(ssl);\n"
+       "  SSL_CTX_free(ctx);\n"
+       "  printf(\"OPENSSL_PEER_OK\\n\");\n"
+       "  return 0;\n}\n"))
+
+;; Split a concatenated stream of 5-byte-framed TLS wire records into a list of individual records.
+(def- split-tls-records ((buf str) (off i64) (acc (list str))) -> (list str)
+  (let ((n (len buf)))
+    (if (fx>= off n)
+      (reverse acc)
+      (let* ((rl (tc/u16-be-at buf (fx+ off 3)))
+             (end (fx+ (fx+ off 5) rl)))
+        (split-tls-records buf end (cons (sub buf off end) acc))))))
+
+;; Feed all post-handshake server records (KeyUpdate + AppData) and collect the decrypted AppData + KU request flag.
+(def- drain-app-records ((ctx core/SansIoCoreCtx) (recs (list str)) (got-ku bool) (got-pt str))
+  -> (tuple core/SansIoCoreCtx bool str)
+  (if (null recs)
+    (vec ctx got-ku got-pt)
+    (match (core/sansio-open-app ctx (car recs) 4096)
+      ((core/SansStepOk c1 _ ev)
+       (match ev
+         ((core/SansEvKeyUpdate req) (drain-app-records c1 (cdr recs) (or got-ku req) got-pt))
+         ((core/SansEvPlaintext d) (drain-app-records c1 (cdr recs) got-ku (cat got-pt d)))
+         (_ (drain-app-records c1 (cdr recs) got-ku got-pt))))
+      ((core/SansStepFatal _ code) (error (cat "open-app fatal: " code)))
+      (_ (error "open-app unexpected outcome")))))
+
+;; Send hex line to peer and read back one hex line decoded to raw bytes.
+(def- peer-exchange ((h i64) (wire str) (what str)) -> str (!exec)
+  (let* ((_w (proc-write h (cat (c/hex-encode wire) "\n")))
+         (ln (proc-read-line h)))
+    (if (null ln)
+      (error (cat "peer EOF at " what))
+      (must (c/hex-decode (s/trim ln)) (cat "hex decode at " what)))))
+
+;; Execute one live interop case between acr_tls_sansio_core and OpenSSL 3.5.9 libssl.
+(def- run-interop-case ((label str) (peer-bin str) (srv-cert-p str) (srv-key-p str) (cli-ca-p str)
+                        (suite str) (groups str) (mode str) (kex-pol i64)
+                        (srv-der str) (cred (? core/SansIoClientCred))) -> bool (!io !exec)
+  (let* ((argv (if (equal mode "mtls")
+                 (list peer-bin srv-cert-p srv-key-p suite groups mode cli-ca-p)
+                 (list peer-bin srv-cert-p srv-key-p suite groups mode)))
+         (h (proc-spawn argv))
+         (cfg (core/make-sansiocfg 1 kex-pol "interop.example" "" (list srv-der) nil 100))
+         (cseed (c/sha256 (cat "tls-sansio-ossl:" label)))
+         (i0 (must (core/sansio-init-ch cfg cseed 4096) "init-ch"))
+         (ctx0 (car i0)) (ch1 (cdr i0))
+         (srv-r1 (peer-exchange h ch1 (cat label ":ch1")))
+         (ctx-fin-pr
+           (if (equal mode "hrr")
+             (match (core/sansio-on-hs-record-mtls ctx0 cfg cred srv-r1 3 1750000000000 1750000005000 4096)
+               ((core/SansStepOk ctx-h ch2 _)
+                (let ((srv-r2 (peer-exchange h ch2 (cat label ":ch2"))))
+                  (match (core/sansio-on-hs-record-mtls ctx-h cfg cred srv-r2 3 1750000000000 1750000005000 4096)
+                    ((core/SansStepDone cr cfin _) (cons cr cfin))
+                    ((core/SansStepFatal _ code) (error (cat label " sh2 fatal: " code)))
+                    (_ (error (cat label " sh2 unexpected"))))))
+               ((core/SansStepFatal _ code) (error (cat label " hrr fatal: " code)))
+               (_ (error (cat label " hrr unexpected"))))
+             (match (core/sansio-on-hs-record-mtls ctx0 cfg cred srv-r1 3 1750000000000 1750000005000 4096)
+               ((core/SansStepDone cr cfin _) (cons cr cfin))
+               ((core/SansStepFatal _ code) (error (cat label " hs fatal: " code)))
+               (_ (error (cat label " hs unexpected"))))))
+         (ctx-rdy (car ctx-fin-pr)) (cfin (cdr ctx-fin-pr))
+         (_scfin (proc-write h (cat (c/hex-encode cfin) "\n")))
+         (s-app (match (core/sansio-seal-app ctx-rdy "PING-FROM-ALIEN" 256)
+                  ((core/SansStepOk c1 w _) (cons c1 w))
+                  (_ (error (cat label " seal-app failed")))))
+         (pong-wire (peer-exchange h (cdr s-app) (cat label ":ping")))
+         (pong-res (drain-app-records (car s-app) (split-tls-records pong-wire 0 nil) nil ""))
+         (ctx2 (at pong-res 0))
+         (pong-pt (at pong-res 2))
+         (ctx3
+           (if (not (equal mode "1rtt"))
+             ctx2
+             (let* ((ku-ln (proc-read-line h))
+                    (ku-wire (must (c/hex-decode (s/trim (or ku-ln ""))) (cat label ":ku-wire")))
+                    (ku-res (drain-app-records ctx2 (split-tls-records ku-wire 0 nil) nil ""))
+                    (c-ku (at ku-res 0))
+                    (_chk-ku (if (and (at ku-res 1) (equal (at ku-res 2) "POST-KU-OPENSSL")) t
+                               (error (cat label " post-KU mismatch"))))
+                    (my-ku (match (core/sansio-seal-key-update c-ku nil 256)
+                             ((core/SansStepOk ck w _) (cons ck w))
+                             (_ (error (cat label " seal-ku failed")))))
+                    (my-app (match (core/sansio-seal-app (car my-ku) "POST-KU-ALIEN" 256)
+                              ((core/SansStepOk ca w _) (cons ca w))
+                              (_ (error (cat label " seal-post-ku failed")))))
+                    (my-cn (match (core/sansio-seal-close-notify (car my-app) 256)
+                             ((core/SansStepOk cc w _) (cons cc w))
+                             (_ (error (cat label " seal-cn failed")))))
+                    (_send (proc-write h (cat (c/hex-encode (cat (cdr my-ku) (cat (cdr my-app) (cdr my-cn)))) "\n"))))
+               (car my-cn))))
+         (ok-ln (proc-read-line h))
+         (rc (proc-wait h))
+         (_w (core/sansio-scrub-ctx! ctx3)))
+    (if (and (fx= rc 0) (equal pong-pt "PONG-FROM-OPENSSL") (equal (s/trim (or ok-ln "")) "OPENSSL_PEER_OK"))
+      (progn (print (cat "[PASS] OpenSSL 3.5.9 live interop: " label)) t)
+      (error (cat label " failed rc=" (str rc) " pong=" pong-pt " ok=" (or ok-ln "nil"))))))
+
+;; Build the OpenSSL libssl memory-BIO peer and run all 7 live RFC 8446 interop cases.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((gcc (sh/which "gcc")))
+    (if (null gcc)
+      (progn (print "[SKIP] tls_sansio_openssl_test: gcc not found") 0)
+      (let ((wd (sh/mktemp-dir "tls_sansio_ossl")))
+        (if (null wd)
+          (progn (print "FAIL: mktemp-dir") 1)
+          (let* ((c-path (sh/path-join wd "peer.c"))
+                 (bin-path (sh/path-join wd "peer"))
+                 (_wc (write-file c-path (cat (peer-c-head) (peer-c-main))))
+                 (cr (sh/exec-cmd (list gcc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" c-path "-o" bin-path "-lssl" "-lcrypto") "")))
+            (if (not (fx= (at cr 0) 0))
+              (progn (sh/rm-rf wd) (print (cat "[SKIP] tls_sansio_openssl_test: OpenSSL 3.5+ libssl headers/lib unavailable: " (at cr 2))) 0)
+              (let* ((srv-seed (c/sha256 "interop-srv-ed25519"))
+                     (cli-seed (c/sha256 "interop-cli-ed25519"))
+                     (srv-der (build-ed25519-cert srv-seed "interop.example" (xext/oid-eku-server-auth)))
+                     (cli-der (build-ed25519-cert cli-seed "client.example" (xext/oid-eku-client-auth)))
+                     (srv-cert-p (sh/path-join wd "srv.der"))
+                     (srv-key-p (sh/path-join wd "srv.key.der"))
+                     (cli-ca-p (sh/path-join wd "cli.der"))
+                     (_1 (write-file srv-cert-p srv-der))
+                     (_2 (write-file srv-key-p (ed25519-pkcs8-der srv-seed)))
+                     (_3 (write-file cli-ca-p cli-der))
+                     (cred (core/make-sansioclientcred cli-der cli-seed))
+                     (res
+                       (xa-try (lambda ()
+                         (progn
+                           (run-interop-case "1rtt-aes128gcm-x25519+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_AES_128_GCM_SHA256" "X25519" "1rtt" 0 srv-der nil)
+                           (run-interop-case "1rtt-aes256gcm-sha384-x25519+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_AES_256_GCM_SHA384" "X25519" "1rtt" 0 srv-der nil)
+                           (run-interop-case "1rtt-chacha20-x25519+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_CHACHA20_POLY1305_SHA256" "X25519" "1rtt" 0 srv-der nil)
+                           (run-interop-case "1rtt-pq-x25519mlkem768-aes256gcm+ku+cn" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "1rtt" 1 srv-der nil)
+                           (run-interop-case "hrr-cookie-x25519-aes128gcm" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_AES_128_GCM_SHA256" "X25519" "hrr" 0 srv-der nil)
+                           (run-interop-case "hrr-cookie-pq-x25519mlkem768-aes256gcm" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "hrr" 1 srv-der nil)
+                           (run-interop-case "mtls-ed25519-pq-x25519mlkem768-aes256gcm" bin-path srv-cert-p srv-key-p cli-ca-p
+                             "TLS_AES_256_GCM_SHA384" "X25519MLKEM768" "mtls" 1 srv-der cred)
+                           t))))
+                     (_rm (sh/rm-rf wd)))
+                (if (eq (at res 0) 'ok)
+                  (progn (print "TLS_SANSIO_OPENSSL_INTEROP_PASSED 7 cases") 0)
+                  (progn (print (cat "FAIL: " (str (at res 1)))) 1))))))))))
