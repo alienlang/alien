@@ -55,10 +55,10 @@
     (if (fx>= i rows) ss
       (let ((v (f64-vec-ref col i))) (col-ss-raw col (fx+ i 1) rows (f64+ ss (f64* v v))))))
 
-  ;; Accumulates scaled sum of squares over col[i..rows) using inv = 1/scale (extreme magnitude fallback).
-  (def- col-ss-scaled ((col f64-vec) (i i64) (rows i64) (inv f64) (ss f64)) -> f64
+  ;; Accumulates scaled sum of squares over col[i..rows) by direct division (extreme/subnormal fallback).
+  (def- col-ss-scaled ((col f64-vec) (i i64) (rows i64) (scale f64) (ss f64)) -> f64
     (if (fx>= i rows) ss
-      (let ((r (f64* (f64-vec-ref col i) inv))) (col-ss-scaled col (fx+ i 1) rows inv (f64+ ss (f64* r r))))))
+      (let ((r (f64/ (f64-vec-ref col i) scale))) (col-ss-scaled col (fx+ i 1) rows scale (f64+ ss (f64* r r))))))
 
   ;; Computes overflow/underflow-safe subdiagonal Euclidean norm and full-column max with zero per-lane divisions.
   (def- col-norm-info ((col f64-vec) (j i64) (rows i64)) -> (tuple f64 f64 bool)
@@ -70,7 +70,7 @@
             ((f64= sub 0.0) (vec 0.0 full t))
             ((and (f64> sub 1.0e-130) (f64< sub 1.0e130))
              (vec (f64sqrt (col-ss-raw col j rows 0.0)) full t))
-            (t (vec (f64* sub (f64sqrt (col-ss-scaled col j rows (f64/ 1.0 sub) 0.0))) full t)))))))
+            (t (vec (f64* sub (f64sqrt (col-ss-scaled col j rows sub 0.0))) full t)))))))
 
   ;; Builds reflector vector v[j+1..rows) = col[j+1..rows) / den (single-latch 256-bit AVX2 vdivpd).
   (def- build-reflector ((col f64-vec) (i i64) (rows i64) (den f64) (v !f64-vec)) -> f64-vec
