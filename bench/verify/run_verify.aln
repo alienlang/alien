@@ -3553,6 +3553,7 @@
          "lib/crypto.aln,lib/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))
     (rv-tls-quic-extraction)
     (rv-tls-sansio-extraction)
+    (rv-noise-extraction)
     (rv-db-extraction)
     (rv-media-extraction)
     (rv-touch-extraction)
@@ -4110,7 +4111,8 @@
             "max-cert-chain-bytes,max-classical-certs,max-pqc-certs,"
             "grp-x25519,grp-x25519-mlkem768,"
             "ctag->cipher,cipher->ctag,cipher->halg,cipher->suite-id,cipher->aead-limit,"
-            "qso-suite-gcm128,qso-aead-limit-gcm,qso-space-initial,qso-space-handshake,qso-space-1rtt")
+            "qso-suite-gcm128,qso-aead-limit-gcm,qso-space-initial,qso-space-handshake,qso-space-1rtt,"
+            "max-hs-buf,bswap32")
        (list "  (def SANSIO-CS-AES128-GCM " "  (def SANSIO-CS-AES256-GCM " "  (def SANSIO-CS-CHACHA20 "
              "  (def SANSIO-SUITE-GCM " "  (def SANSIO-SUITE-CHACHA "
              "  (def SANSIO-LIMIT-GCM " "  (def SANSIO-LIMIT-CHACHA "
@@ -4124,7 +4126,25 @@
              "  (def- ctag->cipher " "  (def- cipher->ctag " "  (def- cipher->halg "
              "  (def- cipher->suite-id " "  (def- cipher->aead-limit "
              "  (def QSO-SUITE-GCM128 " "  (def QSO-AEAD-LIMIT-GCM "
-             "  (def QSO-SPACE-INITIAL " "  (def QSO-SPACE-HANDSHAKE " "  (def QSO-SPACE-1RTT ")))
+             "  (def QSO-SPACE-INITIAL " "  (def QSO-SPACE-HANDSHAKE " "  (def QSO-SPACE-1RTT "
+             "  (def- MAX-HS-BUF " "  (def- bswap32 ")))
+
+;; Extract pure Noise Protocol Framework rev 34 (AESGCM + ChaChaPoly, SHA256 + BLAKE2b) constants,
+;; 64-bit nonce-monotonicity / exhaustion guards, big-endian bswap32, cipher/hash/slot mappings,
+;; and handshake pattern wire-overhead functions directly from lib/noise.aln.
+(def rv-noise-extraction ()
+  (vec "NoiseExtracted" 'extracted "bench/verify/crypto/NoiseExtracted.lean"
+       "lib/noise.aln"
+       (cat "noise-max-message-len,noise-max-transport-plaintext,noise-max-prologue-len,u32-max,"
+            "hash-len,cipher-alg-valid?,nonce-halves-valid?,nonce-exhausted?,bswap32,"
+            "pattern-msg-count,pattern-tokens,write-overhead,slot-aead-alg,inc-nonce-pair")
+       (list "  (def noise-max-message-len " "  (def noise-max-transport-plaintext "
+             "  (def noise-max-prologue-len " "  (def- u32-max "
+             "  (def- hash-len " "  (def- cipher-alg-valid? "
+             "  (def- nonce-halves-valid? " "  (def- nonce-exhausted? "
+             "  (def- bswap32 " "  (def- pattern-msg-count "
+             "  (def- pattern-tokens " "  (def- write-overhead "
+             "  (def- slot-aead-alg " "  (def- inc-nonce-pair ")))
 
 ;; Extract pure AlienDB safety predicates, bounds, layout words, vacuum error codes, shard-disjointness,
 ;; reactive PAL offsets, wasm32 staging row-cap guards, ALNR routing/move-ranges, SQL identifier filters, and

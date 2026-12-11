@@ -52,7 +52,7 @@
        (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
       (t
        (let ((opts (webauth/make-jwtverifyopts now-unix 0 expected-iss nil expected-aud nil 8192)))
-         (match (webauth/jwt-verify-opts "HS256" secret token opts)
+         (match (webauth/jwt-verify-hs256-opts secret token opts)
            ((res/Err e) (res/Err e))
            ((res/Ok payload)
             (let* ((parsed (json/parse-unique payload))

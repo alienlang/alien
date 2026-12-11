@@ -2418,7 +2418,10 @@ func xcbPureTailP(c XaiCfgMap, i int64, n int64) bool {
 		return xcbPureTailP(c, alWrap((i + 1)), alWrap((n + 1)))
 	} else if ((op == 2) && ((nth(2, ins) == 5) || (nth(2, ins) == 4))) {
 		return xcbPureTailP(c, alWrap((i + 1)), alWrap((n + 1)))
-	} else if (((op == 7) || (op == 8)) && numberp(nth(1, ins)) && alHas(alGet(c, "lmap"), nth(1, ins))) {
+	} else if (((op == 7) || (op == 8)) &&
+		(numberp(nth(1, ins)) ||
+			(stringp(nth(1, ins)) && alTruthy(xavStrStartsWithP(nth(1, ins), ".")))) &&
+		alHas(alGet(c, "lmap"), nth(1, ins))) {
 		return xcbPureTailP(c, alGet(alGet(c, "lmap"), nth(1, ins)), alWrap((n + 1)))
 	} else {
 		return nil
@@ -2431,7 +2434,17 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) any {
 	fl := xcbFlags(st)
 	dec := xcbDecide(nth(1, ins), alAt(fl, 1))
 	tgt := nth(2, ins)
-	local := (numberp(tgt) && alHas(alGet(c, "lmap"), tgt))
+	local := alAnd(
+		alOr(
+			numberp(tgt),
+			func() any {
+				return alAnd(stringp(tgt), func() any { return xavStrStartsWithP(tgt, ".") })
+			},
+		),
+		func() any {
+			return alHas(alGet(c, "lmap"), tgt)
+		},
+	)
 	sel := alAnd(
 		local,
 		func() any {
@@ -2584,7 +2597,10 @@ func xcbStepJmp(c XaiCfgMap, st any, ins any, idx int64) any {
 		} else {
 			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": ret with unbalanced or untracked stack (fail closed)")), st, 3, nil)
 		}
-	} else if (((op == 7) || (op == 8)) && numberp(nth(1, ins)) && alHas(alGet(c, "lmap"), nth(1, ins))) {
+	} else if (((op == 7) || (op == 8)) &&
+		(numberp(nth(1, ins)) ||
+			(stringp(nth(1, ins)) && alTruthy(xavStrStartsWithP(nth(1, ins), ".")))) &&
+		alHas(alGet(c, "lmap"), nth(1, ins))) {
 		return alValues(c, st, 2, alGet(alGet(c, "lmap"), nth(1, ins)))
 	} else if ((op == 7) && stringp(nth(1, ins))) {
 		return alValues(xcbTail(c, st, nth(1, ins), idx), st, 3, nil)
