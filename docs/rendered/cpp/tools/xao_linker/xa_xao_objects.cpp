@@ -4774,8 +4774,10 @@ template <typename V = AlVal>
   const auto b3 = al_if((al_string_find(tc_mode, "verify-ir", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b2, al_list("--verify-ir")); }, [&]() { return b2; });
   const auto b4 = al_if((al_string_find(tc_mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b3, al_list("--fp-contract=fast")); }, [&]() { return b3; });
   const auto lse = xal_a64_lse_dd_flag(tc_mode);
+  const auto dp = xal_a64_dp_dd_flag(tc_mode);
   const auto b5 = al_if(al_truthy(lse), [&]() { return al_append(b4, al_list(lse)); }, [&]() { return b4; });
-  return al_append(b5, al_list(in_flag, in_val));
+  const auto b6 = al_if(al_truthy(dp), [&]() { return al_append(b5, al_list(dp)); }, [&]() { return b5; });
+  return al_append(b6, al_list(in_flag, in_val));
 }
 
 /// Join manifest file paths with trailing newlines for temporary ordered compilation manifests.

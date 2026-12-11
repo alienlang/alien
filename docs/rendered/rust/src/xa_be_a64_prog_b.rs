@@ -1468,9 +1468,12 @@ fn xa_be_a64_elf_rt_plan(uses_jit_p: Val, refs: Val, roots: Val, bclo_refs: Val,
 /// honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.
 // !caps: (!jit !io !try)
 pub fn xa_be_a64_build_elf_from_air_opts(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val) -> Val {
-    xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_lse(
-        xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
-        xa_be_a64_cli_lse_p()
+    xa_be_a64_build_elf_from_cmod(xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, true),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
     ), prof)
 }
 

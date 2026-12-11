@@ -3926,11 +3926,16 @@ xal_macho_obj_argv(CompBin, TcMode, InFlag, InVal, OutObj) ->
         false -> B3
     end,
     Lse = xal_a64_lse_dd_flag(TcMode),
+    Dp = xal_a64_dp_dd_flag(TcMode),
     B5 = case al_truthy(Lse) of
         true -> (B4 ++ [Lse]);
         false -> B4
     end,
-    (B5 ++ [InFlag, InVal]).
+    B6 = case al_truthy(Dp) of
+        true -> (B5 ++ [Dp]);
+        false -> B5
+    end,
+    (B6 ++ [InFlag, InVal]).
 
 %% Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
 % local

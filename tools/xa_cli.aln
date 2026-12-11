@@ -69,7 +69,7 @@
     "xa_air_opt_airl_a.aln"
     "xa_air_opt_licm.aln"
     "xa_air_opt_loop.aln"
-    "xa_air_opt_loop_vec.aln"
+    "xa_air_opt_loop_vec.aln" "xa_air_opt_loop_vec_u8.aln"
     "xa_air_opt_loop_slp.aln" "xa_air_opt_loop_bw.aln"
     "xa_air_opt_kb.aln"
     "xa_air_opt_airl_b.aln"
@@ -171,6 +171,7 @@
     ((equal k "link-libs-rev") "--link-lib")
     ((equal k "link-dirs-rev") "--link-dir")
     ((equal k "a64-lse") (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse"))
+    ((equal k "a64-dotprod") (if (equal (get opts "a64-dotprod") "off") "--no-a64-dotprod" "--a64-dotprod"))
     (t (cat "--" k))))
 
 ;; Find the first active CLI option key incompatible with --fmt mode.
@@ -256,6 +257,8 @@
       ((get opts "strict-c-abi") "--check-only cannot be combined with --strict-c-abi")
       ((not (null (get opts "a64-lse")))
        (cat "--check-only cannot be combined with " (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse")))
+      ((not (null (get opts "a64-dotprod")))
+       (cat "--check-only cannot be combined with " (if (equal (get opts "a64-dotprod") "off") "--no-a64-dotprod" "--a64-dotprod")))
       ((not (null (get opts "assemble"))) "--check-only cannot be combined with --assemble")
       (t nil))))
 
@@ -705,6 +708,8 @@
     ((xac-wasm-flags-p opts) (xac-first-wasm-flag opts))
     ((not (null (get opts "a64-lse")))
      (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse"))
+    ((not (null (get opts "a64-dotprod")))
+     (if (equal (get opts "a64-dotprod") "off") "--no-a64-dotprod" "--a64-dotprod"))
     (t nil)))
 
 ;; Return the active non-compile mode flag name for conflict diagnostics, or nil.
@@ -776,6 +781,9 @@
        (cons "cli" (cat "--android-api is only supported on Android targets (aarch64-linux-android, x86-64-linux-android); got " tgt)))
       ((and (not (null (get opts "a64-lse"))) (not (xac-any-a64-target-p opts)))
        (cons "cli" (cat (if (equal (get opts "a64-lse") "off") "--no-a64-lse" "--a64-lse")
+                        " is only supported on AArch64 targets; got " tgt)))
+      ((and (not (null (get opts "a64-dotprod"))) (not (xac-any-a64-target-p opts)))
+       (cons "cli" (cat (if (equal (get opts "a64-dotprod") "off") "--no-a64-dotprod" "--a64-dotprod")
                         " is only supported on AArch64 targets; got " tgt)))
       ((and (not (null (get opts "emit-modulemap"))) (null (get opts "emit-header")))
        (cons "cli" "--emit-modulemap requires --emit-header <path>"))

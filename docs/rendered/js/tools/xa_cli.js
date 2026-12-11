@@ -132,6 +132,7 @@ function xacCompilerModules() {
     "xa_air_opt_licm.aln",
     "xa_air_opt_loop.aln",
     "xa_air_opt_loop_vec.aln",
+    "xa_air_opt_loop_vec_u8.aln",
     "xa_air_opt_loop_slp.aln",
     "xa_air_opt_loop_bw.aln",
     "xa_air_opt_kb.aln",
@@ -310,6 +311,12 @@ function xacFlagForKey(opts, k) {
     } else {
       return "--a64-lse";
     }
+  } else if (al_equal(k, "a64-dotprod")) {
+    if (al_equal((opts.get("a64-dotprod") ?? null), "off")) {
+      return "--no-a64-dotprod";
+    } else {
+      return "--a64-dotprod";
+    }
   } else {
     return ("--" + k);
   }
@@ -457,6 +464,8 @@ function xacCheckOnlyConflictErr(opts) {
     return "--check-only cannot be combined with --strict-c-abi";
   } else if ((!((opts.get("a64-lse") ?? null) === null))) {
     return ("--check-only cannot be combined with " + (al_equal((opts.get("a64-lse") ?? null), "off") ? "--no-a64-lse" : "--a64-lse"));
+  } else if ((!((opts.get("a64-dotprod") ?? null) === null))) {
+    return ("--check-only cannot be combined with " + (al_equal((opts.get("a64-dotprod") ?? null), "off") ? "--no-a64-dotprod" : "--a64-dotprod"));
   } else if ((!((opts.get("assemble") ?? null) === null))) {
     return "--check-only cannot be combined with --assemble";
   } else {
@@ -1261,6 +1270,12 @@ function xacFirstMtFlag(opts) {
     } else {
       return "--a64-lse";
     }
+  } else if ((!((opts.get("a64-dotprod") ?? null) === null))) {
+    if (al_equal((opts.get("a64-dotprod") ?? null), "off")) {
+      return "--no-a64-dotprod";
+    } else {
+      return "--a64-dotprod";
+    }
   } else {
     return null;
   }
@@ -1383,6 +1398,11 @@ function xacMtConflictErr(opts) {
     return cons(
       "cli",
       ((al_equal((opts.get("a64-lse") ?? null), "off") ? "--no-a64-lse" : "--a64-lse") + " is only supported on AArch64 targets; got " + tgt)
+    );
+  } else if (((!((opts.get("a64-dotprod") ?? null) === null)) && (!al_truthy(xacAnyA64TargetP(opts))))) {
+    return cons(
+      "cli",
+      ((al_equal((opts.get("a64-dotprod") ?? null), "off") ? "--no-a64-dotprod" : "--a64-dotprod") + " is only supported on AArch64 targets; got " + tgt)
     );
   } else if (((!((opts.get("emit-modulemap") ?? null) === null)) &&
     ((opts.get("emit-header") ?? null) === null))) {

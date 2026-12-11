@@ -3167,9 +3167,12 @@ xa_compile_xao_a64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xao7P,
         true -> xa_cmod_upd(Mod0a, ':o2', [O2, nil, nil, Cflags]);
         false -> Mod0a
     end,
-    Mod0 = xa_be_a64_cmod_with_lse(
-        xa_xao_cmod_fp_contract(xa_cmod_upd(Mod0b, ':objpfx', Objid)),
-        xa_be_a64_cli_lse_p()
+    Mod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(
+            xa_xao_cmod_fp_contract(xa_cmod_upd(Mod0b, ':objpfx', Objid)),
+            xa_be_a64_cli_lse_p()
+        ),
+        xa_be_a64_cli_dotprod_p()
     ),
     Mod0e = xa_xao_seed_externs(Extalist, Mod0),
     Mod1a = xa_xif_scan_unit(Mforms, Objid, xa_tgx_ext_items(Ifitems), Ifm, Privmap, Mod0e),
@@ -3307,7 +3310,10 @@ xa_compile_rt_xao_a64_fmt(Xao7P) ->
     RtPr = xa_air_rt_full_mod_and_lbl_map("aarch64"),
     RtMod = al_car(RtPr),
     RtFnLblMap = al_cdr(RtPr),
-    Cmod0 = xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), ':objpfx', "_rt_"), xa_be_a64_cli_lse_p()),
+    Cmod0 = xa_be_a64_cmod_with_dotprod(
+        xa_be_a64_cmod_with_lse(xa_cmod_upd(xa_cmod_new(), ':objpfx', "_rt_"), xa_be_a64_cli_lse_p()),
+        xa_be_a64_cli_dotprod_p()
+    ),
     RtRes = xa_be_a64_compile_mod_par_opts(RtMod, RtFnLblMap, Cmod0, nil, true, nil, nil),
     RtPl = case al_truthy(xa_air_err_p(RtRes)) of
         true -> error(al_cdr(RtRes));

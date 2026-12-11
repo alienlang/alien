@@ -1140,42 +1140,24 @@ fn xa_air_rt_w1d_helper_part_01() -> Val {
             vec![vec![sym("mx"), sym("i64")]],
             sym("->"),
             None,
-            vec![sym("attrs"), sym("noreturn")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
             vec![sym("call-void"), "rt_restore_heap_regs"],
             vec![
                 sym("if"),
-                vec![
-                    sym("not"),
-                    vec![
-                        sym("or"),
-                        vec![sym("=="), sym("mx"), 33554432],
-                        vec![sym("=="), sym("mx"), 134217724],
-                        vec![sym("=="), sym("mx"), 268435456]
-                    ]
-                ],
-                vec![sym("tailcall"), "rt_prim_oob"]
+                vec![sym("=="), sym("mx"), 33554432],
+                vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_ef_vsz_33m"]]
             ],
             vec![
-                sym("let*"),
-                vec![
-                    vec![
-                        sym("m1"),
-                        sym("val"),
-                        vec![
-                            sym("call"),
-                            "rt_str_append2",
-                            vec![sym("data"), "rt_d_ef_vsz1"],
-                            vec![sym("call"), "rt_b_number_to_string", vec![sym("fix-word"), vec![sym("shl"), sym("mx"), 3]]]
-                        ]
-                    ],
-                    vec![
-                        sym("m2"),
-                        sym("val"),
-                        vec![sym("call"), "rt_str_append2", sym("m1"), vec![sym("data"), "rt_d_ef_vsz2"]]
-                    ]
-                ],
-                vec![sym("tailcall"), "rt_fatal_str", sym("m2")]
-            ]
+                sym("if"),
+                vec![sym("=="), sym("mx"), 134217724],
+                vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_ef_vsz_134m"]]
+            ],
+            vec![
+                sym("if"),
+                vec![sym("=="), sym("mx"), 268435456],
+                vec![sym("tailcall"), "rt_fatal_str", vec![sym("data"), "rt_d_ef_vsz_268m"]]
+            ],
+            vec![sym("tailcall"), "rt_prim_oob"]
         ],
         vec![
             sym("routine"),

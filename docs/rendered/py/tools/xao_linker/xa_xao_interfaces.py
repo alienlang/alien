@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 253 fns, 0 structs | 48 effectful]
+# [Alien pure view (python) | 254 fns, 0 structs | 48 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -710,6 +710,15 @@ def xal_compiler_build_mode_lse(mode: str, lse: str) -> str:
         return (mode + "+a64-lse")
     elif al_equal(lse, "off"):
         return (mode + "+no-a64-lse")
+    else:
+        return mode
+
+# Append `+a64-dotprod` or `+no-a64-dotprod` onto a compiler build mode when an AArch64 dotprod override is active.
+def xal_compiler_build_mode_dp(mode: str, dp: str) -> str:
+    if al_equal(dp, "on"):
+        return (mode + "+a64-dotprod")
+    elif al_equal(dp, "off"):
+        return (mode + "+no-a64-dotprod")
     else:
         return mode
 

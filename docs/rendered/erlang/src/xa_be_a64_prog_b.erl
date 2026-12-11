@@ -1678,9 +1678,12 @@ xa_be_a64_elf_rt_plan(UsesJitP, Refs, Roots, BcloRefs, DaemonP) ->
 % !caps: (!jit !io !try)
 xa_be_a64_build_elf_from_air_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn) ->
     xa_be_a64_build_elf_from_cmod(
-        xa_be_a64_cmod_with_lse(
-            xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
-            xa_be_a64_cli_lse_p()
+        xa_be_a64_cmod_with_dotprod(
+            xa_be_a64_cmod_with_lse(
+                xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, true),
+                xa_be_a64_cli_lse_p()
+            ),
+            xa_be_a64_cli_dotprod_p()
         ),
         Prof
     ).

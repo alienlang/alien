@@ -1456,8 +1456,8 @@ def xa_air_rt_scan_qval_loop(stk, flags):
             return xa_air_rt_scan_qval_loop(rem, flags)
 
 # Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-# Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-# IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+# Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+# explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 def xa_air_rt_qflags_to_roots(flags, f64_p, acc):
     a00 = (cons("rt_f64_box", acc) if (not al_num_eq((flags & 32), 0)) else acc)
     a0 = (
@@ -1702,7 +1702,7 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
             else:
                 return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         elif f64p(form):
-            return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (cons("rt_b_f64", acc) if al_equal(target, "x86-64") else acc))
+            return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         elif (not pairp(form)):
             return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         elif (not al_truthy(xa_air_proper_list_p(form))):
@@ -1771,7 +1771,7 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 nm = xa_air_rt_lbl_str(nth(1, form))
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (cons(nm, acc_2) if stringp(nm) else acc_2))
             elif al_equal(hd, "f"):
-                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (cons("rt_b_f64", acc_2) if al_equal(target, "x86-64") else acc_2))
+                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc_2)
             elif al_equal(hd, "trap"):
                 kind = xa_air_rt_kw_str(nth(1, form))
                 return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons(("rt_b_error" if al_equal(kind, "user") else xa_air_rt_trap_label(kind)), acc_2))

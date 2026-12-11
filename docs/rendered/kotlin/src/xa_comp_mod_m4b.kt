@@ -906,7 +906,7 @@ fun xaAirM4bExtraRootsOpts(cmod: Any?, bcloRefs: Any?, bcloTbl: Any?, usesJitP: 
     val r0a = if (xaAirM4bMainExportP(cmod) != null) base else xaRevPrepend(xaAirM4bGenericCliRoots(), base)
     val r0 = if (usesJitP != null) Pair("rt_sandbox_worker_main", Pair("rt_w2s_jit_cli_exec", Pair("rt_w2s_jit_cli_cleanup", r0a))) else r0a
     val __th_1 = if (xaCmodXcmbigord(cmod) == null) r0 else Pair("rt_cstr_to_num", r0)
-    val __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), true, __th_1)
+    val __th_2 = xaAirRtScanQuosRoots(xaCmodXcmquos(cmod), null, __th_1)
     return xaAirM4bBcloTargetFns(bcloRefs, bcloTbl, __th_2)
 }
 
@@ -2781,7 +2781,7 @@ fun xaAirM4bUnpackFusedLoop(rawVec: Any?, idx: Any?, n: Any?, chunksRev: Any?, j
         val cquos = nth(9L, pch)
         val nqs = if (njit != null) qsCells else xaAirM4bQsCellsSum(cquos, qsCells)
         val qrefs0 = if (njit != null || (nth(8L, pch)) == null) null else listOf("rt_cstr_to_num")
-        val qrefs = if (njit != null) null else xaAirRtScanQuosRoots(cquos, true, qrefs0)
+        val qrefs = if (njit != null) null else xaAirRtScanQuosRoots(cquos, null, qrefs0)
         val crefs1 = if (qrefs == null) crefs else xaRevPrepend(qrefs, crefs)
         val br = if (njit != null) Pair(bseen, bacc) else xaAirM4bDedupRefsLoop(cbclos, bseen, bacc)
         val rr = if (njit != null) Pair(rseen, racc) else xaAirM4bDedupRefsLoop(crefs1, rseen, racc)
@@ -2830,7 +2830,7 @@ fun xaAirM4bSelectRtRawPrep(uRefs: Any?, cmod0b: Any?, usesJitP: Any?, bcloRefs0
         val bcloFns = xaAirM4bBcloTargetFns(bcloRefs0, bcloTbl, null)
         val initQ = xaAirRtScanQuosRoots(
             xaCmodXcmquos(cmod0b),
-            true,
+            null,
             if (xaCmodXcmbigord(cmod0b) == null) null else listOf("rt_cstr_to_num")
         )
         val qExtra = run {
@@ -2844,7 +2844,7 @@ fun xaAirM4bSelectRtRawPrep(uRefs: Any?, cmod0b: Any?, usesJitP: Any?, bcloRefs0
                 else -> {
                     listOf(
                         "rt_w2s_qs_prefault", "rt_w2s_qs_pf_kick", "rt_w2p_alloc_vec_nil",
-                        "rt_b_cons", "rt_b_map_from_pairs", "rt_b_f64", "rt_cstr_to_num"
+                        "rt_b_cons", "rt_b_map_from_pairs", "rt_f64_box", "rt_cstr_to_num"
                     )
                 }
             }
@@ -2858,7 +2858,7 @@ fun xaAirM4bSelectRtRawPrep(uRefs: Any?, cmod0b: Any?, usesJitP: Any?, bcloRefs0
             } else {
                 xaRevPrepend(
                     qExtra,
-                    Pair("rt_cstr_to_num", Pair("rt_b_f64", Pair("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null))))
+                    Pair("rt_cstr_to_num", Pair("rt_f64_box", Pair("rt_w2p_alloc_vec_nil", xaAirM4bExtraRootsOpts(cmod0b, bcloRefs0, bcloTbl, null))))
                 )
             }
         }

@@ -160,6 +160,24 @@ function xaAirRtCoreData() {
     [sym("data"), "rt_d_ef_aplist", "string", "apply expects a proper list as its last argument, got "],
     [sym("data"), "rt_d_ef_vsz1", "string", "Vector size out of range (valid sizes are 0 to "],
     [sym("data"), "rt_d_ef_vsz2", "string", " elements)\n"],
+    [
+      sym("data"),
+      "rt_d_ef_vsz_33m",
+      "string",
+      "Vector size out of range (valid sizes are 0 to 33554432 elements)\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_ef_vsz_134m",
+      "string",
+      "Vector size out of range (valid sizes are 0 to 134217724 elements)\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_ef_vsz_268m",
+      "string",
+      "Vector size out of range (valid sizes are 0 to 268435456 elements)\n"
+    ],
     [sym("data"), "rt_d_prof_hdr", "string", "PROFILE_TOP:\n"],
     [sym("data"), "rt_d_prof_at", "string", "  at "],
     [sym("data"), "rt_d_prof_calls", "string", " calls="],

@@ -1755,6 +1755,8 @@ xac_print_help() ->
     print("                            wasm32-unknown-unknown (wasm32, wasm32-web), wasm32-wasi (wasm32-wasip1)"),
     print("  --a64-lse                 Force ARMv8.1-A LSE atomics on any AArch64 target (auto-ON on macOS, iOS-sim, iOS >= 16)"),
     print("  --no-a64-lse              Force ARMv8.0 LL/SC atomics on any AArch64 target (overrides auto-LSE and ALIEN_A64_LSE)"),
+    print("  --a64-dotprod             Emit ARMv8.2-A +dotprod sdot on AArch64 (OFF by default on every AArch64 target)"),
+    print("  --no-a64-dotprod          Force ARMv8.0 baseline NEON for v.sdot on AArch64 (default on every AArch64 target)"),
     print("  --bin, --out-elf <path>   Output ELF64 path (x86-64-linux/aarch64-linux; a clang-linked Mach-O on a macOS host;"),
     print("                            default: temp file cleaned up after run)"),
     print("  --out-obj <path>          Emit a relocatable object: ELF64 .o (Linux/Android), Mach-O .o (Apple),"),
@@ -2839,44 +2841,50 @@ xac_parse_args_loop(Args, Opts) ->
                                                                                         true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-lse", "on"));
                                                                                         false -> case (A =:= "--no-a64-lse") of
                                                                                             true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-lse", "off"));
-                                                                                            false -> case (A =:= "--lib-prefix") of
-                                                                                                true -> xac_take_lib_prefix(Rest, Opts);
-                                                                                                false -> case (A =:= "--android-api") of
-                                                                                                    true -> xac_take_android_api(Rest, Opts);
-                                                                                                    false -> case (A =:= "--minos") of
-                                                                                                        true -> xac_take_apple_ver(A, Rest, Opts, "minos");
-                                                                                                        false -> case (A =:= "--sdk-version") of
-                                                                                                            true -> xac_take_apple_ver(A, Rest, Opts, "sdk-version");
-                                                                                                            false -> case (A =:= "--link-lib") of
-                                                                                                                true -> xac_take_link_arg(A, Rest, Opts, "link-libs-rev");
-                                                                                                                false -> case (A =:= "--link-dir") of
-                                                                                                                    true -> xac_take_link_arg(A, Rest, Opts, "link-dirs-rev");
-                                                                                                                    false -> case (A =:= "--debug-prefix-map") of
-                                                                                                                        true -> xac_take_link_arg(A, Rest, Opts, "debug-prefix-map-rev");
-                                                                                                                        false -> case (A =:= "--gc-size") of
-                                                                                                                            true -> xac_take_gc_size(A, Rest, Opts);
-                                                                                                                            false -> case ((A =:= "--lean-out") orelse (A =:= "--out") orelse (A =:= "--render-out")) of
-                                                                                                                                true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
-                                                                                                                                false -> case (A =:= "--render") of
-                                                                                                                                    true -> xac_take_render(Rest, Opts);
-                                                                                                                                    false -> case ((A =:= "--fmt-in-place") orelse (A =:= "-i")) of
-                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-in-place", true));
-                                                                                                                                        false -> case (A =:= "--fmt-check") of
-                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-check", true));
-                                                                                                                                            false -> case (A =:= "--shake") of
-                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", true), "no-shake", nil));
-                                                                                                                                                false -> case (A =:= "--no-shake") of
-                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", nil), "no-shake", true));
-                                                                                                                                                    false -> case ((A =:= "-O1") orelse (A =:= "--O1")) of
-                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "o2", nil), "o1-set", true));
-                                                                                                                                                        false -> case (A =:= "--profile-json") of
-                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
-                                                                                                                                                            false -> case (A =:= "--") of
-                                                                                                                                                                true -> case (Rest =:= nil orelse Rest =:= []) of
-                                                                                                                                                                    true -> al_cons(true, Opts);
-                                                                                                                                                                    false -> al_cons(nil, ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)"))
-                                                                                                                                                                end;
-                                                                                                                                                                false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                            false -> case (A =:= "--a64-dotprod") of
+                                                                                                true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-dotprod", "on"));
+                                                                                                false -> case (A =:= "--no-a64-dotprod") of
+                                                                                                    true -> xac_parse_args_loop(Rest, al_put(Opts, "a64-dotprod", "off"));
+                                                                                                    false -> case (A =:= "--lib-prefix") of
+                                                                                                        true -> xac_take_lib_prefix(Rest, Opts);
+                                                                                                        false -> case (A =:= "--android-api") of
+                                                                                                            true -> xac_take_android_api(Rest, Opts);
+                                                                                                            false -> case (A =:= "--minos") of
+                                                                                                                true -> xac_take_apple_ver(A, Rest, Opts, "minos");
+                                                                                                                false -> case (A =:= "--sdk-version") of
+                                                                                                                    true -> xac_take_apple_ver(A, Rest, Opts, "sdk-version");
+                                                                                                                    false -> case (A =:= "--link-lib") of
+                                                                                                                        true -> xac_take_link_arg(A, Rest, Opts, "link-libs-rev");
+                                                                                                                        false -> case (A =:= "--link-dir") of
+                                                                                                                            true -> xac_take_link_arg(A, Rest, Opts, "link-dirs-rev");
+                                                                                                                            false -> case (A =:= "--debug-prefix-map") of
+                                                                                                                                true -> xac_take_link_arg(A, Rest, Opts, "debug-prefix-map-rev");
+                                                                                                                                false -> case (A =:= "--gc-size") of
+                                                                                                                                    true -> xac_take_gc_size(A, Rest, Opts);
+                                                                                                                                    false -> case ((A =:= "--lean-out") orelse (A =:= "--out") orelse (A =:= "--render-out")) of
+                                                                                                                                        true -> xac_take_str(A, Rest, al_put(Opts, "lean-out-flag", A), "lean-out");
+                                                                                                                                        false -> case (A =:= "--render") of
+                                                                                                                                            true -> xac_take_render(Rest, Opts);
+                                                                                                                                            false -> case ((A =:= "--fmt-in-place") orelse (A =:= "-i")) of
+                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-in-place", true));
+                                                                                                                                                false -> case (A =:= "--fmt-check") of
+                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "fmt", true), "fmt-check", true));
+                                                                                                                                                    false -> case (A =:= "--shake") of
+                                                                                                                                                        true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", true), "no-shake", nil));
+                                                                                                                                                        false -> case (A =:= "--no-shake") of
+                                                                                                                                                            true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "shake", nil), "no-shake", true));
+                                                                                                                                                            false -> case ((A =:= "-O1") orelse (A =:= "--O1")) of
+                                                                                                                                                                true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "o2", nil), "o1-set", true));
+                                                                                                                                                                false -> case (A =:= "--profile-json") of
+                                                                                                                                                                    true -> xac_parse_args_loop(Rest, al_put(al_put(Opts, "profile", true), "profile-json", true));
+                                                                                                                                                                    false -> case (A =:= "--") of
+                                                                                                                                                                        true -> case (Rest =:= nil orelse Rest =:= []) of
+                                                                                                                                                                            true -> al_cons(true, Opts);
+                                                                                                                                                                            false -> al_cons(nil, ("arguments after -- are not supported (they would be silently ignored): " ++ al_car(Rest) ++ " (use --args for function arguments)"))
+                                                                                                                                                                        end;
+                                                                                                                                                                        false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                                                                                    end
+                                                                                                                                                                end
                                                                                                                                                             end
                                                                                                                                                         end
                                                                                                                                                     end

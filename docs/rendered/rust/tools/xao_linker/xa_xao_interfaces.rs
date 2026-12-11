@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 253 fns, 0 structs | 48 effectful]
+// [Alien pure view (rust) | 254 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -786,6 +786,17 @@ pub fn xal_compiler_build_mode_lse(mode: String, lse: String) -> String {
         concat(mode, "+a64-lse")
     } else if (lse == "off") {
         concat(mode, "+no-a64-lse")
+    } else {
+        mode
+    }
+}
+
+/// Append `+a64-dotprod` or `+no-a64-dotprod` onto a compiler build mode when an AArch64 dotprod override is active.
+pub fn xal_compiler_build_mode_dp(mode: String, dp: String) -> String {
+    if (dp == "on") {
+        concat(mode, "+a64-dotprod")
+    } else if (dp == "off") {
+        concat(mode, "+no-a64-dotprod")
     } else {
         mode
     }

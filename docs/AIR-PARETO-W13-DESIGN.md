@@ -3638,7 +3638,7 @@ The R2 `pshufd + paddd` x86-64 regrouping was incomplete (`pshufd` permutes one 
   same check as `rt_has_avx2_fma`. It is initialized on every startup path that initializes `rt_has_avx2_fma`
   (executable `_start`, `rt_lib_do_init` for `--lib`, and the JIT host's runtime), with a conservative default of 0.
   `ALIEN_FORCE_NO_FMA3=1` and `ALIEN_FORCE_NO_F16C=1` (test-only) force the fallback paths on capable hosts.
-- AArch64 `+dotprod`, `+fp16` (scalar half arithmetic, the 8.6 peephole) are compile-time features (`--a64-features`),
+- AArch64 `+dotprod` (exposed as the compile-time CLI flag `--a64-dotprod` / `--no-a64-dotprod`) and `+fp16` (scalar half arithmetic, the 8.6 peephole) are compile-time features,
   **off by default on every target** in this wave; neither an Apple target string nor an Android API level is treated
   as a feature proof. `fcvtl`/`fcvtn` and scalar `fcvt` between half and single are ARMv8.0 baseline and need no
   feature. Half conversions run under the pinned `FPCR.AHP = 0`, `FZ16 = 0`, `FZ = 0`, RN environment above; the
@@ -3656,9 +3656,11 @@ The R2 `pshufd + paddd` x86-64 regrouping was incomplete (`pshufd` permutes one 
 
 - **FMA maps** (family 3 and SLP): a scalar `l.fma` with loads and invariants as operands becomes `v.fma` lane for lane,
   operand order preserved. Loop-carried FMA recurrences follow the reduction rule of 8.2.
-- **Int8 / int16 dot** (family 4): an `i32` accumulation `acc + a[i]*b[i]` whose operands have known-bits range
-  `[-128, 127]` or `[-32768, 32767]`, step 1, becomes `v.sdot` when the scalar loop is an `i32`-lane accumulation
-  (existing exact-dot tracking proves the wrapped result equals the scalar one); otherwise it stays scalar.
+- **Int8 / int16 dot** (family 4 / family 4b in `src/xa_air_opt_loop_vec_u8.aln`): an `i64`/`val`-accumulated signed-byte
+  (`(b ^ 128) - 128`, `l.sext`, `(b << 56) >> 56`) or masked-u7 (`b & m`, `0 <= m <= 127`) dot over unit-stride or
+  invariant-offset `u8-vec` loads becomes 16-wide `v.sdot` behind an explicit preheader trip-count guard (`tc <= 524,272`
+  bytes = `32,767` vector iterations, bounding every `i32` lane by `2,147,418,112 < 2^31` so `v.sdot` never wraps) with
+  `i64` horizontal reduction into `acc0` and scalar remainder fallback; longer trips and unproved patterns stay scalar.
 - **FP16 conversion maps**: `(l.f16.narrow (expr of l.f16.widen loads))` loops become the vector form, 8 lanes per
   step, with the scalar loop as remainder.
 - Writability, disjointness, sandbox and ACR rules are the existing ones of AIR 10.

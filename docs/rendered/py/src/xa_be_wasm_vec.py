@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -175,6 +175,15 @@ def xa_be_wasm_emit_vf16(ins, widen_p, fx, mc, acc):
     )
     return cons(xa_be_wasm_set(d, 123, fx, head(r)), tail(r))
 
+# True when reversed local-type list `lts` contains at least one `v128` (123) local.
+def xa_be_wasm_has_v128_local_p(lts):
+    if (lts is None):
+        return None
+    elif al_num_eq(head(lts), 123):
+        return True
+    else:
+        return xa_be_wasm_has_v128_local_p(tail(lts))
+
 # Push a signed byte dot's four pair sums from the selected half of both inputs.
 # local
 def xa_be_wasm_sdot_byte_half(a, b, extend, fx, mc, acc):
@@ -182,33 +191,52 @@ def xa_be_wasm_sdot_byte_half(a, b, extend, fx, mc, acc):
     rb = xa_be_wasm_op(b, 123, None, fx, tail(ra), xa_obj_wasm_simd(extend, head(ra)))
     return cons(xa_obj_wasm_simd(186, xa_obj_wasm_simd(extend, head(rb))), tail(rb))
 
-# Combine the selected pair sums across both halves; recompute the dots to avoid scratch locals.
+# True when any instruction in block `insts` is `v.sdot` (needs `tv0`/`tv1` v128 scratch locals).
 # local
-def xa_be_wasm_sdot_byte_shuffle(a, b, mask, fx, mc, acc):
-    lo = xa_be_wasm_sdot_byte_half(a, b, 135, fx, mc, acc)
-    hi = xa_be_wasm_sdot_byte_half(a, b, 136, fx, tail(lo), head(lo))
-    return cons(xa_obj_wasm_simd_bytes(13, mask, head(hi)), tail(hi))
+def xa_be_wasm_insts_has_sdot_p(insts, i, n):
+    if (i >= n):
+        return None
+    elif al_equal(str(xa_air_inst_op(xa_air_v_inst_at(insts, i))), "v.sdot"):
+        return True
+    else:
+        return xa_be_wasm_insts_has_sdot_p(insts, al_wrap((i + 1)), n)
 
-# Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition.
+# True when any block in `blks` contains a `v.sdot` instruction.
+def xa_be_wasm_fn_has_sdot_p(blks, bi, nb):
+    if (bi >= nb):
+        return None
+    else:
+        insts = xa_air_blk_insts(xa_air_v_blk_at(blks, bi))
+        if al_truthy(xa_be_wasm_insts_has_sdot_p(insts, 0, xa_air_v_ninsts(insts))):
+            return True
+        else:
+            return xa_be_wasm_fn_has_sdot_p(blks, al_wrap((bi + 1)), nb)
+
+# Combine cached low/high pair-sum locals (`tv0`, `tv1`) via an `i8x16.shuffle` mask.
+# local
+def xa_be_wasm_sdot_shuf_locals(tv0, tv1, mask, acc):
+    return xa_obj_wasm_simd_bytes(13, mask, xa_obj_wasm_local_get(tv1, xa_obj_wasm_local_get(tv0, acc)))
+
+# Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition; caches each i8 half once in tv0/tv1.
 def xa_be_wasm_emit_vsdot(ins, fx, mc, acc):
     args = xa_air_inst_args(ins)
     a = nth(1, args)
     b = nth(2, args)
     d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
     ety = head(xa_be_wasm_vinfo(xa_be_wasm_vop_ty(a, fx)))
-    r0 = xa_be_wasm_op(head(args), 123, None, fx, mc, acc)
-    r = (
-        xa_be_wasm_vpush2(a, b, 186, fx, tail(r0), head(r0))
-        if al_equal(ety, "i16")
-        else (
-            lambda ev:
-                (
-                    lambda od:
-                        cons(xa_obj_wasm_simd(174, head(od)), tail(od))
-                )(xa_be_wasm_sdot_byte_shuffle(a, b, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31], fx, tail(ev), head(ev)))
-        )(xa_be_wasm_sdot_byte_shuffle(a, b, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], fx, tail(r0), head(r0)))
-    )
-    return cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(174, head(r))), tail(r))
+    if al_equal(ety, "i16"):
+        r0 = xa_be_wasm_op(head(args), 123, None, fx, mc, acc)
+        r = xa_be_wasm_vpush2(a, b, 186, fx, tail(r0), head(r0))
+        return cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(174, head(r))), tail(r))
+    else:
+        tv0 = fx.get("tv0")
+        tv1 = fx.get("tv1")
+        lo = xa_be_wasm_sdot_byte_half(a, b, 135, fx, mc, acc)
+        hi = xa_be_wasm_sdot_byte_half(a, b, 136, fx, tail(lo), xa_obj_wasm_local_set(tv0, head(lo)))
+        r0 = xa_be_wasm_op(head(args), 123, None, fx, tail(hi), xa_obj_wasm_local_set(tv1, head(hi)))
+        ev = xa_be_wasm_sdot_shuf_locals(tv0, tv1, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], head(r0))
+        od = xa_be_wasm_sdot_shuf_locals(tv0, tv1, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31], ev)
+        return cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(174, xa_obj_wasm_simd(174, od))), tail(r0))
 
 # Lower one zero-argument AIR-L SIMD test body with the ordinary function encoder and memory-check stub.
 def xa_be_wasm_sdot_fixture_bytes(src):

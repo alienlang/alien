@@ -3040,8 +3040,10 @@ def xal_macho_obj_argv(comp_bin: str, tc_mode: str, in_flag: str, in_val: str, o
         else b3
     )
     lse = xal_a64_lse_dd_flag(tc_mode)
+    dp = xal_a64_dp_dd_flag(tc_mode)
     b5 = (append(b4, [lse]) if al_truthy(lse) else b4)
-    return append(b5, [in_flag, in_val])
+    b6 = (append(b5, [dp]) if al_truthy(dp) else b5)
+    return append(b6, [in_flag, in_val])
 
 # Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
 # local

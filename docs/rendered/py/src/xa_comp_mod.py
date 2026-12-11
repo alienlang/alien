@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 241 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 243 fns, 0 structs | 16 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -385,13 +385,16 @@ def xa_mt_opts_with_strict_c_abi(mo, strict_p):
             True
         ]
 
-# Construct `mt-opts` with optional AArch64 LSE override and CLI `--strict-c-abi` flag attached.
+# Construct `mt-opts` with optional AArch64 LSE/dotprod overrides and CLI `--strict-c-abi` flag attached.
 # !caps: (!io !try)
 def xa_mt_opts_mk_cli(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver, lse_mode):
-    return xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
-        xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
-        lse_mode
-    ), xa_ffi_cli_strict_c_abi_p())
+    return xa_be_a64_mt_opts_with_dotprod(
+        xa_mt_opts_with_strict_c_abi(xa_be_a64_mt_opts_with_lse(
+            xa_mt_opts_mk(tgt_desc, out_obj_p, lib_mode_p, lib_prefix, minos, sdk_ver),
+            lse_mode
+        ), xa_ffi_cli_strict_c_abi_p()),
+        xa_be_a64_cli_dotprod_p()
+    )
 
 # Return non-nil when `--strict-c-abi` is active on `mod` (`mt-opts` slot 7).
 def xa_cmod_strict_c_abi_p(mod):
@@ -742,8 +745,7 @@ def xa_init_preintern_qval(qv, slot, maxs, w, mod):
         low = string_downcase(str(qv))
         return [maxs, al_wrap((w + 1)), (mod if al_equal(low, "t") else tail(xa_cmod_intern_sym(low, mod)))]
     elif f64p(qv):
-        fs = f64_to_str(qv)
-        return [maxs, al_wrap((w + 2)), (mod if al_num_eq(al_len(fs), 0) else tail(xa_cmod_intern_str(fs, mod)))]
+        return [maxs, al_wrap((w + 2)), mod]
     elif (pairp(qv) is None):
         raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
     elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
@@ -896,7 +898,7 @@ def xa_init_emit_qval_dst(qv, dst, slot, qenv, acc):
             lbl = xa_init_qenv_lbl("xsym_", (al_at(qenv, 0)).get(low), al_at(qenv, 3))
             return cons([16, dst, lbl], acc)
     elif f64p(qv):
-        a1 = cons([9, "rt_b_f64"], xa_init_emit_str_buf(f64_to_str(qv), 7, qenv, acc))
+        a1 = cons([9, "rt_f64_box"], cons([79, 0, 0], cons([4, 0, xa_be_a64_f64_to_bits(qv)], acc)))
         if al_num_eq(dst, 0):
             return a1
         else:
@@ -1015,7 +1017,7 @@ def xa_init_stream_par_quotes(wquos, rquos, totw, slot, o2p, mod, vbase, sst):
         return xa_init_merge_qchunks(res_vec, 0, al_len(res_vec), vbase, head(sst), nth(1, sst), nth(2, sst))
 
 # Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
-# An f64 is rebuilt from its shortest decimal text by `rt_b_f64` (string in rdi), exactly like `xa-init-emit-qval-buf`.
+# An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
 def xa_init_build_qval(qv, ctx, mod):
     if (qv is None):
         return cons(ctx, xa_emit(mod, mov_ri(0, 7)))
@@ -1026,7 +1028,7 @@ def xa_init_build_qval(qv, ctx, mod):
     elif symbolp(qv):
         return cons(ctx, xa_cg_sym_lit(str(qv), mod))
     elif f64p(qv):
-        return cons(ctx, xa_emit(xa_cg_str_into(f64_to_str(qv), 7, mod), call("rt_b_f64")))
+        return cons(ctx, xa_emit(mod, mov_ri(0, xa_be_a64_f64_to_bits(qv)), movq_xr(0, 0), call("rt_f64_box")))
     elif (pairp(qv) is None):
         raise RuntimeError(("Unsupported quoted literal value: " + format_sexp(qv)))
     elif (symbolp(head(qv)) and al_equal(str(head(qv)), "__xa_vec_lit")):
@@ -1629,9 +1631,51 @@ def xa_emit_data_btbl(mod, acc):
 def xa_build_user_data(mod):
     return xa_build_user_data_opts(mod, None, True)
 
+# Emit static function name C-strings (`xen_*`) and closures (`xclo_*`) only for labels present in `live-m`.
+# local
+def xa_emit_data_fnclos_live(names, mod, live_m, acc):
+    if (names is None):
+        return acc
+    else:
+        fname = head(names)
+        frec = tail(xa_sb_get(fname, xa_cmod_xcmfuns(mod)))
+        fid = head(frec)
+        arity = nth(1, frec)
+        flbl = xa_fn_lbl_of(fid, fname, mod)
+        clbl = xa_clo_lbl_of(fid, fname, mod)
+        elbl = xa_obj_sym("xen_", fid, mod)
+        a1 = (xa_rt_data_cstr(elbl, fname, acc) if al_truthy(xa_sb_has_p(elbl, live_m)) else acc)
+        a2 = (xa_rt_data_bclo(clbl, flbl, arity, a1) if al_truthy(xa_sb_has_p(clbl, live_m)) else a1)
+        return xa_emit_data_fnclos_live(tail(names), mod, live_m, a2)
+
 # Select pooling only for native AOT finalization; code and labels have all been collected at this point.
 def xa_build_user_data_pooled(mod):
     return xa_build_user_data_opts(mod, True, True)
+
+# Pooled user data shaking dead `xa_exports_table`, `btbl`, `xen_*`, `xclo_*`, and `xa_prof_table` when unreferenced.
+def xa_build_user_data_shaken(mod, live_m):
+    if ((live_m is None) or al_truthy(xa_sb_has_p("xa_exports_table", live_m))):
+        return xa_build_user_data_opts(mod, True, True)
+    else:
+        rbigs = reverse(xa_cmod_xcmbigord(mod))
+        rsyms = reverse(xa_cmod_xcmsymord(mod))
+        d0 = xa_asm(None, label("xa_user_globals_start"))
+        d1 = xa_asm(d0, label("xa_const_globals_start"))
+        d2 = xa_emit_data_bigslots(rbigs, mod, d1)
+        d3 = xa_emit_data_quoslots(reverse(xa_cmod_xcmquos(mod)), mod, d2)
+        d4 = xa_emit_data_symslots(rsyms, mod, d3)
+        d4b = xa_asm(d4, label("xa_const_globals_end"))
+        d4c = xa_asm(d4b, label("xa_mut_globals_start"))
+        d4d = xa_emit_data_globs(reverse(xa_cmod_xcmglobord(mod)), mod, d4c)
+        d4e = xa_asm(d4d, label("xa_mut_globals_end"))
+        d5 = xa_asm(d4e, label("xa_user_globals_end"))
+        d6 = xa_emit_data_symstrs(rsyms, mod, d5)
+        d7 = xa_emit_data_bigstrs(rbigs, mod, d6)
+        d8 = xa_emit_data_strs(reverse(xa_cmod_xcmstrord(mod)), mod, d7)
+        d8b = xa_rev_prepend(xa_air_pool_raw_data(xa_cmod_xcmdata(mod)), d8)
+        d9 = xa_emit_data_fnclos_live(xa_cmod_xcmfunord(mod), mod, live_m, d8b)
+        d10 = (xa_emit_data_prof_table(mod, d9) if al_truthy(xa_sb_has_p("xa_prof_table", live_m)) else d9)
+        return reverse(d10)
 
 # Run either `-O2` or standard `-O1` IR peephole optimization on a function's instruction list.
 def xa_peephole_for_mod(insts, mod):

@@ -360,23 +360,32 @@ if (namedAudit.relaxedCount !== 0) {
   process.exit(1);
 }
 
-// Attribute SIMD128 opcodes specifically to the kernel inner loop `ml_mobile.kernels_q8/isum-i32-loop`.
+// Attribute SIMD128 opcodes to both `ml_mobile.kernels_q8/block-isum-loop` (v.sdot) and `isum-i32-loop`.
 let kernelSimdEntry = null;
 let kernelFnName = null;
+let u8SimdEntry = null;
+let u8FnName = null;
 for (const [idx, info] of namedAudit.perFunc.entries()) {
   const nm = namedAudit.funcNames.get(idx) || `fn_${idx}`;
   if (nm.includes('ml_mobile.kernels_q8/isum-i32-loop')) {
     kernelSimdEntry = info;
     kernelFnName = nm;
-    break;
+  } else if (nm.includes('ml_mobile.kernels_q8/block-isum-loop')) {
+    u8SimdEntry = info;
+    u8FnName = nm;
   }
 }
 if (!kernelSimdEntry || !(kernelSimdEntry.counts['i32x4.mul'] > 0) || !(kernelSimdEntry.counts['i32x4.add'] > 0)) {
   console.error('[FAIL] ml_mobile.kernels_q8/isum-i32-loop missing expected SIMD128 opcodes:', kernelSimdEntry);
   process.exit(1);
 }
+if (!u8SimdEntry || !(u8SimdEntry.counts['i32x4.dot_i16x8_s'] >= 2)) {
+  console.error('[FAIL] ml_mobile.kernels_q8/block-isum-loop missing expected i32x4.dot_i16x8_s opcodes:', u8SimdEntry);
+  process.exit(1);
+}
 const kSummary = Object.keys(kernelSimdEntry.counts).sort().map(k => `${k}=${kernelSimdEntry.counts[k]}`).join(' ');
-console.log(`[PASS] wasm32 SIMD128 per-function audit (${alienBytes.length} B stripped, ${namedBytes.length} B named): ${kernelFnName} total=${kernelSimdEntry.simd} relaxed=0 (${kSummary})`);
+const u8Summary = Object.keys(u8SimdEntry.counts).sort().map(k => `${k}=${u8SimdEntry.counts[k]}`).join(' ');
+console.log(`[PASS] wasm32 SIMD128 per-function audit (${alienBytes.length} B stripped, ${namedBytes.length} B named): ${u8FnName} total=${u8SimdEntry.simd} (${u8Summary}); ${kernelFnName} total=${kernelSimdEntry.simd} relaxed=0 (${kSummary})`);
 
 if (gapsPath && gapsPath !== '-') {
   const gapAudit = auditWasmSimd(fs.readFileSync(gapsPath));

@@ -1081,6 +1081,7 @@
     (v-uzp1-s4 (xa-be-a64-dproc2-word 1317017600 a1 a2 a3))
     (v-rev64-s4 (xa-be-a64-dproc2-word 1319110656 a1 a2 0))
     (v-addp-s4 (xa-be-a64-dproc2-word 1319156736 a1 a2 a3))
+    (v-sdot-s4 (xa-be-a64-dproc2-word 1317049344 a1 a2 a3))
     (v-umull-s2 (xa-be-a64-dproc2-word 782286848 a1 a2 a3))
     (v-smull-s2 (xa-be-a64-dproc2-word 245415936 a1 a2 a3))
     (v-smull-s4 (xa-be-a64-dproc2-word 241221632 a1 a2 a3))

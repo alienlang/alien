@@ -94,6 +94,7 @@ pub fn xac_compiler_modules() -> XacStrlist {
         "xa_air_opt_licm.aln",
         "xa_air_opt_loop.aln",
         "xa_air_opt_loop_vec.aln",
+        "xa_air_opt_loop_vec_u8.aln",
         "xa_air_opt_loop_slp.aln",
         "xa_air_opt_loop_bw.aln",
         "xa_air_opt_kb.aln",
@@ -267,6 +268,12 @@ pub fn xac_flag_for_key(opts: XacOpts, k: String) -> String {
         } else {
             "--a64-lse"
         }
+    } else if (k == "a64-dotprod") {
+        if (opts.get("a64-dotprod") == "off") {
+            "--no-a64-dotprod"
+        } else {
+            "--a64-dotprod"
+        }
     } else {
         concat("--", k)
     }
@@ -401,6 +408,8 @@ fn xac_check_only_conflict_err(opts: XacOpts) -> Val {
         "--check-only cannot be combined with --strict-c-abi"
     } else if (!opts.get("a64-lse").is_none()) {
         concat("--check-only cannot be combined with ", (if (opts.get("a64-lse") == "off") { "--no-a64-lse" } else { "--a64-lse" }))
+    } else if (!opts.get("a64-dotprod").is_none()) {
+        concat("--check-only cannot be combined with ", (if (opts.get("a64-dotprod") == "off") { "--no-a64-dotprod" } else { "--a64-dotprod" }))
     } else if (!opts.get("assemble").is_none()) {
         "--check-only cannot be combined with --assemble"
     } else {
@@ -1181,6 +1190,12 @@ pub fn xac_first_mt_flag(opts: XacOpts) -> Val {
         } else {
             "--a64-lse"
         }
+    } else if (!opts.get("a64-dotprod").is_none()) {
+        if (opts.get("a64-dotprod") == "off") {
+            "--no-a64-dotprod"
+        } else {
+            "--a64-dotprod"
+        }
     } else {
         None
     }
@@ -1301,6 +1316,11 @@ pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
         cons(
             "cli",
             concat((if (opts.get("a64-lse") == "off") { "--no-a64-lse" } else { "--a64-lse" }), " is only supported on AArch64 targets; got ", tgt)
+        )
+    } else if ((!opts.get("a64-dotprod").is_none()) && (!al_truthy(&(xac_any_a64_target_p(opts))))) {
+        cons(
+            "cli",
+            concat((if (opts.get("a64-dotprod") == "off") { "--no-a64-dotprod" } else { "--a64-dotprod" }), " is only supported on AArch64 targets; got ", tgt)
         )
     } else if ((!opts.get("emit-modulemap").is_none()) && opts.get("emit-header").is_none()) {
         cons("cli", "--emit-modulemap requires --emit-header <path>")

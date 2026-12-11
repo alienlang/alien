@@ -10,7 +10,7 @@ Its preemptive reduction scheduling, isolated per-actor heaps, and link/supervis
 
 Stock Alien keeps its default OS-thread actor runtime completely unchanged. Default builds (`build/alien` without `--acr`) never invoke ACR codegen or runtime lowering and pay **zero runtime overhead**.
 
-- **Compiler & runtime modules (`src/`, 20 of 200 `COMPILER_MODULES`):**
+- **Compiler & runtime modules (`src/`, 20 of 201 `COMPILER_MODULES`):**
   - Core & switching: `src/xa_acr_driver.aln`, `src/xa_acr_x64_switch.aln`, `src/xa_acr_a64_switch.aln`, `src/xa_acr_links.aln`, `src/xa_acr_pass.aln`, `src/xa_acr_compile.aln`, `src/xa_acr_compile_a64.aln`.
   - Runtime & parallelism: `src/xa_acr_runtime.aln`, `src/xa_acr_runtime_core.aln`, `src/xa_acr_runtime_sched.aln`, `src/xa_acr_dirty_io.aln`, `src/xa_acr_dirty_io_pool.aln`, [`src/xa_acr_par.aln`](../src/xa_acr_par.aln).
   - Reactor & `io_uring`: `src/xa_acr_reactor.aln`, `src/xa_acr_reactor_uring.aln`, `src/xa_acr_reactor_core.aln`, `src/xa_acr_reactor_net.aln`, `src/xa_acr_reactor_node.aln`, `src/xa_acr_reactor_tcp.aln`, `src/xa_acr_uring_pbuf.aln`.
@@ -37,7 +37,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
   - `tests/acr/` (`make test-acr`, `make test-acr-a64`, `tests/acr/run-acr-tests.aln`, `tests/acr/run-acr-a64-tests.aln`).
   - [`lib/acr_ref.aln`](../lib/acr_ref.aln): `(acr-make-ref)` (`!actors`) returns a positive process-local reference (`nil` on stock runtime; not unique across processes or restarts).
   - [`bench/acr/`](../bench/acr/): `make bench-acr` ([harness](../bench/acr/run_acr_bench.aln) vs [workloads](../bench/acr/acr_vs_stock.aln)), [6-language concurrency suite](../bench/acr/conc_bench/README.md), and [protocol and scale suite](../bench/acr/proto_bench/README.md) (HTTPS/PSK, gRPC, Raft, 500k live actors, HTTP/3 showcase).
-- **Actor-free fast-path delegation:** Standalone x86-64 `--file` builds delegate to stock compilation when [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile.aln#L2016) finds no actor, import, parallelism, socket, or blocking-I/O markers. AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
+- **Actor-free fast-path delegation:** Standalone x86-64 `--file` builds delegate to stock compilation when [`xac-acr-source-actor-free-p`](../tools/alien_cli/xa_cli_compile.aln#L2032) finds no actor, import, parallelism, socket, or blocking-I/O markers. AArch64, `--acr-coop`, `--acr-workers`, and `--no-actor-fastpath` bypass delegation.
 - **Verification of runtime routines:** ACR Alien-S v2 runtime routines lower via `xa-air-rt-lower-routines`, pass `xa-air-verify-mod-opts` (`privileged`), and link against tree-shaken stock routines without overriding stock templates.
 
 For TLS servers using `acr-tls-accept-fd-opts`, a nonnegative `timeout-ms` shares one deadline across handshake reads and server flight writes (negative `timeout-ms` uses a 10-second per-flight timeout). After a HelloRetryRequest, the server sends ServerHello (plus compatibility CCS if needed) followed by the sealed encrypted handshake flight in a second write.

@@ -3109,7 +3109,10 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod0a := xaCmodNew()
 	cflags := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCflagsWithTc(nil, noTc, strictTc) }; return nil }()
 	mod0b := func() any { if (alTruthy(o2) || alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{o2, nil, nil, cflags}) }; return mod0a }()
-	mod0 := xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP())
+	mod0 := xaBeA64CmodWithDotprod(
+		xaBeA64CmodWithLse(xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid)), xaBeA64CliLseP()),
+		xaBeA64CliDotprodP(),
+	)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
 	_ffi := xaFfiValidateMod(mod1a)
@@ -3212,7 +3215,10 @@ func xaCompileRtXaoA64Fmt(xao7P any) any {
 	rtPr := xaAirRtFullModAndLblMap("aarch64")
 	rtMod := alHead(rtPr)
 	rtFnLblMap := alTail(rtPr)
-	cmod0 := xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP())
+	cmod0 := xaBeA64CmodWithDotprod(
+		xaBeA64CmodWithLse(xaCmodUpd(xaCmodNew(), _objpfx, "_rt_"), xaBeA64CliLseP()),
+		xaBeA64CliDotprodP(),
+	)
 	rtRes := xaBeA64CompileModParOpts(rtMod, rtFnLblMap, cmod0, nil, true, nil, nil)
 	rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
 	rtIrs := nth(0, rtPl)

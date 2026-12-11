@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3672,7 +3672,7 @@ func xaAirOptLvFindI32SdParam(hps any, k int64, nl int64, lp any, iv any, fx any
 					} else if ((!(t0 == nil)) && (!(t1 == nil))) {
 						return []any{alSym("dot"), t0, t1, k, aval}
 					} else {
-						return nil
+						return xaAirOptLvMatchU8Mul(ma, k, aval, lp, iv, fx)
 					}
 				} else {
 					return nil
@@ -3868,6 +3868,18 @@ func xaAirOptLvI32SdBody(vbNm any, vhNm any, hvars any, evars any, xv any, msa a
 	return alCons(blk, alVecRef(alTail(in), 1))
 }
 
+// Adds an untagged `i64` horizontal sum `sm` into raw or tagged-fixnum accumulator `av`.
+func xaAirOptLvAddAcc(sm any, av any, aval any, ms any, fx any) any {
+	if alTruthy(aval) {
+		r8 := xaAirOptLoopEmit(ms, "lv_r8", "i64", "l.shl", []any{sm, []any{alSym("imm-i"), 3}}, fx)
+		ab := xaAirOptLoopEmit(alTail(r8), "lv_ab", "i64", "l.val.bits", []any{av}, fx)
+		ac := xaAirOptLoopEmit(alTail(ab), "lv_ac", "i64", "l.add", []any{alHead(ab), alHead(r8)}, fx)
+		return xaAirOptLoopEmit(alTail(ac), "lv_af", "val", "l.fix.word", []any{alHead(ac)}, fx)
+	} else {
+		return xaAirOptLoopEmit(ms, "lv_ac", "i64", "l.add", []any{av, sm}, fx)
+	}
+}
+
 // Builds the `v4i32` sum/dot horizontal reduction + overflow/range check exit block.
 func xaAirOptLvI32SdExit(veNm any, lp any, dps any, spec any, fx any, taken any) any {
 	vty := []any{alSym("vec"), "i32", 4}
@@ -3897,23 +3909,7 @@ func xaAirOptLvI32SdExit(veNm any, lp any, dps any, spec any, fx any, taken any)
 	sm := xaAirOptLvRed4I32([]any{alSym("var"), vaN}, "l.add", ms0, fx)
 	aidx := alVecRef(spec, 3)
 	av := nth(aidx, hvs)
-	comb := func() any {
-		if alTruthy(alVecRef(spec, 4)) {
-			r8 := xaAirOptLoopEmit(
-				alTail(sm),
-				"lv_r8",
-				"i64",
-				"l.shl",
-				[]any{alHead(sm), []any{alSym("imm-i"), 3}},
-				fx,
-			)
-			ab := xaAirOptLoopEmit(alTail(r8), "lv_ab", "i64", "l.val.bits", []any{av}, fx)
-			ac := xaAirOptLoopEmit(alTail(ab), "lv_ac", "i64", "l.add", []any{alHead(ab), alHead(r8)}, fx)
-			return xaAirOptLoopEmit(alTail(ac), "lv_af", "val", "l.fix.word", []any{alHead(ac)}, fx)
-		} else {
-			return xaAirOptLoopEmit(alTail(sm), "lv_ac", "i64", "l.add", []any{av, alHead(sm)}, fx)
-		}
-	}()
+	comb := xaAirOptLvAddAcc(alHead(sm), av, alVecRef(spec, 4), alTail(sm), fx)
 	remArgs := xaAirOptLvSetNth(hvs, aidx, alHead(comb), 0, nil)
 	oo := xaAirOptLvRed4I32([]any{alSym("var"), voN}, "l.or", alTail(comb), fx)
 	om := xaAirOptLoopEmit(
@@ -5743,7 +5739,14 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 				} else {
 					s4 := func() any { if alTruthy(closed) { return xaAirOptLvMatchI32Sumdot(lp, iv, fx) }; return nil }()
 					if (!(s4 == nil)) {
-						return xaAirOptLvEmitI32Sumdot(fn, fx, lp, iv, s4)
+						r4 := func() any { if alEq(alVecRef(s4, 0), alSym("u8sdot")) { return xaAirOptLvEmitU8Sdot(fn, fx, lp, iv, s4) }; return xaAirOptLvEmitI32Sumdot(fn, fx, lp, iv, s4) }()
+						if (!(r4 == nil)) {
+							return r4
+						} else if alTruthy(noMap) {
+							return nil
+						} else {
+							return xaAirOptLvSTry(fn, fx, lp, iv)
+						}
 					} else {
 						s5 := func() any { if alTruthy(closedTrap) { return xaAirOptLvMatchIntMm(lp, iv, fx) }; return nil }()
 						if (!(s5 == nil)) {

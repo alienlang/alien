@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 253 fns, 0 structs | 48 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 package alien
 
@@ -983,6 +983,17 @@ func xalCompilerBuildModeLse(mode string, lse string) string {
 		return alCat(mode, "+a64-lse")
 	} else if alEqual(lse, "off") {
 		return alCat(mode, "+no-a64-lse")
+	} else {
+		return mode
+	}
+}
+
+// Append `+a64-dotprod` or `+no-a64-dotprod` onto a compiler build mode when an AArch64 dotprod override is active.
+func xalCompilerBuildModeDp(mode string, dp string) string {
+	if alEqual(dp, "on") {
+		return alCat(mode, "+a64-dotprod")
+	} else if alEqual(dp, "off") {
+		return alCat(mode, "+no-a64-dotprod")
 	} else {
 		return mode
 	}

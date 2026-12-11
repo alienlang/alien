@@ -1569,8 +1569,8 @@ fn xa_air_rt_scan_qval_loop(stk: Val, flags: Val) -> Val {
 }
 
 /// Convert a quote-requirement bitmask `flags` into exact runtime initializer roots onto `acc`.
-/// Bit 1 records any float in quotes/data (`rt_b_f64` on x86-64, `rt_f64_box` on AArch64); bit 32 records a static
-/// IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal so `rt_b_vec` is never pruned away.
+/// Bit 1 records any float in quotes/data (`rt_f64_box` on both x86-64 and AArch64, or `rt_b_f64` when `f64-p` is
+/// explicitly requested); bit 32 records a static IEEE-754 float datum (`inf`/`nan`/hex); bit 64 records any vector literal.
 pub fn xa_air_rt_qflags_to_roots(flags: Val, f64_p: Val, acc: Val) -> Val {
     let a00 = (if (!((flags & 32) == 0)) { cons("rt_f64_box", acc) } else { acc });
     let a0 = if (!((flags & 1) == 0)) {
@@ -1862,7 +1862,7 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
             }
         } else if f64p(form) {
-            xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (if (target == "x86-64") { cons("rt_b_f64", acc) } else { acc }))
+            xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         } else if (!pairp(form)) {
             xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc)
         } else if (!al_truthy(&(xa_air_proper_list_p(form)))) {
@@ -1929,7 +1929,7 @@ pub fn xa_air_rt_raw_scan_body(stk: Val, target: Val, bclo_tbl: Val, acc: Val) -
                 let nm = xa_air_rt_lbl_str(nth(1, form));
                 xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (if stringp(nm) { cons(nm, acc_2) } else { acc_2 }))
             } else if (hd == "f") {
-                xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (if (target == "x86-64") { cons("rt_b_f64", acc_2) } else { acc_2 }))
+                xa_air_rt_raw_scan_body(rem, target, bclo_tbl, acc_2)
             } else if (hd == "trap") {
                 let kind = xa_air_rt_kw_str(nth(1, form));
                 xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons((if (kind == "user") { "rt_b_error" } else { xa_air_rt_trap_label(kind) }), acc_2))
