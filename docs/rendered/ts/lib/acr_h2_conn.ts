@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 77 fns, 16 structs | 27 effectful]
+// [Alien pure view (ts) | 89 fns, 16 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -249,18 +250,69 @@ export namespace acr_h2_conn {
     return 32n;
   }
 
-  /** Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon. */
+  /** Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names. */
+  // local
+  function lowerTcharP(c: bigint): boolean {
+    return (
+      (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
+      (
+        (al_bool((c >= 48n)) && al_bool((c <= 57n))) ||
+        (
+          al_bool((c === 45n)) ||
+          (
+            al_bool((c === 95n)) ||
+            (
+              al_bool((c === 46n)) ||
+              (
+                al_bool((c === 33n)) ||
+                (
+                  al_bool((c === 35n)) ||
+                  (
+                    al_bool((c === 36n)) ||
+                    (
+                      al_bool((c === 37n)) ||
+                      (
+                        al_bool((c === 38n)) ||
+                        (
+                          al_bool((c === 39n)) ||
+                          (
+                            al_bool((c === 42n)) ||
+                            (
+                              al_bool((c === 43n)) ||
+                              (
+                                al_bool((c === 94n)) ||
+                                (al_bool((c === 96n)) || (al_bool((c === 124n)) || al_bool((c === 126n))))
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  }
+
+  /** Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method). */
+  // local
+  function tokenByteP(c: bigint): boolean {
+    return (((c >= 65n) && (c <= 90n)) ? true : lowerTcharP(c));
+  }
+
+  /** Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1). */
   // local
   function hdrNameOkLoop(s: string, i: bigint, n: bigint): boolean {
     if ((i >= n)) {
       return true;
+    } else if (al_truthy(lowerTcharP(al_at(s, i)))) {
+      return hdrNameOkLoop(s, al_wrap((i + 1n)), n);
     } else {
-      const c = al_at(s, i);
-      if (((c <= 32n) || (c >= 127n) || ((c >= 65n) && (c <= 90n)) || (c === 58n))) {
-        return null;
-      } else {
-        return hdrNameOkLoop(s, al_wrap((i + 1n)), n);
-      }
+      return null;
     }
   }
 
@@ -277,19 +329,142 @@ export namespace acr_h2_conn {
     }
   }
 
-  /** Check field-value bytes from i for NUL, CR, or LF. */
+  /** Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only. */
   // local
   function hdrValueOkLoop(s: string, i: bigint, n: bigint): boolean {
     if ((i >= n)) {
       return true;
     } else {
       const c = al_at(s, i);
-      if (((c === 0n) || (c === 10n) || (c === 13n))) {
-        return null;
-      } else {
+      if (((c === 9n) || ((c >= 32n) && (c <= 126n)) || (c >= 128n))) {
         return hdrValueOkLoop(s, al_wrap((i + 1n)), n);
+      } else {
+        return null;
       }
     }
+  }
+
+  /** Return t when s[i..n) consists solely of RFC 9110 token bytes. */
+  // local
+  function tokenOkLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      return (al_truthy(tokenByteP(al_at(s, i))) ? tokenOkLoop(s, al_wrap((i + 1n)), n) : null);
+    }
+  }
+
+  /** Return t when s is a non-empty RFC 9110 token (for :method). */
+  // local
+  function tokenOk(s: string): boolean {
+    return ((al_len(s) > 0n) ? tokenOkLoop(s, 0n, al_len(s)) : null);
+  }
+
+  /** Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes. */
+  // local
+  function schemeTailOk(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const c = al_at(s, i);
+      if ((((c >= 65n) && (c <= 90n)) ||
+        ((c >= 97n) && (c <= 122n)) ||
+        ((c >= 48n) && (c <= 57n)) ||
+        (c === 43n) ||
+        (c === 45n) ||
+        (c === 46n))) {
+        return schemeTailOk(s, al_wrap((i + 1n)), n);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )). */
+  // local
+  function schemeOk(s: string): boolean {
+    const n = al_len(s);
+    return (
+      (n > 0n)
+        ? (
+          al_truthy((() => {
+            const c0 = al_at(s, 0n);
+            return (
+              (al_bool((c0 >= 65n)) && al_bool((c0 <= 90n))) ||
+              (al_bool((c0 >= 97n)) && al_bool((c0 <= 122n)))
+            );
+          })())
+            ? schemeTailOk(s, 1n, n)
+            : null
+        )
+        : null
+    );
+  }
+
+  /** Return t when s[i..n) contains no SP or HTAB bytes. */
+  // local
+  function noWsLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const c = al_at(s, i);
+      if (((c === 32n) || (c === 9n))) {
+        return null;
+      } else {
+        return noWsLoop(s, al_wrap((i + 1n)), n);
+      }
+    }
+  }
+
+  /** Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters. */
+  // local
+  function authorityLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const c = al_at(s, i);
+      if (((c === 32n) || (c === 9n) || (c === 64n) || (c === 47n) || (c === 63n) || (c === 35n))) {
+        return null;
+      } else {
+        return authorityLoop(s, al_wrap((i + 1n)), n);
+      }
+    }
+  }
+
+  /** Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value. */
+  // local
+  function authorityOk(s: string): boolean {
+    return ((al_len(s) > 0n) ? authorityLoop(s, 0n, al_len(s)) : null);
+  }
+
+  /** Case-insensitive ASCII byte equality over equal-length strings a and b from index i. */
+  // local
+  function asciiCiEqLoop(a: string, b: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else {
+      const ca = al_at(a, i);
+      const cb = al_at(b, i);
+      const la = (((ca >= 65n) && (ca <= 90n)) ? al_wrap((ca + 32n)) : ca);
+      const lb = (((cb >= 65n) && (cb <= 90n)) ? al_wrap((cb + 32n)) : cb);
+      if ((la === lb)) {
+        return asciiCiEqLoop(a, b, al_wrap((i + 1n)), n);
+      } else {
+        return null;
+      }
+    }
+  }
+
+  /** Return t when a and b match under ASCII case-insensitive equality. */
+  // local
+  function asciiCiEq(a: string, b: string): boolean {
+    return ((al_len(a) === al_len(b)) ? asciiCiEqLoop(a, b, 0n, al_len(a)) : null);
+  }
+
+  /** Return t when scheme is "http" or "https" (ASCII case-insensitive). */
+  // local
+  function httpSchemeP(scheme: string): boolean {
+    return al_or(asciiCiEq(scheme, "http"), () => asciiCiEq(scheme, "https"));
   }
 
   /** Return t for space or horizontal tab. */
@@ -298,7 +473,7 @@ export namespace acr_h2_conn {
     return (al_bool((c === 32n)) || al_bool((c === 9n)));
   }
 
-  /** Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace. */
+  /** Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace. */
   // local
   function hdrValueOk(v: string): boolean {
     const n = al_len(v);
@@ -378,17 +553,33 @@ export namespace acr_h2_conn {
     return h2parsedheadersWithErr(ph, detail);
   }
 
-  /** Record one request pseudo-header, rejecting unknown names (mode 0 only). */
+  /** Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only). */
   // local
   function phSetReqPseudo(ph: H2ParsedHeaders, k: string, v: string): H2ParsedHeaders {
     if (al_equal(k, ":method")) {
-      return h2parsedheadersWithMethod(ph, v);
+      if (al_truthy(tokenOk(v))) {
+        return h2parsedheadersWithMethod(ph, v);
+      } else {
+        return phFail(ph, "invalid :method");
+      }
     } else if (al_equal(k, ":path")) {
-      return h2parsedheadersWithPath(ph, v);
+      if (((al_len(v) > 0n) && al_truthy(noWsLoop(v, 0n, al_len(v))))) {
+        return h2parsedheadersWithPath(ph, v);
+      } else {
+        return phFail(ph, "invalid :path");
+      }
     } else if (al_equal(k, ":scheme")) {
-      return h2parsedheadersWithScheme(ph, v);
+      if (al_truthy(schemeOk(v))) {
+        return h2parsedheadersWithScheme(ph, v);
+      } else {
+        return phFail(ph, "invalid :scheme");
+      }
     } else if (al_equal(k, ":authority")) {
-      return h2parsedheadersWithAuthority(ph, v);
+      if (al_truthy(authorityOk(v))) {
+        return h2parsedheadersWithAuthority(ph, v);
+      } else {
+        return phFail(ph, "invalid :authority");
+      }
     } else {
       return phFail(ph, ("unknown request pseudo-header " + k));
     }
@@ -446,8 +637,18 @@ export namespace acr_h2_conn {
         }
       } else if (al_truthy(connSpecificHdrP(k))) {
         return phFail(ph, ("connection-specific header " + k));
-      } else if ((al_equal(k, "te") && (!(al_equal(v, "trailers"))))) {
-        return phFail(ph, "TE other than trailers");
+      } else if (al_equal(k, "te")) {
+        if (((!(al_equal(v, "trailers"))) || frags.has("te"))) {
+          return phFail(ph, "TE other than single trailers");
+        } else {
+          return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v));
+        }
+      } else if (((mode === 0n) && al_equal(k, "host"))) {
+        if ((frags.has("host") || (!al_truthy(authorityOk(v))))) {
+          return phFail(ph, "duplicate or invalid host header");
+        } else {
+          return parseHdrLoop(rest, mode, true, seen, ph, hdrFragAdd(frags, k, v));
+        }
       } else if (al_equal(k, "content-length")) {
         return parseHdrLoop(rest, mode, true, seen, phAddClen(ph, v), frags);
       } else {
@@ -456,13 +657,15 @@ export namespace acr_h2_conn {
     }
   }
 
-  /**
-   * Apply the required pseudo-header rules once all fields of a block were validated, joining any
-   * repeated field exactly once.
-   */
+  /** Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed. */
   // local
   function finishParsedHeaders(ph: H2ParsedHeaders, mode: bigint, seen: ReadonlyMap<string, boolean>): H2ParsedHeaders {
     const method = h2parsedheadersMethod(ph);
+    const path = h2parsedheadersPath(ph);
+    const scheme = h2parsedheadersScheme(ph);
+    const auth = h2parsedheadersAuthority(ph);
+    const hdrs = h2parsedheadersHeaders(ph);
+    const hostV = (hdrs.has("host") ? (hdrs.get("host") ?? null) : "");
     if ((mode === 1n)) {
       if ((h2parsedheadersStatus(ph) < 100n)) {
         return phFail(ph, "missing or invalid :status");
@@ -473,16 +676,21 @@ export namespace acr_h2_conn {
       return ph;
     } else if (((!seen.has(":method")) || (al_len(method) === 0n))) {
       return phFail(ph, "missing :method");
+    } else if ((seen.has(":authority") && hdrs.has("host") && (!(al_truthy(asciiCiEq(auth, hostV)))))) {
+      return phFail(ph, "conflicting :authority and host");
     } else if (al_equal(method, "CONNECT")) {
-      if ((seen.has(":scheme") || seen.has(":path") || (al_len(h2parsedheadersAuthority(ph)) === 0n))) {
+      if ((seen.has(":scheme") || seen.has(":path") || (al_len(auth) === 0n))) {
         return phFail(ph, "malformed CONNECT request");
       } else {
         return ph;
       }
     } else if (((!seen.has(":scheme")) || (!seen.has(":path")))) {
       return phFail(ph, "missing :scheme or :path");
-    } else if (((al_len(h2parsedheadersPath(ph)) === 0n) || (al_len(h2parsedheadersScheme(ph)) === 0n))) {
+    } else if (((al_len(path) === 0n) || (al_len(scheme) === 0n))) {
       return phFail(ph, "empty :path or :scheme");
+    } else if ((al_truthy(httpSchemeP(scheme)) &&
+      (!((al_at(path, 0n) === 47n) || (al_equal(method, "OPTIONS") && al_equal(path, "*")))))) {
+      return phFail(ph, "invalid :path form for http/https");
     } else {
       return ph;
     }
@@ -1294,11 +1502,11 @@ export namespace acr_h2_conn {
   /** @caps !actors */
   export function srvSendResp(writer: Pid<H2WriterCmd>, sid: bigint, status: bigint, headers: ReadonlyMap<string, string>, body: string): boolean {
     {
-      const __xar_t18_tmp454 = respEarlyHintsInfo(status, headers);
-      if ((__xar_t18_tmp454 === null)) {
+      const __xar_t18_tmp475 = respEarlyHintsInfo(status, headers);
+      if ((__xar_t18_tmp475 === null)) {
         null;
       } else {
-        const info = __xar_t18_tmp454;
+        const info = __xar_t18_tmp475;
         send(writer, H2WSendInfo(sid, info));
       }
     }

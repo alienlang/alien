@@ -786,7 +786,7 @@ function xaObjCoffQsRoutinesIr() {
  * and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
  */
 function xaObjCoffInitProgramIrQs(cmod, topFn, tcR15P) {
-  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  const qmod0 = cons(null, cons(null, tail(tail(cmod))));
   const sq = (al_truthy(xaCmodSandboxP(qmod0)) ? null : xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), null));
   if ((sq === null)) {
     const ipr = xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P);

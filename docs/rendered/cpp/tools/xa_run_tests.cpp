@@ -3858,7 +3858,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
 /// Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 // local
 [[nodiscard]] AlVal xrt_wave1_core_jobs(auto repo, auto need_cd, auto wd, auto self_exe, auto script_path, auto env_s, auto env_m5b) {
-  return al_append(xrt_wave1_dwarf_jobs(repo, need_cd, env_s), al_list(
+  (void)(al_append(xrt_wave1_dwarf_jobs(repo, need_cd, env_s), al_list(
     xrt_cmd_job(
       "alien-runner summary-selftest",
       "",
@@ -4613,56 +4613,74 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
         xrt_aln_script(repo, "tests/compiler/p4_modcache_macho_test.aln", nullptr),
         env_s,
       }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "p5-diag-macro-link",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "p5t4",
-        xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "o2-licm-loopsroa-soundness",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "o2licmsroa",
-        xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "o2-gvn-shl3-gcd-opt",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "o2gvnshl3",
-        xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nullptr),
-        env_s,
-      }
-    ),
-    xrt_mk_job(
-      al_sym("temp-cmd"),
-      "x64-uarch-codegen",
-      "",
-      std::vector<AlVal>{
-        repo,
-        need_cd,
-        "x64uarch",
-        xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nullptr),
-        env_s,
-      }
     )
-  ));
+  )));
+  return def_(
+    xrt_wave1_core_tail_jobs,
+    repo(need_cd, env_s),
+    al_list(
+      xrt_mk_job(
+        al_sym("temp-cmd"),
+        "p5-diag-macro-link",
+        "",
+        std::vector<AlVal>{
+          repo,
+          need_cd,
+          "p5t4",
+          xrt_aln_script(repo, "tests/compiler/p5_diag_macro_link_test.aln", nullptr),
+          env_s,
+        }
+      ),
+      xrt_mk_job(
+        al_sym("temp-cmd"),
+        "p6-warn-zero-waiver-xao-dbg",
+        "",
+        std::vector<AlVal>{
+          repo,
+          need_cd,
+          "p6t4",
+          xrt_aln_script(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nullptr),
+          env_s,
+        }
+      ),
+      xrt_mk_job(
+        al_sym("temp-cmd"),
+        "o2-licm-loopsroa-soundness",
+        "",
+        std::vector<AlVal>{
+          repo,
+          need_cd,
+          "o2licmsroa",
+          xrt_aln_script(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nullptr),
+          env_s,
+        }
+      ),
+      xrt_mk_job(
+        al_sym("temp-cmd"),
+        "o2-gvn-shl3-gcd-opt",
+        "",
+        std::vector<AlVal>{
+          repo,
+          need_cd,
+          "o2gvnshl3",
+          xrt_aln_script(repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nullptr),
+          env_s,
+        }
+      ),
+      xrt_mk_job(
+        al_sym("temp-cmd"),
+        "x64-uarch-codegen",
+        "",
+        std::vector<AlVal>{
+          repo,
+          need_cd,
+          "x64uarch",
+          xrt_aln_script(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nullptr),
+          env_s,
+        }
+      )
+    )
+  );
 }
 
 /// Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
@@ -4855,7 +4873,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     al_cons("FULL_A64_COMPILER", al_get(cfg, "full-a64"))
   );
   const auto fmt_files = xrt_fmt_check_files(repo);
-  return al_append(xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b), al_append(xrt_lib_cmd_jobs(repo, env_s, wd, exp_manifest::xrt_wave1_lib_jobs(), {}), xrt_wave1_tool_jobs(
+  return al_append(xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b), al_append(xrt_wave1_core_tail_jobs(repo, need_cd, env_s), al_append(xrt_lib_cmd_jobs(repo, env_s, wd, exp_manifest::xrt_wave1_lib_jobs(), {}), xrt_wave1_tool_jobs(
     cfg,
     repo,
     need_cd,
@@ -4865,7 +4883,7 @@ using XrtCfg = std::unordered_map<std::string, AlVal>;
     env_s,
     irv_log,
     fmt_files
-  )));
+  ))));
 }
 
 /// Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 202 fns, 0 structs | 84 effectful]
+// [Alien pure view (rust) | 204 fns, 0 structs | 85 effectful]
 // effects: sys-exec=15
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -61,6 +61,8 @@ fn xac_emit_build_ok_sized(opts: XacOpts, bin_path: String, backend: String, err
         } else {
             ""
         };
+        let wjson = opts.get("warn-json");
+        let warn_fld = (if stringp(wjson) { concat(",\"warnings\":", wjson) } else { "" });
         print(
             bytes_concat(
                 vec![
@@ -71,6 +73,7 @@ fn xac_emit_build_ok_sized(opts: XacOpts, bin_path: String, backend: String, err
                     ",\"backend\":",
                     xac_json_str(backend),
                     tgt_json,
+                    warn_fld,
                     ",\"ms\":",
                     ms,
                     "}"
@@ -780,6 +783,16 @@ pub fn xac_emit_build_fail(opts: XacOpts, out: String, err: String, rc: i64, fal
     }
 }
 
+/// Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list.
+// local
+fn xac_push_debug_prefix_maps(maps: XacStrlist, rev: XacStrlist) -> XacStrlist {
+    if maps.is_none() {
+        rev
+    } else {
+        xac_push_debug_prefix_maps(tail(maps), cons(head(maps), cons("--debug-prefix-map", rev)))
+    }
+}
+
 /// Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
 // !caps: (!io !fs !exec !try)
 pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path: String, t0: i64, emit_ok: bool) -> i64 {
@@ -865,7 +878,10 @@ pub fn xac_build_xao(opts: XacOpts, compiler: String, self_dir: String, bin_path
                             let lse_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_lse_flag(opts) } else { None });
                             let dp_f = (if al_truthy(&(xac_a64_target_p(opts))) { xac_a64_dotprod_flag(opts) } else { None });
                             let r9 = (if lse_f.is_none() { r8 } else { cons(lse_f, r8) });
-                            let cmd = reverse((if dp_f.is_none() { r9 } else { cons(dp_f, r9) }));
+                            let r9b = (if dp_f.is_none() { r9 } else { cons(dp_f, r9) });
+                            let r10 = xac_push_opt_flag(r9b, "-g", opts.get("debug-info"));
+                            let r11 = xac_push_debug_prefix_maps(reverse(opts.get("debug-prefix-map-rev")), r10);
+                            let cmd = reverse(r11);
                             let ex = sys_exec(cmd, "");
                             let rc = nth(0, ex);
                             let out = nth(1, ex);
@@ -1021,8 +1037,10 @@ pub fn xac_debug_info_err(opts: XacOpts) -> Val {
     } else if (al_truthy(&(xac_windows_target_p(opts))) &&
         ((!opts.get("link-exe").is_none()) || (!opts.get("link-shared").is_none()))) {
         concat("-g is not supported with ", (if (!opts.get("link-shared").is_none()) { "--link-shared" } else { "--link-exe" }), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)")
-    } else if (al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) {
-        "-g is not supported with --xao-cache or --auto-xao yet"
+    } else if ((al_truthy(&(opts.get("xao-cache"))) || al_truthy(&(opts.get("auto-xao")))) &&
+        al_truthy(&(xac_non_x64_target_p(opts))) &&
+        (!al_truthy(&(xac_a64_target_p(opts))))) {
+        "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)"
     } else {
         None
     }
@@ -4171,6 +4189,42 @@ pub fn xac_validate_obj_outputs(opts: XacOpts, compiler: String) -> Val {
     }
 }
 
+/// Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`.
+// local
+// !caps: (!io !fs !exec !try)
+fn xac_run_static_warnings(opts: XacOpts, file_p: String, t0: i64) -> XacResult<Val> {
+    let mask = al_map_get_or(opts, "warn-mask", 0);
+    if (mask == 0) {
+        cons(true, opts)
+    } else {
+        let rd = xa_try(
+            (|| {
+                read_file(file_p)
+            })
+        );
+        let src = (if (al_eq(al_at(rd, 0), sym("ok")) && stringp(al_at(rd, 1))) { al_at(rd, 1) } else { "" });
+        let ws = xac_warn_analyze_src(src, mask);
+        let wjson = xac_warn_json_array(file_p, ws, None);
+        if ws.is_none() {
+            cons(true, (if al_truthy(&(opts.get("json"))) { map_put(opts, "warn-json", "[]") } else { opts }))
+        } else if al_truthy(&(opts.get("warn-error"))) {
+            if al_truthy(&(opts.get("json"))) {
+                let ms = xac_format_ms((sys_time_ns() - t0));
+                print(concat("{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":", wjson, ",\"ms\":", ms, "}"));
+            } else {
+                xac_write_stderr(xac_warn_format_text(file_p, src, ws, xac_diag_plain_p(opts), None));
+                xac_write_stderr("xa_cli: error: warnings treated as errors (-Werror)\n");
+            }
+            cons(None, 1)
+        } else {
+            if (!al_truthy(&(opts.get("json")))) {
+                xac_write_stderr(xac_warn_format_text(file_p, src, ws, xac_diag_plain_p(opts), None));
+            }
+            cons(true, (if al_truthy(&(opts.get("json"))) { map_put(opts, "warn-json", wjson) } else { opts }))
+        }
+    }
+}
+
 /// Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 // local
 // !caps: (!io !fs !net !exec !try)
@@ -4232,7 +4286,12 @@ fn xac_do_compile_st(opts: XacOpts, self_dir: String, t0: i64, cached_file_st: V
                         } else if al_truthy(&(xac_build_output_alias_with_st_p(opts, binary, compiler, comp_st, file_st))) {
                             xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0)
                         } else if al_truthy(&(file_p)) {
-                            xac_do_compile_file_ex(opts, file_p, compiler, self_dir, t0, true)
+                            let wr = xac_run_static_warnings(opts, file_p, t0);
+                            if al_truthy(&(head(wr))) {
+                                xac_do_compile_file_ex(tail(wr), file_p, compiler, self_dir, t0, true)
+                            } else {
+                                tail(wr)
+                            }
                         } else {
                             xac_do_compile_with(opts, compiler, self_dir, t0)
                         }

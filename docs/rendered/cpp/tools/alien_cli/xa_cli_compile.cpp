@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 202 fns, 0 structs | 84 effectful]
+// [Alien pure view (cpp) | 204 fns, 0 structs | 85 effectful]
 // effects: sys-exec=15
 
 #include <any>
@@ -595,6 +595,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     const auto sz = al_if((known_sz >= int64_t{0}), [&]() { return known_sz; }, [&]() { return xac_file_size(bin_path); });
     const auto ms = xac_format_ms((t1 - t0));
     const auto tgt_json = al_if(al_truthy(xac_non_x64_target_p(opts)), [&]() { return al_cat(",\"target\":", xac_json_str(al_get(opts, "target"))); }, [&]() { return ""; });
+    const auto wjson = al_get(opts, "warn-json");
+    const auto warn_fld = al_if(al_is_str(wjson), [&]() { return al_cat(",\"warnings\":", wjson); }, [&]() { return ""; });
     return al_print(al_bytes_concat(al_list(
       "{\"ok\":true,\"stage\":\"compile\",\"bin\":",
       xac_json_str(bin_path),
@@ -603,6 +605,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       ",\"backend\":",
       xac_json_str(backend),
       tgt_json,
+      warn_fld,
       ",\"ms\":",
       ms,
       "}"
@@ -1396,6 +1399,19 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Push repeatable `--debug-prefix-map <val>` flags onto a reversed argv list.
+// local
+[[nodiscard]] XacStrlist xac_push_debug_prefix_maps(XacStrlist maps, XacStrlist rev) {
+  if (al_is_null(maps)) {
+    return rev;
+  } else {
+    return xac_push_debug_prefix_maps(
+      al_tail(maps),
+      al_cons(al_head(maps), al_cons("--debug-prefix-map", rev))
+    );
+  }
+}
+
 /// Compile and link via the incremental XAO linker (alien-link), generating a temp manifest for single/bundled files.
 // effects: (!io !fs !exec !try)
 [[nodiscard]] int64_t xac_build_xao(XacOpts opts, std::string compiler, std::string self_dir, std::string bin_path, int64_t t0, bool emit_ok) {
@@ -1477,7 +1493,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               const auto lse_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_lse_flag(opts); }, [&]() { return nullptr; });
               const auto dp_f = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_a64_dotprod_flag(opts); }, [&]() { return nullptr; });
               const auto r9 = al_if(al_is_null(lse_f), [&]() { return r8; }, [&]() { return al_cons(lse_f, r8); });
-              const auto cmd = al_reverse(al_if(al_is_null(dp_f), [&]() { return r9; }, [&]() { return al_cons(dp_f, r9); }));
+              const auto r9b = al_if(al_is_null(dp_f), [&]() { return r9; }, [&]() { return al_cons(dp_f, r9); });
+              const auto r10 = xac_push_opt_flag(r9b, "-g", al_get(opts, "debug-info"));
+              const auto r11 = xac_push_debug_prefix_maps(al_reverse(al_get(opts, "debug-prefix-map-rev")), r10);
+              const auto cmd = al_reverse(r11);
               const auto ex = al_sys_exec(cmd, "");
               const auto rc = al_nth(int64_t{0}, ex);
               const auto out = al_nth(int64_t{1}, ex);
@@ -1624,8 +1643,10 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   } else if (al_truthy(xac_windows_target_p(opts)) &&
     ((!(al_is_null(al_get(opts, "link-exe")))) || (!(al_is_null(al_get(opts, "link-shared")))))) {
     return al_cat("-g is not supported with ", ((!(al_is_null(al_get(opts, "link-shared")))) ? "--link-shared" : "--link-exe"), " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
-  } else if (al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) {
-    return "-g is not supported with --xao-cache or --auto-xao yet";
+  } else if ((al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) &&
+    al_truthy(xac_non_x64_target_p(opts)) &&
+    (!al_truthy(xac_a64_target_p(opts)))) {
+    return "-g with --xao-cache or --auto-xao is only supported on Linux ELF64 targets (x86-64-linux, aarch64-linux)";
   } else {
     return nullptr;
   }
@@ -4941,6 +4962,40 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Run opt-in static warnings (`--warn=...`) on `file-p`, emitting stderr/JSON output and failing under `-Werror`.
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] XacResult<AlVal> xac_run_static_warnings(XacOpts opts, std::string file_p, int64_t t0) {
+  const auto mask = al_map_get_or(opts, "warn-mask", int64_t{0});
+  if (mask == int64_t{0}) {
+    return al_cons(true, opts);
+  } else {
+    const auto rd = al_try([=]() -> AlVal {
+      return al_read_file(file_p);
+    });
+    const auto src = al_if((al_eq(al_at_c<0>(rd), al_sym("ok")) && al_is_str(al_at_c<1>(rd))), [&]() { return al_at_c<1>(rd); }, [&]() { return ""; });
+    const auto ws = xac_warn_analyze_src(src, mask);
+    const auto wjson = xac_warn_json_array(file_p, ws, nullptr);
+    if (al_is_null(ws)) {
+      return al_cons(true, al_if(al_truthy(al_get(opts, "json")), [&]() { return al_put(opts, "warn-json", "[]"); }, [&]() { return opts; }));
+    } else if (al_truthy(al_get(opts, "warn-error"))) {
+      if (al_truthy(al_get(opts, "json"))) {
+        const auto ms = xac_format_ms((al_sys_time_ns() - t0));
+        (void)(al_print(al_cat("{\"ok\":false,\"stage\":\"compile\",\"error\":\"warnings treated as errors (-Werror)\",\"warnings\":", wjson, ",\"ms\":", ms, "}")));
+      } else {
+        (void)(xac_write_stderr(xac_warn_format_text(file_p, src, ws, xac_diag_plain_p(opts), nullptr)));
+        (void)(xac_write_stderr("xa_cli: error: warnings treated as errors (-Werror)\n"));
+      }
+      return al_cons(nullptr, int64_t{1});
+    } else {
+      if (!(al_truthy(al_get(opts, "json")))) {
+        (void)(xac_write_stderr(xac_warn_format_text(file_p, src, ws, xac_diag_plain_p(opts), nullptr)));
+      }
+      return al_cons(true, al_if(al_truthy(al_get(opts, "json")), [&]() { return al_put(opts, "warn-json", wjson); }, [&]() { return opts; }));
+    }
+  }
+}
+
 /// Top-level compile mode dispatcher with optional precomputed sys-stat tuple for --file.
 // local
 // effects: (!io !fs !net !exec !try)
@@ -5000,7 +5055,12 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
             } else if (xac_build_output_alias_with_st_p(opts, binary, compiler, comp_st, file_st)) {
               return xac_err_opts(opts, "compile", "output aliases a compiler input", int64_t{1}, t0);
             } else if (al_truthy(file_p)) {
-              return xac_do_compile_file_ex(opts, file_p, compiler, self_dir, t0, true);
+              const auto wr = xac_run_static_warnings(opts, file_p, t0);
+              if (al_truthy(al_head(wr))) {
+                return xac_do_compile_file_ex(al_tail(wr), file_p, compiler, self_dir, t0, true);
+              } else {
+                return al_tail(wr);
+              }
             } else {
               return xac_do_compile_with(opts, compiler, self_dir, t0);
             }

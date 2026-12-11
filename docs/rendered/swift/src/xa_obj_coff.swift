@@ -722,7 +722,7 @@ func xaObjCoffQsRoutinesIr() -> Any? {
 /// Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 /// and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 func xaObjCoffInitProgramIrQs(_ cmod: Any?, _ topFn: Any?, _ tcR15P: Any?) -> Any? {
-    let qmod0 = xaCmodUpd(cmod, _code, nil, _cold, nil)
+    let qmod0 = (nil, (nil, cmod.1.1))
     let sq = (xaCmodSandboxP(qmod0) != nil ? nil : xaQsStaticQuos(reverse(xaCmodXcmquos(qmod0)), nil))
     if sq == nil {
         let ipr = xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P)

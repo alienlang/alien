@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 16 structs | 27 effectful]
+% [Alien pure view (erlang) | 89 fns, 16 structs | 27 effectful]
 -module(acr_h2_conn).
 -export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4, srv_send_resp/5]).
 
@@ -211,18 +211,48 @@ readframeres_with_rest(Rec, Val) -> Rec#readframeres{rest = Val}.
 reader_refill() ->
     32.
 
-%% Check field-name bytes from i: no control/space/DEL/non-ASCII, uppercase, or colon.
+%% Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+% local
+% -spec lower_tchar_p(integer()) -> boolean().
+lower_tchar_p(C) ->
+    (((C >= 97) andalso (C =< 122)) orelse
+        ((C >= 48) andalso (C =< 57)) orelse
+        (C =:= 45) orelse
+        (C =:= 95) orelse
+        (C =:= 46) orelse
+        (C =:= 33) orelse
+        (C =:= 35) orelse
+        (C =:= 36) orelse
+        (C =:= 37) orelse
+        (C =:= 38) orelse
+        (C =:= 39) orelse
+        (C =:= 42) orelse
+        (C =:= 43) orelse
+        (C =:= 94) orelse
+        (C =:= 96) orelse
+        (C =:= 124) orelse
+        (C =:= 126)).
+
+%% Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
+% local
+% -spec token_byte_p(integer()) -> boolean().
+token_byte_p(C) ->
+    case ((C >= 65) andalso (C =< 90)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            lower_tchar_p(C)
+    end.
+
+%% Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
 % local
 % -spec hdr_name_ok_loop(string(), integer(), integer()) -> boolean().
 hdr_name_ok_loop(S, I, N) ->
     case (I >= N) of
         true -> true;
-        false ->
-            C = al_at(S, I),
-            case ((C =< 32) orelse (C >= 127) orelse ((C >= 65) andalso (C =< 90)) orelse (C =:= 58)) of
-                true -> nil;
-                false -> hdr_name_ok_loop(S, al_wrap((I + 1)), N)
-            end
+        false -> case al_truthy(lower_tchar_p(al_at(S, I))) of
+            true -> hdr_name_ok_loop(S, al_wrap((I + 1)), N);
+            false -> nil
+        end
     end.
 
 %% Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
@@ -238,7 +268,7 @@ hdr_name_ok(Name) ->
         end
     end.
 
-%% Check field-value bytes from i for NUL, CR, or LF.
+%% Check field-value bytes from i: HTAB (9), visible ASCII (32..126), or obs-text (>= 128) only.
 % local
 % -spec hdr_value_ok_loop(string(), integer(), integer()) -> boolean().
 hdr_value_ok_loop(S, I, N) ->
@@ -246,10 +276,145 @@ hdr_value_ok_loop(S, I, N) ->
         true -> true;
         false ->
             C = al_at(S, I),
-            case ((C =:= 0) orelse (C =:= 10) orelse (C =:= 13)) of
-                true -> nil;
-                false -> hdr_value_ok_loop(S, al_wrap((I + 1)), N)
+            case ((C =:= 9) orelse ((C >= 32) andalso (C =< 126)) orelse (C >= 128)) of
+                true -> hdr_value_ok_loop(S, al_wrap((I + 1)), N);
+                false -> nil
             end
+    end.
+
+%% Return t when s[i..n) consists solely of RFC 9110 token bytes.
+% local
+% -spec token_ok_loop(string(), integer(), integer()) -> boolean().
+token_ok_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            case al_truthy(token_byte_p(al_at(S, I))) of
+                true ->
+                    token_ok_loop(S, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Return t when s is a non-empty RFC 9110 token (for :method).
+% local
+% -spec token_ok(string()) -> boolean().
+token_ok(S) ->
+    case (al_len(S) > 0) of true -> token_ok_loop(S, 0, al_len(S)); false -> nil end.
+
+%% Return t when s[i..n) holds valid RFC 3986 scheme continuation bytes.
+% local
+% -spec scheme_tail_ok(string(), integer(), integer()) -> boolean().
+scheme_tail_ok(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case (((C >= 65) andalso (C =< 90)) orelse
+                ((C >= 97) andalso (C =< 122)) orelse
+                ((C >= 48) andalso (C =< 57)) orelse
+                (C =:= 43) orelse
+                (C =:= 45) orelse
+                (C =:= 46)) of
+                true -> scheme_tail_ok(S, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Return t when s is a valid RFC 3986 scheme (ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )).
+% local
+% -spec scheme_ok(string()) -> boolean().
+scheme_ok(S) ->
+    N = al_len(S),
+    case (N > 0) of
+        true ->
+            case al_truthy(begin
+                C0 = al_at(S, 0),
+                (((C0 >= 65) andalso (C0 =< 90)) orelse ((C0 >= 97) andalso (C0 =< 122)))
+            end) of
+                true ->
+                    scheme_tail_ok(S, 1, N);
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Return t when s[i..n) contains no SP or HTAB bytes.
+% local
+% -spec no_ws_loop(string(), integer(), integer()) -> boolean().
+no_ws_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 32) orelse (C =:= 9)) of
+                true -> nil;
+                false -> no_ws_loop(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Return t when s[i..n) contains no whitespace, userinfo '@', or path/query/fragment delimiters.
+% local
+% -spec authority_loop(string(), integer(), integer()) -> boolean().
+authority_loop(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            C = al_at(S, I),
+            case ((C =:= 32) orelse
+                (C =:= 9) orelse
+                (C =:= 64) orelse
+                (C =:= 47) orelse
+                (C =:= 63) orelse
+                (C =:= 35)) of
+                true -> nil;
+                false -> authority_loop(S, al_wrap((I + 1)), N)
+            end
+    end.
+
+%% Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value.
+% local
+% -spec authority_ok(string()) -> boolean().
+authority_ok(S) ->
+    case (al_len(S) > 0) of true -> authority_loop(S, 0, al_len(S)); false -> nil end.
+
+%% Case-insensitive ASCII byte equality over equal-length strings a and b from index i.
+% local
+% -spec ascii_ci_eq_loop(string(), string(), integer(), integer()) -> boolean().
+ascii_ci_eq_loop(A, B, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Ca = al_at(A, I),
+            Cb = al_at(B, I),
+            La = case ((Ca >= 65) andalso (Ca =< 90)) of
+                true -> al_wrap((Ca + 32));
+                false -> Ca
+            end,
+            Lb = case ((Cb >= 65) andalso (Cb =< 90)) of
+                true -> al_wrap((Cb + 32));
+                false -> Cb
+            end,
+            case (La =:= Lb) of
+                true -> ascii_ci_eq_loop(A, B, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Return t when a and b match under ASCII case-insensitive equality.
+% local
+% -spec ascii_ci_eq(string(), string()) -> boolean().
+ascii_ci_eq(A, B) ->
+    case (al_len(A) =:= al_len(B)) of true -> ascii_ci_eq_loop(A, B, 0, al_len(A)); false -> nil end.
+
+%% Return t when scheme is "http" or "https" (ASCII case-insensitive).
+% local
+% -spec http_scheme_p(string()) -> boolean().
+http_scheme_p(Scheme) ->
+    case ascii_ci_eq(Scheme, "http") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ascii_ci_eq(Scheme, "https")
     end.
 
 %% Return t for space or horizontal tab.
@@ -258,7 +423,7 @@ hdr_value_ok_loop(S, I, N) ->
 hdr_ws_p(C) ->
     ((C =:= 32) orelse (C =:= 9)).
 
-%% Return t when a field value has no NUL/CR/LF and no leading or trailing whitespace.
+%% Return t when a field value has only valid RFC 9110 bytes and no leading or trailing whitespace.
 % local
 % -spec hdr_value_ok(string()) -> boolean().
 hdr_value_ok(V) ->
@@ -344,18 +509,30 @@ hdr_join_frags(Frags, Keys, Hdrs) ->
 ph_fail(Ph, Detail) ->
     h2parsedheaders_with_err(Ph, Detail).
 
-%% Record one request pseudo-header, rejecting unknown names (mode 0 only).
+%% Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
 % local
 % -spec ph_set_req_pseudo(h2parsedheaders(), string(), string()) -> h2parsedheaders().
 ph_set_req_pseudo(Ph, K, V) ->
     case (K =:= ":method") of
-        true -> h2parsedheaders_with_method(Ph, V);
+        true -> case al_truthy(token_ok(V)) of
+            true -> h2parsedheaders_with_method(Ph, V);
+            false -> ph_fail(Ph, "invalid :method")
+        end;
         false -> case (K =:= ":path") of
-            true -> h2parsedheaders_with_path(Ph, V);
+            true -> case ((al_len(V) > 0) andalso al_truthy(no_ws_loop(V, 0, al_len(V)))) of
+                true -> h2parsedheaders_with_path(Ph, V);
+                false -> ph_fail(Ph, "invalid :path")
+            end;
             false -> case (K =:= ":scheme") of
-                true -> h2parsedheaders_with_scheme(Ph, V);
+                true -> case al_truthy(scheme_ok(V)) of
+                    true -> h2parsedheaders_with_scheme(Ph, V);
+                    false -> ph_fail(Ph, "invalid :scheme")
+                end;
                 false -> case (K =:= ":authority") of
-                    true -> h2parsedheaders_with_authority(Ph, V);
+                    true -> case al_truthy(authority_ok(V)) of
+                        true -> h2parsedheaders_with_authority(Ph, V);
+                        false -> ph_fail(Ph, "invalid :authority")
+                    end;
                     false -> ph_fail(Ph, ("unknown request pseudo-header " ++ K))
                 end
             end
@@ -431,11 +608,20 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
                         end;
                         false -> case al_truthy(conn_specific_hdr_p(K)) of
                             true -> ph_fail(Ph, ("connection-specific header " ++ K));
-                            false -> case ((K =:= "te") andalso (not (V =:= "trailers"))) of
-                                true -> ph_fail(Ph, "TE other than trailers");
-                                false -> case (K =:= "content-length") of
-                                    true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V), Frags);
+                            false -> case (K =:= "te") of
+                                true -> case ((not (V =:= "trailers")) orelse maps:is_key("te", Frags)) of
+                                    true -> ph_fail(Ph, "TE other than single trailers");
                                     false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                end;
+                                false -> case ((Mode =:= 0) andalso (K =:= "host")) of
+                                    true -> case (maps:is_key("host", Frags) orelse (not al_truthy(authority_ok(V)))) of
+                                        true -> ph_fail(Ph, "duplicate or invalid host header");
+                                        false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                    end;
+                                    false -> case (K =:= "content-length") of
+                                        true -> parse_hdr_loop(Rest, Mode, true, Seen, ph_add_clen(Ph, V), Frags);
+                                        false -> parse_hdr_loop(Rest, Mode, true, Seen, Ph, hdr_frag_add(Frags, K, V))
+                                    end
                                 end
                             end
                         end
@@ -445,12 +631,19 @@ parse_hdr_loop(Pairs, Mode, SeenReg, Seen, Ph, Frags) ->
         end
     end.
 
-%% Apply the required pseudo-header rules once all fields of a block were validated, joining any
-%% repeated field exactly once.
+%% Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
 % local
 % -spec finish_parsed_headers(h2parsedheaders(), integer(), #{string() => boolean()}) -> h2parsedheaders().
 finish_parsed_headers(Ph, Mode, Seen) ->
     Method = h2parsedheaders_method(Ph),
+    Path = h2parsedheaders_path(Ph),
+    Scheme = h2parsedheaders_scheme(Ph),
+    Auth = h2parsedheaders_authority(Ph),
+    Hdrs = h2parsedheaders_headers(Ph),
+    HostV = case maps:is_key("host", Hdrs) of
+        true -> maps:get("host", Hdrs, nil);
+        false -> ""
+    end,
     case (Mode =:= 1) of
         true -> case (h2parsedheaders_status(Ph) < 100) of
             true -> ph_fail(Ph, "missing or invalid :status");
@@ -460,18 +653,25 @@ finish_parsed_headers(Ph, Mode, Seen) ->
             true -> Ph;
             false -> case ((not maps:is_key(":method", Seen)) orelse (al_len(Method) =:= 0)) of
                 true -> ph_fail(Ph, "missing :method");
-                false -> case (Method =:= "CONNECT") of
-                    true -> case (maps:is_key(":scheme", Seen) orelse
-                        maps:is_key(":path", Seen) orelse
-                        (al_len(h2parsedheaders_authority(Ph)) =:= 0)) of
-                        true -> ph_fail(Ph, "malformed CONNECT request");
-                        false -> Ph
-                    end;
-                    false -> case ((not maps:is_key(":scheme", Seen)) orelse (not maps:is_key(":path", Seen))) of
-                        true -> ph_fail(Ph, "missing :scheme or :path");
-                        false -> case ((al_len(h2parsedheaders_path(Ph)) =:= 0) orelse (al_len(h2parsedheaders_scheme(Ph)) =:= 0)) of
-                            true -> ph_fail(Ph, "empty :path or :scheme");
+                false -> case (maps:is_key(":authority", Seen) andalso
+                    maps:is_key("host", Hdrs) andalso
+                    (not al_truthy(ascii_ci_eq(Auth, HostV)))) of
+                    true -> ph_fail(Ph, "conflicting :authority and host");
+                    false -> case (Method =:= "CONNECT") of
+                        true -> case (maps:is_key(":scheme", Seen) orelse maps:is_key(":path", Seen) orelse (al_len(Auth) =:= 0)) of
+                            true -> ph_fail(Ph, "malformed CONNECT request");
                             false -> Ph
+                        end;
+                        false -> case ((not maps:is_key(":scheme", Seen)) orelse (not maps:is_key(":path", Seen))) of
+                            true -> ph_fail(Ph, "missing :scheme or :path");
+                            false -> case ((al_len(Path) =:= 0) orelse (al_len(Scheme) =:= 0)) of
+                                true -> ph_fail(Ph, "empty :path or :scheme");
+                                false -> case (al_truthy(http_scheme_p(Scheme)) andalso
+                                    (not ((al_at(Path, 0) =:= 47) orelse ((Method =:= "OPTIONS") andalso (Path =:= "*"))))) of
+                                    true -> ph_fail(Ph, "invalid :path form for http/https");
+                                    false -> Ph
+                                end
+                            end
                         end
                     end
                 end
@@ -1223,11 +1423,11 @@ resp_strip_early_hints(Headers) ->
 % -spec srv_send_resp(pid(), integer(), integer(), #{string() => string()}, string()) -> boolean().
 srv_send_resp(Writer, Sid, Status, Headers, Body) ->
     begin
-        _XarT18Tmp454 = resp_early_hints_info(Status, Headers),
-        case (_XarT18Tmp454 =:= nil orelse _XarT18Tmp454 =:= false) of
+        _XarT18Tmp475 = resp_early_hints_info(Status, Headers),
+        case (_XarT18Tmp475 =:= nil orelse _XarT18Tmp475 =:= false) of
             true -> nil;
             false ->
-                Info = _XarT18Tmp454,
+                Info = _XarT18Tmp475,
                 (Writer ! {h2wsendinfo, Sid, Info})
         end
     end,

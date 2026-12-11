@@ -1925,7 +1925,7 @@ pub fn xa_be_a64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let strict_tc = xa_cli_strict_types_p();
     let mod0a = xa_cmod_new();
     let mod0 = if (al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        xa_cmod_set_o2(mod0a, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
     } else {
         mod0a
     };
@@ -1975,7 +1975,10 @@ pub fn xa_be_a64_compile_jit_sandbox(forms0: Val, symalist: Val, jitvbase: Val, 
         xa_cli_strict_types_direct_p()
     );
     let mod0a = xa_cmod_new();
-    let mod0 = xa_cmod_upd(mod0a, _pure, true, _o2, vec![None, None, None, cf]);
+    let mod0 = xa_cmod_with_v(
+        mod0a,
+        map_put(map_put(tail(tail(tail(mod0a))), 20, true), 21, vec![None, None, None, cf])
+    );
     let mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(pforms, mod0));
     let mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), true));
     let mod1s = if al_truthy(&(mscratch)) {

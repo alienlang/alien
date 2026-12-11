@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 187 fns, 0 structs | 64 effectful]
-// effects: sys-exec=11, spawn=2
+// [Alien pure view (rust) | 204 fns, 0 structs | 67 effectful]
+// effects: sys-exec=14, spawn=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3011,12 +3011,17 @@ pub fn xal_build_manifest_private(manifest_path: String, out_elf: String, compil
         xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     } else if ((bss_size < 0) || (bss_size > 268435456)) {
         xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
+    } else if (al_truthy(&(xal_dbg_mode_p(tc_mode))) &&
+        (!((target == "x86_64-linux") || (target == "aarch64-linux")))) {
+        xal_fail_staged(stage_info, concat("-g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not ", target))
     } else if (target == "aarch64-apple-darwin") {
         xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     } else if ((target == "aarch64-apple-ios") ||
         (target == "aarch64-apple-ios-sim") ||
         (target == "x86_64-pc-windows-msvc")) {
         xal_build_ext_target_manifest(target, manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
+    } else if al_truthy(&(xal_dbg_mode_p(tc_mode))) {
+        xal_build_linux_dbg_manifest(target, manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     } else {
         xal_let_chain(
             xal_fail_staged(stage_info),
@@ -4226,6 +4231,440 @@ pub fn xal_build_ext_target_manifest(target: String, manifest_path: String, out_
                 }
             }
         }
+    }
+}
+
+/// True when `tc-mode` carries the `-g` / `--debug-info` (`+dbg`) flag.
+pub fn xal_dbg_mode_p(tc_mode: String) -> bool {
+    (string_find(tc_mode, "+dbg", 0) >= 0)
+}
+
+/// Convert one lowercase/uppercase hex ASCII byte to 0..15, or -1 if invalid.
+// local
+fn xal_dbg_hex_val(c: i64) -> i64 {
+    if ((c >= 48) && (c <= 57)) {
+        al_wrap((c - 48))
+    } else if ((c >= 97) && (c <= 102)) {
+        al_wrap((c - 87))
+    } else if ((c >= 65) && (c <= 70)) {
+        al_wrap((c - 55))
+    } else {
+        -1
+    }
+}
+
+/// Decode a hex-encoded byte string `s` from `i` to `n`.
+// local
+fn xal_dbg_hex_decode(s: String, i: i64, n: i64, acc: XalStrlist) -> String {
+    if (al_wrap((i + 1)) >= n) {
+        bytes_concat(reverse(acc))
+    } else {
+        let hi = xal_dbg_hex_val(al_at(s, i));
+        let lo = xal_dbg_hex_val(al_at(s, al_wrap((i + 1))));
+        if ((hi < 0) || (lo < 0)) {
+            bytes_concat(reverse(acc))
+        } else {
+            xal_dbg_hex_decode(s, al_wrap((i + 2)), n, cons(bytes_byte((al_wrap((hi << 4)) | lo)), acc))
+        }
+    }
+}
+
+/// Extract all `+dmap:<hex>` `--debug-prefix-map` `(old . new)` pairs from `tc-mode` in CLI order.
+// local
+fn xal_dbg_extract_maps(tc_mode: String, pos: i64, acc: Vec<XalStrpair>) -> Vec<XalStrpair> {
+    let hit = string_find(tc_mode, "+dmap:", pos);
+    if (hit < 0) {
+        reverse(acc)
+    } else {
+        let hs = al_wrap((hit + 6));
+        let nxt = string_find(tc_mode, "+", hs);
+        let he = (if (nxt < 0) { tc_mode.len() } else { nxt });
+        let raw = xal_dbg_hex_decode((&tc_mode[hs..he] /* approximate: byte-string sub, panics off a UTF-8 boundary */), 0, al_wrap((he - hs)), None);
+        let eqp = string_find(raw, "=", 0);
+        let acc2 = if (eqp > 0) {
+            cons(
+                cons(
+                    (&raw[0..eqp] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    (&raw[al_wrap((eqp + 1))..raw.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                ),
+                acc
+            )
+        } else {
+            acc
+        };
+        xal_dbg_extract_maps(tc_mode, he, acc2)
+    }
+}
+
+/// Format `s` as an Alien double-quoted string literal escaping `\` and `"`.
+// local
+fn xal_dbg_lisp_str_loop(s: String, i: i64, n: i64, acc: XalStrlist) -> String {
+    if (i >= n) {
+        concat("\"", bytes_concat(reverse(acc)), "\"")
+    } else {
+        let c = al_at(s, i);
+        xal_dbg_lisp_str_loop(s, al_wrap((i + 1)), n, (if (c == 92) { cons("\\\\", acc) } else { (if (c == 34) { cons("\\\"", acc) } else { (if (c == 10) { cons("\\n", acc) } else { cons(bytes_byte(c), acc) }) }) }))
+    }
+}
+
+/// Format a list of strings as an Alien string list literal `("a" "b" ...)`.
+// local
+fn xal_dbg_lisp_slist(xs: XalStrlist, acc: XalStrlist) -> String {
+    if xs.is_none() {
+        concat("(", bytes_concat(reverse(acc)), ")")
+    } else {
+        xal_dbg_lisp_slist(tail(xs), cons(
+            concat((if acc.is_none() { "" } else { " " }), xal_dbg_lisp_str_loop(head(xs), 0, head(xs).len(), None)),
+            acc
+        ))
+    }
+}
+
+/// Format a list of `(old . new)` pairs as an Alien alist literal `(("old" . "new") ...)`.
+// local
+fn xal_dbg_lisp_plist(ps: Vec<XalStrpair>, acc: XalStrlist) -> String {
+    if ps.is_none() {
+        concat("(", bytes_concat(reverse(acc)), ")")
+    } else {
+        let p = head(ps);
+        xal_dbg_lisp_plist(tail(ps), cons(
+            concat((if acc.is_none() { "" } else { " " }), "(", xal_dbg_lisp_str_loop(head(p), 0, head(p).len(), None), " . ", xal_dbg_lisp_str_loop(tail(p), 0, tail(p).len(), None), ")"),
+            acc
+        ))
+    }
+}
+
+/// Resolve the current working directory via `pwd`, falling back to `"/"`.
+// local
+// !caps: (!exec !try)
+fn xal_dbg_cwd() -> String {
+    let r = sys_exec(vec!["pwd"], "");
+    let o = head(tail(r));
+    if ((head(r) == 0) && (o.len() > 1)) {
+        (&o[0..al_wrap((o.len() - 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        "/"
+    }
+}
+
+/// Make relative paths absolute against `cwd` while preserving manifest order.
+// local
+fn xal_dbg_abs_paths(cwd: String, ps: XalStrlist, acc: XalStrlist) -> XalStrlist {
+    if ps.is_none() {
+        reverse(acc)
+    } else {
+        let p = head(ps);
+        let ap = (if ((p.len() > 0) && (al_at(p, 0) == 47)) { p } else { xal_path_join(cwd, p) });
+        xal_dbg_abs_paths(cwd, tail(ps), cons(ap, acc))
+    }
+}
+
+/// Collect source hashes from `fvec` in manifest order `0..n-1`.
+// local
+fn xal_dbg_ordered_hashes(fvec: Vec<Val>, i: i64, n: i64, acc: XalStrlist) -> XalStrlist {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        xal_dbg_ordered_hashes(fvec, al_wrap((i + 1)), n, cons(al_at(al_at(fvec, i), 4), acc))
+    }
+}
+
+/// True when `bs` begins with a valid 64-byte ELF header (`\x7fELF`).
+// local
+fn xal_dbg_elf_valid_p(bs: Val) -> bool {
+    (
+        stringp(bs) &&
+        (
+            (bs.len() >= 64) &&
+            (
+                (al_at(bs, 0) == 127) &&
+                ((al_at(bs, 1) == 69) && ((al_at(bs, 2) == 76) && (al_at(bs, 3) == 70)))
+            )
+        )
+    )
+}
+
+/// Build compiler argv for Linux ELF64 `-g` build using the verified compiler snapshot.
+// local
+fn xal_dbg_compile_argv(comp_bin: String, target: String, tc_mode: String, man_path: String, out_elf: String, dbg_spec: String) -> XalStrlist {
+    let is_a64 = (target == "aarch64-linux");
+    let o2 = xal_o2_mode_p(tc_mode);
+    let acr = xal_acr_mode_of(tc_mode);
+    let vir = xal_verify_ir_mode_p(tc_mode);
+    let entry = (if (!(acr == "")) { (if al_truthy(&(is_a64)) { "xa-acr-compile-a64-elf-opts" } else { "xa-acr-compile-elf-opts" }) } else { (if al_truthy(&(vir)) { "xa-compile-air-elf-verified" } else { (if al_truthy(&(is_a64)) { "xa-compile-air-a64-elf-dbg" } else { "xa-compile-air-m4b-elf-dbg" }) }) });
+    let args_s = (if (!(acr == "")) { concat("(", (if al_truthy(&(o2)) { "t " } else { "nil " }), (if (acr == "acr-coop") { "nil " } else { "t " }), "nil \"all\" nil ", dbg_spec, ")") } else { (if al_truthy(&(vir)) { concat("(\"all\" t nil nil ", (if al_truthy(&(o2)) { "t " } else { "nil " }), "nil nil ", (if al_truthy(&(is_a64)) { "t " } else { "nil " }), dbg_spec, ")") } else { concat("(\"all\" t nil nil ", (if al_truthy(&(o2)) { "t " } else { "nil " }), "nil nil ", dbg_spec, ")") }) });
+    let b0 = vec![comp_bin, "--call", entry, "--aln-manifest", man_path, "--args", args_s, "--out-elf", out_elf];
+    let b1 = (if (string_find(tc_mode, "strict", 0) >= 0) { append(b0, vec!["--strict-types"]) } else { (if (string_find(tc_mode, "notc", 0) >= 0) { append(b0, vec!["--no-typecheck"]) } else { b0 }) });
+    let b2 = if (string_find(tc_mode, "+fp-contract=fast", 0) >= 0) {
+        append(b1, vec!["--fp-contract=fast"])
+    } else {
+        b1
+    };
+    let lse = (if al_truthy(&(is_a64)) { xal_a64_lse_dd_flag(tc_mode) } else { None });
+    if al_truthy(&(lse)) {
+        append(b2, vec![lse])
+    } else {
+        b2
+    }
+}
+
+/// Read a little-endian unsigned 64-bit integer from `bs` at byte offset `off`.
+// local
+fn xal_dbg_rd_u64_le(bs: String, off: i64) -> i64 {
+    (al_at(bs, off) | (al_wrap((al_at(bs, al_wrap((off + 1))) << 8)) | (al_wrap((al_at(bs, al_wrap((off + 2))) << 16)) | (al_wrap((al_at(bs, al_wrap((off + 3))) << 24)) | (al_wrap((al_at(bs, al_wrap((off + 4))) << 32)) | (al_wrap((al_at(bs, al_wrap((off + 5))) << 40)) | (al_wrap((al_at(bs, al_wrap((off + 6))) << 48)) | al_wrap((al_at(bs, al_wrap((off + 7))) << 56)))))))))
+}
+
+/// Encode a 64-bit integer as 8 little-endian bytes.
+// local
+fn xal_dbg_wr_u64_le(v: i64) -> String {
+    bytes_concat(
+        vec![
+            bytes_byte((v & 255)),
+            bytes_byte(((v >> 8) & 255)),
+            bytes_byte(((v >> 16) & 255)),
+            bytes_byte(((v >> 24) & 255)),
+            bytes_byte(((v >> 32) & 255)),
+            bytes_byte(((v >> 40) & 255)),
+            bytes_byte(((v >> 48) & 255)),
+            bytes_byte(((v >> 56) & 255))
+        ]
+    )
+}
+
+/// Expand the RW `PT_LOAD` segment's `p_memsz` by `bss-size - 180224` when `--bss-size > 180224`.
+// local
+fn xal_dbg_patch_bss_size(bs: String, bss_size: i64) -> Option<String> {
+    if (bss_size == 180224) {
+        bs
+    } else if ((bs.len() < 176) ||
+        (!(al_at(bs, 120) == 1)) ||
+        (!(al_at(bs, 121) == 0)) ||
+        (!(al_at(bs, 122) == 0)) ||
+        (!(al_at(bs, 123) == 0)) ||
+        (!(al_at(bs, 124) == 6)) ||
+        (!(al_at(bs, 125) == 0)) ||
+        (!(al_at(bs, 126) == 0)) ||
+        (!(al_at(bs, 127) == 0))) {
+        None
+    } else {
+        let old_memsz = xal_dbg_rd_u64_le(bs, 160);
+        let new_memsz = al_wrap((old_memsz + al_wrap((bss_size - 180224))));
+        bytes_concat(
+            vec![
+                (&bs[0..160] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                xal_dbg_wr_u64_le(new_memsz),
+                (&bs[168..bs.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            ]
+        )
+    }
+}
+
+/// Compile or reuse a content-addressed whole-program Linux ELF64 `-g` executable in `cache-dir` with key-bound SHA-256 verification.
+// local
+// !caps: (!io !fs !exec !try)
+fn xal_dbg_ensure_elf(target: String, abs_paths: XalStrlist, ord_hashes: XalStrlist, compiler: Vec<Val>, tc_mode: String, bss_size: i64, cache_dir: String, cwd: String) -> Val {
+    let comp_key = al_at(compiler, 1);
+    let dkey = xal_hash16_multi(
+        cons(
+            "elf-dbg-v1",
+            cons(
+                comp_key,
+                cons(target, cons(tc_mode, cons(bss_size.to_string(), cons(cwd, append(abs_paths, ord_hashes)))))
+            )
+        )
+    );
+    let elf_path = xal_path_join(cache_dir, concat("elfdbg_", dkey, ".elf"));
+    let sha_path = xal_path_join(cache_dir, concat("elfdbg_", dkey, ".sha256"));
+    let c_elf = xal_read_input(elf_path);
+    let c_sha = xal_read_input(sha_path);
+    let hit_p = if al_truthy(&(xal_dbg_elf_valid_p(c_elf))) {
+        (stringp(c_sha) && (xal_sha256_hex(concat("ELF-DBG-V1\n", dkey, "\n", c_elf)) == c_sha))
+    } else {
+        None
+    };
+    if al_truthy(&(hit_p)) {
+        (c_elf, true, None)
+    } else {
+        let snap0 = al_at(compiler, 0);
+        let comp_bytes = al_vec_get_or(compiler, 7, None);
+        let comp_bin = (if (stringp(snap0) && (snap0.len() > 0)) { snap0 } else { (if stringp(comp_bytes) { xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes) } else { None }) });
+        if comp_bin.is_none() {
+            (None, None, "Cannot materialize private compiler snapshot for -g ELF64 build")
+        } else {
+            let tag = sys_time_ns().to_string();
+            let tmp_man = concat(elf_path, ".man.", tag);
+            let tmp_elf = concat(elf_path, ".tmp.", tag);
+            let tmp_sha = concat(sha_path, ".tmp.", tag);
+            let pmaps = xal_dbg_extract_maps(tc_mode, 0, None);
+            let dspec = concat("(", xal_dbg_lisp_str_loop(cwd, 0, cwd.len(), None), " ", xal_dbg_lisp_slist(reverse(abs_paths), None), " () ", xal_dbg_lisp_plist(pmaps, None), " nil)");
+            let _wm = bytes_write_file(bytes_concat(xal_macho_man_lines(abs_paths, None)), tmp_man, 384);
+            let ex = sys_exec(xal_dbg_compile_argv(comp_bin, target, tc_mode, tmp_man, tmp_elf, dspec), "");
+            xa_try(
+                (|| {
+                    sys_unlink(tmp_man)
+                })
+            );
+            if (!(head(ex) == 0)) {
+                xa_try(
+                    (|| {
+                        sys_unlink(tmp_elf)
+                    })
+                );
+                (None, None, concat("-g ELF64 compile failed: ", nth(2, ex), head(tail(ex))))
+            } else {
+                let bs0 = xal_read_input(tmp_elf);
+                if (!al_truthy(&(xal_dbg_elf_valid_p(bs0)))) {
+                    xa_try(
+                        (|| {
+                            sys_unlink(tmp_elf)
+                        })
+                    );
+                    (None, None, "Invalid ELF64 binary emitted for -g build")
+                } else {
+                    let bs = xal_dbg_patch_bss_size(bs0, bss_size);
+                    if bs.is_none() {
+                        xa_try(
+                            (|| {
+                                sys_unlink(tmp_elf)
+                            })
+                        );
+                        (None, None, "Cannot patch RW PT_LOAD p_memsz for --bss-size in -g ELF64")
+                    } else {
+                        let wrote_p = (if (bss_size == 180224) { true } else { bytes_write_file(bs, tmp_elf, 384) });
+                        let dig = xal_sha256_hex(concat("ELF-DBG-V1\n", dkey, "\n", bs));
+                        let ch_ok = if al_truthy(&(wrote_p)) {
+                            (head(sys_exec(vec!["/bin/chmod", "0600", tmp_elf], "")) == 0)
+                        } else {
+                            None
+                        };
+                        let pub_ok = if al_truthy(&(ch_ok)) {
+                            if al_truthy(&(bytes_write_file(dig, tmp_sha, 384))) {
+                                (if al_truthy(&(sys_rename(tmp_elf, elf_path))) { sys_rename(tmp_sha, sha_path) } else { None })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if al_truthy(&(pub_ok)) {
+                            (bs, None, None)
+                        } else {
+                            xa_try(
+                                (|| {
+                                    sys_unlink(tmp_elf)
+                                })
+                            );
+                            xa_try(
+                                (|| {
+                                    sys_unlink(tmp_sha)
+                                })
+                            );
+                            (None, None, concat("Cannot publish cached -g ELF64 binary: ", elf_path))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whole-program cached Linux ELF64 `-g` builder preserving full DWARF sections across all manifest modules.
+// !caps: (!io !fs !exec !actors !try)
+pub fn xal_build_linux_dbg_manifest(target: String, manifest_path: String, out_elf: String, compiler: Vec<Val>, cache_dir: String, wb_pair: XalIntpair, t_tot0: i64) -> Val {
+    let nw = (if (head(wb_pair) <= 0) { 4 } else { head(wb_pair) });
+    let bss_size = tail(wb_pair);
+    let compiler_label = al_at(compiler, 2);
+    let key_path = al_vec_get_or(compiler, 5, None);
+    let staging_dir = al_vec_get_or(compiler, 6, None);
+    let stage_info = al_vec_get_or(compiler, 8, None);
+    let pre_upaths = al_vec_get_or(compiler, 9, None);
+    let tc_mode = al_vec_get_or(compiler, 10, "");
+    let t_scan0 = sys_time_ns();
+    let plan_path = xal_path_join(cache_dir, xal_plan_file_name_for(target));
+    if (bss_size < 180224) {
+        xal_fail_staged(stage_info, "--bss-size < 180224 is not supported with -g (minimum runtime BSS is 180224)")
+    } else {
+        xal_let_chain(
+            xal_fail_staged(stage_info),
+            (bind_ok(calias(cerr), xal_output_cache_alias(out_elf, cache_dir, key_path, plan_path, staging_dir)))(
+                fail_if(calias),
+                {
+                    let (user_paths, merr) = (if al_truthy(&(pre_upaths)) { (pre_upaths, None) } else { xal_read_manifest(manifest_path) });
+                    None
+                },
+                {
+                    let (alias, alias_err) = if ((!al_truthy(&(merr))) && pre_upaths.is_none()) {
+                    xal_output_input_alias(out_elf, cons(compiler_label, cons(manifest_path, user_paths)))
+                } else {
+                    (None, None)
+                };
+                    None
+                },
+                fail_if(merr),
+                fail_if(alias_err),
+                fail_when(alias, concat("XAO output aliases a build input: ", alias)),
+                bind_ok(fstats(src_map, ferr), xal_hash_all_sources_with_srcs(user_paths, nw))
+            ),
+            {
+                let dup_err = xal_manifest_dup_err_with_srcs(user_paths, nw, src_map);
+                if stringp(dup_err) {
+                    xal_fail_staged(stage_info, dup_err)
+                } else {
+                    let fvec = apply(vec, fstats);
+                    let n_user = fvec.len();
+                    let cwd = xal_dbg_cwd();
+                    let abs_paths = xal_dbg_abs_paths(cwd, user_paths, None);
+                    let ord_hashes = xal_dbg_ordered_hashes(fvec, 0, n_user, None);
+                    let scan_ns = al_wrap((sys_time_ns() - t_scan0));
+                    let t_comp0 = sys_time_ns();
+                    let (elf_bytes, hit_p, cerr2) = xal_dbg_ensure_elf(target, abs_paths, ord_hashes, compiler, tc_mode, bss_size, cache_dir, cwd);
+                    if al_truthy(&(cerr2)) {
+                        xal_fail_staged(stage_info, cerr2)
+                    } else {
+                        let comp_ns = al_wrap((sys_time_ns() - t_comp0));
+                        let t_lnk0 = sys_time_ns();
+                        if (!(al_truthy(&(xal_publish_elf_with_stage(elf_bytes, out_elf, stage_info))))) {
+                            xal_fail_staged(stage_info, concat("Failed to publish -g ELF64 atomically to ", out_elf))
+                        } else {
+                            let lnk_ns = al_wrap((sys_time_ns() - t_lnk0));
+                            let tot_ns = al_wrap((sys_time_ns() - t_tot0));
+                            let hits = (if al_truthy(&(hit_p)) { 1 } else { 0 });
+                            let misses = (if al_truthy(&(hit_p)) { 0 } else { 1 });
+                            xal_cleanup_stage_info(stage_info);
+                            (vec![
+                                out_elf,
+                                manifest_path,
+                                compiler_label,
+                                cache_dir,
+                                n_user,
+                                n_user,
+                                true,
+                                hits,
+                                misses,
+                                hits,
+                                misses,
+                                hit_p,
+                                true,
+                                al_wrap(al_div(al_wrap((scan_ns + 50000)), 100000)),
+                                al_wrap(al_div(al_wrap((comp_ns + 50000)), 100000)),
+                                0,
+                                al_wrap(al_div(al_wrap((lnk_ns + 50000)), 100000)),
+                                al_wrap(al_div(al_wrap((tot_ns + 50000)), 100000)),
+                                elf_bytes.len(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                0,
+                                "linux-dbg-elf",
+                                target
+                            ], None)
+                        }
+                    }
+                }
+            }
+        )
     }
 }
 

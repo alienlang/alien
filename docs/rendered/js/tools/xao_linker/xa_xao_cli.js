@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 58 fns, 0 structs | 36 effectful]
+// [Alien pure view (js) | 61 fns, 0 structs | 36 effectful]
 // effects: sys-exec=21
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -60,21 +60,66 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
  * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
  * 11:fp-contract ("", "off" or "fast") 12:o2 (bool) 13:acr-mode ("", "acr" or "acr-coop")
  * 14:a64-lse ("", "on" or "off") 15:a64-dotprod ("", "on" or "off")
- * Construct the default CLI options vector expected by xal-parse-cli.
+ * Encode raw string bytes as lowercase hex for collision-free embedding in build-mode cache keys.
  */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} n @param {XalStrlist} acc @returns {string} */
+function xalHexEncodeLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const b = al_at(s, i);
+    return xalHexEncodeLoop(s, al_wrap((i + 1n)), n, cons(xaljHexNibble((b & 15n)), cons(xaljHexNibble(((b >> 4n) & 15n)), acc)));
+  }
+}
+
+/** Replace or set the leading typecheck prefix (before the first `+`) in slot 9 of `opts`. */
+// local
+/** @param {string} cur @param {string} pfx @returns {string} */
+function xalTcSetPrefix(cur, pfx) {
+  const p = stringFind(cur, "+", 0n);
+  if ((p < 0n)) {
+    return pfx;
+  } else {
+    return (pfx + al_sub(cur, p, al_len(cur)));
+  }
+}
+
+/** Return the leading typecheck prefix (before the first `+`) in slot 9 of `opts`. */
+// local
+/** @param {string} cur @returns {string} */
+function xalTcGetPrefix(cur) {
+  const p = stringFind(cur, "+", 0n);
+  if ((p < 0n)) {
+    return cur;
+  } else {
+    return al_sub(cur, 0n, p);
+  }
+}
+
+/** Construct the default CLI options vector expected by xal-parse-cli. */
 // local
 /** @returns {readonly unknown[]} */
 function xalDefaultCliOpts() {
   return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null, "", null, "", "", ""];
 }
 
-/** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, and typecheck mode. */
+/** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, optimization, ACR, debug, and typecheck mode. */
 /** @param {XalStrlist} args @param {readonly unknown[]} opts */
 function xalParseCli(args, opts) {
   if ((al_len(opts) < 11n)) {
     return [null, "Internal error: xal-parse-cli requires an 11-slot options vector"];
   } else if ((args === null)) {
-    return [opts, null];
+    const tcm = al_at(opts, 9n);
+    const tgt = al_at(opts, 8n);
+    if (((stringFind(tcm, "+dmap:", 0n) >= 0n) && (stringFind(tcm, "+dbg", 0n) < 0n))) {
+      return [null, "CLI error: --debug-prefix-map requires -g"];
+    } else if (((stringFind(tcm, "+dbg", 0n) >= 0n) &&
+      (!(al_equal(tgt, "x86_64-linux") || al_equal(tgt, "aarch64-linux"))))) {
+      return [null, ("CLI error: -g / --debug-prefix-map is only supported on Linux ELF64 targets (x86_64-linux, aarch64-linux), not " + tgt)];
+    } else {
+      return [opts, null];
+    }
   } else {
     const flag = head(args);
     const rem = tail(args);
@@ -127,16 +172,30 @@ function xalParseCli(args, opts) {
         return xalParseCli(rem, mapPut(opts, 15n, (al_equal(flag, "--a64-dotprod") ? "on" : "off")));
       }
     } else if (al_equal(flag, "--strict-types")) {
-      if (al_equal(al_at(opts, 9n), "notc")) {
+      if (al_equal(xalTcGetPrefix(al_at(opts, 9n)), "notc")) {
         return [null, "CLI error: --strict-types cannot be combined with --no-typecheck"];
       } else {
-        return xalParseCli(rem, mapPut(opts, 9n, "strict"));
+        return xalParseCli(rem, mapPut(opts, 9n, xalTcSetPrefix(al_at(opts, 9n), "strict")));
       }
     } else if (al_equal(flag, "--no-typecheck")) {
-      if (al_equal(al_at(opts, 9n), "strict")) {
+      if (al_equal(xalTcGetPrefix(al_at(opts, 9n)), "strict")) {
         return [null, "CLI error: --strict-types cannot be combined with --no-typecheck"];
       } else {
-        return xalParseCli(rem, mapPut(opts, 9n, "notc"));
+        return xalParseCli(rem, mapPut(opts, 9n, xalTcSetPrefix(al_at(opts, 9n), "notc")));
+      }
+    } else if ((al_equal(flag, "-g") || al_equal(flag, "--debug-info"))) {
+      const cur = al_at(opts, 9n);
+      return xalParseCli(rem, mapPut(opts, 9n, ((stringFind(cur, "+dbg", 0n) >= 0n) ? cur : (cur + "+dbg"))));
+    } else if (al_equal(flag, "--debug-prefix-map")) {
+      if ((rem === null)) {
+        return [null, "Missing value for --debug-prefix-map"];
+      } else {
+        const v = head(rem);
+        if ((stringFind(v, "=", 0n) <= 0n)) {
+          return [null, ("Invalid --debug-prefix-map (expected OLD=NEW with non-empty OLD): " + v)];
+        } else {
+          return xalParseCli(tail(rem), mapPut(opts, 9n, (al_at(opts, 9n) + "+dmap:" + xalHexEncodeLoop(v, 0n, al_len(v), null))));
+        }
       }
     } else if (al_equal(flag, "--manifest")) {
       if ((rem === null)) {
@@ -364,11 +423,63 @@ function xalExtSummaryTargetP(tgt) {
   );
 }
 
-/** Print pretty-printed JSON build statistics (object/archive fields for Apple/Win64, ELF/XAO fields for Linux). */
+/** Print pretty-printed JSON build statistics (object/archive for Apple/Win64, whole-program -g ELF, or XAO ELF for Linux). */
 /** @param {readonly unknown[]} st @caps !io */
 function xalPrintBuildJson(st) {
   const tgt = al_vec_get_or(st, 25n, "");
-  if (al_truthy(xalExtSummaryTargetP(tgt))) {
+  if (al_equal(tgt, "linux-dbg-elf")) {
+    return print(
+      bytesConcat(
+        [
+          "{\n",
+          "  \"target\": ",
+          xalJsonStr(al_vec_get_or(st, 26n, "")),
+          ",\n",
+          "  \"cache_mode\": \"whole_program_dbg_elf\",\n",
+          "  \"out_elf\": ",
+          xalJsonStr(al_at(st, 0n)),
+          ",\n",
+          "  \"manifest\": ",
+          xalJsonStr(al_at(st, 1n)),
+          ",\n",
+          "  \"compiler\": ",
+          xalJsonStr(al_at(st, 2n)),
+          ",\n",
+          "  \"cache_dir\": ",
+          xalJsonStr(al_at(st, 3n)),
+          ",\n",
+          "  \"total_modules\": ",
+          al_str(al_at(st, 4n)),
+          ",\n",
+          "  \"elf_hit\": ",
+          xalJsonBool(al_at(st, 11n)),
+          ",\n",
+          "  \"hits\": ",
+          al_str(al_at(st, 7n)),
+          ",\n",
+          "  \"misses\": ",
+          al_str(al_at(st, 8n)),
+          ",\n",
+          "  \"scan_ms\": ",
+          xalFmtMs10(al_at(st, 13n)),
+          ",\n",
+          "  \"compile_ms\": ",
+          xalFmtMs10(al_at(st, 14n)),
+          ",\n",
+          "  \"link_ms\": ",
+          xalFmtMs10(al_at(st, 16n)),
+          ",\n",
+          "  \"total_ms\": ",
+          xalFmtMs10(al_at(st, 17n)),
+          ",\n",
+          "  \"elf_bytes\": ",
+          al_str(al_at(st, 18n)),
+          "\n",
+          "}"
+        ]
+      )
+    );
+  } else if (al_truthy(xalExtSummaryTargetP(tgt))) {
     return print(
       bytesConcat(
         [
@@ -515,7 +626,32 @@ function xalPrintBuildJson(st) {
 /** Print a concise single-line human-readable build summary with size, cache hits, and stage timings. */
 /** @param {readonly unknown[]} st @caps !io */
 function xalPrintBuildText(st) {
-  if (al_truthy(xalExtSummaryTargetP(al_vec_get_or(st, 25n, "")))) {
+  const tgt = al_vec_get_or(st, 25n, "");
+  if (al_equal(tgt, "linux-dbg-elf")) {
+    return print(
+      bytesConcat(
+        [
+          "Built ",
+          al_at(st, 0n),
+          " (",
+          al_str(al_at(st, 18n)),
+          " B, ",
+          al_str(al_at(st, 4n)),
+          " modules, whole-program -g ELF cache ",
+          (al_truthy(al_at(st, 11n)) ? "hit" : "miss"),
+          ") in ",
+          xalFmtMs10(al_at(st, 17n)),
+          " ms (scan=",
+          xalFmtMs10(al_at(st, 13n)),
+          ", compile=",
+          xalFmtMs10(al_at(st, 14n)),
+          ", link=",
+          xalFmtMs10(al_at(st, 16n)),
+          ")"
+        ]
+      )
+    );
+  } else if (al_truthy(xalExtSummaryTargetP(tgt))) {
     return print(
       bytesConcat(
         [

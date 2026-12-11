@@ -555,9 +555,13 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   (`x19`..`x28`, `x29`, `x30`), and C callee-saved registers in `export-c` and `ffi-callback` wrappers (`rbx`, `rbp`,
   `r12`..`r15` on x86-64; `x19`..`x28`, `x29`, `x30`, `d8`..`d15` on AArch64), emitted in `.debug_frame` and
   `SHF_ALLOC` `.eh_frame` + `.rela.eh_frame` across Linux and Android ELF64 objects ([section 4](#4-cfi-model-for-alien-frames)).
+- **`--xao-cache` / `--auto-xao` with `-g`**: Supported on Linux ELF64 targets (`x86_64-linux`, `aarch64-linux`) via
+  whole-program content-addressed cached `-g` ELF64 builds in `alien-link` (preserving full DWARF sections across all
+  manifest modules, with isolated cache keys for `-g`, `--debug-prefix-map`, `--bss-size >= 180224`, and compiler
+  flags). Rejected with a clear message on non-Linux targets (macOS, iOS, iOS-Sim, Windows).
 - **Rejected with a clear message**: Linux cross-host Apple `--link-exe` / `--link-shared` builds (use `--out-obj -g`
   or `--link-staticlib -g`), Windows `--link-exe` / `--link-shared` builds, `--acr` objects, `--xao-cache` /
-  `--auto-xao`, and `-g` in any mode that
+  `--auto-xao` with `-g` on non-Linux targets, and `-g` in any mode that
   builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`,
   `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves
   `-g`).

@@ -8523,7 +8523,7 @@
 ;; Emit Win64 `xa_init_program` plus lazy 8B/cell global-DAG static quote data (`xqp_all`, `.bss` `xa_qs_cells`)
 ;; and `xa_qs_chk`/`xa_qs_slow`/`xa_qs_fix`, returning `(modf init-ir qs-data)` (zero overhead when no static quotes).
 (def xa-obj-coff-init-program-ir-qs (cmod top-fn tc-r15-p)
-  (let* ((qmod0 (xa-cmod-upd cmod :code nil :cold nil))
+  (let* ((qmod0 (cons nil (cons nil (cdr (cdr cmod)))))
          (sq (if (xa-cmod-sandbox-p qmod0) nil (xa-qs-static-quos (reverse (xa-cmod-xcmquos qmod0)) nil))))
     (if (null sq)
       (let ((ipr (xa-obj-x64-init-program-ir-opts cmod top-fn tc-r15-p)))
@@ -250793,7 +250793,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (no-tc (xa-cli-no-typecheck-p))
          (strict-tc (xa-cli-strict-types-p))
          (mod0a (xa-cmod-new))
-         (mod0 (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
+         (mod0 (if (or no-tc strict-tc) (xa-cmod-set-o2 mod0a (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
          (mod1r (xa-scan-top-loop-pre mforms mod0))
          (_ffi (xa-ffi-validate-mod mod1r))
          (mod1 (xa-rstl-lower-cmod mod1r))
@@ -250828,7 +250828,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
          (cspec (xa-sandbox-caps-spec caps))
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
-         (mod0 (xa-cmod-upd mod0a :pure t :o2 (list nil nil nil cf)))
+         (mod0 (xa-cmod-with-v mod0a (put (put (cdr (cdr (cdr mod0a))) 20 t) 21 (list nil nil nil cf))))
          (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
          (mod1s (if mscratch (xa-umac-scratch-shake mod1u uforms stdforms) (xa-shake-mod mod1u nil)))
@@ -267678,13 +267678,18 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (cn (if (equal (str (xa-air-inst-op ins)) "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) nil)))
       (if (equal cn "rt_b_f64") t (xa-be-wasm-insts-has-f64-p insts (fx+ i 1) n)))))
 
+;; True when a lowercased type name string denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
+(def- xa-be-wasm-num-ty-str-p (s)
+  (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "f64")
+      (equal s "float") (equal s "num") (equal s "fix") (equal s "fixnum")))
+
 ;; True when a normalized or raw type descriptor denotes a non-string numeric type (`i64`/`int`/`f64`/`num`).
 (def- xa-be-wasm-num-ty-p (t0)
   (cond
     ((equal t0 1) t)
-    ((stringp t0) (xa-str-in (string-downcase t0) "i64" "int" "integer" "f64" "float" "num" "fix" "fixnum"))
+    ((stringp t0) (xa-be-wasm-num-ty-str-p (string-downcase t0)))
     ((and (symbolp t0) (not (null t0)))
-     (xa-str-in (string-downcase (str t0)) "i64" "int" "integer" "f64" "float" "num" "fix" "fixnum"))
+     (xa-be-wasm-num-ty-str-p (string-downcase (str t0))))
     (t nil)))
 
 ;; Collect AIR parameter names declared as `(vec T)` with numeric `T` under `--strict-types`.
@@ -267826,6 +267831,11 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
                   (t em))))
       (xa-be-wasm-blk-num-guard insts (fx+ i 1) n cond-nm st0 lm bm1 am1 em1))))
 
+;; True when a runtime callee name is one of the trapping fixnum comparison helpers (`rt_b_fx_eq/lt/gt/le/ge`).
+(def- xa-be-wasm-fx-cmp-rt-p (cn)
+  (or (equal cn "rt_b_fx_eq") (equal cn "rt_b_fx_lt") (equal cn "rt_b_fx_gt")
+      (equal cn "rt_b_fx_le") (equal cn "rt_b_fx_ge")))
+
 ;; Scan block instructions for a `call.rt rt_b_fx_eq/lt/gt/le/ge` whose argument `v` is proven fixnum on normal return.
 (def- xa-be-wasm-blk-fxcall-var (insts i n)
   (if (fx>= i n)
@@ -267834,7 +267844,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (op (str (xa-air-inst-op ins)))
            (args (xa-air-inst-args ins))
            (cn (if (equal op "call.rt") (xa-air-v-callee-name args) nil)))
-      (if (and (not (null cn)) (xa-str-in cn "rt_b_fx_eq" "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge")
+      (if (and (not (null cn)) (xa-be-wasm-fx-cmp-rt-p cn)
                (fx>= (xa-list-len args) 2) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
         (xa-air-v-op-arg1 (nth 1 args))
         (xa-be-wasm-blk-fxcall-var insts (fx+ i 1) n)))))
@@ -268004,7 +268014,7 @@ sF U17 ^2GdAfG !sF0 VhUilrGAINI7IhUi9BPSJWH6IlYVgjUiNhNSLeICgEAAIlY8IFc4GwUjcgAT
            (cn (if (equal op "call.rt") (xa-air-v-callee-name args) nil))
            (cargs (if (null cn) nil (cdr args)))
            (fgm1 (if (and (not (null cn))
-                          (xa-str-in cn "rt_b_fx_eq" "rt_b_fx_lt" "rt_b_fx_gt" "rt_b_fx_le" "rt_b_fx_ge")
+                          (xa-be-wasm-fx-cmp-rt-p cn)
                           (pairp cargs) (eq (xa-air-v-op-tag (car cargs)) 'var))
                    (put (if (null fgm) (map) fgm) (xa-air-v-op-arg1 (car cargs)) t)
                    fgm)))

@@ -3525,20 +3525,9 @@ fun xatPhase0ForwardMacroGuard(rawForms: Any?): Any? {
     return xatFmRunGuard(rawForms, null)
 }
 
-// Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
-// (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+// Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: strictly zero waivers (`nil` allowlist).
 fun xatPhase0ForwardMacroGuardCompiler(rawForms: Any?): Any? {
-    return xatFmRunGuard(
-        rawForms,
-        mapOf(
-            "xa-obj-coff-init-program-ir-qs:xa-cmod-upd" to true,
-            "xa-be-a64-compile-jit:xa-cmod-upd" to true,
-            "xa-be-a64-compile-jit-sandbox:xa-cmod-upd" to true,
-            "xa-be-wasm-num-ty-p:xa-str-in" to true,
-            "xa-be-wasm-blk-fxcall-var:xa-str-in" to true,
-            "xa-be-wasm-spec-f64-insts:xa-str-in" to true
-        )
-    )
+    return xatFmRunGuard(rawForms, null)
 }
 
 // Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,

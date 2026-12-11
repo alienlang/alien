@@ -2789,17 +2789,9 @@ def xat_fm_run_guard(raw_forms, allow):
 def xat_phase0_forward_macro_guard(raw_forms):
     return xat_fm_run_guard(raw_forms, None)
 
-# Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: ratchets 6 pre-existing non-x64-bootstrap callers
-# (`xa_obj_coff.aln`, `xa_be_a64_prog_b.aln`, `xa_be_wasm_diet.aln`) while failing closed on any new or stale entry.
+# Compiler-tree wrapper for `xat-phase0-forward-macro-guard`: strictly zero waivers (`nil` allowlist).
 def xat_phase0_forward_macro_guard_compiler(raw_forms):
-    return xat_fm_run_guard(raw_forms, {
-        "xa-obj-coff-init-program-ir-qs:xa-cmod-upd": True,
-        "xa-be-a64-compile-jit:xa-cmod-upd": True,
-        "xa-be-a64-compile-jit-sandbox:xa-cmod-upd": True,
-        "xa-be-wasm-num-ty-p:xa-str-in": True,
-        "xa-be-wasm-blk-fxcall-var:xa-str-in": True,
-        "xa-be-wasm-spec-f64-insts:xa-str-in": True
-    })
+    return xat_fm_run_guard(raw_forms, None)
 
 # Self-check of the forward-macro ordering guard covering post-def use, forward use, lexical shadowing,
 # struct/match/named-let forms, quote/quasiquote data, duplicate defmacro (top & module), and stale allowlist.

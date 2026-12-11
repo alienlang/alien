@@ -3255,7 +3255,7 @@ func xrtWave1DwarfJobs(repo any, needCd any, envS any) any {
 // Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 // local
 func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any, envS any, envM5b any) any {
-	return append(
+	append(
 		xrtWave1DwarfJobs(repo, needCd, envS),
 		[]any{
 			xrtCmdJob(
@@ -3953,6 +3953,12 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 					envS,
 				},
 			),
+		},
+	)
+	return def_2(
+		xrtWave1CoreTailJobs,
+		repo(needCd, envS),
+		[]any{
 			xrtMkJob(
 				alSym("temp-cmd"),
 				"p5-diag-macro-link",
@@ -3962,6 +3968,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 					needCd,
 					"p5t4",
 					xrtAlnScript(repo, "tests/compiler/p5_diag_macro_link_test.aln", nil),
+					envS,
+				},
+			),
+			xrtMkJob(
+				alSym("temp-cmd"),
+				"p6-warn-zero-waiver-xao-dbg",
+				"",
+				[]any{
+					repo,
+					needCd,
+					"p6t4",
+					xrtAlnScript(repo, "tests/compiler/p6_warn_zero_waiver_xao_dbg_test.aln", nil),
 					envS,
 				},
 			),
@@ -4165,8 +4183,11 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 	return append(
 		xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b),
 		append(
-			xrtLibCmdJobs(repo, envS, wd, expManifest.xrtWave1LibJobs(), nil),
-			xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles),
+			xrtWave1CoreTailJobs(repo, needCd, envS),
+			append(
+				xrtLibCmdJobs(repo, envS, wd, expManifest.xrtWave1LibJobs(), nil),
+				xrtWave1ToolJobs(cfg, repo, needCd, wd, augPath, scriptPath, envS, irvLog, fmtFiles),
+			),
 		),
 	)
 }
