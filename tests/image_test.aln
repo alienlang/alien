@@ -248,6 +248,23 @@
          (fx= (img/image-sample-at p3-im 0 1 2) 220)
          bad-enc bad-mag bad-tr bad-mv bad-lim bad-p2-trunc bad-p3-trunc)))
 
+;; Verifies 8-bit and 16-bit image-to-f32 parity on finite subnormal std (exact zero numerator stays 0.0, not NaN).
+(def- test-subnormal-std () -> bool
+  (match (img/image-make 1 1 1 8 (u8-vec-make 1 0))
+    ((res/Err _) nil)
+    ((res/Ok im8)
+     (match (img/image-make 1 1 1 16 (u8-vec-make 2 0))
+       ((res/Err _) nil)
+       ((res/Ok im16)
+        (let ((r8 (img/image-to-f32 im8 'hwc (list 0.0) (list 1.0e-320)))
+              (r16 (img/image-to-f32 im16 'hwc (list 0.0) (list 1.0e-320))))
+          (and (match r8
+                 ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
+                 ((res/Err _) nil))
+               (match r16
+                 ((res/Ok v) (let ((x (f32-vec-ref v 0))) (and (f64= x x) (f64= x 0.0))))
+                 ((res/Err _) nil)))))))))
+
 ;; Runs all image pure tests.
 (def main () -> str
   (cond
@@ -256,6 +273,7 @@
     ((not (test-conversions)) "FAIL: test-conversions")
     ((not (test-crop-resize)) "FAIL: test-crop-resize")
     ((not (test-normalize)) "FAIL: test-normalize")
+    ((not (test-subnormal-std)) "FAIL: test-subnormal-std")
     ((not (test-orientation)) "FAIL: test-orientation")
     ((not (test-pnm)) "FAIL: test-pnm")
     (t "ALL_TESTS_PASSED")))
