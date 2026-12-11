@@ -25,10 +25,10 @@
   ;; Pinned deterministic demo Store hybrid anchor key ID (matches build_store_pkg.aln).
   (def- PINNED-STORE-ANCHOR-ID () -> str
     "4493b04500215161ec96b3cc0fc3a1e942dcb27431ab0cafa1c43dab88c0d605")
-  ;; True iff op is a V2 WM 2.0, Capability Clipboard, or AlienStore kernel operation.
+  ;; True iff op is a V2 WM 2.0, Capability Clipboard, Self-Info, or AlienStore kernel operation.
   (def os-ui-v2-op-p ((op str)) -> bool
     (not (null (member op '("ui_wm_snap" "ui_wm_work_area" "ui_ptr_ingress" "ui_ptr_dispatch" "ui_ptr_drain"
-                            "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_paste_present" "ui_clip_grant_mint"
+                            "ui_self_info" "ui_clip_write" "ui_clip_read" "ui_clip_paste_prompt" "ui_clip_paste_present" "ui_clip_grant_mint"
                             "ui_store_chunk" "ui_store_stage" "ui_store_present" "ui_store_consent_decide" "ui_store_commit"
                             "ui_store_relaunch" "ui_store_uninstall" "ui_store_list")))))
   ;; Strictly decode JSON/Alien boolean: true ONLY for t, 'json-true, or integer 1 (never 'json-false).
@@ -741,9 +741,54 @@
                     (ss1 (put (put (put ss "nep" (fx+ epg 1)) "ntk" (fx+ tid 1)) "toks" (put toks (str tid) tok))))
                (s/ok-out (put-fs st "v2_store" ss1) (map "relaunch" t "dom" (ri r "dom") "launch_token" tok))))))
         (t (s/comm-err st "ERR_PERM")))))
-  ;; Dispatch one V2 WM 2.0, Capability Clipboard, or AlienStore operation.
+  ;; Scan caller's own handle map into a bitmask of active cap kinds (zero foreign/slot-order leakage).
+  (def- own-cap-mask ((sl (map i64 caps/UiCapRecord)) (hm (map i64 i64)) (hs (list i64)) (did i64) (gen i64) (acc i64)) -> i64
+    (if (null hs) acc
+      (let* ((sid (get hm (car hs))) (r (if (has sl sid) (get sl sid) nil))
+             (bit (if (and (not (null r)) (caps/uicaprecord-active r)
+                           (fx= (caps/uicaprecord-owner-dom r) did) (fx= (caps/uicaprecord-owner-gen r) gen))
+                    (let ((ck (caps/uicaprecord-cap-kind r)))
+                      (cond ((fx= ck (ui/CAP-DESKTOP-ROOT)) 1) ((fx= ck (ui/CAP-SURFACE)) 2)
+                            ((fx= ck (ui/CAP-INPUT)) 4) ((fx= ck (ui/CAP-CAMERA)) 8)
+                            ((fx= ck (ui/CAP-MIC)) 16) ((fx= ck (ui/CAP-SPEAKER)) 32) (t 0)))
+                    0)))
+        (own-cap-mask sl hm (cdr hs) did gen (fxor acc bit)))))
+  ;; Convert canonical active-cap bitmask into deterministic sorted capability names vector.
+  (def- cap-mask-names ((m i64) (has-clip bool)) -> (vec str)
+    (let* ((v (vec))
+           (v (if (fx= (fxand m 1) 1) (vec-push v "CAP-DESKTOP-ROOT") v))
+           (v (if (fx= (fxand m 2) 2) (vec-push v "CAP-SURFACE") v))
+           (v (if (fx= (fxand m 4) 4) (vec-push v "CAP-INPUT") v))
+           (v (if (fx= (fxand m 8) 8) (vec-push v "CAP-CAMERA") v))
+           (v (if (fx= (fxand m 16) 16) (vec-push v "CAP-MIC") v))
+           (v (if (fx= (fxand m 32) 32) (vec-push v "CAP-SPEAKER") v)))
+      (if has-clip (vec-push v "CLIP-CAP") v)))
+  ;; Locate caller's own live WINDOW surface geometry (strictly (x, y, w, h); zero foreign or ID fields).
+  (def- own-win-geom ((surfs (map i64 disp/Surface)) (ks (list i64)) (did i64)) -> (map str i64)
+    (if (null ks) (map "x" 0 "y" 0 "w" 0 "h" 0)
+      (let ((sf (get surfs (car ks))))
+        (if (and (fx= (disp/surface-owner-dom sf) did) (fx= (disp/surface-kind sf) (ui/KIND-WINDOW)))
+          (map "x" (disp/surface-x sf) "y" (disp/surface-y sf) "w" (disp/surface-w sf) "h" (disp/surface-h sf))
+          (own-win-geom surfs (cdr ks) did)))))
+  ;; Self-only kernel projection ui_self_info: strictly caller's own label, active caps, and window geometry
+  ;; (ZERO boot_id, ZERO global generation counters, ZERO foreign domain state; preserves V1 WO11).
+  (def- op-self-info ((st s/UiKernelState) (did i64) (gen i64)) -> (pair s/UiKernelState s/UiOutcome)
+    (if (not (has (s/uikernelstate-rows st) did))
+      (s/comm-err st "ERR_PRINCIPAL: caller has no desktop row")
+      (let* ((row (get (s/uikernelstate-rows st) did))
+             (ct (s/uikernelstate-caps st))
+             (ek (s/ep-key did gen))
+             (hm (if (has (caps/uicaptable-handles ct) ek) (get (caps/uicaptable-handles ct) ek) (map)))
+             (cm (own-cap-mask (caps/uicaptable-slots ct) hm (map-keys hm) did gen 0))
+             (caps-v (cap-mask-names cm (fx= (prof/uidomrow-holder row) 3)))
+             (surfs (disp/uidisplay-surfaces (s/uikernelstate-display st)))
+             (geom (own-win-geom surfs (map-keys surfs) did))
+             (lbl (cat (prof/uidomrow-app-id row) " (dom=" (str did) ")")))
+        (s/ok-out st (map "self_label" lbl "active_caps" caps-v "own_window_geom" geom)))))
+  ;; Dispatch one V2 WM 2.0, Capability Clipboard, Self-Info, or AlienStore operation.
   (def os-ui-v2-dispatch ((st s/UiKernelState) (did i64) (gen i64) (op str) (args (vec any))) -> (pair s/UiKernelState s/UiOutcome)
     (cond
+      ((equal op "ui_self_info") (op-self-info st did gen))
       ((or (equal op "ui_wm_snap") (equal op "ui_wm_work_area")) (op-wm-geom st op args))
       ((or (equal op "ui_ptr_ingress") (equal op "ui_ptr_dispatch") (equal op "ui_ptr_drain")) (op-wm-ptr st op args))
       ((or (equal op "ui_clip_write") (equal op "ui_clip_read")) (op-clip-rw st did gen op args))
@@ -753,9 +798,9 @@
       ((equal op "ui_store_stage") (op-store-stage st args))
       ((or (equal op "ui_store_present") (equal op "ui_store_consent_decide") (equal op "ui_store_commit")) (op-store-decide-commit st op args))
       (t (op-store-life st op args))))
-  ;; Execute V2 host_ctrl command strictly as TCB dom=14 (refuses app clipboard impersonation).
+  ;; Execute V2 host_ctrl command strictly as TCB dom=14 (refuses app clipboard/self-info impersonation).
   (def os-ui-v2-host-ctrl ((st s/UiKernelState) (op str) (m any)) -> (pair s/UiKernelState (map str any))
-    (if (or (equal op "ui_clip_write") (equal op "ui_clip_read"))
+    (if (or (equal op "ui_clip_write") (equal op "ui_clip_read") (equal op "ui_self_info"))
       (cons st (map "ok" (json/json-false) "code" "ERR_PERM" "detail" "use authenticated app endpoint"))
       (let* ((args
                (cond

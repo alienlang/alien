@@ -34,7 +34,7 @@
                     (em (map i64 i64)) (nm (map str i64))) -> (vec any)
     (if (null rs) (vec rm dm em nm)
       (let* ((r (car rs)) (did (prof/uidomrow-dom-id r)) (aid (prof/uidomrow-app-id r))
-             (ds (acc/make-domainstate did aid 1 (not (fx= (prof/uidomrow-untrusted r) 0)) 0 0 63 0)))
+             (ds (acc/make-domainstate did aid 1 (not (fx= (prof/uidomrow-untrusted r) 0)) 0 0 (if (fx= did 4) 6 63) 0)))
         (index-rows (cdr rs) (put rm did r) (put dm did ds) (put em did 1) (put nm aid did)))))
 
   ;; Construct a fresh composite desktop kernel state from validated AOSD1 params and rows.
