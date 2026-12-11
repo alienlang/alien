@@ -1051,8 +1051,8 @@
                   (if (== gcm_hw 0) (memcpy (ptr+ ce 64) kbuf kl))))))
           ;; Build 12-byte RFC 8446 §5.3 nonce = iv XOR (0^4 || u64_be(seq)) with 4-byte aligned accesses.
           (store i32 nonce 0 (load i32 ivbuf 0))
-          (store i32 nonce 4 (trunc i32 (xor (load i32 ivbuf 4) (bswap32 (trunc i32 (shr seq 32))))))
-          (store i32 nonce 8 (trunc i32 (xor (load i32 ivbuf 8) (bswap32 (trunc i32 seq)))))
+          (store i32 nonce 4 (trunc i32 (xor (zext i64 (load i32 ivbuf 4)) (zext i64 (bswap32 (trunc i32 (shr seq 32)))))))
+          (store i32 nonce 8 (trunc i32 (xor (zext i64 (load i32 ivbuf 8)) (zext i64 (bswap32 (trunc i32 seq))))))
           (let ((e_ip i64 ip) (e_plen i64 plen) (e_tail i64 0))
             (if (!= tail_ict 0)
               (if (== gcm_hw 1)
