@@ -2334,7 +2334,8 @@ pub fn xa_be_x64_shrink_wrap_ex(ir: Val, air_l_fn: Val, fr: Val, fn_lbl: Val, no
             let spill_m = nth(3, sp);
             let forbid_wm = (61496 | spill_m);
             let cand_m = xa_be_x64_sw_prefix_cands(rest, HashMap::new(), forbid_wm, 0, None);
-            if cand_m.is_none() {
+            if (cand_m.is_none() ||
+                ((!cmod.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod)))))) {
                 xa_be_x64_sw_fallthrough_ret(ir, pre_pro, pro, rest, fr, spill_m, cmod)
             } else {
                 let allow_et = if al_truthy(&(noguard_p)) {
@@ -3458,6 +3459,7 @@ pub fn xa_be_x64_cold_call_wrap(ir: Val, air_l_fn: Val, fr: Val, gcd_cold_m: Val
         (xa_be_x64_fr_alloca_base(fr) < 0) ||
         pairp(clo_self_vids) ||
         ((!air_l_fn.is_none()) && (xa_be_x64_ret_gpr_count(xa_air_fn_rets(air_l_fn), 0) >= 2)) ||
+        ((!cmod.is_none()) && al_truthy(&(xa_tgt_win64_abi_p(xa_cmod_target_desc(cmod))))) ||
         al_truthy(&(xa_cmod_sandbox_p(cmod)))) {
         cons(ir, cmod)
     } else {

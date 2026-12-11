@@ -2583,7 +2583,7 @@ fun xaBeX64ShrinkWrapEx(ir: Any?, airLFn: Any?, fr: Any?, fnLbl: Any?, noguardP:
             val spillM = nth(3L, sp)
             val forbidWm = 61496L or spillM
             val candM = xaBeX64SwPrefixCands(rest, emptyMap(), forbidWm, 0L, null)
-            if (candM == null) {
+            if (candM == null || (cmod != null && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != null)) {
                 return xaBeX64SwFallthroughRet(ir, prePro, pro, rest, fr, spillM, cmod)
             } else {
                 val allowEt = (noguardP != null &&
@@ -4120,6 +4120,7 @@ fun xaBeX64ColdCallWrap(ir: Any?, airLFn: Any?, fr: Any?, gcdColdM: Any?, cloSel
         xaBeX64FrAllocaBase(fr) < 0L ||
         pairp(cloSelfVids) ||
         (airLFn != null && xaBeX64RetGprCount(xaAirFnRets(airLFn), 0L) >= 2L) ||
+        (cmod != null && xaTgtWin64AbiP(xaCmodTargetDesc(cmod)) != null) ||
         xaCmodSandboxP(cmod) != null) {
         return Pair(ir, cmod)
     } else {
