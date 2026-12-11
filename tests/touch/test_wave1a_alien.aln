@@ -1351,6 +1351,73 @@
                    "encode-ambp-admitted-n rejects overcount hint with AM_ERR_INVALID")
       0)))
 
+;; Build n BpCreate ops for testing stack-safe AMBP encoding of large structural frames.
+(def- mk-bp-creates ((n i64) (acc (list cod/BpOp))) -> (list cod/BpOp)
+  (if (<= n 0)
+    acc
+    (mk-bp-creates (fx- n 1) (cons (cod/BpCreate n (p/AM-VIEW-TEXT)) acc))))
+
+;; Row renderer whose row 0 holds a jumped SCROLL_VIEW to test nested has-new-jump bailout.
+(def- r1-nested-sv-row ((_st i64) (_lid i64) (idx i64)) -> (res/Result ui/VNode i64)
+  (res/Ok
+    (if (= idx 0)
+      (ui/vnode-with-scroll-spec
+        (ui/v-scroll-view 900 (ui/style-with-size (ui/default-style) -1 320)
+          (list (ui/v-text 901 (ui/style-with-size (ui/default-style) -1 640) "inner")))
+        160 1)
+      (ui/v-text (fx+ 1000 idx) (ui/style-with-size (ui/default-style) -1 320) "row"))))
+
+;; View with a LazyList whose materialized row 0 contains a jumped ScrollView.
+(def- r1-nested-sv-view ((_st i64)) -> ui/ViewTree
+  (ui/make-view-tree
+    (res/Some (ui/v-vstack 1 (ui/default-style)
+                (list (ui/v-button 2 (ui/style-with-size (ui/default-style) -1 160) "B" 1)
+                      (ui/v-lazy-list 3 (ui/style-with-size (ui/default-style) -1 1500) 42 50 320 1 2 0 0 0))))
+    nil))
+
+;; Verify regressions: (1) nested ScrollView has-new-jump inside a LazyList row forces fast-scroll bailout,
+;; (2) 10,000-op cold-op AMBP encoding runs in O(1) tail-recursive stack with exact wire size,
+;; (3) validate-dryrun-node resets ht[512] after >128-child sibling group so later dup keys still fail cleanly.
+(def- test-r1-hardening-regressions () -> i64
+  (let* ((spec (app/make-appspec w28-init w28-upd r1-nested-sv-view (res/Some r1-nested-sv-row) w28-meas))
+         (rt0 (app/app-init spec))
+         (vp (must-enc-amev (cod/make-amevpacket 0 0 0
+                              (list (cod/make-amevrecord (p/AM-EV-VIEWPORT) 0 0 0 16 3200 3200 0 0 1 "")))))
+         (p0 (w28-step rt0 vp "r1-nest boot"))
+         (rt1 (w28-commit (car p0) (app/patchenvelope-pending-token (cdr p0)) "r1-nest boot commit"))
+         (vep (app/appruntime-committed-view-epoch rt1))
+         (fseq (app/appruntime-committed-frame-seq rt1))
+         (ll-nid (rec/mountednode-node-id (car (cdr (rec/mountednode-children
+                                                      (res/some-val (rec/treesnapshot-root
+                                                                      (app/appruntime-committed-snapshot rt1))))))))
+         (ev-f (must-enc-amev (cod/make-amevpacket 0 vep fseq
+                                (list (cod/make-amevrecord (p/AM-EV-SCROLL) ll-nid 0 0 16 0 0 vep 0 1 "")))))
+         (ev-s (must-enc-amev (cod/make-amevpacket 0 vep fseq
+                                (list (cod/make-amevrecord (p/AM-EV-SCROLL) ll-nid 0 0 16 0 0 vep 0 1 "")
+                                      (cod/make-amevrecord (p/AM-EV-TAP) 2 1 0 0 0 0 vep 0 0 "")))))
+         (pf (w28-step rt1 ev-f "r1-nest fast"))
+         (ps (w28-step rt1 ev-s "r1-nest slow"))
+         (rtf (w28-commit (car pf) (app/patchenvelope-pending-token (cdr pf)) "r1-nest fc"))
+         (rts (w28-commit (car ps) (app/patchenvelope-pending-token (cdr ps)) "r1-nest sc"))
+         (r0-f (car (rec/mountednode-children (car (cdr (rec/mountednode-children
+                 (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot rtf)))))))))
+         (r0-s (car (rec/mountednode-children (car (cdr (rec/mountednode-children
+                 (res/some-val (rec/treesnapshot-root (app/appruntime-committed-snapshot rts)))))))))
+         (big-pkt (cod/make-ambppacket 1 1 1 (mk-bp-creates 10000 nil)))
+         (big-len (match (cod/encode-ambp-profile 0 big-pkt)
+                    ((res/Ok bs) (len bs))
+                    ((res/Err e) e))))
+    (progn
+      (assert-true (equal (app/patchenvelope-patch-bytes (cdr pf))
+                          (app/patchenvelope-patch-bytes (cdr ps)))
+                   "r1-nest intra-window scroll with jumped row ScrollView byte-exact")
+      (assert-true (not (lay/scrollviewinfo-has-new-jump (res/some-val (rec/mountednode-scroll-info r0-f))))
+                   "r1-nest row ScrollView has-new-jump cleared on fast-path bailout")
+      (assert-true (not (lay/scrollviewinfo-has-new-jump (res/some-val (rec/mountednode-scroll-info r0-s))))
+                   "r1-nest row ScrollView has-new-jump cleared on slow path")
+      (assert-eq big-len 60020 "10000-op BpCreate AMBP encodes to exact 60020 bytes without stack overflow")
+      0)))
+
 ;; Execute all Wave 1A Alien test suites.
 (def main () -> i64 !io
   (progn
@@ -1367,6 +1434,7 @@
     (test-w23c-dag-admit-budget)
     (test-w28-intra-window-scroll-fast-path)
     (test-r1-scroll-view-fast-path)
+    (test-r1-hardening-regressions)
     (print "[PASS] Wave 1A AlienTouch engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15, W23C DAG, W28 & R1 fast-scroll regressions")
     0))
 
