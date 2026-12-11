@@ -106,8 +106,30 @@
            (match (cube/extract-samples (f64-vec-make 27 (f64/ 0.0 0.0)) g0 l) ((r/Err _) t) ((r/Ok _) nil))
            (match (cube/extract-samples (f64-vec-make 27 -1.0) g0 l) ((r/Err _) t) ((r/Ok _) nil))))))
 
+;; Non-finite sign3/collinear? guards and skinny-triangle QEM normal-derivative underflow regression.
+(def review-qem-orient-hard () -> bool
+  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (p0 (g/make-point3 0.0 0.0 0.0)) (px (g/make-point3 1.0 0.0 0.0))
+         (py (g/make-point3 0.0 1.0 0.0)) (pz (g/make-point3 0.0 0.0 1.0))
+         (pnan (g/make-point3 nan 0.0 0.0)) (pinf (g/make-point3 inf 0.0 0.0))
+         (op (f64-vec-from-list (list 5.0e49 0.0 0.0 -9.0e49 1.0e-188 0.0 0.0 0.0 1.0e-188
+                                      0.0 0.0 -1.0e-188 -9.5e49 -1.0e-188 0.0 0.0 -1.0e-188 0.0)))
+         (of (i32-vec-from-list (list 0 1 2 0 2 5 0 5 3 0 3 1 4 2 1 4 5 2 4 3 5 4 1 3)))
+         (om (g/xyz-mesh op of)) (lim (g/geom3d-default-limits))
+         (qem-ok (match (p/geom3d-qem-decimate om 6 lim)
+                   ((r/Err _) nil)
+                   ((r/Ok m2)
+                    ;; Edge (0, 1) must not collapse onto -x where faces (0, 2, 5) and (0, 5, 3) invert 180 deg.
+                    (let ((pos2 (m/mesh-positions m2)))
+                      (and (fx= (m/mesh-tri-count m2) 6) (f64> (f64-vec-ref pos2 0) 0.0)))))))
+    (and (fx= (o/sign3 pnan px py pz) 0)
+         (fx= (o/sign3 pinf px py pz) 0)
+         (not (o/collinear? pnan pnan p0))
+         (not (o/collinear? pinf pinf p0))
+         qem-ok)))
+
 ;; The package gate runs the same regression entry on both native and AArch64 binaries.
 (def main () -> str
   (if (and (review-corner) (review-orphan) (review-tiny-taubin) (review-tiny-qem) (review-qem-offset)
-           (review-cube-yface) (review-validated-exports))
+           (review-cube-yface) (review-validated-exports) (review-qem-orient-hard))
     "GEOM3D_REVIEW_OK ALL_TESTS_PASSED" (error "geometry review regression")))
