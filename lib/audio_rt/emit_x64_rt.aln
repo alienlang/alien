@@ -7,10 +7,13 @@
 ;;; `emit-bank-state-resets`, `emit-validate-bank-stage`, `emit-drain-inline`).
 (module audio_rt.emit_x64_rt
   (export
-    MXCSR-OFF
+    ABI-SYSV ABI-WIN64 MXCSR-OFF WIN64-MXCSR-OFF
     bank-sched-base ro-pack-runtime-tables
     emit-fp-prologue emit-fp-epilogue emit-nonfp-prologue emit-nonfp-epilogue
+    emit-win64-fp-prologue emit-win64-fp-epilogue emit-win64-nonfp-prologue emit-win64-nonfp-epilogue
     emit-getters emit-prefault emit-position emit-init emit-param-set emit-table-set emit-bank-set emit-ring-push-n
+    emit-prefault-abi emit-position-abi emit-init-abi emit-param-set-abi
+    emit-table-set-abi emit-bank-set-abi emit-ring-push-n-abi
     emit-check-slab emit-bump-stat emit-apply-param-inline emit-bank-state-resets emit-validate-bank-stage
     emit-drain-inline)
 
@@ -20,8 +23,13 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.x64_enc :as enc)
 
-  ;; Fixed protected stack offset for saved caller `MXCSR` across all 5 FP-touching entries (`[rsp + 40]`).
+  ;; ABI selector: System V AMD64 ELF64 (`0`) vs Microsoft Windows x64 COFF (`1`).
+  (def ABI-SYSV () -> i64 0)
+  (def ABI-WIN64 () -> i64 1)
+
+  ;; Fixed protected stack offset for saved caller `MXCSR` across all 5 FP-touching entries (`[rsp + 40]` SysV, `[rsp + 56]` Win64).
   (def MXCSR-OFF () -> i64 40)
+  (def WIN64-MXCSR-OFF () -> i64 56)
 
   ;; Resolve slab offset of region `rn`.
   (def- slab-off ((p sc/Program) (rn str)) -> i64
@@ -127,6 +135,78 @@
   ;; Emit FP-entry epilogue: `vzeroupper` + unconditional `vldmxcsr [rsp + 40]` + callee-save restore + `ret`.
   (def emit-fp-epilogue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
     (emit-nonfp-epilogue (enc/x-vldmxcsr-m (enc/x-vzeroupper b) (enc/RSP) (MXCSR-OFF)) frame-bytes))
+
+  ;; ---- Frozen Microsoft Windows x64 Prologues & Epilogues (Phase 3 Design §4.1) ----
+
+  ;; Emit Win64 non-FP prologue (`push rbp; sub rsp, frame; mov [rsp+0..48], {rbx,rdi,rsi,r12..r15}`).
+  ;; Strictly linear (`39 B` for `frame <= 127`, `42 B` for `128..4080`), zero branches, `FrameRegister = 0`.
+  (def emit-win64-nonfp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b1 (enc/x-push b (enc/RBP)))
+           (b2 (enc/x-alu-ri b1 5 1 (enc/RSP) frame-bytes))
+           (b3 (enc/x-mov-mr b2 1 (enc/RSP) 0 (enc/RBX)))
+           (b4 (enc/x-mov-mr b3 1 (enc/RSP) 8 (enc/RDI)))
+           (b5 (enc/x-mov-mr b4 1 (enc/RSP) 16 (enc/RSI)))
+           (b6 (enc/x-mov-mr b5 1 (enc/RSP) 24 (enc/R12)))
+           (b7 (enc/x-mov-mr b6 1 (enc/RSP) 32 (enc/R13)))
+           (b8 (enc/x-mov-mr b7 1 (enc/RSP) 40 (enc/R14))))
+      (enc/x-mov-mr b8 1 (enc/RSP) 48 (enc/R15))))
+
+  ;; Emit Win64 non-FP epilogue restoring `{rbx, rdi, rsi, r12..r15}`, `rsp`, `rbp` and returning.
+  (def emit-win64-nonfp-epilogue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b1 (enc/x-mov-rm b 1 (enc/RBX) (enc/RSP) 0))
+           (b2 (enc/x-mov-rm b1 1 (enc/RDI) (enc/RSP) 8))
+           (b3 (enc/x-mov-rm b2 1 (enc/RSI) (enc/RSP) 16))
+           (b4 (enc/x-mov-rm b3 1 (enc/R12) (enc/RSP) 24))
+           (b5 (enc/x-mov-rm b4 1 (enc/R13) (enc/RSP) 32))
+           (b6 (enc/x-mov-rm b5 1 (enc/R14) (enc/RSP) 40))
+           (b7 (enc/x-mov-rm b6 1 (enc/R15) (enc/RSP) 48))
+           (b8 (enc/x-alu-ri b7 0 1 (enc/RSP) frame-bytes)))
+      (enc/x-ret (enc/x-pop b8 (enc/RBP)))))
+
+  ;; Save `xmm6..xmm15` to `[rsp + 64 + 16*k]` (`k = 0..9`) via 128-bit `vmovdqa` (`78 B` total).
+  (def- emit-win64-save-xmms ((b enc/X64Buf) (k i64)) -> enc/X64Buf
+    (if (fx>= k 10) b
+      (emit-win64-save-xmms (enc/x-vmov-mr b 18 (enc/RSP) (fx+ 64 (fx* k 16)) (fx+ 6 k)) (fx+ k 1))))
+
+  ;; Restore `xmm6..xmm15` from `[rsp + 64 + 16*k]` (`k = 0..9`) via 128-bit `vmovdqa`.
+  (def- emit-win64-rest-xmms ((b enc/X64Buf) (k i64)) -> enc/X64Buf
+    (if (fx>= k 10) b
+      (emit-win64-rest-xmms (enc/x-vmov-rm b 18 (fx+ 6 k) (enc/RSP) (fx+ 64 (fx* k 16))) (fx+ k 1))))
+
+  ;; Emit Win64 FP-entry prologue (`120 B` unwindable prologue saving GPRs + `xmm6..15`) followed by
+  ;; post-prologue canonical MXCSR isolation at `[rsp + 56]`. Preserves `rcx, rdx, r8, r9, xmm0..xmm5`.
+  (def emit-win64-fp-prologue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b0 (emit-win64-save-xmms (emit-win64-nonfp-prologue b frame-bytes) 0))
+           (lo-p (enc/buf-new-lbl b0)) (l-ok (car lo-p)) (b1 (cdr lo-p))
+           (b2 (enc/x-vstmxcsr-m b1 (enc/RSP) (WIN64-MXCSR-OFF)))
+           (b3 (enc/x-mov-rm b2 0 (enc/RAX) (enc/RSP) (WIN64-MXCSR-OFF)))
+           (b4 (enc/x-alu-ri b3 4 0 (enc/RAX) 65472))
+           (b5 (enc/x-alu-ri b4 7 0 (enc/RAX) 8064))
+           (b6 (enc/x-jcc b5 (enc/CC-E) l-ok))
+           (b7 (enc/x-vldmxcsr-rip b6 "Lx64_mxcsr_1f80")))
+      (enc/buf-def-lbl b7 l-ok)))
+
+  ;; Emit Win64 FP-entry epilogue: `vmovdqa xmm6..15 -> vzeroupper -> vldmxcsr [rsp+56] -> GPRs -> add rsp -> pop rbp -> ret`.
+  (def emit-win64-fp-epilogue ((b enc/X64Buf) (frame-bytes i64)) -> enc/X64Buf
+    (let* ((b1 (emit-win64-rest-xmms b 0))
+           (b2 (enc/x-vldmxcsr-m (enc/x-vzeroupper b1) (enc/RSP) (WIN64-MXCSR-OFF))))
+      (emit-win64-nonfp-epilogue b2 frame-bytes)))
+
+  ;; ABI helper: non-FP prologue dispatch.
+  (def- emit-nonfp-pro-abi ((b enc/X64Buf) (fb i64) (abi i64)) -> enc/X64Buf
+    (if (fx= abi (ABI-WIN64)) (emit-win64-nonfp-prologue b fb) (emit-nonfp-prologue b fb)))
+
+  ;; ABI helper: non-FP epilogue dispatch.
+  (def- emit-nonfp-epi-abi ((b enc/X64Buf) (fb i64) (abi i64)) -> enc/X64Buf
+    (if (fx= abi (ABI-WIN64)) (emit-win64-nonfp-epilogue b fb) (emit-nonfp-epilogue b fb)))
+
+  ;; ABI helper: FP prologue dispatch.
+  (def- emit-fp-pro-abi ((b enc/X64Buf) (fb i64) (abi i64)) -> enc/X64Buf
+    (if (fx= abi (ABI-WIN64)) (emit-win64-fp-prologue b fb) (emit-fp-prologue b fb)))
+
+  ;; ABI helper: FP epilogue dispatch.
+  (def- emit-fp-epi-abi ((b enc/X64Buf) (fb i64) (abi i64)) -> enc/X64Buf
+    (if (fx= abi (ABI-WIN64)) (emit-win64-fp-epilogue b fb) (emit-fp-epilogue b fb)))
 
   ;; ---- Shared Inline Primitives (slab check, stat bump, param apply, zero/copy, bank validation) ----
 
@@ -340,35 +420,48 @@
                                (fx* (len (sc/resetinit-values ri)) (ir/elem-bytes (ir/region-elem r))))
             p (cdr rs))))))
 
-  ;; Emit `<p>_prefault(const void *slab) -> i32` (zero FP/VEX ops).
-  (def emit-prefault ((p sc/Program)) -> enc/X64Buf
-    (let* ((b0 (emit-nonfp-prologue (enc/buf-new) 48))
+  ;; Emit `<p>_prefault(const void *slab) -> i32` (zero FP/VEX ops) for `abi` (`SysV | Win64`).
+  (def emit-prefault-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (fb (if w64 64 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (b0 (emit-nonfp-pro-abi (enc/buf-new) fb abi))
            (le-p (enc/buf-new-lbl b0)) (l-err (car le-p)) (b1 (cdr le-p))
            (lr-p (enc/buf-new-lbl b1)) (l-ret (car lr-p)) (b2 (cdr lr-p))
-           (b3 (emit-check-slab b2 p (enc/RDI) l-err))
+           (b3 (emit-check-slab b2 p r0 l-err))
            (b4 (emit-prefault-consts b3 p (sc/program-consts p)))
            (b5 (if (null (sc/program-params p)) b4
                  (emit-prefault-sym b4 "Lparam_meta" (fx* (len (sc/program-params p)) 32))))
            (b6 (emit-prefault-resets (emit-prefault-l2p b5 (sc/program-banks p)) p (sc/program-resets p)))
            (b7 (enc/x-jmp (enc/x-alu-rr b6 6 0 (enc/RAX) (enc/RAX)) l-ret))
            (b8 (enc/x-mov-ri32 (enc/buf-def-lbl b7 l-err) 0 (enc/RAX) -1)))
-      (emit-nonfp-epilogue (enc/buf-def-lbl b8 l-ret) 48)))
+      (emit-nonfp-epi-abi (enc/buf-def-lbl b8 l-ret) fb abi)))
 
-  ;; Emit `<p>_position(const void *slab, uint32_t *pos) -> i32` (zero FP/VEX ops).
-  (def emit-position ((p sc/Program)) -> enc/X64Buf
-    (let* ((b0 (emit-nonfp-prologue (enc/buf-new) 48))
+  ;; Emit System V `<p>_prefault(const void *slab) -> i32`.
+  (def emit-prefault ((p sc/Program)) -> enc/X64Buf (emit-prefault-abi p (ABI-SYSV)))
+
+  ;; Emit `<p>_position(const void *slab, uint32_t *pos) -> i32` (zero FP/VEX ops) for `abi` (`SysV | Win64`).
+  (def emit-position-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (fb (if w64 64 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (b0 (emit-nonfp-pro-abi (enc/buf-new) fb abi))
            (ls-p (enc/buf-new-lbl b0)) (l-slab (car ls-p)) (b1 (cdr ls-p))
            (la-p (enc/buf-new-lbl b1)) (l-arg (car la-p)) (b2 (cdr la-p))
            (lr-p (enc/buf-new-lbl b2)) (l-ret (car lr-p)) (b3 (cdr lr-p))
-           (b4 (emit-check-slab b3 p (enc/RDI) l-slab))
-           (b5 (enc/x-jcc (enc/x-test-rr b4 1 (enc/RSI) (enc/RSI)) (enc/CC-E) l-arg))
-           (b6 (enc/x-jcc (enc/x-test-ri b5 1 (enc/RSI) 3) (enc/CC-NE) l-arg))
-           (b7 (enc/x-mov-rm b6 0 (enc/RAX) (enc/RDI) 260))
-           (b8 (enc/x-mov-mr b7 0 (enc/RSI) 0 (enc/RAX)))
+           (b4 (emit-check-slab b3 p r0 l-slab))
+           (b5 (enc/x-jcc (enc/x-test-rr b4 1 r1 r1) (enc/CC-E) l-arg))
+           (b6 (enc/x-jcc (enc/x-test-ri b5 1 r1 3) (enc/CC-NE) l-arg))
+           (b7 (enc/x-mov-rm b6 0 (enc/RAX) r0 260))
+           (b8 (enc/x-mov-mr b7 0 r1 0 (enc/RAX)))
            (b9 (enc/x-jmp (enc/x-alu-rr b8 6 0 (enc/RAX) (enc/RAX)) l-ret))
            (b10 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b9 l-slab) 0 (enc/RAX) -1) l-ret))
            (b11 (enc/x-mov-ri32 (enc/buf-def-lbl b10 l-arg) 0 (enc/RAX) -2)))
-      (emit-nonfp-epilogue (enc/buf-def-lbl b11 l-ret) 48)))
+      (emit-nonfp-epi-abi (enc/buf-def-lbl b11 l-ret) fb abi)))
+
+  ;; Emit System V `<p>_position(const void *slab, uint32_t *pos) -> i32`.
+  (def emit-position ((p sc/Program)) -> enc/X64Buf (emit-position-abi p (ABI-SYSV)))
 
   ;; Emit dispatch cases for `table_set` (`rbx=slab, r12d=tid, r13=data, r14d=n`).
   (def- emit-table-set-cases ((b enc/X64Buf) (p sc/Program) (ts (list sc/TableSpec))
@@ -398,13 +491,19 @@
              (b11 (enc/buf-def-lbl (enc/x-jmp b10 l-ok) l-next)))
         (emit-table-set-cases b11 p (cdr ts) l-ok l-arg))))
 
-  ;; Emit `<p>_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) -> i32` (zero FP/VEX ops).
-  (def emit-table-set ((p sc/Program)) -> enc/X64Buf
-    (let* ((b0 (emit-nonfp-prologue (enc/buf-new) 48))
-           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI))
-                                                         0 (enc/R12) (enc/RSI))
-                                           1 (enc/R13) (enc/RDX))
-                             0 (enc/R14) (enc/RCX)))
+  ;; Emit `<p>_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) -> i32` for `abi`.
+  (def emit-table-set-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (fb (if w64 64 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (r2 (if w64 (enc/R8) (enc/RDX)))
+           (r3 (if w64 (enc/R9) (enc/RCX)))
+           (b0 (emit-nonfp-pro-abi (enc/buf-new) fb abi))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) r0)
+                                                         0 (enc/R12) r1)
+                                           1 (enc/R13) r2)
+                             0 (enc/R14) r3))
            (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
            (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
            (lo-p (enc/buf-new-lbl b3)) (l-ok (car lo-p)) (b4 (cdr lo-p))
@@ -416,7 +515,10 @@
            (b10 (enc/x-jmp (enc/x-alu-rr (enc/buf-def-lbl b9 l-ok) 6 0 (enc/RAX) (enc/RAX)) l-ret))
            (b11 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b10 l-slab) 0 (enc/RAX) -1) l-ret))
            (b12 (enc/x-mov-ri32 (enc/buf-def-lbl b11 l-arg) 0 (enc/RAX) -2)))
-      (emit-nonfp-epilogue (enc/buf-def-lbl b12 l-ret) 48)))
+      (emit-nonfp-epi-abi (enc/buf-def-lbl b12 l-ret) fb abi)))
+
+  ;; Emit System V `<p>_table_set`.
+  (def emit-table-set ((p sc/Program)) -> enc/X64Buf (emit-table-set-abi p (ABI-SYSV)))
 
   ;; ---- 3 FP Setup Entries (`_init`, `_param_set`, `_bank_set`) ----
 
@@ -497,15 +599,19 @@
                  (b10 (enc/x-jcc (enc/x-alu-ri b9 7 0 (enc/RCX) (len ds)) (enc/CC-B) lt)))
             (emit-init-banks b10 p (cdr bs)))))))
 
-  ;; Emit `<p>_init(void *slab, uint32_t sample_rate) -> i32` (with MXCSR isolation + `vzeroupper`).
-  (def emit-init ((p sc/Program)) -> enc/X64Buf
-    (let* ((lay (sc/program-layout p))
+  ;; Emit `<p>_init(void *slab, uint32_t sample_rate) -> i32` (with MXCSR isolation + `vzeroupper`) for `abi`.
+  (def emit-init-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (fb (if w64 224 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (lay (sc/program-layout p))
            (al (lay/layout-slab-align lay))
            (sb (lay/layout-slab-bytes lay))
            (lh (layout-hash-halves p))
            (sched-off (slab-off p (sc/program-sched p)))
-           (b0 (emit-fp-prologue (enc/buf-new) 48))
-           (b1 (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI)) 0 (enc/R12) (enc/RSI)))
+           (b0 (emit-fp-pro-abi (enc/buf-new) fb abi))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) r0) 0 (enc/R12) r1))
            (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
            (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
            (lo-p (enc/buf-new-lbl b3)) (l-ok (car lo-p)) (b4 (cdr lo-p))
@@ -530,12 +636,21 @@
            (b21 (enc/x-jmp (enc/x-alu-rr b20 6 0 (enc/RAX) (enc/RAX)) l-ret))
            (b22 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b21 l-slab) 0 (enc/RAX) -1) l-ret))
            (b23 (enc/x-mov-ri32 (enc/buf-def-lbl b22 l-arg) 0 (enc/RAX) -2)))
-      (emit-fp-epilogue (enc/buf-def-lbl b23 l-ret) 48)))
+      (emit-fp-epi-abi (enc/buf-def-lbl b23 l-ret) fb abi)))
 
-  ;; Emit `<p>_param_set(void *slab, uint32_t id, double value) -> i32` (with MXCSR isolation + `vzeroupper`).
-  (def emit-param-set ((p sc/Program)) -> enc/X64Buf
-    (let* ((b0 (emit-fp-prologue (enc/buf-new) 48))
-           (b1 (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI)) 0 (enc/R12) (enc/RSI)))
+  ;; Emit System V `<p>_init`.
+  (def emit-init ((p sc/Program)) -> enc/X64Buf (emit-init-abi p (ABI-SYSV)))
+
+  ;; Emit `<p>_param_set(void *slab, uint32_t id, double value) -> i32` for `abi` (`xmm0` SysV, `xmm2` Win64).
+  (def emit-param-set-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (fb (if w64 224 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (b0 (emit-fp-pro-abi (enc/buf-new) fb abi))
+           (b1a (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) r0) 0 (enc/R12) r1))
+           ;; On Win64, `double value` arrives in positional slot 2 (`xmm2`); copy to `xmm0` before `apply-param-inline`.
+           (b1 (if w64 (enc/x-vmov-rr b1a 0 2) b1a))
            (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
            (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
            (lr-p (enc/buf-new-lbl b3)) (l-ret (car lr-p)) (b4 (cdr lr-p))
@@ -544,7 +659,10 @@
            (b7 (enc/x-jmp (enc/x-alu-rr b6 6 0 (enc/RAX) (enc/RAX)) l-ret))
            (b8 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b7 l-slab) 0 (enc/RAX) -1) l-ret))
            (b9 (enc/x-mov-ri32 (enc/buf-def-lbl b8 l-arg) 0 (enc/RAX) -2)))
-      (emit-fp-epilogue (enc/buf-def-lbl b9 l-ret) 48)))
+      (emit-fp-epi-abi (enc/buf-def-lbl b9 l-ret) fb abi)))
+
+  ;; Emit System V `<p>_param_set`.
+  (def emit-param-set ((p sc/Program)) -> enc/X64Buf (emit-param-set-abi p (ABI-SYSV)))
 
   ;; Validate host `const double *coeffs` (`r13`) directly without mutating slab `stage`.
   (def- emit-validate-bank-coeffs ((b enc/X64Buf) (bk sc/BankSpec) (l-fail i64)) -> enc/X64Buf
@@ -601,13 +719,19 @@
              (b15 (enc/buf-def-lbl (enc/x-jmp b14 l-ok) l-next)))
         (emit-bank-set-cases b15 p (cdr bs) sbase l-ok l-arg l-unst))))
 
-  ;; Emit `<p>_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) -> i32` (MXCSR + `vzeroupper`).
-  (def emit-bank-set ((p sc/Program)) -> enc/X64Buf
-    (let* ((b0 (emit-fp-prologue (enc/buf-new) 48))
-           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI))
-                                                         0 (enc/R12) (enc/RSI))
-                                           1 (enc/R13) (enc/RDX))
-                             0 (enc/R14) (enc/RCX)))
+  ;; Emit `<p>_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) -> i32` for `abi`.
+  (def emit-bank-set-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (fb (if w64 224 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (r2 (if w64 (enc/R8) (enc/RDX)))
+           (r3 (if w64 (enc/R9) (enc/RCX)))
+           (b0 (emit-fp-pro-abi (enc/buf-new) fb abi))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) r0)
+                                                         0 (enc/R12) r1)
+                                           1 (enc/R13) r2)
+                             0 (enc/R14) r3))
            (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
            (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
            (lu-p (enc/buf-new-lbl b3)) (l-unst (car lu-p)) (b4 (cdr lu-p))
@@ -621,7 +745,10 @@
            (b12 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b11 l-slab) 0 (enc/RAX) -1) l-ret))
            (b13 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b12 l-arg) 0 (enc/RAX) -2) l-ret))
            (b14 (enc/x-mov-ri32 (enc/buf-def-lbl b13 l-unst) 0 (enc/RAX) -5)))
-      (emit-fp-epilogue (enc/buf-def-lbl b14 l-ret) 48)))
+      (emit-fp-epi-abi (enc/buf-def-lbl b14 l-ret) fb abi)))
+
+  ;; Emit System V `<p>_bank_set`.
+  (def emit-bank-set ((p sc/Program)) -> enc/X64Buf (emit-bank-set-abi p (ABI-SYSV)))
 
   ;; ---- Event Unit Classification (`ring_push_n` stride=24 & `drain` stride=32) ----
 
@@ -785,17 +912,22 @@
            (b30 (enc/x-mov-rr (enc/buf-def-lbl b29 l-ok) 0 (enc/RAX) (enc/R11))))
       (enc/x-mov-rr b30 0 (enc/RDX) (enc/R10))))
 
-  ;; Emit `<p>_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n) -> i32` (zero FP/VEX ops).
-  (def emit-ring-push-n ((p sc/Program)) -> enc/X64Buf
-    (let* ((k (sc/program-kernel p))
+  ;; Emit `<p>_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n) -> i32` (zero FP/VEX ops) for `abi`.
+  (def emit-ring-push-n-abi ((p sc/Program) (abi i64)) -> enc/X64Buf
+    (let* ((w64 (fx= abi (ABI-WIN64)))
+           (cslot (if w64 64 48))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (r2 (if w64 (enc/R8) (enc/RDX)))
+           (k (sc/program-kernel p))
            (gg (ir/kernel-group-g k))
            (rcap (fxshl 1 (ir/kernel-ring-log2 k)))
            (rmask (fx- rcap 1))
            (roff (slab-off p (sc/program-ring p)))
-           ;; Frame 96 bytes: `[rsp+0..39]` saves, `[rsp+48..79]` classify scratch
-           (b0 (emit-nonfp-prologue (enc/buf-new) 96))
+           ;; Frame 96 bytes: SysV `[0..39]` saves + `[48..79]` scratch; Win64 `[0..55]` saves + `[64..95]` scratch.
+           (b0 (emit-nonfp-pro-abi (enc/buf-new) 96 abi))
            ;; `rbx=slab, r12=evs, r13d=n, r14d=off`
-           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) (enc/RDI)) 1 (enc/R12) (enc/RSI)) 0 (enc/R13) (enc/RDX)))
+           (b1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr b0 1 (enc/RBX) r0) 1 (enc/R12) r1) 0 (enc/R13) r2))
            (ls-p (enc/buf-new-lbl b1)) (l-slab (car ls-p)) (b2 (cdr ls-p))
            (la-p (enc/buf-new-lbl b2)) (l-arg (car la-p)) (b3 (cdr la-p))
            (lm-p (enc/buf-new-lbl b3)) (l-malf (car lm-p)) (b4 (cdr lm-p))
@@ -812,7 +944,7 @@
            (lvd-p (enc/buf-new-lbl b13)) (l-vdn (car lvd-p)) (b14 (cdr lvd-p))
            (b15 (enc/x-jcc (enc/x-alu-rr (enc/buf-def-lbl b14 l-val) 7 0 (enc/R14) (enc/R13)) (enc/CC-AE) l-vdn))
            (b16 (enc/x-alu-rr (enc/x-mov-rr b15 0 (enc/R15) (enc/R13)) 5 0 (enc/R15) (enc/R14))) ;; r15d = avail = n - off
-           (b17 (emit-classify-unit b16 p (enc/R12) 24 (enc/R14) (enc/R15) 48 l-malf))
+           (b17 (emit-classify-unit b16 p (enc/R12) 24 (enc/R14) (enc/R15) cslot l-malf))
            (b18 (enc/x-jcc (enc/x-test-rr b17 0 (enc/RAX) (enc/RAX)) (enc/CC-E) l-malf))
            (b19 (enc/x-jcc (enc/x-alu-rr b18 7 0 (enc/RAX) (enc/R15)) (enc/CC-A) l-malf))
            (b20 (enc/x-jmp (enc/x-alu-rr b19 0 0 (enc/R14) (enc/RAX)) l-val))
@@ -844,7 +976,10 @@
            (b43 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b42 l-arg) 0 (enc/RAX) -2) l-ret))
            (b44 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b43 l-malf) 0 (enc/RAX) -4) l-ret))
            (b45 (enc/x-mov-ri32 (enc/buf-def-lbl b44 l-full) 0 (enc/RAX) -3)))
-      (emit-nonfp-epilogue (enc/buf-def-lbl b45 l-ret) 96)))
+      (emit-nonfp-epi-abi (enc/buf-def-lbl b45 l-ret) 96 abi)))
+
+  ;; Emit System V `<p>_ring_push_n`.
+  (def emit-ring-push-n ((p sc/Program)) -> enc/X64Buf (emit-ring-push-n-abi p (ABI-SYSV)))
 
   ;; ---- Inline Event Ring Drain (`process` / `process_interleaved`) ----
 

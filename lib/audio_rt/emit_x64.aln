@@ -7,8 +7,9 @@
 ;;; on the 5 FP entries, zero FP/VEX ops on the 13 non-FP entries, and fail-closed `audio_rt.x64_audit` gating.
 (module audio_rt.emit_x64
   (export
+    ABI-SYSV ABI-WIN64
     X64Parts make-x64parts x64parts-text x64parts-rodata x64parts-rodata-align x64parts-syms x64parts-rels
-    emit-x64-parts emit-x64-elf
+    emit-x64-parts emit-x64-parts-abi emit-x64-elf emit-x64-coff
     emit-x64-dispatcher-elf emit-x64-fallback-wrapper-elf)
 
   (import result :as res)
@@ -18,12 +19,17 @@
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.x64_enc :as enc)
   (import audio_rt.x64_obj_elf :as oe)
+  (import audio_rt.x64_obj_coff :as oc)
   (import audio_rt.x64_regalloc :as ra)
   (import audio_rt.emit_x64_expr :as ex)
   (import audio_rt.emit_x64_rt :as rt)
   (import audio_rt.emit_x64_xf :as xf)
   (import audio_rt.emit_x64_vec :as vec)
   (import audio_rt.x64_audit :as au)
+
+  ;; Re-export ABI selector constants (`ABI-SYSV = 0`, `ABI-WIN64 = 1`).
+  (def ABI-SYSV () -> i64 (rt/ABI-SYSV))
+  (def ABI-WIN64 () -> i64 (rt/ABI-WIN64))
 
   ;; Assembled x86-64 section payloads, symbol table, and relocations prior to ELF64 wrapping.
   (struct X64Parts
@@ -903,10 +909,11 @@
            (b43 (enc/x-jmp (enc/x-alu-rr b42 6 0 (enc/RAX) (enc/RAX)) l-ret)))
       (cons b43 (cdr rpr))))
 
-  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`).
-  ;; Fails closed if total stack frame exceeds 4096 bytes.
-  (def- emit-process-fn ((p sc/Program) (interleaved bool)) -> (res/Result enc/X64Buf str)
-    (let* ((k (sc/program-kernel p))
+  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`) for `abi`.
+  ;; Returns `(buf . frame-sz)`; fails closed if total stack frame exceeds `4080` bytes.
+  (def- emit-process-fn-abi ((p sc/Program) (interleaved bool) (abi i64)) -> (res/Result (pair enc/X64Buf i64) str)
+    (let* ((w64 (fx= abi (rt/ABI-WIN64)))
+           (k (sc/program-kernel p))
            (maxf (ir/kernel-max-frames k))
            (ci (ir/kernel-chans-in k))
            (co (ir/kernel-chans-out k))
@@ -915,10 +922,10 @@
            (dmap (build-delay-map (sc/program-delays p) 0 (map)))
            (osp (build-out-slots p sts 0 0 (map) (map)))
            (out-map (car osp)) (xf-map (car (cdr osp))) (n-outs (cdr (cdr osp)))
-           ;; Protected prologue [0..47] (callee-saves 0..39 + saved MXCSR @ 40),
-           ;; tmp-off [48..143] (96B: drain/seg/xf scratch), out-base [144..], eval-base, loc-base.
-           (tmp-off 48)
-           (out-base 144)
+           ;; SysV protected [0..47], tmp-off=48, out-base=144;
+           ;; Win64 protected [0..223] (7 GPRs + MXCSR@56 + xmm6..15), tmp-off=224, out-base=320.
+           (tmp-off (if w64 224 48))
+           (out-base (if w64 320 144))
            (stride (if (prog-uses-ymm-p p) 32 16))
            (eval-base (fx+ out-base (align16 (fx* n-outs 4))))
            (max-dep (fx+ (max-prog-eval-depth p sts 2048 1) 2))
@@ -937,13 +944,18 @@
            (max-sp (ex/lp-max-spills (cdr dry)))
            (frame-sz (align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) stride)))))
       (if (fx> frame-sz 4080)
-        (res/Err (cat "emit_x64: stack frame " (str frame-sz) " bytes exceeds 4096-byte limit"))
-        (let* ((bp0 (rt/emit-fp-prologue (enc/buf-new) frame-sz))
-               ;; Move incoming args: `rbx=rdi(slab), r12=rsi(in), r13=rdx(out), r14d=ecx(frames)`
-               (bp1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr bp0 1 (enc/RBX) (enc/RDI))
-                                                              1 (enc/R12) (enc/RSI))
-                                                1 (enc/R13) (enc/RDX))
-                                  0 (enc/R14) (enc/RCX)))
+        (res/Err (cat "emit_x64: stack frame " (str frame-sz) " bytes exceeds 4080-byte limit"))
+        (let* ((bp0 (if w64 (rt/emit-win64-fp-prologue (enc/buf-new) frame-sz)
+                      (rt/emit-fp-prologue (enc/buf-new) frame-sz)))
+               (r0 (if w64 (enc/RCX) (enc/RDI)))
+               (r1 (if w64 (enc/RDX) (enc/RSI)))
+               (r2 (if w64 (enc/R8) (enc/RDX)))
+               (r3 (if w64 (enc/R9) (enc/RCX)))
+               ;; Move incoming args: `rbx=arg0(slab), r12=arg1(in), r13=arg2(out), r14d=arg3(frames)`
+               (bp1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr bp0 1 (enc/RBX) r0)
+                                                              1 (enc/R12) r1)
+                                                1 (enc/R13) r2)
+                                  0 (enc/R14) r3))
                (ls-p (enc/buf-new-lbl bp1)) (l-slab (car ls-p)) (bp2 (cdr ls-p))
                (la-p (enc/buf-new-lbl bp2)) (l-arg (car la-p)) (bp3 (cdr la-p))
                (lr-p (enc/buf-new-lbl bp3)) (l-ret (car lr-p)) (bp4 (cdr lr-p))
@@ -953,8 +965,10 @@
                ;; Error exits -> shared epilogue `l-ret`
                (be1 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl (car cr) l-slab) 0 (enc/RAX) -1) l-ret))
                (be2 (enc/x-mov-ri32 (enc/buf-def-lbl be1 l-arg) 1 (enc/RCX) 1))
-               (be3 (enc/x-mov-ri32 (rt/emit-bump-stat be2 p (enc/RBX) 0 (enc/RCX)) 0 (enc/RAX) -2)))
-          (res/Ok (rt/emit-fp-epilogue (enc/buf-def-lbl be3 l-ret) frame-sz))))))
+               (be3 (enc/x-mov-ri32 (rt/emit-bump-stat be2 p (enc/RBX) 0 (enc/RCX)) 0 (enc/RAX) -2))
+               (bf (if w64 (rt/emit-win64-fp-epilogue (enc/buf-def-lbl be3 l-ret) frame-sz)
+                     (rt/emit-fp-epilogue (enc/buf-def-lbl be3 l-ret) frame-sz))))
+          (res/Ok (cons bf frame-sz))))))
 
   ;; ---- Module Assembly Across All 18 Exported C ABI Symbols ----
 
@@ -984,8 +998,29 @@
         (link-fns nm (cdr fns) (fx+ (fx+ off clen) pad) tchunks1 (cons sym syms)
                   (append (reverse frels) rels)))))
 
-  ;; Validate `p` (must be `fused` profile) and assemble all 18 C ABI functions + `.rodata`.
-  (def emit-x64-parts ((p sc/Program)) -> (res/Result X64Parts str)
+  ;; Lookup `ObjSym` by exact name in `syms`.
+  (def- find-objsym ((syms (list oe/ObjSym)) (nm str)) -> (? oe/ObjSym)
+    (cond ((null syms) nil) ((equal (oe/objsym-name (car syms)) nm) (car syms)) (t (find-objsym (cdr syms) nm))))
+
+  ;; Build `CoffUnwind` records for the 9 non-getter Win64 entries from assembled symbols and frame sizes.
+  (def- build-win64-unwinds ((nm str) (syms (list oe/ObjSym)) (specs (list (pair str (pair i64 bool))))
+                             (acc (list oc/CoffUnwind))) -> (list oc/CoffUnwind)
+    (if (null specs) (reverse acc)
+      (let* ((sp (car specs))
+             (snm (cat nm (car sp)))
+             (fsz (car (cdr sp)))
+             (fp (cdr (cdr sp)))
+             (sy (find-objsym syms snm)))
+        (if (null sy)
+          (build-win64-unwinds nm syms (cdr specs) acc)
+          (build-win64-unwinds nm syms (cdr specs)
+                               (cons (oc/make-coffunwind snm (oe/objsym-offset sy)
+                                                         (fx+ (oe/objsym-offset sy) (oe/objsym-size sy))
+                                                         fsz fp) acc))))))
+
+  ;; Validate `p` (must be `fused` profile) and assemble all 18 C ABI functions + `.rodata` for `abi`.
+  ;; Internal helper returning `(X64Parts . (fsz-proc . fsz-inter))`.
+  (def- emit-x64-parts-with-frames ((p sc/Program) (abi i64)) -> (res/Result (pair X64Parts (pair i64 i64)) str)
     (let ((vs (sc/program-violations p))
           (k (sc/program-kernel p)))
       (cond
@@ -993,28 +1028,39 @@
         ((not (ir/kernel-fused k))
          (res/Err "emit_x64: direct x86-64 AVX2/FMA backend requires the fused floating-point profile"))
         (t
-         (match (emit-process-fn p nil)
+         (match (emit-process-fn-abi p nil abi)
            ((res/Err m) (res/Err m))
            ((res/Ok pf-p)
-            (match (emit-process-fn p t)
+            (match (emit-process-fn-abi p t abi)
               ((res/Err m) (res/Err m))
               ((res/Ok pf-i)
                (let* ((nm (ir/kernel-name k))
                       (rp (rt/ro-pack-runtime-tables p))
                       (fns (append (rt/emit-getters p)
-                                   (list (cons "_init" (rt/emit-init p))
-                                         (cons "_param_set" (rt/emit-param-set p))
-                                         (cons "_table_set" (rt/emit-table-set p))
-                                         (cons "_bank_set" (rt/emit-bank-set p))
-                                         (cons "_prefault" (rt/emit-prefault p))
-                                         (cons "_position" (rt/emit-position p))
-                                         (cons "_ring_push_n" (rt/emit-ring-push-n p))
-                                         (cons "_process" pf-p)
-                                         (cons "_process_interleaved" pf-i))))
+                                   (list (cons "_init" (rt/emit-init-abi p abi))
+                                         (cons "_param_set" (rt/emit-param-set-abi p abi))
+                                         (cons "_table_set" (rt/emit-table-set-abi p abi))
+                                         (cons "_bank_set" (rt/emit-bank-set-abi p abi))
+                                         (cons "_prefault" (rt/emit-prefault-abi p abi))
+                                         (cons "_position" (rt/emit-position-abi p abi))
+                                         (cons "_ring_push_n" (rt/emit-ring-push-n-abi p abi))
+                                         (cons "_process" (car pf-p))
+                                         (cons "_process_interleaved" (car pf-i)))))
                       (lnk (link-fns nm fns 0 nil nil nil))
                       (text (car lnk)) (tsym (car (cdr lnk))) (rels (cdr (cdr lnk)))
                       (all-syms (append (enc/ro-syms rp) tsym)))
-                 (res/Ok (make-X64Parts text (enc/ro-bytes rp) (enc/ro-align rp) all-syms rels)))))))))))
+                 (res/Ok (cons (make-X64Parts text (enc/ro-bytes rp) (enc/ro-align rp) all-syms rels)
+                               (cons (cdr pf-p) (cdr pf-i)))))))))))))
+
+  ;; Assemble all 18 C ABI functions + `.rodata` for `abi` (`ABI-SYSV` or `ABI-WIN64`).
+  (def emit-x64-parts-abi ((p sc/Program) (abi i64)) -> (res/Result X64Parts str)
+    (match (emit-x64-parts-with-frames p abi)
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Assemble all 18 System V AMD64 C ABI functions + `.rodata`.
+  (def emit-x64-parts ((p sc/Program)) -> (res/Result X64Parts str)
+    (emit-x64-parts-abi p (rt/ABI-SYSV)))
 
   ;; Emit and fail-closed sections 6.5/6.6 audit a freestanding direct x86-64 AVX2/FMA ELF64 `.o` object.
   (def emit-x64-elf ((p sc/Program)) -> (res/Result str str)
@@ -1027,6 +1073,32 @@
          ((res/Ok bs)
           (let ((errs (au/audit-x64-elf p bs)))
             (if (null errs) (res/Ok bs) (res/Err (cat "emit_x64: elf audit failed: " (car errs))))))))))
+
+  ;; Emit and fail-closed Phase 3 section 4.1 audit a freestanding Windows x64 COFF `.obj` object.
+  (def emit-x64-coff ((p sc/Program)) -> (res/Result str str)
+    (match (emit-x64-parts-with-frames p (rt/ABI-WIN64))
+      ((res/Err m) (res/Err m))
+      ((res/Ok pr)
+       (let* ((pt (car pr))
+              (fsz-p (car (cdr pr)))
+              (fsz-i (cdr (cdr pr)))
+              (nm (ir/kernel-name (sc/program-kernel p)))
+              (specs (list (cons "_init" (cons 224 t))
+                           (cons "_param_set" (cons 224 t))
+                           (cons "_table_set" (cons 64 nil))
+                           (cons "_bank_set" (cons 224 t))
+                           (cons "_prefault" (cons 64 nil))
+                           (cons "_position" (cons 64 nil))
+                           (cons "_ring_push_n" (cons 96 nil))
+                           (cons "_process" (cons fsz-p t))
+                           (cons "_process_interleaved" (cons fsz-i t))))
+              (uws (build-win64-unwinds nm (X64Parts-syms pt) specs nil)))
+         (match (oc/emit-x64-coff-reloc (X64Parts-text pt) (X64Parts-rodata pt) (X64Parts-rodata-align pt)
+                                        (X64Parts-syms pt) (X64Parts-rels pt) uws)
+           ((res/Err m) (res/Err m))
+           ((res/Ok bs)
+            (let ((errs (au/audit-x64-coff p bs)))
+              (if (null errs) (res/Ok bs) (res/Err (cat "emit_x64: coff audit failed: " (car errs)))))))))))
 
   ;; ---- Baseline-SSE2 Fallback Dispatcher & Always-Fallback Wrapper Emitters (Section 2.1) ----
 

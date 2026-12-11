@@ -46,6 +46,41 @@ struct adsp_event {
 _Static_assert(sizeof(struct adsp_event) == 24 && _Alignof(struct adsp_event) == 8,
                "struct adsp_event ABI mismatch");
 
+/* ---- Phase 3 section 4.2: Immutable Plugin Metadata Descriptor (CLAP / AUv3) ---- */
+#define ADSP_MAX_PARAMS 64u
+#define ADSP_MAX_VOICES 64u
+#define ADSP_PARAM_NONE UINT32_MAX
+#define ADSP_PITCH_HZ 0u
+#define ADSP_PITCH_DT_NORM 1u
+
+struct adsp_param_desc {
+  uint32_t id;         /* Arbitrary kernel parameter ID (decoupled from descriptor slot index 0..param_count-1). */
+  const char *name;    /* Immutable NUL-terminated ASCII parameter name. */
+  double min_val;      /* Lower bound (inclusive). */
+  double max_val;      /* Upper bound (inclusive). */
+  double default_val;  /* Default value in [min_val, max_val]. */
+};
+
+struct adsp_note_map {
+  uint32_t voice_count;   /* <= ADSP_MAX_VOICES (64). */
+  uint32_t base_param_id; /* Base kernel param ID for voice 0. */
+  uint32_t param_stride;  /* Kernel param ID stride per voice (1 for W3_synth64). */
+  uint32_t gate_off;      /* Gate param offset: id = base + v * stride + gate_off. */
+  uint32_t freq_off;      /* Pitch param offset: id = base + v * stride + freq_off. */
+  uint32_t vel_off;       /* Velocity param offset, or ADSP_PARAM_NONE when absent. */
+  uint32_t pitch_unit;    /* ADSP_PITCH_HZ or ADSP_PITCH_DT_NORM (freq_hz / sample_rate). */
+};
+
+struct adsp_plugin_desc {
+  uint32_t abi_version;                /* Must equal ADSP_ABI_VERSION_V1. */
+  const char *id;                      /* Reverse-DNS unique plugin identifier. */
+  const char *name;                    /* Human-readable plugin name. */
+  uint32_t param_count;                /* <= ADSP_MAX_PARAMS (64). */
+  const struct adsp_param_desc *params;/* Immutable array of param_count entries (indexed by slot_idx). */
+  const struct adsp_note_map *note_map;/* Optional polyphonic note map (NULL for non-instrument FX). */
+  uint32_t state_version;              /* Version tag for host state save/load serialization. */
+};
+
 #define ADSP_DECLARE_KERNEL(p)                                                                 \
   uint32_t p##_abi_version(void);                                                              \
   uint64_t p##_layout_hash(void);                                                              \
