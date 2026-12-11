@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3518,5 +3518,84 @@ func xaAirWproofStPeerDropP() any {
 		(xaAirVParamFacts(nth(0, ps)) == nil) &&
 		alEqual(xaAirVParamFacts(nth(1, ps)), []any{[]any{"len-of", "a"}}) &&
 		alEq(xaAirWproofPeerDrop(d), d))
+}
+
+// Self-test helper: verify AIR-L len/range IPA (call + tailcall), AIR-H plist IPA, x86-64 sv-nomv promotion,
+// and KD constant seeding all propagate W13-C worker (`__air_u_*`) call sites into their checked fallback partners.
+func xaAirWproofIpaStP() any {
+	lrSrc := alCat("(air-module st_wp_lr\n", "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n", "      (= (o val) (h.const (i 1)) (facts fix)) (= (r0 val) (call (sym __air_u_f) z))\n", "      (= (r1 val) (call (sym f) o)) (ret r1))))")
+	tcSrc := alCat("(air-module st_wp_tc\n", "  (func f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (z val) (h.const (i 0)) (facts fix))\n", "      (= (o val) (h.const (i 2)) (facts fix)) (= (r1 val) (call (sym f) o))\n", "      (tailcall (sym __air_u_f) z))))")
+	plSrc := alCat("(air-module st_wp_pl\n", "  (func f ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (ret x)))\n", "  (func __air_u_f ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (ret x)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (n val) (h.const (i 42)) (facts fix))\n", "      (= (e val) (h.const nil) (facts (tag 7))) (= (r0 val) (call (sym __air_u_f) n))\n", "      (= (r1 val) (call (sym f) e)) (ret r1))))")
+	svSrc := alCat("(air-module st_wp_sv\n", "  (func f ((x val)) -> (val) (attrs (effects read write alloc))\n", "    (block entry ((x val)) (= (r val) (call.rt (sym rt_b_apply) x x)) (ret r)))\n", "  (func __air_u_f ((x val)) -> (val)\n", "    (block entry ((x val)) (ret x)))\n", "  (func caller ((x val)) -> (val) (attrs (ipa-owner main))\n", "    (block entry ((x val)) (= (r val) (call (sym __air_u_f) x)) (ret r))))")
+	kdSrc := alCat("(air-module st_wp_kd\n", "  (func f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n", "  (func __air_u_f ((w val (fix))) -> (val) (block entry ((w val (fix))) (ret w)))\n", "  (func main ((k val)) -> (val) (attrs entry)\n", "    (block entry ((k val)) (= (a val) (h.const (i -5)) (facts fix))\n", "      (= (b val) (h.const (i 10)) (facts fix)) (= (r0 val) (call (sym __air_u_f) a))\n", "      (= (r1 val) (call (sym f) b)) (ret r1))))")
+	lrP := xaAirParseStr(lrSrc)
+	tcP := xaAirParseStr(tcSrc)
+	plP := xaAirParseStr(plSrc)
+	svP := xaAirParseStr(svSrc)
+	kdP := xaAirParseStr(kdSrc)
+	lrFns := func() any { if alTruthy(xaAirErrP(lrP)) { return nil }; return xaAirIpaLenRangeLMod(xaAirModFuncs(alTail(lrP)), nil) }()
+	tcFns := func() any { if alTruthy(xaAirErrP(tcP)) { return nil }; return xaAirIpaLenRangeLMod(xaAirModFuncs(alTail(tcP)), nil) }()
+	plFns := func() any { if alTruthy(xaAirErrP(plP)) { return nil }; return xaAirIpaPlistMod(xaAirModFuncs(alTail(plP)), map[any]any{}) }()
+	svFns0 := func() any { if alTruthy(xaAirErrP(svP)) { return nil }; return xaAirModFuncs(alTail(svP)) }()
+	svC0 := func() any { if (pairp(svFns0) && pairp(alTail(svFns0)) && pairp(alTail(alTail(svFns0)))) { return nth(2, svFns0) }; return nil }()
+	svC1 := func() any {
+		if (svC0 == nil) {
+			return nil
+		} else {
+			return xaAirMkFn(
+				xaAirFnName(svC0),
+				xaAirFnParams(svC0),
+				xaAirFnRets(svC0),
+				xaAirFnEffects(svC0),
+				xaAirFnCaps(svC0),
+				xaAirFnBlocks(svC0),
+				xaAirFnValtbl(svC0),
+				xaAirFnValord(svC0),
+				xaAirFnBlkidx(svC0),
+				alCons("sv-nomv-a64", xaAirFnAttrs(svC0)),
+			)
+		}
+	}()
+	svFns := func() any { if (svC1 == nil) { return nil }; return xaAirIpaSvnmPromoteX64([]any{nth(0, svFns0), nth(1, svFns0), svC1}) }()
+	kdSr := func() any { if alTruthy(xaAirErrP(kdP)) { return nil }; return xaAirOptKdCollectSeeds(xaAirModFuncs(alTail(kdP)), nil) }()
+	lrR := func() any { if pairp(lrFns) { return xaAirOptKbParamRng(xaAirVParamFacts(alHead(xaAirFnParams(alHead(lrFns))))) }; return nil }()
+	tcR := func() any { if pairp(tcFns) { return xaAirOptKbParamRng(xaAirVParamFacts(alHead(xaAirFnParams(alHead(tcFns))))) }; return nil }()
+	plFs := func() any { if pairp(plFns) { return xaAirVParamFacts(alHead(xaAirFnParams(alHead(plFns)))) }; return nil }()
+	svOk := (pairp(svFns) &&
+		pairp(alTail(alTail(svFns))) &&
+		(!(alTruthy(xaAirVHasAttrP(xaAirFnAttrs(nth(2, svFns)), "sv-nomv")))))
+	kdTup := func() any { if pairp(kdSr) { return alGet(alTail(kdSr), "f") }; return nil }()
+	kdOk := (pairp(kdTup) && pairp(alHead(kdTup)) && (alHead(alHead(kdTup)) <= -40))
+	return alAnd(
+		pairp(lrR),
+		func() any {
+			return alAnd(
+				(alHead(lrR) <= 0),
+				func() any {
+					return alAnd(
+						(alTail(lrR) >= 1),
+						func() any {
+							return alAnd(
+								pairp(tcR),
+								func() any {
+									return alAnd(
+										(alHead(tcR) <= 0),
+										func() any {
+											return alAnd(
+												(alTail(tcR) >= 2),
+												func() any {
+													return alAnd((plFs == nil), func() any { return alAnd(svOk, func() any { return kdOk }) })
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 

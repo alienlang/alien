@@ -2821,7 +2821,8 @@ def xa_air_wproof_selftest():
             )) is None))
         ),
         cons("bounds", xa_air_wproof_st_bounds_p()),
-        cons("peer-drop", xa_air_wproof_st_peer_drop_p())
+        cons("peer-drop", xa_air_wproof_st_peer_drop_p()),
+        cons("ipa-partner", xa_air_wproof_ipa_st_p())
     ]
     return xa_air_wproof_st_fails(cs, None)
 

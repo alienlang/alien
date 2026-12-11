@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 266 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 267 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5844,9 +5844,25 @@ func xaAirOptLFnsPreLoop(fns any, acc any) any {
 	}
 }
 
-// Run module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA and x86-64 `"sv-nomv"` promotion before post-PTW passes.
+// Revalidate or demote W13-C `wproof` sites on functions carrying `(wproof-calls ...)` before module-wide AIR-L IPA.
+// local
+func xaAirWproofLCheckPreIpa(fns any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(fns)
+		return xaAirWproofLCheckPreIpa(
+			alTail(fns),
+			alCons(func() any { if (xaAirWproofCallsOf(fn) == nil) { return fn }; return xaAirWproofLCheck(fn) }(), acc),
+		)
+	}
+}
+
+// Run pre-IPA W13-C demotion, module-wide AIR-L `(len-is K)` + `(range lo hi)` IPA, and x86-64 `"sv-nomv"` promotion
+// before post-PTW passes (which also run the final `xa-air-wproof-l-check` after `pwf`/`id-tramp`).
 func xaAirPtwPostFnsData(fns any, modData any) any {
-	fns1 := xaAirIpaLenRangeLMod(fns, modData)
+	fns0 := xaAirWproofLCheckPreIpa(fns, nil)
+	fns1 := xaAirIpaLenRangeLMod(fns0, modData)
 	fns2 := xaAirIpaSvnmPromoteX64(fns1)
 	return xaAirPtwPostFns(fns2, nil)
 }
