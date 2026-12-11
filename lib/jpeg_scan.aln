@@ -144,7 +144,8 @@
                      (refill-slow data end (fx+ p2 1) (fxor (fxshl bb 8) 255) (fx+ bc 8))
                      (values (fx+ p2 1) bb bc m))))))))))
 
-  ;; SWAR 6-byte (48-bit when bc <= 12) / 4-byte (32-bit) unmasked-buffer refill when no 0xFF byte is present.
+  ;; SWAR 6-byte (48-bit when bc <= 12: bm<<48|be4<<16|be2 <= 2^60-1, exact 61-bit fixnum ceiling; never loosen above 12)
+  ;; or 4-byte (32-bit) unmasked-buffer refill when no 0xFF byte is present.
   (def- jrefill-fast ((data str) (end i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64 i64)
     (let ((bm (if (fx<= bc 0) 0 (fxand bb (fx- (fxshl 1 bc) 1)))))
       (cond
