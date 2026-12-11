@@ -117,7 +117,13 @@
                                        (f64-vec-make 13 0.0) 0))
          (r/err-p (g/interp-grid-at (fixture-grid f) (f64-vec-from-list '(0.25 0.375))
                                   (i64-vec-from-list '(-9223372036854775808 0))))
-         (r/ok-p (b/interp-rbf (f64-vec-from-list '(0.0 0.0 1.0 0.0 0.0 1.0 0.0 1.0)) y 2 'cubic 1.0 0.01 1 cfg)))))
+         (r/ok-p (b/interp-rbf (f64-vec-from-list '(0.0 0.0 1.0 0.0 0.0 1.0 0.0 1.0)) y 2 'cubic 1.0 0.01 1 cfg))
+         ;; Distinct tiny-distance centers (1e-200) must not be falsely rejected as duplicates for linear RBF.
+         (match (b/interp-rbf (f64-vec-from-list (list 0.0 1.0e-200)) (f64-vec-from-list (list 0.0 1.0)) 1 'linear 1.0 0.0 0 cfg)
+           ((r/Err _) nil)
+           ((r/Ok m) (match (b/interp-rbf-at m (f64-vec-from-list (list 0.5e-200)))
+                       ((r/Err _) nil)
+                       ((r/Ok v) (and (f64> v 0.499999) (f64< v 0.500001)))))))))
 
 ;; Generates a valid increasing axis for the oversized-product case.
 (def- make-axis ((i i64) (out !f64-vec)) -> f64-vec
