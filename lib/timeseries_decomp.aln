@@ -86,45 +86,36 @@
   ;; Finishes a weighted local linear fit from its moments: the line at the target when the design is well
   ;; conditioned, else the weighted mean; if every robust weight vanished, retries once without the target, anchored
   ;; at a neighbor so an outlier cannot seed the estimate; else the anchor itself.
-  (def- fit ((x f64-vec) (phase i64) (step i64) (at i64) (lo i64) (end i64) (radius f64) (fallback bool) (y0 f64)
-             (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
+  (def- fit ((x f64-vec) (rw f64-vec) (phase i64) (step i64) (at i64) (lo i64) (end i64) (radius f64) (fallback bool)
+             (y0 f64) (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
     (let ((det (f64- (f64* s sxx) (f64* sx sx))))
       (cond
         ((f64> det (f64* 1e-14 (f64* s sxx))) (f64+ y0 (f64/ (f64- (f64* sxx sy) (f64* sx sxy)) det)))
         ((f64> s 0.0) (f64+ y0 (f64/ sy s)))
         ((and (f64= s 0.0) (not fallback) (fx> (fx- end lo) 1))
          (let* ((near (if (fx= lo at) (fx+ lo 1) lo)) (anchor (f64-vec-ref x (fx+ phase (fx* near step)))))
-           (retry x phase step at lo lo end radius (f64 (fx- lo at)) anchor 0.0 0.0 0.0 0.0 0.0)))
+           (regress x rw phase step at lo lo end radius t (f64 (fx- lo at)) anchor 0.0 0.0 0.0 0.0 0.0)))
         (t y0))))
 
   ;; Accumulates the tricube-weighted least-squares moments of neighbors [j, end) (lanes phase + step j; dj = j - at
-  ;; as an exact f64) about y0, in order: u = dj / radius, tri = 1 - |u|^3, w = rw tri^3, y = x - y0 (0 when w = 0).
-  ;; Indices are affine in j, so -O2 versions the loop.
+  ;; as an exact f64) about y0; when fallback is set, uses unit robust weights and skips target at.
   (def- regress ((x f64-vec) (rw f64-vec) (phase i64) (step i64) (at i64) (lo i64) (j i64) (end i64) (radius f64)
-                 (dj f64) (y0 f64) (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
-    (if (fx>= j end) (fit x phase step at lo end radius nil y0 s sx sy sxx sxy)
-      (let* ((i (fx+ phase (fx* step j))) (u (f64/ dj radius)) (a (absf u)) (tri (f64- 1.0 (f64* a (f64* a a))))
-             (w (f64* (f64-vec-ref rw i) (f64* tri (f64* tri tri)))) (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
-        (regress x rw phase step at lo (fx+ j 1) end radius (f64+ dj 1.0) y0 (f64+ s w) (f64+ sx (f64* w u))
-          (f64+ sy (f64* w y)) (f64+ sxx (f64* w (f64* u u))) (f64+ sxy (f64* w (f64* u y)))))))
-
-  ;; The retry of regress with unit robust weights that skips the target itself.
-  (def- retry ((x f64-vec) (phase i64) (step i64) (at i64) (lo i64) (j i64) (end i64) (radius f64) (dj f64) (y0 f64)
-               (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
+                 (fallback bool) (dj f64) (y0 f64) (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
     (cond
-      ((fx>= j end) (fit x phase step at lo end radius t y0 s sx sy sxx sxy))
-      ((fx= j at) (retry x phase step at lo (fx+ j 1) end radius (f64+ dj 1.0) y0 s sx sy sxx sxy))
+      ((fx>= j end) (fit x rw phase step at lo end radius fallback y0 s sx sy sxx sxy))
+      ((and fallback (fx= j at)) (regress x rw phase step at lo (fx+ j 1) end radius t (f64+ dj 1.0) y0 s sx sy sxx sxy))
       (t
        (let* ((i (fx+ phase (fx* step j))) (u (f64/ dj radius)) (a (absf u)) (tri (f64- 1.0 (f64* a (f64* a a))))
-              (w (f64* 1.0 (f64* tri (f64* tri tri)))) (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
-         (retry x phase step at lo (fx+ j 1) end radius (f64+ dj 1.0) y0 (f64+ s w) (f64+ sx (f64* w u))
+              (w (f64* (if fallback 1.0 (f64-vec-ref rw i)) (f64* tri (f64* tri tri))))
+              (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
+         (regress x rw phase step at lo (fx+ j 1) end radius fallback (f64+ dj 1.0) y0 (f64+ s w) (f64+ sx (f64* w u))
            (f64+ sy (f64* w y)) (f64+ sxx (f64* w (f64* u u))) (f64+ sxy (f64* w (f64* u y))))))))
 
   ;; regress with the offsets u = d / radius and kernels (1 - |u|^3)^3 read from tables built by offsets and kernels
   ;; (lane j + off for neighbor j): the same values, so the same moments in the same order.
   (def- regress-tab ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (phase i64) (step i64) (at i64) (lo i64) (j i64)
                      (end i64) (off i64) (radius f64) (y0 f64) (s f64) (sx f64) (sy f64) (sxx f64) (sxy f64)) -> f64
-    (if (fx>= j end) (fit x phase step at lo end radius nil y0 s sx sy sxx sxy)
+    (if (fx>= j end) (fit x rw phase step at lo end radius nil y0 s sx sy sxx sxy)
       (let* ((i (fx+ phase (fx* step j))) (k (fx+ j off)) (u (f64-vec-ref ut k))
              (w (f64* (f64-vec-ref rw i) (f64-vec-ref kt k))) (y (if (f64= w 0.0) 0.0 (f64- (f64-vec-ref x i) y0))))
         (regress-tab x rw ut kt phase step at lo (fx+ j 1) end off radius y0 (f64+ s w) (f64+ sx (f64* w u))
@@ -141,37 +132,72 @@
       (let* ((a (absf (f64-vec-ref ut k))) (tri (f64- 1.0 (f64* a (f64* a a)))))
         (kernels (f64-vec-set out k (f64* tri (f64* tri tri))) ut (fx+ k 1)))))
 
-  ;; Fits target at of a phase subseries with count points from its w nearest contiguous neighbors; a target whose
-  ;; radius is r0 (every interior target) reads its kernel from the tables.
-  (def- loess-point ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (r0 i64) (phase i64) (step i64) (at i64) (w i64)
-                     (count i64)) -> f64
+  ;; Accumulates exact unit-weight interior moments [s, sx, sxx, det] over ut[0..w), kt[0..w) in the same left-to-right
+  ;; summation order as regress-tab so interior unit-rw fits remain bit-identical to regress-tab.
+  (def- unit-moments ((ut f64-vec) (kt f64-vec) (k i64) (w i64) (s f64) (sx f64) (sxx f64)) -> f64-vec
+    (if (fx>= k w)
+      (let* ((det (f64- (f64* s sxx) (f64* sx sx)))
+             ((v0 !f64-vec) (f64-vec-set (f64-vec-make 4 0.0) 0 s))
+             ((v1 !f64-vec) (f64-vec-set v0 1 sx))
+             ((v2 !f64-vec) (f64-vec-set v1 2 sxx)))
+        (f64-vec-set v2 3 det))
+      (let* ((u (f64-vec-ref ut k)) (wt (f64-vec-ref kt k)))
+        (unit-moments ut kt (fx+ k 1) w (f64+ s wt) (f64+ sx (f64* wt u)) (f64+ sxx (f64* wt (f64* u u)))))))
+
+  ;; Interior unit-rw LOESS accumulation of (sy, sxy) with -O2 multi-affine BCE and exact regress-tab rounding order
+  ;; (reads precomputed [s, sx, sxx, det] from um only at loop exit to keep 4 fewer live XMMs in the inner loop).
+  (def- loess-unit ((x f64-vec) (ut f64-vec) (kt f64-vec) (um f64-vec) (base i64) (step i64) (k i64) (w i64)
+                    (y0 f64) (sy f64) (sxy f64)) -> f64
+    (if (fx>= k w)
+      (let ((s (f64-vec-ref um 0)) (sx (f64-vec-ref um 1)) (sxx (f64-vec-ref um 2)) (det (f64-vec-ref um 3)))
+        (f64+ y0 (if (f64> det (f64* 1e-14 (f64* s sxx)))
+                   (f64/ (f64- (f64* sxx sy) (f64* sx sxy)) det)
+                   (f64/ sy s))))
+      (let* ((wt (f64-vec-ref kt k))
+             (u (f64-vec-ref ut k))
+             (y (f64- (f64-vec-ref x (fx+ base (fx* step k))) y0)))
+        (loess-unit x ut kt um base step (fx+ k 1) w y0
+                    (f64+ sy (f64* wt y)) (f64+ sxy (f64* wt (f64* u y)))))))
+
+  ;; Fits target at of a phase subseries with count points from its w nearest contiguous neighbors; unit-rw interior
+  ;; points reuse precomputed [s, sx, sxx, det] in um (bit-identical to regress-tab), other interior points read the
+  ;; kernel tables, boundaries compute kernels directly.
+  (def- loess-point ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (um f64-vec) (uspan i64) (r0 i64)
+                     (phase i64) (step i64) (at i64) (w i64) (count i64)) -> f64
     (let* ((left (fx- at (fx/ w 2))) (maxlo (fx- count w)) (lo (cond ((fx< left 0) 0) ((fx> left maxlo) maxlo) (t left)))
            (end (fx+ lo w)) (da (fx- at lo)) (db (fx- (fx- end 1) at)) (rad (fx+ 1 (if (fx> da db) da db)))
-           (radius (f64 rad)) (y0 (f64-vec-ref x (fx+ phase (fx* at step)))))
-      (if (fx= rad r0)
-        (regress-tab x rw ut kt phase step at lo lo end (fx- (fx- r0 1) at) radius y0 0.0 0.0 0.0 0.0 0.0)
-        (regress x rw phase step at lo lo end radius (f64 (fx- lo at)) y0 0.0 0.0 0.0 0.0 0.0))))
+           (y0 (f64-vec-ref x (fx+ phase (fx* at step)))))
+      (cond
+        ((and (fx= rad r0) (fx= da (fx- r0 1)) (fx= uspan w) (fx= (f64-vec-len um) 4))
+         (loess-unit x ut kt um (fx+ phase (fx* lo step)) step 0 w y0 0.0 0.0))
+        ((fx= rad r0)
+         (regress-tab x rw ut kt phase step at lo lo end (fx- (fx- r0 1) at) (f64 rad) y0 0.0 0.0 0.0 0.0 0.0))
+        (t (regress x rw phase step at lo lo end (f64 rad) nil (f64 (fx- lo at)) y0 0.0 0.0 0.0 0.0 0.0)))))
 
   ;; Smooths targets at.. of one phase subseries (count points, windows of w) into lanes phase + at step of out.
-  (def- loess-phase ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (r0 i64) (phase i64) (step i64) (w i64) (count i64)
-                     (at i64) (out !f64-vec)) -> !f64-vec
+  (def- loess-phase ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (um f64-vec) (uspan i64) (r0 i64)
+                     (phase i64) (step i64) (w i64) (count i64) (at i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= at count) out
-      (loess-phase x rw ut kt r0 phase step w count (fx+ at 1)
-        (f64-vec-set out (fx+ phase (fx* at step)) (loess-point x rw ut kt r0 phase step at w count)))))
+      (loess-phase x rw ut kt um uspan r0 phase step w count (fx+ at 1)
+        (f64-vec-set out (fx+ phase (fx* at step)) (loess-point x rw ut kt um uspan r0 phase step at w count)))))
 
   ;; Smooths every phase-local or adjacent-time neighborhood with a local linear fit, one phase subseries at a time
   ;; (each target is fit independently, so the order of targets does not change any value).
-  (def- loess ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (r0 i64) (step i64) (span i64) (phase i64) (out !f64-vec))
-    -> f64-vec
+  (def- loess ((x f64-vec) (rw f64-vec) (ut f64-vec) (kt f64-vec) (um f64-vec) (uspan i64) (r0 i64)
+               (step i64) (span i64) (phase i64) (out !f64-vec)) -> f64-vec
     (if (fx>= phase (if (fx< step (f64-vec-len x)) step (f64-vec-len x))) out
       (let* ((count (fx+ 1 (fx/ (fx- (fx- (f64-vec-len x) 1) phase) step))) (w (if (fx< span count) span count)))
-        (loess x rw ut kt r0 step span (fx+ phase 1) (loess-phase x rw ut kt r0 phase step w count 0 out)))))
+        (loess x rw ut kt um uspan r0 step span (fx+ phase 1) (loess-phase x rw ut kt um uspan r0 phase step w count 0 out)))))
 
   ;; Runs loess with kernel tables for the interior radius r0 = 1 + span / 2 (at most 4095 lanes, O(1) scratch;
-  ;; wider spans compute every kernel directly).
-  (def- smooth ((x f64-vec) (rw f64-vec) (step i64) (span i64) (n i64)) -> f64-vec
-    (let* ((r0 (fx+ 1 (fx/ span 2))) (m (fx- (fx* 2 r0) 1)) (small (fx<= m 4095)) (ut (offsets (f64-vec-make (if small m 0) 0.0) 0 r0)))
-      (loess x rw ut (kernels (f64-vec-make (if small m 0) 0.0) ut 0) (if small r0 -1) step span 0 (f64-vec-make n 0.0))))
+  ;; wider spans compute every kernel directly). When unit-rw? holds, precomputes exact interior moments [s, sx, sxx, det].
+  (def- smooth ((x f64-vec) (rw f64-vec) (unit-rw? bool) (step i64) (span i64) (n i64)) -> f64-vec
+    (let* ((r0 (fx+ 1 (fx/ span 2))) (m (fx- (fx* 2 r0) 1)) (small (fx<= m 4095))
+           (ut (offsets (f64-vec-make (if small m 0) 0.0) 0 r0))
+           (kt (kernels (f64-vec-make (if small m 0) 0.0) ut 0))
+           (ok (and unit-rw? small (fx> span 0) (fx<= span m)))
+           (um (if ok (unit-moments ut kt 0 span 0.0 0.0 0.0) (f64-vec-make 0 0.0))))
+      (loess x rw ut kt um (if ok span -1) (if small r0 -1) step span 0 (f64-vec-make n 0.0))))
 
   ;; Evaluates absolute residuals or their Tukey bisquare weights.
   (def- weight-loop ((r f64-vec) (i i64) (scale f64) (out !f64-vec)) -> f64-vec
@@ -183,12 +209,12 @@
 
   ;; Alternates phase-local and trend LOESS. A centered period smoother removes seasonal low frequencies.
   (def- stl ((x f64-vec) (p i64) (season-span i64) (trend-span i64) (outer i64) (n i64) (floor f64)
-              (lim core/TsLimits) (trend f64-vec) (rw f64-vec)) -> (res/Result Decomposition str)
-    (let* ((d (minus x trend)) (raw (smooth d rw p season-span n)))
+              (lim core/TsLimits) (trend f64-vec) (rw f64-vec) (unit-rw? bool)) -> (res/Result Decomposition str)
+    (let* ((d (minus x trend)) (raw (smooth d rw unit-rw? p season-span n)))
       (match (low-pass raw p lim)
         ((res/Err e) (res/Err e))
         ((res/Ok base)
-         (let* ((s (minus raw base)) (adj (minus x s)) (tr (smooth adj rw 1 trend-span n))
+         (let* ((s (minus raw base)) (adj (minus x s)) (tr (smooth adj rw unit-rw? 1 trend-span n))
                 (r (minus adj tr)))
            (if (fx= outer 0) (checked s tr r)
              (match (sample/median (weight-loop r 0 0.0 (f64-vec-make n 0.0)))
@@ -197,7 +223,7 @@
                 (let ((scale (num/max-f floor (f64* 6.0 m))))
                   (if (not (num/finite? scale)) (res/Err "stl: non-finite robust scale")
                     (stl x p season-span trend-span (fx- outer 1) n floor lim tr
-                      (weight-loop r 0 scale (f64-vec-make n 0.0)))))))))))))
+                      (weight-loop r 0 scale (f64-vec-make n 0.0)) nil)))))))))))
 
   ;; Runs additive STL-style loess decomposition with optional robust bisquare reweighting.
   (def ts-stl-decompose ((x f64-vec) (p i64) (season-span i64) (trend-span i64) (robust-iterations i64)
@@ -213,4 +239,4 @@
           ((res/Err e) (res/Err e))
           ((res/Ok tr)
            (stl x p season-span trend-span robust-iterations n
-             (num/max-f 1e-300 (f64* 1e-14 (num/max-abs x))) lim tr (f64-vec-make n 1.0))))))))
+             (num/max-f 1e-300 (f64* 1e-14 (num/max-abs x))) lim tr (f64-vec-make n 1.0) t)))))))
