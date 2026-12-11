@@ -1595,6 +1595,25 @@
           (q "CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER); CREATE TABLE b (id INTEGER PRIMARY KEY, y INTEGER); INSERT INTO a VALUES (1, -9223372036854775808); INSERT INTO b VALUES (1, 0); SELECT * FROM a INNER JOIN b ON a.id = b.id AND abs(a.x) > 0 AND b.y = 1"))
       (ckb "r16 LOW fast literal INSERT normalizes -0.0 to +0.0 in REAL column" negz))))
 
+;; Security regressions: linear-time LIKE '%' matching, budgeted '_' LIKE DoS cap, and non-equijoin pair scan cap.
+(def- t-security-dos ((tl Tally)) -> Tally
+  (let* ((hay (rep "a" 50000 ""))
+         (pat-pct (cat "%" (rep "a" 25000 "") "b"))
+         (pat-us (cat "%" (rep "a_" 10000 "") "b"))
+         (small (sql/sql-open-limits 500 200))
+         (join-bomb (cat "WITH d(x) AS (VALUES (1),(2),(3),(4),(5),(6),(7),(8),(9),(10)), "
+                         "t(x) AS (SELECT a.x FROM d a, d b, d c LIMIT 500) "
+                         "SELECT count(*) FROM t a JOIN t b ON a.x + b.x = -1")))
+    (->> tl
+      (ck "sec LIKE pct quadratic bomb returns 0 fast" "0" (q (cat "SELECT '" hay "' LIKE '" pat-pct "'")))
+      (ck "sec LIKE pct match with middle segments" "1" (q "SELECT 'abcDEFghi' LIKE 'a%def%I'"))
+      (ck "sec LIKE pct escaped wildcards and trailing escape" "1, 0, 0"
+          (q "SELECT 'a%b' LIKE 'a!%b' ESCAPE '!', 'axb' LIKE 'a!%b' ESCAPE '!', 'a!' LIKE 'a!' ESCAPE '!'"))
+      (ck "sec LIKE underscore bomb hits step budget cleanly" "ERR: sql: LIKE or GLOB pattern too complex"
+          (q (cat "SELECT '" hay "' LIKE '" pat-us "'")))
+      (ck "sec non-equijoin candidate-pair bomb hits row limit" "ERR: sql: row limit exceeded"
+          (qdb small join-bomb)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry
 ;; ---------------------------------------------------------------------------
@@ -1643,7 +1662,8 @@
               (t-hashjoin)
               (t-sqlite-limits)
               (t-compound-rows)
-              (t-review-r16))))
+              (t-review-r16)
+              (t-security-dos))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
