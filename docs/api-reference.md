@@ -781,7 +781,7 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
   - **Cap:** `pure`
   - **Description:** Element at index `i` as an exact integer.
 - **[`i64-vec-set`](../src/xa_air_rt_w1_data_pvec.aln#L181):**
-  - **Signature:** `(i64-vec-set v i val)`
+  - **Signature:** `(i64-vec-set v i val)` (accepts `val : int` in `[-2^63, 2^63 - 1]`, enabling zero-box stores from `u64->i64`; values outside signed 64-bit range raise at runtime)
   - **Cap:** `pure`
   - **Description:** Functional update at index `i` (in-place FBIP on `!i64-vec`).
 - **[`i64-vec-sum`](../src/xa_air_rt_w1_data_pvec.aln#L274):**
@@ -1318,7 +1318,7 @@ Pure (`--caps none`) batch columnar analytics kernels powering selection-vector 
 ## 5. Byte Scanners & Immutable Binary Operations
 
 Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operations provide word-at-a-time and SIMD scanning plus little-endian/big-endian binary encoding and decoding:
-- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, and `fxmulhi` are modeled byte-exactly (`alien-verify` still rejects them).
+- **Modeled in `alien-lean`:** Integer word loads (`bytes-u16-at`..`bytes-u64-at`, `bytes-u16be-at`, `bytes-u32be-at`), `u8-vec` word loads/stores/copy/fill (`u8-vec-u{16,32,56}-at`, `u8-vec-set-u{16,32,56}`, `u8-vec-copy`, `u8-vec-fill`), IEEE CRC-32 and Adler-32 checksums, `strbuf-push-u*!` appends, `fxmulhi`, and all 25 wrapping `u64` ALU builtins (`u64`, `u64->i64`, `u64-not`, `u64-bswap`, `u64+`..`u64>=`) are modeled bit-exactly (`alien-verify` still rejects them).
 - **Unmodeled in proof tools (rejected fail-closed):** `bytes-find-non-ascii`, `bytes-find-html-special`, `u8-vec-copy-str`, `u8-vec-copy-str-2d`, `u8-vec-blit-2d`, `u8-vec-eq-range`, `strbuf-push-backref!`, float loads/appends (`bytes-f64-at`, `bytes-f32-at`, `bytes-f64be-at`, `strbuf-push-f64!`, `strbuf-push-f32!`), ASCII case maps (`bytes-ascii-upcase`, `bytes-ascii-downcase`), and xxHash builtins (`bytes-xxh32`, `bytes-xxh64`, `bytes-xxh64-low`).
 
 Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u16be-at`, `bytes-u32be-at`, `bytes-i64-at`, `bytes-u64-at`):
@@ -1881,6 +1881,22 @@ Fast single-instruction operations over tagged 61-bit signed fixnums (`-2^60 .. 
   - **Signature:** `(i64-clz x)`
   - **Cap:** `pure`
   - **Description:** 64-bit leading zero count (`0..64`, `64` for `0`) of a fixnum or 64-bit integer in `[-2^63, 2^64 - 1]`. Lowered inline (`nogc`) to branch-free `bsr`+`cmov`+`xor 63` (x86-64) and `clz` (AArch64).
+
+### Unboxed 64-Bit Wrapping Arithmetic (`25`)
+
+Pure (`--caps none`) unsigned 64-bit wrapping ALU builtins operating over exact integers (`int`, where `i64 <: int`) modulo `2^64` (see [Native Unboxed `u64` ALU Design](ALIEN-U64-DESIGN.md)). Inside straight-line code, joins, and loops, AIR-H to AIR-L keeps `u64` values in raw untraced `i64` registers and materializes exact integers (`[0, 2^64 - 1]`) only on escape. Non-integer arguments raise `Expected integer`; `u64-div` and `u64-rem` trap `Division by zero` when `(b mod 2^64) == 0`. All 25 builtins are modeled bit-exactly in `alien-lean` (`UInt64`).
+
+- **`u64`** ([`rt_b_u64`](../src/xa_air_rt_w1_data.aln#L946)): `(u64 x) -> int` (`pure`). Reduce exact integer `x` modulo `2^64` into `[0, 2^64 - 1]`.
+- **`u64->i64`** ([`rt_b_u64_to_i64`](../src/xa_air_rt_w1_data.aln#L950)): `(u64->i64 x) -> int` (`pure`). Reinterpret `x mod 2^64` as signed two's-complement 64-bit integer in `[-2^63, 2^63 - 1]` (feeds `i64-vec-set` unboxed).
+- **`u64-not`** ([`rt_b_u64_not`](../src/xa_air_rt_w1_data.aln#L954)) / **`u64-bswap`** ([`rt_b_u64_bswap`](../src/xa_air_rt_w1_data.aln#L958)): `(u64-not x) -> int`, `(u64-bswap x) -> int` (`pure`). Bitwise 64-bit complement and 8-byte endian swap.
+- **`u64+`** ([`rt_b_u64_add`](../src/xa_air_rt_w1_data.aln#L962)) / **`u64-`** ([`rt_b_u64_sub`](../src/xa_air_rt_w1_data.aln#L967)) / **`u64*`** ([`rt_b_u64_mul`](../src/xa_air_rt_w1_data.aln#L972)): `(u64{+,-,*} a b) -> int` (`pure`). Wrapping 64-bit unsigned addition, subtraction, and low 64-bit product (`mod 2^64`).
+- **`u64-mulhi`** ([`rt_b_u64_mulhi`](../src/xa_air_rt_w1_data.aln#L977)): `(u64-mulhi a b) -> int` (`pure`). High 64 bits of unsigned 64x64->128 product `floor((u(a) * u(b)) / 2^64)`; fuses with adjacent `u64*` into one x86-64 `mul` instruction.
+- **`u64-div`** ([`rt_b_u64_div`](../src/xa_air_rt_w1_data.aln#L982)) / **`u64-rem`** ([`rt_b_u64_rem`](../src/xa_air_rt_w1_data.aln#L988)): `(u64-{div,rem} a b) -> int` (`pure`). Unsigned 64-bit quotient and remainder; traps `Division by zero` when `(b mod 2^64) == 0`.
+- **`u64-add-carry`** ([`rt_b_u64_add_carry`](../src/xa_air_rt_w1_data.aln#L994)) / **`u64-sub-borrow`** ([`rt_b_u64_sub_borrow`](../src/xa_air_rt_w1_data.aln#L999)): `(u64-{add-carry,sub-borrow} a b) -> i64` (`pure`). Unsigned carry-out (`1` if `u(a) + u(b) >= 2^64`, else `0`) and borrow-out (`1` if `u(a) < u(b)`, else `0`).
+- **`u64-and`** ([`rt_b_u64_and`](../src/xa_air_rt_w1_data.aln#L1008)) / **`u64-or`** ([`rt_b_u64_or`](../src/xa_air_rt_w1_data.aln#L1013)) / **`u64-xor`** ([`rt_b_u64_xor`](../src/xa_air_rt_w1_data.aln#L1018)): `(u64-{and,or,xor} a b) -> int` (`pure`). 64-bit bitwise AND, OR, and XOR.
+- **`u64-shl`** ([`rt_b_u64_shl`](../src/xa_air_rt_w1_data.aln#L1023)) / **`u64-shr`** ([`rt_b_u64_shr`](../src/xa_air_rt_w1_data.aln#L1028)) / **`u64-sar`** ([`rt_b_u64_sar`](../src/xa_air_rt_w1_data.aln#L1033)): `(u64-{shl,shr,sar} a k) -> int` (`pure`). Logical left, logical right, and arithmetic right 64-bit shifts with count masked `u(k) mod 64`.
+- **`u64-rotl`** ([`rt_b_u64_rotl`](../src/xa_air_rt_w1_data.aln#L1038)) / **`u64-rotr`** ([`rt_b_u64_rotr`](../src/xa_air_rt_w1_data.aln#L1043)): `(u64-{rotl,rotr} a k) -> int` (`pure`). 64-bit bitwise rotate left/right by `u(k) mod 64` (1-insn `ror` on x86-64, `EXTR` on AArch64, `i64.rotl` on Wasm32 for constant counts `1..63`).
+- **`u64=`** ([`rt_b_u64_eq`](../src/xa_air_rt_w1_data.aln#L1048)) / **`u64<`** ([`rt_b_u64_lt`](../src/xa_air_rt_w1_data.aln#L1053)) / **`u64<=`** ([`rt_b_u64_le`](../src/xa_air_rt_w1_data.aln#L1058)) / **`u64>`** ([`rt_b_u64_gt`](../src/xa_air_rt_w1_data.aln#L1063)) / **`u64>=`** ([`rt_b_u64_ge`](../src/xa_air_rt_w1_data.aln#L1068)): `(u64{=,<,<=,>,>=} a b) -> bool` (`pure`). Unsigned 64-bit comparisons over `u(a)` and `u(b)`.
 
 ---
 

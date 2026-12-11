@@ -1163,10 +1163,10 @@
          ((and (equal argc 1) (xa-str-in hn "i64-popcnt" "i64-ctz" "i64-clz")) "int")
          ((and (equal argc 2) (equal hn "i64-vec-make")) 1)
          ((and (equal argc 1) (xa-str-in hn "i64-vec-len" "i64-vec-sum")) "i64-vec")
-         ((or (and (equal argc 2) (equal hn "i64-vec-ref"))
-              (and (equal argc 3) (equal hn "i64-vec-set"))) (if (equal idx 0) "i64-vec" 1))
+         ((and (equal argc 2) (equal hn "i64-vec-ref")) (if (equal idx 0) "i64-vec" 1))
+         ((and (equal argc 3) (equal hn "i64-vec-set")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) 1) (t "int")))
          (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))))
-      (117 (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))
+      (117 (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) (xa-word-arg-type hn argc idx) ty)))
       ((98 99 104 110 115 116)
        (cond
          ((and (equal argc 1) (equal hn "strbuf-new")) 1)

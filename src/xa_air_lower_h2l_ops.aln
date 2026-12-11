@@ -2272,6 +2272,8 @@
      (xa-air-h2l-word-emit-f64 cname args orig-args ak1 ak2 kmap valtbl blocks dst facts attrs st0))
     ((xa-air-h2l-word-p cname args orig-args ak1 kmap valtbl dst)
      (xa-air-h2l-word-emit cname args orig-args ak1 ak2 kmap valtbl blocks dst st0))
+    ((xa-word-u64-call-p cname args dst valtbl)
+     (xa-word-u64-emit cname args orig-args kmap valtbl blocks dst st0))
     ((and (equal cname "rt_b_bytes_skip_ws") (fx= (xa-list-len args) 3)
           (eq (xa-air-v-op-tag (nth 1 args)) 'var) (eq (xa-air-v-op-tag (nth 2 args)) 'var)
           (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")

@@ -5,10 +5,10 @@
 ;;; 8. Target-Neutral AIR-H -> AIR-L Legalization Pass (xa-air-h2l-*)
 ;;; ============================================================================
 
-;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
+;; State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 14-slot cold
 ;; Hot slots:
 ;;  0: next-vid       1: cur-binsts-rev  2: fblks-rev       3: next-bid
-;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (12 slots)
+;;  4: blk-hdr (nil or (vec bname bparams battrs))           5: cold (14 slots)
 ;; Cold slots:
 ;;  0: used-vals      1: used-blks       2: subst           3: cur-src
 ;;  4: kind-map       5: data-kind-map   6: f64-unbox-map   7: elide-box-set
@@ -16,9 +16,11 @@
 ;;  9: vector shape facts (nil or 9-slot vec, see xa-air-h2l-vs-*)
 ;; 10: block-local `h.f64.unbox` results (used only in their defining block; renamed instead of copied)
 ;; 11: structurally tag-0 fixnum values (xa-air-h2l-note-fxw)
+;; 12: u64-unbox-map (boxed `val` -> raw unboxed `i64` SSA vreg)
+;; 13: elide-u64-set (u64-producing destinations whose `val` boxing is elided)
 (def xa-air-h2l-mk-st (used-vals used-blks subst)
   (vec 0 nil nil 0 nil
-    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map))))
+    (vec used-vals used-blks subst nil (map) (map) (map) (map) nil nil nil (map) (map) (map))))
 
 ;; Read the next SSA value counter for fresh `l_*` AIR-L virtual registers.
 (def xa-air-h2l-st-vid (st) (vec-ref st 0))
@@ -90,7 +92,26 @@
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
       (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) kind-map
-        data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)))))
+        data-map (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
+        (vec-ref c 12) (vec-ref c 13)))))
+
+;; Read the function-wide boxed-to-unboxed `u64` raw `i64` tracking map.
+(def xa-air-h2l-st-u64map (st) (vec-ref (vec-ref st 5) 12))
+
+;; Replace the boxed-to-unboxed `u64` raw `i64` tracking map.
+(def xa-air-h2l-st-set-u64map (st u64map)
+  (let ((c (vec-ref st 5)))
+    (if (eq (vec-ref c 12) u64map)
+      st
+      (xa-air-h2l-st-with-cold st (vec-set c 12 u64map)))))
+
+;; Read the precomputed set of u64 destinations whose `val` boxing can be elided.
+(def xa-air-h2l-st-elideu64 (st) (vec-ref (vec-ref st 5) 13))
+
+;; Install the precomputed set of u64 destinations whose `val` boxing can be elided.
+(def xa-air-h2l-st-set-elideu64 (st m)
+  (let ((c (vec-ref st 5)))
+    (xa-air-h2l-st-with-cold st (vec-set c 13 m))))
 
 ;; Replace the function-wide boxed-to-unboxed `f64` tracking map (entries valid wherever `def-blk[dst]` dominates under SSA).
 (def xa-air-h2l-st-set-f64map (st f64map)
@@ -595,6 +616,14 @@
               ((and (equal k "string") pl-p (stringp (nth 2 d)) (fx<= (len (nth 2 d)) 32))
                (xa-sb-put (cat "$s:" (nth 0 d)) (nth 2 d) acc1))
               ((and (equal k "f64") pl-p (f64p (nth 2 d))) (xa-sb-put (cat "$f:" (nth 0 d)) (nth 2 d) acc1))
+              ((and (equal k "bigint") pl-p (numberp (nth 2 d)) (null (f64p (nth 2 d))))
+               (let* ((nv (nth 2 d))
+                      (u64 (mod nv 18446744073709551616))
+                      (i64v (if (>= u64 9223372036854775808) (- u64 18446744073709551616) u64))
+                      (acc2 (xa-sb-put (cat "$i:" (nth 0 d)) i64v acc1)))
+                 (if (and (>= nv 0) (< nv 18446744073709551616))
+                   (xa-sb-put (cat "$u:" (nth 0 d)) t acc2)
+                   acc2)))
               (t acc1)))
           acc)))))
 
@@ -653,8 +682,10 @@
         ((equal tk "pair") (equal kk "list"))
         ((equal tk "nil") (equal kk "list"))
         ((equal tk "list") (or (equal kk "pair") (equal kk "nil")))
-        ((equal tk "number") (or (equal kk "fix") (equal kk "bigint") (equal kk "f64")))
-        ((or (equal tk "fix") (equal tk "bigint") (equal tk "f64")) (equal kk "number"))
+        ((equal tk "number") (or (equal kk "fix") (equal kk "bigint") (equal kk "int") (equal kk "f64")))
+        ((or (equal tk "fix") (equal tk "bigint")) (or (equal kk "number") (equal kk "int")))
+        ((equal tk "f64") (equal kk "number"))
+        ((equal tk "int") (or (equal kk "fix") (equal kk "bigint") (equal kk "number")))
         (t nil)))))
 
 ;; Test whether `op` can possibly have runtime kind `target`, avoiding dead tagged loads on conflicting `(kind ...)` facts.

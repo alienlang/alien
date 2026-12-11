@@ -161,6 +161,57 @@
       (xae-raise "Index out of bounds")
       (xae-u8-eq-range-loop a aoff b boff 0 cnt))))
 
+;; Native 64-bit wrapping unsigned ALU builtins, delegating directly to the compiled builtins after int checks.
+(xae-def-b xae-b-u64 "u64" u64 any)
+;; Reinterpret low 64 bits as signed 64-bit integer.
+(xae-def-b xae-b-u64-to-i64 "u64->i64" u64->i64 any)
+;; Bitwise NOT mod 2^64.
+(xae-def-b xae-b-u64-not "u64-not" u64-not any)
+;; Byte-swap 64-bit unsigned integer.
+(xae-def-b xae-b-u64-bswap "u64-bswap" u64-bswap any)
+;; Wrapping 64-bit addition.
+(xae-def-b xae-b-u64-add "u64+" u64+ any any)
+;; Wrapping 64-bit subtraction.
+(xae-def-b xae-b-u64-sub "u64-" u64- any any)
+;; Wrapping 64-bit multiplication.
+(xae-def-b xae-b-u64-mul "u64*" u64* any any)
+;; Unsigned 64x64->128 high 64-bit product.
+(xae-def-b xae-b-u64-mulhi "u64-mulhi" u64-mulhi any any)
+;; Unsigned 64-bit division.
+(xae-def-b xae-b-u64-div "u64-div" u64-div any any)
+;; Unsigned 64-bit remainder.
+(xae-def-b xae-b-u64-rem "u64-rem" u64-rem any any)
+;; Unsigned 64-bit addition carry-out (0 or 1).
+(xae-def-b xae-b-u64-add-carry "u64-add-carry" u64-add-carry any any)
+;; Unsigned 64-bit subtraction borrow-out (0 or 1).
+(xae-def-b xae-b-u64-sub-borrow "u64-sub-borrow" u64-sub-borrow any any)
+;; Bitwise AND mod 2^64.
+(xae-def-b xae-b-u64-and "u64-and" u64-and any any)
+;; Bitwise OR mod 2^64.
+(xae-def-b xae-b-u64-or "u64-or" u64-or any any)
+;; Bitwise XOR mod 2^64.
+(xae-def-b xae-b-u64-xor "u64-xor" u64-xor any any)
+;; Logical left shift mod 64.
+(xae-def-b xae-b-u64-shl "u64-shl" u64-shl any any)
+;; Unsigned logical right shift mod 64.
+(xae-def-b xae-b-u64-shr "u64-shr" u64-shr any any)
+;; Arithmetic right shift mod 64 (returned as unsigned 64-bit).
+(xae-def-b xae-b-u64-sar "u64-sar" u64-sar any any)
+;; 64-bit rotate left mod 64.
+(xae-def-b xae-b-u64-rotl "u64-rotl" u64-rotl any any)
+;; 64-bit rotate right mod 64.
+(xae-def-b xae-b-u64-rotr "u64-rotr" u64-rotr any any)
+;; Unsigned 64-bit equality.
+(xae-def-b xae-b-u64-eq "u64=" u64= any any)
+;; Unsigned 64-bit less-than.
+(xae-def-b xae-b-u64-lt "u64<" u64< any any)
+;; Unsigned 64-bit less-than-or-equal.
+(xae-def-b xae-b-u64-le "u64<=" u64<= any any)
+;; Unsigned 64-bit greater-than.
+(xae-def-b xae-b-u64-gt "u64>" u64> any any)
+;; Unsigned 64-bit greater-than-or-equal.
+(xae-def-b xae-b-u64-ge "u64>=" u64>= any any)
+
 ;; Registers the word builtins in the global binding map built by xae-make-env-ex.
 (def xae-word-reg-builtins ((m xae-sym-map)) -> xae-sym-map
   (xae-reg-builtins m
@@ -170,7 +221,9 @@
       bytes-xxh32 bytes-xxh64 bytes-xxh64-low strbuf-push-f64! strbuf-push-f32! f64->bits bits->f64
       i64-popcnt i64-ctz i64-clz crc32-ieee-str crc32-ieee-u8-vec adler32-update adler32-combine
       u8-vec-u16-at u8-vec-u32-at u8-vec-u56-at u8-vec-set-u16 u8-vec-set-u32 u8-vec-set-u56
-      u8-vec-copy u8-vec-fill u8-vec-eq-range)))
+      u8-vec-copy u8-vec-fill u8-vec-eq-range
+      u64 u64->i64 u64-not u64-bswap u64+ u64- u64* u64-mulhi u64-div u64-rem u64-add-carry u64-sub-borrow
+      u64-and u64-or u64-xor u64-shl u64-shr u64-sar u64-rotl u64-rotr u64= u64< u64<= u64> u64>=)))
 
 ;; Last pure dispatch stage: the word builtins, else the unknown-builtin error.
 (def xae-dispatch-word (bname arg-vals genv)
@@ -214,4 +267,29 @@
     (u8-vec-copy (xae-b-u8-vec-copy arg-vals genv))
     (u8-vec-fill (xae-b-u8-vec-fill arg-vals genv))
     (u8-vec-eq-range (xae-b-u8-vec-eq-range arg-vals genv))
+    (u64 (xae-b-u64 arg-vals genv))
+    (u64->i64 (xae-b-u64-to-i64 arg-vals genv))
+    (u64-not (xae-b-u64-not arg-vals genv))
+    (u64-bswap (xae-b-u64-bswap arg-vals genv))
+    (u64+ (xae-b-u64-add arg-vals genv))
+    (u64- (xae-b-u64-sub arg-vals genv))
+    (u64* (xae-b-u64-mul arg-vals genv))
+    (u64-mulhi (xae-b-u64-mulhi arg-vals genv))
+    (u64-div (xae-b-u64-div arg-vals genv))
+    (u64-rem (xae-b-u64-rem arg-vals genv))
+    (u64-add-carry (xae-b-u64-add-carry arg-vals genv))
+    (u64-sub-borrow (xae-b-u64-sub-borrow arg-vals genv))
+    (u64-and (xae-b-u64-and arg-vals genv))
+    (u64-or (xae-b-u64-or arg-vals genv))
+    (u64-xor (xae-b-u64-xor arg-vals genv))
+    (u64-shl (xae-b-u64-shl arg-vals genv))
+    (u64-shr (xae-b-u64-shr arg-vals genv))
+    (u64-sar (xae-b-u64-sar arg-vals genv))
+    (u64-rotl (xae-b-u64-rotl arg-vals genv))
+    (u64-rotr (xae-b-u64-rotr arg-vals genv))
+    (u64= (xae-b-u64-eq arg-vals genv))
+    (u64< (xae-b-u64-lt arg-vals genv))
+    (u64<= (xae-b-u64-le arg-vals genv))
+    (u64> (xae-b-u64-gt arg-vals genv))
+    (u64>= (xae-b-u64-ge arg-vals genv))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))

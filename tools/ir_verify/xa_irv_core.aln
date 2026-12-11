@@ -780,7 +780,7 @@
 ;; in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
 ;; `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 (def xav-rt-i64-unbox-p (tgt)
-  (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")
+  (or (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_w1d_val_to_low_u64")
       (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_strbuf_writable") (equal tgt "rt_w1d_vec_writable")
       (fx> (xav-amir-vec-scratch-size tgt) 0)))
 
@@ -805,6 +805,8 @@
       "rt_b_fxand" "rt_b_fxor" "rt_b_fxxor" "rt_b_fxshl" "rt_b_fxshr"
       "rt_b_bytes_skip_ws" "rt_b_bytes_scan_atom" "rt_b_bytes_find_byte" "rt_b_bytes_u32_at"
       "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at" "rt_b_fxmulhi"
+      "rt_w1d_val_to_low_u64" "rt_b_u64_add_carry" "rt_b_u64_sub_borrow"
+      "rt_b_u64_eq" "rt_b_u64_lt" "rt_b_u64_le" "rt_b_u64_gt" "rt_b_u64_ge"
       "rt_b_i64_bit_raw" "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz"
       "rt_b_bytes_byte" "rt_b_bytes_find_non_ascii" "rt_b_bytes_find_byte_in"
       "rt_b_crc32_ieee_str" "rt_b_crc32_ieee_u8_vec" "rt_b_adler32_update" "rt_b_adler32_combine"
@@ -904,6 +906,12 @@
       "rt_b_bytes_byte" "rt_b_bytes_concat" "rt_b_bytes_scan_atom"
       "rt_b_bytes_u32" "rt_b_bytes_u32_at" "rt_b_bytes_u64" "rt_b_bytes_u64_at"
       "rt_b_bytes_u16_at" "rt_b_bytes_u56_at" "rt_b_bytes_u16be_at" "rt_b_bytes_u32be_at" "rt_b_fxmulhi"
+      "rt_w1d_val_to_low_u64" "rt_w1d_u64_to_val" "rt_w1d_i64_to_val"
+      "rt_b_u64" "rt_b_u64_to_i64" "rt_b_u64_not" "rt_b_u64_bswap"
+      "rt_b_u64_add" "rt_b_u64_sub" "rt_b_u64_mul" "rt_b_u64_mulhi" "rt_b_u64_div" "rt_b_u64_rem"
+      "rt_b_u64_add_carry" "rt_b_u64_sub_borrow" "rt_b_u64_and" "rt_b_u64_or" "rt_b_u64_xor"
+      "rt_b_u64_shl" "rt_b_u64_shr" "rt_b_u64_sar" "rt_b_u64_rotl" "rt_b_u64_rotr"
+      "rt_b_u64_eq" "rt_b_u64_lt" "rt_b_u64_le" "rt_b_u64_gt" "rt_b_u64_ge"
       "rt_b_i64_bit_raw" "rt_b_i64_popcnt" "rt_b_i64_ctz" "rt_b_i64_clz"
       "rt_w1d_strbuf_writable"
       "rt_b_bytes_i64_at" "rt_b_bytes_patch_u32" "rt_b_bytes_write_file"

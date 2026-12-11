@@ -99,7 +99,13 @@
     (list "a64-pos-tierA-ffi" nil
       (xav-a64-dump "xfn_a64p8"
         '((lbl "xfn_a64p8") (stp-pre 29 30 31 -2) (mov-rr 29 31)
-          (bl "rt_ffi_read_u8") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+          (bl "rt_ffi_read_u8") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))
+    ;; P9: pure u64 unboxing/boxing helpers and builtin closure allowed under --strict-unpriv
+    (list "a64-pos-strict-u64-helpers" t
+      (xav-a64-dump "xfn_a64p9"
+        '((lbl "xfn_a64p9") (stp-pre 29 30 31 -2) (mov-rr 29 31)
+          (bl "rt_w1d_val_to_low_u64") (bl "rt_w1d_u64_to_val")
+          (adr-lbl-add 0 "rt_clo_u64_add" 4) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
 
 ;; Negative AArch64 MIR fixtures group 1: privileged/system ops, standalone brk, x18, and unvalidated br/blr.
 (def- xav-a64-neg-priv-cases () -> list

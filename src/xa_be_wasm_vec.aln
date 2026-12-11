@@ -764,7 +764,8 @@
                    (put m12 "has-pid" t) m12))
            (m13 (if (xa-be-wasm-str-has-p nm "wire_dec") (xa-be-wasm-caps-all-subtypes m12b) m12b)))
       (if (or (xa-be-wasm-str-has-p nm "big") (equal nm "rt_cstr_to_num") (equal nm "rt_i64_to_val")
-              (equal nm "rt_u64_to_val") (equal nm "rt_w1d_i64_to_val") (equal nm "rt_w1d_raws_at")
+              (equal nm "rt_u64_to_val") (equal nm "rt_w1d_u64_to_val") (equal nm "rt_w1d_i64_to_val")
+              (xa-be-wasm-str-has-p nm "rt_b_u64") (equal nm "rt_w1d_raws_at")
               (equal nm "rt_add2") (equal nm "rt_sub2") (equal nm "rt_mul2") (equal nm "rt_div2") (equal nm "rt_mod2")
               (equal nm "rt_b_add") (equal nm "rt_b_sub") (equal nm "rt_b_mul") (equal nm "rt_b_int")
               (equal nm "rt_b_string_to_number") (equal nm "rt_b_f64_to_int") (equal nm "rt_b_f64_to_bits")
@@ -1396,17 +1397,52 @@
 (def xa-be-wasm-tree-of (nm fx)
   (let ((tm (get fx "tree"))) (if (null tm) nil (get tm nm))))
 
-;; Push a binary integer ALU expression onto the Wasm stack (peepholes `& 0xffffffff`, `+ 0`, `- 0`).
+;; Match a treed `l.shl`/`l.shr` half of a 64-bit rotate (`(list kind x k)` with `1 <= k <= 63`), else nil.
+(def- xa-be-wasm-rot-half (opnd fx)
+  (if (not (eq (xa-air-v-op-tag opnd) 'var))
+    nil
+    (let ((tr (xa-be-wasm-tree-of (xa-air-v-op-arg1 opnd) fx)))
+      (if (null tr)
+        nil
+        (let* ((op (str (xa-air-inst-op tr)))
+               (args (xa-air-inst-args tr))
+               (ds (xa-air-inst-dsts tr)))
+          (if (and (or (equal op "l.shl") (equal op "l.shr"))
+                   (pairp ds) (equal (xa-be-wasm-tyname (xa-air-v-dst-type (car ds))) "i64")
+                   (pairp args) (pairp (cdr args))
+                   (eq (xa-air-v-op-tag (car args)) 'var)
+                   (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i)
+                   (numberp (xa-air-v-op-arg1 (nth 1 args)))
+                   (>= (xa-air-v-op-arg1 (nth 1 args)) 1) (<= (xa-air-v-op-arg1 (nth 1 args)) 63))
+            (list (if (equal op "l.shl") 'shl 'shr) (car args) (xa-air-v-op-arg1 (nth 1 args)))
+            nil))))))
+
+;; Match `(l.or|l.xor|l.add (l.shl x k) (l.shr x (64-k)))` over treed shift halves, returning `(x . k)` or nil.
+(def- xa-be-wasm-rotl-pair (op64 a0 a1 fx)
+  (if (not (or (fx= op64 132) (fx= op64 133) (fx= op64 124)))
+    nil
+    (let* ((h0 (xa-be-wasm-rot-half a0 fx))
+           (h1 (if (null h0) nil (xa-be-wasm-rot-half a1 fx))))
+      (if (and (not (null h1)) (not (eq (car h0) (car h1)))
+               (equal (nth 1 h0) (nth 1 h1)) (fx= (fx+ (nth 2 h0) (nth 2 h1)) 64))
+        (cons (nth 1 h0) (nth 2 (if (eq (car h0) 'shl) h0 h1)))
+        nil))))
+
+;; Push a binary integer ALU expression onto the Wasm stack (peepholes `i64.rotl`, `& 0xffffffff`, `+ 0`, `- 0`).
 (def xa-be-wasm-push-alu (ins op64 op32 fx mc acc)
   (let* ((d (car (xa-air-inst-dsts ins)))
          (dt (xa-be-wasm-tyname (xa-air-v-dst-type d)))
          (b1p (equal dt "b1"))
          (args (xa-air-inst-args ins))
          (a0 (nth 0 args))
-         (a1 (nth 1 args)))
+         (a1 (nth 1 args))
+         (rot (if (equal dt "i64") (xa-be-wasm-rotl-pair op64 a0 a1 fx) nil)))
     (cond
       (b1p
        (let ((r (xa-be-wasm-op2 args 127 fx mc acc))) (list (cons op32 (car r)) (cdr r) 127)))
+      ((not (null rot))
+       (let ((r (xa-be-wasm-op (car rot) 126 nil fx mc acc)))
+         (list (cons 137 (xa-obj-wasm-i64-const (cdr rot) (car r))) (cdr r) 126)))
       ((and (fx= op64 131) (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) 4294967295))
        (let ((r (xa-be-wasm-op a0 126 nil fx mc acc)))
          (list (xa-be-wasm-wrap dt (cons 173 (cons 167 (car r)))) (cdr r) 126)))
