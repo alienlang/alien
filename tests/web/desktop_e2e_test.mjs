@@ -1229,8 +1229,10 @@ async function testAdversarialAuditRegressions() {
     assert.deepEqual(wmMv.indicators, ['camera'], 'Fix 2: WM move recompose must NEVER drop active/lingering broker indicator');
     const stopDuringLinger = shim.stopCamera();
     assert.deepEqual(stopDuringLinger.indicators, ['camera'], 'Fix 2: broker linger keeps camera indicator until linger expires');
-    // Advance clock past 3000 ms linger window -> broker indicator cleanly clears!
-    k.execHostCtrl({ op: 'host_tick', now_ms: tSensor + 3500, wall_ms: tSensor + 3500 });
+    // Advance clock past 3000 ms linger window in <=900 ms ticks (petting watchdog) -> broker indicator cleanly clears!
+    for (let step = 900; step <= 3600; step += 900) {
+      k.execHostCtrl({ op: 'host_tick', now_ms: tSensor + step, wall_ms: tSensor + step });
+    }
     const afterLinger = shim.focusWindow(fWin.sid);
     assert.deepEqual(afterLinger.indicators, [], 'Fix 2: camera indicator clears once broker linger expires');
 
@@ -2759,7 +2761,7 @@ async function testWave3ModularAppsUxAndPages() {
   assert.ok(!/https?:\/\//i.test(idxHtml), 'index.html must contain zero external http/https URLs');
 
   const k = await loadKernel();
-  const shim = new DesktopHostShim(k, { framedRo: false });
+  let shim = new DesktopHostShim(k, { framedRo: false });
   shim.bootDesktop(1280, 800, 1000);
   assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
 
@@ -3062,6 +3064,10 @@ async function testWave3ModularAppsUxAndPages() {
   }
 
   // 11c. AlienPic camera snapshot (requires consent) -> gallery persistence -> PHOTO-PICK -> verified PNG export.
+  shim.destroy();
+  shim = new DesktopHostShim(await loadKernel(), { framedRo: false });
+  shim.bootDesktop(1280, 800, 1000);
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
   assert.equal((await shim.captureCameraSnapshot()).ok, false, 'snapshot without camera consent must fail');
   const camOv = shim.openOverlay('consent_cam', 0);
   assert.equal(shim.actOnOverlay('allow', '', camOv.overlay_presented_ms + 450).cam_live, true);
@@ -3111,14 +3117,14 @@ async function testWave3ModularAppsUxAndPages() {
   assert.ok(mx.sub_sid > 0 && mx.sub_w === 1260 && mx.sub_h === 656, 'Maximize must atomically sync dom=100 SUB');
   const sl = shim.snapWindow(br.sid, 'left');
   assert.equal(sl.ok, true);
-  assert.equal(sl.x, 0); assert.equal(sl.y, 68); assert.equal(sl.title_y, 40);
-  assert.equal(sl.w, 640); assert.equal(sl.h, 732);
-  assert.ok(sl.sub_sid > 0 && sl.sub_w === 620 && sl.sub_h === 656, 'Snap-Left must atomically sync dom=100 SUB');
+  assert.equal(sl.x, 4); assert.equal(sl.y, 72); assert.equal(sl.title_y, 44);
+  assert.equal(sl.w, 634); assert.equal(sl.h, 668);
+  assert.ok(sl.sub_sid > 0 && sl.sub_w === 614 && sl.sub_h === 592, 'Snap-Left must atomically sync dom=100 SUB');
   const sr = shim.snapWindow(br.sid, 'right');
   assert.equal(sr.ok, true);
-  assert.equal(sr.x, 640); assert.equal(sr.y, 68); assert.equal(sr.title_y, 40);
-  assert.equal(sr.w, 640); assert.equal(sr.h, 732);
-  assert.ok(sr.sub_sid > 0 && sr.sub_w === 620 && sr.sub_h === 656, 'Snap-Right must atomically sync dom=100 SUB');
+  assert.equal(sr.x, 642); assert.equal(sr.y, 72); assert.equal(sr.title_y, 44);
+  assert.equal(sr.w, 634); assert.equal(sr.h, 668);
+  assert.ok(sr.sub_sid > 0 && sr.sub_w === 614 && sr.sub_h === 592, 'Snap-Right must atomically sync dom=100 SUB');
   const rs = shim.restoreWindow(br.sid);
   assert.equal(rs.ok, true);
   assert.equal(rs.restored, true);
@@ -3136,6 +3142,7 @@ async function testWave3ModularAppsUxAndPages() {
   assert.equal(tOn.visible, true);
   assert.ok(tOn.fps > 0 && tOn.wasmMemMiB > 0 && tOn.activeWindows >= 1 && tOn.aosd1Short === EXPECTED_AOSD1.slice(0, 12));
   assert.equal(shim.toggleTelemetryHud().visible, false);
+  shim.destroy();
 
   const runner = path.join(REPO_ROOT, 'build', 'alien-run');
   const pubScript = path.join(REPO_ROOT, 'examples', 'alien_os', 'desktop', 'publish_pages.aln');
@@ -3153,7 +3160,7 @@ async function testWave3ModularAppsUxAndPages() {
     assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
     const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
     assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
-    assert.equal(Object.keys(pagesJson.files).length, 31);
+    assert.equal(Object.keys(pagesJson.files).length, 38);
 
     const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
       cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
@@ -3839,6 +3846,155 @@ async function testWave4AttackLabAndLazyBrowserV16() {
   console.log('[PASS] Group 12: Wave 4 Live Attack Lab (5/5 real-kernel denials + TCB strip parity) & Lazy AlienBrowser V16 Wasm32 Engine (0 cold fetch + SHA-256 tamper reject + 3 RGBA presets) OK');
 }
 
+// Group 13: Wave V2-1B-Shell live Wasm32 kernel + host E2E (WM 2.0, Capability Clipboard,
+// host_tick watchdog gap fix, and lazy SHA-256-pinned AlienStore hybrid AOSA1 installer).
+async function testWaveV21BShellWmClipStore() {
+  const hostLines = fs.readFileSync(path.join(REPO_ROOT, 'examples/alien_os/desktop/web/desktop_host.mjs'), 'utf8').split('\n').length;
+  assert.ok(hostLines < 1050, `desktop_host.mjs LOC (${hostLines}) must stay < 1050`);
+
+  const k = await loadKernel();
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
+  const shim = new DesktopHostShim(k, { manifest });
+  shim.bootDesktop(1280, 800, 1000);
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+  // V2-COLD-0: 0 cold fetches of alien_pkg_verify.wasm on boot!
+  assert.equal(shim.v2Shell.storeBridge, null, 'cold desktop boot must not instantiate DesktopStoreBridge');
+
+  // 1. WM 2.0 authoritative TCB snap (x=4 Left, x=642 Right), DOM mouse chord + touch drag, sub-min viewport.
+  const fWin = shim.launchApp('alien-files');
+  const pWin = shim.launchApp('alien-pic');
+  assert.equal(fWin.ok, true); assert.equal(pWin.ok, true);
+  const snL = shim.v2Shell.snapWindow(fWin.sid, 'left');
+  assert.equal(snL.ok, true); assert.equal(snL.x, 4); assert.equal(snL.y, 72); assert.equal(snL.w, 634); assert.equal(snL.h, 668);
+  const snR = shim.v2Shell.snapWindow(pWin.sid, 'right');
+  assert.equal(snR.ok, true); assert.equal(snR.x, 642); assert.equal(snR.y, 72); assert.equal(snR.w, 634); assert.equal(snR.h, 668);
+
+  // Mouse chord release (buttons: 1 -> 5 -> pointermove(buttons: 4)) synthesizes PTR-UP(button: 0) & terminates drag!
+  const norm = new InputNormalizer();
+  const vw = { visible: true, w: 1280, h: 800, dpr: 1, ox: 0, oy: 0, top: true, opener: false, inViewport: true, identityTransform: true };
+  const e1 = norm.onPointerEvent({ type: 'pointerdown', pointerType: 'mouse', pointerId: 1, buttons: 1, button: 0, clientX: 60, clientY: 50, timeStamp: 10 }, vw, true);
+  const e2 = norm.onPointerEvent({ type: 'pointerdown', pointerType: 'mouse', pointerId: 1, buttons: 5, button: 2, clientX: 65, clientY: 50, timeStamp: 20 }, vw, true);
+  const e3 = norm.onPointerEvent({ type: 'pointermove', pointerType: 'mouse', pointerId: 1, buttons: 4, button: -1, clientX: 70, clientY: 50, timeStamp: 30 }, vw, true);
+  assert.ok(e3.some((r) => r.kind === 'PTR-UP' && r.button === 0), 'mouse chord 5->4 must synthesize left PTR-UP(button:0)');
+  const r1 = shim.v2Shell.routePointer(e1[0], fWin.sid, 1);
+  assert.equal(r1.ok, true);
+  const r2 = shim.v2Shell.routePointer(e2[0], fWin.sid, 1);
+  assert.equal(r2.ok, true);
+  const r3 = shim.v2Shell.routePointer(e3[0], fWin.sid, 1);
+  assert.equal(r3.ok, true);
+  // Touch drag with ev.button = -1 on MOVE must keep contact_btn = 0 held!
+  const t1 = norm.onPointerEvent({ type: 'pointerdown', pointerType: 'touch', pointerId: 9, button: 0, clientX: 100, clientY: 50, timeStamp: 40 }, vw, true);
+  const t2 = norm.onPointerEvent({ type: 'pointermove', pointerType: 'touch', pointerId: 9, button: -1, clientX: 120, clientY: 50, timeStamp: 50 }, vw, true);
+  const rt1 = shim.v2Shell.routePointer(t1[0], fWin.sid, 1);
+  const rt2 = shim.v2Shell.routePointer(t2[0], fWin.sid, 1);
+  assert.equal(rt1.ok, true); assert.equal(rt2.ok, true);
+  assert.equal(rt2.ingress.events[0].held_seqs.length, 1, 'touch MOVE with button=-1 must preserve held_seqs');
+  assert.equal(shim.v2Shell.drainPointerQueue().ok, true);
+
+  // Sub-minimum viewport bumps ptr_fence_gen ONLY (never session_fence_gen), then restores!
+  const waSmall = shim.v2Shell.applyWorkArea(200, 100, 0);
+  assert.equal(waSmall.ok, true); assert.equal(waSmall.viewport_suspended, true);
+  assert.ok(waSmall.ptr_fence_gen >= 1);
+  const sfgBefore = waSmall.session_fence_gen;
+  const waBack = shim.v2Shell.applyWorkArea(1280, 800, 0);
+  assert.equal(waBack.ok, true); assert.equal(waBack.viewport_suspended, false);
+  assert.equal(waBack.session_fence_gen, sfgBefore, 'work_area sub-min must never bump session_fence_gen');
+
+  // 2. Capability Clipboard: refuse host_ctrl impersonation; zero-oracle prompt; Root 18 burn; uniform ERR_STALE!
+  const impW = k.execHostCtrl({ op: 'ui_clip_write', dom: 3, args: ['spoof', 1, 0] });
+  assert.equal(impW.ok, false); assert.equal(impW.code, 'ERR_PERM');
+  shim.focusWindow(fWin.sid);
+  const g3 = k.execHostCtrl({ op: 'host_mint_gesture', dom: 3, gen: 1, sid: fWin.sid });
+  assert.equal(g3.ok, true);
+  const cw3 = shim.v2Shell.clipWrite('alien-files', 'hello-v2-clip', g3.gesture, fWin.surface_handle || 0);
+  assert.equal(cw3.ok, true); assert.equal(cw3.clip_seq, undefined, 'ui_clip_write must never leak clip_seq');
+  shim.focusWindow(pWin.sid);
+  const crUncons = shim.v2Shell.clipRead('alien-pic', 1);
+  assert.equal(crUncons.ok, false); assert.equal(crUncons.code, 'ERR_STALE', 'mode-1 failure must return uniform ERR_STALE');
+  const pr6 = shim.v2Shell.clipPastePrompt(6, 1);
+  assert.equal(pr6.ok, true); assert.equal(pr6.overlay_opened, true);
+  assert.equal(pr6.unconfirmable, undefined, 'paste prompt must not leak unconfirmable');
+  assert.equal(pr6.consent_id, undefined, 'paste prompt must not leak consent_id');
+  assert.equal(pr6.action_digest, undefined, 'paste prompt must not leak action_digest');
+  const mn6 = shim.v2Shell.clipGrantMint(true);
+  assert.equal(mn6.ok, true); assert.equal(mn6.event, 'EV-CLIP-GRANT-READY');
+  const cr6 = shim.v2Shell.clipRead('alien-pic', 1);
+  assert.equal(cr6.ok, true); assert.equal(cr6.payload, 'hello-v2-clip');
+  assert.equal(cr6.clip_seq, undefined, 'ui_clip_read must never leak clip_seq');
+  assert.equal(cr6.merged_sinks & 2, 2); assert.equal(cr6.merged_sinks & 16, 0, 'cross-domain paste must attenuate SINK-SHARE=16');
+  const cr6Rep = shim.v2Shell.clipRead('alien-pic', 1);
+  assert.equal(cr6Rep.ok, false); assert.equal(cr6Rep.code, 'ERR_STALE');
+
+  // 3. host_tick watchdog gap pet (no false lock across 6x250ms ticks) vs real >1000ms stall FULL lock fence!
+  for (let t = 1350; t <= 2600; t += 250) {
+    const tk = k.execHostCtrl({ op: 'host_tick', now_ms: t, wall_ms: t });
+    assert.equal(tk.ok, true); assert.equal(tk.watchdog_gap, false, `host_tick at ${t}ms must pet watchdog`);
+    assert.equal(tk.lock_state, 1, `host_tick at ${t}ms must stay unlocked`);
+  }
+  const tkStall = k.execHostCtrl({ op: 'host_tick', now_ms: 4000, wall_ms: 4000 });
+  assert.equal(tkStall.ok, true); assert.equal(tkStall.watchdog_gap, true, '>1000ms stall must fire watchdog gap fence');
+  assert.equal(tkStall.locked, true, '>1000ms stall must commit FULL lock fence');
+  assert.equal(tkStall.lock_state, 3, '>1000ms stall must transition UNLOCKED -> LOCKING(3)');
+
+  // 4. Lazy AlienStore: default-deny consent, real ABI rejection, explicit confirmFn + TC1 Worker, tamper & uninstall!
+  const k2 = await loadKernel();
+  const shim2 = new DesktopHostShim(k2, { manifest });
+  shim2.bootDesktop(1280, 800, 1000);
+  assert.equal(shim2.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+  const pvBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_pkg_verify.wasm'));
+  const pkgBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_calc.aospkg2'));
+  const ancJson = fs.readFileSync(path.join(DIST_DIR, 'store_anchor.json'), 'utf8');
+  let verifierLoads = 0;
+  // Default (no confirmFn) MUST DENY fail-closed (zero auto-confirm!) and cleanly retire stage!
+  const denyRes = await shim2.v2Shell.installPackageBytes(pkgBytes, ancJson, {
+    loadWasmBytes: async () => { verifierLoads++; return pvBytes; },
+  });
+  assert.equal(denyRes.ok, false); assert.equal(denyRes.stage, 'consent', 'missing confirmFn must default to DENY');
+  // Pre-instantiation ABI rejection for non-TC1 Wasm (minimal empty wasm module missing alien_lib_init/worker_step)!
+  const badAbi = validateWorkerWasmSchema(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), { requireStoreAbi: true, maxPages: 64 });
+  assert.equal(badAbi.ok, false);
+  let terminated = false;
+  const instRes = await shim2.v2Shell.installPackageBytes(pkgBytes, ancJson, {
+    loadWasmBytes: async () => { verifierLoads++; return pvBytes; },
+    confirmFn: async () => true,
+    launchWorker: async (wasmBytes, tok) => {
+      const abi = validateWorkerWasmSchema(wasmBytes, { requireStoreAbi: true, maxPages: 64 });
+      assert.equal(abi.ok, true, `AlienCalc TC1 store ABI check failed: ${abi.detail || ''}`);
+      const mem = new WebAssembly.Memory({ initial: abi.memMin, maximum: abi.memMax });
+      const { instance } = await WebAssembly.instantiate(wasmBytes, {
+        env: { memory: mem, port_exec: () => 0n, port_read: () => 0n, port_wait: () => 0n },
+      });
+      assert.equal(Number(instance.exports.alien_lib_init()), 0);
+      const calcOut = instance.exports.worker_step(400n, 260n);
+      assert.ok(typeof calcOut === 'bigint', 'AlienCalc worker_step must return i64');
+      return { ok: true, token_id: tok.token_id, calcOut: Number(calcOut), worker: { terminate: () => { terminated = true; } } };
+    },
+  });
+  assert.equal(instRes.ok, true, `AlienStore install failed: ${JSON.stringify(instRes)}`);
+  assert.equal(verifierLoads, 1, 'alien_pkg_verify.wasm must lazy-load exactly once');
+  assert.equal(instRes.committed.dom, 65, 'denied stage reserved dom=64; next install allocates dom=65 (Root 15 monotonic)');
+  assert.equal(instRes.published.published, true);
+  // Duplicate relaunch while live must be refused!
+  const dupRel = shim2.v2Shell.relaunchStoreApp('org.alien.calc');
+  assert.equal(dupRel.ok, false); assert.equal(dupRel.code, 'ERR_STATE');
+
+  // Tamper 1 bit in alien_calc.aospkg2 -> rejected fail-closed!
+  const badPkg = new Uint8Array(pkgBytes);
+  badPkg[badPkg.length - 20] ^= 0x01;
+  const badRes = await shim2.v2Shell.installPackageBytes(badPkg, ancJson, { confirmFn: async () => true });
+  assert.equal(badRes.ok, false, '1-bit tampered AOSPKG2 must be rejected');
+
+  // Uninstall terminates registered worker & retires row without reusing dom_hwm=65!
+  const unRes = shim2.v2Shell.uninstallStoreApp('org.alien.calc');
+  assert.equal(unRes.ok, true); assert.equal(unRes.dom_hwm, 65);
+  assert.equal(terminated, true, 'uninstallStoreApp must terminate registered Store Worker');
+
+  shim.destroy();
+  shim2.destroy();
+  console.log('[PASS] Group 13: Wave V2-1B-Shell WM 2.0 (x=4 snap, mouse chord, touch drag, sub-min), CLIP-CAP (attenuation + replay + SAK), host_tick watchdog & Lazy AlienStore (hybrid AOSPKG2 + TC1 Worker + tamper + uninstall) OK');
+}
+
 async function main() {
   await testBootUnlockAndSecurityGates();
   await testServiceCallsAndNegatives();
@@ -3852,10 +4008,11 @@ async function main() {
   await testWave2AuditRegressions();
   await testWave3ModularAppsUxAndPages();
   await testWave4AttackLabAndLazyBrowserV16();
+  await testWaveV21BShellWmClipStore();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 12 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3 & Wave 4 Attack Lab + V16) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 12 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 13 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2, Wave 3, Wave 4 & Wave V2-1B-Shell) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 13 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {
