@@ -650,7 +650,7 @@
           (let* ((data-sz (fx* rows elem-sz))
                  (max-raw (fx+ data-sz (fx+ 20 rows))))
             (if (or (fx< q 0) has-crc (not (fx= kind 0)) (not (fx= enc 0)) (not (fx= nv rows))
-                    (fx< csz 0) (fx> csz (fx- end q))
+                    (fx< csz 0) (not (fx= csz (fx- end q)))
                     (fx< raw data-sz) (fx> raw (s/DW-MAX-COL-UNCOMP)) (fx> raw max-raw))
               nil
               (let ((ip (inflate-page-fast raw-s q (fx+ q csz) raw (m/chunk-codec ch))))
