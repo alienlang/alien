@@ -499,13 +499,13 @@
              (make-inputdres (inputdres-state fl) nil "ERR_FULL" (inputdres-records fl)))
             (t fl))))
 
-  ;; Filter incoming reports to live attachment identity, matching attach_epoch, and t_lo_us >= cut_us.
+  ;; Filter incoming reports to live attachment identity, matching attach_epoch, and valid interval 0 <= cut_us <= t_lo_us <= t_hi_us.
   (def- filter-live-reps ((att InputAttach) (xs (list InputReport)) (acc (list InputReport))) -> (list InputReport)
     (if (null xs) (reverse acc)
-      (let ((r (car xs)))
+      (let* ((r (car xs)) (tlo (inputreport-t-lo-us r)))
         (if (and (fx= (inputreport-attachment r) (inputattach-id att))
                  (fx= (inputreport-attach-epoch r) (inputattach-attach-epoch att))
-                 (fx>= (inputreport-t-lo-us r) (inputattach-cut-us att)))
+                 (fx>= tlo 0) (fx>= (inputreport-t-hi-us r) tlo) (fx>= tlo (inputattach-cut-us att)))
           (filter-live-reps att (cdr xs) (cons r acc))
           (filter-live-reps att (cdr xs) acc)))))
 
@@ -571,11 +571,11 @@
                                       qmap (cdr ids) acc))))))))))
 
   ;; Flush any older deferred REC-LOSS first, then enqueue incoming per-attachment reports into st's
-  ;; persistent bounded pending-q, emitting or deferring REC-LOSS on queue overflow.
+  ;; persistent bounded pending-q, emitting or deferring REC-LOSS on queue overflow and preserving ERR_FULL.
   (def inputd-enqueue-reports ((st InputdState) (qmap (map i64 (list InputReport)))) -> InputdRes
-    (let ((fl (flush-pending-losses st (inputdstate-rr-order st) nil)))
-      (merge-qmap-loop (inputdres-state fl) qmap (inputdstate-rr-order (inputdres-state fl))
-                       (inputdres-records fl))))
+    (let* ((fl (flush-pending-losses st (inputdstate-rr-order st) nil))
+           (mg (merge-qmap-loop (inputdres-state fl) qmap (inputdstate-rr-order (inputdres-state fl)) (inputdres-records fl))))
+      (if (inputdres-ok fl) mg (make-inputdres (inputdres-state mg) nil (inputdres-code fl) (inputdres-records mg)))))
 
   ;; Round-robin one step over st's persistent pending-q, skipping empty queues (at most n skips) without
   ;; burning budget, advancing rr-cursor and preserving unprocessed tails.
