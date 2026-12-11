@@ -31,9 +31,32 @@ function viewToSlice(v) {
 }
 
 function hdrEntries(headers) {
-  if (Array.isArray(headers)) return headers;
-  if (headers && typeof headers.entries === "function") return Array.from(headers.entries());
-  return Object.entries(headers || {});
+  if (headers === null || headers === undefined) return [];
+  if (typeof headers === "string") return null;
+  let raw;
+  try {
+    if (Array.isArray(headers)) raw = headers;
+    else if (typeof headers.entries === "function") raw = Array.from(headers.entries());
+    else if (typeof headers[Symbol.iterator] === "function") raw = Array.from(headers);
+    else if (typeof headers === "object") raw = Object.entries(headers);
+    else return null;
+  } catch (_e) {
+    return null;
+  }
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || typeof item[Symbol.iterator] !== "function") return null;
+    const pair = Array.isArray(item) ? item : Array.from(item);
+    if (pair.length !== 2) return null;
+    out.push(pair);
+  }
+  return out;
+}
+
+function normalizeOrigin(s) {
+  const raw = String(s || "");
+  if (!raw) return "";
+  try { return new URL(raw).origin; } catch (_e) { return raw; }
 }
 
 // Probe ReadableStreamBYOBReader support once at boot (absent -> browser-live disabled).
@@ -141,12 +164,18 @@ export function createNetBridge(callbacks = {}, options = {}) {
   }
 
   async function executeFetchCmd(cmd, maxRespBytes, fetchImpl = globalThis.fetch, nav = defaultNav()) {
+    if (!cmd || typeof cmd.bridgeId !== "number" || !Number.isSafeInteger(cmd.bridgeId)) return errInd("ERR_ARG");
+    if (bridges.has(cmd.bridgeId)) return errInd("ERR_EXIST");
     const controller = new AbortController();
     const rec = { bridgeId: cmd.bridgeId, controller, state: BRIDGE_ACTIVE, abortRequested: false, delivered: 0, maxRespBytes };
     bridges.set(cmd.bridgeId, rec);
     let response = null;
     let reader = null;
     try {
+      if (typeof maxRespBytes !== "number" || !Number.isSafeInteger(maxRespBytes) || maxRespBytes < 0) {
+        if (callbacks.onError) callbacks.onError(cmd.bridgeId, "ERR_ARG");
+        return errInd("ERR_ARG");
+      }
       if (!byobEnabled) {
         if (callbacks.onError) callbacks.onError(cmd.bridgeId, "ERR_NOSYS");
         return errInd("ERR_NOSYS");
@@ -308,7 +337,7 @@ export function createNetBridge(callbacks = {}, options = {}) {
       return errInd("read_failed");
     } finally {
       if (reader) { try { reader.releaseLock(); } catch (_e) { /* ignore */ } }
-      settleBridge(cmd.bridgeId);
+      if (bridges.get(cmd.bridgeId) === rec) settleBridge(cmd.bridgeId);
     }
   }
 
@@ -543,7 +572,7 @@ export function createWasmNetHost(wasmExports, options = {}) {
 const V2_SAFE_METHODS = new Set(["GET", "HEAD", "POST"]);
 const V2_CT_ESSENCES = new Set(["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]);
 const V2_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-const V2_UNSAFE_HDR_RE = /[\x00-\x1f\x7f"():<>?@[\\\]\{\}]/;
+const V2_UNSAFE_HDR_RE = /[^\x20-\x7e]|["():<>?@[\\\]\{\}]/;
 const V2_CRLF_RE = /[\r\n\x00]/;
 const V2_LANG_HDR_RE = /^[0-9A-Za-z *,\-.;=]*$/;
 const V2_HDR_SINGLE_MAX = 128;
@@ -551,7 +580,7 @@ const V2_HDR_AGG_MAX = 1024;
 const V2_MAX_RESP_BYTES_DEFAULT = 2 * 1024 * 1024;
 const V2_RESTRICTED_HDRS = new Set([
   "origin", "cookie", "cookie2", "authorization", "proxy-authorization", "host",
-  "connection", "keep-alive", "transfer-encoding", "te", "upgrade", "referer", "set-cookie",
+  "connection", "keep-alive", "transfer-encoding", "te", "upgrade", "referer", "set-cookie", "set-cookie2",
 ]);
 
 // Reject restricted headers, CRLF injection, and non-{GET,HEAD,POST} methods unconditionally.
@@ -559,7 +588,9 @@ export function checkV2RestrictedHeaders(method, headers = []) {
   if (typeof method !== "string" || !V2_SAFE_METHODS.has(method)) {
     return { ok: false, code: "ERR_ARG", reason: "method_not_allowed" };
   }
-  for (const [rawName, rawVal] of hdrEntries(headers)) {
+  const entries = hdrEntries(headers);
+  if (!entries) return { ok: false, code: "ERR_ARG", reason: "invalid_headers" };
+  for (const [rawName, rawVal] of entries) {
     const rn = String(rawName);
     const rv = rawVal === undefined || rawVal === null ? "" : String(rawVal);
     if (V2_CRLF_RE.test(rn) || V2_CRLF_RE.test(rv)) {
@@ -594,6 +625,10 @@ async function readV2BodyBounded(response, maxRespBytes, rec, controller) {
       }
       const pullSize = Math.min(65536, maxRespBytes - total + 1);
       const step = useByob ? await reader.read(new Uint8Array(new ArrayBuffer(Math.max(1, pullSize)))) : await reader.read();
+      if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) {
+        await cancelQuiet(reader);
+        return { ok: false, code: "cancelled" };
+      }
       if (step.done) break;
       const val = step.value;
       const u8 = val instanceof ArrayBuffer
@@ -602,7 +637,7 @@ async function readV2BodyBounded(response, maxRespBytes, rec, controller) {
           ? new Uint8Array(val.buffer, val.byteOffset, val.byteLength)
           : null;
       if (!u8) { await cancelQuiet(reader); return { ok: false, code: "read_failed" }; }
-      if (u8.byteLength === 0) continue;
+      if (u8.byteLength === 0) { await yieldMacrotaskWithAbort(controller.signal); continue; }
       if (total + u8.byteLength > maxRespBytes) { await cancelQuiet(reader); return { ok: false, code: "ERR_LIMIT" }; }
       const copy = new Uint8Array(u8.byteLength);
       copy.set(u8);
@@ -626,8 +661,10 @@ export function checkV2NoPreflight(method, headers = []) {
   if (typeof method !== "string" || !V2_SAFE_METHODS.has(method)) {
     return { ok: false, code: "ERR_ARG", reason: "method_not_safelisted" };
   }
+  const entries = hdrEntries(headers);
+  if (!entries) return { ok: false, code: "ERR_ARG", reason: "invalid_headers" };
   let aggBytes = 0;
-  for (const [rawName, rawVal] of hdrEntries(headers)) {
+  for (const [rawName, rawVal] of entries) {
     const name = String(rawName).trim().toLowerCase();
     const val = String(rawVal).trim();
     if (!name || val.length > V2_HDR_SINGLE_MAX) return { ok: false, code: "ERR_ARG", reason: "header_too_large" };
@@ -673,8 +710,8 @@ export function createV2TabFetchBridge(hostBinding, wasmDeliverFn, options = {})
   const tabSlot = String(hostBinding.tabSlot || "");
   const tabGen = Number(hostBinding.tabGen || 0);
   const navTokenStr = String(hostBinding.navTokenStr || "");
-  const hostOrigin = String(hostBinding.hostOrigin || "");
-  const tabOrigin = String(hostBinding.tabOrigin || "");
+  const hostOrigin = normalizeOrigin(hostBinding.hostOrigin);
+  const tabOrigin = normalizeOrigin(hostBinding.tabOrigin);
   const allowHostOrigin = Boolean(hostBinding.allowHostOrigin === true);
   const activeTickets = new Map();
   const ownerKey = (id) => `${authSlot}#${authGen}#${tabSlot}#${tabGen}#${id}`;
@@ -753,9 +790,13 @@ export function createV2TabFetchBridge(hostBinding, wasmDeliverFn, options = {})
         await cancelQuiet(response && response.body);
         return { ok: false, code: respCheck.code };
       }
-      const bodyStep = method === "HEAD"
-        ? { ok: true, bytes: new Uint8Array(0) }
-        : await readV2BodyBounded(response, maxRespBytes, rec, controller);
+      let bodyStep;
+      if (method === "HEAD" || response.status === 204) {
+        await cancelQuiet(response && response.body);
+        bodyStep = { ok: true, bytes: new Uint8Array(0) };
+      } else {
+        bodyStep = await readV2BodyBounded(response, maxRespBytes, rec, controller);
+      }
       if (!bodyStep.ok) return { ok: false, code: bodyStep.code };
       if (rec.state !== BRIDGE_ACTIVE || controller.signal.aborted) return { ok: false, code: "cancelled" };
       const acaoExposed = typeof acaoVal === "string" && acaoVal.length > 0;
@@ -767,7 +808,7 @@ export function createV2TabFetchBridge(hostBinding, wasmDeliverFn, options = {})
       return { ok: true, code: "delivered", status: response.status, bodyBytes: bodyStep.bytes };
     } finally {
       rec.state = BRIDGE_RETIRED;
-      activeTickets.delete(key);
+      if (activeTickets.get(key) === rec) activeTickets.delete(key);
       if (options.onSettle) options.onSettle(dispatchId);
     }
   }
