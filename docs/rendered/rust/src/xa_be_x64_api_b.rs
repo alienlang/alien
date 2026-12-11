@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -951,6 +951,16 @@ pub fn xa_be_x64_compile_fn_ra_sv_td_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_
     xa_be_x64_compile_fn_legalized(xa_be_x64_legalize_fpx(air_l_fn0, p, (!rt.is_none())), fn_lbl_map, data_map, cmod, fast_ra_p, check_p, target0, sv_m, td, nogc_fns, nhr_ctx, ipra_m)
 }
 
+/// Merge `nhr` function set keys into `nogc` map so every callee in a GFP `nhr` map is also known `nogc`.
+// local
+fn xa_be_x64_nhr_union_nogc(ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_be_x64_nhr_union_nogc(tail(ks), map_put(acc, head(ks), true))
+    }
+}
+
 /// Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
 pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, target0: Val, sv_m: Val, td: Val, nogc_fns: Val, nhr_ctx: Val, ipra_m: Val) -> Val {
     if (al_truthy(&(xa_air_v_has_attr_p(xa_air_fn_attrs(air_l_fn0), "x64-hw-leaf"))) &&
@@ -994,7 +1004,11 @@ pub fn xa_be_x64_compile_fn_legalized(air_l_fn0: Val, fn_lbl_map: Val, data_map:
         } else {
             target0
         };
-        let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { map_put(HashMap::new(), fn0_name, true) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) });
+        let eff_nogc = (if (!al_truthy(&(is_nhr))) { nogc_fns } else { (if nogc_fns.is_none() { if al_truthy(&(xa_cmod_map_p(nhr_tag))) {
+            nhr_tag
+        } else {
+            map_put(HashMap::new(), fn0_name, true)
+        } } else { (if al_truthy(&(xa_cmod_map_p(nhr_tag))) { xa_be_x64_nhr_union_nogc(map_keys(nhr_tag), nogc_fns) } else { (if nogc_fns.contains_key(fn0_name) { nogc_fns } else { map_put(nogc_fns, fn0_name, true) }) }) }) });
         let rm = xa_be_x64_ra_remat_ipra(air_l_fn0, fast_ra_p, check_p, target, eff_nogc, ipra_m);
         let air_l_fn = nth(0, rm);
         let mir_res = nth(1, rm);
