@@ -3728,6 +3728,18 @@ private func xrtWave1CoreTailJobs(_ repo: Any?, _ needCd: Any?, _ envS: Any?) ->
                 xrtAlnScript(repo, "tests/compiler/r434_frontend_soundness_hygiene_test.aln", nil),
                 envS
             ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "o1-mv-leaf-abi-r4",
+            "",
+            [
+                repo,
+                needCd,
+                "o1mvleaf",
+                xrtAlnScript(repo, "tests/multi_target/o1_mv_leaf_and_abi_r4_test.aln", nil),
+                envS
+            ]
         )
     ]
 }

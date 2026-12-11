@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 92 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -764,21 +764,49 @@ func xaAirM4bElfFromPrep(mod1c any, mres0 any, o2 any, prof any) any {
 	}
 }
 
-// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` or `-O1` plan and optimization decisions, then one
 // sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
 // !caps: (!jit !try)
 func xaAirM4bVerifiedCmodElf(cmod any, prof any) any {
 	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	o2 := xaCmodO2P(cmod)
 	noInl := xaAirM4bNoInlineP(cmod, prof)
-	inlineP := alAnd(
-		xaCmodO2P(cmod),
+	canOpt := ((!alTruthy(xaCmodSandboxP(cmod))) && (noInl == nil))
+	inlineP := alAnd(o2, func() any { return canOpt })
+	o1OptP := alAnd(
+		(!alTruthy(o2)),
 		func() any {
-			return ((!alTruthy(xaCmodSandboxP(cmod))) && (noInl == nil))
+			return alAnd(
+				canOpt,
+				func() any {
+					return ((alWrap((xaListLen(xaCmodXcmfunord(cmod)) + xaListLen(xaCmodXcmtops(cmod)))) <= 4096) &&
+						(!alTruthy(xaAirM4bPreJitP(cmod))))
+				},
+			)
 		},
 	)
-	plan := func() any { if alTruthy(inlineP) { return xaAirM4bInlinePlan(cmod) }; return map[any]any{} }()
-	if (alLen(plan) > 0) {
+	plan := func() any {
+		if alTruthy(inlineP) {
+			return xaAirM4bInlinePlan(cmod)
+		} else if alTruthy(o1OptP) {
+			return xaAirM4bO1InlinePlan(cmod)
+		} else {
+			return map[any]any{}
+		}
+	}()
+	if (alTruthy(inlineP) && (alLen(plan) > 0)) {
 		pk := xaAirM4bO2InlinePick(cmod, plan, topFn)
+		return xaAirM4bFinishHmodIr(
+			nth(0, pk),
+			topFn,
+			nil,
+			nil,
+			true,
+			xaAirMkMod("module", nth(2, pk), nth(1, pk), []any{"target-independent"}),
+			true,
+		)
+	} else if (alTruthy(o1OptP) && ((alLen(plan) > 0) || alTruthy(xaAirM4bO1HasRmvP(cmod)))) {
+		pk := xaAirM4bO1OptPick(cmod, plan, topFn)
 		return xaAirM4bFinishHmodIr(
 			nth(0, pk),
 			topFn,
@@ -1549,11 +1577,13 @@ func xaAirM4bFinishUnifiedJit(cmodp any, topFn any, userTasks any, topTask any, 
 // running a pending deferred type check `chk` inside the codegen wave.
 func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData any, chk any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
-	wcr := xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
+	dk0 := xaAirH2lBuildDataKinds(modData, map[any]any{})
+	hfuncs0 := func() any { if (alTruthy(xaAirM4bRmvAnyP(hfuncs)) && (!alTruthy(xaAirM4bAnyRawMvP(hfuncs)))) { return xaAirW13bPromoteMod(hfuncs, dk0) }; return hfuncs }()
+	wcr := xaAirWproofCertifyFnsOpt(hfuncs0, dk0)
 	dataKinds := alTail(wcr)
 	kdCtx := xaAirOptKdCollectSeeds(alHead(wcr), modData)
 	ptw := func() any { if (alTruthy(xaCmodO2P(cmod0)) && (prof == nil)) { return xaAirPwfPtwParPrep(alHead(wcr), dataKinds, modData, fnLblMap0) }; return []any{alHead(wcr), nil, nil} }()
-	regFns := func() any { if (nth(2, ptw) == nil) { return hfuncs }; return xaAppendFast(hfuncs, nth(2, ptw)) }()
+	regFns := func() any { if (nth(2, ptw) == nil) { return hfuncs0 }; return xaAppendFast(hfuncs0, nth(2, ptw)) }()
 	fnLblMap1 := xaAirRegLiftedLamsLoop(regFns, fnLblMap0, 0)
 	cmod0b := xaAirEmitLamClos(regFns, fnLblMap1, topFn, cmod0)
 	fnLblMap := xaBeX64FpxLabelMap(fnLblMap1)
@@ -1563,7 +1593,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	lSp := func() any { if (nth(1, ptw) == nil) { return alCons(nil, nil) }; return xaAirSplitTopFn(nth(1, ptw), topFn, xaCmodXcmfuns(cmodp), nil, nil) }()
 	uHfns := func() any { if (alHead(lSp) == nil) { return alHead(fSp) }; return xaAppendFast(alHead(fSp), xaAirPwfPtwTag(alHead(lSp), nil)) }()
 	topHfns := func() any { if (alTail(lSp) == nil) { return alTail(fSp) }; return xaAppendFast(alTail(fSp), xaAirPwfPtwTag(alTail(lSp), nil)) }()
-	hjit := xaAirM4bHfuncsJitP(hfuncs)
+	hjit := xaAirM4bHfuncsJitP(hfuncs0)
 	bcloTbl := func() any { if alTruthy(hjit) { return nil }; return xaAirRtBcloTable() }()
 	cmodBclos0 := func() any { if alTruthy(hjit) { return nil }; return xaAirM4bCmodBclosTbl(cmodp, bcloTbl) }()
 	preJitP := alOr(hjit, func() any { return xaAirM4bAnyFullRuntimeRefP(cmodBclos0) })
@@ -1571,7 +1601,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	id0 := xaCmodXcmid(cmodp)
 	nU := xaListLen(uHfns)
 	nchunks := xaAirChooseNchunks(nU, preJitP)
-	uWeighted := func() any { if alTruthy(xaSbHasP(xaAirWproofTblKey(), dataKinds)) { return xaAirWeightHfnsLoop(uHfns, nil) }; return xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs, map[any]any{}), nil) }()
+	uWeighted := func() any { if alTruthy(xaSbHasP(xaAirWproofTblKey(), dataKinds)) { return xaAirWeightHfnsLoop(uHfns, nil) }; return xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs0, map[any]any{}), nil) }()
 	uChunks := xaAirLptPartition(uWeighted, nchunks)
 	kUser := xaListLen(uChunks)
 	target := xaAirRaTargetX64()
@@ -1949,21 +1979,120 @@ func xaCompileAirM4bCmodElf(cmod any, prof any) any {
 	return xaCompileAirM4bCmodElfChk(cmod, prof, nil)
 }
 
+// Single-pass `-O1` optimizer driver: lowers once, applies bounded tiny leaf `def-` inlining and closed-world in-place
+// `_rmv` unboxing + `raw-mv` promotion, and compiles once (parallel LPT codegen for >= 64 functions).
+func xaAirM4bO1OptSinglePass(cmod any, plan0 any, chk any) any {
+	topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+	pk := xaAirM4bO1OptPick(cmod, plan0, topFn)
+	finalCmod := nth(0, pk)
+	finalFns := nth(1, pk)
+	data := nth(2, pk)
+	if (xaListLen(finalFns) >= 64) {
+		return xaAirM4bFinishHmodPar(finalCmod, topFn, nil, finalFns, data, chk)
+	} else {
+		_c := xaAirRunDeferredChk(chk)
+		return xaAirM4bFinishHmod(
+			finalCmod,
+			topFn,
+			nil,
+			nil,
+			true,
+			xaAirMkMod("module", data, finalFns, []any{"target-independent"}),
+		)
+	}
+}
+
+// Lower once and apply `-O1` strictly trap-free tiny leaf inlining (without shaking helpers or cloning generic local
+// wrappers) plus closed-world in-place `_rmv` `f64` slot unboxing and `raw-mv` promotion. Returns `(cmod fns data)`.
+func xaAirM4bO1OptPick(cmod any, plan0 any, topFn any) any {
+	sr := xaAirLScanCmod(cmod, topFn, nil)
+	sigs := func() any { if alTruthy(xaAirErrP(sr)) { return func() any { panic(alTail(sr)) }() }; return nth(0, alTail(sr)) }()
+	plan := func() any { if (alLen(plan0) == 0) { return plan0 }; return xaAirM4bInlinePlanDuals(mapKeys(plan0), sigs, plan0) }()
+	defs := nth(1, alTail(sr))
+	pureClo := xaAirLCmodPureCloP(cmod, true)
+	hd := xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo)
+	fns0 := xaAirLTagModLocals(alHead(hd), cmod, topFn, nil)
+	data := alTail(hd)
+	kinds := xaAirOptHInlineBuildDataKinds(data, map[any]any{})
+	cands0 := func() any {
+		if (alLen(plan) == 0) {
+			return map[any]any{}
+		} else {
+			return xaAirM4bInlineAirCandidates(
+				fns0,
+				plan,
+				sigs,
+				kinds,
+				xaAirLBuildFnMap(fns0, map[any]any{}),
+				map[any]any{},
+			)
+		}
+	}()
+	cp := func() any { if (alLen(cands0) == 0) { return alCons(map[any]any{}, map[any]any{}) }; return xaAirM4bO1LeafCands(mapKeys(cands0), cands0, plan, map[any]any{}, map[any]any{}) }()
+	cands := alHead(cp)
+	micro := alTail(cp)
+	fns1 := func() any {
+		if (alLen(cands) == 0) {
+			return fns0
+		} else {
+			thin := xaAirM4bNameSet(mapKeys(cands), map[any]any{})
+			room := alWrap(alDiv(alWrap((15 * alWrap((xaAirM4bFnsInsts(fns0, 0) + 200)))), 1000))
+			p1 := xaAirM4bThinPass(fns0, cands, thin, true, room, nil, nil)
+			p2 := func() any {
+				if (alLen(micro) == 0) {
+					return p1
+				} else {
+					return xaAirM4bThinPass(
+						nth(0, p1),
+						micro,
+						xaAirM4bNameSet(mapKeys(micro), map[any]any{}),
+						nil,
+						nth(1, p1),
+						nth(2, p1),
+						nil,
+					)
+				}
+			}()
+			if alTruthy(nth(2, p2)) {
+				return xaAirM4bF64CleanChanged(fns0, nth(0, p2), kinds, nil)
+			} else {
+				return fns0
+			}
+		}
+	}()
+	fns1b := func() any { if (xaListLen(fns1) < 64) { return xaAirOptHInlineLocalFns(fns1, alPut(kinds, alSym("keep-frames"), true)) }; return fns1 }()
+	fns2 := xaAirIpaPlistMod(xaAirM4bO1UnboxRmvFns(fns1b, kinds), kinds)
+	return []any{cmod, fns2, data}
+}
+
 // `xa-compile-air-m4b-cmod-elf` with a pending deferred frontend type check `chk` (or `nil`), which runs as a task of
 // the parallel codegen wave, or before codegen on the sequential paths. A `--caps` build inlines like any other: the
 // frontend has already checked the whole program against its grant, and every inlinee is capability-free
 // (xa-air-m4b-inline-capfree-p); only the sandbox (whose step budget counts calls) keeps its calls.
 // !caps: (!jit !try)
 func xaCompileAirM4bCmodElfChk(cmod any, prof any, chk any) any {
-	enabled := alAnd(
-		xaCmodO2P(cmod),
+	o2 := xaCmodO2P(cmod)
+	canOpt := ((!alTruthy(xaCmodSandboxP(cmod))) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
+	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod)) + xaListLen(xaCmodXcmtops(cmod))))
+	o1SmallP := alAnd(
+		(!alTruthy(o2)),
 		func() any {
-			return ((!alTruthy(xaCmodSandboxP(cmod))) && (!(alTruthy(xaAirM4bNoInlineP(cmod, prof)))))
+			return alAnd(canOpt, func() any { return ((nF0 < 64) && (!alTruthy(xaAirM4bPreJitP(cmod)))) })
 		},
 	)
-	plan := func() any { if alTruthy(enabled) { return xaAirM4bInlinePlan(cmod) }; return map[any]any{} }()
-	if (alLen(plan) > 0) {
+	plan := func() any {
+		if (alTruthy(o2) && alTruthy(canOpt)) {
+			return xaAirM4bInlinePlan(cmod)
+		} else if alTruthy(o1SmallP) {
+			return xaAirM4bO1InlinePlan(cmod)
+		} else {
+			return map[any]any{}
+		}
+	}()
+	if (alTruthy(o2) && (alLen(plan) > 0)) {
 		return xaAirM4bO2InlineSinglePass(cmod, plan, chk)
+	} else if (alTruthy(o1SmallP) && ((alLen(plan) > 0) || alTruthy(xaAirM4bO1HasRmvP(cmod)))) {
+		return xaAirM4bO1OptSinglePass(cmod, plan, chk)
 	} else {
 		return xaCompileAirM4bCmodElfPlan(cmod, prof, chk)
 	}
@@ -2022,9 +2151,16 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 			id0 := xaCmodXcmid(cmodp)
 			bcloTbl := func() any { if alTruthy(preJitP) { return nil }; return xaAirRtBcloTable() }()
 			target := xaAirRaTargetX64()
-			wopts := []any{preJitP, prof, inlineP, xaAirLCmodPureCloP(cmod0, true), bcloTbl, target}
+			pureClo := xaAirLCmodPureCloP(cmod0, true)
 			nchunks := xaAirChooseNchunks(xaListLen(defs), preJitP)
-			uChunks := xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), nchunks)
+			o1ParP := ((!alTruthy(xaCmodO2P(cmod0))) && (sb == nil) && (noInl == nil) && (!alTruthy(preJitP)))
+			o1Prep := func() any { if alTruthy(o1ParP) { return xaAirM4bO1ParPrep(cmod0, fnSigs, defs, topDefs, topFn, pureClo, nchunks) }; return nil }()
+			uChunks := func() any { if (o1Prep == nil) { return xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), nchunks) }; return nth(0, o1Prep) }()
+			hasRc := alAnd((!(o1Prep == nil)), func() any { return nth(1, o1Prep) })
+			o1StdCtx := func() any { if ((!(o1Prep == nil)) && (alLen(nth(2, o1Prep)) > 0)) { return []any{nth(2, o1Prep), nth(3, o1Prep), nth(4, o1Prep), nil, nil} }; return nil }()
+			o1RmvCtx := func() any { if alTruthy(hasRc) { return []any{nth(2, o1Prep), nth(3, o1Prep), nth(4, o1Prep), true, nth(5, o1Prep)} }; return nil }()
+			wopts := func() any { if (o1StdCtx == nil) { return []any{preJitP, prof, inlineP, pureClo, bcloTbl, target} }; return []any{preJitP, prof, inlineP, pureClo, bcloTbl, target, o1StdCtx} }()
+			woptsRc := func() any { if (o1RmvCtx == nil) { return wopts }; return []any{preJitP, prof, inlineP, pureClo, bcloTbl, target, o1RmvCtx} }()
 			kUser := xaListLen(uChunks)
 			if alTruthy(preJitP) {
 				uTasks := xaAirM4bMkDefTasks(uChunks, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, alSym("def"), nil)
@@ -2047,7 +2183,7 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 				}()
 				return xaAirM4bFinishUnifiedJit(cmodp, topFn, uTasks, topTask, kUser, id0, chk)
 			} else {
-				uTasks := xaAirM4bMkDefTasks(uChunks, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil, nil)
+				uTasks := func() any { if alTruthy(hasRc) { return alCons([]any{0, (id0 + 10000000), 1000000, alHead(uChunks), cmodw, fnSigs, fnLblMap0, topFn, woptsRc}, xaAirM4bMkDefTasks(alTail(uChunks), 1, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil, nil)) }; return xaAirM4bMkDefTasks(uChunks, 0, id0, cmodw, fnSigs, fnLblMap0, topFn, wopts, nil, nil) }()
 				hasTop := (!(topDefs == nil))
 				allTasks := xaAirListToVec(
 					func() any {
