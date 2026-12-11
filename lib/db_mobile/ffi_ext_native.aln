@@ -2,10 +2,52 @@
 ;;; (docs/ALIEN-EXT-BYTES-R2-DESIGN.md section 6.2).
 ;;; Strictly excluded from wasm32 profiles so (ffi-ext-bytes-wrap ...) is never compiled on wasm32.
 (module db_mobile.ffi_ext_native
-  (export r1-adm-attach-ext)
+  (export
+    ADM-ATTACH-ACK-MIN-CAP
+    r1-adm-attach-ext
+    r1-adm-vec-bind-inc
+    r1-adm-vec-reopen-ext
+    r1-adm-vec-reopen-heap
+    r1-adm-vec-op
+    r1-adm-vec-export)
 
+  (import result :as res)
+  (import db.types :as dbt)
   (import db_mobile.proto :as pr)
   (import db_mobile.ffi_slot :as sl)
+
+  ;; Minimum caller ack buffer capacity required before taking handle or wrapping an ext-bytes slot token.
+  (def ADM-ATTACH-ACK-MIN-CAP () -> i64 512)
+
+  ;; Maximum raw ADMH v1 file bytes supported by native vector heap reopen and export (64 MiB).
+  (def- ADM-ADMH-MAX-BYTES () -> i64 67108864)
+
+  ;; Decode signed 61-bit LE integer at `off` in `raw`; returns `(values val ok?)`.
+  (def- read-i61-le ((raw str) (off i64)) -> (values i64 bool)
+    (let* ((lo (bytes-u32-at raw off))
+           (hi (bytes-u32-at raw (fx+ off 4)))
+           (top (fxshr hi 28)))
+      (cond
+        ((fx= top 0) (values (fxor lo (fxshl hi 32)) t))
+        ((fx= top 15) (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
+        (t (values 0 nil)))))
+
+  ;; Decode fixed 36-byte header + `imp-id` metadata buffer for `r1-adm-vec-reopen-{ext,heap}`.
+  ;; Layout: inc_id(8) sid(8) tid(8) max_bytes(8) flags(4) imp_id(1..256, prefix "vec-import-").
+  (def- decode-vec-meta ((raw str)) -> (values bool i64 i64 i64 i64 i64 str)
+    (let ((n (len raw)))
+      (if (or (fx< n 47) (fx> n 292))
+        (values nil 0 0 0 0 0 "")
+        (bind (inc ok0) (read-i61-le raw 0)
+          (bind (sid ok1) (read-i61-le raw 8)
+            (bind (tid ok2) (read-i61-le raw 16)
+              (bind (mb ok3) (read-i61-le raw 24)
+                (let ((fl (bytes-u32-at raw 32))
+                      (imp (sub raw 36 n)))
+                  (if (and ok0 ok1 ok2 ok3 (fx> inc 0) (fx>= (len imp) 11)
+                           (equal (sub imp 0 11) "vec-import-"))
+                    (values t inc sid tid mb fl imp)
+                    (values nil 0 0 0 0 0 ""))))))))))
 
   ;; Attach a host-mapped ext-bytes slot (slot-tok from alien_ext_bytes_register) to per-thread R1 handle h,
   ;; delegating to pure attach-fn: (payload, name, eb, host-mapped) -> (new-payload . (resp . poisoned)).
@@ -58,4 +100,186 @@
                            (pois (progn (ffi-handle-poison h) rlen))
                            ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1)
                             rlen)
-                           (t (sl/ADM-ABI-ERR-POISONED)))))))))))))))))
+                           (t (sl/ADM-ABI-ERR-POISONED))))))))))))))))
+
+  ;; Bind host `db_incarnation_tag` once on R1 handle `h`; returns 0 on success or ABI error.
+  (def (r1-adm-vec-bind-inc s) ((h int) (inc-id int) (bind-fn (fn (s i64) (res/Result s i64)))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump inc-id)) (fx<= inc-id 0))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((vp (ffi-handle-valid-p h)))
+        (cond
+          ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+          ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+          ((not (fx= vp 1)) (sl/ADM-ABI-ERR-BAD-HANDLE))
+          (t
+           (let ((slot (ffi-handle-take h)))
+             (if (null slot)
+               (sl/ADM-ABI-ERR-BUSY)
+               (let ((st (sl/ffislot-state slot)))
+                 (cond
+                   ((fx= st (sl/ADM-SLOT-PENDING))
+                    (ffi-handle-put h slot) (sl/ADM-ABI-ERR-RESP-PENDING))
+                   ((fx= st (sl/ADM-SLOT-POISONED))
+                    (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))
+                   (t
+                    (match (funcall bind-fn (sl/ffislot-payload slot) inc-id)
+                      ((res/Err ec) (ffi-handle-put h slot) ec)
+                      ((res/Ok new-p)
+                       (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1)
+                         0
+                         (sl/ADM-ABI-ERR-POISONED))))))))))))))
+
+  ;; Write bounded ack response (`<= cap`, preflighted `cap >= 512`) and restore handle `h` to IDLE or POISONED.
+  (def- (commit-vec-ack s) ((h i64) (dst int) (cap i64) (new-p s) (resp str) (pois bool)) -> i64 !ffi
+    (let ((rlen (len resp)))
+      (cond
+        ((or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen cap) (fx> rlen (pr/ADMR-MAX-BYTES)))
+         (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
+        (t
+         (ffi-write-bytes dst rlen resp)
+         (cond
+           (pois (progn (ffi-handle-poison h) rlen))
+           ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
+           (t (sl/ADM-ABI-ERR-POISONED)))))))
+
+  ;; Attach a host-mapped `ADMH v1` ext-bytes slot to R1 handle `h` with strict preflight (`cap >= 512`, non-null
+  ;; `dst`, handle IDLE, `(db_incarnation_id, pending_import_id)` owner binding, non-duplicate `import-id`, AND
+  ;; trusted one-use C host token-owner verification) BEFORE `ffi-handle-take` or `ffi-ext-bytes-wrap`.
+  (def (r1-adm-vec-reopen-ext s) ((h int) (meta-ptr int) (meta-len int) (slot-tok int) (dst int) (cap int)
+                                  (owner-fn (fn (s i64 str) bool))
+                                  (verify-tok-fn (fn (i64 i64 int i64) bool !ffi))
+                                  (reopen-fn (fn (s i64 i64 i64 i64 str ext-bytes bool) (pair s (pair str bool)))))
+      -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump meta-len)) (not (fixnump slot-tok)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((vp (ffi-handle-valid-p h))
+            (cap-rc (sl/ffi-check-read-cap cap)))
+        (cond
+          ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+          ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+          ((not (fx= vp 1)) (sl/ADM-ABI-ERR-BAD-HANDLE))
+          ((fx< cap-rc 0) cap-rc)
+          ((fx< cap-rc (ADM-ATTACH-ACK-MIN-CAP)) (sl/ADM-ABI-ERR-RANGE))
+          ((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-SPAN))
+          ((or (fx< meta-len 47) (fx> meta-len 292) (ffi-ptr-null? meta-ptr)) (sl/ADM-ABI-ERR-SPAN))
+          ((fx<= slot-tok 0) (sl/ADM-ABI-ERR-RANGE))
+          (t
+           (let ((peek (ffi-handle-get h)))
+             (cond
+               ((null peek) (sl/ADM-ABI-ERR-BUSY))
+               ((fx= (sl/ffislot-state peek) (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
+               ((fx= (sl/ffislot-state peek) (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
+               (t
+                (bind (mok inc sid tid mb fl imp) (decode-vec-meta (ffi-read-str meta-ptr meta-len))
+                  (if (or (not mok)
+                          (not (funcall owner-fn (sl/ffislot-payload peek) inc imp))
+                          (not (funcall verify-tok-fn slot-tok inc meta-ptr meta-len)))
+                    (sl/ADM-ABI-ERR-BAD-HANDLE)
+                    (let ((slot (ffi-handle-take h)))
+                      (if (null slot)
+                        (sl/ADM-ABI-ERR-BUSY)
+                        (let* ((eb (ffi-ext-bytes-wrap slot-tok))
+                               (out (funcall reopen-fn (sl/ffislot-payload slot) sid tid mb fl imp eb t)))
+                          (commit-vec-ack h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))))))))))
+
+  ;; Attach a heap-copied `ADMH v1` buffer (up to 64 MiB) to R1 handle `h` when mmap is disabled or VA-exhausted.
+  (def (r1-adm-vec-reopen-heap s) ((h int) (meta-ptr int) (meta-len int) (raw-ptr int) (raw-len int)
+                                   (dst int) (cap int) (owner-fn (fn (s i64 str) bool))
+                                   (reopen-fn (fn (s i64 i64 i64 i64 str ext-bytes bool) (pair s (pair str bool)))))
+      -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump meta-len)) (not (fixnump raw-len)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((vp (ffi-handle-valid-p h))
+            (cap-rc (sl/ffi-check-read-cap cap)))
+        (cond
+          ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+          ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+          ((not (fx= vp 1)) (sl/ADM-ABI-ERR-BAD-HANDLE))
+          ((fx< cap-rc 0) cap-rc)
+          ((fx< cap-rc (ADM-ATTACH-ACK-MIN-CAP)) (sl/ADM-ABI-ERR-RANGE))
+          ((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-SPAN))
+          ((or (fx< meta-len 47) (fx> meta-len 292) (ffi-ptr-null? meta-ptr)) (sl/ADM-ABI-ERR-SPAN))
+          ((or (fx< raw-len 84) (fx> raw-len (ADM-ADMH-MAX-BYTES)) (ffi-ptr-null? raw-ptr)) (sl/ADM-ABI-ERR-SPAN))
+          (t
+           (let ((peek (ffi-handle-get h)))
+             (cond
+               ((null peek) (sl/ADM-ABI-ERR-BUSY))
+               ((fx= (sl/ffislot-state peek) (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
+               ((fx= (sl/ffislot-state peek) (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
+               (t
+                (bind (mok inc sid tid mb fl imp) (decode-vec-meta (ffi-read-str meta-ptr meta-len))
+                  (if (or (not mok) (not (funcall owner-fn (sl/ffislot-payload peek) inc imp)))
+                    (sl/ADM-ABI-ERR-BAD-HANDLE)
+                    (let ((slot (ffi-handle-take h)))
+                      (if (null slot)
+                        (sl/ADM-ABI-ERR-BUSY)
+                        (let* ((eb (ext-bytes-from-str (ffi-read-str raw-ptr raw-len)))
+                               (out (funcall reopen-fn (sl/ffislot-payload slot) sid tid mb fl imp eb nil)))
+                          (commit-vec-ack h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))))))))))
+
+  ;; Execute a bounded native vector lifecycle op (`rebuild` or `drop`) on R1 handle `h` with `cap >= 512` preflight.
+  (def (r1-adm-vec-op s) ((h int) (sid int) (dst int) (cap int)
+                          (op-fn (fn (s i64) (pair s (pair str bool))))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump sid)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((vp (ffi-handle-valid-p h))
+            (cap-rc (sl/ffi-check-read-cap cap)))
+        (cond
+          ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+          ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+          ((not (fx= vp 1)) (sl/ADM-ABI-ERR-BAD-HANDLE))
+          ((fx< cap-rc 0) cap-rc)
+          ((fx< cap-rc (ADM-ATTACH-ACK-MIN-CAP)) (sl/ADM-ABI-ERR-RANGE))
+          ((ffi-ptr-null? dst) (sl/ADM-ABI-ERR-SPAN))
+          (t
+           (let ((slot (ffi-handle-take h)))
+             (if (null slot)
+               (sl/ADM-ABI-ERR-BUSY)
+               (let ((st (sl/ffislot-state slot)))
+                 (cond
+                   ((fx= st (sl/ADM-SLOT-PENDING))
+                    (ffi-handle-put h slot) (sl/ADM-ABI-ERR-RESP-PENDING))
+                   ((fx= st (sl/ADM-SLOT-POISONED))
+                    (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))
+                   (t
+                    (let ((out (funcall op-fn (sl/ffislot-payload slot) sid)))
+                      (commit-vec-ack h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))))))))
+
+  ;; Export raw certified `ADMH v1` bytes (up to 64 MiB) for vector sidecar `sid` into `dst[0..cap)`,
+  ;; caching `lanes-certified = t` back into handle `h` when `export-fn` returns an updated payload.
+  ;; Returns `len > 0`, `-(len + 64)` when `cap < len`, or negative ABI error code.
+  (def (r1-adm-vec-export s) ((h int) (sid int) (dst int) (cap int)
+                              (export-fn (fn (s i64) (pair (? s) (res/Result str i64))))) -> i64 !ffi
+    (if (or (not (fixnump h)) (not (fixnump sid)) (not (fixnump cap))
+            (fx< cap 0) (fx> cap (ADM-ADMH-MAX-BYTES)))
+      (sl/ADM-ABI-ERR-RANGE)
+      (let ((slot (ffi-handle-get h)))
+        (if (null slot)
+          (let ((vp (ffi-handle-valid-p h)))
+            (cond
+              ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
+              ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
+              (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
+          (let ((st (sl/ffislot-state slot)))
+            (cond
+              ((fx= st (sl/ADM-SLOT-PENDING)) (sl/ADM-ABI-ERR-RESP-PENDING))
+              ((fx= st (sl/ADM-SLOT-POISONED)) (sl/ADM-ABI-ERR-POISONED))
+              (t
+               (let* ((er (funcall export-fn (sl/ffislot-payload slot) sid))
+                      (upd-p (car er))
+                      (res0 (cdr er)))
+                 (if (not (null upd-p))
+                   (let ((tk (ffi-handle-take h)))
+                     (if (not (null tk))
+                       (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil upd-p))
+                       nil))
+                   nil)
+                 (match res0
+                   ((res/Err ecode) ecode)
+                   ((res/Ok raw)
+                    (let ((rlen (len raw)))
+                      (cond
+                        ((fx> rlen (ADM-ADMH-MAX-BYTES)) (sl/ADM-ABI-ERR-TOO-LARGE))
+                        ((fx< cap rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))))
+                        ((and (fx> rlen 0) (ffi-ptr-null? dst)) (sl/ADM-ABI-ERR-SPAN))
+                        (t (progn (ffi-write-bytes dst rlen raw) rlen)))))))))))))))

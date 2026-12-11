@@ -35,6 +35,14 @@
            (hits-bit-eq-p (cdr a) (cdr b))
            nil)))))
 
+;; Helper unwrapping `vec-sidecar-get` for test assertions (returns nil on Err or absent).
+(def- get-vec-ok ((vs vc/VecSidecar) (pk i64)) -> (? f32-vec)
+  (match (vc/vec-sidecar-get vs pk) ((res/Ok v) v) ((res/Err _) nil)))
+
+;; Helper unwrapping `vec-sidecar-token` for test assertions (returns nil on Err or absent).
+(def- get-tok-ok ((vs vc/VecSidecar) (pk i64)) -> (? vc/VecToken)
+  (match (vc/vec-sidecar-token vs pk) ((res/Ok t0) t0) ((res/Err _) nil)))
+
 ;; Verify every returned hit is live in vs, allowed by fm (if non-nil), and has bit-identical scalar score.
 (def- all-hits-live-and-exact-p ((vs vc/VecSidecar) (q f32-vec) (hs (list vc/VecHit))
                                  (fm (? (map i64 bool)))) -> bool
@@ -42,7 +50,7 @@
     t
     (let* ((h (car hs))
            (pk (vc/vechit-pk h))
-           (fv (vc/vec-sidecar-get vs pk)))
+           (fv (get-vec-ok vs pk)))
       (if (or (null fv)
               (and (not (null fm)) (not (has fm pk)))
               (not (= (f64->bits (vc/vechit-score h))
@@ -276,10 +284,10 @@
                             (match post-res ((res/Ok h2) (hits-bit-eq-p h1 h2)) ((res/Err _) nil)))
                            ((res/Err _) nil))))
                (chk "incarnation coupling, exact 25% rebuild threshold, shard-PK replace, & adjacent small-shard merge"
-                    (and (not (null (vc/vec-sidecar-get vs-keep 5)))
-                         (null (vc/vec-sidecar-get vs-drop1 5))
-                         (null (vc/vec-sidecar-get vs-drop2 6))
-                         (null (vc/vec-sidecar-get vs-drop3 7))
+                    (and (not (null (get-vec-ok vs-keep 5)))
+                         (null (get-vec-ok vs-drop1 5))
+                         (null (get-vec-ok vs-drop2 6))
+                         (null (get-vec-ok vs-drop3 7))
                          (not (vc/vec-sidecar-shard-needs-rebuild-p vs-25))
                          ;; Calling vec-rebuild-shards at exact 25% (20/80) MUST be a strict no-op (kills > -> >=)!
                          (fx= (vc/vec-sidecar-est-bytes (vc/vec-rebuild-shards vs-25))
@@ -301,7 +309,7 @@
                               ((res/Ok vs-p2)
                                (let* ((vs-2sh (vc/vec-promote-delta vs-p2))
                                       (vs-mrg (vc/vec-rebuild-shards vs-2sh))
-                                      (t40 (vc/vec-sidecar-token vs-mrg 40)))
+                                      (t40 (get-tok-ok vs-mrg 40)))
                                  (and (fx= (vc/vec-sidecar-shard-count vs-2sh) 2)
                                       (vc/vec-sidecar-shard-needs-rebuild-p vs-2sh)
                                       (fx= (vc/vec-sidecar-shard-count vs-mrg) 1)
@@ -441,8 +449,8 @@
                                              4194304 (cdr (cdr dec)))
                                       ((res/Err _) nil)
                                       ((res/Ok s-rec)
-                                       (let ((t-neg (vc/vec-sidecar-token s-rec -1))
-                                             (t-min (vc/vec-sidecar-token s-rec i61-min)))
+                                       (let ((t-neg (get-tok-ok s-rec -1))
+                                             (t-min (get-tok-ok s-rec i61-min)))
                                          (and (fx= (vc/vec-sidecar-live-count s-rec) 3)
                                               (not (null t-neg)) (vc/vectoken-eq t-neg (vc/make-vectoken -7 i61-min))
                                               (not (null t-min)) (vc/vectoken-eq t-min (vc/make-vectoken i61-max -99))
@@ -702,7 +710,7 @@
              ((res/Ok sr)
               (let* ((c1 (force-gc-churn 4000 0))
                      (q (mk-dense-vec dim probe-pk))
-                     (got (vc/vec-sidecar-get sr probe-pk)))
+                     (got (get-vec-ok sr probe-pk)))
                 (and (fx> c1 0)
                      (fx= (len ballast) 4096) (ballast-content-p ballast)
                      (fx= (vc/vec-sidecar-shard-count sr) want-shards)
@@ -737,9 +745,9 @@
                          ;; Exact bytes prove dead delta slots & BOTH tombstones (before & after cut) were dropped!
                          (fx= (vc/vec-sidecar-est-bytes sp) 4300800)
                          (seg-crc-exact-p raw)
-                         (not (null (vc/vec-sidecar-get sp 66)))
-                         (null (vc/vec-sidecar-get sp 2))
-                         (null (vc/vec-sidecar-get sp 65))
+                         (not (null (get-vec-ok sp 66)))
+                         (null (get-vec-ok sp 2))
+                         (null (get-vec-ok sp 65))
                          (match (vc/vec-seg-decode raw)
                            ((res/Ok dec)
                             (match (vc/vec-sidecar-from-entries (car dec) (car (cdr dec)) 4300800 (cdr (cdr dec)))
