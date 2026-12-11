@@ -128,13 +128,46 @@
          ((f64= csb# csb#) nil)
          (t (fx< (i64-vec-ref ,ids ,ia) (i64-vec-ref ,ids ,ib))))))
 
-  ;; Exact f64-min matching search_limits/f64-min argument order (inline, zero cross-module call).
-  (defmacro fmin-inline (a b)
-    `(let ((fa# ,a) (fb# ,b)) (if (f64< fa# fb#) fa# fb#)))
+  ;; True iff x is a finite f64 (false for NaN, +Inf, and -Inf).
+  (defmacro f64-fin? (x)
+    `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Exact f64-max matching search_limits/f64-max argument order (inline, zero cross-module call).
+  ;; Finite-safe min: ignores non-finite b, preserving finite accumulator a (or taking finite b when a is non-finite).
+  (defmacro fmin-inline (a b)
+    `(let ((fa# ,a) (fb# ,b))
+       (cond
+         ((not (f64-fin? fb#)) fa#)
+         ((not (f64-fin? fa#)) fb#)
+         ((f64< fb# fa#) fb#)
+         (t fa#))))
+
+  ;; Finite-safe max: ignores non-finite b, preserving finite accumulator a (or taking finite b when a is non-finite).
   (defmacro fmax-inline (a b)
-    `(let ((fa# ,a) (fb# ,b)) (if (f64> fa# fb#) fa# fb#)))
+    `(let ((fa# ,a) (fb# ,b))
+       (cond
+         ((not (f64-fin? fb#)) fa#)
+         ((not (f64-fin? fa#)) fb#)
+         ((f64> fb# fa#) fb#)
+         (t fa#))))
+
+  ;; Overflow- and NaN/Inf-safe min-max score normalization into [0.0, 1.0].
+  (def- minmax-norm ((s f64) (mn f64) (span f64) (hspan f64)) -> f64
+    (cond
+      ((not (f64-fin? s)) (if (f64> s 0.0) 1.0 0.0))
+      ((not (f64> span 0.0)) 1.0)
+      ((f64-fin? span) (f64/ (f64- s mn) span))
+      ((f64> hspan 0.0) (f64/ (f64- (f64* s 0.5) (f64* mn 0.5)) hspan))
+      (t 1.0)))
+
+  ;; Overflow- and NaN/Inf-safe z-score normalization (missing/NaN/-Inf -> abs-z; +Inf -> 1.0 above finite range).
+  (def- zscore-norm ((s f64) (mu f64) (sd f64) (abs-z f64)) -> f64
+    (cond
+      ((not (f64-fin? s)) (if (f64> s 0.0) (if (f64< abs-z 0.0) (f64- 0.0 abs-z) 1.0) abs-z))
+      ((not (f64> sd 0.0)) 0.0)
+      (t (let ((d (f64- s mu)))
+           (if (f64-fin? d)
+             (f64/ d sd)
+             (f64/ (f64- (f64* s 0.5) (f64* mu 0.5)) (f64* sd 0.5)))))))
 
   ;; Smallest power of two >= need (at least 16, capped at 67108864).
   (def- next-pow2 ((need i64) (p i64)) -> i64
@@ -231,10 +264,10 @@
           (let ((sc (case mode
                       ((0) (f64+ (if has-l (f64/ wl (f64+ p0 (f64 (fx+ cur 1)))) 0.0)
                                  (if (fx> vr 0) (f64/ wv (f64+ p0 (f64 vr))) 0.0)))
-                      ((1) (f64+ (f64* wl (if has-l (if (f64> p1 0.0) (f64/ (f64- (f64-vec-ref lsc cur) p0) p1) 1.0) 0.0))
-                                 (f64* wv (if (fx> vr 0) (if (f64> p3 0.0) (f64/ (f64- (f64-vec-ref vsc (fx- vr 1)) p2) p3) 1.0) 0.0))))
-                      (else (f64+ (f64* wl (if has-l (if (f64> p1 0.0) (f64/ (f64- (f64-vec-ref lsc cur) p0) p1) 0.0) p2))
-                                  (f64* wv (if (fx> vr 0) (if (f64> p4 0.0) (f64/ (f64- (f64-vec-ref vsc (fx- vr 1)) p3) p4) 0.0) p5)))))))
+                      ((1) (f64+ (f64* wl (if has-l (minmax-norm (f64-vec-ref lsc cur) p0 p1 p4) 0.0))
+                                 (f64* wv (if (fx> vr 0) (minmax-norm (f64-vec-ref vsc (fx- vr 1)) p2 p3 p5) 0.0))))
+                      (else (f64+ (f64* wl (if has-l (zscore-norm (f64-vec-ref lsc cur) p0 p1 p2) p2))
+                                  (f64* wv (if (fx> vr 0) (zscore-norm (f64-vec-ref vsc (fx- vr 1)) p3 p4 p5) p5)))))))
             (cond
               ((fx< hsz keff)
                (sift-up! h-ci h-sc hsz cur sc ids lsc vrk vsc nl cap keff (fx+ hsz 1) (fx+ cur 1) mode p0 p1 p2 p3 p4 p5 wl wv))
@@ -244,12 +277,59 @@
                (sift-down! h-ci h-sc 0 cur sc ids lsc vrk vsc nl cap keff hsz (fx+ cur 1) mode p0 p1 p2 p3 p4 p5 wl wv nil))
               (t (score-loop! h-ci h-sc ids lsc vrk vsc nl cap keff hsz (fx+ cur 1) mode p0 p1 p2 p3 p4 p5 wl wv))))))))
 
-  ;; Flat f64-vec variance accumulator over v[i..stop) in exact original list order.
-  (def- f64-vec-var ((v &f64-vec) (i i64) (stop i64) (mu f64) (acc f64)) -> f64
+  ;; Counts finite elements and sums them (or scaled by inv-s) over v[i..stop).
+  (def- f64-vec-sum-fin ((v &f64-vec) (i i64) (stop i64) (scale f64) (cnt i64) (acc f64)) -> (values i64 f64)
+    (if (fx>= i stop)
+      (values cnt acc)
+      (let ((x (f64-vec-ref v i)))
+        (if (f64-fin? x)
+          (f64-vec-sum-fin v (fx+ i 1) stop scale (fx+ cnt 1)
+            (f64+ acc (if (f64= scale 1.0) x (f64/ x scale))))
+          (f64-vec-sum-fin v (fx+ i 1) stop scale cnt acc)))))
+
+  ;; Variance accumulator over finite entries of v[i..stop) (scaled by scale when scale != 1.0 to prevent overflow).
+  (def- f64-vec-var ((v &f64-vec) (i i64) (stop i64) (mu f64) (scale f64) (acc f64)) -> f64
     (if (fx>= i stop)
       acc
-      (let ((d (f64- (f64-vec-ref v i) mu)))
-        (f64-vec-var v (fx+ i 1) stop mu (f64+ acc (f64* d d))))))
+      (let ((x (f64-vec-ref v i)))
+        (if (f64-fin? x)
+          (let ((d (f64- (if (f64= scale 1.0) x (f64/ x scale)) mu)))
+            (f64-vec-var v (fx+ i 1) stop mu scale (f64+ acc (f64* d d))))
+          (f64-vec-var v (fx+ i 1) stop mu scale acc)))))
+
+  ;; Computes overflow- and NaN/Inf-safe (values mu sd abs-z) over finite entries of v[0..n).
+  (def- zscore-stats ((v &f64-vec) (n i64) (mn f64) (mx f64) (raw-sum f64)) -> (values f64 f64 f64)
+    (if (or (fx<= n 0) (not (f64-fin? mn)) (not (f64-fin? mx)))
+      (values 0.0 0.0 (if (fx> n 0) -1.0 0.0))
+      (let* ((am (if (f64< mn 0.0) (f64- 0.0 mn) mn))
+             (ax (if (f64< mx 0.0) (f64- 0.0 mx) mx))
+             (scale (if (f64> ax am) ax am)))
+        (cond
+          ((f64= scale 0.0) (values 0.0 0.0 -1.0))
+          ((f64-fin? raw-sum)
+           (let* ((mu (f64/ raw-sum (f64 n)))
+                  (var-sum (f64-vec-var v 0 n mu 1.0 0.0)))
+             (if (f64-fin? var-sum)
+               (let* ((sd (f64sqrt (f64/ var-sum (f64 n))))
+                      (az (f64- (if (f64> sd 0.0) (zscore-norm mn mu sd -1.0) 0.0) 1.0)))
+                 (values mu sd az))
+               (mv-let (fc ssum) (f64-vec-sum-fin v 0 n scale 0 0.0)
+                 (let* ((smu (f64/ ssum (f64 fc)))
+                        (ssd (f64sqrt (f64/ (f64-vec-var v 0 n smu scale 0.0) (f64 fc))))
+                        (mu2 (f64* smu scale))
+                        (sd2 (f64* ssd scale))
+                        (az (f64- (if (f64> ssd 0.0) (f64/ (f64- (f64/ mn scale) smu) ssd) 0.0) 1.0)))
+                   (values mu2 sd2 az))))))
+          (t
+           (mv-let (fc ssum) (f64-vec-sum-fin v 0 n scale 0 0.0)
+             (if (fx<= fc 0)
+               (values 0.0 0.0 -1.0)
+               (let* ((smu (f64/ ssum (f64 fc)))
+                      (ssd (f64sqrt (f64/ (f64-vec-var v 0 n smu scale 0.0) (f64 fc))))
+                      (mu2 (f64* smu scale))
+                      (sd2 (f64* ssd scale))
+                      (az (f64- (if (f64> ssd 0.0) (f64/ (f64- (f64/ mn scale) smu) ssd) 0.0) 1.0)))
+                 (values mu2 sd2 az)))))))))
 
   ;; Indexes lexical hits 0..nl-1 into ht, marking duplicate lexical IDs with vrk[i] = -2 (6 params, direct ids -> pwfc).
   (def- index-lex! ((i i64) (slot i64) (ht !i32-vec) (vrk !i32-vec) (ids i64-vec) (ft FuseTail)) -> (list HybridHit)
@@ -305,17 +385,19 @@
              (mask (fx- hsz 1))
              (ft (case mode
                    ((0) (make-fusetail lsc vsc nl nv mask k 0 rk-f 0.0 0.0 0.0 0.0 0.0 wl wv))
-                   ((1) (make-fusetail lsc vsc nl nv mask k 1
-                                       (if (fx> nl 0) lmn 0.0) (if (fx> nl 0) (f64- lmx lmn) 0.0)
-                                       (if (fx> nv 0) vmn 0.0) (if (fx> nv 0) (f64- vmx vmn) 0.0)
-                                       0.0 0.0 wl wv))
-                   (else (let* ((lmu (if (fx> nl 0) (f64/ lsum (f64 nl)) 0.0))
-                                (lsd (if (fx> nl 0) (f64sqrt (f64/ (f64-vec-var lsc 0 nl lmu 0.0) (f64 nl))) 0.0))
-                                (labs (if (fx> nl 0) (f64- (if (f64> lsd 0.0) (f64/ (f64- lmn lmu) lsd) 0.0) 1.0) 0.0))
-                                (vmu (if (fx> nv 0) (f64/ vsum (f64 nv)) 0.0))
-                                (vsd (if (fx> nv 0) (f64sqrt (f64/ (f64-vec-var vsc 0 nv vmu 0.0) (f64 nv))) 0.0))
-                                (vabs (if (fx> nv 0) (f64- (if (f64> vsd 0.0) (f64/ (f64- vmn vmu) vsd) 0.0) 1.0) 0.0)))
-                           (make-fusetail lsc vsc nl nv mask k 2 lmu lsd labs vmu vsd vabs wl wv))))))
+                   ((1) (let* ((lhas (and (fx> nl 0) (f64-fin? lmn) (f64-fin? lmx)))
+                               (vhas (and (fx> nv 0) (f64-fin? vmn) (f64-fin? vmx)))
+                               (lspan (if lhas (f64- lmx lmn) 0.0))
+                               (vspan (if vhas (f64- vmx vmn) 0.0))
+                               (lhspan (if (and lhas (not (f64-fin? lspan))) (f64- (f64* lmx 0.5) (f64* lmn 0.5)) 0.0))
+                               (vhspan (if (and vhas (not (f64-fin? vspan))) (f64- (f64* vmx 0.5) (f64* vmn 0.5)) 0.0)))
+                          (make-fusetail lsc vsc nl nv mask k 1
+                                         (if lhas lmn 0.0) lspan
+                                         (if vhas vmn 0.0) vspan
+                                         lhspan vhspan wl wv)))
+                   (else (mv-let (lmu lsd labs) (zscore-stats lsc nl lmn lmx lsum)
+                           (mv-let (vmu vsd vabs) (zscore-stats vsc nv vmn vmx vsum)
+                             (make-fusetail lsc vsc nl nv mask k 2 lmu lsd labs vmu vsd vabs wl wv)))))))
         (index-lex! 0 -1 (i32-vec-make hsz -1) (i32-vec-make cap -1) ids ft))
       (let* ((h (car xs))
              (sc (hnsw/hnswhit-score h)))
@@ -349,9 +431,11 @@
         (if (fx> cap0 33554431)
           nil
           (let ((hsz (next-pow2 (fxshl cap0 1) 16))
-                (l0 (if (pairp lex-hits) (bm25/bm25hit-score (car lex-hits)) 0.0)))
+                (l0 (if (pairp lex-hits) (bm25/bm25hit-score (car lex-hits)) 0.0))
+                (wl-eff (if (f64-fin? wl) wl 0.0))
+                (wv-eff (if (f64-fin? wv) wv 0.0)))
             (load-lex! lex-hits 0 (i64-vec-make cap0 0) (f64-vec-make nl 0.0)
-                       l0 l0 0.0 vec-hits nl nv hsz k mode rk-f wl wv))))))
+                       l0 l0 0.0 vec-hits nl nv hsz k mode rk-f wl-eff wv-eff))))))
 
   ;; Weighted Reciprocal Rank Fusion combining lexical and vector ranked lists (1-based ranks).
   (def rrf-fuse-weighted ((lex-hits (list bm25/Bm25Hit)) (vec-hits (list hnsw/HnswHit))
