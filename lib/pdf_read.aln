@@ -226,38 +226,43 @@
   (def arr-res ((d Doc) (o po/Obj) (i i64)) -> po/Obj
     (match o ((po/PArr xs) (if (and (fx>= i 0) (fx< i (len xs))) (resolve d (at xs i)) (po/PNull))) (_ (po/PNull))))
 
-  ;; Resolves one level of references inside an array or dictionary (used for filter parameters).
+  ;; Resolves one level of references inside an array or dictionary without copying stream payloads.
   (def resolve-deep ((d Doc) (o po/Obj)) -> po/Obj
-    (match (resolve d o)
+    (match (resolve-dict d o)
       ((po/PArr xs) (po/PArr (apply vec (rd-list d xs 0 nil))))
       ((po/PDict kv) (po/PDict (rd-kv d kv nil)))
       (v v)))
 
-  ;; Resolved array elements.
+  ;; Resolved array elements (stream payloads skipped).
   (def- rd-list ((d Doc) (xs (vec po/Obj)) (i i64) (acc (list po/Obj))) -> (list po/Obj)
-    (if (fx>= i (len xs)) (reverse acc) (rd-list d xs (fx+ i 1) (cons (resolve d (at xs i)) acc))))
+    (if (fx>= i (len xs)) (reverse acc) (rd-list d xs (fx+ i 1) (cons (resolve-dict d (at xs i)) acc))))
 
-  ;; Resolved dictionary values.
+  ;; Resolved dictionary values (stream payloads skipped).
   (def- rd-kv ((d Doc) (kv (list (pair str po/Obj))) (acc (list (pair str po/Obj)))) -> (list (pair str po/Obj))
-    (if (null kv) (reverse acc) (rd-kv d (cdr kv) (cons (cons (car (car kv)) (resolve d (cdr (car kv)))) acc))))
+    (if (null kv) (reverse acc) (rd-kv d (cdr kv) (cons (cons (car (car kv)) (resolve-dict d (cdr (car kv)))) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stream decoding
   ;; ---------------------------------------------------------------------------
 
-  ;; The (filter . parms) steps of a stream dictionary; image codecs stop the chain when stop-images is set.
+  ;; The (filter . parms) steps of a stream dictionary; resolves at most 17 steps (one past the 16-filter cap)
+  ;; via resolve-dict so crafted /Filter or /DecodeParms arrays referencing large streams cannot amplify memory.
   (def- filter-steps ((d Doc) (o po/Obj)) -> (list (pair str po/Obj))
-    (let* ((f (resolve-deep d (po/dict-get-or-null o "Filter"))) (p (resolve-deep d (po/dict-get-or-null o "DecodeParms"))))
+    (let* ((f (resolve-dict d (po/dict-get-or-null o "Filter")))
+           (p (resolve-dict d (po/dict-get-or-null o "DecodeParms"))))
       (match f
-        ((po/PName nm) (list (cons nm (match p ((po/PArr xs) (if (fx> (len xs) 0) (resolve-deep d (at xs 0)) (po/PNull))) (_ p)))))
+        ((po/PName nm) (list (cons nm (match p ((po/PArr xs) (if (fx> (len xs) 0) (resolve-deep d (at xs 0)) (po/PNull))) (_ (resolve-deep d p))))))
         ((po/PArr xs) (steps-loop d xs p 0 nil))
         (_ nil))))
 
-  ;; Pairs each filter name in xs with its parameters (array elements, or the single dictionary for the first).
+  ;; Pairs each filter name in xs (capped at 17 entries) with its resolved parameter dictionary.
   (def- steps-loop ((d Doc) (xs (vec po/Obj)) (p po/Obj) (i i64) (acc (list (pair str po/Obj)))) -> (list (pair str po/Obj))
-    (if (fx>= i (len xs)) (reverse acc)
-      (let ((parm (match p ((po/PArr ps) (if (fx< i (len ps)) (resolve-deep d (at ps i)) (po/PNull))) (_ (if (fx= i 0) p (po/PNull))))))
-        (steps-loop d xs p (fx+ i 1) (cons (cons (po/obj-name (at xs i)) parm) acc)))))
+    (if (or (fx>= i (len xs)) (fx>= i 17)) (reverse acc)
+      (let* ((fnm (po/obj-name (resolve-dict d (at xs i))))
+             (parm (match p
+                     ((po/PArr ps) (if (fx< i (len ps)) (resolve-deep d (at ps i)) (po/PNull)))
+                     (_ (if (fx= i 0) (resolve-deep d p) (po/PNull))))))
+        (steps-loop d xs p (fx+ i 1) (cons (cons fnm parm) acc)))))
 
   ;; Decodes the data of a stream object (references allowed) through its filter chain within the per-stream cap.
   (def stream-data ((d Doc) (o po/Obj)) -> (r/Result str str)
@@ -694,17 +699,17 @@
 
   ;; A rectangle as four resolved numbers, or the fallback when it is not an array of four numbers.
   (def- rect-of ((d Doc) (o po/Obj) (fallback (vec f64))) -> (vec f64)
-    (match (resolve d o)
+    (match (resolve-dict d o)
       ((po/PArr xs) (if (fx= (len xs) 4)
-                      (vec (po/obj-num (resolve d (at xs 0)) 0.0) (po/obj-num (resolve d (at xs 1)) 0.0)
-                           (po/obj-num (resolve d (at xs 2)) 0.0) (po/obj-num (resolve d (at xs 3)) 0.0))
+                      (vec (po/obj-num (resolve-dict d (at xs 0)) 0.0) (po/obj-num (resolve-dict d (at xs 1)) 0.0)
+                           (po/obj-num (resolve-dict d (at xs 2)) 0.0) (po/obj-num (resolve-dict d (at xs 3)) 0.0))
                       fallback))
       (_ fallback)))
 
   ;; Builds a Page record for a leaf node.
   (def- make-leaf ((d Doc) (idx i64) (num i64) (node po/Obj) (h Inh)) -> Page
     (let* ((media (rect-of d (inh-media h) (vec 0.0 0.0 612.0 792.0))) (crop (rect-of d (inh-crop h) media)))
-      (make-page idx num node media crop (po/obj-int (resolve d (inh-rot h)) 0) (resolve d (inh-res h)))))
+      (make-page idx num node media crop (po/obj-int (resolve-dict d (inh-rot h)) 0) (resolve-dict d (inh-res h)))))
 
   ;; One pending tree node: the reference (or direct object), its number (-1 when direct), inherited attributes and
   ;; depth.
@@ -730,7 +735,7 @@
           ((and (fx>= num 0) (has seen num)) (r/Err "pdf: page tree cycle"))
           ((fx> (work-depth w) 256) (r/Err "pdf: page tree too deep"))
           (t
-           (let ((node (resolve d (work-obj w)))
+           (let ((node (resolve-dict d (work-obj w)))
                  (seen2 (if (fx>= num 0) (put seen num t) seen)))
              (match node
                ((po/PErr m) (r/Err m))
@@ -834,9 +839,9 @@
 
   ;; Color-space label: a name, or the first name of an array color space.
   (def- cs-label ((d Doc) (o po/Obj)) -> str
-    (match (resolve d o)
+    (match (resolve-dict d o)
       ((po/PName v) v)
-      ((po/PArr xs) (if (fx> (len xs) 0) (po/obj-name (resolve d (at xs 0))) ""))
+      ((po/PArr xs) (if (fx> (len xs) 0) (po/obj-name (resolve-dict d (at xs 0))) ""))
       (_ "")))
 
   ;; Collects the image XObjects of a resource dictionary, descending into form XObjects (cycle-guarded by object
@@ -893,11 +898,12 @@
   ;; dest-page following at most 8 nested /D dictionaries (a cyclic /D chain yields -1).
   (def- dest-page-k ((d Doc) (ps (vec Page)) (dest po/Obj) (k i64)) -> i64
     (if (fx> k 8) -1
-      (match (resolve d dest)
-        ((po/PArr xs) (if (fx= (len xs) 0) -1
-                        (match (at xs 0) ((po/PRef n _) (page-index-of ps n)) ((po/PInt i) (if (and (fx>= i 0) (fx< i (len ps))) i -1)) (_ -1))))
-        ((po/PDict _) (dest-page-k d ps (po/dict-get-or-null (resolve d dest) "D") (fx+ k 1)))
-        (_ -1))))
+      (let ((r (resolve-dict d dest)))
+        (match r
+          ((po/PArr xs) (if (fx= (len xs) 0) -1
+                          (match (at xs 0) ((po/PRef n _) (page-index-of ps n)) ((po/PInt i) (if (and (fx>= i 0) (fx< i (len ps))) i -1)) (_ -1))))
+          ((po/PDict _) (dest-page-k d ps (po/dict-get-or-null r "D") (fx+ k 1)))
+          (_ -1)))))
 
   ;; The annotations of a page, in /Annots order (at most max-n, clamped to 0..100000).
   (def page-annots-limit ((d Doc) (ps (vec Page)) (p Page) (max-n i64)) -> (list Annot)
@@ -1041,7 +1047,7 @@
   ;; Builds the annotation records up to cap entries.
   (def- annots-loop ((d Doc) (ps (vec Page)) (xs (vec po/Obj)) (i i64) (cap i64) (acc (list Annot))) -> (list Annot)
     (if (or (fx>= i (len xs)) (fx>= i cap)) (reverse acc)
-      (let ((a (resolve d (at xs i))))
+      (let ((a (resolve-dict d (at xs i))))
         (annots-loop d ps xs (fx+ i 1) cap
                      (match a
                        ((po/PDict _)
@@ -1071,7 +1077,7 @@
     (if (or (null ws) (fx> cnt 100000)) (reverse acc)
       (let* ((w (car ws)) (ref (owork-ref w)) (num (match ref ((po/PRef n _) n) (_ -1))))
         (if (or (match ref ((po/PNull) t) (_ nil)) (and (fx>= num 0) (has seen num))) (outline-walk d ps (cdr ws) seen acc cnt)
-          (let* ((o (resolve d ref)) (seen2 (if (fx>= num 0) (put seen num t) seen))
+          (let* ((o (resolve-dict d ref)) (seen2 (if (fx>= num 0) (put seen num t) seen))
                  (pg (if (po/dict-has? o "Dest") (dest-page d ps (po/dict-get-or-null o "Dest"))
                        (let ((act (dict-res d o "A"))) (if (equal (po/dict-name act "S" "") "GoTo") (dest-page d ps (po/dict-get-or-null act "D")) -1))))
                  (rest (cons (make-owork (po/dict-get-or-null o "Next") (owork-level w)) (cdr ws)))
