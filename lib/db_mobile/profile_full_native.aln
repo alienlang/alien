@@ -66,8 +66,7 @@
   (let* ((ss0 (fstep/fullstate-search st))
          (out (sopen/step-load-ext (sstep/searchstate-core ss0) nm eb hm))
          (ss1 (sstep/search-state-with-core ss0 (core/stepout-state out)))
-         (st1 (fstep/make-fullstate ss1 (fstep/fullstate-vectors st) (fstep/fullstate-vec-tids st)
-                                    (fstep/fullstate-inc-seq st))))
+         (st1 (fstep/full-state-with-search st ss1)))
     (cons st1 (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
 
 ;; Pure ext-bytes checkpoint-attach callback bridging FullState to step-ckpt-attach-ext.
@@ -76,9 +75,28 @@
   (let* ((ss0 (fstep/fullstate-search st))
          (out (loc/step-ckpt-attach-ext (sstep/searchstate-core ss0) nm eb hm))
          (ss1 (sstep/search-state-with-core ss0 (core/stepout-state out)))
-         (st1 (fstep/make-fullstate ss1 (fstep/fullstate-vectors st) (fstep/fullstate-vec-tids st)
-                                    (fstep/fullstate-inc-seq st))))
+         (st1 (fstep/full-state-with-search st ss1)))
     (cons st1 (cons (core/stepout-resp out) (core/stepout-poisoned out)))))
+
+;; Owner-incarnation predicate verifying `inc-id` matches `FullState.owner-inc-id`.
+(def- full-owner-inc-cb ((st fstep/FullState) (inc-id i64)) -> bool
+  (and (fx> inc-id 0) (fx= (fstep/fullstate-owner-inc-id st) inc-id)))
+
+;; Vector reopen callback bridging `r1-adm-vec-reopen-{ext,heap}` to `full-vec-reopen-ext`.
+(def- full-vec-reopen-cb ((st fstep/FullState) (sid i64) (tid i64) (mb i64) (fl i64)
+                          (imp str) (eb ext-bytes) (hm bool)) -> (pair fstep/FullState (pair str bool))
+  (let ((out (fstep/full-vec-reopen-ext st sid tid mb (not (fx= (fxand fl 2) 0)) imp eb hm)))
+    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+
+;; Vector rebuild callback bridging `r1-adm-vec-op` to `full-vec-rebuild`.
+(def- full-vec-rebuild-cb ((st fstep/FullState) (sid i64)) -> (pair fstep/FullState (pair str bool))
+  (let ((out (fstep/full-vec-rebuild st sid)))
+    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
+
+;; Vector drop callback bridging `r1-adm-vec-op` to `full-vec-drop`.
+(def- full-vec-drop-cb ((st fstep/FullState) (sid i64)) -> (pair fstep/FullState (pair str bool))
+  (let ((out (fstep/full-vec-drop st sid)))
+    (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
 
 ;; Attach a host-mapped ext-bytes segment during open on per-thread R1 handle h.
 (def adm-load-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
@@ -87,6 +105,31 @@
 ;; Attach a host-mapped ext-bytes replacement segment during checkpoint on per-thread R1 handle h.
 (def adm-ckpt-attach-ext-r1 ((h int) (name-ptr int) (name-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
   (fext/r1-adm-attach-ext h name-ptr name-len slot-tok dst cap full-ckpt-attach-cb))
+
+;; Bind host db_incarnation_tag once on per-thread R1 full handle h.
+(def adm-vec-bind-incarnation-r1 ((h int) (inc-id int)) -> i64 !ffi
+  (fext/r1-adm-vec-bind-inc h inc-id fstep/full-state-bind-inc))
+
+;; Attach a host-mapped standalone `ADMH v1` vector view on per-thread R1 full handle h.
+(def adm-vec-reopen-ext-r1 ((h int) (meta-ptr int) (meta-len int) (slot-tok int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-vec-reopen-ext h meta-ptr meta-len slot-tok dst cap full-owner-inc-cb full-vec-reopen-cb))
+
+;; Attach a heap-backed standalone `ADMH v1` vector view (up to 64 MiB) on per-thread R1 full handle h.
+(def adm-vec-reopen-heap-r1 ((h int) (meta-ptr int) (meta-len int) (raw-ptr int) (raw-len int)
+                             (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-vec-reopen-heap h meta-ptr meta-len raw-ptr raw-len dst cap full-owner-inc-cb full-vec-reopen-cb))
+
+;; Rebuild or materialize vector sidecar `sid` on per-thread R1 full handle h (returns retirement receipt).
+(def adm-vec-rebuild-r1 ((h int) (sid int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-vec-op h sid dst cap full-vec-rebuild-cb))
+
+;; Drop vector sidecar `sid` on per-thread R1 full handle h (returns retirement receipt).
+(def adm-vec-drop-r1 ((h int) (sid int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-vec-op h sid dst cap full-vec-drop-cb))
+
+;; Export raw certified `ADMH v1` snapshot bytes (up to 64 MiB) for vector sidecar `sid` into dst[0..cap).
+(def adm-vec-export-r1 ((h int) (sid int) (dst int) (cap int)) -> i64 !ffi
+  (fext/r1-adm-vec-export h sid dst cap fstep/full-vec-export-admh))
 
 ;; Close and free per-thread R1 handle h.
 (def adm-close-r1 ((h int)) -> i64 !ffi
@@ -102,4 +145,10 @@
 (export-c "adm_range_r1" adm-range-r1 ((h i64) (tid i64) (lo i64) (hi i64) (lim i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_load_ext_r1" adm-load-ext-r1 ((h i64) (name-ptr c-ptr) (name-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_ckpt_attach_ext_r1" adm-ckpt-attach-ext-r1 ((h i64) (name-ptr c-ptr) (name-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_vec_bind_incarnation_r1" adm-vec-bind-incarnation-r1 ((h i64) (inc-id i64)) -> i64)
+(export-c "adm_vec_reopen_ext_r1" adm-vec-reopen-ext-r1 ((h i64) (meta-ptr c-ptr) (meta-len i64) (slot-tok i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_vec_reopen_heap_r1" adm-vec-reopen-heap-r1 ((h i64) (meta-ptr c-ptr) (meta-len i64) (raw-ptr c-ptr) (raw-len i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_vec_rebuild_r1" adm-vec-rebuild-r1 ((h i64) (sid i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_vec_drop_r1" adm-vec-drop-r1 ((h i64) (sid i64) (dst c-ptr) (cap i64)) -> i64)
+(export-c "adm_vec_export_r1" adm-vec-export-r1 ((h i64) (sid i64) (dst c-ptr) (cap i64)) -> i64)
 (export-c "adm_close_r1" adm-close-r1 ((h i64)) -> i64)
