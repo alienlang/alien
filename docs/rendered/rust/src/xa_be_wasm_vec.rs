@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 181 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4054,8 +4054,7 @@ pub fn xa_be_wasm_gd_tag_tail(insts: Val, ni: Val) -> Val {
 }
 
 /// Return `imm-data` label if `eb` is a 0-param non-handler block doing `h.const (imm-data K)` + `trap user_str`, else nil.
-// local
-fn xa_be_wasm_gd_err_str(eb: Val) -> Val {
+pub fn xa_be_wasm_gd_err_str(eb: Val) -> Val {
     if (eb.is_none() ||
         pairp(xa_air_blk_params(eb)) ||
         al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(eb), "handler")))) {
@@ -4381,209 +4380,13 @@ fn xa_be_wasm_gd_match_struct(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) 
     }
 }
 
-/// Verify ADT slow BigInt range check blocks (`b_big -> b_j -> b_a13 -> {b12,b_ge} -> b14 -> {b15,b_lt}`) only
-/// compare against `(lo_w, hi_w)` with no side effects; since normalized tag-6 BigInts are always outside `[-2^60, 2^60)`,
-/// the tag-6 path is provably unreachable for fixnum bounds `0 <= lo <= hi < 2^60`, preserving exact parity with `rt_wasm_chk_adt`.
-// local
-fn xa_be_wasm_gd_adt_slow_ok_p(b_big: Val, b_j: Val, ta: Val, lo_w: Val, hi_w: Val, ok: Val, err: Val, bmap: Val) -> Val {
-    if (b_big.is_none() ||
-        b_j.is_none() ||
-        pairp(xa_air_blk_params(b_big)) ||
-        (!(xa_air_v_ninsts(xa_air_blk_insts(b_big)) == 1)) ||
-        (!(xa_list_len(xa_air_blk_params(b_j)) == 1)) ||
-        (!(xa_air_v_ninsts(xa_air_blk_insts(b_j)) == 0))) {
-        None
-    } else {
-        let j0 = xa_air_v_inst_at(xa_air_blk_insts(b_big), 0);
-        let tm1 = xa_air_blk_term(b_big);
-        let tm2 = xa_air_blk_term(b_j);
-        let j0d = xa_be_wasm_gd_dst(j0);
-        let tm1_op = (if tm1.is_none() { "" } else { xa_air_term_op(tm1).to_string() });
-        let tm2_ok = (
-            (!tm2.is_none()) &&
-            ((xa_air_term_op(tm2).to_string() == "br") && (nth(1, nth(2, xa_air_term_args(tm2))) == err))
-        );
-        let a13_nm = (if al_truthy(&(tm2_ok)) { nth(1, nth(1, xa_air_term_args(tm2))) } else { None });
-        let tm1_ok = (
-            (tm1_op == "jump") ||
-            (
-                (tm1_op == "br") &&
-                (
-                    (!j0d.is_none()) &&
-                    (
-                        (xa_air_v_op_arg1(nth(0, xa_air_term_args(tm1))) == j0d) &&
-                        (
-                            (nth(1, nth(1, xa_air_term_args(tm1))) == a13_nm) &&
-                            (nth(1, nth(2, xa_air_term_args(tm1))) == err)
-                        )
-                    )
-                )
-            )
-        );
-        let b_a13 = if (al_truthy(&(tm1_ok)) &&
-                al_truthy(&(tm2_ok)) &&
-                (xa_air_inst_op(j0).to_string() == "l.eq") &&
-                (xa_air_v_op_arg1(nth(0, xa_air_inst_args(j0))) == ta) &&
-                (xa_air_v_op_arg1(nth(1, xa_air_inst_args(j0))) == 6)) {
-            bmap.get(a13_nm)
-        } else {
-            None
-        };
-        if ((!b_a13.is_none()) &&
-            xa_air_blk_params(b_a13).is_none() &&
-            (xa_air_v_ninsts(xa_air_blk_insts(b_a13)) == 1)) {
-            let k0 = xa_air_v_inst_at(xa_air_blk_insts(b_a13), 0);
-            let tm3 = xa_air_blk_term(b_a13);
-            if (xa_air_inst_op(k0).to_string() == "h.const") {
-                if al_eq(xa_air_v_op_tag(head(xa_air_inst_args(k0))), sym("imm-i")) {
-                    if (xa_air_v_op_arg1(head(xa_air_inst_args(k0))) == (lo_w >> 3)) {
-                        if (xa_air_term_op(tm3).to_string() == "br") {
-                            {
-                                let b12 = bmap.get(nth(1, nth(1, xa_air_term_args(tm3))));
-                                let bge = bmap.get(nth(1, nth(2, xa_air_term_args(tm3))));
-                                if (!b12.is_none()) {
-                                    if (!bge.is_none()) {
-                                        if (xa_air_v_ninsts(xa_air_blk_insts(b12)) == 1) {
-                                            if ((xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(b12), 0))).to_string() == "l.ge") {
-                                                if (xa_air_v_op_arg1(nth(1, xa_air_inst_args(xa_air_v_inst_at(xa_air_blk_insts(b12), 0)))) == lo_w) {
-                                                    if (xa_air_term_op(xa_air_blk_term(b12)).to_string() == "br") {
-                                                        if (nth(1, nth(2, xa_air_term_args(xa_air_blk_term(b12)))) == err) {
-                                                            if (xa_air_v_ninsts(xa_air_blk_insts(bge)) == 3) {
-                                                                if ((xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(bge), 0))).to_string() == "call.rt") {
-                                                                    if (xa_air_v_op_arg1(head(xa_air_inst_args(xa_air_v_inst_at(xa_air_blk_insts(bge), 0)))) == "rt_b_ge") {
-                                                                        if (xa_air_term_op(xa_air_blk_term(bge)).to_string() == "br") {
-                                                                            if (nth(1, nth(1, xa_air_term_args(xa_air_blk_term(bge)))) == nth(1, nth(1, xa_air_term_args(xa_air_blk_term(b12))))) {
-                                                                                if (nth(1, nth(2, xa_air_term_args(xa_air_blk_term(bge)))) == err) {
-                                                                                    {
-                                                                                        let b14 = bmap.get(nth(1, nth(1, xa_air_term_args(xa_air_blk_term(b12)))));
-                                                                                        if (!b14.is_none()) {
-                                                                                            if (xa_air_v_ninsts(xa_air_blk_insts(b14)) == 4) {
-                                                                                                if ((xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(b14), 0))).to_string() == "h.const") {
-                                                                                                    if (xa_air_v_op_arg1(head(xa_air_inst_args(xa_air_v_inst_at(xa_air_blk_insts(b14), 0)))) == (hi_w >> 3)) {
-                                                                                                        if (xa_air_term_op(xa_air_blk_term(b14)).to_string() == "br") {
-                                                                                                            {
-                                                                                                                let b15 = bmap.get(nth(1, nth(1, xa_air_term_args(xa_air_blk_term(b14)))));
-                                                                                                                let blt = bmap.get(nth(1, nth(2, xa_air_term_args(xa_air_blk_term(b14)))));
-                                                                                                                (
-                                                                                                                    (!b15.is_none()) &&
-                                                                                                                    (
-                                                                                                                        (!blt.is_none()) &&
-                                                                                                                        (
-                                                                                                                            (xa_air_v_ninsts(xa_air_blk_insts(b15)) == 1) &&
-                                                                                                                            (
-                                                                                                                                ((xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(b15), 0))).to_string() == "l.lt") &&
-                                                                                                                                (
-                                                                                                                                    (xa_air_v_op_arg1(nth(1, xa_air_inst_args(xa_air_v_inst_at(xa_air_blk_insts(b15), 0)))) == hi_w) &&
-                                                                                                                                    (
-                                                                                                                                        (xa_air_term_op(xa_air_blk_term(b15)).to_string() == "br") &&
-                                                                                                                                        (
-                                                                                                                                            (nth(1, nth(1, xa_air_term_args(xa_air_blk_term(b15)))) == ok) &&
-                                                                                                                                            (
-                                                                                                                                                (nth(1, nth(2, xa_air_term_args(xa_air_blk_term(b15)))) == err) &&
-                                                                                                                                                (
-                                                                                                                                                    (xa_air_v_ninsts(xa_air_blk_insts(blt)) == 3) &&
-                                                                                                                                                    (
-                                                                                                                                                        ((xa_air_inst_op(xa_air_v_inst_at(xa_air_blk_insts(blt), 0))).to_string() == "call.rt") &&
-                                                                                                                                                        (
-                                                                                                                                                            (xa_air_v_op_arg1(head(xa_air_inst_args(xa_air_v_inst_at(xa_air_blk_insts(blt), 0)))) == "rt_b_lt") &&
-                                                                                                                                                            (
-                                                                                                                                                                (xa_air_term_op(xa_air_blk_term(blt)).to_string() == "br") &&
-                                                                                                                                                                (
-                                                                                                                                                                    (nth(1, nth(1, xa_air_term_args(xa_air_blk_term(blt)))) == ok) &&
-                                                                                                                                                                    (nth(1, nth(2, xa_air_term_args(xa_air_blk_term(blt)))) == err)
-                                                                                                                                                                )
-                                                                                                                                                            )
-                                                                                                                                                        )
-                                                                                                                                                    )
-                                                                                                                                                )
-                                                                                                                                            )
-                                                                                                                                        )
-                                                                                                                                    )
-                                                                                                                                )
-                                                                                                                            )
-                                                                                                                        )
-                                                                                                                    )
-                                                                                                                )
-                                                                                                            }
-                                                                                                        } else {
-                                                                                                            None
-                                                                                                        }
-                                                                                                    } else {
-                                                                                                        None
-                                                                                                    }
-                                                                                                } else {
-                                                                                                    None
-                                                                                                }
-                                                                                            } else {
-                                                                                                None
-                                                                                            }
-                                                                                        } else {
-                                                                                            None
-                                                                                        }
-                                                                                    }
-                                                                                } else {
-                                                                                    None
-                                                                                }
-                                                                            } else {
-                                                                                None
-                                                                            }
-                                                                        } else {
-                                                                            None
-                                                                        }
-                                                                    } else {
-                                                                        None
-                                                                    }
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            } else {
-                                                                None
-                                                            }
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-}
-
 /// Match ADT guard tail `(b_len -> b_t0 -> b_lo -> b_hi -> ok)` for `v` and `err` (supporting `-O1` `l.ge lfx 8`
 /// and `-O2` strength-reduced `l.ge lv 1` with or without live `lfx`); return `(list lfx-or-nil lo_w hi_w ok)` or nil.
 // local
 fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> Val {
-    let ni = if (b_len.is_none() || pairp(xa_air_blk_params(b_len))) {
+    let ni = if (b_len.is_none() ||
+            pairp(xa_air_blk_params(b_len)) ||
+            al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b_len), "handler")))) {
         -1
     } else {
         xa_air_v_ninsts(xa_air_blk_insts(b_len))
@@ -4664,6 +4467,7 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
             let bt0 = bmap.get(nth(1, nth(1, ta)));
             if ((!bt0.is_none()) &&
                 xa_air_blk_params(bt0).is_none() &&
+                (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(bt0), "handler"))))) &&
                 (xa_air_v_ninsts(xa_air_blk_insts(bt0)) == 4) &&
                 (xa_air_term_op(xa_air_blk_term(bt0)).to_string() == "br")) {
                 let tis = xa_air_blk_insts(bt0);
@@ -4696,19 +4500,24 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                         (xa_air_inst_op(t3).to_string() == "l.eq") &&
                         (xa_air_v_op_arg1(nth(0, xa_air_inst_args(t3))) == ta_v) &&
                         (xa_air_v_op_arg1(nth(1, xa_air_inst_args(t3))) == 0) &&
-                        (xa_air_v_op_arg1(nth(0, tta)) == ct0)) {
+                        (xa_list_len(tta) == 3) &&
+                        (xa_air_v_op_arg1(nth(0, tta)) == ct0) &&
+                        (nth(2, nth(1, tta))).is_none() &&
+                        (nth(2, nth(2, tta))).is_none()) {
                     bmap.get(nth(1, nth(1, tta)))
                 } else {
                     None
                 };
                 if ((!blo.is_none()) &&
                     xa_air_blk_params(blo).is_none() &&
+                    (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blo), "handler"))))) &&
                     (xa_air_v_ninsts(xa_air_blk_insts(blo)) == 1) &&
                     (xa_air_term_op(xa_air_blk_term(blo)).to_string() == "br")) {
                     let lo0 = xa_air_v_inst_at(xa_air_blk_insts(blo), 0);
                     let clo = xa_be_wasm_gd_dst(lo0);
                     let lota = xa_air_term_args(xa_air_blk_term(blo));
                     let lo_w = xa_air_v_op_arg1(nth(1, xa_air_inst_args(lo0)));
+                    let lo_fa = (if (xa_list_len(lota) == 3) { nth(2, nth(2, lota)) } else { None });
                     let bhi = if (al_truthy(&(clo)) &&
                             (uc.get(clo) == 1) &&
                             (xa_air_inst_op(lo0).to_string() == "l.ge") &&
@@ -4717,21 +4526,28 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                             numberp(lo_w) &&
                             (lo_w >= 0) &&
                             ((lo_w & 7) == 0) &&
-                            (xa_air_v_op_arg1(nth(0, lota)) == clo)) {
+                            (xa_list_len(lota) == 3) &&
+                            (xa_air_v_op_arg1(nth(0, lota)) == clo) &&
+                            (nth(2, nth(1, lota))).is_none() &&
+                            (xa_list_len(lo_fa) == 1) &&
+                            al_eq(xa_air_v_op_tag(head(lo_fa)), sym("var")) &&
+                            (xa_air_v_op_arg1(head(lo_fa)) == ct0)) {
                         bmap.get(nth(1, nth(1, lota)))
                     } else {
                         None
                     };
                     if ((!bhi.is_none()) &&
                         xa_air_blk_params(bhi).is_none() &&
+                        (!(al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(bhi), "handler"))))) &&
                         (xa_air_v_ninsts(xa_air_blk_insts(bhi)) == 1) &&
                         (xa_air_term_op(xa_air_blk_term(bhi)).to_string() == "br")) {
                         let hi0 = xa_air_v_inst_at(xa_air_blk_insts(bhi), 0);
                         let chi = xa_be_wasm_gd_dst(hi0);
                         let hita = xa_air_term_args(xa_air_blk_term(bhi));
                         let hi_w = xa_air_v_op_arg1(nth(1, xa_air_inst_args(hi0)));
-                        let ok = nth(1, nth(1, hita));
-                        let bj_nm = nth(1, nth(2, hita));
+                        let hi_fa = (if (xa_list_len(hita) == 3) { nth(2, nth(2, hita)) } else { None });
+                        let ok = (if (xa_list_len(hita) == 3) { nth(1, nth(1, hita)) } else { None });
+                        let bj_nm = (if (xa_list_len(hita) == 3) { nth(1, nth(2, hita)) } else { None });
                         if (al_truthy(&(chi)) &&
                             (uc.get(chi) == 1) &&
                             (xa_air_inst_op(hi0).to_string() == "l.lt") &&
@@ -4740,10 +4556,28 @@ fn xa_be_wasm_gd_match_adt(b_len: Val, v: Val, err: Val, bmap: Val, uc: Val) -> 
                             numberp(hi_w) &&
                             (hi_w >= lo_w) &&
                             ((hi_w & 7) == 0) &&
+                            (xa_list_len(hita) == 3) &&
                             (xa_air_v_op_arg1(nth(0, hita)) == chi) &&
                             (nth(2, nth(1, hita))).is_none() &&
                             (bj_nm == nth(1, nth(2, lota))) &&
-                            al_truthy(&(xa_be_wasm_gd_adt_slow_ok_p(bmap.get(nth(1, nth(2, tta))), bmap.get(bj_nm), ta_v, lo_w, hi_w, ok, err, bmap)))) {
+                            (xa_list_len(hi_fa) == 1) &&
+                            al_eq(xa_air_v_op_tag(head(hi_fa)), sym("var")) &&
+                            (xa_air_v_op_arg1(head(hi_fa)) == ct0) &&
+                            al_truthy(&(xa_be_wasm_gd_adt_slow_ok_p(
+                                bmap.get(nth(1, nth(2, tta))),
+                                bmap.get(bj_nm),
+                                bj_nm,
+                                tv,
+                                tb,
+                                ta_v,
+                                ct0,
+                                lo_w,
+                                hi_w,
+                                ok,
+                                err,
+                                bmap,
+                                uc
+                            )))) {
                             vec![lfx, lo_w, hi_w, ok]
                         } else {
                             None
@@ -5203,85 +5037,12 @@ fn xa_be_wasm_gd_outline_blks(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, d
     }
 }
 
-/// Match a 0-param 1-inst jump block doing `(= (r val) (l.load (type val) v (i off)))` + `(jump j r)`; return `(list v off j)` or nil.
-pub fn xa_be_wasm_dm_load_jump(blk: Val) -> Val {
-    if (blk.is_none() ||
-        pairp(xa_air_blk_params(blk)) ||
-        al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) ||
-        (!(xa_air_v_ninsts(xa_air_blk_insts(blk)) == 1))) {
-        None
-    } else {
-        let i0 = xa_air_v_inst_at(xa_air_blk_insts(blk), 0);
-        let dn = xa_be_wasm_gd_dst(i0);
-        let a0 = xa_air_inst_args(i0);
-        let tm = xa_air_blk_term(blk);
-        let ta = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "jump")) {
-            xa_air_term_args(tm)
-        } else {
-            None
-        };
-        if (al_truthy(&(dn)) &&
-            (xa_air_inst_op(i0).to_string() == "l.load") &&
-            (xa_list_len(a0) == 3) &&
-            (xa_air_v_op_arg1(nth(0, a0)) == "val") &&
-            al_eq(xa_air_v_op_tag(nth(1, a0)), sym("var")) &&
-            al_eq(xa_air_v_op_tag(nth(2, a0)), sym("imm-i")) &&
-            (xa_list_len(ta) == 1) &&
-            al_eq(head(head(ta)), sym("blk-ref")) &&
-            (xa_list_len(nth(2, head(ta))) == 1) &&
-            (xa_air_v_op_arg1(head(nth(2, head(ta)))) == dn)) {
-            vec![xa_air_v_op_arg1(nth(1, a0)), xa_air_v_op_arg1(nth(2, a0)), nth(1, head(ta))]
-        } else {
-            None
-        }
-    }
-}
-
-/// Match a 0-param 1-inst jump block doing `(= (r val) (call.rt (sym rnm) args...))` + `(jump j r [(i 0)])`;
-/// return `(list rnm args j extra-jargs)` or nil.
-pub fn xa_be_wasm_dm_rt_jump(blk: Val) -> Val {
-    if (blk.is_none() ||
-        pairp(xa_air_blk_params(blk)) ||
-        al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "handler"))) ||
-        (!(xa_air_v_ninsts(xa_air_blk_insts(blk)) == 1))) {
-        None
-    } else {
-        let i0 = xa_air_v_inst_at(xa_air_blk_insts(blk), 0);
-        let dn = xa_be_wasm_gd_dst(i0);
-        let a0 = xa_air_inst_args(i0);
-        let tm = xa_air_blk_term(blk);
-        let ta = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "jump")) {
-            xa_air_term_args(tm)
-        } else {
-            None
-        };
-        let ja = if ((xa_list_len(ta) == 1) && al_eq(head(head(ta)), sym("blk-ref"))) {
-            nth(2, head(ta))
-        } else {
-            None
-        };
-        let ex = (if pairp(ja) { tail(ja) } else { None });
-        if (al_truthy(&(dn)) &&
-            (xa_air_inst_op(i0).to_string() == "call.rt") &&
-            pairp(a0) &&
-            al_eq(xa_air_v_op_tag(head(a0)), sym("imm-sym")) &&
-            pairp(ja) &&
-            (xa_air_v_op_arg1(head(ja)) == dn) &&
-            (ex.is_none() ||
-                (tail(ex).is_none() &&
-                    al_eq(xa_air_v_op_tag(head(ex)), sym("imm-i")) &&
-                    (xa_air_v_op_arg1(head(ex)) == 0)))) {
-            vec![xa_air_v_op_arg1(head(a0)).to_string(), tail(a0), nth(1, head(ta)), ex]
-        } else {
-            None
-        }
-    }
-}
-
 /// Match `tag == 5` subtype guard `b_sub` (`[h.refine v] + l.load -5 + l.and 248 + l.eq sub -> br ok err`); return `(cons sub ok)` or nil.
 // local
 fn xa_be_wasm_gd_match_chk_sub(b_sub: Val, v: Val, err: Val, uc: Val) -> Val {
-    let ni = if (b_sub.is_none() || pairp(xa_air_blk_params(b_sub))) {
+    let ni = if (b_sub.is_none() ||
+            pairp(xa_air_blk_params(b_sub)) ||
+            al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b_sub), "handler")))) {
         -1
     } else {
         xa_air_v_ninsts(xa_air_blk_insts(b_sub))
@@ -5351,20 +5112,27 @@ fn xa_be_wasm_gd_match_chk_sub(b_sub: Val, v: Val, err: Val, uc: Val) -> Val {
     }
 }
 
-/// Return canonical string key for a non-float `h.const` operand, or nil if unsupported.
+/// Encode `(tag, payload)` as length-prefixed `<tag>:<byte-len>:<payload>;` so distinct operand tuples never collide.
+// local
+fn xa_be_wasm_gd_lp_field(tag: Val, payload: Val) -> Val {
+    let s = payload.to_string();
+    concat(tag, concat(":", concat(s.len().to_string(), concat(":", concat(s, ";")))))
+}
+
+/// Return injective length-prefixed key for a non-float `h.const` operand, or nil if unsupported.
 // local
 fn xa_be_wasm_gd_const_op_key(op: Val) -> Val {
     let tg = xa_air_v_op_tag(op);
     if al_eq(tg, sym("imm-i")) {
-        concat("i:", xa_air_v_op_arg1(op).to_string())
+        xa_be_wasm_gd_lp_field("i", xa_air_v_op_arg1(op))
     } else if al_eq(tg, sym("imm-data")) {
-        concat("d:", xa_air_v_op_arg1(op).to_string())
+        xa_be_wasm_gd_lp_field("d", xa_air_v_op_arg1(op))
     } else if al_eq(tg, sym("imm-sym")) {
-        concat("s:", xa_air_v_op_arg1(op).to_string())
+        xa_be_wasm_gd_lp_field("s", xa_air_v_op_arg1(op))
     } else if al_eq(tg, sym("imm-nil")) {
-        "nil"
+        "nil:0:;"
     } else if al_eq(tg, sym("imm-t")) {
-        "t"
+        "t:0:;"
     } else {
         None
     }
@@ -5392,7 +5160,7 @@ fn xa_be_wasm_gd_collect_hconsts(insts: Val, i: Val, end: Val, cm: Val) -> Val {
     }
 }
 
-/// Join const-map keys for every `(var d)` operand in `ops`, returning joined string or nil if any operand is non-const.
+/// Concatenate length-prefixed const-map keys for every `(var d)` operand in `ops`, or return nil if any operand is non-const.
 // local
 fn xa_be_wasm_gd_join_const_args(ops: Val, cm: Val, acc: Val) -> Val {
     if ops.is_none() {
@@ -5403,12 +5171,12 @@ fn xa_be_wasm_gd_join_const_args(ops: Val, cm: Val, acc: Val) -> Val {
         if k.is_none() {
             None
         } else {
-            xa_be_wasm_gd_join_const_args(tail(ops), cm, concat(acc, concat(",", k)))
+            xa_be_wasm_gd_join_const_args(tail(ops), cm, concat(acc, k))
         }
     }
 }
 
-/// Return canonical key for a 0-param pure-constant `(ret (var rv))` block (direct const or `rt_b_cons`/`rt_alloc_vec*`), else nil.
+/// Return injective canonical key for a 0-param pure-constant `(ret (var rv))` block (direct const or `rt_b_cons`/`rt_alloc_vec*`), else nil.
 // local
 fn xa_be_wasm_gd_const_ret_key(b: Val) -> Val {
     let tm = xa_air_blk_term(b);
@@ -5454,29 +5222,32 @@ fn xa_be_wasm_gd_const_ret_key(b: Val) -> Val {
             if ak.is_none() {
                 None
             } else {
-                concat("calret:", concat(rnm, ak))
+                concat(xa_be_wasm_gd_lp_field("calret", rnm), ak)
             }
         }
     }
 }
 
 /// Return canonical signature key for a 0-param cold trap or pure-constant return block `b`, or nil if not deduplicable.
+/// Skips constant-return merging when `dbg-p` (`-g`) is enabled so DWARF line attribution is never shifted.
 // local
-fn xa_be_wasm_gd_trap_key(b: Val) -> Val {
+fn xa_be_wasm_gd_trap_key(b: Val, dbg_p: Val) -> Val {
     if (pairp(xa_air_blk_params(b)) ||
         al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) {
         None
     } else {
         let es = xa_be_wasm_gd_err_str(b);
         if (!es.is_none()) {
-            concat("ustr:", es.to_string())
+            xa_be_wasm_gd_lp_field("ustr", es)
         } else {
             let tm = xa_air_blk_term(b);
             if ((xa_air_v_ninsts(xa_air_blk_insts(b)) == 0) &&
                 (!tm.is_none()) &&
                 (xa_air_term_op(tm).to_string() == "trap") &&
                 (xa_list_len(xa_air_term_args(tm)) == 1)) {
-                concat("trap:", xa_air_v_op_arg1(head(xa_air_term_args(tm))).to_string())
+                xa_be_wasm_gd_lp_field("trap", xa_air_v_op_arg1(head(xa_air_term_args(tm))))
+            } else if al_truthy(&(dbg_p)) {
+                None
             } else {
                 xa_be_wasm_gd_const_ret_key(b)
             }
@@ -5486,21 +5257,21 @@ fn xa_be_wasm_gd_trap_key(b: Val) -> Val {
 
 /// Build redirect map `redir` scanning from `bi` down to 0 so the canonical trap block is always the highest-index copy.
 // local
-fn xa_be_wasm_gd_trap_redir(blks: Val, bi: Val, entry: Val, seen: Val, redir: Val) -> Val {
+fn xa_be_wasm_gd_trap_redir(blks: Val, bi: Val, entry: Val, dbg_p: Val, seen: Val, redir: Val) -> Val {
     if (bi < 0) {
         redir
     } else {
         let b = xa_air_v_blk_at(blks, bi);
         let bn = xa_air_blk_name(b);
-        let k = (if (bn == entry) { None } else { xa_be_wasm_gd_trap_key(b) });
+        let k = (if (bn == entry) { None } else { xa_be_wasm_gd_trap_key(b, dbg_p) });
         if k.is_none() {
-            xa_be_wasm_gd_trap_redir(blks, al_wrap((bi - 1)), entry, seen, redir)
+            xa_be_wasm_gd_trap_redir(blks, al_wrap((bi - 1)), entry, dbg_p, seen, redir)
         } else {
             let c = seen.get(k);
             if c.is_none() {
-                xa_be_wasm_gd_trap_redir(blks, al_wrap((bi - 1)), entry, map_put(seen, k, bn), redir)
+                xa_be_wasm_gd_trap_redir(blks, al_wrap((bi - 1)), entry, dbg_p, map_put(seen, k, bn), redir)
             } else {
-                xa_be_wasm_gd_trap_redir(blks, al_wrap((bi - 1)), entry, seen, map_put(redir, bn, c))
+                xa_be_wasm_gd_trap_redir(blks, al_wrap((bi - 1)), entry, dbg_p, seen, map_put(redir, bn, c))
             }
         }
     }
@@ -5628,229 +5399,9 @@ fn xa_be_wasm_gd_prune_merge(blks: Val, bi: Val, nb: Val, entry: Val, reach: Val
     }
 }
 
-/// Collapse 2-arm 1-field ADT `match` (`l.val.bits vlen; l.ge 8 -> rt_wasm_vref0 -> ==t0/==16 | ==t1/==16`)
-/// into one `rt_wasm_match_adt2` call across `blks[bi..nb-1]`.
-// local
-fn xa_be_wasm_gd_match2_blks(blks: Val, bi: Val, nb: Val, bmap: Val, uc: Val, vt: Val, nid: Val, acc: Val) -> Val {
-    if (bi >= nb) {
-        vec![xa_air_list_to_vec(reverse(acc)), vt, nid]
-    } else {
-        let b = xa_air_v_blk_at(blks, bi);
-        let is = xa_air_blk_insts(b);
-        let ni = xa_air_v_ninsts(is);
-        let tm = xa_air_blk_term(b);
-        let ta = if ((!tm.is_none()) && (xa_air_term_op(tm).to_string() == "br")) {
-            xa_air_term_args(tm)
-        } else {
-            None
-        };
-        let m2 = if ((ni >= 2) &&
-                (xa_list_len(ta) == 3) &&
-                (nth(2, nth(1, ta))).is_none() &&
-                (nth(2, nth(2, ta))).is_none()) {
-            {
-                let i0 = xa_air_v_inst_at(is, al_wrap((ni - 2)));
-                let i1 = xa_air_v_inst_at(is, al_wrap((ni - 1)));
-                let lb = xa_be_wasm_gd_dst(i0);
-                let c0 = xa_be_wasm_gd_dst(i1);
-                let a0 = xa_air_inst_args(i0);
-                let a1 = xa_air_inst_args(i1);
-                let rt0 = xa_be_wasm_dm_rt_jump(bmap.get(nth(1, nth(1, ta))));
-                let mf = xa_be_wasm_gd_err_str(bmap.get(nth(1, nth(2, ta))));
-                let bt = if (al_truthy(&(lb)) &&
-                        al_truthy(&(c0)) &&
-                        al_truthy(&(rt0)) &&
-                        al_truthy(&(mf)) &&
-                        (uc.get(lb) == 3) &&
-                        (uc.get(c0) == 1) &&
-                        (xa_air_inst_op(i0).to_string() == "l.val.bits") &&
-                        al_eq(xa_air_v_op_tag(head(a0)), sym("var")) &&
-                        (xa_air_inst_op(i1).to_string() == "l.ge") &&
-                        (xa_air_v_op_arg1(nth(0, a1)) == lb) &&
-                        (xa_air_v_op_arg1(nth(1, a1)) == 8) &&
-                        (xa_air_v_op_arg1(nth(0, ta)) == c0) &&
-                        (nth(0, rt0) == "rt_wasm_vref0") &&
-                        (xa_list_len(nth(1, rt0)) == 1) &&
-                        (nth(3, rt0)).is_none()) {
-                    bmap.get(nth(2, rt0))
-                } else {
-                    None
-                };
-                if ((!bt.is_none()) &&
-                    (xa_list_len(xa_air_blk_params(bt)) == 1) &&
-                    (xa_air_v_ninsts(xa_air_blk_insts(bt)) == 2) &&
-                    (xa_air_term_op(xa_air_blk_term(bt)).to_string() == "br")) {
-                    let tis = xa_air_blk_insts(bt);
-                    let tta = xa_air_term_args(xa_air_blk_term(bt));
-                    let t0 = xa_air_v_inst_at(tis, 0);
-                    let t1 = xa_air_v_inst_at(tis, 1);
-                    let eb = xa_be_wasm_gd_dst(t0);
-                    let ce0 = xa_be_wasm_gd_dst(t1);
-                    let ch0 = bmap.get(nth(1, nth(1, tta)));
-                    let cx1 = bmap.get(nth(1, nth(2, tta)));
-                    if (al_truthy(&(eb)) &&
-                        al_truthy(&(ce0)) &&
-                        (uc.get(eb) == 2) &&
-                        (uc.get(ce0) == 1) &&
-                        (xa_air_inst_op(t0).to_string() == "l.val.bits") &&
-                        (xa_air_v_op_arg1(head(xa_air_inst_args(t0))) == head(head(xa_air_blk_params(bt)))) &&
-                        (xa_air_inst_op(t1).to_string() == "l.eq") &&
-                        (xa_air_v_op_arg1(nth(0, xa_air_inst_args(t1))) == eb) &&
-                        al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(t1))), sym("imm-i")) &&
-                        (xa_air_v_op_arg1(nth(0, tta)) == ce0) &&
-                        (nth(2, nth(1, tta))).is_none() &&
-                        (nth(2, nth(2, tta))).is_none() &&
-                        (!ch0.is_none()) &&
-                        xa_air_blk_params(ch0).is_none() &&
-                        (xa_air_v_ninsts(xa_air_blk_insts(ch0)) == 1) &&
-                        (xa_air_term_op(xa_air_blk_term(ch0)).to_string() == "br") &&
-                        (!cx1.is_none()) &&
-                        xa_air_blk_params(cx1).is_none() &&
-                        (xa_air_v_ninsts(xa_air_blk_insts(cx1)) == 1) &&
-                        (xa_air_term_op(xa_air_blk_term(cx1)).to_string() == "br")) {
-                        let ci0 = xa_air_v_inst_at(xa_air_blk_insts(ch0), 0);
-                        let cta0 = xa_air_term_args(xa_air_blk_term(ch0));
-                        let xi1 = xa_air_v_inst_at(xa_air_blk_insts(cx1), 0);
-                        let xta1 = xa_air_term_args(xa_air_blk_term(cx1));
-                        let ch1 = bmap.get(nth(1, nth(1, xta1)));
-                        let ma0 = xa_be_wasm_gd_err_str(bmap.get(nth(1, nth(2, cta0))));
-                        if (al_truthy(&(ma0)) &&
-                            (xa_air_inst_op(ci0).to_string() == "l.eq") &&
-                            (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ci0))) == lb) &&
-                            (xa_air_v_op_arg1(nth(1, xa_air_inst_args(ci0))) == 16) &&
-                            (xa_air_v_op_arg1(nth(0, cta0)) == xa_be_wasm_gd_dst(ci0)) &&
-                            (nth(2, nth(1, cta0))).is_none() &&
-                            (xa_air_inst_op(xi1).to_string() == "l.eq") &&
-                            (xa_air_v_op_arg1(nth(0, xa_air_inst_args(xi1))) == eb) &&
-                            al_eq(xa_air_v_op_tag(nth(1, xa_air_inst_args(xi1))), sym("imm-i")) &&
-                            (xa_air_v_op_arg1(nth(0, xta1)) == xa_be_wasm_gd_dst(xi1)) &&
-                            (nth(2, nth(1, xta1))).is_none() &&
-                            (nth(1, nth(2, xta1)) == nth(1, nth(2, ta))) &&
-                            (!ch1.is_none()) &&
-                            xa_air_blk_params(ch1).is_none() &&
-                            (xa_air_v_ninsts(xa_air_blk_insts(ch1)) == 1) &&
-                            (xa_air_term_op(xa_air_blk_term(ch1)).to_string() == "br")) {
-                            let ci1 = xa_air_v_inst_at(xa_air_blk_insts(ch1), 0);
-                            let cta1 = xa_air_term_args(xa_air_blk_term(ch1));
-                            let ma1 = xa_be_wasm_gd_err_str(bmap.get(nth(1, nth(2, cta1))));
-                            if ((ma1 == ma0) &&
-                                (xa_air_inst_op(ci1).to_string() == "l.eq") &&
-                                (xa_air_v_op_arg1(nth(0, xa_air_inst_args(ci1))) == lb) &&
-                                (xa_air_v_op_arg1(nth(1, xa_air_inst_args(ci1))) == 16) &&
-                                (xa_air_v_op_arg1(nth(0, cta1)) == xa_be_wasm_gd_dst(ci1)) &&
-                                (nth(2, nth(1, cta1))).is_none()) {
-                                vec![
-                                    head(nth(1, rt0)),
-                                    head(a0),
-                                    xa_air_v_op_arg1(nth(1, xa_air_inst_args(t1))),
-                                    xa_air_v_op_arg1(nth(1, xa_air_inst_args(xi1))),
-                                    ma0,
-                                    mf,
-                                    nth(1, nth(1, cta0)),
-                                    nth(1, nth(1, cta1))
-                                ]
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if m2.is_none() {
-            xa_be_wasm_gd_match2_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, vt, nid, cons(b, acc))
-        } else {
-            let tsrc = xa_air_term_src(tm);
-            let vma = concat("__wm2a_", nid.to_string());
-            let vmf = concat("__wm2f_", nid.to_string());
-            let vr = concat("__wm2r_", nid.to_string());
-            let vc = concat("__wm2c_", nid.to_string());
-            let p0 = xa_be_wasm_gd_prefix_rev(is, 0, al_wrap((ni - 2)), None);
-            let p1 = cons(
-                xa_air_mk_inst(
-                    vec![vec![vc, "b1"]],
-                    "l.ne",
-                    vec![vec![sym("var"), vr], vec![sym("imm-i"), 0]],
-                    None,
-                    tsrc,
-                    None
-                ),
-                cons(
-                    xa_air_mk_inst(
-                        vec![vec![vr, "i64"]],
-                        "call.rt",
-                        vec![
-                            vec![sym("imm-sym"), "rt_wasm_match_adt2"],
-                            nth(0, m2),
-                            nth(1, m2),
-                            vec![sym("imm-i"), nth(2, m2)],
-                            vec![sym("imm-i"), nth(3, m2)],
-                            vec![sym("var"), vma],
-                            vec![sym("var"), vmf]
-                        ],
-                        None,
-                        tsrc,
-                        None
-                    ),
-                    cons(
-                        xa_air_mk_inst(
-                            vec![vec![vmf, "val"]],
-                            "h.const",
-                            vec![vec![sym("imm-data"), nth(5, m2)]],
-                            None,
-                            tsrc,
-                            None
-                        ),
-                        cons(
-                            xa_air_mk_inst(
-                                vec![vec![vma, "val"]],
-                                "h.const",
-                                vec![vec![sym("imm-data"), nth(4, m2)]],
-                                None,
-                                tsrc,
-                                None
-                            ),
-                            p0
-                        )
-                    )
-                )
-            );
-            let vt1 = map_put(map_put(map_put(map_put(vt, vma, vec![vma, "val", None]), vmf, vec![vmf, "val", None]), vr, vec![vr, "i64", None]), vc, vec![vc, "b1", None]);
-            xa_be_wasm_gd_match2_blks(blks, al_wrap((bi + 1)), nb, bmap, uc, vt1, al_wrap((nid + 1)), cons(
-                xa_air_mk_blk(
-                    xa_air_blk_id(b),
-                    xa_air_blk_name(b),
-                    xa_air_blk_params(b),
-                    xa_air_list_to_vec(reverse(p1)),
-                    xa_air_mk_term(
-                        "br",
-                        vec![
-                            vec![sym("var"), vc],
-                            vec![sym("blk-ref"), nth(6, m2), None],
-                            vec![sym("blk-ref"), nth(7, m2), None]
-                        ],
-                        tsrc,
-                        None
-                    ),
-                    xa_air_blk_attrs(b)
-                ),
-                acc
-            ))
-        }
-    }
-}
-
 /// Run guard/alloc outlining, 2-arm ADT match outlining, cold-trap/const-ret dedup, and jump-chain merging on `fn`.
 // local
-fn xa_be_wasm_diet_guards_fn(fn_: Val, dm: Val) -> Val {
+fn xa_be_wasm_diet_guards_fn(fn_: Val, dm: Val, dbg_p: Val) -> Val {
     let blks0 = xa_air_fn_blocks(fn_);
     let nb0 = xa_air_v_nblks(blks0);
     if (nb0 <= 0) {
@@ -5869,7 +5420,7 @@ fn xa_be_wasm_diet_guards_fn(fn_: Val, dm: Val) -> Val {
         let blks1 = nth(0, ol);
         let vt1 = nth(1, ol);
         let entry = xa_air_blk_name(xa_air_v_blk_at(blks1, 0));
-        let redir = xa_be_wasm_gd_trap_redir(blks1, al_wrap((nb0 - 1)), entry, HashMap::new(), HashMap::new());
+        let redir = xa_be_wasm_gd_trap_redir(blks1, al_wrap((nb0 - 1)), entry, dbg_p, HashMap::new(), HashMap::new());
         let blks2 = (if (redir.len() == 0) { blks1 } else { xa_be_wasm_gd_apply_redir(blks1, 0, nb0, redir, None) });
         let st = xa_be_wasm_sf_blks(
             blks2,
@@ -5895,9 +5446,9 @@ fn xa_be_wasm_diet_guards_fn(fn_: Val, dm: Val) -> Val {
         let blks3 = xa_be_wasm_gd_prune_merge(blks2, 0, nb0, entry, reach, nth(2, st), nth(0, rcfg), HashMap::new(), HashMap::new(), None);
         let nb3 = xa_air_v_nblks(blks3);
         let sc3 = xa_be_wasm_gd_scan_blks(blks3, 0, nb3, HashMap::new(), HashMap::new());
-        let m2r = xa_be_wasm_gd_match2_blks(blks3, 0, nb3, head(sc3), tail(sc3), vt1, 0, None);
+        let in3 = xa_be_wasm_gd_pred_counts(blks3, 0, nb3, HashMap::new());
+        let m2r = xa_be_wasm_gd_match2_blks(blks3, 0, nb3, entry, head(sc3), tail(sc3), in3, vt1, 0, None);
         let blks4 = nth(0, m2r);
-        let vt2 = nth(1, m2r);
         let blks5 = if (nth(2, m2r) == 0) {
             blks4
         } else {
@@ -5926,37 +5477,26 @@ fn xa_be_wasm_diet_guards_fn(fn_: Val, dm: Val) -> Val {
                 xa_be_wasm_gd_prune_merge(blks4, 0, nb3, entry, r4, nth(2, st4), nth(0, rc4), HashMap::new(), HashMap::new(), None)
             }
         };
-        xa_air_mk_fn(
-            xa_air_fn_name(fn_),
-            xa_air_fn_params(fn_),
-            xa_air_fn_rets(fn_),
-            xa_air_fn_effects(fn_),
-            xa_air_fn_caps(fn_),
-            blks5,
-            vt2,
-            xa_air_fn_valord(fn_),
-            xa_air_fn_blkidx(fn_),
-            xa_air_fn_attrs(fn_)
-        )
+        xa_air_opt_rebuild_fn(fn_, blks5)
     }
 }
 
 /// Map `xa-be-wasm-diet-guards-fn` over function list `fns`.
 // local
-fn xa_be_wasm_diet_guards_fns(fns: Val, dm: Val, acc: Val) -> Val {
+fn xa_be_wasm_diet_guards_fns(fns: Val, dm: Val, dbg_p: Val, acc: Val) -> Val {
     if fns.is_none() {
         reverse(acc)
     } else {
-        xa_be_wasm_diet_guards_fns(tail(fns), dm, cons(xa_be_wasm_diet_guards_fn(head(fns), dm), acc))
+        xa_be_wasm_diet_guards_fns(tail(fns), dm, dbg_p, cons(xa_be_wasm_diet_guards_fn(head(fns), dm, dbg_p), acc))
     }
 }
 
 /// Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, and jump-chain merging across module `lmod`.
-pub fn xa_be_wasm_diet_guards_mod(lmod: Val, dm: Val) -> Val {
+pub fn xa_be_wasm_diet_guards_mod(lmod: Val, dm: Val, dbg_p: Val) -> Val {
     xa_air_mk_mod(
         xa_air_mod_name(lmod),
         xa_air_mod_data(lmod),
-        xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(lmod), dm, None),
+        xa_be_wasm_diet_guards_fns(xa_air_mod_funcs(lmod), dm, dbg_p, None),
         xa_air_mod_attrs(lmod)
     )
 }
