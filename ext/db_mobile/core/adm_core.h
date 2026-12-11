@@ -158,6 +158,38 @@ int32_t adm_db_sync_step_durable(AdmDbHandle *h, const uint8_t *req_buf, size_t 
                                  uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_read_response(AdmDbHandle *h, uint8_t *resp_buf, size_t resp_cap, size_t *out_resp_len);
 int32_t adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *user_ctx);
+/* Standalone ADMH v1 vector import flags & caller preconditions (Addendum section 2.5).
+ *
+ * Lifetime & safety preconditions:
+ * - ADM_VEC_IMPORT_COPY_ON_MUTABLE (0): copies the source into a private mode-0400 file under
+ *   `<edition_dir>/vec_staging/`. Rejected with ADM_ERR_BAD_ARG on read-only and sealed handles
+ *   before creating `vec_staging/` or any file.
+ * - ADM_VEC_IMPORT_INPLACE_IMMUTABLE (1): maps the caller's file in place without copying.
+ *   CALLER PRECONDITION: the mapped inode MUST remain finalized, write-closed, and unmodified
+ *   (never truncated or rewritten; truncating an attached mapping can raise SIGBUS) for the
+ *   entire lifetime of the attachment (until replace, rebuild, drop, or handle close). The
+ *   engine NEVER unlinks a caller-owned INPLACE_IMMUTABLE inode.
+ * - ADM_VEC_IMPORT_CERTIFY_LANES (2): may be ORed with 0 or 1 to certify all vector lanes and
+ *   CSR edges upfront on open. Unknown bits fail closed with ADM_ERR_BAD_ARG.
+ * - Stable-ancestry & temp-entry preconditions: for the duration of `adm_db_vec_reopen_file`
+ *   and `adm_db_vec_export_file`, the caller MUST NOT rename directories into or out of the
+ *   target parent directory's ancestry and MUST NOT tamper with or swap temporary sibling export
+ *   entries in the destination directory.
+ * - `adm_db_vec_export_file`: writes a fully certified ADMH v1 snapshot atomically via a temp
+ *   sibling and non-following renameat; rejects sid/tid > UINT32_MAX, sealed handles, existing
+ *   symlink/non-regular destination leaves, and destinations inside `<edition_dir>` or
+ *   `vec_staging/` with ADM_ERR_BAD_ARG. */
+#define ADM_VEC_IMPORT_COPY_ON_MUTABLE    0u
+#define ADM_VEC_IMPORT_INPLACE_IMMUTABLE  1u
+#define ADM_VEC_IMPORT_CERTIFY_LANES      2u
+
+int32_t adm_db_vec_reopen_file(AdmDbHandle *h, int64_t sid, int64_t tid, const char *path,
+                               uint64_t max_bytes, uint32_t import_flags,
+                               int64_t *out_live_count, int64_t *out_shard_count);
+int32_t adm_db_vec_rebuild(AdmDbHandle *h, int64_t sid, uint32_t *out_shards, uint64_t *out_live);
+int32_t adm_db_vec_drop(AdmDbHandle *h, int64_t sid);
+int32_t adm_db_vec_export_file(AdmDbHandle *h, int64_t sid, const char *out_path);
+
 int32_t adm_db_close(AdmDbHandle *h);
 int32_t adm_db_close_with_loss(AdmDbHandle *h, uint64_t *out_from_lsn, uint64_t *out_to_lsn,
                                int32_t *out_had_loss);
@@ -171,11 +203,14 @@ int32_t adm_bridge_validate_store_id(const char *store_id);
 int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64_t gen,
                              AdmLiveHintFn cb, void *user_ctx);
 
-/* Host serve-loop queue callbacks called by lib/db_mobile/ffi_serve_native.aln. */
+/* Host serve-loop queue callbacks called by lib/db_mobile/ffi_serve_native.aln
+ * and one-use vector owner-binding check called by lib/db_mobile/profile_full_native.aln. */
 int32_t adm_host_wait_cmd(void *vctx, void *out_cmd_24b);
 void *adm_host_cmd_ptr(void *vctx);
 void *adm_host_cmd_scratch(void *vctx);
 int32_t adm_host_post_reply(void *vctx, int64_t rc);
+int32_t adm_host_vec_consume_pending_bind(int64_t slot_tok, int64_t inc_id,
+                                          const void *meta_ptr, int64_t meta_len);
 
 #ifdef __cplusplus
 }

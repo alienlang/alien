@@ -163,7 +163,7 @@
                          ((res/Err _) nil)
                          ((res/Ok s-rec)
                           (and (fx= (vc/vec-sidecar-live-count s-rec) 49)
-                               (null (vc/vec-sidecar-get s-rec 105))
+                               (match (vc/vec-sidecar-get s-rec 105) ((res/Ok v) (null v)) ((res/Err _) nil))
                                (match (vc/vec-search s2 q 10 64 nil nil)
                                  ((res/Ok h1)
                                   (match (vc/vec-search s-rec q 10 64 nil nil)
