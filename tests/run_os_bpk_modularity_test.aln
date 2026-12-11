@@ -249,6 +249,8 @@
       "os_keystore_be"))
     ("examples/alien_os/bpk_wasm.aln" 500
      ("result" "os_sys" "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_init"))
+    ("examples/alien_os/bpk_opfs_wasm.aln" 150
+     ("result" "os_wasm_opfs_env"))
     ("tools/scripts/alien-pkg.aln" 2400
      ("str" "sh" "result" "crypto" "crypto_mldsa" "os_access_profiles" "os_access_cert"
       "os_boot_access" "os_boot_codec" "os_boot_blob" "os_boot_sig" "os_boot_policy"
@@ -1009,7 +1011,8 @@
 (def- bpk-owned-path-p ((p str)) -> bool
   (any-pat-p p (list "lib/os_boot_*" "lib/os_keystore*" "lib/os_init*" "lib/os_pkg_install.aln"
                      "lib/os_wasm_opfs_env.aln" "examples/alien_os/boot_stage1/*"
-                     "examples/alien_os/bpk_wasm.aln" "tests/os_bpk_tpm_sim.c" "tests/run_os_boot_*" "tests/run_os_bpk_*"
+                     "examples/alien_os/bpk_wasm.aln" "examples/alien_os/bpk_opfs_wasm.aln"
+                     "tests/os_bpk_tpm_sim.c" "tests/run_os_boot_*" "tests/run_os_bpk_*"
                      "tests/run_os_vboot_*" "tests/run_os_keystore*" "tests/run_os_stage1_*" "tests/run_os_init_*"
                      "bench/alien_os/bpk_*" "bench/alien_os/run_bpk_bench.aln" "bench/verify/os/OsBoot*"
                      "bench/verify/os/OsKeystoreSafety.lean" "bench/verify/os/OsInitSafety.lean"
