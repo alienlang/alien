@@ -122,7 +122,7 @@ static inline void ampk_cpu_pause(void) {
 
 static inline uint64_t pool_now_ns(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0) return 0u;
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
@@ -393,14 +393,15 @@ static int worker_fenv_trampoline(void *arg) {
     return pool_exec_chunks(c->pool, c->tid);
 }
 
-/* Return 1 when spin budget is exhausted (checks CLOCK_MONOTONIC only every 1024 spins after fast phase). */
+/* Return 1 when spin budget is exhausted (checks CLOCK_MONOTONIC every 1024 spins after fast phase; breaks immediately if clock fails). */
 static inline int pool_spin_expired(const ampk_pool *p, uint32_t spins, uint64_t *t0) {
     if (spins < p->fast_spins) return 0;
     if (p->spin_budget_ns == 0u || spins >= AMPK_POOL_MAX_TIME_SPINS) return 1;
     if ((spins & 1023u) == 0u) {
         uint64_t now = pool_now_ns();
+        if (now == 0u) return 1;
         if (*t0 == 0u) *t0 = now;
-        else if (now == 0u || now - *t0 >= p->spin_budget_ns) return 1;
+        else if (now < *t0 || now - *t0 >= p->spin_budget_ns) return 1;
     }
     return 0;
 }
