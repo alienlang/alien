@@ -41,6 +41,11 @@
 (import raster :as r)
 (import json :as json)
 (import browser.verify_sec :as vs)
+(import browser.verify_sec_v18 :as vs18)
+(import browser.web_v18_paint :as p18)
+(import browser.web_v18 :as w18)
+(import browser.web_v18_bidi :as bd18)
+(import browser.js_es6_desugar :as es6)
 (import browser.limits :as lim)
 (import browser.sec_url :as u)
 (import browser.aml_ast :as ast)
@@ -2070,6 +2075,85 @@
                     (and (fx>= c1 100) (fx<= c1 600) (fx= c2 (w17/CSS-MATH-NONE)) (w17/viewportdesc-ok vd))))))))
       (if ok (fuzz-v17-loop (fx+ i 1) n s3) (cons (fx+ 22000000 (fx+ i 1)) s3)))))
 
+;; V18 5,000,000-trial adversarial fuzz loop across #82..#90, Tile Cache reach/scroll-shift,
+;; CSS V18 floor border-radius/clip-stack/gradients, BiDi depth/scope-floor/chrome-strip, and ES6 desugar.
+(def- fuzz-v18-loop ((i i64) (n i64) (seed i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 seed)
+    (let* ((s1 (lcg-next seed)) (s2 (lcg-next s1)) (s3 (lcg-next s2))
+           (k (fxand i 7))
+           (ok
+             (cond
+               ((fx= k 0)
+                ;; #82 WebAuthn V18: uv-req=1 with auth-uv=0 OR is-agent=1 MUST return 0!
+                (let* ((uvr (fxand s1 1)) (auv (fxand s2 1)) (ag (fxand s3 1))
+                       (top (fxand (fxshr s1 1) 1)) (https (fxand (fxshr s2 1) 1))
+                       (cdom (if (fx= (fxand s3 2) 0) 19 5))
+                       (r (vs18/sec-webauthn-v18-ok top 1 https 1 1 1 1 1 1 1 1 1 1 0 1 1 1 1 1 1 1 1 auv uvr ag uvr uvr uvr uvr cdom cdom 32 1)))
+                  (if (or (fx= top 0) (fx= https 0) (and (fx= uvr 1) (or (fx= auv 0) (fx= ag 1) (not (fx= cdom 19)))))
+                    (fx= r 0) (or (fx= r 0) (fx= r 1)))))
+               ((fx= k 1)
+                ;; #85 CSS V18 floor border-radius normalizer: normalized sums NEVER exceed box dims!
+                (let* ((bw (fxand s1 511)) (bh (fxand s2 511))
+                       (tl (fxand s3 511)) (tr (fxand (fxshr s1 9) 511))
+                       (br (fxand (fxshr s2 9) 511)) (bl (fxand (fxshr s3 9) 511))
+                       (rr (w18/v18-norm-radii 0 0 bw bh tl tr br bl)))
+                  (and (fx<= (fx+ (w18/rrectv18-tl rr) (w18/rrectv18-tr rr)) bw)
+                       (fx<= (fx+ (w18/rrectv18-bl rr) (w18/rrectv18-br rr)) bw)
+                       (fx<= (fx+ (w18/rrectv18-tl rr) (w18/rrectv18-bl rr)) bh)
+                       (fx<= (fx+ (w18/rrectv18-tr rr) (w18/rrectv18-br rr)) bh))))
+               ((fx= k 2)
+                ;; #89 Perf Wave 12 DPR-scaled composed reach: > 96 px MUST return -1!
+                (let* ((bl (fxand s1 63)) (sp (fxand s2 31)) (ox (fxand s3 31))
+                       (dq (fx+ 16 (fxand s1 48)))
+                       (r (p18/v18-composed-reach bl sp ox 0 dq)))
+                  (and (fx>= r -1) (fx<= r 96))))
+               ((fx= k 3)
+                ;; #89 Integral-row scroll-shift planner: overlay or non-integral shift MUST reject reuse!
+                (let* ((ov (fx= (fxand s1 1) 1)) (bgf (fx= (fxand s2 1) 1))
+                       (osy (fxand s1 1023)) (nsy (fxand s2 1023)) (dq (fx+ 16 (fxand s3 16)))
+                       (bh (fx+ 64 (fxand (fxshr s1 4) 1023)))
+                       (sp (p18/v18-scroll-shift-plan t ov bgf 0 osy nsy dq bh)))
+                  (if (or ov bgf (not (fx= (fxand (fx* (fx- nsy osy) dq) 15) 0)) (fx= osy nsy))
+                    (not (p18/scrollplanv18-reuse sp))
+                    t)))
+               ((fx= k 4)
+                ;; Real BiDi V18 parser + L2 run reorder + chrome Bidi_Control strip fuzzing
+                (let* ((sel (fxand s1 3))
+                       (txt (cond ((fx= sel 0) "abc 123 def")
+                                  ((fx= sel 1) "pay\xE2\x80\xAEcom\xE2\x80\xAC")
+                                  ((fx= sel 2) "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D 2026")
+                                  (t "\xE2\x81\xA6rtl\xE2\x81\xA9")))
+                       (lvs (bd18/v18-bidi-resolve-levels txt (fx= (fxand s2 1) 1)))
+                       (runs (bd18/v18-bidi-reorder-runs lvs))
+                       (stripped (bd18/v18-strip-chrome-bidi txt)))
+                  (and (fx<= (len lvs) 16384) (fx>= (len runs) 1) (fx<= (len stripped) (len txt)))))
+               ((fx= k 5)
+                ;; Real ES6 desugarer + CSS gradient/shadow parser fuzzing (comments, templates, arrows, gradients)
+                (let* ((sel (fxand s1 3))
+                       (src (cond ((fx= sel 0) "const f = (a,b) => a+b; // don't break")
+                                  ((fx= sel 1) "var s = `k=${1+2}\\n`;")
+                                  ((fx= sel 2) "for (const x of [1,2]) { console.log(x); }")
+                                  (t "/* `comment` */ var z = x => x * 2;")))
+                       (dr (es6/v18-es6-desugar src))
+                       (gr (w18/v18-parse-gradient "linear-gradient(135deg, #ff0000, #0000ff)"))
+                       (sh (w18/v18-parse-box-shadows "0 4px 8px #000, inset 0 1px 2px #fff")))
+                  (and (res/ok-p dr) (not (null gr)) (fx= (len sh) 2))))
+               ((fx= k 6)
+                ;; #90 Atomic animation & PresentedFrame + exact zero-shift Q16 rrect hit invariance
+                (let* ((pf (fxand s1 1023)) (fid (fxand s2 1023)) (bl (fxand s3 1))
+                       (r (vs18/sec-anim-present-v18-ok pf fid 100 116 1 1 1 1 1 0 1 1 1 1 1 bl 1 1 1 1 0 1 1 0 0 0 0 1))
+                       (rr (w18/v18-norm-radii 0 0 100 100 24 24 24 24))
+                       (hit-c (w18/v18-point-in-rrect-q16? rr (fxshl 50 16) (fxshl 50 16)))
+                       (hit-o (w18/v18-point-in-rrect-q16? rr (fxshl 1 16) (fxshl 1 16))))
+                  (and hit-c (not hit-o) (if (or (fx<= fid pf) (fx= bl 0)) (fx= r 0) (fx= r 1)))))
+               (t
+                ;; #85 Ancestor clip-stack depth 9+ MUST clip out fail-closed
+                (let* ((d (fxand s1 15)) (co (fxand s2 1))
+                       (r (vs18/sec-css-v18-fx-ok 2 10 0 5 0 100 50 0 1 4 1 12 0 100 100 10 10 10 10 d 0 co 255 1 1 100 100 1 100)))
+                  (if (and (fx> d 8) (fx= co 0)) (fx= r 0) (or (fx= r 0) (fx= r 1))))))))
+      (if ok (fuzz-v18-loop (fx+ i 1) n s3) (cons (fx+ 15000000 i) s3)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -2148,11 +2232,12 @@
          (p19 (if (= (car p18) 0) (fuzz-v14-loop 0 500000 (cdr p18) seed-opfs seed-opfs2) p18))
          (p20 (if (= (car p19) 0) (fuzz-v15-loop 0 2000000 (cdr p19)) p19))
          (p21 (if (= (car p20) 0) (fuzz-v16-loop 0 2000000 (cdr p20)) p20))
-         (p22 (if (= (car p21) 0) (fuzz-v17-loop 0 3000000 (cdr p21)) p21)))
-    (if (= (car p22) 0)
+         (p22 (if (= (car p21) 0) (fuzz-v17-loop 0 3000000 (cdr p21)) p21))
+         (p23 (if (= (car p22) 0) (fuzz-v18-loop 0 5000000 (cdr p22)) p22)))
+    (if (= (car p23) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 15000000/15000000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15 + 2000k v16 + 3000k v17, seed="
+        (print (cat "[PASS] test_browser_fuzz: 20000000/20000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15 + 2000k v16 + 3000k v17 + 5000k v18, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p22)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p23)) " (seed=" (str seed) ")")))))

@@ -1,0 +1,115 @@
+;;; examples/alien_browser/browser_wasm_imgdec.aln -- Dedicated 64 MiB Image/SVG/GIF/WebP Decode Sandbox
+;;; Compiled with hard 64 MiB linear-memory ceiling (`--wasm-max-pages 1024 --wasm-no-eh --wasm-strip`)
+;;; and 0 Wasm imports so untrusted image/SVG/animated-GIF payloads execute in an isolated stateless sandbox
+;;; completely separate from cold `alien_browser_web.wasm`, `alien_browser_js.wasm`, and `alien_browser_media.wasm`.
+;;; Build: build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call \
+;;;          --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln \
+;;;          --out-obj alien_browser_imgdec.wasm
+
+(import result :as res)
+(import gif :as gif)
+(import browser.limits :as lim)
+(import browser.paint :as pt)
+(import browser.web_media :as wm)
+(import browser.web_media_core :as wmc)
+
+;; Hard 16 MiB untrusted image input cap inside the 64 MiB sandbox.
+(def- max-img-bytes () -> i64 16777216)
+
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+(def- pack-bitmap-rgba ((bm pt/BitmapAsset)) -> str
+  (let* ((bw (pt/bitmapasset-w bm))
+         (bh (pt/bitmapasset-h bm))
+         (rgba (pt/bitmapasset-rgba bm))
+         (need (fxshl (fx* bw bh) 2))
+         ((s0 !strbuf) (strbuf-new 8))
+         ((s1 !strbuf) (strbuf-push-byte! s0 (fxand bw 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr bw 8) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr bw 16) 255)))
+         ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr bw 24) 255)))
+         ((s5 !strbuf) (strbuf-push-byte! s4 (fxand bh 255)))
+         ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr bh 8) 255)))
+         ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr bh 16) 255)))
+         ((s8 !strbuf) (strbuf-push-byte! s7 (fxand (fxshr bh 24) 255))))
+    (cat (strbuf-to-str s8) (bytes-from-tvec rgba 0 need))))
+
+;; Sandbox status JSON reporting exact 64 MiB max_pages=1024 and no_eh=true confinement.
+(def browser-imgdec-status-json ((out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (fx< out-cap 0)
+    -1
+    (write-out "{\"ok\":true,\"version\":\"18.0\",\"sandbox\":\"imgdec-64m\",\"max_pages\":1024,\"max_bytes\":67108864,\"no_eh\":true,\"codecs\":[\"png\",\"jpeg\",\"gif\",\"webp\",\"bmp\",\"svg\"]}"
+               out-buf out-cap)))
+
+;; Decode PNG/JPEG/GIF/WebP/BMP/SVG bytes into packed `[w:u32-le][h:u32-le][rgba...]`.
+;; Enforces `max-dim <= 2048` (`<= 16 MiB` RGBA) so decode + packed output always fit inside the 64 MiB sandbox cleanly.
+(def browser-imgdec-decode-image-rgba ((in-ptr any) (in-len i64) (max-dim i64)
+                                       (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 1) (fx> in-len (max-img-bytes)) (fx< max-dim 1) (fx> max-dim 2048)
+         (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (match (wm/web-decode-image-packed (ffi-read-str in-ptr in-len) max-dim (lim/browser-default-limits))
+         ((res/Err _) -1)
+         ((res/Ok packed) (write-out packed out-ptr out-cap)))))))
+
+;; Decode `data:image/*` URI (<= 256 KiB, unified with `WEB-INLINE-DATA-URI-CAP`) into packed RGBA.
+(def browser-imgdec-decode-data-uri-rgba ((uri-ptr any) (uri-len i64)
+                                          (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< uri-len 11) (fx> uri-len 262144) (fx< out-cap 0) (ffi-ptr-null? uri-ptr)) -1)
+    (t
+     (with-arena
+       (match (wm/web-decode-data-uri-image (ffi-read-str uri-ptr uri-len) (lim/browser-default-limits))
+         ((res/Err _) -1)
+         ((res/Ok bm) (write-out (pack-bitmap-rgba bm) out-ptr out-cap)))))))
+
+;; Extract inline `data:image/*` and serialized `<svg>` items from raw HTML using the canonical
+;; serializer-independent `(dom_tree_rev, nid)` enumerator (moved off cold `alien_browser_web.wasm`).
+(def browser-imgdec-inline-media-json ((html-ptr any) (html-len i64) (max-items i64)
+                                       (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< html-len 0) (fx> html-len 2097152) (fx< out-cap 0)
+         (and (fx> html-len 0) (ffi-ptr-null? html-ptr))) -1)
+    ((fx= html-len 0) (write-out "[]" out-ptr out-cap))
+    (t
+     (with-arena
+       (let ((cap (cond ((fx< max-items 1) 1) ((fx> max-items 64) 64) (t max-items))))
+         (write-out (wmc/web-h5-inline-media-json (ffi-read-str html-ptr html-len) cap) out-ptr out-cap))))))
+
+;; Inspect bounded animated GIF frame stream metadata (width, height, frame count; caps <= 16 MiB).
+(def browser-imgdec-gif-info-json ((in-ptr any) (in-len i64) (out-ptr any) (out-cap i64)) -> i64 !ffi
+  (cond
+    ((or (fx< in-len 14) (fx> in-len (max-img-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr)) -1)
+    (t
+     (with-arena
+       (let ((raw (ffi-read-str in-ptr in-len)))
+         (match (gif/gif-decode-frames raw)
+           ((res/Err _) (write-out "{\"ok\":false,\"error\":\"invalid gif\"}" out-ptr out-cap))
+           ((res/Ok g)
+            (let* ((fs (gif/gifanimation-frames g))
+                   (nf (len fs))
+                   (w (if (fx> nf 0) (gif/gifframe-width (at fs 0)) 0))
+                   (h (if (fx> nf 0) (gif/gifframe-height (at fs 0)) 0)))
+              (write-out (cat "{\"ok\":true,\"width\":" (str w) ",\"height\":" (str h)
+                              ",\"frames\":" (str nf) "}") out-ptr out-cap)))))))))
+
+(export-c "browser_imgdec_status_json" browser-imgdec-status-json
+  ((out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_imgdec_decode_image_rgba" browser-imgdec-decode-image-rgba
+  ((in-ptr c-ptr) (in-len i64) (max-dim i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_imgdec_decode_data_uri_rgba" browser-imgdec-decode-data-uri-rgba
+  ((uri-ptr c-ptr) (uri-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_imgdec_inline_media_json" browser-imgdec-inline-media-json
+  ((html-ptr c-ptr) (html-len i64) (max-items i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
+
+(export-c "browser_imgdec_gif_info_json" browser-imgdec-gif-info-json
+  ((in-ptr c-ptr) (in-len i64) (out-ptr c-ptr) (out-cap i64)) -> i64)
