@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 207 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -15,10 +15,10 @@ def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float);
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
     return True if (type(a) is int and type(b) is int and a == b) else None
-def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
-    if a is b: return True
+def al_equal(a, b):  # equal: structural (bool != int, int != float, NaN != NaN, type-exact dict keys); returns True or None
     if (a is None or a is False) and (b is None or b is False): return True
     if type(a) is not type(b): return None
+    if type(a) is float: return True if a == b else None
     if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None
     if isinstance(a, dict):
         if len(a) != len(b): return None
@@ -28,12 +28,12 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
             if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
-    return True if a == b else None
+    return True if (a is b or a == b) else None
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
-def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
-    return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_len(v):  # len: nil -> 0, strings are byte strings (UTF-8 length), vectors/lists by element count
+    return 0 if v is None else (len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v))
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
@@ -718,10 +718,7 @@ def xa_air_opt_gvn_filter_keys(keys, src, acc):
         )
         return xa_air_opt_gvn_filter_keys(tail(keys), src, (xa_air_opt_pmap_put(acc, k, ent) if al_truthy(keep) else acc))
 
-# Replaces the full `pmap-empty` wipe on a GVN memory/call barrier: pure SSA keys that cannot change
-# (`val`/`b1` `h.*` arithmetic, `l.eq`, `l.ne`, `l.ult`, `l.gt`, `l.ge`, `l.fix.word`, `l.load.imm`)
-# survive across `l.store`, `call.rt`, `call.dir` because the SSA values themselves are immutable.
-# Memory loads (`l.load`, `l.loadx`, `l.tc.load`) and raw-scalar entries are dropped (R1).
+# Replaces the full wipe on a call/safepoint GVN barrier: keeps call-safe pure `val`/`b1` keys (R1-safe).
 def xa_air_opt_gvn_filter_pure(pm):
     if al_num_eq(al_len(pm[0]), 0):
         return pm
@@ -893,7 +890,9 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
         key = (None if (al_truthy(cold) and al_truthy(xa_air_opt_gvn_arith_key_p(key0))) else key0)
         sub_chg = (chg if al_truthy(chg) else al_bool((not al_eq(orig, ins))))
         if (key is None):
-            next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_equal(op, "h.arena.exit") else (xa_air_opt_gvn_filter_pure(av) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av)))
+            next = (av if (not al_truthy(av_nonempty)) else (xa_air_opt_gvn_av_empty() if al_equal(op, "h.arena.exit") else (xa_air_opt_gvn_filter_store(av, op, xa_air_inst_args(ins), valtbl) if ((not al_truthy(hi)) and
+                (attrs is None) and
+                (al_equal(op, "l.store") or al_equal(op, "l.storex"))) else (xa_air_opt_gvn_filter_pure(av) if al_truthy(xa_air_opt_gvn_barrier_p(op, attrs)) else av))))
             nacc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
             return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, next, cold, subst, tests, nacc, sub_chg, hi, valtbl, vctx1)
         else:
@@ -3843,9 +3842,9 @@ def xa_air_opt_l_kind_guard_fold(fn):
 # straight-line bounds-check window coalescing (xa-air-opt-bw-fn), writable-flag threading between chained in-place
 # FBIP updates (xa-air-opt-pwf-fn) and back-edge identity trampoline collapse (xa-air-opt-lv-id-tramp-fn, final CFG);
 # W13-C first drops stale peer facts (xa-air-wproof-peer-drop) and last revalidates (or demotes) `wproof` sites.
-def xa_air_opt_l_fn(fn0):
-    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0))))))
-    f1 = xa_air_opt_licm_fn(f0)
+def xa_air_opt_l_fn_pre(fn0):
+    f0 = xa_air_opt_l_fminmax_fn(xa_air_opt_l_str_bypass_fn(xa_air_opt_l_unswitch_fn(xa_air_opt_licm_sink_fn(xa_air_opt_l_bswap_fn(xa_air_opt_l_fn_core(xa_air_wproof_peer_drop(fn0)))))))
+    f1 = xa_air_opt_licm_fn(xa_air_opt_licm_vsum_fn(f0))
     caps1 = xa_air_fn_caps(f1)
     f2 = (
         xa_air_opt_l_fn_core(f1)
@@ -3855,7 +3854,10 @@ def xa_air_opt_l_fn(fn0):
             (not al_num_eq(al_len(xa_air_fn_blocks(f1)), al_len(xa_air_fn_blocks(f0)))))
         else f1
     )
-    return xa_air_wproof_l_check(xa_air_opt_lv_id_tramp_fn(xa_air_opt_pwf_fn(xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2))))))))
+    return xa_air_opt_l_cse_imm64_fn(xa_air_opt_l_hoist_imm64_fn(xa_air_opt_bw_fn(xa_air_opt_loop_fn(xa_air_opt_l_unroll_scan_fn(f2)))))
+
+def xa_air_opt_l_fn(fn0):
+    return xa_air_opt_l_fn_post(xa_air_opt_l_fn_pre(fn0))
 
 # The AIR-L cleanup pipeline of xa-air-opt-l-fn without loop-invariant code motion; exact f64 constant folding and
 # strength reduction (xa-air-opt-kb-f64-fn) and the known-bits pass (xa-air-opt-kb-fn) run first, so strength
@@ -4004,7 +4006,10 @@ def xa_air_opt_l_mod(lmod):
         return xa_air_err("xa-air-opt-l-mod: expected air-mod record")
     else:
         fns0 = xa_air_opt_kd_mod_pass(xa_air_mod_funcs(lmod), xa_air_mod_data(lmod))
-        fns1 = xa_air_opt_par_l_fns(fns0)
+        fns1 = xa_air_ptw_post_fns(
+            xa_air_ptw_mod_pass_safe(xa_air_opt_l_fns_pre_loop(fns0, None), xa_air_mod_data(lmod)),
+            None
+        )
         priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged")
         fns = xa_air_l_fix_effects_opts(fns1, priv_p)
         return xa_air_ok(xa_air_mk_mod(xa_air_mod_name(lmod), xa_air_mod_data(lmod), fns, xa_air_mod_attrs(lmod)))
