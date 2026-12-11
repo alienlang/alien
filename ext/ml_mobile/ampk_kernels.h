@@ -27,7 +27,7 @@ typedef float (*ampk_dot_qa8_fn)(const uint8_t *w, const uint8_t *a, size_t nb);
 /* Layout-1 (R=4, C=Bq) 4-row group dot product of Q8_0 or XOR-0x88 Q4_0 with nb A8_32 blocks. */
 typedef void (*ampk_dot_qa8_l1_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
 
-/* Multi-token Layout-1 (R=4) 4-row group x m-token dot product of Q8_0 with nb A8_32 blocks.
+/* Multi-token Layout-1 (R=4) 4-row group x m-token dot product of Q8_0 or XOR-0x88 Q4_0 with nb A8_32 blocks.
  * out[t * 4 + l] receives row l for token t (0 <= t < m, 0 <= l < 4). */
 typedef void (*ampk_dot_qa8_l1_mt_fn)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                       size_t m, size_t nb, float *out);
@@ -55,6 +55,8 @@ void ampk_dot_q8_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const u
 void ampk_dot_q8_0_l1_mt_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                       size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l1_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_mt_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                      size_t m, size_t nb, float *out);
 void ampk_dot_q8_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                    size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l2_a8_32_scalar(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
@@ -79,6 +81,7 @@ typedef struct {
     ampk_dot_qa8_l1_fn dot_q8_0_l1;
     ampk_dot_qa8_l1_mt_fn dot_q8_0_l1_mt;
     ampk_dot_qa8_l1_fn dot_q4_0_l1;
+    ampk_dot_qa8_l1_mt_fn dot_q4_0_l1_mt;
     ampk_dot_qa8_l2_fn dot_q8_0_l2;
     ampk_dot_qa8_l2_fn dot_q4_0_l2;
     ampk_dot_qa8_fn dot_q4_k;
@@ -104,6 +107,8 @@ void ampk_dot_q8_0_l1_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uin
 void ampk_dot_q8_0_l1_mt_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                     size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l1_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_mt_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                    size_t m, size_t nb, float *out);
 void ampk_dot_q8_0_l2_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                  size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l2_a8_32_neon(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
@@ -124,6 +129,8 @@ void ampk_dot_q8_0_l1_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const 
 void ampk_dot_q8_0_l1_mt_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                        size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l1_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_mt_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                       size_t m, size_t nb, float *out);
 void ampk_dot_q8_0_l2_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                     size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l2_a8_32_dotprod(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
@@ -154,6 +161,8 @@ void ampk_dot_q8_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uin
 void ampk_dot_q8_0_l1_mt_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                     size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_mt_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                    size_t m, size_t nb, float *out);
 void ampk_dot_q8_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                  size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l2_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
@@ -174,6 +183,8 @@ extern const ampk_tier ampk_tier_wasm_relaxed;
 float ampk_dot_q4_0_a8_32_wasm_relaxed(const uint8_t *w, const uint8_t *a, size_t nb);
 void ampk_dot_q4_0_l1_a8_32_wasm_relaxed(const uint8_t *wq, const uint8_t *ws, const uint8_t *a,
                                          size_t nb, float out[4]);
+void ampk_dot_q4_0_l1_mt_a8_32_wasm_relaxed(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
+                                            size_t m, size_t nb, float *out);
 void ampk_dot_q4_0_l2_a8_32_wasm_relaxed(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs,
                                          size_t m, size_t nb, float *out);
 float ampk_dot_q4_k_a8_256_wasm_relaxed(const uint8_t *w, const uint8_t *a, size_t nb);
