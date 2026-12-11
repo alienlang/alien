@@ -523,6 +523,8 @@
       (cond
         ((not (fx= nnz (len row-ids)))
          (error "emb-cache-resolve-batch: table-ids and row-ids length mismatch"))
+        ((fx> nnz 16777216)
+         (error "emb-cache-resolve-batch: nnz exceeds 16777216 batch deduplication ceiling"))
         ((fx= nnz 0)
          (make-embbatchresult st (i32-vec-make 0 0)
                               (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0)
@@ -722,7 +724,8 @@
     (let ((m (len slots)))
       (cond
         ((or (fx<= cache-slots 0) (fx> cache-slots 16777216)
-             (fx<= dim 0) (fx> dim 65536) (fx> m 17592186044415)
+             (fx<= dim 0) (fx> dim 65536) (fx> m 16777216)
+             (fx> m (fx/ 33554432 dim))
              (not (fx= (len grads) (fx* m dim))))
          (error "emb-cache-dedup-grads: invalid cache-slots, dim, or grads length"))
         ((fx= m 0) (cons (i32-vec-make 0 0) (f32-vec-make 0 0.0)))
@@ -889,6 +892,15 @@
   (def- add-key-set ((ks (list str)) (acc (map str i64))) -> (map str i64)
     (if (null ks) acc (add-key-set (cdr ks) (put acc (car ks) 1))))
 
+  ;; True when every lane of f32-vec v is finite (and >= 0.0 when nonneg-p is true).
+  (def- f32v-valid-p ((v f32-vec) (i i64) (n i64) (nonneg-p bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((x (at v i)))
+        (if (and (f64= (f64- x x) 0.0) (or (not nonneg-p) (not (f64< x 0.0))))
+          (f32v-valid-p v (fx+ i 1) n nonneg-p)
+          nil))))
+
   ;; Encodes a flushed BackingStore (weights + opt_state) into a .safetensors v1 image (64 MiB shard cap).
   (def emb-cache-safetensors-encode ((bs BackingStore) (cache-slots i64)) -> (pair sym any)
     (if (or (fx< cache-slots 4) (fx> cache-slots 16777216) (not (fx= (fxand cache-slots 3) 0)))
@@ -897,20 +909,28 @@
                                 (add-key-set (map-keys (backingstore-rows bs)) (map))))
              (ks (map-keys kset))
              (n (length ks))
-             (d (backingstore-dim bs))
-             (col (collect-st-rows! bs ks d 0 nil nil
-                                    (f32-vec-make (fx* n d) 0.0)
-                                    (f32-vec-make (fx* n d) 0.0)))
-             (tlist (car col)) (rlist (at col 1)) (fw (at col 2)) (fo (at col 3))
-             (entries (list (rm/make-stentry "opt_state" "F32" (list n d) (rm/st-pack-f32v fo))
-                            (rm/make-stentry "row_ids" "I64" (list n) (rm/st-pack-i64-list rlist))
-                            (rm/make-stentry "table_ids" "I64" (list n) (rm/st-pack-i64-list tlist))
-                            (rm/make-stentry "weights" "F32" (list n d) (rm/st-pack-f32v fw))))
-             (meta (put (put (put (put (map) "format" "alien_emb_cache_v1")
-                                  "num_tables" (str (backingstore-num-tables bs)))
-                             "dim" (str d))
-                        "cache_slots" (str cache-slots))))
-        (rm/st-encode entries meta))))
+             (d (backingstore-dim bs)))
+        (if (fx> n (fx/ 33554432 d))
+          (cons 'err "emb-cache-safetensors-encode: row_count * dim exceeds 33554432 packed-vector limit")
+          (let* ((col (collect-st-rows! bs ks d 0 nil nil
+                                        (f32-vec-make (fx* n d) 0.0)
+                                        (f32-vec-make (fx* n d) 0.0)))
+                 (tlist (car col)) (rlist (at col 1)) (fw (at col 2)) (fo (at col 3)))
+            (cond
+              ((not (f32v-valid-p fw 0 (len fw) nil))
+               (cons 'err "emb-cache-safetensors-encode: non-finite (NaN/Inf) weight in BackingStore"))
+              ((not (f32v-valid-p fo 0 (len fo) t))
+               (cons 'err "emb-cache-safetensors-encode: negative or non-finite opt_state in BackingStore"))
+              (t
+               (let ((entries (list (rm/make-stentry "opt_state" "F32" (list n d) (rm/st-pack-f32v fo))
+                                    (rm/make-stentry "row_ids" "I64" (list n) (rm/st-pack-i64-list rlist))
+                                    (rm/make-stentry "table_ids" "I64" (list n) (rm/st-pack-i64-list tlist))
+                                    (rm/make-stentry "weights" "F32" (list n d) (rm/st-pack-f32v fw))))
+                     (meta (put (put (put (put (map) "format" "alien_emb_cache_v1")
+                                          "num_tables" (str (backingstore-num-tables bs)))
+                                     "dim" (str d))
+                                "cache_slots" (str cache-slots))))
+                 (rm/st-encode entries meta)))))))))
 
   ;; Pure non-throwing parser for non-negative decimal integers (<= 18 digits); returns -1 if invalid.
   (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -996,6 +1016,10 @@
                        (not (fx= (len (cdr rw)) (fx* n d)))
                        (and has-opt (not (fx= (len (cdr ro)) (fx* n d)))))
                    (cons 'err "emb-cache-safetensors-decode: unpacked payload length mismatch"))
+                  ((not (f32v-valid-p (cdr rw) 0 (len (cdr rw)) nil))
+                   (cons 'err "emb-cache-safetensors-decode: non-finite (NaN/Inf) weight"))
+                  ((and has-opt (not (f32v-valid-p (cdr ro) 0 (len (cdr ro)) t)))
+                   (cons 'err "emb-cache-safetensors-decode: negative or non-finite opt_state"))
                   (t (rebuild-bs-checked (cdr rt) (cdr rr) (cdr rw) has-opt (cdr ro)
                                          0 nt d (map) (backing-store-init nt d))))))))))))
 

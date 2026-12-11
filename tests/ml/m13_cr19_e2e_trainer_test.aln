@@ -269,7 +269,13 @@
                      (equal (rm/stfile-keys zsf) (list "a_empty" "b_one" "c_empty" "d_two" "e_empty"))))
          (zmid-hdr "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"z\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[2,2]}}")
          (_f13 (check "reject zero-element tensor inside non-empty span"
-                      (eq (car (rm/st-decode (cat (bytes-u32 (len zmid-hdr)) (bytes-u32 0) zmid-hdr "0123"))) 'err))))
+                      (eq (car (rm/st-decode (cat (bytes-u32 (len zmid-hdr)) (bytes-u32 0) zmid-hdr "0123"))) 'err)))
+         (lws-hdr " {\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}")
+         (_f14 (check "reject leading whitespace before '{'"
+                      (eq (car (rm/st-decode (cat (bytes-u32 (len lws-hdr)) (bytes-u32 0) lws-hdr "0123"))) 'err)))
+         (ext-hdr "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4],\"extra\":1}}")
+         (_f15 (check "reject extra unknown field in tensor entry"
+                      (eq (car (rm/st-decode (cat (bytes-u32 (len ext-hdr)) (bytes-u32 0) ext-hdr "0123"))) 'err))))
     (print "  [OK] Pure .safetensors v1 codec (F32/BF16/F16/I64/I32 round-trip + zero-element + corruption fail-closed)")
     t))
 
