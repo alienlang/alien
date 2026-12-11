@@ -15,7 +15,7 @@
 (import audio_rt.opus :as opus)
 
 ;; Convert little-endian i16 bytes in u8-vec into normalized f64-vec in [-1, 1].
-(def- i16-bytes->f64-loop ((raw u8-vec) (i i64) (n i64) (dst f64-vec)) -> f64-vec
+(def- i16-bytes->f64-loop ((raw u8-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
   (if (fx>= i n)
     dst
     (let* ((lo (at raw (fx* i 2)))
@@ -25,7 +25,7 @@
            (v (f64/ (f64 s) 32768.0)))
       (i16-bytes->f64-loop raw (fx+ i 1) n (f64-vec-set dst i v)))))
 
-;; Pack f64-vec samples in [-1, 1] into little-endian signed 16-bit PCM byte string.
+;; Pack f64-vec samples in [-1, 1] into little-endian signed 16-bit PCM byte string (maps NaN to 0).
 (def- f64->i16-bytes-loop ((src f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
@@ -78,12 +78,14 @@
                 ((res/Err _) -4)
                 ((res/Ok dp)
                  (let* ((out-f64 (opus/opusdecodedpacket-samples dp))
-                        (dec1 (opus/opusdecodedpacket-decoder dp))
-                        (out-bytes (f64->i16-bytes-loop out-f64 0 nsam (strbuf-new nbytes))))
-                   (progn
-                     (ffi-write-bytes out-ptr nbytes out-bytes)
-                     (ffi-state-set (vec enc1 dec1 ch))
-                     (len pkt)))))))))))))
+                        (dec1 (opus/opusdecodedpacket-decoder dp)))
+                   (if (fx< (f64-vec-len out-f64) nsam)
+                     -5
+                     (let ((out-bytes (f64->i16-bytes-loop out-f64 0 nsam (strbuf-new nbytes))))
+                       (progn
+                         (ffi-write-bytes out-ptr nbytes out-bytes)
+                         (ffi-state-set (vec enc1 dec1 ch))
+                         (len pkt)))))))))))))))
 
 (export-c "opus_audition_init" opus-audition-init ((channels i64) (bitrate-bps i64)) -> i64)
 (export-c "opus_audition_frame" opus-audition-frame ((in-ptr c-ptr) (out-ptr c-ptr) (frame-samples i64)) -> i64)
