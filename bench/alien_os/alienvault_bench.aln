@@ -70,14 +70,14 @@
        "           (op (res/ok-val (cs/gcm-siv256-slot-open dek n12 aad ct)))\n"
        "           (_w (cs/gcm-siv256-slot-key-wipe! dek)))\n"
        "      (loop-siv vmk aad pt (fx+ i 1) n (fx+ acc (byte op 0))))))\n"
-       "(def- loop-blind ((sec str) (ah str) (i i64) (n i64) (acc i64)) -> i64\n"
+       "(def- loop-blind ((sec32 str) (ah str) (i i64) (n i64) (acc i64)) -> i64\n"
        "  (if (fx>= i n) acc\n"
        "    (let* ((eid (fx+ i 1)) (nm (fx+ 1000 (fxand i 1023))) (ep (fx+ 1 (fxand i 7)))\n"
-       "           (o1 (b2i (va/os-vlt-blind-browser-ok 1 1 ep ep 3 3 4 4 1 13 13 5 5 eid eid 1 1 1 1 0 3 nm 500000 1 1 0 0 1 1 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0)))\n"
-       "           (dig (cr/sha256 (cat (bytes-byte (fxand i 255)) sec)))\n"
-       "           (o3 (b2i (va/os-vlt-publish-commit-ok 1 1 1 ep ep 3 3 1 1 0 0 0 nm 500000 13 13 5 5 6 6 eid eid 1 1 4 4 5 5 2 2 7 7 1 1 0)))\n"
-       "           (ah1 (cr/sha256 (cat ah dig))))\n"
-       "      (loop-blind sec ah1 (fx+ i 1) n (fx+ acc (fx+ (fxand o1 o3) (byte ah1 0)))))))\n"
+       "           (o1 (if (va/os-vlt-blind-browser-ok 1 1 ep ep 3 3 4 4 1 13 13 5 5 eid eid 1 1 1 1 0 3 nm 500000 1 1 0 0 1 1 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0) 1 0))\n"
+       "           (dig (sha256 (bytes-patch-u32 sec32 0 (fxor (fxand i 255) 1431655680))))\n"
+       "           (o3 (if (va/os-vlt-publish-commit-ok 1 1 1 ep ep 3 3 1 1 0 0 0 nm 500000 13 13 5 5 6 6 eid eid 1 1 4 4 5 5 2 2 7 7 1 1 0) 1 0))\n"
+       "           (ah1 (sha256 (cat ah dig))))\n"
+       "      (loop-blind sec32 ah1 (fx+ i 1) n (fx+ acc (fx+ (fxand o1 o3) (byte ah1 0)))))))\n"
        "(def- loop-pk ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession) (eid i64) (cid str)\n"
        "               (rng (fn (i64 str) (res/Result str str))) (i i64) (n i64) (acc i64)) -> i64\n"
        "  (if (fx>= i n) acc\n"
@@ -97,8 +97,8 @@
        "            (_wv (cs/gcm-siv256-slot-key-wipe! vmk)))\n"
        "       (print (cat (str dt) \" \" (str s))) 0))\n"
        "    ((equal mode \"blind\")\n"
-       "     (let* ((sec (mk-bytes 31 85 nil)) (ah (mk-bytes 32 0 nil))\n"
-       "            (_w (loop-blind sec ah 0 2000 0)) (t0 (sys-time-ns)) (s (loop-blind sec ah 0 10000 0)) (dt (fx- (sys-time-ns) t0)))\n"
+       "     (let* ((sec32 (mk-bytes 32 85 nil)) (ah (mk-bytes 32 0 nil))\n"
+       "            (_w (loop-blind sec32 ah 0 2000 0)) (t0 (sys-time-ns)) (s (loop-blind sec32 ah 0 10000 0)) (dt (fx- (sys-time-ns) t0)))\n"
        "       (print (cat (str dt) \" \" (str s))) 0))\n"
        "    ((equal mode \"passkey\")\n"
        "     (let* ((rng (lambda ((n i64) (lbl str)) -> (res/Result str str) (cr/hkdf-sha256 \"pk-bench\" lbl \"v1\" n)))\n"
@@ -250,7 +250,9 @@
          (a-a (f64 (get (get an "argon2id_19mib_ms") "p50")))
          (a-c (f64 (get (get cn "argon2id_19mib_ms") "p50")))
          (pk-a (f64 (get (get an "passkey_assert_us") "p50")))
+         (pk-c (if (has cn "passkey_assert_us") (f64 (get (get cn "passkey_assert_us") "p50")) 0.0))
          (sy-a (if (has an "v2_sync_frame_us") (f64 (get (get an "v2_sync_frame_us") "p50")) 0.0))
+         (sy-c (if (has cn "v2_sync_frame_us") (f64 (get (get cn "v2_sync_frame_us") "p50")) 0.0))
          (w-a (f64 (get wn "argon2_unlock_ms")))
          (w-siv (f64 (get wn "entry_siv_256b_us")))
          (vgz (f64/ (f64 (get fp "vaultd_wasm_gz9_bytes")) 1024.0))
@@ -262,9 +264,9 @@
          (mx-s (if (f64> s-a s-c) s-a s-c))
          (mx-b (if (f64> b-a b-c) b-a b-c))
          (mx-a (if (f64> a-a a-c) a-a a-c)))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 468\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"468\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"448\" rx=\"8\" fill=\"" card "\"/>\n"
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 488\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
+         "  <rect width=\"386\" height=\"488\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
+         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"468\" rx=\"8\" fill=\"" card "\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienKey Vault &amp; Blind Auth (p50)</text>\n"
          "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">x86-64 ABBA | vaultd " (fmt2 vgz) " KiB, UI " (fmt2 akgz) " KiB gz9</text>\n"
          ;; Row 1: All 18 Extracted Decision Roots
@@ -300,10 +302,11 @@
          "  <rect x=\"20\" y=\"335\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"335\" width=\"" (str (bar-w a-c mx-a)) "\" height=\"9\" rx=\"4\" fill=\"" ot "\"/>\n"
          ;; Footer metrics (ALL >= 13.0px for iPhone 13 358px column readability!)
-         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey Ed25519: " (fmt2 pk-a) " us | v2 Sync: " (fmt2 sy-a) " us</text>\n"
-         "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
-         "  <text x=\"20\" y=\"416\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 139 Lean thms</text>\n"
-         "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
+         "  <text x=\"20\" y=\"370\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Passkey Ed25519: " (fmt2 pk-a) " us vs OSSL " (fmt2 pk-c) " us</text>\n"
+         "  <text x=\"20\" y=\"392\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">v2 Sync Frame: " (fmt2 sy-a) " us vs OSSL " (fmt2 sy-c) " us</text>\n"
+         "  <text x=\"20\" y=\"414\" fill=\"" fg "\" font-size=\"13\" font-weight=\"600\">Wasm32: Argon2 " (fmt2 w-a) " ms | SIV " (fmt2 w-siv) " us (0 imp)</text>\n"
+         "  <text x=\"20\" y=\"438\" fill=\"" mut "\" font-size=\"13\">0 B delta: Stage1/T0/T1/Browser-Cold | 147 Lean thms</text>\n"
+         "  <text x=\"20\" y=\"460\" fill=\"" mut "\" font-size=\"13\">Lower is better | bench/alien_os/alienvault_bench.aln</text>\n"
          "</svg>\n")))
 
 (def- has-flag ((args (list str)) (f str)) -> bool
@@ -469,10 +472,10 @@
                     (s-gcm (solo-loop cbin "gcm" 500000.0 12 nil))
                     ;; blind: 10,000 iters -> us/op (ns / 10000000); exact checksum parity enforced!
                     (p-bld (abba-loop abin cbin "blind" 10000000.0 t 6 nil nil))
-                    ;; passkey: 20 durable sign_count+1 CAS commits + Ed25519 COSE -8 signatures -> us/op (ns / 20000)
-                    (s-pk (solo-loop abin "passkey" 20000.0 8 nil))
-                    ;; v2_sync: 40 end-to-end AOSVLTSYNC1 Ed25519 + per-sender GCM-SIV seal + verify + merge -> us/op (ns / 40000)
-                    (s-sy (solo-loop abin "v2_sync" 40000.0 8 nil))
+                    ;; passkey: 20 durable sign_count+1 CAS commits + Ed25519 COSE -8 signatures -> us/op (ABBA vs OpenSSL 3.5.9)
+                    (p-pk (abba-loop abin cbin "passkey" 20000.0 nil 4 nil nil))
+                    ;; v2_sync: 40 end-to-end AOSVLTSYNC1 Ed25519 + per-sender GCM-SIV seal + verify + merge -> us/op (ABBA vs OpenSSL 3.5.9)
+                    (p-sy (abba-loop abin cbin "v2_sync" 40000.0 nil 4 nil nil))
                     ;; argon2: 19,456 KiB, t=2, p=1 -> ms/op (ns / 1000000); exact byte-0 parity enforced!
                     (p-a2 (abba-loop abin cbin "argon2" 1000000.0 t 3 nil nil))
                     ;; Wasm32 Node v24 verified unlock + 256 B GCM-SIV
@@ -484,20 +487,22 @@
                     (ak-gz (if ak-ok (gzip9-size akwasm) 13521))
                     (res-obj
                       (map "schema" "alien-os-vault-bench-v2"
-                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 6 Argon2id; honest n/min/p50/max), exact checksum parity, RFC 8452 KAT + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256 (reused EVP_MD_CTX); C11 -O3 -march=native + " ossl-ver)
+                           "methodology" (cat "Pure-Alien zero-Python true interleaved ABBA paired rounds (12 samples fast / 8 Passkey+Sync / 6 Argon2id; honest n/min/p50/max), exact checksum parity, RFC 8452 KAT + reused EVP_KDF_CTX HKDF-Expand-Only + prefetched EVP_MD SHA256 (reused EVP_MD_CTX); C11 -O3 -march=native + " ossl-ver)
                            "openssl_version" ossl-ver
                            "alien_native_x64"
                              (map "roots18_ns" (stats-map (car p-r18))
                                   "entry_siv_256b_us" (stats-map (car p-siv))
                                   "blind_cut_us" (stats-map (car p-bld))
-                                  "passkey_assert_us" (stats-map s-pk)
-                                  "v2_sync_frame_us" (stats-map s-sy)
+                                  "passkey_assert_us" (stats-map (car p-pk))
+                                  "v2_sync_frame_us" (stats-map (car p-sy))
                                   "argon2id_19mib_ms" (stats-map (car p-a2)))
                            "c11_o3_openssl35"
                              (map "roots18_ns" (stats-map (cdr p-r18))
                                   "entry_siv_256b_us" (stats-map (cdr p-siv))
                                   "entry_gcm_256b_ref_us" (stats-map s-gcm)
                                   "blind_cut_us" (stats-map (cdr p-bld))
+                                  "passkey_assert_us" (stats-map (cdr p-pk))
+                                  "v2_sync_frame_us" (stats-map (cdr p-sy))
                                   "argon2id_19mib_ms" (stats-map (cdr p-a2)))
                            "alien_wasm32_node24" w-res
                            "footprint"

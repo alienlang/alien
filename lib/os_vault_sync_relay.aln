@@ -35,18 +35,10 @@
 
   (def vlt-relay-empty () -> VaultDumbRelay (make-vaultdumbrelay nil 0))
 
-  (def- u32-le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))))
-
-  (def- u64-le ((v i64)) -> str (cat (u32-le (fxand v 4294967295)) (u32-le (fxshr v 32))))
-
-  (def- u32-at ((b str) (p i64)) -> i64
-    (fxor (byte b p) (fxor (fxshl (byte b (fx+ p 1)) 8)
-                           (fxor (fxshl (byte b (fx+ p 2)) 16) (fxshl (byte b (fx+ p 3)) 24)))))
-
-  (def- u64-at ((b str) (p i64)) -> i64
-    (fxor (u32-at b p) (fxshl (u32-at b (fx+ p 4)) 32)))
+  (def- u32-le ((v i64)) -> str (bytes-u32 v))
+  (def- u64-le ((v i64)) -> str (bytes-u64 v))
+  (def- u32-at ((b str) (p i64)) -> i64 (bytes-u32-at b p))
+  (def- u64-at ((b str) (p i64)) -> i64 (bytes-u64-at b p))
 
   ;; Canonical binary wire framing for `VaultSyncFrame` inside `AOSRLY1` envelope (max 8 KiB ct).
   (def vlt-relay-encode-frame ((fr vsy/VaultSyncFrame)) -> (res/Result str str)

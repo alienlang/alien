@@ -139,12 +139,8 @@
       ((res/Err e) (res/Err (cat "ERR_RNG: " e)))
       ((res/Ok b) (if (fx= (len b) n) (res/Ok b) (res/Err (cat "ERR_RNG: short read for " lbl))))))
 
-  (def- u32-le ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))))
-
-  (def- u64-le ((v i64)) -> str
-    (cat (u32-le (fxand v 4294967295)) (u32-le (fxshr v 32))))
+  (def- u32-le ((v i64)) -> str (bytes-u32 v))
+  (def- u64-le ((v i64)) -> str (bytes-u64 v))
 
   (def- u64-52-at ((b str) (pos i64)) -> i64
     (if (fx< (len b) (fx+ pos 8)) 0

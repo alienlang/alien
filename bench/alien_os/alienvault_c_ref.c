@@ -386,6 +386,130 @@ static uint64_t run_argon2_once(EVP_KDF *a2, double *dt_out) {
     return (uint64_t)out[0];
 }
 
+/* Fair OpenSSL 3.5.9 Passkey Assertion twin: Ed25519 COSE -8 WebAuthn sign(authData || sha256(cdj))
+ * + durable sign_count+1 CAS AES-256-GCM-SIV entry re-seal + OPENSSL_cleanse. */
+static uint64_t run_passkey_once(EVP_KDF *hkdf, EVP_CIPHER *siv, const EVP_MD *sha256, int iters, double *dt_out) {
+    uint8_t seed[32], vmk[32], dek[32], nonce[12], aad[38], rec[256], ct[288], tag[16];
+    uint8_t rp_hash[32], cdh[32], to_sign[69], sig[64];
+    memset(seed, 0x3A, sizeof(seed));
+    memset(vmk, 0x42, sizeof(vmk));
+    memset(nonce, 0x19, sizeof(nonce));
+    memset(aad, 0x33, sizeof(aad));
+    memset(rec, 0x51, sizeof(rec));
+    const char *rp = "bank.example";
+    const char *cdj = "{\"type\":\"webauthn.get\",\"challenge\":\"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\",\"origin\":\"https://bank.example\"}";
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, 32);
+    EVP_MD_CTX *sctx = EVP_MD_CTX_new();
+    EVP_MD_CTX *hctx = EVP_MD_CTX_new();
+    EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(hkdf);
+    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+    OSSL_PARAM kp[4] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_MODE, "EXPAND_ONLY", 0),
+        OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0),
+        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)vmk, 32),
+        OSSL_PARAM_construct_end()
+    };
+    if (!pkey || !sctx || !hctx || !kctx || !ec || EVP_KDF_CTX_set_params(kctx, kp) != 1) {
+        fprintf(stderr, "passkey setup fail\n"); exit(2);
+    }
+    sha256_once(hctx, sha256, (const uint8_t *)rp, strlen(rp), rp_hash);
+    uint64_t acc = 0;
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        uint32_t sc = (uint32_t)(i + 1);
+        nonce[0] = (uint8_t)(i & 255);
+        memcpy(rec, &sc, 4);
+        if (!hkdf_expand_32(kctx, (uint64_t)(i + 1), dek)) { fprintf(stderr, "pk hkdf fail\n"); exit(2); }
+        int l1 = 0, l2 = 0;
+        if (EVP_EncryptInit_ex2(ec, siv, dek, nonce, NULL) != 1 ||
+            EVP_EncryptUpdate(ec, NULL, &l1, aad, (int)sizeof(aad)) != 1 ||
+            EVP_EncryptUpdate(ec, ct, &l1, rec, (int)sizeof(rec)) != 1 ||
+            EVP_EncryptFinal_ex(ec, ct + l1, &l2) != 1) { fprintf(stderr, "pk cas seal fail\n"); exit(2); }
+        OSSL_PARAM tp[2] = { OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG, tag, 16), OSSL_PARAM_construct_end() };
+        if (EVP_CIPHER_CTX_get_params(ec, tp) != 1) { fprintf(stderr, "pk tag fail\n"); exit(2); }
+        sha256_once(hctx, sha256, (const uint8_t *)cdj, strlen(cdj), cdh);
+        memcpy(to_sign, rp_hash, 32);
+        to_sign[32] = 0x01;
+        to_sign[33] = (uint8_t)((sc >> 24) & 255); to_sign[34] = (uint8_t)((sc >> 16) & 255);
+        to_sign[35] = (uint8_t)((sc >> 8) & 255);  to_sign[36] = (uint8_t)(sc & 255);
+        memcpy(to_sign + 37, cdh, 32);
+        size_t slen = sizeof(sig);
+        if (EVP_DigestSignInit_ex(sctx, NULL, NULL, NULL, NULL, pkey, NULL) != 1 ||
+            EVP_DigestSign(sctx, sig, &slen, to_sign, sizeof(to_sign)) != 1 || slen != 64) {
+            fprintf(stderr, "pk ed25519 sign fail\n"); exit(2);
+        }
+        OPENSSL_cleanse(dek, sizeof(dek));
+        acc += (uint64_t)sc + (uint64_t)sig[0];
+    }
+    *dt_out = now_ns() - t0;
+    EVP_CIPHER_CTX_free(ec); EVP_KDF_CTX_free(kctx); EVP_MD_CTX_free(hctx);
+    EVP_MD_CTX_free(sctx); EVP_PKEY_free(pkey);
+    g_sink ^= acc;
+    return acc;
+}
+
+/* Fair OpenSSL 3.5.9 AOSVLTSYNC1 frame twin: per-sender HKDF subkey + 256 B GCM-SIV seal & checked open
+ * + Ed25519 sign & verify + OPENSSL_cleanse. */
+static uint64_t run_v2_sync_once(EVP_KDF *hkdf, EVP_CIPHER *siv, int iters, double *dt_out) {
+    uint8_t seed[32], ep_key[32], sk[32], nonce[12], aad[64], pt[256], ct[288], out[288], tag[16], sig[64];
+    memset(seed, 0x4B, sizeof(seed));
+    memset(ep_key, 0x5C, sizeof(ep_key));
+    memset(nonce, 0x22, sizeof(nonce));
+    memset(aad, 0x33, sizeof(aad));
+    memset(pt, 0x62, sizeof(pt));
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, seed, 32);
+    EVP_MD_CTX *sctx = EVP_MD_CTX_new();
+    EVP_MD_CTX *vctx = EVP_MD_CTX_new();
+    EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(hkdf);
+    EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
+    EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
+    OSSL_PARAM kp[4] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_MODE, "EXPAND_ONLY", 0),
+        OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0),
+        OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)ep_key, 32),
+        OSSL_PARAM_construct_end()
+    };
+    if (!pkey || !sctx || !vctx || !kctx || !ec || !dc || EVP_KDF_CTX_set_params(kctx, kp) != 1) {
+        fprintf(stderr, "v2_sync setup fail\n"); exit(2);
+    }
+    uint64_t acc = 0;
+    double t0 = now_ns();
+    for (int i = 0; i < iters; i++) {
+        nonce[0] = (uint8_t)(i & 255);
+        if (!hkdf_expand_32(kctx, (uint64_t)(i + 1), sk)) { fprintf(stderr, "sy hkdf fail\n"); exit(2); }
+        int l1 = 0, l2 = 0, d1 = 0, d2 = 0;
+        if (EVP_EncryptInit_ex2(ec, siv, sk, nonce, NULL) != 1 ||
+            EVP_EncryptUpdate(ec, NULL, &l1, aad, (int)sizeof(aad)) != 1 ||
+            EVP_EncryptUpdate(ec, ct, &l1, pt, (int)sizeof(pt)) != 1 ||
+            EVP_EncryptFinal_ex(ec, ct + l1, &l2) != 1) { fprintf(stderr, "sy seal fail\n"); exit(2); }
+        OSSL_PARAM tp[2] = { OSSL_PARAM_construct_octet_string(OSSL_CIPHER_PARAM_AEAD_TAG, tag, 16), OSSL_PARAM_construct_end() };
+        if (EVP_CIPHER_CTX_get_params(ec, tp) != 1) { fprintf(stderr, "sy tag fail\n"); exit(2); }
+        memcpy(ct + l1 + l2, tag, 16);
+        size_t slen = sizeof(sig);
+        if (EVP_DigestSignInit_ex(sctx, NULL, NULL, NULL, NULL, pkey, NULL) != 1 ||
+            EVP_DigestSign(sctx, sig, &slen, ct, (size_t)(l1 + l2 + 16)) != 1 || slen != 64) {
+            fprintf(stderr, "sy sign fail\n"); exit(2);
+        }
+        if (EVP_DigestVerifyInit_ex(vctx, NULL, NULL, NULL, NULL, pkey, NULL) != 1 ||
+            EVP_DigestVerify(vctx, sig, slen, ct, (size_t)(l1 + l2 + 16)) != 1) {
+            fprintf(stderr, "sy verify fail\n"); exit(2);
+        }
+        if (EVP_DecryptInit_ex2(dc, siv, sk, nonce, NULL) != 1 ||
+            EVP_CIPHER_CTX_set_params(dc, tp) != 1 ||
+            EVP_DecryptUpdate(dc, NULL, &d1, aad, (int)sizeof(aad)) != 1 ||
+            EVP_DecryptUpdate(dc, out, &d1, ct, l1 + l2) != 1 ||
+            EVP_DecryptFinal_ex(dc, out + d1, &d2) != 1 ||
+            d1 + d2 != 256 || memcmp(out, pt, 256) != 0) { fprintf(stderr, "sy open fail\n"); exit(2); }
+        OPENSSL_cleanse(sk, sizeof(sk));
+        acc += (uint64_t)out[0] + (uint64_t)sig[0];
+    }
+    *dt_out = now_ns() - t0;
+    EVP_CIPHER_CTX_free(dc); EVP_CIPHER_CTX_free(ec); EVP_KDF_CTX_free(kctx);
+    EVP_MD_CTX_free(vctx); EVP_MD_CTX_free(sctx); EVP_PKEY_free(pkey);
+    g_sink ^= acc;
+    return acc;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "roots18";
     if (strcmp(mode, "version") == 0) {
@@ -426,6 +550,27 @@ int main(int argc, char **argv) {
         (void)run_blind_once(sha256, 2000, &dt);
         sum = run_blind_once(sha256, 10000, &dt);
         EVP_MD_free(sha256);
+        printf("%.0f %llu\n", dt, (unsigned long long)sum);
+        return 0;
+    }
+    if (strcmp(mode, "passkey") == 0) {
+        EVP_KDF *hkdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+        EVP_CIPHER *siv = EVP_CIPHER_fetch(NULL, "AES-256-GCM-SIV", NULL);
+        EVP_MD *sha256 = EVP_MD_fetch(NULL, "SHA256", NULL);
+        if (!hkdf || !siv || !sha256 || !verify_rfc8452_kat(siv)) return 2;
+        (void)run_passkey_once(hkdf, siv, sha256, 2, &dt);
+        sum = run_passkey_once(hkdf, siv, sha256, 20, &dt);
+        EVP_MD_free(sha256); EVP_CIPHER_free(siv); EVP_KDF_free(hkdf);
+        printf("%.0f %llu\n", dt, (unsigned long long)sum);
+        return 0;
+    }
+    if (strcmp(mode, "v2_sync") == 0) {
+        EVP_KDF *hkdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
+        EVP_CIPHER *siv = EVP_CIPHER_fetch(NULL, "AES-256-GCM-SIV", NULL);
+        if (!hkdf || !siv || !verify_rfc8452_kat(siv)) return 2;
+        (void)run_v2_sync_once(hkdf, siv, 5, &dt);
+        sum = run_v2_sync_once(hkdf, siv, 40, &dt);
+        EVP_CIPHER_free(siv); EVP_KDF_free(hkdf);
         printf("%.0f %llu\n", dt, (unsigned long long)sum);
         return 0;
     }
