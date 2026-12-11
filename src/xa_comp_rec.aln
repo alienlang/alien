@@ -674,7 +674,7 @@
      (let ((x (car stk)))
        (cond
          ((and (symbolp x) (not (null x)))
-          (if (xa-str-in (string-downcase (str x)) "record" "!record") t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))
+          (if (xa-str-in (string-downcase (str x)) "record" "!record" "&record") t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))
          ((pairp x) (xa-rec-forms-use-loop (cons (car x) (cons (cdr x) (cdr stk))) (+ n 1)))
          (t (xa-rec-forms-use-loop (cdr stk) (+ n 1))))))))
 

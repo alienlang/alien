@@ -10,14 +10,18 @@
 ;;; Container-element refinements
 ;;; ---------------------------------------------------------------------------
 
-;; True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
+;; True for the length index of a length-indexed `(vec E N)`: an integer literal, a length variable symbol, or a
+;; compound linear length expression headed by `+`, `-` or `*`.
 (def xa-ref-len-idx-p (x)
-  (or (and (numberp x) (not (f64p x))) (and (symbolp x) (not (null x)))))
+  (or (and (numberp x) (not (f64p x)))
+    (and (symbolp x) (not (null x)))
+    (and (pairp x) (xa-proper-list-p x) (symbolp (car x)) (not (null (car x)))
+      (xa-str-in (str (car x)) "+" "-" "*"))))
 
 ;; Splits a container annotation whose element types may carry refinements into `(kind key-type elem-type)`:
-;; `(list E)`, `(vec E)`, a length-indexed `(vec E N)` and `(pvec E)` give a nil key type and `(map K V)` gives
-;; both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every other type,
-;; including a head the unit declares itself.
+;; `(list E)`, `(vec E)`, `(vec E N)`, `(&vec E)`, `(&vec E N)`, `(pvec E)` give a nil key type and `(map K V)` /
+;; `(&map K V)` give both; a unique `(!vec E)` / `(!vec E N)` / `(!map K V)` reports kind `"uniq"`. Nil for every
+;; other type, including a head the unit declares itself.
 (def xa-ref-ctr-parts (rawt tnames)
   (if (and (pairp rawt) (xa-proper-list-p rawt) (symbolp (car rawt)) (not (null (car rawt))))
     (let ((h (xa-ref-low (car rawt)))
@@ -25,21 +29,22 @@
       (cond
         ((not (null (xa-sb-has-p h tnames))) nil)
         ((and (equal n 2) (xa-str-in h "list" "vec" "pvec")) (list h nil (nth 1 rawt)))
-        ((and (equal n 2) (equal h "vector")) (list "vec" nil (nth 1 rawt)))
-        ((and (equal n 3) (xa-str-in h "vec" "vector") (xa-ref-len-idx-p (nth 2 rawt))) (list "vec" nil (nth 1 rawt)))
-        ((and (equal n 3) (equal h "map")) (list "map" (nth 1 rawt) (nth 2 rawt)))
+        ((and (equal n 2) (xa-str-in h "vector" "&vec")) (list "vec" nil (nth 1 rawt)))
+        ((and (equal n 3) (xa-str-in h "vec" "vector" "&vec") (xa-ref-len-idx-p (nth 2 rawt))) (list "vec" nil (nth 1 rawt)))
+        ((and (equal n 3) (xa-str-in h "map" "&map")) (list "map" (nth 1 rawt) (nth 2 rawt)))
         ((and (equal n 2) (equal h "!vec")) (list "uniq" nil (nth 1 rawt)))
         ((and (equal n 3) (equal h "!vec") (xa-ref-len-idx-p (nth 2 rawt))) (list "uniq" nil (nth 1 rawt)))
         ((and (equal n 3) (equal h "!map")) (list "uniq" (nth 1 rawt) (nth 2 rawt)))
         (t nil)))
     nil))
 
-;; True for an alias target the container-alias table follows: a container form (whose head the unit does not
-;; redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
+;; True for an alias target the container-alias table follows: a non-borrow container form (whose head the unit does
+;; not redeclare), a nullable `(? T)`, or another alias name (`(type MorePorts Ports)`).
 (def xa-ref-talias-target-p (tgt tnames)
-  (or (not (null (xa-ref-ctr-parts tgt tnames)))
-    (and (symbolp tgt) (not (null tgt)) (not (eq tgt t)))
-    (and (pairp tgt) (xa-proper-list-p tgt) (equal (xa-list-len tgt) 2) (xa-rec-sym-is-p (car tgt) "?"))))
+  (and (null (xa-bor-type-p tgt))
+    (or (not (null (xa-ref-ctr-parts tgt tnames)))
+      (and (symbolp tgt) (not (null tgt)) (not (eq tgt t)))
+      (and (pairp tgt) (xa-proper-list-p tgt) (equal (xa-list-len tgt) 2) (xa-rec-sym-is-p (car tgt) "?")))))
 
 ;; Container-alias table entry of a 0-arity `(type Name T)` whose target `xa-ref-talias-target-p` accepts.
 (def xa-ref-ctr-alias-entry (f tnames acc)
@@ -253,16 +258,16 @@
      '(def- __xa_ref_all_list (xs f)
         (if (__xa_b_pairp xs) (if (__xa_b_funcall f (__xa_b_car xs)) (__xa_ref_all_list (__xa_b_cdr xs) f) nil) t)))
     ((equal nm "__xa_ref_all_vec")
-     '(def- __xa_ref_all_vec (v f i n)
-        (if (__xa_b_fx< i n) (if (__xa_b_funcall f (__xa_b_at v i)) (__xa_ref_all_vec v f (__xa_b_fx+ i 1) n) nil) t)))
+     (list 'def- '__xa_ref_all_vec (list (list 'v (sym "&vec")) 'f 'i 'n)
+       '(if (__xa_b_fx< i n) (if (__xa_b_funcall f (__xa_b_at v i)) (__xa_ref_all_vec v f (__xa_b_fx+ i 1) n) nil) t)))
     ((equal nm "__xa_ref_all_pvec")
      '(def- __xa_ref_all_pvec (v f) (__xa_ref_all_pvec_l v f 0 (xa-pvec-len v))))
     ((equal nm "__xa_ref_all_pvec_l")
      '(def- __xa_ref_all_pvec_l (v f i n)
         (if (__xa_b_fx< i n) (if (__xa_b_funcall f (xa-pvec-ref v i)) (__xa_ref_all_pvec_l v f (__xa_b_fx+ i 1) n) nil) t)))
     (t
-     '(def- __xa_ref_all_map (m ks kf vf)
-        (if (__xa_b_pairp ks)
+     (list 'def- '__xa_ref_all_map (list (list 'm (sym "&map")) 'ks 'kf 'vf)
+       '(if (__xa_b_pairp ks)
           (if (if (__xa_b_null kf) t (__xa_b_funcall kf (__xa_b_car ks)))
             (if (if (__xa_b_null vf) t (__xa_b_funcall vf (__xa_b_map-get m (__xa_b_car ks))))
               (__xa_ref_all_map m (__xa_b_cdr ks) kf vf)
@@ -625,15 +630,16 @@
      (let ((_t (xa-ref-chk-type-mark (list (nth 1 mark)) nm 0))) mark))
     (t (xa-ref-mark-err nm))))
 
-;; True for the top of a `(ctr T)` mark: a container, a nullable `(? container)` or `(? Name)`, or a record form.
+;; True for the top of a `(ctr T)` mark: a non-borrow container, a nullable `(? container)` or `(? Name)`, or a record form.
 (def xa-ref-mark-top-type-p (x)
   (let* ((uw (xa-ref-unwrap-opt x 0))
          (t0 (car uw)))
-    (or (xa-rec-type-p t0)
-      (and (> (cdr uw) 0) (symbolp t0) (not (null t0)) (not (eq t0 t)))
-      (and (not (null (xa-ref-ctr-parts t0 nil))) (not (equal (car (xa-ref-ctr-parts t0 nil)) "uniq"))))))
+    (and (null (xa-bor-type-p t0))
+      (or (xa-rec-type-p t0)
+        (and (> (cdr uw) 0) (symbolp t0) (not (null t0)) (not (eq t0 t)))
+        (and (not (null (xa-ref-ctr-parts t0 nil))) (not (equal (car (xa-ref-ctr-parts t0 nil)) "uniq")))))))
 
-;; Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique), `(? T)`,
+;; Validates every type node of a `(ctr T)` mark: names, length indices, containers (never unique or borrow), `(? T)`,
 ;; record forms and inline refinement specs, each spec's predicates checked like a `(refine ...)` level.
 (def xa-ref-chk-type-mark (stk nm n)
   (if (null stk)
@@ -642,6 +648,7 @@
           (rem (cdr stk)))
       (cond
         ((> n (xa-ref-mark-lim)) (xa-ref-mark-err nm))
+        ((xa-bor-type-p x) (xa-ref-mark-err nm))
         ((or (symbolp x) (xa-ref-len-idx-p x)) (xa-ref-chk-type-mark rem nm (+ n 1)))
         ((null (and (pairp x) (xa-proper-list-p x))) (xa-ref-mark-err nm))
         ((not (null (xa-ref-ctr-parts x nil)))
