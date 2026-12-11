@@ -11,6 +11,8 @@
 (import game.collide :as gcol)
 (import game.core :as gcore)
 (import game.draw :as gdraw)
+(import game.audio_guard :as gaudio)
+(import game.net_frame_guard :as gnet)
 
 (def- check-core-step () -> i64
   (cond
@@ -78,10 +80,23 @@
       ((not (fx= (bytes-u32-at raw 8) 4)) 407)
       (t 0))))
 
+;; Verify 61-bit fixnum boundary overflow safety in audio_guard & net_frame_guard (G-P7 / G-P8).
+(def- check-audio-and-net-guards () -> i64
+  (cond
+    ((gaudio/au-wasm-out-valid? 1152921504606846972 512) 501)
+    ((gaudio/au-wasm-out-valid? 1152921504606846972 1152921504606846975) 502)
+    ((not (gaudio/au-wasm-out-valid? 0 512)) 503)
+    ((not (gnet/nf-tick-in-horizon? 1152921504606846975 1152921504606846975)) 504)
+    ((not (gnet/nf-tick-in-horizon? 1152921504606846975 1152921504606846959)) 505)
+    ((gnet/nf-tick-in-horizon? 1152921504606846975 1152921504606846958) 506)
+    (t 0)))
+
 (def main () -> i64
   (let ((r1 (check-core-step)))
     (if (not (fx= r1 0)) r1
       (let ((r2 (check-frames)))
         (if (not (fx= r2 0)) r2
           (let ((r3 (check-worlds-collide)))
-            (if (not (fx= r3 0)) r3 (check-core-draw))))))))
+            (if (not (fx= r3 0)) r3
+              (let ((r4 (check-core-draw)))
+                (if (not (fx= r4 0)) r4 (check-audio-and-net-guards))))))))))

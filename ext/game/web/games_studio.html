@@ -320,7 +320,7 @@
           const res = await host.stepAndRender(aginObj, 16667, pendingAgov);
           if (res) {
             host.render(res);
-            const g = res.activeMutatorGen || 0;
+            const g = res.mutatorGen || 0;
             mGen.textContent = String(g);
             if (g > 0) mProb.textContent = 'COMMITTED';
             else mProb.textContent = mutActive ? 'APPLYING' : 'STABLE';
