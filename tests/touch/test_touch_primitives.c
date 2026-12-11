@@ -33,6 +33,16 @@ static void layout_vectors(void) {
     AmPrimGrid badg = {10, 0, 10, 0, 0, -1};
     AmPrimRange br = am_prim_grid_window(badg, 0, 320, 0);
     need(br.first == 0 && br.end == 0, "invalid grid fields must return {0,0}");
+    need(am_prim_grid_height(badg) == 0, "columns<=0 grid height must return 0");
+    need(!am_prim_grid_item(g, 0, NULL), "NULL out in grid_item must return false");
+    AmPrimRect tmp_r;
+    need(!am_prim_grid_item(badg, 0, &tmp_r), "columns<=0 grid_item must return false");
+    AmPrimGrid tall_g = am_prim_grid(10, 2, 100, 20000000, 0, 20000000);
+    AmPrimRange tall_r = am_prim_grid_window(tall_g, 0, 1000, 0);
+    need(tall_r.first == 0 && tall_r.end == 2, "grid_window supports h/y_gap > 16M up to INT32_MAX");
+    AmPrimGrid huge_cols = {10, INT64_MAX / 2, 100, 100, 0, 0};
+    AmPrimRange hcr = am_prim_grid_window(huge_cols, 0, 1000, 0);
+    need(hcr.first == 0 && hcr.end == 0, "columns > ITEM_LIMIT rejected without signed overflow");
     for (size_t i = 0; i < LEN(heights); ++i) heights[i] = i ? 23 + (int64_t)(i * 149 % 231) : 600000;
     am_prim_masonry(&m, heights, LEN(heights), 3, 112, 16, 16, tiles, starts, indices, heap);
     row((int64_t[]){am_prim_grid_height(g), m.height}, 2, stdout);
