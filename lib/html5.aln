@@ -887,23 +887,22 @@
       (push-byte-cap (push-str-cap (push-str-cap sb "</" cap) (elem-name doc m n) cap) 62 cap)
       sb))
 
-  ;; Serializes the subtree walk from cur (inside stop) iteratively, failing once the output passes cap bytes.
-  (def- ser-walk ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (stop i64) (cur i64) (cap i64)) -> !strbuf
+  ;; Serializes the subtree walk from cur (inside stop) iteratively in one self-tail-recursive loop, failing once the
+  ;; output passes cap bytes; up? selects ascending to close parents and advance to the next sibling.
+  (def- ser-walk ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (stop i64) (cur i64) (cap i64) (up? bool)) -> !strbuf
     (cond
       ((or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb)
+      (up?
+       (let ((nx (d/nd-get m cur next)))
+         (if (fx>= nx 0)
+           (ser-walk sb doc m stop nx cap nil)
+           (let ((p (d/nd-get m cur parent)))
+             (if (or (fx< p 0) (fx= p stop)) sb (ser-walk (emit-close sb doc m p cap) doc m stop p cap t))))))
       (t (let* (((sb1 !strbuf) (emit-open sb doc m cur cap))
                 (f (d/nd-get m cur first)))
            (if (and (fx>= f 0) (fx= (d/nd-kind m cur) 1) (not (void-elem? m cur)))
-             (ser-walk sb1 doc m stop f cap)
-             (ser-up (emit-close sb1 doc m cur cap) doc m stop cur cap))))))
-
-  ;; Closes finished elements upward until a following sibling exists, then continues the walk there.
-  (def- ser-up ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (stop i64) (node i64) (cap i64)) -> !strbuf
-    (if (fx> (strbuf-len sb) cap) sb
-      (let ((nx (d/nd-get m node next)))
-        (if (fx>= nx 0) (ser-walk sb doc m stop nx cap)
-          (let ((p (d/nd-get m node parent)))
-            (if (or (fx< p 0) (fx= p stop)) sb (ser-up (emit-close sb doc m p cap) doc m stop p cap)))))))
+             (ser-walk sb1 doc m stop f cap nil)
+             (ser-walk (emit-close sb1 doc m cur cap) doc m stop cur cap t))))))
 
   ;; Serializes the children of node (or the node itself when outer? holds) under an output byte cap.
   (def- serialize-node ((doc HtmlDoc) (node i64) (outer? bool) (cap i64)) -> (res/Result str str)
@@ -921,14 +920,14 @@
              ((sb !strbuf) (strbuf-new init-cap))
              ((sb2 !strbuf) (if outer?
                               (ser-outer sb doc m node cap)
-                              (ser-walk sb doc m node (d/nd-get m node first) cap))))
+                              (ser-walk sb doc m node (d/nd-get m node first) cap nil))))
         (if (fx> (strbuf-len sb2) cap) (res/Err "html5: output exceeds max-output bytes") (res/Ok (strbuf-to-str sb2))))))
 
   ;; Serializes node itself and its subtree.
   (def- ser-outer ((sb !strbuf) (doc HtmlDoc) (m i64-vec) (node i64) (cap i64)) -> !strbuf
     (let* (((sb1 !strbuf) (emit-open sb doc m node cap))
            (f (d/nd-get m node first))
-           ((sb2 !strbuf) (if (and (fx>= f 0) (fx= (d/nd-kind m node) 1) (not (void-elem? m node))) (ser-walk sb1 doc m node f cap) sb1)))
+           ((sb2 !strbuf) (if (and (fx>= f 0) (fx= (d/nd-kind m node) 1) (not (void-elem? m node))) (ser-walk sb1 doc m node f cap nil) sb1)))
       (emit-close sb2 doc m node cap)))
 
   ;; Serializes a document (or fragment) with the output limit of lim (13.3).
