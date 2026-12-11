@@ -113,11 +113,11 @@
       (and (gp-log-valid? (f64-vec-ref v i)) (logs-ok? v (fx+ i 1) n))))
 
   ;; Caches variance, inverse lengthscales, and the physical shape or inverse period.
-  (def- decode ((kind i64) (v f64-vec) (q i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (def- decode ((out !f64-vec) (kind i64) (v f64-vec) (q i64) (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
       (let* ((p (f64-vec-ref v i)) (inv (or (and (fx> i 0) (fx<= i q)) (fx= kind 5)))
              (x (math/exp (if (and inv (fx> i 0)) (f64- 0.0 p) p))))
-        (decode kind v q (fx+ i 1) n (f64-vec-set out i x)))))
+        (decode (f64-vec-set out i x) kind v q (fx+ i 1) n))))
 
   ;; Builds a leaf from validated log variance, log lengthscales, then optional log shape/period.
   (def gp-kernel ((lim GpLimits) (kind sym) (d int) (ard? bool) (logs f64-vec)) -> (r/Result GpKernel str)
@@ -127,7 +127,7 @@
         (r/Err "gp: invalid kernel kind, dimension or budget")
         (let ((q (if ard? (fx+ d 0) 1)))
           (if (and (fx= p (fx+ q (if (fx>= k 4) 2 1))) (logs-ok? logs 0 p))
-            (r/Ok (make-gpkernel d p 1 (GpLeaf k logs (decode k logs q 0 p (f64-vec-make p 0.0)) q)))
+            (r/Ok (make-gpkernel d p 1 (GpLeaf k logs (decode (f64-vec-make p 0.0) k logs q 0 p) q)))
             (r/Err "gp: wrong log-parameter count or parameter outside [-24,24]"))))))
 
   ;; Combines same-dimensional kernels while capping recursive work and parameter count.
@@ -147,26 +147,26 @@
   (def gp-kernel-product ((lim GpLimits) (a GpKernel) (b GpKernel)) -> (r/Result GpKernel str) (compose lim a b t))
 
   ;; Copies a validated slice into a fresh affine vector owned by the caller.
-  (def- copy ((src f64-vec) (si i64) (dst !f64-vec) (di i64) (end i64)) -> !f64-vec
+  (def- copy ((dst !f64-vec) (src f64-vec) (si i64) (di i64) (end i64)) -> !f64-vec
     (if (fx>= di end) dst
-      (copy src (fx+ si 1) (f64-vec-set dst di (f64-vec-ref src si)) (fx+ di 1) end)))
+      (copy (f64-vec-set dst di (f64-vec-ref src si)) src (fx+ si 1) (fx+ di 1) end)))
 
   ;; Flattens leaves in depth-first order without intermediate concatenations.
-  (def- collect-logs ((e GpExpr) (off i64) (out !f64-vec)) -> !f64-vec
+  (def- collect-logs ((out !f64-vec) (e GpExpr) (off i64)) -> !f64-vec
     (match e
-      ((GpLeaf _ logs _ _) (copy logs 0 out off (fx+ off (f64-vec-len logs))))
-      ((GpBranch _ a b split) (collect-logs b (fx+ off split) (collect-logs a off out)))))
+      ((GpLeaf _ logs _ _) (copy out logs 0 off (fx+ off (f64-vec-len logs))))
+      ((GpBranch _ a b split) (collect-logs (collect-logs out a off) b (fx+ off split)))))
 
   ;; Returns the immutable optimization parameters in leaf order.
   (def gp-kernel-logs ((k GpKernel)) -> f64-vec
-    (collect-logs (gpkernel-expr k) 0 (f64-vec-make (narrow (gpkernel-count k)) 0.0)))
+    (collect-logs (f64-vec-make (narrow (gpkernel-count k)) 0.0) (gpkernel-expr k) 0))
 
   ;; Refreshes physical parameters but keeps the expression topology unchanged.
   (def- replace-logs ((e GpExpr) (logs f64-vec) (off i64)) -> GpExpr
     (match e
       ((GpLeaf kind old _ q)
-       (let* ((n (f64-vec-len old)) (v (copy logs off (f64-vec-make n 0.0) 0 n)))
-         (GpLeaf kind v (decode kind v q 0 n (f64-vec-make n 0.0)) q)))
+       (let* ((n (f64-vec-len old)) (v (copy (f64-vec-make n 0.0) logs off 0 n)))
+         (GpLeaf kind v (decode (f64-vec-make n 0.0) kind v q 0 n) q)))
       ((GpBranch mul a b split) (GpBranch mul (replace-logs a logs off) (replace-logs b logs (fx+ off split)) split))))
 
   ;; Replaces log parameters atomically; rejects invalid trial steps before creating workspaces.
@@ -175,20 +175,34 @@
       (r/Ok (make-gpkernel (narrow (gpkernel-dim k)) (narrow (gpkernel-count k)) (narrow (gpkernel-nodes k)) (replace-logs (gpkernel-expr k) logs 0)))
       (r/Err "gp: wrong log-parameter count or parameter outside [-24,24]")))
 
+  ;; Single-latch #505-BCE 4D ARD prescaler (hoists s0..s3, eliminates per-row calls and inner writable probes).
+  (def- scale-ard-4 ((out !f64-vec) (x f64-vec) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let* ((o (fxshl i 2))
+             ((o1 !f64-vec) (f64-vec-set out o (f64* (f64-vec-ref x o) s0)))
+             ((o2 !f64-vec) (f64-vec-set o1 (fx+ o 1) (f64* (f64-vec-ref x (fx+ o 1)) s1)))
+             ((o3 !f64-vec) (f64-vec-set o2 (fx+ o 2) (f64* (f64-vec-ref x (fx+ o 2)) s2))))
+        (scale-ard-4 (f64-vec-set o3 (fx+ o 3) (f64* (f64-vec-ref x (fx+ o 3)) s3)) x s0 s1 s2 s3 (fx+ i 1) n))))
+
   ;; Pre-scales row-major features by ARD inverse lengthscales once before O(N^2) pairwise loops.
-  (def- scale-ard-row ((x f64-vec) (v f64-vec) (off i64) (c i64) (d i64) (out !f64-vec)) -> !f64-vec
+  (def- scale-ard-row ((out !f64-vec) (x f64-vec) (v f64-vec) (off i64) (c i64) (d i64)) -> !f64-vec
     (if (fx>= c d) out
-      (scale-ard-row x v off (fx+ c 1) d
-        (f64-vec-set out (fx+ off c) (f64* (f64-vec-ref x (fx+ off c)) (f64-vec-ref v (fx+ c 1)))))))
+      (scale-ard-row (f64-vec-set out (fx+ off c) (f64* (f64-vec-ref x (fx+ off c)) (f64-vec-ref v (fx+ c 1))))
+        x v off (fx+ c 1) d)))
 
   ;; Applies ARD scaling across all rows without division or inner-loop modulo.
-  (def- scale-ard ((x f64-vec) (v f64-vec) (off i64) (total i64) (d i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= off total) out (scale-ard x v (fx+ off d) total d (scale-ard-row x v off 0 d out))))
+  (def- scale-ard ((out !f64-vec) (x f64-vec) (v f64-vec) (off i64) (total i64) (d i64)) -> f64-vec
+    (if (fx>= off total) out (scale-ard (scale-ard-row out x v off 0 d) x v (fx+ off d) total d)))
 
   ;; Applies either isotropic AVX2 scale or ARD per-column scale to a feature matrix.
   (def- prescale ((x f64-vec) (v f64-vec) (q i64) (d i64)) -> f64-vec
-    (if (fx= q 1) (f64-vec-scale x (f64-vec-ref v 1))
-      (scale-ard x v 0 (f64-vec-len x) d (f64-vec-make (f64-vec-len x) 0.0))))
+    (let ((total (f64-vec-len x)))
+      (cond
+        ((fx= q 1) (f64-vec-scale x (f64-vec-ref v 1)))
+        ((fx= d 4)
+         (scale-ard-4 (f64-vec-make total 0.0) x (f64-vec-ref v 1) (f64-vec-ref v 2)
+           (f64-vec-ref v 3) (f64-vec-ref v 4) 0 (fxshr total 2)))
+        (t (scale-ard (f64-vec-make total 0.0) x v 0 total d)))))
 
   ;; Computes squared Euclidean distance between two pre-scaled feature rows, unrolled 4x for low-D speed.
   (def- sqdist ((acc f64) (x f64-vec) (y f64-vec) (ix i64) (iy i64) (d i64)) -> f64
@@ -282,85 +296,106 @@
                    (self self (+ k 1) (cons (bytes-u64 (* (- 1023 k) 4503599627370496)) acc))))))
       (gen gen 0 nil)))
 
-  ;; Inline zero-allocation, zero-call 64-entry table + degree-5 exp(x) for x <= 0 (|r| <= 0.005415, <= 4 ULP).
-  ;; Uses cvttsd2si (f64->int) + pow2-neg-tab; NaN falls to the cold branch and returns NaN without raising.
+  ;; Inline zero-call 64-entry table + degree-5 exp(x) for x <= 0 (|r| <= 0.005415, <= 4 ULP, 100% bit-exact).
+  ;; Uses fixnum-window magic rounding (1.5*2^-900 + x*64/ln2*2^-952), f64->bits, and proven-i64 (f64 _ki0)
+  ;; (inline cvtsi2sd, zero rt_b_f64_to_int / rt_b_f64 / rt_f64_unbox / rt_err_not_num, zero user calls).
   (defmacro exp-neg-leaf (x)
     `(let ((_x ,x))
        (if (f64> _x -708.0)
-         (let* ((_ki (f64->int (f64- (f64* _x 92.33248261689366) 0.5)))
-                (_kd (f64 _ki))
-                (_r (f64- (f64- _x (f64* _kd 0.010830424667801708)) (f64* _kd 2.8447437476627285e-11)))
-                (_r2 (f64* _r _r))
-                (_p (f64+ (f64+ 1.0 _r) (f64* _r2 (f64+ 0.5 (f64* _r (f64+ 0.16666666666666666
-                      (f64* _r (f64+ 0.041666666666666664 (f64* _r 0.008333333333333333)))))))))
-                (_t (bytes-f64-at (exp64-tab) (fxshl (fxand _ki 63) 3)))
-                (_ne (fx- 0 (fxshr _ki 6))))
-           (if (fx<= _ne 127)
-             (f64* (f64* _p _t) (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _ne 127) 3)))
-             (let* ((_q (fxshr _ne 4)) (_rm (fxand _ne 15))
-                    (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _q 127) 3)))
-                    (_s2 (f64* _s1 _s1)) (_s4 (f64* _s2 _s2)) (_s8 (f64* _s4 _s4)) (_s16 (f64* _s8 _s8))
-                    (_sr (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _rm 15) 3))))
-               (f64* (f64* _p _t) (f64* _s16 _sr)))))
+         (let* ((_y (f64* _x 92.33248261689366))
+                (_ks (f64+ (f64* _x 2.4254852662802088e-285) 1.774578279250162e-271))
+                (_bi (f64->bits _ks))
+                (_ki0 (if (fixnump _bi) (fx- _bi 556194553980256256) 0))
+                (_rn (f64 _ki0)))
+           (bind ((_ki i64) (_kd f64))
+             (if (f64> (f64- _rn _y) 0.4999999999999999)
+               (values (fx- _ki0 1) (f64- _rn 1.0))
+               (values _ki0 _rn))
+             (let* ((_r (f64- (f64- _x (f64* _kd 0.010830424667801708)) (f64* _kd 2.8447437476627285e-11)))
+                    (_r2 (f64* _r _r))
+                    (_p (f64+ (f64+ 1.0 _r) (f64* _r2 (f64+ 0.5 (f64* _r (f64+ 0.16666666666666666
+                          (f64* _r (f64+ 0.041666666666666664 (f64* _r 0.008333333333333333)))))))))
+                    (_t (bytes-f64-at (exp64-tab) (fxshl (fxand _ki 63) 3)))
+                    (_ne (fx- 0 (fxshr _ki 6))))
+               (if (fx<= _ne 127)
+                 (f64* (f64* _p _t) (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _ne 127) 3)))
+                 (let* ((_q (fxshr _ne 4)) (_rm (fxand _ne 15))
+                        (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _q 127) 3)))
+                        (_s2 (f64* _s1 _s1)) (_s4 (f64* _s2 _s2)) (_s8 (f64* _s4 _s4)) (_s16 (f64* _s8 _s8))
+                        (_sr (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _rm 15) 3))))
+                   (f64* (f64* _p _t) (f64* _s16 _sr)))))))
          (cond
            ((f64< _x -745.2) 0.0)
            ((f64< _x -707.0)
             (let* ((_xh (f64* 0.5 _x))
-                   (_kih (f64->int (f64- (f64* _xh 92.33248261689366) 0.5)))
-                   (_kdh (f64 _kih))
-                   (_rh (f64- (f64- _xh (f64* _kdh 0.010830424667801708)) (f64* _kdh 2.8447437476627285e-11)))
-                   (_rh2 (f64* _rh _rh))
-                   (_ph (f64+ (f64+ 1.0 _rh) (f64* _rh2 (f64+ 0.5 (f64* _rh (f64+ 0.16666666666666666
-                         (f64* _rh (f64+ 0.041666666666666664 (f64* _rh 0.008333333333333333)))))))))
-                   (_th (bytes-f64-at (exp64-tab) (fxshl (fxand _kih 63) 3)))
-                   (_neh (fx- 0 (fxshr _kih 6)))
-                   (_q (fxshr _neh 3)) (_rm (fxand _neh 7))
-                   (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _q 127) 3)))
-                   (_s2 (f64* _s1 _s1)) (_s4 (f64* _s2 _s2)) (_s8 (f64* _s4 _s4))
-                   (_sr (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _rm 7) 3)))
-                   (_ehv (f64* (f64* _ph _th) (f64* _s8 _sr))))
-              (f64* _ehv _ehv)))
+                   (_yh (f64* _xh 92.33248261689366))
+                   (_ksh (f64+ (f64* _xh 2.4254852662802088e-285) 1.774578279250162e-271))
+                   (_bih (f64->bits _ksh))
+                   (_kih0 (if (fixnump _bih) (fx- _bih 556194553980256256) 0))
+                   (_rnh (f64 _kih0)))
+              (bind ((_kih i64) (_kdh f64))
+                (if (f64> (f64- _rnh _yh) 0.4999999999999999)
+                  (values (fx- _kih0 1) (f64- _rnh 1.0))
+                  (values _kih0 _rnh))
+                (let* ((_rh (f64- (f64- _xh (f64* _kdh 0.010830424667801708)) (f64* _kdh 2.8447437476627285e-11)))
+                       (_rh2 (f64* _rh _rh))
+                       (_ph (f64+ (f64+ 1.0 _rh) (f64* _rh2 (f64+ 0.5 (f64* _rh (f64+ 0.16666666666666666
+                             (f64* _rh (f64+ 0.041666666666666664 (f64* _rh 0.008333333333333333)))))))))
+                       (_th (bytes-f64-at (exp64-tab) (fxshl (fxand _kih 63) 3)))
+                       (_neh (fx- 0 (fxshr _kih 6)))
+                       (_q (fxshr _neh 3)) (_rm (fxand _neh 7))
+                       (_s1 (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _q 127) 3)))
+                       (_s2 (f64* _s1 _s1)) (_s4 (f64* _s2 _s2)) (_s8 (f64* _s4 _s4))
+                       (_sr (bytes-f64-at (pow2-neg-tab) (fxshl (fxand _rm 7) 3)))
+                       (_ehv (f64* (f64* _ph _th) (f64* _s8 _sr))))
+                  (f64* _ehv _ehv)))))
            (t _x)))))
 
   ;; Zero-allocation module-private exp(x) for x <= 0 using the 64-entry table kernel.
   (def- exp-neg ((x f64)) -> f64
     (if (f64> x 0.0) (math/exp x) (exp-neg-leaf x)))
 
-  ;; Evaluates only the covariance value for non-periodic radial kernels (4 unboxed args).
+  ;; Evaluates only the covariance value for non-periodic radial kernels with a single shared exp-neg call.
   (def- radial-val ((a f64) (shape f64) (s f64) (kind i64)) -> f64
-    (cond
-      ((fx= kind 3)
-       (let ((u (f64sqrt (f64* 5.0 s))))
-         (f64* (f64* a (exp-neg (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
-      ((fx= kind 0) (f64* a (exp-neg (f64* -0.5 s))))
-      ((fx= kind 2)
-       (let ((u (f64sqrt (f64* 3.0 s)))) (f64* (f64* a (exp-neg (f64- 0.0 u))) (f64+ 1.0 u))))
-      ((fx= kind 1) (f64* a (exp-neg (f64- 0.0 (f64sqrt s)))))
-      (t (let ((u (f64/ (f64* 0.5 s) shape)))
-           (f64* a (exp-neg (f64* (f64- 0.0 shape) (gp-log1p u))))))))
+    (bind ((arg f64) (poly f64))
+      (cond
+        ((fx= kind 3)
+         (let ((u (f64sqrt (f64* 5.0 s))))
+           (values (f64- 0.0 u) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
+        ((fx= kind 0) (values (f64* -0.5 s) 1.0))
+        ((fx= kind 2) (let ((u (f64sqrt (f64* 3.0 s)))) (values (f64- 0.0 u) (f64+ 1.0 u))))
+        ((fx= kind 1) (values (f64- 0.0 (f64sqrt s)) 1.0))
+        (t (values (f64* (f64- 0.0 shape) (gp-log1p (f64/ (f64* 0.5 s) shape))) 1.0)))
+      (let ((k (f64* a (exp-neg arg))))
+        (if (f64= poly 1.0) k (f64* k poly)))))
 
-  ;; Evaluates radial values and lengthscale derivatives from squared distances.
+  ;; Evaluates radial values and lengthscale derivatives from squared distances with a single shared exp-neg call.
   (def- radial ((s f64) (w f64) (kind i64) (v f64-vec) (q i64) (param i64)) -> f64
     (let ((a (f64-vec-ref v 0)) (value? (fx<= param 0)))
       (cond
-        ((fx= kind 0)
-         (let ((k (f64* a (exp-neg (f64* -0.5 s))))) (if value? k (f64* k w))))
-        ((fx= kind 1)
-         (let* ((u (f64sqrt s)) (k (f64* a (exp-neg (f64- 0.0 u)))))
-           (cond (value? k) ((f64= u 0.0) 0.0) (t (f64* k (f64/ w u))))))
-        ((fx= kind 2)
-         (let* ((u (f64sqrt (f64* 3.0 s))) (k (f64* a (exp-neg (f64- 0.0 u)))))
-           (if value? (f64* k (f64+ 1.0 u)) (f64* k (f64* 3.0 w)))))
-        ((fx= kind 3)
-         (let* ((u (f64sqrt (f64* 5.0 s))) (h (f64+ 1.0 u)) (k (f64* a (exp-neg (f64- 0.0 u)))))
-           (if value? (f64* k (f64+ h (f64* 1.6666666666666667 s)))
-             (f64* k (f64* h (f64* 1.6666666666666667 w))))))
         ((fx= kind 4)
          (let* ((shape (f64-vec-ref v (fx+ q 1))) (u (f64/ (f64* 0.5 s) shape)) (l (gp-log1p u))
                 (k (f64* a (exp-neg (f64* (f64- 0.0 shape) l)))) (den (f64+ 1.0 u)))
            (cond (value? k) ((fx> param q) (rq-shape-gradient k shape u den l))
              (t (f64* k (f64/ w den))))))
-        (t (let ((k (f64* a (exp-neg (f64* -2.0 s))))) (if value? k (f64* k (f64* 4.0 w))))))))
+        (t
+         (bind ((arg f64) (u f64))
+           (cond
+             ((fx= kind 0) (values (f64* -0.5 s) 0.0))
+             ((fx= kind 1) (let ((r (f64sqrt s))) (values (f64- 0.0 r) r)))
+             ((fx= kind 2) (let ((r (f64sqrt (f64* 3.0 s)))) (values (f64- 0.0 r) r)))
+             ((fx= kind 3) (let ((r (f64sqrt (f64* 5.0 s)))) (values (f64- 0.0 r) r)))
+             (t (values (f64* -2.0 s) 0.0)))
+           (let ((k (f64* a (exp-neg arg))))
+             (cond
+               ((fx= kind 0) (if value? k (f64* k w)))
+               ((fx= kind 1) (cond (value? k) ((f64= u 0.0) 0.0) (t (f64* k (f64/ w u)))))
+               ((fx= kind 2) (if value? (f64* k (f64+ 1.0 u)) (f64* k (f64* 3.0 w))))
+               ((fx= kind 3)
+                (let ((h (f64+ 1.0 u)))
+                  (if value? (f64* k (f64+ h (f64* 1.6666666666666667 s)))
+                    (f64* k (f64* h (f64* 1.6666666666666667 w))))))
+               (t (if value? k (f64* k (f64* 4.0 w)))))))))))
 
   ;; Evaluates one leaf; parameter -1 means value, 0 is the log-variance derivative.
   (def- leaf-value ((kind i64) (v f64-vec) (q i64) (x f64-vec) (y f64-vec)
@@ -388,10 +423,10 @@
          (t (let ((v (expr-value b x y ix iy d (fx- param split))))
               (if mul (f64* (expr-value a x y ix iy d -1) v) v)))))))
 
-  ;; Zero-call #505-BCE 4D Matern-5/2 paired 2-row loop: reads ys[4j..4j+3] once for rows i and i+1 (store-first avoids XMM spills).
-  (def- gram-m52-rect-d4-row2 ((a f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
+  ;; Zero-call #505-BCE 4D Matern-5/2 paired 2-row loop: reads ys[4j..4j+3] once and writes both outputs back-to-back (1 writable check).
+  (def- gram-m52-rect-d4-row2 ((out !f64-vec) (a f64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
                                (b0 f64) (b1 f64) (b2 f64) (b3 f64) (ys f64-vec)
-                               (off0 i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
+                               (off0 i64) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) out
       (let* ((iy (fxshl j 2))
              (y0 (f64-vec-ref ys iy)) (y1 (f64-vec-ref ys (fx+ iy 1)))
@@ -402,94 +437,104 @@
              (sb (f64+ (f64+ (f64* hb0 hb0) (f64* hb1 hb1)) (f64+ (f64* hb2 hb2) (f64* hb3 hb3))))
              (ua (f64sqrt (f64* 5.0 sa)))
              (va (f64* (f64* a (exp-neg-leaf (f64- 0.0 ua))) (f64+ (f64+ 1.0 ua) (f64* 1.6666666666666667 sa))))
-             (o0 (fx+ off0 j))
-             ((o1 !f64-vec) (f64-vec-set out o0 va))
              (ub (f64sqrt (f64* 5.0 sb)))
-             (vb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 1.6666666666666667 sb)))))
-        (gram-m52-rect-d4-row2 a a0 a1 a2 a3 b0 b1 b2 b3 ys off0 (fx+ j 1) m (f64-vec-set o1 (fx+ o0 m) vb)))))
+             (vb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 1.6666666666666667 sb))))
+             (o0 (fx+ off0 j)))
+        (gram-m52-rect-d4-row2 (f64-vec-set (f64-vec-set out o0 va) (fx+ o0 m) vb)
+          a a0 a1 a2 a3 b0 b1 b2 b3 ys off0 (fx+ j 1) m))))
 
-  ;; Zero-call #505-BCE 4D Matern-5/2 rectangular row loop K(xs[i], ys[0..m)) with inline exp-neg-leaf.
-  (def- gram-m52-rect-d4-row ((a f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (ys f64-vec)
-                              (off i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
+  ;; Compact odd-row tail for 4D Matern-5/2 rectangular Gram (shares exp-neg to keep Wasm32 lean).
+  (def- gram-m52-rect-d4-row ((out !f64-vec) (a f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64) (ys f64-vec)
+                              (off i64) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) out
       (let* ((iy (fxshl j 2))
              (h0 (f64- x0 (f64-vec-ref ys iy))) (h1 (f64- x1 (f64-vec-ref ys (fx+ iy 1))))
              (h2 (f64- x2 (f64-vec-ref ys (fx+ iy 2)))) (h3 (f64- x3 (f64-vec-ref ys (fx+ iy 3))))
              (s (f64+ (f64+ (f64* h0 h0) (f64* h1 h1)) (f64+ (f64* h2 h2) (f64* h3 h3))))
              (u (f64sqrt (f64* 5.0 s)))
-             (v (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
-        (gram-m52-rect-d4-row a x0 x1 x2 x3 ys off (fx+ j 1) m (f64-vec-set out (fx+ off j) v)))))
+             (v (f64* (f64* a (exp-neg (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
+        (gram-m52-rect-d4-row (f64-vec-set out (fx+ off j) v) a x0 x1 x2 x3 ys off (fx+ j 1) m))))
 
   ;; Zero-call #505-BCE 4D Matern-5/2 rectangular Gram builder using paired 2-row passes plus 1-row tail.
-  (def- gram-m52-rect-d4 ((a f64) (xs f64-vec) (ys f64-vec) (n i64) (m i64) (i i64) (out !f64-vec)) -> f64-vec
+  (def- gram-m52-rect-d4 ((out !f64-vec) (a f64) (xs f64-vec) (ys f64-vec) (n i64) (m i64) (i i64)) -> f64-vec
     (cond
       ((fx>= i n) out)
       ((fx<= (fx+ i 2) n)
        (let ((ix (fxshl i 2)))
-         (gram-m52-rect-d4 a xs ys n m (fx+ i 2)
-           (gram-m52-rect-d4-row2 a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
+         (gram-m52-rect-d4
+           (gram-m52-rect-d4-row2 out a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
              (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3))
              (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ ix 5))
              (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ ix 7))
-             ys (fx* i m) 0 m out))))
+             ys (fx* i m) 0 m)
+           a xs ys n m (fx+ i 2))))
       (t
        (let ((ix (fxshl i 2)))
-         (gram-m52-rect-d4 a xs ys n m (fx+ i 1)
-           (gram-m52-rect-d4-row a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
-             (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3)) ys (fx* i m) 0 m out))))))
+         (gram-m52-rect-d4
+           (gram-m52-rect-d4-row out a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
+             (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3)) ys (fx* i m) 0 m)
+           a xs ys n m (fx+ i 1))))))
 
-  ;; Zero-call #505-BCE 8D Matern-5/2 auto-covariance row loop (hoists row i coords, writes symmetric pair).
-  (def- gram-m52-self-d8-row ((a f64) (xs f64-vec) (ix i64) (n i64) (ri i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+  ;; Zero-call #505-BCE 8D Matern-5/2 auto-covariance row loop (hoists row i coords x0..x7, writes symmetric pair).
+  (def- gram-m52-self-d8-row ((out !f64-vec) (a f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)
+                              (x4 f64) (x5 f64) (x6 f64) (x7 f64) (xs f64-vec) (n i64) (ri i64) (i i64)
+                              (j i64)) -> !f64-vec
     (if (fx>= j i) (f64-vec-set out (fx+ ri i) a)
       (let* ((jx (fxshl j 3))
-             (h0 (f64- (f64-vec-ref xs ix) (f64-vec-ref xs jx)))
-             (h1 (f64- (f64-vec-ref xs (fx+ ix 1)) (f64-vec-ref xs (fx+ jx 1))))
-             (h2 (f64- (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ jx 2))))
-             (h3 (f64- (f64-vec-ref xs (fx+ ix 3)) (f64-vec-ref xs (fx+ jx 3))))
-             (h4 (f64- (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ jx 4))))
-             (h5 (f64- (f64-vec-ref xs (fx+ ix 5)) (f64-vec-ref xs (fx+ jx 5))))
-             (h6 (f64- (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ jx 6))))
-             (h7 (f64- (f64-vec-ref xs (fx+ ix 7)) (f64-vec-ref xs (fx+ jx 7))))
+             (h0 (f64- x0 (f64-vec-ref xs jx)))
+             (h1 (f64- x1 (f64-vec-ref xs (fx+ jx 1))))
+             (h2 (f64- x2 (f64-vec-ref xs (fx+ jx 2))))
+             (h3 (f64- x3 (f64-vec-ref xs (fx+ jx 3))))
+             (h4 (f64- x4 (f64-vec-ref xs (fx+ jx 4))))
+             (h5 (f64- x5 (f64-vec-ref xs (fx+ jx 5))))
+             (h6 (f64- x6 (f64-vec-ref xs (fx+ jx 6))))
+             (h7 (f64- x7 (f64-vec-ref xs (fx+ jx 7))))
              (s (f64+ (f64+ (f64+ (f64* h0 h0) (f64* h1 h1)) (f64+ (f64* h2 h2) (f64* h3 h3)))
                       (f64+ (f64+ (f64* h4 h4) (f64* h5 h5)) (f64+ (f64* h6 h6) (f64* h7 h7)))))
              (u (f64sqrt (f64* 5.0 s)))
              (v (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
-        (gram-m52-self-d8-row a xs ix n ri i (fx+ j 1)
-          (f64-vec-set (f64-vec-set out (fx+ ri j) v) (fx+ (fx* j n) i) v)))))
+        (gram-m52-self-d8-row (f64-vec-set (f64-vec-set out (fx+ ri j) v) (fx+ (fx* j n) i) v)
+          a x0 x1 x2 x3 x4 x5 x6 x7 xs n ri i (fx+ j 1)))))
 
   ;; Zero-call 8D Matern-5/2 auto-covariance Gram builder.
-  (def- gram-m52-self-d8 ((a f64) (xs f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (def- gram-m52-self-d8 ((out !f64-vec) (a f64) (xs f64-vec) (n i64) (i i64)) -> f64-vec
     (if (fx>= i n) out
-      (gram-m52-self-d8 a xs n (fx+ i 1) (gram-m52-self-d8-row a xs (fxshl i 3) n (fx* i n) i 0 out))))
+      (let ((ix (fxshl i 3)))
+        (gram-m52-self-d8
+          (gram-m52-self-d8-row out a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
+            (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3))
+            (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ ix 5))
+            (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ ix 7)) xs n (fx* i n) i 0)
+          a xs n (fx+ i 1)))))
 
   ;; Fast pre-scaled rectangular row loop for non-periodic leaf kernels.
-  (def- gram-leaf-row ((a f64) (shape f64) (kind i64) (xs f64-vec) (ys f64-vec) (ix i64) (d i64)
-                       (j i64) (m i64) (off i64) (out !f64-vec)) -> !f64-vec
+  (def- gram-leaf-row ((out !f64-vec) (a f64) (shape f64) (kind i64) (xs f64-vec) (ys f64-vec) (ix i64) (d i64)
+                       (j i64) (m i64) (off i64)) -> !f64-vec
     (if (fx>= j m) out
       (let ((v (radial-val a shape (sqdist 0.0 xs ys ix (fx* j d) d) kind)))
-        (gram-leaf-row a shape kind xs ys ix d (fx+ j 1) m off (f64-vec-set out (fx+ off j) v)))))
+        (gram-leaf-row (f64-vec-set out (fx+ off j) v) a shape kind xs ys ix d (fx+ j 1) m off))))
 
   ;; Fast pre-scaled rectangular Gram builder for non-periodic leaf kernels.
-  (def- gram-leaf-rect ((a f64) (shape f64) (kind i64) (xs f64-vec) (ys f64-vec) (n i64) (m i64) (d i64)
-                        (i i64) (out !f64-vec)) -> f64-vec
+  (def- gram-leaf-rect ((out !f64-vec) (a f64) (shape f64) (kind i64) (xs f64-vec) (ys f64-vec) (n i64) (m i64)
+                        (d i64) (i i64)) -> f64-vec
     (cond
-      ((and (fx= kind 3) (fx= d 4)) (gram-m52-rect-d4 a xs ys n m 0 out))
+      ((and (fx= kind 3) (fx= d 4)) (gram-m52-rect-d4 out a xs ys n m 0))
       ((fx>= i n) out)
       (t
-       (gram-leaf-rect a shape kind xs ys n m d (fx+ i 1)
-         (gram-leaf-row a shape kind xs ys (fx* i d) d 0 m (fx* i m) out)))))
+       (gram-leaf-rect (gram-leaf-row out a shape kind xs ys (fx* i d) d 0 m (fx* i m))
+         a shape kind xs ys n m d (fx+ i 1)))))
 
   ;; Fast pre-scaled symmetric lower-triangle row loop for non-periodic leaf kernels.
-  (def- gram-leaf-self-row ((a f64) (shape f64) (kind i64) (xs f64-vec) (ix i64) (n i64) (d i64)
-                            (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+  (def- gram-leaf-self-row ((out !f64-vec) (a f64) (shape f64) (kind i64) (xs f64-vec) (ix i64) (n i64) (d i64)
+                            (i i64) (j i64)) -> !f64-vec
     (if (fx>= j i) (f64-vec-set out (fx+ (fx* i n) i) a)
       (let ((v (radial-val a shape (sqdist 0.0 xs xs ix (fx* j d) d) kind)))
-        (gram-leaf-self-row a shape kind xs ix n d i (fx+ j 1)
-          (f64-vec-set (f64-vec-set out (fx+ (fx* i n) j) v) (fx+ (fx* j n) i) v)))))
+        (gram-leaf-self-row (f64-vec-set (f64-vec-set out (fx+ (fx* i n) j) v) (fx+ (fx* j n) i) v)
+          a shape kind xs ix n d i (fx+ j 1)))))
 
   ;; Zero-call #505-BCE 2D Matern-5/2 auto-covariance row loop with inline exp-neg-leaf.
-  (def- gram-m52-self-d2-row ((a f64) (x0 f64) (x1 f64) (xs f64-vec) (n i64) (ri i64) (i i64) (j i64)
-                              (out !f64-vec)) -> !f64-vec
+  (def- gram-m52-self-d2-row ((out !f64-vec) (a f64) (x0 f64) (x1 f64) (xs f64-vec) (n i64) (ri i64) (i i64)
+                              (j i64)) -> !f64-vec
     (if (fx>= j i) (f64-vec-set out (fx+ ri i) a)
       (let* ((jx (fxshl j 1))
              (h0 (f64- x0 (f64-vec-ref xs jx)))
@@ -497,43 +542,43 @@
              (s (f64+ (f64* h0 h0) (f64* h1 h1)))
              (u (f64sqrt (f64* 5.0 s)))
              (v (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 1.6666666666666667 s)))))
-        (gram-m52-self-d2-row a x0 x1 xs n ri i (fx+ j 1)
-          (f64-vec-set (f64-vec-set out (fx+ ri j) v) (fx+ (fx* j n) i) v)))))
+        (gram-m52-self-d2-row (f64-vec-set (f64-vec-set out (fx+ ri j) v) (fx+ (fx* j n) i) v)
+          a x0 x1 xs n ri i (fx+ j 1)))))
 
   ;; Zero-call 2D Matern-5/2 auto-covariance Gram builder.
-  (def- gram-m52-self-d2 ((a f64) (xs f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (def- gram-m52-self-d2 ((out !f64-vec) (a f64) (xs f64-vec) (n i64) (i i64)) -> f64-vec
     (if (fx>= i n) out
       (let ((ix (fxshl i 1)))
-        (gram-m52-self-d2 a xs n (fx+ i 1)
-          (gram-m52-self-d2-row a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1)) xs n (fx* i n) i 0 out)))))
+        (gram-m52-self-d2
+          (gram-m52-self-d2-row out a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1)) xs n (fx* i n) i 0)
+          a xs n (fx+ i 1)))))
 
   ;; Fast pre-scaled auto-covariance Gram builder for non-periodic leaf kernels.
-  (def- gram-leaf-self ((a f64) (shape f64) (kind i64) (xs f64-vec) (n i64) (d i64) (i i64) (out !f64-vec)) -> f64-vec
+  (def- gram-leaf-self ((out !f64-vec) (a f64) (shape f64) (kind i64) (xs f64-vec) (n i64) (d i64) (i i64)) -> f64-vec
     (cond
-      ((and (fx= kind 3) (fx= d 8)) (gram-m52-self-d8 a xs n 0 out))
-      ((and (fx= kind 3) (fx= d 2)) (gram-m52-self-d2 a xs n 0 out))
+      ((and (fx= kind 3) (fx= d 8)) (gram-m52-self-d8 out a xs n 0))
+      ((and (fx= kind 3) (fx= d 2)) (gram-m52-self-d2 out a xs n 0))
       ((fx>= i n) out)
       (t
-       (gram-leaf-self a shape kind xs n d (fx+ i 1)
-         (gram-leaf-self-row a shape kind xs (fx* i d) n d i 0 out)))))
+       (gram-leaf-self (gram-leaf-self-row out a shape kind xs (fx* i d) n d i 0)
+         a shape kind xs n d (fx+ i 1)))))
 
   ;; Visits each rectangular output cell, advancing flat row offsets without division.
-  (def- gram-loop ((e GpExpr) (x f64-vec) (y f64-vec) (d i64) (param i64) (ix i64) (iy i64)
-                     (i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (def- gram-loop ((out !f64-vec) (e GpExpr) (x f64-vec) (y f64-vec) (d i64) (param i64) (ix i64) (iy i64)
+                     (i i64) (n i64)) -> f64-vec
     (if (fx>= i n) out
       (let* ((v (expr-value e x y ix iy d param)) (next (fx+ iy d)) (end? (fx= next (f64-vec-len y))))
-        (gram-loop e x y d param (if end? (fx+ ix d) ix) (if end? 0 next) (fx+ i 1) n (f64-vec-set out i v)))))
+        (gram-loop (f64-vec-set out i v) e x y d param (if end? (fx+ ix d) ix) (if end? 0 next) (fx+ i 1) n))))
 
   ;; Evaluates only the lower triangle for an auto-covariance or its symmetric derivative.
-  (def- gram-self ((e GpExpr) (x f64-vec) (n i64) (d i64) (param i64) (i i64) (j i64)
-                     (out !f64-vec)) -> f64-vec
+  (def- gram-self ((out !f64-vec) (e GpExpr) (x f64-vec) (n i64) (d i64) (param i64) (i i64) (j i64)) -> f64-vec
     (cond
       ((fx>= i n) out)
-      ((fx> j i) (gram-self e x n d param (fx+ i 1) 0 out))
+      ((fx> j i) (gram-self out e x n d param (fx+ i 1) 0))
       (t (let* ((v (expr-value e x x (fx* i d) (fx* j d) d param))
                 ((w !f64-vec) (f64-vec-set out (fx+ (fx* i n) j) v)))
-           (if (fx= i j) (gram-self e x n d param i (fx+ j 1) w)
-             (gram-self e x n d param i (fx+ j 1) (f64-vec-set w (fx+ (fx* j n) i) v)))))))
+           (if (fx= i j) (gram-self w e x n d param i (fx+ j 1))
+             (gram-self (f64-vec-set w (fx+ (fx* j n) i) v) e x n d param i (fx+ j 1)))))))
 
   ;; Checks input shapes, workspace and output finiteness for either Gram operation (validating lim once).
   (def- gram ((lim GpLimits) (k GpKernel) (n int) (x f64-vec) (m int) (y f64-vec) (p i64)) -> (r/Result f64-vec str)
@@ -558,25 +603,25 @@
                           (cond
                             ((and (not self?) (fx= kind 3) (fx= q 1) (fx= d 2))
                              (let ((iv (f64-vec-ref v 1)))
-                               (rows-m52-iso-2d (f64-vec-ref v 0) (f64* 5.0 (f64* iv iv)) x y 0 nn mm (f64-vec-make cells 0.0))))
+                               (rows-m52-iso-2d (f64-vec-make cells 0.0) (f64-vec-ref v 0) (f64* 5.0 (f64* iv iv)) x y 0 nn mm)))
                             ((and (fx= nn 1) (fx< kind 5))
-                             (row-leaf (f64-vec-ref v 0) (if (fx= kind 4) (f64-vec-ref v (fx+ q 1)) 1.0)
-                               kind v q x y d 0 mm (f64-vec-make mm 0.0)))
+                             (row-leaf (f64-vec-make mm 0.0) (f64-vec-ref v 0) (if (fx= kind 4) (f64-vec-ref v (fx+ q 1)) 1.0)
+                               kind v q x y d 0 mm))
                             ((fx< kind 5)
                              (let ((a (f64-vec-ref v 0)) (shape (if (fx= kind 4) (f64-vec-ref v (fx+ q 1)) 1.0))
                                    (xs (prescale x v q d)))
-                               (if self? (gram-leaf-self a shape kind xs nn d 0 (f64-vec-make cells 0.0))
-                                 (gram-leaf-rect a shape kind xs (prescale y v q d) nn mm d 0 (f64-vec-make cells 0.0)))))
+                               (if self? (gram-leaf-self (f64-vec-make cells 0.0) a shape kind xs nn d 0)
+                                 (gram-leaf-rect (f64-vec-make cells 0.0) a shape kind xs (prescale y v q d) nn mm d 0))))
                             (self?
-                             (gram-self e x nn d p 0 0 (f64-vec-make cells 0.0)))
+                             (gram-self (f64-vec-make cells 0.0) e x nn d p 0 0))
                             (t
-                             (gram-loop e x y d p 0 0 0 cells (f64-vec-make cells 0.0)))))
+                             (gram-loop (f64-vec-make cells 0.0) e x y d p 0 0 0 cells))))
                         ((GpBranch _ _ _ _)
-                         (if self? (gram-self e x nn d p 0 0 (f64-vec-make cells 0.0))
-                           (gram-loop e x y d p 0 0 0 cells (f64-vec-make cells 0.0))))))
-                     (self? (gram-self e x nn d p 0 0 (f64-vec-make cells 0.0)))
+                         (if self? (gram-self (f64-vec-make cells 0.0) e x nn d p 0 0)
+                           (gram-loop (f64-vec-make cells 0.0) e x y d p 0 0 0 cells)))))
+                     (self? (gram-self (f64-vec-make cells 0.0) e x nn d p 0 0))
                      (t
-                      (gram-loop e x y d p 0 0 0 cells (f64-vec-make cells 0.0))))))
+                      (gram-loop (f64-vec-make cells 0.0) e x y d p 0 0 0 cells)))))
             (if (gp-finite-vector? out) (r/Ok out) (r/Err "gp: nonfinite covariance")))
           (r/Err "gp: invalid Gram shape, coordinates or limit")))))
 
@@ -590,9 +635,9 @@
       (gram lim k n x m y (fx+ p 0))
       (r/Err "gp: invalid derivative index")))
 
-  ;; Fast 2D isotropic Matern-5/2 paired query loop: evaluates two query rows against Y in one pass (store-first avoids XMM spills).
-  (def- row2-m52-iso-2d ((a f64) (iv2-5 f64) (x0a f64) (x1a f64) (x0b f64) (x1b f64) (y f64-vec)
-                         (off0 i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
+  ;; Fast 2D isotropic Matern-5/2 paired query loop: evaluates two query rows against Y and writes back-to-back (1 writable check).
+  (def- row2-m52-iso-2d ((out !f64-vec) (a f64) (iv2-5 f64) (x0a f64) (x1a f64) (x0b f64) (x1b f64) (y f64-vec)
+                         (off0 i64) (j i64) (m i64)) -> !f64-vec
     (if (fx>= j m) out
       (let* ((iy (fxshl j 1)) (y0 (f64-vec-ref y iy)) (y1 (f64-vec-ref y (fx+ iy 1)))
              (ha0 (f64- x0a y0)) (ha1 (f64- x1a y1))
@@ -601,192 +646,182 @@
              (sb (f64* iv2-5 (f64+ (f64* hb0 hb0) (f64* hb1 hb1))))
              (ua (f64sqrt sa))
              (ka (f64* (f64* a (exp-neg-leaf (f64- 0.0 ua))) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
-             (o0 (fx+ off0 j))
-             ((o1 !f64-vec) (f64-vec-set out o0 ka))
              (ub (f64sqrt sb))
-             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb)))))
-        (row2-m52-iso-2d a iv2-5 x0a x1a x0b x1b y off0 (fx+ j 1) m (f64-vec-set o1 (fx+ o0 m) kb)))))
+             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb))))
+             (o0 (fx+ off0 j)))
+        (row2-m52-iso-2d (f64-vec-set (f64-vec-set out o0 ka) (fx+ o0 m) kb)
+          a iv2-5 x0a x1a x0b x1b y off0 (fx+ j 1) m))))
 
   ;; Fast 2D isotropic Matern-5/2 multi-row K(X, Y) without allocating a pre-scaled copy of Y (paired 2-row fast path).
-  (def- rows-m52-iso-2d ((a f64) (iv2-5 f64) (x f64-vec) (y f64-vec) (i i64) (n i64) (m i64) (out !f64-vec)) -> f64-vec
+  (def- rows-m52-iso-2d ((out !f64-vec) (a f64) (iv2-5 f64) (x f64-vec) (y f64-vec) (i i64) (n i64) (m i64)) -> f64-vec
     (cond
       ((fx>= i n) out)
       ((fx<= (fx+ i 2) n)
        (let ((ix (fxshl i 1)))
-         (rows-m52-iso-2d a iv2-5 x y (fx+ i 2) n m
-           (row2-m52-iso-2d a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1))
-             (f64-vec-ref x (fx+ ix 2)) (f64-vec-ref x (fx+ ix 3)) y (fx* i m) 0 m out))))
+         (rows-m52-iso-2d
+           (row2-m52-iso-2d out a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1))
+             (f64-vec-ref x (fx+ ix 2)) (f64-vec-ref x (fx+ ix 3)) y (fx* i m) 0 m)
+           a iv2-5 x y (fx+ i 2) n m)))
       (t (let ((ix (fxshl i 1)))
-           (rows-m52-iso-2d a iv2-5 x y (fx+ i 1) n m
-             (row-m52-iso-2d a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1)) y (fx* i m) 0 m out))))))
+           (rows-m52-iso-2d
+             (row-m52-iso-2d out a iv2-5 (f64-vec-ref x ix) (f64-vec-ref x (fx+ ix 1)) y (fx* i m) 0 m)
+             a iv2-5 x y (fx+ i 1) n m)))))
 
-  ;; 2-column-unrolled #505-BCE 2D isotropic Matern-5/2 single-query row loop (store-first avoids XMM spills).
-  (def- row-m52-iso-2d-2 ((a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
-                          (off i64) (j i64) (m2 i64) (out !f64-vec)) -> !f64-vec
+  ;; 2-column-unrolled #505-BCE 2D isotropic Matern-5/2 single-query row loop writing both outputs back-to-back (1 writable check).
+  (def- row-m52-iso-2d-2 ((out !f64-vec) (a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
+                          (off i64) (j i64) (m2 i64)) -> !f64-vec
     (if (fx>= j m2) out
       (let* ((iy (fxshl j 1))
              (ha0 (f64- x0 (f64-vec-ref y iy))) (ha1 (f64- x1 (f64-vec-ref y (fx+ iy 1))))
              (sa (f64* iv2-5 (f64+ (f64* ha0 ha0) (f64* ha1 ha1))))
              (ua (f64sqrt sa))
              (ka (f64* (f64* a (exp-neg-leaf (f64- 0.0 ua))) (f64+ (f64+ 1.0 ua) (f64* 0.3333333333333333 sa))))
-             (o0 (fx+ off j))
-             ((o1 !f64-vec) (f64-vec-set out o0 ka))
              (hb0 (f64- x0 (f64-vec-ref y (fx+ iy 2)))) (hb1 (f64- x1 (f64-vec-ref y (fx+ iy 3))))
              (sb (f64* iv2-5 (f64+ (f64* hb0 hb0) (f64* hb1 hb1))))
              (ub (f64sqrt sb))
-             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb)))))
-        (row-m52-iso-2d-2 a iv2-5 x0 x1 y off (fx+ j 2) m2 (f64-vec-set o1 (fx+ o0 1) kb)))))
+             (kb (f64* (f64* a (exp-neg-leaf (f64- 0.0 ub))) (f64+ (f64+ 1.0 ub) (f64* 0.3333333333333333 sb))))
+             (o0 (fx+ off j)))
+        (row-m52-iso-2d-2 (f64-vec-set (f64-vec-set out o0 ka) (fx+ o0 1) kb)
+          a iv2-5 x0 x1 y off (fx+ j 2) m2))))
 
   ;; Fast 2D isotropic Matern-5/2 single-query row K(x, Y) writing into out[off..off+m).
-  (def- row-m52-iso-2d ((a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
-                         (off i64) (j i64) (m i64) (out !f64-vec)) -> !f64-vec
+  (def- row-m52-iso-2d ((out !f64-vec) (a f64) (iv2-5 f64) (x0 f64) (x1 f64) (y f64-vec)
+                         (off i64) (j i64) (m i64)) -> !f64-vec
     (let* ((m2 (fx+ j (fxand (fx- m j) -2)))
-           ((o1 !f64-vec) (row-m52-iso-2d-2 a iv2-5 x0 x1 y off j m2 out)))
+           ((o1 !f64-vec) (row-m52-iso-2d-2 out a iv2-5 x0 x1 y off j m2)))
       (if (fx>= m2 m) o1
         (let* ((iy (fxshl m2 1))
                (h0 (f64- x0 (f64-vec-ref y iy))) (h1 (f64- x1 (f64-vec-ref y (fx+ iy 1))))
                (s5 (f64* iv2-5 (f64+ (f64* h0 h0) (f64* h1 h1))))
                (u (f64sqrt s5))
-               (kv (f64* (f64* a (exp-neg-leaf (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s5)))))
+               (kv (f64* (f64* a (exp-neg (f64- 0.0 u))) (f64+ (f64+ 1.0 u) (f64* 0.3333333333333333 s5)))))
           (f64-vec-set o1 (fx+ off m2) kv)))))
 
   ;; Fast single-query row K(x, Y) without allocating a pre-scaled copy of Y.
-  (def- row-leaf ((a f64) (shape f64) (kind i64) (v f64-vec) (q i64) (x f64-vec) (y f64-vec)
-                  (d i64) (j i64) (m i64) (out !f64-vec)) -> f64-vec
+  (def- row-leaf ((out !f64-vec) (a f64) (shape f64) (kind i64) (v f64-vec) (q i64) (x f64-vec) (y f64-vec)
+                  (d i64) (j i64) (m i64)) -> f64-vec
     (if (fx>= j m) out
       (let* ((iy (fx* j d))
              (s (if (fx= q 1)
                   (let ((iv (f64-vec-ref v 1))) (f64* (f64* iv iv) (sqdist 0.0 x y 0 iy d)))
                   (distance 0.0 0.0 x y 0 iy d v q 0))))
-        (row-leaf a shape kind v q x y d (fx+ j 1) m
-          (f64-vec-set out j (radial-val a shape s kind))))))
+        (row-leaf (f64-vec-set out j (radial-val a shape s kind)) a shape kind v q x y d (fx+ j 1) m))))
 
   ;; Accumulates ARD lengthscale gradient contributions fac * (xs[ix+c] - xs[jx+c])^2 into grad[1..d].
-  (def- acc-ard-grad ((fac f64) (xs f64-vec) (ix i64) (jx i64) (c i64) (d i64) (grad !f64-vec)) -> !f64-vec
+  (def- acc-ard-grad ((grad !f64-vec) (fac f64) (xs f64-vec) (ix i64) (jx i64) (c i64) (d i64)) -> !f64-vec
     (if (fx>= c d) grad
       (let* ((h (f64- (f64-vec-ref xs (fx+ ix c)) (f64-vec-ref xs (fx+ jx c))))
              (slot (fx+ c 1)))
-        (acc-ard-grad fac xs ix jx (fx+ c 1) d (f64-vec-set grad slot (f64+ (f64-vec-ref grad slot) (f64* fac (f64* h h))))))))
+        (acc-ard-grad (f64-vec-set grad slot (f64+ (f64-vec-ref grad slot) (f64* fac (f64* h h))))
+          fac xs ix jx (fx+ c 1) d))))
 
-  ;; Fused 8-dim ARD gradient accumulation avoids loop overhead for the D=8 benchmark and common ARD sizes.
-  (def- acc-ard-8 ((fac f64) (xs f64-vec) (ix i64) (jx i64) (g !f64-vec)) -> !f64-vec
-    (let* ((h0 (f64- (f64-vec-ref xs ix) (f64-vec-ref xs jx)))
-           (h1 (f64- (f64-vec-ref xs (fx+ ix 1)) (f64-vec-ref xs (fx+ jx 1))))
-           (h2 (f64- (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ jx 2))))
-           (h3 (f64- (f64-vec-ref xs (fx+ ix 3)) (f64-vec-ref xs (fx+ jx 3))))
-           (h4 (f64- (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ jx 4))))
-           (h5 (f64- (f64-vec-ref xs (fx+ ix 5)) (f64-vec-ref xs (fx+ jx 5))))
-           (h6 (f64- (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ jx 6))))
-           (h7 (f64- (f64-vec-ref xs (fx+ ix 7)) (f64-vec-ref xs (fx+ jx 7))))
-           ((g1 !f64-vec) (f64-vec-set g 1 (f64+ (f64-vec-ref g 1) (f64* fac (f64* h0 h0)))))
-           ((g2 !f64-vec) (f64-vec-set g1 2 (f64+ (f64-vec-ref g1 2) (f64* fac (f64* h1 h1)))))
-           ((g3 !f64-vec) (f64-vec-set g2 3 (f64+ (f64-vec-ref g2 3) (f64* fac (f64* h2 h2)))))
-           ((g4 !f64-vec) (f64-vec-set g3 4 (f64+ (f64-vec-ref g3 4) (f64* fac (f64* h3 h3)))))
-           ((g5 !f64-vec) (f64-vec-set g4 5 (f64+ (f64-vec-ref g4 5) (f64* fac (f64* h4 h4)))))
-           ((g6 !f64-vec) (f64-vec-set g5 6 (f64+ (f64-vec-ref g5 6) (f64* fac (f64* h5 h5)))))
-           ((g7 !f64-vec) (f64-vec-set g6 7 (f64+ (f64-vec-ref g6 7) (f64* fac (f64* h6 h6))))))
-      (f64-vec-set g7 8 (f64+ (f64-vec-ref g7 8) (f64* fac (f64* h7 h7))))))
+  ;; Shared variance + lengthscale gradient accumulation tail for leaf-pair-grad (prevents 5x code duplication).
+  (def- acc-leaf-grad ((grad !f64-vec) (dk0 f64) (fac f64) (s f64) (q i64) (xs f64-vec)
+                       (ix i64) (jx i64) (d i64)) -> !f64-vec
+    (let (((g1 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) dk0))))
+      (if (fx= q 1)
+        (f64-vec-set g1 1 (f64+ (f64-vec-ref g1 1) (f64* fac s)))
+        (acc-ard-grad g1 fac xs ix jx 0 d))))
 
   ;; Accumulates all parameter gradients for one off-diagonal pair (i, j) of a non-periodic leaf kernel.
-  (def- leaf-pair-grad ((a f64) (shape f64) (wij f64) (kind i64) (q i64) (xs f64-vec)
-                        (ix i64) (jx i64) (d i64) (grad !f64-vec)) -> !f64-vec
+  (def- leaf-pair-grad ((grad !f64-vec) (a f64) (shape f64) (wij f64) (kind i64) (q i64) (xs f64-vec)
+                        (ix i64) (jx i64) (d i64)) -> !f64-vec
     (let ((s (sqdist 0.0 xs xs ix jx d)))
       (cond
         ((fx= kind 3)
          (let* ((u (f64sqrt (f64* 5.0 s))) (h (f64+ 1.0 u)) (e (f64* a (exp-neg (f64- 0.0 u))))
                 (kv (f64* e (f64+ h (f64* 1.6666666666666667 s))))
-                (fac (f64* wij (f64* e (f64* h 1.6666666666666667))))
-                ((g1 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* wij kv)))))
-           (cond ((fx= q 1) (f64-vec-set g1 1 (f64+ (f64-vec-ref g1 1) (f64* fac s))))
-                 ((fx= d 8) (acc-ard-8 fac xs ix jx g1))
-                 (t (acc-ard-grad fac xs ix jx 0 d g1)))))
+                (fac (f64* wij (f64* e (f64* h 1.6666666666666667)))))
+           (acc-leaf-grad grad (f64* wij kv) fac s q xs ix jx d)))
         ((fx= kind 0)
-         (let* ((kv (f64* a (exp-neg (f64* -0.5 s)))) (fac (f64* wij kv))
-                ((g1 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) fac))))
-           (cond ((fx= q 1) (f64-vec-set g1 1 (f64+ (f64-vec-ref g1 1) (f64* fac s))))
-                 ((fx= d 8) (acc-ard-8 fac xs ix jx g1))
-                 (t (acc-ard-grad fac xs ix jx 0 d g1)))))
+         (let* ((kv (f64* a (exp-neg (f64* -0.5 s)))) (fac (f64* wij kv)))
+           (acc-leaf-grad grad fac fac s q xs ix jx d)))
         ((fx= kind 2)
          (let* ((u (f64sqrt (f64* 3.0 s))) (e (f64* a (exp-neg (f64- 0.0 u))))
-                (kv (f64* e (f64+ 1.0 u))) (fac (f64* wij (f64* 3.0 e)))
-                ((g1 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* wij kv)))))
-           (cond ((fx= q 1) (f64-vec-set g1 1 (f64+ (f64-vec-ref g1 1) (f64* fac s))))
-                 ((fx= d 8) (acc-ard-8 fac xs ix jx g1))
-                 (t (acc-ard-grad fac xs ix jx 0 d g1)))))
+                (kv (f64* e (f64+ 1.0 u))) (fac (f64* wij (f64* 3.0 e))))
+           (acc-leaf-grad grad (f64* wij kv) fac s q xs ix jx d)))
         ((fx= kind 1)
          (let* ((u (f64sqrt s)) (kv (f64* a (exp-neg (f64- 0.0 u))))
-                (fac (if (f64= u 0.0) 0.0 (f64* wij (f64/ kv u))))
-                ((g1 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* wij kv)))))
-           (cond ((fx= q 1) (f64-vec-set g1 1 (f64+ (f64-vec-ref g1 1) (f64* fac s))))
-                 ((fx= d 8) (acc-ard-8 fac xs ix jx g1))
-                 (t (acc-ard-grad fac xs ix jx 0 d g1)))))
+                (fac (if (f64= u 0.0) 0.0 (f64* wij (f64/ kv u)))))
+           (acc-leaf-grad grad (f64* wij kv) fac s q xs ix jx d)))
         (t
          (let* ((u (f64/ (f64* 0.5 s) shape)) (l (gp-log1p u))
                 (kv (f64* a (exp-neg (f64* (f64- 0.0 shape) l)))) (den (f64+ 1.0 u))
                 (fac (f64* wij (f64/ kv den))) (qs (fx+ q 1))
                 (sg (rq-shape-gradient kv shape u den l))
-                ((g1 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* wij kv))))
-                ((g2 !f64-vec) (f64-vec-set g1 qs (f64+ (f64-vec-ref g1 qs) (f64* wij sg)))))
-           (cond ((fx= q 1) (f64-vec-set g2 1 (f64+ (f64-vec-ref g2 1) (f64* fac s))))
-                 ((fx= d 8) (acc-ard-8 fac xs ix jx g2))
-                 (t (acc-ard-grad fac xs ix jx 0 d g2))))))))
+                ((g1 !f64-vec) (f64-vec-set grad qs (f64+ (f64-vec-ref grad qs) (f64* wij sg)))))
+           (acc-leaf-grad g1 (f64* wij kv) fac s q xs ix jx d))))))
 
   ;; Walks row i (0 <= j < i) plus the diagonal (i, i) in one lower-triangle pass per row.
-  (def- leaf-trace-row ((a f64) (shape f64) (kind i64) (q i64) (xs f64-vec) (w f64-vec)
-                        (ix i64) (ri i64) (d i64) (i i64) (j i64) (grad !f64-vec)) -> !f64-vec
+  (def- leaf-trace-row ((grad !f64-vec) (a f64) (shape f64) (kind i64) (q i64) (xs f64-vec) (w f64-vec)
+                        (ix i64) (ri i64) (d i64) (i i64) (j i64)) -> !f64-vec
     (if (fx>= j i)
       (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* (f64-vec-ref w (fx+ ri i)) a)))
       (let ((wij (f64* 2.0 (f64-vec-ref w (fx+ ri j)))))
-        (leaf-trace-row a shape kind q xs w ix ri d i (fx+ j 1)
-          (leaf-pair-grad a shape wij kind q xs ix (fx* j d) d grad)))))
+        (leaf-trace-row (leaf-pair-grad grad a shape wij kind q xs ix (fx* j d) d)
+          a shape kind q xs w ix ri d i (fx+ j 1)))))
 
-  ;; Zero-call #505-BCE 8D ARD Matern-5/2 trace-gradient row loop (inline exp-neg-leaf, zero XMM register spills).
-  (def- leaf-trace-m52-d8-row ((a f64) (xs f64-vec) (w f64-vec) (ix i64) (ri i64)
-                               (i i64) (j i64) (grad !f64-vec)) -> !f64-vec
+  ;; Zero-call #505-BCE 8D ARD Matern-5/2 trace-gradient row loop hoisting x0..x7 and accumulating g0..g8 in registers.
+  (def- leaf-trace-m52-d8-row ((grad !f64-vec) (a f64) (x0 f64) (x1 f64) (x2 f64) (x3 f64)
+                               (x4 f64) (x5 f64) (x6 f64) (x7 f64) (xs f64-vec) (w f64-vec) (ri i64)
+                               (i i64) (j i64) (g0 f64) (g1 f64) (g2 f64) (g3 f64) (g4 f64)
+                               (g5 f64) (g6 f64) (g7 f64) (g8 f64)) -> !f64-vec
     (if (fx>= j i)
-      (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* (f64-vec-ref w (fx+ ri i)) a)))
+      (let* (((o0 !f64-vec) (f64-vec-set grad 0 (f64+ g0 (f64* (f64-vec-ref w (fx+ ri i)) a))))
+             ((o1 !f64-vec) (f64-vec-set o0 1 g1))
+             ((o2 !f64-vec) (f64-vec-set o1 2 g2))
+             ((o3 !f64-vec) (f64-vec-set o2 3 g3))
+             ((o4 !f64-vec) (f64-vec-set o3 4 g4))
+             ((o5 !f64-vec) (f64-vec-set o4 5 g5))
+             ((o6 !f64-vec) (f64-vec-set o5 6 g6))
+             ((o7 !f64-vec) (f64-vec-set o6 7 g7)))
+        (f64-vec-set o7 8 g8))
       (let* ((jx (fxshl j 3))
-             (h0 (f64- (f64-vec-ref xs ix) (f64-vec-ref xs jx)))
-             (h1 (f64- (f64-vec-ref xs (fx+ ix 1)) (f64-vec-ref xs (fx+ jx 1))))
-             (h2 (f64- (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ jx 2))))
-             (h3 (f64- (f64-vec-ref xs (fx+ ix 3)) (f64-vec-ref xs (fx+ jx 3))))
-             (h4 (f64- (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ jx 4))))
-             (h5 (f64- (f64-vec-ref xs (fx+ ix 5)) (f64-vec-ref xs (fx+ jx 5))))
-             (h6 (f64- (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ jx 6))))
-             (h7 (f64- (f64-vec-ref xs (fx+ ix 7)) (f64-vec-ref xs (fx+ jx 7))))
+             (h0 (f64- x0 (f64-vec-ref xs jx)))
+             (h1 (f64- x1 (f64-vec-ref xs (fx+ jx 1))))
+             (h2 (f64- x2 (f64-vec-ref xs (fx+ jx 2))))
+             (h3 (f64- x3 (f64-vec-ref xs (fx+ jx 3))))
+             (h4 (f64- x4 (f64-vec-ref xs (fx+ jx 4))))
+             (h5 (f64- x5 (f64-vec-ref xs (fx+ jx 5))))
+             (h6 (f64- x6 (f64-vec-ref xs (fx+ jx 6))))
+             (h7 (f64- x7 (f64-vec-ref xs (fx+ jx 7))))
              (q0 (f64* h0 h0)) (q1 (f64* h1 h1)) (q2 (f64* h2 h2)) (q3 (f64* h3 h3))
              (q4 (f64* h4 h4)) (q5 (f64* h5 h5)) (q6 (f64* h6 h6)) (q7 (f64* h7 h7))
              (s (f64+ (f64+ (f64+ q0 q1) (f64+ q2 q3)) (f64+ (f64+ q4 q5) (f64+ q6 q7))))
              (u (f64sqrt (f64* 5.0 s))) (h (f64+ 1.0 u)) (e (f64* a (exp-neg-leaf (f64- 0.0 u))))
              (wij (f64* 2.0 (f64-vec-ref w (fx+ ri j))))
              (kv (f64* e (f64+ h (f64* 1.6666666666666667 s))))
-             (fac (f64* wij (f64* e (f64* h 1.6666666666666667))))
-             ((g0 !f64-vec) (f64-vec-set grad 0 (f64+ (f64-vec-ref grad 0) (f64* wij kv))))
-             ((g1 !f64-vec) (f64-vec-set g0 1 (f64+ (f64-vec-ref g0 1) (f64* fac q0))))
-             ((g2 !f64-vec) (f64-vec-set g1 2 (f64+ (f64-vec-ref g1 2) (f64* fac q1))))
-             ((g3 !f64-vec) (f64-vec-set g2 3 (f64+ (f64-vec-ref g2 3) (f64* fac q2))))
-             ((g4 !f64-vec) (f64-vec-set g3 4 (f64+ (f64-vec-ref g3 4) (f64* fac q3))))
-             ((g5 !f64-vec) (f64-vec-set g4 5 (f64+ (f64-vec-ref g4 5) (f64* fac q4))))
-             ((g6 !f64-vec) (f64-vec-set g5 6 (f64+ (f64-vec-ref g5 6) (f64* fac q5))))
-             ((g7 !f64-vec) (f64-vec-set g6 7 (f64+ (f64-vec-ref g6 7) (f64* fac q6))))
-             ((g8 !f64-vec) (f64-vec-set g7 8 (f64+ (f64-vec-ref g7 8) (f64* fac q7)))))
-        (leaf-trace-m52-d8-row a xs w ix ri i (fx+ j 1) g8))))
+             (fac (f64* wij (f64* e (f64* h 1.6666666666666667)))))
+        (leaf-trace-m52-d8-row grad a x0 x1 x2 x3 x4 x5 x6 x7 xs w ri i (fx+ j 1)
+          (f64+ g0 (f64* wij kv))
+          (f64+ g1 (f64* fac q0)) (f64+ g2 (f64* fac q1)) (f64+ g3 (f64* fac q2)) (f64+ g4 (f64* fac q3))
+          (f64+ g5 (f64* fac q4)) (f64+ g6 (f64* fac q5)) (f64+ g7 (f64* fac q6)) (f64+ g8 (f64* fac q7))))))
 
   ;; Walks all rows of 8D ARD Matern-5/2 trace gradients with zero per-pair function calls.
-  (def- leaf-trace-m52-d8 ((a f64) (xs f64-vec) (w f64-vec) (n i64) (i i64) (grad !f64-vec)) -> f64-vec
+  (def- leaf-trace-m52-d8 ((grad !f64-vec) (a f64) (xs f64-vec) (w f64-vec) (n i64) (i i64)) -> f64-vec
     (if (fx>= i n) (f64-vec-scale grad 0.5)
-      (leaf-trace-m52-d8 a xs w n (fx+ i 1) (leaf-trace-m52-d8-row a xs w (fxshl i 3) (fx* i n) i 0 grad))))
+      (let ((ix (fxshl i 3))
+            (g0 (f64-vec-ref grad 0)) (g1 (f64-vec-ref grad 1)) (g2 (f64-vec-ref grad 2))
+            (g3 (f64-vec-ref grad 3)) (g4 (f64-vec-ref grad 4)) (g5 (f64-vec-ref grad 5))
+            (g6 (f64-vec-ref grad 6)) (g7 (f64-vec-ref grad 7)) (g8 (f64-vec-ref grad 8)))
+        (leaf-trace-m52-d8
+          (leaf-trace-m52-d8-row grad a (f64-vec-ref xs ix) (f64-vec-ref xs (fx+ ix 1))
+            (f64-vec-ref xs (fx+ ix 2)) (f64-vec-ref xs (fx+ ix 3))
+            (f64-vec-ref xs (fx+ ix 4)) (f64-vec-ref xs (fx+ ix 5))
+            (f64-vec-ref xs (fx+ ix 6)) (f64-vec-ref xs (fx+ ix 7))
+            xs w (fx* i n) i 0 g0 g1 g2 g3 g4 g5 g6 g7 g8)
+          a xs w n (fx+ i 1)))))
 
   ;; Accumulates 0.5 * tr(W * dK/dlog(theta)) for all parameters of a non-periodic leaf in one pass.
-  (def- leaf-trace-all ((a f64) (shape f64) (kind i64) (q i64) (xs f64-vec) (w f64-vec)
-                        (n i64) (d i64) (i i64) (grad !f64-vec)) -> f64-vec
+  (def- leaf-trace-all ((grad !f64-vec) (a f64) (shape f64) (kind i64) (q i64) (xs f64-vec) (w f64-vec)
+                        (n i64) (d i64) (i i64)) -> f64-vec
     (cond
       ((and (fx= kind 3) (fx= q 8) (fx= d 8))
-       (leaf-trace-m52-d8 a xs w n 0 grad))
+       (leaf-trace-m52-d8 grad a xs w n 0))
       ((fx>= i n) (f64-vec-scale grad 0.5))
       (t
-       (leaf-trace-all a shape kind q xs w n d (fx+ i 1)
-         (leaf-trace-row a shape kind q xs w (fx* i d) (fx* i n) d i 0 grad)))))
+       (leaf-trace-all (leaf-trace-row grad a shape kind q xs w (fx* i d) (fx* i n) d i 0)
+         a shape kind q xs w n d (fx+ i 1)))))
 
   ;; Fallback trace contraction for periodic or composite kernels without allocating N x N derivative buffers.
   (def- expr-trace-param ((acc f64) (e GpExpr) (x f64-vec) (w f64-vec) (n i64) (d i64) (p i64) (i i64) (j i64)) -> f64
@@ -798,9 +833,9 @@
            (expr-trace-param (f64+ acc (f64* wij dv)) e x w n d p i (fx+ j 1))))))
 
   ;; Evaluates 0.5 * tr(W * dK/dlog(theta_p)) across all parameters for general expressions.
-  (def- expr-trace-all ((e GpExpr) (x f64-vec) (w f64-vec) (n i64) (d i64) (p i64) (cnt i64) (out !f64-vec)) -> f64-vec
+  (def- expr-trace-all ((out !f64-vec) (e GpExpr) (x f64-vec) (w f64-vec) (n i64) (d i64) (p i64) (cnt i64)) -> f64-vec
     (if (fx>= p cnt) out
-      (expr-trace-all e x w n d (fx+ p 1) cnt (f64-vec-set out p (expr-trace-param 0.0 e x w n d p 0 0)))))
+      (expr-trace-all (f64-vec-set out p (expr-trace-param 0.0 e x w n d p 0 0)) e x w n d (fx+ p 1) cnt)))
 
   ;; Computes 0.5 * tr(W * dK/dlog(theta)) for all kernel parameters in a single validated lower-triangle pass.
   (def gp-gram-trace-grads ((lim GpLimits) (k GpKernel) (n int) (x f64-vec) (w f64-vec)) -> (r/Result f64-vec str)
@@ -813,11 +848,12 @@
                (g (match e
                     ((GpLeaf kind _ v q)
                      (if (fx< kind 5)
-                       (let ((a (f64-vec-ref v 0)) (shape (if (fx= kind 4) (f64-vec-ref v (fx+ q 1)) 1.0))
-                             (xs (prescale x v q d)))
-                         (leaf-trace-all a shape kind q xs w nn d 0 (f64-vec-make cnt 0.0)))
-                       (expr-trace-all e x w nn d 0 cnt (f64-vec-make cnt 0.0))))
-                    ((GpBranch _ _ _ _) (expr-trace-all e x w nn d 0 cnt (f64-vec-make cnt 0.0))))))
+                       (let ((a (f64-vec-ref v 0)) (shape (if (fx= kind 4) (f64-vec-ref v (fx+ q 1)) 1.0)))
+                         (if (fx<= (fx* nn d) 2048)
+                           (with-arena (leaf-trace-all (f64-vec-make cnt 0.0) a shape kind q (prescale x v q d) w nn d 0))
+                           (leaf-trace-all (f64-vec-make cnt 0.0) a shape kind q (prescale x v q d) w nn d 0)))
+                       (expr-trace-all (f64-vec-make cnt 0.0) e x w nn d 0 cnt)))
+                    ((GpBranch _ _ _ _) (expr-trace-all (f64-vec-make cnt 0.0) e x w nn d 0 cnt)))))
           (if (gp-finite-vector? g) (r/Ok g) (r/Err "gp: nonfinite LML gradient"))))))
 
   ;; Evaluates the stationary diagonal from variance parameters alone.

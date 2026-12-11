@@ -104,6 +104,24 @@
          (trials (fx+ i 1) l u seed))
         (t (cat "FMM_EDGE_FAILED at " (str i)))))
 
+;; Verify tight lane-cap level-set advection falls back without exceeding cap and matches default-limits bit-for-bit.
+(def- check-weno-cap ((l-big e/FmmLimits)) -> bool
+  (match (e/fmm-limits 64 16)
+    ((r/Err _) nil)
+    ((r/Ok l-tight)
+     (let* ((u (f64-vec-make 64 0.25))
+            (u1 (put (put (put u 0 1.5) 19 -0.75) 45 2.0))
+            (vx (f64-vec-make 64 0.5))
+            (vy (f64-vec-make 64 -0.25)))
+       (match (ls/fmm-weno5-advect u1 vx vy 8 8 1.0 1.0 0.2 2 l-tight)
+         ((r/Err _) nil)
+         ((r/Ok a)
+          (match (ls/fmm-weno5-advect u1 vx vy 8 8 1.0 1.0 0.2 2 l-big)
+            ((r/Err _) nil)
+            ((r/Ok b) (equal (bytes-from-tvec a 0 64) (bytes-from-tvec b 0 64))))))))))
+
 ;; Use a pure transcript so a raised error cannot be interpreted as success.
 (def main () -> str
-  (trials 0 (e/fmm-default-limits) (f64-vec-make 36 1.0) (i32-vec-make 1 0)))
+  (let ((l (e/fmm-default-limits)))
+    (if (not (check-weno-cap l)) "FMM_EDGE_FAILED weno-cap"
+      (trials 0 l (f64-vec-make 36 1.0) (i32-vec-make 1 0)))))
